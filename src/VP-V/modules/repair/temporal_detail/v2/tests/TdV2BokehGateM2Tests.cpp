@@ -31,6 +31,7 @@
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Gpu.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2SharedProducts.h>
+#include <VP-V/modules/repair/temporal_detail/v2/tests/TdV2ChromaFp32ParityBound.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 
 #include <algorithm>
@@ -611,22 +612,116 @@ public:
 		const Config defaultCfg{};
 		Assert::IsFalse(defaultCfg.enableFocusMapBokehGate, L"enableFocusMapBokehGate must default to false");
 
-		pl_log_params lp = pl_log_default_params;
-		lp.log_level = PL_LOG_ERR;
-		pl_log log = pl_log_create(PL_API_VER, &lp);
-		pl_d3d11_params dp = pl_d3d11_default_params;
-		dp.allow_software = true;
-		dp.force_software = true;
-		dp.debug = false;
-		pl_d3d11 d3d = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
-		if (!d3d)
+		struct ScopedPlTex
 		{
-			pl_log_destroy(&log);
-			Assert::Fail(L"D3D11 WARP pl_d3d11_create failed");
-			return;
-		}
-		pl_gpu gpu = d3d->gpu;
-		pl_dispatch dispatch = pl_dispatch_create(log, gpu);
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			ScopedPlTex() = default;
+			ScopedPlTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+			~ScopedPlTex() { Reset(); }
+			ScopedPlTex(const ScopedPlTex&) = delete;
+			ScopedPlTex& operator=(const ScopedPlTex&) = delete;
+			ScopedPlTex(ScopedPlTex&& o) noexcept : gpu(o.gpu), tex(o.tex) { o.gpu = nullptr; o.tex = nullptr; }
+			ScopedPlTex& operator=(ScopedPlTex&& o) noexcept
+			{
+				if (this != &o) { Reset(); gpu = o.gpu; tex = o.tex; o.gpu = nullptr; o.tex = nullptr; }
+				return *this;
+			}
+			void Reset()
+			{
+				if (gpu && tex) pl_tex_destroy(gpu, &tex);
+				tex = nullptr;
+			}
+			operator pl_tex() const { return tex; }
+		};
+
+		struct ScopedLumaRelease
+		{
+			pl_gpu gpu = nullptr;
+			TdV2GpuEngine* eng = nullptr;
+			ScopedLumaRelease(pl_gpu g, TdV2GpuEngine& e) : gpu(g), eng(&e) {}
+			~ScopedLumaRelease() { if (gpu && eng) eng->Release(gpu); }
+			ScopedLumaRelease(const ScopedLumaRelease&) = delete;
+			ScopedLumaRelease& operator=(const ScopedLumaRelease&) = delete;
+		};
+
+		struct ScopedChromaRelease
+		{
+			pl_gpu gpu = nullptr;
+			TdV2ChromaGpuEngine* eng = nullptr;
+			ScopedChromaRelease(pl_gpu g, TdV2ChromaGpuEngine& e) : gpu(g), eng(&e) {}
+			~ScopedChromaRelease() { if (gpu && eng) eng->Release(gpu); }
+			ScopedChromaRelease(const ScopedChromaRelease&) = delete;
+			ScopedChromaRelease& operator=(const ScopedChromaRelease&) = delete;
+		};
+
+		struct ScopedGpuCtx
+		{
+			std::string capturedLog;
+			pl_log log = nullptr;
+			pl_d3d11 d3d = nullptr;
+			pl_gpu gpu = nullptr;
+			pl_dispatch dispatch = nullptr;
+
+			static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+			{
+				auto* out = static_cast<std::string*>(priv);
+				if (out == nullptr || msg == nullptr || level > PL_LOG_WARN)
+					return;
+				const std::string line(msg);
+				if (line.find("Spent ") != std::string::npos &&
+				    line.find(" ms ") != std::string::npos &&
+				    line.find("(slow!)") != std::string::npos)
+				{
+					return;
+				}
+				if (!out->empty())
+					*out += '\n';
+				*out += line;
+			}
+
+			ScopedGpuCtx()
+			{
+				pl_log_params lp = pl_log_default_params;
+				lp.log_level = PL_LOG_WARN;
+				lp.log_cb = &ScopedGpuCtx::OnPlLog;
+				lp.log_priv = &capturedLog;
+				log = pl_log_create(PL_API_VER, &lp);
+				if (!log) return;
+				const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
+				d3d = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
+				if (!d3d) return;
+				gpu = d3d->gpu;
+				if (!gpu) return;
+				dispatch = pl_dispatch_create(log, gpu);
+			}
+
+			void AssertReady() const
+			{
+				Assert::IsNotNull(log, L"pl_log_create failed");
+				Assert::IsNotNull(d3d, L"D3D11 pl_d3d11_create failed");
+				Assert::IsNotNull(gpu, L"pl_d3d11->gpu null");
+				Assert::IsNotNull(dispatch, L"pl_dispatch_create failed");
+			}
+
+			void AssertCleanLog() const
+			{
+				Assert::IsTrue(capturedLog.empty(),
+					WMsg("Unexpected libplacebo warning/error log: %s", capturedLog.c_str()).c_str());
+			}
+
+			~ScopedGpuCtx()
+			{
+				if (dispatch) pl_dispatch_destroy(&dispatch);
+				if (d3d) ::vpv::tests::DetachCacheAndDestroyD3d11(&d3d);
+				if (log) pl_log_destroy(&log);
+			}
+		};
+
+		ScopedGpuCtx ctx;
+		ctx.AssertReady();
+		pl_gpu gpu = ctx.gpu;
+		pl_dispatch dispatch = ctx.dispatch;
 
 		const ShallowDofScene sc = BuildShallowDofScene();
 		const int cw = (sc.w + kCanonicalBlockPx - 1) / kCanonicalBlockPx;
@@ -670,9 +765,11 @@ public:
 		TdV2ReferenceEngine lumaRef(cfg);
 		const FrameProcessResult lumaRefRes = lumaRef.ProcessFrame(li);
 		TdV2GpuEngine lumaGpu(cfg);
+		ScopedLumaRelease lumaGpuGuard(gpu, lumaGpu);
 		const GpuProcessResult lumaGpuRes = lumaGpu.ProcessFrame(gpu, dispatch, li, nullptr);
+		Assert::IsTrue(lumaGpuRes.succeeded && lumaGpuRes.dispatchCount > 0, L"Luma GPU must succeed with > 0 dispatches");
 		const double lumaDiff = ComputeMaxAbsDiffRect(lumaRefRes.outputY, lumaGpuRes.outputY, 0, 0, sc.w, sc.h);
-		Assert::IsTrue(lumaDiff < 1e-2, WMsg("Luma reference vs WARP diff %.5f >= 1e-2", lumaDiff).c_str());
+		Assert::IsTrue(lumaDiff <= 1e-3, WMsg("Luma reference vs WARP diff %.6f > 1e-3", lumaDiff).c_str());
 		Assert::IsNotNull(lumaGpu.LastLumaFocusMapTex(), L"Luma GPU must export LastLumaFocusMapTex()");
 
 		const uint64_t lumaActual = lumaGpu.AllocatedPersistentVramBytes();
@@ -708,6 +805,7 @@ public:
 		TdV2ChromaEngine chRefStandalone(cfg);
 		const ChromaProcessResult chRefNoReuse = chRefStandalone.ProcessFrame(ci);
 		TdV2ChromaGpuEngine chGpuStandalone(cfg);
+		ScopedChromaRelease chGpuStandaloneGuard(gpu, chGpuStandalone);
 		const ChromaGpuProcessResult chGpuNoReuse = chGpuStandalone.ProcessChromaPlanes(gpu, dispatch, ci, nullptr);
 		Assert::IsFalse(chRefNoReuse.reusedLumaFocusMap, L"Standalone Chroma reference must report reusedLumaFocusMap == false");
 		Assert::IsFalse(chGpuNoReuse.reusedLumaFocusMap, L"Standalone Chroma GPU must report reusedLumaFocusMap == false");
@@ -718,6 +816,7 @@ public:
 		TdV2ChromaEngine chRefReuseEng(cfg);
 		const ChromaProcessResult chRefReuse = chRefReuseEng.ProcessFrame(ciReuse);
 		TdV2ChromaGpuEngine chGpuReuseEng(cfg);
+		ScopedChromaRelease chGpuReuseGuard(gpu, chGpuReuseEng);
 		const ChromaGpuProcessResult chGpuReuse = chGpuReuseEng.ProcessChromaPlanes(gpu, dispatch, ciReuse, nullptr);
 
 		Assert::IsTrue(chRefReuse.reusedLumaFocusMap, L"Chroma reference must report reusedLumaFocusMap == true");
@@ -726,14 +825,20 @@ public:
 			WMsg("Chroma reuse dispatches (%d) must be strictly < standalone (%d)",
 			     chGpuReuse.dispatchCount, chGpuNoReuse.dispatchCount).c_str());
 
+		const double chBound = Tests::TdV2ChromaParity::DerivedChromaFp32ParityBound(
+			2,
+			Tests::TdV2ChromaParity::ChromaStatsOf({
+				&sc.curRecCb, &sc.curRecCr, &sc.curCleanCb, &sc.curCleanCr,
+				&sc.refPrevCleanCb, &sc.refPrevCleanCr, &sc.refNextCleanCb, &sc.refNextCleanCr }),
+			Tests::TdV2ChromaParity::ChromaPooledCellSamples(cfg, 2, 2));
 		const double chNoReuseDiffCb = ComputeMaxAbsDiffRect(chRefNoReuse.outputCb, chGpuNoReuse.outputCb, 0, 0, sc.w / 2, sc.h / 2);
 		const double chNoReuseDiffCr = ComputeMaxAbsDiffRect(chRefNoReuse.outputCr, chGpuNoReuse.outputCr, 0, 0, sc.w / 2, sc.h / 2);
 		const double chReuseDiffCb = ComputeMaxAbsDiffRect(chRefReuse.outputCb, chGpuReuse.outputCb, 0, 0, sc.w / 2, sc.h / 2);
 		const double chReuseDiffCr = ComputeMaxAbsDiffRect(chRefReuse.outputCr, chGpuReuse.outputCr, 0, 0, sc.w / 2, sc.h / 2);
-		Assert::IsTrue(chNoReuseDiffCb < 1e-2 && chNoReuseDiffCr < 1e-2,
-			WMsg("Standalone Chroma parity diff (%.5f, %.5f) >= 1e-2", chNoReuseDiffCb, chNoReuseDiffCr).c_str());
-		Assert::IsTrue(chReuseDiffCb < 1e-2 && chReuseDiffCr < 1e-2,
-			WMsg("Reuse Chroma parity diff (%.5f, %.5f) >= 1e-2", chReuseDiffCb, chReuseDiffCr).c_str());
+		Assert::IsTrue(chNoReuseDiffCb <= chBound && chNoReuseDiffCr <= chBound,
+			WMsg("Standalone Chroma parity diff (%.6f, %.6f) > %.6f", chNoReuseDiffCb, chNoReuseDiffCr, chBound).c_str());
+		Assert::IsTrue(chReuseDiffCb <= chBound && chReuseDiffCr <= chBound,
+			WMsg("Reuse Chroma parity diff (%.6f, %.6f) > %.6f", chReuseDiffCb, chReuseDiffCr, chBound).c_str());
 
 		// Zero-copy live GPU handoff: feed lumaGpu.LastLumaFocusMapTex() directly into ProcessChromaGpu with NULL CPU focus spans.
 		{
@@ -742,13 +847,13 @@ public:
 			const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RGBA32F);
 			Assert::IsNotNull(fmtRG32, L"RG32F format unavailable");
 			Assert::IsNotNull(fmtRGBA32, L"RGBA32F format unavailable");
-			auto makeUvTex = [&](const TdV2Plane& cb, const TdV2Plane& cr) -> pl_tex
+			auto makeUvTex = [&](const TdV2Plane& cb, const TdV2Plane& cr) -> ScopedPlTex
 			{
 				pl_tex_params tp{};
 				tp.w = cW; tp.h = cH; tp.format = fmtRG32;
 				tp.sampleable = true; tp.host_writable = true;
-				pl_tex t = pl_tex_create(gpu, &tp);
-				Assert::IsNotNull(t, L"Failed to create RG32F chroma input texture");
+				ScopedPlTex t(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(t.tex, L"Failed to create RG32F chroma input texture");
 				std::vector<float> buf(static_cast<size_t>(cW) * static_cast<size_t>(cH) * 2u);
 				for (int y = 0; y < cH; ++y)
 				{
@@ -760,25 +865,25 @@ public:
 					}
 				}
 				pl_tex_transfer_params xp{};
-				xp.tex = t; xp.ptr = buf.data();
+				xp.tex = t.tex; xp.ptr = buf.data();
 				Assert::IsTrue(pl_tex_upload(gpu, &xp), L"Failed to upload RG32F chroma input");
 				return t;
 			};
-			pl_tex recUvTex = makeUvTex(sc.curRecCb, sc.curRecCr);
-			pl_tex cleanUvTex = makeUvTex(sc.curCleanCb, sc.curCleanCr);
-			pl_tex prevUvTex = makeUvTex(sc.refPrevCleanCb, sc.refPrevCleanCr);
-			pl_tex nextUvTex = makeUvTex(sc.refNextCleanCb, sc.refNextCleanCr);
+			ScopedPlTex recUvTex = makeUvTex(sc.curRecCb, sc.curRecCr);
+			ScopedPlTex cleanUvTex = makeUvTex(sc.curCleanCb, sc.curCleanCr);
+			ScopedPlTex prevUvTex = makeUvTex(sc.refPrevCleanCb, sc.refPrevCleanCr);
+			ScopedPlTex nextUvTex = makeUvTex(sc.refNextCleanCb, sc.refNextCleanCr);
 
 			pl_tex_params outDeltaP{};
 			outDeltaP.w = cW; outDeltaP.h = cH; outDeltaP.format = fmtRG32;
 			outDeltaP.sampleable = true; outDeltaP.storable = true; outDeltaP.host_readable = true;
-			pl_tex outDeltaTex = pl_tex_create(gpu, &outDeltaP);
+			ScopedPlTex outDeltaTex(gpu, pl_tex_create(gpu, &outDeltaP));
 			pl_tex_params outUvP{};
 			outUvP.w = cW; outUvP.h = cH; outUvP.format = fmtRGBA32;
 			outUvP.sampleable = true; outUvP.storable = true; outUvP.host_readable = true;
-			pl_tex outUvTex = pl_tex_create(gpu, &outUvP);
-			Assert::IsNotNull(outDeltaTex, L"Failed to create outCodedDeltaTex");
-			Assert::IsNotNull(outUvTex, L"Failed to create outDeliveredUvTex");
+			ScopedPlTex outUvTex(gpu, pl_tex_create(gpu, &outUvP));
+			Assert::IsNotNull(outDeltaTex.tex, L"Failed to create outCodedDeltaTex");
+			Assert::IsNotNull(outUvTex.tex, L"Failed to create outDeliveredUvTex");
 
 			ChromaGpuInput gIn;
 			gIn.seq = 1;
@@ -808,6 +913,7 @@ public:
 			gOut.outDeliveredUvTex = outUvTex;
 			gOut.readbackCellDiagnostics = true;
 			TdV2ChromaGpuEngine chGpuZeroCopy(cfg);
+			ScopedChromaRelease chGpuZeroCopyGuard(gpu, chGpuZeroCopy);
 			const bool okZc = chGpuZeroCopy.ProcessChromaGpu(gpu, dispatch, gIn, gOut, nullptr);
 			Assert::IsTrue(okZc && gOut.succeeded, WMsg("Zero-copy ProcessChromaGpu failed: %s", gOut.lastError.c_str()).c_str());
 			Assert::IsTrue(gOut.reusedLumaFocusMap, L"Zero-copy ProcessChromaGpu must report reusedLumaFocusMap == true");
@@ -829,16 +935,8 @@ public:
 					zcDiffCr = (std::max)(zcDiffCr, std::fabs(static_cast<double>(dlUv[i * 4u + 1u]) - chRefReuse.outputCr.at(x, y)));
 				}
 			}
-			Assert::IsTrue(zcDiffCb < 1e-2 && zcDiffCr < 1e-2,
-				WMsg("Zero-copy GPU focus-map handoff parity diff (%.5f, %.5f) >= 1e-2", zcDiffCb, zcDiffCr).c_str());
-
-			chGpuZeroCopy.Release(gpu);
-			pl_tex_destroy(gpu, &outUvTex);
-			pl_tex_destroy(gpu, &outDeltaTex);
-			pl_tex_destroy(gpu, &nextUvTex);
-			pl_tex_destroy(gpu, &prevUvTex);
-			pl_tex_destroy(gpu, &cleanUvTex);
-			pl_tex_destroy(gpu, &recUvTex);
+			Assert::IsTrue(zcDiffCb <= chBound && zcDiffCr <= chBound,
+				WMsg("Zero-copy GPU focus-map handoff parity diff (%.6f, %.6f) > %.6f", zcDiffCb, zcDiffCr, chBound).c_str());
 		}
 
 		const uint64_t chEst = TdV2ChromaGpuEngine::EstimatedPersistentVramBytes(
@@ -846,12 +944,7 @@ public:
 		Assert::IsTrue(chEst >= chGpuStandalone.AllocatedPersistentVramBytes(), L"Chroma standalone VRAM est < actual");
 		Assert::IsTrue(chEst >= chGpuReuseEng.AllocatedPersistentVramBytes(), L"Chroma reuse VRAM est < actual");
 
-		chGpuStandalone.Release(gpu);
-		chGpuReuseEng.Release(gpu);
-		lumaGpu.Release(gpu);
-		pl_dispatch_destroy(&dispatch);
-		::vpv::tests::DetachCacheAndDestroyD3d11(&d3d);
-		pl_log_destroy(&log);
+		ctx.AssertCleanLog();
 	}
 };
 } // namespace Tests

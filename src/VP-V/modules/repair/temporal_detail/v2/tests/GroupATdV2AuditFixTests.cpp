@@ -57,8 +57,20 @@ namespace GroupATdV2AuditFixNs
 {
 	constexpr double kPi = 3.14159265358979323846;
 
+	static bool IsLibplaceboSlowTimingNote(std::string line)
+	{
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+			line.pop_back();
+		static const std::string kSlow = "(slow!)";
+		return line.compare(0, 6, "Spent ") == 0
+			&& line.find(" ms ") != std::string::npos
+			&& line.size() >= kSlow.size()
+			&& line.compare(line.size() - kSlow.size(), kSlow.size(), kSlow) == 0;
+	}
+
 	struct WarpContext
 	{
+		std::string capturedLog;
 		pl_log log = nullptr;
 #if defined(_WIN32)
 		pl_d3d11 d3d11 = nullptr;
@@ -66,24 +78,41 @@ namespace GroupATdV2AuditFixNs
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
 
+		static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+		{
+			if (priv != nullptr && msg != nullptr && level <= PL_LOG_WARN)
+			{
+				auto* self = static_cast<WarpContext*>(priv);
+				if (self->capturedLog.size() < 65536u)
+				{
+					self->capturedLog += msg;
+					self->capturedLog += "\n";
+				}
+			}
+		}
+
 		WarpContext()
 		{
 			pl_log_params lp = pl_log_default_params;
-			lp.log_level = PL_LOG_ERR;
+			lp.log_level = PL_LOG_WARN;
+			lp.log_cb = &WarpContext::OnPlLog;
+			lp.log_priv = this;
 			log = pl_log_create(PL_API_VER, &lp);
-			Assert::IsNotNull(log);
+			if (log == nullptr)
+				return;
 #if defined(_WIN32)
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
 			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
-			Assert::IsNotNull(d3d11);
+			if (d3d11 == nullptr)
+				return;
 			gpu = d3d11->gpu;
 #else
 			pl_gpu_dummy_params dp = pl_gpu_dummy_default_params;
 			gpu = pl_gpu_dummy_create(log, &dp);
 #endif
-			Assert::IsNotNull(gpu);
+			if (gpu == nullptr)
+				return;
 			dispatch = pl_dispatch_create(log, gpu);
-			Assert::IsNotNull(dispatch);
 		}
 
 		~WarpContext()
@@ -100,6 +129,44 @@ namespace GroupATdV2AuditFixNs
 			if (log)
 				pl_log_destroy(&log);
 		}
+
+		void AssertReady() const
+		{
+			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+#if defined(_WIN32)
+			Assert::IsNotNull(d3d11, L"pl_d3d11_create failed on WARP");
+#endif
+			Assert::IsNotNull(gpu, L"WARP pl_gpu is null");
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP");
+		}
+
+		void AssertCleanLog(const char* context = nullptr) const
+		{
+			std::string remaining;
+			size_t pos = 0;
+			while (pos < capturedLog.size())
+			{
+				size_t nl = capturedLog.find('\n', pos);
+				if (nl == std::string::npos)
+					nl = capturedLog.size();
+				std::string line = capturedLog.substr(pos, nl - pos);
+				pos = (nl < capturedLog.size()) ? (nl + 1) : nl;
+				if (!line.empty() && !IsLibplaceboSlowTimingNote(line))
+				{
+					remaining += line;
+					remaining += "\n";
+				}
+			}
+			if (!remaining.empty())
+			{
+				const std::string msg = (context != nullptr ? (std::string(context) + ": ") : std::string())
+					+ "libplacebo logged warning/error:\n" + remaining;
+				Assert::Fail(std::wstring(msg.begin(), msg.end()).c_str());
+			}
+		}
+
+		WarpContext(const WarpContext&) = delete;
+		WarpContext& operator=(const WarpContext&) = delete;
 	};
 
 	struct OwnedTex
@@ -616,6 +683,7 @@ public:
 
 		// 2. End-to-end CPU + GPU RealTime bilinear half-pel (0.5, 0.5) crisp peak recovery vs genuinely blurry ref negative control.
 		WarpContext wc;
+		wc.AssertReady();
 		VpSkeleton::PlTexBackend backend(wc.gpu);
 		const int w = 64, h = 64, cellPx = 16;
 		const int cw = w / cellPx, ch = h / cellPx;
@@ -745,6 +813,7 @@ public:
 		Assert::IsTrue(interiorMse(gpuOut, curTrue) < 0.78 * mseIn,
 			L"M4-07 GPU: Half-pel bilinear crisp peaks must recover detail without false blur/focus veto");
 		gpuEng.Release(wc.gpu);
+		wc.AssertCleanLog("M4_07_HalfPelBilinearAndBicubicBandWarpVarianceGainNoFalseBlurOrFocusVeto_GpuWarp");
 	}
 
 	// =========================================================================
@@ -758,6 +827,7 @@ public:
 	{
 		using namespace GroupATdV2AuditFixNs;
 		WarpContext wc;
+		wc.AssertReady();
 		VpSkeleton::PlTexBackend backend(wc.gpu);
 		const int w = 96, h = 64, cellPx = 16;
 		const int cw = w / cellPx, ch = h / cellPx;
@@ -940,6 +1010,7 @@ public:
 
 			engRing.Release(wc.gpu);
 		}
+		wc.AssertCleanLog("M4_06_BandRingProjectiveKeystoneFallbackAndPrepackedGpuShearCommutatorGuard_GpuWarp");
 	}
 
 	// =========================================================================
@@ -953,6 +1024,7 @@ public:
 	{
 		using namespace GroupATdV2AuditFixNs;
 		WarpContext wc;
+		wc.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = 16;
 		const int cw = w / cellPx, ch = h / cellPx;
 
@@ -1026,6 +1098,7 @@ public:
 		Assert::AreEqual(0.0, outGap.at(8, 8), 1e-6, L"M4-09: Sequence-gap expiry must zero output delta");
 
 		lc.Reset(wc.gpu);
+		wc.AssertCleanLog("M4_09_GpuLateCarryPackedAtlasSequenceGapExpiryAndFastObjectZeroing_GpuWarp");
 	}
 
 	// =========================================================================
@@ -1043,6 +1116,7 @@ public:
 		Assert::AreEqual(6, TdV2GpuEngine::kBandRingSlots, L"Pinned invariant: kBandRingSlots must equal DelayBudget::kDesignDepth + 2 == 6");
 
 		WarpContext wc;
+		wc.AssertReady();
 		const int w = 96, h = 64;
 		const int cw = w / 2, ch = h / 2;
 		const int mcw = w / 16, mch = h / 16;
@@ -1299,6 +1373,357 @@ public:
 			L"M4-05 Live GPU: Bottom 34% of 2.39:1 letterbox active picture must receive repair, never fail-closed faceMask=1");
 
 		conn.Release(wc.gpu);
+		wc.AssertCleanLog("M4_01_M4_02_M4_04_M4_05_LiveHostMotionTrustFwdInversionDeJudderAndLetterboxRepair_GpuWarp");
+	}
+
+	BEGIN_TEST_METHOD_ATTRIBUTE(M4_06_07_UncachedParityAndShearHaloNegativeControl_GpuWarp)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(M4_06_07_UncachedParityAndShearHaloNegativeControl_GpuWarp)
+	{
+		using namespace GroupATdV2AuditFixNs;
+
+		struct CheckedWarpCtx
+		{
+			std::string capturedLog;
+			WarpContext base;
+			pl_gpu gpu = nullptr;
+			pl_dispatch dispatch = nullptr;
+
+			static void LogCb(void* priv, enum pl_log_level level, const char* msg)
+			{
+				if (level > PL_LOG_WARN || !priv || !msg)
+					return;
+				const std::string s(msg);
+				if (s.find("Spent ") != std::string::npos &&
+				    s.find(" ms ") != std::string::npos &&
+				    s.find("(slow!)") != std::string::npos)
+					return;
+				auto* out = static_cast<std::string*>(priv);
+				if (!out->empty())
+					out->push_back('\n');
+				out->append(s);
+			}
+
+			CheckedWarpCtx()
+			{
+				gpu = base.gpu;
+				dispatch = base.dispatch;
+				if (base.log != nullptr)
+				{
+					pl_log_params lp = pl_log_default_params;
+					lp.log_level = PL_LOG_WARN;
+					lp.log_cb = &LogCb;
+					lp.log_priv = &capturedLog;
+					pl_log_update(base.log, &lp);
+				}
+			}
+
+			void AssertReady() const
+			{
+				Assert::IsNotNull(base.log, L"pl_log_create failed");
+				Assert::IsNotNull(gpu, L"gpu is null");
+				Assert::IsNotNull(dispatch, L"pl_dispatch_create failed");
+			}
+
+			void AssertCleanLog() const
+			{
+				const std::wstring wmsg(capturedLog.begin(), capturedLog.end());
+				Assert::IsTrue(capturedLog.empty(),
+					(L"Unexpected libplacebo warning/error: " + wmsg).c_str());
+			}
+		};
+
+		CheckedWarpCtx wc;
+		wc.AssertReady();
+		VpSkeleton::PlTexBackend backend(wc.gpu);
+
+		auto maxAbsDiff = [](const TdV2Plane& a, const TdV2Plane& b) -> double {
+			double m = 0.0;
+			for (size_t i = 0; i < a.v.size(); ++i)
+				m = (std::max)(m, std::fabs(a.v[i] - b.v[i]));
+			return m;
+		};
+
+		// 1. M4-06 Part A & Part B uncached parity (enableBandRingCache = false) + zero-shear halo negative control.
+		{
+			const int w = 96, h = 64, cellPx = 16;
+			const int cw = w / cellPx, ch = h / cellPx;
+			const ActiveRect full = ActiveRect::Full(w, h);
+
+			Config cfgRing = MakeRealTime4k60Preset(Mode::On);
+			cfgRing.enableNorm16RealTimeBands = false;
+			cfgRing.enableCarryForward = false;
+			Config cfgUncached = cfgRing;
+			cfgUncached.enableBandRingCache = false;
+
+			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+			Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
+				TdV2GpuEngine::ArenaRequestsForConfig(wc.gpu, w, h, cfgRing), VpSkeleton::Tier::T2)));
+
+			// Part A: projective keystone uncached baseline matches ring fallback exactly.
+			{
+				const TdV2Plane master = RenderTexturedMaster(w, h, 0.0, 0.0);
+				const auto fM = PlaneToFloats(master);
+				OwnedTex tCur(wc.gpu), tRefA(wc.gpu), tRefB(wc.gpu), tOutRing(wc.gpu), tOutUnc(wc.gpu);
+				tCur.tex = CreateFloatTex(wc.gpu, w, h, 1, false, fM.data());
+				tRefA.tex = CreateFloatTex(wc.gpu, w, h, 1, false, fM.data());
+				tRefB.tex = CreateFloatTex(wc.gpu, w, h, 1, false, fM.data());
+				tOutRing.tex = CreateFloatTex(wc.gpu, w, h, 1, true, nullptr);
+				tOutUnc.tex = CreateFloatTex(wc.gpu, w, h, 1, true, nullptr);
+
+				const CellMotionField camMv = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Camera);
+				Homography3x3 hKeystone{};
+				hKeystone.valid = true;
+				hKeystone.h[0] = 1.0; hKeystone.h[4] = 1.0; hKeystone.h[6] = 0.002; hKeystone.h[8] = 1.0;
+
+				TdV2GpuEngine engRing(cfgRing), engUnc(cfgUncached);
+				ScopedGpuRelease<TdV2GpuEngine> gRing{ &engRing, wc.gpu }, gUnc{ &engUnc, wc.gpu };
+				arena.BeginFrame();
+				Assert::IsTrue(engRing.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 10u, tRefA.tex, full, 10, &arena));
+				Assert::IsTrue(engRing.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 12u, tRefB.tex, full, 10, &arena));
+
+				GpuFrameInput gi{};
+				gi.seq = 11u; gi.w = w; gi.h = h; gi.activeRect = full;
+				gi.receivedYTex = tCur.tex; gi.cleanYTex = tCur.tex;
+				gi.hasCleanSplit = true; gi.hasStepPrior = true; gi.estimatedStepDelta = 12.0;
+				gi.prevPeak.cleanTex = tRefA.tex; gi.prevPeak.cleanSeq = 10u; gi.prevPeak.motion = &camMv; gi.prevPeak.cameraHomography = hKeystone;
+				gi.nextPeak.cleanTex = tRefB.tex; gi.nextPeak.cleanSeq = 12u; gi.nextPeak.motion = &camMv; gi.nextPeak.cameraHomography = hKeystone;
+
+				GpuFrameOutput goRing{}, goUnc{};
+				goRing.outputYTex = tOutRing.tex;
+				goUnc.outputYTex = tOutUnc.tex;
+				arena.BeginFrame();
+				Assert::IsTrue(engRing.ProcessFrameGpu(wc.gpu, wc.dispatch, gi, goRing, &arena) && goRing.succeeded);
+				arena.BeginFrame();
+				Assert::IsTrue(engUnc.ProcessFrameGpu(wc.gpu, wc.dispatch, gi, goUnc, &arena) && goUnc.succeeded);
+				Assert::AreEqual(uint64_t(0u), goUnc.bandRingServedRefs, L"cfgUncached must never serve from bandRing_");
+
+				TdV2Plane pRing, pUnc;
+				Assert::IsTrue(TdV2::Gpu::Detail::DownloadPlaneR32F(wc.gpu, tOutRing.tex, w, h, pRing));
+				Assert::IsTrue(TdV2::Gpu::Detail::DownloadPlaneR32F(wc.gpu, tOutUnc.tex, w, h, pUnc));
+				Assert::AreEqual(0.0, maxAbsDiff(pRing, pUnc), 1e-6,
+					L"M4-06 Part A: projective keystone fallback must match cfgUncached bit-for-bit");
+			}
+
+			// Part B: uncached background parity (<= 1e-3) + zero-shear negative control bleeding > 10.0 codes into adjacent background.
+			{
+				const int bw = 160, bh = 64;
+				const int bcw = bw / cellPx, bch = bh / cellPx;
+				const ActiveRect bFull = ActiveRect::Full(bw, bh);
+
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arenaB(backend);
+				Assert::IsTrue(arenaB.Reserve(VpSkeleton::PlanArena(
+					TdV2GpuEngine::ArenaRequestsForConfig(wc.gpu, bw, bh, cfgRing), VpSkeleton::Tier::T2)));
+
+				auto makeScene = [&](int fgX0) -> TdV2Plane {
+					TdV2Plane p(bw, bh, 200.0);
+					for (int y = 0; y < bh; ++y)
+						for (int x = 0; x < bw; ++x)
+							p.at(x, y) = 200.0 + 18.0 * std::sin(2.0 * kPi * x / 5.0) * std::cos(2.0 * kPi * y / 6.0);
+					for (int y = 16; y < 48; ++y)
+						for (int x = fgX0; x < fgX0 + 32; ++x)
+							if (x >= 0 && x < bw)
+								p.at(x, y) = 860.0;
+					return p;
+				};
+
+				// Place foreground at cx in [5..6] (fgX0 = 80, prev = 72, next = 88) so rigid background cx = 0's
+				// 5x5 L-band pool (cx <= 2, x <= 47) clears the half-res L-band kernel (16 px) strictly (47 + 17 < 72).
+				const TdV2Plane curTrue = makeScene(80);
+				const TdV2Plane prevRef = makeScene(72);
+				const TdV2Plane nextRef = makeScene(88);
+				TdV2Plane curNoisy = curTrue;
+				std::mt19937 rng(406u);
+				std::normal_distribution<double> nz(0.0, 4.0);
+				for (int y = 0; y < bh; ++y)
+					for (int x = 0; x < 16; ++x)
+						curNoisy.at(x, y) += nz(rng);
+
+				std::vector<float> mvAtlas(static_cast<size_t>(3 * bcw * bch * 4), 0.0f);
+				std::vector<float> mvZeroShear(static_cast<size_t>(3 * bcw * bch * 4), 0.0f);
+				std::vector<float> mmAtlas(static_cast<size_t>(3 * bcw * bch * 4), 0.0f);
+				for (int slot = 0; slot < 3; ++slot)
+				{
+					const float fgVx = (slot == 1) ? 8.0f : -8.0f;
+					for (int cy = 0; cy < bch; ++cy)
+					{
+						for (int cx = 0; cx < bcw; ++cx)
+						{
+							const bool isFg = (cx >= 5 && cx <= 6 && cy >= 1 && cy <= 2);
+							const float vx = isFg ? fgVx : 0.0f;
+							const size_t idx = (static_cast<size_t>(cy) * static_cast<size_t>(3 * bcw) + static_cast<size_t>(slot * bcw + cx)) * 4u;
+							mvAtlas[idx + 0] = vx;
+							mvAtlas[idx + 2] = vx;
+							mmAtlas[idx + 0] = static_cast<float>(RegionMotionClass::Camera);
+							mmAtlas[idx + 1] = 1.0f;
+							mmAtlas[idx + 2] = 1.0f;
+						}
+					}
+				}
+
+				const auto fCur = PlaneToFloats(curNoisy), fPrev = PlaneToFloats(prevRef), fNext = PlaneToFloats(nextRef);
+				OwnedTex tCur(wc.gpu), tPrev(wc.gpu), tNext(wc.gpu), tMv(wc.gpu), tMvZero(wc.gpu), tMm(wc.gpu);
+				OwnedTex tOutRing(wc.gpu), tOutUnc(wc.gpu), tOutZeroShear(wc.gpu);
+				tCur.tex = CreateFloatTex(wc.gpu, bw, bh, 1, false, fCur.data());
+				tPrev.tex = CreateFloatTex(wc.gpu, bw, bh, 1, false, fPrev.data());
+				tNext.tex = CreateFloatTex(wc.gpu, bw, bh, 1, false, fNext.data());
+				tMv.tex = CreateFloatTex(wc.gpu, 3 * bcw, bch, 4, false, mvAtlas.data());
+				tMvZero.tex = CreateFloatTex(wc.gpu, 3 * bcw, bch, 4, false, mvZeroShear.data());
+				tMm.tex = CreateFloatTex(wc.gpu, 3 * bcw, bch, 4, false, mmAtlas.data());
+				tOutRing.tex = CreateFloatTex(wc.gpu, bw, bh, 1, true, nullptr);
+				tOutUnc.tex = CreateFloatTex(wc.gpu, bw, bh, 1, true, nullptr);
+				tOutZeroShear.tex = CreateFloatTex(wc.gpu, bw, bh, 1, true, nullptr);
+
+				// Disable frame-global EB shrinkage so gating out the 4 shear foreground cells in engRing
+				// does not perturb the frame-level tau^2 denominator on the unaffected rigid background cx = 0.
+				Config cfgNoEvRing = cfgRing;
+				cfgNoEvRing.enableEvidenceMotionGate = false;
+				cfgNoEvRing.enableEmpiricalBayesShrinkage = false;
+				Config cfgNoEvUnc = cfgUncached;
+				cfgNoEvUnc.enableEvidenceMotionGate = false;
+				cfgNoEvUnc.enableEmpiricalBayesShrinkage = false;
+
+				TdV2GpuEngine engRing(cfgNoEvRing), engUnc(cfgNoEvUnc), engZero(cfgNoEvRing);
+				ScopedGpuRelease<TdV2GpuEngine> gRing{ &engRing, wc.gpu }, gUnc{ &engUnc, wc.gpu }, gZero{ &engZero, wc.gpu };
+				arenaB.BeginFrame();
+				Assert::IsTrue(engRing.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 20u, tPrev.tex, bFull, 10, &arenaB));
+				Assert::IsTrue(engRing.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 22u, tNext.tex, bFull, 10, &arenaB));
+				arenaB.BeginFrame();
+				Assert::IsTrue(engZero.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 20u, tPrev.tex, bFull, 10, &arenaB));
+				Assert::IsTrue(engZero.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 22u, tNext.tex, bFull, 10, &arenaB));
+
+				GpuFrameInput gi{};
+				gi.seq = 21u; gi.w = bw; gi.h = bh; gi.activeRect = bFull;
+				gi.receivedYTex = tCur.tex; gi.cleanYTex = tCur.tex;
+				gi.hasCleanSplit = true; gi.hasStepPrior = true; gi.estimatedStepDelta = 16.0;
+				gi.prevPeak.cleanTex = tPrev.tex; gi.prevPeak.cleanSeq = 20u;
+				gi.nextPeak.cleanTex = tNext.tex; gi.nextPeak.cleanSeq = 22u;
+				gi.motionVecTex = tMv.tex; gi.motionMetaTex = tMm.tex;
+
+				GpuFrameOutput goRing{}, goUnc{}, goZero{};
+				goRing.outputYTex = tOutRing.tex;
+				goUnc.outputYTex = tOutUnc.tex;
+				goZero.outputYTex = tOutZeroShear.tex;
+
+				arenaB.BeginFrame();
+				Assert::IsTrue(engRing.ProcessFrameGpu(wc.gpu, wc.dispatch, gi, goRing, &arenaB) && goRing.succeeded);
+				arenaB.BeginFrame();
+				Assert::IsTrue(engUnc.ProcessFrameGpu(wc.gpu, wc.dispatch, gi, goUnc, &arenaB) && goUnc.succeeded);
+				Assert::AreEqual(uint64_t(0u), goUnc.bandRingServedRefs, L"cfgUncached Part B must have bandRingServedRefs == 0");
+
+				GpuFrameInput giZero = gi;
+				giZero.motionVecTex = tMvZero.tex;
+				arenaB.BeginFrame();
+				Assert::IsTrue(engZero.ProcessFrameGpu(wc.gpu, wc.dispatch, giZero, goZero, &arenaB) && goZero.succeeded);
+
+				TdV2Plane pRing, pUnc, pZero;
+				Assert::IsTrue(TdV2::Gpu::Detail::DownloadPlaneR32F(wc.gpu, tOutRing.tex, bw, bh, pRing));
+				Assert::IsTrue(TdV2::Gpu::Detail::DownloadPlaneR32F(wc.gpu, tOutUnc.tex, bw, bh, pUnc));
+				Assert::IsTrue(TdV2::Gpu::Detail::DownloadPlaneR32F(wc.gpu, tOutZeroShear.tex, bw, bh, pZero));
+
+				double maxBgDiff = 0.0;
+				for (int y = 8; y < bh - 8; ++y)
+					for (int x = 0; x < 16; ++x)
+						maxBgDiff = (std::max)(maxBgDiff, std::fabs(pRing.at(x, y) - pUnc.at(x, y)));
+				Assert::IsTrue(maxBgDiff <= 1e-3,
+					L"M4-06 Part B: warm bandRing_ rigid background must match cfgUncached within <= 1e-3");
+
+				double maxZeroShearBleed = 0.0;
+				for (int y = 20; y < 44; ++y)
+					for (int x = 74; x <= 79; ++x)
+						maxZeroShearBleed = (std::max)(maxZeroShearBleed, std::fabs(pZero.at(x, y) - curNoisy.at(x, y)));
+				Assert::IsTrue(maxZeroShearBleed > 10.0,
+					L"M4-06 negative control: zero-shear MV atlas on 860.0 foreground block must bleed > 10.0 codes into x in [74..79]");
+			}
+		}
+
+		// 2. M4-07 half-pel bilinear scene: explicit CPU==GPU parity (<= 2e-3) and dispatchCount > 0.
+		{
+			const int w = 64, h = 64, cellPx = 16;
+			const int cw = w / cellPx, ch = h / cellPx;
+			const ActiveRect full = ActiveRect::Full(w, h);
+
+			auto renderHalfPelMaster = [&](double shiftX, double shiftY) -> TdV2Plane {
+				TdV2Plane p(w, h, 0.0);
+				for (int y = 0; y < h; ++y)
+				{
+					for (int x = 0; x < w; ++x)
+					{
+						const double sx = static_cast<double>(x) - shiftX;
+						const double sy = static_cast<double>(y) - shiftY;
+						const double v = 512.0
+							+ 45.0 * std::sin(2.0 * kPi * sx / 7.2) * std::cos(2.0 * kPi * sy / 7.8)
+							+ 12.0 * std::cos(2.0 * kPi * (sx / 4.2 - sy / 4.6));
+						p.at(x, y) = (std::max)(64.0, (std::min)(940.0, v));
+					}
+				}
+				return p;
+			};
+
+			const TdV2Plane curTrue = renderHalfPelMaster(0.0, 0.0);
+			const TdV2Plane refPrevCrisp = renderHalfPelMaster(0.5, 0.5);
+			const TdV2Plane refNextCrisp = renderHalfPelMaster(-0.5, -0.5);
+			std::mt19937 rng(407u);
+			std::normal_distribution<double> qn(0.0, 6.5);
+			TdV2Plane curValley = curTrue;
+			for (size_t i = 0; i < curValley.v.size(); ++i)
+				curValley.v[i] += qn(rng);
+
+			const CellMotionField mvPrev = CellMotionField::Uniform(cw, ch, 0.5, 0.5, 0.5, 0.5, RegionMotionClass::Camera);
+			const CellMotionField mvNext = CellMotionField::Uniform(cw, ch, -0.5, -0.5, -0.5, -0.5, RegionMotionClass::Camera);
+
+			Config cfg = MakeRealTime4k60Preset(Mode::On);
+			cfg.enableBandRingCache = false;
+			cfg.enableNorm16RealTimeBands = false;
+			cfg.enableBilinearHardwareWarp = true;
+			cfg.enableAsymmetricBlindC = true;
+			cfg.enableRegionTailoring = true;
+			cfg.bokehMatchDelta = 0.35;
+			cfg.enableCarryForward = false;
+
+			TdV2ReferenceEngine cpuEng(cfg);
+			FrameProcessInput ciCrisp{};
+			ciCrisp.seq = 1u;
+			ciCrisp.receivedY = curValley;
+			ciCrisp.cleanY = curValley;
+			ciCrisp.hasCleanSplit = true;
+			ciCrisp.hasStepPrior = true;
+			ciCrisp.estimatedStepDelta = 22.0;
+			ciCrisp.prevPeak = { &refPrevCrisp, &mvPrev, false };
+			ciCrisp.nextPeak = { &refNextCrisp, &mvNext, false };
+			const FrameProcessResult cpuCrispRes = cpuEng.ProcessFrame(ciCrisp);
+
+			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+			Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
+				TdV2GpuEngine::ArenaRequestsForConfig(wc.gpu, w, h, cfg), VpSkeleton::Tier::T2)));
+			TdV2GpuEngine gpuEng(cfg);
+			ScopedGpuRelease<TdV2GpuEngine> gpuEngGuard{ &gpuEng, wc.gpu };
+			const auto fCur = PlaneToFloats(curValley), fP = PlaneToFloats(refPrevCrisp), fN = PlaneToFloats(refNextCrisp);
+			OwnedTex tCur(wc.gpu), tP(wc.gpu), tN(wc.gpu), tOut(wc.gpu);
+			tCur.tex = CreateFloatTex(wc.gpu, w, h, 1, false, fCur.data());
+			tP.tex = CreateFloatTex(wc.gpu, w, h, 1, false, fP.data());
+			tN.tex = CreateFloatTex(wc.gpu, w, h, 1, false, fN.data());
+			tOut.tex = CreateFloatTex(wc.gpu, w, h, 1, true, nullptr);
+
+			GpuFrameInput gi{};
+			gi.seq = 1u; gi.w = w; gi.h = h; gi.activeRect = full;
+			gi.receivedYTex = tCur.tex; gi.cleanYTex = tCur.tex;
+			gi.hasCleanSplit = true; gi.hasStepPrior = true; gi.estimatedStepDelta = 22.0;
+			gi.prevPeak.cleanTex = tP.tex; gi.prevPeak.motion = &mvPrev;
+			gi.nextPeak.cleanTex = tN.tex; gi.nextPeak.motion = &mvNext;
+			GpuFrameOutput go{};
+			go.outputYTex = tOut.tex;
+			arena.BeginFrame();
+			Assert::IsTrue(gpuEng.ProcessFrameGpu(wc.gpu, wc.dispatch, gi, go, &arena) && go.succeeded);
+			Assert::IsTrue(go.dispatchCount > 0, L"M4-07 GPU: dispatchCount must be > 0");
+			TdV2Plane gpuOut;
+			Assert::IsTrue(TdV2::Gpu::Detail::DownloadPlaneR32F(wc.gpu, tOut.tex, w, h, gpuOut));
+			Assert::IsTrue(maxAbsDiff(cpuCrispRes.outputY, gpuOut) <= 2e-3,
+				L"M4-07: CPU==GPU parity on ciCrisp half-pel bilinear scene must stay <= 2e-3");
+		}
+
+		wc.AssertCleanLog();
 	}
 };
 } // namespace Tests

@@ -2894,6 +2894,124 @@ namespace TdV2SchedulerConfigNs
 			Assert::IsFalse(refCfg.enableNorm16RealTimeBands || refCfg.enableHalfResLowBandSplit,
 				L"Negative control: Preset::Reference keeps full-precision Reference band configuration");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(BuildTdV2ConfigPinsPhase2ADisableBandRingAt4kAndPhase2BAuto4k60Flags)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BuildTdV2ConfigPinsPhase2ADisableBandRingAt4kAndPhase2BAuto4k60Flags)
+		{
+			TdV2RuntimeSettings rtOn;
+			rtOn.mode = Mode::On;
+			rtOn.preset = Preset::RealTime;
+			const Config rtCfg = BuildTdV2Config(rtOn, /*originalPathway=*/false);
+			Assert::IsTrue(rtCfg.mode == Mode::On && rtCfg.ModifiesPixels(),
+				L"BuildTdV2Config(RealTime, On) must be active");
+			Assert::IsTrue(rtCfg.disableBandRingAt4k,
+				L"BuildTdV2Config(RealTime, On) must enable Phase-2A disableBandRingAt4k");
+			Assert::IsTrue(rtCfg.enableAuto4k60SingleRef,
+				L"BuildTdV2Config(RealTime, On) must enable Phase-2B enableAuto4k60SingleRef");
+			Assert::IsTrue(rtCfg.enableAuto4k60LmOnly,
+				L"BuildTdV2Config(RealTime, On) must enable Phase-2B enableAuto4k60LmOnly");
+
+			// Rule-3 negative control 1: default Config{} keeps all three flags false.
+			const Config defaultCfg{};
+			Assert::IsFalse(defaultCfg.disableBandRingAt4k,
+				L"Default Config{} must keep disableBandRingAt4k == false");
+			Assert::IsFalse(defaultCfg.enableAuto4k60SingleRef,
+				L"Default Config{} must keep enableAuto4k60SingleRef == false");
+			Assert::IsFalse(defaultCfg.enableAuto4k60LmOnly,
+				L"Default Config{} must keep enableAuto4k60LmOnly == false");
+
+			// Rule-3 negative control 2: Preset::Reference keeps all three flags false.
+			TdV2RuntimeSettings refOn = rtOn;
+			refOn.preset = Preset::Reference;
+			const Config refCfg = BuildTdV2Config(refOn, /*originalPathway=*/false);
+			Assert::IsTrue(refCfg.mode == Mode::On,
+				L"BuildTdV2Config(Reference, On) must keep Mode::On");
+			Assert::IsFalse(refCfg.disableBandRingAt4k,
+				L"Preset::Reference must keep disableBandRingAt4k == false");
+			Assert::IsFalse(refCfg.enableAuto4k60SingleRef,
+				L"Preset::Reference must keep enableAuto4k60SingleRef == false");
+			Assert::IsFalse(refCfg.enableAuto4k60LmOnly,
+				L"Preset::Reference must keep enableAuto4k60LmOnly == false");
+
+			// Rule-3 negative control 3: originalPathway == true forces Mode::Off.
+			const Config origCfg = BuildTdV2Config(rtOn, /*originalPathway=*/true);
+			Assert::IsTrue(origCfg.mode == Mode::Off && !origCfg.ModifiesPixels(),
+				L"originalPathway == true must force Mode::Off and inert pixel behavior");
+
+			// PROD-10: AlignedSharpnessTracker causal OLS linear detrending checks:
+			// (a) Zero-drift asymmetric sawtooth S_t = [1.0, 0.5, 0.0] (r_t = S_t - S_{t-1}) over 60 frames vs median-centered drift control.
+			{
+				const double saw3[3] = { 1.0, 0.5, 0.0 };
+				AlignedSharpnessTracker trkSaw;
+				std::vector<double> sawScores(60u, 0.5);
+				double prevS = saw3[0];
+				double naiveMedianRunningS = 0.0;
+				for (int t = 0; t < 60; ++t)
+				{
+					const double curS = saw3[t % 3];
+					const double r = (t == 0) ? 0.0 : (curS - prevS);
+					prevS = curS;
+					AlignedSharpnessSummary sumSaw{};
+					sumSaw.valid = (t > 0);
+					sumSaw.relativeSharpnessR = r;
+					sawScores[static_cast<size_t>(t)] = trkSaw.PushPairAndBuildEvidence(
+						static_cast<uint64_t>(t), sumSaw, nullptr, false, false, 10).qualityScore;
+					if (t > 0)
+					{
+						// Asymmetric sawtooth diffs [-0.5, -0.5, +1.0] have median -0.5, so median-subtracted cumsum drifts +0.5/frame!
+						naiveMedianRunningS += (r - (-0.5));
+					}
+				}
+				Assert::IsTrue(sawScores[57] > sawScores[58] && sawScores[58] > sawScores[59],
+					L"PROD-10: OLS detrended asymmetric P=3 sawtooth must preserve strict Peak > Mid > Valley ordering at frame 60");
+				Assert::AreEqual(sawScores[15], sawScores[57], 1e-9,
+					L"PROD-10: zero-drift asymmetric P=3 sawtooth Peak score must stay drift-free across 60 frames");
+				Assert::AreEqual(sawScores[16], sawScores[58], 1e-9,
+					L"PROD-10: zero-drift asymmetric P=3 sawtooth Mid score must stay drift-free across 60 frames");
+				Assert::AreEqual(sawScores[17], sawScores[59], 1e-9,
+					L"PROD-10: zero-drift asymmetric P=3 sawtooth Valley score must stay drift-free across 60 frames");
+				const double naiveMedianScore60 = 0.5 + 0.5 * std::tanh(naiveMedianRunningS);
+				Assert::IsTrue(naiveMedianScore60 > 0.999999 && (sawScores[57] - sawScores[59]) > 0.25,
+					L"PROD-10 negative control: naive median-of-r centering saturates tanh (>0.999999) whereas OLS preserves GOP modulation");
+			}
+
+			// (b) Causal ramp -0.35 * t superimposed on P = 3 and P = 4 GOPs over 60 frames vs un-detrended collapse control.
+			for (int period = 3; period <= 4; ++period)
+			{
+				const double gop3[3] = { 1.0, 0.5, 0.0 };
+				const double gop4[4] = { 1.0, 0.45, 0.0, 0.45 };
+				AlignedSharpnessTracker trkRamp;
+				std::vector<double> rampScores(60u, 0.5);
+				double prevTotal = (period == 3) ? gop3[0] : gop4[0];
+				double rawRunningSum = 0.0;
+				for (int t = 0; t < 60; ++t)
+				{
+					const double gopVal = (period == 3) ? gop3[t % 3] : gop4[t % 4];
+					const double curTotal = gopVal - 0.35 * static_cast<double>(t);
+					const double r = (t == 0) ? 0.0 : (curTotal - prevTotal);
+					prevTotal = curTotal;
+					if (t > 0)
+						rawRunningSum += r;
+					AlignedSharpnessSummary sumRamp{};
+					sumRamp.valid = (t > 0);
+					sumRamp.relativeSharpnessR = r;
+					rampScores[static_cast<size_t>(t)] = trkRamp.PushPairAndBuildEvidence(
+						static_cast<uint64_t>(t), sumRamp, nullptr, false, false, 10).qualityScore;
+				}
+				const size_t earlyPeak = 12u; // multiple of both P=3 and P=4 inside full 12-sample OLS window
+				const size_t latePeak = 48u;  // 36 frames later (multiple of both P=3 and P=4)
+				const size_t lateValley = (period == 3) ? 50u : 50u; // 48%3==0 -> 50%3==2 (0.0); 48%4==0 -> 50%4==2 (0.0)
+				Assert::AreEqual(rampScores[earlyPeak], rampScores[latePeak], 1e-9,
+					L"PROD-10: causal OLS detrending must keep Peak score invariant under -0.35*t linear ramp on P=3 and P=4 GOPs");
+				Assert::IsTrue(rampScores[latePeak] > rampScores[lateValley] + 0.25,
+					L"PROD-10: causal OLS detrending must preserve >0.25 Peak-vs-Valley separation under -0.35*t ramp");
+				const double rawScoreEnd = 0.5 + 0.5 * std::tanh(rawRunningSum);
+				Assert::IsTrue(rawScoreEnd < 1e-6,
+					L"PROD-10 negative control: un-detrended running sum collapses to 0 under -0.35*t ramp");
+			}
+		}
 	};
 } // namespace TdV2SchedulerConfigNs
 } // namespace Tests

@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Temporal Detail v2 - P6-TD-TESTS independent oracles (tests only; D:\codex\vp-handover\p3-audit\p6-tests-b-spec.md).
+// Temporal Detail v2 - P6-TD-TESTS independent oracles (tests only; P6-TD-TESTS specification).
 // Every bar is derived in a comment from stated inputs (FP32 unit roundoff, band tap counts, norm16 LSB, settings), and
 // every test carries an in-test negative control that drives PRODUCTION code with a deliberately broken input which must
 // violate the same bar.
@@ -64,26 +64,58 @@ namespace TdV2P6OracleNs
 	// Amplitude of the uniform dither added to every reference plane by the fixtures below (mirrors TdV2GpuWarpTests Part B).
 	constexpr double kRefDither = 0.6;
 
+	static bool IsLibplaceboSlowTimingNote(std::string line)
+	{
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+			line.pop_back();
+		static const std::string kSlow = "(slow!)";
+		return line.compare(0, 6, "Spent ") == 0
+			&& line.find(" ms ") != std::string::npos
+			&& line.size() >= kSlow.size()
+			&& line.compare(line.size() - kSlow.size(), kSlow.size(), kSlow) == 0;
+	}
+
 	struct WarpCtx
 	{
+		std::string capturedLog;
 		pl_log log = nullptr;
 		pl_d3d11 d3d11 = nullptr;
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
 
+		static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+		{
+			if (priv != nullptr && msg != nullptr && level <= PL_LOG_WARN)
+			{
+				auto* self = static_cast<WarpCtx*>(priv);
+				if (self->capturedLog.size() < 65536u)
+				{
+					self->capturedLog += msg;
+					self->capturedLog += "\n";
+				}
+			}
+		}
+
 		WarpCtx()
 		{
 			pl_log_params lp = pl_log_default_params;
-			lp.log_level = PL_LOG_ERR;
+			lp.log_level = PL_LOG_WARN;
+			lp.log_cb = &WarpCtx::OnPlLog;
+			lp.log_priv = this;
 			log = pl_log_create(PL_API_VER, &lp);
-			Assert::IsNotNull(log, L"pl_log_create failed on WARP fixture");
+			if (log == nullptr)
+				return;
+
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
 			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
-			Assert::IsNotNull(d3d11, L"pl_d3d11_create (WARP) failed");
+			if (d3d11 == nullptr)
+				return;
+
 			gpu = d3d11->gpu;
-			Assert::IsNotNull(gpu, L"WARP pl_d3d11->gpu is null");
+			if (gpu == nullptr)
+				return;
+
 			dispatch = pl_dispatch_create(log, gpu);
-			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP GPU");
 		}
 
 		~WarpCtx()
@@ -94,6 +126,39 @@ namespace TdV2P6OracleNs
 				::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (log != nullptr)
 				pl_log_destroy(&log);
+		}
+
+		void AssertReady() const
+		{
+			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+			Assert::IsNotNull(d3d11, L"pl_d3d11_create (WARP) failed");
+			Assert::IsNotNull(gpu, L"WARP pl_d3d11->gpu is null");
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP");
+		}
+
+		void AssertCleanLog(const char* context = nullptr) const
+		{
+			std::string remaining;
+			size_t pos = 0;
+			while (pos < capturedLog.size())
+			{
+				size_t nl = capturedLog.find('\n', pos);
+				if (nl == std::string::npos)
+					nl = capturedLog.size();
+				std::string line = capturedLog.substr(pos, nl - pos);
+				pos = (nl < capturedLog.size()) ? (nl + 1) : nl;
+				if (!line.empty() && !IsLibplaceboSlowTimingNote(line))
+				{
+					remaining += line;
+					remaining += "\n";
+				}
+			}
+			if (!remaining.empty())
+			{
+				const std::string msg = (context != nullptr ? (std::string(context) + ": ") : std::string())
+					+ "libplacebo logged warning/error:\n" + remaining;
+				Assert::Fail(std::wstring(msg.begin(), msg.end()).c_str());
+			}
 		}
 
 		WarpCtx(const WarpCtx&) = delete;
@@ -533,6 +598,7 @@ namespace TdV2P6OracleNs
 		{
 			using namespace TdV2P6OracleNs;
 			WarpCtx ctx;
+			ctx.AssertReady();
 			const int lumaW = 96;
 			const int lumaH = 96;
 			const UvFixture fx = BuildPanFixture(lumaW, lumaH, DeliveredChromaFormat::Yuv420, SitingSpec::TopLeftType2(), 1.0, 1.0, 31000u);
@@ -675,6 +741,7 @@ namespace TdV2P6OracleNs
 				Assert::IsTrue(pdCb > bound,
 					(Msg("Negative control mode %.0f: perturbed slot-2 anchor |GPU-CPU| Cb=%.6f must exceed %.6f", mi, pdCb, bound)).c_str());
 			}
+			ctx.AssertCleanLog("K3ChromaAnchorSlotParityAgainstCpuCanvasAcrossReuseModes");
 		}
 
 		// =========================================================================================================
@@ -702,6 +769,7 @@ namespace TdV2P6OracleNs
 		{
 			using namespace TdV2P6OracleNs;
 			WarpCtx ctx;
+			ctx.AssertReady();
 			const int lumaW = 64;
 			const int lumaH = 64;
 			const int sourceBits = 10;
@@ -829,6 +897,7 @@ namespace TdV2P6OracleNs
 					}
 				}
 			}
+			ctx.AssertCleanLog("ChromaNorm16BandStorageParityAcross420And422HalfLAndLean");
 		}
 
 		// =========================================================================================================
@@ -857,6 +926,7 @@ namespace TdV2P6OracleNs
 		{
 			using namespace TdV2P6OracleNs;
 			WarpCtx ctx;
+			ctx.AssertReady();
 			const int lumaW = 96;
 			const int lumaH = 96;
 			const int cellPx = kCanonicalBlockPx;
@@ -980,6 +1050,7 @@ namespace TdV2P6OracleNs
 			Assert::AreEqual(sizeA + sizeB, perChannelSum);
 			Assert::AreNotEqual(perChannelSum, cpuAB, L"Negative control: per-channel sum must not equal the unique-cell count");
 			Assert::AreNotEqual(perChannelSum, gpuAB, L"Negative control: per-channel sum must not equal the GPU count");
+			ctx.AssertCleanLog("ChromaGuardCounterEqualsUniqueCbCrCellUnionOnCpuAndGpu");
 		}
 
 		// =========================================================================================================
@@ -1001,6 +1072,7 @@ namespace TdV2P6OracleNs
 		{
 			using namespace TdV2P6OracleNs;
 			WarpCtx ctx;
+			ctx.AssertReady();
 			const int lumaW = 96;
 			const int lumaH = 96;
 			const UvFixture fx = BuildPanFixture(lumaW, lumaH, DeliveredChromaFormat::Yuv420, SitingSpec::TopLeftType2(), 0.25, 16.0, 34000u);
@@ -1047,6 +1119,7 @@ namespace TdV2P6OracleNs
 			const double neg = (std::max)(MaxAbsDiff(outGpu[1][0], outCpu[0][0]), MaxAbsDiff(outGpu[1][1], outCpu[0][1]));
 			Assert::IsTrue(neg > bound,
 				(Msg("Negative control: GPU Huber ON vs knee-dropped CPU = %.6f must exceed %.6f", neg, bound)).c_str());
+			ctx.AssertCleanLog("ChromaPerCornerHuberEngagedParityAcrossKneeSpanningResiduals");
 		}
 	};
 }

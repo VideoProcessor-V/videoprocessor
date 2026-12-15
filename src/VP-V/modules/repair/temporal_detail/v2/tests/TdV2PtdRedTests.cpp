@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // P-TD red tests, kind (a): BEHAVIOURAL tests that use only APIs present at c9a7edae8
-// (contract: D:\codex\vp-handover\p3-audit\ptd-spec.md; "DECISIONS 12-05", C8b and API CONTRACT override earlier text).
+// (contract: P-TD specification; "DECISIONS 12-05", C8b and API CONTRACT override earlier text).
 // Each test must build at baseline and FAIL there for the defect it targets; its controls pass at baseline.
 //   C1  Pass-4 smooth-guard scratch aliases the DPB Kalman reference at K = 1 (WARP; K = 2 control).
 //   C8  No carry / anchor / bank writes without an upstream split (CPU + WARP; split control).
@@ -82,26 +82,58 @@ namespace TdV2PtdRedNs
 	}
 
 	// ---- Deterministic D3D11 WARP context (zero silent skips) ----
+	static bool IsLibplaceboSlowTimingNote(std::string line)
+	{
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+			line.pop_back();
+		static const std::string kSlow = "(slow!)";
+		return line.compare(0, 6, "Spent ") == 0
+			&& line.find(" ms ") != std::string::npos
+			&& line.size() >= kSlow.size()
+			&& line.compare(line.size() - kSlow.size(), kSlow.size(), kSlow) == 0;
+	}
+
 	struct WarpCtx
 	{
+		std::string capturedLog;
 		pl_log log = nullptr;
 		pl_d3d11 d3d11 = nullptr;
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
 
+		static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+		{
+			if (priv != nullptr && msg != nullptr && level <= PL_LOG_WARN)
+			{
+				auto* self = static_cast<WarpCtx*>(priv);
+				if (self->capturedLog.size() < 65536u)
+				{
+					self->capturedLog += msg;
+					self->capturedLog += "\n";
+				}
+			}
+		}
+
 		WarpCtx()
 		{
 			pl_log_params lp = pl_log_default_params;
-			lp.log_level = PL_LOG_ERR;
+			lp.log_level = PL_LOG_WARN;
+			lp.log_cb = &WarpCtx::OnPlLog;
+			lp.log_priv = this;
 			log = pl_log_create(PL_API_VER, &lp);
-			Assert::IsNotNull(log, L"pl_log_create failed");
+			if (log == nullptr)
+				return;
+
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
 			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
-			Assert::IsNotNull(d3d11, L"WARP pl_d3d11_create failed");
+			if (d3d11 == nullptr)
+				return;
+
 			gpu = d3d11->gpu;
-			Assert::IsNotNull(gpu, L"WARP gpu null");
+			if (gpu == nullptr)
+				return;
+
 			dispatch = pl_dispatch_create(log, gpu);
-			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed");
 		}
 
 		~WarpCtx()
@@ -112,6 +144,39 @@ namespace TdV2PtdRedNs
 				::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (log != nullptr)
 				pl_log_destroy(&log);
+		}
+
+		void AssertReady() const
+		{
+			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+			Assert::IsNotNull(d3d11, L"pl_d3d11_create (WARP) failed");
+			Assert::IsNotNull(gpu, L"WARP pl_d3d11->gpu is null");
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP");
+		}
+
+		void AssertCleanLog(const char* context = nullptr) const
+		{
+			std::string remaining;
+			size_t pos = 0;
+			while (pos < capturedLog.size())
+			{
+				size_t nl = capturedLog.find('\n', pos);
+				if (nl == std::string::npos)
+					nl = capturedLog.size();
+				std::string line = capturedLog.substr(pos, nl - pos);
+				pos = (nl < capturedLog.size()) ? (nl + 1) : nl;
+				if (!line.empty() && !IsLibplaceboSlowTimingNote(line))
+				{
+					remaining += line;
+					remaining += "\n";
+				}
+			}
+			if (!remaining.empty())
+			{
+				const std::string msg = (context != nullptr ? (std::string(context) + ": ") : std::string())
+					+ "libplacebo logged warning/error:\n" + remaining;
+				Assert::Fail(std::wstring(msg.begin(), msg.end()).c_str());
+			}
 		}
 
 		WarpCtx(const WarpCtx&) = delete;
@@ -482,6 +547,7 @@ namespace TdV2PtdRedNs
 		TEST_METHOD(Ptd_C6_DecorrelatedGrainRetentionMeetsGuardBarCpuAndWarp)
 		{
 			WarpCtx ctx;
+			ctx.AssertReady();
 			struct Case
 			{
 				double sigma;
@@ -538,6 +604,7 @@ namespace TdV2PtdRedNs
 				Assert::IsTrue(par <= kGpuCpuParityTol * DepthScale(cs.bits),
 					Fmt("C6: GPU vs CPU outputY %.6f > parity bound %.6f", par, kGpuCpuParityTol * DepthScale(cs.bits)).c_str());
 			}
+			ctx.AssertCleanLog("Ptd_C6_DecorrelatedGrainRetentionMeetsGuardBarCpuAndWarp");
 		}
 
 		// =========================================================================
@@ -551,6 +618,7 @@ namespace TdV2PtdRedNs
 		TEST_METHOD(Ptd_C7_IsolatedViolatingCellKeepsRetentionRingMonotoneSeamFreeAndInvisible)
 		{
 			WarpCtx ctx;
+			ctx.AssertReady();
 			const int cellsW = 6;
 			const int cellsH = 6;
 			const int vcx = 2;
@@ -723,11 +791,14 @@ namespace TdV2PtdRedNs
 				Fmt("C7 isolated cell: retention %.4f < 0.98 * (1 - d_meas) = %.4f (bilinear tent dilutes it)", rf.rho[vIdx], bar).c_str());
 
 			// GPU parity on WARP.
-			GpuEng g(ctx.gpu, cfg);
-			const GpuProcessResult gr = RunGpu(ctx, g, in, nullptr);
-			Assert::AreEqual(r.guardViolationCells, gr.guardViolationCells, L"C7: guard cell count CPU vs GPU");
-			const double par = MaxAbsDiff(r.outputY, gr.outputY);
-			Assert::IsTrue(par <= kGpuCpuParityTol, Fmt("C7: GPU vs CPU outputY %.6f > %.6f", par, kGpuCpuParityTol).c_str());
+			{
+				GpuEng g(ctx.gpu, cfg);
+				const GpuProcessResult gr = RunGpu(ctx, g, in, nullptr);
+				Assert::AreEqual(r.guardViolationCells, gr.guardViolationCells, L"C7: guard cell count CPU vs GPU");
+				const double par = MaxAbsDiff(r.outputY, gr.outputY);
+				Assert::IsTrue(par <= kGpuCpuParityTol, Fmt("C7: GPU vs CPU outputY %.6f > %.6f", par, kGpuCpuParityTol).c_str());
+			}
+			ctx.AssertCleanLog("Ptd_C7_IsolatedViolatingCellKeepsRetentionRingMonotoneSeamFreeAndInvisible");
 		}
 
 		// =========================================================================
@@ -753,6 +824,7 @@ namespace TdV2PtdRedNs
 		TEST_METHOD(Ptd2_C7m_MovingObjectViolatingCellKeepsRetentionOnStaticBackground)
 		{
 			WarpCtx ctx;
+			ctx.AssertReady();
 			const int cellsW = 6;
 			const int cellsH = 6;
 			const int vcx = 2;
@@ -861,11 +933,14 @@ namespace TdV2PtdRedNs
 				Fmt("C7m moving object cell: retention %.4f < 0.98 * (1 - d_meas) = %.4f (bilinear tent dilutes it)", rf.rho[vIdx], bar).c_str());
 
 			// GPU parity on WARP.
-			GpuEng g(ctx.gpu, cfg);
-			const GpuProcessResult gr = RunGpu(ctx, g, in, nullptr);
-			Assert::AreEqual(r.guardViolationCells, gr.guardViolationCells, L"C7m: guard cell count CPU vs GPU");
-			const double par = MaxAbsDiff(r.outputY, gr.outputY);
-			Assert::IsTrue(par <= kGpuCpuParityTol, Fmt("C7m: GPU vs CPU outputY %.6f > %.6f", par, kGpuCpuParityTol).c_str());
+			{
+				GpuEng g(ctx.gpu, cfg);
+				const GpuProcessResult gr = RunGpu(ctx, g, in, nullptr);
+				Assert::AreEqual(r.guardViolationCells, gr.guardViolationCells, L"C7m: guard cell count CPU vs GPU");
+				const double par = MaxAbsDiff(r.outputY, gr.outputY);
+				Assert::IsTrue(par <= kGpuCpuParityTol, Fmt("C7m: GPU vs CPU outputY %.6f > %.6f", par, kGpuCpuParityTol).c_str());
+			}
+			ctx.AssertCleanLog("Ptd2_C7m_MovingObjectViolatingCellKeepsRetentionOnStaticBackground");
 		}
 
 		// =========================================================================
@@ -892,6 +967,7 @@ namespace TdV2PtdRedNs
 		TEST_METHOD(Ptd2_D2_ChromaGuardCounterEqualsBruteForceUniqueCellUnionCpuAndWarp)
 		{
 			WarpCtx ctx;
+			ctx.AssertReady();
 			const int lumaW = 96;
 			const int lumaH = 96;
 			const int cellPx = kCanonicalBlockPx;
@@ -1062,6 +1138,7 @@ namespace TdV2PtdRedNs
 			const Counts crOnly = runBoth(none, setB, 4191u);
 			Assert::AreEqual(sumCrCpu, crOnly.cpu, L"D2-counter Cr-only: CPU count must equal the measured Cr flags");
 			Assert::AreEqual(sumCrGpu, crOnly.gpu, L"D2-counter Cr-only: GPU count must equal the measured Cr flags");
+			ctx.AssertCleanLog("Ptd2_D2_ChromaGuardCounterEqualsBruteForceUniqueCellUnionCpuAndWarp");
 		}
 
 		// =========================================================================
@@ -1074,6 +1151,7 @@ namespace TdV2PtdRedNs
 		TEST_METHOD(Ptd_C8_NoSplitWritesNoCarryOrBankAndCarriesNoForeignGrain)
 		{
 			WarpCtx ctx;
+			ctx.AssertReady();
 			const int w = 64;
 			const int h = 64;
 			const int cw = w / kCanonicalBlockPx;
@@ -1148,35 +1226,38 @@ namespace TdV2PtdRedNs
 			}
 
 			// ---- No split: carry, anchor and bank must not be written; frame t+1 holds no G_t. ----
-			TdV2ReferenceEngine cpu(cfg);
-			GpuEng g(ctx.gpu, cfg);
-			for (int t = 0; t < 3; ++t)
 			{
-				const FrameProcessInput in = makeIn(t, false);
-				StandInRegistry csi;
-				StandInRegistry gsi;
-				const FrameProcessResult cr = cpu.ProcessFrame(in, &csi);
-				const GpuProcessResult gr = RunGpu(ctx, g, in, &gsi);
-				// Engagement (fail closed): the no-split path really ran, visibly.
-				Assert::IsTrue(csi.IsActive(StandInKind::P10gGrainSeparator), L"C8: no-split stand-in must engage (CPU)");
-				Assert::IsTrue(gsi.IsActive(StandInKind::P10gGrainSeparator), L"C8: no-split stand-in must engage (GPU)");
-				Assert::IsTrue(MaxAbsDiff(cr.outputY, gr.outputY) <= kGpuCpuParityTol,
-					Fmt("C8 frame %.0f: CPU vs GPU outputY parity", t).c_str());
-				if (t > 0)
+				TdV2ReferenceEngine cpu(cfg);
+				GpuEng g(ctx.gpu, cfg);
+				for (int t = 0; t < 3; ++t)
 				{
-					const TdV2Plane clean = Add(scene, coding[t]);
-					const GrainTransferReport rep = EvaluateGrainTransfer(clean.v.data(), grain[t].v.data(), grain[t - 1].v.data(),
-						cr.outputY.v.data(), clean.v.size());
-					Assert::IsTrue(rep.valid, L"C8: grain transfer evaluation must be valid");
-					Assert::IsTrue(!cr.carryUsed && !gr.carryUsed,
-						Fmt("C8 frame %.0f: a no-split carry/anchor must not exist to be used", t).c_str());
-					Assert::IsTrue(std::fabs(rep.betaForeign) <= kGrainBarMaxBetaForeign,
-						Fmt("C8 frame %.0f: foreign grain G_(t-1) beta %.4f > bar %.4f", t, rep.betaForeign, kGrainBarMaxBetaForeign).c_str());
+					const FrameProcessInput in = makeIn(t, false);
+					StandInRegistry csi;
+					StandInRegistry gsi;
+					const FrameProcessResult cr = cpu.ProcessFrame(in, &csi);
+					const GpuProcessResult gr = RunGpu(ctx, g, in, &gsi);
+					// Engagement (fail closed): the no-split path really ran, visibly.
+					Assert::IsTrue(csi.IsActive(StandInKind::P10gGrainSeparator), L"C8: no-split stand-in must engage (CPU)");
+					Assert::IsTrue(gsi.IsActive(StandInKind::P10gGrainSeparator), L"C8: no-split stand-in must engage (GPU)");
+					Assert::IsTrue(MaxAbsDiff(cr.outputY, gr.outputY) <= kGpuCpuParityTol,
+						Fmt("C8 frame %.0f: CPU vs GPU outputY parity", t).c_str());
+					if (t > 0)
+					{
+						const TdV2Plane clean = Add(scene, coding[t]);
+						const GrainTransferReport rep = EvaluateGrainTransfer(clean.v.data(), grain[t].v.data(), grain[t - 1].v.data(),
+							cr.outputY.v.data(), clean.v.size());
+						Assert::IsTrue(rep.valid, L"C8: grain transfer evaluation must be valid");
+						Assert::IsTrue(!cr.carryUsed && !gr.carryUsed,
+							Fmt("C8 frame %.0f: a no-split carry/anchor must not exist to be used", t).c_str());
+						Assert::IsTrue(std::fabs(rep.betaForeign) <= kGrainBarMaxBetaForeign,
+							Fmt("C8 frame %.0f: foreign grain G_(t-1) beta %.4f > bar %.4f", t, rep.betaForeign, kGrainBarMaxBetaForeign).c_str());
+					}
+					Assert::IsFalse(cpu.HasCarry(), Fmt("C8 frame %.0f: CPU carry written without a split", t).c_str());
+					Assert::IsFalse(cpu.HasAnchor(), Fmt("C8 frame %.0f: CPU anchor/bank written without a split", t).c_str());
+					Assert::IsFalse(g.engine.HasCarry(), Fmt("C8 frame %.0f: GPU carry written without a split", t).c_str());
 				}
-				Assert::IsFalse(cpu.HasCarry(), Fmt("C8 frame %.0f: CPU carry written without a split", t).c_str());
-				Assert::IsFalse(cpu.HasAnchor(), Fmt("C8 frame %.0f: CPU anchor/bank written without a split", t).c_str());
-				Assert::IsFalse(g.engine.HasCarry(), Fmt("C8 frame %.0f: GPU carry written without a split", t).c_str());
 			}
+			ctx.AssertCleanLog("Ptd_C8_NoSplitWritesNoCarryOrBankAndCarriesNoForeignGrain");
 		}
 
 		// =========================================================================
@@ -1189,6 +1270,7 @@ namespace TdV2PtdRedNs
 		TEST_METHOD(Ptd_C8b_NoSplitFrameEqualsLmOnlyResultCpuAndWarp)
 		{
 			WarpCtx ctx;
+			ctx.AssertReady();
 			const int w = 64;
 			const int h = 64;
 			const int cw = w / kCanonicalBlockPx;
@@ -1268,6 +1350,7 @@ namespace TdV2PtdRedNs
 					Assert::IsTrue(Rmse(rDef.outputY, grDef.outputY) <= kGpuCpuParityTol, L"C8b: CPU vs GPU parity (default config)");
 				}
 			}
+			ctx.AssertCleanLog("Ptd_C8b_NoSplitFrameEqualsLmOnlyResultCpuAndWarp");
 		}
 
 		// =========================================================================
@@ -1282,6 +1365,7 @@ namespace TdV2PtdRedNs
 		TEST_METHOD(Ptd_C1_KalmanBankAtK1NotAliasedByPass4SmoothScratchZeroCopyWarp)
 		{
 			WarpCtx ctx;
+			ctx.AssertReady();
 			const int w = 64;
 			const int h = 64;
 			const int cw = w / kCanonicalBlockPx;
@@ -1405,6 +1489,7 @@ namespace TdV2PtdRedNs
 					}
 				}
 			}
+			ctx.AssertCleanLog("Ptd_C1_KalmanBankAtK1NotAliasedByPass4SmoothScratchZeroCopyWarp");
 		}
 	};
 }

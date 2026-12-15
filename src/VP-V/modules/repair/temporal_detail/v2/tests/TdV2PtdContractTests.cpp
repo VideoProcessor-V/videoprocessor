@@ -487,10 +487,14 @@ namespace TdV2PtdContractNs
 			for (size_t k = 0; k < static_cast<size_t>(StandInKind::Count); ++k)
 			{
 				const StandInKind kind = static_cast<StandInKind>(k);
-				if (kind == StandInKind::ChromaGridDetector)
-					continue;
-				keys.insert(MetaOf(kind).catalogKey);
+				const StandInMeta& meta = MetaOf(kind);
+				Assert::IsTrue(meta.catalogKey != nullptr && meta.catalogKey[0] != '\0',
+					L"Every StandInKind must define a non-empty catalogKey");
+				Assert::IsTrue(keys.insert(meta.catalogKey).second,
+					L"StandInKind catalogKey must be unique across all entries");
 			}
+			Assert::AreEqual(static_cast<size_t>(StandInKind::Count), keys.size(),
+				L"Unique StandInKind catalogKey count must equal StandInKind::Count");
 			StandInRegistry reg;
 			for (StandInKind k : added)
 			{

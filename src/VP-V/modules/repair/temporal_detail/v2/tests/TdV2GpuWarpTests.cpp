@@ -77,30 +77,59 @@ namespace TdV2GpuWarpNs
 	constexpr double kPi = 3.14159265358979323846;
 	constexpr double kGpuCpuParityTol = 1e-3; // 1e-3 of a 10-bit code (plan s3.2 TD-S5)
 
+	static bool IsLibplaceboSlowTimingNote(std::string line)
+	{
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+			line.pop_back();
+		static const std::string kSlow = "(slow!)";
+		return line.compare(0, 6, "Spent ") == 0
+			&& line.find(" ms ") != std::string::npos
+			&& line.size() >= kSlow.size()
+			&& line.compare(line.size() - kSlow.size(), kSlow.size(), kSlow) == 0;
+	}
+
 	// ---- Deterministic RAII D3D11 WARP Context (ZERO silent skips!) ----
 	struct WarpGpuContext
 	{
+		std::string capturedLog;
 		pl_log log = nullptr;
 		pl_d3d11 d3d11 = nullptr;
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
 
+		static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+		{
+			if (priv != nullptr && msg != nullptr && level <= PL_LOG_WARN)
+			{
+				auto* self = static_cast<WarpGpuContext*>(priv);
+				if (self->capturedLog.size() < 65536u)
+				{
+					self->capturedLog += msg;
+					self->capturedLog += "\n";
+				}
+			}
+		}
+
 		WarpGpuContext()
 		{
 			pl_log_params lp = pl_log_default_params;
-			lp.log_level = PL_LOG_ERR;
+			lp.log_level = PL_LOG_WARN;
+			lp.log_cb = &WarpGpuContext::OnPlLog;
+			lp.log_priv = this;
 			log = pl_log_create(PL_API_VER, &lp);
-			Assert::IsNotNull(log, L"pl_log_create failed on WARP fixture");
+			if (log == nullptr)
+				return;
 
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
 			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
-			Assert::IsNotNull(d3d11, L"pl_d3d11_create (force_software=true, allow_software=true) failed");
+			if (d3d11 == nullptr)
+				return;
 
 			gpu = d3d11->gpu;
-			Assert::IsNotNull(gpu, L"WARP pl_d3d11->gpu is null");
+			if (gpu == nullptr)
+				return;
 
 			dispatch = pl_dispatch_create(log, gpu);
-			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP GPU");
 		}
 
 		~WarpGpuContext()
@@ -111,6 +140,39 @@ namespace TdV2GpuWarpNs
 				::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (log != nullptr)
 				pl_log_destroy(&log);
+		}
+
+		void AssertReady() const
+		{
+			Assert::IsNotNull(log, L"pl_log_create failed on WARP fixture");
+			Assert::IsNotNull(d3d11, L"pl_d3d11_create failed on WARP fixture");
+			Assert::IsNotNull(gpu, L"WARP pl_d3d11->gpu is null");
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP GPU");
+		}
+
+		void AssertCleanLog(const char* context = nullptr) const
+		{
+			std::string remaining;
+			size_t pos = 0;
+			while (pos < capturedLog.size())
+			{
+				size_t nl = capturedLog.find('\n', pos);
+				if (nl == std::string::npos)
+					nl = capturedLog.size();
+				std::string line = capturedLog.substr(pos, nl - pos);
+				pos = (nl < capturedLog.size()) ? (nl + 1) : nl;
+				if (!line.empty() && !IsLibplaceboSlowTimingNote(line))
+				{
+					remaining += line;
+					remaining += "\n";
+				}
+			}
+			if (!remaining.empty())
+			{
+				const std::string msg = (context != nullptr ? (std::string(context) + ": ") : std::string())
+					+ "libplacebo logged warning/error:\n" + remaining;
+				Assert::Fail(std::wstring(msg.begin(), msg.end()).c_str());
+			}
 		}
 
 		WarpGpuContext(const WarpGpuContext&) = delete;
@@ -750,6 +812,7 @@ namespace TdV2GpuWarpNs
 		TEST_METHOD(GpuMatchesCpuReferenceWithin1e3CodeAcrossPanObjectLetterboxStrictAndCell)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 
 			Config cfg = MakePreset(Preset::Reference, Mode::On);
 			cfg.enableLongAnchor = false;
@@ -944,6 +1007,7 @@ namespace TdV2GpuWarpNs
 				Assert::AreEqual(0.0, MaxAbsDiffFull(gpu4.outputY, f4.receivedY), L"Frame 4 cut outputY must be bit-exact receivedY");
 				Assert::AreEqual(0.0, MaxAbsDiffFull(gpu4.outputClean, f4.curClean), L"Frame 4 cut outputClean must equal curClean");
 			}
+			ctx.AssertCleanLog("GpuMatchesCpuReferenceWithin1e3CodeAcrossPanObjectLetterboxStrictAndCell");
 		}
 
 		// =========================================================================
@@ -956,6 +1020,7 @@ namespace TdV2GpuWarpNs
 		TEST_METHOD(GpuChromaDeltaApplyMatchesCpuTdS4OnYuvAndRgbPreservingBtbWtw)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 			GpuEngineGuard gpuGuard(ctx.gpu, MakePreset(Preset::Reference, Mode::On));
 
 			const int lumaW = 64;
@@ -1613,6 +1678,7 @@ namespace TdV2GpuWarpNs
 					Assert::IsTrue(siMat.IsActive(StandInKind::NonFiniteClosure), L"H2 degenerate matrix must engage NonFiniteClosure");
 				}
 			}
+			ctx.AssertCleanLog("GpuChromaDeltaApplyMatchesCpuTdS4OnYuvAndRgbPreservingBtbWtw");
 		}
 
 		// =========================================================================
@@ -1625,6 +1691,7 @@ namespace TdV2GpuWarpNs
 		TEST_METHOD(ScratchArenaShortageAndAbsentInputsFailVisiblyWithoutSilentFallback)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 
 			const int w = 64;
 			const int h = 64;
@@ -1831,6 +1898,7 @@ namespace TdV2GpuWarpNs
 					Assert::IsTrue(rBits.carryReset, L"Invalid sourceBits must set carryReset == true");
 				}
 			}
+			ctx.AssertCleanLog("ScratchArenaShortageAndAbsentInputsFailVisiblyWithoutSilentFallback");
 		}
 
 		// =========================================================================
@@ -1843,6 +1911,7 @@ namespace TdV2GpuWarpNs
 		TEST_METHOD(ZeroNanInfPropagationOnGpuShadersAcrossRefMotionAndGrainInputs)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 
 			const double kNaN  = std::numeric_limits<double>::quiet_NaN();
 			const double kPInf = std::numeric_limits<double>::infinity();
@@ -1854,10 +1923,19 @@ namespace TdV2GpuWarpNs
 			{
 				const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
 				Assert::IsNotNull(fmtR32, L"R32F unsupported on WARP");
-				pl_tex inTex = nullptr;
-				pl_tex outTex = nullptr;
-				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, inTex, 4, 1, fmtR32, true, false, true, false), L"NegCtrl inTex alloc");
-				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outTex, 4, 1, fmtR32, true, true, false, true), L"NegCtrl outTex alloc");
+				struct NegCtrlTexGuard
+				{
+					pl_gpu gpu = nullptr;
+					pl_tex tex = nullptr;
+					explicit NegCtrlTexGuard(pl_gpu g) : gpu(g) {}
+					~NegCtrlTexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+					NegCtrlTexGuard(const NegCtrlTexGuard&) = delete;
+					NegCtrlTexGuard& operator=(const NegCtrlTexGuard&) = delete;
+				};
+				NegCtrlTexGuard inTex(ctx.gpu);
+				NegCtrlTexGuard outTex(ctx.gpu);
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, inTex.tex, 4, 1, fmtR32, true, false, true, false), L"NegCtrl inTex alloc");
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outTex.tex, 4, 1, fmtR32, true, true, false, true), L"NegCtrl outTex alloc");
 
 				const float badInputs[4] = {
 					static_cast<float>(kNaN),
@@ -1865,7 +1943,7 @@ namespace TdV2GpuWarpNs
 					static_cast<float>(kNInf),
 					42.0f
 				};
-				Assert::IsTrue(Detail::UploadFloats(ctx.gpu, inTex, badInputs), L"NegCtrl upload failed");
+				Assert::IsTrue(Detail::UploadFloats(ctx.gpu, inTex.tex, badInputs), L"NegCtrl upload failed");
 
 				const char* unguardedBody = R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -1875,15 +1953,13 @@ float y = v * 0.5 + 10.0;
 imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 )GLSL";
 				pl_shader_desc d[2] = {
-					VpvGpu::Sampled("src_bad", inTex),
-					VpvGpu::Storage("dst_bad", outTex)
+					VpvGpu::Sampled("src_bad", inTex.tex),
+					VpvGpu::Storage("dst_bad", outTex.tex)
 				};
 				const bool dispOk = VpvGpu::Pass(ctx.dispatch, "td_v2_negctrl_unguarded_fp32", "", unguardedBody,
 				                                 d, 2, nullptr, 0, 1, 1, 0, 4, 1);
 				float badOutputs[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-				const bool dlOk = dispOk && Detail::DownloadFloats(ctx.gpu, outTex, badOutputs);
-				pl_tex_destroy(ctx.gpu, &inTex);
-				pl_tex_destroy(ctx.gpu, &outTex);
+				const bool dlOk = dispOk && Detail::DownloadFloats(ctx.gpu, outTex.tex, badOutputs);
 
 				Assert::IsTrue(dlOk, L"NegCtrl un-guarded D3D11 compute pass failed");
 				Assert::IsTrue(std::isnan(badOutputs[0]), L"Negative control: D3D11 WARP must propagate NaN when un-guarded");
@@ -2277,6 +2353,7 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 						L"MEDIUM-6: entire 8x8 block containing NaN must close to exact delta == 0.0");
 				}
 			}
+			ctx.AssertCleanLog("ZeroNanInfPropagationOnGpuShadersAcrossRefMotionAndGrainInputs");
 		}
 
 		// =========================================================================
@@ -2289,6 +2366,7 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 		TEST_METHOD(OffAndShadowModesByteIdenticalAndOffIssuesZeroGpuDispatches)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 
 			ComplexSceneBundle b = BuildComplexFrame(1, 1.5, 0.5, /*stampSpecialRegions=*/true);
 			FrameProcessInput in = MakeFrameInput(b, 1, /*withPeaks=*/true, /*transformIdentified8x8=*/false);
@@ -2462,6 +2540,7 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 						L"MEDIUM-2: ProcessFrameGpu seq jump 10->15 must reset carry visibly");
 				}
 			}
+			ctx.AssertCleanLog("OffAndShadowModesByteIdenticalAndOffIssuesZeroGpuDispatches");
 		}
 
 		// =========================================================================
@@ -2475,6 +2554,7 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 		TEST_METHOD(RealTimeCompactBandPathPreservesBtbWtwGrainFocusAndCutsVram)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 
 			// ---- Part A: 4K VRAM Budget Reduction & MakeVramUser Contract ----
 			// Per-pixel FP32 footprint derivation (plan L60 — strictly FP32, never FP16):
@@ -3248,6 +3328,7 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 				Assert::AreEqual(static_cast<uint64_t>(0u), rtArena.NestedScopes(),
 					L"RealTime ScratchArena must finish with NestedScopes == 0");
 			}
+			ctx.AssertCleanLog("RealTimeCompactBandPathPreservesBtbWtwGrainFocusAndCutsVram");
 		}
 
 		// =========================================================================
@@ -3261,6 +3342,7 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 		TEST_METHOD(ProcessFrameGpuZeroCopyAndCachedChromaReuseMatchCpuWrapper)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 
 			// RAII guard for caller-owned pl_tex resources (always destroyed BEFORE WarpGpuContext tears down pl_d3d11!).
 			struct OwnedTex
@@ -3713,6 +3795,7 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 						L"Cached chroma resize back to 64x64 RGB must reproduce identical output");
 				}
 			}
+			ctx.AssertCleanLog("ProcessFrameGpuZeroCopyAndCachedChromaReuseMatchCpuWrapper");
 		}
 
 		// =========================================================================
@@ -3725,6 +3808,7 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 		TEST_METHOD(GpuSubtleFaceMicroMotionMatchesCpuWithoutWaxSmearing)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 
 			const int w = 64;
 			const int h = 64;
@@ -4021,6 +4105,7 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 			}
 			Assert::AreEqual(static_cast<uint64_t>(0u), rtArena.NestedScopes(),
 				L"Portrait RealTime ScratchArena must finish with NestedScopes == 0");
+			ctx.AssertCleanLog("GpuSubtleFaceMicroMotionMatchesCpuWithoutWaxSmearing");
 		}
 
 		// =========================================================================
@@ -4033,6 +4118,7 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 		TEST_METHOD(PrepackedMotionFixedSlotsPrevNullAndTextureDimensionGuards)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 
 			struct OwnedTex
 			{
@@ -4346,6 +4432,7 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 				Assert::AreEqual(fBefore + 1u, zcGuard.engine.Failures(),
 					FormatTagMsg(bc.name, "Must increment Failures()").c_str());
 			}
+			ctx.AssertCleanLog("PrepackedMotionFixedSlotsPrevNullAndTextureDimensionGuards");
 		}
 
 		// =========================================================================
@@ -4358,6 +4445,7 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 		TEST_METHOD(ProcessFrameGpuRejectsInputOutputTextureAliasingVisibly)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 
 			struct OwnedTex
 			{
@@ -4399,6 +4487,9 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				Assert::IsTrue(corrupted,
 					FormatMsg("H6 negative control: raw D3D11 SRV/UAV alias unexpectedly produced %.2f (expected fail or corrupted != 421)",
 						static_cast<double>(gotVals[0])).c_str());
+				Assert::IsFalse(ctx.capturedLog.empty(),
+					L"H6 negative control: raw SRV/UAV alias must trigger libplacebo validation warning/error");
+				ctx.capturedLog.clear();
 			}
 
 			ComplexSceneBundle f1 = BuildComplexFrame(1, 1.5, 0.5, false);
@@ -4499,6 +4590,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				Assert::IsTrue(MaxAbsDiffRect(dlY, f1.receivedY, f1.active) > 2.0,
 					L"H6 positive control: distinct output must apply genuine repair");
 			}
+			ctx.AssertCleanLog("ProcessFrameGpuRejectsInputOutputTextureAliasingVisibly");
 		}
 
 		// =========================================================================
@@ -4511,6 +4603,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 		TEST_METHOD(GpuPass1FaceMaskForcesExactZeroDeltaOnCpuUploadAndZeroCopy)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 
 			struct OwnedTex
 			{
@@ -4652,6 +4745,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				Assert::IsTrue(MaxAbsDiffRect(umRes.outputY, curRec, faceRect) > 2.0,
 					L"Negative control: unmasked GPU run must modify face cells (> 2.0 codes)");
 			}
+			ctx.AssertCleanLog("GpuPass1FaceMaskForcesExactZeroDeltaOnCpuUploadAndZeroCopy");
 		}
 
 		// =========================================================================
@@ -4667,6 +4761,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 		TEST_METHOD(GpuCutSeedZeroHygieneZeroCopyRefValidationSingleNanClosureAndNon16PillarboxGeometry)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 
 			struct OwnedTex
 			{
@@ -5110,6 +5205,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				Assert::IsTrue(MaxAbsDiffRect(naiveAvg, curRec, ActiveRect{ active.x1, 0, w, h }) > 20.0,
 					L"Negative control: naive whole-frame avg must corrupt right pillarbox bar > 20 codes");
 			}
+			ctx.AssertCleanLog("GpuCutSeedZeroHygieneZeroCopyRefValidationSingleNanClosureAndNon16PillarboxGeometry");
 		}
 
 		// 14. (Split onto gemini/td-dither-split per Owner Ruling #2 & Fable audit M-5)
@@ -5127,6 +5223,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 		TEST_METHOD(GpuMatchesCpuOnPrevPeak2CodecModelPbInvalidMotionPocsSkipAndSkyBandingParsevalBound)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 			const int w = 64, h = 64;
 			const int cw = w / 16, ch = h / 16;
 			const ActiveRect full = ActiveRect::Full(w, h);
@@ -5358,6 +5455,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					FormatMsg("M3 negative control: peakSkyDelta=%.3f did not clear old white-noise L bound=%.3f + 0.5",
 						peakSkyDelta, oldWhiteNoiseLBound).c_str());
 			}
+			ctx.AssertCleanLog("GpuMatchesCpuOnPrevPeak2CodecModelPbInvalidMotionPocsSkipAndSkyBandingParsevalBound");
 		}
 
 		// =========================================================================
@@ -5374,6 +5472,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 		TEST_METHOD(ZeroCopyTelemetryStandInsAndPersistentOnlyVramUserNoDoubleCount)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 
 			// -------------------------------------------------------------------------
 			// Sub-case A: !readbackCellDiagnostics zero-copy StandInRegistry telemetry
@@ -5675,6 +5774,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 							static_cast<double>(naivePlan.steps)).c_str());
 				}
 			}
+			ctx.AssertCleanLog("ZeroCopyTelemetryStandInsAndPersistentOnlyVramUserNoDoubleCount");
 		}
 
 		// =========================================================================
@@ -5687,6 +5787,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 		TEST_METHOD(OpusMed1ActualAllocatedPersistentTexturesCoveredByVramEstimate)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 			struct OwnedTex
 			{
 				pl_gpu gpu = nullptr;
@@ -5970,6 +6071,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				Assert::AreEqual(estRefLumaBytes, tdGrant->bytes,
 					L"Stepped TD grant must keep exact luma-only persistent bytes");
 			}
+			ctx.AssertCleanLog("OpusMed1ActualAllocatedPersistentTexturesCoveredByVramEstimate");
 		}
 
 		// =========================================================================
@@ -5982,6 +6084,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 		TEST_METHOD(OpusLow5UndersizedFaceMaskEngagesVisibleStandInAndFailsClosed)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 			const int w = 64;
 			const int h = 64;
 			const int cellPx = 16;
@@ -6122,6 +6225,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				Assert::IsTrue(siBadTex.IsActive(StandInKind::FaceMaskSizeMismatch),
 					L"Opus LOW-5: ProcessFrameGpu mismatched faceMaskTex MUST visibly engage StandInKind::FaceMaskSizeMismatch");
 			}
+			ctx.AssertCleanLog("OpusLow5UndersizedFaceMaskEngagesVisibleStandInAndFailsClosed");
 		}
 
 		// =========================================================================
@@ -6134,6 +6238,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 		TEST_METHOD(C21TdMapsRgba16fContractSaturationAndC20LateCarryShedOrder)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 			const int w = 64, h = 64, cw = 4, ch = 4;
 			const ActiveRect full = ActiveRect::Full(w, h);
 			const CellMotionField stillMf = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
@@ -6262,6 +6367,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				Assert::AreEqual(static_cast<uint64_t>(0u), uWithLc.levels.back(),
 					L"C20: Final VRAM shed level must be 0");
 			}
+			ctx.AssertCleanLog("C21TdMapsRgba16fContractSaturationAndC20LateCarryShedOrder");
 		}
 
 		// =========================================================================
@@ -6274,6 +6380,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 		TEST_METHOD(DpbAnchorHomographyChainFlashInvalidationAndCpuGpuParity)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 			const int w = 64, h = 64, cw = 4, ch = 4;
 			const ActiveRect full = ActiveRect::Full(w, h);
 			const double stepDx = 0.75, stepDy = -0.5;
@@ -6381,6 +6488,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				Assert::IsTrue(MaxAbsDiffFull(c6.outputY, g6.outputY) <= kGpuCpuParityTol,
 					L"PROD-9.5: Post-flash CPU vs GPU parity > 1e-3");
 			}
+			ctx.AssertCleanLog("DpbAnchorHomographyChainFlashInvalidationAndCpuGpuParity");
 		}
 
 		// =========================================================================
@@ -6393,6 +6501,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 		TEST_METHOD(TdV2IdleReclaimContractAcrossLumaChromaAndLateCarry)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 
 			struct OwnedTex
 			{
@@ -6930,6 +7039,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				Assert::IsFalse(zpGuard.engine.HasReleasableGpuResources(),
 					L"MEDIUM-2: HasReleasableGpuResources() must be false after TickIdle release");
 			}
+			ctx.AssertCleanLog("TdV2IdleReclaimContractAcrossLumaChromaAndLateCarry");
 		}
 
 		// =========================================================================
@@ -6943,6 +7053,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 		TEST_METHOD(TdV2SpecializedShaderPermutationsAndDirtyTileNanParity)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 
 			struct OwnedTex
 			{
@@ -8513,6 +8624,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					}
 				}
 			}
+			ctx.AssertCleanLog("TdV2SpecializedShaderPermutationsAndDirtyTileNanParity");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(Step5BLateCarryFastObjectSweptMaskProtectsCurrentAndWarpedCorridorOnGpu)
@@ -8521,6 +8633,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 		TEST_METHOD(Step5BLateCarryFastObjectSweptMaskProtectsCurrentAndWarpedCorridorOnGpu)
 		{
 			WarpGpuContext ctx;
+			ctx.AssertReady();
 			const int w = 128, h = 96, cellPx = 16;
 			const int cw = w / cellPx, ch = h / cellPx; // 8 x 6 cells
 			const ActiveRect full{ 0, 0, w, h };
@@ -8566,10 +8679,20 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 			const CellMotionField panMf = CellMotionField::Uniform(
 				cw, ch, 16.0, 0.0, 16.0, 0.0, RegionMotionClass::Camera);
 
+			struct LateCarryGuard
+			{
+				pl_gpu gpu = nullptr;
+				TdV2GpuLateCarryController ctrl;
+				explicit LateCarryGuard(pl_gpu g) : gpu(g) {}
+				~LateCarryGuard() { ctrl.Reset(gpu); }
+				LateCarryGuard(const LateCarryGuard&) = delete;
+				LateCarryGuard& operator=(const LateCarryGuard&) = delete;
+			};
+
 			// 1) Positive control: shared R8_UNORM fastObjectMaskTex zeroes carry at BOTH current cell (4,3) AND warped cell (3,3)!
-			TdV2GpuLateCarryController lcMasked;
+			LateCarryGuard lcMasked(ctx.gpu);
 			StandInRegistry standInsMasked;
-			Assert::IsTrue(lcMasked.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 50u, onTimeDelta.tex, onTimeClean.tex, &standInsMasked));
+			Assert::IsTrue(lcMasked.ctrl.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 50u, onTimeDelta.tex, onTimeClean.tex, &standInsMasked));
 			GpuLateCarryInput inMasked{};
 			inMasked.seq = 51u;
 			inMasked.curCleanTex = lateClean.tex;
@@ -8579,7 +8702,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 			inMasked.stepTotalVar = 64.0;
 			inMasked.pixelBoundKappa = 2.0;
 			inMasked.cellPx = cellPx;
-			const GpuLateCarryDecision decMasked = lcMasked.OnLateFrameGpu(ctx.gpu, ctx.dispatch, inMasked, outMasked.tex, &standInsMasked);
+			const GpuLateCarryDecision decMasked = lcMasked.ctrl.OnLateFrameGpu(ctx.gpu, ctx.dispatch, inMasked, outMasked.tex, &standInsMasked);
 			Assert::IsTrue(decMasked.carried && !decMasked.expired);
 			Assert::IsTrue(standInsMasked.IsActive(StandInKind::FastObjectMaskActive),
 				L"H4 LateCarry with fastObjectMaskTex must engage StandInKind::FastObjectMaskActive");
@@ -8594,19 +8717,1254 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				L"Unmasked background cell (1, 1) must retain decayed +4.0 H4 carry delta");
 
 			// 2) Mandatory same-input negative control (fastObjectMaskTex = nullptr): stale carry bleeds into both cells!
-			TdV2GpuLateCarryController lcUnmasked;
-			Assert::IsTrue(lcUnmasked.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 50u, onTimeDelta.tex, onTimeClean.tex));
+			LateCarryGuard lcUnmasked(ctx.gpu);
+			Assert::IsTrue(lcUnmasked.ctrl.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 50u, onTimeDelta.tex, onTimeClean.tex));
 			GpuLateCarryInput inUnmasked = inMasked;
 			inUnmasked.fastObjectMaskTex = nullptr;
-			const GpuLateCarryDecision decUnmasked = lcUnmasked.OnLateFrameGpu(ctx.gpu, ctx.dispatch, inUnmasked, outUnmasked.tex);
+			const GpuLateCarryDecision decUnmasked = lcUnmasked.ctrl.OnLateFrameGpu(ctx.gpu, ctx.dispatch, inUnmasked, outUnmasked.tex);
 			Assert::IsTrue(decUnmasked.carried && !decUnmasked.expired);
 			TdV2Plane deltaUnmasked;
 			Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, outUnmasked.tex, w, h, deltaUnmasked));
 			Assert::IsTrue(deltaUnmasked.at(4 * 16 + 8, 3 * 16 + 8) > 3.5 && deltaUnmasked.at(3 * 16 + 8, 3 * 16 + 8) > 3.5,
 				L"Negative control: without fastObjectMaskTex, H4 late-carry bleeds >3.5 codes across fast-object corridor");
+			ctx.AssertCleanLog("Step5BLateCarryFastObjectSweptMaskProtectsCurrentAndWarpedCorridorOnGpu");
+		}
 
-			lcMasked.Reset(ctx.gpu);
-			lcUnmasked.Reset(ctx.gpu);
+		BEGIN_TEST_METHOD_ATTRIBUTE(Phase2A_LateCarrySignedR16Quantization_CleanCodeScale_AndHighBitDepthParity)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Phase2A_LateCarrySignedR16Quantization_CleanCodeScale_AndHighBitDepthParity)
+		{
+			struct CheckedWarpCtx
+			{
+				std::string capturedLog;
+				pl_log log = nullptr;
+				pl_d3d11 d3d11 = nullptr;
+				pl_gpu gpu = nullptr;
+				pl_dispatch dispatch = nullptr;
+
+				static void LogCb(void* priv, enum pl_log_level level, const char* msg)
+				{
+					if (level > PL_LOG_WARN || !priv || !msg)
+						return;
+					const std::string s(msg);
+					if (s.find("Spent ") != std::string::npos &&
+					    s.find(" ms ") != std::string::npos &&
+					    s.find("(slow!)") != std::string::npos)
+						return;
+					auto* out = static_cast<std::string*>(priv);
+					if (!out->empty())
+						out->push_back('\n');
+					out->append(s);
+				}
+
+				CheckedWarpCtx()
+				{
+					pl_log_params lp = pl_log_default_params;
+					lp.log_level = PL_LOG_WARN;
+					lp.log_cb = &LogCb;
+					lp.log_priv = &capturedLog;
+					log = pl_log_create(PL_API_VER, &lp);
+					if (log != nullptr)
+					{
+						const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
+						d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
+						if (d3d11 != nullptr)
+						{
+							gpu = d3d11->gpu;
+							if (gpu != nullptr)
+								dispatch = pl_dispatch_create(log, gpu);
+						}
+					}
+				}
+
+				~CheckedWarpCtx()
+				{
+					if (dispatch != nullptr)
+						pl_dispatch_destroy(&dispatch);
+					if (d3d11 != nullptr)
+						::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
+					if (log != nullptr)
+						pl_log_destroy(&log);
+				}
+
+				void AssertReady() const
+				{
+					Assert::IsNotNull(log, L"pl_log_create failed");
+					Assert::IsNotNull(d3d11, L"pl_d3d11_create failed");
+					Assert::IsNotNull(gpu, L"d3d11->gpu is null");
+					Assert::IsNotNull(dispatch, L"pl_dispatch_create failed");
+				}
+
+				void AssertCleanLog() const
+				{
+					const std::wstring wmsg(capturedLog.begin(), capturedLog.end());
+					Assert::IsTrue(capturedLog.empty(),
+						(L"Unexpected libplacebo warning/error: " + wmsg).c_str());
+				}
+			};
+
+			struct TexGuard
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				explicit TexGuard(pl_gpu g) : gpu(g) {}
+				~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			};
+
+			struct LateCarryGuard
+			{
+				pl_gpu gpu = nullptr;
+				TdV2GpuLateCarryController lc;
+				explicit LateCarryGuard(pl_gpu g) : gpu(g) {}
+				~LateCarryGuard() { lc.Reset(gpu); }
+			};
+
+			CheckedWarpCtx ctx;
+			ctx.AssertReady();
+
+			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
+			const pl_fmt fmtR16 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R16);
+			Assert::IsNotNull(fmtR32);
+			Assert::IsNotNull(fmtR16);
+
+			const int w = 96, h = 64, cellPx = 16;
+			const int cw = w / cellPx, ch = h / cellPx;
+			const ActiveRect full = ActiveRect::Full(w, h);
+			const ActiveRect interior{ 8, 8, w - 8, h - 8 };
+
+			auto uploadR16Affine = [&](const TdV2Plane& pl, int bits, TexGuard& tg) {
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tg.tex, pl.w, pl.h, fmtR16, true, false, true, false));
+				std::vector<uint16_t> u16(pl.v.size(), 0u);
+				const double step = Native16BridgeStepU16(bits);
+				for (size_t i = 0; i < pl.v.size(); ++i)
+				{
+					const double q = std::round(kNative16BridgeZeroU16 + pl.v[i] * step);
+					u16[i] = static_cast<uint16_t>((std::max)(0.0, (std::min)(65535.0, q)));
+				}
+				pl_tex_transfer_params xp{};
+				xp.tex = tg.tex;
+				xp.ptr = u16.data();
+				xp.row_pitch = static_cast<size_t>(pl.w) * sizeof(uint16_t);
+				Assert::IsTrue(pl_tex_upload(ctx.gpu, &xp));
+			};
+
+			// 1. Positive and negative deltas across 2 hops (2/3, 1/3) with sub-pixel motion (vx=-1.25, vy=+0.75) vs CPU.
+			{
+				const double stripDeltas[6] = { -42.75, -3.125, -1.0 / 256.0, 0.0, +19.375, +96.5 };
+				TdV2Plane srcDelta(w, h, 0.0), srcClean(w, h, 500.0), lateClean1(w, h, 500.0), lateClean2(w, h, 500.0);
+				for (int y = 0; y < h; ++y)
+				{
+					const int band = (std::min)(5, y / 10);
+					const double d = stripDeltas[band];
+					for (int x = 0; x < w; ++x)
+					{
+						srcDelta.at(x, y) = d;
+						srcClean.at(x, y) = 500.0;
+						// Align desiredDir = srcClean - lateClean with the sign of d and magnitude > |d|.
+						lateClean1.at(x, y) = 500.0 - 1.5 * d;
+						lateClean2.at(x, y) = 500.0 - 1.5 * d;
+					}
+				}
+				const CellMotionField subpelMv = CellMotionField::Uniform(cw, ch, -1.25, 0.75, -1.25, 0.75, RegionMotionClass::Camera);
+
+				LateCarryContext kappa3Ctx{};
+				kappa3Ctx.pixelBoundKappa = 3.0;
+				TdV2LateCarryController cpuLc;
+				cpuLc.OnOnTimeFrame(srcDelta, nullptr, &srcClean);
+				const LateCarryDecision cpuHop1 = cpuLc.OnLateFrame(lateClean1, full, &subpelMv, 2500.0, cw, ch, cellPx, nullptr, &kappa3Ctx);
+				const LateCarryDecision cpuHop2 = cpuLc.OnLateFrame(lateClean2, full, &subpelMv, 2500.0, cw, ch, cellPx, nullptr, &kappa3Ctx);
+				Assert::IsTrue(cpuHop1.carried && cpuHop2.carried);
+
+				TexGuard tDelta(ctx.gpu), tSrcClean(ctx.gpu), tLate1(ctx.gpu), tLate2(ctx.gpu), tOut1(ctx.gpu), tOut2(ctx.gpu);
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tDelta.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tSrcClean.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tLate1.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tLate2.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tOut1.tex, w, h, fmtR32, true, true, false, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tOut2.tex, w, h, fmtR32, true, true, false, true));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tDelta.tex, srcDelta));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tSrcClean.tex, srcClean));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tLate1.tex, lateClean1));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tLate2.tex, lateClean2));
+
+				LateCarryGuard gpuLc(ctx.gpu);
+				Assert::IsTrue(gpuLc.lc.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 10u, tDelta.tex, tSrcClean.tex, nullptr, 1.0, 10));
+
+				GpuLateCarryInput in1{};
+				in1.seq = 11u; in1.curCleanTex = tLate1.tex; in1.active = full;
+				in1.cpuMotion = &subpelMv; in1.stepTotalVar = 2500.0; in1.pixelBoundKappa = 3.0;
+				in1.cellPx = cellPx; in1.curCleanCodeScale = 1.0; in1.sourceBits = 10;
+				const GpuLateCarryDecision gHop1 = gpuLc.lc.OnLateFrameGpu(ctx.gpu, ctx.dispatch, in1, tOut1.tex);
+				Assert::IsTrue(gHop1.carried && !gHop1.expired);
+
+				GpuLateCarryInput in2 = in1;
+				in2.seq = 12u; in2.curCleanTex = tLate2.tex;
+				const GpuLateCarryDecision gHop2 = gpuLc.lc.OnLateFrameGpu(ctx.gpu, ctx.dispatch, in2, tOut2.tex);
+				Assert::IsTrue(gHop2.carried && !gHop2.expired);
+
+				TdV2Plane gOut1, gOut2;
+				Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, tOut1.tex, w, h, gOut1));
+				Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, tOut2.tex, w, h, gOut2));
+
+				double maxErr1 = 0.0, maxErr2 = 0.0;
+				for (int y = interior.y0; y < interior.y1; ++y)
+				{
+					// Exclude 2-hop 4x4 Catmull-Rom vertical tap footprint (vy=+0.75 reaches [-2,+4] px over 2 hops).
+					if ((y % 10) <= 2 || (y % 10) >= 6)
+						continue;
+					for (int x = interior.x0; x < interior.x1; ++x)
+					{
+						maxErr1 = (std::max)(maxErr1, std::fabs(gOut1.at(x, y) - cpuHop1.delta.at(x, y)));
+						maxErr2 = (std::max)(maxErr2, std::fabs(gOut2.at(x, y) - cpuHop2.delta.at(x, y)));
+					}
+				}
+				Assert::IsTrue(maxErr1 <= 2.0 / 256.0 && maxErr2 <= 2.0 / 256.0,
+					L"Signed-R16 LateCarry Hop 1 & Hop 2 must match CPU within <= 2/256 codes across positive & negative deltas");
+				Assert::IsTrue(gOut1.at(32, 4) < -25.0 && gOut1.at(32, 54) > 55.0,
+					L"Signed-R16 LateCarry must preserve both negative (-42.75) and positive (+96.5) carried deltas");
+
+				// 2. Native R16 UNORM cleanCodeScale parity vs R32F + Rule-3 wrong curCleanCodeScale = 1.0 negative control.
+				TexGuard tSrcR16(ctx.gpu), tLateR16(ctx.gpu), tOutR16(ctx.gpu), tOutWrongScale(ctx.gpu);
+				uploadR16Affine(srcClean, 10, tSrcR16);
+				uploadR16Affine(lateClean1, 10, tLateR16);
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tOutR16.tex, w, h, fmtR32, true, true, false, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tOutWrongScale.tex, w, h, fmtR32, true, true, false, true));
+
+				const double scale10 = Native16BridgeCodeScale(10);
+				LateCarryGuard gpuR16(ctx.gpu), gpuWrong(ctx.gpu);
+				Assert::IsTrue(gpuR16.lc.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 20u, tDelta.tex, tSrcR16.tex, nullptr, scale10, 10));
+				Assert::IsTrue(gpuWrong.lc.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 20u, tDelta.tex, tSrcR16.tex, nullptr, scale10, 10));
+
+				GpuLateCarryInput inR16 = in1;
+				inR16.seq = 21u; inR16.curCleanTex = tLateR16.tex; inR16.curCleanCodeScale = scale10;
+				Assert::IsTrue(gpuR16.lc.OnLateFrameGpu(ctx.gpu, ctx.dispatch, inR16, tOutR16.tex).carried);
+
+				GpuLateCarryInput inWrong = inR16;
+				inWrong.curCleanCodeScale = 1.0; // Rule-3 negative control: wrong scale on R16 UNORM
+				Assert::IsTrue(gpuWrong.lc.OnLateFrameGpu(ctx.gpu, ctx.dispatch, inWrong, tOutWrongScale.tex).carried);
+
+				TdV2Plane gOutR16, gOutWrong;
+				Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, tOutR16.tex, w, h, gOutR16));
+				Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, tOutWrongScale.tex, w, h, gOutWrong));
+
+				double maxR16Err = 0.0, maxWrongErr = 0.0;
+				for (int y = interior.y0; y < interior.y1; ++y)
+				{
+					if ((y % 10) <= 1 || (y % 10) >= 8) continue;
+					for (int x = interior.x0; x < interior.x1; ++x)
+					{
+						maxR16Err = (std::max)(maxR16Err, std::fabs(gOutR16.at(x, y) - gOut1.at(x, y)));
+						maxWrongErr = (std::max)(maxWrongErr, std::fabs(gOutWrong.at(x, y) - gOut1.at(x, y)));
+					}
+				}
+				Assert::IsTrue(maxR16Err <= 2.0 / 256.0, L"Native R16 UNORM cleanCodeScale must match R32F within <= 2/256 codes");
+				Assert::IsTrue(maxWrongErr > 2.0, L"Negative control: wrong curCleanCodeScale=1.0 on R16 UNORM must diverge > 2.0 codes");
+			}
+
+			// 3. PROD-05 Red-Green: 12-bit (delta=-320, clean=3200) and 16-bit (delta=+1800, clean=42000).
+			const CellMotionField stillMv = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+			struct HighBitCase { int bits; double delta; double srcClean; double lateClean; double stepVar; };
+			const HighBitCase cases[2] = {
+				{ 12, -320.0, 3200.0, 3600.0, 64000.0 },
+				{ 16, +1800.0, 42000.0, 39000.0, 2000000.0 }
+			};
+			for (const HighBitCase& c : cases)
+			{
+				TdV2Plane pDelta(w, h, c.delta), pSrc(w, h, c.srcClean), pLate(w, h, c.lateClean);
+				LateCarryContext kappa3Ctx{};
+				kappa3Ctx.pixelBoundKappa = 3.0;
+				TdV2LateCarryController cpuLc;
+				cpuLc.OnOnTimeFrame(pDelta, nullptr, &pSrc);
+				const LateCarryDecision cpuDec = cpuLc.OnLateFrame(pLate, full, &stillMv, c.stepVar, cw, ch, cellPx, nullptr, &kappa3Ctx);
+				Assert::IsTrue(cpuDec.carried);
+
+				TexGuard tDelta(ctx.gpu), tSrc(ctx.gpu), tLate(ctx.gpu), tOut(ctx.gpu);
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tDelta.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tSrc.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tLate.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tOut.tex, w, h, fmtR32, true, true, false, true));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tDelta.tex, pDelta));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tSrc.tex, pSrc));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tLate.tex, pLate));
+
+				LateCarryGuard gpuLc(ctx.gpu);
+				Assert::IsTrue(gpuLc.lc.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 30u, tDelta.tex, tSrc.tex, nullptr, 1.0, c.bits));
+				GpuLateCarryInput in{};
+				in.seq = 31u; in.curCleanTex = tLate.tex; in.active = full;
+				in.cpuMotion = &stillMv; in.stepTotalVar = c.stepVar; in.pixelBoundKappa = 3.0;
+				in.cellPx = cellPx; in.curCleanCodeScale = 1.0; in.sourceBits = c.bits;
+				Assert::IsTrue(gpuLc.lc.OnLateFrameGpu(ctx.gpu, ctx.dispatch, in, tOut.tex).carried);
+
+				TdV2Plane gOut;
+				Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, tOut.tex, w, h, gOut));
+				const double tol = 2.0 * DepthScale(c.bits) / 256.0;
+				const double err = std::fabs(gOut.at(w / 2, h / 2) - cpuDec.delta.at(w / 2, h / 2));
+				Assert::IsTrue(err <= tol,
+					L"PROD-05: 12/16-bit LateCarry GPU must scale R16 range by DepthScale(sourceBits) without clipping");
+			}
+
+			ctx.AssertCleanLog();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Phase2A_Native16BitCodeScaleBridge_LumaBandRingAndChromaEngineParity)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Phase2A_Native16BitCodeScaleBridge_LumaBandRingAndChromaEngineParity)
+		{
+			struct CheckedWarpCtx
+			{
+				std::string capturedLog;
+				pl_log log = nullptr;
+				pl_d3d11 d3d11 = nullptr;
+				pl_gpu gpu = nullptr;
+				pl_dispatch dispatch = nullptr;
+
+				static void LogCb(void* priv, enum pl_log_level level, const char* msg)
+				{
+					if (level > PL_LOG_WARN || !priv || !msg)
+						return;
+					const std::string s(msg);
+					if (s.find("Spent ") != std::string::npos &&
+					    s.find(" ms ") != std::string::npos &&
+					    s.find("(slow!)") != std::string::npos)
+						return;
+					auto* out = static_cast<std::string*>(priv);
+					if (!out->empty())
+						out->push_back('\n');
+					out->append(s);
+				}
+
+				CheckedWarpCtx()
+				{
+					pl_log_params lp = pl_log_default_params;
+					lp.log_level = PL_LOG_WARN;
+					lp.log_cb = &LogCb;
+					lp.log_priv = &capturedLog;
+					log = pl_log_create(PL_API_VER, &lp);
+					if (log != nullptr)
+					{
+						const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
+						d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
+						if (d3d11 != nullptr)
+						{
+							gpu = d3d11->gpu;
+							if (gpu != nullptr)
+								dispatch = pl_dispatch_create(log, gpu);
+						}
+					}
+				}
+
+				~CheckedWarpCtx()
+				{
+					if (dispatch != nullptr)
+						pl_dispatch_destroy(&dispatch);
+					if (d3d11 != nullptr)
+						::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
+					if (log != nullptr)
+						pl_log_destroy(&log);
+				}
+
+				void AssertReady() const
+				{
+					Assert::IsNotNull(log, L"pl_log_create failed");
+					Assert::IsNotNull(d3d11, L"pl_d3d11_create failed");
+					Assert::IsNotNull(gpu, L"d3d11->gpu is null");
+					Assert::IsNotNull(dispatch, L"pl_dispatch_create failed");
+				}
+
+				void AssertCleanLog() const
+				{
+					const std::wstring wmsg(capturedLog.begin(), capturedLog.end());
+					Assert::IsTrue(capturedLog.empty(),
+						(L"Unexpected libplacebo warning/error: " + wmsg).c_str());
+				}
+			};
+
+			struct TexGuard
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				explicit TexGuard(pl_gpu g) : gpu(g) {}
+				~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			};
+
+			struct LumaGuard
+			{
+				pl_gpu gpu = nullptr;
+				TdV2GpuEngine eng;
+				LumaGuard(pl_gpu g, const Config& c) : gpu(g), eng(c) {}
+				~LumaGuard() { eng.Release(gpu); }
+			};
+
+			struct ChromaGuard
+			{
+				pl_gpu gpu = nullptr;
+				TdV2ChromaGpuEngine eng;
+				ChromaGuard(pl_gpu g, const Config& c) : gpu(g), eng(c) {}
+				~ChromaGuard() { eng.Release(gpu); }
+			};
+
+			CheckedWarpCtx ctx;
+			ctx.AssertReady();
+
+			const pl_fmt fmtR16 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R16);
+			const pl_fmt fmtRG16 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RG16);
+			const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RG32F);
+			const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RGBA32F);
+			Assert::IsNotNull(fmtR16);
+			Assert::IsNotNull(fmtRG16);
+			Assert::IsNotNull(fmtRG32);
+			Assert::IsNotNull(fmtRGBA32);
+
+			const int w = 96, h = 64;
+			const int cw = w / 16, ch = h / 16;
+			const ActiveRect lbRect{ 8, 4, 88, 60 };
+			const double inScale = Native16BridgeCodeScale(10);
+			const double outScale = Native16BridgeCodeUnit(10);
+			const double stepU16 = Native16BridgeStepU16(10);
+
+			auto uploadR16 = [&](const TdV2Plane& pl, TexGuard& tg) {
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tg.tex, pl.w, pl.h, fmtR16, true, false, true, false));
+				std::vector<uint16_t> buf(pl.v.size(), 0u);
+				for (size_t i = 0; i < pl.v.size(); ++i)
+				{
+					const double q = std::round(kNative16BridgeZeroU16 + pl.v[i] * stepU16);
+					buf[i] = static_cast<uint16_t>((std::max)(0.0, (std::min)(65535.0, q)));
+				}
+				pl_tex_transfer_params xp{};
+				xp.tex = tg.tex; xp.ptr = buf.data(); xp.row_pitch = static_cast<size_t>(pl.w) * sizeof(uint16_t);
+				Assert::IsTrue(pl_tex_upload(ctx.gpu, &xp));
+			};
+
+			auto downloadR16Decoded = [&](pl_tex tex, int pw, int ph) -> TdV2Plane {
+				std::vector<uint16_t> buf(static_cast<size_t>(pw) * static_cast<size_t>(ph), 0u);
+				pl_tex_transfer_params xp{};
+				xp.tex = tex; xp.ptr = buf.data(); xp.row_pitch = static_cast<size_t>(pw) * sizeof(uint16_t);
+				Assert::IsTrue(pl_tex_download(ctx.gpu, &xp));
+				TdV2Plane out(pw, ph, 0.0);
+				for (size_t i = 0; i < buf.size(); ++i)
+					out.v[i] = static_cast<double>(buf[i]) / stepU16;
+				return out;
+			};
+
+			auto renderScene = [&](double sx, double sy, double atten) -> TdV2Plane {
+				TdV2Plane p(w, h, 64.0);
+				for (int y = lbRect.y0; y < lbRect.y1; ++y)
+				{
+					for (int x = lbRect.x0; x < lbRect.x1; ++x)
+					{
+						const double px = static_cast<double>(x) - sx;
+						const double py = static_cast<double>(y) - sy;
+						p.at(x, y) = 480.0 + atten * (
+							42.0 * std::sin(2.0 * 3.14159265358979323846 * px / 11.0) * std::cos(2.0 * 3.14159265358979323846 * py / 9.5) +
+							16.0 * std::cos(2.0 * 3.14159265358979323846 * (px / 4.8 + py / 5.2)));
+					}
+				}
+				return p;
+			};
+
+			const TdV2Plane curY = renderScene(0.0, 0.0, 0.45);
+			const TdV2Plane prevY = renderScene(0.5, -0.25, 1.0);
+			const TdV2Plane nextY = renderScene(-0.5, 0.25, 1.0);
+			const CellMotionField mvPrev = CellMotionField::Uniform(cw, ch, 0.5, -0.25, 0.5, -0.25, RegionMotionClass::Camera);
+			const CellMotionField mvNext = CellMotionField::Uniform(cw, ch, -0.5, 0.25, -0.5, 0.25, RegionMotionClass::Camera);
+
+			TexGuard tCur(ctx.gpu), tPrev(ctx.gpu), tNext(ctx.gpu), tOut(ctx.gpu);
+			uploadR16(curY, tCur);
+			uploadR16(prevY, tPrev);
+			uploadR16(nextY, tNext);
+			Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tOut.tex, w, h, fmtR16, true, true, false, true));
+
+			VpSkeleton::PlTexBackend backend(ctx.gpu);
+			auto runLumaMode = [&](const Config& cfg, bool withRefs, bool warmRing, double useInScale, TdV2Plane& outGpu, TdV2Plane& outCpu, uint64_t& ringHits) {
+				FrameProcessInput ci{};
+				ci.seq = 10u; ci.receivedY = curY; ci.cleanY = curY; ci.hasCleanSplit = true;
+				ci.activeRect = lbRect; ci.hasStepPrior = true; ci.estimatedStepDelta = 28.0;
+				if (withRefs)
+				{
+					ci.prevPeak = { &prevY, &mvPrev, false };
+					ci.nextPeak = { &nextY, &mvNext, false };
+				}
+				outCpu = TdV2ReferenceEngine(cfg).ProcessFrame(ci).outputY;
+
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+				Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
+					TdV2GpuEngine::ArenaRequestsForConfig(ctx.gpu, w, h, cfg), VpSkeleton::Tier::T2)));
+				LumaGuard gEng(ctx.gpu, cfg);
+				if (warmRing)
+				{
+					arena.BeginFrame();
+					Assert::IsTrue(gEng.eng.PrecomputeBandRingFrame(ctx.gpu, ctx.dispatch, 9u, tPrev.tex, lbRect, 10, &arena, useInScale));
+					Assert::IsTrue(gEng.eng.PrecomputeBandRingFrame(ctx.gpu, ctx.dispatch, 11u, tNext.tex, lbRect, 10, &arena, useInScale));
+				}
+				GpuFrameInput gi{};
+				gi.seq = 10u; gi.w = w; gi.h = h; gi.activeRect = lbRect;
+				gi.receivedYTex = tCur.tex; gi.cleanYTex = tCur.tex; gi.hasCleanSplit = true;
+				gi.inputCodeScale = useInScale; gi.outputCodeScale = outScale;
+				gi.hasStepPrior = true; gi.estimatedStepDelta = 28.0;
+				if (withRefs)
+				{
+					gi.prevPeak.cleanTex = tPrev.tex; gi.prevPeak.cleanSeq = 9u; gi.prevPeak.motion = &mvPrev;
+					gi.nextPeak.cleanTex = tNext.tex; gi.nextPeak.cleanSeq = 11u; gi.nextPeak.motion = &mvNext;
+				}
+				GpuFrameOutput go{};
+				go.outputYTex = tOut.tex;
+				arena.BeginFrame();
+				Assert::IsTrue(gEng.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gi, go, &arena) && go.succeeded);
+				ringHits = go.bandRingHits;
+				outGpu = downloadR16Decoded(tOut.tex, w, h);
+			};
+
+			auto checkLumaParity = [&](const TdV2Plane& g, const TdV2Plane& c, const wchar_t* label) {
+				double maxActive = 0.0, maxBorder = 0.0;
+				for (int y = 0; y < h; ++y)
+				{
+					for (int x = 0; x < w; ++x)
+					{
+						const double d = std::fabs(g.at(x, y) - c.at(x, y));
+						if (x >= lbRect.x0 && x < lbRect.x1 && y >= lbRect.y0 && y < lbRect.y1)
+							maxActive = (std::max)(maxActive, d);
+						else
+							maxBorder = (std::max)(maxBorder, d);
+					}
+				}
+				Assert::IsTrue(maxActive <= 0.55, label);
+				Assert::AreEqual(0.0, maxBorder, 1e-6, L"Letterbox border must have 0 LSB drift under native R16 bridge");
+			};
+
+			TdV2Plane gOut, cOut;
+			uint64_t hits = 0;
+
+			// (a) K = 0 kPassSeedCopy
+			Config cfgRef = MakePreset(Preset::Reference, Mode::On);
+			runLumaMode(cfgRef, false, false, inScale, gOut, cOut, hits);
+			checkLumaParity(gOut, cOut, L"K=0 native R16 bridge must match CPU within <= 0.55 LSB");
+
+			// (b) Preset::Reference K = 2
+			runLumaMode(cfgRef, true, false, inScale, gOut, cOut, hits);
+			checkLumaParity(gOut, cOut, L"Reference K=2 native R16 bridge must match CPU within <= 0.55 LSB");
+
+			// (c) Preset::RealTime + PrecomputeBandRingFrame(..., inputCodeScale)
+			// C22/AUD-06/SEAM-10 contract: bandRing_ commutes safely with still zero-motion refs (nonzero CPU motion
+			// legally routes to warp-fallback, covered by subtests (b)/(d)). Verify warm bandRing_ hit + native R16 parity.
+			Config cfgRt = MakePreset(Preset::RealTime, Mode::On);
+			cfgRt.enableNorm16RealTimeBands = false;
+			cfgRt.enableBandRingCache = true;
+			{
+				const TdV2Plane prevStillY = renderScene(0.0, 0.0, 1.0);
+				const TdV2Plane nextStillY = renderScene(0.0, 0.0, 1.0);
+				const CellMotionField mvStill = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+				TexGuard tPrevStill(ctx.gpu), tNextStill(ctx.gpu);
+				uploadR16(prevStillY, tPrevStill);
+				uploadR16(nextStillY, tNextStill);
+
+				FrameProcessInput ciStill{};
+				ciStill.seq = 10u; ciStill.receivedY = curY; ciStill.cleanY = curY; ciStill.hasCleanSplit = true;
+				ciStill.activeRect = lbRect; ciStill.hasStepPrior = true; ciStill.estimatedStepDelta = 28.0;
+				ciStill.prevPeak = { &prevStillY, &mvStill, false };
+				ciStill.nextPeak = { &nextStillY, &mvStill, false };
+				cOut = TdV2ReferenceEngine(cfgRt).ProcessFrame(ciStill).outputY;
+
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arenaRt(backend);
+				Assert::IsTrue(arenaRt.Reserve(VpSkeleton::PlanArena(
+					TdV2GpuEngine::ArenaRequestsForConfig(ctx.gpu, w, h, cfgRt), VpSkeleton::Tier::T2)));
+				LumaGuard gEngRt(ctx.gpu, cfgRt);
+				arenaRt.BeginFrame();
+				Assert::IsTrue(gEngRt.eng.PrecomputeBandRingFrame(ctx.gpu, ctx.dispatch, 9u, tPrevStill.tex, lbRect, 10, &arenaRt, inScale));
+				Assert::IsTrue(gEngRt.eng.PrecomputeBandRingFrame(ctx.gpu, ctx.dispatch, 11u, tNextStill.tex, lbRect, 10, &arenaRt, inScale));
+
+				GpuFrameInput giStill{};
+				giStill.seq = 10u; giStill.w = w; giStill.h = h; giStill.activeRect = lbRect;
+				giStill.receivedYTex = tCur.tex; giStill.cleanYTex = tCur.tex; giStill.hasCleanSplit = true;
+				giStill.inputCodeScale = inScale; giStill.outputCodeScale = outScale;
+				giStill.hasStepPrior = true; giStill.estimatedStepDelta = 28.0;
+				giStill.prevPeak.cleanTex = tPrevStill.tex; giStill.prevPeak.cleanSeq = 9u; giStill.prevPeak.motion = &mvStill;
+				giStill.nextPeak.cleanTex = tNextStill.tex; giStill.nextPeak.cleanSeq = 11u; giStill.nextPeak.motion = &mvStill;
+				GpuFrameOutput goStill{};
+				goStill.outputYTex = tOut.tex;
+				arenaRt.BeginFrame();
+				Assert::IsTrue(gEngRt.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, giStill, goStill, &arenaRt) && goStill.succeeded);
+				hits = goStill.bandRingHits;
+				gOut = downloadR16Decoded(tOut.tex, w, h);
+			}
+			Assert::IsTrue(hits >= 2u, L"PrecomputeBandRingFrame(..., inputCodeScale) must warm bandRing_ for both refs");
+			checkLumaParity(gOut, cOut, L"RealTime + PrecomputeBandRingFrame native R16 bridge must match CPU within <= 0.55 LSB");
+
+			// (d) realTimeLmOnly = true
+			Config cfgLm = cfgRt;
+			cfgLm.realTimeLmOnly = true;
+			runLumaMode(cfgLm, true, false, inScale, gOut, cOut, hits);
+			checkLumaParity(gOut, cOut, L"realTimeLmOnly native R16 bridge must match CPU within <= 0.55 LSB");
+
+			// (e) Rule-3 negative control: mismatched inputCodeScale = 1.0 on R16 UNORM collapses > 100 codes.
+			TdV2Plane gBad, cBad;
+			runLumaMode(cfgRef, true, false, 1.0, gBad, cBad, hits);
+			double maxBad = 0.0;
+			for (int y = lbRect.y0; y < lbRect.y1; ++y)
+				for (int x = lbRect.x0; x < lbRect.x1; ++x)
+					maxBad = (std::max)(maxBad, std::fabs(gBad.at(x, y) - cBad.at(x, y)));
+			Assert::IsTrue(maxBad > 100.0, L"Negative control: mismatched inputCodeScale=1.0 on R16 UNORM must diverge > 100 codes");
+
+			// (f) Chroma engine RG16 UNORM inputCodeScale parity on Yuv420 and Yuv422.
+			const ChromaSubsampling subModes[2] = { ChromaSubsampling::Yuv420, ChromaSubsampling::Yuv422 };
+			const DeliveredChromaFormat delivModes[2] = { DeliveredChromaFormat::Yuv420, DeliveredChromaFormat::Yuv422 };
+			for (int mi = 0; mi < 2; ++mi)
+			{
+				const int subX = 2;
+				const int subY = (subModes[mi] == ChromaSubsampling::Yuv420) ? 2 : 1;
+				const int cW = w / subX, cH = h / subY;
+				TdV2Plane curCb(cW, cH, 512.0), curCr(cW, cH, 512.0), refCb(cW, cH, 512.0), refCr(cW, cH, 512.0);
+				for (int y = 0; y < cH; ++y)
+				{
+					for (int x = 0; x < cW; ++x)
+					{
+						const double s1 = 26.0 * std::sin(2.0 * 3.14159265358979323846 * x / 10.0);
+						const double s2 = -22.0 * std::cos(2.0 * 3.14159265358979323846 * y / 9.0);
+						refCb.at(x, y) = 512.0 + s1;
+						refCr.at(x, y) = 512.0 + s2;
+						curCb.at(x, y) = 512.0 + 0.4 * s1;
+						curCr.at(x, y) = 512.0 + 0.4 * s2;
+					}
+				}
+				auto uploadRG16 = [&](const TdV2Plane& cb, const TdV2Plane& cr, TexGuard& tg) {
+					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tg.tex, cW, cH, fmtRG16, true, false, true, false));
+					std::vector<uint16_t> buf(static_cast<size_t>(cW) * static_cast<size_t>(cH) * 2u, 0u);
+					for (size_t i = 0; i < cb.v.size(); ++i)
+					{
+						buf[2u * i + 0u] = static_cast<uint16_t>((std::max)(0.0, (std::min)(65535.0, std::round(kNative16BridgeZeroU16 + cb.v[i] * stepU16))));
+						buf[2u * i + 1u] = static_cast<uint16_t>((std::max)(0.0, (std::min)(65535.0, std::round(kNative16BridgeZeroU16 + cr.v[i] * stepU16))));
+					}
+					pl_tex_transfer_params xp{};
+					xp.tex = tg.tex; xp.ptr = buf.data(); xp.row_pitch = static_cast<size_t>(cW) * 2u * sizeof(uint16_t);
+					Assert::IsTrue(pl_tex_upload(ctx.gpu, &xp));
+				};
+
+				TexGuard tChCur(ctx.gpu), tChRef(ctx.gpu), tChDelta(ctx.gpu), tChOutUv(ctx.gpu);
+				uploadRG16(curCb, curCr, tChCur);
+				uploadRG16(refCb, refCr, tChRef);
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tChDelta.tex, cW, cH, fmtRG32, true, true, false, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tChOutUv.tex, cW, cH, fmtRGBA32, true, true, false, true));
+
+				const CellMotionField stillMf = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+				Config chCfg = MakePreset(Preset::Reference, Mode::On);
+				chCfg.enableNorm16RealTimeBands = false;
+				chCfg.enableHalfResChromaL = false;
+
+				ChromaProcessInput cIn{};
+				cIn.seq = static_cast<uint64_t>(50 + mi);
+				cIn.lumaW = w; cIn.lumaH = h;
+				cIn.codedSubsampling = subModes[mi];
+				cIn.deliveredFormat = delivModes[mi];
+				cIn.gridStatus = ChromaGridStatus::Identified;
+				cIn.activeRect = lbRect;
+				cIn.receivedCb = curCb; cIn.receivedCr = curCr;
+				cIn.hasCleanSplit = true; cIn.cleanCb = curCb; cIn.cleanCr = curCr;
+				cIn.prevPeak.cleanCb = &refCb; cIn.prevPeak.cleanCr = &refCr; cIn.prevPeak.lumaMotion = &stillMf;
+				cIn.hasStepPrior = true; cIn.estimatedStepDelta = 24.0;
+				const ChromaProcessResult chCpu = TdV2ChromaEngine(chCfg).ProcessFrame(cIn);
+
+				ChromaGpuInput gIn{};
+				gIn.seq = cIn.seq; gIn.lumaW = w; gIn.lumaH = h;
+				gIn.codedSubsampling = subModes[mi]; gIn.deliveredFormat = delivModes[mi];
+				gIn.gridStatus = ChromaGridStatus::Identified; gIn.activeRect = lbRect;
+				gIn.receivedTex = tChCur.tex; gIn.cleanUvTex = tChCur.tex; gIn.hasCleanSplit = true;
+				gIn.inputCodeScale = inScale;
+				gIn.prevPeak.cleanUvTex = tChRef.tex; gIn.prevPeak.lumaMotion = &stillMf;
+				gIn.hasStepPrior = true; gIn.estimatedStepDelta = 24.0;
+				ChromaGpuOutput gOutCh{};
+				gOutCh.outCodedDeltaTex = tChDelta.tex;
+				gOutCh.outDeliveredUvTex = tChOutUv.tex;
+
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> chArena(backend);
+				Assert::IsTrue(chArena.Reserve(VpSkeleton::PlanArena(
+					TdV2ChromaGpuEngine::ArenaRequestsForConfig(ctx.gpu, w, h, subModes[mi], delivModes[mi], chCfg), VpSkeleton::Tier::T1)));
+				ChromaGuard chGpu(ctx.gpu, chCfg);
+				chArena.BeginFrame();
+				Assert::IsTrue(chGpu.eng.ProcessChromaGpu(ctx.gpu, ctx.dispatch, gIn, gOutCh, &chArena) && gOutCh.succeeded);
+
+				std::vector<float> rgba(static_cast<size_t>(cW) * static_cast<size_t>(cH) * 4u, 0.0f);
+				pl_tex_transfer_params xp{};
+				xp.tex = tChOutUv.tex; xp.ptr = rgba.data(); xp.row_pitch = static_cast<size_t>(cW) * 4u * sizeof(float);
+				Assert::IsTrue(pl_tex_download(ctx.gpu, &xp));
+				double maxChErr = 0.0;
+				for (size_t i = 0; i < curCb.v.size(); ++i)
+				{
+					maxChErr = (std::max)(maxChErr, std::fabs(static_cast<double>(rgba[4u * i + 0u]) - chCpu.outputCb.v[i]));
+					maxChErr = (std::max)(maxChErr, std::fabs(static_cast<double>(rgba[4u * i + 1u]) - chCpu.outputCr.v[i]));
+				}
+				Assert::IsTrue(maxChErr <= 0.55, L"Chroma RG16 UNORM inputCodeScale must match FP64 CPU within <= 0.55 LSB");
+			}
+
+			ctx.AssertCleanLog();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Phase2A_FtzSafeR32fDeltaBitPack_PocsSwitch_AndCellPx32SmoothGuardParity)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Phase2A_FtzSafeR32fDeltaBitPack_PocsSwitch_AndCellPx32SmoothGuardParity)
+		{
+			struct CheckedWarpCtx
+			{
+				std::string capturedLog;
+				pl_log log = nullptr;
+				pl_d3d11 d3d11 = nullptr;
+				pl_gpu gpu = nullptr;
+				pl_dispatch dispatch = nullptr;
+
+				static void LogCb(void* priv, enum pl_log_level level, const char* msg)
+				{
+					if (level > PL_LOG_WARN || !priv || !msg)
+						return;
+					const std::string s(msg);
+					if (s.find("Spent ") != std::string::npos &&
+					    s.find(" ms ") != std::string::npos &&
+					    s.find("(slow!)") != std::string::npos)
+						return;
+					auto* out = static_cast<std::string*>(priv);
+					if (!out->empty())
+						out->push_back('\n');
+					out->append(s);
+				}
+
+				CheckedWarpCtx()
+				{
+					pl_log_params lp = pl_log_default_params;
+					lp.log_level = PL_LOG_WARN;
+					lp.log_cb = &LogCb;
+					lp.log_priv = &capturedLog;
+					log = pl_log_create(PL_API_VER, &lp);
+					if (log != nullptr)
+					{
+						const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
+						d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
+						if (d3d11 != nullptr)
+						{
+							gpu = d3d11->gpu;
+							if (gpu != nullptr)
+								dispatch = pl_dispatch_create(log, gpu);
+						}
+					}
+				}
+
+				~CheckedWarpCtx()
+				{
+					if (dispatch != nullptr)
+						pl_dispatch_destroy(&dispatch);
+					if (d3d11 != nullptr)
+						::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
+					if (log != nullptr)
+						pl_log_destroy(&log);
+				}
+
+				void AssertReady() const
+				{
+					Assert::IsNotNull(log, L"pl_log_create failed");
+					Assert::IsNotNull(d3d11, L"pl_d3d11_create failed");
+					Assert::IsNotNull(gpu, L"d3d11->gpu is null");
+					Assert::IsNotNull(dispatch, L"pl_dispatch_create failed");
+				}
+
+				void AssertCleanLog() const
+				{
+					const std::wstring wmsg(capturedLog.begin(), capturedLog.end());
+					Assert::IsTrue(capturedLog.empty(),
+						(L"Unexpected libplacebo warning/error: " + wmsg).c_str());
+				}
+			};
+
+			struct TexGuard
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				explicit TexGuard(pl_gpu g) : gpu(g) {}
+				~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			};
+
+			struct LumaGuard
+			{
+				pl_gpu gpu = nullptr;
+				TdV2GpuEngine eng;
+				LumaGuard(pl_gpu g, const Config& c) : gpu(g), eng(c) {}
+				~LumaGuard() { eng.Release(gpu); }
+			};
+
+			CheckedWarpCtx ctx;
+			ctx.AssertReady();
+
+			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
+			const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RG32F);
+			Assert::IsNotNull(fmtR32);
+			Assert::IsNotNull(fmtRG32);
+			VpSkeleton::PlTexBackend backend(ctx.gpu);
+
+			auto maxAbsDiff = [](const TdV2Plane& a, const TdV2Plane& b) -> double {
+				double m = 0.0;
+				for (size_t i = 0; i < a.v.size(); ++i)
+					m = (std::max)(m, std::fabs(a.v[i] - b.v[i]));
+				return m;
+			};
+
+			// 1. FTZ-safe R32F 2-LSB deltaScratch on 70x54 letterbox {4, 2, 66, 52} with tdDeltaTex=nullptr,
+			//    cellProjIterations=0, enableSmoothLayer4Guard=true, covering exact 0, subnormal 1e-38,
+			//    negative powers of two (-1, -2, -4), fl=1 (cellsLimited), and fl=2 (edgeMapTex NaN closure).
+			{
+				const int w = 70, h = 54;
+				const int cw = (w + 15) / 16, ch = (h + 15) / 16;
+				const ActiveRect lb{ 4, 2, 66, 52 };
+				const CellMotionField stillMv = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+
+				TdV2Plane curClean(w, h, 400.0), refClean(w, h, 400.0), curRec(w, h, 400.0), edgePlane(w, h, 0.25);
+				std::mt19937 rng(20261225u);
+				std::normal_distribution<double> gr(0.0, 3.0);
+				for (int y = lb.y0; y < lb.y1; ++y)
+				{
+					for (int x = lb.x0; x < lb.x1; ++x)
+					{
+						double d = 0.0;
+						if (x < 16) d = 0.0;
+						else if (x < 24) d = 1e-38;
+						else if (x < 34) d = -1.0;
+						else if (x < 44) d = -2.0;
+						else if (x < 54) d = -4.0;
+						else d = 14.0 * std::sin(0.5 * x) * std::cos(0.4 * y);
+						refClean.at(x, y) = 400.0 + d;
+						curClean.at(x, y) = 400.0;
+						curRec.at(x, y) = curClean.at(x, y) + gr(rng);
+					}
+				}
+				edgePlane.at(36, 26) = std::numeric_limits<double>::quiet_NaN(); // triggers fl = 2 NaN closure
+
+				Config cfg = MakePreset(Preset::RealTime, Mode::On);
+				cfg.enableNorm16RealTimeBands = false;
+				cfg.enableBandRingCache = false;
+				cfg.cellProjIterations = 0;
+				cfg.enableSmoothLayer4Guard = true;
+				cfg.enableRegionTailoring = true;
+				cfg.pixelBoundKappa = 0.5; // triggers fl = 1 (cellsLimited)
+
+				FrameProcessInput ci{};
+				ci.seq = 1u; ci.receivedY = curRec; ci.cleanY = curClean; ci.hasCleanSplit = true;
+				ci.activeRect = lb; ci.prevPeak = { &refClean, &stillMv, false };
+				ci.hasStepPrior = true; ci.estimatedStepDelta = 6.0;
+				ci.retainedGrainVar.assign(static_cast<size_t>(cw * ch), 9.0);
+				ci.edgeMapPlane = &edgePlane;
+				StandInRegistry siCpu, siGpu;
+				const FrameProcessResult cpuRes = TdV2ReferenceEngine(cfg).ProcessFrame(ci, &siCpu);
+
+				TexGuard tRec(ctx.gpu), tClean(ctx.gpu), tRef(ctx.gpu), tEdge(ctx.gpu), tOut(ctx.gpu);
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tRec.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tClean.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tRef.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tEdge.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tOut.tex, w, h, fmtR32, true, true, false, true));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tRec.tex, curRec));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tClean.tex, curClean));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tRef.tex, refClean));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tEdge.tex, edgePlane));
+
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+				Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
+					TdV2GpuEngine::ArenaRequestsForConfig(ctx.gpu, w, h, cfg), VpSkeleton::Tier::T2)));
+				LumaGuard gEng(ctx.gpu, cfg);
+				GpuFrameInput gi{};
+				gi.seq = 1u; gi.w = w; gi.h = h; gi.activeRect = lb;
+				gi.receivedYTex = tRec.tex; gi.cleanYTex = tClean.tex; gi.hasCleanSplit = true;
+				gi.prevPeak.cleanTex = tRef.tex; gi.prevPeak.motion = &stillMv;
+				gi.hasStepPrior = true; gi.estimatedStepDelta = 6.0;
+				gi.retainedGrainVar = ci.retainedGrainVar;
+				gi.edgeMapTex = tEdge.tex;
+				GpuFrameOutput go{};
+				go.outputYTex = tOut.tex;
+				go.tdDeltaTex = nullptr;
+				arena.BeginFrame();
+				Assert::IsTrue(gEng.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gi, go, &arena, &siGpu) && go.succeeded);
+
+				TdV2Plane gOut;
+				Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, tOut.tex, w, h, gOut));
+				for (double v : gOut.v)
+					Assert::IsTrue(std::isfinite(v), L"FTZ-safe R32F deltaScratch must produce 100% finite outputs");
+				Assert::IsTrue(siCpu.IsActive(StandInKind::NonFiniteClosure) && siGpu.IsActive(StandInKind::NonFiniteClosure),
+					L"NaN in edgeMapTex must engage NonFiniteClosure (fl = 2) on both CPU and GPU");
+				Assert::IsTrue(maxAbsDiff(cpuRes.outputY, gOut) <= 1e-3,
+					L"FTZ-safe R32F 2-LSB deltaScratch on 70x54 letterbox must match CPU within <= 1e-3");
+			}
+
+			// 2. cellPx = 32 (!sameCleanRec): live-switch privDeltaPocsScratch_ (cellProjIterations 0 -> 2 + tdDeltaTex -> 0, PROD-24)
+			//    + enableSmoothLayer4Guard = false negative control.
+			{
+				const int w = 96, h = 64, cellPx = 32;
+				const int cw = w / cellPx, ch = h / cellPx; // 3x2 cells
+				const ActiveRect full = ActiveRect::Full(w, h);
+				const CellMotionField stillMv = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+
+				TdV2Plane refClean(w, h, 420.0), curClean(w, h, 420.0), curRec(w, h, 420.0);
+				std::mt19937 rng32(20261232u);
+				std::normal_distribution<double> gr(0.0, 1.5);
+				for (int y = 0; y < h; ++y)
+				{
+					for (int x = 0; x < w; ++x)
+					{
+						const double lowSig = 28.0 * std::sin(2.0 * 3.14159265358979323846 * x / 18.0);
+						const double hfRow = ((y & 1) == 0 ? 1.0 : -1.0) * 8.0;
+						refClean.at(x, y) = 420.0 + lowSig;
+						curClean.at(x, y) = 420.0 + 0.5 * lowSig + hfRow;
+						curRec.at(x, y) = curClean.at(x, y) + ((y & 1) == 0 ? 1.5 : -1.5) + 0.1 * gr(rng32);
+					}
+				}
+				// Strongly varying per-cell retainedGrainVar (at grainCellPx = cellPx = 32) so smooth Layer-4 guard eliminates the x=31|32 cell seam.
+				std::vector<double> rgv(static_cast<size_t>(cw * ch), 0.0);
+				for (int cy = 0; cy < ch; ++cy)
+					for (int cx = 0; cx < cw; ++cx)
+						rgv[static_cast<size_t>(cy * cw + cx)] = ((cx + cy) & 1) ? 80.0 : 0.0;
+
+				Config cfg0 = MakePreset(Preset::RealTime, Mode::On);
+				cfg0.cellPx = cellPx;
+				cfg0.grainCellPx = cellPx;
+				cfg0.enableNorm16RealTimeBands = false;
+				cfg0.enableBandRingCache = false;
+				cfg0.enableFocusMapBokehGate = false;
+				cfg0.cellProjIterations = 0;
+				cfg0.enableSmoothLayer4Guard = true;
+				cfg0.estimator = VarianceEstimator::A2_RoundingCells;
+				cfg0.pixelBoundKappa = 2.5;
+
+				Config cfgPocs = cfg0;
+				cfgPocs.cellProjIterations = 2;
+
+				Config cfgNoSmooth = cfg0;
+				cfgNoSmooth.enableSmoothLayer4Guard = false;
+
+				TexGuard tRec(ctx.gpu), tClean(ctx.gpu), tRef(ctx.gpu), tOut(ctx.gpu), tDelta(ctx.gpu);
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tRec.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tClean.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tRef.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tOut.tex, w, h, fmtR32, true, true, false, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tDelta.tex, w, h, fmtRG32, true, true, false, true));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tRec.tex, curRec));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tClean.tex, curClean));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tRef.tex, refClean));
+
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+				Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
+					TdV2GpuEngine::ArenaRequestsForConfig(ctx.gpu, w, h, cfgPocs), VpSkeleton::Tier::T2)));
+				LumaGuard gEng(ctx.gpu, cfg0);
+
+				auto runSwitchStep = [&](const Config& c, pl_tex optDeltaTex, uint64_t seq) -> TdV2Plane {
+					gEng.eng.SetConfig(c);
+					FrameProcessInput ci{};
+					ci.seq = seq; ci.receivedY = curRec; ci.cleanY = curClean; ci.hasCleanSplit = true;
+					ci.activeRect = full; ci.prevPeak = { &refClean, &stillMv, false };
+					ci.hasStepPrior = true; ci.estimatedStepDelta = 36.0; ci.retainedGrainVar = rgv;
+					const FrameProcessResult cRes = TdV2ReferenceEngine(c).ProcessFrame(ci);
+
+					GpuFrameInput gi{};
+					gi.seq = seq; gi.w = w; gi.h = h; gi.activeRect = full;
+					gi.receivedYTex = tRec.tex; gi.cleanYTex = tClean.tex; gi.hasCleanSplit = true;
+					gi.prevPeak.cleanTex = tRef.tex; gi.prevPeak.motion = &stillMv;
+					gi.hasStepPrior = true; gi.estimatedStepDelta = 36.0; gi.retainedGrainVar = rgv;
+					GpuFrameOutput go{};
+					go.outputYTex = tOut.tex;
+					go.tdDeltaTex = optDeltaTex;
+					arena.BeginFrame();
+					const bool procOk = gEng.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gi, go, &arena);
+					const std::string diagStr = "ProcessFrameGpu failed (seq=" + std::to_string(seq) +
+						", lastError='" + go.lastError + "', log='" + ctx.capturedLog + "')";
+					const std::wstring wDiagStr(diagStr.begin(), diagStr.end());
+					Assert::IsTrue(procOk && go.succeeded, wDiagStr.c_str());
+					TdV2Plane gOut;
+					Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, tOut.tex, w, h, gOut));
+					Assert::IsTrue(maxAbsDiff(cRes.outputY, gOut) <= 1e-3,
+						L"PROD-24: cellPx=32 live POCS/tdDeltaTex switch must match CPU within <= 1e-3");
+					return gOut;
+				};
+
+				const TdV2Plane outStep0 = runSwitchStep(cfg0, nullptr, 1u);
+				(void)runSwitchStep(cfgPocs, tDelta.tex, 2u); // Live switch to POCS=2 + tdDeltaTex (PROD-24!)
+				const TdV2Plane outStepBack = runSwitchStep(cfg0, nullptr, 3u); // Live switch back to POCS=0
+				Assert::IsTrue(maxAbsDiff(outStep0, outStepBack) <= 1e-5,
+					L"Live switch back to cellProjIterations=0 must restore identical output");
+
+				// Rule-3 negative control: enableSmoothLayer4Guard = false increases cross-cell boundary step.
+				const TdV2Plane outNoSmooth = runSwitchStep(cfgNoSmooth, nullptr, 4u);
+				auto boundaryDeltaStep = [&](const TdV2Plane& out) -> double {
+					double s = 0.0;
+					for (int y = 4; y < h - 4; ++y)
+					{
+						const double dL = out.at(31, y) - curRec.at(31, y);
+						const double dR = out.at(32, y) - curRec.at(32, y);
+						s += std::fabs(dR - dL);
+					}
+					return s;
+				};
+				Assert::IsTrue(boundaryDeltaStep(outStep0) < boundaryDeltaStep(outNoSmooth),
+					L"enableSmoothLayer4Guard=true must reduce cross-cell boundary step vs enableSmoothLayer4Guard=false");
+			}
+
+			ctx.AssertCleanLog();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Phase2AB_Auto4k60Controller_BandRingFlush_And_P1WarpFineDownParity)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Phase2AB_Auto4k60Controller_BandRingFlush_And_P1WarpFineDownParity)
+		{
+			struct CheckedWarpCtx
+			{
+				std::string capturedLog;
+				pl_log log = nullptr;
+				pl_d3d11 d3d11 = nullptr;
+				pl_gpu gpu = nullptr;
+				pl_dispatch dispatch = nullptr;
+
+				static void LogCb(void* priv, enum pl_log_level level, const char* msg)
+				{
+					if (level > PL_LOG_WARN || !priv || !msg)
+						return;
+					const std::string s(msg);
+					if (s.find("Spent ") != std::string::npos &&
+					    s.find(" ms ") != std::string::npos &&
+					    s.find("(slow!)") != std::string::npos)
+						return;
+					auto* out = static_cast<std::string*>(priv);
+					if (!out->empty())
+						out->push_back('\n');
+					out->append(s);
+				}
+
+				CheckedWarpCtx()
+				{
+					pl_log_params lp = pl_log_default_params;
+					lp.log_level = PL_LOG_WARN;
+					lp.log_cb = &LogCb;
+					lp.log_priv = &capturedLog;
+					log = pl_log_create(PL_API_VER, &lp);
+					if (log != nullptr)
+					{
+						const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
+						d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
+						if (d3d11 != nullptr)
+						{
+							gpu = d3d11->gpu;
+							if (gpu != nullptr)
+								dispatch = pl_dispatch_create(log, gpu);
+						}
+					}
+				}
+
+				~CheckedWarpCtx()
+				{
+					if (dispatch != nullptr)
+						pl_dispatch_destroy(&dispatch);
+					if (d3d11 != nullptr)
+						::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
+					if (log != nullptr)
+						pl_log_destroy(&log);
+				}
+
+				void AssertReady() const
+				{
+					Assert::IsNotNull(log, L"pl_log_create failed");
+					Assert::IsNotNull(d3d11, L"pl_d3d11_create failed");
+					Assert::IsNotNull(gpu, L"d3d11->gpu is null");
+					Assert::IsNotNull(dispatch, L"pl_dispatch_create failed");
+				}
+
+				void AssertCleanLog() const
+				{
+					const std::wstring wmsg(capturedLog.begin(), capturedLog.end());
+					Assert::IsTrue(capturedLog.empty(),
+						(L"Unexpected libplacebo warning/error: " + wmsg).c_str());
+				}
+			};
+
+			struct TexGuard
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				explicit TexGuard(pl_gpu g) : gpu(g) {}
+				~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			};
+
+			struct LumaGuard
+			{
+				pl_gpu gpu = nullptr;
+				TdV2GpuEngine eng;
+				LumaGuard(pl_gpu g, const Config& c) : gpu(g), eng(c) {}
+				~LumaGuard() { eng.Release(gpu); }
+			};
+
+			// 1. ResolveAdaptiveKCap: 3840x2160 @ 60 Hz, activeTileFraction = 0.80 vs Rule-3 controls (0.50, 24 Hz, 1440p).
+			{
+				Config cfg60 = MakeRealTime4k60Preset(Mode::On);
+				cfg60.sourceHz = 60.0;
+				CoverageAdaptiveKState st{};
+				const AdaptiveKDecision dOn = ResolveAdaptiveKCap(cfg60, 3840, 2160, 3, false, 0.80, st, true);
+				Assert::IsTrue(dOn.auto4k60Active && dOn.auto4k60LmOnlyActive,
+					L"4K60 with activeTileFraction=0.80 must activate auto4k60LmOnlyActive");
+
+				// Rule-3 negative control 1: letterboxed activeTileFraction <= 0.50
+				CoverageAdaptiveKState stLb{};
+				const AdaptiveKDecision dLb = ResolveAdaptiveKCap(cfg60, 3840, 2160, 3, false, 0.50, stLb, true);
+				Assert::IsFalse(dLb.auto4k60LmOnlyActive,
+					L"Negative control: activeTileFraction=0.50 must keep auto4k60LmOnlyActive == false");
+
+				// Rule-3 negative control 2: 24 Hz
+				Config cfg24 = cfg60;
+				cfg24.sourceHz = 24.0;
+				CoverageAdaptiveKState st24{};
+				const AdaptiveKDecision d24 = ResolveAdaptiveKCap(cfg24, 3840, 2160, 3, false, 0.80, st24, true);
+				Assert::IsFalse(d24.auto4k60LmOnlyActive,
+					L"Negative control: 24 Hz must keep auto4k60LmOnlyActive == false");
+
+				// Rule-3 negative control 3: 2560x1440
+				CoverageAdaptiveKState st1440{};
+				const AdaptiveKDecision d1440 = ResolveAdaptiveKCap(cfg60, 2560, 1440, 3, false, 0.80, st1440, true);
+				Assert::IsFalse(d1440.auto4k60LmOnlyActive,
+					L"Negative control: 2560x1440 must keep auto4k60LmOnlyActive == false");
+			}
+
+			CheckedWarpCtx ctx;
+			ctx.AssertReady();
+
+			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
+			Assert::IsNotNull(fmtR32);
+			VpSkeleton::PlTexBackend backend(ctx.gpu);
+
+			// 2. Live bandRing_ 4K flush (PROD-06) + compactBands toggle + topSigma invalidation (PROD-25).
+			{
+				const int w = 64, h = 64;
+				const ActiveRect full = ActiveRect::Full(w, h);
+				Config cfg = MakeRealTime4k60Preset(Mode::On);
+				cfg.disableBandRingAt4k = true;
+				cfg.enableBandRingCache = true;
+				cfg.enableCarryForward = false;
+
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+				Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
+					TdV2GpuEngine::ArenaRequestsForConfig(ctx.gpu, w, h, cfg), VpSkeleton::Tier::T2)));
+
+				TdV2Plane p64(w, h, 420.0);
+				for (int y = 0; y < h; ++y)
+					for (int x = 0; x < w; ++x)
+						p64.at(x, y) = 420.0 + 30.0 * std::sin(0.4 * x) * std::cos(0.35 * y);
+
+				TexGuard t64(ctx.gpu), t4k(ctx.gpu), tOut64(ctx.gpu);
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, t64.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, t64.tex, p64));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tOut64.tex, w, h, fmtR32, true, true, false, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, t4k.tex, 3840, 2160, fmtR32, true, false, false, false));
+
+				LumaGuard gEng(ctx.gpu, cfg);
+				arena.BeginFrame();
+				Assert::IsTrue(gEng.eng.PrecomputeBandRingFrame(ctx.gpu, ctx.dispatch, 100u, t64.tex, full, 10, &arena));
+				const uint64_t bytesWarm64 = gEng.eng.AllocatedPersistentLumaVramBytes();
+				Assert::IsTrue(bytesWarm64 > 0u, L"Warm 64x64 bandRing_ must allocate persistent VRAM");
+
+				// PROD-25: changing hBandTopSigma must invalidate cached bandRing_ slot and re-precompute cleanly.
+				Config cfgTop = cfg;
+				cfgTop.hBandTopSigma = 0.75;
+				gEng.eng.SetConfig(cfgTop);
+				arena.BeginFrame();
+				Assert::IsTrue(gEng.eng.PrecomputeBandRingFrame(ctx.gpu, ctx.dispatch, 100u, t64.tex, full, 10, &arena));
+				Assert::IsTrue(gEng.eng.HasWarmBandRingFrame(100u, t64.tex, 10, full),
+					L"PROD-25: PrecomputeBandRingFrame must re-precompute slot 100 after hBandTopSigma change");
+
+				// PROD-06 (compactBands toggle): switching enableHalfResLowBandSplit must not co-retain opposite textures.
+				Config cfgNonCompact = cfg;
+				cfgNonCompact.enableHalfResLowBandSplit = false;
+				cfgNonCompact.enableNorm16RealTimeBands = false;
+				gEng.eng.SetConfig(cfgNonCompact);
+				const CellMotionField stillMv = CellMotionField::Uniform(4, 4, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+				GpuFrameInput gi64{};
+				gi64.seq = 101u; gi64.w = w; gi64.h = h; gi64.activeRect = full;
+				gi64.receivedYTex = t64.tex; gi64.cleanYTex = t64.tex; gi64.hasCleanSplit = true;
+				gi64.prevPeak.cleanTex = t64.tex; gi64.prevPeak.cleanSeq = 100u; gi64.prevPeak.motion = &stillMv;
+				gi64.hasStepPrior = true; gi64.estimatedStepDelta = 12.0;
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arenaNonCompact(backend);
+				Assert::IsTrue(arenaNonCompact.Reserve(VpSkeleton::PlanArena(
+					TdV2GpuEngine::ArenaRequestsForConfig(ctx.gpu, w, h, cfgNonCompact), VpSkeleton::Tier::T2)));
+				GpuFrameOutput go64{};
+				go64.outputYTex = tOut64.tex;
+				arenaNonCompact.BeginFrame();
+				Assert::IsTrue(gEng.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gi64, go64, &arenaNonCompact) && go64.succeeded);
+				const uint64_t bytesAfterNonCompact = gEng.eng.AllocatedPersistentLumaVramBytes();
+				const uint64_t estNonCompact = TdV2GpuEngine::EstimatedPersistentVramBytes(
+					w, h, 16, Detail::BandStoragePreset(cfgNonCompact), false, false, false, false, false, false, false, true, false, false, true, true);
+				Assert::IsTrue(bytesAfterNonCompact <= estNonCompact,
+					L"PROD-06: compactBands toggle must destroy opposite bandRing_ handles without exceeding persistent estimate");
+
+				// PROD-06 (4K flush): transitioning to 3840x2160 with disableBandRingAt4k=true must flush 64x64 bandRing_ to 0 B.
+				gEng.eng.SetConfig(cfg);
+				Assert::IsFalse(gEng.eng.PrecomputeBandRingFrame(ctx.gpu, ctx.dispatch, 200u, t4k.tex, ActiveRect::Full(3840, 2160), 10, &arena));
+				Assert::IsFalse(gEng.eng.HasWarmBandRingFrame(100u, t64.tex, 10, full),
+					L"PROD-06: 4K transition with disableBandRingAt4k=true must flush stale 64x64 bandRing_ slots");
+				const uint64_t bytesAfter4kFlush = gEng.eng.AllocatedPersistentLumaVramBytes();
+				const uint64_t estNoRing64 = TdV2GpuEngine::EstimatedPersistentVramBytes(
+					w, h, 16, Preset::RealTime, false, false, false, false, false, false, false, false, true, false, true, true);
+				Assert::IsTrue(bytesAfter4kFlush <= estNoRing64,
+					L"PROD-06: 4K bandRing_ flush must release stale persistent bandRing_ VRAM");
+				Assert::IsTrue(bytesAfterNonCompact >= bytesAfter4kFlush &&
+					(bytesAfterNonCompact - bytesAfter4kFlush) <= static_cast<uint64_t>(TdV2GpuEngine::kBandRingSlots) * static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 16u,
+					L"PROD-06: compactBands toggle delta over flushed baseline must fit within non-compact bandRing_ handles (no opposite handle leak)");
+			}
+
+			// 3. F5 p1_warp_fine_down uniform |MV| > 3 px (+6.0, 0.0) with NaN at ref_clean[p] (PROD-08) + SelectP4ScratchRefSlot(0).
+			{
+				const int w = 96, h = 64;
+				const int cw = w / 16, ch = h / 16;
+				const ActiveRect full = ActiveRect::Full(w, h);
+				const CellMotionField panMv = CellMotionField::Uniform(cw, ch, 6.0, 0.0, 6.0, 0.0, RegionMotionClass::Camera);
+
+				TdV2Plane curY(w, h, 400.0), refY(w, h, 400.0);
+				for (int y = 0; y < h; ++y)
+				{
+					for (int x = 0; x < w; ++x)
+					{
+						const double v = 400.0 + 28.0 * std::sin(0.35 * x) * std::cos(0.3 * y);
+						curY.at(x, y) = 400.0 + 0.5 * (v - 400.0);
+						refY.at(x, y) = 400.0 + 28.0 * std::sin(0.35 * (x - 6.0)) * std::cos(0.3 * y);
+					}
+				}
+				refY.at(48, 32) = std::numeric_limits<double>::quiet_NaN(); // |MV|=6 > 3 px outside 30x31 LDS tile!
+
+				Config cfg = MakePreset(Preset::RealTime, Mode::On);
+				cfg.enableNorm16RealTimeBands = false;
+				cfg.enableBandRingCache = false;
+				cfg.enableBilinearHardwareWarp = true;
+
+				FrameProcessInput ci{};
+				ci.seq = 1u; ci.receivedY = curY; ci.cleanY = curY; ci.hasCleanSplit = true;
+				ci.activeRect = full; ci.prevPeak = { &refY, &panMv, false };
+				ci.hasStepPrior = true; ci.estimatedStepDelta = 24.0;
+
+				StandInRegistry siCpu, siGpu;
+				const FrameProcessResult cpuRes = TdV2ReferenceEngine(cfg).ProcessFrame(ci, &siCpu);
+
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+				Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
+					TdV2GpuEngine::ArenaRequestsForConfig(ctx.gpu, w, h, cfg), VpSkeleton::Tier::T2)));
+				LumaGuard gEng(ctx.gpu, cfg);
+				arena.BeginFrame();
+				const GpuProcessResult gpuRes = gEng.eng.ProcessFrame(ctx.gpu, ctx.dispatch, ci, &arena, &siGpu);
+				Assert::IsTrue(!gpuRes.outputY.Empty() && !gpuRes.scratchShort, L"F5 |MV|>3 NaN GPU run must succeed");
+				Assert::IsTrue(siCpu.IsActive(StandInKind::NonFiniteClosure) && siGpu.IsActive(StandInKind::NonFiniteClosure),
+					L"PROD-08: fastUniformLds |MV|>3 NaN in ref_clean must engage NonFiniteClosure on BOTH CPU and GPU");
+
+				double maxDiff = 0.0;
+				for (size_t i = 0; i < gpuRes.outputY.v.size(); ++i)
+				{
+					Assert::IsTrue(std::isfinite(gpuRes.outputY.v[i]), L"PROD-08: output must remain 100% finite");
+					maxDiff = (std::max)(maxDiff, std::fabs(cpuRes.outputY.v[i] - gpuRes.outputY.v[i]));
+				}
+				Assert::IsTrue(maxDiff <= 1e-3, L"PROD-08: F5 |MV|>3 NaN closure must match CPU within <= 1e-3");
+
+				// 4. SelectP4ScratchRefSlot(0) == 1 DPB Kalman slot parity.
+				Assert::AreEqual(1, Detail::SelectP4ScratchRefSlot(0), L"SelectP4ScratchRefSlot(0) must pick non-aliasing slot 1");
+				Assert::AreEqual(0, Detail::SelectP4ScratchRefSlot(1), L"SelectP4ScratchRefSlot(1) must pick slot 0");
+			}
+
+			ctx.AssertCleanLog();
 		}
 	};
 } // namespace TdV2GpuWarpNs

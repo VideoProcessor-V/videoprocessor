@@ -60,29 +60,58 @@ namespace TdV2AntiOverProtectionNs
 	constexpr double kPi = 3.14159265358979323846;
 	constexpr double kGpuCpuTol = 1e-3;
 
+	static bool IsLibplaceboSlowTimingNote(std::string line)
+	{
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+			line.pop_back();
+		static const std::string kSlow = "(slow!)";
+		return line.compare(0, 6, "Spent ") == 0
+			&& line.find(" ms ") != std::string::npos
+			&& line.size() >= kSlow.size()
+			&& line.compare(line.size() - kSlow.size(), kSlow.size(), kSlow) == 0;
+	}
+
 	struct WarpContext
 	{
+		std::string capturedLog;
 		pl_log log = nullptr;
 		pl_d3d11 d3d11 = nullptr;
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
 
+		static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+		{
+			if (priv != nullptr && msg != nullptr && level <= PL_LOG_WARN)
+			{
+				auto* self = static_cast<WarpContext*>(priv);
+				if (self->capturedLog.size() < 65536u)
+				{
+					self->capturedLog += msg;
+					self->capturedLog += "\n";
+				}
+			}
+		}
+
 		WarpContext()
 		{
 			pl_log_params lp = pl_log_default_params;
-			lp.log_level = PL_LOG_ERR;
+			lp.log_level = PL_LOG_WARN;
+			lp.log_cb = &WarpContext::OnPlLog;
+			lp.log_priv = this;
 			log = pl_log_create(PL_API_VER, &lp);
-			Assert::IsNotNull(log);
+			if (log == nullptr)
+				return;
 
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
 			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
-			Assert::IsNotNull(d3d11);
+			if (d3d11 == nullptr)
+				return;
 
 			gpu = d3d11->gpu;
-			Assert::IsNotNull(gpu);
+			if (gpu == nullptr)
+				return;
 
 			dispatch = pl_dispatch_create(log, gpu);
-			Assert::IsNotNull(dispatch);
 		}
 
 		~WarpContext()
@@ -93,6 +122,39 @@ namespace TdV2AntiOverProtectionNs
 				::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (log != nullptr)
 				pl_log_destroy(&log);
+		}
+
+		void AssertReady() const
+		{
+			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+			Assert::IsNotNull(d3d11, L"pl_d3d11_create failed on WARP");
+			Assert::IsNotNull(gpu, L"pl_d3d11->gpu is null");
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP");
+		}
+
+		void AssertCleanLog(const char* context = nullptr) const
+		{
+			std::string remaining;
+			size_t pos = 0;
+			while (pos < capturedLog.size())
+			{
+				size_t nl = capturedLog.find('\n', pos);
+				if (nl == std::string::npos)
+					nl = capturedLog.size();
+				std::string line = capturedLog.substr(pos, nl - pos);
+				pos = (nl < capturedLog.size()) ? (nl + 1) : nl;
+				if (!line.empty() && !IsLibplaceboSlowTimingNote(line))
+				{
+					remaining += line;
+					remaining += "\n";
+				}
+			}
+			if (!remaining.empty())
+			{
+				const std::string msg = (context != nullptr ? (std::string(context) + ": ") : std::string())
+					+ "libplacebo logged warning/error:\n" + remaining;
+				Assert::Fail(std::wstring(msg.begin(), msg.end()).c_str());
+			}
 		}
 
 		WarpContext(const WarpContext&) = delete;
@@ -277,6 +339,7 @@ namespace TdV2AntiOverProtectionNs
 		TEST_METHOD(AllSotaGuardsEnabledTogetherDeliverStrongCleanDetailRecoveryWhilePreservingOwnFilmGrain)
 		{
 			WarpContext ctx;
+			ctx.AssertReady();
 
 			// 96x64 (6x4 = 24 cells): left 4x4 cells (x in [8..64), y in [8..56)) are textured cinema pan;
 			// bottom-right cell (cx=5, cy=3) holds a fast-moving foreground object (+8 px/frame)!
@@ -515,6 +578,7 @@ namespace TdV2AntiOverProtectionNs
 					FmtMsg("Naive average negative control must crush grain (%.4f) and smear moving object (%.2f)",
 						naiveFineVar, naiveObjSmear).c_str());
 			}
+			ctx.AssertCleanLog("AllSotaGuardsEnabledTogetherDeliverStrongCleanDetailRecoveryWhilePreservingOwnFilmGrain");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(FocusGuardRecoversCoarseRampQuantWipeWithCellStepScaleYetVetoesTrueOpticalRackFocus)
@@ -523,6 +587,7 @@ namespace TdV2AntiOverProtectionNs
 		TEST_METHOD(FocusGuardRecoversCoarseRampQuantWipeWithCellStepScaleYetVetoesTrueOpticalRackFocus)
 		{
 			WarpContext ctx;
+			ctx.AssertReady();
 
 			const int w = 64;
 			const int h = 64;
@@ -813,6 +878,7 @@ namespace TdV2AntiOverProtectionNs
 				               RmsDiffRect(bNaive.H, bCur.H, edgeCore) > 0.50 * refGapH,
 					L"Negative control: un-gated temporal average must bleed >50% RMS sharp M/H onto rack-focus");
 			}
+			ctx.AssertCleanLog("FocusGuardRecoversCoarseRampQuantWipeWithCellStepScaleYetVetoesTrueOpticalRackFocus");
 		}
 	};
 } // namespace TdV2AntiOverProtectionNs

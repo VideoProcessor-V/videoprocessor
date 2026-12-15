@@ -51,23 +51,34 @@ namespace TdV2Pass3RedNs
 	constexpr double kRefParityTol = 1e-3;
 	constexpr double kRtSelfParityTol = 2e-3;
 
+	static bool IsLibplaceboSlowTimingNote(std::string line)
+	{
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+			line.pop_back();
+		static const std::string kSlow = "(slow!)";
+		return line.compare(0, 6, "Spent ") == 0
+			&& line.find(" ms ") != std::string::npos
+			&& line.size() >= kSlow.size()
+			&& line.compare(line.size() - kSlow.size(), kSlow.size(), kSlow) == 0;
+	}
+
 	struct WarpContext
 	{
+		std::string capturedLog;
 		pl_log log = nullptr;
 		pl_d3d11 d3d11 = nullptr;
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
-		std::string logErrors;
 
 		static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
 		{
-			if (priv != nullptr && msg != nullptr && level <= PL_LOG_ERR)
+			if (priv != nullptr && msg != nullptr && level <= PL_LOG_WARN)
 			{
 				auto* self = static_cast<WarpContext*>(priv);
-				if (self->logErrors.size() < 65536u)
+				if (self->capturedLog.size() < 65536u)
 				{
-					self->logErrors += msg;
-					self->logErrors += "\n";
+					self->capturedLog += msg;
+					self->capturedLog += "\n";
 				}
 			}
 		}
@@ -75,20 +86,23 @@ namespace TdV2Pass3RedNs
 		WarpContext()
 		{
 			pl_log_params lp = pl_log_default_params;
-			lp.log_level = PL_LOG_ERR;
+			lp.log_level = PL_LOG_WARN;
 			lp.log_cb = &WarpContext::OnPlLog;
 			lp.log_priv = this;
 			log = pl_log_create(PL_API_VER, &lp);
-			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+			if (log == nullptr)
+				return;
 
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
 			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
-			Assert::IsNotNull(d3d11, L"pl_d3d11_create (WARP) failed");
+			if (d3d11 == nullptr)
+				return;
+
 			gpu = d3d11->gpu;
-			Assert::IsNotNull(gpu, L"WARP pl_gpu is null");
+			if (gpu == nullptr)
+				return;
 
 			dispatch = pl_dispatch_create(log, gpu);
-			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP");
 		}
 
 		~WarpContext()
@@ -97,6 +111,42 @@ namespace TdV2Pass3RedNs
 			if (d3d11) ::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (log) pl_log_destroy(&log);
 		}
+
+		void AssertReady() const
+		{
+			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+			Assert::IsNotNull(d3d11, L"pl_d3d11_create (WARP) failed");
+			Assert::IsNotNull(gpu, L"WARP pl_gpu is null");
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP");
+		}
+
+		void AssertCleanLog(const char* context = nullptr) const
+		{
+			std::string remaining;
+			size_t pos = 0;
+			while (pos < capturedLog.size())
+			{
+				size_t nl = capturedLog.find('\n', pos);
+				if (nl == std::string::npos)
+					nl = capturedLog.size();
+				std::string line = capturedLog.substr(pos, nl - pos);
+				pos = (nl < capturedLog.size()) ? (nl + 1) : nl;
+				if (!line.empty() && !IsLibplaceboSlowTimingNote(line))
+				{
+					remaining += line;
+					remaining += "\n";
+				}
+			}
+			if (!remaining.empty())
+			{
+				const std::string msg = (context != nullptr ? (std::string(context) + ": ") : std::string())
+					+ "libplacebo logged warning/error:\n" + remaining;
+				Assert::Fail(std::wstring(msg.begin(), msg.end()).c_str());
+			}
+		}
+
+		WarpContext(const WarpContext&) = delete;
+		WarpContext& operator=(const WarpContext&) = delete;
 	};
 
 	struct LumaGpuGuard
@@ -113,6 +163,26 @@ namespace TdV2Pass3RedNs
 		TdV2ChromaGpuEngine eng;
 		ChromaGpuGuard(pl_gpu g, const Config& c) : gpu(g), eng(c) {}
 		~ChromaGpuGuard() { eng.Release(gpu); }
+	};
+
+	struct LateCarryGuard
+	{
+		pl_gpu gpu;
+		TdV2GpuLateCarryController lc;
+		explicit LateCarryGuard(pl_gpu g) : gpu(g) {}
+		~LateCarryGuard() { lc.Reset(gpu); }
+		LateCarryGuard(const LateCarryGuard&) = delete;
+		LateCarryGuard& operator=(const LateCarryGuard&) = delete;
+	};
+
+	struct ParamSsboPoolGuard
+	{
+		pl_gpu gpu;
+		VpvGpu::ParamSsboPool pool;
+		explicit ParamSsboPoolGuard(pl_gpu g) : gpu(g) {}
+		~ParamSsboPoolGuard() { pool.Destroy(gpu); }
+		ParamSsboPoolGuard(const ParamSsboPoolGuard&) = delete;
+		ParamSsboPoolGuard& operator=(const ParamSsboPoolGuard&) = delete;
 	};
 
 	struct ArenaGuard
@@ -192,16 +262,16 @@ namespace TdV2Pass3RedNs
 		tp.storable = storable;
 		tp.host_writable = true;
 		tp.host_readable = readable;
-		pl_tex t = pl_tex_create(gpu, &tp);
-		Assert::IsNotNull(t, L"UploadR32Tex create failed");
+		TexGuard g(gpu, pl_tex_create(gpu, &tp));
+		Assert::IsNotNull(g.tex, L"UploadR32Tex create failed");
 		std::vector<float> buf(p.v.size());
 		for (size_t i = 0; i < p.v.size(); ++i)
 			buf[i] = static_cast<float>(p.v[i]);
 		pl_tex_transfer_params x{};
-		x.tex = t;
+		x.tex = g.tex;
 		x.ptr = buf.data();
 		Assert::IsTrue(pl_tex_upload(gpu, &x), L"UploadR32Tex upload failed");
-		return TexGuard(gpu, t);
+		return g;
 	}
 
 	static void OverwriteR32Tex(pl_gpu gpu, pl_tex t, const TdV2Plane& p)
@@ -226,9 +296,9 @@ namespace TdV2Pass3RedNs
 		tp.storable = true;
 		tp.host_writable = false;
 		tp.host_readable = readable;
-		pl_tex t = pl_tex_create(gpu, &tp);
-		Assert::IsNotNull(t, L"CreateStorableTex failed");
-		return TexGuard(gpu, t);
+		TexGuard g(gpu, pl_tex_create(gpu, &tp));
+		Assert::IsNotNull(g.tex, L"CreateStorableTex failed");
+		return g;
 	}
 
 	static TexGuard UploadUvPairTex(pl_gpu gpu, const TdV2Plane& cb, const TdV2Plane& cr)
@@ -242,8 +312,8 @@ namespace TdV2Pass3RedNs
 		tp.storable = false;
 		tp.host_writable = true;
 		tp.host_readable = false;
-		pl_tex t = pl_tex_create(gpu, &tp);
-		Assert::IsNotNull(t, L"UploadUvPairTex create failed");
+		TexGuard g(gpu, pl_tex_create(gpu, &tp));
+		Assert::IsNotNull(g.tex, L"UploadUvPairTex create failed");
 		std::vector<float> buf(cb.v.size() * 2u);
 		for (size_t i = 0; i < cb.v.size(); ++i)
 		{
@@ -251,10 +321,10 @@ namespace TdV2Pass3RedNs
 			buf[i * 2u + 1u] = static_cast<float>(cr.v[i]);
 		}
 		pl_tex_transfer_params x{};
-		x.tex = t;
+		x.tex = g.tex;
 		x.ptr = buf.data();
 		Assert::IsTrue(pl_tex_upload(gpu, &x), L"UploadUvPairTex upload failed");
-		return TexGuard(gpu, t);
+		return g;
 	}
 
 	// Upload CPU lumaCellWeights [3][4][cw*ch] into a 3*cw x ch RGBA32F texture matching TdV2GpuEngine's layout.
@@ -270,8 +340,8 @@ namespace TdV2Pass3RedNs
 		tp.storable = false;
 		tp.host_writable = true;
 		tp.host_readable = false;
-		pl_tex t = pl_tex_create(gpu, &tp);
-		Assert::IsNotNull(t, L"UploadLumaCellWeightsTex create failed");
+		TexGuard g(gpu, pl_tex_create(gpu, &tp));
+		Assert::IsNotNull(g.tex, L"UploadLumaCellWeightsTex create failed");
 		std::vector<float> buf(static_cast<size_t>(3 * cw * ch) * 4u, 0.0f);
 		for (int b = 0; b < 3; ++b)
 		{
@@ -289,10 +359,10 @@ namespace TdV2Pass3RedNs
 			}
 		}
 		pl_tex_transfer_params x{};
-		x.tex = t;
+		x.tex = g.tex;
 		x.ptr = buf.data();
 		Assert::IsTrue(pl_tex_upload(gpu, &x), L"UploadLumaCellWeightsTex upload failed");
-		return TexGuard(gpu, t);
+		return g;
 	}
 
 	static TdV2Plane DownloadR32Tex(pl_gpu gpu, pl_tex t)
@@ -401,6 +471,7 @@ public:
 	{
 		using namespace TdV2Pass3RedNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = kCanonicalBlockPx;
 		const int cw = w / cellPx, ch = h / cellPx;
 
@@ -714,6 +785,7 @@ public:
 			Assert::IsTrue(goNanC.nonFiniteCells >= 1u && goNanC.nonFiniteCells == goNanU.nonFiniteCells,
 				L"Non-finite MV cell count mismatch between bandRing and uncached warp");
 		}
+		ctx.AssertCleanLog("Pass3A_BandRing_ReferenceCubic_CleanSeqSentinel_BorderAndMvFlagsParity");
 	}
 
 	// =========================================================================
@@ -729,6 +801,7 @@ public:
 	{
 		using namespace TdV2Pass3RedNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = kCanonicalBlockPx;
 		const int cw = w / cellPx, ch = h / cellPx;
 
@@ -840,6 +913,7 @@ public:
 		const double seamRmsCachedVsUncached = RmsPlaneDiff(pCached, pUncached, 26, 8, 38, 40);
 		Assert::IsTrue(seamRmsCachedVsUncached <= kRefParityTol,
 			WMsg("Pass 3A RealTime C22 bandRing smooth MV seam RMS=%.6f vs uncached (> 1e-3)", seamRmsCachedVsUncached).c_str());
+		ctx.AssertCleanLog("Pass3A_BandRing_RealTimeHalfLD3_SmoothMvStepBoundary_ZeroMBandGhosting");
 	}
 
 	// =========================================================================
@@ -856,6 +930,7 @@ public:
 	{
 		using namespace TdV2Pass3RedNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = kCanonicalBlockPx;
 		const int cw = w / cellPx, ch = h / cellPx;
 		const int cW = w / 2, cH = h / 2;
@@ -902,7 +977,7 @@ public:
 		ChromaGpuGuard gChReuse(ctx.gpu, cfgRt);
 		ChromaGpuGuard gChStand(ctx.gpu, cfgChStandalone);
 
-		ctx.logErrors.clear();
+		ctx.capturedLog.clear();
 		GpuFrameInput gi{};
 		gi.seq = 1;
 		gi.w = w;
@@ -923,8 +998,7 @@ public:
 		Assert::IsTrue(gL.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gi, go, &agL.arena));
 
 		// Rule 4 check: Luma ProcessFrameGpu MUST NOT emit any PL_LOG_ERR shader compile errors while returning true!
-		Assert::IsTrue(ctx.logErrors.empty(),
-			L"BLOCKER-B (TdV2Gpu.h:3910,5038,5053): Luma ProcessFrameGpu swallowed shader compile error(s) (src_w/dst_w vs src_weights/dst_weights)!");
+		ctx.AssertCleanLog("Pass3A_LumaToChromaGpuExport_Luma");
 
 		const RefRole roles[3] = { RefRole::PrevPeak, RefRole::NextPeak, RefRole::PrevPeak2 };
 		ChromaGpuInput cgi{};
@@ -971,6 +1045,7 @@ public:
 		Assert::IsTrue(reuseDeltaRms > 0.5 * standDeltaRms,
 			WMsg("BLOCKER-B: RealTime GPU Chroma lean reuse output is dead (reuseDeltaRms=%.4f vs standalone=%.4f) because Luma copy shaders failed!",
 				reuseDeltaRms, standDeltaRms).c_str());
+		ctx.AssertCleanLog("Pass3A_LumaToChromaGpuExport_WeightsDiagCMotionGate_NonZeroAndUnSwallowed");
 	}
 
 	// =========================================================================
@@ -986,6 +1061,7 @@ public:
 	{
 		using namespace TdV2Pass3RedNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = kCanonicalBlockPx;
 		const int cw = w / cellPx, ch = h / cellPx;
 
@@ -1060,6 +1136,7 @@ public:
 			Assert::IsTrue(maxDiff <= kRefParityTol,
 				WMsg("HIGH-A BUG (BLOCKER-1c): bandRing_ diverged from uncached on NaN ref texel (maxDiff=%.6f > 1e-3)", maxDiff).c_str());
 		}
+		ctx.AssertCleanLog("Pass3A_BandRing_NonFiniteRefTexel_MatchesUncachedFlagsAndRejectsCorruption");
 	}
 
 	// =========================================================================
@@ -1073,6 +1150,7 @@ public:
 	{
 		using namespace TdV2Pass3RedNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = kCanonicalBlockPx;
 		const int cw = w / cellPx, ch = h / cellPx;
 		const CellMotionField zeroMv = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
@@ -1206,6 +1284,7 @@ public:
 		const double deltaCold = RmsPlaneDiff(pCold1Lsb, deepValleyCur, 8, 8, w - 8, h - 8);
 		Assert::IsTrue(deltaHeld > deltaCold + 0.5,
 			WMsg("Long >2.0s fade expired GPU A2e history: held delta=%.4f vs cold 1-LSB=%.4f", deltaHeld, deltaCold).c_str());
+		ctx.AssertCleanLog("Pass3A_GpuA2ePriorHistory_RoleIsolation_PostCapWrite_ResetCarryNullGpu_AndLongFadeFreeze");
 	}
 
 	// =========================================================================
@@ -1220,6 +1299,7 @@ public:
 	{
 		using namespace TdV2Pass3RedNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = kCanonicalBlockPx;
 		const int cw = w / cellPx, ch = h / cellPx;
 		const CellMotionField zeroMv = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
@@ -1347,6 +1427,7 @@ public:
 					WMsg("HIGH-B BUG (BLOCKER-2c): GPU Frame 3 uncapped or diverged from CPU! rmsVsCpu=%.6f", rmsVsCpu).c_str());
 			}
 		}
+		ctx.AssertCleanLog("Pass3A_GpuA2ePriorHistory_FirstPostStartAndPostCutFrameRecorded_1to1CpuParity");
 	}
 
 	// =========================================================================
@@ -1361,6 +1442,7 @@ public:
 	{
 		using namespace TdV2Pass3RedNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 64, cellPx = kCanonicalBlockPx;
 		const int cw = w / cellPx, ch = h / cellPx;
 
@@ -1630,6 +1712,7 @@ public:
 			Assert::IsTrue(gChVram.eng.ProcessChromaGpu(ctx.gpu, ctx.dispatch, cgiPriv, cgoPriv, nullptr));
 			Assert::IsTrue(cgoPriv.usedNorm16ChromaMH, L"Private-scratch RealTime Chroma must report usedNorm16ChromaMH == true");
 		}
+		ctx.AssertCleanLog("Pass3A_CoverageAdaptiveK_CameraRelativeObjectSpeed_AndVramAccountingParity");
 	}
 
 	// =========================================================================
@@ -1645,6 +1728,7 @@ public:
 	{
 		using namespace TdV2Pass3RedNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = kCanonicalBlockPx;
 		const int cw = w / cellPx, ch = h / cellPx;
 
@@ -1710,6 +1794,7 @@ public:
 		const TdV2Plane outA = DownloadR32Tex(ctx.gpu, tOutPhaseA.tex);
 		Assert::IsTrue(MaxAbsPlaneDiff(outA, outB) <= kRtSelfParityTol,
 			L"enablePhaseATileEarlyOut must be zero-loss vs baseline RealTime");
+		ctx.AssertCleanLog("Pass3A_PhaseATileEarlyOut_CompilesCleanlyAndMatchesBaseline");
 	}
 
 	// =========================================================================
@@ -2034,6 +2119,7 @@ public:
 	{
 		using namespace TdV2Pass3RedNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = kCanonicalBlockPx;
 		const int cw = w / cellPx, ch = h / cellPx;
 		const CellMotionField zeroMv = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
@@ -2248,6 +2334,7 @@ public:
 			WMsg("Salvi 3x3 clamp failed to reduce carried rogue H ghost (k1=%.4f vs off=%.4f)", ghostRmsK1, ghostRmsUnclamped).c_str());
 		Assert::IsTrue(ghostRmsK2 > ghostRmsK1,
 			WMsg("Salvi 3x3 kappa=2.0 (%.4f) must admit wider bound than kappa=1.0 (%.4f)", ghostRmsK2, ghostRmsK1).c_str());
+		ctx.AssertCleanLog("Pass3C_DpbVoter2vs1_AndSalvi3x3EnvelopeClamp_StrictlyCarriedRef_KappaScaling");
 	}
 
 	// =========================================================================
@@ -2261,6 +2348,7 @@ public:
 	{
 		using namespace TdV2Pass3RedNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = kCanonicalBlockPx;
 		const int cw = w / cellPx, ch = h / cellPx;
 		const int cW = w / 2, cH = h / 2;
@@ -2451,6 +2539,7 @@ public:
 			Assert::IsTrue(errAfter < errBefore,
 				WMsg("Post-cut GPU Chroma anchor failed to improve Shot B Cb (after=%.4f vs before=%.4f)", errAfter, errBefore).c_str());
 		}
+		ctx.AssertCleanLog("Pass3C_Section35_PostCutFrame0Seeding_LumaAndGpuChroma_BothCodedAndDeliveredCleanUv");
 	}
 
 	// =========================================================================
@@ -2465,6 +2554,7 @@ public:
 	{
 		using namespace TdV2Pass3RedNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = kCanonicalBlockPx;
 		const int cw = w / cellPx, ch = h / cellPx;
 		const int cW = w / 2, cH = h / 2;
@@ -2712,6 +2802,7 @@ public:
 		for (int r = 0; r < 60; ++r)
 			(void)histPd.ApplyCapAndRecord(cand, QualityPattern::FrameRole::NonReference, 24.0, true, false, /*freezeClock=*/true);
 		Assert::AreEqual(static_cast<size_t>(2), histPd.Size(), L"Pulldown repeat freezeClock failed: A2e history expired!");
+		ctx.AssertCleanLog("Pass3C_Section35_FadeKeepPostNormalizer_NoLayer4GrainCorruption_AndPulldownRepeat");
 	}
 
 	// =========================================================================
@@ -2727,6 +2818,7 @@ public:
 	{
 		using namespace TdV2Pass3RedNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = kCanonicalBlockPx;
 		const int cw = w / cellPx, ch = h / cellPx;
 		const int cW = w / 2, cH = h / 2;
@@ -2848,6 +2940,7 @@ public:
 		Assert::IsTrue(std::fabs(cpuRatio - 0.4) <= 0.04,
 			WMsg("HIGH-C BUG (TdV2Chroma.h:4174 missing !reuseLumaW): CPU Chroma double-tapered by fadeKeep^2! cpuRatio=%.4f (0.4^2=0.16) vs gpuRatio=%.4f",
 				cpuRatio, gpuRatio).c_str());
+		ctx.AssertCleanLog("Pass3C_Section35_CpuChromaReuseLumaWeights_NoFadeKeepSquared");
 	}
 
 	// =========================================================================
@@ -2862,6 +2955,7 @@ public:
 	{
 		using namespace TdV2Pass3RedNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 64, cellPx = kCanonicalBlockPx;
 		const int cw = w / cellPx, ch = h / cellPx;
 
@@ -3080,6 +3174,7 @@ public:
 				WMsg("SC-05 negative control: full-res CPU vs half-res RealTime GPU diff=%.6f should exceed 0.05",
 					MaxAbsPlaneDiff(cNoSc05.outputY, gPlaneS)).c_str());
 		}
+		ctx.AssertCleanLog("Pass3A_RealTime4k60_C22BandRing_Sc05Parity_PhaseAF4F6_AndInvalidMotionFallback");
 	}
 };
 
@@ -3097,13 +3192,13 @@ private:
 		tp.storable = false;
 		tp.host_writable = true;
 		tp.host_readable = false;
-		pl_tex t = pl_tex_create(gpu, &tp);
-		Assert::IsNotNull(t, L"UploadRgba32Tex create failed");
+		TdV2Pass3RedNs::TexGuard g(gpu, pl_tex_create(gpu, &tp));
+		Assert::IsNotNull(g.tex, L"UploadRgba32Tex create failed");
 		pl_tex_transfer_params x{};
-		x.tex = t;
+		x.tex = g.tex;
 		x.ptr = const_cast<float*>(vals.data());
 		Assert::IsTrue(pl_tex_upload(gpu, &x), L"UploadRgba32Tex upload failed");
-		return TdV2Pass3RedNs::TexGuard(gpu, t);
+		return g;
 	}
 
 public:
@@ -3114,6 +3209,7 @@ public:
 	{
 		using namespace TdV2Pass3RedNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = kCanonicalBlockPx;
 		const int cw = w / cellPx, ch = h / cellPx;
 
@@ -3185,7 +3281,10 @@ public:
 		TexGuard tMv2 = UploadRgba32Tex(ctx.gpu, 2 * cw, ch, mv2);
 		TexGuard tMm2 = UploadRgba32Tex(ctx.gpu, 2 * cw, ch, mv2);
 
-		TdV2GpuLateCarryController lc1, lc3, lcBad;
+		LateCarryGuard lc1Guard(ctx.gpu), lc3Guard(ctx.gpu), lcBadGuard(ctx.gpu);
+		TdV2GpuLateCarryController& lc1 = lc1Guard.lc;
+		TdV2GpuLateCarryController& lc3 = lc3Guard.lc;
+		TdV2GpuLateCarryController& lcBad = lcBadGuard.lc;
 		Assert::IsTrue(lc1.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 1u, tPrevDelta.tex, tPrevClean.tex));
 		Assert::IsTrue(lc3.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 1u, tPrevDelta.tex, tPrevClean.tex));
 		Assert::IsTrue(lcBad.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 1u, tPrevDelta.tex, tPrevClean.tex));
@@ -3223,6 +3322,7 @@ public:
 		lc1.Reset(ctx.gpu);
 		lc3.Reset(ctx.gpu);
 		lcBad.Reset(ctx.gpu);
+		ctx.AssertCleanLog("Seam03_LateCarryAcceptsThreeTileMotionAtlasSlot2AndMatchesSingleTile");
 	}
 
 	BEGIN_TEST_METHOD_ATTRIBUTE(Seam10_RingWarpCommutatorRejectsPrepackedGpuMotionAndSubpixelCamera)
@@ -3232,6 +3332,7 @@ public:
 	{
 		using namespace TdV2Pass3RedNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = kCanonicalBlockPx;
 		const int cw = w / cellPx, ch = h / cellPx;
 		const CellMotionField zeroMv = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
@@ -3326,6 +3427,7 @@ public:
 				L"SEAM-10: subpixel translation h[2] and projective h[6] must route through warp->decompose");
 			Assert::AreEqual(static_cast<uint64_t>(2u), goSubpx.bandRingWarpFallbackRefs);
 		}
+		ctx.AssertCleanLog("Seam10_RingWarpCommutatorRejectsPrepackedGpuMotionAndSubpixelCamera");
 	}
 
 	BEGIN_TEST_METHOD_ATTRIBUTE(Seam13_ParamSsboPoolBeginRenderFramePreservesThreeFrameRingAcrossRepeatedCalls)
@@ -3335,7 +3437,9 @@ public:
 	{
 		using namespace TdV2Pass3RedNs;
 		WarpContext ctx;
-		VpvGpu::ParamSsboPool pool;
+		ctx.AssertReady();
+		ParamSsboPoolGuard poolGuard(ctx.gpu);
+		VpvGpu::ParamSsboPool& pool = poolGuard.pool;
 
 		pool.BeginRenderFrame(10u);
 		const pl_buf b0 = pool.Acquire(ctx.gpu, 256u);
@@ -3365,6 +3469,7 @@ public:
 			L"negative control: after 3 distinct renderKey frames (10 -> 13), b0 is eligible for reuse");
 
 		pool.Destroy(ctx.gpu);
+		ctx.AssertCleanLog("Seam13_ParamSsboPoolBeginRenderFramePreservesThreeFrameRingAcrossRepeatedCalls");
 	}
 };
 } // namespace Tests

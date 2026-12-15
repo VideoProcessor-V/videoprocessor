@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// P-TD2 D1 red tests (contract: D:\codex\vp-handover\p3-audit\ptd-spec.md, section "P-TD2", item D1).
+// P-TD2 D1 red tests (contract: P-TD specification, section "P-TD2", item D1).
 // BUILDS ONLY AFTER BLUE D1 LANDS: it reads the new counter anchorHeldOutVetoCells on ChromaProcessResult (CPU) and on
 // ChromaGpuOutput (GPU; the K = 3 anchor path is reachable only through ProcessChromaGpu, whose output struct the
 // ChromaGpuProcessResult wrapper copies field by field).
@@ -74,26 +74,58 @@ namespace TdV2Ptd2D1Ns
 		return std::wstring(s.begin(), s.end());
 	}
 
+	static bool IsLibplaceboSlowTimingNote(std::string line)
+	{
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+			line.pop_back();
+		static const std::string kSlow = "(slow!)";
+		return line.compare(0, 6, "Spent ") == 0
+			&& line.find(" ms ") != std::string::npos
+			&& line.size() >= kSlow.size()
+			&& line.compare(line.size() - kSlow.size(), kSlow.size(), kSlow) == 0;
+	}
+
 	struct WarpCtx
 	{
+		std::string capturedLog;
 		pl_log log = nullptr;
 		pl_d3d11 d3d11 = nullptr;
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
 
+		static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+		{
+			if (priv != nullptr && msg != nullptr && level <= PL_LOG_WARN)
+			{
+				auto* self = static_cast<WarpCtx*>(priv);
+				if (self->capturedLog.size() < 65536u)
+				{
+					self->capturedLog += msg;
+					self->capturedLog += "\n";
+				}
+			}
+		}
+
 		WarpCtx()
 		{
 			pl_log_params lp = pl_log_default_params;
-			lp.log_level = PL_LOG_ERR;
+			lp.log_level = PL_LOG_WARN;
+			lp.log_cb = &WarpCtx::OnPlLog;
+			lp.log_priv = this;
 			log = pl_log_create(PL_API_VER, &lp);
-			Assert::IsNotNull(log, L"pl_log_create failed");
+			if (log == nullptr)
+				return;
+
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
 			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
-			Assert::IsNotNull(d3d11, L"WARP pl_d3d11_create failed");
+			if (d3d11 == nullptr)
+				return;
+
 			gpu = d3d11->gpu;
-			Assert::IsNotNull(gpu, L"WARP gpu null");
+			if (gpu == nullptr)
+				return;
+
 			dispatch = pl_dispatch_create(log, gpu);
-			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed");
 		}
 
 		~WarpCtx()
@@ -104,6 +136,39 @@ namespace TdV2Ptd2D1Ns
 				::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (log != nullptr)
 				pl_log_destroy(&log);
+		}
+
+		void AssertReady() const
+		{
+			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+			Assert::IsNotNull(d3d11, L"pl_d3d11_create (WARP) failed");
+			Assert::IsNotNull(gpu, L"WARP pl_d3d11->gpu is null");
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP");
+		}
+
+		void AssertCleanLog(const char* context = nullptr) const
+		{
+			std::string remaining;
+			size_t pos = 0;
+			while (pos < capturedLog.size())
+			{
+				size_t nl = capturedLog.find('\n', pos);
+				if (nl == std::string::npos)
+					nl = capturedLog.size();
+				std::string line = capturedLog.substr(pos, nl - pos);
+				pos = (nl < capturedLog.size()) ? (nl + 1) : nl;
+				if (!line.empty() && !IsLibplaceboSlowTimingNote(line))
+				{
+					remaining += line;
+					remaining += "\n";
+				}
+			}
+			if (!remaining.empty())
+			{
+				const std::string msg = (context != nullptr ? (std::string(context) + ": ") : std::string())
+					+ "libplacebo logged warning/error:\n" + remaining;
+				Assert::Fail(std::wstring(msg.begin(), msg.end()).c_str());
+			}
 		}
 
 		WarpCtx(const WarpCtx&) = delete;
@@ -610,6 +675,7 @@ namespace TdV2Ptd2D1Ns
 		{
 			using namespace TdV2Ptd2D1Ns;
 			WarpCtx ctx;
+			ctx.AssertReady();
 			const D1Fixture f = BuildFixture();
 			const int pbX = 1;
 			const int pbY = 3;
@@ -801,6 +867,7 @@ namespace TdV2Ptd2D1Ns
 				Assert::IsTrue(d > bound,
 					Msg("D1 negative control: perturbed GPU slot-2 anchor |GPU-CPU| Cb %.6f must exceed %.6f", d, bound).c_str());
 			}
+			ctx.AssertCleanLog("Ptd2_D1_GpuChromaAnchorHeldOutVetoMatchesCpuCountsCellsAndOutputs");
 		}
 
 		// CF-1132 #8: When anchorSlotK >= 0 with readbackCellDiagnostics = false and enableGpuCounterSummary = false,
@@ -815,6 +882,7 @@ namespace TdV2Ptd2D1Ns
 		{
 			using namespace TdV2Ptd2D1Ns;
 			WarpCtx ctx;
+			ctx.AssertReady();
 			const D1Fixture f = BuildFixture();
 			const ActiveRect codedFull = ActiveRect::Full(f.cW, f.cH);
 			const ThreeBandPlanes curBands = DecomposeActiveBands(f.curCb, codedFull, nullptr);
@@ -1002,6 +1070,7 @@ namespace TdV2Ptd2D1Ns
 			}
 			Assert::IsTrue(diffPb > 1e-3,
 				Msg("negative control: vetoed Pb must differ from un-vetoed match anchor (diff=%.6f)", diffPb).c_str());
+			ctx.AssertCleanLog("AnchorVetoSkipsCounterTextureAllocationWhenDiagnosticsDisabled");
 		}
 	};
 }

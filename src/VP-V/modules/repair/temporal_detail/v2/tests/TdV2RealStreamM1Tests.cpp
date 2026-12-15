@@ -27,6 +27,7 @@
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Gpu.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Shaders.h>
+#include <VP-V/modules/repair/temporal_detail/v2/tests/TdV2ChromaFp32ParityBound.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 
 #include <algorithm>
@@ -120,26 +121,102 @@ namespace TdV2M1SynthNs
 		return out;
 	}
 
+	static double MaxAbsDiff(const TdV2Plane& a, const TdV2Plane& b)
+	{
+		Assert::AreEqual(a.v.size(), b.v.size(), L"MaxAbsDiff plane size mismatch");
+		double mx = 0.0;
+		for (size_t i = 0; i < a.v.size(); ++i)
+			mx = (std::max)(mx, std::fabs(a.v[i] - b.v[i]));
+		return mx;
+	}
+
+	struct ScopedPlTex
+	{
+		pl_gpu gpu = nullptr;
+		pl_tex tex = nullptr;
+		ScopedPlTex() = default;
+		ScopedPlTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+		~ScopedPlTex() { Reset(); }
+		ScopedPlTex(const ScopedPlTex&) = delete;
+		ScopedPlTex& operator=(const ScopedPlTex&) = delete;
+		ScopedPlTex(ScopedPlTex&& o) noexcept : gpu(o.gpu), tex(o.tex) { o.gpu = nullptr; o.tex = nullptr; }
+		ScopedPlTex& operator=(ScopedPlTex&& o) noexcept
+		{
+			if (this != &o) { Reset(); gpu = o.gpu; tex = o.tex; o.gpu = nullptr; o.tex = nullptr; }
+			return *this;
+		}
+		void Reset()
+		{
+			if (gpu && tex) pl_tex_destroy(gpu, &tex);
+			tex = nullptr;
+		}
+		operator pl_tex() const { return tex; }
+	};
+
+	template<typename Eng>
+	struct ScopedEngineRelease
+	{
+		pl_gpu gpu = nullptr;
+		Eng* eng = nullptr;
+		ScopedEngineRelease(pl_gpu g, Eng& e) : gpu(g), eng(&e) {}
+		~ScopedEngineRelease() { if (gpu && eng) eng->Release(gpu); }
+		ScopedEngineRelease(const ScopedEngineRelease&) = delete;
+		ScopedEngineRelease& operator=(const ScopedEngineRelease&) = delete;
+	};
+
 	struct WarpContext
 	{
+		std::string capturedLog;
 		pl_log log = nullptr;
 		pl_d3d11 d3d11 = nullptr;
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
 
+		static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+		{
+			auto* out = static_cast<std::string*>(priv);
+			if (out == nullptr || msg == nullptr || level > PL_LOG_WARN)
+				return;
+			const std::string line(msg);
+			if (line.find("Spent ") != std::string::npos &&
+			    line.find(" ms ") != std::string::npos &&
+			    line.find("(slow!)") != std::string::npos)
+			{
+				return;
+			}
+			if (!out->empty())
+				*out += '\n';
+			*out += line;
+		}
+
 		WarpContext()
 		{
 			pl_log_params lp = pl_log_default_params;
-			lp.log_level = PL_LOG_ERR;
+			lp.log_level = PL_LOG_WARN;
+			lp.log_cb = &WarpContext::OnPlLog;
+			lp.log_priv = &capturedLog;
 			log = pl_log_create(PL_API_VER, &lp);
-			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+			if (!log) return;
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
 			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
-			Assert::IsNotNull(d3d11, L"pl_d3d11_create (WARP) failed");
+			if (!d3d11) return;
 			gpu = d3d11->gpu;
-			Assert::IsNotNull(gpu, L"pl_d3d11->gpu null");
+			if (!gpu) return;
 			dispatch = pl_dispatch_create(log, gpu);
+		}
+
+		void AssertReady() const
+		{
+			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+			Assert::IsNotNull(d3d11, L"pl_d3d11_create (WARP) failed");
+			Assert::IsNotNull(gpu, L"pl_d3d11->gpu null");
 			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed");
+		}
+
+		void AssertCleanLog() const
+		{
+			Assert::IsTrue(capturedLog.empty(),
+				WMsg("Unexpected libplacebo warning/error log: %s", capturedLog.c_str()).c_str());
 		}
 
 		~WarpContext()
@@ -695,6 +772,7 @@ public:
 		Assert::IsFalse(defCfg.enableAsymmetricBlindC, L"enableAsymmetricBlindC must default to false");
 
 		WarpContext ctx;
+		ctx.AssertReady();
 		const int W = 128, H = 128, cellPx = kCanonicalBlockPx;
 		const int cw = W / cellPx, ch = H / cellPx;
 
@@ -763,6 +841,7 @@ public:
 
 				TdV2ReferenceEngine cpuEng(cfg);
 				TdV2GpuEngine gpuEng(cfg);
+				ScopedEngineRelease<TdV2GpuEngine> gpuEngGuard(ctx.gpu, gpuEng);
 				StandInRegistry siCpu, siGpu;
 
 				FrameProcessInput in0;
@@ -801,14 +880,16 @@ public:
 				const FrameProcessResult c2 = cpuEng.ProcessFrame(in2, &siCpu);
 				const GpuProcessResult g2 = gpuEng.ProcessFrame(ctx.gpu, ctx.dispatch, in2, nullptr, &siGpu);
 				Assert::IsTrue(g2.succeeded, WMsg("Luma GPU failed preset=%d m1=%d: %s", pIdx, mIdx, g2.lastError.c_str()).c_str());
-				double maxDiffLu = 0.0;
-				for (size_t i = 0; i < c2.outputY.v.size(); ++i)
-					maxDiffLu = (std::max)(maxDiffLu, std::fabs(c2.outputY.v[i] - g2.outputY.v[i]));
-				Assert::IsTrue(maxDiffLu < 0.05, WMsg("Luma CPU==GPU diff=%.5f preset=%d m1=%d", maxDiffLu, pIdx, mIdx).c_str());
-				gpuEng.Release(ctx.gpu);
+				Assert::IsTrue(g2.dispatchCount > 0, L"Luma GPU must execute > 0 dispatches");
+				const double repairLu = MaxAbsDiff(g2.outputY, val);
+				Assert::IsTrue(repairLu > 0.5, WMsg("Luma GPU repair delta too small (%.5f <= 0.5) preset=%d m1=%d", repairLu, pIdx, mIdx).c_str());
+				const double maxDiffLu = MaxAbsDiff(c2.outputY, g2.outputY);
+				const double luTol = (preset == Preset::Reference) ? 1e-3 : 2e-3;
+				Assert::IsTrue(maxDiffLu <= luTol, WMsg("Luma CPU==GPU diff=%.6f > %.6f preset=%d m1=%d", maxDiffLu, luTol, pIdx, mIdx).c_str());
 
 				TdV2ChromaEngine chCpu(cfg);
 				TdV2ChromaGpuEngine chGpu(cfg);
+				ScopedEngineRelease<TdV2ChromaGpuEngine> chGpuGuard(ctx.gpu, chGpu);
 				StandInRegistry siChCpu, siChGpu;
 
 				ChromaProcessInput ci1;
@@ -835,15 +916,17 @@ public:
 				const ChromaProcessResult cc1 = chCpu.ProcessFrame(ci1, &siChCpu);
 				const ChromaGpuProcessResult cg1 = chGpu.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, ci1, nullptr, &siChGpu);
 				Assert::IsTrue(cg1.succeeded, WMsg("Chroma GPU failed preset=%d m1=%d: %s", pIdx, mIdx, cg1.lastError.c_str()).c_str());
-				double maxDiffCh = 0.0;
-				for (size_t i = 0; i < cc1.outputCb.v.size(); ++i)
-				{
-					maxDiffCh = (std::max)(maxDiffCh, std::fabs(cc1.outputCb.v[i] - cg1.outputCb.v[i]));
-					maxDiffCh = (std::max)(maxDiffCh, std::fabs(cc1.outputCr.v[i] - cg1.outputCr.v[i]));
-				}
-				const double chTol = m1On ? 0.02 : 0.50;
-				Assert::IsTrue(maxDiffCh < chTol, WMsg("Chroma CPU==GPU diff=%.5f preset=%d m1=%d", maxDiffCh, pIdx, mIdx).c_str());
-				chGpu.Release(ctx.gpu);
+				Assert::IsTrue(cg1.dispatchCount > 0, L"Chroma GPU must execute > 0 dispatches");
+				const double repairCb = MaxAbsDiff(cg1.outputCb, cbVal);
+				const double repairCr = MaxAbsDiff(cg1.outputCr, crVal);
+				Assert::IsTrue(repairCb > 0.2 && repairCr > 0.2,
+					WMsg("Chroma GPU repair delta too small (Cb=%.5f, Cr=%.5f <= 0.2) preset=%d m1=%d", repairCb, repairCr, pIdx, mIdx).c_str());
+				const double maxDiffCh = (std::max)(MaxAbsDiff(cc1.outputCb, cg1.outputCb), MaxAbsDiff(cc1.outputCr, cg1.outputCr));
+				const double chTol = Tests::TdV2ChromaParity::DerivedChromaFp32ParityBound(
+					2,
+					Tests::TdV2ChromaParity::ChromaStatsOf({ &cbVal, &crVal, &cbPrev, &crPrev, &cbNext, &crNext }),
+					Tests::TdV2ChromaParity::ChromaPooledCellSamples(cfg, 2, 2));
+				Assert::IsTrue(maxDiffCh <= chTol, WMsg("Chroma CPU==GPU diff=%.6f > %.6f preset=%d m1=%d", maxDiffCh, chTol, pIdx, mIdx).c_str());
 			}
 		}
 
@@ -862,6 +945,7 @@ public:
 
 				TdV2ReferenceEngine cpuK2(cfgK2);
 				TdV2GpuEngine gpuK2(cfgK2);
+				ScopedEngineRelease<TdV2GpuEngine> gpuK2Guard(ctx.gpu, gpuK2);
 				StandInRegistry siC, siG;
 
 				FrameProcessInput inK2;
@@ -881,10 +965,10 @@ public:
 				const FrameProcessResult cK2 = cpuK2.ProcessFrame(inK2, &siC);
 				const GpuProcessResult gK2 = gpuK2.ProcessFrame(ctx.gpu, ctx.dispatch, inK2, nullptr, &siG);
 				Assert::IsTrue(gK2.succeeded, WMsg("K=2 Luma GPU failed preset=%d: %s", pIdx, gK2.lastError.c_str()).c_str());
-				double maxDiffK2 = 0.0;
-				for (size_t i = 0; i < cK2.outputY.v.size(); ++i)
-					maxDiffK2 = (std::max)(maxDiffK2, std::fabs(cK2.outputY.v[i] - gK2.outputY.v[i]));
-				Assert::IsTrue(maxDiffK2 < 1e-2, WMsg("BLOCKER-2 K=2 Luma CPU==GPU diff=%.5f >= 0.01 (preset=%d)", maxDiffK2, pIdx).c_str());
+				Assert::IsTrue(gK2.dispatchCount > 0, L"K=2 Luma GPU must execute > 0 dispatches");
+				const double maxDiffK2 = MaxAbsDiff(cK2.outputY, gK2.outputY);
+				const double k2Tol = (preset == Preset::Reference) ? 1e-3 : 2e-3;
+				Assert::IsTrue(maxDiffK2 <= k2Tol, WMsg("BLOCKER-2 K=2 Luma CPU==GPU diff=%.6f > %.6f (preset=%d)", maxDiffK2, k2Tol, pIdx).c_str());
 
 				const uint64_t estVram = TdV2GpuEngine::EstimatedPersistentVramBytes(
 					W, H, cellPx, TdV2::Gpu::Detail::BandStoragePreset(cfgK2),
@@ -893,7 +977,6 @@ public:
 					cfgK2.enableRegionTailoring || cfgK2.enableRegionDeband, cfgK2.enableBandRingCache,
 					ShouldUseNorm16Bands(cfgK2), false, cfgK2.enableAsymmetricBlindC);
 				const uint64_t actVram = gpuK2.AllocatedPersistentLumaVramBytes();
-				gpuK2.Release(ctx.gpu);
 				Assert::IsTrue(estVram >= actVram, WMsg("HIGH-1 Luma VRAM estimate (%llu) < actual (%llu)",
 					static_cast<unsigned long long>(estVram), static_cast<unsigned long long>(actVram)).c_str());
 			}
@@ -906,22 +989,24 @@ public:
 			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
 			const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RG32F);
 			const CellMotionField mfZero = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
-			auto uploadR32 = [&](const TdV2Plane& p) -> pl_tex
+			auto uploadR32 = [&](const TdV2Plane& p) -> ScopedPlTex
 			{
 				pl_tex_params tp{}; tp.w = p.w; tp.h = p.h; tp.format = fmtR32;
 				tp.sampleable = true; tp.storable = true; tp.host_writable = true;
-				pl_tex t = pl_tex_create(ctx.gpu, &tp);
-				Assert::IsNotNull(t);
+				ScopedPlTex t(ctx.gpu, pl_tex_create(ctx.gpu, &tp));
+				Assert::IsNotNull(t.tex);
 				std::vector<float> buf(p.v.size());
 				for (size_t i = 0; i < p.v.size(); ++i) buf[i] = static_cast<float>(p.v[i]);
-				pl_tex_transfer_params xfer{}; xfer.tex = t; xfer.ptr = buf.data();
+				pl_tex_transfer_params xfer{}; xfer.tex = t.tex; xfer.ptr = buf.data();
 				Assert::IsTrue(pl_tex_upload(ctx.gpu, &xfer));
 				return t;
 			};
-			pl_tex tValY = uploadR32(val), tPrevY = uploadR32(prevP), tNextY = uploadR32(nextP);
+			ScopedPlTex tValY = uploadR32(val), tPrevY = uploadR32(prevP), tNextY = uploadR32(nextP);
 			pl_tex_params dpY{}; dpY.w = W; dpY.h = H; dpY.format = fmtR32; dpY.sampleable = true; dpY.storable = true;
-			pl_tex tOutY = pl_tex_create(ctx.gpu, &dpY);
-			pl_tex tOutCleanY = pl_tex_create(ctx.gpu, &dpY);
+			ScopedPlTex tOutY(ctx.gpu, pl_tex_create(ctx.gpu, &dpY));
+			ScopedPlTex tOutCleanY(ctx.gpu, pl_tex_create(ctx.gpu, &dpY));
+			Assert::IsNotNull(tOutY.tex);
+			Assert::IsNotNull(tOutCleanY.tex);
 
 			Config cfgRt = MakePreset(Preset::RealTime, Mode::On);
 			cfgRt.enableAnchoredCarry = false;
@@ -930,6 +1015,7 @@ public:
 			cfgRt.enableBandRingCache = false;
 			cfgRt.enableGpuCounterSummary = true;
 			TdV2GpuEngine rtGpu(cfgRt);
+			ScopedEngineRelease<TdV2GpuEngine> rtGpuGuard(ctx.gpu, rtGpu);
 			StandInRegistry siRt;
 			for (uint64_t seq = 0; seq < 3; ++seq)
 			{
@@ -953,8 +1039,6 @@ public:
 				cfgRt.enableRegionTailoring || cfgRt.enableRegionDeband, cfgRt.enableBandRingCache,
 				ShouldUseNorm16Bands(cfgRt), false, cfgRt.enableAsymmetricBlindC);
 			Assert::IsTrue(rtEstLu >= rtGpu.AllocatedPersistentLumaVramBytes(), L"Zero-copy RT Luma VRAM estimate must cover 18-slot EB history");
-			rtGpu.Release(ctx.gpu);
-			for (pl_tex* pt : { &tValY, &tPrevY, &tNextY, &tOutY, &tOutCleanY }) if (*pt) pl_tex_destroy(ctx.gpu, pt);
 
 			TdV2Plane cbGt(cW, cH, 0.0), cbPrv(cW, cH, 0.0), cbValBp(cW, cH, 0.0);
 			for (int y = 0; y < cH; ++y)
@@ -972,23 +1056,25 @@ public:
 					cbValBp.at(x, y) = DeadZoneQuantize(0.65 * cbGt.at(x, y) + 0.35 * cbNxt.at(x, y), 512.0, 16.0);
 					cbNxt.at(x, y) += uCh(rngCh);
 				}
-			auto uploadRG2 = [&](const TdV2Plane& cb, const TdV2Plane& cr) -> pl_tex
+			auto uploadRG2 = [&](const TdV2Plane& cb, const TdV2Plane& cr) -> ScopedPlTex
 			{
 				pl_tex_params tp{}; tp.w = cb.w; tp.h = cb.h; tp.format = fmtRG32;
 				tp.sampleable = true; tp.storable = true; tp.host_writable = true;
-				pl_tex t = pl_tex_create(ctx.gpu, &tp);
-				Assert::IsNotNull(t);
+				ScopedPlTex t(ctx.gpu, pl_tex_create(ctx.gpu, &tp));
+				Assert::IsNotNull(t.tex);
 				std::vector<float> buf(cb.v.size() * 2u);
 				for (size_t i = 0; i < cb.v.size(); ++i) { buf[2u * i] = static_cast<float>(cb.v[i]); buf[2u * i + 1u] = static_cast<float>(cr.v[i]); }
-				pl_tex_transfer_params xfer{}; xfer.tex = t; xfer.ptr = buf.data();
+				pl_tex_transfer_params xfer{}; xfer.tex = t.tex; xfer.ptr = buf.data();
 				Assert::IsTrue(pl_tex_upload(ctx.gpu, &xfer));
 				return t;
 			};
-			pl_tex tCbVal = uploadRG2(cbValBp, cbValBp), tCbPrv = uploadRG2(cbPrv, cbPrv), tCbNxt = uploadRG2(cbNxt, cbNxt);
+			ScopedPlTex tCbVal = uploadRG2(cbValBp, cbValBp), tCbPrv = uploadRG2(cbPrv, cbPrv), tCbNxt = uploadRG2(cbNxt, cbNxt);
 			pl_tex_params dpC{}; dpC.w = cW; dpC.h = cH; dpC.format = fmtRG32; dpC.sampleable = true; dpC.storable = true;
-			pl_tex tCbOut = pl_tex_create(ctx.gpu, &dpC);
+			ScopedPlTex tCbOut(ctx.gpu, pl_tex_create(ctx.gpu, &dpC));
+			Assert::IsNotNull(tCbOut.tex);
 
 			TdV2ChromaGpuEngine rtChGpu(cfgRt);
+			ScopedEngineRelease<TdV2ChromaGpuEngine> rtChGpuGuard(ctx.gpu, rtChGpu);
 			StandInRegistry siChRt;
 			for (uint64_t seq = 0; seq < 3; ++seq)
 			{
@@ -1009,8 +1095,6 @@ public:
 			const uint64_t rtEstCh = TdV2ChromaGpuEngine::EstimatedPersistentVramBytes(
 				W, H, ChromaSubsampling::Yuv420, DeliveredChromaFormat::Yuv420, cfgRt, true, false);
 			Assert::IsTrue(rtEstCh >= rtChGpu.AllocatedPersistentVramBytes(), L"Zero-copy RT Chroma VRAM estimate must cover 36-slot EB history");
-			rtChGpu.Release(ctx.gpu);
-			for (pl_tex* pt : { &tCbVal, &tCbPrv, &tCbNxt, &tCbOut }) if (*pt) pl_tex_destroy(ctx.gpu, pt);
 
 			// HIGH-2: 0 < betaBiPred < 1 Chroma CPU==GPU parity under M1B (hasStepPrior = false):
 			Config cfgChPar = MakePreset(Preset::Reference, Mode::On);
@@ -1018,6 +1102,7 @@ public:
 			cfgChPar.enableEvidenceMotionGate = true;
 			TdV2ChromaEngine chParCpu(cfgChPar);
 			TdV2ChromaGpuEngine chParGpu(cfgChPar);
+			ScopedEngineRelease<TdV2ChromaGpuEngine> chParGpuGuard(ctx.gpu, chParGpu);
 			StandInRegistry siCp, siGp;
 			ChromaProcessInput cpi{};
 			cpi.seq = 1; cpi.lumaW = W; cpi.lumaH = H;
@@ -1030,26 +1115,25 @@ public:
 			const ChromaProcessResult cprC = chParCpu.ProcessFrame(cpi, &siCp);
 			const ChromaGpuProcessResult cprG = chParGpu.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, cpi, nullptr, &siGp);
 			Assert::IsTrue(cprG.succeeded, WMsg("HIGH-2 Chroma GPU parity run failed: %s", cprG.lastError.c_str()).c_str());
-			double maxChParDiff = 0.0;
-			for (size_t i = 0; i < cprC.outputCb.v.size(); ++i)
-			{
-				maxChParDiff = (std::max)(maxChParDiff, std::fabs(cprC.outputCb.v[i] - cprG.outputCb.v[i]));
-				maxChParDiff = (std::max)(maxChParDiff, std::fabs(cprC.outputCr.v[i] - cprG.outputCr.v[i]));
-			}
-			Assert::IsTrue(maxChParDiff < 0.02, WMsg("HIGH-2 Chroma partial-BiPred CPU==GPU diff=%.5f >= 0.02", maxChParDiff).c_str());
-			chParGpu.Release(ctx.gpu);
+			Assert::IsTrue(cprG.dispatchCount > 0, L"HIGH-2 Chroma GPU must execute > 0 dispatches");
+			const double maxChParDiff = (std::max)(MaxAbsDiff(cprC.outputCb, cprG.outputCb), MaxAbsDiff(cprC.outputCr, cprG.outputCr));
+			const double chParTol = Tests::TdV2ChromaParity::DerivedChromaFp32ParityBound(
+				2,
+				Tests::TdV2ChromaParity::ChromaStatsOf({ &cbValBp, &cbPrv, &cbNxt }),
+				Tests::TdV2ChromaParity::ChromaPooledCellSamples(cfgChPar, 2, 2));
+			Assert::IsTrue(maxChParDiff <= chParTol, WMsg("HIGH-2 Chroma partial-BiPred CPU==GPU diff=%.6f > %.6f", maxChParDiff, chParTol).c_str());
 		}
 
 		// Chroma GPU kPassChromaAnchorVeto M1B-4 (0.5-code lawful shift accepted vs 6.0-code drift rejected):
 		{
 			const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RG32F);
-			auto uploadRG = [&](const TdV2Plane& cb, const TdV2Plane& cr) -> pl_tex
+			auto uploadRG = [&](const TdV2Plane& cb, const TdV2Plane& cr) -> ScopedPlTex
 			{
 				pl_tex_params tp{};
 				tp.w = cb.w; tp.h = cb.h; tp.format = fmtRG32;
 				tp.sampleable = true; tp.storable = true; tp.host_writable = true;
-				pl_tex t = pl_tex_create(ctx.gpu, &tp);
-				Assert::IsNotNull(t);
+				ScopedPlTex t(ctx.gpu, pl_tex_create(ctx.gpu, &tp));
+				Assert::IsNotNull(t.tex);
 				std::vector<float> buf(cb.v.size() * 2u, 0.0f);
 				for (size_t i = 0; i < cb.v.size(); ++i)
 				{
@@ -1057,7 +1141,7 @@ public:
 					buf[2u * i + 1u] = static_cast<float>(cr.v[i]);
 				}
 				pl_tex_transfer_params xfer{};
-				xfer.tex = t; xfer.ptr = buf.data();
+				xfer.tex = t.tex; xfer.ptr = buf.data();
 				Assert::IsTrue(pl_tex_upload(ctx.gpu, &xfer));
 				return t;
 			};
@@ -1068,10 +1152,11 @@ public:
 					ancCb.at(x, y) = 512.0 + 24.0 * std::sin(2.0 * kPi * (x * 0.25 + y * 0.17));
 					curCb.at(x, y) = ancCb.at(x, y) + ((x < cW / 2) ? 0.5 : 6.0);
 				}
-			pl_tex tAnc = uploadRG(ancCb, ancCb);
-			pl_tex tCur = uploadRG(curCb, curCb);
+			ScopedPlTex tAnc = uploadRG(ancCb, ancCb);
+			ScopedPlTex tCur = uploadRG(curCb, curCb);
 			pl_tex_params dpOut{}; dpOut.w = cW; dpOut.h = cH; dpOut.format = fmtRG32; dpOut.sampleable = true; dpOut.storable = true;
-			pl_tex tOutD = pl_tex_create(ctx.gpu, &dpOut);
+			ScopedPlTex tOutD(ctx.gpu, pl_tex_create(ctx.gpu, &dpOut));
+			Assert::IsNotNull(tOutD.tex);
 			const CellMotionField mfZero = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
 			for (int mIdx = 0; mIdx < 2; ++mIdx)
 			{
@@ -1081,6 +1166,7 @@ public:
 				cfg.pixelBoundKappa = 1.0;
 				cfg.enableAsymmetricBlindC = (mIdx == 1);
 				TdV2ChromaGpuEngine chAncGpu(cfg);
+				ScopedEngineRelease<TdV2ChromaGpuEngine> chAncGpuGuard(ctx.gpu, chAncGpu);
 				StandInRegistry si;
 				ChromaGpuInput g0{};
 				g0.seq = 0; g0.lumaW = W; g0.lumaH = H;
@@ -1100,11 +1186,7 @@ public:
 				else
 					Assert::IsTrue(o1.anchorHeldOutVetoCells >= 24u && o1.anchorHeldOutVetoCells <= 40u,
 						L"M1B Chroma anchor veto must accept lawful left half and reject drift right half");
-				chAncGpu.Release(ctx.gpu);
 			}
-			pl_tex_destroy(ctx.gpu, &tAnc);
-			pl_tex_destroy(ctx.gpu, &tCur);
-			pl_tex_destroy(ctx.gpu, &tOutD);
 		}
 
 		// Standalone kPassAnchorHeldOutCheck WARP compile & dispatch check:
@@ -1112,19 +1194,23 @@ public:
 			const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RGBA32F);
 			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
 			const pl_fmt fmtR16 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R16);
-			auto mkTex = [&](int tw, int th, pl_fmt f, bool storable) -> pl_tex
+			auto mkTex = [&](int tw, int th, pl_fmt f, bool storable) -> ScopedPlTex
 			{
 				pl_tex_params tp{};
 				tp.w = tw; tp.h = th; tp.format = f; tp.sampleable = true; tp.storable = storable;
-				return pl_tex_create(ctx.gpu, &tp);
+				ScopedPlTex t(ctx.gpu, pl_tex_create(ctx.gpu, &tp));
+				Assert::IsNotNull(t.tex);
+				return t;
 			};
-			pl_tex tCur = mkTex(64, 64, fmtRGBA32, false);
-			pl_tex tRef = mkTex(64, 64, fmtRGBA32, false);
-			pl_tex tFlg = mkTex(64, 64, fmtR16, false);
-			pl_tex tPri = mkTex(4, 4, fmtRGBA32, false);
-			pl_tex tBarIn = mkTex(4, 4, fmtR32, false);
-			pl_tex tBarOut = mkTex(4, 4, fmtR32, true);
-			pl_tex tMg = mkTex(12, 4, fmtRGBA32, false);
+			ScopedPlTex tCur = mkTex(64, 64, fmtRGBA32, false);
+			ScopedPlTex tRef0 = mkTex(64, 64, fmtRGBA32, false);
+			ScopedPlTex tRef1 = mkTex(64, 64, fmtRGBA32, false);
+			ScopedPlTex tRef2 = mkTex(64, 64, fmtRGBA32, false);
+			ScopedPlTex tFlg = mkTex(64, 64, fmtR16, false);
+			ScopedPlTex tPri = mkTex(4, 4, fmtRGBA32, false);
+			ScopedPlTex tBarIn = mkTex(4, 4, fmtR32, false);
+			ScopedPlTex tBarOut = mkTex(4, 4, fmtR32, true);
+			ScopedPlTex tMg = mkTex(12, 4, fmtRGBA32, false);
 			std::string hdr = "#define TD_W 64\n#define TD_H 64\n#define TD_CW 4\n#define TD_CH 4\n#define TD_CELL_PX 16\n"
 			                  "#define TD_HALF_W 32\n#define TD_HALF_H 32\n"
 			                  "#define TD_COMPACT_BANDS 0\n#define TD_GAIN_LOW 0.01273\n"
@@ -1133,8 +1219,8 @@ public:
 			hdr += Shaders::kBandFetchHelpers;
 			hdr += Shaders::kPassAnchorHeldOutHeader;
 			pl_shader_desc dAho[9] = {
-				VpvGpu::Sampled("cur_bands", tCur), VpvGpu::Sampled("ref_bands_0", tRef),
-				VpvGpu::Sampled("ref_bands_1", tRef), VpvGpu::Sampled("ref_bands_2", tRef),
+				VpvGpu::Sampled("cur_bands", tCur), VpvGpu::Sampled("ref_bands_0", tRef0),
+				VpvGpu::Sampled("ref_bands_1", tRef1), VpvGpu::Sampled("ref_bands_2", tRef2),
 				VpvGpu::Sampled("ref_flags", tFlg), VpvGpu::Sampled("cell_prior", tPri),
 				VpvGpu::Sampled("motion_gate_in", tMg), VpvGpu::Sampled("anchor_barred_in", tBarIn),
 				VpvGpu::Storage("anchor_barred_out", tBarOut)
@@ -1151,9 +1237,8 @@ public:
 			Assert::IsTrue(
 				VpvGpu::Pass(ctx.dispatch, "td_v2_m1_anchor_held_out", hdr, Shaders::kPassAnchorHeldOutCheck, dAho, 9, vars, 15, 4, 4, 0, 16, 16),
 				L"Standalone kPassAnchorHeldOutCheck must compile and dispatch cleanly on D3D11 WARP");
-			for (pl_tex* pt : { &tCur, &tRef, &tFlg, &tPri, &tBarIn, &tBarOut, &tMg })
-				if (*pt) pl_tex_destroy(ctx.gpu, pt);
 		}
+		ctx.AssertCleanLog();
 	}
 };
 

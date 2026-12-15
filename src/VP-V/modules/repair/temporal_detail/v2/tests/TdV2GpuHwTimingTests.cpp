@@ -124,8 +124,54 @@ namespace TdV2GpuHwTimingNs
 		return line;
 	}
 
+	template<typename T>
+	struct ScopedComRelease
+	{
+		T* ptr = nullptr;
+		~ScopedComRelease() { if (ptr != nullptr) { ptr->Release(); ptr = nullptr; } }
+		ScopedComRelease() = default;
+		ScopedComRelease(const ScopedComRelease&) = delete;
+		ScopedComRelease& operator=(const ScopedComRelease&) = delete;
+	};
+
+	struct OwnedPlTex
+	{
+		pl_gpu gpu = nullptr;
+		pl_tex tex = nullptr;
+		OwnedPlTex() = default;
+		OwnedPlTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+		~OwnedPlTex() { Reset(); }
+		OwnedPlTex(const OwnedPlTex&) = delete;
+		OwnedPlTex& operator=(const OwnedPlTex&) = delete;
+		OwnedPlTex(OwnedPlTex&& o) noexcept : gpu(o.gpu), tex(o.tex) { o.gpu = nullptr; o.tex = nullptr; }
+		OwnedPlTex& operator=(OwnedPlTex&& o) noexcept
+		{
+			if (this != &o) { Reset(); gpu = o.gpu; tex = o.tex; o.gpu = nullptr; o.tex = nullptr; }
+			return *this;
+		}
+		void Reset()
+		{
+			if (gpu != nullptr && tex != nullptr)
+				pl_tex_destroy(gpu, &tex);
+			tex = nullptr;
+		}
+		operator pl_tex() const { return tex; }
+	};
+
+	template<typename Eng>
+	struct ScopedEngineRelease
+	{
+		pl_gpu gpu = nullptr;
+		Eng* eng = nullptr;
+		ScopedEngineRelease(pl_gpu g, Eng& e) : gpu(g), eng(&e) {}
+		~ScopedEngineRelease() { if (gpu != nullptr && eng != nullptr) eng->Release(gpu); }
+		ScopedEngineRelease(const ScopedEngineRelease&) = delete;
+		ScopedEngineRelease& operator=(const ScopedEngineRelease&) = delete;
+	};
+
 	struct NvidiaD3d11Context
 	{
+		std::string capturedLog;
 		pl_log log = nullptr;
 		IDXGIAdapter1* boundAdapter = nullptr;
 		pl_d3d11 d3d11 = nullptr;
@@ -135,6 +181,32 @@ namespace TdV2GpuHwTimingNs
 		uint32_t vendorId = 0;
 		uint32_t deviceId = 0;
 		uint64_t dedicatedVramBytes = 0;
+
+		static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+		{
+			auto* out = static_cast<std::string*>(priv);
+			if (out == nullptr || msg == nullptr || level > PL_LOG_WARN)
+				return;
+			const std::string line(msg);
+			if (line.find("Spent ") != std::string::npos &&
+			    line.find(" ms ") != std::string::npos &&
+			    line.find("(slow!)") != std::string::npos)
+			{
+				return;
+			}
+			if (!out->empty())
+				*out += '\n';
+			*out += line;
+		}
+
+		void AssertCleanLog() const
+		{
+			if (!capturedLog.empty())
+			{
+				const std::wstring wmsg(capturedLog.begin(), capturedLog.end());
+				Assert::Fail((L"Unexpected libplacebo warning/error log: " + wmsg).c_str());
+			}
+		}
 
 		bool TryInitDiscreteNvidia(std::string& outReason)
 		{
@@ -182,7 +254,9 @@ namespace TdV2GpuHwTimingNs
 			boundAdapter = chosen;
 
 			pl_log_params lp = pl_log_default_params;
-			lp.log_level = PL_LOG_ERR;
+			lp.log_level = PL_LOG_WARN;
+			lp.log_cb = &NvidiaD3d11Context::OnPlLog;
+			lp.log_priv = &capturedLog;
 			log = pl_log_create(PL_API_VER, &lp);
 			Assert::IsNotNull(log, L"pl_log_create failed");
 
@@ -199,17 +273,14 @@ namespace TdV2GpuHwTimingNs
 			gpu = d3d11->gpu;
 
 			// Re-verify the ACTUAL bound ID3D11Device's underlying DXGI adapter (fail-closed!).
-			IDXGIDevice* dxgiDev = nullptr;
-			Assert::IsTrue(SUCCEEDED(d3d11->device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDev))) && dxgiDev != nullptr);
-			IDXGIAdapter* rawAd = nullptr;
-			Assert::IsTrue(SUCCEEDED(dxgiDev->GetAdapter(&rawAd)) && rawAd != nullptr);
-			IDXGIAdapter1* verAd1 = nullptr;
-			Assert::IsTrue(SUCCEEDED(rawAd->QueryInterface(__uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&verAd1))) && verAd1 != nullptr);
+			ScopedComRelease<IDXGIDevice> dxgiDev;
+			Assert::IsTrue(SUCCEEDED(d3d11->device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDev.ptr))) && dxgiDev.ptr != nullptr);
+			ScopedComRelease<IDXGIAdapter> rawAd;
+			Assert::IsTrue(SUCCEEDED(dxgiDev.ptr->GetAdapter(&rawAd.ptr)) && rawAd.ptr != nullptr);
+			ScopedComRelease<IDXGIAdapter1> verAd1;
+			Assert::IsTrue(SUCCEEDED(rawAd.ptr->QueryInterface(__uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&verAd1.ptr))) && verAd1.ptr != nullptr);
 			DXGI_ADAPTER_DESC1 verDesc{};
-			Assert::IsTrue(SUCCEEDED(verAd1->GetDesc1(&verDesc)));
-			verAd1->Release();
-			rawAd->Release();
-			dxgiDev->Release();
+			Assert::IsTrue(SUCCEEDED(verAd1.ptr->GetDesc1(&verDesc)));
 
 			char nameBuf[256] = {};
 			WideCharToMultiByte(CP_UTF8, 0, verDesc.Description, -1, nameBuf, sizeof(nameBuf) - 1, nullptr, nullptr);
@@ -320,6 +391,23 @@ namespace TdV2GpuHwTimingNs
 		}
 	};
 
+	struct ScopedDispatchCallback
+	{
+		pl_dispatch dispatch = nullptr;
+		ScopedDispatchCallback(pl_dispatch dp, DispatchPassCollector& col) : dispatch(dp)
+		{
+			if (dispatch != nullptr)
+				pl_dispatch_callback(dispatch, &col, &DispatchPassCollector::Callback);
+		}
+		~ScopedDispatchCallback()
+		{
+			if (dispatch != nullptr)
+				pl_dispatch_callback(dispatch, nullptr, nullptr);
+		}
+		ScopedDispatchCallback(const ScopedDispatchCallback&) = delete;
+		ScopedDispatchCallback& operator=(const ScopedDispatchCallback&) = delete;
+	};
+
 	struct PercentilePair
 	{
 		double p50 = 0.0;
@@ -342,7 +430,7 @@ namespace TdV2GpuHwTimingNs
 		return out;
 	}
 
-	static pl_tex CreateGpuTexFilled(pl_gpu gpu, VpSkeleton::TexFormat fmt, int w, int h, bool storable, uint32_t seed)
+	static OwnedPlTex CreateGpuTexFilled(pl_gpu gpu, VpSkeleton::TexFormat fmt, int w, int h, bool storable, uint32_t seed)
 	{
 		pl_tex_params tp{};
 		tp.w = w;
@@ -353,8 +441,8 @@ namespace TdV2GpuHwTimingNs
 		tp.host_writable = true;
 		tp.host_readable = false;
 		Assert::IsNotNull(tp.format, L"Required FP32/R16 texture format missing on NVIDIA GPU");
-		pl_tex tex = pl_tex_create(gpu, &tp);
-		Assert::IsNotNull(tex, L"pl_tex_create failed on NVIDIA GPU");
+		OwnedPlTex tex(gpu, pl_tex_create(gpu, &tp));
+		Assert::IsNotNull(tex.tex, L"pl_tex_create failed on NVIDIA GPU");
 
 		const int comps = tp.format->num_components;
 		std::vector<float> buf(static_cast<size_t>(w) * static_cast<size_t>(h) * static_cast<size_t>(comps), 0.0f);
@@ -372,13 +460,13 @@ namespace TdV2GpuHwTimingNs
 			if (comps >= 4) buf[i * comps + 3] = 0.1f;
 		}
 		pl_tex_transfer_params xfer{};
-		xfer.tex = tex;
+		xfer.tex = tex.tex;
 		xfer.ptr = buf.data();
 		Assert::IsTrue(pl_tex_upload(gpu, &xfer), L"pl_tex_upload failed on NVIDIA GPU");
 		return tex;
 	}
 
-	static pl_tex CreateGpuStorableTex(pl_gpu gpu, VpSkeleton::TexFormat fmt, int w, int h)
+	static OwnedPlTex CreateGpuStorableTex(pl_gpu gpu, VpSkeleton::TexFormat fmt, int w, int h)
 	{
 		pl_tex_params tp{};
 		tp.w = w;
@@ -389,27 +477,27 @@ namespace TdV2GpuHwTimingNs
 		tp.host_writable = false;
 		tp.host_readable = false;
 		Assert::IsNotNull(tp.format, L"Required storable texture format missing on NVIDIA GPU");
-		pl_tex tex = pl_tex_create(gpu, &tp);
-		Assert::IsNotNull(tex, L"pl_tex_create (storable) failed on NVIDIA GPU");
+		OwnedPlTex tex(gpu, pl_tex_create(gpu, &tp));
+		Assert::IsNotNull(tex.tex, L"pl_tex_create (storable) failed on NVIDIA GPU");
 		return tex;
 	}
 
 	static void BuildPrepackedMotionAndPriorTextures(
-		pl_gpu gpu, int cw, int ch, pl_tex& outMotionVec, pl_tex& outMotionMeta, pl_tex& outCellPrior)
+		pl_gpu gpu, int cw, int ch, OwnedPlTex& outMotionVec, OwnedPlTex& outMotionMeta, OwnedPlTex& outCellPrior)
 	{
 		pl_tex_params tpMv{};
 		tpMv.w = 3 * cw; tpMv.h = ch;
 		tpMv.format = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RGBA32F);
 		tpMv.sampleable = true; tpMv.host_writable = true;
-		outMotionVec = pl_tex_create(gpu, &tpMv);
-		outMotionMeta = pl_tex_create(gpu, &tpMv);
+		outMotionVec = OwnedPlTex(gpu, pl_tex_create(gpu, &tpMv));
+		outMotionMeta = OwnedPlTex(gpu, pl_tex_create(gpu, &tpMv));
 
 		pl_tex_params tpCp{};
 		tpCp.w = cw; tpCp.h = ch;
 		tpCp.format = tpMv.format;
 		tpCp.sampleable = true; tpCp.host_writable = true;
-		outCellPrior = pl_tex_create(gpu, &tpCp);
-		Assert::IsTrue(outMotionVec && outMotionMeta && outCellPrior, L"Failed to allocate prepacked motion/prior textures");
+		outCellPrior = OwnedPlTex(gpu, pl_tex_create(gpu, &tpCp));
+		Assert::IsTrue(outMotionVec.tex && outMotionMeta.tex && outCellPrior.tex, L"Failed to allocate prepacked motion/prior textures");
 
 		std::vector<float> mvBuf(static_cast<size_t>(3 * cw) * ch * 4u, 0.0f);
 		std::vector<float> mmBuf(static_cast<size_t>(3 * cw) * ch * 4u, 0.0f);
@@ -484,7 +572,7 @@ public:
 		const int nTimed = ReadEnvIntClamped("VP_TD_HW_FRAMES", 200, 40, 600);
 
 		DispatchPassCollector collector;
-		pl_dispatch_callback(ctx.dispatch, &collector, &DispatchPassCollector::Callback);
+		ScopedDispatchCallback dispatchCallbackGuard(ctx.dispatch, collector);
 
 		const std::string initialTelemetry = QueryNvidiaSmiTelemetry();
 		std::ostringstream outLog;
@@ -532,18 +620,18 @@ public:
 			const int cw = (w + kCanonicalBlockPx - 1) / kCanonicalBlockPx;
 			const int ch = (h + kCanonicalBlockPx - 1) / kCanonicalBlockPx;
 
-			pl_tex recY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 101u);
-			pl_tex cleanY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 102u);
-			pl_tex prevPeakY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 103u);
-			pl_tex nextPeakY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 104u);
-			pl_tex outY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, true, 105u);
-			pl_tex outClean = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, true, 106u);
-			pl_tex outDelta = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, w, h, true, 107u);
+			OwnedPlTex recY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 101u);
+			OwnedPlTex cleanY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 102u);
+			OwnedPlTex prevPeakY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 103u);
+			OwnedPlTex nextPeakY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 104u);
+			OwnedPlTex outY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, true, 105u);
+			OwnedPlTex outClean = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, true, 106u);
+			OwnedPlTex outDelta = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, w, h, true, 107u);
 			// C21 contract: td.maps output texture MUST use kTdMapsTexFormat (RGBA16F), cw x 3*ch storable.
-			pl_tex outMaps = CreateGpuStorableTex(ctx.gpu, kTdMapsTexFormat, cw, 3 * ch);
-			pl_tex outLw = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 109u);
-			pl_tex outDiagC = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 110u);
-			pl_tex mvTex = nullptr, mmTex = nullptr, cpTex = nullptr;
+			OwnedPlTex outMaps = CreateGpuStorableTex(ctx.gpu, kTdMapsTexFormat, cw, 3 * ch);
+			OwnedPlTex outLw = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 109u);
+			OwnedPlTex outDiagC = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 110u);
+			OwnedPlTex mvTex, mmTex, cpTex;
 			BuildPrepackedMotionAndPriorTextures(ctx.gpu, cw, ch, mvTex, mmTex, cpTex);
 
 			for (Preset preset : { Preset::RealTime, Preset::Reference })
@@ -560,6 +648,8 @@ public:
 					cfg.enableAnchoredCarry = (K == 3);
 					cfg.chromaReuseLumaWeights = true;
 					TdV2GpuEngine eng(cfg);
+					ScopedEngineRelease<TdV2GpuEngine> engGuard(ctx.gpu, eng);
+					StandInRegistry reg;
 
 					// Seed confirmed peak anchor at seq=0 and advance to age 2 when K == 3 so anchored carry serves slot 2.
 					if (K == 3)
@@ -618,11 +708,13 @@ public:
 						pl_gpu_finish(ctx.gpu);
 						collector.BeginFrame(f >= 0);
 						const auto t0 = std::chrono::steady_clock::now();
-						const bool ok = eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gIn, gOut, &arena);
+						const bool ok = eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gIn, gOut, &arena, &reg);
 						pl_gpu_finish(ctx.gpu);
 						const double wMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 						collector.EndFrame();
 						Assert::IsTrue(ok && gOut.succeeded, L"TdV2GpuEngine::ProcessFrameGpu failed during timing loop");
+						Assert::IsFalse(reg.IsActive(StandInKind::GpuScratchShortage) || reg.IsActive(StandInKind::GpuDispatchFailed),
+							L"Luma timing loop must not trigger GpuScratchShortage or GpuDispatchFailed");
 						dispatchesObserved = gOut.dispatchCount;
 						if (f >= 0)
 						{
@@ -648,7 +740,9 @@ public:
 						L"Luma D3D11 hardware kernel timestamp percentiles must be finite with p95 >= p50 > 0");
 					Assert::IsTrue(std::isfinite(wp.p50) && wp.p50 > 0.0 && std::isfinite(wp.p95) && wp.p95 >= wp.p50,
 						L"Luma synced wall-clock percentiles must be finite with p95 >= p50 > 0");
-					Assert::IsTrue(!collector.perSlotSamplesMs.empty(), L"Per-pass D3D11 timestamp collector must record pass slots");
+					Assert::AreEqual(static_cast<size_t>(nTimed), kernelMs.size(), L"Luma kernel timestamp sample count must equal nTimed");
+					Assert::IsTrue(!collector.slotNames.empty() && !collector.perSlotSamplesMs.empty(),
+						L"Per-pass D3D11 timestamp collector must record pass slots");
 					Assert::IsTrue(allocPersistBytes <= estPersistBytes,
 						L"Luma AllocatedPersistentVramBytes exceeded EstimatedPersistentVramBytes budget");
 					const double arenaMib = static_cast<double>(plan.bytes) / (1024.0 * 1024.0);
@@ -675,7 +769,6 @@ public:
 						}
 					}
 
-					eng.Release(ctx.gpu);
 				}
 				arena.Release();
 			}
@@ -689,13 +782,13 @@ public:
 				const int cW = w / 2;
 				const int cH = (delivFmt == DeliveredChromaFormat::Yuv420) ? (h / 2) : h;
 
-				pl_tex recUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 201u);
-				pl_tex cleanUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 202u);
-				pl_tex prevUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 203u);
-				pl_tex nextUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 204u);
-				pl_tex outCodedDelta = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, true, 205u);
-				pl_tex outDelivUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, cW, cH, true, 206u);
-				pl_tex outDelivDelta = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, true, 207u);
+				OwnedPlTex recUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 201u);
+				OwnedPlTex cleanUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 202u);
+				OwnedPlTex prevUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 203u);
+				OwnedPlTex nextUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 204u);
+				OwnedPlTex outCodedDelta = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, true, 205u);
+				OwnedPlTex outDelivUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, cW, cH, true, 206u);
+				OwnedPlTex outDelivDelta = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, true, 207u);
 
 				VpSkeleton::PlTexBackend cBackend(ctx.gpu);
 				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> cArena(cBackend);
@@ -710,7 +803,10 @@ public:
 				cfgOn.enableLeanChromaLumaReuse = true;
 
 				TdV2ChromaGpuEngine engOff(cfgOff);
+				ScopedEngineRelease<TdV2ChromaGpuEngine> engOffGuard(ctx.gpu, engOff);
 				TdV2ChromaGpuEngine engOn(cfgOn);
+				ScopedEngineRelease<TdV2ChromaGpuEngine> engOnGuard(ctx.gpu, engOn);
+				StandInRegistry chReg;
 				const RefRole kRoles[2] = { RefRole::PrevPeak, RefRole::NextPeak };
 
 				std::vector<double> kernOff, wallOff, kernOn, wallOn;
@@ -760,11 +856,13 @@ public:
 						pl_gpu_finish(ctx.gpu);
 						collector.BeginFrame(f >= 0);
 						const auto t0 = std::chrono::steady_clock::now();
-						const bool ok = cEng.ProcessChromaGpu(ctx.gpu, ctx.dispatch, cIn, cOut, &cArena);
+						const bool ok = cEng.ProcessChromaGpu(ctx.gpu, ctx.dispatch, cIn, cOut, &cArena, &chReg);
 						pl_gpu_finish(ctx.gpu);
 						const double wMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 						collector.EndFrame();
 						Assert::IsTrue(ok && cOut.succeeded, L"TdV2ChromaGpuEngine::ProcessChromaGpu failed in timing loop");
+						Assert::IsFalse(chReg.IsActive(StandInKind::GpuScratchShortage) || chReg.IsActive(StandInKind::GpuDispatchFailed),
+							L"Chroma timing loop must not trigger GpuScratchShortage or GpuDispatchFailed");
 
 						if (reuseOn) dispOn = cOut.dispatchCount;
 						else dispOff = cOut.dispatchCount;
@@ -808,15 +906,8 @@ public:
 					resName, fmtLabel, dispOn, kOn.p50, kOn.p95, wOn.p50, wOn.p95, cArenaMib, cPersOn);
 				chromaLog << r1 << r2;
 
-				engOff.Release(ctx.gpu);
-				engOn.Release(ctx.gpu);
 				cArena.Release();
-				for (pl_tex* t : { &recUv, &cleanUv, &prevUv, &nextUv, &outCodedDelta, &outDelivUv, &outDelivDelta })
-					pl_tex_destroy(ctx.gpu, t);
 			}
-
-			for (pl_tex* t : { &recY, &cleanY, &prevPeakY, &nextPeakY, &outY, &outClean, &outDelta, &outMaps, &outLw, &outDiagC, &mvTex, &mmTex, &cpTex })
-				pl_tex_destroy(ctx.gpu, t);
 		}
 
 		// Also log Owner D5 GPU Late-Carry Controller exact VRAM budget at 1080p & 4K.
@@ -829,7 +920,7 @@ public:
 			static_cast<double>(TdV2GpuLateCarryController::EstimatedPersistentVramBytes(1920, 1080)) / (1024.0 * 1024.0),
 			static_cast<double>(TdV2GpuLateCarryController::EstimatedPersistentVramBytes(3840, 2160)) / (1024.0 * 1024.0));
 
-		pl_dispatch_callback(ctx.dispatch, nullptr, nullptr);
+		ctx.AssertCleanLog();
 		const std::string fullReport = outLog.str() + passBreakdownLog.str() + chromaLog.str() + lcLine + telemetryLog.str();
 		Logger::WriteMessage(fullReport.c_str());
 	}
@@ -868,7 +959,7 @@ public:
 		const int nTimed = ReadEnvIntClamped("VP_TD_HW_FRAMES", 120, 40, 600);
 
 		DispatchPassCollector collector;
-		pl_dispatch_callback(ctx.dispatch, &collector, &DispatchPassCollector::Callback);
+		ScopedDispatchCallback dispatchCallbackGuard(ctx.dispatch, collector);
 
 		std::ostringstream outLog;
 		outLog << "\n=== [TD-4K60] FULL-SCREEN REALTIME4K60 (SC-06/07/09/12/13/14/15 + RG16/RGBA16 + 2-BLUR P4) REPORT ===\n"
@@ -895,16 +986,16 @@ public:
 			const int cw = (w + kCanonicalBlockPx - 1) / kCanonicalBlockPx;
 			const int ch = (h + kCanonicalBlockPx - 1) / kCanonicalBlockPx;
 
-			pl_tex recY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 301u);
-			pl_tex cleanY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 302u);
-			pl_tex prevPeakY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 303u);
-			pl_tex nextPeakY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 304u);
-			pl_tex outY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, true, 305u);
-			pl_tex outMaps = CreateGpuStorableTex(ctx.gpu, kTdMapsTexFormat, cw, 3 * ch);
-			pl_tex outLw = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 309u);
-			pl_tex outDiagC = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 310u);
-			pl_tex outMg = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 311u);
-			pl_tex mvTex = nullptr, mmTex = nullptr, cpTex = nullptr;
+			OwnedPlTex recY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 301u);
+			OwnedPlTex cleanY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 302u);
+			OwnedPlTex prevPeakY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 303u);
+			OwnedPlTex nextPeakY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 304u);
+			OwnedPlTex outY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, true, 305u);
+			OwnedPlTex outMaps = CreateGpuStorableTex(ctx.gpu, kTdMapsTexFormat, cw, 3 * ch);
+			OwnedPlTex outLw = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 309u);
+			OwnedPlTex outDiagC = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 310u);
+			OwnedPlTex outMg = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 311u);
+			OwnedPlTex mvTex, mmTex, cpTex;
 			BuildPrepackedMotionAndPriorTextures(ctx.gpu, cw, ch, mvTex, mmTex, cpTex);
 
 			Config cfg4k = MakeRealTime4k60Preset(Mode::On);
@@ -918,6 +1009,8 @@ public:
 			for (int K : { 1, 2 })
 			{
 				TdV2GpuEngine eng(cfg4k);
+				ScopedEngineRelease<TdV2GpuEngine> engGuard(ctx.gpu, eng);
+				StandInRegistry reg;
 				collector.ResetAll();
 				std::vector<double> kernelMs, wallMs;
 				int disp = 0;
@@ -944,21 +1037,41 @@ public:
 					pl_gpu_finish(ctx.gpu);
 					collector.BeginFrame(f >= 0);
 					const auto t0 = std::chrono::steady_clock::now();
-					const bool ok = eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gIn, gOut, &arena);
+					const bool ok = eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gIn, gOut, &arena, &reg);
 					pl_gpu_finish(ctx.gpu);
 					const double wMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 					collector.EndFrame();
 					Assert::IsTrue(ok && gOut.succeeded && gOut.usedNorm16Bands, L"RealTime4k60 luma pass failed or did not engage norm16");
+					Assert::IsFalse(reg.IsActive(StandInKind::GpuScratchShortage) || reg.IsActive(StandInKind::GpuDispatchFailed),
+						L"RealTime4k60 luma pass must not trigger GpuScratchShortage or GpuDispatchFailed");
 					disp = gOut.dispatchCount;
 					if (f >= 0) { kernelMs.push_back(collector.frameKernelSumMs); wallMs.push_back(wMs); }
 				}
 				const PercentilePair kp = ComputePercentiles(kernelMs);
 				const PercentilePair wp = ComputePercentiles(wallMs);
+				const uint64_t allocPersistBytes = eng.AllocatedPersistentVramBytes();
+				const uint64_t estPersistBytes = TdV2GpuEngine::EstimatedPersistentVramBytes(
+					w, h, cfg4k.cellPx, Detail::BandStoragePreset(cfg4k),
+					/*includeChroma=*/false, /*includeRealTimeInternalOutputs=*/false, /*includeCpuStagingInputs=*/false,
+					cfg4k.enableTwoFrameSameRoleStatsPool, cfg4k.enableAnchoredCarry, cfg4k.chromaReuseLumaWeights,
+					cfg4k.enableRegionTailoring || cfg4k.enableRegionDeband, BandRingActiveForDims(cfg4k, w, h),
+					ShouldUseNorm16Bands(cfg4k), /*includeFastObjectMask=*/false,
+					cfg4k.enableAsymmetricBlindC, cfg4k.enableFocusMapBokehGate);
+				Assert::IsTrue(disp > 0, L"RealTime4k60 luma loop must execute > 0 GPU dispatches");
+				Assert::AreEqual(static_cast<size_t>(nTimed), kernelMs.size(), L"RealTime4k60 luma kernel sample count must equal nTimed");
+				Assert::AreEqual(static_cast<size_t>(nTimed), wallMs.size(), L"RealTime4k60 luma wall sample count must equal nTimed");
+				Assert::IsTrue(std::isfinite(kp.p50) && kp.p50 > 0.0 && std::isfinite(kp.p95) && kp.p95 >= kp.p50,
+					L"RealTime4k60 luma kernel percentiles must satisfy finite p95 >= p50 > 0");
+				Assert::IsTrue(std::isfinite(wp.p50) && wp.p50 > 0.0 && std::isfinite(wp.p95) && wp.p95 >= wp.p50,
+					L"RealTime4k60 luma wall percentiles must satisfy finite p95 >= p50 > 0");
+				Assert::IsTrue(!collector.slotNames.empty(), L"RealTime4k60 luma collector must record pass slot names");
+				Assert::IsTrue(allocPersistBytes <= estPersistBytes,
+					L"RealTime4k60 luma AllocatedPersistentVramBytes exceeded EstimatedPersistentVramBytes ceiling");
 				char row[320];
 				std::snprintf(row, sizeof(row), "| %s | realtime4k60 | %d | %d | %.3f | %.3f | %.3f | %.2f | %.2f |\n",
 					resName, K, disp, kp.p50, kp.p95, wp.p50,
 					static_cast<double>(plan.bytes) / (1024.0 * 1024.0),
-					static_cast<double>(eng.AllocatedPersistentVramBytes()) / (1024.0 * 1024.0));
+					static_cast<double>(allocPersistBytes) / (1024.0 * 1024.0));
 				outLog << row;
 				if (w == 3840 && K == 2)
 				{
@@ -971,7 +1084,6 @@ public:
 						passLog << pRow;
 					}
 				}
-				eng.Release(ctx.gpu);
 			}
 			arena.Release();
 
@@ -983,13 +1095,13 @@ public:
 				const int cW = w / 2;
 				const int cH = (delivFmt == DeliveredChromaFormat::Yuv420) ? (h / 2) : h;
 
-				pl_tex recUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 401u);
-				pl_tex cleanUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 402u);
-				pl_tex prevUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 403u);
-				pl_tex nextUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 404u);
-				pl_tex outCodedDelta = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, true, 405u);
-				pl_tex outDelivUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, cW, cH, true, 406u);
-				pl_tex outDelivDelta = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, true, 407u);
+				OwnedPlTex recUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 401u);
+				OwnedPlTex cleanUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 402u);
+				OwnedPlTex prevUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 403u);
+				OwnedPlTex nextUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 404u);
+				OwnedPlTex outCodedDelta = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, true, 405u);
+				OwnedPlTex outDelivUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, cW, cH, true, 406u);
+				OwnedPlTex outDelivDelta = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, true, 407u);
 
 				VpSkeleton::PlTexBackend cBackend(ctx.gpu);
 				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> cArena(cBackend);
@@ -998,6 +1110,8 @@ public:
 				Assert::IsTrue(cArena.Reserve(cPlan), L"Failed to reserve RealTime4k60 chroma arena");
 
 				TdV2ChromaGpuEngine cEng(cfg4k);
+				ScopedEngineRelease<TdV2ChromaGpuEngine> cEngGuard(ctx.gpu, cEng);
+				StandInRegistry chReg;
 				const RefRole kRoles[2] = { RefRole::PrevPeak, RefRole::NextPeak };
 				collector.ResetAll();
 				std::vector<double> kMs, wMs;
@@ -1026,36 +1140,45 @@ public:
 					pl_gpu_finish(ctx.gpu);
 					collector.BeginFrame(f >= 0);
 					const auto t0 = std::chrono::steady_clock::now();
-					const bool ok = cEng.ProcessChromaGpu(ctx.gpu, ctx.dispatch, cIn, cOut, &cArena);
+					const bool ok = cEng.ProcessChromaGpu(ctx.gpu, ctx.dispatch, cIn, cOut, &cArena, &chReg);
 					pl_gpu_finish(ctx.gpu);
 					const double wm = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 					collector.EndFrame();
 					Assert::IsTrue(ok && cOut.succeeded && cOut.usedNorm16ChromaL && cOut.usedNorm16ChromaMH && cOut.usedHalfResChromaL,
 						L"RealTime4k60 chroma pass failed or did not engage RG16/RGBA16/HalfL");
+					Assert::IsFalse(chReg.IsActive(StandInKind::GpuScratchShortage) || chReg.IsActive(StandInKind::GpuDispatchFailed),
+						L"RealTime4k60 chroma pass must not trigger GpuScratchShortage or GpuDispatchFailed");
 					cDisp = cOut.dispatchCount;
 					usedMh16 = cOut.usedNorm16ChromaMH;
 					if (f >= 0) { kMs.push_back(collector.frameKernelSumMs); wMs.push_back(wm); }
 				}
 				const PercentilePair kp = ComputePercentiles(kMs), wp = ComputePercentiles(wMs);
+				const uint64_t allocChBytes = cEng.AllocatedPersistentVramBytes();
+				const uint64_t estChBytes = TdV2ChromaGpuEngine::EstimatedPersistentVramBytes(
+					w, h, codedSub, delivFmt, cfg4k, false, false);
+				Assert::IsTrue(cDisp > 0, L"RealTime4k60 chroma loop must execute > 0 GPU dispatches");
+				Assert::AreEqual(static_cast<size_t>(nTimed), kMs.size(), L"RealTime4k60 chroma kernel sample count must equal nTimed");
+				Assert::AreEqual(static_cast<size_t>(nTimed), wMs.size(), L"RealTime4k60 chroma wall sample count must equal nTimed");
+				Assert::IsTrue(std::isfinite(kp.p50) && kp.p50 > 0.0 && std::isfinite(kp.p95) && kp.p95 >= kp.p50,
+					L"RealTime4k60 chroma kernel percentiles must satisfy finite p95 >= p50 > 0");
+				Assert::IsTrue(std::isfinite(wp.p50) && wp.p50 > 0.0 && std::isfinite(wp.p95) && wp.p95 >= wp.p50,
+					L"RealTime4k60 chroma wall percentiles must satisfy finite p95 >= p50 > 0");
+				Assert::IsTrue(!collector.slotNames.empty(), L"RealTime4k60 chroma collector must record pass slot names");
+				Assert::IsTrue(allocChBytes <= estChBytes,
+					L"RealTime4k60 chroma AllocatedPersistentVramBytes exceeded EstimatedPersistentVramBytes ceiling");
 				char r[320];
 				std::snprintf(r, sizeof(r), "| %s | %s | %d | %.3f | %.3f | %.3f | %.2f | %.2f | %s |\n",
 					resName, fmtLabel, cDisp, kp.p50, kp.p95, wp.p50,
 					static_cast<double>(cPlan.bytes) / (1024.0 * 1024.0),
-					static_cast<double>(cEng.AllocatedPersistentVramBytes()) / (1024.0 * 1024.0),
+					static_cast<double>(allocChBytes) / (1024.0 * 1024.0),
 					usedMh16 ? "YES" : "NO");
 				chromaLog << r;
 
-				cEng.Release(ctx.gpu);
 				cArena.Release();
-				for (pl_tex* t : { &recUv, &cleanUv, &prevUv, &nextUv, &outCodedDelta, &outDelivUv, &outDelivDelta })
-					pl_tex_destroy(ctx.gpu, t);
 			}
-
-			for (pl_tex* t : { &recY, &cleanY, &prevPeakY, &nextPeakY, &outY, &outMaps, &outLw, &outDiagC, &outMg, &mvTex, &mmTex, &cpTex })
-				pl_tex_destroy(ctx.gpu, t);
 		}
+		ctx.AssertCleanLog();
 		outLog << passLog.str() << chromaLog.str() << "\nPost-Run Telemetry: " << QueryNvidiaSmiTelemetry() << "\n";
-		pl_dispatch_callback(ctx.dispatch, nullptr, nullptr);
 		Logger::WriteMessage(outLog.str().c_str());
 	}
 
@@ -1089,23 +1212,23 @@ public:
 		const int nWarmup = ReadEnvIntClamped("VP_TD_HW_WARMUP", 20, 5, 100);
 		const int nTimed = ReadEnvIntClamped("VP_TD_HW_FRAMES", 120, 40, 600);
 		DispatchPassCollector collector;
-		pl_dispatch_callback(ctx.dispatch, &collector, &DispatchPassCollector::Callback);
+		ScopedDispatchCallback dispatchCallbackGuard(ctx.dispatch, collector);
 
 		const int w = 3840, h = 2160;
 		const int cw = (w + kCanonicalBlockPx - 1) / kCanonicalBlockPx;
 		const int ch = (h + kCanonicalBlockPx - 1) / kCanonicalBlockPx;
 		const int cW = w / 2, cH = h / 2;
 
-		pl_tex recY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 301u);
-		pl_tex cleanY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 302u);
-		pl_tex prevPeakY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 303u);
-		pl_tex nextPeakY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 304u);
-		pl_tex outY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, true, 305u);
-		pl_tex outMaps = CreateGpuStorableTex(ctx.gpu, kTdMapsTexFormat, cw, 3 * ch);
-		pl_tex outLw = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 309u);
-		pl_tex outDiagC = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 310u);
-		pl_tex outMg = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 311u);
-		pl_tex mvTex = nullptr, mmTex = nullptr, cpTex = nullptr;
+		OwnedPlTex recY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 301u);
+		OwnedPlTex cleanY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 302u);
+		OwnedPlTex prevPeakY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 303u);
+		OwnedPlTex nextPeakY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 304u);
+		OwnedPlTex outY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, true, 305u);
+		OwnedPlTex outMaps = CreateGpuStorableTex(ctx.gpu, kTdMapsTexFormat, cw, 3 * ch);
+		OwnedPlTex outLw = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 309u);
+		OwnedPlTex outDiagC = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 310u);
+		OwnedPlTex outMg = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 311u);
+		OwnedPlTex mvTex, mmTex, cpTex;
 		BuildPrepackedMotionAndPriorTextures(ctx.gpu, cw, ch, mvTex, mmTex, cpTex);
 
 		Config cfg4k60 = MakeRealTime4k60Preset(Mode::On);
@@ -1121,6 +1244,8 @@ public:
 		outLog << "\n=== [TD-4K60-PHASE2B] F6 SC-10a+c (60Hz lmOnly) & 4K Chroma Per-Pass Report ===\n";
 		{
 			TdV2GpuEngine eng60(cfg4k60);
+			ScopedEngineRelease<TdV2GpuEngine> eng60Guard(ctx.gpu, eng60);
+			StandInRegistry reg60;
 			collector.ResetAll();
 			std::vector<double> kMs, wMs;
 			int disp = 0;
@@ -1140,33 +1265,52 @@ public:
 				pl_gpu_finish(ctx.gpu);
 				collector.BeginFrame(f >= 0);
 				const auto t0 = std::chrono::steady_clock::now();
-				const bool ok = eng60.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gIn, gOut, &arena);
+				const bool ok = eng60.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gIn, gOut, &arena, &reg60);
 				pl_gpu_finish(ctx.gpu);
 				const double wm = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 				collector.EndFrame();
 				Assert::IsTrue(ok && gOut.succeeded && gOut.auto4k60SingleRefActive && gOut.realTimeLmOnlyActive,
 					L"RealTime4k60 60Hz F6 SC-10a+c luma pass must engage K=1 and realTimeLmOnly");
+				Assert::IsFalse(reg60.IsActive(StandInKind::GpuScratchShortage) || reg60.IsActive(StandInKind::GpuDispatchFailed),
+					L"RealTime4k60 60Hz luma pass must not trigger GpuScratchShortage or GpuDispatchFailed");
 				disp = gOut.dispatchCount;
 				if (f >= 0) { kMs.push_back(collector.frameKernelSumMs); wMs.push_back(wm); }
 			}
 			const PercentilePair kp = ComputePercentiles(kMs), wp = ComputePercentiles(wMs);
+			const uint64_t alloc60Bytes = eng60.AllocatedPersistentVramBytes();
+			const uint64_t est60Bytes = TdV2GpuEngine::EstimatedPersistentVramBytes(
+				w, h, cfg4k60.cellPx, Detail::BandStoragePreset(cfg4k60),
+				/*includeChroma=*/false, /*includeRealTimeInternalOutputs=*/false, /*includeCpuStagingInputs=*/false,
+				cfg4k60.enableTwoFrameSameRoleStatsPool, cfg4k60.enableAnchoredCarry, cfg4k60.chromaReuseLumaWeights,
+				cfg4k60.enableRegionTailoring || cfg4k60.enableRegionDeband, BandRingActiveForDims(cfg4k60, w, h),
+				ShouldUseNorm16Bands(cfg4k60), /*includeFastObjectMask=*/false,
+				cfg4k60.enableAsymmetricBlindC, cfg4k60.enableFocusMapBokehGate);
+			Assert::IsTrue(disp > 0, L"RealTime4k60 60Hz luma loop must execute > 0 GPU dispatches");
+			Assert::AreEqual(static_cast<size_t>(nTimed), kMs.size(), L"RealTime4k60 60Hz luma kernel sample count must equal nTimed");
+			Assert::AreEqual(static_cast<size_t>(nTimed), wMs.size(), L"RealTime4k60 60Hz luma wall sample count must equal nTimed");
+			Assert::IsTrue(std::isfinite(kp.p50) && kp.p50 > 0.0 && std::isfinite(kp.p95) && kp.p95 >= kp.p50,
+				L"RealTime4k60 60Hz luma kernel percentiles must satisfy finite p95 >= p50 > 0");
+			Assert::IsTrue(std::isfinite(wp.p50) && wp.p50 > 0.0 && std::isfinite(wp.p95) && wp.p95 >= wp.p50,
+				L"RealTime4k60 60Hz luma wall percentiles must satisfy finite p95 >= p50 > 0");
+			Assert::IsTrue(!collector.slotNames.empty(), L"RealTime4k60 60Hz luma collector must record pass slot names");
+			Assert::IsTrue(alloc60Bytes <= est60Bytes,
+				L"RealTime4k60 60Hz luma AllocatedPersistentVramBytes exceeded EstimatedPersistentVramBytes ceiling");
 			char row[320];
 			std::snprintf(row, sizeof(row), "| 3840x2160 | realtime4k60-60Hz-lmOnly | 1 | %d | %.3f | %.3f | %.3f | %.2f | %.2f |\n",
 				disp, kp.p50, kp.p95, wp.p50,
 				static_cast<double>(plan.bytes) / (1024.0 * 1024.0),
-				static_cast<double>(eng60.AllocatedPersistentVramBytes()) / (1024.0 * 1024.0));
+				static_cast<double>(alloc60Bytes) / (1024.0 * 1024.0));
 			outLog << row;
-			eng60.Release(ctx.gpu);
 		}
 		arena.Release();
 
-		pl_tex recUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 401u);
-		pl_tex cleanUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 402u);
-		pl_tex prevUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 403u);
-		pl_tex nextUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 404u);
-		pl_tex outCodedDelta = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, true, 405u);
-		pl_tex outDelivUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, cW, cH, true, 406u);
-		pl_tex outDelivDelta = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, true, 407u);
+		OwnedPlTex recUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 401u);
+		OwnedPlTex cleanUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 402u);
+		OwnedPlTex prevUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 403u);
+		OwnedPlTex nextUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 404u);
+		OwnedPlTex outCodedDelta = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, true, 405u);
+		OwnedPlTex outDelivUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, cW, cH, true, 406u);
+		OwnedPlTex outDelivDelta = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, true, 407u);
 
 		VpSkeleton::PlTexBackend cBackend(ctx.gpu);
 		VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> cArena(cBackend);
@@ -1180,8 +1324,12 @@ public:
 			Config cfgCh24 = MakeRealTime4k60Preset(Mode::On);
 			cfgCh24.chromaReuseLumaWeights = true;
 			TdV2ChromaGpuEngine cEng(cfgCh24);
+			ScopedEngineRelease<TdV2ChromaGpuEngine> cEngGuard(ctx.gpu, cEng);
+			StandInRegistry chReg24;
 			const RefRole kRoles2[2] = { RefRole::PrevPeak, RefRole::NextPeak };
 			collector.ResetAll();
+			std::vector<double> kMs24, wMs24;
+			int cDisp24 = 0;
 			for (int f = -nWarmup; f < nTimed; ++f)
 			{
 				ChromaGpuInput cIn{};
@@ -1199,11 +1347,31 @@ public:
 				pl_dispatch_reset_frame(ctx.dispatch);
 				pl_gpu_finish(ctx.gpu);
 				collector.BeginFrame(f >= 0);
-				const bool ok = cEng.ProcessChromaGpu(ctx.gpu, ctx.dispatch, cIn, cOut, &cArena);
+				const auto t0 = std::chrono::steady_clock::now();
+				const bool ok = cEng.ProcessChromaGpu(ctx.gpu, ctx.dispatch, cIn, cOut, &cArena, &chReg24);
 				pl_gpu_finish(ctx.gpu);
+				const double wm = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 				collector.EndFrame();
 				Assert::IsTrue(ok && cOut.succeeded);
+				Assert::IsFalse(chReg24.IsActive(StandInKind::GpuScratchShortage) || chReg24.IsActive(StandInKind::GpuDispatchFailed),
+					L"4K Chroma K=2 pass must not trigger GpuScratchShortage or GpuDispatchFailed");
+				cDisp24 = cOut.dispatchCount;
+				if (f >= 0) { kMs24.push_back(collector.frameKernelSumMs); wMs24.push_back(wm); }
 			}
+			const PercentilePair kp24 = ComputePercentiles(kMs24), wp24 = ComputePercentiles(wMs24);
+			const uint64_t allocCh24Bytes = cEng.AllocatedPersistentVramBytes();
+			const uint64_t estCh24Bytes = TdV2ChromaGpuEngine::EstimatedPersistentVramBytes(
+				w, h, ChromaSubsampling::Yuv420, DeliveredChromaFormat::Yuv420, cfgCh24, false, false);
+			Assert::IsTrue(cDisp24 > 0, L"4K Chroma K=2 loop must execute > 0 GPU dispatches");
+			Assert::AreEqual(static_cast<size_t>(nTimed), kMs24.size(), L"4K Chroma K=2 kernel sample count must equal nTimed");
+			Assert::AreEqual(static_cast<size_t>(nTimed), wMs24.size(), L"4K Chroma K=2 wall sample count must equal nTimed");
+			Assert::IsTrue(std::isfinite(kp24.p50) && kp24.p50 > 0.0 && std::isfinite(kp24.p95) && kp24.p95 >= kp24.p50,
+				L"4K Chroma K=2 kernel percentiles must satisfy finite p95 >= p50 > 0");
+			Assert::IsTrue(std::isfinite(wp24.p50) && wp24.p50 > 0.0 && std::isfinite(wp24.p95) && wp24.p95 >= wp24.p50,
+				L"4K Chroma K=2 wall percentiles must satisfy finite p95 >= p50 > 0");
+			Assert::IsTrue(!collector.slotNames.empty(), L"4K Chroma K=2 collector must record pass slot names");
+			Assert::IsTrue(allocCh24Bytes <= estCh24Bytes,
+				L"4K Chroma K=2 AllocatedPersistentVramBytes exceeded EstimatedPersistentVramBytes ceiling");
 			outLog << "\n### 4K Chroma 4:2:0 RealTime4k60 Per-Pass Breakdown (K=2)\n| Pass Slot | Pass p50 (ms) | Pass p95 (ms) |\n|---|---:|---:|\n";
 			for (size_t s = 0; s < collector.slotNames.size() && s < collector.perSlotSamplesMs.size(); ++s)
 			{
@@ -1212,11 +1380,12 @@ public:
 				std::snprintf(pRow, sizeof(pRow), "| %s | %.3f | %.3f |\n", collector.slotNames[s].c_str(), sp.p50, sp.p95);
 				outLog << pRow;
 			}
-			cEng.Release(ctx.gpu);
 		}
 		// 2. Chroma 4K 4:2:0 60Hz-lmOnly (K=1)
 		{
 			TdV2ChromaGpuEngine cEng60(cfg4k60);
+			ScopedEngineRelease<TdV2ChromaGpuEngine> cEng60Guard(ctx.gpu, cEng60);
+			StandInRegistry chReg60;
 			const RefRole kRoles1[1] = { RefRole::PrevPeak };
 			collector.ResetAll();
 			std::vector<double> kMs60, wMs60;
@@ -1239,29 +1408,40 @@ public:
 				pl_gpu_finish(ctx.gpu);
 				collector.BeginFrame(f >= 0);
 				const auto t0 = std::chrono::steady_clock::now();
-				const bool ok = cEng60.ProcessChromaGpu(ctx.gpu, ctx.dispatch, cIn, cOut, &cArena);
+				const bool ok = cEng60.ProcessChromaGpu(ctx.gpu, ctx.dispatch, cIn, cOut, &cArena, &chReg60);
 				pl_gpu_finish(ctx.gpu);
 				const double wm = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 				collector.EndFrame();
 				Assert::IsTrue(ok && cOut.succeeded && cOut.realTimeLmOnlyActive,
 					L"RealTime4k60 60Hz F6 SC-10c chroma pass must engage realTimeLmOnly");
+				Assert::IsFalse(chReg60.IsActive(StandInKind::GpuScratchShortage) || chReg60.IsActive(StandInKind::GpuDispatchFailed),
+					L"RealTime4k60 60Hz chroma pass must not trigger GpuScratchShortage or GpuDispatchFailed");
 				cDisp60 = cOut.dispatchCount;
 				if (f >= 0) { kMs60.push_back(collector.frameKernelSumMs); wMs60.push_back(wm); }
 			}
 			const PercentilePair kp60 = ComputePercentiles(kMs60), wp60 = ComputePercentiles(wMs60);
+			const uint64_t allocCh60Bytes = cEng60.AllocatedPersistentVramBytes();
+			const uint64_t estCh60Bytes = TdV2ChromaGpuEngine::EstimatedPersistentVramBytes(
+				w, h, ChromaSubsampling::Yuv420, DeliveredChromaFormat::Yuv420, cfg4k60, false, false);
+			Assert::IsTrue(cDisp60 > 0, L"RealTime4k60 60Hz chroma loop must execute > 0 GPU dispatches");
+			Assert::AreEqual(static_cast<size_t>(nTimed), kMs60.size(), L"RealTime4k60 60Hz chroma kernel sample count must equal nTimed");
+			Assert::AreEqual(static_cast<size_t>(nTimed), wMs60.size(), L"RealTime4k60 60Hz chroma wall sample count must equal nTimed");
+			Assert::IsTrue(std::isfinite(kp60.p50) && kp60.p50 > 0.0 && std::isfinite(kp60.p95) && kp60.p95 >= kp60.p50,
+				L"RealTime4k60 60Hz chroma kernel percentiles must satisfy finite p95 >= p50 > 0");
+			Assert::IsTrue(std::isfinite(wp60.p50) && wp60.p50 > 0.0 && std::isfinite(wp60.p95) && wp60.p95 >= wp60.p50,
+				L"RealTime4k60 60Hz chroma wall percentiles must satisfy finite p95 >= p50 > 0");
+			Assert::IsTrue(!collector.slotNames.empty(), L"RealTime4k60 60Hz chroma collector must record pass slot names");
+			Assert::IsTrue(allocCh60Bytes <= estCh60Bytes,
+				L"RealTime4k60 60Hz chroma AllocatedPersistentVramBytes exceeded EstimatedPersistentVramBytes ceiling");
 			char r60[320];
 			std::snprintf(r60, sizeof(r60), "| 3840x2160 | 4:2:0-60Hz-lmOnly(K=1) | %d | %.3f | %.3f | %.3f | %.2f | %.2f | YES |\n",
 				cDisp60, kp60.p50, kp60.p95, wp60.p50,
 				static_cast<double>(cPlan.bytes) / (1024.0 * 1024.0),
-				static_cast<double>(cEng60.AllocatedPersistentVramBytes()) / (1024.0 * 1024.0));
+				static_cast<double>(allocCh60Bytes) / (1024.0 * 1024.0));
 			outLog << r60;
-			cEng60.Release(ctx.gpu);
 		}
 		cArena.Release();
-		for (pl_tex* t : { &recUv, &cleanUv, &prevUv, &nextUv, &outCodedDelta, &outDelivUv, &outDelivDelta,
-		                   &recY, &cleanY, &prevPeakY, &nextPeakY, &outY, &outMaps, &outLw, &outDiagC, &outMg, &mvTex, &mmTex, &cpTex })
-			pl_tex_destroy(ctx.gpu, t);
-		pl_dispatch_callback(ctx.dispatch, nullptr, nullptr);
+		ctx.AssertCleanLog();
 		Logger::WriteMessage(outLog.str().c_str());
 	}
 };

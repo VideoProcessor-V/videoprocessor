@@ -55,23 +55,34 @@ namespace TdV2UpgradeWarpNs
 
 	constexpr double kParityTol = 1e-3;
 
+	static bool IsLibplaceboSlowTimingNote(std::string line)
+	{
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+			line.pop_back();
+		static const std::string kSlow = "(slow!)";
+		return line.compare(0, 6, "Spent ") == 0
+			&& line.find(" ms ") != std::string::npos
+			&& line.size() >= kSlow.size()
+			&& line.compare(line.size() - kSlow.size(), kSlow.size(), kSlow) == 0;
+	}
+
 	struct WarpContext
 	{
+		std::string capturedLog;
 		pl_log log = nullptr;
 		pl_d3d11 d3d11 = nullptr;
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
-		std::string logErrors;
 
 		static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
 		{
-			if (priv != nullptr && msg != nullptr && level <= PL_LOG_ERR)
+			if (priv != nullptr && msg != nullptr && level <= PL_LOG_WARN)
 			{
 				auto* self = static_cast<WarpContext*>(priv);
-				if (self->logErrors.size() < 65536u)
+				if (self->capturedLog.size() < 65536u)
 				{
-					self->logErrors += msg;
-					self->logErrors += "\n";
+					self->capturedLog += msg;
+					self->capturedLog += "\n";
 				}
 			}
 		}
@@ -79,20 +90,23 @@ namespace TdV2UpgradeWarpNs
 		WarpContext()
 		{
 			pl_log_params lp = pl_log_default_params;
-			lp.log_level = PL_LOG_ERR;
+			lp.log_level = PL_LOG_WARN;
 			lp.log_cb = &WarpContext::OnPlLog;
 			lp.log_priv = this;
 			log = pl_log_create(PL_API_VER, &lp);
-			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+			if (log == nullptr)
+				return;
 
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
 			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
-			Assert::IsNotNull(d3d11, L"pl_d3d11_create (WARP) failed");
+			if (d3d11 == nullptr)
+				return;
+
 			gpu = d3d11->gpu;
-			Assert::IsNotNull(gpu, L"WARP pl_gpu is null");
+			if (gpu == nullptr)
+				return;
 
 			dispatch = pl_dispatch_create(log, gpu);
-			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP");
 		}
 
 		~WarpContext()
@@ -101,6 +115,42 @@ namespace TdV2UpgradeWarpNs
 			if (d3d11) ::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (log) pl_log_destroy(&log);
 		}
+
+		void AssertReady() const
+		{
+			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+			Assert::IsNotNull(d3d11, L"pl_d3d11_create (WARP) failed");
+			Assert::IsNotNull(gpu, L"WARP pl_gpu is null");
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP");
+		}
+
+		void AssertCleanLog(const char* context = nullptr) const
+		{
+			std::string remaining;
+			size_t pos = 0;
+			while (pos < capturedLog.size())
+			{
+				size_t nl = capturedLog.find('\n', pos);
+				if (nl == std::string::npos)
+					nl = capturedLog.size();
+				std::string line = capturedLog.substr(pos, nl - pos);
+				pos = (nl < capturedLog.size()) ? (nl + 1) : nl;
+				if (!line.empty() && !IsLibplaceboSlowTimingNote(line))
+				{
+					remaining += line;
+					remaining += "\n";
+				}
+			}
+			if (!remaining.empty())
+			{
+				const std::string msg = (context != nullptr ? (std::string(context) + ": ") : std::string())
+					+ "libplacebo logged warning/error:\n" + remaining;
+				Assert::Fail(std::wstring(msg.begin(), msg.end()).c_str());
+			}
+		}
+
+		WarpContext(const WarpContext&) = delete;
+		WarpContext& operator=(const WarpContext&) = delete;
 	};
 
 	struct LumaGpuGuard
@@ -117,6 +167,16 @@ namespace TdV2UpgradeWarpNs
 		TdV2ChromaGpuEngine eng;
 		ChromaGpuGuard(pl_gpu g, const Config& c) : gpu(g), eng(c) {}
 		~ChromaGpuGuard() { eng.Release(gpu); }
+	};
+
+	struct LateCarryGuard
+	{
+		pl_gpu gpu;
+		TdV2GpuLateCarryController lc;
+		explicit LateCarryGuard(pl_gpu g) : gpu(g) {}
+		~LateCarryGuard() { lc.Reset(gpu); }
+		LateCarryGuard(const LateCarryGuard&) = delete;
+		LateCarryGuard& operator=(const LateCarryGuard&) = delete;
 	};
 
 	static std::wstring WMsg(const char* fmt, double a = 0.0, double b = 0.0, double c = 0.0)
@@ -176,31 +236,6 @@ namespace TdV2UpgradeWarpNs
 		return out;
 	}
 
-	static pl_tex UploadR32Tex(pl_gpu gpu, const TdV2Plane& p, bool storable = false, bool readable = false)
-	{
-		pl_tex_params tp{};
-		tp.w = p.w; tp.h = p.h;
-		tp.format = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
-		tp.sampleable = true; tp.storable = storable; tp.host_writable = true; tp.host_readable = readable;
-		pl_tex t = pl_tex_create(gpu, &tp);
-		Assert::IsNotNull(t, L"UploadR32Tex create failed");
-		std::vector<float> buf(p.v.size());
-		for (size_t i = 0; i < p.v.size(); ++i) buf[i] = static_cast<float>(p.v[i]);
-		pl_tex_transfer_params x{}; x.tex = t; x.ptr = buf.data();
-		Assert::IsTrue(pl_tex_upload(gpu, &x), L"UploadR32Tex upload failed");
-		return t;
-	}
-
-	static TdV2Plane DownloadR32Tex(pl_gpu gpu, pl_tex t)
-	{
-		TdV2Plane p(t->params.w, t->params.h, 0.0);
-		std::vector<float> buf(p.v.size(), 0.0f);
-		pl_tex_transfer_params x{}; x.tex = t; x.ptr = buf.data();
-		Assert::IsTrue(pl_tex_download(gpu, &x), L"DownloadR32Tex failed");
-		for (size_t i = 0; i < p.v.size(); ++i) p.v[i] = static_cast<double>(buf[i]);
-		return p;
-	}
-
 	struct TexGuard
 	{
 		pl_gpu gpu = nullptr;
@@ -222,6 +257,31 @@ namespace TdV2UpgradeWarpNs
 		}
 	};
 
+	static TexGuard UploadR32Tex(pl_gpu gpu, const TdV2Plane& p, bool storable = false, bool readable = false)
+	{
+		pl_tex_params tp{};
+		tp.w = p.w; tp.h = p.h;
+		tp.format = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
+		tp.sampleable = true; tp.storable = storable; tp.host_writable = true; tp.host_readable = readable;
+		TexGuard g(gpu, pl_tex_create(gpu, &tp));
+		Assert::IsNotNull(g.tex, L"UploadR32Tex create failed");
+		std::vector<float> buf(p.v.size());
+		for (size_t i = 0; i < p.v.size(); ++i) buf[i] = static_cast<float>(p.v[i]);
+		pl_tex_transfer_params x{}; x.tex = g.tex; x.ptr = buf.data();
+		Assert::IsTrue(pl_tex_upload(gpu, &x), L"UploadR32Tex upload failed");
+		return g;
+	}
+
+	static TdV2Plane DownloadR32Tex(pl_gpu gpu, pl_tex t)
+	{
+		TdV2Plane p(t->params.w, t->params.h, 0.0);
+		std::vector<float> buf(p.v.size(), 0.0f);
+		pl_tex_transfer_params x{}; x.tex = t; x.ptr = buf.data();
+		Assert::IsTrue(pl_tex_download(gpu, &x), L"DownloadR32Tex failed");
+		for (size_t i = 0; i < p.v.size(); ++i) p.v[i] = static_cast<double>(buf[i]);
+		return p;
+	}
+
 	static TexGuard UploadUvPairTex(pl_gpu gpu, const TdV2Plane& cb, const TdV2Plane& cr)
 	{
 		Assert::IsTrue(cb.w == cr.w && cb.h == cr.h && cb.w > 0 && cb.h > 0, L"UploadUvPairTex dim mismatch");
@@ -229,17 +289,17 @@ namespace TdV2UpgradeWarpNs
 		tp.w = cb.w; tp.h = cb.h;
 		tp.format = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG32F);
 		tp.sampleable = true; tp.host_writable = true;
-		pl_tex t = pl_tex_create(gpu, &tp);
-		Assert::IsNotNull(t, L"UploadUvPairTex create failed");
+		TexGuard g(gpu, pl_tex_create(gpu, &tp));
+		Assert::IsNotNull(g.tex, L"UploadUvPairTex create failed");
 		std::vector<float> buf(cb.v.size() * 2u, 0.0f);
 		for (size_t i = 0; i < cb.v.size(); ++i)
 		{
 			buf[i * 2u + 0u] = static_cast<float>(cb.v[i]);
 			buf[i * 2u + 1u] = static_cast<float>(cr.v[i]);
 		}
-		pl_tex_transfer_params x{}; x.tex = t; x.ptr = buf.data();
+		pl_tex_transfer_params x{}; x.tex = g.tex; x.ptr = buf.data();
 		Assert::IsTrue(pl_tex_upload(gpu, &x), L"UploadUvPairTex upload failed");
-		return TexGuard(gpu, t);
+		return g;
 	}
 
 	static TexGuard CreateStorableTex(pl_gpu gpu, int w, int h, VpSkeleton::TexFormat fmt)
@@ -248,9 +308,9 @@ namespace TdV2UpgradeWarpNs
 		tp.w = w; tp.h = h;
 		tp.format = VpSkeleton::PlTexBackend::FindFormat(gpu, fmt);
 		tp.sampleable = true; tp.storable = true; tp.host_readable = true;
-		pl_tex t = pl_tex_create(gpu, &tp);
-		Assert::IsNotNull(t, L"CreateStorableTex failed");
-		return TexGuard(gpu, t);
+		TexGuard g(gpu, pl_tex_create(gpu, &tp));
+		Assert::IsNotNull(g.tex, L"CreateStorableTex failed");
+		return g;
 	}
 
 	static void DownloadRgTex(pl_gpu gpu, pl_tex t, TdV2Plane& cb, TdV2Plane& cr)
@@ -295,6 +355,7 @@ public:
 	{
 		using namespace TdV2UpgradeWarpNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = 16;
 		const int cw = w / cellPx, ch = h / cellPx;
 
@@ -338,7 +399,7 @@ public:
 					const GpuProcessResult gpuRes = gpuEng.eng.ProcessFrame(ctx.gpu, ctx.dispatch, in, &arena);
 					if (!gpuRes.succeeded)
 					{
-						Logger::WriteMessage(("GPU Luma Error: " + gpuRes.lastError + "\nPL_LOG:\n" + ctx.logErrors).c_str());
+						Logger::WriteMessage(("GPU Luma Error: " + gpuRes.lastError + "\nPL_LOG:\n" + ctx.capturedLog).c_str());
 					}
 					Assert::IsTrue(gpuRes.succeeded, L"GPU dispatch failed in TD-U2/U3 parity test");
 
@@ -349,6 +410,7 @@ public:
 			}
 		}
 		arena.Release();
+		ctx.AssertCleanLog("GpuMatchesCpuOnTdU2ActiveSetSolverAndTdU3StatisticalJointBounds");
 	}
 
 	// 2. TD-U1 `ComputeQualityEvidenceGpu` + `A2e` `kPass2EbPriorReduce` + one-sided K=1 hold + Legacy1x1 zero-init parity.
@@ -359,6 +421,7 @@ public:
 	{
 		using namespace TdV2UpgradeWarpNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = 16;
 		const int cw = w / cellPx, ch = h / cellPx;
 
@@ -374,7 +437,8 @@ public:
 			tpRgba.w = w; tpRgba.h = h;
 			tpRgba.format = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RGBA32F);
 			tpRgba.sampleable = true; tpRgba.host_writable = true;
-			pl_tex curBandsTex = pl_tex_create(ctx.gpu, &tpRgba);
+			TexGuard curBandsTex(ctx.gpu, pl_tex_create(ctx.gpu, &tpRgba));
+			Assert::IsNotNull(curBandsTex.tex, L"curBandsTex create failed");
 			std::vector<float> bBuf(static_cast<size_t>(w * h) * 4u, 0.0f);
 			for (size_t i = 0; i < static_cast<size_t>(w * h); ++i)
 			{
@@ -383,33 +447,35 @@ public:
 				bBuf[i * 4u + 2u] = static_cast<float>(bCur.H.v[i]);
 				bBuf[i * 4u + 3u] = static_cast<float>(bCur.D3.v[i]);
 			}
-			pl_tex_transfer_params xb{}; xb.tex = curBandsTex; xb.ptr = bBuf.data();
+			pl_tex_transfer_params xb{}; xb.tex = curBandsTex.tex; xb.ptr = bBuf.data();
 			Assert::IsTrue(pl_tex_upload(ctx.gpu, &xb));
 
-			pl_tex curCleanTex = UploadR32Tex(ctx.gpu, stair);
+			TexGuard curCleanTex = UploadR32Tex(ctx.gpu, stair);
 			pl_tex_params tpPrior{};
 			tpPrior.w = cw; tpPrior.h = ch; tpPrior.format = tpRgba.format;
 			tpPrior.sampleable = true; tpPrior.host_writable = true;
-			pl_tex priorTex = pl_tex_create(ctx.gpu, &tpPrior);
+			TexGuard priorTex(ctx.gpu, pl_tex_create(ctx.gpu, &tpPrior));
+			Assert::IsNotNull(priorTex.tex, L"priorTex create failed");
 
 			pl_tex_params tpOut{};
 			tpOut.w = cw; tpOut.h = ch; tpOut.format = tpRgba.format;
 			tpOut.sampleable = true; tpOut.storable = true; tpOut.host_readable = true;
-			pl_tex outQualTex = pl_tex_create(ctx.gpu, &tpOut);
+			TexGuard outQualTex(ctx.gpu, pl_tex_create(ctx.gpu, &tpOut));
+			Assert::IsNotNull(outQualTex.tex, L"outQualTex create failed");
 			std::vector<float> zeroCell(static_cast<size_t>(cw * ch) * 4u, 0.0f);
-			pl_tex_transfer_params xcp{}; xcp.tex = priorTex; xcp.ptr = zeroCell.data();
+			pl_tex_transfer_params xcp{}; xcp.tex = priorTex.tex; xcp.ptr = zeroCell.data();
 			Assert::IsTrue(pl_tex_upload(ctx.gpu, &xcp));
 
 			LumaGpuGuard gEng(ctx.gpu, MakePreset(Preset::Reference, Mode::On));
 			AlignedSharpnessSummary gpuSharp{};
 			double gpuStep = 0.0;
 			Assert::IsTrue(gEng.eng.ComputeQualityEvidenceGpu(
-				ctx.gpu, ctx.dispatch, curBandsTex, nullptr, curCleanTex, priorTex,
-				nullptr, nullptr, outQualTex, w, h, ActiveRect::Full(w, h), 10, &gpuSharp, &gpuStep));
+				ctx.gpu, ctx.dispatch, curBandsTex.tex, nullptr, curCleanTex.tex, priorTex.tex,
+				nullptr, nullptr, outQualTex.tex, w, h, ActiveRect::Full(w, h), 10, &gpuSharp, &gpuStep));
 
 			std::vector<float> qRead(static_cast<size_t>(cw * ch) * 4u, -1.0f);
-			pl_tex_transfer_params xqr{}; xqr.tex = outQualTex; xqr.ptr = qRead.data();
-			(void)pl_tex_download(ctx.gpu, &xqr);
+			pl_tex_transfer_params xqr{}; xqr.tex = outQualTex.tex; xqr.ptr = qRead.data();
+			Assert::IsTrue(pl_tex_download(ctx.gpu, &xqr), L"ComputeQualityEvidenceGpu outQualTex download failed");
 			TdV2NonBlockStepEstimator cpuNb;
 			const CodingGridSummary cpuGrid = cpuNb.MeasureWithOverlay(stair.v.data(), nullptr, nullptr, w, h, 10, nullptr, cellPx, nullptr);
 			if (!(gpuStep >= 8.0 && std::fabs(gpuStep - cpuGrid.stepMean) <= 1.5))
@@ -419,16 +485,11 @@ public:
 					qRead[0], qRead[1], qRead[2], qRead[3],
 					qRead[4], qRead[5], qRead[6], qRead[7],
 					qRead[8], qRead[9], qRead[10], qRead[11],
-					qRead[12], qRead[13], qRead[14], qRead[15], ctx.logErrors.c_str());
+					qRead[12], qRead[13], qRead[14], qRead[15], ctx.capturedLog.c_str());
 				Logger::WriteMessage(qdbg);
 			}
 			Assert::IsTrue(gpuStep >= 8.0 && std::fabs(gpuStep - cpuGrid.stepMean) <= 1.5,
 				WMsg("ComputeQualityEvidenceGpu step=%.3f vs CPU=%.3f", gpuStep, cpuGrid.stepMean).c_str());
-
-			pl_tex_destroy(ctx.gpu, &curBandsTex);
-			pl_tex_destroy(ctx.gpu, &curCleanTex);
-			pl_tex_destroy(ctx.gpu, &priorTex);
-			pl_tex_destroy(ctx.gpu, &outQualTex);
 		}
 
 		// Part B: Two-sided K=2 (`hasStepPrior = false`) -> one-sided K=1 A2e rolling-median hold parity + Legacy1x1 zero-init!
@@ -495,6 +556,7 @@ public:
 			WMsg("Legacy1x1 zero-init parity diff=%.6f", MaxAbsPlaneDiff(cLeg.outputY, gLeg.outputY)).c_str());
 
 		arena.Release();
+		ctx.AssertCleanLog("GpuQualityEvidenceA2eHistoryOneSidedHoldAndLegacy1x1ZeroInitParity");
 	}
 
 	// 3. TD-U4 band-dependent pooling + EB shrinkage + 2-frame same-role stats parity on BOTH luma AND 4:2:0 chroma.
@@ -505,6 +567,7 @@ public:
 	{
 		using namespace TdV2UpgradeWarpNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = 16;
 		const int cw = w / cellPx, ch = h / cellPx;
 		const int cW = w / 2, cH = h / 2;
@@ -592,6 +655,7 @@ public:
 
 		lArena.Release();
 		cArena.Release();
+		ctx.AssertCleanLog("GpuBandPoolingEbShrinkageAndTwoFrameSameRoleStatsParityLumaAndChroma420");
 	}
 
 	// 4. TD-U5 GPU `kPassAnchorHeldOutCheck` + `kPassAnchorDriftAudit` (`td.maps` real `kDrift != 0`) + 32-byte counter summary (`M-9`).
@@ -602,6 +666,7 @@ public:
 	{
 		using namespace TdV2UpgradeWarpNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = 16;
 		const int cw = w / cellPx, ch = h / cellPx;
 
@@ -689,23 +754,23 @@ public:
 				std::normal_distribution<double> ndN(0.0, 6.0);
 				for (double& v : noisyM1.v) v += ndN(rngN);
 			}
-			pl_tex recTex = UploadR32Tex(ctx.gpu, noisyM1);
-			pl_tex refTex = UploadR32Tex(ctx.gpu, m1);
-			pl_tex outTex = UploadR32Tex(ctx.gpu, noisyM1, /*storable=*/true, /*readable=*/true);
+			TexGuard recTex = UploadR32Tex(ctx.gpu, noisyM1);
+			TexGuard refTex = UploadR32Tex(ctx.gpu, m1);
+			TexGuard outTex = UploadR32Tex(ctx.gpu, noisyM1, /*storable=*/true, /*readable=*/true);
 			std::vector<uint8_t> expFocus(static_cast<size_t>(cw * ch), 0u);
 			expFocus[0] = 1u; // Trigger 1 explicit focus-vetoed cell!
 
 			const CellMotionField stillMv = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
 			GpuFrameInput zIn{};
 			zIn.seq = 1; zIn.w = w; zIn.h = h;
-			zIn.receivedYTex = recTex;
-			zIn.prevPeak.cleanTex = refTex; zIn.prevPeak.motion = &stillMv;
-			zIn.nextPeak.cleanTex = refTex; zIn.nextPeak.motion = &stillMv;
+			zIn.receivedYTex = recTex.tex;
+			zIn.prevPeak.cleanTex = refTex.tex; zIn.prevPeak.motion = &stillMv;
+			zIn.nextPeak.cleanTex = refTex.tex; zIn.nextPeak.motion = &stillMv;
 			zIn.explicitFocusChangeCells = &expFocus;
 			zIn.hasStepPrior = true; zIn.estimatedStepDelta = 2.0; // Tight step so statistical bound limits cells!
 
 			GpuFrameOutput zOut{};
-			zOut.outputYTex = outTex;
+			zOut.outputYTex = outTex.tex;
 			zOut.readbackCellDiagnostics = false; // Zero-copy live mode!
 			StandInRegistry zStandIns;
 			rtArena.BeginFrame();
@@ -716,12 +781,10 @@ public:
 				L"32-byte counter summary must count cellsLimited and engage TransformUnknownBound in zero-copy mode");
 
 			rtArena.Release();
-			pl_tex_destroy(ctx.gpu, &recTex);
-			pl_tex_destroy(ctx.gpu, &refTex);
-			pl_tex_destroy(ctx.gpu, &outTex);
 		}
 
 		arena.Release();
+		ctx.AssertCleanLog("GpuAnchoredCarryHeldOutCheckRealKDriftTdMapsAnd32ByteCounterSummary");
 	}
 
 	// 5. Owner D5 `TdV2GpuLateCarryController`: 2/3 -> 1/3 -> 0 non-double-decay, Overlay/DynamicTexture zeroing,
@@ -733,20 +796,22 @@ public:
 	{
 		using namespace TdV2UpgradeWarpNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = 16;
 		const int cw = w / cellPx, ch = h / cellPx;
 
-		TdV2GpuLateCarryController lc;
+		LateCarryGuard lcGuard(ctx.gpu);
+		TdV2GpuLateCarryController& lc = lcGuard.lc;
 		StandInRegistry standIns;
 
 		// Seed on-time frame at seq=10: curClean = 200.0, curDelta = +3.0 (so target clean was 203.0).
 		TdV2Plane clean10(w, h, 200.0);
 		TdV2Plane delta10(w, h, 3.0);
-		pl_tex clean10Tex = UploadR32Tex(ctx.gpu, clean10);
-		pl_tex delta10Tex = UploadR32Tex(ctx.gpu, delta10);
-		pl_tex outDeltaTex = UploadR32Tex(ctx.gpu, TdV2Plane(w, h, 0.0), /*storable=*/true, /*readable=*/true);
+		TexGuard clean10Tex = UploadR32Tex(ctx.gpu, clean10);
+		TexGuard delta10Tex = UploadR32Tex(ctx.gpu, delta10);
+		TexGuard outDeltaTex = UploadR32Tex(ctx.gpu, TdV2Plane(w, h, 0.0), /*storable=*/true, /*readable=*/true);
 
-		Assert::IsTrue(lc.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 10, delta10Tex, clean10Tex, &standIns));
+		Assert::IsTrue(lc.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 10, delta10Tex.tex, clean10Tex.tex, &standIns));
 		Assert::IsTrue(lc.HasStoredDelta() && lc.LateStreak() == 0);
 
 		// Build cell motion with cell (0,0) = Overlay, cell (1,0) = DynamicTexture, and remaining cells = Camera (0,0).
@@ -757,17 +822,17 @@ public:
 		// Late frame 1 (seq=11): curClean = 199.0 -> desiredDir = wClean(200) - curClean(199) = +4.0? Wait:
 		// wClean is snapshot clean10 = 200.0; set curClean11 = 196.0 so desiredDir = 200 - 196 = +4.0 (same sign as +3.0, > +2.0!).
 		// stepTotalVar = 16.0, kappa = 1.0 -> statistical bound = 4.0 >= 2.0, knee = 9*16 = 144 >= 16 (no Huber taper).
-		pl_tex clean11Tex = UploadR32Tex(ctx.gpu, TdV2Plane(w, h, 196.0));
+		TexGuard clean11Tex = UploadR32Tex(ctx.gpu, TdV2Plane(w, h, 196.0));
 		GpuLateCarryInput in11{};
 		in11.seq = 11;
-		in11.curCleanTex = clean11Tex;
+		in11.curCleanTex = clean11Tex.tex;
 		in11.cpuMotion = &mv;
 		in11.stepTotalVar = 16.0;
 		in11.pixelBoundKappa = 1.0;
 
-		const GpuLateCarryDecision d1 = lc.OnLateFrameGpu(ctx.gpu, ctx.dispatch, in11, outDeltaTex, &standIns);
+		const GpuLateCarryDecision d1 = lc.OnLateFrameGpu(ctx.gpu, ctx.dispatch, in11, outDeltaTex.tex, &standIns);
 		Assert::IsTrue(d1.carried && !d1.expired && d1.lateStreak == 1 && std::fabs(d1.decayScale - (2.0 / 3.0)) < 1e-6);
-		const TdV2Plane out1 = DownloadR32Tex(ctx.gpu, outDeltaTex);
+		const TdV2Plane out1 = DownloadR32Tex(ctx.gpu, outDeltaTex.tex);
 		Assert::AreEqual(0.0, out1.at(4, 4), 1e-6, L"Overlay cell (0,0) must be strictly zeroed on late carry");
 		Assert::AreEqual(0.0, out1.at(20, 4), 1e-6, L"DynamicTexture cell (1,0) must be strictly zeroed on late carry");
 		Assert::AreEqual(2.0, out1.at(40, 24), 1e-4, L"Hop 1 Camera cell must apply 2/3 * 3.0 = +2.0");
@@ -782,27 +847,27 @@ public:
 		// Hop 2 MUST output 1/3 * 3.0 = +1.000 (NOT 1/3 * 2.0 = 0.6667)!
 		GpuLateCarryInput in12 = in11;
 		in12.seq = 12;
-		const GpuLateCarryDecision d2 = lc.OnLateFrameGpu(ctx.gpu, ctx.dispatch, in12, outDeltaTex, &standIns);
+		const GpuLateCarryDecision d2 = lc.OnLateFrameGpu(ctx.gpu, ctx.dispatch, in12, outDeltaTex.tex, &standIns);
 		Assert::IsTrue(d2.carried && !d2.expired && d2.lateStreak == 2 && std::fabs(d2.decayScale - (1.0 / 3.0)) < 1e-6);
-		const TdV2Plane out2 = DownloadR32Tex(ctx.gpu, outDeltaTex);
+		const TdV2Plane out2 = DownloadR32Tex(ctx.gpu, outDeltaTex.tex);
 		Assert::AreEqual(1.0, out2.at(40, 24), 1e-4, L"Hop 2 must apply 1/3 of base delta (+1.0), NOT double-decayed 2/9 (+0.667)!");
 
 		// Late frame 3 (seq=13): cap reached -> expired, output delta strictly zeroed!
 		GpuLateCarryInput in13 = in11;
 		in13.seq = 13;
-		const GpuLateCarryDecision d3 = lc.OnLateFrameGpu(ctx.gpu, ctx.dispatch, in13, outDeltaTex, &standIns);
+		const GpuLateCarryDecision d3 = lc.OnLateFrameGpu(ctx.gpu, ctx.dispatch, in13, outDeltaTex.tex, &standIns);
 		Assert::IsTrue(!d3.carried && d3.expired && standIns.IsActive(StandInKind::LateCarryExpired));
-		const TdV2Plane out3 = DownloadR32Tex(ctx.gpu, outDeltaTex);
+		const TdV2Plane out3 = DownloadR32Tex(ctx.gpu, outDeltaTex.tex);
 		Assert::AreEqual(0.0, out3.at(40, 24), 1e-6, L"Expired hop 3 must zero output delta");
 
 		// Opposite-sign rejection: re-seed on-time at seq=20 with +3.0, then present curClean = 205.0 (> 200.0 -> desiredDir = -5.0 < 0)!
-		Assert::IsTrue(lc.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 20, delta10Tex, clean10Tex, &standIns));
-		pl_tex cleanOppTex = UploadR32Tex(ctx.gpu, TdV2Plane(w, h, 205.0));
+		Assert::IsTrue(lc.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 20, delta10Tex.tex, clean10Tex.tex, &standIns));
+		TexGuard cleanOppTex = UploadR32Tex(ctx.gpu, TdV2Plane(w, h, 205.0));
 		GpuLateCarryInput inOpp = in11;
 		inOpp.seq = 21;
-		inOpp.curCleanTex = cleanOppTex;
-		(void)lc.OnLateFrameGpu(ctx.gpu, ctx.dispatch, inOpp, outDeltaTex, &standIns);
-		const TdV2Plane outOpp = DownloadR32Tex(ctx.gpu, outDeltaTex);
+		inOpp.curCleanTex = cleanOppTex.tex;
+		(void)lc.OnLateFrameGpu(ctx.gpu, ctx.dispatch, inOpp, outDeltaTex.tex, &standIns);
+		const TdV2Plane outOpp = DownloadR32Tex(ctx.gpu, outDeltaTex.tex);
 		Assert::AreEqual(0.0, outOpp.at(40, 24), 1e-6, L"Opposite-sign desiredDir must reject carried delta to 0.0");
 
 		// Stale late-arrival guard (`OnLateResultArrived`): resultSeq <= lastPresentedSeq (21) is discarded visibly!
@@ -813,9 +878,7 @@ public:
 
 		lc.Reset(ctx.gpu);
 		Assert::AreEqual(uint64_t(0u), lc.AllocatedPersistentVramBytes(), L"Reset(gpu) must free all persistent late-carry textures");
-
-		for (pl_tex* t : { &clean10Tex, &delta10Tex, &outDeltaTex, &clean11Tex, &cleanOppTex })
-			pl_tex_destroy(ctx.gpu, t);
+		ctx.AssertCleanLog("GpuLateCarryControllerDecayGuardsStaleDiscardAndVramBudget");
 	}
 
 	// 6. GPU Chroma `6.2` hard FB gate + bokeh boundary straddle + `6.6` `TdV2GpuEngine -> TdV2ChromaGpuEngine` luma-weight reuse!
@@ -826,6 +889,7 @@ public:
 	{
 		using namespace TdV2UpgradeWarpNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = 16;
 		const int cw = w / cellPx, ch = h / cellPx;
 		const int cW = w / 2, cH = h / 2;
@@ -887,7 +951,7 @@ public:
 				const ChromaGpuProcessResult gpuR = gC.eng.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, cIn, &cArena);
 				if (!gpuR.succeeded)
 				{
-					Logger::WriteMessage(("GPU Chroma Error: " + gpuR.lastError + "\nPL_LOG:\n" + ctx.logErrors).c_str());
+					Logger::WriteMessage(("GPU Chroma Error: " + gpuR.lastError + "\nPL_LOG:\n" + ctx.capturedLog).c_str());
 				}
 				Assert::IsTrue(gpuR.succeeded && MaxAbsPlaneDiff(cpuR.outputCb, gpuR.outputCb) <= kParityTol);
 				if (hardGate)
@@ -1018,6 +1082,7 @@ public:
 
 		lArena.Release();
 		cArena.Release();
+		ctx.AssertCleanLog("GpuChromaHardFbGateLumaWeightRoleMappingAndBokehBoundaryStraddleParity");
 	}
 
 	// 7. Stage A4-1 GPU WARP Parity: Default-OFF 0-byte ScratchArena & bit-identity (M1), Pass 3A edge-aware silhouette stop,
@@ -1029,6 +1094,7 @@ public:
 	{
 		using namespace TdV2UpgradeWarpNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = 16;
 		const int cw = w / cellPx, ch = h / cellPx;
 		const size_t nCells = static_cast<size_t>(cw * ch);
@@ -1215,48 +1281,50 @@ public:
 			const FrameProcessResult cpuSentRes = TdV2ReferenceEngine(cfg).ProcessFrame(cpuSentIn);
 
 			// Build explicit RGBA32F `regionPriorsTex` on GPU: `.x = 0.40f`, `.y = -1.0f` (`< 0` sentinel!), `.zw = -1.0f`!
-			pl_tex recTex = UploadR32Tex(ctx.gpu, cur);
-			pl_tex pk1Tex = UploadR32Tex(ctx.gpu, pk1);
-			pl_tex pk2Tex = UploadR32Tex(ctx.gpu, pk2);
-			pl_tex outSentTex = UploadR32Tex(ctx.gpu, cur, /*storable=*/true, /*readable=*/true);
-			pl_tex outZeroTex = UploadR32Tex(ctx.gpu, cur, /*storable=*/true, /*readable=*/true);
+			TexGuard recTex = UploadR32Tex(ctx.gpu, cur);
+			TexGuard pk1Tex = UploadR32Tex(ctx.gpu, pk1);
+			TexGuard pk2Tex = UploadR32Tex(ctx.gpu, pk2);
+			TexGuard outSentTex = UploadR32Tex(ctx.gpu, cur, /*storable=*/true, /*readable=*/true);
+			TexGuard outZeroTex = UploadR32Tex(ctx.gpu, cur, /*storable=*/true, /*readable=*/true);
 
 			pl_tex_params tpPrior{};
 			tpPrior.w = cw; tpPrior.h = ch;
 			tpPrior.format = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RGBA32F);
 			tpPrior.sampleable = true; tpPrior.host_writable = true;
-			pl_tex priorsSentTex = pl_tex_create(ctx.gpu, &tpPrior);
-			pl_tex priorsZeroTex = pl_tex_create(ctx.gpu, &tpPrior);
+			TexGuard priorsSentTex(ctx.gpu, pl_tex_create(ctx.gpu, &tpPrior));
+			TexGuard priorsZeroTex(ctx.gpu, pl_tex_create(ctx.gpu, &tpPrior));
+			Assert::IsNotNull(priorsSentTex.tex, L"priorsSentTex create failed");
+			Assert::IsNotNull(priorsZeroTex.tex, L"priorsZeroTex create failed");
 			std::vector<float> bufSent(nCells * 4u, -1.0f), bufZero(nCells * 4u, -1.0f);
 			for (size_t ci = 0; ci < nCells; ++ci)
 			{
 				bufSent[ci * 4u + 0u] = 0.40f; bufSent[ci * 4u + 1u] = -1.0f;
 				bufZero[ci * 4u + 0u] = 0.40f; bufZero[ci * 4u + 1u] = 0.0f;
 			}
-			pl_tex_transfer_params xs{}; xs.tex = priorsSentTex; xs.ptr = bufSent.data();
-			pl_tex_transfer_params xz{}; xz.tex = priorsZeroTex; xz.ptr = bufZero.data();
+			pl_tex_transfer_params xs{}; xs.tex = priorsSentTex.tex; xs.ptr = bufSent.data();
+			pl_tex_transfer_params xz{}; xz.tex = priorsZeroTex.tex; xz.ptr = bufZero.data();
 			Assert::IsTrue(pl_tex_upload(ctx.gpu, &xs) && pl_tex_upload(ctx.gpu, &xz));
 
 			GpuFrameInput gInSent{};
 			gInSent.seq = 1; gInSent.w = w; gInSent.h = h;
-			gInSent.receivedYTex = recTex; gInSent.cleanYTex = recTex; gInSent.hasCleanSplit = true;
+			gInSent.receivedYTex = recTex.tex; gInSent.cleanYTex = recTex.tex; gInSent.hasCleanSplit = true;
 			gInSent.hasStepPrior = true; gInSent.estimatedStepDelta = 16.0;
-			gInSent.regionPriorsTex = priorsSentTex;
-			gInSent.prevPeak.cleanTex = pk1Tex; gInSent.prevPeak.motion = &mv;
-			gInSent.nextPeak.cleanTex = pk2Tex; gInSent.nextPeak.motion = &mv;
+			gInSent.regionPriorsTex = priorsSentTex.tex;
+			gInSent.prevPeak.cleanTex = pk1Tex.tex; gInSent.prevPeak.motion = &mv;
+			gInSent.nextPeak.cleanTex = pk2Tex.tex; gInSent.nextPeak.motion = &mv;
 
-			GpuFrameOutput gOutSent{}; gOutSent.outputYTex = outSentTex;
+			GpuFrameOutput gOutSent{}; gOutSent.outputYTex = outSentTex.tex;
 			LumaGpuGuard gEngSent(ctx.gpu, cfg), gEngZero(ctx.gpu, cfg);
 			refArena.BeginFrame();
 			Assert::IsTrue(gEngSent.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gInSent, gOutSent, &refArena));
-			const TdV2Plane gpuSentPlane = DownloadR32Tex(ctx.gpu, outSentTex);
+			const TdV2Plane gpuSentPlane = DownloadR32Tex(ctx.gpu, outSentTex.tex);
 
 			GpuFrameInput gInZero = gInSent;
-			gInZero.regionPriorsTex = priorsZeroTex;
-			GpuFrameOutput gOutZero{}; gOutZero.outputYTex = outZeroTex;
+			gInZero.regionPriorsTex = priorsZeroTex.tex;
+			GpuFrameOutput gOutZero{}; gOutZero.outputYTex = outZeroTex.tex;
 			refArena.BeginFrame();
 			Assert::IsTrue(gEngZero.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gInZero, gOutZero, &refArena));
-			const TdV2Plane gpuZeroPlane = DownloadR32Tex(ctx.gpu, outZeroTex);
+			const TdV2Plane gpuZeroPlane = DownloadR32Tex(ctx.gpu, outZeroTex.tex);
 
 			Assert::IsTrue(MaxAbsPlaneDiff(cpuSentRes.outputY, gpuSentPlane) <= kParityTol,
 				WMsg("H3 GPU Reference regionPriorsTex.y = -1.0 sentinel parity diff=%.6f",
@@ -1272,16 +1340,13 @@ public:
 			LumaGpuGuard gRtSent(ctx.gpu, cfgRtSent), gRtZero(ctx.gpu, cfgRtSent);
 			rtArena.BeginFrame();
 			Assert::IsTrue(gRtSent.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gInSent, gOutSent, &rtArena));
-			const TdV2Plane rtSentPlane = DownloadR32Tex(ctx.gpu, outSentTex);
+			const TdV2Plane rtSentPlane = DownloadR32Tex(ctx.gpu, outSentTex.tex);
 			rtArena.BeginFrame();
 			Assert::IsTrue(gRtZero.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gInZero, gOutZero, &rtArena));
-			const TdV2Plane rtZeroPlane = DownloadR32Tex(ctx.gpu, outZeroTex);
+			const TdV2Plane rtZeroPlane = DownloadR32Tex(ctx.gpu, outZeroTex.tex);
 			Assert::IsTrue(MaxAbsPlaneDiff(rtSentPlane, rtZeroPlane) > 0.05,
 				WMsg("H3 GPU RealTime regionPriorsTex.y = -1.0 must also derive pxEdge: diffVsZero=%.4f",
 					MaxAbsPlaneDiff(rtSentPlane, rtZeroPlane)).c_str());
-
-			for (pl_tex* t : { &recTex, &pk1Tex, &pk2Tex, &outSentTex, &outZeroTex, &priorsSentTex, &priorsZeroTex })
-				pl_tex_destroy(ctx.gpu, t);
 		}
 
 		// (D) H3 Non-Finite Fail-Closed GPU Parity + M3 Persistent VRAM Accounting with CPU Region Staging Inputs!
@@ -1359,6 +1424,7 @@ public:
 
 		refArena.Release();
 		rtArena.Release();
+		ctx.AssertCleanLog("GpuA4_1RegionTailoringEdgeAwareBlendSentinelNonFiniteAndVramParity");
 	}
 
 	// 8. Stage A4-1 GPU WARP Parity: Matched-focus bokeh (`td_bokeh_match_delta`), H1 multi-ref rack-focus peer veto
@@ -1370,6 +1436,7 @@ public:
 	{
 		using namespace TdV2UpgradeWarpNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		constexpr int w = 64, h = 48, cellPx = 16;
 		const int cw = w / cellPx, ch = h / cellPx;
 		const size_t nCells = static_cast<size_t>(cw * ch);
@@ -1638,6 +1705,7 @@ public:
 
 		refArena.Release();
 		rtArena.Release();
+		ctx.AssertCleanLog("GpuA4_1BokehMatchDeltaH1MultiRefVetoL1ExternalP11AndRegionDebandM2Parity");
 	}
 
 	// 8. GPU Chroma PROD-9.1 Non-Finite Blast-Radius Isolation (curCleanCb, prevPeak.cleanCb, retainedGrainVarCb;
@@ -1651,6 +1719,7 @@ public:
 		constexpr double kPi = 3.14159265358979323846;
 		const double qNaN = std::numeric_limits<double>::quiet_NaN();
 		WarpContext ctx;
+		ctx.AssertReady();
 		VpSkeleton::PlTexBackend backend(ctx.gpu);
 
 		// ---- Part (A): GPU Chroma PROD-9.1 Single-NaN Blast-Radius Isolation (reuseLumaW = false & true + C4-LM-Only) ----
@@ -1929,9 +1998,9 @@ public:
 					}
 				}
 
-				TexGuard tCurY(ctx.gpu, UploadR32Tex(ctx.gpu, curY));
-				TexGuard tRefAY(ctx.gpu, UploadR32Tex(ctx.gpu, refAY));
-				TexGuard tRefBY(ctx.gpu, UploadR32Tex(ctx.gpu, refBY));
+				TexGuard tCurY = UploadR32Tex(ctx.gpu, curY);
+				TexGuard tRefAY = UploadR32Tex(ctx.gpu, refAY);
+				TexGuard tRefBY = UploadR32Tex(ctx.gpu, refBY);
 				TexGuard tOutY = CreateStorableTex(ctx.gpu, lumaW, lumaH, VpSkeleton::TexFormat::R32F);
 
 				TexGuard tRecUv = UploadUvPairTex(ctx.gpu, recCb4k, recCr4k);
@@ -1966,7 +2035,7 @@ public:
 							ctx.gpu, lumaW, lumaH, ChromaSubsampling::Yuv420, DeliveredChromaFormat::Yuv420, cfg4k),
 						VpSkeleton::Tier::T2)));
 
-					ctx.logErrors.clear();
+					ctx.capturedLog.clear();
 					LumaGpuGuard gL4k(ctx.gpu, cfg4k);
 					GpuFrameInput gi{};
 					gi.seq = 1u; gi.w = lumaW; gi.h = lumaH;
@@ -2029,8 +2098,7 @@ public:
 							L"MakeRealTime4k60Preset lean chroma ProcessChromaGpu failed");
 						Assert::IsTrue(outMeta.succeeded && outMeta.usedLeanLumaReuse && outMeta.reusedLumaMotionGate,
 							L"MakeRealTime4k60Preset must genuinely engage SC-12 leanLumaReuseGpu + reusedLumaMotionGate");
-						Assert::IsTrue(ctx.logErrors.empty(),
-							L"MakeRealTime4k60Preset lean chroma must produce zero libplacebo shader/validation errors");
+						ctx.AssertCleanLog("MakeRealTime4k60Preset lean chroma");
 
 						const uint64_t estLeanVram = TdV2ChromaGpuEngine::EstimatedPersistentVramBytes(
 							lumaW, lumaH, ChromaSubsampling::Yuv420, DeliveredChromaFormat::Yuv420, cfg4k, false, readbackDiag);
@@ -2347,6 +2415,7 @@ public:
 
 			cBokArena.Release();
 		}
+		ctx.AssertCleanLog("GpuChromaProd91NonFiniteIsolationAndLowMidBokehParity");
 	}
 };
 

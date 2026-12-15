@@ -1184,11 +1184,14 @@ namespace Tests
 					Assert::IsTrue(resVal.anchorCanvasUsed, L"Engine must set res.anchorCanvasUsed == true");
 					Assert::AreEqual(static_cast<size_t>(1), resVal.activeRefCount);
 
-					// Negative control: disabling enableAnchorCanvasRef yields zero recovery!
+					// Negative control on an isolated engine seeded identically (avoids replaying seq=2 on `eng` and triggering seqDiscontinuous anchor reset):
+					TdV2ChromaEngine engNoCanvas(cfg);
+					StandInRegistry regSeedNoCanvas;
+					engNoCanvas.ProcessFrame(fSeed, &regSeedNoCanvas);
 					ChromaProcessInput fNoCanvas = fVal;
 					fNoCanvas.enableAnchorCanvasRef = false;
 					StandInRegistry regNoCanvas;
-					const auto resNoCanvas = eng.ProcessFrame(fNoCanvas, &regNoCanvas);
+					const auto resNoCanvas = engNoCanvas.ProcessFrame(fNoCanvas, &regNoCanvas);
 					Assert::IsFalse(resNoCanvas.anchorCanvasUsed);
 
 					const double baseErrCb = MaskedRmse(cleanCb, resNoCanvas.outputCb, cInterior);
@@ -1364,11 +1367,15 @@ namespace Tests
 				Assert::AreEqual(static_cast<size_t>(0), resLumaOnly.cflFallbackCells,
 					L"Luma-only change must NOT falsely trigger CfL disagreement when P_Y and chroma agree");
 
-				// Compare against identical input with UNCHANGED curY -> MUST be bit-identical (zero curY dependence)!
+				// Compare against identical input with UNCHANGED curY on an identically seeded engine
+				// (avoids replaying seq=2 on `eng` and triggering 05B's seqDiscontinuous anchor reset) -> MUST be bit-identical!
+				TdV2ChromaEngine engBase(cfg);
+				StandInRegistry regSeedBase;
+				engBase.ProcessFrame(fAnchor, &regSeedBase);
 				ChromaProcessInput fBaseline = fLumaOnly;
 				fBaseline.receivedY = anchorY;
 				StandInRegistry regBase;
-				const auto resBaseline = eng.ProcessFrame(fBaseline, &regBase);
+				const auto resBaseline = engBase.ProcessFrame(fBaseline, &regBase);
 				AssertPlanesBitExact(resBaseline.outputCb, resLumaOnly.outputCb,
 					L"H5 invariant: changing curY MUST have bit-exact ZERO effect on output Cb");
 				AssertPlanesBitExact(resBaseline.outputCr, resLumaOnly.outputCr,
@@ -6244,6 +6251,217 @@ namespace Tests
 					for (int cx = 0; cx < 4; ++cx)
 						botEnergy += fc[static_cast<size_t>(cy * 4 + cx)].curEnergy;
 				Assert::IsTrue(botEnergy > 1.0, L"4:2:2 bottom-half cells must be scanned with cellPxY=16");
+			}
+
+			BEGIN_TEST_METHOD_ATTRIBUTE(StandaloneChromaRackFocusZeroDeltaMatchedDefocusAndSharpEdgeNonVeto)
+				TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+			END_TEST_METHOD_ATTRIBUTE()
+			TEST_METHOD(StandaloneChromaRackFocusZeroDeltaMatchedDefocusAndSharpEdgeNonVeto)
+			{
+				const int w = 128, h = 128;
+				const int cW = w / 2, cH = h / 2;
+				const CellMotionField stillMv = CellMotionField::Uniform(w / 16, h / 16, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+
+				TdV2Plane sharpCb(cW, cH, 512.0), sharpCr(cW, cH, 512.0);
+				TdV2Plane blurCb(cW, cH, 512.0), blurCr(cW, cH, 512.0);
+				for (int y = 0; y < cH; ++y)
+				{
+					for (int x = 0; x < cW; ++x)
+					{
+						sharpCb.at(x, y) = ((x % 12) < 6) ? 340.0 : 680.0;
+						sharpCr.at(x, y) = ((y % 12) < 6) ? 360.0 : 660.0;
+					}
+				}
+				for (int y = 0; y < cH; ++y)
+				{
+					for (int x = 0; x < cW; ++x)
+					{
+						double sCb = 0.0, sCr = 0.0;
+						int cnt = 0;
+						for (int dy = -4; dy <= 4; ++dy)
+						{
+							for (int dx = -4; dx <= 4; ++dx)
+							{
+								const int sx = (std::max)(0, (std::min)(cW - 1, x + dx));
+								const int sy = (std::max)(0, (std::min)(cH - 1, y + dy));
+								sCb += sharpCb.at(sx, sy);
+								sCr += sharpCr.at(sx, sy);
+								++cnt;
+							}
+						}
+						blurCb.at(x, y) = sCb / cnt;
+						blurCr.at(x, y) = sCr / cnt;
+					}
+				}
+
+				auto maxAbsDiff = [](const TdV2Plane& a, const TdV2Plane& b) -> double {
+					double m = 0.0;
+					for (size_t i = 0; i < a.v.size(); ++i)
+						m = (std::max)(m, std::fabs(a.v[i] - b.v[i]));
+					return m;
+				};
+
+				Config cCfg = MakePreset(Preset::Reference, Mode::On);
+				cCfg.pixelBoundKappa = 2.0;
+				cCfg.enableFocusMapBokehGate = true;
+
+				// 1. Standalone rack-focus (sharp ref -> optically blurred cur): vetoed cells must have exact 0.0 delta.
+				ChromaProcessInput rfIn{};
+				rfIn.seq = 1;
+				rfIn.lumaW = w;
+				rfIn.lumaH = h;
+				rfIn.deliveredFormat = DeliveredChromaFormat::Yuv420;
+				rfIn.codedSubsampling = ChromaSubsampling::Yuv420;
+				rfIn.gridStatus = ChromaGridStatus::Identified;
+				rfIn.receivedCb = blurCb;
+				rfIn.receivedCr = blurCr;
+				rfIn.explicitFocusChangeCells = nullptr;
+				rfIn.hasStepPrior = true;
+				rfIn.estimatedStepDelta = 6.0;
+				rfIn.prevPeak.cleanCb = &sharpCb;
+				rfIn.prevPeak.cleanCr = &sharpCr;
+				rfIn.prevPeak.lumaMotion = &stillMv;
+				rfIn.nextPeak.cleanCb = &sharpCb;
+				rfIn.nextPeak.cleanCr = &sharpCr;
+				rfIn.nextPeak.lumaMotion = &stillMv;
+				const ChromaProcessResult rfRes = TdV2ChromaEngine(cCfg).ProcessFrame(rfIn);
+				Assert::IsTrue(rfRes.focusVetoCells > 0u,
+					L"Standalone chroma rack-focus must veto defocused cells against sharp references");
+				const int cellPx = cCfg.cellPx > 0 ? cCfg.cellPx : kCanonicalBlockPx;
+				const int cCellPx = (std::max)(1, cellPx / 2);
+				const ThreeBandPlanes curBlurBandsCb = DecomposeActiveBands(blurCb, ActiveRect::Full(cW, cH), nullptr, 0.0);
+				const ThreeBandPlanes curBlurBandsCr = DecomposeActiveBands(blurCr, ActiveRect::Full(cW, cH), nullptr, 0.0);
+				const std::vector<ThreeBandPlanes> refSharpBandsCb = { DecomposeActiveBands(sharpCb, ActiveRect::Full(cW, cH), nullptr, 0.0) };
+				const std::vector<ThreeBandPlanes> refSharpBandsCr = { DecomposeActiveBands(sharpCr, ActiveRect::Full(cW, cH), nullptr, 0.0) };
+				const auto fcCb = EvaluateFocusGuardStandIn(
+					curBlurBandsCb, refSharpBandsCb, ActiveRect::Full(cW, cH), rfRes.cellsW, rfRes.cellsH, cCellPx,
+					cCfg.sourceBits, 0.0, nullptr, nullptr, nullptr, nullptr, cCellPx, true);
+				const auto fcCr = EvaluateFocusGuardStandIn(
+					curBlurBandsCr, refSharpBandsCr, ActiveRect::Full(cW, cH), rfRes.cellsW, rfRes.cellsH, cCellPx,
+					cCfg.sourceBits, 0.0, nullptr, nullptr, nullptr, nullptr, cCellPx, true);
+				int checkedVetoedCells = 0;
+				double maxVetoedDeltaCb = 0.0;
+				double maxVetoedDeltaCr = 0.0;
+				for (int cy = 0; cy < rfRes.cellsH; ++cy)
+				{
+					for (int cx = 0; cx < rfRes.cellsW; ++cx)
+					{
+						const size_t ci = static_cast<size_t>(cy * rfRes.cellsW + cx);
+						if (!fcCb[ci].focusChange && !fcCr[ci].focusChange)
+							continue;
+						++checkedVetoedCells;
+						const int x0 = cx * cCellPx, x1 = (std::min)(cW, x0 + cCellPx);
+						const int y0 = cy * cCellPx, y1 = (std::min)(cH, y0 + cCellPx);
+						for (int y = y0; y < y1; ++y)
+						{
+							for (int x = x0; x < x1; ++x)
+							{
+								maxVetoedDeltaCb = (std::max)(maxVetoedDeltaCb, std::fabs(rfRes.outputCb.at(x, y) - blurCb.at(x, y)));
+								maxVetoedDeltaCr = (std::max)(maxVetoedDeltaCr, std::fabs(rfRes.outputCr.at(x, y) - blurCr.at(x, y)));
+							}
+						}
+					}
+				}
+				Assert::IsTrue(checkedVetoedCells > 0, L"At least one rack-focus cell must be flagged for exact zero-delta audit");
+				Assert::AreEqual(0.0, maxVetoedDeltaCb, 0.0, L"Standalone chroma rack-focus must produce exact 0.0 Cb delta on vetoed cells");
+				Assert::AreEqual(0.0, maxVetoedDeltaCr, 0.0, L"Standalone chroma rack-focus must produce exact 0.0 Cr delta on vetoed cells");
+
+				// 2. Rule-3 negative control: matched-defocus (both cur and ref blurred) must produce focusVetoCells == 0.
+				TdV2Plane blurDegradedCb = blurCb, blurDegradedCr = blurCr;
+				for (size_t i = 0; i < blurDegradedCb.v.size(); ++i)
+				{
+					blurDegradedCb.v[i] = std::round(blurDegradedCb.v[i] / 12.0) * 12.0;
+					blurDegradedCr.v[i] = std::round(blurDegradedCr.v[i] / 12.0) * 12.0;
+				}
+				ChromaProcessInput matchedIn = rfIn;
+				matchedIn.receivedCb = blurDegradedCb;
+				matchedIn.receivedCr = blurDegradedCr;
+				matchedIn.prevPeak.cleanCb = &blurCb;
+				matchedIn.prevPeak.cleanCr = &blurCr;
+				matchedIn.nextPeak.cleanCb = &blurCb;
+				matchedIn.nextPeak.cleanCr = &blurCr;
+				const ChromaProcessResult matchedRes = TdV2ChromaEngine(cCfg).ProcessFrame(matchedIn);
+				Assert::AreEqual(size_t(0u), matchedRes.focusVetoCells,
+					L"Matched-defocus negative control must not falsely veto chroma cells");
+
+				// 3. PROD-13 sharp-edge non-veto: 48-code razor-sharp 4:2:0 edge (420 -> 468) inside linear POCS range
+				//    with standalone optical bokeh gate enabled must NOT falsely zero H-band repair and must match gate-off.
+				TdV2Plane sharpEdgeCb(cW, cH, 420.0), sharpEdgeCr(cW, cH, 430.0);
+				for (int y = 0; y < cH; ++y)
+				{
+					for (int x = 0; x < cW; ++x)
+					{
+						sharpEdgeCb.at(x, y) = (x >= cW / 2) ? 468.0 : 420.0;
+						sharpEdgeCr.at(x, y) = (y >= cH / 2) ? 478.0 : 430.0;
+					}
+				}
+				TdV2Plane prevEdgeCb = sharpEdgeCb, prevEdgeCr = sharpEdgeCr;
+				TdV2Plane nextEdgeCb = sharpEdgeCb, nextEdgeCr = sharpEdgeCr;
+				std::mt19937 rngEdge(20261215u);
+				std::uniform_real_distribution<double> edgeDither(-0.2, 0.2);
+				for (size_t i = 0; i < prevEdgeCb.v.size(); ++i)
+				{
+					prevEdgeCb.v[i] += edgeDither(rngEdge);
+					prevEdgeCr.v[i] += edgeDither(rngEdge);
+					nextEdgeCb.v[i] += edgeDither(rngEdge);
+					nextEdgeCr.v[i] += edgeDither(rngEdge);
+				}
+				const ThreeBandPlanes sharpRefB = DecomposeActiveBands(sharpEdgeCb, ActiveRect::Full(cW, cH), nullptr, 0.0);
+				TdV2Plane attenEdgeCb(cW, cH, 420.0), attenEdgeCr(cW, cH, 430.0);
+				const ThreeBandPlanes sharpRefCrB = DecomposeActiveBands(sharpEdgeCr, ActiveRect::Full(cW, cH), nullptr, 0.0);
+				for (size_t i = 0; i < attenEdgeCb.v.size(); ++i)
+				{
+					// Attenuate H-band by 50% (simulating codec ringing/softening on a crisp edge without defocus).
+					attenEdgeCb.v[i] = sharpRefB.L.v[i] + sharpRefB.M.v[i] + 0.5 * sharpRefB.H.v[i];
+					attenEdgeCr.v[i] = sharpRefCrB.L.v[i] + sharpRefCrB.M.v[i] + 0.5 * sharpRefCrB.H.v[i];
+				}
+				ChromaProcessInput sharpIn{};
+				sharpIn.seq = 1;
+				sharpIn.lumaW = w;
+				sharpIn.lumaH = h;
+				sharpIn.deliveredFormat = DeliveredChromaFormat::Yuv420;
+				sharpIn.codedSubsampling = ChromaSubsampling::Yuv420;
+				sharpIn.gridStatus = ChromaGridStatus::Identified;
+				sharpIn.receivedCb = attenEdgeCb;
+				sharpIn.receivedCr = attenEdgeCr;
+				sharpIn.hasCleanSplit = true;
+				sharpIn.cleanCb = attenEdgeCb;
+				sharpIn.cleanCr = attenEdgeCr;
+				sharpIn.explicitFocusChangeCells = nullptr;
+				sharpIn.hasStepPrior = true;
+				sharpIn.estimatedStepDelta = 24.0;
+				sharpIn.prevPeak.cleanCb = &prevEdgeCb;
+				sharpIn.prevPeak.cleanCr = &prevEdgeCr;
+				sharpIn.prevPeak.lumaMotion = &stillMv;
+				sharpIn.nextPeak.cleanCb = &nextEdgeCb;
+				sharpIn.nextPeak.cleanCr = &nextEdgeCr;
+				sharpIn.nextPeak.lumaMotion = &stillMv;
+				const ChromaProcessResult sharpRes = TdV2ChromaEngine(cCfg).ProcessFrame(sharpIn);
+				Assert::AreEqual(size_t(0u), sharpRes.focusVetoCells,
+					L"PROD-13: crisp step-edge must not trigger standalone rack-focus veto");
+				Config cCfgNoFocusGate = cCfg;
+				cCfgNoFocusGate.enableFocusMapBokehGate = false;
+				const ChromaProcessResult sharpNoGateRes = TdV2ChromaEngine(cCfgNoFocusGate).ProcessFrame(sharpIn);
+				Assert::AreEqual(0.0, maxAbsDiff(sharpRes.outputCb, sharpNoGateRes.outputCb), 1e-12,
+					L"PROD-13: sharp step-edge Cb output must match enableFocusMapBokehGate=false");
+				Assert::AreEqual(0.0, maxAbsDiff(sharpRes.outputCr, sharpNoGateRes.outputCr), 1e-12,
+					L"PROD-13: sharp step-edge Cr output must match enableFocusMapBokehGate=false");
+				const ThreeBandPlanes outEdgeB = DecomposeActiveBands(sharpRes.outputCb, ActiveRect::Full(cW, cH), nullptr, 0.0);
+				double inHighErr = 0.0, outHighErr = 0.0;
+				for (int y = 8; y < cH - 8; ++y)
+				{
+					for (int x = cW / 2 - 4; x < cW / 2 + 4; ++x)
+					{
+						const double dIn = 0.5 * sharpRefB.H.at(x, y);
+						const double dOut = outEdgeB.H.at(x, y) - sharpRefB.H.at(x, y);
+						inHighErr += dIn * dIn;
+						outHighErr += dOut * dOut;
+					}
+				}
+				Assert::IsTrue(inHighErr > 100.0 && outHighErr < 0.35 * inHighErr,
+					L"PROD-13: standalone optical bokeh gate must not falsely zero H-band repair on a sharp chroma edge");
+				Assert::IsTrue(maxAbsDiff(sharpRes.outputCb, attenEdgeCb) > 2.0,
+					L"PROD-13: sharp chroma edge must receive active H-band repair");
 			}
 		};
 	}

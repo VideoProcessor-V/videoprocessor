@@ -21,6 +21,7 @@
 
 #include <libplacebo/d3d11.h>
 #include <VP-V/tests/support/SharedTestPlCache.h>
+#include "TdV2ChromaFp32ParityBound.h"
 #include <libplacebo/dispatch.h>
 #include <libplacebo/log.h>
 
@@ -53,29 +54,58 @@ namespace TdV2Sota6PsdShapeNs
 
 	constexpr double kGpuCpuTol = 1e-3;
 
+	static bool IsLibplaceboSlowTimingNote(std::string line)
+	{
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+			line.pop_back();
+		static const std::string kSlow = "(slow!)";
+		return line.compare(0, 6, "Spent ") == 0
+			&& line.find(" ms ") != std::string::npos
+			&& line.size() >= kSlow.size()
+			&& line.compare(line.size() - kSlow.size(), kSlow.size(), kSlow) == 0;
+	}
+
 	struct WarpContext
 	{
+		std::string capturedLog;
 		pl_log log = nullptr;
 		pl_d3d11 d3d11 = nullptr;
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
 
+		static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+		{
+			if (priv != nullptr && msg != nullptr && level <= PL_LOG_WARN)
+			{
+				auto* self = static_cast<WarpContext*>(priv);
+				if (self->capturedLog.size() < 65536u)
+				{
+					self->capturedLog += msg;
+					self->capturedLog += "\n";
+				}
+			}
+		}
+
 		WarpContext()
 		{
 			pl_log_params lp = pl_log_default_params;
-			lp.log_level = PL_LOG_ERR;
+			lp.log_level = PL_LOG_WARN;
+			lp.log_cb = &WarpContext::OnPlLog;
+			lp.log_priv = this;
 			log = pl_log_create(PL_API_VER, &lp);
-			Assert::IsNotNull(log);
+			if (log == nullptr)
+				return;
 
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
 			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
-			Assert::IsNotNull(d3d11);
+			if (d3d11 == nullptr)
+				return;
 
 			gpu = d3d11->gpu;
-			Assert::IsNotNull(gpu);
+			if (gpu == nullptr)
+				return;
 
 			dispatch = pl_dispatch_create(log, gpu);
-			Assert::IsNotNull(dispatch);
 		}
 
 		~WarpContext()
@@ -86,6 +116,39 @@ namespace TdV2Sota6PsdShapeNs
 				::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (log != nullptr)
 				pl_log_destroy(&log);
+		}
+
+		void AssertReady() const
+		{
+			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+			Assert::IsNotNull(d3d11, L"pl_d3d11_create failed on WARP");
+			Assert::IsNotNull(gpu, L"pl_d3d11->gpu is null");
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP");
+		}
+
+		void AssertCleanLog(const char* context = nullptr) const
+		{
+			std::string remaining;
+			size_t pos = 0;
+			while (pos < capturedLog.size())
+			{
+				size_t nl = capturedLog.find('\n', pos);
+				if (nl == std::string::npos)
+					nl = capturedLog.size();
+				std::string line = capturedLog.substr(pos, nl - pos);
+				pos = (nl < capturedLog.size()) ? (nl + 1) : nl;
+				if (!line.empty() && !IsLibplaceboSlowTimingNote(line))
+				{
+					remaining += line;
+					remaining += "\n";
+				}
+			}
+			if (!remaining.empty())
+			{
+				const std::string msg = (context != nullptr ? (std::string(context) + ": ") : std::string())
+					+ "libplacebo logged warning/error:\n" + remaining;
+				Assert::Fail(std::wstring(msg.begin(), msg.end()).c_str());
+			}
 		}
 
 		WarpContext(const WarpContext&) = delete;
@@ -216,6 +279,7 @@ namespace TdV2Sota6PsdShapeNs
 		TEST_METHOD(CpuAndGpuPsdShapePreventsBiasedEstimateCA1GrainTransferOnClumpyAr2ColoredGrain)
 		{
 			WarpContext ctx;
+			ctx.AssertReady();
 
 			const int w = 64;
 			const int h = 64;
@@ -388,8 +452,14 @@ namespace TdV2Sota6PsdShapeNs
 				const ChromaGpuProcessResult crGpuPsd   = chGpuPsd.engine.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, cPsdIn, nullptr, nullptr);
 				Assert::IsTrue(crGpuWhite.succeeded && crGpuPsd.succeeded, L"WARP chroma ProcessChromaPlanes failed in SOTA-6");
 
-				Assert::IsTrue(MaxAbsDiffRect(crCpuWhite.outputCb, crGpuWhite.outputCb, full) <= 1e-2, L"Chroma white PsdShape CPU/GPU mismatch");
-				Assert::IsTrue(MaxAbsDiffRect(crCpuPsd.outputCb, crGpuPsd.outputCb, full) <= 1e-2, L"Chroma wired PsdShape CPU/GPU mismatch");
+				const double chBound = Tests::TdV2ChromaParity::DerivedChromaFp32ParityBound(
+					2,
+					Tests::TdV2ChromaParity::ChromaStatsOf({ &received, &curClean, &prevClean, &nextClean }),
+					Tests::TdV2ChromaParity::ChromaPooledCellSamples(cfg, 1, 1));
+				Assert::IsTrue(MaxAbsDiffRect(crCpuWhite.outputCb, crGpuWhite.outputCb, full) <= chBound, L"Chroma white PsdShape Cb CPU/GPU mismatch");
+				Assert::IsTrue(MaxAbsDiffRect(crCpuWhite.outputCr, crGpuWhite.outputCr, full) <= chBound, L"Chroma white PsdShape Cr CPU/GPU mismatch");
+				Assert::IsTrue(MaxAbsDiffRect(crCpuPsd.outputCb, crGpuPsd.outputCb, full) <= chBound, L"Chroma wired PsdShape Cb CPU/GPU mismatch");
+				Assert::IsTrue(MaxAbsDiffRect(crCpuPsd.outputCr, crGpuPsd.outputCr, full) <= chBound, L"Chroma wired PsdShape Cr CPU/GPU mismatch");
 
 				const double chWhiteStripCb = RmsDiffRect(crGpuWhite.outputCb, received, interior);
 				const double chPsdStripCb   = RmsDiffRect(crGpuPsd.outputCb,   received, interior);
@@ -413,6 +483,7 @@ namespace TdV2Sota6PsdShapeNs
 				Assert::IsTrue(siChCpuBad.IsActive(StandInKind::NonFiniteClosure) && siChGpuBad.IsActive(StandInKind::NonFiniteClosure),
 					L"NaN PsdShape must engage StandInKind::NonFiniteClosure on both CPU & GPU chroma");
 			}
+			ctx.AssertCleanLog("CpuAndGpuPsdShapePreventsBiasedEstimateCA1GrainTransferOnClumpyAr2ColoredGrain");
 		}
 	};
 } // namespace TdV2Sota6PsdShapeNs

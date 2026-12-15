@@ -25,6 +25,7 @@
 
 #include <libplacebo/d3d11.h>
 #include <VP-V/tests/support/SharedTestPlCache.h>
+#include "TdV2ChromaFp32ParityBound.h"
 #include <libplacebo/dispatch.h>
 #include <libplacebo/log.h>
 
@@ -58,29 +59,58 @@ namespace TdV2Sota7FadeKeepNs
 
 	constexpr double kPi = 3.14159265358979323846;
 
+	static bool IsLibplaceboSlowTimingNote(std::string line)
+	{
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+			line.pop_back();
+		static const std::string kSlow = "(slow!)";
+		return line.compare(0, 6, "Spent ") == 0
+			&& line.find(" ms ") != std::string::npos
+			&& line.size() >= kSlow.size()
+			&& line.compare(line.size() - kSlow.size(), kSlow.size(), kSlow) == 0;
+	}
+
 	struct WarpContext
 	{
+		std::string capturedLog;
 		pl_log log = nullptr;
 		pl_d3d11 d3d11 = nullptr;
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
 
+		static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+		{
+			if (priv != nullptr && msg != nullptr && level <= PL_LOG_WARN)
+			{
+				auto* self = static_cast<WarpContext*>(priv);
+				if (self->capturedLog.size() < 65536u)
+				{
+					self->capturedLog += msg;
+					self->capturedLog += "\n";
+				}
+			}
+		}
+
 		WarpContext()
 		{
 			pl_log_params lp = pl_log_default_params;
-			lp.log_level = PL_LOG_ERR;
+			lp.log_level = PL_LOG_WARN;
+			lp.log_cb = &WarpContext::OnPlLog;
+			lp.log_priv = this;
 			log = pl_log_create(PL_API_VER, &lp);
-			Assert::IsNotNull(log);
+			if (log == nullptr)
+				return;
 
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
 			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
-			Assert::IsNotNull(d3d11);
+			if (d3d11 == nullptr)
+				return;
 
 			gpu = d3d11->gpu;
-			Assert::IsNotNull(gpu);
+			if (gpu == nullptr)
+				return;
 
 			dispatch = pl_dispatch_create(log, gpu);
-			Assert::IsNotNull(dispatch);
 		}
 
 		~WarpContext()
@@ -91,6 +121,39 @@ namespace TdV2Sota7FadeKeepNs
 				::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (log != nullptr)
 				pl_log_destroy(&log);
+		}
+
+		void AssertReady() const
+		{
+			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+			Assert::IsNotNull(d3d11, L"pl_d3d11_create failed on WARP");
+			Assert::IsNotNull(gpu, L"pl_d3d11->gpu is null");
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP");
+		}
+
+		void AssertCleanLog(const char* context = nullptr) const
+		{
+			std::string remaining;
+			size_t pos = 0;
+			while (pos < capturedLog.size())
+			{
+				size_t nl = capturedLog.find('\n', pos);
+				if (nl == std::string::npos)
+					nl = capturedLog.size();
+				std::string line = capturedLog.substr(pos, nl - pos);
+				pos = (nl < capturedLog.size()) ? (nl + 1) : nl;
+				if (!line.empty() && !IsLibplaceboSlowTimingNote(line))
+				{
+					remaining += line;
+					remaining += "\n";
+				}
+			}
+			if (!remaining.empty())
+			{
+				const std::string msg = (context != nullptr ? (std::string(context) + ": ") : std::string())
+					+ "libplacebo logged warning/error:\n" + remaining;
+				Assert::Fail(std::wstring(msg.begin(), msg.end()).c_str());
+			}
 		}
 
 		WarpContext(const WarpContext&) = delete;
@@ -123,6 +186,14 @@ namespace TdV2Sota7FadeKeepNs
 		std::snprintf(buf, sizeof(buf), fmt, a, b, c);
 		std::string s(buf);
 		return std::wstring(s.begin(), s.end());
+	}
+
+	static double MaxAbsDiff(const TdV2Plane& a, const TdV2Plane& b)
+	{
+		double mx = 0.0;
+		for (size_t i = 0; i < a.v.size(); ++i)
+			mx = (std::max)(mx, std::fabs(a.v[i] - b.v[i]));
+		return mx;
 	}
 
 	static double RmsDiff(const TdV2Plane& a, const TdV2Plane& b)
@@ -238,6 +309,7 @@ namespace TdV2Sota7FadeKeepNs
 		TEST_METHOD(GpuAndCpuLumaGradualFadeKeepTapersCarryWithoutGrainNormalizerCancellation)
 		{
 			WarpContext wc;
+			wc.AssertReady();
 			const int w = 64;
 			const int h = 64;
 			const int cw = w / 16;
@@ -443,6 +515,7 @@ namespace TdV2Sota7FadeKeepNs
 			Assert::IsTrue(rNan.gpuStand1.IsActive(StandInKind::NonFiniteClosure));
 			Assert::AreEqual(0.0, RmsDiff(rNan.cpu1.outputY, rec1Unsplit), 1e-9);
 			Assert::AreEqual(0.0, RmsDiff(rNan.gpu1.outputY, rec1Unsplit), 1e-6);
+			wc.AssertCleanLog("GpuAndCpuLumaGradualFadeKeepTapersCarryWithoutGrainNormalizerCancellation");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(GpuAndCpuChromaGradualFadeKeepTapersAnchorAndDeltaWithoutGuardCancellation)
@@ -451,6 +524,7 @@ namespace TdV2Sota7FadeKeepNs
 		TEST_METHOD(GpuAndCpuChromaGradualFadeKeepTapersAnchorAndDeltaWithoutGuardCancellation)
 		{
 			WarpContext wc;
+			wc.AssertReady();
 			const int lumaW = 64;
 			const int lumaH = 64;
 			const int cW = 32;
@@ -634,8 +708,16 @@ namespace TdV2Sota7FadeKeepNs
 				inPlain.nextPeak.lumaMotion = &zeroMf;
 				inPlain.fadeKeep = 0.4;
 				const ChromaProcessResult cpuPlain040 = cpuNoAnchor.ProcessFrame(inPlain, nullptr);
-				Assert::IsTrue(RmsDiff(cpuPlain040.outputCb, gpu040.outputCb) < 1e-2,
-					FmtMsg("Chroma CPU vs GPU mismatch at fadeKeep=0.4: %.5f", RmsDiff(cpuPlain040.outputCb, gpu040.outputCb)).c_str());
+				const double chBound = Tests::TdV2ChromaParity::DerivedChromaFp32ParityBound(
+					2,
+					Tests::TdV2ChromaParity::ChromaStatsOf({ &delivRecCb, &delivRecCr, &delivCleanCb, &delivCleanCr, &prevCb, &prevCr, &nextCb, &nextCr }),
+					Tests::TdV2ChromaParity::ChromaPooledCellSamples(cfg, 2, 2));
+				const double maxCb = MaxAbsDiff(cpuPlain040.outputCb, gpu040.outputCb);
+				const double maxCr = MaxAbsDiff(cpuPlain040.outputCr, gpu040.outputCr);
+				Assert::IsTrue(maxCb <= chBound,
+					FmtMsg("Chroma Cb CPU vs GPU mismatch at fadeKeep=0.4: max=%.5f bound=%.5f", maxCb, chBound).c_str());
+				Assert::IsTrue(maxCr <= chBound,
+					FmtMsg("Chroma Cr CPU vs GPU mismatch at fadeKeep=0.4: max=%.5f bound=%.5f", maxCr, chBound).c_str());
 			}
 
 			// 3. NaN fadeKeep fails closed visibly on BOTH CPU and WARP GPU chroma.
@@ -647,6 +729,7 @@ namespace TdV2Sota7FadeKeepNs
 			Assert::AreEqual(0.0, RmsAbs(gpuNan.deliveredDeltaCb), 1e-6);
 			Assert::AreEqual(0.0, RmsDiff(cpuNan.outputCb, delivRecCb), 1e-9);
 			Assert::AreEqual(0.0, RmsDiff(gpuNan.outputCb, delivRecCb), 1e-5);
+			wc.AssertCleanLog("GpuAndCpuChromaGradualFadeKeepTapersAnchorAndDeltaWithoutGuardCancellation");
 		}
 	};
 }

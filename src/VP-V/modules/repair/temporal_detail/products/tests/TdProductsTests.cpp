@@ -19,6 +19,8 @@
 #include <VP-V/modules/repair/temporal_detail/shared/TdMapsView.h>
 #include <VP-V/modules/scaling/chroma_upscale/ChromaCfl.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscaleStage.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Config.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Gpu.h>
 
 #include <cstdint>
 #include <cstring>
@@ -607,6 +609,83 @@ namespace Tests
 				Assert::IsFalse(deband.Apply(nullptr, nullptr, src, VpDebander::Params(), dst), L"nothing to deband");
 				Assert::IsFalse(deband.TemporalDetailRead().requested || deband.TemporalDetailRead().fallback.engaged);
 				Assert::AreEqual(std::string(), deband.TemporalDetailRead().fallback.id);
+			}
+
+			// TEST-31 / GAP-12: Phase 2A disableBandRingAt4k saves exact 248,832,000 bytes at 4K while retaining +62,208,000 bytes at 1080p.
+			BEGIN_TEST_METHOD_ATTRIBUTE(Phase2A_DisableBandRingAt4kSavesExact248832000BytesAndRetains1080p)
+				TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+			END_TEST_METHOD_ATTRIBUTE()
+			TEST_METHOD(Phase2A_DisableBandRingAt4kSavesExact248832000BytesAndRetains1080p)
+			{
+				const TdV2::Config cfg4k = TdV2::MakeRealTime4k60Preset(TdV2::Mode::On);
+				Assert::IsTrue(cfg4k.enableBandRingCache, L"MakeRealTime4k60Preset must keep enableBandRingCache = true");
+				Assert::IsTrue(cfg4k.disableBandRingAt4k, L"MakeRealTime4k60Preset must enable disableBandRingAt4k = true");
+
+				// 4K disables bandRing_ while 1080p retains it.
+				Assert::IsFalse(TdV2::BandRingActiveForDims(cfg4k, 3840, 2160),
+					L"BandRingActiveForDims must return false at 3840x2160 when disableBandRingAt4k = true");
+				Assert::IsTrue(TdV2::BandRingActiveForDims(cfg4k, 1920, 1080),
+					L"BandRingActiveForDims must return true at 1920x1080");
+
+				// Rule-3 negative control: disableBandRingAt4k = false activates bandRing_ at 4K.
+				TdV2::Config cfgWith4kRing = cfg4k;
+				cfgWith4kRing.disableBandRingAt4k = false;
+				Assert::IsTrue(TdV2::BandRingActiveForDims(cfgWith4kRing, 3840, 2160),
+					L"Rule-3 control: disableBandRingAt4k = false must activate bandRing_ at 3840x2160");
+
+				const bool norm16 = TdV2::ShouldUseNorm16Bands(cfg4k);
+				const TdV2::Preset bandPreset = TdV2::Gpu::Detail::BandStoragePreset(cfg4k);
+				const uint64_t estNoRing4k = TdV2::Gpu::TdV2GpuEngine::EstimatedPersistentVramBytes(
+					3840, 2160, cfg4k.cellPx, bandPreset, false, true, false,
+					cfg4k.enableTwoFrameSameRoleStatsPool, cfg4k.enableAnchoredCarry, cfg4k.chromaReuseLumaWeights,
+					cfg4k.enableRegionTailoring || cfg4k.enableRegionDeband,
+					TdV2::BandRingActiveForDims(cfg4k, 3840, 2160), norm16,
+					false, cfg4k.enableAsymmetricBlindC, cfg4k.enableFocusMapBokehGate);
+				const uint64_t estWithRing4k = TdV2::Gpu::TdV2GpuEngine::EstimatedPersistentVramBytes(
+					3840, 2160, cfgWith4kRing.cellPx, bandPreset, false, true, false,
+					cfgWith4kRing.enableTwoFrameSameRoleStatsPool, cfgWith4kRing.enableAnchoredCarry, cfgWith4kRing.chromaReuseLumaWeights,
+					cfgWith4kRing.enableRegionTailoring || cfgWith4kRing.enableRegionDeband,
+					TdV2::BandRingActiveForDims(cfgWith4kRing, 3840, 2160), norm16,
+					false, cfgWith4kRing.enableAsymmetricBlindC, cfgWith4kRing.enableFocusMapBokehGate);
+				Assert::AreEqual(248832000ULL, estWithRing4k - estNoRing4k,
+					L"16-arg EstimatedPersistentVramBytes 4K disableBandRingAt4k saving must be exactly 248,832,000 bytes");
+
+				const VpSkeleton::VramUser uNoRing4k = TdV2::Gpu::TdV2GpuEngine::MakeVramUserForConfig(
+					3840, 2160, TdV2::DeliveredChromaFormat::Yuv420, TdV2::ChromaSubsampling::Yuv420,
+					cfg4k, true, false, 0u);
+				const VpSkeleton::VramUser uWithRing4k = TdV2::Gpu::TdV2GpuEngine::MakeVramUserForConfig(
+					3840, 2160, TdV2::DeliveredChromaFormat::Yuv420, TdV2::ChromaSubsampling::Yuv420,
+					cfgWith4kRing, true, false, 0u);
+				Assert::IsTrue(!uNoRing4k.levels.empty() && !uWithRing4k.levels.empty());
+				Assert::AreEqual(248832000ULL, uWithRing4k.levels[0] - uNoRing4k.levels[0],
+					L"MakeVramUserForConfig 4K disableBandRingAt4k saving must be exactly 248,832,000 bytes");
+
+				// 1080p retains +62,208,000 bytes when disableBandRingAt4k = true vs enableBandRingCache = false control.
+				TdV2::Config cfgNoRing1080 = cfg4k;
+				cfgNoRing1080.enableBandRingCache = false;
+				const uint64_t est1080WithRing = TdV2::Gpu::TdV2GpuEngine::EstimatedPersistentVramBytes(
+					1920, 1080, cfg4k.cellPx, bandPreset, false, true, false,
+					cfg4k.enableTwoFrameSameRoleStatsPool, cfg4k.enableAnchoredCarry, cfg4k.chromaReuseLumaWeights,
+					cfg4k.enableRegionTailoring || cfg4k.enableRegionDeband,
+					TdV2::BandRingActiveForDims(cfg4k, 1920, 1080), norm16,
+					false, cfg4k.enableAsymmetricBlindC, cfg4k.enableFocusMapBokehGate);
+				const uint64_t est1080NoRing = TdV2::Gpu::TdV2GpuEngine::EstimatedPersistentVramBytes(
+					1920, 1080, cfgNoRing1080.cellPx, bandPreset, false, true, false,
+					cfgNoRing1080.enableTwoFrameSameRoleStatsPool, cfgNoRing1080.enableAnchoredCarry, cfgNoRing1080.chromaReuseLumaWeights,
+					cfgNoRing1080.enableRegionTailoring || cfgNoRing1080.enableRegionDeband,
+					TdV2::BandRingActiveForDims(cfgNoRing1080, 1920, 1080), norm16,
+					false, cfgNoRing1080.enableAsymmetricBlindC, cfgNoRing1080.enableFocusMapBokehGate);
+				Assert::AreEqual(62208000ULL, est1080WithRing - est1080NoRing,
+					L"1080p must retain +62,208,000 bandRing_ bytes under disableBandRingAt4k = true");
+
+				const VpSkeleton::VramUser u1080WithRing = TdV2::Gpu::TdV2GpuEngine::MakeVramUserForConfig(
+					1920, 1080, TdV2::DeliveredChromaFormat::Yuv420, TdV2::ChromaSubsampling::Yuv420,
+					cfg4k, true, false, 0u);
+				const VpSkeleton::VramUser u1080NoRing = TdV2::Gpu::TdV2GpuEngine::MakeVramUserForConfig(
+					1920, 1080, TdV2::DeliveredChromaFormat::Yuv420, TdV2::ChromaSubsampling::Yuv420,
+					cfgNoRing1080, true, false, 0u);
+				Assert::AreEqual(62208000ULL, u1080WithRing.levels[0] - u1080NoRing.levels[0],
+					L"MakeVramUserForConfig 1080p must retain +62,208,000 bandRing_ bytes");
 			}
 		};
 	}

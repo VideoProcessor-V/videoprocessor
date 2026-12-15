@@ -37,6 +37,7 @@
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ChromaGpu.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Gpu.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
+#include <VP-V/tests/support/SharedTestPlCache.h>
 
 #include <d3d11.h>
 #include <dxgi.h>
@@ -91,29 +92,58 @@ namespace VideoProcessorTest
 		};
 
 		// Scoped deterministic libplacebo D3D11 WARP context for TdV2ChromaGpuEngine tests.
+		static bool IsLibplaceboSlowTimingNote(std::string line)
+		{
+			while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+				line.pop_back();
+			static const std::string kSlow = "(slow!)";
+			return line.compare(0, 6, "Spent ") == 0
+				&& line.find(" ms ") != std::string::npos
+				&& line.size() >= kSlow.size()
+				&& line.compare(line.size() - kSlow.size(), kSlow.size(), kSlow) == 0;
+		}
+
 		struct ScopedPlWarpContext
 		{
+			std::string capturedLog;
 			pl_log log = nullptr;
 			pl_d3d11 d3d11 = nullptr;
 			pl_gpu gpu = nullptr;
 			pl_dispatch dispatch = nullptr;
 
+			static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+			{
+				if (priv != nullptr && msg != nullptr && level <= PL_LOG_WARN)
+				{
+					auto* self = static_cast<ScopedPlWarpContext*>(priv);
+					if (self->capturedLog.size() < 65536u)
+					{
+						self->capturedLog += msg;
+						self->capturedLog += "\n";
+					}
+				}
+			}
+
 			ScopedPlWarpContext()
 			{
 				pl_log_params lp = pl_log_default_params;
-				lp.log_level = PL_LOG_ERR;
+				lp.log_level = PL_LOG_WARN;
+				lp.log_cb = &ScopedPlWarpContext::OnPlLog;
+				lp.log_priv = this;
 				log = pl_log_create(PL_API_VER, &lp);
-				Assert::IsNotNull(log, L"pl_log_create failed on WARP fixture");
+				if (log == nullptr)
+					return;
 
 				const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
-				d3d11 = pl_d3d11_create(log, &dp);
-				Assert::IsNotNull(d3d11, L"pl_d3d11_create WARP failed");
+				d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
+				if (d3d11 == nullptr)
+					return;
 
 				gpu = d3d11->gpu;
-				Assert::IsNotNull(gpu, L"WARP pl_d3d11->gpu is null");
+				if (gpu == nullptr)
+					return;
 
 				dispatch = pl_dispatch_create(log, gpu);
-				Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP GPU");
 			}
 
 			~ScopedPlWarpContext()
@@ -121,9 +151,42 @@ namespace VideoProcessorTest
 				if (dispatch != nullptr)
 					pl_dispatch_destroy(&dispatch);
 				if (d3d11 != nullptr)
-					pl_d3d11_destroy(&d3d11);
+					::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 				if (log != nullptr)
 					pl_log_destroy(&log);
+			}
+
+			void AssertReady() const
+			{
+				Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+				Assert::IsNotNull(d3d11, L"pl_d3d11_create failed on WARP");
+				Assert::IsNotNull(gpu, L"pl_d3d11->gpu is null");
+				Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP");
+			}
+
+			void AssertCleanLog(const char* context = nullptr) const
+			{
+				std::string remaining;
+				size_t pos = 0;
+				while (pos < capturedLog.size())
+				{
+					size_t nl = capturedLog.find('\n', pos);
+					if (nl == std::string::npos)
+						nl = capturedLog.size();
+					std::string line = capturedLog.substr(pos, nl - pos);
+					pos = (nl < capturedLog.size()) ? (nl + 1) : nl;
+					if (!line.empty() && !IsLibplaceboSlowTimingNote(line))
+					{
+						remaining += line;
+						remaining += "\n";
+					}
+				}
+				if (!remaining.empty())
+				{
+					const std::string msg = (context != nullptr ? (std::string(context) + ": ") : std::string())
+						+ "libplacebo logged warning/error:\n" + remaining;
+					Assert::Fail(std::wstring(msg.begin(), msg.end()).c_str());
+				}
 			}
 
 			ScopedPlWarpContext(const ScopedPlWarpContext&) = delete;
@@ -563,6 +626,7 @@ namespace VideoProcessorTest
 			using namespace TdV2::Gpu;
 
 			ScopedPlWarpContext ctx;
+			ctx.AssertReady();
 
 			const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RG32F);
 			const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RGBA32F);
@@ -828,6 +892,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(absEdgeDeltaCb > 5.0 * absFlatDeltaCb && absEdgeDeltaCr > 5.0 * absFlatDeltaCr,
 					L"M4-10: Isoluminant 4:2:0 edge restoration must exceed flat-chroma tiny-diagC clamp by > 5x on both Cb & Cr");
 			}
+			ctx.AssertCleanLog("M410TdV2ChromaGpuLeanReuseActiveRefRenormAndIsoluminantEdgeHuberFloor");
 		}
 	};
 }

@@ -55,29 +55,58 @@ namespace TdV2MinorsTestsNs
 
 	constexpr double kPi = 3.14159265358979323846;
 
+	static bool IsLibplaceboSlowTimingNote(std::string line)
+	{
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+			line.pop_back();
+		static const std::string kSlow = "(slow!)";
+		return line.compare(0, 6, "Spent ") == 0
+			&& line.find(" ms ") != std::string::npos
+			&& line.size() >= kSlow.size()
+			&& line.compare(line.size() - kSlow.size(), kSlow.size(), kSlow) == 0;
+	}
+
 	struct WarpContext
 	{
+		std::string capturedLog;
 		pl_log log = nullptr;
 		pl_d3d11 d3d11 = nullptr;
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
 
+		static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+		{
+			if (priv != nullptr && msg != nullptr && level <= PL_LOG_WARN)
+			{
+				auto* self = static_cast<WarpContext*>(priv);
+				if (self->capturedLog.size() < 65536u)
+				{
+					self->capturedLog += msg;
+					self->capturedLog += "\n";
+				}
+			}
+		}
+
 		WarpContext()
 		{
 			pl_log_params lp = pl_log_default_params;
-			lp.log_level = PL_LOG_ERR;
+			lp.log_level = PL_LOG_WARN;
+			lp.log_cb = &WarpContext::OnPlLog;
+			lp.log_priv = this;
 			log = pl_log_create(PL_API_VER, &lp);
-			Assert::IsNotNull(log);
+			if (log == nullptr)
+				return;
 
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
 			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
-			Assert::IsNotNull(d3d11);
+			if (d3d11 == nullptr)
+				return;
 
 			gpu = d3d11->gpu;
-			Assert::IsNotNull(gpu);
+			if (gpu == nullptr)
+				return;
 
 			dispatch = pl_dispatch_create(log, gpu);
-			Assert::IsNotNull(dispatch);
 		}
 
 		~WarpContext()
@@ -88,6 +117,39 @@ namespace TdV2MinorsTestsNs
 				::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (log != nullptr)
 				pl_log_destroy(&log);
+		}
+
+		void AssertReady() const
+		{
+			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+			Assert::IsNotNull(d3d11, L"pl_d3d11_create failed on WARP");
+			Assert::IsNotNull(gpu, L"pl_d3d11->gpu is null");
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP");
+		}
+
+		void AssertCleanLog(const char* context = nullptr) const
+		{
+			std::string remaining;
+			size_t pos = 0;
+			while (pos < capturedLog.size())
+			{
+				size_t nl = capturedLog.find('\n', pos);
+				if (nl == std::string::npos)
+					nl = capturedLog.size();
+				std::string line = capturedLog.substr(pos, nl - pos);
+				pos = (nl < capturedLog.size()) ? (nl + 1) : nl;
+				if (!line.empty() && !IsLibplaceboSlowTimingNote(line))
+				{
+					remaining += line;
+					remaining += "\n";
+				}
+			}
+			if (!remaining.empty())
+			{
+				const std::string msg = (context != nullptr ? (std::string(context) + ": ") : std::string())
+					+ "libplacebo logged warning/error:\n" + remaining;
+				Assert::Fail(std::wstring(msg.begin(), msg.end()).c_str());
+			}
 		}
 
 		WarpContext(const WarpContext&) = delete;
@@ -193,6 +255,7 @@ namespace TdV2MinorsTestsNs
 		TEST_METHOD(Low1LiveWarpRealTimeShadowPassthroughNeverAllocatesOutYTex)
 		{
 			WarpContext ctx;
+			ctx.AssertReady();
 			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
 			Assert::IsNotNull(fmtR32);
 
@@ -276,6 +339,7 @@ namespace TdV2MinorsTestsNs
 					FmtMsg("LOW-1 active RealTime+Shadow (%.0f B) must save exact outYTex_ (%.0f B) vs Mode::On internal output (%.0f B)",
 						static_cast<double>(shadowBytes), static_cast<double>(outYBytes), static_cast<double>(onBytes)).c_str());
 			}
+			ctx.AssertCleanLog("Low1LiveWarpRealTimeShadowPassthroughNeverAllocatesOutYTex");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(Low2LiveWarpNullArenaEngagesGpuPrivateScratchFallbackVisibly)
@@ -284,6 +348,7 @@ namespace TdV2MinorsTestsNs
 		TEST_METHOD(Low2LiveWarpNullArenaEngagesGpuPrivateScratchFallbackVisibly)
 		{
 			WarpContext ctx;
+			ctx.AssertReady();
 
 			const int w = 64;
 			const int h = 64;
@@ -348,6 +413,7 @@ namespace TdV2MinorsTestsNs
 				Assert::IsTrue(RmsDiffRect(privRes.outputY, arenaRes.outputY, full) <= 1e-5,
 					L"Private fallback and shared ScratchArena outputs must match within 1e-5");
 			}
+			ctx.AssertCleanLog("Low2LiveWarpNullArenaEngagesGpuPrivateScratchFallbackVisibly");
 		}
 
 		TEST_METHOD(Low3ChromaBranchBRackFocusAndBokehCellVetoesWithSharpNeighborRecovery)
@@ -558,6 +624,7 @@ namespace TdV2MinorsTestsNs
 			// 2. Live D3D11 WARP verification: AllocatedPersistentChromaVramBytes() matches EstimatedChromaVramBytesFor()
 			//    to the EXACT BYTE across Yuv420, Yuv422, Yuv444, and Rgb444!
 			WarpContext ctx;
+			ctx.AssertReady();
 			const int w = 64;
 			const int h = 64;
 			const Config cfg = MakePreset(Preset::Reference, Mode::On);
@@ -609,6 +676,7 @@ namespace TdV2MinorsTestsNs
 					FmtMsg("Live WARP AllocatedPersistentChromaVramBytes (%.0f B) != EstimatedChromaVramBytesFor (%.0f B) on case %.0f",
 						static_cast<double>(liveBytes), static_cast<double>(expectedBytes), static_cast<double>(i)).c_str());
 			}
+			ctx.AssertCleanLog("FormatAwareChromaVramSizingSavesOver75PercentOn420AndPreservesTrue422And444");
 		}
 	};
 } // namespace TdV2MinorsTestsNs

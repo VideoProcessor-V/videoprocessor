@@ -1091,6 +1091,12 @@ public:
 		              << "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n";
 
 		size_t evaluatedClips = 0;
+		std::wstring deferredP0Fail;
+		auto recordP0Assert = [&](bool cond, const wchar_t* msg)
+		{
+			if (!cond && deferredP0Fail.empty())
+				deferredP0Fail = msg;
+		};
 		for (const RealClipSpec& cs : clips)
 		{
 			if (!FileExistsReadOnly(cs.masterPath) || !FileExistsReadOnly(cs.encodedPath))
@@ -1325,14 +1331,14 @@ public:
 				const RoleModeMetrics mAligned = evalRoleMode("AlignedSharpnessA2e", rolesAligned);
 				if (mAligned.encValleys > 0u)
 				{
-					Assert::IsTrue(mAligned.vRec >= 90.0,
+					recordP0Assert(mAligned.vRec >= 90.0,
 						L"AlignedSharpnessA2e blind role detector must achieve >= 90.0% valley recall against x265 CSV");
 				}
 				if (mAligned.encPeaks > 0u)
 				{
-					Assert::IsTrue(mAligned.detPeaks > 0u,
+					recordP0Assert(mAligned.detPeaks > 0u,
 						L"AlignedSharpnessA2e blind role detector must detect > 0 peaks whenever x265 CSV contains encoded peaks");
-					Assert::IsTrue(mAligned.prec >= 50.0,
+					recordP0Assert(mAligned.prec >= 50.0,
 						L"AlignedSharpnessA2e blind role detector must achieve >= 50.0% peak precision against x265 CSV");
 				}
 				evalRoleMode("NonBlockPictureStep", rolesNonBlock);
@@ -1366,7 +1372,12 @@ public:
 				for (const auto& fd : detForP4.FlushEndOfStream())
 					if (fd.produced && fd.record.seq < rolesForensicP4.size())
 						rolesForensicP4[static_cast<size_t>(fd.record.seq)] = fd.record;
-				evalRoleMode("ForensicPeakV2_Pass4", rolesForensicP4);
+				const RoleModeMetrics p4m = evalRoleMode("ForensicPeakV2_Pass4", rolesForensicP4);
+				if (p4m.encPeaks > 0u)
+				{
+					recordP0Assert(p4m.detPeaks > 0u,
+						L"ForensicPeakV2_Pass4 blind role detector must detect > 0 peaks whenever x265 CSV contains encoded peaks");
+				}
 			}
 
 			// #2: Select detected peak indices strictly from QualityPattern::FrameRoleDetector (seed frame 0 only; no forced 8-frame fake peaks!).
@@ -1428,6 +1439,8 @@ public:
 			// Run all modular ablation arms on the exact same decoded frames & motion fields!
 			double p0MeanHfRatio = 1.0;
 			double p0OwnGrainBeta = 1.0;
+			double p0MeanWorst5 = 0.0;
+			double p0PanRet = 1.0;
 			for (const AblationArmSpec& arm : arms)
 			{
 				Config cfg = arm.cfg;
@@ -1701,40 +1714,6 @@ public:
 				const double meanHfRatio = cntHf ? (sumHfRatio / cntHf) : 1.0;
 				const double meanOwnGrainBeta = cntGrainBeta ? (sumOwnGrainBeta / cntGrainBeta) : 1.0;
 
-				// #1: Real blind-verification assertions on the shipping Preset::RealTime (P0) arm + naive negative control!
-				if (arm.isShippingP0)
-				{
-					p0MeanHfRatio = meanHfRatio;
-					p0OwnGrainBeta = meanOwnGrainBeta;
-					Assert::IsTrue(allOutputsFinite, L"Shipping P0 real-clip outputs must be 100% finite");
-					Assert::IsTrue(cntGlobal > 0u, L"Shipping P0 real-clip evaluation must score > 0 frames");
-					Assert::IsTrue(std::isfinite(p5Ratio) && p5Ratio <= 1.05,
-						L"Shipping P0 real-clip P5 0.5-4Hz flicker ratio must not amplify (> 1.05)");
-					Assert::IsTrue(meanWorst5 >= -0.05,
-						L"Shipping P0 real-clip worst-5% trackable delta-dB must not regress below -0.05 dB");
-					Assert::IsTrue(meanWorsenedPct <= 5.0,
-						L"Shipping P0 real-clip worsened cell fraction (> 0.1 dB drop) must stay <= 5.0%");
-					if (cs.isGrainy)
-					{
-						Assert::IsTrue(cntHf > 0u && meanHfRatio >= 0.96,
-							L"Shipping P0 must preserve high-frequency grain ratio >= 0.96 on grainy footage");
-						Assert::IsTrue(cntGrainBeta > 0u && meanOwnGrainBeta >= 0.95,
-							L"Shipping P0 must preserve own-grain OLS retention beta >= 0.95 on grainy footage");
-					}
-					else
-					{
-						Assert::IsTrue(cntW3 > 0u,
-							L"Shipping P0 must evaluate > 0 valley W3 frames on clean multi-GOP compressed footage");
-						Assert::IsTrue(meanW3 > 0.0,
-							L"Shipping P0 must achieve positive valley W3 delta-dB on clean compressed footage");
-					}
-				}
-				if (arm.isNaive3FrameAvg && cs.isGrainy)
-				{
-					Assert::IsTrue(cntGrainBeta > 0u && meanOwnGrainBeta < p0OwnGrainBeta - 0.20 && meanOwnGrainBeta < 0.75,
-						L"Negative control: naive 3-frame average must materially wipe own film grain vs shipping P0 (beta < p0 - 0.20 and < 0.75)");
-				}
-
 				char line[512];
 				std::snprintf(
 					line, sizeof(line),
@@ -1752,14 +1731,68 @@ public:
 					cntPan ? (sumPanRet / cntPan) : 1.0,
 					meanHfRatio,
 					cntW4 ? (sumW4ChromaDb / cntW4) : 0.0);
+				Logger::WriteMessage(line);
+
+				// All 20 ablation arms must produce finite pixel outputs and finite P5 flicker ratios.
+				Assert::IsTrue(allOutputsFinite, L"All real-clip ablation arm outputs must be 100% finite");
+				Assert::IsTrue(std::isfinite(p5Ratio), L"All real-clip ablation arm P5 flicker ratios must be finite");
+
+				// #1: Real blind-verification assertions on the shipping Preset::RealTime (P0) arm + naive negative control!
+				if (arm.isShippingP0)
+				{
+					p0MeanHfRatio = meanHfRatio;
+					p0OwnGrainBeta = meanOwnGrainBeta;
+					p0MeanWorst5 = meanWorst5;
+					p0PanRet = cntPan ? (sumPanRet / cntPan) : 1.0;
+					recordP0Assert(cntGlobal > 0u, L"Shipping P0 real-clip evaluation must score > 0 frames");
+					recordP0Assert(std::isfinite(p5Ratio) && p5Ratio <= 1.05,
+						L"Shipping P0 real-clip P5 0.5-4Hz flicker ratio must not amplify (> 1.05)");
+					recordP0Assert(meanWorst5 >= -0.05,
+						L"Shipping P0 real-clip worst-5% trackable delta-dB must not regress below -0.05 dB");
+					recordP0Assert(meanWorsenedPct <= 5.0,
+						L"Shipping P0 real-clip worsened cell fraction (> 0.1 dB drop) must stay <= 5.0%");
+					if (cntW4 > 0u)
+					{
+						recordP0Assert((sumW4ChromaDb / static_cast<double>(cntW4)) >= -0.05,
+							L"Shipping P0 real-clip W4 chroma-edge delta-dB must not regress below -0.05 dB");
+					}
+					if (cs.isGrainy)
+					{
+						recordP0Assert(cntHf > 0u && meanHfRatio >= 0.96,
+							L"Shipping P0 must preserve high-frequency grain ratio >= 0.96 on grainy footage");
+						recordP0Assert(cntGrainBeta > 0u && meanOwnGrainBeta >= 0.95,
+							L"Shipping P0 must preserve own-grain OLS retention beta >= 0.95 on grainy footage");
+					}
+					else
+					{
+						recordP0Assert(cntW3 > 0u,
+							L"Shipping P0 must evaluate > 0 valley W3 frames on clean multi-GOP compressed footage");
+						recordP0Assert(meanW3 > 0.0,
+							L"Shipping P0 must achieve positive valley W3 delta-dB on clean compressed footage");
+					}
+				}
+				if (arm.isNaive3FrameAvg && cs.isGrainy)
+				{
+					recordP0Assert(cntGrainBeta > 0u && meanOwnGrainBeta < p0OwnGrainBeta - 0.20 && meanOwnGrainBeta < 0.75,
+						L"Negative control: naive 3-frame average must materially wipe own film grain vs shipping P0 (beta < p0 - 0.20 and < 0.75)");
+				}
+				if (arm.isNaive3FrameAvg && !cs.isGrainy)
+				{
+					const bool worst5Regressed = (cntGlobal > 0u && meanWorst5 < p0MeanWorst5 - 0.25);
+					const bool panRegressed = (cntPan > 0u && (sumPanRet / cntPan) < p0PanRet - 0.03);
+					recordP0Assert(worst5Regressed || panRegressed,
+						L"Negative control: naive 3-frame average must materially degrade worst-5% delta-dB (< p0 - 0.25) or camera-pan sharpness retention (< p0 - 0.03) on clean footage");
+				}
+
 				ablationTable << line;
 			}
 		}
 
 		// #18: Assert EVERY clip in the manifest was evaluated (not a partial >= 4 subset!).
-		Assert::AreEqual(clips.size(), evaluatedClips, L"Every clip in TD-U0 real-clip manifest must be evaluated");
 		report << roleReport.str() << ablationTable.str();
 		Logger::WriteMessage(report.str().c_str());
+		Assert::AreEqual(clips.size(), evaluatedClips, L"Every clip in TD-U0 real-clip manifest must be evaluated");
+		Assert::IsTrue(deferredP0Fail.empty(), deferredP0Fail.c_str());
 	}
 };
 

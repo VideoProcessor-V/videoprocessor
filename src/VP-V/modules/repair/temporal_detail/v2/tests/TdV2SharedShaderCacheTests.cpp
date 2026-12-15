@@ -4,11 +4,15 @@
 #include <libplacebo/dispatch.h>
 #include <libplacebo/log.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -98,7 +102,6 @@ bool RunFreshD3d11ComputePass(
         *outHadAttachedSharedCache = (::vpv::tests::GetAttachedSharedTestPlCache(d3d) != nullptr);
     }
 
-    pl_dispatch dp = pl_dispatch_create(nullptr, d3d->gpu);
     pl_fmt r32f = pl_find_fmt(
         d3d->gpu,
         PL_FMT_FLOAT,
@@ -112,7 +115,7 @@ bool RunFreshD3d11ComputePass(
     pl_pass pass = nullptr;
     bool ok = false;
 
-    if (dp && r32f) {
+    if (r32f) {
         pl_tex_params srcParams;
         std::memset(&srcParams, 0, sizeof(srcParams));
         srcParams.w = kTestWidth;
@@ -186,9 +189,6 @@ bool RunFreshD3d11ComputePass(
     if (srcTex) {
         pl_tex_destroy(d3d->gpu, &srcTex);
     }
-    if (dp) {
-        pl_dispatch_destroy(&dp);
-    }
     if (!useProcessSharedHelper && explicitCache) {
         pl_gpu_set_cache(d3d->gpu, nullptr);
     }
@@ -200,6 +200,33 @@ bool RunFreshD3d11ComputePass(
     pl_log_destroy(&log);
     return ok;
 }
+
+struct ScopedPlCache {
+    pl_cache cache = nullptr;
+    explicit ScopedPlCache(pl_cache c) : cache(c) {}
+    ~ScopedPlCache() { Reset(); }
+    ScopedPlCache(const ScopedPlCache&) = delete;
+    ScopedPlCache& operator=(const ScopedPlCache&) = delete;
+    void Reset() {
+        if (cache) {
+            pl_cache_destroy(&cache);
+        }
+    }
+};
+
+struct ScopedTempFile {
+    std::string path;
+    explicit ScopedTempFile(std::string p) : path(std::move(p)) {}
+    ~ScopedTempFile() { RemoveNow(); }
+    ScopedTempFile(const ScopedTempFile&) = delete;
+    ScopedTempFile& operator=(const ScopedTempFile&) = delete;
+    void RemoveNow() {
+        if (!path.empty()) {
+            std::remove(path.c_str());
+            path.clear();
+        }
+    }
+};
 
 }  // namespace
 
@@ -227,42 +254,56 @@ public:
         Assert::IsFalse(::vpv::tests::IsSharedTestPlCacheOptedOut());
 
         // 2. First cached instance populates an isolated pl_cache and round-trips via atomic disk save/load.
-        pl_cache seedCache = ::vpv::tests::CreateIsolatedTestPlCache();
-        Assert::IsNotNull(seedCache);
-        Assert::AreEqual(0, pl_cache_objects(seedCache));
+        ScopedPlCache seedCache(::vpv::tests::CreateIsolatedTestPlCache());
+        Assert::IsNotNull(seedCache.cache);
+        Assert::AreEqual(0, pl_cache_objects(seedCache.cache));
 
         std::vector<float> firstCachedPixels;
         const bool firstCachedOk = RunFreshD3d11ComputePass(
-            seedCache, false, srcPixels, &firstCachedPixels, nullptr);
+            seedCache.cache, false, srcPixels, &firstCachedPixels, nullptr);
         Assert::IsTrue(firstCachedOk, L"First cached WARP pass must succeed.");
-        const int populatedObjects = pl_cache_objects(seedCache);
+        const int populatedObjects = pl_cache_objects(seedCache.cache);
         Assert::IsTrue(populatedObjects > 0, L"Compiled shader binaries must populate pl_cache (pl_cache_objects > 0).");
 
-        const std::string tempDiskFile = ::vpv::tests::detail::JoinCachePath(
+        char uniqueName[128] = {};
+        const auto tick = static_cast<unsigned long long>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        const auto addr = static_cast<unsigned long long>(
+            reinterpret_cast<uintptr_t>(&seedCache));
+        const auto tid = static_cast<unsigned long long>(
+            std::hash<std::thread::id>{}(std::this_thread::get_id()));
+        std::snprintf(
+            uniqueName,
+            sizeof(uniqueName),
+            "vpv_shared_cache_roundtrip_%llx_%llx_%llx.bin",
+            tick,
+            addr,
+            tid);
+        ScopedTempFile tempDiskFile(::vpv::tests::detail::JoinCachePath(
             ::vpv::tests::detail::GetCacheBaseDirectory(),
-            "vpv_shared_cache_roundtrip_verify.bin");
-        Assert::IsTrue(::vpv::tests::SavePlCacheToDiskAtomic(tempDiskFile, seedCache));
-        pl_cache_destroy(&seedCache);
-        Assert::IsNull(seedCache);
+            uniqueName));
+        Assert::IsTrue(::vpv::tests::SavePlCacheToDiskAtomic(tempDiskFile.path, seedCache.cache));
+        seedCache.Reset();
+        Assert::IsNull(seedCache.cache);
 
-        pl_cache warmCache = ::vpv::tests::CreateIsolatedTestPlCache();
-        Assert::IsNotNull(warmCache);
-        const int loadedObjects = ::vpv::tests::LoadPlCacheFromDisk(tempDiskFile, warmCache);
-        std::remove(tempDiskFile.c_str());
+        ScopedPlCache warmCache(::vpv::tests::CreateIsolatedTestPlCache());
+        Assert::IsNotNull(warmCache.cache);
+        const int loadedObjects = ::vpv::tests::LoadPlCacheFromDisk(tempDiskFile.path, warmCache.cache);
+        tempDiskFile.RemoveNow();
         Assert::AreEqual(populatedObjects, loadedObjects);
-        Assert::AreEqual(populatedObjects, pl_cache_objects(warmCache));
+        Assert::AreEqual(populatedObjects, pl_cache_objects(warmCache.cache));
 
-        // 3. Second completely fresh pl_d3d11 + pl_dispatch instance hits the pre-populated cache
+        // 3. Second completely fresh pl_d3d11 instance hits the pre-populated cache
         // with zero new shader objects added and produces bit-identical float32 pixels to cold run.
         std::vector<float> warmPixels;
         const bool warmOk = RunFreshD3d11ComputePass(
-            warmCache, false, srcPixels, &warmPixels, nullptr);
-        Assert::IsTrue(warmOk, L"Warm cached WARP pass on fresh pl_d3d11 + pl_dispatch must succeed.");
+            warmCache.cache, false, srcPixels, &warmPixels, nullptr);
+        Assert::IsTrue(warmOk, L"Warm cached WARP pass on fresh pl_d3d11 must succeed.");
         Assert::AreEqual(
             populatedObjects,
-            pl_cache_objects(warmCache),
+            pl_cache_objects(warmCache.cache),
             L"Warm second instance must hit existing cached DXBC binaries without adding cold objects.");
-        pl_cache_destroy(&warmCache);
+        warmCache.Reset();
 
         Assert::AreEqual(coldPixels.size(), warmPixels.size());
         Assert::AreEqual(

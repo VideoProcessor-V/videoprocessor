@@ -83,7 +83,7 @@ namespace Tests
 			{
 				size_t count = 0;
 				const ShortcutEntry* ledger = ShortcutLedger(count);
-				Assert::IsTrue(ledger != nullptr && count == 15u, L"Shortcut ledger must enumerate exact SC-01..SC-15 (15 entries)");
+				Assert::IsTrue(ledger != nullptr && count == 18u, L"Shortcut ledger must enumerate exact SC-01..SC-15 + SC-10a/SC-10c/SC-14b (18 entries)");
 
 				const Config ref  = MakePreset(Preset::Reference);
 				const Config rt   = MakePreset(Preset::RealTime);
@@ -104,10 +104,13 @@ namespace Tests
 					if (id == "SC-08") return c.enableCheckerboardCellStats;
 					if (id == "SC-09") return c.enableBilinearHardwareWarp;
 					if (id == "SC-10") return c.enableRoleAdaptiveK;
+					if (id == "SC-10a") return c.enableAuto4k60SingleRef;
+					if (id == "SC-10c") return c.enableAuto4k60LmOnly;
 					if (id == "SC-11") return c.realTimeLmOnly;
 					if (id == "SC-12") return c.enableLeanChromaLumaReuse;
 					if (id == "SC-13") return c.enablePhaseATileEarlyOut;
 					if (id == "SC-14") return c.enableBandRingCache;
+					if (id == "SC-14b") return c.disableBandRingAt4k;
 					if (id == "SC-15") return c.enableActiveCornerHuberRenorm;
 					Assert::Fail(L"Unrecognized ShortcutLedger entry ID");
 					return false;
@@ -135,7 +138,7 @@ namespace Tests
 					if (e.activeInRealTime4k60) ++rt4kActiveCount;
 				}
 				Assert::AreEqual(static_cast<size_t>(4u), rtActiveCount, L"MakePreset(RealTime) must activate exactly SC-01,02,03,05");
-				Assert::AreEqual(static_cast<size_t>(12u), rt4kActiveCount, L"MakeRealTime4k60Preset must activate 12 shortcuts (3 opt-in remain false)");
+				Assert::AreEqual(static_cast<size_t>(15u), rt4kActiveCount, L"MakeRealTime4k60Preset must activate 15 shortcuts (3 opt-in remain false)");
 			}
 
 			TEST_METHOD(StandInRegistryIsNeverSilentAndTracksEveryHitAndToken)

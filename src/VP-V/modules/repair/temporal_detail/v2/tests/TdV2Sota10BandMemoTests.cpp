@@ -59,29 +59,58 @@ namespace TdV2Sota10BandMemoNs
 
 	constexpr double kPi = 3.14159265358979323846;
 
+	static bool IsLibplaceboSlowTimingNote(std::string line)
+	{
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+			line.pop_back();
+		static const std::string kSlow = "(slow!)";
+		return line.compare(0, 6, "Spent ") == 0
+			&& line.find(" ms ") != std::string::npos
+			&& line.size() >= kSlow.size()
+			&& line.compare(line.size() - kSlow.size(), kSlow.size(), kSlow) == 0;
+	}
+
 	struct WarpContext
 	{
+		std::string capturedLog;
 		pl_log log = nullptr;
 		pl_d3d11 d3d11 = nullptr;
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
 
+		static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+		{
+			if (priv != nullptr && msg != nullptr && level <= PL_LOG_WARN)
+			{
+				auto* self = static_cast<WarpContext*>(priv);
+				if (self->capturedLog.size() < 65536u)
+				{
+					self->capturedLog += msg;
+					self->capturedLog += "\n";
+				}
+			}
+		}
+
 		WarpContext()
 		{
 			pl_log_params lp = pl_log_default_params;
-			lp.log_level = PL_LOG_ERR;
+			lp.log_level = PL_LOG_WARN;
+			lp.log_cb = &WarpContext::OnPlLog;
+			lp.log_priv = this;
 			log = pl_log_create(PL_API_VER, &lp);
-			Assert::IsNotNull(log);
+			if (log == nullptr)
+				return;
 
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
 			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
-			Assert::IsNotNull(d3d11);
+			if (d3d11 == nullptr)
+				return;
 
 			gpu = d3d11->gpu;
-			Assert::IsNotNull(gpu);
+			if (gpu == nullptr)
+				return;
 
 			dispatch = pl_dispatch_create(log, gpu);
-			Assert::IsNotNull(dispatch);
 		}
 
 		~WarpContext()
@@ -92,6 +121,39 @@ namespace TdV2Sota10BandMemoNs
 				::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (log != nullptr)
 				pl_log_destroy(&log);
+		}
+
+		void AssertReady() const
+		{
+			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+			Assert::IsNotNull(d3d11, L"pl_d3d11_create failed on WARP");
+			Assert::IsNotNull(gpu, L"pl_d3d11->gpu is null");
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP");
+		}
+
+		void AssertCleanLog(const char* context = nullptr) const
+		{
+			std::string remaining;
+			size_t pos = 0;
+			while (pos < capturedLog.size())
+			{
+				size_t nl = capturedLog.find('\n', pos);
+				if (nl == std::string::npos)
+					nl = capturedLog.size();
+				std::string line = capturedLog.substr(pos, nl - pos);
+				pos = (nl < capturedLog.size()) ? (nl + 1) : nl;
+				if (!line.empty() && !IsLibplaceboSlowTimingNote(line))
+				{
+					remaining += line;
+					remaining += "\n";
+				}
+			}
+			if (!remaining.empty())
+			{
+				const std::string msg = (context != nullptr ? (std::string(context) + ": ") : std::string())
+					+ "libplacebo logged warning/error:\n" + remaining;
+				Assert::Fail(std::wstring(msg.begin(), msg.end()).c_str());
+			}
 		}
 
 		WarpContext(const WarpContext&) = delete;
@@ -248,6 +310,7 @@ namespace TdV2Sota10BandMemoNs
 		TEST_METHOD(GpuBandMemoReferenceAndRealTimeDropDispatchesAndMatchSelfComputedBands)
 		{
 			WarpContext wc;
+			wc.AssertReady();
 			VpSkeleton::PlTexBackend backend(wc.gpu);
 
 			const int w = 96;
@@ -438,6 +501,7 @@ namespace TdV2Sota10BandMemoNs
 			Assert::IsTrue(RmsDiff(rtHalfPertClean, rtHalfClean) > 1.0,
 				FmtMsg("RealTime half-res curLowBandTex appears unused: perturbed vs true rms=%.6f",
 					RmsDiff(rtHalfPertClean, rtHalfClean)).c_str());
+			wc.AssertCleanLog("GpuBandMemoReferenceAndRealTimeDropDispatchesAndMatchSelfComputedBands");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(GpuBandMemoDimensionAndFormatMismatchFailClosedVisiblyZeroSilentFallback)
@@ -446,6 +510,7 @@ namespace TdV2Sota10BandMemoNs
 		TEST_METHOD(GpuBandMemoDimensionAndFormatMismatchFailClosedVisiblyZeroSilentFallback)
 		{
 			WarpContext wc;
+			wc.AssertReady();
 			VpSkeleton::PlTexBackend backend(wc.gpu);
 
 			const int w = 64;
@@ -547,6 +612,7 @@ namespace TdV2Sota10BandMemoNs
 
 			// 3. Non-float UNORM r8 texture -> visible rejection.
 			runMemoCase(Preset::RealTime, tUnormMemo.tex, false, L"UNORM r8 curLowBandTex must fail closed");
+			wc.AssertCleanLog("GpuBandMemoDimensionAndFormatMismatchFailClosedVisiblyZeroSilentFallback");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(GpuPrecomputeBandRingFrameWarmHitsBitExactDepthGuardCapacityArenaAndOwnerReset)
@@ -555,6 +621,7 @@ namespace TdV2Sota10BandMemoNs
 		TEST_METHOD(GpuPrecomputeBandRingFrameWarmHitsBitExactDepthGuardCapacityArenaAndOwnerReset)
 		{
 			WarpContext wc;
+			wc.AssertReady();
 			VpSkeleton::PlTexBackend backend(wc.gpu);
 
 			const int w = 64;
@@ -738,6 +805,8 @@ namespace TdV2Sota10BandMemoNs
 			Assert::IsTrue(warmEng.engine.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 200u, tF4.tex, full, 10, &arena));
 			{
 				WarpContext wc2;
+				wc2.AssertReady();
+				struct Dev2ReleaseGuard { pl_gpu g; TdV2GpuEngine& e; ~Dev2ReleaseGuard() { e.Release(g); } } dev2Release{ wc2.gpu, warmEng.engine };
 				VpSkeleton::PlTexBackend backend2(wc2.gpu);
 				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena2(backend2);
 				Assert::IsTrue(arena2.Reserve(VpSkeleton::PlanArena(
@@ -751,7 +820,9 @@ namespace TdV2Sota10BandMemoNs
 					L"Old-device bandRing_ entries must be cleared on ownerGpu_ transition");
 				Assert::IsTrue(warmEng.engine.HasWarmBandRingFrame(201u, tOnDev2.tex, 10, full));
 				warmEng.engine.Release(wc2.gpu);
+				wc2.AssertCleanLog("GpuPrecomputeBandRingFrameWarmHitsBitExactDepthGuardCapacityArenaAndOwnerReset_dev2");
 			}
+			wc.AssertCleanLog("GpuPrecomputeBandRingFrameWarmHitsBitExactDepthGuardCapacityArenaAndOwnerReset");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(GpuStage4OffOriginalShadowAndLiveOnPicturePassNegativeAndPositiveControls)
@@ -760,6 +831,7 @@ namespace TdV2Sota10BandMemoNs
 		TEST_METHOD(GpuStage4OffOriginalShadowAndLiveOnPicturePassNegativeAndPositiveControls)
 		{
 			WarpContext wc;
+			wc.AssertReady();
 			const int w = 64;
 			const int h = 48;
 			const int cw = w / 2;
@@ -1059,7 +1131,7 @@ namespace TdV2Sota10BandMemoNs
 					Assert::IsTrue(pl_tex_download(wc.gpu, &dl));
 				}
 				const double phaseCenterCode = static_cast<double>(yPhaseOut[static_cast<size_t>((h / 2) * w + (w / 2))]) / 64.0;
-				Assert::IsTrue(std::fabs(phaseCenterCode - 760.0) < 25.0,
+				Assert::IsTrue(std::fabs(phaseCenterCode - 760.0) <= 1.0,
 					FmtMsg("PROD-02: phasePicture perPictureOnly aliased Frame A luma instead of its own 760-code plane (got %.2f)", phaseCenterCode).c_str());
 
 				// Download Frame 4 main output and prove real interior pixel RMS error reduction (< 0.85 * input RMS error)!
@@ -1111,6 +1183,7 @@ namespace TdV2Sota10BandMemoNs
 				Assert::IsFalse(conn.HoldsGpuResources(), L"Release(gpu) must free 100% of Stage 4 GPU resources");
 				Assert::AreEqual(uint64_t(0), conn.AllocatedGpuBytes());
 			}
+			wc.AssertCleanLog("GpuStage4OffOriginalShadowAndLiveOnPicturePassNegativeAndPositiveControls");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(GpuStage4CroppedLetterboxAndRebasedFaceMaskAlignsWithoutBottomQuarterShutoff)
@@ -1122,6 +1195,7 @@ namespace TdV2Sota10BandMemoNs
 			// with a face strictly in the upper active band y=[16, 48) and degraded texture in the lower active band y=[48, 80).
 			// Both at native 128x96 and 2x-rebased 64x48 (crop y=[8, 40)), TD MUST protect the face band while actively repairing the bottom active band!
 			WarpContext wc;
+			wc.AssertReady();
 			const int fullW = 128, fullH = 96;
 			pl_fmt fmtY = pl_find_fmt(wc.gpu, PL_FMT_UNORM, 1, 16, 16,
 				static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_BLITTABLE));
@@ -1307,6 +1381,7 @@ namespace TdV2Sota10BandMemoNs
 					}
 				}
 			}
+			wc.AssertCleanLog("GpuStage4CroppedLetterboxAndRebasedFaceMaskAlignsWithoutBottomQuarterShutoff");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(GpuStage4SpareHostFullH0PrecomputesAheadWithoutEvictingPrevOrNextPeak)
@@ -1317,6 +1392,7 @@ namespace TdV2Sota10BandMemoNs
 			// PROD-13 GPU Proof: 6-slot codeRing + bandRing_ under FullH0 (E=4) with SpareHost post-present execution
 			// precomputes 4 ahead frames {t+1..t+4} while keeping {t-1, t, t+1} warm (liveFarthestMissing == false, FullH0 preserved!).
 			WarpContext wc;
+			wc.AssertReady();
 			const int w = 64, h = 48, cw = 32, ch = 24;
 			pl_fmt fmtY = pl_find_fmt(wc.gpu, PL_FMT_UNORM, 1, 16, 16,
 				static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
@@ -1442,6 +1518,7 @@ namespace TdV2Sota10BandMemoNs
 			}
 			Assert::IsTrue(g.c.SparePrecomputeRuns() >= 4u,
 				L"SpareHost must precompute ahead P13 bandRing_ frames");
+			wc.AssertCleanLog("GpuStage4SpareHostFullH0PrecomputesAheadWithoutEvictingPrevOrNextPeak");
 		}
 	};
 }

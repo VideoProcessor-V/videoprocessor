@@ -81,28 +81,79 @@ namespace TdV2Pass4RedNs
 		return ToLowerAscii(hay).find(ToLowerAscii(needle)) != std::string::npos;
 	}
 
+	static bool IsLibplaceboSlowTimingNote(std::string line)
+	{
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+			line.pop_back();
+		static const std::string kSlow = "(slow!)";
+		return line.compare(0, 6, "Spent ") == 0
+			&& line.find(" ms ") != std::string::npos
+			&& line.size() >= kSlow.size()
+			&& line.compare(line.size() - kSlow.size(), kSlow.size(), kSlow) == 0;
+	}
+
+	static void AssertCleanCapturedLog(const std::string& capturedLog, const char* context)
+	{
+		std::string remaining;
+		size_t pos = 0;
+		while (pos < capturedLog.size())
+		{
+			size_t nl = capturedLog.find('\n', pos);
+			if (nl == std::string::npos)
+				nl = capturedLog.size();
+			std::string line = capturedLog.substr(pos, nl - pos);
+			pos = (nl < capturedLog.size()) ? (nl + 1) : nl;
+			if (!line.empty() && !IsLibplaceboSlowTimingNote(line))
+			{
+				remaining += line;
+				remaining += "\n";
+			}
+		}
+		if (!remaining.empty())
+		{
+			const std::string msg = (context != nullptr ? (std::string(context) + ": ") : std::string())
+				+ "libplacebo logged warning/error:\n" + remaining;
+			Assert::Fail(std::wstring(msg.begin(), msg.end()).c_str());
+		}
+	}
+
 	struct WarpContext
 	{
+		std::string capturedLog;
 		pl_log log = nullptr;
 		pl_d3d11 d3d11 = nullptr;
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
 
+		static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+		{
+			if (priv != nullptr && msg != nullptr && level <= PL_LOG_WARN)
+			{
+				auto* self = static_cast<WarpContext*>(priv);
+				if (self->capturedLog.size() < 65536u)
+				{
+					self->capturedLog += msg;
+					self->capturedLog += "\n";
+				}
+			}
+		}
+
 		WarpContext()
 		{
 			pl_log_params lp = pl_log_default_params;
-			lp.log_level = PL_LOG_ERR;
+			lp.log_level = PL_LOG_WARN;
+			lp.log_cb = &WarpContext::OnPlLog;
+			lp.log_priv = this;
 			log = pl_log_create(PL_API_VER, &lp);
-			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+			if (log == nullptr) return;
 
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
 			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
-			Assert::IsNotNull(d3d11, L"pl_d3d11_create (WARP) failed");
+			if (d3d11 == nullptr) return;
 			gpu = d3d11->gpu;
-			Assert::IsNotNull(gpu, L"WARP pl_gpu is null");
+			if (gpu == nullptr) return;
 
 			dispatch = pl_dispatch_create(log, gpu);
-			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP");
 		}
 
 		~WarpContext()
@@ -111,10 +162,27 @@ namespace TdV2Pass4RedNs
 			if (d3d11) ::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (log) pl_log_destroy(&log);
 		}
+
+		void AssertReady() const
+		{
+			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+			Assert::IsNotNull(d3d11, L"pl_d3d11_create (WARP) failed");
+			Assert::IsNotNull(gpu, L"WARP pl_gpu is null");
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP");
+		}
+
+		void AssertCleanLog(const char* context = nullptr) const
+		{
+			AssertCleanCapturedLog(capturedLog, context);
+		}
+
+		WarpContext(const WarpContext&) = delete;
+		WarpContext& operator=(const WarpContext&) = delete;
 	};
 
 	struct HardwareNvidiaContext
 	{
+		std::string capturedLog;
 		pl_log log = nullptr;
 		IDXGIAdapter1* boundAdapter = nullptr;
 		pl_d3d11 d3d11 = nullptr;
@@ -123,11 +191,24 @@ namespace TdV2Pass4RedNs
 		std::string adapterDescription;
 		uint32_t vendorId = 0;
 
+		static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+		{
+			if (priv != nullptr && msg != nullptr && level <= PL_LOG_WARN)
+			{
+				auto* self = static_cast<HardwareNvidiaContext*>(priv);
+				if (self->capturedLog.size() < 65536u)
+				{
+					self->capturedLog += msg;
+					self->capturedLog += "\n";
+				}
+			}
+		}
+
 		bool TryInitHardwareNvidia(std::string& outReason)
 		{
-			IDXGIFactory1* factory = nullptr;
-			const HRESULT hrFac = CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory));
-			if (FAILED(hrFac) || factory == nullptr)
+			struct ComFactoryGuard { IDXGIFactory1* p = nullptr; ~ComFactoryGuard() { if (p) p->Release(); } } facGuard;
+			const HRESULT hrFac = CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&facGuard.p));
+			if (FAILED(hrFac) || facGuard.p == nullptr)
 			{
 				outReason = "CreateDXGIFactory1 failed";
 				return false;
@@ -136,11 +217,11 @@ namespace TdV2Pass4RedNs
 			IDXGIAdapter1* chosen = nullptr;
 			for (UINT idx = 0;; ++idx)
 			{
-				IDXGIAdapter1* cand = nullptr;
-				if (factory->EnumAdapters1(idx, &cand) == DXGI_ERROR_NOT_FOUND)
+				struct ComAdapterGuard { IDXGIAdapter1* p = nullptr; ~ComAdapterGuard() { if (p) p->Release(); } } candGuard;
+				if (facGuard.p->EnumAdapters1(idx, &candGuard.p) == DXGI_ERROR_NOT_FOUND)
 					break;
 				DXGI_ADAPTER_DESC1 desc{};
-				if (SUCCEEDED(cand->GetDesc1(&desc)))
+				if (SUCCEEDED(candGuard.p->GetDesc1(&desc)))
 				{
 					char utf8Name[256] = {};
 					WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, utf8Name, sizeof(utf8Name) - 1, nullptr, nullptr);
@@ -148,15 +229,14 @@ namespace TdV2Pass4RedNs
 					                  (desc.VendorId == 0x1414 && desc.DeviceId == 0x8C);
 					if (!isSw && desc.VendorId == 0x10DE)
 					{
-						chosen = cand;
+						chosen = candGuard.p;
+						candGuard.p = nullptr;
 						adapterDescription = utf8Name;
 						vendorId = desc.VendorId;
 						break;
 					}
 				}
-				cand->Release();
 			}
-			factory->Release();
 			if (chosen == nullptr)
 			{
 				outReason = "no non-software NVIDIA DXGI adapter (VendorId 0x10DE) found";
@@ -165,7 +245,9 @@ namespace TdV2Pass4RedNs
 			boundAdapter = chosen;
 
 			pl_log_params lp = pl_log_default_params;
-			lp.log_level = PL_LOG_ERR;
+			lp.log_level = PL_LOG_WARN;
+			lp.log_cb = &HardwareNvidiaContext::OnPlLog;
+			lp.log_priv = this;
 			log = pl_log_create(PL_API_VER, &lp);
 			if (log == nullptr)
 			{
@@ -203,6 +285,15 @@ namespace TdV2Pass4RedNs
 			if (boundAdapter) boundAdapter->Release();
 			if (log) pl_log_destroy(&log);
 		}
+
+		void AssertCleanLog(const char* context = nullptr) const
+		{
+			AssertCleanCapturedLog(capturedLog, context);
+		}
+
+		HardwareNvidiaContext() = default;
+		HardwareNvidiaContext(const HardwareNvidiaContext&) = delete;
+		HardwareNvidiaContext& operator=(const HardwareNvidiaContext&) = delete;
 	};
 
 	struct LumaGpuGuard
@@ -265,16 +356,16 @@ namespace TdV2Pass4RedNs
 		tp.storable = storable;
 		tp.host_writable = true;
 		tp.host_readable = readable;
-		pl_tex t = pl_tex_create(gpu, &tp);
-		Assert::IsNotNull(t, L"UploadR32Tex create failed");
+		TexGuard guard(gpu, pl_tex_create(gpu, &tp));
+		Assert::IsNotNull(guard.tex, L"UploadR32Tex create failed");
 		std::vector<float> buf(p.v.size());
 		for (size_t i = 0; i < p.v.size(); ++i)
 			buf[i] = static_cast<float>(p.v[i]);
 		pl_tex_transfer_params x{};
-		x.tex = t;
+		x.tex = guard.tex;
 		x.ptr = buf.data();
 		Assert::IsTrue(pl_tex_upload(gpu, &x), L"UploadR32Tex upload failed");
-		return TexGuard(gpu, t);
+		return guard;
 	}
 
 	static TexGuard CreateStorableTex(pl_gpu gpu, int w, int h, VpSkeleton::TexFormat fmt, bool readable = true)
@@ -303,8 +394,8 @@ namespace TdV2Pass4RedNs
 		tp.storable = false;
 		tp.host_writable = true;
 		tp.host_readable = false;
-		pl_tex t = pl_tex_create(gpu, &tp);
-		Assert::IsNotNull(t, L"UploadUvPairTex create failed");
+		TexGuard guard(gpu, pl_tex_create(gpu, &tp));
+		Assert::IsNotNull(guard.tex, L"UploadUvPairTex create failed");
 		std::vector<float> buf(cb.v.size() * 2u);
 		for (size_t i = 0; i < cb.v.size(); ++i)
 		{
@@ -312,10 +403,10 @@ namespace TdV2Pass4RedNs
 			buf[i * 2u + 1u] = static_cast<float>(cr.v[i]);
 		}
 		pl_tex_transfer_params x{};
-		x.tex = t;
+		x.tex = guard.tex;
 		x.ptr = buf.data();
 		Assert::IsTrue(pl_tex_upload(gpu, &x), L"UploadUvPairTex upload failed");
-		return TexGuard(gpu, t);
+		return guard;
 	}
 
 	static TdV2Plane DownloadR32Tex(pl_gpu gpu, pl_tex t)
@@ -2176,7 +2267,9 @@ public:
 	{
 		using namespace TdV2Pass4RedNs;
 		WarpContext ctx;
+		ctx.AssertReady();
 		RunPass4GpuParityAndSafetySuite(ctx.gpu, ctx.dispatch);
+		ctx.AssertCleanLog("Pass4_CpuVsGpuWarp_Parity_VramAccounting_AndBandRingNanSafety");
 	}
 
 	// =========================================================================
@@ -2202,6 +2295,7 @@ public:
 		const std::string banner = "[Pass4-HW-GPU] Running 1:1 CPU vs GPU parity on hardware adapter: " + hw.adapterDescription + "\n";
 		Logger::WriteMessage(banner.c_str());
 		RunPass4GpuParityAndSafetySuite(hw.gpu, hw.dispatch);
+		hw.AssertCleanLog("Pass4_CpuVsGpuHardware3050Ti_ParityAndVram");
 	}
 
 	// =========================================================================
@@ -2475,6 +2569,7 @@ public:
 		};
 
 		WarpContext wctx;
+		wctx.AssertReady();
 
 		// -----------------------------------------------------------------
 		// Part (a): K=2 symmetric cIvSeSq tie-break (min C_kk) + blurry-ref negative control
@@ -2746,8 +2841,542 @@ public:
 			Assert::IsTrue(diffVal <= 1e-3,
 				WMsg("Part (b) positive control: CPU/GPU parity must stay <= 1e-3 (got %.6f)", diffVal).c_str());
 		}
+		wctx.AssertCleanLog("Phase2C_K2NoisyAnchorTieBreak_And_K1PooledHilbertCap_WithNegativeControls");
 	}
 
+
+	BEGIN_TEST_METHOD_ATTRIBUTE(Phase3_T4_MinPeakDisocclusionVoter_EndToEndCpuAndGpuParity)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(Phase3_T4_MinPeakDisocclusionVoter_EndToEndCpuAndGpuParity)
+	{
+		using namespace TdV2;
+		using namespace TdV2::Gpu;
+
+		struct CheckedWarpCtx
+		{
+			std::string capturedLog;
+			pl_log log = nullptr;
+			pl_d3d11 d3d11 = nullptr;
+			pl_gpu gpu = nullptr;
+			pl_dispatch dispatch = nullptr;
+
+			static void LogCb(void* priv, enum pl_log_level level, const char* msg)
+			{
+				if (level > PL_LOG_WARN || !priv || !msg)
+					return;
+				const std::string s(msg);
+				if (s.find("Spent ") != std::string::npos &&
+				    s.find(" ms ") != std::string::npos &&
+				    s.find("(slow!)") != std::string::npos)
+					return;
+				auto* out = static_cast<std::string*>(priv);
+				if (!out->empty())
+					out->push_back('\n');
+				out->append(s);
+			}
+
+			CheckedWarpCtx()
+			{
+				pl_log_params lp = pl_log_default_params;
+				lp.log_level = PL_LOG_WARN;
+				lp.log_cb = &LogCb;
+				lp.log_priv = &capturedLog;
+				log = pl_log_create(PL_API_VER, &lp);
+				if (log != nullptr)
+				{
+					const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
+					d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
+					if (d3d11 != nullptr)
+					{
+						gpu = d3d11->gpu;
+						if (gpu != nullptr)
+							dispatch = pl_dispatch_create(log, gpu);
+					}
+				}
+			}
+
+			~CheckedWarpCtx()
+			{
+				if (dispatch != nullptr)
+					pl_dispatch_destroy(&dispatch);
+				if (d3d11 != nullptr)
+					::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
+				if (log != nullptr)
+					pl_log_destroy(&log);
+			}
+
+			void AssertReady() const
+			{
+				Assert::IsNotNull(log, L"pl_log_create failed");
+				Assert::IsNotNull(d3d11, L"pl_d3d11_create failed");
+				Assert::IsNotNull(gpu, L"d3d11->gpu is null");
+				Assert::IsNotNull(dispatch, L"pl_dispatch_create failed");
+			}
+
+			void AssertCleanLog() const
+			{
+				const std::wstring wmsg(capturedLog.begin(), capturedLog.end());
+				Assert::IsTrue(capturedLog.empty(),
+					(L"Unexpected libplacebo warning/error: " + wmsg).c_str());
+			}
+		};
+
+		struct LumaGuard
+		{
+			pl_gpu gpu = nullptr;
+			TdV2GpuEngine eng;
+			LumaGuard(pl_gpu g, const Config& c) : gpu(g), eng(c) {}
+			~LumaGuard() { eng.Release(gpu); }
+		};
+
+		struct TexGuard
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			explicit TexGuard(pl_gpu g) : gpu(g) {}
+			~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+		};
+
+		CheckedWarpCtx ctx;
+		ctx.AssertReady();
+
+		const int w = 64, h = 64;
+		const int cw = 4, ch = 4;
+		const ActiveRect full = ActiveRect::Full(w, h);
+		const CellMotionField stillMv = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+
+		const int cellPx = 16;
+		constexpr double kPiVal = 3.14159265358979323846;
+		auto makeDisoccScene = [&](double waveAmp, double mhScale, double fgCheckerAmp) -> TdV2Plane {
+			TdV2Plane p(w, h, 480.0);
+			for (int y = 0; y < h; ++y)
+			{
+				for (int x = 0; x < w; ++x)
+				{
+					const double sharedM = 480.0 + mhScale * 28.0 * std::sin(0.60 * x + 0.55 * y);
+					const double waveL = waveAmp * std::sin(2.0 * kPiVal * (static_cast<double>(x % cellPx) + 0.5) / static_cast<double>(cellPx));
+					const bool inCell11 = (x >= 16 && x < 32 && y >= 16 && y < 32);
+					const double checkerH = inCell11 ? ((((x + y) & 1) == 0 ? 1.0 : -1.0) * fgCheckerAmp) : 0.0;
+					p.at(x, y) = sharedM + (inCell11 ? waveL : 0.0) + checkerH;
+				}
+			}
+			return p;
+		};
+
+		const TdV2Plane fg720 = makeDisoccScene(65.0, 1.0, 95.0);
+		const TdV2Plane occPrev710 = makeDisoccScene(60.0, 1.0, 18.0);
+		const TdV2Plane bg320 = makeDisoccScene(0.0, 1.0, 20.0);
+		const TdV2Plane curBg = makeDisoccScene(0.0, 0.85, 20.0);
+
+		auto cell11MeanErr = [](const TdV2Plane& out, const TdV2Plane& target) -> double {
+			double s = 0.0;
+			int cnt = 0;
+			for (int y = 18; y < 30; ++y)
+				for (int x = 18; x < 30; ++x)
+				{
+					s += std::fabs(out.at(x, y) - target.at(x, y));
+					++cnt;
+				}
+			return cnt > 0 ? s / cnt : 0.0;
+		};
+
+		auto maxAbsDiff = [](const TdV2Plane& a, const TdV2Plane& b) -> double {
+			double m = 0.0;
+			for (size_t i = 0; i < a.v.size(); ++i)
+				m = (std::max)(m, std::fabs(a.v[i] - b.v[i]));
+			return m;
+		};
+
+		auto runSequence = [&](bool enableVoter, FrameProcessResult& outCpu, GpuProcessResult& outGpu,
+			GpuFrameOutput& outRawGo, StandInRegistry& outRawSi) {
+			Config cfg = MakePreset(Preset::RealTime, Mode::On);
+			cfg.enableNorm16RealTimeBands = false;
+			cfg.enableBandRingCache = false;
+			cfg.enableCarryForward = false;
+			cfg.enableAnchoredCarry = true;
+			cfg.enableDpbDetailBankV2 = true;
+			cfg.enableDpbAgreementVoter = enableVoter;
+			cfg.enableDpbNeighborhoodEnvelopeClamp = false;
+			cfg.enablePerCornerHuber = false;
+			cfg.enableEvidenceMotionGate = false;
+			cfg.enableFocusMapBokehGate = false;
+			cfg.enableA2eEmpiricalPrior = true;
+			cfg.enableEmpiricalBayesShrinkage = false;
+			cfg.enableAsymmetricBlindC = true;
+			cfg.pixelBoundKappa = 3.0;
+
+			VpSkeleton::PlTexBackend backend(ctx.gpu);
+			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+			Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
+				TdV2GpuEngine::ArenaRequestsForConfig(ctx.gpu, w, h, cfg), VpSkeleton::Tier::T2)));
+
+			// seq = 1: Confirmed Peak seeding DPB anchor (fg720 in cell (1,1))
+			FrameProcessInput in0{};
+			in0.seq = 1;
+			in0.isConfirmedPeak = true;
+			in0.frameRole = QualityPattern::FrameRole::Peak;
+			in0.receivedY = fg720;
+			in0.hasCleanSplit = true;
+			in0.cleanY = fg720;
+			in0.hasStepPrior = true;
+			in0.estimatedStepDelta = 56.0;
+
+			// seq = 2: Intermediate carry hop advancing anchorAge to 1 -> 2
+			FrameProcessInput in1{};
+			in1.seq = 2;
+			in1.isConfirmedPeak = false;
+			in1.frameRole = QualityPattern::FrameRole::NonReference;
+			in1.receivedY = fg720;
+			in1.hasCleanSplit = true;
+			in1.cleanY = fg720;
+			in1.prevPeak = { &fg720, &stillMv, false };
+			in1.hasCarryMotion = true;
+			in1.carryMotion = stillMv;
+			in1.hasAnchorComposedMotion = true;
+			in1.anchorComposedMotion = stillMv;
+			in1.hasStepPrior = true;
+			in1.estimatedStepDelta = 56.0;
+
+			// seq = 3 (anchorAge == 2): Disoccluded cell (1,1) = curBg, occluded prevPeak = occPrev710, matching nextPeak = bg320, stale DPB anchor = fg720
+			FrameProcessInput in2{};
+			in2.seq = 3;
+			in2.isConfirmedPeak = false;
+			in2.frameRole = QualityPattern::FrameRole::NonReference;
+			in2.receivedY = curBg;
+			in2.hasCleanSplit = true;
+			in2.cleanY = curBg;
+			in2.prevPeak = { &occPrev710, &stillMv, false };
+			in2.nextPeak = { &bg320, &stillMv, false };
+			in2.hasCarryMotion = true;
+			in2.carryMotion = stillMv;
+			in2.hasAnchorComposedMotion = true;
+			in2.anchorComposedMotion = stillMv;
+			in2.hasStepPrior = true;
+			in2.estimatedStepDelta = 56.0;
+
+			TdV2ReferenceEngine cpuEng(cfg);
+			(void)cpuEng.ProcessFrame(in0);
+			(void)cpuEng.ProcessFrame(in1);
+			outCpu = cpuEng.ProcessFrame(in2);
+
+			LumaGuard gpuEng(ctx.gpu, cfg);
+			arena.BeginFrame();
+			(void)gpuEng.eng.ProcessFrame(ctx.gpu, ctx.dispatch, in0, &arena);
+			arena.BeginFrame();
+			(void)gpuEng.eng.ProcessFrame(ctx.gpu, ctx.dispatch, in1, &arena);
+			arena.BeginFrame();
+			outGpu = gpuEng.eng.ProcessFrame(ctx.gpu, ctx.dispatch, in2, &arena);
+			Assert::IsTrue(!outGpu.outputY.Empty() && !outGpu.scratchShort, L"ProcessFrame GPU must succeed");
+
+			// Also verify PROD-23 counter summary on live ProcessFrameGpu with readbackCellDiagnostics = false!
+			LumaGuard gpuRaw(ctx.gpu, cfg);
+			auto uploadR32 = [&](const TdV2Plane& pl, TexGuard& tg) {
+				std::vector<float> buf(pl.v.size());
+				for (size_t i = 0; i < pl.v.size(); ++i) buf[i] = static_cast<float>(pl.v[i]);
+				pl_tex_params tp{};
+				tp.w = w; tp.h = h;
+				tp.format = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
+				tp.sampleable = true; tp.storable = true; tp.host_writable = true; tp.host_readable = true;
+				tg.tex = pl_tex_create(ctx.gpu, &tp);
+				Assert::IsNotNull(tg.tex);
+				pl_tex_transfer_params xp{};
+				xp.tex = tg.tex; xp.ptr = buf.data(); xp.row_pitch = static_cast<size_t>(w) * sizeof(float);
+				Assert::IsTrue(pl_tex_upload(ctx.gpu, &xp));
+			};
+			TexGuard tFg(ctx.gpu), tOcc(ctx.gpu), tBg(ctx.gpu), tCurBg(ctx.gpu), tOut(ctx.gpu);
+			uploadR32(fg720, tFg);
+			uploadR32(occPrev710, tOcc);
+			uploadR32(bg320, tBg);
+			uploadR32(curBg, tCurBg);
+			{
+				pl_tex_params tp{};
+				tp.w = w; tp.h = h;
+				tp.format = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
+				tp.sampleable = true; tp.storable = true; tp.host_readable = true;
+				tOut.tex = pl_tex_create(ctx.gpu, &tp);
+				Assert::IsNotNull(tOut.tex);
+			}
+			GpuFrameInput g0{};
+			g0.seq = 1; g0.w = w; g0.h = h; g0.activeRect = full;
+			g0.isConfirmedPeak = true; g0.frameRole = QualityPattern::FrameRole::Peak;
+			g0.receivedYTex = tFg.tex; g0.cleanYTex = tFg.tex; g0.hasCleanSplit = true;
+			g0.hasStepPrior = true; g0.estimatedStepDelta = 56.0;
+			GpuFrameOutput go0{}; go0.outputYTex = tOut.tex; go0.readbackCellDiagnostics = false;
+			arena.BeginFrame();
+			Assert::IsTrue(gpuRaw.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, g0, go0, &arena) && go0.succeeded);
+
+			GpuFrameInput g1 = g0;
+			g1.seq = 2; g1.isConfirmedPeak = false; g1.frameRole = QualityPattern::FrameRole::NonReference;
+			g1.prevPeak.cleanTex = tFg.tex; g1.prevPeak.motion = &stillMv;
+			g1.hasCarryMotion = true; g1.carryMotion = stillMv;
+			g1.hasAnchorComposedMotion = true; g1.anchorComposedMotion = stillMv;
+			GpuFrameOutput go1{}; go1.outputYTex = tOut.tex; go1.readbackCellDiagnostics = false;
+			arena.BeginFrame();
+			Assert::IsTrue(gpuRaw.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, g1, go1, &arena) && go1.succeeded);
+
+			GpuFrameInput g2 = g1;
+			g2.seq = 3;
+			g2.receivedYTex = tCurBg.tex; g2.cleanYTex = tCurBg.tex;
+			g2.prevPeak.cleanTex = tOcc.tex; g2.prevPeak.motion = &stillMv;
+			g2.nextPeak.cleanTex = tBg.tex; g2.nextPeak.motion = &stillMv;
+			outRawGo = {};
+			outRawGo.outputYTex = tOut.tex;
+			outRawGo.readbackCellDiagnostics = false;
+			outRawSi = {};
+			arena.BeginFrame();
+			Assert::IsTrue(gpuRaw.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, g2, outRawGo, &arena, &outRawSi) && outRawGo.succeeded);
+		};
+
+		FrameProcessResult cpuOn{}, cpuOff{};
+		GpuProcessResult gpuOn{}, gpuOff{};
+		GpuFrameOutput rawGoOn{}, rawGoOff{};
+		StandInRegistry rawSiOn{}, rawSiOff{};
+
+		runSequence(true, cpuOn, gpuOn, rawGoOn, rawSiOn);
+		runSequence(false, cpuOff, gpuOff, rawGoOff, rawSiOff);
+
+		Assert::IsTrue(cpuOn.voterCarryVetoCells >= 1u, L"T4 voter enabled: CPU must veto >= 1 disoccluded stale-carry cell");
+		Assert::IsTrue(gpuOn.voterCarryVetoCells >= 1u, L"T4 voter enabled: GPU must veto >= 1 disoccluded stale-carry cell");
+		Assert::IsTrue(rawGoOn.voterCarryVetoCells >= 1u && rawSiOn.IsActive(StandInKind::VoterCarryVetoed),
+			L"PROD-23: RealTime GPU counter summary (readbackCellDiagnostics=false) must report voterCarryVetoCells >= 1 and StandInKind::VoterCarryVetoed");
+		Assert::IsTrue(maxAbsDiff(cpuOn.outputY, gpuOn.outputY) <= 1e-3,
+			L"T4 voter enabled: CPU==GPU parity must stay <= 1e-3");
+		Assert::IsTrue(cell11MeanErr(cpuOn.outputY, bg320) < 4.0 && cell11MeanErr(gpuOn.outputY, bg320) < 4.0,
+			L"T4 voter enabled: disoccluded cell (1,1) mean error must stay < 4.0 codes");
+
+		// Rule-3 negative control: enableDpbAgreementVoter = false lets stale carry contaminate cell (1,1) by > 15.0 codes.
+		Assert::AreEqual(size_t(0u), cpuOff.voterCarryVetoCells, L"Negative control: voter OFF must report 0 vetoed cells on CPU");
+		Assert::AreEqual(size_t(0u), rawGoOff.voterCarryVetoCells, L"Negative control: voter OFF must report 0 vetoed cells on GPU");
+		Assert::IsFalse(rawSiOff.IsActive(StandInKind::VoterCarryVetoed), L"Negative control: voter OFF must not engage VoterCarryVetoed");
+		Assert::IsTrue(cell11MeanErr(cpuOff.outputY, bg320) > 15.0 && cell11MeanErr(gpuOff.outputY, bg320) > 15.0,
+			L"Negative control: voter OFF must allow stale DPB anchor carry to contaminate disoccluded cell (1,1) by > 15.0 codes");
+
+		ctx.AssertCleanLog();
+	}
+
+	BEGIN_TEST_METHOD_ATTRIBUTE(Phase3_GopEpochNegativeControl_And_RealTimeLmOnlyGpuParity)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(Phase3_GopEpochNegativeControl_And_RealTimeLmOnlyGpuParity)
+	{
+		using namespace TdV2;
+		using namespace TdV2::Gpu;
+
+		// 1. GOP-epoch same-input negative control: without FrameRole::Peak, 6 x hiPrior (1.00) outvotes 2 x loPrior (0.12).
+		{
+			EmpiricalOwnErrorPrior hiPrior, loPrior, emptyPrior;
+			hiPrior.valid = true;
+			loPrior.valid = true;
+			for (int b = 0; b < 3; ++b)
+			{
+				for (int ac = 0; ac < kA2eActivityClasses; ++ac)
+				{
+					hiPrior.U[b][ac] = 1.00;
+					hiPrior.cellCount[b][ac] = 32;
+					loPrior.U[b][ac] = 0.12;
+					loPrior.cellCount[b][ac] = 32;
+				}
+			}
+
+			A2ePriorHistory histNoPeak, histWithPeak;
+			for (int i = 0; i < 6; ++i)
+			{
+				histNoPeak.ApplyCapAndRecord(hiPrior, QualityPattern::FrameRole::NonReference, 60.0, false, false);
+				histWithPeak.ApplyCapAndRecord(hiPrior, QualityPattern::FrameRole::NonReference, 60.0, false, false);
+			}
+			histWithPeak.ApplyCapAndRecord(emptyPrior, QualityPattern::FrameRole::Peak, 60.0, false, false);
+			for (int i = 0; i < 2; ++i)
+			{
+				histNoPeak.ApplyCapAndRecord(loPrior, QualityPattern::FrameRole::NonReference, 60.0, false, false);
+				histWithPeak.ApplyCapAndRecord(loPrior, QualityPattern::FrameRole::NonReference, 60.0, false, false);
+			}
+			const EmpiricalOwnErrorPrior heldNoPeak = histNoPeak.ApplyCapAndRecord(emptyPrior, QualityPattern::FrameRole::NonReference, 60.0, false, false);
+			const EmpiricalOwnErrorPrior heldWithPeak = histWithPeak.ApplyCapAndRecord(emptyPrior, QualityPattern::FrameRole::NonReference, 60.0, false, false);
+			Assert::IsTrue(heldNoPeak.valid && heldNoPeak.heldFromHistory);
+			Assert::IsTrue(heldNoPeak.ForBandClass(1, 1) >= 0.95,
+				L"No-Peak negative control: 6 hiPrior entries must keep rolling median >= 0.95");
+			Assert::IsTrue(heldWithPeak.ForBandClass(1, 1) <= 0.20,
+				L"Confirmed Peak GOP-epoch reset must lower rolling median to <= 0.20");
+		}
+
+		// 2. RealTime realTimeLmOnly CPU==GPU WARP parity + Nyquist (pi, pi) checkerboard grain-passthrough control.
+		struct CheckedWarpCtx
+		{
+			std::string capturedLog;
+			pl_log log = nullptr;
+			pl_d3d11 d3d11 = nullptr;
+			pl_gpu gpu = nullptr;
+			pl_dispatch dispatch = nullptr;
+
+			static void LogCb(void* priv, enum pl_log_level level, const char* msg)
+			{
+				if (level > PL_LOG_WARN || !priv || !msg)
+					return;
+				const std::string s(msg);
+				if (s.find("Spent ") != std::string::npos &&
+				    s.find(" ms ") != std::string::npos &&
+				    s.find("(slow!)") != std::string::npos)
+					return;
+				auto* out = static_cast<std::string*>(priv);
+				if (!out->empty())
+					out->push_back('\n');
+				out->append(s);
+			}
+
+			CheckedWarpCtx()
+			{
+				pl_log_params lp = pl_log_default_params;
+				lp.log_level = PL_LOG_WARN;
+				lp.log_cb = &LogCb;
+				lp.log_priv = &capturedLog;
+				log = pl_log_create(PL_API_VER, &lp);
+				if (log != nullptr)
+				{
+					const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
+					d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
+					if (d3d11 != nullptr)
+					{
+						gpu = d3d11->gpu;
+						if (gpu != nullptr)
+							dispatch = pl_dispatch_create(log, gpu);
+					}
+				}
+			}
+
+			~CheckedWarpCtx()
+			{
+				if (dispatch != nullptr)
+					pl_dispatch_destroy(&dispatch);
+				if (d3d11 != nullptr)
+					::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
+				if (log != nullptr)
+					pl_log_destroy(&log);
+			}
+
+			void AssertReady() const
+			{
+				Assert::IsNotNull(log, L"pl_log_create failed");
+				Assert::IsNotNull(d3d11, L"pl_d3d11_create failed");
+				Assert::IsNotNull(gpu, L"d3d11->gpu is null");
+				Assert::IsNotNull(dispatch, L"pl_dispatch_create failed");
+			}
+
+			void AssertCleanLog() const
+			{
+				const std::wstring wmsg(capturedLog.begin(), capturedLog.end());
+				Assert::IsTrue(capturedLog.empty(),
+					(L"Unexpected libplacebo warning/error: " + wmsg).c_str());
+			}
+		};
+
+		struct LumaGuard
+		{
+			pl_gpu gpu = nullptr;
+			TdV2GpuEngine eng;
+			LumaGuard(pl_gpu g, const Config& c) : gpu(g), eng(c) {}
+			~LumaGuard() { eng.Release(gpu); }
+		};
+
+		CheckedWarpCtx ctx;
+		ctx.AssertReady();
+
+		const int w = 64, h = 64;
+		TdV2Plane cleanPeak(w, h), pk1(w, h), pk2(w, h), blurredCur(w, h), recCurWithChecker(w, h);
+		std::mt19937 rngLm(4242u);
+		std::normal_distribution<double> pkNoise(0.0, 0.35);
+		const double checkerAmp = 10.0;
+		for (int y = 0; y < h; ++y)
+		{
+			for (int x = 0; x < w; ++x)
+			{
+				const double m = 512.0 + 52.0 * std::sin(0.45 * x) * std::cos(0.40 * y);
+				const double checker = (((x + y) & 1) == 0) ? checkerAmp : -checkerAmp;
+				const double orthoChecker = ((x & 1) == 0) ? (1.2 * checkerAmp) : (-1.2 * checkerAmp);
+				cleanPeak.at(x, y) = m;
+				pk1.at(x, y) = m + orthoChecker + pkNoise(rngLm);
+				pk2.at(x, y) = m + orthoChecker + pkNoise(rngLm);
+				blurredCur.at(x, y) = 512.0 + 16.0 * std::sin(0.45 * x) * std::cos(0.40 * y);
+				recCurWithChecker.at(x, y) = blurredCur.at(x, y) + checker;
+			}
+		}
+
+		const CellMotionField stillMv = CellMotionField::Uniform(4, 4, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+		Config rtCfg = MakePreset(Preset::RealTime, Mode::On);
+		rtCfg.enableNorm16RealTimeBands = false;
+		rtCfg.realTimeLmOnly = true;
+		rtCfg.pixelBoundKappa = 2.0;
+
+		FrameProcessInput in{};
+		in.seq = 1;
+		in.receivedY = recCurWithChecker;
+		in.hasCleanSplit = true;
+		in.cleanY = blurredCur;
+		in.prevPeak.cleanPlane = &pk1;
+		in.prevPeak.motion = &stillMv;
+		in.nextPeak.cleanPlane = &pk2;
+		in.nextPeak.motion = &stillMv;
+
+		VpSkeleton::PlTexBackend backend(ctx.gpu);
+		VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+		Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
+			TdV2GpuEngine::ArenaRequestsForConfig(ctx.gpu, w, h, rtCfg), VpSkeleton::Tier::T2)));
+
+		const FrameProcessResult cpuRes = TdV2ReferenceEngine(rtCfg).ProcessFrame(in);
+		LumaGuard gpuEng(ctx.gpu, rtCfg);
+		arena.BeginFrame();
+		const GpuProcessResult gpuRes = gpuEng.eng.ProcessFrame(ctx.gpu, ctx.dispatch, in, &arena);
+		Assert::IsTrue(!gpuRes.outputY.Empty() && !gpuRes.scratchShort, L"realTimeLmOnly GPU ProcessFrame must succeed");
+		Assert::IsTrue(cpuRes.realTimeLmOnlyActive && gpuRes.realTimeLmOnlyActive,
+			L"realTimeLmOnlyActive must be true on both CPU and GPU");
+
+		double maxDiff = 0.0;
+		double mseIn = 0.0, mseOut = 0.0;
+		double checkerDotIn = 0.0, checkerDotLm = 0.0;
+		for (int y = 0; y < h; ++y)
+		{
+			for (int x = 0; x < w; ++x)
+			{
+				const double checker = (((x + y) & 1) == 0) ? checkerAmp : -checkerAmp;
+				const double targetWithChecker = cleanPeak.at(x, y) + checker;
+				maxDiff = (std::max)(maxDiff, std::fabs(cpuRes.outputY.at(x, y) - gpuRes.outputY.at(x, y)));
+				const double d0 = recCurWithChecker.at(x, y) - targetWithChecker;
+				const double d1 = gpuRes.outputY.at(x, y) - targetWithChecker;
+				mseIn += d0 * d0;
+				mseOut += d1 * d1;
+				const double sign = (((x + y) & 1) == 0) ? 1.0 : -1.0;
+				checkerDotIn += recCurWithChecker.at(x, y) * sign;
+				checkerDotLm += gpuRes.outputY.at(x, y) * sign;
+			}
+		}
+		Assert::IsTrue(maxDiff <= 1e-3, L"realTimeLmOnly CPU==GPU parity must stay <= 1e-3");
+		double psnrIn = 0.0, psnrOut = 0.0;
+		ComputePsnrDb(mseIn / cleanPeak.v.size(), 1023.0, psnrIn);
+		ComputePsnrDb(mseOut / cleanPeak.v.size(), 1023.0, psnrOut);
+		Assert::IsTrue(psnrOut - psnrIn >= 1.2, L"realTimeLmOnly GPU PSNR restoration must remain >= +1.2 dB");
+
+		const double lmRetention = checkerDotLm / (std::max)(1e-9, checkerDotIn);
+		Assert::IsTrue(std::fabs(lmRetention - 1.0) <= 1e-3,
+			L"realTimeLmOnly must preserve ~100% of Nyquist (pi, pi) checkerboard own grain");
+
+		// Rule-3 negative control: unguarded realTimeLmOnly = false with leaked grain in cleanY and retainedGrainVar = 0 wipes > 40% of Nyquist checkerboard.
+		Config negCfg = rtCfg;
+		negCfg.realTimeLmOnly = false;
+		FrameProcessInput negIn = in;
+		negIn.hasCleanSplit = true;
+		negIn.cleanY = recCurWithChecker;
+		negIn.retainedGrainVar.assign(16u, 0.0);
+		const FrameProcessResult negRes = TdV2ReferenceEngine(negCfg).ProcessFrame(negIn);
+		double checkerDotNeg = 0.0;
+		for (int y = 0; y < h; ++y)
+			for (int x = 0; x < w; ++x)
+				checkerDotNeg += negRes.outputY.at(x, y) * ((((x + y) & 1) == 0) ? 1.0 : -1.0);
+		const double negRetention = checkerDotNeg / (std::max)(1e-9, checkerDotIn);
+		Assert::IsTrue(negRetention < 0.60,
+			L"Negative control: unguarded realTimeLmOnly=false with retainedGrainVar=0 must wipe >40% of Nyquist checkerboard");
+
+		ctx.AssertCleanLog();
+	}
 };
 
 } // namespace Tests

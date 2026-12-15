@@ -24,6 +24,7 @@
 
 #include <libplacebo/d3d11.h>
 #include <VP-V/tests/support/SharedTestPlCache.h>
+#include "TdV2ChromaFp32ParityBound.h"
 #include <libplacebo/dispatch.h>
 #include <libplacebo/log.h>
 
@@ -57,29 +58,58 @@ namespace TdV2Sota8HomographyNs
 
 	constexpr double kPi = 3.14159265358979323846;
 
+	static bool IsLibplaceboSlowTimingNote(std::string line)
+	{
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+			line.pop_back();
+		static const std::string kSlow = "(slow!)";
+		return line.compare(0, 6, "Spent ") == 0
+			&& line.find(" ms ") != std::string::npos
+			&& line.size() >= kSlow.size()
+			&& line.compare(line.size() - kSlow.size(), kSlow.size(), kSlow) == 0;
+	}
+
 	struct WarpContext
 	{
+		std::string capturedLog;
 		pl_log log = nullptr;
 		pl_d3d11 d3d11 = nullptr;
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
 
+		static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+		{
+			if (priv != nullptr && msg != nullptr && level <= PL_LOG_WARN)
+			{
+				auto* self = static_cast<WarpContext*>(priv);
+				if (self->capturedLog.size() < 65536u)
+				{
+					self->capturedLog += msg;
+					self->capturedLog += "\n";
+				}
+			}
+		}
+
 		WarpContext()
 		{
 			pl_log_params lp = pl_log_default_params;
-			lp.log_level = PL_LOG_ERR;
+			lp.log_level = PL_LOG_WARN;
+			lp.log_cb = &WarpContext::OnPlLog;
+			lp.log_priv = this;
 			log = pl_log_create(PL_API_VER, &lp);
-			Assert::IsNotNull(log);
+			if (log == nullptr)
+				return;
 
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
 			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
-			Assert::IsNotNull(d3d11);
+			if (d3d11 == nullptr)
+				return;
 
 			gpu = d3d11->gpu;
-			Assert::IsNotNull(gpu);
+			if (gpu == nullptr)
+				return;
 
 			dispatch = pl_dispatch_create(log, gpu);
-			Assert::IsNotNull(dispatch);
 		}
 
 		~WarpContext()
@@ -90,6 +120,39 @@ namespace TdV2Sota8HomographyNs
 				::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (log != nullptr)
 				pl_log_destroy(&log);
+		}
+
+		void AssertReady() const
+		{
+			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+			Assert::IsNotNull(d3d11, L"pl_d3d11_create failed on WARP");
+			Assert::IsNotNull(gpu, L"pl_d3d11->gpu is null");
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP");
+		}
+
+		void AssertCleanLog(const char* context = nullptr) const
+		{
+			std::string remaining;
+			size_t pos = 0;
+			while (pos < capturedLog.size())
+			{
+				size_t nl = capturedLog.find('\n', pos);
+				if (nl == std::string::npos)
+					nl = capturedLog.size();
+				std::string line = capturedLog.substr(pos, nl - pos);
+				pos = (nl < capturedLog.size()) ? (nl + 1) : nl;
+				if (!line.empty() && !IsLibplaceboSlowTimingNote(line))
+				{
+					remaining += line;
+					remaining += "\n";
+				}
+			}
+			if (!remaining.empty())
+			{
+				const std::string msg = (context != nullptr ? (std::string(context) + ": ") : std::string())
+					+ "libplacebo logged warning/error:\n" + remaining;
+				Assert::Fail(std::wstring(msg.begin(), msg.end()).c_str());
+			}
 		}
 
 		WarpContext(const WarpContext&) = delete;
@@ -348,6 +411,14 @@ namespace TdV2Sota8HomographyNs
 		return true;
 	}
 
+	static double MaxAbsDiffFull(const TdV2Plane& a, const TdV2Plane& b)
+	{
+		double mx = 0.0;
+		for (size_t i = 0; i < a.v.size(); ++i)
+			mx = (std::max)(mx, std::fabs(a.v[i] - b.v[i]));
+		return mx;
+	}
+
 	static double RmsDiffFull(const TdV2Plane& a, const TdV2Plane& b)
 	{
 		double sumSq = 0.0;
@@ -406,6 +477,7 @@ namespace TdV2Sota8HomographyNs
 		TEST_METHOD(GpuAndCpuLumaHomographyEliminatesZoomRotationTileSeamsWhilePreservingObjectMvs)
 		{
 			WarpContext wc;
+			wc.AssertReady();
 			VpSkeleton::PlTexBackend backend(wc.gpu);
 
 			const int w = 96;
@@ -533,6 +605,7 @@ namespace TdV2Sota8HomographyNs
 				Assert::IsTrue(objGpuWithH < 0.55 * objGpuMis && objCpuWithH < 0.55 * objCpuMis,
 					FmtMsg("Object preservation vs mislabeled negative control failed: objWithH=%.4f objMis=%.4f", objGpuWithH, objGpuMis).c_str());
 			}
+			wc.AssertCleanLog("GpuAndCpuLumaHomographyEliminatesZoomRotationTileSeamsWhilePreservingObjectMvs");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(GpuAndCpuChromaHomographySited420WarpEliminatesSeamsAndPreservesObjectMvs)
@@ -541,6 +614,7 @@ namespace TdV2Sota8HomographyNs
 		TEST_METHOD(GpuAndCpuChromaHomographySited420WarpEliminatesSeamsAndPreservesObjectMvs)
 		{
 			WarpContext wc;
+			wc.AssertReady();
 			const int lumaW = 96;
 			const int lumaH = 64;
 			const int cw = lumaW / 16;
@@ -631,8 +705,18 @@ namespace TdV2Sota8HomographyNs
 			const ChromaGpuProcessResult gWithH = gpuWithH.engine.ProcessChromaPlanes(wc.gpu, wc.dispatch, inWithH, &arena, nullptr);
 			Assert::IsTrue(gNoH.succeeded && gWithH.succeeded);
 
-			Assert::IsTrue(RmsDiffFull(cWithH.outputCb, gWithH.outputCb) < 1e-2,
-				FmtMsg("Chroma homography CPU vs GPU diff=%.5f", RmsDiffFull(cWithH.outputCb, gWithH.outputCb)).c_str());
+			const double chBound = Tests::TdV2ChromaParity::DerivedChromaFp32ParityBound(
+				2,
+				Tests::TdV2ChromaParity::ChromaStatsOf({ &delivDegCb, &delivDegCr, &codedPrevCb, &codedPrevCr, &codedNextCb, &codedNextCr }),
+				Tests::TdV2ChromaParity::ChromaPooledCellSamples(cfg, 2, 2));
+			Assert::IsTrue(MaxAbsDiffFull(cWithH.outputCb, gWithH.outputCb) <= chBound,
+				FmtMsg("Chroma homography Cb CPU vs GPU maxDiff=%.5f bound=%.5f", MaxAbsDiffFull(cWithH.outputCb, gWithH.outputCb), chBound).c_str());
+			Assert::IsTrue(MaxAbsDiffFull(cWithH.outputCr, gWithH.outputCr) <= chBound,
+				FmtMsg("Chroma homography Cr CPU vs GPU maxDiff=%.5f bound=%.5f", MaxAbsDiffFull(cWithH.outputCr, gWithH.outputCr), chBound).c_str());
+			Assert::IsTrue(MaxAbsDiffFull(cNoH.outputCb, gNoH.outputCb) <= chBound,
+				FmtMsg("Chroma no-homography Cb CPU vs GPU maxDiff=%.5f bound=%.5f", MaxAbsDiffFull(cNoH.outputCb, gNoH.outputCb), chBound).c_str());
+			Assert::IsTrue(MaxAbsDiffFull(cNoH.outputCr, gNoH.outputCr) <= chBound,
+				FmtMsg("Chroma no-homography Cr CPU vs GPU maxDiff=%.5f bound=%.5f", MaxAbsDiffFull(cNoH.outputCr, gNoH.outputCr), chBound).c_str());
 
 			const double bgCpuNoH = ComputeCameraBgRmse(cNoH.outputCb, delivTargetCb, 8, 0);
 			const double bgCpuWithH = ComputeCameraBgRmse(cWithH.outputCb, delivTargetCb, 8, 0);
@@ -647,6 +731,7 @@ namespace TdV2Sota8HomographyNs
 			const double objGpuWithH = ComputeObjectCoreRmse(gWithH.outputCb, delivTargetCb);
 			Assert::IsTrue(objGpuWithH <= objGpuNoH + 0.08 && objGpuWithH >= objGpuNoH - 1.0,
 				FmtMsg("Chroma Object cell MVs altered by cameraHomography: withH=%.4f noH=%.4f", objGpuWithH, objGpuNoH).c_str());
+			wc.AssertCleanLog("GpuAndCpuChromaHomographySited420WarpEliminatesSeamsAndPreservesObjectMvs");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(GpuAndCpuHomographySingularAndNonFiniteFailClosedVisibly)
@@ -655,6 +740,7 @@ namespace TdV2Sota8HomographyNs
 		TEST_METHOD(GpuAndCpuHomographySingularAndNonFiniteFailClosedVisibly)
 		{
 			WarpContext wc;
+			wc.AssertReady();
 			const int w = 96;
 			const int h = 64;
 			const int cw = w / 16;
@@ -776,6 +862,7 @@ namespace TdV2Sota8HomographyNs
 				Assert::IsTrue(gcRes.nonFiniteCells > 0, L"GPU chroma silently swallowed degenerate homography (nonFiniteCells == 0)");
 				Assert::IsTrue(gpuChSt.IsActive(StandInKind::NonFiniteClosure), L"GPU chroma failed to engage NonFiniteClosure on degenerate homography");
 			}
+			wc.AssertCleanLog("GpuAndCpuHomographySingularAndNonFiniteFailClosedVisibly");
 		}
 	};
 }
