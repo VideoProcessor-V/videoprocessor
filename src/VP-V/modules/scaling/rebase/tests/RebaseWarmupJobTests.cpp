@@ -14,6 +14,7 @@
 
 #include <VP-V/modules/scaling/rebase/RebaseOwnerFills.h>
 #include <VP-V/modules/scaling/rebase/RebaseWarmupJob.h>
+#include <VP-V/core/WarmCacheMarker.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 
 #include <libplacebo/cache.h>
@@ -568,14 +569,36 @@ namespace VideoProcessorTest
 		{
 			pl_log_params lp{};
 			lp.log_level = PL_LOG_WARN;
-			pl_log log = pl_log_create(PL_API_VER, &lp);
+			struct ScopedLog
+			{
+				pl_log l = nullptr;
+				~ScopedLog() { if (l) pl_log_destroy(&l); }
+			} logGuard{ pl_log_create(PL_API_VER, &lp) };
+			pl_log log = logGuard.l;
 			Assert::IsNotNull(log);
 
 			std::string devName;
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams(&devName);
-			pl_d3d11 d3d11 = pl_d3d11_create(log, &dp);
+			struct ScopedD3D11
+			{
+				pl_d3d11 d = nullptr;
+				~ScopedD3D11() { if (d) pl_d3d11_destroy(&d); }
+			} d3d11Guard{ pl_d3d11_create(log, &dp) };
+			pl_d3d11 d3d11 = d3d11Guard.d;
 			Assert::IsNotNull(d3d11, L"Could not create WARP/hardware D3D11 libplacebo device");
 			pl_gpu gpu = d3d11->gpu;
+
+			struct ScopedTex
+			{
+				pl_gpu g = nullptr;
+				pl_tex t = nullptr;
+				~ScopedTex() { if (t && g) pl_tex_destroy(g, &t); }
+			};
+			struct ScopedCache
+			{
+				pl_cache c = nullptr;
+				~ScopedCache() { if (c) pl_cache_destroy(&c); }
+			};
 
 			const int sw = 128, sh = 128;
 			std::vector<uint16_t> yData(static_cast<size_t>(sw) * sh, static_cast<uint16_t>(512u << 6));
@@ -587,31 +610,15 @@ namespace VideoProcessorTest
 			pl_tex_params tp{};
 			tp.w = sw; tp.h = sh; tp.format = pl_find_named_fmt(gpu, "rgba16f"); tp.renderable = true;
 
-			pl_tex yTex = pl_tex_create(gpu, &yp);
-			pl_tex uvTex = pl_tex_create(gpu, &uvp);
-			pl_tex tgtTex = pl_tex_create(gpu, &tp);
+			ScopedTex yTexGuard{ gpu, pl_tex_create(gpu, &yp) };
+			ScopedTex uvTexGuard{ gpu, pl_tex_create(gpu, &uvp) };
+			ScopedTex tgtTexGuard{ gpu, pl_tex_create(gpu, &tp) };
 			pl_cache_params cp{};
-			pl_cache sharedCache = pl_cache_create(&cp);
-
-			struct Cleanup
-			{
-				pl_gpu g;
-				pl_tex* y;
-				pl_tex* uv;
-				pl_tex* t;
-				pl_cache* c;
-				pl_d3d11* d;
-				pl_log* l;
-				~Cleanup()
-				{
-					if (t && *t) pl_tex_destroy(g, t);
-					if (uv && *uv) pl_tex_destroy(g, uv);
-					if (y && *y) pl_tex_destroy(g, y);
-					if (c && *c) pl_cache_destroy(c);
-					if (d && *d) pl_d3d11_destroy(d);
-					if (l && *l) pl_log_destroy(l);
-				}
-			} cleanup{ gpu, &yTex, &uvTex, &tgtTex, &sharedCache, &d3d11, &log };
+			ScopedCache sharedCacheGuard{ pl_cache_create(&cp) };
+			pl_tex yTex = yTexGuard.t;
+			pl_tex uvTex = uvTexGuard.t;
+			pl_tex tgtTex = tgtTexGuard.t;
+			pl_cache sharedCache = sharedCacheGuard.c;
 			Assert::IsTrue(yTex && uvTex && tgtTex && sharedCache);
 			Assert::AreEqual(0, pl_cache_objects(sharedCache), L"fresh shared pl_cache starts empty");
 
@@ -665,6 +672,11 @@ namespace VideoProcessorTest
 
 			// 2. Negative control: Submit with context.device == nullptr must fail cleanly (record Failed status, never crash).
 			NlsPipelinePreparation worker;
+			struct ScopedWorkerStop
+			{
+				NlsPipelinePreparation& w;
+				~ScopedWorkerStop() { w.Stop(); }
+			} workerStop{ worker };
 			VpRebaseWarmup::Context badCtx{ src, dst, rparams, nullptr, sharedCache, true, 1ull, false, -1 };
 			const std::string badKey = VpRebaseWarmup::MakeKey(1ull, src, dst, 0.5, 0.5, -1);
 			Assert::IsTrue(VpRebaseWarmup::Submit(worker, badKey, "64x64", badCtx, 0.5, 0.5),
@@ -704,6 +716,241 @@ namespace VideoProcessorTest
 			}
 
 			worker.Stop();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(InForceResizeAndCropStepWarmBackgroundWithoutHoldAndEvict64FifoKeys)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(InForceResizeAndCropStepWarmBackgroundWithoutHoldAndEvict64FifoKeys)
+		{
+			// AUD04-G16: When (0.5, 0.5) is inForce on an unchanged sourceSignature, resizing the target
+			// (2560x1440 -> 1600x900 across 1920x1080 source) or stepping source.crop across a crop bucket
+			// must NOT stall playback (out.hold == false) while background-warming the new warmKey into
+			// sharedCache; changing sourceSignature must force out.hold == true; and 64-key FIFO adoption
+			// eviction across 65 keys is verified via public SubmitAttempts() + VpWarmCacheMarker.
+			pl_log_params lp{};
+			lp.log_level = PL_LOG_WARN;
+			struct ScopedLog
+			{
+				pl_log l = nullptr;
+				~ScopedLog() { if (l) pl_log_destroy(&l); }
+			} log{ pl_log_create(PL_API_VER, &lp) };
+			Assert::IsNotNull(log.l);
+
+			std::string devName;
+			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams(&devName);
+			struct ScopedD3D11
+			{
+				pl_d3d11 d = nullptr;
+				~ScopedD3D11() { if (d) pl_d3d11_destroy(&d); }
+			} d3d11{ pl_d3d11_create(log.l, &dp) };
+			Assert::IsNotNull(d3d11.d, L"WARP D3D11 device required");
+			pl_gpu gpu = d3d11.d->gpu;
+
+			struct ScopedCache
+			{
+				pl_cache c = nullptr;
+				~ScopedCache() { if (c) pl_cache_destroy(&c); }
+			};
+			pl_cache_params cp = pl_cache_default_params;
+			cp.max_object_size = 64u * 1024u * 1024u;
+			cp.max_total_size = 256u * 1024u * 1024u;
+			ScopedCache sharedCache{ pl_cache_create(&cp) };
+			ScopedCache emptyCache{ pl_cache_create(&cp) };
+			Assert::IsTrue(sharedCache.c != nullptr && emptyCache.c != nullptr);
+
+			struct ScopedTex
+			{
+				pl_gpu g = nullptr;
+				pl_tex t = nullptr;
+				~ScopedTex() { if (t) pl_tex_destroy(g, &t); }
+			};
+
+			const int sw = 1920, sh = 1080;
+			pl_tex_params yp{};
+			yp.w = sw; yp.h = sh; yp.format = pl_find_named_fmt(gpu, "r16"); yp.sampleable = true;
+			pl_tex_params uvp{};
+			uvp.w = sw / 2; uvp.h = sh / 2; uvp.format = pl_find_named_fmt(gpu, "rg16"); uvp.sampleable = true;
+			pl_tex_params tp2560{};
+			tp2560.w = 2560; tp2560.h = 1440; tp2560.format = pl_find_named_fmt(gpu, "rgba16f"); tp2560.renderable = true;
+			pl_tex_params tp1600{};
+			tp1600.w = 1600; tp1600.h = 900; tp1600.format = pl_find_named_fmt(gpu, "rgba16f"); tp1600.renderable = true;
+
+			ScopedTex yTex{ gpu, pl_tex_create(gpu, &yp) };
+			ScopedTex uvTex{ gpu, pl_tex_create(gpu, &uvp) };
+			ScopedTex tgt2560{ gpu, pl_tex_create(gpu, &tp2560) };
+			ScopedTex tgt1600{ gpu, pl_tex_create(gpu, &tp1600) };
+			Assert::IsTrue(yTex.t && uvTex.t && tgt2560.t && tgt1600.t);
+
+			pl_frame src{};
+			src.num_planes = 2;
+			src.planes[0].texture = yTex.t; src.planes[0].components = 1; src.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			src.planes[1].texture = uvTex.t; src.planes[1].components = 2;
+			src.planes[1].component_mapping[0] = PL_CHANNEL_CB; src.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+			src.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			src.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			src.repr.bits.sample_depth = 16;
+			src.repr.bits.color_depth = 10;
+			src.color = pl_color_space_bt709;
+			src.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+			pl_frame_set_chroma_location(&src, PL_CHROMA_LEFT);
+
+			auto makeDst = [](pl_tex t) {
+				pl_frame dst{};
+				dst.num_planes = 1;
+				dst.planes[0].texture = t; dst.planes[0].components = 4;
+				dst.planes[0].component_mapping[0] = 0; dst.planes[0].component_mapping[1] = 1;
+				dst.planes[0].component_mapping[2] = 2; dst.planes[0].component_mapping[3] = 3;
+				dst.repr.sys = PL_COLOR_SYSTEM_RGB;
+				dst.repr.levels = PL_COLOR_LEVELS_FULL;
+				dst.color = pl_color_space_bt709;
+				dst.crop = { 0.0f, 0.0f, static_cast<float>(t->params.w), static_cast<float>(t->params.h) };
+				return dst;
+			};
+			pl_frame dst2560 = makeDst(tgt2560.t);
+			pl_frame dst1600 = makeDst(tgt1600.t);
+
+			pl_render_params rparams = pl_render_default_params;
+			rparams.dither_params = nullptr;
+			rparams.error_diffusion = nullptr;
+
+			auto fullKeyOf = [](const VpRebaseWarmup::Context& c, double fx, double fy) {
+				return VpRebaseWarmup::MakeContractKey(c.revision, c.source, c.target, c.kernel, c.params.dynamic_constants)
+					+ VpRebaseWarmup::ContextEnvSuffix(c)
+					+ VpRebaseWarmup::TargetSuffix(c.source, fx, fy);
+			};
+
+			// 1) Initial cold warm-up and adoption of (0.5, 0.5) at 2560x1440.
+			VpRebaseWarmup::Controller ctrl;
+			const VpRebaseWarmup::Context ctx2560{ src, dst2560, rparams, d3d11.d->device, sharedCache.c, true, 21ull, false, -1 };
+			const std::string key2560 = fullKeyOf(ctx2560, 0.5, 0.5);
+			VpRebaseWarmup::Controller::Outcome o = ctrl.Frame(true, ctx2560, 0.5, 0.5, 1.0, 1.0);
+			Assert::IsTrue(o.hold, L"initial cold candidate at 2560x1440 must hold until warmed");
+			for (int i = 0; i < 600 && o.hold; ++i)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				o = ctrl.Frame(true, ctx2560, 0.5, 0.5, 1.0, 1.0);
+			}
+			Assert::IsFalse(o.hold, L"2560x1440 warm-up must finish and enter inForce");
+			Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(sharedCache.c, "rebase", key2560),
+				L"sharedCache must satisfy VpWarmCacheMarker for 2560x1440");
+			const unsigned long long submitsAfter2560 = ctrl.SubmitAttempts();
+
+			// 2) Resize target to 1600x900 (dir flips +1 -> -1 vs 1920x1080 source, unchanged sourceSignature):
+			//    out.hold MUST stay false while SubmitAttempts() increments and background compile populates key1600!
+			const VpRebaseWarmup::Context ctx1600{ src, dst1600, rparams, d3d11.d->device, sharedCache.c, true, 21ull, false, -1 };
+			const std::string key1600 = fullKeyOf(ctx1600, 0.5, 0.5);
+			Assert::AreNotEqual(key2560, key1600, L"2560x1440 -> 1600x900 must cross target bucket into a new warmKey");
+			VpRebaseWarmup::Controller::Outcome oResize = ctrl.Frame(true, ctx1600, 0.5, 0.5, 0.5, 0.5);
+			Assert::IsFalse(oResize.hold, L"inForce target resize must NOT hold playback");
+			Assert::AreEqual(submitsAfter2560 + 1ull, ctrl.SubmitAttempts(),
+				L"inForce target resize to uncached bucket must submit background warm-up");
+			for (int i = 0; i < 600 && !VpWarmCacheMarker::IsSatisfied(sharedCache.c, "rebase", key1600); ++i)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				oResize = ctrl.Frame(true, ctx1600, 0.5, 0.5, 0.5, 0.5);
+				Assert::IsFalse(oResize.hold, L"background resize warm-up must never stall active playback");
+			}
+			Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(sharedCache.c, "rebase", key1600),
+				L"background resize warm-up must satisfy VpWarmCacheMarker for 1600x900");
+
+			// 3) Step source.crop from full-raster to letterboxed {0, 64, 1920, 1016} (hasCropOrSubpixel 0 -> 1):
+			//    unchanged sourceSignature keeps out.hold == false while background-warming keyCrop.
+			pl_frame srcCropped = src;
+			srcCropped.crop = { 0.0f, 64.0f, static_cast<float>(sw), static_cast<float>(sh - 64) };
+			const VpRebaseWarmup::Context ctxCrop{ srcCropped, dst1600, rparams, d3d11.d->device, sharedCache.c, true, 21ull, false, -1 };
+			const std::string keyCrop = fullKeyOf(ctxCrop, 0.5, 0.5);
+			Assert::AreNotEqual(key1600, keyCrop, L"crop step must change warmKey");
+			const unsigned long long submitsBeforeCrop = ctrl.SubmitAttempts();
+			VpRebaseWarmup::Controller::Outcome oCrop = ctrl.Frame(true, ctxCrop, 0.5, 0.5, 0.5, 0.5);
+			Assert::IsFalse(oCrop.hold, L"inForce crop step must NOT hold playback");
+			Assert::AreEqual(submitsBeforeCrop + 1ull, ctrl.SubmitAttempts(),
+				L"inForce crop step to uncached bucket must submit background warm-up");
+			for (int i = 0; i < 600 && !VpWarmCacheMarker::IsSatisfied(sharedCache.c, "rebase", keyCrop); ++i)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				oCrop = ctrl.Frame(true, ctxCrop, 0.5, 0.5, 0.5, 0.5);
+				Assert::IsFalse(oCrop.hold);
+			}
+			Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(sharedCache.c, "rebase", keyCrop),
+				L"background crop-step warm-up must satisfy VpWarmCacheMarker");
+
+			// 4) Negative control: changing sourceSignature (revision 21 -> 22) invalidates inForce and forces hold == true.
+			const VpRebaseWarmup::Context ctxNewSource{ srcCropped, dst1600, rparams, d3d11.d->device, sharedCache.c, true, 22ull, false, -1 };
+			const VpRebaseWarmup::Controller::Outcome oNewSrc = ctrl.Frame(true, ctxNewSource, 0.5, 0.5, 0.5, 0.5);
+			Assert::IsTrue(oNewSrc.hold, L"negative control: changed sourceSignature must force out.hold == true");
+			Assert::AreEqual(1.0, oNewSrc.x, 1e-12);
+			Assert::AreEqual(1.0, oNewSrc.y, 1e-12);
+			ctrl.Stop();
+
+			// 5) 64-key FIFO eviction across 65 keys verified strictly via public SubmitAttempts() + VpWarmCacheMarker.
+			double fakeNow = 100.0;
+			VpRebaseWarmup::Controller fifoCtrl([&]() { fakeNow += 1.0; return fakeNow; });
+			pl_render_params staticParams = rparams;
+			staticParams.dynamic_constants = false;
+
+			pl_fmt_t fakeRgbFmt{};
+			fakeRgbFmt.name = "rgba16f";
+			std::vector<pl_tex_t> fakeTargets(65);
+			std::vector<pl_frame> dstFrames(65);
+			std::vector<std::string> fifoKeys(65);
+			for (size_t i = 0; i < 65; ++i)
+			{
+				fakeTargets[i].params.w = 320 + static_cast<int>(i) * 8;
+				fakeTargets[i].params.h = 180 + static_cast<int>(i) * 4;
+				fakeTargets[i].params.format = &fakeRgbFmt;
+				dstFrames[i] = makeDst(&fakeTargets[i]);
+				const VpRebaseWarmup::Context cShared{ src, dstFrames[i], staticParams, nullptr, sharedCache.c, true, 99ull, false, -1 };
+				fifoKeys[i] = fullKeyOf(cShared, 0.5, 0.5);
+				Assert::AreNotEqual(0ull, VpWarmCacheMarker::WriteMarker(sharedCache.c, "rebase", fifoKeys[i]),
+					L"WriteMarker on populated sharedCache must succeed for all 65 keys");
+				Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(sharedCache.c, "rebase", fifoKeys[i]));
+				Assert::IsFalse(VpWarmCacheMarker::IsSatisfied(emptyCache.c, "rebase", fifoKeys[i]));
+			}
+
+			// Adopt keys 0..63 (64 keys total = kMaxAdoptedKeys) via sharedCache markers (0 background submits).
+			for (size_t i = 0; i < 64; ++i)
+			{
+				const VpRebaseWarmup::Context cShared{ src, dstFrames[i], staticParams, nullptr, sharedCache.c, true, 99ull, false, -1 };
+				const double prev = (i == 0) ? 1.0 : 0.5;
+				const VpRebaseWarmup::Controller::Outcome oi = fifoCtrl.Frame(true, cShared, 0.5, 0.5, prev, prev);
+				Assert::IsFalse(oi.hold);
+			}
+			Assert::AreEqual(0ull, fifoCtrl.SubmitAttempts(), L"marker-satisfied keys 0..63 must adopt with 0 submits");
+
+			// At capacity 64, key[0] is still in adopted: probing against emptyCache must NOT trigger SubmitAttempts().
+			{
+				const VpRebaseWarmup::Context c0Empty{ src, dstFrames[0], staticParams, nullptr, emptyCache.c, true, 99ull, false, -1 };
+				const VpRebaseWarmup::Controller::Outcome o0 = fifoCtrl.Frame(true, c0Empty, 0.5, 0.5, 0.5, 0.5);
+				Assert::IsFalse(o0.hold);
+				Assert::AreEqual(0ull, fifoCtrl.SubmitAttempts(), L"at 64 keys, key[0] must still be remembered as adopted");
+			}
+
+			// Adopt 65th key (key[64]) -> FIFO-evicts oldest key[0], retaining key[1]..key[64].
+			{
+				const VpRebaseWarmup::Context c64Shared{ src, dstFrames[64], staticParams, nullptr, sharedCache.c, true, 99ull, false, -1 };
+				const VpRebaseWarmup::Controller::Outcome o64 = fifoCtrl.Frame(true, c64Shared, 0.5, 0.5, 0.5, 0.5);
+				Assert::IsFalse(o64.hold);
+				Assert::AreEqual(0ull, fifoCtrl.SubmitAttempts());
+			}
+
+			// Probing retained key[1] and key[64] against emptyCache keeps SubmitAttempts() == 0.
+			{
+				const VpRebaseWarmup::Context c1Empty{ src, dstFrames[1], staticParams, nullptr, emptyCache.c, true, 99ull, false, -1 };
+				const VpRebaseWarmup::Context c64Empty{ src, dstFrames[64], staticParams, nullptr, emptyCache.c, true, 99ull, false, -1 };
+				Assert::IsFalse(fifoCtrl.Frame(true, c1Empty, 0.5, 0.5, 0.5, 0.5).hold);
+				Assert::IsFalse(fifoCtrl.Frame(true, c64Empty, 0.5, 0.5, 0.5, 0.5).hold);
+				Assert::AreEqual(0ull, fifoCtrl.SubmitAttempts(), L"key[1] and key[64] must remain adopted after 65th insert");
+			}
+
+			// Probing FIFO-evicted key[0] against emptyCache misses adopted and increments SubmitAttempts() to 1 (without holding).
+			{
+				const VpRebaseWarmup::Context c0Evicted{ src, dstFrames[0], staticParams, nullptr, emptyCache.c, true, 99ull, false, -1 };
+				const VpRebaseWarmup::Controller::Outcome oEvicted = fifoCtrl.Frame(true, c0Evicted, 0.5, 0.5, 0.5, 0.5);
+				Assert::IsFalse(oEvicted.hold, L"evicted key[0] while inForce must re-warm in background without holding");
+				Assert::AreEqual(1ull, fifoCtrl.SubmitAttempts(), L"65th adopted key must FIFO-evict oldest key[0]");
+			}
+			fifoCtrl.Stop();
 		}
 	};
 

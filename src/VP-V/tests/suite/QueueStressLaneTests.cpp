@@ -488,8 +488,10 @@ namespace QueueStressTest
 		{
 			std::string failures;
 			int engaged = 0, analyses = 0, resets = 0;
+			unsigned long long totalDiscontinuitiesObserved = 0;
 			for (uint64_t seed = 1; seed <= 4; ++seed)
 			{
+				int seedResets = 0;
 				Rng r(seed * 31337);
 				SourceResolutionMonitor::Monitor m;
 				m.SetSelection("auto");
@@ -539,9 +541,16 @@ namespace QueueStressTest
 						else m.Discontinuity("resync");
 						resetAt = t;
 						++resets;
+						++seedResets;
 						// The worker resets the evidence: wait for it (it runs on its own thread).
-						for (int w = 0; w < 2000 && m.Read().discontinuities <= discontinuitiesSeen; ++w)
-							std::this_thread::sleep_for(std::chrono::milliseconds(1));
+						const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+						while (m.Read().discontinuities <= discontinuitiesSeen && std::chrono::steady_clock::now() < deadline)
+						{
+							std::this_thread::yield();
+							std::this_thread::sleep_for(std::chrono::microseconds(100));
+						}
+						Assert::IsTrue(m.Read().discontinuities > discontinuitiesSeen,
+							L"SourceResolutionMonitor worker did not process Discontinuity within 5s");
 					}
 					t += step;
 					++sequence;
@@ -583,10 +592,16 @@ namespace QueueStressTest
 							static_cast<unsigned long long>(seed), nx, ny, t - resetAt, why.c_str());
 					if (failures.size() > 3000) break;
 				}
+				const unsigned long long seedDiscontinuities = m.Read().discontinuities;
+				Assert::IsTrue(seedDiscontinuities >= static_cast<unsigned long long>(seedResets),
+					L"SourceResolutionMonitor discontinuity count fell behind issued seed resets");
+				totalDiscontinuitiesObserved += seedDiscontinuities;
 			}
 			LaneLog(Fmt("source resolution: %d analyses, %d engaged frames, %d discontinuities", analyses, engaged, resets));
 			Assert::IsTrue(analyses > 0 && engaged > 0 && resets > 0,
 				L"bilinear-2x upscaled source scenarios must analyse, engage, and exercise discontinuities");
+			Assert::IsTrue(totalDiscontinuitiesObserved >= static_cast<unsigned long long>(resets),
+				L"SourceResolutionMonitor observed discontinuities must cover every issued reset");
 			Assert::IsTrue(failures.empty(), Wide(failures.substr(0, 4000)).c_str());
 		}
 	};

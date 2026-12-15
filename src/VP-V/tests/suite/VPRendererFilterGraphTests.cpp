@@ -108,6 +108,58 @@ namespace
 		return factory->CreateInstance(nullptr, IID_IBaseFilter, reinterpret_cast<void**>(filter));
 	}
 
+	struct ScopedComInit
+	{
+		HRESULT hr = E_FAIL;
+		explicit ScopedComInit(DWORD coinit) : hr(CoInitializeEx(nullptr, coinit)) {}
+		~ScopedComInit()
+		{
+			if (SUCCEEDED(hr))
+				CoUninitialize();
+		}
+		ScopedComInit(const ScopedComInit&) = delete;
+		ScopedComInit& operator=(const ScopedComInit&) = delete;
+	};
+
+	struct ScopedOwnerWindow
+	{
+		HWND hwnd = nullptr;
+		explicit ScopedOwnerWindow(HWND h) : hwnd(h) {}
+		~ScopedOwnerWindow()
+		{
+			Destroy();
+		}
+		void Destroy()
+		{
+			if (hwnd != nullptr)
+			{
+				DestroyWindow(hwnd);
+				hwnd = nullptr;
+			}
+		}
+		ScopedOwnerWindow(const ScopedOwnerWindow&) = delete;
+		ScopedOwnerWindow& operator=(const ScopedOwnerWindow&) = delete;
+	};
+
+	struct ScopedGraphTeardown
+	{
+		CComQIPtr<IMediaControl>& control;
+		CComQIPtr<IVideoWindow>& window;
+		ScopedGraphTeardown(CComQIPtr<IMediaControl>& c, CComQIPtr<IVideoWindow>& w) : control(c), window(w) {}
+		~ScopedGraphTeardown()
+		{
+			if (control != nullptr)
+				(void)control->Stop();
+			if (window != nullptr)
+			{
+				(void)window->put_Visible(OAFALSE);
+				(void)window->put_Owner(0);
+			}
+		}
+		ScopedGraphTeardown(const ScopedGraphTeardown&) = delete;
+		ScopedGraphTeardown& operator=(const ScopedGraphTeardown&) = delete;
+	};
+
 	HWND CreateOwnerWindow()
 	{
 		WNDCLASSW wc = {};
@@ -172,6 +224,7 @@ namespace VideoProcessorTest
 	public:
 		BEGIN_TEST_METHOD_ATTRIBUTE(FileSourceLavVpRendererPlaysSeeksStepsAndStops)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(FileSourceLavVpRendererPlaysSeeksStepsAndStops)
 		{
@@ -183,28 +236,40 @@ namespace VideoProcessorTest
 				(secondsText.empty() ? 5 : (std::max)(1, std::atoi(secondsText.c_str()))) * 1000);
 
 			// S_FALSE / RPC_E_CHANGED_MODE: COM is already up on this thread.
-			const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+			// Reverse-destruction order: graphTeardown -> COM interfaces -> owner window -> COM init.
+			ScopedComInit comInit(COINIT_APARTMENTTHREADED);
 			{
+				ScopedOwnerWindow owner(CreateOwnerWindow());
+				Assert::IsNotNull(owner.hwnd, L"CreateOwnerWindow");
+
 				CComPtr<IGraphBuilder> graph;
+				CComPtr<IBaseFilter> renderer;
+				CComPtr<IBaseFilter> source;
+				CComPtr<IBaseFilter> lav;
+				CComPtr<ICaptureGraphBuilder2> builder;
+				CComQIPtr<IVideoWindow> window;
+				CComQIPtr<IBasicVideo2> basic;
+				CComQIPtr<IMediaControl> control;
+				CComQIPtr<IMediaEventEx> events;
+				CComQIPtr<IMediaSeeking> seeking;
+				CComQIPtr<IQualProp, &IID_IQualProp> quality;
+				ScopedGraphTeardown graphTeardown(control, window);
+
 				Assert::IsTrue(SUCCEEDED(graph.CoCreateInstance(CLSID_FilterGraph)), L"FilterGraph");
 
-				CComPtr<IBaseFilter> renderer;
 				std::wstring detail;
 				const HRESULT created = CreateVPRenderer(&renderer, detail);
 				Assert::IsTrue(SUCCEEDED(created), (L"VP Renderer: " + detail).c_str());
 				Assert::IsTrue(SUCCEEDED(graph->AddFilter(renderer, L"VP Renderer")));
 
-				CComPtr<IBaseFilter> source;
 				Assert::IsTrue(SUCCEEDED(graph->AddSourceFilter(clip.c_str(), L"Source", &source)),
 					(L"AddSourceFilter " + clip).c_str());
 
-				CComPtr<IBaseFilter> lav;
 				const bool haveLav = SUCCEEDED(lav.CoCreateInstance(kClsidLavVideo)) &&
 					SUCCEEDED(graph->AddFilter(lav, L"LAV Video Decoder"));
 				Logger::WriteMessage(haveLav ? "LAV Video Decoder: installed, used\n" :
 					"LAV Video Decoder: not installed; Intelligent Connect picks the decoder\n");
 
-				CComPtr<ICaptureGraphBuilder2> builder;
 				Assert::IsTrue(SUCCEEDED(builder.CoCreateInstance(CLSID_CaptureGraphBuilder2)));
 				Assert::IsTrue(SUCCEEDED(builder->SetFiltergraph(graph)));
 				const HRESULT connected = builder->RenderStream(nullptr, &MEDIATYPE_Video, source,
@@ -213,25 +278,24 @@ namespace VideoProcessorTest
 					L"source -> decoder -> VP Renderer did not connect (see vprfilter.log: media type / plugin refusal)");
 
 				// The player's role: own the video window.
-				HWND owner = CreateOwnerWindow();
-				CComQIPtr<IVideoWindow> window(renderer);
+				window = renderer;
 				Assert::IsTrue(window != nullptr, L"IVideoWindow");
-				Assert::IsTrue(SUCCEEDED(window->put_Owner(reinterpret_cast<OAHWND>(owner))), L"put_Owner");
+				Assert::IsTrue(SUCCEEDED(window->put_Owner(reinterpret_cast<OAHWND>(owner.hwnd))), L"put_Owner");
 				Assert::IsTrue(SUCCEEDED(window->put_WindowStyle(WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN)), L"put_WindowStyle");
 				RECT rc = {};
-				GetClientRect(owner, &rc);
+				GetClientRect(owner.hwnd, &rc);
 				Assert::IsTrue(SUCCEEDED(window->SetWindowPosition(0, 0, rc.right, rc.bottom)), L"SetWindowPosition");
 				Assert::IsTrue(SUCCEEDED(window->put_Visible(OATRUE)), L"put_Visible");
 
-				CComQIPtr<IBasicVideo2> basic(renderer);
+				basic = renderer;
 				long width = 0, height = 0;
 				Assert::IsTrue(basic && SUCCEEDED(basic->GetVideoSize(&width, &height)));
 				Assert::IsTrue(width > 0 && height > 0, L"zero video size (MPC would treat it as audio only)");
 
-				CComQIPtr<IMediaControl> control(graph);
-				CComQIPtr<IMediaEventEx> events(graph);
-				CComQIPtr<IMediaSeeking> seeking(graph);
-				CComQIPtr<IQualProp, &IID_IQualProp> quality(renderer);
+				control = graph;
+				events = graph;
+				seeking = graph;
+				quality = renderer;
 				Assert::IsTrue(control && events && seeking && quality, L"graph control/events/seeking/quality interfaces");
 				long abortCode = 0;
 
@@ -275,6 +339,9 @@ namespace VideoProcessorTest
 				// Run again at a different rate when the source allows it (motion off in VP).
 				if (SUCCEEDED(seeking->SetRate(2.0)))
 				{
+					double activeRate = 0.0;
+					Assert::IsTrue(SUCCEEDED(seeking->GetRate(&activeRate)), L"GetRate at 2x");
+					Assert::AreEqual(2.0, activeRate, 1e-6, L"active playback rate must be 2.0");
 					Assert::IsTrue(SUCCEEDED(control->Run()));
 					PumpFor(phaseMs / 2, events, &abortCode);
 					int afterRate = 0;
@@ -282,6 +349,8 @@ namespace VideoProcessorTest
 					Assert::IsTrue(afterRate > drawn, L"no frames drawn at 2x rate");
 					drawn = afterRate;
 					Assert::IsTrue(SUCCEEDED(seeking->SetRate(1.0)), L"restore 1x rate");
+					Assert::IsTrue(SUCCEEDED(seeking->GetRate(&activeRate)), L"GetRate after restoring 1x");
+					Assert::AreEqual(1.0, activeRate, 1e-6, L"active playback rate must restore to 1.0");
 				}
 
 				Assert::IsTrue(SUCCEEDED(control->Stop()));
@@ -291,10 +360,8 @@ namespace VideoProcessorTest
 
 				Assert::IsTrue(SUCCEEDED(window->put_Visible(OAFALSE)), L"put_Visible(OAFALSE)");
 				Assert::IsTrue(SUCCEEDED(window->put_Owner(0)), L"put_Owner(0)");
-				DestroyWindow(owner);
+				owner.Destroy();
 			}
-			if (SUCCEEDED(com))
-				CoUninitialize();
 		}
 	};
 }

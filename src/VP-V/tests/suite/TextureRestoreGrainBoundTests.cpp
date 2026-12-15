@@ -47,6 +47,48 @@ namespace TextureRestoreGrainBoundTestsNs
 		return v;
 	}
 
+	struct TexGuard
+	{
+		pl_gpu gpu = nullptr;
+		pl_tex tex = nullptr;
+		TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+		~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+		TexGuard(const TexGuard&) = delete;
+		TexGuard& operator=(const TexGuard&) = delete;
+	};
+
+	template <class Module>
+	struct ModuleReleaseGuard
+	{
+		pl_gpu gpu = nullptr;
+		Module mod;
+		explicit ModuleReleaseGuard(pl_gpu g) : gpu(g) {}
+		~ModuleReleaseGuard() { mod.Release(gpu); }
+		ModuleReleaseGuard(const ModuleReleaseGuard&) = delete;
+		ModuleReleaseGuard& operator=(const ModuleReleaseGuard&) = delete;
+	};
+
+	Image DownloadChecked(pl_gpu gpu, pl_tex tex)
+	{
+		Assert::IsNotNull(gpu, L"DownloadChecked: gpu must not be null");
+		Assert::IsNotNull(tex, L"DownloadChecked: texture must not be null");
+		Assert::IsNotNull(tex->params.format, L"DownloadChecked: texture format must not be null");
+		pl_tex_params rp{};
+		rp.w = tex->params.w; rp.h = tex->params.h; rp.format = tex->params.format; rp.host_readable = true; rp.blit_dst = true;
+		TexGuard readable(gpu, pl_tex_create(gpu, &rp));
+		Assert::IsNotNull(readable.tex, L"DownloadChecked: readable texture creation failed");
+		pl_tex_blit_params bp{}; bp.src = tex; bp.dst = readable.tex;
+		Assert::IsTrue(tex->params.blit_src && readable.tex->params.blit_dst, L"DownloadChecked: pl_tex_blit requires blit_src/blit_dst");
+		pl_tex_blit(gpu, &bp);
+		const int nc = tex->params.format->num_components;
+		std::vector<uint16_t> raw(static_cast<size_t>(rp.w) * rp.h * nc, 0u);
+		pl_tex_transfer_params d{}; d.tex = readable.tex; d.ptr = raw.data();
+		Assert::IsTrue(pl_tex_download(gpu, &d), L"DownloadChecked: pl_tex_download failed");
+		Image out(rp.w, rp.h);
+		for (size_t i = 0; i < out.v.size(); ++i) out.v[i] = raw[i * static_cast<size_t>(nc)] / 64.0;
+		return out;
+	}
+
 	TEST_CLASS(TextureRestoreGrainBoundTests)
 	{
 	public:
@@ -67,14 +109,14 @@ namespace TextureRestoreGrainBoundTestsNs
 				const Image flat(kW, kH, 512.0);
 				const Image better = Quantised(Sum(flat, Grain(kW, kH, sigma * std::sqrt(2.0), soft, rng)));   // 2x grain energy
 				const Image current = Quantised(Sum(flat, Grain(kW, kH, sigma, soft, rng)));
-				pl_tex betterTex = UploadLuma(gpu, better);
-				pl_tex currentTex = UploadLuma(gpu, current);
-				Assert::IsTrue(betterTex != nullptr && currentTex != nullptr, L"uploads");
+				TexGuard betterTex(gpu, UploadLuma(gpu, better));
+				TexGuard currentTex(gpu, UploadLuma(gpu, current));
+				Assert::IsTrue(betterTex.tex != nullptr && currentTex.tex != nullptr, L"uploads");
 				P11MemoRig rig(gpu);
 				rig.Offer(801u, better);
 				rig.Offer(802u, current);
 
-				VpDebander::Module deband;
+				ModuleReleaseGuard<VpDebander::Module> deband(gpu);
 				VpDebander::Params dp;
 				dp.thresholdCodes = VpDebander::Strength(8.0, 10, 1.0, true);
 				dp.colorDepth = 10;
@@ -82,20 +124,20 @@ namespace TextureRestoreGrainBoundTestsNs
 				dp.grainGuard = true;
 				dp.grainSplit = true;
 				pl_frame debanded{};
-				Assert::IsTrue(deband.Apply(gpu, dev.dispatch, LumaFrame(currentTex), dp, debanded), Wide(deband.LastError()).c_str());
-				const Image trInput = Download(gpu, debanded.planes[0].texture);
+				Assert::IsTrue(deband.mod.Apply(gpu, dev.dispatch, LumaFrame(currentTex.tex), dp, debanded), Wide(deband.mod.LastError()).c_str());
+				const Image trInput = DownloadChecked(gpu, debanded.planes[0].texture);
 
-				TextureRestore::Module tr;
+				ModuleReleaseGuard<TextureRestore::Module> tr(gpu);
 				TextureRestore::Params pi = Frame(801u, TextureRestore::kCapMax);   // the user cap at its maximum (2.0)
 				pi.memo = &rig.memo;
 				pl_frame outI{};
-				Assert::IsTrue(tr.Apply(gpu, dev.dispatch, LumaFrame(betterTex), pi, outI), Wide(tr.LastError()).c_str());
+				Assert::IsTrue(tr.mod.Apply(gpu, dev.dispatch, LumaFrame(betterTex.tex), pi, outI), Wide(tr.mod.LastError()).c_str());
 				TextureRestore::Params pb = Frame(802u, TextureRestore::kCapMax);
 				pb.memo = &rig.memo;
 				pb.upstreamProcessed = true;
 				pl_frame outB{};
-				Assert::IsTrue(tr.Apply(gpu, dev.dispatch, debanded, pb, outB, false), Wide(tr.LastError()).c_str());
-				const Image trOutput = Download(gpu, outB.planes[0].texture);
+				Assert::IsTrue(tr.mod.Apply(gpu, dev.dispatch, debanded, pb, outB, false), Wide(tr.mod.LastError()).c_str());
+				const Image trOutput = DownloadChecked(gpu, outB.planes[0].texture);
 
 				const GrainVerdict v = Measure(trInput, trOutput);
 				char text[200];
@@ -114,11 +156,6 @@ namespace TextureRestoreGrainBoundTestsNs
 				for (double& s : scaled.v)
 					s = mean + (s - mean) * (1.0 + 2.0 * bound);
 				Assert::IsFalse(Measure(trInput, scaled).Within(bound), (L"control: a 1 + 2 x bound grain gain fails; " + wtext).c_str());
-
-				tr.Release(gpu);
-				deband.Release(gpu);
-				pl_tex_destroy(gpu, &betterTex);
-				pl_tex_destroy(gpu, &currentTex);
 			}
 		}
 	};

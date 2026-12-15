@@ -87,6 +87,20 @@ namespace ScalingGpuLifetimeTest
 			TexGuard& operator=(const TexGuard&) = delete;
 		};
 
+		template <class Mod>
+		struct OwnerModGuard
+		{
+			Mod& mod;
+			explicit OwnerModGuard(Mod& m) : mod(m) {}
+			~OwnerModGuard()
+			{
+				if (pl_gpu g = mod.OwnerGpu())
+					mod.Release(g);
+			}
+			OwnerModGuard(const OwnerModGuard&) = delete;
+			OwnerModGuard& operator=(const OwnerModGuard&) = delete;
+		};
+
 		// The same deterministic picture on any device (values in 0.1 .. 0.9, no symmetry a scaler could hide).
 		std::vector<float> Pattern(int w, int h, int components)
 		{
@@ -292,6 +306,7 @@ namespace ScalingGpuLifetimeTest
 			st.precision = ScalerPass::Precision::F32;
 
 			ScalerPass::Module m;
+			OwnerModGuard<ScalerPass::Module> mGuard(m);
 			Assert::IsTrue(m.OwnerGpu() == nullptr, L"S-3: no GPU objects yet, no owner");
 			pl_tex outA1 = nullptr, outA2 = nullptr, outB = nullptr;
 			Assert::IsTrue(m.Apply(a.DeviceGpu(), a.dispatch, { srcA.tex, 0.0f, 0.0f, 0.0f, 0.0f }, dw, dh, st, outA1, 0),
@@ -308,6 +323,7 @@ namespace ScalingGpuLifetimeTest
 			std::vector<float> got, ref;
 			Assert::IsTrue(ReadBack(b.DeviceGpu(), b.dispatch, outB, got), L"S-3: B's output must be a texture of device B");
 			ScalerPass::Module fresh;
+			OwnerModGuard<ScalerPass::Module> freshGuard(fresh);
 			pl_tex freshOut = nullptr;
 			Assert::IsTrue(fresh.Apply(b.DeviceGpu(), b.dispatch, { srcB.tex, 0.0f, 0.0f, 0.0f, 0.0f }, dw, dh, st, freshOut, 0));
 			Assert::IsTrue(ReadBack(b.DeviceGpu(), b.dispatch, freshOut, ref));
@@ -315,12 +331,10 @@ namespace ScalingGpuLifetimeTest
 			Assert::IsTrue(Identical(got, ref, why), (L"S-3: output on B must equal a fresh module on B: " + why).c_str());
 			// Device A still works after the switch (its objects were not used on B).
 			ScalerPass::Module onA;
+			OwnerModGuard<ScalerPass::Module> onAGuard(onA);
 			pl_tex onAOut = nullptr;
 			Assert::IsTrue(onA.Apply(a.DeviceGpu(), a.dispatch, { srcA.tex, 0.0f, 0.0f, 0.0f, 0.0f }, dw, dh, st, onAOut, 0),
 				L"S-3: device A must still render after the module moved to B");
-			onA.Release(a.DeviceGpu());
-			fresh.Release(b.DeviceGpu());
-			m.Release(b.DeviceGpu());
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(SourceRebaseOnASecondDeviceDoesNotReuseTheFirstDevicesTextures)
@@ -337,6 +351,7 @@ namespace ScalingGpuLifetimeTest
 			Assert::IsTrue(srcA.tex && srcB.tex, L"rgba32f source upload failed");
 
 			SourceRebase::Module m;
+			OwnerModGuard<SourceRebase::Module> mGuard(m);
 			Assert::IsTrue(m.OwnerGpu() == nullptr, L"S-3: no GPU objects yet, no owner");
 			pl_frame outA1{}, outA2{}, outB{};
 			Assert::IsTrue(m.Apply(a.DeviceGpu(), a.dispatch, RgbaFrame(srcA.tex), 0.5, 0.5, outA1, 0),
@@ -352,18 +367,17 @@ namespace ScalingGpuLifetimeTest
 			std::vector<float> got, ref;
 			Assert::IsTrue(ReadBack(b.DeviceGpu(), b.dispatch, outB.planes[0].texture, got), L"S-3: B's output must be a texture of device B");
 			SourceRebase::Module fresh;
+			OwnerModGuard<SourceRebase::Module> freshGuard(fresh);
 			pl_frame freshOut{};
 			Assert::IsTrue(fresh.Apply(b.DeviceGpu(), b.dispatch, RgbaFrame(srcB.tex), 0.5, 0.5, freshOut, 0));
 			Assert::IsTrue(ReadBack(b.DeviceGpu(), b.dispatch, freshOut.planes[0].texture, ref));
 			std::wstring why;
 			Assert::IsTrue(Identical(got, ref, why), (L"S-3: output on B must equal a fresh module on B: " + why).c_str());
 			SourceRebase::Module onA;
+			OwnerModGuard<SourceRebase::Module> onAGuard(onA);
 			pl_frame onAOut{};
 			Assert::IsTrue(onA.Apply(a.DeviceGpu(), a.dispatch, RgbaFrame(srcA.tex), 0.5, 0.5, onAOut, 0),
 				L"S-3: device A must still render after the module moved to B");
-			onA.Release(a.DeviceGpu());
-			fresh.Release(b.DeviceGpu());
-			m.Release(b.DeviceGpu());
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(Route4kOnASecondDeviceDoesNotReuseTheFirstDevicesTextures)
@@ -383,6 +397,7 @@ namespace ScalingGpuLifetimeTest
 			Assert::IsTrue(plan.shouldRun, L"precondition: the 4K route runs for a 2x request");
 
 			Route4k::Module m;
+			OwnerModGuard<Route4k::Module> mGuard(m);
 			Assert::IsTrue(m.OwnerGpu() == nullptr, L"S-3: no GPU objects yet, no owner");
 			pl_frame outA1{}, outA2{}, outB{};
 			Assert::IsTrue(m.Apply(a.DeviceGpu(), a.dispatch, LumaFrame(srcA.tex), plan, cfg, outA1, 0),
@@ -398,18 +413,147 @@ namespace ScalingGpuLifetimeTest
 			std::vector<float> got, ref;
 			Assert::IsTrue(ReadBack(b.DeviceGpu(), b.dispatch, outB.planes[0].texture, got), L"S-3: B's output must be a texture of device B");
 			Route4k::Module fresh;
+			OwnerModGuard<Route4k::Module> freshGuard(fresh);
 			pl_frame freshOut{};
 			Assert::IsTrue(fresh.Apply(b.DeviceGpu(), b.dispatch, LumaFrame(srcB.tex), plan, cfg, freshOut, 0));
 			Assert::IsTrue(ReadBack(b.DeviceGpu(), b.dispatch, freshOut.planes[0].texture, ref));
 			std::wstring why;
 			Assert::IsTrue(Identical(got, ref, why), (L"S-3: output on B must equal a fresh module on B: " + why).c_str());
 			Route4k::Module onA;
+			OwnerModGuard<Route4k::Module> onAGuard(onA);
 			pl_frame onAOut{};
 			Assert::IsTrue(onA.Apply(a.DeviceGpu(), a.dispatch, LumaFrame(srcA.tex), plan, cfg, onAOut, 0),
 				L"S-3: device A must still render after the module moved to B");
-			onA.Release(a.DeviceGpu());
-			fresh.Release(b.DeviceGpu());
-			m.Release(b.DeviceGpu());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(TwoPlaneYuvChromaPassesDoNotReuseDestroyedDeviceTexturesAcrossRecreate)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TwoPlaneYuvChromaPassesDoNotReuseDestroyedDeviceTexturesAcrossRecreate)
+		{
+			// AUD04-G15 (F-21): 2-plane r16 + rg16 YUV420 device-A destroy -> device-B Apply without Release
+			// across BOTH SourceRebase (chromaTempPasses[1] + scalerPasses[1]) and Route4k (chromaPasses[1]).
+			const int sw = 64, sh = 48, cw = 32, ch = 24;
+			std::vector<uint16_t> yRaw(static_cast<size_t>(sw) * sh);
+			for (int y = 0; y < sh; ++y)
+				for (int x = 0; x < sw; ++x)
+					yRaw[static_cast<size_t>(y) * sw + x] = static_cast<uint16_t>(6000 + ((x * 11 + y * 17) % 23) * 2200);
+			std::vector<uint16_t> uvRaw(static_cast<size_t>(cw) * ch * 2u);
+			for (int y = 0; y < ch; ++y)
+				for (int x = 0; x < cw; ++x)
+				{
+					uvRaw[(static_cast<size_t>(y) * cw + x) * 2u + 0u] = static_cast<uint16_t>(8000 + ((x * 7 + y * 13) % 19) * 2400);
+					uvRaw[(static_cast<size_t>(y) * cw + x) * 2u + 1u] = static_cast<uint16_t>(10000 + ((x * 5 + y * 19) % 17) * 2600);
+				}
+
+			auto uploadU16 = [](pl_gpu g, const char* fmtName, int w, int h, const uint16_t* data) -> pl_tex
+			{
+				pl_tex_params p{};
+				p.w = w; p.h = h; p.format = pl_find_named_fmt(g, fmtName); p.sampleable = true; p.initial_data = data;
+				return p.format ? pl_tex_create(g, &p) : nullptr;
+			};
+			auto makeYuvFrame = [](pl_tex yT, pl_tex uvT) -> pl_frame
+			{
+				pl_frame f{};
+				f.num_planes = 2;
+				f.planes[0].texture = yT; f.planes[0].components = 1; f.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				f.planes[1].texture = uvT; f.planes[1].components = 2;
+				f.planes[1].component_mapping[0] = PL_CHANNEL_CB; f.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+				f.planes[1].shift_x = -0.5f; f.planes[1].shift_y = 0.0f;
+				f.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				f.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				f.repr.bits.sample_depth = 16; f.repr.bits.color_depth = 10; f.repr.bits.bit_shift = 6;
+				f.color.primaries = PL_COLOR_PRIM_BT_709;
+				f.color.transfer = PL_COLOR_TRC_GAMMA22;
+				f.crop = { 0.0f, 0.0f, static_cast<float>(yT->params.w), static_cast<float>(yT->params.h) };
+				return f;
+			};
+
+			SourceRebase::Module rebaseMod;
+			Route4k::Module routeMod;
+			const Route4k::Config cfg = Route4kConfig();
+			const Route4k::PlanResult plan = Route4k::Plan(sw, sh, sw * 2, sh * 2, sw * 2, sh * 2, true, true, false, cfg);
+			Assert::IsTrue(plan.shouldRun);
+
+			Device devB;
+			pl_gpu gpuA = nullptr;
+			pl_gpu gpuB = nullptr;
+			{
+				Device devA;
+				Assert::IsTrue(devA.Create(), L"device A");
+				gpuA = devA.DeviceGpu();
+				TexGuard yA(gpuA, uploadU16(gpuA, "r16", sw, sh, yRaw.data()));
+				TexGuard uvA(gpuA, uploadU16(gpuA, "rg16", cw, ch, uvRaw.data()));
+				Assert::IsTrue(yA.tex && uvA.tex);
+				const pl_frame frameA = makeYuvFrame(yA.tex, uvA.tex);
+
+				pl_frame rbA1{}, rbA2{}, r4A1{}, r4A2{};
+				Assert::IsTrue(rebaseMod.Apply(gpuA, devA.dispatch, frameA, 0.5, 0.5, rbA1, 0),
+					Wide("SourceRebase 2-plane on A: " + rebaseMod.LastError()).c_str());
+				Assert::IsTrue(rebaseMod.Apply(gpuA, devA.dispatch, frameA, 0.5, 0.5, rbA2, 0));
+				Assert::IsTrue(rbA1.planes[1].texture != nullptr && rbA2.planes[1].texture == rbA1.planes[1].texture,
+					L"same-device SourceRebase 2-plane control keeps chroma texture");
+
+				Assert::IsTrue(routeMod.Apply(gpuA, devA.dispatch, frameA, plan, cfg, r4A1, 0),
+					Wide("Route4k 2-plane on A: " + routeMod.LastError()).c_str());
+				Assert::IsTrue(routeMod.Apply(gpuA, devA.dispatch, frameA, plan, cfg, r4A2, 0));
+				Assert::IsTrue(r4A1.planes[1].texture != nullptr && r4A2.planes[1].texture == r4A1.planes[1].texture,
+					L"same-device Route4k 2-plane control keeps chroma texture");
+
+				// Construct devB while devA is still alive to prevent Windows heap ABA address reuse (gpuB == gpuA),
+				// then destroy devA without calling Release before applying on gpuB.
+				Assert::IsTrue(devB.Create(), L"device B");
+				gpuB = devB.DeviceGpu();
+				Assert::IsTrue(gpuB != gpuA, L"device B must have a distinct pl_gpu handle from live device A");
+				// Intentionally destroy devA here WITHOUT calling rebaseMod.Release or routeMod.Release!
+			}
+			struct ScopedModsB
+			{
+				pl_gpu g;
+				SourceRebase::Module* rb;
+				Route4k::Module* r4;
+				~ScopedModsB()
+				{
+					if (r4 && g) r4->Release(g);
+					if (rb && g) rb->Release(g);
+				}
+			} modCleanupB{ gpuB, &rebaseMod, &routeMod };
+
+			TexGuard yB(gpuB, uploadU16(gpuB, "r16", sw, sh, yRaw.data()));
+			TexGuard uvB(gpuB, uploadU16(gpuB, "rg16", cw, ch, uvRaw.data()));
+			Assert::IsTrue(yB.tex && uvB.tex);
+			const pl_frame frameB = makeYuvFrame(yB.tex, uvB.tex);
+
+			pl_frame rbB{}, r4B{};
+			Assert::IsTrue(rebaseMod.Apply(gpuB, devB.dispatch, frameB, 0.5, 0.5, rbB, 0),
+				Wide("SourceRebase 2-plane on B after A destroy: " + rebaseMod.LastError()).c_str());
+			Assert::IsTrue(rebaseMod.OwnerGpu() == gpuB);
+			Assert::IsTrue(routeMod.Apply(gpuB, devB.dispatch, frameB, plan, cfg, r4B, 0),
+				Wide("Route4k 2-plane on B after A destroy: " + routeMod.LastError()).c_str());
+			Assert::IsTrue(routeMod.OwnerGpu() == gpuB);
+
+			SourceRebase::Module freshRebase;
+			Route4k::Module freshRoute;
+			ScopedModsB freshCleanupB{ gpuB, &freshRebase, &freshRoute };
+			pl_frame rbRef{}, r4Ref{};
+			Assert::IsTrue(freshRebase.Apply(gpuB, devB.dispatch, frameB, 0.5, 0.5, rbRef, 0));
+			Assert::IsTrue(freshRoute.Apply(gpuB, devB.dispatch, frameB, plan, cfg, r4Ref, 0));
+
+			for (int p = 0; p < 2; ++p)
+			{
+				std::vector<float> gotRb, refRb, gotR4, refR4;
+				Assert::IsTrue(ReadBack(gpuB, devB.dispatch, rbB.planes[p].texture, gotRb));
+				Assert::IsTrue(ReadBack(gpuB, devB.dispatch, rbRef.planes[p].texture, refRb));
+				std::wstring whyRb;
+				Assert::IsTrue(Identical(gotRb, refRb, whyRb),
+					(L"SourceRebase plane " + std::to_wstring(p) + L" on B must equal fresh module: " + whyRb).c_str());
+
+				Assert::IsTrue(ReadBack(gpuB, devB.dispatch, r4B.planes[p].texture, gotR4));
+				Assert::IsTrue(ReadBack(gpuB, devB.dispatch, r4Ref.planes[p].texture, refR4));
+				std::wstring whyR4;
+				Assert::IsTrue(Identical(gotR4, refR4, whyR4),
+					(L"Route4k plane " + std::to_wstring(p) + L" on B must equal fresh module: " + whyR4).c_str());
+			}
 		}
 	};
 

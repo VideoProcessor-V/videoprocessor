@@ -12,6 +12,7 @@
 #include <ConfigurationLiveApply.h>
 #include <VP-V/gui/VpvShortcutPolicy.h>
 #include <VP-V/modules/control/diagnostics/CrashState.h>
+#include <VP-V/modules/control/diagnostics/CrashLogObserver.h>
 #include <DebugLog.h>
 #include <MainConfigSchema.h>
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
@@ -98,6 +99,50 @@ namespace
 			HWND_MESSAGE, nullptr, windowClass.hInstance, nullptr);
 	}
 
+	struct SessionWindowScope
+	{
+		HWND hwnd = nullptr;
+		explicit SessionWindowScope(SessionEnd::Steps& steps)
+		{
+			g_sessionSteps = &steps;
+			g_sessionRan = false;
+			hwnd = CreateSessionWindow();
+		}
+		~SessionWindowScope()
+		{
+			if (hwnd)
+				DestroyWindow(hwnd);
+			g_sessionSteps = nullptr;
+		}
+		SessionWindowScope(const SessionWindowScope&) = delete;
+		SessionWindowScope& operator=(const SessionWindowScope&) = delete;
+	};
+
+	struct DriverCloseGuard
+	{
+		LedDrive::IProjectorDriver* driver = nullptr;
+		explicit DriverCloseGuard(LedDrive::IProjectorDriver* d) : driver(d) {}
+		~DriverCloseGuard() { Close(); }
+		void Close()
+		{
+			if (driver)
+			{
+				driver->Close();
+				driver = nullptr;
+			}
+		}
+		DriverCloseGuard(const DriverCloseGuard&) = delete;
+		DriverCloseGuard& operator=(const DriverCloseGuard&) = delete;
+	};
+
+	struct LogRingScope
+	{
+		LogRingScope() = default;
+		~LogRingScope() { Vpv::CrashLogObserver::Set(nullptr); }
+		LogRingScope(const LogRingScope&) = delete;
+		LogRingScope& operator=(const LogRingScope&) = delete;
+	};
+
 	VpvTestSupport::ScopedTempDir TempFolder(const char* name)
 	{
 		const std::string prefix = std::string("vp-hunt3-") + name;
@@ -132,6 +177,7 @@ namespace VideoProcessorTest
 				[projector] { return std::make_unique<FakePort>(projector); });
 			std::string error;
 			Assert::IsTrue(driver->Open(error), Wide(error).c_str());
+			DriverCloseGuard driverGuard(driver.get());
 			Assert::IsTrue(driver->SendScript("CNTR", 66));
 			Assert::IsTrue(driver->SendNow("LDMM", 2, 500));
 
@@ -151,9 +197,8 @@ namespace VideoProcessorTest
 			steps.restoreTopology = [&order] { order.push_back("topology"); return true; };
 			steps.markCrashState = [&order, &crashClean](bool clean) { order.push_back("crash-state"); crashClean = clean; };
 			steps.finish = [&order] { order.push_back("finish"); };
-			g_sessionSteps = &steps;
-			g_sessionRan = false;
-			const HWND window = CreateSessionWindow();
+			SessionWindowScope sessionWindow(steps);
+			const HWND window = sessionWindow.hwnd;
 			Assert::IsNotNull(window);
 
 			const LRESULT query = SendMessageW(window, WM_QUERYENDSESSION, 0, ENDSESSION_LOGOFF);
@@ -165,8 +210,11 @@ namespace VideoProcessorTest
 			Assert::IsTrue(log.find("Dynamic Drive: light restored to 255") != std::string::npos, Wide(log).c_str());
 			Assert::IsTrue(log.find("LED dim mode restored to standard") != std::string::npos, Wide(log).c_str());
 			Assert::IsTrue(log.find("contrast restored to 50") != std::string::npos, Wide(log).c_str());
-			Assert::AreEqual(255, projector->light);
-			Assert::AreEqual(50, projector->contrast);
+			{
+				std::lock_guard<std::mutex> lock(projector->mutex);
+				Assert::AreEqual(255, projector->light);
+				Assert::AreEqual(50, projector->contrast);
+			}
 			const std::vector<std::string> expected = { "projector-test", "led", "topology", "crash-state", "finish" };
 			Assert::IsTrue(order == expected, L"close path order");
 			Assert::IsTrue(crashClean, L"a session end is a clean exit");
@@ -174,9 +222,7 @@ namespace VideoProcessorTest
 			// A second WM_ENDSESSION does not run it again.
 			SendMessageW(window, WM_ENDSESSION, TRUE, 0);
 			Assert::AreEqual(expected.size(), order.size());
-			DestroyWindow(window);
-			g_sessionSteps = nullptr;
-			driver->Close();
+			driverGuard.Close();
 		}
 
 		TEST_METHOD(CancelledSessionEndKeepsVpRunning)
@@ -187,15 +233,13 @@ namespace VideoProcessorTest
 			steps.log = [](const char* phase) { DebugLog::Log("Windows %s", phase); };
 			steps.restoreLed = [&ran] { ++ran; };
 			steps.markCrashState = [&ran](bool) { ++ran; };
-			g_sessionSteps = &steps;
-			g_sessionRan = false;
-			const HWND window = CreateSessionWindow();
+			SessionWindowScope sessionWindow(steps);
+			const HWND window = sessionWindow.hwnd;
+			Assert::IsNotNull(window);
 			Assert::AreEqual<LRESULT>(TRUE, SendMessageW(window, WM_QUERYENDSESSION, 0, 0));
 			SendMessageW(window, WM_ENDSESSION, FALSE, 0);
 			Assert::AreEqual(0, ran, L"a cancelled session end changes nothing");
 			Assert::IsTrue(capture.Text().find("session-end cancelled") != std::string::npos);
-			DestroyWindow(window);
-			g_sessionSteps = nullptr;
 		}
 
 		// SH2: IDCANCEL is a close request (OnClose), never EndDialog.
@@ -231,17 +275,34 @@ namespace VideoProcessorTest
 		{
 			std::timed_mutex mutex;
 			std::atomic<bool> held{ false }, release{ false };
-			std::thread holder([&] { std::lock_guard<std::timed_mutex> lock(mutex); held = true;
-				while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1)); });
-			while (!held) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			struct JoinHolder
+			{
+				std::atomic<bool>& releaseFlag;
+				std::thread t;
+				~JoinHolder() { ReleaseAndJoin(); }
+				void ReleaseAndJoin()
+				{
+					releaseFlag.store(true);
+					if (t.joinable())
+						t.join();
+				}
+			} holder{ release, std::thread([&] {
+				std::lock_guard<std::timed_mutex> lock(mutex);
+				held.store(true);
+				while (!release.load())
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}) };
+			const auto holdDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+			while (!held.load() && std::chrono::steady_clock::now() < holdDeadline)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			Assert::IsTrue(held.load(), L"holder acquired timed_mutex");
 			bool skipped = false, ran = false;
 			const auto start = std::chrono::steady_clock::now();
 			Assert::IsFalse(ShutdownDeadline::RunWithTimedLock(mutex, 100, [&ran] { ran = true; return true; }, skipped));
 			const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
 			Assert::IsTrue(skipped && !ran);
 			Assert::IsTrue(elapsed < 4500, (L"waited " + std::to_wstring(elapsed) + L" ms").c_str());
-			release = true;
-			holder.join();
+			holder.ReleaseAndJoin();
 			Assert::IsTrue(ShutdownDeadline::RunWithTimedLock(mutex, 100, [&ran] { ran = true; return true; }, skipped));
 			Assert::IsTrue(ran && !skipped);
 		}
@@ -251,26 +312,42 @@ namespace VideoProcessorTest
 		TEST_METHOD(ConnectionTestCancelledDuringTheHoldRestoresTheLight)
 		{
 			auto projector = std::make_shared<FakeProjector>();
+			auto readLight = [&projector]() {
+				std::lock_guard<std::mutex> lock(projector->mutex);
+				return projector->light;
+			};
 			LedDrive::ConnectionTestPlan plan;
 			plan.holdMs = 5000;
 			plan.commandTimeoutMs = 500;
 			plan.cancel = std::make_shared<std::atomic<bool>>(false);
 			LedDrive::ConnectionTestResult result;
 			const auto start = std::chrono::steady_clock::now();
-			std::thread test([&] {
+			struct JoinTest
+			{
+				std::shared_ptr<std::atomic<bool>> cancel;
+				std::thread t;
+				~JoinTest() { CancelAndJoin(); }
+				void CancelAndJoin()
+				{
+					if (cancel)
+						cancel->store(true);
+					if (t.joinable())
+						t.join();
+				}
+			} test{ plan.cancel, std::thread([&] {
 				result = LedDrive::RunConnectionTestOnNewConnection(FastProjector(),
 					[projector] { return std::make_unique<FakePort>(projector); }, plan);
-			});
+			}) };
 			// Wait for the low step (LED 60), then close.
 			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-			while (projector->light != 60 && std::chrono::steady_clock::now() < deadline)
+			while (readLight() != 60 && std::chrono::steady_clock::now() < deadline)
 				std::this_thread::sleep_for(std::chrono::milliseconds(5));
-			Assert::AreEqual(60, projector->light, L"the low step ran");
-			plan.cancel->store(true);
-			test.join();
+			const int lowSeen = readLight();
+			test.CancelAndJoin();
 			const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+			Assert::AreEqual(60, lowSeen, L"the low step ran");
 			Assert::IsTrue(elapsed < 4500, (L"the hold did not end early (5 s hold): " + std::to_wstring(elapsed) + L" ms").c_str());
-			Assert::AreEqual(255, projector->light, L"the light is back");
+			Assert::AreEqual(255, readLight(), L"the light is back");
 			Assert::IsFalse(result.pass);
 			Assert::IsTrue(result.summary.find("cancelled") != std::string::npos, Wide(result.summary).c_str());
 		}
@@ -282,13 +359,14 @@ namespace VideoProcessorTest
 				[projector] { return std::make_unique<FakePort>(projector); });
 			std::string error;
 			Assert::IsTrue(driver->Open(error));
+			DriverCloseGuard driverGuard(driver.get());
 			const size_t writesBefore = projector->Writes().size();
 			LedDrive::ConnectionTestPlan plan;
 			plan.cancel = std::make_shared<std::atomic<bool>>(true);
 			const LedDrive::ConnectionTestResult result = LedDrive::RunConnectionTest(*driver, [](int) {}, plan);
 			Assert::IsFalse(result.pass);
 			Assert::AreEqual(writesBefore, projector->Writes().size(), L"no LED command");
-			driver->Close();
+			driverGuard.Close();
 		}
 
 		// SH6: VP acts while another application has focus only on an
@@ -507,6 +585,7 @@ namespace VideoProcessorTest
 		// instance's leftover is kept (and counted).
 		TEST_METHOD(CrashStateFilesArePerInstance)
 		{
+			LogRingScope logRing;
 			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("instances");
 			const std::string& folder = tempDir.path;
 			CrashState::Recorder first, second;
@@ -535,6 +614,7 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(KilledInstanceLeftoverIsKeptButALiveOneIsNot)
 		{
+			LogRingScope logRing;
 			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("killed");
 			const std::string& folder = tempDir.path;
 			// A leftover of an instance that is gone (no lock held) and of the

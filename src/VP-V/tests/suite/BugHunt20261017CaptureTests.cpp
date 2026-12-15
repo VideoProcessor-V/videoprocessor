@@ -11,6 +11,7 @@
 #include <RendererResetPolicy.h>
 #include <VP-V/gui/RendererRetryPolicy.h>
 #include <VideoState.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 
 #include <fstream>
 #include <string>
@@ -26,17 +27,27 @@ namespace VideoProcessorTest
 {
 	namespace
 	{
-		std::string MakeRolloverDirectory()
+		VpvTestSupport::ScopedTempDir MakeRolloverDirectory()
 		{
-			char temporaryRoot[MAX_PATH] = {};
-			GetTempPathA(ARRAYSIZE(temporaryRoot), temporaryRoot);
-			const std::string path = std::string(temporaryRoot) +
-				"VideoProcessor-log-rollover-" +
-				std::to_string(GetCurrentProcessId()) + "-" +
-				std::to_string(GetTickCount64());
-			CreateDirectoryA(path.c_str(), nullptr);
-			return path;
+			return VpvTestSupport::ScopedTempDir("VideoProcessor-log-rollover");
 		}
+
+		struct RawVideoStateGuard
+		{
+			VideoState* ptr = nullptr;
+			bool released = false;
+			explicit RawVideoStateGuard(VideoState* p) : ptr(p) {}
+			~RawVideoStateGuard()
+			{
+				if (!released && ptr)
+				{
+					ptr->AddRef();
+					while (ptr->Release() > 0) {}
+				}
+			}
+			RawVideoStateGuard(const RawVideoStateGuard&) = delete;
+			RawVideoStateGuard& operator=(const RawVideoStateGuard&) = delete;
+		};
 
 		void WriteText(const std::string& path, const std::string& text)
 		{
@@ -96,24 +107,33 @@ namespace VideoProcessorTest
 		TEST_METHOD(VideoStateReferenceCountStartsAtZero)
 		{
 			VideoState* state = new VideoState();
+			RawVideoStateGuard stateGuard(state);
 			Assert::AreEqual<ULONG>(1, state->AddRef());
 			Assert::AreEqual<ULONG>(2, state->AddRef());
 			Assert::AreEqual<ULONG>(1, state->Release());
-			Assert::AreEqual<ULONG>(0, state->Release());  // deletes
+			const ULONG finalRef = state->Release();  // deletes at 0
+			stateGuard.released = (finalRef == 0);
+			Assert::AreEqual<ULONG>(0, finalRef);
 		}
 
 		TEST_METHOD(VideoStateCopyHasItsOwnReferenceCount)
 		{
 			VideoState* original = new VideoState();
+			RawVideoStateGuard originalGuard(original);
 			original->valid = true;
 			original->AddRef();
 			original->AddRef();
 			VideoState* copy = new VideoState(*original);
+			RawVideoStateGuard copyGuard(copy);
 			Assert::IsTrue(copy->valid);
 			Assert::AreEqual<ULONG>(1, copy->AddRef());
-			Assert::AreEqual<ULONG>(0, copy->Release());
+			const ULONG copyFinal = copy->Release();
+			copyGuard.released = (copyFinal == 0);
+			Assert::AreEqual<ULONG>(0, copyFinal);
 			Assert::AreEqual<ULONG>(1, original->Release());
-			Assert::AreEqual<ULONG>(0, original->Release());
+			const ULONG origFinal = original->Release();
+			originalGuard.released = (origFinal == 0);
+			Assert::AreEqual<ULONG>(0, origFinal);
 		}
 
 		TEST_METHOD(DisplayModeRankingPrefersAreaThenRefresh)
@@ -146,17 +166,17 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(DeckLinkRec601MapsActiveLinesToTheStandard)
 		{
-			Assert::IsTrue(Translate(bmdColorspaceRec601, 486) == ColorSpace::REC_601_525);
-			Assert::IsTrue(Translate(bmdColorspaceRec601, 480) == ColorSpace::REC_601_525);
-			Assert::IsTrue(Translate(bmdColorspaceRec601, 525) == ColorSpace::REC_601_525);
-			Assert::IsTrue(Translate(bmdColorspaceRec601, 576) == ColorSpace::REC_601_625);
-			Assert::IsTrue(Translate(bmdColorspaceRec601, 625) == ColorSpace::REC_601_625);
-			Assert::IsTrue(Translate(bmdColorspaceRec709, 1080) == ColorSpace::REC_709);
+			Assert::IsTrue(Translate(bmdColorspaceRec601, 486, true) == ColorSpace::REC_601_525);
+			Assert::IsTrue(Translate(bmdColorspaceRec601, 480, true) == ColorSpace::REC_601_525);
+			Assert::IsTrue(Translate(bmdColorspaceRec601, 525, true) == ColorSpace::REC_601_525);
+			Assert::IsTrue(Translate(bmdColorspaceRec601, 576, true) == ColorSpace::REC_601_625);
+			Assert::IsTrue(Translate(bmdColorspaceRec601, 625, true) == ColorSpace::REC_601_625);
+			Assert::IsTrue(Translate(bmdColorspaceRec709, 1080, true) == ColorSpace::REC_709);
 			// Hunt 2 (08 #4): an HD source flagged BT.601 keeps the BT.601 matrix
 			// (SMPTE 170M) instead of throwing (no picture, an error box).
-			Assert::IsTrue(Translate(bmdColorspaceRec601, 720) == ColorSpace::REC_601_525);
-			Assert::IsTrue(Translate(bmdColorspaceRec601, 1080) == ColorSpace::REC_601_525);
-			Assert::IsTrue(Translate(bmdColorspaceRec601, 2160) == ColorSpace::REC_601_525);
+			Assert::IsTrue(Translate(bmdColorspaceRec601, 720, true) == ColorSpace::REC_601_525);
+			Assert::IsTrue(Translate(bmdColorspaceRec601, 1080, true) == ColorSpace::REC_601_525);
+			Assert::IsTrue(Translate(bmdColorspaceRec601, 2160, true) == ColorSpace::REC_601_525);
 		}
 
 		// Hunt 2 (08 #4): the flag decides; the line count only picks the BT.601 entry.
@@ -231,7 +251,8 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(LogRolloverKeepsThreePartsApartFromSessionArchives)
 		{
-			const std::string directory = MakeRolloverDirectory();
+			const VpvTestSupport::ScopedTempDir tempDir = MakeRolloverDirectory();
+			const std::string& directory = tempDir.path;
 			const std::string active = directory + "\\vp.log";
 			const std::string sessionArchive = active + ".1";
 			WriteText(sessionArchive, "previous session");
@@ -252,10 +273,6 @@ namespace VideoProcessorTest
 			Assert::AreEqual(std::string("previous session"), ReadText(sessionArchive));
 			Assert::IsFalse(DebugLogRetention::IsArchiveFileName("vp.log", "vp.log.r1"));
 			Assert::IsTrue(Vpv::Diagnostics::kLogRolloverBytes >= 100ULL * 1024 * 1024);
-
-			for (const char* name : { ".r1", ".r2", ".r3", ".1" })
-				DeleteFileA((active + name).c_str());
-			RemoveDirectoryA(directory.c_str());
 		}
 
 		TEST_METHOD(RendererFailureRetryBacksOffToThirtySeconds)

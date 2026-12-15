@@ -57,6 +57,38 @@ namespace TextureRestorePRepairTestsNs
 		TexGuard& operator=(const TexGuard&) = delete;
 	};
 
+	template <class Module>
+	struct ModuleReleaseGuard
+	{
+		pl_gpu gpu = nullptr;
+		Module mod;
+		explicit ModuleReleaseGuard(pl_gpu g) : gpu(g) {}
+		~ModuleReleaseGuard() { mod.Release(gpu); }
+		ModuleReleaseGuard(const ModuleReleaseGuard&) = delete;
+		ModuleReleaseGuard& operator=(const ModuleReleaseGuard&) = delete;
+	};
+
+	Image DownloadChecked(pl_gpu gpu, pl_tex tex)
+	{
+		Assert::IsNotNull(gpu, L"DownloadChecked: gpu must not be null");
+		Assert::IsNotNull(tex, L"DownloadChecked: texture must not be null");
+		Assert::IsNotNull(tex->params.format, L"DownloadChecked: texture format must not be null");
+		pl_tex_params rp{};
+		rp.w = tex->params.w; rp.h = tex->params.h; rp.format = tex->params.format; rp.host_readable = true; rp.blit_dst = true;
+		TexGuard readable(gpu, pl_tex_create(gpu, &rp));
+		Assert::IsNotNull(readable.tex, L"DownloadChecked: readable texture creation failed");
+		pl_tex_blit_params bp{}; bp.src = tex; bp.dst = readable.tex;
+		Assert::IsTrue(tex->params.blit_src && readable.tex->params.blit_dst, L"DownloadChecked: pl_tex_blit requires blit_src/blit_dst");
+		pl_tex_blit(gpu, &bp);
+		const int nc = tex->params.format->num_components;
+		std::vector<uint16_t> raw(static_cast<size_t>(rp.w) * rp.h * nc, 0u);
+		pl_tex_transfer_params d{}; d.tex = readable.tex; d.ptr = raw.data();
+		Assert::IsTrue(pl_tex_download(gpu, &d), L"DownloadChecked: pl_tex_download failed");
+		Image out(rp.w, rp.h);
+		for (size_t i = 0; i < out.v.size(); ++i) out.v[i] = raw[i * static_cast<size_t>(nc)] / 64.0;
+		return out;
+	}
+
 	// The coded I -> B pair of TextureRestoreGpuDeclinesP11OnUpstreamModifiedAndCroppedActivePicture (seed 709): a finely coded I
 	// frame then a coarsely coded B frame of the same scene, so TR genuinely restores detail on B (g > 1) with no cut.
 	struct CodedPair
@@ -98,18 +130,11 @@ namespace TextureRestorePRepairTestsNs
 			const CodedPair pair;
 			TexGuard sharpTex(gpu, UploadLuma(gpu, pair.sharp));
 			TexGuard coarseTex(gpu, UploadLuma(gpu, pair.coarse));
+			Assert::IsTrue(sharpTex.tex != nullptr && coarseTex.tex != nullptr, L"source uploads");
 			P11MemoRig rig(gpu);
 			rig.Offer(kSeqI, pair.sharp);
 			rig.Offer(kSeqB, pair.coarse);   // the SOURCE products of B (computed before any deband)
 
-			// The real debander, split mode (deband_vp_grain_guard: the high band passes), on B.
-			VpDebander::Module deband;
-			VpDebander::Params dp;
-			dp.thresholdCodes = VpDebander::Strength(8.0, 10, 1.0, true);
-			dp.colorDepth = 10;
-			dp.radiusScale = 1.0;
-			dp.grainGuard = true;
-			dp.grainSplit = true;
 			// CF-D A: the split runs on the shared products only: B's kBandMemo low band and P11 tensor (the production owners).
 			std::vector<int> coarseCodes(pair.coarse.v.size());
 			for (size_t i = 0; i < coarseCodes.size(); ++i)
@@ -117,30 +142,39 @@ namespace TextureRestorePRepairTestsNs
 			VpvTestSupport::DebandSharedProducts debandProducts(gpu, VpvTestSupport::DebandSharedProducts::kBandMemo
 				| VpvTestSupport::DebandSharedProducts::kP11, kW, kH);
 			debandProducts.Offer(kSeqB, LumaFrame(coarseTex.tex), &coarseCodes);
+
+			// The real debander, split mode (deband_vp_grain_guard: the high band passes), on B.
+			ModuleReleaseGuard<VpDebander::Module> deband(gpu);
+			VpDebander::Params dp;
+			dp.thresholdCodes = VpDebander::Strength(8.0, 10, 1.0, true);
+			dp.colorDepth = 10;
+			dp.radiusScale = 1.0;
+			dp.grainGuard = true;
+			dp.grainSplit = true;
 			dp.memo = debandProducts.Memo();
 			dp.sequence = kSeqB;
 			pl_frame debanded{};
-			Assert::IsTrue(deband.Apply(gpu, dev.dispatch, LumaFrame(coarseTex.tex), dp, debanded), Wide(deband.LastError()).c_str());
-			Assert::IsTrue(VpvTestSupport::PauseReason(deband).empty(), Wide("setup: the split was served: " + VpvTestSupport::PauseReason(deband)).c_str());
-			const Image deb = Download(gpu, debanded.planes[0].texture);
+			Assert::IsTrue(deband.mod.Apply(gpu, dev.dispatch, LumaFrame(coarseTex.tex), dp, debanded), Wide(deband.mod.LastError()).c_str());
+			Assert::IsTrue(VpvTestSupport::PauseReason(deband.mod).empty(), Wide("setup: the split was served: " + VpvTestSupport::PauseReason(deband.mod)).c_str());
+			const Image deb = DownloadChecked(gpu, debanded.planes[0].texture);
 			double debWorst = 0.0, debRms = 0.0;
 			Compare(deb, pair.coarse, kMargin, debWorst, debRms);
 			Assert::IsTrue(debWorst >= 1.0, L"setup: the deband changed B (the case under test is 'deband ran')");
 
-			TextureRestore::Module plain, afterDeband;
-			PrimeWithI(plain, gpu, dev.dispatch, sharpTex.tex, rig);
-			PrimeWithI(afterDeband, gpu, dev.dispatch, sharpTex.tex, rig);
+			ModuleReleaseGuard<TextureRestore::Module> plain(gpu), afterDeband(gpu);
+			PrimeWithI(plain.mod, gpu, dev.dispatch, sharpTex.tex, rig);
+			PrimeWithI(afterDeband.mod, gpu, dev.dispatch, sharpTex.tex, rig);
 			TextureRestore::Params pb = Frame(kSeqB);
 			pb.memo = &rig.memo;
 			pl_frame outPlain{};
-			Assert::IsTrue(plain.Apply(gpu, dev.dispatch, LumaFrame(coarseTex.tex), pb, outPlain), Wide(plain.LastError()).c_str());
+			Assert::IsTrue(plain.mod.Apply(gpu, dev.dispatch, LumaFrame(coarseTex.tex), pb, outPlain), Wide(plain.mod.LastError()).c_str());
 			TextureRestore::Params pd = pb;
 			pd.upstreamProcessed = true;   // deband ran (pixels processed)
 			pl_frame outDeb{};
-			Assert::IsTrue(afterDeband.Apply(gpu, dev.dispatch, debanded, pd, outDeb, false), Wide(afterDeband.LastError()).c_str());
+			Assert::IsTrue(afterDeband.mod.Apply(gpu, dev.dispatch, debanded, pd, outDeb, false), Wide(afterDeband.mod.LastError()).c_str());
 
-			const Image restoredPlain = Download(gpu, outPlain.planes[0].texture);
-			const Image restoredDeb = Download(gpu, outDeb.planes[0].texture);
+			const Image restoredPlain = DownloadChecked(gpu, outPlain.planes[0].texture);
+			const Image restoredDeb = DownloadChecked(gpu, outDeb.planes[0].texture);
 			const Image addedPlain = Diff(restoredPlain, pair.coarse);
 			const Image addedDeb = Diff(restoredDeb, deb);
 			const Image zero(kW, kH, 0.0);
@@ -156,15 +190,12 @@ namespace TextureRestorePRepairTestsNs
 			Assert::IsTrue(plainWorst >= 1.0, (L"setup: TR restores B without deband; " + wtext).c_str());
 			Assert::IsTrue(debAddWorst >= 1.0, (L"after deband TR applies gain (output != input); " + wtext).c_str());
 			Assert::IsTrue(gapWorst <= 1.0, (L"after deband TR adds the same detail as on the undebanded plane (1 code); " + wtext).c_str());
-			Assert::AreEqual(0ull, afterDeband.P11EnergyFallbacks(), (L"the source P11 was used: no fallback; " + wtext).c_str());
+			Assert::AreEqual(0ull, afterDeband.mod.P11EnergyFallbacks(), (L"the source P11 was used: no fallback; " + wtext).c_str());
 
 			// Negative control: the c9a7edae8 early exit (result = source) adds nothing, which fails the 1-code bar.
 			double ctlWorst = 0.0, ctlRms = 0.0;
 			Compare(zero, addedPlain, kMargin, ctlWorst, ctlRms);
 			Assert::IsTrue(ctlWorst > 1.0, (L"control: output == input fails the bar; " + wtext).c_str());
-			plain.Release(gpu);
-			afterDeband.Release(gpu);
-			deband.Release(gpu);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(ProcessedPlaneWithoutSharedProductsDeclinesWithoutALocalSplit)
@@ -179,6 +210,7 @@ namespace TextureRestorePRepairTestsNs
 			const CodedPair pair;
 			TexGuard coarseTex(gpu, UploadLuma(gpu, pair.coarse));
 			TexGuard otherTex(gpu, UploadLuma(gpu, pair.sharp));
+			Assert::IsTrue(coarseTex.tex != nullptr && otherTex.tex != nullptr, L"source uploads");
 			P11MemoRig rig(gpu);
 			// The memo has a P10 producer (so a local split would be the visible fallback on a cropped unprocessed plane) but no P11 or
 			// P10 for this frame: P10 is published for another frame only.
@@ -189,26 +221,24 @@ namespace TextureRestorePRepairTestsNs
 			p.picture = { 0.0f, 16.0f / kH, 1.0f, (kH - 16.0f) / kH };   // letterbox: 16-row bars
 			p.upstreamProcessed = true;
 
-			TextureRestore::Module processed;
+			ModuleReleaseGuard<TextureRestore::Module> processed(gpu);
 			pl_frame out{};
-			Assert::IsTrue(processed.Apply(gpu, dev.dispatch, LumaFrame(coarseTex.tex), p, out, false), Wide(processed.LastError()).c_str());
+			Assert::IsTrue(processed.mod.Apply(gpu, dev.dispatch, LumaFrame(coarseTex.tex), p, out, false), Wide(processed.mod.LastError()).c_str());
 			double worst = 0.0, rms = 0.0;
-			Compare(Download(gpu, out.planes[0].texture), pair.coarse, 0, worst, rms);
+			Compare(DownloadChecked(gpu, out.planes[0].texture), pair.coarse, 0, worst, rms);
 			Assert::AreEqual(0.0, worst, L"output == input (neutral gain)");
-			Assert::IsFalse(processed.LastP11EnergyFallback().empty(), L"a visible reason");
-			Assert::IsTrue(processed.P11EnergyFallbacks() >= 1, L"the decline is counted");
-			Assert::AreEqual(0ull, processed.LocalSplitRuns(), L"no local split on a processed plane (no grain re-estimate)");
-			Assert::IsFalse(processed.LastYieldedToPulse(), L"not a pulse yield");
+			Assert::IsFalse(processed.mod.LastP11EnergyFallback().empty(), L"a visible reason");
+			Assert::IsTrue(processed.mod.P11EnergyFallbacks() >= 1, L"the decline is counted");
+			Assert::AreEqual(0ull, processed.mod.LocalSplitRuns(), L"no local split on a processed plane (no grain re-estimate)");
+			Assert::IsFalse(processed.mod.LastYieldedToPulse(), L"not a pulse yield");
 
 			// Control: the same frame, unprocessed, takes the visible local-split fallback (the counter counts).
-			TextureRestore::Module unprocessed;
+			ModuleReleaseGuard<TextureRestore::Module> unprocessed(gpu);
 			TextureRestore::Params q = p;
 			q.upstreamProcessed = false;
 			pl_frame outQ{};
-			Assert::IsTrue(unprocessed.Apply(gpu, dev.dispatch, LumaFrame(coarseTex.tex), q, outQ, false), Wide(unprocessed.LastError()).c_str());
-			Assert::AreEqual(1ull, unprocessed.LocalSplitRuns(), L"control: the unprocessed cropped plane runs the local split once");
-			processed.Release(gpu);
-			unprocessed.Release(gpu);
+			Assert::IsTrue(unprocessed.mod.Apply(gpu, dev.dispatch, LumaFrame(coarseTex.tex), q, outQ, false), Wide(unprocessed.mod.LastError()).c_str());
+			Assert::AreEqual(1ull, unprocessed.mod.LocalSplitRuns(), L"control: the unprocessed cropped plane runs the local split once");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreYieldsToDetailPulseWithAnHonestStatus)
@@ -225,47 +255,46 @@ namespace TextureRestorePRepairTestsNs
 			const CodedPair pair;
 			TexGuard sharpTex(gpu, UploadLuma(gpu, pair.sharp));
 			TexGuard coarseTex(gpu, UploadLuma(gpu, pair.coarse));
+			Assert::IsTrue(sharpTex.tex != nullptr && coarseTex.tex != nullptr, L"source uploads");
 			P11MemoRig rig(gpu);
 			rig.Offer(kSeqI, pair.sharp);
 			rig.Offer(kSeqB, pair.coarse);
 
-			TextureRestore::Module yielding, control;
-			PrimeWithI(yielding, gpu, dev.dispatch, sharpTex.tex, rig);
-			PrimeWithI(control, gpu, dev.dispatch, sharpTex.tex, rig);
-			const unsigned long long fallbacksBefore = yielding.P11EnergyFallbacks();
+			ModuleReleaseGuard<TextureRestore::Module> yielding(gpu), control(gpu);
+			PrimeWithI(yielding.mod, gpu, dev.dispatch, sharpTex.tex, rig);
+			PrimeWithI(control.mod, gpu, dev.dispatch, sharpTex.tex, rig);
+			const unsigned long long fallbacksBefore = yielding.mod.P11EnergyFallbacks();
 			TextureRestore::Params pb = Frame(kSeqB);
 			pb.memo = &rig.memo;
 			TextureRestore::Params pulse = pb;
 			pulse.pulseRan = true;
 			pl_frame out{};
-			Assert::IsTrue(yielding.Apply(gpu, dev.dispatch, LumaFrame(coarseTex.tex), pulse, out, false), Wide(yielding.LastError()).c_str());
+			Assert::IsTrue(yielding.mod.Apply(gpu, dev.dispatch, LumaFrame(coarseTex.tex), pulse, out, false), Wide(yielding.mod.LastError()).c_str());
 			double worst = 0.0, rms = 0.0;
-			Compare(Download(gpu, out.planes[0].texture), pair.coarse, 0, worst, rms);
+			Compare(DownloadChecked(gpu, out.planes[0].texture), pair.coarse, 0, worst, rms);
 			Assert::AreEqual(0.0, worst, L"pulse ran: output == input");
-			Assert::IsTrue(yielding.LastYieldedToPulse(), L"LastYieldedToPulse()");
-			Assert::AreEqual(1ull, yielding.PulseYields(), L"PulseYields() counts the yield");
-			Assert::AreEqual(fallbacksBefore, yielding.P11EnergyFallbacks(), L"no fallback counted: the yield is by design");
-			Assert::IsTrue(yielding.LastP11EnergyFallback().empty(), L"no fallback reason");
-			Assert::AreEqual(0ull, yielding.Failures(), L"not a failure");
+			Assert::IsTrue(yielding.mod.LastYieldedToPulse(), L"LastYieldedToPulse()");
+			Assert::AreEqual(1ull, yielding.mod.PulseYields(), L"PulseYields() counts the yield");
+			Assert::AreEqual(fallbacksBefore, yielding.mod.P11EnergyFallbacks(), L"no fallback counted: the yield is by design");
+			Assert::IsTrue(yielding.mod.LastP11EnergyFallback().empty(), L"no fallback reason");
+			Assert::AreEqual(0ull, yielding.mod.Failures(), L"not a failure");
 
 			// Control: the same history and frame without pulse applies gain.
 			pl_frame outC{};
-			Assert::IsTrue(control.Apply(gpu, dev.dispatch, LumaFrame(coarseTex.tex), pb, outC, false), Wide(control.LastError()).c_str());
+			Assert::IsTrue(control.mod.Apply(gpu, dev.dispatch, LumaFrame(coarseTex.tex), pb, outC, false), Wide(control.mod.LastError()).c_str());
 			double ctlWorst = 0.0, ctlRms = 0.0;
-			Compare(Download(gpu, outC.planes[0].texture), pair.coarse, kMargin, ctlWorst, ctlRms);
+			Compare(DownloadChecked(gpu, outC.planes[0].texture), pair.coarse, kMargin, ctlWorst, ctlRms);
 			Assert::IsTrue(ctlWorst >= 1.0, L"control: without pulse TR restores this frame (the yield is observable)");
-			Assert::IsFalse(control.LastYieldedToPulse(), L"control: no yield");
-			Assert::AreEqual(0ull, control.PulseYields(), L"control: no yield counted");
+			Assert::IsFalse(control.mod.LastYieldedToPulse(), L"control: no yield");
+			Assert::AreEqual(0ull, control.mod.PulseYields(), L"control: no yield counted");
 
 			// The next frame without pulse is not a yield.
 			TextureRestore::Params next = Frame(kSeqB + 1);
 			next.memo = &rig.memo;
 			pl_frame outN{};
-			Assert::IsTrue(yielding.Apply(gpu, dev.dispatch, LumaFrame(coarseTex.tex), next, outN, false), Wide(yielding.LastError()).c_str());
-			Assert::IsFalse(yielding.LastYieldedToPulse(), L"a frame without pulse clears LastYieldedToPulse()");
-			Assert::AreEqual(1ull, yielding.PulseYields(), L"PulseYields() is a lifetime count");
-			yielding.Release(gpu);
-			control.Release(gpu);
+			Assert::IsTrue(yielding.mod.Apply(gpu, dev.dispatch, LumaFrame(coarseTex.tex), next, outN, false), Wide(yielding.mod.LastError()).c_str());
+			Assert::IsFalse(yielding.mod.LastYieldedToPulse(), L"a frame without pulse clears LastYieldedToPulse()");
+			Assert::AreEqual(1ull, yielding.mod.PulseYields(), L"PulseYields() is a lifetime count");
 		}
 	};
 }

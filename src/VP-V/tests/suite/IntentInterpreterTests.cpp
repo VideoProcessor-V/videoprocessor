@@ -21,6 +21,7 @@
 #include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/SettingsTestSupport.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 #include <chrono>
 #include <cstdlib>
 #include <Windows.h>
@@ -275,24 +276,20 @@ namespace Tests
             // A new file per call: the configuration cache keys on path, size and
             // modification time, so rewriting one file within the same second with a
             // same-length value (ease_fast -> ease_slow) would read the cached copy.
-            int callIndex = 0;
-            std::vector<std::string> writtenFiles;
-            std::vector<std::string> writtenDirs;
             auto call = [&](Export function, const std::string& keys) {
-                const std::string runDir = folder + "vp-intent-keys-test-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(callIndex++) + "\\";
-                CreateDirectoryA(runDir.c_str(), nullptr);
-                writtenDirs.push_back(runDir);
+                const VpvTestSupport::ScopedTempDir callDir("vp-intent-keys-test");
+                const std::string runDir = callDir.path + "\\";
                 const std::string hostPath = runDir + "VideoProcessor.cfg";
-                writtenFiles.push_back(hostPath);
                 {
                     std::ofstream config(hostPath, std::ios::trunc | std::ios::binary);
+                    Assert::IsTrue(static_cast<bool>(config));
                     config << "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
                 }
                 if (!keys.empty())
                 {
                     const std::string vpvPath = runDir + "vpv.cfg";
-                    writtenFiles.push_back(vpvPath);
                     std::ofstream sidecar(vpvPath, std::ios::trunc | std::ios::binary);
+                    Assert::IsTrue(static_cast<bool>(sidecar));
                     sidecar << "[vprenderer.Default]\n" << keys;
                 }
                 std::vector<char> buffer(1 << 20);
@@ -354,10 +351,6 @@ namespace Tests
                 "ambient_screen_reflect: 0.03\n", "ambient_max_black_nits: 3\n", "ambient_tau_up_s: 20\n",
                 "ambient_tau_down_s: 100\n", "intent_black: report\n", "intent_display: report\n", "intent_ease_s: 0.5\n" })
                 Assert::AreNotEqual(baseFingerprint, call(fingerprintOf, key), std::wstring(key, key + std::strlen(key)).c_str());
-            for (const std::string& file : writtenFiles)
-                DeleteFileA(file.c_str());
-            for (const std::string& dir : writtenDirs)
-                RemoveDirectoryA(dir.c_str());
         }
     };
     // Owner decision 2026-10-18 (integration round 3): hiccup repair
@@ -377,26 +370,24 @@ namespace Tests
             using Export = int(__cdecl*)(const char*, char*, int);
             const auto describe = reinterpret_cast<Export>(GetProcAddress(dll, "VideoProcessorLibplaceboDescribeSettingsForTest"));
             Assert::IsNotNull(reinterpret_cast<void*>(describe));
-            int callIndex = 0;
             auto dump = [&](const std::string& keys) {
-                const std::string runDir = folder + "vp-hiccup-default-test-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(callIndex++) + "\\";
-                CreateDirectoryA(runDir.c_str(), nullptr);
+                const VpvTestSupport::ScopedTempDir callDir("vp-hiccup-default-test");
+                const std::string runDir = callDir.path + "\\";
                 const std::string hostPath = runDir + "VideoProcessor.cfg";
                 const std::string vpvPath = runDir + "vpv.cfg";
                 {
                     std::ofstream config(hostPath, std::ios::trunc | std::ios::binary);
+                    Assert::IsTrue(static_cast<bool>(config));
                     config << "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
                 }
                 if (!keys.empty())
                 {
                     std::ofstream sidecar(vpvPath, std::ios::trunc | std::ios::binary);
+                    Assert::IsTrue(static_cast<bool>(sidecar));
                     sidecar << "[vprenderer.Default]\n" << keys;
                 }
                 std::vector<char> buffer(1 << 20);
                 const int length = describe(hostPath.c_str(), buffer.data(), static_cast<int>(buffer.size()));
-                DeleteFileA(hostPath.c_str());
-                DeleteFileA(vpvPath.c_str());
-                RemoveDirectoryA(runDir.c_str());
                 Assert::IsTrue(length > 0, L"the export ran");
                 return std::string(buffer.data());
             };
@@ -442,12 +433,14 @@ namespace Tests
         TEST_METHOD(InheritedExplicitValueCountsAsConfigured)
         {
             auto resolveFor = [](const char* text, const char* name) {
-                char directory[MAX_PATH]{}, file[MAX_PATH]{};
-                GetTempPathA(MAX_PATH, directory);
-                GetTempFileNameA(directory, "vpq", 0, file);
-                { std::ofstream(file) << text; }
+                const VpvTestSupport::ScopedTempFile tempFile(VpvTestSupport::UniqueTempPath("vpq", ".cfg"));
+                {
+                    std::ofstream out(tempFile.path, std::ios::trunc);
+                    Assert::IsTrue(static_cast<bool>(out));
+                    out << text;
+                }
                 ConfigFile config;
-                Assert::IsTrue(config.Load(file));
+                Assert::IsTrue(config.Load(tempFile.path));
                 std::string error;
                 RendererProfileConfig::Model model;
                 Assert::IsTrue(RendererProfileConfig::Read(config, model, error), std::wstring(error.begin(), error.end()).c_str());
@@ -457,7 +450,6 @@ namespace Tests
                 std::string raw;
                 const bool defaultHas = QueueConfiguration::TryGetDefaultString(config, "active_picture_lookahead_frames", raw);
                 const size_t defaultValue = defaultHas ? static_cast<size_t>(std::stoul(raw)) : 0;
-                DeleteFileA(file);
                 const size_t target = queue.hasTargetFrames ? queue.targetFrames : 4;
                 const size_t size = queue.hasQueueSize ? queue.queueSize : 32;
                 const auto extras = Vpv::ProfileQueueAdvice::ResolveQueueExtras(config, name);

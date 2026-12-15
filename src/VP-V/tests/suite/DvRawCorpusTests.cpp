@@ -11,6 +11,7 @@
 #include <VP-V/modules/input/signal/VpvDolbyVisionMetadata.h>
 #include "CppUnitTest.h"
 #include <VP-V/tests/support/HardwarePrerequisites.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 
 #include <VP-V/modules/input/signal/dv_loopback/DvLoopbackHarness.h>
 #include <VP-V/modules/control/diagnostics/RawCaptureRecorder.h>
@@ -43,14 +44,9 @@ namespace Tests
 			return out;
 		}
 
-		std::string TempFolder(const char* name)
+		VpvTestSupport::ScopedTempDir TempFolder(const char* name)
 		{
-			char temp[MAX_PATH] = {};
-			GetTempPathA(MAX_PATH, temp);
-			// A fresh folder per run (C++14 here: no std::filesystem).
-			const std::string folder = std::string(temp) + name + "-" + std::to_string(GetTickCount64());
-			CreateDirectoryA(folder.c_str(), nullptr);
-			return folder;
+			return VpvTestSupport::ScopedTempDir(name);
 		}
 
 		uint64_t Fnv(const uint8_t* data, size_t n, uint64_t h = 1469598103934665603ULL)
@@ -81,8 +77,7 @@ namespace Tests
 			std::vector<uint8_t> bytes;
 			for (size_t i = 0; i < seg.frames.size(); ++i)
 			{
-				if (!seg.LoadFrame(i, bytes))
-					continue;
+				Assert::IsTrue(seg.LoadFrame(i, bytes), L"failed to load raw corpus frame");
 				VideoFrame frame(bytes.data(), seg.frames[i].counter ? seg.frames[i].counter : i + 1,
 					seg.frames[i].timingTimestamp, nullptr, seg.frames[i].captureTimestamp);
 				analyzer.OnFrame(frame, seg.frames[i].arrivalQpc);
@@ -130,7 +125,8 @@ namespace Tests
 		// through the tunnel path; the sidecar carries the capture state.
 		TEST_METHOD(RecorderWritesACorpusTheReaderReplaysBitExact)
 		{
-			const std::string root = TempFolder("vp-raw-capture-test");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("vp-raw-capture-test");
+			const std::string& root = tempDir.path;
 			RawCaptureOptions o;
 			o.root = root;
 			o.maxSeconds = 1000;
@@ -207,7 +203,8 @@ namespace Tests
 		// Burst mode: N consecutive frames after the skip, per capture state.
 		TEST_METHOD(RecorderBurstModeRecordsAfterTheSkip)
 		{
-			const std::string root = TempFolder("vp-raw-capture-burst");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("vp-raw-capture-burst");
+			const std::string& root = tempDir.path;
 			RawCaptureOptions o;
 			o.root = root;
 			o.burstFrames = 5;
@@ -245,7 +242,8 @@ namespace Tests
 		// re-contained losslessly as r210 for the tunnel formatter.
 		TEST_METHOD(StreamRecorderArgbCorpusReplaysThroughTheTunnelPath)
 		{
-			const std::string root = TempFolder("vp-stream-recorder-corpus");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("vp-stream-recorder-corpus");
+			const std::string& root = tempDir.path;
 			const uint32_t w = 192, h = 108;
 			SequenceConfig config;
 			config.width = w;
@@ -299,11 +297,16 @@ namespace Tests
 				"RecordedCorpusReplaysThroughTheTunnelPath", !root.empty(), "set VP_TEST_RAW_CORPUS_DIR"))
 				return;
 			const bool bless = EnvString("VP_TEST_RAW_CORPUS_BLESS") == "1";
+			const std::string outDir = EnvString("VP_TEST_RAW_CORPUS_OUT_DIR");
+			if (!outDir.empty())
+				CreateDirectoryA(outDir.c_str(), nullptr);
 			const std::vector<std::string> segments = FindRawCorpusSegments(root);
 			Assert::IsFalse(segments.empty(), L"no corpus segments under VP_TEST_RAW_CORPUS_DIR");
 			size_t tunnelSegmentsChecked = 0;
+			size_t segOrd = 0;
 			for (const std::string& folder : segments)
 			{
+				++segOrd;
 				RawCorpusSegment seg;
 				std::string error;
 				Assert::IsTrue(LoadRawCorpusSegment(folder, seg, error), std::wstring(error.begin(), error.end()).c_str());
@@ -311,7 +314,7 @@ namespace Tests
 					seg.ReplayEncoding(true) == VideoFrameEncoding::R10b || seg.ReplayEncoding(true) == VideoFrameEncoding::R10l;
 				if (!tunnelCapable)
 				{
-					Logger::WriteMessage((folder + ": not a tunnel container (" + seg.keys["encoding"] + "); skipped here, used by the LLDV comparison\n").c_str());
+					Logger::WriteMessage((folder + ": non-tunnel container (" + seg.keys["encoding"] + "); filtered to the LLDV comparison\n").c_str());
 					continue;
 				}
 				++tunnelSegmentsChecked;
@@ -321,14 +324,35 @@ namespace Tests
 				Assert::AreEqual<uint64_t>(0, replay.report.rejected, std::wstring(folder.begin(), folder.end()).c_str());
 				Assert::IsTrue(replay.digest == scalar.digest, L"scalar and AVX2 unpack differ on a real capture");
 				{
-					std::ofstream csv(folder + "\\vp-decoded.csv", std::ios::trunc);
-					for (const std::string& line : replay.decodedCsv) csv << line << "\n";
+					std::string csvPath = folder + "\\vp-decoded.csv";
+					if (!outDir.empty())
+					{
+						const size_t slash = folder.find_last_of("\\/");
+						const std::string leaf = (slash == std::string::npos || slash + 1 >= folder.size()) ?
+							("seg_" + std::to_string(segOrd)) : folder.substr(slash + 1);
+						const std::string subDir = outDir + "\\" + leaf;
+						CreateDirectoryA(subDir.c_str(), nullptr);
+						csvPath = subDir + "\\vp-decoded.csv";
+					}
+					std::ofstream csv(csvPath, std::ios::trunc);
+					if (!csv.is_open() && outDir.empty() && !bless)
+					{
+						Logger::WriteMessage((folder + ": read-only corpus mount; set VP_TEST_RAW_CORPUS_OUT_DIR to emit vp-decoded.csv\n").c_str());
+					}
+					else
+					{
+						for (const std::string& line : replay.decodedCsv) csv << line << "\n";
+						csv.flush();
+						Assert::IsTrue(csv.good(), L"failed to write vp-decoded.csv");
+					}
 				}
 				const std::string expected = folder + "\\vp-expected.txt";
 				if (bless)
 				{
 					std::ofstream out(expected, std::ios::trunc);
 					for (const std::string& line : replay.digest) out << line << "\n";
+					out.flush();
+					Assert::IsTrue(out.good(), L"failed to write blessed vp-expected.txt");
 				}
 				else if (RawCorpusDetail::FileExists(expected))
 				{
@@ -385,8 +409,10 @@ namespace Tests
 			SequenceConfig config;
 			int64_t qpcFrequency = 0;
 			unsigned sid = config.sequenceId, eos = 1, rich = 1;
-			sscanf_s(header.c_str(), "# sequence width=%u height=%u sequence_id=%u scene_frames=%u sdr_start=%u sdr_length=%u sdr_eos=%u rich=%u qpc_frequency=%lld",
+			const int parsedHeader = sscanf_s(header.c_str(),
+				"# sequence width=%u height=%u sequence_id=%u scene_frames=%u sdr_start=%u sdr_length=%u sdr_eos=%u rich=%u qpc_frequency=%lld",
 				&config.width, &config.height, &sid, &config.sceneFrames, &config.sdrStart, &config.sdrLength, &eos, &rich, &qpcFrequency);
+			Assert::AreEqual(9, parsedHeader, L"sent.csv header line did not parse all 9 sequence fields");
 			config.sequenceId = static_cast<uint8_t>(sid);
 			const size_t periodAt = header.find(" period=");
 			if (periodAt != std::string::npos)
@@ -415,15 +441,14 @@ namespace Tests
 			{
 				RawCorpusSegment seg;
 				std::string error;
-				if (!LoadRawCorpusSegment(folder, seg, error))
-					continue;
+				Assert::IsTrue(LoadRawCorpusSegment(folder, seg, error), std::wstring(error.begin(), error.end()).c_str());
 				++analyzedSegments;
 				DvLoopbackAnalyzer analyzer(options);
 				analyzer.OnState(seg.MakeState(true));
 				std::vector<uint8_t> bytes;
 				for (size_t i = 0; i < seg.frames.size(); ++i)
 				{
-					if (!seg.LoadFrame(i, bytes)) continue;
+					Assert::IsTrue(seg.LoadFrame(i, bytes), L"failed to load hardware loopback frame");
 					VideoFrame frame(bytes.data(), seg.frames[i].counter, seg.frames[i].timingTimestamp, nullptr);
 					analyzer.OnFrame(frame, seg.frames[i].arrivalQpc);
 				}

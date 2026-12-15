@@ -88,10 +88,34 @@ namespace Tests
                 Assert::AreEqual(0.0, result.rect.top, 1e-8);
                 Assert::AreEqual(1600.0, result.rect.bottom, 1e-8);
             }
+            for (const EdgeBlanking::Insets mixedNegative : {
+                EdgeBlanking::Insets{-5, 0, 10, 0},
+                EdgeBlanking::Insets{10, -1, 0, 0},
+                EdgeBlanking::Insets{0, 10, -1, 0},
+                EdgeBlanking::Insets{0, 10, 0, -1} })
+            {
+                Assert::IsTrue(EdgeBlanking::Any(mixedNegative));
+                const auto result = EdgeBlanking::Apply(panel, mixedNegative);
+                Assert::IsFalse(result.applied);
+                Assert::IsFalse(result.rejected);
+                Assert::AreEqual(0.0, result.rect.left, 1e-8);
+                Assert::AreEqual(0.0, result.rect.top, 1e-8);
+                Assert::AreEqual(2560.0, result.rect.right, 1e-8);
+                Assert::AreEqual(1600.0, result.rect.bottom, 1e-8);
+            }
             Assert::IsTrue(EdgeBlanking::Apply(panel, {700, 0, 700, 0}).rejected);
             Assert::IsFalse(EdgeBlanking::Apply(panel, {}).rejected);
             Assert::AreEqual(1.6, EdgeBlanking::BlankedAspect(2560, 1600, {}), 1e-12);
-            Assert::IsTrue(EdgeBlanking::Apply(panel, {640, 400, 640, 400}).applied);
+            Assert::AreEqual(0.8, EdgeBlanking::BlankedAspect(2560, 1600, {640, 0, 640, 0}), 1e-12);
+            Assert::AreEqual(1.6, EdgeBlanking::BlankedAspect(2560, 1600, {700, 0, 700, 0}), 1e-12);
+            Assert::AreEqual(0.0, EdgeBlanking::BlankedAspect(2560, 0, {10, 0, 10, 0}), 1e-12);
+            const auto applied = EdgeBlanking::Apply(panel, {640, 400, 640, 400});
+            Assert::IsTrue(applied.applied);
+            Assert::IsFalse(applied.rejected);
+            Assert::AreEqual(640.0, applied.rect.left, 1e-8);
+            Assert::AreEqual(400.0, applied.rect.top, 1e-8);
+            Assert::AreEqual(1920.0, applied.rect.right, 1e-8);
+            Assert::AreEqual(1200.0, applied.rect.bottom, 1e-8);
         }
 	};
 

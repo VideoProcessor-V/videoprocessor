@@ -132,22 +132,42 @@ namespace GrainSplitAxisLawTestsNs
 		return pl_tex_create(gpu, &p);
 	}
 
+	struct PlTexGuard
+	{
+		pl_gpu gpu = nullptr;
+		pl_tex tex = nullptr;
+		PlTexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+		~PlTexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+		PlTexGuard(const PlTexGuard&) = delete;
+		PlTexGuard& operator=(const PlTexGuard&) = delete;
+	};
+	using TexGuard = PlTexGuard;
+
+	struct SplitterGuard
+	{
+		pl_gpu gpu = nullptr;
+		GrainSplit::Gpu::Splitter* s = nullptr;
+		SplitterGuard(pl_gpu g, GrainSplit::Gpu::Splitter* sp) : gpu(g), s(sp) {}
+		~SplitterGuard() { if (gpu && s) s->Release(gpu); }
+		SplitterGuard(const SplitterGuard&) = delete;
+		SplitterGuard& operator=(const SplitterGuard&) = delete;
+	};
+
 	std::vector<float> DownloadRGBA(pl_gpu gpu, pl_dispatch dispatch, pl_tex tex)
 	{
 		if (!tex) return {};
 		pl_tex_params rp{};
 		rp.w = tex->params.w; rp.h = tex->params.h; rp.format = VpvGpu::FloatFormat(gpu, 4); rp.host_readable = true; rp.storable = true;
-		pl_tex readable = pl_tex_create(gpu, &rp);
-		if (!readable) return {};
-		const pl_shader_desc d[2] = { VpvGpu::Sampled("src", tex), VpvGpu::Storage("dst", readable) };
-		VpvGpu::Pass(dispatch, "test copy", std::string(), R"GLSL(
+		PlTexGuard readable(gpu, pl_tex_create(gpu, &rp));
+		if (!readable.tex) return {};
+		const pl_shader_desc d[2] = { VpvGpu::Sampled("src", tex), VpvGpu::Storage("dst", readable.tex) };
+		Assert::IsTrue(VpvGpu::Pass(dispatch, "test copy", std::string(), R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, p, texelFetch(src, p, 0));
-)GLSL", d, 2, nullptr, 0, (rp.w + 15) / 16, (rp.h + 15) / 16, 0);
+)GLSL", d, 2, nullptr, 0, (rp.w + 15) / 16, (rp.h + 15) / 16, 0), L"DownloadRGBA copy pass");
 		std::vector<float> v(static_cast<size_t>(rp.w) * rp.h * 4);
-		pl_tex_transfer_params tr{}; tr.tex = readable; tr.ptr = v.data();
+		pl_tex_transfer_params tr{}; tr.tex = readable.tex; tr.ptr = v.data();
 		const bool ok = pl_tex_download(gpu, &tr);
-		pl_tex_destroy(gpu, &readable);
 		if (!ok) v.clear();
 		return v;
 	}
@@ -166,6 +186,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 		Product r;
 		pl_gpu gpu = dev.Gpu();
 		GrainSplit::Gpu::Splitter splitter;
+		SplitterGuard spGuard(gpu, &splitter);
 		GrainSplit::Gpu::Options o;
 		o.storage = storage;
 		GrainSplit::Params params;
@@ -181,7 +202,6 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 			if (r.compact) r.b = DownloadRGBA(gpu, dev.dispatch, f.splitB);
 			r.blocks = DownloadRGBA(gpu, dev.dispatch, f.blocks);
 		}
-		splitter.Release(gpu);
 		return r;
 	}
 
@@ -275,15 +295,6 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 			}
 	}
 
-	struct PlTexGuard
-	{
-		pl_gpu gpu = nullptr;
-		pl_tex tex = nullptr;
-		PlTexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
-		~PlTexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
-		PlTexGuard(const PlTexGuard&) = delete;
-		PlTexGuard& operator=(const PlTexGuard&) = delete;
-	};
 }
 
 TEST_CLASS(AxisTapEqualsNativeTwelveLaw)
@@ -353,13 +364,13 @@ public:
 				const int w = sizes[si][0], h = sizes[si][1], B = edges[bi];
 				const double scale = B / 16.0;
 				const std::vector<int> codes = MakeCodes12(w, h, 41u + static_cast<uint32_t>(si * 3 + bi));
-				pl_tex tex = UploadQ6(gpu, codes, w, h);
-				Assert::IsNotNull(tex, L"upload");
+				PlTexGuard texGuard(gpu, UploadQ6(gpu, codes, w, h));
+				Assert::IsNotNull(texGuard.tex, L"upload");
 				for (int st = 0; st < 2; ++st)
 				{
 					const Storage storage = st == 0 ? Storage::Full : Storage::Compact;
-					const Product a = Run(dev, tex, B, scale, storage, kAxisUnit, 10);
-					const Product n = Run(dev, tex, B, scale, storage, kNativeUnit, 12);
+					const Product a = Run(dev, texGuard.tex, B, scale, storage, kAxisUnit, 10);
+					const Product n = Run(dev, texGuard.tex, B, scale, storage, kNativeUnit, 12);
 					Assert::IsTrue(a.ok, Wide(a.error).c_str());
 					Assert::IsTrue(n.ok, Wide(n.error).c_str());
 					Assert::IsTrue(!a.a.empty() && !n.a.empty() && !a.blocks.empty() && !n.blocks.empty(), L"downloaded");
@@ -385,7 +396,6 @@ public:
 					LogF("gpu axis==native: base %.3g blocks %.3g", wBase, wBlk);
 					Assert::IsTrue(ok, L"the axis law and the native law differ on the GPU: lead decision needed (plan W21-3)");
 				}
-				pl_tex_destroy(gpu, &tex);
 			}
 	}
 
@@ -728,5 +738,110 @@ public:
 					L"gpu negative control: naive sourceBits = 10 causes pure bright grain to leak through Wiener share f");
 			}
 		}
+	}
+
+	BEGIN_TEST_METHOD_ATTRIBUTE(NativeSixteenBitVisibleCompactDowngradeAndCpuParityWithTenBitNegativeControl)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(NativeSixteenBitVisibleCompactDowngradeAndCpuParityWithTenBitNegativeControl)
+	{
+		using namespace GrainSplitAxisLawTestsNs;
+		struct LocalSplitterGuard
+		{
+			pl_gpu gpu = nullptr;
+			GrainSplit::Gpu::Splitter splitter;
+			explicit LocalSplitterGuard(pl_gpu g) : gpu(g) {}
+			~LocalSplitterGuard() { if (gpu) splitter.Release(gpu); }
+			LocalSplitterGuard(const LocalSplitterGuard&) = delete;
+			LocalSplitterGuard& operator=(const LocalSplitterGuard&) = delete;
+		};
+
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+
+		constexpr int w = 256, h = 144, B = 16;
+		constexpr double scale = 1.0;
+		constexpr double cu16 = 1.0 / 65535.0;
+		const double es16 = GrainSplit::DepthScale(16) * GrainSplit::DepthScale(16); // 4096.0
+		const double es10 = GrainSplit::DepthScale(10) * GrainSplit::DepthScale(10); // 1.0
+
+		// True 16-bit pedestal (36864 = 576 * 64) + white Gaussian grain sigma16 = 32.0 (0.5 ten-bit-equiv codes, sigma16^2 = 1024).
+		Plane plane16(w, h);
+		std::vector<uint16_t> raw16(static_cast<size_t>(w) * static_cast<size_t>(h));
+		std::mt19937 rng(20261216u);
+		std::normal_distribution<double> noise16(0.0, 32.0);
+		for (size_t i = 0; i < raw16.size(); ++i)
+		{
+			const long q = std::lround((std::min)(65535.0, (std::max)(0.0, 36864.0 + noise16(rng))));
+			raw16[i] = static_cast<uint16_t>(q);
+			plane16.v[i] = static_cast<double>(raw16[i]);
+		}
+
+		pl_tex_params tp{};
+		tp.w = w;
+		tp.h = h;
+		tp.format = pl_find_named_fmt(gpu, "r16");
+		tp.sampleable = true;
+		tp.initial_data = raw16.data();
+		PlTexGuard tex16(gpu, pl_tex_create(gpu, &tp));
+		Assert::IsNotNull(tex16.tex, L"upload true 16-bit R16 UNORM plane");
+
+		GrainSplit::Params params16 = GrainSplit::DefaultParams();
+		params16.sourceBits = 16;
+		const GrainSplit::Split cpu16 = GrainSplit::Compute(plane16, scale, B, params16);
+
+		// 1. Requesting Storage::Compact at 16-bit codeUnit = 1/65535 must visibly downgrade Compact -> Full with FallbackCatalog engaged.
+		LocalSplitterGuard sp16(gpu);
+		GrainSplit::Gpu::Options optComp;
+		optComp.storage = Storage::Compact;
+		Assert::IsTrue(sp16.splitter.Compute(gpu, dev.dispatch, tex16.tex, 0, cu16, scale, B, params16, optComp),
+			Wide(sp16.splitter.LastError()).c_str());
+		Assert::IsFalse(GrainSplit::Gpu::Compact(&sp16.splitter.Out()), L"16-bit 1/65535 split must downgrade Compact -> Full");
+		Assert::IsTrue(sp16.splitter.Out().storage == Storage::Full, L"Out().storage must be Full after 16-bit downgrade");
+		Assert::IsFalse(sp16.splitter.StorageNote().empty(), L"StorageNote() must explain >12-bit Compact downgrade");
+		const FallbackCatalog::Decision fb = sp16.splitter.StorageDecision();
+		Assert::IsTrue(fb.engaged && fb.reason.find("more than 12 bits") != std::string::npos,
+			Wide("StorageDecision must engage visibly: " + fb.reason).c_str());
+
+		// 2. GPU sourceBits = 16 parity against CPU GrainSplit::Compute(..., sourceBits = 16) within <= 2% N.
+		const std::vector<float> gpuBlocks16 = DownloadRGBA(gpu, dev.dispatch, sp16.splitter.Out().blocks);
+		const std::vector<float> gpuSplit16 = DownloadRGBA(gpu, dev.dispatch, sp16.splitter.Out().split);
+		const size_t nb = static_cast<size_t>(cpu16.bw) * static_cast<size_t>(cpu16.bh);
+		Assert::AreEqual(nb * 4u, gpuBlocks16.size());
+		double worstRelN = 0.0, sumGpuTenN = 0.0;
+		for (size_t i = 0; i < nb; ++i)
+		{
+			const double gN = gpuBlocks16[i * 4u];
+			const double cN = cpu16.N[i];
+			worstRelN = (std::max)(worstRelN, std::fabs(gN - cN) / (std::max)(cN, 1.0));
+			sumGpuTenN += gN / es16;
+		}
+		double worstBaseDiff = 0.0, worstFDiff = 0.0;
+		for (size_t p = 0; p < raw16.size(); ++p)
+		{
+			worstFDiff = (std::max)(worstFDiff, std::fabs(static_cast<double>(gpuSplit16[p * 4u + 2u]) - cpu16.f.v[p]));
+			worstBaseDiff = (std::max)(worstBaseDiff, std::fabs(static_cast<double>(gpuSplit16[p * 4u + 3u]) - cpu16.base.v[p]));
+		}
+		LogF("16-bit native GPU vs CPU: worstRelN %.5f worstBaseDiff %.4f worstFDiff %.5f", worstRelN, worstBaseDiff, worstFDiff);
+		Assert::IsTrue(worstRelN <= 0.02, L"16-bit GPU N must match CPU GrainSplit::Compute(..., sourceBits=16) within <= 2%");
+		Assert::IsTrue(worstBaseDiff <= 0.5 && worstFDiff <= 1e-3, L"16-bit GPU base and Wiener share f must match CPU");
+
+		// 3. Same-plane sourceBits = 10 negative control: ten-bit-equivalent N (N / es) is inflated by 4096x!
+		const Product naive10 = Run(dev, tex16.tex, B, scale, Storage::Full, cu16, 10);
+		Assert::IsTrue(naive10.ok, Wide(naive10.error).c_str());
+		double minInflation = 1e18, maxInflation = 0.0;
+		for (size_t i = 0; i < nb; ++i)
+		{
+			const double trueTenN = (gpuBlocks16[i * 4u] / es16);
+			const double naiveTenN = (naive10.blocks[i * 4u] / es10);
+			const double ratio = naiveTenN / (std::max)(trueTenN, 1e-12);
+			minInflation = (std::min)(minInflation, ratio);
+			maxInflation = (std::max)(maxInflation, ratio);
+		}
+		LogF("16-bit negative control sourceBits=10 inflation ratio: min %.2f max %.2f meanTrueTenN %.4f",
+			minInflation, maxInflation, sumGpuTenN / static_cast<double>(nb));
+		Assert::IsTrue(minInflation > 4000.0 && maxInflation < 4200.0,
+			L"negative control: sourceBits=10 on a 16-bit plane inflates ten-bit-equivalent N by ~4096x");
 	}
 };

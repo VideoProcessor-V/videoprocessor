@@ -537,10 +537,22 @@ namespace VideoProcessorTest
 			WriteFileText(folder + "\\vp-report-20261017-130000-000.zip.partial", "y");
 			// Age the first one by ten minutes.
 			{
+				struct ScopedHandle
+				{
+					HANDLE h = INVALID_HANDLE_VALUE;
+					explicit ScopedHandle(HANDLE handle) : h(handle) {}
+					~ScopedHandle()
+					{
+						if (h != INVALID_HANDLE_VALUE && h != nullptr)
+							CloseHandle(h);
+					}
+					ScopedHandle(const ScopedHandle&) = delete;
+					ScopedHandle& operator=(const ScopedHandle&) = delete;
+				};
 				const std::string stalePath = folder + "\\vp-report-20261017-120000-000.zip.partial";
-				HANDLE file = CreateFileA(stalePath.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
-					nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-				Assert::IsTrue(file != INVALID_HANDLE_VALUE);
+				ScopedHandle file(CreateFileA(stalePath.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+					nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+				Assert::IsTrue(file.h != INVALID_HANDLE_VALUE);
 				FILETIME now = {};
 				GetSystemTimeAsFileTime(&now);
 				ULARGE_INTEGER old;
@@ -548,8 +560,7 @@ namespace VideoProcessorTest
 				old.HighPart = now.dwHighDateTime;
 				old.QuadPart -= 10ull * 60 * 10000000ull;
 				FILETIME aged = { old.LowPart, old.HighPart };
-				Assert::IsTrue(SetFileTime(file, nullptr, nullptr, &aged) != FALSE);
-				CloseHandle(file);
+				Assert::IsTrue(SetFileTime(file.h, nullptr, nullptr, &aged) != FALSE);
 			}
 			const std::vector<std::wstring> removed = StateReport::ApplyRetention(Widen(folder), 20);
 			Assert::AreEqual(static_cast<size_t>(1), removed.size());

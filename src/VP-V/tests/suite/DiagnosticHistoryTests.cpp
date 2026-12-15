@@ -195,28 +195,60 @@ namespace VideoProcessorTest
 			AlignedPtr<DH::SeqlockRing<DH::FrameRecord, 4096>> ring =
 				MakeAligned<DH::SeqlockRing<DH::FrameRecord, 4096>>();
 			std::atomic<bool> start(false);
+			std::atomic<bool> abortRun(false);
 			std::atomic<size_t> finished(0);
-
-			std::vector<std::thread> writers;
-			for (size_t writer = 0; writer < kWriters; ++writer)
-				writers.emplace_back([&, writer]
-				{
-					while (!start.load())
-						std::this_thread::yield();
-					for (uint64_t i = 0; i < kPerWriter; ++i)
-						ring->Push(MakeFrameRecord((static_cast<uint64_t>(writer + 1) << 40) | (i + 1)));
-					finished.fetch_add(1);
-				});
 
 			uint64_t torn = 0;
 			uint64_t unordered = 0;
 			uint64_t snapshots = 0;
 			uint64_t accepted = 0;
-			std::thread reader([&]
+
+			std::vector<std::thread> writers;
+			std::thread reader;
+			struct ThreadGroupGuard
 			{
-				while (!start.load())
+				std::atomic<bool>& abortFlag;
+				std::atomic<bool>& startFlag;
+				std::vector<std::thread>& writerThreads;
+				std::thread& readerThread;
+				~ThreadGroupGuard()
+				{
+					JoinAll(true);
+				}
+				void JoinAll(bool aborting)
+				{
+					if (aborting)
+					{
+						abortFlag.store(true, std::memory_order_release);
+						startFlag.store(true, std::memory_order_release);
+					}
+					for (auto& w : writerThreads)
+						if (w.joinable())
+							w.join();
+					if (readerThread.joinable())
+						readerThread.join();
+				}
+			} threadGuard{ abortRun, start, writers, reader };
+
+			writers.reserve(kWriters);
+			for (size_t writer = 0; writer < kWriters; ++writer)
+				writers.emplace_back([&, writer]
+				{
+					while (!start.load(std::memory_order_acquire) && !abortRun.load(std::memory_order_acquire))
+						std::this_thread::yield();
+					if (!abortRun.load(std::memory_order_acquire))
+					{
+						for (uint64_t i = 0; i < kPerWriter && !abortRun.load(std::memory_order_relaxed); ++i)
+							ring->Push(MakeFrameRecord((static_cast<uint64_t>(writer + 1) << 40) | (i + 1)));
+					}
+					finished.fetch_add(1, std::memory_order_release);
+				});
+
+			reader = std::thread([&]
+			{
+				while (!start.load(std::memory_order_acquire) && !abortRun.load(std::memory_order_acquire))
 					std::this_thread::yield();
-				while (finished.load() < kWriters)
+				while (finished.load(std::memory_order_acquire) < kWriters && !abortRun.load(std::memory_order_acquire))
 				{
 					const auto entries = ring->Snapshot();
 					++snapshots;
@@ -234,10 +266,8 @@ namespace VideoProcessorTest
 					}
 				}
 			});
-			start.store(true);
-			for (auto& writer : writers)
-				writer.join();
-			reader.join();
+			start.store(true, std::memory_order_release);
+			threadGuard.JoinAll(false);
 
 			Assert::AreEqual(static_cast<uint64_t>(0), torn, L"torn records accepted");
 			Assert::AreEqual(static_cast<uint64_t>(0), unordered, L"indices strictly increasing");

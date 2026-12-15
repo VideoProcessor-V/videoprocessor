@@ -35,12 +35,56 @@ namespace ScalerPassAdaptiveIdentityNs
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
-			const pl_hook* ssim = nullptr;
+
+			struct ScopedHook
+			{
+				const pl_hook* hook = nullptr;
+				~ScopedHook() { if (hook) pl_mpv_user_shader_destroy(&hook); }
+				ScopedHook() = default;
+				ScopedHook(const ScopedHook&) = delete;
+				ScopedHook& operator=(const ScopedHook&) = delete;
+			};
+			struct ScopedTex
+			{
+				pl_gpu g = nullptr;
+				pl_tex tex = nullptr;
+				ScopedTex(pl_gpu gpuIn, pl_tex texIn = nullptr) : g(gpuIn), tex(texIn) {}
+				~ScopedTex() { if (tex && g) pl_tex_destroy(g, &tex); }
+				ScopedTex(const ScopedTex&) = delete;
+				ScopedTex& operator=(const ScopedTex&) = delete;
+			};
+			struct ScopedAdaptiveRelease
+			{
+				AdaptiveDownscale::Module* mod = nullptr;
+				explicit ScopedAdaptiveRelease(AdaptiveDownscale::Module* m) : mod(m) {}
+				~ScopedAdaptiveRelease() { if (mod) mod->Release(); }
+				ScopedAdaptiveRelease(const ScopedAdaptiveRelease&) = delete;
+				ScopedAdaptiveRelease& operator=(const ScopedAdaptiveRelease&) = delete;
+			};
+			struct ScopedDispatch
+			{
+				pl_dispatch d = nullptr;
+				explicit ScopedDispatch(pl_dispatch disp) : d(disp) {}
+				~ScopedDispatch() { if (d) pl_dispatch_destroy(&d); }
+				ScopedDispatch(const ScopedDispatch&) = delete;
+				ScopedDispatch& operator=(const ScopedDispatch&) = delete;
+			};
+			struct ScopedPassRelease
+			{
+				pl_gpu g = nullptr;
+				ScalerPass::Module* pass = nullptr;
+				ScopedPassRelease(pl_gpu gpuIn, ScalerPass::Module* p) : g(gpuIn), pass(p) {}
+				~ScopedPassRelease() { if (pass && g) pass->Release(g); }
+				ScopedPassRelease(const ScopedPassRelease&) = delete;
+				ScopedPassRelease& operator=(const ScopedPassRelease&) = delete;
+			};
+
+			ScopedHook ssim;
 			{
 				const std::string source = LoadBundledShader("SSimDownscaler.glsl");
 				Assert::IsFalse(source.empty());
-				ssim = pl_mpv_user_shader_parse(gpu, source.data(), source.size());
-				Assert::IsNotNull(ssim);
+				ssim.hook = pl_mpv_user_shader_parse(gpu, source.data(), source.size());
+				Assert::IsNotNull(ssim.hook);
 			}
 			const int sw = 384, sh = 240, dw = 256, dh = 160;
 			pl_fmt srcFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16,
@@ -65,11 +109,12 @@ namespace ScalerPassAdaptiveIdentityNs
 			tp.format = srcFmt;
 			tp.sampleable = true;
 			tp.initial_data = px.data();
-			pl_tex scene = pl_tex_create(gpu, &tp);
-			Assert::IsNotNull(scene);
+			ScopedTex scene(gpu, pl_tex_create(gpu, &tp));
+			Assert::IsNotNull(scene.tex);
 
 			// 1. The real module.
 			AdaptiveDownscale::Module module;
+			ScopedAdaptiveRelease moduleGuard(&module);
 			AdaptiveDownscale::Settings st;
 			st.faithfulOrtho = true;
 			st.faithfulAuto = false;
@@ -84,18 +129,18 @@ namespace ScalerPassAdaptiveIdentityNs
 			op.format = dstFmt;
 			op.renderable = true;
 			op.host_readable = true;
-			pl_tex target = pl_tex_create(gpu, &op);
-			Assert::IsNotNull(target);
-			pl_frame image = TargetLutGpuFixture::MakeRgbFrame(scene);
+			ScopedTex target(gpu, pl_tex_create(gpu, &op));
+			Assert::IsNotNull(target.tex);
+			pl_frame image = TargetLutGpuFixture::MakeRgbFrame(scene.tex);
 			image.color.transfer = PL_COLOR_TRC_GAMMA22;
-			pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target);
+			pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target.tex);
 			out.color.transfer = PL_COLOR_TRC_GAMMA22;
 			pl_render_params params = pl_render_default_params;
 			params.dither_params = nullptr;
 			params.error_diffusion = nullptr;
 			params.downscaler = &pl_filter_mitchell;
 			params.disable_linear_scaling = true;
-			const pl_hook* hooks[3] = { module.Measure(), ssim, module.Blend() };
+			const pl_hook* hooks[3] = { module.Measure(), ssim.hook, module.Blend() };
 			params.hooks = hooks;
 			params.num_hooks = 3;
 			Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &out, &params));
@@ -103,14 +148,64 @@ namespace ScalerPassAdaptiveIdentityNs
 			Assert::IsTrue(module.Active(), L"the module should have taken the downscale");
 			std::vector<uint8_t> real(static_cast<size_t>(dw) * dh * 4);
 			pl_tex_transfer_params d{};
-			d.tex = target;
+			d.tex = target.tex;
 			d.ptr = real.data();
 			Assert::IsTrue(pl_tex_download(gpu, &d));
 
+			// Negative control (AUD04-T02): same-input un-adapted Mitchell-only render (without AdaptiveDownscale
+			// or SSimDownscaler) must exhibit > 1 8-bit code drift against both faithfulOrtho and SSimDownscaler.
+			ScopedTex unadaptedTex(gpu, pl_tex_create(gpu, &op));
+			ScopedTex ssimRefTex(gpu, pl_tex_create(gpu, &op));
+			Assert::IsTrue(unadaptedTex.tex != nullptr && ssimRefTex.tex != nullptr);
+			pl_frame unadaptedOut = TargetLutGpuFixture::MakeRgbFrame(unadaptedTex.tex);
+			unadaptedOut.color.transfer = PL_COLOR_TRC_GAMMA22;
+			pl_render_params unadaptedParams = params;
+			unadaptedParams.hooks = nullptr;
+			unadaptedParams.num_hooks = 0;
+			Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &unadaptedOut, &unadaptedParams));
+
+			pl_frame ssimRefOut = TargetLutGpuFixture::MakeRgbFrame(ssimRefTex.tex);
+			ssimRefOut.color.transfer = PL_COLOR_TRC_GAMMA22;
+			const pl_hook* ssimOnlyHooks[1] = { ssim.hook };
+			pl_render_params ssimOnlyParams = params;
+			ssimOnlyParams.hooks = ssimOnlyHooks;
+			ssimOnlyParams.num_hooks = 1;
+			Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &ssimRefOut, &ssimOnlyParams));
+			pl_gpu_finish(gpu);
+
+			std::vector<uint8_t> unadaptedPx(static_cast<size_t>(dw) * dh * 4);
+			std::vector<uint8_t> ssimRefPx(static_cast<size_t>(dw) * dh * 4);
+			pl_tex_transfer_params du{};
+			du.tex = unadaptedTex.tex;
+			du.ptr = unadaptedPx.data();
+			Assert::IsTrue(pl_tex_download(gpu, &du));
+			pl_tex_transfer_params ds{};
+			ds.tex = ssimRefTex.tex;
+			ds.ptr = ssimRefPx.data();
+			Assert::IsTrue(pl_tex_download(gpu, &ds));
+
+			int worstUnadapted = 0;
+			int worstUnadaptedVsReal = 0;
+			for (size_t i = 0; i < static_cast<size_t>(dw) * dh; ++i)
+			{
+				for (int c = 0; c < 3; ++c)
+				{
+					worstUnadapted = (std::max)(worstUnadapted,
+						std::abs(static_cast<int>(unadaptedPx[i * 4 + c]) - static_cast<int>(ssimRefPx[i * 4 + c])));
+					worstUnadaptedVsReal = (std::max)(worstUnadaptedVsReal,
+						std::abs(static_cast<int>(unadaptedPx[i * 4 + c]) - static_cast<int>(real[i * 4 + c])));
+				}
+			}
+			Assert::IsTrue(worstUnadapted > 1,
+				L"negative control: un-adapted Mitchell-only downscale must drift > 1 code vs SSimDownscaler reference");
+			Assert::IsTrue(worstUnadaptedVsReal > 1,
+				L"negative control: un-adapted Mitchell-only downscale must drift > 1 code vs AdaptiveDownscale faithfulOrtho");
+
 			// 2. ScalerPass on the same picture (the whole texture).
-			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
-			Assert::IsNotNull(dispatch);
+			ScopedDispatch dispatch(pl_dispatch_create(fixture.Log(), gpu));
+			Assert::IsNotNull(dispatch.d);
 			ScalerPass::Module pass;
+			ScopedPassRelease passGuard(gpu, &pass);
 			ScalerPass::Settings ss;
 			ss.filter.kind = ScalerKernels::Kind::Lanczos;
 			ss.filter.radius = 3;
@@ -119,9 +214,9 @@ namespace ScalerPassAdaptiveIdentityNs
 			ss.antiring = 0.5f;
 			ss.precision = ScalerPass::Precision::F32;
 			ScalerPass::Source s;
-			s.tex = scene;
+			s.tex = scene.tex;
 			pl_tex got = nullptr;
-			Assert::IsTrue(pass.Apply(gpu, dispatch, s, dw, dh, ss, got),
+			Assert::IsTrue(pass.Apply(gpu, dispatch.d, s, dw, dh, ss, got),
 				std::wstring(pass.LastError().begin(), pass.LastError().end()).c_str());
 			pl_tex_params rp{};
 			rp.w = dw;
@@ -129,16 +224,16 @@ namespace ScalerPassAdaptiveIdentityNs
 			rp.format = got->params.format;
 			rp.host_readable = true;
 			rp.blit_dst = true;
-			pl_tex readable = pl_tex_create(gpu, &rp);
-			Assert::IsNotNull(readable);
+			ScopedTex readable(gpu, pl_tex_create(gpu, &rp));
+			Assert::IsNotNull(readable.tex);
 			pl_tex_blit_params bp{};
 			bp.src = got;
-			bp.dst = readable;
+			bp.dst = readable.tex;
 			pl_tex_blit(gpu, &bp);
 			std::vector<float> f(static_cast<size_t>(dw) * dh * 4);
 			Assert::AreEqual(static_cast<size_t>(rp.format->texel_size), sizeof(float) * 4);
 			pl_tex_transfer_params d2{};
-			d2.tex = readable;
+			d2.tex = readable.tex;
 			d2.ptr = f.data();
 			Assert::IsTrue(pl_tex_download(gpu, &d2));
 
@@ -161,13 +256,6 @@ namespace ScalerPassAdaptiveIdentityNs
 			std::snprintf(line, sizeof line, "faithful ortho: real AdaptiveDownscale vs ScalerPass, worst %d code(s) at pixel %zu\n", worst, worstAt);
 			Logger::WriteMessage(line);
 			Assert::IsTrue(worst <= 1, L"ScalerPass == AdaptiveDownscale faithful ortho within one 8-bit code");
-
-			pass.Release(gpu);
-			pl_tex_destroy(gpu, &readable);
-			pl_dispatch_destroy(&dispatch);
-			module.Release();
-			pl_tex_destroy(gpu, &target);
-			pl_tex_destroy(gpu, &scene);
 		}
 	};
 }

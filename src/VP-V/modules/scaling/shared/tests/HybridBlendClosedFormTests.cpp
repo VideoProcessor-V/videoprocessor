@@ -430,6 +430,30 @@ namespace HybridBlendClosedFormTest
 			Assert::IsTrue(dev.Create(), L"D3D11 WARP device");
 			pl_gpu gpu = dev.Gpu();
 
+			struct ScopedTex
+			{
+				pl_gpu g = nullptr;
+				pl_tex tex = nullptr;
+				ScopedTex(pl_gpu gpuIn, pl_tex texIn = nullptr) : g(gpuIn), tex(texIn) {}
+				~ScopedTex() { Reset(); }
+				void Reset(pl_tex next = nullptr)
+				{
+					if (tex && g) pl_tex_destroy(g, &tex);
+					tex = next;
+				}
+				ScopedTex(const ScopedTex&) = delete;
+				ScopedTex& operator=(const ScopedTex&) = delete;
+			};
+			struct ScopedPassRelease
+			{
+				pl_gpu g = nullptr;
+				ScalerPass::Module* pass = nullptr;
+				ScopedPassRelease(pl_gpu gpuIn, ScalerPass::Module* p) : g(gpuIn), pass(p) {}
+				~ScopedPassRelease() { if (pass && g) pass->Release(g); }
+				ScopedPassRelease(const ScopedPassRelease&) = delete;
+				ScopedPassRelease& operator=(const ScopedPassRelease&) = delete;
+			};
+
 			pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
 				static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
 			Assert::IsNotNull(rgba32f, L"RGBA32F renderable format");
@@ -441,8 +465,8 @@ namespace HybridBlendClosedFormTest
 			tp.format = rgba32f;
 			tp.renderable = true;
 			tp.host_readable = true;
-			pl_tex outTex = pl_tex_create(gpu, &tp);
-			Assert::IsNotNull(outTex);
+			ScopedTex outTex(gpu, pl_tex_create(gpu, &tp));
+			Assert::IsNotNull(outTex.tex);
 
 			const float nanVal = std::numeric_limits<float>::quiet_NaN();
 			const float infVal = std::numeric_limits<float>::infinity();
@@ -484,17 +508,17 @@ if (x == 0) {
 )GLSL";
 
 			const VpvGpu::PassStatus st = VpvGpu::PassFragmentDetailed(
-				dev.dispatch, outTex, "HybridBlend: standalone GLSL parity",
+				dev.dispatch, outTex.tex, "HybridBlend: standalone GLSL parity",
 				HybridBlend::PhysicsMotionAndGatesGlsl(), body, nullptr, 0, vars, 4);
 			Assert::AreEqual(static_cast<int>(VpvGpu::PassStatus::Ok), static_cast<int>(st),
 				L"PhysicsMotionAndGatesGlsl compiles standalone on WARP");
 
 			float px[16] = {};
 			pl_tex_transfer_params xfer{};
-			xfer.tex = outTex;
+			xfer.tex = outTex.tex;
 			xfer.ptr = px;
 			Assert::IsTrue(pl_tex_download(gpu, &xfer));
-			pl_tex_destroy(gpu, &outTex);
+			outTex.Reset();
 
 			// Pixel 0: finite closed-form parity.
 			Assert::AreEqual(4.0f, px[0], 1e-5f, L"GLSL hb_normal_projected_velocity Wiener eta=0.5");
@@ -531,12 +555,13 @@ if (x == 0) {
 			stp.format = r32f;
 			stp.sampleable = true;
 			stp.initial_data = stepRow;
-			pl_tex stepSrc = pl_tex_create(gpu, &stp);
-			Assert::IsNotNull(stepSrc);
+			ScopedTex stepSrc(gpu, pl_tex_create(gpu, &stp));
+			Assert::IsNotNull(stepSrc.tex);
 
 			ScalerPass::Module sp;
+			ScopedPassRelease spGuard(gpu, &sp);
 			ScalerPass::Source srcView{};
-			srcView.tex = stepSrc;
+			srcView.tex = stepSrc.tex;
 
 			ScalerPass::Settings sFixed{};
 			sFixed.filter.kind = ScalerKernels::Kind::Lanczos;
@@ -550,29 +575,27 @@ if (x == 0) {
 			{
 				Assert::IsNotNull(srcTex);
 				pl_tex readTex = srcTex;
-				pl_tex staging = nullptr;
+				ScopedTex staging(gpu, nullptr);
 				if (!srcTex->params.host_readable)
 				{
-					pl_tex_params sp{};
-					sp.w = srcTex->params.w;
-					sp.h = srcTex->params.h;
-					sp.format = srcTex->params.format;
-					sp.blit_dst = true;
-					sp.host_readable = true;
-					staging = pl_tex_create(gpu, &sp);
-					Assert::IsNotNull(staging);
+					pl_tex_params spParams{};
+					spParams.w = srcTex->params.w;
+					spParams.h = srcTex->params.h;
+					spParams.format = srcTex->params.format;
+					spParams.blit_dst = true;
+					spParams.host_readable = true;
+					staging.Reset(pl_tex_create(gpu, &spParams));
+					Assert::IsNotNull(staging.tex);
 					pl_tex_blit_params bp{};
 					bp.src = srcTex;
-					bp.dst = staging;
+					bp.dst = staging.tex;
 					pl_tex_blit(gpu, &bp);
-					readTex = staging;
+					readTex = staging.tex;
 				}
 				pl_tex_transfer_params dl{};
 				dl.tex = readTex;
 				dl.ptr = outBuf;
 				const bool ok = pl_tex_download(gpu, &dl);
-				if (staging != nullptr)
-					pl_tex_destroy(gpu, &staging);
 				Assert::IsTrue(ok);
 			};
 
@@ -599,8 +622,6 @@ if (x == 0) {
 			Assert::IsTrue(minBug < 85.0f * codeUnit10,
 				L"Negative control: codeUnit=1.0 leaves >15 codes of Lanczos3 Gibbs undershoot unclamped");
 
-			sp.Release(gpu);
-			pl_tex_destroy(gpu, &stepSrc);
 		}
 	};
 }

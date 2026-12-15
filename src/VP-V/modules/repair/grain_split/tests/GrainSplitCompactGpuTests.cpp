@@ -116,6 +116,41 @@ namespace GrainSplitCompactGpuTestsNs
 		return pl_tex_create(gpu, &p);
 	}
 
+	struct TexGuard
+	{
+		pl_gpu gpu = nullptr;
+		pl_tex tex = nullptr;
+		TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+		~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+		TexGuard(const TexGuard&) = delete;
+		TexGuard& operator=(const TexGuard&) = delete;
+	};
+
+	struct SplitterGuard
+	{
+		pl_gpu gpu = nullptr;
+		GrainSplit::Gpu::Splitter* s = nullptr;
+		SplitterGuard(pl_gpu g, GrainSplit::Gpu::Splitter* sp) : gpu(g), s(sp) {}
+		~SplitterGuard() { if (gpu && s) s->Release(gpu); }
+		SplitterGuard(const SplitterGuard&) = delete;
+		SplitterGuard& operator=(const SplitterGuard&) = delete;
+	};
+
+	struct TargetsGuard
+	{
+		VpSkeleton::PlTexBackend& backend;
+		GrainSplit::Gpu::Targets& t;
+		TargetsGuard(VpSkeleton::PlTexBackend& b, GrainSplit::Gpu::Targets& tg) : backend(b), t(tg) {}
+		~TargetsGuard()
+		{
+			if (t.split) backend.Destroy(t.split);
+			if (t.splitB) backend.Destroy(t.splitB);
+			if (t.blocks) backend.Destroy(t.blocks);
+		}
+		TargetsGuard(const TargetsGuard&) = delete;
+		TargetsGuard& operator=(const TargetsGuard&) = delete;
+	};
+
 	// Any sampleable texture as four floats per texel (unorm and half textures come back normalised / widened): a compute pass
 	// copies it into a host-readable rgba32f storage texture.
 	std::vector<float> DownloadRGBA(pl_gpu gpu, pl_dispatch dispatch, pl_tex tex)
@@ -123,17 +158,16 @@ namespace GrainSplitCompactGpuTestsNs
 		if (!tex) return {};
 		pl_tex_params rp{};
 		rp.w = tex->params.w; rp.h = tex->params.h; rp.format = VpvGpu::FloatFormat(gpu, 4); rp.host_readable = true; rp.storable = true;
-		pl_tex readable = pl_tex_create(gpu, &rp);
-		if (!readable) return {};
-		const pl_shader_desc d[2] = { VpvGpu::Sampled("src", tex), VpvGpu::Storage("dst", readable) };
-		VpvGpu::Pass(dispatch, "test copy", std::string(), R"GLSL(
+		TexGuard readable(gpu, pl_tex_create(gpu, &rp));
+		if (!readable.tex) return {};
+		const pl_shader_desc d[2] = { VpvGpu::Sampled("src", tex), VpvGpu::Storage("dst", readable.tex) };
+		Assert::IsTrue(VpvGpu::Pass(dispatch, "test copy", std::string(), R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, p, texelFetch(src, p, 0));
-)GLSL", d, 2, nullptr, 0, (rp.w + 15) / 16, (rp.h + 15) / 16, 0);
+)GLSL", d, 2, nullptr, 0, (rp.w + 15) / 16, (rp.h + 15) / 16, 0), L"DownloadRGBA copy pass");
 		std::vector<float> v(static_cast<size_t>(rp.w) * rp.h * 4);
-		pl_tex_transfer_params tr{}; tr.tex = readable; tr.ptr = v.data();
+		pl_tex_transfer_params tr{}; tr.tex = readable.tex; tr.ptr = v.data();
 		const bool ok = pl_tex_download(gpu, &tr);
-		pl_tex_destroy(gpu, &readable);
 		if (!ok) v.clear();
 		return v;
 	}
@@ -156,6 +190,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 		Product r;
 		pl_gpu gpu = dev.Gpu();
 		GrainSplit::Gpu::Splitter splitter;
+		SplitterGuard spGuard(gpu, &splitter);
 		bool ok;
 		if (oldEntry)
 			ok = splitter.Compute(gpu, dev.dispatch, tex, 0, kCodeUnit, 1.0, B);
@@ -179,7 +214,6 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 			if (r.compact) r.b = DownloadRGBA(gpu, dev.dispatch, f.splitB);
 			r.blocks = DownloadRGBA(gpu, dev.dispatch, f.blocks);
 		}
-		splitter.Release(gpu);
 		return r;
 	}
 
@@ -233,7 +267,9 @@ public:
 		{
 			const int w = sizes[si][0], h = sizes[si][1], B = BlockEdge(h);
 			const Plane y = MakePlane(w, h, 17u + static_cast<uint32_t>(si));
-			pl_tex tex = UploadLuma(gpu, y);
+			TexGuard texGuard(gpu, UploadLuma(gpu, y));
+			pl_tex tex = texGuard.tex;
+			Assert::IsNotNull(tex, L"upload luma");
 			const Product full = Run(dev, tex, B, Storage::Full, nullptr);
 			const Product comp = Run(dev, tex, B, Storage::Compact, nullptr);
 			Assert::IsTrue(full.ok, Wide(full.error).c_str());
@@ -265,7 +301,7 @@ public:
 				const Cls classes[4] = {
 					{ "all", &clsAll, true },
 					{ "grain-only (f<0.1)", &clsGrain, true },
-					{ "mixed", &clsMixed, false },
+					{ "mixed", &clsMixed, true },
 					{ "structure (f>0.9)", &clsStruct, true }
 				};
 				for (const Cls& c : classes)
@@ -280,7 +316,6 @@ public:
 					Logger::WriteMessage(line);
 					if (c.required)
 						Assert::IsTrue(cnt >= 200, Wide(std::string("required class ") + c.name + " must have >= 200 px: " + line).c_str());
-					else if (cnt < 200) { Logger::WriteMessage("    (class skipped: fewer than 200 px)"); continue; }
 					Assert::IsTrue(std::fabs(sdC - sdF) <= 0.05 * sdF, Wide(std::string("std(G) within 5 % in class ") + c.name + ": " + line).c_str());
 					// within 5 % of the full value (an absolute floor of 0.005 for a correlation near zero)
 					Assert::IsTrue(std::fabs(r1C - r1F) <= (std::max)(0.05 * std::fabs(r1F), 0.005), Wide(std::string("lag-1 autocorrelation within 5 % in class ") + c.name + ": " + line).c_str());
@@ -292,7 +327,6 @@ public:
 				if (full.blocks[i * 4] != comp.blocks[i * 4] || full.blocks[i * 4 + 1] != comp.blocks[i * 4 + 1]) ++differing;
 			LogF("  blocks %.0f x %.0f: %.0f texels differ (N, e3 exact equality)", full.bw, full.bh, static_cast<double>(differing));
 			Assert::IsTrue(blocksSame && differing == 0, L"N and e3 of Compact are bit-identical to Full's");
-			pl_tex_destroy(gpu, &tex);
 		}
 	}
 
@@ -309,7 +343,9 @@ public:
 		{
 			const int w = sizes[si][0], h = sizes[si][1], B = BlockEdge(h);
 			const Plane y = MakePlane(w, h, 31u + static_cast<uint32_t>(si));
-			pl_tex tex = UploadLuma(gpu, y);
+			TexGuard texGuard(gpu, UploadLuma(gpu, y));
+			pl_tex tex = texGuard.tex;
+			Assert::IsNotNull(tex, L"upload luma");
 			const Product today = Run(dev, tex, B, Storage::Full, nullptr, nullptr, true);
 			const Product viaNew = Run(dev, tex, B, Storage::Full, nullptr);
 			Assert::IsTrue(today.ok && viaNew.ok, L"Full computes through both entries");
@@ -327,7 +363,6 @@ public:
 			Assert::AreEqual(static_cast<uint64_t>(4), arena.Acquired() - before, L"Full takes tmp, low, part and quiet from the arena (the product is its own texture)");
 			Assert::IsTrue(SameBits(today.a, viaArena.a) && SameBits(today.blocks, viaArena.blocks), L"arena intermediates: split and blocks exactly equal");
 			Assert::IsFalse(arena.FrameDecision().engaged, L"no shortage");
-			pl_tex_destroy(gpu, &tex);
 		}
 	}
 
@@ -339,7 +374,9 @@ public:
 		pl_gpu gpu = dev.Gpu();
 		const int w = 256, h = 144, B = BlockEdge(h);
 		const Plane y = MakePlane(w, h, 5u);
-		pl_tex tex = UploadLuma(gpu, y);
+		TexGuard texGuard(gpu, UploadLuma(gpu, y));
+		pl_tex tex = texGuard.tex;
+		Assert::IsNotNull(tex, L"upload luma");
 		const Product r1 = Run(dev, tex, B, Storage::Compact, nullptr);
 		const Product r2 = Run(dev, tex, B, Storage::Compact, nullptr);
 		Assert::IsTrue(r1.ok && r2.ok, L"Compact computes");
@@ -358,7 +395,6 @@ public:
 		Assert::AreEqual(static_cast<uint64_t>(4), arena.Acquired() - before, L"Compact takes tmp, low, part and quiet from the arena");
 		Assert::IsTrue(SameBits(r1.a, r3.a) && SameBits(r1.b, r3.b) && SameBits(r1.blocks, r3.blocks), L"arena result equals the private result");
 		Logger::WriteMessage("Compact: two private runs and one arena run are bit-identical (A, B, blocks)");
-		pl_tex_destroy(gpu, &tex);
 	}
 
 	TEST_METHOD(GrainSplitArenaShortageIsVisible)
@@ -369,7 +405,9 @@ public:
 		pl_gpu gpu = dev.Gpu();
 		const int w = 256, h = 144, B = BlockEdge(h);
 		const Plane y = MakePlane(w, h, 9u);
-		pl_tex tex = UploadLuma(gpu, y);
+		TexGuard texGuard(gpu, UploadLuma(gpu, y));
+		pl_tex tex = texGuard.tex;
+		Assert::IsNotNull(tex, L"upload luma");
 		const Product reference = Run(dev, tex, B, Storage::Compact, nullptr);
 		Assert::IsTrue(reference.ok, L"private Compact computes");
 		const Product referenceFull = Run(dev, tex, B, Storage::Full, nullptr);
@@ -404,7 +442,6 @@ public:
 		Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(GrainSplit::Gpu::Splitter::ArenaRequests(gpu, w, h, B, Storage::Full), VpSkeleton::Tier::T2)), L"Full plan reserves");
 		const Product okFull = Run(dev, tex, B, Storage::Full, &arena);
 		Assert::IsTrue(okFull.ok && SameBits(referenceFull.a, okFull.a) && SameBits(referenceFull.blocks, okFull.blocks), L"Full recovery equals the private Full result");
-		pl_tex_destroy(gpu, &tex);
 	}
 
 	TEST_METHOD(GrainSplitCompactWritesIntoTargets)
@@ -416,7 +453,9 @@ public:
 		const int w = 256, h = 144, B = BlockEdge(h);
 		const int bw = (w + B - 1) / B, bh = (h + B - 1) / B;
 		const Plane y = MakePlane(w, h, 3u);
-		pl_tex tex = UploadLuma(gpu, y);
+		TexGuard texGuard(gpu, UploadLuma(gpu, y));
+		pl_tex tex = texGuard.tex;
+		Assert::IsNotNull(tex, L"upload luma");
 		VpSkeleton::PlTexBackend backend(gpu);
 		const Product reference = Run(dev, tex, B, Storage::Compact, nullptr);
 		const Product referenceFull = Run(dev, tex, B, Storage::Full, nullptr);
@@ -429,11 +468,13 @@ public:
 			b = a; b.fmt = VpSkeleton::TexFormat::RG16;
 			blk.w = static_cast<uint32_t>(bw); blk.h = static_cast<uint32_t>(bh); blk.fmt = VpSkeleton::TexFormat::RGBA32F;
 			GrainSplit::Gpu::Targets t;
+			TargetsGuard targetsGuard(backend, t);
 			t.split = backend.Create(a);
 			t.splitB = compact ? backend.Create(b) : nullptr;
 			t.blocks = backend.Create(blk);
 			Assert::IsTrue(t.split && t.blocks && (!compact || t.splitB), L"target textures created");
 			GrainSplit::Gpu::Splitter splitter;
+			SplitterGuard spGuard(gpu, &splitter);
 			GrainSplit::Gpu::Options o;
 			o.storage = compact ? Storage::Compact : Storage::Full;
 			o.targets = t;
@@ -451,11 +492,7 @@ public:
 			Assert::AreEqual(!compact, GrainSplit::Gpu::Fits(&noB, w, h, B, 1.0, kCodeUnit, 0), L"Fits needs splitB for Compact only");
 			splitter.Release(gpu);   // never destroys the caller's targets
 			Assert::IsTrue(t.split->params.w == w, L"targets survive Release");
-			backend.Destroy(t.split);
-			if (t.splitB) backend.Destroy(t.splitB);
-			backend.Destroy(t.blocks);
 		}
-		pl_tex_destroy(gpu, &tex);
 	}
 
 	TEST_METHOD(GrainSplitViewGlslAndBind)
@@ -477,12 +514,15 @@ public:
 		{
 			const int w = sizes[si][0], h = sizes[si][1], B = BlockEdge(h);
 			const Plane y = MakePlane(w, h, 41u + static_cast<uint32_t>(si));
-			pl_tex tex = UploadLuma(gpu, y);
+			TexGuard texGuard(gpu, UploadLuma(gpu, y));
+			pl_tex tex = texGuard.tex;
+			Assert::IsNotNull(tex, L"upload luma");
 			std::vector<float> fetch[2], blocks[2];
 			for (int mode = 0; mode < 2; ++mode)
 			{
 				const Storage st = mode == 0 ? Storage::Full : Storage::Compact;
 				GrainSplit::Gpu::Splitter splitter;
+				SplitterGuard spGuard(gpu, &splitter);
 				GrainSplit::Gpu::Options o;
 				o.storage = st;
 				Assert::IsTrue(splitter.Compute(gpu, dev.dispatch, tex, 0, kCodeUnit, 1.0, B, GrainSplit::Params(), o), Wide(splitter.LastError()).c_str());
@@ -496,11 +536,14 @@ public:
 					Assert::IsTrue(std::strcmp(desc[i].desc.name, want[mode][i]) == 0, Wide(std::string("descriptor name ") + want[mode][i]).c_str());
 					Assert::IsTrue(desc[i].desc.type == PL_DESC_SAMPLED_TEX, L"sampled");
 				}
-				pl_tex outFetch = nullptr, outBlocks = nullptr;
+				pl_tex rawFetch = nullptr, rawBlocks = nullptr;
 				const pl_fmt f4 = VpvGpu::FloatFormat(gpu, 4);
-				Assert::IsTrue(VpvGpu::Ensure(gpu, outFetch, f.w, f.h, f4) && VpvGpu::Ensure(gpu, outBlocks, f.bw, f.bh, f4), L"output textures");
-				desc.push_back(VpvGpu::Storage("out_fetch", outFetch));
-				desc.push_back(VpvGpu::Storage("out_blocks", outBlocks));
+				Assert::IsTrue(VpvGpu::Ensure(gpu, rawFetch, f.w, f.h, f4), L"out_fetch texture");
+				TexGuard outFetchGuard(gpu, rawFetch);
+				Assert::IsTrue(VpvGpu::Ensure(gpu, rawBlocks, f.bw, f.bh, f4), L"out_blocks texture");
+				TexGuard outBlocksGuard(gpu, rawBlocks);
+				desc.push_back(VpvGpu::Storage("out_fetch", outFetchGuard.tex));
+				desc.push_back(VpvGpu::Storage("out_blocks", outBlocksGuard.tex));
 				const std::string hdr = GrainSplit::Gpu::ViewGlsl(st, kCodeUnit) + VpvGpu::DefineInt("TW", f.w) + VpvGpu::DefineInt("TH", f.h) +
 					VpvGpu::DefineInt("TBW", f.bw) + VpvGpu::DefineInt("TBH", f.bh);
 				const bool ran = VpvGpu::Pass(dev.dispatch, "grain split accessor test", hdr, R"GLSL(
@@ -509,10 +552,8 @@ if (p.x < TW && p.y < TH) imageStore(out_fetch, p, gs_fetch(p));
 if (p.x < TBW && p.y < TBH) imageStore(out_blocks, p, vec4(gs_blocks(p), 0.0, 0.0));
 )GLSL", desc.data(), static_cast<int>(desc.size()), nullptr, 0, (f.w + 15) / 16, (f.h + 15) / 16, 0);
 				Assert::IsTrue(ran, L"accessor shader compiled and ran");
-				fetch[mode] = DownloadRGBA(gpu, dev.dispatch, outFetch);
-				blocks[mode] = DownloadRGBA(gpu, dev.dispatch, outBlocks);
-				pl_tex_destroy(gpu, &outFetch);
-				pl_tex_destroy(gpu, &outBlocks);
+				fetch[mode] = DownloadRGBA(gpu, dev.dispatch, outFetchGuard.tex);
+				blocks[mode] = DownloadRGBA(gpu, dev.dispatch, outBlocksGuard.tex);
 				// the accessor in the Full layout is the raw texel (exact)
 				if (mode == 0)
 				{
@@ -523,7 +564,6 @@ if (p.x < TBW && p.y < TBH) imageStore(out_blocks, p, vec4(gs_blocks(p), 0.0, 0.
 						same = rawBlocks[i * 4] == blocks[0][i * 4] && rawBlocks[i * 4 + 1] == blocks[0][i * 4 + 1];
 					Assert::IsTrue(same, L"Full gs_blocks returns (N, e3) exactly");
 				}
-				splitter.Release(gpu);
 			}
 			Assert::IsTrue(fetch[0].size() == fetch[1].size() && !fetch[0].empty(), L"both layouts read back");
 			for (size_t i = 0; i < fetch[0].size() / 4; ++i)
@@ -541,7 +581,6 @@ if (p.x < TBW && p.y < TBH) imageStore(out_blocks, p, vec4(gs_blocks(p), 0.0, 0.
 			for (size_t i = 0; i < blocks[0].size() / 4; ++i)
 				blocksSame = blocksSame && blocks[0][i * 4] == blocks[1][i * 4] && blocks[0][i * 4 + 1] == blocks[1][i * 4 + 1];
 			Assert::IsTrue(blocksSame, L"gs_blocks equal in both layouts");
-			pl_tex_destroy(gpu, &tex);
 		}
 		LogF("accessor, Compact vs Full: |s| (<= 64 codes) %.5f codes, |s| relative (> 64 codes) %.2e, |base| %.5f codes, |f| %.2e", worstS, worstSrel, worstBase, worstF);
 		// fp16 keeps 11 significant bits: half an ulp is 2^-11 relative (0.03 codes at 64); base is quantised to 1/65535 of the
@@ -565,7 +604,9 @@ if (p.x < TBW && p.y < TBH) imageStore(out_blocks, p, vec4(gs_blocks(p), 0.0, 0.
 		{
 			const int w = sizes[si][0], h = sizes[si][1], B = BlockEdge(h);
 			const Plane y = MakePlane(w, h, 41u + static_cast<uint32_t>(si));
-			pl_tex tex = UploadLuma(gpu, y);
+			TexGuard texGuard(gpu, UploadLuma(gpu, y));
+			pl_tex tex = texGuard.tex;
+			Assert::IsNotNull(tex, L"upload luma");
 			const Product comp = Run(dev, tex, B, Storage::Compact, nullptr);
 			const Product again = Run(dev, tex, B, Storage::Compact, nullptr);
 			const Product full = Run(dev, tex, B, Storage::Full, nullptr);
@@ -594,11 +635,165 @@ if (p.x < TBW && p.y < TBH) imageStore(out_blocks, p, vec4(gs_blocks(p), 0.0, 0.
 			// old "Full blocks.zw == 0 in every block" (count == blocks total) -> new "Full blocks == Compact blocks bit for
 			// bit": v3 STATS/NMIN write (N, e3, e1, e2) in both layouts from the same inputs, only APPLY differs by layout.
 			Assert::IsTrue(SameBits(full.blocks, comp.blocks), L"Full blocks carry (N, e3, e1, e2) exactly as Compact does");
-			pl_tex_destroy(gpu, &tex);
 		}
 		const std::string full = GrainSplit::Gpu::ViewGlsl(Storage::Full, kCodeUnit), compact = GrainSplit::Gpu::ViewGlsl(Storage::Compact, kCodeUnit);
 		Assert::IsTrue(full.find("GS_HAS_ENERGIES 0") != std::string::npos && full.find("vec2(-1.0)") != std::string::npos, L"Full: energies unavailable");
 		Assert::IsTrue(compact.find("GS_HAS_ENERGIES 1") != std::string::npos && compact.find("gs_tilt") != std::string::npos && compact.find("gs_energies") != std::string::npos,
 			L"Compact: energies and tilt accessors");
+	}
+
+	BEGIN_TEST_METHOD_ATTRIBUTE(GrainSplitViewGlslEnergiesTiltAndCrAccessorsCompileAndMatchOnWarp)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(GrainSplitViewGlslEnergiesTiltAndCrAccessorsCompileAndMatchOnWarp)
+	{
+		using namespace GrainSplitCompactGpuTestsNs;
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+
+		const int w = 256, h = 144, B = BlockEdge(h);
+		const Plane cbPlane = MakePlane(w, h, 53u);
+		Plane crPlane = MakePlane(w, h, 97u);
+		for (int y = 0; y < h; ++y)
+			for (int x = 0; x < w; ++x)
+				crPlane.at(x, y) = std::round((std::min)(1023.0, (std::max)(0.0, 1023.0 - crPlane.at(x, y))) * 64.0) / 64.0;
+
+		TexGuard cbTex(gpu, UploadLuma(gpu, cbPlane));
+		TexGuard crTex(gpu, UploadLuma(gpu, crPlane));
+		Assert::IsNotNull(cbTex.tex, L"upload Cb plane");
+		Assert::IsNotNull(crTex.tex, L"upload Cr plane");
+
+		std::vector<float> crFetch[2], crBlocks[2];
+		for (int mode = 0; mode < 2; ++mode)
+		{
+			const Storage st = (mode == 0) ? Storage::Full : Storage::Compact;
+			GrainSplit::Gpu::Splitter spCbRaw, spCrRaw;
+			SplitterGuard spCb(gpu, &spCbRaw), spCr(gpu, &spCrRaw);
+			GrainSplit::Gpu::Options o;
+			o.storage = st;
+			Assert::IsTrue(spCbRaw.Compute(gpu, dev.dispatch, cbTex.tex, 0, kCodeUnit, 1.0, B, GrainSplit::Params(), o),
+				Wide(spCbRaw.LastError()).c_str());
+			Assert::IsTrue(spCrRaw.Compute(gpu, dev.dispatch, crTex.tex, 0, kCodeUnit, 1.0, B, GrainSplit::Params(), o),
+				Wide(spCrRaw.LastError()).c_str());
+
+			const GrainSplit::Gpu::Frame& fCb = spCbRaw.Out();
+			const GrainSplit::Gpu::Frame& fCr = spCrRaw.Out();
+
+			std::vector<pl_shader_desc> desc;
+			GrainSplit::Gpu::BindView(fCb, desc);
+			GrainSplit::Gpu::BindViewCr(fCr, desc);
+			Assert::AreEqual(static_cast<size_t>(mode == 0 ? 4 : 6), desc.size(), L"BindView + BindViewCr descriptor count");
+			const char* const wantFull[4] = { "split", "gblocks", "split_cr", "gblocks_cr" };
+			const char* const wantComp[6] = { "gs_a", "gs_b", "gblocks", "gs_a_cr", "gs_b_cr", "gblocks_cr" };
+			for (size_t i = 0; i < desc.size(); ++i)
+			{
+				const char* expectedName = (mode == 0) ? wantFull[i] : wantComp[i];
+				Assert::IsTrue(std::strcmp(desc[i].desc.name, expectedName) == 0,
+					Wide(std::string("unexpected descriptor name: ") + desc[i].desc.name).c_str());
+				Assert::IsTrue(desc[i].desc.type == PL_DESC_SAMPLED_TEX, L"sampled view texture");
+			}
+
+			const pl_fmt f4 = VpvGpu::FloatFormat(gpu, 4);
+			pl_tex rawCbFetch = nullptr, rawCrFetch = nullptr, rawCbMod = nullptr, rawCrBlk = nullptr;
+			Assert::IsTrue(VpvGpu::Ensure(gpu, rawCbFetch, fCb.w, fCb.h, f4), L"alloc out_cb_fetch");
+			TexGuard outCbFetch(gpu, rawCbFetch);
+			Assert::IsTrue(VpvGpu::Ensure(gpu, rawCrFetch, fCr.w, fCr.h, f4), L"alloc out_cr_fetch");
+			TexGuard outCrFetch(gpu, rawCrFetch);
+			Assert::IsTrue(VpvGpu::Ensure(gpu, rawCbMod, fCb.bw, fCb.bh, f4), L"alloc out_cb_mod");
+			TexGuard outCbMod(gpu, rawCbMod);
+			Assert::IsTrue(VpvGpu::Ensure(gpu, rawCrBlk, fCr.bw, fCr.bh, f4), L"alloc out_cr_blk");
+			TexGuard outCrBlk(gpu, rawCrBlk);
+
+			desc.push_back(VpvGpu::Storage("out_cb_fetch", outCbFetch.tex));
+			desc.push_back(VpvGpu::Storage("out_cr_fetch", outCrFetch.tex));
+			desc.push_back(VpvGpu::Storage("out_cb_mod", outCbMod.tex));
+			desc.push_back(VpvGpu::Storage("out_cr_blk", outCrBlk.tex));
+
+			const std::string hdr = GrainSplit::Gpu::ViewGlsl(st, kCodeUnit) +
+				GrainSplit::Gpu::ViewGlslCr(st, kCodeUnit) +
+				VpvGpu::DefineInt("TW", fCb.w) + VpvGpu::DefineInt("TH", fCb.h) +
+				VpvGpu::DefineInt("TBW", fCb.bw) + VpvGpu::DefineInt("TBH", fCb.bh);
+			const bool ran = VpvGpu::Pass(dev.dispatch, "grain split energies/tilt + Cr accessor test", hdr, R"GLSL(
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+if (p.x < TW && p.y < TH)
+{
+    imageStore(out_cb_fetch, p, gs_fetch(p));
+    imageStore(out_cr_fetch, p, gs_fetch_cr(p));
+}
+if (p.x < TBW && p.y < TBH)
+{
+    imageStore(out_cb_mod, p, vec4(gs_energies(p), gs_tilt(p), float(GS_HAS_ENERGIES)));
+    imageStore(out_cr_blk, p, vec4(gs_blocks(p), gs_blocks_cr(p)));
+}
+)GLSL", desc.data(), static_cast<int>(desc.size()), nullptr, 0, (fCb.w + 15) / 16, (fCb.h + 15) / 16, 0);
+			Assert::IsTrue(ran, L"ViewGlsl + ViewGlslCr shader must compile and dispatch on WARP");
+
+			const std::vector<float> cbFetch = DownloadRGBA(gpu, dev.dispatch, outCbFetch.tex);
+			crFetch[mode] = DownloadRGBA(gpu, dev.dispatch, outCrFetch.tex);
+			const std::vector<float> cbMod = DownloadRGBA(gpu, dev.dispatch, outCbMod.tex);
+			crBlocks[mode] = DownloadRGBA(gpu, dev.dispatch, outCrBlk.tex);
+			const std::vector<float> rawCbBlocks = DownloadRGBA(gpu, dev.dispatch, fCb.blocks);
+			const std::vector<float> rawCrBlocks = DownloadRGBA(gpu, dev.dispatch, fCr.blocks);
+
+			const size_t nBlocks = static_cast<size_t>(fCb.bw) * static_cast<size_t>(fCb.bh);
+			double maxCbCrBaseDiff = 0.0;
+			for (size_t i = 0; i < cbFetch.size() / 4u; ++i)
+				maxCbCrBaseDiff = (std::max)(maxCbCrBaseDiff,
+					std::fabs(static_cast<double>(crFetch[mode][i * 4u + 3u]) - static_cast<double>(cbFetch[i * 4u + 3u])));
+			Assert::IsTrue(maxCbCrBaseDiff > 100.0,
+				L"negative control: gs_fetch_cr must read Cr split and differ strongly from Cb gs_fetch");
+
+			for (size_t b = 0; b < nBlocks; ++b)
+			{
+				Assert::AreEqual(rawCrBlocks[b * 4u + 0u], crBlocks[mode][b * 4u + 2u], 0.0f, L"gs_blocks_cr.x == Cr N");
+				Assert::AreEqual(rawCrBlocks[b * 4u + 1u], crBlocks[mode][b * 4u + 3u], 0.0f, L"gs_blocks_cr.y == Cr e3");
+			}
+
+			if (mode == 0)
+			{
+				const std::vector<float> rawCrSplit = DownloadRGBA(gpu, dev.dispatch, fCr.split);
+				Assert::IsTrue(SameBits(rawCrSplit, crFetch[0]), L"Full gs_fetch_cr equals stored Cr split texels bit-for-bit");
+				for (size_t b = 0; b < nBlocks; ++b)
+				{
+					Assert::AreEqual(-1.0f, cbMod[b * 4u + 0u], 0.0f, L"Full gs_energies.x == -1");
+					Assert::AreEqual(-1.0f, cbMod[b * 4u + 1u], 0.0f, L"Full gs_energies.y == -1");
+					Assert::AreEqual(0.0f, cbMod[b * 4u + 2u], 0.0f, L"Full gs_tilt == 0");
+					Assert::AreEqual(0.0f, cbMod[b * 4u + 3u], 0.0f, L"Full GS_HAS_ENERGIES == 0");
+				}
+			}
+			else
+			{
+				float minTilt = 1e9f, maxTilt = -1e9f;
+				for (size_t b = 0; b < nBlocks; ++b)
+				{
+					const float e1 = rawCbBlocks[b * 4u + 2u];
+					const float e2 = rawCbBlocks[b * 4u + 3u];
+					const float expectedTilt = std::log2((e1 + 1e-3f) / (e2 + 1e-3f));
+					Assert::AreEqual(e1, cbMod[b * 4u + 0u], 0.0f, L"Compact gs_energies.x == blocks.z (e1)");
+					Assert::AreEqual(e2, cbMod[b * 4u + 1u], 0.0f, L"Compact gs_energies.y == blocks.w (e2)");
+					Assert::AreEqual(expectedTilt, cbMod[b * 4u + 2u], 1e-5f, L"Compact gs_tilt matches log2((e1+1e-3)/(e2+1e-3))");
+					Assert::AreEqual(1.0f, cbMod[b * 4u + 3u], 0.0f, L"Compact GS_HAS_ENERGIES == 1");
+					minTilt = (std::min)(minTilt, cbMod[b * 4u + 2u]);
+					maxTilt = (std::max)(maxTilt, cbMod[b * 4u + 2u]);
+				}
+				Assert::IsTrue(maxTilt - minTilt > 0.25f, L"Compact gs_tilt spans non-trivial spectral tilt");
+			}
+		}
+
+		double worstCrS = 0.0, worstCrSrel = 0.0, worstCrF = 0.0, worstCrBase = 0.0;
+		for (size_t i = 0; i < crFetch[0].size() / 4u; ++i)
+		{
+			for (int c = 0; c < 2; ++c)
+			{
+				const double a = crFetch[0][i * 4u + c], b = crFetch[1][i * 4u + c], d = std::fabs(b - a);
+				if (std::fabs(a) <= 64.0) worstCrS = (std::max)(worstCrS, d);
+				else worstCrSrel = (std::max)(worstCrSrel, d / std::fabs(a));
+			}
+			worstCrF = (std::max)(worstCrF, std::fabs(static_cast<double>(crFetch[1][i * 4u + 2u]) - crFetch[0][i * 4u + 2u]));
+			worstCrBase = (std::max)(worstCrBase, std::fabs(static_cast<double>(crFetch[1][i * 4u + 3u]) - crFetch[0][i * 4u + 3u]));
+		}
+		Assert::IsTrue(worstCrS <= 0.05 && worstCrSrel <= 1.0 / 1024.0 && worstCrBase <= 0.05 && worstCrF <= 1.0 / 255.0,
+			L"ViewGlslCr Compact vs Full within fp16 / unorm bounds");
 	}
 };

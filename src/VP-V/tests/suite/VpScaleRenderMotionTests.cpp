@@ -5,6 +5,7 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/tests/support/HardwarePrerequisites.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 #include <VP-V/tests/SettingsTestSupport.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include "../../../../tools/vp-scale-render/VpScaleRenderCore.h"
@@ -17,6 +18,7 @@
 #include <cmath>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -118,13 +120,12 @@ namespace VpScaleRenderMotionTests
 			return text.substr(a + head.size(), b == std::string::npos ? std::string::npos : b + 1 - a - head.size());
 		}
 
-		static std::string WriteTemp(const std::string& name, const std::string& text)
+		static VpvTestSupport::ScopedTempFile WriteTemp(const std::string& name, const std::string& text)
 		{
-			char temp[MAX_PATH] = {};
-			GetTempPathA(MAX_PATH, temp);
-			const std::string path = std::string(temp) + "vpsr-cfg-" + name;
-			std::ofstream(path, std::ios::binary | std::ios::trunc) << text;
-			return path;
+			const std::string suffix = "-" + name;
+			VpvTestSupport::ScopedTempFile tmp(VpvTestSupport::UniqueTempPath("vpsr-cfg", suffix.c_str()));
+			std::ofstream(tmp.path, std::ios::binary | std::ios::trunc) << text;
+			return tmp;
 		}
 
 		static std::string RepoFile(const std::string& relative)
@@ -200,10 +201,9 @@ namespace VpScaleRenderMotionTests
 				// occlusion_mask in VideoProcessor.cfg whenever the file is unified.
 				if (okOriginal && RendererProfileConfig::IsUnified(a))
 				{
-					const std::string mixedTmp = WriteTemp("sample-mixed-" + std::to_string(caseIdx) + ".cfg", out);
+					const VpvTestSupport::ScopedTempFile mixedTmp = WriteTemp("sample-mixed-" + std::to_string(caseIdx) + ".cfg", out);
 					std::string errMixed;
-					const bool okMixed = VpScaleRenderCore::ValidateRendererConfig(mixedTmp, errMixed);
-					DeleteFileA(mixedTmp.c_str());
+					const bool okMixed = VpScaleRenderCore::ValidateRendererConfig(mixedTmp.path, errMixed);
 					Assert::IsFalse(okMixed,
 						L"Bill purity negative control: pure-Bill ValidateRendererConfig must reject occlusion_mask in VideoProcessor.cfg");
 					++rejectedMixed;
@@ -211,23 +211,9 @@ namespace VpScaleRenderMotionTests
 
 				std::string billText, vpvText;
 				Vpv::SidecarConfig::SplitMixedConfigText(out, billText, vpvText);
-				char tempBase[MAX_PATH] = {};
-				GetTempPathA(MAX_PATH, tempBase);
-				const std::string dir = std::string(tempBase) + "vpsr-split-" +
-					std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64()) + "-" + std::to_string(caseIdx);
-				CreateDirectoryA(dir.c_str(), nullptr);
-				const std::string tmp = dir + "\\VideoProcessor.cfg";
+				const VpvTestSupport::ScopedTempDir splitDir("vpsr-split");
+				const std::string tmp = splitDir.path + "\\VideoProcessor.cfg";
 				const std::string vpvPath = Vpv::SidecarConfig::ResolveVpvConfigPath(tmp);
-				struct DirCleanup
-				{
-					std::string cfg, vpv, folder;
-					~DirCleanup()
-					{
-						DeleteFileA(vpv.c_str());
-						DeleteFileA(cfg.c_str());
-						RemoveDirectoryA(folder.c_str());
-					}
-				} cleanup{ tmp, vpvPath, dir };
 				{
 					std::ofstream fBill(tmp, std::ios::binary | std::ios::trunc);
 					fBill << billText;
@@ -288,10 +274,10 @@ namespace VpScaleRenderMotionTests
 			Assert::IsTrue(static_cast<bool>(in), L"committed legacy example docs\\examples\\VideoProcessorRenderer.legacy.cfg must exist");
 			{
 				const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-				const std::string tmp = WriteTemp("legacy.cfg", Seq::WithMotionOverrides(text, &plan));
+				const VpvTestSupport::ScopedTempFile tmp = WriteTemp("legacy.cfg", Seq::WithMotionOverrides(text, &plan));
 				ConfigFile a, b;
 				a.Load(legacyExample);
-				b.Load(tmp);
+				b.Load(tmp.path);
 				Assert::AreEqual(RendererProfileConfig::IsUnified(a), RendererProfileConfig::IsUnified(b), L"the legacy example keeps its form");
 			}
 		}
@@ -423,13 +409,47 @@ namespace VpScaleRenderMotionTests
 		return binary.substr(0, binary.find_last_of("\\/") + 1);
 	}
 
-	std::string TempFolder(const std::string& name)
+	struct ScopedComInit
 	{
-		char temp[MAX_PATH] = {};
-		GetTempPathA(MAX_PATH, temp);
-		std::string folder = std::string(temp) + "vp-scale-render-motion";
-		CreateDirectoryA(folder.c_str(), nullptr);
-		folder += "\\" + name;
+		HRESULT hr = E_FAIL;
+		explicit ScopedComInit(DWORD coinit) : hr(CoInitializeEx(nullptr, coinit)) {}
+		~ScopedComInit()
+		{
+			if (SUCCEEDED(hr))
+				CoUninitialize();
+		}
+		ScopedComInit(const ScopedComInit&) = delete;
+		ScopedComInit& operator=(const ScopedComInit&) = delete;
+	};
+
+	struct ScopedEnvVar
+	{
+		std::string name;
+		bool hadPrevious = false;
+		std::string previous;
+		ScopedEnvVar(const char* varName, const std::string& newValue) : name(varName)
+		{
+			std::vector<char> buf(32768, '\0');
+			SetLastError(ERROR_SUCCESS);
+			const DWORD len = GetEnvironmentVariableA(varName, buf.data(), static_cast<DWORD>(buf.size()));
+			if (len > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND)
+			{
+				hadPrevious = true;
+				previous.assign(buf.data(), len);
+			}
+			SetEnvironmentVariableA(varName, newValue.c_str());
+		}
+		~ScopedEnvVar()
+		{
+			SetEnvironmentVariableA(name.c_str(), hadPrevious ? previous.c_str() : nullptr);
+		}
+		ScopedEnvVar(const ScopedEnvVar&) = delete;
+		ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+	};
+
+	std::string TempSubfolder(const std::string& root, const std::string& name)
+	{
+		const std::string folder = root + "\\" + name;
 		CreateDirectoryA(folder.c_str(), nullptr);
 		return folder;
 	}
@@ -475,7 +495,7 @@ namespace VpScaleRenderMotionTests
 	{
 		std::vector<int> codes;
 		w = h = 0;
-		CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		ScopedComInit comInit(COINIT_MULTITHREADED);
 		CComPtr<IWICImagingFactory> factory;
 		if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return codes;
 		CComPtr<IWICBitmapDecoder> decoder;
@@ -510,18 +530,59 @@ namespace VpScaleRenderMotionTests
 	// override is already in the configuration (occlusion_mask off), so a run with `motion vectors` differs from
 	// one without in exactly one setting - occlusion_mask, the switch that starts the estimate (audit 2026-10-24:
 	// no confound from the other overrides).
-	Render RenderSequence(const std::string& name, const std::string& raw, int frames, bool motion, double requireMotion)
+	Render RenderSequence(const std::string& workRoot, const std::string& name, const std::string& raw, int frames, bool motion, double requireMotion)
 	{
-		const std::string folder = TempFolder(name);
+		const std::string folder = TempSubfolder(workRoot, name);
 		const std::string here = ModuleFolder();
 		const std::string dll = SettingsTestSupport::ResolveBesideOrParent(here, "vprenderer-beta\\VideoProcessorVPRendererBeta.dll");
+		const auto stripTrailingSlash = [](std::string p) {
+			while (!p.empty() && (p.back() == '\\' || p.back() == '/'))
+				p.pop_back();
+			return p;
+		};
+		const auto hasSsimShader = [](const std::string& dir) {
+			if (dir.empty()) return false;
+			const DWORD attr = GetFileAttributesA((dir + "\\shaders\\SSimDownscaler.glsl").c_str());
+			return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+		};
+		std::vector<std::string> shaderCandidates;
 		const size_t dllSlash = dll.find_last_of("\\/");
-		SetEnvironmentVariableA("VP_TEST_SHADER_DIR", (dllSlash != std::string::npos ? dll.substr(0, dllSlash) : (here + "vprenderer-beta")).c_str());
+		if (dllSlash != std::string::npos)
 		{
-			const std::string cache = here + "vp-harness-shader-cache";
-			CreateDirectoryA(cache.c_str(), nullptr);
-			CreateDirectoryA((cache + "\\vprenderer-beta").c_str(), nullptr);
-			SetEnvironmentVariableA("VP_TEST_SHADER_CACHE_DIR", cache.c_str());
+			const std::string dllDir = stripTrailingSlash(dll.substr(0, dllSlash));
+			shaderCandidates.push_back(dllDir);
+			const size_t parentSlash = dllDir.find_last_of("\\/");
+			if (parentSlash != std::string::npos)
+				shaderCandidates.push_back(stripTrailingSlash(dllDir.substr(0, parentSlash)));
+		}
+		shaderCandidates.push_back(stripTrailingSlash(here));
+		const std::string resolvedShader = SettingsTestSupport::ResolveBesideOrParent(here, "shaders\\SSimDownscaler.glsl");
+		const size_t shadersPos = resolvedShader.rfind("\\shaders\\SSimDownscaler.glsl");
+		if (shadersPos != std::string::npos)
+			shaderCandidates.push_back(stripTrailingSlash(resolvedShader.substr(0, shadersPos)));
+		std::unique_ptr<ScopedEnvVar> shaderDirEnv;
+		for (const auto& cand : shaderCandidates)
+		{
+			if (hasSsimShader(cand))
+			{
+				shaderDirEnv.reset(new ScopedEnvVar("VP_TEST_SHADER_DIR", cand));
+				break;
+			}
+		}
+		// Keep a persistent shader cache beside the test binary (never inside the per-run ScopedTempDir)
+		// so warm shader binaries survive across runs and cold compilation cannot trigger drift-correction drops.
+		std::unique_ptr<ScopedEnvVar> shaderCacheEnv;
+		{
+			char existingCache[MAX_PATH] = {};
+			const DWORD existingLen = GetEnvironmentVariableA("VP_TEST_SHADER_CACHE_DIR", existingCache, MAX_PATH);
+			if (existingLen == 0 || existingLen >= MAX_PATH)
+			{
+				const std::string cache = stripTrailingSlash(here) + "\\vp-harness-shader-cache";
+				CreateDirectoryA(cache.c_str(), nullptr);
+				CreateDirectoryA((cache + "\\vprenderer-beta").c_str(), nullptr);
+				CreateDirectoryA((cache + "\\vprenderer").c_str(), nullptr);
+				shaderCacheEnv.reset(new ScopedEnvVar("VP_TEST_SHADER_CACHE_DIR", cache));
+			}
 		}
 		std::string kv = "quality: high\ndithering: off\ndeband: off\ndeband_vp: off\nsource_resolution: native\n"
 			"adaptive_grain_map: on\nadaptive_chroma_ssim: off\nfbo_float32: on\ndownscaler: lanczos\ndownscale_light: linear\n"
@@ -615,16 +676,18 @@ namespace VpScaleRenderMotionTests
 			std::string reason;
 			if (!HardwarePrerequisites::RequireConditionOrSkip("PanRendersRunContinuousVectors",
 				HardwarePrerequisites::HardwareD3D11Renderer(reason), reason)) return;
+			const VpvTestSupport::ScopedTempDir workDir("vp-scale-render-motion");
+			const std::string sourcesDir = TempSubfolder(workDir.path, "sources");
 			const int frames = 36, grain = 6;
-			const std::string pan = TempFolder("sources") + "\\pan.raw", still = TempFolder("sources") + "\\still.raw",
-				alt = TempFolder("sources") + "\\alternating.raw";
+			const std::string pan = sourcesDir + "\\pan.raw", still = sourcesDir + "\\still.raw",
+				alt = sourcesDir + "\\alternating.raw";
 			WritePan(pan, 1920, 1080, frames, 4.0, 2.0, grain);   // whole pixels: exact motion, (2, 1) output px per frame
 			WritePan(still, 1920, 1080, frames, 0.0, 0.0, grain);
 			WritePan(alt, 1920, 1080, frames, 4.0, 2.0, grain, true);
 
 			// 1. motion vectors: every capture after the settle ran the grain map on vectors, no invalidation (from
 			// the sidecars), an estimate for (nearly) every source frame, every frame captured exactly once.
-			const Render on = RenderSequence("pan_vectors", pan, frames, true, 0.9);
+			const Render on = RenderSequence(workDir.path, "pan_vectors", pan, frames, true, 0.9);
 			const auto& c = on.outcome.check;
 			Logger::WriteMessage((on.outcome.summary + "\n").c_str());
 			Assert::AreEqual(0, on.outcome.rc, (L"motion check / captures: " + std::wstring(on.outcome.summary.begin(), on.outcome.summary.end())).c_str());
@@ -651,7 +714,7 @@ namespace VpScaleRenderMotionTests
 			// 3. The control: the same configuration with occlusion_mask off and the on-demand vector engine off
 			// (vector_demand: off; with it on, the grain map would ask for vectors itself), so the grain map runs
 			// without vectors; the vectors path is genuinely in the pixels.
-			const Render off = RenderSequence("pan_control", pan, frames, false, -1.0);
+			const Render off = RenderSequence(workDir.path, "pan_control", pan, frames, false, -1.0);
 			Logger::WriteMessage((off.outcome.summary + "\n").c_str());
 			Assert::AreEqual(0, off.outcome.rc);
 			Assert::AreEqual(0, off.outcome.check.vectors, L"without the estimate no capture has vectors");
@@ -675,12 +738,12 @@ namespace VpScaleRenderMotionTests
 			// consecutive frames (whatever the estimate returns describes no motion). The metric must separate them:
 			// on the pan the vectors' grain map matches the still's (it follows the motion); with meaningless vectors
 			// the difference collapses towards the control.
-			const Render st = RenderSequence("still_vectors", still, frames, true, 0.9);
+			const Render st = RenderSequence(workDir.path, "still_vectors", still, frames, true, 0.9);
 			Assert::AreEqual(0, st.outcome.rc, L"the still render passes the motion check");
-			const Render stOff = RenderSequence("still_control", still, frames, false, -1.0);
+			const Render stOff = RenderSequence(workDir.path, "still_control", still, frames, false, -1.0);
 			const double stillDiff = diffOf(st, stOff);
-			const Render al = RenderSequence("alternating_vectors", alt, frames, true, -1.0);
-			const Render alOff = RenderSequence("alternating_control", alt, frames, false, -1.0);
+			const Render al = RenderSequence(workDir.path, "alternating_vectors", alt, frames, true, -1.0);
+			const Render alOff = RenderSequence(workDir.path, "alternating_control", alt, frames, false, -1.0);
 			const double altDiff = diffOf(al, alOff);
 			Logger::WriteMessage(("mean |vectors - control| codes: pan " + std::to_string(panDiff) + ", still " + std::to_string(stillDiff) +
 				", alternating (negative control) " + std::to_string(altDiff) + "\n").c_str());

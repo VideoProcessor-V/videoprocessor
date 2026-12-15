@@ -52,6 +52,46 @@ namespace VideoProcessorTest
 			}
 		};
 
+		struct ScopedPlDispatch
+		{
+			pl_dispatch d = nullptr;
+			explicit ScopedPlDispatch(pl_dispatch disp) : d(disp) {}
+			~ScopedPlDispatch() { if (d) pl_dispatch_destroy(&d); }
+			ScopedPlDispatch(const ScopedPlDispatch&) = delete;
+			ScopedPlDispatch& operator=(const ScopedPlDispatch&) = delete;
+		};
+
+		struct ScopedPlTex
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			ScopedPlTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+			~ScopedPlTex() { if (tex && gpu) pl_tex_destroy(gpu, &tex); }
+			ScopedPlTex(const ScopedPlTex&) = delete;
+			ScopedPlTex& operator=(const ScopedPlTex&) = delete;
+		};
+
+		template <typename Mod>
+		struct ScopedGpuModuleRelease
+		{
+			pl_gpu gpu = nullptr;
+			Mod& mod;
+			ScopedGpuModuleRelease(pl_gpu g, Mod& m) : gpu(g), mod(m) {}
+			~ScopedGpuModuleRelease() { if (gpu) mod.Release(gpu); }
+			ScopedGpuModuleRelease(const ScopedGpuModuleRelease&) = delete;
+			ScopedGpuModuleRelease& operator=(const ScopedGpuModuleRelease&) = delete;
+		};
+
+		struct ScopedEntranceSegmentRelease
+		{
+			pl_gpu gpu = nullptr;
+			EntranceSegment::Segment& seg;
+			ScopedEntranceSegmentRelease(pl_gpu g, EntranceSegment::Segment& s) : gpu(g), seg(s) {}
+			~ScopedEntranceSegmentRelease() { if (gpu) seg.ReleaseDevice(gpu); }
+			ScopedEntranceSegmentRelease(const ScopedEntranceSegmentRelease&) = delete;
+			ScopedEntranceSegmentRelease& operator=(const ScopedEntranceSegmentRelease&) = delete;
+		};
+
 		class WarpEntranceHost final : public EntranceSegment::Host
 		{
 		public:
@@ -316,6 +356,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"WARP libplacebo test device required");
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedPlDispatch dispatchGuard(dispatch);
 			Assert::IsNotNull(dispatch);
 
 			const int W = 128, H = 128;
@@ -330,7 +371,9 @@ namespace VideoProcessorTest
 			pl_tex_params cp{};
 			cp.w = W / 2; cp.h = H / 2; cp.format = pl_find_named_fmt(gpu, "rg16"); cp.sampleable = true; cp.initial_data = chromaData.data();
 			pl_tex rawLuma = pl_tex_create(gpu, &lp);
+			ScopedPlTex rawLumaGuard(gpu, rawLuma);
 			pl_tex rawChroma = pl_tex_create(gpu, &cp);
+			ScopedPlTex rawChromaGuard(gpu, rawChroma);
 			Assert::IsTrue(rawLuma != nullptr && rawChroma != nullptr);
 
 			pl_frame rawB{};
@@ -350,6 +393,7 @@ namespace VideoProcessorTest
 			const RebaseOwnerCleanupGuard guard(&hostTag);
 			WarpEntranceHost segHost(gpu, dispatch);
 			SourceRebase::Module sourceRebase;
+			ScopedGpuModuleRelease<SourceRebase::Module> sourceRebaseGuard(gpu, sourceRebase);
 			PipelineSlots::Registry slots;
 			slots.SetComponent(PipelineSlots::Id::ScalingRebase, true);
 			slots.SetEnabled(PipelineSlots::Id::ScalingRebase, true);
@@ -381,6 +425,7 @@ namespace VideoProcessorTest
 			bind.detailPulseAheadSequence = &pulseAhead;
 
 			EntranceSegment::Segment seg(segHost, bind);
+			ScopedEntranceSegmentRelease segGuard(gpu, seg);
 
 			SkeletonMemo memo;
 			memo.SetHost(&hostTag);
@@ -468,12 +513,6 @@ namespace VideoProcessorTest
 			memo.OnSeal(33);
 			const AcquireResult rOrig = memo.Acquire(kP0RebaseDecision, 33, AcquireForm::Cpu);
 			Assert::IsTrue(rOrig.cause == AcquireCause::OwnerDeclined, L"OriginalPathway leaves P0 inert");
-
-			seg.ReleaseDevice(gpu);
-			sourceRebase.Release(gpu);
-			pl_tex_destroy(gpu, &rawLuma);
-			pl_tex_destroy(gpu, &rawChroma);
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		// B-04 / H-01 / H-02 / M-02 live-path test: exercises EntranceSegment::ProcessedB's production
@@ -511,6 +550,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"WARP libplacebo test device required");
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedPlDispatch dispatchGuard(dispatch);
 			Assert::IsNotNull(dispatch);
 
 			const int W = 128, H = 128;
@@ -521,7 +561,9 @@ namespace VideoProcessorTest
 			pl_tex_params cp{};
 			cp.w = W / 2; cp.h = H / 2; cp.format = pl_find_named_fmt(gpu, "rg16"); cp.sampleable = true; cp.initial_data = chromaData.data();
 			pl_tex rawLuma = pl_tex_create(gpu, &lp);
+			ScopedPlTex rawLumaGuard(gpu, rawLuma);
 			pl_tex rawChroma = pl_tex_create(gpu, &cp);
+			ScopedPlTex rawChromaGuard(gpu, rawChroma);
 			Assert::IsTrue(rawLuma != nullptr && rawChroma != nullptr);
 
 			pl_frame rawB{};
@@ -570,6 +612,7 @@ namespace VideoProcessorTest
 
 			WarpEntranceHost segHost(gpu, dispatch);
 			SourceRebase::Module sourceRebase;
+			ScopedGpuModuleRelease<SourceRebase::Module> sourceRebaseGuard(gpu, sourceRebase);
 			PipelineSlots::Registry slots;
 			slots.SetComponent(PipelineSlots::Id::ScalingRebase, true);
 			slots.SetEnabled(PipelineSlots::Id::ScalingRebase, true);
@@ -600,6 +643,7 @@ namespace VideoProcessorTest
 			bind.detailPulseAheadSequence = &pulseAhead;
 
 			EntranceSegment::Segment seg(segHost, bind);
+			ScopedEntranceSegmentRelease segGuard(gpu, seg);
 			seg.BindHost(&hostTag);
 			EntranceSegment::PublishSteadyP0Decision(&hostTag, 40, factorX, factor, -1);
 
@@ -661,12 +705,6 @@ namespace VideoProcessorTest
 				L"B-04: startup warm-up bypass must be counted visibly (never silent)");
 			Assert::IsTrue(memo->Decisions().empty(),
 				L"B-04: startup warm-up must NEVER poison SkeletonMemo Decisions() with NotQueued/NotPlannedAhead");
-
-			seg.ReleaseDevice(gpu);
-			sourceRebase.Release(gpu);
-			pl_tex_destroy(gpu, &rawLuma);
-			pl_tex_destroy(gpu, &rawChroma);
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		// W6-SEAL (PROD-H-01 & PROD-M-02): Segment::Rebase must render frame B at B's kP0RebaseDecision
@@ -701,6 +739,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"WARP libplacebo test device required");
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedPlDispatch dispatchGuard(dispatch);
 			Assert::IsNotNull(dispatch);
 
 			const int W = 128, H = 128;
@@ -711,7 +750,9 @@ namespace VideoProcessorTest
 			pl_tex_params cp{};
 			cp.w = W / 2; cp.h = H / 2; cp.format = pl_find_named_fmt(gpu, "rg16"); cp.sampleable = true; cp.initial_data = chromaData.data();
 			pl_tex rawLuma = pl_tex_create(gpu, &lp);
+			ScopedPlTex rawLumaGuard(gpu, rawLuma);
 			pl_tex rawChroma = pl_tex_create(gpu, &cp);
+			ScopedPlTex rawChromaGuard(gpu, rawChroma);
 			Assert::IsTrue(rawLuma != nullptr && rawChroma != nullptr);
 
 			pl_frame rawB{};
@@ -760,6 +801,7 @@ namespace VideoProcessorTest
 
 			WarpEntranceHost segHost(gpu, dispatch);
 			SourceRebase::Module sourceRebase;
+			ScopedGpuModuleRelease<SourceRebase::Module> sourceRebaseGuard(gpu, sourceRebase);
 			PipelineSlots::Registry slots;
 			slots.SetComponent(PipelineSlots::Id::ScalingRebase, true);
 			slots.SetEnabled(PipelineSlots::Id::ScalingRebase, true);
@@ -791,6 +833,7 @@ namespace VideoProcessorTest
 			bind.detailPulseAheadSequence = &pulseAhead;
 
 			EntranceSegment::Segment seg(segHost, bind);
+			ScopedEntranceSegmentRelease segGuard(gpu, seg);
 			seg.BindHost(&hostTag);
 
 			std::vector<VpSkeleton::AheadDemand> demands;
@@ -869,12 +912,6 @@ namespace VideoProcessorTest
 			Assert::AreEqual(96, pbPostSeal->tex[0]->params.w, L"Slice 3 HIGH-01: ProcessedB must use P0 factorX (0.75 -> 96)");
 			Assert::AreEqual(96, pbPostSeal->tex[0]->params.h, L"Slice 3 HIGH-01: ProcessedB must use P0 factorY (0.75 -> 96)");
 			Assert::AreEqual(sourceRebase.Kernel(), -1, L"SourceRebase::ApplyWithKernel must restore caller kernel after per-call override");
-
-			seg.ReleaseDevice(gpu);
-			sourceRebase.Release(gpu);
-			pl_tex_destroy(gpu, &rawLuma);
-			pl_tex_destroy(gpu, &rawChroma);
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		// SC-18 (CPU): P0 look-ahead fade progress advances strictly by source-PTS frame period
@@ -896,7 +933,6 @@ namespace VideoProcessorTest
 			const double period60 = 16666.6666666667;   // 60 fps
 
 			const VpRebase::Decision p1Before = VpRebase::OwnerFills::PreviewDecision(d, 102, fadeUsH, fadeUsV, period24);
-			std::this_thread::sleep_for(std::chrono::milliseconds(15));
 			const VpRebase::Decision p1After = VpRebase::OwnerFills::PreviewDecision(d, 102, fadeUsH, fadeUsV, period24);
 
 			const double expectedH = 0.1 + (2.0 * period24) / fadeUsH;
@@ -950,6 +986,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"WARP libplacebo test device required");
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedPlDispatch dispatchGuard(dispatch);
 			Assert::IsNotNull(dispatch);
 
 			const int W = 128, H = 128;
@@ -960,7 +997,9 @@ namespace VideoProcessorTest
 			pl_tex_params cp{};
 			cp.w = W / 2; cp.h = H / 2; cp.format = pl_find_named_fmt(gpu, "rg16"); cp.sampleable = true; cp.initial_data = chromaData.data();
 			pl_tex rawLuma = pl_tex_create(gpu, &lp);
+			ScopedPlTex rawLumaGuard(gpu, rawLuma);
 			pl_tex rawChroma = pl_tex_create(gpu, &cp);
+			ScopedPlTex rawChromaGuard(gpu, rawChroma);
 			Assert::IsTrue(rawLuma && rawChroma);
 
 			pl_frame rawFrame{};
@@ -1009,8 +1048,11 @@ namespace VideoProcessorTest
 
 			WarpEntranceHost segHost(gpu, dispatch);
 			SourceRebase::Module sourceRebase;
+			ScopedGpuModuleRelease<SourceRebase::Module> sourceRebaseGuard(gpu, sourceRebase);
 			VpDebander::Module debander;
+			ScopedGpuModuleRelease<VpDebander::Module> debanderGuard(gpu, debander);
 			DetailPulse::Module detailPulse;
+			ScopedGpuModuleRelease<DetailPulse::Module> detailPulseGuard(gpu, detailPulse);
 			PipelineSlots::Registry slots;
 			slots.SetComponent(PipelineSlots::Id::ScalingRebase, true);
 			slots.SetEnabled(PipelineSlots::Id::ScalingRebase, true);
@@ -1044,6 +1086,7 @@ namespace VideoProcessorTest
 			bind.detailPulseAheadSequence = &pulseAhead;
 
 			EntranceSegment::Segment seg(segHost, bind);
+			ScopedEntranceSegmentRelease segGuard(gpu, seg);
 			seg.BindHost(&hostTag);
 
 			std::vector<VpSkeleton::AheadDemand> demands;
@@ -1093,12 +1136,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(seg.Run(reqA, outARepeat), L"SC-18: Frame A repeat Run after ProcessedB must succeed");
 			Assert::AreEqual(64, outARepeat.planes[0].texture->params.w, L"SC-18: Frame A must remain 64x64 after B ran at 96x96");
 			Assert::AreEqual(64, outARepeat.planes[0].texture->params.h, L"SC-18: Frame A must remain 64x64 after B ran at 96x96");
-
-			seg.ReleaseDevice(gpu);
-			sourceRebase.Release(gpu);
-			pl_tex_destroy(gpu, &rawLuma);
-			pl_tex_destroy(gpu, &rawChroma);
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		// R9-F5-D2-L1 (pure CPU): RebasedStampCurrent and MakeP38OwnerFill verify slot, run, generation,
@@ -1243,6 +1280,7 @@ namespace VideoProcessorTest
 				return;
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedPlDispatch dispatchGuard(dispatch);
 			Assert::IsNotNull(dispatch);
 
 			const int W = 128;
@@ -1262,7 +1300,9 @@ namespace VideoProcessorTest
 			cp.sampleable = true;
 			cp.initial_data = chromaData.data();
 			pl_tex rawLuma = pl_tex_create(gpu, &lp);
+			ScopedPlTex rawLumaGuard(gpu, rawLuma);
 			pl_tex rawChroma = pl_tex_create(gpu, &cp);
+			ScopedPlTex rawChromaGuard(gpu, rawChroma);
 			Assert::IsTrue(rawLuma != nullptr && rawChroma != nullptr);
 
 			pl_frame rawFrame{};
@@ -1302,7 +1342,9 @@ namespace VideoProcessorTest
 
 			// Part 1: SourceRebase::Module::Release(gpu) invalidates slot-0 stamps while another module's slot-1 stays valid.
 			SourceRebase::Module rebaseSlot0;
+			ScopedGpuModuleRelease<SourceRebase::Module> rebaseSlot0Guard(gpu, rebaseSlot0);
 			SourceRebase::Module rebaseSlot1;
+			ScopedGpuModuleRelease<SourceRebase::Module> rebaseSlot1Guard(gpu, rebaseSlot1);
 			pl_frame out0{};
 			pl_frame out1{};
 			Assert::IsTrue(rebaseSlot0.Apply(gpu, dispatch, rawFrame, 0.5, out0, 0),
@@ -1350,7 +1392,9 @@ namespace VideoProcessorTest
 			// Part 2: EntranceSegment::Segment::ReleaseDevice(gpu) invalidates p6RunnerHost stamps directly.
 			WarpEntranceHost segHost(gpu, dispatch);
 			VpDebander::Module debander;
+			ScopedGpuModuleRelease<VpDebander::Module> debanderGuard(gpu, debander);
 			DetailPulse::Module detailPulse;
+			ScopedGpuModuleRelease<DetailPulse::Module> detailPulseGuard(gpu, detailPulse);
 			PipelineSlots::Registry slots;
 			slots.SetComponent(PipelineSlots::Id::ScalingRebase, true);
 			slots.SetEnabled(PipelineSlots::Id::ScalingRebase, true);
@@ -1389,6 +1433,7 @@ namespace VideoProcessorTest
 			bind.detailPulseAheadSequence = &pulseAhead;
 
 			EntranceSegment::Segment seg(segHost, bind);
+			ScopedEntranceSegmentRelease segGuard(gpu, seg);
 			seg.BindHost(&segHostTag);
 
 			VpRebase::OwnerFills::PublishRebasedPlanes(&segHostTag, 701, out1, 0, 12u);
@@ -1422,11 +1467,163 @@ namespace VideoProcessorTest
 			// Negative control: unrelated host's published stamp stays current across seg.ReleaseDevice.
 			Assert::IsTrue(VpRebase::OwnerFills::RebasedStampCurrent(&otherHostTag, otherFacts),
 				L"L2 negative control: unrelated host stamp must remain valid across Segment::ReleaseDevice");
+		}
 
-			rebaseSlot1.Release(gpu);
-			pl_tex_destroy(gpu, &rawLuma);
-			pl_tex_destroy(gpu, &rawChroma);
-			pl_dispatch_destroy(&dispatch);
+		BEGIN_TEST_METHOD_ATTRIBUTE(SegmentSetActivePictureInvalidatesEpochAndEliminatesBarBleed)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SegmentSetActivePictureInvalidatesEpochAndEliminatesBarBleed)
+		{
+			// AUD04-G04: Verify EntranceSegment::Segment::SetActivePicture({0, 20, 128, 108}) on a repeated
+			// sequence with entranceOnce = false (EpochFor path at EntranceSegment.cpp:559-565) invalidates
+			// the cached unclamped output and eliminates black-bar ringing into the active picture border.
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"WARP device required");
+			pl_gpu gpu = fixture.Gpu();
+			struct ScopedDispatch
+			{
+				pl_dispatch d = nullptr;
+				~ScopedDispatch() { if (d) pl_dispatch_destroy(&d); }
+			} dispatch{ pl_dispatch_create(fixture.Log(), gpu) };
+			Assert::IsNotNull(dispatch.d);
+
+			struct ScopedTex
+			{
+				pl_gpu g = nullptr;
+				pl_tex t = nullptr;
+				~ScopedTex() { if (t) pl_tex_destroy(g, &t); }
+			};
+
+			const int W = 128, H = 128, barTop = 21, barBot = 107;
+			std::vector<uint16_t> lumaData(static_cast<size_t>(W) * H, 0u);
+			for (int y = barTop; y < barBot; ++y)
+				for (int x = 0; x < W; ++x)
+					lumaData[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(std::lround(0.8 * 65535.0));
+			std::vector<uint16_t> chromaData(static_cast<size_t>(W / 2) * (H / 2) * 2u, static_cast<uint16_t>(32768u));
+
+			pl_tex_params lp{};
+			lp.w = W; lp.h = H; lp.format = pl_find_named_fmt(gpu, "r16"); lp.sampleable = true; lp.initial_data = lumaData.data();
+			ScopedTex rawLuma{ gpu, pl_tex_create(gpu, &lp) };
+			pl_tex_params cp{};
+			cp.w = W / 2; cp.h = H / 2; cp.format = pl_find_named_fmt(gpu, "rg16"); cp.sampleable = true; cp.initial_data = chromaData.data();
+			ScopedTex rawChroma{ gpu, pl_tex_create(gpu, &cp) };
+			Assert::IsTrue(rawLuma.t && rawChroma.t);
+
+			pl_frame rawFrame{};
+			rawFrame.num_planes = 2;
+			rawFrame.planes[0].texture = rawLuma.t; rawFrame.planes[0].components = 1; rawFrame.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			rawFrame.planes[1].texture = rawChroma.t; rawFrame.planes[1].components = 2;
+			rawFrame.planes[1].component_mapping[0] = PL_CHANNEL_CB; rawFrame.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+			rawFrame.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			rawFrame.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			rawFrame.repr.bits.color_depth = 10;
+			rawFrame.repr.bits.sample_depth = 16;
+			rawFrame.color = pl_color_space_bt709;
+			rawFrame.crop = { 0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H) };
+			pl_frame_set_chroma_location(&rawFrame, PL_CHROMA_CENTER);
+
+			int hostTag = 0;
+			const RebaseOwnerCleanupGuard hostGuard(&hostTag);
+			WarpEntranceHost segHost(gpu, dispatch.d);
+			SourceRebase::Module sourceRebase;
+			VpDebander::Module debander;
+			DetailPulse::Module detailPulse;
+			PipelineSlots::Registry slots;
+			slots.SetComponent(PipelineSlots::Id::ScalingRebase, true);
+			slots.SetEnabled(PipelineSlots::Id::ScalingRebase, true);
+			bool entranceOnce = false;
+			double factor = 0.5, factorX = 0.5, fromFactor = 1.0, fromFactorX = 1.0;
+			double debandThreshold = 0.0;
+			VpDebander::Params debandParams{};
+			DetailPulse::Params pulseParams{};
+			TextureRestore::Params restoreParams{};
+			bool pulseRuns = false, restoreRuns = false;
+			std::string pulseInactive, restoreInactive;
+			uint64_t pulseAhead = 0;
+			EntranceSegment::Bindings bind{};
+			bind.sourceRebase = &sourceRebase;
+			bind.debander = &debander;
+			bind.detailPulse = &detailPulse;
+			bind.slots = &slots;
+			bind.entranceOnceSetting = &entranceOnce;
+			bind.rebaseFactor = &factor;
+			bind.rebaseFactorX = &factorX;
+			bind.rebaseFromFactor = &fromFactor;
+			bind.rebaseFromFactorX = &fromFactorX;
+			bind.debandThreshold = &debandThreshold;
+			bind.vpDebandParams = &debandParams;
+			bind.detailPulseParams = &pulseParams;
+			bind.textureRestoreParams = &restoreParams;
+			bind.detailPulseRuns = &pulseRuns;
+			bind.textureRestoreRuns = &restoreRuns;
+			bind.detailPulseInactive = &pulseInactive;
+			bind.textureRestoreInactive = &restoreInactive;
+			bind.detailPulseAheadSequence = &pulseAhead;
+
+			EntranceSegment::Segment seg(segHost, bind);
+			seg.BindHost(&hostTag);
+			struct ScopedSegCleanup
+			{
+				pl_gpu g;
+				EntranceSegment::Segment* s;
+				SourceRebase::Module* r;
+				VpDebander::Module* db;
+				DetailPulse::Module* dp;
+				~ScopedSegCleanup()
+				{
+					if (s) s->ReleaseDevice(g);
+					if (dp) dp->Release(g);
+					if (db) db->Release(g);
+					if (r) r->Release(g);
+				}
+			} segCleanup{ gpu, &seg, &sourceRebase, &debander, &detailPulse };
+
+			auto downloadLuma = [&](pl_tex t) {
+				pl_tex_params rp{};
+				rp.w = t->params.w; rp.h = t->params.h; rp.format = t->params.format; rp.host_readable = true; rp.blit_dst = true;
+				ScopedTex rd{ gpu, pl_tex_create(gpu, &rp) };
+				Assert::IsNotNull(rd.t);
+				pl_tex_blit_params bp{}; bp.src = t; bp.dst = rd.t;
+				pl_tex_blit(gpu, &bp);
+				std::vector<uint16_t> buf(static_cast<size_t>(rp.w) * rp.h);
+				pl_tex_transfer_params tp{}; tp.tex = rd.t; tp.ptr = buf.data();
+				Assert::IsTrue(pl_tex_download(gpu, &tp));
+				return buf;
+			};
+
+			EntranceSegment::Request req{};
+			req.path = EntranceSegment::Path::Main;
+			req.sequence = 88;
+			req.source = &rawFrame;
+
+			pl_frame outBefore = rawFrame;
+			Assert::IsTrue(seg.Run(req, outBefore));
+			Assert::AreEqual(1, segHost.stageRuns);
+			const int outW = outBefore.planes[0].texture->params.w;
+			const std::vector<uint16_t> yBefore = downloadLuma(outBefore.planes[0].texture);
+			const double borderBefore = yBefore[static_cast<size_t>(barTop / 2) * outW + outW / 2] / 65535.0;
+			Assert::IsTrue(std::fabs(borderBefore - 0.8) > 0.05,
+				L"pre-SetActivePicture run on full-raster letterbox frame must exhibit active-border bar bleed");
+
+			// Repeated sequence without SetActivePicture hits EpochFor cache (stageRuns stays 1).
+			pl_frame outCached = rawFrame;
+			Assert::IsTrue(seg.Run(req, outCached));
+			Assert::AreEqual(1, segHost.stageRuns, L"unchanged EpochFor on repeated seq must reuse cached frame");
+
+			// Dynamic letterbox detection updates SetActivePicture on the exact same seq with entranceOnce = false:
+			// EpochFor hashes rebaseActivePicturePx, invalidating the stale unclamped cache and eliminating bar bleed.
+			seg.SetActivePicture({ 0.0f, static_cast<float>(barTop), static_cast<float>(W), static_cast<float>(barBot) });
+			pl_frame outAfter = rawFrame;
+			Assert::IsTrue(seg.Run(req, outAfter));
+			Assert::AreEqual(2, segHost.stageRuns,
+				L"SetActivePicture must change EpochFor on entranceOnce=false and re-run SourceRebase");
+			const std::vector<uint16_t> yAfter = downloadLuma(outAfter.planes[0].texture);
+			const double borderAfter = yAfter[static_cast<size_t>(barTop / 2) * outW + outW / 2] / 65535.0;
+			const double barAfter = yAfter[static_cast<size_t>(2) * outW + outW / 2] / 65535.0;
+			Assert::AreEqual(0.8, borderAfter, 0.01,
+				L"SetActivePicture on repeated seq (entranceOnce=false) must eliminate active-border bar bleed");
+			Assert::AreEqual(0.0, barAfter, 0.01,
+				L"visible letterbox bar must remain black");
 		}
 	};
 
@@ -1468,8 +1665,24 @@ namespace VideoProcessorTest
 			Assert::IsTrue(VpRebase::OwnerFills::HasPublishedRebasedPlane(41, 0, &fakeLuma, 960, 540, &hostFlip));
 			Assert::IsTrue(VpRebase::OwnerFills::HasPublishedRebasedPlane(41, 0, &fakeLuma, 960, 540, &hostOther));
 
+			struct HubShutdownGuard
+			{
+				const void* host;
+				~HubShutdownGuard()
+				{
+					RendererExtension::LifecycleFacts shut{};
+					shut.host = host;
+					shut.kind = RendererExtension::Lifecycle::Shutdown;
+					Vpv::Hub::ExtensionHub::Instance().OnLifecycle(shut);
+				}
+			} hubShutdown{ &hostFlip };
+
 			// Negative control: SettingsApplied with code == 0 (VP-V pathway) preserves published state.
-			RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::SettingsApplied, &hostFlip, nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0.0, nullptr);
+			RendererExtension::LifecycleFacts vpvApplied{};
+			vpvApplied.host = &hostFlip;
+			vpvApplied.kind = RendererExtension::Lifecycle::SettingsApplied;
+			vpvApplied.code = 0;
+			Vpv::Hub::ExtensionHub::Instance().OnLifecycle(vpvApplied);
 			Assert::IsTrue(VpRebase::OwnerFills::HasPublishedRebasedPlane(41, 0, &fakeLuma, 960, 540, &hostFlip),
 				L"SEAM-09 negative control: VP-V SettingsApplied (code=0) must keep published rebased planes");
 
@@ -1482,7 +1695,11 @@ namespace VideoProcessorTest
 				L"SEAM-09 negative control: VP-V SettingsApplied (code=0) must keep published P0 decision");
 
 			// Live VP-V -> OriginalPathway switch: SettingsApplied with code != 0 clears hostFlip immediately.
-			RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::SettingsApplied, &hostFlip, nullptr, nullptr, nullptr, nullptr, 1, nullptr, 0.0, nullptr);
+			RendererExtension::LifecycleFacts origApplied{};
+			origApplied.host = &hostFlip;
+			origApplied.kind = RendererExtension::Lifecycle::SettingsApplied;
+			origApplied.code = 1;
+			Vpv::Hub::ExtensionHub::Instance().OnLifecycle(origApplied);
 			Assert::IsFalse(VpRebase::OwnerFills::HasPublishedRebasedPlane(41, 0, &fakeLuma, 960, 540, &hostFlip),
 				L"SEAM-09: SettingsApplied (code=1 OriginalPathway) must clear published rebased planes on hostFlip");
 
@@ -1576,6 +1793,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(dev.Create(), L"Could not create D3D11 WARP GPU");
 			pl_gpu const gpu = dev.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
+			ScopedPlDispatch dispatchGuard(dispatch);
 			Assert::IsNotNull(dispatch);
 
 			const int w = 64, h = 32, cw = 32, ch = 16;
@@ -1590,31 +1808,26 @@ namespace VideoProcessorTest
 			pl_tex_params uvTp{};
 			uvTp.w = cw; uvTp.h = ch; uvTp.format = fmtUv; uvTp.sampleable = true; uvTp.initial_data = uvData.data();
 			pl_tex yTex = pl_tex_create(gpu, &yTp);
+			ScopedPlTex yTexGuard(gpu, yTex);
 			pl_tex uvTex = pl_tex_create(gpu, &uvTp);
+			ScopedPlTex uvTexGuard(gpu, uvTex);
 			Assert::IsTrue(yTex != nullptr && uvTex != nullptr);
 
 			int hostTag = 0;
-			struct Cleanup
+			struct FrameAndHostCleanup
 			{
-				ChromaUpscale::Gpu::CflModule* mod;
-				pl_gpu g;
-				pl_dispatch* d;
-				pl_tex* yt;
-				pl_tex* uvt;
 				const void* h;
-				~Cleanup()
+				explicit FrameAndHostCleanup(const void* host) : h(host) {}
+				~FrameAndHostCleanup()
 				{
-					if (mod) mod->Release(g);
-					if (uvt && *uvt) pl_tex_destroy(g, uvt);
-					if (yt && *yt) pl_tex_destroy(g, yt);
-					if (d && *d) pl_dispatch_destroy(d);
 					VpRebase::OwnerFills::ClearHost(h);
-					Vpv::Hub::RecordCurrentFrame(RendererExtension::FrameContext{});
+					Vpv::Hub::ForgetCurrentFrame(h);
+					Vpv::Hub::ResetThisThreadFrameForTesting();
 				}
-			};
+			} frameCleanup(&hostTag);
 
 			ChromaUpscale::Gpu::CflModule cfl;
-			Cleanup cleanup{ &cfl, gpu, &dispatch, &yTex, &uvTex, &hostTag };
+			ScopedGpuModuleRelease<ChromaUpscale::Gpu::CflModule> cflGuard(gpu, cfl);
 
 			pl_frame src{};
 			src.num_planes = 2;
@@ -1749,8 +1962,12 @@ namespace VideoProcessorTest
 
 			auto initMemo = [&](SkeletonMemo& m) {
 				m.SetHost(&hostTag);
-				m.RegisterOwnerFill(kRebasedPlanes, AcquireForm::Gpu, "scaling.rebase",
-					VpRebase::OwnerFills::MakeP38OwnerFill());
+				m.SetRenderThread(std::this_thread::get_id());
+				m.SetGpuDispatcherPresent(false);
+				m.SetGpuBudget(false, 0);
+				Assert::IsTrue(m.RegisterOwnerFill(kRebasedPlanes, AcquireForm::Gpu,
+					VpRebase::OwnerFills::kUnit, VpRebase::OwnerFills::MakeP38OwnerFill())
+					== SkeletonMemo::Registration::Registered);
 			};
 
 			// Unsized query prefers non-crossfade slot (slot 0: 1920x1080).

@@ -115,9 +115,10 @@ namespace VideoProcessorTest
 		}
 		~ScopedSidecarDir()
 		{
+			DeleteFileA((hostPath + ".state").c_str());
 			DeleteFileA(vpvPath.c_str());
 			DeleteFileA(hostPath.c_str());
-			RemoveDirectoryA(dir.c_str());
+			VpvTestSupport::RemoveTreeA(dir);
 		}
 		void WriteHost(const std::string& text) const
 		{
@@ -623,10 +624,18 @@ namespace VideoProcessorTest
             if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus,
                 "OlderShippedConfigurationsLoad", hasFolder, "set VP_TEST_OLD_CONFIGS"))
                 return;
+            struct ScopedFindHandle
+            {
+                HANDLE h = INVALID_HANDLE_VALUE;
+                explicit ScopedFindHandle(HANDLE handle) : h(handle) {}
+                ~ScopedFindHandle() { if (h != INVALID_HANDLE_VALUE) FindClose(h); }
+                ScopedFindHandle(const ScopedFindHandle&) = delete;
+                ScopedFindHandle& operator=(const ScopedFindHandle&) = delete;
+            };
             WIN32_FIND_DATAA found{};
             const std::string pattern = std::string(folder) + "\\*.cfg";
-            HANDLE search = FindFirstFileA(pattern.c_str(), &found);
-            Assert::IsTrue(search != INVALID_HANDLE_VALUE, L"VP_TEST_OLD_CONFIGS has no .cfg files");
+            ScopedFindHandle search(FindFirstFileA(pattern.c_str(), &found));
+            Assert::IsTrue(search.h != INVALID_HANDLE_VALUE, L"VP_TEST_OLD_CONFIGS has no .cfg files");
             int loaded = 0;
             do
             {
@@ -656,8 +665,7 @@ namespace VideoProcessorTest
                 }
                 Logger::WriteMessage(("loaded " + path + "\n").c_str());
                 ++loaded;
-            } while (FindNextFileA(search, &found));
-            FindClose(search);
+            } while (FindNextFileA(search.h, &found));
             Assert::IsTrue(loaded > 0);
         }
 
@@ -1980,6 +1988,11 @@ namespace VideoProcessorTest
 				Assert::IsNotNull(dll, L"Build VideoProcessorVPRenderer.dll before this test");
 				dumpFn = reinterpret_cast<DumpExport>(
 					GetProcAddress(dll, "VideoProcessorLibplaceboSettingsDumpForTest"));
+				if (!dumpFn)
+				{
+					FreeLibrary(dll);
+					dll = nullptr;
+				}
 				Assert::IsNotNull(reinterpret_cast<void*>(dumpFn), L"SettingsDumpForTest export present");
 			}
 			~Dumper()
@@ -2326,9 +2339,9 @@ namespace VideoProcessorTest
 			Assert::AreEqual(static_cast<unsigned int>(ycc10), static_cast<unsigned int>(DeckLinkYCbCr12AsRgb12(ycc10)));
 			Assert::AreEqual(static_cast<unsigned int>(rgb12), static_cast<unsigned int>(DeckLinkYCbCr12AsV210(rgb12)));
 			// The switch: default v210 (bug hunt 2); rgb12, off and a bad value from the file.
-			char temporaryDirectory[MAX_PATH] = {};
-			Assert::IsTrue(GetTempPathA(ARRAYSIZE(temporaryDirectory), temporaryDirectory) > 0);
-			const std::string path = std::string(temporaryDirectory) + "VideoProcessor-decklink-ycc12.cfg";
+			const VpvTestSupport::ScopedTempFile tempCfg(
+				VpvTestSupport::UniqueTempPath("VideoProcessor-decklink-ycc12", ".cfg"));
+			const std::string& path = tempCfg.path;
 			auto read = [&](const char* value, VpvDeckLinkCaptureFormatPreferences& preferences, std::string& error)
 			{
 				{
@@ -2362,7 +2375,6 @@ namespace VideoProcessorTest
 			std::string billError;
 			Assert::IsFalse(MainConfigSchema::Validate(config, billError),
 				L"Negative control: untouched Bill MainConfigSchema must reject VP-V-only [decklink] ycbcr_12bit_capture");
-			DeleteFileA(path.c_str());
 		}
 
 
@@ -2379,9 +2391,9 @@ namespace VideoProcessorTest
 			{
 				const std::string key = option.keys[0];
 				const std::wstring label(key.begin(), key.end());
-				char directory[MAX_PATH] = {};
-				Assert::IsTrue(GetTempPathA(ARRAYSIZE(directory), directory) > 0);
-				const std::string path = std::string(directory) + "VideoProcessor-hunt3-bool-" + key + ".cfg";
+				const VpvTestSupport::ScopedTempFile tempCfg(
+					VpvTestSupport::UniqueTempPath(("VideoProcessor-hunt3-bool-" + key).c_str(), ".cfg"));
+				const std::string& path = tempCfg.path;
 				for (const bool configuredValue : { false, true })
 				{
 					{
@@ -2412,7 +2424,6 @@ namespace VideoProcessorTest
 					else
 						Assert::IsTrue(tokens.empty(), (label + L": a default-off false adds nothing").c_str());
 				}
-				DeleteFileA(path.c_str());
 				if (option.defaultOn) ++defaultOn;
 				Assert::IsTrue(ConfigBoolSwitches::Tokens(option, false, true).empty(), label.c_str());
 			}
@@ -2435,9 +2446,9 @@ namespace VideoProcessorTest
 		// profile and [command_line]), not validated and ignored.
 		TEST_METHOD(Hunt3GeneralQueueSizeIsRead)
 		{
-			char directory[MAX_PATH] = {};
-			Assert::IsTrue(GetTempPathA(ARRAYSIZE(directory), directory) > 0);
-			const std::string path = std::string(directory) + "VideoProcessor-hunt3-queue-size.cfg";
+			const VpvTestSupport::ScopedTempFile tempCfg(
+				VpvTestSupport::UniqueTempPath("VideoProcessor-hunt3-queue-size", ".cfg"));
+			const std::string& path = tempCfg.path;
 			auto resolve = [&](const char* contents, std::string& value, std::string& source)
 			{
 				{
@@ -2460,7 +2471,6 @@ namespace VideoProcessorTest
 			Assert::AreEqual(std::string("8"), value, L"the default queue profile first");
 			Assert::AreEqual(std::string("queue"), source);
 			Assert::IsFalse(resolve("[general]\nfullscreen: false\n", value, source));
-			DeleteFileA(path.c_str());
 		}
 
 		TEST_METHOD(SidecarVpvCfgRoundTripReplayAndSingleAuthorityNegativeControl)
@@ -3495,23 +3505,18 @@ namespace VideoProcessorTest
 					L"P-N4-VISIBLE negative: explicit dithering equal to the final value -> no line");
 			}
 
-			// 5. Legacy fallback (no vpv.cfg): only an actual change of an explicit value gives a line.
-			//    The expectation is derived from the final values the dump reports, per key.
+			// 5. Legacy fallback (no vpv.cfg): Bill's explicit choices in VideoProcessor.cfg must be preserved
+			//    with zero replacement notice.
 			{
 				const std::string dump = dumper.Run(N4Visible::kBillHostBoth, std::string());
 				const std::string chroma = SettingsTestSupport::DescribeValue(dump, "chromaUpscaler");
 				const std::string dither = SettingsTestSupport::DescribeValue(dump, "dithering");
-				std::string expected;
-				if (chroma != "lanczos")
-					expected = FallbackCatalog::BillChoiceReplacedText("lanczos", chroma);
-				if (dither != "white_noise")
-				{
-					if (!expected.empty())
-						expected += "; ";
-					expected += FallbackCatalog::BillChoiceReplacedText("white_noise", dither);
-				}
-				Assert::AreEqual(expected, N4Visible::Replaced(dump),
-					L"P-N4-VISIBLE legacy fallback: a line exactly for each explicit value that changed");
+				Assert::AreEqual(std::string("lanczos"), chroma,
+					L"P-N4-VISIBLE legacy fallback: Bill's explicit chroma_upscaler lanczos must be preserved");
+				Assert::AreEqual(std::string("white_noise"), dither,
+					L"P-N4-VISIBLE legacy fallback: Bill's explicit dithering white_noise must be preserved");
+				Assert::AreEqual(std::string(), N4Visible::Replaced(dump),
+					L"P-N4-VISIBLE legacy fallback: preserved explicit choices must emit no replacement line");
 			}
 		}
 

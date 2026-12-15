@@ -495,6 +495,7 @@ namespace VideoProcessorTest
 				cases.push_back({ l, true });
 			}
 			int failures = 0;
+			int overruledMenus = 0;
 			for (const Case& c : cases)
 			{
 				Outcome on, off;
@@ -507,9 +508,14 @@ namespace VideoProcessorTest
 					++failures;
 					Logger::WriteMessage("  FAILED: read or declared lower on a mixed screen with the guard on\n");
 				}
+				Assert::IsTrue(off.lowest <= on.lowest + 1e-9 && off.lower >= on.lower,
+					L"guard-off baseline never reads higher than guard-on");
+				if (c.guarded && (off.lowest < 1.0 || off.lower > on.lower))
+					++overruledMenus;
 				if (!c.guarded && on.lowest < 1.0) Logger::WriteMessage("  limit: declared lower with the guard on (see the case name)\n");
 			}
 			Assert::AreEqual(0, failures, L"a 4K menu with a lower-resolution preview is never declared lower (guard on)");
+			Assert::IsTrue(overruledMenus > 0, L"guard-off negative control falsely reads or declares lower on guarded preview menus");
 		}
 
 		// (b) 4K UI drawn over a 1080 film: an info panel, a transport bar.
@@ -540,12 +546,19 @@ namespace VideoProcessorTest
 				Report(panel.name.c_str(), on, off);
 				Assert::AreEqual(1.0, on.lowest, L"an info panel with native artwork over the film blocks the re-base");
 				Assert::AreEqual(0, on.lower, L"no frame with the panel reads lower");
+				Assert::IsTrue(off.lower > on.lower, L"guard-off negative control reads lower frames on the info panel");
 			}
 			for (const Layout* l : { &panelText, &transport, &transportLow })
 			{
 				Outcome on, off;
 				Run({ { l, 6 } }, on, off);
 				Report(l->name.c_str(), on, off);
+				if (l == &panelText)
+				{
+					Assert::AreEqual(1.0, on.lowest, L"multi-line text info panel stays native with the guard on");
+					Assert::IsTrue(off.lowest < 1.0 && off.lower > on.lower,
+						L"guard-off negative control falsely rebases the text info panel");
+				}
 				if (on.lowest < 1.0) Logger::WriteMessage("  limit: declared lower with the guard on (a one-row band of UI reads like a subtitle, or the tiles never see it)\n");
 			}
 		}
@@ -574,6 +587,25 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0.5, beforeOn, 0.03, L"the film is declared before the panel");
 			Assert::AreEqual(1.0, firstPanelOn, L"native on the panel's first frame");
 			Assert::AreEqual(1.0, panelLowestOn, L"native while the panel stays");
+
+			// Negative control on a text-only side panel where averaged power lacks 4K artwork:
+			// guard-on disengages to 1.0 on frame 0 via mixedGuard, while guard-off stays rebased (< 1.0).
+			Layout sidePanel = Film(0.5);
+			sidePanel.name = "right-half text panel";
+			sidePanel.dimmed = { { 1920, 0, 3840, 2160 } };
+			sidePanel.text = { { 2000, 3700, 430, 44 }, { 2000, 3700, 510, 44 }, { 2000, 3700, 590, 44 } };
+			double sideBeforeOn = 1.0, sideFirstOn = 0.0, sideFirstOff = 1.0, sideLowestOn = 1.0;
+			Outcome sideOn, sideOff;
+			Run({ { &film, 8 }, { &sidePanel, 2 }, { &film, 2 } }, sideOn, sideOff,
+				[&](size_t segment, int frame, double rOn, double rOff) {
+					if (segment == 0) sideBeforeOn = rOn;
+					if (segment == 1 && frame == 0) { sideFirstOn = rOn; sideFirstOff = rOff; }
+					if (segment == 1) sideLowestOn = (std::min)(sideLowestOn, rOn);
+				});
+			Assert::AreEqual(0.5, sideBeforeOn, 0.03, L"the film is declared before the side panel");
+			Assert::AreEqual(1.0, sideFirstOn, L"guard-on disengages to native on the side panel's first frame");
+			Assert::AreEqual(1.0, sideLowestOn, L"guard-on stays native while the side panel stays");
+			Assert::IsTrue(sideFirstOff < 1.0, L"guard-off negative control remains falsely rebased on the side panel's first frame");
 		}
 
 		// (c) Picture-in-picture.
@@ -602,6 +634,11 @@ namespace VideoProcessorTest
 				Report(l->name.c_str(), on, off);
 				Assert::AreEqual(1.0, on.lowest, (L"native content in the frame: never re-based - " + std::wstring(l->name.begin(), l->name.end())).c_str());
 				Assert::AreEqual(0, on.lower, (L"no frame reads lower - " + std::wstring(l->name.begin(), l->name.end())).c_str());
+				if (l != &nativeMain)
+				{
+					Assert::IsTrue(off.lowest < 1.0 && off.lower > on.lower,
+						(L"guard-off negative control falsely rebases native PiP over 1080 main - " + std::wstring(l->name.begin(), l->name.end())).c_str());
+				}
 			}
 			Outcome on, off;
 			Run({ { &lowerPip, 6 } }, on, off);
@@ -652,6 +689,11 @@ namespace VideoProcessorTest
 				const std::wstring name(l->name.begin(), l->name.end());
 				Assert::AreEqual(1.0, on.lowest, (L"never declared lower: " + name).c_str());
 				Assert::IsTrue(on.lower * 12 <= on.frames, (L"at most one frame in twelve reads lower: " + name).c_str());
+				if (l != &epg)
+				{
+					Assert::IsTrue(off.lowest < 1.0 && off.lower > on.lower,
+						(L"guard-off negative control falsely rebases half-screen UI: " + name).c_str());
+				}
 			}
 		}
 
@@ -746,6 +788,10 @@ namespace VideoProcessorTest
 			Logger::WriteMessage(line);
 			Assert::AreEqual(sparseOnly.Cuts(), switching.Cuts(), L"switching grids adds no cut");
 			Assert::AreEqual(sparseOnly.Shots(), switching.Shots(), L"and no shot");
+			Assert::AreNotEqual(switching.Cuts(), switchingAll.Cuts(),
+				L"without signatureTiles, alternating 8- and 16-tile patterns diverge on cut counting");
+			Assert::AreNotEqual(switching.Shots(), switchingAll.Shots(),
+				L"without signatureTiles, alternating 8- and 16-tile patterns diverge on shot counting");
 			// The declared value itself may differ in the last digits: the dense frames average 16
 			// tiles' curves, not 8 (the sub-bin peak moves by ~1e-5). Within a thousandth (the
 			// tracker's hysteresis is 0.03; the re-based height rounds to even lines).

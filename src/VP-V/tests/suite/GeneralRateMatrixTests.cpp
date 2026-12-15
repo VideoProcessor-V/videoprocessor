@@ -20,6 +20,7 @@
 #include <VP-V/modules/motion/consumers/InterpolationPolicy.h>
 #include <VP-V/modules/motion/consumers/InterpolationTimeline.h>
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
+#include <VP-V/modules/motion/estimation/OpticalFlowTrust.h>
 #include <VP-V/core/lib/GeneralRate.h>
 #include <VP-V/modules/input/queue_timing/QueueLatency.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
@@ -44,6 +45,13 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace GeneralRateMatrix
 {
+	struct ProcessFlagRestore
+	{
+		bool prev;
+		ProcessFlagRestore() : prev(GeneralRate::ProcessEnabled()) {}
+		~ProcessFlagRestore() { GeneralRate::SetProcessEnabled(prev); }
+	};
+
 	// 1000/1001 rates as exact quotients, so the tests do not depend on a rounded literal.
 	constexpr double R23976 = 24000.0 / 1001.0;
 	constexpr double R2997 = 30000.0 / 1001.0;
@@ -738,6 +746,7 @@ namespace GeneralRateMatrix
 		}
 		TEST_METHOD(ProcessFlagRoundTrip)
 		{
+			ProcessFlagRestore restore;
 			GeneralRate::SetProcessEnabled(false);
 			Assert::IsFalse(GeneralRate::ProcessEnabled(), L"off");
 			GeneralRate::SetProcessEnabled(true);
@@ -1060,6 +1069,28 @@ namespace GeneralRateMatrix
 				Assert::AreEqual(offGlobal[i], onGlobal[i], (std::wstring(L"global component ") + std::to_wstring(i)).c_str());
 				Assert::AreEqual(offSecond[i], onSecond[i], (std::wstring(L"second component ") + std::to_wstring(i)).c_str());
 			}
+
+			// 8K 960x540 grid (4320 source lines -> general vote range +-80 cells vs legacy +-40 cells):
+			// a 60-cell horizontal pan (60 * 4 half-px * 32 S10.5 = 7680) lies inside (40, 80], so general=true
+			// recovers dx == 60 +- 0.5 with a usable global vote while general=false rejects it outside +-40.
+			const int k8kGridW = 960, k8kGridH = 540;
+			const size_t k8kCells = static_cast<size_t>(k8kGridW) * k8kGridH;
+			std::vector<int16_t> vectors8k(k8kCells * 2);
+			for (size_t i = 0; i < k8kCells; ++i)
+			{
+				vectors8k[i * 2] = static_cast<int16_t>(60 * 128);
+				vectors8k[i * 2 + 1] = static_cast<int16_t>(-12 * 128);
+			}
+			const std::vector<uint8_t> costs8k(k8kCells, 10);
+			float on8kGlobal[4] = {}, on8kSecond[4] = {}, off8kGlobal[4] = {}, off8kSecond[4] = {};
+			MotionAhead::FlowGlobal(vectors8k, costs8k, k8kGridW, k8kGridH, on8kGlobal, on8kSecond, true);
+			MotionAhead::FlowGlobal(vectors8k, costs8k, k8kGridW, k8kGridH, off8kGlobal, off8kSecond, false);
+			Assert::IsTrue(OpticalFlowTrust::GlobalUsable(on8kGlobal),
+				L"8K 60-cell pan with general=true must produce a valid, usable global motion vote");
+			Assert::AreEqual(60.0f, on8kGlobal[0], 0.5f, L"8K 60-cell pan dx with general=true");
+			Assert::AreEqual(-12.0f, on8kGlobal[1], 0.5f, L"8K 60-cell pan dy with general=true");
+			Assert::IsTrue(!OpticalFlowTrust::GlobalUsable(off8kGlobal) || std::fabs(off8kGlobal[0] - 60.0f) > 15.0f,
+				L"negative control: 8K 60-cell pan with general=false falls outside legacy +-40 vote range");
 		}
 	};
 
@@ -1199,11 +1230,7 @@ namespace GeneralRateMatrix
 			~TempConfigFile() { DeleteFileA(path.c_str()); }
 			void Write(const char* text) { std::ofstream(path, std::ios::trunc) << text; }
 		};
-		// The process flag is global: every test that changes it ends with it back on.
-		struct ProcessFlagRestore
-		{
-			~ProcessFlagRestore() { GeneralRate::SetProcessEnabled(true); }
-		};
+		// ProcessFlagRestore is defined at the top of GeneralRateMatrix, restoring saved ProcessEnabled().
 	}
 
 	TEST_CLASS(PPMCorrectionEndToEnd)

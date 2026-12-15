@@ -45,7 +45,7 @@ namespace VideoProcessorTest
 		// (never coarse 15.6 ms GetTickCount64()) so back-to-back scopes cannot collide.
 		struct StartupFolder
 		{
-			std::string previous, folder, file;
+			std::string previous, folder, file, sidecar;
 			explicit StartupFolder(const char* text)
 			{
 				static std::atomic<uint64_t> s_seq{ 0 };
@@ -57,17 +57,39 @@ namespace VideoProcessorTest
 					std::to_string(++s_seq);
 				Assert::IsTrue(CreateDirectoryA(folder.c_str(), nullptr) != 0, L"the start-up folder cannot be made");
 				file = folder + "\\VideoProcessor.cfg";
+				sidecar = folder + "\\vpv.cfg";
 				if (text)
-					std::ofstream(file, std::ios::trunc) << text;
-				Assert::IsTrue(SetCurrentDirectoryA(folder.c_str()) != 0);
+				{
+					std::ofstream out(file, std::ios::trunc);
+					out << text;
+					if (!out.good())
+					{
+						out.close();
+						DeleteFileA(file.c_str());
+						RemoveDirectoryA(folder.c_str());
+						Assert::Fail(L"failed to write start-up VideoProcessor.cfg");
+					}
+				}
+				if (SetCurrentDirectoryA(folder.c_str()) == 0)
+				{
+					DeleteFileA(sidecar.c_str());
+					DeleteFileA(file.c_str());
+					RemoveDirectoryA(folder.c_str());
+					Assert::Fail(L"failed to enter start-up folder");
+				}
 			}
 			StartupFolder(const StartupFolder&) = delete;
 			StartupFolder& operator=(const StartupFolder&) = delete;
 			~StartupFolder()
 			{
-				SetCurrentDirectoryA(previous.c_str());
-				DeleteFileA(file.c_str());
-				RemoveDirectoryA(folder.c_str());
+				if (!previous.empty())
+					SetCurrentDirectoryA(previous.c_str());
+				if (!sidecar.empty())
+					DeleteFileA(sidecar.c_str());
+				if (!file.empty())
+					DeleteFileA(file.c_str());
+				if (!folder.empty())
+					RemoveDirectoryA(folder.c_str());
 			}
 		};
 
@@ -282,9 +304,8 @@ namespace VideoProcessorTest
 			LatchReset reset;
 			{
 				StartupFolder dir(kVpFile);
-				const std::string sidecarPath = dir.folder + "\\vpv.cfg";
 				{
-					std::ofstream(sidecarPath, std::ios::trunc) << "[vpv\npipeline_original_pathway: off\nbroken_header\n";
+					std::ofstream(dir.sidecar, std::ios::trunc) << "[vpv\npipeline_original_pathway: off\nbroken_header\n";
 				}
 				// Direct LatchFromConfigurationFile returns false on malformed vpv.cfg without latching VP-V.
 				Assert::IsFalse(Vpv::RunningPathway::LatchFromConfigurationFile(dir.file));
@@ -294,21 +315,18 @@ namespace VideoProcessorTest
 				Assert::IsTrue(Vpv::RunningPathway::Original(),
 					L"cold-start Original() must fail closed to Original when sibling vpv.cfg fails to parse");
 				Assert::AreEqual(int(Vpv::RunningPathway::kOriginal), Vpv::RunningPathway::Value().load());
-				DeleteFileA(sidecarPath.c_str());
 			}
 
 			// Negative control: valid sibling vpv.cfg with pipeline_original_pathway: off latches VP-V (false).
 			Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
 			{
 				StartupFolder dir(kOriginalFile);
-				const std::string sidecarPath = dir.folder + "\\vpv.cfg";
 				{
-					std::ofstream(sidecarPath, std::ios::trunc) << "[vpv]\npipeline_original_pathway: off\n";
+					std::ofstream(dir.sidecar, std::ios::trunc) << "[vpv]\npipeline_original_pathway: off\n";
 				}
 				Assert::IsFalse(Vpv::RunningPathway::Original(),
 					L"negative control: valid vpv.cfg with pipeline_original_pathway=off must latch VP-V");
 				Assert::AreEqual(int(Vpv::RunningPathway::kVpv), Vpv::RunningPathway::Value().load());
-				DeleteFileA(sidecarPath.c_str());
 			}
 		}
 
@@ -320,14 +338,12 @@ namespace VideoProcessorTest
 			LatchReset reset;
 			{
 				StartupFolder dir(nullptr);
-				const std::string sidecarPath = dir.folder + "\\vpv.cfg";
 				{
-					std::ofstream(sidecarPath, std::ios::trunc) << "[vpv]\npipeline_original_pathway: off\nstray_broken_line\n";
+					std::ofstream(dir.sidecar, std::ios::trunc) << "[vpv]\npipeline_original_pathway: off\nstray_broken_line\n";
 				}
 				Assert::IsTrue(Vpv::RunningPathway::Original(),
 					L"cold-start Original() must fail closed to Original on malformed standalone vpv.cfg");
 				Assert::AreEqual(int(Vpv::RunningPathway::kOriginal), Vpv::RunningPathway::Value().load());
-				DeleteFileA(sidecarPath.c_str());
 			}
 
 			// Negative control: neither VideoProcessor.cfg nor vpv.cfg exists -> stays kUnknown (false).

@@ -21,7 +21,9 @@
 
 #include <VP-V/tests/support/DetailPulseModel.h>
 #include <VP-V/tests/support/TextureRestoreModel.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/support/P11TestMemoRig.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <libplacebo/dispatch.h>
 
@@ -252,9 +254,8 @@ namespace DetailRestoreConfigTestsNs
 
 		TEST_METHOD(DetailRestoreKeysLoadFromAProfileFile)
 		{
-			char dir[MAX_PATH] = {};
-			GetTempPathA(MAX_PATH, dir);
-			const std::string path = std::string(dir) + "vp-detail-restore-keys-test.cfg";
+			const VpvTestSupport::ScopedTempFile tempCfg(VpvTestSupport::UniqueTempPath("vp-detail-restore-keys", ".cfg"));
+			const std::string& path = tempCfg.path;
 			auto loads = [&](const char* body) {
 				{
 					std::ofstream out(path, std::ios::trunc | std::ios::binary);
@@ -273,7 +274,6 @@ namespace DetailRestoreConfigTestsNs
 				Assert::IsFalse(RendererProfileConfig::ValidateProfileSetting("input", "detail_pulse_stabilise", "off", billExpected),
 					L"Bill purity negative control: Bill's input validator must not accept VP-V detail_pulse_stabilise");
 			}
-			DeleteFileA(path.c_str());
 		}
 
 		// Owner requirement: the stages cannot change what the source-resolution detector reads.
@@ -310,10 +310,51 @@ namespace DetailRestoreConfigTestsNs
 						softenedImg.at(ox + x, oy + y) = static_cast<double>(softQ);
 					}
 			}
+			struct ScopedDispatch
+			{
+				pl_dispatch d = nullptr;
+				explicit ScopedDispatch(pl_dispatch dp) : d(dp) {}
+				~ScopedDispatch() { if (d) pl_dispatch_destroy(&d); }
+				ScopedDispatch(const ScopedDispatch&) = delete;
+				ScopedDispatch& operator=(const ScopedDispatch&) = delete;
+			};
+			struct ScopedTex
+			{
+				pl_gpu g = nullptr;
+				pl_tex t = nullptr;
+				ScopedTex(pl_gpu gpu_, pl_tex tex_) : g(gpu_), t(tex_) {}
+				~ScopedTex() { if (g && t) pl_tex_destroy(g, &t); }
+				ScopedTex(const ScopedTex&) = delete;
+				ScopedTex& operator=(const ScopedTex&) = delete;
+			};
+			struct ScopedPulse
+			{
+				pl_gpu g = nullptr;
+				DetailPulse::Module m;
+				explicit ScopedPulse(pl_gpu gpu_) : g(gpu_) {}
+				~ScopedPulse() { if (g) m.Release(g); }
+				ScopedPulse(const ScopedPulse&) = delete;
+				ScopedPulse& operator=(const ScopedPulse&) = delete;
+			};
+			struct ScopedRestore
+			{
+				pl_gpu g = nullptr;
+				TextureRestore::Module m;
+				explicit ScopedRestore(pl_gpu gpu_) : g(gpu_) {}
+				~ScopedRestore() { if (g) m.Release(g); }
+				ScopedRestore(const ScopedRestore&) = delete;
+				ScopedRestore& operator=(const ScopedRestore&) = delete;
+			};
 			TargetLutGpuFixture fixture;
-			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Gpu,
+				"DetailRestoreSourceResolutionInputUnchanged",
+				fixture.Create(),
+				"Could not create the libplacebo test device"))
+				return;
 			pl_gpu gpu = fixture.Gpu();
-			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedDispatch dispatchGuard(pl_dispatch_create(fixture.Log(), gpu));
+			pl_dispatch dispatch = dispatchGuard.d;
 			Assert::IsNotNull(dispatch, L"dispatch creation failed");
 			pl_fmt r16 = pl_find_named_fmt(gpu, "r16");
 			Assert::IsNotNull(r16, L"r16 format unavailable");
@@ -327,15 +368,14 @@ namespace DetailRestoreConfigTestsNs
 				return t;
 			};
 			auto download = [&](pl_tex tex) {
-				pl_tex stage = makeTex(nullptr, true);
+				ScopedTex stage(gpu, makeTex(nullptr, true));
 				pl_tex_blit_params bp{};
-				bp.src = tex; bp.dst = stage;
+				bp.src = tex; bp.dst = stage.t;
 				pl_tex_blit(gpu, &bp);
 				std::vector<uint16_t> out(static_cast<size_t>(W) * W);
 				pl_tex_transfer_params dl{};
-				dl.tex = stage; dl.ptr = out.data();
+				dl.tex = stage.t; dl.ptr = out.data();
 				Assert::IsTrue(pl_tex_download(gpu, &dl), L"r16 readback failed");
-				pl_tex_destroy(gpu, &stage);
 				return out;
 			};
 			auto makeFrame = [&](pl_tex tex) {
@@ -352,8 +392,10 @@ namespace DetailRestoreConfigTestsNs
 				f.color = pl_color_space_bt709;
 				return f;
 			};
-			pl_tex frame1Tex = makeTex(sharp.data(), true);
-			pl_tex frame2Tex = makeTex(softened.data(), true);
+			ScopedTex frame1Guard(gpu, makeTex(sharp.data(), true));
+			ScopedTex frame2Guard(gpu, makeTex(softened.data(), true));
+			pl_tex frame1Tex = frame1Guard.t;
+			pl_tex frame2Tex = frame2Guard.t;
 			const std::vector<uint16_t> beforeBytes = download(frame2Tex);
 
 			std::vector<uint16_t> afterBytes;
@@ -362,8 +404,10 @@ namespace DetailRestoreConfigTestsNs
 				p11Rig.Offer(1, sharpImg);
 				p11Rig.Offer(2, softenedImg);
 
-				DetailPulse::Module pulse;
-				TextureRestore::Module restore;
+				ScopedPulse pulseGuard(gpu);
+				ScopedRestore restoreGuard(gpu);
+				DetailPulse::Module& pulse = pulseGuard.m;
+				TextureRestore::Module& restore = restoreGuard.m;
 				const VpDetailRestore::SceneReaderFn noCut = [](uint64_t, FrameAnalysis::Scene& s) {
 					s = {};
 					s.confirmed = true;
@@ -404,9 +448,6 @@ namespace DetailRestoreConfigTestsNs
 				Assert::AreEqual(2ull, restore.P11EnergyHits(), L"TextureRestore must consume shared P11 band energies for both frames");
 				Assert::AreEqual(0ull, restore.P11EnergyFallbacks(), L"TextureRestore must not fall back off shared P11");
 				Assert::IsTrue(outputBytes != beforeBytes, L"real GPU stages must produce a modified output frame");
-
-				restore.Release(gpu);
-				pulse.Release(gpu);
 			}
 
 			auto toTiles = [&](const std::vector<uint16_t>& buf) {
@@ -423,10 +464,6 @@ namespace DetailRestoreConfigTestsNs
 			const SourceResolution::FrameReading before = Read(toTiles(beforeBytes));
 			const SourceResolution::FrameReading after = Read(toTiles(afterBytes));
 			Assert::AreEqual(before.ratio, after.ratio, 1e-12, L"source-resolution reading on input pl_tex must be unchanged");
-
-			pl_tex_destroy(gpu, &frame2Tex);
-			pl_tex_destroy(gpu, &frame1Tex);
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		TEST_METHOD(DetailRestoreSourceResolutionInputWorstCaseStillDecides1080)

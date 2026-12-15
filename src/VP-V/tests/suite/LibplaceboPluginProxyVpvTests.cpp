@@ -152,6 +152,7 @@ namespace VideoProcessorTest
 					std::wstring(OptionalRendererLayout::DirectoryName(beta)) + L"\\" + OptionalRendererLayout::PluginFileName(beta));
 				HMODULE plugin = LoadLibraryExW(pluginPath.c_str(), nullptr,
 					LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+				struct DllGuard { HMODULE m; ~DllGuard() { if (m) FreeLibrary(m); } } dllGuard{ plugin };
 				Assert::IsNotNull(plugin, L"Build the Release renderer DLLs before this test");
 				const auto getBuildId = reinterpret_cast<VideoProcessorLibplaceboGetBuildIdFn>(
 					GetProcAddress(plugin, VP_LIBPLACEBO_BUILD_ID_EXPORT));
@@ -159,6 +160,7 @@ namespace VideoProcessorTest
 					GetProcAddress(plugin, VP_LIBPLACEBO_VERSION_EXPORT));
 				const std::string pluginId = getBuildId && getBuildId() ? getBuildId() : "";
 				const uint32_t apiVersion = version ? version() : 0;
+				dllGuard.m = nullptr;
 				FreeLibrary(plugin);
 				Assert::IsTrue(getBuildId != nullptr, L"renderer DLL lacks the build-ID export");
 				Assert::AreEqual(VP_LIBPLACEBO_PLUGIN_API_VERSION, apiVersion);
@@ -262,12 +264,22 @@ namespace VideoProcessorTest
 				uint64_t DroppedFrameCount() const override { return 0; }
 			} proxy;
 			Assert::IsNull(Vpv::Query<Vpv::IVpvStatus>(&proxy), L"negative control: unbound proxy returns nullptr");
+			struct ScopedProxyRegistration
+			{
+				const IVideoRenderer* p = nullptr;
+				~ScopedProxyRegistration() noexcept
+				{
+					if (p)
+						Vpv::PluginGuard::UnbindProxy(p);
+				}
+			} proxyReg{ &proxy };
 			Vpv::PluginGuard::BindProxy(&proxy, renderer, plugin);
 			Assert::IsTrue(Vpv::Query<Vpv::IVpvStatus>(&proxy) == Vpv::Query<Vpv::IVpvStatus>(renderer),
 				L"bound proxy forwards IVpvStatus to the real DLL renderer");
 			Assert::IsTrue(Vpv::Query<Vpv::IVpvModules>(&proxy) == Vpv::Query<Vpv::IVpvModules>(renderer),
 				L"bound proxy forwards IVpvModules to the real DLL renderer");
 			Vpv::PluginGuard::UnbindProxy(&proxy);
+			proxyReg.p = nullptr;
 			Assert::IsNull(Vpv::Query<Vpv::IVpvStatus>(&proxy), L"negative control: unbound proxy after UnbindProxy returns nullptr");
 
 			// Negative controls: unknown IID and null IID must return nullptr safely.
@@ -991,6 +1003,87 @@ namespace VideoProcessorTest
 				vpvRenderer->SetPostStallResetTelemetrySuppressedUntil(100000ull);
 				Assert::AreEqual(333333ull, getSuppressedUntil(vpvRenderer),
 					L"M-2 case 4: monotonic-max must retain 333333 when given an earlier tick");
+			}
+		}
+
+		TEST_METHOD(CheckAndAttachModuleLatchesFlavorRefusalUnloadsNonPluginAndClearsOnValidPlugin)
+		{
+			struct DllGuard
+			{
+				HMODULE m = nullptr;
+				~DllGuard() { if (m) FreeLibrary(m); }
+			};
+
+			// 1. 3-argument CheckAndAttachModule on an extra kernel32.dll LoadLibraryW refcount:
+			//    refuses missing build-ID export and latches IsRefused(beta) + LastRefusalReason(beta).
+			for (const bool beta : { false, true })
+			{
+				DllGuard k32{ LoadLibraryW(L"kernel32.dll") };
+				Assert::IsNotNull(k32.m);
+				std::string reason;
+				Assert::IsFalse(Vpv::PluginGuard::CheckAndAttachModule(k32.m, beta, reason));
+				Assert::IsFalse(reason.empty());
+				Assert::IsTrue(Vpv::PluginGuard::IsRefused(beta));
+				Assert::AreEqual(reason, Vpv::PluginGuard::LastRefusalReason(beta));
+			}
+
+			// 2. 2-argument loader overload CheckAndAttachModule(HMODULE, pluginPath):
+			//    unloads rejected DLL handle via FreeLibrary (verified via unmapped leaf system DLL refcount -> nullptr).
+			const wchar_t* const leafCandidates[] = { L"lz32.dll", L"ksuser.dll", L"msimg32.dll", L"cabinet.dll" };
+			const wchar_t* unmappedLeaf = nullptr;
+			for (const wchar_t* cand : leafCandidates)
+			{
+				if (GetModuleHandleW(cand) == nullptr)
+				{
+					unmappedLeaf = cand;
+					break;
+				}
+			}
+			Assert::IsNotNull(unmappedLeaf, L"Expected at least one unmapped leaf system DLL for FreeLibrary unload verification");
+
+			for (const bool beta : { false, true })
+			{
+				Assert::IsNull(GetModuleHandleW(unmappedLeaf));
+				HMODULE leafHandle = LoadLibraryW(unmappedLeaf);
+				Assert::IsNotNull(leafHandle);
+				Assert::IsTrue(GetModuleHandleW(unmappedLeaf) == leafHandle);
+
+				const wchar_t* const fakePluginPath = beta
+					? L"C:\\vp-nonplugin\\vprenderer-beta\\VideoProcessorVPRenderer.dll"
+					: L"C:\\vp-nonplugin\\vprenderer\\VideoProcessorVPRenderer.dll";
+				const bool attached = Vpv::PluginGuard::CheckAndAttachModule(leafHandle, fakePluginPath);
+				// If CheckAndAttachModule failed to call FreeLibrary on refusal, ensure no leak before asserting.
+				const bool unloadedByGuard = (GetModuleHandleW(unmappedLeaf) == nullptr);
+				if (!unloadedByGuard)
+					FreeLibrary(leafHandle);
+
+				Assert::IsFalse(attached, L"Non-plugin DLL must be refused by CheckAndAttachModule");
+				Assert::IsTrue(unloadedByGuard, L"CheckAndAttachModule(module, path) must unload refused DLL via FreeLibrary");
+				Assert::IsTrue(Vpv::PluginGuard::IsRefused(beta));
+				Assert::IsFalse(Vpv::PluginGuard::LastRefusalReason(beta).empty());
+			}
+
+			// 3. Opposing positive control: real VideoProcessorVPRenderer.dll (stable and beta) attaches cleanly
+			//    and clears IsRefused(beta) -> false and LastRefusalReason(beta) -> empty.
+			HMODULE testModule = nullptr;
+			Assert::IsTrue(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+				GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&SnapshotTestLog), &testModule) != FALSE);
+			wchar_t modulePath[MAX_PATH] = {};
+			GetModuleFileNameW(testModule, modulePath, MAX_PATH);
+			const std::wstring fullPath(modulePath);
+			const std::wstring root = fullPath.substr(0, fullPath.find_last_of(L"\\/"));
+
+			for (const bool beta : { false, true })
+			{
+				const std::wstring realPluginPath = SettingsTestSupport::ResolveBesideOrParentW(root,
+					std::wstring(OptionalRendererLayout::DirectoryName(beta)) + L"\\" + OptionalRendererLayout::PluginFileName(beta));
+				DllGuard realPlugin{ LoadLibraryExW(realPluginPath.c_str(), nullptr,
+					LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) };
+				Assert::IsNotNull(realPlugin.m, L"Expected built renderer plugin DLL");
+				Assert::IsTrue(Vpv::PluginGuard::CheckAndAttachModule(realPlugin.m, realPluginPath.c_str()));
+				Assert::IsFalse(Vpv::PluginGuard::IsRefused(beta));
+				Assert::IsTrue(Vpv::PluginGuard::LastRefusalReason(beta).empty());
 			}
 		}
 	};

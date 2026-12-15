@@ -1879,5 +1879,41 @@ namespace BandFromBaseTestsNs
 			for (size_t i = 0; i < y.v.size(); ++i)
 				Assert::IsTrue(BitEqual(a.d1.v[i], y.v[i] - g1.v[i]), L"d1 bits");
 		}
+
+		TEST_METHOD(BandFromBaseGlslAndGlslFromTapsMatchFrozenGaussWeightsAcrossSigmas)
+		{
+			for (double base : { 1.0, 2.5, 6.0 })
+				for (double scale : { 1.0, 1.5, 2.0, 2.5 })
+				{
+					const double s = base * scale;
+					VpUnit::BandFromBase::Params p;
+					p.sigmaRel = s;
+					p.activeHeight = 1.0;
+					p.factor = 3.0;
+					p.minOne = true;
+					p.eps = 0.0;
+
+					const std::vector<double> taps = VpUnit::BandFromBase::Taps<double>(s, 3.0, true, 0.0);
+					const std::string glslFromParams = VpUnit::BandFromBase::Glsl(p);
+					const std::string glslFromTaps = VpUnit::BandFromBase::GlslFromTaps(taps);
+					Assert::AreEqual(glslFromTaps, glslFromParams, L"BandFromBase::Glsl(Params) == GlslFromTaps(Taps)");
+
+					const int r = VpUnit::BandFromBase::Radius(p);
+					Assert::AreEqual(Frozen::GaussRadius(s), r, L"radius matches Frozen::GaussRadius");
+					Assert::AreEqual(static_cast<size_t>(2 * r + 1), taps.size(), L"tap count == 2*r + 1");
+					for (int k = -r; k <= r; ++k)
+						Assert::IsTrue(BitEqual(Frozen::GaussWeight(k, s), taps[static_cast<size_t>(k + r)]), L"tap bits match Frozen::GaussWeight");
+
+					const std::string expectedTab = VpvGpu::ConstArray("vpu_band_from_base_tab", 2 * r + 1,
+						[&](int i) { return Frozen::GaussWeight(i - r, s); });
+					Assert::IsTrue(glslFromParams.find(expectedTab) != std::string::npos,
+						L"emitted vpu_band_from_base_tab weights match Frozen::GaussWeight");
+
+					VpUnit::BandFromBase::Params pPerturbed = p;
+					pPerturbed.sigmaRel = s * 1.05;
+					Assert::AreNotEqual(glslFromParams, VpUnit::BandFromBase::Glsl(pPerturbed),
+						L"negative control: perturbed sigma emits distinct GLSL weight table");
+				}
+		}
 	};
 }

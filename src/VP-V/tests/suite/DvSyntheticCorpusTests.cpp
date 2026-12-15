@@ -200,16 +200,14 @@ namespace Tests
 			for (size_t i = 0; i < seg.frames.size(); ++i)
 			{
 				Decoded d;
-				if (seg.LoadFrame(i, bytes))
-				{
-					VideoFrame frame(bytes.data(), seg.frames[i].counter, seg.frames[i].timingTimestamp, nullptr,
-						seg.frames[i].captureTimestamp);
-					analyzer.OnFrame(frame, seg.frames[i].arrivalQpc);
-					d.shown = analyzer.LastShown();
-					d.md = analyzer.LastMetadata();
-					if (keepPlanes && d.shown == Shown::Picture)
-						d.planes = analyzer.LastPlanes();
-				}
+				Assert::IsTrue(seg.LoadFrame(i, bytes), L"synthetic corpus frame load failed");
+				VideoFrame frame(bytes.data(), seg.frames[i].counter, seg.frames[i].timingTimestamp, nullptr,
+					seg.frames[i].captureTimestamp);
+				analyzer.OnFrame(frame, seg.frames[i].arrivalQpc);
+				d.shown = analyzer.LastShown();
+				d.md = analyzer.LastMetadata();
+				if (keepPlanes && d.shown == Shown::Picture)
+					d.planes = analyzer.LastPlanes();
 				out.push_back(std::move(d));
 			}
 			if (log)
@@ -693,7 +691,7 @@ namespace Tests
 					VideoFrame fr(picture.input.data(), static_cast<uint64_t>(run + 1), 0, nullptr);
 					const auto t0 = std::chrono::steady_clock::now();
 					if (method == 2)
-						f.AnalyzeFrame(fr);
+						Assert::IsTrue(f.AnalyzeFrame(fr) == VpvDolbyVisionTunnelFormatter::FrameResult::PICTURE);
 					else
 						Assert::IsTrue(f.FormatVideoFrame(fr, out.data()));
 					const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

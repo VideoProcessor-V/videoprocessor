@@ -184,7 +184,9 @@ namespace VpvTestSupport
 			}
 			const int w = tex->params.w, h = tex->params.h;
 			const int B = GrainSplit::Gpu::BlockFor(scale);
-			const int bw = (w + B - 1) / B, bh = (h + B - 1) / B;
+			const GrainSplit::Gpu::ActiveRect activeRect{ activeX0, activeY0, activeX1, activeY1 };
+			const GrainSplit::Gpu::BlockGrid grid = GrainSplit::Gpu::BlockGridOf(w, h, B, activeRect);
+			const int bw = grid.bw, bh = grid.bh;
 			pl_fmt f4 = pl_find_named_fmt(gpu, "rgba32f");
 			Assert::IsNotNull(f4, L"rgba32f available");
 			auto sl = std::make_shared<P10Slot>();

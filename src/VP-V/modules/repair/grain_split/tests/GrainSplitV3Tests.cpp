@@ -18,6 +18,8 @@
 
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 #include <VP-V/modules/repair/grain_split/shared/BandFromBase.h>
+#include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
+#include <cstring>
 #include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/tests/support/GrainReferenceModel.h>
@@ -1159,6 +1161,83 @@ namespace GrainSplitV3TestsNs
 				"vertical-only signal: (scale=1.0, scaleX=2.0) bands match isotropic scale=1.0");
 			Require(maxPlaneDiff(vAniso.base, vIso2.base) > 20.0 && maxPlaneDiff(vAniso.d1, vIso2.d1) > 20.0,
 				"negative control: vertical-only signal under (scale=1.0, scaleX=2.0) differs from isotropic scale=2.0 by >20 codes");
+		}
+
+		TEST_METHOD(GrainSplitV3FlatAnd4kLawRowsBeatNoSeparationNaiveBaseline)
+		{
+			const Cls flatCls[] = { Cls::Flat, Cls::Gradient, Cls::DarkFlat };
+			for (int si = 0; si < 2; ++si)
+				for (Cls c : flatCls)
+					for (double rms : { 1.0, 3.0 })
+					{
+						const Row r = RunRow(c, Spec::White, si, rms);
+						Require(r.naive.keep < 0.05 && r.naive.leak > 0.95,
+							std::string("flat-class kappa=0 naive baseline keep < 0.05 && leak > 0.95: ") + RowText(r));
+						Require(r.v3.keep >= 0.95 && r.v3.leak <= 0.05,
+							std::string("flat-class v3 separation beats naive baseline: ") + RowText(r));
+					}
+			for (Spec sp : { Spec::White, Spec::Film })
+				for (double rms : { 1.0, 3.0 })
+				{
+					const Row t = RunRow(Cls::Texture, sp, 1, rms);
+					Require(t.naive.keep < 0.05 && t.naive.leak > 0.95,
+						std::string("4K-law texture kappa=0 naive baseline keep < 0.05 && leak > 0.95: ") + RowText(t));
+					Require(t.v3.keep >= 0.90,
+						std::string("4K-law texture v3 separation beats naive baseline: ") + RowText(t));
+				}
+			for (double rms : { 1.0, 3.0 })
+			{
+				const Row f = RunRow(Cls::Flat, Spec::Film, 1, rms);
+				Require(f.naive.keep < 0.05 && f.naive.leak > 0.95,
+					std::string("4K-law film flat kappa=0 naive baseline keep < 0.05 && leak > 0.95: ") + RowText(f));
+				Require(f.v3.keep >= 0.95,
+					std::string("4K-law film flat v3 separation beats naive baseline: ") + RowText(f));
+			}
+		}
+
+		TEST_METHOD(BandFromBaseGlslAndGlslFromTapsEmitExactGaussWeightsAcrossSigmas)
+		{
+			auto frozenRadius = [](double sigma) {
+				return (std::max)(1, static_cast<int>(std::ceil(3.0 * sigma)));
+			};
+			auto frozenWeight = [&](int k, double sigma) {
+				const int r = frozenRadius(sigma);
+				double sum = 0.0;
+				for (int i = -r; i <= r; ++i)
+					sum += std::exp(-0.5 * i * i / (sigma * sigma));
+				return std::exp(-0.5 * k * k / (sigma * sigma)) / sum;
+			};
+			for (double base : { 1.0, 2.5, 6.0 })
+				for (double scale : { 1.0, 1.5, 2.0, 2.5 })
+				{
+					const double s = base * scale;
+					VpUnit::BandFromBase::Params p;
+					p.sigmaRel = s;
+					p.activeHeight = 1.0;
+					p.factor = 3.0;
+					p.minOne = true;
+					p.eps = 0.0;
+
+					const std::vector<double> taps = VpUnit::BandFromBase::Taps<double>(s, 3.0, true, 0.0);
+					const std::string glslFromParams = VpUnit::BandFromBase::Glsl(p);
+					const std::string glslFromTaps = VpUnit::BandFromBase::GlslFromTaps(taps);
+					Require(glslFromParams == glslFromTaps, "BandFromBase::Glsl(Params) == GlslFromTaps(Taps)");
+
+					const int r = VpUnit::BandFromBase::Radius(p);
+					Require(r == frozenRadius(s) && taps.size() == static_cast<size_t>(2 * r + 1), "radius and tap count match");
+					for (int k = -r; k <= r; ++k)
+					{
+						const double fw = frozenWeight(k, s);
+						Require(std::memcmp(&fw, &taps[static_cast<size_t>(k + r)], sizeof(double)) == 0, "tap bit-identical to Frozen::GaussWeight");
+					}
+					const std::string expectedTab = VpvGpu::ConstArray("vpu_band_from_base_tab", 2 * r + 1,
+						[&](int i) { return frozenWeight(i - r, s); });
+					Require(glslFromParams.find(expectedTab) != std::string::npos, "vpu_band_from_base_tab matches Frozen::GaussWeight literals");
+
+					VpUnit::BandFromBase::Params pPerturbed = p;
+					pPerturbed.sigmaRel = s * 1.05;
+					Require(VpUnit::BandFromBase::Glsl(pPerturbed) != glslFromParams, "perturbed sigma emits distinct GLSL weight table");
+				}
 		}
 	};
 }

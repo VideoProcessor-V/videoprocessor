@@ -657,5 +657,76 @@ namespace VideoProcessorTest
 			Assert::IsTrue(CustomHookChain::SetHookParameter(&hook, "u", 3.6));
 			Assert::AreEqual(4u, data[2].u);
 		}
+
+		TEST_METHOD(ChainPredicatesQuantizerDisabledSubmitsFileAndClearResetState)
+		{
+			FakeShaders shaders;
+			shaders.files["C:\\shaders\\Prescale2x.glsl"] = "//!HOOK LUMA\n//!WIDTH LUMA.w 2 *\n//!HEIGHT LUMA.h 2 *\n";
+			shaders.files["C:\\shaders\\SSimDownscaler.glsl"] = "CHROMA";
+			shaders.files["C:\\shaders\\Quant.glsl"] = "OUTPUT VP_OUTPUT_QUANTIZER";
+
+			CustomHookChain::Chain chain(shaders.Loader());
+			Assert::IsFalse(chain.QuantizerLoaded());
+			Assert::IsTrue(chain.QuantizerProblem().empty());
+			Assert::IsFalse(chain.IsPrescalerHook(nullptr));
+			Assert::IsFalse(chain.IsQuantizerHook(nullptr));
+
+			CustomHookChain::VpvConfiguredShaderRule prescale(CustomRule("prescale", "C:\\shaders\\Prescale2x.glsl", 5, 0));
+			CustomHookChain::VpvConfiguredShaderRule ssim(CustomRule("ssim", "C:\\shaders\\SSimDownscaler.glsl", 20, 1));
+			ssim.cinemaOnly = true;
+			CustomHookChain::VpvConfiguredShaderRule quant(CustomRule("sigma", "C:\\shaders\\Quant.glsl", 90, 2));
+
+			chain.Configure(std::vector<CustomHookChain::VpvConfiguredShaderRule>{ prescale, ssim, quant });
+			Assert::AreEqual(size_t{ 3 }, chain.ConfiguredCount());
+			Assert::IsTrue(chain.Ensure(Output2560x1600()));
+
+			std::vector<const pl_hook*> hooks;
+			chain.Collect(false, hooks);
+			Assert::AreEqual(size_t{ 3 }, hooks.size());
+			Assert::AreEqual(size_t{ 3 }, chain.SubmittedCount(false));
+			Assert::AreEqual(size_t{ 2 }, chain.SubmittedCount(true));
+
+			// IsPrescalerHook & IsQuantizerHook with nullptr and wrong-stage negative controls.
+			Assert::IsTrue(chain.IsPrescalerHook(hooks[0]));
+			Assert::IsFalse(chain.IsPrescalerHook(nullptr));
+			Assert::IsFalse(chain.IsPrescalerHook(hooks[1]));
+			Assert::IsFalse(chain.IsPrescalerHook(hooks[2]));
+
+			Assert::IsTrue(chain.IsQuantizerHook(hooks[2]));
+			Assert::IsFalse(chain.IsQuantizerHook(nullptr));
+			Assert::IsFalse(chain.IsQuantizerHook(hooks[0]));
+			Assert::IsFalse(chain.IsQuantizerHook(hooks[1]));
+
+			// Case-insensitive basename matching in SubmitsFile + cinema_only lowLatency negative control.
+			Assert::IsTrue(chain.SubmitsFile("ssimdownscaler.glsl", false));
+			Assert::IsTrue(chain.SubmitsFile("SSIMDOWNSCALER.GLSL", false));
+			Assert::IsFalse(chain.SubmitsFile("ssimdownscaler.glsl", true));
+			Assert::IsTrue(chain.SubmitsFile("prescale2x.glsl", true));
+			Assert::IsFalse(chain.SubmitsFile("absent.glsl", false));
+
+			// QuantizerLoaded() + MarkRuntimeFailures -> QuantizerProblem() == kQuantizerDisabled ("disabled").
+			Assert::IsTrue(chain.QuantizerLoaded());
+			Assert::IsTrue(chain.QuantizerProblem().empty());
+			const uint64_t quantizerSig = hooks[2]->signature;
+			Assert::IsTrue(chain.MarkRuntimeFailures(&quantizerSig, 1));
+			Assert::IsFalse(chain.QuantizerLoaded());
+			Assert::AreEqual(std::string(CustomHookChain::Chain::kQuantizerDisabled), chain.QuantizerProblem());
+			Assert::AreEqual(std::string("disabled"), chain.QuantizerProblem());
+			Assert::IsFalse(chain.SubmitsFile("quant.glsl", false));
+
+			// Clear() destroys all loaded hooks and resets counts/flags.
+			const int destroyedBeforeClear = shaders.destroyed;
+			const pl_hook* oldPrescalerPtr = hooks[0];
+			const pl_hook* oldQuantizerPtr = hooks[2];
+			chain.Clear();
+			Assert::AreEqual(destroyedBeforeClear + 3, shaders.destroyed);
+			Assert::AreEqual(size_t{ 0 }, chain.ConfiguredCount());
+			Assert::AreEqual(size_t{ 0 }, chain.SubmittedCount(false));
+			Assert::IsFalse(chain.QuantizerLoaded());
+			Assert::IsTrue(chain.QuantizerProblem().empty());
+			Assert::IsFalse(chain.IsPrescalerHook(oldPrescalerPtr));
+			Assert::IsFalse(chain.IsQuantizerHook(oldQuantizerPtr));
+			Assert::IsFalse(chain.SubmitsFile("prescale2x.glsl", false));
+		}
 	};
 }

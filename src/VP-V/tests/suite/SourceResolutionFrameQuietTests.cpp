@@ -210,8 +210,28 @@ namespace VideoProcessorTest
 			Assert::IsTrue(arm < begin, L"Arm before Begin");
 		}
 
+		struct ScopedThreadFrameQuietClean
+		{
+			static void Clean()
+			{
+				FrameQuiet::Deferred& q = FrameQuiet::Deferred::ForThisThread();
+				// EndFrame first so an armed TLS Deferred disarms without incrementing missedEnds,
+				// then Arm(nullptr) + EndFrame() clears any PollFlushHeld() left by OriginalFrame().
+				q.EndFrame();
+				q.Arm(nullptr);
+				q.EndFrame();
+				(void)q.TakeDecision();
+				q.ReleaseLeadNotice();
+			}
+			ScopedThreadFrameQuietClean() { Clean(); }
+			~ScopedThreadFrameQuietClean() { Clean(); }
+			ScopedThreadFrameQuietClean(const ScopedThreadFrameQuietClean&) = delete;
+			ScopedThreadFrameQuietClean& operator=(const ScopedThreadFrameQuietClean&) = delete;
+		};
+
 		TEST_METHOD(DeferredEndWithoutABeginFlushesNothingWhenNoVpWorkRan)
 		{
+			ScopedThreadFrameQuietClean cleanGuard;
 			FrameQuiet::Deferred deferred;
 			deferred.Arm(nullptr);
 			Assert::IsTrue(LedDrive::DeferredCopies::ForThisThread().Armed());
@@ -226,6 +246,7 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(AnArmWithoutAnEndIsMadeUpAndCounted)
 		{
+			ScopedThreadFrameQuietClean cleanGuard;
 			FrameQuiet::Deferred deferred;
 			deferred.Arm(nullptr);
 			deferred.Arm(nullptr);   // the seam was not reached: the stale frame is ended now, visibly
@@ -252,6 +273,7 @@ namespace VideoProcessorTest
 		// Audit 8: a transient (a refused signal) shows for a window of frames, then the status clears on its own.
 		TEST_METHOD(ATransientEngagesTheStatusForAWindowOfFramesThenClears)
 		{
+			ScopedThreadFrameQuietClean cleanGuard;
 			FrameQuiet::Deferred deferred;
 			deferred.Arm(nullptr);
 			deferred.EndFrame();
@@ -270,6 +292,7 @@ namespace VideoProcessorTest
 		// A frame nothing armed (the seam handler on an unarmed frame): nothing flushes, no End is counted as missed.
 		TEST_METHOD(AFrameThatWasNeverArmedFlushesNothingAndAddsNoDecision)
 		{
+			ScopedThreadFrameQuietClean cleanGuard;
 			FrameQuiet::Deferred deferred;
 			deferred.EndFrame();
 			Assert::AreEqual<unsigned long long>(0, deferred.Flushes());
@@ -380,6 +403,7 @@ namespace VideoProcessorTest
 		// GPUs (no device).
 		TEST_METHOD(OriginalMakesNoFlushCallsAtTheHostLevel)
 		{
+			ScopedThreadFrameQuietClean cleanGuard;
 			// Owner Ruling G2 (2026-11-24): OnEntrance in LvrHostAccess.inl returns immediately on Original
 			// (before PlanEntrance / SRM GPU work) and PlanEntrance itself also double-guards OriginalPathway().
 			const std::string hostAccess = ReadText(RepositoryRoot() + "\\src\\VP-V\\host\\LvrHostRenderEntrance.cpp");
@@ -413,6 +437,7 @@ namespace VideoProcessorTest
 		// frames (Begin with frame_bound off, the release, never an End) nothing is missed, flushed or re-engaged.
 		TEST_METHOD(OriginalFramesNeverArmSoNoMissedEndAndNoReadbackStatusChurn)
 		{
+			ScopedThreadFrameQuietClean cleanGuard;
 			const std::string planner = ReadText(RepositoryRoot() + "\\src\\VP-V\\segments\\EntrancePlanner.inl");
 			Assert::IsFalse(planner.empty(), L"the planner source");
 			const size_t from = planner.find("FrameQuiet::Deferred::ForThisThread();");
@@ -462,6 +487,7 @@ namespace VideoProcessorTest
 		// frame arms afresh (no missed End owed from Original).
 		TEST_METHOD(OriginalFrameOpensNoWindowAndALiveSwitchEndsTheLastVpFrameOnce)
 		{
+			ScopedThreadFrameQuietClean cleanGuard;
 			FrameQuiet::Deferred quiet;
 			Monitor m;
 			const pl_frame f = NoPlanes();
@@ -489,6 +515,7 @@ namespace VideoProcessorTest
 		// A VP frame (Arm) ends the hold; armed frames never flush in Poll.
 		TEST_METHOD(OriginalFramesIssueNoPollFlushAndAVpFrameEndsTheHold)
 		{
+			ScopedThreadFrameQuietClean cleanGuard;
 			using LedDrive::ReadyGate;
 			LedDrive::DeferredCopies& deferral = LedDrive::DeferredCopies::ForThisThread();
 			FrameQuiet::Deferred quiet;
@@ -517,6 +544,7 @@ namespace VideoProcessorTest
 		// C1 gate SHOULD-4: a frame whose post-frame end never ran is named as such, not as copies issued late.
 		TEST_METHOD(AMissedEndIsNamedApartFromLateCopies)
 		{
+			ScopedThreadFrameQuietClean cleanGuard;
 			const FallbackCatalog::Decision missed = FallbackCatalog::NativeReadback(0, 0, 0, 2);
 			Assert::IsTrue(missed.engaged);
 			Assert::IsTrue(missed.reason.find("2 frame(s) skipped the post-frame end") != std::string::npos, L"named");
@@ -547,6 +575,7 @@ namespace VideoProcessorTest
 		// AfterPresent seam) is ended exactly once by the next Arm and counted, never submitted twice.
 		TEST_METHOD(EachBeginIsSubmittedExactlyOnceIncludingAnAbandonedFrame)
 		{
+			ScopedThreadFrameQuietClean cleanGuard;
 			Monitor m;
 			FrameQuiet::Deferred d;
 			const pl_frame f = NoPlanes();

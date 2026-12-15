@@ -7,6 +7,7 @@
 #include <VP-V/modules/drive/led_measure/LedLookahead.h>
 #include <VP-V/modules/drive/led_measure/LedMeasurement.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 
 #include <algorithm>
 #include <cmath>
@@ -65,10 +66,21 @@ namespace
 		int frames = 0;
 	};
 
-	bool OpenClip(Clip& clip)
+	struct FileGuard
 	{
 		FILE* f = nullptr;
-		if (fopen_s(&f, clip.path.c_str(), "rb") != 0 || !f) return false;
+		~FileGuard()
+		{
+			if (f)
+				fclose(f);
+		}
+	};
+
+	bool OpenClip(Clip& clip)
+	{
+		FileGuard fg;
+		if (fopen_s(&fg.f, clip.path.c_str(), "rb") != 0 || !fg.f) return false;
+		FILE* f = fg.f;
 		_fseeki64(f, 0, SEEK_END);
 		const long long size = _ftelli64(f);
 		if (clip.y4m)
@@ -94,7 +106,6 @@ namespace
 		else
 			clip.frameBytes = static_cast<long long>(clip.width) * clip.height * 3;   // 2 bytes x 1.5
 		clip.frames = static_cast<int>((size - clip.headerBytes) / clip.frameBytes);
-		fclose(f);
 		return clip.frames > 0;
 	}
 
@@ -183,8 +194,9 @@ namespace
 					return true;
 			}
 		}
-		FILE* f = nullptr;
-		if (fopen_s(&f, clip.path.c_str(), "rb") != 0 || !f) return false;
+		FileGuard fg;
+		if (fopen_s(&fg.f, clip.path.c_str(), "rb") != 0 || !fg.f) return false;
+		FILE* f = fg.f;
 		const size_t lumaSamples = static_cast<size_t>(clip.width) * clip.height;
 		std::vector<uint16_t> p010(lumaSamples * 3 / 2, 0);
 		std::vector<uint8_t> bytes(clip.y4m ? lumaSamples : 0);
@@ -227,7 +239,6 @@ namespace
 			out.push_back(raw);
 			views.push_back(ScriptScreenshot(grey, clip.width, clip.height));
 		}
-		fclose(f);
 		if (out.empty()) return false;
 		std::ofstream save(cache, std::ios::binary | std::ios::trunc);
 		const int count = static_cast<int>(out.size());
@@ -348,22 +359,45 @@ namespace
 		return text;
 	}
 
+	struct ProcessGuard
+	{
+		PROCESS_INFORMATION pi{};
+		bool running = false;
+		~ProcessGuard()
+		{
+			if (running && pi.hProcess)
+			{
+				TerminateProcess(pi.hProcess, 1);
+				WaitForSingleObject(pi.hProcess, 5000);
+			}
+			if (pi.hThread)
+				CloseHandle(pi.hThread);
+			if (pi.hProcess)
+				CloseHandle(pi.hProcess);
+		}
+	};
+
 	bool RunPython(const std::string& commandLine, std::string& output)
 	{
 		STARTUPINFOA startup{};
 		startup.cb = sizeof(startup);
-		PROCESS_INFORMATION process{};
+		ProcessGuard proc;
 		std::string line = commandLine;
-		if (!CreateProcessA(nullptr, &line[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process))
+		if (!CreateProcessA(nullptr, &line[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &proc.pi))
 		{
 			output = "could not start: " + commandLine;
 			return false;
 		}
-		WaitForSingleObject(process.hProcess, 600000);
+		proc.running = true;
+		const DWORD waitResult = WaitForSingleObject(proc.pi.hProcess, 600000);
+		if (waitResult != WAIT_OBJECT_0)
+		{
+			output = "timed out waiting for: " + commandLine;
+			return false;
+		}
+		proc.running = false;
 		DWORD code = 1;
-		GetExitCodeProcess(process.hProcess, &code);
-		CloseHandle(process.hThread);
-		CloseHandle(process.hProcess);
+		GetExitCodeProcess(proc.pi.hProcess, &code);
 		return code == 0;
 	}
 }
@@ -378,42 +412,40 @@ namespace VideoProcessorTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ScriptAndVpCopyAgreeOnRealClips)
 		{
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
-				"ScriptAndVpCopyAgreeOnRealClips", Env("VP_TEST_LED_CORRELATION") == "1",
-				"set VP_TEST_LED_CORRELATION=1 (and VP_TEST_REAL_FOOTAGE)"))
-				return;
 			std::string footage = Env("VP_TEST_REAL_FOOTAGE");
-			if (footage.empty()) footage = "D:\\hfr";
-			if (footage.back() != '\\') footage += "\\";
-			char here[MAX_PATH] = {};
-			HMODULE self = nullptr;
-			GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-				reinterpret_cast<LPCSTR>(&Env), &self);
-			GetModuleFileNameA(self, here, MAX_PATH);
-			std::string outDir = Env("VP_TEST_CORPUS_DIR");
-			if (outDir.empty())
-			{
-				const std::string binary(here);
-				outDir = binary.substr(0, binary.find_last_of("\\/") + 1) + "vp-led-correlation";
-			}
-			if (outDir.back() != '\\') outDir += "\\";
-			CreateDirectoryA(outDir.c_str(), nullptr);
-			// The repository from this source file's path: src\VideoProcessor-Test\.
+			const DWORD footageAttrs = footage.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesA(footage.c_str());
+			const bool footageReady = !footage.empty() && footageAttrs != INVALID_FILE_ATTRIBUTES &&
+				(footageAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+			char python[MAX_PATH] = {};
+			const bool pythonReady = SearchPathA(nullptr, "python.exe", nullptr, MAX_PATH, python, nullptr) != 0;
+			const std::string prereqReason = footage.empty()
+				? "set VP_TEST_REAL_FOOTAGE to the 4K clip directory"
+				: (!footageReady ? ("VP_TEST_REAL_FOOTAGE directory not found: " + footage) : "python.exe not found on PATH");
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
+				"ScriptAndVpCopyAgreeOnRealClips", footageReady && pythonReady, prereqReason))
+				return;
+			if (footage.back() != '\\' && footage.back() != '/')
+				footage += "\\";
+			const VpvTestSupport::ScopedTempDir scratchDir("vp-led-correlation");
+			std::string outDir = scratchDir.path;
+			if (!outDir.empty() && outDir.back() != '\\' && outDir.back() != '/')
+				outDir += "\\";
+			// The repository from this source file's path: src\VP-V\tests\suite\LedScriptCorrelationTests.cpp.
 			std::string repo = __FILE__;
 			for (int up = 0; up < 5; ++up) repo = repo.substr(0, repo.find_last_of("\\/"));
 			const std::string simulator = repo + "\\tools\\led_script_sim.py";
 			const std::string script = repo + "\\tools\\led-reference\\main_vp.py";
-			char python[MAX_PATH] = {};
-			Assert::IsTrue(SearchPathA(nullptr, "python.exe", nullptr, MAX_PATH, python, nullptr) != 0, L"python.exe on PATH");
 
-			// The clips, each at about 24 source frames per second of real motion.
+			// Every expected clip must exist, open, and contain frames once Kind::Footage is satisfied.
 			std::vector<Clip> clips;
 			for (const char* name : { "Bosphorus", "Jockey", "ReadySetGo", "ShakeNDry", "YachtRide" })
 			{
 				Clip c;
 				c.name = name;
 				c.path = footage + name + "_3840x2160_120fps_420_10bit_YUV.yuv";
-				if (OpenClip(c)) clips.push_back(c);
+				Assert::IsTrue(OpenClip(c),
+					(L"missing or unreadable required clip: " + std::wstring(c.path.begin(), c.path.end())).c_str());
+				clips.push_back(c);
 			}
 			for (const char* name : { "crowd_run", "park_joy" })
 			{
@@ -421,9 +453,11 @@ namespace VideoProcessorTest
 				c.name = name;
 				c.path = footage + name + "_2160p50.y4m";
 				c.y4m = true;
-				if (OpenClip(c)) clips.push_back(c);
+				Assert::IsTrue(OpenClip(c),
+					(L"missing or unreadable required clip: " + std::wstring(c.path.begin(), c.path.end())).c_str());
+				clips.push_back(c);
 			}
-			Assert::IsFalse(clips.empty(), L"no clips found in VP_TEST_REAL_FOOTAGE");
+			Assert::AreEqual<size_t>(7, clips.size(), L"all 7 expected clips in VP_TEST_REAL_FOOTAGE must be loaded");
 			std::vector<std::vector<RawMeasurement>> measured(clips.size());
 			std::vector<std::vector<ScriptView>> viewed(clips.size());
 			for (size_t i = 0; i < clips.size(); ++i)

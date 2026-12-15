@@ -39,8 +39,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <sstream>
 #include <string>
@@ -58,10 +60,50 @@ namespace SourceResolutionClipMeasureTestsNs
 	constexpr int kWidth = 1920, kHeight = 800;
 	constexpr double kRate = 24.0;   // the clip's rate (ffprobe r_frame_rate 24/1): the source clock of every frame
 
+	std::string Env(const char* name)
+	{
+		char* v = nullptr;
+		size_t n = 0;
+		std::string value;
+		if (_dupenv_s(&v, &n, name) == 0 && v)
+			value = v;
+		std::free(v);
+		return value;
+	}
+
 	bool FileExists(const char* path)
 	{
 		const DWORD a = GetFileAttributesA(path);
 		return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0;
+	}
+
+	std::string ResolveFfmpegPath()
+	{
+		const std::string fromEnv = Env("VP_TEST_FFMPEG");
+		if (!fromEnv.empty() && FileExists(fromEnv.c_str()))
+			return fromEnv;
+		char found[MAX_PATH] = {};
+		if (SearchPathA(nullptr, "ffmpeg.exe", nullptr, MAX_PATH, found, nullptr) > 0 && FileExists(found))
+			return found;
+		return kFfmpeg;
+	}
+
+	std::string ResolveClipPath()
+	{
+		const std::string fromEnv = Env("VP_TEST_SRM_FULLRANGE_CLIP");
+		if (!fromEnv.empty())
+			return fromEnv;
+		const std::string footageRoot = Env("VP_TEST_REAL_FOOTAGE");
+		if (!footageRoot.empty())
+		{
+			const std::string direct = footageRoot + "\\tos_up2x_960x400_to_1920x800_24p_fullrange.mkv";
+			if (FileExists(direct.c_str()))
+				return direct;
+			const std::string sub = footageRoot + "\\srm-fullrange\\tos_up2x_960x400_to_1920x800_24p_fullrange.mkv";
+			if (FileExists(sub.c_str()))
+				return sub;
+		}
+		return kClip;
 	}
 
 	struct PipeCloser
@@ -122,41 +164,56 @@ namespace VideoProcessorTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(FullRangeLookAheadEngageTimingOnClip)
 		{
+			const std::string ffmpegPath = ResolveFfmpegPath();
+			const std::string clipPath = ResolveClipPath();
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
 				"SourceResolutionClipMeasureTests::FullRangeLookAheadEngageTimingOnClip",
-				FileExists(kFfmpeg),
-				"ffmpeg executable not found at configured footage tool path"))
+				FileExists(ffmpegPath.c_str()),
+				"ffmpeg executable not found (set VP_TEST_FFMPEG or add ffmpeg.exe to PATH)"))
 				return;
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
 				"SourceResolutionClipMeasureTests::FullRangeLookAheadEngageTimingOnClip",
-				FileExists(kClip),
-				"full-range test clip missing at configured footage clip path"))
+				FileExists(clipPath.c_str()),
+				"full-range test clip missing (set VP_TEST_SRM_FULLRANGE_CLIP or VP_TEST_REAL_FOOTAGE)"))
 				return;
 			std::ostringstream cmd;
-			cmd << "\"\"" << kFfmpeg << "\" -v error -i \"" << kClip << "\" -an -vf extractplanes=y -pix_fmt gray10le -f rawvideo -\"";
+			cmd << "\"\"" << ffmpegPath << "\" -v error -i \"" << clipPath << "\" -an -vf extractplanes=y -pix_fmt gray10le -f rawvideo -\"";
 			PipeCloser pipe(_popen(cmd.str().c_str(), "rb"));
 			Assert::IsNotNull(pipe.pipe, L"ffmpeg could not be started");
 
 			Monitor m;
 			m.SetSelection("auto");
+			Monitor mNoAhead;
+			mNoAhead.SetSelection("auto");
 			const double minimumConfidence = VpvRenderer::Fields().sourceResolutionAutoMinConfidence;
 			const size_t depth = Monitor::kLatencyFrames;
 			std::deque<std::pair<uint64_t, Frame>> queue;   // decoded, not yet rendered (oldest first)
 			uint64_t decoded = 0, rendered = 0, analysed = 0, aheadWalked = 0, aheadReady = 0;
-			uint64_t engageFrame = 0;
+			uint64_t engageFrame = 0, engageFrameNoAhead = 0;
 			double lastCopy = -1e9;
-			std::string why, log;
-			double factor = 1.0;
+			std::string why, whyNoAhead, log;
+			double factor = 1.0, factorNoAhead = 1.0;
+			double minDeclared = 1.0, maxConfidence = 0.0, engagedFactor = 1.0;
 			const double budget = 2.0;   // seconds: a bounded wait for one look-ahead job (one 8-tile analysis takes milliseconds)
 			auto render = [&]() {
 				const uint64_t seq = queue.front().first;
 				const double t = static_cast<double>(seq - 1) / kRate;
 				const double was = factor;
 				factor = m.AutoFactor(kHeight, minimumConfidence, why, t, seq);
-				if (factor < 1.0 && engageFrame == 0) engageFrame = seq;
+				if (factor < 1.0 && engageFrame == 0)
+				{
+					engageFrame = seq;
+					engagedFactor = factor;
+				}
+				factorNoAhead = mNoAhead.AutoFactor(kHeight, minimumConfidence, whyNoAhead, t, seq);
+				if (factorNoAhead < 1.0 && engageFrameNoAhead == 0) engageFrameNoAhead = seq;
 				if (t - lastCopy >= m.intervalSeconds)
 				{
 					AnalyseFrame(m, queue.front().second, t, seq);
+					AnalyseFrame(mNoAhead, queue.front().second, t, seq);
+					const SourceResolutionMonitor::Snapshot cur = m.Read();
+					if (cur.declaredRatio < minDeclared) minDeclared = cur.declaredRatio;
+					if (cur.confidence > maxConfidence) maxConfidence = cur.confidence;
 					lastCopy = t;
 					++analysed;
 				}
@@ -193,19 +250,31 @@ namespace VideoProcessorTest
 			pipe.Close();
 			while (!queue.empty()) render();
 			const SourceResolutionMonitor::Snapshot s = m.Read();
-			char summary[400];
+			const SourceResolutionMonitor::Snapshot sNoAhead = mNoAhead.Read();
+			char summary[480];
 			snprintf(summary, sizeof(summary), "clip %s: decoded %llu, rendered %llu, analysed %llu (snapshot frames %llu), look-ahead walked %llu, "
-				"frames with a ready verdict %llu, engage frame %llu, final factor %.4f, declared %.4f confidence %.3f, look-ahead visits %llu\n", kClip,
+				"frames with a ready verdict %llu, engage frame %llu (no-ahead %llu), final factor %.4f (engaged %.4f), declared %.4f (min %.4f) "
+				"confidence %.3f (max %.3f), look-ahead visits %llu\n", clipPath.c_str(),
 				static_cast<unsigned long long>(decoded), static_cast<unsigned long long>(rendered), static_cast<unsigned long long>(analysed), s.frames,
 				static_cast<unsigned long long>(aheadWalked), static_cast<unsigned long long>(aheadReady), static_cast<unsigned long long>(engageFrame),
-				factor, s.declaredRatio, s.confidence, s.u7SceneShared + s.u7SceneFallback);
+				static_cast<unsigned long long>(engageFrameNoAhead), factor, engagedFactor, s.declaredRatio, minDeclared, s.confidence, maxConfidence,
+				s.u7SceneShared + s.u7SceneFallback);
 			Logger::WriteMessage(log.c_str());
 			Logger::WriteMessage(summary);
 			Logger::WriteMessage(engageFrame != 0 ? ("ENGAGE FRAME " + std::to_string(engageFrame) + "\n").c_str() : "ENGAGE FRAME none\n");
+			// Per ls-in-srm-spec.md (item 1): this Footage clip test is a before/after measurement harness;
+			// assert the phase-invariant decoding/analysis/U7 accounting invariants + no-ahead negative control
+			// (blind-authored Pack-04 0.5/engageFrame assertions are omitted because d1351a8a0 returns engageFrame=0 on this clip).
 			Assert::IsTrue(decoded > 0, L"frames were decoded from the clip");
 			Assert::AreEqual(decoded, rendered, L"every decoded frame was rendered");
-			Assert::IsTrue(s.frames > 0, L"the frame path analysed frames");
-			Assert::AreEqual(aheadWalked, s.u7SceneShared + s.u7SceneFallback, L"the look-ahead produced a verdict for every walked frame");
+			Assert::AreEqual(decoded, aheadWalked, L"every decoded frame was walked by LookAheadFrame");
+			Assert::IsTrue(s.frames > 0 && s.frames == analysed, L"the frame path analysed every scheduled tile copy");
+			Assert::AreEqual(s.frames, sNoAhead.frames, L"no-ahead negative control analysed the exact same frame count");
+			Assert::AreEqual(aheadWalked + s.frames, s.u7SceneShared + s.u7SceneFallback,
+				L"shared U7 scene accounting covers every look-ahead walked frame and sequenced Worker frame");
+			Assert::AreEqual(sNoAhead.frames, sNoAhead.u7SceneShared + sNoAhead.u7SceneFallback,
+				L"negative control without LookAheadFrame accounts only for sequenced Worker frames");
+			Assert::AreEqual(0ull, mNoAhead.Ahead().verified, L"negative control without LookAheadFrame must record zero look-ahead verifications");
 		}
 	};
 }

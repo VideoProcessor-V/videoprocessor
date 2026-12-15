@@ -418,11 +418,14 @@ namespace SourceRebaseScalerPassTestsNs
 			const int slot1W = slot1Tex->params.w;
 			const int slot1H = slot1Tex->params.h;
 
-			// Negative control before failure: both slot 0 and slot 1 stamps are live.
-			Assert::IsTrue(RO::HasPublishedRebasedPlane(kSeq0, 0, slot0Tex, slot0W, slot0H),
+			int otherHostTag = 0;
+			// Negative control before failure: both slot 0 and slot 1 stamps are live on &hostTag (and absent on &otherHostTag).
+			Assert::IsTrue(RO::HasPublishedRebasedPlane(kSeq0, 0, slot0Tex, slot0W, slot0H, &hostTag),
 				L"control: slot 0 stamp is live before failing Apply");
-			Assert::IsTrue(RO::HasPublishedRebasedPlane(kSeq1, 0, slot1Tex, slot1W, slot1H),
+			Assert::IsTrue(RO::HasPublishedRebasedPlane(kSeq1, 0, slot1Tex, slot1W, slot1H, &hostTag),
 				L"control: slot 1 stamp is live before failing Apply");
+			Assert::IsFalse(RO::HasPublishedRebasedPlane(kSeq1, 0, slot1Tex, slot1W, slot1H, &otherHostTag),
+				L"foreign-host negative control: slot 1 stamp must not match an unrelated host");
 
 			// Plane 0 valid, plane 1 null -> Apply fails on plane 1 AFTER invalidating slot 0's stamp.
 			pl_frame failPlane1 = goodSrc;
@@ -433,10 +436,12 @@ namespace SourceRebaseScalerPassTestsNs
 			Assert::IsFalse(rebase.Apply(gpu, dev.dispatch, failPlane1, 0.5, 0.5, outFail, 0),
 				L"Apply with null plane 1 must return false");
 
-			Assert::IsFalse(RO::HasPublishedRebasedPlane(kSeq0, 0, slot0Tex, slot0W, slot0H),
+			Assert::IsFalse(RO::HasPublishedRebasedPlane(kSeq0, 0, slot0Tex, slot0W, slot0H, &hostTag),
 				L"CF-1132 #7: failing slot-0 Apply must invalidate slot 0's prior stamp before returning false");
-			Assert::IsTrue(RO::HasPublishedRebasedPlane(kSeq1, 0, slot1Tex, slot1W, slot1H),
+			Assert::IsTrue(RO::HasPublishedRebasedPlane(kSeq1, 0, slot1Tex, slot1W, slot1H, &hostTag),
 				L"negative control: failing slot-0 Apply must leave slot 1's published stamp intact");
+			Assert::IsFalse(RO::HasPublishedRebasedPlane(kSeq1, 0, slot1Tex, slot1W, slot1H, &otherHostTag),
+				L"foreign-host negative control: slot 1 stamp remains strictly scoped to &hostTag");
 		}
 	};
 }

@@ -55,22 +55,34 @@ namespace
 		return tex;
 	}
 
-	// The flow texture's vectors in pixels (S10.5 fixed point).
-	std::vector<std::pair<float, float>> Read(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* flow)
+	struct ProducerStopGuard
 	{
+		MotionAhead::Producer& producer;
+		~ProducerStopGuard() { producer.Stop(); }
+	};
+
+	// The flow texture's vectors in pixels (S10.5 fixed point); returns true iff staging readback succeeded and cells > 0.
+	bool Read(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* flow,
+		std::vector<std::pair<float, float>>& v)
+	{
+		v.clear();
+		if (!device || !context || !flow)
+			return false;
 		D3D11_TEXTURE2D_DESC desc{};
 		flow->GetDesc(&desc);
+		if (desc.Width == 0 || desc.Height == 0)
+			return false;
 		desc.Usage = D3D11_USAGE_STAGING;
 		desc.BindFlags = 0;
 		desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 		CComPtr<ID3D11Texture2D> staging;
-		std::vector<std::pair<float, float>> v;
 		if (FAILED(device->CreateTexture2D(&desc, nullptr, &staging)))
-			return v;
+			return false;
 		context->CopyResource(staging, flow);
 		D3D11_MAPPED_SUBRESOURCE map{};
 		if (FAILED(context->Map(staging, 0, D3D11_MAP_READ, 0, &map)))
-			return v;
+			return false;
+		v.reserve(static_cast<size_t>(desc.Width) * desc.Height);
 		for (UINT y = 0; y < desc.Height; ++y)
 		{
 			const int16_t* row = reinterpret_cast<const int16_t*>(static_cast<const uint8_t*>(map.pData) + y * map.RowPitch);
@@ -78,7 +90,7 @@ namespace
 				v.emplace_back(row[x * 2] / 32.0f, row[x * 2 + 1] / 32.0f);
 		}
 		context->Unmap(staging, 0);
-		return v;
+		return !v.empty();
 	}
 
 	int ClampInt(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -170,9 +182,17 @@ namespace Tests
 						Assert::IsTrue(ran, std::wstring(why.begin(), why.end()).c_str());
 						if (r >= 2) { total += result.gpuMs; best = std::min(best, result.gpuMs); }
 					}
+					const size_t expectedCells = static_cast<size_t>(gw) * gh;
+					std::vector<std::pair<float, float>> fwdVecs, bwdVecs;
+					Assert::IsTrue(Read(device, context, fwd, fwdVecs) && fwdVecs.size() == expectedCells && expectedCells > 0,
+						L"forward flow readback must succeed with non-empty cells");
+					Assert::IsTrue(Read(device, context, bwd, bwdVecs) && bwdVecs.size() == expectedCells && expectedCells > 0,
+						L"backward flow readback must succeed with non-empty cells");
 					std::vector<float> fx, fy, bx, by;
-					for (const auto& v : Read(device, context, fwd)) { fx.push_back(v.first); fy.push_back(v.second); }
-					for (const auto& v : Read(device, context, bwd)) { bx.push_back(v.first); by.push_back(v.second); }
+					fx.reserve(fwdVecs.size()); fy.reserve(fwdVecs.size());
+					bx.reserve(bwdVecs.size()); by.reserve(bwdVecs.size());
+					for (const auto& v : fwdVecs) { fx.push_back(v.first); fy.push_back(v.second); }
+					for (const auto& v : bwdVecs) { bx.push_back(v.first); by.push_back(v.second); }
 					char line[256];
 					std::snprintf(line, sizeof(line), "optical flow %dx%d %s: both directions %.2f ms mean, %.2f best; forward median (%.2f, %.2f), backward (%.2f, %.2f)",
 						size.w, size.h, names[p], total / 10.0, best, Median(fx), Median(fy), Median(bx), Median(by));
@@ -241,6 +261,7 @@ namespace Tests
 				return source;
 			};
 			MotionAhead::Producer producer;
+			ProducerStopGuard stopGuard{ producer };
 			Assert::IsTrue(producer.Start(device, NvOpticalFlow::Preset::Slow), L"producer started");
 			for (int f = 0; f < 4; ++f) producer.Submit(static_cast<uint64_t>(f + 1), 1, frame(f));
 			MotionAhead::FlowPtr flow;
@@ -256,8 +277,11 @@ namespace Tests
 				return;
 			}
 			Assert::IsTrue(static_cast<bool>(flow), L"a pair computed ahead");
-			Assert::AreEqual(static_cast<size_t>(flow->blocksX) * flow->blocksY, flow->costWeight.size(), L"the cost weights, per block");
-			Assert::AreEqual(static_cast<size_t>(flow->gridW) * flow->gridH, flow->fbError.size(), L"the consistency, per cell");
+			const size_t pairBlocks = static_cast<size_t>(flow->blocksX) * flow->blocksY;
+			const size_t pairCells = static_cast<size_t>(flow->gridW) * flow->gridH;
+			Assert::IsTrue(pairBlocks > 0 && pairCells > 0, L"flow grid and block counts must be non-zero");
+			Assert::AreEqual(pairBlocks, flow->costWeight.size(), L"the cost weights, per block");
+			Assert::AreEqual(pairCells, flow->fbError.size(), L"the consistency, per cell");
 			double meanWeight = 0.0;
 			for (float w : flow->costWeight) meanWeight += w;
 			meanWeight /= flow->costWeight.size();
@@ -278,6 +302,64 @@ namespace Tests
 			Assert::IsTrue(meanFb > 0.9, L"nearly every block consistent");
 			Assert::IsTrue(OpticalFlowTrust::GlobalUsable(flow->global[0]), L"the camera is clear");
 			Assert::IsTrue(producer.GetStats().extrasMs < 5.0, L"the extras are cheap on the worker");
+
+			// Coherent pair (1, 2) positive control vs incoherent scene-cut pair (4, 5) negative control.
+			MotionAhead::FlowPtr flow12;
+			for (int k = 0; k < 400 && !flow12; ++k)
+			{
+				flow12 = producer.Take(1, 2);
+				if (!flow12) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			}
+			Assert::IsTrue(static_cast<bool>(flow12) && !flow12->fbError.empty(), L"coherent pair (1, 2) computed");
+			const double agreement12 = (1.05 - static_cast<double>(flow12->global[0][2])) / 1.5;
+			Assert::IsTrue(OpticalFlowTrust::GlobalUsable(flow12->global[0]) && agreement12 > 0.55,
+				L"coherent pair (1, 2) must report high global motion agreement");
+
+			// Submit uncorrelated scene-cut frame 5 (independent multi-quadrant random texture) and query pair (4, 5).
+			std::vector<uint8_t> cutNoise(static_cast<size_t>(BW) * BH), cutBase(static_cast<size_t>(BW) * BH);
+			uint32_t cutSeed = 987654321u;
+			for (uint8_t& v : cutNoise) { cutSeed = cutSeed * 1664525u + 1013904223u; v = static_cast<uint8_t>(cutSeed >> 24); }
+			for (int y = 0; y < BH; ++y)
+				for (int x = 0; x < BW; ++x)
+				{
+					int sum = 0;
+					for (int k = -2; k <= 2; ++k)
+						for (int j = -2; j <= 2; ++j)
+							sum += cutNoise[static_cast<size_t>(ClampInt(y + k, 0, BH - 1)) * BW + ClampInt(x + j, 0, BW - 1)];
+					cutBase[static_cast<size_t>(y) * BW + x] = static_cast<uint8_t>(sum / 25);
+				}
+			auto cutBuffer = std::make_shared<std::vector<uint16_t>>(static_cast<size_t>(W) * H * 3 / 2, static_cast<uint16_t>(512 << 6));
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+					(*cutBuffer)[static_cast<size_t>(y) * W + x] =
+						static_cast<uint16_t>((64 + cutBase[static_cast<size_t>(y + 16) * BW + (x + 16)] * 3) << 6);
+			AnalysisLumaSource cutSource;
+			cutSource.data = reinterpret_cast<const uint8_t*>(cutBuffer->data());
+			cutSource.dataBytes = cutBuffer->size() * 2;
+			cutSource.width = W;
+			cutSource.height = H;
+			cutSource.rowBytes = static_cast<size_t>(W) * 2;
+			cutSource.chromaRowBytes = static_cast<size_t>(W) * 2;
+			cutSource.format = AnalysisLumaFormat::P010;
+			cutSource.backingOwner = cutBuffer;
+			producer.Submit(5, 1, cutSource);
+			MotionAhead::FlowPtr flow45;
+			for (int k = 0; k < 400 && !flow45; ++k)
+			{
+				flow45 = producer.Take(4, 5);
+				if (!flow45) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				if (!flow45 && !producer.Running()) break;
+			}
+			Assert::IsTrue(static_cast<bool>(flow45) && !flow45->fbError.empty(), L"incoherent pair (4, 5) computed");
+			std::vector<float> fbWeights45;
+			Assert::IsTrue(OpticalFlowTrust::FbWeights(flow45->fbError, flow45->gridW, flow45->gridH, NvOpticalFlow::Engine::Grid,
+				MotionAhead::Flow::kBlockPx, flow45->blocksX, flow45->blocksY, 1.0f, fbWeights45) && !fbWeights45.empty());
+			double meanFb45 = 0.0;
+			for (float w : fbWeights45) meanFb45 += w;
+			meanFb45 /= fbWeights45.size();
+			const double agreement45 = (1.05 - static_cast<double>(flow45->global[0][2])) / 1.5;
+			Assert::IsTrue(!OpticalFlowTrust::GlobalUsable(flow45->global[0]) || agreement45 < 0.5 || meanFb45 < 0.5,
+				L"negative control: incoherent scene-cut pair (4, 5) must degrade global usability/agreement or F/B consistency below 0.5");
 			producer.Stop();
 		}
 
@@ -341,7 +423,7 @@ namespace Tests
 				source.backingOwner = buffer;   // the producer's worker keeps it alive
 				return source;
 			};
-			auto median = [](std::vector<float> v) { std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end()); return v[v.size() / 2]; };
+			auto median = [](std::vector<float> v) { return Median(std::move(v)); };
 			auto waitFor = [](MotionAhead::Producer& producer, uint64_t from, uint64_t to) {
 				for (int k = 0; k < 400; ++k)
 				{
@@ -355,6 +437,7 @@ namespace Tests
 			for (int quarter = 0; quarter < 2; ++quarter)
 			{
 				MotionAhead::Producer producer;
+				ProducerStopGuard stopGuard{ producer };
 				Assert::IsTrue(producer.Start(device, NvOpticalFlow::Preset::Medium), L"producer started");
 				// The de-judder's engine size: the half size, or the quarter (its inner matcher at 4K).
 				const int tw = quarter ? (W / 2 + 1) / 2 : W / 2, th = quarter ? (H / 2 + 1) / 2 : H / 2;
@@ -379,6 +462,9 @@ namespace Tests
 				const float scale = quarter ? 0.25f : 0.5f;
 				std::vector<float> fx, fy, bx, by;
 				const size_t cells = static_cast<size_t>(later->gridW) * later->gridH;
+				Assert::IsTrue(cells > 0 && later->forward.size() >= cells * 2 && later->backward.size() >= cells * 2,
+					L"flow vectors must be non-empty and match grid cell count before computing medians");
+				fx.reserve(cells); fy.reserve(cells); bx.reserve(cells); by.reserve(cells);
 				for (size_t c = 0; c < cells; ++c)
 				{
 					fx.push_back(later->forward[c * 2] / 32.0f); fy.push_back(later->forward[c * 2 + 1] / 32.0f);

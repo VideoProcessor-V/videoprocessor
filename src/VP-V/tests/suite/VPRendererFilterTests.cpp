@@ -449,6 +449,59 @@ namespace Tests
 			Assert::IsFalse(RepackFrame(VideoFrameEncoding::UYVY, width, height, s,
 				dst.data(), dst.size()));
 		}
+
+		TEST_METHOD(P016OddHeightOriginAndV210NonZeroOriginRejection)
+		{
+			// Coded 10x6 P016 (stride 24 bytes), visible 6x3 at even chroma-aligned origin (2, 2).
+			const uint32_t codedHeight = 6, stride = 24, width = 6, height = 3;
+			const uint32_t chromaRows = (height + 1) / 2;
+			Assert::AreEqual<uint32_t>(2, chromaRows);
+			std::vector<uint8_t> src = Pattern(stride * (codedHeight + codedHeight / 2), 37);
+			RepackSource s;
+			s.data = src.data();
+			s.size = src.size();
+			s.strideBytes = stride;
+			s.codedHeight = codedHeight;
+			s.originX = 2;
+			s.originY = 2;
+			std::vector<uint8_t> dst(TightFrameBytes(Vpv::FileEncoding::kP016, width, height));
+			const size_t rowBytes = static_cast<size_t>(width) * 2;
+			const size_t xOffsetBytes = static_cast<size_t>(s.originX) * 2;
+			Assert::AreEqual<size_t>(rowBytes * (height + chromaRows), dst.size());
+
+			std::string reason;
+			Assert::IsTrue(RepackFrame(Vpv::FileEncoding::kP016, width, height, s, dst.data(), dst.size(), &reason),
+				std::wstring(reason.begin(), reason.end()).c_str());
+			for (uint32_t r = 0; r < height; ++r)
+				Assert::AreEqual(0, memcmp(&dst[r * rowBytes], &src[(s.originY + r) * stride + xOffsetBytes], rowBytes));
+			const size_t chromaPlane = static_cast<size_t>(stride) * codedHeight;
+			const uint32_t chromaOriginY = s.originY / 2;
+			for (uint32_t r = 0; r < chromaRows; ++r)
+				Assert::AreEqual(0, memcmp(&dst[(height + r) * rowBytes],
+					&src[chromaPlane + (chromaOriginY + r) * stride + xOffsetBytes], rowBytes));
+
+			// Negative control 1: originY + height > codedHeight (2 + 3 > 4) fails at the picture height check.
+			RepackSource shortCoded = s;
+			shortCoded.codedHeight = 4;
+			reason.clear();
+			Assert::IsFalse(RepackFrame(Vpv::FileEncoding::kP016, width, height, shortCoded, dst.data(), dst.size(), &reason));
+			Assert::AreEqual(std::string("picture extends below the coded height"), reason);
+
+			// Negative control 2: V210 requires picture originX == 0 because 6-pixel 16-byte groups are indivisible.
+			const uint32_t v210Width = 6, v210Height = 3, v210Stride = 256;
+			std::vector<uint8_t> v210Src = Pattern(v210Stride * v210Height, 53);
+			std::vector<uint8_t> v210Dst(TightFrameBytes(VideoFrameEncoding::V210, v210Width, v210Height));
+			RepackSource v210BadOrigin;
+			v210BadOrigin.data = v210Src.data();
+			v210BadOrigin.size = v210Src.size();
+			v210BadOrigin.strideBytes = v210Stride;
+			v210BadOrigin.codedHeight = v210Height;
+			v210BadOrigin.originX = 2;
+			reason.clear();
+			Assert::IsFalse(RepackFrame(VideoFrameEncoding::V210, v210Width, v210Height, v210BadOrigin,
+				v210Dst.data(), v210Dst.size(), &reason));
+			Assert::AreEqual(std::string("v210 picture origin must be 0"), reason);
+		}
 	};
 
 
@@ -855,6 +908,109 @@ namespace Tests
 			tracker.Reset();
 			Assert::IsFalse(tracker.HasStaticHdr());
 			Assert::AreEqual<uint64_t>(0, tracker.DolbyVisionFrames());
+		}
+
+		TEST_METHOD(SideDataTrackerCountsDolbyVisionAndHdr10PlusWithoutFalseStaticHdrChange)
+		{
+			std::unique_ptr<MediaSideDataDOVIMetadata> dovi(new MediaSideDataDOVIMetadata());
+			memset(dovi.get(), 0, sizeof(MediaSideDataDOVIMetadata));
+			dovi->Header.rpu_type = 2;
+			dovi->Header.vdr_rpu_profile = 1;
+			dovi->Header.bl_video_full_range_flag = 0;
+			dovi->Header.bl_bit_depth = 10;
+			dovi->Header.el_bit_depth = 10;
+			dovi->Header.vdr_bit_depth = 12;
+			dovi->Header.coef_log2_denom = 16;
+			dovi->Mapping.nlq_method_idc = 0xFF;
+			for (int c = 0; c < 3; ++c)
+			{
+				dovi->Mapping.curves[c].num_pivots = 2;
+				dovi->Mapping.curves[c].pivots[0] = 0;
+				dovi->Mapping.curves[c].pivots[1] = 1023;
+				dovi->Mapping.curves[c].mapping_idc[0] = 0;
+				dovi->Mapping.curves[c].poly_order[0] = 1;
+				dovi->Mapping.curves[c].poly_coef[0][1] = 65536;
+			}
+			dovi->ColorMetadata.ycc_to_rgb_matrix[0] = 1.0;
+			dovi->ColorMetadata.ycc_to_rgb_matrix[4] = 1.0;
+			dovi->ColorMetadata.ycc_to_rgb_matrix[8] = 1.0;
+			dovi->ColorMetadata.rgb_to_lms_matrix[0] = 1.0;
+			dovi->ColorMetadata.rgb_to_lms_matrix[4] = 1.0;
+			dovi->ColorMetadata.rgb_to_lms_matrix[8] = 1.0;
+			dovi->ColorMetadata.source_min_pq = 20;
+			dovi->ColorMetadata.source_max_pq = 3079;
+			dovi->Extensions[0].level = 1;
+			dovi->Extensions[0].Level1.min_pq = 20;
+			dovi->Extensions[0].Level1.max_pq = 3079;
+			dovi->Extensions[0].Level1.avg_pq = 1200;
+
+			std::unique_ptr<MediaSideDataHDR10Plus> hdr10Plus(new MediaSideDataHDR10Plus());
+			memset(hdr10Plus.get(), 0, sizeof(MediaSideDataHDR10Plus));
+			hdr10Plus->itu_t_t35_country_code = 0xB5;
+			hdr10Plus->application_version = 1;
+			hdr10Plus->num_windows = 1;
+			hdr10Plus->windows[0].maxscl[0] = 0.25;
+			hdr10Plus->windows[0].maxscl[1] = 0.30;
+			hdr10Plus->windows[0].maxscl[2] = 0.20;
+			hdr10Plus->windows[0].average_maxrgb = 0.08;
+			hdr10Plus->windows[0].tone_mapping_flag = 1;
+			hdr10Plus->windows[0].knee_point_x = 0.5;
+			hdr10Plus->windows[0].knee_point_y = 0.5;
+			hdr10Plus->targeted_system_display_maximum_luminance = 1000.0;
+
+			const BYTE* doviPtr = reinterpret_cast<const BYTE*>(dovi.get());
+			const std::vector<BYTE> doviV2Bytes(doviPtr, doviPtr + sizeof(MediaSideDataDOVIMetadata));
+			const size_t doviV1Size = offsetof(MediaSideDataDOVIMetadata, Extensions);
+			const std::vector<BYTE> doviV1Bytes(doviPtr, doviPtr + doviV1Size);
+			const BYTE* plusPtr = reinterpret_cast<const BYTE*>(hdr10Plus.get());
+			const std::vector<BYTE> plusBytes(plusPtr, plusPtr + sizeof(MediaSideDataHDR10Plus));
+
+			SideDataSource dynamicSample;
+			dynamicSample.items.push_back(std::make_pair(IID_MediaSideDataDOVIMetadataV2, doviV2Bytes));
+			dynamicSample.items.push_back(std::make_pair(FileSideData::DoviMetadataV1Guid(), doviV1Bytes));
+			dynamicSample.items.push_back(std::make_pair(IID_MediaSideDataHDR10Plus, plusBytes));
+
+			FileSideDataTracker tracker;
+			Assert::IsFalse(tracker.Update(&SideDataSource::Get, &dynamicSample),
+				L"dynamic DV and HDR10+ side data must not report a static HDR10 VideoState change");
+			Assert::IsFalse(tracker.HasStaticHdr());
+			Assert::AreEqual<uint64_t>(1, tracker.DolbyVisionFrames());
+			Assert::AreEqual<uint64_t>(1, tracker.Hdr10PlusFrames());
+			Assert::IsTrue(tracker.Last().hasDolbyVision);
+			Assert::IsTrue(tracker.Last().dolbyVision.hasExtensions);
+			Assert::IsTrue(tracker.Last().hasHdr10Plus);
+			Assert::AreEqual<uint32_t>(1, tracker.Last().hdr10Plus.numWindows);
+
+			// Standalone V1 Dolby Vision payload also parses and counts without false static-HDR change.
+			SideDataSource v1OnlySample;
+			v1OnlySample.items.push_back(std::make_pair(FileSideData::DoviMetadataV1Guid(), doviV1Bytes));
+			FileSideDataTracker v1Tracker;
+			Assert::IsFalse(v1Tracker.Update(&SideDataSource::Get, &v1OnlySample));
+			Assert::AreEqual<uint64_t>(1, v1Tracker.DolbyVisionFrames());
+			Assert::AreEqual<uint64_t>(0, v1Tracker.Hdr10PlusFrames());
+			Assert::IsTrue(v1Tracker.Last().hasDolbyVision);
+			Assert::IsFalse(v1Tracker.Last().dolbyVision.hasExtensions);
+
+			// Negative control: truncated DV and structurally invalid HDR10+ (num_windows == 0) leave counts unchanged.
+			std::unique_ptr<MediaSideDataHDR10Plus> badPlus(new MediaSideDataHDR10Plus(*hdr10Plus));
+			badPlus->num_windows = 0;
+			const BYTE* badPlusPtr = reinterpret_cast<const BYTE*>(badPlus.get());
+			SideDataSource malformedSample;
+			malformedSample.items.push_back(std::make_pair(IID_MediaSideDataDOVIMetadataV2, std::vector<BYTE>(32, 0)));
+			malformedSample.items.push_back(std::make_pair(IID_MediaSideDataHDR10Plus,
+				std::vector<BYTE>(badPlusPtr, badPlusPtr + sizeof(MediaSideDataHDR10Plus))));
+			Assert::IsFalse(tracker.Update(&SideDataSource::Get, &malformedSample));
+			Assert::AreEqual<uint64_t>(1, tracker.DolbyVisionFrames());
+			Assert::AreEqual<uint64_t>(1, tracker.Hdr10PlusFrames());
+			Assert::IsFalse(tracker.Last().hasDolbyVision);
+			Assert::IsFalse(tracker.Last().hasHdr10Plus);
+
+			tracker.Reset();
+			Assert::AreEqual<uint64_t>(0, tracker.DolbyVisionFrames());
+			Assert::AreEqual<uint64_t>(0, tracker.Hdr10PlusFrames());
+			Assert::IsFalse(tracker.HasStaticHdr());
+			Assert::IsFalse(tracker.Last().hasDolbyVision);
+			Assert::IsFalse(tracker.Last().hasHdr10Plus);
 		}
 	};
 }

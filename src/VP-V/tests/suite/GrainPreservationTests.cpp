@@ -10,6 +10,11 @@
 #include <ConfigFile.h>
 #include <RendererProfileConfig.h>
 #include <VP-V/host/ProfileSchemaHooks.h>
+#include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/tests/support/DebandSharedProductsRig.h>
+#include <libplacebo/dispatch.h>
+#include <limits>
+#include <sstream>
 
 #include <cmath>
 #include <cstdio>
@@ -236,6 +241,35 @@ namespace GrainPreservationTest
 						snprintf(text, sizeof(text), "%s sigma %.1f t %.2f: occluded half %.3f, other half %.3f", soft ? "soft" : "white", sigma, t, l, r);
 						Logger::WriteMessage(text);
 						Assert::IsTrue(l > 0.95 && l < 1.05 && r > 0.95 && r < 1.05, W(text).c_str());
+						Assert::IsTrue(std::fabs(l - r) < 0.05, W(text).c_str());
+						if (std::fabs(t - 0.5) < 1e-9)
+						{
+							auto occludedBlendLocal = [&](const Image& a, const Image& b) {
+								Image out(a.w, a.h);
+								for (int py = 0; py < a.h; ++py)
+									for (int px = 0; px < a.w; ++px)
+									{
+										const double cx = px + 0.5, cy = py + 0.5;
+										const double lax = cx - t * kPan.vx, lay = cy - t * kPan.vy;
+										const double lbx = cx + (1.0 - t) * kPan.vx, lby = cy + (1.0 - t) * kPan.vy;
+										const double wb = leftOccluded(lbx, lby) ? 0.0 : t;
+										out.at(px, py) = Bilinear(a, lax, lay) * (1.0 - wb) + Bilinear(b, lbx, lby) * wb;
+									}
+								return out;
+							};
+							const Image gb = occludedBlendLocal(s.frames[0], s.frames[1]) - TextureAt(t);
+							Image lbImg(half, kH - 32), rbImg(half, kH - 32);
+							for (int y = 0; y < kH - 32; ++y)
+								for (int x = 0; x < half; ++x)
+								{
+									lbImg.at(x, y) = gb.at(x + 16, y + 16);
+									rbImg.at(x, y) = gb.at(x + kW / 2 + 8, y + 16);
+								}
+							const double lBlend = Rms(lbImg, 0) / source;
+							const double rBlend = Rms(rbImg, 0) / source;
+							Assert::IsTrue(rBlend < 0.72 && (lBlend - rBlend) > 0.15,
+								L"Negative control: naive linear midpoint blend drops grain RMS and creates a patchy occlusion seam");
+						}
 					}
 				}
 		}
@@ -342,6 +376,7 @@ namespace GrainPreservationTest
 						std::mt19937 rng(707u + static_cast<unsigned>(sigma * 8) + (soft ? 1000u : 0u));
 						Image prevLegacy, prevGuard, lastLegacyOut, lastGuardOut, lastOff;
 						double offSum = 0.0, legacySum = 0.0, guardSum = 0.0, legacyCorr = 0.0, guardCorr = 0.0;
+						double resLegacyCorrSum = 0.0, resGuardCorrSum = 0.0;
 						int counted = 0;
 						for (int f = 0; f < 16; ++f)
 						{
@@ -351,6 +386,11 @@ namespace GrainPreservationTest
 							const Motion v = kPan;
 							const Image legacy = f == 0 ? r : StabiliseLegacy(r, prevLegacy, v);
 							const Image guard = f == 0 ? r : StabiliseGuard(r, prevGuard, v, 0.4, 0.4, 0.0);   // g at the grain floor
+							if (f >= 6)
+							{
+								resLegacyCorrSum += Corr(Warp(prevLegacy, v.vx, v.vy, false), legacy, kMargin);
+								resGuardCorrSum += Corr(Warp(prevGuard, v.vx, v.vy, false), guard, kMargin);
+							}
 							prevLegacy = legacy;
 							prevGuard = guard;
 							const Image off = g + r, outLegacy = g + legacy, outGuard = g + guard;
@@ -373,8 +413,11 @@ namespace GrainPreservationTest
 						Logger::WriteMessage(text);
 						Assert::IsTrue(guard > 0.995 && guard < 1.005, W(text).c_str());
 						Assert::IsTrue(guardCorr / counted < 0.05, W(text).c_str());
-						if (!soft)
-							Assert::IsTrue(legacy < 0.97, L"the legacy hold averages part of the grain (audit: 0.83-0.90x)");
+						Assert::IsTrue(legacy < 0.97, L"the legacy hold averages part of the grain (audit: 0.83-0.90x)");
+						Assert::IsTrue(legacyCorr / counted > guardCorr / counted + 0.01, W(text).c_str());
+						const double resLegacyCorr = resLegacyCorrSum / counted;
+						const double resGuardCorr = resGuardCorrSum / counted;
+						Assert::IsTrue(std::fabs(resLegacyCorr) > 0.32 && std::fabs(resLegacyCorr) > std::fabs(resGuardCorr) + 0.25, W(text).c_str());
 					}
 		}
 
@@ -543,7 +586,7 @@ namespace GrainPreservationTest
 		// picture, with no veto at all (the residual passes, the low band is debanded).
 		TEST_METHOD(VpDebanderSplitKeepsGrain)
 		{
-			auto check = [](const char* label, const Image& img, const Image& ramp, int margin, double thr, double radius) {
+			auto check = [](const char* label, const Image& img, const Image& ramp, int margin, double thr, double radius, bool subThresholdGrain) {
 				const double source = Rms(img - ramp, margin);
 				const double split = Rms(DebandSplit(img, thr, radius) - ramp, margin) / source;
 				const double legacy = Rms(Deband(img, thr, radius, 0.0, 0.0) - ramp, margin) / source;
@@ -551,6 +594,8 @@ namespace GrainPreservationTest
 				snprintf(text, sizeof(text), "%s threshold %.1f: split %.3f legacy %.3f", label, thr, split, legacy);
 				Logger::WriteMessage(text);
 				Assert::IsTrue(split > 0.95 && split < 1.05, W(text).c_str());
+				if (subThresholdGrain)
+					Assert::IsTrue(split > legacy * 1.15 && legacy < 0.85, W(text).c_str());
 			};
 			for (bool soft : { false, true })
 				for (double sigma : kSigmas)
@@ -567,7 +612,7 @@ namespace GrainPreservationTest
 							}
 						char label[64];
 						snprintf(label, sizeof(label), "8-bit %s sigma %.1f", soft ? "soft" : "white", sigma);
-						check(label, img, ramp, kMargin, thr, 16.0);
+						check(label, img, ramp, kMargin, thr, 16.0, sigma == 0.5 || (sigma <= 1.0 && thr >= 3.0));
 					}
 			const int w = 256, h = 128, margin = 24;
 			Image ramp(w, h);
@@ -584,7 +629,7 @@ namespace GrainPreservationTest
 						for (size_t i = 0; i < img.v.size(); ++i) img.v[i] = static_cast<double>(std::lround(ramp.v[i] + g.v[i]));
 						char label[64];
 						snprintf(label, sizeof(label), "10-bit %s grain %.1f 8-bit codes", soft ? "soft" : "white", sigma8);
-						check(label, img, ramp, margin, thr, 64.0);
+						check(label, img, ramp, margin, thr, 64.0, sigma8 == 0.5 || (sigma8 <= 1.0 && thr >= 12.0));
 					}
 		}
 
@@ -752,6 +797,37 @@ namespace GrainPreservationTest
 			}
 			expected += ");\n    return w[i + GP_R];\n}\n";
 			Assert::AreEqual(expected, GrainPreserve::LowWeightsGlsl(GrainPreserve::LowSigmaFor(1080.0)));
+			for (double testHeight : { 1080.0, 2160.0, 4320.0 })
+			{
+				const double sig = GrainPreserve::LowSigmaFor(testHeight);
+				const double halfSig = GrainPreserve::LowHalfSigma(sig);
+				const std::string glslText = GrainPreserve::LowWeightsGlsl(sig);
+				const size_t closeP = glslText.find(");");
+				Assert::IsTrue(closeP != std::string::npos);
+				const size_t openP = glslText.rfind('(', closeP);
+				Assert::IsTrue(openP != std::string::npos && openP < closeP);
+				std::stringstream parser(glslText.substr(openP + 1, closeP - openP - 1));
+				std::vector<double> parsed;
+				std::string item;
+				while (std::getline(parser, item, ','))
+					parsed.push_back(std::stod(item));
+				const int rad = GrainPreserve::LowRadius(sig);
+				Assert::AreEqual(static_cast<size_t>(2 * rad + 1), parsed.size());
+				double sum1d = 0.0;
+				for (double v : parsed) sum1d += v;
+				Assert::AreEqual(1.0, sum1d, 1e-5);
+				double mass1Sigma = 0.0, mass2Sigma = 0.0;
+				for (int iy = -rad; iy <= rad; ++iy)
+					for (int ix = -rad; ix <= rad; ++ix)
+					{
+						const double r2 = (ix * ix + iy * iy) / (halfSig * halfSig);
+						const double w2 = parsed[static_cast<size_t>(ix + rad)] * parsed[static_cast<size_t>(iy + rad)];
+						if (r2 <= 1.0) mass1Sigma += w2;
+						if (r2 <= 4.0) mass2Sigma += w2;
+					}
+				Assert::AreEqual(1.0 - std::exp(-0.5), mass1Sigma, 0.15);
+				Assert::AreEqual(1.0 - std::exp(-2.0), mass2Sigma, 0.15);
+			}
 			Assert::AreEqual(4, GrainPreserve::SplitTensorHalfBlock(1.0));
 			Assert::AreEqual(8, GrainPreserve::SplitTensorHalfBlock(2.0));
 			double along = 0.0;
@@ -778,6 +854,9 @@ namespace GrainPreservationTest
 			snprintf(text, sizeof(text), "band error kept: reference %.3f, twice the height %.3f", e1, e2);
 			Logger::WriteMessage(text);
 			Assert::IsTrue(e1 < 0.5 && e2 < 0.5, W(text).c_str());
+			Assert::IsTrue(e1 <= 0.15 && e2 <= 0.15 && std::fabs(e1 - e2) < 0.03, W(text).c_str());
+			const double eUnscaled = Rms(DebandSplit(banded2, 12.0, 32.0, 1.0) - ramp2, 48) / Rms(banded2 - ramp2, 48);
+			Assert::IsTrue(eUnscaled > e2 + 0.15, L"Negative control: unscaled split radius/sigma leaves higher band error on 2x height");
 		}
 
 		// deband_grain off: libplacebo's deband adds no grain; threshold, radius and
@@ -828,6 +907,71 @@ namespace GrainPreservationTest
 			Assert::IsTrue(p.renderParams.deband_params == nullptr, L"debanding off stays off");
 		}
 
+		// AUD04-G07: extreme and non-finite frame heights clamp cleanly to >= 1x reference scale
+		// and produce finite, symmetric, partition-of-unity GLSL Gaussian weights.
+		// Note: LowHalfSigma(sigma <= 0.5) in GrainPreserve.h:83-88 evaluates sqrt(sigma^2 - 0.25)
+		// without clamping sigma first (yielding NaN or 0 and LowRadius C++ UB), so direct calls
+		// with sigma <= 0.5 require a paired production header guard; LowSigmaFor(h) is always >= 3.0.
+		TEST_METHOD(GrainScaleAndLowWeightsGlslHandleExtremeAndNonFiniteHeights)
+		{
+			const double nanVal = std::numeric_limits<double>::quiet_NaN();
+			const double heights[] = { -100.0, 0.0, 1.0, 1080.0, 2160.0, 4320.0, 8640.0, nanVal };
+			for (double h : heights)
+			{
+				const double scale = GrainPreserve::GrainScale(h);
+				Assert::IsTrue(std::isfinite(scale) && scale >= 1.0);
+				if (std::isnan(h) || h <= 2160.0)
+					Assert::AreEqual(1.0, scale, 1e-12);
+				else
+					Assert::AreEqual(h / 2160.0, scale, 1e-12);
+
+				const double sigma = GrainPreserve::LowSigmaFor(h);
+				Assert::IsTrue(std::isfinite(sigma) && sigma >= 3.0);
+				Assert::AreEqual(GrainPreserve::kLowSigma * scale, sigma, 1e-12);
+
+				const int expectedRadius = GrainPreserve::LowRadius(sigma);
+				Assert::IsTrue(expectedRadius >= GrainPreserve::kLowRadius);
+
+				const std::string glsl = GrainPreserve::LowWeightsGlsl(sigma);
+				const std::string defPrefix = "#define GP_R ";
+				const size_t defPos = glsl.find(defPrefix);
+				Assert::IsTrue(defPos != std::string::npos);
+				const size_t nlPos = glsl.find('\n', defPos);
+				Assert::IsTrue(nlPos != std::string::npos);
+				const int parsedRadius = std::stoi(glsl.substr(defPos + defPrefix.size(), nlPos - (defPos + defPrefix.size())));
+				Assert::AreEqual(expectedRadius, parsedRadius);
+
+				const size_t closeParen = glsl.find(");");
+				Assert::IsTrue(closeParen != std::string::npos);
+				const size_t openParen = glsl.rfind('(', closeParen);
+				Assert::IsTrue(openParen != std::string::npos && openParen < closeParen);
+				std::stringstream ss(glsl.substr(openParen + 1, closeParen - openParen - 1));
+				std::vector<double> weights;
+				std::string token;
+				while (std::getline(ss, token, ','))
+					weights.push_back(std::stod(token));
+
+				Assert::AreEqual(static_cast<size_t>(2 * expectedRadius + 1), weights.size());
+				double sum = 0.0;
+				for (int i = -expectedRadius; i <= expectedRadius; ++i)
+				{
+					const double w = weights[static_cast<size_t>(i + expectedRadius)];
+					Assert::IsTrue(std::isfinite(w) && w > 0.0);
+					Assert::AreEqual(GrainPreserve::LowWeight(i, sigma), w, 1e-7);
+					sum += w;
+				}
+				Assert::AreEqual(1.0, sum, 1e-5);
+				for (int k = 1; k <= expectedRadius; ++k)
+				{
+					const double wl = weights[static_cast<size_t>(expectedRadius - k)];
+					const double wr = weights[static_cast<size_t>(expectedRadius + k)];
+					const double wPrev = weights[static_cast<size_t>(expectedRadius + k - 1)];
+					Assert::AreEqual(wl, wr, 1e-8);
+					Assert::IsTrue(wr < wPrev);
+				}
+			}
+		}
+
 		// The new profile keys validate with exactly their values.
 		TEST_METHOD(GrainKeysValidate)
 		{
@@ -862,4 +1006,452 @@ namespace GrainPreservationTest
 				L"Bill purity: Bill's scaling validator must not accept VP-V deband_grain");
 		}
 	};
+
+	TEST_CLASS(GrainPreservationGpuTests)
+	{
+	private:
+		struct LogGuard
+		{
+			pl_log log = nullptr;
+			~LogGuard() { if (log) pl_log_destroy(&log); }
+		};
+
+		struct DispatchGuard
+		{
+			pl_dispatch dp = nullptr;
+			~DispatchGuard() { if (dp) pl_dispatch_destroy(&dp); }
+		};
+
+		struct AdaptiveStageReleaseGuard
+		{
+			AdaptiveDownscale::Module& stage;
+			~AdaptiveStageReleaseGuard() { stage.Release(); }
+		};
+
+		struct DebandStageReleaseGuard
+		{
+			pl_gpu gpu = nullptr;
+			VpDebander::Module& stage;
+			~DebandStageReleaseGuard() { if (gpu) stage.Release(gpu); }
+		};
+
+		struct TexGuard
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+			~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			TexGuard(const TexGuard&) = delete;
+			TexGuard& operator=(const TexGuard&) = delete;
+		};
+
+		struct UserHookGuard
+		{
+			const pl_hook* hook = nullptr;
+			explicit UserHookGuard(const pl_hook* h = nullptr) : hook(h) {}
+			~UserHookGuard() { if (hook) pl_mpv_user_shader_destroy(&hook); }
+			UserHookGuard(const UserHookGuard&) = delete;
+			UserHookGuard& operator=(const UserHookGuard&) = delete;
+		};
+
+		static double HalfToDouble(uint16_t h)
+		{
+			const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+			const uint32_t exp = (h >> 10) & 0x1Fu;
+			const uint32_t mant = h & 0x03FFu;
+			uint32_t bits = 0;
+			if (exp == 0)
+			{
+				if (mant == 0)
+					bits = sign;
+				else
+				{
+					uint32_t m = mant;
+					uint32_t e = 127 - 15 + 1;
+					while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+					m &= 0x03FFu;
+					bits = sign | (e << 23) | (m << 13);
+				}
+			}
+			else if (exp == 31)
+			{
+				bits = sign | 0x7F800000u | (mant << 13);
+			}
+			else
+			{
+				bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+			}
+			float f = 0.0f;
+			std::memcpy(&f, &bits, sizeof(f));
+			return static_cast<double>(f);
+		}
+
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(AdaptiveDownscaleStabiliseGuardBlendsBilinearToNearestOnGpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AdaptiveDownscaleStabiliseGuardBlendsBilinearToNearestOnGpu)
+		{
+			pl_log_params lp{};
+			lp.log_level = PL_LOG_NONE;
+			LogGuard outerLog{ pl_log_create(PL_API_VER, &lp) };
+			TargetLutGpuFixture fixture;
+			const bool gpuReady = outerLog.log != nullptr && fixture.Create();
+			if (!HardwarePrerequisites::RequireOrSkip(
+					HardwarePrerequisites::Kind::Gpu,
+					"AdaptiveDownscaleStabiliseGuardBlendsBilinearToNearestOnGpu",
+					gpuReady,
+					"D3D11/WARP libplacebo test device unavailable"))
+				return;
+
+			pl_gpu gpu = fixture.Gpu();
+			Assert::IsNotNull(gpu);
+			static constexpr int width = 64, height = 64, ow = 128, oh = 128;
+
+			pl_fmt srcFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
+			pl_fmt dstFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			pl_fmt rgba32f = pl_find_named_fmt(gpu, "rgba32f");
+			Assert::IsTrue(srcFmt != nullptr && dstFmt != nullptr && rgba32f != nullptr);
+
+			static const char stripeShader[] =
+				"//!HOOK POSTKERNEL\n"
+				"//!BIND HOOKED\n"
+				"//!DESC test alternating stripe residual\n"
+				"vec4 hook() {\n"
+				"    vec4 c = HOOKED_tex(HOOKED_pos);\n"
+				"    int px = int(floor(HOOKED_pos.x * HOOKED_size.x));\n"
+				"    float d = ((px & 1) == 0) ? 0.15 : -0.15;\n"
+				"    return vec4(c.rgb + vec3(d), c.a);\n"
+				"}\n";
+			static const char passthroughShader[] =
+				"//!HOOK POSTKERNEL\n"
+				"//!BIND HOOKED\n"
+				"//!DESC test zero current residual\n"
+				"vec4 hook() { return HOOKED_tex(HOOKED_pos); }\n";
+
+			UserHookGuard stripeHook(pl_mpv_user_shader_parse(gpu, stripeShader, sizeof(stripeShader) - 1));
+			UserHookGuard flatHook(pl_mpv_user_shader_parse(gpu, passthroughShader, sizeof(passthroughShader) - 1));
+			Assert::IsTrue(stripeHook.hook != nullptr && flatHook.hook != nullptr);
+
+			std::vector<uint16_t> midGrey(static_cast<size_t>(width) * height * 4, 32768u);
+			for (size_t i = 3; i < midGrey.size(); i += 4)
+				midGrey[i] = 65535u;
+			pl_tex_params sp{};
+			sp.w = width; sp.h = height; sp.format = srcFmt; sp.sampleable = true; sp.initial_data = midGrey.data();
+			TexGuard srcTex(gpu, pl_tex_create(gpu, &sp));
+			Assert::IsNotNull(srcTex.tex);
+
+			const int bw = width / 16, bh = height / 16;
+			std::vector<float> fieldData(static_cast<size_t>(bw) * bh * 4, 0.0f);
+			for (size_t i = 0; i < fieldData.size(); i += 4)
+			{
+				fieldData[i + 0] = 0.24f;
+				fieldData[i + 1] = 0.0f;
+				fieldData[i + 2] = 1.0f;
+				fieldData[i + 3] = 0.0f;
+			}
+			pl_tex_params fp{};
+			fp.w = bw; fp.h = bh; fp.format = rgba32f; fp.sampleable = true; fp.initial_data = fieldData.data();
+			TexGuard fieldTex(gpu, pl_tex_create(gpu, &fp));
+			const float trustData[4] = { 1.0f, 1.0f, 0.0f, 1.0f };
+			pl_tex_params trp{};
+			trp.w = 1; trp.h = 1; trp.format = rgba32f; trp.sampleable = true; trp.initial_data = trustData;
+			TexGuard trustTex(gpu, pl_tex_create(gpu, &trp));
+			Assert::IsTrue(fieldTex.tex != nullptr && trustTex.tex != nullptr);
+
+			auto runCase = [&](float nbValue, uint64_t baseSeq) -> double {
+				AdaptiveDownscale::Module stage;
+				AdaptiveStageReleaseGuard stageGuard{ stage };
+
+				std::vector<float> glData(static_cast<size_t>(bw) * bh * 4, 0.0f);
+				for (size_t i = 0; i < glData.size(); i += 4)
+				{
+					glData[i + 0] = nbValue;
+					glData[i + 3] = 1.0f;
+				}
+				pl_tex_params glp{};
+				glp.w = bw; glp.h = bh; glp.format = rgba32f; glp.sampleable = true; glp.initial_data = glData.data();
+				TexGuard grainTex(gpu, pl_tex_create(gpu, &glp));
+				Assert::IsNotNull(grainTex.tex);
+
+				pl_tex_params dtp{};
+				dtp.w = ow; dtp.h = oh; dtp.format = dstFmt; dtp.renderable = true; dtp.host_readable = true;
+				TexGuard dstTex(gpu, pl_tex_create(gpu, &dtp));
+				Assert::IsNotNull(dstTex.tex);
+
+				AdaptiveDownscale::Settings st;
+				st.wBase = 1.0f;
+				st.grainSmoothMs = 0.0f;
+				st.cnnResidualStabilise = true;
+				st.residualGrainGuard = true;
+				st.residualCodingNoiseCodes = 0.0f;
+
+				std::vector<uint16_t> outPx(static_cast<size_t>(ow) * oh * 4, 0u);
+				for (int f = 0; f < 2; ++f)
+				{
+					stage.SetFrame(st, baseSeq + static_cast<uint64_t>(f), 1.0f / 24.0f);
+					AdaptiveDownscale::Upscale up;
+					up.on = true;
+					up.wBase = 1.0f;
+					up.nativeWidth = static_cast<float>(width);
+					up.nativeHeight = static_cast<float>(height);
+					stage.SetUpscale(up);
+
+					AdaptiveDownscale::GrainLevelSource gl{};
+					gl.level = grainTex.tex;
+					gl.sourceCrop = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height) };
+					gl.blockPx = 16;
+					gl.codeToEightBit = 255.0f / 1023.0f;
+					stage.SetGrainLevel(gl);
+
+					AdaptiveDownscale::Motion mot{};
+					mot.field = fieldTex.tex;
+					mot.frameTrust = trustTex.tex;
+					mot.minTrustedShare = 0.25f;
+					mot.fieldBlockPx = 16;
+					mot.sourceCrop = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height) };
+					stage.SetMotion(mot);
+
+					pl_frame srcFrame = TargetLutGpuFixture::MakeRgbFrame(srcTex.tex);
+					pl_frame dstFrame = TargetLutGpuFixture::MakeRgbFrame(dstTex.tex);
+					srcFrame.color.transfer = PL_COLOR_TRC_GAMMA22;
+					dstFrame.color.transfer = PL_COLOR_TRC_GAMMA22;
+
+					pl_render_params rp = pl_render_fast_params;
+					rp.dither_params = nullptr;
+					rp.error_diffusion = nullptr;
+					rp.sigmoid_params = nullptr;
+					rp.disable_linear_scaling = true;
+					rp.upscaler = &pl_filter_bilinear;
+					const pl_hook* hooks[3] = { stage.Measure(), f == 0 ? stripeHook.hook : flatHook.hook, stage.Blend() };
+					rp.hooks = hooks;
+					rp.num_hooks = 3;
+					Assert::IsTrue(pl_render_image(fixture.Renderer(), &srcFrame, &dstFrame, &rp));
+					Assert::IsTrue(stage.PublishedGrainUsed());
+					pl_gpu_finish(gpu);
+
+					pl_tex_transfer_params dl{};
+					dl.tex = dstTex.tex;
+					dl.ptr = outPx.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dl));
+				}
+				Assert::IsTrue(stage.StabilisedFrames() >= 1ull);
+
+				double acc = 0.0;
+				int count = 0;
+				for (int y = 16; y < oh - 16; ++y)
+					for (int x = 16; x < ow - 16; ++x)
+					{
+						const double val = static_cast<double>(outPx[(static_cast<size_t>(y) * ow + x) * 4]) / 65535.0;
+						acc += std::fabs(val - 0.5);
+						++count;
+					}
+				return acc / (std::max)(1, count);
+			};
+
+			const double cleanHoldMean = runCase(0.0f, 100ull);
+			const float energyScale = AdaptiveDownscale::GrainLevelEnergyScale(255.0f / 1023.0f);
+			const float nbGrainy = (4.6f / energyScale) * (4.6f / energyScale);
+			const double grainyHoldMean = runCase(nbGrainy, 200ull);
+
+			const double grainy = GrainPreserve::Smoothstep(2.0, 8.0, 4.6);
+			const double gTerm = 0.4 + 0.6 * (1.0 - grainy);
+			const double pass = GrainPreserve::Smoothstep(0.25, 0.75, grainy);
+			const double expectedNear = (1.0 - pass) * (2.0 / 3.0) * (gTerm * 0.15);
+			const double expectedLin = (2.0 / 3.0) * (0.04 * 0.15);
+
+			Assert::IsTrue(cleanHoldMean > 0.001, L"POSTKERNEL stripe hook must execute and produce non-zero bilinear residual hold");
+			Assert::IsTrue(cleanHoldMean < 0.015, L"grainy <= 0.05 must fetch bilinear rp_lin at half-texel shift");
+			Assert::AreEqual(expectedLin, cleanHoldMean, 0.002);
+			Assert::AreEqual(expectedNear, grainyHoldMean, 0.015, L"grainy >= 0.35 must fetch nearest rp_near on GPU");
+			Assert::IsTrue(grainyHoldMean > 5.0 * cleanHoldMean);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(VpDebanderPreservesGrainyStepsAndSmoothsShallowBandsOnGpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(VpDebanderPreservesGrainyStepsAndSmoothsShallowBandsOnGpu)
+		{
+			pl_log_params lp{};
+			lp.log_level = PL_LOG_NONE;
+			LogGuard outerLog{ pl_log_create(PL_API_VER, &lp) };
+			TargetLutGpuFixture fixture;
+			const bool gpuReady = outerLog.log != nullptr && fixture.Create();
+			if (!HardwarePrerequisites::RequireOrSkip(
+					HardwarePrerequisites::Kind::Gpu,
+					"VpDebanderPreservesGrainyStepsAndSmoothsShallowBandsOnGpu",
+					gpuReady,
+					"D3D11/WARP libplacebo test device unavailable"))
+				return;
+
+			pl_gpu gpu = fixture.Gpu();
+			Assert::IsNotNull(gpu);
+			DispatchGuard dispatch{ pl_dispatch_create(fixture.Log(), gpu) };
+			Assert::IsNotNull(dispatch.dp);
+
+			VpDebander::Module deband;
+			DebandStageReleaseGuard debandGuard{ gpu, deband };
+
+			static constexpr int W = 256, H = 128;
+			pl_fmt r16Fmt = pl_find_named_fmt(gpu, "r16");
+			Assert::IsNotNull(r16Fmt);
+
+			auto uploadCodes10 = [&](const std::vector<int>& codes) -> pl_tex {
+				std::vector<uint16_t> raw(codes.size());
+				for (size_t i = 0; i < codes.size(); ++i)
+					raw[i] = static_cast<uint16_t>((std::min)(1023, (std::max)(0, codes[i])) << 6);
+				pl_tex_params p{};
+				p.w = W; p.h = H; p.format = r16Fmt; p.sampleable = true; p.initial_data = raw.data();
+				return pl_tex_create(gpu, &p);
+			};
+
+			auto readbackCodes10 = [&](pl_tex tex) -> std::vector<double> {
+				Assert::IsNotNull(tex);
+				pl_tex_params rp{};
+				rp.w = W; rp.h = H; rp.format = tex->params.format; rp.host_readable = true; rp.blit_dst = true;
+				TexGuard readable(gpu, pl_tex_create(gpu, &rp));
+				Assert::IsNotNull(readable.tex);
+				pl_tex_blit_params bp{};
+				bp.src = tex; bp.dst = readable.tex;
+				Assert::IsTrue(tex->params.blit_src && readable.tex->params.blit_dst, L"pl_tex_blit requires blit_src/blit_dst");
+				pl_tex_blit(gpu, &bp);
+				pl_gpu_finish(gpu);
+
+				std::vector<double> out(static_cast<size_t>(W) * H, 0.0);
+				if (readable.tex->params.format->type == PL_FMT_FLOAT && readable.tex->params.format->component_depth[0] == 32)
+				{
+					std::vector<float> flt(out.size());
+					pl_tex_transfer_params dl{}; dl.tex = readable.tex; dl.ptr = flt.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dl));
+					for (size_t i = 0; i < out.size(); ++i)
+						out[i] = static_cast<double>(flt[i]) * 65535.0 / 64.0;
+				}
+				else if (readable.tex->params.format->type == PL_FMT_FLOAT)
+				{
+					std::vector<uint16_t> half(out.size());
+					pl_tex_transfer_params dl{}; dl.tex = readable.tex; dl.ptr = half.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dl));
+					for (size_t i = 0; i < out.size(); ++i)
+						out[i] = HalfToDouble(half[i]) * 65535.0 / 64.0;
+				}
+				else
+				{
+					std::vector<uint16_t> raw(out.size());
+					pl_tex_transfer_params dl{}; dl.tex = readable.tex; dl.ptr = raw.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dl));
+					for (size_t i = 0; i < out.size(); ++i)
+						out[i] = static_cast<double>(raw[i]) / 64.0;
+				}
+				return out;
+			};
+
+			auto makeFrame = [](pl_tex tex) -> pl_frame {
+				pl_frame f{};
+				f.num_planes = 1;
+				f.planes[0].texture = tex;
+				f.planes[0].components = 1;
+				f.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				f.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				f.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				f.repr.bits.sample_depth = 16;
+				f.repr.bits.color_depth = 10;
+				f.repr.bits.bit_shift = 6;
+				f.color = pl_color_space_bt709;
+				return f;
+			};
+
+			std::mt19937 rng(1717u);
+			const Image grainImg = Grain(W, H, 6.0, false, rng);
+			std::vector<int> grainyStep(static_cast<size_t>(W) * H, 0);
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+				{
+					const int base = (x < W / 2) ? 480 : 512;
+					grainyStep[static_cast<size_t>(y) * W + x] = static_cast<int>(std::lround(base + grainImg.at(x, y)));
+				}
+			TexGuard grainyTex(gpu, uploadCodes10(grainyStep));
+			Assert::IsNotNull(grainyTex.tex);
+
+			VpDebander::Params params;
+			params.thresholdCodes = VpDebander::Strength(8.0, 10, 1.0, true);
+			params.colorDepth = 10;
+			params.radiusScale = 1080.0 / H;
+			params.grainGuard = true;
+			params.grainSplit = false;
+
+			pl_frame outGrainy{};
+			Assert::IsTrue(deband.Apply(gpu, dispatch.dp, makeFrame(grainyTex.tex), params, outGrainy, 0));
+			const std::vector<double> gotGrainy = readbackCodes10(outGrainy.planes[0].texture);
+
+			double inVar = 0.0, outVar = 0.0;
+			int grainCount = 0;
+			for (int y = 24; y < H - 24; ++y)
+				for (int x = 24; x < W / 2 - 24; ++x)
+				{
+					const size_t idx = static_cast<size_t>(y) * W + x;
+					const double di = static_cast<double>(grainyStep[idx]) - 480.0;
+					const double doVal = gotGrainy[idx] - 480.0;
+					inVar += di * di;
+					outVar += doVal * doVal;
+					++grainCount;
+				}
+			const double grainRatio = std::sqrt(outVar / (std::max)(1, grainCount)) / std::sqrt(inVar / (std::max)(1, grainCount));
+			Assert::IsTrue(grainRatio > 0.92 && grainRatio < 1.05, L"GPU VpDebander guard must preserve grain RMS");
+
+			double stepIn = 0.0, stepOut = 0.0;
+			for (int y = 24; y < H - 24; ++y)
+			{
+				stepIn += static_cast<double>(grainyStep[static_cast<size_t>(y) * W + (W / 2 + 2)] - grainyStep[static_cast<size_t>(y) * W + (W / 2 - 3)]);
+				stepOut += gotGrainy[static_cast<size_t>(y) * W + (W / 2 + 2)] - gotGrainy[static_cast<size_t>(y) * W + (W / 2 - 3)];
+			}
+			Assert::IsTrue(stepOut > 0.90 * stepIn, L"BBAND opposite-pair cross-checks must preserve sharp step edge");
+
+			std::vector<int> shallowBands(static_cast<size_t>(W) * H, 0);
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+					shallowBands[static_cast<size_t>(y) * W + x] = 4 * (100 + x / 24);
+			TexGuard bandTex(gpu, uploadCodes10(shallowBands));
+			Assert::IsNotNull(bandTex.tex);
+
+			pl_frame outBand{};
+			Assert::IsTrue(deband.Apply(gpu, dispatch.dp, makeFrame(bandTex.tex), params, outBand, 1));
+			const std::vector<double> gotBand = readbackCodes10(outBand.planes[0].texture);
+
+			auto bandRmsOffLine = [&](auto sampleAt) -> double {
+				std::vector<double> colMeans;
+				for (int x = 48; x < W - 48; ++x)
+				{
+					double s = 0.0;
+					for (int y = 24; y < H - 24; ++y)
+						s += sampleAt(static_cast<size_t>(y) * W + x);
+					colMeans.push_back(s / (H - 48));
+				}
+				const double k = static_cast<double>(colMeans.size());
+				double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+				for (size_t i = 0; i < colMeans.size(); ++i)
+				{
+					sx += static_cast<double>(i);
+					sy += colMeans[i];
+					sxx += static_cast<double>(i) * static_cast<double>(i);
+					sxy += static_cast<double>(i) * colMeans[i];
+				}
+				const double slope = (k * sxy - sx * sy) / (k * sxx - sx * sx);
+				const double intercept = (sy - slope * sx) / k;
+				double err2 = 0.0;
+				for (size_t i = 0; i < colMeans.size(); ++i)
+				{
+					const double d = colMeans[i] - (intercept + slope * static_cast<double>(i));
+					err2 += d * d;
+				}
+				return std::sqrt(err2 / k);
+			};
+
+			const double bandBefore = bandRmsOffLine([&](size_t idx) { return static_cast<double>(shallowBands[idx]); });
+			const double bandAfter = bandRmsOffLine([&](size_t idx) { return gotBand[idx]; });
+			Assert::IsTrue(bandBefore > 0.8 && bandAfter < 0.60 * bandBefore,
+				L"Negative control: grain-free shallow 4-code bands must be smoothed on GPU");
+		}
+    };
 }

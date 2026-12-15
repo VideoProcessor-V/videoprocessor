@@ -25,6 +25,7 @@
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/repair/grain_split/GrainLevelGpu.h>
+#include <VP-V/modules/repair/grain_split/GrainSeparationHostConnection.h>
 
 #include <cstdint>
 #include <memory>
@@ -2130,6 +2131,190 @@ namespace VideoProcessorTest
 				L"GpuReleased(&hostA) removes hostA runtime cleanly");
 			Assert::IsFalse(mod.RepeatGateOffDecision(&hostA).engaged,
 				L"detached hostA reports released decisions");
+		}
+
+		TEST_METHOD(GrainSeparationHostConnectionPrecedenceOriginalSwitchAndFallbackSync)
+		{
+			namespace L = GrainSplit::LevelGpu;
+			namespace RE = ::RendererExtension;
+
+			int hostTag = 404;
+			const bool hadHubModule = (L::FindGrainLevelModule() != nullptr);
+			if (!hadHubModule)
+			{
+				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				Vpv::Hub::ExtensionHub::Instance().AddModule(
+					std::unique_ptr<Vpv::Hub::ISkeletonModule>(new L::GrainLevelModule()));
+			}
+			struct ScopedHubCleanup
+			{
+				const void* host;
+				bool hadExisting;
+				ScopedHubCleanup(const void* h, bool existing) : host(h), hadExisting(existing) {}
+				~ScopedHubCleanup()
+				{
+					if (hadExisting)
+					{
+						if (L::GrainLevelModule* m = L::FindGrainLevelModule())
+						{
+							RE::LifecycleFacts rel{};
+							rel.host = host;
+							rel.kind = RE::Lifecycle::GpuReleased;
+							m->OnLifecycle(rel);
+						}
+					}
+					else
+					{
+						Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+					}
+				}
+			} hubCleanup(&hostTag, hadHubModule);
+
+			L::GrainLevelModule* gm = L::FindGrainLevelModule();
+			Assert::IsNotNull(gm, L"FindGrainLevelModule resolves active GrainLevelModule on ExtensionHub");
+
+			Vpv::GrainSeparationHost::Connection conn;
+			Assert::IsFalse(conn.Active(), L"Connection starts inactive (Off)");
+			Assert::AreEqual(std::string(), conn.StatusShown());
+
+			std::vector<FallbackCatalog::Decision> synced;
+			auto syncFn = [&](const FallbackCatalog::Decision& d) { synced.push_back(d); };
+			auto findDecision = [&](const char* id) -> const FallbackCatalog::Decision* {
+				for (size_t i = synced.size(); i > 0; --i)
+					if (synced[i - 1].id == id)
+						return &synced[i - 1];
+				return nullptr;
+			};
+
+			// 1. OnSettingsApplied: [1, 50] stepdownShare clamp (below-min 0 -> 1%, above-max 95 -> 50%).
+			VpvRenderer::Fields settings{};
+			settings.grainSeparation = GrainLevel::GrainSeparationMode::Auto;
+			settings.grainSeparationStepdownShare = -5;
+			settings.grainSepRepeatGate = false;
+			conn.OnSettingsApplied(&hostTag, settings, false, 4, false, syncFn);
+			Assert::IsTrue(conn.Active(), L"Auto mode activates Connection on VP-V pathway");
+
+			std::shared_ptr<L::TemporalRuntime> rt = gm->TemporalForHost(&hostTag);
+			Assert::IsNotNull(rt.get(), L"OnSettingsApplied materializes per-host TemporalRuntime");
+			Assert::AreEqual(0.01, rt->config.stepdownShare, 1e-12, L"stepdownShare <= 0 clamps to 1% (0.01)");
+			Assert::IsFalse(rt->config.params.repeatGate, L"grainSepRepeatGate=false propagates to runtime params");
+			Assert::AreEqual(4, rt->config.queueAhead);
+			Assert::IsFalse(rt->config.lowLatency);
+
+			settings.grainSeparationStepdownShare = 95;
+			conn.OnSettingsApplied(&hostTag, settings, false, 6, true, syncFn);
+			Assert::AreEqual(0.50, rt->config.stepdownShare, 1e-12, L"stepdownShare > 50 clamps to 50% (0.50)");
+			Assert::AreEqual(6, rt->config.queueAhead);
+			Assert::IsTrue(rt->config.lowLatency);
+
+			// 2. OfferFrame: discontinuity -> Reset::MotionEpoch overrides confirmedCut -> Reset::Cut;
+			//    prevBackwardFlowTex == nullptr forces !pairTrusted; flowStepPx rounds (srcW + flowW/2)/flowW.
+			pl_tex_t srcTexStruct{};
+			srcTexStruct.params.w = 1920;
+			srcTexStruct.params.h = 1080;
+			pl_tex_t flowTex8{};
+			flowTex8.params.w = 240;
+			flowTex8.params.h = 135;
+			pl_tex_t flowTexRounded{};
+			flowTexRounded.params.w = 119; // (1920 + 59) / 119 = 16
+			flowTexRounded.params.h = 68;
+
+			pl_frame renderImage{};
+			renderImage.num_planes = 1;
+			renderImage.planes[0].texture = &srcTexStruct;
+
+			conn.OfferFrame(&hostTag, renderImage, 10u, 24.0, 100.0, 4, false, true, true, 7, true, true, &flowTex8);
+			Assert::IsTrue(rt->hasOffer && rt->offerSeq == uint64_t(10));
+			Assert::IsTrue(rt->offer.reset == GrainLevel::Reset::MotionEpoch,
+				L"discontinuity=true takes strict precedence over confirmedCut=true (Reset::MotionEpoch)");
+			Assert::IsTrue(rt->offer.pairTrusted, L"non-null backward flow + pairTrusted=true stays trusted");
+			Assert::IsTrue(rt->offer.prevFlow.flowTex == &flowTex8);
+			Assert::AreEqual(8, rt->offer.prevFlow.flowStepPx, L"1920 / 240 resolves to 8 px flow step");
+			Assert::IsTrue(rt->offer.prevFlow.bilinear);
+			Assert::AreEqual(7, rt->offer.curEpoch);
+
+			conn.OfferFrame(&hostTag, renderImage, 11u, 24.0, 141.67, 4, false, false, true, 7, true, true, &flowTexRounded);
+			Assert::AreEqual(uint64_t(11), rt->offerSeq);
+			Assert::IsTrue(rt->offer.reset == GrainLevel::Reset::Cut,
+				L"confirmedCut=true without discontinuity maps to Reset::Cut");
+			Assert::AreEqual(16, rt->offer.prevFlow.flowStepPx, L"(1920 + 119/2) / 119 rounds to 16 px flow step");
+
+			conn.OfferFrame(&hostTag, renderImage, 12u, 24.0, 183.33, 4, false, false, false, 7, true, true, nullptr);
+			Assert::AreEqual(uint64_t(12), rt->offerSeq);
+			Assert::IsTrue(rt->offer.reset == GrainLevel::Reset::None);
+			Assert::IsFalse(rt->offer.pairTrusted,
+				L"prevBackwardFlowTex == nullptr must clamp pairTrusted to false even when caller passed true");
+			Assert::IsNull(rt->offer.prevFlow.flowTex);
+
+			// 3. SyncStatusAndFallbacks: kTemporalErrorId engagement/release and combined tier + repeat status line.
+			{
+				std::lock_guard<std::mutex> lock(rt->mutex);
+				rt->tierStatusLine = "grain separation: full 8+4";
+				rt->repeatStatusLine = "repeat gate: 0 dropped";
+				rt->lastTemporalError = "synthetic warp dispatch failure";
+			}
+			synced.clear();
+			conn.SyncStatusAndFallbacks(&hostTag, syncFn);
+			Assert::AreEqual(std::string("grain separation: full 8+4; repeat gate: 0 dropped"), conn.StatusShown());
+			const FallbackCatalog::Decision* tempErr = findDecision(L::kTemporalErrorId);
+			const FallbackCatalog::Decision* repOff = findDecision(GrainLevel::kRepeatGateOffFallbackId);
+			Assert::IsNotNull(tempErr, L"SyncStatusAndFallbacks emits kTemporalErrorId decision");
+			Assert::IsTrue(tempErr->engaged && tempErr->reason == "synthetic warp dispatch failure",
+				L"non-empty LastTemporalError engages kTemporalErrorId with exact reason");
+			Assert::IsNotNull(repOff);
+			Assert::IsTrue(repOff->engaged, L"repeatGate=false engages kRepeatGateOffFallbackId");
+
+			{
+				std::lock_guard<std::mutex> lock(rt->mutex);
+				rt->lastTemporalError.clear();
+			}
+			synced.clear();
+			conn.SyncStatusAndFallbacks(&hostTag, syncFn);
+			tempErr = findDecision(L::kTemporalErrorId);
+			Assert::IsNotNull(tempErr);
+			Assert::IsFalse(tempErr->engaged, L"clearing LastTemporalError releases kTemporalErrorId");
+
+			// 4. OnSettingsApplied with originalPathway = true forces Off, forgets history, and releases all 4 fallback IDs.
+			settings.grainSeparation = GrainLevel::GrainSeparationMode::Full;
+			synced.clear();
+			conn.OnSettingsApplied(&hostTag, settings, true, 4, false, syncFn);
+			Assert::IsFalse(conn.Active(), L"originalPathway=true forces Connection Off even when settings request Full");
+			Assert::AreEqual(std::string(), conn.StatusShown(), L"Original switch clears StatusShown()");
+			Assert::IsTrue(rt->config.mode == GrainLevel::GrainSeparationMode::Off);
+			Assert::IsFalse(rt->hasOffer, L"Original switch forgets pending temporal frame offer/history");
+			for (const char* id : {
+				GrainLevel::kStepdownFallbackId,
+				GrainLevel::kQueueClampFallbackId,
+				GrainLevel::kRepeatGateOffFallbackId,
+				L::kTemporalErrorId })
+			{
+				const FallbackCatalog::Decision* d = findDecision(id);
+				Assert::IsNotNull(d, L"Original switch releases all 4 grain separation fallback IDs");
+				Assert::IsFalse(d->engaged, L"fallback decision is released on Original switch");
+			}
+			conn.OfferFrame(&hostTag, renderImage, 99u, 24.0, 250.0, 4, false, false, false, 7, true, true, &flowTex8);
+			Assert::IsFalse(rt->hasOffer, L"OfferFrame is a strict no-op while Connection is Off");
+
+			// 5. Re-activate then Release(): forces Off, forgets history, and releases all 4 fallback IDs.
+			conn.OnSettingsApplied(&hostTag, settings, false, 4, false, syncFn);
+			Assert::IsTrue(conn.Active());
+			conn.OfferFrame(&hostTag, renderImage, 20u, 24.0, 300.0, 4, false, false, false, 8, true, true, &flowTex8);
+			Assert::IsTrue(rt->hasOffer && rt->offerSeq == uint64_t(20));
+			synced.clear();
+			conn.Release(&hostTag, syncFn);
+			Assert::IsFalse(conn.Active(), L"Release() sets mode to Off");
+			Assert::AreEqual(std::string(), conn.StatusShown(), L"Release() clears status");
+			Assert::IsFalse(rt->hasOffer, L"Release() forgets host temporal history");
+			for (const char* id : {
+				GrainLevel::kStepdownFallbackId,
+				GrainLevel::kQueueClampFallbackId,
+				GrainLevel::kRepeatGateOffFallbackId,
+				L::kTemporalErrorId })
+			{
+				const FallbackCatalog::Decision* d = findDecision(id);
+				Assert::IsNotNull(d, L"Release() emits release decision for all 4 fallback IDs");
+				Assert::IsFalse(d->engaged);
+			}
 		}
 	};
 }

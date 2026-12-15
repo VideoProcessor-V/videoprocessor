@@ -49,9 +49,12 @@ namespace
 			GetTempFileNameA(directory, "vpd", 0, file);
 			path = file;
 			std::ofstream(path, std::ios::trunc) << contents;
-			Assert::IsTrue(config->Load(path));
+			const bool loaded = config->Load(path);
+			if (!loaded)
+				DeleteFileA(path.c_str());
+			Assert::IsTrue(loaded);
 		}
-		~AdapterConfig() { DeleteFileA(path.c_str()); }
+		~AdapterConfig() { if (!path.empty()) DeleteFileA(path.c_str()); }
 	};
 
 	struct StubObserver : QueuedFrameStatistics::IObserver
@@ -544,6 +547,11 @@ namespace VideoProcessorTest
 			auto module = std::make_shared<LedDrive::LedDriveModule>(port, config,
 				[projector] { return std::make_unique<FakePort>(projector); });
 			module->Start();
+			struct StopGuard
+			{
+				LedDrive::LedDriveModule& m;
+				~StopGuard() { m.Stop(); }
+			} stopGuard{ *module };
 			Assert::IsTrue(WaitFor([&] { return !module->FallbackEntries().empty(); }), L"the module ran as a dry run");
 			FrameFixture f;
 			f.frame.PublishModule(module);
@@ -551,7 +559,6 @@ namespace VideoProcessorTest
 			std::vector<const pl_hook*> hooks;
 			RunS2(f.frame, facts.in, hooks, NoTag);
 			Assert::IsTrue(ReasonOf(f.fallbacks, LedDrive::LedDriveModule::kDryRunFallbackId).find("dry run") != std::string::npos);
-			module->Stop();
 		}
 
 		TEST_METHOD(ObserverPublishingFollowsTheModule)
@@ -1989,8 +1996,12 @@ namespace VideoProcessorTest
 		{
 			struct PathwayGuard
 			{
-				PathwayGuard() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
-				~PathwayGuard() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+				int prev;
+				PathwayGuard() : prev(Vpv::RunningPathway::Value().load())
+				{
+					Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+				}
+				~PathwayGuard() { Vpv::RunningPathway::SetForTesting(prev); }
 			} pathwayGuard;
 
 			std::mutex state;

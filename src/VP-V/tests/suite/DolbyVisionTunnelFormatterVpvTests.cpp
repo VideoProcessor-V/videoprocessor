@@ -1171,15 +1171,68 @@ namespace Tests
             }
         }
 
+        bool SameTrim(const VpvDolbyVisionMetadata::Trim& a, const VpvDolbyVisionMetadata::Trim& b)
+        {
+            return a.level == b.level && a.targetDisplayIndex == b.targetDisplayIndex &&
+                a.targetMaxPq == b.targetMaxPq && a.slope == b.slope && a.offset == b.offset &&
+                a.power == b.power && a.chromaWeight == b.chromaWeight && a.saturationGain == b.saturationGain &&
+                a.msWeight == b.msWeight && a.hasMidContrastAndClip == b.hasMidContrastAndClip &&
+                a.midContrast == b.midContrast && a.clipTrim == b.clipTrim &&
+                a.hasSaturationVector == b.hasSaturationVector &&
+                std::memcmp(a.saturationVector, b.saturationVector, sizeof(a.saturationVector)) == 0 &&
+                a.hasHueVector == b.hasHueVector &&
+                std::memcmp(a.hueVector, b.hueVector, sizeof(a.hueVector)) == 0;
+        }
+
+        bool SameTargetDisplay(const VpvDolbyVisionMetadata::TargetDisplay& a,
+            const VpvDolbyVisionMetadata::TargetDisplay& b)
+        {
+            return a.index == b.index && a.maxPq == b.maxPq && a.minPq == b.minPq &&
+                a.primaryIndex == b.primaryIndex;
+        }
+
         bool SameMetadata(const VpvDolbyVisionMetadata& a, const VpvDolbyVisionMetadata& b)
         {
-            return a.valid == b.valid && a.fullRange == b.fullRange && a.allowSdrFallback == b.allowSdrFallback &&
+            if (!(a.valid == b.valid && a.fullRange == b.fullRange && a.allowSdrFallback == b.allowSdrFallback &&
                 a.requiresBlackFrame == b.requiresBlackFrame && a.rgbBitAlignment == b.rgbBitAlignment &&
                 std::memcmp(a.nonlinear, b.nonlinear, sizeof(a.nonlinear)) == 0 &&
                 std::memcmp(a.nonlinearOffset, b.nonlinearOffset, sizeof(a.nonlinearOffset)) == 0 &&
                 std::memcmp(a.linear, b.linear, sizeof(a.linear)) == 0 &&
                 a.sourceMinPq == b.sourceMinPq && a.sourceMaxPq == b.sourceMaxPq &&
-                a.hasSceneMetadata == b.hasSceneMetadata && a.sceneMaxPq == b.sceneMaxPq && a.sceneAvgPq == b.sceneAvgPq;
+                a.hasSceneMetadata == b.hasSceneMetadata && a.sceneMinPq == b.sceneMinPq &&
+                a.sceneMaxPq == b.sceneMaxPq && a.sceneAvgPq == b.sceneAvgPq &&
+                a.hasSourcePrimaries == b.hasSourcePrimaries &&
+                a.sourcePrimariesMalformed == b.sourcePrimariesMalformed &&
+                a.sourcePrimaryIndex == b.sourcePrimaryIndex &&
+                a.hasCustomSourcePrimaries == b.hasCustomSourcePrimaries &&
+                std::memcmp(a.sourcePrimaryCoordinates, b.sourcePrimaryCoordinates, sizeof(a.sourcePrimaryCoordinates)) == 0 &&
+                a.trimCount == b.trimCount && a.trimOverflow == b.trimOverflow &&
+                a.hasActiveArea == b.hasActiveArea && a.activeAreaLeft == b.activeAreaLeft &&
+                a.activeAreaRight == b.activeAreaRight && a.activeAreaTop == b.activeAreaTop &&
+                a.activeAreaBottom == b.activeAreaBottom &&
+                a.hasL6 == b.hasL6 &&
+                a.l6MaxDisplayMasteringLuminance == b.l6MaxDisplayMasteringLuminance &&
+                a.l6MinDisplayMasteringLuminance == b.l6MinDisplayMasteringLuminance &&
+                a.hasContentLight == b.hasContentLight && a.maxCll == b.maxCll && a.maxFall == b.maxFall &&
+                a.hasL11 == b.hasL11 && a.l11ContentType == b.l11ContentType &&
+                a.l11Whitepoint == b.l11Whitepoint && a.l11ReferenceMode == b.l11ReferenceMode &&
+                a.l11Sharpness == b.l11Sharpness && a.l11NoiseReduction == b.l11NoiseReduction &&
+                a.l11MpegNoiseReduction == b.l11MpegNoiseReduction &&
+                a.l11FrameRateConversion == b.l11FrameRateConversion &&
+                a.l11Brightness == b.l11Brightness && a.l11Color == b.l11Color &&
+                std::memcmp(a.l11Raw, b.l11Raw, sizeof(a.l11Raw)) == 0 &&
+                a.reusedPreviousDm == b.reusedPreviousDm &&
+                a.targetDisplayCount == b.targetDisplayCount &&
+                a.hasL9 == b.hasL9 && a.l9SourcePrimaryIndex == b.l9SourcePrimaryIndex &&
+                a.dmHoldPhase == b.dmHoldPhase && a.dmRejectedPictures == b.dmRejectedPictures))
+                return false;
+            for (uint8_t i = 0; i < a.trimCount && i < VpvDolbyVisionMetadata::kMaxTrims; ++i)
+                if (!SameTrim(a.trims[i], b.trims[i]))
+                    return false;
+            for (uint8_t i = 0; i < a.targetDisplayCount && i < VpvDolbyVisionMetadata::kMaxTargetDisplays; ++i)
+                if (!SameTargetDisplay(a.targetDisplays[i], b.targetDisplays[i]))
+                    return false;
+            return true;
         }
     }
 
@@ -1269,7 +1322,18 @@ namespace Tests
             // advance metadata, an alignment change, CRC loss to the loss limit,
             // fresh DM with EOS and the SDR boundary after it.
             SenderPicture high(true), low(false);
-            high.Embed(Packetize(DmBody(3072, false)));
+            auto richDm = DmBody(3072, false);
+            {
+                std::vector<uint8_t> l2;
+                for (const uint16_t value : { uint16_t(2081), uint16_t(2148), uint16_t(1998),
+                    uint16_t(2048), uint16_t(2060), uint16_t(2058), uint16_t(0xFFFF) })
+                    Push16(l2, value);
+                AddExtension(richDm, 2, l2);
+                AppendExtension(richDm, 5, L5Payload(12, 16, 140, 142));
+                AppendExtension(richDm, 6, L6Payload(1000, 50, 950, 400));
+                AppendExtension(richDm, 11, L11Payload(1, 0, true, 0x63, 0x90));
+            }
+            high.Embed(Packetize(richDm));
             Formatter full, analyzed;
             full.OnVideoState(high.state);
             analyzed.OnVideoState(high.state);
@@ -1304,6 +1368,11 @@ namespace Tests
                 return result;
             };
             Assert::IsTrue(step(high) == Formatter::FrameResult::PICTURE);           // lock
+            {
+                const auto& lockedMd = analyzed.GetVpvDolbyVisionMetadata();
+                Assert::AreEqual<uint8_t>(1, lockedMd.trimCount);
+                Assert::IsTrue(lockedMd.hasActiveArea && lockedMd.hasL6 && lockedMd.hasL11);
+            }
             high.Embed(Packetize({}, 3, 3, true));
             Assert::IsTrue(step(high) == Formatter::FrameResult::PICTURE);           // no_md keeps DM
             high.Embed(Packetize(DmBody(2048), 3, 4));
@@ -1435,7 +1504,23 @@ namespace Tests
                 const size_t total = (bytes + page - 1) / page * page;
                 const size_t lastRowPage = (bytes - rowBytes) / page * page;
                 const size_t guardedBytes = lastRowPage - readablePages;
-                BYTE* guarded = static_cast<BYTE*>(VirtualAlloc(nullptr, total, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+                struct ScopedVirtualAlloc
+                {
+                    BYTE* ptr = nullptr;
+                    explicit ScopedVirtualAlloc(BYTE* p) : ptr(p) {}
+                    ~ScopedVirtualAlloc() { Free(); }
+                    void Free()
+                    {
+                        if (ptr)
+                        {
+                            VirtualFree(ptr, 0, MEM_RELEASE);
+                            ptr = nullptr;
+                        }
+                    }
+                    ScopedVirtualAlloc(const ScopedVirtualAlloc&) = delete;
+                    ScopedVirtualAlloc& operator=(const ScopedVirtualAlloc&) = delete;
+                } guardedAlloc(static_cast<BYTE*>(VirtualAlloc(nullptr, total, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)));
+                BYTE* guarded = guardedAlloc.ptr;
                 Assert::IsNotNull(guarded);
                 std::memcpy(guarded, picture.input.data(), bytes);
                 DWORD old = 0;
@@ -1464,7 +1549,7 @@ namespace Tests
                 const VideoFrame damaged(guarded, 9, 0, nullptr);
                 const bool okDamaged = AnalyzeWithinReadableBytes(formatter, damaged, result);
                 const bool damagedBlack = okDamaged && formatter.GetVpvDolbyVisionMetadata().requiresBlackFrame;
-                VirtualFree(guarded, 0, MEM_RELEASE);
+                guardedAlloc.Free();
                 Assert::IsTrue(ok, L"AnalyzeFrame read beyond the DM packet pixels, or did not lock");
                 Assert::IsTrue(okDamaged, L"AnalyzeFrame failed on CRC loss");
                 Assert::IsTrue(damagedBlack, L"a picture without a CRC-valid header must be black");

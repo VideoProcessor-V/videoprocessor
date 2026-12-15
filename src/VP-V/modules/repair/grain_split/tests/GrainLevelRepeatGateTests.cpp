@@ -137,5 +137,128 @@ namespace GrainLevelRepeatGateNs
 			const GrainLevel::NeighbourResult q = Run(s, 2.0, 80, { 81, 80, 82 }, off);
 			Require(q.offered == 3 && q.repeatJudged == 0 && q.droppedRepeat == 0, "gate off: nothing judged");
 		}
+
+		TEST_METHOD(RepeatGatePreventsPulldownDuplicateGrainFromLeakingIntoCleanDetail)
+		{
+			constexpr double kSigma = 3.0;
+			constexpr uint32_t kCurSeed = 50u;
+			// Top half flat midtone (400.0) for direct residual grain variance measurement; bottom half attenuated Tex(x, y) structure.
+			auto makeMixedScene = [](double sigma, uint32_t seed) -> Plane {
+				Plane p(kW, kH);
+				std::mt19937 rng(seed);
+				std::normal_distribution<double> nd(0.0, 1.0);
+				for (int y = 0; y < kH; ++y)
+					for (int x = 0; x < kW; ++x)
+					{
+						const double baseStruct = (y < kH / 2)
+							? 400.0
+							: (400.0 + 0.25 * (Tex(static_cast<double>(x), static_cast<double>(y)) - 400.0));
+						p.at(x, y) = baseStruct + (sigma > 0.0 ? sigma * nd(rng) : 0.0);
+					}
+				return p;
+			};
+
+			const Plane dTruth = GrainLevel::BandD(Split(makeMixedScene(0.0, 0u)));
+			const GrainSplit::Split cur = Split(makeMixedScene(kSigma, kCurSeed));
+			const Plane dCur = GrainLevel::BandD(cur);
+			GrainLevel::BlockField field;
+			field.Init(kW, kH, kB, 0.0, 0.0);
+			GrainLevel::Estimator est;
+			GrainLevel::Context ctx;
+			ctx.sourceHz = 24.0;
+			ctx.field = &field;
+			for (uint32_t warm = 1u; warm <= 4u; ++warm)
+				est.Step(Split(makeMixedScene(kSigma, warm)), ctx);
+			const GrainLevel::Result t1 = est.Step(cur, ctx);
+			GrainLevel::Window win;
+			win.back = 8;
+			win.ahead = 4;
+
+			auto evalWindow = [&](const std::vector<uint32_t>& seeds, int expectDropped, int expectUsed, double mseRatioMax, bool checkMseReduction = true) {
+				std::vector<Plane> bands;
+				bands.reserve(seeds.size());
+				for (uint32_t sd : seeds)
+					bands.push_back(GrainLevel::BandD(Split(makeMixedScene(kSigma, sd))));
+				std::vector<GrainLevel::Neighbour> nb(seeds.size());
+				for (size_t k = 0; k < seeds.size(); ++k)
+				{
+					nb[k].d = &bands[k];
+					nb[k].field = field;
+					nb[k].epoch = 0;
+					nb[k].offset = -static_cast<int>(k + 1);
+				}
+				GrainLevel::Params pOn;
+				pOn.repeatGate = true;
+				GrainLevel::Params pOff;
+				pOff.repeatGate = false;
+				// Identical (cur, t1, nb) inputs into repeatGate=true vs repeatGate=false.
+				const GrainLevel::NeighbourResult on = GrainLevel::NeighbourWiener(cur, t1, nb, 0, win, pOn);
+				const GrainLevel::NeighbourResult off = GrainLevel::NeighbourWiener(cur, t1, nb, 0, win, pOff);
+				Require(on.droppedRepeat == expectDropped && on.usedNeighbours == expectUsed,
+					"repeatGate=true drops exact duplicate neighbours");
+				Require(off.droppedRepeat == 0 && off.usedNeighbours == static_cast<int>(seeds.size()),
+					"repeatGate=false retains all duplicate neighbours");
+
+				double mseOn = 0.0, mseOff = 0.0, flatVarOn = 0.0, flatVarOff = 0.0;
+				double leakDotOn = 0.0, leakDotOff = 0.0, grainKeepOn = 0.0, grainKeepOff = 0.0, grainVar = 0.0;
+				int countAll = 0, countFlat = 0;
+				for (int y = kB; y < kH - kB; ++y)
+					for (int x = kB; x < kW - kB; ++x)
+					{
+						const double errOn = on.cleanD.at(x, y) - dTruth.at(x, y);
+						const double errOff = off.cleanD.at(x, y) - dTruth.at(x, y);
+						mseOn += errOn * errOn;
+						mseOff += errOff * errOff;
+						++countAll;
+						if (y < kH / 2 - kB)
+						{
+							const double gCur = dCur.at(x, y) - dTruth.at(x, y);
+							const double keepOn = dCur.at(x, y) - on.cleanD.at(x, y);
+							const double keepOff = dCur.at(x, y) - off.cleanD.at(x, y);
+							flatVarOn += errOn * errOn;
+							flatVarOff += errOff * errOff;
+							leakDotOn += errOn * gCur;
+							leakDotOff += errOff * gCur;
+							grainKeepOn += keepOn * gCur;
+							grainKeepOff += keepOff * gCur;
+							grainVar += gCur * gCur;
+							++countFlat;
+						}
+					}
+				mseOn /= static_cast<double>(countAll);
+				mseOff /= static_cast<double>(countAll);
+				flatVarOn /= static_cast<double>(countFlat);
+				flatVarOff /= static_cast<double>(countFlat);
+				leakDotOn /= static_cast<double>(countFlat);
+				leakDotOff /= static_cast<double>(countFlat);
+				const double keepRatioOn = grainKeepOn / (std::max)(grainVar, 1e-12);
+				const double keepRatioOff = grainKeepOff / (std::max)(grainVar, 1e-12);
+				Log("pulldown K=" + std::to_string(seeds.size()) + " d=" + std::to_string(expectDropped)
+					+ " mseOn=" + std::to_string(mseOn) + " mseOff=" + std::to_string(mseOff)
+					+ " flatVarOn=" + std::to_string(flatVarOn) + " flatVarOff=" + std::to_string(flatVarOff)
+					+ " leakDotOn=" + std::to_string(leakDotOn) + " leakDotOff=" + std::to_string(leakDotOff)
+					+ " keepOn=" + std::to_string(keepRatioOn) + " keepOff=" + std::to_string(keepRatioOff));
+				if (checkMseReduction)
+				{
+					Require(mseOn < mseRatioMax * mseOff, "repeatGate=true reduces cleanD MSE against ground-truth BandD");
+					Require(flatVarOn < mseRatioMax * flatVarOff, "repeatGate=true lowers flat-zone residual grain variance");
+				}
+				Require(std::fabs(leakDotOn) < 0.10 * (kSigma * kSigma) && leakDotOff > 0.25 * (kSigma * kSigma),
+					"repeatGate=true eliminates current-frame duplicate grain correlation in cleanD");
+				Require(keepRatioOn > 0.85 && keepRatioOff < 0.75,
+					"repeatGate=true preserves current-frame grain in dCur - cleanD while repeatGate=false strips it");
+			};
+
+			// 2:2 pulldown 8-back window (4 dup + 4 distinct): Var(M_off) = 20/64 = 0.3125 > Var(M_on) = 0.2500.
+			evalWindow({ kCurSeed, 51u, kCurSeed, 52u, kCurSeed, 53u, kCurSeed, 54u }, 4, 4, 0.80, true);
+			// Duplicate-dominated 8-back windows where Var(M_off) > Var(M_on) strictly holds:
+			// 6 dup + 2 distinct: Var(M_off) = 38/64 = 0.59375 > Var(M_on) = 0.5000 (ratio 0.842 < 0.95).
+			evalWindow({ kCurSeed, 51u, kCurSeed, kCurSeed, 52u, kCurSeed, kCurSeed, kCurSeed }, 6, 2, 0.95, true);
+			// 5 dup + 3 distinct: Var(M_off) = 28/64 = 0.4375 > Var(M_on) = 0.3333 (ratio 0.762 < 0.95).
+			evalWindow({ kCurSeed, 51u, kCurSeed, 52u, kCurSeed, 53u, kCurSeed, kCurSeed }, 5, 3, 0.95, true);
+			// 4-neighbour window (2 dup + 2 distinct): Var(M_off) = 6/16 = 0.375 < Var(M_on) = 0.500 mathematically,
+			// so assert the true repeat-gate invariants: zero curSeed grain leak into cleanD and full grain-keep of dCur - cleanD.
+			evalWindow({ kCurSeed, 51u, kCurSeed, 52u }, 2, 2, 0.95, false);
+		}
 	};
 }

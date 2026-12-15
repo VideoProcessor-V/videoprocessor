@@ -648,5 +648,113 @@ namespace GrainLevelLawTestsNs
 			Require(crf32Pulse.meanI_NlfOverNunit4 < crf24Pulse.meanI_NlfOverNunit4,
 				"CRF32 shows strictly stronger I-frame NLF_t/N_unit4 under-cap than CRF24");
 		}
+
+		TEST_METHOD(Ar1GrainActivelyEntersTemporalModeAndLowersNAgainstSingleFrameControl)
+		{
+			GrainLevel::BlockField f;
+			f.Init(kW, kH, kB, -1.0, 0.0);
+			GrainLevel::Estimator est;
+			GrainLevel::Context c;
+			c.sourceHz = 24.0;
+			c.field = &f;
+			GrainLevel::Result o0, o6;
+			GrainSplit::Split u0, u6;
+			for (int t = 0; t <= 6; ++t)
+			{
+				Plane y = Frame(1.0 * t, 0.0, 0);
+				std::mt19937 rng(300 + t);
+				std::normal_distribution<double> nd(0.0, 2.0);
+				for (int yy = 0; yy < kH; ++yy)
+				{
+					double prev = 0.0;
+					for (int x = 0; x < kW; ++x)
+					{
+						prev = 0.3 * prev + nd(rng);
+						y.at(x, yy) += prev;
+					}
+				}
+				const GrainSplit::Split u = Split(y);
+				const GrainLevel::Result o = est.Step(u, c);
+				if (t == 0) { u0 = u; o0 = o; }
+				if (t == 6) { u6 = u; o6 = o; }
+			}
+			// Negative control at t = 0: SingleFrame mode (no previous frame), zero blocks lowered, nlfTLowersN == false.
+			bool lowered0 = false;
+			for (size_t i = 0; i < u0.N.size(); ++i)
+				if (o0.Nb[i] < u0.N[i])
+					lowered0 = true;
+			Require(o0.mode == GrainLevel::Mode::SingleFrame && o0.reason == GrainLevel::Reason::NoPrevious,
+				"t=0 control runs SingleFrame (NoPrevious)");
+			Require(!lowered0 && !o0.nlfTLowersN, "t=0 control neither lowers N nor sets nlfTLowersN");
+
+			// Active temporal check at t = 6: Temporal mode, N actively lowered, and nlfTLowersN == true.
+			bool lowered6 = false;
+			for (size_t i = 0; i < u6.N.size(); ++i)
+			{
+				Require(o6.Nb[i] <= u6.N[i] + 1e-12, "AR(1) grain never raises N above unit-4");
+				if (o6.Nb[i] < u6.N[i])
+					lowered6 = true;
+			}
+			Require(o6.mode == GrainLevel::Mode::Temporal && lowered6 && o6.nlfTLowersN,
+				"t=6 actively runs Mode::Temporal, lowers N_b below unit-4 N, and reports nlfTLowersN == true");
+		}
+
+		TEST_METHOD(WarpFromComposedMatchesWarpBicubicOnUniformSubpixelFlowAndRejectsUntrusted)
+		{
+			const Plane ref = Frame(0.0, 0.0, 0);
+			constexpr float kDx = -0.65f;
+			constexpr float kDy = 0.35f;
+
+			GrainLevel::BlockField bf;
+			bf.Init(kW, kH, kB, static_cast<double>(kDx), static_cast<double>(kDy), true);
+			const GrainLevel::Warped wb = GrainLevel::WarpBicubic(ref, bf, kW, kH);
+
+			VpComposed::Plane ecv;
+			ecv.seq = 1u;
+			ecv.dir = VpComposed::Dir::Back;
+			ecv.k = 1u;
+			ecv.step = VpComposed::kBlockStep;
+			ecv.srcW = kW;
+			ecv.srcH = kH;
+			ecv.w = (kW + ecv.step - 1) / ecv.step;
+			ecv.h = (kH + ecv.step - 1) / ecv.step;
+			const size_t cells = static_cast<size_t>(ecv.w) * static_cast<size_t>(ecv.h);
+			ecv.dx.assign(cells, kDx);
+			ecv.dy.assign(cells, kDy);
+			ecv.trust.assign(cells, 1.0f);
+			ecv.unc.assign(cells, 0.0f);
+
+			const GrainLevel::Warped wc = GrainLevel::WarpFromComposed(ref, ecv, kW, kH);
+			Require(wc.valid == wb.valid, "WarpFromComposed valid footprint matches WarpBicubic");
+			double maxDiff = 0.0;
+			int validPixels = 0;
+			for (int y = 0; y < kH; ++y)
+				for (int x = 0; x < kW; ++x)
+				{
+					const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(kW) + static_cast<size_t>(x);
+					if (wc.valid[idx])
+					{
+						++validPixels;
+						maxDiff = (std::max)(maxDiff, std::fabs(wc.v.at(x, y) - wb.v.at(x, y)));
+					}
+				}
+			Require(validPixels > (kW - 8) * (kH - 8), "interior pixels are valid");
+			Require(maxDiff <= 1e-6, "WarpFromComposed matches WarpBicubic within 1e-6 on uniform subpixel flow");
+			Require(wc.valid[0] == 0, "border pixel with out-of-footprint bicubic landing is marked invalid");
+
+			// Negative control 1: trust = 0.0f rejects every pixel (valid == 0).
+			VpComposed::Plane untrusted = ecv;
+			untrusted.trust.assign(cells, 0.0f);
+			const GrainLevel::Warped wUntrusted = GrainLevel::WarpFromComposed(ref, untrusted, kW, kH);
+			for (uint8_t v : wUntrusted.valid)
+				Require(v == 0, "zero-trust ECV plane marks every warped pixel invalid");
+
+			// Negative control 2: out-of-bounds displacement marks every pixel invalid (valid == 0).
+			VpComposed::Plane oob = ecv;
+			oob.dx.assign(cells, static_cast<float>(kW + 32));
+			const GrainLevel::Warped wOob = GrainLevel::WarpFromComposed(ref, oob, kW, kH);
+			for (uint8_t v : wOob.valid)
+				Require(v == 0, "out-of-bounds ECV displacement marks every warped pixel invalid");
+		}
 	};
 }

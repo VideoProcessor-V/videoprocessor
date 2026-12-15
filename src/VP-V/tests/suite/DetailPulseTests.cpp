@@ -251,6 +251,66 @@ namespace DetailPulseTestsNs
 		return true;
 	}
 
+	struct ScopedTex
+	{
+		pl_gpu gpu = nullptr;
+		pl_tex tex = nullptr;
+		ScopedTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+		~ScopedTex() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+		ScopedTex(const ScopedTex&) = delete;
+		ScopedTex& operator=(const ScopedTex&) = delete;
+	};
+	struct ScopedTexVec
+	{
+		pl_gpu gpu = nullptr;
+		std::vector<pl_tex> texs;
+		explicit ScopedTexVec(pl_gpu g) : gpu(g) {}
+		~ScopedTexVec()
+		{
+			if (gpu)
+				for (pl_tex& t : texs)
+					if (t) pl_tex_destroy(gpu, &t);
+		}
+		ScopedTexVec(const ScopedTexVec&) = delete;
+		ScopedTexVec& operator=(const ScopedTexVec&) = delete;
+	};
+	struct ScopedPulse
+	{
+		pl_gpu gpu = nullptr;
+		DetailPulse::Module module;
+		explicit ScopedPulse(pl_gpu g) : gpu(g) {}
+		~ScopedPulse() { if (gpu) module.Release(gpu); }
+		ScopedPulse(const ScopedPulse&) = delete;
+		ScopedPulse& operator=(const ScopedPulse&) = delete;
+	};
+	struct ScopedDebander
+	{
+		pl_gpu gpu = nullptr;
+		VpDebander::Module debander;
+		explicit ScopedDebander(pl_gpu g) : gpu(g) {}
+		~ScopedDebander() { if (gpu) debander.Release(gpu); }
+		ScopedDebander(const ScopedDebander&) = delete;
+		ScopedDebander& operator=(const ScopedDebander&) = delete;
+	};
+	struct ScopedPassTimers
+	{
+		pl_gpu gpu = nullptr;
+		explicit ScopedPassTimers(pl_gpu g) : gpu(g) { if (gpu) DetailPulse::SetPassTimers(gpu, true); }
+		~ScopedPassTimers() { if (gpu) DetailPulse::SetPassTimers(gpu, false); }
+		ScopedPassTimers(const ScopedPassTimers&) = delete;
+		ScopedPassTimers& operator=(const ScopedPassTimers&) = delete;
+	};
+	struct ScopedCutFadeReset
+	{
+		~ScopedCutFadeReset() { g_cutAt = 0; g_fadeAt = 0; }
+	};
+	struct ScopedAssumedRateReset
+	{
+		const char* site = nullptr;
+		explicit ScopedAssumedRateReset(const char* s) : site(s) {}
+		~ScopedAssumedRateReset() { if (site) GeneralRate::MarkMeasured(site); }
+	};
+
 	// The GPU tests' device (WARP unless VP_TEST_GPU=hardware) and r16 luma helpers.
 	struct PulseGpu
 	{
@@ -261,7 +321,10 @@ namespace DetailPulseTestsNs
 		std::string device;
 		VpDetailRestore::SceneReaderFn prevSceneReader = nullptr;
 		bool savedSceneReader = false;
-		PulseGpu()
+		PulseGpu() = default;
+		PulseGpu(const PulseGpu&) = delete;
+		PulseGpu& operator=(const PulseGpu&) = delete;
+		bool Init(const char* testName)
 		{
 			pl_log_params logParams{};
 			logParams.log_level = PL_LOG_NONE;
@@ -276,12 +339,19 @@ namespace DetailPulseTestsNs
 			const pl_d3d11_params deviceParams = ExtendedRangeGpuProbe::TestDeviceParams(&device);
 			Logger::WriteMessage(("GPU tests on: " + device + "\n").c_str());
 			d3d = pl_d3d11_create(log, &deviceParams);
-			Assert::IsNotNull(d3d, L"Could not create the libplacebo test device");
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Gpu,
+				testName,
+				d3d != nullptr,
+				"Could not create the libplacebo test device"))
+				return false;
 			gpu = d3d->gpu;
 			dispatch = pl_dispatch_create(log, gpu);
+			Assert::IsNotNull(dispatch, L"Could not create the libplacebo dispatch");
 			prevSceneReader = VpDetailRestore::DefaultSceneReader();
 			savedSceneReader = true;
 			VpDetailRestore::DefaultSceneReader() = &NoCutReader;
+			return true;
 		}
 		~PulseGpu()
 		{
@@ -320,13 +390,14 @@ namespace DetailPulseTestsNs
 			const int w = tex->params.w, h = tex->params.h;
 			pl_tex_params rp{};
 			rp.w = w; rp.h = h; rp.format = tex->params.format; rp.host_readable = true; rp.blit_dst = true;
-			pl_tex readable = pl_tex_create(gpu, &rp);
+			ScopedTex readableGuard(gpu, pl_tex_create(gpu, &rp));
+			pl_tex readable = readableGuard.tex;
+			Assert::IsNotNull(readable);
 			pl_tex_blit_params bp{}; bp.src = tex; bp.dst = readable;
 			pl_tex_blit(gpu, &bp);
 			std::vector<uint16_t> raw(static_cast<size_t>(w) * h);
 			pl_tex_transfer_params d{}; d.tex = readable; d.ptr = raw.data();
 			Assert::IsTrue(pl_tex_download(gpu, &d));
-			pl_tex_destroy(gpu, &readable);
 			Image out(w, h);
 			for (size_t i = 0; i < raw.size(); ++i) out.v[i] = raw[i] / 64.0;
 			return out;
@@ -337,13 +408,14 @@ namespace DetailPulseTestsNs
 			const int w = tex->params.w, h = tex->params.h;
 			pl_tex_params rp{};
 			rp.w = w; rp.h = h; rp.format = pl_find_named_fmt(gpu, "rgba32f"); rp.host_readable = true; rp.blit_dst = true;
-			pl_tex readable = pl_tex_create(gpu, &rp);
+			ScopedTex readableGuard(gpu, pl_tex_create(gpu, &rp));
+			pl_tex readable = readableGuard.tex;
+			Assert::IsNotNull(readable);
 			pl_tex_blit_params bp{}; bp.src = tex; bp.dst = readable;
 			pl_tex_blit(gpu, &bp);
 			std::vector<float> raw(static_cast<size_t>(w) * h * 4);
 			pl_tex_transfer_params d{}; d.tex = readable; d.ptr = raw.data();
 			Assert::IsTrue(pl_tex_download(gpu, &d));
-			pl_tex_destroy(gpu, &readable);
 			std::vector<Image> out(4, Image(w, h));
 			for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i)
 				for (int c = 0; c < 4; ++c) out[c].v[i] = raw[i * 4 + c];
@@ -785,14 +857,18 @@ namespace DetailPulseTestsNs
 			// Registered fix D8 on the GPU: the module restarts (gain 1, output = input) on the reader's cut and on a missing
 			// record, and counts the missing ones; it never judges privately.
 			PulseGpu g;
+			if (!g.Init("DetailPulseGpuSceneVerdictRestartsAndMissingIsCounted")) return;
+			ScopedCutFadeReset cutFadeReset;
 			const int w = 256, h = 192;
 			const Coded c = MakeCoded(w, h, 8, 23.976, 4.0, false, 404u);
-			std::vector<pl_tex> textures;
+			ScopedTexVec texGuard(g.gpu);
+			std::vector<pl_tex>& textures = texGuard.texs;
 			for (const Image& f : c.frames) textures.push_back(g.Upload(f));
 			const int cutIndex = 5;
 			g_cutAt = static_cast<uint64_t>(cutIndex) + 1; g_fadeAt = 0;
 			{
-				DetailPulse::Module module;
+				ScopedPulse modGuard(g.gpu);
+				DetailPulse::Module& module = modGuard.module;
 				bool liftedBefore = false;
 				for (int k = 0; k < static_cast<int>(c.frames.size()); ++k)
 				{
@@ -810,10 +886,10 @@ namespace DetailPulseTestsNs
 				}
 				Assert::AreEqual(0ull, module.SceneMissing(), L"every record was readable");
 				Assert::IsTrue(liftedBefore, L"before the cut the stabiliser still acts");
-				module.Release(g.gpu);
 			}
 			{
-				DetailPulse::Module module;
+				ScopedPulse modGuard(g.gpu);
+				DetailPulse::Module& module = modGuard.module;
 				const int frames = static_cast<int>(c.frames.size());
 				for (int k = 0; k < frames; ++k)
 				{
@@ -825,9 +901,7 @@ namespace DetailPulseTestsNs
 					Assert::IsTrue(MaxAbsDiff(g.Readback(out.planes[0].texture), c.frames[k]) < 0.01, L"no record: restart, output is the input");
 				}
 				Assert::AreEqual(static_cast<unsigned long long>(frames - 1), module.SceneMissing(), L"each consecutive frame without a record is counted");
-				module.Release(g.gpu);
 			}
-			for (pl_tex& t : textures) pl_tex_destroy(g.gpu, &t);
 		}
 
 		// GF-P5 S5: a stage that starts over (Forget) has no scene verdict yet: the "no scene record" state of the last frame and
@@ -838,12 +912,15 @@ namespace DetailPulseTestsNs
 		TEST_METHOD(DetailPulseGpuForgetClearsTheSceneJudgeState)
 		{
 			PulseGpu g;
+			if (!g.Init("DetailPulseGpuForgetClearsTheSceneJudgeState")) return;
 			const int w = 256, h = 192;
 			const Coded c = MakeCoded(w, h, 4, 23.976, 4.0, false, 404u);
-			std::vector<pl_tex> textures;
+			ScopedTexVec texGuard(g.gpu);
+			std::vector<pl_tex>& textures = texGuard.texs;
 			for (const Image& f : c.frames) textures.push_back(g.Upload(f));
 			{
-				DetailPulse::Module module;
+				ScopedPulse modGuard(g.gpu);
+				DetailPulse::Module& module = modGuard.module;
 				for (int k = 0; k < 3; ++k)
 				{
 					DetailPulse::Params p;
@@ -856,9 +933,7 @@ namespace DetailPulseTestsNs
 				module.Forget();
 				Assert::IsFalse(module.SceneJudgeUnavailable(), L"Forget clears the scene-judge fallback");
 				Assert::AreEqual(1.0f, module.LastHistoryKeep(), 1e-6f, L"and the history keep");
-				module.Release(g.gpu);
 			}
-			for (pl_tex& t : textures) pl_tex_destroy(g.gpu, &t);
 		}
 
 		// GF-P5 S5: a self-restart frame (no valid history: a sequence gap) asks no scene verdict, so the previous frame's "no scene
@@ -869,12 +944,15 @@ namespace DetailPulseTestsNs
 		TEST_METHOD(DetailPulseGpuSelfRestartFrameClearsTheSceneJudgeState)
 		{
 			PulseGpu g;
+			if (!g.Init("DetailPulseGpuSelfRestartFrameClearsTheSceneJudgeState")) return;
 			const int w = 256, h = 192;
 			const Coded c = MakeCoded(w, h, 4, 23.976, 4.0, false, 404u);
-			std::vector<pl_tex> textures;
+			ScopedTexVec texGuard(g.gpu);
+			std::vector<pl_tex>& textures = texGuard.texs;
 			for (const Image& f : c.frames) textures.push_back(g.Upload(f));
 			{
-				DetailPulse::Module module;
+				ScopedPulse modGuard(g.gpu);
+				DetailPulse::Module& module = modGuard.module;
 				const uint64_t sequences[4] = { 1, 2, 3, 10 };   // the last one is not the next frame: it restarts on its own
 				for (int k = 0; k < 4; ++k)
 				{
@@ -888,9 +966,7 @@ namespace DetailPulseTestsNs
 				}
 				Assert::IsFalse(module.SceneJudgeUnavailable(), L"the self-restart frame is not unavailable");
 				Assert::AreEqual(0.0f, module.LastHistoryKeep(), 1e-6f, L"its history keep is 0");
-				module.Release(g.gpu);
 			}
-			for (pl_tex& t : textures) pl_tex_destroy(g.gpu, &t);
 		}
 
 		// SW-REPAIR TR-12 (lows-repair-colour-plan.md s4; P6-RATE contract in RateAssumedTests.cpp): an unknown content rate
@@ -908,11 +984,14 @@ namespace DetailPulseTestsNs
 		TEST_METHOD(DetailPulseGpuUnknownSourceRateIsListedAsAssumedRate)
 		{
 			PulseGpu g;
+			if (!g.Init("DetailPulseGpuUnknownSourceRateIsListedAsAssumedRate")) return;
 			const int w = 256, h = 192;
 			const char* const site = "detail_pulse";
+			ScopedAssumedRateReset rateReset(site);
 			constexpr int kPhase = 4, kFrames = 3 * kPhase;   // measured, unknown, measured again
 			const Coded c = MakeCoded(w, h, kFrames, 23.976, 4.0, false, 1212u);
-			std::vector<pl_tex> textures;
+			ScopedTexVec texGuard(g.gpu);
+			std::vector<pl_tex>& textures = texGuard.texs;
 			for (const Image& f : c.frames)
 				textures.push_back(g.Upload(f));
 			auto listedHz = [&](double& hz) {
@@ -926,7 +1005,8 @@ namespace DetailPulseTestsNs
 			};
 			// One run over the frames; `unknownHz` is the sourceHz of the middle phase. Checks the listing after every frame.
 			auto run = [&](double unknownHz, bool expectListed, std::vector<Image>& outputs) {
-				DetailPulse::Module module;
+				ScopedPulse modGuard(g.gpu);
+				DetailPulse::Module& module = modGuard.module;
 				for (int k = 0; k < kFrames; ++k)
 				{
 					const bool middle = k >= kPhase && k < 2 * kPhase;
@@ -951,7 +1031,6 @@ namespace DetailPulseTestsNs
 					else
 						Assert::IsFalse(listed, (L"a measured rate is never listed (and measuring again removes it); " + W(text)).c_str());
 				}
-				module.Release(g.gpu);
 			};
 			GeneralRate::MarkMeasured(site);
 			std::vector<Image> unknown, measured;
@@ -959,8 +1038,6 @@ namespace DetailPulseTestsNs
 			run(DetailPulse::kReferenceHz, false, measured);   // negative control: measured only, the same value
 			for (size_t k = 0; k < unknown.size(); ++k)
 				Assert::AreEqual(0.0, MaxAbsDiff(unknown[k], measured[k]), 0.0, L"the fallback value is unchanged: sourceHz 0 == kReferenceHz");
-			for (pl_tex& t : textures)
-				pl_tex_destroy(g.gpu, &t);
 		}
 
 		TEST_METHOD(DetailPulseGpuLetterboxMatchesModel)
@@ -969,6 +1046,7 @@ namespace DetailPulseTestsNs
 			// pillarbox edges inside tiles, the fast and the original passes, a look-ahead: within
 			// 0.05 codes of the model, the bars bit for bit the source.
 			PulseGpu g;
+			if (!g.Init("DetailPulseGpuLetterboxMatchesModel")) return;
 			const int w = 200, h = 136;
 			const Coded c = MakeCoded(w, h, 8, 23.976, 4.0, false, 3302u);
 			const int boxes[2][4] = { { 0, 17, w - 1, 118 }, { 21, 0, 180, h - 1 } };
@@ -976,13 +1054,15 @@ namespace DetailPulseTestsNs
 				for (bool fast : { true, false })
 				{
 					std::vector<Image> frames;
-					std::vector<pl_tex> textures;
+					ScopedTexVec texGuard(g.gpu);
+					std::vector<pl_tex>& textures = texGuard.texs;
 					for (const Image& f : c.frames)
 					{
 						frames.push_back(Barred(f, b));
 						textures.push_back(g.Upload(frames.back()));
 					}
-					DetailPulse::Module module;
+					ScopedPulse modGuard(g.gpu);
+					DetailPulse::Module& module = modGuard.module;
 					Model model;
 					Settings s;
 					s.sceneReader = &NoCutReader;   // D8: the model follows the same shared verdict as the module (SHOULD 5)
@@ -1016,8 +1096,6 @@ namespace DetailPulseTestsNs
 					Logger::WriteMessage(text);
 					Assert::IsTrue(worst < 0.05, W(text).c_str());
 					Assert::AreEqual(0.0, barWorst, W(text).c_str());
-					module.Release(g.gpu);
-					for (pl_tex& t : textures) pl_tex_destroy(g.gpu, &t);
 				}
 		}
 
@@ -1027,6 +1105,7 @@ namespace DetailPulseTestsNs
 			// and with a field (and a look-ahead / a repeat), within a small tolerance in 10-bit codes.
 			// RP-20: use RAII PulseGpu + texture/module guards so early assertion failures never leak libplacebo handles.
 			PulseGpu g;
+			if (!g.Init("DetailPulseGpuMatchesModel")) return;
 			pl_gpu gpu = g.gpu;
 			pl_dispatch dispatch = g.dispatch;
 			const int w = 200, h = 136;
@@ -1154,14 +1233,17 @@ namespace DetailPulseTestsNs
 			// Hunt 3 F6 (GPU vs model): frame 5 repeated with the picture moved (4, 2) px, then
 			// the sequence goes on: the repeat and every later frame within 0.05 codes of the model.
 			PulseGpu g;
+			if (!g.Init("DetailPulseGpuRepeatOfAShiftedPictureMatchesModel")) return;
 			const int w = 200, h = 136;
 			const Coded c = MakeCoded(w, h, 9, 23.976, 4.0, false, 1301u);
-			DetailPulse::Module module;
+			ScopedTexVec texGuard(g.gpu);
+			std::vector<pl_tex>& textures = texGuard.texs;
+			ScopedPulse modGuard(g.gpu);
+			DetailPulse::Module& module = modGuard.module;
 			Model model;
 			Settings s;
 			s.sceneReader = &NoCutReader;   // D8: the model follows the same shared verdict as the module (SHOULD 5)
 			double worstRepeat = 0.0, worst = 0.0;
-			std::vector<pl_tex> textures;
 			for (int k = 0; k < static_cast<int>(c.frames.size()); ++k)
 			{
 				const uint64_t seq = static_cast<uint64_t>(k) + 1;
@@ -1183,8 +1265,6 @@ namespace DetailPulseTestsNs
 			snprintf(text, sizeof(text), "repeat of a moved picture: worst GPU vs model %.4f codes (repeat), %.4f (frames)", worstRepeat, worst);
 			Logger::WriteMessage(text);
 			Assert::IsTrue(worstRepeat < 0.05 && worst < 0.05, W(text).c_str());
-			module.Release(g.gpu);
-			for (pl_tex& t : textures) pl_tex_destroy(g.gpu, &t);
 		}
 
 		TEST_METHOD(DetailPulseGpuForeignGeometryKeepsTheHistory)
@@ -1193,16 +1273,19 @@ namespace DetailPulseTestsNs
 			// the frame's decision with its own bands; the main path's output and history are
 			// untouched (the frame Apply returned stays valid; the next frames are as without it).
 			PulseGpu g;
+			if (!g.Init("DetailPulseGpuForeignGeometryKeepsTheHistory")) return;
 			const int w = 200, h = 136;
 			const Coded c = MakeCoded(w, h, 8, 23.976, 4.0, false, 1401u);
-			DetailPulse::Module module;
+			ScopedTexVec texGuard(g.gpu);
+			std::vector<pl_tex>& textures = texGuard.texs;
+			ScopedPulse modGuard(g.gpu);
+			DetailPulse::Module& module = modGuard.module;
 			Model model;
 			Settings s, half;
 			s.sceneReader = &NoCutReader;   // D8: the model follows the same shared verdict as the module (SHOULD 5)
 			half.sceneReader = &NoCutReader;
 			half.planeLines = (h + 1) / 2;
 			double worstMain = 0.0, worstForeign = 0.0;
-			std::vector<pl_tex> textures;
 			for (int k = 0; k < static_cast<int>(c.frames.size()); ++k)
 			{
 				const uint64_t seq = static_cast<uint64_t>(k) + 1;
@@ -1227,8 +1310,6 @@ namespace DetailPulseTestsNs
 			snprintf(text, sizeof(text), "foreign geometry: worst GPU vs model %.4f codes (foreign), %.4f (main)", worstForeign, worstMain);
 			Logger::WriteMessage(text);
 			Assert::IsTrue(worstForeign < 0.05 && worstMain < 0.05, W(text).c_str());
-			module.Release(g.gpu);
-			for (pl_tex& t : textures) pl_tex_destroy(g.gpu, &t);
 		}
 
 		TEST_METHOD(DetailPulseGpuRgbPictureMatchesLumaAndKeepsHistory)
@@ -1238,18 +1319,21 @@ namespace DetailPulseTestsNs
 			// (= the luma model's delta / 876), and the history runs on through the cue (frames 3-5
 			// RGB, the rest planes) without a restart.
 			PulseGpu g;
+			if (!g.Init("DetailPulseGpuRgbPictureMatchesLumaAndKeepsHistory")) return;
 			const int w = 200, h = 136;
 			const Coded c = MakeCoded(w, h, 9, 23.976, 4.0, false, 1501u);
 			double k[3];
 			DetailPulse::LumaWeights(PL_COLOR_SYSTEM_BT_709, PL_COLOR_PRIM_BT_709, k);
 			// Chroma offsets with Kr a + Kg b + Kb c = 0 (Y recovered exactly).
 			const double offset[3] = { 0.03, -(k[0] * 0.03 + k[2] * -0.05) / k[1], -0.05 };
-			DetailPulse::Module module;
+			ScopedTexVec texGuard(g.gpu);
+			std::vector<pl_tex>& textures = texGuard.texs;
+			ScopedPulse modGuard(g.gpu);
+			DetailPulse::Module& module = modGuard.module;
 			Model model;
 			Settings s;
 			s.sceneReader = &NoCutReader;   // D8: the model follows the same shared verdict as the module (SHOULD 5)
 			double worst = 0.0, worstSpread = 0.0;
-			std::vector<pl_tex> textures;
 			for (int f = 0; f < static_cast<int>(c.frames.size()); ++f)
 			{
 				const uint64_t seq = static_cast<uint64_t>(f) + 1;
@@ -1291,8 +1375,6 @@ namespace DetailPulseTestsNs
 			Logger::WriteMessage(text);
 			Assert::IsTrue(worst < 0.05 && worstSpread < 0.01, W(text).c_str());
 			Assert::AreEqual(8, module.HistoryFrames(), L"no restart at the cue's start or end");
-			module.Release(g.gpu);
-			for (pl_tex& t : textures) pl_tex_destroy(g.gpu, &t);
 		}
 
 		TEST_METHOD(DetailPulseGpuNonLumaPlaneIsCountedAsInactive)
@@ -1300,19 +1382,19 @@ namespace DetailPulseTestsNs
 			// Hunt 3 F8: a picture the pulse cannot read (plane 0 neither luma nor RGB) is a counted
 			// failure with its reason (the renderer reports "inactive"), never a silent no-op.
 			PulseGpu g;
+			if (!g.Init("DetailPulseGpuNonLumaPlaneIsCountedAsInactive")) return;
 			const Image img = PictureImage(64, 32);
-			pl_tex t = g.Upload(img);
-			pl_frame f = PulseGpu::LumaFrame(t);
+			ScopedTex tGuard(g.gpu, g.Upload(img));
+			pl_frame f = PulseGpu::LumaFrame(tGuard.tex);
 			f.planes[0].component_mapping[0] = PL_CHANNEL_CB;
-			DetailPulse::Module module;
+			ScopedPulse modGuard(g.gpu);
+			DetailPulse::Module& module = modGuard.module;
 			DetailPulse::Params p;
 			p.sequence = 1;
 			pl_frame out{};
 			Assert::IsFalse(module.Apply(g.gpu, g.dispatch, f, p, out));
 			Assert::AreEqual(1ull, module.Failures(), L"counted");
 			Assert::IsFalse(module.LastError().empty());
-			module.Release(g.gpu);
-			pl_tex_destroy(g.gpu, &t);
 		}
 
 		TEST_METHOD(DetailPulseGpuLookAheadInTheDebandedDomain)
@@ -1322,6 +1404,7 @@ namespace DetailPulseTestsNs
 			// with the look-ahead debanded the gain is exactly 1 (the output is the debanded input
 			// bit for bit); measured raw it carries the band energy the debander removed (gain > 1).
 			PulseGpu g;
+			if (!g.Init("DetailPulseGpuLookAheadInTheDebandedDomain")) return;
 			const int w = 192, h = 128;
 			Image banded(w, h);
 			for (int y = 0; y < h; ++y)
@@ -1330,8 +1413,11 @@ namespace DetailPulseTestsNs
 					const double ramp = 300.0 + 120.0 * x / w + 40.0 * y / h;
 					banded.at(x, y) = 4.0 * std::floor(ramp / 4.0) + std::round(2.5 * std::sin(6.283185307 * (x + 2 * y) / 9.0));
 				}
-			pl_tex tex = g.Upload(banded);
-			VpDebander::Module debander;
+			ScopedTex texGuard(g.gpu, g.Upload(banded));
+			pl_tex tex = texGuard.tex;
+			Assert::IsNotNull(tex);
+			ScopedDebander debGuard(g.gpu);
+			VpDebander::Module& debander = debGuard.debander;
 			VpDebander::Params dp;
 			dp.thresholdCodes = 6.0;
 			dp.colorDepth = 10;
@@ -1347,7 +1433,8 @@ namespace DetailPulseTestsNs
 			for (int mode = 0; mode < 2; ++mode)
 			{
 				const bool debandAhead = mode == 1;
-				DetailPulse::Module module;
+				ScopedPulse modGuard(g.gpu);
+				DetailPulse::Module& module = modGuard.module;
 				double moved = 0.0;
 				for (int k = 0; k < 10; ++k)
 				{
@@ -1403,10 +1490,7 @@ namespace DetailPulseTestsNs
 					Assert::IsTrue(moved == 0.0, W(text).c_str());
 				else
 					Assert::IsTrue(moved > 0.0, W(text).c_str());
-				module.Release(g.gpu);
 			}
-			debander.Release(g.gpu);
-			pl_tex_destroy(g.gpu, &tex);
 		}
 
 		TEST_METHOD(DetailPulseGpuFastMatchesOriginal)
@@ -1420,6 +1504,7 @@ namespace DetailPulseTestsNs
 			// reported. The fast path is also checked against the model (0.05 codes, as
 			// DetailPulseGpuMatchesModel).
 			PulseGpu g;
+			if (!g.Init("DetailPulseGpuFastMatchesOriginal")) return;
 			double worstLuma = 0.0, worstRgb = 0.0, worstModel = 0.0;
 			int changedPixels = 0;
 			long long compared = 0, differing = 0;
@@ -1443,14 +1528,19 @@ namespace DetailPulseTestsNs
 				for (double t : marked.trust) { fieldData.push_back(0.0f); fieldData.push_back(0.0f); fieldData.push_back(static_cast<float>(t)); fieldData.push_back(0.0f); }
 				pl_tex_params fp{};
 				fp.w = marked.w; fp.h = marked.h; fp.format = pl_find_named_fmt(g.gpu, "rgba32f"); fp.sampleable = true; fp.initial_data = fieldData.data();
-				pl_tex fieldTex = pl_tex_create(g.gpu, &fp);
+				ScopedTex fieldGuard(g.gpu, pl_tex_create(g.gpu, &fp));
+				pl_tex fieldTex = fieldGuard.tex;
+				Assert::IsNotNull(fieldTex);
 				double k3[3];
 				DetailPulse::LumaWeights(PL_COLOR_SYSTEM_BT_709, PL_COLOR_PRIM_BT_709, k3);
 				const double offset[3] = { 0.03, -(k3[0] * 0.03 + k3[2] * -0.05) / k3[1], -0.05 };
-				std::vector<pl_tex> textures;
+				ScopedTexVec texGuard(g.gpu);
+				std::vector<pl_tex>& textures = texGuard.texs;
 				for (int useField = 0; useField < 2; ++useField)
 				{
-					DetailPulse::Module fast, orig;
+					ScopedPulse fastGuard(g.gpu), origGuard(g.gpu);
+					DetailPulse::Module& fast = fastGuard.module;
+					DetailPulse::Module& orig = origGuard.module;
 					Model model;
 					Settings s;
 					s.sceneReader = &NoCutReader;   // D8: the model follows the same shared verdict as the module (SHOULD 5)
@@ -1510,11 +1600,7 @@ namespace DetailPulseTestsNs
 						}
 						Assert::AreEqual(orig.HistoryFrames(), fast.HistoryFrames());
 					}
-					fast.Release(g.gpu);
-					orig.Release(g.gpu);
 				}
-				for (pl_tex& t : textures) pl_tex_destroy(g.gpu, &t);
-				pl_tex_destroy(g.gpu, &fieldTex);
 			}
 			char text[256];
 			snprintf(text, sizeof(text), "fast vs original: worst %.6f codes (luma; %lld of %lld pixels differ, %.4f %%), %.6f codes (RGB); fast vs model %.4f codes; %d pixels changed by the pulse",
@@ -1543,6 +1629,7 @@ namespace DetailPulseTestsNs
 				"DetailPulseGpuTiming", ExtendedRangeGpuProbe::OnHardwareGpu(), "needs VP_TEST_GPU=hardware"))
 				return;
 			PulseGpu g;
+			if (!g.Init("DetailPulseGpuTiming")) return;
 			LARGE_INTEGER freq;
 			QueryPerformanceFrequency(&freq);
 			const int sizes[3][2] = { { 3840, 2160 }, { 2560, 1600 }, { 1920, 1080 } };
@@ -1566,8 +1653,9 @@ namespace DetailPulseTestsNs
 					return t;
 				};
 				std::vector<uint16_t> chroma(static_cast<size_t>(w / 2) * (h / 2), static_cast<uint16_t>(512 << 6));
-				pl_tex lumaA = plane(w, h, da.data()), lumaB = plane(w, h, db.data());
-				pl_tex cb = plane(w / 2, h / 2, chroma.data()), cr = plane(w / 2, h / 2, chroma.data());
+				ScopedTex lumaAGuard(g.gpu, plane(w, h, da.data())), lumaBGuard(g.gpu, plane(w, h, db.data()));
+				ScopedTex cbGuard(g.gpu, plane(w / 2, h / 2, chroma.data())), crGuard(g.gpu, plane(w / 2, h / 2, chroma.data()));
+				pl_tex lumaA = lumaAGuard.tex, lumaB = lumaBGuard.tex, cb = cbGuard.tex, cr = crGuard.tex;
 				auto frameOf = [&](pl_tex luma) {
 					pl_frame frame{};
 					frame.num_planes = 3;
@@ -1583,14 +1671,15 @@ namespace DetailPulseTestsNs
 				};
 				const pl_frame fa = frameOf(lumaA), fb = frameOf(lumaB);
 				std::string gpuLines;
-				DetailPulse::SetPassTimers(g.gpu, true);
+				ScopedPassTimers passTimers(g.gpu);
 				std::string line = "DetailPulseGpuTiming on " + g.device + ": " + std::to_string(w) + "x" + std::to_string(h);
 				for (int fast = 0; fast < 2; ++fast)
 				{
 					double median[3] = {}, batched[3] = {};
 					for (int mode = 0; mode < 3; ++mode)
 					{
-						DetailPulse::Module module;
+						ScopedPulse modGuard(g.gpu);
+						DetailPulse::Module& module = modGuard.module;
 						std::vector<double> ms, cpuMs;
 						uint64_t seq = 0;
 						for (int k = 0; k < 48; ++k)
@@ -1674,9 +1763,7 @@ namespace DetailPulseTestsNs
 						median[0], median[1], median[2], batched[0], batched[1], batched[2]);
 					line += text;
 				}
-				DetailPulse::SetPassTimers(g.gpu, false);
 				Logger::WriteMessage((line + " ||" + gpuLines).c_str());
-				for (pl_tex t : { lumaA, lumaB, cb, cr }) pl_tex_destroy(g.gpu, &t);
 			}
 		}
 
@@ -2393,6 +2480,7 @@ namespace DetailPulseTestsNs
 		TEST_METHOD(DetailPulseGpuLookAheadUsesSharedU7InsteadOfPrivateLumaCut)
 		{
 			PulseGpu g;
+			if (!g.Init("DetailPulseGpuLookAheadUsesSharedU7InsteadOfPrivateLumaCut")) return;
 			const int w = 256, h = 192;
 			auto makeFrame = [w, h](double meanOffset, double fineScale) {
 				Image img(w, h);
@@ -2428,10 +2516,11 @@ namespace DetailPulseTestsNs
 			Assert::IsTrue(std::fabs(meanOf(f2ShiftedMean) - meanOf(f1)) > defaultCutCodes,
 				L"negative control precondition: +200 code mean shift exceeds retired private CutCodes and would have been falsely rejected");
 
-			pl_tex tex0 = g.Upload(f0);
-			pl_tex tex1 = g.Upload(f1);
-			pl_tex tex2Eq = g.Upload(f2EqualMean);
-			pl_tex tex2Shift = g.Upload(f2ShiftedMean);
+			ScopedTex tex0Guard(g.gpu, g.Upload(f0));
+			ScopedTex tex1Guard(g.gpu, g.Upload(f1));
+			ScopedTex tex2EqGuard(g.gpu, g.Upload(f2EqualMean));
+			ScopedTex tex2ShiftGuard(g.gpu, g.Upload(f2ShiftedMean));
+			pl_tex tex0 = tex0Guard.tex, tex1 = tex1Guard.tex, tex2Eq = tex2EqGuard.tex, tex2Shift = tex2ShiftGuard.tex;
 
 			auto runSeq = [&](pl_tex aheadTex, VpDetailRestore::SceneReaderFn reader, DetailPulse::Module& mod) -> Image {
 				DetailPulse::Params p;
@@ -2452,25 +2541,25 @@ namespace DetailPulseTestsNs
 				return true;
 			};
 			{
-				DetailPulse::Module modA;
+				ScopedPulse modAGuard(g.gpu);
+				DetailPulse::Module& modA = modAGuard.module;
 				const Image outA = runSeq(tex2Eq, cutOnSeq3, modA);
 				Assert::AreEqual(1ull, modA.AheadSceneRestarts(), L"Case A: U7 cut on seq 3 recorded as AheadSceneRestarts");
 				Assert::AreEqual(0ull, modA.AheadFrames(), L"Case A: look-ahead blocked by U7 cut");
 				Assert::AreEqual(0ull, modA.AheadSceneHits(), L"Case A: cut does not count as an allowed ahead hit");
 				Assert::AreEqual(0.0, MaxAbsDiff(outA, f1), 0.0, L"Case A: neutral gain 1.0 leaves f1 unchanged");
-				modA.Release(g.gpu);
 			}
 
 			// In-test Negative Control: exact same (f0, f1, f2EqualMean) with NoCutReader genuinely boosts f1 via look-ahead.
 			{
-				DetailPulse::Module modCtrl;
+				ScopedPulse modCtrlGuard(g.gpu);
+				DetailPulse::Module& modCtrl = modCtrlGuard.module;
 				const Image outCtrl = runSeq(tex2Eq, &NoCutReader, modCtrl);
 				Assert::AreEqual(1ull, modCtrl.AheadSceneHits(), L"Negative Control: continuous U7 permits look-ahead");
 				Assert::AreEqual(1ull, modCtrl.AheadFrames(), L"Negative Control: look-ahead used on f1");
 				Assert::AreEqual(0ull, modCtrl.AheadSceneRestarts(), L"Negative Control: no ahead restart");
 				Assert::IsTrue(MaxAbsDiff(outCtrl, f1) > 0.5,
 					L"Negative Control: exact same frames drive > 0.5 code gain boost when U7 reports no cut");
-				modCtrl.Release(g.gpu);
 			}
 
 			// Case B: Missing U7 record on look-ahead seq 3 fails closed visibly (no private luma fallback).
@@ -2481,18 +2570,19 @@ namespace DetailPulseTestsNs
 				return true;
 			};
 			{
-				DetailPulse::Module modB;
+				ScopedPulse modBGuard(g.gpu);
+				DetailPulse::Module& modB = modBGuard.module;
 				const Image outB = runSeq(tex2Eq, missingOnSeq3, modB);
 				Assert::AreEqual(0ull, modB.AheadFrames(), L"Case B: missing U7 record blocks look-ahead");
 				Assert::AreEqual(1ull, modB.AheadSceneFallbacks(), L"Case B: missing U7 record counted visibly");
 				Assert::IsFalse(modB.LastAheadSceneFallback().empty(), L"Case B: fallback reason is populated");
 				Assert::AreEqual(0.0, MaxAbsDiff(outB, f1), 0.0, L"Case B: fail-closed neutral gain leaves f1 unchanged");
-				modB.Release(g.gpu);
 			}
 
 			// Case C: Non-cut +200 code mean-luma shift accepted when U7 reports continuous (retired private cut_codes is gone).
 			{
-				DetailPulse::Module modC;
+				ScopedPulse modCGuard(g.gpu);
+				DetailPulse::Module& modC = modCGuard.module;
 				const Image outC = runSeq(tex2Shift, &NoCutReader, modC);
 				Assert::AreEqual(1ull, modC.AheadSceneHits(), L"Case C: continuous U7 accepts large mean-luma shift");
 				Assert::AreEqual(1ull, modC.AheadFrames(), L"Case C: look-ahead used despite +200 code luma shift");
@@ -2500,13 +2590,7 @@ namespace DetailPulseTestsNs
 				Assert::AreEqual(0ull, modC.AheadSceneFallbacks(), L"Case C: no fallback on readable U7");
 				Assert::IsTrue(MaxAbsDiff(outC, f1) > 0.5,
 					L"Case C: look-ahead boosts f1 despite +200 code shift that retired private cut_codes would have rejected");
-				modC.Release(g.gpu);
 			}
-
-			pl_tex_destroy(g.gpu, &tex0);
-			pl_tex_destroy(g.gpu, &tex1);
-			pl_tex_destroy(g.gpu, &tex2Eq);
-			pl_tex_destroy(g.gpu, &tex2Shift);
 		}
 
 		// W23-C2-S4-H1 (bff541a87): when an upstream entrance stage modified the input plane (upstreamModified == true,
@@ -2520,6 +2604,7 @@ namespace DetailPulseTestsNs
 			namespace GB = Vpv::GrainBand;
 
 			PulseGpu g;
+			if (!g.Init("DetailPulseGpuUpstreamModifiedDeclinesStageZeroBandMemoAndP11")) return;
 			const int W = 128, H = 96;
 			const int HW = W / 2, HH = H / 2;
 
@@ -2541,8 +2626,9 @@ namespace DetailPulseTestsNs
 					cleanInput.at(x, y) = 400.0 + 11.0 * checker + 15.0 * wave;
 				}
 			}
-			pl_tex sharpTex = g.Upload(sharpInput);
-			pl_tex cleanTex = g.Upload(cleanInput);
+			ScopedTex sharpTexGuard(g.gpu, g.Upload(sharpInput));
+			ScopedTex cleanTexGuard(g.gpu, g.Upload(cleanInput));
+			pl_tex sharpTex = sharpTexGuard.tex, cleanTex = cleanTexGuard.tex;
 
 			std::vector<float> poisonedHalfLow(static_cast<size_t>(HW) * HH, 0.0f);
 			for (int y = 0; y < HH; ++y)
@@ -2550,7 +2636,8 @@ namespace DetailPulseTestsNs
 					poisonedHalfLow[static_cast<size_t>(y) * HW + x] = static_cast<float>((((x / 4) % 2 == 0 ? 395 : 405) << 6) / 65535.0);
 			pl_tex_params hp{};
 			hp.w = HW; hp.h = HH; hp.format = pl_find_named_fmt(g.gpu, "r32f"); hp.sampleable = true; hp.initial_data = poisonedHalfLow.data();
-			pl_tex poisonedBandTex = pl_tex_create(g.gpu, &hp);
+			ScopedTex poisonedBandGuard(g.gpu, pl_tex_create(g.gpu, &hp));
+			pl_tex poisonedBandTex = poisonedBandGuard.tex;
 			Assert::IsNotNull(poisonedBandTex, L"poisoned stage-0 kBandMemo texture created");
 
 			const int p11B = RegionEvidence::BlockSizeFor(H);
@@ -2573,9 +2660,10 @@ namespace DetailPulseTestsNs
 			pl_tex_params p11p{};
 			p11p.w = p11W; p11p.h = p11H; p11p.format = pl_find_named_fmt(g.gpu, "rgba32f"); p11p.sampleable = true;
 			p11p.initial_data = p11S2Data.data();
-			pl_tex p11S2Tex = pl_tex_create(g.gpu, &p11p);
+			ScopedTex p11S2Guard(g.gpu, pl_tex_create(g.gpu, &p11p));
 			p11p.initial_data = p11S4Data.data();
-			pl_tex p11S4Tex = pl_tex_create(g.gpu, &p11p);
+			ScopedTex p11S4Guard(g.gpu, pl_tex_create(g.gpu, &p11p));
+			pl_tex p11S2Tex = p11S2Guard.tex, p11S4Tex = p11S4Guard.tex;
 			Assert::IsTrue(p11S2Tex != nullptr && p11S4Tex != nullptr, L"stage-0 P11 re_s2 + re_s4 textures created");
 			struct P11BandsGuard
 			{
@@ -2588,6 +2676,18 @@ namespace DetailPulseTestsNs
 
 			Vpv::Skeleton::OwnerGpuDevice ownerDev(g.gpu);
 			VpSkeleton::SkeletonMemo memo;
+			struct MemoAndOwnerGuard
+			{
+				VpSkeleton::SkeletonMemo& memo;
+				Vpv::Skeleton::OwnerGpuDevice& ownerDev;
+				uint64_t sealSeq = 11u;
+				~MemoAndOwnerGuard()
+				{
+					memo.OnSeal(sealSeq);
+					memo.ReleaseGpuSpots();
+					ownerDev.Release();
+				}
+			} memoGuard{ memo, ownerDev, 11u };
 			memo.SetHost(&memo);
 			memo.SetRenderThread(std::this_thread::get_id());
 			memo.SetGpuDispatcherPresent(true);
@@ -2631,7 +2731,8 @@ namespace DetailPulseTestsNs
 			p1.sceneReader = &NoCutReader;
 
 			// 0. Unpoisoned ground-truth reference (memo == nullptr): Frame 1 sharp -> Frame 2 attenuated genuinely boosts > 1.0 code!
-			DetailPulse::Module modCleanRef;
+			ScopedPulse modCleanRefGuard(g.gpu);
+			DetailPulse::Module& modCleanRef = modCleanRefGuard.module;
 			pl_frame outRefInit{}, outRef{};
 			DetailPulse::Params p1Ref = p1;
 			p1Ref.memo = nullptr;
@@ -2645,7 +2746,8 @@ namespace DetailPulseTestsNs
 
 			// 1. Protected stage>0 path (upstreamModified == true): establishes reference on seq 10, then on seq 11 declines BOTH
 			//    stage-0 kBandMemo and P11 with exact reason, matching unpoisoned clean pulse output (<= 1e-3)!
-			DetailPulse::Module modStage1;
+			ScopedPulse modStage1Guard(g.gpu);
+			DetailPulse::Module& modStage1 = modStage1Guard.module;
 			pl_frame outStage1Init{}, outStage1{};
 			Assert::IsTrue(modStage1.Apply(g.gpu, g.dispatch, PulseGpu::LumaFrame(sharpTex), p0, outStage1Init, /*upstreamModified=*/true),
 				ExtendedRangeGpuProbe::ToWide(modStage1.LastError()).c_str());
@@ -2673,7 +2775,8 @@ namespace DetailPulseTestsNs
 
 			// 2. Same-input negative control (upstreamModified == false, i.e. pre-fix stage>0 blindness): establishes identical
 			//    reference on seq 10, then on seq 11 consumes poisoned stage-0 kBandMemo + P11 and visibly corrupts output (> 1.0 code)!
-			DetailPulse::Module modNaive;
+			ScopedPulse modNaiveGuard(g.gpu);
+			DetailPulse::Module& modNaive = modNaiveGuard.module;
 			pl_frame outNaiveInit{}, outNaive{};
 			Assert::IsTrue(modNaive.Apply(g.gpu, g.dispatch, PulseGpu::LumaFrame(sharpTex), p0, outNaiveInit, /*upstreamModified=*/false),
 				ExtendedRangeGpuProbe::ToWide(modNaive.LastError()).c_str());
@@ -2688,18 +2791,6 @@ namespace DetailPulseTestsNs
 				L"S6-M2 negative control: consuming poisoned stage-0 kBandMemo & P11 on Frame 2 visibly alters input (> 1.0 code)");
 			Assert::IsTrue(MaxAbsDiff(imgNaive, imgStage1) > 1.0,
 				L"S6-M2: protected upstreamModified=true separates from poisoned negative control by > 1.0 code");
-
-			modCleanRef.Release(g.gpu);
-			modStage1.Release(g.gpu);
-			modNaive.Release(g.gpu);
-			memo.OnSeal(p1.sequence);
-			memo.ReleaseGpuSpots();
-			ownerDev.Release();
-			pl_tex_destroy(g.gpu, &p11S4Tex);
-			pl_tex_destroy(g.gpu, &p11S2Tex);
-			pl_tex_destroy(g.gpu, &poisonedBandTex);
-			pl_tex_destroy(g.gpu, &cleanTex);
-			pl_tex_destroy(g.gpu, &sharpTex);
 		}
 	};
 }
@@ -2924,6 +3015,7 @@ namespace DetailPulsePtdE4Ns
 		TEST_METHOD(PtdE4_DetailPulseGpuFineBandGrainGainWithinOwnerBoundAndInvisible)
 		{
 			PulseGpu g;
+			if (!g.Init("PtdE4_DetailPulseGpuFineBandGrainGainWithinOwnerBoundAndInvisible")) return;
 			const int w = 256;
 			const int h = 192;
 			const Rect inner = { 16, 16, w - 16, h - 16 };
@@ -2938,7 +3030,8 @@ namespace DetailPulsePtdE4Ns
 			for (double refEnergy : { 2.0, 6.0 })
 			{
 				std::mt19937 rng(12052u + static_cast<unsigned>(refEnergy));
-				DetailPulse::Module module;
+				ScopedPulse modGuard(g.gpu);
+				DetailPulse::Module& module = modGuard.module;
 				Image prevIn, prevOut;
 				double corrIn = 0.0;
 				double corrOut = 0.0;
@@ -2970,7 +3063,8 @@ namespace DetailPulsePtdE4Ns
 					{
 						src = Image(w, h, 400.0);   // flat after grainy
 					}
-					pl_tex inTex = g.Upload(src);
+					ScopedTex inTexGuard(g.gpu, g.Upload(src));
+					pl_tex inTex = inTexGuard.tex;
 					Assert::IsNotNull(inTex);
 					DetailPulse::Params p;
 					p.cap = DetailPulse::kCapMax;
@@ -2980,7 +3074,6 @@ namespace DetailPulsePtdE4Ns
 					const bool ok = module.Apply(g.gpu, g.dispatch, PulseGpu::LumaFrame(inTex), p, out);
 					Assert::IsTrue(ok, W(module.LastError().c_str()).c_str());
 					const Image res = g.Readback(out.planes[0].texture);
-					pl_tex_destroy(g.gpu, &inTex);
 					if (t == 6)
 					{
 						Assert::AreEqual(0.0, MaxAbsDiff(res, src), L"E4 DP: a flat frame after grainy frames is output bit-exact");
@@ -3080,7 +3173,232 @@ namespace DetailPulsePtdE4Ns
 				Assert::IsTrue(domFail.empty(), W(domFail.c_str()).c_str());
 				const std::string sdrFail = visGate.SdrBoundFailure("E4 DP");
 				Assert::IsTrue(sdrFail.empty(), W(sdrFail.c_str()).c_str());
-				module.Release(g.gpu);
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(DetailPulseGpuLocalExtremaClampPreventsEdgeOvershoot)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DetailPulseGpuLocalExtremaClampPreventsEdgeOvershoot)
+		{
+			struct LocalGpuScope
+			{
+				pl_log log = nullptr;
+				pl_d3d11 d3d = nullptr;
+				pl_gpu gpu = nullptr;
+				pl_dispatch dispatch = nullptr;
+				VpDetailRestore::SceneReaderFn prevReader = nullptr;
+				bool savedReader = false;
+
+				bool Init()
+				{
+					pl_log_params lp{};
+					lp.log_level = PL_LOG_NONE;
+					log = pl_log_create(PL_API_VER, &lp);
+					std::string devName;
+					const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams(&devName);
+					d3d = pl_d3d11_create(log, &dp);
+					if (!HardwarePrerequisites::RequireOrSkip(
+						HardwarePrerequisites::Kind::Gpu,
+						"DetailPulseGpuLocalExtremaClampPreventsEdgeOvershoot",
+						d3d != nullptr,
+						"D3D11/WARP device unavailable"))
+						return false;
+					gpu = d3d->gpu;
+					dispatch = pl_dispatch_create(log, gpu);
+					Assert::IsNotNull(dispatch);
+					prevReader = VpDetailRestore::DefaultSceneReader();
+					savedReader = true;
+					VpDetailRestore::DefaultSceneReader() = &NoCutReader;
+					return true;
+				}
+
+				~LocalGpuScope()
+				{
+					if (savedReader)
+						VpDetailRestore::DefaultSceneReader() = prevReader;
+					if (dispatch) pl_dispatch_destroy(&dispatch);
+					if (d3d) pl_d3d11_destroy(&d3d);
+					if (log) pl_log_destroy(&log);
+				}
+			} scope;
+
+			if (!scope.Init())
+				return;
+
+			struct LocalTex
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				LocalTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~LocalTex() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			};
+
+			struct LocalPulse
+			{
+				pl_gpu gpu = nullptr;
+				DetailPulse::Module module;
+				explicit LocalPulse(pl_gpu g) : gpu(g) {}
+				~LocalPulse() { if (gpu) module.Release(gpu); }
+			};
+
+			auto uploadLuma = [&](const Image& img) -> pl_tex
+			{
+				std::vector<uint16_t> data(img.v.size());
+				for (size_t i = 0; i < data.size(); ++i)
+					data[i] = static_cast<uint16_t>(static_cast<int>(img.v[i]) << 6);
+				pl_tex_params p{};
+				p.w = img.w;
+				p.h = img.h;
+				p.format = pl_find_named_fmt(scope.gpu, "r16");
+				p.sampleable = true;
+				p.initial_data = data.data();
+				return pl_tex_create(scope.gpu, &p);
+			};
+
+			auto readbackLuma = [&](pl_tex src) -> Image
+			{
+				const int w = src->params.w, h = src->params.h;
+				pl_tex_params rp{};
+				rp.w = w;
+				rp.h = h;
+				rp.format = src->params.format;
+				rp.host_readable = true;
+				rp.blit_dst = true;
+				LocalTex readable(scope.gpu, pl_tex_create(scope.gpu, &rp));
+				Assert::IsNotNull(readable.tex);
+				pl_tex_blit_params bp{};
+				bp.src = src;
+				bp.dst = readable.tex;
+				pl_tex_blit(scope.gpu, &bp);
+				std::vector<uint16_t> raw(static_cast<size_t>(w) * h);
+				pl_tex_transfer_params dl{};
+				dl.tex = readable.tex;
+				dl.ptr = raw.data();
+				Assert::IsTrue(pl_tex_download(scope.gpu, &dl));
+				Image out(w, h);
+				for (size_t i = 0; i < raw.size(); ++i)
+					out.v[i] = raw[i] / 64.0;
+				return out;
+			};
+
+			const int w = 128, h = 64;
+			auto makeStepAndTexture = [&](double midAmp, double fineAmp) -> Image
+			{
+				Image img(w, h);
+				for (int y = 0; y < h; ++y)
+				{
+					for (int x = 0; x < w; ++x)
+					{
+						const double base = (x < 64) ? 300.0 : 700.0;
+						double tex = 0.0;
+						if (x <= 55 || x >= 72)
+						{
+							tex = midAmp * std::sin(6.283185307179586 * x / 8.0) * std::cos(6.283185307179586 * y / 8.0) +
+								fineAmp * std::sin(6.283185307179586 * (x + y) / 3.5);
+						}
+						img.at(x, y) = std::round(base + tex);
+					}
+				}
+				return img;
+			};
+
+			const Image sharpIFrame = makeStepAndTexture(36.0, 6.0);
+			const Image softenedPFrame = makeStepAndTexture(22.0, 4.0);
+			LocalTex texI(scope.gpu, uploadLuma(sharpIFrame));
+			LocalTex texP(scope.gpu, uploadLuma(softenedPFrame));
+			Assert::IsNotNull(texI.tex);
+			Assert::IsNotNull(texP.tex);
+
+			auto maxStepEdgeOvershoot = [&](const Image& out) -> double
+			{
+				double worst = 0.0;
+				for (int y = 8; y < h - 8; ++y)
+				{
+					for (int x = 60; x <= 67; ++x)
+					{
+						double yLo = softenedPFrame.at(x, y);
+						double yHi = yLo;
+						for (int dy = -1; dy <= 1; ++dy)
+						{
+							for (int dx = -1; dx <= 1; ++dx)
+							{
+								const double yn = softenedPFrame.at(x + dx, y + dy);
+								yLo = (std::min)(yLo, yn);
+								yHi = (std::max)(yHi, yn);
+							}
+						}
+						const double v = out.at(x, y);
+						worst = (std::max)(worst, (std::max)(v - yHi, yLo - v));
+					}
+				}
+				return worst;
+			};
+
+			auto interiorTextureVariance = [&](const Image& img) -> double
+			{
+				double sum = 0.0;
+				double count = 0.0;
+				for (int y = 8; y < h - 8; ++y)
+				{
+					for (int x = 76; x < 120; ++x)
+					{
+						sum += img.at(x, y);
+						count += 1.0;
+					}
+				}
+				const double mean = sum / count;
+				double sq = 0.0;
+				for (int y = 8; y < h - 8; ++y)
+				{
+					for (int x = 76; x < 120; ++x)
+					{
+						const double d = img.at(x, y) - mean;
+						sq += d * d;
+					}
+				}
+				return sq / count;
+			};
+
+			const double textureVarSoftened = interiorTextureVariance(softenedPFrame);
+
+			for (bool fastMode : { true, false })
+			{
+				auto runPair = [&](bool clampOn) -> Image
+				{
+					LocalPulse pulse(scope.gpu);
+					DetailPulse::Params p;
+					p.cap = DetailPulse::kDefaultCap;
+					p.colorDepth = 10;
+					p.fast = fastMode;
+					p.localExtremaClamp = clampOn;
+					p.sceneReader = &NoCutReader;
+
+					p.sequence = 1;
+					pl_frame out1{};
+					Assert::IsTrue(pulse.module.Apply(scope.gpu, scope.dispatch, PulseGpu::LumaFrame(texI.tex), p, out1),
+						W(pulse.module.LastError().c_str()).c_str());
+
+					p.sequence = 2;
+					pl_frame out2{};
+					Assert::IsTrue(pulse.module.Apply(scope.gpu, scope.dispatch, PulseGpu::LumaFrame(texP.tex), p, out2),
+						W(pulse.module.LastError().c_str()).c_str());
+					return readbackLuma(out2.planes[0].texture);
+				};
+
+				const Image unclampedOut = runPair(false);
+				const Image clampedOut = runPair(true);
+
+				const double overshootUnclamped = maxStepEdgeOvershoot(unclampedOut);
+				const double overshootClamped = maxStepEdgeOvershoot(clampedOut);
+				const double textureVarClamped = interiorTextureVariance(clampedOut);
+
+				Assert::IsTrue(overshootUnclamped > 2.0,
+					L"negative control: localExtremaClamp=false must produce positive step-edge overshoot outside 3x3 [min,max]");
+				Assert::IsTrue(overshootClamped <= 0.5,
+					L"localExtremaClamp=true must clamp step-edge output within <= 0.5 10-bit code of 3x3 [min,max]");
+				Assert::IsTrue(textureVarClamped > textureVarSoftened + 2.0,
+					L"localExtremaClamp=true must still increase interior texture variance above softened P-frame");
 			}
 		}
 	};

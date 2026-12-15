@@ -75,6 +75,27 @@ namespace VideoProcessorTest
 			return raw;
 		}
 
+		struct TexGuard
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+			~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			TexGuard(const TexGuard&) = delete;
+			TexGuard& operator=(const TexGuard&) = delete;
+		};
+
+		template <typename T>
+		struct ScopedRelease
+		{
+			pl_gpu& gpu;
+			T obj;
+			explicit ScopedRelease(pl_gpu& g) : gpu(g) {}
+			~ScopedRelease() { if (gpu) obj.Release(gpu); }
+			ScopedRelease(const ScopedRelease&) = delete;
+			ScopedRelease& operator=(const ScopedRelease&) = delete;
+		};
+
 		// The raw bytes of a texture (blit when blit_src is set, else exact compute texelFetch->imageStore copy into a host-readable copy of the same format).
 		std::vector<uint8_t> RawBytes(pl_gpu gpu, pl_dispatch dispatch, pl_tex tex)
 		{
@@ -88,7 +109,8 @@ namespace VideoProcessorTest
 				rp.blit_dst = true;
 			else
 				rp.storable = true;
-			pl_tex readable = pl_tex_create(gpu, &rp);
+			TexGuard readableGuard(gpu, pl_tex_create(gpu, &rp));
+			pl_tex readable = readableGuard.tex;
 			Assert::IsNotNull(readable, L"readable copy");
 			if (tex->params.blit_src)
 			{
@@ -111,7 +133,6 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 			d.tex = readable;
 			d.ptr = bytes.data();
 			Assert::IsTrue(pl_tex_download(gpu, &d), L"download");
-			pl_tex_destroy(gpu, &readable);
 			return bytes;
 		}
 
@@ -322,17 +343,17 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 		{
 			// R-E3-a + R-E3-f.
 			CropRig rig;
+			ScopedRelease<G::Splitter> lane(rig.gpu), croppedRef(rig.gpu);
 			Assert::IsTrue(rig.Create(true), L"WARP device, P13 and the P10 owner");
-			G::Splitter lane, croppedRef;
-			Assert::IsTrue(rig.Private(lane, G::ActiveRect{}), ExtendedRangeGpuProbe::ToWide(lane.LastError()).c_str());
-			Assert::IsTrue(rig.Private(croppedRef, LetterboxRect()), ExtendedRangeGpuProbe::ToWide(croppedRef.LastError()).c_str());
-			Assert::IsFalse(SameProduct(rig.gpu, rig.dispatch, lane.Out(), croppedRef.Out()), L"control: the clamp changes the split on this frame");
+			Assert::IsTrue(rig.Private(lane.obj, G::ActiveRect{}), ExtendedRangeGpuProbe::ToWide(lane.obj.LastError()).c_str());
+			Assert::IsTrue(rig.Private(croppedRef.obj, LetterboxRect()), ExtendedRangeGpuProbe::ToWide(croppedRef.obj.LastError()).c_str());
+			Assert::IsFalse(SameProduct(rig.gpu, rig.dispatch, lane.obj.Out(), croppedRef.obj.Out()), L"control: the clamp changes the split on this frame");
 
 			const G::Frame* plain = rig.Acquire(G::VariantFor(kCw, kCh, 1.0, 10));
 			Assert::IsNotNull(plain, L"the owner serves the uncropped key");
 			Assert::IsTrue(G::IsFull(plain->active, kCw, kCh), L"uncropped key: stamped full");
-			Assert::IsTrue(SameProduct(rig.gpu, rig.dispatch, *plain, lane.Out()), L"uncropped key: bit-identical to the uncropped (lane) split");
-			Assert::IsFalse(SameProduct(rig.gpu, rig.dispatch, *plain, croppedRef.Out()), L"uncropped key: not clamped from P13's facts");
+			Assert::IsTrue(SameProduct(rig.gpu, rig.dispatch, *plain, lane.obj.Out()), L"uncropped key: bit-identical to the uncropped (lane) split");
+			Assert::IsFalse(SameProduct(rig.gpu, rig.dispatch, *plain, croppedRef.obj.Out()), L"uncropped key: not clamped from P13's facts");
 			Assert::AreEqual(uint64_t(1), rig.owner.Computes());
 			const G::Frame* plainAgain = rig.Acquire(G::VariantFor(kCw, kCh, 1.0, 10, G::ActiveRect{ 0, 0, kCw, kCh }));
 			Assert::IsTrue(plainAgain == plain, L"a full rect is the same spot (no second compute)");
@@ -342,7 +363,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 			Assert::IsNotNull(crop, L"the owner serves the crop key");
 			Assert::IsTrue(crop != plain, L"the crop key is a different spot");
 			Assert::IsTrue(SameRect(crop->active, LetterboxRect()), L"its Frame rect equals the key rect");
-			Assert::IsTrue(SameProduct(rig.gpu, rig.dispatch, *crop, croppedRef.Out()), L"crop key: the split clamped to the key rect");
+			Assert::IsTrue(SameProduct(rig.gpu, rig.dispatch, *crop, croppedRef.obj.Out()), L"crop key: the split clamped to the key rect");
 			// P-REPAIR B2: the crop Frame's blocks are the rect grid anchored at the rect origin; the split stays plane-sized.
 			{
 				const G::ActiveRect r = LetterboxRect();
@@ -364,8 +385,6 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 			other.y0 += 8;
 			Assert::IsNotNull(rig.Acquire(G::VariantFor(kCw, kCh, 1.0, 10, other)), L"another crop rect is served");
 			Assert::AreEqual(uint64_t(3), rig.owner.Computes(), L"control: another rect is another compute");
-			lane.Release(rig.gpu);
-			croppedRef.Release(rig.gpu);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(DebanderOnALetterboxedFrameTakesTheP10CropVariant)
@@ -375,10 +394,10 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 		{
 			// R-E3-d.
 			CropRig rig;
+			ScopedRelease<VpDebander::Module> deband(rig.gpu);
 			Assert::IsTrue(rig.Create(true), L"WARP device, P13 and the P10 owner");
 			pl_frame frame = rig.Frame();
 			frame.crop = { 0.0f, static_cast<float>(kBar), static_cast<float>(kCw), static_cast<float>(kCh - kBar) };
-			VpDebander::Module deband;
 			VpDebander::Params p;
 			p.thresholdCodes = VpDebander::Strength(8.0, 10, 1.0, true);
 			p.colorDepth = 10;
@@ -393,14 +412,14 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				L"P11 owner registered");
 			pl_frame out{};
 			VpvTestSupport::PassCensus census(rig.dispatch);   // CF-D: the private-pass check reads the passes run (accessor deleted)
-			Assert::IsTrue(deband.Apply(rig.gpu, rig.dispatch, frame, p, out), ExtendedRangeGpuProbe::ToWide(deband.LastError()).c_str());
+			Assert::IsTrue(deband.obj.Apply(rig.gpu, rig.dispatch, frame, p, out), ExtendedRangeGpuProbe::ToWide(deband.obj.LastError()).c_str());
 			Assert::AreEqual(uint64_t(1), rig.owner.Computes(), L"the owner computed P10 for the debander (the crop variant)");
 			const G::Frame* crop = rig.Acquire(G::VariantFor(kCw, kCh, 1.0, 10, LetterboxRect()));
 			Assert::IsNotNull(crop);
 			Assert::AreEqual(uint64_t(1), rig.owner.Computes(), L"... under the crop key (reused, not recomputed)");
 			Assert::AreEqual(0, census.Count("VideoProcessor deband: grain split (half"), L"no private low-band pass");
-			Assert::IsTrue(VpvTestSupport::PauseReason(deband).empty(),
-				ExtendedRangeGpuProbe::ToWide("served by the P10 + P11 crop variants: " + VpvTestSupport::PauseReason(deband)).c_str());
+			Assert::IsTrue(VpvTestSupport::PauseReason(deband.obj).empty(),
+				ExtendedRangeGpuProbe::ToWide("served by the P10 + P11 crop variants: " + VpvTestSupport::PauseReason(deband.obj)).c_str());
 
 			const std::vector<uint8_t> outBytes = RawBytes(rig.gpu, rig.dispatch, out.planes[0].texture);
 			Assert::AreEqual(static_cast<size_t>(kCw) * kCh * 2, outBytes.size(), L"r16 output");
@@ -423,7 +442,6 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 			Assert::AreEqual(0, barChanged, L"bars byte-exact (S5-H1 bar-bleed guarantee)");
 			Assert::AreEqual(barPixels, btbKept, L"BTB in the bars kept below black");
 			Assert::IsTrue(activeChanged > 0, L"control: the picture was debanded (the byte-exact bars are not a no-op)");
-			deband.Release(rig.gpu);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreOnACroppedPlaneTakesTheP10CropVariant)
@@ -435,22 +453,22 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 			const pl_rect2df picture{ 0.0f, static_cast<float>(kBar) / kCh, 1.0f, static_cast<float>(kCh - kBar) / kCh };
 			{
 				CropRig rig;
+				ScopedRelease<TextureRestore::Module> tr(rig.gpu);
 				Assert::IsTrue(rig.Create(true), L"WARP device, P13 and the P10 owner");
-				TextureRestore::Module tr;
 				TextureRestore::Params p = PRepairTexture::Frame(CropRig::kSeq);
 				p.memo = rig.memo.get();
 				p.picture = picture;
 				pl_frame out{};
-				Assert::IsTrue(tr.Apply(rig.gpu, rig.dispatch, rig.Frame(), p, out, false), ExtendedRangeGpuProbe::ToWide(tr.LastError()).c_str());
-				Assert::AreEqual(0ull, tr.LocalSplitRuns(), L"no local split: the shared crop variant served");
+				Assert::IsTrue(tr.obj.Apply(rig.gpu, rig.dispatch, rig.Frame(), p, out, false), ExtendedRangeGpuProbe::ToWide(tr.obj.LastError()).c_str());
+				Assert::AreEqual(0ull, tr.obj.LocalSplitRuns(), L"no local split: the shared crop variant served");
 				Assert::AreEqual(uint64_t(1), rig.owner.Computes(), L"the owner computed the crop variant");
 				Assert::IsNotNull(rig.Acquire(G::VariantFor(kCw, kCh, 1.0, 10, LetterboxRect())), L"under the crop key");
 				Assert::AreEqual(uint64_t(1), rig.owner.Computes(), L"... reused");
-				tr.Release(rig.gpu);
 			}
 			{
 				// Control: a P10 producer that serves nothing (declines): the visible local-split fallback runs once.
 				CropRig rig;
+				ScopedRelease<TextureRestore::Module> tr(rig.gpu);
 				Assert::IsTrue(rig.Create(false), L"WARP device and P13");
 				VpSkeleton::OwnerFill none;
 				none.view = true;
@@ -459,14 +477,12 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				none.fill = [](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput&) { return false; };
 				Assert::IsTrue(rig.memo->RegisterOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Gpu,
 					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP10GrainSplit), std::move(none)) == Reg::Registered, L"declining P10");
-				TextureRestore::Module tr;
 				TextureRestore::Params p = PRepairTexture::Frame(CropRig::kSeq);
 				p.memo = rig.memo.get();
 				p.picture = picture;
 				pl_frame out{};
-				Assert::IsTrue(tr.Apply(rig.gpu, rig.dispatch, rig.Frame(), p, out, false), ExtendedRangeGpuProbe::ToWide(tr.LastError()).c_str());
-				Assert::AreEqual(1ull, tr.LocalSplitRuns(), L"control: without a served variant the local split runs (counter live)");
-				tr.Release(rig.gpu);
+				Assert::IsTrue(tr.obj.Apply(rig.gpu, rig.dispatch, rig.Frame(), p, out, false), ExtendedRangeGpuProbe::ToWide(tr.obj.LastError()).c_str());
+				Assert::AreEqual(1ull, tr.obj.LocalSplitRuns(), L"control: without a served variant the local split runs (counter live)");
 			}
 		}
 

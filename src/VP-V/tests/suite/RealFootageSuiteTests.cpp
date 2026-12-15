@@ -62,6 +62,7 @@
 #include <VP-V/core/vprenderer/StartupCropHold.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <chrono>
 #include <cmath>
@@ -99,6 +100,40 @@ namespace RealFootage
 	inline const char* ClassName(ContentClass c) { return c == ContentClass::Unknown ? "unknown" : ToString(c); }
 
 	inline void Log(const std::string& text) { Logger::WriteMessage((text + "\n").c_str()); }
+	inline std::wstring Wide(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+
+	struct ScopedFile
+	{
+		FILE* fp = nullptr;
+		ScopedFile() = default;
+		~ScopedFile() { Close(); }
+		void Close() { if (fp) { fclose(fp); fp = nullptr; } }
+		ScopedFile(const ScopedFile&) = delete;
+		ScopedFile& operator=(const ScopedFile&) = delete;
+	};
+
+	struct ScopedTempFile
+	{
+		std::string path;
+		bool removeOnExit = false;
+		ScopedTempFile() = default;
+		ScopedTempFile(std::string p, bool rm) : path(std::move(p)), removeOnExit(rm) {}
+		~ScopedTempFile() { if (removeOnExit && !path.empty()) DeleteFileA(path.c_str()); }
+		ScopedTempFile(ScopedTempFile&& o) noexcept : path(std::move(o.path)), removeOnExit(o.removeOnExit) { o.removeOnExit = false; }
+		ScopedTempFile& operator=(ScopedTempFile&& o) noexcept
+		{
+			if (this != &o)
+			{
+				if (removeOnExit && !path.empty()) DeleteFileA(path.c_str());
+				path = std::move(o.path);
+				removeOnExit = o.removeOnExit;
+				o.removeOnExit = false;
+			}
+			return *this;
+		}
+		ScopedTempFile(const ScopedTempFile&) = delete;
+		ScopedTempFile& operator=(const ScopedTempFile&) = delete;
+	};
 
 	// ---- configurations ----
 	struct Config
@@ -969,9 +1004,9 @@ namespace RealFootage
 		r.decoded = decodedIndex + 1;
 		r.signalFrames = signal;
 		r.seconds = r.pts.back() - p0;
-		r.ok = r.decoded > 0;
 		if (r.decoded != static_cast<int>(r.pts.size()))
 			r.error = Fmt("decoded %d frames, %zu timestamps", r.decoded, r.pts.size());
+		r.ok = (r.decoded > 0) && (r.decoded == static_cast<int>(r.pts.size())) && r.error.empty();
 		r.wallSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 		return r;
 	}
@@ -1105,13 +1140,20 @@ namespace RealFootage
 			const std::string key = spec.Key() + (spec.model == Model::Player ? Fmt("@player%.3f", spec.playerHz) : std::string());
 			auto it = m_cache.find(key);
 			if (it != m_cache.end())
-				return *it->second;
+			{
+				const RunResult& cached = *it->second;
+				Assert::IsTrue(cached.ok && cached.error.empty() && !cached.lanes.empty(),
+					Wide("RealFootage::Suite::Result failed for " + key + ": " + cached.error).c_str());
+				return cached;
+			}
 			std::unique_ptr<RunResult> r(new RunResult(Run(manifest, spec)));
 			Log(Fmt("RUN %s: %d frames decoded (%dx%d), %d signal frames at %.3f Hz, %.1f s of clip in %.1f s%s%s",
 				key.c_str(), r->decoded, r->width, r->height, r->signalFrames, r->signalHz, r->seconds, r->wallSeconds,
 				r->error.empty() ? "" : " - ", r->error.c_str()));
 			const RunResult& ref = *r;
 			m_cache[key] = std::move(r);
+			Assert::IsTrue(ref.ok && ref.error.empty() && !ref.lanes.empty(),
+				Wide("RealFootage::Suite::Result failed for " + key + ": " + ref.error).c_str());
 			return ref;
 		}
 
@@ -1136,23 +1178,55 @@ namespace RealFootage
 			Write();
 		}
 
-		std::vector<const RealClip::Clip*> Clips(const std::function<bool(const RealClip::Clip&)>& wanted) const
+		static std::vector<std::string> ParseClipFilters()
 		{
-			std::vector<const RealClip::Clip*> out;
-			// VP_TEST_CLIP_FILTER: comma-separated id substrings (a quick subset; empty = all).
 			std::vector<std::string> filters;
 			std::stringstream list(RealClip::Env("VP_TEST_CLIP_FILTER"));
 			std::string item;
 			while (std::getline(list, item, ','))
-				if (!item.empty())
-					filters.push_back(item);
+				if (!item.empty()) filters.push_back(item);
+			return filters;
+		}
+
+		static bool MatchesClipFilter(const std::string& id, const std::vector<std::string>& filters)
+		{
+			if (filters.empty()) return true;
+			for (const std::string& f : filters)
+				if (id.find(f) != std::string::npos) return true;
+			return false;
+		}
+
+		const RealClip::Clip* FindClip(const char* id) const
+		{
+			const std::vector<std::string> filters = ParseClipFilters();
+			if (!MatchesClipFilter(id, filters)) return nullptr;
+			const RealClip::Clip* c = manifest.Find(id);
+			Assert::IsNotNull(c, Wide(std::string("Required clip ID missing from real-clip manifest: ") + id).c_str());
+			const std::string full = manifest.FullPath(*c);
+			Assert::IsTrue(RealClip::FileExists(full), Wide("Required manifest clip missing on disk: " + full).c_str());
+			return c;
+		}
+
+		std::vector<const RealClip::Clip*> Clips(const std::function<bool(const RealClip::Clip&)>& wanted) const
+		{
+			std::vector<const RealClip::Clip*> out;
+			const std::vector<std::string> filters = ParseClipFilters();
+			if (filters.empty())
+			{
+				for (const RealClip::Clip& c : manifest.clips)
+				{
+					const std::string full = manifest.FullPath(c);
+					Assert::IsTrue(RealClip::FileExists(full), Wide("Manifest clip missing on disk: " + full).c_str());
+				}
+			}
 			for (const RealClip::Clip& c : manifest.clips)
 			{
-				bool selected = filters.empty();
-				for (const std::string& f : filters)
-					selected = selected || c.id.find(f) != std::string::npos;
-				if (selected && wanted(c) && RealClip::FileExists(manifest.FullPath(c)))
+				if (MatchesClipFilter(c.id, filters) && wanted(c))
+				{
+					const std::string full = manifest.FullPath(c);
+					Assert::IsTrue(RealClip::FileExists(full), Wide("Selected manifest clip missing on disk: " + full).c_str());
 					out.push_back(&c);
+				}
 			}
 			return out;
 		}
@@ -1187,14 +1261,13 @@ namespace RealFootage
 
 		void Write() const
 		{
-			FILE* f = nullptr;
-			if (fopen_s(&f, m_resultsPath.c_str(), "wb") != 0 || !f)
+			ScopedFile f;
+			if (fopen_s(&f.fp, m_resultsPath.c_str(), "wb") != 0 || !f.fp)
 				return;
-			fprintf(f, "| Category | Clip run | Check | Result | Numbers |\n|---|---|---|---|---|\n");
+			fprintf(f.fp, "| Category | Clip run | Check | Result | Numbers |\n|---|---|---|---|---|\n");
 			for (const Row& row : m_rows)
-				fprintf(f, "| %s | %s | %s | %s | %s |\n", row.category.c_str(), row.clip.c_str(), row.check.c_str(),
+				fprintf(f.fp, "| %s | %s | %s | %s | %s |\n", row.category.c_str(), row.clip.c_str(), row.check.c_str(),
 					row.result.c_str(), row.numbers.c_str());
-			fclose(f);
 		}
 
 		std::map<std::string, std::unique_ptr<RunResult>> m_cache;
@@ -1203,7 +1276,12 @@ namespace RealFootage
 	};
 
 	// ---- analysis helpers ----
-	inline const LaneResult& On(const RunResult& r) { return r.lanes[0]; }
+	inline const LaneResult& On(const RunResult& r)
+	{
+		Assert::IsTrue(r.ok && r.error.empty() && !r.lanes.empty(),
+			Wide("RealFootage::On requires ok RunResult with populated lanes (" + r.spec.Key() + "): " + r.error).c_str());
+		return r.lanes[0];
+	}
 	inline const LaneResult* LaneNamed(const RunResult& r, const std::string& name)
 	{
 		for (const LaneResult& l : r.lanes)
@@ -1630,7 +1708,7 @@ namespace RealFootage
 				return;
 			int failures = 0, evaluated = 0;
 			// Film -> native 30p -> film -> 30p at 59.94: lock, unlock, re-lock to each segment's cadence.
-			if (const RealClip::Clip* c = s.manifest.Find("cad_32_30p_32_30p_5994p"))
+			if (const RealClip::Clip* c = s.FindClip("cad_32_30p_32_30p_5994p"))
 			{
 				++evaluated;
 				RunSpec spec;
@@ -1679,8 +1757,8 @@ namespace RealFootage
 			// re-phases in place within two cycles of the break; off it unlocks and needs 2 s.
 			for (const char* id : { "cad_32_phase_jumps_5994p", "cad_22_50p_phase_breaks" })
 			{
-				const RealClip::Clip* c = s.manifest.Find(id);
-				Assert::IsNotNull(c, L"expected cadence break clip missing from manifest");
+				const RealClip::Clip* c = s.FindClip(id);
+				if (!c) continue;
 				++evaluated;
 				RunSpec spec;
 				spec.clip = c->id;
@@ -1845,7 +1923,7 @@ namespace RealFootage
 				return v;
 			};
 			// Dropped frames: missed at each logged frame, one frame each, gap pair offered, vectors invalidated.
-			if (const RealClip::Clip* c = s.manifest.Find("dis_dropped_frames_23976_vfr"))
+			if (const RealClip::Clip* c = s.FindClip("dis_dropped_frames_23976_vfr"))
 			{
 				RunSpec spec;
 				spec.clip = c->id;
@@ -1871,7 +1949,7 @@ namespace RealFootage
 				}
 			}
 			// Duplicates: repeats at the logged frames, no gap, no lock.
-			if (const RealClip::Clip* c = s.manifest.Find("dis_duplicated_frames_23976"))
+			if (const RealClip::Clip* c = s.FindClip("dis_duplicated_frames_23976"))
 			{
 				RunSpec spec;
 				spec.clip = c->id;
@@ -1892,7 +1970,7 @@ namespace RealFootage
 			}
 			// Black and frozen 2.5 s gaps with regular timestamps: no timing event, no lock on 60 repeats.
 			for (const char* id : { "dis_gap_black_2500ms_23976", "dis_gap_frozen_2500ms_23976" })
-				if (const RealClip::Clip* c = s.manifest.Find(id))
+				if (const RealClip::Clip* c = s.FindClip(id))
 				{
 					RunSpec spec;
 					spec.clip = c->id;
@@ -1906,7 +1984,7 @@ namespace RealFootage
 							JoinD(Relative(on.srOn.cutTimes)).c_str()));
 				}
 			// A 2.5 s timestamp gap: one break at the logged frame; vectors invalidated; no gap pair across it.
-			if (const RealClip::Clip* c = s.manifest.Find("dis_gap_pts_2500ms_23976"))
+			if (const RealClip::Clip* c = s.FindClip("dis_gap_pts_2500ms_23976"))
 			{
 				RunSpec spec;
 				spec.clip = c->id;
@@ -1930,7 +2008,7 @@ namespace RealFootage
 				}
 			}
 			// +-2 ms jitter: no event of any kind.
-			if (const RealClip::Clip* c = s.manifest.Find("dis_vfr_jitter_2ms_23976"))
+			if (const RealClip::Clip* c = s.FindClip("dis_vfr_jitter_2ms_23976"))
 			{
 				RunSpec spec;
 				spec.clip = c->id;
@@ -1950,7 +2028,7 @@ namespace RealFootage
 			}
 			// The rate change: captured, a mode change (resync) at the logged frame and nothing else;
 			// played out at 59.94 Hz, the 3:2 lock is lost within 1 s of the change and never comes back.
-			if (const RealClip::Clip* c = s.manifest.Find("dis_ratechange_23976_to_5994"))
+			if (const RealClip::Clip* c = s.FindClip("dis_ratechange_23976_to_5994"))
 			{
 				int frame = -1;
 				for (const RealClip::Event& e : c->EventsOf("rate_change"))
@@ -2039,8 +2117,8 @@ namespace RealFootage
 			if (s.Skip("RealClipDriftQueueNeverFlushes"))
 				return;
 			int failures = 0;
-			const RealClip::Clip* c = s.manifest.Find("drift_10min_23976p_lowbitrate");
-			Assert::IsNotNull(c, L"drift_10min_23976p_lowbitrate missing from real-clip manifest");
+			const RealClip::Clip* c = s.FindClip("drift_10min_23976p_lowbitrate");
+			if (!c) return;
 			for (int model = 0; model < 2; ++model)
 			{
 				RunSpec spec;
@@ -2154,7 +2232,7 @@ namespace RealFootage
 			// Synthetic variants through ffmpeg filters (the size is kept): a 2:1 upscale of the long take
 			// (Lanczos from half size), a flash inside the long take, a 2:1 upscale of a 3-minute trim.
 			const std::string upscale = "scale=iw/2:ih/2:flags=area,scale=iw*2:ih*2:flags=lanczos";
-			if (const RealClip::Clip* c = s.manifest.Find("cosmos_longtake_23976p_44s"))
+			if (const RealClip::Clip* c = s.FindClip("cosmos_longtake_23976p_44s"))
 			{
 				RunSpec spec;
 				spec.clip = c->id;
@@ -2207,7 +2285,7 @@ namespace RealFootage
 						JoinD(Relative(On(br).srOff.cutTimes)).c_str()));
 				failures += fpass ? 0 : 1;
 			}
-			if (const RealClip::Clip* c = s.manifest.Find("tos_24p_3min"))
+			if (const RealClip::Clip* c = s.FindClip("tos_24p_3min"))
 			{
 				RunSpec spec;
 				spec.clip = c->id;
@@ -2256,9 +2334,8 @@ namespace RealFootage
 				{ "meridian_5994p_3min", 60000.0 / 1001.0 } };
 			for (const P& p : runs)
 			{
-				const RealClip::Clip* c = s.manifest.Find(p.id);
-				Assert::IsTrue(c != nullptr && RealClip::FileExists(s.manifest.FullPath(*c)),
-					L"RealClipPlayerPulldown: required clip missing from manifest or disk");
+				const RealClip::Clip* c = s.FindClip(p.id);
+				if (!c) continue;
 				++evaluated;
 				RunSpec spec;
 				spec.clip = c->id;
@@ -2309,9 +2386,8 @@ namespace RealFootage
 				"meridian_5994p_3min", "meridian_2997p_3min", "rate_120", "dis_dropped_frames_23976_vfr", "dis_vfr_jitter_2ms_23976" };
 			for (const char* id : ids)
 			{
-				const RealClip::Clip* c = s.manifest.Find(id);
-				Assert::IsTrue(c != nullptr && RealClip::FileExists(s.manifest.FullPath(*c)),
-					L"RealClipQueueAcrossDisplayRates: required clip missing from manifest or disk");
+				const RealClip::Clip* c = s.FindClip(id);
+				if (!c) continue;
 				++evaluated;
 				RunSpec spec;
 				spec.clip = id;
@@ -2789,21 +2865,175 @@ namespace RealFootage
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(RealFilmCutDecisionsCutFixes)
 		{
-			const std::string films = RealClip::Env("VP_TEST_CUT_FILMS");
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "RealFilmCutDecisionsCutFixes", !films.empty(), "VP_TEST_CUT_FILMS not set")) return;
-			int filmsChecked = 0;
-			size_t from = 0;
-			while (from < films.size())
+			using RealFootage::ScopedFile;
+			using RealFootage::ScopedTempFile;
+
+			static std::atomic<unsigned long long> s_tempSeq{ 0 };
+			auto makeTempPath = [&](const std::string& tag, const char* ext) -> std::string {
+				char tempDir[MAX_PATH] = {};
+				const DWORD n = GetTempPathA(MAX_PATH, tempDir);
+				const std::string base = (n > 0 && n < MAX_PATH) ? std::string(tempDir) : std::string(".\\");
+				std::string cleanTag;
+				for (char ch : tag)
+					cleanTag += ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') ? ch : '_';
+				return base + "vpv_cut_fixes_" + std::to_string(GetCurrentProcessId()) + "_" +
+					std::to_string(++s_tempSeq) + "_" + cleanTag + ext;
+			};
+
+			auto listY4mInDir = [](const std::string& dir) -> std::vector<std::string> {
+				std::vector<std::string> found;
+				if (dir.empty()) return found;
+				WIN32_FIND_DATAA fd{};
+				HANDLE h = FindFirstFileA((dir + "\\*.y4m").c_str(), &fd);
+				if (h == INVALID_HANDLE_VALUE) return found;
+				do
+				{
+					if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+						found.push_back(dir + "\\" + fd.cFileName);
+				} while (FindNextFileA(h, &fd));
+				FindClose(h);
+				std::sort(found.begin(), found.end());
+				return found;
+			};
+
+			std::vector<std::string> filmPaths;
+			std::vector<ScopedTempFile> tempInputs;
+			const std::string filmsEnv = RealClip::Env("VP_TEST_CUT_FILMS");
+			if (!filmsEnv.empty())
 			{
-				const size_t end = films.find(';', from);
-				const std::string path = films.substr(from, end == std::string::npos ? std::string::npos : end - from);
-				from = end == std::string::npos ? films.size() : end + 1;
+				size_t from = 0;
+				while (from < filmsEnv.size())
+				{
+					const size_t end = filmsEnv.find(';', from);
+					const std::string p = filmsEnv.substr(from, end == std::string::npos ? std::string::npos : end - from);
+					from = end == std::string::npos ? filmsEnv.size() : end + 1;
+					if (!p.empty()) filmPaths.push_back(p);
+				}
+			}
+			else
+			{
+				auto filterF2Y4ms = [](const std::vector<std::string>& cands) {
+					std::vector<std::string> out;
+					for (const std::string& cand : cands)
+					{
+						ScopedFile cf;
+						if (fopen_s(&cf.fp, cand.c_str(), "rb") == 0 && cf.fp)
+						{
+							char hdr[512] = {};
+							if (fgets(hdr, sizeof(hdr), cf.fp) && std::strstr(hdr, " F2:1") != nullptr)
+								out.push_back(cand);
+						}
+					}
+					return out;
+				};
+				const std::string footageDir = RealClip::Env("VP_TEST_REAL_FOOTAGE");
+				if (!footageDir.empty())
+					filmPaths = filterF2Y4ms(listY4mInDir(footageDir + "\\film"));
+				RealFootage::Suite& suite = RealFootage::Suite::Get();
+				if (filmPaths.empty() && suite.manifest.Loaded())
+					filmPaths = filterF2Y4ms(listY4mInDir(suite.manifest.root + "\\film"));
+				if (filmPaths.empty() && suite.available)
+				{
+					const RealClip::Clip* srcClip = suite.manifest.Find("tos_24p_3min");
+					if (!srcClip || !RealClip::FileExists(suite.manifest.FullPath(*srcClip)))
+					{
+						srcClip = nullptr;
+						for (const RealClip::Clip& cand : suite.manifest.clips)
+							if (cand.hasCuts && !cand.cuts.empty() && RealClip::FileExists(suite.manifest.FullPath(cand))) { srcClip = &cand; break; }
+					}
+					if (srcClip)
+					{
+						const std::string tmpY4m = makeTempPath(srcClip->id, ".y4m");
+						tempInputs.emplace_back(tmpY4m, true);
+						std::string cmd = "\"" + suite.manifest.ffmpeg + "\" -hide_banner -loglevel error -nostdin -y -i \"" +
+							suite.manifest.FullPath(*srcClip) + "\" -vf fps=2,format=yuv420p -f yuv4mpegpipe \"" + tmpY4m + "\"";
+						STARTUPINFOA si{}; si.cb = sizeof(si);
+						PROCESS_INFORMATION pi{};
+						std::vector<char> cmdBuf(cmd.begin(), cmd.end()); cmdBuf.push_back('\0');
+						if (CreateProcessA(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+						{
+							WaitForSingleObject(pi.hProcess, INFINITE);
+							DWORD exitCode = 1;
+							GetExitCodeProcess(pi.hProcess, &exitCode);
+							CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+							if (exitCode == 0 && RealClip::FileExists(tmpY4m)) filmPaths.push_back(tmpY4m);
+						}
+					}
+				}
+				if (filmPaths.empty() && !footageDir.empty())
+				{
+					const std::vector<std::string> rawY4ms = listY4mInDir(footageDir);
+					filmPaths = filterF2Y4ms(rawY4ms);
+					if (filmPaths.empty() && rawY4ms.size() >= 2)
+					{
+						ScopedFile fA, fB;
+						if (fopen_s(&fA.fp, rawY4ms[0].c_str(), "rb") == 0 && fA.fp &&
+							fopen_s(&fB.fp, rawY4ms[1].c_str(), "rb") == 0 && fB.fp)
+						{
+							char hdrA[512] = {}, hdrB[512] = {};
+							if (fgets(hdrA, sizeof(hdrA), fA.fp) && fgets(hdrB, sizeof(hdrB), fB.fp))
+							{
+								auto parseDim = [](const char* h, char tag) -> int {
+									for (const char* p = h; *p; ++p)
+										if (p[0] == ' ' && p[1] == tag) return atoi(p + 2);
+									return 0;
+								};
+								const int wA = parseDim(hdrA, 'W'), hA = parseDim(hdrA, 'H');
+								const int wB = parseDim(hdrB, 'W'), hB = parseDim(hdrB, 'H');
+								if (wA > 0 && hA > 0 && wA == wB && hA == hB)
+								{
+									const std::string spliced = makeTempPath("spliced_real_shots", ".y4m");
+									tempInputs.emplace_back(spliced, true);
+									ScopedFile outY4m;
+									if (fopen_s(&outY4m.fp, spliced.c_str(), "wb") == 0 && outY4m.fp)
+									{
+										fprintf(outY4m.fp, "YUV4MPEG2 W%d H%d F2:1 Ip C420\n", wA, hA);
+										std::vector<uint8_t> buf(static_cast<size_t>(wA) * hA * 3 / 2);
+										auto appendSampled = [&](FILE* src, int steps, int strideFrames) {
+											char fl[256];
+											int written = 0;
+											for (int idx = 0; written < steps; ++idx)
+											{
+												if (!fgets(fl, sizeof(fl), src) || strncmp(fl, "FRAME", 5) != 0) break;
+												if (fread(buf.data(), 1, buf.size(), src) != buf.size()) break;
+												if ((idx % strideFrames) == 0)
+												{
+													fprintf(outY4m.fp, "FRAME\n");
+													fwrite(buf.data(), 1, buf.size(), outY4m.fp);
+													++written;
+												}
+											}
+											return written;
+										};
+										const int n1 = appendSampled(fA.fp, 16, 20);
+										const int n2 = appendSampled(fB.fp, 16, 20);
+										const int n3 = appendSampled(fA.fp, 8, 20);
+										outY4m.Close();
+										if (n1 >= 8 && n2 >= 8 && n3 >= 4) filmPaths.push_back(spliced);
+									}
+								}
+							}
+						}
+					}
+					if (filmPaths.empty()) filmPaths = rawY4ms;
+				}
+			}
+
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "RealFilmCutDecisionsCutFixes",
+				!filmPaths.empty(), "VP_TEST_CUT_FILMS / VP_TEST_CLIP_MANIFEST / VP_TEST_REAL_FOOTAGE has no film clips"))
+				return;
+
+			int filmsChecked = 0;
+			const std::string cutOutDir = RealClip::Env("VP_TEST_CUT_OUT");
+			for (const std::string& path : filmPaths)
+			{
 				if (path.empty()) continue;
 				++filmsChecked;
-				FILE* file = nullptr;
-				Assert::AreEqual(0, static_cast<int>(fopen_s(&file, path.c_str(), "rb")), L"film not found");
+				ScopedFile file;
+				Assert::AreEqual(0, static_cast<int>(fopen_s(&file.fp, path.c_str(), "rb")), L"film not found");
+				Assert::IsNotNull(file.fp, L"film FILE handle null");
 				char header[512] = {};
-				Assert::IsTrue(fgets(header, sizeof(header), file) != nullptr);
+				Assert::IsTrue(fgets(header, sizeof(header), file.fp) != nullptr);
 				int W = 0, H = 0;
 				for (const char* p = header; *p; ++p)
 				{
@@ -2830,8 +3060,10 @@ namespace RealFootage
 				char line[256];
 				for (int k = 0;; ++k)
 				{
-					if (!fgets(line, sizeof(line), file) || strncmp(line, "FRAME", 5) != 0) break;
-					if (fread(y.data(), 1, y.size(), file) != y.size() || fread(chroma.data(), 1, chroma.size(), file) != chroma.size()) break;
+					if (!fgets(line, sizeof(line), file.fp)) break;
+					Assert::AreEqual(0, strncmp(line, "FRAME", 5), L"RealFilmCutDecisionsCutFixes: malformed Y4M FRAME marker");
+					Assert::AreEqual(y.size(), fread(y.data(), 1, y.size(), file.fp), L"RealFilmCutDecisionsCutFixes: truncated Y plane");
+					Assert::AreEqual(chroma.size(), fread(chroma.data(), 1, chroma.size(), file.fp), L"RealFilmCutDecisionsCutFixes: truncated CbCr plane");
 					std::vector<SourceResolution::Spectrum> spectra(places.size());
 					for (size_t p = 0; p < places.size(); ++p)
 					{
@@ -2864,7 +3096,7 @@ namespace RealFootage
 					last = f;
 					haveLast = true;
 				}
-				fclose(file);
+				file.Close();
 				Assert::IsFalse(rows.empty(), L"RealFilmCutDecisionsCutFixes: film must contain at least one analysed frame");
 				std::string csv = "step,seconds,decorrelation,share,jump,judged,cut_fixes,cut_old,mean\n";
 				for (size_t i = 0; i < rows.size(); ++i)
@@ -2873,14 +3105,23 @@ namespace RealFootage
 						rows[i].judged, rows[i].cutOn, rows[i].cutOff, rows[i].mean);
 					csv += line;
 				}
-				const std::string out = RealClip::Env("VP_TEST_CUT_OUT").empty() ? path + ".h3.cuts.csv" : RealClip::Env("VP_TEST_CUT_OUT") + "\\" + path.substr(path.find_last_of("\\/") + 1) + ".h3.cuts.csv";
-				FILE* o = nullptr;
-				Assert::AreEqual(0, static_cast<int>(fopen_s(&o, out.c_str(), "wb")), L"failed to open output cuts CSV");
-				Assert::IsNotNull(o, L"output cuts CSV FILE handle null");
-				Assert::AreEqual(csv.size(), fwrite(csv.data(), 1, csv.size(), o), L"failed to write full output cuts CSV");
-				fclose(o);
+				const size_t slashPos = path.find_last_of("\\/");
+				const std::string baseName = slashPos == std::string::npos ? path : path.substr(slashPos + 1);
+				const std::string out = cutOutDir.empty() ? makeTempPath(baseName, ".h3.cuts.csv") : (cutOutDir + "\\" + baseName + ".h3.cuts.csv");
+				ScopedTempFile tempCsv(out, cutOutDir.empty());
+				ScopedFile o;
+				Assert::AreEqual(0, static_cast<int>(fopen_s(&o.fp, out.c_str(), "wb")), L"failed to open output cuts CSV");
+				Assert::IsNotNull(o.fp, L"output cuts CSV FILE handle null");
+				Assert::AreEqual(csv.size(), fwrite(csv.data(), 1, csv.size(), o.fp), L"failed to write full output cuts CSV");
+				o.Close();
 				snprintf(line, sizeof(line), "RESULT %s: %zu analysed frames; cuts with cut fixes %llu, without %llu; flashes %llu; csv %s\n", path.c_str(), rows.size(), cutsOn, cutsOff, fixes.Flashes(), out.c_str());
 				Logger::WriteMessage(line);
+				Assert::IsTrue(cutsOn > 0 && cutsOn < static_cast<unsigned long long>(rows.size()),
+					L"RealFilmCutDecisionsCutFixes: cut fixes must detect real cuts without flagging every step");
+				Assert::IsTrue(cutsOn <= cutsOff,
+					L"RealFilmCutDecisionsCutFixes: cut fixes must not exceed unguarded cut_old count");
+				if (fixes.Flashes() > 0)
+					Assert::IsTrue(cutsOn < cutsOff, L"RealFilmCutDecisionsCutFixes: cancelled flashes must strictly reduce cut count vs cut_old");
 			}
 			Assert::IsTrue(filmsChecked > 0, L"RealFilmCutDecisionsCutFixes: at least one film path must be evaluated");
 		}

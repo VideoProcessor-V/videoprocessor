@@ -312,32 +312,73 @@ namespace VideoProcessorTest
 			TestClock clock;
 			LedDriveModule module(Port(), script,
 				[projector] { return std::make_unique<FakePort>(projector); }, clock);
+			struct HostStop
+			{
+				LedDriveModule& host;
+				void Stop() { host.Stop(); }
+				~HostStop() { host.Stop(); }
+			} hostStop{ module };
 			module.SetSceneReaderForTesting(NoSceneCuts());   // FIX-LED-CUT-U7: the U7 verdict per sequence (one scene)
 			Bind(clock, module, projector);
 			module.Start();
 			Assert::IsTrue(WaitFor([&] { return module.DrivingProjector(); }));
 			module.SubmitMeasurement(Frame(50.0));
 			std::atomic<bool> done{ false };
-			std::thread switcher([&]
+			std::atomic<int> reconfigFailures{ 0 };
+			struct SwitcherStopJoinGuard
 			{
-				for (int i = 0; i < 200; ++i)
-					module.Reconfigure(Port(), i % 2 ? compensate : script);
-				done.store(true);
-			});
+				std::atomic<bool>& doneFlag;
+				std::thread t;
+				void Join()
+				{
+					if (t.joinable())
+						t.join();
+				}
+				~SwitcherStopJoinGuard()
+				{
+					doneFlag.store(true, std::memory_order_release);
+					if (t.joinable())
+						t.join();
+				}
+			} switcherGuard{ done, std::thread([&]
+			{
+				for (int i = 0; i < 200 && !done.load(std::memory_order_acquire); ++i)
+				{
+					if (!module.Reconfigure(Port(), i % 2 ? compensate : script))
+						reconfigFailures.fetch_add(1, std::memory_order_relaxed);
+				}
+				done.store(true, std::memory_order_release);
+			}) };
 			double timeMs = 0.0;
 			uint64_t sequence = 0;
-			while (!done.load())
+			while (!done.load(std::memory_order_acquire))
 			{
 				timeMs += 1000.0 / VIDEO_FPS;
 				clock.To(timeMs);
-				module.BeginFrameAt(++sequence, timeMs, VIDEO_FPS);
+				const CompensationGain d = module.BeginFrameAt(++sequence, timeMs, VIDEO_FPS);
+				Assert::IsTrue(std::isfinite(d.gain) && d.gain > 0.0, L"frame gain must be finite and positive");
+				if (!d.active || d.domain == GainDomain::Linear)
+					Assert::IsTrue(d.gain >= 1.0 - 1e-9, L"linear/inactive compensation gain must be >= 1.0");
+				else
+					Assert::IsTrue(d.gain >= 0.5 - 1e-9 && d.gain <= 1.0 + 1e-9, L"encoded script-smoothing bridge gain must stay within [0.5, 1.0]");
+				const double modelled = module.ModelledLight();
+				Assert::IsTrue(std::isfinite(modelled) && modelled > 0.0, L"modelled target light must stay positive and finite");
 				module.SubmitMeasurement(Frame(50.0), sequence);
 			}
-			switcher.join();
+			switcherGuard.Join();
+			Assert::AreEqual(0, reconfigFailures.load(), L"every in-flight mode-switch Reconfigure must succeed");
 			Assert::IsTrue(module.Reconfigure(Port(), script));
 			Assert::IsTrue(clock.Run(500, 10.0));
+			Assert::IsTrue(module.Reconfigure(Port(), compensate));
+			Assert::IsTrue(module.ConfiguredSettings().mode == Mode::Compensate, L"final Reconfigure must restore Mode::Compensate");
+			Assert::IsTrue(clock.Run(500, 10.0));
+			timeMs = clock.Ms() + 1000.0 / VIDEO_FPS;
+			clock.To(timeMs);
+			const CompensationGain finalGain = module.BeginFrameAt(++sequence, timeMs, VIDEO_FPS);
+			Assert::IsTrue(std::isfinite(finalGain.gain) && finalGain.gain >= 1.0 - 1e-9,
+				L"Mode::Compensate final frame decision gain must be >= 1.0");
 			Assert::IsTrue(module.DrivingProjector());
-			module.Stop();
+			hostStop.Stop();
 		}
 	};
 }

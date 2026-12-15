@@ -516,11 +516,29 @@ namespace VideoProcessorTest
 		}
 
 		Pulldown::Settings FixesOn() { return Pulldown::Settings{}; }
+		struct ScopedFile
+		{
+			FILE* fp = nullptr;
+			ScopedFile() = default;
+			~ScopedFile()
+			{
+				if (fp != nullptr)
+				{
+					fclose(fp);
+					fp = nullptr;
+				}
+			}
+			ScopedFile(const ScopedFile&) = delete;
+			ScopedFile& operator=(const ScopedFile&) = delete;
+		};
+
 		Pulldown::Settings FixesOff()
 		{
 			Pulldown::Settings settings;
 			settings.keepLockAcrossMisses = false;
 			settings.rephaseInPlace = false;
+			settings.cadenceAwareClock = false;
+			settings.maximallyEvenPattern = false;
 			settings.exclusiveFilmFloor = settings.trackingLatenessMax = settings.retryNeedsFailure = false;   // Hunt 2
 			return settings;
 		}
@@ -950,12 +968,12 @@ namespace VideoProcessorTest
 							listed = listed || c.file == name;
 						if (listed)
 							continue;
-						FILE* f = nullptr;
-						if (fopen_s(&f, (folder + "\\" + name).c_str(), "rb") != 0 || !f)
+						ScopedFile f;
+						if (fopen_s(&f.fp, (folder + "\\" + name).c_str(), "rb") != 0 || !f.fp)
 							continue;
 						char header[512] = {};
-						if (!fgets(header, sizeof(header), f)) { fclose(f); continue; }
-						fclose(f);
+						if (!fgets(header, sizeof(header), f.fp))
+							continue;
 						int w = 0, h = 0;
 						long long fn = 0, fd = 1;
 						bool plain420 = true;
@@ -985,14 +1003,16 @@ namespace VideoProcessorTest
 			for (const Clip& clip : clips)
 			{
 				const int W = clip.W, H = clip.H;
-				FILE* f = nullptr;
-				if (fopen_s(&f, (folder + "\\" + clip.file).c_str(), "rb") != 0 || !f) continue;
+				ScopedFile f;
+				Assert::IsTrue(fopen_s(&f.fp, (folder + "\\" + clip.file).c_str(), "rb") == 0 && f.fp != nullptr,
+					Wide("missing real-footage clip: " + clip.file).c_str());
 				++clipsRead;
 				long long header = 0;
 				if (clip.y4m)
 				{
-					int ch;
-					while ((ch = fgetc(f)) != EOF && ch != '\n') ++header;
+					int ch = EOF;
+					while ((ch = fgetc(f.fp)) != EOF && ch != '\n') ++header;
+					Assert::AreEqual(static_cast<int>('\n'), ch, Wide(clip.file + ": y4m header newline missing").c_str());
 					++header;
 				}
 				const int bytesPerSample = clip.y4m ? 1 : 2;
@@ -1008,13 +1028,13 @@ namespace VideoProcessorTest
 					for (int r = 0; r < 64 && ok; ++r)
 					{
 						const long long y = static_cast<long long>(2 * r + 1) * H / 128;
-						ok = _fseeki64(f, base + y * static_cast<long long>(rowBytes), SEEK_SET) == 0 &&
-							fread(rows.data() + r * rowBytes, 1, rowBytes, f) == rowBytes;
+						ok = _fseeki64(f.fp, base + y * static_cast<long long>(rowBytes), SEEK_SET) == 0 &&
+							fread(rows.data() + r * rowBytes, 1, rowBytes, f.fp) == rowBytes;
 					}
-					if (!ok) break;
+					Assert::IsTrue(ok, Wide(clip.file + ": failed reading sampled rows at source frame " + std::to_string(source)).c_str());
 					film.push_back(Pulldown::Signature(rows.data(), rowBytes, 64));
 				}
-				fclose(f);
+				Assert::IsFalse(film.empty(), Wide(clip.file + ": decoded zero film frames").c_str());
 				int equalNeighbours = 0;
 				for (size_t i = 1; i < film.size(); ++i)
 					equalNeighbours += film[i] == film[i - 1] ? 1 : 0;

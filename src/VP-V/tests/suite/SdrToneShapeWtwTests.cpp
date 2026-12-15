@@ -4,6 +4,7 @@
 #include <VP-V/modules/colour/sdr_tone_shape/SdrToneShape.h>
 
 #include <cmath>
+#include <limits>
 #include <string>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -203,6 +204,49 @@ namespace VideoProcessorTest
 			const FallbackCatalog::Decision missing = SdrToneShape::StateFallback(3);
 			Assert::IsTrue(missing.engaged);
 			Assert::IsTrue(missing.reason.find("the shader did not load") != std::string::npos);
+		}
+
+		TEST_METHOD(StateOneGrainFallbackPropagationAndDegenerateHeadroomGammaGuards)
+		{
+			const FallbackCatalog::Decision grainEngaged = SdrToneShape::StateFallback(1, "P10g unavailable");
+			Assert::IsTrue(grainEngaged.engaged, L"active tone-shape state must propagate upstream P10g fallback");
+			Assert::AreEqual(std::string("SDR tone shape"), grainEngaged.id);
+			Assert::AreEqual(std::string("P10g unavailable"), grainEngaged.reason);
+
+			// Negative controls: empty grain fallback on state 1 or non-active states 0/2 stay unengaged.
+			const FallbackCatalog::Decision activeClean = SdrToneShape::StateFallback(1, "");
+			Assert::IsFalse(activeClean.engaged, L"state 1 without grain fallback is active, not a fallback");
+			Assert::IsFalse(SdrToneShape::StateFallback(0, "P10g unavailable").engaged, L"off state does not engage grain fallback");
+			Assert::IsFalse(SdrToneShape::StateFallback(2, "P10g unavailable").engaged, L"HDR-off state does not engage grain fallback");
+
+			// Degenerate headroom >= 1.0 (white == 0.0): no division by zero, finite 0.0 across below-black, mid, and WTW.
+			for (double headroom : { 1.0, 1.25 })
+			{
+				for (double v : { -0.2, 0.5, 1.2 })
+				{
+					const double mapped = SdrToneShape::Map(v, 2.2, headroom, 0.8, 0.5);
+					Assert::IsTrue(std::isfinite(mapped), L"headroom >= 1.0 must remain finite");
+					Assert::AreEqual(0.0, mapped, 0.0, L"headroom >= 1.0 places white at 0.0 cleanly");
+				}
+			}
+
+			// Degenerate gamma <= 0.0 or non-finite gamma: guarded pass-through without pow(x, 1/0).
+			const double nan = std::numeric_limits<double>::quiet_NaN();
+			for (double badGamma : { 0.0, -2.2 })
+			{
+				for (double v : { -0.2, 0.0, 0.5, 1.2 })
+					Assert::AreEqual(v, SdrToneShape::Map(v, badGamma, 0.1, 0.8, 0.5), 0.0, L"non-positive gamma passes v through");
+			}
+			Assert::AreEqual(0.5, SdrToneShape::Map(0.5, nan, 0.1, 0.8, 0.5), 0.0, L"NaN gamma passes v through");
+
+			// Non-finite input / parameter guards in Map and EffectiveStrength.
+			Assert::IsTrue(std::isnan(SdrToneShape::Map(nan, 2.2, 0.1, 0.8, 0.5)), L"NaN signal input returns v early without UB");
+			Assert::AreEqual(SdrToneShape::Map(0.5, 2.2, 0.0, 0.8, 0.5), SdrToneShape::Map(0.5, 2.2, nan, 0.8, 0.5), 1e-12,
+				L"NaN headroom defaults white to 1.0");
+			SdrToneShape::Settings nanKnee;
+			nanKnee.knee = true;
+			nanKnee.kneeStrength = nan;
+			Assert::AreEqual(0.0, SdrToneShape::EffectiveStrength(nanKnee), 0.0, L"NaN kneeStrength clamps to 0.0");
 		}
 	};
 }

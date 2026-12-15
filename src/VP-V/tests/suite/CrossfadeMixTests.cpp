@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include <VP-V/modules/repair/texture_restore/CrossfadeMix.h>
 #include <VP-V/modules/colour/extended_range/ExtendedRange.h>
@@ -175,6 +176,57 @@ namespace CrossfadeMixTestsNs
 
 	// ---- GPU (for Claude): WARP or VP_TEST_GPU=hardware ----
 
+	struct ScopedLog
+	{
+		pl_log log = nullptr;
+		explicit ScopedLog(pl_log l) : log(l) {}
+		~ScopedLog() { if (log) pl_log_destroy(&log); }
+		ScopedLog(const ScopedLog&) = delete;
+		ScopedLog& operator=(const ScopedLog&) = delete;
+	};
+	struct ScopedD3d11
+	{
+		pl_d3d11 d3d = nullptr;
+		explicit ScopedD3d11(pl_d3d11 d) : d3d(d) {}
+		~ScopedD3d11() { if (d3d) pl_d3d11_destroy(&d3d); }
+		ScopedD3d11(const ScopedD3d11&) = delete;
+		ScopedD3d11& operator=(const ScopedD3d11&) = delete;
+	};
+	struct ScopedRenderer
+	{
+		pl_renderer renderer = nullptr;
+		explicit ScopedRenderer(pl_renderer r) : renderer(r) {}
+		~ScopedRenderer() { if (renderer) pl_renderer_destroy(&renderer); }
+		ScopedRenderer(const ScopedRenderer&) = delete;
+		ScopedRenderer& operator=(const ScopedRenderer&) = delete;
+	};
+	struct ScopedTex
+	{
+		pl_gpu gpu = nullptr;
+		pl_tex tex = nullptr;
+		ScopedTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+		~ScopedTex() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+		ScopedTex(const ScopedTex&) = delete;
+		ScopedTex& operator=(const ScopedTex&) = delete;
+	};
+	struct ScopedErHooks
+	{
+		ExtendedRange::Hooks hooks;
+		ScopedErHooks() = default;
+		~ScopedErHooks() { hooks.Release(); }
+		ScopedErHooks(const ScopedErHooks&) = delete;
+		ScopedErHooks& operator=(const ScopedErHooks&) = delete;
+	};
+	struct ScopedMixer
+	{
+		pl_gpu gpu = nullptr;
+		CrossfadeMix::Mixer mixer;
+		explicit ScopedMixer(pl_gpu g) : gpu(g) {}
+		~ScopedMixer() { if (gpu) mixer.Release(gpu); }
+		ScopedMixer(const ScopedMixer&) = delete;
+		ScopedMixer& operator=(const ScopedMixer&) = delete;
+	};
+
 	struct FadeResult
 	{
 		bool ok = false;
@@ -207,12 +259,15 @@ namespace CrossfadeMixTestsNs
 			l = pl_tex_create(gpu, &lp);
 			c = pl_tex_create(gpu, &cp);
 		};
-		pl_tex tl = nullptr, tc = nullptr, fl = nullptr, fc = nullptr;
-		planesTex(toPlanes, tl, tc);
-		planesTex(fromPlanes, fl, fc);
+		pl_tex tlRaw = nullptr, tcRaw = nullptr, flRaw = nullptr, fcRaw = nullptr;
+		planesTex(toPlanes, tlRaw, tcRaw);
+		ScopedTex tlGuard(gpu, tlRaw), tcGuard(gpu, tcRaw);
+		planesTex(fromPlanes, flRaw, fcRaw);
+		ScopedTex flGuard(gpu, flRaw), fcGuard(gpu, fcRaw);
 		pl_tex_params tp{}; tp.w = toPlanes.width; tp.h = toPlanes.height; tp.format = t10; tp.renderable = true; tp.host_readable = true;
 		tp.blit_dst = (t10->caps & PL_FMT_CAP_BLITTABLE) != 0;
-		pl_tex tt = pl_tex_create(gpu, &tp);
+		ScopedTex ttGuard(gpu, pl_tex_create(gpu, &tp));
+		pl_tex tl = tlGuard.tex, tc = tcGuard.tex, fl = flGuard.tex, fc = fcGuard.tex, tt = ttGuard.tex;
 		if (!tl || !tc || !fl || !fc || !tt) { result.error = "textures"; }
 		else
 		{
@@ -245,7 +300,8 @@ namespace CrossfadeMixTestsNs
 #if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
 			params.output_fbo_float32 = true;
 #endif
-			ExtendedRange::Hooks hooks;
+			ScopedErHooks hooksGuard;
+			ExtendedRange::Hooks& hooks = hooksGuard.hooks;
 			std::vector<const pl_hook*> list;
 			ExtendedRange::Decision decision{};
 			if (mode != 3)
@@ -271,7 +327,8 @@ namespace CrossfadeMixTestsNs
 			const float black[3] = { 0.0f, 0.0f, 0.0f };
 			pl_frame_clear(gpu, &out, black);
 			bool rendered = false;
-			CrossfadeMix::Mixer mixer;
+			ScopedMixer mixerGuard(gpu);
+			CrossfadeMix::Mixer& mixer = mixerGuard.mixer;
 			const pl_hook* late = decision.Active() && decision.LateRestore() ? hooks.LateRestore() : nullptr;
 			if (mode == 0)
 				rendered = pl_render_image(renderer, &to, &out, &params);
@@ -317,17 +374,16 @@ namespace CrossfadeMixTestsNs
 			}
 			else if (result.error.empty())
 				result.error = "render";
-			mixer.Release(gpu);
-			hooks.Release();
 		}
-		for (pl_tex* t : { &tl, &tc, &fl, &fc, &tt })
-			if (*t) pl_tex_destroy(gpu, t);
 		return result;
 	}
 
 	TEST_CLASS(CrossfadeMixGpuTests)
 	{
 	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(CrossfadeGpuKeepsBtbWtwOnARamp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(CrossfadeGpuKeepsBtbWtwOnARamp)
 		{
 			// A grey ramp with BTB and WTW columns, the path being left at half size, extended range on,
@@ -342,13 +398,21 @@ namespace CrossfadeMixTestsNs
 			// libplacebo's mixer is logged (it clipped BTB).
 			pl_log_params logParams{};
 			logParams.log_level = PL_LOG_NONE;
-			pl_log log = pl_log_create(PL_API_VER, &logParams);
+			ScopedLog logGuard(pl_log_create(PL_API_VER, &logParams));
 			std::string device;
 			const pl_d3d11_params deviceParams = ExtendedRangeGpuProbe::TestDeviceParams(&device);
 			Logger::WriteMessage(("GPU tests on: " + device + "\n").c_str());
-			pl_d3d11 d3d = pl_d3d11_create(log, &deviceParams);
-			Assert::IsNotNull(d3d, L"Could not create the libplacebo test device");
-			pl_renderer renderer = pl_renderer_create(log, d3d->gpu);
+			ScopedD3d11 d3dGuard(pl_d3d11_create(logGuard.log, &deviceParams));
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Gpu,
+				"CrossfadeGpuKeepsBtbWtwOnARamp",
+				d3dGuard.d3d != nullptr,
+				"Could not create the libplacebo test device"))
+				return;
+			pl_d3d11 d3d = d3dGuard.d3d;
+			ScopedRenderer rendererGuard(pl_renderer_create(logGuard.log, d3d->gpu));
+			pl_renderer renderer = rendererGuard.renderer;
+			Assert::IsNotNull(renderer, L"Could not create the libplacebo renderer");
 			const std::vector<int> codes = { 4, 16, 40, 64, 100, 300, 600, 900, 940, 980, 1019 };
 			const std::vector<int> fromCodes = { 16, 4, 64, 40, 300, 100, 900, 600, 980, 1019, 940 };
 			const ExtendedRangeGpuProbe::Planes to = ExtendedRangeGpuProbe::Greys(codes, 32, 16);
@@ -424,9 +488,6 @@ namespace CrossfadeMixTestsNs
 				}
 				Assert::IsTrue(vp.columns[0] < vp.columns[3] && vp.columns[10] > vp.columns[8], W("BTB/WTW kept by the VP mix: " + text).c_str());
 			}
-			pl_renderer_destroy(&renderer);
-			pl_d3d11_destroy(&d3d);
-			pl_log_destroy(&log);
 		}
 	};
 }

@@ -6,6 +6,8 @@
 #include <DebugLog.h>
 
 #include <atomic>
+#include <csignal>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -37,6 +39,23 @@ namespace
 
 	// Restores DebugLog's observer hook on scope exit so RingMutex()/Ring() are
 	// never invoked from static destructors during DLL_PROCESS_DETACH.
+	struct ScopedHandle
+	{
+		HANDLE h = INVALID_HANDLE_VALUE;
+		explicit ScopedHandle(HANDLE handle) : h(handle) {}
+		~ScopedHandle() { Close(); }
+		void Close()
+		{
+			if (h != INVALID_HANDLE_VALUE && h != nullptr)
+			{
+				CloseHandle(h);
+				h = INVALID_HANDLE_VALUE;
+			}
+		}
+		ScopedHandle(const ScopedHandle&) = delete;
+		ScopedHandle& operator=(const ScopedHandle&) = delete;
+	};
+
 	struct LogRingScope
 	{
 		LogRingScope() { CrashState::InstallLogRing(); }
@@ -86,10 +105,18 @@ namespace VideoProcessorTest
 			LogRingScope logRing;
 			DebugLog::Log("crash state test marker %d", 42);
 			{
+				std::atomic<int> ticks{ 0 };
 				CrashState::Recorder recorder;
 				recorder.SetValue("build", "test build");
-				Assert::IsTrue(recorder.Start(folder, [] { return CrashState::RecentLines(5000, 300); }, 100));
-				Sleep(350);
+				Assert::IsTrue(recorder.Start(folder, [&ticks]
+				{
+					ticks.fetch_add(1, std::memory_order_release);
+					return CrashState::RecentLines(5000, 300);
+				}, 100));
+				const ULONGLONG tickStart = GetTickCount64();
+				while (ticks.load(std::memory_order_acquire) < 2 && GetTickCount64() - tickStart < 3000)
+					Sleep(10);
+				Assert::IsTrue(ticks.load(std::memory_order_acquire) >= 2, L"at least two periodic writes completed");
 				const std::string text = Read(recorder.LivePath());
 				Assert::IsTrue(text.find("build: test build") != std::string::npos, L"the state values are written");
 				Assert::IsTrue(text.find("crash state test marker 42") != std::string::npos,
@@ -116,20 +143,21 @@ namespace VideoProcessorTest
 		// have its live state filed as a crash by another instance's start.
 		TEST_METHOD(UnlockedInstanceIsNeverKeptAsAFalseCrash)
 		{
+			LogRingScope logRing;
 			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("unlocked");
 			const std::string& folder = tempDir.path;
 			const unsigned long id = 4242;
 			// Something else holds the lock name exclusively: the recorder cannot take it.
 			const std::string lockPath = folder + "\\" + CrashState::InstanceFileName(id, ".lock");
-			const HANDLE blocker = CreateFileA(lockPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-				FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-			Assert::IsTrue(blocker != INVALID_HANDLE_VALUE);
+			ScopedHandle blocker(CreateFileA(lockPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+				FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr));
+			Assert::IsTrue(blocker.h != INVALID_HANDLE_VALUE);
 			CrashState::Recorder recorder;
 			Assert::IsTrue(recorder.Start(folder, {}, 100, id));
 			Assert::IsFalse(recorder.InstanceLocked(), L"the lock failure is reported");
 			Assert::IsTrue(recorder.LivePath().find(".unlocked.txt") != std::string::npos);
 			Assert::IsTrue(Exists(recorder.LivePath()), L"the state is still written");
-			CloseHandle(blocker);   // the lock name is now free: the running instance looks gone
+			blocker.Close();   // the lock name is now free: the running instance looks gone
 			Assert::IsTrue(CrashState::PreserveLeftover(folder).empty(),
 				L"another start does not take the running, unlocked instance's state for a crash");
 			Assert::IsTrue(CrashState::KeptNumbers(folder).empty());
@@ -142,11 +170,17 @@ namespace VideoProcessorTest
 		// crash with the recent lines of the last periodic write.
 		TEST_METHOD(HandlerWriteDoesNotBlockOnAHeldWriterLock)
 		{
+			LogRingScope logRing;
 			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("handler");
 			const std::string& folder = tempDir.path;
 			std::atomic<bool> block{ false };
 			std::atomic<bool> entered{ false };
 			CrashState::Recorder recorder;
+			struct UnblockGuard
+			{
+				std::atomic<bool>& b;
+				~UnblockGuard() { b.store(false); }
+			} unblock{ block };
 			Assert::IsTrue(recorder.Start(folder, [&]
 			{
 				if (block.load())
@@ -226,6 +260,7 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(MinidumpIsWrittenBesideTheState)
 		{
+			LogRingScope logRing;
 			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("dump");
 			const std::string& folder = tempDir.path;
 			CrashState::Recorder recorder;
@@ -240,19 +275,35 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(DoubleInstallCrashHandlerDoesNotSelfChain)
 		{
+			using AbortSignalHandler = void(__cdecl*)(int);
 			const LPTOP_LEVEL_EXCEPTION_FILTER origFilter = SetUnhandledExceptionFilter(nullptr);
 			SetUnhandledExceptionFilter(origFilter);
 			const std::terminate_handler origTerminate = std::get_terminate();
+			const AbortSignalHandler origAbort = std::signal(SIGABRT, SIG_DFL);
+			if (origAbort != SIG_ERR)
+				std::signal(SIGABRT, origAbort);
+			const unsigned int origAbortBehavior = _set_abort_behavior(0, 0);
+			const _invalid_parameter_handler origInvalidParam = _get_invalid_parameter_handler();
+			const _purecall_handler origPurecall = _get_purecall_handler();
 			struct RestoreHandlers
 			{
 				LPTOP_LEVEL_EXCEPTION_FILTER filter;
 				std::terminate_handler terminate;
+				AbortSignalHandler abortHandler;
+				unsigned int abortBehavior;
+				_invalid_parameter_handler invalidParam;
+				_purecall_handler purecall;
 				~RestoreHandlers()
 				{
 					SetUnhandledExceptionFilter(filter);
 					std::set_terminate(terminate);
+					if (abortHandler != SIG_ERR)
+						std::signal(SIGABRT, abortHandler);
+					_set_abort_behavior(abortBehavior, _CALL_REPORTFAULT);
+					_set_invalid_parameter_handler(invalidParam);
+					_set_purecall_handler(purecall);
 				}
-			} restore{ origFilter, origTerminate };
+			} restore{ origFilter, origTerminate, origAbort, origAbortBehavior, origInvalidParam, origPurecall };
 
 			CrashState::Recorder recorder;
 			recorder.InstallCrashHandler();

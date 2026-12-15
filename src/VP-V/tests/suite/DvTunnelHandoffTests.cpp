@@ -185,6 +185,12 @@ namespace Tests
 		TEST_METHOD(UnmeasuredRateIsShownAsAssumedAndTheWindowIsUnchanged)
 		{
 			const std::string site = "DV tunnel hand-off window";
+			GeneralRate::MarkMeasured(site.c_str());
+			struct AssumedRateGuard
+			{
+				const char* siteName;
+				~AssumedRateGuard() { GeneralRate::MarkMeasured(siteName); }
+			} rateGuard{ site.c_str() };
 			const double fallbackHz = 24000.0 / 1001.0;
 			auto entries = [&site]()
 			{

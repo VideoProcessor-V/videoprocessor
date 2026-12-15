@@ -6,12 +6,11 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/modules/repair/grain_split/ResidualCameraAlign.h>
-#if defined(_WIN64)
+#include <VP-V/modules/repair/grain_split/GrainCameraRefine.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <libplacebo/d3d11.h>
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
-#endif
 
 #include <cmath>
 #include <cstdint>
@@ -348,16 +347,50 @@ namespace VideoProcessorTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GlslTextCompilesOnWarpAndMatchesPrevPixelExactOnNonSymmetricHomography)
 		{
-#if defined(_WIN64)
+			struct ScopedPlLog
+			{
+				pl_log h = nullptr;
+				explicit ScopedPlLog(pl_log p) : h(p) {}
+				~ScopedPlLog() { if (h) pl_log_destroy(&h); }
+				ScopedPlLog(const ScopedPlLog&) = delete;
+				ScopedPlLog& operator=(const ScopedPlLog&) = delete;
+			};
+			struct ScopedPlD3d11
+			{
+				pl_d3d11 h = nullptr;
+				explicit ScopedPlD3d11(pl_d3d11 p) : h(p) {}
+				~ScopedPlD3d11() { if (h) pl_d3d11_destroy(&h); }
+				ScopedPlD3d11(const ScopedPlD3d11&) = delete;
+				ScopedPlD3d11& operator=(const ScopedPlD3d11&) = delete;
+			};
+			struct ScopedPlDispatch
+			{
+				pl_dispatch h = nullptr;
+				explicit ScopedPlDispatch(pl_dispatch p) : h(p) {}
+				~ScopedPlDispatch() { if (h) pl_dispatch_destroy(&h); }
+				ScopedPlDispatch(const ScopedPlDispatch&) = delete;
+				ScopedPlDispatch& operator=(const ScopedPlDispatch&) = delete;
+			};
+			struct ScopedPlTex
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				ScopedPlTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~ScopedPlTex() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+				ScopedPlTex(const ScopedPlTex&) = delete;
+				ScopedPlTex& operator=(const ScopedPlTex&) = delete;
+			};
+
 			pl_log_params lp{};
 			lp.log_level = PL_LOG_NONE;
-			pl_log log = pl_log_create(PL_API_VER, &lp);
+			ScopedPlLog log(pl_log_create(PL_API_VER, &lp));
+			Assert::IsNotNull(log.h);
 			const pl_d3d11_params d3dParams = ExtendedRangeGpuProbe::TestDeviceParams();
-			pl_d3d11 d3d = pl_d3d11_create(log, &d3dParams);
-			Assert::IsNotNull(d3d, L"Could not create D3D11 WARP device");
-			pl_gpu gpu = d3d->gpu;
-			pl_dispatch dispatch = pl_dispatch_create(log, gpu);
-			Assert::IsNotNull(dispatch);
+			ScopedPlD3d11 d3d(pl_d3d11_create(log.h, &d3dParams));
+			Assert::IsNotNull(d3d.h, L"Could not create D3D11 WARP device");
+			pl_gpu gpu = d3d.h->gpu;
+			ScopedPlDispatch dispatch(pl_dispatch_create(log.h, gpu));
+			Assert::IsNotNull(dispatch.h);
 
 			const int w = 64, h = 48;
 			CameraModel::CameraMotion rec;
@@ -386,8 +419,8 @@ namespace VideoProcessorTest
 			Assert::IsNotNull(fmt32);
 			pl_tex_params tp{};
 			tp.w = w; tp.h = h; tp.format = fmt32; tp.renderable = true; tp.host_readable = true;
-			pl_tex target = pl_tex_create(gpu, &tp);
-			Assert::IsNotNull(target);
+			ScopedPlTex target(gpu, pl_tex_create(gpu, &tp));
+			Assert::IsNotNull(target.tex);
 
 			const std::string header = ResidualCameraAlign::GlslText(true);
 			const pl_shader_var vars[3] = {
@@ -411,29 +444,21 @@ namespace VideoProcessorTest
 				color = vec4(out_prev.x, out_prev.y, used_cam ? 1.0 : 0.0, 1.0);
 			)GLSL";
 
-			pl_shader sh = pl_dispatch_begin(dispatch);
+			pl_shader sh = pl_dispatch_begin(dispatch.h);
 			const bool compiled = pl_shader_custom(sh, &cs);
 			pl_dispatch_params dpOut{};
 			dpOut.shader = &sh;
-			dpOut.target = target;
-			const bool dispatched = compiled && pl_dispatch_finish(dispatch, &dpOut);
+			dpOut.target = target.tex;
+			const bool dispatched = compiled && pl_dispatch_finish(dispatch.h, &dpOut);
 			pl_gpu_finish(gpu);
 
-			std::vector<float> rgba(static_cast<size_t>(w) * h * 4u, 0.0f);
-			if (dispatched)
-			{
-				pl_tex_transfer_params dl{};
-				dl.tex = target;
-				dl.ptr = rgba.data();
-				Assert::IsTrue(pl_tex_download(gpu, &dl));
-			}
-
-			pl_tex_destroy(gpu, &target);
-			pl_dispatch_destroy(&dispatch);
-			pl_d3d11_destroy(&d3d);
-			pl_log_destroy(&log);
-
 			Assert::IsTrue(compiled && dispatched, L"ResidualCameraAlign::GlslText(true) failed to compile or dispatch on WARP");
+
+			std::vector<float> rgba(static_cast<size_t>(w) * h * 4u, 0.0f);
+			pl_tex_transfer_params dl{};
+			dl.tex = target.tex;
+			dl.ptr = rgba.data();
+			Assert::IsTrue(pl_tex_download(gpu, &dl));
 
 			// 1. Non-camera block negative control (top-left 16x16 where is_cam == false): returns measured_prev untouched:
 			{
@@ -466,7 +491,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(maxCoordErr < 1e-3,
 				(L"S5-M1: GlslText(true) rca_prev_pixel diverged from CPU PrevPixelExact on non-symmetric homography (row-vs-column-major mat3 bug!): maxCoordErr=" +
 					std::to_wstring(maxCoordErr)).c_str());
-#endif
 		}
 
 		// GLV-10 regression test (CPU):
@@ -596,6 +620,262 @@ namespace VideoProcessorTest
 			// Negative control: unmasked picture {0, 0, 64, 64} pulls 500.0f top-bar sentinel into y = 16..19.
 			Assert::AreEqual(500.0f, lbOutUnmasked.At(32, 16), 1e-5f,
 				L"negative control: unmasked full-frame picture pulls top-bar sentinel into active row 16");
+		}
+	
+		BEGIN_TEST_METHOD_ATTRIBUTE(GrainCameraRefineGlslCompilesOnWarpAndMatchesCpuAcrossTrustNanAndDisabled)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GrainCameraRefineGlslCompilesOnWarpAndMatchesCpuAcrossTrustNanAndDisabled)
+		{
+			struct ScopedPlLog
+			{
+				pl_log h = nullptr;
+				explicit ScopedPlLog(pl_log p) : h(p) {}
+				~ScopedPlLog() { if (h) pl_log_destroy(&h); }
+				ScopedPlLog(const ScopedPlLog&) = delete;
+				ScopedPlLog& operator=(const ScopedPlLog&) = delete;
+			};
+			struct ScopedPlD3d11
+			{
+				pl_d3d11 h = nullptr;
+				explicit ScopedPlD3d11(pl_d3d11 p) : h(p) {}
+				~ScopedPlD3d11() { if (h) pl_d3d11_destroy(&h); }
+				ScopedPlD3d11(const ScopedPlD3d11&) = delete;
+				ScopedPlD3d11& operator=(const ScopedPlD3d11&) = delete;
+			};
+			struct ScopedPlDispatch
+			{
+				pl_dispatch h = nullptr;
+				explicit ScopedPlDispatch(pl_dispatch p) : h(p) {}
+				~ScopedPlDispatch() { if (h) pl_dispatch_destroy(&h); }
+				ScopedPlDispatch(const ScopedPlDispatch&) = delete;
+				ScopedPlDispatch& operator=(const ScopedPlDispatch&) = delete;
+			};
+			struct ScopedPlTex
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				ScopedPlTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~ScopedPlTex() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+				ScopedPlTex(const ScopedPlTex&) = delete;
+				ScopedPlTex& operator=(const ScopedPlTex&) = delete;
+			};
+
+			pl_log_params lp{};
+			lp.log_level = PL_LOG_NONE;
+			ScopedPlLog log(pl_log_create(PL_API_VER, &lp));
+			Assert::IsNotNull(log.h);
+			const pl_d3d11_params d3dParams = ExtendedRangeGpuProbe::TestDeviceParams();
+			ScopedPlD3d11 d3d(pl_d3d11_create(log.h, &d3dParams));
+			Assert::IsNotNull(d3d.h, L"Could not create D3D11 WARP device");
+			pl_gpu gpu = d3d.h->gpu;
+			ScopedPlDispatch dispatch(pl_dispatch_create(log.h, gpu));
+			Assert::IsNotNull(dispatch.h);
+
+			Assert::AreEqual(std::string(), GrainCameraRefine::GlslText(false), L"GlslText(false) emits empty string");
+
+			constexpr int gw = 4, gh = 3, bs = 16;
+			constexpr size_t nBlk = static_cast<size_t>(gw * gh);
+			CameraModel::CameraMotion rec;
+			rec.seq = 31;
+			rec.valid = true;
+			rec.reason = CameraModel::Reason::Ok;
+			rec.confidence = 0.775; // partial smoothstep weight (~0.844) on first update capped by rateLimit=0.25 -> weight < 1.0 exercises Blend!
+			rec.picture = { 0, 0, gw * bs, gh * bs };
+			auto bd = std::make_shared<CameraModel::BlockData>();
+			bd->gridW = gw;
+			bd->gridH = gh;
+			bd->blockSize = static_cast<double>(bs);
+			bd->absThresholdPx = 0.75f;
+			bd->relThreshold = 0.10f;
+			bd->label.assign(nBlk, static_cast<uint8_t>(CameraModel::Label::Camera));
+			bd->modelX.resize(nBlk, 0.0f);
+			bd->modelY.resize(nBlk, 0.0f);
+			bd->resX.assign(nBlk, 0.1f);
+			bd->resY.assign(nBlk, 0.0f);
+
+			std::vector<float> camTexels(nBlk * 4u, 0.0f);
+			for (int by = 0; by < gh; ++by)
+			{
+				for (int bx = 0; bx < gw; ++bx)
+				{
+					const size_t idx = static_cast<size_t>(by * gw + bx);
+					bd->modelX[idx] = 6.0f + 1.5f * static_cast<float>(bx);
+					bd->modelY[idx] = -3.0f + 1.25f * static_cast<float>(by);
+					if (by == 1 && (bx == 0 || bx == 1))
+						bd->label[idx] = static_cast<uint8_t>(CameraModel::Label::Object);
+					else if (by == 2 && bx == 3)
+						bd->label[idx] = static_cast<uint8_t>(CameraModel::Label::Overlay);
+					camTexels[idx * 4u + 0u] = bd->modelX[idx];
+					camTexels[idx * 4u + 1u] = bd->modelY[idx];
+					camTexels[idx * 4u + 2u] = 0.1f;
+					camTexels[idx * 4u + 3u] = static_cast<float>(bd->label[idx]);
+				}
+			}
+			rec.blocks = bd;
+
+			const float nanF = std::numeric_limits<float>::quiet_NaN();
+			const float infF = std::numeric_limits<float>::infinity();
+			// Per-block `todays` vectors covering trusted, untrusted (0,0), NaN, +Inf/-Inf on both Camera and Object/Overlay blocks:
+			std::vector<float> todaysRgba(nBlk * 4u, 0.0f);
+			auto setTodays = [&](int bx, int by, float tx, float ty) {
+				const size_t idx = static_cast<size_t>(by * gw + bx);
+				todaysRgba[idx * 4u + 0u] = tx;
+				todaysRgba[idx * 4u + 1u] = ty;
+			};
+			setTodays(0, 0, 4.0f, -2.0f);     // trusted Camera
+			setTodays(1, 0, 0.0f, 0.0f);      // untrusted Camera
+			setTodays(2, 0, nanF, -1.5f);     // NaN on Camera -> sanitized to (0, 0) before Blend!
+			setTodays(3, 0, infF, -infF);     // +-Inf on Camera -> sanitized to (0, 0) before Blend!
+			setTodays(0, 1, 3.25f, 1.75f);    // trusted Object -> uncompensated (c - todays)
+			setTodays(1, 1, nanF, infF);      // NaN/+Inf on Object -> uncompensated, sanitized to c
+			setTodays(2, 1, -2.5f, 0.5f);     // trusted Camera
+			setTodays(3, 1, 0.0f, 0.0f);      // untrusted Camera
+			setTodays(0, 2, 1.0f, -1.0f);     // trusted Camera
+			setTodays(1, 2, -infF, 2.0f);     // -Inf on Camera
+			setTodays(2, 2, 0.5f, nanF);      // NaN.y on Camera
+			setTodays(3, 2, 2.25f, -0.75f);   // trusted Overlay -> uncompensated (c - todays)
+
+			const pl_fmt fmtSampled = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+			const pl_fmt fmtTarget = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(fmtSampled);
+			Assert::IsNotNull(fmtTarget);
+
+			pl_tex_params tpCam{};
+			tpCam.w = gw; tpCam.h = gh; tpCam.format = fmtSampled; tpCam.sampleable = true; tpCam.initial_data = camTexels.data();
+			ScopedPlTex camTex(gpu, pl_tex_create(gpu, &tpCam));
+			Assert::IsNotNull(camTex.tex);
+
+			pl_tex_params tpTodays{};
+			tpTodays.w = gw; tpTodays.h = gh; tpTodays.format = fmtSampled; tpTodays.sampleable = true; tpTodays.initial_data = todaysRgba.data();
+			ScopedPlTex todaysTex(gpu, pl_tex_create(gpu, &tpTodays));
+			Assert::IsNotNull(todaysTex.tex);
+
+			pl_tex_params tpOut{};
+			tpOut.w = gw; tpOut.h = gh; tpOut.format = fmtTarget; tpOut.renderable = true; tpOut.host_readable = true;
+			ScopedPlTex target(gpu, pl_tex_create(gpu, &tpOut));
+			Assert::IsNotNull(target.tex);
+
+			const std::string header = std::string(CameraModel::CameraFieldVectorGlsl()) + "\n" + GrainCameraRefine::GlslText(true);
+
+			// Test 3 modes: (0) Blend weight = 0.50 (2 updates at rateLimit=0.25), (1) Full Model weight = 1.0 (confidence=0.98, 6 updates), (2) camera_enabled = 0 (camera_usable = 0 negative control).
+			for (int mode = 0; mode < 3; ++mode)
+			{
+				CameraModel::Policy pol = CameraModel::PolicyFor(CameraModel::Consumer::GrainMap);
+				pol.enabled = (mode != 2);
+				CameraModel::BlendState st;
+				CameraModel::CameraMotion modeRec = rec;
+				if (mode == 0)
+				{
+					modeRec.confidence = 0.98;
+					st.Update(pol, &modeRec);
+					st.Update(pol, &modeRec); // weight == 0.50 (Choice::Blend)
+				}
+				else if (mode == 1)
+				{
+					modeRec.confidence = 0.98;
+					for (int u = 0; u < 6; ++u)
+						st.Update(pol, &modeRec); // weight == 1.00 (Choice::Model)
+				}
+				const CameraModel::AccessorConstants ak = CameraModel::MakeAccessorConstants(pol, st, &modeRec);
+				if (mode == 2)
+					Assert::AreEqual(0, ak.enabled, L"disabled policy produces camera_enabled == 0");
+				else
+					Assert::AreEqual(1, ak.enabled, L"enabled policy produces camera_enabled == 1");
+
+				const int camEnabled = ak.enabled;
+				const float camWeight = ak.weight;
+				const int camPrefer = ak.prefer;
+				const float camAbsThr = ak.absThr;
+				const float camRelThr = ak.relThr;
+				const int camGrid[2] = { gw, gh };
+
+				pl_shader_desc descs[2]{};
+				descs[0].desc.name = "camera_model";
+				descs[0].desc.type = PL_DESC_SAMPLED_TEX;
+				descs[0].binding.object = camTex.tex;
+				descs[1].desc.name = "u_todays_tex";
+				descs[1].desc.type = PL_DESC_SAMPLED_TEX;
+				descs[1].binding.object = todaysTex.tex;
+
+				const pl_shader_var vars[6] = {
+					{ pl_var_int("camera_enabled"), &camEnabled, true },
+					{ pl_var_float("camera_weight"), &camWeight, true },
+					{ pl_var_int("camera_prefer"), &camPrefer, true },
+					{ pl_var_float("camera_abs_thr"), &camAbsThr, true },
+					{ pl_var_float("camera_rel_thr"), &camRelThr, true },
+					{ pl_var_ivec2("camera_grid"), camGrid, true },
+				};
+
+				pl_custom_shader cs{};
+				cs.description = "GrainCameraRefine::GlslText(true) + CameraFieldVectorGlsl WARP test";
+				cs.header = header.c_str();
+				cs.descriptors = descs;
+				cs.num_descriptors = 2;
+				cs.variables = vars;
+				cs.num_variables = 6;
+				cs.input = PL_SHADER_SIG_NONE;
+				cs.output = PL_SHADER_SIG_COLOR;
+				cs.body = R"GLSL(
+					ivec2 b = ivec2(gl_FragCoord.xy);
+					vec2 c = (vec2(b) + vec2(0.5)) * 16.0;
+					vec2 todays = texelFetch(u_todays_tex, b, 0).xy;
+					bool comp = false;
+					vec2 prevC = gcr_prev_centre(b, c, todays, comp);
+					color = vec4(prevC.x, prevC.y, comp ? 1.0 : 0.0, 1.0);
+				)GLSL";
+
+				pl_shader sh = pl_dispatch_begin(dispatch.h);
+				const bool compiled = pl_shader_custom(sh, &cs);
+				pl_dispatch_params dpOut{};
+				dpOut.shader = &sh;
+				dpOut.target = target.tex;
+				const bool dispatched = compiled && pl_dispatch_finish(dispatch.h, &dpOut);
+				pl_gpu_finish(gpu);
+				Assert::IsTrue(compiled && dispatched, L"CameraFieldVectorGlsl + GrainCameraRefine::GlslText(true) must compile and run on WARP");
+
+				std::vector<float> rgba(nBlk * 4u, 0.0f);
+				pl_tex_transfer_params dl{};
+				dl.tex = target.tex;
+				dl.ptr = rgba.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+
+				for (int by = 0; by < gh; ++by)
+				{
+					for (int bx = 0; bx < gw; ++bx)
+					{
+						const size_t idx = static_cast<size_t>(by * gw + bx);
+						const float rawTx = todaysRgba[idx * 4u + 0u];
+						const float rawTy = todaysRgba[idx * 4u + 1u];
+						const bool bothFinite = CameraModel::IsFiniteBits(static_cast<double>(rawTx)) &&
+							CameraModel::IsFiniteBits(static_cast<double>(rawTy));
+						float tx = bothFinite ? rawTx : 0.0f;
+						float ty = bothFinite ? rawTy : 0.0f;
+						bool expComp = false;
+						if (CameraModel::ModelUsable(pol, &modeRec))
+						{
+							float ox = tx, oy = ty;
+							const CameraModel::Choice ch = CameraModel::FieldVector(pol, st, &modeRec, bx, by, false, tx, ty, ox, oy);
+							if ((ch == CameraModel::Choice::Model || ch == CameraModel::Choice::Blend) &&
+								CameraModel::IsFiniteBits(static_cast<double>(ox)) && CameraModel::IsFiniteBits(static_cast<double>(oy)))
+							{
+								expComp = true;
+								tx = ox;
+								ty = oy;
+							}
+						}
+						const float cx = (static_cast<float>(bx) + 0.5f) * 16.0f;
+						const float cy = (static_cast<float>(by) + 0.5f) * 16.0f;
+						Assert::IsTrue(CameraModel::IsFiniteBits(static_cast<double>(rgba[idx * 4u + 0u])) &&
+							CameraModel::IsFiniteBits(static_cast<double>(rgba[idx * 4u + 1u])),
+							L"gcr_prev_centre output must remain strictly finite under NaN/Inf todays vectors");
+						Assert::AreEqual(expComp ? 1.0f : 0.0f, rgba[idx * 4u + 2u], 1e-6f, L"gcr_prev_centre compensated flag mismatch");
+						Assert::AreEqual(cx - tx, rgba[idx * 4u + 0u], 1e-4f, L"gcr_prev_centre.x CPU/GPU parity");
+						Assert::AreEqual(cy - ty, rgba[idx * 4u + 1u], 1e-4f, L"gcr_prev_centre.y CPU/GPU parity");
+					}
+				}
+			}
 		}
 	};
 }

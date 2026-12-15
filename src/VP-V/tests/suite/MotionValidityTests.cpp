@@ -88,21 +88,27 @@ namespace MotionValidityTest
 		TEST_METHOD(AConfirmedCutRefusesThePairEndingOnItAndIsCounted)
 		{
 			auto& reader = MotionValidity::State::ConfirmedCutReader();
-			const MotionValidity::State::ConfirmedCutFn before = reader.load();
+			struct ConfirmedCutReaderRestore
+			{
+				std::atomic<MotionValidity::State::ConfirmedCutFn>& target;
+				MotionValidity::State::ConfirmedCutFn saved;
+				explicit ConfirmedCutReaderRestore(std::atomic<MotionValidity::State::ConfirmedCutFn>& r)
+					: target(r), saved(r.load()) {}
+				~ConfirmedCutReaderRestore() { target.store(saved); }
+			} restore(reader);
 			MotionValidity::State state;
 			reader.store(&CutAtFive);
 			const bool cutPair = state.PairValidAt(4, 5);
 			const bool nextPair = state.PairValidAt(5, 6);
 			const bool farPair = state.PairValidAt(4, 6);
 			const uint64_t refusals = state.ConfirmedCutRefusals();
-			reader.store(before);
+			reader.store(restore.saved);
 			Assert::IsFalse(cutPair, L"the pair across the confirmed cut is refused");
 			Assert::IsTrue(nextPair, L"the pair after the cut is valid");
 			Assert::IsFalse(farPair, L"adjacency refuses first (not counted as a cut refusal)");
 			Assert::AreEqual(1ull, static_cast<unsigned long long>(refusals), L"one refusal, counted");
 			reader.store(nullptr);
 			Assert::IsTrue(state.PairValidAt(4, 5), L"no reader: the cut seam refuses nothing");
-			reader.store(before);
 		}
 
 		TEST_METHOD(SpanStatusIsValidForSpansOfOneTwoAndAGopWithoutChange)
@@ -380,7 +386,31 @@ namespace MotionValidityTest
 					if ((i & 63) == 0) std::this_thread::yield();
 				}
 			};
-			std::thread render([&]
+			struct StressThreadsStopJoinGuard
+			{
+				std::atomic<bool>& stopFlag;
+				std::thread render;
+				std::thread producer;
+				std::thread capture;
+				std::thread ui;
+				void Finish()
+				{
+					if (capture.joinable()) capture.join();
+					if (ui.joinable()) ui.join();
+					stopFlag.store(true, std::memory_order_release);
+					if (render.joinable()) render.join();
+					if (producer.joinable()) producer.join();
+				}
+				~StressThreadsStopJoinGuard()
+				{
+					stopFlag.store(true, std::memory_order_release);
+					if (capture.joinable()) capture.join();
+					if (ui.joinable()) ui.join();
+					if (render.joinable()) render.join();
+					if (producer.joinable()) producer.join();
+				}
+			} threads{ stop };
+			threads.render = std::thread([&]
 			{
 				uint64_t sequence = 1;
 				uint64_t seen = state.Epoch();
@@ -399,7 +429,7 @@ namespace MotionValidityTest
 					std::this_thread::yield();
 				}
 			});
-			std::thread producer([&]
+			threads.producer = std::thread([&]
 			{
 				MotionValidity::ConsumerGate gate;
 				uint64_t from = 1000000;
@@ -414,13 +444,9 @@ namespace MotionValidityTest
 					std::this_thread::yield();
 				}
 			});
-			std::thread capture(invalidator, Cause::Gap, Cause::DriftDrop);
-			std::thread ui(invalidator, Cause::Resync, Cause::QueueReset);
-			capture.join();
-			ui.join();
-			stop.store(true, std::memory_order_release);
-			render.join();
-			producer.join();
+			threads.capture = std::thread(invalidator, Cause::Gap, Cause::DriftDrop);
+			threads.ui = std::thread(invalidator, Cause::Resync, Cause::QueueReset);
+			threads.Finish();
 
 			Assert::AreEqual(0ull, staleAccepted.load());
 			Assert::IsTrue(checks.load() > 0);

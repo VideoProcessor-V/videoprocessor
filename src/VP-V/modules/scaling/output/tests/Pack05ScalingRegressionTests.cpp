@@ -18,6 +18,14 @@
 #include <VP-V/modules/scaling/shared/HybridBlend.h>
 #include <VP-V/modules/scaling/shared/ScalerGeometry.h>
 #include <VP-V/modules/scaling/shared/ScalerPass.h>
+#include <VP-V/core/Products.h>
+#include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/hub/CurrentFrame.h>
+#include <VP-V/core/hub/ExtensionHub.h>
+#include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/input/source_analysis/identity/SourceIdProduct.h>
+#include <VP-V/modules/scaling/output/AdaptiveDownscaleStage.h>
 
 #include <algorithm>
 #include <clocale>
@@ -379,8 +387,10 @@ imageStore(out_img, p, vec4(out0, out1, out2, out3));
 			// T3-AUD-08: Run Frame 1 on Device A, destroy Device A WITHOUT calling mod.Release(),
 			// then bind fresh Device B P10g texture (as Stage::Register does) BEFORE Frame 1 on Device B:
 			// ForgetGpuHandles(true) must clear Device A handles while preserving Device B's fresh P10g binding.
+			TargetLutGpuFixture devB;
 			AdaptiveDownscale::Module mod;
-			struct ModGuard { AdaptiveDownscale::Module& m; ~ModGuard() { m.Release(); } } mg{ mod };
+			bool modOnDevB = false;
+			struct ModGuard { AdaptiveDownscale::Module& m; bool& onB; ~ModGuard() { if (onB) m.Release(); } } mg{ mod, modOnDevB };
 
 			const int w = 64, h = 64, ow = 96, oh = 96;
 			auto renderOnDevice = [&](TargetLutGpuFixture& fx, uint64_t seq, bool bindP10g) {
@@ -443,23 +453,26 @@ imageStore(out_img, p, vec4(out0, out1, out2, out3));
 				pl_gpu_finish(gpu);
 			};
 
-			// Frame 1 on Device A (destroyed without calling mod.Release()!)
+			// Frame 1 on Device A (destroyed without calling mod.Release()!).
+			// Construct Device B while Device A is still alive to prevent Windows heap ABA address reuse
+			// (gpuB == gpuA would hide the cross-device recreate and crash inside ScalerPass::Polar).
 			{
 				TargetLutGpuFixture devA;
 				Assert::IsTrue(devA.Create());
 				renderOnDevice(devA, 1u, true);
 				Assert::IsTrue(mod.PublishedGrainUsed());
+				Assert::IsTrue(devB.Create());
+				Assert::IsTrue(devB.Gpu() != devA.Gpu(),
+					L"Device B must have a distinct pl_gpu handle from live Device A");
 			}
 			// Frame 1 on fresh Device B with freshly bound Device B P10g texture:
-			{
-				TargetLutGpuFixture devB;
-				Assert::IsTrue(devB.Create());
-				renderOnDevice(devB, 2u, true);
-				Assert::IsTrue(mod.PublishedGrainUsed(),
-					L"T3-AUD-08: Freshly bound Device B P10g must NOT be wiped by ForgetGpuHandles() on Frame 1 after GPU recreate");
-				// T-01: release mod while devB's pl_gpu is still alive (outer ModGuard::Release() becomes a no-op).
-				mod.Release();
-			}
+			modOnDevB = true;
+			renderOnDevice(devB, 2u, true);
+			Assert::IsTrue(mod.PublishedGrainUsed(),
+				L"T3-AUD-08: Freshly bound Device B P10g must NOT be wiped by ForgetGpuHandles() on Frame 1 after GPU recreate");
+			// T-01: release mod while devB's pl_gpu is still alive (outer ModGuard::Release() becomes a no-op).
+			mod.Release();
+			modOnDevB = false;
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(Pack05ShadersSSimMixedAxisHdrAndNlsActiveRangeGpu)
@@ -748,6 +761,373 @@ imageStore(out_img, p, vec4(out0, out1, out2, out3));
 				mT = (std::max)(mT, std::fabs(sW[ow] - sH[oh]));
 			}
 			Assert::IsTrue(mS > 0.005f && mT <= 1e-5f);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(LinearHdrPhysicsPhasePqEncodingAndResidualGrainGuardBranches)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LinearHdrPhysicsPhasePqEncodingAndResidualGrainGuardBranches)
+		{
+			// AUD04-G03: Compile and dispatch AD_PHYSICS_LINEAR perceptual PQ encoding on a real PQ HDR
+			// RGBA32F scene linearized by libplacebo (disable_linear_scaling = false -> PRE_KERNEL / POST_KERNEL
+			// see PL_COLOR_TRC_LINEAR with orig_color == PL_COLOR_TRC_PQ, so GuardTransfer selects rs_trc == 1.0 PQ
+			// and linear-light HDR [0.002, 0.008] dark toe + [10.0, 40.0] bright specular stay unclipped) across BOTH
+			// residualGrainGuard = false (!guard && usePhysicsLinear -> dedicated needRsCode uniform injection)
+			// and residualGrainGuard = true, plus quantStepNorm = 0.0f unset fallback.
+			TargetLutGpuFixture fx;
+			Assert::IsTrue(fx.Create(), L"WARP device required");
+			pl_gpu gpu = fx.Gpu();
+			std::string log;
+			Pack05ScopedLogCapture logCap(fx, &log);
+
+			pl_color_space pqColor{};
+			pqColor.primaries = PL_COLOR_PRIM_BT_2020;
+			pqColor.transfer = PL_COLOR_TRC_PQ;
+			pqColor.hdr.min_luma = PL_COLOR_HDR_BLACK;
+			pqColor.hdr.max_luma = 10000.0f;
+			const AdaptiveDownscale::GuardTransferParams pqTransfer = AdaptiveDownscale::GuardTransfer(pqColor);
+			Assert::AreEqual(1.0f, pqTransfer.mode, 1e-6f, L"PQ GuardTransfer must select mode 1 (ST 2084)");
+
+			pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(rgba32f, L"RGBA32F format required");
+
+			// Direct 128x128 -> 96x96 downscale (SAMPLER_DOWN -> use_linear = true -> PL_COLOR_TRC_LINEAR at PRE_KERNEL/POST_KERNEL)
+			// without a MAIN 2x user hook crop mismatch; faithfulOrtho = true selects orthogonal Lanczos r3 (avoids upstream
+			// libplacebo polar antiring (c + 0.1)^32 float32 overflow on linear HDR highlights > ~13.8 / ~2800 nits).
+			const int sw = 128, sh = 128, dw = 96, dh = 96;
+			std::vector<float> sceneData(static_cast<size_t>(sw) * sh * 4, 1.0f);
+			for (int y = 0; y < sh; ++y)
+				for (int x = 0; x < sw; ++x)
+				{
+					const float stripe = ((x / 8) & 1) ? 1.0f : 0.0f;
+					const double linearVal = (y < sh / 2)
+						? (0.002 + 0.006 * stripe)
+						: (10.0 + 30.0 * stripe);
+					const float pqVal = static_cast<float>(AdaptiveDownscale::GuardCode(pqTransfer, linearVal));
+					const size_t o = (static_cast<size_t>(y) * sw + x) * 4;
+					sceneData[o + 0] = pqVal;
+					sceneData[o + 1] = pqVal;
+					sceneData[o + 2] = pqVal;
+					sceneData[o + 3] = 1.0f;
+				}
+
+			auto makeTex = [&](int w, int h, const float* init, bool hostReadable) -> pl_tex
+			{
+				pl_tex_params tp{};
+				tp.w = w;
+				tp.h = h;
+				tp.format = rgba32f;
+				tp.sampleable = true;
+				tp.renderable = true;
+				tp.host_readable = hostReadable;
+				tp.initial_data = init;
+				return pl_tex_create(gpu, &tp);
+			};
+
+			Pack05ScalingTexGuard srcTex{ gpu, makeTex(sw, sh, sceneData.data(), false) };
+			Pack05ScalingTexGuard dstTex{ gpu, makeTex(dw, dh, nullptr, true) };
+			const int bw = sw / 16, bh = sh / 16;
+			std::vector<float> fieldData(static_cast<size_t>(bw) * bh * 4, 0.0f);
+			for (size_t i = 0; i < fieldData.size(); i += 4)
+			{
+				fieldData[i + 0] = 1.5f;
+				fieldData[i + 2] = 1.0f;
+			}
+			const float trustData[4] = { 1.0f, 1.0f, 0.0f, 1.0f };
+			Pack05ScalingTexGuard fieldTex{ gpu, makeTex(bw, bh, fieldData.data(), false) };
+			Pack05ScalingTexGuard trustTex{ gpu, makeTex(1, 1, trustData, false) };
+			Assert::IsTrue(srcTex.tex && dstTex.tex && fieldTex.tex && trustTex.tex);
+
+			auto runCase = [&](bool residualGuard, float qNorm) -> std::vector<float>
+			{
+				AdaptiveDownscale::Module mod;
+				struct ModGuard { AdaptiveDownscale::Module& m; ~ModGuard() { m.Release(); } } mg{ mod };
+				mod.SetCutSource([](uint64_t, uint64_t) {
+					AdaptiveDownscale::CutVerdict v;
+					v.state = AdaptiveDownscale::CutVerdict::State::Known;
+					v.cut = false;
+					return v;
+				});
+
+				AdaptiveDownscale::Settings st{};
+				st.grainMap = false;
+				st.faithfulOrtho = true;
+				st.cnnResidualStabilise = true;
+				st.residualGrainGuard = residualGuard;
+				st.float32Picture = true;
+				st.motionStrength = 1.0f;
+				st.motionSpeedLo = 10.0f;
+				st.motionSpeedHi = 80.0f;
+
+				std::vector<float> out(static_cast<size_t>(dw) * dh * 4, 0.0f);
+				for (uint64_t seq = 1; seq <= 2; ++seq)
+				{
+					mod.SetFrame(st, seq, 1.0f / 24.0f);
+					AdaptiveDownscale::Motion mo;
+					mo.field = fieldTex.tex;
+					mo.frameTrust = trustTex.tex;
+					mo.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+					mo.physicsPhase = true;
+					mo.shutterDuty = 0.5f;
+					mo.quantStepNorm = qNorm;
+					mod.SetMotion(mo);
+
+					pl_frame s = TargetLutGpuFixture::MakeRgbFrame(srcTex.tex);
+					s.repr.levels = PL_COLOR_LEVELS_FULL;
+					s.color = pqColor;
+					pl_frame d = TargetLutGpuFixture::MakeRgbFrame(dstTex.tex);
+					d.repr.levels = PL_COLOR_LEVELS_FULL;
+					d.color = pqColor;
+
+					const pl_hook* hooks[2] = { mod.Measure(), mod.Blend() };
+					pl_render_params rp = pl_render_fast_params;
+					rp.downscaler = &pl_filter_hermite;
+					rp.color_map_params = nullptr;
+					rp.peak_detect_params = nullptr;
+					rp.disable_linear_scaling = false;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+					rp.fbo_float32 = true;
+#endif
+					rp.dither_params = nullptr;
+					rp.error_diffusion = nullptr;
+					rp.sigmoid_params = nullptr;
+					rp.hooks = hooks;
+					rp.num_hooks = 2;
+					pl_renderer_reset_errors(fx.Renderer(), nullptr);
+					Assert::IsTrue(pl_render_image(fx.Renderer(), &s, &d, &rp));
+					const pl_render_errors errs = pl_renderer_get_errors(fx.Renderer());
+					Assert::IsTrue(errs.errors == 0 && errs.num_disabled_hooks == 0,
+						L"AD_PHYSICS_LINEAR shader must execute with zero render errors or disabled hooks");
+					pl_gpu_finish(gpu);
+					Assert::AreEqual(0ull, mod.Failures());
+				}
+				pl_tex_transfer_params xp{};
+				xp.tex = dstTex.tex;
+				xp.ptr = out.data();
+				Assert::IsTrue(pl_tex_download(gpu, &xp));
+				for (size_t i = 0; i < out.size(); i += 4)
+					for (int c = 0; c < 3; ++c)
+					{
+						Assert::IsTrue(std::isfinite(out[i + c]), L"AD_PHYSICS_LINEAR PQ output must be finite");
+						out[i + c] = static_cast<float>(AdaptiveDownscale::GuardLinear(pqTransfer, out[i + c]));
+					}
+				return out;
+			};
+
+			const std::vector<float> outNoGuard = runCase(false, 1.0f / 219.0f);
+			const std::vector<float> outWithGuard = runCase(true, 1.0f / 219.0f);
+			const std::vector<float> outZeroQuant = runCase(false, 0.0f);
+			Assert::IsTrue(log.find("[err]") == std::string::npos, L"libplacebo log must contain zero [err] lines");
+
+			auto verifyHdrScene = [&](const std::vector<float>& px)
+			{
+				float toeMin = 1e9f, toeMax = -1e9f, specMin = 1e9f, specMax = -1e9f;
+				for (int y = 0; y < dh; ++y)
+					for (int x = 0; x < dw; ++x)
+					{
+						const size_t o = (static_cast<size_t>(y) * dw + x) * 4;
+						for (int c = 0; c < 3; ++c)
+							Assert::IsTrue(std::isfinite(px[o + c]), L"AD_PHYSICS_LINEAR output must be finite");
+						if (y >= 4 && y < dh / 2 - 6)
+						{
+							toeMin = (std::min)(toeMin, px[o]);
+							toeMax = (std::max)(toeMax, px[o]);
+						}
+						else if (y >= dh / 2 + 6 && y < dh - 4)
+						{
+							specMin = (std::min)(specMin, px[o]);
+							specMax = (std::max)(specMax, px[o]);
+						}
+					}
+				Assert::IsTrue(toeMin >= 0.001f && toeMax <= 0.012f && (toeMax - toeMin) > 0.002f,
+					L"dark HDR toe [0.002, 0.008] must remain preserved and uncollapsed");
+				wchar_t specMsg[160] = {};
+				swprintf_s(specMsg, L"bright HDR specular [10.0, 40.0] must remain finite and preserved (specMin=%.4f specMax=%.4f)",
+					specMin, specMax);
+				Assert::IsTrue(specMin >= 5.0f && specMax <= 48.0f && (specMax - specMin) > 10.0f, specMsg);
+			};
+			verifyHdrScene(outNoGuard);
+			verifyHdrScene(outWithGuard);
+			verifyHdrScene(outZeroQuant);
+
+			// AdaptiveDownscale.cpp:954 forces fs.quantStep = 0.0f on PL_COLOR_TRC_LINEAR regardless of motion.quantStepNorm.
+			float maxLinearQuantFallbackDiff = 0.0f;
+			for (size_t i = 0; i < outNoGuard.size(); i += 4)
+				maxLinearQuantFallbackDiff = (std::max)(maxLinearQuantFallbackDiff, std::fabs(outNoGuard[i] - outZeroQuant[i]));
+			Assert::IsTrue(maxLinearQuantFallbackDiff <= 1e-6f,
+				L"PL_COLOR_TRC_LINEAR must force faithfulScaler quantStep fallback to 0.0f");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(StageRegisterQuantStepNormLimitedVsFullRangeRatio)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(StageRegisterQuantStepNormLimitedVsFullRangeRatio)
+		{
+			// AUD04-G03: CPU verification of AdaptiveDownscaleStage::Stage::Register scaling quantStepNorm
+			// and sigmaGradFloor by 876.0 on studio-limited P13 sources vs 1023.0 on full-range P13 sources
+			// (exact ratio 1023.0 / 876.0).
+			struct LocalMemoDemand final : public Vpv::Hub::ISkeletonModule, public Vpv::Skeleton::IExternalDemand
+			{
+				const void* targetHost = nullptr;
+				std::shared_ptr<VpSkeleton::SkeletonMemo> memo;
+				const char* Name() const override { return "test.pack05_quant_step_memo"; }
+				void* Query(const char* id) override
+				{
+					return (id && std::string(id) == Vpv::Skeleton::kExternalDemandQueryId)
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(this) : nullptr;
+				}
+				void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&,
+					const std::vector<VpSkeleton::ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				Vpv::Skeleton::FrameMemo MemoFor(const void* h, uint64_t seq) override
+				{
+					Vpv::Skeleton::FrameMemo fm;
+					if (h == targetHost && memo)
+					{
+						fm.memo = memo;
+						fm.host = h;
+						fm.seq = seq;
+					}
+					return fm;
+				}
+			};
+
+			int hostTag = 0;
+			struct ScopedHubCleanup
+			{
+				const void* host;
+				explicit ScopedHubCleanup(const void* h) : host(h) {}
+				~ScopedHubCleanup()
+				{
+					Vpv::Hub::ForgetCurrentFrame(host);
+					Vpv::Hub::ResetThisThreadFrameForTesting();
+					Vpv::Capture::SourcePlanes::Forget(host);
+					Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				}
+			} cleanup(&hostTag);
+
+			const float kQuantStepCodes = 4.0f;
+			SourceIdentity::Record idRec{};
+			idRec.flags = SourceIdentity::kFlagConsensusOn;
+			idRec.seq = 1;
+			idRec.maxAgeUs = 1000000;
+			idRec.bitDepthOrigin = 1;
+			idRec.quantStepCodes = kQuantStepCodes;
+			const SourceIdentity::Packed idPacked = SourceIdentity::Pack(idRec);
+
+			auto memo = std::make_shared<VpSkeleton::SkeletonMemo>();
+			memo->SetHost(&hostTag);
+			memo->SetRenderThread(std::this_thread::get_id());
+			memo->SetGpuDispatcherPresent(false);
+			memo->SetGpuBudget(false, 0);
+
+			VpSkeleton::OwnerFill idFill;
+			idFill.fill = [idPacked](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out)
+			{
+				out.bytes.assign(idPacked.bytes, idPacked.bytes + sizeof(idPacked.bytes));
+				return true;
+			};
+			Assert::IsTrue(memo->RegisterOwnerFill(VpSkeleton::kSourceIdentity, VpSkeleton::AcquireForm::Cpu,
+				"input/source_analysis/identity", idFill) == VpSkeleton::SkeletonMemo::Registration::Registered);
+			Assert::IsTrue(memo->RegisterOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu,
+				Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill())
+				== VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			LocalMemoDemand* demand = new LocalMemoDemand();
+			demand->targetHost = &hostTag;
+			demand->memo = memo;
+			Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(demand));
+
+			pl_fmt_t fakeFmt{};
+			fakeFmt.name = "r16";
+			pl_tex_t fakeLuma{};
+			fakeLuma.params.w = 1920;
+			fakeLuma.params.h = 1080;
+			fakeLuma.params.format = &fakeFmt;
+
+			AdaptiveDownscale::Settings st{};
+			st.grainMap = false;
+
+			auto runStageForLevels = [&](uint64_t seq, enum pl_color_levels levels, AdaptiveDownscale::Module& mod)
+			{
+				Vpv::Capture::SourcePlaneSet sp{};
+				sp.seq = seq;
+				sp.generation = 1;
+				sp.planes = 1;
+				sp.tex[0] = &fakeLuma;
+				sp.components[0] = 1;
+				sp.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				sp.repr.levels = levels;
+				sp.repr.bits.color_depth = 10;
+				sp.repr.bits.sample_depth = 16;
+				sp.fullRange = (levels == PL_COLOR_LEVELS_FULL);
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&hostTag, sp));
+
+				RendererExtension::FrameContext fc{};
+				fc.host = &hostTag;
+				fc.phase = RendererExtension::FramePhase::Begin;
+				fc.seq = static_cast<int64_t>(seq);
+				Vpv::Hub::RecordCurrentFrame(fc);
+
+				AdaptiveDownscaleStage::Stage stage(mod);
+				AdaptiveDownscaleStage::Host host;
+				host.fallbackFramePeriod = []() { return 1.0f / 24.0f; };
+				host.bitrate = [](double& q) { q = 1.0; return false; };
+				host.nlsMapping = []() { return NlsMaskMapping::Mapping(); };
+				host.ssimInChain = []() { return true; };
+				host.motion = []() { return AdaptiveDownscaleStage::MotionSource(); };
+				host.publishStatus = []() {};
+
+				AdaptiveDownscaleStage::Frame frame{};
+				frame.adaptiveDownscale = true;
+				frame.adaptive = &st;
+				frame.lowBitrateOff = true;
+				frame.ssimBitrateAware = false;
+				frame.sourceSequence = seq;
+				frame.nominalSourceRateHz = 24.0;
+				frame.sourceCrop = { 0.0f, 0.0f, 1920.0f, 1080.0f };
+				frame.targetCrop = { 0.0f, 0.0f, 1280.0f, 720.0f };
+				frame.vectorsRun = false;
+
+				double weight = 1.0;
+				bool grainWanted = false, noSsim = false;
+				AdaptiveDownscaleStage::SharedState shared{ weight, grainWanted, noSsim };
+				std::vector<const pl_hook*> hooks;
+				stage.Register(frame, host, shared, hooks);
+				Assert::AreEqual(size_t(2), hooks.size());
+			};
+
+			AdaptiveDownscale::Module modLimited, modFull;
+			runStageForLevels(101, PL_COLOR_LEVELS_LIMITED, modLimited);
+			runStageForLevels(102, PL_COLOR_LEVELS_FULL, modFull);
+
+			const float expectedQuantLimited = static_cast<float>(static_cast<double>(kQuantStepCodes) / 876.0);
+			const float expectedSigmaLimited = static_cast<float>(std::sqrt(1.5) * (static_cast<double>(kQuantStepCodes) / (876.0 * std::sqrt(12.0))));
+			const float expectedQuantFull = static_cast<float>(static_cast<double>(kQuantStepCodes) / 1023.0);
+			const float expectedSigmaFull = static_cast<float>(std::sqrt(1.5) * (static_cast<double>(kQuantStepCodes) / (1023.0 * std::sqrt(12.0))));
+			Assert::AreEqual(1023.0 / 876.0, static_cast<double>(expectedQuantLimited) / static_cast<double>(expectedQuantFull), 1e-6);
+
+			auto buildRefGen = [&](uint64_t seq, float qNorm, float sFloor) -> uint64_t
+			{
+				AdaptiveDownscale::Module ref;
+				ref.SetUpscale(AdaptiveDownscale::Upscale());
+				ref.SetFrame(st, seq, 1.0f / 24.0f);
+				ref.SetSourceDownscales(true);
+				AdaptiveDownscale::Motion m;
+				m.quantStepNorm = qNorm;
+				m.sigmaGradFloor = sFloor;
+				ref.SetMotion(m);
+				return ref.StateGeneration();
+			};
+
+			Assert::AreEqual(buildRefGen(101, expectedQuantLimited, expectedSigmaLimited), modLimited.StateGeneration(),
+				L"limited-range P13 source must scale quantStepNorm and sigmaGradFloor by 1/876.0");
+			Assert::AreEqual(buildRefGen(102, expectedQuantFull, expectedSigmaFull), modFull.StateGeneration(),
+				L"full-range P13 source must scale quantStepNorm and sigmaGradFloor by 1/1023.0");
+			Assert::AreNotEqual(modLimited.StateGeneration(), modFull.StateGeneration(),
+				L"limited-range (876) and full-range (1023) StateGeneration hashes must diverge");
 		}
 	};
 }

@@ -2850,5 +2850,209 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					"M3-01 + GLV-04: crushed-black E=0 rail regions must remain excluded so grainy bin-0 N_b does not collapse");
 			}
 		}
+	
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuWarpQ6SixteenBitCompactLaneSlotParityAndDcPedestalNegativeControl)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GpuWarpQ6SixteenBitCompactLaneSlotParityAndDcPedestalNegativeControl)
+		{
+			ScopedLibplaceboD3d11 dev;
+			Require(dev.Create(), "WARP D3D11 device creation failed");
+
+			ScopedSplitter splitter(dev.gpu);
+			ScopedTemporalEstimator estNative16(dev.gpu);
+			ScopedTemporalEstimator estQ6Compact(dev.gpu);
+			ScopedTemporalEstimator estBug(dev.gpu);
+
+			constexpr int kW = 128, kH = 96, kB = 16;
+			constexpr int kFrames16 = 6, kCur16 = 5;
+			constexpr double kSourceHz = 24.0;
+			constexpr double kVx16 = 0.5;
+			constexpr double kCodeUnit16 = 1.0 / 65535.0;
+			constexpr double kSigma16 = 128.0; // 128 codes in 16-bit == 2.0 codes in 10-bit-equiv
+
+			GrainSplit::Params spNative16 = GrainSplit::DefaultParams();
+			spNative16.sourceBits = 16;
+			GrainSplit::Params spQ6Lane10 = GrainSplit::DefaultParams();
+			spQ6Lane10.sourceBits = 10;
+
+			GrainLevel::Params lp16;
+			lp16.split = spNative16;
+
+			auto uploadRaw16 = [&](const GrainSplit::Plane& y) -> ScopedPlTex {
+				std::vector<uint16_t> raw(y.v.size());
+				for (size_t i = 0; i < y.v.size(); ++i)
+					raw[i] = static_cast<uint16_t>((std::min)(65535L, (std::max)(0L, std::lround(y.v[i]))));
+				pl_fmt fmt = pl_find_fmt(dev.gpu, PL_FMT_UNORM, 1, 16, 16, PL_FMT_CAP_SAMPLEABLE);
+				Require(fmt != nullptr, "R16 UNORM sampleable format required");
+				pl_tex_params tp{};
+				tp.w = y.w;
+				tp.h = y.h;
+				tp.format = fmt;
+				tp.sampleable = true;
+				tp.initial_data = raw.data();
+				ScopedPlTex t(dev.gpu, pl_tex_create(dev.gpu, &tp));
+				Require(t.tex != nullptr, "uploadRaw16 pl_tex_create failed");
+				return t;
+			};
+
+			auto computeSplit16 = [&](const GrainSplit::Plane& plane, double codeUnit,
+				const GrainSplit::Params& sp, uint64_t seq, GrainSplit::Storage storage) -> GpuSplitFrame {
+				GpuSplitFrame gf;
+				gf.luma = uploadRaw16(plane);
+				const int bw = (plane.w + kB - 1) / kB;
+				const int bh = (plane.h + kB - 1) / kB;
+				gf.blocksTex = MakeStorageTex(dev.gpu, bw, bh, VpSkeleton::TexFormat::RGBA32F);
+				GrainSplit::Gpu::Options opts;
+				opts.storage = storage;
+				opts.targets.blocks = gf.blocksTex.tex;
+				opts.seq = seq;
+				if (storage == GrainSplit::Storage::Compact)
+				{
+					gf.splitTex = MakeStorageTex(dev.gpu, plane.w, plane.h, VpSkeleton::TexFormat::RG16F);
+					gf.splitBTex = MakeStorageTex(dev.gpu, plane.w, plane.h, VpSkeleton::TexFormat::RG16);
+					opts.targets.split = gf.splitTex.tex;
+					opts.targets.splitB = gf.splitBTex.tex;
+				}
+				else
+				{
+					gf.splitTex = MakeStorageTex(dev.gpu, plane.w, plane.h, VpSkeleton::TexFormat::RGBA32F);
+					opts.targets.split = gf.splitTex.tex;
+				}
+				Require(splitter.splitter.Compute(dev.gpu, dev.dispatch, gf.luma.tex, 0, codeUnit, 1.0, kB, sp, opts),
+					"computeSplit16 failed: " + splitter.splitter.LastError());
+				gf.frame = splitter.splitter.Out();
+				return gf;
+			};
+
+			std::vector<GrainSplit::Plane> y16;
+			std::vector<GpuSplitFrame> gfNative16;
+			std::vector<GpuSplitFrame> gfQ6Compact;
+			y16.reserve(kFrames16);
+			gfNative16.reserve(kFrames16);
+			gfQ6Compact.reserve(kFrames16);
+
+			for (int k = 0; k < kFrames16; ++k)
+			{
+				y16.push_back(MakeSyntheticPlane(kW, kH, 16, kVx16 * k, 0.0, kSigma16, 4600u + static_cast<uint32_t>(k)));
+				gfNative16.push_back(computeSplit16(y16.back(), kCodeUnit16, spNative16,
+					static_cast<uint64_t>(k + 1), GrainSplit::Storage::Full));
+				// Q6 Storage::Compact LaneSlot reuse on the identical 16-bit R16 UNORM plane (kCodeUnit10 = 64/65535).
+				gfQ6Compact.push_back(computeSplit16(y16.back(), kCodeUnit10, spQ6Lane10,
+					static_cast<uint64_t>(k + 1), GrainSplit::Storage::Compact));
+				Require(GrainSplit::Gpu::Compact(&gfQ6Compact.back().frame), "Q6 LaneSlot split must remain Storage::Compact");
+			}
+
+			GrainLevel::BlockField lag1;
+			lag1.Init(kW, kH, kB, -kVx16, 0.0, true);
+			std::vector<GrainLevel::BlockField> nbFields(4);
+			for (int j = 0; j < 4; ++j)
+				nbFields[j].Init(kW, kH, kB, -kVx16 * (j + 1), 0.0, true);
+
+			auto runSequence16 = [&](GrainSplit::LevelGpu::TemporalEstimator& te,
+				const std::vector<GpuSplitFrame>& frames, float nScaleVal,
+				GrainSplit::LevelGpu::TemporalResult& outRes) {
+				std::vector<GrainSplit::LevelGpu::TemporalNeighbourInput> nbs(4);
+				for (int j = 0; j < 4; ++j)
+				{
+					const int idx = kCur16 - (j + 1);
+					nbs[j].lumaTex = frames[idx].luma.tex;
+					nbs[j].split = &frames[idx].frame;
+					nbs[j].lumaComponent = 0;
+					nbs[j].lumaCodeUnit = kCodeUnit16;
+					nbs[j].nScale = nScaleVal;
+					nbs[j].flow.blockField = &nbFields[j];
+					nbs[j].epoch = 0;
+					nbs[j].offset = -(j + 1);
+				}
+				for (int k = 0; k <= kCur16; ++k)
+				{
+					GrainSplit::LevelGpu::TemporalInput tin;
+					tin.curSplit = &frames[k].frame;
+					tin.curLuma = frames[k].luma.tex;
+					tin.curLumaComponent = 0;
+					tin.curLumaCodeUnit = kCodeUnit16;
+					tin.prevFlow.blockField = &lag1;
+					tin.sourceHz = kSourceHz;
+					tin.sourceBits = 16;
+					tin.nScale = nScaleVal;
+					tin.activeTier = GrainLevel::ActiveGrainTier::Full;
+					tin.queueAhead = 0;
+					tin.params = lp16;
+					if (k == kCur16)
+					{
+						tin.neighbours = nbs.data();
+						tin.neighbourCount = nbs.size();
+						tin.wantPixelOutputs = true;
+						tin.readbackDiagnostics = true;
+					}
+					Require(te.Compute(dev.gpu, dev.dispatch, tin, outRes) && outRes.ok,
+						"16-bit sequence Compute failed at frame " + std::to_string(k) + ": " + outRes.error);
+				}
+			};
+
+			GrainSplit::LevelGpu::TemporalResult resNative, resQ6, resBug;
+			runSequence16(estNative16.estimator, gfNative16, 1.0f, resNative);
+			runSequence16(estQ6Compact.estimator, gfQ6Compact, 4096.0f, resQ6); // DepthScale(16)^2 = 4096.0, baseScale = 64.0
+			runSequence16(estBug.estimator, gfQ6Compact, 1.0f, resBug);         // Negative control: 63 * base_10 (> 15,000-code) DC pedestal!
+
+			Require(resNative.usedTemporal && resQ6.usedTemporal, "16-bit sequences must enter active temporal mode");
+
+			const std::vector<float> p10gNat = DownloadRGBA(dev.gpu, dev.dispatch, resNative.p10g);
+			const std::vector<float> p10gQ6 = DownloadRGBA(dev.gpu, dev.dispatch, resQ6.p10g);
+			const std::vector<float> cleanNat = DownloadR32F(dev.gpu, dev.dispatch, resNative.cleanD);
+			const std::vector<float> grainNat = DownloadR32F(dev.gpu, dev.dispatch, resNative.grainD);
+			const std::vector<float> cleanQ6 = DownloadR32F(dev.gpu, dev.dispatch, resQ6.cleanD);
+			const std::vector<float> grainQ6 = DownloadR32F(dev.gpu, dev.dispatch, resQ6.grainD);
+			const std::vector<float> cleanBug = DownloadR32F(dev.gpu, dev.dispatch, resBug.cleanD);
+			const std::vector<float> grainBug = DownloadR32F(dev.gpu, dev.dispatch, resBug.grainD);
+
+			double sumAbsDDiff = 0.0, meanDQ6 = 0.0, meanDBug = 0.0;
+			double sumCleanDiffSq = 0.0, sumCleanNatSq = 0.0;
+			const size_t nPx = cleanNat.size();
+			for (size_t i = 0; i < nPx; ++i)
+			{
+				const double dNat = static_cast<double>(cleanNat[i]) + static_cast<double>(grainNat[i]);
+				const double dQ6 = static_cast<double>(cleanQ6[i]) + static_cast<double>(grainQ6[i]);
+				const double dBug = static_cast<double>(cleanBug[i]) + static_cast<double>(grainBug[i]);
+				sumAbsDDiff += std::fabs(dQ6 - dNat);
+				meanDQ6 += dQ6;
+				meanDBug += dBug;
+				sumCleanDiffSq += (static_cast<double>(cleanQ6[i]) - static_cast<double>(cleanNat[i])) *
+					(static_cast<double>(cleanQ6[i]) - static_cast<double>(cleanNat[i]));
+				sumCleanNatSq += static_cast<double>(cleanNat[i]) * static_cast<double>(cleanNat[i]);
+			}
+			const double meanAbsDDiff = sumAbsDDiff / static_cast<double>(nPx);
+			meanDQ6 /= static_cast<double>(nPx);
+			meanDBug /= static_cast<double>(nPx);
+			const double cleanQ6RelRms = std::sqrt(sumCleanDiffSq / (std::max)(sumCleanNatSq, 1e-12));
+
+			const size_t nBlks = p10gNat.size() / 4u;
+			double maxRelNbQ6 = 0.0, maxAbsGQ6 = 0.0, maxAbsRhoQ6 = 0.0;
+			for (size_t b = 0; b < nBlks; ++b)
+			{
+				const double nbN = p10gNat[b * 4u + 0u];
+				const double nbQ = p10gQ6[b * 4u + 0u];
+				maxRelNbQ6 = (std::max)(maxRelNbQ6, std::fabs(nbQ - nbN) / (std::max)(nbN, 1.0));
+				maxAbsGQ6 = (std::max)(maxAbsGQ6, std::fabs(static_cast<double>(p10gQ6[b * 4u + 1u]) - static_cast<double>(p10gNat[b * 4u + 1u])));
+				maxAbsRhoQ6 = (std::max)(maxAbsRhoQ6, std::fabs(static_cast<double>(p10gQ6[b * 4u + 3u]) - static_cast<double>(p10gNat[b * 4u + 3u])));
+			}
+
+			char diag[320];
+			std::snprintf(diag, sizeof(diag),
+				"AUD04-G02 Q6-16BIT-COMPACT meanAbsDDiff=%.4e meanDQ6=%.3f meanDBug=%.1f cleanQ6RelRms=%.4e maxRelNb=%.4e maxAbsG=%.4e maxAbsRho=%.4e",
+				meanAbsDDiff, meanDQ6, meanDBug, cleanQ6RelRms, maxRelNbQ6, maxAbsGQ6, maxAbsRhoQ6);
+			LogMsg(diag);
+
+			Require(meanAbsDDiff <= 0.5, "16-bit Q6 Compact D_t extraction must match native 16-bit without DC offset");
+			Require(std::fabs(meanDQ6) < 160.0, "16-bit Q6 Compact extracted D_t must stay zero-mean (zero DC pedestal)");
+			Require(cleanQ6RelRms <= 1e-2, "16-bit Q6 Compact Option B cleanD must match native 16-bit");
+			Require(maxRelNbQ6 <= 2e-2 && maxAbsGQ6 <= 2e-2 && maxAbsRhoQ6 <= 2e-2,
+				"16-bit Q6 Compact p10g (N_b, g, rho1) must match native 16-bit within <= 2%");
+
+			// Negative control: nScale = 1.0f omits baseScale = 64.0f and injects 63 * base_10 (> 15,000-code) DC pedestal error.
+			Require(meanDBug > 15000.0,
+				"negative control: nScale=1.0f on 16-bit Q6 Compact split must inject >15,000-code DC pedestal error");
+		}
 	};
 }

@@ -9,6 +9,7 @@
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/support/SubtitleTextTestPattern.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 
 #include <algorithm>
 #include <chrono>
@@ -82,11 +83,25 @@ namespace VideoProcessorTest
 
 			bool Exists(const std::string& path) { return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
+			struct ScopedFile
+			{
+				FILE* fp = nullptr;
+				ScopedFile() = default;
+				~ScopedFile()
+				{
+					if (fp != nullptr)
+					{
+						fclose(fp);
+						fp = nullptr;
+					}
+				}
+				ScopedFile(const ScopedFile&) = delete;
+				ScopedFile& operator=(const ScopedFile&) = delete;
+			};
+
 			std::string Root()
 			{
-				std::string root = Env("VP_TEST_REAL_FOOTAGE");
-				if (root.empty() && Exists("D:\\hfr\\park_joy_2160p50.y4m")) root = "D:\\hfr";
-				return root;
+				return Env("VP_TEST_REAL_FOOTAGE");
 			}
 
 			// ---- Kernels ----
@@ -285,12 +300,13 @@ namespace VideoProcessorTest
 					Clip c{ path, y4m, frames, 0 };
 					if (y4m)
 					{
-						FILE* f = nullptr;
-						if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return -1;
-						int ch;
+						ScopedFile f;
+						Assert::IsTrue(fopen_s(&f.fp, path.c_str(), "rb") == 0 && f.fp != nullptr,
+							(L"failed to open y4m clip: " + std::wstring(path.begin(), path.end())).c_str());
+						int ch = EOF;
 						long long n = 0;
-						while ((ch = fgetc(f)) != EOF && ch != '\n') ++n;
-						fclose(f);
+						while ((ch = fgetc(f.fp)) != EOF && ch != '\n') ++n;
+						Assert::AreEqual(static_cast<int>('\n'), ch, L"y4m header newline missing");
 						c.header = n + 1;
 					}
 					clips.push_back(c);
@@ -336,24 +352,24 @@ namespace VideoProcessorTest
 					p.clip = clip;
 					p.frame = frame;
 					p.v.assign(static_cast<size_t>(SW) * SH, 0);
-					FILE* f = nullptr;
-					if (fopen_s(&f, c.path.c_str(), "rb") == 0 && f)
+					ScopedFile f;
+					Assert::IsTrue(fopen_s(&f.fp, c.path.c_str(), "rb") == 0 && f.fp != nullptr,
+						(L"failed to open corpus clip: " + std::wstring(c.path.begin(), c.path.end())).c_str());
+					if (c.y4m)
 					{
-						if (c.y4m)
-						{
-							p.codeMax = 255;
-							_fseeki64(f, c.header + static_cast<long long>(frame) * (static_cast<long long>(SW) * SH * 3 / 2 + 6) + 6, SEEK_SET);
-							std::vector<uint8_t> y(static_cast<size_t>(SW) * SH);
-							if (fread(y.data(), 1, y.size(), f) == y.size())
-								for (size_t i = 0; i < y.size(); ++i) p.v[i] = y[i];
-						}
-						else
-						{
-							p.codeMax = 1023;
-							_fseeki64(f, static_cast<long long>(frame) * SW * SH * 3, SEEK_SET);
-							(void)fread(p.v.data(), 2, p.v.size(), f);
-						}
-						fclose(f);
+						p.codeMax = 255;
+						const long long offset = c.header + static_cast<long long>(frame) * (static_cast<long long>(SW) * SH * 3 / 2 + 6) + 6;
+						Assert::AreEqual(0, _fseeki64(f.fp, offset, SEEK_SET), L"y4m _fseeki64 failed");
+						std::vector<uint8_t> y(static_cast<size_t>(SW) * SH);
+						Assert::AreEqual(y.size(), fread(y.data(), 1, y.size(), f.fp), L"y4m short fread");
+						for (size_t i = 0; i < y.size(); ++i) p.v[i] = y[i];
+					}
+					else
+					{
+						p.codeMax = 1023;
+						const long long offset = static_cast<long long>(frame) * SW * SH * 3;
+						Assert::AreEqual(0, _fseeki64(f.fp, offset, SEEK_SET), L"yuv _fseeki64 failed");
+						Assert::AreEqual(p.v.size(), fread(p.v.data(), 2, p.v.size(), f.fp), L"yuv short fread");
 					}
 					readSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 					cache.push_front(std::move(p));
@@ -1363,6 +1379,10 @@ namespace VideoProcessorTest
 			static std::atomic<int> probes{ 0 }, blocked{ 0 };
 			probes = 0;
 			blocked = 0;
+			struct ResetProbe
+			{
+				~ResetProbe() { SourceResolutionMonitor::Monitor::kernelFitProbeForTest = nullptr; }
+			} resetProbe;
 			SourceResolutionMonitor::Monitor::kernelFitProbeForTest = [](SourceResolutionMonitor::Monitor& m)
 			{
 				++probes;
@@ -1972,15 +1992,23 @@ namespace VideoProcessorTest
 		// and upscaled by ffmpeg bicubic / lanczos): native never engages (grain-heavy and low bitrate
 		// included); the 1080 streams engage at 0.5.
 		BEGIN_TEST_METHOD_ATTRIBUTE(RealCodecStreams)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(RealCodecStreams)
 		{
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
-			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::RealCodecStreams", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
-			Studio st(root);
+			std::string codecRoot = Env("VP_TEST_CODEC_CORPUS");
+			if (codecRoot.empty())
+			{
+				const std::string footageRoot = Root();
+				if (!footageRoot.empty() && Exists(footageRoot + "\\coded"))
+					codecRoot = footageRoot + "\\coded";
+			}
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus, "SourceResolutionLatchTests::RealCodecStreams",
+				!codecRoot.empty() && Exists(codecRoot), "no codec corpus (set VP_TEST_CODEC_CORPUS or VP_TEST_REAL_FOOTAGE with coded\\)"))
+				return;
+			Studio st(codecRoot);
 			struct F { const char* file; double truth; };
 			const char* scenes[] = { "Bosphorus", "ShakeNDry", "YachtRide", "park", "Bosphorus", "crowd", "YachtRide", "park", "Jockey" };
 			char line[300];
@@ -1994,10 +2022,9 @@ namespace VideoProcessorTest
 				for (int i = 0; i < 9; ++i)
 				{
 					const char* kind = pass == 0 ? nativeKinds[i % 4] : upKinds[i % 4];
-					const std::string file = std::string("coded\\") + scenes[i] + "_" + kind + ".yuv";
+					const std::string file = std::string(scenes[i]) + "_" + kind + ".yuv";
 					const int clip = st.corpus.Add(file, false, 4);
-					if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::RealCodecStreams", clip >= 0, "missing " + file))
-						return;
+					Assert::IsTrue(clip >= 0, (L"missing codec corpus stream: " + std::wstring(file.begin(), file.end())).c_str());
 					Content ct;
 					ct.name = std::string(scenes[i]) + " " + kind;
 					ct.clip = clip; ct.frame0 = 0; ct.frameStep = 1; ct.cycle = 4;
@@ -2551,17 +2578,116 @@ namespace VideoProcessorTest
 		TEST_METHOD(RealFilmCutDecisions)
 		{
 			using namespace SrcLatch;
+			const VpvTestSupport::ScopedTempDir tempWorkDir("vp-srm-cut-films");
+			std::vector<std::string> filmPaths;
 			const std::string films = Env("VP_TEST_CUT_FILMS");
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::RealFilmCutDecisions",
-				!films.empty(), "VP_TEST_CUT_FILMS not set"))
-				return;
-			size_t from = 0;
-			while (from < films.size())
+			if (!films.empty())
 			{
-				const size_t end = films.find(';', from);
-				const std::string path = films.substr(from, end == std::string::npos ? std::string::npos : end - from);
-				from = end == std::string::npos ? films.size() : end + 1;
-				if (path.empty()) continue;
+				size_t from = 0;
+				while (from < films.size())
+				{
+					const size_t end = films.find(';', from);
+					const std::string p = films.substr(from, end == std::string::npos ? std::string::npos : end - from);
+					from = end == std::string::npos ? films.size() : end + 1;
+					if (!p.empty())
+						filmPaths.push_back(p);
+				}
+			}
+			else
+			{
+				const std::string root = Root();
+				if (!root.empty())
+				{
+					struct SourceY4m { std::string path; long long headerBytes = 0; int totalFrames = 0; int stepFrames = 1; };
+					std::vector<SourceY4m> sources;
+					for (const std::string& scanDir : { root + "\\cut_films", root + "\\film", root })
+					{
+						WIN32_FIND_DATAA fd{};
+						const HANDLE hFind = FindFirstFileA((scanDir + "\\*.y4m").c_str(), &fd);
+						if (hFind == INVALID_HANDLE_VALUE)
+							continue;
+						do
+						{
+							if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+								continue;
+							const std::string candidate = scanDir + "\\" + fd.cFileName;
+							ScopedFile f;
+							if (fopen_s(&f.fp, candidate.c_str(), "rb") != 0 || f.fp == nullptr)
+								continue;
+							char hdr[512] = {};
+							if (!fgets(hdr, sizeof(hdr), f.fp))
+								continue;
+							int w = 0, h = 0;
+							long long fn = 2, fdDen = 1;
+							bool ok420 = true;
+							std::istringstream iss(hdr);
+							std::string tok;
+							while (iss >> tok)
+							{
+								if (tok[0] == 'W') w = std::atoi(tok.c_str() + 1);
+								else if (tok[0] == 'H') h = std::atoi(tok.c_str() + 1);
+								else if (tok[0] == 'F') sscanf_s(tok.c_str() + 1, "%lld:%lld", &fn, &fdDen);
+								else if (tok[0] == 'C') ok420 = (tok == "C420" || tok == "C420jpeg" || tok == "C420paldv" || tok == "C420mpeg2");
+							}
+							if (w != SW || h != SH || !ok420)
+								continue;
+							const long long fSize = (static_cast<long long>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+							const long long hdrLen = static_cast<long long>(std::strlen(hdr));
+							const long long rawFrameBytes = static_cast<long long>(SW) * SH * 3 / 2 + 6;
+							const int nFrames = static_cast<int>((fSize - hdrLen) / rawFrameBytes);
+							if (nFrames < 2)
+								continue;
+							const double fps = (fdDen > 0 && fn > 0) ? (static_cast<double>(fn) / static_cast<double>(fdDen)) : 2.0;
+							const int step = (std::max)(1, static_cast<int>(std::llround(fps * 0.5)));
+							sources.push_back({ candidate, hdrLen, nFrames, step });
+						} while (FindNextFileA(hFind, &fd));
+						FindClose(hFind);
+						if (!sources.empty())
+							break;
+					}
+					if (sources.size() >= 2)
+					{
+						// Splice 0.5 s sampled shots across real 4K y4m clips into an RAII temp reel so both real cuts
+						// and intra-shot non-cut steps are exercised without requiring bespoke VP_TEST_CUT_FILMS.
+						const std::string spliced = tempWorkDir.path + "\\spliced_real_cuts.y4m";
+						ScopedFile outReel;
+						Assert::IsTrue(fopen_s(&outReel.fp, spliced.c_str(), "wb") == 0 && outReel.fp != nullptr,
+							L"failed to create temporary spliced y4m reel");
+						const char* const y4mHdr = "YUV4MPEG2 W3840 H2160 F2:1 Ip A1:1 C420\n";
+						Assert::AreEqual(std::strlen(y4mHdr), fwrite(y4mHdr, 1, std::strlen(y4mHdr), outReel.fp));
+						const size_t rawFrameBytes = static_cast<size_t>(SW) * SH * 3 / 2 + 6;
+						std::vector<uint8_t> buf(rawFrameBytes);
+						for (int round = 0; round < 2; ++round)
+						{
+							for (const SourceY4m& src : sources)
+							{
+								ScopedFile inClip;
+								Assert::IsTrue(fopen_s(&inClip.fp, src.path.c_str(), "rb") == 0 && inClip.fp != nullptr);
+								int writtenFromShot = 0;
+								for (int idx = round * (src.stepFrames / 2 + 1); idx < src.totalFrames && writtenFromShot < 8; idx += src.stepFrames)
+								{
+									const long long off = src.headerBytes + static_cast<long long>(idx) * static_cast<long long>(rawFrameBytes);
+									Assert::AreEqual(0, _fseeki64(inClip.fp, off, SEEK_SET));
+									Assert::AreEqual(buf.size(), fread(buf.data(), 1, buf.size(), inClip.fp));
+									Assert::AreEqual(buf.size(), fwrite(buf.data(), 1, buf.size(), outReel.fp));
+									++writtenFromShot;
+								}
+							}
+						}
+						filmPaths.push_back(spliced);
+					}
+					else if (sources.size() == 1)
+					{
+						filmPaths.push_back(sources[0].path);
+					}
+				}
+			}
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::RealFilmCutDecisions",
+				!filmPaths.empty(), "set VP_TEST_CUT_FILMS or VP_TEST_REAL_FOOTAGE"))
+				return;
+			const std::string cutOutDir = Env("VP_TEST_CUT_OUT");
+			for (const std::string& path : filmPaths)
+			{
 				const size_t slash = path.find_last_of("\\/");
 				Studio st(path.substr(0, slash));
 				long long size = 0;
@@ -2610,7 +2736,14 @@ namespace VideoProcessorTest
 					haveLast = true;
 				}
 				{
-					std::ofstream out(path + ".cuts.csv", std::ios::binary);
+					const std::string baseName = (slash == std::string::npos ? path : path.substr(slash + 1)) + ".cuts.csv";
+					const std::string csvPath = cutOutDir.empty()
+						? (tempWorkDir.path + "\\" + baseName)
+						: ((GetFileAttributesA(cutOutDir.c_str()) != INVALID_FILE_ATTRIBUTES &&
+							(GetFileAttributesA(cutOutDir.c_str()) & FILE_ATTRIBUTE_DIRECTORY) != 0)
+							? (cutOutDir + "\\" + baseName)
+							: cutOutDir);
+					std::ofstream out(csvPath, std::ios::binary | std::ios::trunc);
 					out << csv;
 					out.flush();
 					Assert::IsTrue(out.good(), L"the cuts CSV was written");
@@ -2623,6 +2756,10 @@ namespace VideoProcessorTest
 				Assert::IsTrue(cutsOn > 0, L"the shape test (latch fixes on) finds cuts in a real film");
 				Assert::IsTrue(cutsOn < static_cast<unsigned long long>(frames), L"the shape test finds fewer cuts than analysed steps");
 				Assert::IsTrue(cutsOff < static_cast<unsigned long long>(frames), L"the old tile-mean jump finds fewer cuts than analysed steps");
+				Assert::IsTrue(cutsOn <= static_cast<unsigned long long>(frames / 2),
+					L"the shape test must not classify a majority of real film steps as cuts");
+				Assert::IsTrue(cutsOn <= cutsOff,
+					L"latch fixes must not produce more false cuts than the old tile-mean jump");
 			}
 		}
 

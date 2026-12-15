@@ -96,6 +96,23 @@ namespace InterpolationPolicyTest
 					below += expected == Reason::RatioBelowOne;
 				}
 			Assert::IsTrue(interpolated > 100 && passed > 10 && below > 100, L"the sweep covers every branch");
+
+			// Pin kRatioTolerance independently (0.5% = 0.005) and verify +-0.49% / +-0.51% boundary pairs directly.
+			Assert::AreEqual(0.005, InterpolationPolicy::kRatioTolerance, 1e-12, L"kRatioTolerance pinned to 0.005 (0.5%)");
+			Assert::IsTrue(Decide(VideoInput(60.0, 60.0 * (1.0 + 0.0049))).reason == Reason::IntegerRatio, L"1:1 +0.49% inside tolerance");
+			Assert::IsTrue(Decide(VideoInput(60.0, 60.0 * (1.0 - 0.0049))).reason == Reason::IntegerRatio, L"1:1 -0.49% inside tolerance");
+			Assert::IsTrue(Decide(VideoInput(60.0, 60.0 * (1.0 + 0.0051))).reason == Reason::Interpolate, L"1:1 +0.51% outside tolerance -> Interpolate");
+			Assert::IsTrue(Decide(VideoInput(60.0, 60.0 * (1.0 - 0.0051))).reason == Reason::RatioBelowOne, L"1:1 -0.51% outside tolerance -> RatioBelowOne");
+
+			Assert::IsTrue(Decide(VideoInput(60.0, 120.0 * (1.0 + 0.0049))).reason == Reason::IntegerRatio, L"2:1 +0.49% inside tolerance");
+			Assert::IsTrue(Decide(VideoInput(60.0, 120.0 * (1.0 - 0.0049))).reason == Reason::IntegerRatio, L"2:1 -0.49% inside tolerance");
+			Assert::IsTrue(Decide(VideoInput(60.0, 120.0 * (1.0 + 0.0051))).reason == Reason::Interpolate, L"2:1 +0.51% outside tolerance -> Interpolate");
+			Assert::IsTrue(Decide(VideoInput(60.0, 120.0 * (1.0 - 0.0051))).reason == Reason::Interpolate, L"2:1 -0.51% outside tolerance -> Interpolate");
+
+			Assert::IsTrue(Decide(VideoInput(120.0 * (1.0 + 0.0049), 60.0)).reason == Reason::IntegerRatio, L"1:2 decimation +0.49% inside tolerance");
+			Assert::IsTrue(Decide(VideoInput(120.0 * (1.0 - 0.0049), 60.0)).reason == Reason::IntegerRatio, L"1:2 decimation -0.49% inside tolerance");
+			Assert::IsTrue(Decide(VideoInput(120.0 * (1.0 + 0.0051), 60.0)).reason == Reason::RatioBelowOne, L"1:2 decimation +0.51% outside tolerance -> RatioBelowOne");
+			Assert::IsTrue(Decide(VideoInput(120.0 * (1.0 - 0.0051), 60.0)).reason == Reason::RatioBelowOne, L"1:2 decimation -0.51% outside tolerance -> RatioBelowOne");
 		}
 
 		TEST_METHOD(TheRatiosThePlanNames)

@@ -19,11 +19,14 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -48,6 +51,53 @@ namespace
 		timing.playbackRate = rate;
 		return timing;
 	}
+
+	struct WatchdogAndJoin
+	{
+		FileFrameSlotGate& gate;
+		std::thread worker;
+		std::atomic<bool> timedOut{ false };
+		std::mutex mu;
+		std::condition_variable cv;
+		bool done = false;
+		std::thread watchdog;
+
+		template <typename Fn>
+		WatchdogAndJoin(FileFrameSlotGate& g, Fn&& workerFn)
+			: gate(g), worker(std::forward<Fn>(workerFn))
+		{
+			watchdog = std::thread([this]()
+				{
+					std::unique_lock<std::mutex> lock(mu);
+					if (!cv.wait_for(lock, std::chrono::seconds(5), [this]() { return done; }))
+					{
+						timedOut.store(true);
+						gate.Cancel();
+					}
+				});
+		}
+
+		void FinishAndJoin()
+		{
+			{
+				std::lock_guard<std::mutex> lock(mu);
+				done = true;
+			}
+			cv.notify_all();
+			if (watchdog.joinable())
+				watchdog.join();
+			if (worker.joinable())
+				worker.join();
+		}
+
+		~WatchdogAndJoin()
+		{
+			FinishAndJoin();
+		}
+
+		WatchdogAndJoin(const WatchdogAndJoin&) = delete;
+		WatchdogAndJoin& operator=(const WatchdogAndJoin&) = delete;
+	};
 }
 
 namespace VideoProcessorTest
@@ -251,14 +301,16 @@ namespace VideoProcessorTest
 		{
 			FileFrameSlotGate gate;
 			std::atomic<bool> room{ false };
-			std::thread consumer([&]()
+			WatchdogAndJoin guard(gate, [&]()
 				{
 					std::this_thread::sleep_for(std::chrono::milliseconds(10));
 					room = true;
 					gate.Notify();
 				});
-			Assert::IsTrue(gate.Wait(FileFrameSlotGate::kInfinite, [&room]() { return room.load(); }));
-			consumer.join();
+			const bool result = gate.Wait(FileFrameSlotGate::kInfinite, [&room]() { return room.load(); });
+			guard.FinishAndJoin();
+			Assert::IsFalse(guard.timedOut.load(), L"InfiniteWaitWakesOnNotify timed out");
+			Assert::IsTrue(result);
 		}
 
 		TEST_METHOD(NoLostWakeupBetweenTestAndSleep)
@@ -282,7 +334,7 @@ namespace VideoProcessorTest
 		TEST_METHOD(CancelWakesABlockedWaiterWithFalse)
 		{
 			FileFrameSlotGate gate;
-			std::thread flusher([&]()
+			WatchdogAndJoin guard(gate, [&]()
 				{
 					std::this_thread::sleep_for(std::chrono::milliseconds(20));
 					gate.Cancel();
@@ -290,7 +342,8 @@ namespace VideoProcessorTest
 			const auto started = std::chrono::steady_clock::now();
 			const bool result = gate.Wait(FileFrameSlotGate::kInfinite, []() { return false; });
 			const auto waited = std::chrono::steady_clock::now() - started;
-			flusher.join();
+			guard.FinishAndJoin();
+			Assert::IsFalse(guard.timedOut.load(), L"CancelWakesABlockedWaiterWithFalse timed out");
 			Assert::IsFalse(result);
 			Assert::IsTrue(waited < std::chrono::seconds(5));
 		}
@@ -385,17 +438,36 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(NoopFormatterDeclaresTheFileContracts)
 		{
-			const VideoFrameEncoding encodings[] = { Vpv::FileEncoding::kNv12, VideoFrameEncoding::P010, Vpv::FileEncoding::kP016 };
-			const uint8_t depths[] = { 8, 10, 16 };
+			// VP-V two-plane 4:2:0 file encodings are owned by CTwoPlane420VideoFrameFormatter + Vpv::FileEncoding.
+			const VideoFrameEncoding twoPlaneEncodings[] = { Vpv::FileEncoding::kNv12, VideoFrameEncoding::P010, Vpv::FileEncoding::kP016 };
+			const uint8_t twoPlaneDepths[] = { 8, 10, 16 };
 			for (size_t i = 0; i < 3; ++i)
 			{
+				CTwoPlane420VideoFrameFormatter formatter;
+				auto state = FileState(twoPlaneEncodings[i], 1920, 1081);
+				formatter.OnVideoState(state);
+				const LONG expectedBytes = static_cast<LONG>(Vpv::FileEncoding::BytesPerFrame(*state) *
+					(twoPlaneEncodings[i] == Vpv::FileEncoding::kNv12 ? 2u : 1u));
+				Assert::AreEqual(expectedBytes, formatter.GetOutFrameSize());
+				const auto contract = formatter.GetOutputContract();
+				Assert::IsTrue(contract.IsValid());
+				Assert::AreEqual(twoPlaneDepths[i], contract.colorDepth);
+			}
+			// Bill's CNoopVideoFrameFormatter declares output contracts for its native packed/RGB encodings.
+			const VideoFrameEncoding noopEncodings[] = {
+				VideoFrameEncoding::UYVY, VideoFrameEncoding::V210,
+				VideoFrameEncoding::ARGB_8BIT, VideoFrameEncoding::R12B
+			};
+			const uint8_t noopDepths[] = { 8, 10, 8, 12 };
+			for (size_t i = 0; i < 4; ++i)
+			{
 				CNoopVideoFrameFormatter formatter;
-				auto state = FileState(encodings[i], 1920, 1081);
+				auto state = FileState(noopEncodings[i], 1920, 1080);
 				formatter.OnVideoState(state);
 				Assert::AreEqual(static_cast<LONG>(state->BytesPerFrame()), formatter.GetOutFrameSize());
 				const auto contract = formatter.GetOutputContract();
 				Assert::IsTrue(contract.IsValid());
-				Assert::AreEqual(depths[i], contract.colorDepth);
+				Assert::AreEqual(noopDepths[i], contract.colorDepth);
 			}
 		}
 	};

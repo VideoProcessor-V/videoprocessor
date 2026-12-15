@@ -702,9 +702,9 @@ namespace VideoProcessorTest
 				report += "carry through the blend: " + Join(got) + "\n";
 				check(got, "the blend");
 			}
-			fixture.CaptureLog(nullptr);
-			Logger::WriteMessage(report.c_str());
 			module.Release();
+			logCapture.Release();
+			Logger::WriteMessage(report.c_str());
 			// Only shader-compiler timing notes may appear (a loaded machine).
 			AssertCleanLibplaceboLog(log);
 			Assert::AreEqual(0, pl_renderer_get_errors(fixture.Renderer()).num_disabled_hooks, L"A hook was disabled");
@@ -886,7 +886,8 @@ namespace VideoProcessorTest
 			}
 
 			// Clean (g = 1, e = 0, w = 1): exactly the CNN branch, edges included.
-			AdaptiveDownscale::Module module;
+			ScopedModule modHolder;
+			AdaptiveDownscale::Module& module = *modHolder;
 			const std::vector<uint16_t> clean = withModule(module, 1000.0f, 2000.0f, 1.0f, static_cast<float>(height), ow, oh, { cnn });
 			Assert::AreEqual(2, module.LastUpscaleRatio(), L"the doubler's output should be averaged to the source");
 			Assert::IsTrue(module.PublishedGrainUsed(), L"the blend read the stand-in grain level");
@@ -1063,7 +1064,8 @@ namespace VideoProcessorTest
 				std::to_wstring(maxDiff(cleanScaled, cleanFull)) + L"; log: " + std::wstring(log.begin(), log.end());
 			Assert::IsTrue(den > 0.0 && std::fabs(ratio - 0.4) < 0.05, superMessage.c_str());
 			Assert::IsTrue(maxDiff(cleanScaled, cleanFull) <= 1, superMessage.c_str());
-			fixture.CaptureLog(nullptr);
+			module.Release();
+			logCapture.Release();
 			AssertCleanLibplaceboLog(log);
 		}
 
@@ -1073,12 +1075,12 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create());
 			pl_gpu gpu = fixture.Gpu();
 			std::string log;
-			fixture.CaptureLog(&log);
-			const pl_hook* ssim = nullptr;
+			ScopedLogCapture logCapture(fixture, log);
+			ScopedHook ssim;
 			{
 				const std::string source = LoadBundledShader("SSimDownscaler.glsl");
-				ssim = pl_mpv_user_shader_parse(gpu, source.data(), source.size());
-				Assert::IsNotNull(ssim);
+				ssim.Reset(pl_mpv_user_shader_parse(gpu, source.data(), source.size()));
+				Assert::IsNotNull(ssim.hook);
 			}
 			static constexpr int width = 256, height = 128, dx = 8, dy = 4;
 			pl_fmt srcFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16,
@@ -1087,7 +1089,8 @@ namespace VideoProcessorTest
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
 			Assert::IsTrue(srcFmt && dstFmt);
 			Dejudder::MotionWarp warp(fixture.Log(), gpu, DejudderTestSettings());
-			AdaptiveDownscale::Module module;
+			ScopedModule modHolder;
+			AdaptiveDownscale::Module& module = *modHolder;
 			module.hostReadableMap = true;
 			AdaptiveDownscale::Settings st;
 			st.grainSmoothMs = 0.0f;       // the scalar follows each frame
@@ -1122,7 +1125,8 @@ namespace VideoProcessorTest
 				}
 				pl_tex_params tp{};
 				tp.w = width / 2; tp.h = height / 2; tp.format = dstFmt; tp.renderable = true; tp.host_readable = true;
-				pl_tex target = pl_tex_create(gpu, &tp);
+				ScopedTex target(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(target.tex);
 				pl_frame image = TargetLutGpuFixture::MakeRgbFrame(src);
 				pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target);
 				pl_render_params params = pl_render_default_params;
@@ -1140,7 +1144,6 @@ namespace VideoProcessorTest
 				dl.tex = target;
 				dl.ptr = px.data();
 				Assert::IsTrue(pl_tex_download(gpu, &dl));
-				pl_tex_destroy(gpu, &target);
 				return px;
 			};
 			std::string report;
@@ -1153,10 +1156,10 @@ namespace VideoProcessorTest
 				UploadDejudderFrame(gpu, a, planesA);
 				UploadDejudderFrame(gpu, b, planesB);
 				Assert::IsTrue(warp.Estimate(planesA.planes, planesB.planes, -1, true));
-				pl_tex src = rgbOf(a);
+				ScopedTex src(gpu, rgbOf(a));
+				Assert::IsNotNull(src.tex);
 				render(src, static_cast<uint64_t>(f + 1), true);
 				render(src, static_cast<uint64_t>(f + 1), true);   // a repeat: the map stands
-				pl_tex_destroy(gpu, &src);
 			}
 			Assert::IsTrue(module.Active() && module.Failures() == 0, L"the blend did not run");
 			Assert::IsTrue(module.LastMapState() == AdaptiveDownscale::MapState::Used, L"the map was not used");
@@ -1196,14 +1199,14 @@ namespace VideoProcessorTest
 			// half, against the scalar-only blend of the same frame.
 			{
 				const DejudderFrame a = GrainFrame(width, height, 7, dx, dy, 0);
-				pl_tex src = rgbOf(a);
+				ScopedTex src(gpu, rgbOf(a));
+				Assert::IsNotNull(src.tex);
 				const auto withMap = render(src, 8, true);          // the map stands for frame 8
 				const auto ssimPx = render(src, 8, true, 0);
 				AdaptiveDownscale::Settings saved = st;
 				st.grainMap = false;
 				const auto scalarPx = render(src, 8, true);
 				st = saved;
-				pl_tex_destroy(gpu, &src);
 				double mapTex = 0.0, scalarTex = 0.0, mapNoise = 0.0, scalarNoise = 0.0;
 				int nTex = 0, nNoise = 0;
 				const int ow = width / 2, oh = height / 2;
@@ -1230,24 +1233,24 @@ namespace VideoProcessorTest
 			// No field for the next source frame: the scalar.
 			{
 				const DejudderFrame a = GrainFrame(width, height, 8, dx, dy, 0);
-				pl_tex src = rgbOf(a);
+				ScopedTex src(gpu, rgbOf(a));
+				Assert::IsNotNull(src.tex);
 				render(src, 9, false);
-				pl_tex_destroy(gpu, &src);
 				Assert::IsTrue(module.LastMapState() == AdaptiveDownscale::MapState::NoField, L"no field: not the scalar");
 			}
 			// Map off: the scalar, nothing else.
 			st.grainMap = false;
 			{
 				const DejudderFrame a = GrainFrame(width, height, 9, dx, dy, 0);
-				pl_tex src = rgbOf(a);
+				ScopedTex src(gpu, rgbOf(a));
+				Assert::IsNotNull(src.tex);
 				render(src, 10, true);
-				pl_tex_destroy(gpu, &src);
 				Assert::IsTrue(module.LastMapState() == AdaptiveDownscale::MapState::Off);
 			}
-			fixture.CaptureLog(nullptr);
-			Logger::WriteMessage(report.c_str());
 			module.Release();
-			pl_mpv_user_shader_destroy(&ssim);
+			ssim.Reset();
+			logCapture.Release();
+			Logger::WriteMessage(report.c_str());
 			AssertCleanLibplaceboLog(log);
 			Assert::AreEqual(0, pl_renderer_get_errors(fixture.Renderer()).num_disabled_hooks, L"A hook was disabled");
 		}
@@ -1365,7 +1368,8 @@ namespace VideoProcessorTest
 			{
 				pl_tex_params tp{};
 				tp.w = kDw; tp.h = kDh; tp.format = dstFmt; tp.renderable = true; tp.host_readable = true;
-				pl_tex target = pl_tex_create(gpu, &tp);
+				ScopedTex target(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(target.tex);
 				pl_frame image = TargetLutGpuFixture::MakeRgbFrame(src);
 				image.color.transfer = PL_COLOR_TRC_GAMMA22;
 				pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target);
@@ -1399,7 +1403,6 @@ namespace VideoProcessorTest
 				dl.tex = target;
 				dl.ptr = px.data();
 				Assert::IsTrue(ok && pl_tex_download(gpu, &dl), L"the render and download ran");
-				pl_tex_destroy(gpu, &target);
 				return px;
 			}
 
@@ -1415,12 +1418,12 @@ namespace VideoProcessorTest
 			{
 				uint64_t seqRef = 0;
 				const std::vector<float> rawSsimPx = RenderPixels(nullptr, seqRef, probe, st, gammaLight, nullptr);
-				AdaptiveDownscale::Module sMod;
+				ScopedModule sMod;
 				AdaptiveDownscale::Settings sSt = st;
 				sSt.wBase = 1.0f;
 				sSt.grainFloor = 1.0f;
-				const std::vector<float> ssimPx = RenderPixels(&sMod, seqRef, probe, sSt, gammaLight, nullptr);
-				sMod.Release();
+				const std::vector<float> ssimPx = RenderPixels(&*sMod, seqRef, probe, sSt, gammaLight, nullptr);
+				sMod->Release();
 				for (int y = y0; y < y1; ++y)
 					for (int x = x0; x < x1; ++x)
 					{
@@ -1428,13 +1431,14 @@ namespace VideoProcessorTest
 						Assert::IsTrue(std::fabs(ssimPx[idx] - rawSsimPx[idx]) < 2e-3f,
 							L"w=1 POST_KERNEL SSIM reference agrees with standalone SSimDownscaler within float16 FBO precision");
 					}
-				AdaptiveDownscale::Module fMod;
+				ScopedModule fMod;
 				AdaptiveDownscale::Settings fSt = st;
 				fSt.wBase = 0.0f;
-				const std::vector<float> faithPx = RenderPixels(&fMod, seqRef, probe, fSt, gammaLight, nullptr);
-				fMod.Release();
+				const std::vector<float> faithPx = RenderPixels(&*fMod, seqRef, probe, fSt, gammaLight, nullptr);
+				fMod->Release();
 
-				AdaptiveDownscale::Module module;
+				ScopedModule modHolder;
+				AdaptiveDownscale::Module& module = *modHolder;
 				uint64_t seq = 0;
 				const std::vector<float> outPx = RenderPixels(&module, seq, probe, st, gammaLight, gls);
 				Assert::IsTrue(module.Active() && module.Failures() == 0, L"the blend ran without a GPU failure");
@@ -1525,12 +1529,12 @@ namespace VideoProcessorTest
 
 			bool half = false;
 			auto render = [&](const AdaptiveDownscale::Settings& s, bool gammaLight) {
-				AdaptiveDownscale::Module mod;
+				ScopedModule mod;
 				uint64_t seq = 0;
-				const std::vector<float> px = rig.RenderPixels(&mod, seq, scene, s, gammaLight, nullptr);
-				Assert::IsTrue(mod.Active() && mod.Failures() == 0, L"the blend ran without a GPU failure");
-				half = half || mod.HalfFloatPictureFallback() || mod.BlendHalfFloatPicture();
-				mod.Release();
+				const std::vector<float> px = rig.RenderPixels(&*mod, seq, scene, s, gammaLight, nullptr);
+				Assert::IsTrue(mod->Active() && mod->Failures() == 0, L"the blend ran without a GPU failure");
+				half = half || mod->HalfFloatPictureFallback() || mod->BlendHalfFloatPicture();
+				mod->Release();
 				return px;
 			};
 			struct Domain { std::vector<float> s, f, o; bool gamma; };
@@ -1731,7 +1735,8 @@ namespace VideoProcessorTest
 			auto run = [&](std::function<VpSkeleton::AcquireResult(VpSkeleton::ProductId, uint64_t, const VpSkeleton::VariantKey&)> acq,
 				bool gammaLight) -> Outcome
 			{
-				AdaptiveDownscale::Module module;
+				ScopedModule modHolder;
+				AdaptiveDownscale::Module& module = *modHolder;
 				module.SetCutSource([](uint64_t, uint64_t) {
 					AdaptiveDownscale::CutVerdict v;
 					v.state = AdaptiveDownscale::CutVerdict::State::Known;
@@ -1755,7 +1760,8 @@ namespace VideoProcessorTest
 				{
 					pl_tex_params tp{};
 					tp.w = GrainRig::kDw; tp.h = GrainRig::kDh; tp.format = rig.dstFmt; tp.renderable = true; tp.host_readable = true;
-					pl_tex target = pl_tex_create(rig.gpu, &tp);
+					ScopedTex target(rig.gpu, pl_tex_create(rig.gpu, &tp));
+					Assert::IsNotNull(target.tex);
 					pl_frame image = TargetLutGpuFixture::MakeRgbFrame(probe);
 					image.color.transfer = PL_COLOR_TRC_GAMMA22;
 					pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target);
@@ -1781,7 +1787,6 @@ namespace VideoProcessorTest
 					params.num_hooks = static_cast<int>(list.size());
 					const bool ok = pl_render_image(rig.fixture.Renderer(), &image, &out, &params);
 					pl_gpu_finish(rig.gpu);
-					pl_tex_destroy(rig.gpu, &target);
 					Assert::IsTrue(ok, L"the render ran");
 				}
 				Outcome o;
@@ -1874,8 +1879,9 @@ namespace VideoProcessorTest
 				pl_tex_params tp{};
 				tp.w = kUpSw; tp.h = kUpSh; tp.format = rig.srcFmt; tp.sampleable = true; tp.initial_data = px.data();
 				upSrc = pl_tex_create(rig.gpu, &tp);
+				if (upSrc)
+					rig.owned.push_back(upSrc);
 				Assert::IsNotNull(upSrc);
-				rig.owned.push_back(upSrc);
 			}
 			pl_tex downSrc = rig.PatternProbe();
 			const AdaptiveDownscale::Settings st = GrainRig::Ramp();
@@ -1889,7 +1895,8 @@ namespace VideoProcessorTest
 				return count;
 			};
 
-			AdaptiveDownscale::Module module;
+			ScopedModule modHolder;
+			AdaptiveDownscale::Module& module = *modHolder;
 			module.SetCutSource([](uint64_t, uint64_t) {
 				AdaptiveDownscale::CutVerdict v;
 				v.state = AdaptiveDownscale::CutVerdict::State::Known;
@@ -1933,8 +1940,8 @@ namespace VideoProcessorTest
 
 				pl_tex_params tp{};
 				tp.w = dw; tp.h = dh; tp.format = rig.dstFmt; tp.renderable = true; tp.host_readable = true;
-				pl_tex target = pl_tex_create(rig.gpu, &tp);
-				Assert::IsNotNull(target);
+				ScopedTex target(rig.gpu, pl_tex_create(rig.gpu, &tp));
+				Assert::IsNotNull(target.tex);
 				pl_frame image = TargetLutGpuFixture::MakeRgbFrame(src);
 				image.color.transfer = PL_COLOR_TRC_GAMMA22;
 				pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target);
@@ -1950,7 +1957,6 @@ namespace VideoProcessorTest
 				params.num_hooks = static_cast<int>(list.size());
 				const bool ok = pl_render_image(rig.fixture.Renderer(), &image, &out, &params);
 				pl_gpu_finish(rig.gpu);
-				pl_tex_destroy(rig.gpu, &target);
 				Assert::IsTrue(ok, L"the WARP render ran");
 			};
 
@@ -2500,12 +2506,12 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
 			std::string log;
-			fixture.CaptureLog(&log);
+			ScopedLogCapture logCapture(fixture, log);
 
 			const std::string ssimSource = LoadBundledShader("SSimDownscaler.glsl");
 			Assert::IsFalse(ssimSource.empty(), L"SSimDownscaler.glsl must load");
-			const pl_hook* ssim = pl_mpv_user_shader_parse(gpu, ssimSource.data(), ssimSource.size());
-			Assert::IsNotNull(ssim, L"SSimDownscaler.glsl must parse");
+			ScopedHook ssim(pl_mpv_user_shader_parse(gpu, ssimSource.data(), ssimSource.size()));
+			Assert::IsNotNull(ssim.hook, L"SSimDownscaler.glsl must parse");
 
 			pl_fmt srcFmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
@@ -2519,7 +2525,7 @@ namespace VideoProcessorTest
 			static constexpr int sw = 128, sh = 96, dw = 64, dh = 48;
 			static constexpr int bw = sw / 16, bh = sh / 16;
 
-			auto makeSourceTex = [&](const std::function<float(int, int)>& pattern) -> pl_tex
+			auto makeSourceTex = [&](const std::function<float(int, int)>& pattern) -> ScopedTex
 			{
 				std::vector<float> rgba(static_cast<size_t>(sw) * sh * 4, 0.0f);
 				for (int y = 0; y < sh; ++y)
@@ -2538,14 +2544,14 @@ namespace VideoProcessorTest
 				tp.format = srcFmt;
 				tp.sampleable = true;
 				tp.initial_data = rgba.data();
-				pl_tex tex = pl_tex_create(gpu, &tp);
-				Assert::IsNotNull(tex, L"RGBA32F source texture creation failed");
+				ScopedTex tex(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(tex.tex, L"RGBA32F source texture creation failed");
 				return tex;
 			};
 
 			// Frame 1: high-contrast 2x2 checkerboard (left) + 2-px vertical stripes (right) so SSIM and
 			// faithful ewa_lanczossharp diverge strongly at 2x downscale (large Frame-1 residual).
-			pl_tex frame1Tex = makeSourceTex([](int x, int y) -> float
+			ScopedTex frame1Tex = makeSourceTex([](int x, int y) -> float
 			{
 				if (x < sw / 2)
 					return (((x / 2) + (y / 2)) % 2) != 0 ? 0.90f : 0.10f;
@@ -2554,7 +2560,7 @@ namespace VideoProcessorTest
 
 			// Frame 2: completely different scene — uniform flat 0.50 (top half, zero own residual)
 			// plus horizontal stripes (bottom half, orthogonal non-zero own residual).
-			pl_tex frame2Tex = makeSourceTex([](int, int y) -> float
+			ScopedTex frame2Tex = makeSourceTex([](int, int y) -> float
 			{
 				if (y < sh / 2)
 					return 0.50f;
@@ -2576,8 +2582,8 @@ namespace VideoProcessorTest
 			fp.format = fieldFmt;
 			fp.sampleable = true;
 			fp.initial_data = fieldData.data();
-			pl_tex fieldTex = pl_tex_create(gpu, &fp);
-			Assert::IsNotNull(fieldTex, L"motion field texture creation failed");
+			ScopedTex fieldTex(gpu, pl_tex_create(gpu, &fp));
+			Assert::IsNotNull(fieldTex.tex, L"motion field texture creation failed");
 
 			const float trustVal = 1.0f;
 			pl_tex_params trp{};
@@ -2586,8 +2592,8 @@ namespace VideoProcessorTest
 			trp.format = trustFmt;
 			trp.sampleable = true;
 			trp.initial_data = &trustVal;
-			pl_tex trustTex = pl_tex_create(gpu, &trp);
-			Assert::IsNotNull(trustTex, L"frame trust texture creation failed");
+			ScopedTex trustTex(gpu, pl_tex_create(gpu, &trp));
+			Assert::IsNotNull(trustTex.tex, L"frame trust texture creation failed");
 
 			AdaptiveDownscale::Motion motion;
 			motion.field = fieldTex;
@@ -2604,8 +2610,8 @@ namespace VideoProcessorTest
 				tp.format = dstFmt;
 				tp.renderable = true;
 				tp.host_readable = true;
-				pl_tex target = pl_tex_create(gpu, &tp);
-				Assert::IsNotNull(target, L"RGBA32F target texture creation failed");
+				ScopedTex target(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(target.tex, L"RGBA32F target texture creation failed");
 
 				pl_frame image = TargetLutGpuFixture::MakeRgbFrame(src);
 				pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target);
@@ -2637,7 +2643,6 @@ namespace VideoProcessorTest
 				dl.tex = target;
 				dl.ptr = px.data();
 				Assert::IsTrue(pl_tex_download(gpu, &dl), L"RGBA32F target download failed");
-				pl_tex_destroy(gpu, &target);
 				return px;
 			};
 
@@ -2691,18 +2696,18 @@ namespace VideoProcessorTest
 
 			// Precondition: verify Frame 1 has a large SSIM-vs-faithful residual (> 0.05).
 			{
-				AdaptiveDownscale::Module preMod;
-				preMod.SetCutSource(constantCutSource(false));
+				ScopedModule preMod;
+				preMod->SetCutSource(constantCutSource(false));
 				AdaptiveDownscale::Settings ssimSt = makeSettings(false, false);
 				AdaptiveDownscale::Settings faithfulSt = ssimSt;
 				faithfulSt.wBase = 0.0f;
-				const std::vector<float> f1Ssim = renderFrame(preMod, ssimSt, 1, frame1Tex, false);
-				const std::vector<float> f1Faithful = renderFrame(preMod, faithfulSt, 2, frame1Tex, false);
+				const std::vector<float> f1Ssim = renderFrame(*preMod, ssimSt, 1, frame1Tex, false);
+				const std::vector<float> f1Faithful = renderFrame(*preMod, faithfulSt, 2, frame1Tex, false);
 				const float f1Residual = maxRgbAbsDiff(f1Ssim, f1Faithful);
 				Assert::IsTrue(f1Residual > 0.05f,
 					(L"precondition: Frame 1 must have strong SSIM-vs-faithful residual (> 0.05), got " +
 						std::to_wstring(f1Residual)).c_str());
-				preMod.Release();
+				preMod->Release();
 			}
 
 			for (bool grainGuard : { false, true })
@@ -2714,23 +2719,23 @@ namespace VideoProcessorTest
 				// Fresh non-stabilised Frame 2 reference.
 				std::vector<float> freshFrame2;
 				{
-					AdaptiveDownscale::Module refMod;
-					refMod.SetCutSource(constantCutSource(false));
-					freshFrame2 = renderFrame(refMod, stNoStab, 1, frame2Tex, false);
-					Assert::IsTrue(refMod.Active() && refMod.Failures() == 0,
+					ScopedModule refMod;
+					refMod->SetCutSource(constantCutSource(false));
+					freshFrame2 = renderFrame(*refMod, stNoStab, 1, frame2Tex, false);
+					Assert::IsTrue(refMod->Active() && refMod->Failures() == 0,
 						(modeLabel + L"fresh Frame 2 reference must render cleanly").c_str());
-					refMod.Release();
+					refMod->Release();
 				}
 
 				// 1. Confirmed cut on Frame 2 (seq = 2): Frame 1's residual must NOT bleed into Frame 2
 				//    (nor into a repeat presentation of Frame 2).
 				{
-					AdaptiveDownscale::Module cutMod;
-					cutMod.SetCutSource(constantCutSource(true));
-					renderFrame(cutMod, stStab, 1, frame1Tex, true);
-					const std::vector<float> cutFrame2 = renderFrame(cutMod, stStab, 2, frame2Tex, true);
-					const std::vector<float> cutFrame2Repeat = renderFrame(cutMod, stStab, 2, frame2Tex, true);
-					Assert::IsTrue(cutMod.Active() && cutMod.Failures() == 0,
+					ScopedModule cutMod;
+					cutMod->SetCutSource(constantCutSource(true));
+					renderFrame(*cutMod, stStab, 1, frame1Tex, true);
+					const std::vector<float> cutFrame2 = renderFrame(*cutMod, stStab, 2, frame2Tex, true);
+					const std::vector<float> cutFrame2Repeat = renderFrame(*cutMod, stStab, 2, frame2Tex, true);
+					Assert::IsTrue(cutMod->Active() && cutMod->Failures() == 0,
 						(modeLabel + L"confirmed-cut module must stay active with zero failures").c_str());
 
 					const float cutDiff = maxRgbAbsDiff(cutFrame2, freshFrame2);
@@ -2741,34 +2746,36 @@ namespace VideoProcessorTest
 					Assert::IsTrue(repeatDiff <= 1e-4f,
 						(modeLabel + L"repeat of confirmed-cut frame must have zero Frame-1 residual bleed (expected <= 1e-4, got " +
 							std::to_wstring(repeatDiff) + L")").c_str());
-					cutMod.Release();
+					cutMod->Release();
 				}
 
 				// 2. MANDATORY IN-TEST NEGATIVE CONTROL (exact same Frame 1 -> Frame 2 inputs with cut = false):
 				//    Frame 2 MUST hold Frame 1's residual (diverging from fresh Frame 2 by > 0.01), proving
 				//    residual hold is genuinely active and only stopped by the confirmed cut.
 				{
-					AdaptiveDownscale::Module noCutMod;
-					noCutMod.SetCutSource(constantCutSource(false));
-					renderFrame(noCutMod, stStab, 1, frame1Tex, true);
-					const std::vector<float> noCutFrame2 = renderFrame(noCutMod, stStab, 2, frame2Tex, true);
-					Assert::IsTrue(noCutMod.Active() && noCutMod.Failures() == 0,
+					ScopedModule noCutMod;
+					noCutMod->SetCutSource(constantCutSource(false));
+					renderFrame(*noCutMod, stStab, 1, frame1Tex, true);
+					const std::vector<float> noCutFrame2 = renderFrame(*noCutMod, stStab, 2, frame2Tex, true);
+					Assert::IsTrue(noCutMod->Active() && noCutMod->Failures() == 0,
 						(modeLabel + L"no-cut negative control module must stay active with zero failures").c_str());
-					Assert::IsTrue(noCutMod.StabilisedFrames() >= 1ull,
+					Assert::IsTrue(noCutMod->StabilisedFrames() >= 1ull,
 						(modeLabel + L"no-cut negative control must actually stabilise Frame 2").c_str());
 
 					const float noCutDiff = maxRgbAbsDiff(noCutFrame2, freshFrame2);
 					Assert::IsTrue(noCutDiff > 0.01f,
 						(modeLabel + L"negative control (cut=false): Frame 2 must hold Frame-1 residual (> 0.01), got " +
 							std::to_wstring(noCutDiff)).c_str());
-					noCutMod.Release();
+					noCutMod->Release();
 				}
 			}
 
-			for (pl_tex* t : { &frame1Tex, &frame2Tex, &fieldTex, &trustTex })
-				pl_tex_destroy(gpu, t);
-			pl_mpv_user_shader_destroy(&ssim);
-			fixture.CaptureLog(nullptr);
+			trustTex.Reset();
+			fieldTex.Reset();
+			frame2Tex.Reset();
+			frame1Tex.Reset();
+			ssim.Reset();
+			logCapture.Release();
 			AssertCleanLibplaceboLog(log);
 			Assert::AreEqual(0, pl_renderer_get_errors(fixture.Renderer()).num_disabled_hooks, L"A hook was disabled");
 		}
@@ -2786,12 +2793,12 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
 			std::string log;
-			fixture.CaptureLog(&log);
+			ScopedLogCapture logCapture(fixture, log);
 
 			const std::string ssimSource = LoadBundledShader("SSimDownscaler.glsl");
 			Assert::IsFalse(ssimSource.empty(), L"SSimDownscaler.glsl must load");
-			const pl_hook* ssim = pl_mpv_user_shader_parse(gpu, ssimSource.data(), ssimSource.size());
-			Assert::IsNotNull(ssim, L"SSimDownscaler.glsl must parse");
+			ScopedHook ssim(pl_mpv_user_shader_parse(gpu, ssimSource.data(), ssimSource.size()));
+			Assert::IsNotNull(ssim.hook, L"SSimDownscaler.glsl must parse");
 
 			pl_fmt srcFmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
@@ -2809,7 +2816,7 @@ namespace VideoProcessorTest
 			const pl_rect2df cropShift = { 16.0f, 16.0f, 144.0f, 112.0f };
 			const pl_rect2df cropZoom  = { 0.0f,  0.0f, 160.0f, 128.0f };
 
-			auto makeSourceTex = [&](const std::function<float(int, int)>& pattern) -> pl_tex
+			auto makeSourceTex = [&](const std::function<float(int, int)>& pattern) -> ScopedTex
 			{
 				std::vector<float> rgba(static_cast<size_t>(sw) * sh * 4, 0.0f);
 				for (int y = 0; y < sh; ++y)
@@ -2828,19 +2835,19 @@ namespace VideoProcessorTest
 				tp.format = srcFmt;
 				tp.sampleable = true;
 				tp.initial_data = rgba.data();
-				pl_tex tex = pl_tex_create(gpu, &tp);
-				Assert::IsNotNull(tex, L"RGBA32F source texture creation failed");
+				ScopedTex tex(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(tex.tex, L"RGBA32F source texture creation failed");
 				return tex;
 			};
 
-			pl_tex frame1Tex = makeSourceTex([](int x, int y) -> float
+			ScopedTex frame1Tex = makeSourceTex([](int x, int y) -> float
 			{
 				if (x < sw / 2)
 					return (((x / 2) + (y / 2)) % 2) != 0 ? 0.90f : 0.10f;
 				return ((x / 2) % 2) != 0 ? 0.90f : 0.10f;
 			});
 
-			pl_tex frame2Tex = makeSourceTex([](int, int y) -> float
+			ScopedTex frame2Tex = makeSourceTex([](int, int y) -> float
 			{
 				if (y < sh / 2)
 					return 0.50f;
@@ -2861,8 +2868,8 @@ namespace VideoProcessorTest
 			fp.format = fieldFmt;
 			fp.sampleable = true;
 			fp.initial_data = fieldData.data();
-			pl_tex fieldTex = pl_tex_create(gpu, &fp);
-			Assert::IsNotNull(fieldTex, L"motion field texture creation failed");
+			ScopedTex fieldTex(gpu, pl_tex_create(gpu, &fp));
+			Assert::IsNotNull(fieldTex.tex, L"motion field texture creation failed");
 
 			const float trustVal = 1.0f;
 			pl_tex_params trp{};
@@ -2871,8 +2878,8 @@ namespace VideoProcessorTest
 			trp.format = trustFmt;
 			trp.sampleable = true;
 			trp.initial_data = &trustVal;
-			pl_tex trustTex = pl_tex_create(gpu, &trp);
-			Assert::IsNotNull(trustTex, L"frame trust texture creation failed");
+			ScopedTex trustTex(gpu, pl_tex_create(gpu, &trp));
+			Assert::IsNotNull(trustTex.tex, L"frame trust texture creation failed");
 
 			auto noCutSource = [](uint64_t, uint64_t)
 			{
@@ -2891,8 +2898,8 @@ namespace VideoProcessorTest
 				tp.format = dstFmt;
 				tp.renderable = true;
 				tp.host_readable = true;
-				pl_tex target = pl_tex_create(gpu, &tp);
-				Assert::IsNotNull(target, L"RGBA32F target texture creation failed");
+				ScopedTex target(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(target.tex, L"RGBA32F target texture creation failed");
 
 				pl_frame image = TargetLutGpuFixture::MakeRgbFrame(src);
 				image.crop = crop;
@@ -2934,7 +2941,6 @@ namespace VideoProcessorTest
 				dl.tex = target;
 				dl.ptr = px.data();
 				Assert::IsTrue(pl_tex_download(gpu, &dl), L"RGBA32F target download failed");
-				pl_tex_destroy(gpu, &target);
 				return px;
 			};
 
@@ -2982,24 +2988,24 @@ namespace VideoProcessorTest
 				std::vector<float> freshAtBase;
 				std::vector<float> freshAtShift;
 				{
-					AdaptiveDownscale::Module refMod;
-					refMod.SetCutSource(noCutSource);
-					freshAtBase = renderCrop(refMod, stNoStab, 1, frame2Tex, cropBase, false);
-					freshAtShift = renderCrop(refMod, stNoStab, 2, frame2Tex, cropShift, false);
-					Assert::IsTrue(refMod.Active() && refMod.Failures() == 0,
+					ScopedModule refMod;
+					refMod->SetCutSource(noCutSource);
+					freshAtBase = renderCrop(*refMod, stNoStab, 1, frame2Tex, cropBase, false);
+					freshAtShift = renderCrop(*refMod, stNoStab, 2, frame2Tex, cropShift, false);
+					Assert::IsTrue(refMod->Active() && refMod->Failures() == 0,
 						(modeLabel + L"fresh Frame 2 crop references must render cleanly").c_str());
-					refMod.Release();
+					refMod->Release();
 				}
 
 				// 1. Pure origin shift (same crop WxH 128x96 and same output WxH 64x48):
 				//    {0, 0, 128, 96} -> {16, 16, 144, 112} with cut = false.
 				{
-					AdaptiveDownscale::Module shiftMod;
-					shiftMod.SetCutSource(noCutSource);
-					renderCrop(shiftMod, stStab, 1, frame1Tex, cropBase, true);
-					const std::vector<float> shiftedFrame2 = renderCrop(shiftMod, stStab, 2, frame2Tex, cropShift, true);
-					const std::vector<float> shiftedFrame2Repeat = renderCrop(shiftMod, stStab, 2, frame2Tex, cropShift, true);
-					Assert::IsTrue(shiftMod.Active() && shiftMod.Failures() == 0,
+					ScopedModule shiftMod;
+					shiftMod->SetCutSource(noCutSource);
+					renderCrop(*shiftMod, stStab, 1, frame1Tex, cropBase, true);
+					const std::vector<float> shiftedFrame2 = renderCrop(*shiftMod, stStab, 2, frame2Tex, cropShift, true);
+					const std::vector<float> shiftedFrame2Repeat = renderCrop(*shiftMod, stStab, 2, frame2Tex, cropShift, true);
+					Assert::IsTrue(shiftMod->Active() && shiftMod->Failures() == 0,
 						(modeLabel + L"crop-shift module must stay active with zero failures").c_str());
 
 					const float shiftDiff = maxRgbAbsDiff(shiftedFrame2, freshAtShift);
@@ -3010,50 +3016,52 @@ namespace VideoProcessorTest
 					Assert::IsTrue(repeatDiff <= 1e-4f,
 						(modeLabel + L"repeat after sourceCrop shift must have zero Frame-1 residual bleed (expected <= 1e-4, got " +
 							std::to_wstring(repeatDiff) + L")").c_str());
-					shiftMod.Release();
+					shiftMod->Release();
 				}
 
 				// 2. Crop extent/zoom shift (same origin (0, 0) and same output WxH 64x48):
 				//    {0, 0, 160, 128} -> {0, 0, 128, 96} with cut = false.
 				{
-					AdaptiveDownscale::Module zoomMod;
-					zoomMod.SetCutSource(noCutSource);
-					renderCrop(zoomMod, stStab, 1, frame1Tex, cropZoom, true);
-					const std::vector<float> zoomedFrame2 = renderCrop(zoomMod, stStab, 2, frame2Tex, cropBase, true);
-					Assert::IsTrue(zoomMod.Active() && zoomMod.Failures() == 0,
+					ScopedModule zoomMod;
+					zoomMod->SetCutSource(noCutSource);
+					renderCrop(*zoomMod, stStab, 1, frame1Tex, cropZoom, true);
+					const std::vector<float> zoomedFrame2 = renderCrop(*zoomMod, stStab, 2, frame2Tex, cropBase, true);
+					Assert::IsTrue(zoomMod->Active() && zoomMod->Failures() == 0,
 						(modeLabel + L"crop-extent shift module must stay active with zero failures").c_str());
 
 					const float zoomDiff = maxRgbAbsDiff(zoomedFrame2, freshAtBase);
 					Assert::IsTrue(zoomDiff <= 1e-4f,
 						(modeLabel + L"sourceCrop extent shift must stop Frame-1 residual bleed (expected <= 1e-4, got " +
 							std::to_wstring(zoomDiff) + L")").c_str());
-					zoomMod.Release();
+					zoomMod->Release();
 				}
 
 				// 3. MANDATORY IN-TEST NEGATIVE CONTROL (exact same Frame 1 -> Frame 2, cut = false,
 				//    UNCHANGED sourceCrop = cropBase): Frame 2 MUST blend in Frame 1's residual (> 0.01).
 				{
-					AdaptiveDownscale::Module steadyMod;
-					steadyMod.SetCutSource(noCutSource);
-					renderCrop(steadyMod, stStab, 1, frame1Tex, cropBase, true);
-					const std::vector<float> steadyFrame2 = renderCrop(steadyMod, stStab, 2, frame2Tex, cropBase, true);
-					Assert::IsTrue(steadyMod.Active() && steadyMod.Failures() == 0,
+					ScopedModule steadyMod;
+					steadyMod->SetCutSource(noCutSource);
+					renderCrop(*steadyMod, stStab, 1, frame1Tex, cropBase, true);
+					const std::vector<float> steadyFrame2 = renderCrop(*steadyMod, stStab, 2, frame2Tex, cropBase, true);
+					Assert::IsTrue(steadyMod->Active() && steadyMod->Failures() == 0,
 						(modeLabel + L"unchanged-crop negative control must stay active with zero failures").c_str());
-					Assert::IsTrue(steadyMod.StabilisedFrames() >= 1ull,
+					Assert::IsTrue(steadyMod->StabilisedFrames() >= 1ull,
 						(modeLabel + L"unchanged-crop negative control must stabilise Frame 2").c_str());
 
 					const float steadyDiff = maxRgbAbsDiff(steadyFrame2, freshAtBase);
 					Assert::IsTrue(steadyDiff > 0.01f,
 						(modeLabel + L"negative control (unchanged sourceCrop): Frame 2 must hold Frame-1 residual (> 0.01), got " +
 							std::to_wstring(steadyDiff)).c_str());
-					steadyMod.Release();
+					steadyMod->Release();
 				}
 			}
 
-			for (pl_tex* t : { &frame1Tex, &frame2Tex, &fieldTex, &trustTex })
-				pl_tex_destroy(gpu, t);
-			pl_mpv_user_shader_destroy(&ssim);
-			fixture.CaptureLog(nullptr);
+			trustTex.Reset();
+			fieldTex.Reset();
+			frame2Tex.Reset();
+			frame1Tex.Reset();
+			ssim.Reset();
+			logCapture.Release();
 			AssertCleanLibplaceboLog(log);
 			Assert::AreEqual(0, pl_renderer_get_errors(fixture.Renderer()).num_disabled_hooks, L"A hook was disabled");
 		}
@@ -3075,12 +3083,12 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
 			std::string log;
-			fixture.CaptureLog(&log);
+			ScopedLogCapture logCapture(fixture, log);
 
 			const std::string ssimSource = LoadBundledShader("SSimDownscaler.glsl");
 			Assert::IsFalse(ssimSource.empty(), L"SSimDownscaler.glsl must load");
-			const pl_hook* ssim = pl_mpv_user_shader_parse(gpu, ssimSource.data(), ssimSource.size());
-			Assert::IsNotNull(ssim, L"SSimDownscaler.glsl must parse");
+			ScopedHook ssim(pl_mpv_user_shader_parse(gpu, ssimSource.data(), ssimSource.size()));
+			Assert::IsNotNull(ssim.hook, L"SSimDownscaler.glsl must parse");
 
 			pl_fmt srcFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16,
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
@@ -3106,8 +3114,8 @@ namespace VideoProcessorTest
 			stp.format = srcFmt;
 			stp.sampleable = true;
 			stp.initial_data = srcPixels.data();
-			pl_tex srcTex = pl_tex_create(gpu, &stp);
-			Assert::IsNotNull(srcTex, L"source texture creation failed");
+			ScopedTex srcTex(gpu, pl_tex_create(gpu, &stp));
+			Assert::IsNotNull(srcTex.tex, L"source texture creation failed");
 
 			struct ScopedDisableFloat32Renderable
 			{
@@ -3157,10 +3165,11 @@ namespace VideoProcessorTest
 			gtp.format = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
 			gtp.sampleable = true;
 			gtp.initial_data = zeroGrain;
-			pl_tex dummyGrainTex = pl_tex_create(gpu, &gtp);
-			Assert::IsNotNull(dummyGrainTex, L"dummy kP10gGrainLevel texture creation failed");
+			ScopedTex dummyGrainTex(gpu, pl_tex_create(gpu, &gtp));
+			Assert::IsNotNull(dummyGrainTex.tex, L"dummy kP10gGrainLevel texture creation failed");
 
-			AdaptiveDownscale::Module module;
+			ScopedModule modHolder;
+			AdaptiveDownscale::Module& module = *modHolder;
 			// Known cut source so CutAvailable() is true and never shadows HalfFloatPictureFallback() in Fallback().
 			module.SetCutSource([](uint64_t, uint64_t)
 			{
@@ -3178,13 +3187,14 @@ namespace VideoProcessorTest
 			host.ssimInChain = []() { return true; };
 			host.motion = []() { return AdaptiveDownscaleStage::MotionSource(); };
 			host.publishStatus = []() {};
-			host.acquire = [dummyGrainTex](VpSkeleton::ProductId id, uint64_t, const VpSkeleton::VariantKey&)
+			const pl_tex rawDummyGrainTex = dummyGrainTex.tex;
+			host.acquire = [rawDummyGrainTex](VpSkeleton::ProductId id, uint64_t, const VpSkeleton::VariantKey&)
 			{
 				VpSkeleton::AcquireResult r;
 				if (id == VpSkeleton::kP10gGrainLevel)
 				{
 					r.status = VpSkeleton::AcquireStatus::Reused;
-					r.gpu.resource = const_cast<void*>(static_cast<const void*>(dummyGrainTex));
+					r.gpu.resource = const_cast<void*>(static_cast<const void*>(rawDummyGrainTex));
 					r.gpu.width = 1;
 					r.gpu.height = 1;
 				}
@@ -3226,8 +3236,8 @@ namespace VideoProcessorTest
 				tp.format = dstFmt;
 				tp.renderable = true;
 				tp.host_readable = true;
-				pl_tex target = pl_tex_create(gpu, &tp);
-				Assert::IsNotNull(target, L"target texture creation failed");
+				ScopedTex target(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(target.tex, L"target texture creation failed");
 
 				pl_frame image = TargetLutGpuFixture::MakeRgbFrame(srcTex);
 				pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target);
@@ -3243,7 +3253,6 @@ namespace VideoProcessorTest
 
 				const bool ok = pl_render_image(fixture.Renderer(), &image, &out, &params);
 				pl_gpu_finish(gpu);
-				pl_tex_destroy(gpu, &target);
 				Assert::IsTrue(ok, L"pl_render_image failed on WARP");
 			};
 
@@ -3322,10 +3331,10 @@ namespace VideoProcessorTest
 				L"negative control (32-bit float available): Fallback() must not be engaged");
 
 			module.Release();
-			pl_tex_destroy(gpu, &dummyGrainTex);
-			pl_tex_destroy(gpu, &srcTex);
-			pl_mpv_user_shader_destroy(&ssim);
-			fixture.CaptureLog(nullptr);
+			dummyGrainTex.Reset();
+			srcTex.Reset();
+			ssim.Reset();
+			logCapture.Release();
 			AssertCleanLibplaceboLog(log);
 			Assert::AreEqual(0, pl_renderer_get_errors(fixture.Renderer()).num_disabled_hooks, L"A hook was disabled");
 		}
@@ -4704,7 +4713,7 @@ if (q.x < size.x && q.y < size.y) {
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
 			std::string log;
-			fixture.CaptureLog(&log);
+			ScopedLogCapture logCapture(fixture, log);
 
 			static constexpr int sw = 64, sh = 64, ow = 96, oh = 96;
 			auto chroma = [](int, int, int) { return static_cast<uint16_t>(32768); };
@@ -4721,8 +4730,8 @@ if (q.x < size.x && q.y < size.y) {
 				"//!WHEN OUTPUT.h HOOKED.h / 1.300 >\n"
 				"//!DESC test nearest luma doubler\n"
 				"vec4 hook() { return HOOKED_tex((floor(HOOKED_pos * HOOKED_size) + 0.5) / HOOKED_size); }\n";
-			const pl_hook* cnn = pl_mpv_user_shader_parse(gpu, doubler, sizeof(doubler) - 1);
-			Assert::IsNotNull(cnn, L"stand-in CNN doubler hook must parse");
+			ScopedHook cnn(pl_mpv_user_shader_parse(gpu, doubler, sizeof(doubler) - 1));
+			Assert::IsNotNull(cnn.hook, L"stand-in CNN doubler hook must parse");
 
 			pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
 			pl_fmt r32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32, PL_FMT_CAP_SAMPLEABLE);
@@ -4730,12 +4739,12 @@ if (q.x < size.x && q.y < size.y) {
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
 			Assert::IsTrue(rgba32f && r32f && targetFmt, L"RGBA32F/R32F formats must exist on WARP");
 
-			auto makeTex = [&](int w, int h, pl_fmt fmt, const void* data) -> pl_tex
+			auto makeTex = [&](int w, int h, pl_fmt fmt, const void* data) -> ScopedTex
 			{
 				pl_tex_params tp{};
 				tp.w = w; tp.h = h; tp.format = fmt; tp.sampleable = true; tp.initial_data = data;
-				pl_tex t = pl_tex_create(gpu, &tp);
-				Assert::IsNotNull(t);
+				ScopedTex t(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(t.tex);
 				return t;
 			};
 
@@ -4743,8 +4752,8 @@ if (q.x < size.x && q.y < size.y) {
 			{
 				pl_tex_params tp{};
 				tp.w = ow; tp.h = oh; tp.format = targetFmt; tp.renderable = true; tp.host_readable = true;
-				pl_tex target = pl_tex_create(gpu, &tp);
-				Assert::IsNotNull(target);
+				ScopedTex target(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(target.tex);
 				pl_frame image{};
 				image.num_planes = 2;
 				image.planes[0].texture = planes.planes.luma;
@@ -4778,7 +4787,6 @@ if (q.x < size.x && q.y < size.y) {
 				d.tex = target;
 				d.ptr = px.data();
 				Assert::IsTrue(pl_tex_download(gpu, &d));
-				pl_tex_destroy(gpu, &target);
 				return px;
 			};
 
@@ -4812,7 +4820,7 @@ if (q.x < size.x && q.y < size.y) {
 					const size_t i = (static_cast<size_t>(by) * 4 + bx) * 4;
 					nanData[i] = (bx < 2) ? qnan : (by < 2 ? pinf : 0.0f);
 				}
-			pl_tex nanTex = makeTex(4, 4, rgba32f, nanData.data());
+			ScopedTex nanTex = makeTex(4, 4, rgba32f, nanData.data());
 			{
 				ScopedModule mod;
 				AdaptiveDownscale::Settings st;
@@ -4848,7 +4856,7 @@ if (q.x < size.x && q.y < size.y) {
 				Assert::IsTrue(cleanVsCnn < 0.01f,
 					L"clean nb=0 blocks on the same frame must stay at CNN (g=1)");
 			}
-			pl_tex_destroy(gpu, &nanTex);
+			nanTex.Reset();
 
 			// (2) POD2-H1 12-bit vs 10-bit kP10gGrainLevel scaling through AdaptiveDownscaleStage::Stage::Register:
 			//     sigma_8bit = 0.5 in 12-bit codes -> sigma_12 = 0.5 * 4095/255 = 8.0294 -> N_b = 64.47.
@@ -4858,7 +4866,7 @@ if (q.x < size.x && q.y < size.y) {
 			std::vector<float> lvl12Data(4 * 4 * 4, 0.0f);
 			for (size_t i = 0; i < lvl12Data.size(); i += 4)
 				lvl12Data[i] = sigma12 * sigma12;
-			pl_tex lvl12Tex = makeTex(4, 4, rgba32f, lvl12Data.data());
+			ScopedTex lvl12Tex = makeTex(4, 4, rgba32f, lvl12Data.data());
 
 			auto runStageUpscale = [&](const AdaptiveDownscale::Settings& st, bool vectorsRun,
 				std::function<VpSkeleton::AcquireResult(VpSkeleton::ProductId, uint64_t, const VpSkeleton::VariantKey&)> acquireFn)
@@ -4901,15 +4909,16 @@ if (q.x < size.x && q.y < size.y) {
 				st.grainLo = 3.0f; st.grainHi = 6.0f; st.grainFloor = 0.0f;
 				st.motionStrength = 0.0f;
 				st.upscaleSafe = "ewa_lanczossharp";   // match renderF32's pl_filter_ewa_lanczossharp faithfulRef
+				const pl_tex rawLvl12Tex = lvl12Tex.tex;
 				auto makeGrainAcquire = [&](int bits)
 				{
-					return [lvl12Tex, bits](VpSkeleton::ProductId id, uint64_t, const VpSkeleton::VariantKey&)
+					return [rawLvl12Tex, bits](VpSkeleton::ProductId id, uint64_t, const VpSkeleton::VariantKey&)
 					{
 						VpSkeleton::AcquireResult r;
 						if (id != VpSkeleton::kP10gGrainLevel)
 							return r;
 						r.status = VpSkeleton::AcquireStatus::Reused;
-						r.gpu.resource = const_cast<void*>(static_cast<const void*>(lvl12Tex));
+						r.gpu.resource = const_cast<void*>(static_cast<const void*>(rawLvl12Tex));
 						r.gpu.width = 4; r.gpu.height = 4;
 						if (bits > 0)
 						{
@@ -4930,14 +4939,14 @@ if (q.x < size.x && q.y < size.y) {
 				Assert::IsTrue(maxRgbDiffRegion(out10Neg, faithfulRef, 8, 8, ow - 8, oh - 8) < 0.01f,
 					L"POD2-H1 negative control: 10-bit scale on same 12-bit N_b over-scales 4x to faithful grain_floor");
 			}
-			pl_tex_destroy(gpu, &lvl12Tex);
+			lvl12Tex.Reset();
 
 			// (3) POD2-M7 VerifiedField::blockSize (32 px -> 2x2 grid on 64x64) & scaleToSourcePx via Stage::Register:
 			//     f.xy = (0.02, 0.0), cropH = 64, fps = 24 -> speed = 0.02 * scale / (64/24) = 0.0075 * scale.
 			//     With speedHi = 0.005 (rigid pan ramp 0.010..0.020): scale=4.0 -> speed=0.030 -> motionFloor=0 (faithful);
 			//     negative control scale=1.0 -> speed=0.0075 (and sub-pixel shutter/phase envelope ~0.996) -> sharp CNN (target=1.0).
 			std::vector<float> zeroGrain(4 * 4 * 4, 0.0f);
-			pl_tex cleanGrainTex = makeTex(4, 4, rgba32f, zeroGrain.data());
+			ScopedTex cleanGrainTex = makeTex(4, 4, rgba32f, zeroGrain.data());
 			std::vector<float> fieldData(2 * 2 * 4, 0.0f);
 			for (size_t i = 0; i < fieldData.size(); i += 4)
 			{
@@ -4946,9 +4955,9 @@ if (q.x < size.x && q.y < size.y) {
 				fieldData[i + 2] = 1.0f;   // full trust
 				fieldData[i + 3] = 1.0f;
 			}
-			pl_tex fieldTex = makeTex(2, 2, rgba32f, fieldData.data());
+			ScopedTex fieldTex = makeTex(2, 2, rgba32f, fieldData.data());
 			const float trustOne = 1.0f;
-			pl_tex trustTex = makeTex(1, 1, r32f, &trustOne);
+			ScopedTex trustTex = makeTex(1, 1, r32f, &trustOne);
 			{
 				AdaptiveDownscale::Settings st;
 				st.grainMap = false;
@@ -4960,28 +4969,31 @@ if (q.x < size.x && q.y < size.y) {
 				st.motionFloor = 0.0f;
 				st.motionSmoothMs = 0.0f;
 				st.upscaleSafe = "ewa_lanczossharp";   // match renderF32's pl_filter_ewa_lanczossharp faithfulRef
+				const pl_tex rawCleanGrainTex = cleanGrainTex.tex;
+				const pl_tex rawFieldTex = fieldTex.tex;
+				const pl_tex rawTrustTex = trustTex.tex;
 				auto makeMotionAcquire = [&](float scaleToSourcePx)
 				{
-					return [cleanGrainTex, fieldTex, trustTex, scaleToSourcePx](VpSkeleton::ProductId id, uint64_t, const VpSkeleton::VariantKey&)
+					return [rawCleanGrainTex, rawFieldTex, rawTrustTex, scaleToSourcePx](VpSkeleton::ProductId id, uint64_t, const VpSkeleton::VariantKey&)
 					{
 						VpSkeleton::AcquireResult r;
 						if (id == VpSkeleton::kP10gGrainLevel)
 						{
 							r.status = VpSkeleton::AcquireStatus::Reused;
-							r.gpu.resource = const_cast<void*>(static_cast<const void*>(cleanGrainTex));
+							r.gpu.resource = const_cast<void*>(static_cast<const void*>(rawCleanGrainTex));
 							r.gpu.width = 4; r.gpu.height = 4;
 							return r;
 						}
 						if (id == VpSkeleton::kP3AnalysisField)
 						{
 							auto vf = std::make_shared<VpMotion::VerifiedField>();
-							vf->fwd = fieldTex;
-							vf->trust = trustTex;
+							vf->fwd = rawFieldTex;
+							vf->trust = rawTrustTex;
 							vf->gridW = 2; vf->gridH = 2;
 							vf->blockSize = 32;
 							vf->scaleToSourcePx = scaleToSourcePx;
 							r.status = VpSkeleton::AcquireStatus::Reused;
-							r.gpu.resource = const_cast<void*>(static_cast<const void*>(fieldTex));
+							r.gpu.resource = const_cast<void*>(static_cast<const void*>(rawFieldTex));
 							r.gpu.textureSet = VpMotion::P3FieldFactsTag();
 							r.gpu.width = 2; r.gpu.height = 2;
 							r.gpu.keepAlive = vf;
@@ -4997,11 +5009,11 @@ if (q.x < size.x && q.y < size.y) {
 				Assert::IsTrue(maxRgbDiffRegion(outScale1Neg, cnnRef, 8, 8, ow - 8, oh - 8) < 0.01f,
 					L"POD2-M7 negative control: same field with scaleToSourcePx=1.0 stays below pan ramp (CNN)");
 			}
-			pl_tex_destroy(gpu, &trustTex);
-			pl_tex_destroy(gpu, &fieldTex);
-			pl_tex_destroy(gpu, &cleanGrainTex);
-			pl_mpv_user_shader_destroy(&cnn);
-			fixture.CaptureLog(nullptr);
+			trustTex.Reset();
+			fieldTex.Reset();
+			cleanGrainTex.Reset();
+			cnn.Reset();
+			logCapture.Release();
 			AssertCleanLibplaceboLog(log);
 			Assert::AreEqual(0, pl_renderer_get_errors(fixture.Renderer()).num_disabled_hooks, L"A hook was disabled");
 		}

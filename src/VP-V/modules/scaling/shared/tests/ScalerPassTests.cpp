@@ -541,13 +541,17 @@ namespace ScalerPassTestsNs
 			rp.w = tex->params.w; rp.h = tex->params.h; rp.format = fmt; rp.host_readable = true; rp.blit_dst = true;
 			pl_tex readable = pl_tex_create(gpu, &rp);
 			if (!readable) return false;
+			struct ScopedReadable
+			{
+				pl_gpu g;
+				pl_tex t;
+				~ScopedReadable() { if (t && g) pl_tex_destroy(g, &t); }
+			} readableGuard{ gpu, readable };
 			pl_tex_blit_params bp{}; bp.src = tex; bp.dst = readable;
 			pl_tex_blit(gpu, &bp);
 			bytes.assign(static_cast<size_t>(rp.w) * rp.h * fmt->texel_size, 0);
 			pl_tex_transfer_params d{}; d.tex = readable; d.ptr = bytes.data();
-			const bool ok = pl_tex_download(gpu, &d);
-			pl_tex_destroy(gpu, &readable);
-			return ok;
+			return pl_tex_download(gpu, &d);
 		}
 
 		// A one-component 32-bit float texture as an image.
@@ -615,6 +619,16 @@ namespace ScalerPassTestsNs
 			ScalerGuard& operator=(const ScalerGuard&) = delete;
 		};
 
+		struct RebaseGuard
+		{
+			pl_gpu gpu = nullptr;
+			SourceRebase::Module& mod;
+			RebaseGuard(pl_gpu g, SourceRebase::Module& m) : gpu(g), mod(m) {}
+			~RebaseGuard() { if (gpu) mod.Release(gpu); }
+			RebaseGuard(const RebaseGuard&) = delete;
+			RebaseGuard& operator=(const RebaseGuard&) = delete;
+		};
+
 		struct TexGuard
 		{
 			pl_gpu gpu = nullptr;
@@ -623,6 +637,16 @@ namespace ScalerPassTestsNs
 			~TexGuard() { if (tex && gpu) pl_tex_destroy(gpu, &tex); }
 			TexGuard(const TexGuard&) = delete;
 			TexGuard& operator=(const TexGuard&) = delete;
+		};
+
+		struct TexRefGuard
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex& tex;
+			TexRefGuard(pl_gpu g, pl_tex& t) : gpu(g), tex(t) {}
+			~TexRefGuard() { if (tex && gpu) pl_tex_destroy(gpu, &tex); }
+			TexRefGuard(const TexRefGuard&) = delete;
+			TexRefGuard& operator=(const TexRefGuard&) = delete;
 		};
 
 		struct ShaderObjGuard
@@ -683,9 +707,11 @@ namespace ScalerPassTestsNs
 			std::vector<uint16_t> raw;
 			const Image src = MakeImage(c.sw, c.sh);
 			pl_tex tex = UploadR16(gpu, src, &raw);
+			TexGuard texGuard(gpu, tex);
 			Assert::IsNotNull(tex, L"source upload");
 			const Image in = FromRaw(raw, c.sw, c.sh);
 			ScalerPass::Module pass;
+			ScalerGuard passGuard(gpu, pass);
 			ScalerPass::Settings st;
 			st.filter = spec;
 			st.axis = c.axis;
@@ -708,8 +734,6 @@ namespace ScalerPassTestsNs
 			std::snprintf(line, sizeof line, "%s: %dx%d -> %dx%d worst %.4f codes (10-bit)", name, c.sw, c.sh, got.w, got.h, worst);
 			Log(line);
 			Assert::IsTrue(worst <= tolerance, Wide(line).c_str());
-			pass.Release(gpu);
-			pl_tex_destroy(gpu, &tex);
 		}
 
 	public:
@@ -747,9 +771,11 @@ namespace ScalerPassTestsNs
 			for (int y = 0; y < h; ++y)
 				for (int x = 0; x < w; ++x) raw[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>((x * 16) << 4);   // 12-bit codes in 16 bits
 			pl_tex tex = UploadRaw(gpu, w, h, "r16", raw.data());
+			TexGuard texGuard(gpu, tex);
 			Assert::IsNotNull(tex);
 			const Image in = FromRaw(raw, w, h);
 			ScalerPass::Module pass;
+			ScalerGuard passGuard(gpu, pass);
 			ScalerPass::Settings st;
 			st.filter = Lanczos(3);
 			st.axis = ScalerPass::Axis::X;
@@ -776,8 +802,6 @@ namespace ScalerPassTestsNs
 			Assert::IsTrue(worst <= lsb12, L"within 1 LSB at 12 bits of the f32 reference");
 			Assert::IsTrue(worst10Bit > lsb12,
 				L"SC-22 negative control: 10-bit quantized ramp must fail 12-bit <= 1 LSB bound");
-			pass.Release(gpu);
-			pl_tex_destroy(gpu, &tex);
 		}
 
 		TEST_METHOD(ScalerGpuMigrationIdentityRebaseChromaPasses)
@@ -796,6 +820,8 @@ namespace ScalerPassTestsNs
 				craw[i * 2 + 1] = static_cast<uint16_t>(std::lround((1.0 - cbi.v[i] * 0.8) * 65535.0));
 			}
 			pl_tex ytex = UploadR16(gpu, luma), ctex = UploadRaw(gpu, cw, ch, "rg16", craw.data());
+			TexGuard ytexGuard(gpu, ytex);
+			TexGuard ctexGuard(gpu, ctex);
 			Assert::IsTrue(ytex && ctex);
 			pl_frame src{};
 			src.num_planes = 2;
@@ -805,12 +831,14 @@ namespace ScalerPassTestsNs
 			src.planes[1].shift_x = -0.5f;
 			SetRepr(src);
 			SourceRebase::Module rebase;
+			RebaseGuard rebaseGuard(gpu, rebase);
 			pl_frame rebased{};
 			Assert::IsTrue(rebase.Apply(gpu, dev.dispatch, src, 0.5, 0.5, rebased), Wide(rebase.LastError()).c_str());
 			pl_tex want = rebased.planes[1].texture;
 			Assert::IsNotNull(want);
 
 			ScalerPass::Module pass;
+			ScalerGuard passGuard(gpu, pass);
 			ScalerPass::Settings st;
 			st.filter = Lanczos(3);
 			st.axis = ScalerPass::Axis::Both;
@@ -828,10 +856,6 @@ namespace ScalerPassTestsNs
 			std::vector<uint8_t> a, b;
 			Assert::IsTrue(DownloadBytes(gpu, want, a) && DownloadBytes(gpu, got, b));
 			Assert::IsTrue(a == b, L"ScalerPass chroma == re-base chroma passes, bit for bit");
-			pass.Release(gpu);
-			rebase.Release(gpu);
-			pl_tex_destroy(gpu, &ytex);
-			pl_tex_destroy(gpu, &ctex);
 		}
 
 		TEST_METHOD(ScalerGpuCroppedWindowMatchesLibplaceboOrtho2)
@@ -854,6 +878,7 @@ namespace ScalerPassTestsNs
 				px[i * 4 + 3] = 1.0f;
 			}
 			pl_tex tex = UploadRaw(gpu, sw, sh, "rgba32f", px.data());
+			TexGuard texGuard(gpu, tex);
 			Assert::IsNotNull(tex);
 			const float antiring = 0.5f;
 
@@ -864,13 +889,15 @@ namespace ScalerPassTestsNs
 			pl_fmt f32 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, caps);
 			Assert::IsNotNull(f32);
 			pl_tex mid = nullptr, want = nullptr;
+			TexRefGuard midGuard(gpu, mid);
+			TexRefGuard wantGuard(gpu, want);
 			pl_tex_params tp{};
 			tp.format = f32; tp.sampleable = true; tp.renderable = true; tp.blit_src = true;
 			tp.w = w; tp.h = dh;
 			Assert::IsTrue(pl_tex_recreate(gpu, &mid, &tp));
 			tp.w = dw; tp.h = dh;
 			Assert::IsTrue(pl_tex_recreate(gpu, &want, &tp));
-			pl_shader_obj lut[2] = {};
+			ShaderObjGuard lut[2];
 			for (int pass = 0; pass < 2; ++pass)
 			{
 				pl_shader sh = pl_dispatch_begin(dev.dispatch);
@@ -893,14 +920,18 @@ namespace ScalerPassTestsNs
 				pl_sample_filter_params filter{};
 				filter.filter = pl_filter_lanczos;
 				filter.antiring = antiring;
-				filter.lut = &lut[pass];
+				filter.lut = &lut[pass].obj;
 				pl_dispatch_params dp{};
 				dp.shader = &sh;
 				dp.target = pass == 0 ? mid : want;
-				Assert::IsTrue(pl_shader_sample_ortho2(sh, &src, &filter) && pl_dispatch_finish(dev.dispatch, &dp));
+				const bool sampled = pl_shader_sample_ortho2(sh, &src, &filter);
+				if (!sampled && sh) pl_dispatch_abort(dev.dispatch, &sh);
+				const bool finished = sampled && pl_dispatch_finish(dev.dispatch, &dp);
+				Assert::IsTrue(finished);
 			}
 
 			ScalerPass::Module pass;
+			ScalerGuard passGuard(gpu, pass);
 			ScalerPass::Settings st;
 			st.filter = Lanczos(3);
 			st.axis = ScalerPass::Axis::Both;
@@ -914,12 +945,6 @@ namespace ScalerPassTestsNs
 			std::vector<uint8_t> a, b;
 			Assert::IsTrue(DownloadBytes(gpu, want, a) && DownloadBytes(gpu, got, b));
 			Assert::IsTrue(a == b, L"ScalerPass == the faithful ortho call sequence, bit for bit");
-			pass.Release(gpu);
-			pl_shader_obj_destroy(&lut[0]);
-			pl_shader_obj_destroy(&lut[1]);
-			pl_tex_destroy(gpu, &mid);
-			pl_tex_destroy(gpu, &want);
-			pl_tex_destroy(gpu, &tex);
 		}
 
 		TEST_METHOD(ScalerGpuPolarFlatStaysFlatAndIsDeterministic)
@@ -929,7 +954,10 @@ namespace ScalerPassTestsNs
 			pl_gpu gpu = dev.Gpu();
 			const Image flat(40, 30, 0.5);
 			pl_tex tex = UploadR16(gpu, flat);
+			TexGuard texGuard(gpu, tex);
+			Assert::IsNotNull(tex);
 			ScalerPass::Module pass;
+			ScalerGuard passGuard(gpu, pass);
 			ScalerPass::Settings st;
 			st.filter = Plain(Kind::EwaLanczosSharp);
 			st.axis = ScalerPass::Axis::Both;
@@ -948,8 +976,6 @@ namespace ScalerPassTestsNs
 			st.axis = ScalerPass::Axis::X;
 			Assert::IsFalse(pass.Apply(gpu, dev.dispatch, s, 89, 0, st, o2));
 			Assert::IsFalse(pass.LastError().empty());
-			pass.Release(gpu);
-			pl_tex_destroy(gpu, &tex);
 		}
 
 		TEST_METHOD(ScalerGpuHalfFloatIsAnnouncedAndLinearLightRefused)
@@ -959,7 +985,10 @@ namespace ScalerPassTestsNs
 			pl_gpu gpu = dev.Gpu();
 			const Image im = MakeImage(32, 24);
 			pl_tex tex = UploadR16(gpu, im);
+			TexGuard texGuard(gpu, tex);
+			Assert::IsNotNull(tex);
 			ScalerPass::Module pass;
+			ScalerGuard passGuard(gpu, pass);
 			ScalerPass::Settings st;
 			st.filter = Lanczos(3);
 			ScalerPass::Source s;
@@ -977,8 +1006,6 @@ namespace ScalerPassTestsNs
 			st.light = ScalerPass::Light::Linear;
 			Assert::IsFalse(pass.Apply(gpu, dev.dispatch, s, 64, 48, st, out));
 			Assert::IsFalse(pass.LastError().empty());
-			pass.Release(gpu);
-			pl_tex_destroy(gpu, &tex);
 		}
 
 		TEST_METHOD(ScalerGpuSingleAxisKeepsItsWindow)
@@ -987,7 +1014,10 @@ namespace ScalerPassTestsNs
 			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = dev.Gpu();
 			pl_tex tex = UploadR16(gpu, MakeImage(32, 24));
+			TexGuard texGuard(gpu, tex);
+			Assert::IsNotNull(tex);
 			ScalerPass::Module pass;
+			ScalerGuard passGuard(gpu, pass);
 			ScalerPass::Settings st;
 			st.filter = Lanczos(3);
 			st.axis = ScalerPass::Axis::X;
@@ -997,8 +1027,6 @@ namespace ScalerPassTestsNs
 			Assert::IsTrue(pass.Apply(gpu, dev.dispatch, s, 70, 0, st, out), Wide(pass.LastError()).c_str());
 			Assert::AreEqual(24, out->params.h);
 			Assert::IsFalse(pass.Apply(gpu, dev.dispatch, s, 70, 25, st, out), L"a mismatched unscaled axis is refused");
-			pass.Release(gpu);
-			pl_tex_destroy(gpu, &tex);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(ScalerGpuTiming)
@@ -1021,10 +1049,13 @@ namespace ScalerPassTestsNs
 			for (int y = 0; y < 1080; ++y)
 				for (int x = 0; x < 1920; ++x) raw[static_cast<size_t>(y) * 1920 + x] = static_cast<uint16_t>((((x >> 5) + (y >> 5)) & 1 ? 40000 : 20000) + ((x * 7 + y * 13) & 63));
 			pl_tex tex = UploadRaw(gpu, 1920, 1080, "r16", raw.data());
+			TexGuard texGuard(gpu, tex);
+			Assert::IsNotNull(tex);
 			const Spec specs[2] = { Lanczos(3), Plain(Kind::EwaLanczosSharp) };
 			for (const Spec& spec : specs)
 			{
 				ScalerPass::Module pass;
+				ScalerGuard passGuard(gpu, pass);
 				ScalerPass::Settings st;
 				st.filter = spec;
 				st.axis = ScalerPass::Axis::Both;
@@ -1076,9 +1107,7 @@ namespace ScalerPassTestsNs
 				std::snprintf(line, sizeof line, "ScalerPass 1080->2160 luma (%s): median %.3f ms over %zu frames (first %.3f ms)",
 					pass.Status().c_str(), medianMs, ms.size(), ms.front());
 				Log(line);
-				pass.Release(gpu);
 			}
-			pl_tex_destroy(gpu, &tex);
 		}
 
 		// S3-H3 (GPU): Compile and execute FixedQ14::GlslHeader + FixedQ14::GlslBody on WARP across 2-tap (Bilinear),
@@ -1141,9 +1170,11 @@ namespace ScalerPassTestsNs
 					pl_tex_params spTex{};
 					spTex.w = ax.in; spTex.h = ay.in; spTex.format = rg16SrcFmt; spTex.sampleable = true; spTex.initial_data = packedIn.data();
 					pl_tex srcTex = pl_tex_create(gpu, &spTex);
+					TexGuard srcTexGuard(gpu, srcTex);
 					pl_tex_params dpTex{};
 					dpTex.w = ax.out; dpTex.h = ay.out; dpTex.format = rg16DstFmt; dpTex.sampleable = true; dpTex.storable = true; dpTex.blit_src = true;
 					pl_tex dstTex = pl_tex_create(gpu, &dpTex);
+					TexGuard dstTexGuard(gpu, dstTex);
 					Assert::IsTrue(srcTex != nullptr && dstTex != nullptr);
 
 					const std::string header = F::GlslHeader("FX", "fx", ax, ay, sp);
@@ -1178,8 +1209,6 @@ namespace ScalerPassTestsNs
 					if (!compiled)
 					{
 						if (sh) pl_dispatch_abort(dev.dispatch, &sh);
-						pl_tex_destroy(gpu, &dstTex);
-						pl_tex_destroy(gpu, &srcTex);
 						Assert::Fail(L"FixedQ14 generated GLSL failed to compile on WARP");
 					}
 					pl_dispatch_compute_params cp{};
@@ -1192,8 +1221,6 @@ namespace ScalerPassTestsNs
 
 					std::vector<uint8_t> rawOut;
 					Assert::IsTrue(DownloadBytes(gpu, dstTex, rawOut));
-					pl_tex_destroy(gpu, &dstTex);
-					pl_tex_destroy(gpu, &srcTex);
 
 					Assert::AreEqual(want0.size() * 4u, rawOut.size());
 					for (size_t i = 0; i < want0.size(); ++i)
@@ -1882,6 +1909,98 @@ namespace ScalerPassTestsNs
 				Assert::AreEqual(16, fNeg->component_depth[0], L"negative control: must pick F16 when F32 is unavailable");
 				Assert::IsTrue(fellNeg, L"negative control: F16 fallback must set fellBackTo16=true");
 			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(OrthoPhysics1DGatesTwoTapKernelsAndDownscaleWhileEngagingLanczosUpscale)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OrthoPhysics1DGatesTwoTapKernelsAndDownscaleWhileEngagingLanczosUpscale)
+		{
+			// AUD04-G17: Verify ScalerPass OrthoPhysics1D (antiring > 0 && quantStep > 0 on 1D upscale)
+			// gates out 2-tap Hermite and Bilinear (maxDiff == 0.0f vs antiring=0, quantStep=0),
+			// engages on Lanczos(3) 64x64 -> 192x192 upscale (maxDiff > 1e-3f), and skips OrthoPhysics1D
+			// on 192x192 -> 96x96 downscale.
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"WARP device");
+			pl_gpu gpu = dev.Gpu();
+
+			struct ScopedTex
+			{
+				pl_gpu g = nullptr;
+				pl_tex t = nullptr;
+				~ScopedTex() { if (t) pl_tex_destroy(g, &t); }
+			};
+			struct ScopedPass
+			{
+				pl_gpu g = nullptr;
+				ScalerPass::Module* m = nullptr;
+				~ScopedPass() { if (m && g) m->Release(g); }
+			};
+
+			const int upInW = 64, upInH = 64, upOutW = 192, upOutH = 192;
+			std::vector<uint16_t> upRaw(static_cast<size_t>(upInW) * upInH);
+			for (int y = 0; y < upInH; ++y)
+				for (int x = 0; x < upInW; ++x)
+				{
+					const bool hi = (((x / 3) ^ (y / 3)) & 1) != 0;
+					upRaw[static_cast<size_t>(y) * upInW + x] = static_cast<uint16_t>(hi ? 58000u : 7000u);
+				}
+			ScopedTex upTex{ gpu, UploadRaw(gpu, upInW, upInH, "r16", upRaw.data()) };
+			Assert::IsNotNull(upTex.t);
+
+			auto runScale = [&](pl_tex srcTex, int dstW, int dstH, const Spec& spec, float ar, float qs) -> Image
+			{
+				ScalerPass::Module pass;
+				ScopedPass guard{ gpu, &pass };
+				ScalerPass::Settings st;
+				st.filter = spec;
+				st.axis = ScalerPass::Axis::Both;
+				st.precision = ScalerPass::Precision::F32;
+				st.antiring = ar;
+				st.quantStep = qs;
+				ScalerPass::Source s;
+				s.tex = srcTex;
+				pl_tex out = nullptr;
+				Assert::IsTrue(pass.Apply(gpu, dev.dispatch, s, dstW, dstH, st, out), Wide(pass.LastError()).c_str());
+				Image img;
+				Assert::IsTrue(DownloadFloatImage(gpu, out, img));
+				return img;
+			};
+
+			// 1) 2-tap Hermite and Bilinear 64x64 -> 192x192: OrthoPhysics1D is gated out (maxDiff == 0.0).
+			const Image hermitePhys = runScale(upTex.t, upOutW, upOutH, Plain(Kind::Hermite), 0.8f, 0.05f);
+			const Image hermitePlain = runScale(upTex.t, upOutW, upOutH, Plain(Kind::Hermite), 0.0f, 0.0f);
+			Assert::AreEqual(0.0, MaxDiff(hermitePhys, hermitePlain), 0.0,
+				L"2-tap Hermite must gate out OrthoPhysics1D and match antiring=0, quantStep=0 bit-for-bit");
+
+			const Image bilinearPhys = runScale(upTex.t, upOutW, upOutH, Plain(Kind::Bilinear), 0.8f, 0.05f);
+			const Image bilinearPlain = runScale(upTex.t, upOutW, upOutH, Plain(Kind::Bilinear), 0.0f, 0.0f);
+			Assert::AreEqual(0.0, MaxDiff(bilinearPhys, bilinearPlain), 0.0,
+				L"2-tap Bilinear must gate out OrthoPhysics1D and match antiring=0, quantStep=0 bit-for-bit");
+
+			// 2) Negative/positive control: Lanczos(3) (radius = 3 > 1) 64x64 -> 192x192 engages OrthoPhysics1D (maxDiff > 1e-3).
+			const float effAr = ScalerPass::EffectiveAntiring(0.8f, 0.0f, 0.05f);
+			const Image lanczosPhys = runScale(upTex.t, upOutW, upOutH, Lanczos(3), 0.8f, 0.05f);
+			const Image lanczosPlain = runScale(upTex.t, upOutW, upOutH, Lanczos(3), 0.0f, 0.0f);
+			const Image lanczosEffOnly = runScale(upTex.t, upOutW, upOutH, Lanczos(3), effAr, 0.0f);
+			Assert::IsTrue(MaxDiff(lanczosPhys, lanczosPlain) > 1e-3,
+				L"Lanczos(3) upscale with antiring=0.8, quantStep=0.05 must engage OrthoPhysics1D (>1e-3 vs plain)");
+			Assert::IsTrue(MaxDiff(lanczosPhys, lanczosEffOnly) > 1e-3,
+				L"Lanczos(3) OrthoPhysics1D slack clamp must diverge >1e-3 from stock zero-slack ortho2");
+
+			// 3) Downscale skip check: 192x192 -> 96x96 (outDim <= inSpan) skips OrthoPhysics1D and uses stock ortho2(effAr).
+			const int dnInW = 192, dnInH = 192, dnOutW = 96, dnOutH = 96;
+			std::vector<uint16_t> dnRaw(static_cast<size_t>(dnInW) * dnInH);
+			for (int y = 0; y < dnInH; ++y)
+				for (int x = 0; x < dnInW; ++x)
+					dnRaw[static_cast<size_t>(y) * dnInW + x] = static_cast<uint16_t>((((x / 3) ^ (y / 3)) & 1) ? 58000u : 7000u);
+			ScopedTex dnTex{ gpu, UploadRaw(gpu, dnInW, dnInH, "r16", dnRaw.data()) };
+			Assert::IsNotNull(dnTex.t);
+
+			const Image downPhys = runScale(dnTex.t, dnOutW, dnOutH, Lanczos(3), 0.8f, 0.05f);
+			const Image downEffOnly = runScale(dnTex.t, dnOutW, dnOutH, Lanczos(3), effAr, 0.0f);
+			Assert::AreEqual(0.0, MaxDiff(downPhys, downEffOnly), 0.0,
+				L"192x192 -> 96x96 downscale must skip OrthoPhysics1D and match stock EffectiveAntiring bit-for-bit");
 		}
 	};
 }

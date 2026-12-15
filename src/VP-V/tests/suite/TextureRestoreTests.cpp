@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -1125,21 +1126,72 @@ namespace TextureRestoreTestsNs
 		return q;
 	}
 
+	struct TexScopeGuard
+	{
+		pl_gpu gpu = nullptr;
+		pl_tex tex = nullptr;
+		TexScopeGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+		~TexScopeGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+		TexScopeGuard(const TexScopeGuard&) = delete;
+		TexScopeGuard& operator=(const TexScopeGuard&) = delete;
+	};
+
+	struct TexVecScopeGuard
+	{
+		pl_gpu gpu = nullptr;
+		std::vector<pl_tex> texs;
+		explicit TexVecScopeGuard(pl_gpu g) : gpu(g) {}
+		~TexVecScopeGuard() { for (pl_tex& t : texs) if (gpu && t) pl_tex_destroy(gpu, &t); }
+		TexVecScopeGuard(const TexVecScopeGuard&) = delete;
+		TexVecScopeGuard& operator=(const TexVecScopeGuard&) = delete;
+	};
+
+	struct ScopedTrModule
+	{
+		pl_gpu gpu = nullptr;
+		TextureRestore::Module mod;
+		explicit ScopedTrModule(pl_gpu g) : gpu(g) {}
+		~ScopedTrModule() { mod.Release(gpu); }
+		ScopedTrModule(const ScopedTrModule&) = delete;
+		ScopedTrModule& operator=(const ScopedTrModule&) = delete;
+	};
+
+	struct ScopedArenaRelease
+	{
+		VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>& arena;
+		explicit ScopedArenaRelease(VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>& a) : arena(a) {}
+		~ScopedArenaRelease() { arena.Release(); }
+		ScopedArenaRelease(const ScopedArenaRelease&) = delete;
+		ScopedArenaRelease& operator=(const ScopedArenaRelease&) = delete;
+	};
+
+	struct ScopedGeneralRateReset
+	{
+		const char* site = nullptr;
+		explicit ScopedGeneralRateReset(const char* s) : site(s) {}
+		~ScopedGeneralRateReset() { if (site) GeneralRate::MarkMeasured(site); }
+		ScopedGeneralRateReset(const ScopedGeneralRateReset&) = delete;
+		ScopedGeneralRateReset& operator=(const ScopedGeneralRateReset&) = delete;
+	};
+
 	Image Download(pl_gpu gpu, pl_tex tex)
 	{
+		Assert::IsNotNull(gpu, L"Download: gpu must not be null");
+		Assert::IsNotNull(tex, L"Download: source texture must not be null");
+		Assert::IsNotNull(tex->params.format, L"Download: source texture format must not be null");
 		pl_tex_params rp{};
 		rp.w = tex->params.w; rp.h = tex->params.h; rp.format = tex->params.format; rp.host_readable = true; rp.blit_dst = true;
-		pl_tex readable = pl_tex_create(gpu, &rp);
-		pl_tex_blit_params bp{}; bp.src = tex; bp.dst = readable;
+		TexScopeGuard readable(gpu, pl_tex_create(gpu, &rp));
+		Assert::IsNotNull(readable.tex, L"Download: host-readable staging texture creation failed");
+		pl_tex_blit_params bp{}; bp.src = tex; bp.dst = readable.tex;
+		Assert::IsTrue(tex->params.blit_src && readable.tex->params.blit_dst, L"Download: pl_tex_blit requires blit_src/blit_dst");
 		pl_tex_blit(gpu, &bp);
-		std::vector<uint16_t> raw(static_cast<size_t>(rp.w) * rp.h * tex->params.format->num_components);
-		pl_tex_transfer_params d{}; d.tex = readable; d.ptr = raw.data();
-		const bool ok = pl_tex_download(gpu, &d);
-		pl_tex_destroy(gpu, &readable);
-		Image out(rp.w, rp.h);
 		const int nc = tex->params.format->num_components;
-		if (ok)
-			for (size_t i = 0; i < out.v.size(); ++i) out.v[i] = raw[i * nc] / 64.0;
+		std::vector<uint16_t> raw(static_cast<size_t>(rp.w) * rp.h * nc, 0u);
+		pl_tex_transfer_params d{}; d.tex = readable.tex; d.ptr = raw.data();
+		Assert::IsTrue(pl_tex_download(gpu, &d), L"Download: pl_tex_download failed");
+		Image out(rp.w, rp.h);
+		for (size_t i = 0; i < out.v.size(); ++i) out.v[i] = raw[i * static_cast<size_t>(nc)] / 64.0;
 		return out;
 	}
 
@@ -1175,13 +1227,13 @@ namespace TextureRestoreTestsNs
 			Field moving(fw, fh, 0.0f, 0.0f, 1.0f);
 			for (int y = 0; y < fh; ++y)
 				for (int x = fw / 2; x < fw; ++x) moving.at(x, y)[0] = 3.0f;
-			pl_tex fieldTex = UploadField(gpu, moving);
-			Assert::IsNotNull(fieldTex);
+			TexScopeGuard fieldTex(gpu, UploadField(gpu, moving));
+			Assert::IsNotNull(fieldTex.tex);
 			for (int withField = 0; withField < 2; ++withField)
 			{
-				TextureRestore::Module module;
-				P11CpuModel model;
 				P11MemoRig p11Rig(gpu);
+				ScopedTrModule module(gpu);
+				P11CpuModel model;
 				for (int t = 0; t < 10; ++t)
 				{
 					Image f(kW, kH);
@@ -1189,14 +1241,15 @@ namespace TextureRestoreTestsNs
 						for (int x = 0; x < kW; ++x)
 							f.at(x, y) = x < kW / 2 ? big.at(x, y) : big.at((std::min)(kW + 63, x + 60 - 3 * t), y);
 					const Image in = Quantised(Dctq(Sum(f, Grain(kW, kH, 1.5 * kCode8, true, rng)), IsI(t, 8) ? 4.0 : 24.0));
-					pl_tex tex = UploadLuma(gpu, in);
+					TexScopeGuard tex(gpu, UploadLuma(gpu, in));
+					Assert::IsNotNull(tex.tex);
 					p11Rig.Offer(static_cast<uint64_t>(900 + t), in);
 					TextureRestore::Params p = Frame(900 + t);
 					p.sceneReader = &NoCutReader;   // D8: module and model follow the same shared verdict (no cut)
 					p.memo = &p11Rig.memo;
-					if (withField) { p.field = fieldTex; p.fieldScale = 1.0; }
+					if (withField) { p.field = fieldTex.tex; p.fieldScale = 1.0; }
 					pl_frame out{};
-					Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(tex), p, out), Wide(module.LastError()).c_str());
+					Assert::IsTrue(module.mod.Apply(gpu, dev.dispatch, LumaFrame(tex.tex), p, out), Wide(module.mod.LastError()).c_str());
 					const Image gpuOut = Download(gpu, out.planes[0].texture);
 					const Image cpuOut = model.Frame(in, p, withField ? &moving : nullptr);
 					int over = 0;
@@ -1212,20 +1265,17 @@ namespace TextureRestoreTestsNs
 					Logger::WriteMessage(text);
 					Assert::IsTrue(worst <= 2.0, Wide(text).c_str());
 					Assert::IsTrue(over <= static_cast<int>(gpuOut.v.size() / 1000), Wide(text).c_str());
-					pl_tex_destroy(gpu, &tex);
 				}
 				// cap 1.0: the source frame itself.
 				{
-					pl_tex tex = UploadLuma(gpu, Image(kW, kH, 300.0));
+					TexScopeGuard tex(gpu, UploadLuma(gpu, Image(kW, kH, 300.0)));
+					Assert::IsNotNull(tex.tex);
 					TextureRestore::Params p = Frame(990, 1.0);
 					pl_frame out{};
-					Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(tex), p, out));
-					Assert::IsTrue(out.planes[0].texture == tex, L"cap 1.0 returns the input");
-					pl_tex_destroy(gpu, &tex);
+					Assert::IsTrue(module.mod.Apply(gpu, dev.dispatch, LumaFrame(tex.tex), p, out));
+					Assert::IsTrue(out.planes[0].texture == tex.tex, L"cap 1.0 returns the input");
 				}
-				module.Release(gpu);
 			}
-			pl_tex_destroy(gpu, &fieldTex);
 		}
 
 		// SW-REPAIR TR-12 (lows-repair-colour-plan.md s4; P6-RATE contract in RateAssumedTests.cpp): an unknown content rate
@@ -1242,20 +1292,21 @@ namespace TextureRestoreTestsNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(TextureRestoreUnknownSourceRateIsListedAsAssumedRate)
 		{
+			const char* const site = "texture_restore";
+			ScopedGeneralRateReset rateReset(site);
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = dev.Gpu();
-			const char* const site = "texture_restore";
 			constexpr int kPhase = 4, kFrames = 3 * kPhase;   // measured, unknown, measured again
 			std::mt19937 rng(1212u);
 			const Image scene = Scene(kW, kH, rng);
 			std::vector<Image> inputs;
-			std::vector<pl_tex> textures;
+			TexVecScopeGuard textures(gpu);
 			for (int t = 0; t < kFrames; ++t)
 			{
 				inputs.push_back(Quantised(Dctq(Sum(scene, Grain(kW, kH, 1.5 * kCode8, true, rng)), IsI(t, 8) ? 4.0 : 24.0)));
-				textures.push_back(UploadLuma(gpu, inputs.back()));
-				Assert::IsNotNull(textures.back());
+				textures.texs.push_back(UploadLuma(gpu, inputs.back()));
+				Assert::IsNotNull(textures.texs.back());
 			}
 			auto listedHz = [&](double& hz) {
 				for (const GeneralRate::AssumedRate& entry : GeneralRate::AssumedRatesSnapshot())
@@ -1268,8 +1319,8 @@ namespace TextureRestoreTestsNs
 			};
 			// One run over the frames; `unknownHz` is the sourceHz of the middle phase. Checks the listing after every frame.
 			auto run = [&](double unknownHz, bool expectListed, std::vector<Image>& outputs) {
-				TextureRestore::Module module;
 				P11MemoRig rig(gpu);
+				ScopedTrModule module(gpu);
 				for (int t = 0; t < kFrames; ++t)
 				{
 					const uint64_t sequence = 1200u + static_cast<uint64_t>(t);
@@ -1279,8 +1330,8 @@ namespace TextureRestoreTestsNs
 					p.sceneReader = &NoCutReader;
 					p.memo = &rig.memo;
 					pl_frame out{};
-					Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(textures[static_cast<size_t>(t)]), p, out),
-						Wide(module.LastError()).c_str());
+					Assert::IsTrue(module.mod.Apply(gpu, dev.dispatch, LumaFrame(textures.texs[static_cast<size_t>(t)]), p, out),
+						Wide(module.mod.LastError()).c_str());
 					outputs.push_back(Download(gpu, out.planes[0].texture));
 					double hz = 0.0;
 					const bool listed = listedHz(hz);
@@ -1295,7 +1346,6 @@ namespace TextureRestoreTestsNs
 					else
 						Assert::IsFalse(listed, (L"a measured rate is never listed (and measuring again removes it); " + Wide(text)).c_str());
 				}
-				module.Release(gpu);
 			};
 			GeneralRate::MarkMeasured(site);
 			std::vector<Image> unknown, measured;
@@ -1303,8 +1353,6 @@ namespace TextureRestoreTestsNs
 			run(TextureRestore::kReferenceHz, false, measured);   // negative control: measured only, the same value
 			for (size_t t = 0; t < unknown.size(); ++t)
 				Assert::AreEqual(0.0, MaxAbsDiff(unknown[t], measured[t]), 0.0, L"the fallback value is unchanged: sourceHz 0 == kReferenceHz");
-			for (pl_tex& tex : textures)
-				pl_tex_destroy(gpu, &tex);
 		}
 
 		TEST_METHOD(TextureRestoreGpuSceneVerdictRestartsAndMissingIsCounted)
@@ -1318,21 +1366,21 @@ namespace TextureRestoreTestsNs
 			std::mt19937 rng(77u);
 			const Image scene = Scene(kW, kH, rng);
 			const Image fine = Quantised(Dctq(scene, 4.0)), coarse = Quantised(Dctq(scene, 24.0));
-			pl_tex fineTex = UploadLuma(gpu, fine), coarseTex = UploadLuma(gpu, coarse);
+			TexScopeGuard fineTex(gpu, UploadLuma(gpu, fine)), coarseTex(gpu, UploadLuma(gpu, coarse));
+			Assert::IsTrue(fineTex.tex != nullptr && coarseTex.tex != nullptr);
 			auto run = [&](VpDetailRestore::SceneReaderFn reader, double& change, unsigned long long& missing) {
-				TextureRestore::Module module;
 				P11MemoRig p11Rig(gpu);
+				ScopedTrModule module(gpu);
 				p11Rig.Offer(1u, fine);
 				p11Rig.Offer(2u, coarse);
 				TextureRestore::Params p1 = Frame(1), p2 = Frame(2);
 				p1.sceneReader = p2.sceneReader = reader;
 				p1.memo = p2.memo = &p11Rig.memo;
 				pl_frame o1{}, o2{};
-				Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(fineTex), p1, o1), Wide(module.LastError()).c_str());
-				Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(coarseTex), p2, o2), Wide(module.LastError()).c_str());
+				Assert::IsTrue(module.mod.Apply(gpu, dev.dispatch, LumaFrame(fineTex.tex), p1, o1), Wide(module.mod.LastError()).c_str());
+				Assert::IsTrue(module.mod.Apply(gpu, dev.dispatch, LumaFrame(coarseTex.tex), p2, o2), Wide(module.mod.LastError()).c_str());
 				change = MaxAbsDiff(Download(gpu, o2.planes[0].texture), coarse);
-				missing = module.SceneMissing();
-				module.Release(gpu);
+				missing = module.mod.SceneMissing();
 			};
 			double changeNone = 0.0, changeCut = 0.0, changeMissing = 0.0;
 			unsigned long long missNone = 0, missCut = 0, missMissing = 0;
@@ -1346,8 +1394,6 @@ namespace TextureRestoreTestsNs
 			Assert::AreEqual(0ull, missNone);
 			Assert::AreEqual(0ull, missCut);
 			Assert::AreEqual(1ull, missMissing, L"the missing record is counted");
-			pl_tex_destroy(gpu, &fineTex);
-			pl_tex_destroy(gpu, &coarseTex);
 		}
 
 		// GF-P5 S5: a stage that starts over (Forget) has no scene verdict yet: the "no scene record" state of the last frame and
@@ -1360,9 +1406,10 @@ namespace TextureRestoreTestsNs
 			std::mt19937 rng(77u);
 			const Image scene = Scene(kW, kH, rng);
 			const Image qImg = Quantised(Dctq(scene, 4.0));
-			pl_tex tex = UploadLuma(gpu, qImg);
+			TexScopeGuard tex(gpu, UploadLuma(gpu, qImg));
+			Assert::IsNotNull(tex.tex);
 			P11MemoRig p11Rig(gpu);
-			TextureRestore::Module module;
+			ScopedTrModule module(gpu);
 			for (uint64_t sequence = 1; sequence <= 2; ++sequence)
 			{
 				p11Rig.Offer(sequence, qImg);
@@ -1370,14 +1417,12 @@ namespace TextureRestoreTestsNs
 				p.memo = &p11Rig.memo;
 				p.sceneReader = &MissingReader;   // no scene record
 				pl_frame out{};
-				Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(tex), p, out), Wide(module.LastError()).c_str());
+				Assert::IsTrue(module.mod.Apply(gpu, dev.dispatch, LumaFrame(tex.tex), p, out), Wide(module.mod.LastError()).c_str());
 			}
-			Assert::IsTrue(module.SceneJudgeUnavailable(), L"precondition: the last frame had no scene record");
-			module.Forget();
-			Assert::IsFalse(module.SceneJudgeUnavailable(), L"Forget clears the scene-judge fallback");
-			Assert::AreEqual(1.0f, module.LastHistoryKeep(), 1e-6f, L"and the history keep");
-			module.Release(gpu);
-			pl_tex_destroy(gpu, &tex);
+			Assert::IsTrue(module.mod.SceneJudgeUnavailable(), L"precondition: the last frame had no scene record");
+			module.mod.Forget();
+			Assert::IsFalse(module.mod.SceneJudgeUnavailable(), L"Forget clears the scene-judge fallback");
+			Assert::AreEqual(1.0f, module.mod.LastHistoryKeep(), 1e-6f, L"and the history keep");
 		}
 
 		// GF-P5 S5: a self-restart frame (a sequence gap: restartAll) asks no scene verdict, so the previous frame's "no scene record"
@@ -1390,9 +1435,10 @@ namespace TextureRestoreTestsNs
 			std::mt19937 rng(77u);
 			const Image scene = Scene(kW, kH, rng);
 			const Image qImg = Quantised(Dctq(scene, 4.0));
-			pl_tex tex = UploadLuma(gpu, qImg);
+			TexScopeGuard tex(gpu, UploadLuma(gpu, qImg));
+			Assert::IsNotNull(tex.tex);
 			P11MemoRig p11Rig(gpu);
-			TextureRestore::Module module;
+			ScopedTrModule module(gpu);
 			const uint64_t sequences[3] = { 1, 2, 9 };   // the last one is not the next frame: it restarts on its own
 			for (int k = 0; k < 3; ++k)
 			{
@@ -1401,14 +1447,12 @@ namespace TextureRestoreTestsNs
 				p.memo = &p11Rig.memo;
 				p.sceneReader = &MissingReader;   // no scene record
 				pl_frame out{};
-				Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(tex), p, out), Wide(module.LastError()).c_str());
+				Assert::IsTrue(module.mod.Apply(gpu, dev.dispatch, LumaFrame(tex.tex), p, out), Wide(module.mod.LastError()).c_str());
 				if (k == 1)
-					Assert::IsTrue(module.SceneJudgeUnavailable(), L"precondition: a consecutive frame without a record is unavailable");
+					Assert::IsTrue(module.mod.SceneJudgeUnavailable(), L"precondition: a consecutive frame without a record is unavailable");
 			}
-			Assert::IsFalse(module.SceneJudgeUnavailable(), L"the self-restart frame is not unavailable");
-			Assert::AreEqual(0.0f, module.LastHistoryKeep(), 1e-6f, L"its history keep is 0");
-			module.Release(gpu);
-			pl_tex_destroy(gpu, &tex);
+			Assert::IsFalse(module.mod.SceneJudgeUnavailable(), L"the self-restart frame is not unavailable");
+			Assert::AreEqual(0.0f, module.mod.LastHistoryKeep(), 1e-6f, L"its history keep is 0");
 		}
 
 		TEST_METHOD(TextureRestoreGpuRepeatOfAnotherPictureKeepsTheReferences)
@@ -1422,13 +1466,14 @@ namespace TextureRestoreTestsNs
 			pl_gpu gpu = dev.Gpu();
 			std::mt19937 rng(171u);
 			const Image a = Scene(kW + 8, kH, rng);
-			TextureRestore::Module module;
-			P11CpuModel model;
 			P11MemoRig p11Rig(gpu);
+			ScopedTrModule module(gpu);
+			P11CpuModel model;
 			auto check = [&](const Image& in, const TextureRestore::Params& p, const char* what) {
-				pl_tex tex = UploadLuma(gpu, in);
+				TexScopeGuard tex(gpu, UploadLuma(gpu, in));
+				Assert::IsNotNull(tex.tex);
 				pl_frame out{};
-				Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(tex), p, out), Wide(module.LastError()).c_str());
+				Assert::IsTrue(module.mod.Apply(gpu, dev.dispatch, LumaFrame(tex.tex), p, out), Wide(module.mod.LastError()).c_str());
 				const Image gpuOut = Download(gpu, out.planes[0].texture);
 				const Image cpuOut = model.Frame(in, p);
 				int over = 0;
@@ -1443,7 +1488,6 @@ namespace TextureRestoreTestsNs
 				snprintf(text, sizeof(text), "%s: worst %.3f codes, %d px over 0.5", what, worst, over);
 				Logger::WriteMessage(text);
 				Assert::IsTrue(worst <= 2.0 && over <= static_cast<int>(gpuOut.v.size() / 1000), Wide(text).c_str());
-				pl_tex_destroy(gpu, &tex);
 			};
 			for (int t = 0; t < 7; ++t)
 			{
@@ -1466,7 +1510,6 @@ namespace TextureRestoreTestsNs
 					check(moved, p, "repeat of frame 3, moved 4 px");
 				}
 			}
-			module.Release(gpu);
 		}
 
 		TEST_METHOD(TextureRestoreGpuForeignGeometryKeepsTheReferences)
@@ -1478,9 +1521,9 @@ namespace TextureRestoreTestsNs
 			pl_gpu gpu = dev.Gpu();
 			std::mt19937 rng(181u);
 			const Image a = Scene(kW, kH, rng);
-			TextureRestore::Module module;
-			P11CpuModel model;
 			P11MemoRig p11Rig(gpu);
+			ScopedTrModule module(gpu);
+			P11CpuModel model;
 			double worstMain = 0.0, worstForeign = 0.0;
 			for (int t = 0; t < 6; ++t)
 			{
@@ -1489,9 +1532,10 @@ namespace TextureRestoreTestsNs
 				TextureRestore::Params p = Frame(1200 + t);
 				p.sceneReader = &NoCutReader;   // D8: the model follows the same shared verdict as the module
 				p.memo = &p11Rig.memo;
-				pl_tex tex = UploadLuma(gpu, in);
+				TexScopeGuard tex(gpu, UploadLuma(gpu, in));
+				Assert::IsNotNull(tex.tex);
 				pl_frame out{};
-				Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(tex), p, out), Wide(module.LastError()).c_str());
+				Assert::IsTrue(module.mod.Apply(gpu, dev.dispatch, LumaFrame(tex.tex), p, out), Wide(module.mod.LastError()).c_str());
 				const Image cpuOut = model.Frame(in, p);
 				Image halfPic(kW / 2, kH / 2);
 				for (int y = 0; y < halfPic.h; ++y)
@@ -1499,22 +1543,20 @@ namespace TextureRestoreTestsNs
 						halfPic.at(x, y) = std::round(0.25 * (in.at(2 * x, 2 * y) + in.at(2 * x + 1, 2 * y) + in.at(2 * x, 2 * y + 1) + in.at(2 * x + 1, 2 * y + 1)));
 				TextureRestore::Params pf = p;
 				pf.planeLines = kH / 2;
-				pl_tex stex = UploadLuma(gpu, halfPic);
+				TexScopeGuard stex(gpu, UploadLuma(gpu, halfPic));
+				Assert::IsNotNull(stex.tex);
 				pl_frame foreign{};
-				Assert::IsTrue(module.ApplyForeign(gpu, dev.dispatch, LumaFrame(stex), pf, foreign), Wide(module.LastError()).c_str());
+				Assert::IsTrue(module.mod.ApplyForeign(gpu, dev.dispatch, LumaFrame(stex.tex), pf, foreign), Wide(module.mod.LastError()).c_str());
 				Assert::IsTrue(foreign.planes[0].texture != out.planes[0].texture, L"its own output texture");
 				const Image fo = Download(gpu, foreign.planes[0].texture), fm = model.ForeignFrame(halfPic, pf);
 				for (size_t i = 0; i < fo.v.size(); ++i) worstForeign = (std::max)(worstForeign, std::fabs(fo.v[i] - fm.v[i]));
 				const Image mo = Download(gpu, out.planes[0].texture);
 				for (size_t i = 0; i < mo.v.size(); ++i) worstMain = (std::max)(worstMain, std::fabs(mo.v[i] - cpuOut.v[i]));
-				pl_tex_destroy(gpu, &tex);
-				pl_tex_destroy(gpu, &stex);
 			}
 			char text[160];
 			snprintf(text, sizeof(text), "foreign geometry: worst %.3f codes (foreign), %.3f (main)", worstForeign, worstMain);
 			Logger::WriteMessage(text);
 			Assert::IsTrue(worstForeign <= 2.0 && worstMain <= 2.0, Wide(text).c_str());
-			module.Release(gpu);
 		}
 
 		TEST_METHOD(TextureRestoreGpuArenaIsByteIdentical)
@@ -1531,17 +1573,18 @@ namespace TextureRestoreTestsNs
 			Field moving(fw, fh, 0.0f, 0.0f, 1.0f);
 			for (int y = 0; y < fh; ++y)
 				for (int x = fw / 2; x < fw; ++x) moving.at(x, y)[0] = 3.0f;
-			pl_tex fieldTex = UploadField(gpu, moving);
-			Assert::IsNotNull(fieldTex);
+			TexScopeGuard fieldTex(gpu, UploadField(gpu, moving));
+			Assert::IsNotNull(fieldTex.tex);
 			for (int withField = 0; withField < 2; ++withField)
 			{
 				VpSkeleton::PlTexBackend backend(gpu);
 				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+				ScopedArenaRelease arenaGuard(arena);
 				const auto requests = TextureRestore::ArenaRequests(gpu, kW, kH, kW / 2, kH / 2);
 				Assert::IsFalse(requests.empty(), L"the float formats map to arena formats");
 				Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(requests, VpSkeleton::Tier::T2)), L"arena reserve");
-				TextureRestore::Module a, b;
 				P11MemoRig p11Rig(gpu);
+				ScopedTrModule a(gpu), b(gpu);
 				int frames = 0;
 				for (int t = 0; t < 8; ++t)
 				{
@@ -1556,15 +1599,16 @@ namespace TextureRestoreTestsNs
 					TextureRestore::Params pa = Frame(1300 + src);
 					pa.sceneReader = &NoCutReader;
 					pa.memo = &p11Rig.memo;
-					if (withField) { pa.field = fieldTex; pa.fieldScale = 1.0; }
+					if (withField) { pa.field = fieldTex.tex; pa.fieldScale = 1.0; }
 					TextureRestore::Params pb = pa;
 					pb.arena = &arena;
-					pl_tex tex = UploadLuma(gpu, in);
+					TexScopeGuard tex(gpu, UploadLuma(gpu, in));
+					Assert::IsNotNull(tex.tex);
 					pl_frame outA{}, outB{};
 					arena.BeginFrame();
-					Assert::IsTrue(a.Apply(gpu, dev.dispatch, LumaFrame(tex), pa, outA), Wide(a.LastError()).c_str());
-					Assert::IsTrue(b.Apply(gpu, dev.dispatch, LumaFrame(tex), pb, outB), Wide(b.LastError()).c_str());
-					Assert::IsFalse(b.ScratchShort(), L"no shortage");
+					Assert::IsTrue(a.mod.Apply(gpu, dev.dispatch, LumaFrame(tex.tex), pa, outA), Wide(a.mod.LastError()).c_str());
+					Assert::IsTrue(b.mod.Apply(gpu, dev.dispatch, LumaFrame(tex.tex), pb, outB), Wide(b.mod.LastError()).c_str());
+					Assert::IsFalse(b.mod.ScratchShort(), L"no shortage");
 					const Image ia = Download(gpu, outA.planes[0].texture), ib = Download(gpu, outB.planes[0].texture);
 					Assert::IsTrue(ia.v == ib.v, (L"arena output equals private output, main, frame " + std::to_wstring(t)).c_str());
 					// The foreign geometry on the half-size picture.
@@ -1575,15 +1619,14 @@ namespace TextureRestoreTestsNs
 					TextureRestore::Params fa = pa, fb = pb;
 					fa.planeLines = kH / 2;
 					fb.planeLines = kH / 2;
-					pl_tex stex = UploadLuma(gpu, halfPic);
+					TexScopeGuard stex(gpu, UploadLuma(gpu, halfPic));
+					Assert::IsNotNull(stex.tex);
 					pl_frame foreignA{}, foreignB{};
-					Assert::IsTrue(a.ApplyForeign(gpu, dev.dispatch, LumaFrame(stex), fa, foreignA), Wide(a.LastError()).c_str());
-					Assert::IsTrue(b.ApplyForeign(gpu, dev.dispatch, LumaFrame(stex), fb, foreignB), Wide(b.LastError()).c_str());
-					Assert::IsFalse(b.ScratchShort(), L"no foreign shortage");
+					Assert::IsTrue(a.mod.ApplyForeign(gpu, dev.dispatch, LumaFrame(stex.tex), fa, foreignA), Wide(a.mod.LastError()).c_str());
+					Assert::IsTrue(b.mod.ApplyForeign(gpu, dev.dispatch, LumaFrame(stex.tex), fb, foreignB), Wide(b.mod.LastError()).c_str());
+					Assert::IsFalse(b.mod.ScratchShort(), L"no foreign shortage");
 					const Image fiA = Download(gpu, foreignA.planes[0].texture), fiB = Download(gpu, foreignB.planes[0].texture);
 					Assert::IsTrue(fiA.v == fiB.v, (L"arena output equals private output, foreign, frame " + std::to_wstring(t)).c_str());
-					pl_tex_destroy(gpu, &tex);
-					pl_tex_destroy(gpu, &stex);
 					++frames;
 				}
 				char text[160];
@@ -1593,12 +1636,8 @@ namespace TextureRestoreTestsNs
 				Assert::AreEqual(uint64_t(0), arena.Exhausted(), L"the arena never ran short");
 				Assert::IsFalse(arena.FrameDecision().engaged, L"scratch_arena released");
 				Assert::IsTrue(arena.Acquired() > 0, L"the arena was really used");
-				Assert::IsTrue(b.Failures() == 0 && a.Failures() == 0, L"no failures");
-				a.Release(gpu);
-				b.Release(gpu);
-				arena.Release();
+				Assert::IsTrue(b.mod.Failures() == 0 && a.mod.Failures() == 0, L"no failures");
 			}
-			pl_tex_destroy(gpu, &fieldTex);
 		}
 
 		TEST_METHOD(TextureRestoreGpuArenaShortageIsVisibleAndRecovers)
@@ -1612,8 +1651,8 @@ namespace TextureRestoreTestsNs
 			std::mt19937 rng(201u);
 			const Image a = Scene(kW, kH, rng);
 			const Image in = Quantised(Dctq(Sum(a, Grain(kW, kH, 1.5 * kCode8, true, rng)), 24.0));
-			pl_tex tex = UploadLuma(gpu, in);
-			Assert::IsNotNull(tex);
+			TexScopeGuard tex(gpu, UploadLuma(gpu, in));
+			Assert::IsNotNull(tex.tex);
 			P11MemoRig p11Rig(gpu);
 			p11Rig.Offer(1400u, in);
 			p11Rig.Offer(1402u, in);
@@ -1623,22 +1662,23 @@ namespace TextureRestoreTestsNs
 			{
 				VpSkeleton::PlTexBackend backend(gpu);
 				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+				ScopedArenaRelease arenaGuard(arena);
 				// 0: an empty plan; 1: a plan whose tier (T0) is below TextureRestore's (T1): shed.
 				if (tierCase == 0)
 					arena.Reserve(VpSkeleton::PlanArena(std::vector<VpSkeleton::ArenaRequest>(), VpSkeleton::Tier::T2));
 				else
 					arena.Reserve(VpSkeleton::PlanArena(requests, VpSkeleton::Tier::T0));
-				TextureRestore::Module module;
+				ScopedTrModule module(gpu);
 				TextureRestore::Params p = Frame(1400);
 				p.memo = &p11Rig.memo;
 				p.arena = &arena;
 				pl_frame out{};
 				arena.BeginFrame();
-				const unsigned long long before = module.Failures();
-				Assert::IsFalse(module.Apply(gpu, dev.dispatch, LumaFrame(tex), p, out), L"no scratch texture: Apply fails");
-				Assert::IsTrue(module.ScratchShort(), L"ScratchShort");
-				Assert::IsTrue(module.LastError().rfind("scratch memory short", 0) == 0, Wide(module.LastError()).c_str());
-				Assert::AreEqual(before + 1, module.Failures(), L"one failure counted");
+				const unsigned long long before = module.mod.Failures();
+				Assert::IsFalse(module.mod.Apply(gpu, dev.dispatch, LumaFrame(tex.tex), p, out), L"no scratch texture: Apply fails");
+				Assert::IsTrue(module.mod.ScratchShort(), L"ScratchShort");
+				Assert::IsTrue(module.mod.LastError().rfind("scratch memory short", 0) == 0, Wide(module.mod.LastError()).c_str());
+				Assert::AreEqual(before + 1, module.mod.Failures(), L"one failure counted");
 				const FallbackCatalog::Decision d = arena.FrameDecision();
 				Assert::IsTrue(d.engaged && d.id == "scratch_arena", L"scratch_arena engaged");
 				Assert::IsTrue(d.reason.find("texture_restore") != std::string::npos, Wide(d.reason).c_str());
@@ -1651,9 +1691,9 @@ namespace TextureRestoreTestsNs
 					TextureRestore::Params p1 = Frame(1401, 1.0);
 					p1.arena = &arena;
 					pl_frame same{};
-					Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(tex), p1, same));
-					Assert::IsTrue(same.planes[0].texture == tex, L"cap 1.0 returns the input");
-					Assert::IsFalse(module.ScratchShort(), L"ScratchShort reset by the next call");
+					Assert::IsTrue(module.mod.Apply(gpu, dev.dispatch, LumaFrame(tex.tex), p1, same));
+					Assert::IsTrue(same.planes[0].texture == tex.tex, L"cap 1.0 returns the input");
+					Assert::IsFalse(module.mod.ScratchShort(), L"ScratchShort reset by the next call");
 				}
 				// Recovery: a proper plan, a new frame, the failure made the next Apply restart.
 				arena.BeginFrame();
@@ -1663,23 +1703,19 @@ namespace TextureRestoreTestsNs
 				p2.memo = &p11Rig.memo;
 				p2.arena = &arena;
 				pl_frame out2{};
-				Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(tex), p2, out2), Wide(module.LastError()).c_str());
-				Assert::IsFalse(module.ScratchShort(), L"recovered");
+				Assert::IsTrue(module.mod.Apply(gpu, dev.dispatch, LumaFrame(tex.tex), p2, out2), Wide(module.mod.LastError()).c_str());
+				Assert::IsFalse(module.mod.ScratchShort(), L"recovered");
 				Assert::IsFalse(arena.FrameDecision().engaged, L"no shortage after recovery");
 				const Image got = Download(gpu, out2.planes[0].texture);
-				TextureRestore::Module fresh;
+				ScopedTrModule fresh(gpu);
 				TextureRestore::Params pf = Frame(1402);
 				pf.memo = &p11Rig.memo;
 				pl_frame outF{};
-				Assert::IsTrue(fresh.Apply(gpu, dev.dispatch, LumaFrame(tex), pf, outF), Wide(fresh.LastError()).c_str());
+				Assert::IsTrue(fresh.mod.Apply(gpu, dev.dispatch, LumaFrame(tex.tex), pf, outF), Wide(fresh.mod.LastError()).c_str());
 				const Image want = Download(gpu, outF.planes[0].texture);
 				Assert::IsTrue(got.v == want.v, L"the recovered frame equals a private-texture module's");
 				Logger::WriteMessage(tierCase == 0 ? "empty plan: visible, recovered" : "tier shed: visible, recovered");
-				module.Release(gpu);
-				fresh.Release(gpu);
-				arena.Release();
 			}
-			pl_tex_destroy(gpu, &tex);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreGpuTiming)
@@ -1711,16 +1747,22 @@ namespace TextureRestoreTestsNs
 						sharp.at(x, yy) = base + n(rng);
 						coarse.at(x, yy) = base + 0.5 * n(rng);
 					}
-				pl_tex texSharp = UploadLuma(gpu, sharp);
-				pl_tex texCoarse = UploadLuma(gpu, coarse);
-				Assert::IsTrue(texSharp != nullptr && texCoarse != nullptr);
+				TexScopeGuard texSharp(gpu, UploadLuma(gpu, sharp));
+				TexScopeGuard texCoarse(gpu, UploadLuma(gpu, coarse));
+				Assert::IsTrue(texSharp.tex != nullptr && texCoarse.tex != nullptr);
 
 				// Pre-upload 2 P11 band-energy slots before timing so CPU GrainSplit::Compute stays outside the timed loop.
 				P11MemoRig p11Rig(gpu);
 				p11Rig.Offer(0u, sharp, true);
 				p11Rig.Offer(1u, coarse, true);
-				VpSkeleton::SkeletonMemo timingMemo;
 				Vpv::Skeleton::OwnerGpuDevice ownerDev(gpu);
+				VpSkeleton::SkeletonMemo timingMemo;
+				struct TimingMemoScope
+				{
+					VpSkeleton::SkeletonMemo& m;
+					Vpv::Skeleton::OwnerGpuDevice& d;
+					~TimingMemoScope() { m.ReleaseGpuSpots(); d.Release(); }
+				} timingMemoScope{ timingMemo, ownerDev };
 				int hostTag = 0;
 				timingMemo.SetHost(&hostTag);
 				timingMemo.SetRenderThread(std::this_thread::get_id());
@@ -1743,37 +1785,32 @@ namespace TextureRestoreTestsNs
 					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP11RegionBlockStats), std::move(fill))
 					== VpSkeleton::SkeletonMemo::Registration::Registered);
 
-				TextureRestore::Module module;
+				ScopedTrModule module(gpu);
 				std::vector<double> ms;
 				for (int k = 0; k < 40; ++k)
 				{
-					pl_tex inTex = (k % 2 == 0) ? texSharp : texCoarse;
+					pl_tex inTex = (k % 2 == 0) ? texSharp.tex : texCoarse.tex;
 					TextureRestore::Params p = Frame(2000u + static_cast<uint64_t>(k));
 					p.sceneReader = &NoCutReader;
 					p.memo = &timingMemo;
 					pl_frame out{};
 					pl_gpu_finish(gpu);
 					const auto t0 = std::chrono::steady_clock::now();
-					Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(inTex), p, out), Wide(module.LastError()).c_str());
+					Assert::IsTrue(module.mod.Apply(gpu, dev.dispatch, LumaFrame(inTex), p, out), Wide(module.mod.LastError()).c_str());
 					pl_gpu_finish(gpu);
 					const auto t1 = std::chrono::steady_clock::now();
 					Assert::IsTrue(out.planes[0].texture != inTex, L"Apply must dispatch GPU passes (not 0-pass early return)");
 					timingMemo.OnSeal(p.sequence);
 					if (k >= 8) ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
 				}
-				Assert::AreEqual(40ull, module.P11EnergyHits(), L"all 40 timed frames must hit live P11");
-				Assert::AreEqual(0ull, module.P11EnergyFallbacks(), L"zero P11 early-return fallbacks permitted");
+				Assert::AreEqual(40ull, module.mod.P11EnergyHits(), L"all 40 timed frames must hit live P11");
+				Assert::AreEqual(0ull, module.mod.P11EnergyFallbacks(), L"zero P11 early-return fallbacks permitted");
 				std::sort(ms.begin(), ms.end());
 				const double medianMs = ms[ms.size() / 2];
 				Assert::IsTrue(std::isfinite(medianMs) && medianMs > 0.0, L"TextureRestore median GPU time must be finite and positive");
 				char text[160];
 				snprintf(text, sizeof(text), "texture restore %dx%d: median %.3f ms (min %.3f, max %.3f) over %zu frames", s[0], s[1], medianMs, ms.front(), ms.back(), ms.size());
 				Logger::WriteMessage(text);
-				timingMemo.ReleaseGpuSpots();
-				ownerDev.Release();
-				module.Release(gpu);
-				pl_tex_destroy(gpu, &texSharp);
-				pl_tex_destroy(gpu, &texCoarse);
 			}
 		}
 
@@ -2489,12 +2526,13 @@ namespace TextureRestoreTestsNs
 			const Image in1 = Quantised(Dctq(Sum(scene, Grain(kW, kH, 1.5 * kCode8, false, rng)), 26.0));
 
 			P11MemoRig p11Rig(gpu);
+			TexScopeGuard t0Guard(gpu, UploadLuma(gpu, in0));
+			TexScopeGuard t1Guard(gpu, UploadLuma(gpu, in1));
+			pl_tex t0 = t0Guard.tex;
+			pl_tex t1 = t1Guard.tex;
+			Assert::IsTrue(t0 != nullptr && t1 != nullptr);
 			TextureRestore::Module mod;
 			struct ModCleanup { pl_gpu g; TextureRestore::Module& m; ~ModCleanup() { m.Release(g); } } modCleanup{ gpu, mod };
-
-			pl_tex t0 = UploadLuma(gpu, in0);
-			pl_tex t1 = UploadLuma(gpu, in1);
-			Assert::IsTrue(t0 != nullptr && t1 != nullptr);
 
 			// Frame 1: prime temporal reference with valid P11.
 			p11Rig.Offer(1001u, in0, true);
@@ -2596,9 +2634,6 @@ namespace TextureRestoreTestsNs
 				Wide(std::string("control: with contiguous sequences the history is used (> 1 code vs fresh); ") + msg).c_str());
 			Assert::IsTrue(gapVsHistory > 1.0,
 				Wide(std::string("control: frame 4 is not the history-kept output (mutant 'no restart on a gap' fails); ") + msg).c_str());
-
-			pl_tex_destroy(gpu, &t0);
-			pl_tex_destroy(gpu, &t1);
 		}
 
 		// B7 M-2 / RP-04 (REPAIR #33): TextureRestore actively restores letterbox/pillarbox cropped and
@@ -3165,6 +3200,7 @@ namespace TextureRestoreTestsNs
 			{
 				VpSkeleton::PlTexBackend backend(gpu);
 				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+				ScopedArenaRelease arenaGuard(arena);
 				const auto reqs = TextureRestore::ArenaRequests(gpu, W, H);
 				Assert::IsFalse(reqs.empty(), L"TextureRestore::ArenaRequests returns mapped arena shapes");
 				Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(reqs, VpSkeleton::Tier::T2)), L"arena reserve");
@@ -3175,7 +3211,6 @@ namespace TextureRestoreTestsNs
 				Assert::IsTrue(arena.Acquired() > 0, L"arena-backed localSplit fallback actually acquires scratch textures");
 				Assert::IsFalse(arena.FrameDecision().engaged, L"scratch_arena remains released");
 				Assert::AreEqual(0.0, MaxAbsDiff(outArena, outDark), 0.0, L"arena-backed rebased fallback matches private output bit-for-bit");
-				arena.Release();
 			}
 
 			double maxBarDiff = 0.0, maxInteriorBleed = 0.0, maxInteriorRestore = 0.0;
@@ -3299,6 +3334,685 @@ namespace TextureRestoreTestsNs
 				for (int x = 0; x < W; ++x)
 					maxUncroppedBleed = (std::max)(maxUncroppedBleed, std::fabs(uncroppedDark.at(x, y) - uncroppedBright.at(x, y)));
 			Assert::IsTrue(maxUncroppedBleed > 1.0, L"negative control: uncropped rebased frame bleeds bar edge (> 1.0 code)");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreGpuFadePartialReducesReferencesAndMissingKeepRestartsVisibly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TextureRestoreGpuFadePartialReducesReferencesAndMissingKeepRestartsVisibly)
+		{
+			struct TexScopeGuard
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				TexScopeGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~TexScopeGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+				TexScopeGuard(const TexScopeGuard&) = delete;
+				TexScopeGuard& operator=(const TexScopeGuard&) = delete;
+			};
+			struct ScopedTrModule
+			{
+				pl_gpu gpu = nullptr;
+				TextureRestore::Module mod;
+				explicit ScopedTrModule(pl_gpu g) : gpu(g) {}
+				~ScopedTrModule() { mod.Release(gpu); }
+				ScopedTrModule(const ScopedTrModule&) = delete;
+				ScopedTrModule& operator=(const ScopedTrModule&) = delete;
+			};
+
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = dev.Gpu();
+
+			auto downloadChecked = [&](pl_tex tex) -> Image {
+				Assert::IsNotNull(tex, L"download source texture must not be null");
+				Assert::IsNotNull(tex->params.format, L"download source format must not be null");
+				pl_tex_params rp{};
+				rp.w = tex->params.w;
+				rp.h = tex->params.h;
+				rp.format = tex->params.format;
+				rp.host_readable = true;
+				rp.blit_dst = true;
+				TexScopeGuard readable(gpu, pl_tex_create(gpu, &rp));
+				Assert::IsNotNull(readable.tex, L"host-readable staging texture creation");
+				pl_tex_blit_params bp{};
+				bp.src = tex;
+				bp.dst = readable.tex;
+				Assert::IsTrue(tex->params.blit_src && readable.tex->params.blit_dst, L"pl_tex_blit to staging texture requires blit_src/blit_dst");
+				pl_tex_blit(gpu, &bp);
+				const int nc = tex->params.format->num_components;
+				std::vector<uint16_t> raw(static_cast<size_t>(rp.w) * rp.h * nc, 0u);
+				pl_tex_transfer_params dp{};
+				dp.tex = readable.tex;
+				dp.ptr = raw.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dp), L"pl_tex_download from staging texture");
+				Image out(rp.w, rp.h);
+				for (size_t i = 0; i < out.v.size(); ++i)
+					out.v[i] = raw[i * static_cast<size_t>(nc)] / 64.0;
+				return out;
+			};
+
+			// Build an in-focus textured patch confined to the interior (x in [48, 208), y in [16, 112)) with flat
+			// quiet left/right margins at the same luma 512.0 (so P11's quiet-block NLF estimator measures true low
+			// grain N and places the fine/mid carriers cleanly into T1/T2 rather than saturating kGrainGainBound).
+			// The low-band pedestal stays constant at 512.0 (zero low-band diff << allow2, so noFade never restarts),
+			// mid-band sine keeps F >> kFocusHi and T2 ratio ~0.88 > kMidLossHi, and fine Nyquist carrier (22 -> 11.5)
+			// keeps both fade_keep2 = 0.65^2 = 0.4225 (gT1 ~ 1.22) and fade_keep2 = 1.0 (gT1 ~ 1.88) strictly inside (1.0, cap = 2.0).
+			constexpr double kPi = 3.14159265358979323846;
+			std::mt19937 rng(9101u);
+			const Image grain0 = Grain(kW, kH, 0.5 * kCode8, false, rng);
+			const Image grain1 = Grain(kW, kH, 0.5 * kCode8, false, rng);
+			Image raw0(kW, kH), raw1(kW, kH);
+			for (int y = 0; y < kH; ++y)
+			{
+				for (int x = 0; x < kW; ++x)
+				{
+					const bool inPatch = (x >= 48 && x < kW - 48 && y >= 16 && y < kH - 16);
+					const double mid = inPatch ? (26.0 * std::sin(2.0 * kPi * x / 9.0) * std::cos(2.0 * kPi * y / 9.0)) : 0.0;
+					const double checker = inPatch ? (((x + y) & 1) == 0 ? 1.0 : -1.0) : 0.0;
+					raw0.at(x, y) = 512.0 + mid + 22.0 * checker + grain0.at(x, y);
+					raw1.at(x, y) = 512.0 + 0.94 * mid + 11.5 * checker + grain1.at(x, y);
+				}
+			}
+			const Image in0 = Quantised(raw0);
+			const Image in1 = Quantised(raw1);
+
+			P11MemoRig rigPartial(gpu), rigNoFade(gpu), rigNoKeep(gpu), rigFresh(gpu);
+			rigPartial.Offer(9101u, in0, true);
+			rigPartial.Offer(9102u, in1, true);
+			rigNoFade.Offer(9101u, in0, true);
+			rigNoFade.Offer(9102u, in1, true);
+			rigNoKeep.Offer(9101u, in0, true);
+			rigNoKeep.Offer(9102u, in1, true);
+			rigFresh.Offer(9102u, in1, true);
+
+			TexScopeGuard tex0(gpu, UploadLuma(gpu, in0));
+			TexScopeGuard tex1(gpu, UploadLuma(gpu, in1));
+			Assert::IsTrue(tex0.tex != nullptr && tex1.tex != nullptr, L"fade test input textures created");
+
+			ScopedTrModule modPartial(gpu), modNoFade(gpu), modNoKeep(gpu), modFresh(gpu);
+
+			VpDetailRestore::SceneReaderFn fadePartialReader = [](uint64_t seq, FrameAnalysis::Scene& sc) -> bool {
+				sc = FrameAnalysis::Scene();
+				sc.confirmed = true;
+				if (seq == 9102u)
+				{
+					sc.fade = true;
+					sc.fadeKeep = 0.65f;
+				}
+				else
+				{
+					sc.fadeKeep = 1.0f;
+				}
+				return true;
+			};
+			VpDetailRestore::SceneReaderFn noFadeReader = [](uint64_t, FrameAnalysis::Scene& sc) -> bool {
+				sc = FrameAnalysis::Scene();
+				sc.confirmed = true;
+				sc.fadeKeep = 1.0f;
+				return true;
+			};
+			VpDetailRestore::SceneReaderFn fadeMissingKeepReader = [](uint64_t seq, FrameAnalysis::Scene& sc) -> bool {
+				sc = FrameAnalysis::Scene();
+				sc.confirmed = true;
+				if (seq == 9102u)
+				{
+					sc.fade = true;
+					sc.fadeKeep = -1.0f;   // missing U7 v3 keep -> visible full restart
+				}
+				else
+				{
+					sc.fadeKeep = 1.0f;
+				}
+				return true;
+			};
+
+			auto runPair = [&](TextureRestore::Module& m, VpSkeleton::SkeletonMemo& memo, VpDetailRestore::SceneReaderFn reader) -> Image {
+				TextureRestore::Params p1 = Frame(9101u, 2.0);
+				TextureRestore::Params p2 = Frame(9102u, 2.0);
+				p1.memo = p2.memo = &memo;
+				p1.sceneReader = p2.sceneReader = reader;
+				pl_frame o1{}, o2{};
+				Assert::IsTrue(m.Apply(gpu, dev.dispatch, LumaFrame(tex0.tex), p1, o1), Wide(m.LastError()).c_str());
+				Assert::IsTrue(m.Apply(gpu, dev.dispatch, LumaFrame(tex1.tex), p2, o2), Wide(m.LastError()).c_str());
+				Assert::AreEqual(0ull, m.Failures());
+				return downloadChecked(o2.planes[0].texture);
+			};
+
+			const Image imgPartial = runPair(modPartial.mod, rigPartial.memo, fadePartialReader);
+			const Image imgNoFade = runPair(modNoFade.mod, rigNoFade.memo, noFadeReader);
+			const Image imgNoKeep = runPair(modNoKeep.mod, rigNoKeep.memo, fadeMissingKeepReader);
+
+			TextureRestore::Params pFresh = Frame(9102u, 2.0);
+			pFresh.memo = &rigFresh.memo;
+			pFresh.sceneReader = noFadeReader;
+			pl_frame outFresh{};
+			Assert::IsTrue(modFresh.mod.Apply(gpu, dev.dispatch, LumaFrame(tex1.tex), pFresh, outFresh), Wide(modFresh.mod.LastError()).c_str());
+			const Image imgFresh = downloadChecked(outFresh.planes[0].texture);
+
+			auto restoredEnergy = [&](const Image& out) -> double {
+				double sumSq = 0.0;
+				int count = 0;
+				for (int y = 16; y < kH - 16; ++y)
+				{
+					for (int x = 16; x < kW - 16; ++x)
+					{
+						const double d = out.at(x, y) - in1.at(x, y);
+						sumSq += d * d;
+						++count;
+					}
+				}
+				return sumSq / (std::max)(1, count);
+			};
+
+			const double eFresh = restoredEnergy(imgFresh);
+			const double ePartial = restoredEnergy(imgPartial);
+			const double eNoFade = restoredEnergy(imgNoFade);
+
+			Assert::AreEqual(1ull, modPartial.mod.ScenePartials(), L"fade with fadeKeep=0.65 increments ScenePartials");
+			Assert::AreEqual(0ull, modPartial.mod.SceneFadeRestarts(), L"fade with valid keep does not fade-restart");
+			Assert::IsFalse(modPartial.mod.SceneJudgeUnavailable(), L"fade with valid keep is not unavailable");
+			Assert::AreEqual(0.65f, modPartial.mod.LastHistoryKeep(), 1e-6f, L"LastHistoryKeep latches 0.65f");
+
+			Assert::AreEqual(0ull, modNoFade.mod.ScenePartials(), L"no-fade control records 0 ScenePartials");
+			Assert::AreEqual(1.0f, modNoFade.mod.LastHistoryKeep(), 1e-6f, L"no-fade control keeps LastHistoryKeep == 1.0f");
+
+			Assert::IsTrue(ePartial > eFresh + 0.15, L"fade partial reset retains reduced history above cold restart");
+			Assert::IsTrue(eNoFade > ePartial + 0.50, L"fade_keep2 = 0.65^2 reduces restored energy strictly below unattenuated no-fade");
+
+			Assert::AreEqual(1ull, modNoKeep.mod.SceneFadeRestarts(), L"fade without keep increments SceneFadeRestarts");
+			Assert::AreEqual(0ull, modNoKeep.mod.ScenePartials(), L"fade without keep does not count as partial");
+			Assert::IsTrue(modNoKeep.mod.SceneJudgeUnavailable(), L"fade without keep visibly marks SceneJudgeUnavailable");
+			Assert::AreEqual(std::string(VpDetailRestore::SceneFadeWithoutKeepWhy()), std::string(modNoKeep.mod.SceneJudgeWhy()));
+			Assert::AreEqual(0.0f, modNoKeep.mod.LastHistoryKeep(), 1e-6f, L"fade without keep zeroes LastHistoryKeep");
+			Assert::IsTrue(imgNoKeep.v == imgFresh.v, L"fade without keep restarts bit-identically to a cold module");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreGpuLocalExtremaClampBoundsStepEdgeHalosUncroppedAndCropped)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TextureRestoreGpuLocalExtremaClampBoundsStepEdgeHalosUncroppedAndCropped)
+		{
+			struct TexScopeGuard
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				TexScopeGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~TexScopeGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+				TexScopeGuard(const TexScopeGuard&) = delete;
+				TexScopeGuard& operator=(const TexScopeGuard&) = delete;
+			};
+			struct ScopedTrModule
+			{
+				pl_gpu gpu = nullptr;
+				TextureRestore::Module mod;
+				explicit ScopedTrModule(pl_gpu g) : gpu(g) {}
+				~ScopedTrModule() { mod.Release(gpu); }
+				ScopedTrModule(const ScopedTrModule&) = delete;
+				ScopedTrModule& operator=(const ScopedTrModule&) = delete;
+			};
+
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = dev.Gpu();
+
+			auto downloadChecked = [&](pl_tex tex) -> Image {
+				Assert::IsNotNull(tex, L"download source texture must not be null");
+				pl_tex_params rp{};
+				rp.w = tex->params.w;
+				rp.h = tex->params.h;
+				rp.format = tex->params.format;
+				rp.host_readable = true;
+				rp.blit_dst = true;
+				TexScopeGuard readable(gpu, pl_tex_create(gpu, &rp));
+				Assert::IsNotNull(readable.tex, L"staging texture created");
+				pl_tex_blit_params bp{};
+				bp.src = tex;
+				bp.dst = readable.tex;
+				Assert::IsTrue(tex->params.blit_src && readable.tex->params.blit_dst, L"pl_tex_blit requires blit_src/blit_dst");
+				pl_tex_blit(gpu, &bp);
+				const int nc = tex->params.format->num_components;
+				std::vector<uint16_t> raw(static_cast<size_t>(rp.w) * rp.h * nc, 0u);
+				pl_tex_transfer_params dp{};
+				dp.tex = readable.tex;
+				dp.ptr = raw.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dp), L"pl_tex_download succeeded");
+				Image out(rp.w, rp.h);
+				for (size_t i = 0; i < out.v.size(); ++i)
+					out.v[i] = raw[i * static_cast<size_t>(nc)] / 64.0;
+				return out;
+			};
+
+			// 128x128 frame with flat left/right margins (exact N = 0 -> slack = 0), 200 -> 700 step edge at x = 64,
+			// pure step-edge rows y in [54, 74), and high-focus carrier rows y in [24, 54) U [74, 104) attenuated by 0.84
+			// on Frame 2 so tiles spanning y in [48, 80) carry active gT1/gT2 > 1.1 with g.w == 0.
+			const int W = 128, H = 128;
+			const int barY0 = 16, barY1 = H - 16;
+			auto makeStepFrame = [&](double carrierScale, bool withBars) -> Image {
+				Image img(W, H, 200.0);
+				for (int y = 0; y < H; ++y)
+				{
+					if (withBars && (y < barY0 || y >= barY1))
+					{
+						for (int x = 0; x < W; ++x)
+							img.at(x, y) = 64.0;
+						continue;
+					}
+					for (int x = 0; x < W; ++x)
+					{
+						double v = (x < W / 2) ? 200.0 : 700.0;
+						const bool inCarrierRows = (y >= 24 && y < 54) || (y >= 74 && y < 104);
+						if (inCarrierRows && x >= 32 && x < 96)
+							v += (55.0 * carrierScale) * std::sin(0.9 * x) * std::cos(0.8 * y);
+						img.at(x, y) = std::round(v);
+					}
+				}
+				return img;
+			};
+
+			auto stepExcursion = [](const Image& img, int x0, int x1, int y0, int y1) -> double {
+				double exc = 0.0;
+				for (int y = y0; y < y1; ++y)
+				{
+					for (int x = x0; x < x1; ++x)
+					{
+						const double c = img.at(x, y);
+						exc = (std::max)(exc, (std::max)(200.0 - c, c - 700.0));
+					}
+				}
+				return exc;
+			};
+
+			// 1. Uncropped Module::Apply (compiles applyCache.applyHeader[2] vs applyHeader[0] negative control).
+			{
+				const Image f0 = makeStepFrame(1.0, false);
+				const Image f1 = makeStepFrame(0.84, false);
+				P11MemoRig rigOff(gpu), rigOn(gpu);
+				rigOff.Offer(9201u, f0, true);
+				rigOff.Offer(9202u, f1, true);
+				rigOn.Offer(9201u, f0, true);
+				rigOn.Offer(9202u, f1, true);
+				TexScopeGuard t0(gpu, UploadLuma(gpu, f0));
+				TexScopeGuard t1(gpu, UploadLuma(gpu, f1));
+				Assert::IsTrue(t0.tex != nullptr && t1.tex != nullptr);
+
+				ScopedTrModule modOff(gpu), modOn(gpu);
+				auto runUncropped = [&](TextureRestore::Module& m, VpSkeleton::SkeletonMemo& memo, bool clampOn) -> Image {
+					TextureRestore::Params p0 = Frame(9201u, 1.8);
+					TextureRestore::Params p1 = Frame(9202u, 1.8);
+					p0.sceneReader = p1.sceneReader = &NoCutReader;
+					p0.memo = p1.memo = &memo;
+					p0.localExtremaClamp = p1.localExtremaClamp = clampOn;
+					pl_frame o0{}, o1{};
+					Assert::IsTrue(m.Apply(gpu, dev.dispatch, LumaFrame(t0.tex), p0, o0), Wide(m.LastError()).c_str());
+					Assert::IsTrue(m.Apply(gpu, dev.dispatch, LumaFrame(t1.tex), p1, o1), Wide(m.LastError()).c_str());
+					Assert::AreEqual(0ull, m.Failures());
+					return downloadChecked(o1.planes[0].texture);
+				};
+
+				const Image outOff = runUncropped(modOff.mod, rigOff.memo, false);
+				const Image outOn = runUncropped(modOn.mod, rigOn.memo, true);
+				const double excOff = stepExcursion(outOff, 48, 80, 59, 69);
+				const double excOn = stepExcursion(outOn, 48, 80, 59, 69);
+				Assert::IsTrue(excOff > 1.0, L"negative control: uncropped localExtremaClamp=false overshoots 200->700 step edge");
+				Assert::IsTrue(excOn <= 0.1 && excOn < excOff, L"uncropped localExtremaClamp=true bounds step-edge halo within [200, 700]");
+			}
+
+			// 2. Cropped Module::Apply (applyCache.applyHeader[3]) AND cropped Module::ApplyForeign (foreignCache.applyHeader[3]).
+			{
+				const Image cf0 = makeStepFrame(1.0, true);
+				const Image cf1 = makeStepFrame(0.84, true);
+				TexScopeGuard ct0(gpu, UploadLuma(gpu, cf0));
+				TexScopeGuard ct1(gpu, UploadLuma(gpu, cf1));
+				Assert::IsTrue(ct0.tex != nullptr && ct1.tex != nullptr);
+
+				const pl_frame pf0 = LumaFrame(ct0.tex);
+				const double cu = VpvGpu::CodeUnit(ct0.tex, pf0.repr.bits, 10);
+				P11MemoRig rigCropOff(gpu), rigCropOn(gpu);
+				rigCropOff.OfferP10(dev.dispatch, 9211u, ct0.tex, cu, 1.0, 0, barY0, W, barY1);
+				rigCropOff.OfferP10(dev.dispatch, 9212u, ct1.tex, cu, 1.0, 0, barY0, W, barY1);
+				rigCropOn.OfferP10(dev.dispatch, 9211u, ct0.tex, cu, 1.0, 0, barY0, W, barY1);
+				rigCropOn.OfferP10(dev.dispatch, 9212u, ct1.tex, cu, 1.0, 0, barY0, W, barY1);
+
+				const pl_rect2df cropRect{ 0.0f, static_cast<float>(barY0) / static_cast<float>(H),
+					1.0f, static_cast<float>(barY1) / static_cast<float>(H) };
+
+				ScopedTrModule modCropOff(gpu), modCropOn(gpu);
+				auto runCropped = [&](TextureRestore::Module& m, VpSkeleton::SkeletonMemo& memo, bool clampOn) -> Image {
+					TextureRestore::Params p0 = Frame(9211u, 1.8);
+					TextureRestore::Params p1 = Frame(9212u, 1.8);
+					p0.sceneReader = p1.sceneReader = &NoCutReader;
+					p0.memo = p1.memo = &memo;
+					p0.picture = p1.picture = cropRect;
+					p0.localExtremaClamp = p1.localExtremaClamp = clampOn;
+					pl_frame o0{}, o1{};
+					Assert::IsTrue(m.Apply(gpu, dev.dispatch, LumaFrame(ct0.tex), p0, o0), Wide(m.LastError()).c_str());
+					Assert::IsTrue(m.Apply(gpu, dev.dispatch, LumaFrame(ct1.tex), p1, o1), Wide(m.LastError()).c_str());
+					Assert::AreEqual(0ull, m.Failures());
+					return downloadChecked(o1.planes[0].texture);
+				};
+
+				const Image cropOutOff = runCropped(modCropOff.mod, rigCropOff.memo, false);
+				const Image cropOutOn = runCropped(modCropOn.mod, rigCropOn.memo, true);
+
+				double maxBarDiff = 0.0;
+				for (int y = 0; y < H; ++y)
+				{
+					if (y < barY0 || y >= barY1)
+					{
+						for (int x = 0; x < W; ++x)
+						{
+							maxBarDiff = (std::max)(maxBarDiff, std::fabs(cropOutOn.at(x, y) - 64.0));
+							maxBarDiff = (std::max)(maxBarDiff, std::fabs(cropOutOff.at(x, y) - 64.0));
+						}
+					}
+				}
+				Assert::AreEqual(0.0, maxBarDiff, 0.0, L"cropped Apply keeps letterbox bars untouched");
+				const double cropExcOff = stepExcursion(cropOutOff, 48, 80, 59, 69);
+				const double cropExcOn = stepExcursion(cropOutOn, 48, 80, 59, 69);
+				Assert::IsTrue(cropExcOff > 1.0, L"negative control: cropped localExtremaClamp=false overshoots 200->700 step edge");
+				Assert::IsTrue(cropExcOn <= 0.1 && cropExcOn < cropExcOff, L"cropped localExtremaClamp=true bounds step-edge halo");
+
+				// Cropped ApplyForeign (foreignCache.applyHeader[3] vs foreignCache.applyHeader[1]).
+				const int FW = 64, FH = 64, fBarY0 = 8, fBarY1 = FH - 8;
+				Image fStep(FW, FH, 200.0);
+				for (int y = 0; y < FH; ++y)
+				{
+					for (int x = 0; x < FW; ++x)
+						fStep.at(x, y) = (y < fBarY0 || y >= fBarY1) ? 64.0 : ((x < FW / 2) ? 200.0 : 700.0);
+				}
+				TexScopeGuard fTex(gpu, UploadLuma(gpu, fStep));
+				Assert::IsNotNull(fTex.tex);
+				const pl_rect2df fCropRect{ 0.0f, static_cast<float>(fBarY0) / static_cast<float>(FH),
+					1.0f, static_cast<float>(fBarY1) / static_cast<float>(FH) };
+
+				TextureRestore::Params pfOff = Frame(9212u, 1.8);
+				pfOff.planeLines = FH;
+				pfOff.picture = fCropRect;
+				pfOff.localExtremaClamp = false;
+				pl_frame foOff{}, foOn{};
+				Assert::IsTrue(modCropOn.mod.ApplyForeign(gpu, dev.dispatch, LumaFrame(fTex.tex), pfOff, foOff),
+					Wide(modCropOn.mod.LastError()).c_str());
+				const Image fImgOff = downloadChecked(foOff.planes[0].texture);
+
+				TextureRestore::Params pfOn = pfOff;
+				pfOn.localExtremaClamp = true;
+				Assert::IsTrue(modCropOn.mod.ApplyForeign(gpu, dev.dispatch, LumaFrame(fTex.tex), pfOn, foOn),
+					Wide(modCropOn.mod.LastError()).c_str());
+				Assert::AreEqual(0ull, modCropOn.mod.Failures());
+				const Image fImgOn = downloadChecked(foOn.planes[0].texture);
+
+				double fBarDiff = 0.0;
+				for (int y = 0; y < FH; ++y)
+				{
+					if (y < fBarY0 || y >= fBarY1)
+					{
+						for (int x = 0; x < FW; ++x)
+							fBarDiff = (std::max)(fBarDiff, std::fabs(fImgOn.at(x, y) - 64.0));
+					}
+				}
+				Assert::AreEqual(0.0, fBarDiff, 0.0, L"cropped ApplyForeign keeps letterbox bars untouched");
+				const double fExcOff = stepExcursion(fImgOff, 20, 44, 24, 40);
+				const double fExcOn = stepExcursion(fImgOn, 20, 44, 24, 40);
+				Assert::IsTrue(fExcOff > 1.0, L"negative control: cropped ApplyForeign localExtremaClamp=false overshoots step edge");
+				Assert::IsTrue(fExcOn <= 0.1 && fExcOn < fExcOff, L"cropped ApplyForeign localExtremaClamp=true bounds step-edge halo");
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreGpuSupports8Bit12Bit16BitAndFloatPlanesWithNaNScrubbing)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TextureRestoreGpuSupports8Bit12Bit16BitAndFloatPlanesWithNaNScrubbing)
+		{
+			struct TexScopeGuard
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				TexScopeGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~TexScopeGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+				TexScopeGuard(const TexScopeGuard&) = delete;
+				TexScopeGuard& operator=(const TexScopeGuard&) = delete;
+			};
+			struct ScopedTrModule
+			{
+				pl_gpu gpu = nullptr;
+				TextureRestore::Module mod;
+				explicit ScopedTrModule(pl_gpu g) : gpu(g) {}
+				~ScopedTrModule() { mod.Release(gpu); }
+				ScopedTrModule(const ScopedTrModule&) = delete;
+				ScopedTrModule& operator=(const ScopedTrModule&) = delete;
+			};
+
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = dev.Gpu();
+
+			auto downloadU16As10Bit = [&](pl_tex tex) -> Image {
+				Assert::IsNotNull(tex);
+				pl_tex_params rp{};
+				rp.w = tex->params.w;
+				rp.h = tex->params.h;
+				rp.format = tex->params.format;
+				rp.host_readable = true;
+				rp.blit_dst = true;
+				TexScopeGuard readable(gpu, pl_tex_create(gpu, &rp));
+				Assert::IsNotNull(readable.tex);
+				pl_tex_blit_params bp{};
+				bp.src = tex;
+				bp.dst = readable.tex;
+				Assert::IsTrue(tex->params.blit_src && readable.tex->params.blit_dst, L"pl_tex_blit requires blit_src/blit_dst");
+				pl_tex_blit(gpu, &bp);
+				const int nc = tex->params.format->num_components;
+				std::vector<uint16_t> raw(static_cast<size_t>(rp.w) * rp.h * nc, 0u);
+				pl_tex_transfer_params dp{};
+				dp.tex = readable.tex;
+				dp.ptr = raw.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dp));
+				Image out(rp.w, rp.h);
+				for (size_t i = 0; i < out.v.size(); ++i)
+					out.v[i] = raw[i * static_cast<size_t>(nc)] / 64.0;
+				return out;
+			};
+
+			// 1. Multi-bit-depth parity across colorDepth in {8, 10, 12, 16} (<= 1.5 10-bit-equivalent codes).
+			// Quantise test frames onto exact 8-bit code steps (multiples of 4 in 10-bit units) so all four bit depths
+			// encode the identical physical signal and isolate TextureRestore's bit-depth scaling laws.
+			std::mt19937 rng(9301u);
+			const Image scene = Scene(kW, kH, rng, 18.0);
+			auto quant8Aligned10 = [](const Image& y) -> Image {
+				Image q(y.w, y.h);
+				for (size_t i = 0; i < q.v.size(); ++i)
+				{
+					const long c8 = (std::min)(255L, (std::max)(0L, std::lround(y.v[i] / 4.0)));
+					q.v[i] = static_cast<double>(c8 * 4L);
+				}
+				return q;
+			};
+			const Image in0 = quant8Aligned10(Dctq(Sum(scene, Grain(kW, kH, 1.5 * kCode8, false, rng)), 4.0));
+			const Image in1 = quant8Aligned10(Dctq(Sum(scene, Grain(kW, kH, 1.5 * kCode8, false, rng)), 26.0));
+
+			auto runBitDepth = [&](int depth) -> Image {
+				const int shift = 16 - depth;
+				const double scaleFrom10 = std::ldexp(1.0, depth - 10);
+				const long maxCode = (1L << depth) - 1L;
+				auto uploadDepth = [&](const Image& img) -> pl_tex {
+					std::vector<uint16_t> buf(img.v.size());
+					for (size_t i = 0; i < buf.size(); ++i)
+					{
+						const long c = (std::min)(maxCode, (std::max)(0L, std::lround(img.v[i] * scaleFrom10)));
+						buf[i] = static_cast<uint16_t>(c << shift);
+					}
+					pl_tex_params tp{};
+					tp.w = img.w;
+					tp.h = img.h;
+					tp.format = pl_find_named_fmt(gpu, "r16");
+					tp.sampleable = true;
+					tp.blit_src = true;
+					tp.initial_data = buf.data();
+					return pl_tex_create(gpu, &tp);
+				};
+				TexScopeGuard t0(gpu, uploadDepth(in0));
+				TexScopeGuard t1(gpu, uploadDepth(in1));
+				Assert::IsTrue(t0.tex != nullptr && t1.tex != nullptr);
+
+				auto makeFrame = [&](pl_tex tex) -> pl_frame {
+					pl_frame f = LumaFrame(tex);
+					f.repr.bits.sample_depth = 16;
+					f.repr.bits.color_depth = depth;
+					f.repr.bits.bit_shift = shift;
+					return f;
+				};
+
+				P11MemoRig rig(gpu);
+				rig.Offer(9301u, in0, true);
+				rig.Offer(9302u, in1, true);
+				ScopedTrModule mod(gpu);
+				TextureRestore::Params p0 = Frame(9301u, 1.8);
+				TextureRestore::Params p1 = Frame(9302u, 1.8);
+				p0.colorDepth = p1.colorDepth = depth;
+				p0.sceneReader = p1.sceneReader = &NoCutReader;
+				p0.memo = p1.memo = &rig.memo;
+				pl_frame o0{}, o1{};
+				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, makeFrame(t0.tex), p0, o0), Wide(mod.mod.LastError()).c_str());
+				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, makeFrame(t1.tex), p1, o1), Wide(mod.mod.LastError()).c_str());
+				Assert::AreEqual(0ull, mod.mod.Failures());
+				return downloadU16As10Bit(o1.planes[0].texture);
+			};
+
+			const Image out10 = runBitDepth(10);
+			Assert::IsTrue(MaxAbsDiff(out10, in1) > 1.0, L"non-vacuous: 10-bit reference actively restores > 1.0 code");
+			for (int depth : { 8, 12, 16 })
+			{
+				const Image outD = runBitDepth(depth);
+				const double diff = MaxAbsDiff(outD, out10);
+				Assert::IsTrue(diff <= 1.5, (L"colorDepth=" + std::to_wstring(depth) + L" parity vs 10-bit exceeded 1.5 codes: " + std::to_wstring(diff)).c_str());
+			}
+
+			// 2. PL_FMT_FLOAT (r32f) plane with injected NaN and +Inf texels on BOTH stage-0 P11 and rebased localSplit
+			//    (where canReuseLocalLow == false forces TextureRestore's own tr_finite low-band pass): 100% finite output.
+			pl_fmt r32f = pl_find_named_fmt(gpu, "r32f");
+			Assert::IsNotNull(r32f, L"r32f format must exist on WARP/D3D11");
+			Assert::IsTrue(r32f->type == PL_FMT_FLOAT);
+
+			auto uploadFloatLuma = [&](const Image& img, bool injectNonFinite) -> pl_tex {
+				std::vector<float> buf(img.v.size());
+				for (size_t i = 0; i < buf.size(); ++i)
+					buf[i] = static_cast<float>(img.v[i] / 1023.0);
+				if (injectNonFinite)
+				{
+					buf[static_cast<size_t>(20) * img.w + 30] = std::numeric_limits<float>::quiet_NaN();
+					buf[static_cast<size_t>(60) * img.w + 90] = std::numeric_limits<float>::infinity();
+					buf[static_cast<size_t>(95) * img.w + 180] = -std::numeric_limits<float>::infinity();
+				}
+				pl_tex_params tp{};
+				tp.w = img.w;
+				tp.h = img.h;
+				tp.format = r32f;
+				tp.sampleable = true;
+				tp.blit_src = true;
+				tp.initial_data = buf.data();
+				return pl_tex_create(gpu, &tp);
+			};
+
+			auto floatFrame = [](pl_tex tex) -> pl_frame {
+				pl_frame f{};
+				f.num_planes = 1;
+				f.planes[0].texture = tex;
+				f.planes[0].components = 1;
+				f.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				f.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				f.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				f.repr.bits.sample_depth = 32;
+				f.repr.bits.color_depth = 10;
+				f.repr.bits.bit_shift = 0;
+				f.color = pl_color_space_bt709;
+				return f;
+			};
+
+			auto downloadFloatChecked = [&](pl_tex tex) -> std::vector<float> {
+				Assert::IsNotNull(tex);
+				Assert::IsTrue(tex->params.format->type == PL_FMT_FLOAT, L"float input must stay PL_FMT_FLOAT on output");
+				pl_tex_params rp{};
+				rp.w = tex->params.w;
+				rp.h = tex->params.h;
+				rp.format = tex->params.format;
+				rp.host_readable = true;
+				rp.blit_dst = true;
+				TexScopeGuard readable(gpu, pl_tex_create(gpu, &rp));
+				Assert::IsNotNull(readable.tex);
+				pl_tex_blit_params bp{};
+				bp.src = tex;
+				bp.dst = readable.tex;
+				Assert::IsTrue(tex->params.blit_src && readable.tex->params.blit_dst, L"pl_tex_blit requires blit_src/blit_dst");
+				pl_tex_blit(gpu, &bp);
+				const int nc = tex->params.format->num_components;
+				std::vector<float> raw(static_cast<size_t>(rp.w) * rp.h * nc, std::numeric_limits<float>::quiet_NaN());
+				pl_tex_transfer_params dp{};
+				dp.tex = readable.tex;
+				dp.ptr = raw.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dp));
+				std::vector<float> lumaOut(static_cast<size_t>(rp.w) * rp.h);
+				for (size_t i = 0; i < lumaOut.size(); ++i)
+					lumaOut[i] = raw[i * static_cast<size_t>(nc)];
+				return lumaOut;
+			};
+
+			TexScopeGuard ft0(gpu, uploadFloatLuma(in0, false));
+			TexScopeGuard ft1Poison(gpu, uploadFloatLuma(in1, true));
+			Assert::IsTrue(ft0.tex != nullptr && ft1Poison.tex != nullptr);
+
+			// (a) Stage-0 P11 path on r32f with NaN/+Inf/-Inf texels.
+			{
+				P11MemoRig rigF(gpu);
+				rigF.Offer(9311u, in0, true);
+				rigF.Offer(9312u, in1, true);
+				ScopedTrModule modF(gpu);
+				TextureRestore::Params p0 = Frame(9311u, 1.8);
+				TextureRestore::Params p1 = Frame(9312u, 1.8);
+				p0.sceneReader = p1.sceneReader = &NoCutReader;
+				p0.memo = p1.memo = &rigF.memo;
+				pl_frame o0{}, o1{};
+				Assert::IsTrue(modF.mod.Apply(gpu, dev.dispatch, floatFrame(ft0.tex), p0, o0), Wide(modF.mod.LastError()).c_str());
+				Assert::IsTrue(modF.mod.Apply(gpu, dev.dispatch, floatFrame(ft1Poison.tex), p1, o1), Wide(modF.mod.LastError()).c_str());
+				Assert::AreEqual(0ull, modF.mod.Failures());
+				const std::vector<float> got = downloadFloatChecked(o1.planes[0].texture);
+				size_t nonFiniteCount = 0;
+				double maxCleanRestoreCodes = 0.0;
+				for (int y = 0; y < kH; ++y)
+				{
+					for (int x = 0; x < kW; ++x)
+					{
+						const float v = got[static_cast<size_t>(y) * kW + x];
+						if (!std::isfinite(v))
+							++nonFiniteCount;
+						else if (std::abs(x - 30) > 8 && std::abs(x - 90) > 8 && std::abs(x - 180) > 8)
+							maxCleanRestoreCodes = (std::max)(maxCleanRestoreCodes, std::fabs(static_cast<double>(v) * 1023.0 - in1.at(x, y)));
+					}
+				}
+				Assert::AreEqual(size_t{ 0 }, nonFiniteCount, L"tr_finite scrubs all NaN/Inf texels on r32f P11 path");
+				Assert::IsTrue(maxCleanRestoreCodes > 1.0, L"clean regions of r32f plane still actively restore detail");
+			}
+
+			// (b) Rebased localSplit path on r32f (canReuseLocalLow == false at TextureRestore.cpp:1458).
+			{
+				ScopedTrModule modRebasedF(gpu);
+				TextureRestore::Params p0 = Frame(9321u, 1.8);
+				TextureRestore::Params p1 = Frame(9322u, 1.8);
+				p0.sceneReader = p1.sceneReader = &NoCutReader;
+				p0.fieldScale = p0.fieldScaleX = 0.5;
+				p1.fieldScale = p1.fieldScaleX = 0.5;
+				pl_frame o0{}, o1{};
+				Assert::IsTrue(modRebasedF.mod.Apply(gpu, dev.dispatch, floatFrame(ft0.tex), p0, o0, true), Wide(modRebasedF.mod.LastError()).c_str());
+				Assert::IsTrue(modRebasedF.mod.Apply(gpu, dev.dispatch, floatFrame(ft1Poison.tex), p1, o1, true), Wide(modRebasedF.mod.LastError()).c_str());
+				Assert::AreEqual(2ull, modRebasedF.mod.LocalSplitRuns(), L"rebased r32f plane executes on-plane localSplit with canReuseLocalLow==false");
+				Assert::AreEqual(0ull, modRebasedF.mod.Failures());
+				const std::vector<float> gotRebased = downloadFloatChecked(o1.planes[0].texture);
+				size_t nonFiniteCount = 0;
+				for (float v : gotRebased)
+					if (!std::isfinite(v))
+						++nonFiniteCount;
+				Assert::AreEqual(size_t{ 0 }, nonFiniteCount, L"canReuseLocalLow==false + tr_finite produces 100% finite r32f output");
+			}
 		}
 	};
 }
@@ -3650,8 +4364,8 @@ namespace TextureRestorePtdE4Ns
 			// Peak-held reference frame with 2x the grain energy (spec) and 6x (the case that reaches the user cap 2.0).
 			for (double refEnergy : { 2.0, 6.0 })
 			{
-				TextureRestore::Module module;
 				P11MemoRig p11Rig(gpu);
+				ScopedTrModule module(gpu);
 				Image prevIn, prevOut;
 				double corrIn = 0.0;
 				double corrOut = 0.0;
@@ -3683,17 +4397,16 @@ namespace TextureRestorePtdE4Ns
 					{
 						src = Image(kW, kH, 400.0);   // flat after grainy: nothing to scale
 					}
-					pl_tex inTex = UploadLuma(gpu, src);
-					Assert::IsNotNull(inTex);
+					TexScopeGuard inTex(gpu, UploadLuma(gpu, src));
+					Assert::IsNotNull(inTex.tex);
 					TextureRestore::Params p = Frame(12000 + static_cast<uint64_t>(t), TextureRestore::kCapMax);
 					p11Rig.Offer(p.sequence, src);
 					p.memo = &p11Rig.memo;
 					p.sceneReader = &NoCutReader;
 					pl_frame out{};
-					const bool ok = module.Apply(gpu, dev.dispatch, LumaFrame(inTex), p, out);
-					Assert::IsTrue(ok, Wide(module.LastError()).c_str());
+					const bool ok = module.mod.Apply(gpu, dev.dispatch, LumaFrame(inTex.tex), p, out);
+					Assert::IsTrue(ok, Wide(module.mod.LastError()).c_str());
 					const Image res = Download(gpu, out.planes[0].texture);
-					pl_tex_destroy(gpu, &inTex);
 					if (t == 6)
 					{
 						Assert::AreEqual(0.0, MaxAbsDiff(res, src), L"E4: a flat frame after grainy frames is output bit-exact");
@@ -3802,7 +4515,6 @@ namespace TextureRestorePtdE4Ns
 				Assert::IsTrue(domFail.empty(), Wide(domFail).c_str());
 				const std::string sdrFail = visGate.SdrBoundFailure("E4 TR");
 				Assert::IsTrue(sdrFail.empty(), Wide(sdrFail).c_str());
-				module.Release(gpu);
 			}
 		}
 	};

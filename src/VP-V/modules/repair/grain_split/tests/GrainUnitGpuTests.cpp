@@ -99,23 +99,65 @@ namespace GrainUnitGpuTestsNs
 		return pl_tex_create(gpu, &p);
 	}
 
+	struct TexGuard
+	{
+		pl_gpu gpu = nullptr;
+		pl_tex tex = nullptr;
+		TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+		~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+		TexGuard(const TexGuard&) = delete;
+		TexGuard& operator=(const TexGuard&) = delete;
+	};
+
+	struct SplitterGuard
+	{
+		pl_gpu gpu = nullptr;
+		GrainSplit::Gpu::Splitter* s = nullptr;
+		SplitterGuard(pl_gpu g, GrainSplit::Gpu::Splitter* sp) : gpu(g), s(sp) {}
+		~SplitterGuard() { if (gpu && s) s->Release(gpu); }
+		SplitterGuard(const SplitterGuard&) = delete;
+		SplitterGuard& operator=(const SplitterGuard&) = delete;
+	};
+
+	struct BackendTexVecGuard
+	{
+		VpSkeleton::PlTexBackend& backend;
+		std::vector<pl_tex>& vec;
+		BackendTexVecGuard(VpSkeleton::PlTexBackend& b, std::vector<pl_tex>& v) : backend(b), vec(v) {}
+		~BackendTexVecGuard()
+		{
+			for (pl_tex& t : vec)
+				if (t) backend.Destroy(t);
+		}
+		BackendTexVecGuard(const BackendTexVecGuard&) = delete;
+		BackendTexVecGuard& operator=(const BackendTexVecGuard&) = delete;
+	};
+
+	struct OwnerDeviceGuard
+	{
+		Vpv::Skeleton::OwnerGpuDevice& device;
+		explicit OwnerDeviceGuard(Vpv::Skeleton::OwnerGpuDevice& d) : device(d) {}
+		~OwnerDeviceGuard() { device.Release(); }
+		OwnerDeviceGuard(const OwnerDeviceGuard&) = delete;
+		OwnerDeviceGuard& operator=(const OwnerDeviceGuard&) = delete;
+	};
+
 	// Any sampleable texture as four floats per texel (a compute pass copies it into a host-readable rgba32f texture).
 	std::vector<float> DownloadRGBA(pl_gpu gpu, pl_dispatch dispatch, pl_tex tex)
 	{
 		if (!tex) return {};
 		pl_tex_params rp{};
 		rp.w = tex->params.w; rp.h = tex->params.h; rp.format = VpvGpu::FloatFormat(gpu, 4); rp.host_readable = true; rp.storable = true;
-		pl_tex readable = pl_tex_create(gpu, &rp);
-		if (!readable) return {};
-		const pl_shader_desc d[2] = { VpvGpu::Sampled("src", tex), VpvGpu::Storage("dst", readable) };
-		VpvGpu::Pass(dispatch, "test copy", std::string(), R"GLSL(
+		TexGuard readable(gpu, pl_tex_create(gpu, &rp));
+		if (!readable.tex) return {};
+		const pl_shader_desc d[2] = { VpvGpu::Sampled("src", tex), VpvGpu::Storage("dst", readable.tex) };
+		Assert::IsTrue(VpvGpu::Pass(dispatch, "test copy", std::string(), R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, p, texelFetch(src, p, 0));
-)GLSL", d, 2, nullptr, 0, (rp.w + 15) / 16, (rp.h + 15) / 16, 0);
+)GLSL", d, 2, nullptr, 0, (rp.w + 15) / 16, (rp.h + 15) / 16, 0), L"DownloadRGBA copy pass");
 		std::vector<float> v(static_cast<size_t>(rp.w) * rp.h * 4);
-		pl_tex_transfer_params tr{}; tr.tex = readable; tr.ptr = v.data();
+		pl_tex_transfer_params tr{}; tr.tex = readable.tex; tr.ptr = v.data();
 		const bool ok = pl_tex_download(gpu, &tr);
-		pl_tex_destroy(gpu, &readable);
 		if (!ok) v.clear();
 		return v;
 	}
@@ -235,8 +277,11 @@ namespace GrainUnitGpuTestsNs
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = dev.Gpu();
-			pl_tex plane = UploadR16(gpu, MakeCodes(kW, kH, 5u), kW, kH, 64.0);
+			TexGuard planeGuard(gpu, UploadR16(gpu, MakeCodes(kW, kH, 5u), kW, kH, 64.0));
+			pl_tex plane = planeGuard.tex;
+			Assert::IsNotNull(plane, L"upload plane");
 			GrainSplit::Gpu::Splitter splitter;
+			SplitterGuard splitterGuard(gpu, &splitter);
 			GrainSplit::Gpu::Options o;
 			o.seq = 7;
 			Assert::IsTrue(splitter.Compute(gpu, dev.dispatch, plane, 0, kCu10in16, 1.0, kB, GrainSplit::Params(), o), Wide(splitter.LastError()).c_str());
@@ -261,8 +306,6 @@ namespace GrainUnitGpuTestsNs
 			GrainSplit::Gpu::Options bad;
 			Assert::IsFalse(splitter.Compute(gpu, dev.dispatch, nullptr, 0, kCu10in16, 1.0, kB, GrainSplit::Params(), bad), L"invalid input fails");
 			Assert::IsTrue(splitter.Out().split == nullptr && splitter.Out().version == 0, L"Out() was reset by the failed Compute");
-			splitter.Release(gpu);
-			pl_tex_destroy(gpu, &plane);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(GrainUnitCompactIsRefusedAbove12Bits)
@@ -276,20 +319,24 @@ namespace GrainUnitGpuTestsNs
 			const std::vector<double> codes = MakeCodes(kW, kH, 11u);
 			// 12-bit codes in a 16-bit plane (code unit 16/65535: 1/cu = 4095.9): Compact is allowed.
 			{
-				pl_tex plane = UploadR16(gpu, codes, kW, kH, 16.0);
+				TexGuard planeGuard(gpu, UploadR16(gpu, codes, kW, kH, 16.0));
+				pl_tex plane = planeGuard.tex;
+				Assert::IsNotNull(plane, L"upload 12-bit plane");
 				GrainSplit::Gpu::Splitter s;
+				SplitterGuard sGuard(gpu, &s);
 				GrainSplit::Gpu::Options o;
 				o.storage = Storage::Compact;
 				Assert::IsTrue(s.Compute(gpu, dev.dispatch, plane, 0, 16.0 / 65535.0, 1.0, kB, GrainSplit::Params(), o), Wide(s.LastError()).c_str());
 				Assert::IsTrue(s.Out().storage == Storage::Compact, L"12-bit: Compact is used");
 				Assert::IsTrue(s.StorageNote().empty() && !s.StorageDecision().engaged, L"12-bit: nothing to show");
-				s.Release(gpu);
-				pl_tex_destroy(gpu, &plane);
 			}
 			// 16-bit codes (1/cu = 65535): Compact is refused, Full is used, visibly.
 			{
-				pl_tex plane = UploadR16(gpu, codes, kW, kH, 64.0);
+				TexGuard planeGuard(gpu, UploadR16(gpu, codes, kW, kH, 64.0));
+				pl_tex plane = planeGuard.tex;
+				Assert::IsNotNull(plane, L"upload 16-bit plane");
 				GrainSplit::Gpu::Splitter compactAsked, fullAsked;
+				SplitterGuard compactGuard(gpu, &compactAsked), fullGuard(gpu, &fullAsked);
 				GrainSplit::Gpu::Options o;
 				o.storage = Storage::Compact;
 				Assert::IsTrue(compactAsked.Compute(gpu, dev.dispatch, plane, 0, 1.0 / 65535.0, 1.0, kB, GrainSplit::Params(), o), Wide(compactAsked.LastError()).c_str());
@@ -302,13 +349,11 @@ namespace GrainUnitGpuTestsNs
 				Assert::IsTrue(SameBits(DownloadRGBA(gpu, dev.dispatch, compactAsked.Out().split), DownloadRGBA(gpu, dev.dispatch, fullAsked.Out().split)),
 					L"the fallback is exactly the Full result");
 				// Recovery: a later 12-bit frame on the same splitter is Compact again and the entry releases.
-				pl_tex plane12 = UploadR16(gpu, codes, kW, kH, 16.0);
+				TexGuard plane12Guard(gpu, UploadR16(gpu, codes, kW, kH, 16.0));
+				pl_tex plane12 = plane12Guard.tex;
+				Assert::IsNotNull(plane12, L"upload recovery 12-bit plane");
 				Assert::IsTrue(compactAsked.Compute(gpu, dev.dispatch, plane12, 0, 16.0 / 65535.0, 1.0, kB, GrainSplit::Params(), o), L"12-bit again");
 				Assert::IsTrue(compactAsked.Out().storage == Storage::Compact && !compactAsked.StorageDecision().engaged, L"recovered");
-				compactAsked.Release(gpu);
-				fullAsked.Release(gpu);
-				pl_tex_destroy(gpu, &plane12);
-				pl_tex_destroy(gpu, &plane);
 			}
 		}
 
@@ -326,10 +371,12 @@ namespace GrainUnitGpuTestsNs
 			for (int y = 0; y < kH; ++y)
 				for (int x = 0; x < kW; ++x)
 					v[static_cast<size_t>(y) * kW + x] = x < kW / 2 ? -0.1f : 1.2f;
-			pl_tex plane = UploadR32F(gpu, v, kW, kH);
+			TexGuard planeGuard(gpu, UploadR32F(gpu, v, kW, kH));
+			pl_tex plane = planeGuard.tex;
 			Assert::IsNotNull(plane, L"float plane");
 			Assert::IsTrue(GrainSplit::Gpu::ChooseStorage(Storage::Compact, plane->params.format, 1.0 / 1023.0).downgraded, L"ChooseStorage refuses float");
 			GrainSplit::Gpu::Splitter s;
+			SplitterGuard sGuard(gpu, &s);
 			GrainSplit::Gpu::Options o;
 			o.storage = Storage::Compact;
 			const double cu = 1.0 / 1023.0;
@@ -344,8 +391,6 @@ namespace GrainUnitGpuTestsNs
 			Logger::WriteMessage(line);
 			Assert::IsTrue(std::fabs(split[left] * cu - (-0.1)) < 1e-3, L"blacker-than-black survives in the base");
 			Assert::IsTrue(std::fabs(split[right] * cu - 1.2) < 1e-3, L"whiter-than-white survives in the base");
-			s.Release(gpu);
-			pl_tex_destroy(gpu, &plane);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(GrainUnitLaneAndLiveFillShareOneCompute)
@@ -356,9 +401,12 @@ namespace GrainUnitGpuTestsNs
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = dev.Gpu();
-			pl_tex plane = UploadR16(gpu, MakeCodes(kW, kH, 21u), kW, kH, 64.0);
+			TexGuard planeGuard(gpu, UploadR16(gpu, MakeCodes(kW, kH, 21u), kW, kH, 64.0));
+			pl_tex plane = planeGuard.tex;
+			Assert::IsNotNull(plane, L"upload plane");
 			// Reference: the plain Splitter result of the same plane.
 			GrainSplit::Gpu::Splitter ref;
+			SplitterGuard refGuard(gpu, &ref);
 			Assert::IsTrue(ref.Compute(gpu, dev.dispatch, plane, 0, kCu10in16, 1.0, kB), Wide(ref.LastError()).c_str());
 			const std::vector<float> refSplit = DownloadRGBA(gpu, dev.dispatch, ref.Out().split);
 			const std::vector<float> refBlocks = DownloadRGBA(gpu, dev.dispatch, ref.Out().blocks);
@@ -390,6 +438,7 @@ namespace GrainUnitGpuTestsNs
 			GrainSplit::GrainNode gnode(VpSkeleton::kP10GrainSplit, node->ring, node->livePool, desc);
 			gnode.SetLaneGranted(true);
 			GrainSplit::Gpu::Splitter splitter;   // the ONE implementation both paths call
+			SplitterGuard splitterGuard(gpu, &splitter);
 			GrainSplit::Gpu::SplitterFill fill(splitter, gpu, dev.dispatch);
 			GrainSplit::Gpu::SplitterFill::Source src;
 			src.plane = plane; src.component = 0; src.codeUnit = kCu10in16; src.scale = 1.0; src.B = kB; src.storage = Storage::Full;
@@ -424,9 +473,6 @@ namespace GrainUnitGpuTestsNs
 			const GrainSplit::Gpu::Frame fb = GrainSplit::Gpu::FrameOf(tex, GrainSplit::GrainTarget{ true, b.index }, Storage::Full, desc, liveSeq);
 			Assert::IsTrue(SameBits(refSplit, DownloadRGBA(gpu, dev.dispatch, fb.split)) && SameBits(refBlocks, DownloadRGBA(gpu, dev.dispatch, fb.blocks)),
 				L"the live-fill result equals the lane result: one implementation");
-			splitter.Release(gpu);
-			ref.Release(gpu);
-			pl_tex_destroy(gpu, &plane);
 		}
 
 		// Audit 2 A: one code path, one instance per thread. A lane instance (own Splitter + own pl_dispatch, on its own
@@ -440,7 +486,9 @@ namespace GrainUnitGpuTestsNs
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = dev.Gpu();
-			pl_tex plane = UploadR16(gpu, MakeCodes(kW, kH, 23u), kW, kH, 64.0);
+			TexGuard planeGuard(gpu, UploadR16(gpu, MakeCodes(kW, kH, 23u), kW, kH, 64.0));
+			pl_tex plane = planeGuard.tex;
+			Assert::IsNotNull(plane, L"upload plane");
 			GrainSplit::GrainDesc desc;
 			desc.w = kW; desc.h = kH; desc.B = kB; desc.scale = 1.0; desc.codeUnit = kCu10in16; desc.component = 0;
 			for (Storage storage : { Storage::Full, Storage::Compact })
@@ -449,6 +497,7 @@ namespace GrainUnitGpuTestsNs
 				VpSkeleton::PlTexBackend backend(gpu);
 				VpSkeleton::Dims dims; dims.width = kW; dims.height = kH;
 				std::vector<pl_tex> laneT, liveT;
+				BackendTexVecGuard laneTGuard(backend, laneT), liveTGuard(backend, liveT);
 				for (size_t i = 0; i < layout.terms.size(); ++i)
 				{
 					laneT.push_back(backend.Create(layout.ShapeOf(i, dims)));
@@ -486,6 +535,7 @@ namespace GrainUnitGpuTestsNs
 
 				// The render instance on this thread.
 				GrainSplit::Gpu::Splitter renderSplitter;
+				SplitterGuard renderGuard(gpu, &renderSplitter);
 				GrainSplit::Gpu::SplitterFill renderFill(renderSplitter, gpu, dev.dispatch);
 				renderFill.SetSource(src);
 				renderFill.SetTargets([&](const GrainSplit::GrainTarget&) { return targetsOf(liveT); }, storage);
@@ -494,11 +544,7 @@ namespace GrainUnitGpuTestsNs
 				for (size_t i = 0; i < layout.terms.size(); ++i)
 					Assert::IsTrue(SameBits(DownloadRGBA(gpu, dev.dispatch, laneT[i]), DownloadRGBA(gpu, dev.dispatch, liveT[i])),
 						storage == Storage::Full ? L"Full: the lane and render instances write identical bits" : L"Compact: the lane and render instances write identical bits");
-				renderSplitter.Release(gpu);
-				for (pl_tex& t : laneT) backend.Destroy(t);
-				for (pl_tex& t : liveT) backend.Destroy(t);
 			}
-			pl_tex_destroy(gpu, &plane);
 		}
 
 		// Audit 2 A: a SplitterFill is bound to the thread of its first Fill; another thread's Fill is refused visibly and
@@ -511,8 +557,11 @@ namespace GrainUnitGpuTestsNs
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = dev.Gpu();
-			pl_tex plane = UploadR16(gpu, MakeCodes(kW, kH, 29u), kW, kH, 64.0);
+			TexGuard planeGuard(gpu, UploadR16(gpu, MakeCodes(kW, kH, 29u), kW, kH, 64.0));
+			pl_tex plane = planeGuard.tex;
+			Assert::IsNotNull(plane, L"upload plane");
 			GrainSplit::Gpu::Splitter splitter;
+			SplitterGuard splitterGuard(gpu, &splitter);
 			GrainSplit::Gpu::SplitterFill fill(splitter, gpu, dev.dispatch);
 			GrainSplit::Gpu::SplitterFill::Source src;
 			src.plane = plane; src.component = 0; src.codeUnit = kCu10in16; src.scale = 1.0; src.B = kB;
@@ -545,6 +594,7 @@ namespace GrainUnitGpuTestsNs
 			// Finisher MUST 3: Bind() on the owning thread before any Fill; a Fill from any other thread is then refused
 			// before GPU work (no first-use race decides the owner).
 			GrainSplit::Gpu::Splitter laneSplitter;
+			SplitterGuard laneGuard(gpu, &laneSplitter);
 			GrainSplit::Gpu::SplitterFill laneFill(laneSplitter, gpu, dev.dispatch);
 			bool bound = false;
 			std::thread owner([&]() { bound = laneFill.Bind(); });
@@ -557,9 +607,6 @@ namespace GrainUnitGpuTestsNs
 			Assert::AreEqual(0u, laneFill.Fills(), L"no compute");
 			Assert::AreEqual(1u, laneFill.CrossThreadRefusals(), L"counted");
 			Assert::IsTrue(laneFill.FillDecision().engaged, L"visible");
-			laneSplitter.Release(gpu);
-			splitter.Release(gpu);
-			pl_tex_destroy(gpu, &plane);
 		}
 
 		// Audit 2 B: the block grid follows the node's real block edge. At 8K the edge doubles (B = 32): the layout's grid
@@ -591,7 +638,9 @@ namespace GrainUnitGpuTestsNs
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = dev.Gpu();
-			pl_tex plane = UploadR16(gpu, MakeCodes(kW, kH, 31u), kW, kH, 64.0);
+			TexGuard planeGuard(gpu, UploadR16(gpu, MakeCodes(kW, kH, 31u), kW, kH, 64.0));
+			pl_tex plane = planeGuard.tex;
+			Assert::IsNotNull(plane, L"upload plane");
 			GrainSplit::GrainDesc desc32;
 			desc32.w = kW; desc32.h = kH; desc32.B = 32; desc32.scale = 1.0; desc32.codeUnit = kCu10in16; desc32.component = 0;
 			VpSkeleton::Dims dims; dims.width = kW; dims.height = kH;
@@ -600,9 +649,11 @@ namespace GrainUnitGpuTestsNs
 				const VpSkeleton::ProductTexLayout layout = GrainSplit::Gpu::GrainLayout(storage, desc32);
 				VpSkeleton::PlTexBackend backend(gpu);
 				std::vector<pl_tex> tx;
+				BackendTexVecGuard txGuard(backend, tx);
 				for (size_t i = 0; i < layout.terms.size(); ++i)
 					tx.push_back(backend.Create(layout.ShapeOf(i, dims)));
 				GrainSplit::Gpu::Splitter splitter;
+				SplitterGuard spGuard(gpu, &splitter);
 				GrainSplit::Gpu::SplitterFill fill(splitter, gpu, dev.dispatch);
 				GrainSplit::Gpu::SplitterFill::Source src;
 				src.plane = plane; src.component = 0; src.codeUnit = kCu10in16; src.scale = 1.0; src.B = 32; src.storage = storage;
@@ -616,10 +667,7 @@ namespace GrainUnitGpuTestsNs
 				}, storage);
 				Assert::IsTrue(fill.Fill(5, GrainSplit::GrainTarget{ true, 0 }), Wide("B = 32 fill: " + splitter.LastError()).c_str());
 				Assert::AreEqual((kW + 31) / 32, splitter.Out().bw, L"block columns at B = 32");
-				splitter.Release(gpu);
-				for (pl_tex& t : tx) backend.Destroy(t);
 			}
-			pl_tex_destroy(gpu, &plane);
 		}
 
 		// Audit 2 C: Compact requested on a plane that refuses it (a float plane) is laid out as Full (ChooseNodeLayout),
@@ -635,7 +683,8 @@ namespace GrainUnitGpuTestsNs
 			pl_gpu gpu = dev.Gpu();
 			std::vector<float> v(static_cast<size_t>(kW) * kH);
 			for (size_t i = 0; i < v.size(); ++i) v[i] = 0.25f + 0.001f * static_cast<float>(i % 97);
-			pl_tex plane = UploadR32F(gpu, v, kW, kH);
+			TexGuard planeGuard(gpu, UploadR32F(gpu, v, kW, kH));
+			pl_tex plane = planeGuard.tex;
 			Assert::IsNotNull(plane, L"float plane");
 			const double cu = 1.0 / 1023.0;
 			GrainSplit::GrainDesc desc;
@@ -655,9 +704,11 @@ namespace GrainUnitGpuTestsNs
 			VpSkeleton::PlTexBackend backend(gpu);
 			VpSkeleton::Dims dims; dims.width = kW; dims.height = kH;
 			std::vector<pl_tex> tx;
+			BackendTexVecGuard txGuard(backend, tx);
 			for (size_t i = 0; i < nl.layout.terms.size(); ++i)
 				tx.push_back(backend.Create(nl.layout.ShapeOf(i, dims)));
 			GrainSplit::Gpu::Splitter splitter;
+			SplitterGuard spGuard(gpu, &splitter);
 			GrainSplit::Gpu::SplitterFill fill(splitter, gpu, dev.dispatch);
 			GrainSplit::Gpu::SplitterFill::Source src;
 			src.plane = plane; src.component = 0; src.codeUnit = cu; src.scale = 1.0; src.B = kB; src.storage = Storage::Compact;
@@ -674,9 +725,6 @@ namespace GrainUnitGpuTestsNs
 			Assert::AreEqual(1u, fill.Fills(), L"no compute for the refused Fill");
 			fill.SetTargets(fullTargets, nl.choice.storage);
 			Assert::IsTrue(fill.Fill(3, GrainSplit::GrainTarget{ true, 0 }), L"recovers once laid out again");
-			splitter.Release(gpu);
-			for (pl_tex& t : tx) backend.Destroy(t);
-			pl_tex_destroy(gpu, &plane);
 		}
 
 		// C5 MUST-2 / R19-27: the context entry Splitter::Compute(OwnerGpuContext&, ...) (the variant owner's path: no device handle,
@@ -692,9 +740,11 @@ namespace GrainUnitGpuTestsNs
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = dev.Gpu();
-			pl_tex plane = UploadR16(gpu, MakeCodes(kW, kH, 23u), kW, kH, 64.0);
+			TexGuard planeGuard(gpu, UploadR16(gpu, MakeCodes(kW, kH, 23u), kW, kH, 64.0));
+			pl_tex plane = planeGuard.tex;
 			Assert::IsNotNull(plane, L"plane");
 			Vpv::Skeleton::OwnerGpuDevice device(gpu);
+			OwnerDeviceGuard deviceGuard(device);
 			const GrainSplit::Params law = GrainSplit::DefaultParams();
 			struct Variant { double scale; int B; };
 			const Variant variants[2] = { { 1.0, 16 }, { 1.5, 24 } };
@@ -702,6 +752,7 @@ namespace GrainUnitGpuTestsNs
 			{
 				const std::wstring tag = L"scale " + std::to_wstring(va.scale) + L", B " + std::to_wstring(va.B) + L": ";
 				GrainSplit::Gpu::Splitter reference;
+				SplitterGuard refGuard(gpu, &reference);
 				GrainSplit::Gpu::Options o;
 				o.seq = 41;
 				Assert::IsTrue(reference.Compute(gpu, dev.dispatch, plane, 0, kCu10in16, va.scale, va.B, law, o), (tag + Wide(reference.LastError())).c_str());
@@ -751,8 +802,6 @@ namespace GrainUnitGpuTestsNs
 			}
 			const Vpv::Skeleton::OwnerGpuDevice::Stats st = device.GetStats();
 			Assert::AreEqual(uint64_t(0), st.live, L"every context texture was handed back");
-			device.Release();
-			pl_tex_destroy(gpu, &plane);
 		}
 
 		// GF-P1 S6 (MUST-6 measurement): a 4K luma at B 16 through the memo variant. The context is granted every texture the fill
@@ -767,7 +816,8 @@ namespace GrainUnitGpuTestsNs
 			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = dev.Gpu();
 			const int w = 3840, h = 2160;
-			pl_tex plane = UploadR16(gpu, MakeCodes(w, h, 29u), w, h, 64.0);
+			TexGuard planeGuard(gpu, UploadR16(gpu, MakeCodes(w, h, 29u), w, h, 64.0));
+			pl_tex plane = planeGuard.tex;
 			Assert::IsNotNull(plane, L"the 4K plane");
 			const GrainSplit::Gpu::ContextShapes shapes = GrainSplit::Gpu::ContextShapesOf(w, h, kB, GrainSplit::DefaultParams());
 			Assert::IsTrue(shapes.Valid() && shapes.Bytes() > 0, L"the size law gives the shapes");
@@ -783,17 +833,18 @@ namespace GrainUnitGpuTestsNs
 					Assert::IsNotNull(GrainSplit::Gpu::FrameOf(res), L"a published frame");
 					Assert::AreEqual(outputs, rig.memo.GpuBytes(), L"after the fill: the spot is the two outputs");
 				}
+				const uint64_t live = rig.memo.GpuBytes();
+				Assert::AreEqual(outputs, live, L"while frame 7 is live: the memo holds split + blocks only");
+				Assert::AreEqual(uint64_t(133228800), live, L"3840x2160 at B 16: 133,228,800 B (127.06 MiB)");
+				Assert::IsTrue(live < shapes.Bytes(), L"smaller than the seven-texture total");
 				rig.End(7);
 				const uint64_t after = rig.memo.GpuBytes();
-				char line[220];
-				std::snprintf(line, sizeof line, "4K grain variant spot: before (all seven textures) %.2f MB, after (split + blocks) %.2f MB",
-					static_cast<double>(shapes.Bytes()) / 1048576.0, static_cast<double>(after) / 1048576.0);
+				char line[240];
+				std::snprintf(line, sizeof line, "4K grain variant spot: before (all seven textures) %.2f MB, live (split + blocks) %.2f MB, after OnSeal %.2f MB",
+					static_cast<double>(shapes.Bytes()) / 1048576.0, static_cast<double>(live) / 1048576.0, static_cast<double>(after) / 1048576.0);
 				Logger::WriteMessage(line);
-				Assert::AreEqual(outputs, after, L"after the fill and the seal: the memo holds split + blocks only");
-				Assert::AreEqual(uint64_t(133228800), after, L"3840x2160 at B 16: 133,228,800 B (127.06 MiB)");
-				Assert::IsTrue(after < shapes.Bytes(), L"smaller than the seven-texture total");
+				Assert::AreEqual(uint64_t(0), after, L"after rig.End(7) (OnSeal): frame-scoped split + blocks spot is released");
 			}
-			pl_tex_destroy(gpu, &plane);
 		}
 
 		// GF-P1 MUST-6: the variant fill's law is depth-scaled to the variant's code unit (GrainSplit.h DepthScale): the 8-bit and
@@ -842,7 +893,9 @@ namespace GrainUnitGpuTestsNs
 						quiet[static_cast<size_t>(yy) * kW + xx] = 10.0 + 0.01 * xx + noise(g);
 			}
 			const std::vector<double> planes[2] = { MakeCodes(kW, kH, 31u), quiet };
-			pl_tex tex[2] = { UploadR16(gpu, planes[0], kW, kH, 64.0), UploadR16(gpu, planes[1], kW, kH, 64.0) };
+			TexGuard tex0Guard(gpu, UploadR16(gpu, planes[0], kW, kH, 64.0));
+			TexGuard tex1Guard(gpu, UploadR16(gpu, planes[1], kW, kH, 64.0));
+			pl_tex tex[2] = { tex0Guard.tex, tex1Guard.tex };
 			Assert::IsNotNull(tex[0], L"plane");
 			Assert::IsNotNull(tex[1], L"quiet plane");
 			const int depths[2] = { 8, 12 };
@@ -885,8 +938,6 @@ namespace GrainUnitGpuTestsNs
 					rig.End(seq);
 				}
 			}
-			pl_tex_destroy(gpu, &tex[0]);
-			pl_tex_destroy(gpu, &tex[1]);
 		}
 
 		// GF-P5 S11: the owner GPU device's dispatch is watched by compute-once detector 3: with the detector ON when
@@ -1455,6 +1506,318 @@ namespace GrainUnitGpuTestsNs
 				device.FlushReleases();
 				Assert::AreEqual(uint64_t(2), device.GetStats().live, L"planar Cr spot retains strictly 2 live textures");
 			}
+		}
+	
+		BEGIN_TEST_METHOD_ATTRIBUTE(WarmUpLaneShadersCompilesChunkedAndWhole32PathsAndRejectsMissingTargets)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(WarmUpLaneShadersCompilesChunkedAndWhole32PathsAndRejectsMissingTargets)
+		{
+			using namespace GrainUnitGpuTestsNs;
+			struct ScopedWarmUpRig
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex src = nullptr, tmp = nullptr, low = nullptr, part = nullptr, quiet = nullptr;
+				pl_tex level = nullptr, blocks = nullptr, outFull = nullptr, outA = nullptr, outB = nullptr;
+				explicit ScopedWarmUpRig(pl_gpu g) : gpu(g) {}
+				~ScopedWarmUpRig()
+				{
+					if (!gpu) return;
+					pl_tex* all[10] = { &src, &tmp, &low, &part, &quiet, &level, &blocks, &outFull, &outA, &outB };
+					for (pl_tex* t : all)
+						if (*t) pl_tex_destroy(gpu, t);
+				}
+				ScopedWarmUpRig(const ScopedWarmUpRig&) = delete;
+				ScopedWarmUpRig& operator=(const ScopedWarmUpRig&) = delete;
+			};
+
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = dev.Gpu();
+
+			ScopedWarmUpRig rig(gpu);
+			constexpr int w = 32, h = 32;
+			const std::vector<double> codes = MakeCodes(w, h, 301u);
+			rig.src = UploadR16(gpu, codes, w, h, 64.0);
+			Assert::IsNotNull(rig.src, L"alloc warm-up R16 src");
+
+			const pl_fmt f2 = VpvGpu::FloatFormat(gpu, 2);
+			const pl_fmt f4 = VpvGpu::FloatFormat(gpu, 4);
+			const pl_fmt rg16f = pl_find_named_fmt(gpu, "rg16f");
+			const pl_fmt rg16 = pl_find_named_fmt(gpu, "rg16");
+			Assert::IsTrue(f2 && f4 && rg16f && rg16, L"warm-up formats available");
+			Assert::IsTrue(VpvGpu::Ensure(gpu, rig.tmp, w, h, f2), L"alloc tmp");
+			Assert::IsTrue(VpvGpu::Ensure(gpu, rig.low, w, h, f2), L"alloc low");
+			Assert::IsTrue(VpvGpu::Ensure(gpu, rig.part, w, h, f4), L"alloc part");
+			Assert::IsTrue(VpvGpu::Ensure(gpu, rig.quiet, w, h, f4), L"alloc quiet");
+			Assert::IsTrue(VpvGpu::Ensure(gpu, rig.level, w, h, f4), L"alloc level");
+			Assert::IsTrue(VpvGpu::Ensure(gpu, rig.blocks, w, h, f4), L"alloc blocks");
+			Assert::IsTrue(VpvGpu::Ensure(gpu, rig.outFull, w, h, f4), L"alloc outFull");
+			Assert::IsTrue(VpvGpu::Ensure(gpu, rig.outA, w, h, rg16f), L"alloc outA");
+			Assert::IsTrue(VpvGpu::Ensure(gpu, rig.outB, w, h, rg16), L"alloc outB");
+
+			auto makeBaseTex = [&]() -> GrainSplit::Gpu::WarmUpTextures {
+				GrainSplit::Gpu::WarmUpTextures wt;
+				wt.src = rig.src;
+				wt.tmp = rig.tmp;
+				wt.low = rig.low;
+				wt.part = rig.part;
+				wt.quiet = rig.quiet;
+				wt.level = rig.level;
+				wt.blocks = rig.blocks;
+				return wt;
+			};
+
+			const GrainSplit::Params law10 = GrainSplit::DefaultParams();
+			GrainSplit::Params law16 = law10;
+			law16.sourceBits = 16;
+			constexpr double cu16 = 1.0 / 65535.0;
+
+			// Positive matrix: (B=16, scale=1.0) chunked STATS and (B=32, scale=2.0) Whole32 STATS across Full, Compact, and 16-bit downgraded Compact.
+			const int bs[2] = { 16, 32 };
+			const double scales[2] = { 1.0, 2.0 };
+			for (int i = 0; i < 2; ++i)
+			{
+				std::string err;
+				GrainSplit::Gpu::WarmUpTextures wtFull = makeBaseTex();
+				wtFull.outFull = rig.outFull;
+				Assert::IsTrue(GrainSplit::Gpu::WarmUpLaneShaders(gpu, dev.dispatch, w, h, 0, kCu10in16,
+					scales[i], bs[i], law10, Storage::Full, wtFull, err), Wide(err).c_str());
+				Assert::IsTrue(err.empty(), L"Full warm-up clears error");
+
+				GrainSplit::Gpu::WarmUpTextures wtComp = makeBaseTex();
+				wtComp.outA = rig.outA;
+				wtComp.outB = rig.outB;
+				Assert::IsTrue(GrainSplit::Gpu::WarmUpLaneShaders(gpu, dev.dispatch, w, h, 0, kCu10in16,
+					scales[i], bs[i], law10, Storage::Compact, wtComp, err), Wide(err).c_str());
+				Assert::IsTrue(err.empty(), L"Compact warm-up clears error");
+
+				// 16-bit 1/65535 requested as Compact downgrades via ChooseStorage to Full and requires outFull (even with outA/outB null).
+				GrainSplit::Gpu::WarmUpTextures wtDown16 = makeBaseTex();
+				wtDown16.outFull = rig.outFull;
+				Assert::IsTrue(GrainSplit::Gpu::WarmUpLaneShaders(gpu, dev.dispatch, w, h, 0, cu16,
+					scales[i], bs[i], law16, Storage::Compact, wtDown16, err), Wide(err).c_str());
+				Assert::IsTrue(err.empty(), L"16-bit downgraded Compact warm-up succeeds with outFull");
+			}
+
+			// Negative control 1: missing outB on Storage::Compact returns false with non-empty error.
+			{
+				std::string err;
+				GrainSplit::Gpu::WarmUpTextures wtMissingB = makeBaseTex();
+				wtMissingB.outA = rig.outA;
+				wtMissingB.outB = nullptr;
+				Assert::IsFalse(GrainSplit::Gpu::WarmUpLaneShaders(gpu, dev.dispatch, w, h, 0, kCu10in16,
+					1.0, 16, law10, Storage::Compact, wtMissingB, err),
+					L"negative control: Compact warm-up with outB == nullptr must fail");
+				Assert::IsTrue(err.find("missing output") != std::string::npos, Wide(err).c_str());
+			}
+
+			// Negative control 2: missing outFull on 16-bit 1/65535 downgraded Compact (even when outA & outB are supplied) returns false.
+			{
+				std::string err;
+				GrainSplit::Gpu::WarmUpTextures wtMissingFull16 = makeBaseTex();
+				wtMissingFull16.outA = rig.outA;
+				wtMissingFull16.outB = rig.outB;
+				wtMissingFull16.outFull = nullptr;
+				Assert::IsFalse(GrainSplit::Gpu::WarmUpLaneShaders(gpu, dev.dispatch, w, h, 0, cu16,
+					1.0, 16, law16, Storage::Compact, wtMissingFull16, err),
+					L"negative control: 16-bit downgraded Compact warm-up without outFull must fail");
+				Assert::IsTrue(err.find("missing output") != std::string::npos, Wide(err).c_str());
+			}
+
+			// Negative control 3: non-finite scale = +Inf returns false with non-empty error.
+			{
+				std::string err;
+				GrainSplit::Gpu::WarmUpTextures wtInf = makeBaseTex();
+				wtInf.outFull = rig.outFull;
+				Assert::IsFalse(GrainSplit::Gpu::WarmUpLaneShaders(gpu, dev.dispatch, w, h, 0, kCu10in16,
+					std::numeric_limits<double>::infinity(), 16, law10, Storage::Full, wtInf, err),
+					L"negative control: scale = +Inf must fail WarmUpLaneShaders validation");
+				Assert::IsFalse(err.empty(), L"non-finite scale failure populates error");
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ViewGlslEnergiesTiltAndCrAccessorsCompileAndMatchAcrossLayoutsOnWarp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ViewGlslEnergiesTiltAndCrAccessorsCompileAndMatchAcrossLayoutsOnWarp)
+		{
+			using namespace GrainUnitGpuTestsNs;
+			struct LocalTexGuard
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				LocalTexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~LocalTexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+				LocalTexGuard(const LocalTexGuard&) = delete;
+				LocalTexGuard& operator=(const LocalTexGuard&) = delete;
+			};
+			struct LocalSplitterGuard
+			{
+				pl_gpu gpu = nullptr;
+				GrainSplit::Gpu::Splitter splitter;
+				explicit LocalSplitterGuard(pl_gpu g) : gpu(g) {}
+				~LocalSplitterGuard() { if (gpu) splitter.Release(gpu); }
+				LocalSplitterGuard(const LocalSplitterGuard&) = delete;
+				LocalSplitterGuard& operator=(const LocalSplitterGuard&) = delete;
+			};
+
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = dev.Gpu();
+
+			constexpr int w = 256, h = 144, B = 16;
+			std::vector<double> cbCodes(static_cast<size_t>(w * h)), crCodes(static_cast<size_t>(w * h));
+			std::mt19937 rngCb(53u), rngCr(97u);
+			std::normal_distribution<double> noise(0.0, 2.0);
+			for (int y = 0; y < h; ++y)
+			{
+				for (int x = 0; x < w; ++x)
+				{
+					const size_t idx = static_cast<size_t>(y * w + x);
+					double v = (x < w / 2)
+						? (260.0 + 0.5 * x + 0.3 * y)
+						: (380.0 + 18.0 * std::sin(0.9 * x) * std::cos(0.8 * y));
+					cbCodes[idx] = (std::min)(1000.0, (std::max)(30.0, v + noise(rngCb)));
+					crCodes[idx] = (std::min)(1000.0, (std::max)(30.0, 1020.0 - v + noise(rngCr)));
+				}
+			}
+
+			LocalTexGuard cbTex(gpu, UploadR16(gpu, cbCodes, w, h, 64.0));
+			LocalTexGuard crTex(gpu, UploadR16(gpu, crCodes, w, h, 64.0));
+			Assert::IsNotNull(cbTex.tex, L"upload Cb plane");
+			Assert::IsNotNull(crTex.tex, L"upload Cr plane");
+
+			std::vector<float> crFetch[2], crBlocks[2];
+			for (int mode = 0; mode < 2; ++mode)
+			{
+				const Storage st = (mode == 0) ? Storage::Full : Storage::Compact;
+				LocalSplitterGuard spCb(gpu), spCr(gpu);
+				GrainSplit::Gpu::Options o;
+				o.storage = st;
+				Assert::IsTrue(spCb.splitter.Compute(gpu, dev.dispatch, cbTex.tex, 0, kCu10in16, 1.0, B, GrainSplit::Params(), o),
+					Wide(spCb.splitter.LastError()).c_str());
+				Assert::IsTrue(spCr.splitter.Compute(gpu, dev.dispatch, crTex.tex, 0, kCu10in16, 1.0, B, GrainSplit::Params(), o),
+					Wide(spCr.splitter.LastError()).c_str());
+
+				const GrainSplit::Gpu::Frame& fCb = spCb.splitter.Out();
+				const GrainSplit::Gpu::Frame& fCr = spCr.splitter.Out();
+
+				std::vector<pl_shader_desc> desc;
+				GrainSplit::Gpu::BindView(fCb, desc);
+				GrainSplit::Gpu::BindViewCr(fCr, desc);
+				Assert::AreEqual(static_cast<size_t>(mode == 0 ? 4 : 6), desc.size(), L"BindView + BindViewCr descriptor count");
+				const char* const wantFull[4] = { "split", "gblocks", "split_cr", "gblocks_cr" };
+				const char* const wantComp[6] = { "gs_a", "gs_b", "gblocks", "gs_a_cr", "gs_b_cr", "gblocks_cr" };
+				for (size_t i = 0; i < desc.size(); ++i)
+				{
+					const char* expectedName = (mode == 0) ? wantFull[i] : wantComp[i];
+					Assert::IsTrue(std::strcmp(desc[i].desc.name, expectedName) == 0,
+						Wide(std::string("unexpected descriptor name: ") + desc[i].desc.name).c_str());
+					Assert::IsTrue(desc[i].desc.type == PL_DESC_SAMPLED_TEX, L"sampled view texture");
+				}
+
+				const pl_fmt f4 = VpvGpu::FloatFormat(gpu, 4);
+				pl_tex rawCbFetch = nullptr, rawCrFetch = nullptr, rawCbMod = nullptr, rawCrBlk = nullptr;
+				Assert::IsTrue(VpvGpu::Ensure(gpu, rawCbFetch, fCb.w, fCb.h, f4), L"alloc out_cb_fetch");
+				LocalTexGuard outCbFetch(gpu, rawCbFetch);
+				Assert::IsTrue(VpvGpu::Ensure(gpu, rawCrFetch, fCr.w, fCr.h, f4), L"alloc out_cr_fetch");
+				LocalTexGuard outCrFetch(gpu, rawCrFetch);
+				Assert::IsTrue(VpvGpu::Ensure(gpu, rawCbMod, fCb.bw, fCb.bh, f4), L"alloc out_cb_mod");
+				LocalTexGuard outCbMod(gpu, rawCbMod);
+				Assert::IsTrue(VpvGpu::Ensure(gpu, rawCrBlk, fCr.bw, fCr.bh, f4), L"alloc out_cr_blk");
+				LocalTexGuard outCrBlk(gpu, rawCrBlk);
+
+				desc.push_back(VpvGpu::Storage("out_cb_fetch", outCbFetch.tex));
+				desc.push_back(VpvGpu::Storage("out_cr_fetch", outCrFetch.tex));
+				desc.push_back(VpvGpu::Storage("out_cb_mod", outCbMod.tex));
+				desc.push_back(VpvGpu::Storage("out_cr_blk", outCrBlk.tex));
+
+				const std::string hdr = GrainSplit::Gpu::ViewGlsl(st, kCu10in16) +
+					GrainSplit::Gpu::ViewGlslCr(st, kCu10in16) +
+					VpvGpu::DefineInt("TW", fCb.w) + VpvGpu::DefineInt("TH", fCb.h) +
+					VpvGpu::DefineInt("TBW", fCb.bw) + VpvGpu::DefineInt("TBH", fCb.bh);
+				const bool ran = VpvGpu::Pass(dev.dispatch, "grain split energies/tilt + Cr accessor test", hdr, R"GLSL(
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+if (p.x < TW && p.y < TH)
+{
+    imageStore(out_cb_fetch, p, gs_fetch(p));
+    imageStore(out_cr_fetch, p, gs_fetch_cr(p));
+}
+if (p.x < TBW && p.y < TBH)
+{
+    imageStore(out_cb_mod, p, vec4(gs_energies(p), gs_tilt(p), float(GS_HAS_ENERGIES)));
+    imageStore(out_cr_blk, p, vec4(gs_blocks(p), gs_blocks_cr(p)));
+}
+)GLSL", desc.data(), static_cast<int>(desc.size()), nullptr, 0, (fCb.w + 15) / 16, (fCb.h + 15) / 16, 0);
+				Assert::IsTrue(ran, L"ViewGlsl + ViewGlslCr shader must compile and dispatch on WARP");
+
+				const std::vector<float> cbFetch = DownloadRGBA(gpu, dev.dispatch, outCbFetch.tex);
+				crFetch[mode] = DownloadRGBA(gpu, dev.dispatch, outCrFetch.tex);
+				const std::vector<float> cbMod = DownloadRGBA(gpu, dev.dispatch, outCbMod.tex);
+				crBlocks[mode] = DownloadRGBA(gpu, dev.dispatch, outCrBlk.tex);
+				const std::vector<float> rawCbBlocks = DownloadRGBA(gpu, dev.dispatch, fCb.blocks);
+				const std::vector<float> rawCrBlocks = DownloadRGBA(gpu, dev.dispatch, fCr.blocks);
+
+				const size_t nBlocks = static_cast<size_t>(fCb.bw) * static_cast<size_t>(fCb.bh);
+				double maxCbCrBaseDiff = 0.0;
+				for (size_t i = 0; i < cbFetch.size() / 4u; ++i)
+					maxCbCrBaseDiff = (std::max)(maxCbCrBaseDiff,
+						std::fabs(static_cast<double>(crFetch[mode][i * 4u + 3u]) - static_cast<double>(cbFetch[i * 4u + 3u])));
+				Assert::IsTrue(maxCbCrBaseDiff > 100.0,
+					L"negative control: gs_fetch_cr must read Cr split and differ strongly from Cb gs_fetch");
+
+				for (size_t b = 0; b < nBlocks; ++b)
+				{
+					Assert::AreEqual(rawCrBlocks[b * 4u + 0u], crBlocks[mode][b * 4u + 2u], 0.0f, L"gs_blocks_cr.x == Cr N");
+					Assert::AreEqual(rawCrBlocks[b * 4u + 1u], crBlocks[mode][b * 4u + 3u], 0.0f, L"gs_blocks_cr.y == Cr e3");
+				}
+
+				if (mode == 0)
+				{
+					const std::vector<float> rawCrSplit = DownloadRGBA(gpu, dev.dispatch, fCr.split);
+					Assert::IsTrue(SameBits(rawCrSplit, crFetch[0]), L"Full gs_fetch_cr equals stored Cr split texels bit-for-bit");
+					for (size_t b = 0; b < nBlocks; ++b)
+					{
+						Assert::AreEqual(-1.0f, cbMod[b * 4u + 0u], 0.0f, L"Full gs_energies.x == -1");
+						Assert::AreEqual(-1.0f, cbMod[b * 4u + 1u], 0.0f, L"Full gs_energies.y == -1");
+						Assert::AreEqual(0.0f, cbMod[b * 4u + 2u], 0.0f, L"Full gs_tilt == 0");
+						Assert::AreEqual(0.0f, cbMod[b * 4u + 3u], 0.0f, L"Full GS_HAS_ENERGIES == 0");
+					}
+				}
+				else
+				{
+					float minTilt = 1e9f, maxTilt = -1e9f;
+					for (size_t b = 0; b < nBlocks; ++b)
+					{
+						const float e1 = rawCbBlocks[b * 4u + 2u];
+						const float e2 = rawCbBlocks[b * 4u + 3u];
+						const float expectedTilt = std::log2((e1 + 1e-3f) / (e2 + 1e-3f));
+						Assert::AreEqual(e1, cbMod[b * 4u + 0u], 0.0f, L"Compact gs_energies.x == blocks.z (e1)");
+						Assert::AreEqual(e2, cbMod[b * 4u + 1u], 0.0f, L"Compact gs_energies.y == blocks.w (e2)");
+						Assert::AreEqual(expectedTilt, cbMod[b * 4u + 2u], 1e-5f, L"Compact gs_tilt matches log2((e1+1e-3)/(e2+1e-3))");
+						Assert::AreEqual(1.0f, cbMod[b * 4u + 3u], 0.0f, L"Compact GS_HAS_ENERGIES == 1");
+						minTilt = (std::min)(minTilt, cbMod[b * 4u + 2u]);
+						maxTilt = (std::max)(maxTilt, cbMod[b * 4u + 2u]);
+					}
+					Assert::IsTrue(maxTilt - minTilt > 0.25f, L"Compact gs_tilt spans non-trivial spectral tilt");
+				}
+			}
+
+			double worstCrS = 0.0, worstCrSrel = 0.0, worstCrF = 0.0, worstCrBase = 0.0;
+			for (size_t i = 0; i < crFetch[0].size() / 4u; ++i)
+			{
+				for (int c = 0; c < 2; ++c)
+				{
+					const double a = crFetch[0][i * 4u + c], b = crFetch[1][i * 4u + c], d = std::fabs(b - a);
+					if (std::fabs(a) <= 64.0) worstCrS = (std::max)(worstCrS, d);
+					else worstCrSrel = (std::max)(worstCrSrel, d / std::fabs(a));
+				}
+				worstCrF = (std::max)(worstCrF, std::fabs(static_cast<double>(crFetch[1][i * 4u + 2u]) - crFetch[0][i * 4u + 2u]));
+				worstCrBase = (std::max)(worstCrBase, std::fabs(static_cast<double>(crFetch[1][i * 4u + 3u]) - crFetch[0][i * 4u + 3u]));
+			}
+			Assert::IsTrue(worstCrS <= 0.05 && worstCrSrel <= 1.0 / 1024.0 && worstCrBase <= 0.05 && worstCrF <= 1.0 / 255.0,
+				L"ViewGlslCr Compact vs Full within fp16 / unorm bounds");
 		}
 	};
 }

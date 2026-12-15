@@ -28,8 +28,10 @@
 #include <VP-V/core/FallbackStatus.h>
 #include <VP-V/core/PipelineSlots.h>
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/core/StatusText.h>
 #include <VP-V/abi/VpvHostCalls.h>
 #include <VP-V/abi/VpvPluginGuard.h>
+#include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
 #include <VP-V/modules/control/skeleton/SkeletonSettings.h>
 #include <VP-V/modules/control/skeleton/SlotBudgetFeedHost.h>
@@ -38,6 +40,7 @@
 #include <VP-V/modules/scaling/rebase/SourceRebase.h>
 #include <VP-V/segments/OutputSegments.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 #include <ConfigFile.h>
 #include <DisplayMode.h>
 #include <IRenderer.h>
@@ -869,11 +872,8 @@ namespace VideoProcessorTest
 				ULONG STDMETHODCALLTYPE Release() override { return static_cast<ULONG>(--refs); }
 			};
 
-			char tempDirBuf[MAX_PATH] = {};
-			GetTempPathA(MAX_PATH, tempDirBuf);
-			const std::string cfgDir = std::string(tempDirBuf) + "vp-orig-gate-live-" +
-				std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64());
-			CreateDirectoryA(cfgDir.c_str(), nullptr);
+			VpvTestSupport::ScopedTempDir tempCfgDir("vp-orig-gate-live");
+			const std::string& cfgDir = tempCfgDir.path;
 			const std::string cfgPath = cfgDir + "\\VideoProcessor.cfg";
 
 			auto writeAndApplyCfg = [&](IVideoRenderer* r, const std::string& body, bool* outRestart = nullptr) {
@@ -953,8 +953,6 @@ namespace VideoProcessorTest
 				}
 			}
 
-			HMODULE dll = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-			Assert::IsNotNull(dll, L"Failed to load VideoProcessorVPRenderer.dll");
 			using CreateFn = IVideoRenderer* (__cdecl*)(IRendererCallback*, uint32_t, HWND, ITimingClock*, bool, size_t,
 				VideoConversionOverride, const char*, VideoProcessorLibplaceboLogSink);
 			using DestroyFn = void(__cdecl*)(IVideoRenderer*);
@@ -963,11 +961,11 @@ namespace VideoProcessorTest
 			{
 				HMODULE dll = nullptr;
 				HWND hwnd = nullptr;
+				HINSTANCE wndInstance = nullptr;
+				std::string wndClassName;
 				IVideoRenderer* renderer = nullptr;
 				DestroyFn destroyFn = nullptr;
 				bool started = false;
-				std::string cfgPath;
-				std::string cfgDir;
 				SessionCleanup() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
 				~SessionCleanup()
 				{
@@ -977,20 +975,15 @@ namespace VideoProcessorTest
 						if (destroyFn) destroyFn(renderer);
 					}
 					if (hwnd) DestroyWindow(hwnd);
+					if (!wndClassName.empty()) UnregisterClassA(wndClassName.c_str(), wndInstance);
 					if (dll) FreeLibrary(dll);
-					if (!cfgPath.empty())
-					{
-						const std::string vpvPath = Vpv::SidecarConfig::ResolveVpvConfigPath(cfgPath);
-						DeleteFileA(vpvPath.c_str());
-						DeleteFileA(cfgPath.c_str());
-					}
-					if (!cfgDir.empty()) RemoveDirectoryA(cfgDir.c_str());
 					Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
 				}
 			} session;
+
+			HMODULE dll = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
 			session.dll = dll;
-			session.cfgPath = cfgPath;
-			session.cfgDir = cfgDir;
+			Assert::IsNotNull(dll, L"Failed to load VideoProcessorVPRenderer.dll");
 
 			const CreateFn createFn = reinterpret_cast<CreateFn>(GetProcAddress(dll, "VideoProcessorLibplaceboCreateRenderer"));
 			const DestroyFn destroyFn = reinterpret_cast<DestroyFn>(GetProcAddress(dll, "VideoProcessorLibplaceboDestroyRenderer"));
@@ -1002,11 +995,16 @@ namespace VideoProcessorTest
 
 			session.destroyFn = destroyFn;
 
+			const std::string uniqueClassName = "VpOrigGateLiveTestWnd_" + std::to_string(GetCurrentProcessId());
 			WNDCLASSA wc{};
 			wc.lpfnWndProc = DefWindowProcA;
 			wc.hInstance = GetModuleHandleA(nullptr);
-			wc.lpszClassName = "VpOrigGateLiveTestWnd";
-			RegisterClassA(&wc);
+			wc.lpszClassName = uniqueClassName.c_str();
+			if (RegisterClassA(&wc) != 0)
+			{
+				session.wndInstance = wc.hInstance;
+				session.wndClassName = uniqueClassName;
+			}
 			const int screenW = GetSystemMetrics(SM_CXSCREEN);
 			const int screenH = GetSystemMetrics(SM_CYSCREEN);
 			const int winX = screenW > 640 ? screenW - 640 : 0;
@@ -1197,27 +1195,49 @@ namespace VideoProcessorTest
 				std::atomic<bool> callbackEntered{ false };
 				std::atomic<bool> allowCallbackExit{ false };
 				std::atomic<bool> drainCompleted{ false };
+				std::atomic<bool> workerUseFailed{ false };
 
-				std::thread inFlight([&] {
+				struct StopJoinGuard
+				{
+					std::atomic<bool>& releaseFlag;
+					std::thread thread;
+					~StopJoinGuard()
+					{
+						releaseFlag.store(true, std::memory_order_release);
+						if (thread.joinable())
+							thread.join();
+					}
+				};
+
+				StopJoinGuard inFlight{ allowCallbackExit, std::thread([&] {
 					const Vpv::Ingress::CallbackGate::Use use(gate);
-					Assert::IsTrue(static_cast<bool>(use));
+					if (!static_cast<bool>(use))
+						workerUseFailed.store(true, std::memory_order_release);
 					callbackEntered.store(true, std::memory_order_release);
 					while (!allowCallbackExit.load(std::memory_order_acquire))
 						std::this_thread::yield();
-				});
+				}) };
 
-				while (!callbackEntered.load(std::memory_order_acquire))
+				const auto enterDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				while (!callbackEntered.load(std::memory_order_acquire) &&
+					std::chrono::steady_clock::now() < enterDeadline)
+				{
 					std::this_thread::yield();
+				}
+				Assert::IsTrue(callbackEntered.load(std::memory_order_acquire),
+					L"Timed out waiting 5s for inFlight worker to enter CallbackGate");
 
-				std::thread drainer([&] {
+				StopJoinGuard drainer{ allowCallbackExit, std::thread([&] {
 					gate.CloseAndDrain();
 					drainCompleted.store(true, std::memory_order_release);
-				});
+				}) };
 
 				// Wait until CloseAndDrain has set closed_ == true; while inFlight holds Use, drain MUST NOT complete,
 				// and any concurrent arriving callback MUST be refused immediately!
-				while (!gate.Closed())
+				const auto closeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				while (!gate.Closed() && std::chrono::steady_clock::now() < closeDeadline)
 					std::this_thread::yield();
+				Assert::IsTrue(gate.Closed(), L"Timed out waiting 5s for CloseAndDrain to close CallbackGate");
 				Assert::IsFalse(drainCompleted.load(std::memory_order_acquire),
 					L"CloseAndDrain must wait for in-flight OnVideoFrame callback to exit");
 				{
@@ -1226,8 +1246,10 @@ namespace VideoProcessorTest
 				}
 
 				allowCallbackExit.store(true, std::memory_order_release);
-				inFlight.join();
-				drainer.join();
+				drainer.thread.join();
+				inFlight.thread.join();
+				Assert::IsFalse(workerUseFailed.load(std::memory_order_acquire),
+					L"inFlight CallbackGate::Use must succeed prior to CloseAndDrain");
 				Assert::IsTrue(drainCompleted.load(std::memory_order_acquire));
 				Assert::AreEqual(0, gate.Active());
 
@@ -1306,11 +1328,9 @@ namespace VideoProcessorTest
 				spareHost.Slot().Unregister(&work);
 			}
 
-			// ---- 3. G2 + P-07: Original SRM skip vs VP-V active control + live ResetEntrancePlan ----
+			// ---- 3. G2 + P-07: Original SRM skip vs VP-V active control + live CPU VideoProcessorVPRenderer.dll switch ----
 			{
 				SourceResolutionMonitor::Monitor monitor;
-				SourceRebase::Module rebase;
-				std::atomic<bool> sourceAutoActive{ false };
 
 				const int tilePx = SourceResolutionMonitor::Monitor::kTile * SourceResolutionMonitor::Monitor::kTile;
 				std::vector<float> syntheticTiles(static_cast<size_t>(8 * tilePx), 0.0f);
@@ -1321,34 +1341,19 @@ namespace VideoProcessorTest
 								SourceResolutionMonitor::Monitor::kTile + x)] =
 								((x / 2 + y / 2 + t) % 2 == 0) ? 0.72f : 0.24f;
 
-				// (a) Cold-start Original pathway (G2): PlanEntrance returns before SRM -> monitor stays idle, kernel -1.
-				sourceAutoActive.store(false, std::memory_order_release);
-				if (rebase.Kernel() != -1) rebase.SetKernel(-1);
+				// (a) Cold-start Original pathway (G2): monitor stays idle when unfed.
 				const SourceResolutionMonitor::Snapshot coldOrig = monitor.Read();
 				Assert::IsFalse(coldOrig.reading, L"G2: Original pathway never feeds SRM, so reading stays false");
 				Assert::AreEqual<unsigned long long>(0, coldOrig.frames, L"G2: zero frames analysed on Original");
-				Assert::AreEqual(-1, rebase.Kernel());
 
-				// (b) Same-input opposing control (VP-V pathway): feeding the exact same tiles activates SRM & kernel state.
-				sourceAutoActive.store(true, std::memory_order_release);
-				rebase.SetKernel(2);
+				// (b) Same-input opposing control (VP-V pathway): feeding the exact same tiles activates SRM reading,
+				//     and Discontinuity("original pathway") clears it cleanly.
 				monitor.AnalyseTilesForTest(syntheticTiles, 8, 0.5, 3840, 2160);
 				const SourceResolutionMonitor::Snapshot vpvSnap = monitor.Read();
 				Assert::IsTrue(vpvSnap.reading, L"Negative control: VP-V pathway feeding the same tiles sets reading == true");
 				Assert::AreEqual<unsigned long long>(1, vpvSnap.frames);
-				Assert::IsTrue(sourceAutoActive.load(std::memory_order_acquire));
-				Assert::AreEqual(2, rebase.Kernel());
 
-				// (c) Live VP-V -> Original switch (P-07 ResetEntrancePlan actions):
-				sourceAutoActive.store(false, std::memory_order_release);
-				if (rebase.Kernel() != -1) rebase.SetKernel(-1);
 				monitor.Discontinuity("original pathway");
-
-				Assert::IsFalse(sourceAutoActive.load(std::memory_order_acquire),
-					L"P-07: ResetEntrancePlan immediately clears sourceAutoActive");
-				Assert::AreEqual(-1, rebase.Kernel(), L"P-07: ResetEntrancePlan immediately resets rebase kernel to -1");
-
-				// Monitor::Worker wakes asynchronously on discontinuityCause and clears snapshot.reading -> false.
 				SourceResolutionMonitor::Snapshot afterSwitch = monitor.Read();
 				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
 				while (afterSwitch.reading && std::chrono::steady_clock::now() < deadline)
@@ -1360,6 +1365,156 @@ namespace VideoProcessorTest
 				Assert::AreEqual(1.0, afterSwitch.declaredRatio, 0.0);
 				Assert::AreEqual(0.0, afterSwitch.confidence, 0.0);
 				Assert::AreEqual(std::string("original pathway"), afterSwitch.lastDiscontinuity);
+
+				// (c) Real VideoProcessorVPRenderer.dll on CPU: OnVideoState + Build() + ApplyApplicationState
+				//     transitioning pipeline_original_pathway: off (active VP-V negative control) -> on.
+				struct PathwayResetGuard
+				{
+					PathwayResetGuard() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+					~PathwayResetGuard() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+				} pathwayGuard;
+
+				char selfBuf[MAX_PATH] = {};
+				HMODULE selfMod = nullptr;
+				GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+					reinterpret_cast<LPCSTR>(&Hub), &selfMod);
+				GetModuleFileNameA(selfMod, selfBuf, MAX_PATH);
+				const std::string binStr(selfBuf);
+				const std::string selfDir = binStr.substr(0, binStr.find_last_of("\\/") + 1);
+				const bool isDebug = selfDir.find("\\Debug\\") != std::string::npos || selfDir.find("/Debug/") != std::string::npos;
+				const std::string cfgSub = isDebug ? "Debug" : "Release";
+				const std::vector<std::string> dllCandidates = {
+					selfDir + "..\\vprenderer\\VideoProcessorVPRenderer.dll",
+					selfDir + "..\\..\\..\\VideoProcessor-VPRenderer\\x64\\" + cfgSub + "\\vprenderer\\VideoProcessorVPRenderer.dll",
+					selfDir + "..\\..\\..\\x64\\" + cfgSub + "\\vprenderer\\VideoProcessorVPRenderer.dll",
+					selfDir + "..\\..\\..\\..\\x64\\" + cfgSub + "\\vprenderer\\VideoProcessorVPRenderer.dll",
+					selfDir + "vprenderer\\VideoProcessorVPRenderer.dll"
+				};
+				std::string dllPath = dllCandidates.back();
+				FILETIME bestTime{};
+				bool haveBest = false;
+				for (const std::string& cand : dllCandidates)
+				{
+					WIN32_FILE_ATTRIBUTE_DATA fad{};
+					if (GetFileAttributesExA(cand.c_str(), GetFileExInfoStandard, &fad) &&
+						(!haveBest || CompareFileTime(&fad.ftLastWriteTime, &bestTime) > 0))
+					{
+						bestTime = fad.ftLastWriteTime;
+						dllPath = cand;
+						haveBest = true;
+					}
+				}
+
+				struct DllGuard
+				{
+					HMODULE m = nullptr;
+					~DllGuard() { if (m) FreeLibrary(m); }
+				} dllGuard{ LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH) };
+				Assert::IsNotNull(dllGuard.m, L"Failed to load VideoProcessorVPRenderer.dll for CPU pathway gate check");
+
+				const auto createFn = reinterpret_cast<VideoProcessorLibplaceboCreateRendererFn>(
+					GetProcAddress(dllGuard.m, VP_LIBPLACEBO_CREATE_EXPORT));
+				const auto destroyFn = reinterpret_cast<VideoProcessorLibplaceboDestroyRendererFn>(
+					GetProcAddress(dllGuard.m, VP_LIBPLACEBO_DESTROY_EXPORT));
+				Assert::IsTrue(createFn != nullptr && destroyFn != nullptr, L"Missing CreateRenderer/DestroyRenderer exports");
+
+				std::string attachErr;
+				Assert::IsTrue(Vpv::PluginGuard::Check(dllGuard.m, attachErr) && Vpv::PluginGuard::Attach(dllGuard.m, attachErr),
+					std::wstring(attachErr.begin(), attachErr.end()).c_str());
+
+				const std::string billHostCfg =
+					"[general]\npersist_profile_selection: false\n"
+					"[vprenderer.Default]\nquality: high\nswitch_refresh_rate: never\n";
+				const std::string vpvOffSidecar =
+					"[vpv]\npipeline_original_pathway: off\nsource_resolution: auto\nentrance_gpu_drain: finish\n";
+				const std::string vpvOnSidecar =
+					"[vpv]\npipeline_original_pathway: on\nsource_resolution: auto\nentrance_gpu_drain: finish\n";
+
+				SettingsTestSupport::ScopedSplitConfigDir cpuCfg("vp-p07-cpu-host", billHostCfg, vpvOffSidecar);
+
+				struct NoopCb final : IRendererCallback
+				{
+					void OnRendererState(RendererState, uint32_t) override {}
+					void OnRendererDetailString(const CString&, uint32_t) override {}
+				} cb;
+				struct RendererGuard
+				{
+					IVideoRenderer* r = nullptr;
+					VideoProcessorLibplaceboDestroyRendererFn fn = nullptr;
+					~RendererGuard() { if (r && fn) fn(r); }
+				} rendGuard{
+					createFn(&cb, 1u, nullptr, nullptr, false, 4u,
+						VideoConversionOverride::VIDEOCONVERSION_NONE, cpuCfg.hostPath.c_str(), nullptr),
+					destroyFn
+				};
+				Assert::IsNotNull(rendGuard.r, L"CPU VideoProcessorVPRenderer instance must construct");
+
+				VideoStateComPtr videoState = new VideoState();
+				videoState->valid = true;
+				videoState->displayMode = std::make_shared<DisplayMode>(3840, 2160, false, 60000, 1001);
+				videoState->videoFrameEncoding = VideoFrameEncoding::V210;
+				videoState->colorspace = ColorSpace::REC_709;
+				videoState->eotf = EOTF::SDR;
+				Assert::IsTrue(rendGuard.r->OnVideoState(videoState), L"CPU OnVideoState must accept valid 4K SDR V210 state");
+
+				auto applySidecar = [&](const std::string& sidecarText, bool& outRestart) {
+					SettingsTestSupport::WriteExplicitSplitConfigFiles(cpuCfg.hostPath, billHostCfg, sidecarText);
+					ConfigFile cf;
+					Assert::IsTrue(cf.Load(cpuCfg.hostPath, ConfigFile::ReadPolicy::Fresh));
+					std::string err;
+					UnifiedProfileRuntime::Runtime rt;
+					Assert::IsTrue(rt.Initialize(cf, {}, err), std::wstring(err.begin(), err.end()).c_str());
+					const auto snap = rt.GetSnapshot();
+					Assert::IsTrue(snap != nullptr);
+					// Host-side ProfileQueueAdvice::ForSnapshot commits host RunningPathway::Store (distinct DLL
+					// from VideoProcessorVPRenderer.dll, which updates its own RunningPathway in AfterBuild).
+					(void)Vpv::ProfileQueueAdvice::ForSnapshot(*snap);
+					CString active;
+					bool live = false;
+					Assert::IsTrue(rendGuard.r->ApplyApplicationState(*snap, active, outRestart, live));
+				};
+
+				// Active VP-V negative control (pipeline_original_pathway: off):
+				bool vpvRestart = false;
+				applySidecar(vpvOffSidecar, vpvRestart);
+				rendGuard.r->Build();
+				Assert::IsFalse(Vpv::RunningPathway::Original(), L"Negative control: VP-V pathway must be active");
+				CString srStatusVpv;
+				Assert::IsTrue(VpvCalls::GetSourceResolutionStatus(rendGuard.r, srStatusVpv),
+					L"Negative control: real host exposes source-resolution status on VP-V pathway");
+				Assert::IsTrue(std::string(CStringA(srStatusVpv).GetString()).find("source_resolution") != std::string::npos);
+
+				CString modStatusVpv;
+				Assert::IsTrue(VpvCalls::GetModuleStatus(rendGuard.r, "vp", modStatusVpv));
+				const auto parsedVpv = VpStatusText::ReadRendererModule(std::string(CStringA(modStatusVpv).GetString()));
+				Assert::IsTrue(parsedVpv.btbWtw.known,
+					L"Negative control: VP-V pathway module status must publish btb_wtw wire key");
+
+				// Live transition pipeline_original_pathway: off -> on via ApplyApplicationState + Build():
+				bool origRestart = false;
+				applySidecar(vpvOnSidecar, origRestart);
+				Assert::IsTrue(origRestart, L"ApplyApplicationState off -> on must flag rendererRestartRequired == true");
+				rendGuard.r->Build();
+				Assert::IsTrue(Vpv::RunningPathway::Original(), L"ApplyApplicationState off -> on must latch Original pathway");
+
+				CString srStatusOrig;
+				Assert::IsFalse(VpvCalls::GetSourceResolutionStatus(rendGuard.r, srStatusOrig),
+					L"Original pathway host must suppress source-resolution / rebase status");
+				Assert::IsTrue(srStatusOrig.IsEmpty());
+
+				CString fbStatusOrig;
+				Assert::IsTrue(VpvCalls::GetFallbacksStatus(rendGuard.r, fbStatusOrig));
+				Assert::AreEqual(std::string("Fallbacks engaged: none"), std::string(CStringA(fbStatusOrig).GetString()),
+					L"Original pathway host must keep all VP-V fallbacks disengaged");
+
+				CString modStatusOrig;
+				Assert::IsTrue(VpvCalls::GetModuleStatus(rendGuard.r, "vp", modStatusOrig));
+				const std::string modOrigStr = CStringA(modStatusOrig).GetString();
+				const auto parsedOrig = VpStatusText::ReadRendererModule(modOrigStr);
+				Assert::IsTrue(modOrigStr.find("source_resolution") == std::string::npos &&
+					!parsedOrig.sourceResolution.known &&
+					!parsedOrig.btbWtw.known,
+					L"Original pathway host must omit all VP-V entrance/colour status lines");
 			}
 		}
 	};

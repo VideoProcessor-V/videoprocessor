@@ -11,6 +11,10 @@
 #include <VP-V/core/ProductCatalog.h>
 #include <VP-V/modules/repair/deband/VpDebander.h>
 #include <VP-V/modules/repair/RepairStackOrder.h>
+#include <VP-V/core/OrderValidator.h>
+#include <VP-V/core/PipelineSlots.h>
+#include <VP-V/core/SlotContracts.h>
+#include <algorithm>
 
 #include <array>
 #include <string>
@@ -151,6 +155,114 @@ namespace Tests
 				Assert::IsTrue(Of(p) == Filter(Order(), false));
 				Assert::IsFalse(p.debandIsFallbackLayer);
 				Assert::AreEqual(std::string(), deband.StackStatusLine(), L"no line while temporal detail is not requested");
+			}
+
+			TEST_METHOD(PipelineDefaultOrderAndRepairedTemporalDetailContractsAgreeWithStack)
+			{
+				// AUD04-T72: direct non-tautological precedence and LegacyOrder() index checks.
+				Assert::IsTrue(Precedes(Layer::Deband, Layer::ContrastRecovery), L"Deband directly precedes ContrastRecovery");
+				Assert::IsFalse(Precedes(Layer::ContrastRecovery, Layer::Deband), L"ContrastRecovery never precedes Deband");
+				Assert::AreEqual(size_t(1), Rank(Layer::Deband));
+				Assert::AreEqual(size_t(2), Rank(Layer::ContrastRecovery));
+				const std::array<Layer, kLayerCount>& legacy = LegacyOrder();
+				size_t legacyDebandIdx = kLayerCount, legacyTdIdx = kLayerCount, legacyCrIdx = kLayerCount;
+				for (size_t i = 0; i < kLayerCount; ++i)
+				{
+					if (legacy[i] == Layer::Deband) legacyDebandIdx = i;
+					if (legacy[i] == Layer::TemporalDetail) legacyTdIdx = i;
+					if (legacy[i] == Layer::ContrastRecovery) legacyCrIdx = i;
+				}
+				Assert::AreEqual(size_t(0), legacyDebandIdx);
+				Assert::AreEqual(size_t(1), legacyTdIdx);
+				Assert::AreEqual(size_t(2), legacyCrIdx);
+				Assert::IsTrue(legacyDebandIdx < legacyCrIdx, L"Deband precedes ContrastRecovery in LegacyOrder()");
+
+				// AUD04-G01(a): PipelineSlots::DefaultOrder() validation and repair/DM slot ordering.
+				const std::vector<PipelineSlots::Id> defOrder = PipelineSlots::DefaultOrder();
+				std::string reason = "non-empty";
+				Assert::IsTrue(PipelineSlots::Validate(defOrder, &reason), L"DefaultOrder() passes PipelineSlots::Validate");
+				Assert::AreEqual(std::string(), reason, L"Validate clears reason on valid DefaultOrder()");
+
+				auto posOf = [&](PipelineSlots::Id id) -> size_t {
+					for (size_t i = 0; i < defOrder.size(); ++i)
+						if (defOrder[i] == id)
+							return i;
+					return defOrder.size();
+				};
+				const size_t posMotion = posOf(PipelineSlots::Id::MotionEstimation);
+				const size_t posTd = posOf(PipelineSlots::Id::RepairTemporalDetail);
+				const size_t posDeband = posOf(PipelineSlots::Id::RepairDeband);
+				const size_t posTexRestore = posOf(PipelineSlots::Id::RepairTextureRestore);
+				const size_t posDmPre = posOf(PipelineSlots::Id::ColourDmPre);
+				const size_t posDmCurve = posOf(PipelineSlots::Id::ColourDmCurve);
+				Assert::IsTrue(posMotion < defOrder.size() && posTd < defOrder.size() && posDeband < defOrder.size()
+					&& posTexRestore < defOrder.size() && posDmPre < defOrder.size() && posDmCurve < defOrder.size(),
+					L"all repair and DM slots present in DefaultOrder()");
+				Assert::IsTrue(posMotion < posTd, L"MotionEstimation precedes RepairTemporalDetail in DefaultOrder()");
+				Assert::IsTrue(posTd < posDeband, L"RepairTemporalDetail precedes RepairDeband in DefaultOrder()");
+				Assert::IsTrue(posDeband < posDmPre, L"RepairDeband precedes ColourDmPre in DefaultOrder()");
+				Assert::IsTrue(posDmPre < posDmCurve, L"ColourDmPre precedes ColourDmCurve in DefaultOrder()");
+				Assert::IsTrue(posDeband < posTexRestore, L"RepairDeband precedes RepairTextureRestore in DefaultOrder()");
+
+				// ValidateWithContracts with repaired RepairTemporalDetail contract {needsVectors=true, modifies=true, stateful=true}.
+				auto repairedContracts = [](PipelineSlots::Id id) {
+					PipelineSlots::Contract c = PipelineSlots::ContractOf(id);
+					if (id == PipelineSlots::Id::RepairTemporalDetail)
+					{
+						c.needsVectors = true;
+						c.modifies = true;
+						c.stateful = true;
+					}
+					return c;
+				};
+				Assert::IsTrue(PipelineSlots::ValidateWithContracts(defOrder, repairedContracts, &reason),
+					L"DefaultOrder() passes ValidateWithContracts under repaired RepairTemporalDetail contract");
+				Assert::AreEqual(std::string(), reason);
+
+				// Negative control 1: placing RepairTemporalDetail before MotionEstimation is rejected.
+				{
+					std::vector<PipelineSlots::Id> tdBeforeMotion = defOrder;
+					tdBeforeMotion.erase(tdBeforeMotion.begin() + static_cast<std::ptrdiff_t>(posTd));
+					const auto meIt = std::find(tdBeforeMotion.begin(), tdBeforeMotion.end(), PipelineSlots::Id::MotionEstimation);
+					tdBeforeMotion.insert(meIt, PipelineSlots::Id::RepairTemporalDetail);
+					Assert::IsFalse(PipelineSlots::ValidateWithContracts(tdBeforeMotion, repairedContracts, &reason),
+						L"ValidateWithContracts rejects RepairTemporalDetail before MotionEstimation");
+					Assert::IsTrue(reason.find("repair.temporal_detail") != std::string::npos
+						&& reason.find("motion.estimation") != std::string::npos,
+						L"rejection reason names repair.temporal_detail and motion.estimation");
+				}
+
+				// Negative control 2: placing stateful RepairTemporalDetail after a frameVaryingParams stage is rejected (G19 rule & zone rule).
+				{
+					auto fvContracts = [&](PipelineSlots::Id id) {
+						PipelineSlots::Contract c = repairedContracts(id);
+						if (id == PipelineSlots::Id::RepairDeband)
+							c.frameVaryingParams = true;
+						if (id == PipelineSlots::Id::RepairTextureRestore || id == PipelineSlots::Id::MotionConsumers)
+						{
+							c.allowAfterFrameVarying = true;
+							c.statefulExceptionReason = "isolate repair.temporal_detail G19 check";
+						}
+						return c;
+					};
+					Assert::IsTrue(PipelineSlots::ValidateWithContracts(defOrder, fvContracts, &reason),
+						L"RepairTemporalDetail upstream of frame-varying stage is accepted");
+					std::vector<PipelineSlots::Id> tdAfterFv = defOrder;
+					std::swap(tdAfterFv[posTd], tdAfterFv[posDeband]);
+					Assert::IsFalse(PipelineSlots::ValidateWithContracts(tdAfterFv, fvContracts, &reason),
+						L"ValidateWithContracts rejects stateful RepairTemporalDetail downstream of frameVaryingParams stage");
+					Assert::IsTrue(reason.find("repair.temporal_detail") != std::string::npos
+						&& reason.find("frame-varying") != std::string::npos,
+						L"rejection reason names repair.temporal_detail and frame-varying rule");
+
+					std::vector<PipelineSlots::Id> tdAfterSdr = defOrder;
+					tdAfterSdr.erase(tdAfterSdr.begin() + static_cast<std::ptrdiff_t>(posTd));
+					const auto sdrIt = std::find(tdAfterSdr.begin(), tdAfterSdr.end(), PipelineSlots::Id::ColourSdrToneShape);
+					tdAfterSdr.insert(sdrIt + 1, PipelineSlots::Id::RepairTemporalDetail);
+					Assert::IsFalse(PipelineSlots::ValidateWithContracts(tdAfterSdr, repairedContracts, &reason),
+						L"ValidateWithContracts rejects moving RepairTemporalDetail past ColourSdrToneShape");
+					Assert::IsTrue(reason.find("repair.temporal_detail") != std::string::npos);
+				}
 			}
 		};
 	}

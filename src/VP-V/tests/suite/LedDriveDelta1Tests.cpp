@@ -13,6 +13,7 @@
 #include <vprenderer/AlphaQueuePolicy.h>
 
 #include <VP-V/tests/support/LedDriveTestSupport.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 
 #include <algorithm>
 #include <atomic>
@@ -100,23 +101,46 @@ namespace
 		return port;
 	}
 
-	std::string Write(const std::string& text)
+	struct FileClockModuleStopGuard
 	{
-		char directory[MAX_PATH]{}, file[MAX_PATH]{};
-		GetTempPathA(MAX_PATH, directory);
-		GetTempFileNameA(directory, "vpd", 0, file);
-		std::ofstream(file, std::ios::trunc) << text;
-		return file;
+		LedDriveModule& mod;
+		TestClock& clk;
+		double stepMs;
+		bool stopped = false;
+		void Stop()
+		{
+			if (stopped)
+				return;
+			stopped = true;
+			std::atomic<bool> done{ false };
+			std::thread ticker([&]
+			{
+				while (!done.load(std::memory_order_acquire))
+				{
+					clk.clock->Advance(stepMs);
+					std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				}
+			});
+			mod.Stop();
+			done.store(true, std::memory_order_release);
+			ticker.join();
+		}
+		~FileClockModuleStopGuard() { Stop(); }
+	};
+
+	VpvTestSupport::ScopedTempFile Write(const std::string& text)
+	{
+		VpvTestSupport::ScopedTempFile tempFile(VpvTestSupport::UniqueTempPath("vpd", ".cfg"));
+		std::ofstream(tempFile.path, std::ios::trunc) << text;
+		return tempFile;
 	}
 
 	bool Validates(const std::string& text, std::string& error)
 	{
-		const std::string file = Write(text);
+		const VpvTestSupport::ScopedTempFile file = Write(text);
 		ConfigFile config;
-		const bool loaded = config.Load(file.c_str());
-		const bool valid = loaded && Validate(config, error);
-		DeleteFileA(file.c_str());
-		return valid;
+		const bool loaded = config.Load(file.path.c_str());
+		return loaded && Validate(config, error);
 	}
 
 	// Lookahead predictions for sequences [from, to): `bright` before `cut`,
@@ -209,11 +233,10 @@ namespace VideoProcessorTest
 			const std::string good = "[led_drive.Default]\nrate_preset: compensated\nrate_max_up: 300\n"
 				"cntr_assist_max: 70\n";
 			Assert::IsTrue(Validates(good, error), std::wstring(error.begin(), error.end()).c_str());
-			const std::string file = Write(good);
+			const VpvTestSupport::ScopedTempFile file = Write(good);
 			ConfigFile config;
-			Assert::IsTrue(config.Load(file.c_str()));
+			Assert::IsTrue(config.Load(file.path.c_str()));
 			const LedDriveConfig led = ReadLedDriveConfig(config);
-			DeleteFileA(file.c_str());
 			Assert::AreEqual(4.0, led.rateGainUp, 1e-12);
 			Assert::AreEqual(1.2, led.rateGainDown, 1e-12);
 			Assert::AreEqual(120.0, led.rateMaxDown, 1e-12);
@@ -245,12 +268,11 @@ namespace VideoProcessorTest
 				"[led_drive.Default]\ncut_cntr_level: 57\nrecovery_rate_gain: 2\nrecovery_rate_min: 10\n"
 				"recovery_rate_max: 200\n";
 			Assert::IsTrue(Validates(good, error), std::wstring(error.begin(), error.end()).c_str());
-			const std::string file = Write(good);
+			const VpvTestSupport::ScopedTempFile file = Write(good);
 			ConfigFile config;
-			Assert::IsTrue(config.Load(file.c_str()));
+			Assert::IsTrue(config.Load(file.path.c_str()));
 			const ProjectorConfig projector = ReadProjectorConfig(config);
 			const LedDriveConfig led = ReadLedDriveConfig(config);
-			DeleteFileA(file.c_str());
 			Assert::AreEqual(63, projector.dmdClipCntr);
 			Assert::AreEqual(57, led.cutCntrLevel);
 			Assert::AreEqual(2.0, led.recoveryRateGain, 1e-12);
@@ -278,12 +300,11 @@ namespace VideoProcessorTest
 			const std::string good = "[projector.Default]\ncntr_latency_ms: 120\n"
 				"[led_drive.Default]\nmode: script\nscript_smoothing: on\n";
 			Assert::IsTrue(Validates(good, error), std::wstring(error.begin(), error.end()).c_str());
-			const std::string file = Write(good);
+			const VpvTestSupport::ScopedTempFile file = Write(good);
 			ConfigFile config;
-			Assert::IsTrue(config.Load(file.c_str()));
+			Assert::IsTrue(config.Load(file.path.c_str()));
 			const ProjectorConfig projector = ReadProjectorConfig(config);
 			const LedDriveConfig led = ReadLedDriveConfig(config);
-			DeleteFileA(file.c_str());
 			Assert::AreEqual(120, projector.cntrLatencyMs);
 			Assert::IsTrue(led.scriptSmoothing);
 			Assert::IsFalse(LedDriveConfig().scriptSmoothing, L"Off by default: script mode is the script");
@@ -298,12 +319,11 @@ namespace VideoProcessorTest
 			const std::string good = "[projector.Default]\nled_latency_ms: 120\nflux_table: 60:0.55, 100:1.0\n"
 				"[led_drive.Default]\nrate_up: 300\nrate_down: 90\ndeadband: 4\nearly_ramp: false\n";
 			Assert::IsTrue(Validates(good, error), std::wstring(error.begin(), error.end()).c_str());
-			const std::string file = Write(good);
+			const VpvTestSupport::ScopedTempFile file = Write(good);
 			ConfigFile config;
-			Assert::IsTrue(config.Load(file.c_str()));
+			Assert::IsTrue(config.Load(file.path.c_str()));
 			const ProjectorConfig projector = ReadProjectorConfig(config);
 			const LedDriveConfig led = ReadLedDriveConfig(config);
-			DeleteFileA(file.c_str());
 			Assert::AreEqual(120, projector.ledLatencyMs);
 			Assert::AreEqual<size_t>(2, projector.fluxTable.size());
 			Assert::AreEqual(300.0, led.rateUp, 1e-12);
@@ -322,23 +342,22 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(LedProfileFileFillsInWhatTheMainSettingsLeaveOut)
 		{
-			char directory[MAX_PATH]{};
-			GetTempPathA(MAX_PATH, directory);
-			const std::string profilePath = std::string(directory) + "vp-led-profile-test.cfg";
+			const VpvTestSupport::ScopedTempFile profileGuard(VpvTestSupport::UniqueTempPath("vp-led-profile-test", ".cfg"));
+			const std::string& profilePath = profileGuard.path;
+			const std::string profileName = profilePath.substr(profilePath.find_last_of("\\/") + 1);
 			std::ofstream(profilePath, std::ios::trunc) << "[led_drive.Default]\nrate_down: 60\nled_floor: 90\n"
 				"curve: 0:100, 40:180, 100:255, 255:255\n";
 			std::string error;
-			const std::string main = Write("[led_drive.Default]\nenabled: true\nmode: compensate\n"
-				"led_floor: 80\nprofile_file: vp-led-profile-test.cfg\n");
+			const VpvTestSupport::ScopedTempFile main = Write("[led_drive.Default]\nenabled: true\nmode: compensate\n"
+				"led_floor: 80\nprofile_file: " + profileName + "\n");
 			ConfigFile config;
-			Assert::IsTrue(config.Load(main.c_str()));
+			Assert::IsTrue(config.Load(main.path.c_str()));
 			Assert::IsTrue(Validate(config, error), std::wstring(error.begin(), error.end()).c_str());
 			const LedDriveConfig read = ReadLedDriveConfig(config);
 			Assert::AreEqual(60.0, read.rateDown, 1e-12, L"From the profile");
 			Assert::AreEqual(80, read.ledFloor, L"The main settings (Config app page) win");
 			Assert::AreEqual<size_t>(4, read.curve.size());
 			Assert::AreEqual(400.0, read.rateUp, 1e-12, L"Left out of both: built-in");
-			DeleteFileA(main.c_str());
 
 			// Audit round 2: a broken or missing profile is reported but never
 			// invalidates the configuration (VP must still start); the LED drive
@@ -348,9 +367,9 @@ namespace VideoProcessorTest
 				"[projector.Default]\nport: COM2\n", "[led_drive.Default]\nled_ceiling: 70\n" })
 			{
 				std::ofstream(profilePath, std::ios::trunc) << bad;
-				const std::string withBad = Write("[led_drive.Default]\nled_floor: 80\nprofile_file: vp-led-profile-test.cfg\n");
+				const VpvTestSupport::ScopedTempFile withBad = Write("[led_drive.Default]\nled_floor: 80\nprofile_file: " + profileName + "\n");
 				ConfigFile badConfig;
-				Assert::IsTrue(badConfig.Load(withBad.c_str()));
+				Assert::IsTrue(badConfig.Load(withBad.path.c_str()));
 				const std::wstring label(bad, bad + strlen(bad));
 				Assert::IsTrue(Validate(badConfig, error), label.c_str());
 				Assert::IsFalse(ValidateLedProfile(badConfig, error), label.c_str());
@@ -358,17 +377,15 @@ namespace VideoProcessorTest
 				const LedDriveConfig fallback = ReadLedDriveConfig(badConfig);
 				Assert::AreEqual(400.0, fallback.rateUp, 1e-12, L"Nothing from a broken profile is used");
 				Assert::AreEqual(80, fallback.ledFloor, L"The main settings still apply");
-				DeleteFileA(withBad.c_str());
 			}
 			DeleteFileA(profilePath.c_str());
-			Assert::IsTrue(Validates("[led_drive.Default]\nprofile_file: vp-led-profile-test.cfg\n", error),
+			Assert::IsTrue(Validates("[led_drive.Default]\nprofile_file: " + profileName + "\n", error),
 				L"A missing profile does not stop VP");
-			const std::string missing = Write("[led_drive.Default]\nprofile_file: vp-led-profile-test.cfg\n");
+			const VpvTestSupport::ScopedTempFile missing = Write("[led_drive.Default]\nprofile_file: " + profileName + "\n");
 			ConfigFile missingConfig;
-			Assert::IsTrue(missingConfig.Load(missing.c_str()));
+			Assert::IsTrue(missingConfig.Load(missing.path.c_str()));
 			Assert::IsFalse(ValidateLedProfile(missingConfig, error));
 			Assert::IsTrue(error.find("cannot read") != std::string::npos);
-			DeleteFileA(missing.c_str());
 		}
 
 		TEST_METHOD(ExperimentalFadeToBlackUsesTheCustomDimAndComesBack)
@@ -875,12 +892,11 @@ namespace VideoProcessorTest
 				repository.resize(repository.find_last_of("\\/"));
 			const std::string example = repository + "\\docs\\cinema\\led-profile-example.cfg";
 			std::string error;
-			const std::string main = Write("[led_drive.Default]\nprofile_file: " + example + "\n");
+			const VpvTestSupport::ScopedTempFile main = Write("[led_drive.Default]\nprofile_file: " + example + "\n");
 			ConfigFile config;
-			Assert::IsTrue(config.Load(main.c_str()));
+			Assert::IsTrue(config.Load(main.path.c_str()));
 			Assert::IsTrue(Validate(config, error), std::wstring(error.begin(), error.end()).c_str());
 			const LedDriveConfig fromExample = ReadLedDriveConfig(config);
-			DeleteFileA(main.c_str());
 			const LedDriveConfig builtIn;
 			Assert::AreEqual(builtIn.curve.size(), fromExample.curve.size());
 			for (size_t i = 0; i < builtIn.curve.size(); ++i)
@@ -1124,6 +1140,7 @@ namespace VideoProcessorTest
 			LedDriveModule module(port, Compensate(),
 				[projector] { return std::make_unique<FakePort>(projector); }, clock);
 			Bind(clock, module, projector);
+			FileClockModuleStopGuard stopGuard{ module, clock, static_cast<double>(port.minCommandGapMs + 50) };
 			module.Start();
 			// The start-up's commands keep the 300 ms gap too, on the clock.
 			Assert::IsTrue(clock.RunUntil([&] { return module.DrivingProjector() && projector->light == 255; }));
@@ -1677,11 +1694,10 @@ namespace VideoProcessorTest
 			const std::string good = "[led_drive.Default]\npreposition_black_only: false\nled_landing_ms: false\n"
 				"cut_lead: window\nled_lookahead_ms: 380\n";
 			Assert::IsTrue(Validates(good, error), std::wstring(error.begin(), error.end()).c_str());
-			const std::string file = Write(good);
+			const VpvTestSupport::ScopedTempFile file = Write(good);
 			ConfigFile config;
-			Assert::IsTrue(config.Load(file.c_str()));
+			Assert::IsTrue(config.Load(file.path.c_str()));
 			const LedDriveConfig led = ReadLedDriveConfig(config);
-			DeleteFileA(file.c_str());
 			Assert::IsFalse(led.prepositionBlackOnly);
 			Assert::IsFalse(led.ledLandingMs);
 			Assert::IsTrue(led.cutLeadWindow);
@@ -1759,6 +1775,7 @@ namespace VideoProcessorTest
 				// measurements carry their sequences so the verdict can be read.
 				module.SetSceneReaderForTesting(SceneCutsAt({ 41 }));
 				Bind(testClock, module, projector);
+				FileClockModuleStopGuard stopGuard{ module, testClock, static_cast<double>(port.minCommandGapMs + 50) };
 				module.Start();
 				// The start-up keeps the 85 ms gap too, on the clock.
 				Assert::IsTrue(testClock.RunUntil([&] { return module.DrivingProjector() && projector->light == 255; }));
@@ -1966,11 +1983,10 @@ namespace VideoProcessorTest
 			const std::string good = "[led_drive.Default]\nscript_resend_failed_writes: false\nled_wtw_passthrough: false\n"
 				"led_btb_passthrough: false\n";
 			Assert::IsTrue(Validates(good, error), std::wstring(error.begin(), error.end()).c_str());
-			const std::string file = Write(good);
+			const VpvTestSupport::ScopedTempFile file = Write(good);
 			ConfigFile config;
-			Assert::IsTrue(config.Load(file.c_str()));
+			Assert::IsTrue(config.Load(file.path.c_str()));
 			const LedDriveConfig led = ReadLedDriveConfig(config);
-			DeleteFileA(file.c_str());
 			Assert::IsFalse(led.scriptResendFailedWrites);
 			Assert::IsFalse(led.wtwPassthrough);
 			Assert::IsFalse(led.btbPassthrough);
@@ -2001,10 +2017,9 @@ namespace VideoProcessorTest
 			Assert::IsFalse(Validates("[dynamic_drive.Default]\nled_floor: lots\n", error), L"the alias is validated");
 			Assert::IsFalse(Validates("[dynamic_drive.Default]\nno_such_key: 1\n", error), L"unknown keys in the alias");
 			{
-				const std::string file = Write(alias);
+				const VpvTestSupport::ScopedTempFile file = Write(alias);
 				ConfigFile config;
-				Assert::IsTrue(config.Load(file.c_str()));
-				DeleteFileA(file.c_str());
+				Assert::IsTrue(config.Load(file.path.c_str()));
 				std::string sidecarErr;
 				Assert::IsTrue(Vpv::SidecarConfig::ValidateVpvConfig(config, sidecarErr),
 					std::wstring(sidecarErr.begin(), sidecarErr.end()).c_str());
@@ -2017,10 +2032,9 @@ namespace VideoProcessorTest
 			}
 			// Negative controls through Vpv::SidecarConfig::ValidateVpvConfig on [dynamic_drive.Default].
 			{
-				const std::string badFile = Write("[dynamic_drive.Default]\nled_floor: lots\n");
+				const VpvTestSupport::ScopedTempFile badFile = Write("[dynamic_drive.Default]\nled_floor: lots\n");
 				ConfigFile badConfig;
-				Assert::IsTrue(badConfig.Load(badFile.c_str()));
-				DeleteFileA(badFile.c_str());
+				Assert::IsTrue(badConfig.Load(badFile.path.c_str()));
 				std::string sidecarErr;
 				Assert::IsFalse(Vpv::SidecarConfig::ValidateVpvConfig(badConfig, sidecarErr),
 					L"sidecar validator must reject invalid led_floor in [dynamic_drive.Default]");
@@ -2030,10 +2044,9 @@ namespace VideoProcessorTest
 				const std::string both = "[led_drive.Default]\nenabled: false\nled_floor: 80\n"
 					"[dynamic_drive.Default]\nenabled: true\nled_floor: 120\n";
 				Assert::IsTrue(Validates(both, error), std::wstring(error.begin(), error.end()).c_str());
-				const std::string file = Write(both);
+				const VpvTestSupport::ScopedTempFile file = Write(both);
 				ConfigFile config;
-				Assert::IsTrue(config.Load(file.c_str()));
-				DeleteFileA(file.c_str());
+				Assert::IsTrue(config.Load(file.path.c_str()));
 				Assert::AreEqual(std::string("led_drive.default"), ResolveLedDriveSection(config));
 				Assert::AreEqual(std::string("led_drive.default"), ResolveLedDriveSection(config, "dynamic_drive.default"));
 				Assert::IsFalse(LedDriveAliasConflict(config).empty(), L"both spellings are reported");
@@ -2043,23 +2056,20 @@ namespace VideoProcessorTest
 			}
 			// Neither: the [led_drive.default] name (what the Config app writes).
 			{
-				const std::string file = Write("[general]\n");
+				const VpvTestSupport::ScopedTempFile file = Write("[general]\n");
 				ConfigFile config;
-				Assert::IsTrue(config.Load(file.c_str()));
-				DeleteFileA(file.c_str());
+				Assert::IsTrue(config.Load(file.path.c_str()));
 				Assert::AreEqual(std::string(LED_DRIVE_SECTION), ResolveLedDriveSection(config));
 			}
 			// An LED profile file may use the alias too; profile_file is found in it.
 			{
-				const std::string profile = Write("[dynamic_drive.Default]\nled_floor: 110\n");
-				const std::string file = Write("[dynamic_drive.Default]\nprofile_file: " + profile + "\n");
+				const VpvTestSupport::ScopedTempFile profile = Write("[dynamic_drive.Default]\nled_floor: 110\n");
+				const VpvTestSupport::ScopedTempFile file = Write("[dynamic_drive.Default]\nprofile_file: " + profile.path + "\n");
 				ConfigFile config;
-				Assert::IsTrue(config.Load(file.c_str()));
-				Assert::AreEqual(profile, LedProfilePath(config));
+				Assert::IsTrue(config.Load(file.path.c_str()));
+				Assert::AreEqual(profile.path, LedProfilePath(config));
 				Assert::IsTrue(ValidateLedProfile(config, error), std::wstring(error.begin(), error.end()).c_str());
 				Assert::AreEqual(110, ReadLedDriveConfig(config).ledFloor);
-				DeleteFileA(file.c_str());
-				DeleteFileA(profile.c_str());
 			}
 		}
 
@@ -2091,19 +2101,36 @@ namespace VideoProcessorTest
 				constexpr int CALLERS = 3;
 				int lightSeen[CALLERS] = {};
 				bool confirmed[CALLERS] = {};
-				std::vector<std::thread> callers;
+				struct CallersJoinGuard
+				{
+					std::atomic<bool>& goFlag;
+					std::vector<std::thread> threads;
+					void ReleaseAndJoin()
+					{
+						goFlag.store(true, std::memory_order_release);
+						for (std::thread& t : threads)
+						{
+							if (t.joinable())
+								t.join();
+						}
+					}
+					~CallersJoinGuard() { ReleaseAndJoin(); }
+				} callersGuard{ go, {} };
+				callersGuard.threads.reserve(CALLERS);
 				for (int i = 0; i < CALLERS; ++i)
-					callers.emplace_back([&, i]
+					callersGuard.threads.emplace_back([&, i]
 						{
 							++ready;
-							while (!go.load()) std::this_thread::yield();
+							while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
 							confirmed[i] = module.Stop();
 							std::lock_guard<std::mutex> guard(projector->mutex);
 							lightSeen[i] = projector->light;
 						});
-				while (ready.load() < CALLERS) std::this_thread::yield();
-				go.store(true);
-				for (std::thread& caller : callers) caller.join();
+				const auto readyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				while (ready.load() < CALLERS && std::chrono::steady_clock::now() < readyDeadline)
+					std::this_thread::yield();
+				Assert::AreEqual(CALLERS, ready.load(), L"all concurrent Stop() caller threads must reach barrier within 5 s");
+				callersGuard.ReleaseAndJoin();
 				for (int i = 0; i < CALLERS; ++i)
 				{
 					Assert::IsTrue(confirmed[i], L"every caller reports the confirmed restore");
@@ -2153,11 +2180,10 @@ namespace VideoProcessorTest
 			std::string error;
 			const std::string good = "[led_drive.Default]\nled_peak_full_coverage: false\nled_picture_only: false\n";
 			Assert::IsTrue(Validates(good, error), std::wstring(error.begin(), error.end()).c_str());
-			const std::string file = Write(good);
+			const VpvTestSupport::ScopedTempFile file = Write(good);
 			ConfigFile config;
-			Assert::IsTrue(config.Load(file.c_str()));
+			Assert::IsTrue(config.Load(file.path.c_str()));
 			const LedDriveConfig led = ReadLedDriveConfig(config);
-			DeleteFileA(file.c_str());
 			Assert::IsFalse(led.peakFullCoverage);
 			Assert::IsFalse(led.pictureOnly);
 			Assert::IsFalse(Validates("[led_drive.Default]\nled_picture_only: sometimes\n", error));
@@ -2260,6 +2286,111 @@ namespace VideoProcessorTest
 			Assert::IsTrue(result == BoundedRestoreResult::Restored, L"stopped within the bound");
 			Assert::AreEqual(120, projector->light, L"pre-VP light restored (SCO-D-6)");
 			Assert::AreEqual(50, projector->contrast, L"CNTR never left high");
+		}
+
+		TEST_METHOD(EmergencyWhiteCutFromDeepDimSendsSingleUnsplitLightJump)
+		{
+			auto projector = std::make_shared<FakeProjector>();
+			projector->contrast = 50;
+			ProjectorConfig port = Port(50);
+			port.minCommandGapMs = 40;
+			port.maxLevelsPerCommand = 12;
+			port.readBack = true;
+			LedDriveConfig config = Compensate();
+			config.lookahead = false;
+			config.brightCutDump = true;
+			TestClock clock;
+			LedDriveModule module(port, config,
+				[projector] { return std::make_unique<FakePort>(projector); }, clock);
+			Bind(clock, module, projector);
+			SceneVerdicts verdicts;
+			module.SetSceneReaderForTesting(verdicts.Reader());
+			struct ClockModuleStopGuard
+			{
+				LedDriveModule& mod;
+				TestClock& clk;
+				double stepMs;
+				bool stopped = false;
+				void Stop()
+				{
+					if (stopped)
+						return;
+					stopped = true;
+					std::atomic<bool> done{ false };
+					std::thread ticker([&]
+					{
+						while (!done.load(std::memory_order_acquire))
+						{
+							clk.clock->Advance(stepMs);
+							std::this_thread::sleep_for(std::chrono::milliseconds(2));
+						}
+					});
+					mod.Stop();
+					done.store(true, std::memory_order_release);
+					ticker.join();
+				}
+				~ClockModuleStopGuard() { Stop(); }
+			} stopGuard{ module, clock, static_cast<double>(port.minCommandGapMs + 50) };
+
+			auto collectLpwLevels = [&](size_t fromIndex)
+			{
+				std::vector<int> levels;
+				const auto writes = projector->Writes();
+				for (size_t i = fromIndex; i < writes.size(); ++i)
+				{
+					if (writes[i].rfind(":LPW1", 0) == 0 && writes[i].find('?') == std::string::npos)
+						levels.push_back(std::stoi(writes[i].substr(5)));
+				}
+				return levels;
+			};
+
+			module.Start();
+			Assert::IsTrue(clock.RunUntil([&] { return module.DrivingProjector() && projector->light == 255; }, 5000.0));
+			Assert::IsTrue(clock.Run(100.0));
+			const size_t afterStartupIdx = projector->Writes().size();
+
+			// Phase 1 (multi-step downward ramp control): dim from 255 down to 60 (< 100) under maxLevelsPerCommand = 12.
+			double timeMs = clock.Ms();
+			uint64_t seq = 0;
+			for (int f = 0; f < 300; ++f)
+			{
+				++seq;
+				module.SubmitMeasurement(Frame(18.0), seq);
+				timeMs += FRAME_MS;
+				FrameAt(module, clock, seq, timeMs);
+				clock.Settle();
+			}
+			Assert::IsTrue(clock.RunUntil([&] { return projector->light == 60 && !module.ProjectorStatus().busy; }, 2000.0));
+			Assert::IsTrue(projector->light < 100 && module.ModelledLight() < 100.0,
+				L"dimmed appliedLevel must be < 100 before emergency full-white cut");
+			const std::vector<int> rampDownLevels = collectLpwLevels(afterStartupIdx);
+			Assert::IsTrue(rampDownLevels.size() >= 10,
+				L"negative control: downward ramp from 255 to 60 must split across multiple <=12-level commands");
+			int prevLevel = 255;
+			for (int lvl : rampDownLevels)
+			{
+				Assert::IsTrue(prevLevel - lvl <= 12 && lvl <= prevLevel,
+					L"downward ramp command must respect maxLevelsPerCommand = 12");
+				prevLevel = lvl;
+			}
+
+			// Phase 2: let the last command gap expire, inject a full-white scene cut, and assert a single unsplit SetLightJump(255).
+			Assert::IsTrue(clock.Run(100.0));
+			const size_t beforeCutIdx = projector->Writes().size();
+			const uint64_t cutSeq = ++seq;
+			verdicts.Cut(cutSeq);
+			module.SubmitMeasurement(Frame(235.0, 10000, 235), cutSeq);
+			timeMs += FRAME_MS;
+			FrameAt(module, clock, cutSeq, timeMs);
+			clock.Settle();
+			Assert::IsTrue(clock.RunUntil([&] { return projector->light == 255 && !module.ProjectorStatus().busy; }, 500.0));
+
+			const std::vector<int> cutLevels = collectLpwLevels(beforeCutIdx);
+			Assert::AreEqual<size_t>(1, cutLevels.size(),
+				L"emergency full-white cut from <100 must transmit a single unsplit LPW1 command");
+			Assert::AreEqual(255, cutLevels[0], L"single unsplit SetLightJump(255) must jump straight to 255");
+			Assert::AreEqual(255, projector->light);
+			stopGuard.Stop();
 		}
 
 		TEST_METHOD(BoundedRestoreGivesUpOnABlockedStop)

@@ -17,6 +17,7 @@
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/motion/consumers/InterpolationPolicy.h>
 #include <VP-V/modules/input/queue_timing/PulldownDetector.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 
 #include <Windows.h>
 #include <cmath>
@@ -522,16 +523,15 @@ namespace Hunt2CadenceClass
 		// 02-dv L6: a profile selected by `content` that sets the classifier's inputs warns.
 		TEST_METHOD(ContentGatedProfilesWarnForClassifierInputs)
 		{
-			char directory[MAX_PATH]{}, file[MAX_PATH]{};
-			Assert::IsTrue(GetTempPathA(MAX_PATH, directory) != 0);
-			Assert::IsTrue(GetTempFileNameA(directory, "vph", 0, file) != 0);
+			const VpvTestSupport::ScopedTempFile tempFile(VpvTestSupport::UniqueTempPath("vph", ".cfg"));
 			{
-				std::ofstream out(file, std::ios::trunc);
+				std::ofstream out(tempFile.path, std::ios::trunc);
+				Assert::IsTrue(static_cast<bool>(out));
 				out << "[vprenderer.everyday]\nintent_content: on\n"
 					"[vprenderer.films]\nwhen: $content==\"film\"\nintent_content: off\nsaturation: 5\n";
 			}
 			ConfigFile config;
-			Assert::IsTrue(config.Load(file, ConfigFile::ReadPolicy::Fresh));
+			Assert::IsTrue(config.Load(tempFile.path, ConfigFile::ReadPolicy::Fresh));
 			std::string error;
 			Assert::IsTrue(Vpv::SidecarConfig::ValidateVpvConfig(config, error), std::wstring(error.begin(), error.end()).c_str());
 			Vpv::ProfileRules::Model model;
@@ -541,7 +541,6 @@ namespace Hunt2CadenceClass
 			std::string billError;
 			Assert::IsFalse(RendererProfileConfig::Read(config, billModel, billError),
 				L"Bill purity negative control: untouched Bill RendererProfileConfig::Read must reject $content / intent_content");
-			DeleteFileA(file);
 			Assert::IsTrue(read, std::wstring(error.begin(), error.end()).c_str());
 			int warned = 0;
 			for (const std::string& w : model.warnings)

@@ -942,8 +942,21 @@ namespace P3CpuHotPathParityTestsNs
 				{ 128, 255, 0 }
 			};
 
-			auto runSequence = [&](uint32_t seedBias, std::vector<VpUnit::CodingEvidence::TileMeasure>* outBatch) {
-				for (size_t idx = 0; idx < sizeof(sequence) / sizeof(sequence[0]); ++idx)
+			struct ThreadJoinGuard
+			{
+				std::thread t;
+				ThreadJoinGuard() = default;
+				~ThreadJoinGuard() { if (t.joinable()) t.join(); }
+				ThreadJoinGuard(const ThreadJoinGuard&) = delete;
+				ThreadJoinGuard& operator=(const ThreadJoinGuard&) = delete;
+			};
+			constexpr size_t kSeqCount = sizeof(sequence) / sizeof(sequence[0]);
+			auto collectSequence = [&](uint32_t seedBias,
+				std::vector<VpUnit::CodingEvidence::TileMeasure>* outWant,
+				std::vector<VpUnit::CodingEvidence::TileMeasure>* outGot) {
+				if (outWant) outWant->clear();
+				if (outGot) outGot->clear();
+				for (size_t idx = 0; idx < kSeqCount; ++idx)
 				{
 					const CaseSpec& cs = sequence[idx];
 					const int stride = cs.n + 7;
@@ -981,24 +994,60 @@ namespace P3CpuHotPathParityTestsNs
 
 					const auto want = Inp01Ref::RefMeasureTile(buf.data(), stride, cs.n, cs.codeMax);
 					const auto got = VpUnit::CodingEvidence::MeasureTile(buf.data(), stride, cs.n, cs.codeMax);
-					Inp01Ref::AssertTileMeasureParity(want, got,
-						"seq#" + std::to_string(idx) + " n=" + std::to_string(cs.n) + " max=" + std::to_string(cs.codeMax));
-					if (outBatch)
-						outBatch->push_back(got);
+					if (outWant) outWant->push_back(want);
+					if (outGot) outGot->push_back(got);
 				}
 			};
 
-			std::vector<VpUnit::CodingEvidence::TileMeasure> mainBatch;
-			runSequence(1u, &mainBatch);
+			auto assertSequenceParity = [&](const std::vector<VpUnit::CodingEvidence::TileMeasure>& wantBatch,
+				const std::vector<VpUnit::CodingEvidence::TileMeasure>& gotBatch, const std::string& prefix) {
+				Assert::AreEqual(kSeqCount, wantBatch.size());
+				Assert::AreEqual(kSeqCount, gotBatch.size());
+				for (size_t idx = 0; idx < kSeqCount; ++idx)
+				{
+					const CaseSpec& cs = sequence[idx];
+					Inp01Ref::AssertTileMeasureParity(wantBatch[idx], gotBatch[idx],
+						prefix + "#seq#" + std::to_string(idx) + " n=" + std::to_string(cs.n) + " max=" + std::to_string(cs.codeMax));
+				}
+			};
 
-			// Concurrent multi-thread execution verifying thread_local scratch isolation across threads.
-			std::vector<VpUnit::CodingEvidence::TileMeasure> threadBatchA, threadBatchB;
-			std::thread tA([&]() { runSequence(11u, &threadBatchA); });
-			std::thread tB([&]() { runSequence(29u, &threadBatchB); });
-			tA.join();
-			tB.join();
+			auto assertBitExactBatch = [](const std::vector<VpUnit::CodingEvidence::TileMeasure>& a,
+				const std::vector<VpUnit::CodingEvidence::TileMeasure>& b, const std::string& label) {
+				Assert::AreEqual(a.size(), b.size());
+				for (size_t i = 0; i < a.size(); ++i)
+				{
+					Inp01Ref::AssertTileMeasureParity(a[i], b[i], label + "#" + std::to_string(i));
+					Assert::AreEqual(a[i].blockiness, b[i].blockiness, 0.0);
+					Assert::AreEqual(a[i].gradient, b[i].gradient, 0.0);
+					Assert::AreEqual(a[i].blockinessRobust, b[i].blockinessRobust, 0.0);
+					Assert::AreEqual(a[i].blockPeriod, b[i].blockPeriod, 0.0);
+				}
+				Assert::IsTrue(VpUnit::CodingEvidence::Serialise(a, 128, 1023) == VpUnit::CodingEvidence::Serialise(b, 128, 1023));
+			};
+
+			std::vector<VpUnit::CodingEvidence::TileMeasure> mainWant, mainBatch;
+			collectSequence(1u, &mainWant, &mainBatch);
+			assertSequenceParity(mainWant, mainBatch, "main");
+
+			// Concurrent multi-thread execution verifying thread_local scratch isolation across threads (zero Assert::* inside worker threads).
+			std::vector<VpUnit::CodingEvidence::TileMeasure> wantA, threadBatchA, wantB, threadBatchB;
+			{
+				ThreadJoinGuard guardA, guardB;
+				guardA.t = std::thread([&]() { collectSequence(11u, &wantA, &threadBatchA); });
+				guardB.t = std::thread([&]() { collectSequence(29u, &wantB, &threadBatchB); });
+			}
 			Assert::AreEqual(mainBatch.size(), threadBatchA.size());
 			Assert::AreEqual(mainBatch.size(), threadBatchB.size());
+			assertSequenceParity(wantA, threadBatchA, "threadA");
+			assertSequenceParity(wantB, threadBatchB, "threadB");
+
+			std::vector<VpUnit::CodingEvidence::TileMeasure> refWantA, mainRefA, refWantB, mainRefB;
+			collectSequence(11u, &refWantA, &mainRefA);
+			collectSequence(29u, &refWantB, &mainRefB);
+			assertBitExactBatch(mainRefA, threadBatchA, "mainRefA-vs-threadBatchA");
+			assertBitExactBatch(mainRefB, threadBatchB, "mainRefB-vs-threadBatchB");
+			Assert::IsTrue(VpUnit::CodingEvidence::Serialise(threadBatchA, 128, 1023) != VpUnit::CodingEvidence::Serialise(threadBatchB, 128, 1023),
+				L"Negative control: distinct seed batches must produce distinct CodingEvidence measurements");
 
 			// Serialise -> Deserialise byte-exact round-trip and malformed-buffer rejection.
 			const std::vector<uint8_t> bytes = VpUnit::CodingEvidence::Serialise(mainBatch, 128, 1023);

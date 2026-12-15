@@ -14,6 +14,7 @@
 #include <VP-V/modules/repair/grain_split/GrainCameraRefine.h>
 
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <cstdint>
 #include <cstring>
@@ -376,6 +377,133 @@ namespace GrainCameraRefineTestsNs
 			Require(t.find("camera_field_vector") != std::string::npos, L"calls the accessor's GLSL port");
 			Require(t.find("VPU_GRAIN_CAMERA_REFINE_VERSION " + std::to_string(kRefineUnitVersion)) != std::string::npos, L"variant stamp define");
 			Require(t == GlslText(true), L"text is constant");
+		}
+
+		TEST_METHOD(CarriedBlocksCountAndSameInputUncompensatedNegativeControl)
+		{
+			const CameraModel::Policy on = GrainPolicy(true);
+			const CameraModel::Policy off = GrainPolicy(false);
+			auto blocks = Blocks(static_cast<double>(kBlock), 0.0, CameraModel::Label::Camera);
+			auto rec = Record(0.95, blocks);
+			CameraModel::BlendState stOn, stOff;
+			Settle(on, rec.get(), stOn);
+			Settle(off, rec.get(), stOff);
+
+			Grid prev;
+			prev.Resize(kGw, kGh, 0.5f);
+			prev.valid.assign(static_cast<size_t>(kGw) * kGh, 1);
+			prev.value[prev.Index(3, 0)] = 0.9f;
+
+			const size_t n = static_cast<size_t>(kGw) * kGh;
+			BlockInputs in;
+			in.target.assign(n, 0.25f);
+			in.trusted.assign(n, 0);
+			in.vx.assign(n, static_cast<float>(kBlock));
+			in.vy.assign(n, 0.0f);
+			uint32_t expectedUntrustedCount = 0;
+			for (int by = 0; by < kGh; ++by)
+				for (int bx = 0; bx < kGw; ++bx)
+				{
+					const size_t idx = prev.Index(bx, by);
+					const bool trust = (by >= 8) && (((bx + by) & 1) == 0);
+					in.trusted[idx] = trust ? 1 : 0;
+					if (!trust)
+						++expectedUntrustedCount;
+				}
+			Require(in.trusted[prev.Index(4, 0)] == 0, L"cell (4, 0) is untrusted");
+			Require(expectedUntrustedCount > 0u && expectedUntrustedCount < static_cast<uint32_t>(n), L"mixed trusted/untrusted grid");
+
+			Settings s;
+			s.blockSize = kBlock;
+			s.alpha = 0.5f;
+			Grid outOn, outOff;
+			const FrameResult rOn = RefineFrame(on, stOn, rec.get(), true, prev, in, s, outOn);
+			const FrameResult rOff = RefineFrame(off, stOff, rec.get(), true, prev, in, s, outOff);
+
+			Require(!rOn.badShape && !rOn.cameraLate, L"camera run valid and timely");
+			Require(rOn.variant == Variant::Camera, L"camera variant selected");
+			Require(rOn.cameraBlocks == 960u, L"all 40x24 = 960 camera blocks use camera position");
+			Require(rOn.carriedBlocks == expectedUntrustedCount, L"carriedBlocks equals exact untrusted camera block count");
+			Require(outOn.value[outOn.Index(4, 0)] == 0.9f && outOn.valid[outOn.Index(4, 0)] == 0,
+				L"untrusted cell (4, 0) carries cell (3, 0)'s 0.9f statistic along +16 px pan");
+
+			Require(!rOff.badShape && rOff.variant == Variant::Uncompensated, L"same-input negative control runs uncompensated");
+			Require(rOff.cameraBlocks == 0u && rOff.carriedBlocks == 0u, L"negative control records zero camera/carried blocks");
+			Require(outOff.value[outOff.Index(4, 0)] == 0.5f && outOff.valid[outOff.Index(4, 0)] == 0,
+				L"negative control leaves untrusted cell (4, 0) at its stale in-place 0.5f value");
+		}
+
+		TEST_METHOD(NonFiniteVectorsBadBlockSizeAndShortInputsStayFiniteAndSafe)
+		{
+			const CameraModel::Policy on = GrainPolicy(true);
+			const CameraModel::Policy off = GrainPolicy(false);
+			auto rec = Record(0.95, Blocks(static_cast<double>(kBlock), 0.0, CameraModel::Label::Camera));
+			CameraModel::BlendState st;
+			Settle(on, rec.get(), st);
+
+			Grid prev;
+			prev.Resize(kGw, kGh, 0.37f);
+			prev.value[0] = 0.81f;
+			prev.valid.assign(static_cast<size_t>(kGw) * kGh, 1);
+
+			const size_t n = static_cast<size_t>(kGw) * kGh;
+			BlockInputs validIn;
+			validIn.target.assign(n, 0.60f);
+			validIn.trusted.assign(n, 1);
+			validIn.vx.assign(n, 0.0f);
+			validIn.vy.assign(n, 0.0f);
+
+			const double badBlockSizes[4] = {
+				0.0,
+				-16.0,
+				std::numeric_limits<double>::quiet_NaN(),
+				std::numeric_limits<double>::infinity()
+			};
+			for (double bs : badBlockSizes)
+			{
+				Settings badS;
+				badS.blockSize = bs;
+				Grid out;
+				const FrameResult r = RefineFrame(on, st, rec.get(), true, prev, validIn, badS, out);
+				Require(r.badShape && out.value == prev.value && out.valid == prev.valid,
+					L"non-positive or non-finite blockSize flags badShape and preserves prev map");
+			}
+
+			// Short vector inputs (vx/vy smaller than grid size) flag badShape and preserve prev map.
+			{
+				BlockInputs shortVx = validIn;
+				shortVx.vx.resize(n - 1);
+				Settings s;
+				Grid out;
+				const FrameResult r = RefineFrame(on, st, rec.get(), true, prev, shortVx, s, out);
+				Require(r.badShape && out.value == prev.value && out.valid == prev.valid,
+					L"short in.vx flags badShape and preserves prev map");
+			}
+
+			// Non-finite vx/vy entries sanitize cleanly to finite outputs across both Uncompensated and Camera paths.
+			{
+				BlockInputs nanIn = validIn;
+				const float fnan = std::numeric_limits<float>::quiet_NaN();
+				const float finf = std::numeric_limits<float>::infinity();
+				nanIn.vx[0] = fnan;
+				nanIn.vy[1] = finf;
+				nanIn.vx[2] = -finf;
+				nanIn.vy[3] = fnan;
+				Settings s;
+				s.blockSize = kBlock;
+				s.alpha = 0.5f;
+				Grid outUncomp, outCam;
+				const FrameResult rUncomp = RefineFrame(off, st, nullptr, false, prev, nanIn, s, outUncomp);
+				const FrameResult rCam = RefineFrame(on, st, rec.get(), true, prev, nanIn, s, outCam);
+				Require(!rUncomp.badShape && !rCam.badShape, L"non-finite motion vectors do not trigger badShape");
+				for (size_t i = 0; i < n; ++i)
+				{
+					Require(std::isfinite(outUncomp.value[i]), L"uncompensated output stays 100% finite on NaN/Inf vectors");
+					Require(std::isfinite(outCam.value[i]), L"camera-compensated output stays 100% finite on NaN/Inf vectors");
+				}
+				Require(std::fabs(outUncomp.value[0] - 0.705f) < 1e-6f,
+					L"NaN vx at cell 0 sanitizes to 0.0 -> mix(0.81, 0.60, 0.5) == 0.705");
+			}
 		}
 	};
 }

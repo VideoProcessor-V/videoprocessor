@@ -647,6 +647,16 @@ namespace VideoProcessorTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(RealFootageReadings)
 		{
+			struct ScopedFile
+			{
+				FILE* fp = nullptr;
+				ScopedFile() = default;
+				~ScopedFile() { Close(); }
+				void Close() { if (fp) { fclose(fp); fp = nullptr; } }
+				ScopedFile(const ScopedFile&) = delete;
+				ScopedFile& operator=(const ScopedFile&) = delete;
+			};
+
 			const std::string folder = EnvValue("VP_TEST_REAL_FOOTAGE");
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionDetectorTests::RealFootageReadings",
 				!folder.empty(), "VP_TEST_REAL_FOOTAGE not set"))
@@ -656,27 +666,32 @@ namespace VideoProcessorTest
 				{ "Bosphorus_3840x2160_120fps_420_10bit_YUV.yuv", false, 600 }, { "Jockey_3840x2160_120fps_420_10bit_YUV.yuv", false, 600 },
 				{ "ReadySetGo_3840x2160_120fps_420_10bit_YUV.yuv", false, 600 }, { "YachtRide_3840x2160_120fps_420_10bit_YUV.yuv", false, 600 },
 				{ "ShakeNDry_3840x2160_120fps_420_10bit_YUV.yuv", false, 300 }, { "park_joy_2160p50.y4m", true, 500 }, { "crowd_run_2160p50.y4m", true, 500 } };
+			constexpr int kClipCount = static_cast<int>(sizeof(clips) / sizeof(clips[0]));
 			const int W = 3840, H = 2160;
 			struct K { const char* name; const Kernel* kernel; double radius; };
 			const K kernels[] = { { "lanczos3", &kLanczos3, 3 }, { "catmull", &kCatmullRom, 2 }, { "mitchell", &kMitchell, 2 }, { "bilinear", &kBilinear, 1 } };
 			const std::string corpus = EnvValue("VP_TEST_CORPUS_DIR");
-			FILE* csv = nullptr;
-			if (!corpus.empty()) fopen_s(&csv, (corpus + "\\source-resolution.csv").c_str(), "w");
-			if (csv) fprintf(csv, "clip,frame,case,truth,informative,ratio,v_coherence,v_ratio,v_runnerup,v_grid,h_coherence,h_ratio,h_runnerup,h_grid,ms_per_tile\n");
-			int clipsRead = 0, failures = 0;
+			ScopedFile csv;
+			if (!corpus.empty())
+				Assert::IsTrue(fopen_s(&csv.fp, (corpus + "\\source-resolution.csv").c_str(), "w") == 0 && csv.fp != nullptr,
+					L"RealFootageReadings: failed to open VP_TEST_CORPUS_DIR\\source-resolution.csv");
+			if (csv.fp) fprintf(csv.fp, "clip,frame,case,truth,informative,ratio,v_coherence,v_ratio,v_runnerup,v_grid,h_coherence,h_ratio,h_runnerup,h_grid,ms_per_tile\n");
+			int clipsRead = 0, framesAnalysed = 0, failures = 0;
 			std::string failureText;
 			double nativeDetailLowest = 1e9, upscaleDetailHighest = -1e9, detailGap = 1e9;
 			double peakNative = 0.0, peakUpscale = 0.0;
 			for (const Clip& clip : clips)
 			{
-				FILE* f = nullptr;
-				if (fopen_s(&f, (folder + "\\" + clip.file).c_str(), "rb") != 0 || !f) continue;
-				++clipsRead;
+				const std::string clipPath = folder + "\\" + clip.file;
+				ScopedFile f;
+				Assert::IsTrue(fopen_s(&f.fp, clipPath.c_str(), "rb") == 0 && f.fp != nullptr,
+					(L"RealFootageReadings: failed to open required clip " + std::wstring(clipPath.begin(), clipPath.end())).c_str());
 				long long header = 0;
 				if (clip.y4m)
 				{
-					int c;
-					while ((c = fgetc(f)) != EOF && c != '\n') ++header;
+					int c = EOF;
+					while ((c = fgetc(f.fp)) != EOF && c != '\n') ++header;
+					Assert::AreEqual(static_cast<int>('\n'), c, L"RealFootageReadings: truncated Y4M header");
 					++header;
 				}
 				const int codeMax = clip.y4m ? 255 : 1023;
@@ -685,22 +700,23 @@ namespace VideoProcessorTest
 					Region frame;
 					frame.w = W; frame.h = H;
 					frame.v.resize(static_cast<size_t>(W) * H);
-					bool ok = true;
 					if (clip.y4m)
 					{
-						_fseeki64(f, header + frameIndex * (static_cast<long long>(W) * H * 3 / 2 + 6) + 6, SEEK_SET);
+						Assert::AreEqual(0, _fseeki64(f.fp, header + frameIndex * (static_cast<long long>(W) * H * 3 / 2 + 6) + 6, SEEK_SET),
+							L"RealFootageReadings: _fseeki64 failed on Y4M clip");
 						std::vector<uint8_t> y(static_cast<size_t>(W) * H);
-						ok = fread(y.data(), 1, y.size(), f) == y.size();
-						for (size_t i = 0; ok && i < y.size(); ++i) frame.v[i] = y[i];
+						Assert::AreEqual(y.size(), fread(y.data(), 1, y.size(), f.fp), L"RealFootageReadings: truncated Y4M frame read");
+						for (size_t i = 0; i < y.size(); ++i) frame.v[i] = y[i];
 					}
 					else
 					{
-						_fseeki64(f, frameIndex * static_cast<long long>(W) * H * 3, SEEK_SET);
+						Assert::AreEqual(0, _fseeki64(f.fp, frameIndex * static_cast<long long>(W) * H * 3, SEEK_SET),
+							L"RealFootageReadings: _fseeki64 failed on YUV clip");
 						std::vector<uint16_t> y(static_cast<size_t>(W) * H);
-						ok = fread(y.data(), 2, y.size(), f) == y.size();
-						for (size_t i = 0; ok && i < y.size(); ++i) frame.v[i] = y[i];
+						Assert::AreEqual(y.size(), fread(y.data(), 2, y.size(), f.fp), L"RealFootageReadings: truncated YUV frame read");
+						for (size_t i = 0; i < y.size(); ++i) frame.v[i] = y[i];
 					}
-					if (!ok) continue;
+					++framesAnalysed;
 					for (double& v : frame.v) v /= codeMax;
 					struct Case { std::string name; double ratio; const K* kernel; double q; };
 					std::vector<Case> cases = { { "native", 1.0, nullptr, 0.0 }, { "native coded q2", 1.0, nullptr, 2.0 }, { "native coded q6", 1.0, nullptr, 6.0 } };
@@ -774,15 +790,15 @@ namespace VideoProcessorTest
 								else if (c.ratio == 0.5) frameUpscale = (std::max)(frameUpscale, d);
 							}
 						}
-						if (csv) fprintf(csv, "%s,%lld,%s,%.4f,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f\n", clip.file.c_str(), frameIndex, c.name.c_str(), c.ratio,
+						if (csv.fp) fprintf(csv.fp, "%s,%lld,%s,%.4f,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f\n", clip.file.c_str(), frameIndex, c.name.c_str(), c.ratio,
 							r.informativeTiles, r.ratio, r.vertical.coherence, r.vertical.ratio, r.vertical.runnerUp, r.vertical.grid,
 							r.horizontal.coherence, r.horizontal.ratio, r.horizontal.runnerUp, r.horizontal.grid, analyseMs / spectra.size());
-						if (csv && !r.verticalCurve.empty())
+						if (csv.fp && !r.verticalCurve.empty())
 						{
 							auto lv = [&](const std::vector<double>& c, int j) { double v = 0; for (int m = j * kTile / 8 - 2; m <= j * kTile / 8 + 2; ++m) if (m >= 0 && m < kTile) v = (std::max)(v, c[m]); return v; };
-							fprintf(csv, "#grid,%s,%lld,%s", clip.file.c_str(), frameIndex, c.name.c_str());
-							for (int j = 2; j <= 7; ++j) fprintf(csv, ",%.3f/%.3f", lv(r.verticalCurve, j), lv(r.horizontalCurve, j));
-							fprintf(csv, "\n");
+							fprintf(csv.fp, "#grid,%s,%lld,%s", clip.file.c_str(), frameIndex, c.name.c_str());
+							for (int j = 2; j <= 7; ++j) fprintf(csv.fp, ",%.3f/%.3f", lv(r.verticalCurve, j), lv(r.horizontalCurve, j));
+							fprintf(csv.fp, "\n");
 						}
 						const bool pass = c.ratio >= 1.0 ? r.ratio == 1.0
 							: c.q > 0.0 ? (r.ratio == 1.0 || std::fabs(r.ratio - c.ratio) <= 0.01)
@@ -800,9 +816,9 @@ namespace VideoProcessorTest
 						upscaleDetailHighest = (std::max)(upscaleDetailHighest, frameUpscale);
 					}
 				}
-				fclose(f);
+				++clipsRead;
 			}
-			if (csv) fclose(csv);
+			csv.Close();
 			char summary[128];
 			snprintf(summary, sizeof(summary), "Real footage: %d clips, %d gate failures\n", clipsRead, failures);
 			Logger::WriteMessage(summary);
@@ -817,10 +833,11 @@ namespace VideoProcessorTest
 				Logger::WriteMessage(pk);
 			}
 			// A configured folder that yields no clip proves nothing: the gates below would pass on zero clips.
-			Assert::IsTrue(clipsRead > 0, L"VP_TEST_REAL_FOOTAGE is set but none of the listed clips could be opened");
+			Assert::AreEqual(kClipCount, clipsRead, L"VP_TEST_REAL_FOOTAGE is set: every listed 4K clip must open and decode");
+			Assert::AreEqual(kClipCount * 2, framesAnalysed, L"RealFootageReadings: every sampled frame across all clips must be analysed");
 			Assert::AreEqual(0, failures, L"real-footage gates (see the log)");
 			// Every real 4K frame stands above its own 1080 upscales by more than the margin.
-			Assert::IsTrue(detailGap > SourceResolution::Tracker::Settings{}.detailMarginDecades, L"real 4K holds more detail above than its upscales");
+			Assert::IsTrue(detailGap < 1e8 && detailGap > SourceResolution::Tracker::Settings{}.detailMarginDecades, L"real 4K holds more detail above than its upscales");
 		}
 
 		// Planner G18 (2026-10-16): real codecs. tools/make_codec_corpus.py makes x265 /
@@ -833,31 +850,37 @@ namespace VideoProcessorTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(RealCodecReadings)
 		{
+			struct ScopedFile
+			{
+				FILE* fp = nullptr;
+				ScopedFile() = default;
+				~ScopedFile() { Close(); }
+				void Close() { if (fp) { fclose(fp); fp = nullptr; } }
+				ScopedFile(const ScopedFile&) = delete;
+				ScopedFile& operator=(const ScopedFile&) = delete;
+			};
+
 			const std::string folder = EnvValue("VP_TEST_CODEC_CORPUS");
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus, "SourceResolutionDetectorTests::RealCodecReadings",
 				!folder.empty(), "VP_TEST_CODEC_CORPUS not set"))
 				return;
-			FILE* manifest = nullptr;
-			const bool manifestOpened = fopen_s(&manifest, (folder + "\\manifest.csv").c_str(), "r") == 0 && manifest;
+			ScopedFile manifest;
+			const bool manifestOpened = fopen_s(&manifest.fp, (folder + "\\manifest.csv").c_str(), "r") == 0 && manifest.fp != nullptr;
 			Assert::IsTrue(manifestOpened, L"VP_TEST_CODEC_CORPUS is set but has no readable manifest.csv");
 			const int W = 3840, H = 2160, codeMax = 1023;
 			struct Tally { int frames = 0, height = 0, native = 0, wrong = 0; };
 			std::map<std::string, Tally> tallies;
 			std::map<std::string, std::vector<double>> curveSums;
 			std::map<std::string, int> curveCounts;
-			// Planner Q3 (2026-10-16): per frame, the fine detail (an I-frame stands out) and the
-			// lift of the min-axis curve at 1/2 over its own floor - on the sharpest frames only,
-			// does a 1080 master coded at 4K keep its signature?
 			struct FrameLift { double detail, lift; };
 			std::map<std::string, std::vector<FrameLift>> lifts;
 			std::map<std::string, std::string> kinds;
-			int nativeLower = 0, wrongHeight = 0, cases = 0;
+			int nativeLower = 0, wrongHeight = 0, cases = 0, totalFramesAnalysed = 0;
 			std::string failures;
 			char lineBuffer[512];
-			fgets(lineBuffer, sizeof(lineBuffer), manifest);   // header
-			while (fgets(lineBuffer, sizeof(lineBuffer), manifest))
+			Assert::IsNotNull(fgets(lineBuffer, sizeof(lineBuffer), manifest.fp), L"RealCodecReadings: manifest.csv is empty");
+			while (fgets(lineBuffer, sizeof(lineBuffer), manifest.fp))
 			{
-				// file,clip,scene,codec,crf,upscaler,truth,frames
 				std::vector<std::string> f;
 				std::string field;
 				for (const char* c = lineBuffer; *c && *c != '\n' && *c != '\r'; ++c)
@@ -866,18 +889,25 @@ namespace VideoProcessorTest
 					else field += *c;
 				}
 				f.push_back(field);
-				if (f.size() < 8) continue;
+				if (f.size() == 1 && f[0].empty()) continue;
+				Assert::IsTrue(f.size() >= 8, L"RealCodecReadings: malformed manifest.csv row");
 				const double truth = atof(f[6].c_str());
 				const int frames = atoi(f[7].c_str());
-				FILE* in = nullptr;
-				if (fopen_s(&in, (folder + "\\" + f[0]).c_str(), "rb") != 0 || !in) continue;
-				++cases;
+				Assert::IsTrue(frames > 0, L"RealCodecReadings: manifest.csv row must declare positive frame count");
+				const std::string casePath = folder + "\\" + f[0];
+				ScopedFile in;
+				Assert::IsTrue(fopen_s(&in.fp, casePath.c_str(), "rb") == 0 && in.fp != nullptr,
+					(L"RealCodecReadings: failed to open manifest stream " + std::wstring(casePath.begin(), casePath.end())).c_str());
 				const std::string key = f[2] + " " + f[3] + " crf" + f[4] + (f[5].empty() ? "" : " " + f[5]);
+				const int framesBeforeCase = tallies[key].frames;
 				std::vector<uint16_t> y(static_cast<size_t>(W) * H);
 				for (int frame = 0; frame < frames; ++frame)
 				{
-					_fseeki64(in, static_cast<long long>(frame) * W * H * 3, SEEK_SET);
-					if (fread(y.data(), 2, y.size(), in) != y.size()) break;
+					Assert::AreEqual(0, _fseeki64(in.fp, static_cast<long long>(frame) * W * H * 3, SEEK_SET),
+						L"RealCodecReadings: _fseeki64 failed on codec stream");
+					Assert::AreEqual(y.size(), fread(y.data(), 2, y.size(), in.fp),
+						L"RealCodecReadings: truncated Y plane in codec stream");
+					++totalFramesAnalysed;
 					std::vector<SourceResolution::Spectrum> spectra;
 					for (int ty = 0; ty < 3; ++ty)
 						for (int tx = 0; tx < 4; ++tx)
@@ -937,9 +967,11 @@ namespace VideoProcessorTest
 						failures += what;
 					}
 				}
-				fclose(in);
+				Assert::AreEqual(frames, tallies[key].frames - framesBeforeCase,
+					L"RealCodecReadings: decoded frame count must match manifest.csv frames");
+				++cases;
 			}
-			fclose(manifest);
+			manifest.Close();
 			{
 				// Q3: the sharpest fifth of each case's frames against all of them; the cases
 				// separate only if every master1080 case's sharp-frame lift is above every native's.
@@ -999,7 +1031,7 @@ namespace VideoProcessorTest
 			snprintf(summary, sizeof(summary), "Real codecs: %d cases; native frames read lower %d; upscales read a wrong height %d\n", cases, nativeLower, wrongHeight);
 			Logger::WriteMessage(summary);
 			if (!failures.empty()) Logger::WriteMessage(("Wrong: " + failures + "\n").c_str());
-			Assert::IsTrue(cases > 0, L"VP_TEST_CODEC_CORPUS has a manifest but none of its cases could be opened");
+			Assert::IsTrue(cases > 0 && totalFramesAnalysed > 0, L"VP_TEST_CODEC_CORPUS must contain and decode at least one stream");
 			Assert::AreEqual(0, nativeLower, L"no native frame reads lower (the invariant)");
 			Assert::AreEqual(0, wrongHeight, L"an upscale reads its height or native, never a wrong height");
 		}

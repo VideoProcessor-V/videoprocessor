@@ -19,6 +19,7 @@
 #include <VP-V/modules/drive/led_measure/LedMeasurement.h>
 
 #include <VP-V/tests/support/LedDriveTestSupport.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 
 #include <Windows.h>
 
@@ -415,6 +416,8 @@ namespace VideoProcessorTest
 					Logger::WriteMessage((reference.trace + L"\n").c_str());
 					Assert::IsTrue(reference.started && reference.recoveryStarted && reference.recovered, reference.trace.c_str());
 					Assert::IsFalse(reference.assist.empty(), reference.trace.c_str());
+					const int maxRefAssist = *std::max_element(reference.assist.begin(), reference.assist.end());
+					Assert::IsTrue(maxRefAssist > 50, (L"reference CNTR assist must actively engage above 50, " + reference.trace).c_str());
 					for (const double biasPct : { 3.0, 20.0 })
 					{
 						const NeedRun run = RunCut(fps, dump, biasPct);
@@ -423,8 +426,10 @@ namespace VideoProcessorTest
 						Assert::IsTrue(run.started && run.recoveryStarted && run.recovered, both.c_str());
 						Assert::AreEqual(reference.assist.size(), run.assist.size(), both.c_str());
 						bool inFadeUp = true;
+						int maxAssist = 0;
 						for (size_t i = 0; i < run.assist.size(); ++i)
 						{
+							maxAssist = std::max(maxAssist, run.assist[i]);
 							const std::wstring at = L"frame " + std::to_wstring(i) + L" after the cut: " + both;
 							Assert::IsTrue(run.assist[i] <= reference.assist[i], (L"CNTR asked above the need, " + at).c_str());
 							Assert::IsTrue(run.written[i] <= reference.written[i], (L"CNTR written above the need, " + at).c_str());
@@ -433,6 +438,7 @@ namespace VideoProcessorTest
 							if (i > 0 && run.recovering[i - 1] && !run.recovering[i])
 								inFadeUp = false;
 						}
+						Assert::IsTrue(maxAssist > 50, (L"CNTR assist must actively engage above 50, " + both).c_str());
 						Assert::AreEqual(reference.final, run.final, (L"ends at the need, " + both).c_str());
 						Assert::AreEqual(reference.projector, run.projector, (L"the projector ends at the need, " + both).c_str());
 					}
@@ -511,61 +517,132 @@ namespace VideoProcessorTest
 		// R4b.3 (visibility): the late pre-position is counted and shown in the Dynamic Drive status text (not log-only).
 		TEST_METHOD(ShortQueuePrepositionLateIsCountedInTheStatus)
 		{
-			char directory[MAX_PATH]{}, file[MAX_PATH]{};
-			GetTempPathA(MAX_PATH, directory);
-			GetTempFileNameA(directory, "vpc", 0, file);
-			std::ofstream(file, std::ios::trunc) <<
+			const VpvTestSupport::ScopedTempFile cfgFile(VpvTestSupport::UniqueTempPath("vpc", ".cfg"));
+			std::ofstream(cfgFile.path, std::ios::trunc) <<
 				"[projector.default]\nprotocol: barco_ascii\nport: COM250\nterminator: cr\nack_timeout_ms: 60\n"
 				"min_command_gap_ms: 0\nread_back: true\nled_settle_ms: 300\n"
 				"[led_drive.default]\nenabled: true\nmode: compensate\nrate_preset: compensated\nlookahead: true\nblack_prelift_max: 120\n";
 			auto config = std::make_shared<ConfigFile>();
-			const bool loaded = config->Load(file);
-			DeleteFileA(file);
-			Assert::IsTrue(loaded);
+			Assert::IsTrue(config->Load(cfgFile.path.c_str()));
+
+			auto waitUntil = [](const std::function<bool()>& pred, int timeoutMs = 5000)
+			{
+				const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+				while (std::chrono::steady_clock::now() < end)
+				{
+					if (pred())
+						return true;
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				return pred();
+			};
+
 			auto projector = std::make_shared<FakeProjector>();
 			projector->contrast = 50;
 			std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
 			LedDrive::DynamicDriveShared shared(walkObserver);
 			std::mutex state;
+			// Declare `module` before `host` and wrap `host` in `HostStop` so stack unwind stops `host` before `module` destroys.
+			std::shared_ptr<LedDriveModule> module;
 			LedDrive::DynamicDriveHost host(state);
 			host.SetPortFactoryForTest([projector] { return std::make_unique<FakePort>(projector); });
 			LedDrive::HostContext context;
 			context.frame = &shared;
+			struct HostStop
+			{
+				LedDrive::DynamicDriveHost& h;
+				const LedDrive::HostContext& ctx;
+				bool stopped = false;
+				void Stop()
+				{
+					if (!stopped)
+					{
+						stopped = true;
+						h.StopForShutdown(ctx);
+					}
+				}
+				~HostStop() { Stop(); }
+			} hostStop{ host, context };
+
 			{
 				std::lock_guard<std::mutex> lock(state);
 				host.ApplySnapshot(config, std::string(), context);
 			}
 			Assert::IsTrue(host.Rejection().empty(), std::wstring(host.Rejection().begin(), host.Rejection().end()).c_str());
-			const std::shared_ptr<LedDriveModule> module = host.Module();
+			module = host.Module();
 			Assert::IsTrue(static_cast<bool>(module), L"the host runs a Dynamic Drive module");
-			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-			while (!module->DrivingProjector() && std::chrono::steady_clock::now() < deadline)
-				std::this_thread::sleep_for(std::chrono::milliseconds(5));
-			Assert::IsTrue(module->DrivingProjector(), L"driving the fake projector");
+			Assert::IsTrue(waitUntil([&] { return module->DrivingProjector() && projector->light == 255; }, 10000),
+				L"driving the fake projector");
+
 			const double fps = 60.0;
-			const uint64_t cut = 121;
-			const uint64_t last = cut + 30;
-			auto rawFor = [&](uint64_t s) { return s < cut ? Frame(16.0, 0, 16) : Frame(120.0, 100, 235); };
-			module->SetSceneReaderForTesting(SceneCutsAt({ cut }));
+			const double periodMs = 1000.0 / fps;
+			// Black lead-ins before cut1 and cut2 must exceed 222 frames (3.69 s) so rate_preset: compensated
+			// (rateGainDown=1.2, rateMinDown=10/s) genuinely settles from 255 to <= 60 before each wait check.
+			const uint64_t cut1 = 261;
+			const uint64_t end1 = cut1 + 30;
+			const uint64_t cut2 = end1 + 260;
+			const uint64_t end2 = cut2 + 30;
+			auto rawFor = [&](uint64_t s)
+			{
+				if (s < cut1) return Frame(16.0, 0, 16);
+				if (s <= end1) return Frame(120.0, 100, 235);
+				if (s < cut2) return Frame(16.0, 0, 16);
+				return Frame(120.0, 100, 235);
+			};
+			module->SetSceneReaderForTesting(SceneCutsAt({ cut1, cut2 }));
 			StatsBuilder builder(module->Config());
 			builder.SetSceneReader(module->SceneReader());
-			for (uint64_t s = 1; s <= last + 1; ++s)
-				module->SubmitPrediction(s, builder.Build(rawFor(s), s * 1000.0 / fps, 0.0, s));
+			for (uint64_t s = 1; s <= end2 + 10; ++s)
+				module->SubmitPrediction(s, builder.Build(rawFor(s), s * periodMs, 0.0, s));
+
+			// 1) Short queue (SetLookaheadDepth(1), 16.7 ms < cntr_latency_ms 80 ms): late pre-position increments.
 			const unsigned long long before = PrepositionLateCount(host.StatusText());
-			for (uint64_t s = 1; s <= last; ++s)
+			for (uint64_t s = 1; s <= end1; ++s)
 			{
 				module->SubmitMeasurement(rawFor(s), s);
 				module->SetLookaheadDepth(1);
-				module->BeginFrame(s, fps);
-				std::this_thread::sleep_for(std::chrono::milliseconds(16));
+				module->BeginFrameAt(s, s * periodMs, fps);
+				if (s == cut1 - 20)
+				{
+					Assert::IsTrue(waitUntil([&]
+					{
+						const DriverStatus st = module->ProjectorStatus();
+						return !st.busy && projector->light <= 60;
+					}), L"black floor LPW1 write must flush before short-queue cut");
+				}
 			}
+			Assert::IsTrue(waitUntil([&] { return PrepositionLateCount(host.StatusText()) > before; }),
+				L"late pre-position counter must increment within bounded wait");
 			const std::string status = host.StatusText();
 			Logger::WriteMessage((status + "\n").c_str());
 			const unsigned long long after = PrepositionLateCount(status);
 			Assert::IsTrue(status.find("pre-position late") != std::string::npos,
 				(L"the Dynamic Drive status shows the late pre-position: " + std::wstring(status.begin(), status.end())).c_str());
 			Assert::IsTrue(after > before, L"the late counter increments on a cut nearer than the CNTR latency");
-			host.StopForShutdown(context);
+
+			// 2) Negative control (SetLookaheadDepth(8), 133.3 ms > cntr_latency_ms 80 ms): CNTR pre-positions on time with zero late increment.
+			int contrastSendsBeforeDeep = 0;
+			for (uint64_t s = end1 + 1; s <= end2; ++s)
+			{
+				module->SubmitMeasurement(rawFor(s), s);
+				module->SetLookaheadDepth(8);
+				module->BeginFrameAt(s, s * periodMs, fps);
+				if (s == cut2 - 20)
+				{
+					Assert::IsTrue(waitUntil([&]
+					{
+						const DriverStatus st = module->ProjectorStatus();
+						return !st.busy && !st.contrastBusy && projector->light <= 60 && projector->contrast == 50;
+					}), L"black floor LPW1 and CNTR 50 writes must flush before deep-queue cut");
+					contrastSendsBeforeDeep = module->ProjectorStatus().contrastSends;
+				}
+			}
+			Assert::IsTrue(waitUntil([&] { return module->ProjectorStatus().contrastSends > contrastSendsBeforeDeep; }),
+				L"deep queue (depth 8) must still pre-position CNTR for the bright cut");
+			const unsigned long long afterDeep = PrepositionLateCount(host.StatusText());
+			Assert::AreEqual(after, afterDeep,
+				L"negative control: SetLookaheadDepth(8) covers cntr_latency_ms and must not increment pre-position late");
+			hostStop.Stop();
 		}
 	};
 }

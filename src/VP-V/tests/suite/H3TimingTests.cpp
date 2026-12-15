@@ -231,7 +231,60 @@ namespace Tests
             Assert::AreEqual(0, releases, L"kept idle between the gaps");
             run(false, keeper, creates, releases);   // low latency, interlaced, smooth motion, native RGB
             Assert::AreEqual(2, creates, L"no repair there: released as before");
+            Assert::AreEqual(2, releases, L"released on the first idle frame after each of the two gaps");
             Assert::IsFalse(keeper.Keep(false, true), L"hiccup repair off: released");
+
+            // Drive production VpMotion::MatcherLifecycle::DecideIdle across the same two-gap stream.
+            auto runLifecycle = [](bool fillGaps, bool repairPossible, int& lcCreates, int& lcReleases)
+            {
+                VpSkeleton::VramUsers localVram;
+                const int ownerToken = 0;
+                VpMotion::MatcherLifecycle lifecycle;
+                bool held = false;
+                lcCreates = lcReleases = 0;
+                for (int frame = 0; frame < 400; ++frame)
+                {
+                    const bool gap = frame == 100 || frame == 250;
+                    if (gap)
+                    {
+                        if (!held)
+                        {
+                            held = true;
+                            ++lcCreates;
+                            lifecycle.OnCreated(&ownerToken, 3840, 2160, localVram);
+                        }
+                        else
+                        {
+                            lifecycle.EnsureActive(&ownerToken, 3840, 2160, localVram);
+                        }
+                        continue;
+                    }
+                    const VpMotion::MatcherLifecycle::IdleDecision decision =
+                        lifecycle.DecideIdle(fillGaps, repairPossible, held, false);
+                    if (decision.shouldRelease)
+                    {
+                        held = false;
+                        ++lcReleases;
+                        lifecycle.OnReleased(&ownerToken, localVram);
+                    }
+                    else if (held && decision.keepForGaps)
+                    {
+                        lifecycle.OnConsumersIdled(&ownerToken, localVram);
+                    }
+                }
+                if (held)
+                    lifecycle.OnReleased(&ownerToken, localVram);
+            };
+            int lcCreates = 0, lcReleases = 0;
+            runLifecycle(true, true, lcCreates, lcReleases);
+            Assert::AreEqual(1, lcCreates, L"MatcherLifecycle::DecideIdle keeps engine across second gap when repairPossible");
+            Assert::AreEqual(0, lcReleases, L"MatcherLifecycle::DecideIdle issues zero releases between gaps");
+            runLifecycle(true, false, lcCreates, lcReleases);
+            Assert::AreEqual(2, lcCreates, L"MatcherLifecycle::DecideIdle recreates at second gap when !repairPossible");
+            Assert::AreEqual(2, lcReleases, L"MatcherLifecycle::DecideIdle releases after each gap when !repairPossible");
+            runLifecycle(false, true, lcCreates, lcReleases);
+            Assert::AreEqual(2, lcCreates, L"MatcherLifecycle::DecideIdle recreates when fillGaps is off");
+            Assert::AreEqual(2, lcReleases, L"MatcherLifecycle::DecideIdle releases after each gap when fillGaps is off");
         }
 
         TEST_METHOD(F4LowVideoMemoryReleasesAndRecreatesLater)
@@ -305,6 +358,18 @@ namespace Tests
             for (const uint64_t s : { 1ull, 2ull, 4ull })
                 o.ObserveGrid(s, canvas.Window(static_cast<int>(s) * cellsPerFrame), Context(24.0));
             Assert::AreEqual(size_t(1), o.ShotsKnown(), L"no cut judged across the hole");
+
+            // Negative control: feeding those exact 4 windows {Window(2), Window(4), Window(8), Window(10)}
+            // at contiguous sequence IDs {1, 2, 3, 4} measures the 2x jump across the missing frame and spikes pan > 1.25x.
+            IntentInterpreter::Observer unbroken;
+            ConfigureMotion(unbroken);
+            const int holedWindows[4] = { 1 * cellsPerFrame, 2 * cellsPerFrame, 4 * cellsPerFrame, 5 * cellsPerFrame };
+            for (int i = 0; i < 4; ++i)
+                unbroken.ObserveGrid(static_cast<uint64_t>(i + 1), canvas.Window(holedWindows[i]), Context(24.0));
+            const double unbrokenPan = static_cast<double>(unbroken.MotionStatus().panPictureHeightsPerSecond);
+            Assert::IsTrue(unbrokenPan > contiguous * 1.25,
+                W("negative control: contiguous sequences over holed windows must spike pan > 1.25x: " +
+                    std::to_string(unbrokenPan) + " vs " + std::to_string(contiguous)).c_str());
         }
 
         // ---- F9: the fade detector in time ----

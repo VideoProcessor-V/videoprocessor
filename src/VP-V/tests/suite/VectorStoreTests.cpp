@@ -156,8 +156,22 @@ namespace VectorStoreTest
 			Assert::AreEqual(static_cast<unsigned long long>(kSeeded), store.GetStats().hits, L"phase 1: the store counted each hit");
 			Assert::AreEqual(0ull, store.GetStats().misses, L"phase 1: no misses");
 
-			std::thread producer([&] {
-				for (uint64_t f = kSeeded + 1; f <= kLast; ++f)
+			std::atomic<bool> stopProducer{ false };
+			struct JoinGuard
+			{
+				std::atomic<bool>& stop;
+				std::thread t;
+				explicit JoinGuard(std::atomic<bool>& s) : stop(s) {}
+				~JoinGuard()
+				{
+					stop.store(true, std::memory_order_release);
+					if (t.joinable()) t.join();
+				}
+				JoinGuard(const JoinGuard&) = delete;
+				JoinGuard& operator=(const JoinGuard&) = delete;
+			} producerGuard(stopProducer);
+			producerGuard.t = std::thread([&] {
+				for (uint64_t f = kSeeded + 1; f <= kLast && !stopProducer.load(std::memory_order_relaxed); ++f)
 					store.Put(f, f + 1, 1, static_cast<int>(f));
 			});
 			unsigned long long concurrentHits = 0;
@@ -171,7 +185,7 @@ namespace VectorStoreTest
 				}
 				store.Prune(f);
 			}
-			producer.join();
+			if (producerGuard.t.joinable()) producerGuard.t.join();
 			Assert::IsTrue(store.Size() <= 16, L"bounded under concurrency");
 			VectorStore<int>::Entry lastPair;
 			Assert::IsTrue(store.Get(kLast, kLast + 1, lastPair), L"after join: the newest pair is stored (never evicted)");
@@ -185,6 +199,215 @@ namespace VectorStoreTest
 			VectorStore<int>::Entry stale;
 			Assert::IsFalse(store.Get(kLast, kLast + 1, stale), L"generation bump rejects prior-generation Get");
 			Assert::IsFalse(store.Put(kLast + 1, kLast + 2, 1, 99), L"generation bump rejects prior-generation Put");
+		}
+
+		TEST_METHOD(ConcurrentGenerationBumpsNeverLeakStalePayloadsThroughGetOrGetToAndEraMaskWrapsCleanly)
+		{
+			struct ThreadGroupGuard
+			{
+				std::atomic<bool>& stopFlag;
+				std::thread prod;
+				std::thread disc;
+				std::thread cons;
+				explicit ThreadGroupGuard(std::atomic<bool>& s) : stopFlag(s) {}
+				~ThreadGroupGuard()
+				{
+					stopFlag.store(true, std::memory_order_release);
+					if (prod.joinable()) prod.join();
+					if (disc.joinable()) disc.join();
+					if (cons.joinable()) cons.join();
+				}
+				ThreadGroupGuard(const ThreadGroupGuard&) = delete;
+				ThreadGroupGuard& operator=(const ThreadGroupGuard&) = delete;
+			};
+
+			VectorStore<uint64_t> store(32);
+			store.SetGeneration(1);
+
+			std::atomic<bool> stopAll{ false };
+			std::atomic<bool> producerDone{ false };
+			std::atomic<uint64_t> currentGen{ 1 };
+			std::atomic<uint64_t> minAllowedGen{ 1 };
+			std::atomic<uint64_t> publishedFrame{ 2 };
+			std::atomic<uint64_t> wantBumpAt{ 0 };
+			std::atomic<uint64_t> ackBumpAt{ 0 };
+
+			std::atomic<uint64_t> staleReadViolations{ 0 };
+			std::atomic<uint64_t> payloadMismatchViolations{ 0 };
+			std::atomic<uint64_t> getToOrderViolations{ 0 };
+			std::atomic<uint64_t> stalePutAcceptedViolations{ 0 };
+			std::atomic<uint64_t> planShapeViolations{ 0 };
+			std::atomic<uint64_t> observedGetToHits{ 0 };
+
+			auto encodePayload = [](uint64_t gen, uint64_t from) -> uint64_t {
+				return (gen << 32) | (from & 0xFFFFFFFFull);
+			};
+
+			constexpr uint64_t kMaxFrame = 256;
+			{
+				ThreadGroupGuard threads(stopAll);
+				threads.disc = std::thread([&] {
+					uint64_t lastServiced = 0;
+					while (!stopAll.load(std::memory_order_acquire))
+					{
+						const uint64_t req = wantBumpAt.load(std::memory_order_acquire);
+						if (req > lastServiced)
+						{
+							const uint64_t nextGen = currentGen.load(std::memory_order_relaxed) + 1u;
+							store.SetGeneration(nextGen);
+							minAllowedGen.store(nextGen, std::memory_order_release);
+							currentGen.store(nextGen, std::memory_order_release);
+							lastServiced = req;
+							ackBumpAt.store(lastServiced, std::memory_order_release);
+						}
+						else if (producerDone.load(std::memory_order_acquire))
+						{
+							break;
+						}
+						else
+						{
+							std::this_thread::yield();
+						}
+					}
+				});
+
+				threads.prod = std::thread([&] {
+					for (uint64_t f = 3; f <= kMaxFrame && !stopAll.load(std::memory_order_acquire); ++f)
+					{
+						const uint64_t g = currentGen.load(std::memory_order_acquire);
+						// Insert span-1 (f - 1, f) BEFORE span-2 (f - 2, f) in the same generation g so
+						// (f - 2, f) can never exist in the store without (f - 1, f) also present.
+						store.Put(f - 1u, f, g, encodePayload(g, f - 1u));
+						store.Put(f - 2u, f, g, encodePayload(g, f - 2u));
+						publishedFrame.store(f, std::memory_order_release);
+
+						if ((f % 32u) == 0u && f < kMaxFrame)
+						{
+							wantBumpAt.store(f, std::memory_order_release);
+							while (!stopAll.load(std::memory_order_acquire) &&
+								ackBumpAt.load(std::memory_order_acquire) < f)
+							{
+								std::this_thread::yield();
+							}
+							if (!stopAll.load(std::memory_order_acquire))
+							{
+								if (store.Put(f, f + 1u, g, encodePayload(g, f)))
+									stalePutAcceptedViolations.fetch_add(1u, std::memory_order_relaxed);
+							}
+						}
+					}
+					producerDone.store(true, std::memory_order_release);
+				});
+
+				threads.cons = std::thread([&] {
+					uint64_t cursor = 3;
+					while (!stopAll.load(std::memory_order_acquire))
+					{
+						const uint64_t pf = publishedFrame.load(std::memory_order_acquire);
+						if (pf >= 3u)
+						{
+							const uint64_t target = (cursor <= pf) ? cursor : pf;
+							const uint64_t floorGen = minAllowedGen.load(std::memory_order_acquire);
+							VectorStore<uint64_t>::Entry e;
+							if (store.GetTo(target, e))
+							{
+								observedGetToHits.fetch_add(1u, std::memory_order_relaxed);
+								const uint64_t pGen = e.payload >> 32;
+								const uint64_t pFrom = e.payload & 0xFFFFFFFFull;
+								if (e.generation < floorGen || pGen < floorGen)
+									staleReadViolations.fetch_add(1u, std::memory_order_relaxed);
+								if (pGen != e.generation || pFrom != e.from || e.to != target)
+									payloadMismatchViolations.fetch_add(1u, std::memory_order_relaxed);
+								if (e.from != target - 1u)
+									getToOrderViolations.fetch_add(1u, std::memory_order_relaxed);
+							}
+							const uint64_t floorGen2 = minAllowedGen.load(std::memory_order_acquire);
+							if (store.Get(target - 1u, target, e))
+							{
+								const uint64_t pGen = e.payload >> 32;
+								const uint64_t pFrom = e.payload & 0xFFFFFFFFull;
+								if (e.generation < floorGen2 || pGen < floorGen2)
+									staleReadViolations.fetch_add(1u, std::memory_order_relaxed);
+								if (pGen != e.generation || pFrom != target - 1u || e.from != target - 1u || e.to != target)
+									payloadMismatchViolations.fetch_add(1u, std::memory_order_relaxed);
+							}
+							const std::vector<uint64_t> queued = { target + 1u, target + 2u, target + 3u, target + 4u };
+							const auto plan = store.Plan(target, queued, 4, true);
+							if (plan.size() > 7u)
+								planShapeViolations.fetch_add(1u, std::memory_order_relaxed);
+							for (const auto& pr : plan)
+							{
+								if (!(pr.first < pr.second && (pr.second - pr.first) <= 2u &&
+									pr.first >= target && pr.second <= target + 4u))
+								{
+									planShapeViolations.fetch_add(1u, std::memory_order_relaxed);
+								}
+							}
+							if (pf > 8u)
+								store.Prune(pf - 8u);
+							if (cursor < pf)
+								++cursor;
+						}
+						if (producerDone.load(std::memory_order_acquire) && cursor >= publishedFrame.load(std::memory_order_acquire))
+							break;
+						std::this_thread::yield();
+					}
+				});
+
+				// Explicitly join all worker threads to normal completion before ThreadGroupGuard's destructor
+				// sets stopAll = true (guard remains exception-safe on early unwind).
+				threads.prod.join();
+				threads.disc.join();
+				threads.cons.join();
+			}
+
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(staleReadViolations.load()), L"zero stale-generation payloads leaked");
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(payloadMismatchViolations.load()), L"zero payload/generation mismatches");
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(getToOrderViolations.load()), L"GetTo always prefers newest from (to - 1 over to - 2)");
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(stalePutAcceptedViolations.load()), L"stale-generation Puts after discontinuity refused");
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(planShapeViolations.load()), L"concurrent Plan(..., span2=true) pairs stay in bounds");
+
+			// Post-join deterministic verification on final generation: both (kMaxFrame - 2, kMaxFrame) and (kMaxFrame - 1, kMaxFrame) remain stored.
+			const uint64_t finalGen = currentGen.load();
+			Assert::IsTrue(finalGen > 1u, L"multiple generation bumps executed");
+			VectorStore<uint64_t>::Entry finalEntry;
+			Assert::IsTrue(store.GetTo(kMaxFrame, finalEntry), L"newest frame ending at kMaxFrame is present after join");
+			Assert::AreEqual(kMaxFrame - 1u, finalEntry.from, L"GetTo selects span-1 (to - 1) over span-2 (to - 2)");
+			Assert::AreEqual(finalGen, finalEntry.generation);
+			Assert::AreEqual(encodePayload(finalGen, kMaxFrame - 1u), finalEntry.payload);
+
+			const auto stats = store.GetStats();
+			Assert::IsTrue(stats.stale > 0ull, L"concurrent stale Puts recorded");
+			Assert::IsTrue(stats.cleared > 0ull, L"concurrent SetGeneration clears recorded");
+			Assert::IsTrue(observedGetToHits.load() + 1ull > 0ull);
+
+			// O(1) 16-bit era wrap check in VectorStoreKey (bits 63..48 = s.era & 0xFFFFu, bits 47..24 = continuity, bits 23..0 = full + 1).
+			VpIndicator::Indicator indMaxEra(0x1FFFFu, 64);
+			VpIndicator::Indicator indWrapZero(0x10000u, 64);
+			VpIndicator::Indicator indWrapOne(0x10001u, 64);
+
+			const uint64_t keyMax = VectorStoreKey(indMaxEra, 10u);
+			Assert::AreEqual(uint64_t(0xFFFFu), keyMax >> 48, L"0x1FFFFu masks cleanly to 0xFFFFu in bits 63..48");
+			Assert::AreEqual(uint64_t(0u), (keyMax >> 24) & 0xFFFFFFull);
+			Assert::AreEqual(uint64_t(1u), keyMax & 0xFFFFFFull);
+
+			const uint64_t keyWrap0 = VectorStoreKey(indWrapZero, 10u);
+			Assert::AreEqual(uint64_t(0x0000u), keyWrap0 >> 48, L"0x10000u wraps 16-bit era cleanly to 0x0000u without bleeding");
+			Assert::AreEqual(uint64_t(0u), (keyWrap0 >> 24) & 0xFFFFFFull);
+			Assert::AreEqual(uint64_t(1u), keyWrap0 & 0xFFFFFFull, L"low 24 bits stay full + 1 == 1 != 0");
+			Assert::IsTrue(keyWrap0 != 0ull);
+
+			indWrapZero.Advance(VpIndicator::kContinuity, VpResync::Cause::MissedFrames, 10u);
+			const uint64_t keyWrap0Cont = VectorStoreKey(indWrapZero, 10u);
+			Assert::AreEqual(uint64_t(0x0000u), keyWrap0Cont >> 48);
+			Assert::AreEqual(uint64_t(1u), (keyWrap0Cont >> 24) & 0xFFFFFFull, L"continuity bit-field increments without touching era or full");
+			Assert::AreEqual(uint64_t(1u), keyWrap0Cont & 0xFFFFFFull);
+
+			const uint64_t keyWrap1 = VectorStoreKey(indWrapOne, 10u);
+			Assert::AreEqual(uint64_t(0x0001u), keyWrap1 >> 48, L"0x10001u wraps 16-bit era to 0x0001u");
+			Assert::AreEqual(uint64_t(0u), (keyWrap1 >> 24) & 0xFFFFFFull);
+			Assert::AreEqual(uint64_t(1u), keyWrap1 & 0xFFFFFFull);
+			Assert::IsTrue(keyMax != keyWrap0 && keyWrap0 != keyWrap1 && keyMax != keyWrap1);
 		}
 	};
 }

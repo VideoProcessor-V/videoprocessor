@@ -844,11 +844,14 @@ namespace VideoProcessorTest
 			Pulldown::Detector detector;
 			Pulldown::Settings settings;
 			settings.keepLockAcrossMisses = settings.rephaseInPlace = settings.cadenceAwareClock = fixes;
+			settings.maximallyEvenPattern = fixes;
 			// Hunt 2: cadence_class_fixes follows the same on / off (off = the 2026-10-14 behaviour).
 			settings.exclusiveFilmFloor = settings.trackingLatenessMax = settings.retryNeedsFailure = fixes;
 			detector.SetSettings(settings);
 			Pulldown::FilmClock clock;
-			clock.SetRebaseOnRateChange(true);   // timing_continuity_fixes default
+			clock.SetRebaseOnRateChange(fixes);
+			clock.SetRobustAnchor(fixes);
+			clock.SetLateGuard(fixes);
 			std::vector<Out> out(frames.size());
 			uint64_t previous = 0;
 			double lastFilmTime = 0.0;
@@ -1357,7 +1360,7 @@ namespace VideoProcessorTest
 			uint64_t seed = 11;
 			for (const Carrier& c : carriers)
 			{
-				if (!HasReel(*library, c.pictureHz)) { Logger::WriteMessage((std::string(c.name) + ": no clip for its picture rate, skipped\n").c_str()); continue; }
+				Assert::IsTrue(HasReel(*library, c.pictureHz), Wide(std::string(c.name) + ": missing real-footage reel for picture rate").c_str());
 				for (long long phase : { 0LL, 3LL })
 				{
 					++seed;
@@ -1415,7 +1418,7 @@ namespace VideoProcessorTest
 			Tally onTally, offTally;
 			for (const Carrier& c : carriers)
 			{
-				if (!HasReel(*library, c.pictureHz)) continue;
+				Assert::IsTrue(HasReel(*library, c.pictureHz), Wide(std::string(c.name) + ": missing real-footage reel for picture rate").c_str());
 				Tape tape(*library, c.signal);
 				tape.StartFilm(c.film, c.pictureHz, 1);
 				tape.Film(100.0);
@@ -1459,7 +1462,8 @@ namespace VideoProcessorTest
 			uint64_t seed = 300;
 			for (const Family& f : families)
 			{
-				if (!HasReel(*library, f.videoHz) || !HasReel(*library, f.filmPictures)) continue;
+				Assert::IsTrue(HasReel(*library, f.videoHz) && HasReel(*library, f.filmPictures),
+					Wide("segments in " + RateText(f.signal) + ": missing real-footage video or film reel").c_str());
 				Tape tape(*library, f.signal);
 				tape.StartFilm(f.film, f.filmPictures, 3);
 				tape.Film(5.0);
@@ -1469,11 +1473,10 @@ namespace VideoProcessorTest
 				if (f.has30)
 				{
 					const double pictures = f.film30.Hz() > 29.0 ? 30.0 : 24.0;
-					if (HasReel(*library, pictures))
-					{
-						tape.StartFilm(f.film30, pictures, 0);
-						tape.Film(4.0);
-					}
+					Assert::IsTrue(HasReel(*library, pictures),
+						Wide("segments in " + RateText(f.signal) + ": missing 30p/24p real-footage reel").c_str());
+					tape.StartFilm(f.film30, pictures, 0);
+					tape.Film(4.0);
 				}
 				tape.StartFilm(f.film, f.filmPictures, 4);
 				tape.Film(5.0);
@@ -1522,7 +1525,8 @@ namespace VideoProcessorTest
 				for (int kind = 0; kind < 4; ++kind)
 				{
 					const double pictures = kind == 2 ? c.filmPictures : c.videoHz;
-					if (!HasReel(*library, pictures) || (kind == 1 && !HasReel(*library, c.filmPictures))) continue;
+					Assert::IsTrue(HasReel(*library, pictures) && (kind != 1 || HasReel(*library, c.filmPictures)),
+						Wide("RealFootageNeverLocksOnVideoStillsTwosOrRandom: missing real-footage reel in " + RateText(c.signal)).c_str());
 					Tape tape(*library, c.signal);
 					std::string what;
 					if (kind == 0) { tape.Video(10.0, c.videoHz); what = "video"; }
@@ -1553,7 +1557,7 @@ namespace VideoProcessorTest
 			}
 			// 30p drawn on twos in 60 Hz is exactly kMinFilmHz (15 fps): asserted
 			// with the fixes (no lock at 60 or 59.94), reported without.
-			if (HasReel(*library, 30.0))
+			Assert::IsTrue(HasReel(*library, 30.0), L"missing 30p real-footage reel for 15 fps floor check");
 			{
 				for (const Rate& signal : { Rate{ 60, 1 }, Rate{ 60000, 1001 } })
 				{
@@ -1619,6 +1623,7 @@ namespace VideoProcessorTest
 					Pulldown::Detector detector;
 					Pulldown::Settings settings;
 					settings.keepLockAcrossMisses = settings.rephaseInPlace = settings.cadenceAwareClock = fixes == 1;
+					settings.maximallyEvenPattern = fixes == 1;
 					settings.exclusiveFilmFloor = settings.trackingLatenessMax = settings.retryNeedsFailure = fixes == 1;
 					detector.SetSettings(settings);
 					long long lockAt = -1;
@@ -1647,13 +1652,13 @@ namespace VideoProcessorTest
 		// the cadence; with labels.csv "first,last,film|video|still" beside it, no
 		// lock in a non-film stretch), and every unlock with its cause.
 		BEGIN_TEST_METHOD_ATTRIBUTE(AppleTvRecordingsReplay)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(AppleTvRecordingsReplay)
 		{
 			const auto start = std::chrono::steady_clock::now();
 			const std::string folder = EnvValue("VP_PULLDOWN_RECORDINGS");
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus,
 				"AppleTvRecordingsReplay", !folder.empty(), "set VP_PULLDOWN_RECORDINGS"))
 				return;
 			std::vector<std::string> recordings;

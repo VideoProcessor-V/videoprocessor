@@ -1180,6 +1180,26 @@ namespace Tests
 				return pq;
 			};
 
+			struct FileGuard
+			{
+				FILE* handle = nullptr;
+				~FileGuard()
+				{
+					if (handle)
+						std::fclose(handle);
+				}
+			};
+			for (const Clip& clip : clips)
+			{
+				const std::string clipPath = folder + "\\" + clip.file;
+				FILE* raw = nullptr;
+				const errno_t openErr = fopen_s(&raw, clipPath.c_str(), "rb");
+				FileGuard guard{ raw };
+				const std::wstring wpath(clipPath.begin(), clipPath.end());
+				Assert::IsTrue(openErr == 0 && raw != nullptr,
+					(L"Expected real footage clip in VP_TEST_REAL_FOOTAGE: " + wpath).c_str());
+			}
+
 			for (const bool pqProgramme : { false, true })
 			{
 				uint64_t now = 0;
@@ -1191,17 +1211,17 @@ namespace Tests
 					for (size_t c = 0; c < clips.size() && tracker.IsInferredPq(); ++c)
 					{
 						const Clip& clip = clips[c];
-						std::ifstream file(folder + "\\" + clip.file, std::ios::binary);
-						if (!file)
-						{
-							Logger::WriteMessage(("HdrInferenceRealClipVeto: missing " + clip.file).c_str());
-							continue;
-						}
+						const std::string clipPath = folder + "\\" + clip.file;
+						const std::wstring wfile(clip.file.begin(), clip.file.end());
+						std::ifstream file(clipPath, std::ios::binary);
+						Assert::IsTrue(static_cast<bool>(file),
+							(L"Failed to open footage clip: " + wfile).c_str());
 						std::streamoff header = 0;
 						if (clip.y4m)
 						{
 							std::string line;
-							std::getline(file, line);
+							Assert::IsTrue(static_cast<bool>(std::getline(file, line)),
+								(L"Failed to read Y4M header: " + wfile).c_str());
 							header = static_cast<std::streamoff>(line.size() + 1);
 						}
 						++shots;
@@ -1211,8 +1231,8 @@ namespace Tests
 							const int frame = static_cast<int>(
 								(round * 3.0 + i * 0.05) * clip.fps);
 							std::vector<uint16_t> grid;
-							if (!readGrid(clip, file, header, frame, grid))
-								break;
+							Assert::IsTrue(readGrid(clip, file, header, frame, grid),
+								(L"Failed to decode sampled frame from footage clip: " + wfile).c_str());
 							if (pqProgramme)
 								grid = toPq(grid);
 							const HdrVetoFrameStats stats = Measure(grid);
@@ -1244,6 +1264,8 @@ namespace Tests
 				{
 					Assert::IsTrue(tracker.IsInferredPq(), L"synthetic PQ was vetoed");
 					Assert::AreEqual(0, evidenceFrames);
+					Assert::AreEqual(static_cast<int>(clips.size() * 2), shots, L"every clip must be decoded in both rounds");
+					Assert::AreEqual(static_cast<int>(clips.size() * 2 * 60), frames, L"every sampled frame must be decoded");
 				}
 				else
 					Assert::IsTrue(tracker.State() == HdrInferenceState::VetoedSdr,

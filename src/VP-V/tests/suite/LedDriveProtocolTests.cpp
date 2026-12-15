@@ -90,6 +90,35 @@ namespace
 		return lights;
 	}
 
+	struct DriverCloseGuard
+	{
+		IProjectorDriver* driver = nullptr;
+		void Disarm() { driver = nullptr; }
+		~DriverCloseGuard()
+		{
+			if (driver)
+				driver->Close();
+		}
+	};
+
+	struct PortThreadGuard
+	{
+		FakeProjector* proj = nullptr;
+		std::thread thread;
+		void Join()
+		{
+			if (thread.joinable())
+				thread.join();
+		}
+		~PortThreadGuard()
+		{
+			if (proj)
+				proj->Release();
+			if (thread.joinable())
+				thread.join();
+		}
+	};
+
 	struct TemporaryConfig
 	{
 		std::string path;
@@ -596,19 +625,20 @@ namespace VideoProcessorTest
 			ProjectorConfig config = FastConfig();
 			config.ackTimeoutMs = 1500;
 			auto driver = OpenDriver(projector, config);
+			DriverCloseGuard closeGuard{ driver.get() };
 			const size_t before = projector->Writes().size();
 			{
 				std::lock_guard<std::mutex> guard(projector->mutex);
 				projector->holdReplies = true;
 			}
 			// A script send holds the port while its reply is held back.
-			std::thread script([&] { driver->SendScript("LPW1", 200); });
+			PortThreadGuard script{ projector.get(), std::thread([&] { driver->SendScript("LPW1", 200); }) };
 			Assert::IsTrue(projector->WaitForWrites(before + 1));
 			driver->SetContrastAsync(51);
 			Assert::IsTrue(WaitFor([&] { return driver->Status().contrastBusy; }), L"51 is waiting for the port");
 			driver->SetContrastAsync(-1);
 			projector->Release();
-			script.join();
+			script.Join();
 			Assert::IsTrue(WaitFor([&] { return !driver->Status().contrastBusy; }));
 			driver->Close();
 			for (const auto& write : projector->Writes())
@@ -963,24 +993,25 @@ namespace VideoProcessorTest
 			ProjectorConfig config = FastConfig();
 			config.ackTimeoutMs = 1500;
 			auto driver = OpenDriver(projector, config);
+			DriverCloseGuard closeGuard{ driver.get() };
 			const size_t before = projector->Writes().size();
 			{
 				std::lock_guard<std::mutex> guard(projector->mutex);
 				projector->holdReplies = true;
 			}
-			std::thread script([&] { driver->SendScript("CNTR", 60); });
+			PortThreadGuard script{ projector.get(), std::thread([&] { driver->SendScript("CNTR", 60); }) };
 			Assert::IsTrue(projector->WaitForWrites(before + 1));
 			driver->SetLight(100);
 			Assert::IsTrue(WaitFor([&] { return driver->Status().busy; }), L"100 is waiting for the port");
 			const uint64_t genBefore = driver->Status().lightGeneration;
-			std::thread now([&] { driver->SetLightNow(255, 0); });
+			PortThreadGuard now{ projector.get(), std::thread([&] { driver->SetLightNow(255, 0); }) };
 			// Synchronize deterministically on real driver state: wait until SetLightNow has acquired
 			// stateMutex and bumped lightGeneration (superseding 100) before releasing the held port.
 			Assert::IsTrue(WaitFor([&] { return driver->Status().lightGeneration > genBefore; }),
 				L"SetLightNow must supersede the queued target before releasing the port");
 			projector->Release();
-			script.join();
-			now.join();
+			script.Join();
+			now.Join();
 			driver->Close();
 			const auto lights = LightCommands(projector->Writes());
 			Assert::IsTrue(std::find(lights.begin(), lights.end(), std::string(":LPW1100\r")) == lights.end(),
@@ -1198,28 +1229,28 @@ namespace VideoProcessorTest
 			config.minCommandGapMs = 800;
 			config.ackTimeoutMs = 600;
 			auto driver = OpenDriver(projector, config, clock);
+			DriverCloseGuard closeGuard{ driver.get() };
 			Assert::IsTrue(clock.Run(900, 10.0, 0));   // Open's gap has passed (on the clock)
-			projector->holdReplies = true;
+			{
+				std::lock_guard<std::mutex> guard(projector->mutex);
+				projector->holdReplies = true;
+			}
 			const size_t writesBefore = projector->Writes().size();
-			std::thread busy([&] { driver->SetContrast(60); });   // holds the port for its reply
+			PortThreadGuard busy{ projector.get(), std::thread([&] { driver->SetContrast(60); }) };   // holds the port for its reply
 			// Integration round 4: wait (real time, bounded) until SetContrast is on the
 			// wire, instead of a fixed 80 ms. Under a loaded machine the thread could start
 			// late, the light worker took the port first and the test then failed and hung.
-			if (!projector->WaitForWrites(writesBefore + 1, 10000))
-			{
-				projector->Release();
-				busy.join();
-				Assert::Fail(L"SetContrast did not reach the port");
-			}
+			Assert::IsTrue(projector->WaitForWrites(writesBefore + 1, 10000), L"SetContrast did not reach the port");
 			driver->SetLight(200);   // the worker takes it and enters the 800 ms gap wait once SetContrast finishes
 			Assert::IsTrue(driver->Status().busy, L"SetLight(200) must mark the driver busy");
 			projector->Release();    // SetContrast's reply: stamps nextSendAllowed (+800 ms) before releasing portMutex
-			busy.join();
+			busy.Join();
 			// Deterministically wait until the worker thread is parked inside the 800 ms gap wait on ManualClock (waiters = 1).
 			Assert::IsTrue(clock.clock->Settled(1));
 			Assert::IsTrue(interrupt(*driver, clock));
 			Assert::IsTrue(clock.Run(1200, 10.0, 0));
 			projectorOut = projector;
+			closeGuard.Disarm();
 			driverOut = std::move(driver);
 		}
 

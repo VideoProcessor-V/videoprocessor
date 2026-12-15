@@ -499,6 +499,35 @@ namespace BasicChromaTestsNs
 			for (int x = 0; x < W; ++x)
 				Assert::AreEqual(52000, int(out.at(x, 15)), L"odd active row y=15 must not bleed bar chroma from cy=7");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(F13_OutwardRoundedEvenCropBleedsBarChromaNegativeControl)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F13_OutwardRoundedEvenCropBleedsBarChromaNegativeControl)
+		{
+			// AUD04-T39: Same-plane contrast proving outward-rounded top=14 (cy0=7, bar-sited at p=14.0 < 15)
+			// contaminates odd active row y=15, whereas inward-rounded top=15 (cy0=8) stays pure at 52000.
+			const int W = 48, H = 64, cw = 24, ch = 32;
+			Plane16 c(cw, ch, 32768);
+			for (int cy = 8; cy < 25; ++cy)
+				for (int cx = 0; cx < cw; ++cx)
+					c.at(cx, cy) = 52000;
+
+			const Geometry geoInward = Geo(W, H, 2, 2, Siting::TopLeft, Rect{ 0, 15, W, 49 });
+			Assert::AreEqual(8, ChromaRect(geoInward.active, geoInward.fx, geoInward.fy, cw, ch, geoInward.s4x, geoInward.s4y, W, H).y0,
+				L"inward odd crop top=15 must clamp to cy0=8");
+			const Plane16 outInward = UpsamplePlane(c, geoInward);
+			for (int x = 0; x < W; ++x)
+				Assert::AreEqual(52000, int(outInward.at(x, 15)), L"inward odd crop preserves pure active chroma at y=15");
+
+			const Geometry geoOutward = Geo(W, H, 2, 2, Siting::TopLeft, Rect{ 0, 14, W, 50 });
+			Assert::AreEqual(7, ChromaRect(geoOutward.active, geoOutward.fx, geoOutward.fy, cw, ch, geoOutward.s4x, geoOutward.s4y, W, H).y0,
+				L"outward top=14 includes bar-sited cy=7");
+			const Plane16 outOutward = UpsamplePlane(c, geoOutward);
+			for (int x = 0; x < W; ++x)
+				Assert::IsTrue(int(outOutward.at(x, 15)) < 46000,
+					L"negative control: outward-rounded top=14 bleeds bar chroma (32768) into top active row y=15");
+		}
 	};
 
 	TEST_CLASS(BasicChromaGpuTests)
@@ -509,6 +538,24 @@ namespace BasicChromaTestsNs
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"libplacebo D3D11 device");
 			pl_gpu gpu = dev.Gpu();
+			struct ScopedTex
+			{
+				pl_gpu g = nullptr;
+				pl_tex tex = nullptr;
+				ScopedTex(pl_gpu gpuIn, pl_tex texIn) : g(gpuIn), tex(texIn) {}
+				~ScopedTex() { if (tex && g) pl_tex_destroy(g, &tex); }
+				ScopedTex(const ScopedTex&) = delete;
+				ScopedTex& operator=(const ScopedTex&) = delete;
+			};
+			struct ScopedModuleRelease
+			{
+				pl_gpu g = nullptr;
+				Gpu::Module* mod = nullptr;
+				ScopedModuleRelease(pl_gpu gpuIn, Gpu::Module* m) : g(gpuIn), mod(m) {}
+				~ScopedModuleRelease() { if (mod && g) mod->Release(g); }
+				ScopedModuleRelease(const ScopedModuleRelease&) = delete;
+				ScopedModuleRelease& operator=(const ScopedModuleRelease&) = delete;
+			};
 			struct Case { const char* name; int w, h, fx, fy; Siting s; Rect active; int lo, hi; uint32_t seed; };
 			const Case cases[] = {
 				{ "4:2:0 left, full-range noise", 64, 48, 2, 2, Siting::Left, Rect(), 0, 65535, 1 },
@@ -536,11 +583,12 @@ namespace BasicChromaTestsNs
 					a = RandomPlane(g.chromaW(), g.chromaH(), k.seed, k.lo, k.hi);
 					b = RandomPlane(g.chromaW(), g.chromaH(), k.seed + 100, k.lo, k.hi);
 				}
-				pl_tex src = UploadRg16(gpu, a, b);
-				Assert::IsNotNull(src);
+				ScopedTex src(gpu, UploadRg16(gpu, a, b));
+				Assert::IsNotNull(src.tex);
 				Gpu::Module module;
+				ScopedModuleRelease moduleGuard(gpu, &module);
 				pl_tex out = nullptr;
-				const bool ok = module.Apply(gpu, dev.dispatch, src, g, out);
+				const bool ok = module.Apply(gpu, dev.dispatch, src.tex, g, out);
 				Assert::IsTrue(ok, std::wstring(module.LastError().begin(), module.LastError().end()).c_str());
 				Plane16 ga, gb;
 				Assert::IsTrue(DownloadRg16(gpu, out, ga, gb));
@@ -550,8 +598,6 @@ namespace BasicChromaTestsNs
 					" of " + std::to_string(ca.v.size() * 2));
 				Assert::AreEqual(size_t(0), m0, L"first plane byte-identical");
 				Assert::AreEqual(size_t(0), m1, L"second plane byte-identical");
-				module.Release(gpu);
-				pl_tex_destroy(gpu, &src);
 			}
 		}
 
@@ -560,18 +606,37 @@ namespace BasicChromaTestsNs
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create());
 			pl_gpu gpu = dev.Gpu();
+			struct ScopedTex
+			{
+				pl_gpu g = nullptr;
+				pl_tex tex = nullptr;
+				ScopedTex(pl_gpu gpuIn, pl_tex texIn) : g(gpuIn), tex(texIn) {}
+				~ScopedTex() { if (tex && g) pl_tex_destroy(g, &tex); }
+				ScopedTex(const ScopedTex&) = delete;
+				ScopedTex& operator=(const ScopedTex&) = delete;
+			};
+			struct ScopedModuleRelease
+			{
+				pl_gpu g = nullptr;
+				Gpu::Module* mod = nullptr;
+				ScopedModuleRelease(pl_gpu gpuIn, Gpu::Module* m) : g(gpuIn), mod(m) {}
+				~ScopedModuleRelease() { if (mod && g) mod->Release(g); }
+				ScopedModuleRelease(const ScopedModuleRelease&) = delete;
+				ScopedModuleRelease& operator=(const ScopedModuleRelease&) = delete;
+			};
 			Gpu::Module module;
+			ScopedModuleRelease moduleGuard(gpu, &module);
 			pl_tex out = nullptr;
 			Geometry bad = Geo(16, 16, 2, 2, Siting::Left);
 			bad.fx = 3;
 			const Plane16 a(8, 8, 100);
-			pl_tex src = UploadRg16(gpu, a, a);
-			Assert::IsFalse(module.Apply(gpu, dev.dispatch, src, bad, out));
+			ScopedTex src(gpu, UploadRg16(gpu, a, a));
+			Assert::IsNotNull(src.tex);
+			Assert::IsFalse(module.Apply(gpu, dev.dispatch, src.tex, bad, out));
 			Assert::AreEqual(std::string("subsampling factor not 1, 2 or 4"), module.LastError());
 			const Geometry g = Geo(32, 32, 2, 2, Siting::Left);   // chroma 16 x 16, the texture is 8 x 8
-			Assert::IsFalse(module.Apply(gpu, dev.dispatch, src, g, out));
+			Assert::IsFalse(module.Apply(gpu, dev.dispatch, src.tex, g, out));
 			Assert::IsFalse(module.LastError().empty());
-			pl_tex_destroy(gpu, &src);
 		}
 	};
 
@@ -586,18 +651,28 @@ namespace BasicChromaTestsNs
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"WARP device");
 			pl_gpu gpu = dev.Gpu();
+			struct ScopedTex
+			{
+				pl_gpu g = nullptr;
+				pl_tex tex = nullptr;
+				ScopedTex(pl_gpu gpuIn, pl_tex texIn = nullptr) : g(gpuIn), tex(texIn) {}
+				~ScopedTex() { if (tex && g) pl_tex_destroy(g, &tex); }
+				ScopedTex(const ScopedTex&) = delete;
+				ScopedTex& operator=(const ScopedTex&) = delete;
+			};
 			const BasicChroma::Geometry g = Geo(32, 32, 2, 2, BasicChroma::Siting::Left);
 			const Plane16 a(16, 16, 32768);
-			pl_tex src = UploadRg16(gpu, a, a);
-			Assert::IsNotNull(src);
+			ScopedTex src(gpu, UploadRg16(gpu, a, a));
+			Assert::IsNotNull(src.tex);
 
 			const uint64_t verBefore = VpSkeleton::VramUsers::Instance().Version();
 			uint64_t verDuring = verBefore;
-			pl_tex orphanOutTex = nullptr;
+			// Declared before scopedMod so ~ScopedTex reclaims the intentionally un-Released pl_tex on scope exit.
+			ScopedTex orphanOutTex(gpu, nullptr);
 			{
 				BasicChroma::Gpu::Module scopedMod;
-				Assert::IsTrue(scopedMod.Apply(gpu, dev.dispatch, src, g, orphanOutTex));
-				Assert::IsNotNull(orphanOutTex);
+				Assert::IsTrue(scopedMod.Apply(gpu, dev.dispatch, src.tex, g, orphanOutTex.tex));
+				Assert::IsNotNull(orphanOutTex.tex);
 				verDuring = VpSkeleton::VramUsers::Instance().Version();
 				Assert::IsTrue(verDuring > verBefore, L"Apply declares kUserBasicChroma to VramUsers");
 				const auto snapDuring = VpSkeleton::VramUsers::Instance().Take();
@@ -616,9 +691,6 @@ namespace BasicChromaTestsNs
 			for (uint16_t id : snapAfter.unpopulated)
 				Assert::AreNotEqual(static_cast<int>(VpSkeleton::kUserBasicChroma), static_cast<int>(id),
 					L"~Module() must withdraw kUserBasicChroma from VramUsers::unpopulated");
-			// Reclaim the intentionally un-Released pl_tex on our still-alive test WARP device so pl_gpu_destroy stays clean.
-			pl_tex_destroy(gpu, &orphanOutTex);
-			pl_tex_destroy(gpu, &src);
 		}
 	};
 }

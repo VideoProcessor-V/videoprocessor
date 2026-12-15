@@ -9,6 +9,38 @@
 
 namespace VideoProcessorTest
 {
+	namespace
+	{
+		struct ScopedHookDispatch
+		{
+			pl_dispatch d = nullptr;
+			explicit ScopedHookDispatch(pl_dispatch disp) : d(disp) {}
+			~ScopedHookDispatch() { if (d) pl_dispatch_destroy(&d); }
+			ScopedHookDispatch(const ScopedHookDispatch&) = delete;
+			ScopedHookDispatch& operator=(const ScopedHookDispatch&) = delete;
+		};
+
+		struct ScopedHookTex
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			ScopedHookTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+			~ScopedHookTex() { if (tex && gpu) pl_tex_destroy(gpu, &tex); }
+			ScopedHookTex(const ScopedHookTex&) = delete;
+			ScopedHookTex& operator=(const ScopedHookTex&) = delete;
+		};
+
+		struct ScopedHookRebase
+		{
+			pl_gpu gpu = nullptr;
+			SourceRebase::Module& mod;
+			ScopedHookRebase(pl_gpu g, SourceRebase::Module& m) : gpu(g), mod(m) {}
+			~ScopedHookRebase() { if (gpu) mod.Release(gpu); }
+			ScopedHookRebase(const ScopedHookRebase&) = delete;
+			ScopedHookRebase& operator=(const ScopedHookRebase&) = delete;
+		};
+	}
+
 	TEST_CLASS(SourceRebaseHookTests)
 	{
 	public:
@@ -24,6 +56,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedHookDispatch dispatchGuard(dispatch);
+			Assert::IsNotNull(dispatch);
 			const int W = 1920, H = 1080;
 			// A chart inside the upstream upscaler's flat passband (waves up to
 			// 0.04 cycles per 1080-line pixel): what the re-base can restore. Above
@@ -104,12 +138,17 @@ namespace VideoProcessorTest
 			const std::vector<double> y1080 = chart(W, H, 1.0, 1, 0.45, 0.5);
 			const std::vector<double> cb540 = chart(W / 2, H / 2, 1.0, 2, 0.5, 0.15), cr540 = chart(W / 2, H / 2, 1.0, 3, 0.5, 0.15);
 			pl_tex nativeLuma = plane(y1080, nullptr, nullptr, W, H), nativeChroma = plane(cb540, &cb540, &cr540, W / 2, H / 2);
+			ScopedHookTex nativeLumaGuard(gpu, nativeLuma);
+			ScopedHookTex nativeChromaGuard(gpu, nativeChroma);
 			const std::vector<double> y2160 = catmull2x(y1080, W, H), cb1080 = catmull2x(cb540, W / 2, H / 2), cr1080 = catmull2x(cr540, W / 2, H / 2);
 			pl_tex upLuma = plane(y2160, nullptr, nullptr, 2 * W, 2 * H), upChroma = plane(cb1080, &cb1080, &cr1080, W, H);
+			ScopedHookTex upLumaGuard(gpu, upLuma);
+			ScopedHookTex upChromaGuard(gpu, upChroma);
 			Assert::IsTrue(nativeLuma && nativeChroma && upLuma && upChroma, L"planes");
 			const pl_frame native = frameOf(nativeLuma, nativeChroma, W, H);
 			const pl_frame upscaled = frameOf(upLuma, upChroma, 2 * W, 2 * H);
 			SourceRebase::Module rebase;
+			ScopedHookRebase rebaseGuard(gpu, rebase);
 			pl_frame rebased{};
 			Assert::IsTrue(rebase.Apply(gpu, dispatch, upscaled, 0.5, rebased), ExtendedRangeGpuProbe::ToWide(rebase.LastError()).c_str());
 
@@ -118,6 +157,8 @@ namespace VideoProcessorTest
 			Assert::IsNotNull(tp.format, L"rgba32f target");
 			auto render = [&](const pl_frame& image) {
 				pl_tex target = pl_tex_create(gpu, &tp);
+				ScopedHookTex targetGuard(gpu, target);
+				Assert::IsNotNull(target);
 				pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target);
 				out.color = pl_color_space_bt709;
 				pl_render_params params = pl_render_default_params;
@@ -127,7 +168,6 @@ namespace VideoProcessorTest
 				std::vector<float> pixels(static_cast<size_t>(tp.w) * tp.h * 4);
 				pl_tex_transfer_params d{}; d.tex = target; d.ptr = pixels.data();
 				Assert::IsTrue(pl_tex_download(gpu, &d));
-				pl_tex_destroy(gpu, &target);
 				return pixels;
 			};
 			const std::vector<float> a = render(native), b = render(rebased), c = render(upscaled);
@@ -163,10 +203,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(sum / count < 1.0 / 2048.0, L"the mean is within half-float");
 			Assert::IsTrue(worst < 1.0 / 255.0, L"the worst pixel is under one 8-bit code");
 			Assert::IsTrue(sum * 5.0 < sumUp, L"at least five times closer to the native chart than the upscaled source as it was");
-			pl_tex_destroy(gpu, &nativeLuma); pl_tex_destroy(gpu, &nativeChroma);
-			pl_tex_destroy(gpu, &upLuma); pl_tex_destroy(gpu, &upChroma);
-			rebase.Release(gpu);
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		TEST_METHOD(SourceRebaseHandlesAnRgbPlane)
@@ -177,6 +213,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedHookDispatch dispatchGuard(dispatch);
+			Assert::IsNotNull(dispatch);
 			const int W = 1024, H = 512, w = 512, h = 256;
 			// Smooth content at the target size, sampled at 2x (an upstream upscale of it).
 			auto value = [](double x, double y, int c) { return 0.4 + 0.2 * std::sin(x * (6.0 + c)) * std::cos(y * (5.0 + c)); };
@@ -188,10 +226,12 @@ namespace VideoProcessorTest
 			pl_tex_params tp{};
 			tp.w = W; tp.h = H; tp.format = pl_find_named_fmt(gpu, "rgba16"); tp.sampleable = true; tp.initial_data = px.data();
 			pl_tex tex = pl_tex_create(gpu, &tp);
+			ScopedHookTex texGuard(gpu, tex);
 			Assert::IsNotNull(tex);
 			pl_frame frame = TargetLutGpuFixture::MakeRgbFrame(tex);
 			frame.crop = { 0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H) };
 			SourceRebase::Module rebase;
+			ScopedHookRebase rebaseGuard(gpu, rebase);
 			pl_frame out{};
 			Assert::IsTrue(rebase.Apply(gpu, dispatch, frame, 0.5, out), ExtendedRangeGpuProbe::ToWide(rebase.LastError()).c_str());
 			Assert::AreEqual(1, out.num_planes, L"one plane");
@@ -203,6 +243,8 @@ namespace VideoProcessorTest
 			pl_tex_params rp{};
 			rp.w = w; rp.h = h; rp.format = out.planes[0].texture->params.format; rp.host_readable = true; rp.blit_dst = true;
 			pl_tex readable = pl_tex_create(gpu, &rp);
+			ScopedHookTex readableGuard(gpu, readable);
+			Assert::IsNotNull(readable);
 			pl_tex_blit_params bp{}; bp.src = out.planes[0].texture; bp.dst = readable;
 			pl_tex_blit(gpu, &bp);
 			double worst = 0.0;
@@ -230,10 +272,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(worst <= 4.0 / 4095.0, L"the RGB picture restored within 12-bit precision (<= 4/4095)");
 			Assert::IsTrue(worst8BitControl > 4.0 / 4095.0,
 				L"SC-19 negative control: 8-bit quantized output must fail 12-bit <= 4/4095 bound");
-			pl_tex_destroy(gpu, &readable);
-			pl_tex_destroy(gpu, &tex);
-			rebase.Release(gpu);
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		TEST_METHOD(SourceRebaseKernelInverseRecoversThe1080Picture)
@@ -245,6 +283,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedHookDispatch dispatchGuard(dispatch);
+			Assert::IsNotNull(dispatch);
 			const int m = 256, n = 512;
 			const int k = KernelInverse::Find("lanczos3");
 			Assert::IsTrue(k >= 0);
@@ -267,6 +307,7 @@ namespace VideoProcessorTest
 			pl_tex_params lp{};
 			lp.w = n; lp.h = n; lp.format = pl_find_named_fmt(gpu, "r16"); lp.sampleable = true; lp.initial_data = luma.data();
 			pl_tex lumaTex = pl_tex_create(gpu, &lp);
+			ScopedHookTex lumaTexGuard(gpu, lumaTex);
 			Assert::IsTrue(lumaTex != nullptr);
 			pl_frame source{};
 			source.num_planes = 1;
@@ -274,6 +315,7 @@ namespace VideoProcessorTest
 			source.crop = { 0.0f, 0.0f, static_cast<float>(n), static_cast<float>(n) };
 			auto rebaseWith = [&](int kernelIndex, std::vector<float>& values, bool& used) {
 				SourceRebase::Module rebase;
+				ScopedHookRebase rebaseGuard(gpu, rebase);
 				rebase.SetKernel(kernelIndex);
 				pl_frame out{};
 				Assert::IsTrue(rebase.Apply(gpu, dispatch, source, 0.5, out), ExtendedRangeGpuProbe::ToWide(rebase.LastError()).c_str());
@@ -281,6 +323,8 @@ namespace VideoProcessorTest
 				pl_tex_params rp{};
 				rp.w = m; rp.h = m; rp.format = out.planes[0].texture->params.format; rp.host_readable = true; rp.blit_dst = true;
 				pl_tex readable = pl_tex_create(gpu, &rp);
+				ScopedHookTex readableGuard(gpu, readable);
+				Assert::IsNotNull(readable);
 				pl_tex_blit_params bp{}; bp.src = out.planes[0].texture; bp.dst = readable;
 				pl_tex_blit(gpu, &bp);
 				values.assign(static_cast<size_t>(m) * m, 0.0f);
@@ -298,8 +342,6 @@ namespace VideoProcessorTest
 					Assert::IsTrue(pl_tex_download(gpu, &d));
 					for (size_t i = 0; i < values.size(); ++i) values[i] = unorm[i] / 65535.0f;
 				}
-				pl_tex_destroy(gpu, &readable);
-				rebase.Release(gpu);
 			};
 			std::vector<float> inverse, polar;
 			bool usedInverse = false, usedPolar = true;
@@ -323,8 +365,6 @@ namespace VideoProcessorTest
 			Logger::WriteMessage(line);
 			Assert::IsTrue(rmsInverse < 0.1, L"the inverse recovers the 1080 picture (within a tenth of a 10-bit code)");
 			Assert::IsTrue(rmsInverse * 5.0 < rmsPolar, L"far closer than the polar filter");
-			pl_tex_destroy(gpu, &lumaTex);
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		TEST_METHOD(SourceRebasePlayerSubtitleText)
@@ -337,6 +377,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedHookDispatch dispatchGuard(dispatch);
+			Assert::IsNotNull(dispatch);
 			const int m = 256, n = 512;
 			const int k = KernelInverse::Find("lanczos3");
 			Assert::IsTrue(k >= 0);
@@ -367,6 +409,7 @@ namespace VideoProcessorTest
 			pl_tex_params lp{};
 			lp.w = n; lp.h = n; lp.format = pl_find_named_fmt(gpu, "r16"); lp.sampleable = true; lp.initial_data = luma.data();
 			pl_tex lumaTex = pl_tex_create(gpu, &lp);
+			ScopedHookTex lumaTexGuard(gpu, lumaTex);
 			Assert::IsTrue(lumaTex != nullptr);
 			pl_frame source{};
 			source.num_planes = 1;
@@ -374,12 +417,15 @@ namespace VideoProcessorTest
 			source.crop = { 0.0f, 0.0f, static_cast<float>(n), static_cast<float>(n) };
 			auto rebaseWith = [&](int kernelIndex, std::vector<float>& values) {
 				SourceRebase::Module rebase;
+				ScopedHookRebase rebaseGuard(gpu, rebase);
 				rebase.SetKernel(kernelIndex);
 				pl_frame out{};
 				Assert::IsTrue(rebase.Apply(gpu, dispatch, source, 0.5, out), ExtendedRangeGpuProbe::ToWide(rebase.LastError()).c_str());
 				pl_tex_params rp{};
 				rp.w = m; rp.h = m; rp.format = out.planes[0].texture->params.format; rp.host_readable = true; rp.blit_dst = true;
 				pl_tex readable = pl_tex_create(gpu, &rp);
+				ScopedHookTex readableGuard(gpu, readable);
+				Assert::IsNotNull(readable);
 				pl_tex_blit_params bp{}; bp.src = out.planes[0].texture; bp.dst = readable;
 				pl_tex_blit(gpu, &bp);
 				values.assign(static_cast<size_t>(m) * m, 0.0f);
@@ -388,8 +434,6 @@ namespace VideoProcessorTest
 				Assert::IsTrue(pl_tex_download(gpu, &d));
 				for (size_t i = 0; i < values.size(); ++i)
 					values[i] = readable->params.format->type == PL_FMT_FLOAT ? HalfBits(raw[i]) : raw[i] / 65535.0f;
-				pl_tex_destroy(gpu, &readable);
-				rebase.Release(gpu);
 			};
 			struct Result { double textRms, pictureRms, worstOvershoot; long halo; };
 			auto measure = [&](const std::vector<float>& rebased) {
@@ -455,8 +499,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(rp.worstOvershoot <= derivedMax2dGibbsOvershoot,
 				L"polar fallback overshoot must stay within the derived 2D Lanczos-3 positive-tap Gibbs bound");
 			Assert::IsTrue(ri.pictureRms < rp.pictureRms, L"the picture: the inverse still the closer");
-			pl_tex_destroy(gpu, &lumaTex);
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		TEST_METHOD(SourceRebaseOneAxisScalesThatAxisOnly)
@@ -468,6 +510,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedHookDispatch dispatchGuard(dispatch);
+			Assert::IsNotNull(dispatch);
 			const int W = 1024, H = 512, h = 256;
 			// Horizontal: 4K-class detail (0.35 cycles per pixel); vertical: smooth (an upscale's content).
 			auto fine = [](int x) { return 0.12 * std::sin(2.0 * 3.14159265358979 * 0.35 * x); };
@@ -479,12 +523,14 @@ namespace VideoProcessorTest
 			pl_tex_params lp{};
 			lp.w = W; lp.h = H; lp.format = pl_find_named_fmt(gpu, "r16"); lp.sampleable = true; lp.initial_data = luma.data();
 			pl_tex lumaTex = pl_tex_create(gpu, &lp);
+			ScopedHookTex lumaTexGuard(gpu, lumaTex);
 			Assert::IsTrue(lumaTex != nullptr);
 			pl_frame source{};
 			source.num_planes = 1;
 			source.planes[0].texture = lumaTex; source.planes[0].components = 1; source.planes[0].component_mapping[0] = PL_CHANNEL_Y;
 			source.crop = { 0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H) };
 			SourceRebase::Module rebase;
+			ScopedHookRebase rebaseGuard(gpu, rebase);
 			pl_frame out{};
 			Assert::IsTrue(rebase.Apply(gpu, dispatch, source, 1.0, 0.5, out), ExtendedRangeGpuProbe::ToWide(rebase.LastError()).c_str());
 			Assert::AreEqual(W, out.planes[0].texture->params.w, L"the width untouched");
@@ -494,6 +540,8 @@ namespace VideoProcessorTest
 			pl_tex_params rp{};
 			rp.w = W; rp.h = h; rp.format = out.planes[0].texture->params.format; rp.host_readable = true; rp.blit_dst = true;
 			pl_tex readable = pl_tex_create(gpu, &rp);
+			ScopedHookTex readableGuard(gpu, readable);
+			Assert::IsNotNull(readable);
 			pl_tex_blit_params bp{}; bp.src = out.planes[0].texture; bp.dst = readable;
 			pl_tex_blit(gpu, &bp);
 			std::vector<float> values(static_cast<size_t>(W) * h);
@@ -534,10 +582,6 @@ namespace VideoProcessorTest
 			Logger::WriteMessage(line);
 			Assert::IsTrue(worstMean < 0.01, L"the vertical picture restored at the re-based height");
 			Assert::IsTrue(worstAmplitude > 0.98, L"the fine horizontal detail untouched (no filtering across)");
-			pl_tex_destroy(gpu, &lumaTex);
-			pl_tex_destroy(gpu, &readable);
-			rebase.Release(gpu);
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		TEST_METHOD(SourceRebaseRestoresAnUpscaledSourceAndKeepsTheCropEdge)
@@ -574,6 +618,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedHookDispatch dispatchGuard(dispatch);
+			Assert::IsNotNull(dispatch);
 			const int W = 3840, H = 2160, w = 1920, h = 1080;
 			// A smooth 1080p picture (a few cycles each way), and the same picture
 			// sampled at 4K - what an upstream upscaler would have produced from it -
@@ -595,6 +641,8 @@ namespace VideoProcessorTest
 			pl_tex_params cp = lp;
 			cp.w = W / 2; cp.h = H / 2; cp.format = pl_find_named_fmt(gpu, "rg16"); cp.initial_data = chroma4k.data();
 			pl_tex lumaTex = pl_tex_create(gpu, &lp), chromaTex = pl_tex_create(gpu, &cp);
+			ScopedHookTex lumaTexGuard(gpu, lumaTex);
+			ScopedHookTex chromaTexGuard(gpu, chromaTex);
 			Assert::IsTrue(lumaTex && chromaTex, L"source planes");
 			pl_frame source{};
 			source.num_planes = 2;
@@ -604,6 +652,7 @@ namespace VideoProcessorTest
 			source.crop = { 0.0f, static_cast<float>(bar4k), static_cast<float>(W), static_cast<float>(H - bar4k) };
 
 			SourceRebase::Module rebase;
+			ScopedHookRebase rebaseGuard(gpu, rebase);
 			pl_frame out{};
 			Assert::IsTrue(rebase.Apply(gpu, dispatch, source, 0.5, out), ExtendedRangeGpuProbe::ToWide(rebase.LastError()).c_str());
 			Assert::AreEqual(w, out.planes[0].texture->params.w);
@@ -622,6 +671,7 @@ namespace VideoProcessorTest
 			rp.w = w; rp.h = h; rp.format = out.planes[0].texture->params.format;
 			rp.host_readable = true; rp.blit_dst = true;
 			pl_tex readable = pl_tex_create(gpu, &rp);
+			ScopedHookTex readableGuard(gpu, readable);
 			Assert::IsTrue(readable != nullptr, L"readable copy");
 			pl_tex_blit_params bp{};
 			bp.src = out.planes[0].texture; bp.dst = readable;
@@ -684,12 +734,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(barLobeWorst < 0.5 / 255.0, L"the polar outer-lobe band stays within 0.5 8-bit code of black");
 			Assert::IsTrue(cropBelow <= 4.0 / 4095.0, L"anti-ringing: nothing undershoots black inside the crop beyond 4/4095");
 			Assert::IsTrue(outsideBelow < 2.0 / 255.0, L"ringing outside the crop (never shown) stays under 2 8-bit codes");
-
-			pl_tex_destroy(gpu, &lumaTex);
-			pl_tex_destroy(gpu, &chromaTex);
-			pl_tex_destroy(gpu, &readable);
-			rebase.Release(gpu);
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		TEST_METHOD(SourceRebaseNeverRingsIntoTheBarsInAnyVariant)
@@ -703,6 +747,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedHookDispatch dispatchGuard(dispatch);
+			Assert::IsNotNull(dispatch);
 			const int w = 1920, h = 1080, W = 3840, H = 2160, bar = 138;
 			const KernelInverse::Candidate& lanczos = KernelInverse::Candidates()[static_cast<size_t>(KernelInverse::Find("lanczos3"))];
 			// One plane: the 1080-class picture with bars, upscaled 2x separably.
@@ -735,6 +781,8 @@ namespace VideoProcessorTest
 			pl_tex_params cp = lp;
 			cp.w = W / 2; cp.h = H / 2; cp.format = pl_find_named_fmt(gpu, "rg16"); cp.initial_data = chroma.data();
 			pl_tex lumaTex = pl_tex_create(gpu, &lp), chromaTex = pl_tex_create(gpu, &cp);
+			ScopedHookTex lumaTexGuard(gpu, lumaTex);
+			ScopedHookTex chromaTexGuard(gpu, chromaTex);
 			Assert::IsTrue(lumaTex && chromaTex);
 			pl_frame source{};
 			source.num_planes = 2;
@@ -746,6 +794,8 @@ namespace VideoProcessorTest
 				pl_tex_params rp{};
 				rp.w = tex->params.w; rp.h = tex->params.h; rp.format = tex->params.format; rp.host_readable = true; rp.blit_dst = true;
 				pl_tex readable = pl_tex_create(gpu, &rp);
+				ScopedHookTex readableGuard(gpu, readable);
+				Assert::IsNotNull(readable);
 				pl_tex_blit_params bp{}; bp.src = tex; bp.dst = readable;
 				pl_tex_blit(gpu, &bp);
 				const size_t n = static_cast<size_t>(rp.w) * rp.h * components;
@@ -754,7 +804,6 @@ namespace VideoProcessorTest
 				Assert::IsTrue(pl_tex_download(gpu, &d));
 				values.resize(n);
 				for (size_t i = 0; i < n; ++i) values[i] = readable->params.format->type == PL_FMT_FLOAT ? HalfBits(raw[i]) : raw[i] / 65535.0f;
-				pl_tex_destroy(gpu, &readable);
 			};
 			struct Variant { const char* name; double fx, fy; bool separable; int kernel; };
 			const Variant variants[] = {
@@ -768,6 +817,7 @@ namespace VideoProcessorTest
 			for (const Variant& v : variants)
 			{
 				SourceRebase::Module rebase;
+				ScopedHookRebase rebaseGuard(gpu, rebase);
 				rebase.separable = v.separable;
 				rebase.SetKernel(v.kernel);
 				pl_frame out{};
@@ -804,11 +854,7 @@ namespace VideoProcessorTest
 					v.name, barY * 255.0, barC * 255.0, belowY * 255.0);
 				Logger::WriteMessage(line);
 				if (barY > 0.5 / 255.0 || barC > 0.5 / 255.0 || belowY > 0.25 / 255.0) ++failures;
-				rebase.Release(gpu);
 			}
-			pl_tex_destroy(gpu, &lumaTex);
-			pl_tex_destroy(gpu, &chromaTex);
-			pl_dispatch_destroy(&dispatch);
 			Assert::AreEqual(0, failures, L"no re-base variant rings into the bars or below black inside the crop");
 		}
 
@@ -904,6 +950,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedHookDispatch dispatchGuard(dispatch);
+			Assert::IsNotNull(dispatch);
 
 			pl_tex_params lp{};
 			lp.w = N; lp.h = N;
@@ -912,6 +960,7 @@ namespace VideoProcessorTest
 			lp.initial_data = lumaRaw.data();
 			Assert::IsNotNull(lp.format, L"r16 source format must be available");
 			pl_tex lumaTex = pl_tex_create(gpu, &lp);
+			ScopedHookTex lumaTexGuard(gpu, lumaTex);
 			Assert::IsNotNull(lumaTex, L"r16 source texture creation");
 
 			pl_frame source{};
@@ -922,6 +971,7 @@ namespace VideoProcessorTest
 			source.crop = { 0.0f, 0.0f, static_cast<float>(N), static_cast<float>(N) };
 
 			SourceRebase::Module rebase;
+			ScopedHookRebase rebaseGuard(gpu, rebase);
 			rebase.SetKernel(k);
 			pl_frame out{};
 			const bool applied = rebase.Apply(gpu, dispatch, source, 0.5, out);
@@ -941,9 +991,6 @@ namespace VideoProcessorTest
 				}
 				DownloadRebasedPlane(gpu, out.planes[0].texture, 1, gpuOut);
 			}
-			pl_tex_destroy(gpu, &lumaTex);
-			rebase.Release(gpu);
-			pl_dispatch_destroy(&dispatch);
 
 			Assert::IsTrue(applied, ExtendedRangeGpuProbe::ToWide(applyErr).c_str());
 			Assert::IsTrue(kernelUsed, L"kernel-inverse 2-pass path must execute");
@@ -1103,6 +1150,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedHookDispatch dispatchGuard(dispatch);
+			Assert::IsNotNull(dispatch);
 
 			pl_tex_params lp{};
 			lp.w = 2 * N; lp.h = 2 * N;
@@ -1116,7 +1165,9 @@ namespace VideoProcessorTest
 			cp.initial_data = chromaRaw.data();
 			Assert::IsTrue(lp.format != nullptr && cp.format != nullptr, L"r16/rg16 source formats must be available");
 			pl_tex lumaTex = pl_tex_create(gpu, &lp);
+			ScopedHookTex lumaTexGuard(gpu, lumaTex);
 			pl_tex chromaTex = pl_tex_create(gpu, &cp);
+			ScopedHookTex chromaTexGuard(gpu, chromaTex);
 			Assert::IsTrue(lumaTex != nullptr && chromaTex != nullptr, L"source planes creation");
 
 			pl_frame source{};
@@ -1131,6 +1182,7 @@ namespace VideoProcessorTest
 			source.crop = { 0.0f, 0.0f, static_cast<float>(2 * N), static_cast<float>(2 * N) };
 
 			SourceRebase::Module rebase;
+			ScopedHookRebase rebaseGuard(gpu, rebase);
 			rebase.separable = true; // explicit: exercises the 2-pass separableTemp path on plane 1
 			pl_frame out{};
 			const bool applied = rebase.Apply(gpu, dispatch, source, 0.5, out);
@@ -1162,10 +1214,6 @@ namespace VideoProcessorTest
 				}
 				DownloadRebasedPlane(gpu, out.planes[1].texture, 2, gpuChroma);
 			}
-			pl_tex_destroy(gpu, &lumaTex);
-			pl_tex_destroy(gpu, &chromaTex);
-			rebase.Release(gpu);
-			pl_dispatch_destroy(&dispatch);
 
 			Assert::IsTrue(applied, ExtendedRangeGpuProbe::ToWide(applyErr).c_str());
 			Assert::IsTrue(rebase.FormatNote().empty(),
@@ -1446,6 +1494,7 @@ namespace VideoProcessorTest
 			rp.host_readable = true;
 			rp.blit_dst = true;
 			pl_tex readable = pl_tex_create(gpu, &rp);
+			ScopedHookTex readableGuard(gpu, readable);
 			Assert::IsNotNull(readable, L"readable copy texture");
 			pl_tex_blit_params bp{};
 			bp.src = tex;
@@ -1488,10 +1537,8 @@ namespace VideoProcessorTest
 			}
 			else
 			{
-				pl_tex_destroy(gpu, &readable);
 				Assert::Fail(L"unexpected re-based plane texture format");
 			}
-			pl_tex_destroy(gpu, &readable);
 			Assert::IsTrue(downloaded, L"download re-based plane");
 		}
 
@@ -1504,6 +1551,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedHookDispatch dispatchGuard(dispatch);
 			Assert::IsNotNull(dispatch);
 
 			const pl_fmt r16 = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, PL_FMT_CAP_SAMPLEABLE);
@@ -1522,9 +1570,11 @@ namespace VideoProcessorTest
 			pl_tex_params yp{};
 			yp.w = srcW; yp.h = srcH; yp.format = r16; yp.sampleable = true; yp.initial_data = yData.data();
 			pl_tex yTex = pl_tex_create(gpu, &yp);
+			ScopedHookTex yTexGuard(gpu, yTex);
 			pl_tex_params cp{};
 			cp.w = srcW / 2; cp.h = srcH / 2; cp.format = rg16; cp.sampleable = true; cp.initial_data = uvData.data();
 			pl_tex uvTex = pl_tex_create(gpu, &cp);
+			ScopedHookTex uvTexGuard(gpu, uvTex);
 			Assert::IsNotNull(yTex);
 			Assert::IsNotNull(uvTex);
 
@@ -1540,6 +1590,7 @@ namespace VideoProcessorTest
 			src.repr.levels = PL_COLOR_LEVELS_LIMITED;
 
 			SourceRebase::Module rebase;
+			ScopedHookRebase rebaseGuard(gpu, rebase);
 			pl_frame out{};
 			Assert::IsTrue(rebase.Apply(gpu, dispatch, src, reqFactor, out));
 
@@ -1557,11 +1608,6 @@ namespace VideoProcessorTest
 				L"SourceRebase must scale chroma shift_y by exact rounded actualFy (outLumaH / srcLumaH)");
 			Assert::IsTrue(std::fabs(out.planes[1].shift_x - unroundedShiftX) > 4e-4f,
 				L"Negative control: rounded actualFx differs measurably (>4e-4 px) from unrounded reqFactor on 302->201 rebase");
-
-			rebase.Release(gpu);
-			pl_tex_destroy(gpu, &uvTex);
-			pl_tex_destroy(gpu, &yTex);
-			pl_dispatch_destroy(&dispatch);
 		}
 	};
 
@@ -1589,9 +1635,6 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
-			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
-			Assert::IsNotNull(dispatch);
-
 			struct ScopedRebaseCleanup
 			{
 				pl_gpu gpu = nullptr;
@@ -1611,7 +1654,9 @@ namespace VideoProcessorTest
 				}
 			} cleanup;
 			cleanup.gpu = gpu;
-			cleanup.dispatch = dispatch;
+			cleanup.dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			pl_dispatch dispatch = cleanup.dispatch;
+			Assert::IsNotNull(dispatch);
 
 			const pl_fmt fmtR16 = pl_find_named_fmt(gpu, "r16");
 			const pl_fmt fmtRgba32f = pl_find_named_fmt(gpu, "rgba32f");
@@ -1646,8 +1691,8 @@ namespace VideoProcessorTest
 			tp.w = 960; tp.h = 540; tp.format = fmtRgba32f;
 			tp.renderable = true; tp.blit_dst = true; tp.host_readable = true;
 			pl_tex targetTex = pl_tex_create(gpu, &tp);
-			Assert::IsNotNull(targetTex);
 			cleanup.textures.push_back(targetTex);
+			Assert::IsNotNull(targetTex);
 
 			auto measureMarkerAspect = [&](const pl_frame& srcFrame, const AlphaSourceCrop::PresentationRect& dstPic,
 				double lens, double& outPhysicalMarkerAspect, double& outInsideMin)
@@ -1717,8 +1762,8 @@ namespace VideoProcessorTest
 				pl_tex_params sp{};
 				sp.w = W; sp.h = H; sp.format = fmtR16; sp.sampleable = true; sp.initial_data = luma.data();
 				pl_tex srcTex = pl_tex_create(gpu, &sp);
-				Assert::IsNotNull(srcTex);
 				cleanup.textures.push_back(srcTex);
+				Assert::IsNotNull(srcTex);
 
 				pl_frame native{};
 				native.num_planes = 1;
@@ -1735,6 +1780,7 @@ namespace VideoProcessorTest
 				{
 					const double fx = factors[fi][0], fy = factors[fi][1];
 					pl_frame drawnFrame = native;
+					double actualFx = 1.0, actualFy = 1.0;
 					if (fx >= 1.0 && fy >= 1.0)
 					{
 						pl_frame untouched{};
@@ -1749,13 +1795,16 @@ namespace VideoProcessorTest
 							L"SourceRebase::Module::Apply must scale plane width by Scaled(W, fx)");
 						Assert::AreEqual(SourceRebase::Scaled(H, fy), drawnFrame.planes[0].texture->params.h,
 							L"SourceRebase::Module::Apply must scale plane height by Scaled(H, fy)");
-						// Non-tautological check on the REAL production crop written by SourceRebase::Module::Apply:
-						Assert::AreEqual(static_cast<float>(native.crop.x0 * fx), drawnFrame.crop.x0, 1e-4f);
-						Assert::AreEqual(static_cast<float>(native.crop.y0 * fy), drawnFrame.crop.y0, 1e-4f);
-						Assert::AreEqual(static_cast<float>(native.crop.x1 * fx), drawnFrame.crop.x1, 1e-4f);
-						Assert::AreEqual(static_cast<float>(native.crop.y1 * fy), drawnFrame.crop.y1, 1e-4f);
-						Assert::AreEqual(nativeAspect * (fx / fy), static_cast<double>(pl_rect2df_aspect(&drawnFrame.crop)), 1e-5,
-							L"real re-based pl_frame::crop aspect must reflect per-axis factors fx/fy");
+						// Non-tautological check on the REAL production crop written by SourceRebase::Module::Apply
+						// (SourceRebase.cpp:1006-1027 scales crop by integer-rounded actualFx/actualFy):
+						actualFx = static_cast<double>(SourceRebase::Scaled(W, fx)) / static_cast<double>(W);
+						actualFy = static_cast<double>(SourceRebase::Scaled(H, fy)) / static_cast<double>(H);
+						Assert::AreEqual(static_cast<float>(native.crop.x0 * actualFx), drawnFrame.crop.x0, 1e-4f);
+						Assert::AreEqual(static_cast<float>(native.crop.y0 * actualFy), drawnFrame.crop.y0, 1e-4f);
+						Assert::AreEqual(static_cast<float>(native.crop.x1 * actualFx), drawnFrame.crop.x1, 1e-4f);
+						Assert::AreEqual(static_cast<float>(native.crop.y1 * actualFy), drawnFrame.crop.y1, 1e-4f);
+						Assert::AreEqual(nativeAspect * (actualFx / actualFy), static_cast<double>(pl_rect2df_aspect(&drawnFrame.crop)), 1e-5,
+							L"real re-based pl_frame::crop aspect must reflect per-axis integer-rounded factors actualFx/actualFy");
 					}
 
 					for (const double lens : lenses)
@@ -1796,7 +1845,8 @@ namespace VideoProcessorTest
 								Assert::IsTrue(std::fabs(refitAspect - pw / ph) > 0.15,
 									L"negative control: FitPicture after asymmetric re-base must double-apply axis factor");
 							else
-								Assert::AreEqual(pw / ph, refitAspect, 1e-5);
+								Assert::AreEqual((pw / ph) * (actualFx / actualFy), refitAspect, 1e-5,
+									L"symmetric re-base refit aspect must equal exact integer-rounded (pw / ph) * (actualFx / actualFy)");
 						}
 					}
 
@@ -2009,6 +2059,247 @@ namespace VideoProcessorTest
 			Assert::IsTrue(flippedOut.crop.x0 > flippedOut.crop.x1 && flippedOut.crop.y0 > flippedOut.crop.y1,
 				L"F-09: flipped-crop sign orientation must be preserved");
 			Assert::IsTrue(flippedOut.crop.x0 <= static_cast<float>(flippedOut.planes[0].texture->params.w));
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ActivePictureUnclampedNegativeControlBleedsBarsIntoActiveBorder)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ActivePictureUnclampedNegativeControlBleedsBarsIntoActiveBorder)
+		{
+			// AUD04-T39: Run ClearActivePicture() at (0.5, 0.5) on the exact same letterboxed src texture
+			// as SetActivePicture({0, 20, 192, 88}), proving unclamped Lanczos bleeds black bars > 0.05 into y=10.
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"WARP device");
+			pl_gpu gpu = fixture.Gpu();
+			struct ScopedDispatch
+			{
+				pl_dispatch d = nullptr;
+				~ScopedDispatch() { if (d) pl_dispatch_destroy(&d); }
+			} dispatch{ pl_dispatch_create(fixture.Log(), gpu) };
+			Assert::IsNotNull(dispatch.d);
+
+			struct ScopedTex
+			{
+				pl_gpu g = nullptr;
+				pl_tex t = nullptr;
+				~ScopedTex() { if (t) pl_tex_destroy(g, &t); }
+			};
+
+			const int W = 192, H = 108, barTop = 21, barBot = 87;
+			std::vector<uint16_t> yData(static_cast<size_t>(W) * H, 0u);
+			for (int y = barTop; y < barBot; ++y)
+				for (int x = 0; x < W; ++x)
+					yData[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(std::lround(0.8 * 65535.0));
+
+			const int cw = W / 2, ch = H / 2;
+			std::vector<uint16_t> uvData(static_cast<size_t>(cw) * ch * 2, static_cast<uint16_t>(32768u));
+			for (int y = barTop / 2; y < barBot / 2; ++y)
+				for (int x = 0; x < cw; ++x)
+				{
+					uvData[(static_cast<size_t>(y) * cw + x) * 2 + 0] = static_cast<uint16_t>(std::lround(0.85 * 65535.0));
+					uvData[(static_cast<size_t>(y) * cw + x) * 2 + 1] = static_cast<uint16_t>(std::lround(0.15 * 65535.0));
+				}
+
+			pl_tex_params yp{};
+			yp.w = W; yp.h = H; yp.format = pl_find_named_fmt(gpu, "r16"); yp.sampleable = true; yp.initial_data = yData.data();
+			ScopedTex yTex{ gpu, pl_tex_create(gpu, &yp) };
+			pl_tex_params uvp{};
+			uvp.w = cw; uvp.h = ch; uvp.format = pl_find_named_fmt(gpu, "rg16"); uvp.sampleable = true; uvp.initial_data = uvData.data();
+			ScopedTex uvTex{ gpu, pl_tex_create(gpu, &uvp) };
+			Assert::IsTrue(yTex.t && uvTex.t);
+
+			pl_frame src{};
+			src.num_planes = 2;
+			src.planes[0].texture = yTex.t; src.planes[0].components = 1; src.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			src.planes[1].texture = uvTex.t; src.planes[1].components = 2;
+			src.planes[1].component_mapping[0] = PL_CHANNEL_CB; src.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+			src.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			src.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			src.color = pl_color_space_bt709;
+			src.crop = { 0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H) };
+
+			auto downloadU16 = [&](pl_tex t) {
+				pl_tex_params rp{};
+				rp.w = t->params.w; rp.h = t->params.h; rp.format = t->params.format; rp.host_readable = true; rp.blit_dst = true;
+				ScopedTex rd{ gpu, pl_tex_create(gpu, &rp) };
+				Assert::IsNotNull(rd.t);
+				pl_tex_blit_params bp{}; bp.src = t; bp.dst = rd.t;
+				pl_tex_blit(gpu, &bp);
+				std::vector<uint16_t> buf(static_cast<size_t>(rp.w) * rp.h * t->params.format->num_components);
+				pl_tex_transfer_params tp{}; tp.tex = rd.t; tp.ptr = buf.data();
+				Assert::IsTrue(pl_tex_download(gpu, &tp));
+				return buf;
+			};
+
+			SourceRebase::Module rebase;
+			struct ScopedRebase { pl_gpu g; SourceRebase::Module* m; ~ScopedRebase() { if (m && g) m->Release(g); } } guard{ gpu, &rebase };
+
+			rebase.SetActivePicture({ 0.0f, static_cast<float>(barTop), static_cast<float>(W), static_cast<float>(barBot) });
+			pl_frame clampedOut{};
+			Assert::IsTrue(rebase.Apply(gpu, dispatch.d, src, 0.5, 0.5, clampedOut));
+			const std::vector<uint16_t> clampedY = downloadU16(clampedOut.planes[0].texture);
+			const int outW = clampedOut.planes[0].texture->params.w;
+			const double clampedBorderY = clampedY[static_cast<size_t>(barTop / 2) * outW + outW / 2] / 65535.0;
+			Assert::AreEqual(0.8, clampedBorderY, 0.01);
+
+			rebase.ClearActivePicture();
+			pl_frame unclampedOut{};
+			Assert::IsTrue(rebase.Apply(gpu, dispatch.d, src, 0.5, 0.5, unclampedOut));
+			const std::vector<uint16_t> unclampedY = downloadU16(unclampedOut.planes[0].texture);
+			const double unclampedBorderY = unclampedY[static_cast<size_t>(barTop / 2) * outW + outW / 2] / 65535.0;
+			Assert::IsTrue(std::fabs(unclampedBorderY - 0.8) > 0.05,
+				L"negative control: ClearActivePicture() at (0.5, 0.5) must bleed black bar > 0.05 into active border");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(OneAxisClampedLanczosKernelInverseAndSubtitleBarComposite)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OneAxisClampedLanczosKernelInverseAndSubtitleBarComposite)
+		{
+			// AUD04-G04: Verify 1-axis Lanczos1DClampedPass ((1.0, 0.5) and (0.5, 1.0)), SetKernel(0)
+			// KernelInverse active-rect clamping, and COMPOSITE_ACTIVE_BARS_BODY preserving a bright
+			// bottom-bar OSD/subtitle glyph (> 0.85 luma) while eliminating active-border bar ringing.
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"WARP device");
+			pl_gpu gpu = fixture.Gpu();
+			struct ScopedDispatch
+			{
+				pl_dispatch d = nullptr;
+				~ScopedDispatch() { if (d) pl_dispatch_destroy(&d); }
+			} dispatch{ pl_dispatch_create(fixture.Log(), gpu) };
+			Assert::IsNotNull(dispatch.d);
+
+			struct ScopedTex
+			{
+				pl_gpu g = nullptr;
+				pl_tex t = nullptr;
+				~ScopedTex() { if (t) pl_tex_destroy(g, &t); }
+			};
+
+			auto downloadU16 = [&](pl_tex t) {
+				pl_tex_params rp{};
+				rp.w = t->params.w; rp.h = t->params.h; rp.format = t->params.format; rp.host_readable = true; rp.blit_dst = true;
+				ScopedTex rd{ gpu, pl_tex_create(gpu, &rp) };
+				Assert::IsNotNull(rd.t);
+				pl_tex_blit_params bp{}; bp.src = t; bp.dst = rd.t;
+				pl_tex_blit(gpu, &bp);
+				std::vector<uint16_t> buf(static_cast<size_t>(rp.w) * rp.h * t->params.format->num_components);
+				pl_tex_transfer_params tp{}; tp.tex = rd.t; tp.ptr = buf.data();
+				Assert::IsTrue(pl_tex_download(gpu, &tp));
+				return buf;
+			};
+
+			const int W = 192, H = 108, cw = W / 2, ch = H / 2;
+			const int barTop = 21, barBot = 87;
+			std::vector<uint16_t> yLetter(static_cast<size_t>(W) * H, 0u);
+			for (int y = barTop; y < barBot; ++y)
+				for (int x = 0; x < W; ++x)
+					yLetter[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(std::lround(0.8 * 65535.0));
+			// Bright OSD/subtitle block inside bottom black bar [94..102) x [64..128).
+			for (int y = 94; y < 102; ++y)
+				for (int x = 64; x < 128; ++x)
+					yLetter[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(std::lround(0.95 * 65535.0));
+
+			std::vector<uint16_t> uvLetter(static_cast<size_t>(cw) * ch * 2, static_cast<uint16_t>(32768u));
+			for (int y = barTop / 2; y < barBot / 2; ++y)
+				for (int x = 0; x < cw; ++x)
+				{
+					uvLetter[(static_cast<size_t>(y) * cw + x) * 2 + 0] = static_cast<uint16_t>(std::lround(0.85 * 65535.0));
+					uvLetter[(static_cast<size_t>(y) * cw + x) * 2 + 1] = static_cast<uint16_t>(std::lround(0.15 * 65535.0));
+				}
+
+			pl_tex_params yp{};
+			yp.w = W; yp.h = H; yp.format = pl_find_named_fmt(gpu, "r16"); yp.sampleable = true; yp.initial_data = yLetter.data();
+			ScopedTex yLetterTex{ gpu, pl_tex_create(gpu, &yp) };
+			pl_tex_params uvp{};
+			uvp.w = cw; uvp.h = ch; uvp.format = pl_find_named_fmt(gpu, "rg16"); uvp.sampleable = true; uvp.initial_data = uvLetter.data();
+			ScopedTex uvLetterTex{ gpu, pl_tex_create(gpu, &uvp) };
+			Assert::IsTrue(yLetterTex.t && uvLetterTex.t);
+
+			pl_frame srcLetter{};
+			srcLetter.num_planes = 2;
+			srcLetter.planes[0].texture = yLetterTex.t; srcLetter.planes[0].components = 1; srcLetter.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			srcLetter.planes[1].texture = uvLetterTex.t; srcLetter.planes[1].components = 2;
+			srcLetter.planes[1].component_mapping[0] = PL_CHANNEL_CB; srcLetter.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+			srcLetter.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			srcLetter.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			srcLetter.color = pl_color_space_bt709;
+			srcLetter.crop = { 0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H) };
+
+			SourceRebase::Module rebase;
+			struct ScopedRebase { pl_gpu g; SourceRebase::Module* m; ~ScopedRebase() { if (m && g) m->Release(g); } } guard{ gpu, &rebase };
+
+			// 1) 1-axis vertical Lanczos1DClampedPass (1.0, 0.5) vs ClearActivePicture() negative control.
+			rebase.SetKernel(-1);
+			rebase.SetActivePicture({ 0.0f, static_cast<float>(barTop), static_cast<float>(W), static_cast<float>(barBot) });
+			pl_frame out1DY{};
+			Assert::IsTrue(rebase.Apply(gpu, dispatch.d, srcLetter, 1.0, 0.5, out1DY));
+			const std::vector<uint16_t> y1D = downloadU16(out1DY.planes[0].texture);
+			Assert::AreEqual(0.8, y1D[static_cast<size_t>(barTop / 2) * W + W / 2] / 65535.0, 0.01,
+				L"1-axis (1.0, 0.5) clamped Lanczos must preserve active border y=10");
+			Assert::AreEqual(0.95, y1D[static_cast<size_t>(49) * W + W / 2] / 65535.0, 0.05,
+				L"1-axis (1.0, 0.5) clamped Lanczos must preserve bottom-bar subtitle glyph");
+			rebase.ClearActivePicture();
+			pl_frame out1DYBleed{};
+			Assert::IsTrue(rebase.Apply(gpu, dispatch.d, srcLetter, 1.0, 0.5, out1DYBleed));
+			const std::vector<uint16_t> y1DBleed = downloadU16(out1DYBleed.planes[0].texture);
+			Assert::IsTrue(std::fabs(y1DBleed[static_cast<size_t>(barTop / 2) * W + W / 2] / 65535.0 - 0.8) > 0.05,
+				L"1-axis (1.0, 0.5) negative control must bleed bar into active border");
+
+			// 2) COMPOSITE_ACTIVE_BARS_BODY at (0.5, 0.5) polar EWA: preserves bright bottom-bar subtitle (> 0.85) + clean border.
+			rebase.SetActivePicture({ 0.0f, static_cast<float>(barTop), static_cast<float>(W), static_cast<float>(barBot) });
+			pl_frame outComp{};
+			Assert::IsTrue(rebase.Apply(gpu, dispatch.d, srcLetter, 0.5, 0.5, outComp));
+			const int compW = outComp.planes[0].texture->params.w;
+			const std::vector<uint16_t> yComp = downloadU16(outComp.planes[0].texture);
+			Assert::AreEqual(0.8, yComp[static_cast<size_t>(barTop / 2) * compW + compW / 2] / 65535.0, 0.01,
+				L"COMPOSITE_ACTIVE_BARS_BODY must eliminate active-border bar ringing");
+			Assert::IsTrue(yComp[static_cast<size_t>(49) * compW + compW / 2] / 65535.0 > 0.85,
+				L"COMPOSITE_ACTIVE_BARS_BODY must preserve bright bottom-bar subtitle glyph (> 0.85 luma)");
+			Assert::AreEqual(0.0, yComp[static_cast<size_t>(2) * compW + compW / 2] / 65535.0, 0.01,
+				L"top black bar must remain black");
+
+			// 3) SetKernel(0) KernelInverse active-rect clamping at (0.5, 0.5) + bottom-bar subtitle preservation.
+			rebase.SetKernel(0);
+			rebase.SetActivePicture({ 0.0f, static_cast<float>(barTop), static_cast<float>(W), static_cast<float>(barBot) });
+			pl_frame outInv{};
+			Assert::IsTrue(rebase.Apply(gpu, dispatch.d, srcLetter, 0.5, 0.5, outInv));
+			Assert::IsTrue(rebase.KernelUsed(), L"SetKernel(0) at (0.5, 0.5) must take KernelInverse path");
+			const std::vector<uint16_t> yInv = downloadU16(outInv.planes[0].texture);
+			Assert::AreEqual(0.8, yInv[static_cast<size_t>(barTop / 2) * compW + compW / 2] / 65535.0, 0.01,
+				L"KernelInverse active-rect clamping must preserve active border y=10");
+			Assert::IsTrue(yInv[static_cast<size_t>(49) * compW + compW / 2] / 65535.0 > 0.85,
+				L"KernelInverse bar domain must preserve bottom-bar subtitle glyph");
+
+			// 4) 1-axis horizontal Lanczos1DClampedPass (0.5, 1.0) on pillarboxed frame [25..167).
+			const int barLeft = 25, barRight = 167;
+			std::vector<uint16_t> yPillar(static_cast<size_t>(W) * H, 0u);
+			for (int y = 0; y < H; ++y)
+				for (int x = barLeft; x < barRight; ++x)
+					yPillar[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(std::lround(0.8 * 65535.0));
+			pl_tex_params ypp = yp;
+			ypp.initial_data = yPillar.data();
+			ScopedTex yPillarTex{ gpu, pl_tex_create(gpu, &ypp) };
+			Assert::IsNotNull(yPillarTex.t);
+			pl_frame srcPillar = srcLetter;
+			srcPillar.planes[0].texture = yPillarTex.t;
+
+			rebase.SetKernel(-1);
+			rebase.SetActivePicture({ static_cast<float>(barLeft), 0.0f, static_cast<float>(barRight), static_cast<float>(H) });
+			pl_frame out1DX{};
+			Assert::IsTrue(rebase.Apply(gpu, dispatch.d, srcPillar, 0.5, 1.0, out1DX));
+			const int out1DXW = out1DX.planes[0].texture->params.w;
+			const std::vector<uint16_t> y1DX = downloadU16(out1DX.planes[0].texture);
+			Assert::AreEqual(0.8, y1DX[static_cast<size_t>(H / 2) * out1DXW + barLeft / 2] / 65535.0, 0.01,
+				L"1-axis (0.5, 1.0) clamped Lanczos must preserve active left border x=12");
+			Assert::AreEqual(0.0, y1DX[static_cast<size_t>(H / 2) * out1DXW + 2] / 65535.0, 0.01,
+				L"1-axis (0.5, 1.0) left pillarbox bar must stay black");
+			rebase.ClearActivePicture();
+			pl_frame out1DXBleed{};
+			Assert::IsTrue(rebase.Apply(gpu, dispatch.d, srcPillar, 0.5, 1.0, out1DXBleed));
+			const std::vector<uint16_t> y1DXBleed = downloadU16(out1DXBleed.planes[0].texture);
+			Assert::IsTrue(std::fabs(y1DXBleed[static_cast<size_t>(H / 2) * out1DXW + barLeft / 2] / 65535.0 - 0.8) > 0.05,
+				L"1-axis (0.5, 1.0) negative control must bleed pillarbox bar into active border");
 		}
 	};
 }

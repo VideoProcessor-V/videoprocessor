@@ -52,6 +52,28 @@ namespace P3CpuConcurrencyTestsNs
 		return word != 0u && tag == expectedTag && chk == wantChk;
 	}
 
+	struct TlsFrameResetGuard
+	{
+		~TlsFrameResetGuard() { Vpv::Hub::ResetThisThreadFrameForTesting(); }
+	};
+
+	struct StopAndJoinGuard
+	{
+		std::atomic<bool>* start = nullptr;
+		std::atomic<bool>* stop = nullptr;
+		std::vector<std::thread> threads;
+		StopAndJoinGuard(std::atomic<bool>* st, std::atomic<bool>* sp) : start(st), stop(sp) {}
+		~StopAndJoinGuard()
+		{
+			if (stop) stop->store(true, std::memory_order_release);
+			if (start) start->store(true, std::memory_order_release);
+			for (auto& t : threads)
+				if (t.joinable()) t.join();
+		}
+		StopAndJoinGuard(const StopAndJoinGuard&) = delete;
+		StopAndJoinGuard& operator=(const StopAndJoinGuard&) = delete;
+	};
+
 	// RAII cleanup guard (Rule 2): ensures process-wide ExtensionHub and CurrentFrame slots never leak across tests.
 	struct HubResetScope
 	{
@@ -331,8 +353,9 @@ namespace P3CpuConcurrencyTestsNs
 
 				std::atomic<bool> doneQuiet{ false };
 				std::atomic<uint64_t> quietViolations{ 0u };
+				StopAndJoinGuard quietPool(nullptr, &doneQuiet);
 
-				std::thread reader([&]() {
+				quietPool.threads.emplace_back([&]() {
 					while (!doneQuiet.load(std::memory_order_acquire))
 					{
 						for (size_t p = 0; p < kPinnedHosts; ++p)
@@ -376,7 +399,7 @@ namespace P3CpuConcurrencyTestsNs
 				}
 
 				doneQuiet.store(true, std::memory_order_release);
-				reader.join();
+				if (quietPool.threads[0].joinable()) quietPool.threads[0].join();
 				Assert::AreEqual(uint64_t(0), quietViolations.load(std::memory_order_relaxed),
 					W("COR-10 quiet pass " + std::to_string(quietPass) + " observed torn or spurious pathway read").c_str());
 				Assert::AreEqual(uint32_t(0), hub.PathwayRefusals());
@@ -396,9 +419,10 @@ namespace P3CpuConcurrencyTestsNs
 				std::atomic<bool> stopFlag{ false };
 				std::atomic<uint64_t> spuriousPinnedFalse{ 0u };
 				std::atomic<uint64_t> tornOrCrossHostBits{ 0u };
+				StopAndJoinGuard pool(&startFlag, &stopFlag);
 
 				// Writer 0: continuously rewrites fixBits on pinned Original=true hosts without ever turning Original off.
-				std::thread pinnedWriter([&]() {
+				pool.threads.emplace_back([&]() {
 					while (!startFlag.load(std::memory_order_acquire))
 						std::this_thread::yield();
 					uint32_t seq = 2u;
@@ -417,7 +441,7 @@ namespace P3CpuConcurrencyTestsNs
 				auto churnWriterFn = [&](size_t firstIdx, size_t endIdx, uint32_t seed) {
 					while (!startFlag.load(std::memory_order_acquire))
 						std::this_thread::yield();
-					for (uint32_t iter = 1u; iter <= 1500u; ++iter)
+					for (uint32_t iter = 1u; iter <= 1500u && !stopFlag.load(std::memory_order_relaxed); ++iter)
 					{
 						for (size_t h = firstIdx; h < endIdx; ++h)
 						{
@@ -441,13 +465,12 @@ namespace P3CpuConcurrencyTestsNs
 					}
 				};
 
-				std::thread churnWriterA(churnWriterFn, kPinnedHosts, kPinnedHosts + 6, 100u);
-				std::thread churnWriterB(churnWriterFn, kPinnedHosts + 6, kTotalHosts, 900u);
+				pool.threads.emplace_back(churnWriterFn, kPinnedHosts, kPinnedHosts + 6, 100u);
+				pool.threads.emplace_back(churnWriterFn, kPinnedHosts + 6, kTotalHosts, 900u);
 
-				std::vector<std::thread> readers;
 				for (int r = 0; r < 4; ++r)
 				{
-					readers.emplace_back([&, r]() {
+					pool.threads.emplace_back([&, r]() {
 						while (!startFlag.load(std::memory_order_acquire))
 							std::this_thread::yield();
 						uint64_t loop = 0u;
@@ -473,12 +496,11 @@ namespace P3CpuConcurrencyTestsNs
 				}
 
 				startFlag.store(true, std::memory_order_release);
-				churnWriterA.join();
-				churnWriterB.join();
+				if (pool.threads[1].joinable()) pool.threads[1].join();
+				if (pool.threads[2].joinable()) pool.threads[2].join();
 				stopFlag.store(true, std::memory_order_release);
-				pinnedWriter.join();
-				for (auto& t : readers)
-					t.join();
+				for (auto& t : pool.threads)
+					if (t.joinable()) t.join();
 
 				Assert::AreEqual(uint64_t(0), spuriousPinnedFalse.load(std::memory_order_relaxed),
 					W("COR-10 contention pass " + std::to_string(loadPass) + ": OriginalPathway spuriously returned false").c_str());
@@ -496,6 +518,7 @@ namespace P3CpuConcurrencyTestsNs
 			for (size_t i = 0; i < 8; ++i)
 				hosts[i] = &hostTags[i];
 			HubResetScope resetGuard(hosts, 8);
+			TlsFrameResetGuard mainTlsGuard;
 
 			auto verifyEntranceSnapshot = [](const Vpv::Hub::CurrentFrame& cf, const void* expectedHost, size_t expectedHostIdx) -> bool {
 				if (!cf.Valid())
@@ -524,10 +547,12 @@ namespace P3CpuConcurrencyTestsNs
 			for (int quietPass = 0; quietPass < 10; ++quietPass)
 			{
 				resetGuard.Clean();
+				TlsFrameResetGuard passTlsGuard;
 				std::atomic<bool> done{ false };
 				std::atomic<uint64_t> tears{ 0u };
+				StopAndJoinGuard quietPool(nullptr, &done);
 
-				std::thread reader([&]() {
+				quietPool.threads.emplace_back([&]() {
 					while (!done.load(std::memory_order_acquire))
 					{
 						if (!verifyEntranceSnapshot(Vpv::Hub::CurrentFrameOf(hosts[0]), hosts[0], 0u))
@@ -582,8 +607,9 @@ namespace P3CpuConcurrencyTestsNs
 					}
 				}
 
+				Vpv::Hub::ResetThisThreadFrameForTesting();
 				done.store(true, std::memory_order_release);
-				reader.join();
+				if (quietPool.threads[0].joinable()) quietPool.threads[0].join();
 				Assert::AreEqual(uint64_t(0), tears.load(std::memory_order_relaxed),
 					W("CurrentFrame quiet pass " + std::to_string(quietPass) + " observed torn snapshot").c_str());
 			}
@@ -595,12 +621,14 @@ namespace P3CpuConcurrencyTestsNs
 				std::atomic<bool> startFlag{ false };
 				std::atomic<bool> stopFlag{ false };
 				std::atomic<uint64_t> tears{ 0u };
+				StopAndJoinGuard pool(&startFlag, &stopFlag);
 
 				// Writer A: continuous Entrance updates + periodic ForgetCurrentFrame on hosts[0..2].
-				std::thread entranceWriter([&]() {
+				pool.threads.emplace_back([&]() {
+					TlsFrameResetGuard workerTlsGuard;
 					while (!startFlag.load(std::memory_order_acquire))
 						std::this_thread::yield();
-					for (int64_t iter = 1; iter <= 3000; ++iter)
+					for (int64_t iter = 1; iter <= 3000 && !stopFlag.load(std::memory_order_relaxed); ++iter)
 					{
 						const size_t hIdx = static_cast<size_t>(iter % 3);
 						const int64_t seq = iter * 10 + static_cast<int64_t>(hIdx);
@@ -618,11 +646,12 @@ namespace P3CpuConcurrencyTestsNs
 				});
 
 				// Writer B: dedicated render thread for hosts[3] exercising Begin(serial++) + Entrance + ForgetCurrentFrame.
-				std::thread lifecycleWriter([&]() {
+				pool.threads.emplace_back([&]() {
+					TlsFrameResetGuard workerTlsGuard;
 					while (!startFlag.load(std::memory_order_acquire))
 						std::this_thread::yield();
 					int64_t seq = 1;
-					for (int iter = 1; iter <= 2500; ++iter)
+					for (int iter = 1; iter <= 2500 && !stopFlag.load(std::memory_order_relaxed); ++iter)
 					{
 						RE::FrameContext cb;
 						cb.host = hosts[3];
@@ -648,10 +677,9 @@ namespace P3CpuConcurrencyTestsNs
 					Vpv::Hub::ResetThisThreadFrameForTesting();
 				});
 
-				std::vector<std::thread> readers;
 				for (int r = 0; r < 4; ++r)
 				{
-					readers.emplace_back([&]() {
+					pool.threads.emplace_back([&]() {
 						while (!startFlag.load(std::memory_order_acquire))
 							std::this_thread::yield();
 						while (!stopFlag.load(std::memory_order_acquire))
@@ -668,11 +696,11 @@ namespace P3CpuConcurrencyTestsNs
 				}
 
 				startFlag.store(true, std::memory_order_release);
-				entranceWriter.join();
-				lifecycleWriter.join();
+				if (pool.threads[0].joinable()) pool.threads[0].join();
+				if (pool.threads[1].joinable()) pool.threads[1].join();
 				stopFlag.store(true, std::memory_order_release);
-				for (auto& t : readers)
-					t.join();
+				for (auto& t : pool.threads)
+					if (t.joinable()) t.join();
 
 				Assert::AreEqual(uint64_t(0), tears.load(std::memory_order_relaxed),
 					W("CurrentFrame contention pass " + std::to_string(loadPass) + " observed torn snapshot").c_str());

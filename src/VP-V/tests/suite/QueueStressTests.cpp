@@ -429,19 +429,33 @@ namespace QueueStressTest
 			Pulldown::FilmClock clock;
 			clock.SetRobustAnchor(true);
 			clock.SetRebaseOnRateChange(true);
+			Pulldown::FilmClock noLateGuard;
+			noLateGuard.SetLateGuard(false);
+			noLateGuard.SetRobustAnchor(false);
+			noLateGuard.SetRebaseOnRateChange(false);
 			const double f = 24.0;
-			double last = -1.0;
+			const double burstAt = 10.0 + 104 / f + 0.6;
+			double last = -1.0, guardedPostBurstLate = 0.0, noLateGuardMaxLate = 0.0;
 			std::string text;
 			for (uint64_t n = 1; n < 200; ++n)
 			{
 				double arrival = 10.0 + n / f + 0.002;
-				if (n >= 100 && n <= 104) arrival = 10.0 + 104 / f + 0.6;   // delivered together, late
+				if (n >= 100 && n <= 104) arrival = burstAt;   // delivered together, late
 				const double t = clock.Time(n, arrival, f);
+				const double tNoGuard = noLateGuard.Time(n, arrival, f);
 				if (last >= 0.0 && t <= last)
 					text += Fmt("frame %llu at %.4f s after %.4f s; ", static_cast<unsigned long long>(n), t, last);
+				if (arrival > burstAt + 1.0 / f)
+				{
+					guardedPostBurstLate = (std::max)(guardedPostBurstLate, t - arrival);
+					noLateGuardMaxLate = (std::max)(noLateGuardMaxLate, tNoGuard - arrival);
+				}
 				last = t;
 			}
 			Assert::IsTrue(text.empty(), W("film clock ran backwards: " + text).c_str());
+			Assert::IsTrue(guardedPostBurstLate < 0.005, L"guarded FilmClock must catch up within 5 ms after burst");
+			Assert::AreEqual(0ull, noLateGuard.LateArrivals(), L"negative control with SetLateGuard(false) must count zero guarded late arrivals");
+			Assert::IsTrue(noLateGuardMaxLate > 0.050, L"negative control without late/robust anchor guard must stay > 50 ms late after stale burst");
 		}
 
 		// Q1 fix (CaptureArrival): a stalled capture's held frames keep their hardware time
@@ -504,21 +518,31 @@ namespace QueueStressTest
 				Pulldown::FilmClock clock;
 				clock.SetRobustAnchor(true);
 				clock.SetRebaseOnRateChange(true);
-				double last = -1.0, late = 0.0;
+				Pulldown::FilmClock noLateGuard;
+				noLateGuard.SetLateGuard(false);
+				noLateGuard.SetRobustAnchor(false);
+				noLateGuard.SetRebaseOnRateChange(false);
+				double last = -1.0, late = 0.0, noLateGuardMaxLate = 0.0;
 				const double burstAt = 10.0 + 104 / f + 0.6;
 				for (uint64_t n = 1; n < 400; ++n)
 				{
 					double arrival = 10.0 + n / f + 0.002;
 					if (n >= 100 && n <= 104) arrival = burstAt;
 					const double t = clock.Time(n, arrival, f);
+					const double tNoGuard = noLateGuard.Time(n, arrival, f);
 					Assert::IsTrue(t > last && t >= arrival, L"monotonic, never early");
 					// Caught up once the on-time arrivals pass the late run (a period of slack).
 					if (arrival > burstAt + 1.0 / f)
+					{
 						late = (std::max)(late, t - arrival);
+						noLateGuardMaxLate = (std::max)(noLateGuardMaxLate, tNoGuard - arrival);
+					}
 					last = t;
 				}
 				Assert::IsTrue(late < 0.005, W(Fmt("caught up: %.1f ms after arrival", late * 1000.0)).c_str());
 				Assert::IsTrue(clock.LateArrivals() == 5, L"the five late frames stayed out of the window");
+				Assert::AreEqual(0ull, noLateGuard.LateArrivals(), L"negative control with SetLateGuard(false) must count zero guarded late arrivals");
+				Assert::IsTrue(noLateGuardMaxLate > 0.050, L"negative control without late/robust anchor guard must stay > 50 ms late after stale burst");
 
 				Pulldown::FilmClock step;
 				last = -1.0;

@@ -22,6 +22,7 @@
 #include <QFile>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QStackedWidget>
@@ -264,15 +265,25 @@ namespace
 		{
 			ConfigEditorWindow window(path, 0, true);
 			QDialog& dlg = openVpv(window);
+			auto* adaptive = dlg.findChild<QCheckBox*>(QStringLiteral("config.led_drive.default.adaptive_gamma"));
+			require(adaptive != nullptr && !adaptive->isChecked(), "adaptive_gamma must start unchecked in fixture");
 			auto* none = dlg.findChild<QAbstractButton*>(QStringLiteral("config.led_drive.default.command_source.none"));
 			require(none != nullptr, "no 'No LED commands' button");
 			none->click();
+			QCoreApplication::processEvents();
+			saveVpv(dlg);
+			const QString saved = readAll(vpvPath(dir));
+			require(saved.contains(QStringLiteral("command_source: none")), "the command source pick was not saved to vpv.cfg");
+			require(saved.contains(QStringLiteral("mode: log_only")) && !saved.contains(QStringLiteral("mode: picture_only")),
+				"adaptive_gamma unchecked with command_source=none must deterministically write mode: log_only");
+			adaptive->setChecked(true);
+			QCoreApplication::processEvents();
 			saveVpv(dlg);
 		}
-		const QString saved = readAll(vpvPath(dir));
-		require(saved.contains(QStringLiteral("command_source: none")), "the command source pick was not saved to vpv.cfg");
-		require(saved.contains(QStringLiteral("mode: log_only")) || saved.contains(QStringLiteral("mode: picture_only")),
-			"the command source pick did not write the matching mode");
+		const QString savedWithAdaptive = readAll(vpvPath(dir));
+		require(savedWithAdaptive.contains(QStringLiteral("command_source: none")), "command_source: none lost on adaptive_gamma save");
+		require(savedWithAdaptive.contains(QStringLiteral("mode: picture_only")) && !savedWithAdaptive.contains(QStringLiteral("mode: log_only")),
+			"adaptive_gamma checked with command_source=none must deterministically write mode: picture_only");
 		require(readBytes(path) == hostBefore, "Bill's VideoProcessor.cfg must stay byte-identical");
 	}
 
@@ -287,13 +298,25 @@ namespace
 		{
 			ConfigEditorWindow window(writeFixture(dir), 0, true);
 			QDialog& dlg = openVpv(window);
-			// Declared after the window, so it runs first: a failed check must not leave the thread
-			// spinning while the window's destructor joins it.
-			struct Release { std::atomic<bool>& flag; ~Release() { flag = true; } } releaseOnExit{ release };
 			QThread* fake = QThread::create([&release] { while (!release.load()) QThread::msleep(5); });
+			// Declared after the window, so it runs first: a failed check (including before adoption)
+			// must signal and join an unadopted child QThread before ~ConfigEditorWindow destroys dlg.
+			struct ReleaseAndJoin
+			{
+				std::atomic<bool>& flag;
+				QPointer<QThread> fakePtr;
+				bool adopted = false;
+				~ReleaseAndJoin()
+				{
+					flag.store(true);
+					if (!adopted && fakePtr)
+						fakePtr->wait(5000);
+				}
+			} releaseOnExit{ release, QPointer<QThread>(fake), false };
 			fake->setParent(&dlg);
 			fake->start();
-			require(provider->AdoptProjectorTestThreadForTesting(&dlg, fake), "the provider does not serve this VP-V dialog");
+			releaseOnExit.adopted = provider->AdoptProjectorTestThreadForTesting(&dlg, fake);
+			require(releaseOnExit.adopted, "the provider does not serve this VP-V dialog");
 			require(provider->ProjectorTestRunningForTesting(&dlg), "the test thread is not recorded as running");
 			// A rebuild (Discard) deletes the page; the new one shows the test as still running.
 			auto* discard = dlg.findChild<QPushButton*>(QStringLiteral("vpv.cancelConfiguration"));
@@ -335,25 +358,53 @@ namespace
 		QDialog& dlg = openVpv(window);
 		auto* enabled = dlg.findChild<QCheckBox*>(QStringLiteral("config.led_drive.default.enabled"));
 		require(enabled != nullptr && enabled->isChecked(), "Dynamic Drive starts enabled in fixture");
-		enabled->setChecked(false);
+		auto* gammaBoost = dlg.findChild<QComboBox*>(QStringLiteral("config.led_drive.default.gamma_boost"));
+		auto* boostKnee = dlg.findChild<QWidget*>(QStringLiteral("config.led_drive.default.gamma_boost_knee"));
+		auto* boostKneeWidth = dlg.findChild<QWidget*>(QStringLiteral("config.led_drive.default.gamma_boost_knee_width"));
+		require(gammaBoost != nullptr && boostKnee != nullptr && boostKneeWidth != nullptr,
+			"GEM-050: gamma_boost and toe controls missing");
+		const int boostIdx = gammaBoost->findData(QStringLiteral("2.4"));
+		require(boostIdx >= 0, "GEM-050: gamma_boost missing '2.4' choice");
+		gammaBoost->setCurrentIndex(boostIdx);
 		QCoreApplication::processEvents();
-		for (const char* name : {
+		const char* const driveControlNames[] = {
 			"config.led_drive.default.command_source.buttons",
 			"config.led_drive.default.led_floor",
 			"config.led_drive.default.led_floor_reactive",
 			"config.led_drive.default.led_floor_black",
 			"config.led_drive.default.highlight_tolerance_stops",
 			"config.led_drive.default.compensation_eotf",
-			"config.led_drive.default.led_idle_restore_s" })
+			"config.led_drive.default.led_idle_restore_s"
+		};
+		for (const char* name : driveControlNames)
+		{
+			auto* w = dlg.findChild<QWidget*>(QString::fromLatin1(name));
+			require(w != nullptr && w->isEnabled(),
+				(std::string("GEM-050 precondition: Dynamic Drive on must enable ") + name).c_str());
+		}
+		require(gammaBoost->isEnabled() && boostKnee->isEnabled() && boostKneeWidth->isEnabled(),
+			"GEM-050 precondition: gamma_boost and toe controls must be enabled when gamma_boost=2.4");
+		enabled->setChecked(false);
+		QCoreApplication::processEvents();
+		for (const char* name : driveControlNames)
 		{
 			auto* w = dlg.findChild<QWidget*>(QString::fromLatin1(name));
 			require(w != nullptr && !w->isEnabled(),
 				(std::string("GEM-050: Dynamic Drive off must disable ") + name).c_str());
 		}
-		// led_compensation/README.md: gamma_boost applies even when Dynamic Drive is off.
-		auto* gammaBoost = dlg.findChild<QComboBox*>(QStringLiteral("config.led_drive.default.gamma_boost"));
-		require(gammaBoost != nullptr && gammaBoost->isEnabled(),
-			"GEM-050: gamma_boost remains enabled when Dynamic Drive is off");
+		// led_compensation/README.md: gamma_boost + toe apply even when Dynamic Drive is off.
+		require(gammaBoost->isEnabled() && boostKnee->isEnabled() && boostKneeWidth->isEnabled(),
+			"GEM-050: gamma_boost, gamma_boost_knee, and gamma_boost_knee_width remain enabled when Dynamic Drive is off");
+		enabled->setChecked(true);
+		QCoreApplication::processEvents();
+		for (const char* name : driveControlNames)
+		{
+			auto* w = dlg.findChild<QWidget*>(QString::fromLatin1(name));
+			require(w != nullptr && w->isEnabled(),
+				(std::string("GEM-050: re-enabling Dynamic Drive must re-enable ") + name).c_str());
+		}
+		require(gammaBoost->isEnabled() && boostKnee->isEnabled() && boostKneeWidth->isEnabled(),
+			"GEM-050: gamma_boost and toe controls stay enabled after re-enabling Dynamic Drive");
 	}
 
 	// UTF-8 hygiene: LED drive profile_file and advanced table fields must persist UTF-8 bytes

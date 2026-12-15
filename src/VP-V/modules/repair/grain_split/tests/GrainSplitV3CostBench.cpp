@@ -98,6 +98,46 @@ namespace GrainSplitV3CostBenchNs
 		s.p95 = v[(std::min)(v.size() - 1, static_cast<size_t>(static_cast<double>(v.size()) * 0.95))];
 		return s;
 	}
+
+	struct DispatchGuard
+	{
+		pl_dispatch dispatch = nullptr;
+		explicit DispatchGuard(pl_dispatch d) : dispatch(d) {}
+		~DispatchGuard() { if (dispatch) pl_dispatch_destroy(&dispatch); }
+		DispatchGuard(const DispatchGuard&) = delete;
+		DispatchGuard& operator=(const DispatchGuard&) = delete;
+	};
+
+	struct TexGuard
+	{
+		pl_gpu gpu = nullptr;
+		pl_tex tex = nullptr;
+		TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+		~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+		TexGuard(const TexGuard&) = delete;
+		TexGuard& operator=(const TexGuard&) = delete;
+	};
+
+	struct ScopedPassBenchResources
+	{
+		pl_gpu gpu = nullptr;
+		VpLaneProducts::GrainSplitKernel kernel;
+		std::vector<pl_tex> outs;
+		pl_timer timers[kPasses] = {};
+
+		ScopedPassBenchResources(pl_gpu g, Storage storage) : gpu(g), kernel(storage) {}
+		~ScopedPassBenchResources()
+		{
+			if (!gpu) return;
+			for (int s = 0; s < kPasses; ++s)
+				if (timers[s]) pl_timer_destroy(gpu, &timers[s]);
+			for (pl_tex& t : outs)
+				if (t) pl_tex_destroy(gpu, &t);
+			kernel.Release(gpu);
+		}
+		ScopedPassBenchResources(const ScopedPassBenchResources&) = delete;
+		ScopedPassBenchResources& operator=(const ScopedPassBenchResources&) = delete;
+	};
 }
 
 TEST_CLASS(GrainSplitV3CostBench)
@@ -118,7 +158,8 @@ public:
 		TargetLutGpuFixture fixture;
 		Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 		pl_gpu gpu = fixture.Gpu();
-		pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
+		DispatchGuard dispatchGuard(pl_dispatch_create(gpu->log, gpu));
+		pl_dispatch dispatch = dispatchGuard.dispatch;
 		Assert::IsNotNull(dispatch, L"dispatch");
 
 		const int sizes[2][2] = { { 1920, 1080 }, { 3840, 2160 } };
@@ -128,29 +169,32 @@ public:
 			const Dims dims{ static_cast<uint32_t>(w), static_cast<uint32_t>(h) };
 			const int B = RegionEvidence::BlockSizeFor(h);
 			const std::vector<uint16_t> codes = MakeCodes(w, h, 7u);
-			pl_tex plane = MakeTex(gpu, TexFormat::R16, w, h, true);
+			TexGuard planeGuard(gpu, MakeTex(gpu, TexFormat::R16, w, h, true));
+			pl_tex plane = planeGuard.tex;
 			std::vector<uint16_t> scratch;
 			Assert::IsTrue(VpLaneProducts::UploadTapRows(gpu, plane, View(codes, w, h, 1), 0, static_cast<uint32_t>(h), scratch), L"tap upload");
 
 			for (Storage storage : { Storage::Compact, Storage::Full })
 			{
-				VpLaneProducts::GrainSplitKernel kernel(storage);
-				Assert::AreEqual(static_cast<uint32_t>(kPasses), static_cast<uint32_t>(kernel.Steps(dims)), L"seven steps");
-				const ProductTexLayout layout = kernel.Layout(dims);
-				std::vector<pl_tex> outs;
+				ScopedPassBenchResources res(gpu, storage);
+				Assert::AreEqual(static_cast<uint32_t>(kPasses), static_cast<uint32_t>(res.kernel.Steps(dims)), L"seven steps");
+				const ProductTexLayout layout = res.kernel.Layout(dims);
 				for (const TexTerm& t : layout.terms)
 				{
 					const uint32_t tw = t.absW ? t.absW : (dims.width + (1u << t.shift) - 1u) >> t.shift;
 					const uint32_t th = t.absH ? t.absH : (dims.height + (1u << t.shift) - 1u) >> t.shift;
-					outs.push_back(MakeTex(gpu, t.fmt, static_cast<int>(tw), static_cast<int>(th), false));
+					res.outs.push_back(MakeTex(gpu, t.fmt, static_cast<int>(tw), static_cast<int>(th), false));
 				}
-				pl_timer timers[kPasses] = {};
-				for (int s = 0; s < kPasses; ++s) timers[s] = pl_timer_create(gpu);
+				for (int s = 0; s < kPasses; ++s)
+				{
+					res.timers[s] = pl_timer_create(gpu);
+					Assert::IsNotNull(res.timers[s], L"pass timer");
+				}
 
 				VpLaneProducts::KernelContext c;
 				c.gpu = gpu; c.dispatch = dispatch; c.id = kP10GrainSplit; c.dims = dims; c.extended = plane; c.tap = plane;
-				for (size_t i = 0; i < outs.size(); ++i) c.out[i] = outs[i];
-				c.outCount = outs.size();
+				for (size_t i = 0; i < res.outs.size(); ++i) c.out[i] = res.outs[i];
+				c.outCount = res.outs.size();
 
 				std::vector<double> perPass[kPasses], total, wall;
 				for (int f = -kWarm; f < kTimed; ++f)
@@ -159,8 +203,8 @@ public:
 					const auto t0 = std::chrono::steady_clock::now();
 					for (uint32_t s = 0; s < static_cast<uint32_t>(kPasses); ++s)
 					{
-						c.timer = timers[s];
-						Assert::IsTrue(kernel.Step(c, s), L"kernel step");
+						c.timer = res.timers[s];
+						Assert::IsTrue(res.kernel.Step(c, s), L"kernel step");
 					}
 					pl_gpu_finish(gpu);
 					const double wms = Ms(std::chrono::steady_clock::now() - t0);
@@ -169,7 +213,7 @@ public:
 					for (int s = 0; s < kPasses; ++s)
 					{
 						uint64_t ns, sum = 0;
-						while ((ns = pl_timer_query(gpu, timers[s])) != 0) sum += ns;
+						while ((ns = pl_timer_query(gpu, res.timers[s])) != 0) sum += ns;
 						passMs[s] = static_cast<double>(sum) / 1.0e6;
 						sumMs += passMs[s];
 					}
@@ -193,10 +237,6 @@ public:
 				Assert::IsTrue(std::isfinite(ww.mean) && ww.mean > 0.0, L"wall total mean ms must be finite and positive");
 				LogLine(Fmt("V3 cost %.0fx%.0f B %.0f ", w, h, B) + name + Fmt(" TOTAL (%.0f frames): gpu ms mean %.4f p95 %.4f max %.4f", kTimed, tt.mean, tt.p95, tt.peak) +
 					Fmt("; wall ms (7 passes + finish) mean %.4f p95 %.4f max %.4f", ww.mean, ww.p95, ww.peak));
-
-				for (int s = 0; s < kPasses; ++s) pl_timer_destroy(gpu, &timers[s]);
-				for (pl_tex& t : outs) pl_tex_destroy(gpu, &t);
-				kernel.Release(gpu);
 			}
 
 			// The dispatcher's live form: tap upload + extend + seven passes + finish, wall time per frame (Compact: the default).
@@ -240,8 +280,6 @@ public:
 				}
 				disp.Release();
 			}
-			pl_tex_destroy(gpu, &plane);
 		}
-		pl_dispatch_destroy(&dispatch);
 	}
 };

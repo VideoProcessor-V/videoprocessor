@@ -63,6 +63,14 @@ namespace
 			std::ofstream(path, std::ios::out | std::ios::trunc) << contents;
 		}
 	};
+
+	struct TargetShaderSelectionsGuard
+	{
+		TargetShaderSelectionsGuard() { Vpv::TargetShaderPolicy::ResetTargetShaderSelections(); }
+		~TargetShaderSelectionsGuard() { Vpv::TargetShaderPolicy::ResetTargetShaderSelections(); }
+		TargetShaderSelectionsGuard(const TargetShaderSelectionsGuard&) = delete;
+		TargetShaderSelectionsGuard& operator=(const TargetShaderSelectionsGuard&) = delete;
+	};
 }
 
 
@@ -232,7 +240,7 @@ namespace Tests
 		// declare the pressed chord, and a failed press changes nothing.
 		TEST_METHOD(TargetShaderKeyIgnoresRulesThatDoNotDeclareTheKey)
 		{
-			Vpv::TargetShaderPolicy::ResetTargetShaderSelections();
+			TargetShaderSelectionsGuard selectionsGuard;
 			TemporaryConfig file("VideoProcessor-audit-target-shader-key.cfg",
 				"[shader.nls]\n"
 				"[shader.nls.classic]\n"
@@ -288,7 +296,7 @@ namespace Tests
 
 		TEST_METHOD(TargetShaderKeyFailureLeavesSelectionsUnchanged)
 		{
-			Vpv::TargetShaderPolicy::ResetTargetShaderSelections();
+			TargetShaderSelectionsGuard selectionsGuard;
 			// Ctrl+K selects a member of group a (listed first) and two
 			// members of the single group b, which fails.
 			TemporaryConfig file("VideoProcessor-audit-target-shader-atomic.cfg",

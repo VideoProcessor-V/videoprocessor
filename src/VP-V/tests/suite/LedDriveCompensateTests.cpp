@@ -9,6 +9,7 @@
 
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/support/LedDriveTestSupport.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 
 #include <algorithm>
 #include <chrono>
@@ -83,6 +84,33 @@ namespace
 			stats = builder.Build(raw, now, 0.0, ++sequence);
 		return stats;
 	}
+
+	struct FileClockModuleStopGuard
+	{
+		LedDriveModule& mod;
+		TestClock& clk;
+		double stepMs;
+		bool stopped = false;
+		void Stop()
+		{
+			if (stopped)
+				return;
+			stopped = true;
+			std::atomic<bool> done{ false };
+			std::thread ticker([&]
+			{
+				while (!done.load(std::memory_order_acquire))
+				{
+					clk.clock->Advance(stepMs);
+					std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				}
+			});
+			mod.Stop();
+			done.store(true, std::memory_order_release);
+			ticker.join();
+		}
+		~FileClockModuleStopGuard() { Stop(); }
+	};
 
 	bool WaitFor(const std::function<bool()>& condition, int timeoutMs = 10000)
 	{
@@ -691,17 +719,13 @@ namespace VideoProcessorTest
 			// adaptive_gamma is off unless named; older `mode` files unchanged.
 			auto read = [](const std::string& body)
 			{
-				char directory[MAX_PATH]{}, file[MAX_PATH]{};
-				GetTempPathA(MAX_PATH, directory);
-				GetTempFileNameA(directory, "vps", 0, file);
-				std::ofstream(file, std::ios::trunc) << "[led_drive.Default]\nenabled: true\n" << body;
+				const VpvTestSupport::ScopedTempFile tempFile(VpvTestSupport::UniqueTempPath("vp-cmd-src", ".cfg"));
+				std::ofstream(tempFile.path, std::ios::trunc) << "[led_drive.Default]\nenabled: true\n" << body;
 				ConfigFile config;
-				Assert::IsTrue(config.Load(file));
+				Assert::IsTrue(config.Load(tempFile.path.c_str()));
 				std::string error;
 				Assert::IsTrue(Validate(config, error), std::wstring(error.begin(), error.end()).c_str());
-				const LedDriveConfig result = ReadLedDriveConfig(config);
-				DeleteFileA(file);
-				return result;
+				return ReadLedDriveConfig(config);
 			};
 			// The Python source was removed (owner 2026-10-15): an older file naming
 			// it runs VP's copy of the script, its retired keys accepted and ignored.
@@ -1527,9 +1551,8 @@ namespace VideoProcessorTest
 			boosted.gammaBoost = 2.4;
 			Assert::AreEqual(2.2 / 2.4, BoostExponent(boosted), 1e-12);
 
-			char directory[MAX_PATH]{}, file[MAX_PATH]{};
-			GetTempPathA(MAX_PATH, directory);
-			GetTempFileNameA(directory, "vpb", 0, file);
+			const VpvTestSupport::ScopedTempFile tempFile(VpvTestSupport::UniqueTempPath("vp-gamma-boost", ".cfg"));
+			const char* file = tempFile.path.c_str();
 			{
 				std::ofstream(file, std::ios::trunc) << "[led_drive.Default]\nenabled: false\ngamma_boost: 2.4\n"
 					"compensation_eotf: 2.2\nhighlight_area_small: 0.01\nhighlight_area_large: 0.1\n";
@@ -1565,7 +1588,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(offConfig.Load(file));
 			Assert::IsTrue(Validate(offConfig, error));
 			Assert::AreEqual(1.0, BoostExponent(ReadLedDriveConfig(offConfig)), 1e-12);
-			DeleteFileA(file);
 		}
 
 		// preposition_black_only (review 2026-10-17, default on): the CNTR
@@ -1696,6 +1718,7 @@ namespace VideoProcessorTest
 				TestClock clock;
 				LedDriveModule module(proj, config, [projector] { return std::make_unique<FakePort>(projector); }, clock);
 				Bind(clock, module, projector);
+				FileClockModuleStopGuard stopGuard{ module, clock, static_cast<double>(proj.minCommandGapMs + 50) };
 				module.SetSceneReaderForTesting(SceneCutsAt({}));
 				module.Start();
 				Assert::IsTrue(clock.RunUntil([&] { return module.DrivingProjector(); }, 5000));
@@ -1722,7 +1745,7 @@ namespace VideoProcessorTest
 					mix64(static_cast<uint64_t>(module.AssistContrast()));
 					mix64(static_cast<uint64_t>(mc.peakFullCoverage ? 1 : 0));
 				}
-				module.Stop();
+				stopGuard.Stop();
 				return digest;
 			};
 
@@ -1771,6 +1794,7 @@ namespace VideoProcessorTest
 			TestClock clock;
 			LedDriveModule module(proj, config, [projector] { return std::make_unique<FakePort>(projector); }, clock);
 			Bind(clock, module, projector);
+			FileClockModuleStopGuard stopGuard{ module, clock, static_cast<double>(proj.minCommandGapMs + 50) };
 			module.SetSceneReaderForTesting(SceneCutsAt({}));
 			module.Start();
 			Assert::IsTrue(clock.RunUntil([&] { return module.DrivingProjector(); }, 5000));
@@ -1792,7 +1816,7 @@ namespace VideoProcessorTest
 			updated.aplWeights[0] = 0.2126; updated.aplWeights[1] = 0.7152; updated.aplWeights[2] = 0.0722;
 			Assert::IsTrue(module.Reconfigure(proj, updated));
 			assertMeasMatches();
-			module.Stop();
+			stopGuard.Stop();
 		}
 
 		// P7-10 (05-#16): steady-state 4000-frame CPU hot-path timing harness isolated to Bench lane.
@@ -1818,6 +1842,7 @@ namespace VideoProcessorTest
 			TestClock clock;
 			LedDriveModule module(proj, config, [projector] { return std::make_unique<FakePort>(projector); }, clock);
 			Bind(clock, module, projector);
+			FileClockModuleStopGuard stopGuard{ module, clock, static_cast<double>(proj.minCommandGapMs + 50) };
 			module.SetSceneReaderForTesting(SceneCutsAt({}));
 			module.Start();
 			Assert::IsTrue(clock.RunUntil([&] { return module.DrivingProjector(); }, 5000));
@@ -1843,12 +1868,134 @@ namespace VideoProcessorTest
 			}
 			const double totalUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
 			Assert::IsTrue(sink > 0.0);
-			module.Stop();
+			stopGuard.Stop();
 			char report[256];
 			std::snprintf(report, sizeof(report),
 				"DD-PERF CPU hot-path (%d frames): %.3f us/frame (total %.2f ms)\n",
 				kFrames, totalUs / kFrames, totalUs / 1000.0);
 			Logger::WriteMessage(report);
+		}
+
+		TEST_METHOD(LiveSerialDisconnectNeutralisesCompensationGainAndRecoversOnReopen)
+		{
+			auto projector = std::make_shared<FakeProjector>();
+			projector->contrast = 50;
+			ProjectorConfig port;
+			port.protocol = "barco_ascii";
+			port.terminator = Terminator::Cr;
+			port.ackTimeoutMs = 60;
+			port.minCommandGapMs = 30;
+			port.maxLevelsPerCommand = 0;
+			port.readBack = true;
+			port.ledLatencyMs = 80;
+			port.ledSettleMs = 0;
+			LedDriveConfig config = Compensate();
+			config.lookahead = false;
+			TestClock clock;
+			LedDriveModule module(port, config,
+				[projector] { return std::make_unique<FakePort>(projector); }, clock);
+			Bind(clock, module, projector);
+			module.SetSceneReaderForTesting(NoSceneCuts());
+			struct ClockModuleStopGuard
+			{
+				LedDriveModule& mod;
+				TestClock& clk;
+				double stepMs;
+				bool stopped = false;
+				void Stop()
+				{
+					if (stopped)
+						return;
+					stopped = true;
+					std::atomic<bool> done{ false };
+					std::thread ticker([&]
+					{
+						while (!done.load(std::memory_order_acquire))
+						{
+							clk.clock->Advance(stepMs);
+							std::this_thread::sleep_for(std::chrono::milliseconds(2));
+						}
+					});
+					mod.Stop();
+					done.store(true, std::memory_order_release);
+					ticker.join();
+				}
+				~ClockModuleStopGuard() { Stop(); }
+			} stopGuard{ module, clock, static_cast<double>(port.minCommandGapMs + 50) };
+
+			auto hasLinkFallback = [&]()
+			{
+				for (const FallbackStatus::Entry& entry : module.FallbackEntries())
+				{
+					if (entry.id == LedDriveModule::kLinkFallbackId)
+						return true;
+				}
+				return false;
+			};
+
+			module.Start();
+			Assert::IsTrue(clock.RunUntil([&] { return module.DrivingProjector() && projector->light == 255; }, 5000.0));
+			Assert::IsFalse(hasLinkFallback(), L"healthy link must not report kLinkFallbackId");
+
+			const double periodMs = 1000.0 / 60.0;
+			double timeMs = clock.Ms();
+			uint64_t seq = 0;
+			CompensationGain lastGain;
+			for (int f = 0; f < 240; ++f)
+			{
+				++seq;
+				module.SubmitMeasurement(Frame(18.0), seq);
+				timeMs += periodMs;
+				lastGain = BeginFrameOn(clock, module, seq, timeMs, 60.0);
+				clock.Settle();
+			}
+			Assert::IsTrue(projector->light < 100 && module.ModelledLight() < 100.0,
+				L"active dimming must reach appliedLevel < 100 before simulated link loss");
+			Assert::IsTrue(lastGain.active && lastGain.gain > 2.5,
+				L"active compensation gain must brighten dark video while link is healthy");
+			Assert::IsFalse(hasLinkFallback(), L"healthy dimmed state must not engage kLinkFallbackId");
+
+			{
+				std::lock_guard<std::mutex> guard(projector->mutex);
+				projector->writeFails = true;
+			}
+			// Drive a distinct mid-scene target so the worker transmits and hits 5 consecutive write failures (closing the port).
+			for (int f = 0; f < 90; ++f)
+			{
+				++seq;
+				module.SubmitMeasurement(Frame(40.0), seq);
+				timeMs += periodMs;
+				lastGain = BeginFrameOn(clock, module, seq, timeMs, 60.0);
+				clock.Settle();
+			}
+			Assert::IsTrue(module.ProjectorStatus().linkLost, L"5 consecutive failed writes must mark serial linkLost");
+			Assert::IsFalse(module.DrivingProjector(), L"DrivingProjector() must report false while link is lost");
+			Assert::IsTrue(hasLinkFallback(), L"kLinkFallbackId must engage when live serial connection is lost");
+			Assert::IsFalse(lastGain.active, L"compensation hook must deactivate immediately on live serial link loss");
+			Assert::AreEqual(1.0, lastGain.gain, 1e-12,
+				L"compensationGain must neutralise to 1.0 immediately during link loss while dimmed");
+
+			{
+				std::lock_guard<std::mutex> guard(projector->mutex);
+				projector->writeFails = false;
+			}
+			// Advance past the 2000 ms reopen backoff and verify link recovery, fallback release, and resumed dimming.
+			for (int f = 0; f < 300; ++f)
+			{
+				++seq;
+				module.SubmitMeasurement(Frame(18.0), seq);
+				timeMs += periodMs;
+				lastGain = BeginFrameOn(clock, module, seq, timeMs, 60.0);
+				clock.Settle();
+			}
+			Assert::IsFalse(module.ProjectorStatus().linkLost, L"serial link must reopen after backoff once writes succeed");
+			Assert::IsTrue(module.DrivingProjector(), L"DrivingProjector() must return true after reopen");
+			Assert::IsFalse(hasLinkFallback(), L"kLinkFallbackId must clear once serial link reopens");
+			Assert::IsTrue(projector->light < 100 && module.ModelledLight() < 100.0,
+				L"active dimming must resume after serial link recovery");
+			Assert::IsTrue(lastGain.active && lastGain.gain > 2.5,
+				L"active compensation gain must resume once dimming recovers");
+			stopGuard.Stop();
 		}
 
 		// POD1-L3: fadeToBlack when previousApl <= 16.0 must ramp down at maxDown instead of stalling forever (ratio = 0.0, not 1.0).

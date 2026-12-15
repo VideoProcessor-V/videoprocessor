@@ -143,22 +143,27 @@ namespace RepairTextureIdleTestsNs
 		pl_dispatch dispatch = nullptr;
 		VpDetailRestore::SceneReaderFn prevSceneReader = nullptr;
 		bool savedSceneReader = false;
-		IdleGpu()
+		IdleGpu() = default;
+		IdleGpu(const IdleGpu&) = delete;
+		IdleGpu& operator=(const IdleGpu&) = delete;
+		bool Create()
 		{
 			pl_log_params lp{};
 			lp.log_level = PL_LOG_WARN;
 			log = pl_log_create(PL_API_VER, &lp);
+			if (!log) return false;
 			std::string name;
 			const pl_d3d11_params params = ExtendedRangeGpuProbe::TestDeviceParams(&name);
 			Logger::WriteMessage(("repair texture idle GPU tests on: " + name + "\n").c_str());
 			d3d = pl_d3d11_create(log, &params);
-			Assert::IsNotNull(d3d, L"Could not create the libplacebo test device");
+			if (!d3d) return false;
 			gpu = d3d->gpu;
 			dispatch = pl_dispatch_create(log, gpu);
-			Assert::IsNotNull(dispatch, L"Could not create the dispatch");
+			if (!dispatch) return false;
 			prevSceneReader = VpDetailRestore::DefaultSceneReader();
 			savedSceneReader = true;
 			VpDetailRestore::DefaultSceneReader() = &NoCutReader;
+			return true;
 		}
 		~IdleGpu()
 		{
@@ -168,6 +173,16 @@ namespace RepairTextureIdleTestsNs
 			if (d3d) pl_d3d11_destroy(&d3d);
 			if (log) pl_log_destroy(&log);
 		}
+	};
+
+	struct Tex
+	{
+		pl_gpu gpu = nullptr;
+		pl_tex t = nullptr;
+		Tex(pl_gpu g, pl_tex tx) : gpu(g), t(tx) {}
+		~Tex() { if (gpu && t) pl_tex_destroy(gpu, &t); }
+		Tex(const Tex&) = delete;
+		Tex& operator=(const Tex&) = delete;
 	};
 
 	struct TexSet
@@ -237,7 +252,9 @@ namespace RepairTextureIdleTestsNs
 
 	Bytes Download(pl_gpu gpu, pl_tex tex)
 	{
+		Assert::IsNotNull(gpu, L"gpu");
 		Assert::IsNotNull(tex, L"output texture");
+		Assert::IsNotNull(tex->params.format, L"output texture format");
 		Bytes b;
 		b.w = tex->params.w;
 		b.h = tex->params.h;
@@ -248,19 +265,18 @@ namespace RepairTextureIdleTestsNs
 		rp.format = tex->params.format;
 		rp.host_readable = true;
 		rp.blit_dst = true;
-		pl_tex readable = pl_tex_create(gpu, &rp);
-		Assert::IsNotNull(readable, L"readback texture");
+		Tex readable(gpu, pl_tex_create(gpu, &rp));
+		Assert::IsNotNull(readable.t, L"readback texture");
 		pl_tex_blit_params bp{};
 		bp.src = tex;
-		bp.dst = readable;
+		bp.dst = readable.t;
+		Assert::IsTrue(tex->params.blit_src && readable.t->params.blit_dst, L"blit to readback texture requires blit_src/blit_dst");
 		pl_tex_blit(gpu, &bp);
 		b.data.resize(static_cast<size_t>(b.w) * b.h * tex->params.format->texel_size);
 		pl_tex_transfer_params d{};
-		d.tex = readable;
+		d.tex = readable.t;
 		d.ptr = b.data.data();
-		const bool ok = pl_tex_download(gpu, &d);
-		pl_tex_destroy(gpu, &readable);
-		Assert::IsTrue(ok, L"download");
+		Assert::IsTrue(pl_tex_download(gpu, &d), L"download");
 		return b;
 	}
 
@@ -456,6 +472,7 @@ namespace RepairTextureIdleTestsNs
 			// left half is an 8-bit staircase in the 10-bit signal (blurred) and right half texture, the content moving
 			// 64 px right; the re-run frame is all texture. Held, the columns the banded half moved into keep blurring.
 			IdleGpu g;
+			Assert::IsTrue(g.Create(), L"Could not create the libplacebo test device and dispatch");
 			const int W = 512, H = 256, history = 3;
 			std::mt19937 rng(9);
 			std::normal_distribution<double> noise(0.0, 12.0);
@@ -508,6 +525,7 @@ namespace RepairTextureIdleTestsNs
 		TEST_METHOD(DetailPulseReleaseThenRunMatchesAFreshModuleBitExactly)
 		{
 			IdleGpu g;
+			Assert::IsTrue(g.Create(), L"Could not create the libplacebo test device and dispatch");
 			const std::vector<std::vector<double>> frames = PulseFrames();
 			TexSet texs(g.gpu);
 			for (const std::vector<double>& f : frames)
@@ -532,6 +550,7 @@ namespace RepairTextureIdleTestsNs
 		TEST_METHOD(TextureRestoreReleaseThenRunMatchesAFreshModuleBitExactly)
 		{
 			IdleGpu g;
+			Assert::IsTrue(g.Create(), L"Could not create the libplacebo test device and dispatch");
 			const std::vector<std::vector<double>> frames = PulseFrames();
 			TexSet texs(g.gpu);
 			for (const std::vector<double>& f : frames)

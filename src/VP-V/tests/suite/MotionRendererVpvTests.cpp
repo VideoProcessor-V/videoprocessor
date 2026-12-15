@@ -27,16 +27,23 @@
 #include <cstdint>
 #include <type_traits>
 #include "RendererProfileConfig.h"
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <vector>
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 namespace {
 struct GpuFixture {
+    pl_d3d11 device=nullptr;
     SubtitlePreparationRenderer preparation;
-    pl_d3d11 device=nullptr;pl_renderer renderer=nullptr;pl_tex source=nullptr,target=nullptr,clean=nullptr,layer=nullptr,luma=nullptr,chroma=nullptr;
+    pl_renderer renderer=nullptr;pl_tex source=nullptr,target=nullptr,clean=nullptr,layer=nullptr,luma=nullptr,chroma=nullptr;
     pl_frame input{},output{},cleanInput{},p010Input{};TemporalRenderer temporal;
-    GpuFixture(){
+    GpuFixture()=default;
+    bool Create(const char* testName){
         pl_d3d11_params d{};d.allow_software=true;device=pl_d3d11_create(nullptr,&d);
-        Assert::IsTrue(device!=nullptr,L"D3D11 fixture unavailable");renderer=pl_renderer_create(nullptr,device->gpu);
+        if(!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,testName,
+            device!=nullptr,"D3D11 fixture unavailable"))
+            return false;
+        renderer=pl_renderer_create(nullptr,device->gpu);
+        Assert::IsTrue(renderer!=nullptr,L"libplacebo renderer creation failed");
         pl_tex_params params{};params.w=64;params.h=64;
         params.format=pl_find_named_fmt(device->gpu,"rgba8");
         Assert::IsTrue(params.format!=nullptr,L"RGBA8 missing");
@@ -54,6 +61,7 @@ struct GpuFixture {
         output=input;output.planes[0].texture=target;
         cleanInput=input;cleanInput.planes[0].texture=clean;cleanInput.repr.sys=PL_COLOR_SYSTEM_RGB;
         cleanInput.repr.levels=PL_COLOR_LEVELS_FULL;cleanInput.repr.alpha=PL_ALPHA_NONE;
+        return true;
     }
     ~GpuFixture(){temporal.Clear();preparation.Reset();if(device){pl_tex_destroy(device->gpu,&source);pl_tex_destroy(device->gpu,&target);pl_tex_destroy(device->gpu,&clean);pl_tex_destroy(device->gpu,&layer);pl_tex_destroy(device->gpu,&luma);pl_tex_destroy(device->gpu,&chroma);pl_renderer_destroy(&renderer);pl_d3d11_destroy(&device);}}
     void Upload(int gray,bool fields=false){
@@ -74,8 +82,11 @@ TEST_CLASS(MotionRendererTestsVpv){public:
     // Hunt 2 (08 #1): a deinterlaced frame is drawn from the retained copy; with
     // Extended Range the current frame's colour is relabelled after Capture, so
     // the copy must carry that label (else the ER hooks and libplacebo both convert).
+    BEGIN_TEST_METHOD_ATTRIBUTE(HistoryFramesTakeThePreparedColourWhenGiven)
+        TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+    END_TEST_METHOD_ATTRIBUTE()
     TEST_METHOD(HistoryFramesTakeThePreparedColourWhenGiven){
-        GpuFixture g;
+        GpuFixture g;if(!g.Create("HistoryFramesTakeThePreparedColourWhenGiven"))return;
         MotionConfig::Settings settings;
         settings.deinterlace="force";settings.algorithm="bob";settings.cadence="frame";
         for(uint64_t i=0;i<3;++i){
@@ -125,15 +136,18 @@ TEST_CLASS(MotionRendererTestsVpv){public:
     // gamma 2.2 output (the carry re-encodes). Deinterlaced through the temporal
     // renderer with the prepared colour = the direct single-frame render with the
     // same hooks; with the captured label the gamma is converted twice.
+    BEGIN_TEST_METHOD_ATTRIBUTE(DeinterlacedExtendedRangeConvertsEachFrameOnce)
+        TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+    END_TEST_METHOD_ATTRIBUTE()
     TEST_METHOD(DeinterlacedExtendedRangeConvertsEachFrameOnce){
-        GpuFixture g;MotionConfig::Settings settings;settings.deinterlace="force";settings.algorithm="bob";settings.cadence="frame";
+        GpuFixture g;if(!g.Create("DeinterlacedExtendedRangeConvertsEachFrameOnce"))return;MotionConfig::Settings settings;settings.deinterlace="force";settings.algorithm="bob";settings.cadence="frame";
         pl_color_space source{};source.primaries=PL_COLOR_PRIM_BT_709;source.transfer=PL_COLOR_TRC_GAMMA24;
         pl_color_space output=source;output.transfer=PL_COLOR_TRC_GAMMA22;
         g.input.color=source;g.output.color=output;
         for(uint64_t i=0;i<3;++i){g.Upload(128);g.temporal.Begin(settings,30,60,false,1,1,i+1,double(i)/30,false);Assert::IsTrue(g.temporal.Capture(g.device->gpu,g.input,i+1));}
         const ExtendedRange::Decision decision=ExtendedRange::Decide(true,ExtendedRange::Settings{},source,output,nullptr,PL_LUT_UNKNOWN);
         Assert::IsTrue(decision.Active()&&decision.convertGamma);
-        ExtendedRange::Hooks hooks;std::vector<const pl_hook*> list;pl_frame prepared=g.input;
+        ExtendedRange::Hooks hooks;struct HooksDestroyGuard{ExtendedRange::Hooks& h;~HooksDestroyGuard(){h.Release();}} hooksGuard{hooks};std::vector<const pl_hook*> list;pl_frame prepared=g.input;
         ExtendedRange::Prepare(ExtendedRange::ForTemporal(decision,g.temporal.Mixing()),hooks,prepared.color,output,list,true);
         Assert::IsTrue(pl_color_space_equal(&prepared.color,&output));
         auto params=pl_render_default_params;params.dither_params=nullptr;params.deband_params=nullptr;params.peak_detect_params=nullptr;
@@ -158,8 +172,11 @@ TEST_CLASS(MotionRendererTestsVpv){public:
     // historyColorOverride for its own call only. Were the override left set, Bill's next 5-argument Render would
     // match the entry recorded with it and reuse it; scoped, that call reprocesses (nullptr != the override) and the
     // following one reuses (nullptr on both sides, the Original pathway).
+    BEGIN_TEST_METHOD_ATTRIBUTE(HistoryColorOverrideLastsOnlyForItsOwnRenderCall)
+        TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+    END_TEST_METHOD_ATTRIBUTE()
     TEST_METHOD(HistoryColorOverrideLastsOnlyForItsOwnRenderCall){
-        GpuFixture g;
+        GpuFixture g;if(!g.Create("HistoryColorOverrideLastsOnlyForItsOwnRenderCall"))return;
         MotionConfig::Settings settings;
         settings.smoothMotion="always";
         settings.deinterlace="off";
@@ -192,8 +209,11 @@ TEST_CLASS(MotionRendererTestsVpv){public:
     // P-BILL-3 C6 (red): the ProcessSource cache is keyed on the history colour. Recorded without an override it is
     // reused only without one; recorded with one it is reused only for an equal colour (any pointer); every change
     // reprocesses. Each step compares with the previous snapshot (derived, no fitted counts).
+    BEGIN_TEST_METHOD_ATTRIBUTE(ProcessedSourceCacheIsKeyedOnTheHistoryColor)
+        TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+    END_TEST_METHOD_ATTRIBUTE()
     TEST_METHOD(ProcessedSourceCacheIsKeyedOnTheHistoryColor){
-        GpuFixture g;
+        GpuFixture g;if(!g.Create("ProcessedSourceCacheIsKeyedOnTheHistoryColor"))return;
         MotionConfig::Settings settings;
         settings.smoothMotion="always";
         settings.deinterlace="off";

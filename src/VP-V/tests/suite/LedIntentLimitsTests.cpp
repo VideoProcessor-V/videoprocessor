@@ -204,6 +204,44 @@ namespace VideoProcessorTest
                     lowest = std::min(lowest, out.light);
                 });
                 Assert::AreEqual(150, lowest, L"dark scenes, black and fades never go below the floor");
+
+                // Negative control from the same Reset(150) start: SetIntentFloor(0) dims below 150.
+                CompensateController unflooredFromFloor(config);
+                unflooredFromFloor.Reset(150);
+                unflooredFromFloor.SetIntentFloor(0);
+                int unflooredFrom150Lowest = 255;
+                RunCompensate(unflooredFromFloor, config, ahead, [&](const ControllerOutput& out)
+                {
+                    unflooredFrom150Lowest = std::min(unflooredFrom150Lowest, out.light);
+                });
+                Assert::IsTrue(unflooredFrom150Lowest < 150,
+                    L"negative control: SetIntentFloor(0) from Reset(150) dims below 150");
+
+                // Active fast-rate dimming from Reset(255): slews down to 150 with floor vs well below 150 without floor.
+                LedDriveConfig fastConfig = CompensateDefaults();
+                ApplyRatePreset(fastConfig, true);
+                CompensateController activeSlew(fastConfig);
+                activeSlew.Reset(255);
+                activeSlew.SetIntentFloor(150);
+                int activeLowest = 255;
+                RunCompensate(activeSlew, fastConfig, ahead, [&](const ControllerOutput& out)
+                {
+                    Assert::IsTrue(out.lightTarget >= 150, L"active slew from 255: every target respects floor 150");
+                    Assert::IsTrue(out.light >= 150, L"active slew from 255: light never drops below floor 150");
+                    activeLowest = std::min(activeLowest, out.light);
+                });
+                Assert::AreEqual(150, activeLowest, L"active fast-rate dimming from Reset(255) reaches and holds floor 150");
+
+                CompensateController activeUnfloored(fastConfig);
+                activeUnfloored.Reset(255);
+                activeUnfloored.SetIntentFloor(0);
+                int activeUnflooredLowest = 255;
+                RunCompensate(activeUnfloored, fastConfig, ahead, [&](const ControllerOutput& out)
+                {
+                    activeUnflooredLowest = std::min(activeUnflooredLowest, out.light);
+                });
+                Assert::IsTrue(activeUnflooredLowest < 110,
+                    L"negative control: active fast-rate dimming from Reset(255) with SetIntentFloor(0) dims well below 150");
             }
         }
 
@@ -254,6 +292,43 @@ namespace VideoProcessorTest
             // The floor is carried into the look-ahead plan (its controller copy).
             ScriptController copy = controller;
             Assert::AreEqual(170, copy.LightTargetFor(0));
+
+            // Active dimming from Reset(255, 50) with SetIntentFloor(170) vs SetIntentFloor(0) negative control.
+            ScriptController activeScript(config);
+            activeScript.Reset(255, 50);
+            activeScript.SetIntentFloor(170);
+            StatsBuilder activeBuilder(config);
+            activeBuilder.SetSceneReader(ScenesVerdict());
+            double tActive = 0.0;
+            int activeLowest = 255;
+            uint64_t seqActive = 0;
+            for (const RawMeasurement& raw : Scenes())
+            {
+                const ControllerOutput out = activeScript.Tick(activeBuilder.Build(raw, tActive, 0.0, ++seqActive));
+                tActive += 400.0;
+                Assert::IsTrue(out.lightTarget >= 170 && out.light >= 170,
+                    L"active script dimming from Reset(255) never drops below floor 170");
+                activeLowest = std::min(activeLowest, out.light);
+            }
+            Assert::AreEqual(170, activeLowest, L"active script dimming from Reset(255) reaches and holds floor 170");
+
+            ScriptController unflooredScript(config);
+            unflooredScript.Reset(255, 50);
+            unflooredScript.SetIntentFloor(0);
+            StatsBuilder unflooredBuilder(config);
+            unflooredBuilder.SetSceneReader(ScenesVerdict());
+            double tUnfloored = 0.0;
+            int unflooredLowest = 255;
+            uint64_t seqUnfloored = 0;
+            for (const RawMeasurement& raw : Scenes())
+            {
+                const ControllerOutput out = unflooredScript.Tick(
+                    unflooredBuilder.Build(raw, tUnfloored, 0.0, ++seqUnfloored));
+                tUnfloored += 400.0;
+                unflooredLowest = std::min(unflooredLowest, out.light);
+            }
+            Assert::IsTrue(unflooredLowest < 170,
+                L"negative control: SetIntentFloor(0) from Reset(255) dims below 170 on the same script scenes");
         }
 
         TEST_METHOD(FloorShareDerivations)

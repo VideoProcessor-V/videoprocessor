@@ -1265,7 +1265,15 @@ namespace VideoProcessorTest
 
 				state->Unblock();
 				Assert::IsTrue(WaitFor([&]() { return state->finished.load(std::memory_order_acquire); }, kWaitBound));
-				std::this_thread::sleep_for(std::chrono::milliseconds(150));
+				std::atomic<bool> fenceRan{ false };
+				Assert::IsTrue(SubmitBounded(*worker, "fence-key", [&fenceRan]() {
+					fenceRan.store(true, std::memory_order_release);
+					return true;
+				}));
+				Assert::IsTrue(WaitFor([&]() {
+					return fenceRan.load(std::memory_order_acquire) &&
+						worker->Get("fence-key") == NlsPipelinePreparation::Status::Ready;
+				}, kWaitBound), L"worker fence job must drain queue deterministically");
 				Assert::AreEqual(0, state->secondRuns.load(std::memory_order_acquire),
 					L"cancelled queued warm-up job must never start on Original pathway");
 
@@ -1305,6 +1313,292 @@ namespace VideoProcessorTest
 				}, kWaitBound), L"negative control: without EnterOriginalPathway the queued job runs");
 				Assert::AreEqual(1, state->secondRuns.load(std::memory_order_acquire));
 				ctrl.Stop();
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(RevisionChangeCancelsInFlightWarmupAndReseedsBaseline)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RevisionChangeCancelsInFlightWarmupAndReseedsBaseline)
+		{
+			using namespace ContrastRecoveryWarmupTestDetail;
+			ReaperDrainGuard reaperDrain;
+			SyntheticFrameRig rig;
+			rig.params.dynamic_constants = true;
+			OwnedCache shared;
+			const VpContrastRecoveryWarmup::Context ctx{
+				rig.source, rig.target, rig.params, nullptr, shared.cache, true, false
+			};
+			const VpContrastRecoveryWarmup::Contract offRev1 = VpContrastRecoveryWarmup::BuildContract(
+				1, rig.source, rig.target, rig.params, nullptr, 0, nullptr, false, false);
+			const std::string offKey1 = VpContrastRecoveryWarmup::MakeKey(offRev1);
+
+			// Same-input negative control: keeping revision == 1 preserves the in-flight hold and cancel == false.
+			{
+				VpContrastRecoveryWarmup::Controller negCtrl;
+				auto negWorker = std::make_shared<NlsPipelinePreparation>();
+				auto negCancel = std::make_shared<std::atomic<bool>>(false);
+				ActiveWorkerOf(negCtrl) = negWorker;
+				ActiveCancelOf(negCtrl) = negCancel;
+				auto negJob = std::make_shared<BlockedJobState>();
+				ReleaseJobGuard relNeg{ negJob };
+				Assert::IsTrue(SubmitBounded(*negWorker, offKey1, [negJob, negCancel]() {
+					negJob->started.store(true, std::memory_order_release);
+					std::unique_lock<std::mutex> lk(negJob->mu);
+					negJob->cv.wait_for(lk, kWaitBound, [&]() {
+						return negJob->released || negCancel->load(std::memory_order_acquire);
+					});
+					negJob->finished.store(true, std::memory_order_release);
+					return !negCancel->load(std::memory_order_acquire);
+				}));
+				Assert::IsTrue(WaitFor([&]() { return negJob->started.load(std::memory_order_acquire); }, kWaitBound));
+
+				Assert::IsFalse(negCtrl.Evaluate(1, 0.3f, ctx, [&]() { return offRev1; }).hold);
+				const auto held1 = negCtrl.Evaluate(1, 0.0f, ctx, [&]() { return offRev1; });
+				Assert::IsTrue(held1.hold);
+				const auto held2 = negCtrl.Evaluate(1, 0.0f, ctx, [&]() { return offRev1; });
+				Assert::IsTrue(held2.hold, L"negative control: unchanged revision must keep holding");
+				Assert::AreEqual(0.3f, held2.heldRecovery);
+				Assert::IsTrue(negCtrl.Pending());
+				Assert::IsFalse(negCancel->load(std::memory_order_acquire));
+				negJob->Unblock();
+				Assert::IsTrue(WaitFor([&]() { return negJob->finished.load(std::memory_order_acquire); }, kWaitBound));
+				negCtrl.Stop();
+			}
+
+			// Revision invalidation leg: bumping revision 1 -> 2 cancels the in-flight hold and reseeds baseline at 0.0f.
+			{
+				VpContrastRecoveryWarmup::Controller ctrl;
+				auto worker = std::make_shared<NlsPipelinePreparation>();
+				auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+				ActiveWorkerOf(ctrl) = worker;
+				ActiveCancelOf(ctrl) = cancelFlag;
+				auto job = std::make_shared<BlockedJobState>();
+				ReleaseJobGuard relJob{ job };
+				Assert::IsTrue(SubmitBounded(*worker, offKey1, [job, cancelFlag]() {
+					job->started.store(true, std::memory_order_release);
+					std::unique_lock<std::mutex> lk(job->mu);
+					job->cv.wait_for(lk, kWaitBound, [&]() {
+						return job->released || cancelFlag->load(std::memory_order_acquire);
+					});
+					job->finished.store(true, std::memory_order_release);
+					return !cancelFlag->load(std::memory_order_acquire);
+				}));
+				Assert::IsTrue(WaitFor([&]() { return job->started.load(std::memory_order_acquire); }, kWaitBound));
+
+				Assert::IsFalse(ctrl.Evaluate(1, 0.3f, ctx, [&]() { return offRev1; }).hold);
+				const auto held = ctrl.Evaluate(1, 0.0f, ctx, [&]() { return offRev1; });
+				Assert::IsTrue(held.hold);
+				Assert::IsTrue(ctrl.Pending());
+				Assert::IsTrue(held.fallback.engaged);
+
+				const VpContrastRecoveryWarmup::Contract offRev2 = VpContrastRecoveryWarmup::BuildContract(
+					2, rig.source, rig.target, rig.params, nullptr, 0, nullptr, false, false);
+				int rev2ContractCalls = 0;
+				const auto reseeded = ctrl.Evaluate(2, 0.0f, ctx, [&]() {
+					++rev2ContractCalls;
+					return offRev2;
+				});
+				Assert::IsTrue(cancelFlag->load(std::memory_order_acquire), L"revision bump must cancel in-flight job");
+				Assert::IsFalse(reseeded.hold, L"revision bump must release stale hold and reseed baseline");
+				Assert::IsFalse(ctrl.Pending());
+				Assert::IsTrue(reseeded.fallbackChanged);
+				Assert::IsFalse(reseeded.fallback.engaged);
+				Assert::AreEqual(0, rev2ContractCalls, L"reseeding baseline on new revision must not build a crossing contract");
+
+				const auto steady = ctrl.Evaluate(2, 0.0f, ctx, [&]() {
+					++rev2ContractCalls;
+					return offRev2;
+				});
+				Assert::IsFalse(steady.hold);
+				Assert::IsFalse(ctrl.Pending());
+				Assert::AreEqual(0, rev2ContractCalls);
+
+				job->Unblock();
+				Assert::IsTrue(WaitFor([&]() { return job->finished.load(std::memory_order_acquire); }, kWaitBound));
+				ctrl.Stop();
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(BakedConstantsCrossingRewarmsOnNonZeroValueChange)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BakedConstantsCrossingRewarmsOnNonZeroValueChange)
+		{
+			using namespace ContrastRecoveryWarmupTestDetail;
+			ReaperDrainGuard reaperDrain;
+
+			// Negative control: with dynamic_constants == true, changing non-zero 0.3f -> 0.2f neither holds nor builds a contract.
+			{
+				SyntheticFrameRig dynRig;
+				dynRig.params.dynamic_constants = true;
+				OwnedCache dynCache;
+				VpContrastRecoveryWarmup::Controller dynCtrl;
+				const VpContrastRecoveryWarmup::Context dynCtx{
+					dynRig.source, dynRig.target, dynRig.params, nullptr, dynCache.cache, true, false
+				};
+				int dynCalls = 0;
+				Assert::IsFalse(dynCtrl.Evaluate(1, 0.3f, dynCtx, [&]() {
+					++dynCalls;
+					return VpContrastRecoveryWarmup::BuildContract(
+						1, dynRig.source, dynRig.target, dynRig.params, nullptr, 0, nullptr, true, false, 0.3f);
+				}).hold);
+				const auto dynStep = dynCtrl.Evaluate(1, 0.2f, dynCtx, [&]() {
+					++dynCalls;
+					return VpContrastRecoveryWarmup::BuildContract(
+						1, dynRig.source, dynRig.target, dynRig.params, nullptr, 0, nullptr, true, false, 0.2f);
+				});
+				Assert::IsFalse(dynStep.hold, L"negative control: dynamic_constants=true must not hold on 0.3 -> 0.2");
+				Assert::IsFalse(dynCtrl.Pending());
+				Assert::AreEqual(0, dynCalls);
+				dynCtrl.Stop();
+			}
+
+			// Baked constants leg: with dynamic_constants == false, 0.3f -> 0.2f triggers re-warm, holds at 0.3f, and releases on Adopt.
+			{
+				SyntheticFrameRig bakedRig;
+				bakedRig.params.dynamic_constants = false;
+				OwnedCache bakedCache;
+				ShaderCompileCounter counter;
+				VpContrastRecoveryWarmup::Controller bakedCtrl;
+				const VpContrastRecoveryWarmup::Context bakedCtx{
+					bakedRig.source, bakedRig.target, bakedRig.params, nullptr, bakedCache.cache, true, false
+				};
+				const VpContrastRecoveryWarmup::Contract c03 = VpContrastRecoveryWarmup::BuildContract(
+					1, bakedRig.source, bakedRig.target, bakedRig.params, nullptr, 0, nullptr, true, false, 0.3f);
+				const VpContrastRecoveryWarmup::Contract c02 = VpContrastRecoveryWarmup::BuildContract(
+					1, bakedRig.source, bakedRig.target, bakedRig.params, nullptr, 0, nullptr, true, false, 0.2f);
+				Assert::AreEqual(0.3, c03.contrastRecoveryValue, 1e-6);
+				Assert::AreEqual(0.2, c02.contrastRecoveryValue, 1e-6);
+				const std::string key02 = VpContrastRecoveryWarmup::MakeKey(c02);
+				Assert::AreNotEqual(VpContrastRecoveryWarmup::MakeKey(c03), key02);
+
+				auto worker = std::make_shared<NlsPipelinePreparation>();
+				ActiveWorkerOf(bakedCtrl) = worker;
+				auto pub = PublishedOf(bakedCtrl);
+				auto job02 = std::make_shared<BlockedJobState>();
+				ReleaseJobGuard rel02{ job02 };
+				Assert::IsTrue(SubmitBounded(*worker, key02, [job02, pub, key02]() {
+					job02->started.store(true, std::memory_order_release);
+					std::unique_lock<std::mutex> lk(job02->mu);
+					job02->cv.wait_for(lk, kWaitBound, [&]() { return job02->released; });
+					std::vector<uint8_t> blob = MakeSyntheticCacheBlob(0xC020ull);
+					{
+						std::lock_guard<std::mutex> plk(pub->mutex);
+						pub->blobs[key02] = std::move(blob);
+						pub->any.store(true, std::memory_order_release);
+					}
+					job02->finished.store(true, std::memory_order_release);
+					return true;
+				}));
+				Assert::IsTrue(WaitFor([&]() { return job02->started.load(std::memory_order_acquire); }, kWaitBound));
+
+				int bakedCalls = 0;
+				Assert::IsFalse(bakedCtrl.Evaluate(1, 0.3f, bakedCtx, [&]() {
+					++bakedCalls;
+					return c03;
+				}).hold);
+				Assert::AreEqual(0, bakedCalls);
+
+				const auto held = bakedCtrl.Evaluate(1, 0.2f, bakedCtx, [&]() {
+					++bakedCalls;
+					return c02;
+				});
+				Assert::AreEqual(1, bakedCalls, L"dynamic_constants=false must build contract on 0.3 -> 0.2 change");
+				Assert::IsTrue(held.hold, L"dynamic_constants=false must hold while warming new baked strength");
+				Assert::AreEqual(0.3f, held.heldRecovery, L"heldRecovery must preserve prior 0.3f baked strength");
+				Assert::IsTrue(bakedCtrl.Pending());
+
+				job02->Unblock();
+				Assert::IsTrue(WaitFor([&]() {
+					return worker->Get(key02) == NlsPipelinePreparation::Status::Ready;
+				}, kWaitBound));
+				Assert::IsTrue(bakedCtrl.Adopt(counter, bakedCache.cache) >= 1);
+
+				const auto ready = bakedCtrl.Evaluate(1, 0.2f, bakedCtx, [&]() {
+					++bakedCalls;
+					return c02;
+				});
+				Assert::IsFalse(ready.hold);
+				Assert::IsFalse(bakedCtrl.Pending());
+				const int callsAfterAdopt = bakedCalls;
+				Assert::IsFalse(bakedCtrl.Evaluate(1, 0.2f, bakedCtx, [&]() {
+					++bakedCalls;
+					return c02;
+				}).hold);
+				Assert::AreEqual(callsAfterAdopt, bakedCalls, L"adopted 0.2f baked value must stay steady");
+				bakedCtrl.Stop();
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(SatisfiedWarmCacheMarkerSkipsHoldAndSubmissionOnFreshController)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SatisfiedWarmCacheMarkerSkipsHoldAndSubmissionOnFreshController)
+		{
+			using namespace ContrastRecoveryWarmupTestDetail;
+			ReaperDrainGuard reaperDrain;
+			SyntheticFrameRig rig;
+			rig.params.dynamic_constants = true;
+			const VpContrastRecoveryWarmup::Contract offContract = VpContrastRecoveryWarmup::BuildContract(
+				1, rig.source, rig.target, rig.params, nullptr, 0, nullptr, false, false);
+			const std::string offKey = VpContrastRecoveryWarmup::MakeKey(offContract);
+			Assert::IsFalse(offKey.empty());
+
+			uint8_t shaderPayload[64] = { 0x56, 0x50, 0x56, 0x31 };
+			pl_cache_obj shaderObjTemplate{};
+			shaderObjTemplate.key = 0xCAFE123456780001ULL;
+			shaderObjTemplate.data = shaderPayload;
+			shaderObjTemplate.size = sizeof(shaderPayload);
+
+			// Negative control: unmarked pl_cache holding the same shader object without VPVWARM1 marker holds and submits.
+			{
+				OwnedCache unmarkedCache;
+				pl_cache_obj shaderObj = shaderObjTemplate;
+				pl_cache_set(unmarkedCache.cache, &shaderObj);
+				Assert::IsFalse(VpWarmCacheMarker::IsSatisfied(unmarkedCache.cache, "contrast_recovery", offKey));
+
+				VpContrastRecoveryWarmup::Controller unmarkedCtrl;
+				auto unmarkedWorker = std::make_shared<NlsPipelinePreparation>();
+				ActiveWorkerOf(unmarkedCtrl) = unmarkedWorker;
+				const VpContrastRecoveryWarmup::Context unmarkedCtx{
+					rig.source, rig.target, rig.params, nullptr, unmarkedCache.cache, true, false
+				};
+				Assert::IsFalse(unmarkedCtrl.Evaluate(1, 0.3f, unmarkedCtx, [&]() { return offContract; }).hold);
+				const auto unmarkedOut = unmarkedCtrl.Evaluate(1, 0.0f, unmarkedCtx, [&]() { return offContract; });
+				Assert::IsTrue(unmarkedOut.hold, L"negative control: unmarked pl_cache must hold on polarity crossing");
+				Assert::IsTrue(unmarkedCtrl.Pending());
+				Assert::IsTrue(unmarkedWorker->Get(offKey) != NlsPipelinePreparation::Status::Missing,
+					L"negative control: unmarked pl_cache must submit background job");
+				Assert::IsTrue(WaitFor([&]() {
+					return unmarkedWorker->Get(offKey) == NlsPipelinePreparation::Status::Failed;
+				}, kWaitBound));
+				unmarkedCtrl.Stop();
+			}
+
+			// Marked cache leg: verified VpWarmCacheMarker in pl_cache satisfies fresh Controller immediately without hold or submit.
+			{
+				OwnedCache markedCache;
+				pl_cache_obj shaderObj = shaderObjTemplate;
+				pl_cache_set(markedCache.cache, &shaderObj);
+				const uint64_t markerKey = VpWarmCacheMarker::WriteMarker(markedCache.cache, "contrast_recovery", offKey);
+				Assert::AreNotEqual(uint64_t{ 0 }, markerKey);
+				Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(markedCache.cache, "contrast_recovery", offKey));
+
+				VpContrastRecoveryWarmup::Controller freshCtrl;
+				auto freshWorker = std::make_shared<NlsPipelinePreparation>();
+				ActiveWorkerOf(freshCtrl) = freshWorker;
+				const VpContrastRecoveryWarmup::Context markedCtx{
+					rig.source, rig.target, rig.params, nullptr, markedCache.cache, true, false
+				};
+				Assert::IsFalse(freshCtrl.Evaluate(1, 0.3f, markedCtx, [&]() { return offContract; }).hold);
+				const auto satisfiedOut = freshCtrl.Evaluate(1, 0.0f, markedCtx, [&]() { return offContract; });
+				Assert::IsFalse(satisfiedOut.hold, L"satisfied warm-cache marker must release immediately without holding");
+				Assert::IsFalse(freshCtrl.Pending());
+				Assert::IsFalse(satisfiedOut.fallback.engaged);
+				Assert::IsTrue(freshWorker->Get(offKey) == NlsPipelinePreparation::Status::Missing,
+					L"satisfied warm-cache marker must not submit redundant background work");
+				freshCtrl.Stop();
 			}
 		}
 	};
@@ -1408,6 +1702,180 @@ namespace VideoProcessorTest
 					L"negative control: uncancelled job must publish non-empty blob");
 			}
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuWarpCompileMatchesLiveExtendedRangeAndProcessedSourceSignatures)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GpuWarpCompileMatchesLiveExtendedRangeAndProcessedSourceSignatures)
+		{
+			using namespace ContrastRecoveryWarmupTestDetail;
+			TargetLutGpuFixture fixture;
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Gpu,
+				"ContrastRecoveryWarmup_ExtendedRangeAndProcessedSource",
+				fixture.Create(),
+				"Could not create libplacebo D3D11 WARP/GPU device"))
+				return;
+
+			struct ScopedLogCapture
+			{
+				TargetLutGpuFixture& f;
+				ScopedLogCapture(TargetLutGpuFixture& fix, std::string* sink) : f(fix) { f.CaptureLog(sink); }
+				~ScopedLogCapture() { f.CaptureLog(nullptr); }
+			};
+
+			struct ScopedPlTex
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				ScopedPlTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~ScopedPlTex() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			};
+
+			struct ScopedErHooks
+			{
+				ExtendedRange::Hooks hooks;
+				~ScopedErHooks() { hooks.Release(); }
+			};
+
+			Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+			Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+			DXGI_ADAPTER_DESC adapterDesc{};
+			Assert::IsTrue(SUCCEEDED(fixture.Device()->QueryInterface(IID_PPV_ARGS(dxgiDevice.GetAddressOf()))));
+			Assert::IsTrue(SUCCEEDED(dxgiDevice->GetAdapter(adapter.GetAddressOf())));
+			Assert::IsTrue(SUCCEEDED(adapter->GetDesc(&adapterDesc)));
+			const int featureLevel = static_cast<int>(fixture.Device()->GetFeatureLevel());
+
+			pl_gpu gpu = fixture.Gpu();
+			HdrDownscaleSurface surf;
+			Assert::IsTrue(surf.Create(gpu));
+
+			// 1. Live ExtendedRange contract (contract.hasExtendedRangeRestore == true):
+			//    equal HDR PQ colour spaces activate ExtendedRange Carry (PL_HOOK_RGB) + Restore (PL_HOOK_SCALED).
+			{
+				pl_frame erSource = surf.source;
+				pl_frame erTarget = surf.target;
+				erTarget.color = erSource.color;
+				ExtendedRange::Settings erSettings;
+				erSettings.hdrDynamicToneMapping = false;
+				const ExtendedRange::Decision erDecision = ExtendedRange::Decide(
+					true, erSettings, erSource.color, erTarget.color, nullptr, PL_LUT_UNKNOWN);
+				Assert::IsTrue(erDecision.Active(), L"precondition: ExtendedRange HDR passthrough decision must be Active");
+				Assert::IsTrue(erDecision.ScaledRestore());
+
+				ScopedErHooks liveEr;
+				liveEr.hooks.SetFrame(erDecision, erTarget.color);
+				const pl_hook* erHooks[2] = { liveEr.hooks.Carry(), liveEr.hooks.Restore(false) };
+
+				pl_color_map_params cm = MakeHdrColorMap(0.3f);
+				pl_render_params params = MakeHdrRenderParams(cm);
+				params.hooks = erHooks;
+				params.num_hooks = 2;
+
+				VpContrastRecoveryWarmup::Contract erContract = VpContrastRecoveryWarmup::BuildContract(
+					1, erSource, erTarget, params, erHooks, 2, nullptr, true, false);
+				erContract.adapterEnvTag = VpContrastRecoveryWarmup::ResolveAdapterEnvTag(fixture.Device(), false);
+				Assert::IsTrue(erContract.hasExtendedRangeRestore);
+				const std::string erKey = VpContrastRecoveryWarmup::MakeKey(erContract);
+				Assert::IsFalse(erKey.empty());
+
+				VpContrastRecoveryWarmup::Job erJob(erSource, erTarget, params, erContract, 0.3f);
+				erJob.adapter = adapterDesc.AdapterLuid;
+				erJob.featureLevel = featureLevel;
+				erJob.noCompute = false;
+
+				std::vector<uint8_t> erBlob;
+				Assert::IsTrue(erJob.Compile(erBlob), L"Job::Compile with hasExtendedRangeRestore=true must succeed on WARP");
+				Assert::IsFalse(erBlob.empty());
+
+				OwnedCache erCache;
+				ShaderCompileCounter erCounter;
+				Assert::IsTrue(erCounter.AdoptWorkerCache(erCache.cache, erBlob.data(), erBlob.size()) >= 1);
+				Assert::IsTrue(VpWarmCacheMarker::CountShaderObjects(erCache.cache) >= 1);
+				Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(erCache.cache, "contrast_recovery", erKey));
+
+				AttachCache attach(gpu, erCache.cache);
+				OwnedRenderer erRenderer(fixture.Log(), gpu);
+				Assert::IsNotNull(erRenderer.renderer);
+				std::string erLog;
+				unsigned long long liveCompiles = 0;
+				{
+					ScopedLogCapture cap(fixture, &erLog);
+					liveCompiles = RenderFrameCounted(
+						gpu, erRenderer.renderer, erCache.cache, erCounter, erSource, erTarget, params, 1);
+				}
+				AssertCleanLibplaceboLog(erLog, "ExtendedRange live render after Job::Compile");
+				Assert::AreEqual(0ull, liveCompiles,
+					L"Job::Compile ExtendedRange twin must match live signature with 0 render compiles");
+			}
+
+			// 2. Processed-source contract (contract.processedSource == true):
+			//    full-range RGBA16F intermediate target with dither/mixer/blend stripped.
+			{
+				const pl_fmt rgba16f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 0,
+					static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_BLITTABLE));
+				Assert::IsNotNull(rgba16f);
+				pl_tex_params tp{};
+				tp.w = 128;
+				tp.h = 72;
+				tp.format = rgba16f;
+				tp.sampleable = true;
+				tp.renderable = true;
+				tp.blit_dst = true;
+				ScopedPlTex procTex(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(procTex.tex);
+
+				pl_frame procTarget = surf.target;
+				procTarget.planes[0].texture = procTex.tex;
+				procTarget.planes[0].components = 4;
+				procTarget.planes[0].component_mapping[0] = 0;
+				procTarget.planes[0].component_mapping[1] = 1;
+				procTarget.planes[0].component_mapping[2] = 2;
+				procTarget.planes[0].component_mapping[3] = 3;
+				procTarget.repr = pl_color_repr_rgb;
+				procTarget.repr.levels = PL_COLOR_LEVELS_FULL;
+				procTarget.repr.alpha = PL_ALPHA_NONE;
+
+				pl_color_map_params cm = MakeHdrColorMap(0.3f);
+				pl_render_params params = MakeHdrRenderParams(cm);
+
+				VpContrastRecoveryWarmup::Contract procContract = VpContrastRecoveryWarmup::BuildContract(
+					1, surf.source, procTarget, params, nullptr, 0, nullptr, true, true);
+				procContract.adapterEnvTag = VpContrastRecoveryWarmup::ResolveAdapterEnvTag(fixture.Device(), false);
+				Assert::IsTrue(procContract.processedSource);
+				const std::string procKey = VpContrastRecoveryWarmup::MakeKey(procContract);
+				Assert::IsFalse(procKey.empty());
+
+				VpContrastRecoveryWarmup::Job procJob(surf.source, surf.target, params, procContract, 0.3f);
+				procJob.adapter = adapterDesc.AdapterLuid;
+				procJob.featureLevel = featureLevel;
+				procJob.noCompute = false;
+
+				std::vector<uint8_t> procBlob;
+				Assert::IsTrue(procJob.Compile(procBlob), L"Job::Compile with processedSource=true must succeed on WARP");
+				Assert::IsFalse(procBlob.empty());
+
+				OwnedCache procCache;
+				ShaderCompileCounter procCounter;
+				Assert::IsTrue(procCounter.AdoptWorkerCache(procCache.cache, procBlob.data(), procBlob.size()) >= 1);
+				Assert::IsTrue(VpWarmCacheMarker::CountShaderObjects(procCache.cache) >= 1);
+				Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(procCache.cache, "contrast_recovery", procKey));
+
+				AttachCache attach(gpu, procCache.cache);
+				OwnedRenderer procRenderer(fixture.Log(), gpu);
+				Assert::IsNotNull(procRenderer.renderer);
+				std::string procLog;
+				unsigned long long procCompiles = 0;
+				{
+					ScopedLogCapture cap(fixture, &procLog);
+					procCompiles = RenderFrameCounted(
+						gpu, procRenderer.renderer, procCache.cache, procCounter, surf.source, procTarget, params, 1);
+				}
+				AssertCleanLibplaceboLog(procLog, "processedSource live render after Job::Compile");
+				Assert::AreEqual(0ull, procCompiles,
+					L"Job::Compile processedSource=true must match live RGBA16F signature with 0 render compiles");
+			}
+		}
 	};
 
 	TEST_CLASS(ContrastRecoveryWarmupSeamAndStopTests)
@@ -1485,7 +1953,32 @@ namespace VideoProcessorTest
 			Assert::IsTrue(cancelFlag->load(std::memory_order_acquire), L"Stop() must signal cooperative cancel flag");
 			blockedJob->Unblock();
 			Assert::IsTrue(WaitFor([&]() { return blockedJob->finished.load(std::memory_order_acquire); }, kWaitBound));
+
+			// Negative control while stopped == true: crossing holds and sets submitHoldoff without submitting to worker.
+			auto stoppedWorker = std::make_shared<NlsPipelinePreparation>();
+			ActiveWorkerOf(ctrl) = stoppedWorker;
+			Assert::IsFalse(ctrl.Evaluate(1, 0.3f, ctx, [&]() { return cA; }).hold);
+			const auto stoppedDecision = ctrl.Evaluate(1, 0.0f, ctx, [&]() { return offContract; });
+			Assert::IsTrue(stoppedDecision.hold, L"stopped controller still holds on polarity crossing");
+			Assert::IsTrue(stoppedWorker->Get(offKey) == NlsPipelinePreparation::Status::Missing,
+				L"negative control: stopped == true must suppress background worker submission");
+
+			// Stop() clears the 250 ms submitHoldoff and resets baseline; Resume() re-arms background worker submission.
+			ctrl.Stop();
 			ctrl.Resume();
+			auto resumedWorker = std::make_shared<NlsPipelinePreparation>();
+			ActiveWorkerOf(ctrl) = resumedWorker;
+			Assert::IsFalse(ctrl.Evaluate(1, 0.3f, ctx, [&]() { return cA; }).hold);
+			const auto resumedDecision = ctrl.Evaluate(1, 0.0f, ctx, [&]() { return offContract; });
+			Assert::IsTrue(resumedDecision.hold, L"Resume() crossing must hold while background job compiles");
+			Assert::IsTrue(ctrl.Pending(), L"Resume() crossing must mark controller Pending()");
+			Assert::IsTrue(resumedWorker->Get(offKey) != NlsPipelinePreparation::Status::Missing,
+				L"Resume() must re-enable background worker submission");
+			Assert::IsTrue(WaitFor([&]() {
+				const auto st = resumedWorker->Get(offKey);
+				return st == NlsPipelinePreparation::Status::Ready || st == NlsPipelinePreparation::Status::Failed;
+			}, kWaitBound));
+			ctrl.Stop();
 		}
 	};
 }

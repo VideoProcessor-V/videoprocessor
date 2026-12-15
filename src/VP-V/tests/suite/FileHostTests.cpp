@@ -11,6 +11,7 @@
 #include <VP-V/modules/control/config/VpvProfilePolicy.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/input/capture/filesource/FileHost.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 #include <Windows.h>
 #include <fstream>
 #include <set>
@@ -44,20 +45,11 @@ namespace Tests
 
 		struct FileHostTempDirectory
 		{
+			VpvTestSupport::ScopedTempDir tempDir;
 			std::string path;
 			FileHostTempDirectory()
+				: tempDir("vpfilehost"), path(tempDir.path)
 			{
-				char directory[MAX_PATH]{};
-				Assert::IsTrue(GetTempPathA(MAX_PATH, directory) != 0);
-				path = std::string(directory) + "vpfilehost_" + std::to_string(GetCurrentProcessId()) + "_" +
-					std::to_string(GetTickCount64());
-				Assert::IsTrue(CreateDirectoryA(path.c_str(), nullptr) != 0);
-			}
-			~FileHostTempDirectory()
-			{
-				DeleteFileA(ConfigPath().c_str());
-				DeleteFileA(VpvPath().c_str());
-				RemoveDirectoryA(path.c_str());
 			}
 			std::string ConfigPath() const { return path + "\\VideoProcessor.cfg"; }
 			std::string VpvPath() const { return path + "\\vpv.cfg"; }
@@ -71,6 +63,29 @@ namespace Tests
 				std::ofstream out(VpvPath(), std::ios::trunc | std::ios::binary);
 				out << text;
 			}
+		};
+
+		struct ActiveRuleVarsGuard
+		{
+			Vpv::ProfileRules::RuleVariables prev;
+			ActiveRuleVarsGuard() : prev(Vpv::ProfileRules::ActiveRuleVariables()) {}
+			~ActiveRuleVarsGuard() { Vpv::ProfileRules::SetActiveRuleVariables(prev); }
+			ActiveRuleVarsGuard(const ActiveRuleVarsGuard&) = delete;
+			ActiveRuleVarsGuard& operator=(const ActiveRuleVarsGuard&) = delete;
+		};
+
+		struct HostGuard
+		{
+			FileSource::FileHost& host;
+			explicit HostGuard(FileSource::FileHost& h) : host(h) {}
+			~HostGuard()
+			{
+				host.Stop();
+				host.SetRenderer(nullptr);
+				host.SetApplyHandler({});
+			}
+			HostGuard(const HostGuard&) = delete;
+			HostGuard& operator=(const HostGuard&) = delete;
 		};
 
 		class FileHostFakeRenderer : public IVideoRenderer
@@ -252,6 +267,7 @@ namespace Tests
 
 		TEST_METHOD(HostResolvesFileRulesAndAppliesToTheRenderer)
 		{
+			ActiveRuleVarsGuard ruleVarsGuard;
 			FileHostTempDirectory directory;
 			directory.Write(kFileHostBillConfig);
 			directory.WriteVpv(kFileHostVpvConfig);
@@ -260,7 +276,10 @@ namespace Tests
 			environment.installDir = [](std::wstring&) { return false; };
 			environment.moduleDirectory = [module]() { return module; };
 			environment.localAppData = []() { return std::wstring(); };
+			FileHostFakeRenderer renderer;
+			int handled = 0;
 			FileSource::FileHost host(environment);
+			HostGuard hostGuard(host);
 			std::string error;
 			Assert::IsTrue(host.Start(error, false), FileHostWide(error).c_str());
 			Assert::AreEqual(FileHostWide(directory.ConfigPath()), host.ConfigurationPath());
@@ -280,8 +299,6 @@ namespace Tests
 				Assert::AreEqual(std::string("files"), vpvSelected, L"the VP-V sidecar source==file profile is selected");
 			}
 
-			FileHostFakeRenderer renderer;
-			int handled = 0;
 			host.SetApplyHandler([&handled](const FileSource::FileHost::ApplyOutcome& outcome)
 			{
 				if (outcome.applied) ++handled;
@@ -321,14 +338,16 @@ namespace Tests
 
 		TEST_METHOD(MissingConfigurationKeepsDefaults)
 		{
+			ActiveRuleVarsGuard ruleVarsGuard;
+			FileHostFakeRenderer renderer;
 			FileSource::FileHost host(FakeEnvironment(nullptr, L"Z:\\nowhere", L"", {}));
+			HostGuard hostGuard(host);
 			std::string error;
 			Assert::IsFalse(host.Start(error, false));
 			Assert::IsTrue(error.find("not found") != std::string::npos, FileHostWide(error).c_str());
 			Assert::AreEqual(0, host.AvOffsetMs());
 			Assert::AreEqual(3000u, host.LedHoldoverMs());
 			Assert::IsTrue(host.Snapshot() == nullptr);
-			FileHostFakeRenderer renderer;
 			host.SetRenderer(&renderer);
 			Assert::AreEqual(0, renderer.applies, L"no snapshot: nothing applied");
 			host.SetRenderer(nullptr);
@@ -336,6 +355,7 @@ namespace Tests
 
 		TEST_METHOD(WatcherReappliesAnEditedFile)
 		{
+			ActiveRuleVarsGuard ruleVarsGuard;
 			FileHostTempDirectory directory;
 			directory.Write(kFileHostBillConfig);
 			directory.WriteVpv(kFileHostVpvConfig);
@@ -344,6 +364,7 @@ namespace Tests
 			environment.installDir = [](std::wstring&) { return false; };
 			environment.moduleDirectory = [module]() { return module; };
 			FileSource::FileHost host(environment);
+			HostGuard hostGuard(host);
 			std::string error;
 			Assert::IsTrue(host.Start(error, true), FileHostWide(error).c_str());
 			std::string editedVpv(kFileHostVpvConfig);
@@ -354,6 +375,143 @@ namespace Tests
 				Sleep(20);
 			Assert::AreEqual(75, host.AvOffsetMs(), L"the watcher picked up the vpv.cfg edit after the debounce");
 			host.Stop();
+		}
+
+		TEST_METHOD(CorruptSiblingVpvCfgFailsClosedAtStartAndPreservesLastValidOnReload)
+		{
+			ActiveRuleVarsGuard ruleVarsGuard;
+
+			auto writeText = [](const std::string& path, const std::string& text)
+			{
+				std::ofstream out(path, std::ios::trunc | std::ios::binary);
+				out << text;
+			};
+
+			// Part A: malformed sibling vpv.cfg at cold Start() fails closed (OriginalPathway == true, LedHoldoverMs == 0)
+			// while still loading and applying Bill's valid VideoProcessor.cfg.
+			{
+				VpvTestSupport::ScopedTempDir dir("vpfilehost-corrupt-start");
+				writeText(dir.path + "\\VideoProcessor.cfg", kFileHostBillConfig);
+				writeText(dir.path + "\\vpv.cfg", "[general\nfile_av_offset_ms: -120\nfile_led_holdover_ms: 1500\n");
+				const std::wstring module = FileHostWide(dir.path);
+				FileSource::FileHostEnvironment environment = FileSource::FileHostEnvironment::System();
+				environment.installDir = [](std::wstring&) { return false; };
+				environment.moduleDirectory = [module]() { return module; };
+				environment.localAppData = []() { return std::wstring(); };
+
+				FileHostFakeRenderer renderer;
+				FileSource::FileHost host(environment);
+				HostGuard hostGuard(host);
+				std::string error;
+				Assert::IsTrue(host.Start(error, false), FileHostWide(error).c_str());
+				Assert::IsTrue(host.OriginalPathway(), L"corrupt sibling vpv.cfg at Start must fail closed to Original pathway");
+				Assert::AreEqual(0u, host.LedHoldoverMs(), L"corrupt sibling vpv.cfg at Start must zero LED holdover");
+				host.SetRenderer(&renderer);
+				Assert::AreEqual(1, renderer.applies, L"Bill's VideoProcessor.cfg must still apply when vpv.cfg fails closed");
+				Assert::AreEqual(std::string("everyday"), renderer.lastDisplay);
+			}
+
+			// Part B: corrupt vpv.cfg edit during ReloadIfChanged() is rejected and preserves last valid state.
+			{
+				VpvTestSupport::ScopedTempDir dir("vpfilehost-corrupt-reload");
+				writeText(dir.path + "\\VideoProcessor.cfg", kFileHostBillConfig);
+				writeText(dir.path + "\\vpv.cfg",
+					"[general]\nfile_av_offset_ms: -120\nfile_led_holdover_ms: 500\n"
+					"[vprenderer.everyday]\nsaturation: 0\n");
+				const std::wstring module = FileHostWide(dir.path);
+				FileSource::FileHostEnvironment environment = FileSource::FileHostEnvironment::System();
+				environment.installDir = [](std::wstring&) { return false; };
+				environment.moduleDirectory = [module]() { return module; };
+				environment.localAppData = []() { return std::wstring(); };
+
+				FileHostFakeRenderer renderer;
+				FileSource::FileHost host(environment);
+				HostGuard hostGuard(host);
+				std::string error;
+				Assert::IsTrue(host.Start(error, false), FileHostWide(error).c_str());
+				host.SetRenderer(&renderer);
+				Assert::AreEqual(-120, host.AvOffsetMs());
+				Assert::AreEqual(500u, host.LedHoldoverMs());
+				Assert::IsFalse(host.OriginalPathway());
+				Assert::AreEqual(1, renderer.applies);
+
+				writeText(dir.path + "\\vpv.cfg", "[general\nfile_av_offset_ms: 999\nfile_led_holdover_ms: 9000\n");
+				error.clear();
+				Assert::IsFalse(host.ReloadIfChanged(error), L"corrupt mid-edit vpv.cfg must be rejected on reload");
+				Assert::IsFalse(error.empty());
+				Assert::AreEqual(-120, host.AvOffsetMs(), L"last valid AvOffsetMs must be preserved");
+				Assert::AreEqual(500u, host.LedHoldoverMs(), L"last valid LedHoldoverMs must be preserved");
+				Assert::IsFalse(host.OriginalPathway(), L"last valid VP-V pathway state must be preserved");
+				Assert::AreEqual(1, renderer.applies, L"rejected reload must not re-apply to renderer");
+			}
+		}
+
+		TEST_METHOD(VideoStateRendererNameAndRefreshRateChangesReevaluateProfiles)
+		{
+			ActiveRuleVarsGuard ruleVarsGuard;
+
+			VpvTestSupport::ScopedTempDir dir("vpfilehost-live-rules");
+			{
+				std::ofstream out(dir.path + "\\VideoProcessor.cfg", std::ios::trunc | std::ios::binary);
+				out << "[general]\npersist_profile_selection: false\n"
+					"[vprenderer.everyday]\nquality: high\n"
+					"[vprenderer.sdr]\nwhen: $eotf == \"sdr\"\nsdr_black_nits: 0.01\n"
+					"[vprenderer.hdr_fast]\nwhen: $eotf == \"pq\" && $actual_refresh > 100 && $renderer == \"libplacebo\"\nsdr_black_nits: 0.02\n"
+					"[vprenderer.hdr]\nwhen: $eotf == \"pq\"\nsdr_black_nits: 0.05\n";
+			}
+
+			const std::wstring module = FileHostWide(dir.path);
+			FileSource::FileHostEnvironment environment = FileSource::FileHostEnvironment::System();
+			environment.installDir = [](std::wstring&) { return false; };
+			environment.moduleDirectory = [module]() { return module; };
+			environment.localAppData = []() { return std::wstring(); };
+
+			FileHostFakeRenderer renderer;
+			FileSource::FileHost host(environment);
+			HostGuard hostGuard(host);
+			std::string error;
+			Assert::IsTrue(host.Start(error, false), FileHostWide(error).c_str());
+			host.SetRenderer(&renderer);
+			Assert::AreEqual(1, renderer.applies);
+			Assert::AreEqual(std::string("everyday"), renderer.lastDisplay);
+
+			host.SetRendererName("libplacebo");
+			VideoStateComPtr sdrState = new VideoState();
+			sdrState->valid = true;
+			sdrState->eotf = EOTF::SDR;
+			sdrState->colorspace = ColorSpace::REC_709;
+			sdrState->displayMode = std::make_shared<DisplayMode>(1920, 1080, false, 24000, 1001);
+			host.UpdateVideoState(sdrState);
+			Assert::AreEqual(std::string("sdr"), renderer.lastDisplay);
+			const int appliesAfterSdr = renderer.applies;
+			Assert::AreEqual(2, appliesAfterSdr);
+
+			// Negative control: duplicate UpdateVideoState with identical signal is a no-op.
+			host.UpdateVideoState(sdrState);
+			Assert::AreEqual(appliesAfterSdr, renderer.applies, L"duplicate UpdateVideoState must not re-apply");
+
+			host.SetActualRefreshRate(59.94);
+			VideoStateComPtr pqState = new VideoState();
+			pqState->valid = true;
+			pqState->eotf = EOTF::PQ;
+			pqState->colorspace = ColorSpace::BT_2020;
+			pqState->displayMode = std::make_shared<DisplayMode>(3840, 2160, false, 60000, 1001);
+			host.UpdateVideoState(pqState);
+			Assert::AreEqual(std::string("hdr"), renderer.lastDisplay, L"PQ at 59.94 Hz selects [vprenderer.hdr]");
+			Assert::AreEqual(appliesAfterSdr + 1, renderer.applies);
+
+			// Changing renderer away from libplacebo prevents hdr_fast even above 100 Hz.
+			host.SetRendererName("evr");
+			host.SetActualRefreshRate(119.88);
+			Assert::AreEqual(std::string("hdr"), renderer.lastDisplay, L"renderer != libplacebo must keep [vprenderer.hdr]");
+
+			// Switching renderer to libplacebo at 119.88 Hz activates [vprenderer.hdr_fast], and dropping refresh reverts to [vprenderer.hdr].
+			host.SetRendererName("libplacebo");
+			Assert::AreEqual(std::string("hdr_fast"), renderer.lastDisplay, L"PQ + 119.88 Hz + libplacebo selects [vprenderer.hdr_fast]");
+			host.SetActualRefreshRate(59.94);
+			Assert::AreEqual(std::string("hdr"), renderer.lastDisplay);
+			host.SetActualRefreshRate(119.88);
+			Assert::AreEqual(std::string("hdr_fast"), renderer.lastDisplay);
 		}
 	};
 }

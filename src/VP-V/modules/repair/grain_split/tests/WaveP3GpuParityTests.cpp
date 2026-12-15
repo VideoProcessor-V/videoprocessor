@@ -3136,5 +3136,103 @@ namespace WaveP3GpuParityTestsNs
 				Assert::AreEqual(blocksCleanF[i], blocksPoisonF[i], 1e-4f, L"GSP-05: Out().blocks matches zero-sanitized control");
 			}
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ChromaNeutralGreyBlocksExcludedFromGpuNlfInScalarAndPairWithLumaNegativeControl)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ChromaNeutralGreyBlocksExcludedFromGpuNlfInScalarAndPairWithLumaNegativeControl)
+		{
+			namespace G = GrainSplit::Gpu;
+
+			WarpGpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"create WARP D3D11 device");
+			pl_gpu gpu = dev.gpu;
+
+			// 192x128 = 12x8 = 96 blocks of B = 16:
+			//   - 40% neutral-grey flat blocks (39/96 = 40.6% >= 25% active blocks, Cb = Cr = 512 in middle guard bin 4)
+			//   - ~60% grainy colored blocks in the same bin 4 [512, 640) (Cb ~ 560, Cr ~ 600, sigma = 3.5 codes).
+			// Interior grainy blocks bx >= 7 sit >= 3 blocks clear of bx <= 4 so the 5x5 NMIN window contains zero flat blocks;
+			// thus only the NLF bin-4 cap distinguishes isChroma = true (guards neutral grey) from isChroma = false (collapses N -> 0).
+			constexpr int CW = 192, CH = 128, B = 16;
+			constexpr double cu10 = 64.0 / 65535.0;
+			std::vector<uint16_t> cbCodes(static_cast<size_t>(CW * CH)), crCodes(static_cast<size_t>(CW * CH));
+			std::mt19937 rngCb(20261214u), rngCr(20261215u);
+			std::normal_distribution<double> noise(0.0, 3.5);
+			for (int y = 0; y < CH; ++y)
+			{
+				for (int x = 0; x < CW; ++x)
+				{
+					const int bx = x / B, by = y / B;
+					const bool neutralGrey = (bx < 4) || (bx == 4 && by < 7); // 39 / 96 blocks = 40.625%
+					const size_t idx = static_cast<size_t>(y * CW + x);
+					if (neutralGrey)
+					{
+						cbCodes[idx] = 512u;
+						crCodes[idx] = 512u;
+					}
+					else
+					{
+						cbCodes[idx] = static_cast<uint16_t>(std::lround((std::min)(1023.0, (std::max)(0.0, 560.0 + noise(rngCb)))));
+						crCodes[idx] = static_cast<uint16_t>(std::lround((std::min)(1023.0, (std::max)(0.0, 600.0 + noise(rngCr)))));
+					}
+				}
+			}
+
+			TexGuard uvTex(gpu, UploadRg16(gpu, cbCodes, crCodes, CW, CH, 6));
+			const GrainSplit::Params law = GrainSplit::DefaultParams();
+			const GrainSplit::Split cpuCbChroma = GrainSplit::Compute(CpuPlaneFromCodes(cbCodes, CW, CH), 1.0, B, law, true);
+			const GrainSplit::Split cpuCrChroma = GrainSplit::Compute(CpuPlaneFromCodes(crCodes, CW, CH), 1.0, B, law, true);
+
+			G::Options optChroma;
+			optChroma.seq = 9401u;
+			optChroma.isChroma = true;
+
+			SplitterGuard spScalarCb(gpu), spScalarCr(gpu), spPair(gpu), spLumaNegCb(gpu), spLumaNegCr(gpu);
+			G::Frame pairCb{}, pairCr{};
+			Assert::IsTrue(spScalarCb.splitter.Compute(gpu, dev.dispatch, uvTex.tex, 0, cu10, 1.0, B, law, optChroma),
+				Wide(spScalarCb.splitter.LastError()).c_str());
+			Assert::IsTrue(spScalarCr.splitter.Compute(gpu, dev.dispatch, uvTex.tex, 1, cu10, 1.0, B, law, optChroma),
+				Wide(spScalarCr.splitter.LastError()).c_str());
+			Assert::IsTrue(spPair.splitter.ComputePair(gpu, dev.dispatch, uvTex.tex, cu10, 1.0, B, law, optChroma, pairCb, pairCr),
+				Wide(spPair.splitter.LastError()).c_str());
+
+			// Same-input negative control: isChroma = false treats the 40.6% zero-energy Cb=Cr=512 blocks as valid luma blocks and collapses bin-4 NLF to < 0.1!
+			G::Options optLumaNeg = optChroma;
+			optLumaNeg.isChroma = false;
+			Assert::IsTrue(spLumaNegCb.splitter.Compute(gpu, dev.dispatch, uvTex.tex, 0, cu10, 1.0, B, law, optLumaNeg),
+				Wide(spLumaNegCb.splitter.LastError()).c_str());
+			Assert::IsTrue(spLumaNegCr.splitter.Compute(gpu, dev.dispatch, uvTex.tex, 1, cu10, 1.0, B, law, optLumaNeg),
+				Wide(spLumaNegCr.splitter.LastError()).c_str());
+
+			const std::vector<float> sCbBlk = DownloadRgba32F(gpu, dev.dispatch, spScalarCb.splitter.Out().blocks);
+			const std::vector<float> sCrBlk = DownloadRgba32F(gpu, dev.dispatch, spScalarCr.splitter.Out().blocks);
+			const std::vector<float> pCbBlk = DownloadRgba32F(gpu, dev.dispatch, pairCb.blocks);
+			const std::vector<float> pCrBlk = DownloadRgba32F(gpu, dev.dispatch, pairCr.blocks);
+			const std::vector<float> negCbBlk = DownloadRgba32F(gpu, dev.dispatch, spLumaNegCb.splitter.Out().blocks);
+			const std::vector<float> negCrBlk = DownloadRgba32F(gpu, dev.dispatch, spLumaNegCr.splitter.Out().blocks);
+
+			Assert::IsTrue(MaxAbsDiffChannels(pCbBlk, sCbBlk) <= 1e-4 && MaxAbsDiffChannels(pCrBlk, sCrBlk) <= 1e-4,
+				L"AUD04-G13: ComputePair and scalar Compute(isChroma=true) block outputs must match within 1e-4");
+
+			const int bw = CW / B, bh = CH / B;
+			for (int by = 0; by < bh; ++by)
+			{
+				for (int bx = 7; bx < bw; ++bx)
+				{
+					const size_t bi = static_cast<size_t>(by * bw + bx);
+					const double gCb = sCbBlk[bi * 4u], gCr = sCrBlk[bi * 4u];
+					const double pCb = pCbBlk[bi * 4u], pCr = pCrBlk[bi * 4u];
+					const double cCb = cpuCbChroma.N[bi], cCr = cpuCrChroma.N[bi];
+					Assert::IsTrue(gCb >= 6.0 && pCb >= 6.0 && gCr >= 6.0 && pCr >= 6.0,
+						L"AUD04-G13: isChroma=true and ComputePair must preserve grainy chroma N >= 6.0 despite >40% neutral grey");
+					Assert::IsTrue(std::fabs(gCb - cCb) / cCb <= 0.02 && std::fabs(pCb - cCb) / cCb <= 0.02,
+						L"AUD04-G13: GPU Cb chroma N matches CPU GrainSplit::Compute(..., isChroma=true)");
+					Assert::IsTrue(std::fabs(gCr - cCr) / cCr <= 0.02 && std::fabs(pCr - cCr) / cCr <= 0.02,
+						L"AUD04-G13: GPU Cr chroma N matches CPU GrainSplit::Compute(..., isChroma=true)");
+					Assert::IsTrue(negCbBlk[bi * 4u] < 0.1f && negCrBlk[bi * 4u] < 0.1f,
+						L"AUD04-G13 negative control: same-input isChroma=false collapses grainy N < 0.1");
+				}
+			}
+		}
 	};
 } // namespace WaveP3GpuParityTestsNs

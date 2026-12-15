@@ -13,6 +13,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -175,11 +176,12 @@ namespace
 			nearBlack += p.kind == PatchKind::NearBlack;
 			CHECK(p.space == PatchSpace::Device);
 			CHECK_EQ(p.rgb[0], p.rgb[1]);
+			CHECK_EQ(p.rgb[1], p.rgb[2]);
 		}
 		CHECK_EQ(btb, 4); CHECK_EQ(wtw, 2); CHECK_EQ(black, 1); CHECK(nearBlack >= 5);
 		for (const Patch& p : grey)
-			if (p.kind == PatchKind::Btb) CHECK(p.rgb[0] < 0.0);
-			else if (p.kind == PatchKind::Wtw) CHECK(p.rgb[0] > 1.0);
+			if (p.kind == PatchKind::Btb) CHECK(p.rgb[0] < 0.0 && p.rgb[1] < 0.0 && p.rgb[2] < 0.0);
+			else if (p.kind == PatchKind::Wtw) CHECK(p.rgb[0] > 1.0 && p.rgb[1] > 1.0 && p.rgb[2] > 1.0);
 
 		CHECK_EQ(PrimarySecondaryPatches().size(), static_cast<size_t>(24));
 		const std::vector<Patch> cube = CubePatches(5);
@@ -280,6 +282,19 @@ namespace
 		CHECK(dark.Done());                   // two agreeing readings above the floor
 		CHECK_NEAR(dark.Mean()[1], 0.3005, 1e-12);
 
+		// Near-black above floor (Y = 0.30, white = 100.0) with steady Y/Z but oscillating X:
+		// Done() must check all 3 XYZ channels rather than Y alone.
+		ReadingAccumulator xOscillating(policy, 100.0);
+		xOscillating.Add({ 0.20, 0.30, 0.30 });
+		xOscillating.Add({ 0.45, 0.30, 0.30 });
+		CHECK(xOscillating.NearBlack() && !xOscillating.FloorLimited());
+		CHECK_NEAR(xOscillating.SpreadY(), 0.0, 1e-12);
+		CHECK(!xOscillating.Done());
+		xOscillating.Add({ 0.20, 0.30, 0.30 });
+		CHECK(!xOscillating.Done());
+		xOscillating.Add({ 0.45, 0.30, 0.30 });
+		CHECK(xOscillating.Done());           // reaches nearBlackMaxReads (4)
+
 		ReadingAccumulator floorLimited(policy, 100.0);
 		floorLimited.Add({ 0.01, 0.01, 0.01 });
 		floorLimited.Add({ 0.01, 0.01, 0.01 });
@@ -315,6 +330,46 @@ namespace
 			last = sum;
 		}
 		CHECK(neutralCount >= 15);
+
+		// interval = 0 (BuildPlan(PlanKind::Quick, 0)): keeps only the initial drift reference (remDrifts == 0).
+		const std::vector<Patch> singleDriftPlan = BuildPlan(PlanKind::Quick, 0);
+		int singleDrifts = 0;
+		for (const Patch& p : singleDriftPlan)
+			if (p.kind == PatchKind::DriftReference) ++singleDrifts;
+		CHECK_EQ(singleDrifts, 1);
+		const std::vector<Patch> orderedSingleDrift = OrderForMeasurement(singleDriftPlan);
+		CHECK_EQ(orderedSingleDrift.size(), singleDriftPlan.size());
+		CHECK(orderedSingleDrift.front().kind == PatchKind::DriftReference);
+		CHECK(orderedSingleDrift.back().kind != PatchKind::DriftReference);
+		CHECK(orderedSingleDrift[1].kind == PatchKind::Wtw && orderedSingleDrift[1].rgb[0] > 1.0);
+
+		// Truly drift-free patch vector (drifts.empty() branch): partitions device white (1, 1, 1) ahead of WTW (> 1).
+		std::vector<Patch> rawNoDrift = GreyscalePatches();
+		const std::vector<Patch> rawPrim = PrimarySecondaryPatches();
+		rawNoDrift.insert(rawNoDrift.end(), rawPrim.begin(), rawPrim.end());
+		const std::vector<Patch> orderedNoDrift = OrderForMeasurement(rawNoDrift);
+		CHECK_EQ(orderedNoDrift.size(), rawNoDrift.size());
+		CHECK(orderedNoDrift[0].space == PatchSpace::Device && orderedNoDrift[0].kind == PatchKind::Greyscale);
+		CHECK_NEAR(orderedNoDrift[0].rgb[0], 1.0, 1e-9);
+		CHECK_NEAR(orderedNoDrift[0].rgb[1], 1.0, 1e-9);
+		CHECK_NEAR(orderedNoDrift[0].rgb[2], 1.0, 1e-9);
+		CHECK(orderedNoDrift.size() > 2 && orderedNoDrift[1].kind == PatchKind::Wtw);
+		CHECK(orderedNoDrift[1].rgb[0] > 1.0);
+		double prevNoDrift = 1e9;
+		size_t noDriftNeutrals = 0;
+		for (size_t i = 1; i < orderedNoDrift.size(); ++i)
+		{
+			const Patch& p = orderedNoDrift[i];
+			const bool neutral = p.space == PatchSpace::Device && (p.kind == PatchKind::Black ||
+				p.kind == PatchKind::Greyscale || p.kind == PatchKind::NearBlack || p.kind == PatchKind::Btb ||
+				p.kind == PatchKind::Wtw);
+			if (!neutral) break;
+			++noDriftNeutrals;
+			const double sum = p.rgb[0] + p.rgb[1] + p.rgb[2];
+			CHECK(sum <= prevNoDrift + 1e-9);
+			prevNoDrift = sum;
+		}
+		CHECK_EQ(noDriftNeutrals + 1, GreyscalePatches().size());
 	}
 
 	void ColourMaths()
@@ -329,9 +384,43 @@ namespace
 		const Vec3 white = rgbToXyz * Vec3{ 1.0, 1.0, 1.0 };
 		CHECK_NEAR(white[1], 1.0, 1e-9);              // Y of white is 1
 		CHECK_NEAR(XyzToXy(white).x, 0.3127, 1e-4);   // D65
-		// CIEDE2000, Sharma, Wu and Dalal's published test pair 1 (2.0425) and identity.
+		// CIEDE2000, Sharma, Wu and Dalal (2005) test pairs: standard (2.0425), |h1'-h2'| > 180 deg (4.3065),
+		// 0/360 deg boundary wrap (h1' + h2' >= 360 deg, symmetric), zero chroma (2.3669), NaN, and identity.
 		CHECK_NEAR(DeltaE2000({ 50.0, 2.6772, -79.7751 }, { 50.0, 0.0, -82.7485 }), 2.0425, 1e-4);
+		CHECK_NEAR(DeltaE2000({ 50.0, 2.5, 0.0 }, { 50.0, 0.0, -2.5 }), 4.3065, 1e-4);
+		CHECK_NEAR(DeltaE2000({ 50.0, 0.0, -2.5 }, { 50.0, 2.5, 0.0 }), 4.3065, 1e-4);
+		const double wrapFwd = DeltaE2000({ 50.0, 2.5, 0.1 }, { 50.0, 2.5, -0.1 });
+		const double wrapRev = DeltaE2000({ 50.0, 2.5, -0.1 }, { 50.0, 2.5, 0.1 });
+		CHECK(wrapFwd > 0.1 && wrapFwd < 0.3);
+		CHECK_NEAR(wrapFwd, wrapRev, 1e-12);
+		CHECK_NEAR(DeltaE2000({ 50.0, 0.0, 0.0 }, { 50.0, -1.0, 2.0 }), 2.3669, 1e-4);
 		CHECK_NEAR(DeltaE2000({ 50.0, 10.0, 20.0 }, { 50.0, 10.0, 20.0 }), 0.0, 1e-12);
+		const double nan = std::numeric_limits<double>::quiet_NaN();
+		CHECK(std::isnan(DeltaE2000({ nan, 0.0, 0.0 }, { 50.0, 0.0, 0.0 })));
+		CHECK(std::isnan(DeltaE2000({ 50.0, 0.0, 0.0 }, { 50.0, nan, 0.0 })));
+
+		// CIELAB XyzToLab / LabToXyz round-trips above and below epsilon (216/24389) + NaN/non-positive white guards.
+		const Vec3 d65 = XyToXyz(Gamuts::D65(), 1.0);
+		const Vec3 whiteLab = XyzToLab(d65, d65);
+		CHECK_NEAR(whiteLab[0], 100.0, 1e-12);
+		CHECK_NEAR(whiteLab[1], 0.0, 1e-12);
+		CHECK_NEAR(whiteLab[2], 0.0, 1e-12);
+		for (const Vec3 sample : { Vec3{ 0.42, 0.50, 0.18 }, Vec3{ 0.002, 0.003, 0.001 }, Vec3{ 0.0, 0.0, 0.0 } })
+		{
+			const Vec3 lab = XyzToLab(sample, d65);
+			const Vec3 back = LabToXyz(lab, d65);
+			for (int c = 0; c < 3; ++c)
+				CHECK_NEAR(back[c], sample[c], 1e-12);
+		}
+		const Vec3 badWhite = XyzToLab(d65, { 0.0, 1.0, 1.0 });
+		CHECK(std::isnan(badWhite[0]) && std::isnan(badWhite[1]) && std::isnan(badWhite[2]));
+		const Vec3 badXyz = XyzToLab({ nan, 0.5, 0.5 }, d65);
+		CHECK(std::isnan(badXyz[0]) && std::isnan(badXyz[1]) && std::isnan(badXyz[2]));
+
+		// McCamy CCT approximation on CIE D65 (6504 +- 15 K) and CIE D50 (5003 +- 25 K).
+		CHECK_NEAR(CctMcCamy(Gamuts::D65()), 6504.0, 15.0);
+		CHECK_NEAR(CctMcCamy({ 0.34567, 0.35850 }), 5003.0, 25.0);
+
 		Mat3 singular;
 		for (int j = 0; j < 3; ++j) singular.m[1][j] = 0.0;
 		Mat3 out;

@@ -3832,5 +3832,267 @@ namespace Route4kTestsNs
 			Assert::IsTrue(diffNativeVsSafe > 5e-3f,
 				L"Positive control: native Nyquist source (codedRatio=1.0) must engage sharp Lanczos branch (>5e-3 divergence from safe)");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(OddLetterboxTopLeftChromaClampExcludesBarTexel)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OddLetterboxTopLeftChromaClampExcludesBarTexel)
+		{
+			// AUD04-G15: 2-plane 4:2:0 TOP_LEFT odd letterbox crop = {0, 15, 128, 113} must exclude
+			// bar-sited cy = 7 (p = 14.0 < 15), contrasted against outward {0, 14, 128, 114} negative control.
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"WARP device");
+			pl_gpu gpu = dev.Gpu();
+
+			const int sw = 128, sh = 128, cw = 64, ch = 64;
+			const int dw = 256, dh = 256;
+			std::vector<uint16_t> yData(static_cast<size_t>(sw) * sh, 0u);
+			for (int y = 15; y < 113; ++y)
+				for (int x = 0; x < sw; ++x)
+					yData[static_cast<size_t>(y) * sw + x] = static_cast<uint16_t>(std::lround(0.75 * 65535.0));
+
+			std::vector<uint16_t> uvData(static_cast<size_t>(cw) * ch * 2u, 0u);
+			for (int cy = 0; cy < ch; ++cy)
+				for (int cx = 0; cx < cw; ++cx)
+				{
+					const bool active = (cy >= 8 && cy < 56);
+					uvData[(static_cast<size_t>(cy) * cw + cx) * 2u + 0u] =
+						static_cast<uint16_t>(std::lround((active ? 0.85 : 0.10) * 65535.0));
+					uvData[(static_cast<size_t>(cy) * cw + cx) * 2u + 1u] =
+						static_cast<uint16_t>(std::lround((active ? 0.15 : 0.90) * 65535.0));
+				}
+
+			pl_tex_params yp{};
+			yp.w = sw; yp.h = sh; yp.format = pl_find_named_fmt(gpu, "r16"); yp.sampleable = true; yp.initial_data = yData.data();
+			TexGuard yTex(gpu, pl_tex_create(gpu, &yp));
+			pl_tex_params uvp{};
+			uvp.w = cw; uvp.h = ch; uvp.format = pl_find_named_fmt(gpu, "rg16"); uvp.sampleable = true; uvp.initial_data = uvData.data();
+			TexGuard uvTex(gpu, pl_tex_create(gpu, &uvp));
+			Assert::IsTrue(yTex.tex && uvTex.tex);
+
+			Route4k::Config cfg;
+			cfg.mode = Route4k::Mode::Always4k;
+			cfg.wBase = 0.5f;
+			Assert::IsTrue(Route4k::ParseKernel("lanczos3", cfg.sharpFilter));
+			Assert::IsTrue(Route4k::ParseKernel("hermite", cfg.safeFilter));
+			const Route4k::PlanResult plan = Route4k::Plan(sw, sh, dw, dh, dw, dh, false, true, false, cfg);
+			Assert::IsTrue(plan.shouldRun);
+
+			auto makeFrame = [&](float cropTop, float cropBot) {
+				pl_frame f{};
+				f.num_planes = 2;
+				f.planes[0].texture = yTex.tex; f.planes[0].components = 1; f.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				f.planes[1].texture = uvTex.tex; f.planes[1].components = 2;
+				f.planes[1].component_mapping[0] = PL_CHANNEL_CB; f.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+				f.planes[1].shift_x = -0.5f;
+				f.planes[1].shift_y = -0.5f;
+				f.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				f.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				f.repr.bits.sample_depth = 16;
+				f.repr.bits.color_depth = 10;
+				f.repr.bits.bit_shift = 6;
+				f.color = pl_color_space_bt709;
+				f.crop = { 0.0f, cropTop, static_cast<float>(sw), cropBot };
+				return f;
+			};
+
+			Route4k::Module mod;
+			Route4kGuard modGuard(gpu, mod);
+
+			pl_frame outOdd{};
+			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, makeFrame(15.0f, 113.0f), plan, cfg, outOdd, 0));
+			std::vector<float> uvOdd;
+			Assert::IsTrue(DownloadFloatComponents(gpu, outOdd.planes[1].texture, 2, uvOdd));
+			const int outCW = outOdd.planes[1].texture->params.w;
+			const size_t topActiveIdx = (static_cast<size_t>(16) * outCW + outCW / 2) * 2u;
+			Assert::AreEqual(0.85f, uvOdd[topActiveIdx + 0u], 2e-3f,
+				L"odd TOP_LEFT crop {0,15,128,113} must exclude bar-sited cy=7 and preserve Cb=0.85 at y=16");
+			Assert::AreEqual(0.15f, uvOdd[topActiveIdx + 1u], 2e-3f,
+				L"odd TOP_LEFT crop {0,15,128,113} must exclude bar-sited cy=7 and preserve Cr=0.15 at y=16");
+
+			pl_frame outEvenBleed{};
+			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, makeFrame(14.0f, 114.0f), plan, cfg, outEvenBleed, 1));
+			std::vector<float> uvBleed;
+			Assert::IsTrue(DownloadFloatComponents(gpu, outEvenBleed.planes[1].texture, 2, uvBleed));
+			Assert::IsTrue(std::fabs(uvBleed[topActiveIdx + 0u] - 0.85f) > 0.05f,
+				L"negative control: outward {0,14,128,114} includes bar-sited cy=7 and contaminates y=16 Cb");
+			Assert::IsTrue(std::fabs(uvBleed[topActiveIdx + 1u] - 0.15f) > 0.05f,
+				L"negative control: outward {0,14,128,114} includes bar-sited cy=7 and contaminates y=16 Cr");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(StageEightBitEdgeScaleNormalizesFullLimitedAndLsbAligned10BitEncodings)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(StageEightBitEdgeScaleNormalizesFullLimitedAndLsbAligned10BitEncodings)
+		{
+			// AUD04-G15: Verify terms.edgeIsStageEightBit = true SDR-gamma stageEdgeScale = 0.25 / stageSpan
+			// parity across full-range 10-bit P010, studio-limited 10-bit P010, and LSB-aligned (bit_shift = 0)
+			// 10-in-16 UNORM encodings.
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"WARP device");
+			pl_gpu gpu = dev.Gpu();
+
+			const int sw = 64, sh = 64, dw = 128, dh = 128;
+			pl_fmt r16 = pl_find_named_fmt(gpu, "r16");
+			pl_fmt r32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
+			pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsTrue(r16 && r32f && rgba32f);
+
+			Route4k::Config cfg;
+			cfg.mode = Route4k::Mode::Always4k;
+			cfg.wBase = 1.0f;
+			cfg.sharpAntiring = 0.0f;
+			cfg.safeAntiring = 0.0f;
+			Assert::IsTrue(Route4k::ParseKernel("lanczos3", cfg.sharpFilter));
+			Assert::IsTrue(Route4k::ParseKernel("hermite", cfg.safeFilter));
+			const Route4k::PlanResult plan = Route4k::Plan(sw, sh, dw, dh, dw, dh, false, true, false, cfg);
+			Assert::IsTrue(plan.shouldRun);
+
+			// High-grain P10g map (N_b = 100 -> g = grainFloor = 0) so w == 0 when e == 0 (safeFilter)
+			// and w == 1 when e == 1 (sharpFilter, because hb_weight overrides grain damping on strong edges!).
+			std::vector<float> p10gData(static_cast<size_t>(sw / 16) * (sh / 16) * 4u, 100.0f);
+			pl_tex_params gp{};
+			gp.w = sw / 16; gp.h = sh / 16; gp.format = rgba32f; gp.sampleable = true; gp.initial_data = p10gData.data();
+			TexGuard p10gTex(gpu, pl_tex_create(gpu, &gp));
+			Assert::IsNotNull(p10gTex.tex);
+
+			struct EncodingCase
+			{
+				const char* name;
+				bool limited;
+				int bitShift;
+			};
+			const EncodingCase cases[3] = {
+				{ "full-range 10-bit P010", false, 6 },
+				{ "limited-range 10-bit P010", true, 6 },
+				{ "LSB-aligned 10-in-16 (bit_shift=0)", true, 0 }
+			};
+
+			for (const EncodingCase& ec : cases)
+			{
+				const uint16_t shiftMul = static_cast<uint16_t>(1u << ec.bitShift);
+				const double cu = static_cast<double>(shiftMul) / 65535.0;
+				const double stageSpan = (ec.limited ? 876.0 : 1023.0) * cu;
+				const int codeLo = ec.limited ? (64 + 180) : 200;
+				const int codeHi = ec.limited ? (64 + 680) : 820;
+
+				std::vector<uint16_t> y16(static_cast<size_t>(sw) * sh, 0u);
+				for (int y = 0; y < sh; ++y)
+					for (int x = 0; x < sw; ++x)
+					{
+						const int c10 = (((x / 2) + (y / 2)) & 1) ? codeHi : codeLo;
+						y16[static_cast<size_t>(y) * sw + x] = static_cast<uint16_t>(c10 * shiftMul);
+					}
+				pl_tex_params yp{};
+				yp.w = sw; yp.h = sh; yp.format = r16; yp.sampleable = true; yp.initial_data = y16.data();
+				TexGuard srcTex(gpu, pl_tex_create(gpu, &yp));
+				Assert::IsNotNull(srcTex.tex);
+
+				ScalerPass::Module sharpRef, safeRef;
+				ScalerGuard gSharp(gpu, sharpRef), gSafe(gpu, safeRef);
+				ScalerPass::Settings st;
+				st.filter = cfg.sharpFilter; st.axis = ScalerPass::Axis::Both;
+				st.precision = ScalerPass::Precision::F32; st.order = ScalerPass::Order::AcrossFirst; st.antiring = 0.0f;
+				const ScalerPass::Source sp = { srcTex.tex, 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+				pl_tex sharpTex = nullptr, safeTex = nullptr;
+				Assert::IsTrue(sharpRef.Apply(gpu, dev.dispatch, sp, dw, dh, st, sharpTex, 0));
+				st.filter = cfg.safeFilter;
+				Assert::IsTrue(safeRef.Apply(gpu, dev.dispatch, sp, dw, dh, st, safeTex, 0));
+				std::vector<float> sharpPx, safePx;
+				Assert::IsTrue(DownloadFloats(gpu, sharpTex, sharpPx));
+				Assert::IsTrue(DownloadFloats(gpu, safeTex, safePx));
+
+				float refSep = 0.0f;
+				for (int y = 8; y < dh - 8; ++y)
+					for (int x = 8; x < dw - 8; ++x)
+						refSep = (std::max)(refSep, std::fabs(sharpPx[static_cast<size_t>(y) * dw + x] - safePx[static_cast<size_t>(y) * dw + x]));
+				Assert::IsTrue(refSep > 2e-4f, L"sharp vs safe reference outputs must diverge");
+
+				pl_frame frame{};
+				frame.num_planes = 1;
+				frame.planes[0].texture = srcTex.tex;
+				frame.planes[0].components = 1;
+				frame.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				frame.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				frame.repr.levels = ec.limited ? PL_COLOR_LEVELS_LIMITED : PL_COLOR_LEVELS_FULL;
+				frame.repr.bits.sample_depth = 16;
+				frame.repr.bits.color_depth = 10;
+				frame.repr.bits.bit_shift = ec.bitShift;
+				frame.color = pl_color_space_bt709;
+				frame.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+
+				// Stage 8-bit Sobel |G| = 4 * logicalGrad8 * stageSpan (mild = 5.0 < edgeLo=8; strong = 60.0 > edgeHi=40).
+				const float mildStageVal = static_cast<float>(4.0 * 5.0 * stageSpan);
+				const float strongStageVal = static_cast<float>(4.0 * 60.0 * stageSpan);
+				std::vector<float> mildEdge(static_cast<size_t>(sw) * sh, mildStageVal);
+				std::vector<float> strongEdge(static_cast<size_t>(sw) * sh, strongStageVal);
+				pl_tex_params ep{};
+				ep.w = sw; ep.h = sh; ep.format = r32f; ep.sampleable = true;
+				ep.initial_data = mildEdge.data();
+				TexGuard mildEdgeTex(gpu, pl_tex_create(gpu, &ep));
+				ep.initial_data = strongEdge.data();
+				TexGuard strongEdgeTex(gpu, pl_tex_create(gpu, &ep));
+				Assert::IsTrue(mildEdgeTex.tex && strongEdgeTex.tex);
+
+				Route4k::Terms terms;
+				terms.liveTermsRequested = true;
+				terms.edgeIsStageEightBit = true;
+				terms.p10gTex = p10gTex.tex;
+				terms.grainFloor = 0.0f;
+				terms.p10gCodeToEightBit = 255.0f / 1023.0f;
+				terms.p10gBlockPx = 16;
+
+				Route4k::Module mod;
+				Route4kGuard modGuard(gpu, mod);
+
+				terms.edgeTex = mildEdgeTex.tex;
+				pl_frame outMild{};
+				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, frame, plan, cfg, outMild, 0, terms));
+				std::vector<float> mildPx;
+				Assert::IsTrue(DownloadFloats(gpu, outMild.planes[0].texture, mildPx));
+
+				terms.edgeTex = strongEdgeTex.tex;
+				pl_frame outStrong{};
+				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, frame, plan, cfg, outStrong, 1, terms));
+				std::vector<float> strongPx;
+				Assert::IsTrue(DownloadFloats(gpu, outStrong.planes[0].texture, strongPx));
+
+				float errMildVsSafe = 0.0f, errStrongVsSharp = 0.0f;
+				for (int y = 8; y < dh - 8; ++y)
+					for (int x = 8; x < dw - 8; ++x)
+					{
+						const size_t i = static_cast<size_t>(y) * dw + x;
+						errMildVsSafe = (std::max)(errMildVsSafe, std::fabs(mildPx[i] - safePx[i]));
+						errStrongVsSharp = (std::max)(errStrongVsSharp, std::fabs(strongPx[i] - sharpPx[i]));
+					}
+				const float tol = static_cast<float>(2e-4 * stageSpan + 1e-6);
+				Assert::IsTrue(errMildVsSafe <= tol,
+					(L"F-14 stageEdgeScale mild contrast must hold e==0 (safeFilter) for " + Wide(ec.name)).c_str());
+				Assert::IsTrue(errStrongVsSharp <= tol,
+					(L"F-14 stageEdgeScale strong edge must saturate e==1 (sharpFilter) for " + Wide(ec.name)).c_str());
+
+				if (ec.bitShift == 0)
+				{
+					// Negative control on LSB-aligned {16,10,0}: PQ transfer forces stageEdgeScale = 0.25f (un-normalized),
+					// shrinking grad 60 -> ~0.8 < edgeLo=8 and collapsing the strong edge back to safeFilter!
+					pl_frame pqFrame = frame;
+					pqFrame.color.transfer = PL_COLOR_TRC_PQ;
+					pl_frame outUnscaled{};
+					Assert::IsTrue(mod.Apply(gpu, dev.dispatch, pqFrame, plan, cfg, outUnscaled, 2, terms));
+					std::vector<float> unscaledPx;
+					Assert::IsTrue(DownloadFloats(gpu, outUnscaled.planes[0].texture, unscaledPx));
+					float diffUnscaledVsSharp = 0.0f;
+					for (int y = 8; y < dh - 8; ++y)
+						for (int x = 8; x < dw - 8; ++x)
+						{
+							const size_t i = static_cast<size_t>(y) * dw + x;
+							diffUnscaledVsSharp = (std::max)(diffUnscaledVsSharp, std::fabs(unscaledPx[i] - sharpPx[i]));
+						}
+					Assert::IsTrue(diffUnscaledVsSharp > refSep * 0.5f,
+						L"negative control: without 0.25/stageSpan normalization, LSB-aligned {16,10,0} collapses strong edge");
+				}
+			}
+		}
 	};
 }

@@ -72,7 +72,7 @@ namespace Tests
 		}
 
 		// Opt-in external RPU corpus folder (Category("Corpus") only): VP_TEST_CORPUS_DIR/dv/rpu or VP_TEST_DV_RPU_DIR.
-		std::string CorpusFolder()
+		std::string ConfiguredCorpusEnv()
 		{
 			std::string dir = Env("VP_TEST_DV_RPU_DIR");
 			if (dir.empty())
@@ -81,10 +81,7 @@ namespace Tests
 				if (!root.empty())
 					dir = root + "\\dv\\rpu";
 			}
-			if (dir.empty())
-				return std::string();
-			const DWORD a = GetFileAttributesA(dir.c_str());
-			return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) ? dir : std::string();
+			return dir;
 		}
 
 		std::vector<std::string> Files(const std::string& folder, const char* pattern)
@@ -706,11 +703,13 @@ namespace Tests
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(RealRpuCorpusAnchorsMatch)
 		{
-			const std::string corpus = CorpusFolder();
+			const std::string corpus = ConfiguredCorpusEnv();
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus,
 				"RealRpuCorpusAnchorsMatch", !corpus.empty(),
 				"set VP_TEST_CORPUS_DIR or VP_TEST_DV_RPU_DIR to run the external DV RPU corpus"))
 				return;
+			Assert::IsTrue(DirectoryExists(corpus),
+				(L"configured RPU corpus directory does not exist: " + std::wstring(corpus.begin(), corpus.end())).c_str());
 			const std::vector<std::string> dmFiles = Files(corpus, "*.dm.txt");
 			Assert::IsFalse(dmFiles.empty(), L"external RPU corpus directory contains no .dm.txt files");
 			for (const std::string& file : dmFiles)
@@ -724,10 +723,12 @@ namespace Tests
 				std::ifstream in(file, std::ios::binary);
 				const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 				const bool odd = file.find("end_crc32") != std::string::npos;
+				size_t checkedInFile = 0;
 				for (const std::vector<uint8_t>& rpu : RpuPayloads(bytes))
 				{
 					if (rpu.size() < 6 || rpu[0] != 0x19)
 						continue;
+					++checkedInFile;
 					const size_t end = rpu.back() == 0x80 ? rpu.size() - 1 : rpu.size();
 					const uint32_t stored = (uint32_t(rpu[end - 4]) << 24) | (uint32_t(rpu[end - 3]) << 16) |
 						(uint32_t(rpu[end - 2]) << 8) | rpu[end - 1];
@@ -735,6 +736,8 @@ namespace Tests
 					if (!ok)
 						Assert::IsTrue(odd, std::wstring(file.begin(), file.end()).c_str());
 				}
+				Assert::IsTrue(checkedInFile > 0,
+					(L"RPU .bin file yielded zero 0x19 payloads: " + std::wstring(file.begin(), file.end())).c_str());
 			}
 		}
 	};
