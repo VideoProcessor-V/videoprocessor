@@ -472,7 +472,16 @@ namespace CameraLink
 			m_counters.absent.fetch_add(1, std::memory_order_relaxed);
 			return false;
 		}
-		const VpSkeleton::ReadInfo r = p8->Read(seq);
+		VpSkeleton::ReadInfo r = p8->Read(seq);
+		if (r.kind == VpSkeleton::ReadInfo::None && m_allowPublishedBridge)
+		{
+			const VpSkeleton::ReadInfo pub = p8->Read(seq, /*allowPublished=*/true);
+			if (pub.kind == VpSkeleton::ReadInfo::Ring && pub.header != nullptr &&
+				(!m_lease.indicator || VpIndicator::SameFor(pub.header->honoured, m_lease.indicator->StampOf(seq), kP7StampMask)))
+			{
+				r = pub;
+			}
+		}
 		LabelTarget t;
 		if (r.kind == VpSkeleton::ReadInfo::Ring)
 			t.live = false;

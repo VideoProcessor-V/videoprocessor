@@ -2407,9 +2407,11 @@ namespace CameraModel
 				if (searchCompetitor && nonIn.size() >= 2)
 				{
 					SplitMix64 r2(seed ^ 0xA5A5A5A5DEADBEEFull);
+					const ModelType highTy = (maxModel >= ModelType::Similarity) ? ModelType::Similarity
+						: (maxModel == ModelType::Rotation3D ? ModelType::Rotation3D : ModelType::Translation);
 					for (int k = 0; k < 24; ++k)
 					{
-						const ModelType ty = (k & 1) ? ModelType::Similarity : ModelType::Translation;
+						const ModelType ty = (k & 1) ? highTy : ModelType::Translation;
 						if (ty > maxModel)
 							continue;
 						const int kk = MinimalCount(ty);
@@ -2568,9 +2570,11 @@ namespace CameraModel
 						{
 							SplitMix64 r3(seed ^ 0x5A5A5A5AC0FFEE11ull);
 							const uint32_t nOuter = static_cast<uint32_t>(outer.size());
+							const ModelType highTy = (maxModel >= ModelType::Similarity) ? ModelType::Similarity
+								: (maxModel == ModelType::Rotation3D ? ModelType::Rotation3D : ModelType::Translation);
 							for (int k = 0; k < 24; ++k)
 							{
-								const ModelType ty = (k & 1) ? ModelType::Similarity : ModelType::Translation;
+								const ModelType ty = (k & 1) ? highTy : ModelType::Translation;
 								if (ty > maxModel)
 									continue;
 								const int kk = MinimalCount(ty);
@@ -2833,7 +2837,7 @@ namespace CameraModel
 								auto requiredQuadrants = [](ModelType ty) -> int
 								{
 									if (ty == ModelType::Homography) return 3;
-									if (ty == ModelType::Affine) return 2;
+									if (ty == ModelType::Affine || ty == ModelType::Rotation3D) return 2;
 									return 0;
 								};
 								auto upgradeLayer = [&](const Params& baseLayer, const Params& otherBase, const Params* priorSeed,
@@ -2877,16 +2881,16 @@ namespace CameraModel
 										return retained * 2u >= initSet.size();
 									};
 									double bestCost = poolCost(best);
-									static const ModelType kUpgrades[2] = { ModelType::Affine, ModelType::Homography };
+									static const ModelType kUpgrades[3] = { ModelType::Rotation3D, ModelType::Affine, ModelType::Homography };
 									std::vector<Sample> seedSet, inlSet;
 									seedSet.reserve(pool.size());
 									inlSet.reserve(pool.size());
 									uint64_t lStep = 0, lHinge = 0;
-									for (int ui = 0; ui < 2; ++ui)
+									for (int ui = 0; ui < 3; ++ui)
 									{
 										const ModelType ty = kUpgrades[ui];
-										if (ty > maxModel)
-											break;
+										if (ty <= baseLayer.type || ty > maxModel)
+											continue;
 										const int kk = MinimalCount(ty);
 										seedSet.clear();
 										const bool bAff = AffineRow(best);
@@ -2903,7 +2907,7 @@ namespace CameraModel
 										bool haveCand = false;
 										double candCost = 0.0;
 										if (static_cast<int>(fitSrc.size()) >= kk
-											&& FitWeighted(ty, fitSrc.data(), static_cast<int>(fitSrc.size()), f.halfDiag, cand))
+											&& FitFieldWeighted(f, sigmaL, ty, fitSrc.data(), static_cast<int>(fitSrc.size()), cand))
 										{
 											cand.type = ty;
 											if (!IsDegenerate(cand, f.pic))
@@ -2940,7 +2944,7 @@ namespace CameraModel
 										else if (static_cast<int>(pool.size()) >= kk)
 										{
 											// Mechanism 2B: deterministic 24-draw minimal-sample RANSAC seed pass on `pool`.
-											SplitMix64 rUp(layerSeed ^ (static_cast<uint64_t>(ui + 3) * 0x9E3779B97F4A7C15ull));
+											SplitMix64 rUp(layerSeed ^ ((static_cast<uint64_t>(ty) - 1u) * 0x9E3779B97F4A7C15ull));
 											const uint32_t poolN = static_cast<uint32_t>(pool.size());
 											Params bestMp;
 											bool haveMp = false;
@@ -3098,14 +3102,14 @@ namespace CameraModel
 										bool okA = false, okB = false;
 										if (static_cast<int>(exSa.size()) >= MinimalCount(la.type)
 											&& CountQuadrants(exSa, c.quadrantMinShare) >= requiredQuadrants(la.type)
-											&& FitWeighted(la.type, exSa.data(), static_cast<int>(exSa.size()), f.halfDiag, ra))
+											&& FitFieldWeighted(f, sigmaA, la.type, exSa.data(), static_cast<int>(exSa.size()), ra))
 										{
 											ra.type = la.type;
 											okA = !IsDegenerate(ra, f.pic);
 										}
 										if (static_cast<int>(exSb.size()) >= MinimalCount(lb.type)
 											&& CountQuadrants(exSb, c.quadrantMinShare) >= requiredQuadrants(lb.type)
-											&& FitWeighted(lb.type, exSb.data(), static_cast<int>(exSb.size()), f.halfDiag, rb))
+											&& FitFieldWeighted(f, sigmaB, lb.type, exSb.data(), static_cast<int>(exSb.size()), rb))
 										{
 											rb.type = lb.type;
 											okB = !IsDegenerate(rb, f.pic);
@@ -3435,8 +3439,7 @@ namespace CameraModel
 											{
 												Params fittedObj;
 												if (static_cast<int>(objSet.size()) < MinimalCount(objTy)
-													|| !FitWeighted(objTy, objSet.data(), static_cast<int>(objSet.size()),
-														f.halfDiag, fittedObj))
+													|| !FitFieldWeighted(f, floorPrec, objTy, objSet.data(), static_cast<int>(objSet.size()), fittedObj))
 													break;
 												fittedObj.type = objTy;
 												if (IsDegenerate(fittedObj, f.pic))

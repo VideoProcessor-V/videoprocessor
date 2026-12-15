@@ -96,6 +96,9 @@ namespace CameraLink
 			m_p7OnTime = std::move(p7OnTime);
 			m_fieldOnTime = std::move(fieldOnTime);
 		}
+		// Lag-bridge opt-in: on a private lag-bridge table (CameraLane, kSealLag > 0) where SealOne immediately releases
+		// after resolving, P8 stays Published until release. Strictly false by default so on-time skeleton P8 stays Sealed-only.
+		void SetAllowPublishedBridge(bool allow) { m_allowPublishedBridge = allow; }
 		uint64_t LaneGeneration() const { return m_lease.generation; }
 
 		// Render thread: mirrors on-time P7 + kCameraFitField into lease.table when P8 is hosted in a separate bridge table.
@@ -171,6 +174,7 @@ namespace CameraLink
 		uint64_t m_floor = 0;
 		uint64_t m_epoch = 0;                     // the last vectors-valid epoch seen by OnFrameStart
 		uint64_t m_cursor = 0;
+		bool m_allowPublishedBridge = false;
 		LabelFillCounters m_counters;
 	};
 }

@@ -677,8 +677,9 @@ namespace Vpv
 				// M6 / M-02 (camera audit 2026-11-28): the fill's P8 storage follows the ONE declaration constant. While the skeleton does not
 				// declare P8 (kSkeletonDeclaresP8 false: today) it is the lane bridge's table; the moment it does, the same constant binds the
 				// fill to the skeleton's P8 lease, so the two storage authorities can never disagree.
-				VpSkeleton::LaneLeaseSource p8Source = BindP8Storage(SkeletonDeclaresP8(), st.demand, host, st.lane.Source(VpSkeleton::kP8CameraLabels)).source;
-				st.labelFill.reset(new CameraLink::CameraLabelFill(p8Source, *st.core->Link(), *st.labelProducer));
+				const P8StorageBinding p8Binding = BindP8Storage(SkeletonDeclaresP8(), st.demand, host, st.lane.Source(VpSkeleton::kP8CameraLabels));
+				st.labelFill.reset(new CameraLink::CameraLabelFill(p8Binding.source, *st.core->Link(), *st.labelProducer));
+				st.labelFill->SetAllowPublishedBridge(!p8Binding.publishedOutside);
 				st.labelFill->SetFieldSource(st.lane.Source(VpSkeleton::kCameraFitField));   // the field product's storage: P8's only field read
 				st.labelFill->SetP7Source(st.lane.Source(VpSkeleton::kP7CameraFit));         // P7's slot bytes: P8's only record read (no pool read)
 				if (st.demand)
