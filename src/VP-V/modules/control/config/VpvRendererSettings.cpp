@@ -76,16 +76,8 @@ namespace
 	// read in this file goes through these copies; raw strtod/strtol are not used (they accept leading blanks).
 	bool ParseDouble(const std::string& value, double& parsed)
 	{
-		try
-		{
-			size_t consumed = 0;
-			parsed = std::stod(ConfigFile::Trim(value), &consumed);
-			return consumed == ConfigFile::Trim(value).size() && std::isfinite(parsed);
-		}
-		catch (const std::exception&)
-		{
-			return false;
-		}
+		const std::string trimmed = ConfigFile::Trim(value);
+		return DisplayRuleExpression::ParseNumber(trimmed, parsed) && std::isfinite(parsed);
 	}
 
 	bool ParseInteger(const std::string& value, int minimum, int maximum, int& parsed)
@@ -131,6 +123,7 @@ namespace
 			key,
 			rawValue.c_str(),
 			defaultValue);
+		InvalidChoice::Report("vprenderer", key, rawValue, defaultValue);
 		return defaultValue;
 	}
 
@@ -651,11 +644,26 @@ namespace VpvRendererSettings
 				}
 		}
 		if (settings.adaptive.edgeHi <= settings.adaptive.edgeLo)
-			settings.adaptive.edgeHi = settings.adaptive.edgeLo + 1.0f;
+		{
+			const float prevHi = settings.adaptive.edgeHi;
+			settings.adaptive.edgeHi = (std::min)(255.0f, settings.adaptive.edgeLo + 1.0f);
+			InvalidChoice::Report(rule.section, "adaptive_edge_hi", FormatUsed("%g", prevHi),
+				FormatUsed("%g", settings.adaptive.edgeHi));
+		}
 		if (settings.adaptive.grainHi <= settings.adaptive.grainLo)
-			settings.adaptive.grainHi = settings.adaptive.grainLo + 0.5f;
+		{
+			const float prevHi = settings.adaptive.grainHi;
+			settings.adaptive.grainHi = (std::min)(64.0f, settings.adaptive.grainLo + 0.5f);
+			InvalidChoice::Report(rule.section, "adaptive_grain_hi", FormatUsed("%g", prevHi),
+				FormatUsed("%g", settings.adaptive.grainHi));
+		}
 		if (settings.adaptive.motionSpeedHi <= settings.adaptive.motionSpeedLo)
-			settings.adaptive.motionSpeedHi = settings.adaptive.motionSpeedLo + 0.05f;
+		{
+			const float prevHi = settings.adaptive.motionSpeedHi;
+			settings.adaptive.motionSpeedHi = (std::min)(10.0f, settings.adaptive.motionSpeedLo + 0.05f);
+			InvalidChoice::Report(rule.section, "adaptive_motion_hi", FormatUsed("%g", prevHi),
+				FormatUsed("%g", settings.adaptive.motionSpeedHi));
+		}
 		if (tryChoice("adaptive_faithful", raw))
 		{
 			// "polar" retired 2026-10-17 (owner: Auto or 1D): runs as auto (RetiredSettings).
@@ -1391,6 +1399,15 @@ namespace VpvRendererSettings
 	{
 		ConfigFile effectiveStorage;
 		const ConfigFile& config = EffectiveSidecarConfig(hostConfig, effectiveStorage, settings);
+		// Base renderer sections ([display], [vpvr.display], [vprenderer]) accept all profile keys per
+		// VpvSchemaValidation::RendererSectionGroup; preserve profileValues so flat base sections stay transparent.
+		const std::string savedProfileValues = settings.profileValues;
+		for (const char* baseSec : { "display", "vpvr.display", "vprenderer" })
+		{
+			if (config.HasSection(baseSec))
+				ReadProfile(config, baseSec, baseSec, false, settings);
+		}
+		settings.profileValues = savedProfileValues;
 		std::string rawValue;
 		settings.downscaleLight = ReadChoice(config, "downscale_light", "linear", { "linear", "gamma" });
 		settings.upscaleLight = ReadChoice(config, "upscale_light", "linear", { "linear", "gamma" });
@@ -1400,7 +1417,10 @@ namespace VpvRendererSettings
 			if (value == "on" || value == "off")
 				settings.debandGrain = value == "on";
 			else
+			{
 				DebugLog::Log("libplacebo: deband_grain must be on or off; retaining %s", settings.debandGrain ? "on" : "off");
+				InvalidChoice::Report("vprenderer", "deband_grain", rawValue, settings.debandGrain ? "on" : "off");
+			}
 		}
 		// Bill's [vprenderer] base edge blanking (base=1 in VpvSchemaKeys.h); profile/viewport rules override in ReadProfile.
 		for (const auto& blank : {
@@ -1415,8 +1435,11 @@ namespace VpvRendererSettings
 				if (ParseInteger(rawValue, 0, EdgeBlanking::MAX_INSET_PIXELS, parsed))
 					*blank.second = parsed;
 				else
+				{
 					DebugLog::Log("libplacebo: invalid %s '%s' (must be 0..%d); retaining %d",
 						blank.first, rawValue.c_str(), EdgeBlanking::MAX_INSET_PIXELS, *blank.second);
+					InvalidChoice::Report("vprenderer", blank.first, rawValue, std::to_string(*blank.second));
+				}
 			}
 		}
 		// W23-CFG-H1: capture canonicalized [vpv.camera] and [vpv.skeleton] snapshots so live edits
@@ -2216,6 +2239,8 @@ namespace VpvRendererSettings
 		currentTransport.edgeBlanking = next.edgeBlanking;
 		currentTransport.vpvCameraSnapshot = next.vpvCameraSnapshot;
 		currentTransport.vpvSkeletonSnapshot = next.vpvSkeletonSnapshot;
+		currentTransport.vpvSkeletonValues = next.vpvSkeletonValues;
+		currentTransport.vpvCameraValues = next.vpvCameraValues;
 	}
 
 	// Names of the VP-V settings that differ (appended after the host's own; the order differs from the old interleaved one).

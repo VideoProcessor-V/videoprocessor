@@ -15,6 +15,7 @@
 #include <cmath>
 #include <map>
 #include <mutex>
+#include <locale>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -266,11 +267,14 @@ namespace Vpv
 					}
 					try
 					{
-						size_t consumed = 0;
-						const double numeric = std::stod(trimmed, &consumed);
-						if (consumed != trimmed.size() || !std::isfinite(numeric))
+						double numeric = 0.0;
+						std::istringstream parseStream(trimmed);
+						parseStream.imbue(std::locale::classic());
+						char trailing = '\0';
+						if (!(parseStream >> numeric) || (parseStream >> trailing) || !std::isfinite(numeric))
 							throw std::invalid_argument("not a finite scalar");
 						std::ostringstream normalized;
+						normalized.imbue(std::locale::classic());
 						normalized.precision(17);
 						normalized << numeric;
 						parsed[name] = normalized.str();

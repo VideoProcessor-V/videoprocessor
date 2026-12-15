@@ -1654,7 +1654,10 @@ struct VpvGuiHost::Detail
 		{
 			const LRESULT res = ::DefSubclassProc(hwnd, message, wParam, lParam);
 			if (const auto state = VpvGuiInternal::FindState(dlg))
+			{
+				PollWatchedVpvConfig(*dlg, *state);
 				SyncVpvGlobalShortcuts(*dlg, *state);
+			}
 			return res;
 		}
 		case VpvGui::kWmSidecarRpcRequest:
@@ -1673,6 +1676,8 @@ struct VpvGuiHost::Detail
 				[dlg]() {
 					const bool billApplied = dlg->ApplySavedConfiguration();
 					const bool vpvApplied = Detail::ApplyLiveVpvConfigNow(*dlg, "calibration-applied");
+					if (const auto liveRenderer = Detail::LoadLiveRenderer(*dlg))
+						liveRenderer->RequestCalibrationLutReload();
 					if (const auto state = VpvGuiInternal::FindState(dlg))
 						Detail::SyncVpvGlobalShortcuts(*dlg, *state);
 					return billApplied || vpvApplied;
@@ -1753,7 +1758,10 @@ struct VpvGuiHost::Detail
 			{
 				const LRESULT res = ::DefSubclassProc(hwnd, message, wParam, lParam);
 				if (const auto state = VpvGuiInternal::FindState(dlg))
+				{
+					PollWatchedVpvConfig(*dlg, *state);
 					SyncVpvGlobalShortcuts(*dlg, *state);
+				}
 				return res;
 			}
 			break;
@@ -1861,7 +1869,53 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 		Vpv::RunningPathway::Store(true);
 		hc.originalPathway = true;
 		hc.effective = HdrInferenceChoice::Mode::Original;
-		hc.problem = "vpv.cfg load/parse failed (failing closed onto Original pathway)";
+		Detail::NoteLiveReloadRejected(dlg, *state,
+			"vpv.cfg load/parse failed (failing closed onto Original pathway)");
+	}
+	if (startupConfigLoaded && !hc.originalPathway)
+	{
+		if (usingSidecar && startupConfig.HasSection("general") &&
+			!MainConfigSchema::BoundedInvalidCaptureRecoveryEnabled(startupConfig))
+		{
+			dlg.EnableBoundedInvalidCaptureRecovery(false);
+		}
+		if (::IsWindow(dlg.m_rendererVideoFrameUseQeueueCheck.GetSafeHwnd()))
+		{
+			dlg.m_rendererVideoFrameUseQeueueCheck.SetCheck(
+				state->useFrameQueueConfigured ? BST_CHECKED : BST_UNCHECKED);
+		}
+		if (::IsWindow(dlg.m_rendererResetAutoCheck.GetSafeHwnd()))
+		{
+			dlg.m_rendererResetAutoCheck.SetCheck(
+				state->queueAutoResetConfigured ? BST_CHECKED : BST_UNCHECKED);
+		}
+		if (usingSidecar && startupConfig.HasSection("decklink"))
+		{
+			DeckLinkCaptureFormatPreferences deckLinkPrefs;
+			std::string deckLinkErr;
+			if (ReadDeckLinkCaptureFormatPreferences(startupConfig, deckLinkPrefs, deckLinkErr))
+			{
+				const DeckLinkCaptureFormatPreferences defaultDeckLinkPrefs;
+				if (deckLinkPrefs.rgb8 != defaultDeckLinkPrefs.rgb8 ||
+					deckLinkPrefs.rgb10 != defaultDeckLinkPrefs.rgb10 ||
+					deckLinkPrefs.rgb12 != defaultDeckLinkPrefs.rgb12)
+				{
+					if (dlg.m_blackMagicDeviceDiscoverer)
+					{
+						try { dlg.m_blackMagicDeviceDiscoverer->Stop(); } catch (const std::exception&) {}
+						dlg.m_blackMagicDeviceDiscoverer.Release();
+					}
+					dlg.m_blackMagicDeviceDiscoverer = new BlackMagicDeckLinkCaptureDeviceDiscoverer(
+						dlg, deckLinkPrefs);
+					try { dlg.m_blackMagicDeviceDiscoverer->Start(); }
+					catch (const std::exception& ex) { DebugLog::Log("DeckLink discovery unavailable: %s", ex.what()); }
+				}
+			}
+			else if (!deckLinkErr.empty())
+			{
+				DebugLog::Log("DeckLink capture packing preferences retained defaults: %s", deckLinkErr.c_str());
+			}
+		}
 	}
 	VpvGui::ApplyNewLldvHeuristicChoice(*state,
 		hc.effective == HdrInferenceChoice::Mode::Original,
@@ -1871,7 +1925,13 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 	Detail::ReloadVpvAccelerators(startupConfig, state->vpvAccelerators);
 	Detail::SyncVpvGlobalShortcuts(dlg, *state);
 	if (!state->dvTunnelOriginalPathway.load(std::memory_order_acquire))
-		Detail::SyncRuleVariablesToRenderer(*state, liveRenderer.get());
+	{
+		if (Detail::SyncRuleVariablesToRenderer(*state, liveRenderer.get()))
+		{
+			if (const auto snapshot = dlg.m_profileRuntime.GetSnapshot())
+				Detail::ApplySnapshotToRenderer(dlg, liveRenderer.get(), *snapshot, "vpv-init-rule-vars", false);
+		}
+	}
 	Detail::SyncQueueDelayBudget(dlg, *state, liveRenderer.get(),
 		startupConfigLoaded ? &startupConfig : nullptr);
 

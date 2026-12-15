@@ -4,6 +4,9 @@
 #include "VpvProfileQueueAdvice.h"
 #include "VpvProfilePolicy.h"
 #include "VpvSidecarConfig.h"
+#include <VP-V/core/lib/InvalidChoiceNotice.h>
+#include <VP-V/core/vprenderer/EdgeBlanking.h>
+#include <RendererConfigView.h>
 
 #include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/modules/input/queue_timing/QueueDefaults.h>
@@ -107,9 +110,19 @@ namespace Vpv
 				if (section.empty()) return;
 				std::string raw;
 				int latency = 0;
-				const bool hasOwnLatency = sidecarAllowed && vpvConfig.HasSection(section) &&
-					vpvConfig.TryGetString(section, "target_latency_ms", raw) &&
-					ParseIntClamped(raw, 0, 1000, latency);
+				bool hasOwnLatency = false;
+				if (sidecarAllowed && vpvConfig.HasSection(section) &&
+					vpvConfig.TryGetString(section, "target_latency_ms", raw))
+				{
+					if (ParseIntClamped(raw, 0, 1000, latency))
+						hasOwnLatency = true;
+					else
+					{
+						DebugLog::Log("queue [%s]: invalid target_latency_ms '%s' (must be 0..1000); ignoring",
+							section.c_str(), raw.c_str());
+						InvalidChoice::Report(section, "target_latency_ms", raw, "default");
+					}
+				}
 				if (hasOwnLatency)
 				{
 					out.hasTargetLatencyMs = true;
@@ -141,11 +154,19 @@ namespace Vpv
 				if (section.empty() || !config.HasSection(section)) return;
 				std::string raw;
 				bool lowLatency = false;
-				if (config.TryGetString(section, "low_latency_path", raw) &&
-					ParseOnOffBool(raw, lowLatency))
+				if (config.TryGetString(section, "low_latency_path", raw))
 				{
-					out.hasLowLatencyPath = true;
-					out.lowLatencyPath = lowLatency;
+					if (ParseOnOffBool(raw, lowLatency))
+					{
+						out.hasLowLatencyPath = true;
+						out.lowLatencyPath = lowLatency;
+					}
+					else
+					{
+						DebugLog::Log("queue [%s]: invalid low_latency_path '%s'; keeping %s",
+							section.c_str(), raw.c_str(), out.lowLatencyPath ? "on" : "off");
+						InvalidChoice::Report(section, "low_latency_path", raw, out.lowLatencyPath ? "on" : "off");
+					}
 				}
 			}
 
@@ -525,14 +546,34 @@ namespace Vpv
 			ConfigFile config;
 			if (!Vpv::SidecarConfig::LoadEffective(hostConfig, config))
 				return out;
-			auto readSec = [&](const std::string& sec) {
+			std::string pathway;
+			if ((config.TryGetString("vpv", "pipeline_original_pathway", pathway) ||
+				 RendererConfigView(config).TryGetDisplayString("pipeline_original_pathway", pathway)) &&
+				ConfigFile::NormalizeName(pathway) == "on")
+				return out;
+			auto readKey = [&](const std::string& sec, const char* key, int& target) {
 				std::string raw;
 				int v = 0;
-				if (config.TryGetString(sec, "blank_left", raw) && ParseIntClamped(raw, 0, 100000, v)) out.left = v;
-				if (config.TryGetString(sec, "blank_top", raw) && ParseIntClamped(raw, 0, 100000, v)) out.top = v;
-				if (config.TryGetString(sec, "blank_right", raw) && ParseIntClamped(raw, 0, 100000, v)) out.right = v;
-				if (config.TryGetString(sec, "blank_bottom", raw) && ParseIntClamped(raw, 0, 100000, v)) out.bottom = v;
+				if (!config.TryGetString(sec, key, raw))
+					return;
+				if (ParseIntClamped(raw, 0, EdgeBlanking::MAX_INSET_PIXELS, v))
+					target = v;
+				else
+				{
+					DebugLog::Log("viewport [%s]: invalid %s '%s' (must be 0..%d); retaining %d",
+						sec.c_str(), key, raw.c_str(), EdgeBlanking::MAX_INSET_PIXELS, target);
+					InvalidChoice::Report(sec, key, raw, std::to_string(target));
+				}
 			};
+			auto readSec = [&](const std::string& sec) {
+				if (!config.HasSection(sec)) return;
+				readKey(sec, "blank_left", out.left);
+				readKey(sec, "blank_top", out.top);
+				readKey(sec, "blank_right", out.right);
+				readKey(sec, "blank_bottom", out.bottom);
+			};
+			readSec("display");
+			readSec("vpvr.display");
 			readSec("vprenderer");
 			if (!profileName.empty())
 			{

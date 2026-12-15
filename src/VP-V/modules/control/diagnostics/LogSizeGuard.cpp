@@ -4,6 +4,7 @@
 #include <pch.h>
 
 #include "LogSizeGuard.h"
+#include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include "CrashLogObserver.h"
 #include "LogRollover.h"
 
@@ -123,20 +124,47 @@ namespace Vpv
 		// Same keys and rules as the host's startup loader (Bill's ResolveSetting does the parsing).
 		void LogSizeGuard::LoadRetentionFromConfig()
 		{
-			ConfigFile config;
-			const bool loaded = config.Load();
-			const bool duplicate = std::any_of(config.GetWarnings().begin(), config.GetWarnings().end(),
+			const std::string configuredPath = ConfigFile::GetRendererConfigurationPath();
+			const std::string billPath = configuredPath.empty()
+				? std::string(ConfigFile::DEFAULT_FILENAME)
+				: configuredPath;
+			ConfigFile hostConfig;
+			const bool hostLoaded = hostConfig.Load(billPath.c_str(), ConfigFile::ReadPolicy::Fresh);
+			ConfigFile effectiveConfig;
+			bool effectiveLoaded = false;
+			bool unreadable = false;
+			if (hostLoaded)
+			{
+				std::string sidecarErr;
+				effectiveLoaded = Vpv::SidecarConfig::LoadEffective(
+					hostConfig, effectiveConfig, nullptr, &sidecarErr);
+				unreadable = !effectiveLoaded;
+			}
+			else if (Vpv::SidecarConfig::SidecarExistsFor(configuredPath))
+			{
+				const std::string sidecarPath = Vpv::SidecarConfig::ResolveVpvConfigPath(configuredPath);
+				effectiveLoaded = effectiveConfig.Load(sidecarPath.c_str(), ConfigFile::ReadPolicy::Fresh) &&
+					effectiveConfig.GetWarnings().empty();
+				unreadable = !effectiveLoaded;
+			}
+			else
+			{
+				unreadable = !hostConfig.GetWarnings().empty();
+			}
+			const ConfigFile& active = effectiveLoaded ? effectiveConfig : hostConfig;
+			const bool duplicate = std::any_of(active.GetWarnings().begin(), active.GetWarnings().end(),
 				[](const std::string& warning)
 				{
 					return warning.find("duplicate [logging] key 'debug_log_retention'") != std::string::npos ||
 						warning.find("duplicate section [logging]") != std::string::npos;
 				});
 			std::string rawValue;
-			const bool present = loaded && config.TryGetString("logging", "debug_log_retention", rawValue);
-			const bool unreadable = !loaded && !config.GetWarnings().empty();
+			const bool present = effectiveLoaded && active.TryGetString("logging", "debug_log_retention", rawValue);
 			const DebugLogRetention::Setting setting =
 				DebugLogRetention::ResolveSetting(present ? &rawValue : nullptr, duplicate, unreadable);
-			Configure(setting.count, setting.diagnostic);
+			std::lock_guard<std::mutex> lock(mutex_);
+			retentionCount_ = setting.count;
+			retentionDiagnostic_ = setting.diagnostic;
 		}
 
 		void LogSizeGuard::SetOriginalPathway(bool original)

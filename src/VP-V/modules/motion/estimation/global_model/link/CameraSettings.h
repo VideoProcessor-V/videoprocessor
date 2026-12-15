@@ -96,11 +96,13 @@ namespace Vpv
 		struct FitSwitches
 		{
 			bool waterExclude = false, dynTexture = false, staticCamera = false;
-			bool waterExcludeExplicit = false, dynTextureExplicit = false;
+			bool waterExcludeExplicit = false, dynTextureExplicit = false, staticCameraExplicit = false;
 			bool Any() const { return waterExclude || dynTexture || staticCamera; }
 			bool operator==(const FitSwitches& o) const
 			{
-				return waterExclude == o.waterExclude && dynTexture == o.dynTexture && staticCamera == o.staticCamera;
+				return waterExclude == o.waterExclude && dynTexture == o.dynTexture && staticCamera == o.staticCamera &&
+					waterExcludeExplicit == o.waterExcludeExplicit && dynTextureExplicit == o.dynTextureExplicit &&
+					staticCameraExplicit == o.staticCameraExplicit;
 			}
 		};
 
@@ -114,6 +116,7 @@ namespace Vpv
 			CameraModel::MeasurementSwitches meas;           // camera_meas_*  (`objects` has no key: it stays off)
 			UseSwitches use;                                 // camera_use_*
 			bool aheadFit = false;                           // camera_ahead_fit (link key)
+			bool aheadFitExplicit = false;
 			FitSwitches fit;                                 // camera_fit_* (fit keys)
 			bool originalPathway = false;                    // [vpv] pipeline_original_pathway = on (set by the caller)
 			std::vector<std::string> problems;               // invalid values (kept at the default)
@@ -241,6 +244,10 @@ namespace Vpv
 							s.fit.waterExcludeExplicit = true;
 						else if (key == "camera_fit_dyn_texture")
 							s.fit.dynTextureExplicit = true;
+						else if (key == "camera_fit_static_camera")
+							s.fit.staticCameraExplicit = true;
+						else if (key == "camera_ahead_fit")
+							s.aheadFitExplicit = true;
 					}
 					break;
 				}
@@ -286,12 +293,21 @@ namespace Vpv
 			std::string text = std::string("[") + kSection + "]\n";
 			for (const std::pair<std::string, std::string>& kv : KeyValues(s))
 				text += kv.first + ": " + kv.second + "\n";
+			if (s.aheadFit || s.aheadFitExplicit)
+				text += std::string("camera_ahead_fit: ") + (s.aheadFit ? "on\n" : "off\n");
+			if (s.fit.waterExclude || s.fit.waterExcludeExplicit)
+				text += std::string("camera_fit_water_exclude: ") + (s.fit.waterExclude ? "on\n" : "off\n");
+			if (s.fit.dynTexture || s.fit.dynTextureExplicit)
+				text += std::string("camera_fit_dyn_texture: ") + (s.fit.dynTexture ? "on\n" : "off\n");
+			if (s.fit.staticCamera || s.fit.staticCameraExplicit)
+				text += std::string("camera_fit_static_camera: ") + (s.fit.staticCamera ? "on\n" : "off\n");
 			return text;
 		}
 
 		inline bool operator==(const CameraSettings& a, const CameraSettings& b)
 		{
-			return KeyValues(a) == KeyValues(b) && a.aheadFit == b.aheadFit && a.fit == b.fit;
+			return KeyValues(a) == KeyValues(b) && a.aheadFit == b.aheadFit &&
+				a.aheadFitExplicit == b.aheadFitExplicit && a.fit == b.fit;
 		}
 	}
 }

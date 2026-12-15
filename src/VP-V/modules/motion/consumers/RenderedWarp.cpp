@@ -1004,7 +1004,7 @@ if (b.x < size.x && b.y < size.y) {
 		const Dejudder::Settings& ms = matcher ? *matcher : none;
 		const float featherPx = ms.holdFeatherPx;
 		const float taperTol = ms.matchTolerance;
-		const float taperSad = ms.taperSad > 0.0f ? ms.taperSad : 2.0f * ms.matchTolerance;
+		const float taperSad = Dejudder::EffectiveTaperSad(ms.matchTolerance, ms.taperSad);
 		static const char* const kHoldNames[Geometry::kMaxHolds] = {
 			"hold0", "hold1", "hold2", "hold3", "hold4", "hold5", "hold6", "hold7"
 		};
@@ -1285,7 +1285,7 @@ if (b.x < size.x && b.y < size.y) {
 		const Dejudder::Settings none;
 		const Dejudder::Settings& ms = matcher ? *matcher : none;
 		const float taperTol = ms.matchTolerance;
-		const float taperSad = ms.taperSad > 0.0f ? ms.taperSad : 2.0f * ms.matchTolerance;
+		const float taperSad = Dejudder::EffectiveTaperSad(ms.matchTolerance, ms.taperSad);
 		// The feather is the warp's blend toward A; the field uses each
 		// block's own vector (the per-pixel gate checks the rest), so it
 		// is left out (no FEATHER define).

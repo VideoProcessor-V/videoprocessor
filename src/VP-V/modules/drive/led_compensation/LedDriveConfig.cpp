@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Out-of-line parser, schema, and validator bodies for LedDrive (see LedDriveConfig.h).
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
+#include <VP-V/core/lib/InvalidChoiceNotice.h>
+#include <DebugLog.h>
 
 #include <algorithm>
 #include <cmath>
@@ -82,7 +84,21 @@ namespace LedDrive
 		const std::string legacy = dynamicName ? alias : normalized;
 		const std::string dynamic = dynamicName ? normalized : alias;
 		if (config.HasSection(legacy)) return legacy;
-		return config.HasSection(dynamic) ? dynamic : legacy;
+		if (config.HasSection(dynamic)) return dynamic;
+		if (legacy == LED_DRIVE_SECTION)
+		{
+			if (config.HasSection("led_drive")) return "led_drive";
+			if (config.HasSection("dynamic_drive")) return "dynamic_drive";
+		}
+		return legacy;
+	}
+
+	std::string ResolveProjectorSection(const ConfigFile& config, const std::string& section)
+	{
+		const std::string normalized = ConfigFile::NormalizeName(section);
+		if (config.HasSection(normalized)) return normalized;
+		if (normalized == PROJECTOR_SECTION && config.HasSection("projector")) return "projector";
+		return normalized;
 	}
 
 	std::string LedDriveAliasConflict(const ConfigFile& config)
@@ -563,7 +579,7 @@ namespace LedDrive
 	{
 		ProjectorConfig result;
 		std::string value;
-		const std::string section = PROJECTOR_SECTION;
+		const std::string section = ResolveProjectorSection(config);
 		if (config.TryGetString(section, "protocol", value)) result.protocol = ConfigFile::NormalizeName(value);
 		if (config.TryGetString(section, "port", value)) result.port = ConfigFile::Trim(value);
 		if (config.TryGetString(section, "baud", value)) Detail::ParseInt(value, 1200, 921600, result.baud);
@@ -618,9 +634,12 @@ namespace LedDrive
 		{
 			if (config.TryGetString(section, key, value)) Detail::ParseInt(value, minimum, maximum, target);
 		};
-		auto readNumber = [&](const char* key, double& target)
+		auto readNumber = [&](const char* key, double minimum, double maximum, double& target)
 		{
-			if (config.TryGetString(section, key, value)) Detail::ParseNumber(value, target);
+			double parsed = 0.0;
+			if (config.TryGetString(section, key, value) &&
+				Detail::ParseNumber(value, parsed) && parsed >= minimum && parsed <= maximum)
+				target = parsed;
 		};
 		config.TryGetBool(section, "enabled", result.enabled);
 		if (config.TryGetString(section, "mode", value))
@@ -642,16 +661,16 @@ namespace LedDrive
 		}
 		config.TryGetBool(section, "lookahead", result.lookahead);
 		config.TryGetBool(section, "script_lookahead", result.scriptLookahead);
-		readNumber("rate_up", result.rateUp);
-		readNumber("rate_down", result.rateDown);
+		readNumber("rate_up", 1.0, 10000.0, result.rateUp);
+		readNumber("rate_down", 1.0, 10000.0, result.rateDown);
 		if (config.TryGetString(section, "rate_preset", value))
 			ApplyRatePreset(result, ConfigFile::NormalizeName(value) == "compensated");
-		readNumber("rate_gain_up", result.rateGainUp);
-		readNumber("rate_gain_down", result.rateGainDown);
-		readNumber("rate_min_up", result.rateMinUp);
-		readNumber("rate_min_down", result.rateMinDown);
-		readNumber("rate_max_up", result.rateMaxUp);
-		readNumber("rate_max_down", result.rateMaxDown);
+		readNumber("rate_gain_up", 0.0, 100.0, result.rateGainUp);
+		readNumber("rate_gain_down", 0.0, 100.0, result.rateGainDown);
+		readNumber("rate_min_up", 0.0, 10000.0, result.rateMinUp);
+		readNumber("rate_min_down", 0.0, 10000.0, result.rateMinDown);
+		readNumber("rate_max_up", 0.0, 10000.0, result.rateMaxUp);
+		readNumber("rate_max_down", 0.0, 10000.0, result.rateMaxDown);
 		config.TryGetBool(section, "cntr_assist", result.cntrAssist);
 		config.TryGetBool(section, "led_highlight_grain_suppress", result.highlightGrainSuppress);
 		config.TryGetBool(section, "correction_weight_by_time", result.correctionWeightByTime);
@@ -659,8 +678,8 @@ namespace LedDrive
 		readInt("cntr_assist_max", 50, 100, result.cntrAssistMax);
 		config.TryGetBool(section, "cut_cntr_dump", result.cutCntrDump);
 		config.TryGetBool(section, "shaped_recovery", result.shapedRecovery);
-		readNumber("max_cut_dip", result.maxCutDip);
-		readNumber("recovery_bias_pct", result.recoveryBiasPct);
+		readNumber("max_cut_dip", 0.0, 1.0, result.maxCutDip);
+		readNumber("recovery_bias_pct", 0.0, 20.0, result.recoveryBiasPct);
 		readInt("cut_cntr_level", 50, 100, result.cutCntrLevel);
 		readInt("black_prelift_max", 0, 255, result.blackPreliftMax);
 		// Review 2026-10-17.
@@ -675,9 +694,9 @@ namespace LedDrive
 		config.TryGetBool(section, "led_picture_only", result.pictureOnly);
 		config.TryGetBool(section, "script_resend_failed_writes", result.scriptResendFailedWrites);
 		config.TryGetBool(section, "cntr_pair_predict", result.cntrPairPredict);
-		readNumber("recovery_rate_gain", result.recoveryRateGain);
-		readNumber("recovery_rate_min", result.recoveryRateMin);
-		readNumber("recovery_rate_max", result.recoveryRateMax);
+		readNumber("recovery_rate_gain", 0.0, 100.0, result.recoveryRateGain);
+		readNumber("recovery_rate_min", 0.0, 10000.0, result.recoveryRateMin);
+		readNumber("recovery_rate_max", 1.0, 10000.0, result.recoveryRateMax);
 		config.TryGetBool(section, "software_first", result.softwareFirst);
 		readInt("deadband", 0, 50, result.deadband);
 		config.TryGetBool(section, "early_ramp", result.earlyRamp);
@@ -694,33 +713,38 @@ namespace LedDrive
 		readInt("steps_up_split_apl", 0, 255, result.stepsUpSplitApl);
 		if (config.TryGetString(section, "steps_down", value)) ParseStepTable(value, result.stepsDown);
 		if (config.TryGetString(section, "apl_weights", value)) ParseWeights(value, result.aplWeights);
-		readNumber("highlight_percentile", result.highlightPercentile);
+		readNumber("highlight_percentile", 50.0, 100.0, result.highlightPercentile);
 		readInt("highlight_persist_ms", 0, 10000, result.highlightPersistMs);
 		readInt("apl_persist_ms", 0, 10000, result.aplPersistMs);
-		readNumber("highlight_tolerance_stops", result.highlightToleranceStops);
-		readNumber("knee", result.knee);
+		readNumber("highlight_tolerance_stops", 0.0, 4.0, result.highlightToleranceStops);
+		readNumber("knee", 0.0, 0.5, result.knee);
 		readInt("anti_pump_band", 0, 50, result.antiPumpBand);
 		readInt("script_highlight_code", 16, 255, result.scriptHighlightCode);
 		if (config.TryGetString(section, "script_pacing", value))
 			result.scriptPacing = ConfigFile::NormalizeName(value) == "script";
 		readInt("script_measure_ms", 0, 2000, result.scriptMeasureMs);
 		readInt("script_echo_ms", 0, 1000, result.scriptEchoMs);
-		readNumber("compensation_eotf", result.compensationEotf);
-		readNumber("gamma_boost_knee", result.gammaBoostKnee);
-		readNumber("gamma_boost_knee_width", result.gammaBoostKneeWidth);
-		readNumber("shadow_lift_ansi", result.shadowLiftAnsi);
-		readNumber("shadow_lift_ansi_ramp_lo", result.shadowLiftAnsiRampLo);
-		readNumber("shadow_lift_ansi_ramp_hi", result.shadowLiftAnsiRampHi);
-		readNumber("shadow_lift_ansi_rate", result.shadowLiftAnsiRate);
+		readNumber("compensation_eotf", 1.0, 3.0, result.compensationEotf);
+		readNumber("gamma_boost_knee", 0.0, 0.5, result.gammaBoostKnee);
+		readNumber("gamma_boost_knee_width", 0.0, 0.5, result.gammaBoostKneeWidth);
+		readNumber("shadow_lift_ansi", 0.0, 1.0, result.shadowLiftAnsi);
+		readNumber("shadow_lift_ansi_ramp_lo", 0.0, 1.0, result.shadowLiftAnsiRampLo);
+		readNumber("shadow_lift_ansi_ramp_hi", 0.0, 1.0, result.shadowLiftAnsiRampHi);
+		readNumber("shadow_lift_ansi_rate", 0.1, 10.0, result.shadowLiftAnsiRate);
 		if (config.TryGetString(section, "gamma_boost", value))
-			result.gammaBoost = ConfigFile::NormalizeName(value) == "off" ? 0.0 :
-				(Detail::ParseNumber(value, result.gammaBoost) ? result.gammaBoost : 0.0);
-		readNumber("highlight_area_small", result.highlightAreaSmall);
-		readNumber("highlight_area_large", result.highlightAreaLarge);
+		{
+			double parsedBoost = 0.0;
+			if (ConfigFile::NormalizeName(value) == "off")
+				result.gammaBoost = 0.0;
+			else if (Detail::ParseNumber(value, parsedBoost) && parsedBoost >= 1.0 && parsedBoost <= 3.0)
+				result.gammaBoost = parsedBoost;
+		}
+		readNumber("highlight_area_small", 0.0, 1.0, result.highlightAreaSmall);
+		readNumber("highlight_area_large", 0.0, 1.0, result.highlightAreaLarge);
 		readInt("highlight_release_ms", 0, 60000, result.highlightReleaseMs);
 		// B8 M-1: fade_ms / fade_min_slope / fade_frames / fade_min_step are retired (accepted by schema, ignored here:
 		// fade detection uses the shared U7 scene judge).
-		readNumber("cut_threshold", result.cutThreshold);
+		readNumber("cut_threshold", 1.0, 255.0, result.cutThreshold);
 		if (config.TryGetString(section, "ftb_custom_dim", value))
 		{
 			const std::string method = ConfigFile::NormalizeName(value);
@@ -784,6 +808,9 @@ namespace LedDrive
 	LedDriveConfig ReadLedDriveConfig(const ConfigFile& config)
 	{
 		std::string problem;
-		return ReadLedDriveConfigWith(config, ValidateLedProfile(config, problem));
+		const bool profileOk = ValidateLedProfile(config, problem);
+		if (!profileOk && !problem.empty())
+			DebugLog::Log("Dynamic Drive: %s", problem.c_str());
+		return ReadLedDriveConfigWith(config, profileOk);
 	}
 }

@@ -71,6 +71,13 @@ namespace Dejudder
 	// block's vector, or with PIXEL_TRUSTED_VECTORS defined only trusted
 	// blocks' (a failed block follows its trusted neighbours).
 	const char* FieldAllGlsl();
+	// Ensures taper_sad strictly exceeds matchTolerance so smoothstep(taper_tol, taper_sad, sad) never divides by <= 0.
+	inline float EffectiveTaperSad(float matchTolerance, float configuredTaperSad)
+	{
+		const float fallback = 2.0f * matchTolerance;
+		const float raw = configuredTaperSad > 0.0f ? configuredTaperSad : fallback;
+		return raw > matchTolerance + 1e-3f ? raw : matchTolerance + 1e-3f;
+	}
 	// Test-only (C6-2 U24 golden text): the median header of the second sweep and the D3 smoothing header,
 	// both built from core/RobustStatsShaders.h kMedianUpper9Glsl.
 	const char* SweepMedianGlslForTest();

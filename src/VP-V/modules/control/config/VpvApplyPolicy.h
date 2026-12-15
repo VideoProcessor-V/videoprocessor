@@ -54,7 +54,11 @@ namespace Vpv
 				return false;
 			return key == "activity_toast" ||
 				key == "activity_toast_corner" ||
-				key == "activity_toast_seconds";
+				key == "activity_toast_seconds" ||
+				key == "retirement_a" ||
+				key == "retirement_b" ||
+				key == "retirement_c" ||
+				key == "retirement_d";
 		}
 
 		template<class ActionT>

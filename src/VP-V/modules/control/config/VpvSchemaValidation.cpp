@@ -1007,6 +1007,8 @@ namespace Vpv
 				return "Dynamic Drive";
 			if (normalized == "ambient")
 				return "Ambient";
+			if (normalized == "calibration" || ConfigurationApplyPolicy::HasPrefix(normalized, "calibration"))
+				return "Calibration";
 			return nullptr;
 		}
 	}
@@ -1928,25 +1930,33 @@ namespace Vpv
 				if (!ClassifySidecarRendererSection(sections[i], group, name))
 					continue;
 				std::string whenRaw;
-				if (!vpvConfig.TryGetString(sections[i], "when", whenRaw))
-					continue;
-				const std::string whenTrimmed = ConfigFile::Trim(whenRaw);
-				if (whenTrimmed.empty())
-					continue;
-				RuleExpression::Expression expr;
-				std::string exprErr;
-				if (!expr.Compile(whenTrimmed, exprErr, false))
-				{
-					if (errorOut && errorOut->empty())
-						*errorOut = "[" + sections[i] + "] invalid when: " + exprErr;
-					continue;
-				}
+				const bool hasWhen = vpvConfig.TryGetString(sections[i], "when", whenRaw);
+				const std::string whenTrimmed = hasWhen ? ConfigFile::Trim(whenRaw) : std::string();
 				int specificity = 0;
-				if (!expr.Matches(lookup, specificity, exprErr))
+				bool contentGated = false;
+				if (whenTrimmed.empty())
 				{
-					if (!exprErr.empty() && errorOut && errorOut->empty())
-						*errorOut = exprErr;
-					continue;
+					if (name != "default" || hasWhen)
+						continue;
+					specificity = -1;
+				}
+				else
+				{
+					RuleExpression::Expression expr;
+					std::string exprErr;
+					if (!expr.Compile(whenTrimmed, exprErr, false))
+					{
+						if (errorOut && errorOut->empty())
+							*errorOut = "[" + sections[i] + "] invalid when: " + exprErr;
+						continue;
+					}
+					if (!expr.Matches(lookup, specificity, exprErr))
+					{
+						if (!exprErr.empty() && errorOut && errorOut->empty())
+							*errorOut = exprErr;
+						continue;
+					}
+					contentGated = expr.Variables().count("content") != 0;
 				}
 				BestMatch& best = bestByGroup[group];
 				if (!best.matched || specificity > best.specificity)
@@ -1956,7 +1966,7 @@ namespace Vpv
 					best.section.group = group;
 					best.section.name = name;
 					best.section.section = ConfigFile::NormalizeName(sections[i]);
-					best.section.contentGated = expr.Variables().count("content") != 0;
+					best.section.contentGated = contentGated;
 				}
 			}
 

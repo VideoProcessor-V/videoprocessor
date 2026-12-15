@@ -1156,10 +1156,11 @@ QWidget* LedDriveBuilder::createLedDrivePage()
                 driveForm->setRowVisible(row, chosen == QStringLiteral("internal_script"));
             driveForm->setRowVisible(compensateWarning, compensate && adaptive && !adaptive->isChecked());
         };
-        auto grey = [shadowLiftRows, adaptive]()
+        auto grey = [shadowLiftRows, adaptive, enabled]()
         {
+            const bool driveOn = !enabled || enabled->isChecked();
             for (QWidget* row : shadowLiftRows)
-                row->setEnabled(!adaptive || adaptive->isChecked());
+                row->setEnabled(driveOn && (!adaptive || adaptive->isChecked()));
         };
         // A source that drives the projector needs the projector protocol.
         auto needPort = [source, protocolChoice]()
@@ -1191,7 +1192,7 @@ QWidget* LedDriveBuilder::createLedDrivePage()
         connect(source, qOverload<int>(&QComboBox::activated), this, [needPort](int) { needPort(); });
         connect(source, qOverload<int>(&QComboBox::currentIndexChanged), this, [needPort](int) { needPort(); });
         connect(adaptive, &QCheckBox::toggled, this, [grey, show](bool) { grey(); show(); });
-        connect(enabled, &QCheckBox::toggled, this, [onOff](bool) { onOff(); });
+        connect(enabled, &QCheckBox::toggled, this, [onOff, grey](bool) { onOff(); grey(); });
         // The advanced LED settings belong to VP's own sources (audit 2026-10-17).
         auto advancedLedSync = [advancedLedBox, source, enabled]()
         {

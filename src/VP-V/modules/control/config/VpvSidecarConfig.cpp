@@ -410,6 +410,8 @@ namespace Vpv
 				return key == "ppm";
 			if (sec == "logging")
 				return HasRuleKey(MainConfigSchema::SchemaHooks::VpRules("logging"), key);
+			if (sec == "shader.standard" || sec.rfind("shader.standard.", 0) == 0)
+				return key.rfind("param_", 0) == 0;
 			if (IsQueueSectionName(sec))
 			{
 				if (HasRuleKey(MainConfigSchema::SchemaHooks::VpRules("queue"), key))

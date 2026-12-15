@@ -77,12 +77,17 @@ bool ReadGeneralBoolean(const ConfigFile& config, const char* key, bool fallback
 {
 	value = fallback;
 	std::string raw;
+	const char* section = "general";
 	if (!config.TryGetString("general", key, raw))
-		return true;
-	if (config.TryGetBool("general", key, value))
+	{
+		if (!config.TryGetString("command_line", key, raw))
+			return true;
+		section = "command_line";
+	}
+	if (config.TryGetBool(section, key, value))
 		return true;
 	value = fallback;
-	error = std::string("unsupported value for general.") + key + ": " + raw;
+	error = std::string("unsupported value for ") + section + "." + key + ": " + raw;
 	return false;
 }
 } // namespace
@@ -106,9 +111,13 @@ bool LoadEffectiveVpvConfig(ConfigFile& outConfig,
 	if (usingSidecarOut)
 		*usingSidecarOut = false;
 
+	const std::string configuredBillPath = ConfigFile::GetRendererConfigurationPath();
+	const std::string targetBillPath = configuredBillPath.empty()
+		? std::string(ConfigFile::DEFAULT_FILENAME)
+		: configuredBillPath;
 	ConfigFile billConfig;
 	const bool billLoaded = billConfig.Load(
-		ConfigFile::DEFAULT_FILENAME, ConfigFile::ReadPolicy::Fresh);
+		targetBillPath.c_str(), ConfigFile::ReadPolicy::Fresh);
 	const std::string billPath = billLoaded ? billConfig.GetLoadedPath() : std::string();
 	if (billPathOut)
 		*billPathOut = billPath;
@@ -142,8 +151,8 @@ bool LoadEffectiveVpvConfig(ConfigFile& outConfig,
 		return true;
 	}
 
-	const std::string sidecarPath = Vpv::SidecarConfig::ResolveVpvConfigPath(std::string());
-	if (Vpv::SidecarConfig::SidecarExistsFor(std::string()))
+	const std::string sidecarPath = Vpv::SidecarConfig::ResolveVpvConfigPath(configuredBillPath);
+	if (Vpv::SidecarConfig::SidecarExistsFor(configuredBillPath))
 	{
 		ConfigFile loaded;
 		if (!loaded.Load(sidecarPath, ConfigFile::ReadPolicy::Fresh) ||

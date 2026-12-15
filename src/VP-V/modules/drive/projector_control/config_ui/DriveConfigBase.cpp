@@ -10,6 +10,8 @@
 #include <QAbstractSpinBox>
 #include <QCheckBox>
 #include <QDoubleSpinBox>
+#include <QLocale>
+#include <QSignalBlocker>
 
 #include <algorithm>
 
@@ -23,7 +25,7 @@ int ledDisplayDecimals(const QString& raw, int decimals)
 {
     const QString text = raw.trimmed();
     bool valid = false;
-    text.toDouble(&valid);
+    QLocale::c().toDouble(text, &valid);
     const int point = text.indexOf(u'.');
     if (!valid || point < 0) return decimals;
     int digits = 0;
@@ -89,6 +91,7 @@ QDoubleSpinBox* DriveConfigBase::numberControl(const QString& section, const QSt
     int decimals, double step, double fallback, const QString& special)
 {
     auto* spin = new QDoubleSpinBox;
+    spin->setLocale(QLocale::c());
     spin->setObjectName(controlName(section, key));
     spin->setAccessibleName(accessibleSettingName(key));
     spin->setDecimals(ledDisplayDecimals(value(section, key), decimals));
@@ -98,22 +101,30 @@ QDoubleSpinBox* DriveConfigBase::numberControl(const QString& section, const QSt
     spin->setMaximumWidth(120);
     spin->setAlignment(Qt::AlignRight);
     bool valid = false;
-    const double configured = value(section, key).toDouble(&valid);
-    spin->setValue(valid ? std::max(minimum, std::min(configured, maximum)) :
+    const double configured = QLocale::c().toDouble(value(section, key).trimmed(), &valid);
+    spin->setValue(valid ? (!special.isEmpty() && configured < minimum ? spin->minimum() :
+        (std::max)(minimum, (std::min)(configured, maximum))) :
         (special.isEmpty() ? fallback : spin->minimum()));
     // A value below a special value's minimum is that special value (-1).
     if (special.isEmpty() || !valid || configured >= minimum)
         flagClampedLedValue(spin, value(section, key), minimum, maximum);
     connect(spin, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
-        [this, section, key, spin](double number)
+        [this, section, key, spin, minimum](double number)
     {
         if (!document_) return;
         const std::string name = section.toStdString();
-        if (!spin->specialValueText().isEmpty() && number <= spin->minimum())
+        if (!spin->specialValueText().isEmpty() && number < minimum)
+        {
+            if (number > spin->minimum())
+            {
+                const QSignalBlocker blocker(spin);
+                spin->setValue(spin->minimum());
+            }
             document_->RemoveKnown(name, key.toStdString().c_str());
+        }
         else
         {
-            const std::string text = QString::number(number, 'f', spin->decimals()).toStdString();
+            const std::string text = QLocale::c().toString(number, 'f', spin->decimals()).toStdString();
             if (!document_->SetKnown(name, key.toStdString().c_str(), text))
             {
                 document_->AddSection(name);

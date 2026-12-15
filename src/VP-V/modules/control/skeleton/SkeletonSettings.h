@@ -240,8 +240,13 @@ namespace Vpv
 		inline Settings Load(const ConfigLoader& loader = ConfigLoader())
 		{
 			ConfigFile config;
-			const bool ok = loader ? loader(config) : DefaultLoader(config);
-			if (!ok)
+			if (!loader)
+			{
+				if (!DefaultLoader(config))
+					return Settings();
+				return Parse(config);
+			}
+			if (!loader(config))
 				return Settings();
 			ConfigFile effective;
 			if (!Vpv::SidecarConfig::LoadEffective(config, effective))

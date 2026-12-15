@@ -20,6 +20,7 @@
 #include <VP-V/modules/control/diagnostics/CrashState.h>
 #include <VP-V/modules/control/diagnostics/LogSizeGuard.h>
 #include <VP-V/modules/input/signal/HdrInferenceChoice.h>
+#include <VP-V/modules/control/config/VpvSidecarConfig.h>
 
 #include <cstdio>
 #include <initializer_list>
@@ -203,16 +204,35 @@ namespace AppBootstrap
 		const std::string& defaultQueueSection, bool hasDefaultQueue,
 		std::vector<std::wstring>& arguments)
 	{
+		ConfigFile effectiveCfg;
+		const bool effectiveOk = Vpv::SidecarConfig::LoadEffective(config, effectiveCfg);
+		const ConfigFile& latencyCfg = effectiveOk ? effectiveCfg : config;
+		const std::string queueSection = !defaultQueueSection.empty()
+			? defaultQueueSection
+			: std::string("queue");
 		std::string targetLatencyMs;
-		if (hasDefaultQueue &&
-			config.TryGetString(defaultQueueSection, "target_latency_ms", targetLatencyMs))
+		if ((hasDefaultQueue || latencyCfg.HasSection(queueSection)) &&
+			latencyCfg.TryGetString(queueSection, "target_latency_ms", targetLatencyMs))
 		{
-			const int milliseconds = std::stoi(targetLatencyMs);
-			const auto appState = VpvGuiInternal::GetOrCreateState(&videoProcessorApp);
-			appState->queueTargetLatencyMs = milliseconds;
-			DbgLog((LOG_TRACE, 1,
-				TEXT("VideoProcessor: Using [%S] target_latency_ms=%d (target_frames follows the source rate)"),
-				defaultQueueSection.c_str(), milliseconds));
+			try
+			{
+				const std::string trimmed = ConfigFile::Trim(targetLatencyMs);
+				size_t consumed = 0;
+				const long parsed = trimmed.empty() ? -1L : std::stol(trimmed, &consumed);
+				if (consumed != trimmed.size() || parsed < 0 || parsed > 1000)
+					throw std::out_of_range("target_latency_ms out of range 0..1000");
+				const int milliseconds = static_cast<int>(parsed);
+				const auto appState = VpvGuiInternal::GetOrCreateState(&videoProcessorApp);
+				appState->queueTargetLatencyMs = milliseconds;
+				DbgLog((LOG_TRACE, 1,
+					TEXT("VideoProcessor: Using [%S] target_latency_ms=%d (target_frames follows the source rate)"),
+					queueSection.c_str(), milliseconds));
+			}
+			catch (const std::exception&)
+			{
+				DebugLog::Log("Startup [%s] target_latency_ms '%s' invalid (must be 0..1000); ignoring",
+					queueSection.c_str(), targetLatencyMs.c_str());
+			}
 		}
 
 		std::string queueSize;
@@ -240,15 +260,21 @@ namespace AppBootstrap
 	void AppendConfiguredHdrAndTunnelOptions(const ConfigFile& config,
 		bool hasGeneralOrCommandLine, std::vector<std::wstring>& arguments)
 	{
-		if (hasGeneralOrCommandLine)
+		ConfigFile effectiveCfg;
+		const bool effectiveOk = Vpv::SidecarConfig::LoadEffective(config, effectiveCfg);
+		const ConfigFile& activeCfg = effectiveOk ? effectiveCfg : config;
+		if (hasGeneralOrCommandLine || activeCfg.HasSection("general") || activeCfg.HasSection("command_line"))
 		{
-			AppendConfigBoolOption(arguments, config, "newlldv_sdr_veto", nullptr);
-			AppendConfigBoolOption(arguments, config, "dv_tunnel_handoff", nullptr);
+			AppendConfigBoolOption(arguments, activeCfg, "newlldv_sdr_veto", nullptr);
+			AppendConfigBoolOption(arguments, activeCfg, "dv_tunnel_handoff", nullptr);
 		}
+		const HdrInferenceChoice::Resolved hc = effectiveOk
+			? HdrInferenceChoice::FromConfig(effectiveCfg)
+			: HdrInferenceChoice::Resolved{ HdrInferenceChoice::Mode::Original,
+				HdrInferenceChoice::Mode::Vp, true, std::string() };
 		arguments.emplace_back(L"/hdr_inference");
 		arguments.emplace_back(
-			HdrInferenceChoice::FromConfig(config).effective ==
-				HdrInferenceChoice::Mode::Original
+			hc.effective == HdrInferenceChoice::Mode::Original
 				? L"original" : L"vp");
 	}
 

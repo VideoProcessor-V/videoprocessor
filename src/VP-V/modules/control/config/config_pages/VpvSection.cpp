@@ -1450,10 +1450,39 @@ namespace Vpv
 			state->refreshers.push_back([combo, k, defaultToken](const std::shared_ptr<State>& state)
 			{
 				const QString own = QString::fromStdString(state->Own(k));
+				const QSignalBlocker blocker(combo);
+				int customIdx = -1;
+				for (int i = 1; i < combo->count(); ++i)
+				{
+					if (combo->itemText(i).endsWith(QStringLiteral(" (custom)")))
+						customIdx = i;
+				}
 				int index = 0;
 				for (int i = 1; i < combo->count(); ++i)
-					if (SameValue(combo->itemData(i).toString().toStdString(), own.toStdString())) index = i;
-				const QSignalBlocker blocker(combo);
+				{
+					if (i != customIdx && SameValue(combo->itemData(i).toString().toStdString(), own.toStdString()))
+						index = i;
+				}
+				if (!own.isEmpty() && index == 0)
+				{
+					const QString customLabel = own + QStringLiteral(" (custom)");
+					if (customIdx >= 0)
+					{
+						combo->setItemText(customIdx, customLabel);
+						combo->setItemData(customIdx, own);
+						index = customIdx;
+					}
+					else
+					{
+						combo->addItem(customLabel, own);
+						index = combo->count() - 1;
+					}
+				}
+				else if (customIdx >= 0)
+				{
+					combo->removeItem(customIdx);
+					if (index > customIdx) --index;
+				}
 				combo->setCurrentIndex(own.isEmpty() ? 0 : index);
 				const std::string effective = state->Get(k);
 				combo->setProperty("effectiveValue", effective.empty() ? defaultToken : QString::fromStdString(effective));
@@ -2203,7 +2232,6 @@ namespace Vpv
 							if (!f->isHidden()) { noteField = f; break; }
 						MarkGpuCostForKey(card.Form(), noteField, item.id);
 						AddFieldNote(state, noteField, id, itemLock(item.id));
-						if (table.FindCost(item.id) != nullptr)
 						{
 							auto connectCostRefresh = [&](QWidget* w)
 							{
@@ -2895,7 +2923,7 @@ namespace Vpv
 			hdrInference->addItem(QStringLiteral("VP (default; bit-depth, DV-tunnel and settings gates, SDR veto)"), QString());
 			hdrInference->addItem(QStringLiteral("Original (Bill's newlldv heuristic: BT.2020 + SDR + no InfoFrame)"), QStringLiteral("original"));
 			hdrInference->setToolTip(QStringLiteral("Key hdr_inference. Both need [general] newlldv on. The Original pathway "
-				"always uses the original heuristic. Applied at the next start of VideoProcessor."));
+				"always uses the original heuristic. Applies live."));
 			form->addRow(QStringLiteral("HDR inference (newlldv)"), hdrInference);
 			QObject::connect(hdrInference, qOverload<int>(&QComboBox::currentIndexChanged), hdrInference, [state, hdrInference, section](int i)
 			{
@@ -4021,13 +4049,14 @@ namespace Vpv
 			QPointer<QCheckBox> enabledPtr(enabled);
 			QPointer<QWidget> advancedLedCardPtr(advancedLedCard);
 			QPointer<QWidget> speedsCardPtr(speedsCard);
+			QPointer<QFrame> linkTimingPtr(linkTiming.frame);
 			QPointer<QFrame> speedFramePtr(speedValues.frame);
 			QPointer<QWidget> speedRowsPtr(speedRows);
 			QPointer<QLabel> speedNotePtr(speedNote);
 			QPointer<QCheckBox> speedCustomPtr(speedCustom);
 			QPointer<QLineEdit> profileFilePtr(profileFile);
 			auto apply = [groups, fixBoxes, valuesPtr, fixesPtr, sourcePtr, enabledPtr, advancedLedCardPtr, speedsCardPtr,
-				speedFramePtr, speedRowsPtr, speedNotePtr, speedCustomPtr, profileFilePtr]()
+				linkTimingPtr, speedFramePtr, speedRowsPtr, speedNotePtr, speedCustomPtr, profileFilePtr]()
 			{
 				if (!valuesPtr || !fixesPtr || !speedCustomPtr) return;
 				const bool driveOn = !enabledPtr || enabledPtr->isChecked();
@@ -4054,11 +4083,12 @@ namespace Vpv
 						g.note->setVisible(!g.note->text().isEmpty());
 					}
 				}
+				if (linkTimingPtr) linkTimingPtr->setEnabled(driveOn);
 				const bool fixesCustom = fixesPtr->isChecked();
 				for (const QPointer<QCheckBox>& bp : *fixBoxes)
 					if (QCheckBox* box = bp.data())
 					{
-						box->setEnabled(fixesCustom);
+						box->setEnabled(fixesCustom && driveOn);
 						if (!box->property("vpvFixTip").isValid()) box->setProperty("vpvFixTip", box->toolTip());
 						box->setToolTip(fixesCustom ? box->property("vpvFixTip").toString() :
 							QStringLiteral("Set by LED fixes under test: all on (Advanced LED card). Choose Custom there to switch "

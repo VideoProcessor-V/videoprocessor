@@ -1349,14 +1349,17 @@ namespace OutputSegments
 				out.next.SetEnabled(id, false);
 			token.clear();
 		};
-		for (char ch : settings.pipelineSlotsOff)
+		if (!settings.pipelineOriginalPathway)
 		{
-			if (ch == ',' || ch == ' ' || ch == ';' || ch == '\t')
-				flush();
-			else
-				token += ch;
+			for (char ch : settings.pipelineSlotsOff)
+			{
+				if (ch == ',' || ch == ' ' || ch == ';' || ch == '\t')
+					flush();
+				else
+					token += ch;
+			}
+			flush();
 		}
-		flush();
 		if (!problems.empty())
 			out.fallbacks.push_back(FallbackCatalog::Engaged("pipeline settings", "ignored: " + problems));
 		else

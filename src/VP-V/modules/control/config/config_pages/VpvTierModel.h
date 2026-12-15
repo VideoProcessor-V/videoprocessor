@@ -197,22 +197,41 @@ namespace Vpv
 
 	// True when the feature's effective value is active (not empty and not matching any comma-separated
 	// token in fc.offValues).
-	inline bool IsFeatureEnabled(const Table& table, const FeatureCost& fc, const Getter& get)
+	inline bool IsValueInOffList(const std::string& val, const char* offValues)
 	{
-		if (!fc.key || !*fc.key) return false;
-		const std::string val = Effective(table, get, fc.key);
-		if (val.empty()) return false;
-		const std::string offs = fc.offValues ? fc.offValues : "off";
+		if (val.empty()) return true;
+		const std::string canon = Canonical(val);
+		const std::string offs = offValues ? offValues : "off";
 		size_t pos = 0;
 		while (pos <= offs.size())
 		{
 			const size_t comma = offs.find(',', pos);
 			const std::string tok = Trim(offs.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
-			if (!tok.empty() && SameValue(val, tok)) return false;
+			if (!tok.empty())
+			{
+				if (SameValue(val, tok)) return true;
+				const std::string tokCanon = Canonical(tok);
+				if (tokCanon == "off" && (canon == "0" || SameValue(val, "0"))) return true;
+			}
 			if (comma == std::string::npos) break;
 			pos = comma + 1;
 		}
-		return true;
+		return false;
+	}
+
+	inline bool IsFeatureEnabled(const Table& table, const FeatureCost& fc, const Getter& get)
+	{
+		if (!fc.key || !*fc.key) return false;
+		const std::string val = Effective(table, get, fc.key);
+		if (!IsValueInOffList(val, fc.offValues))
+			return true;
+		if (std::string(fc.key) == "dejudder_strength")
+		{
+			const std::string evenVal = Effective(table, get, "dejudder_strength_even");
+			if (!IsValueInOffList(evenVal, "0,0.0,0.00,0.000,off"))
+				return true;
+		}
+		return false;
 	}
 
 	struct EnabledCostItem

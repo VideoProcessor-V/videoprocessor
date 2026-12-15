@@ -25,6 +25,8 @@
 #include <QIntValidator>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
+#include <QSignalBlocker>
 #include <QMessageBox>
 #include <QObject>
 #include <QPushButton>
@@ -125,7 +127,11 @@ namespace Vpv
 			{
 				QLineEdit* edit = kit.bindTextField(QStringLiteral("ambient"), QString::fromLatin1(number.key), QString());
 				if (!edit) continue;
-				edit->setValidator(new QDoubleValidator(0.0, number.hi, 3, edit));
+				auto* validator = new QDoubleValidator(0.0, number.hi, 3, edit);
+				validator->setNotation(QDoubleValidator::StandardNotation);
+				validator->setLocale(QLocale::c());
+				edit->setValidator(validator);
+				ClampNumberFieldOnLeave(edit, 0.0, number.hi, 3);
 				edit->setPlaceholderText(QString::fromLatin1(number.placeholder));
 				edit->setToolTip(QString::fromLatin1(number.tip));
 				ambientForm->addRow(QString::fromLatin1(number.label), edit);
@@ -329,7 +335,14 @@ namespace Vpv
 				reset->setFixedSize(26, 26);
 				reset->setToolTip(QStringLiteral("Reset toast duration to %1 s (default)").arg(VpvActivityToast::kDefaultDisplaySeconds));
 				reset->setAccessibleName(reset->toolTip());
-				QObject::connect(reset, &QToolButton::clicked, spin, [spin] { spin->setValue(VpvActivityToast::kDefaultDisplaySeconds); });
+				QObject::connect(reset, &QToolButton::clicked, spin, [k, spin, section] {
+					{
+						const QSignalBlocker blocker(spin);
+						spin->setValue(VpvActivityToast::kDefaultDisplaySeconds);
+					}
+					k->removeKnown(section, QStringLiteral("activity_toast_seconds"));
+					k->markDirty(spin);
+				});
 				rowLayout->addWidget(spin);
 				rowLayout->addWidget(reset);
 				rowLayout->addStretch(1);
@@ -593,27 +606,64 @@ namespace Vpv
 						out = v.toStdString();
 						return true;
 					});
-				const QString storedActions = kit.value(QStringLiteral("shortcuts"),
-					QStringLiteral("global_actions"), QString());
+				const QString rawGlobalActions = kit.value(QStringLiteral("shortcuts"),
+					QStringLiteral("global_actions"), absent);
+				const bool explicitGlobalActions = (rawGlobalActions != absent);
+				const QString storedActions = explicitGlobalActions ? rawGlobalActions : QString();
 				auto* globalActions = new QLineEdit(storedActions);
 				globalActions->setObjectName(kit.controlName(QStringLiteral("shortcuts"), QStringLiteral("global_actions")));
 				globalActions->setAccessibleName(QStringLiteral("Global actions"));
-				globalActions->setPlaceholderText(!originalOn ?
-					QStringLiteral("Default: state_report (for example: state_report, config_editor, toggle_noui)") :
-					QStringLiteral("Default: none (Original pathway; for example: config_editor, toggle_noui)"));
+				globalActions->setProperty("vpvExplicitOverride", explicitGlobalActions);
+				auto updateGlobalActionsPlaceholder = [globalActions, originalOn]() {
+					const bool isExplicit = globalActions->property("vpvExplicitOverride").toBool();
+					if (isExplicit && globalActions->text().trimmed().isEmpty())
+					{
+						globalActions->setPlaceholderText(QStringLiteral("Explicitly none (click Reset to restore pathway default)"));
+						return;
+					}
+					globalActions->setPlaceholderText(!originalOn ?
+						QStringLiteral("Default: state_report (for example: state_report, config_editor, toggle_noui)") :
+						QStringLiteral("Default: none (Original pathway; for example: config_editor, toggle_noui)"));
+				};
+				updateGlobalActionsPlaceholder();
 				globalActions->setToolTip(QStringLiteral(
 					"Comma-separated [shortcuts] actions that act while another application has focus, such as "
 					"config_editor or toggle_noui. Default: state_report (Ctrl+Alt+D, report a problem) in the VP-V pathways, none in the "
-					"Original pathway; empty: none. A switch of the Original pathway changes this default at the next start of VP, not "
-					"at once. For MPC-HC file playback leave "
+					"Original pathway; empty: none. Use the Reset button beside the field to remove an explicit override and return to "
+					"the pathway default. For MPC-HC file playback leave "
 					"out actions whose keys MPC uses itself (Alt+Enter, Ctrl+1..4, Ctrl+I)."));
-				QObject::connect(globalActions, &QLineEdit::textChanged, globalActions, [k, globalActions](const QString& text)
+				auto* resetGlobalActions = new QToolButton;
+				resetGlobalActions->setObjectName(globalActions->objectName() + QStringLiteral(".reset"));
+				resetGlobalActions->setIcon(resetGlobalActions->style()->standardIcon(QStyle::SP_BrowserReload));
+				resetGlobalActions->setFixedSize(26, 26);
+				resetGlobalActions->setToolTip(QStringLiteral("Remove explicit global_actions override (restore pathway default)"));
+				resetGlobalActions->setAccessibleName(resetGlobalActions->toolTip());
+				resetGlobalActions->setEnabled(explicitGlobalActions);
+				QObject::connect(globalActions, &QLineEdit::textChanged, globalActions,
+					[k, globalActions, resetGlobalActions, updateGlobalActionsPlaceholder](const QString& text)
 				{
+					globalActions->setProperty("vpvExplicitOverride", true);
+					resetGlobalActions->setEnabled(true);
+					updateGlobalActionsPlaceholder();
 					k->setKnown(QStringLiteral("shortcuts"), QStringLiteral("global_actions"), text.trimmed());
+					k->markDirty(globalActions);
+				});
+				QObject::connect(resetGlobalActions, &QToolButton::clicked, globalActions,
+					[k, globalActions, resetGlobalActions, updateGlobalActionsPlaceholder]()
+				{
+					{
+						const QSignalBlocker blocker(globalActions);
+						globalActions->clear();
+					}
+					globalActions->setProperty("vpvExplicitOverride", false);
+					resetGlobalActions->setEnabled(false);
+					updateGlobalActionsPlaceholder();
+					k->removeKnown(QStringLiteral("shortcuts"), QStringLiteral("global_actions"));
 					k->markDirty(globalActions);
 				});
 				globalActionsLayout->addWidget(globalActionsLabel);
 				globalActionsLayout->addWidget(globalActions, 1);
+				globalActionsLayout->addWidget(resetGlobalActions);
 				layout->addWidget(globalActionsRow);
 			}
 			auto* abHelp = new QLabel(QStringLiteral(
@@ -636,17 +686,21 @@ namespace Vpv
 			if (QCheckBox* autoReport = kit.bindCheckField(QStringLiteral("Save a problem report automatically"),
 				QStringLiteral("logging"), QStringLiteral("auto_report"), false))
 			{
-				autoReport->setAccessibleDescription(QStringLiteral(
+				const QString autoReportHelp = QStringLiteral(
 					"When VP recovers from a stall or a source gap, or a renderer reset fails, it saves a problem report "
-					"by itself: at most one every 10 minutes and five per run. Default: off."));
+					"by itself: at most one every 10 minutes and five per run. Default: off.");
+				autoReport->setToolTip(autoReportHelp);
+				autoReport->setAccessibleDescription(autoReportHelp);
 				layout->addWidget(autoReport);
 			}
 			if (QCheckBox* reportThumbnail = kit.bindCheckField(QStringLiteral("Include a small picture in problem reports"),
 				QStringLiteral("logging"), QStringLiteral("report_thumbnail"), false))
 			{
-				reportThumbnail->setAccessibleDescription(QStringLiteral(
+				const QString thumbHelp = QStringLiteral(
 					"Adds a 480-pixel-wide copy of the next rendered frame to each report (VP Renderer only). "
-					"Default: off - reports then hold no pictures."));
+					"Default: off - reports then hold no pictures.");
+				reportThumbnail->setToolTip(thumbHelp);
+				reportThumbnail->setAccessibleDescription(thumbHelp);
 				layout->addWidget(reportThumbnail);
 			}
 			layout->addWidget(Note(kit, QStringLiteral(

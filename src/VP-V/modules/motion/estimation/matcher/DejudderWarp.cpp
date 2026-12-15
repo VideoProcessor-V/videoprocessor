@@ -1856,7 +1856,7 @@ float block_strength(vec2 lp)
     }
 #endif
     float sad = texelFetch(field, clamp(ivec2(floor(lp / FIELD_PITCH)), ivec2(0), fsize - ivec2(1)), 0).w;
-    return sad <= taper_tol ? 1.0 : 1.0 - smoothstep(taper_tol, taper_sad, sad);
+    return sad <= taper_tol ? 1.0 : (taper_sad > taper_tol ? 1.0 - smoothstep(taper_tol, taper_sad, sad) : 0.0);
 }
 #else
 float block_strength(vec2 lp) { return 1.0; }
@@ -3802,7 +3802,8 @@ if (p.x < hs.x && p.y < hs.y) {
     lo *= fast;
     hi *= fast;
 #endif
-    imageStore(dst, p, vec4(1.0 - smoothstep(lo, hi, e), 0.0, 0.0, 1.0));
+    float pm_w = (hi > lo) ? (1.0 - smoothstep(lo, hi, e)) : (e <= lo ? 1.0 : 0.0);
+    imageStore(dst, p, vec4(pm_w, 0.0, 0.0, 1.0));
 }
 )GLSL";
 
@@ -4967,7 +4968,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			descriptors[numDescriptors++] = Storage("dst", refined ? rawField : field);
 			// Delta 9 H3: marginal blocks (up to taper_sad) pass the consistency
 			// check as trusted; the warp tapers them.
-			const float taperSad = settings.taperSad > 0.0f ? settings.taperSad : 2.0f * settings.matchTolerance;
+			const float taperSad = EffectiveTaperSad(settings.matchTolerance, settings.taperSad);
 			const bool textureTol = settings.textureTolerance > 0.0f;
 			const float textureTolValue = settings.textureTolerance;
 			pl_shader_var consistencyVars[5];
@@ -5567,7 +5568,7 @@ vec4 NAME(vec2 p) \
 		// Delta 9: H1 in luma (source) pixels; H3 thresholds.
 		const float featherPx = settings.holdFeatherPx;
 		const float taperTol = settings.matchTolerance;
-		const float taperSadW = settings.taperSad > 0.0f ? settings.taperSad : 2.0f * settings.matchTolerance;
+		const float taperSadW = EffectiveTaperSad(settings.matchTolerance, settings.taperSad);
 		pl_shader_desc lumaDesc[12];
 		int numLumaDesc = 0;
 		lumaDesc[numLumaDesc++] = Sampled("src", a.luma, true);

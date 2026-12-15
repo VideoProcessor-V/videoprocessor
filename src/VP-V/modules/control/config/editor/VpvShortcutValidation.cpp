@@ -121,7 +121,7 @@ std::vector<ShortcutIssue> ShortcutIssues(const ConfigEditorCore::ConfigDocument
         if (!RendererProfileConfig::CanonicalizeKeyChord(trimmed, canonical))
         {
             issues.push_back({ QStringLiteral("[shortcuts] %1: '%2' is not a valid shortcut. %3")
-                .arg(label, QString::fromLocal8Bit(trimmed.c_str()), chordHelp),
+                .arg(label, QString::fromUtf8(trimmed.c_str()), chordHelp),
                 controlName(QStringLiteral("shortcuts"), key) });
             return;
         }
@@ -204,7 +204,7 @@ std::vector<ShortcutIssue> ShortcutIssues(const ConfigEditorCore::ConfigDocument
             if (!RendererProfileConfig::CanonicalizeKeyChord(trimmed, canonical))
             {
                 issues.push_back({ QStringLiteral("[%1] %2 '%3' is not a valid shortcut. %4")
-                    .arg(sectionText, keyText, QString::fromLocal8Bit(trimmed.c_str()), chordHelp),
+                    .arg(sectionText, keyText, QString::fromUtf8(trimmed.c_str()), chordHelp),
                     controlName(sectionText, keyText) });
                 continue;
             }

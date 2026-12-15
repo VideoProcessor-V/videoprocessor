@@ -522,6 +522,7 @@ public:
     int pageIndex(const QString& name) const { return pageDir_.index(name); }
     void selectPage(const QString& name);
     void selectPageIndex(int idx);
+    void commitFocusedControl();
     bool saveChanges(QString* statusOut = nullptr);
     void discardEdits();
     void rebuildPages();
@@ -823,6 +824,7 @@ VpvConfigDialog::VpvConfigDialog(ConfigEditorWindow& hostWin, HostBridge hostBri
     connect(applyBtn_, &QPushButton::clicked, this, [this]() { saveChanges(); });
     connect(okBtn_, &QPushButton::clicked, this, [this]()
     {
+        commitFocusedControl();
         if (!dirty_ || saveChanges())
             accept();
     });
@@ -896,6 +898,7 @@ bool VpvConfigDialog::eventFilter(QObject* watched, QEvent* event)
 
 bool VpvConfigDialog::resolveUnsavedEdits(const QString& action)
 {
+    commitFocusedControl();
     if (!dirty_) return true;
     if (!promptsEnabled())
     {
@@ -3024,8 +3027,29 @@ void VpvConfigDialog::selectPageIndex(int idx)
         btn->setChecked(true);
 }
 
+void VpvConfigDialog::commitFocusedControl()
+{
+    QWidget* fw = focusWidget();
+    if (!fw) return;
+    if (auto* spin = qobject_cast<QAbstractSpinBox*>(fw))
+    {
+        spin->interpretText();
+        return;
+    }
+    if (auto* parentSpin = qobject_cast<QAbstractSpinBox*>(fw->parentWidget()))
+    {
+        parentSpin->interpretText();
+        return;
+    }
+    if (auto* edit = qobject_cast<QLineEdit*>(fw))
+    {
+        emit edit->editingFinished();
+    }
+}
+
 bool VpvConfigDialog::saveChanges(QString* statusOut)
 {
+    commitFocusedControl();
     if (isRemoteTarget())
     {
         const QString msg = QStringLiteral(
@@ -3046,6 +3070,19 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
         const QString msg = QStringLiteral("No pending changes");
         if (statusOut) *statusOut = msg;
         return true;
+    }
+    for (QWidget* w : findChildren<QWidget*>())
+    {
+        if (w && w->property("vpvInvalidInput").toBool())
+        {
+            const QString fieldLabel = !w->accessibleName().isEmpty()
+                ? w->accessibleName()
+                : w->objectName();
+            const QString err = QStringLiteral("Invalid value in %1; fix or clear it before saving.").arg(fieldLabel);
+            setStatus(err, true);
+            if (statusOut) *statusOut = err;
+            return false;
+        }
     }
     bool needsOverwriteBackup = false;
     if (sidecarChangedOnDisk() && vpvDoc_->existedAtLoad)

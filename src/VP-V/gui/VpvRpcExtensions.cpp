@@ -170,11 +170,20 @@ ConfigurationRpcProtocol::Frame HandleCalibrationRpc(
 			return std::string(
 				snapshot.renderer, strnlen_s(snapshot.renderer, sizeof(snapshot.renderer)));
 		};
-		hooks.displayName = []()
+		const std::string watchedBillPath = s.watchedConfig.billPath;
+		auto resolveActiveBillPath = [watchedBillPath]() -> std::string
+		{
+			if (!watchedBillPath.empty())
+				return watchedBillPath;
+			const std::string configured = ConfigFile::GetRendererConfigurationPath();
+			return configured.empty() ? std::string(ConfigFile::DEFAULT_FILENAME) : configured;
+		};
+		hooks.displayName = [resolveActiveBillPath]()
 		{
 			ConfigFile config;
 			std::string name;
-			if (config.Load(ConfigFile::DEFAULT_FILENAME, ConfigFile::ReadPolicy::Fresh))
+			const std::string path = resolveActiveBillPath();
+			if (config.Load(path.c_str(), ConfigFile::ReadPolicy::Fresh))
 				config.TryGetString("general", "fullscreen_monitor_name", name);
 			return ConfigFile::Trim(name);
 		};
@@ -183,10 +192,11 @@ ConfigurationRpcProtocol::Frame HandleCalibrationRpc(
 			if (notifyHwnd)
 				::PostMessageW(notifyHwnd, kWmCalibrationApplied, 0, 0);
 		};
-		hooks.configPath = []()
+		hooks.configPath = [resolveActiveBillPath]()
 		{
 			ConfigFile active;
-			return active.Load(ConfigFile::DEFAULT_FILENAME, ConfigFile::ReadPolicy::Fresh)
+			const std::string path = resolveActiveBillPath();
+			return active.Load(path.c_str(), ConfigFile::ReadPolicy::Fresh)
 				? active.GetLoadedPath()
 				: std::string();
 		};

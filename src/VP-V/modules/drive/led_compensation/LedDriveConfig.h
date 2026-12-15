@@ -54,6 +54,8 @@ namespace LedDrive
 	// [dynamic_drive.<name>] when present, otherwise [led_drive.<name>].
 	std::string ResolveLedDriveSection(const ConfigFile& config,
 		const std::string& section = LED_DRIVE_SECTION);
+	std::string ResolveProjectorSection(const ConfigFile& config,
+		const std::string& section = PROJECTOR_SECTION);
 
 	// A warning when a file holds both spellings of a section ("" when not):
 	// the [dynamic_drive*] copy is ignored.

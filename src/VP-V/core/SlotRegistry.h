@@ -28,7 +28,7 @@ namespace PipelineSlots
 		switch (id)
 		{
 		case Id::ScalingRebase: case Id::RepairTemporalDetail: case Id::RepairDeband: case Id::RepairTextureRestore: case Id::ScalingRoute4k:
-		case Id::ColourSdrToneShape: case Id::ColourDmPre: case Id::ColourDmCurve: case Id::ColourDmTrims: case Id::DriveLedMeasure: case Id::DriveLedCompensation:
+		case Id::ColourSdrToneShape: case Id::ColourAppearance: case Id::ColourDmPre: case Id::ColourDmCurve: case Id::ColourDmTrims: case Id::DriveLedMeasure: case Id::DriveLedCompensation:
 		case Id::OutputCalibrationLut: case Id::OutputDither: case Id::DriveProjectorControl:
 		// WP-13 (m2-output-callsites.patch): the extended range and output scaling glue stages.
 		case Id::ColourExtendedRange: case Id::ScalingOutput:

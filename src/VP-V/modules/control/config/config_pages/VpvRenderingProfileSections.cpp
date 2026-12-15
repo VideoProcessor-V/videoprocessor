@@ -121,6 +121,8 @@ namespace Vpv
 
     void ClampNumberFieldOnLeave(QLineEdit* edit, double lo, double hi, int decimals)
     {
+        if (!edit || edit->property("vpvClampAttached").toBool()) return;
+        edit->setProperty("vpvClampAttached", true);
         QObject::connect(edit, &QLineEdit::editingFinished, edit, [edit, lo, hi, decimals]() {
             if (edit->property("inherited").toBool()) return;
             const QString text = edit->text().trimmed();
@@ -135,6 +137,16 @@ namespace Vpv
             const QString clean = QString::number(value, 'g', 12);
             if (clean != edit->text()) edit->setText(clean);
         });
+    }
+
+    void SetStandardDoubleValidator(QLineEdit* edit, double lo, double hi, int decimals)
+    {
+        if (!edit) return;
+        auto* validator = new QDoubleValidator(lo, hi, decimals, edit);
+        validator->setNotation(QDoubleValidator::StandardNotation);
+        validator->setLocale(QLocale::c());
+        edit->setValidator(validator);
+        ClampNumberFieldOnLeave(edit, lo, hi, decimals);
     }
 
     QString RetiredChoiceTarget(const QString& key, const QString& value)
@@ -315,7 +327,7 @@ namespace Vpv
         form->addRow(QStringLiteral("Motion"), motionBox);
         auto* dejudderStrength = addText(QStringLiteral("Strength (uneven cadences, e.g. 24p on 60 Hz)"), // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
             QStringLiteral("dejudder_strength"));
-        dejudderStrength->setValidator(new QDoubleValidator(0.0, 1.0, 3, dejudderStrength));
+        SetStandardDoubleValidator(dejudderStrength, 0.0, 1.0, 3);
         dejudderStrength->setPlaceholderText(QStringLiteral("0 = off; the slider sets it"));
         dejudderStrength->setToolTip(QStringLiteral(   // settings guide audit 2026-10-24
             "How far the 3:2 hitch of film on a 60 Hz display is eased toward even motion: 0 = as shot, 1 = full " // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
@@ -323,7 +335,7 @@ namespace Vpv
         // Delta 10: even cadences (a whole number of refreshes per film frame).
         auto* strengthEven = addText(QStringLiteral("Strength (even cadences, e.g. 30p on 60 Hz)"), // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
             QStringLiteral("dejudder_strength_even"));
-        strengthEven->setValidator(new QDoubleValidator(0.0, 1.0, 3, strengthEven));
+        SetStandardDoubleValidator(strengthEven, 0.0, 1.0, 3);
         strengthEven->setPlaceholderText(QStringLiteral("0 = off"));
         strengthEven->setToolTip(QStringLiteral(
             "When each film frame is shown for a whole number of refreshes (e.g. 30p on 60 Hz, 25p on 50 Hz), " // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
@@ -353,23 +365,23 @@ namespace Vpv
             "Slow and medium pans get the full de-judder; above a fast pan the strength falls back (to the floor below), "
             "so fast action keeps the strobing film is expected to have. Off = the strength only rises with motion."));
         auto* rollLo = addText(QStringLiteral("Fall from (px per frame)"), QStringLiteral("dejudder_roll_lo"));
-        rollLo->setValidator(new QDoubleValidator(0.0, 200.0, 1, rollLo));
+        SetStandardDoubleValidator(rollLo, 0.0, 200.0, 1);
         rollLo->setPlaceholderText(QStringLiteral("8"));
         rollLo->setToolTip(QStringLiteral(
             "The camera speed where the strength starts to fall (8 is about a brisk pan). In pixels of a "
             "2160-line picture; scaled for other sizes.")); // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
         auto* rollHi = addText(QStringLiteral("Floor reached at (px per frame)"), QStringLiteral("dejudder_roll_hi"));
-        rollHi->setValidator(new QDoubleValidator(0.0, 400.0, 1, rollHi));
+        SetStandardDoubleValidator(rollHi, 0.0, 400.0, 1);
         rollHi->setPlaceholderText(QStringLiteral("24"));
         rollHi->setToolTip(QStringLiteral(
             "The camera speed where the strength reaches the floor (24 is about a whip pan). In pixels of a "
             "2160-line picture; scaled for other sizes.")); // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
         auto* rollFloor = addText(QStringLiteral("Floor (share of the strength)"), QStringLiteral("dejudder_roll_floor"));
-        rollFloor->setValidator(new QDoubleValidator(0.0, 1.0, 2, rollFloor));
+        SetStandardDoubleValidator(rollFloor, 0.0, 1.0, 2);
         rollFloor->setPlaceholderText(QStringLiteral("0.25"));
         rollFloor->setToolTip(QStringLiteral("What is left of the strength on the fastest motion (0.25 = a quarter)."));
         auto* objectStrength = addText(QStringLiteral("Smoothing of motion within the frame"), QStringLiteral("dejudder_object_strength"));
-        objectStrength->setValidator(new QDoubleValidator(0.0, 1.0, 2, objectStrength));
+        SetStandardDoubleValidator(objectStrength, 0.0, 1.0, 2);
         objectStrength->setPlaceholderText(QStringLiteral("1 (off)"));
         objectStrength->setToolTip(QStringLiteral(
             "The camera's motion (pans, tracking) is always smoothed fully; this scales the smoothing of things moving "
@@ -504,10 +516,7 @@ namespace Vpv
                 if (!edit) continue;
                 const double lo = kMin[i], hi = kMax[i];
                 const int decimals = kDecimals[i];
-                auto* validator = new QDoubleValidator(lo, hi, decimals, edit);
-                validator->setNotation(QDoubleValidator::StandardNotation);
-                validator->setLocale(QLocale::c());
-                edit->setValidator(validator);
+                SetStandardDoubleValidator(edit, lo, hi, decimals);
                 const QString range = QStringLiteral("%1-%2%3").arg(lo, 0, 'g', 6).arg(hi, 0, 'g', 6).arg(QString::fromLatin1(kUnits[i]));
                 edit->setObjectName(edit->objectName());   // unchanged; the range is shown in the row's label
                 if (auto* label = qobject_cast<QLabel*>(dejudderTasteForm->labelForField(edit)))
@@ -549,7 +558,7 @@ namespace Vpv
             "During a smooth fade (the whole picture brightening or darkening steadily) motion is matched despite the "
             "brightness change, and the de-judder runs at the fade floor below. A flash or a cut still holds."));
         auto* fadeFloor = addText(QStringLiteral("Fade floor (share of the strength)"), QStringLiteral("dejudder_fade_floor"));
-        fadeFloor->setValidator(new QDoubleValidator(0.0, 1.0, 2, fadeFloor));
+        SetStandardDoubleValidator(fadeFloor, 0.0, 1.0, 2);
         fadeFloor->setPlaceholderText(QStringLiteral("0.25"));
         fadeFloor->setToolTip(QStringLiteral("The most de-judder a fading scene gets (0.25 = a quarter)."));
         MarkGpuCostForKey(form, motionBox, "dejudder_strength");
@@ -561,14 +570,14 @@ namespace Vpv
         QFormLayout* dejudderEstimationForm = form;
         auto* dejudderTolerance = addText(QStringLiteral("Match tolerance (0.5 to 16)"),
             QStringLiteral("dejudder_match_tolerance"), QStringLiteral("codes"));
-        dejudderTolerance->setValidator(new QDoubleValidator(0.5, 16.0, 2, dejudderTolerance));
+        SetStandardDoubleValidator(dejudderTolerance, 0.5, 16.0, 2);
         dejudderTolerance->setPlaceholderText(QStringLiteral("4.5"));
         dejudderTolerance->setToolTip(QStringLiteral(
             "Mean luma difference (8-bit codes) up to which a block's motion is trusted. "
             "Lower is stricter (more blocks held still)."));
         auto* dejudderFrameTrust = addText(QStringLiteral("Cut threshold (0 to 1)"),
             QStringLiteral("dejudder_frame_trust"));
-        dejudderFrameTrust->setValidator(new QDoubleValidator(0.0, 1.0, 3, dejudderFrameTrust));
+        SetStandardDoubleValidator(dejudderFrameTrust, 0.0, 1.0, 3);
         dejudderFrameTrust->setPlaceholderText(QStringLiteral("0.25"));
         dejudderFrameTrust->setToolTip(QStringLiteral(
             "Below this share of trusted blocks the frame is treated as a cut and held still."));
@@ -589,21 +598,21 @@ namespace Vpv
             "held block move with agreeing neighbours when its own picture matches there. Default on."));
         auto* motionLo = addText(QStringLiteral("Motion scale from (pixels/frame)"),
             QStringLiteral("dejudder_motion_scale_lo"));
-        motionLo->setValidator(new QDoubleValidator(0.0, 16.0, 2, motionLo));
+        SetStandardDoubleValidator(motionLo, 0.0, 16.0, 2);
         motionLo->setPlaceholderText(QStringLiteral("0.25"));
         motionLo->setToolTip(QStringLiteral(
             "Below this average movement per film frame the de-judder does nothing: near-still scenes have no "
             "judder to fix. In pixels of a 2160-line picture; scaled for other sizes.")); // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
         auto* motionHi = addText(QStringLiteral("Full strength at (pixels/frame)"),
             QStringLiteral("dejudder_motion_scale_hi"));
-        motionHi->setValidator(new QDoubleValidator(0.0, 32.0, 2, motionHi));
+        SetStandardDoubleValidator(motionHi, 0.0, 32.0, 2);
         motionHi->setPlaceholderText(QStringLiteral("1.5"));
         motionHi->setToolTip(QStringLiteral(
             "The average movement from which the full strength applies; in between it ramps up. "
             "Lower it if slow pans still hitch. 0 turns the motion scaling off."));
         auto* trustScale = addText(QStringLiteral("Full strength at trusted share (0 to 1)"),
             QStringLiteral("dejudder_trust_scale"));
-        trustScale->setValidator(new QDoubleValidator(0.0, 1.0, 3, trustScale));
+        SetStandardDoubleValidator(trustScale, 0.0, 1.0, 3);
         trustScale->setPlaceholderText(QStringLiteral("0.6"));
         trustScale->setToolTip(QStringLiteral(
             "When fewer blocks than this share are trusted, the strength eases down for that frame "
@@ -615,7 +624,7 @@ namespace Vpv
             "A second search pass also tries the neighbours' motion and last frame's, and prefers motion that agrees "
             "with the neighbours unless another match is clearly better: fewer wrong vectors on repeating texture."));
         auto* estLambda = addText(QStringLiteral("Neighbour agreement weight (0 to 8)"), QStringLiteral("dejudder_est_lambda"));
-        estLambda->setValidator(new QDoubleValidator(0.0, 8.0, 2, estLambda));
+        SetStandardDoubleValidator(estLambda, 0.0, 8.0, 2);
         estLambda->setPlaceholderText(QStringLiteral("0.5"));
         estLambda->setToolTip(QStringLiteral(
             "How much a match must beat the neighbours' motion to win (codes per source pixel of disagreement). 0 = best match only."));
@@ -636,7 +645,7 @@ namespace Vpv
             "quarter blocks, so the object and its surround each get their own motion."));
         auto* estSplitSad = addText(QStringLiteral("Split above (codes, 0 = match tolerance)"),
             QStringLiteral("dejudder_est_split_sad"));
-        estSplitSad->setValidator(new QDoubleValidator(0.0, 16.0, 2, estSplitSad));
+        SetStandardDoubleValidator(estSplitSad, 0.0, 16.0, 2);
         estSplitSad->setPlaceholderText(QStringLiteral("0"));
         estSplitSad->setToolTip(QStringLiteral(
             "How poorly a block must match (mean luma difference, 8-bit codes) before it is split. Lower splits "
@@ -655,13 +664,13 @@ namespace Vpv
             "Every block also tries the second strongest whole-picture motion (for example a tracked subject and a fast "
             "background), even when neither is certain; each block's own match decides."));
         auto* textureTol = addText(QStringLiteral("Texture allowance"), QStringLiteral("dejudder_texture_tolerance"));
-        textureTol->setValidator(new QDoubleValidator(0.0, 4.0, 2, textureTol));
+        SetStandardDoubleValidator(textureTol, 0.0, 4.0, 2);
         textureTol->setPlaceholderText(QStringLiteral("0.25"));
         textureTol->setToolTip(QStringLiteral(
             "Fine detail, grain and water make even a correct match differ a little; this lets a block's allowed "
             "difference grow with its detail (0 = the fixed match tolerance only)."));
         auto* consistency = addText(QStringLiteral("Forward/backward agreement (pixels)"), QStringLiteral("dejudder_consistency_px"));
-        consistency->setValidator(new QDoubleValidator(0.5, 8.0, 1, consistency));
+        SetStandardDoubleValidator(consistency, 0.5, 8.0, 1);
         consistency->setPlaceholderText(QStringLiteral("2"));
         consistency->setToolTip(QStringLiteral(
             "A block is trusted only when its motion found forwards and backwards agree within this (half-size pixels)."));
@@ -671,7 +680,7 @@ namespace Vpv
             "When few blocks match but the picture has not changed (hard motion, not a cut), the matched areas still move "
             "and the rest holds. A cut still holds the whole frame."));
         auto* cutHistogram = addText(QStringLiteral("Cut test (picture change)"), QStringLiteral("dejudder_cut_histogram"));
-        cutHistogram->setValidator(new QDoubleValidator(0.0, 2.0, 2, cutHistogram));
+        SetStandardDoubleValidator(cutHistogram, 0.0, 2.0, 2);
         cutHistogram->setPlaceholderText(QStringLiteral("0.3"));
         cutHistogram->setToolTip(QStringLiteral(
             "With the regional hold: how much the picture's brightness distribution must change for a frame to count as a "
@@ -683,12 +692,12 @@ namespace Vpv
             "around it as far as it predicts the next frame; a block that did not match can follow its matched "
             "neighbours. Real footage: about 6 points more of the judder removed at the same damage level."));
         auto* pixelLo = addText(QStringLiteral("Pixel decision: full from (x tolerance)"), QStringLiteral("dejudder_pixel_trust_lo"));
-        pixelLo->setValidator(new QDoubleValidator(0.25, 16.0, 2, pixelLo));
+        SetStandardDoubleValidator(pixelLo, 0.25, 16.0, 2);
         pixelLo->setPlaceholderText(QStringLiteral("3"));
         pixelLo->setToolTip(QStringLiteral(
             "A pixel whose predicted next frame is within this many times the match tolerance moves fully."));
         auto* pixelHi = addText(QStringLiteral("Pixel decision: held from (x tolerance)"), QStringLiteral("dejudder_pixel_trust_hi"));
-        pixelHi->setValidator(new QDoubleValidator(0.5, 32.0, 2, pixelHi));
+        SetStandardDoubleValidator(pixelHi, 0.5, 32.0, 2);
         pixelHi->setPlaceholderText(QStringLiteral("8"));
         pixelHi->setToolTip(QStringLiteral(
             "From this many times the match tolerance a pixel holds still; in between it moves partly. Keep it above "
@@ -706,7 +715,7 @@ namespace Vpv
             "Each matched block predicts the next frame pixel by pixel with the motion the de-judder will use; a block "
             "whose pixels do not follow (an edge, something uncovered) holds instead, so looser matching stays safe."));
         auto* verifyShare = addText(QStringLiteral("Pixel check: hold above this share wrong"), QStringLiteral("dejudder_verify_share"));
-        verifyShare->setValidator(new QDoubleValidator(0.02, 1.0, 2, verifyShare));
+        SetStandardDoubleValidator(verifyShare, 0.02, 1.0, 2);
         verifyShare->setPlaceholderText(QStringLiteral("0.2"));
         verifyShare->setToolTip(QStringLiteral("A block holds when more than this share of its pixels mispredict (0.2 = a fifth)."));
         auto* lowRes = addChoice(QStringLiteral("Motion estimation size (tall sources)"),
@@ -730,7 +739,7 @@ namespace Vpv
         // Delta 9, synthesis-lite.
         auto* feather = addText(QStringLiteral("Soften held-block edges (px, 0 = off)"),
             QStringLiteral("dejudder_hold_feather_px"));
-        feather->setValidator(new QDoubleValidator(0.0, 16.0, 1, feather));
+        SetStandardDoubleValidator(feather, 0.0, 16.0, 1);
         feather->setPlaceholderText(QStringLiteral("4"));
         feather->setToolTip(QStringLiteral(
             "Where a moved block meets a held one, the moved picture fades to the unmoved one over this many pixels, "
@@ -848,7 +857,7 @@ namespace Vpv
             "1080p or 2K and encoded as a 4K stream reads native (the 4K encoding removes the upscale's trace)."));
         MarkGpuCostForKey(form, sourceResolution, "source_resolution");
         auto* autoConfidence = addText(QStringLiteral("Auto: upscale clarity needed"), QStringLiteral("source_resolution_auto_min_confidence"));
-        autoConfidence->setValidator(new QDoubleValidator(0.0, 1.0, 2, autoConfidence));
+        SetStandardDoubleValidator(autoConfidence, 0.0, 1.0, 2);
         autoConfidence->setPlaceholderText(QStringLiteral("0.8"));
         autoConfidence->setToolTip(QStringLiteral(
             "Not a probability: a 0-1 score of how clearly the frames carry an upscale's fingerprint, averaged over "
@@ -867,20 +876,20 @@ namespace Vpv
             "(a one-direction upscale needs twice this). Used only with Source resolution: Auto."));
         // Latch review 2026-10-17 (owner): when a confirmed change is shown (with the latch fixes on).
         auto* engageWait = addText(QStringLiteral("Auto: longest wait for a cut"), QStringLiteral("source_resolution_engage_max_wait_s"));
-        engageWait->setValidator(new QDoubleValidator(0.0, 600.0, 2, engageWait));
+        SetStandardDoubleValidator(engageWait, 0.0, 600.0, 2);
         engageWait->setPlaceholderText(QStringLiteral("20"));
         engageWait->setToolTip(QStringLiteral(
             "Seconds (0-600). Once Auto is sure, it switches at the next cut, real black, fast pan or very dark / "
             "detail-free moment, where the change cannot be seen. If none comes within this time (a long take), it "
             "crossfades instead. Used with Source resolution: Auto and the latch fixes on."));
         auto* crossfade = addText(QStringLiteral("Auto: crossfade time"), QStringLiteral("source_resolution_crossfade_s"));
-        crossfade->setValidator(new QDoubleValidator(0.0, 10.0, 2, crossfade));
+        SetStandardDoubleValidator(crossfade, 0.0, 10.0, 2);
         crossfade->setPlaceholderText(QStringLiteral("1.5"));
         crossfade->setToolTip(QStringLiteral(
             "Seconds (0-10) of the crossfade a long take gets: both versions of the picture are drawn and mixed. "
             "0 = switch at once."));
         auto* releaseFade = addText(QStringLiteral("Auto: fade back to native"), QStringLiteral("source_resolution_release_fade_s"));
-        releaseFade->setValidator(new QDoubleValidator(0.0, 0.25, 2, releaseFade));
+        SetStandardDoubleValidator(releaseFade, 0.0, 0.25, 2);
         releaseFade->setPlaceholderText(QStringLiteral("0.25"));
         releaseFade->setToolTip(QStringLiteral(
             "Seconds (0-0.25). Returning to native is immediate when real detail appears; this short fade only "
@@ -1003,10 +1012,7 @@ namespace Vpv
                 if (!edit) continue;
                 const double lo = kMin[i], hi = kMax[i];
                 const int decimals = kDecimals[i];
-                auto* validator = new QDoubleValidator(lo, hi, decimals, edit);
-                validator->setNotation(QDoubleValidator::StandardNotation);
-                validator->setLocale(QLocale::c());
-                edit->setValidator(validator);
+                SetStandardDoubleValidator(edit, lo, hi, decimals);
                 const QString range = QStringLiteral("%1-%2%3").arg(lo, 0, 'g', 6).arg(hi, 0, 'g', 6).arg(QString::fromLatin1(kUnits[i]));
                 if (auto* label = qobject_cast<QLabel*>(pictureForm->labelForField(edit)))
                     label->setText(label->text() + QStringLiteral(" (") + range + QStringLiteral(")"));
@@ -1078,7 +1084,7 @@ namespace Vpv
             "blocking and mosquito noise as if it were texture: their strength is lowered towards the floor below, and "
             "the faithful scaler's anti-ringing raised. A clean source is untouched."));
         auto* bitrateFloor = addText(QStringLiteral("Poor-stream strength floor"), QStringLiteral("ssim_bitrate_floor"));
-        bitrateFloor->setValidator(new QDoubleValidator(0.0, 1.0, 2, bitrateFloor));
+        SetStandardDoubleValidator(bitrateFloor, 0.0, 1.0, 2);
         bitrateFloor->setPlaceholderText(QStringLiteral("0.4"));
         bitrateFloor->setToolTip(QStringLiteral("What is left of the SSIM / CNN strength on the poorest stream (0.4 = 40 %)."));
         // docs/VP-nvof-ahead.md (owner 2026-10-16): optical-flow frames ahead, whole frames 0..4.
@@ -1466,7 +1472,7 @@ namespace Vpv
             "without render ahead acts as per refresh."));
         auto* renderAheadUtilisation = addText(QStringLiteral("De-judder: share of a source frame to use"),
             QStringLiteral("render_ahead_utilisation"));
-        renderAheadUtilisation->setValidator(new QDoubleValidator(0.5, 1.0, 2, renderAheadUtilisation));
+        SetStandardDoubleValidator(renderAheadUtilisation, 0.5, 1.0, 2);
         clampNumberFieldOnLeave(renderAheadUtilisation, 0.5, 1.0, 2);
         renderAheadUtilisation->setPlaceholderText(QStringLiteral("0.85"));
         renderAheadUtilisation->setToolTip(QStringLiteral(
@@ -1642,7 +1648,7 @@ namespace Vpv
             "holding. Fewer judder patches, at the risk of a regional, floaty look."));
         auto* taperSad = addText(QStringLiteral("Taper ends at (codes, 0 = twice the tolerance)"),
             QStringLiteral("dejudder_taper_sad"));
-        taperSad->setValidator(new QDoubleValidator(0.0, 32.0, 2, taperSad));
+        SetStandardDoubleValidator(taperSad, 0.0, 32.0, 2);
         taperSad->setPlaceholderText(QStringLiteral("0"));
         taperSad->setToolTip(QStringLiteral(
             "With the taper on: the match error (8-bit codes) at which a marginal block's strength reaches zero; "
@@ -1678,7 +1684,7 @@ namespace Vpv
             form->addRow(QString(), contentRow);
             auto* hold = addText(QStringLiteral("    Change class after"), QStringLiteral("intent_content_hold_seconds"),
                 QStringLiteral("s"));
-            hold->setValidator(new QDoubleValidator(1.0, 60.0, 1, hold));
+            SetStandardDoubleValidator(hold, 1.0, 60.0, 1);
             clampNumberFieldOnLeave(hold, 1.0, 60.0, 1);
             hold->setPlaceholderText(QStringLiteral("5"));
             hold->setAccessibleDescription(QStringLiteral("Value in s, 1-60."));
@@ -1766,7 +1772,7 @@ namespace Vpv
             auto addIntentNumber = [&](const QString& label, const QString& key, const QString& unit,
                 double lo, double hi, int decimals, const QString& placeholder, const QString& tip) {
                 auto* edit = addText(QStringLiteral("    ") + label, key, unit);
-                edit->setValidator(new QDoubleValidator(lo, hi, decimals, edit));
+                SetStandardDoubleValidator(edit, lo, hi, decimals);
                 clampNumberFieldOnLeave(edit, lo, hi, decimals);
                 edit->setPlaceholderText(placeholder);
                 edit->setAccessibleDescription(QStringLiteral("%1 to %2%3.").arg(lo).arg(hi)
@@ -1921,7 +1927,7 @@ namespace Vpv
             MarkGpuCostForKey(form, detailPulse, "detail_pulse_stabilise");
             auto* detailPulseCap = addText(QStringLiteral("    Detail pulse: strongest lift"), QStringLiteral("detail_pulse_cap"),
                 QStringLiteral("x"));
-            detailPulseCap->setValidator(new QDoubleValidator(1.0, 1.5, 2, detailPulseCap));
+            SetStandardDoubleValidator(detailPulseCap, 1.0, 1.5, 2);
             clampNumberFieldOnLeave(detailPulseCap, 1.0, 1.5, 2);
             snapNumberFieldToStep(detailPulseCap, 1.0, 1.5, 0.05);
             detailPulseCap->setPlaceholderText(QStringLiteral("1.35"));
@@ -1954,7 +1960,7 @@ namespace Vpv
             MarkGpuCostForKey(form, textureRestore, "texture_restore");
             auto* textureRestoreCap = addText(QStringLiteral("    Texture restore: strongest lift"), QStringLiteral("texture_restore_cap"),
                 QStringLiteral("x"));
-            textureRestoreCap->setValidator(new QDoubleValidator(1.0, 2.0, 2, textureRestoreCap));
+            SetStandardDoubleValidator(textureRestoreCap, 1.0, 2.0, 2);
             clampNumberFieldOnLeave(textureRestoreCap, 1.0, 2.0, 2);
             snapNumberFieldToStep(textureRestoreCap, 1.0, 2.0, 0.05);
             textureRestoreCap->setPlaceholderText(QStringLiteral("1.50"));
@@ -2093,7 +2099,7 @@ namespace Vpv
             "engaged). Always off in the Original pathway and with output.presentation switched off."));
         auto* grainTolerance = addText(QStringLiteral("Dither carry on grain (1 to 8)"),
             QStringLiteral("dither_grain_tolerance_scale"));
-        grainTolerance->setValidator(new QDoubleValidator(1.0, 8.0, 2, grainTolerance));
+        SetStandardDoubleValidator(grainTolerance, 1.0, 8.0, 2);
         grainTolerance->setPlaceholderText(QStringLiteral("3"));
         grainTolerance->setToolTip(QStringLiteral(
             "Where the adaptive downscale's grain map sees film grain, the temporal sigma-delta's "
@@ -2173,9 +2179,26 @@ namespace Vpv
                         }
                     }
                     hi->setProperty("pairWarning", wrong);
+                    QString baseHelp = hi->property("settingHelp").toString();
+                    if (baseHelp.isEmpty())
+                    {
+                        baseHelp = hi->property("vpvBaseToolTip").toString();
+                        if (baseHelp.isEmpty())
+                        {
+                            baseHelp = hi->toolTip();
+                            hi->setProperty("vpvBaseToolTip", baseHelp);
+                        }
+                    }
                     if (wrong)
-                        hi->setToolTip(hi->property("settingHelp").toString() +
-                            QStringLiteral("\nThis must be above the value before it."));
+                    {
+                        hi->setToolTip(baseHelp.isEmpty()
+                            ? QStringLiteral("This must be above the value before it.")
+                            : baseHelp + QStringLiteral("\nThis must be above the value before it."));
+                    }
+                    else if (!baseHelp.isEmpty())
+                    {
+                        hi->setToolTip(baseHelp);
+                    }
                 };
                 pairCheck(motionLo, motionHi, 0.25, 1.5);
                 pairCheck(rollLo, rollHi, 8.0, 24.0);
@@ -2233,7 +2256,7 @@ namespace Vpv
         {
             auto* edit = addText(QString::fromLatin1(field.label), QString::fromLatin1(field.key));
             adaptiveRows.push_back(edit);
-            edit->setValidator(new QDoubleValidator(field.lo, field.hi, 3, edit));
+            SetStandardDoubleValidator(edit, field.lo, field.hi, 3);
             edit->setPlaceholderText(QString::fromLatin1(field.placeholder));
             edit->setToolTip(QString::fromLatin1(field.tip));
         }
@@ -2313,7 +2336,7 @@ namespace Vpv
             "per-frame measure only."));
         auto* adaptiveMapSmooth = addText(QStringLiteral("Grain map smoothing (ms)"),
             QStringLiteral("adaptive_grain_map_smooth_ms"));
-        adaptiveMapSmooth->setValidator(new QDoubleValidator(0.0, 10000.0, 3, adaptiveMapSmooth));
+        SetStandardDoubleValidator(adaptiveMapSmooth, 0.0, 10000.0, 3);
         adaptiveMapSmooth->setPlaceholderText(QStringLiteral("500"));
         adaptiveMapSmooth->setToolTip(QStringLiteral(
             "Time constant of the per-block grain map (it follows the content along the vectors); a cut resets it."));
@@ -2364,7 +2387,7 @@ namespace Vpv
         {
             auto* edit = addText(QString::fromLatin1(field.label), QString::fromLatin1(field.key));
             motionRows.push_back(edit);
-            edit->setValidator(new QDoubleValidator(field.lo, field.hi, 3, edit));
+            SetStandardDoubleValidator(edit, field.lo, field.hi, 3);
             edit->setPlaceholderText(QString::fromLatin1(field.placeholder));
             edit->setToolTip(QString::fromLatin1(field.tip));
         }
@@ -2390,7 +2413,10 @@ namespace Vpv
                     adaptiveMotionMode->setCurrentIndex(adaptiveMotionMode->findData(QString()));
                     adaptiveMotionStrength->setVisible(false);
                     adaptiveMotionStrength->setEnabled(false);
-                    active = false;
+                    const QString inherited = adaptiveMotion->property("inheritedValue").toString().trimmed().toLower();
+                    double inheritedStrength = 0.0;
+                    active = (inherited == QStringLiteral("on")) ||
+                        (parseStrength(inherited, inheritedStrength) && inheritedStrength > 0.0);
                 }
                 else if (raw == QStringLiteral("on"))
                 {
@@ -2511,7 +2537,7 @@ namespace Vpv
             "ewa_lanczossharp upscale. Clean pictures and edges stay the CNN's. Uses the grain settings above."));
         auto* upscaleWBase = addText(QStringLiteral("CNN weight on clean pictures (0 to 1)"),
             QStringLiteral("adaptive_upscale_w_base"));
-        upscaleWBase->setValidator(new QDoubleValidator(0.0, 1.0, 3, upscaleWBase));
+        SetStandardDoubleValidator(upscaleWBase, 0.0, 1.0, 3);
         upscaleWBase->setPlaceholderText(QStringLiteral("1"));
         upscaleWBase->setToolTip(QStringLiteral(
             "How much of the CNN upscaler's picture is kept where there is no grain (1 = all of it; lower mixes in "
@@ -2676,19 +2702,19 @@ namespace Vpv
             "SDR sources shown on an SDR output only. Knee: highlights roll off softly toward peak, the shape tone-mapped HDR has, "
             "with no inverse tone map. Nothing is created above the master's white. Off is the standard path."));
         auto* sdrHeadroom = addText(QStringLiteral("SDR white headroom (share of peak, 0 to 0.5)"), QStringLiteral("sdr_white_headroom"));
-        sdrHeadroom->setValidator(new QDoubleValidator(0.0, 0.5, 3, sdrHeadroom));
+        SetStandardDoubleValidator(sdrHeadroom, 0.0, 0.5, 3);
         sdrHeadroom->setPlaceholderText(QStringLiteral("0"));
         sdrHeadroom->setToolTip(QStringLiteral(
             "Places reference white below the projector's peak: 0.15 puts it at 85% of peak (in light), leaving room "
             "above it for above-white detail and the knee. 0 = reference white at peak (off)."));
         auto* sdrKneeStart = addText(QStringLiteral("SDR knee start (0.5 to 0.99 of peak)"), QStringLiteral("sdr_knee_start"));
-        sdrKneeStart->setValidator(new QDoubleValidator(0.5, 0.99, 3, sdrKneeStart));
+        SetStandardDoubleValidator(sdrKneeStart, 0.5, 0.99, 3);
         sdrKneeStart->setPlaceholderText(QStringLiteral("0.80"));
         sdrKneeStart->setToolTip(QStringLiteral(
             "With the knee: where the highlights start to roll off, as a share of the projector's peak light. "
             "Lower starts the roll-off earlier (softer highlights)."));
         auto* sdrKneeStrength = addText(QStringLiteral("SDR knee strength (0 to 1)"), QStringLiteral("sdr_knee_strength"));
-        sdrKneeStrength->setValidator(new QDoubleValidator(0.0, 1.0, 3, sdrKneeStrength));
+        SetStandardDoubleValidator(sdrKneeStrength, 0.0, 1.0, 3);
         sdrKneeStrength->setPlaceholderText(QStringLiteral("0.5"));
         sdrKneeStrength->setToolTip(QStringLiteral(
             "With the knee: 0 = a straight line (headroom only), 1 = the full roll-off. 0.5 keeps most of the "

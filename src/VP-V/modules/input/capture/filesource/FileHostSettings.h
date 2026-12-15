@@ -69,7 +69,8 @@ namespace FileSource
 		}
 	}
 
-	inline void ApplyPluginFlavorSettings(const ConfigFile& config, FileHostSettings& settings)
+	inline void ApplyPluginFlavorSettings(const ConfigFile& config, FileHostSettings& settings,
+		std::vector<std::string>* problems = nullptr)
 	{
 		std::string text;
 		if (config.TryGetString("general", "renderer", text))
@@ -87,6 +88,9 @@ namespace FileSource
 			bool parsed = true;
 			if (ParseOptionalBool(text, parsed))
 				settings.useBetaLibplacebo = parsed;
+			else if (problems)
+				problems->push_back("[general] use_beta_libplacebo '" + text +
+					"' is not a Boolean; using " + std::string(settings.useBetaLibplacebo ? "true" : "false"));
 		}
 	}
 
@@ -121,7 +125,7 @@ namespace FileSource
 		}
 		if (baseConfig != nullptr)
 			ApplyPluginFlavorSettings(*baseConfig, settings);
-		ApplyPluginFlavorSettings(config, settings);
+		ApplyPluginFlavorSettings(config, settings, problems);
 		settings.originalPathway = OriginalPathwayForConfig(
 			[&config](const char* section, const char* key, std::string& out)
 			{

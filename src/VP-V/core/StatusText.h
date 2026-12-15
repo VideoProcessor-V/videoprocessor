@@ -40,6 +40,8 @@ namespace VpStatusText
 	constexpr const char* kGrainSeparation = "grain_separation"; // Wave B (T-A4): temporal grain separation status (on only), Ctrl+I
 	constexpr const char* kOutputDepth = "output_depth";         // Wave B (T-A5): output-depth auto-match status (VP-V only), Ctrl+I
 	constexpr const char* kHdr10Plus = "hdr10_plus";             // Wave B (T-A6): HDR10+ dynamic mapping & DTM fallback status (auto only), Ctrl+I
+	constexpr const char* kCamera = "camera";                   // [vpv.camera] / camera_link live status (when active), Ctrl+I & bundle
+	constexpr const char* kSkeleton = "skeleton";               // [vpv.skeleton] live status (when active), Ctrl+I & bundle
 
 	inline bool IsRendererModule(const char* module)
 	{
@@ -80,6 +82,8 @@ namespace VpStatusText
 		Line<Char> grainSeparation;// Wave B (T-A4): temporal grain separation line; unknown while off / Original
 		Line<Char> outputDepth;    // Wave B (T-A5): output-depth auto-match line; unknown on Original
 		Line<Char> hdr10Plus;      // Wave B (T-A6): HDR10+ dynamic mapping / DTM fallback line; unknown while off / Original
+		Line<Char> camera;         // [vpv.camera] / camera_link status line; unknown while off / Original
+		Line<Char> skeleton;       // [vpv.skeleton] status line; unknown while off / Original
 	};
 
 	// Renderer side: only the known lines, in a fixed order. A known but empty line is kept
@@ -95,7 +99,7 @@ namespace VpStatusText
 			{ kBtbWtw, &lines.btbWtw }, { kSceneCuts, &lines.sceneCuts }, { kTemporalDetail, &lines.temporalDetail },
 			{ kFastObjects, &lines.fastObjects }, { kLowLatency, &lines.lowLatency },
 			{ kGrainSeparation, &lines.grainSeparation }, { kOutputDepth, &lines.outputDepth },
-			{ kHdr10Plus, &lines.hdr10Plus } };
+			{ kHdr10Plus, &lines.hdr10Plus }, { kCamera, &lines.camera }, { kSkeleton, &lines.skeleton } };
 		for (const auto& item : order)
 			if (item.second->known)
 				ModuleStatusText::Append(text, item.first, item.second->text);
@@ -115,7 +119,18 @@ namespace VpStatusText
 			if (eq == std::string::npos)
 				continue;
 			const std::string key = entry.substr(0, eq);
-			Line<Char>* line = key == kResync ? &lines.resync : key == kResyncEvents ? &lines.resyncEvents : nullptr;
+			if (key == kCamera)
+			{
+				const std::basic_string<Char> part = widen(entry.substr(eq + 1));
+				if (!lines.camera.known)
+					lines.camera.Set(true, part);
+				else if (!part.empty())
+					lines.camera.text += (lines.camera.text.empty() ? std::basic_string<Char>() : widen(std::string("; "))) + part;
+				continue;
+			}
+			Line<Char>* line = key == kResync ? &lines.resync :
+				key == kResyncEvents ? &lines.resyncEvents :
+				key == kSkeleton ? &lines.skeleton : nullptr;
 			if (line && !line->known)
 				line->Set(true, widen(entry.substr(eq + 1)));
 		}
@@ -159,6 +174,10 @@ namespace VpStatusText
 				line = &lines.outputDepth;
 			else if (ModuleStatusText::KeyEquals(entry.key, kHdr10Plus))
 				line = &lines.hdr10Plus;
+			else if (ModuleStatusText::KeyEquals(entry.key, kCamera))
+				line = &lines.camera;
+			else if (ModuleStatusText::KeyEquals(entry.key, kSkeleton))
+				line = &lines.skeleton;
 			if (line && !line->known)
 				line->Set(true, entry.value);
 		}
@@ -242,6 +261,8 @@ namespace VpStatusText
 		std::basic_string<Char> grainSeparation;// Wave B (T-A4): temporal grain separation status (on only)
 		std::basic_string<Char> outputDepth;    // Wave B (T-A5): output-depth auto-match status (VP-V only)
 		std::basic_string<Char> hdr10Plus;      // Wave B (T-A6): HDR10+ dynamic mapping & DTM fallback status (auto only)
+		std::basic_string<Char> camera;         // [vpv.camera] / camera_link live status (when active)
+		std::basic_string<Char> skeleton;       // [vpv.skeleton] live status (when active)
 		std::basic_string<Char> fallbacks;      // "Fallbacks engaged: ..." heading
 	};
 
@@ -278,6 +299,8 @@ namespace VpStatusText
 		add(rows.afterShaders, "Grain split:", lines.grainSeparation);
 		add(rows.afterShaders, "Output depth:", lines.outputDepth);
 		add(rows.afterShaders, "", lines.hdr10Plus);        // the line carries its own label ("HDR10+...")
+		add(rows.afterShaders, "Camera:", lines.camera);
+		add(rows.afterShaders, "Skeleton:", lines.skeleton);
 		add(rows.afterShaders, "", lines.fallbacks);   // the heading carries its own label
 		return rows;
 	}
@@ -337,6 +360,8 @@ namespace VpStatusText
 	{
 		Line<Char> presentation, dejudder, fallbacks, renderStall, outputMode;
 		Line<Char> resync, resyncEvents;   // after output_mode, only when known
+		Line<Char> appearance, btbWtw, sceneCuts, fastObjects, lowLatency;
+		Line<Char> grainSeparation, outputDepth, hdr10Plus, camera, skeleton;
 	};
 
 	template <class Char, class Narrow>
@@ -355,6 +380,16 @@ namespace VpStatusText
 		add("output_mode", in.outputMode);
 		add("resync", in.resync);
 		add("resync_events", in.resyncEvents);
+		add("appearance", in.appearance);
+		add("btb_wtw", in.btbWtw);
+		add("scene_cuts", in.sceneCuts);
+		add("fast_objects", in.fastObjects);
+		add("low_latency", in.lowLatency);
+		add("grain_separation", in.grainSeparation);
+		add("output_depth", in.outputDepth);
+		add("hdr10_plus", in.hdr10Plus);
+		add("camera", in.camera);
+		add("skeleton", in.skeleton);
 		return settings;
 	}
 

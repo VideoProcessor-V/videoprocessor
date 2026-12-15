@@ -42,6 +42,8 @@ namespace StatusExtension
 		lines.grainSeparation = snapshot.vp.grainSeparation.text; // Wave B (T-A4): empty while off/Original
 		lines.outputDepth = snapshot.vp.outputDepth.text;         // Wave B (T-A5): empty on Original
 		lines.hdr10Plus = snapshot.vp.hdr10Plus.text;             // Wave B (T-A6): empty while off/Original
+		lines.camera = snapshot.vp.camera.text;
+		lines.skeleton = snapshot.vp.skeleton.text;
 		lines.fallbacks = snapshot.vp.fallbacks.text;
 		return VpStatusText::BuildCtrlIRows(lines);
 	}
@@ -76,6 +78,16 @@ namespace StatusExtension
 		in.outputMode = host.outputMode;
 		in.resync = snapshot.vp.resync;
 		in.resyncEvents = snapshot.vp.resyncEvents;
+		in.appearance = snapshot.vp.appearance;
+		in.btbWtw = snapshot.vp.btbWtw;
+		in.sceneCuts = snapshot.vp.sceneCuts;
+		in.fastObjects = snapshot.vp.fastObjects;
+		in.lowLatency = snapshot.vp.lowLatency;
+		in.grainSeparation = snapshot.vp.grainSeparation;
+		in.outputDepth = snapshot.vp.outputDepth;
+		in.hdr10Plus = snapshot.vp.hdr10Plus;
+		in.camera = snapshot.vp.camera;
+		in.skeleton = snapshot.vp.skeleton;
 		return VpStatusText::BundleRendererSettings(in,
 			[narrow](const std::wstring& text) { return narrow(text); });
 	}

@@ -6,8 +6,11 @@
 #include <ConfigFile.h>
 #include <ConfigSchema.h>
 #include <DisplayRuleExpression.h>
+#include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
+#include <DebugLog.h>
 
+#include <cmath>
 #include <string>
 #include <utility>
 #include <vector>
@@ -76,7 +79,7 @@ namespace Ambient
 		std::string mode, ambientPort, projectorPort;
 		if (!config.TryGetString(AMBIENT_SECTION, "mode", mode) || ConfigFile::NormalizeName(mode) != "sensor" ||
 			!config.TryGetString(AMBIENT_SECTION, "port", ambientPort) ||
-			!config.TryGetString(LedDrive::PROJECTOR_SECTION, "port", projectorPort))
+			!config.TryGetString(LedDrive::ResolveProjectorSection(config), "port", projectorPort))
 			return false;
 		if (ConfigFile::NormalizeName(ambientPort) != ConfigFile::NormalizeName(projectorPort))
 			return false;
@@ -88,20 +91,28 @@ namespace Ambient
 	bool Read(const ConfigFile& config, Settings& settings, std::string& error)
 	{
 		settings = Settings();
+		error.clear();
 		bool ok = true;
+		auto appendErr = [&](const std::string& msg) {
+			if (!error.empty()) error += "; ";
+			error += msg;
+			ok = false;
+		};
 		std::string raw;
 		if (config.TryGetString(AMBIENT_SECTION, "mode", raw) && !ParseMode(ConfigFile::NormalizeName(raw), settings.mode))
-		{
-			error = "unsupported value for ambient.mode: " + raw;
-			ok = false;
-		}
+			appendErr("unsupported value for ambient.mode: " + raw);
 		if (config.TryGetString(AMBIENT_SECTION, "room", raw) && !ParseRoom(ConfigFile::NormalizeName(raw), settings.room))
-		{
-			error = "unsupported value for ambient.room: " + raw;
-			ok = false;
-		}
+			appendErr("unsupported value for ambient.room: " + raw);
 		if (config.TryGetString(AMBIENT_SECTION, "port", raw))
-			settings.port = ConfigFile::Trim(raw);
+		{
+			const std::string normPort = ConfigFile::NormalizeName(raw);
+			int portNum = 0;
+			if (normPort.size() > 3 && normPort.compare(0, 3, "com") == 0 &&
+				ParseStrictIntInRange(normPort.data() + 3, normPort.data() + normPort.size(), 1, 256, portNum))
+				settings.port = ConfigFile::Trim(raw);
+			else
+				appendErr("unsupported value for ambient.port: " + raw);
+		}
 		if (config.TryGetString(AMBIENT_SECTION, "baud", raw))
 		{
 			const std::string trimmed = ConfigFile::Trim(raw);
@@ -109,28 +120,35 @@ namespace Ambient
 			if (ParseStrictIntInRange(trimmed.data(), trimmed.data() + trimmed.size(), 1200, 921600, baud))
 				settings.baud = baud;
 			else
-			{
-				error = "unsupported value for ambient.baud: " + raw;
-				ok = false;
-			}
+				appendErr("unsupported value for ambient.baud: " + raw);
 		}
-		for (const auto& number : { std::make_pair("lux_lit", &settings.luxLit),
-			std::make_pair("lux_dark", &settings.luxDark), std::make_pair("hold_s", &settings.holdSeconds) })
+		struct NumericField { const char* key; double* target; double hi; };
+		const NumericField numericFields[] = {
+			{ "lux_lit", &settings.luxLit, 100000.0 },
+			{ "lux_dark", &settings.luxDark, 100000.0 },
+			{ "hold_s", &settings.holdSeconds, 600.0 }
+		};
+		for (const auto& number : numericFields)
 		{
-			if (!config.TryGetString(AMBIENT_SECTION, number.first, raw))
+			if (!config.TryGetString(AMBIENT_SECTION, number.key, raw))
 				continue;
 			double parsed = 0.0;
-			if (DisplayRuleExpression::ParseNumber(ConfigFile::Trim(raw), parsed) && parsed >= 0.0)
-				*number.second = parsed;
+			if (DisplayRuleExpression::ParseNumber(ConfigFile::Trim(raw), parsed) &&
+				std::isfinite(parsed) && parsed >= 0.0 && parsed <= number.hi)
+				*number.target = parsed;
 			else
-			{
-				error = std::string("unsupported value for ambient.") + number.first + ": " + raw;
-				ok = false;
-			}
+				appendErr(std::string("unsupported value for ambient.") + number.key + ": " + raw);
 		}
 		// The hysteresis needs dark below lit.
 		if (settings.luxDark > settings.luxLit)
+		{
+			// VPV-FALLBACK config.invalid_choice (reported visibly via InvalidChoice::Report immediately below)
+			DebugLog::Log("ambient: lux_dark (%g) exceeds lux_lit (%g); using %g",
+				settings.luxDark, settings.luxLit, settings.luxLit);
+			InvalidChoice::Report("ambient", "lux_dark",
+				std::to_string(settings.luxDark), std::to_string(settings.luxLit));
 			settings.luxDark = settings.luxLit;
+		}
 		return ok;
 	}
 }

@@ -27,6 +27,8 @@
 
 #include <VP-V/host/LvrHostInternal.h>
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/core/lib/InvalidChoiceNotice.h>
+#include <VP-V/core/lib/RetiredChoiceNotice.h>
 
 namespace
 {
@@ -246,6 +248,11 @@ void VpvHostAccess::OnSettingsLoaded(
 	if (sidecarOk)
 	{
 		RendererSettingsHooks::ReadBase(vpvConfig, ext);
+		RendererExtension::SettingsLoadContext earlyGlobalCtx;
+		earlyGlobalCtx.settings = &ext;
+		earlyGlobalCtx.phase = RendererExtension::SettingsPhase::ReadGlobal;
+		earlyGlobalCtx.config = &vpvConfig;
+		RendererExtension::SettingsLoad(earlyGlobalCtx);
 	}
 	else
 	{
@@ -468,15 +475,25 @@ void VpvHostAccess::OnSettingsLoaded(
 	{
 		std::string rawChroma;
 		if (RendererConfigView(vpvConfig).TryGetDisplayString("chroma_upscaler", rawChroma))
-			acceptVpvChroma(rawChroma, vpvChroma);
+		{
+			if (!acceptVpvChroma(rawChroma, vpvChroma) && !usedLegacyFallback)
+			{
+				DebugLog::Log("vpv.cfg: invalid chroma_upscaler value '%s'; retaining %s",
+					rawChroma.c_str(), vpvChroma.c_str());
+				InvalidChoice::Report("vprenderer", "chroma_upscaler", rawChroma, vpvChroma);
+			}
+		}
 		std::string rawDither;
 		if (RendererConfigView(vpvConfig).TryGetDisplayString("dithering", rawDither))
 		{
 			if (acceptVpvDithering(rawDither, vpvDithering))
 				hasVpvDithering = true;
 			else if (!usedLegacyFallback)
+			{
 				DebugLog::Log("vpv.cfg: invalid dithering value '%s'; retaining base setting",
 					rawDither.c_str());
+				InvalidChoice::Report("vprenderer", "dithering", rawDither, vpvDithering);
+			}
 		}
 		if (!usedLegacyFallback)
 		{
@@ -486,8 +503,11 @@ void VpvHostAccess::OnSettingsLoaded(
 				if (acceptBoundedInt(rawSubHold, 0, 1000, vpvSubtitleHoldMs))
 					hasVpvSubtitleHoldMs = true;
 				else
+				{
 					DebugLog::Log("vpv.cfg: invalid subtitle_hold_ms value '%s'; retaining base setting",
 						rawSubHold.c_str());
+					InvalidChoice::Report("vprenderer", "subtitle_hold_ms", rawSubHold, std::to_string(subtitleHoldMs));
+				}
 			}
 			std::string rawSubNear;
 			if (RendererConfigView(vpvConfig).TryGetDisplayString("subtitle_near_bar_px", rawSubNear))
@@ -495,8 +515,11 @@ void VpvHostAccess::OnSettingsLoaded(
 				if (acceptBoundedInt(rawSubNear, 0, 200, vpvSubtitleNearBarPx))
 					hasVpvSubtitleNearBarPx = true;
 				else
+				{
 					DebugLog::Log("vpv.cfg: invalid subtitle_near_bar_px value '%s'; retaining base setting",
 						rawSubNear.c_str());
+					InvalidChoice::Report("vprenderer", "subtitle_near_bar_px", rawSubNear, std::to_string(subtitleNearBarDistance));
+				}
 			}
 		}
 	}
@@ -511,15 +534,25 @@ void VpvHostAccess::OnSettingsLoaded(
 	auto applySidecarSection = [&](const std::string& section, const std::string& name, bool contentGated) {
 		std::string rawChroma;
 		if (vpvConfig.TryGetString(section, "chroma_upscaler", rawChroma))
-			acceptVpvChroma(rawChroma, vpvChroma);
+		{
+			if (!acceptVpvChroma(rawChroma, vpvChroma) && !usedLegacyFallback)
+			{
+				DebugLog::Log("vpv.cfg [%s]: invalid chroma_upscaler value '%s'; retaining %s",
+					section.c_str(), rawChroma.c_str(), vpvChroma.c_str());
+				InvalidChoice::Report(section, "chroma_upscaler", rawChroma, vpvChroma);
+			}
+		}
 		std::string rawDither;
 		if (vpvConfig.TryGetString(section, "dithering", rawDither))
 		{
 			if (acceptVpvDithering(rawDither, vpvDithering))
 				hasVpvDithering = true;
 			else if (!usedLegacyFallback)
+			{
 				DebugLog::Log("vpv.cfg [%s]: invalid dithering value '%s'; retaining base setting",
 					section.c_str(), rawDither.c_str());
+				InvalidChoice::Report(section, "dithering", rawDither, vpvDithering);
+			}
 		}
 		if (!usedLegacyFallback)
 		{
@@ -529,8 +562,12 @@ void VpvHostAccess::OnSettingsLoaded(
 				if (acceptBoundedInt(rawSubHold, 0, 1000, vpvSubtitleHoldMs))
 					hasVpvSubtitleHoldMs = true;
 				else
+				{
 					DebugLog::Log("vpv.cfg [%s]: invalid subtitle_hold_ms value '%s'; retaining base setting",
 						section.c_str(), rawSubHold.c_str());
+					InvalidChoice::Report(section, "subtitle_hold_ms", rawSubHold,
+						std::to_string(hasVpvSubtitleHoldMs ? vpvSubtitleHoldMs : subtitleHoldMs));
+				}
 			}
 			std::string rawSubNear;
 			if (vpvConfig.TryGetString(section, "subtitle_near_bar_px", rawSubNear))
@@ -538,8 +575,12 @@ void VpvHostAccess::OnSettingsLoaded(
 				if (acceptBoundedInt(rawSubNear, 0, 200, vpvSubtitleNearBarPx))
 					hasVpvSubtitleNearBarPx = true;
 				else
+				{
 					DebugLog::Log("vpv.cfg [%s]: invalid subtitle_near_bar_px value '%s'; retaining base setting",
 						section.c_str(), rawSubNear.c_str());
+					InvalidChoice::Report(section, "subtitle_near_bar_px", rawSubNear,
+						std::to_string(hasVpvSubtitleNearBarPx ? vpvSubtitleNearBarPx : subtitleNearBarDistance));
+				}
 			}
 		}
 		RendererSettingsHooks::ReadProfile(
@@ -657,8 +698,14 @@ void VpvHostAccess::OnSettingsLoaded(
 		replaced(billDitheringExplicit, staging.preOverrideDithering, dithering);
 	}
 
+	if (sidecarOk && ext.pipelineOriginalPathway)
+	{
+		InvalidChoice::ResetSession();
+		RetiredChoice::ResetSession();
+	}
+
 	auto customParams = std::make_shared<Vpv::TargetShaderPolicy::CustomShaderParamTable>();
-	if (sidecarOk && !usedLegacyFallback)
+	if (sidecarOk && !usedLegacyFallback && !ext.pipelineOriginalPathway)
 		Vpv::TargetShaderPolicy::CollectCustomShaderParametersWithSidecar(config, vpvConfig, *customParams);
 	else
 		Vpv::TargetShaderPolicy::CollectCustomShaderParameters(config, *customParams);
@@ -1334,6 +1381,11 @@ void VpvHostAccess::OnApplyApplicationState(
 	else if (effectiveSourceConfig)
 	{
 		RendererSettingsHooks::ReadBase(*effectiveSourceConfig, candidateVpv);
+		RendererExtension::SettingsLoadContext c;
+		c.phase = RendererExtension::SettingsPhase::ReadGlobal;
+		c.config = effectiveSourceConfig.get();
+		c.settings = &candidateVpv;
+		RendererExtension::SettingsLoad(c);
 		if (!candidateVpv.pipelineOriginalPathway)
 		{
 			std::vector<Vpv::ProfileRules::MatchedSection> sidecarMatched;
@@ -1346,26 +1398,25 @@ void VpvHostAccess::OnApplyApplicationState(
 						*effectiveSourceConfig, m.section, m.name, m.contentGated, candidateVpv);
 				}
 			}
+			RendererExtension::SettingsLoad(c);
 		}
-		RendererExtension::SettingsLoadContext c;
-		c.phase = RendererExtension::SettingsPhase::ReadGlobal;
-		c.config = effectiveSourceConfig.get();
-		c.settings = &candidateVpv;
-		RendererExtension::SettingsLoad(c);
+		std::string fallbackChroma = snapshot.renderer.chromaUpscaler.empty()
+			? std::string("auto") : snapshot.renderer.chromaUpscaler;
 		RendererExtension::SettingsOverrides overrides;
 		c.phase = RendererExtension::SettingsPhase::PostLoad;
-		c.flag = false;
-		c.other = nullptr;
+		c.flag = snapshot.renderer.presentEveryVsync;
+		c.other = &fallbackChroma;
 		c.result = &overrides;
 		RendererExtension::SettingsLoad(c);
 		hasExplicitPathway = true;
 	}
 	else if (sourceSidecarFailed && !sourceSidecarErr.empty())
 	{
+		candidateVpv.pipelineOriginalPathway = true;
 		candidateVpv.pipelineSettingsProblems += sourceSidecarErr + "; ";
 	}
 
-	if (s && implReady && hasVideoState && hadStaging)
+	if (s && implReady && (hasVideoState || effectiveSourceConfig) && !sourceSidecarFailed)
 	{
 		RendererSettingsExtension published;
 		bool havePublished = false;
@@ -1396,7 +1447,7 @@ void VpvHostAccess::OnApplyApplicationState(
 		}
 	}
 
-	if (s && !unattachedLocked && !rendererRestartRequired)
+	if (s && !unattachedLocked && !rendererRestartRequired && !sourceSidecarFailed)
 	{
 		if (hadStaging)
 		{
@@ -1405,7 +1456,8 @@ void VpvHostAccess::OnApplyApplicationState(
 		else if (sourceHostConfig)
 		{
 			auto customParams = std::make_shared<Vpv::TargetShaderPolicy::CustomShaderParamTable>();
-			if (effectiveSourceConfig && effectiveSourceConfig.get() != sourceHostConfig.get())
+			if (effectiveSourceConfig && effectiveSourceConfig.get() != sourceHostConfig.get() &&
+				!candidateVpv.pipelineOriginalPathway)
 				Vpv::TargetShaderPolicy::CollectCustomShaderParametersWithSidecar(*sourceHostConfig, *effectiveSourceConfig, *customParams);
 			else
 				Vpv::TargetShaderPolicy::CollectCustomShaderParameters(*sourceHostConfig, *customParams);

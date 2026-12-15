@@ -95,7 +95,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
     vec4 prev = texelFetch(map_in, pb, 0);
     float wgt = max(mix(1.0, 2.0 * (1.0 - clamp(ge.g / 255.0, 0.0, 1.0)), shadow_bias), 0.0);
     float energy = ge.r * temporal_to_spatial * wgt;
-    float target = mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, energy));
+    float grain_t = (grain_hi > grain_lo) ? smoothstep(grain_lo, grain_hi, energy) : (energy < grain_lo ? 0.0 : 1.0);
+    float target = mix(grain_floor, 1.0, 1.0 - grain_t);
     vec4 o;
     if (!trusted) {
         float prev_self = texelFetch(map_in, b, 0).r;

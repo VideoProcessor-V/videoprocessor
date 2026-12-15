@@ -13,6 +13,8 @@
 #include <QFormLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
+#include <QSignalBlocker>
 #include <QList>
 #include <QObject>
 #include <QPushButton>
@@ -159,7 +161,7 @@ std::shared_ptr<std::function<void()>> AttachStandardShaderSettingsPanel(const S
         {
             const QString key = QStringLiteral("param_") + parameter.name;
             bool configured = false;
-            const double stored = args.getValue(section, key).toDouble(&configured);
+            const double stored = QLocale::c().toDouble(args.getValue(section, key).trimmed(), &configured);
             const double minimum = parameter.hasMinimum ? parameter.minimum : -1.0e6;
             const double maximum = parameter.hasMaximum ? parameter.maximum : 1.0e6;
             const double current = std::max(minimum, std::min(configured ? stored : parameter.defaultValue, maximum));
@@ -170,8 +172,8 @@ std::shared_ptr<std::function<void()>> AttachStandardShaderSettingsPanel(const S
                 const QString sec = args.currentSection();
                 ConfigEditorCore::ConfigDocument* doc = args.getDocument();
                 if (args.isLoading() || sec.isEmpty() || !doc) return;
-                doc->SetKnown(sec.toStdString(), key.toLocal8Bit().constData(),
-                    text.toLocal8Bit().constData());
+                doc->SetKnown(sec.toUtf8().constData(), key.toUtf8().constData(),
+                    text.toUtf8().constData());
                 args.markDirty();
                 (*args.refreshRawParameters)();
             };
@@ -193,6 +195,7 @@ std::shared_ptr<std::function<void()>> AttachStandardShaderSettingsPanel(const S
             else if (parameter.integer)
             {
                 auto* spin = new QSpinBox;
+                spin->setLocale(QLocale::c());
                 spin->setRange(static_cast<int>(minimum), static_cast<int>(maximum));
                 spin->setValue(static_cast<int>(std::lround(current)));
                 QObject::connect(spin, qOverload<int>(&QSpinBox::valueChanged), args.receiver,
@@ -202,13 +205,14 @@ std::shared_ptr<std::function<void()>> AttachStandardShaderSettingsPanel(const S
             else
             {
                 auto* spin = new QDoubleSpinBox;
+                spin->setLocale(QLocale::c());
                 spin->setDecimals(3);
                 spin->setRange(minimum, maximum);
                 spin->setSingleStep(parameter.hasMinimum && parameter.hasMaximum ?
-                    std::max(0.001, (maximum - minimum) / 100.0) : 0.1);
+                    (std::max)(0.001, (maximum - minimum) / 100.0) : 0.1);
                 spin->setValue(current);
                 QObject::connect(spin, qOverload<double>(&QDoubleSpinBox::valueChanged), args.receiver,
-                    [save](double number) { save(QString::number(number, 'g', 6)); });
+                    [save](double number) { save(QLocale::c().toString(number, 'g', 6)); });
                 control = spin;
             }
             control->setObjectName(objectName);
@@ -227,8 +231,8 @@ std::shared_ptr<std::function<void()>> AttachStandardShaderSettingsPanel(const S
         bool found = false;
         for (const GlslShaderParameter& parameter :
             readGlslShaderParameters(shaderFile(args.glsl->text().trimmed()), found))
-            doc->RemoveKnown(sec.toStdString(),
-                (QStringLiteral("param_") + parameter.name).toLocal8Bit().constData());
+            doc->RemoveKnown(sec.toUtf8().constData(),
+                (QStringLiteral("param_") + parameter.name).toUtf8().constData());
         args.markDirty();
         (*reloadSettings)();
         (*args.refreshRawParameters)();

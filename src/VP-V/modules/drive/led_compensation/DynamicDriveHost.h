@@ -39,7 +39,7 @@ namespace LedDrive
 	struct DynamicDriveParams
 	{
 		double gammaBoost = 0.0;          // gamma_boost (0 = off)
-		double compensationEotf = 2.2;
+		double compensationEotf = 2.41;
 		double knee = 0.08;
 		double boostKnee = 0.0;           // delta 11
 		double boostKneeWidth = 0.05;
@@ -89,7 +89,7 @@ namespace LedDrive
 		std::shared_ptr<QueuedFrameStatistics::IObserver>& walkObserver;
 		std::shared_ptr<LedDriveModule> module;   // atomic access only
 		std::atomic<double> gammaBoost{ 0.0 };
-		std::atomic<double> compensationEotf{ 2.2 };
+		std::atomic<double> compensationEotf{ 2.41 };
 		std::atomic<double> knee{ 0.08 };
 		std::atomic<double> boostKnee{ 0.0 };
 		std::atomic<double> boostKneeWidth{ 0.05 };

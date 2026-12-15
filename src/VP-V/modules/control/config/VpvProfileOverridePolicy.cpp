@@ -54,7 +54,7 @@ std::string LookupNormalizedProfileSetting(
 	const std::string& fallback)
 {
 	std::string value = fallback;
-	for (const char* group : { "display", "input" })
+	for (const char* group : { "display", "input", "scaling", "motion", "viewport" })
 	{
 		const auto selected = effective.find(group);
 		if (selected == effective.end() || selected->second.empty()) continue;
