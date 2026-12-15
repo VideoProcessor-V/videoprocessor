@@ -19,6 +19,34 @@ namespace VideoProcessorTest
 	{
 		using namespace CameraModel;
 
+		struct ScopedPlLogCapture
+		{
+			TargetLutGpuFixture& f;
+			ScopedPlLogCapture(TargetLutGpuFixture& fx, std::string* s) : f(fx) { f.CaptureLog(s); }
+			ScopedPlLogCapture(const ScopedPlLogCapture&) = delete;
+			ScopedPlLogCapture& operator=(const ScopedPlLogCapture&) = delete;
+			~ScopedPlLogCapture() { f.CaptureLog(nullptr); }
+		};
+
+		struct DispatchGuard
+		{
+			pl_dispatch d = nullptr;
+			explicit DispatchGuard(pl_dispatch dispatchIn) : d(dispatchIn) {}
+			DispatchGuard(const DispatchGuard&) = delete;
+			DispatchGuard& operator=(const DispatchGuard&) = delete;
+			~DispatchGuard() { if (d) pl_dispatch_destroy(&d); }
+		};
+
+		struct TexGuard
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex t = nullptr;
+			TexGuard(pl_gpu g, pl_tex tex) : gpu(g), t(tex) {}
+			TexGuard(const TexGuard&) = delete;
+			TexGuard& operator=(const TexGuard&) = delete;
+			~TexGuard() { if (gpu && t) pl_tex_destroy(gpu, &t); }
+		};
+
 		void Check(bool ok, const std::string& what)
 		{
 			if (ok)
@@ -120,6 +148,8 @@ namespace VideoProcessorTest
 			using namespace CameraGpuSupport;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string plLog;
+			ScopedPlLogCapture logScope(fixture, &plLog);
 			pl_gpu gpu = fixture.Gpu();
 			LabelPass pass(fixture.Log(), gpu, true);
 			for (const Scenario& s : MakeScenarios())
@@ -137,13 +167,11 @@ namespace VideoProcessorTest
 				LabelGridMirror(k, field.data(), aux.data(), cfg.overlayZeroClusterMin, mirror);
 				const std::vector<uint8_t> band = NearThresholdBand(k, f, mirror);
 
-				pl_tex fieldTex = MakeRgba32f(gpu, k.gridW, k.gridH, field.data(), false, false);
-				pl_tex auxTex = MakeRgba32f(gpu, k.gridW, k.gridH, aux.data(), false, false);
-				const bool ok = pass.Run(k, fieldTex, auxTex, cfg.overlayZeroClusterMin);
+				TexGuard fieldTex(gpu, MakeRgba32f(gpu, k.gridW, k.gridH, field.data(), false, false));
+				TexGuard auxTex(gpu, MakeRgba32f(gpu, k.gridW, k.gridH, aux.data(), false, false));
+				const bool ok = pass.Run(k, fieldTex.t, auxTex.t, cfg.overlayZeroClusterMin);
 				Check(ok, s.name + ": label pass failed: " + pass.Error());
 				const std::vector<float> got = Download(gpu, pass.Output());
-				pl_tex_destroy(gpu, &fieldTex);
-				pl_tex_destroy(gpu, &auxTex);
 
 				const size_t n = f.Count();
 				int codeMismatch = 0, bandBlocks = 0, vectorMismatch = 0;
@@ -166,6 +194,7 @@ namespace VideoProcessorTest
 				Check(codeMismatch == 0, s.name + ": codes differ from the float mirror: " + std::to_string(codeMismatch));
 				Check(vectorMismatch == 0, s.name + ": vectors differ from the float mirror by more than 1e-5: " + std::to_string(vectorMismatch));
 			}
+			AssertCleanLibplaceboLog(plLog, "LabelPassMatchesTheFloatMirror");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(FieldVectorShaderMatchesTheCpuAccessor)
@@ -175,9 +204,11 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string plLog;
+			ScopedPlLogCapture logScope(fixture, &plLog);
 			pl_gpu gpu = fixture.Gpu();
-			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
-			Assert::IsNotNull(dispatch);
+			DispatchGuard dispatch(pl_dispatch_create(fixture.Log(), gpu));
+			Assert::IsNotNull(dispatch.d);
 
 			// A small grid with every kind of block: trusted/untrusted x Camera (agreeing, disagreeing) / Object / Unknown.
 			const int gw = 8, gh = 4;
@@ -237,10 +268,10 @@ namespace VideoProcessorTest
 			rec.reason = Reason::Ok;
 			rec.blocks = blocks;
 
-			pl_tex measuredTex = MakeRgba32f(gpu, gw, gh, measured.data(), false, false);
-			pl_tex modelTexture = MakeRgba32f(gpu, gw, gh, modelTex.data(), false, false);
+			TexGuard measuredTex(gpu, MakeRgba32f(gpu, gw, gh, measured.data(), false, false));
+			TexGuard modelTexture(gpu, MakeRgba32f(gpu, gw, gh, modelTex.data(), false, false));
 			std::vector<float> zero(n * 4, 0.0f);
-			pl_tex outTex = MakeRgba32f(gpu, gw, gh, zero.data(), true, true);
+			TexGuard outTex(gpu, MakeRgba32f(gpu, gw, gh, zero.data(), true, true));
 
 			static const char* const kBody = R"GLSL(
 ivec2 blk = ivec2(gl_GlobalInvocationID.xy);
@@ -277,10 +308,10 @@ if (blk.x < camera_grid.x && blk.y < camera_grid.y) {
 				const pl_shader_var vars[6] = { { pl_var_int("camera_enabled"), &enabled, true }, { pl_var_float("camera_weight"), &weight, true },
 					{ pl_var_int("camera_prefer"), &prefer, true }, { pl_var_float("camera_abs_thr"), &absThr, true },
 					{ pl_var_float("camera_rel_thr"), &relThr, true }, { pl_var_ivec2("camera_grid"), grid, true } };
-				const pl_shader_desc desc[3] = { Sampled("camera_model", modelTexture), Sampled("test_measured", measuredTex),
-					Storage("test_out", outTex) };
-				Assert::IsTrue(RunCustom(dispatch, CameraFieldVectorGlsl(), kBody, desc, 3, vars, 6, gw, gh), L"the accessor shader failed");
-				const std::vector<float> got = Download(gpu, outTex);
+				const pl_shader_desc desc[3] = { Sampled("camera_model", modelTexture.t), Sampled("test_measured", measuredTex.t),
+					Storage("test_out", outTex.t) };
+				Assert::IsTrue(RunCustom(dispatch.d, CameraFieldVectorGlsl(), kBody, desc, 3, vars, 6, gw, gh), L"the accessor shader failed");
+				const std::vector<float> got = Download(gpu, outTex.t);
 				int mismatches = 0;
 				for (size_t i = 0; i < n; ++i)
 				{
@@ -298,10 +329,7 @@ if (blk.x < camera_grid.x && blk.y < camera_grid.y) {
 			}
 			Check(outcomes[0] > 0 && outcomes[1] > 0 && outcomes[2] > 0 && outcomes[3] > 0,
 				"the test grid must reach Measured, Model, Blend and Hold");
-			pl_tex_destroy(gpu, &measuredTex);
-			pl_tex_destroy(gpu, &modelTexture);
-			pl_tex_destroy(gpu, &outTex);
-			pl_dispatch_destroy(&dispatch);
+			AssertCleanLibplaceboLog(plLog, "FieldVectorShaderMatchesTheCpuAccessor");
 		}
 	};
 }

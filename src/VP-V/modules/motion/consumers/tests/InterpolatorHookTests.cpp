@@ -13,6 +13,8 @@
 #include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
 #include <VP-V/modules/repair/grain_split/BandMemoFill.h>
+#include <cmath>
+#include <limits>
 #include <sstream>
 
 namespace VideoProcessorTest
@@ -2064,6 +2066,384 @@ if (q.x < size.x && q.y < size.y)
 			Assert::AreEqual(0.20f, outStep5B[60u * width + 176u], 1e-3f, L"Step 5B must disocclude vacated p1 center cleanly from frame A");
 
 			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(log);
+		}
+		// GAP-10 (WARP GPU from b5bace9f):
+		//   1a. fo_endpoint_mask (foHit == 0 outside swept capsule hull): vertical background pan fv = (0, -32) pulls pA
+		//       at (48, 32) onto ball 0's p0 = (48, 48) (eMask |= 1 -> B-only 0.20f) and pulls pB at (112, 64) onto
+		//       ball 0's p1 = (112, 48) (eMask |= 2 -> A-only 0.20f), whereas fastObjectCount=0 leaks >0.50f ghosts at both.
+		//   1b. fo_avoid_endpoint (foHit == 2 at disoccluded p0 = (48, 48)): horizontal pan fv = (+16, 0) pulls pB onto
+		//       ball 1's p1 = (56, 48); fo_avoid_endpoint shifts the sample to clean 0.20f background, whereas omitting
+		//       ball 1 from fastObjects leaks >0.80f ball ghost at (48, 48).
+		//   2.  finiteSynth NaN guard in Grain::Preserve: fractional motion fv = (2.5, 1.5) (stillHere == false, synth == true)
+		//       at phase = 0.25 over checkerboard HF grain with finite kBandMemo low-bands and quiet_NaN() at (20, 20) in A
+		//       keeps same-workgroup pixels [26..30]x[26..30] 100% finite AND boosts HF grain variance above Grain::Blend.
+		//   3.  fromCam HF grain gain: untrusted P3 blocks (field.z == 0, frameTrust == 1) + fractional camera homography
+		//       (tx = 2.5, ty = 1.5) at cameraWeight = 0.5 sets fromCam = true and preserves >= 0.90x grain RMS under
+		//       Grain::Preserve vs <= 0.80x under Grain::Blend negative control.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Gap10FastObjectEndpointAvoidanceNaNSynthGuardAndCamHfGrain)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Gap10FastObjectEndpointAvoidanceNaNSynthGuardAndCamHfGrain)
+		{
+			namespace GB = Vpv::GrainBand;
+			using Reg = VpSkeleton::SkeletonMemo::Registration;
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			std::string log;
+			struct ScopedLog
+			{
+				TargetLutGpuFixture& f;
+				bool active = true;
+				ScopedLog(TargetLutGpuFixture& fx, std::string& l) : f(fx) { f.CaptureLog(&l); }
+				void Stop() { if (active) { f.CaptureLog(nullptr); active = false; } }
+				~ScopedLog() { Stop(); }
+			} logGuard(fixture, log);
+			struct TexGuard
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			};
+			struct MemoGpuGuard
+			{
+				Vpv::Skeleton::OwnerGpuDevice ownerDev;
+				VpSkeleton::SkeletonMemo memo;
+				explicit MemoGpuGuard(pl_gpu g) : ownerDev(g) {}
+				~MemoGpuGuard()
+				{
+					memo.ReleaseGpuSpots();
+					ownerDev.Release();
+				}
+			};
+
+			pl_gpu gpu = fixture.Gpu();
+			const pl_fmt r32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(r32f, L"R32F texture format required on WARP");
+
+			// Part 1a: fo_endpoint_mask (foHit == 0 outside swept capsule hull!)
+			{
+				const int w = 160, h = 96;
+				std::vector<float> aPx(static_cast<size_t>(w) * h, 0.20f);
+				std::vector<float> bPx(static_cast<size_t>(w) * h, 0.20f);
+				for (int y = 0; y < h; ++y)
+					for (int x = 0; x < w; ++x)
+					{
+						if (std::hypot(float(x) - 48.0f, float(y) - 48.0f) <= 6.0f)
+							aPx[static_cast<size_t>(y) * w + x] = 0.95f;
+						if (std::hypot(float(x) - 112.0f, float(y) - 48.0f) <= 6.0f)
+							bPx[static_cast<size_t>(y) * w + x] = 0.95f;
+					}
+				pl_tex_params tp{};
+				tp.w = w; tp.h = h; tp.format = r32f; tp.sampleable = true; tp.host_readable = true;
+				tp.initial_data = aPx.data();
+				TexGuard texA{ gpu, pl_tex_create(gpu, &tp) };
+				tp.initial_data = bPx.data();
+				TexGuard texB{ gpu, pl_tex_create(gpu, &tp) };
+				Assert::IsTrue(texA.tex && texB.tex);
+
+				// Vertical background pan fv = (0, -32):
+				//   - lp = (48.5, 32.5) is OUTSIDE capsule hull y in [42, 54] (foHit == 0!), and pA = (48.5, 48.5) hits p0!
+				//   - lp = (112.5, 64.5) is OUTSIDE capsule hull y in [42, 54] (foHit == 0!), and pB = (112.5, 48.5) hits p1!
+				InterpolatorField vertField;
+				MakeInterpolatorField(gpu, w, h, 1.0f, [](int, int) {
+					return std::array<float, 4>{ 0.0f, -32.0f, 1.0f, 0.0f };
+				}, vertField);
+
+				Dejudder::Planes pa{}, pb{};
+				pa.luma = texA.tex;
+				pb.luma = texB.tex;
+
+				auto runBlend = [&](const Interpolator::Motion& m) -> std::vector<float>
+				{
+					Interpolator::FrameInterpolator interp(fixture.Log(), gpu, true);
+					interp.SetGrain(InterpolationPolicy::Grain::Blend);
+					Dejudder::Planes pout{};
+					Assert::IsTrue(interp.Run(pa, pb, m, 0.5f, InterpolationPolicy::Fallback::Hold, pout),
+						InterpolatorError(interp, log).c_str());
+					std::vector<float> out(static_cast<size_t>(w) * h, 0.0f);
+					pl_tex_transfer_params dl{}; dl.tex = pout.luma; dl.ptr = out.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dl));
+					return out;
+				};
+
+				Interpolator::Motion mNoFo = InterpolatorMotion(vertField);
+				const std::vector<float> outNoFo = runBlend(mNoFo);
+				Assert::IsTrue(outNoFo[32u * w + 48u] > 0.50f,
+					L"GAP-10 negative control (eMask=1): fastObjectCount=0 leaks p0 ghost into outside-hull (48,32)");
+				Assert::IsTrue(outNoFo[64u * w + 112u] > 0.50f,
+					L"GAP-10 negative control (eMask=2): fastObjectCount=0 leaks p1 ghost into outside-hull (112,64)");
+
+				Interpolator::Motion mFo = mNoFo;
+				mFo.fastObjectCount = 1;
+				auto& r0 = mFo.fastObjects[0];
+				r0.posX = 80.0f; r0.posY = 48.0f;
+				r0.radiusPx = 6.0f;
+				r0.toPrevX = -32.0f; r0.toPrevY = 0.0f;
+				r0.toNextX = 32.0f; r0.toNextY = 0.0f;
+				r0.p0X = 48.0f; r0.p0Y = 48.0f;
+				r0.p1X = 112.0f; r0.p1Y = 48.0f;
+				r0.capRadiusPx = 6.0f;
+				const std::vector<float> outFo = runBlend(mFo);
+				Assert::AreEqual(0.20f, outFo[32u * w + 48u], 0.03f,
+					L"GAP-10 (fo_endpoint_mask eMask=1): outside-hull pixel (48,32) rejects p0 ghost and uses B-only 0.20");
+				Assert::AreEqual(0.20f, outFo[64u * w + 112u], 0.03f,
+					L"GAP-10 (fo_endpoint_mask eMask=2): outside-hull pixel (112,64) rejects p1 ghost and uses A-only 0.20");
+			}
+
+			// Part 1b: fo_avoid_endpoint inside foHit == 2 (disoccluded p0 whose background B sample lands on ball 1's p1)
+			{
+				const int w = 160, h = 96;
+				std::vector<float> aPx(static_cast<size_t>(w) * h, 0.20f);
+				std::vector<float> bPx(static_cast<size_t>(w) * h, 0.20f);
+				for (int y = 0; y < h; ++y)
+					for (int x = 0; x < w; ++x)
+					{
+						if (std::hypot(float(x) - 48.0f, float(y) - 48.0f) <= 5.0f ||
+							std::hypot(float(x) - 16.0f, float(y) - 48.0f) <= 5.0f)
+							aPx[static_cast<size_t>(y) * w + x] = 0.95f;
+						// Frame B has ball 0 at (112, 48) AND ball 1 at p1 = (56, 48)!
+						if (std::hypot(float(x) - 112.0f, float(y) - 48.0f) <= 5.0f ||
+							std::hypot(float(x) - 56.0f, float(y) - 48.0f) <= 5.0f)
+							bPx[static_cast<size_t>(y) * w + x] = 0.95f;
+					}
+				pl_tex_params tp{};
+				tp.w = w; tp.h = h; tp.format = r32f; tp.sampleable = true; tp.host_readable = true;
+				tp.initial_data = aPx.data();
+				TexGuard texA{ gpu, pl_tex_create(gpu, &tp) };
+				tp.initial_data = bPx.data();
+				TexGuard texB{ gpu, pl_tex_create(gpu, &tp) };
+				Assert::IsTrue(texA.tex && texB.tex);
+
+				// Horizontal pan fv = (+16, 0): at disoccluded ball 0 origin (48, 48) (foHit == 2),
+				// lp + 0.5 * fv = (56.5, 48.5) lands directly on ball 1's Frame-B endpoint (56, 48)!
+				InterpolatorField horizField;
+				MakeInterpolatorField(gpu, w, h, 1.0f, [](int, int) {
+					return std::array<float, 4>{ 16.0f, 0.0f, 1.0f, 0.0f };
+				}, horizField);
+
+				Dejudder::Planes pa{}, pb{};
+				pa.luma = texA.tex;
+				pb.luma = texB.tex;
+
+				auto runAvoid = [&](const Interpolator::Motion& m) -> std::vector<float>
+				{
+					Interpolator::FrameInterpolator interp(fixture.Log(), gpu, true);
+					interp.SetGrain(InterpolationPolicy::Grain::Blend);
+					Dejudder::Planes pout{};
+					Assert::IsTrue(interp.Run(pa, pb, m, 0.5f, InterpolationPolicy::Fallback::Hold, pout),
+						InterpolatorError(interp, log).c_str());
+					std::vector<float> out(static_cast<size_t>(w) * h, 0.0f);
+					pl_tex_transfer_params dl{}; dl.tex = pout.luma; dl.ptr = out.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dl));
+					return out;
+				};
+
+				Interpolator::Motion mOnlyBall0 = InterpolatorMotion(horizField);
+				mOnlyBall0.fastObjectCount = 1;
+				{
+					auto& b0 = mOnlyBall0.fastObjects[0];
+					b0.posX = 80.0f; b0.posY = 48.0f; b0.radiusPx = 5.0f;
+					b0.toPrevX = -32.0f; b0.toNextX = 32.0f;
+					b0.p0X = 48.0f; b0.p0Y = 48.0f; b0.p1X = 112.0f; b0.p1Y = 48.0f;
+					b0.capRadiusPx = 6.0f;
+				}
+				// Negative control: without ball 1 registered, foHit==2 at (48,48) samples B at (56.5, 48.5) -> >0.80f ghost!
+				const std::vector<float> outUnprotected = runAvoid(mOnlyBall0);
+				Assert::IsTrue(outUnprotected[48u * w + 48u] > 0.80f,
+					L"GAP-10 negative control (fo_avoid_endpoint): unregistered ball 1 p1=(56,48) leaks >0.80 ghost into (48,48)");
+
+				// Protected: registering ball 1 activates fo_avoid_endpoint(checkB=true) to step off (56, 48) onto clean 0.20f!
+				Interpolator::Motion mBothBalls = mOnlyBall0;
+				mBothBalls.fastObjectCount = 2;
+				{
+					auto& b1 = mBothBalls.fastObjects[1];
+					b1.posX = 36.0f; b1.posY = 48.0f; b1.radiusPx = 5.0f;
+					b1.toPrevX = -20.0f; b1.toNextX = 20.0f;
+					b1.p0X = 16.0f; b1.p0Y = 48.0f; b1.p1X = 56.0f; b1.p1Y = 48.0f;
+					b1.capRadiusPx = 5.5f;
+				}
+				const std::vector<float> outProtected = runAvoid(mBothBalls);
+				Assert::AreEqual(0.20f, outProtected[48u * w + 48u], 0.03f,
+					L"GAP-10 (fo_avoid_endpoint): foHit==2 at (48,48) steps off ball 1 p1=(56,48) to clean 0.20 background");
+			}
+
+			// Part 2: finiteSynth NaN guard in Grain::Preserve (fractional motion fv=(2.5, 1.5) so stillHere==false & synth==true,
+			// phase=0.25 so cat_a & HF2_AT sample src_a directly, finite kBandMemo low-bands, quiet_NaN() at (20, 20) in src_a).
+			{
+				const int w = 64, h = 64;
+				const int hw = w / 2, hh = h / 2;
+				std::vector<float> aPx(static_cast<size_t>(w) * h, 0.40f);
+				std::vector<float> bPx(static_cast<size_t>(w) * h, 0.40f);
+				for (int y = 0; y < h; ++y)
+					for (int x = 0; x < w; ++x)
+					{
+						const float hf = (((x ^ y) & 1) != 0) ? 0.08f : -0.08f;
+						aPx[static_cast<size_t>(y) * w + x] = 0.40f + hf;
+						bPx[static_cast<size_t>(y) * w + x] = 0.40f + (((((x + 1) ^ y) & 1) != 0) ? 0.08f : -0.08f);
+					}
+				aPx[20u * w + 20u] = std::numeric_limits<float>::quiet_NaN();
+
+				pl_tex_params tp{};
+				tp.w = w; tp.h = h; tp.format = r32f; tp.sampleable = true; tp.host_readable = true;
+				tp.initial_data = aPx.data();
+				TexGuard texA{ gpu, pl_tex_create(gpu, &tp) };
+				tp.initial_data = bPx.data();
+				TexGuard texB{ gpu, pl_tex_create(gpu, &tp) };
+				Assert::IsTrue(texA.tex && texB.tex);
+
+				// Finite half-res P1 textures (0.40f) feeding kBandMemo so LOW_A/LOW_B stay finite across the 64x64 plane.
+				const std::vector<float> halfClean(static_cast<size_t>(hw) * hh, 0.40f);
+				pl_tex_params hp{};
+				hp.w = hw; hp.h = hh; hp.format = r32f; hp.sampleable = true; hp.storable = true; hp.initial_data = halfClean.data();
+				TexGuard halfA{ gpu, pl_tex_create(gpu, &hp) };
+				TexGuard halfB{ gpu, pl_tex_create(gpu, &hp) };
+				Assert::IsTrue(halfA.tex && halfB.tex);
+
+				MemoGpuGuard gpuMemo(gpu);
+				int hostTag = 0;
+				gpuMemo.memo.SetHost(&hostTag);
+				gpuMemo.memo.SetRenderThread(std::this_thread::get_id());
+				gpuMemo.memo.SetGpuDispatcherPresent(true);
+				gpuMemo.memo.SetGpuBudget(true, uint64_t(1) << 26);
+				gpuMemo.memo.SetGpuDevice(&gpuMemo.ownerDev);
+				const uint64_t seqA = 300u, seqB = 301u;
+				pl_tex halfAPtr = halfA.tex, halfBPtr = halfB.tex;
+				VpSkeleton::OwnerFill p1Fill;
+				p1Fill.view = true;
+				p1Fill.frameScoped = true;
+				p1Fill.fill = [halfAPtr, halfBPtr, hw, hh, seqA, seqB](
+					const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+					pl_tex chosen = (req.seq == seqA) ? halfAPtr : (req.seq == seqB ? halfBPtr : nullptr);
+					if (!chosen) return false;
+					out.gpu.resource = const_cast<void*>(static_cast<const void*>(chosen));
+					out.gpu.width = static_cast<uint32_t>(hw);
+					out.gpu.height = static_cast<uint32_t>(hh);
+					out.gpu.bytes = 0;
+					return true;
+				};
+				Assert::IsTrue(gpuMemo.memo.RegisterOwnerFill(VpSkeleton::kP1HalfLuma, VpSkeleton::AcquireForm::Gpu,
+					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP1HalfLuma), std::move(p1Fill)) == Reg::Registered);
+				const auto counters = std::make_shared<GB::Counters>();
+				const uint64_t reserve = GB::BandMemoReserveBytes(VpSkeleton::Dims{ static_cast<uint32_t>(w), static_cast<uint32_t>(h) });
+				Assert::IsTrue(gpuMemo.memo.RegisterOwnerFill(VpSkeleton::kBandMemo, VpSkeleton::AcquireForm::Gpu,
+					GB::kBandMemoUnit, GB::MakeBandMemoOwnerFill(reserve, counters)) == Reg::Registered);
+
+				InterpolatorField fracField;
+				MakeInterpolatorField(gpu, w, h, 1.0f, [](int, int) {
+					return std::array<float, 4>{ 2.5f, 1.5f, 1.0f, 0.0f };
+				}, fracField);
+
+				Dejudder::Planes pa{}, pb{};
+				pa.luma = texA.tex;
+				pb.luma = texB.tex;
+
+				auto runPatchVariance = [&](InterpolationPolicy::Grain mode) -> double
+				{
+					Interpolator::FrameInterpolator interp(fixture.Log(), gpu, true);
+					interp.SetGrain(mode);
+					Dejudder::Planes pout{};
+					Assert::IsTrue(interp.Run(pa, pb, InterpolatorMotion(fracField), 0.25f,
+						InterpolationPolicy::Fallback::Hold, pout, 0, 0, &gpuMemo.memo, seqA, seqB),
+						InterpolatorError(interp, log).c_str());
+					std::vector<float> out(static_cast<size_t>(w) * h, 0.0f);
+					pl_tex_transfer_params dl{}; dl.tex = pout.luma; dl.ptr = out.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dl));
+					double sum = 0.0, sum2 = 0.0;
+					int cnt = 0;
+					// Patch [26..30]x[26..30] lies inside the same [16..31]x[16..31] workgroup as (20,20)
+					// while outside the 4x4 Catmull-Rom tap footprint of (20,20).
+					for (int y = 26; y <= 30; ++y)
+						for (int x = 26; x <= 30; ++x)
+						{
+							const float v = out[static_cast<size_t>(y) * w + x];
+							Assert::IsTrue(std::isfinite(v),
+								L"GAP-10 (finiteSynth): same-workgroup pixel outside bicubic footprint must remain finite");
+							sum += static_cast<double>(v);
+							sum2 += static_cast<double>(v) * static_cast<double>(v);
+							++cnt;
+						}
+					const double mean = sum / cnt;
+					return (sum2 / cnt) - mean * mean;
+				};
+
+				const double varPreserve = runPatchVariance(InterpolationPolicy::Grain::Preserve);
+				const double varBlend = runPatchVariance(InterpolationPolicy::Grain::Blend);
+				Assert::IsTrue(varPreserve > varBlend * 1.15,
+					(L"GAP-10 (finiteSynth): workgroup grain gain g > 1.0 must survive NaN texel (varPreserve=" +
+						std::to_wstring(varPreserve) + L", varBlend=" + std::to_wstring(varBlend) + L")").c_str());
+			}
+
+			// Part 3: fromCam HF grain gain at cameraWeight = 0.5f with untrusted P3 blocks (field.z == 0.0f -> haveV == false,
+			// frameTrust == 1.0f >= minTrustedShare, fractional camera pan homography tx=2.5, ty=1.5 -> fromCam = true!).
+			{
+				const int w = 256, h = 128, margin = 24;
+				const double vx = 2.5, vy = 1.5;
+				const GrainFrames gf = MakeGrainFrames(w, h, 2, vx, vy, 3.0, true, 73u);
+				DejudderGpuPlanes pa, pb;
+				UploadDejudderFrame(gpu, gf.frames[0], pa);
+				UploadDejudderFrame(gpu, gf.frames[1], pb);
+
+				// P3 field blocks are UNTRUSTED (.z = 0.0f) while 1x1 frameTrust = 1.0f, forcing field_vector() == false
+				// and entering the `!haveV && !uncovered` camera-homography branch (`fromCam = true`)!
+				InterpolatorField untrustedP3;
+				MakeInterpolatorField(gpu, w, h, 1.0f, [](int, int) {
+					return std::array<float, 4>{ 0.0f, 0.0f, 0.0f, 0.0f };
+				}, untrustedP3);
+
+				const int bw = w / 16, bh = h / 16;
+				std::vector<float> labelData(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+				for (size_t i = 0; i < labelData.size(); i += 4u)
+					labelData[i + 3] = 1.0f; // Camera
+				TexGuard labelsTex{ gpu, MakeFloatTexture(gpu, bw, bh, labelData) };
+				Assert::IsNotNull(labelsTex.tex);
+
+				Interpolator::Motion mot = InterpolatorMotion(untrustedP3);
+				mot.hasHomography = true;
+				const float H[9] = { 1.0f, 0.0f, static_cast<float>(vx), 0.0f, 1.0f, static_cast<float>(vy), 0.0f, 0.0f, 1.0f };
+				for (int i = 0; i < 9; ++i) mot.homography[i] = H[i];
+				mot.cameraLabels = labelsTex.tex;
+				mot.cameraWeight = 0.5f;
+				mot.occlusionB = nullptr; // !uncovered so fromCam = true executes!
+				mot.softOcclusion = false;
+
+				const double sourceGrainRms = GrainModel::Rms(gf.lumaGrain[0], margin);
+				auto runRmsRatio = [&](InterpolationPolicy::Grain gMode) -> double
+				{
+					Interpolator::FrameInterpolator interp(fixture.Log(), gpu, true);
+					interp.SetGrain(gMode);
+					Dejudder::Planes pout{};
+					Assert::IsTrue(interp.Run(pa.planes, pb.planes, mot, 0.5f, InterpolationPolicy::Fallback::Hold, pout),
+						InterpolatorError(interp, log).c_str());
+					const std::vector<uint16_t> outLuma = DownloadPlane(gpu, pout.luma);
+					GrainModel::Image outGrain(w, h);
+					for (int y = 0; y < h; ++y)
+					{
+						for (int x = 0; x < w; ++x)
+						{
+							// At phase=0.5, Fallback::Hold selects B (shift=1.0) and blends 50/50 with camera-warped picture (shift=0.5).
+							const double pic16 =
+								0.5 * GrainTexture16(x + 0.5 - vx, y + 0.5 - vy) +
+								0.5 * GrainTexture16(x + 0.5 - 0.5 * vx, y + 0.5 - 0.5 * vy);
+							outGrain.at(x, y) = (static_cast<double>(outLuma[static_cast<size_t>(y) * w + x]) - pic16) / kGrainCode16;
+						}
+					}
+					return GrainModel::Rms(outGrain, margin) / sourceGrainRms;
+				};
+
+				const double preserveRatio = runRmsRatio(InterpolationPolicy::Grain::Preserve);
+				const double blendRatio = runRmsRatio(InterpolationPolicy::Grain::Blend);
+				Assert::IsTrue(preserveRatio >= 0.90,
+					(L"GAP-10 (fromCam=true): Grain::Preserve at cameraWeight=0.5 must keep >= 0.90x grain RMS, got " +
+						std::to_wstring(preserveRatio)).c_str());
+				Assert::IsTrue(blendRatio <= 0.80,
+					(L"GAP-10 negative control (fromCam=true): Grain::Blend drops grain RMS <= 0.80x, got " +
+						std::to_wstring(blendRatio)).c_str());
+			}
+
+			logGuard.Stop();
 			AssertCleanLibplaceboLog(log);
 		}
 	};

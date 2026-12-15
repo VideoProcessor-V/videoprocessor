@@ -12,6 +12,8 @@
 // end-to-end Soccer/Hockey/Tennis benchmark vs Unprotected Naive 16x16 Block Matcher baseline.
 #include <VP-V/modules/motion/estimation/fast_objects/tests/FastObjectSynthScenes.h>
 
+#include <limits>
+#include <climits>
 #include <cmath>
 #include <vector>
 
@@ -447,5 +449,104 @@ namespace VideoProcessorTest
 					L"FastObjectTracker per-pixel small-fast EPE must meet < 4.0 px Milestone 1 gate");
 			}
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Batch3RefineNonFiniteAndOversizedRoiCentroidFallback)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Batch3RefineNonFiniteAndOversizedRoiCentroidFallback)
+		{
+			using namespace FastObjects;
+
+			const int w = 160, h = 120;
+			const size_t n = static_cast<size_t>(w * h);
+			std::vector<float> lumaA(n, 0.25f), lumaB(n, 0.25f);
+
+			const float cxA = 60.0f, cyA = 60.0f;
+			const float trueVx = 5.25f, trueVy = 2.5f;
+			auto paintDisc = [&](std::vector<float>& img, float cx, float cy) {
+				for (int y = 0; y < h; ++y)
+				{
+					for (int x = 0; x < w; ++x)
+					{
+						const float dx = static_cast<float>(x) - cx;
+						const float dy = static_cast<float>(y) - cy;
+						const float r = std::hypot(dx, dy);
+						if (r <= 6.5f)
+						{
+							const float cov = (std::min)(1.0f, (std::max)(0.0f, 6.5f - r));
+							const float seam = 0.20f * std::sin(dx * 0.9f) * std::cos(dy * 0.8f);
+							img[static_cast<size_t>(y * w + x)] = 0.25f + cov * (0.45f + seam);
+						}
+					}
+				}
+			};
+			paintDisc(lumaA, cxA, cyA);
+			paintDisc(lumaB, cxA + trueVx, cyA + trueVy);
+
+			auto makeValidInput = [&]() {
+				RefineInput in;
+				in.lumaA = lumaA.data();
+				in.lumaB = lumaB.data();
+				in.width = w;
+				in.height = h;
+				in.planeScale = 1.0f;
+				in.camAToB = IdentityHomography();
+				in.camUsable = true;
+				in.picture = CameraModel::Rect{ 0, 0, w, h };
+				in.cx = cxA;
+				in.cy = cyA;
+				in.predVx = 5.0f;
+				in.predVy = 2.0f;
+				in.radiusPx = 6.0f;
+				in.searchRadiusPx = 6.0f;
+				in.maskBox = CameraModel::Rect{ 52, 52, 68, 68 };
+				return in;
+			};
+
+			RefineWorkspace ws;
+			{
+				const RefineInput in = makeValidInput();
+				RefineOutput out;
+				RefineFastObjectVector(in, ws, out);
+				Assert::IsFalse(out.usedCentroidFallback,
+					L"Positive control: valid textured radius=6 disc must refine via ZNCC without centroid fallback");
+				Assert::AreEqual(trueVx, out.vx, 0.35f, L"ZNCC refined vx must match synthetic displacement");
+				Assert::AreEqual(trueVy, out.vy, 0.35f, L"ZNCC refined vy must match synthetic displacement");
+			}
+
+			auto expectFallback = [&](const RefineInput& in, const wchar_t* label) {
+				RefineOutput out;
+				RefineFastObjectVector(in, ws, out);
+				Assert::IsTrue(out.usedCentroidFallback, label);
+				Assert::IsTrue(std::isfinite(out.vx) && std::isfinite(out.vy), label);
+			};
+
+			{
+				RefineInput in = makeValidInput();
+				in.cx = std::numeric_limits<float>::quiet_NaN();
+				expectFallback(in, L"NaN cx must safely fall back to centroid vector");
+			}
+			{
+				RefineInput in = makeValidInput();
+				in.planeScale = 0.0f;
+				expectFallback(in, L"planeScale == 0 must safely fall back to centroid vector");
+			}
+			{
+				RefineInput in = makeValidInput();
+				in.radiusPx = 5000.0f;
+				expectFallback(in, L"Oversized radiusPx == 5000 must safely fall back to centroid vector");
+			}
+			{
+				RefineInput in = makeValidInput();
+				in.maskBox = CameraModel::Rect{ INT_MIN / 2, 0, INT_MAX / 2, 16 };
+				expectFallback(in, L"INT_MIN/INT_MAX oversized maskBox must safely fall back without signed overflow");
+			}
+			{
+				RefineInput in = makeValidInput();
+				in.predVx = 1.0e5f;
+				expectFallback(in, L"Extreme predVx == 1e5 must safely fall back to centroid vector");
+			}
+		}
+
 	};
 }

@@ -320,9 +320,16 @@ namespace VideoProcessorTest
 			const int w = 48, h = 32;
 			std::vector<uint8_t> a, b;
 			Frames(w, h, 4.0, 0.0, a, b);
-			Service svc(CpuOnly());
-			Assert::IsFalse(svc.EpochSourceBound());
 			MotionValidity::State validity;
+			Service svc(CpuOnly());
+			struct EpochUnbindGuard
+			{
+				Service* s = nullptr;
+				~EpochUnbindGuard() { if (s) s->SetEpochSource(nullptr); }
+				EpochUnbindGuard(const EpochUnbindGuard&) = delete;
+				EpochUnbindGuard& operator=(const EpochUnbindGuard&) = delete;
+			} epochGuard{ &svc };
+			Assert::IsFalse(svc.EpochSourceBound());
 			svc.SetEpochSource(&validity);
 			Assert::IsTrue(svc.EpochSourceBound());
 			auto waitStored = [&](uint64_t n) {
@@ -412,6 +419,7 @@ namespace VideoProcessorTest
 			BlockingBackend be;
 			svc.SetBackend(&be);
 			std::atomic<bool> setReturned{ false };
+			std::atomic<bool> swapperEntered{ false };
 			std::thread runner;
 			std::thread swapper;
 			struct BackendThreadsGuard
@@ -437,8 +445,15 @@ namespace VideoProcessorTest
 				std::unique_lock<std::mutex> lock(be.m);
 				Assert::IsTrue(be.cv.wait_for(lock, std::chrono::seconds(5), [&] { return be.entered; }), L"the backend was entered");
 			}
-			swapper = std::thread([&] { svc.SetBackend(nullptr); setReturned = true; });
-			std::this_thread::sleep_for(std::chrono::milliseconds(150));
+			swapper = std::thread([&] {
+				swapperEntered.store(true, std::memory_order_release);
+				svc.SetBackend(nullptr);
+				setReturned = true;
+			});
+			for (int i = 0; i < 5000 && !swapperEntered.load(std::memory_order_acquire); ++i)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			Assert::IsTrue(swapperEntered.load(std::memory_order_acquire), L"swapper thread must enter SetBackend");
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
 			const bool returnedWhileInside = setReturned.load() && !be.finished.load();
 			{
 				std::lock_guard<std::mutex> lock(be.m);

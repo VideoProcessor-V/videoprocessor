@@ -109,6 +109,15 @@ namespace VideoProcessorTest
 			return f;
 		}
 
+		struct ScopedPlLogCapture
+		{
+			TargetLutGpuFixture& f;
+			ScopedPlLogCapture(TargetLutGpuFixture& fx, std::string* s) : f(fx) { f.CaptureLog(s); }
+			ScopedPlLogCapture(const ScopedPlLogCapture&) = delete;
+			ScopedPlLogCapture& operator=(const ScopedPlLogCapture&) = delete;
+			~ScopedPlLogCapture() { f.CaptureLog(nullptr); }
+		};
+
 	public:
 		BEGIN_TEST_METHOD_ATTRIBUTE(GuidanceOffIsTodaysFieldBitwise)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
@@ -117,6 +126,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string plLog;
+			ScopedPlLogCapture logScope(fixture, &plLog);
 			const DejudderField none = Run(fixture, true, nullptr);
 			const DejudderField inactive = Run(fixture, true, std::make_shared<CameraModel::GuidanceFrame>());
 			Assert::IsTrue(none.texels == inactive.texels, L"an inactive guidance frame changed the field");
@@ -128,6 +139,7 @@ namespace VideoProcessorTest
 			const DejudderField active = Run(fixture, true, empty, &use);
 			Assert::IsFalse(use.narrowPass || use.e1Pass || use.modelGlobal || use.staticFromModel || use.matcherSkipped);
 			Assert::IsTrue(none.texels == active.texels, L"an active but empty guidance frame changed the field");
+			AssertCleanLibplaceboLog(plLog, "GuidanceOffIsTodaysFieldBitwise");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(NarrowWindowAndE1SkipKeepThePanField)
@@ -137,6 +149,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string plLog;
+			ScopedPlLogCapture logScope(fixture, &plLog);
 			const DejudderField today = Run(fixture, false, nullptr);
 			Dejudder::MotionWarp::CameraGuidanceUse use;
 			const DejudderField guided = Run(fixture, false, PanGuidance(today.blocksX, today.blocksY, true, true), &use);
@@ -156,6 +170,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(trustedToday > 0, L"the full search must trust interior pan blocks (test setup)");
 			Assert::AreEqual(0, differ, L"a guided vector moved more than half a pixel from the full search");
 			Assert::IsTrue(trustedGuided >= trustedToday, L"the guidance lost trusted blocks on a pan");
+			AssertCleanLibplaceboLog(plLog, "NarrowWindowAndE1SkipKeepThePanField");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(ObjectWronglyCalledCameraIsFoundByTheEscalation)
@@ -165,6 +180,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string plLog;
+			ScopedPlLogCapture logScope(fixture, &plLog);
 			const DejudderField today = Run(fixture, true, nullptr);
 			const DejudderField guided = Run(fixture, true, PanGuidance(today.blocksX, today.blocksY, true, true));
 			int objectBlocks = 0, matched = 0;
@@ -182,6 +199,7 @@ namespace VideoProcessorTest
 				std::to_string(matched) + "\n").c_str());
 			Assert::IsTrue(objectBlocks > 0, L"the full search did not trust the object (test setup)");
 			Assert::AreEqual(objectBlocks, matched, L"the escalation lost the object's motion");
+			AssertCleanLibplaceboLog(plLog, "ObjectWronglyCalledCameraIsFoundByTheEscalation");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(CutSkipsTheSearchesAndHolds)
@@ -191,6 +209,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string plLog;
+			ScopedPlLogCapture logScope(fixture, &plLog);
 			auto g = std::make_shared<CameraModel::GuidanceFrame>();
 			g->active = true;
 			g->skipMatcher = true;
@@ -200,6 +220,7 @@ namespace VideoProcessorTest
 			for (int by = 0; by < f.blocksY; ++by)
 				for (int bx = 0; bx < f.blocksX; ++bx)
 					Assert::IsFalse(f.trusted(bx, by), L"a block was trusted across a skipped cut");
+			AssertCleanLibplaceboLog(plLog, "CutSkipsTheSearchesAndHolds");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(ModelAsD1KeepsThePanField)
@@ -209,6 +230,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string plLog;
+			ScopedPlLogCapture logScope(fixture, &plLog);
 			const DejudderField today = Run(fixture, false, nullptr);
 			auto g = std::make_shared<CameraModel::GuidanceFrame>();
 			g->active = true;
@@ -233,6 +256,7 @@ namespace VideoProcessorTest
 				}
 			Assert::IsTrue(trusted > 0, L"the full search must trust interior pan blocks (test setup)");
 			Assert::AreEqual(0, differ, L"the model as D1 changed the pan field");
+			AssertCleanLibplaceboLog(plLog, "ModelAsD1KeepsThePanField");
 		}
 		BEGIN_TEST_METHOD_ATTRIBUTE(StaticFromTheModelKeepsTheStillField)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
@@ -241,6 +265,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string plLog;
+			ScopedPlLogCapture logScope(fixture, &plLog);
 			const DejudderField today = Run(fixture, false, nullptr, nullptr, kW, kH, false, true);
 			auto g = std::make_shared<CameraModel::GuidanceFrame>();
 			g->active = true;
@@ -254,6 +280,7 @@ namespace VideoProcessorTest
 					Assert::AreEqual(today.trusted(bx, by), guided.trusted(bx, by));
 					Assert::IsTrue(std::fabs(guided.vx(bx, by)) <= 0.5f && std::fabs(guided.vy(bx, by)) <= 0.5f, L"a still block moved");
 				}
+			AssertCleanLibplaceboLog(plLog, "StaticFromTheModelKeepsTheStillField");
 		}
 
 		// The low-resolution inner (an input of >= sqrt(2) x 1080 lines searches on the half-size copy):
@@ -265,6 +292,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string plLog;
+			ScopedPlLogCapture logScope(fixture, &plLog);
 			const int w = 768, h = 1600;
 			const DejudderField today = Run(fixture, false, nullptr, nullptr, w, h, true);
 			Dejudder::MotionWarp::CameraGuidanceUse use;
@@ -287,6 +316,7 @@ namespace VideoProcessorTest
 			Logger::WriteMessage(("CAMERA_GPU_GUIDED lowres trusted=" + std::to_string(trusted) + " differ=" + std::to_string(differ) + "\n").c_str());
 			Assert::IsTrue(trusted > 0);
 			Assert::AreEqual(0, differ, L"the inner's guided vectors moved from its full search");
+			AssertCleanLibplaceboLog(plLog, "LowResInnerReceivesTheGuidanceAtItsScale");
 		}
 
 		// J#1 (MC-SEARCH GEM-216): hoisting cg_from_mean(o) once per block under CG_FADE must produce the

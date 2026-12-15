@@ -16,6 +16,7 @@
 #include <VP-V/modules/motion/estimation/NvOpticalFlow.h>
 #include <VP-V/modules/motion/estimation/longpair/LongPairService.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
+#include "NvofProducerFailureSupport.h"
 
 #include <dxgi1_2.h>
 #include <libplacebo/d3d11.h>
@@ -28,133 +29,22 @@
 
 namespace VideoProcessorTest
 {
-	// LS-MO-VEC 7 (MOA-10 = S02 N-12): when may a hardware NVOF test skip? Only when the hardware it needs is missing: nvofapi64.dll
-	// (no NVIDIA driver with the optical flow engine) or an optical flow engine that does not open on the test's device (an older
-	// GPU / driver: NvOpticalFlow::Engine::Open fails). Any OTHER producer error, with the library present and the engine opening,
-	// is a producer regression and FAILS the test (the old tests called RequireOrSkip(false) on any producer error: a green SKIP).
-	// R4 (owner rulings): a missing-hardware skip FAILS CLOSED on a machine that must have the hardware: VP_TEST_REQUIRE_HARDWARE=1
-	// (the owner's local gates), VP_TEST_REQUIRE_GPU=1 or VP_TEST_REQUIRE_ALL=1. HardwarePrerequisites::RequireOrSkip(Kind::Gpu) is
-	// armed only by VP_TEST_REQUIRE_GPU / _ALL, so the rule is applied here, not left to it.
-	namespace NvofProducerFailure
+	namespace
 	{
-		enum class Verdict { SkipNoDriverLibrary, SkipNoEngine, Fail };
-		enum class Outcome { Skipped, FailedHardwareRequired, FailedProducerRegression };
-
-		// The rule, from the two hardware facts (the producer's own error text plays no part: it is what is being judged).
-		inline Verdict Classify(bool driverLibraryPresent, bool engineOpens)
+		struct SessionsResetGuard
 		{
-			if (!driverLibraryPresent)
-				return Verdict::SkipNoDriverLibrary;
-			if (!engineOpens)
-				return Verdict::SkipNoEngine;
-			return Verdict::Fail;
-		}
-
-		// The exit for a verdict on a machine that does (or need not) have the hardware: a regression always fails; missing hardware
-		// fails when the hardware is required, and is a skip otherwise.
-		inline Outcome ExitFor(Verdict verdict, bool hardwareRequired)
-		{
-			if (verdict == Verdict::Fail)
-				return Outcome::FailedProducerRegression;
-			return hardwareRequired ? Outcome::FailedHardwareRequired : Outcome::Skipped;
-		}
-
-		// VP_TEST_REQUIRE_HARDWARE=1 / VP_TEST_REQUIRE_ALL=1 (RequireHardware) or VP_TEST_REQUIRE_GPU=1 (Required(Kind::Gpu)).
-		inline bool HardwareRequired()
-		{
-			return HardwarePrerequisites::RequireHardware() || HardwarePrerequisites::Required(HardwarePrerequisites::Kind::Gpu);
-		}
-
-		// The old rule of these tests (a skip for every producer error), kept as the negative control of the CPU pin.
-		inline bool OldRuleSkips(bool, bool) { return true; }
-		// The old missing-hardware exit (RequireOrSkip(Kind::Gpu)): it failed only under VP_TEST_REQUIRE_GPU / _ALL, never under
-		// VP_TEST_REQUIRE_HARDWARE alone (HardwarePrerequisites::Required).
-		inline bool OldExitFailsUnder(bool requireHardwareOnly, bool requireGpu) { return !requireHardwareOnly && requireGpu; }
-
-		// The library, loaded as NvOpticalFlow.cpp loads it (System32 only).
-		inline bool DriverLibraryPresent()
-		{
-			HMODULE module = LoadLibraryExW(L"nvofapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-			if (!module)
-				return false;
-			FreeLibrary(module);
-			return true;
-		}
-
-		// An engine opened (and closed again) on `device`. Call it only after the test's producer stopped: a second open engine on the
-		// GPU would be counted by NvOpticalFlow::Sessions and could be refused as busy.
-		inline bool EngineOpens(ID3D11Device* device, std::string& why)
-		{
-			if (!device)
-			{
-				why = "no device";
-				return false;
-			}
-			CComPtr<ID3D11DeviceContext> context;
-			device->GetImmediateContext(&context);
-			NvOpticalFlow::Engine probe;
-			if (probe.Open(device, context, 640, 360, NvOpticalFlow::Preset::Fast))
-				return true;
-			why = probe.LastError();
-			return false;
-		}
-
-		inline Verdict Probe(ID3D11Device* device, std::string& why)
-		{
-			if (!DriverLibraryPresent())
-			{
-				why = "nvofapi64.dll not found";
-				return Classify(false, false);
-			}
-			return Classify(true, EngineOpens(device, why));
-		}
-
-		// Where the exit's words go: `fail` must not return normally in a real test (Assert::Fail); `skip` writes the searchable
-		// SKIP-NO-HARDWARE marker. A test of the exit itself passes recorders.
-		struct Reporter
-		{
-			void (*fail)(const std::string& text);
-			void (*skip)(const char* test, const std::string& reason);
+			SessionsResetGuard() { NvOpticalFlow::Sessions::ResetForTest(); }
+			~SessionsResetGuard() { NvOpticalFlow::Sessions::ResetForTest(); }
+			SessionsResetGuard(const SessionsResetGuard&) = delete;
+			SessionsResetGuard& operator=(const SessionsResetGuard&) = delete;
 		};
-		inline void AssertFail(const std::string& text) { Assert::Fail(std::wstring(text.begin(), text.end()).c_str()); }
-		inline void LogSkip(const char* test, const std::string& reason)
+		struct VramUsersResetGuard
 		{
-			Logger::WriteMessage((std::string(HardwarePrerequisites::KindMarker(HardwarePrerequisites::Kind::Gpu)) + " " + test + ": " +
-				reason + "\n").c_str());
-		}
-		inline Reporter TestReporter() { return Reporter{ &AssertFail, &LogSkip }; }
-
-		// The one exit of a hardware test whose hardware or producer failed. Missing hardware: a skip with the searchable marker, or a
-		// FAILURE when the hardware is required (HardwareRequired). The library present and the engine opening: always a failure with
-		// the producer's error (a producer regression, not missing hardware). Returns what it did.
-		inline Outcome SkipOrFail(const char* test, Verdict verdict, const std::string& why, const std::string& producerError,
-			const Reporter& report)
-		{
-			const Outcome outcome = ExitFor(verdict, HardwareRequired());
-			if (outcome == Outcome::FailedProducerRegression)
-				report.fail(std::string(test) + ": producer error with nvofapi64.dll present and the optical flow engine opening on this "
-					"device (a producer regression, not missing hardware): " + producerError);
-			else if (outcome == Outcome::FailedHardwareRequired)
-				report.fail(std::string(test) + ": the optical flow hardware is missing (" + why + ") on a machine that must have it "
-					"(VP_TEST_REQUIRE_HARDWARE / VP_TEST_REQUIRE_GPU / VP_TEST_REQUIRE_ALL = 1): " + producerError);
-			else
-				report.skip(test, "the optical flow engine is not available (" + why + "): " + producerError);
-			return outcome;
-		}
-		inline Outcome SkipOrFail(const char* test, ID3D11Device* device, const std::string& producerError)
-		{
-			std::string why;
-			const Verdict verdict = Probe(device, why);
-			return SkipOrFail(test, verdict, why, producerError, TestReporter());
-		}
-		// No NVIDIA adapter at all: the same fail-closed rule (the library and the engine cannot be there without it).
-		inline bool RequireNvidiaOrSkip(const char* test, bool found)
-		{
-			if (found)
-				return true;
-			SkipOrFail(test, Verdict::SkipNoDriverLibrary, "no NVIDIA adapter", "no NVIDIA adapter", TestReporter());
-			return false;
-		}
+			VramUsersResetGuard() { VpSkeleton::VramUsers::Instance().ResetForTesting(); }
+			~VramUsersResetGuard() { VpSkeleton::VramUsers::Instance().ResetForTesting(); }
+			VramUsersResetGuard(const VramUsersResetGuard&) = delete;
+			VramUsersResetGuard& operator=(const VramUsersResetGuard&) = delete;
+		};
 	}
 
 	// F-36: Renamed from NvofOneEngineGuardTests / SessionTableCountsPerGpuAndFlagsASecondEngine (0 Cpu exemptions).
@@ -165,7 +55,7 @@ namespace VideoProcessorTest
 		{
 			using NvOpticalFlow::Sessions;
 			using NvOpticalFlow::SessionKind;
-			Sessions::ResetForTest();
+			SessionsResetGuard sessionsGuard;
 			Assert::AreEqual(0, Sessions::Open(SessionKind::Engine, 0));
 			Assert::IsTrue(Sessions::AdapterKey(nullptr) == Sessions::kUnknownAdapterKey, L"an unknown adapter has its own key, never 0 (all GPUs)");
 			Sessions::Opened(SessionKind::Engine, 11);
@@ -300,8 +190,8 @@ namespace VideoProcessorTest
 		// (skeleton_vram_users), and a declared one (what the producer and the long-pair service do, RingBytes) is not.
 		TEST_METHOD(AnActiveOpticalFlowUserWithoutADeclarationIsFlaggedAndADeclaredOneIsNot)
 		{
+			VramUsersResetGuard vramGuard;
 			VpSkeleton::VramUsers& users = VpSkeleton::VramUsers::Instance();
-			users.ResetForTesting();
 			int owner = 0;
 			users.MarkActive(&owner, VpSkeleton::kUserLongPair, true);
 			VpSkeleton::VramUsers::Snapshot s = users.Take();
@@ -328,8 +218,8 @@ namespace VideoProcessorTest
 		TEST_METHOD(TheStandingEngineDemandIsNeverShedBeforeLowerTiersAndShortfallIsVisible)
 		{
 			using namespace VpSkeleton;
+			VramUsersResetGuard vramGuard;
 			VramUsers& registry = VramUsers::Instance();
-			registry.ResetForTesting();
 			int owner = 0;
 			// Size everything from the real budget so the numbers do not depend on the headroom constants.
 			GovernorInput probe;
@@ -724,7 +614,7 @@ namespace VideoProcessorTest
 		{
 			using NvOpticalFlow::Sessions;
 			using NvOpticalFlow::SessionKind;
-			Sessions::ResetForTest();
+			SessionsResetGuard sessionsGuard;
 			Sessions::Opened(SessionKind::Engine, 11);
 			Sessions::Opened(SessionKind::Camera, 11);
 			Assert::AreEqual<unsigned long long>(0, Sessions::Violations(), L"Engine + Camera on one GPU: the owner's design, not a violation");
@@ -777,8 +667,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nvidia, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)));
 			const uint64_t gpu = Sessions::AdapterKey(device);
 			Assert::IsTrue(gpu != Sessions::kUnknownAdapterKey, L"the adapter key");
-			Sessions::ResetForTest();
-			VpSkeleton::VramUsers::Instance().ResetForTesting();
+			SessionsResetGuard sessionsGuard;
+			VramUsersResetGuard vramGuard;
 
 			// A textured pair (1920 x 1080 P010 for the producer; the same texture family for the matcher).
 			const int W = 1920, H = 1080, dx = 8, dy = 4, BW = W + 64, BH = H + 64;
@@ -964,8 +854,8 @@ namespace VideoProcessorTest
 				return;
 			CComPtr<ID3D11Device> device;
 			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nvidia, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)));
-			Sessions::ResetForTest();
-			VpSkeleton::VramUsers::Instance().ResetForTesting();
+			SessionsResetGuard sessionsGuard;
+			VramUsersResetGuard vramGuard;
 
 			const int W = 1920, H = 1080, dx = 8, dy = 4, BW = W + 64, BH = H + 64;
 			std::vector<uint8_t> base(static_cast<size_t>(BW) * BH);

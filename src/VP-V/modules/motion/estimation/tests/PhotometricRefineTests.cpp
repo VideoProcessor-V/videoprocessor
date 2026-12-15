@@ -726,5 +726,65 @@ namespace VideoProcessorTest
 			Assert::IsTrue(rClean.status == RefineStatus::Refined && cleanErr < 0.05,
 				L"clean 4K pan must preserve sub-pixel convergence < 0.05 px");
 		}
+
+		// GAP-01 (Batch 3): active-picture [xLo,xHi]x[yLo,yHi] bounds prevent stationary high-contrast matte bars
+		// from bleeding into both direct and binomial-filtered (CSGate) refinement under Bicubic and Bilinear sampling,
+		// and active rects yielding < 4x4 luma taps return SkippedFewPixels.
+		TEST_METHOD(ActivePictureBoundsPreventStationaryMatteBleedAndGuardTinyRect)
+		{
+			const int frameW = 1920, frameH = 1080;
+			const double s = 2.0;
+			const int w = static_cast<int>(frameW / s), h = static_cast<int>(frameH / s);
+			const double tx = 2.5, ty = 0.0;
+			const int barSrc = 200;
+			const int barEng = static_cast<int>(barSrc / s);
+			Rect activePic;
+			activePic.left = 0; activePic.top = barSrc; activePic.right = frameW; activePic.bottom = frameH - barSrc;
+			const Rect fullPic = Pic(frameW, frameH);
+			const std::vector<Wave> waves = MakeWaves(77, s, 90.0);
+
+			auto stampCheckerBars = [&](std::vector<uint8_t>& img) {
+				for (int y = 0; y < h; ++y)
+				{
+					if (y >= barEng && y < h - barEng) continue;
+					for (int x = 0; x < w; ++x)
+						img[static_cast<size_t>(y) * w + x] = (((x / 2) ^ (y / 2)) & 1) ? 235u : 20u;
+				}
+			};
+
+			for (const double noise : { 1.0, 18.0 })
+			{
+				std::vector<uint8_t> A = To8(RenderD(w, h, s, std::vector<Layer>(1, Shifted(waves, 0.0, 0.0)), 1.0, 0.0, 501, noise));
+				std::vector<uint8_t> B = To8(RenderD(w, h, s, std::vector<Layer>(1, Shifted(waves, tx, ty)), 1.0, 0.0, 502, noise));
+				stampCheckerBars(A);
+				stampCheckerBars(B);
+				const LumaPairView view = View8(A, B, w, h, s);
+				const Params start = Translation(tx + 0.7, -0.35);
+
+				for (const RefineInterp interp : { RefineInterp::Bicubic, RefineInterp::Bilinear })
+				{
+					RefineOptions opt;
+					opt.interp = interp;
+					const RefineResult rActive = PhotometricRefine(start, view, activePic, InlierMask(), opt);
+					Assert::IsTrue(rActive.status == RefineStatus::Refined, L"active-picture strip must refine cleanly");
+					const double errActive = std::hypot(rActive.model.h[2] - tx, rActive.model.h[5] - ty);
+					Assert::IsTrue(errActive <= (noise > 10.0 ? 0.20 : 0.06), L"active-picture refinement must recover sub-pixel pan without matte bleed");
+					Assert::IsTrue(rActive.residualAfter < rActive.residualBefore, L"active-picture refinement must lower residual");
+
+					// Same-input negative control: full-frame picture rect lets stationary checkerboard bars pull motion off truth.
+					const RefineResult rFull = PhotometricRefine(start, view, fullPic, InlierMask(), opt);
+					const double errFull = std::hypot(rFull.model.h[2] - tx, rFull.model.h[5] - ty);
+					Assert::IsTrue(rFull.status != RefineStatus::Refined || errFull > errActive + 0.25,
+						L"negative control: unguarded full-frame rect must suffer stationary checkerboard matte pull");
+				}
+
+				// Active rect with < 4x4 luma taps (6x6 source px at s=2.0 -> 3x3 engine taps) returns SkippedFewPixels.
+				Rect tinyPic;
+				tinyPic.left = 0; tinyPic.top = 0; tinyPic.right = 6; tinyPic.bottom = 6;
+				const RefineResult rTiny = PhotometricRefine(start, view, tinyPic, InlierMask(), RefineOptions());
+				Assert::IsTrue(rTiny.status == RefineStatus::SkippedFewPixels,
+					L"active rect with < 4x4 luma taps must return SkippedFewPixels");
+			}
+		}
 	};
 }

@@ -12,6 +12,13 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/modules/motion/estimation/VectorEngine.h>
+#include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
+#include <VP-V/core/QueueWindow.h>
+#include <VP-V/core/VramUsers.h>
+#include <VP-V/core/VramGovernor.h>
+#include <VP-V/modules/motion/consumers/DejudderHistory.h>
+#include <chrono>
+#include <thread>
 #include <VP-V/modules/motion/estimation/EstimateState.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
 #include <VP-V/modules/motion/estimation/MotionRecordPublish.h>
@@ -933,6 +940,279 @@ namespace VectorEngineTest
 			Assert::IsNull(st.LiveBwd());
 			st.dejudderLiveFieldFrom = 42;
 			Assert::IsNull(st.LiveBwd(), L"unverified half-res backward search texture must never masquerade as VerifiedField::bwd");
+		}
+
+		// GAP-14 (Batch 3): DeclareAheadRingVram declares only extra slots beyond slot 0 (ringCap==1 -> 0 extra,
+		// ringCap==2 -> 1 extra, ringCap==3 -> 2 extra), and governor reduction withdraws registration, drops extra
+		// held bytes to 0, and discards MadeHere entries from the bound ring.
+		BEGIN_TEST_METHOD_ATTRIBUTE(AheadRingVramDeclaresExtraSlotsOnlyAndGovernorReductionDropsHeldAndRefuses)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AheadRingVramDeclaresExtraSlotsOnlyAndGovernorReductionDropsHeldAndRefuses)
+		{
+			struct VramUsersResetGuard
+			{
+				VramUsersResetGuard() { VpSkeleton::VramUsers::Instance().ResetForTesting(); }
+				~VramUsersResetGuard() { VpSkeleton::VramUsers::Instance().ResetForTesting(); }
+			} vramReset;
+			struct GovGuard
+			{
+				int tag = 0;
+				~GovGuard() { VpSkeleton::VramUsers::Instance().ClearGovernorPlan(&tag); }
+			} govGuard;
+
+			// Declare SpareHost, QueueWindowBoard, and AheadRings strictly BEFORE VectorEngine so they outlive engine on stack unwind.
+			VpSkeleton::SpareHost spare;
+			VpSkeleton::QueueWindowBoard board;
+			VpMotion::LaneAhead::AheadRing ring1(1);
+			VpMotion::LaneAhead::AheadRing ring2(2);
+			VpMotion::LaneAhead::AheadRing ring3(3);
+
+			VpSkeleton::QueueWindow win{};
+			win.current = 10;
+			win.ahead = 4;
+			win.aheadCompute = 4;
+			win.epoch = 1;
+			board.Publish(win);
+
+			VpMotion::VectorEngine engine;
+			struct EngineSeamUnbindGuard
+			{
+				VpMotion::VectorEngine& e;
+				~EngineSeamUnbindGuard()
+				{
+					e.BindLaneAheadRing(nullptr);
+					e.SetQueueWindowBoard(nullptr);
+				}
+			} seamGuard{ engine };
+
+			engine.SetQueueWindowBoard(&board);
+			engine.NoteFlowSourceSize(1920, 1080);
+			engine.BindLaneAheadForTesting(
+				&spare,
+				[](VpSkeleton::ProductId, uint64_t seq, VpSkeleton::AcquireForm) {
+					VpSkeleton::AcquireResult r;
+					r.status = VpSkeleton::AcquireStatus::Reused;
+					r.source = VpSkeleton::AcquireSource::Memo;
+					r.cpuBytes = static_cast<size_t>(seq);
+					return r;
+				},
+				[](const VpMotion::LaneAhead::EntryKey&, int, const VpSkeleton::AcquireResult&, const VpSkeleton::AcquireResult&) {
+					return 1.0;
+				});
+
+			VpMotion::LaneAhead::Input facts;
+			facts.key = VpMotion::LaneAhead::SpareKey::On;
+			facts.matcherActive = true;
+			facts.requestedDepth = 4;
+			facts.queuedAfterNext = 3;
+			facts.autoAccepted = true;
+
+			// 1. ringCap == 1 -> 0 extra slots declared beyond slot 0.
+			engine.BindLaneAheadRing(&ring1);
+			engine.UpdateLaneAhead(facts, 10, false);
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(engine.AheadRingVramBytes()),
+				L"ringCap==1 must declare 0 extra T1 ahead-ring VRAM bytes beyond slot 0");
+
+			// 2. ringCap == 2 -> 1 extra slot; ringCap == 3 -> 2 extra slots (exact 2x scaling).
+			engine.BindLaneAheadRing(&ring2);
+			engine.UpdateLaneAhead(facts, 10, false);
+			const uint64_t oneExtraSlot = engine.AheadRingVramBytes();
+			Assert::IsTrue(oneExtraSlot > 0, L"ringCap==2 must declare 1 extra slot > 0 bytes");
+
+			engine.BindLaneAheadRing(&ring3);
+			engine.UpdateLaneAhead(facts, 10, false);
+			Assert::AreEqual(static_cast<unsigned long long>(oneExtraSlot * 2u),
+				static_cast<unsigned long long>(engine.AheadRingVramBytes()),
+				L"ringCap==3 must declare exactly 2 extra slots in AheadRingVramBytes()");
+			Assert::IsTrue(engine.LaneAheadRegistered(), L"ahead slot work must be registered before governor reduction");
+
+			// Produce MadeHere entries into ring3 via SpareHost::Fire before governor reduction.
+			spare.NotePresented(10, false);
+			spare.SetBudget(8.0);
+			const VpSkeleton::SpareReport rep = spare.Fire(VpSkeleton::SpareTrigger::PostPresentNoExtras);
+			Assert::IsTrue(rep.outcome == VpSkeleton::SpareOutcome::Ran, L"spare slot must execute registered P3 work");
+			Assert::IsTrue(ring3.Held() > 0 && engine.HasLaneAheadAtRender(11, 12),
+				L"precondition: ring3 holds a MadeHere entry for (11, 12)");
+
+			// 3. Governor reduction withdraws registration, discards MadeHere entries from ring3, and drops held VRAM to 0.
+			auto plan = std::make_shared<VpSkeleton::GovernorPlan>();
+			VpSkeleton::UserGrant g{};
+			g.id = VpSkeleton::kUserMotionMatcher;
+			g.bytes = 0;
+			g.reduced = true;
+			g.shed = true;
+			plan->grants.push_back(g);
+			VpSkeleton::VramUsers::Instance().SetGovernorPlan(&govGuard.tag, plan);
+
+			engine.UpdateLaneAhead(facts, 11, false);
+			Assert::IsFalse(engine.LaneAheadRegistered(), L"governor reduction must withdraw ahead slot registration");
+			Assert::AreEqual(0, ring3.Held(), L"governor reduction must discard MadeHere entries from ring3");
+			Assert::IsFalse(engine.HasLaneAheadAtRender(11, 12), L"governor reduction must clear MadeHere tracking");
+			const VpSkeleton::VramUsers::Snapshot snap = VpSkeleton::VramUsers::Instance().Take();
+			uint64_t matcherHeld = 0;
+			for (const auto& kv : snap.heldById)
+				if (kv.first == VpSkeleton::kUserMotionMatcher)
+					matcherHeld = kv.second;
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(matcherHeld),
+				L"governor reduction must drop ahead-ring held VRAM bytes to 0");
+		}
+
+		// GAP-14 (Batch 3): ReleaseProducerFor and ~VectorEngine call DetachLongPairExecutor(), dropping
+		// longPairService_'s shared_ptr reference to MotionAhead::Producer back to 1.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ProducerReleaseAndDestroyDetachLongPairExecutor)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ProducerReleaseAndDestroyDetachLongPairExecutor)
+		{
+			auto makeSeam = []() {
+				auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
+				seam->job = [](uint64_t, uint64_t) { return true; };
+				seam->longPair = [](const VpLongPair::NvofJob& job, VpLongPair::Field& out, bool& hintBound, std::string&) {
+					hintBound = job.hint && !job.hint->empty();
+					out.gridW = VpLongPair::GridOf(job.w);
+					out.gridH = VpLongPair::GridOf(job.h);
+					const size_t cells = static_cast<size_t>(out.gridW) * out.gridH;
+					out.forward.assign(cells * 2, 0);
+					out.backward.assign(cells * 2, 0);
+					out.forwardCost.assign(cells, 0);
+					out.backwardCost.assign(cells, 0);
+					return true;
+				};
+				return seam;
+			};
+
+			const int w = 48, h = 32;
+			const std::vector<uint8_t> lumaA(static_cast<size_t>(w) * h, 90u), lumaB(lumaA.size(), 100u);
+			VpLongPair::HintField hint;
+			hint.cellPx = 8;
+			hint.gridW = (w + 7) / 8;
+			hint.gridH = (h + 7) / 8;
+			hint.vx.assign(static_cast<size_t>(hint.gridW) * hint.gridH, 1.0f);
+			hint.vy.assign(hint.vx.size(), 0.0f);
+
+			// 1. ReleaseProducerFor(&hostA) detaches longPairService_ executor and drops producer.use_count() back to 1.
+			{
+				int hostA = 0;
+				auto producer = std::make_shared<MotionAhead::Producer>();
+				struct StopGuard { MotionAhead::Producer* p; ~StopGuard() { if (p) p->Stop(); } } stopGuard{ producer.get() };
+				Assert::IsTrue(producer->StartForTest(makeSeam()));
+
+				VpMotion::VectorEngine engine(&hostA);
+				engine.PublishProducer(producer);
+				uint64_t ticket = 0;
+				Assert::IsTrue(engine.SubmitLongPairPlanes(lumaA.data(), lumaB.data(), w, h, &hint, ticket) ==
+					VpMotion::LongPairResult::Accepted, L"live StartForTest producer must accept SubmitLongPairPlanes");
+				VpLongPair::Result res;
+				bool taken = false;
+				for (int i = 0; i < 400 && !taken; ++i)
+				{
+					taken = engine.TakeLongPair(ticket, res);
+					if (!taken) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				Assert::IsTrue(taken && res.ok, L"long-pair job must complete on StartForTest worker");
+				Assert::IsTrue(producer.use_count() >= 3,
+					L"precondition: local + engine.motionProducer + longPairService_ executor hold shared_ptr references");
+
+				Assert::IsTrue(VpMotion::VectorEngine::ReleaseProducerFor(&hostA));
+				Assert::AreEqual(1L, producer.use_count(),
+					L"ReleaseProducerFor must detach longPairService_ executor so producer.use_count() drops to 1");
+				uint64_t ticketAfter = 0;
+				Assert::IsTrue(engine.SubmitLongPairPlanes(lumaA.data(), lumaB.data(), w, h, &hint, ticketAfter) ==
+					VpMotion::LongPairResult::Unavailable);
+			}
+
+			// 2. ~VectorEngine() detaches longPairService_ executor and drops producer2.use_count() back to 1.
+			{
+				int hostB = 0;
+				auto producer2 = std::make_shared<MotionAhead::Producer>();
+				struct StopGuard { MotionAhead::Producer* p; ~StopGuard() { if (p) p->Stop(); } } stopGuard{ producer2.get() };
+				Assert::IsTrue(producer2->StartForTest(makeSeam()));
+				{
+					VpMotion::VectorEngine engine2(&hostB);
+					engine2.PublishProducer(producer2);
+					uint64_t ticket = 0;
+					Assert::IsTrue(engine2.SubmitLongPairPlanes(lumaA.data(), lumaB.data(), w, h, &hint, ticket) ==
+						VpMotion::LongPairResult::Accepted);
+					VpLongPair::Result res;
+					for (int i = 0; i < 400 && !engine2.TakeLongPair(ticket, res); ++i)
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					Assert::IsTrue(producer2.use_count() >= 3);
+				}
+				Assert::AreEqual(1L, producer2.use_count(),
+					L"~VectorEngine() must detach longPairService_ executor and release motionProducer so use_count() drops to 1");
+			}
+		}
+
+		// GAP-14 (Batch 3): RunDejudderEstimate self-invalidation live-ahead preservation predicate and refreshed
+		// epoch handoff into VectorEngine::Estimate (stale pre-invalidation epoch rejected vs refreshed epoch served).
+		BEGIN_TEST_METHOD_ATTRIBUTE(ShouldPreserveLiveAheadAfterInvalidateControlsSelfInvalidatedEpochRefresh)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ShouldPreserveLiveAheadAfterInvalidateControlsSelfInvalidatedEpochRefresh)
+		{
+			// 1. Live-ahead preservation predicate across forget-only vs resource-releasing invalidations.
+			Assert::IsTrue(VpMotion::ShouldPreserveLiveAheadAfterInvalidate(false, true, 12, true, 11),
+				L"forget-only self-invalidation must preserve live C strictly after B");
+			Assert::IsFalse(VpMotion::ShouldPreserveLiveAheadAfterInvalidate(true, true, 12, true, 11),
+				L"resource-releasing invalidation must not preserve live ahead payload");
+			Assert::IsFalse(VpMotion::ShouldPreserveLiveAheadAfterInvalidate(false, false, 12, true, 11));
+			Assert::IsFalse(VpMotion::ShouldPreserveLiveAheadAfterInvalidate(false, true, 11, true, 11),
+				L"liveAheadSeq <= nextSeq must not be preserved");
+			Assert::IsFalse(VpMotion::ShouldPreserveLiveAheadAfterInvalidate(false, true, 12, false, 11));
+
+			// 2. Self-invalidation epoch refresh before VectorEngine::Estimate: passing pre-invalidation shadow epoch
+			//    drops the newly estimated pair as stale, whereas refreshing to motionValidity.Epoch() records and serves it.
+			struct MinimalMatcher
+			{
+				struct Use
+				{
+					bool modelGlobal = false, staticFromModel = false, matcherSkipped = false, narrowPass = false,
+						e1Pass = false, fadeNormalised = false, narrowDroppedEngine = false, e1DroppedEngine = false;
+					const char* rejected = "";
+					const char* gpuNotApplied = "";
+				};
+				void SetCameraGuidance(const std::shared_ptr<const CameraModel::GuidanceFrame>&) {}
+				Use CameraGuidanceUsed() const { return Use{}; }
+				pl_tex CameraGuidanceCounts() const { return nullptr; }
+			};
+			struct MinimalView : VpMotion::IMatcherView
+			{
+				pl_tex field = nullptr;
+				uint64_t from = 0;
+				pl_tex LiveField() const override { return field; }
+				uint64_t LiveFieldFrom() const override { return from; }
+				bool MatcherGlobalFromEngine() const override { return false; }
+			};
+
+			pl_tex_t liveTex{};
+			liveTex.params.w = 32;
+			liveTex.params.h = 18;
+			MinimalView view;
+			view.field = &liveTex;
+			view.from = 10;
+			MinimalMatcher matcher;
+			VpMotion::VectorEngine engine;
+			struct ViewGuard { VpMotion::VectorEngine& e; ~ViewGuard() { e.BindMatcher(nullptr); } } viewGuard{ engine };
+			engine.BindMatcher(&view);
+
+			const uint64_t staleShadowEpoch = engine.motionValidity.Epoch();
+			engine.motionValidity.Invalidate(MotionValidity::Cause::SettingsChange);
+			const uint64_t refreshedEpoch = engine.motionValidity.Epoch();
+			Assert::AreNotEqual(staleShadowEpoch, refreshedEpoch);
+
+			// Negative control (pre-fix stale shadow epoch): Estimate succeeds but NoteEstimated drops it as stale.
+			Assert::IsTrue(engine.Estimate(10, 11, false, 24.0, staleShadowEpoch, false, matcher,
+				[]() { return true; }, [](const FallbackCatalog::Decision&) {}));
+			VpMotion::VerifiedField vf{};
+			Assert::IsFalse(engine.FieldOf(11, vf),
+				L"negative control: unrefreshed pre-invalidation shadow epoch prevents FieldOf from serving (10, 11)");
+
+			// Refreshed epoch (Batch-3 RunDejudderEstimate fix): Estimate records and serves (10, 11) in the new epoch.
+			Assert::IsTrue(engine.Estimate(10, 11, false, 24.0, refreshedEpoch, false, matcher,
+				[]() { return true; }, [](const FallbackCatalog::Decision&) {}));
+			Assert::IsTrue(engine.FieldOf(11, vf) && vf.pairFrom == 10 && vf.pairTo == 11,
+				L"refreshed post-invalidation epoch records (10, 11) cleanly for downstream consumers");
 		}
 	};
 }

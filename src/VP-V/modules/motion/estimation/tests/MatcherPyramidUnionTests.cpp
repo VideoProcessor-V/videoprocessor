@@ -355,8 +355,16 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			struct PlLogGuard
+			{
+				TargetLutGpuFixture& f;
+				PlLogGuard(TargetLutGpuFixture& fx, std::string* s) : f(fx) { f.CaptureLog(s); }
+				~PlLogGuard() { f.CaptureLog(nullptr); }
+			} logGuard(fixture, &log);
 			RunLeg(fixture, false);
 			RunLeg(fixture, true);
+			AssertCleanLibplaceboLog(log, "MatcherPyramidIsServedThroughTheSkeleton");
 		}
 	};
 }

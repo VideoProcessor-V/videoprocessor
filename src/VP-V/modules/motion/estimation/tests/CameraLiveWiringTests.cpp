@@ -16,6 +16,14 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/core/FrameAnalysisStore.h>
+#include <VP-V/core/ProductGraph.h>
+#include <VP-V/core/ProductSlots.h>
+#include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/VramUsers.h>
+#include <VP-V/core/hub/ExtensionHub.h>
+#include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
+#include <VP-V/modules/motion/estimation/OpticalFlowTrust.h>
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
@@ -27,10 +35,18 @@
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.h>
 #include <VP-V/modules/motion/estimation/global_model/link/GuidanceAdapter.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
+#include <d3d11.h>
 #include <libplacebo/d3d11.h>
 #include <libplacebo/log.h>
 
 #include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <fstream>
 #include <functional>
@@ -273,10 +289,25 @@ namespace CameraLiveWiringTestsNs
 	// A libplacebo test device (WARP unless VP_TEST_GPU=hardware, ExtendedRangeGpuProbe::TestDeviceParams) for the GPU-category tests.
 	struct TestDevice
 	{
+		std::string capturedLog;
 		pl_log log = nullptr;
 		pl_d3d11 d3d11 = nullptr;
+		static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+		{
+			if (!priv || !msg || level > PL_LOG_WARN)
+				return;
+			auto* out = static_cast<std::string*>(priv);
+			*out += msg;
+			*out += '\n';
+		}
 		~TestDevice()
 		{
+			if (log)
+			{
+				pl_log_params off{};
+				off.log_level = PL_LOG_NONE;
+				pl_log_update(log, &off);
+			}
 			if (d3d11)
 				pl_d3d11_destroy(&d3d11);
 			if (log)
@@ -285,13 +316,16 @@ namespace CameraLiveWiringTestsNs
 		bool Create()
 		{
 			pl_log_params lp{};
-			lp.log_level = PL_LOG_NONE;
+			lp.log_level = PL_LOG_WARN;
+			lp.log_cb = &OnPlLog;
+			lp.log_priv = &capturedLog;
 			log = pl_log_create(PL_API_VER, &lp);
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
 			d3d11 = log ? pl_d3d11_create(log, &dp) : nullptr;
 			return d3d11 != nullptr;
 		}
 		pl_gpu Gpu() const { return d3d11 ? d3d11->gpu : nullptr; }
+		const std::string& CapturedLog() const { return capturedLog; }
 	};
 
 	// The camera-labels line (CameraLink::LabelFillStatusLine) and its three fit-field read-miss causes.
@@ -871,6 +905,759 @@ namespace VideoProcessorTest
 					Assert::IsTrue(Has(dejudderRig.Lines(RE::StatusKind::Lines), p),
 						L"negative control: camera_use_dejudder=on DOES build P8 GPU label producer/fill");
 			}
+			const std::string warnMsg = "libplacebo logged a warning or error: " + device.CapturedLog();
+			Assert::IsTrue(device.CapturedLog().empty(), std::wstring(warnMsg.begin(), warnMsg.end()).c_str());
+		}
+
+		// GAP-06 (Batch 3, WARP GPU): full CameraExtension + ExtensionHub IExternalDemand + SkeletonMemo wiring
+		// with camera_ahead_fit=on + camera_model_overlay=labels:
+		//   (a) HasOwnerFill(kP8CameraLabels, Gpu) == true while live; memo->Acquire(kP8CameraLabels, seq, Gpu) succeeds
+		//       on BOTH ahead/on-time frames (onTimeLabelProducer) and bridge/gap frames (labelProducer) with distinct
+		//       60x34 GPU pl_tex handles, then resizes mid-stream to 80x45 with resolved 80x45 pl_tex and zero VramUsers leak;
+		//   (b) "camera ahead retention" (kSealLag = 6) retains [seq, seq + 5] across ReleaseAfter and evicts at seq + 6;
+		//   (c) Multi-host kP8CameraLabels GPU OwnerFill ref-counting keeps OwnerFill registered when host B tears down
+		//       while host A remains live, and unregisters when host A tears down.
+		BEGIN_TEST_METHOD_ATTRIBUTE(AheadAndBridgeGpuP8AcquireMidStreamResizeRetentionAndMultiHostRefCountOnWarp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AheadAndBridgeGpuP8AcquireMidStreamResizeRetentionAndMultiHostRefCountOnWarp)
+		{
+			struct HubResetGuard
+			{
+				HubResetGuard() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); }
+				~HubResetGuard() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); }
+			} hubGuard;
+
+			struct VramUsersResetGuard
+			{
+				VramUsersResetGuard() { VpSkeleton::VramUsers::Instance().ResetForTesting(); }
+				~VramUsersResetGuard() { VpSkeleton::VramUsers::Instance().ResetForTesting(); }
+			} vramGuard;
+
+			auto cameraModelVramBytes = []() -> uint64_t {
+				const VpSkeleton::VramUsers::Snapshot snap = VpSkeleton::VramUsers::Instance().Take();
+				for (const auto& kv : snap.heldById)
+					if (kv.first == VpSkeleton::kUserCameraModel)
+						return kv.second;
+				return 0;
+			};
+			auto cameraModelUnpopulated = []() -> bool {
+				const VpSkeleton::VramUsers::Snapshot snap = VpSkeleton::VramUsers::Instance().Take();
+				for (uint16_t id : snap.unpopulated)
+					if (id == VpSkeleton::kUserCameraModel)
+						return true;
+				return false;
+			};
+
+			TestDevice device;
+			Assert::IsTrue(device.Create(), L"Could not create the libplacebo test device (WARP unless VP_TEST_GPU=hardware)");
+			pl_gpu gpu = device.Gpu();
+
+			struct AheadPairMemo : VpMotion::IFlowTrustMemo
+			{
+				int engineW = 0, engineH = 0, gridW = 0, gridH = 0;
+				double toSource = 4.0;
+				std::vector<int16_t> fwd, bwd;
+				std::vector<uint8_t> cost;
+				mutable std::map<uint32_t, std::vector<float>> memo;
+
+				void Configure(int srcGridW, int srcGridH, double sxSourcePx)
+				{
+					gridW = srcGridW;
+					gridH = srcGridH;
+					engineW = srcGridW * 4;
+					engineH = srcGridH * 4;
+					toSource = 4.0;
+					memo.clear();
+					const size_t cells = static_cast<size_t>(gridW) * static_cast<size_t>(gridH);
+					const int16_t rawDx = static_cast<int16_t>(std::lround(sxSourcePx / toSource * 32.0));
+					fwd.assign(cells * 2u, 0);
+					bwd.assign(cells * 2u, 0);
+					for (size_t i = 0; i < cells; ++i)
+					{
+						fwd[i * 2u] = rawDx;
+						bwd[i * 2u] = static_cast<int16_t>(-rawDx);
+					}
+					cost.assign(cells, 10u);
+				}
+
+				const float* CellTrust(float tol) const override
+				{
+					uint32_t bits = 0;
+					std::memcpy(&bits, &tol, sizeof(bits));
+					auto it = memo.find(bits);
+					if (it != memo.end())
+						return it->second.empty() ? nullptr : it->second.data();
+					std::vector<float> blockCost, cellError, trust;
+					const int blockPx = MotionAhead::Flow::kBlockPx;
+					const int blocksX = (engineW + blockPx - 1) / blockPx;
+					const int blocksY = (engineH + blockPx - 1) / blockPx;
+					const bool ok =
+						OpticalFlowTrust::CostWeights(cost, gridW, gridH, NvOpticalFlow::Engine::Grid, blockPx, blocksX, blocksY, blockCost) &&
+						OpticalFlowTrust::FbError(fwd, bwd, gridW, gridH, NvOpticalFlow::Engine::Grid, cellError) &&
+						OpticalFlowTrust::CellTrust(blockCost, blocksX, blocksY, cellError, gridW, gridH, NvOpticalFlow::Engine::Grid, blockPx, tol, trust);
+					auto& slot = memo[bits];
+					if (ok)
+						slot = std::move(trust);
+					return slot.empty() ? nullptr : slot.data();
+				}
+
+				VpMotion::FlowView View(uint64_t seq) const
+				{
+					VpMotion::FlowView v;
+					v.trustMemo = this;
+					v.from = seq - 1;
+					v.to = seq;
+					v.gridW = gridW;
+					v.gridH = gridH;
+					v.blockSize = 16.0;
+					v.blockSizeY = 16.0;
+					v.rawForward = fwd.data();
+					v.rawBackward = bwd.data();
+					v.forwardCost = cost.data();
+					v.backwardCost = cost.data();
+					v.rawUnitsPerEnginePx = 32.0;
+					v.enginePxToSource = toSource;
+					v.enginePxToSourceY = toSource;
+					v.cellEnginePx = 4;
+					v.engineW = engineW;
+					v.engineH = engineH;
+					return v;
+				}
+			};
+
+			struct WarpCameraEngine : VpMotion::IVectorEngine
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex seedFwd = nullptr;
+				pl_tex seedBwd = nullptr;
+				int seedGridW = 0;
+				int seedGridH = 0;
+				uint64_t latest = 0;
+				uint64_t aheadMinSeq = 3;
+				uint64_t aheadMaxSeq = 4;
+				AheadPairMemo aheadPair;
+
+				explicit WarpCameraEngine(pl_gpu g) : gpu(g) {}
+				~WarpCameraEngine() { ReleaseTextures(); }
+
+				void ReleaseTextures()
+				{
+					if (gpu && seedFwd)
+						pl_tex_destroy(gpu, &seedFwd);
+					if (gpu && seedBwd)
+						pl_tex_destroy(gpu, &seedBwd);
+				}
+
+				pl_tex MakePanTex(int w, int h, float vx)
+				{
+					pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+						static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_HOST_READABLE));
+					Assert::IsNotNull(fmt, L"WARP supports host-readable rgba32f");
+					std::vector<float> texels(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0.0f);
+					for (size_t i = 0; i < static_cast<size_t>(w) * static_cast<size_t>(h); ++i)
+					{
+						texels[i * 4u + 0u] = vx;
+						texels[i * 4u + 1u] = 0.0f;
+						texels[i * 4u + 2u] = 0.5f;
+						texels[i * 4u + 3u] = 1.0f;
+					}
+					pl_tex_params tp{};
+					tp.w = w;
+					tp.h = h;
+					tp.format = fmt;
+					tp.sampleable = true;
+					tp.host_writable = true;
+					tp.host_readable = true;
+					pl_tex t = pl_tex_create(gpu, &tp);
+					Assert::IsNotNull(t);
+					pl_tex_transfer_params up{};
+					up.tex = t;
+					up.ptr = texels.data();
+					Assert::IsTrue(pl_tex_upload(gpu, &up));
+					return t;
+				}
+
+				void SetResolution(int gw, int gh, float panPx = 4.0f)
+				{
+					ReleaseTextures();
+					seedGridW = gw;
+					seedGridH = gh;
+					seedFwd = MakePanTex(gw, gh, panPx);
+					seedBwd = MakePanTex(gw, gh, -panPx);
+					aheadPair.Configure(gw, gh, static_cast<double>(panPx));
+				}
+
+				uint64_t LatestVerifiedFieldSeq() const override { return latest; }
+				uint64_t FieldEra() const override { return 1; }
+				bool FieldOf(uint64_t, VpMotion::VerifiedField&) const override { return false; }
+				float FieldScale() const override { return 1.0f; }
+				bool SeedFieldOf(uint64_t seq, VpMotion::SeedField& out) const override
+				{
+					out = VpMotion::SeedField();
+					if (seq == 0 || seq > latest || !seedFwd || !seedBwd)
+						return false;
+					out.seq = seq;
+					out.pairFrom = seq - 1;
+					out.pairTo = seq;
+					out.fwd = seedFwd;
+					out.bwd = seedBwd;
+					out.gridW = seedGridW;
+					out.gridH = seedGridH;
+					out.blockSize = 16;
+					out.scaleToSourcePx = 1.0f;
+					out.sourceGridW = seedGridW;
+					out.sourceGridH = seedGridH;
+					out.sadTrustMax = 3.0f;
+					out.weightPenalty = 6.0f;
+					out.consistencyPx = 1.5f;
+					return true;
+				}
+				bool GlobalFromEngine() const override { return false; }
+				bool EngineGlobal(uint64_t, VpMotion::GlobalVec&) const override { return false; }
+				bool PairSpansSlip(uint64_t, uint64_t) const override { return false; }
+				bool FlowIsCpuResident() const override { return false; }
+				bool FlowOf(uint64_t, VpMotion::FlowView&) const override { return false; }
+				bool CameraFlowOf(uint64_t seq, VpMotion::FlowView& v) const override
+				{
+					if (seq < aheadMinSeq || seq > aheadMaxSeq)
+						return false;
+					v = aheadPair.View(seq);
+					return true;
+				}
+				void SetPreEstimateHook(VpMotion::IPreEstimateHook*) override {}
+			};
+
+			struct TestSkeletonDemandModule final : Vpv::Hub::ISkeletonModule, Vpv::Skeleton::IExternalDemand
+			{
+				struct HostLaneState
+				{
+					uint32_t width = 960;
+					uint32_t height = 544;
+					uint64_t generation = 0;
+					std::vector<VpSkeleton::ConsumerDecl> consumers;
+					std::vector<VpSkeleton::ProductId> outside;
+					VpSkeleton::Graph graph;
+					std::shared_ptr<VpSkeleton::SlotTable> table;
+					std::shared_ptr<VpSkeleton::CpuBuffers> p7Bytes;
+					std::shared_ptr<VpSkeleton::CpuBuffers> fieldBytes;
+					std::shared_ptr<VpIndicator::Indicator> indicator;
+					SealObserver sealObs;
+					ExternalLiveFill liveFill;
+					std::unique_ptr<VpSkeleton::SkeletonMemo> memo{ new VpSkeleton::SkeletonMemo() };
+				};
+
+				mutable std::mutex mu;
+				std::map<const void*, std::shared_ptr<HostLaneState>> hosts;
+				bool hasP8OwnerFill = false;
+				VpSkeleton::OwnerFill p8OwnerFill;
+
+				const char* Name() const override { return "test_skeleton_demand"; }
+				void* Query(const char* iid) override
+				{
+					if (iid && std::strcmp(iid, Vpv::Skeleton::kExternalDemandQueryId) == 0)
+						return static_cast<Vpv::Skeleton::IExternalDemand*>(this);
+					return nullptr;
+				}
+
+				std::shared_ptr<HostLaneState> EnsureHostLocked(const void* host)
+				{
+					auto& sp = hosts[host];
+					if (!sp)
+					{
+						sp = std::make_shared<HostLaneState>();
+						sp->memo->SetHost(host);
+						sp->memo->SetRenderThread(std::this_thread::get_id());
+						if (hasP8OwnerFill)
+						{
+							sp->memo->ReplaceOwnerFill(VpSkeleton::kP8CameraLabels, VpSkeleton::AcquireForm::Gpu,
+								VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP8CameraLabels), p8OwnerFill);
+						}
+					}
+					return sp;
+				}
+
+				void SetHostDims(const void* host, uint32_t w, uint32_t h)
+				{
+					std::lock_guard<std::mutex> lk(mu);
+					auto sp = EnsureHostLocked(host);
+					sp->width = w;
+					sp->height = h;
+				}
+
+				VpSkeleton::SkeletonMemo* MemoOf(const void* host)
+				{
+					std::lock_guard<std::mutex> lk(mu);
+					return EnsureHostLocked(host)->memo.get();
+				}
+
+				void SetExternalDemand(const void* host, const void*, const std::vector<VpSkeleton::ConsumerDecl>& consumers,
+					const std::vector<VpSkeleton::ProductId>& publishedOutside) override
+				{
+					std::lock_guard<std::mutex> lk(mu);
+					auto sp = EnsureHostLocked(host);
+					sp->consumers = consumers;
+					sp->outside = publishedOutside;
+					VpSeal::FrameSeal* seal = ResyncExtension::SealFor(host);
+					sp->indicator = seal ? seal->Current() : std::make_shared<VpIndicator::Indicator>(1, 256);
+
+					VpSkeleton::GraphSettings gs;
+					gs.dims.width = sp->width;
+					gs.dims.height = sp->height;
+					gs.renderAhead = CameraLink::CameraLane::kSealLag;
+					gs.laneLead = 2;
+					gs.queueDepth = 16;
+					gs.ofaPresent = false;
+					sp->graph = VpSkeleton::BuildGraph(VpSkeleton::SkeletonProducts(), consumers, gs);
+					Assert::IsTrue(sp->graph.valid, L"on-time skeleton graph with camera ahead retention builds cleanly");
+					sp->table = std::make_shared<VpSkeleton::SlotTable>(sp->graph);
+					const VpSkeleton::Node* p7 = sp->table->NodeOf(VpSkeleton::kP7CameraFit);
+					const VpSkeleton::Node* pf = sp->table->NodeOf(VpSkeleton::kCameraFitField);
+					Assert::IsNotNull(p7);
+					Assert::IsNotNull(pf);
+					sp->p7Bytes = std::make_shared<VpSkeleton::CpuBuffers>(*p7);
+					sp->fieldBytes = std::make_shared<VpSkeleton::CpuBuffers>(*pf);
+					++sp->generation;
+					// Warm-up frame 0 upstream markers so seq=1 lag-1 ancestors exist.
+					PublishUpstreamNoLock(*sp, 0, true);
+				}
+
+				void ClearExternalDemand(const void* host, const void*) override
+				{
+					std::lock_guard<std::mutex> lk(mu);
+					auto it = hosts.find(host);
+					if (it != hosts.end() && it->second)
+					{
+						it->second->table.reset();
+						it->second->p7Bytes.reset();
+						it->second->fieldBytes.reset();
+						++it->second->generation;
+					}
+				}
+
+				VpSkeleton::LaneLease LeaseFor(const void* host, VpSkeleton::ProductId product) override
+				{
+					std::lock_guard<std::mutex> lk(mu);
+					auto it = hosts.find(host);
+					VpSkeleton::LaneLease l;
+					if (it == hosts.end() || !it->second || !it->second->table)
+						return l;
+					const auto& sp = it->second;
+					l.hold = sp->table;
+					l.table = sp->table.get();
+					l.bytes = product == VpSkeleton::kP7CameraFit ? sp->p7Bytes.get()
+						: (product == VpSkeleton::kCameraFitField ? sp->fieldBytes.get() : nullptr);
+					l.indicator = sp->indicator.get();
+					l.generation = sp->generation;
+					return l;
+				}
+
+				VpSkeleton::SkeletonMemo::Registration RegisterOwnerFill(VpSkeleton::ProductId id, VpSkeleton::AcquireForm form,
+					const std::string& unit, VpSkeleton::OwnerFill fill) override
+				{
+					std::lock_guard<std::mutex> lk(mu);
+					if (id == VpSkeleton::kP8CameraLabels && form == VpSkeleton::AcquireForm::Gpu)
+					{
+						hasP8OwnerFill = true;
+						p8OwnerFill = fill;
+					}
+					auto reg = VpSkeleton::SkeletonMemo::Registration::Registered;
+					for (auto& kv : hosts)
+						if (kv.second && kv.second->memo)
+							reg = kv.second->memo->RegisterOwnerFill(id, form, unit, fill);
+					return reg;
+				}
+
+				VpSkeleton::SkeletonMemo::Registration ReplaceOwnerFill(VpSkeleton::ProductId id, VpSkeleton::AcquireForm form,
+					const std::string& unit, VpSkeleton::OwnerFill fill) override
+				{
+					std::lock_guard<std::mutex> lk(mu);
+					const bool had = hasP8OwnerFill;
+					if (id == VpSkeleton::kP8CameraLabels && form == VpSkeleton::AcquireForm::Gpu)
+					{
+						hasP8OwnerFill = true;
+						p8OwnerFill = fill;
+					}
+					auto reg = had ? VpSkeleton::SkeletonMemo::Registration::Replaced
+						: VpSkeleton::SkeletonMemo::Registration::Registered;
+					for (auto& kv : hosts)
+						if (kv.second && kv.second->memo)
+							reg = kv.second->memo->ReplaceOwnerFill(id, form, unit, fill);
+					return reg;
+				}
+
+				bool UnregisterOwnerFill(VpSkeleton::ProductId id, VpSkeleton::AcquireForm form, const std::string& unit) override
+				{
+					std::lock_guard<std::mutex> lk(mu);
+					bool had = false;
+					if (id == VpSkeleton::kP8CameraLabels && form == VpSkeleton::AcquireForm::Gpu)
+					{
+						had = hasP8OwnerFill;
+						hasP8OwnerFill = false;
+						p8OwnerFill = VpSkeleton::OwnerFill();
+					}
+					for (auto& kv : hosts)
+						if (kv.second && kv.second->memo)
+							had = kv.second->memo->UnregisterOwnerFill(id, form, unit) || had;
+					return had;
+				}
+
+				void SetSealObserver(const void* host, SealObserver observer) override
+				{
+					std::lock_guard<std::mutex> lk(mu);
+					EnsureHostLocked(host)->sealObs = std::move(observer);
+				}
+
+				void SetExternalLiveFill(const void* host, ExternalLiveFill fill) override
+				{
+					std::lock_guard<std::mutex> lk(mu);
+					EnsureHostLocked(host)->liveFill = std::move(fill);
+				}
+
+				static void PublishUpstreamNoLock(HostLaneState& st, uint64_t seq, bool warmUp = false)
+				{
+					if (!st.table || !st.indicator)
+						return;
+					for (size_t i = 0; i < st.table->Count(); ++i)
+					{
+						const VpSkeleton::Node& n = st.table->NodeAt(i);
+						if (n.id == VpSkeleton::kP7CameraFit || n.id == VpSkeleton::kCameraFitField ||
+							n.id == VpSkeleton::kP8CameraLabels || n.id == VpSkeleton::kP9CameraSmoothed)
+							continue;
+						VpSkeleton::SlotSet& set = st.table->At(i);
+						if (set.StateOf(seq) != VpSkeleton::SlotState::Empty)
+							continue;
+						VpSkeleton::LaneTicket ticket;
+						if (set.Claim(seq, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &ticket) != VpSkeleton::ClaimResult::Claimed)
+							continue;
+						if (!set.StartWriting(ticket))
+						{
+							set.Abandon(ticket);
+							continue;
+						}
+						VpAncestry::Header& hdr = set.LaneHeader(ticket);
+						VpSkeleton::LaneInputs pins;
+						if (!st.table->LaneAncestors(n.id, seq, hdr, pins))
+						{
+							pins.Unpin();
+							set.Abandon(ticket);
+							Assert::IsTrue(warmUp, L"upstream marker ancestors must resolve");
+							continue;
+						}
+						hdr.honoured = st.indicator->StampOf(seq);
+						set.Publish(ticket);
+						pins.Unpin();
+					}
+				}
+
+				void PublishUpstream(const void* host, uint64_t seq)
+				{
+					std::lock_guard<std::mutex> lk(mu);
+					auto sp = EnsureHostLocked(host);
+					PublishUpstreamNoLock(*sp, seq, false);
+				}
+
+				void SealOnTime(const void* host, uint64_t seq)
+				{
+					std::shared_ptr<HostLaneState> sp;
+					ExternalLiveFill lf;
+					SealObserver obs;
+					{
+						std::lock_guard<std::mutex> lk(mu);
+						sp = EnsureHostLocked(host);
+						lf = sp->liveFill;
+						obs = sp->sealObs;
+					}
+					Assert::IsNotNull(sp->table.get());
+					const VpIndicator::Stamp stamp = sp->indicator->StampOf(seq);
+					const auto& res = sp->table->Resolve(seq, stamp,
+						[&lf](const VpSkeleton::Node& n, uint64_t s, int liveIdx, VpAncestry::Header& hdr, uint32_t missing) -> bool {
+							return lf ? lf(n, s, liveIdx, hdr, missing) : false;
+						});
+					if (obs)
+						obs(seq, res);
+				}
+			};
+
+			auto demandOwner = std::unique_ptr<TestSkeletonDemandModule>(new TestSkeletonDemandModule());
+			TestSkeletonDemandModule* demand = demandOwner.get();
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(demandOwner));
+
+			struct MultiHostDirectory : VpMotion::IVectorEngineDirectory
+			{
+				std::map<const void*, VpMotion::IVectorEngine*> map;
+				VpMotion::IVectorEngine* EngineFor(const void* h) override
+				{
+					const auto it = map.find(h);
+					return it != map.end() ? it->second : nullptr;
+				}
+			} dir;
+
+			TempCfg cfg("[vpv.skeleton]\ncamera_link=report\n[vpv.camera]\ncamera_model=on\ncamera_ahead_fit=on\ncamera_model_overlay=labels\n");
+			CameraExtension ext(cfg.Loader(), [&dir]() -> VpMotion::IVectorEngineDirectory* { return &dir; });
+			ResyncExtension resync;
+
+			FakeRenderer hostA;
+			FakeRenderer hostB;
+			WarpCameraEngine engineA(gpu);
+			WarpCameraEngine engineB(gpu);
+			Tap::SetStore(&hostA, &hostA.store);
+			Tap::SetStore(&hostB, &hostB.store);
+			struct TapCleanup
+			{
+				FakeRenderer* a;
+				FakeRenderer* b;
+				CameraExtension* e;
+				~TapCleanup()
+				{
+					RE::LifecycleFacts fa; fa.host = a; fa.kind = RE::Lifecycle::GpuReleased; e->OnLifecycle(fa);
+					RE::LifecycleFacts fb; fb.host = b; fb.kind = RE::Lifecycle::GpuReleased; e->OnLifecycle(fb);
+					Tap::SetStore(a, nullptr);
+					Tap::SetStore(b, nullptr);
+				}
+			} tapCleanup{ &hostA, &hostB, &ext };
+			engineA.SetResolution(60, 34, 4.0f);
+			engineA.aheadMinSeq = 4;
+			engineA.aheadMaxSeq = 4;
+			engineA.latest = 1;
+			engineB.SetResolution(60, 34, 4.0f);
+			engineB.aheadMinSeq = 100;
+			engineB.aheadMaxSeq = 100;
+			engineB.latest = 1;
+			dir.map[&hostA] = &engineA;
+			dir.map[&hostB] = &engineB;
+
+			demand->SetHostDims(&hostA, 960, 544);
+			demand->SetHostDims(&hostB, 960, 544);
+			VpSkeleton::SkeletonMemo* memoA = demand->MemoOf(&hostA);
+			VpSkeleton::SkeletonMemo* memoB = demand->MemoOf(&hostB);
+			Assert::IsNotNull(memoA);
+			Assert::IsNotNull(memoB);
+
+			auto initHost = [&](FakeRenderer& h) {
+				RE::LifecycleFacts rs;
+				rs.host = &h; rs.kind = RE::Lifecycle::SettingsApplied; rs.subject = "on";
+				resync.OnLifecycle(rs);
+				RE::LifecycleFacts gc;
+				gc.host = &h; gc.kind = RE::Lifecycle::GpuCreated; gc.gpu = gpu;
+				ext.OnLifecycle(gc);
+			};
+			auto beginFrame = [&](FakeRenderer& h, int64_t seq) {
+				RE::IngressContext c;
+				c.host = &h; c.seq = seq; c.queueGeneration = 1; c.stateKey = 0x1000; c.formatKey = 7;
+				c.frameCounter = seq; c.timestamp = seq * 1000; c.ticksPerSecond = 24000; c.measuredRateHz = 24.0;
+				resync.OnIngress(c);
+				RE::FrameContext f;
+				f.host = &h; f.phase = RE::FramePhase::Begin; f.seq = seq;
+				resync.OnFrame(f);
+				Assert::IsFalse(ext.OnFrame(f));
+			};
+			auto waitD3d11ImmediateRetire = [gpu]() {
+				pl_gpu_finish(gpu);
+				if (pl_d3d11 d = pl_d3d11_get(gpu))
+				{
+					ID3D11DeviceContext* imm = nullptr;
+					d->device->GetImmediateContext(&imm);
+					if (imm)
+					{
+						D3D11_QUERY_DESC qd{};
+						qd.Query = D3D11_QUERY_EVENT;
+						ID3D11Query* q = nullptr;
+						if (SUCCEEDED(d->device->CreateQuery(&qd, &q)) && q)
+						{
+							imm->End(q);
+							imm->Flush();
+							BOOL done = FALSE;
+							for (int i = 0; i < 2000; ++i)
+							{
+								if (imm->GetData(q, &done, sizeof(done), 0) == S_OK && done)
+									break;
+								std::this_thread::sleep_for(std::chrono::milliseconds(1));
+							}
+							q->Release();
+						}
+						imm->Release();
+					}
+				}
+			};
+			auto afterRenderFrame = [&](FakeRenderer& h, int64_t seq) {
+				waitD3d11ImmediateRetire();
+				RE::FrameContext f;
+				f.host = &h; f.phase = RE::FramePhase::AfterRender; f.seq = seq;
+				Assert::IsFalse(ext.OnFrame(f));
+				if (CameraLink::CameraLinkCore* core = ext.CoreOf(&h))
+				{
+					if (core->Worker())
+						core->Worker()->WaitIdle();
+					// Second gap poll after D3D11 fence retirement guarantees any pending seed readback clears
+					// m_seedPending and lets PollAhead() submit the next ahead pair before SealOnTime runs.
+					core->OnPostSubmitGap();
+					if (core->Worker())
+						core->Worker()->WaitIdle();
+				}
+			};
+
+			// 1. Bring host A live at 60x34: EnsureLive declares "camera ahead retention" (kSealLag=6) and registers GPU P8 OwnerFill.
+			initHost(hostA);
+			beginFrame(hostA, 1);
+			afterRenderFrame(hostA, 1);
+			Assert::IsTrue(ext.LiveBuilt(&hostA), L"host A live at 60x34");
+			Assert::IsTrue(memoA->HasOwnerFill(VpSkeleton::kP8CameraLabels, VpSkeleton::AcquireForm::Gpu),
+				L"HasOwnerFill(kP8CameraLabels, AcquireForm::Gpu) must be true while live");
+
+			// Verify "camera ahead retention" consumer declaration (kSealLag = 6 for kP7CameraFit and kCameraFitField).
+			std::shared_ptr<TestSkeletonDemandModule::HostLaneState> laneStateA;
+			{
+				std::lock_guard<std::mutex> lk(demand->mu);
+				laneStateA = demand->hosts[&hostA];
+			}
+			Assert::IsNotNull(laneStateA.get());
+			bool foundRetention = false;
+			for (const VpSkeleton::ConsumerDecl& cd : laneStateA->consumers)
+			{
+				if (cd.name != nullptr && std::strcmp(cd.name, "camera ahead retention") == 0)
+				{
+					foundRetention = true;
+					bool hasP7Lag6 = false, hasFieldLag6 = false;
+					for (size_t k = 0; k < cd.count; ++k)
+					{
+						if (cd.consumes[k].product == VpSkeleton::kP7CameraFit && cd.consumes[k].lag == CameraLink::CameraLane::kSealLag)
+							hasP7Lag6 = true;
+						if (cd.consumes[k].product == VpSkeleton::kCameraFitField && cd.consumes[k].lag == CameraLink::CameraLane::kSealLag)
+							hasFieldLag6 = true;
+					}
+					Assert::IsTrue(hasP7Lag6 && hasFieldLag6,
+						L"camera ahead retention declares lag = kSealLag (6) on both kP7CameraFit and kCameraFitField");
+				}
+			}
+			Assert::IsTrue(foundRetention, L"EnsureLive declared 'camera ahead retention' consumer");
+
+			// 2. Bridge/gap frame seq=2 (CameraFlowOf(2) == false -> SeedField readback -> bridge lane -> GapWork -> labelProducer)
+			//    AND ahead-sealed on-time frame seq=4 (CameraFlowOf(4) == true at Frame 3 -> onTimeTable -> onTimeLabelProducer).
+			demand->PublishUpstream(&hostA, 1);
+			demand->PublishUpstream(&hostA, 2);
+			demand->PublishUpstream(&hostA, 3);
+			demand->PublishUpstream(&hostA, 4);
+
+			engineA.latest = 2;
+			beginFrame(hostA, 2);
+			afterRenderFrame(hostA, 2);   // OnPostSubmitGap polls SeedField(2) and fits P7(2)+FitField(2) into bridge lane
+
+			engineA.latest = 3;
+			beginFrame(hostA, 3);         // PollAhead takes CameraFlowOf(4) and submits AheadCopy(4)
+			if (CameraLink::CameraLinkCore* coreA = ext.CoreOf(&hostA))
+				if (coreA->Worker())
+					coreA->Worker()->WaitIdle();   // publishes P7(4)+FitField(4) on-time into laneStateA->table!
+			afterRenderFrame(hostA, 3);   // GapWork produces P8(2) into bridge labelProducer!
+
+			// Seal on-time frame 4 (live-fills P8(4) via onTimeLabelFill -> onTimeLabelProducer) and drive Begin(4).
+			demand->SealOnTime(&hostA, 4);
+			engineA.latest = 4;
+			beginFrame(hostA, 4);
+
+			const VpSkeleton::AcquireResult acqBridge =
+				memoA->Acquire(VpSkeleton::kP8CameraLabels, 2, VpSkeleton::AcquireForm::Gpu);
+			Assert::IsTrue(acqBridge.Ok(), L"memo->Acquire(kP8CameraLabels, 2, Gpu) succeeds for bridge-lane frame");
+			Assert::IsNotNull(acqBridge.gpu.resource);
+			Assert::AreEqual(60u, acqBridge.gpu.width);
+			Assert::AreEqual(34u, acqBridge.gpu.height);
+
+			const VpSkeleton::AcquireResult acqOnTime =
+				memoA->Acquire(VpSkeleton::kP8CameraLabels, 4, VpSkeleton::AcquireForm::Gpu);
+			Assert::IsTrue(acqOnTime.Ok(), L"memo->Acquire(kP8CameraLabels, 4, Gpu) succeeds for ahead-sealed on-time frame");
+			Assert::IsNotNull(acqOnTime.gpu.resource);
+			Assert::AreEqual(60u, acqOnTime.gpu.width);
+			Assert::AreEqual(34u, acqOnTime.gpu.height);
+			Assert::AreNotEqual(acqBridge.gpu.resource, acqOnTime.gpu.resource,
+				L"onTimeLabelProducer and bridge labelProducer own distinct 60x34 GPU pl_tex textures");
+
+			afterRenderFrame(hostA, 4);
+
+			// 3. Verify "camera ahead retention" (kSealLag = 6) slot retention across ReleaseAfter(4..9) and eviction at ReleaseAfter(10).
+			VpSkeleton::SlotSet* p7OnSet = laneStateA->table->Find(VpSkeleton::kP7CameraFit);
+			VpSkeleton::SlotSet* pfOnSet = laneStateA->table->Find(VpSkeleton::kCameraFitField);
+			Assert::IsNotNull(p7OnSet);
+			Assert::IsNotNull(pfOnSet);
+			for (uint64_t rSeq = 4; rSeq < 4 + CameraLink::CameraLane::kSealLag; ++rSeq)
+			{
+				laneStateA->table->ReleaseAfter(rSeq);
+				Assert::IsTrue(p7OnSet->Read(4).kind == VpSkeleton::ReadInfo::Ring,
+					L"kP7CameraFit(4) stays retained across [4, 4 + kSealLag - 1]");
+				Assert::IsTrue(pfOnSet->Read(4).kind == VpSkeleton::ReadInfo::Ring,
+					L"kCameraFitField(4) stays retained across [4, 4 + kSealLag - 1]");
+			}
+			laneStateA->table->ReleaseAfter(4 + CameraLink::CameraLane::kSealLag);
+			Assert::IsTrue(p7OnSet->Read(4).kind != VpSkeleton::ReadInfo::Ring,
+				L"kP7CameraFit(4) evicts once ReleaseAfter reaches seq + kSealLag (10)");
+			Assert::IsTrue(pfOnSet->Read(4).kind != VpSkeleton::ReadInfo::Ring,
+				L"kCameraFitField(4) evicts once ReleaseAfter reaches seq + kSealLag (10)");
+
+			const uint64_t vramAt60x34 = cameraModelVramBytes();
+			Assert::IsTrue(vramAt60x34 > 0, L"kUserCameraModel VRAM bytes declared while 60x34 producers/ring are live");
+			Assert::IsFalse(cameraModelUnpopulated(), L"kUserCameraModel never marked unpopulated");
+
+			// 4. Mid-stream resize 60x34 -> 80x45 (1280x720): EnsureLive releases 60x34 live state and rebuilds at 80x45.
+			demand->SetHostDims(&hostA, 1280, 720);
+			engineA.SetResolution(80, 45, 4.0f);
+			engineA.aheadMinSeq = 7;
+			engineA.aheadMaxSeq = 7;
+			engineA.latest = 5;
+			beginFrame(hostA, 5);   // triggers ReleaseLive + EnsureLive rebuild at 80x45!
+			afterRenderFrame(hostA, 5);
+			Assert::IsTrue(ext.LiveBuilt(&hostA), L"host A rebuilt live at 80x45");
+
+			for (uint64_t u = 1; u <= 7; ++u)
+				demand->PublishUpstream(&hostA, u);
+			engineA.latest = 6;
+			beginFrame(hostA, 6);   // PollAhead takes CameraFlowOf(7) at 80x45
+			if (CameraLink::CameraLinkCore* coreA = ext.CoreOf(&hostA))
+				if (coreA->Worker())
+					coreA->Worker()->WaitIdle();
+			afterRenderFrame(hostA, 6);
+
+			demand->SealOnTime(&hostA, 7);
+			engineA.latest = 7;
+			beginFrame(hostA, 7);
+
+			const VpSkeleton::AcquireResult acqResized =
+				memoA->Acquire(VpSkeleton::kP8CameraLabels, 7, VpSkeleton::AcquireForm::Gpu);
+			Assert::IsTrue(acqResized.Ok(), L"memo->Acquire(kP8CameraLabels, 7, Gpu) succeeds after 60x34 -> 80x45 resize");
+			Assert::IsNotNull(acqResized.gpu.resource);
+			Assert::AreEqual(80u, acqResized.gpu.width, L"resized P8 GPU texture width is 80");
+			Assert::AreEqual(45u, acqResized.gpu.height, L"resized P8 GPU texture height is 45");
+			afterRenderFrame(hostA, 7);
+			Assert::IsFalse(cameraModelUnpopulated(), L"kUserCameraModel stays populated across 60x34 -> 80x45 rebuild");
+
+			// 5. Multi-host kP8CameraLabels GPU OwnerFill ref-counting: host B comes live, tears down -> OwnerFill stays for host A;
+			//    host A tears down -> OwnerFill unregisters and VramUsers returns to 0 bytes.
+			initHost(hostB);
+			beginFrame(hostB, 1);
+			afterRenderFrame(hostB, 1);
+			Assert::IsTrue(ext.LiveBuilt(&hostB), L"host B live alongside host A");
+			Assert::IsTrue(memoA->HasOwnerFill(VpSkeleton::kP8CameraLabels, VpSkeleton::AcquireForm::Gpu));
+			Assert::IsTrue(memoB->HasOwnerFill(VpSkeleton::kP8CameraLabels, VpSkeleton::AcquireForm::Gpu));
+
+			RE::LifecycleFacts relB;
+			relB.host = &hostB; relB.kind = RE::Lifecycle::GpuReleased;
+			ext.OnLifecycle(relB);
+			Assert::IsFalse(ext.LiveBuilt(&hostB), L"host B released");
+			Assert::IsTrue(memoA->HasOwnerFill(VpSkeleton::kP8CameraLabels, VpSkeleton::AcquireForm::Gpu),
+				L"tearing down host B must preserve GPU kP8CameraLabels OwnerFill while host A remains live");
+			Assert::IsTrue(memoA->Acquire(VpSkeleton::kP8CameraLabels, 7, VpSkeleton::AcquireForm::Gpu).Ok(),
+				L"host A can still Acquire kP8CameraLabels GPU view after host B teardown");
+
+			RE::LifecycleFacts relA;
+			relA.host = &hostA; relA.kind = RE::Lifecycle::GpuReleased;
+			ext.OnLifecycle(relA);
+			Assert::IsFalse(ext.LiveBuilt(&hostA), L"host A released");
+			Assert::IsFalse(memoA->HasOwnerFill(VpSkeleton::kP8CameraLabels, VpSkeleton::AcquireForm::Gpu),
+				L"tearing down last live host unregisters GPU kP8CameraLabels OwnerFill");
+			Assert::AreEqual<uint64_t>(0u, cameraModelVramBytes(),
+				L"zero VramUsers kUserCameraModel bytes leaked after resize rebuild and multi-host teardown");
+			Assert::IsFalse(cameraModelUnpopulated(), L"zero dangling active marks on VramUsers after teardown");
+
+			const std::string warnMsg = "libplacebo logged a warning or error: " + device.CapturedLog();
+			Assert::IsTrue(device.CapturedLog().empty(), std::wstring(warnMsg.begin(), warnMsg.end()).c_str());
 		}
 	};
 }

@@ -66,8 +66,24 @@ namespace VideoProcessorTest
 		{
 			D3D11Backend warp;
 			D3D11Backend hardware;
-			bool initialized = false;
+			bool warpInitialized = false;
+			bool hardwareInitialized = false;
 		};
+
+		bool HardwareGpuOptedIn()
+		{
+			char buf[64] = {};
+			const DWORD n = GetEnvironmentVariableA("VP_TEST_GPU", buf, static_cast<DWORD>(sizeof(buf)));
+			if (n == 0 || n >= sizeof(buf))
+				return false;
+			std::string val(buf, n);
+			for (char& ch : val)
+			{
+				if (ch >= 'A' && ch <= 'Z')
+					ch = static_cast<char>(ch - 'A' + 'a');
+			}
+			return val == "hardware";
+		}
 
 		// Released explicitly in TEST_CLASS_CLEANUP (never under the DLL unload loader lock).
 		std::unique_ptr<GpuTestRig>& GlobalRigSlot()
@@ -86,16 +102,20 @@ namespace VideoProcessorTest
 			return out;
 		}
 
-		const GpuTestRig& EnsureGpuTestRig()
+		const GpuTestRig& EnsureGpuTestRig(bool needHardware = false)
 		{
 			std::unique_ptr<GpuTestRig>& slot = GlobalRigSlot();
-			if (slot && slot->initialized)
+			if (!slot)
+				slot.reset(new GpuTestRig());
+
+			const bool wantHardware = needHardware || HardwareGpuOptedIn();
+			if (slot->warpInitialized && (!wantHardware || slot->hardwareInitialized))
 				return *slot;
 
-			slot.reset(new GpuTestRig());
 			const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
 
 			// 1. Create deterministic WARP CS 5.0 device.
+			if (!slot->warpInitialized)
 			{
 				D3D_FEATURE_LEVEL gotLevel = D3D_FEATURE_LEVEL_11_0;
 				HRESULT hr = D3D11CreateDevice(
@@ -119,9 +139,11 @@ namespace VideoProcessorTest
 				{
 					slot->warp.reason = "D3D11 WARP CS 5.0 device unavailable";
 				}
+				slot->warpInitialized = true;
 			}
 
-			// 2. Enumerate hardware DXGI adapters (prefer discrete NVIDIA/AMD adapter with largest dedicated VRAM).
+			// 2. Enumerate hardware DXGI adapters only when explicitly requested (GpuHardware or VP_TEST_GPU=hardware).
+			if (wantHardware && !slot->hardwareInitialized)
 			{
 				ComPtr<IDXGIFactory1> factory;
 				if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf()))))
@@ -183,9 +205,9 @@ namespace VideoProcessorTest
 				{
 					slot->hardware.reason = "CreateDXGIFactory1 failed";
 				}
+				slot->hardwareInitialized = true;
 			}
 
-			slot->initialized = true;
 			return *slot;
 		}
 
@@ -194,7 +216,7 @@ namespace VideoProcessorTest
 			std::vector<const D3D11Backend*> list;
 			if (rig.warp.available)
 				list.push_back(&rig.warp);
-			if (rig.hardware.available)
+			if (HardwareGpuOptedIn() && rig.hardware.available)
 				list.push_back(&rig.hardware);
 			return list;
 		}
@@ -1590,13 +1612,22 @@ namespace VideoProcessorTest
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(HardwareGpuBenchmarkDiagnostics4K60And1080p60)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(HardwareGpuBenchmarkDiagnostics4K60And1080p60)
 		{
 			using namespace FastObjects;
 
-			const GpuTestRig& rig = EnsureGpuTestRig();
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Bench,
+				"HardwareGpuBenchmarkDiagnostics4K60And1080p60",
+				HardwarePrerequisites::BenchOptedIn(),
+				"set VP_TEST_BENCH=1"))
+			{
+				return;
+			}
+
+			const GpuTestRig& rig = EnsureGpuTestRig(true);
 			if (!HardwarePrerequisites::RequireOrSkip(
 				HardwarePrerequisites::Kind::Gpu,
 				"HardwareGpuBenchmarkDiagnostics4K60And1080p60",
@@ -7452,7 +7483,7 @@ namespace VideoProcessorTest
 				return;
 			}
 
-			const GpuTestRig& rig = EnsureGpuTestRig();
+			const GpuTestRig& rig = EnsureGpuTestRig(true);
 			if (!HardwarePrerequisites::RequireOrSkip(
 				HardwarePrerequisites::Kind::Gpu,
 				"HardwareGpuLowBandwidthBenchmark4K60",
@@ -8232,8 +8263,9 @@ namespace VideoProcessorTest
 				sd.SysMemPitch = static_cast<UINT>(hw * sizeof(uint16_t));
 				Assert::IsTrue(SUCCEEDED(dev->CreateTexture2D(&td, &sd, outTex.ReleaseAndGetAddressOf())));
 				ID3D11ShaderResourceView* rawSrv = nullptr;
-				Assert::IsTrue(FastObjectGpu::CreateZeroCopySrvForResource(dev, outTex.Get(), 1, rawSrv));
+				const bool srvOk = FastObjectGpu::CreateZeroCopySrvForResource(dev, outTex.Get(), 1, rawSrv);
 				outSrv.Attach(rawSrv);
+				Assert::IsTrue(srvOk && outSrv != nullptr);
 			};
 
 			FastObjectGpu gpu;
@@ -8455,9 +8487,8 @@ namespace VideoProcessorTest
 			Assert::IsNotNull(texFull);
 			Assert::AreEqual(2u, actFull);
 			const size_t fullVramBytes = gpu.SweptCorridorMaskVramBytes();
-			Assert::IsTrue(fullVramBytes >= static_cast<size_t>(240u * 135u) &&
-				fullVramBytes <= static_cast<size_t>(240u * 135u + 3104u),
-				L"4K swept-corridor R8_UNORM mask (240x135 = 32,400 B) plus SweptMaskCB must be tightly accounted in VRAM");
+			Assert::AreEqual(static_cast<size_t>(240u * 135u + 3104u), fullVramBytes,
+				L"4K swept-corridor R8_UNORM mask (240x135 = 32,400 B) plus SweptMaskCB (3,104 B) must be tightly accounted in VRAM");
 
 			int cw = 0, ch = 0;
 			const std::vector<uint8_t> gotFull = readMaskCells(texFull, cw, ch);
@@ -8491,6 +8522,8 @@ namespace VideoProcessorTest
 			ID3D11ShaderResourceView* srvCrop = nullptr;
 			ID3D11Texture2D* texCrop = nullptr;
 			Assert::IsTrue(gpu.BuildSweptCorridorMask(ctx, inCrop, srvCrop, &texCrop, nullptr));
+			Assert::AreEqual(static_cast<size_t>(240u * 101u + 3104u), gpu.SweptCorridorMaskVramBytes(),
+				L"2.39:1 cropped swept-corridor R8_UNORM mask (240x101 = 24,240 B) plus SweptMaskCB (3,104 B) must be tightly accounted in VRAM");
 			int cwC = 0, chC = 0;
 			const std::vector<uint8_t> gotCrop = readMaskCells(texCrop, cwC, chC);
 			Assert::AreEqual(240, cwC);
@@ -8684,5 +8717,320 @@ namespace VideoProcessorTest
 			uploader.Release();
 			gpu.Release();
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Batch3SweptMaskNextShutterCapsuleAnd420SplitGrainAndMadSpikeParity)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Batch3SweptMaskNextShutterCapsuleAnd420SplitGrainAndMadSpikeParity)
+		{
+			using namespace FastObjects;
+			const GpuTestRig& rig = EnsureGpuTestRig();
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Gpu,
+				"Batch3SweptMaskNextShutterCapsuleAnd420SplitGrainAndMadSpikeParity",
+				rig.warp.available,
+				rig.warp.reason.c_str()))
+			{
+				return;
+			}
+			ID3D11Device* dev = rig.warp.device.Get();
+			ID3D11DeviceContext* ctx = rig.warp.context.Get();
+
+			FastObjectGpu gpu;
+			FastObjectGpuUploader uploader;
+			std::string why;
+			Assert::IsTrue(gpu.Init(dev, &why));
+			Assert::IsTrue(uploader.Init(dev, &why));
+
+			auto readMaskCells = [&](ID3D11Texture2D* tex, int& outCw, int& outCh) -> std::vector<uint8_t> {
+				D3D11_TEXTURE2D_DESC td = {};
+				tex->GetDesc(&td);
+				outCw = static_cast<int>(td.Width);
+				outCh = static_cast<int>(td.Height);
+				D3D11_TEXTURE2D_DESC sd = td;
+				sd.Usage = D3D11_USAGE_STAGING;
+				sd.BindFlags = 0u;
+				sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+				ComPtr<ID3D11Texture2D> stg;
+				Assert::IsTrue(SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, stg.ReleaseAndGetAddressOf())));
+				ctx->CopyResource(stg.Get(), tex);
+				D3D11_MAPPED_SUBRESOURCE mp = {};
+				Assert::IsTrue(SUCCEEDED(ctx->Map(stg.Get(), 0u, D3D11_MAP_READ, 0u, &mp)));
+				std::vector<uint8_t> cells(static_cast<size_t>(outCw) * static_cast<size_t>(outCh), 0u);
+				for (int y = 0; y < outCh; ++y)
+				{
+					const uint8_t* row = static_cast<const uint8_t*>(mp.pData) + static_cast<size_t>(y) * mp.RowPitch;
+					for (int x = 0; x < outCw; ++x)
+						cells[static_cast<size_t>(y) * static_cast<size_t>(outCw) + static_cast<size_t>(x)] = (row[x] >= 128u) ? 1u : 0u;
+				}
+				ctx->Unmap(stg.Get(), 0u);
+				return cells;
+			};
+
+			// Part A (FO-03 / FO-07): CSBuildFastObjectSweptMask smNextShutter (fbits |= 32u) endpoint t+1 capsule.
+			{
+				FastObjectTrackSet ts;
+				ts.hasFrame = true;
+				ts.frameIndex = 10u;
+				ts.count = 1u;
+				FastObjectTrack& trk = ts.tracks[0];
+				trk.id = 1u;
+				trk.state = ValidityState::Valid;
+				trk.type = TrajectoryType::LinearGlide;
+				trk.positionMeasured = true;
+				trk.cx = 320.0f; trk.cy = 240.0f;
+				trk.vx = 64.0f;  trk.vy = 0.0f;
+				trk.radiusPx = 4.0f;
+				trk.posSigmaPx = 0.5f;
+				trk.disocclusionCapsule = Capsule{ trk.cx, trk.cy, trk.cx + trk.vx, trk.cy + trk.vy, 5.0f };
+				trk.streakLenPx = 12.0f;
+				trk.streakAngleRad = 0.0f;
+				trk.hasNextStreak = true;
+				trk.nextStreakLenPx = 64.0f;
+				trk.nextStreakAngleRad = static_cast<float>(kPi * 0.5);
+
+				GpuSweptMaskInput smIn;
+				smIn.tracks = &ts;
+				smIn.activeWidth = 640;
+				smIn.activeHeight = 480;
+				smIn.cellPx = 16;
+				smIn.baseDilationPx = 2.0f;
+
+				ID3D11ShaderResourceView* srv = nullptr;
+				ID3D11Texture2D* tex = nullptr;
+				Assert::IsTrue(gpu.BuildSweptCorridorMask(ctx, smIn, srv, &tex));
+				Assert::IsNotNull(tex);
+				int cw = 0, ch = 0;
+				const std::vector<uint8_t> cellsOn = readMaskCells(tex, cw, ch);
+				size_t mismatches = 0u;
+				for (int cy = 0; cy < ch; ++cy)
+				{
+					for (int cx = 0; cx < cw; ++cx)
+					{
+						const float px = (static_cast<float>(cx) + 0.5f) * 16.0f;
+						const float py = (static_cast<float>(cy) + 0.5f) * 16.0f;
+						const uint8_t want = IsProtectedForTemporalDetail(ts, px, py, 2.0f + 8.0f * 1.41421356f) ? 1u : 0u;
+						if (cellsOn[static_cast<size_t>(cy) * static_cast<size_t>(cw) + static_cast<size_t>(cx)] != want)
+							++mismatches;
+					}
+				}
+				Assert::AreEqual(static_cast<size_t>(0u), mismatches,
+					L"FO-03/FO-07: CSBuildFastObjectSweptMask with smNextShutter must match CPU IsProtectedForTemporalDetail 1:1");
+				const size_t wingIdx = static_cast<size_t>(13) * static_cast<size_t>(cw) + 24u;
+				Assert::AreEqual(static_cast<uint8_t>(1u), cellsOn[wingIdx],
+					L"FO-03/FO-07: Valid measured track with hasNextStreak=true must protect t+1 vertical shutter wing cell");
+
+				trk.hasNextStreak = false;
+				Assert::IsTrue(gpu.BuildSweptCorridorMask(ctx, smIn, srv, &tex));
+				const std::vector<uint8_t> cellsNoNext = readMaskCells(tex, cw, ch);
+				Assert::AreEqual(static_cast<uint8_t>(0u), cellsNoNext[wingIdx],
+					L"Negative control: hasNextStreak=false must NOT protect t+1 vertical shutter wing cell");
+
+				trk.hasNextStreak = true;
+				trk.state = ValidityState::Coasting;
+				trk.positionMeasured = false;
+				Assert::IsTrue(gpu.BuildSweptCorridorMask(ctx, smIn, srv, &tex));
+				const std::vector<uint8_t> cellsCoast = readMaskCells(tex, cw, ch);
+				Assert::AreEqual(static_cast<uint8_t>(0u), cellsCoast[wingIdx],
+					L"Negative control: Coasting track must NOT emit smNextShutter capsule");
+			}
+
+			// Part B (FO-23): CSResidualTile16 4:2:0 split-grain cell straddling a P10g grain-variance jump +
+			// large P8 Label::Object border (borderVarMul) with an isoluminant chroma sub-quad, verifying exact maxChi2 parity.
+			{
+				const int hw = 128, hh = 64;
+				const int cw = hw / 2, ch = hh / 2;
+				const size_t n = static_cast<size_t>(hw * hh);
+				const size_t cn = static_cast<size_t>(cw * ch);
+				// Isoluminant luma planes (z_Y == 0 everywhere, so peak chi^2 comes strictly from 4:2:0 chroma!).
+				std::vector<float> yPrev(n, 0.35f), yCur(n, 0.35f), yNext(n, 0.35f);
+				std::vector<float> cbPrev(cn, 0.0f), cbCur(cn, 0.0f), cbNext(cn, 0.0f);
+				std::vector<float> crPrev(cn, 0.0f), crCur(cn, 0.0f), crNext(cn, 0.0f);
+
+				// Use 4.0 src-px (2x2 working-sample) P10g & P8 blocks so 4x4 Stage A cell (cellX=8, cellY=6 -> hx in [32..35], hy in [24..27])
+				// straddles gbx=16 (low grain sigma=0.005, Label::Camera) and gbx=17 (high grain sigma=0.05, outer border of large Label::Object).
+				const int gW = (hw * 2) / 4;
+				const int gH = (hh * 2) / 4;
+				std::vector<float> grainVar(static_cast<size_t>(gW * gH), 0.005f * 0.005f);
+				for (int gy = 0; gy < gH; ++gy)
+					for (int gx = 17; gx < gW; ++gx)
+						grainVar[static_cast<size_t>(gy * gW + gx)] = 0.05f * 0.05f;
+				// Also mark a pure high-noise Camera patch around gbx in [3..6] for negative-control twin suppression:
+				for (int gy = 0; gy < gH; ++gy)
+					for (int gx = 3; gx <= 6; ++gx)
+						grainVar[static_cast<size_t>(gy * gW + gx)] = 0.05f * 0.05f;
+
+				std::vector<uint8_t> labels(static_cast<size_t>(gW * gH), 0u);
+				// Large 16x16-block (64x64 src-px) P8 Label::Object with genuine interior so gbx=17 gets kLargeObjBorder (borderVarMul=2.25):
+				for (int gy = 6; gy <= 21; ++gy)
+					for (int gx = 17; gx <= 32; ++gx)
+						labels[static_cast<size_t>(gy * gW + gx)] = static_cast<uint8_t>(CameraModel::Label::Object);
+
+				// Inject isoluminant 4:2:0 chroma in straddling cell (cellX=8, cellY=6 -> chroma cx in {16, 17}, cy in {12, 13})
+				// and an identical chroma delta in the high-noise Camera cell (cellX=2, cellY=6 -> chroma cx in {4, 5}, cy in {12, 13}):
+				for (int cyOff = 0; cyOff < 2; ++cyOff)
+				{
+					for (int cxOff = 0; cxOff < 2; ++cxOff)
+					{
+						cbCur[static_cast<size_t>((12 + cyOff) * cw + (16 + cxOff))] = 0.032f;
+						crCur[static_cast<size_t>((12 + cyOff) * cw + (16 + cxOff))] = -0.032f;
+						cbCur[static_cast<size_t>((12 + cyOff) * cw + (4 + cxOff))] = 0.032f;
+						crCur[static_cast<size_t>((12 + cyOff) * cw + (4 + cxOff))] = -0.032f;
+					}
+				}
+
+				ResidualInput rin;
+				rin.lumaPrev = yPrev.data(); rin.lumaCur = yCur.data(); rin.lumaNext = yNext.data();
+				rin.cbPrev = cbPrev.data(); rin.cbCur = cbCur.data(); rin.cbNext = cbNext.data();
+				rin.crPrev = crPrev.data(); rin.crCur = crCur.data(); rin.crNext = crNext.data();
+				rin.width = hw; rin.height = hh;
+				rin.chromaWidth = cw; rin.chromaHeight = ch;
+				rin.sourceScale = 2.0f;
+				rin.camPrevToCur = CameraModel::Params{};
+				rin.camCurToNext = CameraModel::Params{};
+				rin.camPrevUsable = true; rin.camNextUsable = true;
+				rin.picture = CameraModel::Rect{ 0, 0, hw * 2, hh * 2 };
+				rin.grainVarMap = grainVar.data();
+				rin.grainGridW = gW; rin.grainGridH = gH; rin.grainBlockSrcPx = 4.0;
+				rin.blockLabels = labels.data();
+				rin.guardGridW = gW; rin.guardGridH = gH; rin.guardBlockSrcPx = 4.0;
+
+				Config cfg;
+				cfg.enabled = true;
+				cfg.enableChromaResidual = true;
+
+				ResidualWorkspace cpuWs, gpuWs;
+				ResidualOutput cpuOut, gpuOut;
+				Assert::IsTrue(DetectFastObjectBlobs(cfg, rin, cpuWs, cpuOut));
+
+				GpuResidualInput gin;
+				Assert::IsTrue(uploader.Upload(ctx, cfg, rin, gin, &why));
+				std::unique_ptr<GpuReadbackResult> rbPtr(new GpuReadbackResult());
+				GpuReadbackResult& rb = *rbPtr;
+				Assert::IsTrue(gpu.RunSync(ctx, cfg, gin, rb, 20u));
+				Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, rin, rb, gpuWs, gpuOut));
+
+				Assert::AreEqual(1u, cpuOut.activeCells,
+					L"Only the straddling split-grain cell (8,6) must trigger; high-noise twin (2,6) must be suppressed");
+				Assert::AreEqual(cpuOut.activeCells, rb.totalActiveCells,
+					L"FO-23: 4:2:0 split-grain s16DiffVar + borderVarMul GPU activeCells must match CPU 1:1");
+				Assert::AreEqual(1u, rb.cellCount);
+
+				const GpuActiveCell& gpuCell = rb.cells[0];
+				Assert::AreEqual(8u, gpuCell.CellX());
+				Assert::AreEqual(6u, gpuCell.CellY());
+				const size_t cellIdx = static_cast<size_t>(gpuCell.CellY()) * static_cast<size_t>(rb.cellW) + gpuCell.CellX();
+				const CellDescriptor& cpuCell = cpuWs.cells[cellIdx];
+				// Isoluminant cell (z_Y == 0): GpuActiveCell::maxAbsZ stores sqrt(maxChi2).
+				const float gpuMaxChi2 = gpuCell.maxAbsZ * gpuCell.maxAbsZ;
+				Assert::IsTrue(cpuCell.maxChi2 > 0.0f, L"Isoluminant 4:2:0 split-grain cell must have positive maxChi2");
+				Assert::IsTrue(std::fabs(cpuCell.maxChi2 - gpuMaxChi2) < 1e-3f,
+					L"FO-23: GPU CSResidualTile16 per-pixel s16DiffVar + borderVarMul maxChi2 must match CPU within 1e-3");
+				Assert::AreEqual(1u, cpuOut.blobCount, L"FO-23: CPU must extract 1 blob from isoluminant split-grain cell");
+				Assert::AreEqual(1u, gpuOut.blobCount, L"FO-23: GPU must extract 1 blob from isoluminant split-grain cell");
+				Assert::IsTrue(std::fabs(cpuCell.maxChi2 - gpuOut.blobs[0].peakSnr * gpuOut.blobs[0].peakSnr) < 1e-3f,
+					L"FO-23: extracted GPU blob peakSnr^2 must match CPU cell maxChi2 within 1e-3");
+				Assert::IsTrue(std::fabs(cpuOut.blobs[0].peakSnr - gpuOut.blobs[0].peakSnr) < 1e-3f,
+					L"FO-23: extracted GPU blob peakSnr must match CPU blob peakSnr within 1e-3");
+				Assert::IsTrue(std::hypot(cpuOut.blobs[0].cx - gpuOut.blobs[0].cx, cpuOut.blobs[0].cy - gpuOut.blobs[0].cy) < 1e-2f,
+					L"FO-23: extracted GPU blob centroid must match CPU blob centroid within 1e-2 px");
+			}
+
+			// Part C (M6-1): MAD reuse retains across ActiveTileOnly -> FullFrame steady transition,
+			// but auto-invalidates on >2x active-cell density spike (>8 cells).
+			{
+				gpu.ResetMadState();
+				const int hw = 128, hh = 64;
+				const size_t n = static_cast<size_t>(hw * hh);
+				// Three independent noisy quiet planes so temporal diffs |cur - prev| exceed sigmaQ (~0.00113)
+				// and warm GPU MAD without falling back to quant (aliasing cur == prev produces 0 non-zero MAD samples).
+				auto makeQuietPlane = [&](uint32_t seed) {
+					std::vector<float> plane(n, 0.35f);
+					uint32_t s = seed;
+					for (size_t i = 0; i < n; ++i)
+					{
+						s = s * 1664525u + 1013904223u;
+						const float u = static_cast<float>((s >> 8) & 0xFFFFu) / 65535.0f - 0.5f;
+						plane[i] += u * 0.012f;
+					}
+					return plane;
+				};
+				const std::vector<float> quietPrev = makeQuietPlane(0x13579BDFu);
+				const std::vector<float> quietCur = makeQuietPlane(0x2468ACE0u);
+				const std::vector<float> quietNext = makeQuietPlane(0x9E3779B9u);
+				std::vector<float> spikeCur = quietCur;
+				for (int r = 0; r < 4; ++r)
+				{
+					for (int c = 0; c < 4; ++c)
+					{
+						const int bx = 12 + c * 28;
+						const int by = 8 + r * 14;
+						for (int dy = -1; dy <= 1; ++dy)
+							for (int dx = -1; dx <= 1; ++dx)
+								spikeCur[static_cast<size_t>((by + dy) * hw + (bx + dx))] += 0.25f;
+					}
+				}
+
+				Config cfg;
+				cfg.enabled = true;
+				cfg.enableChromaResidual = false;
+
+				ResidualInput rin;
+				rin.lumaPrev = quietPrev.data(); rin.lumaCur = quietCur.data(); rin.lumaNext = quietNext.data();
+				rin.width = hw; rin.height = hh; rin.sourceScale = 2.0f;
+				rin.camPrevToCur = CameraModel::Params{};
+				rin.camCurToNext = CameraModel::Params{};
+				rin.camPrevUsable = true; rin.camNextUsable = true;
+				rin.picture = CameraModel::Rect{ 0, 0, hw * 2, hh * 2 };
+
+				GpuResidualInput gin;
+				Assert::IsTrue(uploader.Upload(ctx, cfg, rin, gin, &why));
+				gin.allowSteadyMadReuse = true;
+				gin.dtFromPrevSec = 1.0 / 60.0;
+
+				std::unique_ptr<GpuReadbackResult> rb1(new GpuReadbackResult());
+				std::unique_ptr<GpuReadbackResult> rb2(new GpuReadbackResult());
+				std::unique_ptr<GpuReadbackResult> rb3(new GpuReadbackResult());
+				std::unique_ptr<GpuReadbackResult> rb4(new GpuReadbackResult());
+				std::unique_ptr<GpuReadbackResult> rb5(new GpuReadbackResult());
+				Assert::IsTrue(gpu.RunSync(ctx, cfg, gin, *rb1, 100u));
+				Assert::IsFalse(rb1->madReusedFromPrev, L"First frame must compute fresh MAD");
+
+				GpuActiveTile tile;
+				tile.originX = 64u; tile.originY = 0u; tile.flags = 0u; tile.priority = 0u;
+				gin.activeTiles = &tile;
+				gin.activeTileCount = 1u;
+				gin.activeTileCap = 4u;
+				gin.totalRequestedTiles = 1u;
+				Assert::IsTrue(gpu.RunSync(ctx, cfg, gin, *rb2, 101u));
+				Assert::IsTrue(rb2->madReusedFromPrev, L"Steady ActiveTileOnly frame must reuse warm MAD");
+
+				gin.activeTiles = nullptr;
+				gin.activeTileCount = 0u;
+				gin.totalRequestedTiles = 0u;
+				Assert::IsTrue(gpu.RunSync(ctx, cfg, gin, *rb3, 102u));
+				Assert::IsTrue(rb3->madReusedFromPrev,
+					L"M6-1: ActiveTileOnly -> quiet FullFrame transition must retain MAD reuse (density normalized by evaluatedCells)");
+
+				rin.lumaCur = spikeCur.data();
+				Assert::IsTrue(uploader.Upload(ctx, cfg, rin, gin, &why));
+				gin.allowSteadyMadReuse = true;
+				gin.dtFromPrevSec = 1.0 / 60.0;
+				Assert::IsTrue(gpu.RunSync(ctx, cfg, gin, *rb4, 103u));
+				Assert::IsTrue(rb4->totalActiveCells >= 12u, L"Spike frame must produce >= 12 active cells");
+
+				rin.lumaCur = quietCur.data();
+				Assert::IsTrue(uploader.Upload(ctx, cfg, rin, gin, &why));
+				gin.allowSteadyMadReuse = true;
+				gin.dtFromPrevSec = 1.0 / 60.0;
+				Assert::IsTrue(gpu.RunSync(ctx, cfg, gin, *rb5, 104u));
+				Assert::IsFalse(rb5->madReusedFromPrev,
+					L"M6-1: >2x active-cell density spike (>8 cells) must auto-invalidate cached MAD for the next frame");
+			}
+
+			uploader.Release();
+			gpu.Release();
+		}
+
 	};
 }

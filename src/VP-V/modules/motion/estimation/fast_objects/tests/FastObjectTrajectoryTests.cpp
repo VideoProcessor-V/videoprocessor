@@ -13,6 +13,7 @@
 // 64x36 clutter-hotspot auto-mask, session appearance prior, Dormant/Active scheduler, OverloadArbiter
 // budget shedding, and default-OFF / OriginalPathway zero-work invariance.
 #include <VP-V/modules/motion/estimation/fast_objects/tests/FastObjectSynthScenes.h>
+#include <limits>
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectSettings.h>
 
 #include <cmath>
@@ -5377,5 +5378,403 @@ namespace VideoProcessorTest
 				Assert::IsTrue(rout.blobs[0].cx > 40.0f && rout.blobs[0].cx < 58.0f, L"Recovered blob must match diagonal ball streak location");
 			}
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Batch3LatticeVetoCapSortClutterCapAndHomographyGuards)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Batch3LatticeVetoCapSortClutterCapAndHomographyGuards)
+		{
+			using namespace FastObjects;
+
+			const CameraModel::Rect pic{ 0, 0, 1920, 1080 };
+			const double dt = 1.0 / 60.0;
+
+			auto makeBlob = [](float cx, float cy, float r = 4.0f, float snr = 14.0f, bool nearLarge = false) {
+				BlobCandidate b;
+				b.cx = cx;
+				b.cy = cy;
+				b.radiusPx = r;
+				b.areaHalfPx = 0.25f * 3.14159f * r * r;
+				b.intSnr = snr;
+				b.lumaIntSnr = snr;
+				b.peakSnr = 10.0f;
+				b.polarity = 1;
+				b.flux = 4.0f;
+				b.samplePitchPx = 2.0f;
+				b.nearLargeObject = nearLarge;
+				b.nearObjectContact = nearLarge;
+				b.maskBox = CameraModel::Rect{
+					static_cast<int>(cx - r - 2.0f), static_cast<int>(cy - r - 2.0f),
+					static_cast<int>(cx + r + 2.0f), static_cast<int>(cy + r + 2.0f)
+				};
+				return b;
+			};
+
+			// Part A (GAP-17.1 / FO-13): Pre-crossing 3-blob collinear periodic LED ticker lattice veto.
+			// Between f=5 and f=6 (phi=0.5), the parabolic Valid ball crosses within ~1.0 px (<= 4.0 px) of LED blob 1:
+			//   - LED blob 1 moves (407, 300) -> (413, 300), midpoint = (410, 300).
+			//   - Parabolic ball moves (398, 291) -> (422, 311), midpoint = (410, 301), minSep <= 1.0 px << rA + rB + 2 = 10 px!
+			// With 3 collinear LED blobs, pre-crossing lattice veto deletes all 3 (periodicLatticeRejected == 3) so the ball stays Valid;
+			// negative control with only 2 LED blobs (< 3, no lattice veto) demotes the ball to Uncertain with kCrossingAmbiguity!
+			for (int numLed = 2; numLed <= 3; ++numLed)
+			{
+				Config cfg;
+				cfg.enabled = true;
+				cfg.enableHotspotAutoMask = true;
+				TrajectoryTracker tracker;
+
+				for (uint64_t f = 0; f < 9; ++f)
+				{
+					FrameObservation obs;
+					obs.frameIndex = f;
+					obs.timestampSec = static_cast<double>(f) * dt;
+					obs.dtFromPrevSec = dt;
+					obs.camPrevToCur = IdentityHomography();
+					obs.camPrevUsable = true;
+					obs.picture = pic;
+					obs.valid = true;
+
+					const float t = static_cast<float>(f);
+					uint32_t bc = 0u;
+					// LED blob 1 (and 0, and optionally 2) scrolling at +6 px/frame along y = 300:
+					obs.blobs[bc++] = makeBlob(297.0f + 6.0f * t, 300.0f, 3.5f, 11.0f);
+					obs.blobs[bc++] = makeBlob(377.0f + 6.0f * t, 300.0f, 3.5f, 11.0f); // f=5: 407, f=6: 413 -> mid (410, 300)
+					if (numLed == 3)
+						obs.blobs[bc++] = makeBlob(457.0f + 6.0f * t, 300.0f, 3.5f, 11.0f);
+
+					// Parabolic ball (u = t - 5): f=5 -> (398, 291), f=6 -> (422, 311), mid -> (410, 300.875), <= 1.0 px from LED blob 1!
+					// a_y = 1.0 px/frame^2 = 3,600 px/s^2 at 60 fps (<= 8,640 px/s^2 ballistic cap).
+					const float u = t - 5.0f;
+					obs.blobs[bc++] = makeBlob(398.0f + 24.0f * u, 291.0f + 19.5f * u + 0.5f * u * u, 4.5f, 16.0f);
+					obs.blobCount = bc;
+					tracker.PushFrame(cfg, obs);
+				}
+
+				FastObjectTrackSet ts;
+				Assert::IsTrue(tracker.ResolveAt(cfg, 5u, ts));
+				if (numLed == 3)
+				{
+					Assert::AreEqual(3u, ts.diag.periodicLatticeRejected,
+						L"FO-13: 3-blob collinear periodic LED ticker must reject all 3 lattice tracks before crossing");
+					Assert::AreEqual(1u, ts.diag.validTracks,
+						L"FO-13: parabolic ball crossing within <= 4 px of LED ticker must remain Valid after pre-crossing lattice veto");
+					Assert::AreEqual(static_cast<int>(ValidityState::Valid), static_cast<int>(ts.tracks[0].state));
+					Assert::AreEqual(0u, ts.tracks[0].flags & TrackFlags::kCrossingAmbiguity);
+				}
+				else
+				{
+					Assert::AreEqual(0u, ts.diag.periodicLatticeRejected,
+						L"Negative control: 2 blobs do not form a >=3 periodic lattice");
+					Assert::AreEqual(0u, ts.diag.ballisticTracks,
+						L"Negative control: without 3-blob lattice veto, <= 4 px crossing with LED blob 1 demotes ballistic ball out of Valid");
+					Assert::AreEqual(1u, ts.diag.validTracks,
+						L"Negative control: uncrossed LED blob 0 remains the lone Valid LinearGlide track");
+					Assert::AreEqual(2u, ts.diag.uncertainTracks,
+						L"Negative control: crossing LED blob 1 and ballistic ball both demote to Uncertain");
+					bool sawBallisticCrossingUncertain = false;
+					for (uint32_t i = 0; i < ts.count; ++i)
+					{
+						if (ts.tracks[i].type == TrajectoryType::Ballistic &&
+							ts.tracks[i].state == ValidityState::Uncertain &&
+							(ts.tracks[i].flags & TrackFlags::kCrossingAmbiguity) != 0u)
+						{
+							sawBallisticCrossingUncertain = true;
+						}
+					}
+					Assert::IsTrue(sawBallisticCrossingUncertain,
+						L"Negative control: Ballistic track must exist in Uncertain state with TrackFlags::kCrossingAmbiguity");
+				}
+			}
+
+			// Part B (GAP-17.2 / FO-12):
+			//   (i) Two V-bouncing 2-leg Impulse balls whose straight-line endpoint chords stay 33 px (> 25 px) apart
+			//       while their piecewise 2-leg bounce vertices meet within 1.0 px (<= 2 px) at impulseTau = 0.5f ->
+			//       both demoted to Uncertain with TrackFlags::kCrossingAmbiguity.
+			//   (ii) A Valid ball crossing a stale coastFrames == 2 coasting track remains Valid (multi-frame ghost immunity).
+			{
+				Config cfg;
+				cfg.enabled = true;
+				cfg.enableHotspotAutoMask = false;
+				TrajectoryTracker bounceTracker;
+
+				for (uint64_t f = 0; f < 9; ++f)
+				{
+					FrameObservation obs;
+					obs.frameIndex = f;
+					obs.timestampSec = static_cast<double>(f) * dt;
+					obs.dtFromPrevSec = dt;
+					obs.camPrevToCur = IdentityHomography();
+					obs.camPrevUsable = true;
+					obs.picture = pic;
+					obs.valid = true;
+
+					// Bounce apex at t = 4.5 (impulseTau = 0.5 on frame 4 -> 5):
+					// Ball A (left->right) apex = (600, 499.5), endpoints at f=4 & f=5: (588, 483.5) -> (612, 483.5) (y = 483.5 chord)
+					// Ball B (right->left) apex = (600, 500.5), endpoints at f=4 & f=5: (612, 516.5) -> (588, 516.5) (y = 516.5 chord, 33 px apart!)
+					// Opposing horizontal motion + distinct conserved flux (4 vs 40) ensure GNN/stitching keeps each V-bounce
+					// as a true 2-leg Impulse rather than swapping identities across two collinear straight lines.
+					const float tau = static_cast<float>(f) - 4.5f;
+					const float absTau = std::fabs(tau);
+					obs.blobs[0] = makeBlob(600.0f + 24.0f * tau, 499.5f - 32.0f * absTau, 4.0f, 16.0f);
+					obs.blobs[1] = makeBlob(600.0f - 24.0f * tau, 500.5f + 32.0f * absTau, 4.0f, 16.0f);
+					obs.blobs[1].flux = 40.0f;
+					obs.blobCount = 2u;
+					bounceTracker.PushFrame(cfg, obs);
+				}
+
+				FastObjectTrackSet bounceTs;
+				Assert::IsTrue(bounceTracker.ResolveAt(cfg, 4u, bounceTs));
+				Assert::AreEqual(2u, bounceTs.count);
+				for (uint32_t i = 0; i < 2u; ++i)
+				{
+					Assert::AreEqual(static_cast<int>(TrajectoryType::Impulse), static_cast<int>(bounceTs.tracks[i].type));
+					Assert::IsTrue(bounceTs.tracks[i].hasImpulse);
+					Assert::AreEqual(static_cast<int>(ValidityState::Uncertain), static_cast<int>(bounceTs.tracks[i].state),
+						L"FO-12: 2-leg V-bouncing Impulse tracks meeting within <= 2 px at impulseTau=0.5 must demote to Uncertain");
+					Assert::IsTrue((bounceTs.tracks[i].flags & TrackFlags::kCrossingAmbiguity) != 0u,
+						L"FO-12: 2-leg Impulse vertex collision must stamp TrackFlags::kCrossingAmbiguity");
+				}
+
+				// (ii) Stale coastFrames == 2 ghost crossing immunity:
+				const int gW = pic.right / 16;
+				const int gH = pic.bottom / 16;
+				std::vector<uint8_t> p8Occ(static_cast<size_t>(gW * gH), 0u);
+				// Large P8 Object occluder over x in [288..384], y in [352..448] (blocks x in [18..23], y in [22..27])
+				// so Track G coasts across missed frames f=5 (coastFrames=1) and f=6 (coastFrames=2):
+				for (int gy = 22; gy <= 27; ++gy)
+					for (int gx = 18; gx <= 23; ++gx)
+						p8Occ[static_cast<size_t>(gy * gW + gx)] = static_cast<uint8_t>(CameraModel::Label::Object);
+
+				TrajectoryTracker ghostTracker;
+				for (uint64_t f = 0; f < 9; ++f)
+				{
+					FrameObservation obs;
+					obs.frameIndex = f;
+					obs.timestampSec = static_cast<double>(f) * dt;
+					obs.dtFromPrevSec = dt;
+					obs.camPrevToCur = IdentityHomography();
+					obs.camPrevUsable = true;
+					obs.picture = pic;
+					obs.blockLabels = p8Occ.data();
+					obs.guardGridW = gW;
+					obs.guardGridH = gH;
+					obs.guardBlockSrcPx = 16.0;
+					obs.valid = true;
+
+					const float t = static_cast<float>(f);
+					uint32_t bc = 0u;
+					// Track G: observed f=0..4 moving (200 + 20*t, 400), disappears behind P8 occluder at f=5,6 (coastFrames=2 at f=6, pred=(320->340, 400)):
+					if (f <= 4u)
+						obs.blobs[bc++] = makeBlob(200.0f + 20.0f * t, 400.0f, 4.0f, 15.0f);
+					// Track V: observed every frame f=0..8, crossing (330, 400) between f=6 (330, 386) and f=7 (330, 414):
+					obs.blobs[bc++] = makeBlob(330.0f, 400.0f + 28.0f * (t - 6.5f), 4.5f, 16.0f);
+					obs.blobCount = bc;
+					ghostTracker.PushFrame(cfg, obs);
+				}
+
+				FastObjectTrackSet ghostTs;
+				Assert::IsTrue(ghostTracker.ResolveAt(cfg, 6u, ghostTs));
+				bool sawCoasting2 = false;
+				bool validBallSurvived = false;
+				for (uint32_t i = 0; i < ghostTs.count; ++i)
+				{
+					if (ghostTs.tracks[i].coastFrames == 2u)
+						sawCoasting2 = true;
+					if (ghostTs.tracks[i].positionMeasured && ghostTs.tracks[i].state == ValidityState::Valid)
+					{
+						validBallSurvived = true;
+						Assert::AreEqual(0u, ghostTs.tracks[i].flags & TrackFlags::kCrossingAmbiguity,
+							L"FO-12: stale coastFrames==2 ghost must NOT stamp kCrossingAmbiguity on a Valid ball");
+					}
+				}
+				Assert::IsTrue(sawCoasting2, L"Occluded track must reach coastFrames == 2 at frame 6");
+				Assert::IsTrue(validBallSurvived, L"Valid ball crossing a coastFrames == 2 ghost must remain Valid");
+			}
+
+			// Part C (GAP-17.3a/b/c):
+			//   (a) Deterministic maxTracks = 2 cap sort retains 2 Valid ahead of 2 Coasting (tracksDroppedCap == 2).
+			//   (b) Single-resolve clutter hotspot stamp cap (HotspotHeatAt <= 1.0f).
+			//   (c) Post-impulse bounce with post-strike nearLargeObject=true followed by 1 missed/coasted frame extrapolates along v_+.
+			{
+				Config cfg;
+				cfg.enabled = true;
+				cfg.maxTracks = 2u;
+				cfg.enableHotspotAutoMask = false;
+				TrajectoryTracker tracker;
+
+				for (uint64_t f = 0; f < 8; ++f)
+				{
+					FrameObservation obs;
+					obs.frameIndex = f;
+					obs.timestampSec = static_cast<double>(f) * dt;
+					obs.dtFromPrevSec = dt;
+					obs.camPrevToCur = IdentityHomography();
+					obs.camPrevUsable = true;
+					obs.picture = pic;
+					obs.valid = true;
+					const float t = static_cast<float>(f);
+					uint32_t bc = 0u;
+					if (f < 6u)
+					{
+						obs.blobs[bc++] = makeBlob(200.0f + 16.0f * t, 200.0f, 4.0f, 12.0f);
+						obs.blobs[bc++] = makeBlob(200.0f + 16.0f * t, 420.0f, 4.0f, 12.0f);
+					}
+					obs.blobs[bc++] = makeBlob(200.0f + 18.0f * t, 640.0f, 4.5f, 15.0f);
+					obs.blobs[bc++] = makeBlob(200.0f + 18.0f * t, 860.0f, 4.5f, 15.0f);
+					obs.blobCount = bc;
+					tracker.PushFrame(cfg, obs);
+				}
+
+				FastObjectTrackSet ts;
+				Assert::IsTrue(tracker.ResolveAt(cfg, 6u, ts));
+				Assert::AreEqual(2u, ts.count, L"FO-13: output count must honor cfg.maxTracks = 2");
+				Assert::AreEqual(static_cast<int>(ValidityState::Valid), static_cast<int>(ts.tracks[0].state));
+				Assert::AreEqual(static_cast<int>(ValidityState::Valid), static_cast<int>(ts.tracks[1].state));
+				Assert::AreEqual(2u, ts.diag.tracksDroppedCap,
+					L"FO-13: 2 lower-ranked Coasting tracks dropped by maxTracks=2 must report tracksDroppedCap == 2");
+			}
+
+			{
+				Config cfg;
+				cfg.enabled = true;
+				cfg.enableHotspotAutoMask = true;
+				TrajectoryTracker tracker;
+
+				for (uint64_t f = 0; f < 7; ++f)
+				{
+					FrameObservation obs;
+					obs.frameIndex = f;
+					obs.timestampSec = static_cast<double>(f) * dt;
+					obs.dtFromPrevSec = dt;
+					obs.camPrevToCur = IdentityHomography();
+					obs.camPrevUsable = true;
+					obs.picture = pic;
+					obs.valid = true;
+					const float jitter = (f & 1u) ? 0.6f : -0.6f;
+					obs.blobs[0] = makeBlob(960.0f + jitter, 540.0f, 3.5f, 10.0f);
+					obs.blobCount = 1u;
+					tracker.PushFrame(cfg, obs);
+				}
+				FastObjectTrackSet ts;
+				Assert::IsTrue(tracker.ResolveAt(cfg, 5u, ts));
+				const float heat = tracker.HotspotHeatAt(960.0f, 540.0f, pic);
+				Assert::IsTrue(heat <= 1.0f,
+					L"FO-09: a single ResolveAt clutter rejection must stamp at most +1.0f heat per hotspot cell");
+			}
+
+			// (3c) Post-impulse bounce where post-strike detections have nearLargeObject=true, followed by 1 coasted frame (obs.blobCount=0):
+			// cached WLS state must refresh on freshPostImpulse (cls.impulseTauSec < 0) and extrapolate along post-strike v_+ (vy < 0)!
+			{
+				Config cfg;
+				cfg.enabled = true;
+				cfg.enableHotspotAutoMask = false;
+				const int gW = pic.right / 16;
+				const int gH = pic.bottom / 16;
+				std::vector<uint8_t> p8Player(static_cast<size_t>(gW * gH), 0u);
+				// Large P8 player block around post-strike flight path x in [480..624], y in [384..528] so missed frame 6 coasts cleanly:
+				for (int gy = 24; gy <= 33; ++gy)
+					for (int gx = 30; gx <= 39; ++gx)
+						p8Player[static_cast<size_t>(gy * gW + gx)] = static_cast<uint8_t>(CameraModel::Label::Object);
+
+				TrajectoryTracker strikeTracker;
+				// Strike vertex at t = 3.5 -> (500, 480):
+				//   f = 0..3 (pre-strike): v_- = (+20, +16) px/frame (down-right: y = 424, 440, 456, 472; f=0..2 open-air nearLargeObject=false)
+				//   f = 4..5 (post-strike): v_+ = (+18, -20) px/frame (up-right: f=4 -> (509, 470), f=5 -> (527, 450), nearLargeObject=true!)
+				//   f = 6: missed detection (blobCount = 0) -> must coast along v_+ to ~(545, 430) with vy < 0 (NOT pre-strike v_- vy = +16!)
+				for (uint64_t f = 0; f <= 6; ++f)
+				{
+					FrameObservation obs;
+					obs.frameIndex = f;
+					obs.timestampSec = static_cast<double>(f) * dt;
+					obs.dtFromPrevSec = dt;
+					obs.camPrevToCur = IdentityHomography();
+					obs.camPrevUsable = true;
+					obs.picture = pic;
+					obs.blockLabels = p8Player.data();
+					obs.guardGridW = gW;
+					obs.guardGridH = gH;
+					obs.guardBlockSrcPx = 16.0;
+					obs.valid = true;
+
+					if (f <= 3u)
+					{
+						const float tau = static_cast<float>(f) - 3.5f;
+						obs.blobs[0] = makeBlob(500.0f + 20.0f * tau, 480.0f + 16.0f * tau, 4.5f, 16.0f, /*nearLarge=*/(f == 3u));
+						obs.blobCount = 1u;
+					}
+					else if (f <= 5u)
+					{
+						const float tau = static_cast<float>(f) - 3.5f;
+						obs.blobs[0] = makeBlob(500.0f + 18.0f * tau, 480.0f - 20.0f * tau, 4.5f, 16.0f, /*nearLarge=*/true);
+						obs.blobCount = 1u;
+					}
+					else
+					{
+						obs.blobCount = 0u;
+					}
+					strikeTracker.PushFrame(cfg, obs);
+				}
+
+				FastObjectTrackSet coastTs;
+				Assert::IsTrue(strikeTracker.ResolveAt(cfg, 6u, coastTs));
+				Assert::AreEqual(1u, coastTs.count, L"Track must coast across 1 missed post-strike frame");
+				Assert::AreEqual(static_cast<int>(ValidityState::Coasting), static_cast<int>(coastTs.tracks[0].state));
+				Assert::AreEqual(1u, coastTs.tracks[0].coastFrames);
+				Assert::AreEqual(0.0f, coastTs.tracks[0].vy, 0.0f,
+					L"Spec C.3: Coasting track must emit zero consumer warp vector (vy == 0)");
+				Assert::IsTrue(coastTs.tracks[0].velYPerSec * coastTs.tracks[0].pairSeconds < -10.0f
+					&& coastTs.tracks[0].cy < 445.0f && coastTs.tracks[0].cy > 415.0f
+					&& coastTs.tracks[0].cx > 535.0f && coastTs.tracks[0].cx < 555.0f,
+					L"FO-09: post-impulse nearLargeObject detection must update cached WLS state so coasting extrapolates along post-strike v_+ (velYPerSec < 0, cy ~ 430), not stale pre-strike v_-");
+			}
+
+			// Part D (GAP-17.4 / FastObjectTypes.h): Scale-invariant guarded 3x3 homography & pushforward kinematics.
+			{
+				CameraModel::Params h;
+				h.type = CameraModel::ModelType::Homography;
+				h.h[0] = 1.02;  h.h[1] = 0.01;  h.h[2] = 15.0;
+				h.h[3] = -0.01; h.h[4] = 0.99;  h.h[5] = -8.0;
+				h.h[6] = 1e-5;  h.h[7] = -2e-5; h.h[8] = 1.0;
+
+				CameraModel::Params hScaled = h;
+				for (int i = 0; i < 9; ++i)
+					hScaled.h[i] *= -3.0;
+
+				double x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 0.0;
+				Assert::IsTrue(ApplyHomographyGuarded(h, 400.0, -150.0, x1, y1));
+				Assert::IsTrue(ApplyHomographyGuarded(hScaled, 400.0, -150.0, x2, y2),
+					L"Guarded homography must be invariant to negative scalar rescaling (-3*H)");
+				Assert::AreEqual(x1, x2, 1e-9);
+				Assert::AreEqual(y1, y2, 1e-9);
+
+				double px1 = 0.0, py1 = 0.0, vx1 = 0.0, vy1 = 0.0, ax1 = 0.0, ay1 = 0.0;
+				double px2 = 0.0, py2 = 0.0, vx2 = 0.0, vy2 = 0.0, ax2 = 0.0, ay2 = 0.0;
+				Assert::IsTrue(HomographyPushforwardKinematics(h, 400.0, -150.0, 20.0, -12.0, 1.5, 4.0,
+					px1, py1, vx1, vy1, ax1, ay1));
+				Assert::IsTrue(HomographyPushforwardKinematics(hScaled, 400.0, -150.0, 20.0, -12.0, 1.5, 4.0,
+					px2, py2, vx2, vy2, ax2, ay2),
+					L"HomographyPushforwardKinematics must be invariant to -3*H rescaling");
+				Assert::AreEqual(vx1, vx2, 1e-9);
+				Assert::AreEqual(vy1, vy2, 1e-9);
+				Assert::AreEqual(ax1, ax2, 1e-9);
+				Assert::AreEqual(ay1, ay2, 1e-9);
+
+				CameraModel::Params hHorizon = h;
+				hHorizon.h[6] = -0.01; hHorizon.h[7] = 0.0; hHorizon.h[8] = 1.0;
+				Assert::IsFalse(ApplyHomographyGuarded(hHorizon, 100.0, 0.0, x1, y1),
+					L"Point on horizon (w == 0) must be rejected");
+				Assert::IsFalse(ApplyHomographyGuarded(hHorizon, 150.0, 0.0, x1, y1),
+					L"Point behind camera (w < 0) must be rejected");
+
+				CameraModel::Params hZero8 = h;
+				hZero8.h[8] = 0.0;
+				Assert::IsFalse(ApplyHomographyGuarded(hZero8, 10.0, 10.0, x1, y1),
+					L"Degenerate h[8] == 0 homography must be rejected");
+
+				Assert::IsFalse(ApplyHomographyGuarded(h, std::numeric_limits<double>::quiet_NaN(), 0.0, x1, y1),
+					L"NaN input coordinates must be rejected");
+			}
+		}
+
 	};
 }

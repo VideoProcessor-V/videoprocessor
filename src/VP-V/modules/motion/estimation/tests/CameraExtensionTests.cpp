@@ -372,5 +372,49 @@ namespace CameraExtensionTestsNs
 			a.ext.OnLifecycle(f);
 			Assert::AreEqual<size_t>(0, a.ext.HostStates());
 		}
+
+		// GAP-06 (Batch 3): Multi-host teardown keeps surviving host's active state and core intact until the
+		// last host releases, and re-creating a torn-down host cleanly restores independent state.
+		BEGIN_TEST_METHOD_ATTRIBUTE(MultiHostTeardownPreservesSurvivingHostAndAllowsCleanRecreate)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MultiHostTeardownPreservesSurvivingHostAndAllowsCleanRecreate)
+		{
+			Rig a("[vpv.skeleton]\ncamera_link=report\n[vpv.camera]\ncamera_model=on\ncamera_model_overlay=labels\n");
+			struct ScopedTapStore
+			{
+				const void* host;
+				ScopedTapStore(const void* h, FrameAnalysis::Store* s) : host(h) { Tap::SetStore(host, s); }
+				~ScopedTapStore() { Tap::SetStore(host, nullptr); }
+			};
+			FakeRenderer bRenderer;
+			const void* bh = &bRenderer;
+			ScopedTapStore tapGuard(bh, &bRenderer.store);
+			a.ResyncApply("on");
+			a.Life(RE::Lifecycle::GpuCreated);
+			RE::LifecycleFacts fb;
+			fb.host = bh; fb.kind = RE::Lifecycle::GpuCreated;
+			a.ext.OnLifecycle(fb);
+			Assert::AreEqual<size_t>(2u, a.ext.HostStates());
+			Assert::IsTrue(a.ext.FitWanted(a.Host()) && a.ext.FitWanted(bh));
+
+			// Release host A: host B stays active with its own core intact.
+			a.Life(RE::Lifecycle::GpuReleased);
+			Assert::IsFalse(a.ext.Active(a.Host()));
+			Assert::IsTrue(a.ext.Active(bh) && a.ext.CoreOf(bh) != nullptr);
+			Assert::AreEqual<size_t>(1u, a.ext.HostStates());
+
+			// Re-create host A: both hosts are active again with distinct cores.
+			a.Life(RE::Lifecycle::GpuCreated);
+			Assert::AreEqual<size_t>(2u, a.ext.HostStates());
+			Assert::IsTrue(a.ext.Active(a.Host()) && a.ext.CoreOf(a.Host()) != a.ext.CoreOf(bh));
+
+			// Release both hosts cleanly.
+			fb.kind = RE::Lifecycle::GpuReleased;
+			a.ext.OnLifecycle(fb);
+			Assert::AreEqual<size_t>(1u, a.ext.HostStates());
+			a.Life(RE::Lifecycle::GpuReleased);
+			Assert::AreEqual<size_t>(0u, a.ext.HostStates());
+		}
 	};
 }

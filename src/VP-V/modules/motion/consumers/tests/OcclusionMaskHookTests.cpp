@@ -10,6 +10,46 @@
 
 namespace VideoProcessorTest
 {
+	namespace OcclusionMaskHookTestDetail
+	{
+		struct PlTexGuard
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex* tex = nullptr;
+			PlTexGuard(pl_gpu g, pl_tex* t) : gpu(g), tex(t) {}
+			PlTexGuard(const PlTexGuard&) = delete;
+			PlTexGuard& operator=(const PlTexGuard&) = delete;
+			~PlTexGuard() { if (gpu && tex && *tex) pl_tex_destroy(gpu, tex); }
+		};
+
+		struct PlHookGuard
+		{
+			const pl_hook** hook = nullptr;
+			explicit PlHookGuard(const pl_hook** h) : hook(h) {}
+			PlHookGuard(const PlHookGuard&) = delete;
+			PlHookGuard& operator=(const PlHookGuard&) = delete;
+			~PlHookGuard() { if (hook && *hook) pl_mpv_user_shader_destroy(hook); }
+		};
+
+		struct ScopedLogCapture
+		{
+			TargetLutGpuFixture& fixture;
+			bool active = true;
+			ScopedLogCapture(TargetLutGpuFixture& f, std::string& log) : fixture(f) { fixture.CaptureLog(&log); }
+			ScopedLogCapture(const ScopedLogCapture&) = delete;
+			ScopedLogCapture& operator=(const ScopedLogCapture&) = delete;
+			void Stop()
+			{
+				if (active)
+				{
+					fixture.CaptureLog(nullptr);
+					active = false;
+				}
+			}
+			~ScopedLogCapture() { Stop(); }
+		};
+	}
+
 	TEST_CLASS(OcclusionMaskHookTests)
 	{
 	public:
@@ -20,14 +60,16 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			std::string log;
-			fixture.CaptureLog(&log);
+			OcclusionMaskHookTestDetail::ScopedLogCapture logGuard(fixture, log);
 			pl_gpu gpu = fixture.Gpu();
 			std::vector<const pl_hook*> sigmaHooks;
 			CustomHookChain::Chain chain(SigmaLoader(fixture));
 			ConfigureSigma(chain, 2, 2, sigmaHooks);
 			Assert::AreEqual(size_t{ 1 }, sigmaHooks.size(), L"libplacebo rejected the sigma-delta");
 			pl_tex seen = MakeMaskTexture(gpu, 1, 1, { 65535 });
+			OcclusionMaskHookTestDetail::PlTexGuard seenGuard(gpu, &seen);
 			pl_tex fresh = MakeMaskTexture(gpu, 1, 1, { 0 });
+			OcclusionMaskHookTestDetail::PlTexGuard freshGuard(gpu, &fresh);
 			OcclusionMask::Hook mask;
 			const pl_rect2df whole{ 0.0f, 0.0f, 2.0f, 2.0f };
 			auto describe = [](const std::vector<int>& codes)
@@ -89,7 +131,7 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			std::string log;
-			fixture.CaptureLog(&log);
+			OcclusionMaskHookTestDetail::ScopedLogCapture logGuard(fixture, log);
 			pl_gpu gpu = fixture.Gpu();
 			std::vector<const pl_hook*> sigmaHooks;
 			CustomHookChain::Chain chain(SigmaLoader(fixture));
@@ -98,7 +140,9 @@ namespace VideoProcessorTest
 			Assert::IsTrue(CustomHookChain::SetHookParameter(sigmaHooks[0], "levels_full", 1.0));
 			Assert::IsTrue(CustomHookChain::SetHookParameter(sigmaHooks[0], "occlusion_mask", 1.0));
 			pl_tex seen = MakeMaskTexture(gpu, 1, 1, { 65535 });
+			OcclusionMaskHookTestDetail::PlTexGuard seenGuard(gpu, &seen);
 			pl_tex fresh = MakeMaskTexture(gpu, 1, 1, { 0 });
+			OcclusionMaskHookTestDetail::PlTexGuard freshGuard(gpu, &fresh);
 			OcclusionMask::Hook mask;
 			const pl_rect2df whole{ 0.0f, 0.0f, 2.0f, 2.0f };
 			auto describe = [](const std::vector<int>& codes)
@@ -137,7 +181,7 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			std::string log;
-			fixture.CaptureLog(&log);
+			OcclusionMaskHookTestDetail::ScopedLogCapture logGuard(fixture, log);
 			pl_gpu gpu = fixture.Gpu();
 			const int srcW = 64, srcH = 32, outW = 128, outH = 64;
 			std::vector<const pl_hook*> sigmaHooks;
@@ -147,6 +191,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(CustomHookChain::SetHookParameter(sigmaHooks[0], "occlusion_mask", 1.0));
 			// 4 x 2 blocks; column 1 is new content.
 			pl_tex maskTex = MakeMaskTexture(gpu, 4, 2, { 65535, 0, 65535, 65535, 65535, 0, 65535, 65535 });
+			OcclusionMaskHookTestDetail::PlTexGuard maskTexGuard(gpu, &maskTex);
 			OcclusionMask::Hook mask;
 			const pl_rect2df sourceCrop{ 0.0f, 0.0f, static_cast<float>(srcW), static_cast<float>(srcH) };
 			const pl_rect2df targetCrop{ 16.0f, 0.0f, 112.0f, static_cast<float>(outH) };
@@ -172,10 +217,12 @@ namespace VideoProcessorTest
 			pl_tex_params sp{};
 			sp.w = srcW; sp.h = srcH; sp.format = sourceFormat; sp.sampleable = true; sp.initial_data = texels.data();
 			pl_tex source = pl_tex_create(gpu, &sp);
+			OcclusionMaskHookTestDetail::PlTexGuard sourceGuard(gpu, &source);
 			pl_tex_params tp{};
 			tp.w = outW; tp.h = outH; tp.format = targetFormat; tp.renderable = true; tp.host_readable = true;
 			tp.blit_dst = true;   // libplacebo clears outside the destination rectangle
 			pl_tex target = pl_tex_create(gpu, &tp);
+			OcclusionMaskHookTestDetail::PlTexGuard targetGuard(gpu, &target);
 			pl_frame image = TargetLutGpuFixture::MakeRgbFrame(source);
 			image.crop = sourceCrop;
 			pl_frame output = TargetLutGpuFixture::MakeRgbFrame(target);
@@ -238,7 +285,7 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			std::string log;
-			fixture.CaptureLog(&log);
+			OcclusionMaskHookTestDetail::ScopedLogCapture logGuard(fixture, log);
 			pl_gpu gpu = fixture.Gpu();
 			const int srcW = 256, srcH = 128, outW = 340, outH = 128;
 			std::vector<const pl_hook*> sigmaHooks;
@@ -249,6 +296,7 @@ namespace VideoProcessorTest
 			std::vector<uint16_t> maskValues(16 * 8, 65535);
 			maskValues[1 * 16 + 13] = 0;
 			pl_tex maskTex = MakeMaskTexture(gpu, 16, 8, maskValues);
+			OcclusionMaskHookTestDetail::PlTexGuard maskTexGuard(gpu, &maskTex);
 			pl_fmt sourceFormat = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
 			pl_fmt targetFormat = nullptr;
 			const auto caps = PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE;
@@ -275,11 +323,14 @@ namespace VideoProcessorTest
 				return pl_tex_create(gpu, &sp);
 			};
 			pl_tex squareSource = makeSource(true);
+			OcclusionMaskHookTestDetail::PlTexGuard squareSourceGuard(gpu, &squareSource);
 			pl_tex flatSource = makeSource(false);
+			OcclusionMaskHookTestDetail::PlTexGuard flatSourceGuard(gpu, &flatSource);
 			pl_tex_params tp{};
 			tp.w = outW; tp.h = outH; tp.format = targetFormat; tp.renderable = true; tp.host_readable = true;
 			tp.blit_dst = true;
 			pl_tex target = pl_tex_create(gpu, &tp);
+			OcclusionMaskHookTestDetail::PlTexGuard targetGuard(gpu, &target);
 			const pl_rect2df targetCrop{ 0.0f, 0.0f, static_cast<float>(outW), static_cast<float>(outH) };
 			OcclusionMask::Hook mask;
 
@@ -312,6 +363,7 @@ namespace VideoProcessorTest
 				for (const auto& token : tokens)
 					ReplaceShaderToken(source, token.first, token.second);
 				const pl_hook* nls = pl_mpv_user_shader_parse(gpu, source.data(), source.size());
+				OcclusionMaskHookTestDetail::PlHookGuard nlsGuard(&nls);
 				Assert::IsNotNull(nls);
 				BindNlsShader(nls, 1.33f, profile.vertical ? 1.0f : 0.0f);
 				const NlsMaskMapping::Mapping mapping = NlsMaskMapping::FromParameters(profile.rule, 1.33,
@@ -398,7 +450,7 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			std::string log;
-			fixture.CaptureLog(&log);
+			OcclusionMaskHookTestDetail::ScopedLogCapture logGuard(fixture, log);
 			pl_gpu gpu = fixture.Gpu();
 
 			const int w = 32, h = 32;   // 2x2 blocks of 16x16 source pixels
@@ -417,20 +469,24 @@ namespace VideoProcessorTest
 			pl_tex_params sp{};
 			sp.w = w; sp.h = h; sp.format = f32Fmt; sp.sampleable = true; sp.initial_data = srcTexels.data();
 			pl_tex source = pl_tex_create(gpu, &sp);
+			OcclusionMaskHookTestDetail::PlTexGuard sourceGuard(gpu, &source);
 			Assert::IsNotNull(source);
 
 			pl_tex_params tp{};
 			tp.w = w; tp.h = h; tp.format = f32Fmt; tp.renderable = true; tp.host_readable = true; tp.blit_dst = true;
 			pl_tex target = pl_tex_create(gpu, &tp);
+			OcclusionMaskHookTestDetail::PlTexGuard targetGuard(gpu, &target);
 			Assert::IsNotNull(target);
 
 			pl_tex_params cp{};
 			cp.w = w; cp.h = h; cp.format = f32Fmt; cp.storable = true; cp.host_readable = true;
 			pl_tex capture = pl_tex_create(gpu, &cp);
+			OcclusionMaskHookTestDetail::PlTexGuard captureGuard(gpu, &capture);
 			Assert::IsNotNull(capture);
 
 			// 2x2 mask: col 0 = 0 (new), col 1 = 1 (seen).
 			pl_tex maskTex = MakeMaskTexture(gpu, 2, 2, { 0, 65535, 0, 65535 });
+			OcclusionMaskHookTestDetail::PlTexGuard maskTexGuard(gpu, &maskTex);
 			Assert::IsNotNull(maskTex);
 
 			// 2x2 grain map with grainFloor = 0.4f:
@@ -443,6 +499,7 @@ namespace VideoProcessorTest
 			pl_tex_params gp{};
 			gp.w = 2; gp.h = 2; gp.format = f32Fmt; gp.sampleable = true; gp.initial_data = grainData;
 			pl_tex grainTex = pl_tex_create(gpu, &gp);
+			OcclusionMaskHookTestDetail::PlTexGuard grainTexGuard(gpu, &grainTex);
 			Assert::IsNotNull(grainTex);
 
 			// Read-only PL_HOOK_OUTPUT tap right after OcclusionMask::Hook to capture its exact float RGBA output.
@@ -596,7 +653,9 @@ namespace VideoProcessorTest
 		{
 			struct ComputeOnceOn
 			{
+				int prevFlag;
 				ComputeOnceOn()
+					: prevFlag(ComputeOnce::detail::Flag<void>::value.load(std::memory_order_relaxed))
 				{
 					ComputeOnce::SetEnabled(true);
 					ComputeOnce::Global().Reset();
@@ -606,16 +665,17 @@ namespace VideoProcessorTest
 				{
 					GpuAttribution::Global().Reset();
 					ComputeOnce::Global().Reset();
-					ComputeOnce::SetEnabled(false);
+					ComputeOnce::detail::Flag<void>::value.store(prevFlag, std::memory_order_relaxed);
 				}
 			} computeOnce;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			std::string log;
-			fixture.CaptureLog(&log);
+			OcclusionMaskHookTestDetail::ScopedLogCapture logGuard(fixture, log);
 			pl_gpu gpu = fixture.Gpu();
 			const int srcW = 64, srcH = 32, outW = 128, outH = 64;
 			pl_tex maskTex = MakeMaskTexture(gpu, 4, 2, { 65535, 0, 65535, 65535, 65535, 0, 65535, 65535 });
+			OcclusionMaskHookTestDetail::PlTexGuard maskTexGuard(gpu, &maskTex);
 			OcclusionMask::Hook mask;
 			const pl_rect2df sourceCrop{ 0.0f, 0.0f, static_cast<float>(srcW), static_cast<float>(srcH) };
 			const pl_rect2df targetCrop{ 0.0f, 0.0f, static_cast<float>(outW), static_cast<float>(outH) };
@@ -640,6 +700,7 @@ namespace VideoProcessorTest
 			sp.sampleable = true;
 			sp.initial_data = texels.data();
 			pl_tex source = pl_tex_create(gpu, &sp);
+			OcclusionMaskHookTestDetail::PlTexGuard sourceGuard(gpu, &source);
 			pl_tex_params tp{};
 			tp.w = outW;
 			tp.h = outH;
@@ -648,6 +709,7 @@ namespace VideoProcessorTest
 			tp.host_readable = true;
 			tp.blit_dst = true;
 			pl_tex target = pl_tex_create(gpu, &tp);
+			OcclusionMaskHookTestDetail::PlTexGuard targetGuard(gpu, &target);
 			Assert::IsNotNull(source);
 			Assert::IsNotNull(target);
 			pl_frame image = TargetLutGpuFixture::MakeRgbFrame(source);
@@ -710,6 +772,258 @@ namespace VideoProcessorTest
 			pl_tex_destroy(gpu, &target);
 			pl_tex_destroy(gpu, &maskTex);
 			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(log);
+		}
+		// GAP-18 (Batch-3 b5bace9f): OcclusionMask::Hook flipped targetCrop across BOTH !cropSized (128x64 output
+		// texture with flipped targetCrop {112, 56, 16, 8} vs unflipped negative control {16, 8, 112, 56}) and
+		// cropSized (64x32 texture with flipped targetCrop {64, 32, 0, 0} and reversed nlsDomain {64, 32, 0, 0}),
+		// plus end-to-end pl_render_image PL_HOOK_OUTPUT verification with clean libplacebo log.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Gap18OcclusionMaskFlippedTargetCropAndReversedNlsDomain)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Gap18OcclusionMaskFlippedTargetCropAndReversedNlsDomain)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			std::string log;
+			OcclusionMaskHookTestDetail::ScopedLogCapture logGuard(fixture, log);
+			pl_gpu gpu = fixture.Gpu();
+
+			struct PlDispatchGuard
+			{
+				pl_dispatch dp = nullptr;
+				explicit PlDispatchGuard(pl_dispatch d) : dp(d) {}
+				PlDispatchGuard(const PlDispatchGuard&) = delete;
+				PlDispatchGuard& operator=(const PlDispatchGuard&) = delete;
+				~PlDispatchGuard() { if (dp) pl_dispatch_destroy(&dp); }
+			} dispGuard(pl_dispatch_create(fixture.Log(), gpu));
+			Assert::IsNotNull(dispGuard.dp, L"pl_dispatch required on WARP");
+
+			const pl_fmt f32Fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, static_cast<enum pl_fmt_caps>(
+				PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(f32Fmt, L"rgba32f format required on WARP");
+
+			// 64x32 source (4x2 16px blocks): ONLY block (0, 0) is new (0); the other 7 blocks are seen (65535).
+			const int srcW = 64, srcH = 32;
+			pl_tex maskTex = MakeMaskTexture(gpu, 4, 2, { 0, 65535, 65535, 65535, 65535, 65535, 65535, 65535 });
+			OcclusionMaskHookTestDetail::PlTexGuard maskTexGuard(gpu, &maskTex);
+			Assert::IsNotNull(maskTex);
+
+			auto runDirectHook = [&](int texW, int texH, const pl_rect2df& targetCrop, bool useReversedNls) -> std::vector<float>
+			{
+				std::vector<float> inTexels(static_cast<size_t>(texW) * texH * 4u, 0.5f);
+				for (size_t i = 3; i < inTexels.size(); i += 4u)
+					inTexels[i] = 1.0f;
+				pl_tex_params ip{};
+				ip.w = texW; ip.h = texH; ip.format = f32Fmt; ip.sampleable = true; ip.initial_data = inTexels.data();
+				pl_tex inTex = pl_tex_create(gpu, &ip);
+				OcclusionMaskHookTestDetail::PlTexGuard inGuard(gpu, &inTex);
+				Assert::IsNotNull(inTex);
+
+				pl_tex_params op{};
+				op.w = texW; op.h = texH; op.format = f32Fmt; op.sampleable = true; op.storable = true; op.host_readable = true;
+				pl_tex outTex = pl_tex_create(gpu, &op);
+				OcclusionMaskHookTestDetail::PlTexGuard outGuard(gpu, &outTex);
+				Assert::IsNotNull(outTex);
+
+				const pl_rect2df sourceCrop{ 0.0f, 0.0f, float(srcW), float(srcH) };
+				OcclusionMask::Hook mask;
+				mask.SetFrame(maskTex, sourceCrop, targetCrop);
+				if (useReversedNls)
+				{
+					const std::map<std::string, std::string> rule = {
+						{ "strength", "1" }, { "curve", "2" }, { "geometry", "0" }, { "center_protection", "0.35" }
+					};
+					const NlsMaskMapping::Mapping mapping = NlsMaskMapping::FromParameters(rule, 1.33, false, false);
+					Assert::IsTrue(mapping.valid);
+					mask.SetNls(mapping, pl_rect2df{ float(srcW), float(srcH), 0.0f, 0.0f });
+				}
+
+				pl_hook_params hp{};
+				hp.gpu = gpu;
+				hp.dispatch = dispGuard.dp;
+				hp.tex = inTex;
+				hp.priv = &outTex;
+				hp.get_tex = [](void* priv, int w, int h) -> pl_tex {
+					pl_tex t = *static_cast<pl_tex*>(priv);
+					return (t && t->params.w == w && t->params.h == h) ? t : nullptr;
+				};
+				const pl_hook* h = mask.Get();
+				const pl_hook_res res = h->hook(h->priv, &hp);
+				pl_gpu_finish(gpu);
+				Assert::IsFalse(res.failed, L"GAP-18: OcclusionMask::Hook direct execution must succeed");
+				Assert::IsTrue(res.output == PL_HOOK_SIG_TEX && res.tex == outTex);
+				Assert::AreEqual(1ull, mask.Applied());
+				Assert::AreEqual(0ull, mask.Failed());
+
+				std::vector<float> rgba(static_cast<size_t>(texW) * texH * 4u, -1.0f);
+				pl_tex_transfer_params dl{};
+				dl.tex = outTex;
+				dl.ptr = rgba.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				return rgba;
+			};
+
+			// 1. !cropSized (128x64 output texture, targetW=96 != 128, targetH=48 != 64) with flipped targetCrop {112, 56, 16, 8}:
+			//    source block (0, 0) (new=0) maps to bottom-right [88..112) x [32..56).
+			const std::vector<float> nonCropFlipped = runDirectHook(128, 64, { 112.0f, 56.0f, 16.0f, 8.0f }, false);
+			Assert::AreEqual(0.0f, nonCropFlipped[(44u * 128u + 100u) * 4u + 3u], 1e-3f,
+				L"GAP-18 (!cropSized): flipped targetCrop maps block (0,0) (new=0) to bottom-right (100,44)");
+			Assert::AreEqual(1.0f, nonCropFlipped[(20u * 128u + 28u) * 4u + 3u], 1e-3f,
+				L"GAP-18 (!cropSized): flipped targetCrop maps block (3,1) (seen=1) to top-left (28,20)");
+			Assert::AreEqual(1.0f, nonCropFlipped[(20u * 128u + 100u) * 4u + 3u], 1e-3f,
+				L"GAP-18 (!cropSized): flipped targetCrop maps block (0,1) (seen=1) to top-right (100,20)");
+			Assert::AreEqual(1.0f, nonCropFlipped[(44u * 128u + 28u) * 4u + 3u], 1e-3f,
+				L"GAP-18 (!cropSized): flipped targetCrop maps block (3,0) (seen=1) to bottom-left (28,44)");
+			Assert::AreEqual(1.0f, nonCropFlipped[(4u * 128u + 4u) * 4u + 3u], 1e-3f,
+				L"GAP-18 (!cropSized): outside dstRect bar pixel (4,4) keeps alpha == 1.0");
+
+			// 2. !cropSized negative control: unflipped targetCrop {16, 8, 112, 56} maps block (0, 0) to top-left [16..40) x [8..32).
+			const std::vector<float> nonCropUnflipped = runDirectHook(128, 64, { 16.0f, 8.0f, 112.0f, 56.0f }, false);
+			Assert::AreEqual(0.0f, nonCropUnflipped[(20u * 128u + 28u) * 4u + 3u], 1e-3f,
+				L"GAP-18 negative control (!cropSized): unflipped targetCrop maps block (0,0) to top-left (28,20)");
+			Assert::AreEqual(1.0f, nonCropUnflipped[(44u * 128u + 100u) * 4u + 3u], 1e-3f,
+				L"GAP-18 negative control (!cropSized): unflipped targetCrop maps block (3,1) to bottom-right (100,44)");
+
+			// 3. cropSized (64x32 texture, targetW=64 == w, targetH=32 == h) with flipped targetCrop {64, 32, 0, 0}
+			//    and reversed nlsDomain {64, 32, 0, 0}: block (0, 0) maps to bottom-right [48..64) x [16..32).
+			const std::vector<float> cropFlippedNls = runDirectHook(64, 32, { 64.0f, 32.0f, 0.0f, 0.0f }, true);
+			Assert::AreEqual(0.0f, cropFlippedNls[(24u * 64u + 58u) * 4u + 3u], 1e-3f,
+				L"GAP-18 (cropSized + reversed nlsDomain): block (0,0) maps to bottom-right (58,24)");
+			Assert::AreEqual(1.0f, cropFlippedNls[(8u * 64u + 6u) * 4u + 3u], 1e-3f,
+				L"GAP-18 (cropSized + reversed nlsDomain): block (3,1) maps to top-left (6,8)");
+			Assert::AreEqual(1.0f, cropFlippedNls[(8u * 64u + 58u) * 4u + 3u], 1e-3f,
+				L"GAP-18 (cropSized + reversed nlsDomain): block (0,1) maps to top-right (58,8)");
+			Assert::AreEqual(1.0f, cropFlippedNls[(24u * 64u + 6u) * 4u + 3u], 1e-3f,
+				L"GAP-18 (cropSized + reversed nlsDomain): block (3,0) maps to bottom-left (6,24)");
+
+			// 4. End-to-end pl_render_image PL_HOOK_OUTPUT integration check with flipped targetCrop {64, 32, 0, 0}
+			//    and reversed nlsDomain {64, 32, 0, 0}, using pl_dispatch_compute_params AlphaTap.
+			{
+				std::vector<float> srcTexels(static_cast<size_t>(srcW) * srcH * 4u, 0.5f);
+				for (size_t i = 3; i < srcTexels.size(); i += 4u) srcTexels[i] = 1.0f;
+				pl_tex_params sp{};
+				sp.w = srcW; sp.h = srcH; sp.format = f32Fmt; sp.sampleable = true; sp.initial_data = srcTexels.data();
+				pl_tex source = pl_tex_create(gpu, &sp);
+				OcclusionMaskHookTestDetail::PlTexGuard sourceGuard(gpu, &source);
+				Assert::IsNotNull(source);
+
+				pl_tex_params tp{};
+				tp.w = srcW; tp.h = srcH; tp.format = f32Fmt; tp.renderable = true; tp.host_readable = true; tp.blit_dst = true;
+				pl_tex target = pl_tex_create(gpu, &tp);
+				OcclusionMaskHookTestDetail::PlTexGuard targetGuard(gpu, &target);
+				Assert::IsNotNull(target);
+
+				struct DynamicAlphaTap
+				{
+					pl_gpu gpu = nullptr;
+					pl_fmt fmt = nullptr;
+					pl_tex dst = nullptr;
+					bool captured = false;
+					~DynamicAlphaTap() { if (gpu && dst) pl_tex_destroy(gpu, &dst); }
+					static pl_hook_res Run(void* priv, const pl_hook_params* params)
+					{
+						auto* self = static_cast<DynamicAlphaTap*>(priv);
+						pl_hook_res none{};
+						none.output = PL_HOOK_SIG_NONE;
+						if (!params || !params->tex || !params->dispatch || !self->gpu || !self->fmt)
+							return none;
+						if (self->dst)
+							pl_tex_destroy(self->gpu, &self->dst);
+						pl_tex_params cp{};
+						cp.w = params->tex->params.w;
+						cp.h = params->tex->params.h;
+						cp.format = self->fmt;
+						cp.storable = true;
+						cp.host_readable = true;
+						self->dst = pl_tex_create(self->gpu, &cp);
+						if (!self->dst)
+							return none;
+						pl_shader_desc descs[2]{};
+						descs[0].desc.name = "src";
+						descs[0].desc.type = PL_DESC_SAMPLED_TEX;
+						descs[0].binding.object = params->tex;
+						descs[0].binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
+						descs[1].desc.name = "dst";
+						descs[1].desc.type = PL_DESC_STORAGE_IMG;
+						descs[1].desc.access = PL_DESC_ACCESS_WRITEONLY;
+						descs[1].binding.object = self->dst;
+						pl_custom_shader custom{};
+						custom.description = "gap18 occlusion mask alpha tap";
+						custom.body =
+							"ivec2 q = ivec2(gl_GlobalInvocationID.xy);\n"
+							"if (q.x < imageSize(dst).x && q.y < imageSize(dst).y)\n"
+							"    imageStore(dst, q, texelFetch(src, q, 0));\n";
+						custom.input = PL_SHADER_SIG_NONE;
+						custom.output = PL_SHADER_SIG_NONE;
+						custom.descriptors = descs;
+						custom.num_descriptors = 2;
+						custom.compute = true;
+						custom.compute_group_size[0] = 16;
+						custom.compute_group_size[1] = 16;
+						pl_shader sh = pl_dispatch_begin(params->dispatch);
+						if (pl_shader_custom(sh, &custom))
+						{
+							pl_dispatch_compute_params comp{};
+							comp.shader = &sh;
+							comp.dispatch_size[0] = (self->dst->params.w + 15) / 16;
+							comp.dispatch_size[1] = (self->dst->params.h + 15) / 16;
+							comp.dispatch_size[2] = 1;
+							self->captured = pl_dispatch_compute(params->dispatch, &comp);
+						}
+						else
+						{
+							pl_dispatch_abort(params->dispatch, &sh);
+						}
+						return none;
+					}
+				} tap{ gpu, f32Fmt, nullptr, false };
+
+				const pl_rect2df sourceCrop{ 0.0f, 0.0f, float(srcW), float(srcH) };
+				const pl_rect2df flippedTargetCrop{ float(srcW), float(srcH), 0.0f, 0.0f };
+				OcclusionMask::Hook mask;
+				mask.SetFrame(maskTex, sourceCrop, flippedTargetCrop);
+				const std::map<std::string, std::string> rule = {
+					{ "strength", "1" }, { "curve", "2" }, { "geometry", "0" }, { "center_protection", "0.35" }
+				};
+				const NlsMaskMapping::Mapping mapping = NlsMaskMapping::FromParameters(rule, 1.33, false, false);
+				Assert::IsTrue(mapping.valid);
+				mask.SetNls(mapping, flippedTargetCrop);
+
+				pl_hook tapHook{};
+				tapHook.stages = PL_HOOK_OUTPUT;
+				tapHook.input = PL_HOOK_SIG_TEX;
+				tapHook.priv = &tap;
+				tapHook.hook = &DynamicAlphaTap::Run;
+				tapHook.signature = 0x5650474150313854ull;
+
+				pl_frame image = TargetLutGpuFixture::MakeRgbFrame(source);
+				image.crop = sourceCrop;
+				pl_frame output = TargetLutGpuFixture::MakeRgbFrame(target);
+				output.crop = flippedTargetCrop;
+				pl_render_params rp = pl_render_fast_params;
+				rp.dither_params = nullptr;
+				rp.error_diffusion = nullptr;
+				const pl_hook* hooks[2] = { mask.Get(), &tapHook };
+				rp.hooks = hooks;
+				rp.num_hooks = 2;
+				Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &output, &rp));
+				pl_gpu_finish(gpu);
+				Assert::IsTrue(tap.captured && tap.dst != nullptr, L"GAP-18: AlphaTap captured PL_HOOK_OUTPUT");
+				Assert::AreEqual(srcW, tap.dst->params.w);
+				Assert::AreEqual(srcH, tap.dst->params.h);
+				std::vector<float> rendered(static_cast<size_t>(srcW) * srcH * 4u, -1.0f);
+				pl_tex_transfer_params dl{};
+				dl.tex = tap.dst;
+				dl.ptr = rendered.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				Assert::AreEqual(0.0f, rendered[(24u * 64u + 58u) * 4u + 3u], 1e-3f,
+					L"GAP-18 (pl_render_image): flipped targetCrop places block (0,0) at bottom-right (58,24)");
+				Assert::AreEqual(1.0f, rendered[(8u * 64u + 6u) * 4u + 3u], 1e-3f,
+					L"GAP-18 (pl_render_image): flipped targetCrop places block (3,1) at top-left (6,8)");
+			}
+
+			logGuard.Stop();
 			AssertCleanLibplaceboLog(log);
 		}
 	};

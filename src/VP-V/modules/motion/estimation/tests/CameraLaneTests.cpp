@@ -493,5 +493,142 @@ namespace VideoProcessorTest
 			Assert::AreEqual(uint64_t(1), rig.lane.SkeletonSealsObserved(), L"alive guard blocks stale observer copy after detach");
 			Assert::AreEqual(uint64_t(1), rig.lane.ExternalP8LiveFills(), L"alive guard blocks stale live-fill copy after detach");
 		}
+
+		// GAP-15 (Batch 3): CameraLane::SealOne calls fill->MirrorOnTimeInputsToLane(seq) directly even when
+		// GapWork did not run, mirroring kP7CameraFit + kCameraFitField into the lane table with ancestorCount == 2,
+		// while omitting kCameraFitField fails closed.
+		BEGIN_TEST_METHOD_ATTRIBUTE(SealOneMirrorsOnTimeInputsDirectlyWithoutGapWorkAndFailsClosedWhenFieldMissing)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SealOneMirrorsOnTimeInputsDirectlyWithoutGapWorkAndFailsClosedWhenFieldMissing)
+		{
+			struct CountingLabelDevice : CameraLink::ILabelDevice
+			{
+				VpSkeleton::SlotTable* laneTable = nullptr;
+				int produced = 0;
+				bool mirroredInputsSealed = false;
+				bool Produce(const CameraModel::CameraMotion& rec, const CameraLink::FieldCopy*, CameraLink::LabelTarget) override
+				{
+					++produced;
+					if (laneTable != nullptr)
+					{
+						VpSkeleton::SlotSet* p7 = laneTable->Find(VpSkeleton::kP7CameraFit);
+						VpSkeleton::SlotSet* pf = laneTable->Find(VpSkeleton::kCameraFitField);
+						mirroredInputsSealed = p7 != nullptr && pf != nullptr
+							&& p7->StateOf(rec.seq) == VpSkeleton::SlotState::Sealed
+							&& pf->StateOf(rec.seq) == VpSkeleton::SlotState::Sealed
+							&& p7->Read(rec.seq, true).kind == VpSkeleton::ReadInfo::Ring
+							&& pf->Read(rec.seq, true).kind == VpSkeleton::ReadInfo::Ring;
+					}
+					return true;
+				}
+				pl_tex TextureOf(CameraLink::LabelTarget t) const override
+				{
+					return reinterpret_cast<pl_tex>(static_cast<uintptr_t>(0x2000 + (t.live ? 0x100 : 0) + t.index));
+				}
+			};
+
+			// Separate on-time table where P7 + kCameraFitField are published, and a lane with P8 labels enabled.
+			CameraLinkTest::Rig onTimeRig{ 2, CameraLinkTest::SynthDims() };
+			FrameAnalysis::Store onTimeStore;
+			CameraLink::CameraLinkCore onTimeCore(onTimeStore);
+			CameraLink::CameraLinkSettings on;
+			on.p7Wanted = true;
+			on.deterministic = true;
+			onTimeCore.OnSettings(on);
+			onTimeCore.SetFieldSources(onTimeRig.FieldSource(), VpSkeleton::LaneLeaseSource());
+			onTimeCore.AttachGraph(onTimeRig.table.get(), onTimeRig.bytes.get(), onTimeRig.indicator.get());
+			CameraLink::TimingFacts tf;
+			tf.measuredSourceHz = 24;
+			onTimeCore.SetTimingFacts(tf);
+			onTimeCore.Producer()->NoteTiming();
+
+			LaneRig laneRig(/*withLabels=*/true);
+			CountingLabelDevice dev;
+			dev.laneTable = laneRig.lane.Table();
+			CameraLink::CameraLabelFill fill(*laneRig.lane.Table(), *onTimeCore.Link(), dev, laneRig.indicator.get());
+			fill.SetFieldSource(laneRig.lane.Source(VpSkeleton::kCameraFitField));
+			CameraLinkTest::TrySetP7Source(fill, laneRig.lane.Source(VpSkeleton::kP7CameraFit), 0);
+			fill.SetOnTimeSources(CameraLinkTest::P7SourceOf(onTimeRig), onTimeRig.FieldSource());
+			laneRig.lane.SetLabelFill(&fill);
+
+			// Publish P7 + kCameraFitField ONLY on onTimeRig for seq = 1 (NEVER calling GapWork!).
+			onTimeRig.PublishInputs(1);
+			CameraLink::FramePhaseFacts f1;
+			f1.seq = 1;
+			onTimeCore.SubmitField(CameraLinkTest::PanJob(1, 8).field, f1);
+			onTimeCore.ProcessPending();
+
+			// Advance laneRig frames 1..kLag first (which seals warm-up seq = 0 with no on-time P7/FitField),
+			// then snapshot P8 counters and advance seq = 1 + kLag so SealOne(1) executes directly inside OnFrame.
+			CameraLink::CameraLane::Sealed sealed;
+			for (uint64_t s = 1; s <= kLag; ++s)
+				Assert::IsTrue(laneRig.Frame(s, sealed));
+			VpSkeleton::SlotSet* p8Slot = laneRig.lane.Table()->Find(VpSkeleton::kP8CameraLabels);
+			Assert::IsNotNull(p8Slot);
+			const uint64_t missingBeforeSeal1 = p8Slot->Counters().inputMissing.load();
+			const uint64_t invalidBeforeSeal1 = p8Slot->Counters().invalid.load();
+			Assert::IsTrue(laneRig.Frame(1 + kLag, sealed));
+			const bool sealedOne = sealed.any && sealed.seq == 1;
+			Assert::IsTrue(sealedOne, L"SealOne(1) executed at seq = 1 + kLag");
+			Assert::IsTrue(sealed.p7Published, L"SealOne(1) mirrored kP7CameraFit from on-time table and sealed it");
+			Assert::AreEqual(1, dev.produced, L"SealOne(1) live-filled kP8CameraLabels from mirrored inputs without GapWork");
+			Assert::IsTrue(dev.mirroredInputsSealed,
+				L"SealOne(1) sealed both mirrored kP7CameraFit(1) and kCameraFitField(1) as Ring slots before FillLive");
+			Assert::AreEqual(uint64_t(1), p8Slot->Counters().live.load(),
+				L"SealOne(1) live-filled kP8CameraLabels once");
+			Assert::AreEqual(missingBeforeSeal1, p8Slot->Counters().inputMissing.load(),
+				L"SealOne(1) had zero inputMissing refusals for kP8CameraLabels");
+			Assert::AreEqual(invalidBeforeSeal1, p8Slot->Counters().invalid.load(),
+				L"SealOne(1) had zero invalid seals for kP8CameraLabels");
+			Assert::AreEqual(uint64_t(0), p8Slot->Counters().invalid.load(),
+				L"kP8CameraLabels had zero invalid seals overall");
+
+			// Paired pre-ReleaseAfter provenance verification: SealOne(1) calls ReleaseAfter(1) immediately after Resolve(1),
+			// releasing history-0 kP8CameraLabels(1). Mirror + Resolve on a clean lane before ReleaseAfter(1) to inspect header.
+			{
+				LaneRig provRig(/*withLabels=*/true);
+				CountingLabelDevice provDev;
+				provDev.laneTable = provRig.lane.Table();
+				CameraLink::CameraLabelFill provFill(*provRig.lane.Table(), *onTimeCore.Link(), provDev, provRig.indicator.get());
+				provFill.SetFieldSource(provRig.lane.Source(VpSkeleton::kCameraFitField));
+				CameraLinkTest::TrySetP7Source(provFill, provRig.lane.Source(VpSkeleton::kP7CameraFit), 0);
+				provFill.SetOnTimeSources(CameraLinkTest::P7SourceOf(onTimeRig), onTimeRig.FieldSource());
+				CameraLink::CameraLane::Sealed provSealed;
+				for (uint64_t s = 1; s <= kLag; ++s)
+					Assert::IsTrue(provRig.Frame(s, provSealed));
+				Assert::IsTrue(provFill.MirrorOnTimeInputsToLane(1),
+					L"paired provenance check: MirrorOnTimeInputsToLane(1) mirrors P7 + kCameraFitField directly");
+				provRig.lane.Table()->Resolve(1, provRig.indicator->StampOf(1),
+					[&provFill](const VpSkeleton::Node& n, uint64_t s, int live, VpAncestry::Header& hdr, uint32_t) -> bool {
+						return n.id == VpSkeleton::kP8CameraLabels && provFill.FillLive(s, live, hdr);
+					});
+				Assert::AreEqual(1, provDev.produced, L"paired Resolve(1) live-filled kP8CameraLabels");
+				Assert::IsTrue(provDev.mirroredInputsSealed,
+					L"paired Resolve(1) sealed mirrored kP7CameraFit(1) and kCameraFitField(1) as Ring slots");
+				VpSkeleton::SlotSet* provP8 = provRig.lane.Table()->Find(VpSkeleton::kP8CameraLabels);
+				Assert::IsNotNull(provP8);
+				const VpSkeleton::ReadInfo p8Info = provP8->Read(1, true);
+				Assert::IsTrue(p8Info.header != nullptr && p8Info.header->ancestorCount == 2u,
+					L"SealOne(1) sealed kP8CameraLabels with 2-ancestor provenance");
+				provRig.lane.Table()->ReleaseAfter(1);
+			}
+
+			// Negative control (seq = 2): on-time has P7(2) but NO kCameraFitField(2) -> MirrorOnTimeInputsToLane(2) returns false.
+			// Re-attach onTimeCore after clearing field sources so the worker's env drops fieldLeaseSource.
+			onTimeCore.SetFieldSources(VpSkeleton::LaneLeaseSource(), VpSkeleton::LaneLeaseSource());
+			onTimeCore.AttachGraph(onTimeRig.table.get(), onTimeRig.bytes.get(), onTimeRig.indicator.get());
+			onTimeRig.PublishInputs(2);
+			CameraLink::FramePhaseFacts f2;
+			f2.seq = 2;
+			onTimeCore.SubmitField(CameraLinkTest::PanJob(2, 8).field, f2);
+			onTimeCore.ProcessPending();
+			Assert::IsTrue(onTimeRig.table->Find(VpSkeleton::kP7CameraFit)->StateOf(2) == VpSkeleton::SlotState::Published,
+				L"negative control premise: on-time kP7CameraFit(2) is published");
+			Assert::IsTrue(onTimeRig.table->Find(VpSkeleton::kCameraFitField)->StateOf(2) == VpSkeleton::SlotState::Empty,
+				L"negative control premise: on-time kCameraFitField(2) is absent");
+			Assert::IsFalse(fill.MirrorOnTimeInputsToLane(2),
+				L"negative control: MirrorOnTimeInputsToLane(2) fails closed when on-time kCameraFitField is missing");
+		}
 	};
 }

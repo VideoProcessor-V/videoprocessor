@@ -16,6 +16,7 @@
 #include <VP-V/modules/motion/estimation/NvOpticalFlow.h>
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
+#include "NvofProducerFailureSupport.h"
 
 #include <dxgi1_2.h>
 #include <cstdio>
@@ -1214,8 +1215,7 @@ namespace VideoProcessorTest
 					adapter->GetDesc1(&desc);
 					if (desc.VendorId == 0x10DE) nvidia = adapter;
 				}
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "RequestFlowsMatchTheLookAheadFlowsOnTheOneSession",
-					nvidia != nullptr, "no NVIDIA adapter"))
+			if (!NvofProducerFailure::RequireNvidiaOrSkip("RequestFlowsMatchTheLookAheadFlowsOnTheOneSession", nvidia != nullptr))
 				return;
 			CComPtr<ID3D11Device> device;
 			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nvidia, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)));
@@ -1254,20 +1254,43 @@ namespace VideoProcessorTest
 					std::this_thread::sleep_for(std::chrono::milliseconds(5));
 				return p.GetStats().pairs >= n;
 			};
-			NvOpticalFlow::Sessions::ResetForTest();
-			VpSkeleton::VramUsers::Instance().ResetForTesting();
+			struct HardwareStateResetGuard
+			{
+				HardwareStateResetGuard()
+				{
+					NvOpticalFlow::Sessions::ResetForTest();
+					VpSkeleton::VramUsers::Instance().ResetForTesting();
+				}
+				~HardwareStateResetGuard()
+				{
+					NvOpticalFlow::Sessions::ResetForTest();
+					VpSkeleton::VramUsers::Instance().ResetForTesting();
+				}
+				HardwareStateResetGuard(const HardwareStateResetGuard&) = delete;
+				HardwareStateResetGuard& operator=(const HardwareStateResetGuard&) = delete;
+			} stateResetGuard;
+			struct ProducerStopGuard
+			{
+				MotionAhead::Producer* p = nullptr;
+				~ProducerStopGuard() { if (p) p->Stop(); }
+				ProducerStopGuard(const ProducerStopGuard&) = delete;
+				ProducerStopGuard& operator=(const ProducerStopGuard&) = delete;
+			};
 			const uint64_t generation = 3;
 
 			// The reference: the look-ahead jobs (the Submit path) for (1,2) (2,3) (3,4).
 			std::vector<MotionAhead::FlowPtr> reference(5);
 			{
 				MotionAhead::Producer walk;
+				ProducerStopGuard walkGuard{ &walk };
 				Assert::IsTrue(walk.Start(device, NvOpticalFlow::Preset::Medium), L"the producer starts");
 				for (uint64_t s = 1; s <= 4; ++s) walk.Submit(s, generation, source(s));
 				if (!waitPairs(walk, 3))
 				{
-					HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "RequestFlowsMatchTheLookAheadFlowsOnTheOneSession", false,
-						"the look-ahead producer made no pairs: " + walk.Error());
+					const std::string err = walk.Error();
+					walk.Stop();
+					NvofProducerFailure::SkipOrFail("RequestFlowsMatchTheLookAheadFlowsOnTheOneSession", device,
+						"the look-ahead producer made no pairs: " + err);
 					return;
 				}
 				for (uint64_t s = 1; s <= 3; ++s)
@@ -1279,6 +1302,7 @@ namespace VideoProcessorTest
 			}
 
 			MotionAhead::Producer producer;
+			ProducerStopGuard producerGuard{ &producer };
 			Assert::IsTrue(producer.Start(device, NvOpticalFlow::Preset::Medium));
 			auto ask = [&](uint64_t from, uint64_t to) {
 				PairRequest rq = Pair(from, to, generation, 2000.0);
@@ -1323,6 +1347,7 @@ namespace VideoProcessorTest
 			// (byte-equal to the cold pair: the off-chain run reset the hints, counted as hintsLost) and nothing else moved.
 			{
 				MotionAhead::Producer walk;
+				ProducerStopGuard walkGuard2{ &walk };
 				Assert::IsTrue(walk.Start(device, NvOpticalFlow::Preset::Medium));
 				for (uint64_t f = 1; f <= 3; ++f) walk.Submit(f, generation, source(f));
 				Assert::IsTrue(waitPairs(walk, 2), L"the walk paired (1,2) (2,3)");

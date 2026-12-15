@@ -17,6 +17,16 @@
 
 namespace VideoProcessorTest
 {
+	namespace
+	{
+		struct ScopedPlLogCapture
+		{
+			TargetLutGpuFixture& f;
+			ScopedPlLogCapture(TargetLutGpuFixture& fx, std::string* s) : f(fx) { f.CaptureLog(s); }
+			~ScopedPlLogCapture() { f.CaptureLog(nullptr); }
+		};
+	}
+
 	TEST_CLASS(GuidanceNullIdentityWarpTests)
 	{
 		static constexpr int kW = 512, kH = 256;
@@ -52,9 +62,12 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			ScopedPlLogCapture logGuard(fixture, &log);
 			const DejudderField none = Run(fixture, false);
 			const DejudderField withNull = Run(fixture, true);
 			Assert::IsTrue(none.texels == withNull.texels, L"SetCameraGuidance(nullptr) changed the field");
+			AssertCleanLibplaceboLog(log, "NullGuidanceIsTheSameFieldAsNoCall");
 		}
 
 		// F2 (M2 condition 1): every Estimate clears the "seeded" record, for the matcher and its lowRes inner, even an Estimate
@@ -67,6 +80,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			ScopedPlLogCapture logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			for (int tall = 0; tall < 2; ++tall)
 			{
@@ -100,6 +115,7 @@ namespace VideoProcessorTest
 				Assert::IsFalse(warp.Estimate(a.planes, otherSize.planes), L"A and B differ in size: the estimate fails early");
 				Assert::IsFalse(warp.LastSeed(seed), L"a failed estimate clears it too (the inner's as well)");
 			}
+			AssertCleanLibplaceboLog(log, "EveryEstimateClearsAStaleSeedRecord");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(CountsRingRoundTripsSixteenBytesWithoutBlocking)
@@ -109,13 +125,16 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			ScopedPlLogCapture logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_HOST_READABLE));
 			Assert::IsNotNull(fmt);
 			pl_tex_params tp{};
 			tp.w = 1; tp.h = 1; tp.format = fmt; tp.sampleable = true; tp.host_writable = true; tp.host_readable = true;
-			pl_tex tex = pl_tex_create(gpu, &tp);
+			struct TexGuard { pl_gpu g; pl_tex t; ~TexGuard() { pl_tex_destroy(g, &t); } } texGuard{ gpu, pl_tex_create(gpu, &tp) };
+			pl_tex tex = texGuard.t;
 			Assert::IsNotNull(tex);
 			const float want[4] = { 17.0f, 3.0f, -1.0f, -1.0f };
 			pl_tex_transfer_params up{};
@@ -154,7 +173,7 @@ namespace VideoProcessorTest
 				// Teardown with a copy in flight.
 				Assert::IsTrue(ring.Request(42, tex));
 			}
-			pl_tex_destroy(gpu, &tex);
+			AssertCleanLibplaceboLog(log, "CountsRingRoundTripsSixteenBytesWithoutBlocking");
 		}
 
 		// S3-H5: StillZero must not overwrite CONSISTENCY_BODY's trust=0 mask on bit-identical
@@ -170,6 +189,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			ScopedPlLogCapture logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			constexpr int kBarH = 48;   // 2.39:1-style bars: [0, 48) and [208, 256), 6 of 16 block rows (37.5%)
 			constexpr int kPanX = 4;    // exact 2-px half-res pan, within camera_window (6 px) of (0, 0)
@@ -286,6 +307,7 @@ namespace VideoProcessorTest
 				L"negative control: unguarded (0, 0) letterbox bar blocks must drag refined Camera().x toward 0");
 			Assert::IsTrue(camExplicit[0] - negCam[0] > 0.8f && camAuto[0] - negCam[0] > 0.8f,
 				L"pictureArea guard must eliminate the bar-induced drag on refined Camera().x");
+			AssertCleanLibplaceboLog(log, "StillZeroAndCameraOutIgnoreLetterboxBarsOutsidePictureRect");
 		}
 
 		// S3-H5: when camera guidance skips the matcher across a cut/flash (skipMatcher = true),
@@ -298,6 +320,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			ScopedPlLogCapture logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			for (int tall = 0; tall < 2; ++tall)
 			{
@@ -366,6 +390,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(negFt[0] >= 0.45f,
 					L"negative control: bit-identical half-frame must raise FrameTrust share >= 0.45 without cut-skip");
 			}
+			AssertCleanLibplaceboLog(log, "StillZeroDoesNotResurrectIdenticalBlocksOnCutSkippedGuidance");
 		}
 
 		// GEM-118 (VE-MATCHER-FIXES): STILL_ZERO_BODY must require at least one in-bounds pixel (any_px)
@@ -380,6 +405,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			ScopedPlLogCapture logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			constexpr int kSubW = 64, kSubH = 24;   // 24 % 16 == 8 -> blocksY = 2, subField height = 4, row 3 is y=24..31 (OOB)
 			constexpr int kPanX = 4;                // exact 2-px half-res pan aligned to 4-px texture cells
@@ -480,6 +507,7 @@ namespace VideoProcessorTest
 						L"GEM-118: out-of-bounds row by=3 on identical A==A must keep incoming w=0");
 				}
 			}
+			AssertCleanLibplaceboLog(log, "StillZeroDoesNotStampOutOfBoundsSubFieldRowOnNonMultipleOf16Height");
 		}
 
 		// GEM-115 (VE-MATCHER-FIXES): OpticalFlowSearch must verify ahead->forward.size() and
@@ -494,6 +522,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			ScopedPlLogCapture logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			constexpr int kOfW = 128, kOfH = 64;
 			constexpr int kPanX = 4;
@@ -569,6 +599,7 @@ namespace VideoProcessorTest
 			Assert::IsFalse(warp.ExternalFlowUsed(), L"negative control: null ahead pair must not mark ExternalFlowUsed");
 			Assert::IsFalse(warp.OpticalFlowUsed(), L"negative control: null ahead pair must not mark OpticalFlowUsed");
 			pl_gpu_finish(gpu);
+			AssertCleanLibplaceboLog(log, "OpticalFlowSearchRejectsTruncatedBackwardVectorsWithVisibleDiagnostics");
 		}
 
 		// GEM-114 (I#3 VE-MATCHER-FIXES + Pass-A MED-2 0315bb8d1): on lowRes frames (SearchHalvings() == 1,
@@ -2350,6 +2381,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			ScopedPlLogCapture logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			DejudderGpuPlanes a, b;
 			Frames(gpu, a, b);
@@ -2422,6 +2455,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(warp.Estimate(a.planes, b.planes), L"estimate with camSeedWanted=false invokes ReleaseCameraSeed");
 			Assert::IsFalse(warp.LastCameraSeed(camSeed), L"camera seed remains absent after release");
 			Assert::IsTrue(warp.CameraSeedError().empty(), L"RA1-M4: ReleaseCameraSeed must clear CameraSeedError");
+			AssertCleanLibplaceboLog(log, "MismatchedCameraFlowSetsCameraSeedErrorAndReleaseClearsIt");
 		}
 
 		// #1131 #3 (P-NVOF-SPLIT): when lowRes is active (HalvesForSearch() == true), the inner matcher allocates
@@ -2435,10 +2469,9 @@ namespace VideoProcessorTest
 		TEST_METHOD(LowResOffTransitionReleasesInnerCameraSeedVramAndClearsStaleError)
 		{
 			TargetLutGpuFixture fixture;
-			if (!HardwarePrerequisites::RequireOrSkip(
-				HardwarePrerequisites::Kind::Gpu, "LowResOffTransitionReleasesInnerCameraSeedVramAndClearsStaleError",
-				fixture.Create(), "libplacebo WARP/GPU device unavailable"))
-				return;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			ScopedPlLogCapture logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 
 			auto makeFlow = [](int hw, int hh) {
@@ -2578,6 +2611,7 @@ namespace VideoProcessorTest
 			}
 			Assert::AreEqual(baselineVram, nvofCameraVramBytes(),
 				L"destructor must leave kUserNvofCamera VRAM at baseline");
+			AssertCleanLibplaceboLog(log, "LowResOffTransitionReleasesInnerCameraSeedVramAndClearsStaleError");
 		}
 
 		// #1131 #3 (P-NVOF-SPLIT): a camera-seed error on pair N must clear to "" on pair N+1 when pair N+1
@@ -2589,10 +2623,9 @@ namespace VideoProcessorTest
 		TEST_METHOD(StaleCameraSeedErrorClearsOnNextPairWithoutCameraFlowOrUnseeded)
 		{
 			TargetLutGpuFixture fixture;
-			if (!HardwarePrerequisites::RequireOrSkip(
-				HardwarePrerequisites::Kind::Gpu, "StaleCameraSeedErrorClearsOnNextPairWithoutCameraFlowOrUnseeded",
-				fixture.Create(), "libplacebo WARP/GPU device unavailable"))
-				return;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			ScopedPlLogCapture logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 
 			auto makeFlow = [](int hw, int hh) {
@@ -2700,6 +2733,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(warp.CameraSeedError().empty(),
 					L"#1131 #3 case C: CameraSeedError must clear to empty on cut-skip pair N+1");
 			}
+			AssertCleanLibplaceboLog(log, "StaleCameraSeedErrorClearsOnNextPairWithoutCameraFlowOrUnseeded");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(PassConsolidationEliminatesSearchCopyAndFusesSubStillZero)
@@ -2709,6 +2743,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo D3D11 GPU device");
+			std::string log;
+			ScopedPlLogCapture logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			const int width = 160, height = 128;
 			const int dx = 8;
@@ -2840,6 +2876,7 @@ namespace VideoProcessorTest
 				Assert::AreEqual(liveField.texels[i], snapField.texels[i], 0.0f, L"SnapField must be bit-identical");
 			for (size_t i = 0; i < subTexels.size(); ++i)
 				Assert::AreEqual(subTexels[i], snapSubTexels[i], 0.0f, L"SnapSubField must be bit-identical");
+			AssertCleanLibplaceboLog(log, "PassConsolidationEliminatesSearchCopyAndFusesSubStillZero");
 		}
 	};
 
@@ -2889,6 +2926,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			ScopedPlLogCapture logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			constexpr int kW = 256, kH = 128;
 
@@ -2942,7 +2981,8 @@ namespace VideoProcessorTest
 			// use the newly swapped previousSearch[0] consistently (bit-identical across call 1 and call 2).
 			pl_tex_params sweepParams = warp.Forward()->params;
 			sweepParams.host_writable = true;
-			pl_tex firstSweep = pl_tex_create(gpu, &sweepParams);
+			struct TexGuard { pl_gpu g; pl_tex t; ~TexGuard() { pl_tex_destroy(g, &t); } } firstSweepGuard{ gpu, pl_tex_create(gpu, &sweepParams) };
+			pl_tex firstSweep = firstSweepGuard.t;
 			Assert::IsNotNull(firstSweep);
 			const std::vector<uint8_t> seedSweep = DownloadRawTex(gpu, warp.Forward());
 			pl_tex_transfer_params up{};
@@ -2958,7 +2998,6 @@ namespace VideoProcessorTest
 			const std::vector<uint8_t> sweep2 = DownloadRawTex(gpu, warp.Forward());
 			Assert::IsTrue(sweep1 == sweep2,
 				L"SecondSweep must flush previousPendingSwap before Refine so call 1 and call 2 read identical previousSearch[0]");
-			pl_tex_destroy(gpu, &firstSweep);
 
 			// Failed Estimate after a valid pair must roll back keptSequence and temporal history (never poison next pair).
 			const uint64_t restartsBefore = warp.HistoryRestartsForTest();
@@ -2978,6 +3017,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(warp.Estimate(freshA, freshB));
 			Assert::AreEqual(reusedBefore, warp.ReusedPlanesForTest(),
 				L"failed Estimate must not latch keptSequence = 103");
+			AssertCleanLibplaceboLog(log, "SnapshotForWarpCopiesAllSixOutputsBitIdenticallyAndSecondSweepFlushesPendingSwap");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(CameraSeedHonoursGovernorShedEvenWhenFlowStopsAndPreservesDemandWithoutThrash)
@@ -2987,6 +3027,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			ScopedPlLogCapture logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			constexpr int kW = 256, kH = 128;
 
@@ -3089,6 +3131,7 @@ namespace VideoProcessorTest
 			}
 			Assert::AreEqual(baseHeld, nvofCameraHeld());
 			Assert::AreEqual(baseDemand, nvofCameraDemandLevel0(), L"destructor withdraws kUserNvofCamera demand");
+			AssertCleanLibplaceboLog(log, "CameraSeedHonoursGovernorShedEvenWhenFlowStopsAndPreservesDemandWithoutThrash");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(SubTrustAndVectorOkClampTexturedBarsOutsideActivePictureRect)
@@ -3098,6 +3141,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			ScopedPlLogCapture logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			constexpr int kW = 256, kH = 128;
 			constexpr int kBarH = 32;   // bars: y in [0, 32) and [96, 128)
@@ -3203,6 +3248,205 @@ namespace VideoProcessorTest
 				L"negative control: without pictureArea guard, textured moving bar sub-blocks are trusted");
 			Assert::IsTrue(unguardedBarOk > 0,
 				L"negative control: without pictureArea guard, textured moving bar blocks have vector_ok = 1");
+			AssertCleanLibplaceboLog(log, "SubTrustAndVectorOkClampTexturedBarsOutsideActivePictureRect");
+		}
+
+		// GAP-11 (Batch 3): (1) letterboxed GapSeedHolds GS_PICTURE + active-window check accepts valid active-strip
+		// seed into GlobalVector() when pictureArea=true (gy=6 > 0) while pictureArea=false negative control rejects
+		// it due to high-contrast stationary bars; (2) objectStrength 0.5 -> 1.0 -> SetSettings(0.5) invalidates
+		// Camera() & SnapCamera(); (3) SetPictureArea(0, 0, w, h) after letterboxed Estimate sets pictureDirty so a
+		// direct Warp() without re-estimating bypasses the stale picture texture, plus 4-frame ping-pong verification.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LetterboxSearchSeedRespectsPictureAreaAndSettingsChangeInvalidatesCamera)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LetterboxSearchSeedRespectsPictureAreaAndSettingsChangeInvalidatesCamera)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			ScopedPlLogCapture logGuard(fixture, &log);
+			pl_gpu gpu = fixture.Gpu();
+
+			auto downloadGlobalVec = [&](const Dejudder::MotionWarp& warp) -> std::array<float, 4> {
+				pl_tex gv = warp.GlobalVector();
+				Assert::IsNotNull(gv, L"GlobalVector() texture must exist");
+				Assert::IsTrue(gv->params.w == 1 && gv->params.h == 1);
+				if (gv->params.format->component_depth[0] == 32)
+				{
+					std::array<float, 4> out{};
+					pl_tex_transfer_params dl{};
+					dl.tex = gv;
+					dl.ptr = out.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dl), L"GlobalVector f32 download");
+					return out;
+				}
+				uint16_t halfs[4] = {};
+				pl_tex_transfer_params dl{};
+				dl.tex = gv;
+				dl.ptr = halfs;
+				Assert::IsTrue(pl_tex_download(gpu, &dl), L"GlobalVector f16 download");
+				return { HalfBits(halfs[0]), HalfBits(halfs[1]), HalfBits(halfs[2]), HalfBits(halfs[3]) };
+			};
+
+			// 1. kW=256, kH=256, kBar=48 -> half-res active y in [24, 104) (80 >= 40), b0.y=3, b1.y=13, nb.y=10, gy=6 > 0.
+			//    Active strip pans +48 source px (+6.0 D1 cells = +24 half-res px); stationary bars have high-contrast
+			//    period-96-source-px stripes so shifting by +48 source px flips 940 <-> 64 codes (maximal bar SAD).
+			constexpr int kW = 256, kH = 256, kBar = 48, kSeedDx = 48;
+			auto barStripe = [](int x) -> uint16_t { return (((x / 48) & 1) ? 940u : 64u) << 6; };
+			auto activeTex = [](int x, int y) -> uint16_t {
+				return static_cast<uint16_t>((256u << 6) + (DejudderTexture(x, y) >> 2));
+			};
+			const DejudderFrame lbA = MakeDejudderFrame(kW, kH,
+				[&](int x, int y) -> uint16_t { return (y < kBar || y >= kH - kBar) ? barStripe(x) : activeTex(x, y); },
+				[&](int x, int y, int c) -> uint16_t { return DejudderTexture(x * 2, y, 7 + c); });
+			const DejudderFrame lbB = MakeDejudderFrame(kW, kH,
+				[&](int x, int y) -> uint16_t { return (y < kBar || y >= kH - kBar) ? barStripe(x) : activeTex(x - kSeedDx, y); },
+				[&](int x, int y, int c) -> uint16_t { return DejudderTexture((x - kSeedDx / 2) * 2, y, 7 + c); });
+			DejudderGpuPlanes gpLbA, gpLbB;
+			UploadDejudderFrame(gpu, lbA, gpLbA);
+			UploadDejudderFrame(gpu, lbB, gpLbB);
+			gpLbA.planes.sequence = 1;
+			gpLbB.planes.sequence = 2;
+
+			const float seed48[2][4] = {
+				{ static_cast<float>(kSeedDx) / 8.0f, 0.0f, 0.5f, 1.0f },
+				{ -static_cast<float>(kSeedDx) / 8.0f, 0.0f, 0.5f, 1.0f }
+			};
+
+			// 1a. pictureArea = true: GS_PICTURE restricts SAD check to active strip -> GPU mux writes seed48 into GlobalVector().
+			{
+				Dejudder::Settings s = DejudderTestSettings();
+				s.globalPrior = true;
+				s.estCandidates = true;
+				s.hostReadable = true;
+				s.pictureArea = true;
+				Dejudder::MotionWarp warp(fixture.Log(), gpu, s);
+				warp.SetPictureArea(0, kBar, kW, kH - kBar);
+				warp.SetSearchSeed(seed48);
+				Assert::IsTrue(warp.Estimate(gpLbA.planes, gpLbB.planes));
+				Assert::IsTrue(warp.SearchSeedUsed(), L"seeded Estimate must dispatch GapSeedHolds");
+				const std::array<float, 4> gvTrue = downloadGlobalVec(warp);
+				Assert::AreEqual(6.0f, gvTrue[0], 1e-3f, L"pictureArea=true must accept +6.0 cell active-strip seed into GlobalVector().x");
+				Assert::AreEqual(0.0f, gvTrue[1], 1e-3f);
+				Assert::AreEqual(0.5f, gvTrue[2], 2e-3f, L"accepted gap seed writes seed ambiguity 0.5 into GlobalVector().z");
+			}
+
+			// 1b. Negative control (pictureArea = false): stationary striped bars fail gs_max_ratio -> GPU mux rejects seed48.
+			{
+				Dejudder::Settings s = DejudderTestSettings();
+				s.globalPrior = true;
+				s.estCandidates = true;
+				s.hostReadable = true;
+				s.pictureArea = false;
+
+				Dejudder::MotionWarp unseeded(fixture.Log(), gpu, s);
+				unseeded.SetPictureArea(0, kBar, kW, kH - kBar);
+				Assert::IsTrue(unseeded.Estimate(gpLbA.planes, gpLbB.planes));
+				const std::array<float, 4> gvUnseeded = downloadGlobalVec(unseeded);
+
+				Dejudder::MotionWarp seeded(fixture.Log(), gpu, s);
+				seeded.SetPictureArea(0, kBar, kW, kH - kBar);
+				seeded.SetSearchSeed(seed48);
+				Assert::IsTrue(seeded.Estimate(gpLbA.planes, gpLbB.planes));
+				const std::array<float, 4> gvFalse = downloadGlobalVec(seeded);
+				Assert::IsTrue(std::fabs(gvFalse[0] - 6.0f) > 3.0f,
+					L"negative control: pictureArea=false must reject +6.0 cell seed due to stationary bar SAD");
+				Assert::IsTrue(gvFalse == gvUnseeded,
+					L"negative control: rejected seed leaves GlobalVector() bit-identical to unseeded D1");
+			}
+
+			// 2. objectStrength 0.5 -> 1.0 (Estimate + SnapshotForWarp) -> SetSettings(0.5) without re-estimating
+			//    must invalidate both Camera() and SnapCamera(), and SetPictureArea(0, 0, kW, kH) before Warp()
+			//    without re-estimating must bypass stale letterbox picture texture via !pictureDirty.
+			{
+				static constexpr int kPanDx = 12, kCropBar = 36;   // block row by=2 [32, 48) has centre y=40 >= 36 -> trusted pan (+12, 0)
+				const DejudderFrame fullA = MakeDejudderFrame(kW, kH,
+					[](int x, int y) { return DejudderTexture(x, y); },
+					[](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); });
+				const DejudderFrame fullB = MakeDejudderFrame(kW, kH,
+					[](int x, int y) { return DejudderTexture(x - kPanDx, y); },
+					[](int x, int y, int c) { return DejudderTexture((x - kPanDx / 2) * 2, y, 7 + c); });
+				const DejudderFrame fullC = MakeDejudderFrame(kW, kH,
+					[](int x, int y) { return static_cast<uint16_t>(DejudderTexture(x - 2 * kPanDx, y) * 3 / 4); },
+					[](int x, int y, int c) { return DejudderTexture((x - kPanDx) * 2, y, 7 + c); });
+				const DejudderFrame fullD = MakeDejudderFrame(kW, kH,
+					[](int x, int y) { return DejudderTexture(x - 3 * kPanDx, y); },
+					[](int x, int y, int c) { return DejudderTexture((x - 3 * kPanDx / 2) * 2, y, 7 + c); });
+				DejudderGpuPlanes pA, pB, pC, pD;
+				UploadDejudderFrame(gpu, fullA, pA);
+				UploadDejudderFrame(gpu, fullB, pB);
+				UploadDejudderFrame(gpu, fullC, pC);
+				UploadDejudderFrame(gpu, fullD, pD);
+				pA.planes.sequence = 10; pB.planes.sequence = 11; pC.planes.sequence = 12; pD.planes.sequence = 13;
+
+				Dejudder::Settings s = DejudderTestSettings();
+				s.globalPrior = true;
+				s.pictureArea = true;
+				s.hostReadable = true;
+				s.minTrustedShare = 0.0f;
+				s.objectStrength = 0.5f;
+				Dejudder::MotionWarp warp(fixture.Log(), gpu, s);
+				warp.SetPictureArea(0, kCropBar, kW, kH - kCropBar);
+				Assert::IsTrue(warp.Estimate(pA.planes, pB.planes));
+				Assert::IsTrue(warp.Estimate(pA.planes, pB.planes));
+				Assert::IsTrue(warp.SnapshotForWarp());
+				Assert::IsNotNull(warp.Camera(), L"precondition: objectStrength=0.5 populates Camera()");
+				Assert::IsNotNull(warp.SnapCamera(), L"precondition: objectStrength=0.5 populates SnapCamera()");
+
+				// 3a. Direct Warp() BEFORE SetPictureArea(0, 0, kW, kH): row y=34 (< kCropBar=36) is held unwarped via PIC_TEX.
+				Dejudder::Planes outBefore{};
+				Assert::IsTrue(warp.Warp(pA.planes, 0.5f, outBefore));
+				const std::vector<uint16_t> lumaBefore = DownloadPlane(gpu, outBefore.luma);
+
+				// 3b. SetPictureArea(0, 0, kW, kH) sets pictureDirty=true; direct Warp() WITHOUT Estimate must use updated bounds!
+				warp.SetPictureArea(0, 0, kW, kH);
+				Dejudder::Planes outAfter{};
+				Assert::IsTrue(warp.Warp(pA.planes, 0.5f, outAfter));
+				const std::vector<uint16_t> lumaAfter = DownloadPlane(gpu, outAfter.luma);
+
+				size_t sameBeforeAsSrc = 0, warpedAfterDiff = 0;
+				constexpr int kProbeY = 34;   // inside block row by=2 [32, 48) (trusted), but < kCropBar=36
+				for (int x = 32; x < kW - 32; ++x)
+				{
+					const size_t idx = static_cast<size_t>(kProbeY) * kW + x;
+					if (lumaBefore[idx] == fullA.luma[idx])
+						++sameBeforeAsSrc;
+					if (lumaAfter[idx] != lumaBefore[idx])
+						++warpedAfterDiff;
+				}
+				Assert::AreEqual<size_t>(static_cast<size_t>(kW - 64), sameBeforeAsSrc,
+					L"control: before SetPictureArea(0,0,w,h), row y=34 (<36) is held unwarped");
+				Assert::IsTrue(warpedAfterDiff > static_cast<size_t>((kW - 64) / 2),
+					L"!pictureDirty must bypass stale letterbox picture texture on direct Warp() without Estimate");
+
+				// 2b. objectStrength 1.0 Estimate + SnapshotForWarp -> SetSettings(0.5) must return nullptr Camera() & SnapCamera().
+				s.objectStrength = 1.0f;
+				warp.SetSettings(s);
+				Assert::IsTrue(warp.Estimate(pA.planes, pB.planes));
+				Assert::IsTrue(warp.SnapshotForWarp());
+				s.objectStrength = 0.5f;
+				warp.SetSettings(s);
+				Assert::IsNull(warp.Camera(), L"SetSettings(0.5) after objectStrength=1.0 Estimate must not serve stale Camera()");
+				Assert::IsNull(warp.SnapCamera(), L"SetSettings(0.5) after objectStrength=1.0 Snapshot must not serve stale SnapCamera()");
+
+				// 3c. Multi-frame sequence exercising strengthState[2], fadeState[2], and cgCounts[2] ping-pong cleanly.
+				auto guide = std::make_shared<CameraModel::GuidanceFrame>();
+				guide->active = true;
+				guide->useModelGlobal = true;
+				guide->globalFwd[0] = static_cast<float>(kPanDx);
+				guide->globalBwd[0] = -static_cast<float>(kPanDx);
+				warp.SetCameraGuidance(guide);
+				Assert::IsTrue(warp.Estimate(pA.planes, pB.planes));
+				Assert::IsNotNull(warp.Camera());
+				warp.SetCameraGuidance(guide);
+				Assert::IsTrue(warp.Estimate(pB.planes, pC.planes));
+				warp.SetCameraGuidance(guide);
+				Assert::IsTrue(warp.Estimate(pC.planes, pD.planes));
+				warp.SetCameraGuidance(nullptr);
+				Assert::IsTrue(warp.Estimate(pA.planes, pB.planes));
+			}
+
+			AssertCleanLibplaceboLog(log, "LetterboxSearchSeedRespectsPictureAreaAndSettingsChangeInvalidatesCamera");
 		}
 	};
 }

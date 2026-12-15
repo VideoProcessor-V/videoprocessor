@@ -496,7 +496,31 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"WARP GPU fixture required for D1 shader compilation check");
 			pl_gpu gpu = fixture.Gpu();
-			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			struct DispatchGuard
+			{
+				pl_dispatch d = nullptr;
+				explicit DispatchGuard(pl_dispatch v) : d(v) {}
+				~DispatchGuard() { if (d) pl_dispatch_destroy(&d); }
+				DispatchGuard(const DispatchGuard&) = delete;
+				DispatchGuard& operator=(const DispatchGuard&) = delete;
+			};
+			struct TexPoolGuard
+			{
+				pl_gpu g = nullptr;
+				std::vector<pl_tex*> ptrs;
+				explicit TexPoolGuard(pl_gpu gpuIn) : g(gpuIn) {}
+				pl_tex* Track(pl_tex* t) { ptrs.push_back(t); return t; }
+				~TexPoolGuard()
+				{
+					for (pl_tex* t : ptrs)
+						if (t && *t)
+							pl_tex_destroy(g, t);
+				}
+				TexPoolGuard(const TexPoolGuard&) = delete;
+				TexPoolGuard& operator=(const TexPoolGuard&) = delete;
+			};
+			DispatchGuard dispatchGuard(pl_dispatch_create(fixture.Log(), gpu));
+			pl_dispatch dispatch = dispatchGuard.d;
 			Assert::IsNotNull(dispatch, L"pl_dispatch_create");
 
 			auto runCustom = [&](const char* desc, const char* header, const char* body,
@@ -556,21 +580,34 @@ namespace VideoProcessorTest
 				return t;
 			};
 
-			pl_tex l1A = makeTex(48, 32, r16f);
-			pl_tex l1B = makeTex(48, 32, r16f);
-			pl_tex l2A = makeTex(24, 16, r16f);
-			pl_tex l2B = makeTex(24, 16, r16f);
-			pl_tex outPair[2] = { makeTex(1, 1, rgba32f), makeTex(1, 1, rgba32f) };
-			pl_tex secPair[2] = { makeTex(1, 1, rgba32f), makeTex(1, 1, rgba32f) };
+			pl_tex l1A = nullptr, l1B = nullptr, l2A = nullptr, l2B = nullptr;
+			pl_tex outPair[2] = { nullptr, nullptr };
+			pl_tex secPair[2] = { nullptr, nullptr };
 			pl_tex sad2 = nullptr, sad1 = nullptr, pick = nullptr;
 			pl_tex bothSad2 = nullptr, bothSad1 = nullptr, bothPick = nullptr;
+			TexPoolGuard outerTexGuard(gpu);
+			outerTexGuard.Track(&l1A); outerTexGuard.Track(&l1B);
+			outerTexGuard.Track(&l2A); outerTexGuard.Track(&l2B);
+			outerTexGuard.Track(&outPair[0]); outerTexGuard.Track(&outPair[1]);
+			outerTexGuard.Track(&secPair[0]); outerTexGuard.Track(&secPair[1]);
+			outerTexGuard.Track(&sad2); outerTexGuard.Track(&sad1); outerTexGuard.Track(&pick);
+			outerTexGuard.Track(&bothSad2); outerTexGuard.Track(&bothSad1); outerTexGuard.Track(&bothPick);
+			l1A = makeTex(48, 32, r16f);
+			l1B = makeTex(48, 32, r16f);
+			l2A = makeTex(24, 16, r16f);
+			l2B = makeTex(24, 16, r16f);
+			outPair[0] = makeTex(1, 1, rgba32f); outPair[1] = makeTex(1, 1, rgba32f);
+			secPair[0] = makeTex(1, 1, rgba32f); secPair[1] = makeTex(1, 1, rgba32f);
 			std::string error;
 
-			// 1. Serial RunSingle (kGlobalHeader + kGlobalBody).
-			Assert::IsTrue(RunSingle(gpu, false, l1A, l1B, l2A, l2B, outPair[0], nullptr, sad2, sad1, pick,
+			// 1. Serial RunSingle (serialReference == true: kGlobalHeader + kGlobalBody).
+			Assert::IsTrue(RunSingle(gpu, true, l1A, l1B, l2A, l2B, outPair[0], nullptr, sad2, sad1, pick,
 				dispatchFn, dispatchPerBlockFn, error), L"serial RunSingle D1 shaders must compile and run on WARP");
-			// 2. Parallel RunSingle with GLOBAL_TWO (kGlobalSumHeader, kGlobalL2Body, kGlobalPickHeader, kGlobalPick2Body, kGlobalL1Body, kGlobalPick1Body).
-			Assert::IsTrue(RunSingle(gpu, true, l1A, l1B, l2A, l2B, outPair[0], secPair[0], sad2, sad1, pick,
+			// 1b. Parallel RunSingle without GLOBAL_TWO (serialReference == false, second == nullptr).
+			Assert::IsTrue(RunSingle(gpu, false, l1A, l1B, l2A, l2B, outPair[0], nullptr, sad2, sad1, pick,
+				dispatchFn, dispatchPerBlockFn, error), L"parallel RunSingle (no GLOBAL_TWO) D1 shaders must compile and run on WARP");
+			// 2. Parallel RunSingle with GLOBAL_TWO (serialReference == false, second != nullptr).
+			Assert::IsTrue(RunSingle(gpu, false, l1A, l1B, l2A, l2B, outPair[0], secPair[0], sad2, sad1, pick,
 				dispatchFn, dispatchPerBlockFn, error), L"parallel RunSingle (GLOBAL_TWO) D1 shaders must compile and run on WARP");
 			// 3. Parallel RunBoth with GLOBAL_TWO (kGlobalBothHeader, kGlobalBothL2Header, kGlobalBothL2Body, kGlobalBothPick2Body, kGlobalBothL1Body, kGlobalBothPick1Body).
 			Assert::IsTrue(RunBoth(gpu, l1A, l1B, l2A, l2B, outPair, secPair, bothSad2, bothSad1, bothPick,
@@ -634,34 +671,35 @@ namespace VideoProcessorTest
 					Assert::IsTrue(v[2] >= 0.0f && v[2] < 0.5f, L"known pan: z = best / second well below 1 (an unambiguous match)");
 					Assert::AreEqual(1.0f, v[3], 1e-6f, what);
 				};
-				pl_tex panL1A = makeLevel(48, 32, 0, 0, 41u);
-				pl_tex panL1B = makeLevel(48, 32, 4 * d2x, 4 * d2y, 41u);
-				pl_tex panL2A = makeLevel(24, 16, 0, 0, 43u);
-				pl_tex panL2B = makeLevel(24, 16, d2x, d2y, 43u);
-				pl_tex panOut[2] = { makeReadable(), makeReadable() };
-				pl_tex panSec[2] = { makeReadable(), makeReadable() };
+				pl_tex panL1A = nullptr, panL1B = nullptr, panL2A = nullptr, panL2B = nullptr;
+				pl_tex panOut[2] = { nullptr, nullptr };
+				pl_tex panSec[2] = { nullptr, nullptr };
+				TexPoolGuard panTexGuard(gpu);
+				panTexGuard.Track(&panL1A); panTexGuard.Track(&panL1B);
+				panTexGuard.Track(&panL2A); panTexGuard.Track(&panL2B);
+				panTexGuard.Track(&panOut[0]); panTexGuard.Track(&panOut[1]);
+				panTexGuard.Track(&panSec[0]); panTexGuard.Track(&panSec[1]);
+				panL1A = makeLevel(48, 32, 0, 0, 41u);
+				panL1B = makeLevel(48, 32, 4 * d2x, 4 * d2y, 41u);
+				panL2A = makeLevel(24, 16, 0, 0, 43u);
+				panL2B = makeLevel(24, 16, d2x, d2y, 43u);
+				panOut[0] = makeReadable(); panOut[1] = makeReadable();
+				panSec[0] = makeReadable(); panSec[1] = makeReadable();
 				const float e1x = static_cast<float>(4 * d2x), e1y = static_cast<float>(4 * d2y);
 
 				Assert::IsTrue(RunSingle(gpu, true, panL1A, panL1B, panL2A, panL2B, panOut[0], nullptr, sad2, sad1, pick,
 					dispatchFn, dispatchPerBlockFn, error), L"serial RunSingle on the known pan");
 				expectPan(readVector(panOut[0]), e1x, e1y, L"serial RunSingle recovers the known pan (+8, -4)");
+				Assert::IsTrue(RunSingle(gpu, false, panL1A, panL1B, panL2A, panL2B, panOut[1], nullptr, sad2, sad1, pick,
+					dispatchFn, dispatchPerBlockFn, error), L"parallel RunSingle (no GLOBAL_TWO) on the known pan");
+				expectPan(readVector(panOut[1]), e1x, e1y, L"parallel RunSingle (no GLOBAL_TWO) recovers the known pan (+8, -4)");
 				Assert::IsTrue(RunSingle(gpu, false, panL1A, panL1B, panL2A, panL2B, panOut[1], panSec[0], sad2, sad1, pick,
-					dispatchFn, dispatchPerBlockFn, error), L"parallel RunSingle on the known pan");
+					dispatchFn, dispatchPerBlockFn, error), L"parallel RunSingle (GLOBAL_TWO) on the known pan");
 				expectPan(readVector(panOut[1]), e1x, e1y, L"parallel RunSingle (GLOBAL_TWO) recovers the known pan (+8, -4)");
 				Assert::IsTrue(RunBoth(gpu, panL1A, panL1B, panL2A, panL2B, panOut, panSec, bothSad2, bothSad1, bothPick,
 					dispatchPerBlockFn, error), L"RunBoth on the known pan");
 				expectPan(readVector(panOut[0]), e1x, e1y, L"RunBoth A to B recovers (+8, -4)");
 				expectPan(readVector(panOut[1]), -e1x, -e1y, L"RunBoth B to A recovers (-8, +4)");
-
-				pl_tex_destroy(gpu, &panL1A);
-				pl_tex_destroy(gpu, &panL1B);
-				pl_tex_destroy(gpu, &panL2A);
-				pl_tex_destroy(gpu, &panL2B);
-				for (int k = 0; k < 2; ++k)
-				{
-					pl_tex_destroy(gpu, &panOut[k]);
-					pl_tex_destroy(gpu, &panSec[k]);
-				}
 			}
 
 			// 5. Negative control: syntactically invalid GLSL body is rejected by libplacebo compute compiler.
@@ -670,13 +708,7 @@ namespace VideoProcessorTest
 				badDesc, 1, nullptr, 0, 1, 1, 1, 1),
 				L"negative control: broken GLSL must fail WARP compute compilation");
 
-			pl_tex_destroy(gpu, &l1A); pl_tex_destroy(gpu, &l1B);
-			pl_tex_destroy(gpu, &l2A); pl_tex_destroy(gpu, &l2B);
-			pl_tex_destroy(gpu, &outPair[0]); pl_tex_destroy(gpu, &outPair[1]);
-			pl_tex_destroy(gpu, &secPair[0]); pl_tex_destroy(gpu, &secPair[1]);
-			pl_tex_destroy(gpu, &sad2); pl_tex_destroy(gpu, &sad1); pl_tex_destroy(gpu, &pick);
-			pl_tex_destroy(gpu, &bothSad2); pl_tex_destroy(gpu, &bothSad1); pl_tex_destroy(gpu, &bothPick);
-			pl_dispatch_destroy(&dispatch);
+
 		}
 
 		TEST_METHOD(RunSingleAndRunBothRejectInvalidInputsVisiblyWithoutDispatching)

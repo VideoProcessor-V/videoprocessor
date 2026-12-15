@@ -236,14 +236,29 @@ namespace VideoProcessorTest
 			const int w = (frameW + static_cast<int>(s) - 1) / static_cast<int>(s), h = (frameH + static_cast<int>(s) - 1) / static_cast<int>(s);
 			const std::vector<Wave> waves = MakeWaves(seed, s, 90.0);
 			const Rect pic = Pic(frameW, frameH);
+			double sumErrX = 0.0, sumErrY = 0.0, maxAbs = 0.0;
 			for (int k = 0; k < pairs; ++k)
 			{
 				std::vector<Layer> la(1, Shifted(waves, k * tx, k * ty));
 				std::vector<Layer> lb(1, Shifted(waves, (k + 1) * tx, (k + 1) * ty));
 				const std::vector<uint8_t> A = To8(RenderD(w, h, s, la, 1.0, 0.0, seed * 31 + 2 * k, 1.0));
 				const std::vector<uint8_t> B = To8(RenderD(w, h, s, lb, 1.0, 0.0, seed * 31 + 2 * k + 1, 1.0));
-				Both(eq, name, Translation(tx + errX, ty + errY), View8(A, B, w, h, s), pic, InlierMask(), RefineOptions());
+				const RefineResult r = Both(eq, name, Translation(tx + errX, ty + errY), View8(A, B, w, h, s), pic, InlierMask(), RefineOptions());
+				Assert::IsTrue(r.status == RefineStatus::Refined, L"GPU pan pair must refine");
+				Assert::IsTrue(r.residualAfter < r.residualBefore, L"GPU pan must lower photometric residual");
+				const double ex = r.model.h[2] - tx;
+				const double ey = r.model.h[5] - ty;
+				sumErrX += ex;
+				sumErrY += ey;
+				maxAbs = (std::max)(maxAbs, std::hypot(ex, ey));
 			}
+			const double biasBar = (s >= 4.0) ? 0.04 : 0.02;
+			const double maxBar = (s >= 4.0) ? 0.10 : 0.05;
+			Assert::AreEqual(pairs, eq.gpuCalls, L"every GPU pan pair must execute through the GPU kernels");
+			Assert::IsTrue(std::fabs(sumErrX / pairs) <= biasBar && std::fabs(sumErrY / pairs) <= biasBar,
+				L"GPU pan mean bias above ground-truth bar");
+			Assert::IsTrue(maxAbs <= maxBar, L"GPU pan max per-pair error above ground-truth bar");
+			Assert::IsTrue(std::hypot(errX, errY) > maxAbs, L"negative control: initial perturbation must exceed recovered error");
 		}
 
 		std::vector<uint16_t> To10(const std::vector<double>& v)
@@ -325,6 +340,10 @@ namespace VideoProcessorTest
 			Eq eq;
 			const RefineResult r = Both(eq, "fade", Translation(tx + 0.8, -0.4), View8(A, B, w, h, s), Pic(1920, 1080), InlierMask(), RefineOptions());
 			Assert::IsTrue(r.status == RefineStatus::Refined);
+			Assert::IsTrue(std::fabs(r.model.h[2] - tx) <= 0.02 && std::fabs(r.model.h[5]) <= 0.02, L"GPU fade pan translation off ground truth");
+			Assert::IsTrue(std::fabs(r.gain - 0.8) < 0.01, L"GPU fade gain off ground truth");
+			Assert::IsTrue(std::fabs(r.offset - 10.0) < 1.5, L"GPU fade offset off ground truth");
+			Assert::IsTrue(r.residualAfter < r.residualBefore, L"GPU fade must reduce residual");
 			Report("fade", eq);
 		}
 
@@ -1225,20 +1244,55 @@ namespace VideoProcessorTest
 				const RefineResult r3C = checkStrictParity("2-layer 3C only", start, view, pic, InlierMask(), opt3C);
 				const RefineResult rTukey = checkStrictParity("2-layer Tukey only", start, view, pic, InlierMask(), optTukey);
 				const RefineResult rBoth = checkStrictParity("2-layer 3C+Tukey", start, view, pic, InlierMask(), optBoth);
-				(void)rTukey;
 
 				const double errBase = std::hypot(rBase.model.h[2] - tx, rBase.model.h[5] - ty);
 				const double err3C = std::hypot(r3C.model.h[2] - tx, r3C.model.h[5] - ty);
+				const double errTukey = std::hypot(rTukey.model.h[2] - tx, rTukey.model.h[5] - ty);
 				const double errBoth = std::hypot(rBoth.model.h[2] - tx, rBoth.model.h[5] - ty);
 				const double diff3CvsBase = MaxCornerDifference(r3C.model, rBase.model, pic) * diag;
+				const double diffBothVsTukey = MaxCornerDifference(rBoth.model, rTukey.model, pic) * diag;
 				const double diffBothVs3C = MaxCornerDifference(rBoth.model, r3C.model, pic) * diag;
 				const double diffBothVsBase = MaxCornerDifference(rBoth.model, rBase.model, pic) * diag;
 
+				Assert::IsTrue(rTukey.status == RefineStatus::Refined, L"Tukey-only must refine cleanly on 2-layer scene");
 				Assert::IsTrue(rBoth.status == RefineStatus::Refined, L"3C+Tukey must refine cleanly on 2-layer scene");
+				Assert::IsTrue(errTukey > 0.5, L"negative control: unstratified Tukey cannot defeat >85% majority-crowd hijack without 3C");
 				Assert::IsTrue(diff3CvsBase > 0.1, L"negative control: 3C spatial stratification must materially change model vs unstratified Huber");
+				Assert::IsTrue(diffBothVsTukey > 0.02, L"negative control: 3C+Tukey must materially differ from Tukey-only");
 				Assert::IsTrue(diffBothVs3C > 0.02, L"negative control: Tukey iter>=1 must materially change model vs 3C Huber");
 				Assert::IsTrue(diffBothVsBase > 0.1, L"negative control: 3C+Tukey must materially differ from default Huber");
 				Assert::IsTrue(errBoth < err3C && err3C < errBase, L"3C+Tukey must strictly reduce crowd-pull error vs 3C-only and default Huber");
+
+				// Companion minority-outlier 2-layer scene (<30% crowd area at equal texture amplitude) where unstratified
+				// quadrantMinShare=0 keeps background as the majority (>70% > 50% M-estimator breakdown point), proving
+				// GPU==CPU parity AND that unstratified Tukey strictly outperforms unstratified Huber on minority outliers.
+				const std::vector<Wave> minBgWaves = MakeWaves(801, s, 60.0);
+				const std::vector<Wave> minCrowdWaves = MakeWaves(801, s, 60.0);
+				const double minSplitY = 0.72 * frameH;
+				std::vector<Layer> minLA(2), minLB(2);
+				minLA[0] = Shifted(minBgWaves, 0.0, 0.0);
+				minLA[1] = Shifted(minCrowdWaves, 0.0, 0.0);
+				minLA[1].clip = true; minLA[1].l = 0; minLA[1].r = frameW; minLA[1].t = minSplitY; minLA[1].b = frameH;
+				minLB[0] = Shifted(minBgWaves, tx, ty);
+				minLB[1] = Shifted(minCrowdWaves, tx + crowdRelX, ty);
+				minLB[1].clip = true; minLB[1].l = 0; minLB[1].r = frameW; minLB[1].t = minSplitY; minLB[1].b = frameH;
+
+				const std::vector<uint8_t> minA = To8(RenderD(w, h, s, minLA, 1.0, 0.0, 912, 0.5));
+				const std::vector<uint8_t> minB = To8(RenderD(w, h, s, minLB, 1.0, 0.0, 913, 0.5));
+				const LumaPairView minView = View8(minA, minB, w, h, s);
+
+				const RefineResult rMinBase = checkStrictParity("minority-outlier default huber", start, minView, pic, InlierMask(), optBase);
+				const RefineResult rMinTukey = checkStrictParity("minority-outlier Tukey only", start, minView, pic, InlierMask(), optTukey);
+				const double errMinBase = std::hypot(rMinBase.model.h[2] - tx, rMinBase.model.h[5] - ty);
+				const double errMinTukey = std::hypot(rMinTukey.model.h[2] - tx, rMinTukey.model.h[5] - ty);
+				const double diffMinTukeyVsBase = MaxCornerDifference(rMinTukey.model, rMinBase.model, pic) * diag;
+
+				Assert::IsTrue(rMinTukey.status == RefineStatus::Refined,
+					L"Tukey-only must refine cleanly on minority-outlier 2-layer scene");
+				Assert::IsTrue(diffMinTukeyVsBase > 0.02,
+					L"negative control: Tukey-only must materially change model vs default Huber on minority-outlier scene");
+				Assert::IsTrue(errMinTukey < errMinBase,
+					L"Tukey-only must strictly reduce crowd-pull error vs default Huber on minority-outlier scene");
 			}
 
 			// 2. Masked Similarity (4-param geometry + fade) with empty/partial cells exercising Phase B leftover fill.
@@ -1305,6 +1359,69 @@ namespace VideoProcessorTest
 				Assert::IsTrue(rGrain.robustSigma > (0.5 * std::sqrt(2.0)) * opt.minGradientCodes,
 					L"heavy-grain case must exercise the CSGate binomial pre-filter path");
 			}
+		}
+
+		// GAP-01 (Batch 3 GPU): GPU/CPU parity on letterboxed active strip with stationary checkerboard bars
+		// (low-noise direct + high-grain binomial-filtered, Bicubic + Bilinear) and < 4x4 luma tap SkippedFewPixels.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuActivePictureBoundsParityAndTinyRectSkippedFewPixels)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GpuActivePictureBoundsParityAndTinyRectSkippedFewPixels)
+		{
+			const int frameW = 1920, frameH = 1080;
+			const double s = 2.0;
+			const int w = static_cast<int>(frameW / s), h = static_cast<int>(frameH / s);
+			const double tx = 2.5, ty = 0.0;
+			const int barSrc = 200;
+			const int barEng = static_cast<int>(barSrc / s);
+			Rect activePic;
+			activePic.left = 0; activePic.top = barSrc; activePic.right = frameW; activePic.bottom = frameH - barSrc;
+			const Rect fullPic = Pic(frameW, frameH);
+			const std::vector<Wave> waves = MakeWaves(77, s, 90.0);
+
+			auto stampCheckerBars = [&](std::vector<uint8_t>& img) {
+				for (int y = 0; y < h; ++y)
+				{
+					if (y >= barEng && y < h - barEng) continue;
+					for (int x = 0; x < w; ++x)
+						img[static_cast<size_t>(y) * w + x] = (((x / 2) ^ (y / 2)) & 1) ? 235u : 20u;
+				}
+			};
+
+			Eq eq;
+			for (const double noise : { 1.0, 18.0 })
+			{
+				std::vector<uint8_t> A = To8(RenderD(w, h, s, std::vector<Layer>(1, Shifted(waves, 0.0, 0.0)), 1.0, 0.0, 501, noise));
+				std::vector<uint8_t> B = To8(RenderD(w, h, s, std::vector<Layer>(1, Shifted(waves, tx, ty)), 1.0, 0.0, 502, noise));
+				stampCheckerBars(A);
+				stampCheckerBars(B);
+				const LumaPairView view = View8(A, B, w, h, s);
+				const Params start = Translation(tx + 0.7, -0.35);
+
+				for (const RefineInterp interp : { RefineInterp::Bicubic, RefineInterp::Bilinear })
+				{
+					RefineOptions opt;
+					opt.interp = interp;
+					const RefineResult rActive = Both(eq, "active-strip", start, view, activePic, InlierMask(), opt);
+					Assert::IsTrue(rActive.status == RefineStatus::Refined, L"GPU active-strip must refine cleanly");
+					const double errActive = std::hypot(rActive.model.h[2] - tx, rActive.model.h[5] - ty);
+					Assert::IsTrue(errActive <= (noise > 10.0 ? 0.20 : 0.06), L"GPU active-strip must recover sub-pixel pan");
+
+					// Same-input negative control: full-frame rect suffers stationary matte pull.
+					const RefineResult rFull = Both(eq, "full-matte-neg", start, view, fullPic, InlierMask(), opt);
+					const double errFull = std::hypot(rFull.model.h[2] - tx, rFull.model.h[5] - ty);
+					Assert::IsTrue(rFull.status != RefineStatus::Refined || errFull > errActive + 0.25,
+						L"negative control: full-frame rect must suffer stationary matte pull on GPU");
+				}
+
+				// < 4x4 luma taps: Both() asserts GPU status == CPU status == SkippedFewPixels.
+				Rect tinyPic;
+				tinyPic.left = 0; tinyPic.top = 0; tinyPic.right = 6; tinyPic.bottom = 6;
+				const RefineResult rTiny = Both(eq, "tiny-rect", start, view, tinyPic, InlierMask(), RefineOptions());
+				Assert::IsTrue(rTiny.status == RefineStatus::SkippedFewPixels,
+					L"GPU active rect with < 4x4 luma taps must return SkippedFewPixels");
+			}
+			Report("active-picture bounds", eq);
 		}
 	};
 }

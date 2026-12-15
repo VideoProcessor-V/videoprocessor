@@ -10,6 +10,37 @@
 
 namespace VideoProcessorTest
 {
+	namespace DejudderHookTestDetail
+	{
+		struct PlTexGuard
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex* tex = nullptr;
+			PlTexGuard(pl_gpu g, pl_tex* t) : gpu(g), tex(t) {}
+			PlTexGuard(const PlTexGuard&) = delete;
+			PlTexGuard& operator=(const PlTexGuard&) = delete;
+			~PlTexGuard() { if (gpu && tex && *tex) pl_tex_destroy(gpu, tex); }
+		};
+
+		struct ScopedLogCapture
+		{
+			TargetLutGpuFixture& fixture;
+			bool active = true;
+			ScopedLogCapture(TargetLutGpuFixture& f, std::string& log) : fixture(f) { fixture.CaptureLog(&log); }
+			ScopedLogCapture(const ScopedLogCapture&) = delete;
+			ScopedLogCapture& operator=(const ScopedLogCapture&) = delete;
+			void Stop()
+			{
+				if (active)
+				{
+					fixture.CaptureLog(nullptr);
+					active = false;
+				}
+			}
+			~ScopedLogCapture() { Stop(); }
+		};
+	}
+
 	TEST_CLASS(DejudderHookTests)
 	{
 	public:
@@ -32,10 +63,14 @@ namespace VideoProcessorTest
             std::vector<RgbaPixel> white(16*16,RgbaPixel{255,255,255,255});
             pl_tex_params sourceParams{};sourceParams.w=16;sourceParams.h=16;sourceParams.format=format;
             sourceParams.sampleable=true;sourceParams.initial_data=white.data();
-            pl_tex source=pl_tex_create(gpu,&sourceParams);Assert::IsNotNull(source);
+            pl_tex source=pl_tex_create(gpu,&sourceParams);
+            DejudderHookTestDetail::PlTexGuard sourceGuard(gpu,&source);
+            Assert::IsNotNull(source);
             pl_tex_params targetParams{};targetParams.w=32;targetParams.h=16;targetParams.format=format;
             targetParams.renderable=true;targetParams.host_readable=true;targetParams.blit_dst=true;
-            pl_tex output=pl_tex_create(gpu,&targetParams);Assert::IsNotNull(output);
+            pl_tex output=pl_tex_create(gpu,&targetParams);
+            DejudderHookTestDetail::PlTexGuard outputGuard(gpu,&output);
+            Assert::IsNotNull(output);
             pl_hook broken{};broken.stages=PL_HOOK_RGB;broken.input=PL_HOOK_SIG_NONE;
             broken.signature=0x0070197;
             broken.hook=[](void*,const pl_hook_params*) {pl_hook_res r{};r.failed=true;return r;};
@@ -95,6 +130,7 @@ namespace VideoProcessorTest
 			sourceParams.sampleable = true;
 			sourceParams.initial_data = white.data();
 			pl_tex source = pl_tex_create(gpu, &sourceParams);
+			DejudderHookTestDetail::PlTexGuard sourceGuard(gpu, &source);
 			Assert::IsNotNull(source);
 			pl_tex_params targetParams{};
 			targetParams.w = 32;
@@ -104,6 +140,7 @@ namespace VideoProcessorTest
 			targetParams.host_readable = true;
 			targetParams.blit_dst = true;
 			pl_tex output = pl_tex_create(gpu, &targetParams);
+			DejudderHookTestDetail::PlTexGuard outputGuard(gpu, &output);
 			Assert::IsNotNull(output);
 			pl_hook broken{};
 			broken.stages = PL_HOOK_RGB;
@@ -187,7 +224,7 @@ namespace VideoProcessorTest
 			UploadDejudderFrame(gpu, a, planesA);
 			UploadDejudderFrame(gpu, b, planesB);
 			std::string log;
-			fixture.CaptureLog(&log);
+			DejudderHookTestDetail::ScopedLogCapture logGuard(fixture, log);
 			Dejudder::Settings settings = DejudderTestSettings();
 			settings.estStillZero = true;   // dejudder_est_still_zero (the renderer's default)
 			Dejudder::MotionWarp warp(fixture.Log(), gpu, settings);
@@ -280,6 +317,8 @@ namespace VideoProcessorTest
 				L"estStillZero=true stamps all identical top sub-blocks with own=true and exact (0, 0)");
 			Assert::AreEqual(0, offStampedStill,
 				L"negative control: estStillZero=false leaves unsplit identical sub-blocks at own=false (w=0)");
+			logGuard.Stop();
+			AssertCleanLibplaceboLog(log);
 		}
 
 		TEST_METHOD(DejudderFollowsAMovingPictureAndWarpsBySDelta)
@@ -384,6 +423,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			DejudderHookTestDetail::ScopedLogCapture logGuard(fixture, log);
 			pl_gpu gpu = fixture.Gpu();
 			const int width = 3840, height = 2160, frames = 8;
 			auto expected = [](double v) {
@@ -450,6 +491,8 @@ namespace VideoProcessorTest
 			}
 			if (!engineSeen) Logger::WriteMessage("note: the optical-flow engine was not available; the search only\n");
 			Assert::AreEqual(0, failures, L"the roll-off follows the true pan speed at 4K (within 0.05)");
+			logGuard.Stop();
+			AssertCleanLibplaceboLog(log);
 		}
 
 		TEST_METHOD(DejudderToleranceFollowsTheSourceRange)
@@ -667,6 +710,7 @@ namespace VideoProcessorTest
 			targetParams.renderable = true;
 			targetParams.host_readable = true;
 			pl_tex targetTexture = pl_tex_create(gpu, &targetParams);
+			DejudderHookTestDetail::PlTexGuard targetTextureGuard(gpu, &targetTexture);
 			Assert::IsNotNull(targetTexture);
 			pl_render_params params = pl_render_fast_params;
 			params.dither_params = nullptr;
@@ -758,7 +802,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
 			std::string log;
-			fixture.CaptureLog(&log);
+			DejudderHookTestDetail::ScopedLogCapture logGuard(fixture, log);
 			const int width = 256, height = 128;
 			static constexpr int dx = 12, dy = 6;
 			auto chroma = [](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); };
@@ -780,6 +824,7 @@ namespace VideoProcessorTest
 			targetParams.renderable = true;
 			targetParams.host_readable = true;
 			pl_tex targetTexture = pl_tex_create(gpu, &targetParams);
+			DejudderHookTestDetail::PlTexGuard targetTextureGuard(gpu, &targetTexture);
 			Assert::IsNotNull(targetTexture);
 			pl_render_params params = pl_render_fast_params;
 			params.dither_params = nullptr;
@@ -941,6 +986,8 @@ namespace VideoProcessorTest
 				Assert::IsTrue(heldBlocks > 0, L"expected blocks inside the held subtitle rectangles");
 				Assert::IsTrue(movingBlocks > 0, L"the pan's blocks outside the holds carry vectors (the readback is real)");
 			}
+			logGuard.Stop();
+			AssertCleanLibplaceboLogExceptPreOutputBug(log);
 		}
 
 		// Bug hunt 2026-10-17: the cached picture (PRE_OUTPUT) already has the
@@ -951,6 +998,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			DejudderHookTestDetail::ScopedLogCapture logGuard(fixture, log);
 			pl_gpu gpu = fixture.Gpu();
 			const int width = 128, height = 64;
 			auto chroma = [](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); };
@@ -1056,6 +1105,8 @@ namespace VideoProcessorTest
 				std::to_wstring(fixedMax) + L" codes").c_str());
 			Assert::IsTrue(twiceMax >= 8, (L"with the LUT on the extra's target it should apply twice; max diff " +
 				std::to_wstring(twiceMax)).c_str());
+			logGuard.Stop();
+			AssertCleanLibplaceboLogExceptPreOutputBug(log);
 		}
 
 		TEST_METHOD(DejudderRenderedWarpMatchesTheSourceWarp)
@@ -1096,6 +1147,7 @@ namespace VideoProcessorTest
 				targetParams.renderable = true;
 				targetParams.host_readable = true;
 				pl_tex targetTexture = pl_tex_create(gpu, &targetParams);
+				DejudderHookTestDetail::PlTexGuard targetTextureGuard(gpu, &targetTexture);
 				Assert::IsNotNull(targetTexture);
 				pl_render_params params = pl_render_fast_params;
 				params.dither_params = nullptr;
@@ -1268,6 +1320,7 @@ namespace VideoProcessorTest
 				tp.host_readable = true;
 				tp.blit_dst = true;
 				pl_tex targetTexture = pl_tex_create(gpu, &tp);
+				DejudderHookTestDetail::PlTexGuard targetTextureGuard(gpu, &targetTexture);
 				pl_render_params params = pl_render_fast_params;
 				params.dither_params = nullptr;
 				params.error_diffusion = nullptr;
@@ -1615,6 +1668,7 @@ namespace VideoProcessorTest
 			rp.sampleable = true;
 			rp.initial_data = halfs.data();
 			pl_tex raw = rp.format ? pl_tex_create(gpu, &rp) : nullptr;
+			DejudderHookTestDetail::PlTexGuard rawGuard(gpu, &raw);
 			Assert::IsNotNull(raw);
 			const bool smoothed = warp.Smooth(raw);
 			pl_tex_destroy(gpu, &raw);
@@ -2162,6 +2216,8 @@ namespace VideoProcessorTest
 			// roll-off); off, the fast pan keeps full strength (D2 alone).
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			std::string log;
+			DejudderHookTestDetail::ScopedLogCapture logGuard(fixture, log);
 			pl_gpu gpu = fixture.Gpu();
 			const int width = 256, height = 128;
 			auto chroma = [](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); };
@@ -2198,6 +2254,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(medium.first > 0.98f, (L"a medium pan: full; " + report).c_str());
 			Assert::IsTrue(std::fabs(fast.first - 0.25f) < 0.03f, (L"a fast pan: the floor; " + report).c_str());
 			Assert::IsTrue(fastOff.first > 0.98f, (L"off: D2 alone, full; " + report).c_str());
+			logGuard.Stop();
+			AssertCleanLibplaceboLog(log);
 		}
 
 		TEST_METHOD(DejudderObjectStrengthSplitsTheCameraFromObjects)
@@ -2208,6 +2266,8 @@ namespace VideoProcessorTest
 			// in the dither's vectors and in both warps; 1.0 is today exactly.
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			std::string log;
+			DejudderHookTestDetail::ScopedLogCapture logGuard(fixture, log);
 			pl_gpu gpu = fixture.Gpu();
 			const int width = 256, height = 128;
 			static constexpr int dx = 12, dy = 6, ox = 96, oy = 40, ow = 64, oh = 48, odx = -10;
@@ -2302,6 +2362,8 @@ namespace VideoProcessorTest
 			}
 			Assert::IsTrue(region(split.paths.source, ox + 16, oy + 12, ox + ow - 16, oy + oh - 12, split.paths.rendered) < 2.0,
 				(L"the two paths agree on the split object; " + report).c_str());
+			logGuard.Stop();
+			AssertCleanLibplaceboLogExceptPreOutputBug(log);
 		}
 
 		TEST_METHOD(DejudderEstimateAheadFallsBackForEachReason)
@@ -2391,6 +2453,8 @@ namespace VideoProcessorTest
 			// replace.
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			std::string log;
+			DejudderHookTestDetail::ScopedLogCapture logGuard(fixture, log);
 			pl_gpu gpu = fixture.Gpu();
 			const int width = 256, height = 128, frames = 7;
 			static const int panX[frames] = { 0, 6, 13, 18, 22, 29, 33 };
@@ -2499,6 +2563,8 @@ namespace VideoProcessorTest
 			Assert::AreEqual(3ull, schedule.Sequential());
 			Assert::AreEqual(1ull, schedule.Misses());
 			Assert::AreEqual(1ull, schedule.Count(Dejudder::AheadSchedule::Reason::NoAfter));
+			logGuard.Stop();
+			AssertCleanLibplaceboLog(log);
 		}
 
 		TEST_METHOD(DejudderSnapshotKeepsTheWarpInputsWhileTheNextPairIsEstimated)
@@ -2508,6 +2574,8 @@ namespace VideoProcessorTest
 			// (a different pan) that overwrites the matcher's own.
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			std::string log;
+			DejudderHookTestDetail::ScopedLogCapture logGuard(fixture, log);
 			pl_gpu gpu = fixture.Gpu();
 			const int width = 256, height = 128;
 			auto chroma = [](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); };
@@ -2545,6 +2613,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(download(warp.Field()) != field, L"the next pair's field differs (a different pan)");
 			Assert::IsTrue(download(warp.SnapField()) == field && download(warp.SnapFrameTrust()) == trust &&
 				download(warp.SnapSubField()) == sub, L"the copy survives the next estimate");
+			logGuard.Stop();
+			AssertCleanLibplaceboLog(log);
 		}
 
 		// ---- Delta 9, synthesis-lite (docs/VP-delta-8-9-10.md).
@@ -2836,6 +2906,7 @@ namespace VideoProcessorTest
 			cp.sampleable = true;
 			cp.initial_data = rgba.data();
 			pl_tex cached = pl_tex_create(gpu, &cp);
+			DejudderHookTestDetail::PlTexGuard cachedGuard(gpu, &cached);
 			Assert::IsNotNull(cached);
 			const double vx = 12.0, vy = 6.0;   // source px per frame
 			InterpolatorField field;
@@ -3560,6 +3631,7 @@ namespace VideoProcessorTest
 			cp.sampleable = true;
 			cp.initial_data = cachedTexels.data();
 			pl_tex cachedTex = cp.format ? pl_tex_create(gpu, &cp) : nullptr;
+			DejudderHookTestDetail::PlTexGuard cachedTexGuard(gpu, &cachedTex);
 			Assert::IsNotNull(cachedTex, L"cached rgba32f texture for RenderedWarp");
 
 			DejudderRendered::Warp rendered(fixture.Log(), gpu, true);
@@ -3939,6 +4011,7 @@ namespace VideoProcessorTest
 				}
 
 			pl_tex cachedTex = MakeFloatTexture(gpu, width, height, cachedRgba);
+			DejudderHookTestDetail::PlTexGuard cachedTexGuard(gpu, &cachedTex);
 
 			// Build 16x16 P3 field (integer-pel quantized camera vectors on Camera blocks; local (+10, -4) on MovingObject
 			// blocks [10..13] x [6..8]; exact (0, 0) on BTB/WTW block (20, 12)) and P8 camera labels (1 = Camera, 2 = Object).
@@ -3975,8 +4048,11 @@ namespace VideoProcessorTest
 				}
 
 			pl_tex fieldTex = UploadVectors(gpu, fieldData, blocksX, blocksY);
+			DejudderHookTestDetail::PlTexGuard fieldTexGuard(gpu, &fieldTex);
 			pl_tex trustTex = UploadVectors(gpu, { 1.0f, 1.0f, 0.0f, 1.0f }, 1, 1);
+			DejudderHookTestDetail::PlTexGuard trustTexGuard(gpu, &trustTex);
 			pl_tex labelsTex = MakeFloatTexture(gpu, blocksX, blocksY, labelData);
+			DejudderHookTestDetail::PlTexGuard labelsTexGuard(gpu, &labelsTex);
 			Assert::IsTrue(fieldTex != nullptr && trustTex != nullptr && labelsTex != nullptr);
 
 			DejudderRendered::Geometry geom;
@@ -4200,6 +4276,7 @@ namespace VideoProcessorTest
 					cachedRgba[i] = cachedRgba[i + 1] = cachedRgba[i + 2] = v;
 				}
 			pl_tex cachedTex = MakeFloatTexture(gpu, width, height, cachedRgba);
+			DejudderHookTestDetail::PlTexGuard cachedTexGuard(gpu, &cachedTex);
 			InterpolatorField field;
 			MakeInterpolatorField(gpu, width, height, 1.0f,
 				[](int, int) { return std::array<float, 4>{ 0.0f, 0.0f, 1.0f, 0.0f }; }, field);
@@ -4255,6 +4332,7 @@ namespace VideoProcessorTest
 					for (int lx = 0; lx < gridW; ++lx)
 						labelData[(static_cast<size_t>(ly) * gridW + lx) * 4u + 3u] = runOfX(lx) == runOfY(ly) ? 1.0f : 2.0f;
 				pl_tex labelsTex = MakeFloatTexture(gpu, gridW, gridH, labelData);
+				DejudderHookTestDetail::PlTexGuard labelsTexGuard(gpu, &labelsTex);
 				const std::wstring grid = L"label grid " + std::to_wstring(gridW) + L" x " + std::to_wstring(gridH) +
 					L" (" + std::to_wstring(labelBlock) + L" px cells)";
 
@@ -4364,6 +4442,7 @@ namespace VideoProcessorTest
 			pl_tex_params cp{};
 			cp.w = width; cp.h = height; cp.format = rgba32f; cp.sampleable = true; cp.initial_data = srcPx.data();
 			pl_tex cachedTex = pl_tex_create(gpu, &cp);
+			DejudderHookTestDetail::PlTexGuard cachedTexGuard(gpu, &cachedTex);
 			Assert::IsNotNull(cachedTex);
 
 			const int bw = width / 16, bh = height / 16;
@@ -4376,10 +4455,12 @@ namespace VideoProcessorTest
 			pl_tex_params fp{};
 			fp.w = bw; fp.h = bh; fp.format = rgba32f; fp.sampleable = true; fp.initial_data = fieldData.data();
 			pl_tex fieldTex = pl_tex_create(gpu, &fp);
+			DejudderHookTestDetail::PlTexGuard fieldTexGuard(gpu, &fieldTex);
 			const float trustVal = 1.0f;
 			pl_tex_params tp{};
 			tp.w = 1; tp.h = 1; tp.format = r32f; tp.sampleable = true; tp.initial_data = &trustVal;
 			pl_tex trustTex = pl_tex_create(gpu, &tp);
+			DejudderHookTestDetail::PlTexGuard trustTexGuard(gpu, &trustTex);
 
 			Dejudder::Settings warpSettings;
 			warpSettings.holdFeatherPx = 4.0f;
@@ -4460,6 +4541,7 @@ namespace VideoProcessorTest
 					cachedRgba[i] = cachedRgba[i + 1] = cachedRgba[i + 2] = v;
 				}
 			pl_tex cachedTex = MakeFloatTexture(gpu, width, height, cachedRgba);
+			DejudderHookTestDetail::PlTexGuard cachedTexGuard(gpu, &cachedTex);
 
 			// Trusted camera pan field (+4, +2) source px -> extra shift 0.5 moves unheld pixels by (+2, +1)
 			// in both toNext = false (0.5 * (4, 2)) and toNext = true ((1 - 0.5) * (4, 2)).

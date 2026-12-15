@@ -281,5 +281,48 @@ namespace CameraPhaseInterpTestsNs
 			Require(!AtPhase(good, pic, std::nan("")).Ok(), L"non-finite phase");
 			Require(AtPhase(Params(), pic, 0.5).Ok(), L"model None is the identity and usable");
 		}
+
+		// GAP-16 (Batch 3): CameraPhaseInterp Decompose enforces kMinProjectiveW (0.05), cyclic corner
+		// convexity/orientation (cross > 0), and quad areaRatio in [1/64, 64] vs a valid projective positive control.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ProjectiveCornerWConvexityAndAreaRatioGuardsRejectInvalidQuads)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ProjectiveCornerWConvexityAndAreaRatioGuardsRejectInvalidQuads)
+		{
+			const Rect pic = Pic();   // 1920 x 1080 -> hw = 960, hh = 540
+
+			// 1. Corner w = 0.04 < kMinProjectiveW (0.05) at x = -960 (still strictly positive, pre-fix passed w > 0).
+			Params lowW;
+			lowW.type = ModelType::Homography;
+			lowW.h[0] = 1.0; lowW.h[4] = 1.0; lowW.h[8] = 1.0;
+			lowW.h[6] = 0.96 / 960.0;   // w(-960, y) = 1.0 - 0.96 = 0.04 < 0.05
+			Require(!AtPhase(lowW, pic, 0.5).Ok(), L"w = 0.04 < 0.05 must be rejected");
+
+			// 2. Orientation-flipping / non-convex quad (w == 1.0 everywhere, cross < 0 at corners).
+			Params flipped;
+			flipped.type = ModelType::Affine;
+			flipped.h[0] = -1.0; flipped.h[4] = 1.0; flipped.h[8] = 1.0;
+			Require(!AtPhase(flipped, pic, 0.5).Ok(), L"flipped-orientation quad (cross <= 0) must be rejected");
+
+			// 3. Extreme zoom collapse (areaRatio = 1/100 < 1/64) and expansion (areaRatio = 100 > 64) with w == 1, cross > 0.
+			Params tiny;
+			tiny.type = ModelType::Affine;
+			tiny.h[0] = 0.1; tiny.h[4] = 0.1; tiny.h[8] = 1.0;
+			Require(!AtPhase(tiny, pic, 0.5).Ok(), L"areaRatio = 1/100 < 1/64 must be rejected");
+
+			Params huge;
+			huge.type = ModelType::Affine;
+			huge.h[0] = 10.0; huge.h[4] = 10.0; huge.h[8] = 1.0;
+			Require(!AtPhase(huge, pic, 0.5).Ok(), L"areaRatio = 100 > 64 must be rejected");
+
+			// Positive control: valid projective homography (areaRatio ~= 0.81, w >= 0.95, cross > 0).
+			Params validProj;
+			validProj.type = ModelType::Homography;
+			validProj.h[0] = 0.9; validProj.h[4] = 0.9; validProj.h[8] = 1.0;
+			validProj.h[2] = 6.0; validProj.h[5] = -3.0;
+			validProj.h[6] = 2e-5; validProj.h[7] = -1e-5;
+			Require(AtPhase(validProj, pic, 0.5).Ok(), L"positive control: valid projective homography interpolates");
+			Require(Between(validProj, validProj, pic, 0.5).Ok(), L"positive control: Between succeeds for valid projective pair");
+		}
 	};
 }

@@ -39,6 +39,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -557,8 +558,16 @@ namespace FastObjectHostWiringTestsNs
 			ctx->End(q.Get());
 			ctx->Flush();
 			BOOL done = FALSE;
-			while (ctx->GetData(q.Get(), &done, sizeof(done), 0) == S_FALSE)
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			for (;;)
+			{
+				const HRESULT hr = ctx->GetData(q.Get(), &done, sizeof(done), 0);
+				if (hr == S_OK)
+					break;
+				Assert::IsTrue(hr == S_FALSE && std::chrono::steady_clock::now() < deadline,
+					L"SimulateEndOfFramePresent D3D11 event query failed or timed out");
 				std::this_thread::yield();
+			}
 		}
 
 		struct AheadRunStats
@@ -1855,13 +1864,17 @@ namespace FastObjectHostWiringTestsNs
 				if (conn.TrackSetForFrame(seq, ts) && ts.diag.validTracks > 0u)
 				{
 					lockedSeq = seq;
+					const uint64_t vramBeforeMask = FastObjectsDeclaredVramBytes();
+					Assert::IsTrue(vramBeforeMask >= 16832ull,
+						L"Pre-mask VramUsers baseline must account for FastObjectGpu sparse buffers");
 					Assert::IsTrue(conn.BuildTdSweptMaskForFrame(ctx1.Get(), seq, srcW, srcH, 0.0f, 0.0f, builtSrv, &builtTex));
 					Assert::IsNotNull(builtSrv, L"Active locked frame must emit shared R8_UNORM swept-corridor mask SRV");
 					Assert::IsNotNull(builtTex);
 					Assert::IsTrue(conn.TdSweptMaskSrvForFrame(seq) == builtSrv);
 					Assert::IsNull(conn.TdSweptMaskSrvForFrame(seq + 99u), L"Frame-mismatch query must never leak another frame's mask SRV");
-					Assert::IsTrue(FastObjectsDeclaredVramBytes() >= static_cast<uint64_t>((srcW / 16) * ((srcH + 15) / 16)),
-						L"VramUsers must account for FastObjectGpu + swept corridor mask bytes");
+					const uint64_t expectedMaskBytes = static_cast<uint64_t>((srcW / 16) * ((srcH + 15) / 16)) + 3104ull;
+					Assert::AreEqual(vramBeforeMask + expectedMaskBytes, FastObjectsDeclaredVramBytes(),
+						L"VramUsers must account for FastObjectGpu + exact swept corridor mask + SweptMaskCB bytes");
 					break;
 				}
 				SimulateEndOfFramePresent(dev1.Get(), ctx1.Get());
@@ -2266,5 +2279,85 @@ namespace FastObjectHostWiringTestsNs
 			in.grainOriginSrcY = static_cast<double>(originY);
 			return in;
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Batch3HostConnectionLookAheadHarvestPublishesNextResolvedTrackSet)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Batch3HostConnectionLookAheadHarvestPublishesNextResolvedTrackSet)
+		{
+			ComPtr<ID3D11Device> dev;
+			ComPtr<ID3D11DeviceContext> ctx;
+			Assert::IsTrue(CreateWarpDevice(dev, ctx), L"D3D11 WARP device must initialize for host look-ahead harvest test");
+
+			const int srcW = 640, srcH = 360;
+			const double dt = 1.0 / 60.0;
+			MockExternalDemand demand;
+			for (uint64_t seq = 1; seq <= 12; ++seq)
+			{
+				const double t = static_cast<double>(seq - 1);
+				const double cx = 110.0 + 12.0 * t;
+				const double cy = 180.0 - 2.0 * t + 0.15 * t * t;
+				demand.SetFrame(seq, MakeSyntheticFrame(seq, srcW, srcH, dt, true, cx, cy, 4.5, 12.0, -2.0 + 0.3 * t, true, false));
+			}
+
+			VpvRenderer::Fields settings;
+			settings.fastObjects = true;
+			int hostKey = 0;
+			FastObjectHostConnection conn;
+
+			// Advance seq = 1..6 with 3-frame look-ahead window sealed so OnFrame(6) submits ahead Stage A up to seq = 8
+			// (whose Stage B resolve target is seq + 1 = 7), BEFORE OnFrame(7) is ever called!
+			for (uint64_t seq = 1; seq <= 6; ++seq)
+			{
+				demand.SetHighestSealed(12u);
+				demand.PublishWindow(seq, 3u);
+
+				FastObjectHostConnection::Frame f;
+				f.settings = &settings;
+				f.originalPathway = false;
+				f.host = &hostKey;
+				f.seq = seq;
+				f.nextSeq = seq + 1u;
+				f.sourceWidth = srcW;
+				f.sourceHeight = srcH;
+				f.sourceBits = 10;
+				f.timestampSec = static_cast<double>(seq) * dt;
+				f.dtFromPrevSec = dt;
+				f.resyncGeneration = 1u;
+				f.pairVectorsValid = true;
+				f.device = dev.Get();
+				f.context = ctx.Get();
+				f.demand = &demand;
+				conn.OnFrame(f);
+				SimulateEndOfFramePresent(dev.Get(), ctx.Get());
+
+				if (seq == 6u)
+				{
+					// Drain completed ahead GPU readbacks (submitting Stage B job for s=8 -> resolveTarget=7),
+					// flush the async Stage B worker, and trigger repeat-present harvest at targetSeq=6 (still before OnFrame(7)!).
+					conn.DrainReadyForFrame(&settings, dev.Get(), seq, dt);
+					conn.FlushWorker();
+					conn.OnFrame(f);
+				}
+			}
+
+			// Verify look-ahead harvest at PublishSnapshotAndStatus(targetSeq = 6) published seq + 1 = 7 into resolvedHistory_
+			// BEFORE OnFrame(7) is ever invoked!
+			FastObjectTrackSet tsCur, tsNext;
+			Assert::IsTrue(conn.TrackSetForFrame(6u, tsCur),
+				L"Current frame seq=6 must be resolved in resolvedHistory_");
+			Assert::AreEqual<uint64_t>(6u, tsCur.frameIndex);
+			Assert::IsTrue(conn.TrackSetForFrame(7u, tsNext),
+				L"FO-15/GAP-07: TrackSetForFrame(seq + 1) must succeed before OnFrame(seq + 1) via look-ahead resolvedHistory_ harvest");
+			Assert::AreEqual<uint64_t>(7u, tsNext.frameIndex);
+			Assert::IsTrue(tsNext.diag.validTracks >= 1u,
+				L"Look-ahead harvested TrackSet for seq + 1 must carry the confirmed Valid ballistic track");
+
+			// Negative control: unsubmitted future frame must return false.
+			FastObjectTrackSet missingTs;
+			Assert::IsFalse(conn.TrackSetForFrame(999u, missingTs),
+				L"Negative control: TrackSetForFrame must return false for an unsubmitted future frame");
+		}
+
 	};
 }

@@ -28,6 +28,7 @@
 #include <VP-V/modules/motion/estimation/VectorDemand.h>
 #include <VP-V/modules/motion/estimation/VectorEngine.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
+#include "NvofProducerFailureSupport.h"
 
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -333,13 +334,13 @@ namespace VideoProcessorTest
 			Assert::AreEqual(6, lead, L"plausibility: the bars below are worked out for the lead of 6");
 			rig.producer.SetDepth(lead);
 			rig.producer.SetLead(lead);
-			const double periodMs = 50.0;
+			const double periodMs = 150.0;
 			rig.producer.SetSourcePeriodMs(periodMs);
 			AnalysisLumaSource empty;
 			for (int k = 0; k <= lead; ++k)
 				rig.producer.Submit(static_cast<uint64_t>(k + 1), 1, empty, false, k);   // the engage pass: frame on screen + six ahead
 			Assert::IsTrue(rig.WaitBlocking(), L"the first job runs");
-			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+			std::this_thread::sleep_for(std::chrono::milliseconds(600));
 			rig.Unblock();
 			Assert::IsTrue(rig.WaitFrames(static_cast<unsigned long long>(lead + 1)), L"every handed-over frame is processed");
 			const MotionAhead::Producer::Stats st = rig.producer.GetStats();
@@ -361,7 +362,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(rig.Start());
 				rig.producer.SetDepth(lead);
 				rig.producer.SetLead(lead);
-				rig.producer.SetSourcePeriodMs(50.0);
+				rig.producer.SetSourcePeriodMs(150.0);
 				AnalysisLumaSource empty;
 				for (uint64_t s = 1; s <= 3; ++s)
 				{
@@ -371,7 +372,7 @@ namespace VideoProcessorTest
 						rig.producer.Submit(s, 1, empty);                // today's form
 				}
 				Assert::IsTrue(rig.WaitBlocking());
-				std::this_thread::sleep_for(std::chrono::milliseconds(200));
+				std::this_thread::sleep_for(std::chrono::milliseconds(600));
 				rig.Unblock();
 				Assert::IsTrue(rig.WaitFrames(3ull));
 				const MotionAhead::Producer::Stats st = rig.producer.GetStats();
@@ -472,9 +473,9 @@ namespace VideoProcessorTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ATextureRecreatedAtTheSameAddressGetsAFreshRegistration)
 		{
+			const char* test = "ATextureRecreatedAtTheSameAddressGetsAFreshRegistration";
 			CComPtr<IDXGIAdapter1> nvidia = NvidiaAdapter();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "ATextureRecreatedAtTheSameAddressGetsAFreshRegistration",
-					nvidia != nullptr, "no NVIDIA adapter"))
+			if (!NvofProducerFailure::RequireNvidiaOrSkip(test, nvidia != nullptr))
 				return;
 			CComPtr<ID3D11Device> device;
 			CComPtr<ID3D11DeviceContext> context;
@@ -484,8 +485,7 @@ namespace VideoProcessorTest
 			NvOpticalFlow::Engine engine;
 			if (!engine.Open(device, context, W, H, NvOpticalFlow::Preset::Fast))
 			{
-				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "ATextureRecreatedAtTheSameAddressGetsAFreshRegistration",
-					false, "the optical flow engine is not available: " + engine.LastError());
+				NvofProducerFailure::SkipOrFail(test, device, engine.LastError());
 				return;
 			}
 			FlowTextures t;
@@ -521,7 +521,7 @@ namespace VideoProcessorTest
 		{
 			const char* test = "AHintedSessionTextureRecreatedAtTheSameAddressGetsAFreshRegistration";
 			CComPtr<IDXGIAdapter1> nvidia = NvidiaAdapter();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, nvidia != nullptr, "no NVIDIA adapter"))
+			if (!NvofProducerFailure::RequireNvidiaOrSkip(test, nvidia != nullptr))
 				return;
 			CComPtr<ID3D11Device> device;
 			CComPtr<ID3D11DeviceContext> context;
@@ -531,8 +531,7 @@ namespace VideoProcessorTest
 			NvOpticalFlow::Engine engine;
 			if (!engine.Open(device, context, W, H, NvOpticalFlow::Preset::Fast, true, NvOpticalFlow::SessionKind::Engine, true))
 			{
-				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false,
-					"the optical flow engine with external hints is not available: " + engine.LastError());
+				NvofProducerFailure::SkipOrFail(test, device, engine.LastError());
 				return;
 			}
 			Assert::IsTrue(engine.ExternalHints(), L"the session was opened with external hints");

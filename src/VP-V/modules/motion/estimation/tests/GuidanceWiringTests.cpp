@@ -643,13 +643,35 @@ namespace VideoProcessorTest
 				return true;
 			});
 			std::atomic<int> outcome(-1);
-			std::thread lane([&]() { outcome = static_cast<int>(sched.TryPublishLane(2)); });
+			bool released = false;
+			std::thread lane;
+			struct LaneJoinGuard
+			{
+				std::promise<void>& rel;
+				bool& done;
+				std::thread& t;
+				~LaneJoinGuard()
+				{
+					if (!done)
+					{
+						done = true;
+						rel.set_value();
+					}
+					if (t.joinable())
+						t.join();
+				}
+			} laneGuard{ release, released, lane };
+			lane = std::thread([&]() { outcome = static_cast<int>(sched.TryPublishLane(2)); });
 			const bool entered = inside.get_future().wait_for(std::chrono::seconds(20)) == std::future_status::ready;
 			if (!entered)
+			{
+				released = true;
 				release.set_value();
+			}
 			if (entered)
 			{
 				whileLaneIsInside(sched);
+				released = true;
 				release.set_value();
 			}
 			lane.join();

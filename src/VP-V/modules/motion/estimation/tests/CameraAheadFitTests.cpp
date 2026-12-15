@@ -880,16 +880,17 @@ namespace VideoProcessorTest
 				id.height = 36;
 				store.Begin(id, FrameAnalysis::kCamera);
 			}
+			std::atomic<uint64_t> epoch{ 5 };
 			CameraLink::CameraLinkCore core(store);
 			CameraLink::CameraLinkSettings s;
 			s.p7Wanted = true;
 			s.aheadFit = true;
 			core.OnSettings(s);
-			std::atomic<uint64_t> epoch{ 5 };
 			core.SetAheadSource([](uint64_t, float, CameraLink::AheadCopy&) { return CameraLink::AheadRefusal::NoPair; }, CameraLink::PairFactsProvider());
 			core.SetP2EpochSource([&epoch]() { return epoch.load(); });
 			core.AttachOnTime(SourceOf(onTime), "test lane");
 			core.AttachGraph(bridge.table.get(), bridge.bytes.get(), bridge.indicator.get());
+			struct CoreDetachGuard { CameraLink::CameraLinkCore& c; ~CoreDetachGuard() { c.DetachGraph(); } } detachCore{ core };
 			CameraLink::FramePhaseFacts f;
 			f.seq = f.renderSeq = 1;
 			core.OnFrameStart(f);
@@ -957,16 +958,17 @@ namespace VideoProcessorTest
 				id.height = 36;
 				store.Begin(id, FrameAnalysis::kCamera);
 			}
+			std::atomic<uint64_t> epoch{ 5 };
 			CameraLink::CameraLinkCore core(store);
 			CameraLink::CameraLinkSettings s;
 			s.p7Wanted = true;
 			s.aheadFit = true;
 			core.OnSettings(s);
-			std::atomic<uint64_t> epoch{ 5 };
 			core.SetAheadSource([](uint64_t, float, CameraLink::AheadCopy&) { return CameraLink::AheadRefusal::NoPair; }, CameraLink::PairFactsProvider());
 			core.SetP2EpochSource([&epoch]() { return epoch.load(); });
 			core.AttachOnTime(SourceOf(onTime), "test lane");
 			core.AttachGraph(bridge.table.get(), bridge.bytes.get(), bridge.indicator.get());
+			struct CoreDetachGuard { CameraLink::CameraLinkCore& c; ~CoreDetachGuard() { c.DetachGraph(); } } detachCore{ core };
 			CameraLink::FramePhaseFacts f;
 			f.seq = f.renderSeq = 1;
 			core.OnFrameStart(f);
@@ -991,20 +993,21 @@ namespace VideoProcessorTest
 		{
 			CameraLinkTest::Rig bridge;
 			FrameAnalysis::Store store;
+			Pair p(960, 540, 2.0);
+			p.Uniform(2.0, 0.0);
+			std::vector<uint64_t> asked;
 			CameraLink::CameraLinkCore core(store);
 			CameraLink::CameraLinkSettings s;
 			s.p7Wanted = true;
 			s.aheadFit = true;
 			core.OnSettings(s);
-			Pair p(960, 540, 2.0);
-			p.Uniform(2.0, 0.0);
-			std::vector<uint64_t> asked;
 			core.SetAheadSource([&p, &asked](uint64_t seq, float tol, CameraLink::AheadCopy& out) {
 				asked.push_back(seq);
 				return seq <= 12 ? CameraLink::CopyAhead(p.View(seq), seq, tol, out) : CameraLink::AheadRefusal::NoPair;
 			}, CameraLink::PairFactsProvider());
 			core.SetAheadGrid(120, 68);
 			core.AttachGraph(bridge.table.get(), bridge.bytes.get(), bridge.indicator.get());
+			struct CoreDetachGuard { CameraLink::CameraLinkCore& c; ~CoreDetachGuard() { c.DetachGraph(); } } detachCore{ core };
 			CameraLink::FramePhaseFacts f;
 			f.seq = f.renderSeq = 9;
 			core.OnFrameStart(f);
@@ -1168,19 +1171,20 @@ namespace VideoProcessorTest
 			using CameraLink::OnTimeMiss;
 			CameraLinkTest::Rig bridge, onTime;
 			FrameAnalysis::Store store;
+			Pair p(960, 540, 2.0);
+			p.Uniform(2.0, 0.0);
 			CameraLink::CameraLinkCore core(store);
 			CameraLink::CameraLinkSettings s;
 			s.p7Wanted = true;
 			s.aheadFit = true;
 			core.OnSettings(s);
-			Pair p(960, 540, 2.0);
-			p.Uniform(2.0, 0.0);
 			core.SetAheadSource([&p](uint64_t seq, float tol, CameraLink::AheadCopy& out) {
 				return seq <= 10 ? CameraLink::CopyAhead(p.View(seq), seq, tol, out) : CameraLink::AheadRefusal::NoPair;
 			}, CameraLink::PairFactsProvider());
 			core.SetAheadGrid(120, 68);
 			core.AttachOnTime(SourceOf(onTime), "test lane");
 			core.AttachGraph(bridge.table.get(), bridge.bytes.get(), bridge.indicator.get());
+			struct CoreDetachGuard { CameraLink::CameraLinkCore& c; ~CoreDetachGuard() { c.DetachGraph(); } } detachCore{ core };
 			CameraLink::FramePhaseFacts f;
 			f.seq = f.renderSeq = 9;
 			core.OnFrameStart(f);
@@ -1245,6 +1249,81 @@ namespace VideoProcessorTest
 			Vpv::Camera::CameraSettings d;
 			Assert::IsFalse(d.aheadFit, L"default off");
 			Assert::IsFalse(c == d);
+		}
+
+		// GAP-13 (Batch 3): AheadToFieldCopy scales Y vectors and cell geometry by enginePxToSourceY (distinct from
+		// horizontal enginePxToSource), and RegridToConsumerGrid scales objectLayer.blocks & objects[i].blocks by areaDiv.
+		BEGIN_TEST_METHOD_ATTRIBUTE(AheadToFieldCopyAnisotropicYScaleAndRegridAreaDivObjectBlocks)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AheadToFieldCopyAnisotropicYScaleAndRegridAreaDivObjectBlocks)
+		{
+			// Part A: Anisotropic X/Y scale (enginePxToSource = 2.0, enginePxToSourceY = 3.0) with diagonal engine flow (4, 4).
+			Pair p(480, 200, 2.0);
+			p.Uniform(8.0, 8.0);   // engine vector = (4.0, 4.0) engine px
+			VpMotion::FlowView v = p.View(5);
+			v.enginePxToSource = 2.0;
+			v.enginePxToSourceY = 3.0;
+			v.blockSize = 8.0;
+			v.blockSizeY = 12.0;
+
+			CameraLink::AheadCopy copy;
+			Assert::IsTrue(CameraLink::CopyAhead(v, 5, 1.5f, copy) == CameraLink::AheadRefusal::None, L"CopyAhead succeeds");
+			Assert::AreEqual(2.0, copy.enginePxToSource, 1e-9);
+			Assert::AreEqual(3.0, copy.enginePxToSourceY, 1e-9);
+			Assert::AreEqual(8.0, copy.CellSourcePx(), 1e-9);
+			Assert::AreEqual(12.0, copy.CellSourcePxY(), 1e-9);
+
+			CameraLink::FieldCopy fc;
+			Assert::IsTrue(CameraLink::AheadToSourceGrid(copy, 60, 38, fc), L"AheadToSourceGrid succeeds with anisotropic Y");
+			Assert::AreEqual(8.0f, fc.fwdX[0], 1e-4f, L"fwdX = 4.0 * 2.0 = 8.0 source px");
+			Assert::AreEqual(12.0f, fc.fwdY[0], 1e-4f, L"fwdY = 4.0 * 3.0 = 12.0 source px (anisotropic Y)");
+			Assert::AreEqual(-8.0f, fc.bwdX[0], 1e-4f);
+			Assert::AreEqual(-12.0f, fc.bwdY[0], 1e-4f);
+
+			// Same-input negative control: enginePxToSourceY = 0 falls back to isotropic enginePxToSource (2.0) -> vy = 8.0.
+			CameraLink::AheadCopy copyIso = copy;
+			copyIso.enginePxToSourceY = 0.0;
+			CameraLink::FieldCopy fcIso;
+			Assert::IsTrue(CameraLink::AheadToSourceGrid(copyIso, 60, 25, fcIso));
+			Assert::AreEqual(8.0f, fcIso.fwdY[0], 1e-4f, L"negative control: isotropic fallback yields 8.0 instead of 12.0");
+
+			// Part B: RegridToConsumerGrid scales objectLayer.blocks and objects[i].blocks by areaDiv = 4 (240x136 -> 120x68).
+			auto rec = std::make_shared<CameraModel::CameraMotion>();
+			rec->valid = true;
+			rec->reason = CameraModel::Reason::Ok;
+			rec->picture = { 0, 0, 1920, 1088 };
+			rec->blockGridW = 240;
+			rec->blockGridH = 136;
+			rec->haveObjectLayer = true;
+			rec->objectLayer.id = 1;
+			rec->objectLayer.blocks = 64;
+			CameraModel::ObjectModel o0, o1;
+			o0.id = 1; o0.blocks = 32;
+			o1.id = 2; o1.blocks = 12;
+			rec->objects.push_back(o0);
+			rec->objects.push_back(o1);
+			auto bd = std::make_shared<CameraModel::BlockData>();
+			bd->gridW = 240; bd->gridH = 136; bd->blockSize = 8.0;
+			const size_t n8 = static_cast<size_t>(240) * 136;
+			bd->label.assign(n8, static_cast<uint8_t>(CameraModel::Label::Camera));
+			bd->excluded.assign(n8, 0);
+			bd->modelX.assign(n8, 4.0f);
+			bd->modelY.assign(n8, -2.0f);
+			bd->resX.assign(n8, 0.0f);
+			bd->resY.assign(n8, 0.0f);
+			bd->objectId.assign(n8, 0);
+			bd->tinyMover.assign(n8, 0);
+			rec->blocks = bd;
+
+			const auto regridded = CameraLink::RegridToConsumerGrid(rec, 120, 68, 16.0);
+			Assert::IsTrue(regridded != nullptr && regridded->blocks != nullptr);
+			Assert::AreEqual(120, regridded->blocks->gridW);
+			Assert::AreEqual(68, regridded->blocks->gridH);
+			Assert::AreEqual<uint32_t>(16u, regridded->objectLayer.blocks, L"objectLayer.blocks scaled by areaDiv=4 (64 -> 16)");
+			Assert::AreEqual<size_t>(2u, regridded->objects.size());
+			Assert::AreEqual<uint32_t>(8u, regridded->objects[0].blocks, L"objects[0].blocks scaled by areaDiv=4 (32 -> 8)");
+			Assert::AreEqual<uint32_t>(3u, regridded->objects[1].blocks, L"objects[1].blocks scaled by areaDiv=4 (12 -> 3)");
 		}
 	};
 }

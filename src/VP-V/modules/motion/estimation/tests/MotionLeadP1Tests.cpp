@@ -455,9 +455,19 @@ namespace MotionLeadP1Test
 		// MOA-1 visibility: VectorEngine::ProducerStatusSegment names the skip count when it is above 0, and not before.
 		TEST_METHOD(ProducerStatusSegmentNamesMissSkips)
 		{
+			std::atomic<int> jobsDone{ 0 };
 			VpMotion::VectorEngine engine;
 			auto producer = std::make_shared<MotionAhead::Producer>();
-			std::atomic<int> jobsDone{ 0 };
+			struct ProducerStopGuard
+			{
+				MotionAhead::Producer* p = nullptr;
+				VpMotion::VectorEngine* e = nullptr;
+				~ProducerStopGuard()
+				{
+					if (p) p->Stop();
+					if (e) e->PublishProducer(nullptr);
+				}
+			} stopGuard{ producer.get(), &engine };
 			auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
 			seam->job = [&jobsDone](uint64_t, uint64_t) {
 				jobsDone.fetch_add(1, std::memory_order_release);

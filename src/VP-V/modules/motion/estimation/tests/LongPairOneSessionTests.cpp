@@ -116,6 +116,88 @@ namespace VideoProcessorTest
 			LongPairTestStopGuard& operator=(const LongPairTestStopGuard&) = delete;
 		};
 
+		struct SessionsResetGuard
+		{
+			SessionsResetGuard() { Sessions::ResetForTest(); }
+			~SessionsResetGuard() { Sessions::ResetForTest(); }
+			SessionsResetGuard(const SessionsResetGuard&) = delete;
+			SessionsResetGuard& operator=(const SessionsResetGuard&) = delete;
+		};
+
+		struct VramUsersResetGuard
+		{
+			VramUsersResetGuard() { VpSkeleton::VramUsers::Instance().ResetForTesting(); }
+			~VramUsersResetGuard() { VpSkeleton::VramUsers::Instance().ResetForTesting(); }
+			VramUsersResetGuard(const VramUsersResetGuard&) = delete;
+			VramUsersResetGuard& operator=(const VramUsersResetGuard&) = delete;
+		};
+
+		// Standard C++17 explicit-instantiation private-member probe to inspect Producer::longPairQueue under Producer::mutex
+		// without modifying production headers or relying on fixed sleep_for race windows (T03-27).
+		template <class Tag, typename Tag::type Member>
+		struct ExposeProducerMember
+		{
+			friend typename Tag::type ProducerMemberOf(Tag) { return Member; }
+		};
+		struct ProducerMutexTag
+		{
+			using type = std::mutex Producer::*;
+			friend type ProducerMemberOf(ProducerMutexTag);
+		};
+		template struct ExposeProducerMember<ProducerMutexTag, &Producer::mutex>;
+
+		struct ProducerAnyWorkTag
+		{
+			using type = bool (Producer::*)() const;
+			friend type ProducerMemberOf(ProducerAnyWorkTag);
+		};
+		template struct ExposeProducerMember<ProducerAnyWorkTag, &Producer::AnyWorkLocked>;
+
+		inline bool ProducerHasQueuedWork(const Producer& p)
+		{
+			std::lock_guard<std::mutex> lk(const_cast<Producer&>(p).*ProducerMemberOf(ProducerMutexTag{}));
+			return (p.*ProducerMemberOf(ProducerAnyWorkTag{}))();
+		}
+
+		// T03-27: Deterministic hand-off spy replacing blind kHandOffMs sleeps — waits until the service thread
+		// enters RunNvofLongPair AND the producer's mutex-protected longPairQueue actually holds the enqueued work.
+		class HandOffSpy final : public VpLongPair::INvofExecutor
+		{
+		public:
+			explicit HandOffSpy(std::shared_ptr<Producer> inner) : inner_(std::move(inner)) {}
+			bool RunNvofLongPair(const VpLongPair::NvofJob& job, VpLongPair::Field& out, std::string& why, bool& hintBound) override
+			{
+				{
+					std::lock_guard<std::mutex> lk(mu_);
+					++entered_;
+				}
+				cv_.notify_all();
+				return inner_->RunNvofLongPair(job, out, why, hintBound);
+			}
+			bool WaitEntered(size_t count)
+			{
+				{
+					std::unique_lock<std::mutex> lk(mu_);
+					if (!cv_.wait_for(lk, std::chrono::seconds(5), [&] { return entered_ >= count; }))
+						return false;
+				}
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				while (std::chrono::steady_clock::now() < deadline)
+				{
+					const Producer::Stats st = inner_->GetStats();
+					if (ProducerHasQueuedWork(*inner_) || (st.longPairs + st.longPairsDeclined) >= count)
+						return true;
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				return false;
+			}
+		private:
+			std::shared_ptr<Producer> inner_;
+			std::mutex mu_;
+			std::condition_variable cv_;
+			size_t entered_ = 0;
+		};
+
 		struct Trace
 		{
 			std::mutex m;
@@ -388,27 +470,28 @@ namespace VideoProcessorTest
 		// Negative control: ALongPairOnAnIdleWorkerRunsAtOnceAndIsNotDeferred (no core pair waits -> longPairsDeferred stays 0).
 		TEST_METHOD(ALongPairRunsOnTheProducerWorkerAfterTheCorePairsOfTheTick)
 		{
-			Sessions::ResetForTest();
+			LongPairOneSession::SessionsResetGuard sessionsGuard;
 			Trace trace;
 			Gate gate;
 			MotionValidity::State validity;
 			auto producer = std::make_shared<Producer>();
+			auto spy = std::make_shared<LongPairOneSession::HandOffSpy>(producer);
 			VpLongPair::Service svc;   // default config: useNvof = true (the NVOF path is the producer's session)
 			LongPairOneSession::LongPairTestStopGuard stopGuard{ producer.get(), &svc, &gate };
 			Assert::IsTrue(producer->StartForTest(LongPairOneSession::Seam(trace, &gate, 1)));
 			svc.SetEpochSource(&validity);
-			svc.SetNvofExecutor(producer);
+			svc.SetNvofExecutor(spy);
 			AnalysisLumaSource luma;
 			producer->Submit(1, 1, luma);
 			Assert::IsTrue(gate.WaitUntilEntered(), L"the worker is busy on core job 1");
-			producer->Submit(2, 1, luma);
-			producer->Submit(3, 1, luma);
 			const int w = 48, h = 32;
 			const std::vector<uint8_t> a(static_cast<size_t>(w) * h, 100), b(a.size(), 110);
 			const VpLongPair::HintField hint = LongPairOneSession::ConstHint(w, h, 1.0f, 0.0f);
 			const uint64_t ticket = svc.SubmitLongPair(a.data(), b.data(), w, h, &hint);
 			Assert::IsTrue(ticket > 0, L"the long pair was accepted");
-			std::this_thread::sleep_for(std::chrono::milliseconds(LongPairOneSession::kHandOffMs));   // the pair waits in the producer's queue
+			Assert::IsTrue(spy->WaitEntered(1), L"the service thread must hand off the long pair to the producer");
+			producer->Submit(2, 1, luma);
+			producer->Submit(3, 1, luma);
 			gate.Open();
 			VpLongPair::Result r;
 			Assert::IsTrue(LongPairOneSession::WaitTake(svc, ticket, r), L"the long pair finished");
@@ -451,6 +534,7 @@ namespace VideoProcessorTest
 				Gate gate;
 				MotionValidity::State validity;
 				auto producer = std::make_shared<Producer>();
+				auto spy = std::make_shared<LongPairOneSession::HandOffSpy>(producer);
 				VpLongPair::Service svc;
 				LongPairOneSession::LongPairTestStopGuard stopGuard{ producer.get(), &svc, &gate };
 				std::shared_ptr<Producer::TestEngine> seam = LongPairOneSession::Seam(trace, &gate, 1);
@@ -461,15 +545,15 @@ namespace VideoProcessorTest
 				};
 				Assert::IsTrue(producer->StartForTest(seam));
 				svc.SetEpochSource(&validity);
-				svc.SetNvofExecutor(producer);
+				svc.SetNvofExecutor(spy);
 				AnalysisLumaSource luma;
 				producer->Submit(1, 1, luma);
 				Assert::IsTrue(gate.WaitUntilEntered(), L"the worker is busy on core job 1");
 				const uint64_t ticket = svc.SubmitLongPair(a.data(), b.data(), w, h, &hint);
 				Assert::IsTrue(ticket > 0);
+				Assert::IsTrue(spy->WaitEntered(1), L"the service thread must hand off the long pair to the producer");
 				producer->Submit(2, 1, luma);
 				producer->Submit(3, 1, luma);
-				std::this_thread::sleep_for(std::chrono::milliseconds(LongPairOneSession::kHandOffMs));   // the pair waits in the queue
 				gate.Open();
 				VpLongPair::Result r;
 				Assert::IsTrue(LongPairOneSession::WaitTake(svc, ticket, r), L"the service is answered (it never hangs on a stopped producer)");
@@ -556,11 +640,12 @@ namespace VideoProcessorTest
 			Gate gate;
 			MotionValidity::State validity;
 			auto producer = std::make_shared<Producer>();
+			auto spy = std::make_shared<LongPairOneSession::HandOffSpy>(producer);
 			VpLongPair::Service svc;
 			LongPairOneSession::LongPairTestStopGuard stopGuard{ producer.get(), &svc, &gate };
 			Assert::IsTrue(producer->StartForTest(LongPairOneSession::Seam(trace, &gate, 1)));
 			svc.SetEpochSource(&validity);
-			svc.SetNvofExecutor(producer);
+			svc.SetNvofExecutor(spy);
 			AnalysisLumaSource luma;
 			producer->Submit(1, 1, luma);
 			Assert::IsTrue(gate.WaitUntilEntered());
@@ -569,7 +654,7 @@ namespace VideoProcessorTest
 			const VpLongPair::HintField hint = LongPairOneSession::ConstHint(w, h, 1.0f, 0.0f);
 			const uint64_t ticket = svc.SubmitLongPair(a.data(), b.data(), w, h, &hint);   // submitted FIRST of the three waiting
 			Assert::IsTrue(ticket > 0);
-			std::this_thread::sleep_for(std::chrono::milliseconds(LongPairOneSession::kHandOffMs));
+			Assert::IsTrue(spy->WaitEntered(1), L"the service thread must hand off the long pair to the producer");
 			VpMotion::OnDemand::PairRequest rq;
 			rq.from = 10;
 			rq.to = 11;
@@ -617,8 +702,7 @@ namespace VideoProcessorTest
 			const uint64_t t2 = svc.SubmitLongPair(a.data(), b.data(), w, h, &second);
 			Assert::IsTrue(t2 > 0);
 			AnalysisLumaSource luma;
-			producer->Submit(5, 1, luma);   // a core job arrives while long pair 1 runs
-			std::this_thread::sleep_for(std::chrono::milliseconds(LongPairOneSession::kHandOffMs));
+			producer->Submit(5, 1, luma);   // a core job arrives synchronously into the producer's queue while long pair 1 runs
 			longGate.Open();
 			VpLongPair::Result r;
 			Assert::IsTrue(LongPairOneSession::WaitTake(svc, t1, r) && r.ok);
@@ -727,7 +811,7 @@ namespace VideoProcessorTest
 		// session. Negative control: the decision is engaged only on this path (released on the NVOF paths, LongPairTests).
 		TEST_METHOD(AnUnboundServiceOpensNoSessionAndTakesTheVisibleSeededSearch)
 		{
-			Sessions::ResetForTest();
+			LongPairOneSession::SessionsResetGuard sessionsGuard;
 			const int w = 48, h = 32;
 			std::vector<uint8_t> a, b;
 			LongPairOneSession::ShiftFrames(w, h, 2.0, 1.0, a, b);
@@ -773,11 +857,12 @@ namespace VideoProcessorTest
 			};
 			// False = skipped (the optical-flow engine is missing); any other failure asserts.
 			auto run = [&](bool interleave, Run& out) -> bool {
-				Sessions::ResetForTest();
-				VpSkeleton::VramUsers::Instance().ResetForTesting();
+				LongPairOneSession::SessionsResetGuard sessionsGuard;
+				LongPairOneSession::VramUsersResetGuard vramGuard;
 				auto producer = std::make_shared<Producer>();
 				MotionValidity::State validity;
 				VpLongPair::Service svc;
+				LongPairOneSession::LongPairTestStopGuard stopGuard{ producer.get(), &svc, nullptr };
 				svc.SetEpochSource(&validity);
 				svc.SetNvofExecutor(producer);
 				if (!producer->Start(device, NvOpticalFlow::Preset::Medium))
@@ -880,12 +965,13 @@ namespace VideoProcessorTest
 			if (!LongPairOneSession::NvidiaDeviceOrSkip(test, device))
 				return;
 			const uint64_t gpu = Sessions::AdapterKey(device);
-			Sessions::ResetForTest();
-			VpSkeleton::VramUsers::Instance().ResetForTesting();
+			LongPairOneSession::SessionsResetGuard sessionsGuard;
+			LongPairOneSession::VramUsersResetGuard vramGuard;
 			const LongPairOneSession::Pan pan(1280, 720, 6, 2, 1717u);
 			auto producer = std::make_shared<Producer>();
 			MotionValidity::State validity;
 			VpLongPair::Service svc;
+			LongPairOneSession::LongPairTestStopGuard stopGuard{ producer.get(), &svc, nullptr };
 			svc.SetEpochSource(&validity);
 			svc.SetNvofExecutor(producer);
 			if (!producer->Start(device, NvOpticalFlow::Preset::Slow) && EngineMissingOrFail(test, producer->Error()))
@@ -996,6 +1082,87 @@ namespace VideoProcessorTest
 				return !HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false, "optical flow engine missing: " + error);
 			Assert::Fail((L"optical-flow failure that is not a missing engine: " + LongPairOneSession::Wide(error)).c_str());
 			return false;
+		}
+
+		// GAP-14 (Batch 3): Real VectorEngine detach paths — PlanProducer(Action::Stop -> DetachLongPairExecutor()),
+		// ReleaseProducerFor(&hostTag), and ~VectorEngine() — drop longPairService_'s shared_ptr<Producer> reference
+		// back to use_count() == 1 and cause subsequent SubmitLongPairPlanes calls to return Unavailable.
+		TEST_METHOD(PlanProducerStopReleaseProducerForAndDestructorDetachLongPairExecutorRef)
+		{
+			LongPairOneSession::SessionsResetGuard sessionsGuard;
+			const int w = 48, h = 32;
+			const std::vector<uint8_t> a(static_cast<size_t>(w) * h, 90), b(a.size(), 100);
+			const VpLongPair::HintField hint = LongPairOneSession::ConstHint(w, h, 1.0f, 0.0f);
+
+			auto bindAndRunOne = [&](VpMotion::VectorEngine& engine, std::shared_ptr<Producer>& producer, Trace& trace) {
+				Assert::IsTrue(producer->StartForTest(LongPairOneSession::Seam(trace)));
+				engine.PublishProducer(producer);
+				uint64_t ticket = 0;
+				Assert::IsTrue(engine.SubmitLongPairPlanes(a.data(), b.data(), w, h, &hint, ticket) == VpMotion::LongPairResult::Accepted,
+					L"SubmitLongPairPlanes binds producer into longPairService_");
+				Assert::IsTrue(ticket > 0);
+				VpLongPair::Result r;
+				bool taken = false;
+				for (int i = 0; i < 500 && !taken; ++i)
+				{
+					taken = engine.TakeLongPair(ticket, r);
+					if (!taken) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				Assert::IsTrue(taken && r.ok && r.path == VpLongPair::Path::NvofHinted);
+				// Both engine.motionProducer AND longPairService_'s executor now retain producer (use_count >= 3 incl. local).
+				Assert::IsTrue(producer.use_count() >= 3L, L"precondition: engine + longPairService_ both retain producer");
+			};
+
+			// 1. PlanProducer(Action::Stop) invokes DetachLongPairExecutor() + PublishProducer(nullptr), dropping use_count to 1.
+			{
+				Trace trace;
+				auto producer = std::make_shared<Producer>();
+				VpMotion::VectorEngine engine;
+				struct StopGuard { Producer& p; ~StopGuard() { p.Stop(); } } guard{ *producer };
+				bindAndRunOne(engine, producer, trace);
+
+				const std::atomic<bool> lowLatency{ false };
+				const std::atomic<size_t> queued{ 0u };
+				VpMotion::VectorEngine::ProducerInputs offInputs;   // opticalFlow = false -> Action::Stop
+				offInputs.lowLatency = &lowLatency;
+				offInputs.queuedFutureFrames = &queued;
+				offInputs.opticalFlow = false;
+				engine.PlanProducer(offInputs);
+				Assert::AreEqual(1L, producer.use_count(),
+					L"PlanProducer(Action::Stop) must call DetachLongPairExecutor() so longPairService_ releases producer");
+				uint64_t ticketAfter = 0;
+				Assert::IsTrue(engine.SubmitLongPairPlanes(a.data(), b.data(), w, h, &hint, ticketAfter) == VpMotion::LongPairResult::Unavailable);
+			}
+
+			// 2. VectorEngine::ReleaseProducerFor(&hostTag) detaches longPairService_'s executor and drops use_count to 1.
+			{
+				int hostTag = 0;
+				Trace trace;
+				auto producer = std::make_shared<Producer>();
+				VpMotion::VectorEngine engine(&hostTag);
+				struct StopGuard { Producer& p; ~StopGuard() { p.Stop(); } } guard{ *producer };
+				bindAndRunOne(engine, producer, trace);
+
+				Assert::IsTrue(VpMotion::VectorEngine::ReleaseProducerFor(&hostTag));
+				Assert::AreEqual(1L, producer.use_count(),
+					L"ReleaseProducerFor must clear longPairService_'s NVOF executor reference");
+				uint64_t ticketAfter = 0;
+				Assert::IsTrue(engine.SubmitLongPairPlanes(a.data(), b.data(), w, h, &hint, ticketAfter) == VpMotion::LongPairResult::Unavailable);
+			}
+
+			// 3. ~VectorEngine() detaches longPairService_'s executor and epoch source cleanly, dropping use_count to 1.
+			{
+				Trace trace;
+				auto producer = std::make_shared<Producer>();
+				struct StopGuard { Producer& p; ~StopGuard() { p.Stop(); } } guard{ *producer };
+				{
+					VpMotion::VectorEngine engine;
+					bindAndRunOne(engine, producer, trace);
+				}
+				Assert::AreEqual(1L, producer.use_count(),
+					L"~VectorEngine() must detach longPairService_ executor so producer is not leaked");
+				producer->Stop();
+			}
 		}
 	};
 }

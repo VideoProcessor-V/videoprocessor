@@ -46,10 +46,12 @@
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
+#include <VP-V/modules/motion/estimation/NvOpticalFlow.h>
 #include <VP-V/modules/motion/estimation/OnDemandIssue.h>
 #include <VP-V/modules/motion/estimation/VectorEngine.h>
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
+#include "NvofProducerFailureSupport.h"
 
 #include <dxgi1_2.h>
 #include <dxgi1_4.h>
@@ -493,13 +495,21 @@ namespace VideoProcessorTest
 				csv << label << ',' << clipName << ',' << kind << ',' << mode << ',' << position << ',' << metric << ',' << value << '\n';
 			};
 
-			// pair computed by the producer for the two frames (sequence 1 then 2), or null.
+			// pair computed by the producer for the two frames (sequence 1 then 2), or null when NVOF hardware is absent.
+			bool skippedNoHardware = false;
 			auto producerPair = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, double& pairMs) {
 				MotionAhead::Producer producer;
 				MotionAhead::FlowPtr flow;
 				pairMs = 0.0;
 				if (!producer.Start(device, NvOpticalFlow::Preset::Slow))
+				{
+					const std::string err = producer.Error();
+					producer.Stop();
+					NvofProducerFailure::SkipOrFail("BeforeAfterSingleNvofSource", device,
+						err.empty() ? std::string("producer Start returned false") : err);
+					skippedNoHardware = true;
 					return flow;
+				}
 				producer.Submit(1, 1, MvSource(a, width, height));
 				producer.Submit(2, 1, MvSource(b, width, height));
 				for (int k = 0; k < 600 && !flow; ++k)
@@ -508,8 +518,15 @@ namespace VideoProcessorTest
 					if (!flow && !producer.Running()) break;
 					if (!flow) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 				}
+				const std::string err = producer.Error();
 				pairMs = producer.GetStats().lastPairMs;
 				producer.Stop();
+				if (!flow)
+				{
+					NvofProducerFailure::SkipOrFail("BeforeAfterSingleNvofSource", device,
+						err.empty() ? std::string("no pair (1, 2) within 6 s and no producer error") : err);
+					skippedNoHardware = true;
+				}
 				return flow;
 			};
 			auto settingsFor = []() {
@@ -608,6 +625,7 @@ namespace VideoProcessorTest
 				double pairMs = 0.0;
 				{
 					const MotionAhead::FlowPtr pair = producerPair(lumaA, lumaB, pairMs);
+					if (skippedNoHardware) return;
 					runGroup("shift", frameB, pair, pairMs, nullptr, sh[0], sh[1], false, lumaMid, 0.0, 0.0);
 				}
 				// ---- subpx: a fractional global shift
@@ -618,6 +636,7 @@ namespace VideoProcessorTest
 					MvWarpBilinear(lumaA, width, height, d, lumaB);
 					MvFrame(lumaB, width, height, frameB);
 					const MotionAhead::FlowPtr pair = producerPair(lumaA, lumaB, pairMs);
+					if (skippedNoHardware) return;
 					runGroup("subpx", frameB, pair, pairMs, &d, 0.0, 0.0, false, lumaMid, 0.0, 0.0);
 				}
 				// ---- nonrigid: a smooth displacement field (translation, zoom, shear, ripple)
@@ -630,12 +649,14 @@ namespace VideoProcessorTest
 					MvWarpBilinear(lumaA, width, height, d, lumaB);
 					MvFrame(lumaB, width, height, frameB);
 					const MotionAhead::FlowPtr pair = producerPair(lumaA, lumaB, pairMs);
+					if (skippedNoHardware) return;
 					runGroup("nonrigid", frameB, pair, pairMs, &d, 0.0, 0.0, false, lumaMid, 0.0, 0.0);
 				}
 				// ---- interp: frame n+1 reconstructed from n and n+2
 				MvFrame(lumaNext, width, height, frameNext);
 				{
 					const MotionAhead::FlowPtr pair = producerPair(lumaA, lumaNext, pairMs);
+					if (skippedNoHardware) return;
 					double holdPsnr = 0.0, holdSsim = 0.0;
 					MvQuality(lumaA, lumaMid, width, height, holdPsnr, holdSsim);
 					runGroup("interp", frameNext, pair, pairMs, nullptr, 0.0, 0.0, true, lumaMid, holdPsnr, holdSsim);
@@ -718,7 +739,14 @@ namespace VideoProcessorTest
 			{
 				const double vramStart = vramMb();
 				MotionAhead::Producer producer;
-				Assert::IsTrue(producer.Start(device, NvOpticalFlow::Preset::Slow), L"producer started");
+				if (!producer.Start(device, NvOpticalFlow::Preset::Slow))
+				{
+					const std::string err = producer.Error();
+					producer.Stop();
+					NvofProducerFailure::SkipOrFail("SteadyStateCostPerMode", device,
+						err.empty() ? std::string("producer Start returned false") : err);
+					return;
+				}
 				std::vector<double> renderMs, pairMs, latencyMs;
 				std::vector<uint8_t> older, prev, cur;
 				// ONE matcher per mode (doc 93 W2-C5a): a fresh warp per frame measured shader compilation and texture allocation on every
@@ -803,9 +831,15 @@ namespace VideoProcessorTest
 					prev.swap(cur);
 				}
 				const double wallMs = nowMs();
+				const std::string prodErr = producer.Error();
 				producer.Stop();
 				Assert::IsTrue(used > 0, L"SteadyStateCostPerMode: at least one frame must be processed");
-				Assert::IsFalse(pairMs.empty(), L"SteadyStateCostPerMode: producer must emit pair timings");
+				if (pairMs.empty())
+				{
+					NvofProducerFailure::SkipOrFail("SteadyStateCostPerMode", device,
+						prodErr.empty() ? std::string("0 pairs produced in SteadyStateCostPerMode") : prodErr);
+					return;
+				}
 				if (mode.renderWithPair || mode.renderNoPair)
 					Assert::IsFalse(renderMs.empty(), L"SteadyStateCostPerMode: render mode must emit render timings");
 				auto avg = [](const std::vector<double>& v) { double s = 0; for (double x : v) s += x; return v.empty() ? 0.0 : s / v.size(); };
@@ -973,7 +1007,14 @@ namespace VideoProcessorTest
 				host->queueAheadCapacity = mode.capacity;
 				auto producer = std::make_shared<MotionAhead::Producer>();
 				producer->SetSlot(engine.p2Slot);   // as PlanProducer: the producer publishes into the engine's P2 slot
-				Assert::IsTrue(producer->Start(device, NvOpticalFlow::Preset::Slow), L"producer started");
+				if (!producer->Start(device, NvOpticalFlow::Preset::Slow))
+				{
+					const std::string err = producer->Error();
+					producer->Stop();
+					NvofProducerFailure::SkipOrFail("OnDemandServedShareAndStallPerMode", device,
+						err.empty() ? std::string("producer Start returned false") : err);
+					return;
+				}
 				engine.PublishProducer(producer);
 				const uint64_t generation = host->motionValidity.StreamGeneration();
 				std::vector<Delivered> delivered;

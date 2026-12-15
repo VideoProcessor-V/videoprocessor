@@ -20,6 +20,25 @@ namespace VideoProcessorTest
 	{
 		using namespace VpUnit::FieldRefine;
 
+		struct DispatchGuard
+		{
+			pl_dispatch dispatch = nullptr;
+			explicit DispatchGuard(pl_dispatch d) : dispatch(d) {}
+			~DispatchGuard() { if (dispatch) pl_dispatch_destroy(&dispatch); }
+			DispatchGuard(const DispatchGuard&) = delete;
+			DispatchGuard& operator=(const DispatchGuard&) = delete;
+		};
+
+		struct TexGuard
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+			~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			TexGuard(const TexGuard&) = delete;
+			TexGuard& operator=(const TexGuard&) = delete;
+		};
+
 		pl_tex MakeTex(pl_gpu gpu, int comps, int w, int h, const float* data, bool storable, bool readable)
 		{
 			pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, comps, 32, 32,
@@ -122,7 +141,8 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
-			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			DispatchGuard dispatchGuard(pl_dispatch_create(fixture.Log(), gpu));
+			pl_dispatch dispatch = dispatchGuard.dispatch;
 			Assert::IsNotNull(dispatch);
 
 			const int w = 48, h = 32, gw = 12, gh = 8;
@@ -170,12 +190,17 @@ namespace VideoProcessorTest
 			std::vector<Block> ref;
 			RefineField(in, prm, ref);
 
-			pl_tex aTex = MakeTex(gpu, 1, w, h, a.data(), false, false);
-			pl_tex bTex = MakeTex(gpu, 1, w, h, b.data(), false, false);
-			pl_tex p3t = MakeTex(gpu, 4, gw, gh, p3Tex.data(), false, false);
-			pl_tex camt = MakeTex(gpu, 4, gw, gh, camTex.data(), false, false);
+			TexGuard aTexGuard(gpu, MakeTex(gpu, 1, w, h, a.data(), false, false));
+			TexGuard bTexGuard(gpu, MakeTex(gpu, 1, w, h, b.data(), false, false));
+			TexGuard p3tGuard(gpu, MakeTex(gpu, 4, gw, gh, p3Tex.data(), false, false));
+			TexGuard camtGuard(gpu, MakeTex(gpu, 4, gw, gh, camTex.data(), false, false));
 			std::vector<float> zero(nb * 4, 0.0f);
-			pl_tex outTex = MakeTex(gpu, 4, gw, gh, zero.data(), true, true);
+			TexGuard outTexGuard(gpu, MakeTex(gpu, 4, gw, gh, zero.data(), true, true));
+			pl_tex aTex = aTexGuard.tex;
+			pl_tex bTex = bTexGuard.tex;
+			pl_tex p3t = p3tGuard.tex;
+			pl_tex camt = camtGuard.tex;
+			pl_tex outTex = outTexGuard.tex;
 			const int size[2] = { w, h }, grid[2] = { gw, gh };
 			const int blockHalf = prm.blockSource / 2, margin = prm.margin, useCam = 1;
 			const float thr = prm.boundaryThr, eps = prm.keepEps;
@@ -240,9 +265,7 @@ if (blk.x < fr_grid.x && blk.y < fr_grid.y)
 			char msg[160];
 			snprintf(msg, sizeof(msg), "FIELD_REFINE_GPU blocks=%zu compared=%d ties=%d mismatches=%d\n", nb, compared, ties, bad);
 			Logger::WriteMessage(msg);
-			pl_tex_destroy(gpu, &aTex); pl_tex_destroy(gpu, &bTex); pl_tex_destroy(gpu, &p3t); pl_tex_destroy(gpu, &camt);
-			pl_tex_destroy(gpu, &outTex);
-			pl_dispatch_destroy(&dispatch);
+
 			if (bad != 0)
 				Fail("the refine shader differs from the CPU reference on " + std::to_string(bad) + " blocks");
 			Assert::IsTrue(compared > static_cast<int>(nb / 2), L"too many near-tie blocks: the scene does not test anything");
@@ -257,7 +280,8 @@ if (blk.x < fr_grid.x && blk.y < fr_grid.y)
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
-			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			DispatchGuard dispatchGuard(pl_dispatch_create(fixture.Log(), gpu));
+			pl_dispatch dispatch = dispatchGuard.dispatch;
 			Assert::IsNotNull(dispatch);
 			const int gw = 6, gh = 4, bs = 8, w = gw * bs, h = gh * bs;
 			std::vector<Block> field(static_cast<size_t>(gw) * gh);
@@ -271,9 +295,11 @@ if (blk.x < fr_grid.x && blk.y < fr_grid.y)
 				tex[i * 4] = field[i].vx; tex[i * 4 + 1] = field[i].vy;
 				tex[i * 4 + 2] = field[i].confidence; tex[i * 4 + 3] = field[i].flags;
 			}
-			pl_tex fieldTex = MakeTex(gpu, 4, gw, gh, tex.data(), false, false);
+			TexGuard fieldTexGuard(gpu, MakeTex(gpu, 4, gw, gh, tex.data(), false, false));
 			std::vector<float> zero(static_cast<size_t>(w) * h * 4, 0.0f);
-			pl_tex outTex = MakeTex(gpu, 4, w, h, zero.data(), true, true);
+			TexGuard outTexGuard(gpu, MakeTex(gpu, 4, w, h, zero.data(), true, true));
+			pl_tex fieldTex = fieldTexGuard.tex;
+			pl_tex outTex = outTexGuard.tex;
 			const int grid[2] = { gw, gh }, block = bs;
 			const pl_shader_var vars[2] = { { pl_var_ivec2("vpu_field_refine_grid"), grid, true }, { pl_var_int("vpu_field_refine_block"), &block, true } };
 			const pl_shader_desc desc[2] = { Sampled("vpu_field_refine_tex", fieldTex), Storage("test_out", outTex) };
@@ -302,9 +328,7 @@ if (p.x < 48 && p.y < 32) {
 			char msg[120];
 			snprintf(msg, sizeof(msg), "FIELD_REFINE_OFFSET_GPU pixels=%d mismatches=%d max_abs=%g\n", w * h, bad, maxAbs);
 			Logger::WriteMessage(msg);
-			pl_tex_destroy(gpu, &fieldTex);
-			pl_tex_destroy(gpu, &outTex);
-			pl_dispatch_destroy(&dispatch);
+
 			if (bad != 0)
 				Fail("the offset accessor differs from the CPU reference on " + std::to_string(bad) + " pixels");
 		}

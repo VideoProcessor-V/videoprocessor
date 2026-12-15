@@ -177,8 +177,8 @@ namespace VideoProcessorTest
 			tp.storable = true;
 			tp.host_readable = true;
 			Assert::IsNotNull(tp.format, L"no RGBA32F storable host-readable format");
-			pl_tex dst = pl_tex_create(gpu, &tp);
-			Assert::IsNotNull(dst, L"snapshot texture");
+			struct TexGuard { pl_gpu g; pl_tex t; ~TexGuard() { pl_tex_destroy(g, &t); } } dstGuard{ gpu, pl_tex_create(gpu, &tp) };
+			Assert::IsNotNull(dstGuard.t, L"snapshot texture");
 			pl_shader_desc d[2]{};
 			d[0].desc.name = "src";
 			d[0].desc.type = PL_DESC_SAMPLED_TEX;
@@ -188,7 +188,7 @@ namespace VideoProcessorTest
 			d[1].desc.name = "dst";
 			d[1].desc.type = PL_DESC_STORAGE_IMG;
 			d[1].desc.access = PL_DESC_ACCESS_WRITEONLY;
-			d[1].binding.object = dst;
+			d[1].binding.object = dstGuard.t;
 			pl_custom_shader custom{};
 			custom.description = "VideoProcessor matcher pyramid identity test: snapshot";
 			custom.body = "ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
@@ -212,10 +212,9 @@ namespace VideoProcessorTest
 			Assert::IsTrue(pl_dispatch_compute(dispatch, &compute), L"snapshot dispatch");
 			std::vector<float> v(size_t(tp.w) * tp.h * 4);
 			pl_tex_transfer_params dl{};
-			dl.tex = dst;
+			dl.tex = dstGuard.t;
 			dl.ptr = v.data();
 			Assert::IsTrue(pl_tex_download(gpu, &dl), L"snapshot download");
-			pl_tex_destroy(gpu, &dst);
 			return v;
 		}
 
@@ -390,10 +389,19 @@ namespace VideoProcessorTest
 			}
 		}
 
+		struct PlLogGuard
+		{
+			TargetLutGpuFixture& f;
+			PlLogGuard(TargetLutGpuFixture& fx, std::string* s) : f(fx) { f.CaptureLog(s); }
+			~PlLogGuard() { f.CaptureLog(nullptr); }
+		};
+
 		void CheckArms(int w, int h, bool lowRes)
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			PlLogGuard logGuard(fixture, &log);
 			const std::vector<EstimateResult> none = RunArm(fixture, { Mode::NoSeam, Mode::NoSeam, Mode::NoSeam }, w, h, lowRes);
 			const std::vector<EstimateResult> product = RunArm(fixture, { Mode::Engine, Mode::Engine, Mode::Engine }, w, h, lowRes);
 			const std::vector<EstimateResult> ahead = RunArm(fixture, { Mode::EngineAhead, Mode::EngineAhead, Mode::EngineAhead }, w, h, lowRes);
@@ -408,6 +416,7 @@ namespace VideoProcessorTest
 			CheckSameOutputs(product, none, L"product");
 			CheckSameOutputs(ahead, none, L"ahead");
 			CheckSameOutputs(forced, none, L"forced");
+			AssertCleanLibplaceboLog(log, lowRes ? "LowResInnerProductEqualsOwnPyramid" : "YuvLimitedProductEqualsOwnPyramid");
 		}
 	}
 
@@ -444,6 +453,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			PlLogGuard logGuard(fixture, &log);
 			const std::vector<Mode> engine(6, Mode::Engine);
 			const std::vector<Mode> ahead(6, Mode::EngineAhead);
 			ArmLedger normalLedger, lowResLedger, aheadLedger, normalZeroLedger, lowResZeroLedger;
@@ -472,6 +483,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(ledgers[i]->expectedReserveBytes > 0, (at + L"the working set of a luma is non-zero").c_str());
 				Assert::AreEqual(ledgers[i]->expectedReserveBytes, ledgers[i]->reserveBytes, (at + L"reserveBytes == MatcherPyramidReserveBytes(luma)").c_str());
 			}
+			AssertCleanLibplaceboLog(log, "MatcherPyramidBudgetFromNeedServesEveryFrame");
 		}
 
 		// SHOULD-1 (LOW-3): one MotionWarp alternating bound -> forced fallback -> bound (A's own levels and the K set freed while
@@ -483,6 +495,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			PlLogGuard logGuard(fixture, &log);
 			const std::vector<Mode> modes = { Mode::Engine, Mode::Engine, Mode::Forced, Mode::Engine, Mode::Engine };
 			const std::vector<EstimateResult> none = RunArm(fixture, std::vector<Mode>(modes.size(), Mode::NoSeam), 512, 256, false);
 			const std::vector<EstimateResult> alt = RunArm(fixture, modes, 512, 256, false);
@@ -495,6 +509,7 @@ namespace VideoProcessorTest
 			Assert::IsFalse(alt[3].why.empty(), L"estimate 4 (no kept A after the forced estimate) builds its own, visibly");
 			Assert::IsTrue(alt[4].why.empty(), L"bound again: the row released");
 			CheckSameOutputs(alt, none, L"alternation");
+			AssertCleanLibplaceboLog(log, "BoundForcedBoundAlternationEqualsOwnPyramid");
 		}
 
 		// SHOULD-2 (MED-1): lowRes with a seam that declines only the inner's levels 2 / 4 / 6: the outer is bound, the inner builds its
@@ -506,6 +521,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			PlLogGuard logGuard(fixture, &log);
 			const std::vector<EstimateResult> none = RunArm(fixture, { Mode::NoSeam, Mode::NoSeam, Mode::NoSeam }, 2048, 1536, true);
 			const std::vector<EstimateResult> inner = RunArm(fixture, { Mode::EngineInnerDecline, Mode::EngineInnerDecline,
 				Mode::EngineInnerDecline }, 2048, 1536, true);
@@ -517,6 +534,7 @@ namespace VideoProcessorTest
 				Assert::AreEqual(std::string("lowRes inner: ") + kInnerDeclined, inner[i].why, L"the inner's decline is visible");
 			}
 			CheckSameOutputs(inner, none, L"lowRes inner decline");
+			AssertCleanLibplaceboLog(log, "LowResInnerDeclineIsVisibleAndEqualsOwnPyramid");
 		}
 	};
 }

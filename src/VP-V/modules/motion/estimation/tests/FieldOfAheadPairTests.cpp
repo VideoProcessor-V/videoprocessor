@@ -482,5 +482,52 @@ namespace FieldOfAheadPairTestsNs
 			Assert::IsFalse(f.engine.FieldOf(18, vf),
 				L"NEW-03: SpanState::Invalid must withdraw seq 18 from FieldOf");
 		}
+
+		// GAP-14: NoteEstimated(false, ...) clears pending snapshotOfFrom_ before its early return so a later successful
+		// estimate never misattributes the stale snapshot.
+		TEST_METHOD(FailedNoteEstimatedClearsPendingSnapshotFromBeforeEarlyReturn)
+		{
+			FieldFixture f;
+			const uint64_t epoch = f.engine.motionValidity.Epoch();
+
+			Assert::IsTrue(RunEstimate(f.engine, 10, 11));
+			f.engine.NoteSnapshotTaken(10);
+			// Aborted/failed estimate must clear snapshotOfFrom_ before returning early.
+			DummyMatcher dummyMatcher;
+			Assert::IsFalse(f.engine.Estimate(11, 12, true, 24.0, epoch, false, dummyMatcher,
+				[]() { return false; }, [](const FallbackCatalog::Decision&) {}));
+
+			// A subsequent successful estimate (12, 13) must NOT promote stale snapshot (10, 11) into slot 0.
+			Assert::IsTrue(RunEstimate(f.engine, 12, 13));
+			f.view.live = &f.liveTex;
+			f.view.liveFrom = 12;
+			f.view.snapTex[0] = &f.snapTexStorage[0];
+			f.view.snapFrom[0] = 10;
+			f.view.snapTo[0] = 11;
+
+			VerifiedField vf;
+			Assert::IsFalse(f.engine.FieldOf(11, vf),
+				L"GAP-14: failed NoteEstimated must clear snapshotOfFrom_ so stale (10,11) is not served");
+			Assert::IsTrue(f.engine.FieldOf(13, vf), L"live pair (12,13) is served cleanly");
+			Assert::AreEqual(uint64_t(12), vf.pairFrom);
+			Assert::AreEqual(uint64_t(13), vf.pairTo);
+
+			// Rule-3 negative control: without an intervening failed NoteEstimated, NoteSnapshotTaken(10) IS promoted.
+			FieldFixture ctrl;
+			Assert::IsTrue(RunEstimate(ctrl.engine, 10, 11));
+			ctrl.engine.NoteSnapshotTaken(10);
+			Assert::IsTrue(RunEstimate(ctrl.engine, 11, 12));
+			ctrl.view.live = &ctrl.liveTex;
+			ctrl.view.liveFrom = 11;
+			ctrl.view.snapTex[0] = &ctrl.snapTexStorage[0];
+			ctrl.view.snapFrom[0] = 10;
+			ctrl.view.snapTo[0] = 11;
+
+			VerifiedField ctrlVf;
+			Assert::IsTrue(ctrl.engine.FieldOf(11, ctrlVf),
+				L"negative control: snapshot (10,11) is preserved when next estimate succeeds");
+			Assert::AreEqual(uint64_t(10), ctrlVf.pairFrom);
+			Assert::AreEqual(uint64_t(11), ctrlVf.pairTo);
+		}
 	};
 }

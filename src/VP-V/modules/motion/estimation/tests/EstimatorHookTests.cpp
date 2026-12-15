@@ -7,6 +7,16 @@
 
 namespace VideoProcessorTest
 {
+	namespace
+	{
+		struct EstimatorPlLogGuard
+		{
+			TargetLutGpuFixture& f;
+			EstimatorPlLogGuard(TargetLutGpuFixture& fx, std::string* s) : f(fx) { f.CaptureLog(s); }
+			~EstimatorPlLogGuard() { f.CaptureLog(nullptr); }
+		};
+	}
+
 	TEST_CLASS(EstimatorHookTests)
 	{
 	public:
@@ -24,6 +34,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			EstimatorPlLogGuard logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			static constexpr int dx = 12, dy = 6;
 			auto frames = [&](int width, int height, DejudderGpuPlanes& pa, DejudderGpuPlanes& pb) {
@@ -115,6 +127,7 @@ namespace VideoProcessorTest
 				const DejudderField fieldOn = DownloadField(gpu, withFlow), fieldOff = DownloadField(gpu, without);
 				Assert::IsTrue(fieldOn.texels == fieldOff.texels, L"no pair ahead: exactly the matcher's field");
 			}
+			AssertCleanLibplaceboLog(log, "OpticalFlowEngineSurvivesResizeAndTeardownAndReplacesTheSearches");
 		}
 
 		// Planner Q1 (2026-10-16): the whole-frame motion (D1) from the global search and from the
@@ -124,6 +137,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			EstimatorPlLogGuard logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			auto readGlobal = [&](const Dejudder::MotionWarp& warp, float out[4]) {
 				pl_tex t = warp.GlobalVector();
@@ -183,12 +198,15 @@ namespace VideoProcessorTest
 				if (errEngine > errSearch + 1.0f || (g[1][2] >= 0.9f && g[0][2] < 0.9f)) ++worse;
 			}
 			Assert::AreEqual(0, worse, L"the engine's whole-frame motion is as close to the true pan and as usable as the search's");
+			AssertCleanLibplaceboLog(log, "EngineGlobalMatchesTheSearchOnKnownPans");
 		}
 
 		TEST_METHOD(EngineCostLowersTrustAndSwitchOffIsIdentical)
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			EstimatorPlLogGuard logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			const int width = 768, height = 384;
 			static constexpr int dx = 8;   // source px; 4 half-size px
@@ -275,12 +293,15 @@ namespace VideoProcessorTest
 			differ = 0;
 			for (size_t i = 0; i < referenceField.texels.size(); ++i) differ += referenceField.texels[i] != noPair.texels[i] ? 1 : 0;
 			Assert::AreEqual(static_cast<size_t>(0), differ, L"no pair ahead: exactly as without the switches");
+			AssertCleanLibplaceboLog(log, "EngineCostLowersTrustAndSwitchOffIsIdentical");
 		}
 
 		TEST_METHOD(EngineGlobalFallsBackToTheSearchWhenUnclear)
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			EstimatorPlLogGuard logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			const int width = 768, height = 384;
 			static constexpr int dx = 8;
@@ -316,6 +337,7 @@ namespace VideoProcessorTest
 						fallback ? L"unclear: the global search" : L"fallback off: the engine's value as before");
 					Assert::AreEqual(expectEngine ? 0ull : 1ull, warp.GlobalFallbacks());
 				}
+			AssertCleanLibplaceboLog(log, "EngineGlobalFallsBackToTheSearchWhenUnclear");
 		}
 
 		TEST_METHOD(EstimatorNeighbourCandidatesBeatATextureOutlier)
@@ -328,7 +350,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
 			std::string log;
-			fixture.CaptureLog(&log);
+			EstimatorPlLogGuard logGuard(fixture, &log);
 			const int width = 256, height = 128;
 			static constexpr int dx = 12, dy = 6, bx = 5, by = 3, wx = 44;
 			auto chroma = [](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); };
@@ -358,20 +380,20 @@ namespace VideoProcessorTest
 			float* t = &first.texels[(by * first.blocksX + bx) * 4];
 			t[0] = (dx + wx) * 0.5f;
 			t[1] = dy * 0.5f;
-			pl_tex sweep = UploadVectors(gpu, first.texels, first.blocksX, first.blocksY);
-			Assert::IsNotNull(sweep);
+			struct TexGuard { pl_gpu g; pl_tex t; ~TexGuard() { pl_tex_destroy(g, &t); } } sweepGuard{
+				gpu, UploadVectors(gpu, first.texels, first.blocksX, first.blocksY) };
+			Assert::IsNotNull(sweepGuard.t);
 			auto second = [&](float lambda)
 			{
 				Dejudder::Settings s2 = settings;
 				s2.estLambda = lambda;
 				warp.SetSettings(s2);
-				Assert::IsTrue(warp.SecondSweep(sweep), ExtendedRangeGpuProbe::ToWide(warp.LastError()).c_str());
+				Assert::IsTrue(warp.SecondSweep(sweepGuard.t), ExtendedRangeGpuProbe::ToWide(warp.LastError()).c_str());
 				const DejudderField f = DownloadField(gpu, warp, warp.Forward());
 				return std::make_pair(f.vx(bx, by) * 2.0f, f.vy(bx, by) * 2.0f);   // source pixels
 			};
 			const auto plain = second(0.0f);
 			const auto penalised = second(0.5f);
-			pl_tex_destroy(gpu, &sweep);
 			const std::wstring message = L"lambda 0: (" + std::to_wstring(plain.first) + L", " + std::to_wstring(plain.second) +
 				L"); lambda 0.5: (" + std::to_wstring(penalised.first) + L", " + std::to_wstring(penalised.second) + L"); log: " +
 				std::wstring(log.begin(), log.end());
@@ -391,7 +413,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
 			std::string log;
-			fixture.CaptureLog(&log);
+			EstimatorPlLogGuard logGuard(fixture, &log);
 			const int width = 256, height = 128;
 			// A smooth, aperiodic texture (several incommensurate periods),
 			// shifted analytically: sub-pixel offsets are then exact.
@@ -470,7 +492,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
 			std::string log;
-			fixture.CaptureLog(&log);
+			EstimatorPlLogGuard logGuard(fixture, &log);
 			const int width = 256, height = 128;
 			auto still = [&](unsigned salt, unsigned noiseSeed, int shift = 0)
 			{
@@ -543,7 +565,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
 			std::string log;
-			fixture.CaptureLog(&log);
+			EstimatorPlLogGuard logGuard(fixture, &log);
 			const int width = 256, height = 128;
 			static constexpr int dx = 12, dy = 6;
 			auto chroma = [](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); };
@@ -592,7 +614,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
 			std::string log;
-			fixture.CaptureLog(&log);
+			EstimatorPlLogGuard logGuard(fixture, &log);
 			const int width = 256, height = 128;
 			static constexpr int dx = 12, dy = 6, ox = 104, oy = 56, odx = 14;
 			auto inA = [](int x, int y) { return x >= ox && x < ox + 8 && y >= oy && y < oy + 8; };
@@ -680,7 +702,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
 			std::string log;
-			fixture.CaptureLog(&log);
+			EstimatorPlLogGuard logGuard(fixture, &log);
 
 			const int width = 256, height = 128;
 			static constexpr int dx = 8;

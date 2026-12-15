@@ -17,8 +17,16 @@
 #include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
 #include <VP-V/modules/motion/consumers/tests/DejudderDecisionRunnerHost.h>
 #include <VP-V/modules/motion/consumers/tests/DejudderDecisionSequences.h>
+#include <VP-V/core/PostPresentSpare.h>
+#include <VP-V/core/QueueWindow.h>
+#include <VP-V/modules/motion/estimation/LaneAheadPolicy.h>
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
+#include <VP-V/modules/motion/estimation/VectorEngineLaneAhead.h>
+#include <VP-V/modules/motion/estimation/fast_objects/FastObjectHostConnection.h>
 
+#include <algorithm>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -796,6 +804,220 @@ namespace DejudderDecisionTableTest
 			const Observed idleObs = DejudderDecisionRunner::RunRow(idleFacts);
 			Assert::IsTrue(idleObs.outcome == Outcome::ReleaseBranch);
 			Assert::IsTrue(idleObs.released);
+		}
+		// GAP-18 (CPU parts from b5bace9f):
+		//   1. Real SpareHost -> VectorEngine (BindLaneAheadForTesting + BindLaneAheadRing(&ahead.MutableRing()))
+		//      produces a MadeHere slot entry (11, 12); VpMotion::RunDejudderDecision with dejudderWarpRendered=false
+		//      (!renderedWarpEligible) drives DiscardLaneAheadAtRender(DiscardCause::PictureChanged) clearing the ring,
+		//      whereas dejudderWarpRendered=true (renderedWarpEligible) consumes the MadeHere slot entry cleanly.
+		//   2. Real VpMotion::RunDejudderDecision (Outcome::PairCheck) + VectorEngine::motionValidity mid-estimate
+		//      invalidation rejects stale dejudderEstimatedSequence / dejudderEstimatedEpoch stamping, contrasted
+		//      against a clean estimate callback that stamps them.
+		//   3. Verifies exact renderer-DLL host TU wiring in DejudderPolicyRunnerHost.cpp (RunDejudderPolicy) and
+		//      PhaseTimeline.inl (RunVpPhaseInterpolation: finite positive dtSec + DrainReadyForFrame(vpPhaseSeqA, dtSec)).
+		BEGIN_TEST_METHOD_ATTRIBUTE(Gap18LaneAheadPictureChangedDiscardMidEstimateEpochRejectAndPhaseTimelineDt)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Gap18LaneAheadPictureChangedDiscardMidEstimateEpochRejectAndPhaseTimelineDt)
+		{
+			// 1. Real SpareHost MadeHere slot entry + RunDejudderDecision (!renderedWarpEligible vs renderedWarpEligible)
+			{
+				// Strict lifetime order: spare, board, and ahead declared BEFORE engine so ~VectorEngine() unbinds first.
+				VpSkeleton::SpareHost spare;
+				VpSkeleton::QueueWindowBoard board;
+				Dejudder::AheadSchedule ahead;
+				ahead.SetCapacity(2);
+				VpMotion::VectorEngine engine;
+
+				engine.SetQueueWindowBoard(&board);
+				engine.BindLaneAheadRing(&ahead.MutableRing());
+
+				auto acquireFn = [](VpSkeleton::ProductId, uint64_t seq, VpSkeleton::AcquireForm) {
+					VpSkeleton::AcquireResult r;
+					r.status = VpSkeleton::AcquireStatus::Reused;
+					r.source = VpSkeleton::AcquireSource::Memo;
+					r.cpuBytes = static_cast<size_t>(seq);
+					return r;
+				};
+				std::vector<VpMotion::LaneAhead::EntryKey> slotEstimatedPairs;
+				auto estimateFn = [&slotEstimatedPairs](const VpMotion::LaneAhead::EntryKey& k, int,
+					const VpSkeleton::AcquireResult&, const VpSkeleton::AcquireResult&) -> double {
+					slotEstimatedPairs.push_back(k);
+					return 1.0;
+				};
+				engine.BindLaneAheadForTesting(&spare, acquireFn, estimateFn);
+
+				auto produceSlotPairAfter = [&](uint64_t presentedSeq) {
+					const uint64_t curEpoch = engine.motionValidity.Epoch();
+					ahead.NoteEpoch(curEpoch);
+					VpSkeleton::QueueWindow w;
+					w.current = presentedSeq;
+					w.ahead = 2u;
+					w.aheadCompute = 2u;
+					w.epoch = curEpoch;
+					board.Publish(w);
+
+					VpMotion::LaneAhead::Input laIn;
+					laIn.key = VpMotion::LaneAhead::SpareKey::On;
+					laIn.matcherActive = true;
+					laIn.requestedDepth = VpMotion::LaneAhead::kDepthMin;
+					laIn.queuedAfterNext = 1;
+					engine.UpdateLaneAhead(laIn, presentedSeq, /*originalPathway=*/false);
+					Assert::IsTrue(engine.LaneAheadRegistered(), L"GAP-18: P3 lane-ahead job must register with SpareHost");
+
+					spare.NotePresented(presentedSeq, false);
+					spare.SetBudget(8.0);
+					spare.Fire(VpSkeleton::SpareTrigger::PostPresentNoExtras);
+				};
+
+				// Present frame 10 -> post-present spare slot produces MadeHere pair (11, 12) in ahead.MutableRing().
+				produceSlotPairAfter(10u);
+				Assert::AreEqual<size_t>(1u, slotEstimatedPairs.size(), L"GAP-18: SpareHost slot job executed fake matcher");
+				Assert::IsTrue(ahead.Pending() && ahead.MutableRing().Held() == 1,
+					L"GAP-18: MadeHere entry (11, 12) held in AheadSchedule::MutableRing");
+				Assert::IsTrue(engine.HasLaneAheadAtRender(11u, 12u),
+					L"GAP-18: VectorEngine::HasLaneAheadAtRender sees MadeHere pair (11, 12)");
+				Assert::AreEqual<unsigned long long>(1ull, engine.P3AheadCounts().slotMade);
+
+				auto runPolicyStep = [&](uint64_t srcSeq, uint64_t nextSeq, bool warpRendered, int& outConsumedSlot) {
+					outConsumedSlot = -1;
+					Facts f;
+					f.activeSettings.dejudderStrength = 1.0;
+					f.sourceHz = 24.0;
+					f.measuredDisplayHz = 60.0;
+					f.sourceSequence = srcSeq;
+					f.haveNext = true;
+					f.nextMatches = true;
+					f.planeFormatsUsable = true;
+
+					DejudderDecisionRunner::Rig rig;
+					rig.Begin(f);
+					rig.Run();
+					Assert::IsTrue(rig.outcome == Outcome::PairCheck, L"24p->60Hz film pair enters PairCheck");
+					Assert::IsTrue(rig.st.dejudderExtrasAllowed, L"24p->60Hz film pair enables de-judder extras");
+
+					const bool laneAheadPending = engine.HasLaneAheadAtRender(srcSeq, nextSeq);
+					const bool renderedWarpEligible = !rig.st.dejudderExtrasAllowed ||
+						(warpRendered && !rig.st.interpolating);
+					const bool consumed = renderedWarpEligible &&
+						engine.ConsumeLaneAheadAtRender(srcSeq, nextSeq, engine.motionValidity.Epoch(), &outConsumedSlot);
+					if (!consumed && laneAheadPending && !renderedWarpEligible)
+						engine.DiscardLaneAheadAtRender(VpMotion::LaneAhead::DiscardCause::PictureChanged);
+					return consumed;
+				};
+
+				// Arm A (!renderedWarpEligible: dejudderWarpRendered == false while extras are allowed): discards with PictureChanged.
+				int slotA = -1;
+				Assert::IsFalse(runPolicyStep(11u, 12u, /*warpRendered=*/false, slotA));
+				Assert::AreEqual(0, ahead.MutableRing().Held(),
+					L"GAP-18: !renderedWarpEligible discards pending MadeHere entry from ring");
+				Assert::IsFalse(ahead.Pending());
+				Assert::IsFalse(engine.HasLaneAheadAtRender(11u, 12u));
+				Assert::AreEqual<unsigned long long>(1ull, ahead.Discarded(VpMotion::LaneAhead::DiscardCause::PictureChanged),
+					L"GAP-18: DiscardCause::PictureChanged incremented on !renderedWarpEligible");
+
+				// Arm B (negative control, renderedWarpEligible: dejudderWarpRendered == true): consumes MadeHere entry without discard.
+				produceSlotPairAfter(11u);
+				Assert::IsTrue(engine.HasLaneAheadAtRender(12u, 13u));
+				int slotB = -1;
+				Assert::IsTrue(runPolicyStep(12u, 13u, /*warpRendered=*/true, slotB),
+					L"GAP-18 negative control: renderedWarpEligible consumes MadeHere pair (12, 13)");
+				Assert::IsTrue(slotB >= 0);
+				Assert::AreEqual<unsigned long long>(1ull, ahead.Discarded(VpMotion::LaneAhead::DiscardCause::PictureChanged),
+					L"GAP-18 negative control: PictureChanged discard count unchanged when renderedWarpEligible");
+			}
+
+			// 2. Real RunDejudderDecision + VectorEngine::motionValidity mid-estimate invalidation guard
+			{
+				Dejudder::AheadSchedule ahead;
+				VpMotion::VectorEngine engine;
+				uint64_t dejudderEstimatedSequence = 0u;
+				uint64_t dejudderEstimatedEpoch = 0u;
+
+				auto drivePairEstimate = [&](uint64_t srcSeq, uint64_t nextSeq, const std::function<bool(uint64_t*)>& runEstimate) {
+					engine.motionValidity.NoteKept(srcSeq, MotionValidity::Cause::DriftDrop);
+					Facts f;
+					f.activeSettings.dejudderStrength = 1.0;
+					f.sourceHz = 24.0;
+					f.measuredDisplayHz = 60.0;
+					f.sourceSequence = srcSeq;
+					f.haveNext = true;
+					f.nextMatches = true;
+					f.planeFormatsUsable = true;
+					f.dejudderEstimatedSequence = dejudderEstimatedSequence;
+
+					DejudderDecisionRunner::Rig rig;
+					rig.Begin(f);
+					rig.Run();
+					Assert::IsTrue(rig.outcome == Outcome::PairCheck);
+					Assert::IsTrue(engine.motionValidity.PairServes(
+						srcSeq, nextSeq, engine.motionValidity.EpochOfLastKept(), engine.motionValidity.Epoch()));
+
+					uint64_t usedEstimateEpoch = engine.motionValidity.Epoch();
+					if (runEstimate(&usedEstimateEpoch))
+					{
+						if (engine.motionValidity.Current(usedEstimateEpoch))
+						{
+							dejudderEstimatedSequence = srcSeq;
+							dejudderEstimatedEpoch = usedEstimateEpoch;
+							ahead.NoteEpoch(usedEstimateEpoch);
+						}
+					}
+				};
+
+				// Clean estimate callback (negative control): stamps sequence and epoch.
+				const uint64_t cleanEpoch = engine.motionValidity.Epoch();
+				drivePairEstimate(11u, 12u, [](uint64_t*) { return true; });
+				Assert::AreEqual<uint64_t>(11u, dejudderEstimatedSequence);
+				Assert::AreEqual<uint64_t>(cleanEpoch, dejudderEstimatedEpoch);
+
+				// Mid-estimate invalidation callback: advances motionValidity epoch before returning true -> stale stamp rejected!
+				drivePairEstimate(12u, 13u, [&](uint64_t*) {
+					engine.motionValidity.Invalidate(MotionValidity::Cause::Seek);
+					return true;
+				});
+				Assert::AreEqual<uint64_t>(11u, dejudderEstimatedSequence,
+					L"GAP-18: mid-estimate MotionValidity invalidation must reject stale dejudderEstimatedSequence stamp");
+				Assert::AreEqual<uint64_t>(cleanEpoch, dejudderEstimatedEpoch,
+					L"GAP-18: mid-estimate MotionValidity invalidation must reject stale dejudderEstimatedEpoch stamp");
+			}
+
+			// 3. Renderer-DLL host TU contract verification on DejudderPolicyRunnerHost.cpp and PhaseTimeline.inl
+			//    (compiled strictly into VpvRendererCommon.items.props, verified directly against production source).
+			{
+				std::string filePath = __FILE__;
+				std::replace(filePath.begin(), filePath.end(), '/', '\\');
+				const size_t testsPos = filePath.rfind("\\tests\\");
+				Assert::IsTrue(testsPos != std::string::npos);
+				const std::string consumersDir = filePath.substr(0, testsPos + 1);
+				auto readText = [](const std::string& p) {
+					std::ifstream in(p, std::ios::binary);
+					Assert::IsTrue(in.good(), L"Expected motion consumers production source file to be readable");
+					return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+				};
+
+				const std::string policyHostSrc = readText(consumersDir + "DejudderPolicyRunnerHost.cpp");
+				const size_t policyAt = policyHostSrc.find("void VpvHostAccess::ImplState::RunDejudderPolicy(");
+				Assert::IsTrue(policyAt != std::string::npos, L"RunDejudderPolicy definition must exist in DejudderPolicyRunnerHost.cpp");
+				const std::string policyBody = policyHostSrc.substr(policyAt);
+				Assert::IsTrue(policyBody.find("else if (laneAheadPending && !renderedWarpEligible)") != std::string::npos &&
+					policyBody.find("vectorEngine.DiscardLaneAheadAtRender(VpMotion::LaneAhead::DiscardCause::PictureChanged);") != std::string::npos,
+					L"GAP-18: RunDejudderPolicy must discard pending lane-ahead pair with DiscardCause::PictureChanged when !renderedWarpEligible");
+				Assert::IsTrue(policyBody.find("if (motionValidity.Current(usedEstimateEpoch))") != std::string::npos,
+					L"GAP-18: RunDejudderPolicy must guard dejudderEstimatedSequence/Epoch stamping with motionValidity.Current(usedEstimateEpoch)");
+
+				const std::string phaseSrc = readText(consumersDir + "PhaseTimeline.inl");
+				const size_t phaseAt = phaseSrc.find("bool VpvHostAccess::ImplFn::RunVpPhaseInterpolation(");
+				Assert::IsTrue(phaseAt != std::string::npos, L"RunVpPhaseInterpolation definition must exist in PhaseTimeline.inl");
+				const size_t nextFn = phaseSrc.find("double VpvHostAccess::ImplState::TimelineDisplayHz()", phaseAt);
+				const std::string phaseBody = phaseSrc.substr(phaseAt, nextFn - phaseAt);
+				Assert::IsTrue(phaseBody.find("(std::isfinite(self.dejudderSourceHz) && self.dejudderSourceHz > 0.0)") != std::string::npos &&
+					phaseBody.find("? (1.0 / self.dejudderSourceHz) : 0.0;") != std::string::npos,
+					L"GAP-18: RunVpPhaseInterpolation must sanitize non-finite/non-positive dejudderSourceHz to dtSec = 0.0");
+				Assert::IsTrue(phaseBody.find("self.fastObjectsHost.DrainReadyForFrame(") != std::string::npos &&
+					phaseBody.find("self.dejudderExtras.vpPhaseSeqA") != std::string::npos,
+					L"GAP-18: RunVpPhaseInterpolation must drain FastObjectHostConnection for vpPhaseSeqA before TrackSetForFrame");
+			}
 		}
 	};
 }

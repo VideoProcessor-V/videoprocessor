@@ -45,6 +45,45 @@ namespace VideoProcessorTest
 		using Producer = MotionAhead::Producer;
 		using CameraState = MotionAhead::Producer::CameraSessionState;
 
+		struct SessionsResetGuard
+		{
+			SessionsResetGuard() { NvOpticalFlow::Sessions::ResetForTest(); }
+			~SessionsResetGuard() { NvOpticalFlow::Sessions::ResetForTest(); }
+			SessionsResetGuard(const SessionsResetGuard&) = delete;
+			SessionsResetGuard& operator=(const SessionsResetGuard&) = delete;
+		};
+
+		template <class Tag, typename Tag::type Member>
+		struct ExposeCamStreamMember
+		{
+			friend typename Tag::type CamStreamMemberOf(Tag) { return Member; }
+		};
+		struct CamCloseTag
+		{
+			using type = void (Producer::*)(bool);
+			friend type CamStreamMemberOf(CamCloseTag);
+		};
+		struct CamCpuFlagTag
+		{
+			using type = std::atomic<bool> Producer::*;
+			friend type CamStreamMemberOf(CamCpuFlagTag);
+		};
+		template struct ExposeCamStreamMember<CamCloseTag, &Producer::CloseCameraSession>;
+		template struct ExposeCamStreamMember<CamCpuFlagTag, &Producer::cpuOnlyForTest>;
+		inline void InvokeCloseCameraSessionForTest(Producer& p, bool cpuOnlyMode)
+		{
+			(p.*CamStreamMemberOf(CamCpuFlagTag{})).store(cpuOnlyMode, std::memory_order_release);
+			(p.*CamStreamMemberOf(CamCloseTag{}))(false);
+		}
+
+		struct VramUsersResetGuard
+		{
+			VramUsersResetGuard() { VpSkeleton::VramUsers::Instance().ResetForTesting(); }
+			~VramUsersResetGuard() { VpSkeleton::VramUsers::Instance().ResetForTesting(); }
+			VramUsersResetGuard(const VramUsersResetGuard&) = delete;
+			VramUsersResetGuard& operator=(const VramUsersResetGuard&) = delete;
+		};
+
 		// The two causes the spec allows a hardware test to skip on (NvOpticalFlow.cpp Engine::Open's words); everything else fails.
 		inline bool EngineMissing(const std::string& error)
 		{
@@ -700,8 +739,8 @@ namespace VideoProcessorTest
 			if (!NvidiaDeviceOrSkip(test, nvidia, device))
 				return;
 			const uint64_t gpu = NvOpticalFlow::Sessions::AdapterKey(device);
-			NvOpticalFlow::Sessions::ResetForTest();
-			VpSkeleton::VramUsers::Instance().ResetForTesting();
+			SessionsResetGuard sessionsGuard;
+			VramUsersResetGuard vramGuard;
 			const Pan pan(1280, 720, 6, 2, 4242u);
 			constexpr int N = 12;
 
@@ -751,8 +790,8 @@ namespace VideoProcessorTest
 			CComPtr<ID3D11Device> device;
 			if (!NvidiaDeviceOrSkip(test, nvidia, device))
 				return;
-			NvOpticalFlow::Sessions::ResetForTest();
-			VpSkeleton::VramUsers::Instance().ResetForTesting();
+			SessionsResetGuard sessionsGuard;
+			VramUsersResetGuard vramGuard;
 			const Pan pan(1280, 720, 6, 2, 1212u);
 			constexpr int N = 16;
 
@@ -823,8 +862,8 @@ namespace VideoProcessorTest
 				return;
 			const uint64_t gpu = Sessions::AdapterKey(device);
 			Assert::IsTrue(gpu != Sessions::kUnknownAdapterKey, L"the adapter key");
-			Sessions::ResetForTest();
-			VpSkeleton::VramUsers::Instance().ResetForTesting();
+			SessionsResetGuard sessionsGuard;
+			VramUsersResetGuard vramGuard;
 			const Pan pan(1920, 1080, 8, 4, 1717u);
 			constexpr int N = 16;
 
@@ -885,9 +924,9 @@ namespace VideoProcessorTest
 			if (!NvidiaDeviceOrSkip(test, nvidia, device))
 				return;
 			const uint64_t gpu = Sessions::AdapterKey(device);
-			Sessions::ResetForTest();
+			SessionsResetGuard sessionsGuard;
+			VramUsersResetGuard vramGuard;
 			VpSkeleton::VramUsers& users = VpSkeleton::VramUsers::Instance();
-			users.ResetForTesting();
 			const Pan pan(1280, 720, 6, 2, 31337u);
 			const auto sheddableHeld = [&users]() {
 				const VpSkeleton::VramUsers::Snapshot s = users.Take();
@@ -1058,9 +1097,9 @@ namespace VideoProcessorTest
 			Assert::IsTrue(d3dFixture && d3dFixture->device &&
 				NvOpticalFlow::Sessions::AdapterKey(d3dFixture->device) == NvOpticalFlow::Sessions::AdapterKey(device),
 				L"the libplacebo fixture device is not on the NVIDIA adapter (VP_TEST_GPU=hardware, VP_TEST_ADAPTER=NVIDIA)");
-			NvOpticalFlow::Sessions::ResetForTest();
+			SessionsResetGuard sessionsGuard;
+			VramUsersResetGuard vramGuard;
 			VpSkeleton::VramUsers& users = VpSkeleton::VramUsers::Instance();
-			users.ResetForTesting();
 			const Pan pan(1280, 720, 6, 2, 2024u);
 
 			VpMotion::VectorEngine engine;
@@ -1358,9 +1397,9 @@ namespace VideoProcessorTest
 				return;
 			const uint64_t gpu = Sessions::AdapterKey(device);
 			Assert::IsTrue(gpu != Sessions::kUnknownAdapterKey, L"valid NVIDIA adapter key");
-			Sessions::ResetForTest();
+			SessionsResetGuard sessionsGuard;
+			VramUsersResetGuard vramGuard;
 			VpSkeleton::VramUsers& users = VpSkeleton::VramUsers::Instance();
-			users.ResetForTesting();
 
 			struct ProducerStopGuard
 			{
@@ -1541,6 +1580,89 @@ namespace VideoProcessorTest
 			}
 		}
 
+		// GAP-12 (Batch 3): StartForTest reaches CameraSessionState::Open, CloseCameraSession transitions Open -> Opening
+		// (when CameraConsumes()==true on GPU mode) vs Open -> NotWanted (when CameraConsumes()==false), and 3 consecutive
+		// worker failures invoke ReleaseEngine + RestartCameraSessionState without stranding stale Open/Failed state.
+		TEST_METHOD(CameraSessionReachesOpenAndTransitionsAcrossCloseAndEngineFailureRecovery)
+		{
+			using namespace NvofCameraStream;
+			SessionsResetGuard sessionsGuard;
+			VramUsersResetGuard vramGuard;
+
+			// 1. StartForTest with SetCameraConsumes(true) reaches CameraSessionState::Open and runs pairs on the worker.
+			{
+				Producer producer;
+				struct StopGuard { Producer& p; ~StopGuard() { p.Stop(); } } stopGuard{ producer };
+				Assert::IsTrue(producer.CameraSession() == CameraState::NotWanted);
+				producer.SetCameraConsumes(true);
+				Assert::IsTrue(producer.CameraSession() == CameraState::Opening,
+					L"before StartForTest, enabling camera consumption enters Opening");
+
+				Assert::IsTrue(producer.StartForTest(std::make_shared<Producer::TestEngine>()));
+				Assert::IsTrue(producer.CameraSession() == CameraState::Open,
+					L"started test producer with CameraConsumes()==true must reach CameraSessionState::Open");
+
+				AnalysisLumaSource empty;
+				producer.Submit(1, 1, empty);
+				producer.Submit(2, 1, empty);
+				Assert::IsTrue(WaitUntil([&] { return producer.GetStats().pairs >= 1; }, 3000));
+				Assert::IsTrue(producer.CameraSession() == CameraState::Open);
+
+				// Stop() -> ReleaseEngine() -> CloseCameraSession(false) while CameraSession()==Open and CameraConsumes()==true
+				// immediately demotes Open -> Opening (even on cpuOnlyForTest).
+				producer.Stop();
+				Assert::IsTrue(producer.CameraSession() == CameraState::Opening,
+					L"GAP-12: Stop() -> CloseCameraSession(false) while CameraConsumes()==true must demote Open -> Opening");
+
+				// Direct CloseCameraSession(false) while Open also demotes Open -> Opening, and Stop() preserves Opening.
+				Assert::IsTrue(producer.StartForTest(std::make_shared<Producer::TestEngine>()));
+				Assert::IsTrue(producer.CameraSession() == CameraState::Open);
+				InvokeCloseCameraSessionForTest(producer, false);
+				Assert::IsTrue(producer.CameraSession() == CameraState::Opening,
+					L"GAP-12: direct CloseCameraSession(false) while CameraConsumes()==true must demote Open -> Opening");
+				producer.Stop();
+				Assert::IsTrue(producer.CameraSession() == CameraState::Opening,
+					L"GAP-12: Stop() preserves Opening while CameraConsumes()==true");
+
+				// Same-input negative control: when CameraConsumes()==false, CloseCameraSession transitions Open -> NotWanted.
+				Assert::IsTrue(producer.StartForTest(std::make_shared<Producer::TestEngine>()));
+				Assert::IsTrue(producer.CameraSession() == CameraState::Open);
+				producer.Stop();
+				producer.SetCameraConsumes(false);
+				Assert::IsTrue(producer.CameraSession() == CameraState::NotWanted,
+					L"disabling CameraConsumes transitions to NotWanted");
+			}
+
+			// 2. Three consecutive seam job failures trigger HandleEngineFailureLocked -> ReleaseEngine + RestartCameraSessionState.
+			{
+				std::atomic<int> attempts{ 0 };
+				Producer producer;
+				struct StopGuard { Producer& p; ~StopGuard() { p.Stop(); } } stopGuard{ producer };
+				producer.SetRecoveryTimeDivisorForTest(1000000u);
+				producer.SetCameraConsumes(true);
+				auto seam = std::make_shared<Producer::TestEngine>();
+				seam->job = [&attempts](uint64_t, uint64_t) {
+					attempts.fetch_add(1, std::memory_order_release);
+					return false;
+				};
+				Assert::IsTrue(producer.StartForTest(seam));
+				Assert::IsTrue(producer.CameraSession() == CameraState::Open);
+
+				AnalysisLumaSource empty;
+				producer.Submit(1, 1, empty);
+				producer.Submit(2, 1, empty);
+				producer.Submit(3, 1, empty);
+				Assert::IsTrue(WaitUntil([&] { return attempts.load(std::memory_order_acquire) >= 3 && !producer.Running(); }, 3000),
+					L"3 consecutive failures must enter HandleEngineFailureLocked recovery");
+				// Wait briefly for recovery loop (divisor=1e6 -> ~0ms) to run ReleaseEngine() + RestartCameraSessionState().
+				std::this_thread::sleep_for(std::chrono::milliseconds(30));
+				Assert::IsTrue(producer.CameraSession() == CameraState::Open || producer.CameraSession() == CameraState::Opening,
+					L"RestartCameraSessionState during device-lost recovery keeps wanted camera session re-armed (never Failed/NotWanted)");
+				producer.SetCameraConsumes(false);
+				Assert::IsTrue(producer.CameraSession() == CameraState::NotWanted);
+			}
+		}
+
 	private:
 		static void RunHardwareSeamAndControl(const char* test, NvofCameraStream::Seam seam, const char* errorWords)
 		{
@@ -1556,8 +1678,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(d3dFixture && d3dFixture->device &&
 				NvOpticalFlow::Sessions::AdapterKey(d3dFixture->device) == NvOpticalFlow::Sessions::AdapterKey(device),
 				L"the libplacebo fixture device is not on the NVIDIA adapter (VP_TEST_GPU=hardware, VP_TEST_ADAPTER=NVIDIA)");
-			NvOpticalFlow::Sessions::ResetForTest();
-			VpSkeleton::VramUsers::Instance().ResetForTesting();
+			SessionsResetGuard sessionsGuard;
+			VramUsersResetGuard vramGuard;
 			const Pan pan(1280, 720, 6, 2, 99u);
 
 			HardwarePhase failed;

@@ -11,6 +11,7 @@
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLabelProducer.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.h>
+#include <VP-V/modules/motion/estimation/VectorEngine.h>
 #include <VP-V/modules/motion/estimation/global_model/link/FieldReadbackRing.h>
 
 #include <algorithm>
@@ -52,7 +53,11 @@ namespace VideoProcessorTest
 			pl_tex_transfer_params up{};
 			up.tex = tex;
 			up.ptr = const_cast<float*>(texels.data());
-			Assert::IsTrue(pl_tex_upload(gpu, &up), L"upload failed");
+			if (!pl_tex_upload(gpu, &up))
+			{
+				pl_tex_destroy(gpu, &tex);
+				Assert::Fail(L"upload failed");
+			}
 			return tex;
 		}
 
@@ -134,12 +139,12 @@ namespace VideoProcessorTest
 			const std::vector<float> a = KnownTexels(w, h);
 			std::vector<float> b = a;
 			for (float& v : b) v = -v * 0.5f;
-			pl_tex fwd = MakeField(gpu, w, h, a);
-			pl_tex bwd = MakeField(gpu, w, h, b);
+			TexGuard fwd(gpu, MakeField(gpu, w, h, a));
+			TexGuard bwd(gpu, MakeField(gpu, w, h, b));
 			{
 				CameraLink::FieldReadbackRing ring(gpu, 4, fixture.Log());
-				Assert::IsTrue(ring.Request(MakeVerified(fwd, bwd, w, h, 11, scale)), std::wstring(ring.LastError(), ring.LastError() + std::strlen(ring.LastError())).c_str());
-				Assert::IsTrue(ring.Request(MakeVerified(fwd, nullptr, w, h, 12, scale)));
+				Assert::IsTrue(ring.Request(MakeVerified(fwd.tex, bwd.tex, w, h, 11, scale)), std::wstring(ring.LastError(), ring.LastError() + std::strlen(ring.LastError())).c_str());
+				Assert::IsTrue(ring.Request(MakeVerified(fwd.tex, nullptr, w, h, 12, scale)));
 				pl_gpu_finish(gpu);   // test only: the data must be complete before its values are judged
 				std::vector<std::shared_ptr<CameraLink::FieldCopy>> ready;
 				for (int i = 0; i < 2000 && ready.size() < 2; ++i)
@@ -171,8 +176,6 @@ namespace VideoProcessorTest
 				Assert::IsFalse(ready[1]->HaveBackward());
 				Assert::IsTrue(ring.Stats().completed == 2 && ring.Stats().dropped == 0 && ring.Stats().failed == 0);
 			}
-			pl_tex_destroy(gpu, &fwd);
-			pl_tex_destroy(gpu, &bwd);
 		}
 
 		// F-31: deterministic drop + non-blocking poll before finish + exact drain + empty follow-up negative control.
@@ -185,12 +188,12 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
 			const int w = 64, h = 48;
-			pl_tex fwd = MakeField(gpu, w, h, KnownTexels(w, h));
+			TexGuard fwd(gpu, MakeField(gpu, w, h, KnownTexels(w, h)));
 			{
 				CameraLink::FieldReadbackRing ring(gpu, 3, fixture.Log());
 				for (uint64_t s = 0; s < 3; ++s)
-					Assert::IsTrue(ring.Request(MakeVerified(fwd, nullptr, w, h, s, 1.0f)));
-				Assert::IsFalse(ring.Request(MakeVerified(fwd, nullptr, w, h, 3, 1.0f)), L"a full ring must drop");
+					Assert::IsTrue(ring.Request(MakeVerified(fwd.tex, nullptr, w, h, s, 1.0f)));
+				Assert::IsFalse(ring.Request(MakeVerified(fwd.tex, nullptr, w, h, 3, 1.0f)), L"a full ring must drop");
 				Assert::AreEqual<uint64_t>(1ull, ring.Stats().dropped, L"full ring drop recorded deterministically");
 				std::vector<std::shared_ptr<CameraLink::FieldCopy>> ready;
 				ring.Poll(ready);   // poll BEFORE pl_gpu_finish must never block or corrupt state
@@ -206,9 +209,8 @@ namespace VideoProcessorTest
 				std::vector<std::shared_ptr<CameraLink::FieldCopy>> extra;
 				ring.Poll(extra);
 				Assert::AreEqual(static_cast<size_t>(0), extra.size(), L"negative control: drained ring yields 0 extra copies");
-				Assert::IsTrue(ring.Request(MakeVerified(fwd, nullptr, w, h, 4, 1.0f)), L"a drained ring accepts again");
+				Assert::IsTrue(ring.Request(MakeVerified(fwd.tex, nullptr, w, h, 4, 1.0f)), L"a drained ring accepts again");
 			}
-			pl_tex_destroy(gpu, &fwd);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(TeardownWithCopiesInFlight)
@@ -220,12 +222,12 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
 			const int w = 128, h = 96;
-			pl_tex fwd = MakeField(gpu, w, h, KnownTexels(w, h));
-			pl_tex bwd = MakeField(gpu, w, h, KnownTexels(w, h));
+			TexGuard fwd(gpu, MakeField(gpu, w, h, KnownTexels(w, h)));
+			TexGuard bwd(gpu, MakeField(gpu, w, h, KnownTexels(w, h)));
 			{
 				std::unique_ptr<CameraLink::FieldReadbackRing> ring(new CameraLink::FieldReadbackRing(gpu, 4));
 				for (uint64_t s = 0; s < 4; ++s)
-					Assert::IsTrue(ring->Request(MakeVerified(fwd, bwd, w, h, s, 1.0f)), L"ring request must succeed");
+					Assert::IsTrue(ring->Request(MakeVerified(fwd.tex, bwd.tex, w, h, s, 1.0f)), L"ring request must succeed");
 				const auto st = ring->Stats();
 				Assert::AreEqual(uint64_t(4), st.requested, L"4 copies queued in flight");
 				Assert::AreEqual(uint64_t(0), st.completed, L"none polled before teardown");
@@ -234,7 +236,7 @@ namespace VideoProcessorTest
 			}
 			{
 				CameraLink::FieldReadbackRing ring(gpu, 3, fixture.Log());
-				Assert::IsTrue(ring.Request(MakeVerified(fwd, bwd, w, h, 1, 1.0f)), L"ring request before Clear must succeed");
+				Assert::IsTrue(ring.Request(MakeVerified(fwd.tex, bwd.tex, w, h, 1, 1.0f)), L"ring request before Clear must succeed");
 				Assert::AreEqual(uint64_t(1), ring.Stats().requested);
 				Assert::AreEqual(uint64_t(0), ring.Stats().completed);
 				ring.Clear();   // graph swap with a copy in flight
@@ -242,8 +244,6 @@ namespace VideoProcessorTest
 				ring.Poll(ready);
 				Assert::IsTrue(ready.empty());
 			}
-			pl_tex_destroy(gpu, &fwd);
-			pl_tex_destroy(gpu, &bwd);
 		}
 
 		// MC-READBACK MUST 3 (verify-gemini-mc-81ee082cf.md:81-86): rgba32f sources (and mixed rgba16f/rgba32f pairs)
@@ -273,8 +273,10 @@ namespace VideoProcessorTest
 				a32[i] = inexactVals[i % 8] + static_cast<float>((i % 13) * 0.00001f);
 				b32[i] = -inexactVals[(i + 3) % 8] - static_cast<float>((i % 11) * 0.00003f);
 			}
-			pl_tex fwd32 = MakeField(gpu, w, h, a32);
-			pl_tex bwd32 = MakeField(gpu, w, h, b32);
+			TexGuard fwd32Guard(gpu, MakeField(gpu, w, h, a32));
+			TexGuard bwd32Guard(gpu, MakeField(gpu, w, h, b32));
+			pl_tex fwd32 = fwd32Guard.tex;
+			pl_tex bwd32 = bwd32Guard.tex;
 
 			// Raw fp16 texture of identical dimensions for mixed-format & format-switch checks.
 			std::vector<uint16_t> raw16(n * 4);
@@ -283,8 +285,10 @@ namespace VideoProcessorTest
 			pl_tex_params p16{};
 			p16.w = w; p16.h = h; p16.format = fmt16;
 			p16.sampleable = true; p16.host_writable = true; p16.host_readable = true;
-			pl_tex fwd16 = pl_tex_create(gpu, &p16);
-			pl_tex bwd16 = pl_tex_create(gpu, &p16);
+			TexGuard fwd16Guard(gpu, pl_tex_create(gpu, &p16));
+			TexGuard bwd16Guard(gpu, pl_tex_create(gpu, &p16));
+			pl_tex fwd16 = fwd16Guard.tex;
+			pl_tex bwd16 = bwd16Guard.tex;
 			Assert::IsNotNull(fwd16, L"cannot create rgba16f fwd");
 			Assert::IsNotNull(bwd16, L"cannot create rgba16f bwd");
 			pl_tex_transfer_params up{};
@@ -355,10 +359,6 @@ namespace VideoProcessorTest
 					checkExact(b32[i * 4 + 2], c32Back->bwdTrust[i], L"rgba32f switch-back bwdTrust truncated");
 				}
 			}
-			pl_tex_destroy(gpu, &fwd32);
-			pl_tex_destroy(gpu, &bwd32);
-			pl_tex_destroy(gpu, &fwd16);
-			pl_tex_destroy(gpu, &bwd16);
 		}
 
 		// MC-READBACK SHOULD 2 (verify-gemini-mc-81ee082cf.md:96-98): in-run A/B passing the EXACT SAME rgba16f textures
@@ -415,7 +415,11 @@ namespace VideoProcessorTest
 				Assert::IsNotNull(tex, L"cannot create rgba16f texture");
 				pl_tex_transfer_params up{};
 				up.tex = tex; up.ptr = const_cast<uint16_t*>(halfs.data());
-				Assert::IsTrue(pl_tex_upload(gpu, &up), L"rgba16f upload failed");
+				if (!pl_tex_upload(gpu, &up))
+				{
+					pl_tex_destroy(gpu, &tex);
+					Assert::Fail(L"rgba16f upload failed");
+				}
 				return tex;
 			};
 
@@ -426,8 +430,10 @@ namespace VideoProcessorTest
 				const size_t planeElems = static_cast<size_t>(cs.w) * cs.h * 4;
 				const std::vector<uint16_t> rawA = makeFullRangeHalfBits(planeElems, 0xA11CE001ull + static_cast<uint64_t>(cs.w));
 				const std::vector<uint16_t> rawB = makeFullRangeHalfBits(planeElems, 0xB0B00002ull + static_cast<uint64_t>(cs.h));
-				pl_tex fwd = uploadRawHalf(cs.w, cs.h, rawA);
-				pl_tex bwd = uploadRawHalf(cs.w, cs.h, rawB);
+				TexGuard fwdGuard(gpu, uploadRawHalf(cs.w, cs.h, rawA));
+				TexGuard bwdGuard(gpu, uploadRawHalf(cs.w, cs.h, rawB));
+				pl_tex fwd = fwdGuard.tex;
+				pl_tex bwd = bwdGuard.tex;
 				auto readOnce = [&](bool fp16, std::vector<float>& outBuf)
 				{
 					CameraLink::NativeCopyReadback rb;
@@ -480,8 +486,7 @@ namespace VideoProcessorTest
 					runRing(2);
 					Assert::AreEqual(allocsAfterWarmup, ring.ScratchReallocationsForTest(), L"0 steady-state scratch allocs");
 				}
-				pl_tex_destroy(gpu, &fwd);
-				pl_tex_destroy(gpu, &bwd);
+
 			}
 		}
 
@@ -550,7 +555,11 @@ namespace VideoProcessorTest
 				Assert::IsNotNull(tex, L"cannot create rgba16f texture");
 				pl_tex_transfer_params up{};
 				up.tex = tex; up.ptr = const_cast<uint16_t*>(halfs.data());
-				Assert::IsTrue(pl_tex_upload(gpu, &up), L"rgba16f upload failed");
+				if (!pl_tex_upload(gpu, &up))
+				{
+					pl_tex_destroy(gpu, &tex);
+					Assert::Fail(L"rgba16f upload failed");
+				}
 				return tex;
 			};
 
@@ -565,8 +574,10 @@ namespace VideoProcessorTest
 				const size_t planeElems = static_cast<size_t>(cs.w) * cs.h * 4;
 				const std::vector<uint16_t> rawA = makeFullRangeHalfBits(planeElems, 0xA11CE001ull + static_cast<uint64_t>(cs.w));
 				const std::vector<uint16_t> rawB = makeFullRangeHalfBits(planeElems, 0xB0B00002ull + static_cast<uint64_t>(cs.h));
-				pl_tex fwd = uploadRawHalf(cs.w, cs.h, rawA);
-				pl_tex bwd = uploadRawHalf(cs.w, cs.h, rawB);
+				TexGuard fwdGuard(gpu, uploadRawHalf(cs.w, cs.h, rawA));
+				TexGuard bwdGuard(gpu, uploadRawHalf(cs.w, cs.h, rawB));
+				pl_tex fwd = fwdGuard.tex;
+				pl_tex bwd = bwdGuard.tex;
 
 				// In-run A/B on the EXACT SAME rgba16f textures: NativeCopyReadback(fp16=false) vs NativeCopyReadback(fp16=true).
 				auto benchNative = [&](bool fp16, std::vector<float>& outBuf, double& medMs, double& minMs)
@@ -657,8 +668,7 @@ namespace VideoProcessorTest
 						static_cast<unsigned long long>(ring.ScratchReallocationsForTest() - allocsAfterWarmup));
 					report += line;
 				}
-				pl_tex_destroy(gpu, &fwd);
-				pl_tex_destroy(gpu, &bwd);
+
 			}
 			Logger::WriteMessage(report.c_str());
 		}
@@ -1326,6 +1336,198 @@ namespace VideoProcessorTest
 			core.OnGpuReleased();
 			core.DetachGraph();
 			Assert::AreEqual(baselineBytes, CameraModelVramBytes(), L"OnGpuReleased withdraws ring VRAM back to baseline");
+		}
+
+		// GAP-13 (Batch 3 GPU WARP): End-to-end VectorEngine::SeedFieldOf -> FieldReadbackRing::Request -> Poll on an
+		// odd-half anisotropic raster (1920x802, ew=480, eh=201, halvings=1 -> 60x26 seed grid) scales fwdY/bwdY by
+		// 802.0f/201.0f rather than 4.0f, while scaleToSourcePxY=0 falls back to 4.0f on the same GPU textures.
+		BEGIN_TEST_METHOD_ATTRIBUTE(VectorEngineSeedFieldOfToFieldReadbackRingPreservesAnisotropicYScaleOnWarp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(VectorEngineSeedFieldOfToFieldReadbackRingPreservesAnisotropicYScaleOnWarp)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			struct ScopedPlLogCapture
+			{
+				TargetLutGpuFixture& f;
+				ScopedPlLogCapture(TargetLutGpuFixture& fx, std::string* s) : f(fx) { f.CaptureLog(s); }
+				~ScopedPlLogCapture() { f.CaptureLog(nullptr); }
+			} logGuard(fixture, &log);
+			pl_gpu gpu = fixture.Gpu();
+
+			// 1920x802 source: half = 960x401, 1 extra halving -> ew=480, eh=201 -> seed grid = 60x26, live 16-px grid = 120x51.
+			constexpr int kSrcW = 1920, kSrcH = 802;
+			constexpr int kEw = 480, kEh = 201;
+			constexpr int kSeedW = 60, kSeedH = 26;
+			constexpr int kLiveW = 120, kLiveH = 51;
+			const float expectedScaleX = 4.0f;
+			const float expectedScaleY = static_cast<float>(static_cast<double>(kSrcH) / static_cast<double>(kEh));
+
+			const size_t nSeed = static_cast<size_t>(kSeedW) * kSeedH;
+			std::vector<float> fwdTexels(nSeed * 4, 0.0f), bwdTexels(nSeed * 4, 0.0f);
+			for (size_t i = 0; i < nSeed; ++i)
+			{
+				fwdTexels[i * 4 + 0] = 2.0f;    // vx in seed px
+				fwdTexels[i * 4 + 1] = -20.0f;  // vy in seed px (large enough that 4.0 vs 802/201 differs by ~0.20 px)
+				fwdTexels[i * 4 + 2] = 0.5f;    // low SAD (trusted)
+				fwdTexels[i * 4 + 3] = 1.0f;    // full weight
+				bwdTexels[i * 4 + 0] = -2.0f;
+				bwdTexels[i * 4 + 1] = 20.0f;
+				bwdTexels[i * 4 + 2] = 0.5f;
+				bwdTexels[i * 4 + 3] = 1.0f;
+			}
+			const std::vector<float> liveDummy(static_cast<size_t>(kLiveW) * kLiveH * 4, 0.0f);
+
+			// Declare all GPU textures and stack IMatcherView BEFORE VectorEngine + EstimateFieldViewGuard!
+			TexGuard seedFwd(gpu, MakeField(gpu, kSeedW, kSeedH, fwdTexels));
+			TexGuard seedBwd(gpu, MakeField(gpu, kSeedW, kSeedH, bwdTexels));
+			TexGuard liveField(gpu, MakeField(gpu, kLiveW, kLiveH, liveDummy));
+
+			struct AnisoSeedMatcherView final : VpMotion::IMatcherView
+			{
+				pl_tex live = nullptr, sf = nullptr, sb = nullptr;
+				uint64_t from = 0;
+				pl_tex LiveField() const override { return live; }
+				uint64_t LiveFieldFrom() const override { return from; }
+				bool MatcherGlobalFromEngine() const override { return false; }
+				bool LiveSeed(Seed& out) const override
+				{
+					out.fwd = sf;
+					out.bwd = sb;
+					out.gridW = kSeedW;
+					out.gridH = kSeedH;
+					out.halvings = 1;
+					out.liveGridW = kLiveW;
+					out.liveGridH = kLiveH;
+					out.tolerance = 10.0f;
+					out.weightPenalty = 0.0f;
+					out.consistencyPx = 2.0f;
+					return true;
+				}
+			} view;
+			view.live = liveField.tex;
+			view.sf = seedFwd.tex;
+			view.sb = seedBwd.tex;
+			view.from = 10;
+
+			VpMotion::VectorEngine engine;
+			struct EstimateFieldViewGuard
+			{
+				VpMotion::VectorEngine& e;
+				EstimateFieldViewGuard(VpMotion::VectorEngine& eng, const VpMotion::IMatcherView* v) : e(eng) { e.BindMatcher(v); }
+				~EstimateFieldViewGuard() { e.BindMatcher(nullptr); }
+			} viewGuard(engine, &view);
+
+			engine.NoteFlowSourceSize(kSrcW, kSrcH, kEw, kEh);
+			engine.motionValidity.NoteKept(10);
+			engine.motionValidity.NoteKept(11);
+			struct DummyMatcher
+			{
+				struct CameraGuidanceUse
+				{
+					bool modelGlobal = false, staticFromModel = false, matcherSkipped = false, narrowPass = false, e1Pass = false;
+					bool narrowDroppedEngine = false, e1DroppedEngine = false;
+					const char* rejected = "";
+				};
+				void SetCameraGuidance(std::shared_ptr<const CameraModel::GuidanceFrame>) {}
+				CameraGuidanceUse CameraGuidanceUsed() const { return {}; }
+				pl_tex CameraGuidanceCounts() const { return nullptr; }
+			} dummyMatcher;
+			Assert::IsTrue(engine.Estimate(10, 11, false, 24.0, engine.motionValidity.Epoch(), false,
+				dummyMatcher, []() { return true; }, [](const FallbackCatalog::Decision&) {}));
+
+			VpMotion::SeedField sf;
+			Assert::IsTrue(engine.SeedFieldOf(11, sf), L"VectorEngine::SeedFieldOf must serve the live anisotropic seed");
+			Assert::AreEqual(expectedScaleX, sf.scaleToSourcePx, 1e-6f);
+			Assert::AreEqual(expectedScaleY, sf.scaleToSourcePxY, 1e-6f);
+
+			{
+				CameraLink::FieldReadbackRing ring(gpu, 4, fixture.Log());
+				Assert::IsTrue(ring.Request(sf), L"FieldReadbackRing::Request(SeedField) must accept anisotropic seed");
+
+				// Same-texture negative control: scaleToSourcePxY == 0.0f falls back to isotropic scaleToSourcePx (4.0f).
+				VpMotion::SeedField sfFallback = sf;
+				sfFallback.seq = 12;
+				sfFallback.scaleToSourcePxY = 0.0f;
+				Assert::IsTrue(ring.Request(sfFallback));
+
+				pl_gpu_finish(gpu);
+				std::vector<std::shared_ptr<CameraLink::FieldCopy>> ready;
+				for (int i = 0; i < 2000 && ready.size() < 2; ++i)
+				{
+					ring.Poll(ready);
+					if (ready.size() < 2)
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				Assert::AreEqual(size_t(2), ready.size(), L"both seed readbacks must complete on WARP");
+
+				const CameraLink::FieldCopy& aniso = *ready[0];
+				const CameraLink::FieldCopy& iso = *ready[1];
+				Assert::AreEqual(kLiveW, aniso.gridW);
+				Assert::AreEqual(kLiveH, aniso.gridH);
+				Assert::AreEqual(2.0f * expectedScaleX, aniso.fwdX[0], 1e-4f);
+				Assert::AreEqual(-20.0f * expectedScaleY, aniso.fwdY[0], 1e-4f,
+					L"FieldReadbackRing Poll must scale fwdY by anisotropic 802/201");
+				Assert::AreEqual(20.0f * expectedScaleY, aniso.bwdY[0], 1e-4f,
+					L"FieldReadbackRing Poll must scale bwdY by anisotropic 802/201");
+				Assert::AreEqual(1.0f, aniso.fwdTrust[0], 1e-6f);
+
+				Assert::AreEqual(-20.0f * expectedScaleX, iso.fwdY[0], 1e-4f,
+					L"negative control: scaleToSourcePxY==0 falls back to isotropic 4.0f");
+				Assert::IsTrue(std::fabs(aniso.fwdY[0] - iso.fwdY[0]) > 0.15f,
+					L"anisotropic Y readback must materially differ from isotropic X fallback");
+			}
+			AssertCleanLibplaceboLog(log, "VectorEngineSeedFieldOfToFieldReadbackRingPreservesAnisotropicYScaleOnWarp");
+		}
+
+		// GAP-13: CameraLink::SeedToSourceGrid preserves anisotropic scaleToSourcePxY on fwdY/bwdY and falls back when 0.
+		TEST_METHOD(SeedToSourceGridPreservesAnisotropicScaleToSourcePxYAndFallsBackWhenZero)
+		{
+			CameraLink::SeedLayout layout;
+			layout.gridW = 4;
+			layout.gridH = 3;
+			layout.per = 2;
+			layout.sourceGridW = 8;
+			layout.sourceGridH = 6;
+			layout.scaleToSourcePx = 4.0f;
+			layout.scaleToSourcePxY = 3.99262f;
+			layout.sadTrustMax = 20.0f;
+			layout.weightPenalty = 0.0f;
+			layout.consistencyPx = 2.0f;
+
+			const size_t nSeed = static_cast<size_t>(layout.gridW) * static_cast<size_t>(layout.gridH);
+			std::vector<float> fwd(nSeed * 4), bwd(nSeed * 4);
+			for (size_t i = 0; i < nSeed; ++i)
+			{
+				fwd[i * 4 + 0] = 2.0f;
+				fwd[i * 4 + 1] = -3.0f;
+				fwd[i * 4 + 2] = 1.0f;
+				fwd[i * 4 + 3] = 1.0f;
+				bwd[i * 4 + 0] = -2.0f;
+				bwd[i * 4 + 1] = 3.0f;
+				bwd[i * 4 + 2] = 1.0f;
+				bwd[i * 4 + 3] = 1.0f;
+			}
+
+			CameraLink::FieldCopy aniso;
+			Assert::IsTrue(CameraLink::SeedToSourceGrid(fwd.data(), bwd.data(), layout, aniso));
+			Assert::AreEqual(size_t(48), aniso.fwdX.size());
+			Assert::AreEqual(2.0f * 4.0f, aniso.fwdX[0], 1e-5f);
+			Assert::AreEqual(-3.0f * 3.99262f, aniso.fwdY[0], 1e-5f);
+			Assert::AreEqual(-2.0f * 4.0f, aniso.bwdX[0], 1e-5f);
+			Assert::AreEqual(3.0f * 3.99262f, aniso.bwdY[0], 1e-5f);
+			Assert::AreEqual(1.0f, aniso.fwdTrust[0], 1e-6f);
+			Assert::IsTrue(std::fabs(aniso.fwdY[0] - (-3.0f * 4.0f)) > 0.01f,
+				L"SeedToSourceGrid must apply scaleToSourcePxY rather than isotropic scaleToSourcePx");
+
+			// Rule-3 negative control: scaleToSourcePxY == 0.0f falls back cleanly to scaleToSourcePx.
+			layout.scaleToSourcePxY = 0.0f;
+			CameraLink::FieldCopy iso;
+			Assert::IsTrue(CameraLink::SeedToSourceGrid(fwd.data(), bwd.data(), layout, iso));
+			Assert::AreEqual(-3.0f * 4.0f, iso.fwdY[0], 1e-5f);
+			Assert::AreEqual(3.0f * 4.0f, iso.bwdY[0], 1e-5f);
 		}
 	};
 }

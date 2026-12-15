@@ -462,11 +462,41 @@ namespace VideoProcessorTest
 				const auto* p8 = Setup::Of(res, VpSkeleton::kP8CameraLabels);
 				Assert::IsTrue(p8 && p8->final == VpSkeleton::SealOutcome::Sealed && !p8->liveFilled,
 					L"Seal accepts ahead-lane P8 produced from on-time leases without running a second live fill");
+				VpSkeleton::SlotSet* p7Mirrored = emptyBridge.table->Find(VpSkeleton::kP7CameraFit);
+				VpSkeleton::SlotSet* pfMirrored = emptyBridge.table->Find(VpSkeleton::kCameraFitField);
+				VpSkeleton::SlotSet* p8Slot = emptyBridge.table->Find(VpSkeleton::kP8CameraLabels);
+				Assert::IsNotNull(p7Mirrored);
+				Assert::IsNotNull(pfMirrored);
+				Assert::IsNotNull(p8Slot);
+				Assert::IsTrue(p7Mirrored->StateOf(1) == VpSkeleton::SlotState::Published || p7Mirrored->StateOf(1) == VpSkeleton::SlotState::Sealed,
+					L"MirrorOnTimeInputsToLane must mirror kP7CameraFit into emptyBridge");
+				Assert::IsTrue(pfMirrored->StateOf(1) == VpSkeleton::SlotState::Published || pfMirrored->StateOf(1) == VpSkeleton::SlotState::Sealed,
+					L"MirrorOnTimeInputsToLane must mirror kCameraFitField into emptyBridge");
+				const VpSkeleton::ReadInfo p8Info = p8Slot->Read(1, true);
+				Assert::IsTrue(p8Info.header != nullptr && p8Info.header->ancestorCount == 2u,
+					L"kP8CameraLabels must record 2-ancestor provenance (kP7CameraFit + kCameraFitField)");
 				CameraLink::CameraLabelsView view;
 				Assert::IsTrue(fill.LabelsFor(1, CameraLink::CameraConsumer::GrainMap, view),
 					L"LabelsFor must serve texture when P7 record lives in on-time table");
 				Assert::IsTrue(view.available && view.tex != nullptr);
 				Assert::AreEqual(1, dev.produced, L"No duplicate production at Seal or LabelsFor");
+
+				// Negative control (seq = 2): advancing emptyBridge.indicator (kContinuity) after RunChunk invalidates
+				// mirrored ancestry; when FillLive declines, Resolve(2) must NOT seal stale mirrored P8.
+				onTimeSetup.PublishP7(2);
+				emptyBridge.PublishInputs(2);
+				Assert::IsTrue(fill.GapWork()->HasWork(), L"GapWork must discover seq = 2 on-time inputs");
+				fill.GapWork()->RunChunk(1000);
+				Assert::AreEqual(2, dev.produced, L"RunLane produces P8 for seq = 2");
+				emptyBridge.indicator->Advance(VpIndicator::kContinuity, VpResync::Cause::LiveQueueReset, 2);
+				const VpIndicator::Stamp st2 = emptyBridge.indicator->Seal(2);
+				const auto& res2 = emptyBridge.table->Resolve(2, st2,
+					[](const VpSkeleton::Node& n, uint64_t, int, VpAncestry::Header&, uint32_t) {
+						return n.id != VpSkeleton::kP8CameraLabels;
+					});
+				const auto* p8Stale = Setup::Of(res2, VpSkeleton::kP8CameraLabels);
+				Assert::IsTrue(p8Stale != nullptr && p8Stale->final != VpSkeleton::SealOutcome::Sealed,
+					L"Negative control: Resolve(2) must reject stale mirrored ancestry after kContinuity advance when FillLive declines");
 			}
 
 			// 2. Partial on-time miss (on-time P7 published WITHOUT on-time fit field, while lag bridge has BOTH sealed):

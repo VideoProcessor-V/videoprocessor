@@ -25,6 +25,9 @@
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/modules/motion/estimation/MotionWarmupJob.h>
+#include <VP-V/core/ComputeOnce.h>
+#include <VP-V/core/VramUsers.h>
+#include <VP-V/core/GpuAttribution.h>
 #include <VP-V/core/ShaderCompileCounter.h>
 #include <DebugLog.h>
 
@@ -283,6 +286,27 @@ namespace VideoProcessorTest
 		}
 	}
 
+	namespace MotionWarmupJobTestDetail
+	{
+		struct TexGuard
+		{
+			pl_gpu g;
+			pl_tex t;
+			~TexGuard() { pl_tex_destroy(g, &t); }
+		};
+		struct RendererGuard
+		{
+			pl_renderer r;
+			~RendererGuard() { pl_renderer_destroy(&r); }
+		};
+		struct PlLogGuard
+		{
+			TargetLutGpuFixture& f;
+			PlLogGuard(TargetLutGpuFixture& fx, std::string* s) : f(fx) { f.CaptureLog(s); }
+			~PlLogGuard() { f.CaptureLog(nullptr); }
+		};
+	}
+
 	TEST_CLASS(MotionWarmupJobWarpTests)
 	{
 	public:
@@ -294,6 +318,8 @@ namespace VideoProcessorTest
 			using namespace MotionWarmupJobTestDetail;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			PlLogGuard logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			const int width = 256, height = 128;
 			static constexpr int dx = 12, dy = 6;
@@ -311,7 +337,8 @@ namespace VideoProcessorTest
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
 			tp.renderable = true;
 			tp.host_readable = true;
-			pl_tex targetTexture = pl_tex_create(gpu, &tp);
+			TexGuard targetGuard{ gpu, pl_tex_create(gpu, &tp) };
+			pl_tex targetTexture = targetGuard.t;
 			Assert::IsNotNull(targetTexture);
 			const pl_render_params params = RenderParams();
 
@@ -353,7 +380,7 @@ namespace VideoProcessorTest
 				Assert::AreEqual(ambiguousBefore, AmbiguousCompiles(counter), (label + L": and nothing is ambiguous").c_str());
 				Assert::AreEqual(warmObjects, pl_cache_objects(warm.cache), (label + L": nothing new was translated").c_str());
 			}
-			pl_tex_destroy(gpu, &targetTexture);
+			AssertCleanLibplaceboLog(log, "WorkerWarmupLeavesNoRenderThreadCompileForTheEstimate");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(WorkerTwinRenderLeavesNoRenderThreadCompileForTheSixDChain)
@@ -364,6 +391,8 @@ namespace VideoProcessorTest
 			using namespace MotionWarmupJobTestDetail;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			PlLogGuard logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			const int width = 256, height = 128;
 			auto chroma = [](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); };
@@ -377,7 +406,8 @@ namespace VideoProcessorTest
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
 			tp.renderable = true;
 			tp.host_readable = true;
-			pl_tex targetTexture = pl_tex_create(gpu, &tp);
+			TexGuard targetGuard{ gpu, pl_tex_create(gpu, &tp) };
+			pl_tex targetTexture = targetGuard.t;
 			Assert::IsNotNull(targetTexture);
 			const pl_render_params params = RenderParams();
 			const pl_frame source = SourceFrame(pa.planes);
@@ -402,16 +432,15 @@ namespace VideoProcessorTest
 				pl_render_params p = params;
 				p.hooks = hooks.data();
 				p.num_hooks = static_cast<int>(hooks.size());
-				pl_renderer renderer = pl_renderer_create(fixture.Log(), gpu);
-				Assert::IsNotNull(renderer);
+				RendererGuard rendererGuard{ pl_renderer_create(fixture.Log(), gpu) };
+				Assert::IsNotNull(rendererGuard.r);
 				cacheHook.Arm(seq);
 				pl_frame t = target;
 				const unsigned long long before = RenderCompiles(counter);
 				counter.FrameBegin(cache);
-				const bool ok = pl_render_image(renderer, &source, &t, &p);
+				const bool ok = pl_render_image(rendererGuard.r, &source, &t, &p);
 				pl_gpu_finish(gpu);
 				counter.FrameEnd(cache, seq);
-				pl_renderer_destroy(&renderer);
 				cacheHook.Release();
 				Assert::IsTrue(ok, L"the real 6d render failed");
 				return RenderCompiles(counter) - before;
@@ -498,7 +527,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(realRender(warm.cache, counter, 3, &untwinned.hook) > 0,
 					L"the compile of a hook the worker did not warm is counted on the render thread (the counter stays the judge)");
 			}
-			pl_tex_destroy(gpu, &targetTexture);
+			AssertCleanLibplaceboLog(log, "WorkerTwinRenderLeavesNoRenderThreadCompileForTheSixDChain");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(EngagedDejudderFrameIsBitIdenticalWithAndWithoutTheWarmup)
@@ -509,6 +538,8 @@ namespace VideoProcessorTest
 			using namespace MotionWarmupJobTestDetail;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			PlLogGuard logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			const int width = 256, height = 128;
 			static constexpr int dx = 12, dy = 6;
@@ -526,7 +557,8 @@ namespace VideoProcessorTest
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
 			tp.renderable = true;
 			tp.host_readable = true;
-			pl_tex targetTexture = pl_tex_create(gpu, &tp);
+			TexGuard targetGuard{ gpu, pl_tex_create(gpu, &tp) };
+			pl_tex targetTexture = targetGuard.t;
 			Assert::IsNotNull(targetTexture);
 			const pl_render_params params = RenderParams();
 			const pl_frame source = SourceFrame(pa.planes);
@@ -538,7 +570,8 @@ namespace VideoProcessorTest
 			// (and the repair), the estimate (twice, for the hysteresis), the 6d warp, the output-only render.
 			auto engagedFrame = [&](pl_cache cache) {
 				AttachCache attach(gpu, cache);
-				pl_renderer renderer = pl_renderer_create(fixture.Log(), gpu);
+				RendererGuard rendererGuard{ pl_renderer_create(fixture.Log(), gpu) };
+				pl_renderer renderer = rendererGuard.r;
 				Assert::IsNotNull(renderer);
 				Dejudder::MotionWarp warp(fixture.Log(), gpu, setup.plan.matcher);
 				DejudderRendered::Cache cacheHook;
@@ -572,7 +605,6 @@ namespace VideoProcessorTest
 				d.ptr = pixels.data();
 				Assert::IsTrue(pl_tex_download(gpu, &d));
 				cacheHook.Release();
-				pl_renderer_destroy(&renderer);
 				return pixels;
 			};
 
@@ -593,21 +625,21 @@ namespace VideoProcessorTest
 			Assert::AreEqual(size_t{ 0 }, differing, L"an engaged de-judder frame must be bit-identical with and without the warm-up");
 
 			// Not vacuous: the engaged frame is not A unchanged (the warp really moved the picture).
-			pl_renderer plainRenderer = pl_renderer_create(fixture.Log(), gpu);
+			RendererGuard plainRenderer{ pl_renderer_create(fixture.Log(), gpu) };
+			Assert::IsNotNull(plainRenderer.r);
 			pl_frame t = target;
-			Assert::IsTrue(pl_render_image(plainRenderer, &source, &t, &params));
+			Assert::IsTrue(pl_render_image(plainRenderer.r, &source, &t, &params));
 			pl_gpu_finish(gpu);
 			std::vector<RgbaPixel> plainA(with.size());
 			pl_tex_transfer_params d{};
 			d.tex = targetTexture;
 			d.ptr = plainA.data();
 			Assert::IsTrue(pl_tex_download(gpu, &d));
-			pl_renderer_destroy(&plainRenderer);
 			size_t moved = 0;
 			for (size_t i = 0; i < with.size(); ++i)
 				moved += (with[i].g != plainA[i].g) ? 1 : 0;
 			Assert::IsTrue(moved > with.size() / 20, L"precondition: the compared frame is an engaged (warped) frame, not A");
-			pl_tex_destroy(gpu, &targetTexture);
+			AssertCleanLibplaceboLog(log, "EngagedDejudderFrameIsBitIdenticalWithAndWithoutTheWarmup");
 		}
 	};
 
@@ -637,6 +669,34 @@ namespace VideoProcessorTest
 		{
 			return controller.*MemberOf(ControllerWorker{});
 		}
+
+		struct ControllerActiveWorker
+		{
+			using type = std::shared_ptr<NlsPipelinePreparation> VpMotionWarmup::Controller::*;
+			friend type MemberOf(ControllerActiveWorker);
+		};
+		template struct ExposeMember<ControllerActiveWorker, &VpMotionWarmup::Controller::activeWorker>;
+
+		struct ControllerLookup
+		{
+			using type = VpMotionWarmup::Status (VpMotionWarmup::Controller::*)(const std::string&) const;
+			friend type MemberOf(ControllerLookup);
+		};
+		template struct ExposeMember<ControllerLookup, &VpMotionWarmup::Controller::Lookup>;
+
+		struct ControllerRememberAdopted
+		{
+			using type = void (VpMotionWarmup::Controller::*)(const std::string&);
+			friend type MemberOf(ControllerRememberAdopted);
+		};
+		template struct ExposeMember<ControllerRememberAdopted, &VpMotionWarmup::Controller::RememberAdopted>;
+
+		struct ControllerAdopted
+		{
+			using type = std::set<std::string> VpMotionWarmup::Controller::*;
+			friend type MemberOf(ControllerAdopted);
+		};
+		template struct ExposeMember<ControllerAdopted, &VpMotionWarmup::Controller::adopted>;
 
 		// Generous against scheduling noise; the jobs themselves take microseconds once released.
 		constexpr std::chrono::milliseconds kBound{ 5000 };
@@ -761,6 +821,44 @@ namespace VideoProcessorTest
 				L"control: the queued job runs and its key becomes Ready");
 			std::this_thread::sleep_for(kPickUpWindow);
 			Assert::AreEqual(1, jobs->secondRuns.load(), L"control: the queued job runs exactly once when nothing cancels it");
+		}
+
+		// GAP-02 (Batch 3 CPU): EnterOriginalPathway must call Invalidate(true) so a completed-but-unadopted key
+		// (activeWorker->Get == Ready, Lookup == Pending) is purged to Missing rather than stranded, and adopted
+		// key tracking must evict FIFO at kMaxAdoptedKeys (64).
+		BEGIN_TEST_METHOD_ATTRIBUTE(EnterOriginalPathwayPurgesCompletedUnadoptedKeyAndAdoptedMapEvictsFifoAt64)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EnterOriginalPathwayPurgesCompletedUnadoptedKeyAndAdoptedMapEvictsFifoAt64)
+		{
+			using namespace MotionWarmupControllerTestDetail;
+			VpMotionWarmup::Controller controller;
+			std::shared_ptr<NlsPipelinePreparation>& active = controller.*MemberOf(ControllerActiveWorker{});
+			Assert::IsTrue(active == nullptr, L"controller activeWorker must stay lazily null until Prepare()");
+			active = std::make_shared<NlsPipelinePreparation>();
+
+			Assert::IsTrue(SubmitBounded(*active, kFirstKey, []() { return true; }),
+				L"precondition: activeWorker accepted kFirstKey");
+			Assert::IsTrue(WaitFor([&] { return active->Get(kFirstKey) == NlsPipelinePreparation::Status::Ready; }, kBound),
+				L"precondition: kFirstKey completed on activeWorker");
+			auto lookup = [&](const std::string& k) { return (controller.*MemberOf(ControllerLookup{}))(k); };
+			Assert::IsTrue(lookup(kFirstKey) == VpMotionWarmup::Status::Pending,
+				L"completed-but-unadopted key must report Pending before adoption");
+
+			controller.EnterOriginalPathway();
+			Assert::IsTrue(active->Get(kFirstKey) == NlsPipelinePreparation::Status::Missing,
+				L"EnterOriginalPathway must purge completed keys from activeWorker via Invalidate(true)");
+			Assert::IsTrue(lookup(kFirstKey) == VpMotionWarmup::Status::Missing,
+				L"EnterOriginalPathway must not strand completed-but-unadopted key in Pending");
+
+			auto remember = [&](const std::string& k) { (controller.*MemberOf(ControllerRememberAdopted{}))(k); };
+			const std::set<std::string>& adopted = controller.*MemberOf(ControllerAdopted{});
+			for (int i = 0; i < 65; ++i)
+				remember("k-" + std::to_string(i));
+			Assert::AreEqual<size_t>(64, adopted.size(), L"adopted set must stay bounded at kMaxAdoptedKeys == 64");
+			Assert::IsTrue(lookup("k-0") == VpMotionWarmup::Status::Missing, L"oldest adopted key must be evicted FIFO at 65th insert");
+			Assert::IsTrue(lookup("k-1") == VpMotionWarmup::Status::Ready, L"second-oldest adopted key must remain Ready");
+			Assert::IsTrue(lookup("k-64") == VpMotionWarmup::Status::Ready, L"newest adopted key must be Ready");
 		}
 
 		// #1131 #4: deterministic race proof for VpMotionWarmup::PublishBlobIfNotCancelled (repeated 10x).
@@ -1078,6 +1176,8 @@ namespace VideoProcessorTest
 			using namespace MotionWarmupJobTestDetail;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			PlLogGuard logGuard(fixture, &log);
 			pl_gpu gpu = fixture.Gpu();
 			const int width = 256, height = 128;
 			const DejudderFrame fa = MakeDejudderFrame(width, height,
@@ -1097,7 +1197,8 @@ namespace VideoProcessorTest
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
 			tp.renderable = true;
 			tp.host_readable = true;
-			pl_tex targetTexture = pl_tex_create(gpu, &tp);
+			TexGuard targetGuard{ gpu, pl_tex_create(gpu, &tp) };
+			pl_tex targetTexture = targetGuard.t;
 			Assert::IsNotNull(targetTexture);
 
 			PathSetup setup = MakePath(VpMotionWarmup::LumaPath::Yuv, width, height, tp.format->name);
@@ -1195,7 +1296,122 @@ namespace VideoProcessorTest
 				Assert::AreEqual(ambiguousBefore, AmbiguousCompiles(counter));
 			}
 
-			pl_tex_destroy(gpu, &targetTexture);
+			AssertCleanLibplaceboLog(log, "WorkerWarmupCoversSnapshotForWarpAndIsolatesSeedBlobKeys");
+		}
+
+		// GAP-02 (Batch 3 GPU): Job::Compile on a background std::thread must suppress VramUsers and GpuAttribution
+		// via SuppressThreadScope while ComputeOnce is enabled, leaving both unchanged vs unsuppressed Estimate control.
+		BEGIN_TEST_METHOD_ATTRIBUTE(WorkerWarmupSuppressesVramUsersAndGpuAttributionOnBackgroundThread)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(WorkerWarmupSuppressesVramUsersAndGpuAttributionOnBackgroundThread)
+		{
+			using namespace MotionWarmupJobTestDetail;
+			struct VramUsersResetGuard
+			{
+				VramUsersResetGuard() { VpSkeleton::VramUsers::Instance().ResetForTesting(); }
+				~VramUsersResetGuard() { VpSkeleton::VramUsers::Instance().ResetForTesting(); }
+			} vramResetGuard;
+			struct ScopedComputeOnceEnable
+			{
+				int prev;
+				ScopedComputeOnceEnable() : prev(ComputeOnce::detail::Flag<void>::value.load(std::memory_order_relaxed))
+				{
+					ComputeOnce::SetEnabled(true);
+				}
+				~ScopedComputeOnceEnable()
+				{
+					ComputeOnce::detail::Flag<void>::value.store(prev, std::memory_order_relaxed);
+				}
+			} computeOnceGuard;
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			PlLogGuard logGuard(fixture, &log);
+			pl_gpu gpu = fixture.Gpu();
+			const int width = 256, height = 128;
+			const DejudderFrame fa = MakeDejudderFrame(width, height,
+				[](int x, int y) { return DejudderTexture(x, y); },
+				[](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); });
+			const DejudderFrame fb = MakeDejudderFrame(width, height,
+				[](int x, int y) { return DejudderTexture(x - 12, y - 6); },
+				[](int x, int y, int c) { return DejudderTexture((x - 6) * 2, y - 6, 7 + c); });
+			DejudderGpuPlanes pa, pb;
+			UploadDejudderFrame(gpu, fa, pa);
+			UploadDejudderFrame(gpu, fb, pb);
+
+			pl_tex_params tp{};
+			tp.w = width;
+			tp.h = height;
+			tp.format = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			tp.renderable = true;
+			tp.host_readable = true;
+			TexGuard targetGuard{ gpu, pl_tex_create(gpu, &tp) };
+			Assert::IsNotNull(targetGuard.t);
+
+			PathSetup setup = MakePath(VpMotionWarmup::LumaPath::Yuv, width, height, tp.format->name);
+			setup.contract.interpolator = true;
+			const pl_frame source = SourceFrame(pa.planes);
+			const pl_frame target = TargetFrame(targetGuard.t);
+			const pl_render_params params = RenderParams();
+
+			Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+			Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+			DXGI_ADAPTER_DESC desc{};
+			Assert::IsTrue(SUCCEEDED(fixture.Device()->QueryInterface(IID_PPV_ARGS(dxgiDevice.GetAddressOf()))));
+			Assert::IsTrue(SUCCEEDED(dxgiDevice->GetAdapter(adapter.GetAddressOf())));
+			Assert::IsTrue(SUCCEEDED(adapter->GetDesc(&desc)));
+
+			VpMotionWarmup::Job job(source, target, params, setup.contract, setup.plan);
+			job.adapter = desc.AdapterLuid;
+			job.featureLevel = fixture.Device()->GetFeatureLevel();
+			job.noCompute = false;
+
+			const VpSkeleton::VramUsers::Snapshot vramBefore = VpSkeleton::VramUsers::Instance().Take();
+			const uint64_t attrBefore = GpuAttribution::Global().Passes();
+			std::vector<uint8_t> deltaBlob;
+			bool compiled = false;
+			{
+				std::thread worker;
+				struct JoinGuard { std::thread& t; ~JoinGuard() { if (t.joinable()) t.join(); } } joinGuard{ worker };
+				worker = std::thread([&]() { compiled = job.Compile(deltaBlob); });
+			}
+			Assert::IsTrue(compiled && !deltaBlob.empty(), L"background Job::Compile must succeed");
+
+			const VpSkeleton::VramUsers::Snapshot vramAfter = VpSkeleton::VramUsers::Instance().Take();
+			const uint64_t attrAfter = GpuAttribution::Global().Passes();
+			Assert::AreEqual(vramBefore.heldBytes, vramAfter.heldBytes,
+				L"background Job::Compile must not perturb process-wide VramUsers heldBytes");
+			Assert::AreEqual(vramBefore.users.size(), vramAfter.users.size(),
+				L"background Job::Compile must not add VramUsers declarations");
+			Assert::AreEqual(attrBefore, attrAfter,
+				L"background Job::Compile must not charge passes to GpuAttribution::Global()");
+
+			// Negative control: an unsuppressed MotionWarp::Estimate + FrameInterpolator::Run on the render thread increments BOTH VramUsers and GpuAttribution.
+			{
+				Dejudder::MotionWarp warp(fixture.Log(), gpu, setup.plan.matcher);
+				Assert::IsTrue(warp.Estimate(pa.planes, pb.planes, 0, false));
+				Interpolator::FrameInterpolator interp(fixture.Log(), gpu);
+				interp.SetGrain(static_cast<InterpolationPolicy::Grain>(setup.contract.grain));
+				Interpolator::Motion motion;
+				motion.field = warp.Field();
+				motion.frameTrust = warp.FrameTrust();
+				motion.subField = warp.SubField();
+				motion.occlusionB = warp.Occlusion(0);
+				motion.softOcclusion = true;
+				motion.minTrustedShare = warp.GetSettings().minTrustedShare;
+				Dejudder::Planes out;
+				Assert::IsTrue(interp.Run(pa.planes, pb.planes, motion, 0.5f, InterpolationPolicy::Fallback::Hold, out));
+				const VpSkeleton::VramUsers::Snapshot vramLive = VpSkeleton::VramUsers::Instance().Take();
+				const uint64_t attrLive = GpuAttribution::Global().Passes();
+				Assert::IsTrue(vramLive.heldBytes > vramBefore.heldBytes,
+					L"negative control: unsuppressed FrameInterpolator::Run declares interpolator VRAM in VramUsers");
+				Assert::IsTrue(attrLive > attrBefore,
+					L"negative control: unsuppressed MotionWarp::Estimate + FrameInterpolator::Run records passes in GpuAttribution::Global()");
+			}
+			AssertCleanLibplaceboLog(log, "WorkerWarmupSuppressesVramUsersAndGpuAttributionOnBackgroundThread");
 		}
 	};
 }

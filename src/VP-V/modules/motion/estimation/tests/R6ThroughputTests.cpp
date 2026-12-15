@@ -5,6 +5,7 @@
 #endif
 #include "CppUnitTest.h"
 
+#include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/modules/motion/estimation/R6LumaPass.h>
 #include <VP-V/modules/motion/estimation/R6PipelineOverlap.h>
@@ -18,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -75,6 +77,26 @@ namespace VideoProcessorTest
 				f->backward[i * 2 + 1] = static_cast<int16_t>(-vy);
 			}
 			return f;
+		}
+	}
+
+	namespace R6LumaAtTargetProbe
+	{
+		template <class Tag, typename Tag::type Member>
+		struct ExposeR6Member
+		{
+			friend typename Tag::type R6MemberOf(Tag) { return Member; }
+		};
+		struct LumaAtTargetTag
+		{
+			using type = bool (MotionAhead::Producer::*)(uint64_t, const VpvAnalysisLumaSource&, std::vector<uint8_t>&, int&, int&, const char*);
+			friend type R6MemberOf(LumaAtTargetTag);
+		};
+		template struct ExposeR6Member<LumaAtTargetTag, &MotionAhead::Producer::LumaAtTarget>;
+		inline bool CallProducerLumaAtTarget(MotionAhead::Producer& p, uint64_t seq, const AnalysisLumaSource& src,
+			std::vector<uint8_t>& buf, int& w, int& h)
+		{
+			return (p.*R6MemberOf(LumaAtTargetTag{}))(seq, src, buf, w, h, "r6_test");
 		}
 	}
 
@@ -186,14 +208,21 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(R6ExtrasWorkerPreservesOrderAndMatchesSynchronousFlowGlobalsAndExtrasBitIdentically)
 		{
-			MotionAhead::R6::ExtrasWorker worker;
-			Assert::IsTrue(worker.Start(4));
-			Assert::IsTrue(worker.Running());
-
+			// Declare captured locals above ExtrasWorker + RAII stop guard so stack unwind joins the worker first (T03-04).
 			std::mutex orderMutex;
 			std::vector<uint64_t> publishedOrder;
 			std::vector<std::shared_ptr<MotionAhead::Flow>> asyncFlows(8);
 			std::vector<std::shared_ptr<MotionAhead::Flow>> syncFlows(8);
+			MotionAhead::R6::ExtrasWorker worker;
+			struct WorkerStopGuard
+			{
+				MotionAhead::R6::ExtrasWorker* w = nullptr;
+				~WorkerStopGuard() { if (w) w->Stop(); }
+				WorkerStopGuard(const WorkerStopGuard&) = delete;
+				WorkerStopGuard& operator=(const WorkerStopGuard&) = delete;
+			} workerGuard{ &worker };
+			Assert::IsTrue(worker.Start(4));
+			Assert::IsTrue(worker.Running());
 
 			for (uint64_t i = 0; i < 8; ++i)
 			{
@@ -236,6 +265,84 @@ namespace VideoProcessorTest
 			Assert::IsFalse(worker.Submit([&ranWhenStopped]() { ranWhenStopped = true; }));
 			Assert::IsTrue(ranWhenStopped, L"stopped worker executes synchronously instead of dropping");
 			Assert::IsTrue(worker.Stats().syncFallbacks >= 1);
+
+			// Rule-3 negative control (T03-04): capacity-1 queue overflow counts syncFallbacks visibly while preserving FIFO order.
+			{
+				std::mutex gateMu;
+				std::condition_variable gateCv;
+				bool job0Entered = false;
+				bool releaseGate = false;
+				std::mutex smallOrderMu;
+				std::vector<uint64_t> smallOrder;
+				bool queued2 = true;
+				MotionAhead::R6::ExtrasWorker smallWorker;
+				std::thread submitter;
+				struct SmallWorkerGuard
+				{
+					std::mutex& mu;
+					std::condition_variable& cv;
+					bool& release;
+					std::thread& th;
+					MotionAhead::R6::ExtrasWorker& w;
+					~SmallWorkerGuard()
+					{
+						{
+							std::lock_guard<std::mutex> lk(mu);
+							release = true;
+						}
+						cv.notify_all();
+						if (th.joinable()) th.join();
+						w.Stop();
+					}
+					SmallWorkerGuard(const SmallWorkerGuard&) = delete;
+					SmallWorkerGuard& operator=(const SmallWorkerGuard&) = delete;
+				} smallGuard{ gateMu, gateCv, releaseGate, submitter, smallWorker };
+
+				Assert::IsTrue(smallWorker.Start(1));
+				Assert::IsTrue(smallWorker.Submit([&]() {
+					{
+						std::lock_guard<std::mutex> lk(gateMu);
+						job0Entered = true;
+					}
+					gateCv.notify_all();
+					std::unique_lock<std::mutex> lk(gateMu);
+					gateCv.wait_for(lk, std::chrono::seconds(5), [&]() { return releaseGate; });
+					std::lock_guard<std::mutex> olk(smallOrderMu);
+					smallOrder.push_back(0);
+				}));
+				{
+					std::unique_lock<std::mutex> lk(gateMu);
+					Assert::IsTrue(gateCv.wait_for(lk, std::chrono::seconds(5), [&]() { return job0Entered; }),
+						L"job 0 must enter capacity-1 worker");
+				}
+				Assert::IsTrue(smallWorker.Submit([&]() {
+					std::lock_guard<std::mutex> olk(smallOrderMu);
+					smallOrder.push_back(1);
+				}), L"job 1 fills the capacity-1 queue");
+				submitter = std::thread([&]() {
+					queued2 = smallWorker.Submit([&]() {
+						std::lock_guard<std::mutex> olk(smallOrderMu);
+						smallOrder.push_back(2);
+					});
+				});
+				for (int i = 0; i < 5000 && smallWorker.Stats().syncFallbacks == 0; ++i)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				Assert::IsTrue(smallWorker.Stats().syncFallbacks >= 1ull,
+					L"queue-full submit must record syncFallbacks before draining");
+				{
+					std::lock_guard<std::mutex> lk(gateMu);
+					releaseGate = true;
+				}
+				gateCv.notify_all();
+				submitter.join();
+				smallWorker.Flush();
+				smallWorker.Stop();
+				Assert::IsFalse(queued2, L"overflow job must execute via synchronous fallback");
+				Assert::AreEqual(size_t(3), smallOrder.size());
+				Assert::AreEqual(0ull, smallOrder[0]);
+				Assert::AreEqual(1ull, smallOrder[1]);
+				Assert::AreEqual(2ull, smallOrder[2], L"synchronous fallback preserves strict FIFO order");
+			}
 		}
 
 		TEST_METHOD(DefaultR6OptInFlagsAreOffAndCpuLabelsRemainsTrue)
@@ -1127,6 +1234,132 @@ namespace VideoProcessorTest
 				flowSingleCellShifted.gridW, flowSingleCellShifted.gridH, singleCellGlobal, singleCellSecond, true);
 			Assert::AreNotEqual(0, std::memcmp(oddGlobal1, singleCellGlobal, sizeof(oddGlobal1)),
 				L"negative control: perturbing a single dominant-cluster cell by +64 raw units (1 bin) must change FlowGlobal output");
+		}
+
+		// GAP-12 (Batch 3): Real MotionAhead::Producer::StartForTest + SetTargetSize + LumaAtTarget on odd-half 3842x2162
+		// frames across steps = 2, 3, 4 (481x271, 241x136, 121x68) vs fail-closed steps = 5 (61x34) and non-halving 240x136.
+		TEST_METHOD(ProducerSetTargetSizeAndLumaAtTargetSupportUpToFourExtraHalvingsAndFailClosedBeyond)
+		{
+			const int srcW = 3842, srcH = 2162;   // half = 1921 x 1081 (odd on both axes)
+			const size_t rowBytes = static_cast<size_t>(srcW) * sizeof(uint16_t);
+			const size_t frameBytes = rowBytes * static_cast<size_t>(srcH) * 3u / 2u;
+
+			std::vector<uint8_t> backing1(frameBytes, 0u), backing2(frameBytes, 0u);
+			auto fillP010 = [&](std::vector<uint8_t>& buf, int phase) {
+				uint16_t* yPlane = reinterpret_cast<uint16_t*>(buf.data());
+				for (int y = 0; y < srcH; ++y)
+					for (int x = 0; x < srcW; ++x)
+						yPlane[static_cast<size_t>(y) * srcW + x] =
+							static_cast<uint16_t>(((x * 13 + y * 7 + phase * 29) & 0x3FF) << 6);
+				AnalysisLumaSource s;
+				s.data = buf.data();
+				s.dataBytes = buf.size();
+				s.width = srcW;
+				s.height = srcH;
+				s.rowBytes = rowBytes;
+				s.chromaRowBytes = rowBytes;
+				s.format = AnalysisLumaFormat::P010;
+				return s;
+			};
+			const AnalysisLumaSource frame1 = fillP010(backing1, 1);
+			const AnalysisLumaSource frame2 = fillP010(backing2, 2);
+
+			// Compute reference base half-luma (1921 x 1081) once via HalfLuma8, then iteratively apply Engine8Quarter.
+			std::vector<uint8_t> baseHalf;
+			int baseW = 0, baseH = 0;
+			Assert::IsTrue(MotionAhead::HalfLuma8(frame1, baseHalf, baseW, baseH));
+			Assert::AreEqual(1921, baseW);
+			Assert::AreEqual(1081, baseH);
+
+			struct StepCase { int steps; int tw; int th; };
+			const StepCase validCases[3] = {
+				{ 2, 481, 271 },
+				{ 3, 241, 136 },
+				{ 4, 121, 68 }
+			};
+
+			for (const StepCase& tc : validCases)
+			{
+				std::vector<uint8_t> expected = baseHalf;
+				int ew = baseW, eh = baseH;
+				for (int s = 0; s < tc.steps; ++s)
+				{
+					const int nw = (ew + 1) / 2, nh = (eh + 1) / 2;
+					std::vector<uint8_t> next(static_cast<size_t>(nw) * nh);
+					VpLaneProducts::Engine8Quarter(expected.data(), static_cast<uint32_t>(ew), static_cast<uint32_t>(eh), next.data());
+					expected.swap(next);
+					ew = nw;
+					eh = nh;
+				}
+				Assert::AreEqual(tc.tw, ew);
+				Assert::AreEqual(tc.th, eh);
+
+				MotionAhead::Producer producer;
+				struct ProducerStopGuard
+				{
+					MotionAhead::Producer& p;
+					~ProducerStopGuard() { p.Stop(); }
+				} stopGuard{ producer };
+				producer.SetTargetSize(tc.tw, tc.th);
+
+				// Verify Producer::LumaAtTarget produces exact iterative Engine8Quarter bytes.
+				std::vector<uint8_t> gotLuma;
+				int gotW = 0, gotH = 0;
+				Assert::IsTrue(R6LumaAtTargetProbe::CallProducerLumaAtTarget(producer, 1, frame1, gotLuma, gotW, gotH));
+				Assert::AreEqual(tc.tw, gotW);
+				Assert::AreEqual(tc.th, gotH);
+				Assert::AreEqual(expected.size(), gotLuma.size());
+				Assert::AreEqual(0, std::memcmp(expected.data(), gotLuma.data(), expected.size()),
+					L"Producer::LumaAtTarget must match iterative Engine8Quarter bit-identically");
+
+				// Pump real Producer worker via StartForTest and verify published P2 Flow dimensions match targetW x targetH.
+				Assert::IsTrue(producer.StartForTest(std::make_shared<MotionAhead::Producer::TestEngine>()));
+				producer.Submit(1, 1, frame1);
+				producer.Submit(2, 1, frame2);
+				MotionAhead::FlowPtr flow;
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				while (std::chrono::steady_clock::now() < deadline && !flow)
+				{
+					flow = producer.Take(1, 2);
+					if (!flow) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				Assert::IsNotNull(flow.get(), L"Producer worker must publish pair at valid multi-halving target size");
+				Assert::AreEqual(tc.tw, flow->halfW, L"published Flow halfW must equal SetTargetSize width");
+				Assert::AreEqual(tc.th, flow->halfH, L"published Flow halfH must equal SetTargetSize height");
+				producer.Stop();
+			}
+
+			// Rule-3 negative controls: steps = 5 (61x34 > kMaxExtraHalvings=4) and non-halving 240x136 fail closed.
+			for (const auto& bad : { std::make_pair(61, 34), std::make_pair(240, 136) })
+			{
+				MotionAhead::Producer producer;
+				struct ProducerStopGuard
+				{
+					MotionAhead::Producer& p;
+					~ProducerStopGuard() { p.Stop(); }
+				} stopGuard{ producer };
+				producer.SetTargetSize(bad.first, bad.second);
+				std::vector<uint8_t> rejectedLuma;
+				int rw = 0, rh = 0;
+				Assert::IsFalse(R6LumaAtTargetProbe::CallProducerLumaAtTarget(producer, 1, frame1, rejectedLuma, rw, rh),
+					L"Producer::LumaAtTarget must fail closed on >4 extra halvings or non-halving target size");
+
+				Assert::IsTrue(producer.StartForTest(std::make_shared<MotionAhead::Producer::TestEngine>()));
+				producer.Submit(1, 1, frame1);
+				producer.Submit(2, 1, frame2);
+				MotionAhead::FlowPtr fallbackFlow;
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				while (std::chrono::steady_clock::now() < deadline && !fallbackFlow)
+				{
+					fallbackFlow = producer.Take(1, 2);
+					if (!fallbackFlow) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				Assert::IsNotNull(fallbackFlow.get());
+				Assert::AreEqual(int(MotionAhead::Flow::kBlockPx), fallbackFlow->halfW,
+					L"rejected LumaAtTarget falls back to Flow::kBlockPx in test seam rather than accepting invalid targetW");
+				Assert::AreNotEqual(bad.first, fallbackFlow->halfW);
+				producer.Stop();
+			}
 		}
 	};
 }

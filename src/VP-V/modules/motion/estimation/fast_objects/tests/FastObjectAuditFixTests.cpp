@@ -27,6 +27,7 @@
 #pragma comment(lib, "d3d11.lib")
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -2279,9 +2280,14 @@ namespace VideoProcessorTest
 					if (!worker.SubmitStageBJob(heavyJob))
 						sawQueueFullReject = true;
 				}
-				// Wait for at least 1 saturated job to finish, then Stop() directly under saturation load!
+				// Wait for at least 1 saturated job to finish (bounded deadline), then Stop() directly under saturation load!
+				const auto satDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
 				while (worker.CompletedJobs() <= baselineCompleted)
+				{
+					Assert::IsTrue(std::chrono::steady_clock::now() < satDeadline,
+						L"Timed out waiting for async Stage B worker to complete a saturated job");
 					std::this_thread::yield();
+				}
 				worker.Stop();
 				Assert::IsFalse(worker.IsRunning());
 				Assert::IsTrue(sawQueueFullReject && worker.QueueDrops() > 0u,
@@ -2305,5 +2311,344 @@ namespace VideoProcessorTest
 			AsyncStageBJob afterStop;
 			Assert::IsFalse(worker.SubmitStageBJob(afterStop), L"Stopped worker must refuse submissions cleanly");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Batch3AsyncWorkerPreResetForcesFullFrameAndDormantQ4P7Wake)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Batch3AsyncWorkerPreResetForcesFullFrameAndDormantQ4P7Wake)
+		{
+			const int hw = 480;
+			const int hh = 270;
+			const int p7W = (hw * 2) / 16;
+			const int p7H = (hh * 2) / 16;
+			const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+			const size_t p7N = static_cast<size_t>(p7W) * static_cast<size_t>(p7H);
+			const double dt = 1.0 / 60.0;
+			const std::vector<float> bg(n, 0.30f);
+			const std::vector<float> zeroP7(p7N, 0.0f);
+
+			auto makeTfi = [&](uint64_t fIdx, const float* lumaCur, const float* rx, const float* ry, uint64_t gen = 1u) {
+				TrackerFrameInput tfi;
+				tfi.frameIndex = fIdx;
+				tfi.timestampSec = static_cast<double>(fIdx) * dt;
+				tfi.dtFromPrevSec = dt;
+				tfi.resyncGeneration = gen;
+				tfi.pairVectorsValid = true;
+				tfi.residual.lumaPrev = bg.data();
+				tfi.residual.lumaCur = lumaCur;
+				tfi.residual.lumaNext = bg.data();
+				tfi.residual.width = hw;
+				tfi.residual.height = hh;
+				tfi.residual.sourceScale = 2.0f;
+				tfi.residual.camPrevToCur = IdentityHomography();
+				tfi.residual.camCurToNext = IdentityHomography();
+				tfi.residual.camPrevUsable = true;
+				tfi.residual.camNextUsable = true;
+				tfi.residual.picture = CameraModel::Rect{ 0, 0, hw * 2, hh * 2 };
+				tfi.residual.uniformGrainSigma = 0.005;
+				tfi.residual.p7BlockResX = rx;
+				tfi.residual.p7BlockResY = ry;
+				tfi.residual.p7GridW = p7W;
+				tfi.residual.p7GridH = p7H;
+				tfi.residual.p7BlockSrcPx = 16.0;
+				tfi.residual.p7AbsThresholdPx = 2.0f;
+				tfi.residual.p7RelThreshold = 0.10f;
+				return tfi;
+			};
+
+			// Part A (HIGH-3 / FO-15): FastObjectAsyncWorker::ConfigureGpuInput must refuse ActiveTileOnly and
+			// ScoutP7OnlyNoGpu whenever an un-drained queued job carries sceneDiscontinuity, !pairVectorsValid,
+			// dtFromPrevSec <= 0, resyncGeneration mismatch, or ResetScene() is pending.
+			{
+				Config cfg;
+				cfg.enabled = true;
+				cfg.enableDormantScheduler = true;
+				cfg.dormantIdleFrames = 2u;
+				cfg.dormantHeartbeatFrames = 8u;
+				cfg.enableTileOnlyActiveGpu = true;
+				cfg.activeTileCap = 16u;
+				cfg.enableChromaResidual = false;
+				cfg.enableMaskedRefine = true;
+
+				auto u16PlaneA = std::make_shared<std::vector<uint16_t>>(n, static_cast<uint16_t>(19660u));
+				auto u16PlaneB = std::make_shared<std::vector<uint16_t>>(n, static_cast<uint16_t>(19660u));
+				for (size_t i = 0; i < n; ++i)
+				{
+					(*u16PlaneA)[i] = static_cast<uint16_t>(19660u + ((i * 2654435761u) & 511u));
+					(*u16PlaneB)[i] = (*u16PlaneA)[i];
+				}
+
+				auto makeBallJob = [&](uint64_t f, bool heavyRefine) {
+					AsyncStageBJob job;
+					job.cfg = cfg;
+					job.frameIndex = f;
+					job.timestampSec = static_cast<double>(f) * dt;
+					job.dtFromPrevSec = dt;
+					job.resyncGeneration = 1u;
+					job.pairVectorsValid = true;
+					job.camPrevToCur = IdentityHomography();
+					job.camCurToNext = IdentityHomography();
+					job.camPrevUsable = true;
+					job.camNextUsable = true;
+					job.picture = CameraModel::Rect{ 0, 0, hw * 2, hh * 2 };
+					job.width = hw;
+					job.height = hh;
+					job.sourceScale = 2.0f;
+					job.hasSharedNoise = true;
+					job.stageAOk = true;
+					job.stageA.blobCount = heavyRefine ? kMaxBlobs : 1u;
+					BlobCandidate& b0 = job.stageA.blobs[0];
+					b0.cx = 160.0f + 20.0f * static_cast<float>(f % 20u);
+					b0.cy = 240.0f;
+					b0.radiusPx = 6.0f;
+					b0.areaHalfPx = 28.0f;
+					b0.flux = 8.0f;
+					b0.peakSnr = 14.0f;
+					b0.intSnr = 20.0f;
+					b0.lumaIntSnr = 20.0f;
+					b0.polarity = 1;
+					b0.samplePitchPx = 2.0f;
+					b0.maskBox = CameraModel::Rect{
+						static_cast<int>(b0.cx - 8.0f), static_cast<int>(b0.cy - 8.0f),
+						static_cast<int>(b0.cx + 8.0f), static_cast<int>(b0.cy + 8.0f) };
+					if (heavyRefine)
+					{
+						for (uint32_t bi = 1u; bi < kMaxBlobs; ++bi)
+						{
+							BlobCandidate& bk = job.stageA.blobs[bi];
+							bk = b0;
+							bk.cx = 40.0f + static_cast<float>((bi * 29u) % 880u);
+							bk.cy = 40.0f + static_cast<float>((bi * 53u) % 460u);
+						}
+						job.lumaPrevSeq = (f > 0u) ? (f - 1u) : 0u;
+						job.lumaPrevU16 = u16PlaneA;
+						job.lumaCurU16 = u16PlaneB;
+					}
+					job.doResolve = (f >= 1u);
+					job.resolveTargetFrameIndex = (f >= 1u) ? (f - 1u) : 0u;
+					return job;
+				};
+
+				FastObjectAsyncWorker worker;
+				worker.Start();
+
+				auto lockActiveTileOnlyState = [&]() {
+					worker.ResetSession();
+					worker.Flush();
+					for (uint64_t f = 0; f < 5; ++f)
+						Assert::IsTrue(worker.SubmitStageBJob(makeBallJob(f, false)));
+					worker.Flush();
+
+					GpuResidualInput ginBase;
+					ginBase.width = hw; ginBase.height = hh; ginBase.sourceScale = 2.0f;
+					GpuDispatchPlan planBase;
+					const TrackerFrameInput baseIn = makeTfi(5u, bg.data(), zeroP7.data(), zeroP7.data(), 1u);
+					Assert::AreEqual(static_cast<int>(GpuDispatchAction::ActiveTileOnly),
+						static_cast<int>(worker.ConfigureGpuInput(cfg, baseIn, ginBase, planBase)),
+						L"Baseline: locked moving ball with 0 P7 outliers must plan ActiveTileOnly");
+					Assert::IsNotNull(ginBase.activeTiles);
+					Assert::IsTrue(ginBase.activeTileCount > 0u);
+				};
+
+				// (a) From ActiveTileOnly: test all 4 un-drained queued-job triggers + pending ResetScene().
+				for (int trig = 0; trig < 5; ++trig)
+				{
+					lockActiveTileOnlyState();
+					const uint64_t doneBefore = worker.CompletedJobs();
+					// Enqueue 5 heavy Stage B/B.5 jobs to occupy workerThread_ so triggerJob stays queued/un-drained.
+					for (uint64_t b = 0; b < 5; ++b)
+						Assert::IsTrue(worker.SubmitStageBJob(makeBallJob(5u + b, true)));
+
+					if (trig < 4)
+					{
+						AsyncStageBJob triggerJob = makeBallJob(10u, false);
+						if (trig == 0) triggerJob.sceneDiscontinuity = true;
+						else if (trig == 1) triggerJob.pairVectorsValid = false;
+						else if (trig == 2) triggerJob.dtFromPrevSec = 0.0;
+						else if (trig == 3) triggerJob.resyncGeneration = 2u;
+						Assert::IsTrue(worker.SubmitStageBJob(triggerJob));
+					}
+					else
+					{
+						worker.ResetScene();
+					}
+
+					GpuActiveTile staleTile{};
+					GpuResidualInput gin;
+					gin.width = hw; gin.height = hh; gin.sourceScale = 2.0f;
+					gin.activeTiles = &staleTile;
+					gin.activeTileCount = 1u;
+					gin.activeTileCap = 8u;
+					gin.totalRequestedTiles = 1u;
+					GpuDispatchPlan plan;
+					const TrackerFrameInput queryIn = makeTfi(11u, bg.data(), zeroP7.data(), zeroP7.data(), 1u);
+					const GpuDispatchAction act = worker.ConfigureGpuInput(cfg, queryIn, gin, plan);
+					if (trig < 4)
+					{
+						Assert::IsTrue(worker.CompletedJobs() < doneBefore + 6u,
+							L"Trigger job must still be queued or executing (un-drained) when ConfigureGpuInput is tested");
+					}
+					Assert::AreEqual(static_cast<int>(GpuDispatchAction::ActiveFullFrame), static_cast<int>(act),
+						L"HIGH-3/FO-15: un-drained reset/discontinuity/invalid-pair/dt<=0/resync trigger must override ActiveTileOnly to ActiveFullFrame");
+					Assert::IsNull(gin.activeTiles, L"ActiveFullFrame override must clear gin.activeTiles");
+					Assert::AreEqual(0u, gin.activeTileCount, L"ActiveFullFrame override must clear gin.activeTileCount");
+				}
+
+				// (b) From Dormant (ScoutP7OnlyNoGpu baseline): un-drained queued reset-trigger job upgrades to ActiveFullFrame.
+				worker.ResetSession();
+				worker.Flush();
+				for (uint64_t f = 0; f < 3; ++f)
+				{
+					AsyncStageBJob qJob;
+					qJob.cfg = cfg;
+					qJob.frameIndex = f;
+					qJob.timestampSec = static_cast<double>(f) * dt;
+					qJob.dtFromPrevSec = dt;
+					qJob.resyncGeneration = 1u;
+					qJob.pairVectorsValid = true;
+					qJob.camPrevToCur = IdentityHomography();
+					qJob.camCurToNext = IdentityHomography();
+					qJob.camPrevUsable = true;
+					qJob.camNextUsable = true;
+					qJob.picture = CameraModel::Rect{ 0, 0, hw * 2, hh * 2 };
+					qJob.width = hw; qJob.height = hh; qJob.sourceScale = 2.0f;
+					qJob.stageAOk = true;
+					qJob.doResolve = true;
+					qJob.resolveTargetFrameIndex = f;
+					Assert::IsTrue(worker.SubmitStageBJob(qJob));
+				}
+				worker.Flush();
+
+				{
+					GpuResidualInput ginDorm;
+					ginDorm.width = hw; ginDorm.height = hh; ginDorm.sourceScale = 2.0f;
+					GpuDispatchPlan planDorm;
+					const TrackerFrameInput dormIn = makeTfi(3u, bg.data(), zeroP7.data(), zeroP7.data(), 1u);
+					Assert::AreEqual(static_cast<int>(GpuDispatchAction::ScoutP7OnlyNoGpu),
+						static_cast<int>(worker.ConfigureGpuInput(cfg, dormIn, ginDorm, planDorm)),
+						L"Baseline: steady Dormant frame without pending reset must plan ScoutP7OnlyNoGpu");
+				}
+
+				auto heavyP7 = std::make_shared<CameraModel::BlockData>();
+				heavyP7->gridW = 240;
+				heavyP7->gridH = 135;
+				heavyP7->blockSize = 16.0;
+				heavyP7->resX.assign(240u * 135u, 0.0f);
+				heavyP7->resY.assign(240u * 135u, 0.0f);
+
+				const uint64_t dormDoneBefore = worker.CompletedJobs();
+				for (uint64_t b = 0; b < 5; ++b)
+				{
+					AsyncStageBJob scoutJob;
+					scoutJob.cfg = cfg;
+					scoutJob.frameIndex = 3u + b;
+					scoutJob.timestampSec = static_cast<double>(3u + b) * dt;
+					scoutJob.dtFromPrevSec = dt;
+					scoutJob.resyncGeneration = 1u;
+					scoutJob.pairVectorsValid = true;
+					scoutJob.camPrevToCur = IdentityHomography();
+					scoutJob.camCurToNext = IdentityHomography();
+					scoutJob.camPrevUsable = true;
+					scoutJob.camNextUsable = true;
+					scoutJob.picture = CameraModel::Rect{ 0, 0, 3840, 2160 };
+					scoutJob.width = 1920; scoutJob.height = 1080; scoutJob.sourceScale = 2.0f;
+					scoutJob.dormantP7ScoutNoGpu = true;
+					scoutJob.p7Blocks = heavyP7;
+					scoutJob.doResolve = true;
+					scoutJob.resolveTargetFrameIndex = 3u + b;
+					Assert::IsTrue(worker.SubmitStageBJob(scoutJob));
+				}
+				AsyncStageBJob dormCutJob;
+				dormCutJob.cfg = cfg;
+				dormCutJob.frameIndex = 8u;
+				dormCutJob.timestampSec = 8.0 * dt;
+				dormCutJob.dtFromPrevSec = dt;
+				dormCutJob.resyncGeneration = 1u;
+				dormCutJob.pairVectorsValid = true;
+				dormCutJob.sceneDiscontinuity = true;
+				dormCutJob.picture = CameraModel::Rect{ 0, 0, hw * 2, hh * 2 };
+				dormCutJob.width = hw; dormCutJob.height = hh; dormCutJob.sourceScale = 2.0f;
+				Assert::IsTrue(worker.SubmitStageBJob(dormCutJob));
+
+				{
+					GpuResidualInput gin;
+					gin.width = hw; gin.height = hh; gin.sourceScale = 2.0f;
+					gin.dormantCoarseMode = true;
+					gin.forceLumaOnly = true;
+					GpuDispatchPlan plan;
+					const TrackerFrameInput cutQueryIn = makeTfi(9u, bg.data(), zeroP7.data(), zeroP7.data(), 1u);
+					const GpuDispatchAction act = worker.ConfigureGpuInput(cfg, cutQueryIn, gin, plan);
+					Assert::IsTrue(worker.CompletedJobs() < dormDoneBefore + 6u,
+						L"Dormant cut job must still be un-drained when ConfigureGpuInput runs");
+					Assert::AreEqual(static_cast<int>(GpuDispatchAction::ActiveFullFrame), static_cast<int>(act),
+						L"HIGH-3/FO-15: un-drained Dormant reset-trigger job must upgrade ScoutP7OnlyNoGpu -> ActiveFullFrame");
+					Assert::IsFalse(gin.dormantCoarseMode, L"ActiveFullFrame override must clear dormantCoarseMode");
+					Assert::IsFalse(gin.forceLumaOnly, L"ActiveFullFrame override must clear forceLumaOnly");
+				}
+				worker.Stop();
+			}
+
+			// Part B (FO-01 / H4-B): PushFrameFromGpu in Dormant mode with dormantCoarse=true (Q4 heartbeat)
+			// must still run P7 2-frame scout wake when P7 blocks are present, while rejecting 180-deg alternating clutter.
+			{
+				Config cfg;
+				cfg.enabled = true;
+				cfg.enableDormantScheduler = true;
+				cfg.dormantIdleFrames = 2u;
+				cfg.dormantHeartbeatFrames = 1u;
+				cfg.enableChromaResidual = false;
+				cfg.enableMaskedRefine = false;
+
+				GpuReadbackResult emptyQ4;
+				emptyQ4.Clear();
+				emptyQ4.dormantCoarse = true;
+				emptyQ4.cellCount = 0u;
+				emptyQ4.totalActiveCells = 0u;
+				emptyQ4.cellW = static_cast<uint32_t>((hw + 3) / 4);
+				emptyQ4.cellH = static_cast<uint32_t>((hh + 3) / 4);
+
+				std::vector<float> rxMove1(p7N, 0.0f), ryMove1(p7N, 0.0f);
+				std::vector<float> rxMove2(p7N, 0.0f), ryMove2(p7N, 0.0f);
+				rxMove1[static_cast<size_t>(10 * p7W + 12)] = 16.0f;
+				rxMove2[static_cast<size_t>(10 * p7W + 13)] = 16.0f;
+
+				auto trkPosPtr = std::make_unique<FastObjectTracker>();
+				FastObjectTracker& trkPos = *trkPosPtr;
+				for (uint64_t f = 0; f < 3; ++f)
+					Assert::IsTrue(trkPos.PushFrame(cfg, makeTfi(f, bg.data(), zeroP7.data(), zeroP7.data()), nullptr));
+				Assert::AreEqual(static_cast<int>(SchedulerMode::Dormant), static_cast<int>(trkPos.CurrentMode()));
+
+				emptyQ4.frameIndex = 3u;
+				Assert::IsTrue(trkPos.PushFrameFromGpu(cfg, makeTfi(3u, bg.data(), rxMove1.data(), ryMove1.data()), emptyQ4, 3u, nullptr));
+				Assert::AreEqual(static_cast<int>(SchedulerMode::Dormant), static_cast<int>(trkPos.CurrentMode()),
+					L"Single-frame P7 cluster must not wake Dormant on frame 1");
+				emptyQ4.frameIndex = 4u;
+				Assert::IsTrue(trkPos.PushFrameFromGpu(cfg, makeTfi(4u, bg.data(), rxMove2.data(), ryMove2.data()), emptyQ4, 4u, nullptr));
+				Assert::AreEqual(static_cast<int>(SchedulerMode::ActiveT1), static_cast<int>(trkPos.CurrentMode()),
+					L"FO-01/H4-B: consistent 2-frame P7 cluster during Q4 heartbeat must wake Dormant -> ActiveT1");
+				FastObjectTrackSet wakeTs;
+				Assert::IsTrue(trkPos.ResolveAt(cfg, 4u, nullptr, wakeTs));
+				Assert::IsTrue(wakeTs.diag.dormantP7ScoutUsed,
+					L"FO-01/H4-B: Q4 heartbeat P7 wake must record dormantP7ScoutUsed=true");
+
+				// Same-input negative control: 180-deg alternating P7 clutter at the same location must stay Dormant.
+				std::vector<float> rxAlt2(p7N, 0.0f), ryAlt2(p7N, 0.0f);
+				rxAlt2[static_cast<size_t>(10 * p7W + 12)] = -16.0f;
+
+				auto trkNegPtr = std::make_unique<FastObjectTracker>();
+				FastObjectTracker& trkNeg = *trkNegPtr;
+				for (uint64_t f = 0; f < 3; ++f)
+					Assert::IsTrue(trkNeg.PushFrame(cfg, makeTfi(f, bg.data(), zeroP7.data(), zeroP7.data()), nullptr));
+				Assert::AreEqual(static_cast<int>(SchedulerMode::Dormant), static_cast<int>(trkNeg.CurrentMode()));
+
+				emptyQ4.frameIndex = 3u;
+				Assert::IsTrue(trkNeg.PushFrameFromGpu(cfg, makeTfi(3u, bg.data(), rxMove1.data(), ryMove1.data()), emptyQ4, 3u, nullptr));
+				emptyQ4.frameIndex = 4u;
+				Assert::IsTrue(trkNeg.PushFrameFromGpu(cfg, makeTfi(4u, bg.data(), rxAlt2.data(), ryAlt2.data()), emptyQ4, 4u, nullptr));
+				Assert::AreEqual(static_cast<int>(SchedulerMode::Dormant), static_cast<int>(trkNeg.CurrentMode()),
+					L"Negative control: 180-deg alternating P7 clutter must NOT wake Dormant");
+			}
+		}
+
 	};
 }

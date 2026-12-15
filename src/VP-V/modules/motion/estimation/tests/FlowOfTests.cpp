@@ -9,6 +9,7 @@
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/modules/motion/estimation/OpticalFlowTrust.h>
 #include <VP-V/modules/motion/estimation/VectorEngine.h>
+#include <VP-V/modules/motion/estimation/global_model/link/AheadFlow.h>
 
 #include <cstring>
 #include <memory>
@@ -614,6 +615,85 @@ namespace VideoProcessorTest
 			Assert::AreEqual(40.0f, recovered4kLowRes.x[0], 1e-5f);
 			Assert::AreEqual(-20.0f, recovered4kLowRes.y[0], 1e-5f);
 			Assert::AreEqual(2.0f * staleLowResScale.x[0], recovered4kLowRes.x[0], 1e-5f);
+		}
+
+		// GAP-13: Anisotropic Y-axis scaling on odd-height rasters propagates through FlowOf, CopyAhead, and NoteEngineGlobal.
+		TEST_METHOD(AnisotropicVerticalScalingPropagatesThroughFlowOfCopyAheadAndNoteEngineGlobal)
+		{
+			// 1920x1082 with 1 extra halving -> half=(960,541) -> engine=(480,271): scaleX=4.0, scaleY=1082/271=3.9926199...
+			const int srcW = 1920, srcH = 1082;
+			const int ew = 480, eh = 271;
+			const int gw = (ew + 3) / 4, gh = (eh + 3) / 4;
+			const double expectedScaleX = static_cast<double>(srcW) / static_cast<double>(ew);
+			const double expectedScaleY = static_cast<double>(srcH) / static_cast<double>(eh);
+			Assert::IsTrue(std::abs(expectedScaleX - expectedScaleY) > 1e-3, L"precondition: non-trivial Y anisotropy");
+
+			auto makeFlow = [&](int16_t rawX, int16_t rawY) {
+				auto f = std::make_shared<MotionAhead::Flow>();
+				f->halfW = ew;
+				f->halfH = eh;
+				f->gridW = gw;
+				f->gridH = gh;
+				const size_t cells = static_cast<size_t>(gw) * static_cast<size_t>(gh);
+				f->forward.assign(cells * 2, 0);
+				f->backward.assign(cells * 2, 0);
+				f->forwardCost.assign(cells, 0);
+				f->backwardCost.assign(cells, 0);
+				for (size_t i = 0; i < cells; ++i)
+				{
+					f->forward[i * 2 + 0] = rawX;
+					f->forward[i * 2 + 1] = rawY;
+					f->backward[i * 2 + 0] = static_cast<int16_t>(-rawX);
+					f->backward[i * 2 + 1] = static_cast<int16_t>(-rawY);
+				}
+				return f;
+			};
+
+			VpMotion::VectorEngine engine;
+			engine.PublishProducer(std::make_shared<MotionAhead::Producer>());
+			engine.NoteFlowSourceSize(srcW, srcH, ew, eh);
+			engine.motionValidity.NoteKept(20);
+			engine.motionValidity.NoteKept(21);
+			const int16_t rawX = 320;   // 10 engine px
+			const int16_t rawY = -320;  // -10 engine px
+			Assert::IsTrue(engine.p2Slot->Publish(20, 21, engine.p2Slot->Generation(), makeFlow(rawX, rawY)));
+
+			VpMotion::FlowView view;
+			Assert::IsTrue(engine.FlowOf(21, view));
+			Assert::AreEqual(expectedScaleX, view.enginePxToSource, 1e-12);
+			Assert::AreEqual(expectedScaleY, view.enginePxToSourceY, 1e-12);
+			Assert::AreEqual(static_cast<float>(10.0 * expectedScaleX), view.x[0], 1e-4f);
+			Assert::AreEqual(static_cast<float>(-10.0 * expectedScaleY), view.y[0], 1e-4f);
+			Assert::IsTrue(std::abs(view.y[0] - static_cast<float>(-10.0 * expectedScaleX)) > 0.05f,
+				L"FlowOf Y vector must use enginePxToSourceY, not isotropic enginePxToSource");
+
+			// AheadFlow::CopyAhead preserves anisotropic enginePxToSourceY and CellSourcePxY().
+			CameraLink::AheadCopy copy;
+			Assert::IsTrue(CameraLink::CopyAhead(view, 21, 2.0f, copy) == CameraLink::AheadRefusal::None);
+			Assert::AreEqual(expectedScaleX, copy.enginePxToSource, 1e-12);
+			Assert::AreEqual(expectedScaleY, copy.enginePxToSourceY, 1e-12);
+			Assert::AreEqual(4.0 * expectedScaleX, copy.CellSourcePx(), 1e-12);
+			Assert::AreEqual(4.0 * expectedScaleY, copy.CellSourcePxY(), 1e-12);
+
+			// VectorEngine::NoteEngineGlobal applies anisotropic cellY = 4.0 * srcH / eh.
+			const float globalVec[4] = { 2.0f, -3.0f, 0.1f, 1.0f };
+			engine.NoteEngineGlobal(20, 21, globalVec, 1, true);
+			VpMotion::GlobalVec gv;
+			Assert::IsTrue(engine.EngineGlobal(21, gv));
+			Assert::AreEqual(4.0 * expectedScaleX * 2.0, gv.x, 1e-9);
+			Assert::AreEqual(4.0 * expectedScaleY * -3.0, gv.y, 1e-9);
+			Assert::IsTrue(std::abs(gv.y - (4.0 * expectedScaleX * -3.0)) > 0.05,
+				L"NoteEngineGlobal Y must use anisotropic cellY");
+
+			// Rule-3 negative control: on an even-divisible 1920x1080 raster (ew=480, eh=270), scaleX == scaleY == 4.0.
+			VpMotion::VectorEngine isoEngine;
+			isoEngine.PublishProducer(std::make_shared<MotionAhead::Producer>());
+			isoEngine.NoteFlowSourceSize(1920, 1080, 480, 270);
+			isoEngine.NoteEngineGlobal(20, 21, globalVec, 1, true);
+			VpMotion::GlobalVec isoGv;
+			Assert::IsTrue(isoEngine.EngineGlobal(21, isoGv));
+			Assert::AreEqual(16.0 * 2.0, isoGv.x, 1e-9);
+			Assert::AreEqual(16.0 * -3.0, isoGv.y, 1e-9);
 		}
 	};
 }

@@ -164,7 +164,10 @@ namespace P2PublishSinkTestsNs
 						if (back.joinable())
 							back.join();
 					}
-				} drainGuard(mu, cv, allowObserverExit, teardownThread, backThread);
+				};
+				const uint64_t gen = engine.p2Slot->Generation();
+				std::atomic<bool> teardownEntered{ false };
+				ThreadDrainGuard drainGuard(mu, cv, allowObserverExit, teardownThread, backThread);
 
 				engine.SetP2PublishSink([&](const VpMotion::P2Published&) {
 					callCount.fetch_add(1, std::memory_order_relaxed);
@@ -178,8 +181,7 @@ namespace P2PublishSinkTestsNs
 					observerFinished = true;
 				});
 
-				const uint64_t gen = engine.p2Slot->Generation();
-				backThread = std::thread([&]() {
+				backThread = std::thread([&, gen]() {
 					publishOk.store(engine.p2Slot->Publish(1, 2, gen, FlowWithGlobal(true, 0.1f, 1.0f)),
 						std::memory_order_release);
 				});
@@ -193,11 +195,15 @@ namespace P2PublishSinkTestsNs
 
 				// Launch teardown thread calling SetP2PublishSink({}) while observer is blocked in flight.
 				teardownThread = std::thread([&]() {
+					teardownEntered.store(true, std::memory_order_release);
 					engine.SetP2PublishSink({});
 					clearReturned.store(true, std::memory_order_release);
 				});
 
-				// Give teardown thread time to attempt acquiring observerMutex_; it MUST stay blocked!
+				// Ensure teardown thread actually started before checking it stays blocked on observerMutex_.
+				for (int i = 0; i < 5000 && !teardownEntered.load(std::memory_order_acquire); ++i)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				Assert::IsTrue(teardownEntered.load(std::memory_order_acquire), L"teardown thread must start");
 				std::this_thread::sleep_for(std::chrono::milliseconds(30));
 				Assert::IsFalse(clearReturned.load(std::memory_order_acquire),
 					L"SetP2PublishSink({}) must block while an in-flight BACK-thread observer is still running");

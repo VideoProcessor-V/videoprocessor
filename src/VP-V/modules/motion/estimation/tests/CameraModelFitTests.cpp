@@ -2661,6 +2661,8 @@ namespace VideoProcessorTest
 			Fitter off;
 			const CameraMotion ro = off.Fit(f.Input(kPairSeconds, 5));
 			Logger::WriteMessage(("same field, twoLayer off: " + Flags(ro)).c_str());
+			Require(ro.valid && ReasonUsable(ro.reason) && ro.confidence >= 0.5 && ModelError(ro, PanModel(-20, 6), f.picture) < 2e-3,
+				"negative control (twoLayer off) must falsely adopt centred mover as camera: " + Flags(ro));
 		}
 
 		// (d) A centred object over a pan background with 40 % of the background random: the object is the RANSAC dominant
@@ -2688,6 +2690,8 @@ namespace VideoProcessorTest
 			Fitter off;
 			const CameraMotion ro = off.Fit(f.Input(kPairSeconds, 5));
 			Logger::WriteMessage(("same field, twoLayer off: " + Flags(ro) + " err=" + std::to_string(ModelError(ro, pan, f.picture))).c_str());
+			Require(!ro.valid || !ReasonUsable(ro.reason) || ro.confidence < 0.5 || ModelError(ro, pan, f.picture) > 5.0 * kTol,
+				"negative control (twoLayer off) must fail to recover true pan: " + Flags(ro));
 		}
 
 		// A centred coherent boat over water (small random vectors plus a weak drift): never a usable fit.
@@ -6409,8 +6413,9 @@ namespace VideoProcessorTest
 				diag, 0.25, static_cast<double>(W), static_cast<double>(H), fitted2D, &fisherCond2D));
 			Assert::IsTrue(fisherCond2D < 0.25, L"Negative control: pure 2D roll has unobservable focal length (fisherCond < 0.25)");
 
-			// 2. Full Fitter + multi-stride smooth water exclusion on marine horizon (rigid sky y <= 580 px, dispersive ocean waves y > 580 px).
-			const double horizonY = 580.0, camHeightM = 2.5, dt = 1.0 / 24.0, swellBiasMps = 1.5;
+			// 2. Full Fitter + multi-stride smooth water exclusion on marine horizon (rigid sky y <= 512 px [47.1% sky,
+			//    leaving > H/3 surviving sky height after horizon-stencil bleed], dispersive ocean waves y > 512 px [52.9% ocean]).
+			const double horizonY = 512.0, camHeightM = 2.5, dt = 1.0 / 24.0, swellBiasMps = 1.5;
 			Config cfgWater;
 			cfgWater.maxModel = ModelType::Homography;
 			cfgWater.waterBlockExclude = true;
@@ -6422,8 +6427,8 @@ namespace VideoProcessorTest
 			Fitter fitterNoWater(cfgNoWater);
 
 			std::vector<float> fx(static_cast<size_t>(gw * gh)), fy(static_cast<size_t>(gw * gh)), tr(static_cast<size_t>(gw * gh), 1.0f);
-			double lastSkyRmsWater = 999.0, maxWaterExcludedShare = 0.0;
-			CameraMotion lastRec;
+			double lastSkyRmsWater = 999.0, lastSkyRmsNoWater = 0.0, maxWaterExcludedShare = 0.0;
+			CameraMotion lastRec, lastNoWater;
 			for (int frame = 1; frame <= 5; ++frame)
 			{
 				const double tSec = frame * dt;
@@ -6455,10 +6460,10 @@ namespace VideoProcessorTest
 				in.precisionPx = 0.25;
 
 				lastRec = fitterWater.Fit(in);
-				(void)fitterNoWater.Fit(in);
+				lastNoWater = fitterNoWater.Fit(in);
 				maxWaterExcludedShare = (std::max)(maxWaterExcludedShare, lastRec.signals.waterExcludedShare);
 
-				double sqSum = 0.0;
+				double sqSum = 0.0, sqSumNoWater = 0.0;
 				int skyCount = 0;
 				for (int by = 0; by < gh; ++by)
 				{
@@ -6466,22 +6471,30 @@ namespace VideoProcessorTest
 						continue;
 					for (int bx = 0; bx < gw; ++bx)
 					{
-						double x = 0.0, y = 0.0, gdx = 0.0, gdy = 0.0, pdx = 0.0, pdy = 0.0;
+						double x = 0.0, y = 0.0, gdx = 0.0, gdy = 0.0, pdx = 0.0, pdy = 0.0, ndx = 0.0, ndy = 0.0;
 						BlockCentre(bx, by, bs, pic, &x, &y);
 						BoatPhysics::ApplyHomographyDelta(Hgt, x, y, gdx, gdy);
 						Displacement(lastRec.params, x, y, &pdx, &pdy);
+						Displacement(lastNoWater.params, x, y, &ndx, &ndy);
 						const double e = std::hypot(pdx - gdx, pdy - gdy);
+						const double en = std::hypot(ndx - gdx, ndy - gdy);
 						sqSum += e * e;
+						sqSumNoWater += en * en;
 						++skyCount;
 					}
 				}
 				lastSkyRmsWater = std::sqrt(sqSum / (std::max)(1, skyCount));
+				lastSkyRmsNoWater = std::sqrt(sqSumNoWater / (std::max)(1, skyCount));
 			}
 			Require(CameraRdSynth::IsUsable(lastRec), Fmt("Marine horizon Rotation3D fit usable", lastRec));
 			Assert::IsTrue(maxWaterExcludedShare >= 0.20,
 				L"Multi-stride smooth curvature must exclude >= 20% dispersive ocean wave blocks");
 			Assert::IsTrue(lastSkyRmsWater < 0.25,
 				L"Marine horizon camera fit must recover rigid sky 3D rotation within 0.25 px RMS");
+			Assert::AreEqual(0.0, lastNoWater.signals.waterExcludedShare, 0.0,
+				L"Negative control (waterBlockExclude=false) must exclude 0% water blocks");
+			Assert::IsTrue(!CameraRdSynth::IsUsable(lastNoWater) || (lastSkyRmsNoWater > 2.0 * lastSkyRmsWater && lastSkyRmsNoWater > 0.35),
+				L"Negative control (waterBlockExclude=false) must either become unusable or suffer >2x sky RMS degradation (>0.35 px)");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(Rotation3DAlgebraTemporalRateClampAndAheadFlowCycleTrust)
@@ -6614,6 +6627,172 @@ namespace VideoProcessorTest
 				Assert::AreEqual(0.0f, fc.bwdTrust[badIdx], 1e-5f,
 					L"Negative control: cycle-inconsistent backward vector must get bwdTrust == 0 instead of blind fwdTrust copy");
 			}
+		}
+
+		// GAP-04 (Batch 3): BuildSyntheticModelBlocks populates CPU labels & dtRatio-scaled model vectors
+		// on PostCutSeeded and FlashBridged even when cfg.cpuLabels == false, labelling in.next movers as Object
+		// and excluding bars/textGuard as Overlay.
+		BEGIN_TEST_METHOD_ATTRIBUTE(PostCutSeededAndFlashBridgedBuildSyntheticModelBlocksWithGpuLabelsOff)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PostCutSeededAndFlashBridgedBuildSyntheticModelBlocksWithGpuLabelsOff)
+		{
+			GridSpec g;
+			g.w = 60; g.h = 34; g.blockSize = 16.0;
+			const Params pan = PanModel(10.0, -4.0);
+
+			// Part A: PostCutSeeded with cfg.cpuLabels = false, dtRatio = 0.5, letterbox bars + textGuard + moving object.
+			{
+				Config cfg;
+				cfg.cpuLabels = false;
+				Fitter fitter(cfg);
+
+				Field fPrev(g);
+				fPrev.FromModel(pan);
+				fPrev.AddBars(3, 3);
+				Assert::IsTrue(fitter.Fit(fPrev.Input(kPairSeconds, 1)).valid, L"warmup frame 1 valid");
+
+				Field fNext(g);
+				fNext.FromModel(pan);
+				fNext.AddBars(3, 3);
+				fNext.AddTextTiles(10, 10, 4, 3, 19);
+				fNext.AddObject(24, 14, 8, 6, -15.0, 8.0);
+				const PairInput inNext = fNext.Input(kPairSeconds, 3);
+
+				Field fCut(g);
+				fCut.FromModel(PanModel(0.0, 0.0));
+				fCut.AddBars(3, 3);
+				fCut.AddTextTiles(10, 10, 4, 3, 19);
+				PairInput inCut = fCut.Input(0.5 * kPairSeconds, 2);
+				inCut.cut = true;
+				inCut.next = &inNext;
+
+				const CameraMotion rSeed = fitter.Fit(inCut);
+				Require(rSeed.valid && rSeed.reason == Reason::PostCutSeeded && rSeed.seededFromNext,
+					Fmt("PostCutSeeded with cpuLabels=false", rSeed));
+				Assert::IsFalse(rSeed.labelsOnGpu, L"PostCutSeeded synthetic blocks must clear labelsOnGpu");
+				Assert::IsTrue(rSeed.blocks != nullptr, L"PostCutSeeded must allocate synthetic BlockData");
+				const size_t n = static_cast<size_t>(g.w) * static_cast<size_t>(g.h);
+				Assert::AreEqual(n, rSeed.blocks->label.size(), L"synthetic BlockData carries full CPU label plane");
+				Assert::AreEqual(n, rSeed.blocks->modelX.size());
+				Assert::AreEqual(n, rSeed.blocks->excluded.size());
+
+				// Active camera block: dtRatio = 0.5 scales pan (10, -4) -> (5, -2).
+				const size_t camIdx = static_cast<size_t>(16) * g.w + 45;
+				Assert::AreEqual(uint8_t(Label::Camera), rSeed.blocks->label[camIdx], L"active interior block is Camera");
+				Assert::AreEqual(5.0f, rSeed.blocks->modelX[camIdx], 0.25f, L"dtRatio=0.5 scaled modelX");
+				Assert::AreEqual(-2.0f, rSeed.blocks->modelY[camIdx], 0.25f, L"dtRatio=0.5 scaled modelY");
+
+				// Moving object block in fNext (24..31, 14..19): BuildSyntheticModelBlocks labels it Label::Object from nextIn.
+				const size_t objIdx = static_cast<size_t>(16) * g.w + 27;
+				Assert::AreEqual(uint8_t(Label::Object), rSeed.blocks->label[objIdx],
+					L"moving object in in.next must be labelled Label::Object on PostCutSeeded");
+
+				// Top letterbox bar & textGuard blocks: excluded == 1, Label::Overlay.
+				const size_t barIdx = static_cast<size_t>(1) * g.w + 30;
+				const size_t tgIdx = static_cast<size_t>(11) * g.w + 11;
+				Assert::AreEqual(uint8_t(1), rSeed.blocks->excluded[barIdx], L"letterbox bar excluded");
+				Assert::AreEqual(uint8_t(Label::Overlay), rSeed.blocks->label[barIdx], L"letterbox bar labelled Overlay");
+				Assert::AreEqual(uint8_t(1), rSeed.blocks->excluded[tgIdx], L"textGuard block excluded");
+				Assert::AreEqual(uint8_t(Label::Overlay), rSeed.blocks->label[tgIdx], L"textGuard block labelled Overlay");
+			}
+
+			// Part B: FlashBridged with cfg.cpuLabels = false + corrupted +999 px flash optical flow.
+			{
+				Config cfg;
+				cfg.cpuLabels = false;
+				Fitter fitter(cfg);
+
+				Field fPrev(g);
+				fPrev.FromModel(pan);
+				fPrev.AddBars(3, 3);
+				Assert::IsTrue(fitter.Fit(fPrev.Input(kPairSeconds, 1)).valid, L"pre-flash frame 1 valid");
+
+				Field fAfter(g);
+				fAfter.FromModel(pan);
+				fAfter.AddBars(3, 3);
+				const PairInput inAfter = fAfter.Input(kPairSeconds, 3);
+
+				Field fFlash(g);
+				fFlash.FromModel(PanModel(999.0, 999.0));
+				fFlash.AddBars(3, 3);
+				fFlash.AddTextTiles(10, 10, 4, 3, 23);
+				PairInput inFlash = fFlash.Input(kPairSeconds, 2);
+				inFlash.flash = true;
+				inFlash.next = &inAfter;
+
+				const CameraMotion rFlash = fitter.Fit(inFlash);
+				Require(rFlash.valid && rFlash.reason == Reason::FlashBridged && rFlash.bridged,
+					Fmt("FlashBridged with cpuLabels=false", rFlash));
+				Assert::IsFalse(rFlash.labelsOnGpu, L"FlashBridged synthetic blocks must clear labelsOnGpu");
+				Assert::IsTrue(rFlash.blocks != nullptr);
+				const size_t camIdx = static_cast<size_t>(16) * g.w + 45;
+				Assert::AreEqual(uint8_t(Label::Camera), rFlash.blocks->label[camIdx], L"active block on FlashBridged is Camera");
+				Assert::AreEqual(10.0f, rFlash.blocks->modelX[camIdx], 0.25f, L"bridged modelX ignores +999 px flash flow");
+				Assert::AreEqual(-4.0f, rFlash.blocks->modelY[camIdx], 0.25f, L"bridged modelY ignores +999 px flash flow");
+				const size_t barIdx = static_cast<size_t>(1) * g.w + 30;
+				const size_t tgIdx = static_cast<size_t>(11) * g.w + 11;
+				Assert::AreEqual(uint8_t(1), rFlash.blocks->excluded[barIdx]);
+				Assert::AreEqual(uint8_t(Label::Overlay), rFlash.blocks->label[barIdx]);
+				Assert::AreEqual(uint8_t(1), rFlash.blocks->excluded[tgIdx]);
+				Assert::AreEqual(uint8_t(Label::Overlay), rFlash.blocks->label[tgIdx]);
+			}
+		}
+
+		// GAP-16 (Batch 3): GlobalModelFit.cpp:2652 splitTy under maxModel == ModelType::Rotation3D (ordinal 2 < Similarity 3).
+		// When a dominant centred foreground mover (>50% of grid, strictly inside the border ring) triggers exclusiveLayerSplit
+		// over a 3D-tilting camera background, splitTy = ModelType::Translation cleanly separates the two layers and
+		// maxModel > splitTy upgrades the border-supported camera layer to Rotation3D (whereas twoLayer=false rejects/mislocks
+		// and maxModel=Translation misses perspective corners).
+		BEGIN_TEST_METHOD_ATTRIBUTE(Rotation3DMaxModelTwoLayerSplitRecoversTiltOverDominantMoverWithControls)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Rotation3DMaxModelTwoLayerSplitRecoversTiltOverDominantMoverWithControls)
+		{
+			const Params truth = ComposeRotation3D(0.005, -0.007, 0.002, 1600.0);
+			Field f(Grid4K());
+			f.FromModel(truth, /*withBackward=*/true);
+			// Dominant centred foreground mover (175x95 = 51.3% of 240x135 grid and 665/1296 sampled cells, strictly inside
+			// border ring [30..209]x[17..117]) forces two-layer exclusiveLayerSplit with border-weighted scoreAmb ~= 0.473 >= 0.35.
+			f.AddObject(30, 20, 175, 95, -20.0, 6.0);
+			for (int y = 20; y < 20 + 95; ++y)
+				for (int x = 30; x < 30 + 175; ++x)
+				{
+					f.bx[f.Index(x, y)] = 20.0f;
+					f.by[f.Index(x, y)] = -6.0f;
+				}
+			f.AddNoise(0.05, 82);
+			const PairInput in = f.Input(kPairSeconds, 5);
+
+			Config cfgR3d;
+			cfgR3d.twoLayer = true;
+			cfgR3d.maxModel = ModelType::Rotation3D;
+			Fitter fitR3d(cfgR3d);
+			const CameraMotion rR3d = fitR3d.Fit(in);
+			Require(rR3d.valid && ReasonUsable(rR3d.reason), Fmt("Rotation3D two-layer split fit", rR3d));
+			Assert::AreEqual(int(ModelType::Rotation3D), int(rR3d.params.type),
+				L"maxModel > splitTy must promote border-supported camera layer to Rotation3D");
+			Assert::IsTrue((rR3d.layerFlags & 4) != 0 && rR3d.haveObjectLayer,
+				L"exclusiveLayerSplit must identify camera as runner-up over dominant centred mover");
+			const double errR3d = ModelError(rR3d, truth, f.picture);
+			Require(errR3d < kTol, "Rotation3D split must recover true 3D tilt within kTol, err=" + std::to_string(errR3d));
+
+			// Same-input negative control 1: twoLayer = false fails to recover the 3D tilt background.
+			Config cfgNoTl = cfgR3d;
+			cfgNoTl.twoLayer = false;
+			Fitter fitNoTl(cfgNoTl);
+			const CameraMotion rNoTl = fitNoTl.Fit(in);
+			Require(!rNoTl.valid || !ReasonUsable(rNoTl.reason) || ModelError(rNoTl, truth, f.picture) > 5.0 * kTol,
+				"negative control (twoLayer=false) must fail to recover background 3D tilt");
+
+			// Same-input negative control 2: maxModel = ModelType::Translation cannot match 3D tilt perspective keystone.
+			Config cfgTrans = cfgR3d;
+			cfgTrans.maxModel = ModelType::Translation;
+			Fitter fitTrans(cfgTrans);
+			const CameraMotion rTrans = fitTrans.Fit(in);
+			const double errTrans = ModelError(rTrans, truth, f.picture);
+			Require(!rTrans.valid || !ReasonUsable(rTrans.reason) || errTrans > 3.0 * errR3d,
+				"negative control (maxModel=Translation) cannot match 3D tilt keystone corners");
 		}
 	};
 }

@@ -9,6 +9,7 @@
 
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/modules/motion/estimation/composed/ComposedVectors.h>
+#include <VP-V/modules/motion/estimation/MotionRecordPublish.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include <algorithm>
@@ -380,10 +381,14 @@ namespace ComposedVectorsTest
 			Assert::IsTrue(p.Acquire(100, Dir::Back, 2, pl) == Got::Ok);
 			Assert::AreEqual(8, pl->step);
 			Assert::AreEqual(kW / 8, pl->w);
-			// Any position inside the frame (also between cell centres and near the border) reads the uniform -2 px.
-			const double xs[] = { 0.5, 3.0, 11.9, 64.0, 127.5 };
+			// Any position inside the frame [0, srcW - 1] (also between cell centres and on the right border) reads the uniform -2 px.
+			const double xs[] = { 0.5, 3.0, 11.9, 64.0, static_cast<double>(kW - 1) };
 			for (const double x : xs)
 				Assert::AreEqual(-2.0, (double)Product::Value(pl, x, 31.0).dx, 1e-3);
+			// Out-of-bounds beyond srcW - 1 (127.0) returns untrusted / zero displacement.
+			const Sampled oob = Product::Value(pl, 127.5, 31.0);
+			Assert::AreEqual(0.0f, oob.trust, 1e-6f);
+			Assert::AreEqual(0.0f, oob.dx, 1e-6f);
 		}
 		TEST_METHOD(DefaultFormIsTheBlockFieldAndWarpIsTheOneSampler)
 		{
@@ -1071,6 +1076,169 @@ namespace ComposedVectorsTest
 			Assert::AreEqual(computedBeforeFresh + 1u, epochProd.GetStats().planesComputed,
 				L"current-epoch prev hint is accepted with strictly 1 compute");
 			Assert::AreEqual(10.0, (double)Product::Value(usingFresh, 64.0, 32.0).dx, 1e-3);
+		}
+
+		// GAP-13 (Batch 3): anisotropic cellPxY in PairField::Usable/EffectiveCellPxY, Y-gradient BilinearTap/SampleField
+		// mapping, trust-weighted NaN-safe SampleField, [0, srcW-1]x[0, srcH-1] upper-bound check in Plane::Warp, and
+		// MotionRecord::SampleOf/SummaryOf per-axis Y scaling vs cellPxY=0 fallback control.
+		TEST_METHOD(AnisotropicCellPxYTrustWeightedSamplingAndMotionRecordScaling)
+		{
+			// 1. PairField::Usable and EffectiveCellPxY validation for anisotropic Y cell size.
+			PairField pf;
+			pf.valid = true;
+			pf.gridW = 2;
+			pf.gridH = 2;
+			pf.cellPx = 16.0;
+			pf.cellPxY = 20.0;
+			pf.vx.assign(4, 2.0f);
+			pf.vy.assign(4, 4.0f);
+			pf.trust.assign(4, 1.0f);
+			Assert::IsTrue(pf.Usable(), L"anisotropic positive cellPxY=20.0 must be Usable");
+			Assert::AreEqual(20.0, pf.EffectiveCellPxY(), 1e-12);
+			pf.cellPxY = 12.0;
+			Assert::IsTrue(pf.Usable(), L"anisotropic positive cellPxY=12.0 must be Usable");
+			Assert::AreEqual(12.0, pf.EffectiveCellPxY(), 1e-12);
+			pf.cellPxY = 0.0;
+			Assert::IsTrue(pf.Usable(), L"cellPxY=0 must fall back to cellPx");
+			Assert::AreEqual(16.0, pf.EffectiveCellPxY(), 1e-12);
+			pf.cellPxY = -4.0;
+			Assert::IsFalse(pf.Usable(), L"negative cellPxY must be rejected by Usable()");
+			pf.cellPxY = std::numeric_limits<double>::quiet_NaN();
+			Assert::IsFalse(pf.Usable(), L"NaN cellPxY must be rejected by Usable()");
+
+			// 2. Y-gradient BilinearTap / SampleField mapping: row 0 vy=4.0, row 1 vy=12.0, row 2 vy=20.0, row 3 vy=28.0.
+			//    At Plane grid node (x=3.5, y=19.5): cellPxY=20.0 maps rawGy = 20/20 - 0.5 = 0.5 -> vy = 8.0f,
+			//    whereas isotropic cellPxY=0.0 (cy=16.0) maps rawGy = 20/16 - 0.5 = 0.75 -> vy = 10.0f.
+			struct YGradSource : IPairSource
+			{
+				double cellPxY = 20.0;
+				bool Adjacent(uint64_t from, uint64_t to, PairField& out, std::string*) const override
+				{
+					if (to < from)
+						return false;   // forward-only isolates SampleField(ab, qx, qy) without gradient F/B cancellation
+					out = PairField{};
+					out.valid = true;
+					out.gridW = 4;
+					out.gridH = 4;
+					out.cellPx = 16.0;
+					out.cellPxY = cellPxY;
+					const size_t n = 16;
+					out.vx.assign(n, 0.0f);
+					out.vy.resize(n);
+					out.trust.assign(n, 1.0f);
+					for (int gy = 0; gy < 4; ++gy)
+						for (int gx = 0; gx < 4; ++gx)
+							out.vy[static_cast<size_t>(gy) * 4 + gx] = 4.0f + 8.0f * static_cast<float>(gy);
+					return true;
+				}
+			};
+			{
+				YGradSource srcAniso;
+				srcAniso.cellPxY = 20.0;
+				Product prodAniso(&srcAniso);
+				ActivateBoth(prodAniso);
+				prodAniso.SetSourceSize(64, 64);
+				PlanePtr pAniso;
+				Assert::IsTrue(prodAniso.Acquire(10, Dir::Ahead, 1, pAniso) == Got::Ok);
+				const Sampled sAniso = Product::Value(pAniso, 3.5, 19.5);
+				Assert::IsTrue(sAniso.trust > 0.0f);
+				Assert::AreEqual(8.0, static_cast<double>(sAniso.dy), 1e-3, L"cellPxY=20.0 maps y=19.5 to gy=0.5 -> dy=8.0");
+
+				YGradSource srcIso;
+				srcIso.cellPxY = 0.0;
+				Product prodIso(&srcIso);
+				ActivateBoth(prodIso);
+				prodIso.SetSourceSize(64, 64);
+				PlanePtr pIso;
+				Assert::IsTrue(prodIso.Acquire(10, Dir::Ahead, 1, pIso) == Got::Ok);
+				const Sampled sIso = Product::Value(pIso, 3.5, 19.5);
+				Assert::IsTrue(sIso.trust > 0.0f);
+				Assert::AreEqual(10.0, static_cast<double>(sIso.dy), 1e-3, L"negative control: cellPxY=0 falls back to cy=16.0 -> gy=0.75 -> dy=10.0");
+			}
+
+			// 3. Trust-weighted NaN-safe SampleField and [0, srcW-1]x[0, srcH-1] upper-bound check in Plane::Warp.
+			struct CornerSource : IPairSource
+			{
+				float cornerVx = 9999.0f, cornerVy = -9999.0f, cornerTrust = 0.0f;
+				bool Adjacent(uint64_t from, uint64_t to, PairField& out, std::string*) const override
+				{
+					if (to < from)
+						return false;
+					out = PairField{};
+					out.valid = true;
+					out.gridW = 4;
+					out.gridH = 4;
+					out.cellPx = 16.0;
+					out.cellPxY = 20.0;
+					out.vx.assign(16, 2.0f);
+					out.vy.assign(16, 4.0f);
+					out.trust.assign(16, 1.0f);
+					// Cell (1, 1) (idx 5) carries non-zero bilinear weight at (px=11.5, py=19.5): fx=0.25, fy=0.5 -> w11=0.125.
+					out.vx[5] = cornerVx;
+					out.vy[5] = cornerVy;
+					out.trust[5] = cornerTrust;
+					return true;
+				}
+			};
+			{
+				CornerSource src;
+				Product prod(&src);
+				ActivateBoth(prod);
+				prod.SetSourceSize(64, 64);
+				PlanePtr p;
+				Assert::IsTrue(prod.Acquire(10, Dir::Ahead, 1, p) == Got::Ok);
+				const Sampled s = Product::Value(p, 11.5, 19.5);
+				Assert::IsTrue(s.trust > 0.0f, L"sample with one zero-trust outlier corner must remain trusted");
+				Assert::AreEqual(2.0, static_cast<double>(s.dx), 1e-3, L"zero-trust outlier vx=9999 must be excluded");
+				Assert::AreEqual(4.0, static_cast<double>(s.dy), 1e-3, L"zero-trust outlier vy=-9999 must be excluded");
+
+				// Upper-bound check in Plane::Warp: [0, srcW-1] x [0, srcH-1] (63 x 63).
+				Assert::IsTrue(p->Warp(59.5, 55.5).valid, L"in-bounds landing (61.5, 59.5) <= (63, 63) must be valid");
+				Assert::IsFalse(p->Warp(64.0, 20.0).valid, L"x == srcW out-of-bounds query must be invalid");
+				Assert::IsFalse(p->Warp(20.0, 64.0).valid, L"y == srcH out-of-bounds query must be invalid");
+			}
+			{
+				// Negative control: flipping outlier corner trust 0 -> 1 perturbs the sampled cell off (2, 4).
+				CornerSource src;
+				src.cornerTrust = 1.0f;
+				Product prod(&src);
+				ActivateBoth(prod);
+				prod.SetSourceSize(64, 64);
+				PlanePtr p;
+				Assert::IsTrue(prod.Acquire(10, Dir::Ahead, 1, p) == Got::Ok);
+				const Sampled s = Product::Value(p, 11.5, 19.5);
+				Assert::IsTrue(std::fabs(s.dx - 2.0f) > 100.0f || s.trust == 0.0f,
+					L"negative control: trusted outlier corner must perturb sampled field");
+			}
+			{
+				// Positive-trust NaN corner must be rejected cleanly without propagating NaN into composed planes.
+				CornerSource src;
+				src.cornerVx = std::numeric_limits<float>::quiet_NaN();
+				src.cornerVy = std::numeric_limits<float>::quiet_NaN();
+				src.cornerTrust = 1.0f;
+				Product prod(&src);
+				ActivateBoth(prod);
+				prod.SetSourceSize(64, 64);
+				PlanePtr p;
+				Assert::IsTrue(prod.Acquire(10, Dir::Ahead, 1, p) == Got::Ok);
+				const Sampled s = Product::Value(p, 11.5, 19.5);
+				Assert::IsTrue(std::isfinite(s.dx) && std::isfinite(s.dy) && std::isfinite(s.trust) && s.trust == 0.0f,
+					L"positive-trust NaN must be rejected with trust 0 and finite values");
+			}
+
+			// 4. MotionRecord::SampleOf / SummaryOf per-axis Y scaling vs cellPxY=0 fallback control.
+			const float global[4] = { 1.5f, 2.0f, 0.1f, 1.0f };
+			const auto sampleAniso = VpMotion::MotionRecord::SampleOf(10, 11, global, 0, 1080, 16.0, 20.0);
+			const auto summaryAniso = VpMotion::MotionRecord::SummaryOf(true, sampleAniso);
+			Assert::IsTrue(summaryAniso.vectorsValid);
+			Assert::AreEqual(24.0, summaryAniso.globalX, 1e-6, L"globalX must scale by cellPxX=16.0");
+			Assert::AreEqual(40.0, summaryAniso.globalY, 1e-6, L"globalY must scale by cellPxY=20.0");
+
+			const auto sampleFallback = VpMotion::MotionRecord::SampleOf(10, 11, global, 0, 1080, 16.0, 0.0);
+			const auto summaryFallback = VpMotion::MotionRecord::SummaryOf(true, sampleFallback);
+			Assert::IsTrue(summaryFallback.vectorsValid);
+			Assert::AreEqual(24.0, summaryFallback.globalX, 1e-6);
+			Assert::AreEqual(32.0, summaryFallback.globalY, 1e-6, L"negative control: cellPxY=0 must fall back to cellPxX=16.0");
 		}
 	};
 }

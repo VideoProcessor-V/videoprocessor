@@ -17,10 +17,21 @@
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraFitFieldPod.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLabelFill.h>
+#include <VP-V/modules/motion/estimation/global_model/link/AheadFlow.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraSmoother.h>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
+#include <d3d11.h>
+#include <libplacebo/d3d11.h>
 
 #include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <chrono>
 #include <memory>
+#include <mutex>
+#include <sstream>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -32,12 +43,86 @@ namespace VideoProcessorTest
 	{
 		using CameraLinkTest::Rig;
 
+		struct WarpTestDevice
+		{
+			pl_log log = nullptr;
+			pl_d3d11 d3d11 = nullptr;
+
+			static void OnPlLog(void* priv, enum pl_log_level level, const char* msg)
+			{
+				if (!priv || !msg || level > PL_LOG_WARN)
+					return;
+				auto* out = static_cast<std::string*>(priv);
+				*out += msg;
+				*out += '\n';
+			}
+
+			~WarpTestDevice()
+			{
+				CaptureLog(nullptr);
+				if (d3d11)
+					pl_d3d11_destroy(&d3d11);
+				if (log)
+					pl_log_destroy(&log);
+			}
+
+			bool Create()
+			{
+				pl_log_params lp{};
+				lp.log_level = PL_LOG_NONE;
+				log = pl_log_create(PL_API_VER, &lp);
+				if (!log)
+					return false;
+				const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
+				d3d11 = pl_d3d11_create(log, &dp);
+				return d3d11 != nullptr;
+			}
+
+			void CaptureLog(std::string* sink)
+			{
+				if (!log)
+					return;
+				pl_log_params lp{};
+				if (sink)
+				{
+					lp.log_level = PL_LOG_WARN;
+					lp.log_cb = &OnPlLog;
+					lp.log_priv = sink;
+				}
+				else
+				{
+					lp.log_level = PL_LOG_NONE;
+				}
+				pl_log_update(log, &lp);
+			}
+
+		};
+
+		void AssertCleanLibplaceboLog(const std::string& log, const std::string& context = std::string())
+		{
+			std::string remaining;
+			std::istringstream lines(log);
+			for (std::string entry; std::getline(lines, entry);)
+			{
+				while (!entry.empty() && (entry.back() == '\r' || entry.back() == ' '))
+					entry.pop_back();
+				static const std::string slow = "(slow!)";
+				const bool isSlow = entry.compare(0, 6, "Spent ") == 0 && entry.find(" ms ") != std::string::npos &&
+					entry.size() >= slow.size() && entry.compare(entry.size() - slow.size(), slow.size(), slow) == 0;
+				if (!isSlow)
+					remaining += entry + "\n";
+			}
+			const std::string message = (context.empty() ? std::string() : context + ": ") +
+				"libplacebo logged a warning or error: " + remaining;
+			Assert::IsTrue(remaining.empty(), std::wstring(message.begin(), message.end()).c_str());
+		}
+
 		// An engine whose field era (the vectors-valid epoch) the test moves; no field, no seed, no flow (the ahead source is a stub).
 		struct EraEngine : VpMotion::IVectorEngine
 		{
-			uint64_t era = 1;
+			std::atomic<uint64_t> era{ 1 };
 			uint64_t LatestVerifiedFieldSeq() const override { return 0; }
-			uint64_t FieldEra() const override { return era; }
+			uint64_t FieldEra() const override { return era.load(std::memory_order_acquire); }
 			bool FieldOf(uint64_t, VpMotion::VerifiedField&) const override { return false; }
 			float FieldScale() const override { return 1.0f; }
 			bool SeedFieldOf(uint64_t, VpMotion::SeedField& out) const override { out = VpMotion::SeedField(); return false; }
@@ -70,7 +155,9 @@ namespace VideoProcessorTest
 		{
 			// P-CAMERA-ACQUIRE Addendum 2: the P7 slot carries the record's blocks, so both lanes are sized for the ahead fields' picture.
 			Rig bridge{ 2, CameraLinkTest::SynthDims() };
-			std::unique_ptr<Rig> onTime{ new Rig(2, CameraLinkTest::SynthDims()) };
+			mutable std::mutex onTimeMu;
+			std::shared_ptr<Rig> onTime{ std::make_shared<Rig>(2, CameraLinkTest::SynthDims()) };
+			uint64_t onTimeGen = 1;
 			FrameAnalysis::Store store;
 			EraEngine engine;
 			std::unique_ptr<CameraLink::CameraLinkCore> core;
@@ -93,10 +180,32 @@ namespace VideoProcessorTest
 				core->SetEngine(&engine);
 				core->SetAheadSource([](uint64_t, float, CameraLink::AheadCopy&) { return CameraLink::AheadRefusal::NoPair; },
 					CameraLink::PairFactsProvider());
-				Rig** cur = &current;
-				current = onTime.get();
-				core->AttachOnTime([cur]() { return SourceOf(**cur)(); }, "test lane");
+				core->AttachOnTime([this]() {
+					std::shared_ptr<Rig> snap;
+					uint64_t gen = 0;
+					{
+						std::lock_guard<std::mutex> lk(onTimeMu);
+						snap = onTime;
+						gen = onTimeGen;
+					}
+					VpSkeleton::LaneLease l;
+					if (snap)
+					{
+						l.hold = snap;
+						l.table = snap->table.get();
+						l.bytes = snap->bytes.get();
+						l.indicator = snap->indicator.get();
+						l.generation = gen;
+					}
+					return l;
+				}, "test lane");
 				core->AttachGraph(bridge.table.get(), bridge.bytes.get(), bridge.indicator.get());
+			}
+
+			~AheadCore()
+			{
+				if (core)
+					core->DetachGraph();
 			}
 
 			void Frame(uint64_t seq)
@@ -107,16 +216,25 @@ namespace VideoProcessorTest
 			}
 
 			// The renumber: the engine's epoch moves and the on-time lane is a new one (its slots hold nothing of the old numbering).
-			void Renumber()
+			void RenumberWithoutDrain()
 			{
 				++engine.era;
-				onTime.reset(new Rig(2, CameraLinkTest::SynthDims()));
-				current = onTime.get();
+				auto next = std::make_shared<Rig>(2, CameraLinkTest::SynthDims());
+				{
+					std::lock_guard<std::mutex> lk(onTimeMu);
+					onTime = std::move(next);
+					++onTimeGen;
+				}
+			}
+
+			void Renumber()
+			{
+				if (core && core->Worker())
+					core->Worker()->WaitIdle();
+				RenumberWithoutDrain();
 			}
 
 			uint64_t BridgeSeals() const { return core->Counters().sealedOk.load() + core->Counters().sealedLate.load() - core->Counters().onTimeSealed.load(); }
-
-			Rig* current = nullptr;
 		};
 
 		// A link that has a usable record for every frame (the fill reads only the record from it; the field comes from the product).
@@ -210,6 +328,23 @@ namespace VideoProcessorTest
 			c.core->Worker()->WaitIdle();
 			Assert::AreEqual(onTimeBefore + 1, c.core->Counters().aheadOnTime.load(), L"the new-era frame ahead of the render is published on time");
 			Assert::AreEqual(bridgedBefore, c.core->Counters().aheadBridged.load(), L"not bridged as if its seal had already run");
+
+			// T03-01 live-worker drain check without pre-drain WaitIdle(): park an unpublishable Era-1 ahead job
+			// (onTime inputs for seq = 9 not published -> LateInputs -> Parked() == 1), call RenumberWithoutDrain()
+			// while the job remains parked on the live worker, and verify Frame(1) drains it cleanly as aheadLate >= 1.
+			AheadCore liveDrain;
+			liveDrain.Frame(1);
+			const uint64_t lateBefore = liveDrain.core->Counters().aheadLate.load();
+			Assert::IsTrue(liveDrain.core->SubmitAheadField(AheadField(9, 4.0)), L"submit unpublishable Era-1 ahead job");
+			for (int i = 0; i < 5000 && liveDrain.core->Worker()->Parked() == 0; ++i)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			Assert::AreEqual<size_t>(1u, liveDrain.core->Worker()->Parked(), L"Era-1 job parked on live worker before renumber");
+			liveDrain.RenumberWithoutDrain();
+			liveDrain.Frame(1);
+			liveDrain.core->Worker()->WaitIdle();
+			Assert::AreEqual<size_t>(0u, liveDrain.core->Worker()->Parked(), L"Frame(1) drains parked Era-1 job after RenumberWithoutDrain");
+			Assert::IsTrue(liveDrain.core->Counters().aheadLate.load() >= lateBefore + 1u,
+				L"parked Era-1 job drained across RenumberWithoutDrain is counted visibly in aheadLate");
 		}
 
 		// (2) LAG-BRIDGE SEAL: a frame the old numbering decided on time (its retired / on-time marks) does not decide the same frame number
@@ -312,6 +447,498 @@ namespace VideoProcessorTest
 			Assert::AreEqual(seals0 + 2u * kResets, c.BridgeSeals(), L"the bridge sealed every frame of every numbering exactly once");
 			Assert::AreEqual(uint64_t(0), c.core->Counters().onTimeSealed.load() + c.core->Counters().onTimeRejected.load(),
 				L"no on-time verdict without an on-time publish");
+		}
+
+		// GAP-05 (Batch 3): with p9Wanted = true (m_smoother active), an in-flight G=1 ahead-fit worker job
+		// (+24 px) gated across an un-drained renumber/resyncGen advance to G=2 (0 px) is blocked from pushing
+		// into m_smoother by m_activeResyncGen (even though it publishes to the bridge with IsPublished(o) == true),
+		// whereas a single-generation G=1 (+24 px -> 0 px) negative control retains causal smoother inertia (> 2.0 px).
+		BEGIN_TEST_METHOD_ATTRIBUTE(P9SmootherRejectsInFlightPreviousGenerationAheadFitAcrossRenumberWithSingleGenControl)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P9SmootherRejectsInFlightPreviousGenerationAheadFitAcrossRenumberWithSingleGenControl)
+		{
+			auto makeAheadCopy = [](uint64_t seq, double txSourcePx, const VpIndicator::Stamp& stamp) {
+				auto copy = std::make_shared<CameraLink::AheadCopy>();
+				copy->seq = seq;
+				copy->pairFrom = seq > 0 ? seq - 1 : 0;
+				copy->pairTo = seq;
+				copy->gridW = 60;
+				copy->gridH = 34;
+				copy->cellEnginePx = 4;
+				copy->engineW = 240;
+				copy->engineH = 136;
+				copy->unitsPerEnginePx = 32.0;
+				copy->enginePxToSource = 4.0;
+				copy->stamp = stamp;
+				const size_t cells = copy->Cells();
+				const int16_t rawDx = static_cast<int16_t>(std::lround(txSourcePx / copy->enginePxToSource * copy->unitsPerEnginePx));
+				copy->forward.assign(cells * 2, 0);
+				copy->backward.assign(cells * 2, 0);
+				for (size_t i = 0; i < cells; ++i)
+				{
+					copy->forward[i * 2] = rawDx;
+					copy->backward[i * 2] = static_cast<int16_t>(-rawDx);
+				}
+				copy->forwardCost.assign(cells, 10u);
+				copy->trustToleranceEnginePx = 1.5f;
+				copy->trust.assign(cells, 1.0f);
+				copy->bwdTrust.assign(cells, 1.0f);
+				return copy;
+			};
+
+			auto makeStampedAheadField = [](uint64_t seq, double txSourcePx, const VpIndicator::Stamp& stamp) {
+				CameraSynth::GridSpec g;
+				g.w = 60; g.h = 34; g.blockSize = 16.0;
+				CameraSynth::Field f(g);
+				f.FromModel(CameraSynth::PanModel(txSourcePx, 0.0));
+				f.AddNoise(0.05, 100 + seq);
+				auto c = CameraLinkTest::CopyOf(f, seq);
+				c->origin = CameraLink::FieldOrigin::Ahead;
+				c->stamp = stamp;
+				return c;
+			};
+
+			struct P9AheadRig
+			{
+				const VpSkeleton::Dims dims{ 960u, 544u };
+				Rig bridge{ 2, { 960u, 544u } };
+				mutable std::mutex onTimeMu;
+				std::shared_ptr<Rig> onTime{ std::make_shared<Rig>(2, VpSkeleton::Dims{ 960u, 544u }, /*renderAhead=*/2) };
+				uint64_t onTimeGen = 1;
+				FrameAnalysis::Store store;
+				EraEngine engine;
+				std::mutex gateMu;
+				std::condition_variable gateCv;
+				bool gateArmed = false;
+				bool workerInFlight = false;
+				bool gateReleased = false;
+				std::unique_ptr<CameraLink::CameraLinkCore> core;
+
+				P9AheadRig()
+				{
+					for (uint64_t seq = 1; seq <= 32; ++seq)
+					{
+						FrameAnalysis::Identity id;
+						id.seq = seq;
+						id.width = 960;
+						id.height = 544;
+						store.Begin(id, FrameAnalysis::kCamera);
+					}
+					core.reset(new CameraLink::CameraLinkCore(store));
+					CameraLink::CameraLinkSettings s;
+					s.p7Wanted = true;
+					s.p9Wanted = true;
+					s.p9LaneLead = 2;
+					s.aheadFit = true;
+					core->OnSettings(s);
+					CameraLink::TimingFacts tf;
+					tf.measuredSourceHz = 24.0;
+					core->SetTimingFacts(tf);
+					core->SetEngine(&engine);
+					core->SetAheadGrid(60, 34);
+					core->SetAheadSource(
+						[](uint64_t, float, CameraLink::AheadCopy&) { return CameraLink::AheadRefusal::NoPair; },
+						CameraLink::PairFactsProvider(),
+						[this](CameraLink::AheadCopy& c) {
+							std::unique_lock<std::mutex> lk(gateMu);
+							if (gateArmed && c.seq == 2)
+							{
+								workerInFlight = true;
+								gateCv.notify_all();
+								gateCv.wait(lk, [this]() { return gateReleased; });
+							}
+						});
+					core->AttachOnTime([this]() {
+						std::shared_ptr<Rig> snap;
+						uint64_t gen = 0;
+						{
+							std::lock_guard<std::mutex> lk(onTimeMu);
+							snap = onTime;
+							gen = onTimeGen;
+						}
+						VpSkeleton::LaneLease l;
+						if (snap)
+						{
+							l.hold = snap;
+							l.table = snap->table.get();
+							l.bytes = snap->bytes.get();
+							l.indicator = snap->indicator.get();
+							l.generation = gen;
+						}
+						return l;
+					}, "p9 test lane");
+					core->AttachGraph(bridge.table.get(), bridge.bytes.get(), bridge.indicator.get());
+				}
+
+				~P9AheadRig()
+				{
+					{
+						std::lock_guard<std::mutex> lk(gateMu);
+						gateReleased = true;
+					}
+					gateCv.notify_all();
+					if (core)
+						core->DetachGraph();
+				}
+
+				void Frame(uint64_t seq)
+				{
+					CameraLink::FramePhaseFacts f;
+					f.seq = f.renderSeq = seq;
+					core->OnFrameStart(f);
+				}
+
+				void AdvanceToNewGenerationWithoutDrain()
+				{
+					++engine.era;
+					auto next = std::make_shared<Rig>(2, dims, /*renderAhead=*/2);
+					next->indicator->Advance(VpIndicator::kContinuity, VpResync::Cause::LiveQueueReset, 1);
+					next->indicator->Seal(1);
+					{
+						std::lock_guard<std::mutex> lk(onTimeMu);
+						onTime = std::move(next);
+						++onTimeGen;
+					}
+				}
+			};
+
+			// 1. Cross-generation race: G=1 seq=2 (+24 px) is genuinely in-flight on the worker when era/resyncGen advances to G=2 (0 px).
+			{
+				P9AheadRig rig;
+				Assert::IsNotNull(rig.core->Smoother(), L"premise: p9Wanted=true created CameraSmoother");
+				rig.Frame(1);
+
+				const VpIndicator::Stamp stampG1 = rig.onTime->indicator->StampOf(1);
+				rig.bridge.PublishInputs(1);
+				Assert::IsTrue(rig.core->SubmitAheadField(makeStampedAheadField(1, 24.0, stampG1)));
+				rig.core->Worker()->WaitIdle();
+
+				{
+					std::lock_guard<std::mutex> lk(rig.gateMu);
+					rig.gateArmed = true;
+				}
+				Assert::IsTrue(rig.core->SubmitAheadCopy(makeAheadCopy(2, 24.0, stampG1)));
+				{
+					std::unique_lock<std::mutex> lk(rig.gateMu);
+					Assert::IsTrue(rig.gateCv.wait_for(lk, std::chrono::seconds(5), [&rig]() { return rig.workerInFlight; }),
+						L"worker entered ProcessJob on G=1 seq=2 ahead copy");
+				}
+
+				// Advance to G=2 WITHOUT pre-draining via WaitIdle(): reset smoother on Frame(1..2) and queue G=2 0 px frames 3..5.
+				rig.AdvanceToNewGenerationWithoutDrain();
+				rig.Frame(1);
+				rig.Frame(2);
+				rig.bridge.PublishInputs(2);   // allow late G=1 seq=2 to publish into bridge (IsPublished(o) == true) so m_activeResyncGen is tested!
+
+				// Non-anchored balanced window at seq=3..5 ({0, -3, +6}: 3*0 + 2*(-3) + 1*(+6) == 0) keeps G=2 SmoothedRecord(3)
+				// at 0.0 px when G=1 seq=2 is rejected, while keeping anchored == false so single-gen inertia > 2.0 px in control.
+				static const double kTxAfter[3] = { 0.0, -3.0, 6.0 };
+				const VpIndicator::Stamp stampG2 = rig.onTime->indicator->StampOf(3);
+				Assert::AreNotEqual(CameraLink::GenerationsOf(stampG1), CameraLink::GenerationsOf(stampG2),
+					L"premise: G=2 resyncGeneration hash differs from G=1");
+				for (uint64_t s = 3; s <= 5; ++s)
+				{
+					rig.onTime->PublishInputs(s);
+					Assert::IsTrue(rig.core->SubmitAheadField(makeStampedAheadField(s, kTxAfter[s - 3], rig.onTime->indicator->StampOf(s))));
+				}
+
+				const uint64_t bridgedBeforeRelease = rig.core->Counters().aheadBridged.load();
+				{
+					std::lock_guard<std::mutex> lk(rig.gateMu);
+					rig.gateReleased = true;
+				}
+				rig.gateCv.notify_all();
+				rig.core->Worker()->WaitIdle();
+
+				Assert::AreEqual(bridgedBeforeRelease + 1u, rig.core->Counters().aheadBridged.load(),
+					L"premise: late G=1 seq=2 published into bridge (IsPublished(o) == true), reaching OnResult smoother gate");
+				CameraLink::SmoothQueryResult qr2;
+				Assert::IsFalse(rig.core->Smoother()->Query(2, qr2),
+					L"m_activeResyncGen rejected late in-flight G=1 seq=2 record from pushing into G=2 smoother");
+
+				bool isSmoothed = false;
+				const auto sm3 = rig.core->SmoothedRecord(3, &isSmoothed);
+				Assert::IsNotNull(sm3.get(), L"G=2 SmoothedRecord(3) exists");
+				Assert::IsTrue(isSmoothed, L"G=2 seq=3 smoothed with lead 2");
+				Assert::IsTrue(std::fabs(CameraLink::ActiveParams(*sm3).h[2]) < 0.05,
+					L"G=2 SmoothedRecord(3) stays uncontaminated (|tx| < 0.05 px) after late G=1 +24 px completion");
+			}
+
+			// 2. Paired single-generation negative control: in one unbroken G=1 (+24 px at seq=1,2 -> 0 px at seq=3..5),
+			// causal smoother inertia keeps SmoothedRecord(3) tx > 2.0 px.
+			{
+				P9AheadRig ctrl;
+				ctrl.Frame(1);
+				const VpIndicator::Stamp stampG1 = ctrl.onTime->indicator->StampOf(1);
+				ctrl.bridge.PublishInputs(1);
+				Assert::IsTrue(ctrl.core->SubmitAheadField(makeStampedAheadField(1, 24.0, stampG1)));
+				ctrl.core->Worker()->WaitIdle();
+
+				static const double kTxAfter[3] = { 0.0, -3.0, 6.0 };
+				ctrl.onTime->PublishInputs(2);
+				Assert::IsTrue(ctrl.core->SubmitAheadCopy(makeAheadCopy(2, 24.0, stampG1)));
+				for (uint64_t s = 3; s <= 5; ++s)
+				{
+					ctrl.onTime->PublishInputs(s);
+					Assert::IsTrue(ctrl.core->SubmitAheadField(makeStampedAheadField(s, kTxAfter[s - 3], stampG1)));
+				}
+				ctrl.core->Worker()->WaitIdle();
+
+				bool isSmCtrl = false;
+				const auto smCtrl3 = ctrl.core->SmoothedRecord(3, &isSmCtrl);
+				Assert::IsNotNull(smCtrl3.get());
+				Assert::IsTrue(isSmCtrl);
+				Assert::IsTrue(CameraLink::ActiveParams(*smCtrl3).h[2] > 2.0,
+					L"negative control: single-generation +24 px -> 0 px retains causal smoother inertia (tx > 2.0 px)");
+			}
+		}
+
+		// GAP-05 (Batch 3, WARP GPU): PollFields / OnPostSubmitGap drops out-of-order readbacks (seq <= m_lastSubmittedSeq)
+		// without corrupting P9 SmoothedRecord, and resets producer + smoother cleanly across a forward sequence gap.
+		BEGIN_TEST_METHOD_ATTRIBUTE(PollFieldsAndPostSubmitGapDropOutOfOrderSeqAndResetP9SmootherAcrossForwardJump)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PollFieldsAndPostSubmitGapDropOutOfOrderSeqAndResetP9SmootherAcrossForwardJump)
+		{
+			WarpTestDevice fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string plLog;
+			struct LogCaptureGuard
+			{
+				WarpTestDevice& f;
+				LogCaptureGuard(WarpTestDevice& fix, std::string* s) : f(fix) { f.CaptureLog(s); }
+				~LogCaptureGuard() { f.CaptureLog(nullptr); }
+			} logGuard(fixture, &plLog);
+			pl_gpu gpu = fixture.d3d11 ? fixture.d3d11->gpu : nullptr;
+
+			auto makeSeedTex = [gpu](int w, int h, float vxSourcePx) -> pl_tex {
+				pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+					static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_HOST_READABLE));
+				Assert::IsNotNull(fmt, L"rgba32f format available on WARP");
+				std::vector<float> texels(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0.0f);
+				for (size_t i = 0; i < static_cast<size_t>(w) * static_cast<size_t>(h); ++i)
+				{
+					texels[i * 4u + 0u] = vxSourcePx;
+					texels[i * 4u + 1u] = 0.0f;
+					texels[i * 4u + 2u] = 0.5f;
+					texels[i * 4u + 3u] = 1.0f;
+				}
+				pl_tex_params tp{};
+				tp.w = w;
+				tp.h = h;
+				tp.format = fmt;
+				tp.sampleable = true;
+				tp.host_writable = true;
+				tp.host_readable = true;
+				pl_tex t = pl_tex_create(gpu, &tp);
+				Assert::IsNotNull(t);
+				pl_tex_transfer_params up{};
+				up.tex = t;
+				up.ptr = texels.data();
+				Assert::IsTrue(pl_tex_upload(gpu, &up));
+				return t;
+			};
+
+			struct TexOwner
+			{
+				pl_gpu g = nullptr;
+				pl_tex t = nullptr;
+				TexOwner(pl_gpu gpuIn, pl_tex texIn) : g(gpuIn), t(texIn) {}
+				~TexOwner() { if (g && t) pl_tex_destroy(g, &t); }
+			};
+
+			const int kW = 60, kH = 34;
+			TexOwner posFwd(gpu, makeSeedTex(kW, kH, 18.0f));
+			TexOwner posBwd(gpu, makeSeedTex(kW, kH, -18.0f));
+			TexOwner badFwd(gpu, makeSeedTex(kW, kH, -50.0f));
+			TexOwner badBwd(gpu, makeSeedTex(kW, kH, 50.0f));
+			TexOwner zeroFwd(gpu, makeSeedTex(kW, kH, 0.0f));
+			TexOwner zeroBwd(gpu, makeSeedTex(kW, kH, 0.0f));
+
+			struct ScriptedSeedEngine : VpMotion::IVectorEngine
+			{
+				struct Step
+				{
+					uint64_t deliveredSeq = 0;
+					pl_tex fwd = nullptr;
+					pl_tex bwd = nullptr;
+					VpIndicator::Stamp stamp;
+				};
+				uint64_t latest = 0;
+				std::vector<Step> steps;
+				uint64_t LatestVerifiedFieldSeq() const override { return latest; }
+				uint64_t FieldEra() const override { return 1; }
+				bool FieldOf(uint64_t, VpMotion::VerifiedField&) const override { return false; }
+				float FieldScale() const override { return 1.0f; }
+				bool SeedFieldOf(uint64_t s, VpMotion::SeedField& out) const override
+				{
+					out = VpMotion::SeedField();
+					if (s == 0 || s > steps.size())
+						return false;
+					const Step& st = steps[s - 1];
+					out.seq = st.deliveredSeq;
+					out.pairFrom = st.deliveredSeq - 1;
+					out.pairTo = st.deliveredSeq;
+					out.fwd = st.fwd;
+					out.bwd = st.bwd;
+					out.gridW = 60;
+					out.gridH = 34;
+					out.blockSize = 16;
+					out.scaleToSourcePx = 1.0f;
+					out.sourceGridW = 60;
+					out.sourceGridH = 34;
+					out.sadTrustMax = 3.0f;
+					out.weightPenalty = 6.0f;
+					out.consistencyPx = 1.5f;
+					out.stamp = st.stamp;
+					return true;
+				}
+				bool GlobalFromEngine() const override { return false; }
+				bool EngineGlobal(uint64_t, VpMotion::GlobalVec&) const override { return false; }
+				bool PairSpansSlip(uint64_t, uint64_t) const override { return false; }
+				bool FlowIsCpuResident() const override { return false; }
+				bool FlowOf(uint64_t, VpMotion::FlowView&) const override { return false; }
+				void SetPreEstimateHook(VpMotion::IPreEstimateHook*) override {}
+			} eng;
+
+			FrameAnalysis::Store store;
+			for (uint64_t seq = 1; seq <= 32; ++seq)
+			{
+				FrameAnalysis::Identity id;
+				id.seq = seq;
+				id.width = 960;
+				id.height = 544;
+				store.Begin(id, FrameAnalysis::kCamera);
+			}
+			Rig lane(2, { 960u, 544u }, /*renderAhead=*/16);
+			CameraLink::CameraLinkCore core(store);
+			struct CoreCleanup
+			{
+				CameraLink::CameraLinkCore& c;
+				~CoreCleanup() { c.OnGpuReleased(); c.DetachGraph(); }
+			} cleanup{ core };
+
+			CameraLink::CameraLinkSettings s;
+			s.p7Wanted = true;
+			s.p9Wanted = true;
+			s.p9LaneLead = 2;
+			s.aheadFit = false;
+			s.deterministic = false;
+			core.OnSettings(s);
+			CameraLink::TimingFacts tf;
+			tf.measuredSourceHz = 24.0;
+			core.SetTimingFacts(tf);
+			const int readerId = core.RegisterReader(*lane.indicator);
+			Assert::IsTrue(readerId >= 0);
+			core.SetEngine(&eng);
+			core.AttachGraph(lane.table.get(), lane.bytes.get(), lane.indicator.get());
+			core.OnGpuCreated(gpu, fixture.log);
+
+			auto waitD3d11ImmediateRetire = [gpu]() {
+				pl_gpu_finish(gpu);
+				if (pl_d3d11 d = pl_d3d11_get(gpu))
+				{
+					ID3D11DeviceContext* imm = nullptr;
+					d->device->GetImmediateContext(&imm);
+					if (imm)
+					{
+						D3D11_QUERY_DESC qd{};
+						qd.Query = D3D11_QUERY_EVENT;
+						ID3D11Query* q = nullptr;
+						if (SUCCEEDED(d->device->CreateQuery(&qd, &q)) && q)
+						{
+							imm->End(q);
+							imm->Flush();
+							BOOL done = FALSE;
+							for (int i = 0; i < 2000; ++i)
+							{
+								if (imm->GetData(q, &done, sizeof(done), 0) == S_OK && done)
+									break;
+								std::this_thread::sleep_for(std::chrono::milliseconds(1));
+							}
+							q->Release();
+						}
+						imm->Release();
+					}
+				}
+			};
+
+			auto pumpStep = [&](uint64_t deliveredSeq, pl_tex fwd, pl_tex bwd, bool publishLaneInputs, bool expectFit) {
+				if (publishLaneInputs)
+					lane.PublishInputs(deliveredSeq);
+				const uint64_t fittedBefore = core.Counters().fitted.load();
+				eng.steps.push_back({ deliveredSeq, fwd, bwd, lane.indicator->StampOf(deliveredSeq) });
+				eng.latest = static_cast<uint64_t>(eng.steps.size());
+				CameraLink::FramePhaseFacts f;
+				f.seq = f.renderSeq = deliveredSeq;
+				core.OnFrameStart(f);
+				waitD3d11ImmediateRetire();
+				core.OnPostSubmitGap();
+				core.Worker()->WaitIdle();
+				if (expectFit)
+				{
+					for (int i = 0; i < 200 && core.Counters().fitted.load() == fittedBefore; ++i)
+					{
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+						core.OnPostSubmitGap();
+						core.Worker()->WaitIdle();
+					}
+				}
+				else
+				{
+					// Ensure the D3D11 readback slot actually polled to Ready and entered SubmitReady (proving the drop guard ran).
+					for (int i = 0; i < 5; ++i)
+					{
+						core.OnPostSubmitGap();
+						core.Worker()->WaitIdle();
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					}
+				}
+			};
+
+			// 1. In-order seq = 1, 2, 3, 4 (+18 px): with p9LaneLead = 2 (newest >= seq + 2), seq = 2 settles at +18 px.
+			pumpStep(1, posFwd.t, posBwd.t, true, true);
+			pumpStep(2, posFwd.t, posBwd.t, true, true);
+			pumpStep(3, posFwd.t, posBwd.t, true, true);
+			pumpStep(4, posFwd.t, posBwd.t, true, true);
+
+			bool sm2 = false;
+			const auto rec2Before = core.SmoothedRecord(2, &sm2);
+			Assert::IsNotNull(rec2Before.get());
+			Assert::IsTrue(sm2);
+			Assert::IsTrue(std::fabs(CameraLink::ActiveParams(*rec2Before).h[2] - 18.0) < 0.75,
+				L"premise: seq=2 smoothed record tracks +18 px pan");
+			const uint64_t publishedBeforeDup = core.Counters().published.load();
+
+			// 2. Out-of-order seq = 2 (-50 px) arriving after seq = 4: SubmitReady drops seq <= m_lastSubmittedSeq!
+			pumpStep(2, badFwd.t, badBwd.t, false, false);
+			Assert::AreEqual(publishedBeforeDup, core.Counters().published.load(),
+				L"out-of-order seq=2 readback is dropped by seq <= m_lastSubmittedSeq before worker submission");
+			const auto rec2After = core.SmoothedRecord(2, &sm2);
+			Assert::IsNotNull(rec2After.get());
+			Assert::IsTrue(std::fabs(CameraLink::ActiveParams(*rec2After).h[2] - 18.0) < 0.75,
+				L"dropped out-of-order -50 px readback never corrupts P9 smoothed record");
+
+			// 3. Forward jump + continuity reset to seq = 10..12 (0 px): NoteReset + m_smootherResetPending clear +18 px inertia.
+			const uint64_t resetsBeforeGap = core.Counters().resets.load();
+			lane.indicator->Advance(VpIndicator::kContinuity, VpResync::Cause::LiveQueueReset, 10);
+			lane.indicator->Seal(10);
+			lane.indicator->Observe(10);
+			pumpStep(10, zeroFwd.t, zeroBwd.t, true, true);
+			pumpStep(11, zeroFwd.t, zeroBwd.t, true, true);
+			pumpStep(12, zeroFwd.t, zeroBwd.t, true, true);
+
+			Assert::IsTrue(core.Counters().resets.load() > resetsBeforeGap,
+				L"forward gap seq 4 -> 10 triggered NoteReset on CameraFitProducer");
+			bool sm10 = false;
+			const auto rec10 = core.SmoothedRecord(10, &sm10);
+			Assert::IsNotNull(rec10.get());
+			Assert::IsTrue(sm10);
+			Assert::IsTrue(std::fabs(CameraLink::ActiveParams(*rec10).h[2]) < 0.05,
+				L"forward jump + m_smootherResetPending resets P9 smoother cleanly (|tx(10)| < 0.05 px)");
+
+			AssertCleanLibplaceboLog(plLog);
 		}
 	};
 }

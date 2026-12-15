@@ -259,6 +259,7 @@ namespace
 	public:
 		void Start()
 		{
+			Stop();
 			stop_ = false;
 			t0_ = std::chrono::steady_clock::now();
 			thread_ = std::thread([this]() {
@@ -333,11 +334,11 @@ namespace
 		~FoClockSampler() { Stop(); }
 
 	private:
-		std::thread thread_;
 		std::atomic<bool> stop_{ false };
 		std::mutex mutex_;
 		std::vector<FoClockSample> all_;
 		std::chrono::steady_clock::time_point t0_;
+		std::thread thread_;
 	};
 
 	// A render-like GPU load on its own device (the live player's renderer keeps the GPU at load clocks; the add-on alone
@@ -345,8 +346,14 @@ namespace
 	class FoGpuLoad
 	{
 	public:
+		FoGpuLoad() = default;
+		FoGpuLoad(const FoGpuLoad&) = delete;
+		FoGpuLoad& operator=(const FoGpuLoad&) = delete;
+
 		bool Start(int w, int h)
 		{
+			Stop();
+			queryFailed_.store(false, std::memory_order_release);
 			device_ = FoNvidiaDevice(&ctx_);
 			if (!device_)
 				return false;
@@ -358,41 +365,80 @@ namespace
 			d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
 			d.SampleDesc.Count = 1;
 			d.Usage = D3D11_USAGE_DEFAULT;
-			if (FAILED(device_->CreateTexture2D(&d, nullptr, a_.GetAddressOf())) || FAILED(device_->CreateTexture2D(&d, nullptr, b_.GetAddressOf())))
+			if (FAILED(device_->CreateTexture2D(&d, nullptr, a_.ReleaseAndGetAddressOf())) ||
+				FAILED(device_->CreateTexture2D(&d, nullptr, b_.ReleaseAndGetAddressOf())))
+			{
+				Stop();
 				return false;
+			}
 			D3D11_QUERY_DESC q{ D3D11_QUERY_EVENT, 0 };
-			if (FAILED(device_->CreateQuery(&q, query_.GetAddressOf())))
+			if (FAILED(device_->CreateQuery(&q, query_.ReleaseAndGetAddressOf())))
+			{
+				Stop();
 				return false;
-			stop_ = false;
+			}
+			stop_.store(false, std::memory_order_release);
 			thread_ = std::thread([this]() {
-				while (!stop_)
+				while (!stop_.load(std::memory_order_acquire))
 				{
 					for (int i = 0; i < 8; ++i)
 						ctx_->CopyResource((i & 1) ? a_.Get() : b_.Get(), (i & 1) ? b_.Get() : a_.Get());
 					ctx_->End(query_.Get());
 					ctx_->Flush();
 					BOOL done = FALSE;
-					while (!stop_ && ctx_->GetData(query_.Get(), &done, sizeof(done), 0) != S_OK)
+					const auto qDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+					while (!stop_.load(std::memory_order_acquire))
+					{
+						const HRESULT hr = ctx_->GetData(query_.Get(), &done, sizeof(done), 0);
+						if (hr == S_OK)
+							break;
+						if (FAILED(hr) || std::chrono::steady_clock::now() >= qDeadline)
+						{
+							queryFailed_.store(true, std::memory_order_release);
+							stop_.store(true, std::memory_order_release);
+							break;
+						}
 						std::this_thread::yield();
+					}
 				}
 			});
 			return true;
 		}
 		void Stop()
 		{
-			stop_ = true;
+			stop_.store(true, std::memory_order_release);
 			if (thread_.joinable())
 				thread_.join();
+			query_.Reset();
+			b_.Reset();
+			a_.Reset();
+			ctx_.Reset();
+			device_.Reset();
 		}
+		bool QueryFailed() const { return queryFailed_.load(std::memory_order_acquire); }
 		~FoGpuLoad() { Stop(); }
 
 	private:
+		struct ThreadJoiner
+		{
+			std::atomic<bool>& stop;
+			std::thread& thread;
+			~ThreadJoiner()
+			{
+				stop.store(true, std::memory_order_release);
+				if (thread.joinable())
+					thread.join();
+			}
+		};
+
 		Microsoft::WRL::ComPtr<ID3D11Device> device_;
 		Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx_;
 		Microsoft::WRL::ComPtr<ID3D11Texture2D> a_, b_;
 		Microsoft::WRL::ComPtr<ID3D11Query> query_;
-		std::thread thread_;
 		std::atomic<bool> stop_{ false };
+		std::atomic<bool> queryFailed_{ false };
+		std::thread thread_;
+		ThreadJoiner joiner_{ stop_, thread_ };
 	};
 
 	const char* FoState(FastObjects::ValidityState s)
@@ -578,7 +624,7 @@ namespace VideoProcessorTest
 			std::vector<float> half[3], cbH[3], crH[3];
 			std::shared_ptr<const CameraModel::CameraMotion> rec[3];   // rec[k] = pair (k-1 -> k) of the frame in that ring slot
 			std::vector<double> stageMs, resolveMs;
-			int pairsFitted = 0, pairsUsable = 0, framesWritten = 0;
+			int pairsFitted = 0, pairsUsable = 0, framesWritten = 0, truthMatchedFrames = 0;
 			const double pairWaitLimitSec = 20.0;
 
 			for (int k = 0; k < maxFrames; ++k)
@@ -783,6 +829,8 @@ namespace VideoProcessorTest
 							nbRad = stageA.blobs[i].radiusPx;
 						}
 					}
+					if (nbDist >= 0.0 && nbDist <= std::max(16.0, 4.0 * t.r))
+						++truthMatchedFrames;
 					stage << n << ',' << t.x << ',' << t.y << ',' << t.r << ',' << tn.x << ',' << tn.y << ',' << (tnVis ? 1 : 0) << ','
 						<< (r.camPrevUsable ? 1 : 0) << ',' << (r.camNextUsable ? 1 : 0) << ',' << shDx << ',' << shDy << ',' << r.camSigmaPx << ','
 						<< (siOk ? 1 : 0) << ',' << siDx << ',' << siDy << ',' << fb.camSigmaPx << ','
@@ -821,6 +869,10 @@ namespace VideoProcessorTest
 				FoPercentile(stageMs, 0.5), FoPercentile(stageMs, 0.95));
 			Logger::WriteMessage(line);
 			Assert::IsTrue(framesWritten > 0, L"the clip gave no resolved frames");
+			if (useShared)
+				Assert::IsTrue(pairsUsable > 0, L"shared camera path must yield at least one usable pair");
+			if (!truth.empty())
+				Assert::IsTrue(truthMatchedFrames > 0, L"truth evaluation must detect at least one truth-matched blob");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(FastObjectsWholePathCost)
@@ -877,6 +929,42 @@ namespace VideoProcessorTest
 				std::string why;
 				Assert::IsTrue(gpu.Init(device.Get(), &why));
 				gpu.EnableTiming(true);
+				// Same-rig 0-ball static-scene negative control: static frames must emit 0 active cells and 0 valid tracks.
+				{
+					FastObjectSynth::SceneRecipe staticRecipe = r;
+					staticRecipe.numFrames = 4;
+					staticRecipe.camPanVxPxFrame = 0.0;
+					staticRecipe.grainSigma = 0.0;
+					staticRecipe.balls.clear();
+					const FastObjectSynth::SynthSequence staticSeq = FastObjectSynth::RenderSequence(staticRecipe);
+					FastObjects::FastObjectGpuUploader staticUp;
+					Assert::IsTrue(staticUp.Init(device.Get(), &why));
+					FastObjects::FastObjectTracker staticTracker;
+					std::unique_ptr<FastObjects::GpuReadbackResult> staticRb(new FastObjects::GpuReadbackResult());
+					for (int sf = 0; sf < 2; ++sf)
+					{
+						FastObjects::TrackerFrameInput sin = FastObjectSynth::BuildTrackerFrameInput(staticSeq, sf + 1, false);
+						sin.frameIndex = static_cast<uint64_t>(sf);
+						sin.timestampSec = sf / 60.0;
+						sin.dtFromPrevSec = 1.0 / 60.0;
+						FastObjects::GpuResidualInput sgin;
+						Assert::IsTrue(staticUp.Upload(ctx.Get(), cfg, sin.residual, sgin, &why));
+						sgin.dtFromPrevSec = 1.0 / 60.0;
+						Assert::IsTrue(gpu.RunSync(ctx.Get(), cfg, sgin, *staticRb, sin.frameIndex));
+						Assert::AreEqual(FastObjects::AbstainReason::None, staticRb->abstainReason,
+							L"0-ball static negative control must not abstain");
+						Assert::AreEqual(0u, staticRb->totalActiveCells,
+							L"0-ball static negative control must produce 0 active cells on the benchmark rig");
+						FastObjects::ResidualOutput staticStageA;
+						staticTracker.PushFrameFromGpu(cfg, sin, *staticRb, sin.frameIndex, &staticStageA);
+						Assert::AreEqual(0u, staticStageA.blobCount);
+					}
+					FastObjects::FastObjectTrackSet staticTs;
+					staticTracker.ResolveAt(cfg, 0u, nullptr, staticTs);
+					Assert::AreEqual(0u, staticTs.diag.validTracks,
+						L"0-ball static negative control must produce 0 valid tracks on the benchmark rig");
+					gpu.ResetMadState();
+				}
 				// The planes are uploaded ONCE per rendered frame (in production P1 already lives on the GPU): the timed loop is the
 				// GPU pass + readback + CPU extraction + Stage B only, back to back.
 				const int span = static_cast<int>(seq.frames.size()) - 2;
@@ -899,6 +987,7 @@ namespace VideoProcessorTest
 				struct Win { std::vector<double> up, gpu, sync, cpu, tot, clk; std::vector<int> ps; };
 				Win win;
 				const char* winName = "cold";
+				size_t recordedIters = 0u, validTimingIters = 0u, validTrackIters = 0u;
 				auto runOne = [&](int iter, bool record) {
 					// Ping-pong through the rendered frames so the content stays a continuous trajectory.
 					const int phase = iter % (2 * span);
@@ -910,16 +999,24 @@ namespace VideoProcessorTest
 					const FastObjects::GpuResidualInput& gin = gins[static_cast<size_t>(fi - 1)];
 					const auto s0 = std::chrono::steady_clock::now();
 					Assert::IsTrue(gpu.RunSync(ctx.Get(), cfg, gin, *rb, in.frameIndex));
+					Assert::AreEqual(FastObjects::AbstainReason::None, rb->abstainReason,
+						L"synthetic moving-ball benchmark frame must not abstain");
 					const auto c0 = std::chrono::steady_clock::now();
 					FastObjects::ResidualOutput stageA;
 					tracker.PushFrameFromGpu(cfg, in, *rb, in.frameIndex, &stageA);
 					FastObjects::FastObjectTrackSet ts;
 					if (iter > 0)
 						tracker.ResolveAt(cfg, in.frameIndex - 1u, nullptr, ts);
+					if (iter >= 4 && ts.diag.validTracks >= 1u)
+						++validTrackIters;
 					const auto c1 = std::chrono::steady_clock::now();
 					if (!record) return;
+					++recordedIters;
 					const FoClockSample cs = clocks.Latest();
-					const double g = rb->timing.valid ? rb->timing.gpuMs : -1.0;
+					const bool timingOk = rb->timing.valid && std::isfinite(rb->timing.gpuMs) && rb->timing.gpuMs > 0.0;
+					if (timingOk)
+						++validTimingIters;
+					const double g = timingOk ? rb->timing.gpuMs : -1.0;
 					const double syncMs = std::chrono::duration<double, std::milli>(c0 - s0).count();
 					const double cpuMs = std::chrono::duration<double, std::milli>(c1 - c0).count();
 					const double totMs = std::chrono::duration<double, std::milli>(c1 - s0).count();
@@ -957,9 +1054,20 @@ namespace VideoProcessorTest
 				};
 				int iter = 0;
 				if (loaded)
+				{
 					Assert::IsTrue(load.Start(3840, 2160), L"the render-like load started");
+				}
 				else
-					std::this_thread::sleep_for(std::chrono::seconds(3));   // let the clocks drop: the COLD window starts from idle
+				{
+					// Poll for idle clock settle (bounded <= 3 s ceiling, exits early once clocks stabilize).
+					const auto idleDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+					const size_t idleSamplesStart = clocks.Count();
+					while (std::chrono::steady_clock::now() < idleDeadline &&
+						!(clocks.Count() >= idleSamplesStart + 3 && clocks.Settled(3, 0.03)))
+					{
+						std::this_thread::sleep_for(std::chrono::milliseconds(50));
+					}
+				}
 				winName = "cold";
 				for (int i = 0; i < coldN; ++i) runOne(iter++, true);
 				flush();
@@ -977,6 +1085,10 @@ namespace VideoProcessorTest
 				winName = "steady";
 				for (int i = 0; i < steady; ++i) runOne(iter++, true);
 				flush();
+				Assert::IsTrue(recordedIters > 0u && validTimingIters * 10u >= recordedIters * 9u,
+					L"at least 90% of recorded benchmark iterations must produce valid positive GPU timestamps");
+				Assert::IsTrue(validTrackIters > 0u,
+					L"synthetic moving-ball benchmark must lock at least one Valid track");
 
 				// The production pipelining (FastObjectGpu's 3-slot ring, audit L1): Submit frame i, Collect frame i - 2, then the
 				// tracker ingests frame i - 2 and resolves frame i - 3 (look-ahead). Per frame: the CPU time the render thread spends
@@ -1027,6 +1139,7 @@ namespace VideoProcessorTest
 							<< ',' << row.v->size() << ',' << FoPercentile(clk, 0.5) << ",-1,P-1," << (settledFlag ? 1 : 0) << '\n';
 				}
 				load.Stop();
+				Assert::IsFalse(load.QueryFailed(), L"FoGpuLoad D3D11 event query must not fail or time out");
 			}
 			clocks.Stop();
 			{

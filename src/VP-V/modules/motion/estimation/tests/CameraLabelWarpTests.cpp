@@ -18,6 +18,15 @@ namespace VideoProcessorTest
 {
 	namespace
 	{
+		struct ScopedPlLogCapture
+		{
+			TargetLutGpuFixture& f;
+			ScopedPlLogCapture(TargetLutGpuFixture& fx, std::string* s) : f(fx) { f.CaptureLog(s); }
+			ScopedPlLogCapture(const ScopedPlLogCapture&) = delete;
+			ScopedPlLogCapture& operator=(const ScopedPlLogCapture&) = delete;
+			~ScopedPlLogCapture() { f.CaptureLog(nullptr); }
+		};
+
 		std::vector<float> Download(pl_gpu gpu, pl_tex tex, int w, int h)
 		{
 			std::vector<float> v(static_cast<size_t>(w) * h * 4, -1.0f);
@@ -56,6 +65,8 @@ namespace VideoProcessorTest
 			using namespace CameraGpuSupport;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string plLog;
+			ScopedPlLogCapture logScope(fixture, &plLog);
 			pl_gpu gpu = fixture.Gpu();
 			const Scenario s = MakeScenario("pan+object", CameraSynth::PanModel(12.3, -4.7), 4);
 			s.field->AddObject(100, 60, 6, 4, -20, 15);
@@ -80,6 +91,7 @@ namespace VideoProcessorTest
 				for (size_t i = 0; i < got.size(); ++i)
 					Assert::IsTrue(got[i] == expect[i], L"texel differs");
 			}
+			AssertCleanLibplaceboLog(plLog, "UploadedTextureReadsBackExactlyAsTheCpuAccessorReads");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(ComputeModeMatchesTheMirrorOutsideNearThresholdBand)
@@ -90,6 +102,8 @@ namespace VideoProcessorTest
 			using namespace CameraGpuSupport;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string plLog;
+			ScopedPlLogCapture logScope(fixture, &plLog);
 			pl_gpu gpu = fixture.Gpu();
 			const Scenario s = MakeScenario("pan", CameraSynth::PanModel(12.3, -4.7), 4);
 			CameraModel::Config cfg;
@@ -115,6 +129,7 @@ namespace VideoProcessorTest
 				if (CameraModel::CodeLabel(got[i * 4 + 3]) != CameraModel::CodeLabel(mirror[i * 4 + 3]) && !band[i])
 					++outside;
 			Assert::AreEqual(size_t(0), outside, L"GPU label differs from the mirror away from a tie");
+			AssertCleanLibplaceboLog(plLog, "ComputeModeMatchesTheMirrorOutsideNearThresholdBand");
 		}
 
 		// GEM-129 (AB1#1): Compute mode refuses any incompatible field/blocks grid, non-integer scale,
@@ -128,6 +143,8 @@ namespace VideoProcessorTest
 			using namespace CameraGpuSupport;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string plLog;
+			ScopedPlLogCapture logScope(fixture, &plLog);
 			pl_gpu gpu = fixture.Gpu();
 
 			CameraModel::Config cfg;
@@ -208,6 +225,7 @@ namespace VideoProcessorTest
 			Assert::IsNotNull(tex);
 			Assert::AreEqual(120, tex->params.w);
 			Assert::AreEqual(68, tex->params.h);
+			AssertCleanLibplaceboLog(plLog, "ComputeModeRefusesGridMismatchAndCountsEachFailure");
 		}
 
 		// GEM-129 (AB1#1): 8-px native AheadFit field (240x135, blockSize=8) with a 16-px consumer record
@@ -221,6 +239,8 @@ namespace VideoProcessorTest
 			using namespace CameraGpuSupport;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string plLog;
+			ScopedPlLogCapture logScope(fixture, &plLog);
 			pl_gpu gpu = fixture.Gpu();
 
 			CameraSynth::GridSpec g8;
@@ -323,6 +343,7 @@ namespace VideoProcessorTest
 			const CameraLink::FieldCopy badWidth = UniformFieldCopy(238, 135, 8.0, 12.3f, -4.7f, 5);
 			Assert::IsFalse(prod.Produce(*recGpu16, &badWidth, t1), L"broken regrid width refused");
 			Assert::AreEqual<uint64_t>(1u, prod.GridMismatchCount(), L"broken regrid counted as grid mismatch");
+			AssertCleanLibplaceboLog(plLog, "ComputeModeRegrids8PxAheadFitTo16PxConsumerAndMatchesCpuBitForBit");
 		}
 
 		// GEM-129 (AB1#1): MakeLabelConstants honors rec.blocks->absThresholdPx (preserving R2F-raised thresholds)
@@ -336,6 +357,8 @@ namespace VideoProcessorTest
 			using namespace CameraGpuSupport;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string plLog;
+			ScopedPlLogCapture logScope(fixture, &plLog);
 			pl_gpu gpu = fixture.Gpu();
 
 			// ---- Part A: Controlled R2F absThresholdPx = 1.25f with 0.95 px residual (between nominal 0.75 and 1.25) ----
@@ -547,6 +570,144 @@ namespace VideoProcessorTest
 			Assert::AreEqual(size_t(0), mismatchesWithR2f, L"GPU compute matches CPU Labels() on real R2F-raised frame");
 			Assert::IsTrue(falseObjectsWithoutR2f > 50,
 				L"negative control: dropping both rec.blocks->absThresholdPx and rec.absThresholdPx mislabels >50 real R2F camera blocks as Object");
+			AssertCleanLibplaceboLog(plLog, "MakeLabelConstantsHonorsR2fAndQuantumThresholdsWithNegativeControl");
+		}
+
+		// GAP-04 (Batch 3): CameraLabelProducer(LabelMode::Compute) delegates BOTH FlashBridged (bridged == true)
+		// and PostCutSeeded (seededFromNext == true) records to ProduceUpload so corrupted cross-cut / flash flow
+		// is never compared against the synthetic camera model, whereas clearing bridged/seededFromNext mislabels
+		// active blocks as Label::Object.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ComputeModeDelegatesFlashBridgedAndPostCutSeededToUploadWithNegativeControl)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ComputeModeDelegatesFlashBridgedAndPostCutSeededToUploadWithNegativeControl)
+		{
+			using namespace CameraGpuSupport;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string plLog;
+			ScopedPlLogCapture logScope(fixture, &plLog);
+			pl_gpu gpu = fixture.Gpu();
+
+			CameraSynth::GridSpec g;
+			g.w = 60; g.h = 34; g.blockSize = 16.0;
+			const CameraModel::Params pan = CameraSynth::PanModel(10.0, -4.0);
+
+			CameraModel::Config cfg;
+			cfg.cpuLabels = false;
+			const CameraLink::FieldCopy corruptField = UniformFieldCopy(g.w, g.h, 16.0, 999.0f, 999.0f, 2);
+			CameraLink::CameraLabelProducer prod(fixture.Log(), gpu, CameraLink::LabelMode::Compute, 4, 1, cfg, true);
+
+			// ---- Part A: FlashBridged (bridged == true, labelsOnGpu == false) ----
+			{
+				CameraModel::Fitter fitter(cfg);
+				CameraSynth::Field fPrev(g);
+				fPrev.FromModel(pan);
+				fPrev.AddBars(3, 3);
+				Assert::IsTrue(fitter.Fit(fPrev.Input(PairSeconds(), 1)).valid);
+
+				CameraSynth::Field fAfter(g);
+				fAfter.FromModel(pan);
+				fAfter.AddBars(3, 3);
+				const CameraModel::PairInput inAfter = fAfter.Input(PairSeconds(), 3);
+
+				CameraSynth::Field fFlash(g);
+				fFlash.FromModel(CameraSynth::PanModel(999.0, 999.0));
+				fFlash.AddBars(3, 3);
+				fFlash.AddTextTiles(10, 10, 4, 3, 29);
+				CameraModel::PairInput inFlash = fFlash.Input(PairSeconds(), 2);
+				inFlash.flash = true;
+				inFlash.next = &inAfter;
+
+				const CameraModel::CameraMotion rFlash = fitter.Fit(inFlash);
+				Assert::IsTrue(rFlash.valid && rFlash.bridged && !rFlash.labelsOnGpu && rFlash.blocks != nullptr);
+
+				CameraLink::LabelTarget t0, t1;
+				t0.live = false; t0.index = 0;
+				t1.live = false; t1.index = 1;
+				Assert::IsTrue(prod.Produce(rFlash, &corruptField, t0), L"Compute delegates FlashBridged to Upload");
+				const std::vector<float> gotBridged = Download(gpu, prod.TextureOf(t0), g.w, g.h);
+
+				CameraModel::CameraMotion rNoBridge = rFlash;
+				rNoBridge.bridged = false;
+				rNoBridge.seededFromNext = false;
+				Assert::IsTrue(prod.Produce(rNoBridge, &corruptField, t1), L"Negative control runs compute on +999 px flash flow");
+				const std::vector<float> gotCorrupt = Download(gpu, prod.TextureOf(t1), g.w, g.h);
+
+				size_t activeChecked = 0, activeObjectCorrupt = 0;
+				for (int by = 4; by < g.h - 4; ++by)
+					for (int bx = 2; bx < g.w - 2; ++bx)
+					{
+						const size_t i = static_cast<size_t>(by) * g.w + bx;
+						if (rFlash.blocks->excluded[i] != 0)
+							continue;
+						++activeChecked;
+						Assert::AreEqual(static_cast<int>(CameraModel::Label::Camera), CameraModel::CodeLabel(gotBridged[i * 4 + 3]));
+						if (CameraModel::CodeLabel(gotCorrupt[i * 4 + 3]) == static_cast<int>(CameraModel::Label::Object))
+							++activeObjectCorrupt;
+					}
+				Assert::IsTrue(activeChecked > 1000);
+				Assert::AreEqual(activeChecked, activeObjectCorrupt,
+					L"negative control: clearing bridged=false mislabels 100% of active blocks as Object");
+				Assert::AreEqual(static_cast<int>(CameraModel::Label::Overlay),
+					CameraModel::CodeLabel(gotBridged[(static_cast<size_t>(1) * g.w + 30) * 4 + 3]));
+				Assert::AreEqual(static_cast<int>(CameraModel::Label::Overlay),
+					CameraModel::CodeLabel(gotBridged[(static_cast<size_t>(11) * g.w + 11) * 4 + 3]));
+			}
+
+			// ---- Part B: PostCutSeeded (seededFromNext == true, labelsOnGpu == false, dtRatio = 0.5, moving object) ----
+			{
+				CameraModel::Fitter fitter(cfg);
+				CameraSynth::Field fPrev(g);
+				fPrev.FromModel(pan);
+				fPrev.AddBars(3, 3);
+				Assert::IsTrue(fitter.Fit(fPrev.Input(PairSeconds(), 1)).valid);
+
+				CameraSynth::Field fNext(g);
+				fNext.FromModel(pan);
+				fNext.AddBars(3, 3);
+				fNext.AddTextTiles(10, 10, 4, 3, 19);
+				fNext.AddObject(24, 14, 8, 6, -15.0, 8.0);
+				const CameraModel::PairInput inNext = fNext.Input(PairSeconds(), 3);
+
+				CameraSynth::Field fCut(g);
+				fCut.FromModel(CameraSynth::PanModel(999.0, 999.0));
+				fCut.AddBars(3, 3);
+				fCut.AddTextTiles(10, 10, 4, 3, 19);
+				CameraModel::PairInput inCut = fCut.Input(0.5 * PairSeconds(), 2);
+				inCut.cut = true;
+				inCut.next = &inNext;
+
+				const CameraModel::CameraMotion rSeed = fitter.Fit(inCut);
+				Assert::IsTrue(rSeed.valid && rSeed.seededFromNext && !rSeed.labelsOnGpu && rSeed.blocks != nullptr);
+
+				CameraLink::LabelTarget t2, t3;
+				t2.live = false; t2.index = 2;
+				t3.live = false; t3.index = 3;
+				Assert::IsTrue(prod.Produce(rSeed, &corruptField, t2), L"Compute delegates PostCutSeeded to Upload");
+				const std::vector<float> gotSeeded = Download(gpu, prod.TextureOf(t2), g.w, g.h);
+
+				CameraModel::CameraMotion rNoSeed = rSeed;
+				rNoSeed.seededFromNext = false;
+				rNoSeed.bridged = false;
+				Assert::IsTrue(prod.Produce(rNoSeed, &corruptField, t3), L"Negative control runs compute on +999 px cut flow");
+				const std::vector<float> gotSeedCorrupt = Download(gpu, prod.TextureOf(t3), g.w, g.h);
+
+				const size_t camIdx = static_cast<size_t>(16) * g.w + 45;
+				const size_t objIdx = static_cast<size_t>(16) * g.w + 27;
+				const size_t barIdx = static_cast<size_t>(1) * g.w + 30;
+				Assert::AreEqual(static_cast<int>(CameraModel::Label::Camera), CameraModel::CodeLabel(gotSeeded[camIdx * 4 + 3]),
+					L"PostCutSeeded active camera block reads back Camera despite +999 px cut flow");
+				Assert::AreEqual(5.0f, gotSeeded[camIdx * 4 + 0], 0.25f, L"PostCutSeeded uploaded texel preserves dtRatio=0.5 modelX");
+				Assert::AreEqual(-2.0f, gotSeeded[camIdx * 4 + 1], 0.25f, L"PostCutSeeded uploaded texel preserves dtRatio=0.5 modelY");
+				Assert::AreEqual(static_cast<int>(CameraModel::Label::Object), CameraModel::CodeLabel(gotSeeded[objIdx * 4 + 3]),
+					L"PostCutSeeded moving object block from in.next reads back Object");
+				Assert::AreEqual(static_cast<int>(CameraModel::Label::Overlay), CameraModel::CodeLabel(gotSeeded[barIdx * 4 + 3]),
+					L"PostCutSeeded letterbox bar reads back Overlay");
+				Assert::AreEqual(static_cast<int>(CameraModel::Label::Object), CameraModel::CodeLabel(gotSeedCorrupt[camIdx * 4 + 3]),
+					L"negative control: clearing seededFromNext=false mislabels active camera block as Object");
+			}
+			AssertCleanLibplaceboLog(plLog, "ComputeModeDelegatesFlashBridgedAndPostCutSeededToUploadWithNegativeControl");
 		}
 	};
 }

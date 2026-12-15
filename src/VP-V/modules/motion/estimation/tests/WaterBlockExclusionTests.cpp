@@ -2033,5 +2033,85 @@ namespace VideoProcessorTest
 					L"non-finite prevCameraModel keeps rigid land unflagged");
 			}
 		}
+
+		// GAP-16 (Batch 3): Post-water borderSupportOk (GlobalModelFit.cpp:3813-3856) vetoes a dominant boat (+10, 0)
+		// over choppy water that touches opposite X borders thinly (satisfying oppositeBorderSpan and all 4 quadrants)
+		// while failing inlRingMass >= borderVetoRatio * preWaterRingMass against the rigid sky border ring,
+		// whereas same-input negative control borderVetoRatio = 0.0 genuinely locks onto the +10 px boat!
+		BEGIN_TEST_METHOD_ATTRIBUTE(PostWaterBorderSupportVetoRejectsOppositeSpanBoatWhileZeroRatioControlLocksOntoBoat)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PostWaterBorderSupportVetoRejectsOppositeSpanBoatWhileZeroRatioControlLocksOntoBoat)
+		{
+			SyntheticGrid g(32, 18);   // ringX = 4 (bx < 4 or bx >= 28), ringY = 2 (by < 2 or by >= 16), preWaterRingMass = 240
+			auto fillScene = [&](uint64_t seq) {
+				for (int by = 0; by < g.gh; ++by)
+				{
+					for (int bx = 0; bx < g.gw; ++bx)
+					{
+						const size_t i = static_cast<size_t>(by) * g.gw + bx;
+						// Boat spans interior bx=4..27 across by=5..11 (all 4 quadrants) plus 40 thin border-ring contact blocks
+						// across bx<4 and bx>=28 (by=6..10) so edge cells (0,8) and (31,8) stay unexcluded under +10 px advection
+						// (oppositeBorderSpan touchL && touchR == TRUE) while inlRingMass <= 40 < 0.25 * 240 = 60.
+						const bool boatInterior = (bx >= 4 && bx <= 27 && by >= 5 && by <= 11);
+						const bool boatBorderTouch = ((bx < 4 || bx >= 28) && by >= 6 && by <= 10);
+						if (boatInterior || boatBorderTouch)
+						{
+							g.fx[i] = 10.0f;
+							g.fy[i] = 0.0f;
+						}
+						else if (by < 3)
+						{
+							// Rigid stationary sky across top 3 rows (96 blocks, including top border ring).
+							g.fx[i] = 0.0f;
+							g.fy[i] = 0.0f;
+						}
+						else
+						{
+							float rx = 0.0f, ry = 0.0f;
+							WaterRipple(seq, bx, by, rx, ry);
+							g.fx[i] = rx;
+							g.fy[i] = ry;
+						}
+						g.ft[i] = 1.0f;
+					}
+				}
+			};
+
+			CameraModel::Config cfgVeto;
+			cfgVeto.waterBlockExclude = true;
+			cfgVeto.twoLayer = false;
+			cfgVeto.borderVetoRatio = 0.25;
+			CameraModel::Fitter fitVeto(cfgVeto);
+
+			CameraModel::Config cfgNoVeto = cfgVeto;
+			cfgNoVeto.borderVetoRatio = 0.0;
+			CameraModel::Fitter fitNoVeto(cfgNoVeto);
+
+			CameraModel::CameraMotion lastVeto, lastNoVeto;
+			for (uint64_t seq = 1; seq <= 4; ++seq)
+			{
+				fillScene(seq);
+				const CameraModel::PairInput in = g.Input(seq);
+				lastVeto = fitVeto.Fit(in);
+				lastNoVeto = fitNoVeto.Fit(in);
+			}
+
+			Assert::IsTrue(lastVeto.signals.waterExcludedShare > 0.15, L"premise: choppy water blocks excluded");
+
+			// Same-input negative control (borderVetoRatio = 0.0): oppositeBorderSpan + 4 quadrants pass, so fitter locks onto +10 px boat!
+			Assert::IsTrue(lastNoVeto.valid && CameraModel::ReasonUsable(lastNoVeto.reason) && lastNoVeto.confidence >= 0.5,
+				L"negative control (borderVetoRatio=0.0) must accept the opposite-border-spanning boat as usable");
+			Assert::AreEqual(10.0, lastNoVeto.params.h[2], 0.75,
+				L"negative control (borderVetoRatio=0.0) genuinely locks onto +10 px boat translation");
+
+			// Protected path (borderVetoRatio = 0.25): inlRingMass (<= 40) < 0.25 * preWaterRingMass (60) -> demoted to Ambiguous!
+			Assert::AreEqual(int(CameraModel::Reason::Ambiguous), int(lastVeto.reason),
+				L"borderSupportOk must demote boat fit to Reason::Ambiguous when border ring mass disagrees");
+			Assert::IsTrue((lastVeto.verdictFlags & CameraModel::kVerdictDynamicTexture) != 0,
+				L"borderSupportOk demotion must set kVerdictDynamicTexture");
+			Assert::IsTrue(lastVeto.confidence < 0.5 && lastVeto.confidence < lastNoVeto.confidence - 0.2,
+				L"borderSupportOk must strictly demote confidence below 0.5 and >0.2 below unprotected control");
+		}
 	};
 }

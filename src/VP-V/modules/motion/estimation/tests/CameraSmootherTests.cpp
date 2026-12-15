@@ -8,12 +8,14 @@
 #include "CameraLinkTestSupport.h"
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLane.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.h>
+#include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraSmoother.h>
 #include <VP-V/modules/motion/estimation/global_model/GlobalModelGeometry.h>
 #include <VP-V/modules/motion/estimation/global_model/GlobalModelTemporal.h>
 
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -550,6 +552,155 @@ namespace VideoProcessorTest
 				maxErr = (std::max)(maxErr, std::hypot(qx - samples[c].dx, qy - samples[c].dy));
 			}
 			return maxErr;
+		}
+
+		// GAP-05 (Batch 3): Reset() and backward/out-of-order seq clear pre-reset +24 px pan inertia,
+		// contrasted against a same-input contiguous control that retains temporal smoothing inertia (> 2 px).
+		BEGIN_TEST_METHOD_ATTRIBUTE(ResetAndOutOfOrderSeqClearSmootherInertiaVersusContiguousControl)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ResetAndOutOfOrderSeqClearSmootherInertiaVersusContiguousControl)
+		{
+			const CameraModel::Rect pic{ 0, 0, 1920, 1080 };
+			const double dt = 1.0 / 24.0;
+			const CameraModel::Params pan24 = CameraSynth::PanModel(24.0, 0.0);
+			const CameraModel::Params still = CameraSynth::PanModel(0.0, 0.0);
+
+			// Negative control: contiguous +24 -> 0 sequence carries real temporal smoothing inertia (> 2 px).
+			CameraLink::CameraSmoother contiguous(2);
+			for (uint64_t s = 10; s <= 12; ++s)
+				contiguous.Push(MakeModelRecord(s, pic, pan24, dt));
+			for (uint64_t s = 13; s <= 15; ++s)
+				contiguous.Push(MakeModelRecord(s, pic, still, dt));
+			CameraLink::SmoothQueryResult qCont;
+			Assert::IsTrue(contiguous.Query(13, qCont) && qCont.smoothed);
+			Assert::IsTrue(qCont.record->smoothedParams.h[2] > 2.0,
+				L"negative control: contiguous smoother retains > 2 px inertia on first stationary frame");
+
+			// Reset() clears all pre-reset +24 px pan history.
+			CameraLink::CameraSmoother resetSm(2);
+			for (uint64_t s = 10; s <= 12; ++s)
+				resetSm.Push(MakeModelRecord(s, pic, pan24, dt));
+			resetSm.Reset();
+			for (uint64_t s = 13; s <= 17; ++s)
+				resetSm.Push(MakeModelRecord(s, pic, still, dt));
+			CameraLink::SmoothQueryResult qReset;
+			Assert::IsTrue(resetSm.Query(15, qReset) && qReset.smoothed);
+			Assert::IsTrue(std::fabs(qReset.record->smoothedParams.h[2]) < 0.05,
+				L"Reset() isolates post-reset stationary frames from pre-reset +24 px pan");
+
+			// Out-of-order / backward seq resets the window cleanly.
+			CameraLink::CameraSmoother oooSm(2);
+			for (uint64_t s = 10; s <= 12; ++s)
+				oooSm.Push(MakeModelRecord(s, pic, pan24, dt));
+			for (uint64_t s = 11; s <= 15; ++s)
+				oooSm.Push(MakeModelRecord(s, pic, still, dt));
+			CameraLink::SmoothQueryResult qOoo;
+			Assert::IsTrue(oooSm.Query(13, qOoo) && qOoo.smoothed);
+			Assert::IsTrue(std::fabs(qOoo.record->smoothedParams.h[2]) < 0.05,
+				L"backward seq resets smoother window without +24 px bleed");
+		}
+
+		// GAP-15 (Batch 3): MakeP9OwnerFill checks HasOwnerFill(kP7CameraFit, Cpu) and reads published CPU lane slots
+		// first via TryReadPublishedCpu so missing neighbour slots (even at/behind OnSeal(6) where AheadOfSeal == false)
+		// never pollute LastCause(kP7CameraFit) with NoOwner.
+		BEGIN_TEST_METHOD_ATTRIBUTE(MakeP9OwnerFillReadsPublishedLaneWithoutPollutingNoOwnerCause)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MakeP9OwnerFillReadsPublishedLaneWithoutPollutingNoOwnerCause)
+		{
+			const CameraModel::Rect pic{ 0, 0, 1920, 1080 };
+			const double dt = 1.0 / 24.0;
+			std::map<uint64_t, std::vector<uint8_t>> p7Pods;
+			for (uint64_t s = 1; s <= 5; ++s)
+			{
+				if (s == 2)
+					continue;   // leave seq = 2 unpublished to test missing-slot cause non-pollution behind OnSeal(6)
+				auto rec = MakeModelRecord(s, pic, CameraSynth::PanModel(6.0, -2.0), dt);
+				std::vector<uint8_t> buf(CameraLink::RecordPodBytesOf(*rec));
+				const size_t n = CameraLink::EncodeRecordPod(*rec, buf.data(), buf.size());
+				Assert::IsTrue(n > 0);
+				buf.resize(n);
+				p7Pods[s] = std::move(buf);
+			}
+
+			auto makeLaneSrc = [&p7Pods]() {
+				VpSkeleton::LaneSlotSource src;
+				src.token = &p7Pods;
+				src.read = [&p7Pods](VpSkeleton::ProductId id, uint64_t seq, VpSkeleton::AcquireForm form,
+					VpSkeleton::LaneSlotSource::Read* out) -> VpSkeleton::LaneSlotSource::State
+				{
+					if (id != VpSkeleton::kP7CameraFit || form != VpSkeleton::AcquireForm::Cpu)
+						return VpSkeleton::LaneSlotSource::State::NotLaneProduct;
+					auto it = p7Pods.find(seq);
+					if (it == p7Pods.end())
+						return VpSkeleton::LaneSlotSource::State::Absent;
+					if (out)
+					{
+						out->cpu = it->second.data();
+						out->cpuBytes = it->second.size();
+					}
+					return VpSkeleton::LaneSlotSource::State::Present;
+				};
+				return src;
+			};
+
+			// 1. Lane-slot P7 with NO kP7CameraFit CPU OwnerFill registered, sealed through OnSeal(6) so AheadOfSeal(s) == false:
+			//    seq=4 (window 2..6: neighbours 2 and 6 absent) serves causal P7 WITHOUT polluting LastCause(kP7CameraFit) with NoOwner.
+			{
+				VpSkeleton::SkeletonMemo memo;
+				memo.SetKeepFrames(8);
+				memo.BindLane(makeLaneSrc(), {});
+				Assert::IsFalse(memo.HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu));
+				CameraLink::P9OwnerCounters counters;
+				Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP9CameraSmoothed, VpSkeleton::AcquireForm::Cpu,
+					CameraLink::kP9OwnerUnit, CameraLink::MakeP9OwnerFill(1, &counters))
+					== VpSkeleton::SkeletonMemo::Registration::Registered);
+				memo.OnSeal(6);
+
+				// Window [3, 4, 5] at lead=1: all 3 present -> smoothed via TryReadPublishedCpu!
+				const VpSkeleton::AcquireResult r4 = memo.Acquire(VpSkeleton::kP9CameraSmoothed, 4, VpSkeleton::AcquireForm::Cpu);
+				Assert::IsTrue(r4.Ok() && r4.cpu != nullptr && r4.cpuBytes > 0, L"seq=4 smoothed from lane slots [3,4,5]");
+				Assert::IsTrue(memo.LastCause(VpSkeleton::kP7CameraFit).empty(), L"no P7 cause recorded on hit");
+
+				// Window [2, 3, 4] at seq=3 (seq=2 absent, AheadOfSeal(2)==false) and [4, 5, 6] at seq=5 (seq=6 absent, AheadOfSeal(6)==false):
+				const VpSkeleton::AcquireResult r3 = memo.Acquire(VpSkeleton::kP9CameraSmoothed, 3, VpSkeleton::AcquireForm::Cpu);
+				const VpSkeleton::AcquireResult r5 = memo.Acquire(VpSkeleton::kP9CameraSmoothed, 5, VpSkeleton::AcquireForm::Cpu);
+				Assert::IsTrue(r3.Ok() && r5.Ok(), L"seq=3 and seq=5 serve causal P7 when neighbour lane slots are absent");
+				Assert::IsTrue(memo.LastCause(VpSkeleton::kP7CameraFit).empty(),
+					L"GAP-15: missing neighbours seq=2 and seq=6 behind OnSeal(6) must NOT pollute LastCause(kP7CameraFit) with NoOwner");
+			}
+
+			// 2. Negative control: when a declining kP7CameraFit CPU OwnerFill IS registered behind OnSeal(6),
+			//    MakeP9OwnerFill invokes Acquire(kP7CameraFit, Cpu) on absent seq=2 and seq=6 and records the owner's decline.
+			{
+				VpSkeleton::SkeletonMemo memo;
+				memo.SetKeepFrames(8);
+				memo.BindLane(makeLaneSrc(), {});
+				int p7FillCalls = 0;
+				VpSkeleton::OwnerFill decliningP7;
+				decliningP7.fill = [&p7FillCalls](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&,
+					VpSkeleton::OwnerFillOutput& out) -> bool
+				{
+					++p7FillCalls;
+					out.declineReason = "test_p7_owner_declined";
+					return false;
+				};
+				Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu,
+					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP7CameraFit), std::move(decliningP7))
+					== VpSkeleton::SkeletonMemo::Registration::Registered);
+				Assert::IsTrue(memo.HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu));
+				Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP9CameraSmoothed, VpSkeleton::AcquireForm::Cpu,
+					CameraLink::kP9OwnerUnit, CameraLink::MakeP9OwnerFill(1, nullptr))
+					== VpSkeleton::SkeletonMemo::Registration::Registered);
+				memo.OnSeal(6);
+
+				const VpSkeleton::AcquireResult r5 = memo.Acquire(VpSkeleton::kP9CameraSmoothed, 5, VpSkeleton::AcquireForm::Cpu);
+				Assert::IsTrue(r5.Ok(), L"seq=5 still serves causal P7");
+				Assert::IsTrue(p7FillCalls >= 1, L"negative control: registered P7 OwnerFill was invoked for absent seq=6 behind OnSeal(6)");
+				Assert::IsTrue(memo.LastCause(VpSkeleton::kP7CameraFit).find("test_p7_owner_declined") != std::string::npos,
+					L"negative control: registered P7 OwnerFill decline is visible in LastCause(kP7CameraFit)");
+			}
 		}
 	};
 }

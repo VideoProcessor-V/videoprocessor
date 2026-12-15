@@ -21,6 +21,7 @@
 #pragma comment(lib, "d3d11.lib")
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -58,8 +59,16 @@ namespace VideoProcessorTest
 			ctx->End(q.Get());
 			ctx->Flush();
 			BOOL done = FALSE;
-			while (ctx->GetData(q.Get(), &done, sizeof(done), 0) == S_FALSE)
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			for (;;)
+			{
+				const HRESULT hr = ctx->GetData(q.Get(), &done, sizeof(done), 0);
+				if (hr == S_OK)
+					break;
+				Assert::IsTrue(hr == S_FALSE && std::chrono::steady_clock::now() < deadline,
+					L"WaitForGpuIdle D3D11 event query failed or timed out");
 				std::this_thread::yield();
+			}
 		}
 
 		uint16_t NormToU16(double v)

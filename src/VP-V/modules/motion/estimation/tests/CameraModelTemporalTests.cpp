@@ -72,6 +72,11 @@ namespace VideoProcessorTest
 			return std::fabs(a - b) / (std::fabs(b) + 1e-12);
 		}
 
+		double Diagonal(const Rect& r)
+		{
+			return std::sqrt(static_cast<double>(r.Width()) * r.Width() + static_cast<double>(r.Height()) * r.Height());
+		}
+
 		double MaxHDiff(const Params& a, const Params& b)
 		{
 			double d = 0;
@@ -1079,6 +1084,115 @@ namespace VideoProcessorTest
 				im.Picture(), gw, gh, bs, 3.0, 1.0, share), L"ok");
 			Assert::IsTrue(share[5 * gw + 5] < 0.02f, L"interior clean");
 			for (size_t i = 0; i < share.size(); ++i) Assert::IsTrue(share[i] >= 0.0f && share[i] <= 1.0f, L"in range");
+		}
+
+		// GAP-16 (Batch 3):
+		// (a) Step-change in Rotation3D angular motion at 1920x1080 vs 3840x2160 produces non-zero smoother lag
+		//     whose normalized angular/corner response agrees within <= 5% (GlobalModelGeometry.cpp:382, 655 sigmaV scaling).
+		// (b) Both FixedLagSmoother (GlobalModelTemporal.cpp:321-331) and CameraSmoother (CameraSmoother.cpp:157-169)
+		//     demote a projective homography with corner w <= 0.05 to ModelType::Affine (h[6] == 0, h[7] == 0).
+		BEGIN_TEST_METHOD_ATTRIBUTE(Rotation3DStepChangeHighResSigmaVParityAndSmootherCornerWDemotesToAffine)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Rotation3DStepChangeHighResSigmaVParityAndSmootherCornerWDemotesToAffine)
+		{
+			const double dt = 1.0 / 24.0;
+			const Rect pic1080{ 0, 0, 1920, 1080 };
+			const Rect pic4K{ 0, 0, 3840, 2160 };
+
+			// (a) Non-anchored convex accelerating Rotation3D sequence {1, 2, 3, 6, 10} * (0.002, -0.003, 0.001):
+			//     both adjacent jumps diff(2, 3) and diff(3, 4) exceed 2 * thrPx (anchored == false at seq = 3),
+			//     yielding > 2.0 px corner lag at 1080p while testing sigmaV 1080p-vs-4K <= 5% parity.
+			static const double kAccelMult[5] = { 1.0, 2.0, 3.0, 6.0, 10.0 };
+			const Params rawSeq3_1080 = ComposeRotation3D(
+				kAccelMult[2] * 0.002, kAccelMult[2] * -0.003, kAccelMult[2] * 0.001, 1200.0);
+
+			FixedLagSmoother sm1080(2), sm4K(2);
+			for (uint64_t s = 1; s <= 5; ++s)
+			{
+				const double m = kAccelMult[s - 1];
+				CameraMotion m1080, m4K;
+				m1080.seq = m4K.seq = s;
+				m1080.pairFrom = m4K.pairFrom = s - 1;
+				m1080.pairTo = m4K.pairTo = s;
+				m1080.pairSeconds = m4K.pairSeconds = dt;
+				m1080.valid = m4K.valid = true;
+				m1080.reason = m4K.reason = Reason::Ok;
+				m1080.confidence = m4K.confidence = 0.9;
+				m1080.picture = pic1080; m1080.params = ComposeRotation3D(m * 0.002, m * -0.003, m * 0.001, 1200.0);
+				m4K.picture = pic4K; m4K.params = ComposeRotation3D(m * 0.002, m * -0.003, m * 0.001, 2400.0);
+				sm1080.Push(m1080);
+				sm4K.Push(m4K);
+			}
+
+			Params out1080, out4K;
+			Assert::IsTrue(sm1080.Smoothed(3, out1080), L"1080p step-change Rotation3D smooths at seq=3");
+			Assert::IsTrue(sm4K.Smoothed(3, out4K), L"4K step-change Rotation3D smooths at seq=3");
+			Assert::AreEqual(int(ModelType::Rotation3D), int(out1080.type));
+			Assert::AreEqual(int(ModelType::Rotation3D), int(out4K.type));
+
+			double rawDx1080 = 0, rawDy1080 = 0, smDx1080 = 0, smDy1080 = 0, smDx4K = 0, smDy4K = 0;
+			Displacement(rawSeq3_1080, 960.0, 540.0, &rawDx1080, &rawDy1080);
+			Displacement(out1080, 960.0, 540.0, &smDx1080, &smDy1080);
+			Displacement(out4K, 1920.0, 1080.0, &smDx4K, &smDy4K);
+			Assert::IsTrue(std::hypot(rawDx1080 - smDx1080, rawDy1080 - smDy1080) > 2.0,
+				L"step change must produce non-zero temporal smoother lag (> 2 px at 1080p corner)");
+
+			const double norm1080 = std::hypot(smDx1080, smDy1080) / Diagonal(pic1080);
+			const double norm4K = std::hypot(smDx4K, smDy4K) / Diagonal(pic4K);
+			Assert::IsTrue(norm1080 > 1e-3);
+			const double relDelta = std::fabs(norm4K - norm1080) / norm1080;
+			Assert::IsTrue(relDelta <= 0.05,
+				L"1080p vs 4K normalized Rotation3D step-response lag must agree within <= 5%");
+
+			// (b) Projective homography with TL corner w = 0.048 <= 0.05 (degenerate projective warp, valid least-squares Affine):
+			//     Verify BOTH FixedLagSmoother and CameraSmoother demote smoothed output to ModelType::Affine (h[6]==0, h[7]==0).
+			Params degProj;
+			degProj.type = ModelType::Homography;
+			degProj.h[0] = 1.0; degProj.h[1] = 0.0; degProj.h[2] = 0.0;
+			degProj.h[3] = 0.0; degProj.h[4] = 1.0; degProj.h[5] = 0.0;
+			degProj.h[6] = 0.476 / 960.0;
+			degProj.h[7] = 0.476 / 540.0;
+			degProj.h[8] = 1.0;   // at TL (-960, -540), w = 1.0 - 0.476 - 0.476 = 0.048 <= 0.05
+			const double wTl = degProj.h[6] * (-960.0) + degProj.h[7] * (-540.0) + degProj.h[8];
+			Assert::IsTrue(wTl > 0.0 && wTl <= 0.05, L"fixture: TL corner w in (0, 0.05]");
+			Assert::IsTrue(IsDegenerate(degProj, pic1080), L"fixture: projective homography with w=0.048 is degenerate");
+
+			FixedLagSmoother degTemporal(1);
+			CameraLink::CameraSmoother degLink(1);
+			for (uint64_t s = 1; s <= 3; ++s)
+			{
+				auto rec = std::make_shared<CameraMotion>();
+				rec->seq = s;
+				rec->pairFrom = s - 1;
+				rec->pairTo = s;
+				rec->pairSeconds = dt;
+				rec->valid = true;
+				rec->reason = Reason::Ok;
+				rec->confidence = 0.9;
+				rec->picture = pic1080;
+				rec->params = degProj;
+				degTemporal.Push(*rec);
+				degLink.Push(rec);
+			}
+
+			Params temporalDemoted;
+			Assert::IsTrue(degTemporal.Smoothed(2, temporalDemoted),
+				L"FixedLagSmoother must succeed via Affine fallback on w<=0.05 projective window");
+			Assert::AreEqual(int(ModelType::Affine), int(temporalDemoted.type),
+				L"FixedLagSmoother must demote degenerate projective window to ModelType::Affine");
+			Assert::AreEqual(0.0, temporalDemoted.h[6], 0.0);
+			Assert::AreEqual(0.0, temporalDemoted.h[7], 0.0);
+			Assert::IsFalse(IsDegenerate(temporalDemoted, pic1080));
+
+			CameraLink::SmoothQueryResult linkDemoted;
+			Assert::IsTrue(degLink.Query(2, linkDemoted) && linkDemoted.smoothed && linkDemoted.record != nullptr,
+				L"CameraSmoother must succeed via Affine fallback on w<=0.05 projective window");
+			Assert::AreEqual(int(ModelType::Affine), int(linkDemoted.record->smoothedParams.type),
+				L"CameraSmoother must demote degenerate projective window to ModelType::Affine");
+			Assert::AreEqual(0.0, linkDemoted.record->smoothedParams.h[6], 0.0);
+			Assert::AreEqual(0.0, linkDemoted.record->smoothedParams.h[7], 0.0);
+			Assert::IsFalse(IsDegenerate(linkDemoted.record->smoothedParams, pic1080));
 		}
 	};
 }

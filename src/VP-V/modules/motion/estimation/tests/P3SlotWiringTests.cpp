@@ -1461,5 +1461,97 @@ namespace P3SlotWiringTest
 			Assert::IsFalse(engine.LaneAheadRegistered(), L"Stage A interpolating transition immediately unregisters P3 slot");
 			Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount());
 		}
+
+		// GAP-03 (Batch 3): (A) Cross-epoch MadeHere(const EntryKey&) prevents P3 from claiming or stealing a render-side
+		// ahead entry reusing the same (from, to) sequences in a newer epoch; (B) DiscardLaneAheadAtRender(PictureChanged)
+		// clears the held ring entry, increments ring.Discarded(PictureChanged) and renderMade, leaves the ring unwedged,
+		// and ResetFieldRecords() clears made-here tracking.
+		TEST_METHOD(CrossEpochMadeHereGuardAndDiscardLaneAheadAtRenderKeepSharedRingConsistent)
+		{
+			VpMotion::LaneAhead::AheadRing ring;
+			SpareHost spare;
+			VpSkeleton::QueueWindowBoard board;
+			FakeAcquire acq;
+			FakeMatcher matcher;
+			VectorEngine engine;
+			struct RingUnbindGuard
+			{
+				VectorEngine& e;
+				~RingUnbindGuard() { e.BindLaneAheadRing(nullptr); }
+			} unbindGuard{ engine };
+
+			engine.SetQueueWindowBoard(&board);
+			engine.BindLaneAheadRing(&ring);
+			Seam::Bind(engine, &spare, acq.Fn(), matcher.Fn());
+
+			// Sub-test A: P3 makes (N+1, N+2) at epoch kWindowEpoch; after seek/resync to kWindowEpoch + 1 (ring.Reset()
+			// without engine.ResetFieldRecords() so m_made still holds {from, to, kWindowEpoch}), a render-side ahead entry
+			// pushed at kWindowEpoch + 1 for the same (from, to) must NOT be claimed or consumed by P3.
+			PublishQueueAt(board, kRenderFrame);
+			Seam::Update(engine, OnFacts(), kRenderFrame, false);
+			Present(spare, kRenderFrame);
+			Assert::AreEqual<size_t>(1u, matcher.pairs.size(), L"P3 slot estimates (N+1, N+2) in initial epoch");
+			const EntryKey made1 = matcher.pairs[0];
+			Assert::AreEqual(engine.motionValidity.Epoch(), made1.epoch);
+			Assert::IsTrue(made1.epoch > 0u);
+			Assert::AreEqual(1, ring.Held(), L"shared ring holds the P3-made pair");
+			Assert::IsTrue(engine.HasLaneAheadAtRender(made1.from, made1.to), L"HasLaneAheadAtRender matches current-epoch P3 entry");
+
+			ring.Reset();   // seek/resync clears ring entries while m_made still holds {made1.from, made1.to, made1.epoch}
+			Assert::AreEqual(0, ring.Held());
+			const EntryKey renderEntry{ made1.from, made1.to, made1.epoch + 1u };
+			Assert::IsTrue(ring.Push(renderEntry, 0) == VpMotion::LaneAhead::PushResult::Held,
+				L"render-side ahead pushes new-epoch entry with reused (from, to)");
+			Assert::AreEqual(1, ring.Held());
+			Assert::IsFalse(engine.HasLaneAheadAtRender(made1.from, made1.to),
+				L"GAP-03: cross-epoch MadeHere(EntryKey) must reject new-epoch render-side entry");
+			Assert::IsFalse(Seam::ConsumeAtRender(engine, made1.from, made1.to, made1.epoch + 1u),
+				L"GAP-03: ConsumeLaneAheadAtRender must leave render-side ahead entry untouched");
+			Assert::AreEqual(1, ring.Held(), L"render-side entry remains intact in ring (not stolen or dropped by P3)");
+
+			// Clean up Sub-test A's render-side entry before Sub-test B.
+			int renderSlot = -1;
+			Assert::IsTrue(ring.Consume(made1.from, made1.to, made1.epoch + 1u, &renderSlot));
+			Assert::AreEqual(0, ring.Held());
+			engine.ResetFieldRecords();
+
+			// Sub-test B: DiscardLaneAheadAtRender(PictureChanged) discards held P3 entry, counts PictureChanged + renderMade,
+			// and leaves the ring unwedged for the next frame.
+			PublishQueueAt(board, kRenderFrame + 10);
+			Seam::Update(engine, OnFacts(), kRenderFrame + 10, false);
+			Present(spare, kRenderFrame + 10);
+			Assert::AreEqual<size_t>(2u, matcher.pairs.size());
+			const EntryKey made2 = matcher.pairs[1];
+			Assert::AreEqual(1, ring.Held());
+			Assert::IsTrue(engine.HasLaneAheadAtRender(made2.from, made2.to));
+
+			const auto beforeDiscard = engine.P3AheadCounts();
+			const unsigned long long picDiscardsBefore = ring.Discarded(VpMotion::LaneAhead::DiscardCause::PictureChanged);
+			engine.DiscardLaneAheadAtRender(VpMotion::LaneAhead::DiscardCause::PictureChanged);
+			Assert::AreEqual(0, ring.Held(), L"DiscardLaneAheadAtRender must empty the held ring slot");
+			Assert::AreEqual(picDiscardsBefore + 1ull, ring.Discarded(VpMotion::LaneAhead::DiscardCause::PictureChanged),
+				L"AheadRing must count DiscardCause::PictureChanged");
+			Assert::IsTrue(engine.P3AheadCounts().renderMade >= beforeDiscard.renderMade + 1ull,
+				L"DiscardLaneAheadAtRender must increment visible renderMade fallback counter");
+			Assert::IsFalse(engine.HasLaneAheadAtRender(made2.from, made2.to));
+
+			// Unwedged negative control: subsequent slot run + ConsumeAtRender succeeds cleanly, and ResetFieldRecords clears m_made.
+			PublishQueueAt(board, kRenderFrame + 11);
+			Seam::Update(engine, OnFacts(), kRenderFrame + 11, false);
+			Present(spare, kRenderFrame + 11);
+			Assert::AreEqual<size_t>(3u, matcher.pairs.size());
+			const EntryKey made3 = matcher.pairs[2];
+			Assert::IsTrue(Seam::ConsumeAtRender(engine, made3.from, made3.to, made3.epoch),
+				L"ring stays unwedged: subsequent P3 pair consumes cleanly");
+
+			PublishQueueAt(board, kRenderFrame + 12);
+			Seam::Update(engine, OnFacts(), kRenderFrame + 12, false);
+			Present(spare, kRenderFrame + 12);
+			const EntryKey made4 = matcher.pairs.back();
+			Assert::IsTrue(engine.HasLaneAheadAtRender(made4.from, made4.to));
+			engine.ResetFieldRecords();
+			Assert::IsFalse(engine.HasLaneAheadAtRender(made4.from, made4.to),
+				L"ResetFieldRecords clears made-here tracking");
+		}
 	};
 }

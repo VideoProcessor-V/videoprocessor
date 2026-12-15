@@ -143,6 +143,26 @@ namespace VectorEngineHookTest
 		// The fallback decisions the engine handed to the renderer's registry (the syncFallback argument).
 		std::vector<FallbackCatalog::Decision> g_decisions;
 
+		struct GlobalDecisionsResetGuard
+		{
+			GlobalDecisionsResetGuard() { g_decisions.clear(); SinkCalls().clear(); }
+			~GlobalDecisionsResetGuard() { g_decisions.clear(); SinkCalls().clear(); }
+		};
+
+		struct PreEstimateHookGuard
+		{
+			VectorEngine& engine;
+			PreEstimateHookGuard(VectorEngine& e, IPreEstimateHook* h) : engine(e) { engine.SetPreEstimateHook(h); }
+			~PreEstimateHookGuard() { engine.SetPreEstimateHook(nullptr); }
+		};
+
+		struct EstimateFieldViewGuard
+		{
+			VectorEngine& engine;
+			EstimateFieldViewGuard(VectorEngine& e, const IMatcherView* v) : engine(e) { engine.BindMatcher(v); }
+			~EstimateFieldViewGuard() { engine.BindMatcher(nullptr); }
+		};
+
 		// Runs one estimate the way RunDejudderEstimate does and returns the matcher-side call sequence.
 		std::vector<std::string> RunOne(VectorEngine& engine, FakeMatcher& matcher, bool hookable, bool result = true,
 			uint64_t a = 5, uint64_t b = 6, bool ahead = false)
@@ -163,9 +183,9 @@ namespace VectorEngineHookTest
 		// Today (no hook registered; always so with camera guidance off): the matcher's Estimate only.
 		TEST_METHOD(NullHookLeavesTheMatcherCallSequenceUnchanged)
 		{
+			GlobalDecisionsResetGuard resetGuard;
 			VectorEngine engine;
 			FakeMatcher matcher;
-			g_decisions.clear();
 			Assert::IsFalse(engine.PreEstimateHooked());
 			const std::vector<std::string> calls = RunOne(engine, matcher, true);
 			Assert::AreEqual<size_t>(1, calls.size());
@@ -179,12 +199,13 @@ namespace VectorEngineHookTest
 		// place; the hook is told nothing was used and gets no counts texture.
 		TEST_METHOD(AllOffHookLeavesTheMatcherCallSequenceUnchanged)
 		{
+			GlobalDecisionsResetGuard resetGuard;
+			std::vector<std::string> hookCalls;
+			RecordingHook hook;
+			hook.calls = &hookCalls;
 			VectorEngine engine;
 			FakeMatcher matcher;
-			RecordingHook hook;
-			std::vector<std::string> hookCalls;
-			hook.calls = &hookCalls;
-			engine.SetPreEstimateHook(&hook);
+			PreEstimateHookGuard hookGuard(engine, &hook);
 			Assert::IsTrue(engine.PreEstimateHooked());
 			const std::vector<std::string> calls = RunOne(engine, matcher, true);
 			Assert::AreEqual<size_t>(1, calls.size());
@@ -202,13 +223,14 @@ namespace VectorEngineHookTest
 		// The warm-up's dummy A -> A estimate never reaches the hook.
 		TEST_METHOD(TheWarmUpEstimateIsNeverHooked)
 		{
-			VectorEngine engine;
-			FakeMatcher matcher;
-			RecordingHook hook;
+			GlobalDecisionsResetGuard resetGuard;
 			std::vector<std::string> hookCalls;
+			RecordingHook hook;
 			hook.calls = &hookCalls;
 			hook.bind = true;
-			engine.SetPreEstimateHook(&hook);
+			VectorEngine engine;
+			FakeMatcher matcher;
+			PreEstimateHookGuard hookGuard(engine, &hook);
 			const std::vector<std::string> calls = RunOne(engine, matcher, false, true, 0, 0);
 			Assert::AreEqual<size_t>(1, calls.size());
 			Assert::IsTrue(hookCalls.empty());
@@ -219,14 +241,15 @@ namespace VectorEngineHookTest
 		// pair's context; what the guided Estimate did comes back right after.
 		TEST_METHOD(BoundGuidanceReachesTheMatcherRightBeforeItsEstimate)
 		{
+			GlobalDecisionsResetGuard resetGuard;
+			std::vector<std::string> hookCalls;
+			RecordingHook hook;
+			hook.calls = &hookCalls;
+			hook.bind = true;
 			VectorEngine engine;
 			FakeMatcher matcher;
 			matcher.use.narrowPass = true;
-			RecordingHook hook;
-			std::vector<std::string> hookCalls;
-			hook.calls = &hookCalls;
-			hook.bind = true;
-			engine.SetPreEstimateHook(&hook);
+			PreEstimateHookGuard hookGuard(engine, &hook);
 			const std::vector<std::string> calls = RunOne(engine, matcher, true, true, 10, 12, true);
 			Assert::AreEqual<size_t>(2, calls.size());
 			Assert::AreEqual(std::string("bind"), calls[0]);
@@ -254,12 +277,13 @@ namespace VectorEngineHookTest
 				RunOne(engine, matcher, true);
 				Assert::AreEqual(0, matcher.reads, L"no hook: no matcher query for an outcome");
 			}
+			GlobalDecisionsResetGuard resetGuard;
+			std::vector<std::string> hookCalls;
+			RecordingHook hook;
+			hook.calls = &hookCalls;
 			VectorEngine engine;
 			FakeMatcher matcher;
-			RecordingHook hook;
-			std::vector<std::string> hookCalls;
-			hook.calls = &hookCalls;
-			engine.SetPreEstimateHook(&hook);
+			PreEstimateHookGuard hookGuard(engine, &hook);
 
 			RunOne(engine, matcher, true);   // quiet matcher: every field is its absent value
 			Assert::AreEqual(1, hook.afterCalls);
@@ -335,13 +359,14 @@ namespace VectorEngineHookTest
 		// The live matcher field of the last estimate, while the live outputs hold that pair in the current epoch.
 		TEST_METHOD(TheLiveFieldIsTheVerifiedFieldUntilItIsReplacedOrInvalidated)
 		{
-			VectorEngine engine;
-			FakeView view;
+			GlobalDecisionsResetGuard resetGuard;
 			pl_tex_t tex{};
 			tex.params.w = 120;
 			tex.params.h = 68;
+			FakeView view;
 			view.field = &tex;
-			engine.BindMatcher(&view);
+			VectorEngine engine;
+			EstimateFieldViewGuard viewGuard(engine, &view);
 			FakeMatcher matcher;
 			RunOne(engine, matcher, true, true, 5, 6);
 			view.from = 5;
@@ -419,15 +444,15 @@ namespace VectorEngineHookTest
 		// and shown ("vector_engine_hook"), released after 8 clean hooked estimates.
 		TEST_METHOD(AThrowingHookIsContainedAndVisible)
 		{
-			VectorEngine engine;
-			FakeMatcher matcher;
-			RecordingHook hook;
+			GlobalDecisionsResetGuard resetGuard;
 			std::vector<std::string> hookCalls;
+			RecordingHook hook;
 			hook.calls = &hookCalls;
 			hook.bind = true;
 			hook.throwBefore = true;
-			engine.SetPreEstimateHook(&hook);
-			g_decisions.clear();
+			VectorEngine engine;
+			FakeMatcher matcher;
+			PreEstimateHookGuard hookGuard(engine, &hook);
 			std::vector<std::string> calls = RunOne(engine, matcher, true);
 			Assert::AreEqual<size_t>(3, calls.size());
 			Assert::AreEqual(std::string("bind"), calls[0]);
@@ -462,12 +487,13 @@ namespace VectorEngineHookTest
 		// F2: an exception from the estimate itself still reaches the caller (as before); the hook is told nothing was used.
 		TEST_METHOD(AThrowingEstimateIsRethrownAfterTheHookIsTold)
 		{
+			GlobalDecisionsResetGuard resetGuard;
+			std::vector<std::string> hookCalls;
+			RecordingHook hook;
+			hook.calls = &hookCalls;
 			VectorEngine engine;
 			FakeMatcher matcher;
-			RecordingHook hook;
-			std::vector<std::string> hookCalls;
-			hook.calls = &hookCalls;
-			engine.SetPreEstimateHook(&hook);
+			PreEstimateHookGuard hookGuard(engine, &hook);
 			std::vector<std::string> calls;
 			matcher.calls = &calls;
 			bool threw = false;
@@ -489,14 +515,15 @@ namespace VectorEngineHookTest
 		// F3: an invalidation that lands between the pair's choice and the record: the field is never served as current.
 		TEST_METHOD(AnInvalidationDuringTheEstimateIsNeverRecordedAsCurrent)
 		{
-			VectorEngine engine;
-			FakeView view;
+			GlobalDecisionsResetGuard resetGuard;
 			pl_tex_t tex{};
 			tex.params.w = 8;
 			tex.params.h = 8;
+			FakeView view;
 			view.field = &tex;
 			view.from = 5;
-			engine.BindMatcher(&view);
+			VectorEngine engine;
+			EstimateFieldViewGuard viewGuard(engine, &view);
 			FakeMatcher matcher;
 			std::vector<std::string> calls;
 			matcher.calls = &calls;
@@ -533,14 +560,16 @@ namespace VectorEngineHookTest
 		// F6: FieldOf carries the bound Indicator's stamp of the pair's later frame; unbound, the default stamp.
 		TEST_METHOD(TheVerifiedFieldCarriesTheIndicatorStamp)
 		{
-			VectorEngine engine;
-			FakeView view;
+			GlobalDecisionsResetGuard resetGuard;
 			pl_tex_t tex{};
 			tex.params.w = 8;
 			tex.params.h = 8;
+			FakeView view;
 			view.field = &tex;
 			view.from = 5;
-			engine.BindMatcher(&view);
+			VectorEngine engine;
+			EstimateFieldViewGuard viewGuard(engine, &view);
+			struct ValidityUnbindGuard { VectorEngine& e; ~ValidityUnbindGuard() { e.motionValidity.Unbind(); } } unbindGuard{ engine };
 			FakeMatcher matcher;
 			RunOne(engine, matcher, true, true, 5, 6);
 			VerifiedField field;
@@ -563,8 +592,8 @@ namespace VectorEngineHookTest
 		// other causes leave it; Flush / Drop request nothing; an unknown host requests nothing.
 		TEST_METHOD(QueueEventsRequestTheOldInvalidationCausesInOrder)
 		{
+			GlobalDecisionsResetGuard resetGuard;
 			int host = 0, other = 0;
-			SinkCalls().clear();
 			VectorEngine engine(&host, &RecordSink);
 			VectorEngineExtension extension;
 			auto raise = [&](RendererExtension::QueueEvent kind, const void* key, const char* text) {
@@ -710,24 +739,25 @@ namespace VectorEngineHookTest
 
 		TEST_METHOD(TheSeedIsAbsentWhenItDidNotFeedThePair)
 		{
+			GlobalDecisionsResetGuard resetGuard;
+			pl_tex_t tex{};
+			tex.params.w = 120;
+			tex.params.h = 68;
+			FakeView plain;
+			plain.field = &tex;
+			plain.from = 5;
+			Rig rig;
 			VectorEngine engine;
 			SeedField seed;
 			Assert::IsFalse(engine.SeedFieldOf(6, seed), L"no matcher bound");
 			// A matcher view that predates the seed (the interface default): FieldOf answers, SeedFieldOf never does.
-			FakeView plain;
-			pl_tex_t tex{};
-			tex.params.w = 120;
-			tex.params.h = 68;
-			plain.field = &tex;
-			plain.from = 5;
-			engine.BindMatcher(&plain);
+			EstimateFieldViewGuard viewGuard(engine, &plain);
 			FakeMatcher matcher;
 			RunOne(engine, matcher, true, true, 5, 6);
 			VerifiedField field;
 			Assert::IsTrue(engine.FieldOf(6, field));
 			Assert::IsFalse(engine.SeedFieldOf(6, seed), L"the live field is never served as the seed");
 			// Engine off / failed / matcher-only / candidate or replace mode: the matcher says the seed did not feed it.
-			Rig rig;
 			rig.view.from = 5;
 			rig.view.seeded = false;
 			engine.BindMatcher(&rig.view);
@@ -762,10 +792,12 @@ namespace VectorEngineHookTest
 		// Negative control (premise): SeedFieldOf answers true in each state, so the false answers are the camera rule, not an empty rig.
 		TEST_METHOD(TheCameraSeedIsAbsentWithoutACameraConsumingProducer)
 		{
-			VectorEngine engine;
+			GlobalDecisionsResetGuard resetGuard;
 			Rig rig;
 			rig.view.from = 5;
-			engine.BindMatcher(&rig.view);
+			VectorEngine engine;
+			EstimateFieldViewGuard viewGuard(engine, &rig.view);
+			struct ProducerClearGuard { VectorEngine& e; ~ProducerClearGuard() { e.PublishProducer(nullptr); } } prodClear{ engine };
 			FakeMatcher matcher;
 			RunOne(engine, matcher, true, true, 5, 6);
 			SeedField shared, camera;
@@ -785,9 +817,11 @@ namespace VectorEngineHookTest
 
 		TEST_METHOD(TheSeedFollowsFieldOfsPairEpochAndLifetimeRules)
 		{
-			VectorEngine engine;
+			GlobalDecisionsResetGuard resetGuard;
 			Rig rig;
-			engine.BindMatcher(&rig.view);
+			VectorEngine engine;
+			EstimateFieldViewGuard viewGuard(engine, &rig.view);
+			struct ValidityUnbindGuard { VectorEngine& e; ~ValidityUnbindGuard() { e.motionValidity.Unbind(); } } unbindGuard{ engine };
 			FakeMatcher matcher;
 			SeedField seed;
 			RunOne(engine, matcher, true, false, 5, 6);   // a failed estimate records nothing
@@ -834,14 +868,15 @@ namespace VectorEngineHookTest
 
 		TEST_METHOD(TheSeedLayoutIsCheckedAndReportedInSourcePixels)
 		{
+			GlobalDecisionsResetGuard resetGuard;
 			FakeMatcher matcher;
 			SeedField seed;
 			{
 				// 1080p: 8x8 blocks of the half size = 16 source px per texel, vectors x 2; the seed grid is the live grid.
-				VectorEngine engine;
 				Rig rig(0);
 				rig.view.from = 5;
-				engine.BindMatcher(&rig.view);
+				VectorEngine engine;
+				EstimateFieldViewGuard viewGuard(engine, &rig.view);
 				RunOne(engine, matcher, true, true, 5, 6);
 				Assert::IsTrue(engine.SeedFieldOf(6, seed));
 				Assert::AreEqual(120, seed.gridW);
@@ -860,10 +895,10 @@ namespace VectorEngineHookTest
 			}
 			{
 				// lowRes 4K: the inner searched a half-size copy: 32 source px per texel, vectors x 4, onto the live 240 x 135.
-				VectorEngine engine;
 				Rig rig(1);
 				rig.view.from = 5;
-				engine.BindMatcher(&rig.view);
+				VectorEngine engine;
+				EstimateFieldViewGuard viewGuard(engine, &rig.view);
 				RunOne(engine, matcher, true, true, 5, 6);
 				Assert::IsTrue(engine.SeedFieldOf(6, seed));
 				Assert::AreEqual(32, seed.blockSize);
@@ -886,13 +921,12 @@ namespace VectorEngineHookTest
 		// FieldOf populates VerifiedField::trust and bwd and rejects snapshot slot `to` mismatch.
 		TEST_METHOD(ConfirmedCutRefusesFieldSeedAndGlobalAndTrustBwdPopulated)
 		{
-			VectorEngine engine;
-			FakeMatcher matcher;
-			SeedView view;
+			GlobalDecisionsResetGuard resetGuard;
 			pl_tex_t liveTex{}, trustTex{}, bwdTex{}, seedF{}, seedB{};
 			liveTex.params.w = 120; liveTex.params.h = 68;
 			seedF.params.w = 120; seedF.params.h = 68;
 			seedB.params.w = 120; seedB.params.h = 68;
+			SeedView view;
 			view.field = &liveTex;
 			view.trust = &trustTex;
 			view.bwd = &bwdTex;
@@ -906,7 +940,9 @@ namespace VectorEngineHookTest
 			view.seed.tolerance = 0.25f;
 			view.seed.consistencyPx = 2.0f;
 			view.seed.weightPenalty = 0.1f;
-			engine.BindMatcher(&view);
+			VectorEngine engine;
+			FakeMatcher matcher;
+			EstimateFieldViewGuard viewGuard(engine, &view);
 
 			const float usable[4] = { 1.0f, -0.5f, 0.2f, 1.0f };
 			RunOne(engine, matcher, true, true, 5, 6);
@@ -938,6 +974,64 @@ namespace VectorEngineHookTest
 			Assert::IsTrue(engine.motionValidity.ConfirmedCutRefusals() >= beforeRefusals + 3,
 				L"all three readers must ask PairServes and record cut refusals");
 			engine.BindMatcher(nullptr);
+		}
+
+		// GAP-14 (Batch 3): a failed or stale-epoch NoteEstimated must clear snapshotOfFrom_ so a later
+		// succeeding estimate does not promote stale (10, 11) into fields_[1] (with positive control).
+		TEST_METHOD(FailedOrStaleEstimateClearsPendingSnapshotFromSoNextEstimateNeverPromotesStalePair)
+		{
+			GlobalDecisionsResetGuard resetGuard;
+			pl_tex_t liveTex{}, snapTex{};
+			liveTex.params.w = 16; liveTex.params.h = 16;
+			snapTex.params.w = 16; snapTex.params.h = 16;
+			FakeView view;
+			view.field = &liveTex;
+			view.snapField = &snapTex;
+			VectorEngine engine;
+			EstimateFieldViewGuard viewGuard(engine, &view);
+			FakeMatcher matcher;
+			VerifiedField vf;
+
+			// 1. Positive control: Estimate(10, 11) -> NoteSnapshotTaken(10) -> succeeding Estimate(11, 12) promotes (10, 11).
+			view.from = 10;
+			RunOne(engine, matcher, true, true, 10, 11);
+			engine.NoteSnapshotTaken(10);
+			view.snapFrom = 10;
+			view.snapTo = 11;
+			view.from = 11;
+			RunOne(engine, matcher, true, true, 11, 12);
+			Assert::IsTrue(engine.FieldOf(11, vf), L"positive control: succeeding estimate promotes snapshotted (10, 11)");
+			Assert::IsTrue(engine.FieldOf(12, vf), L"positive control: new live (11, 12) is served");
+
+			// 2. Failed-estimate path: Estimate(20, 21) -> NoteSnapshotTaken(20) -> FAILED Estimate(21, 22) -> Estimate(22, 23).
+			view.from = 20;
+			RunOne(engine, matcher, true, true, 20, 21);
+			engine.NoteSnapshotTaken(20);
+			view.snapFrom = 20;
+			view.snapTo = 21;
+			RunOne(engine, matcher, true, false, 21, 22);
+			view.from = 22;
+			RunOne(engine, matcher, true, true, 22, 23);
+			Assert::IsFalse(engine.FieldOf(21, vf), L"failed estimate must clear snapshotOfFrom_ so stale (20, 21) is never promoted");
+			Assert::IsTrue(engine.FieldOf(23, vf), L"subsequent valid estimate (22, 23) is served as live");
+
+			// 3. Stale-epoch path: Estimate(30, 31) -> NoteSnapshotTaken(30) -> stale-epoch Estimate(31, 32) -> Estimate(32, 33).
+			view.from = 30;
+			RunOne(engine, matcher, true, true, 30, 31);
+			engine.NoteSnapshotTaken(30);
+			view.snapFrom = 30;
+			view.snapTo = 31;
+			const uint64_t staleEpoch = engine.motionValidity.Epoch();
+			engine.motionValidity.Invalidate(MotionValidity::Cause::Gap);
+			std::vector<std::string> calls;
+			matcher.calls = &calls;
+			engine.Estimate(31, 32, false, 24.0, staleEpoch, true, matcher,
+				[&]() { calls.push_back("estimate"); return true; },
+				[](const FallbackCatalog::Decision& d) { g_decisions.push_back(d); });
+			view.from = 32;
+			RunOne(engine, matcher, true, true, 32, 33);
+			Assert::IsFalse(engine.FieldOf(31, vf), L"stale-epoch estimate must clear snapshotOfFrom_ so (30, 31) is never promoted");
+			Assert::IsTrue(engine.FieldOf(33, vf), L"fresh-epoch estimate (32, 33) is served as live");
 		}
 	};
 }
