@@ -661,7 +661,7 @@ namespace VpvRendererSettings
 		{
 			const float prevHi = settings.adaptive.motionSpeedHi;
 			settings.adaptive.motionSpeedHi = (std::min)(10.0f, settings.adaptive.motionSpeedLo + 0.05f);
-			InvalidChoice::Report(rule.section, "adaptive_motion_hi", FormatUsed("%g", prevHi),
+			InvalidChoice::Report(rule.section, "adaptive_motion_speed_hi", FormatUsed("%g", prevHi),
 				FormatUsed("%g", settings.adaptive.motionSpeedHi));
 		}
 		if (tryChoice("adaptive_faithful", raw))

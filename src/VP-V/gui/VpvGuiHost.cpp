@@ -1874,11 +1874,8 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 	}
 	if (startupConfigLoaded && !hc.originalPathway)
 	{
-		if (usingSidecar && startupConfig.HasSection("general") &&
-			!MainConfigSchema::BoundedInvalidCaptureRecoveryEnabled(startupConfig))
-		{
-			dlg.EnableBoundedInvalidCaptureRecovery(false);
-		}
+		dlg.EnableBoundedInvalidCaptureRecovery(
+			MainConfigSchema::BoundedInvalidCaptureRecoveryEnabled(startupConfig));
 		if (::IsWindow(dlg.m_rendererVideoFrameUseQeueueCheck.GetSafeHwnd()))
 		{
 			dlg.m_rendererVideoFrameUseQeueueCheck.SetCheck(

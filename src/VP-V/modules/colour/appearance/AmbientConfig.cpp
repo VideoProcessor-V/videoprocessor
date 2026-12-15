@@ -1,6 +1,9 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 // Out-of-line schema rules, projector clash check, and reader for [ambient] (see AmbientConfig.h).
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <VP-V/modules/colour/appearance/AmbientConfig.h>
 
 #include <ConfigFile.h>

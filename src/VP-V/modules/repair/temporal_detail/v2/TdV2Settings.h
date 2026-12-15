@@ -201,14 +201,16 @@ namespace TdV2
 		}
 		if (k == "td_limit_kappa")
 		{
-			if (v.empty())
+			if (v.empty() || v.find('/') != std::string::npos ||
+			    v.find("0x") != std::string::npos || v.find("0X") != std::string::npos)
 			{
 				problem = "invalid td_limit_kappa value '" + value + "' (expected number in [1.0, 3.0])";
 				return false;
 			}
-			char* endPtr = nullptr;
-			const double parsed = std::strtod(v.c_str(), &endPtr);
-			if (endPtr == nullptr || *endPtr != '\0' || !std::isfinite(parsed) ||
+			std::istringstream numIn(v);
+			numIn.imbue(std::locale::classic());
+			double parsed = 0.0;
+			if (!(numIn >> parsed) || !numIn.eof() || !std::isfinite(parsed) ||
 			    parsed < kPixelBoundKappaMin || parsed > kPixelBoundKappaMax)
 			{
 				problem = "invalid td_limit_kappa value '" + value + "' (expected number in [1.0, 3.0])";
@@ -544,6 +546,7 @@ namespace TdV2
 		const int clampedE = (std::max)(0, (std::min)(ceiling, in.usableLeadE));
 		const double effKappa = ClampPixelBoundKappa(in.settings.limitKappa);
 		std::ostringstream kappaOss;
+		kappaOss.imbue(std::locale::classic());
 		kappaOss << std::fixed << std::setprecision(1) << effKappa;
 
 		const bool activeCellRegime = in.transformIdentified8x8 && in.hasCodecModelPb;
@@ -555,6 +558,11 @@ namespace TdV2
 		{
 			line += ", limit: cell (AVC 8x8)";
 			line += ", mode=" + std::string(ResidualModeToken(in.settings.residualMode));
+		}
+		else if (in.transformIdentified8x8)
+		{
+			line += ", limit: statistical (8x8 grid, no P_B), kappa=" + kappaOss.str();
+			line += ", mode=" + std::string(ResidualModeToken(in.settings.residualMode)) + " (inactive: no P_B)";
 		}
 		else
 		{

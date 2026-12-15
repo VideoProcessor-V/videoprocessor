@@ -13,7 +13,7 @@ Counts: R 34, X 3, N 1, NP 35.
 | **P2** p2_vector_pair (variants, no-OFA P2m) | L-B4 | MotionAheadProducer.cpp<br>P2CpuForm.h | P1 lag0,1 | X | recompute: MotionAheadProducer.cpp:241; MotionAheadProducer.cpp:1605; MotionAheadProducer.cpp:1752 |
 | **P2m** p2m_matcher_pair | L-B4 | DejudderWarp.cpp | P1 lag0,1 | X | recompute: DejudderWarp.cpp:2763; DejudderWarp.cpp:2794; DejudderWarp.cpp:2797 / flag NotYetConsumed: C9 |
 | **P3** p3_analysis_field | L-B4 | DejudderWarp.cpp<br>P3FieldFill.h | P1 lag0,1 | X | recompute: DejudderWarp.cpp:2763; DejudderWarp.cpp:2794; DejudderWarp.cpp:2797 / flag NotYetConsumed: C9 |
-|  |  |  | P2 | R | DejudderWarp.cpp:3999; DejudderWarp.cpp:4000 / hand-off, not an Acquire: the engine P2 pair arrives as externalFlow (MotionWarp::SetExternalFlow) and is uploaded in OpticalFlowSearch; type-token match, recorded as a ProductFlags ViewIsActual (C3); flag ViewIsActual: C3 |
+|  |  |  | P2 | R | DejudderWarp.cpp:4000; DejudderWarp.cpp:4001 / hand-off, not an Acquire: the engine P2 pair arrives as externalFlow (MotionWarp::SetExternalFlow) and is uploaded in OpticalFlowSearch; type-token match, recorded as a ProductFlags ViewIsActual (C3); flag ViewIsActual: C3 |
 | **P4** p4_source_stats | L-B4 | LaneCpuProducts.h | P1 | R | LaneCpuProducts.h:296; LaneCpuProducts.h:309 |
 | **P5** p5_monitor_tiles | - | SourceResolutionMonitor.h | (no inputs) | - | |
 | **P6** p6_entrance_ahead | - | RebaseOwnerFills.cpp | P0 | R | RebaseOwnerFills.cpp:738 |

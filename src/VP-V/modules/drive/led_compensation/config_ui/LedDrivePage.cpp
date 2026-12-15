@@ -397,6 +397,16 @@ QWidget* LedDriveBuilder::createLedDrivePage()
           QStringLiteral("Light (the LED dims more; highlights compress more)") });
     driveForm->addRow(QStringLiteral("Highlight protection"), highlightProtection);
     compensateRows.push_back(highlightProtection);
+    auto* gammaBoostHeading = new QLabel(
+        QStringLiteral("Standalone Picture Gamma Boost (active even when Dynamic Drive is off)"));
+    gammaBoostHeading->setObjectName(QStringLiteral("vpv.led_drive.gamma_boost.subheading"));
+    {
+        QFont headingFont = gammaBoostHeading->font();
+        headingFont.setBold(true);
+        gammaBoostHeading->setFont(headingFont);
+    }
+    gammaBoostHeading->setWordWrap(true);
+    driveForm->addRow(gammaBoostHeading);
     driveForm->addRow(QStringLiteral("Gamma boost"), bindChoiceField(led, QStringLiteral("gamma_boost"),
         { QStringLiteral("off"), QStringLiteral("2.4") },
         { QStringLiteral("Off (plain output gamma)"),

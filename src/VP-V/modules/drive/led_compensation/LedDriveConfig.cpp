@@ -1,6 +1,9 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 // Out-of-line parser, schema, and validator bodies for LedDrive (see LedDriveConfig.h).
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
 #include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <DebugLog.h>

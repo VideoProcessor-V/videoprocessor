@@ -17,6 +17,12 @@ namespace TdV2
 		    cfg.cellPx != prev.cellPx || cfg.preset != prev.preset)
 		{
 			ResetAnchor();
+			return;
+		}
+		if ((prev.enableAnchoredCarry && !cfg.enableAnchoredCarry) ||
+		    (prev.enableDpbDetailBankV2 && !cfg.enableDpbDetailBankV2))
+		{
+			anchorCanvas_.Reset();
 		}
 	}
 

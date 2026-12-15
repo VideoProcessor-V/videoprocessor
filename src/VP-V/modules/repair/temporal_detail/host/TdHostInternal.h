@@ -687,6 +687,7 @@ namespace TdV2
 			reservedCodedSub = ChromaSubsampling::Yuv420;
 			reservedHalfResChromaL = false;
 			reservedBandPreset = Preset::RealTime;
+			reservedNeedAnchorWarpedVal = false;
 			chromaFallbackEngaged = false;
 			lastDispatches = 0;
 			lastBandRingHits = 0;
@@ -795,6 +796,7 @@ namespace TdV2
 		ChromaSubsampling reservedCodedSub = ChromaSubsampling::Yuv420;
 		bool reservedHalfResChromaL = false;
 		Preset reservedBandPreset = Preset::RealTime;
+		bool reservedNeedAnchorWarpedVal = false;
 		bool chromaFallbackEngaged = false;
 
 		bool EnsureArenaReserved(pl_gpu gpu, int w, int h, int cw, int ch,
@@ -802,11 +804,13 @@ namespace TdV2
 			const void* vramOwner = nullptr, bool omitChromaForTest = false)
 		{
 			const bool norm16 = ShouldUseNorm16Bands(cfg);
+			const bool needAnchorWarpedVal = cfg.enableDpbDetailBankV2 && cfg.enableAnchoredCarry && cfg.enableDpbKalmanAccum;
 			if (reservedW == w && reservedH == h && reservedCW == cw && reservedCH == ch &&
 				reservedPreset == cfg.preset && reservedNorm16 == norm16 &&
 				reservedCellPx == cfg.cellPx && reservedDelivFmt == delivFmt &&
 				reservedCodedSub == codedSub && reservedHalfResChromaL == cfg.enableHalfResChromaL &&
 				reservedBandPreset == Gpu::Detail::BandStoragePreset(cfg) &&
+				reservedNeedAnchorWarpedVal == needAnchorWarpedVal &&
 				reservedOmitChroma == omitChromaForTest && arena.ReservedBytes() > 0u)
 			{
 				DeclareScratchArenaExtra(vramOwner);
@@ -837,6 +841,7 @@ namespace TdV2
 			reservedCodedSub = codedSub;
 			reservedHalfResChromaL = cfg.enableHalfResChromaL;
 			reservedBandPreset = Gpu::Detail::BandStoragePreset(cfg);
+			reservedNeedAnchorWarpedVal = needAnchorWarpedVal;
 			reservedOmitChroma = omitChromaForTest;
 			DeclareScratchArenaExtra(vramOwner);
 			return true;

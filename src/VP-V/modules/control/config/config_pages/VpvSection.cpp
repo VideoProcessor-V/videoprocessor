@@ -1235,7 +1235,10 @@ namespace Vpv
 			combo->setObjectName(ObjectName(unitId + QLatin1Char('.') + key));
 			AttachCoverageAlias(state, combo, key);
 			const Retirement* retiring = table.FindRetirement(toggle.key, "vprenderer");
-			const QString label = retiring ? QStringLiteral("%1 (%2)").arg(Q(toggle.label), RetirementCaption(*retiring)) : Q(toggle.label);
+			const QString baseLabel = std::string(toggle.key) == "hdr10_plus"
+				? QStringLiteral("HDR10+ dynamic display mapping (off | auto)")
+				: Q(toggle.label);
+			const QString label = retiring ? QStringLiteral("%1 (%2)").arg(baseLabel, RetirementCaption(*retiring)) : baseLabel;
 			combo->setAccessibleName(label);
 			const QString shownDefault = std::string(toggle.key) == "fbo_float32" ? QStringLiteral("on")
 				: std::string(toggle.key) == "appearance_room" ? QStringLiteral("Cinema (Dark)")
@@ -1371,11 +1374,11 @@ namespace Vpv
 						"(\"limit: cell (AVC 8x8)\"). On HEVC/AV1 or unknown transforms this switch shows \"inactive: transform unknown\" "
 						"and the statistical kappa limit governs instead.\n\n");
 				if (k == "td_overlay")
-					return QStringLiteral("Default off. Diagnostic overlay planned for Wave 4-6 hookup showing blend weights, td.maps fields, focus vetoes, or motion gates.\n\n");
+					return QStringLiteral("Default off. Diagnostic overlay (not rendered onto the picture yet - planned for Wave 4-6; currently has no visual output) for blend weights, td.maps fields, focus vetoes, or motion gates; selecting a non-off value records the setting and reports overlay=<mode> in Ctrl+I status.\n\n");
 				if (k == "td_solver")
 					return QStringLiteral("Default active_set (exact constrained QP solver over subsets, w_k >= 0, sum w_k <= 1). legacy_clip retains the old clip-then-rescale solver for ablation.\n\n");
 				if (k == "td_quality_signal")
-					return QStringLiteral("Default aligned_a2e (motion-aligned relative sharpness + empirical A2e own-error prior). non_block_step selects the grid-free picture-only step estimator; legacy_block_8px selects the 8-px block-edge cue.\n\n");
+					return QStringLiteral("Default aligned_a2e. Currently toggles the A2e empirical own-error prior: aligned_a2e enables the A2e prior, while non_block_step and legacy_block_8px disable the A2e prior (both currently run without it).\n\n");
 				if (k == "td_stats_pooling")
 					return QStringLiteral("Default band_shrink (5x5 L / 3x3 M / 3x3-or-1x1 H pooling + Empirical-Bayes shrinkage). two_frame_same_role adds 2-frame same-role statistics-only pooling (never pixels or weights, off by default); legacy_1x1 disables both.\n\n");
 				if (k == "td_anchored_carry")
@@ -2567,6 +2570,14 @@ namespace Vpv
 				"request is shown under Fallbacks engaged."));
 			card.Form()->addRow(QStringLiteral("Diagnostic overlay"), overlay);
 
+			// OD-02: expose [vpv.camera] camera_ahead_fit directly inside Developer > Camera diagnostics
+			// (stays synced with expert.camera_ahead_fit via RefreshAll, matches its VP-V/Original enablement).
+			auto* cameraAheadFit = new QCheckBox(QStringLiteral("Ahead camera fit (experimental, default off)"));
+			cameraAheadFit->setObjectName(ObjectName(QStringLiteral("camera.camera_ahead_fit")));
+			cameraAheadFit->setToolTip(QStringLiteral(
+				"Key camera_ahead_fit ([vpv.camera]). Experimental, off by default; applies live and feeds the camera fit from ahead NVOF pairs."));
+			card.Form()->addRow(QStringLiteral("Camera ahead fit"), cameraAheadFit);
+
 			std::vector<QCheckBox*> boxes;
 			for (const Box& b : kBoxes)
 			{
@@ -2592,6 +2603,12 @@ namespace Vpv
 			{
 				if (i >= 0) write(QStringLiteral("camera_model_overlay"), overlay->itemData(i).toString());
 			});
+			QObject::connect(cameraAheadFit, &QCheckBox::toggled, cameraAheadFit, [state, camSection](bool on)
+			{
+				if (state->refreshing || !state->host.setValue) return;
+				state->host.setValue(camSection, QStringLiteral("camera_ahead_fit"), on ? QStringLiteral("on") : QStringLiteral("off"));
+				state->RefreshAll();
+			});
 			for (size_t i = 0; i < boxes.size(); ++i)
 			{
 				const QString key = QString::fromLatin1(kBoxes[i].key);
@@ -2601,7 +2618,7 @@ namespace Vpv
 				});
 			}
 
-			state->refreshers.push_back([overlay, boxes, camSection](const std::shared_ptr<State>& state)
+			state->refreshers.push_back([overlay, cameraAheadFit, boxes, camSection](const std::shared_ptr<State>& state)
 			{
 				const auto get = [&](const QString& section, const QString& key)
 				{
@@ -2627,6 +2644,12 @@ namespace Vpv
 					overlay->setCurrentIndex(index);
 					overlay->setEnabled(enabled);
 					SetGreyReason(overlay, reason);
+				}
+				{
+					const QSignalBlocker blocker(cameraAheadFit);
+					cameraAheadFit->setChecked(isOn(get(camSection, QStringLiteral("camera_ahead_fit"))));
+					cameraAheadFit->setEnabled(!original);
+					SetGreyReason(cameraAheadFit, original ? originalReason : QString());
 				}
 				const int prefix = ObjectName(QStringLiteral("camera.")).size();
 				const QString unwiredReason = QStringLiteral("Greyed: not yet wired in downstream modules.");
@@ -4686,9 +4709,12 @@ namespace Vpv
 				// GEM-037: refresh [shortcuts] global_actions placeholder on pathway toggle without writing absent keys.
 				if (auto* globalActions = rtIdx ? rtIdx->FindFirst<QLineEdit>(state->root, QStringLiteral("config.shortcuts.global_actions")) : nullptr)
 				{
-					globalActions->setPlaceholderText(vpvOn ?
-						QStringLiteral("Default: state_report (for example: state_report, config_editor, toggle_noui)") :
-						QStringLiteral("Default: none (Original pathway; for example: config_editor, toggle_noui)"));
+					if (globalActions->property("vpvExplicitOverride").toBool() && globalActions->text().trimmed().isEmpty())
+						globalActions->setPlaceholderText(QStringLiteral("Explicitly none (click Reset to restore pathway default)"));
+					else
+						globalActions->setPlaceholderText(vpvOn ?
+							QStringLiteral("Default: state_report (for example: state_report, config_editor, toggle_noui)") :
+							QStringLiteral("Default: none (Original pathway; for example: config_editor, toggle_noui)"));
 				}
 				if (QWidget* drive = drivePagePtr ? drivePagePtr.data()
 					: (upIdx ? upIdx->FindFirst<QWidget>(state->host.upstreamRoot, ObjectName(QStringLiteral("drivepage.pages"))) : nullptr))

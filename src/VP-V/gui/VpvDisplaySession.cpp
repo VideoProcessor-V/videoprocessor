@@ -10,6 +10,7 @@
 
 #include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/core/lib/CaptureDisplayFixes.h>
+#include <VP-V/core/lib/RetiredSettings.h>
 #include <VP-V/core/lib/ShortcutDefaults.h>
 #include <ConfigFile.h>
 #include <DebugLog.h>
@@ -20,11 +21,30 @@
 #include <VP-V/modules/output/presentation/DisplayTopologyPolicy.h>
 
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 
 namespace
 {
+	void LogRetiredGeneralKeyOnceAtBootstrap(const ConfigFile& config, const char* key)
+	{
+		std::string raw;
+		if (!config.TryGetString("general", key, raw))
+			return;
+		const RetiredSettings::Key* retired = RetiredSettings::FindVpvGeneralKey(key);
+		if (!retired)
+			return;
+		static std::mutex sLoggedMutex;
+		static std::set<std::string> sLoggedKeys;
+		bool first = false;
+		{
+			std::lock_guard<std::mutex> guard(sLoggedMutex);
+			first = sLoggedKeys.insert(key).second;
+		}
+		if (first)
+			DebugLog::Log("%s", RetiredSettings::KeyNote("general", *retired).c_str());
+	}
 	// Bug hunt 2 (2026-10-17): the forced-exit watchdog may restore from its
 	// own thread. Bug hunt 3 (SH4): a timed mutex, so that path can give up.
 	std::timed_mutex& DisplayTopologyRestoreMutex()
@@ -91,6 +111,9 @@ namespace AppBootstrap
 					return vpvConfig.TryGetString(section, key, out);
 				});
 			Vpv::RunningPathway::Latch(originalPathway);
+			// OD-10: retired [general] keys (Bill's upstream behaviour is in force in both pathways).
+			LogRetiredGeneralKeyOnceAtBootstrap(vpvConfig, "magewell_recover_faults");
+			LogRetiredGeneralKeyOnceAtBootstrap(vpvConfig, "capture_display_fixes");
 			// Restore switch (post-merge audit 2026-10-17): [general] capture_display_fixes,
 			// before the target-only session picks its mode (the dialog re-reads it on Apply).
 			if (!originalPathway)

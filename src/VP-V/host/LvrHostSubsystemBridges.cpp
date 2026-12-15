@@ -29,6 +29,8 @@
 #include <VP-V/host/LvrHostInternal.h>
 #include <VP-V/host/VpvPreparedAnalysisOwner.h>
 
+#include <cctype>
+
 namespace
 {
 	using VpvHostInternal::AlphaSourceFormatKey;
@@ -55,8 +57,21 @@ namespace
 			const size_t start = i;
 			while (i < list.size() && list[i] != ',' && list[i] != ' ' && list[i] != ';' && list[i] != '\t')
 				++i;
-			if (i - start == wantLen && list.compare(start, wantLen, slotName) == 0)
-				return true;
+			if (i - start == wantLen)
+			{
+				bool match = true;
+				for (size_t k = 0; k < wantLen; ++k)
+				{
+					if (std::tolower(static_cast<unsigned char>(list[start + k])) !=
+					    std::tolower(static_cast<unsigned char>(slotName[k])))
+					{
+						match = false;
+						break;
+					}
+				}
+				if (match)
+					return true;
+			}
 		}
 		return false;
 	}

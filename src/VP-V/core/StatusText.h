@@ -360,7 +360,7 @@ namespace VpStatusText
 	{
 		Line<Char> presentation, dejudder, fallbacks, renderStall, outputMode;
 		Line<Char> resync, resyncEvents;   // after output_mode, only when known
-		Line<Char> appearance, btbWtw, sceneCuts, fastObjects, lowLatency;
+		Line<Char> appearance, btbWtw, sceneCuts, temporalDetail, fastObjects, lowLatency;
 		Line<Char> grainSeparation, outputDepth, hdr10Plus, camera, skeleton;
 	};
 
@@ -383,6 +383,7 @@ namespace VpStatusText
 		add("appearance", in.appearance);
 		add("btb_wtw", in.btbWtw);
 		add("scene_cuts", in.sceneCuts);
+		add("temporal_detail", in.temporalDetail);
 		add("fast_objects", in.fastObjects);
 		add("low_latency", in.lowLatency);
 		add("grain_separation", in.grainSeparation);

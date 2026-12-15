@@ -379,6 +379,34 @@ namespace Gpu
 	{
 		if (!cfg.IsEnabled() && hasCarry_)
 			ResetCarry();
+		if ((cfg_.enableAnchoredCarry && !cfg.enableAnchoredCarry) ||
+		    (cfg_.enableDpbDetailBankV2 && !cfg.enableDpbDetailBankV2))
+		{
+			hasAnchor_ = false;
+			anchorW_ = 0;
+			anchorH_ = 0;
+			anchorAgeFrames_ = 0;
+			anchorSeq_ = kInvalidBandRingSeq;
+			anchorSourceTex_ = nullptr;
+			anchorHomography_ = Homography3x3{};
+			hasAnchorSampleSig_ = false;
+			anchorSampleSig_.clear();
+			anchorSampleW_ = 0;
+			anchorSampleH_ = 0;
+		}
+		if (cfg_.enableTwoFrameSameRoleStatsPool && !cfg.enableTwoFrameSameRoleStatsPool)
+		{
+			for (int r = 0; r < 3; ++r)
+			{
+				hasPrevRoleStats_[r] = false;
+				prevRoleStatsCw_[r] = 0;
+				prevRoleStatsCh_[r] = 0;
+				prevRoleStatsK_[r] = 0;
+				prevRoleStatsTimeSec_[r] = 0.0;
+				for (int j = 0; j < 3; ++j)
+					prevRoleStatsRoles_[r][j] = 0;
+			}
+		}
 		if (ClampHBandTopSigma(cfg.hBandTopSigma) != ClampHBandTopSigma(cfg_.hBandTopSigma))
 		{
 			for (BandRingSlot& s : bandRing_)

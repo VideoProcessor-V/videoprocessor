@@ -38,6 +38,7 @@
 #include <QWidget>
 #include <MainConfigSchema.h>
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
+#include <VP-V/core/lib/RetiredSettings.h>
 #include <VP-V/core/lib/ShortcutDefaults.h>
 #include <VP-V/host/ConfigPageHost.h>
 #include <string>
@@ -80,14 +81,16 @@ namespace Vpv
 			if (captureDisplayFixes)
 			{
 				captureDisplayFixes->setEnabled(false);
+				const RetiredSettings::Key* retired = RetiredSettings::FindVpvGeneralKey("capture_display_fixes");
+				const QString retiredReason = retired
+					? QString::fromUtf8(retired->replacement)
+					: QStringLiteral("Bill's DeckLink translation and display topology selection are in force in both pathways; capture_display_fixes is retired and ignored");
 				captureDisplayFixes->setToolTip(QStringLiteral(
-					"Inactive. VideoProcessor uses Bill's upstream DeckLink translation and display mode selection in both "
-					"pathways; the VP-V capture/display fixes are offered to Bill and this setting has no effect now. "
-					"The value in the configuration file is kept as it is."));
+					"Retired setting (inactive). %1. The value in the configuration file is kept as it is.").arg(retiredReason));
 				layout->addWidget(captureDisplayFixes);
 			}
 			auto* note = Note(kit, QStringLiteral(
-				"Capture / display fixes: Bill's DeckLink translation and display topology selection are in force in both "
+				"Retired setting — Capture / display fixes: Bill's DeckLink translation and display topology selection are in force in both "
 				"pathways; capture_display_fixes ignored."));
 			note->setObjectName(QStringLiteral("vpv.input.capture_fixes.note"));
 			layout->addWidget(note);
@@ -429,6 +432,11 @@ namespace Vpv
 		if (!root) return;
 		if (auto* edit = root->findChild<QLineEdit*>(QStringLiteral("config.shortcuts.global_actions")))
 		{
+			if (edit->property("vpvExplicitOverride").toBool() && edit->text().trimmed().isEmpty())
+			{
+				edit->setPlaceholderText(QStringLiteral("Explicitly none (click Reset to restore pathway default)"));
+				return;
+			}
 			edit->setPlaceholderText(vpvOn ?
 				QStringLiteral("Default: state_report (for example: state_report, config_editor, toggle_noui)") :
 				QStringLiteral("Default: none (Original pathway; for example: config_editor, toggle_noui)"));
@@ -559,12 +567,16 @@ namespace Vpv
 			if (magewellRecover)
 			{
 				magewellRecover->setEnabled(false);
+				const RetiredSettings::Key* retired = RetiredSettings::FindVpvGeneralKey("magewell_recover_faults");
+				const QString retiredReason = retired
+					? QString::fromUtf8(retired->replacement)
+					: QStringLiteral("Bill's Magewell recovery is in force in both pathways; magewell_recover_faults is retired and ignored");
 				magewellRecover->setToolTip(QStringLiteral(
-					"Inactive. VideoProcessor uses Bill's Magewell recovery in both pathways; the VP-V recovery fix is "
-					"offered to Bill and this setting has no effect now. The value in the configuration file is kept as it is."));
+					"Retired setting (inactive). %1. The value in the configuration file is kept as it is.").arg(retiredReason));
 				column->addWidget(magewellRecover);
 			}
-			auto* magewellNote = Note(kit, QStringLiteral("Magewell recovery: Bill's in force; magewell_recover_faults ignored"));
+			auto* magewellNote = Note(kit, QStringLiteral(
+				"Retired setting — Magewell recovery: Bill's in force; magewell_recover_faults ignored"));
 			magewellNote->setObjectName(QStringLiteral("vpv.both.magewell_recovery.note"));
 			column->addWidget(magewellNote);
 			// Shown only when the stored value asks for non-default behaviour (false): no silent no-op.

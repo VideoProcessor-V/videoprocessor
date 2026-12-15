@@ -505,6 +505,11 @@ namespace Calibration
 				newSink->Block();
 				sink.reset();
 				starting = false;
+				startFailed = true;
+				startFailure = SessionStatus{};
+				startFailure.kind = kind;
+				startFailure.step = SessionStep::Cancelled;
+				startFailure.message = "Calibration cancelled.";
 				return;
 			}
 		}

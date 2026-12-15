@@ -24,4 +24,15 @@ namespace RetiredSettings
 			if (key == entry.key) return &entry;
 		return nullptr;
 	}
+
+	const Key* FindVpvGeneralKey(const std::string& key)
+	{
+		static const Key keys[] = {
+			{ "magewell_recover_faults", "Bill's Magewell recovery is in force in both pathways; magewell_recover_faults is retired and ignored" },
+			{ "capture_display_fixes", "Bill's DeckLink translation and display topology selection are in force in both pathways; capture_display_fixes is retired and ignored" },
+		};
+		for (const Key& entry : keys)
+			if (key == entry.key) return &entry;
+		return nullptr;
+	}
 }

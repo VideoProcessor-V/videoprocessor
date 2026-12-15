@@ -12,6 +12,7 @@
 
 #include <VP-V/modules/colour/appearance/AmbientConfig.h>
 #include <VP-V/core/lib/CaptureDisplayFixes.h>
+#include <VP-V/core/lib/RetiredSettings.h>
 #include <ConfigFile.h>
 #include <DebugLog.h>
 #include <MainConfigSchema.h>
@@ -24,6 +25,7 @@
 #include <VP-V/modules/output/calibration_lut/calibration/LedRun.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
 
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -31,6 +33,24 @@
 
 namespace
 {
+void LogRetiredGeneralKeyOnce(const ConfigFile& config, const char* key)
+{
+	std::string raw;
+	if (!config.TryGetString("general", key, raw))
+		return;
+	const RetiredSettings::Key* retired = RetiredSettings::FindVpvGeneralKey(key);
+	if (!retired)
+		return;
+	static std::mutex sLoggedMutex;
+	static std::set<std::string> sLoggedKeys;
+	bool first = false;
+	{
+		std::lock_guard<std::mutex> guard(sLoggedMutex);
+		first = sLoggedKeys.insert(key).second;
+	}
+	if (first)
+		DebugLog::Log("%s", RetiredSettings::KeyNote("general", *retired).c_str());
+}
 bool ReadShortcutsGlobalHotkeys(const ConfigFile& config, bool& enabled,
 	std::string& error)
 {
@@ -263,7 +283,8 @@ void LoadStartupDialogSettings(VpvGuiInternal::DialogState& s,
 		if (!ReadGeneralBoolean(profileConfig, "magewell_recover_faults", true, recoverFaults, delta6Error))
 			DebugLog::Log("Startup setting retained default: %s", delta6Error.c_str());
 		Vpv::Diagnostics::GlobalLogSizeGuard().SetOriginalPathway(originalPathway);
-		// P-LOST A14: Bill's Magewell recovery is in force; the VP-V recovery setters are parked.
+		// P-LOST A14 / OD-10: Bill's Magewell recovery is in force; magewell_recover_faults is retired.
+		LogRetiredGeneralKeyOnce(profileConfig, "magewell_recover_faults");
 		if (!recoverFaults)
 			DebugLog::Log("Magewell recovery: Bill's in force; magewell_recover_faults ignored");
 		bool captureDisplayFixes = true;
@@ -271,6 +292,7 @@ void LoadStartupDialogSettings(VpvGuiInternal::DialogState& s,
 		if (!ReadGeneralBoolean(profileConfig, "capture_display_fixes", true, captureDisplayFixes, delta6Error))
 			DebugLog::Log("Startup setting retained default: %s", delta6Error.c_str());
 		// Upstream Bill DeckLink translation and display topology selection remain untouched in both pathways.
+		LogRetiredGeneralKeyOnce(profileConfig, "capture_display_fixes");
 		if (!captureDisplayFixes)
 			DebugLog::Log("Capture/display fixes: Bill's in force; capture_display_fixes ignored");
 	}

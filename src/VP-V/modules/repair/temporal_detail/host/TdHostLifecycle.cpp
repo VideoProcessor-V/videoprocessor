@@ -3,6 +3,7 @@
 //
 // Temporal Detail Host Lifecycle — status formatting, demand/overload ladder, release/settings, ReadProducts, OnFrameLive.
 #include <VP-V/modules/repair/temporal_detail/host/TdHostInternal.h>
+#include <cctype>
 
 namespace TdV2
 {
@@ -40,8 +41,21 @@ namespace TdV2
 			const size_t start = i;
 			while (i < list.size() && list[i] != ',' && list[i] != ' ' && list[i] != ';' && list[i] != '\t')
 				++i;
-			if (i - start == wantLen && list.compare(start, wantLen, slotName) == 0)
-				return true;
+			if (i - start == wantLen)
+			{
+				bool match = true;
+				for (size_t k = 0; k < wantLen; ++k)
+				{
+					if (std::tolower(static_cast<unsigned char>(list[start + k])) !=
+					    std::tolower(static_cast<unsigned char>(slotName[k])))
+					{
+						match = false;
+						break;
+					}
+				}
+				if (match)
+					return true;
+			}
 		}
 		return false;
 	}
@@ -88,6 +102,10 @@ namespace TdV2
 		st.wiredToLiveRenderer = true;
 		st.picturePassConnected = picturePassConnected_;
 		st.picturePassSummary = livePictureSummary_;
+		st.transformIdentified8x8 = (input_.codingGrid.valid &&
+			input_.codingGrid.detectedPeriodX == 8 &&
+			input_.codingGrid.detectedPeriodY == 8);
+		st.tier = effectiveTier_;
 		st.usableLeadE = usableLeadE_;
 		st.aheadBoundBy = aheadBoundBy_;
 		st.lateCarried = (horizonDecision_.level == HorizonLevel::LateCarryH4 && horizonDecision_.allowLateCarry);
@@ -414,7 +432,10 @@ namespace TdV2
 		flags |= (lastConfig_.enableHalfResChromaL ? 1ull : 0ull) << 16;
 		flags |= (lastConfig_.enableLeanChromaLumaReuse ? 1ull : 0ull) << 17;
 		flags |= (faceDeclared_ ? 1ull : 0ull) << 18;
+		flags |= (lastConfig_.enableBandDependentPool ? 1ull : 0ull) << 19;
+		flags |= (lastConfig_.enableEmpiricalBayesShrinkage ? 1ull : 0ull) << 20;
 		mix(flags);
+		mix(static_cast<uint64_t>(lastConfig_.momentPoolRadiusCells));
 		mix(static_cast<uint64_t>(effectiveTier_));
 		return h;
 	}

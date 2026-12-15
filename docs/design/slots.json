@@ -578,6 +578,7 @@
         "td_h_band_top_sigma",
         "td_hard_fb_gate",
         "td_limit_kappa",
+        "td_lookahead_frames",
         "td_mode",
         "td_neighborhood_clamp",
         "td_overlay",

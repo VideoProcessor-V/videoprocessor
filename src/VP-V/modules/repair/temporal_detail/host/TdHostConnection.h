@@ -301,10 +301,12 @@ namespace TdV2
 		unsigned long long DemandDeclarations() const { return declarations_; }
 		void SetOmitChromaArenaReserveForTest(bool omit) noexcept { omitChromaArenaForTest_ = omit; }
 
+		// Public helper so CoreSegments::UpdatePipelineSlots shares the exact same repair.temporal_detail slot-off token check.
+		static bool HasTemporalDetailSlotOff(const VpvRenderer::Fields* settings);
+
 	private:
 		struct LiveGpuRuntime;
 
-		static bool HasTemporalDetailSlotOff(const VpvRenderer::Fields* settings);
 		static bool IsOffOrOriginal(const Frame& f)
 		{
 			return f.originalPathway || f.settings == nullptr || f.settings->temporalDetail == "off" ||

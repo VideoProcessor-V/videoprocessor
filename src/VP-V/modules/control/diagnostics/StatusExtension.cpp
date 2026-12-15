@@ -81,6 +81,7 @@ namespace StatusExtension
 		in.appearance = snapshot.vp.appearance;
 		in.btbWtw = snapshot.vp.btbWtw;
 		in.sceneCuts = snapshot.vp.sceneCuts;
+		in.temporalDetail = snapshot.vp.temporalDetail;
 		in.fastObjects = snapshot.vp.fastObjects;
 		in.lowLatency = snapshot.vp.lowLatency;
 		in.grainSeparation = snapshot.vp.grainSeparation;

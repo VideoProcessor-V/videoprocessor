@@ -35,6 +35,18 @@ namespace Vpv
 				HasPrefix(normalized, "calibration.");
 		}
 
+		inline std::string ToLowerAscii(const std::string& value)
+		{
+			std::string out = value;
+			for (size_t i = 0; i < out.size(); ++i)
+			{
+				const char c = out[i];
+				if (c >= 'A' && c <= 'Z')
+					out[i] = static_cast<char>(c - 'A' + 'a');
+			}
+			return out;
+		}
+
 		inline bool IsVpvRestartKey(const std::string& section, const std::string& key)
 		{
 			if (section != "vpv" && section != "vprenderer" && section != "vpvr.display" && section != "display")
@@ -46,6 +58,22 @@ namespace Vpv
 				key == "frame_analysis_store" ||
 				key == "resync_event" ||
 				key == "entrance_gpu_drain";
+		}
+
+		// OD-05: keys whose change rebuilds the renderer pipeline/FBO graph without a full process restart.
+		inline bool IsVpvRendererRebuildKey(const std::string& normalizedSection, const std::string& normalizedKey)
+		{
+			const std::string sec = ToLowerAscii(normalizedSection);
+			const std::string key = ToLowerAscii(normalizedKey);
+			const bool rendererSection =
+				sec == "vprenderer" ||
+				HasPrefix(sec, "vprenderer.") ||
+				HasPrefix(sec, "vpvr.") ||
+				sec == "display" ||
+				sec == "vpv";
+			if (!rendererSection)
+				return false;
+			return key == "fbo_float32" || key == "dejudder_warp_stage";
 		}
 
 		inline bool IsVpvInterfaceKey(const std::string& section, const std::string& key)
@@ -82,6 +110,14 @@ namespace Vpv
 			if (IsVpvInterfaceKey(section, key))
 				return ActionT::ApplyInterface;
 			return baseAction;
+		}
+	}
+
+	namespace ApplyPolicy
+	{
+		inline bool IsVpvRendererRebuildKey(const std::string& normalizedSection, const std::string& normalizedKey)
+		{
+			return ApplyPolicyDetail::IsVpvRendererRebuildKey(normalizedSection, normalizedKey);
 		}
 	}
 }

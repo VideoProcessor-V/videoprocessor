@@ -841,6 +841,7 @@
           "td_h_band_top_sigma",
           "td_hard_fb_gate",
           "td_limit_kappa",
+          "td_lookahead_frames",
           "td_mode",
           "td_neighborhood_clamp",
           "td_overlay",
@@ -863,7 +864,7 @@
           "motion.estimation"
         ]
       },
-      "fallback_when_missing": "Read path wired in shadow (FP4); the picture pass is not connected. Off or Original: nothing runs. A missing shared product shows its named stand-in."
+      "fallback_when_missing": "Stage-4 live Entrance picture pass wired (shadow runs analysis/telemetry/P3 precompute without altering output pixels; on runs live luma + lean chroma + H4 late-carry pass; slot status stays placeholder pending cross-pack manifest promotion). Off or Original: nothing runs. A missing shared product shows its named stand-in."
     },
     {
       "slot": "repair.deband",

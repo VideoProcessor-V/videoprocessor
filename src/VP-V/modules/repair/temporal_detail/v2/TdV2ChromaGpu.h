@@ -425,6 +425,18 @@ namespace Gpu
 			    cfg.cellPx != prev.cellPx || cfg.preset != prev.preset)
 			{
 				Reset();
+				return;
+			}
+			if ((prev.enableAnchoredCarry && !cfg.enableAnchoredCarry) ||
+			    (prev.enableDpbDetailBankV2 && !cfg.enableDpbDetailBankV2))
+			{
+				hasChromaAnchor_ = false;
+				chromaAnchorSourceTex_ = nullptr;
+				chromaAnchorSeq_ = 0;
+				hasChromaAnchorSeq_ = false;
+				chromaAnchorW_ = 0;
+				chromaAnchorH_ = 0;
+				chromaAnchorAge_ = 0;
 			}
 		}
 		const Config& GetConfig() const { return cfg_; }

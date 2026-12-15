@@ -403,11 +403,6 @@ namespace Vpv
 			if (sec == "decklink")
 				return key == "rgb_8bit_packing" || key == "rgb_10bit_packing" || key == "rgb_12bit_packing" ||
 					HasRuleKey(MainConfigSchema::SchemaHooks::VpRules("decklink"), key);
-			if (sec == "directshow.conversion")
-				return key == "conversion_method" || key == "min_core_count" ||
-					key == "max_core_count" || key == "chroma_downsampling";
-			if (sec == "directshow.ppm")
-				return key == "ppm";
 			if (sec == "logging")
 				return HasRuleKey(MainConfigSchema::SchemaHooks::VpRules("logging"), key);
 			if (sec == "shader.standard" || sec.rfind("shader.standard.", 0) == 0)

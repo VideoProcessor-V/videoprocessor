@@ -1400,12 +1400,17 @@ void VpvHostAccess::OnApplyApplicationState(
 			}
 			RendererExtension::SettingsLoad(c);
 		}
-		std::string fallbackChroma = snapshot.renderer.chromaUpscaler.empty()
-			? std::string("auto") : snapshot.renderer.chromaUpscaler;
+		std::string fallbackChroma;
+		bool fallbackPresentEveryVsync = false;
+		if (sourceHostConfig)
+		{
+			RendererConfigView(*sourceHostConfig).TryGetDisplayString("chroma_upscaler", fallbackChroma);
+			RendererConfigView(*sourceHostConfig).TryGetDisplayBool("present_every_vsync", fallbackPresentEveryVsync);
+		}
 		RendererExtension::SettingsOverrides overrides;
 		c.phase = RendererExtension::SettingsPhase::PostLoad;
-		c.flag = snapshot.renderer.presentEveryVsync;
-		c.other = &fallbackChroma;
+		c.flag = fallbackPresentEveryVsync;
+		c.other = fallbackChroma.empty() ? nullptr : &fallbackChroma;
 		c.result = &overrides;
 		RendererExtension::SettingsLoad(c);
 		hasExplicitPathway = true;

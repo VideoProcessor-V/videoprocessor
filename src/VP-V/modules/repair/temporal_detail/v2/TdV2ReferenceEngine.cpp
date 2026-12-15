@@ -238,6 +238,22 @@ namespace TdV2
 	{
 		if (cfg.mode == Mode::Off && hasCarry_)
 			ResetCarry();
+		if ((cfg_.enableAnchoredCarry && !cfg.enableAnchoredCarry) ||
+		    (cfg_.enableDpbDetailBankV2 && !cfg.enableDpbDetailBankV2))
+		{
+			hasAnchor_ = false;
+			anchorClean_ = TdV2Plane();
+			anchorPrecisionCells_.clear();
+			anchorHomography_ = Homography3x3{};
+			anchorAgeFrames_ = 0;
+			anchorBarredCells_.clear();
+			anchorReseedCells_.clear();
+		}
+		if (cfg_.enableTwoFrameSameRoleStatsPool && !cfg.enableTwoFrameSameRoleStatsPool)
+		{
+			for (auto& slot : sameRoleStats_)
+				slot.Reset();
+		}
 		if (ClampHBandTopSigma(cfg.hBandTopSigma) != ClampHBandTopSigma(cfg_.hBandTopSigma))
 		{
 			a2eHistory_.Reset();

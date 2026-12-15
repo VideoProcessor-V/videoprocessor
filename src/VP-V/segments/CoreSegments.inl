@@ -50,14 +50,16 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 			? VpSkeleton::Admission::LatencyMode::Competitive
 			: VpSkeleton::Admission::LatencyMode::Games)
 		: nextLatencyMode;
+	const bool tdSlotOff = TdV2::TdHostConnection::HasTemporalDetailSlotOff(&settings);
 	if (settings.pipelineOriginalPathway ||
 		settings.temporalDetail == "off" ||
+		tdSlotOff ||
 		tdCheckLatencyMode == VpSkeleton::Admission::LatencyMode::Competitive ||
 		(tdCheckLatencyMode == VpSkeleton::Admission::LatencyMode::Games && !settings.tdGamesMode))
 	{
 		tdHost.Release(d3d11 ? d3d11->gpu : nullptr);
 		ReleaseFallback("scratch_arena");
-		if (settings.pipelineOriginalPathway || settings.temporalDetail == "off")
+		if (settings.pipelineOriginalPathway || settings.temporalDetail == "off" || tdSlotOff)
 		{
 			ReleaseFallback("product.temporal_detail");
 		}

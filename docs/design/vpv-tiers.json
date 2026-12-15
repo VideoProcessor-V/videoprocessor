@@ -418,7 +418,7 @@
             "shadow",
             "on"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         },
         {
           "key": "td_lookahead_frames",
@@ -460,7 +460,7 @@
             "2.5",
             "3.0"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         },
         {
           "key": "td_mode",
@@ -469,7 +469,7 @@
             "cell",
             "strict"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         },
         {
           "key": "td_overlay",
@@ -481,7 +481,7 @@
             "focus",
             "motion"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         },
         {
           "key": "td_solver",
@@ -490,7 +490,7 @@
             "active_set",
             "legacy_clip"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         },
         {
           "key": "td_quality_signal",
@@ -500,7 +500,7 @@
             "non_block_step",
             "legacy_block_8px"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         },
         {
           "key": "td_stats_pooling",
@@ -510,7 +510,7 @@
             "two_frame_same_role",
             "legacy_1x1"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         },
         {
           "key": "td_anchored_carry",
@@ -519,7 +519,7 @@
             "off",
             "on"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         },
         {
           "key": "td_smooth_warp",
@@ -528,7 +528,7 @@
             "on",
             "off"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         },
         {
           "key": "td_hard_fb_gate",
@@ -537,7 +537,7 @@
             "on",
             "off"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         },
         {
           "key": "td_chroma_weights",
@@ -546,7 +546,7 @@
             "independent",
             "reuse_luma"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         },
         {
           "key": "td_smooth_grain_guard",
@@ -555,7 +555,7 @@
             "on",
             "off"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         },
         {
           "key": "td_subpixel_debias",
@@ -564,7 +564,7 @@
             "off",
             "on"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         },
         {
           "key": "td_edge_upsample",
@@ -573,7 +573,7 @@
             "off",
             "on"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         },
         {
           "key": "td_neighborhood_clamp",
@@ -582,7 +582,7 @@
             "off",
             "on"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         },
         {
           "key": "td_region_tailoring",
@@ -591,7 +591,7 @@
             "off",
             "on"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         },
         {
           "key": "td_bokeh_match_delta",
@@ -602,7 +602,7 @@
             "0.25",
             "0.375"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         },
         {
           "key": "td_region_deband",
@@ -611,7 +611,7 @@
             "off",
             "on"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         },
         {
           "key": "td_h_band_top_sigma",
@@ -623,7 +623,7 @@
             "0.70",
             "0.85"
           ],
-          "slot": "repair.encoding"
+          "slot": "repair.temporal_detail"
         }
       ],
       "planned": [

@@ -38,6 +38,10 @@ namespace RetiredSettings
 	// so the VP-V table compiles only in VP-V code (Bill's translation units see this declaration alone).
 	const Key* FindVpvKey(const std::string& key);
 
+	// OD-10 (2026-12-15): Retired [general] keys (kept separate from FindVpvKey so [vprenderer.*]
+	// profile validation does not accept [general] keys).
+	const Key* FindVpvGeneralKey(const std::string& key);
+
 	struct Value
 	{
 		const char* key;
