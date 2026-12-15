@@ -883,6 +883,10 @@
     <ClCompile Include="..\VP-V\modules\control\diagnostics\tests\DiagnosticsAdapterTests.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\tests\VpvProfileQueueAdviceTests.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\tests\VpvRendererSettingsPostLoadTests.cpp" />
+    <ClCompile Include="..\VP-V\tests\SettingsDeepDiveCarbonTests.cpp" />
+    <ClCompile Include="..\VP-V\tests\OdAndTdSettingsTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\control\config\tests\SourceResolutionParseNoticeTests.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\tests\VpvRendererSettingsParseTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\StateReportTests.cpp" />

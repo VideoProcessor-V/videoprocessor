@@ -13,7 +13,9 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="..\VP-V\modules\control\config\tests\VpvConfigTestsMain.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\tests\VpvConfigTestsMain.cpp">
+      <PreprocessorDefinitions>RunVpvRestoredConfigTests=RunVpvRestoredDeepDiveAndOdTdConfigTests;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\control\config\config_pages\VpvSection.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\config_pages\VpvRenderingProfileSections.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\config_pages\VpvGeneralPageCards.cpp" />
@@ -66,6 +68,8 @@
     <ClCompile Include="..\VP-V\modules\control\config\tests\VpvConfigTests.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\tests\VpvConfigRestoredTests.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\tests\VpvConfigRestoredTests2.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\tests\VpvSettingsDeepDiveConfigTests.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\tests\VpvOdAndTdSettingsConfigTests.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\tests\ConfigIdentityDump.cpp" />
     <ClCompile Include="..\VP-V\modules\drive\projector_control\SerialPort.cpp">
       <ObjectFileName>$(IntDir)LedSerialPortStandalone.obj</ObjectFileName>
