@@ -342,5 +342,62 @@ namespace RendererHostHelpersTestsNs
 			Assert::AreEqual(std::string("BILL_V2"), billNlsShaderSource,
 				L"Re-staging over an externally updated Bill source must restore the updated BILL_V2");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ForgetVpNlsHostStateErasesAbaLatchedSafeFitAndStagedSource)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ForgetVpNlsHostStateErasesAbaLatchedSafeFitAndStagedSource)
+		{
+			int reusedHostAddr = 0;
+			int otherLiveHostAddr = 0;
+			struct Guard
+			{
+				const void* h1;
+				const void* h2;
+				~Guard()
+				{
+					Vpv::RendererHost::ForgetVpNlsHostState(h1);
+					Vpv::RendererHost::ForgetVpNlsHostState(h2);
+				}
+			} guard{ &reusedHostAddr, &otherLiveHostAddr };
+
+			pl_hook fakeHook{};
+			fakeHook.signature = 0xCAFEBABE12345678ull;
+			Vpv::RendererHost::RecordVpNlsSafeFitRetry(&reusedHostAddr, &fakeHook);
+			Vpv::RendererHost::RecordVpNlsSafeFitRetry(&otherLiveHostAddr, &fakeHook);
+
+			auto readMockShader = [](const std::string& name, std::string& source, std::string& resolvedPath, std::string&) -> bool {
+				if (name.find("vp_NLS.glsl") == std::string::npos)
+					return false;
+				source = "//!HOOK OUTPUT\nvec4 hook() { return vec4(0.5); }\n";
+				resolvedPath = name;
+				return true;
+			};
+			ConfiguredShaderRule nlsRule;
+			nlsRule.filename = "shaders\\NLS.glsl";
+			std::string deadHostBillSource = "DEAD_HOST_BILL_NLS";
+			Vpv::RendererHost::StageVpNlsShaderSourceForWarmup(
+				&reusedHostAddr, deadHostBillSource, nlsRule, {}, {}, readMockShader);
+			Assert::IsTrue(Vpv::RendererHost::IsVpNlsSafeFitLatched(&reusedHostAddr));
+			Assert::IsTrue(Vpv::RendererHost::HasFailedVpNlsSignature(&reusedHostAddr));
+
+			// Naive negative control: without ForgetVpNlsHostState on teardown, a new ImplState allocated
+			// at &reusedHostAddr inherits safeFitLatched == true and failedSignature != 0 on frame 1.
+			Assert::IsTrue(Vpv::RendererHost::IsVpNlsSafeFitLatched(&otherLiveHostAddr),
+				L"negative control: un-forgotten sibling host retains safeFitLatched");
+
+			// Teardown forgets reusedHostAddr; new ImplState at same address starts 100% clean.
+			Vpv::RendererHost::ForgetVpNlsHostState(&reusedHostAddr);
+			Assert::IsFalse(Vpv::RendererHost::IsVpNlsSafeFitLatched(&reusedHostAddr),
+				L"ForgetVpNlsHostState must clear safeFitLatched for ABA pointer reuse");
+			Assert::IsFalse(Vpv::RendererHost::HasFailedVpNlsSignature(&reusedHostAddr),
+				L"ForgetVpNlsHostState must clear failedSignature for ABA pointer reuse");
+			std::string newHostBillSource = deadHostBillSource;
+			Vpv::RendererHost::RestoreBillNlsShaderSource(&reusedHostAddr, newHostBillSource);
+			Assert::AreEqual(deadHostBillSource, newHostBillSource,
+				L"ForgetVpNlsHostState must erase savedBillSource so a new host at the same address is never clobbered");
+			Assert::IsTrue(Vpv::RendererHost::IsVpNlsSafeFitLatched(&otherLiveHostAddr),
+				L"ForgetVpNlsHostState on host A must not disturb distinct live host B");
+		}
 	};
 }

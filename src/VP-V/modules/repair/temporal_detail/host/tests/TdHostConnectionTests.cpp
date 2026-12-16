@@ -27,7 +27,10 @@
 
 #include "TdHostTestSupport.h"
 
+#include <VP-V/core/FallbackStatus.h>
 #include <VP-V/core/PipelineSlots.h>
+#include <VP-V/core/VramGovernor.h>
+#include <VP-V/core/VramUsers.h>
 #include <VP-V/core/SlotRegistry.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
@@ -4585,6 +4588,121 @@ imageStore(dst_split, p, vec4(0.0, 0.0, 0.0, yCode));
 			Assert::IsTrue(disp4k60 < disp4k24,
 				L"F6 4K60-Lean must issue strictly fewer dispatches than 4K24-Lean (eliminating Layer-4 H-band guard dispatches)");
 			hw.AssertCleanLog(L"LiveApplyEntrancePicturePass_4k60Lean_GpuHwBench");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ProductFallbackArbitrationEliminatesVramShedAndGamesModeFlapping)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ProductFallbackArbitrationEliminatesVramShedAndGamesModeFlapping)
+		{
+			int governorOwnerTag = 0;
+			struct VramResetGuard
+			{
+				const void* owner = nullptr;
+				~VramResetGuard()
+				{
+					if (owner)
+						VpSkeleton::VramUsers::Instance().ClearGovernorPlan(owner);
+					VpSkeleton::VramUsers::Instance().ResetForTesting();
+				}
+			} vramGuard{ &governorOwnerTag };
+			VpSkeleton::VramUsers::Instance().ResetForTesting();
+
+			VpvRenderer::Fields onS = FieldsWith("on");
+			RecordingDemand demand;
+			RecordingProducts products;
+			TdHostConnection conn;
+
+			FallbackStatus::Registry status;
+			size_t transitions = 0;
+			auto syncToStatus = [&](const FallbackCatalog::Decision& d) {
+				const std::string before = status.Heading();
+				if (d.engaged)
+					status.Engage(d.id, d.reason);
+				else
+					status.Release(d.id);
+				if (status.Heading() != before)
+					++transitions;
+			};
+
+			// 1. Publish a GovernorPlan shedding kUserTemporalDetail while horizon is FullH0.
+			auto shedPlan = std::make_shared<VpSkeleton::GovernorPlan>();
+			VpSkeleton::UserGrant tdGrant{};
+			tdGrant.id = VpSkeleton::kUserTemporalDetail;
+			tdGrant.name = VpSkeleton::VramUserName(VpSkeleton::kUserTemporalDetail);
+			tdGrant.tier = VpSkeleton::Tier::T2;
+			tdGrant.bytes = 0;
+			tdGrant.reduced = true;
+			tdGrant.shed = true;
+			shedPlan->grants.push_back(tdGrant);
+			VpSkeleton::VramUsers::Instance().SetGovernorPlan(&governorOwnerTag, shedPlan);
+
+			pl_tex_t fakeYTex{};
+			fakeYTex.params.w = 320;
+			fakeYTex.params.h = 180;
+			uint64_t fakeGpuToken = 1u;
+			uint64_t fakeDispatchToken = 2u;
+			const pl_gpu fakeGpuPtr = reinterpret_cast<pl_gpu>(&fakeGpuToken);
+			const pl_dispatch fakeDispatchPtr = reinterpret_cast<pl_dispatch>(&fakeDispatchToken);
+			pl_frame renderImg{};
+			renderImg.num_planes = 1;
+			renderImg.planes[0].texture = &fakeYTex;
+			renderImg.repr.bits.color_depth = 10;
+			renderImg.repr.bits.sample_depth = 10;
+
+			for (uint64_t seq = 1; seq <= 5; ++seq)
+			{
+				PublishAll(products, seq);
+				TdHostConnection::Frame f = FrameOf(onS, false, seq, demand, products);
+				f.syncFallback = syncToStatus;
+				conn.OnFrame(f);
+				if (seq > 1)
+				{
+					Assert::IsTrue(status.Heading().find("shed by VRAM governor") != std::string::npos,
+						L"OnFrame at FullH0 must NOT release active VRAM-shed fallback mid-frame");
+				}
+				conn.ArmRenderContext(fakeGpuPtr, fakeDispatchPtr,
+					renderImg, nullptr, 60.0, false, syncToStatus, true);
+			}
+			Assert::AreEqual(size_t(1), transitions,
+				L"5 consecutive VRAM-shed frames at H0 must produce exactly 1 FallbackStatus transition (zero 60 Hz flapping)");
+
+			// Naive negative control on same FallbackStatus::Registry: uncoordinated Released + Engaged every frame flaps twice/frame.
+			FallbackStatus::Registry naiveStatus;
+			size_t naiveTransitions = 0;
+			for (int i = 0; i < 5; ++i)
+			{
+				const std::string b0 = naiveStatus.Heading();
+				naiveStatus.Release("product.temporal_detail");
+				if (naiveStatus.Heading() != b0) ++naiveTransitions;
+				const std::string b1 = naiveStatus.Heading();
+				naiveStatus.Engage("product.temporal_detail", "Temporal detail shed by VRAM governor (insufficient video memory)");
+				if (naiveStatus.Heading() != b1) ++naiveTransitions;
+			}
+			Assert::AreEqual(size_t(9), naiveTransitions,
+				L"negative control: unarbitrated per-frame release/re-engage flaps FallbackStatus on every frame");
+
+			// 2. Clearing the shed GovernorPlan un-sheds immediately on the next ArmRenderContext and restores H0 clean state.
+			VpSkeleton::VramUsers::Instance().ClearGovernorPlan(&governorOwnerTag);
+			PublishAll(products, 6u);
+			TdHostConnection::Frame f6 = FrameOf(onS, false, 6u, demand, products);
+			f6.syncFallback = syncToStatus;
+			conn.OnFrame(f6);
+			conn.ArmRenderContext(fakeGpuPtr, fakeDispatchPtr,
+				renderImg, nullptr, 60.0, false, syncToStatus, true);
+			Assert::AreEqual(std::string("Fallbacks engaged: none"), status.Heading(),
+				L"lifting VRAM shed at H0 must release product.temporal_detail cleanly");
+			Assert::AreEqual(size_t(2), transitions);
+
+			// 3. Direct Competitive latency refusal on OnFrame visibly engages latency-refusal fallback instead of silently releasing.
+			TdHostConnection::Frame fComp = f6;
+			fComp.seq = 7u;
+			fComp.latencyMode = VpSkeleton::Admission::LatencyMode::Competitive;
+			conn.OnFrame(fComp);
+			Assert::IsFalse(conn.Active());
+			Assert::IsTrue(status.Heading().find("competitive low latency") != std::string::npos,
+				L"Competitive mode with TD requested must visibly report competitive low-latency fallback");
+			conn.Release();
 		}
 	};
 

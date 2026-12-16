@@ -23,6 +23,7 @@
 #include <UnifiedProfileRuntime.h>
 #include <VideoState.h>
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/abi/VpvHostCalls.h>
 #include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
 #include <VP-V/tests/SettingsTestSupport.h>
 
@@ -839,6 +840,105 @@ namespace PluginGuardTestsNs
 				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(dump3, "debandGrain"));
 				Assert::AreEqual(std::string("conventional"), SettingsTestSupport::DescribeValue(dump3, "sourceGeometryDetect"));
 			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(RendererDllRejectsOutOfBoundsRepeatInjectionAndSyncsIdleAndQueueChoiceNotices)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RendererDllRejectsOutOfBoundsRepeatInjectionAndSyncsIdleAndQueueChoiceNotices)
+		{
+			const char* billHost =
+				"[general]\npersist_profile_selection: false\n"
+				"[queue.normal]\nqueue_size: 32\ntarget_frames: 4\n"
+				"[vprenderer.default]\nquality: high\n";
+			const char* vpvBadQueueAndRenderer =
+				"[vpv]\npipeline_original_pathway: off\n"
+				"[queue.normal]\ntarget_latency_ms: 9999\nactive_picture_lookahead_frames: 42\n"
+				"[vprenderer.default]\nsource_resolution: bogus_res\ndither_vectors: own\n";
+			const char* vpvClean =
+				"[vpv]\npipeline_original_pathway: off\n"
+				"[queue.normal]\ntarget_latency_ms: 200\nactive_picture_lookahead_frames: 3\n"
+				"[vprenderer.default]\nsource_resolution: auto\ndither_vectors: auto\n";
+
+			SettingsTestSupport::ScopedSplitConfigDir cfgPair("vpv_track1a_notices", billHost, vpvBadQueueAndRenderer);
+
+			const std::string dllPath = SettingsTestSupport::ResolveBesideOrParent(
+				SettingsTestSupport::Here(), "vprenderer\\VideoProcessorVPRenderer.dll");
+			HMODULE plugin = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+			struct FreeGuard { HMODULE m; ~FreeGuard() { if (m) FreeLibrary(m); } } guard{ plugin };
+			Assert::IsNotNull(plugin, L"Build VideoProcessorVPRenderer.dll before this test");
+
+			std::string attachReason;
+			Assert::IsTrue(Vpv::PluginGuard::CheckAndAttach(plugin, attachReason),
+				std::wstring(attachReason.begin(), attachReason.end()).c_str());
+
+			const auto createFn = reinterpret_cast<VideoProcessorLibplaceboCreateRendererFn>(
+				GetProcAddress(plugin, VP_LIBPLACEBO_CREATE_EXPORT));
+			const auto destroyFn = reinterpret_cast<VideoProcessorLibplaceboDestroyRendererFn>(
+				GetProcAddress(plugin, VP_LIBPLACEBO_DESTROY_EXPORT));
+			Assert::IsTrue(createFn != nullptr && destroyFn != nullptr);
+
+			auto loadSnapshot = [](const std::string& hostPath) {
+				ConfigFile cfg;
+				Assert::IsTrue(cfg.Load(hostPath, ConfigFile::ReadPolicy::Fresh));
+				UnifiedProfileRuntime::Runtime runtime;
+				std::string err;
+				Assert::IsTrue(runtime.Initialize(cfg, {}, err), std::wstring(err.begin(), err.end()).c_str());
+				return runtime.GetSnapshot();
+			};
+
+			NoopRendererCallback callback;
+			struct RendGuard
+			{
+				IVideoRenderer* r = nullptr;
+				VideoProcessorLibplaceboDestroyRendererFn destroy = nullptr;
+				~RendGuard() { if (r && destroy) destroy(r); }
+			} rend{ createFn(&callback, 31, nullptr, nullptr, true, 4,
+				VideoConversionOverride::VIDEOCONVERSION_NONE, cfgPair.hostPath.c_str(), nullptr), destroyFn };
+			Assert::IsNotNull(rend.r);
+
+			// 1. repeat_reuse_test bound check: 64 succeeds (negative control), 65 and 0 fail visibly with status=invalid.
+			CString cmdReply;
+			Assert::IsTrue(VpvCalls::InvokeModuleCommand(rend.r, "repeat_reuse_test", "inject_cadence_repeats 64", cmdReply),
+				L"negative control: inject_cadence_repeats 64 (exact ceiling) must succeed");
+			Assert::AreEqual(std::wstring(L"status=ok"), std::wstring(cmdReply.GetString()));
+			Assert::IsFalse(VpvCalls::InvokeModuleCommand(rend.r, "repeat_reuse_test", "inject_cadence_repeats 65", cmdReply),
+				L"Rule 4: inject_cadence_repeats 65 (> 64 ceiling) must be rejected visibly, never silently clamped");
+			Assert::AreEqual(std::wstring(L"status=invalid"), std::wstring(cmdReply.GetString()));
+
+			// 2. Idle ApplyApplicationState (no VideoState yet) records invalid + retired notices, and fixing vpv.cfg while idle clears them!
+			CString activeState;
+			bool restart = false, live = false;
+			Assert::IsTrue(rend.r->ApplyApplicationState(*loadSnapshot(cfgPair.hostPath), activeState, restart, live));
+			Assert::IsTrue(VpvCalls::InvokeModuleCommand(rend.r, "choice_notices", "read", cmdReply));
+			std::wstring noticesW(cmdReply.GetString());
+			Assert::IsTrue(noticesW.find(L"source_resolution") != std::wstring::npos &&
+				noticesW.find(L"target_latency_ms") != std::wstring::npos &&
+				noticesW.find(L"active_picture_lookahead_frames") != std::wstring::npos &&
+				noticesW.find(L"dither_vectors") != std::wstring::npos,
+				L"idle ApplyApplicationState must record renderer, queue, and retired choice notices");
+
+			SettingsTestSupport::WriteExplicitSplitConfigFiles(cfgPair.hostPath, billHost, vpvClean);
+			Assert::IsTrue(rend.r->ApplyApplicationState(*loadSnapshot(cfgPair.hostPath), activeState, restart, live));
+			Assert::IsTrue(VpvCalls::InvokeModuleCommand(rend.r, "choice_notices", "read", cmdReply));
+			Assert::AreEqual(std::wstring(L"invalid=\nretired="), std::wstring(cmdReply.GetString()),
+				L"fixing invalid/retired keys while idle must immediately clear renderer DLL InvalidChoice & RetiredChoice");
+
+			// 3. With VideoState active, OnVideoState -> OnSettingsLoaded must preserve [queue.*] InvalidChoice notices!
+			SettingsTestSupport::WriteExplicitSplitConfigFiles(cfgPair.hostPath, billHost, vpvBadQueueAndRenderer);
+			Assert::IsTrue(rend.r->ApplyApplicationState(*loadSnapshot(cfgPair.hostPath), activeState, restart, live));
+			VideoStateComPtr validState = new VideoState();
+			validState->valid = true;
+			validState->displayMode = std::make_shared<DisplayMode>(1920, 1080, false, 24000, 1001);
+			validState->videoFrameEncoding = VideoFrameEncoding::BGRA_8BIT;
+			validState->eotf = EOTF::SDR;
+			validState->colorspace = ColorSpace::REC_709;
+			Assert::IsTrue(rend.r->OnVideoState(validState));
+			Assert::IsTrue(VpvCalls::InvokeModuleCommand(rend.r, "choice_notices", "read", cmdReply));
+			noticesW = cmdReply.GetString();
+			Assert::IsTrue(noticesW.find(L"target_latency_ms") != std::wstring::npos &&
+				noticesW.find(L"active_picture_lookahead_frames") != std::wstring::npos,
+				L"OnVideoState -> OnSettingsLoaded must NOT wipe out [queue.*] InvalidChoice notices");
 		}
 	};
 }

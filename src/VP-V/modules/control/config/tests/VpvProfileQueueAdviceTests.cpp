@@ -4,6 +4,7 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>   // the expected depths (the advice header declares only)
 #include <VP-V/modules/input/queue_timing/QueueLatency.h>
@@ -526,6 +527,67 @@ namespace VideoProcessorTest
 			// Negative control: the neutralising is what zeroes it - an explicit VP-V value is read on the VP-V pathway.
 			const auto vp = Vpv::ProfileQueueAdvice::ForSnapshot(*SnapshotOf(std::string(kUnsetWithFrames) + "target_latency_ms: 120\n"));
 			Assert::IsTrue(!vp.originalPathway && vp.queue.targetLatencyMs == 120, L"control: the VP-V pathway lost its explicit value");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(InvalidLookaheadReportsInvalidChoiceAndValidateLoadedSidecarQueueSurvivesReload)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(InvalidLookaheadReportsInvalidChoiceAndValidateLoadedSidecarQueueSurvivesReload)
+		{
+			struct SessionResetGuard
+			{
+				~SessionResetGuard() { InvalidChoice::ResetSessionForTests(); }
+			} resetGuard;
+			InvalidChoice::ResetSessionForTests();
+
+			// 1. Negative control: valid active_picture_lookahead_frames (3 and auto) emit zero InvalidChoice notices.
+			{
+				const auto validSnap = SnapshotOf(
+					"[general]\nrenderer: VP Renderer\n"
+					"[queue.normal]\nqueue_size: 32\ntarget_frames: 4\nactive_picture_lookahead_frames: 3\n");
+				const auto advValid = Vpv::ProfileQueueAdvice::ForSnapshot(*validSnap);
+				Assert::IsTrue(advValid.hasActivePictureLookaheadFrames && advValid.activePictureLookaheadFrames == 3u);
+				Assert::AreEqual(size_t(0), InvalidChoice::SessionCount(),
+					L"negative control: valid active_picture_lookahead_frames must emit zero InvalidChoice notices");
+			}
+
+			// 2. Out-of-range / malformed active_picture_lookahead_frames in vpv.cfg sidecar emits InvalidChoice::Report naming retained fallback.
+			{
+				const char* billHost =
+					"[general]\nrenderer: VP Renderer\n"
+					"[queue.normal]\nqueue_size: 32\ntarget_frames: 4\n";
+				const char* vpvBad =
+					"[queue.normal]\nactive_picture_lookahead_frames: 99\n";
+				SettingsTestSupport::ScopedSplitConfigDir badDir("vpq_bad_la", billHost, vpvBad);
+				ConfigFile badHostCfg;
+				Assert::IsTrue(badHostCfg.Load(badDir.hostPath, ConfigFile::ReadPolicy::Fresh), L"bad host fixture loads");
+				UnifiedProfileRuntime::Runtime badRuntime;
+				std::string badErr;
+				Assert::IsTrue(badRuntime.Initialize(badHostCfg, {}, badErr), std::wstring(badErr.begin(), badErr.end()).c_str());
+				const auto badSnap = badRuntime.GetSnapshot();
+				Assert::IsTrue(static_cast<bool>(badSnap), L"no bad snapshot");
+				const auto advBad = Vpv::ProfileQueueAdvice::ForSnapshot(*badSnap);
+				Assert::IsFalse(advBad.hasActivePictureLookaheadFrames);
+				Assert::AreEqual(size_t(1), InvalidChoice::SessionCount(),
+					L"invalid active_picture_lookahead_frames must report visibly via InvalidChoice::Report");
+				const std::string text = InvalidChoice::SessionText();
+				Assert::IsTrue(text.find("active_picture_lookahead_frames") != std::string::npos &&
+					text.find("'99'") != std::string::npos &&
+					text.find("using 'auto'") != std::string::npos,
+					L"InvalidChoice text must name active_picture_lookahead_frames, '99', and retained 'auto'");
+
+				// 3. Simulating OnSettingsLoaded ResetSession() + ValidateLoadedSidecarQueue re-populates [queue.*] InvalidChoice.
+				ConfigFile vpvCfg;
+				bool usedLegacy = false;
+				Assert::IsTrue(Vpv::SidecarConfig::LoadEffective(*badSnap->configuration, vpvCfg, &usedLegacy));
+				InvalidChoice::ResetSessionForTests();
+				Assert::AreEqual(size_t(0), InvalidChoice::SessionCount());
+				Vpv::ProfileQueueAdvice::ValidateLoadedSidecarQueue(
+					vpvCfg, *badSnap->configuration, usedLegacy, badSnap->queue.profile,
+					badSnap->variables.ExpressionLookup());
+				Assert::AreEqual(size_t(1), InvalidChoice::SessionCount(),
+					L"ValidateLoadedSidecarQueue must re-report [queue.*] InvalidChoice after OnSettingsLoaded ResetSession");
+			}
 		}
 	};
 }
