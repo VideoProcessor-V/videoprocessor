@@ -153,6 +153,7 @@ namespace Vpv
 			std::array<VpRepeatReuse::KnownHook, 12> extraKnown{};             // M4-05: registered VP-V native C hooks
 			int extraKnownCount = 0;
 			bool ledPerSourceFrame = true;                                     // M4-05: LedDriveModule deduplicates per sourceSequence != 0
+			uint64_t entranceEpoch = 0;                                        // S1 planned stage epoch for repeat-reuse invalidation
 		};
 
 		VpRepeatReuse::VpContext BuildRepeatReuseContext(const RepeatReuseHost& h,

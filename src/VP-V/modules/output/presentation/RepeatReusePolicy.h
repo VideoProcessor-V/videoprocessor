@@ -169,10 +169,11 @@ namespace VpRepeatReuse
 		uint64_t subtitleSignature = 0;
 		uint64_t fallbacksSignature = 0;
 		uint64_t registryFingerprint = 0;   // slot on/off, components, order, Original, B3 (RepeatReuseRegistryKey.h)
+		uint64_t entranceEpoch = 0;         // S1 planned stage epoch (deband, detail, TD v2, 4K route, active slots)
 		uint64_t Signature() const
 		{
 			return RepeatRenderReuse::Signature().Add(rebaseFactor).Add(rebaseFactorX).Add(rebaseKernel).Add(lutSignature)
-				.Add(subtitleSignature).Add(fallbacksSignature).Add(registryFingerprint).Value();
+				.Add(subtitleSignature).Add(fallbacksSignature).Add(registryFingerprint).Add(entranceEpoch).Value();
 		}
 	};
 

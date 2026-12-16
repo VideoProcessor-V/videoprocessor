@@ -888,7 +888,8 @@ VpRepeatReuse::VpContext VpvHostAccess::ImplState::RepeatReuseContext(
 		occlusionMaskHook.Get(),
 		{},
 		0,
-		vpv.sourceAnalysis.sourceMonitorSequence != 0
+		vpv.sourceAnalysis.sourceMonitorSequence != 0,
+		entrance.PlannedStageEpoch(image)
 	};
 	auto addExtraKnown = [&](const pl_hook* hook, VpRepeatReuse::HookKind kind, uint64_t gen, const char* name)
 	{

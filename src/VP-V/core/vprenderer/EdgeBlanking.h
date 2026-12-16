@@ -75,4 +75,45 @@ namespace EdgeBlanking
         const double h = blanked.rect.bottom - blanked.rect.top;
         return h > 0.0 ? (blanked.rect.right - blanked.rect.left) / h : 0.0;
     }
+
+    // Fits an already aspect-fitted picture rectangle cleanly inside the blanked
+    // lit panel area while preserving picture aspect ratio and alignment fraction.
+    // Returns picture unchanged when insets are zero, negative, or rejected.
+    inline AlphaSourceCrop::PresentationRect FitPictureIntoLitArea(
+        const AlphaSourceCrop::PresentationRect& picture,
+        const AlphaSourceCrop::PresentationRect& panel,
+        const Insets& insets,
+        Result* outLitResult = nullptr)
+    {
+        const Result lit = Apply(panel, insets);
+        if (outLitResult)
+            *outLitResult = lit;
+        if (!lit.applied)
+            return picture;
+        const double picW = picture.right - picture.left;
+        const double picH = picture.bottom - picture.top;
+        const double litW = lit.rect.right - lit.rect.left;
+        const double litH = lit.rect.bottom - lit.rect.top;
+        if (!(picW > 0.0) || !(picH > 0.0) || !(litW > 0.0) || !(litH > 0.0))
+            return picture;
+        const double scaleW = litW / picW;
+        const double scaleH = litH / picH;
+        const double scale = (scaleW < scaleH) ? scaleW : scaleH;
+        const double fitScale = (scale < 1.0) ? scale : 1.0;
+        const double newW = picW * fitScale;
+        const double newH = picH * fitScale;
+        const double panelW = panel.right - panel.left;
+        const double panelH = panel.bottom - panel.top;
+        const double slackX = panelW - picW;
+        const double slackY = panelH - picH;
+        const double rawFracX = (slackX > 1e-6) ? ((picture.left - panel.left) / slackX) : 0.5;
+        const double rawFracY = (slackY > 1e-6) ? ((picture.top - panel.top) / slackY) : 0.5;
+        const double fracX = (rawFracX < 0.0) ? 0.0 : ((rawFracX > 1.0) ? 1.0 : rawFracX);
+        const double fracY = (rawFracY < 0.0) ? 0.0 : ((rawFracY > 1.0) ? 1.0 : rawFracY);
+        const double x0 = lit.rect.left + (litW - newW) * fracX;
+        const double y0 = lit.rect.top + (litH - newH) * fracY;
+        const double x1 = (x0 + newW <= lit.rect.right) ? (x0 + newW) : lit.rect.right;
+        const double y1 = (y0 + newH <= lit.rect.bottom) ? (y0 + newH) : lit.rect.bottom;
+        return { x0, y0, x1, y1 };
+    }
 }

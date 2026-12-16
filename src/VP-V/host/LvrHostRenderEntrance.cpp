@@ -1120,6 +1120,49 @@ void VpvHostAccess::OnEntrance(
 	if (s.pipelineSlots.OriginalPathway())
 		return;
 	s.ResolveAndApplyOutputDepth(target, nullptr);
+	// PROD-BUG-EDGE-BLANKING-UNAPPLIED: apply VP-V viewport edge blanking (blank_left/top/right/bottom)
+	// to target.crop before NLS template sizing, overlays, hooks, and pl_render_image so blanked panel
+	// edges remain part of the cleared black matte while scaling the fitted picture cleanly inside.
+	if (EdgeBlanking::Any(s.edgeBlanking) && target.num_planes > 0 && target.planes[0].texture != nullptr)
+	{
+		const double panelW = static_cast<double>(target.planes[0].texture->params.w);
+		const double panelH = static_cast<double>(target.planes[0].texture->params.h);
+		const AlphaSourceCrop::PresentationRect panel{ 0.0, 0.0, panelW, panelH };
+		const AlphaSourceCrop::PresentationRect curPic{
+			static_cast<double>(target.crop.x0), static_cast<double>(target.crop.y0),
+			static_cast<double>(target.crop.x1), static_cast<double>(target.crop.y1) };
+		if (std::isfinite(curPic.left) && std::isfinite(curPic.top) &&
+			std::isfinite(curPic.right) && std::isfinite(curPic.bottom))
+		{
+			EdgeBlanking::Result litResult{};
+			const AlphaSourceCrop::PresentationRect fitted =
+				EdgeBlanking::FitPictureIntoLitArea(curPic, panel, s.edgeBlanking, &litResult);
+			if (litResult.applied)
+			{
+				target.crop.x0 = static_cast<float>(fitted.left);
+				target.crop.y0 = static_cast<float>(fitted.top);
+				target.crop.x1 = static_cast<float>(fitted.right);
+				target.crop.y1 = static_cast<float>(fitted.bottom);
+				if (!s.edgeBlankingLogged)
+				{
+					DebugLog::Log(
+						"VP edge blanking applied: insets=%d,%d,%d,%d lit=%.0f,%.0f-%.0f,%.0f target=%.1f,%.1f-%.1f,%.1f",
+						s.edgeBlanking.left, s.edgeBlanking.top, s.edgeBlanking.right, s.edgeBlanking.bottom,
+						litResult.rect.left, litResult.rect.top, litResult.rect.right, litResult.rect.bottom,
+						fitted.left, fitted.top, fitted.right, fitted.bottom);
+					s.edgeBlankingLogged = true;
+				}
+			}
+			else if (litResult.rejected && !s.edgeBlankingLogged)
+			{
+				DebugLog::Log(
+					"VP edge blanking rejected: insets=%d,%d,%d,%d leave less than half of %.0fx%.0f",
+					s.edgeBlanking.left, s.edgeBlanking.top, s.edgeBlanking.right, s.edgeBlanking.bottom,
+					panelW, panelH);
+				s.edgeBlankingLogged = true;
+			}
+		}
+	}
 
 	// L2 stage A mark: everything since the dequeue (scene analysis, the raw / DV upload, the settings) is charged here.
 	s.shaderCompile.Mark(s.cache, "before entrance (dequeue, upload, scene analysis)");

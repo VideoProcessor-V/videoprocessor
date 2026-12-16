@@ -308,6 +308,9 @@ namespace EntranceSegment
 		void SetActivePicture(const pl_rect2df& lumaPx);
 		double PostScalingFactorX() const;
 		double PostScalingFactorY() const;
+		// Texture-identity-free planned S1 stage epoch (deband, detail, TD v2, 4K route, active entrance slots)
+		// so repeat-render reuse invalidates before TryDrawRepeat short-circuits EntranceSegment::Run.
+		uint64_t PlannedStageEpoch(const pl_frame& source) const { return EpochFor(source, false); }
 
 		// ---- B3 (the motion consumers, still in the host, read the ring) ----
 		bool Once() const { return *b.entranceOnceSetting && !b.slots->OriginalPathway(); }

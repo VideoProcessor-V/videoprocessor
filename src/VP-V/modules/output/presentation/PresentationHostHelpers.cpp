@@ -359,7 +359,8 @@ namespace Vpv
 			c.image = &image;
 			c.target = &target;
 			c.extension = { h.rebaseFactor, h.rebaseFactorX, h.rebaseKernel, h.displayLutSignature, 0,
-				RepeatRenderReuse::Signature().Add(h.fallbacksHeading).Value(), VpRepeatReuse::RegistryFingerprint(h.pipelineSlots) };
+				RepeatRenderReuse::Signature().Add(h.fallbacksHeading).Value(), VpRepeatReuse::RegistryFingerprint(h.pipelineSlots),
+				h.entranceEpoch };
 			using K = VpRepeatReuse::HookKind;
 			const uint64_t adaptiveGen = h.adaptiveDownscale.StateGeneration();
 			const VpRepeatReuse::KnownHook known[] = {

@@ -1406,13 +1406,10 @@ void VpvHostAccess::OnFrameDequeued(
 	}
 	if (!originalOnDequeue)
 	{
-		RendererExtension::NotifyFrame(
-			RendererExtension::FramePhase::Begin,
-			s,
-			static_cast<int64_t>(sourceSequence),
-			0,
-			frameW,
-			frameH);
+		// PROD-BUG-DEQUEUE-EPOCH-ORDERING: notify Gap / Discontinuity / FormatChange BEFORE FramePhase::Begin so
+		// SkeletonMemo::BumpEpoch and MotionValidity invalidation take effect before Begin computes products for
+		// sourceSequence; notifying after Begin bumped epoch_ between Begin and Entrance on the same frame and
+		// forced duplicate U3/U6/acquire:p1_half_luma/acquire:p4_source_stats recomputation on Entrance.
 		if (dequeuedMeta.gapBefore)
 		{
 			RendererExtension::NotifyQueue(
@@ -1440,6 +1437,13 @@ void VpvHostAccess::OnFrameDequeued(
 		{
 			RendererExtension::NotifyQueue(RendererExtension::QueueEvent::FormatChange, s);
 		}
+		RendererExtension::NotifyFrame(
+			RendererExtension::FramePhase::Begin,
+			s,
+			static_cast<int64_t>(sourceSequence),
+			0,
+			frameW,
+			frameH);
 	}
 	else if (s->motionLastStateReset.exchange(false, std::memory_order_acq_rel))
 	{
