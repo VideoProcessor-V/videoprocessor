@@ -1473,6 +1473,141 @@ namespace TdV2
 		return std::isfinite(ratio) ? (std::max)(0.05, (std::min)(1.0, ratio)) : 1.0;
 	}
 
+	// ---- First-Principles Spectral Sub-Pixel Warp Variance Transfer & GrainSplit Shrinkage Debiasing (Rule 1) ----
+	// BandWarpVarianceGain evaluates the flat white-noise Parseval transfer ||H_b * W||_2^2 / ||H_b||_2^2 (preserved for
+	// i.i.d. pixel grain & quantization floors). Natural / coded video structure S has radially decaying 2D PSD whose
+	// H/M energy ratio r_HM = E_clean[H] / E_clean[M] in [0, r_white] (r_white = gains.fine / gains.mid) measures the
+	// fourth-moment spectral centroid relative to white noise. By the [1/1] Pade spectral-moment closure anchored at
+	// the log-domain geometric midpoint r_0 = sqrt(r_white) (exact limits: phi(0) = 0 at DC/low-M, phi(r_white) = 1 at
+	// flat white spectrum; O(omega^2) bilinear order sqrt(phi_cub) vs O(omega^4) Catmull-Rom cubic order phi_cub):
+	//   beta_S,b(v; r_HM) = 1 - phi(r_HM) * (1 - beta_W,b^white(v)).
+	inline double SpectralBandWarpVarianceGain(
+		int bandIdx,
+		bool bilinearWarp,
+		double vx,
+		double vy,
+		double curCleanM,
+		double curCleanH,
+		double midTexFloor,
+		double gainMid,
+		double gainFine,
+		double sigmaTop = 0.0)
+	{
+		if (bandIdx <= 0 || !std::isfinite(vx) || !std::isfinite(vy))
+			return 1.0;
+		const double betaWhite = BandWarpVarianceGain(bandIdx, bilinearWarp, vx, vy, sigmaTop);
+		if (!(gainMid > kSolveNumericalFloor) || !(gainFine > kSolveNumericalFloor))
+			return (std::max)(0.05, betaWhite);
+		const double rWhite = gainFine / gainMid;
+		const double r0 = std::sqrt(rWhite);
+		const double denM = (std::max)((std::max)(kSolveNumericalFloor, midTexFloor),
+			std::isfinite(curCleanM) && curCleanM > 0.0 ? curCleanM : 0.0);
+		const double numH = (std::isfinite(curCleanH) && curCleanH > 0.0) ? curCleanH : 0.0;
+		const double rHm = (std::min)(rWhite, (std::max)(0.0, numH / denM));
+		const double phiCub = (rWhite * (rHm + r0) > kSolveNumericalFloor)
+			? ((rHm * (rWhite + r0)) / (rWhite * (rHm + r0)))
+			: 1.0;
+		const double phi = bilinearWarp ? std::sqrt((std::max)(0.0, (std::min)(1.0, phiCub)))
+		                                : (std::max)(0.0, (std::min)(1.0, phiCub));
+		const double betaSpec = 1.0 - phi * (1.0 - betaWhite);
+		return std::isfinite(betaSpec) ? (std::max)(0.05, (std::min)(1.0, betaSpec)) : 1.0;
+	}
+
+	// Cancels frame-dependent GrainSplit Wiener detail shrinkage f_t = max(0, 1 - kappa_GS * N_t / e_3x3)
+	// (GrainSplit::DefaultParams().kappa = 2.0) when comparing clean energies across frames with N_t != N_{t-1}
+	// (e.g. grainy HEVC I/P peaks retaining higher quiet-block N_t than bi-predicted B-valleys).
+	// On coherent structural cells, post-split retained grain share q = g_D / E_{D,raw} = N / E[e_3x3] satisfies
+	// f_eff = 1 - kappa_GS * q, bounded below at the 0-dB SNR survival floor f_min = 1 / (1 + kappa_GS) = 1/3.
+	// Reduces identically to 1.0 whenever detailGrainVar == 0.
+	inline double GrainSplitDetailShrinkageSq(double rawDetailE, double detailGrainVar)
+	{
+		constexpr double kGrainSplitKappa = 2.0;
+		constexpr double kMinSurvivalF = 1.0 / (1.0 + kGrainSplitKappa); // exact 1/3 at e_3x3 = (1 + kappa)*N
+		if (!std::isfinite(rawDetailE) || !std::isfinite(detailGrainVar) ||
+		    !(detailGrainVar > kSolveNumericalFloor) || !(rawDetailE > kSolveNumericalFloor))
+		{
+			return 1.0;
+		}
+		const double q = (std::max)(0.0, detailGrainVar / rawDetailE);
+		const double fEff = (std::max)(kMinSurvivalF, (std::min)(1.0, 1.0 - kGrainSplitKappa * q));
+		return fEff * fEff;
+	}
+
+	// Exact Parseval unattenuated low-band (`base`) grain variance inside GrainSplit `clean = base + f*(d1 + d2)`:
+	// GrainSplit attenuates only detail `d1 + d2` (white-noise energy share 1 - gainLow) by `f`, leaving 100% of
+	// low-band grain (share gainLow) inside `clean` even on dark/shadow cells where f -> 0 (`retainedGrainVar` -> 0,
+	// `ownGrainVar = E[(Y - clean)^2]` -> (1 - gainLow) * N). Reconstructs N_L = grainPresence * (rawRetG + ownG / (1 - gainLow))
+	// when `hasCleanSplit` is active (reducing identically to effRetG when ownG == 0 or !hasCleanSplit).
+	inline double EffectiveLowBandBaseGrainVar(
+		double rawRetainedGrainVar,
+		double ownGrainVar,
+		double gainLow,
+		double grainPresenceGate,
+		bool hasCleanSplit)
+	{
+		const double retG = (std::isfinite(rawRetainedGrainVar) && rawRetainedGrainVar > 0.0) ? rawRetainedGrainVar : 0.0;
+		const double gate = (std::isfinite(grainPresenceGate) && grainPresenceGate > 0.0)
+			? ((grainPresenceGate < 1.0) ? grainPresenceGate : 1.0)
+			: 0.0;
+		if (!hasCleanSplit)
+			return retG * gate;
+		const double ownG = (std::isfinite(ownGrainVar) && ownGrainVar > 0.0) ? ownGrainVar : 0.0;
+		if (!std::isfinite(gainLow) || !((1.0 - gainLow) > kSolveNumericalFloor))
+			return retG * gate;
+		return gate * (retG + (ownG / (1.0 - gainLow)));
+	}
+
+	// Exact L1-optimal weighted median argmin_r sum_i w_i |r_i - r| with MeanOfMiddle tie-breaking at cumulative
+	// weight == 0.5 * sum(w), guaranteeing bit-exact identity with RobustStats::Median(..., MeanOfMiddle) whenever
+	// all positive weights are equal.
+	inline double WeightedMedianMeanOfMiddle(const std::vector<double>& values, const std::vector<double>& weights)
+	{
+		const size_t n = values.size();
+		if (n == 0 || weights.size() != n)
+			return 0.0;
+		struct Pair { double v; double w; };
+		std::vector<Pair> items;
+		items.reserve(n);
+		double totalW = 0.0;
+		for (size_t i = 0; i < n; ++i)
+		{
+			if (!std::isfinite(values[i]))
+				continue;
+			const double wi = (std::isfinite(weights[i]) && weights[i] > 0.0) ? weights[i] : 0.0;
+			items.push_back(Pair{ values[i], wi });
+			totalW += wi;
+		}
+		if (items.empty())
+			return 0.0;
+		std::sort(items.begin(), items.end(), [](const Pair& a, const Pair& b) { return a.v < b.v; });
+		if (!(totalW > kSolveNumericalFloor))
+		{
+			const size_t mid = items.size() / 2u;
+			return (items.size() % 2u == 1u) ? items[mid].v : 0.5 * (items[mid - 1u].v + items[mid].v);
+		}
+		const double halfW = 0.5 * totalW;
+		const double tieTol = 1e-12 * totalW;
+		double cumW = 0.0;
+		for (size_t i = 0; i < items.size(); ++i)
+		{
+			if (items[i].w <= 0.0)
+				continue;
+			cumW += items[i].w;
+			if (cumW > halfW + tieTol)
+				return items[i].v;
+			if (std::fabs(cumW - halfW) <= tieTol)
+			{
+				for (size_t j = i + 1u; j < items.size(); ++j)
+				{
+					if (items[j].w > 0.0)
+						return 0.5 * (items[i].v + items[j].v);
+				}
+				return items[i].v;
+			}
+		}
+		return items.back().v;
+	}
+
 	inline double FineBandBicubicWarpVarianceGain(double vx, double vy, double sigmaTop = 0.0)
 	{
 		if (!std::isfinite(vx) || !std::isfinite(vy))
@@ -1729,9 +1864,12 @@ namespace TdV2
 		return (std::isfinite(v) && v > 0.0) ? v : 0.0;
 	}
 
-	// Empirical-Bayes James-Stein / normal-prior shrinkage of grain-corrected c_raw toward frame prior U_j(class):
-	//   B = tau^2 / (tau^2 + se^2),   c_hat = clip(U + B * (c_raw - U), 0, min(C_pp, C_nn)).
-	// Grain correction is ALWAYS applied BEFORE calling this; exact-copy cells stay strictly 0 outside this helper.
+	// Conservative non-fabricating Empirical-Bayes shrinkage of grain-corrected c_raw toward frame prior U_j(class):
+	//   B = tau^2 / (tau^2 + se^2),   shrunk = U + B * (c_raw - U),
+	//   c_hat = clip(min(c_raw, shrunk), 0, upperCap).
+	// Shrinks noisy upward spikes (c_raw > U) down toward U while NEVER fabricating positive own error
+	// on clean zero-evidence cells (c_raw <= 0 -> 0.0) or inflating quiet cells above their own c_raw
+	// (C^0 continuous at both c_raw = 0 and c_raw = U; zero free constants; 1:1 CPU/GPU Luma & Chroma).
 	inline double EmpiricalBayesShrinkC(
 		double cRaw,
 		double seSq,
@@ -1751,9 +1889,10 @@ namespace TdV2
 		const double denom = t2 + s2;
 		const double B = (denom > kSolveNumericalFloor) ? RampMath::Clamp01(t2 / denom) : 0.0;
 		const double shrunk = u + B * (cRaw - u);
-		if (!std::isfinite(shrunk) || shrunk <= 0.0)
+		const double bounded = (cRaw < shrunk) ? cRaw : shrunk;
+		if (!std::isfinite(bounded) || bounded <= 0.0)
 			return 0.0;
-		return shrunk < cap ? shrunk : cap;
+		return bounded < cap ? bounded : cap;
 	}
 
 	// ---- Pass 4 Fix 1: Orthogonal Bi-Prediction Residual U_perp^clean & Asymmetric Parseval Energy Deficit ----
@@ -1984,9 +2123,47 @@ namespace TdV2
 	//       and the Cauchy-Schwarz projection p^2 / curE = <Y_k - X, X>^2 / ||X||^2 equals
 	//       exact (1-alpha)^2 * S when E_0 = 0 and is a strict conservative lower bound <= c_k* for all E_0 >= 0.
 	// Caller must gate on !refBlurrierM[k] and !isExactCopy.
+	// Exact Parseval coherent reference signal energy (Rule 1 — zero invented constants):
+	// For orthogonal current signal+grain X = S_cur + N_cur and reference R = S_ref + N_ref:
+	//   I_XR = 0.5 * (E[X^2] + E[R^2] - E[(X - R)^2]) = <S_cur, S_ref>
+	// cancels BOTH current grain g_cur and arbitrary unknown reference grain g_ref identically!
+	// When cleanCur = max(0, E[X^2] - g_cur) > 0, the Cauchy-Schwarz coherent projection
+	// S_ref^coh = max(0, I_XR)^2 / cleanCur equals exact S_ref under attenuation S_cur = alpha*S_ref
+	// and equals exact cleanCur when S_ref == S_cur regardless of how large N_ref > N_cur is.
+	// Bounded above by max(0, E[R^2] - g_ref_known); in total dead-zone (cleanCur == 0), falls back to cleanRefRaw.
+	inline double ComputeCoherentRefBandEnergy(
+		double curBandE,
+		double refBandE,
+		double ownCkk,
+		double gCurTerm,
+		double gRefTerm = -1.0,
+		double warpGain = 1.0)
+	{
+		if (!std::isfinite(curBandE) || !std::isfinite(refBandE) || !std::isfinite(ownCkk))
+			return 0.0;
+		const double curE = curBandE > 0.0 ? curBandE : 0.0;
+		const double refE = refBandE > 0.0 ? refBandE : 0.0;
+		const double ckk = ownCkk > 0.0 ? ownCkk : 0.0;
+		const double gCur = (std::isfinite(gCurTerm) && gCurTerm > 0.0) ? gCurTerm : 0.0;
+		const double gRef = (std::isfinite(gRefTerm) && gRefTerm >= 0.0) ? gRefTerm : gCur;
+		const double bw = (std::isfinite(warpGain) && warpGain > 0.05) ? ((warpGain < 1.0) ? warpGain : 1.0) : 0.05;
+		const double cleanCur = (curE > gCur) ? (curE - gCur) : 0.0;
+		const double cleanRefRaw = (refE > gRef) ? (refE - gRef) : 0.0;
+		if (!(cleanCur > kSolveNumericalFloor))
+			return cleanRefRaw;
+		const double innerXR = 0.5 * (curE + refE - ckk);
+		if (!(innerXR > 0.0))
+			return 0.0;
+		if (innerXR > std::sqrt(bw) * cleanCur)
+			return cleanRefRaw;
+		const double cohRef = (innerXR * innerXR) / cleanCur;
+		return (cohRef < cleanRefRaw) ? cohRef : cleanRefRaw;
+	}
+
 	// ---- Phase 3 (P4): Dead-Zone-Safe Warp-Debiased Parseval Deficit ----
 	// Converges smoothly to cleanRefRaw > 0 as curE -> 0 (curing M1B dead-zone zero-collapse) and vanishes
-	// when hatS <= curE or warpGain <= alpha^2.
+	// when hatS <= curE or warpGain <= alpha^2, while using ComputeCoherentRefBandEnergy(ownCkk) so
+	// uncorrelated higher reference grain (N_ref > N_cur) never masquerades as missing real detail.
 	inline double ComputeWarpDebiasedParsevalDeficitC(
 		double curBandE,
 		double refBandERaw,
@@ -2002,8 +2179,8 @@ namespace TdV2
 			return 0.0;
 		}
 		const double curE = (std::max)(0.0, curBandE - (std::max)(0.0, gTerm));
-		const double refERaw = (std::max)(0.0, refBandERaw - (std::max)(0.0, gTerm));
 		const double bw = (std::max)(0.05, (std::min)(1.0, warpGain));
+		const double refERaw = ComputeCoherentRefBandEnergy(curBandE, refBandERaw, ownCkk, gTerm, gTerm, bw);
 		if (!(refERaw > kSolveNumericalFloor))
 			return 0.0;
 		const double hatS = refERaw / bw;
@@ -2012,7 +2189,6 @@ namespace TdV2
 		const double alpha = std::sqrt((std::min)(1.0, curE / (std::max)(hatS, kSolveNumericalFloor)));
 		if (bw <= alpha * alpha)
 			return 0.0;
-		(void)ownCkk;
 		const double cleanExcess = hatS - curE;
 		const double qM = (std::max)(kSolveNumericalFloor, qMargin);
 		const double nEff = (std::max)(1.0, nEffOwn);
@@ -2036,7 +2212,8 @@ namespace TdV2
 		double pooledCkk,
 		double gTerm,
 		double qMargin,
-		double nEffOwn)
+		double nEffOwn,
+		double refGTerm = -1.0)
 	{
 		if (!std::isfinite(curBandE) || !std::isfinite(refBandE) || !std::isfinite(ownCkk) ||
 		    !std::isfinite(pooledCkk) || !std::isfinite(gTerm) || !std::isfinite(qMargin) || !std::isfinite(nEffOwn))
@@ -2051,7 +2228,9 @@ namespace TdV2
 		const double qM = qMargin > 0.0 ? qMargin : 0.0;
 		const double effN = nEffOwn > 1.0 ? nEffOwn : 1.0;
 		const double cleanCurE = (curE > gT) ? (curE - gT) : 0.0;
-		const double cleanRefE = (refE > gT) ? (refE - gT) : 0.0;
+		const double gRef = (std::isfinite(refGTerm) && refGTerm >= 0.0) ? refGTerm : gT;
+		const double cleanRefE = (refE > gRef) ? (refE - gRef) : 0.0;
+		// Note: sharpExcess = (refE - curE) - ckkOwn below already cancels arbitrary uncorrelated N_ref > N_cur identically!
 		if (!(cleanRefE > cleanCurE + qM) || !(curE > kSolveNumericalFloor))
 			return 0.0;
 		const double sharpExcess = (refE - curE) - ckkOwn;
@@ -2105,6 +2284,31 @@ namespace TdV2
 		if (q3 > 0.0)
 			return q3;
 		return posSum / static_cast<double>(posCnt);
+	}
+
+	// Unbiased 50th-percentile median A2e frame prior (Wave-A noct120 zero-prior fix, Rule 1):
+	// Under zero true own coding error (pure grain / dark clean frames, E[c_iv_raw] <= 0), >= 50%
+	// of cells clip to c_iv_clipped == 0.0 while the remaining cells form a one-sided positive
+	// estimation-noise tail. Falling back to Q3 or averaging only positive outliers fabricates a
+	// non-vanishing positive prior (+0.67..+0.80*se) that pulls clean zero-error cells upward under
+	// Empirical Bayes shrinkage. Returning the exact 50th-percentile median stays 0.0 when >= 50%
+	// of cells have zero error, while localized genuine deficits still recover via EB tau^2 > 0,
+	// orthogonal bi-prediction U_perp, and asymmetric Parseval deficit (1:1 CPU/GPU Luma & Chroma).
+	inline double ComputeMedianA2ePrior(std::vector<double>& samples)
+	{
+		if (samples.empty())
+			return 0.0;
+		for (double& v : samples)
+		{
+			if (!std::isfinite(v) || v < 0.0)
+				v = 0.0;
+		}
+		const size_t n = samples.size();
+		const size_t mLo = (n - 1u) / 2u;
+		const size_t mHi = n / 2u;
+		const double mvLo = RobustStats::NthSmallest(samples, mLo);
+		const double mvHi = (mHi != mLo) ? RobustStats::NthSmallest(samples, mHi) : mvLo;
+		return 0.5 * (mvLo + mvHi);
 	}
 
 	// ---- Blind Estimator A2: Codec Rounding Prior (Two-Sided Exponential / Laplacian Quantization Cells, refs/111 s3.3) ----

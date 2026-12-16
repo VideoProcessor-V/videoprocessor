@@ -1738,11 +1738,15 @@ if (tile < int(tiles) && g.y < ts) {
 		if (luma && chainEnabled.load(std::memory_order_acquire) && !originalPathway.load(std::memory_order_acquire))   // SR-9: Original feeds no estimator
 		{
 			// The frame's source time and active rectangle for the chain estimator (a short leaf lock, nothing else).
-			const float ax0 = (std::max)(0.0f, (std::min)(source.crop.x0, source.crop.x1));
-			const float ay0 = (std::max)(0.0f, (std::min)(source.crop.y0, source.crop.y1));
-			const float ax1 = (std::min)(static_cast<float>(luma->params.w), (std::max)(source.crop.x0, source.crop.x1));
-			const float ay1 = (std::min)(static_cast<float>(luma->params.h), (std::max)(source.crop.y0, source.crop.y1));
-			const bool hasCrop = ax1 > ax0 && ay1 > ay0;
+			const bool cropFinite = std::isfinite(source.crop.x0) && std::isfinite(source.crop.y0) &&
+				std::isfinite(source.crop.x1) && std::isfinite(source.crop.y1);
+			const float wf = static_cast<float>((std::max)(0, luma->params.w));
+			const float hf = static_cast<float>((std::max)(0, luma->params.h));
+			const float ax0 = cropFinite ? (std::max)(0.0f, (std::min)(wf, (std::min)(source.crop.x0, source.crop.x1))) : 0.0f;
+			const float ay0 = cropFinite ? (std::max)(0.0f, (std::min)(hf, (std::min)(source.crop.y0, source.crop.y1))) : 0.0f;
+			const float ax1 = cropFinite ? (std::max)(0.0f, (std::min)(wf, (std::max)(source.crop.x0, source.crop.x1))) : 0.0f;
+			const float ay1 = cropFinite ? (std::max)(0.0f, (std::min)(hf, (std::max)(source.crop.y0, source.crop.y1))) : 0.0f;
+			const bool hasCrop = cropFinite && ax1 > ax0 && ay1 > ay0;
 			if (!chainTapExplicit.load(std::memory_order_acquire) && (chainProbe++ % 60u) == 0u)
 			{
 				const void* tapHost = boundHost.load(std::memory_order_acquire);
@@ -1822,10 +1826,14 @@ if (tile < int(tiles) && g.y < ts) {
 		// coding measures need block boundaries where the encoder put them).
 		const pl_tex luma = source.num_planes > 0 ? source.planes[0].texture : nullptr;
 		if (!luma) return std::vector<SourceResolution::TilePlace>();
-		const float cx0 = (std::max)(0.0f, (std::min)(source.crop.x0, source.crop.x1));
-		const float cy0 = (std::max)(0.0f, (std::min)(source.crop.y0, source.crop.y1));
-		const float cx1 = (std::min)(static_cast<float>(luma->params.w), (std::max)(source.crop.x0, source.crop.x1));
-		const float cy1 = (std::min)(static_cast<float>(luma->params.h), (std::max)(source.crop.y0, source.crop.y1));
+		const bool cropFinite = std::isfinite(source.crop.x0) && std::isfinite(source.crop.y0) &&
+			std::isfinite(source.crop.x1) && std::isfinite(source.crop.y1);
+		const float wf = static_cast<float>((std::max)(0, luma->params.w));
+		const float hf = static_cast<float>((std::max)(0, luma->params.h));
+		const float cx0 = cropFinite ? (std::max)(0.0f, (std::min)(wf, (std::min)(source.crop.x0, source.crop.x1))) : 0.0f;
+		const float cy0 = cropFinite ? (std::max)(0.0f, (std::min)(hf, (std::min)(source.crop.y0, source.crop.y1))) : 0.0f;
+		const float cx1 = cropFinite ? (std::max)(0.0f, (std::min)(wf, (std::max)(source.crop.x0, source.crop.x1))) : 0.0f;
+		const float cy1 = cropFinite ? (std::max)(0.0f, (std::min)(hf, (std::max)(source.crop.y0, source.crop.y1))) : 0.0f;
 		const float w = cx1 > cx0 ? cx1 - cx0 : static_cast<float>(luma->params.w);
 		const float h = cy1 > cy0 ? cy1 - cy0 : static_cast<float>(luma->params.h);
 		const float x0 = cx1 > cx0 ? cx0 : 0.0f, y0 = cy1 > cy0 ? cy0 : 0.0f;

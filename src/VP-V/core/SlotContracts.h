@@ -161,7 +161,9 @@ namespace PipelineSlots
 		break;
 		case Id::RepairTemporalDetail:
 		c.needRes = inputRes;
-		c.modifies = false;
+		c.needsVectors = true;
+		c.modifies = true;
+		c.stateful = true;
 		break;
 		default:
 			// Host, libplacebo-internal, quantiser and presentation slots stay where they are.

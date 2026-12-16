@@ -270,6 +270,7 @@ namespace VpvHostStore
 		if (!billRenderer)
 			return;
 		std::unique_ptr<VpvHostAccess::RendererState> doomed;
+		DisplayRuleExpression::ValueLookup doomedLookup;
 		try
 		{
 			std::lock_guard<std::mutex> lock(StoreMutex());
@@ -279,11 +280,14 @@ namespace VpvHostStore
 				doomed = std::move(it->second);
 				RendererMap().erase(it);
 			}
+			if (RendererMap().empty())
+				doomedLookup = std::move(LatestRuleLookupStorage());
 		}
 		catch (...)
 		{
 		}
-		// Destroy outside StoreMutex so ~RendererState() cannot deadlock on StoreMutex.
+		// Destroy outside StoreMutex so ~RendererState() / COM VideoState refs cannot deadlock on StoreMutex.
+		doomedLookup = DisplayRuleExpression::ValueLookup();
 		doomed.reset();
 	}
 }

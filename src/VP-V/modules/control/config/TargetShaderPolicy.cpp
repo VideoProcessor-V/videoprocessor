@@ -267,6 +267,8 @@ namespace Vpv
 					}
 					try
 					{
+						if (trimmed.find_first_of("xXpP") != std::string::npos)
+							throw std::invalid_argument("hexadecimal float literals are not allowed");
 						double numeric = 0.0;
 						std::istringstream parseStream(trimmed);
 						parseStream.imbue(std::locale::classic());

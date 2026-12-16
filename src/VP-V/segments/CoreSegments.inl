@@ -8,6 +8,7 @@
 // Render thread (renderMutex held; Initialize and ApplyProfileSettingsLiveLocked), as before.
 #pragma once
 #include <VP-V/core/LumaWeights.h>
+#include <VP-V/core/Ramp.h>
 #include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/modules/colour/display_mapping/DolbyVisionTrims.h>
 #include <VP-V/core/lib/InvalidChoiceNotice.h>
@@ -63,6 +64,19 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		{
 			ReleaseFallback("product.temporal_detail");
 		}
+		else
+		{
+			TdV2::QueuePriorityInput qpi;
+			qpi.tdEnabled = true;
+			qpi.latencyMode = tdCheckLatencyMode;
+			qpi.tdGamesMode = settings.tdGamesMode;
+			qpi.queuedAheadFrames = queueAheadCapacity.load(std::memory_order_acquire);
+			SyncFallback(TdV2::EvaluateQueuePriority(qpi).tdLatencyFallback);
+		}
+	}
+	else if (!tdHost.Active())
+	{
+		ReleaseFallback("product.temporal_detail");
 	}
 	SyncGrainSeparationConfig(settings);
 	if (settings.pipelineOriginalPathway)
@@ -76,6 +90,7 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 			Vpv::RendererHost::ClearVpNlsSafeFit(this, nullptr, nullptr);
 		}
 		Vpv::RendererHost::RestoreBillNlsShaderSource(this, nlsShaderSource);
+		Vpv::RendererHost::ForgetVpNlsHostState(this);
 		Vpv::RendererHost::ReleaseVpNlsHook(vpNlsHook, vpNlsHookKey, vpNlsMissingReason);
 		ReleaseFallback("vp_nls_shader");
 		SyncFallback(FallbackCatalog::GeometrySafeFit(false));
@@ -535,8 +550,8 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             ? h.bill.subtitleSourcePreparation.padding
             : h.activeSettings.subtitleBoxPadding;
     CustomHookChain::TemplateValues hookTemplates;
-    hookTemplates.outputWidth = static_cast<int>(std::lround(baseTarget.crop.x1 - baseTarget.crop.x0));
-    hookTemplates.outputHeight = static_cast<int>(std::lround(baseTarget.crop.y1 - baseTarget.crop.y0));
+    hookTemplates.outputWidth = RampMath::ClampFiniteSpanToInt(baseTarget.crop.x0, baseTarget.crop.x1, false);
+    hookTemplates.outputHeight = RampMath::ClampFiniteSpanToInt(baseTarget.crop.y0, baseTarget.crop.y1, false);
     hookTemplates.sigmaDeltaGrids = h.vpvSettings.efficiencyFixes;
     hookTemplates.sourceWidth = width;
     hookTemplates.sourceHeight = height;

@@ -1329,6 +1329,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			}
 		}
 		pl_frame frame = source;
+		VpvGpu::AnchorOutputFrameBitEncoding(luma, frame.repr.bits);
 		frame.planes[0].texture = m.fOut;
 		result = frame;
 		return true;
@@ -1761,6 +1762,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		}
 		++frames;
 		pl_frame frame = source;
+		VpvGpu::AnchorOutputFrameBitEncoding(luma, frame.repr.bits);
 		frame.planes[0].texture = m.out;
 		result = frame;
 		return true;

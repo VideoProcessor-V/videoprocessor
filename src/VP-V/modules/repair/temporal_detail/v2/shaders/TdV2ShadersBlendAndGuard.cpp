@@ -2813,6 +2813,79 @@ shared float td_qe_stair_sum[256];
 shared float td_qe_stair_cnt[256];
 shared float td_qe_px_cnt[256];
 shared uint td_qe_bad[256];
+
+float td_qe_white_warp_gain(int b, vec2 mv)
+{
+    if (b <= 0 || td_is_bad(mv.x) || td_is_bad(mv.y))
+        return 1.0;
+    if (b == 2)
+        return clamp(td_fine_hp_warp_gain(mv), 0.05, 1.0);
+#if defined(TD_RAD_BASE)
+    if (!(TD_DEN_M > TD_NUM_FLOOR))
+        return 1.0;
+    float fx = mv.x - floor(mv.x);
+    float fy = mv.y - floor(mv.y);
+#if defined(TD_BILINEAR_WARP) && TD_BILINEAR_WARP
+    vec4 wx = vec4(0.0, 1.0 - fx, fx, 0.0);
+    vec4 wy = vec4(0.0, 1.0 - fy, fy, 0.0);
+#else
+    vec4 wx = td_cubic_weights(fx);
+    vec4 wy = td_cubic_weights(fy);
+#endif
+    float cx0 = dot(wx, wx);
+    float cx1 = 2.0 * (wx.x * wx.y + wx.y * wx.z + wx.z * wx.w);
+    float cx2 = 2.0 * (wx.x * wx.z + wx.y * wx.w);
+    float cx3 = 2.0 * (wx.x * wx.w);
+    float ufx  = cx0 * TD_AC_FF0 + cx1 * TD_AC_FF1 + cx2 * TD_AC_FF2 + cx3 * TD_AC_FF3;
+    float ubx  = cx0 * TD_AC_BB0 + cx1 * TD_AC_BB1 + cx2 * TD_AC_BB2 + cx3 * TD_AC_BB3;
+    float cfbx = cx0 * TD_AC_FB0 + cx1 * TD_AC_FB1 + cx2 * TD_AC_FB2 + cx3 * TD_AC_FB3;
+    float cy0 = dot(wy, wy);
+    float cy1 = 2.0 * (wy.x * wy.y + wy.y * wy.z + wy.z * wy.w);
+    float cy2 = 2.0 * (wy.x * wy.z + wy.y * wy.w);
+    float cy3 = 2.0 * (wy.x * wy.w);
+    float ufy  = cy0 * TD_AC_FF0 + cy1 * TD_AC_FF1 + cy2 * TD_AC_FF2 + cy3 * TD_AC_FF3;
+    float uby  = cy0 * TD_AC_BB0 + cy1 * TD_AC_BB1 + cy2 * TD_AC_BB2 + cy3 * TD_AC_BB3;
+    float cfby = cy0 * TD_AC_FB0 + cy1 * TD_AC_FB1 + cy2 * TD_AC_FB2 + cy3 * TD_AC_FB3;
+    float ratio = (ufx * ufy - 2.0 * cfbx * cfby + ubx * uby) / TD_DEN_M;
+    return td_is_bad(ratio) ? 1.0 : clamp(ratio, 0.05, 1.0);
+#else
+    return clamp(td_fine_hp_warp_gain(mv), 0.05, 1.0);
+#endif
+}
+
+float td_qe_spectral_warp_gain(int b, vec2 mv, float curCleanM, float curCleanH)
+{
+    if (b <= 0 || td_is_bad(mv.x) || td_is_bad(mv.y))
+        return 1.0;
+    float betaWhite = td_qe_white_warp_gain(b, mv);
+    if (!(TD_GAIN_MID > TD_SOLVE_FLOOR) || !(TD_GAIN_FINE > TD_SOLVE_FLOOR))
+        return max(0.05, betaWhite);
+    float rWhite = TD_GAIN_FINE / TD_GAIN_MID;
+    float r0 = sqrt(rWhite);
+    float denM = max(max(TD_SOLVE_FLOOR, TD_MID_TEX_FLOOR), (!td_is_bad(curCleanM) && curCleanM > 0.0) ? curCleanM : 0.0);
+    float numH = (!td_is_bad(curCleanH) && curCleanH > 0.0) ? curCleanH : 0.0;
+    float rHm = clamp(numH / denM, 0.0, rWhite);
+    float phiCub = (rWhite * (rHm + r0) > TD_SOLVE_FLOOR)
+        ? ((rHm * (rWhite + r0)) / (rWhite * (rHm + r0)))
+        : 1.0;
+#if defined(TD_BILINEAR_WARP) && TD_BILINEAR_WARP
+    float phi = sqrt(clamp(phiCub, 0.0, 1.0));
+#else
+    float phi = clamp(phiCub, 0.0, 1.0);
+#endif
+    float betaSpec = 1.0 - phi * (1.0 - betaWhite);
+    return td_is_bad(betaSpec) ? 1.0 : clamp(betaSpec, 0.05, 1.0);
+}
+
+float td_qe_grainsplit_shrink_sq(float rawDetailE, float detailGrainVar)
+{
+    if (td_is_bad(rawDetailE) || td_is_bad(detailGrainVar) ||
+        !(detailGrainVar > TD_SOLVE_FLOOR) || !(rawDetailE > TD_SOLVE_FLOOR))
+        return 1.0;
+    float q = max(0.0, detailGrainVar / rawDetailE);
+    float fEff = clamp(1.0 - 2.0 * q, 1.0 / 3.0, 1.0);
+    return fEff * fEff;
+}
 )GLSL";
 
 	extern const char* const kPassQualityEvidenceReduce = R"GLSL(
@@ -3026,10 +3099,22 @@ if (tid == 0)
 
     float gM = retGVar * TD_GAIN_MID;
     float gH = retGVar * TD_GAIN_FINE;
-    float cleanCurM = max(0.0, eCurM - gM);
-    float cleanCurH = max(0.0, eCurH - gH);
-    float cleanCurAll = cleanCurM + cleanCurH;
+    float prevRetGVar = retGVar;
+#if defined(TD_HAS_PREV_CELL_PRIOR) && TD_HAS_PREV_CELL_PRIOR
+    if (hasPrev)
+    {
+        float pPriorX = texelFetch(prev_cell_prior, cell, 0).x;
+        prevRetGVar = (!td_is_bad(pPriorX) && pPriorX > 0.0) ? pPriorX : 0.0;
+    }
+#endif
+    float prevGM = prevRetGVar * TD_GAIN_MID;
+    float prevGH = prevRetGVar * TD_GAIN_FINE;
+    float cleanCurPostM = max(0.0, eCurM - gM);
+    float cleanCurPostH = max(0.0, eCurH - gH);
+    float cleanCurAll = cleanCurPostM + cleanCurPostH;
 
+    float betaWhiteM = 1.0;
+    float betaWhiteH = 1.0;
     float betaMp = 1.0;
     float betaHp = 1.0;
     bool mvTrusted = false;
@@ -3040,31 +3125,35 @@ if (tid == 0)
         mvTrusted = (mm.y >= 0.5) && !td_is_bad(mv.x) && !td_is_bad(mv.y);
         if (mvTrusted)
         {
-            vec2 f = abs(mv - round(mv));
-            float mx = 1.0 - 2.0 * f.x * (1.0 - f.x);
-            float my = 1.0 - 2.0 * f.y * (1.0 - f.y);
-#if defined(TD_BILINEAR_WARP) && TD_BILINEAR_WARP
-            float bLin = clamp(mx * my, 0.05, 1.0);
-            betaMp = max(0.05, 0.25 + 0.75 * bLin);
-#else
-            betaMp = max(0.05, 1.0 - 0.12 * (1.0 - mx * my));
-#endif
-            betaHp = max(0.05, td_fine_hp_warp_gain(mv));
+            betaWhiteM = max(0.05, td_qe_white_warp_gain(1, mv));
+            betaWhiteH = max(0.05, td_qe_white_warp_gain(2, mv));
+            betaMp = td_qe_spectral_warp_gain(1, mv, cleanCurPostM, cleanCurPostH);
+            betaHp = td_qe_spectral_warp_gain(2, mv, cleanCurPostM, cleanCurPostH);
         }
     }
-    float cleanPrvM = hasPrev ? max(0.0, (ePrvM / betaMp) - gM) : 0.0;
-    float cleanPrvH = hasPrev ? max(0.0, (ePrvH / betaHp) - gH) : 0.0;
+    float prevWarpGM = betaWhiteM * prevGM;
+    float prevWarpGH = betaWhiteH * prevGH;
+    float cleanPrvPostM = hasPrev ? (max(0.0, ePrvM - prevWarpGM) / betaMp) : 0.0;
+    float cleanPrvPostH = hasPrev ? (max(0.0, ePrvH - prevWarpGH) / betaHp) : 0.0;
+
+    float fSqCur = td_qe_grainsplit_shrink_sq(eCurM + eCurH, gM + gH);
+    float fSqPrv = hasPrev ? td_qe_grainsplit_shrink_sq(ePrvM + ePrvH, prevWarpGM + prevWarpGH) : 1.0;
+    float debCurM = cleanCurPostM / fSqCur;
+    float debCurH = cleanCurPostH / fSqCur;
+    float debPrvM = cleanPrvPostM / fSqPrv;
+    float debPrvH = cleanPrvPostH / fSqPrv;
+
     float nEffM = max(1.0, cnt / TD_QE_CORR_AREA_M);
     float nEffH = max(1.0, cnt / TD_QE_CORR_AREA_H);
     float dotM = hasPrev ? (td_qe_dot_m[0] * invC) : 0.0;
     float dotH = hasPrev ? (td_qe_dot_h[0] * invC) : 0.0;
     float seM = hasPrev ? sqrt(max(0.0, eCurM * ePrvM) / nEffM) : 0.0;
     float seH = hasPrev ? sqrt(max(0.0, eCurH * ePrvH) / nEffH) : 0.0;
-    bool useM = hasPrev && (cleanCurM > TD_MID_TEX_FLOOR) && (cleanPrvM > TD_MID_TEX_FLOOR) && (dotM > max(TD_MID_TEX_FLOOR, 2.0 * seM));
-    bool useH = hasPrev && (cleanCurH > TD_FINE_TEX_FLOOR) && (cleanPrvH > TD_FINE_TEX_FLOOR) && (dotH > max(TD_FINE_TEX_FLOOR, 2.0 * seH));
+    bool useM = hasPrev && (cleanCurPostM > TD_MID_TEX_FLOOR) && (cleanPrvPostM > TD_MID_TEX_FLOOR) && (dotM > max(TD_MID_TEX_FLOOR, 2.0 * seM));
+    bool useH = hasPrev && (cleanCurPostH > TD_FINE_TEX_FLOOR) && (cleanPrvPostH > TD_FINE_TEX_FLOOR) && (dotH > max(TD_FINE_TEX_FLOOR, 2.0 * seH));
     bool isCoherent = useM || useH;
-    float selCur = isCoherent ? ((useM ? cleanCurM : 0.0) + (useH ? cleanCurH : 0.0)) : cleanCurAll;
-    float selPrv = isCoherent ? ((useM ? cleanPrvM : 0.0) + (useH ? cleanPrvH : 0.0)) : 0.0;
+    float selCur = isCoherent ? ((useM ? debCurM : 0.0) + (useH ? debCurH : 0.0)) : cleanCurAll;
+    float selPrv = isCoherent ? ((useM ? debPrvM : 0.0) + (useH ? debPrvH : 0.0)) : 0.0;
     float selFloor = (useM ? TD_MID_TEX_FLOOR : 0.0) + (useH ? TD_FINE_TEX_FLOOR : 0.0);
 
     // Strictly monotonic staircase step estimate (zero bogus E_H/E_M band-ratio dzStep).
@@ -3073,9 +3162,21 @@ if (tid == 0)
     int flags = 0;
     if (cleanCurAll > TD_ACT_TEX_FLOOR)
         flags |= 2;
+    float outCur = selCur;
+    float outPrv = selPrv;
     if (hasPrev && mvTrusted && !focusFlagged && isCoherent && selCur > selFloor && selPrv > selFloor)
+    {
         flags |= 1;
-    imageStore(quality_cells, cell, vec4(selCur, selPrv, stepEst, float(flags)));
+        float postCurSel = (useM ? cleanCurPostM : 0.0) + (useH ? cleanCurPostH : 0.0);
+        float postPrvSel = (useM ? cleanPrvPostM : 0.0) + (useH ? cleanPrvPostH : 0.0);
+        float geomPost = sqrt(max(0.0, postCurSel * postPrvSel));
+        float cohNum = (useM ? (max(0.0, dotM) / sqrt(betaMp)) : 0.0) +
+                       (useH ? (max(0.0, dotH) / sqrt(betaHp)) : 0.0);
+        float rho = (geomPost > TD_SOLVE_FLOOR) ? clamp(cohNum / geomPost, 0.0, 1.0) : 1.0;
+        outCur = selCur * rho;
+        outPrv = selPrv * rho;
+    }
+    imageStore(quality_cells, cell, vec4(outCur, outPrv, stepEst, float(flags)));
 }
 )GLSL";
 

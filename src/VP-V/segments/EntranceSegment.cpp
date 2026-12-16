@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include "EntranceSegment.h"
+#include <VP-V/core/Ramp.h>
 #include <VP-V/modules/repair/temporal_detail/host/TdHostConnection.h>
 
 #include <VP-V/core/EntranceEpoch.h>
@@ -235,17 +236,21 @@ namespace EntranceSegment
 		cfg.preferFloat32 = (fboFloat32 != 0);
 		// W23-NX-S5-H1 / S1-M2: derive the display-fit full raster target from active crop scale (targetCrop / sourceCrop)
 		// so pre-cropped scope/aspect-ratio bars and windowed outputs never distort or double-upscale Route4k.
-		const double srcCropW = std::fabs(sourceCrop.x1 - sourceCrop.x0);
-		const double srcCropH = std::fabs(sourceCrop.y1 - sourceCrop.y0);
-		const double tgtCropW = std::fabs(targetCrop.x1 - targetCrop.x0);
-		const double tgtCropH = std::fabs(targetCrop.y1 - targetCrop.y0);
-		const int cropW = targetCrop.x1 > targetCrop.x0 ? static_cast<int>(std::lround(tgtCropW)) : 0;
-		const int cropH = targetCrop.y1 > targetCrop.y0 ? static_cast<int>(std::lround(tgtCropH)) : 0;
+		const double srcCropW = (std::isfinite(sourceCrop.x0) && std::isfinite(sourceCrop.x1))
+			? std::fabs(static_cast<double>(sourceCrop.x1) - static_cast<double>(sourceCrop.x0)) : 0.0;
+		const double srcCropH = (std::isfinite(sourceCrop.y0) && std::isfinite(sourceCrop.y1))
+			? std::fabs(static_cast<double>(sourceCrop.y1) - static_cast<double>(sourceCrop.y0)) : 0.0;
+		const double tgtCropW = (std::isfinite(targetCrop.x0) && std::isfinite(targetCrop.x1))
+			? std::fabs(static_cast<double>(targetCrop.x1) - static_cast<double>(targetCrop.x0)) : 0.0;
+		const double tgtCropH = (std::isfinite(targetCrop.y0) && std::isfinite(targetCrop.y1))
+			? std::fabs(static_cast<double>(targetCrop.y1) - static_cast<double>(targetCrop.y0)) : 0.0;
+		const int cropW = RampMath::ClampFiniteSpanToInt(targetCrop.x0, targetCrop.x1, false);
+		const int cropH = RampMath::ClampFiniteSpanToInt(targetCrop.y0, targetCrop.y1, false);
 		const int outW = (srcCropW > 0.5 && tgtCropW > 0.5 && deliveredW > 0)
-			? (std::max)(1, static_cast<int>(std::lround(static_cast<double>(deliveredW) * (tgtCropW / srcCropW))))
+			? (std::max)(1, RampMath::ClampFiniteSpanToInt(0.0, static_cast<double>(deliveredW) * (tgtCropW / srcCropW), false))
 			: (targetTexW > 0 ? targetTexW : cropW);
 		const int outH = (srcCropH > 0.5 && tgtCropH > 0.5 && deliveredH > 0)
-			? (std::max)(1, static_cast<int>(std::lround(static_cast<double>(deliveredH) * (tgtCropH / srcCropH))))
+			? (std::max)(1, RampMath::ClampFiniteSpanToInt(0.0, static_cast<double>(deliveredH) * (tgtCropH / srcCropH), false))
 			: (targetTexH > 0 ? targetTexH : cropH);
 		Route4k::Terms termDefaults;
 		if (adaptive)

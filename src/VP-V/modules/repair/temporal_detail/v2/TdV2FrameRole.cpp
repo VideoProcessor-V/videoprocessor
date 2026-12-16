@@ -810,7 +810,9 @@ namespace TdV2
 		                           revCurWarpedMidEnergy->size() == n && revCurWarpedFineEnergy->size() == n);
 
 		std::vector<double> logRatios;
+		std::vector<double> cellWeights;
 		logRatios.reserve(n);
+		cellWeights.reserve(n);
 		for (size_t i = 0; i < n; ++i)
 		{
 			if (motionValid[i] == 0u)
@@ -857,17 +859,32 @@ namespace TdV2
 					prevGrainLeakH = pgv * gains.fine;
 				}
 			}
-			const double eCurM = (std::max)(0.0, cm - grainLeakM);
-			const double eCurH = (std::max)(0.0, ch - grainLeakH);
+			const double eCurPostM = (std::max)(0.0, cm - grainLeakM);
+			const double eCurPostH = (std::max)(0.0, ch - grainLeakH);
 
-			const double betaMp = (std::max)(BandWarpVarianceGain(1, bilinearWarp, vx, vy, effTopSigma), 0.05);
-			const double betaHp = (std::max)(BandWarpVarianceGain(2, bilinearWarp, vx, vy, effTopSigma), 0.05);
-			const double ePrevM = (std::max)(0.0, (pm / betaMp) - prevGrainLeakM);
-			// Debias sub-pixel M/H-band warp attenuation (bicubic or bilinear) so fractional pans do not bias r_t.
-			const double ePrevH = (std::max)(0.0, (ph / betaHp) - prevGrainLeakH);
+			const double betaWhiteM = (std::max)(BandWarpVarianceGain(1, bilinearWarp, vx, vy, effTopSigma), 0.05);
+			const double betaWhiteH = (std::max)(BandWarpVarianceGain(2, bilinearWarp, vx, vy, effTopSigma), 0.05);
+			const double betaMp = SpectralBandWarpVarianceGain(
+				1, bilinearWarp, vx, vy, eCurPostM, eCurPostH, midTexFloor, gains.mid, gains.fine, effTopSigma);
+			const double betaHp = SpectralBandWarpVarianceGain(
+				2, bilinearWarp, vx, vy, eCurPostM, eCurPostH, midTexFloor, gains.mid, gains.fine, effTopSigma);
+			const double prevWarpedGrainM = betaWhiteM * prevGrainLeakM;
+			const double prevWarpedGrainH = betaWhiteH * prevGrainLeakH;
+			const double ePrevPostM = (std::max)(0.0, pm - prevWarpedGrainM) / betaMp;
+			const double ePrevPostH = (std::max)(0.0, ph - prevWarpedGrainH) / betaHp;
 
-			bool useM = (eCurM > midTexFloor && ePrevM > midTexFloor);
-			bool useH = (eCurH > fineTexFloor && ePrevH > fineTexFloor);
+			const double fSqCur = GrainSplitDetailShrinkageSq(cm + ch, grainLeakM + grainLeakH);
+			const double fSqPrev = GrainSplitDetailShrinkageSq(pm + ph, prevWarpedGrainM + prevWarpedGrainH);
+			const double eCurM = eCurPostM / fSqCur;
+			const double eCurH = eCurPostH / fSqCur;
+			const double ePrevM = ePrevPostM / fSqPrev;
+			const double ePrevH = ePrevPostH / fSqPrev;
+
+			bool useM = (eCurPostM > midTexFloor && ePrevPostM > midTexFloor);
+			bool useH = (eCurPostH > fineTexFloor && ePrevPostH > fineTexFloor);
+			bool hasCoherence = false;
+			double dotDebM = 0.0;
+			double dotDebH = 0.0;
 			if (prevOwnDiffVarM != nullptr && prevOwnDiffVarH != nullptr &&
 			    i < prevOwnDiffVarM->size() && i < prevOwnDiffVarH->size())
 			{
@@ -888,6 +905,9 @@ namespace TdV2
 					const double seH = std::sqrt(((std::max)(0.0, ch) * (std::max)(0.0, ph)) / nEffH);
 					useM = useM && (dotM > (std::max)(midTexFloor, 2.0 * seM));
 					useH = useH && (dotH > (std::max)(fineTexFloor, 2.0 * seH));
+					hasCoherence = true;
+					dotDebM = (std::max)(0.0, dotM) / std::sqrt(betaMp);
+					dotDebH = (std::max)(0.0, dotH) / std::sqrt(betaHp);
 				}
 			}
 			if (!useM && !useH)
@@ -908,11 +928,14 @@ namespace TdV2
 				const double rch = (*revCurWarpedFineEnergy)[i];
 				if (std::isfinite(rpm) && std::isfinite(rph) && std::isfinite(rcm) && std::isfinite(rch))
 				{
-					const double eRevPrev = (useM ? (std::max)(0.0, rpm - grainLeakM) : 0.0) +
-					                        (useH ? (std::max)(0.0, rph - grainLeakH) : 0.0);
+					const double fSqRevPrev = GrainSplitDetailShrinkageSq(rpm + rph, prevGrainLeakM + prevGrainLeakH);
+					const double fSqRevCur = GrainSplitDetailShrinkageSq(
+						rcm + rch, betaWhiteM * grainLeakM + betaWhiteH * grainLeakH);
+					const double eRevPrev = ((useM ? (std::max)(0.0, rpm - prevGrainLeakM) : 0.0) +
+					                         (useH ? (std::max)(0.0, rph - prevGrainLeakH) : 0.0)) / fSqRevPrev;
 					// PROD-09: Symmetric M-band / betaMp debias matching forward ePrevM and reverse eRevCur H-band.
-					const double eRevCur = (useM ? (std::max)(0.0, (rcm / betaMp) - grainLeakM) : 0.0) +
-					                       (useH ? (std::max)(0.0, (rch / betaHp) - grainLeakH) : 0.0);
+					const double eRevCur = ((useM ? ((std::max)(0.0, rcm - betaWhiteM * grainLeakM) / betaMp) : 0.0) +
+					                        (useH ? ((std::max)(0.0, rch - betaWhiteH * grainLeakH) / betaHp) : 0.0)) / fSqRevCur;
 					if (eRevPrev > selFloor && eRevCur > selFloor)
 					{
 						// Symmetric average cancels residual kernel-shape attenuation identically.
@@ -922,13 +945,26 @@ namespace TdV2
 			}
 
 			if (std::isfinite(lr))
+			{
+				const double eCurPostSel = (useM ? eCurPostM : 0.0) + (useH ? eCurPostH : 0.0);
+				const double ePrevPostSel = (useM ? ePrevPostM : 0.0) + (useH ? ePrevPostH : 0.0);
+				const double geomPost = std::sqrt((std::max)(0.0, eCurPostSel * ePrevPostSel));
+				double rho = 1.0;
+				if (hasCoherence && geomPost > kSolveNumericalFloor)
+				{
+					const double cohNum = (useM ? dotDebM : 0.0) + (useH ? dotDebH : 0.0);
+					rho = (std::max)(0.0, (std::min)(1.0, cohNum / geomPost));
+				}
+				const double wCell = rho * std::sqrt(eCur * ePrev);
 				logRatios.push_back(lr);
+				cellWeights.push_back(wCell);
+			}
 		}
 
 		out.trustedCellCount = logRatios.size();
 		if (!logRatios.empty())
 		{
-			out.relativeSharpnessR = RobustStats::Median(logRatios, RobustStats::MedianRule::MeanOfMiddle);
+			out.relativeSharpnessR = WeightedMedianMeanOfMiddle(logRatios, cellWeights);
 			out.valid = std::isfinite(out.relativeSharpnessR);
 		}
 		return out;

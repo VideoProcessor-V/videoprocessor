@@ -3,6 +3,7 @@
 //
 // Temporal Detail Host Product Readers, Cell-Grid Remappers, Camera Resolver, and Bridge Unpack/Repack Shaders.
 #include <VP-V/modules/repair/temporal_detail/host/TdHostInternal.h>
+#include <VP-V/core/Ramp.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraUsable.h>
 
 namespace TdV2
@@ -172,8 +173,8 @@ namespace TdV2
 			out.mask.cellsW = fullGrid.cellsW;
 			out.mask.cellsH = fullGrid.cellsH;
 			out.mask.cells.assign(fullGrid.Cells(), uint8_t(0));
-			const int ox = std::isfinite(cropOriginX) ? (std::max)(0, static_cast<int>(std::floor(cropOriginX))) : 0;
-			const int oy = std::isfinite(cropOriginY) ? (std::max)(0, static_cast<int>(std::floor(cropOriginY))) : 0;
+			const int ox = RampMath::ClampFiniteFloorToInt(cropOriginX, 0, fullGrid.cellsW * QualityPattern::kBlockGridCellEdge);
+			const int oy = RampMath::ClampFiniteFloorToInt(cropOriginY, 0, fullGrid.cellsH * QualityPattern::kBlockGridCellEdge);
 			const int cellEdge = QualityPattern::kBlockGridCellEdge;
 			const uint8_t* cropCells = cropFaceView.Valid() ? cropFaceView.Cells() : nullptr;
 			const int sw = cropFaceView.grid.CellsW();
@@ -248,8 +249,8 @@ namespace TdV2
 			out.focusChange.cellsH = fullGrid.cellsH;
 			out.focusChange.cells.assign(fullGrid.Cells(), uint8_t(0));
 			out.inFocusConf.assign(fullGrid.Cells(), 1.0);
-			const int ox = std::isfinite(cropOriginX) ? (std::max)(0, static_cast<int>(std::floor(cropOriginX))) : 0;
-			const int oy = std::isfinite(cropOriginY) ? (std::max)(0, static_cast<int>(std::floor(cropOriginY))) : 0;
+			const int ox = RampMath::ClampFiniteFloorToInt(cropOriginX, 0, fullGrid.cellsW * QualityPattern::kBlockGridCellEdge);
+			const int oy = RampMath::ClampFiniteFloorToInt(cropOriginY, 0, fullGrid.cellsH * QualityPattern::kBlockGridCellEdge);
 			const int cellEdge = QualityPattern::kBlockGridCellEdge;
 			size_t changedCount = 0;
 			for (int cy = 0; cy < fullGrid.cellsH; ++cy)
@@ -317,10 +318,18 @@ namespace TdV2
 
 		ActiveRect ActiveRectFromFrame(const pl_frame& frame, int w, int h)
 		{
-			const float cx0 = (std::min)(frame.crop.x0, frame.crop.x1);
-			const float cx1 = (std::max)(frame.crop.x0, frame.crop.x1);
-			const float cy0 = (std::min)(frame.crop.y0, frame.crop.y1);
-			const float cy1 = (std::max)(frame.crop.y0, frame.crop.y1);
+			if (w <= 0 || h <= 0 ||
+				!std::isfinite(frame.crop.x0) || !std::isfinite(frame.crop.y0) ||
+				!std::isfinite(frame.crop.x1) || !std::isfinite(frame.crop.y1))
+			{
+				return ActiveRect{ 0, 0, w, h };
+			}
+			const double wf = static_cast<double>(w);
+			const double hf = static_cast<double>(h);
+			const double cx0 = (std::max)(0.0, (std::min)(wf, static_cast<double>((std::min)(frame.crop.x0, frame.crop.x1))));
+			const double cx1 = (std::max)(0.0, (std::min)(wf, static_cast<double>((std::max)(frame.crop.x0, frame.crop.x1))));
+			const double cy0 = (std::max)(0.0, (std::min)(hf, static_cast<double>((std::min)(frame.crop.y0, frame.crop.y1))));
+			const double cy1 = (std::max)(0.0, (std::min)(hf, static_cast<double>((std::max)(frame.crop.y0, frame.crop.y1))));
 			if (!(cx1 > cx0) || !(cy1 > cy0))
 				return ActiveRect{ 0, 0, w, h };
 			ActiveRect r;
@@ -429,19 +438,19 @@ if (p.x >= TD_BR_CW || p.y >= TD_BR_CH)
 vec2 rawUvCode = texelFetch(in_uv_codes, p, 0).xy;
 vec2 uvCode = rawUvCode * u_rec_code_scale_c;
 vec2 d = texelFetch(in_coded_delta, p, 0).xy;
-float dCb = (isnan(d.x) || isinf(d.x)) ? 0.0 : d.x;
-float dCr = (isnan(d.y) || isinf(d.y)) ? 0.0 : d.y;
+float dCb = ((floatBitsToUint(d.x) & 0x7F800000u) == 0x7F800000u) ? 0.0 : d.x;
+float dCr = ((floatBitsToUint(d.y) & 0x7F800000u) == 0x7F800000u) ? 0.0 : d.y;
 float cbN = 0.0;
-if (!isnan(rawUvCode.x) && !isinf(rawUvCode.x))
+if ((floatBitsToUint(rawUvCode.x) & 0x7F800000u) != 0x7F800000u)
 {
     float cand = uvCode.x + dCb;
-    cbN = (dCb != 0.0 && !isnan(cand) && !isinf(cand)) ? (cand * u_code_unit_c) : (rawUvCode.x * u_rec_norm_scale_c);
+    cbN = (dCb != 0.0 && ((floatBitsToUint(cand) & 0x7F800000u) != 0x7F800000u)) ? (cand * u_code_unit_c) : (rawUvCode.x * u_rec_norm_scale_c);
 }
 float crN = 0.0;
-if (!isnan(rawUvCode.y) && !isinf(rawUvCode.y))
+if ((floatBitsToUint(rawUvCode.y) & 0x7F800000u) != 0x7F800000u)
 {
     float cand = uvCode.y + dCr;
-    crN = (dCr != 0.0 && !isnan(cand) && !isinf(cand)) ? (cand * u_code_unit_c) : (rawUvCode.y * u_rec_norm_scale_c);
+    crN = (dCr != 0.0 && ((floatBitsToUint(cand) & 0x7F800000u) != 0x7F800000u)) ? (cand * u_code_unit_c) : (rawUvCode.y * u_rec_norm_scale_c);
 }
 #if defined(TD_BR_SEMIPLANAR) && TD_BR_SEMIPLANAR
 vec2 packedUv = (u_swap_uv > 0.5) ? vec2(crN, cbN) : vec2(cbN, crN);
@@ -1120,7 +1129,7 @@ if (p.x >= TD_BR_W || p.y >= TD_BR_H)
 float rawRec = texelFetch(in_rec_y, p, 0).r;
 float recCode = rawRec * u_rec_code_scale;
 float lcDelta = texelFetch(in_lc_delta, p, 0).r;
-float safeDelta = (isnan(lcDelta) || isinf(lcDelta)) ? 0.0 : (lcDelta * clamp(u_fade_keep, 0.0, 1.0));
+float safeDelta = ((floatBitsToUint(lcDelta) & 0x7F800000u) == 0x7F800000u) ? 0.0 : (lcDelta * clamp(u_fade_keep, 0.0, 1.0));
 float outCode = recCode + safeDelta;
 imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 )GLSL";
@@ -1136,7 +1145,7 @@ float outCode = texelFetch(in_prev_out_y, p, 0).r / max(u_out_cu, 1e-12);
 float rawRec = texelFetch(in_prev_rec_y, p, 0).r;
 float recCode = rawRec * u_rec_code_scale;
 float d = outCode - recCode;
-float safeD = (isnan(d) || isinf(d)) ? 0.0 : d;
+float safeD = ((floatBitsToUint(d) & 0x7F800000u) == 0x7F800000u) ? 0.0 : d;
 imageStore(out_prev_delta, p, vec4(safeD, 0.0, 0.0, 0.0));
 #if defined(TD_BR_LC_SAME_REC_CLEAN) && TD_BR_LC_SAME_REC_CLEAN
 float cleanCode = recCode;
@@ -1144,7 +1153,7 @@ float cleanCode = recCode;
 float rawClean = texelFetch(in_prev_clean_y, p, 0).r;
 float cleanCode = (abs(u_clean_code_scale - 1.0) > 1e-5) ? ((rawClean - TD_NATIVE16_ZERO_NORM) * u_clean_code_scale) : rawClean;
 #endif
-float repClean = (isnan(cleanCode) || isinf(cleanCode)) ? 0.0 : (cleanCode + safeD);
+float repClean = ((floatBitsToUint(cleanCode) & 0x7F800000u) == 0x7F800000u) ? 0.0 : (cleanCode + safeD);
 imageStore(out_prev_clean, p, vec4(repClean, 0.0, 0.0, 0.0));
 )GLSL";
 

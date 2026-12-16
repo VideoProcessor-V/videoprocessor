@@ -648,5 +648,19 @@ namespace Vpv
 				st.savedBillSource.clear();
 			}
 		}
+
+		void ForgetVpNlsHostState(const void* hostKey) noexcept
+		{
+			if (!hostKey)
+				return;
+			try
+			{
+				std::lock_guard<std::mutex> lock(VpNlsHostMutex());
+				VpNlsHostTable().erase(hostKey);
+			}
+			catch (...)
+			{
+			}
+		}
 	}
 }

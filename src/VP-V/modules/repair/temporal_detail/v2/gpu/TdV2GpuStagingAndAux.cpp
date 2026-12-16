@@ -1511,7 +1511,8 @@ namespace Gpu
 		AlignedSharpnessSummary* outSharpness,
 		double* outMeanGridFreeStep,
 		StandInRegistry* standIns,
-		float inputCodeScale)
+		float inputCodeScale,
+		pl_tex prevCellPriorTex)
 	{
 		if (!gpu || !dp || !curBandsTex || !curCleanTex || !cellPriorTex || !outQualityCellsTex ||
 		    w <= 0 || h <= 0 || !(PeakCodeForBits(sourceBits) > 0.0))
@@ -1547,7 +1548,9 @@ namespace Gpu
 		const bool qeBilinearWarp = (cfg_.preset == Preset::RealTime && cfg_.enableBilinearHardwareWarp && !cfg_.enableBicubicRealTimeWarp);
 		const float effQeInScale = (std::isfinite(inputCodeScale) && inputCodeScale > 0.0f) ? inputCodeScale : 1.0f;
 		const bool useQeInCodeScale = (std::fabs(static_cast<double>(effQeInScale) - 1.0) > 1e-9);
-		const QualityEvHeaderKey qeKey{ w, h, cw, ch, cellPx, sourceBits, effTopSigma, qeBilinearWarp, useQeInCodeScale };
+		const bool hasDistinctPrevPrior = (prevCellPriorTex != nullptr && prevCellPriorTex != cellPriorTex &&
+		                                   prevCellPriorTex->params.w == cw && prevCellPriorTex->params.h == ch);
+		const QualityEvHeaderKey qeKey{ w, h, cw, ch, cellPx, sourceBits, effTopSigma, qeBilinearWarp, useQeInCodeScale, hasDistinctPrevPrior };
 		if (!qualityEvHeaderCache_.valid || !(qualityEvHeaderCache_.key == qeKey))
 		{
 			qualityEvHeaderCache_.Clear();
@@ -1574,7 +1577,10 @@ namespace Gpu
 				hdr += VpvGpu::DefineInt("TD_BILINEAR_WARP", 1);
 			if (useQeInCodeScale)
 				hdr += VpvGpu::DefineInt("TD_IN_CODE_SCALE", 1);
-			hdr += Shaders::BuildFineTapHeader(effTopSigma);
+			if (hasDistinctPrevPrior)
+				hdr += VpvGpu::DefineInt("TD_HAS_PREV_CELL_PRIOR", 1);
+			hdr += VpvGpu::Define("TD_SOLVE_FLOOR", kSolveNumericalFloor);
+			hdr += Shaders::BuildBandTapsHeader(effTopSigma);
 			hdr += Shaders::kCoreHelpers;
 			hdr += Shaders::kFineHpWarpGainHelpers;
 			hdr += Shaders::kPassQualityEvidenceHeader;
@@ -1597,15 +1603,17 @@ namespace Gpu
 		float uMaxBandJump = static_cast<float>(PeakCodeForBits(sourceBits) / 16.0);
 
 		// RED-BUG-3: Bind distinct 1x1 dummy textures when hasPrev == false (libplacebo forbids duplicate descriptor objects!).
-		pl_shader_desc descs[7] = {
-			VpvGpu::Sampled("cur_bands", curBandsTex),
-			VpvGpu::Sampled("prev_bands", hasPrev ? prevWarpedBandsTex : dummySampledTex_[0]),
-			VpvGpu::Sampled("cur_clean", curCleanTex),
-			VpvGpu::Sampled("cell_prior", cellPriorTex),
-			VpvGpu::Sampled("motion_vec", hasPrev ? motionVecTex : dummySampledTex_[1]),
-			VpvGpu::Sampled("motion_meta", hasPrev ? motionMetaTex : dummySampledTex_[2]),
-			VpvGpu::Storage("quality_cells", outQualityCellsTex)
-		};
+		pl_shader_desc descs[8] = {};
+		int nQeDescs = 0;
+		descs[nQeDescs++] = VpvGpu::Sampled("cur_bands", curBandsTex);
+		descs[nQeDescs++] = VpvGpu::Sampled("prev_bands", hasPrev ? prevWarpedBandsTex : dummySampledTex_[0]);
+		descs[nQeDescs++] = VpvGpu::Sampled("cur_clean", curCleanTex);
+		descs[nQeDescs++] = VpvGpu::Sampled("cell_prior", cellPriorTex);
+		if (hasDistinctPrevPrior)
+			descs[nQeDescs++] = VpvGpu::Sampled("prev_cell_prior", prevCellPriorTex);
+		descs[nQeDescs++] = VpvGpu::Sampled("motion_vec", hasPrev ? motionVecTex : dummySampledTex_[1]);
+		descs[nQeDescs++] = VpvGpu::Sampled("motion_meta", hasPrev ? motionMetaTex : dummySampledTex_[2]);
+		descs[nQeDescs++] = VpvGpu::Storage("quality_cells", outQualityCellsTex);
 		float uQeInScale = effQeInScale;
 		pl_shader_var vars[9] = {
 			VpvGpu::Var("u_ax0", &uAx0), VpvGpu::Var("u_ay0", &uAy0),
@@ -1618,7 +1626,7 @@ namespace Gpu
 		};
 
 		if (!VpvGpu::Pass(dp, "td_v2_quality_evidence", hdr, Shaders::kPassQualityEvidenceReduce,
-		                  descs, 7, vars, useQeInCodeScale ? 9 : 8, cw, ch, 10u * 256u * sizeof(float), 16, 16))
+		                  descs, nQeDescs, vars, useQeInCodeScale ? 9 : 8, cw, ch, 10u * 256u * sizeof(float), 16, 16))
 			return false;
 
 		if (outSharpness != nullptr || outMeanGridFreeStep != nullptr)
@@ -1628,6 +1636,7 @@ namespace Gpu
 				return false;
 			const std::vector<float>& buf = scratchFloatBuf_;
 			std::vector<double> logRatios;
+			std::vector<double> cellWeights;
 			std::vector<double> cellSteps;
 			cellSteps.reserve(static_cast<size_t>(cw) * static_cast<size_t>(ch));
 			for (size_t i = 0; i < static_cast<size_t>(cw) * static_cast<size_t>(ch); ++i)
@@ -1648,7 +1657,10 @@ namespace Gpu
 				{
 					const double lr = std::log(eCur / ePrv);
 					if (std::isfinite(lr))
+					{
 						logRatios.push_back(lr);
+						cellWeights.push_back(std::sqrt(eCur * ePrv));
+					}
 				}
 			}
 			// UPG-HIGH-4: Use exact RobustStats::Median matching CPU TdV2NonBlockStepEstimator::Measure!
@@ -1662,7 +1674,7 @@ namespace Gpu
 				sum.trustedCellCount = logRatios.size();
 				if (!logRatios.empty())
 				{
-					sum.relativeSharpnessR = RobustStats::Median(logRatios, RobustStats::MedianRule::MeanOfMiddle);
+					sum.relativeSharpnessR = WeightedMedianMeanOfMiddle(logRatios, cellWeights);
 					sum.valid = std::isfinite(sum.relativeSharpnessR);
 				}
 				*outSharpness = sum;

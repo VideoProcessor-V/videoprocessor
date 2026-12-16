@@ -777,6 +777,20 @@ namespace VpvGpu
 	// When a bit-encoded UNORM plane (bits.sample_depth in [1, 16], e.g. P010 {16,10,6}, LSB-aligned {16,10,0},
 	// or 8-bit {8,8,0}) is resampled or widened into a float texture without clearing repr.bits, texel
 	// magnitudes preserve the raw UNORM domain 2^bit_shift / (2^sample_depth - 1) per signal LSB.
+	// Anchor {sample_depth, color_depth} from pre-widened Plane 0 (luma / single-plane RGB) without mutating
+	// bit_shift so downstream VpvGpu::CodeUnit / ChromaCflGpu / libplacebo never see sample_depth == 0 after
+	// 8-bit UNORM planes are widened to 16-bit UNORM or float textures.
+	inline void AnchorOutputFrameBitEncoding(const pl_tex srcPlane0Tex, pl_bit_encoding& ioBits) noexcept
+	{
+		if (ioBits.sample_depth <= 0 && srcPlane0Tex != nullptr && srcPlane0Tex->params.format != nullptr &&
+			srcPlane0Tex->params.format->type == PL_FMT_UNORM && srcPlane0Tex->params.format->component_depth[0] > 0)
+		{
+			ioBits.sample_depth = srcPlane0Tex->params.format->component_depth[0];
+			if (ioBits.color_depth <= 0)
+				ioBits.color_depth = ioBits.sample_depth;
+		}
+	}
+
 	// Native float planes without a UNORM sample_depth (bits.sample_depth == 0 or > 16, e.g. FP32 container
 	// sample_depth == 32, matching GLV-06) remain normalized [0, 1] -> 1/(2^colorDepth - 1).
 	inline double CodeUnit(pl_tex tex, const pl_bit_encoding& bits, int colorDepth)

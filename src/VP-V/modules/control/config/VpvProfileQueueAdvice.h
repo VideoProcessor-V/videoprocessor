@@ -9,6 +9,8 @@
 // UnifiedProfileRuntime.{h,cpp} or RendererProfileConfig::ResolvedQueue.
 // Declarations only: bodies compile in VpvProfileQueueAdvice.cpp.
 
+#include <DisplayRuleExpression.h>
+
 #include <cstddef>
 #include <functional>
 #include <string>
@@ -84,6 +86,15 @@ namespace Vpv
 			const Vpv::ProfileRules::RuleVariables* ruleVars = nullptr,
 			const ConfigFile* retainedVpvConfig = nullptr,
 			bool retainedIsLegacyFallback = false);
+
+		// Validates VP-V sidecar [queue] / [queue.<profile>] keys (target_latency_ms, low_latency_path,
+		// active_picture_lookahead_frames) during OnSettingsLoaded so InvalidChoice notices survive Build / OnVideoState.
+		void ValidateLoadedSidecarQueue(
+			const ConfigFile& vpvCfg,
+			const ConfigFile& hostCfg,
+			bool usedLegacyFallback,
+			const std::string& hostQueueProfile,
+			const DisplayRuleExpression::ValueLookup& combinedLookup);
 
 		// Reads VP-V panel-edge blanking keys (blank_left/top/right/bottom) for a viewport profile.
 		ViewportBlanking ReadViewportBlanking(const ConfigFile& config, const std::string& profileName);

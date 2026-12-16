@@ -95,6 +95,7 @@ namespace VpNets
 		const FingerprintResult& LastFingerprint() const { return lastCheck; }
 		void SetOutputFormat(TexFormat f) { output = f; }   // R16Unorm: the r16 hand-off between re-base axes
 		void SetOutputScale(float s) { outputScale = s; }  // back into the plane's encoding (NetPrepareParams::outputScale)
+		void BeginRenderFrame(uint64_t renderKey) noexcept { runner.BeginRenderFrame(renderKey); }
 
 	private:
 		bool Refuse(const std::string& reason, bool unload = true)

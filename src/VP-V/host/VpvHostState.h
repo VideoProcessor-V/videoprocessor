@@ -1500,6 +1500,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	mutable std::mutex m_ruleContextMutex;
 	Vpv::ProfileRules::RuleVariables m_ruleVariables;
 	DisplayRuleExpression::ValueLookup m_lastRuleLookup;
+	DisplayRuleExpression::ValueLookup m_lastSnapshotLookup;
 	// Wave B (T-A6): one-shot pending per-frame SMPTE ST 2094-40 (HDR10+) metadata from filter/capture ingress.
 	mutable std::mutex m_pendingHdr10PlusMutex;
 	bool m_hasPendingHdr10Plus = false;

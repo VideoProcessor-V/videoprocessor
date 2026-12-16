@@ -329,6 +329,7 @@ namespace TdV2
 		void UpdateSnapshotHostKey(const void* nextHost);
 		void PublishHostLiveSnapshot(const TdProducts::Snapshot& snap);
 		void ClearPublishedLiveSnapshots();
+		void SyncProductFallback(const std::function<void(const FallbackCatalog::Decision&)>& syncFallback) const;
 
 		std::atomic<bool> active_{ false };   // written by the render thread; WantsVectors may be read from any
 		Mode mode_ = Mode::Off;
@@ -360,6 +361,8 @@ namespace TdV2
 		bool rebaseActive_ = false;
 		bool lastRebaseScaled_ = false;
 		uint64_t renderFrameGen_ = 0;
+		bool hasOnFrameRenderGen_ = false;
+		uint64_t ResolveActiveRenderKey() noexcept;
 		int lastDeliveredW_ = 0;
 		int lastDeliveredH_ = 0;
 		int lastSourceW_ = 0;
@@ -385,6 +388,7 @@ namespace TdV2
 		bool hasMainHistorySeq_ = false;
 		int lastMainOutPlanes_ = 0;
 		bool omitChromaArenaForTest_ = false;
+		bool vramShedFallbackEngaged_ = false;
 		std::unique_ptr<LiveGpuRuntime> gpu_;
 		std::unique_ptr<LiveGpuRuntime> retiredGpu_;
 		void PublishStatus();

@@ -698,7 +698,15 @@ void VpvHostAccess::OnSettingsLoaded(
 		replaced(billDitheringExplicit, staging.preOverrideDithering, dithering);
 	}
 
-	if (sidecarOk && ext.pipelineOriginalPathway)
+	if (sidecarOk && !ext.pipelineOriginalPathway)
+	{
+		std::string hostQueueProfile;
+		if (effectiveRuleLookup)
+			effectiveRuleLookup("profile.queue", hostQueueProfile);
+		Vpv::ProfileQueueAdvice::ValidateLoadedSidecarQueue(
+			vpvConfig, config, usedLegacyFallback, hostQueueProfile, effectiveRuleLookup);
+	}
+	else if (sidecarOk && ext.pipelineOriginalPathway)
 	{
 		InvalidChoice::ResetSession();
 		RetiredChoice::ResetSession();
@@ -968,19 +976,31 @@ void VpvHostAccess::BeginThreadRuleContext(LibplaceboVideoRenderer& r, VideoStat
 {
 	try
 	{
-		DisplayRuleExpression::ValueLookup lookup;
+		DisplayRuleExpression::ValueLookup videoLookup;
 		if (videoState)
 		{
 			VideoStateComPtr stateRef(videoState);
-			lookup = StateVariables::VideoStateLookup(stateRef);
+			videoLookup = StateVariables::VideoStateLookup(stateRef);
 		}
+		DisplayRuleExpression::ValueLookup lookup = videoLookup;
 		if (RendererState* rs = VpvHostStore::FindRenderer(&r))
 		{
 			std::lock_guard<std::mutex> lock(rs->m_ruleContextMutex);
-			if (lookup)
+			if (videoLookup)
+			{
+				const DisplayRuleExpression::ValueLookup snapFallback = rs->m_lastSnapshotLookup;
+				if (snapFallback)
+				{
+					lookup = [videoLookup, snapFallback](const std::string& name, std::string& value) {
+						return videoLookup(name, value) || snapFallback(name, value);
+					};
+				}
 				rs->m_lastRuleLookup = lookup;
+			}
 			else
+			{
 				lookup = rs->m_lastRuleLookup;
+			}
 		}
 		if (lookup)
 			VpvHostStore::SetLatestRuleLookup(lookup);
@@ -1005,6 +1025,7 @@ void VpvHostAccess::BeginThreadRuleContext(
 		if (RendererState* rs = VpvHostStore::FindRenderer(&r))
 		{
 			std::lock_guard<std::mutex> lock(rs->m_ruleContextMutex);
+			rs->m_lastSnapshotLookup = lookup;
 			rs->m_lastRuleLookup = lookup;
 		}
 		VpvHostStore::SetLatestRuleLookup(lookup);
@@ -1040,13 +1061,26 @@ void VpvHostAccess::BeforeBuild(LibplaceboVideoRenderer& r)
 			std::lock_guard<std::mutex> guard(r.m_stateMutex);
 			state = r.m_videoState;
 		}
-		DisplayRuleExpression::ValueLookup lookup = state ? StateVariables::VideoStateLookup(state) : DisplayRuleExpression::ValueLookup();
+		const DisplayRuleExpression::ValueLookup videoLookup =
+			state ? StateVariables::VideoStateLookup(state) : DisplayRuleExpression::ValueLookup();
+		DisplayRuleExpression::ValueLookup lookup = videoLookup;
 		{
 			std::lock_guard<std::mutex> lock(rs.m_ruleContextMutex);
-			if (lookup)
+			if (videoLookup)
+			{
+				const DisplayRuleExpression::ValueLookup snapFallback = rs.m_lastSnapshotLookup;
+				if (snapFallback)
+				{
+					lookup = [videoLookup, snapFallback](const std::string& name, std::string& value) {
+						return videoLookup(name, value) || snapFallback(name, value);
+					};
+				}
 				rs.m_lastRuleLookup = lookup;
+			}
 			else
+			{
 				lookup = rs.m_lastRuleLookup;
+			}
 		}
 		if (lookup)
 			VpvHostStore::SetLatestRuleLookup(lookup);
@@ -1380,6 +1414,8 @@ void VpvHostAccess::OnApplyApplicationState(
 	}
 	else if (effectiveSourceConfig)
 	{
+		InvalidChoice::ResetSession();
+		RetiredChoice::ResetSession();
 		RendererSettingsHooks::ReadBase(*effectiveSourceConfig, candidateVpv);
 		RendererExtension::SettingsLoadContext c;
 		c.phase = RendererExtension::SettingsPhase::ReadGlobal;
@@ -1413,10 +1449,17 @@ void VpvHostAccess::OnApplyApplicationState(
 		c.other = fallbackChroma.empty() ? nullptr : &fallbackChroma;
 		c.result = &overrides;
 		RendererExtension::SettingsLoad(c);
+		if (candidateVpv.pipelineOriginalPathway)
+		{
+			InvalidChoice::ResetSession();
+			RetiredChoice::ResetSession();
+		}
 		hasExplicitPathway = true;
 	}
 	else if (sourceSidecarFailed && !sourceSidecarErr.empty())
 	{
+		InvalidChoice::ResetSession();
+		RetiredChoice::ResetSession();
 		candidateVpv.pipelineOriginalPathway = true;
 		candidateVpv.pipelineSettingsProblems += sourceSidecarErr + "; ";
 	}

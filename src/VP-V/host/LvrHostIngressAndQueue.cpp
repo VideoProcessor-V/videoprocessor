@@ -263,9 +263,13 @@ namespace
 		{
 			const std::shared_ptr<const Vpv::Capture::SourcePlaneSet> sp =
 				Vpv::Capture::SourcePlanes::Find(s, analysed.sourceSequence);
-			if (sp && std::isfinite(sp->crop.x0) && std::isfinite(sp->crop.y0) &&
+			if (sourceW > 0 && sourceH > 0 &&
+				sp && std::isfinite(sp->crop.x0) && std::isfinite(sp->crop.y0) &&
 				std::isfinite(sp->crop.x1) && std::isfinite(sp->crop.y1) &&
-				sp->crop.x1 > sp->crop.x0 && sp->crop.y1 > sp->crop.y0)
+				sp->crop.x1 > sp->crop.x0 && sp->crop.y1 > sp->crop.y0 &&
+				static_cast<double>(sp->crop.x0) >= -1.0 && static_cast<double>(sp->crop.y0) >= -1.0 &&
+				static_cast<double>(sp->crop.x1) <= static_cast<double>(sourceW) + 1.0 &&
+				static_cast<double>(sp->crop.y1) <= static_cast<double>(sourceH) + 1.0)
 			{
 				const int ax0 = static_cast<int>(std::floor(static_cast<double>(sp->crop.x0) + 1e-6));
 				const int ay0 = static_cast<int>(std::floor(static_cast<double>(sp->crop.y0) + 1e-6));

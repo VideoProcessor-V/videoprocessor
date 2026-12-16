@@ -2215,7 +2215,7 @@ namespace Gpu
 				dEbPrep[nDEbPrep++] = VpvGpu::Sampled("cell_prior", cellPriorTex);
 				dEbPrep[nDEbPrep++] = VpvGpu::Sampled("cell_drift", cellDriftBind);
 				dEbPrep[nDEbPrep++] = VpvGpu::Storage("eb_scratch", ebScratchTex_);
-				pl_shader_var vEbPrep[29] = {
+				pl_shader_var vEbPrep[30] = {
 					VpvGpu::Var("u_k", &uK),
 					VpvGpu::Var("u_pool_r_l", &uPoolRL),
 					VpvGpu::Var("u_pool_r_m", &uPoolRM),
@@ -2244,9 +2244,10 @@ namespace Gpu
 					VpvGpu::Var("u_a2_valid", &uA2Valid),
 					VpvGpu::Var("u_a2_total_var", &uA2TotalVar),
 					VpvGpu::Var("u_enable_asym_blind_c", &uEnableAsymBlindC),
+					VpvGpu::Var("u_has_clean_split", &uHasCleanSplit),
 					VpvGpu::Var("u_has_region_priors", &uHasRegionPriors)
 				};
-				const int nVEbPrep = anyRegionFeature ? 29 : 28;
+				const int nVEbPrep = anyRegionFeature ? 30 : 29;
 				if (!runPass("td_v2_p2_eb_prep", p2bSharedHdr, Shaders::CachedPass2EbPriorPrepBody().c_str(), dEbPrep, nDEbPrep, vEbPrep, nVEbPrep, cellGx8, cellGy8, 8, 8))
 				{
 					resetCarryIfActive();

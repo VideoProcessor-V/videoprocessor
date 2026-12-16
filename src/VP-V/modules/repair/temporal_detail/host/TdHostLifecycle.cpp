@@ -9,6 +9,16 @@ namespace TdV2
 {
 	TdHostConnection::TdHostConnection() = default;
 
+	uint64_t TdHostConnection::ResolveActiveRenderKey() noexcept
+	{
+		if (hasOnFrameRenderGen_ && renderFrameGen_ != 0u)
+			return renderFrameGen_;
+		const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
+		if (cf.Valid() && cf.serial != 0u)
+			return cf.serial;
+		return ++renderFrameGen_;
+	}
+
 	TdHostConnection::~TdHostConnection()
 	{
 		if (retiredGpu_)
@@ -201,6 +211,46 @@ namespace TdV2
 		lastPublishedSnapshotKey_ = nullptr;
 	}
 
+	void TdHostConnection::SyncProductFallback(
+		const std::function<void(const FallbackCatalog::Decision&)>& syncFallback) const
+	{
+		if (!syncFallback)
+			return;
+		if (vramShedFallbackEngaged_)
+		{
+			syncFallback(FallbackCatalog::Engaged(
+				"product.temporal_detail",
+				"Temporal detail shed by VRAM governor (insufficient video memory)"));
+			return;
+		}
+		if (mode_ == Mode::On && gpu_)
+		{
+			if (gpu_->lumaFallbackEngaged)
+			{
+				syncFallback(FallbackCatalog::Engaged("product.temporal_detail", gpu_->lumaFallbackReason));
+				return;
+			}
+			if (gpu_->chromaFallbackEngaged)
+			{
+				syncFallback(FallbackCatalog::Engaged("product.temporal_detail", gpu_->chromaFallbackReason));
+				return;
+			}
+			if (horizonDecision_.level == HorizonLevel::LateCarryH4 &&
+				gpu_->lateCarryFallback.engaged &&
+				!gpu_->lateCarryFallback.id.empty())
+			{
+				syncFallback(gpu_->lateCarryFallback);
+				return;
+			}
+		}
+		if (horizonDecision_.fallback.engaged && !horizonDecision_.fallback.id.empty())
+		{
+			syncFallback(horizonDecision_.fallback);
+			return;
+		}
+		syncFallback(FallbackCatalog::Released("product.temporal_detail"));
+	}
+
 	void TdHostConnection::Withdraw()
 	{
 		UnregisterSpareWork();
@@ -259,6 +309,7 @@ namespace TdV2
 			VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserTemporalDetail);
 			VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserScratchArenaExtra);
 		}
+		vramShedFallbackEngaged_ = false;
 		hasMainHistorySeq_ = false;
 		lastMainHistorySeq_ = 0;
 		lastMainOutPlanes_ = 0;
@@ -317,6 +368,7 @@ namespace TdV2
 		input_ = TdHostFrameInput();
 		lastFoMaskD3dTex_ = nullptr;
 		lastFastObjectsForSeq_ = nullptr;
+		hasOnFrameRenderGen_ = false;
 		hasMainHistorySeq_ = false;
 		lastMainHistorySeq_ = 0;
 		lastMainOutPlanes_ = 0;
@@ -599,13 +651,25 @@ namespace TdV2
 		const bool effTdGamesMode = f.tdGamesMode || rs.gamesMode;
 		const bool effBackwardOnly = f.backwardOnly ||
 			(effLatencyMode == VpSkeleton::Admission::LatencyMode::Games);
-		if (f.settings == nullptr || HasTemporalDetailSlotOff(f.settings) || config.mode == Mode::Off || !dep.enableAnalysisLane ||
-			!ShouldProduceTdProducts(true, effLatencyMode, effTdGamesMode))
+		const bool tdRequested = (f.settings != nullptr && !f.originalPathway &&
+			!HasTemporalDetailSlotOff(f.settings) && config.mode != Mode::Off && dep.enableAnalysisLane);
+		if (!tdRequested || !ShouldProduceTdProducts(true, effLatencyMode, effTdGamesMode))
 		{
 			Release(gpu_ ? gpu_->ownerGpu : nullptr);
 			if (f.syncFallback)
 			{
-				f.syncFallback(FallbackCatalog::Released("product.temporal_detail"));
+				if (tdRequested)
+				{
+					QueuePriorityInput qpi;
+					qpi.tdEnabled = true;
+					qpi.latencyMode = effLatencyMode;
+					qpi.tdGamesMode = effTdGamesMode;
+					f.syncFallback(EvaluateQueuePriority(qpi).tdLatencyFallback);
+				}
+				else
+				{
+					f.syncFallback(FallbackCatalog::Released("product.temporal_detail"));
+				}
 				f.syncFallback(FallbackCatalog::Released("scratch_arena"));
 			}
 			return;
@@ -626,6 +690,7 @@ namespace TdV2
 		UpdateSnapshotHostKey(f.host);
 		input_.sceneCut = f.sceneCut;
 		++renderFrameGen_;
+		hasOnFrameRenderGen_ = true;
 		const double rx = (std::isfinite(f.rebaseFactorX) && f.rebaseFactorX > 0.0) ? f.rebaseFactorX : 1.0;
 		const double ry = (std::isfinite(f.rebaseFactorY) && f.rebaseFactorY > 0.0) ? f.rebaseFactorY : 1.0;
 		if (gpu_ && (std::fabs(rx - lastRebaseFactorX_) > 1e-6 || std::fabs(ry - lastRebaseFactorY_) > 1e-6))
@@ -675,13 +740,22 @@ namespace TdV2
 			Release(gpu_ ? gpu_->ownerGpu : nullptr);
 			return;
 		}
-		if (f.syncFallback)
+		if (gpu_)
 		{
-			if (horizonDecision_.fallback.engaged && !horizonDecision_.fallback.id.empty())
-				f.syncFallback(horizonDecision_.fallback);
-			else
-				f.syncFallback(FallbackCatalog::Released("product.temporal_detail"));
+			if (mode_ != Mode::On)
+			{
+				gpu_->lumaFallbackEngaged = false;
+				gpu_->lumaFallbackReason.clear();
+				gpu_->chromaFallbackEngaged = false;
+				gpu_->chromaFallbackReason.clear();
+				gpu_->lateCarryFallback = FallbackCatalog::Decision{};
+			}
+			else if (horizonDecision_.level != HorizonLevel::LateCarryH4)
+			{
+				gpu_->lateCarryFallback = FallbackCatalog::Decision{};
+			}
 		}
+		SyncProductFallback(f.syncFallback);
 
 		// Drive AheadDeclared() directly from UnifiedHorizonLadder::ActiveLeadE().
 		const uint16_t requestedAhead = effBackwardOnly

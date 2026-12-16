@@ -154,5 +154,6 @@ namespace Vpv
 			const CustomHookChain::TemplateValues& templates,
 			bool (*readUserShader)(const std::string&, std::string&, std::string&, std::string&));
 		void RestoreBillNlsShaderSource(const void* hostKey, std::string& billNlsShaderSource);
+		void ForgetVpNlsHostState(const void* hostKey) noexcept;
 	}
 }

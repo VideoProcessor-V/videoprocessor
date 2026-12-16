@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include "AdaptiveDownscaleStage.h"
+#include <VP-V/core/Ramp.h>
 
 #include <DebugLog.h>
 #include <VP-V/core/Products.h>
@@ -49,17 +50,23 @@ namespace AdaptiveDownscaleStage
 			module.ClearMotion();
 			AdaptiveDownscale::Motion motion;
 			bool hasAnyState = false;
-			const int cropW = static_cast<int>(std::lround(std::fabs(frame.sourceCrop.x1 - frame.sourceCrop.x0)));
-			const int cropH = static_cast<int>(std::lround(std::fabs(frame.sourceCrop.y1 - frame.sourceCrop.y0)));
+			const int cropW = RampMath::ClampFiniteSpanToInt(frame.sourceCrop.x0, frame.sourceCrop.x1, true);
+			const int cropH = RampMath::ClampFiniteSpanToInt(frame.sourceCrop.y0, frame.sourceCrop.y1, true);
 			// Estimate full delivered raster dimensions by factoring symmetric active-crop origins (letterbox/pillarbox)
 			// or P3 field grid extent when available so ConfidentOf sees the delivered container rather than cropped height.
 			const int blockPx = m.fieldBlockPx > 0 ? m.fieldBlockPx : 16;
 			const int fieldRasterW = (m.field && m.field->params.w > 0) ? (m.field->params.w * blockPx) : 0;
 			const int fieldRasterH = (m.field && m.field->params.h > 0) ? (m.field->params.h * blockPx) : 0;
-			const int symCropW = static_cast<int>(std::lround((std::max)(frame.sourceCrop.x0, frame.sourceCrop.x1) +
-				(std::max)(0.0f, (std::min)(frame.sourceCrop.x0, frame.sourceCrop.x1))));
-			const int symCropH = static_cast<int>(std::lround((std::max)(frame.sourceCrop.y0, frame.sourceCrop.y1) +
-				(std::max)(0.0f, (std::min)(frame.sourceCrop.y0, frame.sourceCrop.y1))));
+			const bool cropXFinite = std::isfinite(frame.sourceCrop.x0) && std::isfinite(frame.sourceCrop.x1);
+			const bool cropYFinite = std::isfinite(frame.sourceCrop.y0) && std::isfinite(frame.sourceCrop.y1);
+			const int symCropW = cropXFinite
+				? RampMath::ClampFiniteSpanToInt(0.0, static_cast<double>((std::max)(frame.sourceCrop.x0, frame.sourceCrop.x1)) +
+					static_cast<double>((std::max)(0.0f, (std::min)(frame.sourceCrop.x0, frame.sourceCrop.x1))), false)
+				: 0;
+			const int symCropH = cropYFinite
+				? RampMath::ClampFiniteSpanToInt(0.0, static_cast<double>((std::max)(frame.sourceCrop.y0, frame.sourceCrop.y1)) +
+					static_cast<double>((std::max)(0.0f, (std::min)(frame.sourceCrop.y0, frame.sourceCrop.y1))), false)
+				: 0;
 			const int delivW = fieldRasterW > 0 ? fieldRasterW : (symCropW > cropW ? symCropW : cropW);
 			const int delivH = fieldRasterH > 0 ? fieldRasterH : (symCropH > cropH ? symCropH : cropH);
 

@@ -3230,8 +3230,10 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
     float rawG = (chIdx == 0) ? rawGvCb : rawGvCr;
     float baseRetG = (td_is_bad(rawG) || rawG < 0.0) ? 0.0 : rawG;
     vec3 ogCell = texelFetch(cell_own_grain, cell, 0).xyz;
-    float ownGC = (ogCell.z > 0.5) ? max(0.0, ((chIdx == 0) ? ogCell.x : ogCell.y) / ogCell.z) : 0.0;
-    float retG = baseRetG * td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, ownGC + baseRetG);
+    float ownGC = (u_has_clean_split > 0.5 && ogCell.z > 0.5) ? max(0.0, ((chIdx == 0) ? ogCell.x : ogCell.y) / ogCell.z) : 0.0;
+    float grainGateChEb = td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, ownGC + baseRetG);
+    float retG = baseRetG * grainGateChEb;
+    float retGLow = td_eff_low_band_base_grain_var(baseRetG, ownGC, TD_GAIN_LOW, grainGateChEb, u_has_clean_split > 0.5);
     float mVar = (chIdx == 0) ? max(0.0, texelFetch(cell_stats_cb, ivec2(TD_CW + cell.x, 2 * TD_CH + cell.y), 0).z)
                               : max(0.0, texelFetch(cell_stats_cr, ivec2(TD_CW + cell.x, 2 * TD_CH + cell.y), 0).z);
     float hVar = (chIdx == 0) ? max(0.0, texelFetch(cell_stats_cb, ivec2(2 * TD_CW + cell.x, 2 * TD_CH + cell.y), 0).z)
@@ -3240,7 +3242,10 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                        max(0.0, hVar - retG * TD_GAIN_FINE * u_psd_fine);
     int cellAc = (cleanTexMH > u_activity_tex_floor) ? 1 : 0;
     if (!cellNonFin && u_has_clean_split < 0.5 && retG <= TD_NUM_FLOOR && !coarseOnly && !isFace && !focusChange && !isDefoc)
+    {
         retG = td_chroma_unsplit_proj_ir(cell, chIdx, K, hPoolR);
+        retGLow = retG;
+    }
 
     bool refBlurrierM0 = false;
     bool refBlurrierM1 = false;
@@ -3356,9 +3361,37 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                 float poolCurESum = 0.0;
                 vec3 poolRefESum = vec3(0.0);
                 float poolECnt = 0.0;
+                float poolGrainSum = 0.0;
+                float poolGrainCnt = 0.0;
                 bool hasOwnEb = false;
                 vec3 ownDiagEb = vec3(0.0);
                 float ownNEb = 0.0;
+                float centerTraceEb = 0.0;
+                {
+                    vec4 cT0Eb = (chIdx == 0) ? texelFetch(cell_stats_cb, ivec2(b * TD_CW + cell.x, cell.y), 0)
+                                              : texelFetch(cell_stats_cr, ivec2(b * TD_CW + cell.x, cell.y), 0);
+                    if (cT0Eb.x > 0.5)
+                    {
+                        vec4 cT1Eb = (chIdx == 0) ? texelFetch(cell_stats_cb, ivec2(b * TD_CW + cell.x, TD_CH + cell.y), 0)
+                                                  : texelFetch(cell_stats_cr, ivec2(b * TD_CW + cell.x, TD_CH + cell.y), 0);
+                        vec4 cT2Eb = (chIdx == 0) ? texelFetch(cell_stats_cb, ivec2(b * TD_CW + cell.x, 2 * TD_CH + cell.y), 0)
+                                                  : texelFetch(cell_stats_cr, ivec2(b * TD_CW + cell.x, 2 * TD_CH + cell.y), 0);
+                        float invC0Eb = 1.0 / cT0Eb.x;
+                        ownDiagEb = vec3(
+                            max(0.0, cT1Eb.x * invC0Eb + cT0Eb.y * cT0Eb.y),
+                            max(0.0, cT1Eb.w * invC0Eb + cT0Eb.z * cT0Eb.z),
+                            max(0.0, cT2Eb.y * invC0Eb + cT0Eb.w * cT0Eb.w));
+                        ownNEb = cT0Eb.x;
+                        hasOwnEb = true;
+                        if ((centerMask & 1) != 0) centerTraceEb += ownDiagEb.x;
+                        if ((centerMask & 2) != 0) centerTraceEb += ownDiagEb.y;
+                        if ((centerMask & 4) != 0) centerTraceEb += ownDiagEb.z;
+                    }
+                }
+                float centerGateScaleEb = max(centerTraceEb, TD_BASE_QUANT_VAR * td_band_gain(b));
+)GLSL";
+
+		extern const char* const kPassChromaEbPriorPrepPart1b = R"GLSL(
                 for (int dy = -2; dy <= 2; ++dy)
                 {
                     if (abs(dy) > bandPoolR) continue;
@@ -3381,15 +3414,31 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                         vec4 t1 = (chIdx == 0) ? texelFetch(cell_stats_cb, ivec2(b * TD_CW + ncx, TD_CH + ncy), 0)
                                                : texelFetch(cell_stats_cr, ivec2(b * TD_CW + ncx, TD_CH + ncy), 0);
                         vec2 t2 = t2full.xy;
-                        if (dx == 0 && dy == 0)
+                        if (b != 1 && (dx != 0 || dy != 0) && hasOwnEb)
                         {
-                            float invOwn = 1.0 / nc;
-                            ownDiagEb = vec3(
-                                max(0.0, t1.x * invOwn + muc.x * muc.x),
-                                max(0.0, t1.w * invOwn + muc.y * muc.y),
-                                max(0.0, t2.y * invOwn + muc.z * muc.z));
-                            ownNEb = nc;
-                            hasOwnEb = true;
+                            float invNcEb = 1.0 / nc;
+                            float nTrEb = 0.0;
+                            if ((centerMask & 1) != 0) nTrEb += max(0.0, t1.x * invNcEb + muc.x * muc.x);
+                            if ((centerMask & 2) != 0) nTrEb += max(0.0, t1.w * invNcEb + muc.y * muc.y);
+                            if ((centerMask & 4) != 0) nTrEb += max(0.0, t2.y * invNcEb + muc.z * muc.z);
+                            if (nTrEb > 9.0 * centerGateScaleEb) continue;
+                        }
+                        {
+                            vec4 nPtC = texelFetch(cell_prior, ivec2(ncx, ncy), 0);
+                            float nRawG = (chIdx == 0) ? nPtC.x : ((u_cell_prior_has_cr_grain > 0.5) ? nPtC.w : nPtC.x);
+                            float nBaseRetG = (td_is_bad(nRawG) || nRawG < 0.0) ? 0.0 : nRawG;
+                            float nBandGC = (b == 0) ? retGLow : retG;
+                            if (u_has_clean_split > 0.5 || baseRetG > TD_NUM_FLOOR || nBaseRetG > TD_NUM_FLOOR)
+                            {
+                                vec3 nOgC = texelFetch(cell_own_grain, ivec2(ncx, ncy), 0).xyz;
+                                float nOwnGC = (u_has_clean_split > 0.5 && nOgC.z > 0.5) ? max(0.0, ((chIdx == 0) ? nOgC.x : nOgC.y) / nOgC.z) : 0.0;
+                                float nGGC = td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, nOwnGC + nBaseRetG);
+                                nBandGC = (b == 0)
+                                    ? td_eff_low_band_base_grain_var(nBaseRetG, nOwnGC, TD_GAIN_LOW, nGGC, u_has_clean_split > 0.5)
+                                    : (nBaseRetG * nGGC);
+                            }
+                            poolGrainSum += nc * nBandGC;
+                            poolGrainCnt += nc;
                         }
                         if (b >= 1)
                         {
@@ -3464,8 +3513,11 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                         int partner = td_find_independent_a1_partner_masked(K, k, centerMask);
                         if (partner < 0) continue;
                         if (td_refs_collinear(C[k][k], C[partner][partner], C[k][partner], bGain)) continue;
-                        float gTerm = max(0.0, retG) * max(0.0, bGain) * max(0.0, psdScale);
-                        float rawCBase = C[k][partner] - gTerm;
+                        float effRetGChEb = (b == 0) ? retGLow : retG;
+                        float gTerm = max(0.0, effRetGChEb) * max(0.0, bGain) * max(0.0, psdScale);
+                        float poolBandGChEb = (poolGrainCnt > 0.5) ? (poolGrainSum / poolGrainCnt) : effRetGChEb;
+                        float poolGTermChEb = max(0.0, poolBandGChEb) * max(0.0, bGain) * max(0.0, psdScale);
+                        float rawCBase = C[k][partner] - poolGTermChEb;
                         float rawC = rawCBase;
                         float upperCap = max(0.0, min(C[k][k], C[partner][partner]));
                         float nEff = td_effective_samples_for_band(b, nPool);
@@ -3482,8 +3534,9 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                         if (b == 1)
                         {
                             float refBandE = (k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z);
+                            float ownCkkCoh1 = hasOwnCMEb ? ownCMEb[k][k] : C[k][k];
                             cleanCurE = max(0.0, chRefEM.w - gTerm);
-                            cleanRefE = max(0.0, refBandE - gTerm);
+                            cleanRefE = td_coherent_ref_band_energy(chRefEM.w, refBandE, ownCkkCoh1, gTerm);
                             if (!hasOwnCMEb)
                             {
                                 vec2 mvCK = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(k), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / vec2(max(1.0, float(TD_CSUB_X)), max(1.0, float(TD_CSUB_Y)));
@@ -3498,20 +3551,20 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                         else if (b == 2)
                         {
                             float refBandE = (k == 0) ? chRefEH.x : ((k == 1) ? chRefEH.y : chRefEH.z);
+                            float ownCkkEb = hasOwnEb ? ((k == 0) ? ownDiagEb.x : ((k == 1) ? ownDiagEb.y : ownDiagEb.z)) : C[k][k];
                             cleanCurE = max(0.0, chRefEH.w - gTerm);
-                            cleanRefE = max(0.0, refBandE - gTerm);
+                            cleanRefE = td_coherent_ref_band_energy(chRefEH.w, refBandE, ownCkkEb, gTerm);
                             if (!blurrierEb && betaBiPred > 0.0)
                             {
                                 vec2 mvCK = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(k), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / vec2(max(1.0, float(TD_CSUB_X)), max(1.0, float(TD_CSUB_Y)));
                                 float wgHEb = td_band_warp_gain(2, mvCK);
-                                float ownCkkEb = hasOwnEb ? ((k == 0) ? ownDiagEb.x : ((k == 1) ? ownDiagEb.y : ownDiagEb.z)) : C[k][k];
                                 float nEffOwnEb = td_effective_samples_for_band(2, hasOwnEb ? ownNEb : nPool);
                                 blurrierEb = td_ref_spatially_blurrier(chRefEH.w, refBandE, ownCkkEb, gTerm, qMarginChEb, nEffOwnEb, wgHEb);
                             }
                         }
                         if (betaBiPred > 0.0)
                         {
-                            float uPerpClean = td_est_ortho_bipred(C[k][k], C[partner][partner], C[k][partner], retG, bGain, psdScale, 0.0);
+                            float uPerpClean = td_est_ortho_bipred(C[k][k], C[partner][partner], C[k][partner], poolBandGChEb, bGain, psdScale, 0.0);
                             float vExKBi = 0.0;
                             if (b >= 1)
                             {
@@ -3521,8 +3574,8 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                                 vec2 mvPBi = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(partner), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / vec2(max(1.0, float(TD_CSUB_X)), max(1.0, float(TD_CSUB_Y)));
                                 float bwK = td_band_warp_gain(b, mvKBi);
                                 float bwP = td_band_warp_gain(b, mvPBi);
-                                float vExK = td_nonsharper_excess_ref_noise(poolCurE, poolRefEK, C[k][k], gTerm, bwK, nEff, 0.0);
-                                float vExP = td_nonsharper_excess_ref_noise(poolCurE, poolRefEP, C[partner][partner], gTerm, bwP, nEff, 0.0);
+                                float vExK = td_nonsharper_excess_ref_noise(poolCurE, poolRefEK, C[k][k], poolGTermChEb, bwK, nEff, 0.0);
+                                float vExP = td_nonsharper_excess_ref_noise(poolCurE, poolRefEP, C[partner][partner], poolGTermChEb, bwP, nEff, 0.0);
                                 vExKBi = vExK;
                                 float denomA = C[k][k] + C[partner][partner] - 2.0 * C[k][partner];
                                 float aStar = (denomA > TD_NUM_FLOOR) ? clamp((C[partner][partner] - C[k][partner]) / denomA, 0.0, 1.0) : 0.5;
@@ -3533,13 +3586,17 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                             float cSelfCap = max(0.0, C[k][k]);
                             if (b >= 1)
                             {
-                                float curBandE = (b == 1) ? chRefEM.w : chRefEH.w;
-                                float refBandE = (b == 1)
+                                float curBandEBi = (b == 1) ? chRefEM.w : chRefEH.w;
+                                float refBandEBi = (b == 1)
                                     ? ((k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z))
                                     : ((k == 0) ? chRefEH.x : ((k == 1) ? chRefEH.y : chRefEH.z));
-                                if (cleanRefE >= cleanCurE)
+                                float ownCkkBi = (b == 1)
+                                    ? (hasOwnCMEb ? ownCMEb[k][k] : C[k][k])
+                                    : (hasOwnEb ? ((k == 0) ? ownDiagEb.x : ((k == 1) ? ownDiagEb.y : ownDiagEb.z)) : C[k][k]);
+                                float cohRefBiCh = td_coherent_ref_band_energy(curBandEBi, refBandEBi, ownCkkBi, gTerm + uPerpClean, gTerm);
+                                if (cohRefBiCh >= cleanCurE)
                                 {
-                                    float deltaE = max(0.0, td_est_energy_deficit(refBandE, curBandE, retG, bGain, psdScale) - vExKBi);
+                                    float deltaE = max(0.0, (cohRefBiCh - cleanCurE) - vExKBi);
                                     cBiPred = max(uPerpClean, deltaE);
                                     cSelfCap = min(cSelfCap, uPerpClean + deltaE);
                                 }
@@ -3643,7 +3700,8 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
 
 		const std::string& CachedPassChromaEbPriorPrepBody()
 		{
-			static const std::string cached = std::string(kPassChromaEbPriorPrepPart1) + kPassChromaEbPriorPrepPart2;
+			static const std::string cached =
+				std::string(kPassChromaEbPriorPrepPart1) + kPassChromaEbPriorPrepPart1b + kPassChromaEbPriorPrepPart2;
 			return cached;
 		}
 

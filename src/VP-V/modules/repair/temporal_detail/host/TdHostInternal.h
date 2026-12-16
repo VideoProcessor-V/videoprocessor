@@ -93,13 +93,7 @@ namespace TdV2
 		// so downstream VpvGpu::CodeUnit / ChromaCflGpu never see sample_depth == 0 on widened R16/RG16 planes.
 		inline void AnchorOutputFrameBitEncoding(const pl_tex srcLumaTex, pl_bit_encoding& ioBits) noexcept
 		{
-			if (ioBits.sample_depth <= 0 && srcLumaTex != nullptr && srcLumaTex->params.format != nullptr &&
-				srcLumaTex->params.format->type == PL_FMT_UNORM && srcLumaTex->params.format->component_depth[0] > 0)
-			{
-				ioBits.sample_depth = srcLumaTex->params.format->component_depth[0];
-				if (ioBits.color_depth <= 0)
-					ioBits.color_depth = ioBits.sample_depth;
-			}
+			VpvGpu::AnchorOutputFrameBitEncoding(srcLumaTex, ioBits);
 		}
 
 		// PROD-03: Integer-exact affine R16/RG16 Stage-4 bridge storage code unit (stepU16(bits) / 65535.0)
@@ -688,7 +682,11 @@ namespace TdV2
 			reservedHalfResChromaL = false;
 			reservedBandPreset = Preset::RealTime;
 			reservedNeedAnchorWarpedVal = false;
+			lumaFallbackEngaged = false;
+			lumaFallbackReason.clear();
 			chromaFallbackEngaged = false;
+			chromaFallbackReason.clear();
+			lateCarryFallback = FallbackCatalog::Decision{};
 			lastDispatches = 0;
 			lastBandRingHits = 0;
 			lastBandRingMisses = 0;
@@ -797,7 +795,11 @@ namespace TdV2
 		bool reservedHalfResChromaL = false;
 		Preset reservedBandPreset = Preset::RealTime;
 		bool reservedNeedAnchorWarpedVal = false;
+		bool lumaFallbackEngaged = false;
+		std::string lumaFallbackReason;
 		bool chromaFallbackEngaged = false;
+		std::string chromaFallbackReason;
+		FallbackCatalog::Decision lateCarryFallback{};
 
 		bool EnsureArenaReserved(pl_gpu gpu, int w, int h, int cw, int ch,
 			DeliveredChromaFormat delivFmt, ChromaSubsampling codedSub, const Config& cfg,

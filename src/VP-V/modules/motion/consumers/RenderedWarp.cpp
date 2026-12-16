@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include <VP-V/modules/motion/consumers/RenderedWarp.h>
+#include <VP-V/core/Ramp.h>
 
 #include <VP-V/modules/motion/estimation/composed/WarpSampler.h>
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectOverlay.h>
@@ -49,6 +50,8 @@ vec2 rw_source(vec2 p)
 // slope is exact (d / slope, as before). With NLS (owner 2026-10-14) two
 // Newton steps on the separable map make it exact near the sides, where the
 // slope changes across a large displacement.
+bool rw_nonfinite(float v) { return (floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u; }
+bool rw_nonfinite2(vec2 v) { return rw_nonfinite(v.x) || rw_nonfinite(v.y); }
 vec2 rw_safe_slope(vec2 s) { return vec2(s.x < 0.0 ? min(s.x, -1e-4) : max(s.x, 1e-4), s.y < 0.0 ? min(s.y, -1e-4) : max(s.y, 1e-4)); }
 vec2 rw_local_slope(vec2 p) { return rw_safe_slope(rw_source(p + vec2(0.5)) - rw_source(p - vec2(0.5))); }
 vec2 rw_moved(vec2 p, vec2 sp, vec2 slope, vec2 d)
@@ -63,12 +66,12 @@ vec2 rw_moved(vec2 p, vec2 sp, vec2 slope, vec2 d)
             vec2 sl = rw_local_slope(q);
             q -= (rw_source(q) - target) / sl;
         }
-        if (any(isnan(q)) || any(isinf(q)) || any(greaterThan(abs(q - q0), abs(d / slope) + vec2(2.0))))
+        if (rw_nonfinite2(q) || any(greaterThan(abs(q - q0), abs(d / slope) + vec2(2.0))))
             q = q0;
     }
     // POD1-M5: guard non-finite displacement unconditionally (both NLS and linear paths).
     vec2 moved = p - q;
-    if (any(isnan(moved)) || any(isinf(moved)))
+    if (rw_nonfinite2(moved))
         return vec2(0.0);
     return moved;
 }
@@ -209,7 +212,7 @@ bool rw_cam_flow(vec2 sp, out vec2 v_cam)
         return false;
     }
     vec2 d = hp.xy / hp.z - sp;
-    if (any(isnan(d)) || any(isinf(d))) {
+    if (((floatBitsToUint(d.x) & 0x7f800000u) == 0x7f800000u) || ((floatBitsToUint(d.y) & 0x7f800000u) == 0x7f800000u)) {
         v_cam = vec2(0.0);
         return false;
     }
@@ -650,7 +653,7 @@ if (b.x < size.x && b.y < size.y) {
         }
 #endif
     }
-    if (any(isnan(o.xy)) || any(isinf(o.xy)))
+    if (rw_nonfinite2(o.xy))
         o = vec4(0.0);
     imageStore(dst, b, o);
 }
@@ -747,8 +750,8 @@ if (b.x < size.x && b.y < size.y) {
 		// 264 x 136, field 17 x 9, labels 33 x 17: crop 264 x 136 -> b = 8 (ceil(264/8) = 33, ceil(136/8) = 17), pitch 8.
 		void LabelGridPitch(const Geometry& g, pl_tex field, pl_tex labels, float pitchOut[2])
 		{
-			const int cropW = static_cast<int>(std::lround(std::fabs(g.sourceCrop.x1 - g.sourceCrop.x0)));
-			const int cropH = static_cast<int>(std::lround(std::fabs(g.sourceCrop.y1 - g.sourceCrop.y0)));
+			const int cropW = RampMath::ClampFiniteSpanToInt(g.sourceCrop.x0, g.sourceCrop.x1, true);
+			const int cropH = RampMath::ClampFiniteSpanToInt(g.sourceCrop.y0, g.sourceCrop.y1, true);
 			const int fp = static_cast<int>(kFieldPitchPx);
 			const bool cropMatchesField = cropW > 0 && cropH > 0 &&
 				(cropW + fp - 1) / fp == field->params.w && (cropH + fp - 1) / fp == field->params.h;

@@ -293,7 +293,7 @@ bool cam_flow(vec2 lp, out vec2 v)
         return false;
     vec2 dst_p = vec2(dot(cam_h0, p), dot(cam_h1, p)) / denom;
     vec2 d = dst_p - lp;
-    if (any(isnan(d)) || any(isinf(d)))
+    if (((floatBitsToUint(d.x) & 0x7f800000u) == 0x7f800000u) || ((floatBitsToUint(d.y) & 0x7f800000u) == 0x7f800000u))
         return false;
     v = d;
     return true;
@@ -870,8 +870,15 @@ if (inside) {
         }
     }
 }
-bool finiteSynth = synth &&
-    !(any(isnan(hf)) || any(isinf(hf)) || any(isnan(tg)) || any(isinf(tg))) &&
+bool hfNonFinite = ((floatBitsToUint(hf.x) & 0x7f800000u) == 0x7f800000u) ||
+    ((floatBitsToUint(hf.y) & 0x7f800000u) == 0x7f800000u) ||
+    ((floatBitsToUint(hf.z) & 0x7f800000u) == 0x7f800000u) ||
+    ((floatBitsToUint(hf.w) & 0x7f800000u) == 0x7f800000u);
+bool tgNonFinite = ((floatBitsToUint(tg.x) & 0x7f800000u) == 0x7f800000u) ||
+    ((floatBitsToUint(tg.y) & 0x7f800000u) == 0x7f800000u) ||
+    ((floatBitsToUint(tg.z) & 0x7f800000u) == 0x7f800000u) ||
+    ((floatBitsToUint(tg.w) & 0x7f800000u) == 0x7f800000u);
+bool finiteSynth = synth && !hfNonFinite && !tgNonFinite &&
     all(lessThan(abs(hf), vec4(1e18))) && all(lessThan(tg, vec4(1e36)));
 gp_hf[li] = finiteSynth ? hf * hf : vec4(0.0);
 gp_tg[li] = finiteSynth ? tg : vec4(0.0);
@@ -894,7 +901,7 @@ if (inside) {
             for (int c = 0; c < 4; c++) {
                 if (sh[c] > 1e-12) {
                     float ratio = st[c] / sh[c];
-                    if (ratio >= 0.0 && !isnan(ratio) && !isinf(ratio))
+                    if (((floatBitsToUint(ratio) & 0x7f800000u) != 0x7f800000u) && ratio >= 0.0)
                         g[c] = clamp(sqrt(ratio), gain_lo, gain_hi);
                 }
             }

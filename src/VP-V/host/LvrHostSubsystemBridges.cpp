@@ -27,6 +27,7 @@
 
 #include <VP-V/core/RunningPathway.h>
 #include <VP-V/host/LvrHostInternal.h>
+#include <VP-V/core/Ramp.h>
 #include <VP-V/host/VpvPreparedAnalysisOwner.h>
 
 #include <cctype>
@@ -341,8 +342,8 @@ void VpvHostAccess::ImplState::NoteFastObjectsHost(
 	f.host = this;
 	f.seq = sourceSequence;
 	f.nextSeq = dejudderNextSourceSequence;
-	f.cropWidth = static_cast<int>(std::lround(std::fabs(renderImage.crop.x1 - renderImage.crop.x0)));
-	f.cropHeight = static_cast<int>(std::lround(std::fabs(renderImage.crop.y1 - renderImage.crop.y0)));
+	f.cropWidth = RampMath::ClampFiniteSpanToInt(renderImage.crop.x0, renderImage.crop.x1, true);
+	f.cropHeight = RampMath::ClampFiniteSpanToInt(renderImage.crop.y0, renderImage.crop.y1, true);
 	if (renderImage.num_planes > 0 && renderImage.planes[0].texture)
 	{
 		f.sourceWidth = renderImage.planes[0].texture->params.w;
@@ -434,12 +435,8 @@ void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImag
 		f.sourceWidth = renderImage.planes[0].texture->params.w;
 		f.sourceHeight = renderImage.planes[0].texture->params.h;
 	}
-	const float rawCropW = (std::isfinite(renderImage.crop.x0) && std::isfinite(renderImage.crop.x1))
-		? std::fabs(renderImage.crop.x1 - renderImage.crop.x0) : 0.0f;
-	const float rawCropH = (std::isfinite(renderImage.crop.y0) && std::isfinite(renderImage.crop.y1))
-		? std::fabs(renderImage.crop.y1 - renderImage.crop.y0) : 0.0f;
-	const int cropW = static_cast<int>(std::lround(rawCropW));
-	const int cropH = static_cast<int>(std::lround(rawCropH));
+	const int cropW = RampMath::ClampFiniteSpanToInt(renderImage.crop.x0, renderImage.crop.x1, true);
+	const int cropH = RampMath::ClampFiniteSpanToInt(renderImage.crop.y0, renderImage.crop.y1, true);
 	f.width = (cropW > 0 && cropH > 0) ? cropW : f.sourceWidth;
 	f.height = (cropW > 0 && cropH > 0) ? cropH : f.sourceHeight;
 	f.cropOriginX = (std::isfinite(renderImage.crop.x0) && std::isfinite(renderImage.crop.x1))
@@ -482,9 +479,9 @@ void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImag
 	qpi.tdGamesMode = vpvSettings.tdGamesMode;
 	qpi.queuedAheadFrames = queuedAhead;
 	const TdV2::QueuePriorityDecision qp = TdV2::EvaluateQueuePriority(qpi);
-	SyncFallback(qp.tdLatencyFallback);
 	if (!qp.tdProductsAllowed)
 	{
+		SyncFallback(qp.tdLatencyFallback);
 		tdHost.Release(d3d11 ? d3d11->gpu : nullptr);
 		ReleaseFallback("scratch_arena");
 		return;

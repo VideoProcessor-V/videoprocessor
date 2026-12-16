@@ -50,6 +50,7 @@ namespace VpNets
 		bool Run(const NetDeviceContext& device, const NetRunInputs& in, NetTexture& output, std::string* error) override;
 		void Release() override;
 		void ForgetGpuHandles();
+		void BeginRenderFrame(uint64_t renderKey) noexcept override;
 		void* OwnerGpu() const;
 
 		// POST_KERNEL entry (AdaptiveDownscale's blend hook, PL_HOOK_SIG_TEX).

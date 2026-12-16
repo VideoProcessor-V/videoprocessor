@@ -29,6 +29,7 @@
 #include <pch.h>
 
 #include <VP-V/host/LvrHostInternal.h>
+#include <VP-V/core/Ramp.h>
 #include <VP-V/core/VramUsers.h>
 
 namespace
@@ -1160,17 +1161,19 @@ void VpvHostAccess::OnEntrance(
 		  DolbyVisionTunnelR10SdrPassthrough(state.videoFrameEncoding, convertedPayload->dolby)));
 	s.dejudderExtras.vpPlanNativeRgb = rawRgb || billNativeRgb || dvSdrFallback;
 
-	const float cropSpanX = renderImage.crop.x1 - renderImage.crop.x0;
-	const float cropSpanY = renderImage.crop.y1 - renderImage.crop.y0;
-	const int width = std::isfinite(cropSpanX) ? static_cast<int>(std::fabs(cropSpanX)) : 0;
-	const int height = std::isfinite(cropSpanY) ? static_cast<int>(std::fabs(cropSpanY)) : 0;
+	const double cropSpanX = (std::isfinite(renderImage.crop.x0) && std::isfinite(renderImage.crop.x1))
+		? std::fabs(static_cast<double>(renderImage.crop.x1) - static_cast<double>(renderImage.crop.x0)) : 0.0;
+	const double cropSpanY = (std::isfinite(renderImage.crop.y0) && std::isfinite(renderImage.crop.y1))
+		? std::fabs(static_cast<double>(renderImage.crop.y1) - static_cast<double>(renderImage.crop.y0)) : 0.0;
+	const int width = RampMath::ClampFiniteFloorToInt(cropSpanX, 0, (std::numeric_limits<int>::max)() / 2);
+	const int height = RampMath::ClampFiniteFloorToInt(cropSpanY, 0, (std::numeric_limits<int>::max)() / 2);
 	const double nominalSourceRateHz = s.SourceRateHz(state);
 	// F-03: stage template-expanded vp_NLS*.glsl into bridged nlsShaderSource before PrepareNlsPipeline runs
 	// so background warm-up compiles the exact VP-V shader (restored on Original / OnShaderSelection).
 	{
 		CustomHookChain::TemplateValues nlsTemplates;
-		nlsTemplates.outputWidth = static_cast<int>(std::lround(target.crop.x1 - target.crop.x0));
-		nlsTemplates.outputHeight = static_cast<int>(std::lround(target.crop.y1 - target.crop.y0));
+		nlsTemplates.outputWidth = RampMath::ClampFiniteSpanToInt(target.crop.x0, target.crop.x1, false);
+		nlsTemplates.outputHeight = RampMath::ClampFiniteSpanToInt(target.crop.y0, target.crop.y1, false);
 		nlsTemplates.sigmaDeltaGrids = s.vpvSettings.efficiencyFixes;
 		nlsTemplates.sourceWidth = width;
 		nlsTemplates.sourceHeight = height;

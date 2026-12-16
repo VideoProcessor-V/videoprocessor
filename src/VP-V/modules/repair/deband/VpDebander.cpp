@@ -828,7 +828,13 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			ForgetGpuHandles();
 		ownerGpu = gpu;
 		slot = (std::max)(0, (std::min)(slot, kSlots - 1));
-		paramSsboPool[slot].BeginFrame();
+		{
+			const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
+			if (cf.Valid() && cf.serial != 0u)
+				paramSsboPool[slot].BeginRenderFrame(cf.serial);
+			else
+				paramSsboPool[slot].BeginFrame();
+		}
 		const bool mainFrame = slot == 0;
 		const StatusScope resolvedScope = ResolveStatusScope(slot, statusScope);
 		const pl_tex luma = source.planes[0].texture;
@@ -857,6 +863,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 		const bool hasSourceCrop = cropFinite && (rawCx1 > rawCx0) && (rawCy1 > rawCy0);
 
 		pl_frame frame = source;
+		VpvGpu::AnchorOutputFrameBitEncoding(luma, frame.repr.bits);
 		bool anyHeld = false;   // a plane really read the previous weights (finding D5)
 		std::string frameGuardFallback, frameBandFallback, frameJndFallback, frameEdgeMapFallback, frameGrainMissing, frameCropNote, frameRgbLumaNote;
 		bool frameCropBandsMissing = false;

@@ -316,14 +316,13 @@ bool VpvHostAccess::RendererState::InvokeModuleCommand(
 				const std::string arg = cmd.substr(prefix.size());
 				size_t consumed = 0;
 				const long parsed = std::stol(arg, &consumed);
-				if (consumed == arg.size() && parsed >= 1)
+				// Derived bound: 8x VpRepeatReuse::kRepeatObservationWindowFrames (8) = 64 repeats max
+				// (~1 second at 60 Hz); out-of-range counts are rejected visibly instead of silently clamped.
+				constexpr long kMaxTestInjectCadenceRepeats =
+					static_cast<long>(VpRepeatReuse::kRepeatObservationWindowFrames) * 8L;
+				if (consumed == arg.size() && parsed >= 1 && parsed <= kMaxTestInjectCadenceRepeats)
 				{
-					// Derived bound: 8x VpRepeatReuse::kRepeatObservationWindowFrames (8) = 64 repeats max
-					// (~1 second at 60 Hz), preventing unbounded test injection.
-					constexpr long kMaxTestInjectCadenceRepeats =
-						static_cast<long>(VpRepeatReuse::kRepeatObservationWindowFrames) * 8L;
-					const uint32_t clamped = static_cast<uint32_t>((std::min)(parsed, kMaxTestInjectCadenceRepeats));
-					m_testInjectCadenceRepeats.store(clamped, std::memory_order_release);
+					m_testInjectCadenceRepeats.store(static_cast<uint32_t>(parsed), std::memory_order_release);
 					reply = TEXT("status=ok");
 					return true;
 				}
@@ -367,6 +366,13 @@ bool VpvHostAccess::RendererState::InvokeModuleCommand(
 		}
 		reply = TEXT("invalid");
 		return false;
+	}
+	if (module && command && std::string(module) == "choice_notices" && std::string(command) == "read")
+	{
+		const std::string notices =
+			"invalid=" + InvalidChoice::SessionText() + "\nretired=" + RetiredChoice::SessionText();
+		reply = CString(notices.c_str());
+		return true;
 	}
 	const std::shared_ptr<ImplState> cmdImpl = FindImplShared();
 	const bool handled = RendererExtension::CommandFor(cmdImpl.get(), module, command, text);

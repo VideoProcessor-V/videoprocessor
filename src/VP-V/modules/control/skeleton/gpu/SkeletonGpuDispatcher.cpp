@@ -81,7 +81,10 @@ namespace Vpv
 						Vpv::Capture::SourcePlanes::Find(host, seq);
 					if (sp && std::isfinite(sp->crop.x0) && std::isfinite(sp->crop.y0) &&
 						std::isfinite(sp->crop.x1) && std::isfinite(sp->crop.y1) &&
-						sp->crop.x1 > sp->crop.x0 && sp->crop.y1 > sp->crop.y0)
+						sp->crop.x1 > sp->crop.x0 && sp->crop.y1 > sp->crop.y0 &&
+						static_cast<double>(sp->crop.x0) >= -1.0 && static_cast<double>(sp->crop.y0) >= -1.0 &&
+						static_cast<double>(sp->crop.x1) <= static_cast<double>(w) + 1.0 &&
+						static_cast<double>(sp->crop.y1) <= static_cast<double>(h) + 1.0)
 					{
 						const int ax0 = static_cast<int>(std::floor(static_cast<double>(sp->crop.x0) + 1e-6));
 						const int ay0 = static_cast<int>(std::floor(static_cast<double>(sp->crop.y0) + 1e-6));

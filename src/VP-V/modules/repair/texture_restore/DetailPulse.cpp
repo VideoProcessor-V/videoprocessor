@@ -2222,6 +2222,7 @@ for (int q = 0; q < 4; q++) {
 			return false;
 		}
 		pl_frame frame = source;
+		VpvGpu::AnchorOutputFrameBitEncoding(luma, frame.repr.bits);
 		frame.planes[0].texture = m.out;
 		result = frame;
 		++frames;
@@ -2261,6 +2262,7 @@ for (int q = 0; q < 4; q++) {
 			return false;
 		}
 		pl_frame frame = source;
+		VpvGpu::AnchorOutputFrameBitEncoding(luma, frame.repr.bits);
 		frame.planes[0].texture = m.outForeign;
 		result = frame;
 		return true;

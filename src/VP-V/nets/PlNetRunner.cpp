@@ -3,6 +3,7 @@
 #include "PlNetRunner.h"
 
 #include <VP-V/core/VpvGpuPassPl.h>
+#include <VP-V/core/hub/CurrentFrame.h>
 #include <libplacebo/dispatch.h>
 #include <libplacebo/gpu.h>
 #include <libplacebo/shaders.h>
@@ -349,6 +350,8 @@ namespace VpNets
 		std::vector<float> scratchMuls;
 		std::vector<float> scratchEvalStack;
 		VpvGpu::ParamSsboPool paramSsboPool;
+		bool renderKeyArmed = false;
+		uint64_t armedRenderKey = 0;
 		std::unique_ptr<PlNetRunner> monoDeltaRunner;
 
 		void Destroy(bool forgetOnly = false)
@@ -375,6 +378,8 @@ namespace VpNets
 				timers.clear();
 				paramSsboPool.Forget();
 			}
+			renderKeyArmed = false;
+			armedRenderKey = 0;
 			gpu = nullptr;
 			current.clear();
 			currentMul.clear();
@@ -919,6 +924,19 @@ namespace VpNets
 		impl->prepared = false;
 	}
 
+	void PlNetRunner::BeginRenderFrame(uint64_t renderKey) noexcept
+	{
+		if (!impl)
+			return;
+		impl->renderKeyArmed = true;
+		impl->armedRenderKey = renderKey;
+		impl->paramSsboPool.BeginRenderFrame(renderKey);
+		if (lumaRunner) lumaRunner->BeginRenderFrame(renderKey);
+		if (srcLumaRunner) srcLumaRunner->BeginRenderFrame(renderKey);
+		if (deltaRunner) deltaRunner->BeginRenderFrame(renderKey);
+		if (impl->monoDeltaRunner) impl->monoDeltaRunner->BeginRenderFrame(renderKey);
+	}
+
 	size_t PlNetRunner::FusedLayers() const { return impl->layers.size(); }
 
 	TexFormat PlNetRunner::EffectiveIntermediate(const NetPackage& pkg, TexFormat chosen) const
@@ -1027,6 +1045,8 @@ namespace VpNets
 			pr.package.fingerprint.intermediate = TexFormat::Rgba32f;
 			if (!tmp->Prepare(device, pr.package, pp, error))
 				return false;
+			if (impl->renderKeyArmed)
+				tmp->BeginRenderFrame(impl->armedRenderKey);
 			r = std::move(tmp);
 			return true;
 		};
@@ -1129,7 +1149,18 @@ namespace VpNets
 			if (ns) RecordTiming(static_cast<double>(ns) * 1e-6);
 		}
 
-		m.paramSsboPool.BeginFrame();
+		if (m.renderKeyArmed)
+		{
+			m.paramSsboPool.BeginRenderFrame(m.armedRenderKey);
+		}
+		else
+		{
+			const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
+			if (cf.Valid() && cf.serial != 0u)
+				m.paramSsboPool.BeginRenderFrame(cf.serial);
+			else
+				m.paramSsboPool.BeginFrame();
+		}
 		m.current.clear();
 		m.currentMul.clear();
 		for (const auto& kv : in.textures)

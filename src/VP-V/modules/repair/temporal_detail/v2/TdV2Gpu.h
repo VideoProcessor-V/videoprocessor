@@ -1108,7 +1108,8 @@ namespace Gpu
 			AlignedSharpnessSummary* outSharpness = nullptr,
 			double* outMeanGridFreeStep = nullptr,
 			StandInRegistry* standIns = nullptr,
-			float inputCodeScale = 1.0f);
+			float inputCodeScale = 1.0f,
+			pl_tex prevCellPriorTex = nullptr);
 
 	private:
 		void DestroyPrivateScratch(pl_gpu gpu);
@@ -1330,13 +1331,15 @@ namespace Gpu
 			double topSigma = 0.0;
 			bool bilinearWarp = false;
 			bool useInCodeScale = false;
+			bool usePrevCellPrior = false;
 
 			bool operator==(const QualityEvHeaderKey& o) const
 			{
 				return w == o.w && h == o.h && cw == o.cw && ch == o.ch &&
 				       cellPx == o.cellPx && sourceBits == o.sourceBits &&
 				       topSigma == o.topSigma && bilinearWarp == o.bilinearWarp &&
-				       useInCodeScale == o.useInCodeScale;
+				       useInCodeScale == o.useInCodeScale &&
+				       usePrevCellPrior == o.usePrevCellPrior;
 			}
 		};
 		struct QualityEvHeaderCache

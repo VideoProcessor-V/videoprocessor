@@ -20,6 +20,7 @@
 // The GLSL built-in smoothstep is untouched.
 
 #include <cmath>
+#include <limits>
 
 namespace RampMath
 {
@@ -72,4 +73,31 @@ namespace RampMath
 	// arithmetic as the unguarded temporal-detail Smoothstep, so the finite path is unchanged.
 	template <class T> inline T GateS(T e0, T e1, T x) { return std::isfinite(x) ? Smoothstep(e0, e1, x) : T(0); }
 	template <class T> inline T GateInv(T e0, T e1, T x) { return std::isfinite(x) ? T(1) - Smoothstep(e0, e1, x) : T(0); }
+
+	// Finite rounded pixel span |x1 - x0| (or ordered x1 - x0 when absOrdered == false), clamped in double to
+	// (INT_MAX / 2) before integer conversion so out-of-range floats (e.g. 1e20f) or NaN/Inf never trigger C++
+	// [conv.fpint] UB or Windows LLP64 32-bit std::lround overflow.
+	inline int ClampFiniteSpanToInt(double x0, double x1, bool absOrdered = true) noexcept
+	{
+		if (!std::isfinite(x0) || !std::isfinite(x1))
+			return 0;
+		const double raw = absOrdered ? std::fabs(x1 - x0) : (x1 - x0);
+		if (!std::isfinite(raw) || !(raw > 0.0))
+			return 0;
+		const double maxSafe = static_cast<double>((std::numeric_limits<int>::max)() / 2);
+		const double capped = (raw < maxSafe) ? raw : maxSafe;
+		return static_cast<int>(std::floor(capped + 0.5));
+	}
+
+	inline int ClampFiniteFloorToInt(double v, int lo, int hi) noexcept
+	{
+		if (!std::isfinite(v) || hi < lo)
+			return lo;
+		const double dlo = static_cast<double>(lo);
+		const double dhi = static_cast<double>(hi);
+		const double clamped = (v < dlo) ? dlo : ((v > dhi) ? dhi : v);
+		const double fl = std::floor(clamped);
+		const int out = static_cast<int>((fl < dlo) ? dlo : ((fl > dhi) ? dhi : fl));
+		return (out < lo) ? lo : ((out > hi) ? hi : out);
+	}
 }

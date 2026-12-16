@@ -562,16 +562,9 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			// Anchor frame.repr.bits strictly to Plane 0 (luma) so widening 8-bit UNORM chroma to 16-bit rg16/float
 			// stays on the exact [0, 1] code unit expected by libplacebo's frame-wide repr.bits.
 			pl_bit_encoding outBits = source.repr.bits;
-			if (outBits.sample_depth == 0 && luma->params.format->type == PL_FMT_UNORM)
-			{
-				outBits.sample_depth = luma->params.format->component_depth[0];
-				outBits.color_depth = outBits.color_depth > 0
-					? (std::min)(outBits.color_depth, outBits.sample_depth)
-					: outBits.sample_depth;
-				outBits.bit_shift += outBits.sample_depth - outBits.color_depth;
-			}
+			VpvGpu::AnchorOutputFrameBitEncoding(luma, outBits);
 			const double cuL = CodeUnit(luma, outBits, params.colorDepth);
-			const double cuC = CodeUnit(cbTex, source.repr.bits, params.colorDepth);
+			const double cuC = CodeUnit(cbTex, outBits, params.colorDepth);
 			if (!(cuL > 0.0) || !(cuC > 0.0))
 				return fail("invalid plane code unit");
 			const double cuOut = cuL;

@@ -192,12 +192,13 @@ namespace Vpv
 				}
 				else
 				{
-					// VPV-FALLBACK vpv-queue-lookahead-invalid: invalid active_picture_lookahead_frames rejected; prior/default value retained
+					const std::string retained = hasValue ? std::to_string(value) : std::string("auto");
 					DebugLog::Log(
 						"vpv.cfg [%s]: invalid active_picture_lookahead_frames='%s' (expected auto, -1, or 0..%d); ignoring value",
 						section.c_str(),
 						raw.c_str(),
 						maxFrames);
+					InvalidChoice::Report(section, "active_picture_lookahead_frames", raw, retained);
 				}
 			}
 
@@ -538,6 +539,41 @@ namespace Vpv
 			out.lookAheadQueueFrames = advice.lookAheadQueueFrames;
 			out.generalRateFixes = advice.generalRateFixes;
 			return out;
+		}
+
+		void ValidateLoadedSidecarQueue(
+			const ConfigFile& vpvCfg,
+			const ConfigFile& hostCfg,
+			bool usedLegacyFallback,
+			const std::string& hostQueueProfile,
+			const DisplayRuleExpression::ValueLookup& combinedLookup)
+		{
+			const bool original = OriginalPathwayForConfig(
+				[&vpvCfg](const char* section, const char* key, std::string& outVal) {
+					return vpvCfg.TryGetString(section, key, outVal);
+				});
+			if (original)
+				return;
+			if (usedLegacyFallback)
+			{
+				(void)ResolveQueueExtrasFromLoaded(vpvCfg, hostCfg, hostQueueProfile);
+				return;
+			}
+			std::string effectiveQueueProfile = hostQueueProfile;
+			std::string sidecarQueueProfile;
+			std::string sidecarQueueSection;
+			if (Vpv::ProfileRules::SelectSidecarQueueProfile(
+				vpvCfg, combinedLookup, sidecarQueueProfile, sidecarQueueSection))
+			{
+				effectiveQueueProfile = sidecarQueueProfile;
+			}
+			const DisplayRuleExpression::ValueLookup* const whenLookup =
+				combinedLookup ? &combinedLookup : nullptr;
+			(void)ResolveQueueExtrasFromLoaded(vpvCfg, hostCfg, effectiveQueueProfile, whenLookup);
+			bool hasLookahead = false;
+			size_t lookaheadFrames = 0;
+			ResolveActivePictureLookaheadFromVpv(
+				vpvCfg, hostCfg, effectiveQueueProfile, hasLookahead, lookaheadFrames, whenLookup);
 		}
 
 		ViewportBlanking ReadViewportBlanking(const ConfigFile& hostConfig, const std::string& profileName)

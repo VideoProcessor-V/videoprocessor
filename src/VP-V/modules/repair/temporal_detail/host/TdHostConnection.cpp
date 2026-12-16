@@ -185,9 +185,7 @@ namespace TdV2
 		gpu_->lumaEngine.SetConfig(cfg);
 		gpu_->chromaEngine.SetConfig(cfg);
 
-		if (renderFrameGen_ == 0u)
-			renderFrameGen_ = 1u;
-		const uint64_t renderKey = renderFrameGen_;
+		const uint64_t renderKey = ResolveActiveRenderKey();
 
 		const bool ycbcr = pl_color_system_is_ycbcr_like(renderImage.repr.sys) &&
 			(renderImage.repr.sys != PL_COLOR_SYSTEM_DOLBYVISION);
@@ -225,6 +223,7 @@ namespace TdV2
 
 		if (VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserTemporalDetail))
 		{
+			vramShedFallbackEngaged_ = true;
 			gpu_->ReleaseGpuTextures(gpu, this);
 			hasMainHistorySeq_ = false;
 			lastMainHistorySeq_ = 0;
@@ -240,10 +239,13 @@ namespace TdV2
 				if (syncFallback)
 					syncFallback(FallbackCatalog::Released("scratch_arena"));
 			}
-			if (syncFallback)
-				syncFallback(FallbackCatalog::Engaged("product.temporal_detail",
-					"Temporal detail shed by VRAM governor (insufficient video memory)"));
+			SyncProductFallback(syncFallback);
 			return;
+		}
+		if (vramShedFallbackEngaged_)
+		{
+			vramShedFallbackEngaged_ = false;
+			SyncProductFallback(syncFallback);
 		}
 
 		rebaseActive_ = rebaseActive;
@@ -580,9 +582,7 @@ namespace TdV2
 				gpu_.reset(new LiveGpuRuntime());
 			gpu_->EnsureDeviceMatch(gpu, this);
 			const int slotIdx = (std::max)(0, (std::min)(2, outSlot));
-			if (renderFrameGen_ == 0u)
-				renderFrameGen_ = 1u;
-			gpu_->bridgeSsboPool.BeginRenderFrame(renderFrameGen_);
+			gpu_->bridgeSsboPool.BeginRenderFrame(ResolveActiveRenderKey());
 			bool anyPlaneCopied = false;
 			for (int p = 0; p < copyPlanes; ++p)
 			{
@@ -770,6 +770,7 @@ namespace TdV2
 			curYIsFloat, curCIsFloat, gpu_->lastYOutBpp, gpu_->lastCOutBpp);
 		if (VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserTemporalDetail))
 		{
+			vramShedFallbackEngaged_ = true;
 			gpu_->ReleaseGpuTextures(gpu, this);
 			hasMainHistorySeq_ = false;
 			lastMainHistorySeq_ = 0;
@@ -782,10 +783,13 @@ namespace TdV2
 				if (syncFallback)
 					syncFallback(FallbackCatalog::Released("scratch_arena"));
 			}
-			if (syncFallback)
-				syncFallback(FallbackCatalog::Engaged("product.temporal_detail",
-					"Temporal detail shed by VRAM governor (insufficient video memory)"));
+			SyncProductFallback(syncFallback);
 			return false;
+		}
+		if (vramShedFallbackEngaged_)
+		{
+			vramShedFallbackEngaged_ = false;
+			SyncProductFallback(syncFallback);
 		}
 		VpSkeleton::UserGrant vGrant{};
 		const bool haveGrant = VpSkeleton::VramUsers::Instance().FindGrant(VpSkeleton::kUserTemporalDetail, vGrant);
@@ -794,7 +798,16 @@ namespace TdV2
 		const bool allowLateCarryByVram = !haveGrant ||
 			(!vGrant.shed && (!vGrant.reduced || vGrant.bytes >= lumaEst + chromaEst + lcEst));
 		if (!allowChromaByVram)
+		{
 			gpu_->ReleaseChromaGpu(gpu);
+			if (gpu_->chromaFallbackEngaged)
+			{
+				gpu_->chromaFallbackEngaged = false;
+				gpu_->chromaFallbackReason.clear();
+				passStandIns->Clear(StandInKind::GpuDispatchFailed);
+				SyncProductFallback(syncFallback);
+			}
+		}
 		if (!allowLateCarryByVram)
 		{
 			gpu_->ReleaseLateCarryGpu(gpu);
@@ -840,9 +853,7 @@ namespace TdV2
 			gpu_->lastCOutBpp = (cpx > 0u) ? (cOutBytes / cpx) : 0u;
 		}
 
-		if (renderFrameGen_ == 0u)
-			renderFrameGen_ = 1u;
-		const uint64_t renderKey = renderFrameGen_;
+		const uint64_t renderKey = ResolveActiveRenderKey();
 		gpu_->arena.BeginFrame();
 		gpu_->bridgeSsboPool.BeginRenderFrame(renderKey);
 		gpu_->lumaEngine.BeginRenderFrame(renderKey);
@@ -1279,8 +1290,9 @@ namespace TdV2
 
 			const Gpu::GpuLateCarryDecision lco =
 				gpu_->lateCarry.OnLateFrameGpu(gpu, dispatch, lci, gpu_->outYCodeTex, passStandIns);
-			if (syncFallback && lco.fallback.engaged)
-				syncFallback(lco.fallback);
+			gpu_->lateCarryFallback = lco.fallback;
+			if (lco.fallback.engaged)
+				SyncProductFallback(syncFallback);
 			if (!lco.carried)
 			{
 				if (isMainFrameA)
@@ -1503,10 +1515,16 @@ namespace TdV2
 			syncFallback(gpu_->arena.FrameDecision());
 		if (!lumaOk || !go.succeeded)
 		{
-			if (syncFallback)
-				syncFallback(FallbackCatalog::Engaged("product.temporal_detail",
-					"Temporal detail GPU luma pass failed (" + go.lastError + ")"));
+			gpu_->lumaFallbackEngaged = true;
+			gpu_->lumaFallbackReason = "Temporal detail GPU luma pass failed (" + go.lastError + ")";
+			SyncProductFallback(syncFallback);
 			return false;
+		}
+		if (gpu_->lumaFallbackEngaged)
+		{
+			gpu_->lumaFallbackEngaged = false;
+			gpu_->lumaFallbackReason.clear();
+			SyncProductFallback(syncFallback);
 		}
 		totalDispatches += go.dispatchCount;
 
@@ -1942,25 +1960,25 @@ namespace TdV2
 							if (gpu_->chromaFallbackEngaged)
 							{
 								gpu_->chromaFallbackEngaged = false;
+								gpu_->chromaFallbackReason.clear();
 								passStandIns->Clear(StandInKind::GpuDispatchFailed);
-								if (syncFallback)
-									syncFallback(FallbackCatalog::Released("product.temporal_detail"));
+								SyncProductFallback(syncFallback);
 							}
 						}
 						else
 						{
 							gpu_->chromaFallbackEngaged = true;
+							gpu_->chromaFallbackReason = "Temporal detail GPU chroma repack failed";
 							passStandIns->Engage(StandInKind::GpuDispatchFailed, "TdHostConnection chroma UV repack dispatch failed (Rule 4 visible)");
-							if (syncFallback)
-								syncFallback(FallbackCatalog::Engaged("product.temporal_detail", "Temporal detail GPU chroma repack failed"));
+							SyncProductFallback(syncFallback);
 						}
 					}
 					else
 					{
 						gpu_->chromaFallbackEngaged = true;
+						gpu_->chromaFallbackReason = "Temporal detail GPU chroma pass failed (" + co.lastError + ")";
 						passStandIns->Engage(StandInKind::GpuDispatchFailed, "TdHostConnection ProcessChromaGpu failed (Rule 4 visible)");
-						if (syncFallback)
-							syncFallback(FallbackCatalog::Engaged("product.temporal_detail", "Temporal detail GPU chroma pass failed (" + co.lastError + ")"));
+						SyncProductFallback(syncFallback);
 					}
 
 					// F2 O(1) UV Ring Pointer Swap (eliminates td_stage4_copy_hist_uv dispatch & DRAM copy!).

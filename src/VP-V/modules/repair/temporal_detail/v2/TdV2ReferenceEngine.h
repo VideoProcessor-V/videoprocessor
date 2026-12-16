@@ -581,6 +581,7 @@ namespace TdV2
 			double cIvRaw[kMaxBlendRefs] = {};
 			double poolCurE = 0.0;
 			double poolRefE[kMaxBlendRefs] = {};
+			double poolBandGrainVar = 0.0;
 			bool hasPartner[kMaxBlendRefs] = {};
 			size_t sampleCount = 0;
 		};

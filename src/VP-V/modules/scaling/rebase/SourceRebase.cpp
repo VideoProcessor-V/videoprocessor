@@ -671,12 +671,15 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 		// F-09: Intersect optional trusted active-picture bounds (SetActivePicture) with source.crop
 		// in source luma coordinates.
 		const pl_tex srcLumaTex = source.planes[0].texture;
+		VpvGpu::AnchorOutputFrameBitEncoding(srcLumaTex, result.repr.bits);
 		const int srcLumaW = srcLumaTex ? srcLumaTex->params.w : 0;
 		const int srcLumaH = srcLumaTex ? srcLumaTex->params.h : 0;
-		float scx0 = (std::min)(source.crop.x0, source.crop.x1);
-		float scx1 = (std::max)(source.crop.x0, source.crop.x1);
-		float scy0 = (std::min)(source.crop.y0, source.crop.y1);
-		float scy1 = (std::max)(source.crop.y0, source.crop.y1);
+		const bool srcCropFinite = std::isfinite(source.crop.x0) && std::isfinite(source.crop.y0) &&
+			std::isfinite(source.crop.x1) && std::isfinite(source.crop.y1);
+		float scx0 = srcCropFinite ? (std::min)(source.crop.x0, source.crop.x1) : 0.0f;
+		float scx1 = srcCropFinite ? (std::max)(source.crop.x0, source.crop.x1) : 0.0f;
+		float scy0 = srcCropFinite ? (std::min)(source.crop.y0, source.crop.y1) : 0.0f;
+		float scy1 = srcCropFinite ? (std::max)(source.crop.y0, source.crop.y1) : 0.0f;
 		if (!(scx1 > scx0 && scy1 > scy0))
 		{
 			scx0 = 0.0f;
@@ -690,7 +693,8 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 		scy1 = (std::max)(scy0, (std::min)(static_cast<float>(srcLumaH), scy1));
 
 		float actX0 = scx0, actX1 = scx1, actY0 = scy0, actY1 = scy1;
-		if (hasActivePicture)
+		if (hasActivePicture && std::isfinite(activePicture.x0) && std::isfinite(activePicture.y0) &&
+			std::isfinite(activePicture.x1) && std::isfinite(activePicture.y1))
 		{
 			const float apx0 = (std::max)(0.0f, (std::min)(static_cast<float>(srcLumaW), (std::min)(activePicture.x0, activePicture.x1)));
 			const float apx1 = (std::max)(apx0, (std::min)(static_cast<float>(srcLumaW), (std::max)(activePicture.x0, activePicture.x1)));
@@ -1018,13 +1022,26 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 		const float dstWf = dstLumaTex ? static_cast<float>(dstLumaTex->params.w) : 0.0f;
 		const float dstHf = dstLumaTex ? static_cast<float>(dstLumaTex->params.h) : 0.0f;
 		auto scaleCropCoord = [](float v, double scale, float limit) -> float {
-			const float scaled = static_cast<float>(static_cast<double>(v) * scale);
-			return limit > 0.0f ? (std::max)(0.0f, (std::min)(limit, scaled)) : scaled;
+			if (!std::isfinite(v) || !std::isfinite(scale))
+				return 0.0f;
+			const double scaled = static_cast<double>(v) * scale;
+			if (!std::isfinite(scaled))
+				return 0.0f;
+			return limit > 0.0f
+				? static_cast<float>((std::max)(0.0, (std::min)(static_cast<double>(limit), scaled)))
+				: static_cast<float>(scaled);
 		};
-		result.crop.x0 = scaleCropCoord(source.crop.x0, actualFx, dstWf);
-		result.crop.y0 = scaleCropCoord(source.crop.y0, actualFy, dstHf);
-		result.crop.x1 = scaleCropCoord(source.crop.x1, actualFx, dstWf);
-		result.crop.y1 = scaleCropCoord(source.crop.y1, actualFy, dstHf);
+		if (srcCropFinite)
+		{
+			result.crop.x0 = scaleCropCoord(source.crop.x0, actualFx, dstWf);
+			result.crop.y0 = scaleCropCoord(source.crop.y0, actualFy, dstHf);
+			result.crop.x1 = scaleCropCoord(source.crop.x1, actualFx, dstWf);
+			result.crop.y1 = scaleCropCoord(source.crop.y1, actualFy, dstHf);
+		}
+		else
+		{
+			result.crop = pl_rect2df{};
+		}
 		if (!kernelUsed)
 		{
 			if (textures[slot][0]) pl_tex_destroy(gpu, &textures[slot][0]);

@@ -120,13 +120,9 @@ if (tid == 0)
     }
     else
     {
-        // Pass 4 Fix 1: Exact median FIRST (unbiased on textured frames), Q3 fallback ONLY when median == 0 (1:1 CPU).
-        uint posCntU = uint(max(0, int(round(totPosCnt))));
-        uint zeroCnt = (posCntU <= nU) ? (nU - posCntU) : 0u;
-        uint medLo = (nU - 1u) / 2u;
-        uint medHi = nU / 2u;
-        uint kLo = (zeroCnt <= medHi) ? medLo : ((3u * (nU - 1u)) / 4u);
-        uint kHi = (zeroCnt <= medHi) ? medHi : ((3u * (nU - 1u) + 3u) / 4u);
+        // Wave-A noct120 zero-prior fix: exact 50th-percentile median ONLY (zero Q3/posMean positive-tail fabrication; 1:1 CPU).
+        uint kLo = (nU - 1u) / 2u;
+        uint kHi = nU / 2u;
         uint acc = 0u;
         uint bLo = 0u, bHi = 0u, rLo = 0u, rHi = 0u;
         bool fLo = false, fHi = false;
@@ -266,8 +262,6 @@ if (tid == 0)
     float outU = (td_ceb_cfg[5] >= 1u)
         ? (0.5 * (uintBitsToFloat(td_ceb_cfg[6]) + uintBitsToFloat(td_ceb_cfg[7])))
         : 0.0;
-    if (outU <= TD_NUM_FLOOR && td_ceb_pos_cnt > 0.5)
-        outU = td_ceb_pos_sum / td_ceb_pos_cnt;
     imageStore(eb_prior, ivec2(slot, chIdx), vec4(max(0.0, outU), td_ceb_tau_out, td_ceb_p1cnt, 0.0));
 }
 )GLSL";
@@ -485,12 +479,40 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
         float poolCurESum = 0.0;
         vec3 poolRefESum = vec3(0.0);
         float poolECnt = 0.0;
+        float poolGrainSum = 0.0;
+        float poolGrainCnt = 0.0;
         bool hasOwnStats = false;
         vec3 ownDiag = vec3(0.0);
         float ownN = 0.0;
+        float centerTrace = 0.0;
 
         if (centerMask != 0)
         {
+            {
+                vec4 cT0 = (chIdx == 0)
+                    ? texelFetch(cell_stats_cb, ivec2(b * TD_CW + cell.x, cell.y), 0)
+                    : texelFetch(cell_stats_cr, ivec2(b * TD_CW + cell.x, cell.y), 0);
+                if (cT0.x > 0.5)
+                {
+                    vec4 cT1 = (chIdx == 0)
+                        ? texelFetch(cell_stats_cb, ivec2(b * TD_CW + cell.x, TD_CH + cell.y), 0)
+                        : texelFetch(cell_stats_cr, ivec2(b * TD_CW + cell.x, TD_CH + cell.y), 0);
+                    vec4 cT2 = (chIdx == 0)
+                        ? texelFetch(cell_stats_cb, ivec2(b * TD_CW + cell.x, 2 * TD_CH + cell.y), 0)
+                        : texelFetch(cell_stats_cr, ivec2(b * TD_CW + cell.x, 2 * TD_CH + cell.y), 0);
+                    float invC0 = 1.0 / cT0.x;
+                    ownDiag = vec3(
+                        max(0.0, cT1.x * invC0 + cT0.y * cT0.y),
+                        max(0.0, cT1.w * invC0 + cT0.z * cT0.z),
+                        max(0.0, cT2.y * invC0 + cT0.w * cT0.w));
+                    ownN = cT0.x;
+                    hasOwnStats = true;
+                    if ((centerMask & 1) != 0) centerTrace += ownDiag.x;
+                    if ((centerMask & 2) != 0) centerTrace += ownDiag.y;
+                    if ((centerMask & 4) != 0) centerTrace += ownDiag.z;
+                }
+            }
+            float centerGateScale = max(centerTrace, TD_BASE_QUANT_VAR * td_band_gain(b));
             for (int dy = -2; dy <= 2; ++dy)
             {
                 if (abs(dy) > bandPoolR) continue;
@@ -516,15 +538,39 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                         ? texelFetch(cell_stats_cb, ivec2(b * TD_CW + ncx, TD_CH + ncy), 0)
                         : texelFetch(cell_stats_cr, ivec2(b * TD_CW + ncx, TD_CH + ncy), 0);
                     vec2 t2 = t2full.xy;
-                    if (dx == 0 && dy == 0)
+                    if (b != 1 && (dx != 0 || dy != 0) && hasOwnStats)
                     {
-                        float invOwn = 1.0 / nc;
-                        ownDiag = vec3(
-                            max(0.0, t1.x * invOwn + muc.x * muc.x),
-                            max(0.0, t1.w * invOwn + muc.y * muc.y),
-                            max(0.0, t2.y * invOwn + muc.z * muc.z));
-                        ownN = nc;
-                        hasOwnStats = true;
+                        float invNc = 1.0 / nc;
+                        float nTr = 0.0;
+                        if ((centerMask & 1) != 0) nTr += max(0.0, t1.x * invNc + muc.x * muc.x);
+                        if ((centerMask & 2) != 0) nTr += max(0.0, t1.w * invNc + muc.y * muc.y);
+                        if ((centerMask & 4) != 0) nTr += max(0.0, t2.y * invNc + muc.z * muc.z);
+                        if (nTr > 9.0 * centerGateScale) continue;
+                    }
+                    {
+                        vec4 nPtC2b = texelFetch(cell_prior, ivec2(ncx, ncy), 0);
+                        float nRawG2b = (chIdx == 0) ? nPtC2b.x : ((u_cell_prior_has_cr_grain > 0.5) ? nPtC2b.w : nPtC2b.x);
+                        float nBaseRetG2b = (td_is_bad(nRawG2b) || nRawG2b < 0.0) ? 0.0 : nRawG2b;
+                        float cBaseRetG2b = retGVar[chIdx];
+                        float nBandGC2b = 0.0;
+                        if (u_has_clean_split > 0.5 || cBaseRetG2b > TD_NUM_FLOOR || nBaseRetG2b > TD_NUM_FLOOR)
+                        {
+                            vec3 nOgC2b = texelFetch(cell_own_grain, ivec2(ncx, ncy), 0).xyz;
+                            float nOwnGC2b = (u_has_clean_split > 0.5 && nOgC2b.z > 0.5) ? max(0.0, ((chIdx == 0) ? nOgC2b.x : nOgC2b.y) / nOgC2b.z) : 0.0;
+                            float nGGC2b = td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, nOwnGC2b + nBaseRetG2b);
+                            nBandGC2b = (b == 0)
+                                ? td_eff_low_band_base_grain_var(nBaseRetG2b, nOwnGC2b, TD_GAIN_LOW, nGGC2b, u_has_clean_split > 0.5)
+                                : (nBaseRetG2b * nGGC2b);
+                        }
+                        else
+                        {
+                            float cGG2b = td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, chOwnGVar + chRetGVar);
+                            nBandGC2b = (b == 0)
+                                ? td_eff_low_band_base_grain_var(chRetGVar, chOwnGVar, TD_GAIN_LOW, cGG2b, u_has_clean_split > 0.5)
+                                : (chRetGVar * cGG2b);
+                        }
+                        poolGrainSum += nc * nBandGC2b;
+                        poolGrainCnt += nc;
                     }
                     if (b >= 1)
                     {
@@ -610,7 +656,12 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
             vec3 poolRefE = (b >= 1 && poolECnt > 0.5) ? (poolRefESum / poolECnt) : ((b == 1) ? chRefEM.xyz : chRefEH.xyz);
             float effBlurNoiseCh = max(2.0 * TD_BASE_QUANT_VAR, (u_a2_valid > 0.5) ? max(0.0, u_a2_total_var) : 0.0);
             float qMarginCh = effBlurNoiseCh * bGain * cellStepScaleSq;
-            float effChRetGVar = chRetGVar * td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, chOwnGVar + chRetGVar);
+            float grainGateCh2b = td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, chOwnGVar + chRetGVar);
+            float effChRetGVar = chRetGVar * grainGateCh2b;
+            float effChBandRetGVar = (b == 0)
+                ? td_eff_low_band_base_grain_var(chRetGVar, chOwnGVar, TD_GAIN_LOW, grainGateCh2b, u_has_clean_split > 0.5)
+                : effChRetGVar;
+            float poolChBandGVar = (poolGrainCnt > 0.5) ? (poolGrainSum / poolGrainCnt) : effChBandRetGVar;
             float cVec[3];
             cVec[0] = 0.0; cVec[1] = 0.0; cVec[2] = 0.0;
             bool asymBlindC = (u_enable_asym_blind_c > 0.5);
@@ -645,7 +696,8 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                 int partner = td_find_independent_a1_partner_masked(K, k, centerMask);
                 if (partner >= 0 && td_refs_collinear(C[k][k], C[partner][partner], C[k][partner], bGain))
                     partner = -1;
-                float gTerm = max(0.0, effChRetGVar) * max(0.0, bGain) * max(0.0, psdScale);
+                float gTerm = max(0.0, effChBandRetGVar) * max(0.0, bGain) * max(0.0, psdScale);
+                float poolGTerm = max(0.0, poolChBandGVar) * max(0.0, bGain) * max(0.0, psdScale);
                 float cleanCurE = 0.0;
                 float cleanRefE = 0.0;
                 bool blurrierK = (k == 0) ? refBlurrierM0 : ((k == 1) ? refBlurrierM1 : refBlurrierM2);
@@ -655,8 +707,9 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                     float refBandE = (b == 1)
                         ? ((k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z))
                         : ((k == 0) ? chRefEH.x : ((k == 1) ? chRefEH.y : chRefEH.z));
+                    float ownCkkCoh = hasOwnStats ? ((k == 0) ? ownDiag.x : ((k == 1) ? ownDiag.y : ownDiag.z)) : C[k][k];
                     cleanCurE = max(0.0, curBandE - gTerm);
-                    cleanRefE = max(0.0, refBandE - gTerm);
+                    cleanRefE = td_coherent_ref_band_energy(curBandE, refBandE, ownCkkCoh, gTerm);
                 }
                 if (b == 2 && !blurrierK && asymBlindC && !exactCopy && estMode != 1)
                 {
@@ -696,8 +749,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                 {
                     if (realTimeLmOnly && b == 1)
                     {
-                        float refBandEA2 = (k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z);
-                        float deltaEA2 = td_est_energy_deficit(refBandEA2, chRefEM.w, effChRetGVar, bGain, psdScale);
+                        float deltaEA2 = max(0.0, cleanRefE - cleanCurE);
                         cA2 = max(cA2, deltaEA2);
                     }
                     else
@@ -720,7 +772,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                 {
                     if (b == 0)
                     {
-                        cA2 = min(cA2, max(0.0, C[k][k] - 2.0 * gTerm));
+                        cA2 = min(cA2, max(0.0, C[k][k] - 2.0 * poolGTerm));
                     }
                     else
                     {
@@ -728,7 +780,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                         vec2 mvKH = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(k), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / vec2(max(1.0, float(TD_CSUB_X)), max(1.0, float(TD_CSUB_Y)));
                         float bwH = td_band_warp_gain(b, mvKH);
                         float qFloorH = TD_BASE_QUANT_VAR * bGain;
-                        float cHilb = td_hilbert_inner_cap(poolCurE, poolRefEH, C[k][k], C[k][k], gTerm, bwH, nEff, qFloorH, 0.0);
+                        float cHilb = td_hilbert_inner_cap(poolCurE, poolRefEH, C[k][k], C[k][k], poolGTerm, bwH, nEff, qFloorH, 0.0);
                         cA2 = min(cA2, cHilb);
                     }
                 }
@@ -740,7 +792,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                 float betaBiPred = 0.0;
                 if (partner >= 0)
                 {
-                    float cRawBase = C[k][partner] - gTerm;
+                    float cRawBase = C[k][partner] - poolGTerm;
                     float cRaw = cRawBase;
                     float upperCap = max(0.0, min(C[k][k], C[partner][partner]));
                     betaBiPred = td_bipred_indicator(C[k][k], C[partner][partner], C[k][partner], nEff, TD_BASE_QUANT_VAR * bGain);
@@ -760,7 +812,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                     }
                     if (betaBiPred > 0.0)
                     {
-                        float uPerpClean = td_est_ortho_bipred(C[k][k], C[partner][partner], C[k][partner], effChRetGVar, bGain, psdScale, 0.0);
+                        float uPerpClean = td_est_ortho_bipred(C[k][k], C[partner][partner], C[k][partner], poolChBandGVar, bGain, psdScale, 0.0);
                         float vExKBi = 0.0;
                         if (b >= 1)
                         {
@@ -770,8 +822,8 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                             vec2 mvPBi = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(partner), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / vec2(max(1.0, float(TD_CSUB_X)), max(1.0, float(TD_CSUB_Y)));
                             float bwK = td_band_warp_gain(b, mvKBi);
                             float bwP = td_band_warp_gain(b, mvPBi);
-                            float vExK = td_nonsharper_excess_ref_noise(poolCurE, poolRefEK, C[k][k], gTerm, bwK, nEff, 0.0);
-                            float vExP = td_nonsharper_excess_ref_noise(poolCurE, poolRefEP, C[partner][partner], gTerm, bwP, nEff, 0.0);
+                            float vExK = td_nonsharper_excess_ref_noise(poolCurE, poolRefEK, C[k][k], poolGTerm, bwK, nEff, 0.0);
+                            float vExP = td_nonsharper_excess_ref_noise(poolCurE, poolRefEP, C[partner][partner], poolGTerm, bwP, nEff, 0.0);
                             vExKBi = vExK;
                             float denomA = C[k][k] + C[partner][partner] - 2.0 * C[k][partner];
                             float aStar = (denomA > TD_NUM_FLOOR) ? clamp((C[partner][partner] - C[k][partner]) / denomA, 0.0, 1.0) : 0.5;
@@ -782,13 +834,15 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                         float cSelfCap = max(0.0, C[k][k]);
                         if (b >= 1)
                         {
-                            float curBandE = (b == 1) ? chRefEM.w : chRefEH.w;
-                            float refBandE = (b == 1)
+                            float curBandEBi = (b == 1) ? chRefEM.w : chRefEH.w;
+                            float refBandEBi = (b == 1)
                                 ? ((k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z))
                                 : ((k == 0) ? chRefEH.x : ((k == 1) ? chRefEH.y : chRefEH.z));
-                            if (cleanRefE >= cleanCurE)
+                            float ownCkkBi = hasOwnStats ? ((k == 0) ? ownDiag.x : ((k == 1) ? ownDiag.y : ownDiag.z)) : C[k][k];
+                            float cohRefBiCh = td_coherent_ref_band_energy(curBandEBi, refBandEBi, ownCkkBi, gTerm + uPerpClean, gTerm);
+                            if (cohRefBiCh >= cleanCurE)
                             {
-                                float deltaE = max(0.0, td_est_energy_deficit(refBandE, curBandE, effChRetGVar, bGain, psdScale) - vExKBi);
+                                float deltaE = max(0.0, (cohRefBiCh - cleanCurE) - vExKBi);
                                 cBiPred = max(uPerpClean, deltaE);
                                 cSelfCap = min(cSelfCap, uPerpClean + deltaE);
                             }
@@ -835,12 +889,12 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                     {
                         if (j == k || (centerMask & (1 << j)) == 0 || td_is_exact_copy(j)) continue;
                         if (td_refs_collinear(C[k][k], C[j][j], C[k][j], bGain)) continue;
-                        float cCap = td_est_c_a1(C[k][j], C[k][k], C[j][j], effChRetGVar, bGain, psdScale, 0.0);
+                        float cCap = td_est_c_a1(C[k][j], C[k][k], C[j][j], poolChBandGVar, bGain, psdScale, 0.0);
                         cA1 = min(cA1, cCap);
                     }
-                    if (u_has_clean_split < 0.5 && effChRetGVar > TD_NUM_FLOOR)
+                    if (u_has_clean_split < 0.5 && poolChBandGVar > TD_NUM_FLOOR)
                     {
-                        float excess = max(0.0, C[k][k] - 2.0 * effChRetGVar * bGain * psdScale);
+                        float excess = max(0.0, C[k][k] - 2.0 * poolChBandGVar * bGain * psdScale);
                         cA1 = min(cA1, excess);
                     }
                     cOwnK = cA1;

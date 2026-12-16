@@ -8,6 +8,7 @@
 #include <VP-V/core/SlotTiming.h>
 
 #include <cmath>
+#include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
@@ -291,6 +292,7 @@ namespace VpNets
 		// Run/Release). Call ResolveInputs first: a bypass never reaches Run.
 		virtual bool Run(const NetDeviceContext& device, const NetRunInputs& in, NetTexture& output, std::string* error) = 0;
 		virtual void Release() = 0;
+		virtual void BeginRenderFrame(uint64_t /*renderKey*/) noexcept {}
 
 		// The intermediate format the runner will really use for `chosen` (a runner option such as
 		// fused fp16 storage may lower it); the fingerprint is checked against this (audit 2026-10-24).

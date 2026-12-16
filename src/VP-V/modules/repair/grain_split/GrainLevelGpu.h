@@ -960,17 +960,22 @@ if (gv_li == 0u)
 				const double p10Scale = ScaleForHeight(h);
 				const int B = Gpu::BlockFor(p10Scale);
 				int ax0 = 0, ay0 = 0, ax1 = w, ay1 = h;
+				if (w > 0 && h > 0 &&
+					std::isfinite(facts->crop.x0) && std::isfinite(facts->crop.y0) &&
+					std::isfinite(facts->crop.x1) && std::isfinite(facts->crop.y1))
 				{
-					const float cx0 = facts->crop.x0 < facts->crop.x1 ? facts->crop.x0 : facts->crop.x1;
-					const float cx1 = facts->crop.x0 < facts->crop.x1 ? facts->crop.x1 : facts->crop.x0;
-					const float cy0 = facts->crop.y0 < facts->crop.y1 ? facts->crop.y0 : facts->crop.y1;
-					const float cy1 = facts->crop.y0 < facts->crop.y1 ? facts->crop.y1 : facts->crop.y0;
+					const double wf = static_cast<double>(w);
+					const double hf = static_cast<double>(h);
+					const double cx0 = (std::max)(0.0, (std::min)(wf, static_cast<double>((std::min)(facts->crop.x0, facts->crop.x1))));
+					const double cx1 = (std::max)(0.0, (std::min)(wf, static_cast<double>((std::max)(facts->crop.x0, facts->crop.x1))));
+					const double cy0 = (std::max)(0.0, (std::min)(hf, static_cast<double>((std::min)(facts->crop.y0, facts->crop.y1))));
+					const double cy1 = (std::max)(0.0, (std::min)(hf, static_cast<double>((std::max)(facts->crop.y0, facts->crop.y1))));
 					if (cx1 > cx0 && cy1 > cy0)
 					{
-						ax0 = static_cast<int>(std::floor(static_cast<double>(cx0) + 1e-6));
-						ay0 = static_cast<int>(std::floor(static_cast<double>(cy0) + 1e-6));
-						ax1 = static_cast<int>(std::ceil(static_cast<double>(cx1) - 1e-6));
-						ay1 = static_cast<int>(std::ceil(static_cast<double>(cy1) - 1e-6));
+						ax0 = static_cast<int>(std::floor(cx0 + 1e-6));
+						ay0 = static_cast<int>(std::floor(cy0 + 1e-6));
+						ax1 = static_cast<int>(std::ceil(cx1 - 1e-6));
+						ay1 = static_cast<int>(std::ceil(cy1 - 1e-6));
 					}
 					if (ax1 <= ax0 || ay1 <= ay0)
 					{

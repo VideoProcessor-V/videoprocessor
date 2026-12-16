@@ -550,19 +550,23 @@ namespace Vpv
 												depthScaledQ6 = true;
 											else if (depth == 8 && compDepth == 8 && sampleDepth == 8 && bitShift == 0)
 												depthScaledQ6 = true;
-											if (depthScaledQ6)
+											if (depthScaledQ6 &&
+												std::isfinite(facts->crop.x0) && std::isfinite(facts->crop.y0) &&
+												std::isfinite(facts->crop.x1) && std::isfinite(facts->crop.y1))
 											{
-												const float cx0 = (std::min)(facts->crop.x0, facts->crop.x1);
-												const float cx1 = (std::max)(facts->crop.x0, facts->crop.x1);
-												const float cy0 = (std::min)(facts->crop.y0, facts->crop.y1);
-												const float cy1 = (std::max)(facts->crop.y0, facts->crop.y1);
-												if (cx1 > cx0 && cy1 > cy0)
+												const int pw = lumaTex->params.w, ph = lumaTex->params.h;
+												const double wf = static_cast<double>((std::max)(0, pw));
+												const double hf = static_cast<double>((std::max)(0, ph));
+												const double cx0 = (std::max)(0.0, (std::min)(wf, static_cast<double>((std::min)(facts->crop.x0, facts->crop.x1))));
+												const double cx1 = (std::max)(0.0, (std::min)(wf, static_cast<double>((std::max)(facts->crop.x0, facts->crop.x1))));
+												const double cy0 = (std::max)(0.0, (std::min)(hf, static_cast<double>((std::min)(facts->crop.y0, facts->crop.y1))));
+												const double cy1 = (std::max)(0.0, (std::min)(hf, static_cast<double>((std::max)(facts->crop.y0, facts->crop.y1))));
+												if (pw > 0 && ph > 0 && cx1 > cx0 && cy1 > cy0)
 												{
-													const int pw = lumaTex->params.w, ph = lumaTex->params.h;
-													const int ax0 = (std::max)(0, (std::min)(pw - 1, static_cast<int>(std::floor(static_cast<double>(cx0) + 1e-6))));
-													const int ay0 = (std::max)(0, (std::min)(ph - 1, static_cast<int>(std::floor(static_cast<double>(cy0) + 1e-6))));
-													const int ax1 = (std::max)(ax0 + 1, (std::min)(pw, static_cast<int>(std::ceil(static_cast<double>(cx1) - 1e-6))));
-													const int ay1 = (std::max)(ay0 + 1, (std::min)(ph, static_cast<int>(std::ceil(static_cast<double>(cy1) - 1e-6))));
+													const int ax0 = (std::max)(0, (std::min)(pw - 1, static_cast<int>(std::floor(cx0 + 1e-6))));
+													const int ay0 = (std::max)(0, (std::min)(ph - 1, static_cast<int>(std::floor(cy0 + 1e-6))));
+													const int ax1 = (std::max)(ax0 + 1, (std::min)(pw, static_cast<int>(std::ceil(cx1 - 1e-6))));
+													const int ay1 = (std::max)(ay0 + 1, (std::min)(ph, static_cast<int>(std::ceil(cy1 - 1e-6))));
 													if (ax0 > 0 || ay0 > 0 || ax1 < pw || ay1 < ph)
 														depthScaledQ6 = false;
 												}
@@ -658,10 +662,18 @@ namespace Vpv
 						const int ph = (sp->planes > 0 && sp->tex[0] != nullptr) ? sp->tex[0]->params.h : int(frame.height);
 						if (pw <= 0 || ph <= 0)
 							return false;
-						const int ax0 = (std::max)(0, (std::min)(pw - 1, static_cast<int>(std::floor(static_cast<double>(sp->crop.x0) + 1e-6))));
-						const int ay0 = (std::max)(0, (std::min)(ph - 1, static_cast<int>(std::floor(static_cast<double>(sp->crop.y0) + 1e-6))));
-						const int ax1 = (std::max)(ax0 + 1, (std::min)(pw, static_cast<int>(std::ceil(static_cast<double>(sp->crop.x1) - 1e-6))));
-						const int ay1 = (std::max)(ay0 + 1, (std::min)(ph, static_cast<int>(std::ceil(static_cast<double>(sp->crop.y1) - 1e-6))));
+						const double wf = static_cast<double>(pw);
+						const double hf = static_cast<double>(ph);
+						const double cx0 = (std::max)(0.0, (std::min)(wf, static_cast<double>(sp->crop.x0)));
+						const double cy0 = (std::max)(0.0, (std::min)(hf, static_cast<double>(sp->crop.y0)));
+						const double cx1 = (std::max)(0.0, (std::min)(wf, static_cast<double>(sp->crop.x1)));
+						const double cy1 = (std::max)(0.0, (std::min)(hf, static_cast<double>(sp->crop.y1)));
+						if (!(cx1 > cx0 && cy1 > cy0))
+							return false;
+						const int ax0 = (std::max)(0, (std::min)(pw - 1, static_cast<int>(std::floor(cx0 + 1e-6))));
+						const int ay0 = (std::max)(0, (std::min)(ph - 1, static_cast<int>(std::floor(cy0 + 1e-6))));
+						const int ax1 = (std::max)(ax0 + 1, (std::min)(pw, static_cast<int>(std::ceil(cx1 - 1e-6))));
+						const int ay1 = (std::max)(ay0 + 1, (std::min)(ph, static_cast<int>(std::ceil(cy1 - 1e-6))));
 						if (!(ax1 > ax0 && ay1 > ay0))
 							return false;
 						x0 = ax0;

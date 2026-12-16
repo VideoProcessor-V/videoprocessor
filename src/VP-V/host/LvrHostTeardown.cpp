@@ -62,6 +62,7 @@ void VpvDrainEarlyUploadWorker(const VpvHostAccess::ImplState* target) noexcept;
 void VpvClearAnalysisCaches(const VpvHostAccess::ImplState* host) noexcept;
 #include <VP-V/modules/control/diagnostics/ActivityToastGpu.h>
 #include <VP-V/modules/motion/consumers/TimelinePlanner.h>
+#include <VP-V/modules/motion/estimation/DitherVectorSource.h>
 
 // =========================================================================
 // 1. RendererState Friend-Access Teardown Helpers & Destructor
@@ -245,6 +246,8 @@ namespace VpvHostTeardown
 			s->drawHasHdr10Plus = false;
 			s->drawHdr10Plus = Hdr10PlusMetadata{};
 			s->extendedRange.Release();
+			Vpv::RendererHost::RestoreBillNlsShaderSource(s, s->nlsShaderSource);
+			Vpv::RendererHost::ForgetVpNlsHostState(s);
 			Vpv::RendererHost::ReleaseVpNlsHook(s->vpNlsHook, s->vpNlsHookKey, s->vpNlsMissingReason);
 			s->ReleaseFallback("vp_nls_shader");
 			s->ResetLowLatencyState(true);
@@ -470,6 +473,9 @@ namespace VpvHostTeardown
 			VpSkeleton::VramUsers::Instance().WithdrawAll(s);
 			Vpv::Diagnostics::ActivityToastGpu::ForgetHostOnDestroy(s);
 			s->FlushDejudderHolds();
+			Vpv::RendererHost::ForgetVpNlsHostState(s);
+			Vpv::MotionHost::ResetCameraBlend(s);
+			VpMotion::DitherVectors::Registry::Forget(s);
 			VpvHostInternal::EraseS3RenderParams(s);
 		}
 

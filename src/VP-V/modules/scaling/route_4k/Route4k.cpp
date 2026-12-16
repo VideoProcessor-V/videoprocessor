@@ -676,15 +676,20 @@ if (p.x < sz.x && p.y < sz.y) {
 
 		std::string note;
 		pl_frame result = source;
+		VpvGpu::AnchorOutputFrameBitEncoding(lumaIn, result.repr.bits);
 
 		// POD2-H3: clamp input planes to active source.crop before Lanczos/Hermite resampling
 		// so letterbox/pillarbox bar borders never ring into the active picture (or vice versa).
-		const float rawCx0 = (std::min)(source.crop.x0, source.crop.x1);
-		const float rawCx1 = (std::max)(source.crop.x0, source.crop.x1);
-		const float rawCy0 = (std::min)(source.crop.y0, source.crop.y1);
-		const float rawCy1 = (std::max)(source.crop.y0, source.crop.y1);
-		const bool hasActiveCrop = (rawCx1 > rawCx0) && (rawCy1 > rawCy0) &&
-			(rawCx0 > 0.5f || rawCy0 > 0.5f || rawCx1 < static_cast<float>(srcW) - 0.5f || rawCy1 < static_cast<float>(srcH) - 0.5f);
+		const bool cropFinite = std::isfinite(source.crop.x0) && std::isfinite(source.crop.y0) &&
+			std::isfinite(source.crop.x1) && std::isfinite(source.crop.y1);
+		const float srcWf = static_cast<float>(srcW);
+		const float srcHf = static_cast<float>(srcH);
+		const float rawCx0 = cropFinite ? (std::max)(0.0f, (std::min)(srcWf, (std::min)(source.crop.x0, source.crop.x1))) : 0.0f;
+		const float rawCx1 = cropFinite ? (std::max)(0.0f, (std::min)(srcWf, (std::max)(source.crop.x0, source.crop.x1))) : 0.0f;
+		const float rawCy0 = cropFinite ? (std::max)(0.0f, (std::min)(srcHf, (std::min)(source.crop.y0, source.crop.y1))) : 0.0f;
+		const float rawCy1 = cropFinite ? (std::max)(0.0f, (std::min)(srcHf, (std::max)(source.crop.y0, source.crop.y1))) : 0.0f;
+		const bool hasActiveCrop = cropFinite && (rawCx1 > rawCx0) && (rawCy1 > rawCy0) &&
+			(rawCx0 > 0.5f || rawCy0 > 0.5f || rawCx1 < srcWf - 0.5f || rawCy1 < srcHf - 0.5f);
 		auto clampPlaneToActiveCrop = [&](pl_tex inTex, int planeIdx, pl_tex& clampedOut) -> bool {
 			clampedOut = inTex;
 			if (!hasActiveCrop || !inTex || planeIdx < 0 || planeIdx >= PL_MAX_PLANES)
@@ -699,7 +704,8 @@ if (p.x < sz.x && p.y < sz.y) {
 			if (planeIdx > 0 && pw < srcW)
 			{
 				const double fxSub = static_cast<double>(srcW) / static_cast<double>(pw);
-				const double shiftX = static_cast<double>(source.planes[planeIdx].shift_x);
+				const double rawShiftX = static_cast<double>(source.planes[planeIdx].shift_x);
+				const double shiftX = std::isfinite(rawShiftX) ? (std::max)(-4.0, (std::min)(4.0, rawShiftX)) : 0.0;
 				ax0 = (rawCx0 <= 0.5f) ? 0 : (std::max)(0, (std::min)(pw - 1,
 					static_cast<int>(std::ceil((static_cast<double>(rawCx0) + 0.5 - shiftX) / fxSub - 0.5 - 1e-9))));
 				ax1 = (rawCx1 >= static_cast<float>(srcW) - 0.5f) ? pw : (std::max)(ax0 + 1, (std::min)(pw,
@@ -713,7 +719,8 @@ if (p.x < sz.x && p.y < sz.y) {
 			if (planeIdx > 0 && ph < srcH)
 			{
 				const double fySub = static_cast<double>(srcH) / static_cast<double>(ph);
-				const double shiftY = static_cast<double>(source.planes[planeIdx].shift_y);
+				const double rawShiftY = static_cast<double>(source.planes[planeIdx].shift_y);
+				const double shiftY = std::isfinite(rawShiftY) ? (std::max)(-4.0, (std::min)(4.0, rawShiftY)) : 0.0;
 				ay0 = (rawCy0 <= 0.5f) ? 0 : (std::max)(0, (std::min)(ph - 1,
 					static_cast<int>(std::ceil((static_cast<double>(rawCy0) + 0.5 - shiftY) / fySub - 0.5 - 1e-9))));
 				ay1 = (rawCy1 >= static_cast<float>(srcH) - 0.5f) ? ph : (std::max)(ay0 + 1, (std::min)(ph,
@@ -1158,10 +1165,17 @@ if (p.x < sz.x && p.y < sz.y) {
 			result.planes[plane].shift_x = ChromaSiting::ShiftAfterResample(source.planes[plane].shift_x, fx);
 			result.planes[plane].shift_y = ChromaSiting::ShiftAfterResample(source.planes[plane].shift_y, fy);
 		}
-		result.crop.x0 = static_cast<float>(source.crop.x0 * fx);
-		result.crop.y0 = static_cast<float>(source.crop.y0 * fy);
-		result.crop.x1 = static_cast<float>(source.crop.x1 * fx);
-		result.crop.y1 = static_cast<float>(source.crop.y1 * fy);
+		if (cropFinite)
+		{
+			result.crop.x0 = static_cast<float>(source.crop.x0 * fx);
+			result.crop.y0 = static_cast<float>(source.crop.y0 * fy);
+			result.crop.x1 = static_cast<float>(source.crop.x1 * fx);
+			result.crop.y1 = static_cast<float>(source.crop.y1 * fy);
+		}
+		else
+		{
+			result.crop = pl_rect2df{};
+		}
 
 		out = result;
 		formatNote = note;

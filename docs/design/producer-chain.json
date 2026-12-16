@@ -566,12 +566,12 @@
      "evidence": [
       [
        "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
-       1331,
+       1334,
        "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
       ],
       [
        "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
-       1455,
+       1458,
        "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
       ]
      ],
@@ -1484,7 +1484,7 @@
      "evidence": [
       [
        "repair/grain_split/GrainLevelGpu.h",
-       990,
+       995,
        "const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireF"
       ]
      ],
@@ -1614,7 +1614,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       3312,
+       3324,
        "const AnalysisLane::ProductRead r10 = b->lane.ReadOf(VpSkeleton::kP10GrainSplit, seq);"
       ]
      ],
@@ -1638,7 +1638,7 @@
       ],
       [
        "control/skeleton/SkeletonModule.cpp",
-       3336,
+       3348,
        "const AnalysisLane::ProductRead r11 = b->lane.ReadOf(VpSkeleton::kP11RegionBlockStats, seq);"
       ]
      ],

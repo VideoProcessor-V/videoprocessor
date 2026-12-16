@@ -458,12 +458,19 @@ if (q.x < size.x && q.y < size.y) {
     vec2 sps = rs_crop.xy + (s - src_origin) / max(src_size, vec2(1e-6)) * rs_crop.zw; \
     ivec2 fsz = textureSize(rs_field, 0); \
     vec4 f = texelFetch(rs_field, clamp(ivec2(floor(sps / max(rs_block_px, 1.0))), ivec2(0), fsz - ivec2(1)), 0); \
-    bool frame_ok = texelFetch(rs_trust, ivec2(0), 0).r >= rs_min_share; \
-    if (rs_prev_valid > 0.5 && frame_ok && f.z > 0.5 && texelFetch(state, ivec2(0), 0).a < 1.5) { \
+    float trust_val = texelFetch(rs_trust, ivec2(0), 0).r; \
+    bool frame_ok = !ad_nonfinite(trust_val) && trust_val >= rs_min_share; \
+    bool vec_ok = !ad_nonfinite(f.x) && !ad_nonfinite(f.y) && !ad_nonfinite(f.z) && f.z > 0.5; \
+    float st_a = texelFetch(state, ivec2(0), 0).a; \
+    if (rs_prev_valid > 0.5 && frame_ok && vec_ok && !ad_nonfinite(st_a) && st_a < 1.5) { \
         vec2 sprev = s - (f.xy * rs_vec_scale) * src_size / max(rs_crop.zw, vec2(1e-6)); \
         vec2 qprev = (sprev - src_origin) / src_per_dst; \
         float rp = texture(rs_prev, qprev / vec2(size)).r; \
+        if (ad_nonfinite(rp)) rp = r; \
+        rp = clamp(rp, -65504.0, 65504.0); \
         rs = mix(rp, r, rs_alpha); \
+        if (ad_nonfinite(rs)) rs = r; \
+        rs = clamp(rs, -65504.0, 65504.0); \
     } \
     o.rgb += vec3(rs - r); \
     imageStore(rs_out, q, vec4(rs, 0.0, 0.0, 1.0)); \
@@ -1697,7 +1704,13 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 				v.push_back({ pl_var_float("gd_b"), &rsTransfer.b, true });
 				v.push_back({ pl_var_float("gd_g"), &rsTransfer.g, true });
 			}
-			paramSsboPool.BeginFrame();
+			{
+				const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
+				if (cf.Valid() && cf.serial != 0u)
+					paramSsboPool.BeginRenderFrame(cf.serial);
+				else
+					paramSsboPool.BeginFrame();
+			}
 			if (!VpvGpu::PassWithParamSsboOverflow(gpu, p->dispatch, paramSsboPool,
 				upscale.on ? "VideoProcessor adaptive upscale: blend" : "VideoProcessor adaptive downscale: blend",
 				header, BLEND_BODY, d.data(), static_cast<int>(d.size()), v.data(), static_cast<int>(v.size()),
