@@ -521,6 +521,13 @@ public:
     void SetGpuLiveDeferred(bool on) { gpuLiveDeferred_ = on; }
     bool GpuLiveDeferred() const { return gpuLiveDeferred_; }
 
+    // B4 S2 gate parity: when false (SkeletonModule::RegulatorGate::Observe, "shedding off"),
+    // indicator/cut/storm events must not step the regulator down into ForcedLive/Dropped while
+    // OnFrameTiming is withheld (preventing unrecoverable ForcedLive stranding). Default true
+    // preserves standalone AnalysisLane / SkeletonRegulator unit test behavior.
+    void SetRegulatorSheddingEnabled(bool enabled) { regulatorSheddingEnabled_.store(enabled, std::memory_order_release); }
+    bool RegulatorSheddingEnabled() const { return regulatorSheddingEnabled_.load(std::memory_order_acquire); }
+
     // ---- render thread ----
 
     // OnSettings: advance the graph (GraphOwner::Update), on a rebuild build the new LaneState (tier plan
@@ -860,6 +867,7 @@ private:
     std::shared_ptr<CarriedCpuCache> carried_ = std::make_shared<CarriedCpuCache>();
     std::vector<ProductId> optionalFillIds_;
     std::atomic<bool> optionalFillsAllowed_{ true };
+    std::atomic<bool> regulatorSheddingEnabled_{ true };
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -879,14 +887,15 @@ public:
 
     void Stop();
 
-    bool Running() const { return running_; }
+    bool Running() const { return running_.load(std::memory_order_acquire); }
 
 private:
     void Loop(Backend b);
 
     AnalysisLane& lane_;
+    mutable std::mutex lifecycleMutex_;
     std::atomic<bool> stop_{ false };
-    bool running_ = false;
+    std::atomic<bool> running_{ false };
     std::vector<std::thread> threads_;
 };
 

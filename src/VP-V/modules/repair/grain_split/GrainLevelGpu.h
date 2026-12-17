@@ -655,12 +655,13 @@ namespace GrainSplit
 				}
 			}
 
-			void OnOriginalPathwaySwitch(const void* host, const void* lifecycleGpu = nullptr)
+			bool OnOriginalPathwaySwitch(const void* host, const void* lifecycleGpu = nullptr)
 			{
 				if (host == nullptr)
-					return;
+					return false;
 				std::shared_ptr<TemporalRuntime> rt;
 				const void* liveGpu = lifecycleGpu;
+				bool sameRenderThread = true;
 				{
 					std::lock_guard<std::mutex> g(mutex_);
 					for (Entry& e : hosts_)
@@ -668,8 +669,12 @@ namespace GrainSplit
 						if (e.host == host)
 						{
 							rt = e.runtime;
-							if (liveGpu == nullptr && e.hasOwnerThread && e.ownerGpu != nullptr &&
-							    std::this_thread::get_id() == e.ownerThreadId)
+							if (e.hasOwnerThread && std::this_thread::get_id() != e.ownerThreadId)
+							{
+								sameRenderThread = false;
+								liveGpu = nullptr;
+							}
+							else if (liveGpu == nullptr && e.hasOwnerThread && e.ownerGpu != nullptr)
 							{
 								liveGpu = e.ownerGpu;
 							}
@@ -679,11 +684,15 @@ namespace GrainSplit
 				}
 				if (rt)
 				{
-					if (liveGpu != nullptr)
+					if (sameRenderThread && liveGpu != nullptr)
+					{
 						rt->ReleaseWorkingOnLiveGpu(liveGpu);
-					else
-						rt->DeferReleaseWorking();
+						return false;
+					}
+					rt->DeferReleaseWorking();
+					return true;
 				}
+				return false;
 			}
 
 			void DrainPendingReleaseOnRenderThread(const void* host)
@@ -1348,7 +1357,8 @@ if (gv_li == 0u)
 				}
 				else if (f.host && f.kind == RE::Lifecycle::SettingsApplied && f.code != 0)
 				{
-					temporalRegistry_->OnOriginalPathwaySwitch(f.host, f.gpu);
+					if (temporalRegistry_->OnOriginalPathwaySwitch(f.host, f.gpu))
+						Hub::ExtensionHub::Instance().NotePendingOriginalDrain(f.host);
 					Forget(f.host);
 				}
 				else if (!f.host && f.kind == RE::Lifecycle::Shutdown)
@@ -1358,6 +1368,11 @@ if (gv_li == 0u)
 					std::lock_guard<std::mutex> g(mutex_);
 					hosts_.clear();
 				}
+			}
+			void OnOriginalPathwayRenderDrain(const void* host) override
+			{
+				if (host != nullptr)
+					temporalRegistry_->DrainPendingReleaseOnRenderThread(host);
 			}
 			bool OnFrame(RE::FrameContext& c) override
 			{

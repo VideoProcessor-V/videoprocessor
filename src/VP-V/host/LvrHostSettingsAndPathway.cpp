@@ -88,6 +88,7 @@ namespace VpvLvrHelpers
 			s.InvalidateOutputDepthCache();
 		const bool tdActiveForEpoch = !effectiveVpv.pipelineOriginalPathway &&
 			effectiveVpv.temporalDetail != "off" &&
+			!TdV2::TdHostConnection::HasTemporalDetailSlotOff(&effectiveVpv) &&
 			effectiveVpv.latencyMode != VpSkeleton::Admission::LatencyMode::Competitive &&
 			!(effectiveVpv.latencyMode == VpSkeleton::Admission::LatencyMode::Games && !effectiveVpv.tdGamesMode);
 		const int tdAheadForEpoch = (!tdActiveForEpoch || VpQueueTiming::IsLowLatencyMode(effectiveVpv.latencyMode))
@@ -1017,19 +1018,35 @@ void VpvHostAccess::BeginThreadRuleContext(
 {
 	try
 	{
+		// Lock order matches BeforeBuild: snapshot m_videoState under r.m_stateMutex BEFORE acquiring
+		// rs->m_ruleContextMutex so live VideoState variables ($source_rate, $width, $height, $eotf,
+		// $colorspace, $format, etc.) stay visible during ApplyApplicationState conditional vpv.cfg evaluation.
+		VideoStateComPtr state;
+		{
+			std::lock_guard<std::mutex> guard(r.m_stateMutex);
+			state = r.m_videoState;
+		}
 		auto ownedVars = std::make_shared<StateVariables::Snapshot>(snapshot.variables);
-		DisplayRuleExpression::ValueLookup lookup =
+		DisplayRuleExpression::ValueLookup snapLookup =
 			[ownedVars](const std::string& name, std::string& value) {
 				return ownedVars->Lookup(name, value);
 			};
+		const DisplayRuleExpression::ValueLookup videoLookup =
+			state ? StateVariables::VideoStateLookup(state) : DisplayRuleExpression::ValueLookup();
+		DisplayRuleExpression::ValueLookup effectiveLookup = videoLookup
+			? DisplayRuleExpression::ValueLookup(
+				[snapLookup, videoLookup](const std::string& name, std::string& value) {
+					return snapLookup(name, value) || videoLookup(name, value);
+				})
+			: snapLookup;
 		if (RendererState* rs = VpvHostStore::FindRenderer(&r))
 		{
 			std::lock_guard<std::mutex> lock(rs->m_ruleContextMutex);
-			rs->m_lastSnapshotLookup = lookup;
-			rs->m_lastRuleLookup = lookup;
+			rs->m_lastSnapshotLookup = snapLookup;
+			rs->m_lastRuleLookup = effectiveLookup;
 		}
-		VpvHostStore::SetLatestRuleLookup(lookup);
-		VpvHostStore::ThreadSettings().activeRuleLookup = std::move(lookup);
+		VpvHostStore::SetLatestRuleLookup(effectiveLookup);
+		VpvHostStore::ThreadSettings().activeRuleLookup = std::move(effectiveLookup);
 	}
 	catch (...)
 	{

@@ -25,6 +25,7 @@
 #include <libplacebo/shaders/custom.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -364,12 +365,17 @@ if (li == 0u)
 			// Enables or disables CPU readback scheduling. Turning demand off releases staging textures and withdraws VRAM.
 			void SetDemand(bool active)
 			{
-				const bool was = demanded_;
-				demanded_ = active;
+				const bool was = demanded_.exchange(active, std::memory_order_acq_rel);
 				if (was && !active)
 					Release();
 			}
-			bool Demanded() const { return demanded_; }
+			// Off-render-thread step-down: stops future submits immediately without touching GPU staging resources.
+			// Caller must drain Release() on the render thread via OnOriginalPathwayRenderDrain / OnFrame.
+			void DeferDemandOff()
+			{
+				demanded_.store(false, std::memory_order_release);
+			}
+			bool Demanded() const { return demanded_.load(std::memory_order_acquire); }
 
 			// Records the host's render pl_gpu from Lifecycle::GpuCreated (cleared by EdgeMapModule::Forget on GpuReleased/Shutdown).
 			void SetHostGpu(pl_gpu gpu) { hostGpu_ = gpu; }
@@ -396,7 +402,7 @@ if (li == 0u)
 				if (externalDevice_ != nullptr)
 				{
 					ring_.reset(new VpLaneProducts::ReadbackRing(externalDevice_, externalSlots_));
-					if (demanded_ && externalVramBytes_ > 0)
+					if (demanded_.load(std::memory_order_acquire) && externalVramBytes_ > 0)
 						DeclareVram(externalVramBytes_);
 				}
 			}
@@ -404,7 +410,7 @@ if (li == 0u)
 			// Demand-gated GPU copy schedule: returns false with 0 submits / 0 allocation / 0 VRAM when !demanded_.
 			bool ScheduleGpu(pl_log log, pl_gpu gpu, uint64_t seq, pl_tex edgeTex)
 			{
-				if (!demanded_)
+				if (!demanded_.load(std::memory_order_acquire))
 					return false;
 				if (gpu == nullptr || edgeTex == nullptr || edgeTex->params.w <= 0 || edgeTex->params.h <= 0)
 					return false;
@@ -450,7 +456,7 @@ if (li == 0u)
 			bool ScheduleBlockSumsGpu(pl_log log, pl_gpu gpu, uint64_t seq, pl_tex edgeTex,
 				int activeX0 = 0, int activeY0 = 0, int activeX1 = -1, int activeY1 = -1, float valScale = 1.0f)
 			{
-				if (!demanded_)
+				if (!demanded_.load(std::memory_order_acquire))
 					return false;
 				if (gpu == nullptr || edgeTex == nullptr || edgeTex->params.w <= 0 || edgeTex->params.h <= 0)
 					return false;
@@ -515,7 +521,7 @@ if (li == 0u)
 			// Demand-gated schedule for an attached external IReadbackDevice.
 			bool ScheduleExternal(uint64_t seq)
 			{
-				if (!demanded_ || externalDevice_ == nullptr)
+				if (!demanded_.load(std::memory_order_acquire) || externalDevice_ == nullptr)
 					return false;
 				if (!ring_)
 					ring_.reset(new VpLaneProducts::ReadbackRing(externalDevice_, externalSlots_));
@@ -538,7 +544,7 @@ if (li == 0u)
 				outBytes.clear();
 				if (!ring_)
 				{
-					outReason = demanded_ ? "edge_map CPU: readback device not ready" : "edge_map CPU: no active CPU demand";
+					outReason = demanded_.load(std::memory_order_acquire) ? "edge_map CPU: readback device not ready" : "edge_map CPU: no active CPU demand";
 					return false;
 				}
 				ring_->Poll();
@@ -562,7 +568,7 @@ if (li == 0u)
 					outReason = "edge_map CPU: readback device failed";
 					return false;
 				}
-				outReason = demanded_ ? "edge_map CPU: readback not scheduled for frame" : "edge_map CPU: no active CPU demand";
+				outReason = demanded_.load(std::memory_order_acquire) ? "edge_map CPU: readback not scheduled for frame" : "edge_map CPU: no active CPU demand";
 				return false;
 			}
 
@@ -631,7 +637,7 @@ if (li == 0u)
 				}
 			}
 
-			bool demanded_ = false;
+			std::atomic<bool> demanded_{ false };
 			uint64_t epoch_ = 0;   // LN-4: set by SetEpoch before each schedule / take
 			pl_gpu hostGpu_ = nullptr;
 			pl_gpu deviceGpu_ = nullptr;

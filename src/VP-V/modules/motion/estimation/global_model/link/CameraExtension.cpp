@@ -31,6 +31,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <thread>
 
@@ -113,6 +114,7 @@ namespace Vpv
 			std::atomic<std::thread::id> renderThread{ std::thread::id() };
 			std::atomic<unsigned long long> sceneUnknown{ 0 };   // pairs described without a scene record (cut / fade unknown)
 			CameraLink::CameraLane lane;
+			std::mutex coreHookMutex;                           // serializes st->core lifetime vs FrameSeal/Indicator reader hooks
 			std::unique_ptr<CameraLink::CameraLinkCore> core;   // render thread only
 			std::unique_ptr<CameraLink::CameraLabelProducer> labelProducer;
 			std::unique_ptr<CameraLink::CameraLabelFill> labelFill;
@@ -135,6 +137,32 @@ namespace Vpv
 			std::vector<std::string> fallbackLines;
 			std::vector<std::string> lines;
 			std::string fullText;
+		};
+
+		// Host-level record (matching SkeletonModule::HostRecord) created at GpuCreated / first OnFrame
+		// even while camera_link == off so renderThread and off-render-thread SettingsApplied deferral
+		// always work without racing FrameSeal::AddProvider, CameraHostState publication, or pl_gpu calls (BLKR-1).
+		struct CameraHostRecord
+		{
+			explicit CameraHostRecord(const void* h) : host(h) {}
+			const void* host;
+			std::atomic<const void*> plGpu{ nullptr };
+			std::atomic<std::thread::id> renderThread{ std::thread::id() };
+			std::shared_ptr<CameraHostState> state;   // std::atomic_load / atomic_store
+			struct PendingSettingsReconcile
+			{
+				bool pending = false;
+				int originalFlag = -1;
+				bool hasSections = false;
+				bool hasSkeleton = false;
+				bool hasCamera = false;
+				std::map<std::string, std::string> skeletonValues;
+				std::map<std::string, std::string> cameraValues;
+				bool refreshFile = false;
+			};
+			std::atomic<bool> pendingReconcileFlag{ false };
+			std::mutex pendingReconcileMutex;
+			PendingSettingsReconcile pendingReconcile;
 		};
 
 		namespace
@@ -358,9 +386,55 @@ namespace Vpv
 		CameraExtension::~CameraExtension()
 		{
 			std::vector<std::shared_ptr<CameraHostState>> all;
-			hosts_.ForEach([&all](const void*, const std::shared_ptr<CameraHostState>& st) { all.push_back(st); });
+			records_.ForEach([&all](const void*, const std::shared_ptr<CameraHostRecord>& rec) {
+				if (const std::shared_ptr<CameraHostState> st = std::atomic_load(&rec->state))
+					all.push_back(st);
+			});
 			for (const std::shared_ptr<CameraHostState>& st : all)
 				Teardown(st, false);
+		}
+
+		std::shared_ptr<CameraHostRecord> CameraExtension::RecordOf(const void* host, bool create) const
+		{
+			if (!host)
+				return nullptr;
+			if (std::shared_ptr<CameraHostRecord> rec = records_.Find(host))
+				return rec;
+			if (!create)
+				return nullptr;
+			std::lock_guard<std::mutex> lock(recordCreateMutex_);
+			if (std::shared_ptr<CameraHostRecord> rec = records_.Find(host))
+				return rec;
+			std::shared_ptr<CameraHostRecord> made = std::make_shared<CameraHostRecord>(host);
+			if (records_.Put(host, made))
+				return made;
+			return records_.Find(host);
+		}
+
+		std::shared_ptr<CameraHostState> CameraExtension::StateOf(const void* host) const
+		{
+			const std::shared_ptr<CameraHostRecord> rec = records_.Find(host);
+			return rec ? std::atomic_load(&rec->state) : nullptr;
+		}
+
+		void CameraExtension::RecordRenderThread(const void* host)
+		{
+			if (!host)
+				return;
+			if (const std::shared_ptr<CameraHostRecord> rec = RecordOf(host, true))
+			{
+				const std::thread::id tid = std::this_thread::get_id();
+				rec->renderThread.store(tid, std::memory_order_release);
+				if (const std::shared_ptr<CameraHostState> st = std::atomic_load(&rec->state))
+					st->renderThread.store(tid, std::memory_order_release);
+			}
+		}
+
+		std::thread::id CameraExtension::RenderThreadOf(const void* host) const
+		{
+			if (const std::shared_ptr<CameraHostRecord> rec = records_.Find(host))
+				return rec->renderThread.load(std::memory_order_acquire);
+			return std::thread::id();
 		}
 
 		P8StorageBinding BindP8Storage(bool skeletonDeclaresP8, Skeleton::IExternalDemand* demand, const void* host,
@@ -385,18 +459,26 @@ namespace Vpv
 
 		bool CameraExtension::Active(const void* host) const
 		{
-			const std::shared_ptr<CameraHostState> st = hosts_.Find(host);
+			const std::shared_ptr<CameraHostState> st = StateOf(host);
 			return st && st->active.load(std::memory_order_acquire);
 		}
 		CameraLink::CameraLinkCore* CameraExtension::CoreOf(const void* host) const
 		{
-			const std::shared_ptr<CameraHostState> st = hosts_.Find(host);
+			const std::shared_ptr<CameraHostState> st = StateOf(host);
 			return st ? st->core.get() : nullptr;
 		}
-		size_t CameraExtension::HostStates() const { return hosts_.States(); }
+		size_t CameraExtension::HostStates() const
+		{
+			size_t n = 0;
+			records_.ForEach([&n](const void*, const std::shared_ptr<CameraHostRecord>& rec) {
+				if (std::atomic_load(&rec->state) != nullptr)
+					++n;
+			});
+			return n;
+		}
 		const void* CameraExtension::StoreOf(const void* host) const
 		{
-			const std::shared_ptr<CameraHostState> st = hosts_.Find(host);
+			const std::shared_ptr<CameraHostState> st = StateOf(host);
 			return st && st->core ? st->builtStore : nullptr;
 		}
 
@@ -427,37 +509,37 @@ namespace Vpv
 
 		CameraSettings CameraExtension::CameraSettingsOf(const void* host) const
 		{
-			const std::shared_ptr<CameraHostState> st = hosts_.Find(host);
+			const std::shared_ptr<CameraHostState> st = StateOf(host);
 			return st ? st->cam : CameraSettings();
 		}
 		const CameraLink::CameraDump* CameraExtension::DumpOf(const void* host) const
 		{
-			const std::shared_ptr<CameraHostState> st = hosts_.Find(host);
+			const std::shared_ptr<CameraHostState> st = StateOf(host);
 			return st ? st->dumpWriter.get() : nullptr;
 		}
 		bool CameraExtension::FitWanted(const void* host) const
 		{
-			const std::shared_ptr<CameraHostState> st = hosts_.Find(host);
+			const std::shared_ptr<CameraHostState> st = StateOf(host);
 			return st && st->fitWanted;
 		}
 		bool CameraExtension::LiveBuilt(const void* host) const
 		{
-			const std::shared_ptr<CameraHostState> st = hosts_.Find(host);
+			const std::shared_ptr<CameraHostState> st = StateOf(host);
 			return st && st->liveBuilt;
 		}
 		const CameraLink::CameraLane* CameraExtension::LaneOf(const void* host) const
 		{
-			const std::shared_ptr<CameraHostState> st = hosts_.Find(host);
+			const std::shared_ptr<CameraHostState> st = StateOf(host);
 			return st ? &st->lane : nullptr;
 		}
 		CameraLink::CameraGuidanceAdapter* CameraExtension::AdapterOf(const void* host) const
 		{
-			const std::shared_ptr<CameraHostState> st = hosts_.Find(host);
+			const std::shared_ptr<CameraHostState> st = StateOf(host);
 			return st ? st->adapter.get() : nullptr;
 		}
 		std::string CameraExtension::EngineProblemOf(const void* host) const
 		{
-			const std::shared_ptr<CameraHostState> st = hosts_.Find(host);
+			const std::shared_ptr<CameraHostState> st = StateOf(host);
 			return st ? st->engineProblem : std::string();
 		}
 
@@ -468,29 +550,101 @@ namespace Vpv
 			switch (f.kind)
 			{
 			case RE::Lifecycle::GpuCreated:
-				hosts_.SetAux(f.host, const_cast<void*>(static_cast<const void*>(f.gpu)));   // kept so a camera switched on later gets it
+				RecordRenderThread(f.host);
+				if (const std::shared_ptr<CameraHostRecord> rec = RecordOf(f.host, true))
+					rec->plGpu.store(static_cast<const void*>(f.gpu), std::memory_order_release);   // kept so a camera switched on later gets it
 				Reconcile(f.host, -1, f.gpu);
 				break;
 			case RE::Lifecycle::SettingsApplied:
+			{
+				const std::thread::id rtid = RenderThreadOf(f.host);
+				if (rtid != std::thread::id() && rtid != std::this_thread::get_id())
+				{
+					// BLKR-1 / HIGH-1: Defer off-render-thread settings apply to the render thread so FrameSeal,
+					// CameraHostState publication, and GPU resources (FieldReadbackRing, CameraLabelProducer,
+					// GuidanceCountsRing) are never mutated or destroyed off-thread.
+					if (const std::shared_ptr<CameraHostRecord> rec = RecordOf(f.host, true))
+					{
+						{
+							std::lock_guard<std::mutex> lock(rec->pendingReconcileMutex);
+							rec->pendingReconcile.pending = true;
+							rec->pendingReconcile.originalFlag = f.code != 0 ? 1 : 0;
+							if (const RE::AppliedVpvSections* sections = static_cast<const RE::AppliedVpvSections*>(f.appliedSections))
+							{
+								rec->pendingReconcile.hasSections = true;
+								rec->pendingReconcile.hasSkeleton = sections->skeleton != nullptr;
+								rec->pendingReconcile.hasCamera = sections->camera != nullptr;
+								rec->pendingReconcile.skeletonValues = sections->skeleton ? *sections->skeleton : std::map<std::string, std::string>();
+								rec->pendingReconcile.cameraValues = sections->camera ? *sections->camera : std::map<std::string, std::string>();
+								rec->pendingReconcile.refreshFile = false;
+							}
+							else
+							{
+								rec->pendingReconcile.hasSections = false;
+								rec->pendingReconcile.hasSkeleton = false;
+								rec->pendingReconcile.hasCamera = false;
+								rec->pendingReconcile.skeletonValues.clear();
+								rec->pendingReconcile.cameraValues.clear();
+								rec->pendingReconcile.refreshFile = true;
+							}
+							rec->pendingReconcileFlag.store(true, std::memory_order_release);
+						}
+						if (f.code != 0)
+						{
+							// HIGH-1: Live VP-V -> Original off the render thread: immediately step down non-GPU worker
+							// and skeleton external demand (zero pl_gpu calls), and arm the render-thread Original drain hook.
+							if (const std::shared_ptr<CameraHostState> st = std::atomic_load(&rec->state))
+							{
+								st->active.store(false, std::memory_order_release);
+								st->reporting.store(false, std::memory_order_release);
+								{
+									std::lock_guard<std::mutex> lk(st->coreHookMutex);
+									if (st->core)
+										st->core->StopWorker();
+								}
+								if (Skeleton::IExternalDemand* demand = Skeleton::Demand())
+									demand->ClearExternalDemand(f.host, st.get());
+							}
+							Hub::ExtensionHub::Instance().NotePendingOriginalDrain(f.host);
+						}
+					}
+					break;
+				}
 				if (const RE::AppliedVpvSections* sections = static_cast<const RE::AppliedVpvSections*>(f.appliedSections))
 					Reconcile(f.host, f.code != 0 ? 1 : 0, nullptr, sections);   // CORE-3: the renderer's own values, no file access
 				else
 					Reconcile(f.host, f.code != 0 ? 1 : 0, nullptr, nullptr, true);   // no sections delivered: the file fallback, read once
 				break;
+			}
 			case RE::Lifecycle::GpuReleased:
 			case RE::Lifecycle::Shutdown:
 			{
-				const std::shared_ptr<CameraHostState> st = hosts_.Find(f.host);
-				if (st)
-					Teardown(st, true);
-				else
-					hosts_.Remove(f.host, true);
+				if (const std::shared_ptr<CameraHostRecord> rec = records_.Find(f.host))
+				{
+					{
+						std::lock_guard<std::mutex> lock(rec->pendingReconcileMutex);
+						rec->pendingReconcile = CameraHostRecord::PendingSettingsReconcile();
+						rec->pendingReconcileFlag.store(false, std::memory_order_release);
+					}
+					rec->plGpu.store(nullptr, std::memory_order_release);
+					if (const std::shared_ptr<CameraHostState> st = std::atomic_load(&rec->state))
+						Teardown(st, true);
+				}
+				records_.Remove(f.host, true);
 				ClearCachedSettings(f.host);
 				break;
 			}
 			default:
 				break;
 			}
+		}
+
+		void CameraExtension::OnOriginalPathwayRenderDrain(const void* host)
+		{
+			if (!host)
+				return;
+			RecordRenderThread(host);
+			DrainPendingReconcile(host);
 		}
 
 		// ---- camera live ---------------------------------------------------------------------------------------------------
@@ -526,7 +680,8 @@ namespace Vpv
 			{
 				st.p8OwnerFillRegistered = false;
 				bool anyOther = false;
-				hosts_.ForEach([&](const void*, const std::shared_ptr<CameraHostState>& other) {
+				records_.ForEach([&](const void*, const std::shared_ptr<CameraHostRecord>& rec) {
+					const std::shared_ptr<CameraHostState> other = std::atomic_load(&rec->state);
 					if (other && other.get() != &st && other->p8OwnerFillRegistered)
 						anyOther = true;
 				});
@@ -949,14 +1104,24 @@ namespace Vpv
 		void CameraExtension::Reconcile(const void* host, int originalFlag, pl_gpu gpu, const RE::AppliedVpvSections* sections,
 			bool refreshFile)
 		{
-			if (!gpu)
-				gpu = static_cast<pl_gpu>(hosts_.Aux(host));
-			std::shared_ptr<CameraHostState> st = hosts_.Find(host);
+			std::shared_ptr<CameraHostRecord> rec = records_.Find(host);
+			if (!gpu && rec)
+				gpu = static_cast<pl_gpu>(rec->plGpu.load(std::memory_order_acquire));
+			std::shared_ptr<CameraHostState> st = rec ? std::atomic_load(&rec->state) : nullptr;
 			if (st && st->ownerGen != VpFrameAnalysis::SourceFrameTap::Generation(host))
 			{
 				// A new renderer at the address of one that died without GpuReleased: its core's store is gone.
+				// LOW-1: drop the recycled state's FrameSeal provider before tearing down so dead weak-ptr entries
+				// never accumulate across startup / address-reuse cycles.
+				if (st->sealHooked)
+				{
+					if (VpSeal::FrameSeal* seal = Resync::ResyncExtension::SealFor(host))
+						seal->RemoveProvider(kName);
+					st->sealHooked = false;
+				}
 				Teardown(st, false);
-				hosts_.Remove(host, false);
+				if (rec)
+					std::atomic_store(&rec->state, std::shared_ptr<CameraHostState>());
 				ClearCachedSettings(host);   // CORE-3: nor are its settings (a new renderer at this address applies its own)
 				st.reset();
 			}
@@ -1020,11 +1185,16 @@ namespace Vpv
 				const std::vector<std::string> keyProblems = BuildStatus(keyIn).fallbacks;
 				if (!s.originalPathway && (!s.cameraProblems.empty() || !keyProblems.empty()))
 				{
+					bool publishState = false;
 					if (!st)
 					{
-						st = std::make_shared<CameraHostState>(host);
-						if (!hosts_.Put(host, st))
+						if (!rec)
+							rec = RecordOf(host, true);
+						if (!rec)
 							return;
+						st = std::make_shared<CameraHostState>(host);
+						st->renderThread.store(rec->renderThread.load(std::memory_order_acquire), std::memory_order_release);
+						publishState = true;
 					}
 					std::string problems;
 					for (const std::string& p : s.cameraProblems)
@@ -1038,17 +1208,24 @@ namespace Vpv
 							st->fallbackLines.push_back(p);
 					}
 					st->reporting.store(true, std::memory_order_release);
+					if (publishState)
+						std::atomic_store(&rec->state, st);
 				}
 				return;
 			}
+			bool publishState = false;
 			if (!st)
 			{
-				st = std::make_shared<CameraHostState>(host);
-				if (!hosts_.Put(host, st))
+				if (!rec)
+					rec = RecordOf(host, true);
+				if (!rec)
 				{
 					DebugLog::Log("Camera: host table full; camera_link stays off for this renderer");
 					return;
 				}
+				st = std::make_shared<CameraHostState>(host);
+				st->renderThread.store(rec->renderThread.load(std::memory_order_acquire), std::memory_order_release);
+				publishState = true;
 			}
 			st->settings = s;
 			st->cam = cam;
@@ -1088,7 +1265,12 @@ namespace Vpv
 				if (st->dumpWriter)
 					st->core->SetDump(nullptr);
 				st->core->OnGpuReleased();
-				st->core.reset();   // camera_link went off, or built over a store that is gone or replaced
+				std::unique_ptr<CameraLink::CameraLinkCore> oldCore;
+				{
+					std::lock_guard<std::mutex> lk(st->coreHookMutex);
+					oldCore = std::move(st->core);
+				}
+				oldCore.reset();   // camera_link went off, or built over a store that is gone or replaced
 				st->builtStore = nullptr;
 			}
 			if (linkWanted && !st->core)
@@ -1097,7 +1279,11 @@ namespace Vpv
 					st->problem = "no frame analysis store for this renderer (the renderer does not register one); the camera link cannot report";
 				else
 				{
-					st->core.reset(new CameraLink::CameraLinkCore(*store));
+					std::unique_ptr<CameraLink::CameraLinkCore> freshCore(new CameraLink::CameraLinkCore(*store));
+					{
+						std::lock_guard<std::mutex> lk(st->coreHookMutex);
+						st->core = std::move(freshCore);
+					}
 					st->builtStore = store;
 				}
 			}
@@ -1133,16 +1319,41 @@ namespace Vpv
 					const std::weak_ptr<CameraHostState> weak = st;
 					seal->AddProvider(kName, [weak](const std::shared_ptr<VpIndicator::Indicator>& ind) {
 						if (const std::shared_ptr<CameraHostState> s2 = weak.lock())
-							if (s2->core && ind)
-								s2->core->RegisterReader(*ind);
+						{
+							if (!ind)
+								return;
+							// Register a host-state-bound reader (never raw CameraLinkCore*): survives live
+							// camera_link report -> off -> report toggles within the same Indicator era with
+							// zero UAF and zero rejected late readers.
+							CameraLink::CameraReaderHooks h;
+							h.reset = [weak]() {
+								if (const std::shared_ptr<CameraHostState> live = weak.lock())
+								{
+									std::lock_guard<std::mutex> lk(live->coreHookMutex);
+									if (live->core)
+										live->core->OnIndicatorReset();
+								}
+							};
+							h.relatchTiming = [weak]() {
+								if (const std::shared_ptr<CameraHostState> live = weak.lock())
+								{
+									std::lock_guard<std::mutex> lk(live->coreHookMutex);
+									if (live->core)
+										live->core->OnIndicatorRelatchTiming();
+								}
+							};
+							CameraLink::RegisterCameraReader(*ind, "camera-fit", std::move(h));
+						}
 					});
 					st->sealHooked = true;
 				}
 				else if (st->problem.empty())
 					st->problem = "no resync seal for this renderer (resync_event=on required); the camera link cannot report";
 			}
-			st->active.store(true, std::memory_order_release);
 			Refresh(*st);
+			st->active.store(true, std::memory_order_release);
+			if (publishState && rec)
+				std::atomic_store(&rec->state, st);   // BLKR-1: publish only after all fields, core, FrameSeal, and initial status are ready
 		}
 
 		void CameraExtension::Teardown(const std::shared_ptr<CameraHostState>& st, bool releaseSlot)
@@ -1161,7 +1372,20 @@ namespace Vpv
 			if (st->core)
 			{
 				st->core->OnGpuReleased();
-				st->core.reset();   // no thread exists in report mode; the core stops its own worker if one ever did
+				std::unique_ptr<CameraLink::CameraLinkCore> oldCore;
+				{
+					std::lock_guard<std::mutex> lk(st->coreHookMutex);
+					oldCore = std::move(st->core);
+				}
+				oldCore.reset();   // no thread exists in report mode; the core stops its own worker if one ever did
+			}
+			if (releaseSlot && st->sealHooked)
+			{
+				// CB-C-3 parity with SkeletonModule: drop this GPU cycle's provider from FrameSeal so
+				// repeated device-recreate cycles do not accumulate dead weak-ptr providers.
+				if (VpSeal::FrameSeal* seal = Resync::ResyncExtension::SealFor(st->host))
+					seal->RemoveProvider(kName);
+				st->sealHooked = false;
 			}
 			{
 				std::lock_guard<std::mutex> lock(st->statusMutex);
@@ -1170,14 +1394,52 @@ namespace Vpv
 				st->fullText.clear();
 			}
 			if (releaseSlot)
-				hosts_.Remove(st->host, true);
+				if (const std::shared_ptr<CameraHostRecord> rec = records_.Find(st->host))
+					std::atomic_store(&rec->state, std::shared_ptr<CameraHostState>());
+		}
+
+		void CameraExtension::DrainPendingReconcile(const void* host)
+		{
+			if (!host)
+				return;
+			const std::shared_ptr<CameraHostRecord> rec = records_.Find(host);
+			if (!rec || !rec->pendingReconcileFlag.load(std::memory_order_acquire))
+				return;
+			CameraHostRecord::PendingSettingsReconcile pending;
+			{
+				std::lock_guard<std::mutex> lock(rec->pendingReconcileMutex);
+				if (!rec->pendingReconcile.pending)
+				{
+					rec->pendingReconcileFlag.store(false, std::memory_order_release);
+					return;
+				}
+				pending = std::move(rec->pendingReconcile);
+				rec->pendingReconcile = CameraHostRecord::PendingSettingsReconcile();
+				rec->pendingReconcileFlag.store(false, std::memory_order_release);
+			}
+			RE::AppliedVpvSections ownedSections;
+			if (pending.hasSections)
+			{
+				ownedSections.skeleton = pending.hasSkeleton ? &pending.skeletonValues : nullptr;
+				ownedSections.camera = pending.hasCamera ? &pending.cameraValues : nullptr;
+			}
+			Reconcile(host, pending.originalFlag, nullptr,
+				pending.hasSections ? &ownedSections : nullptr, pending.refreshFile);
 		}
 
 		bool CameraExtension::OnFrame(RE::FrameContext& c)
 		{
+			if (c.phase == RE::FramePhase::Entrance)
+			{
+				RecordRenderThread(c.host);
+				DrainPendingReconcile(c.host);
+				return false;
+			}
 			if (c.phase != RE::FramePhase::Begin && c.phase != RE::FramePhase::AfterRender)
 				return false;
-			const std::shared_ptr<CameraHostState> st = hosts_.Find(c.host);
+			RecordRenderThread(c.host);
+			DrainPendingReconcile(c.host);
+			const std::shared_ptr<CameraHostState> st = StateOf(c.host);
 			if (!st || !st->active.load(std::memory_order_acquire) || c.seq <= 0)
 				return false;
 			const uint64_t epoch = VpFrameAnalysis::SourceFrameTap::Epoch();
@@ -1388,7 +1650,7 @@ namespace Vpv
 				return;
 			if (ctx.host != nullptr && Hub::ExtensionHub::Instance().OriginalPathway(ctx.host))
 				return;
-			const std::shared_ptr<CameraHostState> st = hosts_.Find(ctx.host);
+			const std::shared_ptr<CameraHostState> st = StateOf(ctx.host);
 			if (!st)
 				return;
 			const bool active = st->active.load(std::memory_order_acquire);
@@ -1415,7 +1677,7 @@ namespace Vpv
 		{
 			if (!module || !command || std::strcmp(module, kName) != 0 || std::strcmp(command, "status") != 0)
 				return false;
-			const std::shared_ptr<CameraHostState> st = hosts_.Find(ctx.host);
+			const std::shared_ptr<CameraHostState> st = StateOf(ctx.host);
 			if (!st || !st->active.load(std::memory_order_acquire))
 			{
 				reply = "camera: off (camera_link = off and no [vpv.camera] key set, or the Original pathway)";

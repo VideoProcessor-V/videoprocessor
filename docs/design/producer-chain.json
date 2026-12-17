@@ -376,12 +376,12 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       211,
+       229,
        "if (!Vpv::Skeleton::SceneGroupOf(st.host, seq, scene, &why)) return false;"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       217,
+       235,
        "if (!VpSkeleton::SceneRecordReader::AcquireScene(seq, verdict, &why)) return false;"
       ]
      ],
@@ -400,17 +400,17 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       290,
+       308,
        "if (!engine.CameraFlowOf(seq, v))"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       590,
+       651,
        "if (!(curLatest != 0 && engine->CameraSeedFieldOf(curLatest, curSf) &&"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       606,
+       667,
        "if (!engine->CameraSeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)"
       ]
      ],
@@ -1569,12 +1569,12 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       211,
+       229,
        "if (!Vpv::Skeleton::SceneGroupOf(st.host, seq, scene, &why)) return false;"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       217,
+       235,
        "if (!VpSkeleton::SceneRecordReader::AcquireScene(seq, verdict, &why)) return false;"
       ]
      ],
@@ -1614,7 +1614,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       3324,
+       3405,
        "const AnalysisLane::ProductRead r10 = b->lane.ReadOf(VpSkeleton::kP10GrainSplit, seq);"
       ]
      ],
@@ -1638,7 +1638,7 @@
       ],
       [
        "control/skeleton/SkeletonModule.cpp",
-       3348,
+       3429,
        "const AnalysisLane::ProductRead r11 = b->lane.ReadOf(VpSkeleton::kP11RegionBlockStats, seq);"
       ]
      ],

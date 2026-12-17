@@ -178,7 +178,7 @@ namespace Vpv
 			// Stage 12: the source's effective resolution, bitrate quality and bit depth.
 			descriptions.push_back(SourceResolutionMonitor::Describe(h.sourceMonitor.Read(), h.sourceMonitor.AutoRatio(),
 				h.activeSettings.sourceResolution == "auto"));
-			if (h.activeSettings.debandVp != "off" && !h.debandLogged.empty())
+			if (h.activeSettings.debandVp != "off" && h.debandSlotRuns && !h.debandLogged.empty())
 			{
 				std::string line = h.debandLogged;
 				if (h.debander.HeldFrames() > 0)

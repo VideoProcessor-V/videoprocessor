@@ -455,12 +455,13 @@ namespace CameraLink
 
 	bool CameraFitWorker::Start()
 	{
+		std::lock_guard<std::mutex> tlock(m_threadMutex);
 		std::lock_guard<std::mutex> lock(m_mutex);
-		if (m_running)
+		if (m_running.load(std::memory_order_acquire))
 			return false;
 		m_stop = false;
 		m_stopped = false;
-		m_running = true;
+		m_running.store(true, std::memory_order_release);
 		g_threadsStarted.fetch_add(1);
 		m_thread = std::thread([this]() { Loop(); });
 		return true;
@@ -468,9 +469,10 @@ namespace CameraLink
 
 	void CameraFitWorker::Stop()
 	{
+		std::lock_guard<std::mutex> tlock(m_threadMutex);
 		{
 			std::lock_guard<std::mutex> lock(m_mutex);
-			if (!m_running)
+			if (!m_running.load(std::memory_order_acquire))
 				return;
 			m_stop = true;
 			m_stopped = true;   // CE-SUBMIT-AFTER-STOP: set under the queue mutex, so every Submit that locks after this refuses
@@ -479,7 +481,7 @@ namespace CameraLink
 		if (m_thread.joinable())
 			m_thread.join();
 		std::lock_guard<std::mutex> lock(m_mutex);
-		m_running = false;
+		m_running.store(false, std::memory_order_release);
 		m_queue.clear();
 	}
 

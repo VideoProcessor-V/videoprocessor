@@ -593,8 +593,19 @@ namespace CameraLink
 					counters->declines.fetch_add(1, std::memory_order_relaxed);
 				return false;
 			};
-			const VpSkeleton::AcquireResult centreRes = memo.Acquire(
-				VpSkeleton::kP7CameraFit, req.seq, VpSkeleton::AcquireForm::Cpu);
+			VpSkeleton::AcquireResult centreRes = memo.TryReadPublishedCpu(
+				VpSkeleton::kP7CameraFit, req.seq);
+			if (!centreRes.Ok() && memo.HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu))
+			{
+				bool canAcquire = !memo.Released(req.seq);
+				if (canAcquire && memo.AheadOfSeal(req.seq))
+				{
+					VpSkeleton::AcquireCause why = VpSkeleton::AcquireCause::None;
+					canAcquire = memo.CheckAheadAdmitted(VpSkeleton::kP7CameraFit, req.seq, why);
+				}
+				if (canAcquire)
+					centreRes = memo.Acquire(VpSkeleton::kP7CameraFit, req.seq, VpSkeleton::AcquireForm::Cpu);
+			}
 			if (!centreRes.Ok() || centreRes.cpu == nullptr || centreRes.cpuBytes == 0)
 				return decline(std::string("p9_camera_smoothed: P7 unavailable (")
 					+ VpSkeleton::Token(centreRes.cause) + ")");

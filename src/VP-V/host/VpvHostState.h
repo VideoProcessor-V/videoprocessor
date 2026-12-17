@@ -1079,6 +1079,10 @@ struct VpvHostAccess::ImplState
 	int64_t entranceStartQpc = 0;
 	uint64_t currentFrameCounter = 0;
 	int64_t currentCallbackQpc = 0;
+	// Sub-ms QPC exit-latency gauge state for Vpv::Renderer::ExitLatencyMs() on VP-V pathway.
+	std::atomic<int64_t> dequeuedTimingTimestamp{ 0 };
+	std::atomic<bool> hasDequeuedTimingTimestamp{ false };
+	std::atomic<double> vpvExitLatencyMs{ -1.0 };
 	std::function<bool()> dejudderNextFrameArrived;
 
 	// ---- Adapters & bindings (destroyed in reverse order BEFORE the members above!) ----
@@ -1136,7 +1140,8 @@ struct VpvHostAccess::ImplState
 	}
 	int EffectiveTdLookaheadFrames() const
 	{
-		if (pipelineSlots.OriginalPathway() || vpvSettings.temporalDetail == "off")
+		if (pipelineSlots.OriginalPathway() || vpvSettings.temporalDetail == "off" ||
+			TdV2::TdHostConnection::HasTemporalDetailSlotOff(&vpvSettings))
 			return DelayBudget::kDesignDepth;
 		if (VpQueueTiming::IsLowLatencyMode(EffectiveLatencyMode()))
 			return DelayBudget::kDesignDepth;
@@ -1509,6 +1514,18 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	std::atomic<bool> m_pendingLowLatencyDrop{ false };
 	// Narrow test-only cadence-repeat injection counter (default 0; reset on flush/teardown).
 	std::atomic<uint32_t> m_testInjectCadenceRepeats{ 0 };
+	// Half-2 cadence-repeat excursion guard (guarded by r.m_queueMutex): true while the frame
+	// just popped by RenderLoop is a cadenceRepeat so post-render ShouldRecoverBacklog does not
+	// drop a real source frame at size == out + 1; cleared at top of next WaitForDequeueLocked,
+	// OnQueueFlush, BeforeReset, and BeforeResetLiveQueue.
+	bool m_dequeuedCadenceRepeatInFlight = false;
+	// Pre-5s nominal-rate 1-frame phase-excursion guard (guarded by r.m_queueMutex): tracks the
+	// dequeued frame currently rendering (and the pre-render m_measuredFrameRate snapshot matching
+	// Bill's captureRateHz) so TryResolveQueueTarget evaluates Bill's exact ShouldRecoverBacklog
+	// at nominal RefreshRateHz() whenever Bill runs 60 Hz recovery.
+	bool m_dequeuedRenderInFlight = false;
+	int64_t m_dequeuedRenderStartQpc = 0;
+	double m_dequeuedMeasuredRateHz = 0.0;
 	// Deferred restart-path state captured by OnApplyApplicationState when (rendererRestartRequired && implReady)
 	// and consumed on the subsequent AfterBuild so in-instance Stop()->Build()->Start() applies the new pathway cleanly.
 	struct DeferredRestartState

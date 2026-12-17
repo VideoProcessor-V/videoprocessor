@@ -1478,11 +1478,15 @@ namespace Vpv
 		void ReleaseIdleConsumers(const void* owner, pl_gpu gpu, ExtrasState& extras,
 			std::unique_ptr<Interpolator::FrameInterpolator>& frameInterpolator,
 			pl_tex (&nextTextures)[2], pl_tex& rgbScratch, pl_tex (&aheadTextures)[2],
-			::Dejudder::AheadSchedule& ahead)
+			::Dejudder::AheadSchedule& ahead, bool preserveRenderedCache)
 		{
 			// Vector Engine Phase 1: MatcherLifecycle::OnConsumersIdled owns kUserMotionMatcher demotion;
 			// ReleaseIdleConsumers sheds only consumer-side buffers and kUserInterpolator.
-			extras.dejudderCache.Release();
+			// Preserve dejudderCache while RepeatRenderReuse actively shares it (de-judder idle on
+			// ReleaseBranch while captured-repeat reuse is active); full teardown / Original switch
+			// still releases it unconditionally via ReleaseDejudder().
+			if (!preserveRenderedCache)
+				extras.dejudderCache.Release();
 			extras.dejudderRenderedWarp.reset();
 			extras.dejudderVectorField.reset();
 			extras.dejudderNextVectorField.reset();

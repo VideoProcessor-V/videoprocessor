@@ -112,7 +112,19 @@ namespace Vpv
 			// Everything now (GpuReleased / teardown).
 			void Release();
 
+			// HIGH-2: static lane-dispatcher product predicate matching VpLaneProducts::StepsFor
+			// (LaneGpuJobs.h). Non-dispatcher owner-fill GPU products (e.g. kFocusMap, kEdgeMap,
+			// kCodingEvidence) skip AnalysisLane::LiveFillOf cleanly, whereas a missing AddKernel()
+			// registration for P10/P11/P12 routes to DispatchLive and fails visibly (Rule 4).
+			static constexpr bool IsDispatcherProduct(VpSkeleton::ProductId id) noexcept
+			{
+				return id == VpSkeleton::kP10GrainSplit
+					|| id == VpSkeleton::kP11RegionBlockStats
+					|| id == VpSkeleton::kP12LightLevel;
+			}
+
 			// IGpuDispatcher (render thread).
+			bool SupportsProduct(VpSkeleton::ProductId id) const override { return IsDispatcherProduct(id); }
 			bool Dispatch(const VpSkeleton::LaneJobContext& job, uint32_t chunk, uint32_t chunkCount) override;
 			bool DispatchLive(const VpSkeleton::Node& node, uint64_t seq, int liveIndex, const VpSkeleton::Header& hdr,
 				uint32_t missingInputs) override;

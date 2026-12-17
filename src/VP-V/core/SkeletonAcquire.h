@@ -689,6 +689,15 @@ public:
     	std::lock_guard<std::mutex> g(mutex_);
     	++counters_[id].workerAdopted;
     }
+    // HIGH-3c: clears any stale unavailable cause on `id` when the bound lane seals a valid product directly
+    // (without an explicit memo->Acquire call for `id`), preventing one-frame transient declines from staying
+    // latched permanently. Lock-free fast path when no product has an engaged cause.
+    void NoteServed(ProductId id) {
+    	if (lastCauseEmpty_.load(std::memory_order_acquire))
+    		return;
+    	std::lock_guard<std::mutex> g(mutex_);
+    	Served(id);
+    }
     // The seal's question (SkeletonAcquireLane.h): did a reader publish the default CPU form of (id, seq)? Copies it.
     bool CopyPublished(ProductId id, uint64_t seq, uint8_t* dst, size_t n, VariantKey v = VariantKey()) const;
     // AUD03-P2-14: copies up to maxBytes of a Ready CPU memo entry (current epoch) and reports total byte length.
@@ -868,7 +877,12 @@ private:
     std::string NameOfLocked(ProductId id) const;
 
     AcquireResult Fail(AcquireCounters& c, ProductId id, uint64_t seq, AcquireCause cause);
-    void Served(ProductId id) { lastCause_.erase(id); }
+    void Served(ProductId id)
+    {
+        lastCause_.erase(id);
+        if (lastCause_.empty())
+            lastCauseEmpty_.store(true, std::memory_order_release);
+    }
 
     bool IsPresentsStalledLocked() const;
 
@@ -964,6 +978,7 @@ private:
     std::map<ProductId, AcquireCounters> counters_;
     std::map<ProductId, std::string> names_;
     std::map<ProductId, std::string> lastCause_;
+    std::atomic<bool> lastCauseEmpty_{ true };
     LaneSlotSource lane_;
     std::function<uint64_t()> fenceCompleted_;
     bool gpuPresent_ = false;

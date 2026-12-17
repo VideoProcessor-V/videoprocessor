@@ -2222,10 +2222,15 @@ namespace TdV2
 
 						if (splitActive)
 						{
+							// MED-3: Own-cell coded rect matching GPU cell_own_grain and Luma TdV2ReferenceEngine.
+							const int ogY0 = (std::max)(codedActive.y0, (cy * cellPx) / cSubY);
+							const int ogY1 = (std::min)(codedActive.y1, ((cy + 1) * cellPx + cSubY - 1) / cSubY);
+							const int ogX0 = (std::max)(codedActive.x0, (cx * cellPx) / cSubX);
+							const int ogX1 = (std::min)(codedActive.x1, ((cx + 1) * cellPx + cSubX - 1) / cSubX);
 							double ogSumSq = 0.0;
 							size_t ogCnt = 0;
-							for (int y = hpy0; y < hpy1; ++y)
-								for (int x = hpx0; x < hpx1; ++x)
+							for (int y = ogY0; y < ogY1; ++y)
+								for (int x = ogX0; x < ogX1; ++x)
 								{
 									const double og = ownGrain.at(x, y);
 									ogSumSq += og * og;

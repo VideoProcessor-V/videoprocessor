@@ -2876,16 +2876,6 @@ float td_qe_spectral_warp_gain(int b, vec2 mv, float curCleanM, float curCleanH)
     float betaSpec = 1.0 - phi * (1.0 - betaWhite);
     return td_is_bad(betaSpec) ? 1.0 : clamp(betaSpec, 0.05, 1.0);
 }
-
-float td_qe_grainsplit_shrink_sq(float rawDetailE, float detailGrainVar)
-{
-    if (td_is_bad(rawDetailE) || td_is_bad(detailGrainVar) ||
-        !(detailGrainVar > TD_SOLVE_FLOOR) || !(rawDetailE > TD_SOLVE_FLOOR))
-        return 1.0;
-    float q = max(0.0, detailGrainVar / rawDetailE);
-    float fEff = clamp(1.0 - 2.0 * q, 1.0 / 3.0, 1.0);
-    return fEff * fEff;
-}
 )GLSL";
 
 	extern const char* const kPassQualityEvidenceReduce = R"GLSL(
@@ -3133,15 +3123,8 @@ if (tid == 0)
     }
     float prevWarpGM = betaWhiteM * prevGM;
     float prevWarpGH = betaWhiteH * prevGH;
-    float cleanPrvPostM = hasPrev ? (max(0.0, ePrvM - prevWarpGM) / betaMp) : 0.0;
-    float cleanPrvPostH = hasPrev ? (max(0.0, ePrvH - prevWarpGH) / betaHp) : 0.0;
-
-    float fSqCur = td_qe_grainsplit_shrink_sq(eCurM + eCurH, gM + gH);
-    float fSqPrv = hasPrev ? td_qe_grainsplit_shrink_sq(ePrvM + ePrvH, prevWarpGM + prevWarpGH) : 1.0;
-    float debCurM = cleanCurPostM / fSqCur;
-    float debCurH = cleanCurPostH / fSqCur;
-    float debPrvM = cleanPrvPostM / fSqPrv;
-    float debPrvH = cleanPrvPostH / fSqPrv;
+    float cleanPrvM = hasPrev ? (max(0.0, ePrvM - prevWarpGM) / betaMp) : 0.0;
+    float cleanPrvH = hasPrev ? (max(0.0, ePrvH - prevWarpGH) / betaHp) : 0.0;
 
     float nEffM = max(1.0, cnt / TD_QE_CORR_AREA_M);
     float nEffH = max(1.0, cnt / TD_QE_CORR_AREA_H);
@@ -3149,11 +3132,11 @@ if (tid == 0)
     float dotH = hasPrev ? (td_qe_dot_h[0] * invC) : 0.0;
     float seM = hasPrev ? sqrt(max(0.0, eCurM * ePrvM) / nEffM) : 0.0;
     float seH = hasPrev ? sqrt(max(0.0, eCurH * ePrvH) / nEffH) : 0.0;
-    bool useM = hasPrev && (cleanCurPostM > TD_MID_TEX_FLOOR) && (cleanPrvPostM > TD_MID_TEX_FLOOR) && (dotM > max(TD_MID_TEX_FLOOR, 2.0 * seM));
-    bool useH = hasPrev && (cleanCurPostH > TD_FINE_TEX_FLOOR) && (cleanPrvPostH > TD_FINE_TEX_FLOOR) && (dotH > max(TD_FINE_TEX_FLOOR, 2.0 * seH));
+    bool useM = hasPrev && (cleanCurPostM > TD_MID_TEX_FLOOR) && (cleanPrvM > TD_MID_TEX_FLOOR) && (dotM > max(TD_MID_TEX_FLOOR, 2.0 * seM));
+    bool useH = hasPrev && (cleanCurPostH > TD_FINE_TEX_FLOOR) && (cleanPrvH > TD_FINE_TEX_FLOOR) && (dotH > max(TD_FINE_TEX_FLOOR, 2.0 * seH));
     bool isCoherent = useM || useH;
-    float selCur = isCoherent ? ((useM ? debCurM : 0.0) + (useH ? debCurH : 0.0)) : cleanCurAll;
-    float selPrv = isCoherent ? ((useM ? debPrvM : 0.0) + (useH ? debPrvH : 0.0)) : 0.0;
+    float selCur = isCoherent ? ((useM ? cleanCurPostM : 0.0) + (useH ? cleanCurPostH : 0.0)) : cleanCurAll;
+    float selPrv = isCoherent ? ((useM ? cleanPrvM : 0.0) + (useH ? cleanPrvH : 0.0)) : 0.0;
     float selFloor = (useM ? TD_MID_TEX_FLOOR : 0.0) + (useH ? TD_FINE_TEX_FLOOR : 0.0);
 
     // Strictly monotonic staircase step estimate (zero bogus E_H/E_M band-ratio dzStep).
@@ -3162,21 +3145,9 @@ if (tid == 0)
     int flags = 0;
     if (cleanCurAll > TD_ACT_TEX_FLOOR)
         flags |= 2;
-    float outCur = selCur;
-    float outPrv = selPrv;
     if (hasPrev && mvTrusted && !focusFlagged && isCoherent && selCur > selFloor && selPrv > selFloor)
-    {
         flags |= 1;
-        float postCurSel = (useM ? cleanCurPostM : 0.0) + (useH ? cleanCurPostH : 0.0);
-        float postPrvSel = (useM ? cleanPrvPostM : 0.0) + (useH ? cleanPrvPostH : 0.0);
-        float geomPost = sqrt(max(0.0, postCurSel * postPrvSel));
-        float cohNum = (useM ? (max(0.0, dotM) / sqrt(betaMp)) : 0.0) +
-                       (useH ? (max(0.0, dotH) / sqrt(betaHp)) : 0.0);
-        float rho = (geomPost > TD_SOLVE_FLOOR) ? clamp(cohNum / geomPost, 0.0, 1.0) : 1.0;
-        outCur = selCur * rho;
-        outPrv = selPrv * rho;
-    }
-    imageStore(quality_cells, cell, vec4(outCur, outPrv, stepEst, float(flags)));
+    imageStore(quality_cells, cell, vec4(selCur, selPrv, stepEst, float(flags)));
 }
 )GLSL";
 

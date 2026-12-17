@@ -49,10 +49,11 @@ namespace Vpv
 			void* QueryThisHub(const char* iid) { return ExtensionHub::Instance().Query(iid); }
 			const bool kQuerySlotInstalled = (QuerySlot().store(&QueryThisHub, std::memory_order_release), true);
 
-			// COR-10: packed 64-bit pathway word layout: bits 0..31 = fixBits, bit 32 = fixPublished, bit 33 = original.
+			// COR-10: packed 64-bit pathway word layout: bits 0..31 = fixBits, bit 32 = fixPublished, bit 33 = original, bit 34 = pendingDrain.
 			constexpr uint64_t kPathwayFixBitsMask = 0xFFFFFFFFull;
 			constexpr uint64_t kPathwayFixPublishedBit = uint64_t(1) << 32;
 			constexpr uint64_t kPathwayOriginalBit = uint64_t(1) << 33;
+			constexpr uint64_t kPathwayPendingDrainBit = uint64_t(1) << 34;
 			constexpr uint64_t kPathwayFixMask = kPathwayFixBitsMask | kPathwayFixPublishedBit;
 		}
 
@@ -90,6 +91,8 @@ namespace Vpv
 			}
 			pathway_.Clear();
 			pathwayRefusals_.store(0, std::memory_order_relaxed);
+			pendingDrainCount_.store(0, std::memory_order_relaxed);
+			pendingDrainOverflow_.store(0, std::memory_order_relaxed);
 			ClearCurrentFrameTableForTesting();
 			ResetThisThreadFrameForTesting();
 		}
@@ -149,6 +152,97 @@ namespace Vpv
 				return false;
 			bits = static_cast<uint32_t>(word & kPathwayFixBitsMask);
 			return true;
+		}
+
+		void ExtensionHub::NotePendingOriginalDrain(const void* host)
+		{
+			if (!host)
+				return;
+			bool wasSet = false;
+			const bool ok = pathway_.UpsertTransform(host, [&wasSet](uint64_t cur, bool) {
+				wasSet = (cur & kPathwayPendingDrainBit) != 0u;
+				return cur | kPathwayPendingDrainBit;
+			});
+			if (ok)
+			{
+				if (!wasSet)
+					pendingDrainCount_.fetch_add(1u, std::memory_order_release);
+			}
+			else
+			{
+				pendingDrainOverflow_.fetch_add(1u, std::memory_order_release);
+			}
+		}
+
+		bool ExtensionHub::HasPendingOriginalDrain(const void* host) const noexcept
+		{
+			if (!host || !AnyPendingOriginalDrain())
+				return false;
+			if (pendingDrainOverflow_.load(std::memory_order_acquire) != 0u)
+				return true;
+			uint64_t word = 0;
+			return pathway_.Read(host, word) && (word & kPathwayPendingDrainBit) != 0u;
+		}
+
+		void ExtensionHub::DrainOriginalPathwayRenderThread(const void* host)
+		{
+			if (!host || !HasPendingOriginalDrain(host))
+				return;
+			bool wasSet = false;
+			pathway_.TransformIfPresent(host, [&wasSet](uint64_t cur) {
+				wasSet = (cur & kPathwayPendingDrainBit) != 0u;
+				return cur & ~kPathwayPendingDrainBit;
+			});
+			if (wasSet)
+				pendingDrainCount_.fetch_sub(1u, std::memory_order_acq_rel);
+			RE::Context ctx;
+			ctx.host = host;
+			// Strict teardown order matching OnLifecycle(GpuReleased / SettingsApplied original=1):
+			// dependent modules release before "skeleton", then "input.capture", then "compute_once".
+			ISkeletonModule* deferredSkeleton = nullptr;
+			ISkeletonModule* deferredCapture = nullptr;
+			ISkeletonModule* deferredComputeOnce = nullptr;
+			for (auto& m : modules_)
+			{
+				const char* const name = m->Name();
+				if (name && std::strcmp(name, "skeleton") == 0)
+				{
+					deferredSkeleton = m.get();
+					continue;
+				}
+				if (name && std::strcmp(name, "input.capture") == 0)
+				{
+					deferredCapture = m.get();
+					continue;
+				}
+				if (name && std::strcmp(name, "compute_once") == 0)
+				{
+					deferredComputeOnce = m.get();
+					continue;
+				}
+				try
+				{
+					m->OnOriginalPathwayRenderDrain(host);
+				}
+				catch (...)
+				{
+					Contain(ctx, m->Name());
+				}
+			}
+			ISkeletonModule* const deferred[3] = { deferredSkeleton, deferredCapture, deferredComputeOnce };
+			for (ISkeletonModule* m : deferred)
+			{
+				if (!m)
+					continue;
+				try
+				{
+					m->OnOriginalPathwayRenderDrain(host);
+				}
+				catch (...)
+				{
+					Contain(ctx, m->Name());
+				}
+			}
 		}
 
 		void ExtensionHub::OnLifecycle(RE::LifecycleFacts& f)
@@ -270,6 +364,13 @@ namespace Vpv
 				std::lock_guard<std::mutex> lock(hostsMutex_);
 				hosts_.erase(host);
 			}
+			bool wasPendingDrain = false;
+			pathway_.TransformIfPresent(host, [&wasPendingDrain](uint64_t cur) {
+				wasPendingDrain = (cur & kPathwayPendingDrainBit) != 0u;
+				return cur & ~kPathwayPendingDrainBit;
+			});
+			if (wasPendingDrain)
+				pendingDrainCount_.fetch_sub(1u, std::memory_order_acq_rel);
 			pathway_.Remove(host);
 			ForgetCurrentFrame(host);   // L-CORE: a renderer recreated at this address starts with no frame
 		}
@@ -583,6 +684,11 @@ namespace Vpv
 		// Take-over phases stop at the first module that returns true; fan-out phases (RE::PhaseFansOut) call every module.
 		bool ExtensionHub::OnFrame(RE::FrameContext& c)
 		{
+			if (c.host && (c.phase == RE::FramePhase::Begin || c.phase == RE::FramePhase::Entrance || c.phase == RE::FramePhase::AfterRender)
+				&& HasPendingOriginalDrain(c.host))
+			{
+				DrainOriginalPathwayRenderThread(c.host);
+			}
 			RecordCurrentFrame(c);   // L-CORE: before the fan-out, so every module (and the render's hooks) sees this frame
 			const bool fanOut = RE::PhaseFansOut(c.phase);
 			if (c.seq >= 0)

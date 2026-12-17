@@ -10,7 +10,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <new>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // Persistent, verified warm-cache markers stored inside libplacebo's pl_cache.
@@ -176,12 +179,15 @@ namespace VpWarmCacheMarker
 	}
 
 	// Inserts a verified warm-cache marker into `privCache` listing every non-marker shader
-	// object currently present in `privCache`. Returns the marker key on success, or 0 if
-	// inputs are empty / cache has 0 shaders / exceeds libplacebo's 64 MB object bound / insertion failed.
-	inline uint64_t WriteMarker(
+	// object currently present in `privCache` plus any `extraShaderKeys` (such as pre-existing
+	// seed-cache shader keys actually hit via SeedBackedPrivateCache::GetFromSeed). Returns the
+	// marker key on success, or 0 if inputs are empty / 0 shaders / exceeds libplacebo's 64 MB
+	// object bound / insertion failed.
+	inline uint64_t WriteMarkerWithExtraKeys(
 		pl_cache privCache,
 		const char* domain,
 		const std::string& persistentContractKey,
+		const std::vector<uint64_t>& extraShaderKeys,
 		const char* buildId = VpBuildIdentity::Id())
 	{
 		if (!privCache)
@@ -189,7 +195,13 @@ namespace VpWarmCacheMarker
 		const uint64_t markerKey = MarkerKey(domain, persistentContractKey, buildId);
 		if (markerKey == 0)
 			return 0;
-		const std::vector<uint64_t> shaderKeys = CollectShaderKeys(privCache);
+		std::vector<uint64_t> shaderKeys = CollectShaderKeys(privCache);
+		if (!extraShaderKeys.empty())
+		{
+			shaderKeys.insert(shaderKeys.end(), extraShaderKeys.begin(), extraShaderKeys.end());
+			std::sort(shaderKeys.begin(), shaderKeys.end());
+			shaderKeys.erase(std::unique(shaderKeys.begin(), shaderKeys.end()), shaderKeys.end());
+		}
 		if (shaderKeys.empty() || shaderKeys.size() > kMaxPayloadKeys)
 			return 0;
 		std::vector<uint8_t> payload(kHeaderBytes + shaderKeys.size() * sizeof(uint64_t));
@@ -207,6 +219,136 @@ namespace VpWarmCacheMarker
 		obj.free = nullptr;   // libplacebo memdups the payload
 		return pl_cache_try_set(privCache, &obj) ? markerKey : 0;
 	}
+
+	// Inserts a verified warm-cache marker into `privCache` listing every non-marker shader
+	// object currently present in `privCache`. Returns the marker key on success, or 0 if
+	// inputs are empty / cache has 0 shaders / exceeds libplacebo's 64 MB object bound / insertion failed.
+	inline uint64_t WriteMarker(
+		pl_cache privCache,
+		const char* domain,
+		const std::string& persistentContractKey,
+		const char* buildId = VpBuildIdentity::Id())
+	{
+		const std::vector<uint64_t> empty;
+		return WriteMarkerWithExtraKeys(privCache, domain, persistentContractKey, empty, buildId);
+	}
+
+	// Read-only seed-backed private pl_cache for background warm-up workers.
+	//
+	// Unpacks pre-existing non-marker shader objects from `seedBlob` into an immutable map and
+	// serves them on demand via `pl_cache_params::get`. Workers get instant cache hits (zero
+	// redundant D3DCompile) for shaders already in the shared cache while recording ONLY the
+	// shader keys actually looked up or compiled by this job (`UsedSeedKeys()` +
+	// `CollectShaderKeys(cache)`), preserving strict per-domain marker isolation and delta-only
+	// adoption via `SaveDeltaBlob`.
+	class SeedBackedPrivateCache
+	{
+	public:
+		pl_cache cache = nullptr;
+
+		explicit SeedBackedPrivateCache(const std::vector<uint8_t>& seedBlob)
+		{
+			if (!seedBlob.empty())
+			{
+				pl_cache_params cp = pl_cache_default_params;
+				cp.max_object_size = kPlCacheObjectCapBytes;
+				cp.max_total_size = kPlCacheTotalCapBytes;
+				pl_cache temp = pl_cache_create(&cp);
+				if (temp)
+				{
+					if (pl_cache_load(temp, seedBlob.data(), seedBlob.size()) >= 0)
+					{
+						pl_cache_iterate(temp, [](void* priv, pl_cache_obj obj)
+						{
+							if (!obj.data || obj.size == 0 || detail::IsMarkerPayload(obj.data, obj.size))
+								return;
+							SeedBackedPrivateCache* self = static_cast<SeedBackedPrivateCache*>(priv);
+							const uint8_t* bytes = static_cast<const uint8_t*>(obj.data);
+							self->seedObjects_[obj.key].assign(bytes, bytes + obj.size);
+							self->seedKeys_.push_back(obj.key);
+						}, this);
+						std::sort(seedKeys_.begin(), seedKeys_.end());
+						seedKeys_.erase(std::unique(seedKeys_.begin(), seedKeys_.end()), seedKeys_.end());
+					}
+					pl_cache_destroy(&temp);
+				}
+			}
+
+			pl_cache_params p = pl_cache_default_params;
+			p.max_object_size = kPlCacheObjectCapBytes;
+			p.max_total_size = kPlCacheTotalCapBytes;
+			if (!seedObjects_.empty())
+			{
+				p.get = &SeedBackedPrivateCache::GetFromSeed;
+				p.priv = this;
+			}
+			cache = pl_cache_create(&p);
+		}
+
+		~SeedBackedPrivateCache()
+		{
+			// Destroy pl_cache BEFORE seedObjects_ so no callback can observe destroyed state.
+			pl_cache_destroy(&cache);
+		}
+
+		SeedBackedPrivateCache(const SeedBackedPrivateCache&) = delete;
+		SeedBackedPrivateCache& operator=(const SeedBackedPrivateCache&) = delete;
+
+		const std::vector<uint64_t>& SeedKeys() const { return seedKeys_; }
+
+		std::vector<uint64_t> UsedSeedKeys() const
+		{
+			std::lock_guard<std::mutex> lock(usedMutex_);
+			std::vector<uint64_t> out = usedSeedKeys_;
+			std::sort(out.begin(), out.end());
+			out.erase(std::unique(out.begin(), out.end()), out.end());
+			return out;
+		}
+
+		bool UsedAnyShader() const
+		{
+			if (CountShaderObjects(cache) > 0)
+				return true;
+			std::lock_guard<std::mutex> lock(usedMutex_);
+			return !usedSeedKeys_.empty();
+		}
+
+	private:
+		static void FreeSeedCopy(void* data)
+		{
+			delete[] static_cast<uint8_t*>(data);
+		}
+
+		static pl_cache_obj GetFromSeed(void* priv, uint64_t key)
+		{
+			pl_cache_obj obj{};
+			if (!priv)
+				return obj;
+			SeedBackedPrivateCache* self = static_cast<SeedBackedPrivateCache*>(priv);
+			const auto it = self->seedObjects_.find(key);
+			if (it == self->seedObjects_.end() || it->second.empty())
+				return obj;
+			const size_t size = it->second.size();
+			uint8_t* copy = new (std::nothrow) uint8_t[size];
+			if (!copy)
+				return obj;
+			std::memcpy(copy, it->second.data(), size);
+			{
+				std::lock_guard<std::mutex> lock(self->usedMutex_);
+				self->usedSeedKeys_.push_back(key);
+			}
+			obj.key = key;
+			obj.data = copy;
+			obj.size = size;
+			obj.free = &SeedBackedPrivateCache::FreeSeedCopy;
+			return obj;
+		}
+
+		std::unordered_map<uint64_t, std::vector<uint8_t>> seedObjects_;
+		std::vector<uint64_t> seedKeys_;
+		mutable std::mutex usedMutex_;
+		std::vector<uint64_t> usedSeedKeys_;
+	};
 
 	// Read-only check: true iff `cache` holds a valid marker for (domain, buildId, persistentContractKey)
 	// AND every shader key listed by that marker is still present in `cache`.

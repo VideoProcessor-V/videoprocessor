@@ -123,6 +123,10 @@ public:
 class IGpuDispatcher {
 public:
     virtual ~IGpuDispatcher() {}
+    // Whether this dispatcher owns a GPU compute kernel for `product`. Default true for test doubles;
+    // production SkeletonGpuDispatcher overrides this so owner-fill GPU products (e.g. kFocusMap,
+    // kEdgeMap, kCodingEvidence) without a dispatcher kernel are not queued for DispatchLive.
+    virtual bool SupportsProduct(ProductId) const { return true; }
     // Record chunk `chunk` of `chunkCount` of job.node->id for frame job.seq into ring slot
     // job.ringSlot. False: failed (the job is abandoned, counted and shown).
     virtual bool Dispatch(const LaneJobContext& job, uint32_t chunk, uint32_t chunkCount) = 0;

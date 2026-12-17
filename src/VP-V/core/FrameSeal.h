@@ -39,13 +39,16 @@ public:
     using SubscriberFn = std::function<void(const std::shared_ptr<VpIndicator::Indicator>&, uint64_t seq, Changed changed)>;
 
     // Setup. A provider added after the first Seal is called at the next new era (never retroactively on
-    // an Indicator that has observed): it is counted in LateProviders() and shown in Describe().
-    void AddProvider(const char* name, RegisterFn registerOn)
+    // an Indicator that has observed): providers that register Indicator readers (`registersIndicatorReaders == true`,
+    // the default) are counted in LateProviders() and shown in Describe(); pure era-change hooks that bind
+    // Current() directly and never call Indicator::Register (e.g. SkeletonModule when demand-raised after Frame 1)
+    // pass `registersIndicatorReaders = false` so they do not trip a false resync_seal late-provider fallback.
+    void AddProvider(const char* name, RegisterFn registerOn, bool registersIndicatorReaders = true)
     {
         Provider p;
         p.name = name != nullptr ? name : "";
         p.registerOn = std::move(registerOn);
-        if (m_sealed)
+        if (m_sealed && registersIndicatorReaders)
             ++m_lateProviders;
         m_providers.push_back(std::move(p));
     }

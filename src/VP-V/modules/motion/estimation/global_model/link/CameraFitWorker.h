@@ -111,7 +111,7 @@ namespace CameraLink
 		// Creates the single thread. Call only when the graph contains P7. False when already running.
 		bool Start();
 		void Stop();
-		bool Running() const { return m_running; }
+		bool Running() const { return m_running.load(std::memory_order_acquire); }
 		static int ThreadsEverStarted();   // test hook: the CameraOff test asserts it stays at its starting value
 		static int GpuRefinersCreated();   // test hook (CE-R3-GPU-FORM): 0 when camera OFF or gpuPhotometric == false
 		CameraModel::RefineGpuFailureCounters PhotoGpuFailures() const;
@@ -180,11 +180,12 @@ namespace CameraLink
 		CameraFitEnv m_env;
 		mutable std::mutex m_leaseMutex;      // guards m_lease (the render thread rebinds, the fit thread publishes)
 		VpSkeleton::LaneLease m_lease;
+		mutable std::mutex m_threadMutex;     // serializes Start / Stop / join across render and off-thread Original step-down
 		mutable std::mutex m_mutex;
 		std::condition_variable m_cv, m_idleCv;
 		std::deque<CameraFitJob> m_queue;
 		bool m_stop = false;
-		bool m_running = false;
+		std::atomic<bool> m_running{ false };
 		// CE-SUBMIT-AFTER-STOP (under m_mutex): Stop() ran on a started worker and no Start() since. Distinct from !m_running, which is
 		// also the deterministic mode (never started: ProcessQueued drains the queue on the calling thread, Submit must still queue).
 		bool m_stopped = false;

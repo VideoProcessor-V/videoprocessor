@@ -1513,26 +1513,6 @@ namespace TdV2
 		return std::isfinite(betaSpec) ? (std::max)(0.05, (std::min)(1.0, betaSpec)) : 1.0;
 	}
 
-	// Cancels frame-dependent GrainSplit Wiener detail shrinkage f_t = max(0, 1 - kappa_GS * N_t / e_3x3)
-	// (GrainSplit::DefaultParams().kappa = 2.0) when comparing clean energies across frames with N_t != N_{t-1}
-	// (e.g. grainy HEVC I/P peaks retaining higher quiet-block N_t than bi-predicted B-valleys).
-	// On coherent structural cells, post-split retained grain share q = g_D / E_{D,raw} = N / E[e_3x3] satisfies
-	// f_eff = 1 - kappa_GS * q, bounded below at the 0-dB SNR survival floor f_min = 1 / (1 + kappa_GS) = 1/3.
-	// Reduces identically to 1.0 whenever detailGrainVar == 0.
-	inline double GrainSplitDetailShrinkageSq(double rawDetailE, double detailGrainVar)
-	{
-		constexpr double kGrainSplitKappa = 2.0;
-		constexpr double kMinSurvivalF = 1.0 / (1.0 + kGrainSplitKappa); // exact 1/3 at e_3x3 = (1 + kappa)*N
-		if (!std::isfinite(rawDetailE) || !std::isfinite(detailGrainVar) ||
-		    !(detailGrainVar > kSolveNumericalFloor) || !(rawDetailE > kSolveNumericalFloor))
-		{
-			return 1.0;
-		}
-		const double q = (std::max)(0.0, detailGrainVar / rawDetailE);
-		const double fEff = (std::max)(kMinSurvivalF, (std::min)(1.0, 1.0 - kGrainSplitKappa * q));
-		return fEff * fEff;
-	}
-
 	// Exact Parseval unattenuated low-band (`base`) grain variance inside GrainSplit `clean = base + f*(d1 + d2)`:
 	// GrainSplit attenuates only detail `d1 + d2` (white-noise energy share 1 - gainLow) by `f`, leaving 100% of
 	// low-band grain (share gainLow) inside `clean` even on dark/shadow cells where f -> 0 (`retainedGrainVar` -> 0,
@@ -1555,57 +1535,6 @@ namespace TdV2
 		if (!std::isfinite(gainLow) || !((1.0 - gainLow) > kSolveNumericalFloor))
 			return retG * gate;
 		return gate * (retG + (ownG / (1.0 - gainLow)));
-	}
-
-	// Exact L1-optimal weighted median argmin_r sum_i w_i |r_i - r| with MeanOfMiddle tie-breaking at cumulative
-	// weight == 0.5 * sum(w), guaranteeing bit-exact identity with RobustStats::Median(..., MeanOfMiddle) whenever
-	// all positive weights are equal.
-	inline double WeightedMedianMeanOfMiddle(const std::vector<double>& values, const std::vector<double>& weights)
-	{
-		const size_t n = values.size();
-		if (n == 0 || weights.size() != n)
-			return 0.0;
-		struct Pair { double v; double w; };
-		std::vector<Pair> items;
-		items.reserve(n);
-		double totalW = 0.0;
-		for (size_t i = 0; i < n; ++i)
-		{
-			if (!std::isfinite(values[i]))
-				continue;
-			const double wi = (std::isfinite(weights[i]) && weights[i] > 0.0) ? weights[i] : 0.0;
-			items.push_back(Pair{ values[i], wi });
-			totalW += wi;
-		}
-		if (items.empty())
-			return 0.0;
-		std::sort(items.begin(), items.end(), [](const Pair& a, const Pair& b) { return a.v < b.v; });
-		if (!(totalW > kSolveNumericalFloor))
-		{
-			const size_t mid = items.size() / 2u;
-			return (items.size() % 2u == 1u) ? items[mid].v : 0.5 * (items[mid - 1u].v + items[mid].v);
-		}
-		const double halfW = 0.5 * totalW;
-		const double tieTol = 1e-12 * totalW;
-		double cumW = 0.0;
-		for (size_t i = 0; i < items.size(); ++i)
-		{
-			if (items[i].w <= 0.0)
-				continue;
-			cumW += items[i].w;
-			if (cumW > halfW + tieTol)
-				return items[i].v;
-			if (std::fabs(cumW - halfW) <= tieTol)
-			{
-				for (size_t j = i + 1u; j < items.size(); ++j)
-				{
-					if (items[j].w > 0.0)
-						return 0.5 * (items[i].v + items[j].v);
-				}
-				return items[i].v;
-			}
-		}
-		return items.back().v;
 	}
 
 	inline double FineBandBicubicWarpVarianceGain(double vx, double vy, double sigmaTop = 0.0)
@@ -2146,7 +2075,7 @@ namespace TdV2
 		const double ckk = ownCkk > 0.0 ? ownCkk : 0.0;
 		const double gCur = (std::isfinite(gCurTerm) && gCurTerm > 0.0) ? gCurTerm : 0.0;
 		const double gRef = (std::isfinite(gRefTerm) && gRefTerm >= 0.0) ? gRefTerm : gCur;
-		const double bw = (std::isfinite(warpGain) && warpGain > 0.05) ? ((warpGain < 1.0) ? warpGain : 1.0) : 0.05;
+		(void)warpGain;
 		const double cleanCur = (curE > gCur) ? (curE - gCur) : 0.0;
 		const double cleanRefRaw = (refE > gRef) ? (refE - gRef) : 0.0;
 		if (!(cleanCur > kSolveNumericalFloor))
@@ -2154,8 +2083,6 @@ namespace TdV2
 		const double innerXR = 0.5 * (curE + refE - ckk);
 		if (!(innerXR > 0.0))
 			return 0.0;
-		if (innerXR > std::sqrt(bw) * cleanCur)
-			return cleanRefRaw;
 		const double cohRef = (innerXR * innerXR) / cleanCur;
 		return (cohRef < cleanRefRaw) ? cohRef : cleanRefRaw;
 	}

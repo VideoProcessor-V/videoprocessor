@@ -32,6 +32,8 @@
 #include <VP-V/core/Ramp.h>
 #include <VP-V/core/VramUsers.h>
 
+#include <cmath>
+
 namespace
 {
 	using VpvHostInternal::AlphaSourceFormatKey;
@@ -331,6 +333,15 @@ void VpvHostAccess::ImplState::ApplyYieldedDebandGrainPolicy()
 {
 	if (yieldedDebandOn && hasBillDebandGrain)
 		yieldedDebandParams.grain = vpvSettings.debandGrain ? billDebandGrain : 0.0f;
+}
+
+void VpvHostAccess::DrainOriginalPathwayRenderThreadIfPending(void* h)
+{
+	Vpv::Hub::ExtensionHub& hub = Vpv::Hub::ExtensionHub::Instance();
+	if (!hub.AnyPendingOriginalDrain())
+		return;
+	if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(h))
+		hub.DrainOriginalPathwayRenderThread(s.get());
 }
 
 // VPV-GATED
@@ -1111,14 +1122,14 @@ void VpvHostAccess::OnEntrance(
 {
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
-		return;
+		return DrainOriginalPathwayRenderThreadIfPending(h);
 	const auto& convertedPayload =
 		*static_cast<const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>*>(
 			convertedPayloadPtr);
 	ImplState& s = VpvHostStore::ImplOf(h);
 	VpvLvrHelpers::ConsumePendingVpvSettingsLocked(s);
 	if (s.pipelineSlots.OriginalPathway())
-		return;
+		return DrainOriginalPathwayRenderThreadIfPending(h);
 	s.ResolveAndApplyOutputDepth(target, nullptr);
 	// PROD-BUG-EDGE-BLANKING-UNAPPLIED: apply VP-V viewport edge blanking (blank_left/top/right/bottom)
 	// to target.crop before NLS template sizing, overlays, hooks, and pl_render_image so blanked panel
@@ -1276,7 +1287,7 @@ void VpvHostAccess::AfterRender(
 {
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
-		return;
+		return DrainOriginalPathwayRenderThreadIfPending(h);
 	ImplState& s = VpvHostStore::ImplOf(h);
 	LARGE_INTEGER renderQpcFreq{};
 	if (s.entranceStartQpc > 0 && QueryPerformanceFrequency(&renderQpcFreq) && renderQpcFreq.QuadPart > 0)
@@ -1472,6 +1483,28 @@ void VpvHostAccess::AfterPresent(
 	if (compiled.summaryLine)
 		DebugLog::Log("Shader compile while playing: further events are counted, not logged (%llu so far)",
 			static_cast<unsigned long long>(s.shaderCompile.Snapshot().renderCompiles));
+	// Sub-ms QPC exit-latency gauge for VP-V pathway (preserves fractional ms instead of
+	// Bill's integer-ms TimingClockDiffMs truncation; fails closed on skipped/unsubmitted frames).
+	if (rendered && submitted && !s.pipelineSlots.OriginalPathway() &&
+		s.hasDequeuedTimingTimestamp.load(std::memory_order_acquire) &&
+		s.ownerRenderer && s.ownerRenderer->m_timingClock)
+	{
+		const timingclocktime_t startTicks =
+			static_cast<timingclocktime_t>(s.dequeuedTimingTimestamp.load(std::memory_order_acquire));
+		const timingclocktime_t nowTicks = s.ownerRenderer->m_timingClock->TimingClockNow();
+		const timingclocktime_t ticksPerSec = s.ownerRenderer->m_timingClock->TimingClockTicksPerSecond();
+		if (startTicks != TIMING_CLOCK_TIME_INVALID &&
+			nowTicks != TIMING_CLOCK_TIME_INVALID &&
+			ticksPerSec > 0 &&
+			nowTicks >= startTicks)
+		{
+			const double captureToSubmitMs =
+				static_cast<double>(nowTicks - startTicks) * 1000.0 /
+				static_cast<double>(ticksPerSec);
+			if (std::isfinite(captureToSubmitMs) && captureToSubmitMs >= 0.0)
+				s.vpvExitLatencyMs.store(captureToSubmitMs, std::memory_order_release);
+		}
+	}
 	// Reload display calibration LUT strictly after RenderLocked and dejudder extras have finished
 	// using baseTarget.lut, target.lut, and calibrationHost.Stage().Lut() (prevents mid-frame UAF).
 	s.MaybeReloadDisplayLut();

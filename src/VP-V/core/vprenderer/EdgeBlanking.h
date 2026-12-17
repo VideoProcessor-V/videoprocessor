@@ -95,7 +95,11 @@ namespace EdgeBlanking
         const double litW = lit.rect.right - lit.rect.left;
         const double litH = lit.rect.bottom - lit.rect.top;
         if (!(picW > 0.0) || !(picH > 0.0) || !(litW > 0.0) || !(litH > 0.0))
+        {
+            if (outLitResult)
+                outLitResult->applied = false;
             return picture;
+        }
         const double scaleW = litW / picW;
         const double scaleH = litH / picH;
         const double scale = (scaleW < scaleH) ? scaleW : scaleH;

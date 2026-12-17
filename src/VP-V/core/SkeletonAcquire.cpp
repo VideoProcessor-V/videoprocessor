@@ -326,6 +326,7 @@ void SkeletonMemo::BumpEpoch(InvalidateCause cause)
     presentKnown_ = false;
     presentNoted_ = false;
     lastCause_.clear();
+    lastCauseEmpty_.store(true, std::memory_order_release);
 }
 
 AheadNeed SkeletonMemo::MakeAheadNeed(const QueueWindow& w, QueueMode mode, const DelayBudget::Inputs* budget) const
@@ -1011,6 +1012,7 @@ void SkeletonMemo::Clear()
         presentNoted_ = false;
         stalledAcrossBump_ = false;
         lastCause_.clear();
+        lastCauseEmpty_.store(true, std::memory_order_release);
     }
     drop.clear();
 }
@@ -1241,6 +1243,7 @@ AcquireResult SkeletonMemo::Fail(AcquireCounters& c, ProductId id, uint64_t seq,
 {
     ++c.unavailable[size_t(cause)];
     lastCause_[id] = std::string(Token(cause)) + ", frame " + std::to_string(seq);
+    lastCauseEmpty_.store(false, std::memory_order_release);
     AcquireResult r;
     r.status = AcquireStatus::Unavailable;
     r.cause = cause;

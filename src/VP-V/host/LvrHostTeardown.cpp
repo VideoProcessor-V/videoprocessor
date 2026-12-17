@@ -145,6 +145,8 @@ namespace VpvHostTeardown
 				}
 				if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(ctx.billImpl))
 				{
+					s->hasDequeuedTimingTimestamp.store(false, std::memory_order_release);
+					s->vpvExitLatencyMs.store(-1.0, std::memory_order_release);
 					s->rebaseWarmup.Cancel();
 					s->motionWarmup.Cancel();
 					s->contrastRecoveryWarmup.Cancel();
@@ -186,6 +188,8 @@ namespace VpvHostTeardown
 				ImplState* const s = ctx.impl;
 				if (!s)
 					return;
+				s->hasDequeuedTimingTimestamp.store(false, std::memory_order_release);
+				s->vpvExitLatencyMs.store(-1.0, std::memory_order_release);
 				// Withdraw async demands, scene-seam / HDR-inference demands & tracker state strictly
 				// before Stage 2 ExtensionHub teardown and device release (SCO-S-3 / Phase 1b).
 				VpvHostInternal::ClearSceneSeamDemand(s->vpv.sourceAnalysis, s);
@@ -200,6 +204,8 @@ namespace VpvHostTeardown
 				ImplState* const s = ctx.impl;
 				if (!s)
 					return;
+				s->hasDequeuedTimingTimestamp.store(false, std::memory_order_release);
+				s->vpvExitLatencyMs.store(-1.0, std::memory_order_release);
 				VpMotion::ReleaseVpTimeline(s->dejudderPolicy, [s](const char* what) { VpvImpl::LogVpTimeline(*s, what); });
 				s->tdHost.Release(s->d3d11 ? s->d3d11->gpu : nullptr);
 				s->fastObjectsHost.Release([s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });

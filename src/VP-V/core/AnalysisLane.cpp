@@ -345,7 +345,7 @@ void AnalysisLane::BindIndicator(const std::shared_ptr<VpIndicator::Indicator>& 
 
 void AnalysisLane::OnSealed(uint64_t seq, VpIndicator::CounterMask changed)
 {
-    if (observedOnce_ && changed != 0)
+    if (regulatorSheddingEnabled_.load(std::memory_order_acquire) && observedOnce_ && changed != 0)
         regulator_.OnIndicatorChange(changed);   // the first observation is not a change
     observedOnce_ = true;
     sealedSeq_ = seq;
@@ -812,7 +812,7 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
     if (wasRebindPending && reasons != 0u)
         ++rebindRebuilds_;
     ConfigureRegulatorFor(*st, reg, consumers, gs, card, tier);
-    if ((reasons & kRebuildFull) != 0u)
+    if (regulatorSheddingEnabled_.load(std::memory_order_acquire) && (reasons & kRebuildFull) != 0u)
         regulator_.OnIndicatorChange(VpIndicator::Bit(VpIndicator::kFull));
     if (stormHold_) {
         stormEdgePending_ = true;
@@ -823,9 +823,19 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
     lateRingPos_ = 0;
     lateRingSum_ = 0;
 
-    if (cur)
+    if (cur) {
+        // Quiesce any superseded runner (e.g. RebuildOnRebind without Stop()) before carrying
+        // or swapping state_ so no worker starts a new Begin() on `cur` concurrently with `st`.
+        if (cur->runner)
+            cur->runner->QuiesceAndDisableAll();
         st->ring->CopyFrom(*cur->ring);
-    const uint32_t kCarryReasons = kRebuildQueue | kRebuildCard | kRebuildConsumers | kRebuildHistory;
+    }
+    // Include kRebuildFull: pure kFull is intentionally omitted from discontinuityMask so ahead
+    // workers compute post-kFull queued frames under the new kFull stamp. CarryCpuFrom,
+    // CarryGpuFrom, and CarriedCpuCache::Find all enforce VpIndicator::SameFor(honoured,
+    // StampOf(seq), cn.reads & ~Bit(kGraph)), so stale pre-kFull slots are rejected while valid
+    // post-kFull slots are carried cleanly without duplicate U3 / lane:1 live recomputation.
+    const uint32_t kCarryReasons = kRebuildQueue | kRebuildCard | kRebuildConsumers | kRebuildHistory | kRebuildFull;
     const bool mayCarryCpu = cur && (reasons & ~kCarryReasons) == 0u;
     if (mayCarryCpu) {
         CarryCpuFrom(*cur, *st, fromSeq);
@@ -881,7 +891,7 @@ const std::vector<ProductFrameResult>& AnalysisLane::OnRenderStart(uint64_t seq,
             ++externalSealMisses_;
     } else {
         const VpIndicator::CounterMask changed = ind_->SealAndObserve(seq);
-        if (observedOnce_ && changed != 0)
+        if (regulatorSheddingEnabled_.load(std::memory_order_acquire) && observedOnce_ && changed != 0)
             regulator_.OnIndicatorChange(changed);   // the first observation is not a change
         observedOnce_ = true;
         ApplyStorm();
@@ -1337,7 +1347,8 @@ void AnalysisLane::OnCut()
     const std::shared_ptr<LaneState> st = std::atomic_load(&state_);
     if (!st)
         return;
-    regulator_.OnCut();
+    if (regulatorSheddingEnabled_.load(std::memory_order_acquire))
+        regulator_.OnCut();
     ApplyRegulator(*st);
     DrainRegulatorLedger();
 }
@@ -2281,7 +2292,7 @@ bool AnalysisLane::LiveFillOf(LaneState& st, const Node& n, uint64_t seq, int li
         }
     } else if (liveFill_) {
         ok = liveFill_(n, seq, live, hdr, missing);
-    } else if (dispatcher_ != nullptr && n.backend == Backend::GpuCompute) {
+    } else if (dispatcher_ != nullptr && n.backend == Backend::GpuCompute && dispatcher_->SupportsProduct(n.id)) {
         if (gpuLiveDeferred_) {
             // 70b G0: reserve only; RunDeferredLive records it at Entrance (no GPU work before the render lock).
             LivePending e;
@@ -2341,7 +2352,8 @@ void AnalysisLane::ApplyStorm()
 {
     if (!stormHold_)
         return;
-    if (stormEdgePending_ || regulator_.LaneLevel() > regulator_.T0StepCount()) {
+    if (regulatorSheddingEnabled_.load(std::memory_order_acquire) &&
+        (stormEdgePending_ || regulator_.LaneLevel() > regulator_.T0StepCount())) {
         stormEdgePending_ = false;
         regulator_.OnIndicatorChange(VpIndicator::Bit(VpIndicator::kFull));
     }
@@ -2353,11 +2365,12 @@ void AnalysisLane::ApplyStorm()
 
 bool LaneWorkerThreads::Start()
 {
-    if (running_ || !lane_.Active())
+    std::lock_guard<std::mutex> lock(lifecycleMutex_);
+    if (running_.load(std::memory_order_acquire) || !lane_.Active())
         return false;
     stop_.store(false, std::memory_order_release);
     lane_.SetWorkersRunning(true);
-    running_ = true;
+    running_.store(true, std::memory_order_release);
     threads_.emplace_back([this]() { Loop(Backend::Ofa); });
     threads_.emplace_back([this]() { Loop(Backend::Cpu); });
     return true;
@@ -2365,7 +2378,8 @@ bool LaneWorkerThreads::Start()
 
 void LaneWorkerThreads::Stop()
 {
-    if (!running_)
+    std::lock_guard<std::mutex> lock(lifecycleMutex_);
+    if (!running_.load(std::memory_order_acquire))
         return;
     stop_.store(true, std::memory_order_release);
     lane_.NotifyWake();
@@ -2373,7 +2387,7 @@ void LaneWorkerThreads::Stop()
         if (t.joinable())
             t.join();
     threads_.clear();
-    running_ = false;
+    running_.store(false, std::memory_order_release);
     lane_.SetWorkersRunning(false);
 }
 

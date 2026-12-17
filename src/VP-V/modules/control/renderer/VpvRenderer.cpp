@@ -282,6 +282,14 @@ namespace Vpv
 		return true;
 	}
 
+	double Renderer::ExitLatencyMs() const
+	{
+		double vpvMs = 0.0;
+		if (m_attached && VpvHostAccess::TryGetExitLatencyMs(*this, vpvMs))
+			return vpvMs;
+		return LibplaceboVideoRenderer::ExitLatencyMs();
+	}
+
 	void Renderer::SetFrameQueueMaxSize(size_t size)
 	{
 		LibplaceboVideoRenderer::SetFrameQueueMaxSize(size);

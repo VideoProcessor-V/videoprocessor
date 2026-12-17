@@ -38,6 +38,9 @@ namespace FocusMap
 		std::function<bool(uint64_t seq, int& width, int& height)> geometry;
 		// Optional active picture rect [x0, x1) x [y0, y1) of `seq` in source pixels (false / null = full frame).
 		std::function<bool(uint64_t seq, int& x0, int& y0, int& x1, int& y1)> activeRect;
+		// Optional predicate for whether CPU P2 pairs are expected from the host's vector engine
+		// (empty = always try Acquire, preserving unit-test behavior; false = read published memo/lane only).
+		std::function<bool()> p2Expected;
 		Params params;
 		int p2CellPx = 8;
 		int p2CellPy = 0;         // 0 = isotropic (= p2CellPx); non-zero = vertical P2 cell size (A-lens / anisotropic)
@@ -185,7 +188,9 @@ namespace FocusMap
 			}
 
 			// Frame-aligned P2 and P11 at sampleSeq (lag 1).
-			const AcquireResult r2 = memo.Acquire(kP2VectorPair, sampleSeq, AcquireForm::Cpu);
+			AcquireResult r2 = memo.TryReadPublishedCpu(kP2VectorPair, sampleSeq);
+			if (!r2.Ok() && (!cfg.p2Expected || cfg.p2Expected()))
+				r2 = memo.Acquire(kP2VectorPair, sampleSeq, AcquireForm::Cpu);
 			uint32_t r2Magic = 0;
 			if (r2.Ok() && r2.cpu && r2.cpuBytes >= sizeof(uint32_t))
 				std::memcpy(&r2Magic, r2.cpu, sizeof(r2Magic));
@@ -330,9 +335,14 @@ namespace FocusMap
 			bool haveP7 = false;
 			if (!haveP2)
 			{
-				const AcquireResult r7 = memo.HasOwnerFill(kP7CameraFit, AcquireForm::Cpu)
-					? memo.Acquire(kP7CameraFit, sampleSeq, AcquireForm::Cpu)
-					: memo.TryReadPublishedCpu(kP7CameraFit, sampleSeq);
+				AcquireResult r7 = memo.TryReadPublishedCpu(kP7CameraFit, sampleSeq);
+				if (!r7.Ok() &&
+					!memo.Released(sampleSeq) &&
+					!memo.AheadOfSeal(sampleSeq) &&
+					memo.HasOwnerFill(kP7CameraFit, AcquireForm::Cpu))
+				{
+					r7 = memo.Acquire(kP7CameraFit, sampleSeq, AcquireForm::Cpu);
+				}
 				if (r7.Ok() && r7.cpu && r7.cpuBytes >= sizeof(uint32_t))
 				{
 					CameraLink::detail::Reader r(r7.cpu, r7.cpuBytes);

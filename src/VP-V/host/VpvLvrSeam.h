@@ -360,6 +360,10 @@ struct VpvHostAccess
 
 	static void RestoreLockedBillChroma(void* h);
 
+	// HIGH-1: drains GPU / D3D11 resource releases deferred by off-render-thread SettingsApplied(code != 0)
+	// on the render thread even while on the Original pathway (single atomic load in steady-state Original).
+	static void DrainOriginalPathwayRenderThreadIfPending(void* h);
+
 	// Records Bill's projected deband (strength, auto flag, render params) right after Bill's projection;
 	// runs before the Original early return so the snapshot is always current.
 	static void CaptureBillDeband(void* h, const std::string& debandStrength, bool debandIsAuto);
@@ -652,6 +656,7 @@ struct VpvHostAccess
 		bool& liveResetRequired);
 
 	// ---- Cross-TU ABI bridge methods (zero LibplaceboVideoRenderer::* OOL methods!) ----
+	static bool TryGetExitLatencyMs(const LibplaceboVideoRenderer& r, double& outMs);
 	static bool GetModuleStatus(const LibplaceboVideoRenderer& r, const char* module, CString& status);
 	static bool InvokeModuleCommand(LibplaceboVideoRenderer& r, const char* module, const char* command, CString& reply);
 	static bool GetDejudderStatus(const LibplaceboVideoRenderer& r, CString& status);

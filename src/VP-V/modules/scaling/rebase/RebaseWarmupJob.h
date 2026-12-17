@@ -354,25 +354,17 @@ namespace VpRebaseWarmup
 			outBlob.clear();
 			if (Cancelled())
 				return false;
-			pl_cache_params cp = pl_cache_default_params;
-			cp.max_object_size = 64u * 1024u * 1024u;   // matches renderer shared cache contract
-			cp.max_total_size = 256u * 1024u * 1024u;   // matches renderer shared cache contract
-			pl_cache privateCache = pl_cache_create(&cp);
-			if (!privateCache)
+			VpWarmCacheMarker::SeedBackedPrivateCache priv(seedBlob);
+			std::vector<uint8_t>().swap(seedBlob);
+			if (!priv.cache || Cancelled())
 				return false;
-			struct CacheGuard
-			{
-				pl_cache c = nullptr;
-				~CacheGuard() { if (c) pl_cache_destroy(&c); }
-			} cacheGuard{ privateCache };
-			const std::vector<uint64_t> seedKeys = VpWarmCacheMarker::CollectShaderKeysFromBlob(seedBlob);
-			if (!Compile(privateCache) || Cancelled())
+			if (!Compile(priv.cache) || Cancelled())
 				return false;
 			const uint64_t markerKey = persistentKey.empty()
 				? 0
-				: VpWarmCacheMarker::WriteMarker(privateCache, "rebase", persistentKey);
-			VpWarmCacheMarker::SaveDeltaBlob(privateCache, seedKeys, markerKey, outBlob);
-			return !Cancelled() && !outBlob.empty();
+				: VpWarmCacheMarker::WriteMarkerWithExtraKeys(priv.cache, "rebase", persistentKey, priv.UsedSeedKeys());
+			VpWarmCacheMarker::SaveDeltaBlob(priv.cache, priv.SeedKeys(), markerKey, outBlob);
+			return !Cancelled() && (!outBlob.empty() || priv.UsedAnyShader());
 		}
 	};
 
@@ -564,6 +556,9 @@ namespace VpRebaseWarmup
 				{
 					if (context.cache && VpWarmCacheMarker::IsSatisfied(context.cache, "rebase", k.key))
 					{
+						Cancel();
+						if (activeWorker)
+							activeWorker->Invalidate(false);
 						RememberAdopted(k.key);
 						gate.NoteReady(k.key);
 					}
@@ -595,6 +590,9 @@ namespace VpRebaseWarmup
 				if (!k.key.empty() && adopted.count(k.key) == 0 && context.cache &&
 					VpWarmCacheMarker::IsSatisfied(context.cache, "rebase", k.key))
 				{
+					Cancel();
+					if (activeWorker)
+						activeWorker->Invalidate(false);
 					RememberAdopted(k.key);
 					gate.NoteReady(k.key);
 					DebugLog::Log("Re-base warm-up: %s already satisfied by shader cache; skipping background compile", k.label.c_str());

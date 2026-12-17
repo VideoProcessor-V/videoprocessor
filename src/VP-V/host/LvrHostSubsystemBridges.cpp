@@ -299,12 +299,13 @@ void VpvHostAccess::ImplState::NoteRepairTextureIdle(pl_gpu gpu)
 		debander.Release(gpu);
 		DebugLog::Log("VP deband: idle, textures released (%llu so far)", static_cast<unsigned long long>(debanderIdle.Releases()));
 	}
-	if (detailPulseIdle.Note(detailPulseRuns || vpvSettings.detailPulseStabilise, detailPulse.HoldsTextures(), now))
+	const bool textureRestoreSlotRuns = pipelineSlots.Runs(PipelineSlots::Id::RepairTextureRestore);
+	if (detailPulseIdle.Note(detailPulseRuns || (vpvSettings.detailPulseStabilise && textureRestoreSlotRuns), detailPulse.HoldsTextures(), now))
 	{
 		detailPulse.Release(gpu);
 		DebugLog::Log("Detail pulse stabilise: idle, textures released (%llu so far)", static_cast<unsigned long long>(detailPulseIdle.Releases()));
 	}
-	if (textureRestoreIdle.Note(textureRestoreRuns || vpvSettings.textureRestore, textureRestore.HoldsTextures(), now))
+	if (textureRestoreIdle.Note(textureRestoreRuns || (vpvSettings.textureRestore && textureRestoreSlotRuns), textureRestore.HoldsTextures(), now))
 	{
 		textureRestore.Release(gpu);
 		DebugLog::Log("Texture restore: idle, textures released (%llu so far)", static_cast<unsigned long long>(textureRestoreIdle.Releases()));
@@ -1224,7 +1225,8 @@ void VpvHostAccess::ImplState::PublishCustomShaderStatus()
 		activeCustomShaders,
 		pipelineSlots.OriginalPathway(),
 		&detailPulse.LastP11CropNote(),
-		&appliedTemporalDither
+		&appliedTemporalDither,
+		pipelineSlots.Runs(PipelineSlots::Id::RepairDeband)
 	};
 	Vpv::RendererHost::PublishCustomShaderStatus(h);
 	// Hooks that did not load or were disabled at runtime (the chain republishes on every change): shown, never log-only.

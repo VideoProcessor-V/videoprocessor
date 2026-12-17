@@ -286,6 +286,27 @@ namespace Vpv
 				return false;
 			}
 
+			// Atomically transforms `host`'s word under writeMutex_ ONLY if `host` already holds a slot
+			// (never inserts a new slot). Returns true if `host` was found and updated, false otherwise.
+			template<class Fn>
+			bool TransformIfPresent(const void* host, Fn&& fn)
+			{
+				if (!host)
+					return false;
+				std::lock_guard<std::mutex> lock(writeMutex_);
+				for (Slot& s : slots_)
+				{
+					if (s.key.load(std::memory_order_relaxed) == host)
+					{
+						const uint64_t cur = s.word.load(std::memory_order_relaxed);
+						const uint64_t next = fn(cur);
+						s.word.store(next, std::memory_order_release);
+						return true;
+					}
+				}
+				return false;
+			}
+
 			// Releases `host`'s slot if present. Returns true if a slot was released.
 			bool Remove(const void* host)
 			{

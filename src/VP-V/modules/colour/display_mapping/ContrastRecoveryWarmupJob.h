@@ -432,25 +432,12 @@ namespace VpContrastRecoveryWarmup
 			GpuAttribution::SuppressThreadScope attrSuppress;
 			if (Cancelled())
 				return false;
-			struct PrivateCache
-			{
-				pl_cache cache = nullptr;
-				PrivateCache()
-				{
-					pl_cache_params p = pl_cache_default_params;
-					p.max_object_size = 64u * 1024u * 1024u;   // matches renderer shared cache contract
-					p.max_total_size = 256u * 1024u * 1024u;   // matches renderer shared cache contract
-					cache = pl_cache_create(&p);
-				}
-				~PrivateCache() { pl_cache_destroy(&cache); }
-			} priv;   // declared before `owned`: destroyed after the device that used it
+			// Declared before `owned`: destroyed after the device that used it. Serves pre-existing
+			// shaders from `seedBlob` on demand while keeping WriteMarker strictly domain-isolated.
+			VpWarmCacheMarker::SeedBackedPrivateCache priv(seedBlob);
+			std::vector<uint8_t>().swap(seedBlob);
 			if (!priv.cache || Cancelled())
 				return false;
-			const std::vector<uint64_t> seedKeys = VpWarmCacheMarker::CollectShaderKeysFromBlob(seedBlob);
-			// Free the multi-MB shared-cache snapshot immediately after extracting pre-warm keys.
-			// Never pl_cache_load seedBlob into priv.cache: WriteMarker records all keys in priv.cache
-			// into the "contrast_recovery" VPVWARM1 marker, which must stay strictly domain-isolated.
-			std::vector<uint8_t>().swap(seedBlob);
 			Owned owned(*this);
 			if (!CreateDevice(owned, priv.cache) || Cancelled())
 				return false;
@@ -604,9 +591,9 @@ namespace VpContrastRecoveryWarmup
 			const std::string pkey = MakeKey(contract);
 			const uint64_t markerKey = pkey.empty()
 				? 0
-				: VpWarmCacheMarker::WriteMarker(priv.cache, "contrast_recovery", pkey);
-			VpWarmCacheMarker::SaveDeltaBlob(priv.cache, seedKeys, markerKey, blob);
-			return !Cancelled() && !blob.empty();
+				: VpWarmCacheMarker::WriteMarkerWithExtraKeys(priv.cache, "contrast_recovery", pkey, priv.UsedSeedKeys());
+			VpWarmCacheMarker::SaveDeltaBlob(priv.cache, priv.SeedKeys(), markerKey, blob);
+			return !Cancelled() && (!blob.empty() || priv.UsedAnyShader());
 		}
 	};
 
@@ -843,6 +830,9 @@ namespace VpContrastRecoveryWarmup
 				{
 					if (VpWarmCacheMarker::IsSatisfied(context.cache, "contrast_recovery", key))
 					{
+						Cancel();
+						if (activeWorker)
+							activeWorker->Invalidate(false);
 						RememberAdopted(key);
 						gate.NoteReady(key);
 						retry = false;

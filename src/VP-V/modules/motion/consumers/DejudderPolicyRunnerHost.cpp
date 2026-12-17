@@ -311,8 +311,13 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 		VpMotion::SyncPolicyMotionWarpRelease(outcome, [&](const FallbackCatalog::Decision& d) { SyncFallback(d); });
 		if (outcome == VpMotion::DecisionOutcome::ReleaseBranch && dejudder)
 		{
+			const bool preserveCacheForRepeatReuse =
+				vpvSettings.repeatRenderReuse &&
+				!pipelineSlots.OriginalPathway() &&
+				pipelineSlots.Runs(PipelineSlots::Id::OutputPresentation);
 			Vpv::Dejudder::ReleaseIdleConsumers(this, d3d11 ? d3d11->gpu : nullptr, dejudderExtras, frameInterpolator,
-				dejudderNextTextures, dejudderRgbScratch, dejudderAheadTextures, dejudderAhead);
+				dejudderNextTextures, dejudderRgbScratch, dejudderAheadTextures, dejudderAhead,
+				preserveCacheForRepeatReuse);
 			vectorEstimate.motionLifecycle.OnConsumersIdled(this);   // Vector Engine Phase 1: atomic VramUsers + active_ demotion
 			// Owner decision (2026-12-08) + Bug hunt 3 F4: keep the idle hiccup-repair matcher loaded so
 			// mid-playback teardown/recreate never causes stutter; ReleaseIdleConsumers already freed heavy

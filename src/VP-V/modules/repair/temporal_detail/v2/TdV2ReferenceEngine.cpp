@@ -1665,8 +1665,8 @@ namespace TdV2
 
 		// Precompute unpooled per-cell own-moment diagonal E_cell[(cur_b - ref_{k,b})^2] across ALL 3 bands
 		// (1:1 with GPU cell_stats) for the derived 3-sigma (kHuberKneeSq = 9.0) variance-homogeneity neighbor gate
-		// during spatial pooling (L 5x5, M 3x3, H 3x3), preventing high-variance edge/highlight/Overlay neighbors
-		// from polluting quiet/dark center cells across every pooled band.
+		// during spatial pooling on Band L (5x5) and Band H (3x3, b != 1), preventing high-variance edge/highlight
+		// neighbors from polluting quiet/dark center cells while preserving Band M's full 3x3 cross-band support.
 		std::array<std::vector<std::array<double, kMaxBlendRefs>>, 3> cellOwnDiag;
 		std::array<std::vector<uint8_t>, 3> cellOwnHasSamples;
 		for (int b = 0; b < 3; ++b)

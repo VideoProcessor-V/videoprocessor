@@ -76,6 +76,7 @@ namespace Vpv
 
 			const char* Name() const override { return kName; }
 			void OnLifecycle(RE::LifecycleFacts&) override;
+			void OnOriginalPathwayRenderDrain(const void* host) override;
 			void OnIngress(RE::IngressContext&) override;
 			void OnQueue(const RE::QueueFacts&) override;
 			bool OnFrame(RE::FrameContext&) override;
@@ -136,8 +137,8 @@ namespace Vpv
 			// (TimingFeed noted / notedMsSum / lastNotedMs, the status line and Ctrl+Alt+D) and never feeds the regulator, so nothing is shed; Act
 			// feeds it as before (AnalysisLane::OnFrameTiming: the regulator sheds). The owner decides the regulator's role; until then Observe.
 			enum class RegulatorGate { Observe, Act };
-			void SetRegulatorGate(RegulatorGate gate) { regulatorGate_.store(gate == RegulatorGate::Act, std::memory_order_relaxed); }
-			RegulatorGate GetRegulatorGate() const { return regulatorGate_.load(std::memory_order_relaxed) ? RegulatorGate::Act : RegulatorGate::Observe; }
+			void SetRegulatorGate(RegulatorGate gate);
+			RegulatorGate GetRegulatorGate() const { return regulatorGate_.load(std::memory_order_acquire) ? RegulatorGate::Act : RegulatorGate::Observe; }
 			TimingFeed TimingFeedOf(const void* host) const;
 			// The regulator's input (render thread, once per frame, any time before the next Begin): the render-only time of frame `seq` that the HOST
 			// measured (the PassTimers render span, not the module's Begin..AfterRender clock). Slack = the measured source period - renderOnlyMs,
@@ -394,6 +395,7 @@ namespace Vpv
 			void PlanNoLaneGpu(const void* host);
 			void RecordRenderTid(const void* host);
 			uint32_t RenderTidOf(const void* host) const;
+			void DrainPendingReconcile(const void* host);
 			// QKP B: the queue window of this Begin (derived before the memo seal, published to the board); the board is read by any thread.
 			void DeriveMemoWindow(const void* host, const std::shared_ptr<MemoHost>& mh, uint64_t seq, const std::shared_ptr<HostState>& st, bool sampleTiming = true);
 		public:

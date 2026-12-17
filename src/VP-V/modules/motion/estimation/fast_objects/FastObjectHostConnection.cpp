@@ -602,10 +602,14 @@ namespace FastObjects
 			bool haveP7 = false;
 			CameraModel::CameraMotion p7Rec;
 			{
-				const VpSkeleton::AcquireResult r7 = memo->HasOwnerFill(
-					VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu)
-					? memo->Acquire(VpSkeleton::kP7CameraFit, seqTo, VpSkeleton::AcquireForm::Cpu)
-					: memo->TryReadPublishedCpu(VpSkeleton::kP7CameraFit, seqTo);
+				VpSkeleton::AcquireResult r7 = memo->TryReadPublishedCpu(VpSkeleton::kP7CameraFit, seqTo);
+				if (!r7.Ok() &&
+					!memo->Released(seqTo) &&
+					!memo->AheadOfSeal(seqTo) &&
+					memo->HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu))
+				{
+					r7 = memo->Acquire(VpSkeleton::kP7CameraFit, seqTo, VpSkeleton::AcquireForm::Cpu);
+				}
 				if (r7.Ok() && r7.cpu != nullptr && r7.cpuBytes > 0u)
 					haveP7 = CameraLink::DecodeRecordPod(r7.cpu, r7.cpuBytes, p7Rec, /*withBlocks=*/true);
 			}
@@ -613,8 +617,15 @@ namespace FastObjects
 			bool haveP9 = false;
 			CameraModel::CameraMotion p9Rec;
 			{
-				const VpSkeleton::AcquireResult r9 = memo->Acquire(
-					VpSkeleton::kP9CameraSmoothed, seqTo, VpSkeleton::AcquireForm::Cpu);
+				VpSkeleton::AcquireResult r9 = memo->TryReadPublishedCpu(VpSkeleton::kP9CameraSmoothed, seqTo);
+				if (!r9.Ok() &&
+					!memo->Released(seqTo) &&
+					!memo->AheadOfSeal(seqTo) &&
+					memo->HasOwnerFill(VpSkeleton::kP9CameraSmoothed, VpSkeleton::AcquireForm::Cpu) &&
+					(haveP7 || memo->HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu)))
+				{
+					r9 = memo->Acquire(VpSkeleton::kP9CameraSmoothed, seqTo, VpSkeleton::AcquireForm::Cpu);
+				}
 				if (r9.Ok() && r9.cpu != nullptr && r9.cpuBytes > 0u)
 					haveP9 = CameraLink::DecodeSmoothedPod(r9.cpu, r9.cpuBytes, p9Rec);
 			}

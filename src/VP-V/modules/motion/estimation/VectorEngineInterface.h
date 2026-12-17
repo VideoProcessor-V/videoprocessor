@@ -328,6 +328,17 @@ namespace VpMotion
 			}
 			return ReadP2RecordOf(*engine, to, out, why);
 		}
+		// Non-mutating check for optional CPU P2 readers (e.g. FocusMapFill): true iff `host` currently
+		// has a bound P2 pair store with active continuity generation (> 0). Runs under the directory lock
+		// in VectorEngine.cpp so no raw IVectorEngine* escapes across threads.
+		virtual bool P2PairsActive(const void* host)
+		{
+			IVectorEngine* engine = EngineFor(host);
+			if (engine == nullptr)
+				return false;
+			const VpMotion::P2View pairs = engine->P2Pairs();
+			return pairs.Bound() && pairs.Generation() > 0;
+		}
 	};
 
 	struct EstimateContext

@@ -39,6 +39,10 @@ namespace Vpv
 			virtual ~ISkeletonModule() = default;
 			virtual const char* Name() const = 0;
 			virtual void OnLifecycle(RE::LifecycleFacts&) {}
+			// Render-thread drain hook for GPU / D3D11 resource releases deferred by off-render-thread
+			// SettingsApplied(code != 0) (live VP-V -> Original switch). Invoked on the render thread
+			// even while OriginalPathway(host) is true (HIGH-1).
+			virtual void OnOriginalPathwayRenderDrain(const void* /*host*/) {}
 			virtual void OnSettingsLoad(RE::SettingsLoadContext&) {}
 			virtual void OnIngress(RE::IngressContext&) {}
 			virtual void OnQueue(const RE::QueueFacts&) {}
@@ -136,6 +140,18 @@ namespace Vpv
 			// worker "hub" yet), so it is not the display.
 			uint32_t PathwayRefusals() const { return pathwayRefusals_.load(std::memory_order_relaxed); }
 
+			// HIGH-1: off-render-thread SettingsApplied(code != 0) defers pl_gpu / D3D11 resource release to
+			// the render thread via this lock-free pending-drain bit so Original-pathway frames cost a single
+			// atomic load in steady state while still draining deferred GPU releases on the next render tick.
+			void NotePendingOriginalDrain(const void* host);
+			bool AnyPendingOriginalDrain() const noexcept
+			{
+				return pendingDrainCount_.load(std::memory_order_acquire) != 0u
+					|| pendingDrainOverflow_.load(std::memory_order_acquire) != 0u;
+			}
+			bool HasPendingOriginalDrain(const void* host) const noexcept;
+			void DrainOriginalPathwayRenderThread(const void* host);
+
 			void OnLifecycle(RE::LifecycleFacts&) override;
 			void OnSettingsLoad(RE::SettingsLoadContext&) override;
 			void OnIngress(RE::IngressContext&) override;
@@ -151,7 +167,9 @@ namespace Vpv
 			mutable std::mutex hostsMutex_;
 			std::map<const void*, HostState> hosts_;
 			std::atomic<uint32_t> pathwayRefusals_{ 0 };
-			HostAtomicWordSlots<16> pathway_;   // PHASE 1 / COR-10: packed {fixBits:0..31, fixPublished:32, original:33} (lock-free readers, zero shared_ptr spinlock)
+			std::atomic<uint32_t> pendingDrainCount_{ 0 };
+			std::atomic<uint32_t> pendingDrainOverflow_{ 0 };
+			HostAtomicWordSlots<16> pathway_;   // PHASE 1 / COR-10: packed {fixBits:0..31, fixPublished:32, original:33, pendingDrain:34} (lock-free readers, zero shared_ptr spinlock)
 		};
 
 		// Registers the hub with the hook layer exactly once (idempotent). Called by the

@@ -18,8 +18,8 @@ Counts: R 34, X 3, N 1, NP 35.
 | **P5** p5_monitor_tiles | - | SourceResolutionMonitor.h | (no inputs) | - | |
 | **P6** p6_entrance_ahead | - | RebaseOwnerFills.cpp | P0 | R | RebaseOwnerFills.cpp:738 |
 |  |  |  | P3 | R | RebaseOwnerFills.cpp:756 |
-| **P7** p7_camera_fit | L-B6 | CameraExtension.cpp<br>CameraFitWorker.cpp<br>CameraLinkCore.cpp<br>PairGlobalFill.h | P4 | R | CameraExtension.cpp:211; CameraExtension.cpp:217 / scene product = U7 on two P4 records acquired through the memo (SkeletonModule::SceneOf) |
-|  |  |  | P2 (undeclared) | X | outside-acquire: CameraExtension.cpp:290; CameraExtension.cpp:590; CameraExtension.cpp:606 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
+| **P7** p7_camera_fit | L-B6 | CameraExtension.cpp<br>CameraFitWorker.cpp<br>CameraLinkCore.cpp<br>PairGlobalFill.h | P4 | R | CameraExtension.cpp:229; CameraExtension.cpp:235 / scene product = U7 on two P4 records acquired through the memo (SkeletonModule::SceneOf) |
+|  |  |  | P2 (undeclared) | X | outside-acquire: CameraExtension.cpp:308; CameraExtension.cpp:651; CameraExtension.cpp:667 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
 | **P8** p8_camera_labels | L-B6 | CameraLabelFill.cpp | P7 | R | CameraLabelFill.cpp:44; CameraLabelFill.cpp:107 / the record (with its blocks) is decoded from the P7 slot (CameraLabelFill::ReadP7Record -> CameraLink::ReadP7Slot); no ICameraLink record call, no pool |
 |  |  |  | P7f | R | CameraLabelFill.cpp:45; CameraLabelFill.cpp:81 |
 | **P9** p9_camera_smoothed (variants, short-queue P7) | L-B4 | CameraSmoother.cpp | P7 lead2 | R | CameraSmoother.cpp:431; CameraSmoother.cpp:659 |
@@ -63,9 +63,9 @@ Counts: R 34, X 3, N 1, NP 35.
 | **P10g** grain.level | L-B2 | GrainLevelGpu.h | P10 | R | GrainLevelGpu.h:995 |
 |  |  |  | P13 | R | GrainLevelGpu.h:951 |
 | **P7g** p7g_camera_guide | L-B6 | GuideLaneJob.cpp<br>GuidanceScheduler.cpp<br>GuidanceContext.h<br>CameraExtension.cpp | P7 | R | GuideLaneJob.cpp:16; GuideLaneJob.cpp:17 / camera(N) and its on-time verdict come from the P7 slot (CameraLink::ReadP7Slot / OnTimeVerdictOfSlot): GuidanceScheduler JudgeSlot / ReadP7Reason, GuideLaneJob::OnFitDone, the GuidanceContext.h provider |
-|  |  |  | P4 | R | CameraExtension.cpp:211; CameraExtension.cpp:217 / P4 scene facts through the scene product (SceneGroupOf on the render thread, AcquireScene on the camera worker; MUST-9) |
-| **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:3324 |
-|  |  |  | P11 | R | CodingEvidence.cpp:1394; SkeletonModule.cpp:3348 |
+|  |  |  | P4 | R | CameraExtension.cpp:229; CameraExtension.cpp:235 / P4 scene facts through the scene product (SceneGroupOf on the render thread, AcquireScene on the camera worker; MUST-9) |
+| **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:3405 |
+|  |  |  | P11 | R | CodingEvidence.cpp:1394; SkeletonModule.cpp:3429 |
 |  |  |  | P13 | R | SkeletonModule.cpp:410 |
 | **P15** quality_pattern (variants, short-queue P15c) | L-B5 | - | P16 lead1,lead2 | NP | no production producer; flag ViewIsActual: C9b |
 |  |  |  | P15 lag1 | NP | no production producer |

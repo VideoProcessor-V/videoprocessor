@@ -682,6 +682,11 @@ namespace Vpv
 						y1 = ay1;
 						return true;
 					};
+					focus.p2Expected = [focusHost]() -> bool {
+						VpMotion::IVectorEngineDirectory* dir =
+							static_cast<VpMotion::IVectorEngineDirectory*>(RendererExtension::Query(VpMotion::kVectorEngineQueryId));
+						return dir != nullptr && dir->P2PairsActive(focusHost);
+					};
 					const VpSkeleton::SkeletonMemo::Registration r =
 						memo->ReplaceOwnerFill(VpSkeleton::kFocusMap, VpSkeleton::AcquireForm::Cpu, FocusMap::kUnitPath, FocusMap::MakeOwnerFill(focus));
 					focusRegistered = r == VpSkeleton::SkeletonMemo::Registration::Registered || r == VpSkeleton::SkeletonMemo::Registration::Replaced;
@@ -823,6 +828,7 @@ namespace Vpv
 			std::atomic<bool> active{ false };
 			std::atomic<bool> reporting{ false };   // off, but an invalid key is being shown
 			std::atomic<bool> faceWanted{ false };  // any-thread snapshot of settings.FaceWanted() (IExternalDemand::FaceMaskWantedOf)
+			std::atomic<bool> tapRingWanted{ false };  // any-thread snapshot of settings.TapRingWanted() (SyncChromaAheadDemand)
 			std::atomic<uint32_t> settingsGen{ 1 };
 			bool sealHooked = false;
 			bool sealLateHook = false;
@@ -1308,6 +1314,12 @@ namespace Vpv
 				{
 					old->threads.Stop();   // joined here first: the workers call the lane's ahead sinks, so nothing may reassign them yet
 					st.oldBundleJobsJoined = true;
+					// Clear dispatcher lane/P13 pointers BEFORE destroying `old` so dispatcher->m_lane never dangles.
+					if (st.dispatcher)
+					{
+						st.dispatcher->SetLane(nullptr);
+						st.dispatcher->SetP13Lookup(nullptr);
+					}
 					VpSkeleton::UnbindLaneFromMemo(old->lane, *old->memo);   // L-CORE: on the render thread, after the join
 				}
 			}
@@ -1551,6 +1563,19 @@ namespace Vpv
 			std::shared_ptr<MemoHost> memo;                      // std::atomic_load / atomic_store
 			std::shared_ptr<const IExternalDemand::SealObserver> sealObserver;          // X2 (P-04): null = 0 callbacks, 0 allocs
 			std::shared_ptr<const IExternalDemand::ExternalLiveFill> externalLiveFill;  // X2 (P-04): null = declined
+			// Deferred off-render-thread SettingsApplied staging so pl_gpu teardown/rebuild never runs off the render thread.
+			struct PendingSettingsReconcile
+			{
+				bool pending = false;
+				int originalFlag = -1;
+				bool hasApplied = false;
+				Settings applied;
+				bool refreshFile = false;
+				double lookAheadWalk = -1.0;
+			};
+			std::atomic<bool> pendingReconcileFlag{ false };
+			std::mutex pendingReconcileMutex;
+			PendingSettingsReconcile pendingReconcile;
 		};
 
 		namespace
@@ -1752,6 +1777,38 @@ namespace Vpv
 			if (const std::shared_ptr<HostRecord> rec = records_.Find(host))
 				return rec->renderTid.load(std::memory_order_acquire);
 			return 0u;
+		}
+
+		void SkeletonModule::DrainPendingReconcile(const void* host)
+		{
+			if (!host)
+				return;
+			const std::shared_ptr<HostRecord> rec = records_.Find(host);
+			if (!rec || !rec->pendingReconcileFlag.load(std::memory_order_acquire))
+				return;
+			HostRecord::PendingSettingsReconcile pending;
+			{
+				std::lock_guard<std::mutex> lock(rec->pendingReconcileMutex);
+				if (!rec->pendingReconcile.pending)
+				{
+					rec->pendingReconcileFlag.store(false, std::memory_order_release);
+					return;
+				}
+				pending = std::move(rec->pendingReconcile);
+				rec->pendingReconcile = HostRecord::PendingSettingsReconcile();
+				rec->pendingReconcileFlag.store(false, std::memory_order_release);
+			}
+			Reconcile(host, pending.originalFlag, true,
+				pending.hasApplied ? &pending.applied : nullptr, pending.refreshFile);
+			PublishLookAheadWalk(host, pending.lookAheadWalk);
+		}
+
+		void SkeletonModule::OnOriginalPathwayRenderDrain(const void* host)
+		{
+			if (!host)
+				return;
+			RecordRenderTid(host);
+			DrainPendingReconcile(host);
 		}
 
 		void SkeletonModule::MergeAtomicBits(std::atomic<uint64_t>& bits, const std::function<void(QueueShape&)>& set)
@@ -2217,6 +2274,16 @@ namespace Vpv
 			const std::shared_ptr<Bundle> b = st ? std::atomic_load(&st->bundle) : nullptr;
 			return b && b->threads.Running();
 		}
+		void SkeletonModule::SetRegulatorGate(RegulatorGate gate)
+		{
+			const bool act = gate == RegulatorGate::Act;
+			regulatorGate_.store(act, std::memory_order_release);
+			records_.ForEach([act](const void*, const std::shared_ptr<HostRecord>& rec) {
+				if (const std::shared_ptr<HostState> st = std::atomic_load(&rec->lane))
+					if (const std::shared_ptr<Bundle> b = std::atomic_load(&st->bundle))
+						b->lane.SetRegulatorSheddingEnabled(act);
+			});
+		}
 		SkeletonModule::TimingFeed SkeletonModule::TimingFeedOf(const void* host) const
 		{
 			const std::shared_ptr<HostState> st = LaneStateOf(host);
@@ -2307,8 +2374,76 @@ namespace Vpv
 				}
 				break;
 			case RE::Lifecycle::SettingsApplied:
+			{
 				PublishLookAheadWalk(f.host, f.value);   // the host passes the motion look-ahead depth (frames) here: the one queue term it delivers
 				NotePathway(f.host, f.code != 0 ? 1 : 0);   // 15c-c8: kept for the demand-driven reconciles (never a raise in Original)
+				const uint32_t rtid = RenderTidOf(f.host);
+				const uint32_t curTid = static_cast<uint32_t>(GetCurrentThreadId());
+				if (rtid != 0u && curTid != rtid)
+				{
+					// Off-render-thread SettingsApplied: stage and defer Reconcile (and any pl_gpu teardown/rebuild)
+					// to the render thread's next Begin/Entrance/AfterRender (or drop cleanly on GpuReleased/Shutdown).
+					if (const std::shared_ptr<HostRecord> rec = RecordOf(f.host, true))
+					{
+						{
+							std::lock_guard<std::mutex> lock(rec->pendingReconcileMutex);
+							rec->pendingReconcile.pending = true;
+							rec->pendingReconcile.originalFlag = f.code != 0 ? 1 : 0;
+							rec->pendingReconcile.lookAheadWalk = f.value;
+							if (const RE::AppliedVpvSections* sections = static_cast<const RE::AppliedVpvSections*>(f.appliedSections))
+							{
+								rec->pendingReconcile.hasApplied = true;
+								rec->pendingReconcile.applied = Skeleton::ParseSection(sections->skeleton);
+								rec->pendingReconcile.refreshFile = false;
+							}
+							else
+							{
+								rec->pendingReconcile.hasApplied = false;
+								rec->pendingReconcile.applied = Settings();
+								rec->pendingReconcile.refreshFile = true;
+							}
+							rec->pendingReconcileFlag.store(true, std::memory_order_release);
+						}
+						if (f.code != 0)
+						{
+							// HIGH-1: Live VP-V -> Original off the render thread: immediately step down CPU workers,
+							// taps, face producer, and store/seal demand (zero pl_gpu calls), while deferring pl_gpu
+							// teardown (SkeletonGpuDispatcher + OwnerGpuDevice) to OnOriginalPathwayRenderDrain.
+							VpFrameAnalysis::SourceFrameTap::SetStoreDemand(f.host, false, std::string());
+							Resync::ResyncExtension::SetSealDemand(f.host, false, false);
+							if (const std::shared_ptr<Vpv::Capture::HostEntry> capture = Vpv::Capture::Find(f.host))
+							{
+								capture->sourceRing.SetChromaAheadWanted(false);
+								capture->sourceRing.SetWanted(false);
+							}
+							if (const std::shared_ptr<VpSkeleton::ISourceRingFeed> feed = VpSkeleton::SourceRingFeeds::Find(f.host))
+							{
+								feed->SetChromaAheadWanted(false);
+								if (auto* ring = dynamic_cast<Vpv::Capture::SourceRing*>(feed.get()))
+									ring->SetWanted(false);
+							}
+							VpFrameAnalysis::SourceFrameTap::Unregister(f.host);
+							VpFrameAnalysis::SourceFrameTap::Unregister(f.host, FaceMask::kTapSinkName);
+							if (const std::shared_ptr<HostState> st = std::atomic_load(&rec->lane))
+							{
+								st->active.store(false, std::memory_order_release);
+								st->reporting.store(false, std::memory_order_release);
+								st->faceWanted.store(false, std::memory_order_release);
+								st->tapRingWanted.store(false, std::memory_order_release);
+								st->chromaAheadActive.store(false, std::memory_order_release);
+								if (std::shared_ptr<FaceMask::Producer> prevFace =
+									std::atomic_exchange(&st->face, std::shared_ptr<FaceMask::Producer>()))
+								{
+									FaceMask::Retire(std::move(prevFace));
+								}
+								if (const std::shared_ptr<Bundle> b = std::atomic_load(&st->bundle))
+									b->threads.Stop();
+							}
+							Hub::ExtensionHub::Instance().NotePendingOriginalDrain(f.host);
+						}
+					}
+					break;
+				}
 				if (const RE::AppliedVpvSections* sections = static_cast<const RE::AppliedVpvSections*>(f.appliedSections))
 				{
 					// CORE-3: the renderer's own [vpv.skeleton] values, not a re-read of the file; cached for every later reconcile.
@@ -2319,6 +2454,7 @@ namespace Vpv
 					Reconcile(f.host, f.code != 0 ? 1 : 0, true, nullptr, true);   // no sections delivered: the file fallback, read once
 				PublishLookAheadWalk(f.host, f.value);   // change-only CAS no-op normally; preserves f.value if Reconcile recycled a dead-renderer HostState
 				break;
+			}
 			case RE::Lifecycle::QueueDepth:
 			{
 				// The render-ahead term (the host's one generic call at the render-ahead plan block, every planned frame): frames the plan keeps ahead
@@ -2351,6 +2487,11 @@ namespace Vpv
 					const std::shared_ptr<HostRecord> rec = records_.Find(f.host);
 					if (rec)
 					{
+						{
+							std::lock_guard<std::mutex> lock(rec->pendingReconcileMutex);
+							rec->pendingReconcile = HostRecord::PendingSettingsReconcile();
+							rec->pendingReconcileFlag.store(false, std::memory_order_release);
+						}
 						// P-04 strict 4-step teardown order (FIX3-D7):
 						// Step 1: clear plGpu and X2 hooks FIRST so no concurrent off-thread MemoHostOf can attach the dying pl_gpu
 						// and no seal observer / live fill can fire during teardown.
@@ -2411,6 +2552,17 @@ namespace Vpv
 			{
 				// A new renderer at the address of one that died without GpuReleased (a failed device create):
 				// the old state's seal hooks, tap and lane belong to the dead one.
+				// LOW-1: drop the recycled state's FrameSeal provider & subscriber before tearing down so dead
+				// weak-ptr entries never duplicate across startup / address-reuse cycles.
+				if (st->sealHooked)
+				{
+					if (const std::shared_ptr<Resync::HostResync> hr = Resync::ResyncExtension::LookupFor(host))
+					{
+						hr->seal.RemoveProvider(kName);
+						hr->seal.Unsubscribe(kName);
+					}
+					st->sealHooked = false;
+				}
 				// P-04: NEVER call records_.Remove(host, true) here — rec may already hold the newly recycled
 				// renderer's plGpu, d3d11Device, renderTid, queueBits, and MemoHost from GpuCreated.
 				Teardown(st, false, false);   // the dead renderer's device objects are not ours to destroy
@@ -2567,6 +2719,7 @@ namespace Vpv
 			}
 			st->settings = s;
 			st->faceWanted.store(s.FaceWanted(), std::memory_order_release);
+			st->tapRingWanted.store(s.TapRingWanted(), std::memory_order_release);
 			st->laneRaise = laneRaise;               // 15c-c8 + W23-4p: before UpdateDispatcher
 			st->raisedWantsGpu = raisedWantsGpu;
 			st->configuredLaneMode = configuredMode;
@@ -2591,7 +2744,11 @@ namespace Vpv
 				{
 					VpSeal::FrameSeal* seal = &hr->seal;
 					const std::weak_ptr<HostState> weak = st;
-					st->sealLateHook = seal->Seals() > 0;   // added after the first frame: bound at the next era
+					// HIGH-3b: SkeletonModule binds seal->Current() directly in Begin() and never calls Indicator::Register,
+					// so its era-change hook passes registersIndicatorReaders = false (never trips false resync_seal).
+					// A demand-raised analysis_lane=off activation after Frame 1 also does not latch sealLateHook.
+					const bool demandRaised = !st->laneRaise.empty();
+					st->sealLateHook = !demandRaised && seal->Seals() > 0;   // explicitly switched on after the first frame: shown
 					seal->AddProvider(kName, [weak, this, host](const std::shared_ptr<VpIndicator::Indicator>& ind) {
 						if (const std::shared_ptr<HostState> s2 = weak.lock())
 						{
@@ -2616,7 +2773,7 @@ namespace Vpv
 								VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(host);
 							}
 						}
-					});
+					}, /*registersIndicatorReaders=*/false);
 					seal->Subscribe(kName, [weak](const std::shared_ptr<VpIndicator::Indicator>&, uint64_t seq, VpIndicator::CounterMask changed) {
 						if (const std::shared_ptr<HostState> s2 = weak.lock())
 							if (const std::shared_ptr<Bundle> b = std::atomic_load(&s2->bundle))
@@ -2730,6 +2887,7 @@ namespace Vpv
 			st->active.store(false, std::memory_order_release);
 			st->reporting.store(false, std::memory_order_release);
 			st->faceWanted.store(false, std::memory_order_release);
+			st->tapRingWanted.store(false, std::memory_order_release);
 			if (st->activeRenderSeq != 0)
 			{
 				if (const std::shared_ptr<Bundle> b = std::atomic_load(&st->bundle))
@@ -2922,7 +3080,7 @@ namespace Vpv
 			const bool pathwayDisallows = originalOrOff ||
 				Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host) ||
 				RecordedPathway(host) == 1 ||
-				(st && st->active.load(std::memory_order_acquire) && !st->settings.TapRingWanted());
+				(st && st->active.load(std::memory_order_acquire) && !st->tapRingWanted.load(std::memory_order_acquire));
 			const bool captureDisallows = (capture != nullptr) && !capture->sourceRing.Wanted();
 			const bool ringWanted = capture ? capture->sourceRing.Wanted() : (feed != nullptr);
 			if (pathwayDisallows || captureDisallows || !ringWanted)
@@ -3298,7 +3456,7 @@ namespace Vpv
 			if (!st || !st->active.load(std::memory_order_acquire) || seq == 0)
 				return out;
 			const std::shared_ptr<Bundle> b = std::atomic_load(&st->bundle);
-			if (!b || !b->wiring.dispatcher)
+			if (!b || !b->wiring.dispatcher || !st->dispatcher || b->wiring.dispatcher != st->dispatcher.get())
 				return out;
 			const SkeletonGpuDispatcher* disp = b->wiring.dispatcher;
 			const int w = static_cast<int>(b->dims.width);
@@ -3691,6 +3849,46 @@ namespace Vpv
 				return run;
 			}
 
+			// HIGH-3c: Thread-safe, non-mutating check whether `targetSeq` has either a published/cached P4 record
+			// or an available P1/source frame from which P4 can be computed, so SceneFactsFor never invokes
+			// memo->Acquire(kP4SourceStats, droppedSeq, Cpu) across a backlog-flush gap and poisons kP1HalfLuma / kP4SourceStats
+			// with OwnerDeclined.
+			bool HasP4OrSource(const Bundle& bundle, uint64_t targetSeq)
+			{
+				if (targetSeq == 0)
+					return false;
+				if (bundle.memo && bundle.memo->HasReadyCpu(VpSkeleton::kP4SourceStats, targetSeq))
+					return true;
+				const std::shared_ptr<VpSkeleton::LaneState> ls = bundle.lane.State();
+				if (ls)
+				{
+					if (ls->table)
+					{
+						if (const VpSkeleton::SlotSet* s4 = ls->table->Find(VpSkeleton::kP4SourceStats))
+							if (s4->PublishedViewOf(targetSeq).present)
+								return true;
+						if (const VpSkeleton::SlotSet* s1 = ls->table->Find(VpSkeleton::kP1HalfLuma))
+							if (s1->PublishedViewOf(targetSeq).present)
+								return true;
+					}
+					if (ls->ring && ls->ring->Find(targetSeq, nullptr))
+						return true;
+				}
+				if (bundle.memo && bundle.memo->HasReadyCpu(VpSkeleton::kP1HalfLuma, targetSeq))
+					return true;
+				if (const std::shared_ptr<const VpSkeleton::CarriedCpuCache> carried = bundle.lane.CarriedCpu())
+				{
+					const VpIndicator::Indicator* ind = ls ? ls->indicator : nullptr;
+					const size_t p4Bytes = bundle.lane.CpuBytesOf(VpSkeleton::kP4SourceStats);
+					if (p4Bytes > 0 && carried->Find(VpSkeleton::kP4SourceStats, targetSeq, p4Bytes, ind))
+						return true;
+					const size_t p1Bytes = bundle.lane.CpuBytesOf(VpSkeleton::kP1HalfLuma);
+					if (p1Bytes > 0 && carried->Find(VpSkeleton::kP1HalfLuma, targetSeq, p1Bytes, ind))
+						return true;
+				}
+				return false;
+			}
+
 			// SceneFactsOf's body; `done` (may be nullptr) gets the frames whose confirmed sequence verdict arrived in this call.
 			// `ahead` (GF-P2a S2b): `seq` is ahead of the render seal (SkeletonMemo::AheadOfSeal). Its fade run is folded as usual and kept in
 			// the AHEAD ring (sceneRunsAhead, C1), never in sceneRuns: an ahead frame 8+ out would overwrite the render frames' entries, and
@@ -3718,7 +3916,26 @@ namespace Vpv
 					while (first > 1 && seq - first < kScenePrimeFrames && bundle.memo->AheadOfSeal(first - 1))
 						--first;
 					for (uint64_t s = first; s + 1 < seq; ++s)
-						(void)bundle.memo->Acquire(VpSkeleton::kP4SourceStats, s, VpSkeleton::AcquireForm::Cpu);   // the record stays in its slot / spot
+						if (HasP4OrSource(bundle, s))
+							(void)bundle.memo->Acquire(VpSkeleton::kP4SourceStats, s, VpSkeleton::AcquireForm::Cpu);   // the record stays in its slot / spot
+				}
+				// HIGH-3c: verify both `seq` and `seq - 1` have source/P1/P4 before Acquire so a dropped frame across a
+				// backlog-flush gap returns cleanly (counted as sceneNotReady by Begin) instead of latching OwnerDeclined.
+				if (!HasP4OrSource(bundle, seq))
+				{
+					VpSkeleton::AcquireCause admitCause = VpSkeleton::AcquireCause::None;
+					out.why = !bundle.memo->CheckAheadAdmitted(VpSkeleton::kP4SourceStats, seq, admitCause)
+						? VpSkeleton::Token(admitCause)
+						: "source frame dropped or unavailable";
+					return false;
+				}
+				if (!HasP4OrSource(bundle, seq - 1))
+				{
+					VpSkeleton::AcquireCause admitCause = VpSkeleton::AcquireCause::None;
+					out.why = !bundle.memo->CheckAheadAdmitted(VpSkeleton::kP4SourceStats, seq - 1, admitCause)
+						? VpSkeleton::Token(admitCause)
+						: "previous frame dropped or unavailable";
+					return false;
 				}
 				const VpSkeleton::AcquireResult cur = bundle.memo->Acquire(VpSkeleton::kP4SourceStats, seq, VpSkeleton::AcquireForm::Cpu);
 				const VpSkeleton::AcquireResult prev = bundle.memo->Acquire(VpSkeleton::kP4SourceStats, seq - 1, VpSkeleton::AcquireForm::Cpu);
@@ -4825,16 +5042,68 @@ namespace Vpv
 				// P5a's CollectAhead call site: the input queue's size is the lane lead (frames queued ahead of the render). Inert off.
 				if (c.phaseData != nullptr)
 				{
+					const RE::QueueView& view = *static_cast<const RE::QueueView*>(c.phaseData);
 					const std::shared_ptr<HostRecord> rec = records_.Find(c.host);
 					const std::shared_ptr<HostState> q = rec ? std::atomic_load(&rec->lane) : nullptr;
 					if (q && q->active.load(std::memory_order_acquire))
-						OnCollectAhead(*q, *static_cast<const RE::QueueView*>(c.phaseData));
+						OnCollectAhead(*q, view);
 					else if (const std::shared_ptr<MemoHost> mhq = rec ? std::atomic_load(&rec->memo) : nullptr)
 					{
 						// QKP B: a memo-only host delivers the lane lead term too (its window needs L).
-						const RE::QueueView& view = *static_cast<const RE::QueueView*>(c.phaseData);
 						const uint8_t size = view.size > 255u ? uint8_t(255) : uint8_t(view.size);
 						PublishLaneLead(c.host, double(LowestLeadSample(mhq->leadMutex, mhq->leadWindow, nowUs_(), size)));
+					}
+					// Pre-Begin initial window publication (render thread — single writer with Begin/DeriveMemoWindow):
+					// MotionAhead::CollectQueueAhead raises CollectAhead and immediately calls SourceRing::Feed()
+					// BEFORE Frame 1's Begin -> DeriveMemoWindow has ever run. Publish the derived initial window
+					// once while the ring's board has no Begin window yet so Frame 1's pre-Begin Feed sizes cleanly
+					// without permanently latching SourceRing::stats_.noWindow -> skeleton_tap_source.
+					const uint32_t rtid = RenderTidOf(c.host);
+					const uint32_t curTid = static_cast<uint32_t>(GetCurrentThreadId());
+					if (rec && (rtid == 0u || curTid == rtid))
+					{
+						const std::shared_ptr<Vpv::Capture::HostEntry> capture = Vpv::Capture::Find(c.host);
+						const std::shared_ptr<VpSkeleton::ISourceRingFeed> feed = capture
+							? std::shared_ptr<VpSkeleton::ISourceRingFeed>()
+							: VpSkeleton::SourceRingFeeds::Find(c.host);
+						Vpv::Capture::SourceRing* const ring = capture
+							? &capture->sourceRing
+							: dynamic_cast<Vpv::Capture::SourceRing*>(feed.get());
+						if (ring != nullptr && ring->Wanted())
+						{
+							VpSkeleton::QueueWindow existing;
+							const bool haveExisting = ring->Board().Read(&existing);
+							if (!haveExisting || existing.current == 0u)
+							{
+								const QueueShape qs = CurrentQueue(c.host);
+								VpSkeleton::QueueWindowTerms t;
+								if (qs.wired & QueueShape::kRenderAhead)
+								{
+									t.renderAhead = uint16_t(CappedRenderAhead(qs.renderAhead));
+									t.wired = uint8_t(t.wired | VpSkeleton::QueueWindowTerms::kRenderAhead);
+								}
+								const unsigned liveLead = view.size > 255u ? 255u : unsigned(view.size);
+								const unsigned rawLead = (qs.wired & QueueShape::kLaneLead)
+									? (std::max<unsigned>)(qs.laneLead, liveLead)
+									: liveLead;
+								t.laneLead = uint16_t((std::min<unsigned>)(rawLead, LaneLeadCap(qs.renderAhead)));
+								t.wired = uint8_t(t.wired | VpSkeleton::QueueWindowTerms::kLaneLead);
+								if (qs.wired & QueueShape::kLookAhead)
+								{
+									t.lookAheadWalk = qs.lookAheadWalk;
+									t.wired = uint8_t(t.wired | VpSkeleton::QueueWindowTerms::kLookAhead);
+								}
+								t.history = VpSkeleton::HistoryTermOf(nullptr, 0u);
+								t.wired = uint8_t(t.wired | VpSkeleton::QueueWindowTerms::kHistory);
+								uint64_t epoch = 0u;
+								if (const std::shared_ptr<MemoHost> mh = std::atomic_load(&rec->memo))
+									if (mh->memo)
+										epoch = mh->memo->Epoch();
+								const VpSkeleton::QueueWindow initial = VpSkeleton::DeriveWindow(t, 0u, epoch);
+								if (!haveExisting || initial.ahead > existing.ahead)
+									ring->Board().Publish(initial);
+							}
+						}
 					}
 				}
 				return false;
@@ -4842,6 +5111,7 @@ namespace Vpv
 			if (c.phase == RE::FramePhase::Entrance)
 			{
 				RecordRenderTid(c.host);
+				DrainPendingReconcile(c.host);
 				if (const std::shared_ptr<HostState> e = LaneStateOf(c.host))
 				{
 					e->budgetFeed.NoteCaptureRate(c.captureRateHz);   // S0: measured rate for the slot budget
@@ -4852,9 +5122,9 @@ namespace Vpv
 					{
 						if (const std::shared_ptr<Bundle> b = std::atomic_load(&e->bundle))
 						{
-							if (b->wiring.dispatcher != nullptr)
+							if (b->wiring.dispatcher != nullptr && e->dispatcher && b->wiring.dispatcher == e->dispatcher.get())
 							{
-								if (e->dispatcher && b->wiring.dispatcher == e->dispatcher.get() && e->gpuMemoryNote.empty())
+								if (e->gpuMemoryNote.empty())
 								{
 									e->dispatcher->FlushReleases();
 									if (const std::shared_ptr<VpSkeleton::LaneState> ls = b->lane.State())
@@ -4881,6 +5151,7 @@ namespace Vpv
 			if (c.phase != RE::FramePhase::Begin && c.phase != RE::FramePhase::AfterRender)
 				return false;
 			RecordRenderTid(c.host);
+			DrainPendingReconcile(c.host);
 			if (c.phase == RE::FramePhase::AfterRender)
 				if (const std::shared_ptr<MemoHost> mh = MemoEntryOf(c.host))
 					if (mh->gpuDevice)
@@ -5232,6 +5503,7 @@ namespace Vpv
 				b = std::make_shared<Bundle>(dims, seq, nowUs_, wiring, hostMemo, std::move(leaseOf),
 					std::atomic_load(&qualityFactory_),
 					&st.entranceLiveDriven, st.host, std::move(externalLiveFill), &st.tapCounters);
+				b->lane.SetRegulatorSheddingEnabled(GetRegulatorGate() == RegulatorGate::Act);
 				st.leadPeak = 0;   // a new lane: the best lead is measured again
 				st.leadPeakAtUs = now;
 				st.lastUsedLead = 0;
@@ -5400,6 +5672,7 @@ namespace Vpv
 						if (!have)
 							outside.push_back(p);   // the engine feed publishes the pair and the field; the lane never makes them
 					}
+				b->lane.SetRegulatorSheddingEnabled(GetRegulatorGate() == RegulatorGate::Act);
 				b->lane.SetStormHold(Resync::ResyncExtension::StormHeld(st.host));
 				// The dispatcher's private working memory (tap ring, grain-split working textures) is outside the product
 				// declarations the governor plans: count it as used, and refuse the GPU products when it alone does not fit.
@@ -5525,7 +5798,7 @@ namespace Vpv
 				++st.configures;
 			}
 			++b->framesSinceConfigure;
-			if (startWorkers_ && !b->threads.Running())
+			if (startWorkers_ && st.active.load(std::memory_order_acquire) && !b->threads.Running())
 				b->threads.Start();   // false (no thread) while the lane has no graph; retried each frame
 
 			// Drops reported by the queue thread, applied here (the lane is render-thread state).
@@ -5583,6 +5856,9 @@ namespace Vpv
 				{
 					if (r.pending || r.late)
 						continue;
+					// HIGH-3c: clear any transient 1-frame acquire decline once the bound lane seals a valid product directly.
+					if (r.final == VpSkeleton::SealOutcome::Sealed)
+						b->memo->NoteServed(r.id);
 					const bool ahead = r.final == VpSkeleton::SealOutcome::Sealed && !r.liveFilled;
 					if (r.id == VpSkeleton::kP2VectorPair)
 						++(ahead ? st.feed.p2Ahead : st.feed.p2Absent);
@@ -5611,8 +5887,9 @@ namespace Vpv
 					// U7 v2: a provisional group of this module's own (written by an early reader before frame seq + 1 existed) is judged again.
 					if (sceneStore->PeekScene(seq, already) && !(already.origin == FrameAnalysis::SceneOrigin::Vp && !already.confirmed))
 						st.sceneAlready.fetch_add(1, std::memory_order_relaxed);
-					else if (!sceneStore->HasRecord(seq) || !HasSourceFrame(st.host, seq) || !FillScene(st, seq, nullptr))
-						st.sceneNotReady.fetch_add(1, std::memory_order_relaxed);   // no record to write into, source frame not tapped yet, or no pair of P4 records: counted, not declined prematurely
+					else if (!sceneStore->HasRecord(seq) || !HasSourceFrame(st.host, seq) ||
+							 (seq >= 2 && !HasP4OrSource(*b, seq - 1)) || !FillScene(st, seq, nullptr))
+						st.sceneNotReady.fetch_add(1, std::memory_order_relaxed);   // no record to write into, source/previous frame dropped or not tapped yet, or no pair of P4 records: counted, not declined prematurely
 				}
 			}
 			st.renderBeginSeq = seqIn;   // the render-only clock starts here (after the deterministic wait and the seal, which are not render work)

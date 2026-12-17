@@ -1464,7 +1464,6 @@ float td_coherent_ref_band_energy(float curBandE, float refBandE, float ownCkk, 
     float ckk = max(0.0, ownCkk);
     float gCur = (!td_is_bad(gCurTerm) && gCurTerm > 0.0) ? gCurTerm : 0.0;
     float gRef = (!td_is_bad(gRefTerm) && gRefTerm >= 0.0) ? gRefTerm : gCur;
-    float bw = (!td_is_bad(warpGain) && warpGain > 0.05) ? min(warpGain, 1.0) : 0.05;
     float cleanCur = max(0.0, curE - gCur);
     float cleanRefRaw = max(0.0, refE - gRef);
     if (!(cleanCur > TD_NUM_FLOOR))
@@ -1472,8 +1471,6 @@ float td_coherent_ref_band_energy(float curBandE, float refBandE, float ownCkk, 
     float innerXR = 0.5 * (curE + refE - ckk);
     if (!(innerXR > 0.0))
         return 0.0;
-    if (innerXR > sqrt(bw) * cleanCur)
-        return cleanRefRaw;
     float cohRef = (innerXR * innerXR) / cleanCur;
     return min(cohRef, cleanRefRaw);
 }
@@ -2431,18 +2428,9 @@ for (int b = 0; b < 3; ++b)
                             if (pTrEb > 9.0 * centerGateScaleEb) continue;
                         }
                         {
-                            vec4 pPriorEb = texelFetch(cell_prior, ivec2(ncx, ncy), 0);
-                            float pRawRetG = (td_is_bad(pPriorEb.x) || pPriorEb.x < 0.0) ? 0.0 : pPriorEb.x;
-                            float pOwnGL = 0.0;
-                            if (u_has_clean_split > 0.5)
-                            {
-                                float pFiY = texelFetch(cell_focus, ivec2(ncx, ncy), 0).y;
-                                if (!td_is_bad(pFiY) && pFiY > 0.0) pOwnGL = pFiY;
-                            }
-                            float pGG = td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, pOwnGL + pRawRetG);
-                            float pBandG = (b == 0)
-                                ? td_eff_low_band_base_grain_var(pRawRetG, pOwnGL, TD_GAIN_LOW, pGG, u_has_clean_split > 0.5)
-                                : (pRawRetG * pGG);
+                            // MED-2: Read previous same-role frame's saved (effLowGrain, effRetainedGrain) snapshot.
+                            vec2 prevGEb = texelFetch(prev_cell_ref_energy, ivec2(2 * TD_CW + ncx, ncy), 0).xy;
+                            float pBandG = (b == 0) ? prevGEb.x : prevGEb.y;
                             poolGrainSum += pnc * pBandG;
                             poolGrainCnt += pnc;
                         }

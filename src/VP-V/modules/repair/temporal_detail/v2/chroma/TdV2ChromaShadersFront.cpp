@@ -3238,12 +3238,16 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                               : max(0.0, texelFetch(cell_stats_cr, ivec2(TD_CW + cell.x, 2 * TD_CH + cell.y), 0).z);
     float hVar = (chIdx == 0) ? max(0.0, texelFetch(cell_stats_cb, ivec2(2 * TD_CW + cell.x, 2 * TD_CH + cell.y), 0).z)
                               : max(0.0, texelFetch(cell_stats_cr, ivec2(2 * TD_CW + cell.x, 2 * TD_CH + cell.y), 0).z);
-    float cleanTexMH = max(0.0, mVar - retG * TD_GAIN_MID * u_psd_mid) +
-                       max(0.0, hVar - retG * TD_GAIN_FINE * u_psd_fine);
+    float cleanTexMH = max(0.0, mVar - baseRetG * TD_GAIN_MID * u_psd_mid) +
+                       max(0.0, hVar - baseRetG * TD_GAIN_FINE * u_psd_fine);
     int cellAc = (cleanTexMH > u_activity_tex_floor) ? 1 : 0;
-    if (!cellNonFin && u_has_clean_split < 0.5 && retG <= TD_NUM_FLOOR && !coarseOnly && !isFace && !focusChange && !isDefoc)
+    if (!cellNonFin && u_has_clean_split < 0.5 && baseRetG <= TD_NUM_FLOOR && !coarseOnly && !isFace && !focusChange && !isDefoc)
     {
-        retG = td_chroma_unsplit_proj_ir(cell, chIdx, K, hPoolR);
+        // MED-2: Gate unsplit Projection-IR grain by the 2..4 * TD_BASE_QUANT_VAR quantization-SNR
+        // smoothstep, matching CPU TdV2Chroma.cpp and GPU Pass 2B (TdV2ChromaShadersBack.cpp).
+        float rawProjIr = td_chroma_unsplit_proj_ir(cell, chIdx, K, hPoolR);
+        float projGate = td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, rawProjIr);
+        retG = rawProjIr * projGate;
         retGLow = retG;
     }
 

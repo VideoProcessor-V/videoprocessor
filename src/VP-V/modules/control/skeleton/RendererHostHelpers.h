@@ -96,6 +96,7 @@ namespace Vpv
 			bool originalPathway = false;
 			const std::string* detailPulseCropNote = nullptr;   // the detail pulse's crop product success line (status line only)
 			const std::string* effectiveTemporalDither = nullptr;   // resolved temporal_dither mode (e.g. "off" when auto + dithering: off)
+			bool debandSlotRuns = true;
 		};
 
 		void PublishCustomShaderStatus(CustomShaderStatusHost& h);

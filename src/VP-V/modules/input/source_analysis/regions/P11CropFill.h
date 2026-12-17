@@ -56,6 +56,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -684,12 +685,17 @@ namespace Vpv
 
 			void SetDemand(bool active)
 			{
-				const bool was = demanded_;
-				demanded_ = active;
+				const bool was = demanded_.exchange(active, std::memory_order_acq_rel);
 				if (was && !active)
 					Release();
 			}
-			bool Demanded() const { return demanded_; }
+			// Off-render-thread step-down: stops future submits immediately without touching GPU staging resources.
+			// Caller must drain Release() on the render thread via OnOriginalPathwayRenderDrain / OnFrame.
+			void DeferDemandOff()
+			{
+				demanded_.store(false, std::memory_order_release);
+			}
+			bool Demanded() const { return demanded_.load(std::memory_order_acquire); }
 
 			void SetHostGpu(HostRenderDevice dev) { hostDevice_ = dev; }
 			void SetEpoch(uint64_t epoch) { epoch_ = epoch; }
@@ -710,14 +716,14 @@ namespace Vpv
 				if (externalDevice_ != nullptr)
 				{
 					ring_.reset(new VpLaneProducts::ReadbackRing(externalDevice_, externalSlots_));
-					if (demanded_ && externalVramBytes_ > 0)
+					if (demanded_.load(std::memory_order_acquire) && externalVramBytes_ > 0)
 						DeclareVram(externalVramBytes_);
 				}
 			}
 
 			bool ScheduleGpu(pl_log log, HostRenderDevice dev, uint64_t seq, const pl_tex (&terms)[kP11CropTerms])
 			{
-				if (!demanded_ || dev == nullptr || terms[0] == nullptr || terms[0]->params.w <= 0 || terms[0]->params.h <= 0)
+				if (!demanded_.load(std::memory_order_acquire) || dev == nullptr || terms[0] == nullptr || terms[0]->params.w <= 0 || terms[0]->params.h <= 0)
 					return false;
 				const int gw = terms[0]->params.w;
 				const int gh = terms[0]->params.h;
@@ -773,7 +779,7 @@ namespace Vpv
 
 			bool ScheduleExternal(uint64_t seq)
 			{
-				if (!demanded_ || externalDevice_ == nullptr)
+				if (!demanded_.load(std::memory_order_acquire) || externalDevice_ == nullptr)
 					return false;
 				if (!ring_)
 					ring_.reset(new VpLaneProducts::ReadbackRing(externalDevice_, externalSlots_));
@@ -795,7 +801,7 @@ namespace Vpv
 				outPayload.clear();
 				if (!ring_)
 				{
-					outReason = demanded_ ? "P11 CPU: readback device not ready" : "P11 CPU: no active CPU demand";
+					outReason = demanded_.load(std::memory_order_acquire) ? "P11 CPU: readback device not ready" : "P11 CPU: no active CPU demand";
 					return false;
 				}
 				ring_->Poll();
@@ -819,7 +825,7 @@ namespace Vpv
 					outReason = "P11 CPU: readback device failed";
 					return false;
 				}
-				outReason = demanded_ ? "P11 CPU: readback not scheduled for frame" : "P11 CPU: no active CPU demand";
+				outReason = demanded_.load(std::memory_order_acquire) ? "P11 CPU: readback not scheduled for frame" : "P11 CPU: no active CPU demand";
 				return false;
 			}
 
@@ -887,7 +893,7 @@ namespace Vpv
 				}
 			}
 
-			bool demanded_ = false;
+			std::atomic<bool> demanded_{ false };
 			uint64_t epoch_ = 0;
 			HostRenderDevice hostDevice_ = nullptr;
 			HostRenderDevice boundDevice_ = nullptr;
@@ -1001,7 +1007,11 @@ namespace Vpv
 				{
 					std::lock_guard<std::mutex> g(state_->mutex);
 					if (HostEntry* h = FindOrAddHostLocked(f.host))
+					{
+						h->renderThread = std::this_thread::get_id();
+						h->pendingRelease = false;
 						h->readback->SetHostGpu(f.gpu);
+					}
 				}
 				else if (f.kind == RendererExtension::Lifecycle::GpuReleased || f.kind == RendererExtension::Lifecycle::Shutdown)
 				{
@@ -1009,23 +1019,81 @@ namespace Vpv
 				}
 				else if (f.kind == RendererExtension::Lifecycle::SettingsApplied && f.code != 0)
 				{
-					std::lock_guard<std::mutex> g(state_->mutex);
-					for (HostEntry& h : state_->hosts)
+					bool noteDrain = false;
 					{
-						if (h.host == f.host)
+						std::lock_guard<std::mutex> g(state_->mutex);
+						for (HostEntry& h : state_->hosts)
 						{
-							h.autoCpuDemand = false;
-							if (h.readback)
-								h.readback->SetDemand(h.explicitCpuDemand);
-							break;
+							if (h.host == f.host)
+							{
+								const bool hadDemand = h.explicitCpuDemand || h.autoCpuDemand
+									|| (h.readback && h.readback->Demanded());
+								h.autoCpuDemand = false;
+								if (!h.explicitCpuDemand && h.readback)
+								{
+									const bool offRenderThread =
+										h.renderThread != std::thread::id() &&
+										h.renderThread != std::this_thread::get_id();
+									if (offRenderThread)
+									{
+										// HIGH-1 sibling: never release D3D11 staging textures off the render thread.
+										// Immediately stop new submits and defer release to the render-thread Original drain.
+										if (hadDemand || h.pendingRelease)
+										{
+											h.readback->DeferDemandOff();
+											h.pendingRelease = true;
+											noteDrain = true;
+										}
+									}
+									else
+									{
+										const bool wasPending = h.pendingRelease;
+										h.pendingRelease = false;
+										h.readback->SetDemand(false);
+										if (wasPending)
+											h.readback->Release();
+									}
+								}
+								break;
+							}
 						}
+					}
+					if (noteDrain)
+						Hub::ExtensionHub::Instance().NotePendingOriginalDrain(f.host);
+				}
+			}
+			void OnOriginalPathwayRenderDrain(const void* host) override
+			{
+				if (!host)
+					return;
+				std::lock_guard<std::mutex> g(state_->mutex);
+				for (HostEntry& h : state_->hosts)
+				{
+					if (h.host == host)
+					{
+						h.renderThread = std::this_thread::get_id();
+						if (h.pendingRelease)
+						{
+							h.pendingRelease = false;
+							if (!h.explicitCpuDemand && !h.autoCpuDemand && h.readback)
+							{
+								h.readback->SetDemand(false);
+								h.readback->Release();
+							}
+						}
+						break;
 					}
 				}
 			}
 			bool OnFrame(RendererExtension::FrameContext& c) override
 			{
-				if (c.phase != RendererExtension::FramePhase::Entrance || Hub::ExtensionHub::Instance().OriginalPathway(c.host))
+				if (c.phase != RendererExtension::FramePhase::Entrance)
 					return false;
+				if (c.host != nullptr && Hub::ExtensionHub::Instance().OriginalPathway(c.host))
+				{
+					OnOriginalPathwayRenderDrain(c.host);
+					return false;
+				}
 				Skeleton::IExternalDemand* demand =
 					static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
 				if (demand == nullptr)
@@ -1057,10 +1125,17 @@ namespace Vpv
 					std::lock_guard<std::mutex> g(state_->mutex);
 					if (HostEntry* h = FindOrAddHostLocked(c.host))
 					{
+						h->renderThread = std::this_thread::get_id();
+						const bool wasPending = h->pendingRelease;
+						h->pendingRelease = false;
 						h->autoCpuDemand = graphAdmitted;
 						cpuWanted = h->explicitCpuDemand || h->autoCpuDemand;
 						if (h->readback)
+						{
+							if (!cpuWanted && wasPending)
+								h->readback->Release();
 							h->readback->SetDemand(cpuWanted);
+						}
 						rb = h->readback;
 					}
 					if (cpuWanted)
@@ -1165,6 +1240,8 @@ namespace Vpv
 			struct HostEntry
 			{
 				const void* host = nullptr;
+				std::thread::id renderThread{};
+				bool pendingRelease = false;
 				bool explicitCpuDemand = false;
 				bool autoCpuDemand = false;
 				std::shared_ptr<P11CpuReadback> readback = std::make_shared<P11CpuReadback>();

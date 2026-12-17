@@ -533,7 +533,16 @@ namespace Vpv
 				return (m.pairFrom == 0 && m.pairTo == 0 && m.seq == pairTo) ||
 					(m.pairFrom == pairFrom && m.pairTo == pairTo);
 			};
-			VpSkeleton::AcquireResult cam = memo->Acquire(VpSkeleton::kP9CameraSmoothed, pairTo, VpSkeleton::AcquireForm::Cpu);
+			VpSkeleton::AcquireResult cam = memo->TryReadPublishedCpu(VpSkeleton::kP9CameraSmoothed, pairTo);
+			if (!cam.Ok() &&
+				!memo->Released(pairTo) &&
+				!memo->AheadOfSeal(pairTo) &&
+				memo->HasOwnerFill(VpSkeleton::kP9CameraSmoothed, VpSkeleton::AcquireForm::Cpu) &&
+				(memo->TryReadPublishedCpu(VpSkeleton::kP7CameraFit, pairTo).Ok() ||
+				 memo->HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu)))
+			{
+				cam = memo->Acquire(VpSkeleton::kP9CameraSmoothed, pairTo, VpSkeleton::AcquireForm::Cpu);
+			}
 			if (cam.Ok() && cam.cpu && cam.cpuBytes > 0 &&
 				CameraLink::DecodeSmoothedPod(cam.cpu, cam.cpuBytes, rec) &&
 				pairMatches(rec))
@@ -542,9 +551,14 @@ namespace Vpv
 			}
 			else
 			{
-				VpSkeleton::AcquireResult p7 = memo->HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu)
-					? memo->Acquire(VpSkeleton::kP7CameraFit, pairTo, VpSkeleton::AcquireForm::Cpu)
-					: memo->TryReadPublishedCpu(VpSkeleton::kP7CameraFit, pairTo);
+				VpSkeleton::AcquireResult p7 = memo->TryReadPublishedCpu(VpSkeleton::kP7CameraFit, pairTo);
+				if (!p7.Ok() &&
+					!memo->Released(pairTo) &&
+					!memo->AheadOfSeal(pairTo) &&
+					memo->HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu))
+				{
+					p7 = memo->Acquire(VpSkeleton::kP7CameraFit, pairTo, VpSkeleton::AcquireForm::Cpu);
+				}
 				if (p7.Ok() && p7.cpu && p7.cpuBytes > 0 &&
 					CameraLink::DecodeRecordPod(p7.cpu, p7.cpuBytes, rec, /*withBlocks=*/false) &&
 					pairMatches(rec))

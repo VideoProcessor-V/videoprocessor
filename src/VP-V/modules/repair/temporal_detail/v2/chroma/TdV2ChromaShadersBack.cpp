@@ -334,23 +334,12 @@ if (td_is_bad(rawStepScale) || !(rawStepScale > 0.0)) { cellNonFinite = true; ce
 else cellStepScale = clamp(rawStepScale, TD_STEP_SCALE_MIN, TD_STEP_SCALE_MAX);
 float cellStepScaleSq = cellStepScale * cellStepScale;
 
-// CHR-LOW-3: Pool own-grain variance over hPoolR (matching CPU TdV2Chroma.h hPoolR!).
-vec2 ogSumPool = vec2(0.0);
-float ogCntPool = 0.0;
-for (int dy = -hPoolR; dy <= hPoolR; ++dy)
-{
-    int ncy = cell.y + dy;
-    if (ncy < 0 || ncy >= TD_CH) continue;
-    for (int dx = -hPoolR; dx <= hPoolR; ++dx)
-    {
-        int ncx = cell.x + dx;
-        if (ncx < 0 || ncx >= TD_CW) continue;
-        vec3 ogT = texelFetch(cell_own_grain, ivec2(ncx, ncy), 0).xyz;
-        ogSumPool += ogT.xy;
-        ogCntPool += ogT.z;
-    }
-}
-vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : vec2(0.0);
+// MED-1: 1x1 own-cell grain variance gated by u_has_clean_split > 0.5,
+// matching CPU TdV2Chroma.cpp (MED-3) and GPU Pass 2A (TdV2ChromaShadersFront.cpp).
+vec3 ogCell = texelFetch(cell_own_grain, cell, 0).xyz;
+vec2 ownGrainVar = (u_has_clean_split > 0.5 && ogCell.z > 0.5)
+    ? max(vec2(0.0), ogCell.xy / ogCell.z)
+    : vec2(0.0);
 )GLSL";
 
 		extern const char* const kPassChromaMergeSolvePart2a = R"GLSL(

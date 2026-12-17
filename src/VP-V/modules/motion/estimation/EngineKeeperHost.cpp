@@ -62,7 +62,6 @@ void VpvHostAccess::ImplState::PlanMotionWarmup(const pl_frame& renderImage, con
 		matcher = MatcherSettingsFromProfile::MatcherSettings(vpvSettings, Dejudder::Settings());
 		matcher.sourceHz = dejudderSourceHz;   // not part of the key (rate-derived values are uniforms); the job's matcher gets it
 		matcher.generalRates = vpvSettings.generalRateFixes;
-		contract.revision = nlsPreparationRevision;
 		contract.path = dejudderRgbLuma ? VpMotionWarmup::LumaPath::RgbLuma : VpMotionWarmup::LumaPath::Yuv;
 		contract.planeFormats = { VpMotionWarmup::Describe(luma).format };
 		if (!dejudderRgbLuma)
@@ -71,25 +70,37 @@ void VpvHostAccess::ImplState::PlanMotionWarmup(const pl_frame& renderImage, con
 		contract.chromaShiftY = lastLossless422Upload ? 0.0 : 1.0;
 		contract.matchWidth = luma ? luma->params.w : 0;
 		contract.matchHeight = luma ? luma->params.h : 0;
-		contract.warp = vpvSettings.dejudderWarpRendered;
 		contract.occlusionMask = vpvSettings.occlusionMask;
-		contract.nlsMapping = KnownNlsMapping().valid;
-		// The hooks de-judder WILL submit once engaged, not only the previous frame's chain (the key must not change at engagement).
+		// Only bind rendered-warp render-variant state (liveHooks, target/render signature, NLS
+		// mapping, nlsPreparationRevision) when rendered-picture de-judder warp is actually
+		// configured. Otherwise RepeatReuseGlue's transient "dejudder_cache" hook (absent on
+		// frame 1 and cadenceRepeat frames) and unrelated calibration/NLS revisions would flip the
+		// contract key mid-stream, cancel in-flight warm-ups, miss persistent warm-cache markers,
+		// and compile an unused 4K WarmRender + WarmRenderedWarp pipeline.
+		const bool knownNls = KnownNlsMapping().valid;
 		VpMotionWarmup::EngagedFacts facts;
 		facts.extrasConfigured = vpvSettings.dejudderStrength > 0.0 || vpvSettings.dejudderStrengthEven > 0.0;
 		facts.warpRendered = vpvSettings.dejudderWarpRendered;
 		facts.interpolationOff = vpvSettings.interpolation == decltype(vpvSettings.interpolation)::Off;
 		const bool nlsInChain = std::find(liveHooks.begin(), liveHooks.end(), VpMotionWarmup::Job::kNlsName) != liveHooks.end();
-		facts.nlsMapped = !nlsInChain || contract.nlsMapping;   // DejudderCacheStage::Register: an unknown NLS shader keeps the source path
-		facts.repairNeeded = facts.extrasConfigured && facts.warpRendered && facts.interpolationOff &&
-			OutputEncodingRepair::Needed(std::vector<const pl_hook*>{ dejudderExtras.dejudderCache.Hook() }, nullptr,
+		facts.nlsMapped = !nlsInChain || knownNls;   // DejudderCacheStage::Register: an unknown NLS shader keeps the source path
+		const bool renderedWarpConfigured =
+			facts.extrasConfigured && facts.warpRendered && facts.interpolationOff && facts.nlsMapped;
+		contract.warp = renderedWarpConfigured;
+		contract.revision = renderedWarpConfigured ? nlsPreparationRevision : 0ULL;
+		contract.nlsMapping = renderedWarpConfigured && knownNls;
+		if (renderedWarpConfigured)
+		{
+			facts.repairNeeded = OutputEncodingRepair::Needed(
+				std::vector<const pl_hook*>{ dejudderExtras.dejudderCache.Hook() }, nullptr,
 				target.lut ? target.lut_type : PL_LUT_UNKNOWN);
-		contract.hooks = VpMotionWarmup::EngagedHooks(liveHooks, facts);
+			contract.hooks = VpMotionWarmup::EngagedHooks(liveHooks, facts);
+			VpMotionWarmup::DescribeRender(contract, renderImage, target);
+		}
 		contract.matcherSignature = VpMotionWarmup::MatcherSignature(matcher);
 		contract.interpolator = vpvSettings.interpolation != decltype(vpvSettings.interpolation)::Off || vpvSettings.interpolationFillGaps;
 		contract.dejudderConfigured = facts.extrasConfigured;
 		contract.grain = static_cast<int>(vpvSettings.interpolationGrain);
-		VpMotionWarmup::DescribeRender(contract, renderImage, target);
 	}
 	const VpMotionWarmup::Context context{ renderImage, target, renderParams, ready ? d3d11->device : nullptr, cache, shaderCacheEnabled,
 		nlsPreparationNoCompute };

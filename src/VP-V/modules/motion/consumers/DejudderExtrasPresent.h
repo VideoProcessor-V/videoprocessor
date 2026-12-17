@@ -342,6 +342,6 @@ namespace Vpv
 		void ReleaseIdleConsumers(const void* owner, pl_gpu gpu, ExtrasState& extras,
 			std::unique_ptr<Interpolator::FrameInterpolator>& frameInterpolator,
 			pl_tex (&nextTextures)[2], pl_tex& rgbScratch, pl_tex (&aheadTextures)[2],
-			::Dejudder::AheadSchedule& ahead);
+			::Dejudder::AheadSchedule& ahead, bool preserveRenderedCache = false);
 	}
 }

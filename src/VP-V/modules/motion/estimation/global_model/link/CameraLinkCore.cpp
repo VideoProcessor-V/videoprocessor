@@ -51,11 +51,16 @@ namespace CameraLink
 
 	CameraLinkCore::CameraLinkCore(FrameAnalysis::Store& store) : m_store(store), m_sealToStore(store)
 	{
+		m_readerTarget->core = this;
 		ClearAheadMarks();
 	}
 
 	CameraLinkCore::~CameraLinkCore()
 	{
+		{
+			std::lock_guard<std::mutex> lock(m_readerTarget->mutex);
+			m_readerTarget->core = nullptr;
+		}
 		Teardown();
 	}
 
@@ -73,11 +78,18 @@ namespace CameraLink
 	void CameraLinkCore::Teardown()
 	{
 		// Stop the thread first: it uses the pool, the producer and the table.
-		if (m_worker)
-			m_worker->Stop();
-		m_worker.reset();
+		if (std::shared_ptr<CameraFitWorker> oldWorker = std::atomic_exchange(&m_worker, std::shared_ptr<CameraFitWorker>()))
+		{
+			oldWorker->Stop();
+			oldWorker.reset();
+		}
 		m_smoother.reset();
-		m_producer.reset();
+		std::unique_ptr<CameraFitProducer> oldProducer;
+		{
+			std::lock_guard<std::mutex> lock(m_readerTarget->mutex);
+			oldProducer = std::move(m_producer);
+		}
+		oldProducer.reset();
 		m_pool.reset();
 		m_ring.reset();
 		m_sealedMark.clear();
@@ -141,11 +153,15 @@ namespace CameraLink
 		const bool ahead = AheadActive();
 		m_pool.reset(new CameraRecordPool((std::max)((std::max)(static_cast<size_t>(ring), m_settings.poolRing), ahead ? kAheadPool : size_t(0))));
 		m_sealedMark.assign(ring, ~uint64_t(0));
-		m_producer.reset(new CameraFitProducer(m_settings.fit, &m_counters));
+		std::unique_ptr<CameraFitProducer> producer(new CameraFitProducer(m_settings.fit, &m_counters));
 		if (m_haveTiming)
 		{
-			m_producer->SetTimingFacts(m_timing);
-			m_producer->NoteTiming();
+			producer->SetTimingFacts(m_timing);
+			producer->NoteTiming();
+		}
+		{
+			std::lock_guard<std::mutex> lock(m_readerTarget->mutex);
+			m_producer = std::move(producer);
 		}
 		if (m_settings.p9Wanted)
 			m_smoother.reset(new CameraSmoother(m_settings.laneDepthZero ? 0 : m_settings.p9LaneLead));
@@ -174,9 +190,10 @@ namespace CameraLink
 			return true;
 		};
 		env.onResult = [this](const CameraFitJob& j, const CameraFitResult& r, PublishOutcome o) { OnResult(j, r, o); };
-		m_worker.reset(new CameraFitWorker(*m_producer, env));
+		std::shared_ptr<CameraFitWorker> worker = std::make_shared<CameraFitWorker>(*m_producer, env);
+		std::atomic_store(&m_worker, worker);
 		if (!m_settings.deterministic)
-			m_worker->Start();   // the ONE thread, only because the graph contains P7
+			worker->Start();   // the ONE thread, only because the graph contains P7
 		const std::string path = TracePath();
 		if (!path.empty())
 		{
@@ -199,15 +216,40 @@ namespace CameraLink
 			m_producer->SetTimingFacts(f);
 	}
 
+	void CameraLinkCore::OnIndicatorReset()
+	{
+		std::lock_guard<std::mutex> lock(m_readerTarget->mutex);
+		if (m_producer)
+			m_producer->NoteReset();
+		m_smootherResetPending.store(true, std::memory_order_release);
+	}
+
+	void CameraLinkCore::OnIndicatorRelatchTiming()
+	{
+		std::lock_guard<std::mutex> lock(m_readerTarget->mutex);
+		if (m_producer)
+			m_producer->NoteTiming();
+	}
+
 	int CameraLinkCore::RegisterReader(VpIndicator::Indicator& indicator)
 	{
+		const std::shared_ptr<ReaderTarget> target = m_readerTarget;
 		CameraReaderHooks h;
 		// F2: the hooks run inside Observe on the render thread; they only bump atomics. The worker resets the Fitter.
-		h.reset = [this]() {
-			if (m_producer) m_producer->NoteReset();
-			m_smootherResetPending.store(true, std::memory_order_release);
+		// Capture the shared target (never raw `this`): the Indicator may outlive this CameraLinkCore on live toggle off.
+		h.reset = [target]() {
+			std::lock_guard<std::mutex> lock(target->mutex);
+			if (!target->core)
+				return;
+			if (target->core->m_producer)
+				target->core->m_producer->NoteReset();
+			target->core->m_smootherResetPending.store(true, std::memory_order_release);
 		};
-		h.relatchTiming = [this]() { if (m_producer) m_producer->NoteTiming(); };
+		h.relatchTiming = [target]() {
+			std::lock_guard<std::mutex> lock(target->mutex);
+			if (target->core && target->core->m_producer)
+				target->core->m_producer->NoteTiming();
+		};
 		return RegisterCameraReader(indicator, "camera-fit", h);
 	}
 
@@ -254,6 +296,12 @@ namespace CameraLink
 			std::lock_guard<std::mutex> lock(m_adapterState->mutex);
 			m_adapterState->have = false;
 		}
+	}
+
+	void CameraLinkCore::StopWorker()
+	{
+		if (const std::shared_ptr<CameraFitWorker> w = std::atomic_load(&m_worker))
+			w->Stop();
 	}
 
 	void CameraLinkCore::SubmitReady(const std::vector<std::shared_ptr<FieldCopy>>& ready, const FramePhaseFacts& f)

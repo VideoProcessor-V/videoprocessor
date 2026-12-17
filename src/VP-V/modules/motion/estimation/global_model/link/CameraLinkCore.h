@@ -160,12 +160,17 @@ namespace CameraLink
 		void SetTimingFacts(const TimingFacts& f);
 		// Registers the reader (reset -> NoteReset, timing -> NoteTiming). Setup, before the first Observe.
 		int RegisterReader(VpIndicator::Indicator& indicator);
+		// Render-thread indicator hooks (safe to call from host-state-bound FrameSeal readers).
+		void OnIndicatorReset();
+		void OnIndicatorRelatchTiming();
 
 		// ---- phases ----
 		void OnFrameStart(const FramePhaseFacts& f);
 		void OnPostSubmitGap();
 		void OnGpuCreated(pl_gpu gpu, pl_log log = nullptr);
 		void OnGpuReleased();
+		// Thread-safe worker-only step-down (zero pl_gpu calls): safe from off-render-thread Original pathway switch (HIGH-1).
+		void StopWorker();
 		void CollectStatus(std::vector<std::string>& lines);
 		std::vector<FallbackCatalog::Decision> CollectDecisions();
 		ICameraLink* Link() { return this; }
@@ -189,7 +194,11 @@ namespace CameraLink
 		bool Active() const { return m_active; }
 		uint64_t LastRequestedField() const { return m_lastRequestedField; }
 		void DebugSetLastRequestedField(uint64_t v) { m_lastRequestedField = v; }   // tests only
-		bool HasThread() const { return m_worker && m_worker->Running(); }
+		bool HasThread() const
+		{
+			const std::shared_ptr<CameraFitWorker> w = std::atomic_load(&m_worker);
+			return w && w->Running();
+		}
 		bool Allocated() const { return m_producer != nullptr; }
 		const FitCounters& Counters() const { return m_counters; }
 		FitCounters& MutableCounters() { return m_counters; }
@@ -248,7 +257,7 @@ namespace CameraLink
 		mutable FitCounters m_counters;   // mutable: the consumption re-check (SealedRecord, const) counts its refusals
 		std::unique_ptr<CameraRecordPool> m_pool;
 		std::unique_ptr<CameraFitProducer> m_producer;
-		std::unique_ptr<CameraFitWorker> m_worker;
+		std::shared_ptr<CameraFitWorker> m_worker;   // atomic_load/store at lifecycle boundaries for thread-safe StopWorker()
 		std::unique_ptr<CameraSmoother> m_smoother;
 		std::unique_ptr<FieldReadbackRing> m_ring;
 		bool m_haveTiming = false;
@@ -267,6 +276,14 @@ namespace CameraLink
 			std::string name;
 		};
 		std::shared_ptr<RenderAdapterState> m_adapterState = std::make_shared<RenderAdapterState>();
+		// Shared lifetime bridge for Indicator reader callbacks (RegisterReader): the Indicator may outlive
+		// this CameraLinkCore on live camera_link=off toggle, so callbacks hold this shared_ptr instead of raw `this`.
+		struct ReaderTarget
+		{
+			std::mutex mutex;
+			CameraLinkCore* core = nullptr;
+		};
+		std::shared_ptr<ReaderTarget> m_readerTarget = std::make_shared<ReaderTarget>();
 		uint64_t m_lastRequestedField = 0;
 		uint64_t m_lastSubmittedSeq = 0;      // render thread: highest seq submitted to worker in current era
 		uint64_t m_lastEra = 0;               // IVectorEngine::FieldEra of the last request

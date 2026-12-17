@@ -301,9 +301,10 @@ void VpvHostAccess::ImplState::PlanEntrance(
 	debandThreshold = 0.0;
 	vpDebandParams = VpDebander::Params();
 	std::string debandState;
+	const bool debandSlotRuns = pipelineSlots.Runs(PipelineSlots::Id::RepairDeband);
 	const bool dvVpDebandSkipped = dvStage.SkipVpDeband(renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION,
-		vpvSettings.debandVp != "off" && pipelineSlots.Runs(PipelineSlots::Id::RepairDeband), debandState);
-	if (vpvSettings.debandVp != "off" && luma && !dvVpDebandSkipped)
+		vpvSettings.debandVp != "off" && debandSlotRuns, debandState);
+	if (vpvSettings.debandVp != "off" && debandSlotRuns && luma && !dvVpDebandSkipped)
 	{
 		const SourceResolutionMonitor::Snapshot snap = vpv.sourceAnalysis.sourceMonitor.Read();
 		const int depth = renderImage.repr.bits.color_depth > 0 ? renderImage.repr.bits.color_depth : 10;
@@ -364,7 +365,8 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		detailPulseParams = DetailPulse::Params();
 		textureRestoreParams = TextureRestore::Params();
 		std::string pulseState, restoreState;
-		if ((vpvSettings.detailPulseStabilise || vpvSettings.textureRestore) && luma && !temporal)
+		const bool textureRestoreSlotRuns = pipelineSlots.Runs(PipelineSlots::Id::RepairTextureRestore);
+		if ((vpvSettings.detailPulseStabilise || vpvSettings.textureRestore) && textureRestoreSlotRuns && luma && !temporal)
 		{
 			const SourceResolutionMonitor::Snapshot snap = vpv.sourceAnalysis.sourceMonitor.Read();
 			const int depth = renderImage.repr.bits.color_depth > 0 ? renderImage.repr.bits.color_depth : 10;
@@ -442,16 +444,16 @@ void VpvHostAccess::ImplState::PlanEntrance(
 				restoreState = text;
 			}
 		}
-		else if (temporal)
+		else if (temporal && textureRestoreSlotRuns)
 		{
 			if (vpvSettings.detailPulseStabilise)
 				pulseState = "Detail pulse stabilise: not applied while smooth motion or deinterlacing runs";
 			if (vpvSettings.textureRestore)
 				restoreState = "Texture restore: not applied while smooth motion or deinterlacing runs";
 		}
-		if (!vpvSettings.detailPulseStabilise && !detailPulseLogged.empty())
+		if ((!vpvSettings.detailPulseStabilise || !textureRestoreSlotRuns) && !detailPulseLogged.empty())
 			pulseState = "Detail pulse stabilise: off";
-		if (!vpvSettings.textureRestore && !textureRestoreLogged.empty())
+		if ((!vpvSettings.textureRestore || !textureRestoreSlotRuns) && !textureRestoreLogged.empty())
 			restoreState = "Texture restore: off";
 		if (wasPulse && !detailPulseRuns)
 			detailPulse.Forget();

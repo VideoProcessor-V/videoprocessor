@@ -651,7 +651,7 @@ void VpvHostAccess::OnEntrance(
 {
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
-		return;
+		return DrainOriginalPathwayRenderThreadIfPending(static_cast<void*>(&h));
 	OnEntrance(
 		static_cast<void*>(&h), renderImage, target, image, sourceSequence, captureRateHz,
 		state, static_cast<const void*>(&convertedPayload), videoFrame, videoConversionOverride);
@@ -720,7 +720,7 @@ void VpvHostAccess::AfterRender(
 {
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
-		return;
+		return DrainOriginalPathwayRenderThreadIfPending(static_cast<void*>(&h));
 	AfterRender(
 		static_cast<void*>(&h), sourceSequence, frameGeneration, rendered, retried, errors);
 }

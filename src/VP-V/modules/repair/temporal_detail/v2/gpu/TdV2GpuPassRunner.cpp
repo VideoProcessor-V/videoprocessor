@@ -2594,30 +2594,55 @@ namespace Gpu
 				}
 			}
 
-			// Save unmerged current frame cell statistics for optional 2-frame same-role pooling (NEVER chains recursively!).
+			// Save unmerged current frame cell statistics & grain snapshot for optional 2-frame same-role pooling (NEVER chains recursively!).
 			if (roleSlot >= 0)
 			{
 				if (Detail::EnsureTex(gpu, prevRoleStatsTex_[roleSlot], 3 * cw, 3 * ch, fmtRGBA32, true, true, false, false) &&
-				    Detail::EnsureTex(gpu, prevRoleRefEnergyTex_[roleSlot], 2 * cw, ch, fmtRGBA32, true, true, false, false))
+				    Detail::EnsureTex(gpu, prevRoleRefEnergyTex_[roleSlot], 3 * cw, ch, fmtRGBA32, true, true, false, false))
 				{
 					static constexpr const char* kCopyAllValidRefEnergy = R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-if (p.x >= 2 * TD_CW || p.y >= TD_CH)
+if (p.x >= 3 * TD_CW || p.y >= TD_CH)
     return;
-imageStore(dst_energy, p, texelFetch(src_energy, ivec2(p.x, TD_CH + p.y), 0));
+if (p.x < 2 * TD_CW)
+{
+    imageStore(dst_energy, p, texelFetch(src_energy, ivec2(p.x, TD_CH + p.y), 0));
+    return;
+}
+ivec2 c = ivec2(p.x - 2 * TD_CW, p.y);
+vec4 pr = texelFetch(cell_prior, c, 0);
+float rawRetG = (td_is_bad(pr.x) || pr.x < 0.0) ? 0.0 : pr.x;
+float ownGL = 0.0;
+if (u_has_clean_split > 0.5)
+{
+    float fiY = texelFetch(cell_focus, c, 0).y;
+    if (!td_is_bad(fiY) && fiY > 0.0) ownGL = fiY;
+}
+float gg = td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, ownGL + rawRetG);
+float lowG = (u_has_clean_split > 0.5 && (1.0 - TD_GAIN_LOW) > TD_NUM_FLOOR)
+    ? (gg * (rawRetG + ownGL / (1.0 - TD_GAIN_LOW)))
+    : (rawRetG * gg);
+imageStore(dst_energy, p, vec4(lowG, rawRetG * gg, 0.0, 0.0));
 )GLSL";
+					std::string copyRefEnergyHdr = staticGeom +
+						VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVar) +
+						VpvGpu::Define("TD_GAIN_LOW", gains.low) +
+						Shaders::kCoreHelpers;
 					pl_shader_desc dcp[2] = {
 						VpvGpu::Sampled("src_stats", sc.cellStats),
 						VpvGpu::Storage("dst_stats", prevRoleStatsTex_[roleSlot])
 					};
-					pl_shader_desc dce[2] = {
+					pl_shader_desc dce[4] = {
 						VpvGpu::Sampled("src_energy", cellRefBandEnergyTex_),
+						VpvGpu::Sampled("cell_prior", cellPriorTex),
+						VpvGpu::Sampled("cell_focus", sc.cellFocus),
 						VpvGpu::Storage("dst_energy", prevRoleRefEnergyTex_[roleSlot])
 					};
+					pl_shader_var vce[1] = { VpvGpu::Var("u_has_clean_split", &uHasCleanSplit) };
 					if (runPass("td_v2_p2_copy_stats", staticGeom, Shaders::kPass2CopyCellStats, dcp, 2, nullptr, 0,
 					            Detail::GroupsFor(3 * cw, 8), Detail::GroupsFor(3 * ch, 8), 8, 8) &&
-					    runPass("td_v2_p2_copy_ref_energy", staticGeom, kCopyAllValidRefEnergy, dce, 2, nullptr, 0,
-					            Detail::GroupsFor(2 * cw, 8), Detail::GroupsFor(ch, 8), 8, 8))
+					    runPass("td_v2_p2_copy_ref_energy", copyRefEnergyHdr, kCopyAllValidRefEnergy, dce, 4, vce, 1,
+					            Detail::GroupsFor(3 * cw, 8), Detail::GroupsFor(ch, 8), 8, 8))
 					{
 						hasPrevRoleStats_[roleSlot] = true;
 						prevRoleStatsCw_[roleSlot] = cw;

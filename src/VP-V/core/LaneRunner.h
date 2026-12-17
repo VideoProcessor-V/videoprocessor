@@ -159,6 +159,23 @@ public:
         if (State* st = StateOf(id))
             st->laned.store(laned, std::memory_order_release);
     }
+    // Render thread (Configure state swap): disables every node on a superseded runner,
+    // synchronising Backend::Cpu nodes under cpuChunkMutex so any worker already past the
+    // laned check finishes StartWriting+Begin (becoming visible as SlotState::Writing to
+    // TakeOverCpuInFlight) and any worker arriving later abandons before StartWriting.
+    void QuiesceAndDisableAll()
+    {
+        for (State& st : states_) {
+            if (!st.node)
+                continue;
+            if (st.node->backend == Backend::Cpu) {
+                std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
+                st.laned.store(false, std::memory_order_release);
+            } else {
+                st.laned.store(false, std::memory_order_release);
+            }
+        }
+    }
     bool Laned(ProductId id) const
     {
         const State* st = StateOf(id);

@@ -623,9 +623,10 @@ namespace VpMotion
 			motionAheadP1WaitPasses = 0;
 			motionAheadLastBypassedSeq = 0;
 			motionAheadP1DeferStreak.store(0, std::memory_order_relaxed);
-			if (motionAheadP1BypassShown)   // W6-CARBON MED-02: never outlive vector_demand=off
+			if (motionAheadP1BypassShown || motionAheadP1DecodedInPlaceShown)   // W6-CARBON MED-02: never outlive vector_demand=off
 			{
 				motionAheadP1BypassShown = false;
+				motionAheadP1DecodedInPlaceShown = false;
 				host.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(false, 0, 0));
 			}
 			ReleaseSustainRateFallback();   // D3 #2: never leak "motion sustain thresholds" when vector_demand is off
@@ -706,9 +707,10 @@ namespace VpMotion
 			motionAheadP1WaitPasses = 0;
 			motionAheadLastBypassedSeq = 0;
 			motionAheadP1DeferStreak.store(0, std::memory_order_relaxed);
-			if (motionAheadP1BypassShown)   // W6-CARBON MED-02: release when producer stops or becomes inactive
+			if (motionAheadP1BypassShown || motionAheadP1DecodedInPlaceShown)   // W6-CARBON MED-02: release when producer stops or becomes inactive
 			{
 				motionAheadP1BypassShown = false;
+				motionAheadP1DecodedInPlaceShown = false;
 				host.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(false, 0, 0));
 			}
 		}
@@ -832,13 +834,19 @@ namespace VpMotion
 		if (nextSequence == sequence + 1 &&
 			motionValidity.PairServes(from, to, motionValidity.EpochOfLastKept(), motionValidity.Epoch()))   // W1-C2a A1 / S2
 			flow = FindCurrent(from, to);   // C2a-F 2: never a pair of another stream generation
-		// ForwardShallow (games low-latency queue, target_frames = 2 / queueAheadCapacity = 1):
+		// ForwardShallow (games low-latency queue, target_frames = 2 / queueAheadCapacity = 1)
+		// OR standard Forward with a 1-frame-ahead queue (queueAheadCapacity == 1, e.g.
+		// queueSteadyPolicy = 2 when no deeper consumer raises the queue):
 		// frame N+1 is submitted by RunQueueWalk milliseconds before ServeStatistics(N, N+1), so
 		// async NVOF cannot finish (N, N+1) in the same dequeue tick without adding queue depth.
 		// Fall back to the already-completed incoming pair (N-1, N) (same pair FlowOf(N) serves)
 		// under the exact same motionValidity.PairServes epoch guard, so SourceMonitorPan / MotionIntent
 		// receive real NVOF statistics with zero added queue latency.
-		if (!flow && vectorDemand.reason == VectorDemand::Reason::ForwardShallow && sequence > 1 &&
+		// Note: queueAheadCapacity == 0 is the unit-test default (normal deep queue without host
+		// capacity wiring) or motion-free Competitive mode, so we match == 1 specifically.
+		const bool shallowQueue = vectorDemand.reason == VectorDemand::Reason::ForwardShallow
+			|| queueAheadCapacity.load(std::memory_order_acquire) == 1;
+		if (!flow && shallowQueue && sequence > 1 &&
 			motionValidity.PairServes(sequence - 1, sequence, motionValidity.EpochOfLastKept(), motionValidity.Epoch()))
 		{
 			flow = FindCurrent(sequence - 1, sequence);
@@ -953,6 +961,15 @@ namespace VpMotion
 					return false;
 				}
 				return ReadP2RecordOf(*engine, to, out, why);
+			}
+			bool P2PairsActive(const void* host) override
+			{
+				std::lock_guard<std::mutex> lock(mutex_);
+				const VectorEngine* engine = Newest(host);
+				if (engine == nullptr)
+					return false;
+				const P2View pairs = engine->P2Pairs();
+				return pairs.Bound() && pairs.Generation() > 0;
 			}
 			// f(engine) for the newest engine of `host`, under the lock (the engine cannot be removed meanwhile).
 			template<class F>

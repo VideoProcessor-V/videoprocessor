@@ -94,6 +94,11 @@ namespace MotionAhead
 		template <class Impl> const auto& VpvSettingsOfImpl(const Impl& impl, std::true_type) { return impl.vpvSettings; }
 		template <class Impl> const auto& VpvSettingsOfImpl(const Impl& impl, std::false_type) { return impl.activeSettings; }
 		template <class Impl> const auto& VpvSettingsOf(const Impl& impl) { return VpvSettingsOfImpl(impl, HasVpvSettings<Impl>()); }
+		template <class Impl, class = void> struct HasEffectiveLatencyMode : std::false_type {};
+		template <class Impl> struct HasEffectiveLatencyMode<Impl, typename P1DeferVoid<decltype(std::declval<Impl&>().EffectiveLatencyMode())>::type> : std::true_type {};
+		template <class Impl> VpSkeleton::Admission::LatencyMode EffectiveLatencyModeImpl(Impl& impl, std::true_type) { return impl.EffectiveLatencyMode(); }
+		template <class Impl> VpSkeleton::Admission::LatencyMode EffectiveLatencyModeImpl(Impl&, std::false_type) { return VpSkeleton::Admission::LatencyMode::Standard; }
+		template <class Impl> VpSkeleton::Admission::LatencyMode EffectiveLatencyModeOf(Impl& impl) { return EffectiveLatencyModeImpl(impl, HasEffectiveLatencyMode<Impl>()); }
 		template <class Payload, class = void> struct HasCaptureEncoding : std::false_type {};
 		template <class Payload> struct HasCaptureEncoding<Payload, typename P1DeferVoid<decltype(std::declval<const Payload&>().captureEncoding)>::type> : std::true_type {};
 		template <class Queued, class Payload>
@@ -120,10 +125,29 @@ namespace MotionAhead
 		template <class Engine> void NoteP1BypassedSeqImpl(Engine&, uint64_t, std::false_type) {}
 		template <class Engine> void ClearP1BypassedSeqImpl(Engine& e, std::true_type) { e.motionAheadLastBypassedSeq = 0; }
 		template <class Engine> void ClearP1BypassedSeqImpl(Engine&, std::false_type) {}
+		template <class Engine, class = void> struct HasP1DecodedInPlaceShown : std::false_type {};
+		template <class Engine> struct HasP1DecodedInPlaceShown<Engine, typename P1DeferVoid<decltype(std::declval<Engine&>().motionAheadP1DecodedInPlaceShown)>::type> : std::true_type {};
+		template <class Engine> bool P1DecodedInPlaceShownImpl(const Engine& e, std::true_type) { return e.motionAheadP1DecodedInPlaceShown; }
+		template <class Engine> bool P1DecodedInPlaceShownImpl(const Engine&, std::false_type) { return false; }
+		template <class Engine> void SetP1DecodedInPlaceShownImpl(Engine& e, bool v, std::true_type) { e.motionAheadP1DecodedInPlaceShown = v; }
+		template <class Engine> void SetP1DecodedInPlaceShownImpl(Engine&, bool, std::false_type) {}
+		template <class Engine> bool P1DecodedInPlaceShown(const Engine& e) { return P1DecodedInPlaceShownImpl(e, HasP1DecodedInPlaceShown<Engine>()); }
+		template <class Engine> void SetP1DecodedInPlaceShown(Engine& e, bool v) { SetP1DecodedInPlaceShownImpl(e, v, HasP1DecodedInPlaceShown<Engine>()); }
 		template <class Impl> void SyncP1BypassImpl(Impl& impl, bool bypassed, uint64_t seq, unsigned long long passes, std::true_type) {
-			if (bypassed || impl.vectorEngine.motionAheadP1BypassShown) {
-				impl.vectorEngine.motionAheadP1BypassShown = bypassed;
-				impl.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(bypassed, seq, passes));
+			const bool wasShown = impl.vectorEngine.motionAheadP1BypassShown;
+			const bool wasDecoded = P1DecodedInPlaceShown(impl.vectorEngine);
+			if (bypassed) {
+				// Sync only on Off -> Bypassed or DecodedInPlace -> Bypassed; Bypassed -> Bypassed is already
+				// visibly engaged and must not churn the rolling frame seq in Fallbacks heading / RepeatRenderReuse signature.
+				if (!wasShown || wasDecoded) {
+					impl.vectorEngine.motionAheadP1BypassShown = true;
+					SetP1DecodedInPlaceShown(impl.vectorEngine, false);
+					impl.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(true, seq, passes));
+				}
+			} else if (wasShown || wasDecoded) {
+				impl.vectorEngine.motionAheadP1BypassShown = false;
+				SetP1DecodedInPlaceShown(impl.vectorEngine, false);
+				impl.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(false, 0, 0));
 			}
 		}
 		template <class Impl> void SyncP1BypassImpl(Impl& impl, bool bypassed, uint64_t seq, unsigned long long passes, std::false_type) {
@@ -146,8 +170,12 @@ namespace MotionAhead
 		template <class Impl>
 		void SyncP1DecodedInPlaceImpl(Impl& impl, std::true_type)
 		{
-			impl.vectorEngine.motionAheadP1BypassShown = true;
-			impl.SyncFallback(FallbackCatalog::Engaged("motion ahead P1", "motion ahead: P1 decoded in place"));
+			if (!P1DecodedInPlaceShown(impl.vectorEngine))
+			{
+				impl.vectorEngine.motionAheadP1BypassShown = true;
+				SetP1DecodedInPlaceShown(impl.vectorEngine, true);
+				impl.SyncFallback(FallbackCatalog::Engaged("motion ahead P1", "motion ahead: P1 decoded in place"));
+			}
 		}
 		template <class Impl>
 		void SyncP1DecodedInPlaceImpl(Impl& impl, std::false_type)
@@ -315,22 +343,25 @@ namespace MotionAhead
 			const size_t queuedAhead = impl.queuedFutureFrames.load(std::memory_order_acquire);
 			const size_t engageAhead = detail::VpvSettingsOf(impl).vectorDemand ?
 				static_cast<size_t>(VectorDemand::EngageAhead(impl.vectorEngine.motionAheadConfigured.load(std::memory_order_acquire),
-					impl.queueAheadCapacity.load(std::memory_order_acquire))) :
+					impl.queueAheadCapacity.load(std::memory_order_acquire),
+					detail::EffectiveLatencyModeOf(impl))) :
 				static_cast<size_t>((std::max)(1, impl.vectorEngine.motionAheadConfigured.load(std::memory_order_acquire)));
 			// Batch B fold: the backward pairs (engaged while they ran, without the engage wait) are retired; only the engagement below
 			// hands the producer frames.
 			// A break always disengages and the next pass must see 4 queued ahead again (a re-engage
 			// in the same pass would skip the refill wait: the reset test, 2026-10-16).
+			// Competitive low latency returns engageAhead == 0 (motion-free): disengage and never engage.
 			if (impl.vectorEngine.motionAheadEngaged &&
-				(queuedAhead == 0 || generation != impl.vectorEngine.motionAheadEngagedGeneration))
+				(engageAhead == 0 || queuedAhead == 0 || generation != impl.vectorEngine.motionAheadEngagedGeneration))
 			{
 				impl.vectorEngine.motionAheadEngaged = false;
 				detail::ResetP1DeferStreak(impl.vectorEngine);
 				detail::ClearP1BypassedSeq(impl.vectorEngine);
 				DebugLog::Log("Motion ahead: waiting for %zu frames queued ahead (%s)", engageAhead,
-					queuedAhead == 0 ? "the queue holds none" : "the sequence broke: skip, seek or reset");
+					engageAhead == 0 ? "competitive low latency (motion-free)"
+						: queuedAhead == 0 ? "the queue holds none" : "the sequence broke: skip, seek or reset");
 			}
-			else if (!impl.vectorEngine.motionAheadEngaged && queuedAhead >= engageAhead)
+			else if (!impl.vectorEngine.motionAheadEngaged && engageAhead > 0 && queuedAhead >= engageAhead)
 			{
 				if (generation != impl.vectorEngine.motionAheadEngagedGeneration)
 				{

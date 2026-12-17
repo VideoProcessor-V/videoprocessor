@@ -725,7 +725,16 @@ imageStore(out_mm, ivec2(p.x + 2 * TD_BR_MCW, p.y), mm2);
 			};
 			CameraModel::CameraMotion cm{};
 			bool decoded = false;
-			const VpSkeleton::AcquireResult p9 = fm.memo->Acquire(VpSkeleton::kP9CameraSmoothed, pairTo, VpSkeleton::AcquireForm::Cpu);
+			VpSkeleton::AcquireResult p9 = fm.memo->TryReadPublishedCpu(VpSkeleton::kP9CameraSmoothed, pairTo);
+			if (!p9.Ok() &&
+			    !fm.memo->Released(pairTo) &&
+			    !fm.memo->AheadOfSeal(pairTo) &&
+			    fm.memo->HasOwnerFill(VpSkeleton::kP9CameraSmoothed, VpSkeleton::AcquireForm::Cpu) &&
+			    (fm.memo->TryReadPublishedCpu(VpSkeleton::kP7CameraFit, pairTo).Ok() ||
+			     fm.memo->HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu)))
+			{
+				p9 = fm.memo->Acquire(VpSkeleton::kP9CameraSmoothed, pairTo, VpSkeleton::AcquireForm::Cpu);
+			}
 			if (p9.Ok() && p9.cpu != nullptr && p9.cpuBytes > 0u &&
 			    CameraLink::DecodeSmoothedPod(p9.cpu, p9.cpuBytes, cm) && pairMatches(cm))
 			{
@@ -733,9 +742,14 @@ imageStore(out_mm, ivec2(p.x + 2 * TD_BR_MCW, p.y), mm2);
 			}
 			else
 			{
-				const VpSkeleton::AcquireResult p7 = fm.memo->HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu)
-					? fm.memo->Acquire(VpSkeleton::kP7CameraFit, pairTo, VpSkeleton::AcquireForm::Cpu)
-					: fm.memo->TryReadPublishedCpu(VpSkeleton::kP7CameraFit, pairTo);
+				VpSkeleton::AcquireResult p7 = fm.memo->TryReadPublishedCpu(VpSkeleton::kP7CameraFit, pairTo);
+				if (!p7.Ok() &&
+				    !fm.memo->Released(pairTo) &&
+				    !fm.memo->AheadOfSeal(pairTo) &&
+				    fm.memo->HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu))
+				{
+					p7 = fm.memo->Acquire(VpSkeleton::kP7CameraFit, pairTo, VpSkeleton::AcquireForm::Cpu);
+				}
 				if (p7.Ok() && p7.cpu != nullptr && p7.cpuBytes > 0u &&
 				    CameraLink::DecodeRecordPod(p7.cpu, p7.cpuBytes, cm, /*withBlocks=*/false) && pairMatches(cm))
 				{
@@ -1327,7 +1341,9 @@ imageStore(out_plane, p, texelFetch(in_plane, p, 0));
 		const Vpv::Skeleton::FrameMemo fm = demand_->MemoFor(host_, seq);
 		if (!fm.Valid())
 			return false;
-		const VpSkeleton::AcquireResult r = fm.memo->Acquire(id, seq, VpSkeleton::AcquireForm::Cpu);
+		const VpSkeleton::AcquireResult r = fm.memo->HasOwnerFill(id, VpSkeleton::AcquireForm::Cpu)
+			? fm.memo->Acquire(id, seq, VpSkeleton::AcquireForm::Cpu)
+			: fm.memo->TryReadPublishedCpu(id, seq);
 		if (!r.Ok() || r.cpu == nullptr || r.cpuBytes < minBytes)
 			return false;
 		out.assign(r.cpu, r.cpu + r.cpuBytes);

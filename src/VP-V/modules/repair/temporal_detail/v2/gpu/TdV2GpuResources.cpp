@@ -724,7 +724,7 @@ namespace Gpu
 		if (includeAnchoredCarry)
 			total += 1u * px * bR32 + 2u * cells * bR32 + 3u * cells * bRG32 + 2u * cells * bRGBA32; // M3: anchorClean_, anchorBarred_[2], cellDrift_, anchorPrec_[2], anchor/direct MV
 		if (includeTwoFrameStatsPool)
-			total += (3u * (9u + 2u) * cells) * bRGBA32; // prevRoleStatsTex_[0..2] + prevRoleRefEnergyTex_[0..2] (UPG-MED-3 + PROD-07)
+			total += (3u * (9u + 3u) * cells) * bRGBA32; // prevRoleStatsTex_[0..2] + prevRoleRefEnergyTex_[0..2] (3*cw x ch incl. saved grain)
 		if (includeRegionStagingInputs)
 			total += (4u * cells) * bRGBA32 + 1u * px * bR32; // inRegionFocusTex_, inRegionPriorsTex_, cellRegionAuxTex_ (2*cw*ch), inEdgeMapTex_ (M3)
 		if (includeFocusMapBokehGate)

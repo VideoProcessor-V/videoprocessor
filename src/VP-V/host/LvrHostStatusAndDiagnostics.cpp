@@ -24,6 +24,8 @@
 #include <VP-V/host/LvrHostInternal.h>
 #include <VP-V/modules/control/diagnostics/ActivityToastGpu.h>
 
+#include <cmath>
+
 namespace
 {
 	using VpvHostInternal::AlphaSourceFormatKey;
@@ -58,6 +60,20 @@ void VpvHostAccess::AppendProfileDeltaText(const void* h, std::string& changedFi
 	RendererSettingsHooks::AppendDeltaText(published, staging.lastLoaded, changedFields);
 }
 
+
+bool VpvHostAccess::TryGetExitLatencyMs(const LibplaceboVideoRenderer& r, double& outMs)
+{
+	if (OriginalPathwayOf(r))
+		return false;
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get());
+	if (!s || s->pipelineSlots.OriginalPathway())
+		return false;
+	const double v = s->vpvExitLatencyMs.load(std::memory_order_acquire);
+	if (!std::isfinite(v) || v < 0.0)
+		return false;
+	outMs = v;
+	return true;
+}
 
 bool VpvHostAccess::IsRebaseWarmupPending(const LibplaceboVideoRenderer& r)
 {

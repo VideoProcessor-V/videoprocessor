@@ -132,12 +132,30 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	if (!settings.frameAnalysisStore || settings.pipelineOriginalPathway) ReleaseFallback(FrameAnalysis::kFallbackId);
 	if (!pipelineSlots.Runs(PipelineSlots::Id::RepairDeband))
 	{
+		debandThreshold = 0.0;
+		vpDebandParams = VpDebander::Params();
+		if (activeGpu && debander.HoldsTextures())
+			debander.Release(activeGpu);
+		else
+			debander.ForgetHold();
 		for (const char* id : { "product.debander", "product.debander.extra", "product.debander.crop",
 			"deband", "deband.grain_products_missing", "vp deband", "VP deband" })
 			ReleaseFallback(id);
 	}
 	if (!pipelineSlots.Runs(PipelineSlots::Id::RepairTextureRestore))
 	{
+		detailPulseRuns = false;
+		textureRestoreRuns = false;
+		detailPulseParams = DetailPulse::Params();
+		textureRestoreParams = TextureRestore::Params();
+		if (activeGpu && detailPulse.HoldsTextures())
+			detailPulse.Release(activeGpu);
+		else
+			detailPulse.Forget();
+		if (activeGpu && textureRestore.HoldsTextures())
+			textureRestore.Release(activeGpu);
+		else
+			textureRestore.Forget();
 		for (const char* id : { "product.detail_pulse", "product.detail_pulse.crop",
 			"detail pulse", "detail pulse scene judge",
 			"product.texture_restore", "texture restore", "texture restore scene judge" })

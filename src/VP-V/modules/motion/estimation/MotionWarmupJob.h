@@ -266,33 +266,19 @@ namespace VpMotionWarmup
 			GpuAttribution::SuppressThreadScope attrSuppress;
 			if (Cancelled())
 				return false;
-			struct PrivateCache
-			{
-				pl_cache cache = nullptr;
-				PrivateCache()
-				{
-					pl_cache_params p = pl_cache_default_params;
-					p.max_object_size = 64u * 1024u * 1024u;   // matches renderer shared cache contract
-					p.max_total_size = 256u * 1024u * 1024u;   // matches renderer shared cache contract
-					cache = pl_cache_create(&p);
-				}
-				~PrivateCache() { pl_cache_destroy(&cache); }
-			} priv;   // declared before `owned`: destroyed after the device that used it
+			// Declared before `owned` so `pl_d3d11_destroy` finishes before the seed-backed cache tears down.
+			// Serves pre-existing shaders from `seedBlob` on demand (zero redundant D3DCompile) while
+			// tracking ONLY the exact shader keys used/compiled by this contract for WriteMarker.
+			VpWarmCacheMarker::SeedBackedPrivateCache priv(seedBlob);
+			std::vector<uint8_t>().swap(seedBlob);
 			if (!priv.cache || Cancelled())
 				return false;
-			// Extract pre-existing keys from seedBlob WITHOUT loading unrelated shaders into priv.cache,
-			// so priv.cache and WriteMarker record ONLY this motion contract's exact shader keys.
-			const std::vector<uint64_t> seedKeys = VpWarmCacheMarker::CollectShaderKeysFromBlob(seedBlob);
 			Owned owned(*this);
 			if (!CreateDevice(owned, priv.cache))
 				return false;
 			if (Cancelled())
 				return false;
 			pl_gpu gpu = owned.device->gpu;
-			if (!base.source.Create(gpu) || !base.target.Create(gpu))
-				return false;
-			if (Cancelled())
-				return false;
 			if (!WarmMatcher(owned, gpu))
 				return false;
 			if (Cancelled())
@@ -300,21 +286,31 @@ namespace VpMotionWarmup
 			Optional("interpolator", [&] { return WarmInterpolator(owned, gpu); });
 			if (Cancelled())
 				return false;
-			Optional("render variant", [&] { return WarmRender(owned, gpu); });
-			if (Cancelled())
-				return false;
+			// Release interpolator and matcher input planes before any render-variant allocations to
+			// minimize peak private-device VRAM at 4K.
+			owned.interpolator.reset();
+			for (pl_tex& tex : owned.planes)
+				pl_tex_destroy(gpu, &tex);
+			if (contract.warp || !contract.hooks.empty() || contract.nlsMapping)
+			{
+				Optional("render variant", [&] { return WarmRender(owned, gpu); });
+				if (Cancelled())
+					return false;
+			}
 			pl_gpu_finish(gpu);
 			if (Cancelled())
 				return false;
 			const bool envKnown = hasDeviceEnv || adapter.HighPart != 0 || adapter.LowPart != 0 ||
 				featureLevel != 0 || noCompute;
 			const std::string pkey = PersistentKey(contract, adapter, featureLevel, noCompute, envKnown);
+			const std::vector<uint64_t> usedSeedKeys = priv.UsedSeedKeys();
 			const uint64_t markerKey = pkey.empty()
 				? 0
-				: VpWarmCacheMarker::WriteMarker(priv.cache, "motion", pkey);
+				: VpWarmCacheMarker::WriteMarkerWithExtraKeys(priv.cache, "motion", pkey, usedSeedKeys);
 			if (!pkey.empty() && markerKey == 0)
-				DebugLog::Log("Motion warm-up: warm-cache marker write failed (%d objects in private cache)", pl_cache_objects(priv.cache));
-			VpWarmCacheMarker::SaveDeltaBlob(priv.cache, seedKeys, markerKey, blob);
+				DebugLog::Log("Motion warm-up: warm-cache marker write failed (%d objects in private cache, %zu seed hits)",
+					pl_cache_objects(priv.cache), usedSeedKeys.size());
+			VpWarmCacheMarker::SaveDeltaBlob(priv.cache, priv.SeedKeys(), markerKey, blob);
 			return true;
 		}
 
@@ -469,6 +465,10 @@ namespace VpMotionWarmup
 				return true;   // no rendered-picture cache in the live chain: nothing of the 6d variant to warm
 			if (Cancelled())
 				return false;
+			if (!base.source.Create(gpu) || !base.target.Create(gpu))
+				return false;
+			if (Cancelled())
+				return false;
 			pl_render_params params = base.options->params;
 			params.hooks = hooks.data();
 			params.num_hooks = static_cast<int>(hooks.size());
@@ -511,6 +511,9 @@ namespace VpMotionWarmup
 			if (!o.vectors->Run(o.matcher->Field(), o.matcher->FrameTrust(), m.minTrustedShare, 0.5f, geometry, cached->params.w,
 				cached->params.h, vectorsOut, o.matcher->SubField(), &m, o.matcher->Camera()))
 				return false;
+			// Release vector-field and matcher pyramid textures before the final rendered-warp output pass.
+			o.vectors.reset();
+			o.matcher.reset();
 			if (Cancelled())
 				return false;
 			// The extra: the warped picture 1:1 with only the OUTPUT-stage hooks (matching DejudderExtrasPresent.cpp:
@@ -688,6 +691,10 @@ namespace VpMotionWarmup
 				const std::string pkey = PersistentKey(contract, context.device, context.noCompute);
 				if (!pkey.empty() && VpWarmCacheMarker::IsSatisfied(context.cache, "motion", pkey))
 				{
+					// Cancel any superseded background compile for a previous contract key.
+					Cancel();
+					if (activeWorker)
+						activeWorker->Invalidate(false);
 					RememberAdopted(k.key);
 					gate.NoteReady(k.key);
 					retry = false;

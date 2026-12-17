@@ -59,6 +59,7 @@ namespace Vpv
 		bool GetRenderStallStatus(CString& status) const override;
 		std::vector<CString> ActiveShaders() const override;
 		bool GetPresentationTimingStatus(CString& status) const override;
+		double ExitLatencyMs() const override;
 		void SetFrameQueueMaxSize(size_t size) override;
 		void SetQueueFramePolicy(
 			size_t startupPrerollFrames,

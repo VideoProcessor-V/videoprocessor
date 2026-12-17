@@ -45,6 +45,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -348,7 +349,11 @@ namespace Vpv
 				{
 					std::lock_guard<std::mutex> g(state_->mutex);
 					if (HostSize* h = FindOrAddHostLocked(f.host))
+					{
+						h->renderThread = std::this_thread::get_id();
+						h->pendingRelease = false;
 						h->readback->SetHostGpu(f.gpu);
+					}
 				}
 				else if (f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown)
 				{
@@ -356,23 +361,82 @@ namespace Vpv
 				}
 				else if (f.kind == RE::Lifecycle::SettingsApplied && f.code != 0)
 				{
-					std::lock_guard<std::mutex> g(state_->mutex);
-					for (HostSize& h : state_->hosts)
+					bool noteDrain = false;
 					{
-						if (h.host == f.host)
+						std::lock_guard<std::mutex> g(state_->mutex);
+						for (HostSize& h : state_->hosts)
 						{
-							h.autoCpuDemand = false;
-							if (h.readback)
-								h.readback->SetDemand(h.explicitCpuDemand);
-							break;
+							if (h.host == f.host)
+							{
+								const bool hadDemand = h.explicitCpuDemand || h.autoCpuDemand
+									|| (h.readback && h.readback->Demanded());
+								h.autoCpuDemand = false;
+								if (!h.explicitCpuDemand && h.readback)
+								{
+									const bool offRenderThread =
+										h.renderThread != std::thread::id() &&
+										h.renderThread != std::this_thread::get_id();
+									if (offRenderThread)
+									{
+										// HIGH-1 sibling: never destroy staging/dispatch resources off the render thread.
+										// Immediately stop new submits and defer release to the render-thread Original drain.
+										if (hadDemand || h.pendingRelease)
+										{
+											h.readback->DeferDemandOff();
+											h.pendingRelease = true;
+											noteDrain = true;
+										}
+									}
+									else
+									{
+										const bool wasPending = h.pendingRelease;
+										h.pendingRelease = false;
+										h.readback->SetDemand(false);
+										if (wasPending)
+											h.readback->Release();
+									}
+								}
+								break;
+							}
 						}
+					}
+					if (noteDrain)
+						Hub::ExtensionHub::Instance().NotePendingOriginalDrain(f.host);
+				}
+			}
+			void OnOriginalPathwayRenderDrain(const void* host) override
+			{
+				if (!host)
+					return;
+				std::lock_guard<std::mutex> g(state_->mutex);
+				for (HostSize& h : state_->hosts)
+				{
+					if (h.host == host)
+					{
+						h.renderThread = std::this_thread::get_id();
+						if (h.pendingRelease)
+						{
+							h.pendingRelease = false;
+							if (!h.explicitCpuDemand && !h.autoCpuDemand && h.readback)
+							{
+								h.readback->SetDemand(false);
+								h.readback->Release();
+							}
+						}
+						break;
 					}
 				}
 			}
 			bool OnFrame(RE::FrameContext& c) override
 			{
-				if (c.phase != RE::FramePhase::Entrance || c.image == nullptr || c.image->num_planes < 1
-					|| c.image->planes[0].texture == nullptr || Hub::ExtensionHub::Instance().OriginalPathway(c.host))
+				if (c.phase != RE::FramePhase::Entrance)
+					return false;
+				if (c.host != nullptr && Hub::ExtensionHub::Instance().OriginalPathway(c.host))
+				{
+					OnOriginalPathwayRenderDrain(c.host);
+					return false;
+				}
+				if (c.image == nullptr || c.image->num_planes < 1 || c.image->planes[0].texture == nullptr)
 					return false;
 				VpSkeleton::Dims luma;
 				luma.width = uint32_t(c.image->planes[0].texture->params.w);
@@ -393,10 +457,17 @@ namespace Vpv
 					std::lock_guard<std::mutex> g(state_->mutex);
 					if (HostSize* h = FindOrAddHostLocked(c.host))
 					{
+						h->renderThread = std::this_thread::get_id();
+						const bool wasPending = h->pendingRelease;
+						h->pendingRelease = false;
 						h->autoCpuDemand = graphAdmitted;
 						cpuWanted = h->explicitCpuDemand || h->autoCpuDemand;
 						if (h->readback)
+						{
+							if (!cpuWanted && wasPending)
+								h->readback->Release();
 							h->readback->SetDemand(cpuWanted);
+						}
 						rb = h->readback;
 					}
 					if (cpuWanted && demand != nullptr)
@@ -558,6 +629,8 @@ namespace Vpv
 				const void* host = nullptr;
 				VpSkeleton::Dims luma;
 				uint64_t bytes = 0;   // EdgeMapFillReserveBytes(luma)
+				std::thread::id renderThread{};
+				bool pendingRelease = false;
 				bool explicitCpuDemand = false;
 				bool autoCpuDemand = false;
 				std::shared_ptr<EdgeMapCpuReadback> readback = std::make_shared<EdgeMapCpuReadback>();

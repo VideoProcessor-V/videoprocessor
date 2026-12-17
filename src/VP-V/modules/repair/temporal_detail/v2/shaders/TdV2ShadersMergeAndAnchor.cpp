@@ -464,18 +464,9 @@ for (int b = 0; b < 3; ++b)
                     if (pTr > 9.0 * centerGateScale) continue;
                 }
                 {
-                    vec4 pPrior2b = texelFetch(cell_prior, ivec2(ncx, ncy), 0);
-                    float pRawRetG = (td_is_bad(pPrior2b.x) || pPrior2b.x < 0.0) ? 0.0 : pPrior2b.x;
-                    float pOwnGL = 0.0;
-                    if (u_has_clean_split > 0.5)
-                    {
-                        float pFiY = texelFetch(cell_focus, ivec2(ncx, ncy), 0).y;
-                        if (!td_is_bad(pFiY) && pFiY > 0.0) pOwnGL = pFiY;
-                    }
-                    float pGG = td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, pOwnGL + pRawRetG);
-                    float pBandG = (b == 0)
-                        ? td_eff_low_band_base_grain_var(pRawRetG, pOwnGL, TD_GAIN_LOW, pGG, u_has_clean_split > 0.5)
-                        : (pRawRetG * pGG);
+                    // MED-2: Read previous same-role frame's saved (effLowGrain, effRetainedGrain) snapshot.
+                    vec2 prevG2b = texelFetch(prev_cell_ref_energy, ivec2(2 * TD_CW + ncx, ncy), 0).xy;
+                    float pBandG = (b == 0) ? prevG2b.x : prevG2b.y;
                     poolGrainSum += pnc * pBandG;
                     poolGrainCnt += pnc;
                 }

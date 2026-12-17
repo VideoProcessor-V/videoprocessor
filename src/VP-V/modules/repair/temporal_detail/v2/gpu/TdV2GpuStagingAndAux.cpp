@@ -1636,7 +1636,6 @@ namespace Gpu
 				return false;
 			const std::vector<float>& buf = scratchFloatBuf_;
 			std::vector<double> logRatios;
-			std::vector<double> cellWeights;
 			std::vector<double> cellSteps;
 			cellSteps.reserve(static_cast<size_t>(cw) * static_cast<size_t>(ch));
 			for (size_t i = 0; i < static_cast<size_t>(cw) * static_cast<size_t>(ch); ++i)
@@ -1657,10 +1656,7 @@ namespace Gpu
 				{
 					const double lr = std::log(eCur / ePrv);
 					if (std::isfinite(lr))
-					{
 						logRatios.push_back(lr);
-						cellWeights.push_back(std::sqrt(eCur * ePrv));
-					}
 				}
 			}
 			// UPG-HIGH-4: Use exact RobustStats::Median matching CPU TdV2NonBlockStepEstimator::Measure!
@@ -1674,7 +1670,7 @@ namespace Gpu
 				sum.trustedCellCount = logRatios.size();
 				if (!logRatios.empty())
 				{
-					sum.relativeSharpnessR = WeightedMedianMeanOfMiddle(logRatios, cellWeights);
+					sum.relativeSharpnessR = RobustStats::Median(logRatios, RobustStats::MedianRule::MeanOfMiddle);
 					sum.valid = std::isfinite(sum.relativeSharpnessR);
 				}
 				*outSharpness = sum;

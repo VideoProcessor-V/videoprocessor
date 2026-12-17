@@ -38,6 +38,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace CameraLink { class CameraLinkCore; class CameraDump; class CameraGuidanceAdapter; class CameraLane; }
@@ -49,6 +50,7 @@ namespace Vpv
 	{
 		namespace RE = RendererExtension;
 
+		struct CameraHostRecord;
 		struct CameraHostState;
 
 		// M6 / M-02 (camera audit 2026-11-28): the ONE rule that binds the camera label fill's P8 storage.
@@ -85,6 +87,7 @@ namespace Vpv
 
 			const char* Name() const override { return kName; }
 			void OnLifecycle(RE::LifecycleFacts&) override;
+			void OnOriginalPathwayRenderDrain(const void* host) override;
 			bool OnFrame(RE::FrameContext&) override;
 			void OnStatus(const RE::Context&, RE::StatusKind, std::vector<std::string>&, const char*, const char*) override;
 			bool OnCommand(const RE::Context&, const char*, const char*, std::string&) override;
@@ -122,6 +125,11 @@ namespace Vpv
 			// Every other reconcile (GpuCreated, stale core) reuses the cache; the file is read only while none exists (the fallback).
 			void Reconcile(const void* host, int originalFlag, pl_gpu gpu, const RE::AppliedVpvSections* sections = nullptr,
 				bool refreshFile = false);
+			std::shared_ptr<CameraHostRecord> RecordOf(const void* host, bool create) const;
+			std::shared_ptr<CameraHostState> StateOf(const void* host) const;
+			void RecordRenderThread(const void* host);
+			std::thread::id RenderThreadOf(const void* host) const;
+			void DrainPendingReconcile(const void* host);
 			struct SettingsCache
 			{
 				Skeleton::Settings skeleton;   // before the pathway override
@@ -143,7 +151,8 @@ namespace Vpv
 
 			Skeleton::ConfigLoader loader_;
 			EngineDirectoryProvider engines_;
-			Hub::HostSlots<CameraHostState> hosts_;
+			mutable Hub::HostSlots<CameraHostRecord> records_;
+			mutable std::mutex recordCreateMutex_;
 			mutable std::mutex cacheMutex_;
 			std::map<const void*, SettingsCache> cache_;   // under cacheMutex_
 			std::shared_ptr<void> linkDirectory_;
