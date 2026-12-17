@@ -2419,6 +2419,585 @@ namespace VideoProcessorTest
 			Assert::IsTrue(countExtendDups() > 0,
 				L"GAP-14 negative control: duplicate packed extendVariant on seq=7 must trigger ComputeOnce dupFrames > 0");
 		}
+
+		// PROD-BUG-SKELETON-LIVE-TOGGLE-UAF (Rule-3 Red->Green, concurrency):
+		// Off-render-thread Lifecycle::SettingsApplied (analysis_lane: on -> off -> on) must NEVER tear down
+		// or mutate pl_gpu / SkeletonGpuDispatcher off the render thread; it must stage and drain cleanly on
+		// the render thread's next Begin/Entrance while same-thread render calls apply synchronously.
+		BEGIN_TEST_METHOD_ATTRIBUTE(OffRenderThreadSettingsAppliedDefersSkeletonGpuTeardownToRenderThread)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OffRenderThreadSettingsAppliedDefersSkeletonGpuTeardownToRenderThread)
+		{
+			namespace RE = ::RendererExtension;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"D3D11 WARP fixture must initialize");
+			pl_gpu gpu = fixture.Gpu();
+			Assert::IsNotNull(gpu, L"WARP pl_gpu must be valid");
+
+			constexpr int kW = 128, kH = 64;
+			std::vector<uint16_t> luma(size_t(kW) * kH, uint16_t(512u << 6));
+			ScopedPlTex renderPlane(gpu, ReadableR16(gpu, kW, kH));
+			{
+				pl_tex_transfer_params up{};
+				up.tex = renderPlane.tex;
+				up.ptr = luma.data();
+				Assert::IsTrue(pl_tex_upload(gpu, &up), L"upload WARP R16 plane");
+			}
+
+			struct WarpHost
+			{
+				VpResync::Shadow resync;
+				VpResync::Drive resyncDrive;
+				Vpv::Resync::HostBinding binding{ this, resync, resyncDrive };
+			} hostObj;
+			const void* host = &hostObj;
+
+			uint64_t tickUs = 100000u;
+			Vpv::Skeleton::SkeletonModule sk(
+				[](ConfigFile&) { return false; },
+				[&tickUs]() { tickUs += 16667u; return tickUs; });
+			sk.SetWorkerThreadsForTesting(false);
+			Vpv::Resync::ResyncExtension resync;
+
+			CardProfile card;
+			card.vramBudgetBytes = 4ull << 30;
+			card.vramUsageBytes = 0u;
+			sk.SetCardForTesting(card);
+
+			struct CleanupGuard
+			{
+				Vpv::Skeleton::SkeletonModule* sk;
+				Vpv::Resync::ResyncExtension* resync;
+				const void* host;
+				~CleanupGuard()
+				{
+					RE::LifecycleFacts rel;
+					rel.host = host;
+					rel.kind = RE::Lifecycle::GpuReleased;
+					sk->OnLifecycle(rel);
+					resync->OnLifecycle(rel);
+					VpFrameAnalysis::SourceFrameTap::UnregisterAll(host);
+					VpSkeleton::VramUsers::Instance().ResetForTesting();
+				}
+			} cleanup{ &sk, &resync, host };
+
+			struct OwnedSections
+			{
+				std::map<std::string, std::string> skel;
+				RE::AppliedVpvSections sec;
+				explicit OwnedSections(const char* laneMode)
+				{
+					skel["analysis_lane"] = laneMode;
+					skel["skeleton_gpu_gap"] = "after_render";
+					sec.skeleton = &skel;
+				}
+			};
+
+			{
+				RE::LifecycleFacts ra;
+				ra.host = host;
+				ra.kind = RE::Lifecycle::SettingsApplied;
+				ra.subject = "on";
+				resync.OnLifecycle(ra);
+			}
+			{
+				RE::LifecycleFacts lc;
+				lc.host = host;
+				lc.kind = RE::Lifecycle::GpuCreated;
+				lc.gpu = gpu;
+				lc.device = fixture.Device();
+				sk.OnLifecycle(lc);
+			}
+			{
+				const OwnedSections onSec("on");
+				RE::LifecycleFacts sa;
+				sa.host = host;
+				sa.kind = RE::Lifecycle::SettingsApplied;
+				sa.appliedSections = &onSec.sec;
+				sk.OnLifecycle(sa);
+			}
+
+			auto driveFrame = [&](int64_t seq) {
+				RE::IngressContext ic;
+				ic.host = host; ic.seq = seq; ic.queueGeneration = 1; ic.stateKey = 0x3000; ic.formatKey = 9;
+				ic.frameCounter = seq; ic.timestamp = seq * 1000; ic.ticksPerSecond = 24000; ic.measuredRateHz = 24.0;
+				resync.OnIngress(ic);
+
+				SourceFrameView v;
+				v.seq = uint64_t(seq);
+				v.luma = luma.data();
+				v.width = kW;
+				v.height = kH;
+				v.strideSamples = kW;
+				v.msbShift = 6;
+				VpFrameAnalysis::SourceFrameTap::Deliver(host, v);
+
+				RE::FrameContext beg;
+				beg.host = host; beg.phase = RE::FramePhase::Begin; beg.seq = seq; beg.width = kW; beg.height = kH;
+				resync.OnFrame(beg);
+				sk.OnFrame(beg);
+
+				pl_frame img{};
+				img.num_planes = 1;
+				img.planes[0].texture = renderPlane.tex;
+				img.planes[0].components = 1;
+				img.planes[0].component_mapping[0] = 0;
+
+				RE::FrameContext ent;
+				ent.host = host; ent.phase = RE::FramePhase::Entrance; ent.seq = seq; ent.width = kW; ent.height = kH;
+				ent.image = &img;
+				sk.OnFrame(ent);
+
+				RE::FrameContext aft;
+				aft.host = host; aft.phase = RE::FramePhase::AfterRender; aft.seq = seq; aft.width = kW; aft.height = kH;
+				sk.OnFrame(aft);
+			};
+
+			int64_t seq = 1;
+			for (; seq <= 4; ++seq)
+				driveFrame(seq);
+			Assert::IsTrue(sk.Active(host), L"SkeletonModule must be active on render thread");
+			Assert::IsNotNull(sk.GpuDispatcherFor(host), L"SkeletonGpuDispatcher must be alive before off-thread toggle");
+
+			// 1. Off-render-thread SettingsApplied(off) must defer (NOT destroy dispatcher off-thread).
+			{
+				std::thread offThread([&]() {
+					const OwnedSections offSec("off");
+					RE::LifecycleFacts sa;
+					sa.host = host;
+					sa.kind = RE::Lifecycle::SettingsApplied;
+					sa.appliedSections = &offSec.sec;
+					sk.OnLifecycle(sa);
+				});
+				offThread.join();
+			}
+			Assert::IsTrue(sk.Active(host),
+				L"off-render-thread SettingsApplied(off) must defer and not tear down lane off the render thread");
+			Assert::IsNotNull(sk.GpuDispatcherFor(host),
+				L"off-render-thread SettingsApplied(off) must not destroy pl_gpu SkeletonGpuDispatcher off the render thread");
+
+			// Next render-thread frame drains the pending reconcile and releases dispatcher on the render thread.
+			driveFrame(seq++);
+			Assert::IsFalse(sk.Active(host), L"render-thread Begin/Entrance must drain deferred SettingsApplied(off)");
+			Assert::IsNull(sk.GpuDispatcherFor(host), L"deferred SettingsApplied(off) must release GPU dispatcher on render thread");
+
+			// 2. Concurrent stress: background thread hammers SettingsApplied(on/off) while render thread drives frames.
+			std::atomic<bool> stopToggle{ false };
+			std::thread toggler([&]() {
+				int step = 0;
+				while (!stopToggle.load(std::memory_order_acquire))
+				{
+					const OwnedSections sec((step++ & 1) == 0 ? "on" : "off");
+					RE::LifecycleFacts sa;
+					sa.host = host;
+					sa.kind = RE::Lifecycle::SettingsApplied;
+					sa.appliedSections = &sec.sec;
+					sk.OnLifecycle(sa);
+					std::this_thread::yield();
+				}
+			});
+			for (int i = 0; i < 40; ++i)
+				driveFrame(seq++);
+			stopToggle.store(true, std::memory_order_release);
+			toggler.join();
+
+			// 3. Negative control: same-thread (render-thread) SettingsApplied applies IMMEDIATELY (synchronously).
+			{
+				const OwnedSections onSec("on");
+				RE::LifecycleFacts sa;
+				sa.host = host;
+				sa.kind = RE::Lifecycle::SettingsApplied;
+				sa.appliedSections = &onSec.sec;
+				sk.OnLifecycle(sa);
+				Assert::IsTrue(sk.Active(host), L"negative control: render-thread SettingsApplied(on) applies synchronously");
+				Assert::IsNotNull(sk.GpuDispatcherFor(host), L"negative control: render-thread SettingsApplied(on) creates dispatcher synchronously");
+
+				const OwnedSections offSec("off");
+				sa.appliedSections = &offSec.sec;
+				sk.OnLifecycle(sa);
+				Assert::IsFalse(sk.Active(host), L"negative control: render-thread SettingsApplied(off) applies synchronously");
+				Assert::IsNull(sk.GpuDispatcherFor(host), L"negative control: render-thread SettingsApplied(off) releases dispatcher synchronously");
+			}
+		}
+
+		// Deliverable 3 (Rule-3 Red->Green + Rule-4 Negative Control):
+		// Owner-fill GPU products declared Backend::GpuCompute without a SkeletonGpuDispatcher kernel
+		// (e.g. kFocusMap, kCodingEvidence demanded by TD v2) must NOT be queued into LivePending or
+		// dispatched to SkeletonGpuDispatcher (zero "no kernel for the product" failures, zero
+		// skeleton_gpu_failed fallback), while direct DispatchLive on an unsupported product still
+		// visibly fails with "no kernel for the product" (Rule 4).
+		BEGIN_TEST_METHOD_ATTRIBUTE(OwnerFillGpuProductWithoutDispatcherKernelDoesNotFailSkeletonGpuDispatcher)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OwnerFillGpuProductWithoutDispatcherKernelDoesNotFailSkeletonGpuDispatcher)
+		{
+			namespace RE = ::RendererExtension;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"D3D11 WARP fixture must initialize");
+			pl_gpu gpu = fixture.Gpu();
+			Assert::IsNotNull(gpu, L"WARP pl_gpu must be valid");
+
+			constexpr int kW = 128, kH = 64;
+			std::vector<uint16_t> luma(size_t(kW) * kH, uint16_t(512u << 6));
+			ScopedPlTex renderPlane(gpu, ReadableR16(gpu, kW, kH));
+			{
+				pl_tex_transfer_params up{};
+				up.tex = renderPlane.tex;
+				up.ptr = luma.data();
+				Assert::IsTrue(pl_tex_upload(gpu, &up), L"upload WARP R16 plane");
+			}
+
+			struct WarpHost
+			{
+				VpResync::Shadow resync;
+				VpResync::Drive resyncDrive;
+				Vpv::Resync::HostBinding binding{ this, resync, resyncDrive };
+			} hostObj;
+			const void* host = &hostObj;
+			const int tdOwner = 0;
+
+			uint64_t tickUs = 100000u;
+			Vpv::Skeleton::SkeletonModule sk(
+				[](ConfigFile&) { return false; },
+				[&tickUs]() { tickUs += 16667u; return tickUs; });
+			sk.SetWorkerThreadsForTesting(false);
+			Vpv::Resync::ResyncExtension resync;
+
+			CardProfile card;
+			card.vramBudgetBytes = 4ull << 30;
+			card.vramUsageBytes = 0u;
+			sk.SetCardForTesting(card);
+
+			struct CleanupGuard
+			{
+				Vpv::Skeleton::SkeletonModule* sk;
+				Vpv::Resync::ResyncExtension* resync;
+				const void* host;
+				const void* owner;
+				~CleanupGuard()
+				{
+					sk->ClearExternalDemand(host, owner);
+					RE::LifecycleFacts rel;
+					rel.host = host;
+					rel.kind = RE::Lifecycle::GpuReleased;
+					sk->OnLifecycle(rel);
+					resync->OnLifecycle(rel);
+					VpFrameAnalysis::SourceFrameTap::UnregisterAll(host);
+					VpSkeleton::VramUsers::Instance().ResetForTesting();
+				}
+			} cleanup{ &sk, &resync, host, &tdOwner };
+
+			// Demand kFocusMap + kCodingEvidence + kP10GrainSplit (mirrors TdHostConnection::EnsureDemand).
+			{
+				VpSkeleton::ConsumerDecl decl;
+				decl.id = 9101u;
+				decl.name = "td_owner_fill_gpu_consumer";
+				VpSkeleton::AddConsume(decl, kFocusMap);
+				VpSkeleton::AddConsume(decl, kCodingEvidence);
+				VpSkeleton::AddConsume(decl, kP10GrainSplit);
+				sk.SetExternalDemand(host, &tdOwner, { decl }, {});
+			}
+
+			{
+				RE::LifecycleFacts ra;
+				ra.host = host;
+				ra.kind = RE::Lifecycle::SettingsApplied;
+				ra.subject = "on";
+				resync.OnLifecycle(ra);
+			}
+			{
+				RE::LifecycleFacts lc;
+				lc.host = host;
+				lc.kind = RE::Lifecycle::GpuCreated;
+				lc.gpu = gpu;
+				lc.device = fixture.Device();
+				sk.OnLifecycle(lc);
+			}
+			{
+				std::map<std::string, std::string> onSkel;
+				onSkel["analysis_lane"] = "on";
+				onSkel["skeleton_gpu_gap"] = "after_render";
+				RE::AppliedVpvSections onSec;
+				onSec.skeleton = &onSkel;
+				RE::LifecycleFacts sa;
+				sa.host = host;
+				sa.kind = RE::Lifecycle::SettingsApplied;
+				sa.appliedSections = &onSec;
+				sk.OnLifecycle(sa);
+			}
+
+			for (int64_t seq = 1; seq <= 6; ++seq)
+			{
+				RE::IngressContext ic;
+				ic.host = host; ic.seq = seq; ic.queueGeneration = 1; ic.stateKey = 0x4000; ic.formatKey = 9;
+				ic.frameCounter = seq; ic.timestamp = seq * 1000; ic.ticksPerSecond = 24000; ic.measuredRateHz = 24.0;
+				resync.OnIngress(ic);
+
+				SourceFrameView v;
+				v.seq = uint64_t(seq);
+				v.luma = luma.data();
+				v.width = kW;
+				v.height = kH;
+				v.strideSamples = kW;
+				v.msbShift = 6;
+				VpFrameAnalysis::SourceFrameTap::Deliver(host, v);
+
+				RE::FrameContext beg;
+				beg.host = host; beg.phase = RE::FramePhase::Begin; beg.seq = seq; beg.width = kW; beg.height = kH;
+				resync.OnFrame(beg);
+				sk.OnFrame(beg);
+
+				pl_frame img{};
+				img.num_planes = 1;
+				img.planes[0].texture = renderPlane.tex;
+				img.planes[0].components = 1;
+				img.planes[0].component_mapping[0] = 0;
+
+				RE::FrameContext ent;
+				ent.host = host; ent.phase = RE::FramePhase::Entrance; ent.seq = seq; ent.width = kW; ent.height = kH;
+				ent.image = &img;
+				sk.OnFrame(ent);
+
+				RE::FrameContext aft;
+				aft.host = host; aft.phase = RE::FramePhase::AfterRender; aft.seq = seq; aft.width = kW; aft.height = kH;
+				sk.OnFrame(aft);
+			}
+
+			const SkeletonGpuDispatcher* disp = sk.GpuDispatcherFor(host);
+			Assert::IsNotNull(disp, L"SkeletonGpuDispatcher must be live");
+			Assert::AreEqual(uint64_t(0), disp->Stats().failures,
+				L"owner-fill GPU products without a dispatcher kernel must produce 0 SkeletonGpuDispatcher failures");
+			Assert::AreEqual(std::string(), disp->LastError(),
+				L"SkeletonGpuDispatcher LastError must remain empty");
+
+			std::vector<std::string> fallbacks;
+			RE::Context sc;
+			sc.host = host;
+			sk.OnStatus(sc, RE::StatusKind::Fallbacks, fallbacks, nullptr, nullptr);
+			for (const std::string& line : fallbacks)
+			{
+				Assert::IsTrue(line.find("no kernel for the product") == std::string::npos,
+					L"fallbacks must not contain 'no kernel for the product'");
+				Assert::IsTrue(line.find("skeleton_gpu_failed") == std::string::npos,
+					L"fallbacks must not engage skeleton_gpu_failed for owner-fill GPU products");
+			}
+
+			// Rule-4 Negative Control: calling DispatchLive directly on an unsupported product MUST still visibly fail.
+			{
+				SkeletonGpuDispatcher probeDisp(gpu, true);
+				struct ProbeGuard { SkeletonGpuDispatcher& d; ~ProbeGuard() { d.Release(); } } pg{ probeDisp };
+				Node unsupportedNode;
+				unsupportedNode.id = kFocusMap;
+				unsupportedNode.backend = Backend::GpuCompute;
+				VpSkeleton::Header hdr{};
+				Assert::IsFalse(probeDisp.DispatchLive(unsupportedNode, 1u, 0, hdr, 0u),
+					L"Rule-4 negative control: direct DispatchLive on unsupported product must return false");
+				Assert::AreEqual(uint64_t(1), probeDisp.Stats().failures,
+					L"Rule-4 negative control: direct DispatchLive failure must increment failure counter");
+				Assert::AreEqual(std::string("no kernel for the product"), probeDisp.LastError(),
+					L"Rule-4 negative control: direct DispatchLive failure must record exact error text");
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(OffRenderThreadSettingsAppliedDefersOffToOnAndDrainsOriginalPathwayTeardown)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OffRenderThreadSettingsAppliedDefersOffToOnAndDrainsOriginalPathwayTeardown)
+		{
+			namespace RE = ::RendererExtension;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"D3D11 WARP fixture must initialize");
+			pl_gpu gpu = fixture.Gpu();
+			Assert::IsNotNull(gpu, L"WARP pl_gpu must be valid");
+
+			constexpr int kW = 128, kH = 64;
+			std::vector<uint16_t> luma(size_t(kW) * kH, uint16_t(512u << 6));
+			ScopedPlTex renderPlane(gpu, ReadableR16(gpu, kW, kH));
+			{
+				pl_tex_transfer_params up{};
+				up.tex = renderPlane.tex;
+				up.ptr = luma.data();
+				Assert::IsTrue(pl_tex_upload(gpu, &up), L"upload WARP R16 plane");
+			}
+
+			struct WarpHost
+			{
+				VpResync::Shadow resync;
+				VpResync::Drive resyncDrive;
+				Vpv::Resync::HostBinding binding{ this, resync, resyncDrive };
+			} hostObj;
+			const void* host = &hostObj;
+
+			uint64_t tickUs = 100000u;
+			Vpv::Skeleton::SkeletonModule sk(
+				[](ConfigFile&) { return false; },
+				[&tickUs]() { tickUs += 16667u; return tickUs; });
+			Vpv::Resync::ResyncExtension resync;
+
+			CardProfile card;
+			card.vramBudgetBytes = 4ull << 30;
+			card.vramUsageBytes = 0u;
+			sk.SetCardForTesting(card);
+
+			struct CleanupGuard
+			{
+				Vpv::Skeleton::SkeletonModule* sk;
+				Vpv::Resync::ResyncExtension* resync;
+				const void* host;
+				~CleanupGuard()
+				{
+					Vpv::Hub::ExtensionHub::Instance().DrainOriginalPathwayRenderThread(host);
+					Vpv::Hub::ExtensionHub::Instance().ForgetHost(host);
+					RE::LifecycleFacts rel;
+					rel.host = host;
+					rel.kind = RE::Lifecycle::GpuReleased;
+					sk->OnLifecycle(rel);
+					resync->OnLifecycle(rel);
+					VpFrameAnalysis::SourceFrameTap::UnregisterAll(host);
+					VpSkeleton::VramUsers::Instance().ResetForTesting();
+				}
+			} cleanup{ &sk, &resync, host };
+
+			auto driveFrame = [&](int64_t seq) {
+				RE::IngressContext ic;
+				ic.host = host; ic.seq = seq; ic.queueGeneration = 1; ic.stateKey = 0x5000; ic.formatKey = 11;
+				ic.frameCounter = seq; ic.timestamp = seq * 1000; ic.ticksPerSecond = 24000; ic.measuredRateHz = 24.0;
+				resync.OnIngress(ic);
+
+				SourceFrameView v;
+				v.seq = uint64_t(seq);
+				v.luma = luma.data();
+				v.width = kW;
+				v.height = kH;
+				v.strideSamples = kW;
+				v.msbShift = 6;
+				VpFrameAnalysis::SourceFrameTap::Deliver(host, v);
+
+				RE::FrameContext beg;
+				beg.host = host; beg.phase = RE::FramePhase::Begin; beg.seq = seq; beg.width = kW; beg.height = kH;
+				resync.OnFrame(beg);
+				sk.OnFrame(beg);
+
+				pl_frame img{};
+				img.num_planes = 1;
+				img.planes[0].texture = renderPlane.tex;
+				img.planes[0].components = 1;
+				img.planes[0].component_mapping[0] = 0;
+
+				RE::FrameContext ent;
+				ent.host = host; ent.phase = RE::FramePhase::Entrance; ent.seq = seq; ent.width = kW; ent.height = kH;
+				ent.image = &img;
+				sk.OnFrame(ent);
+
+				RE::FrameContext aft;
+				aft.host = host; aft.phase = RE::FramePhase::AfterRender; aft.seq = seq; aft.width = kW; aft.height = kH;
+				sk.OnFrame(aft);
+			};
+
+			// Initialize on render thread with analysis_lane=off and zero external demand -> inactive, no WARP dispatcher.
+			{
+				RE::LifecycleFacts ra;
+				ra.host = host;
+				ra.kind = RE::Lifecycle::SettingsApplied;
+				ra.subject = "on";
+				resync.OnLifecycle(ra);
+
+				RE::LifecycleFacts lc;
+				lc.host = host;
+				lc.kind = RE::Lifecycle::GpuCreated;
+				lc.gpu = gpu;
+				lc.device = fixture.Device();
+				sk.OnLifecycle(lc);
+
+				std::map<std::string, std::string> offSkel;
+				offSkel["analysis_lane"] = "off";
+				RE::AppliedVpvSections offSec;
+				offSec.skeleton = &offSkel;
+				RE::LifecycleFacts sa;
+				sa.host = host;
+				sa.kind = RE::Lifecycle::SettingsApplied;
+				sa.appliedSections = &offSec;
+				sk.OnLifecycle(sa);
+			}
+			driveFrame(1);
+			Assert::IsFalse(sk.Active(host), L"initial analysis_lane=off must stay inactive");
+			Assert::IsNull(sk.GpuDispatcherFor(host), L"initial analysis_lane=off must allocate no WARP dispatcher");
+
+			// 1. LOW-1: Deterministic off-render-thread SettingsApplied (analysis_lane: off -> on).
+			// Must NOT synchronously allocate SkeletonGpuDispatcher/pl_tex on the off-render thread!
+			std::thread offThreadEnable([&]() {
+				std::map<std::string, std::string> onSkel;
+				onSkel["analysis_lane"] = "on";
+				onSkel["skeleton_gpu_gap"] = "after_render";
+				RE::AppliedVpvSections onSec;
+				onSec.skeleton = &onSkel;
+				RE::LifecycleFacts sa;
+				sa.host = host;
+				sa.kind = RE::Lifecycle::SettingsApplied;
+				sa.appliedSections = &onSec;
+				sk.OnLifecycle(sa);
+			});
+			offThreadEnable.join();
+
+			Assert::IsFalse(sk.Active(host),
+				L"off-render-thread off -> on must defer bundle activation until render-thread OnFrame");
+			Assert::IsNull(sk.GpuDispatcherFor(host),
+				L"off-render-thread off -> on must not create SkeletonGpuDispatcher off the render thread");
+
+			// Render thread drains pending reconcile on driveFrame(2) and builds live WARP dispatcher + workers.
+			driveFrame(2);
+			Assert::IsTrue(sk.Active(host), L"render-thread OnFrame must drain deferred off -> on activation");
+			Assert::IsNotNull(sk.GpuDispatcherFor(host), L"render-thread OnFrame must build WARP SkeletonGpuDispatcher");
+			Assert::IsTrue(sk.WorkersRunning(host), L"active SkeletonModule must have LaneWorkerThreads running");
+
+			// 2. Pass-A HIGH-1: Live VP-V -> Original switch (SettingsApplied code = 1) from an off-render thread.
+			// Must immediately stop CPU worker threads & tap registration off-thread (zero pl_gpu calls) and defer
+			// WARP SkeletonGpuDispatcher destruction to render-thread OnOriginalPathwayRenderDrain!
+			std::thread offThreadOriginal([&]() {
+				RE::LifecycleFacts toOrig;
+				toOrig.host = host;
+				toOrig.kind = RE::Lifecycle::SettingsApplied;
+				toOrig.code = 1;
+				sk.OnLifecycle(toOrig);
+			});
+			offThreadOriginal.join();
+
+			Assert::IsFalse(sk.WorkersRunning(host),
+				L"off-render-thread Original switch must immediately stop and join LaneWorkerThreads");
+			Assert::IsFalse(sk.TapRegistered(host),
+				L"off-render-thread Original switch must immediately unregister SourceFrameTap");
+			Assert::IsTrue(Vpv::Hub::ExtensionHub::Instance().HasPendingOriginalDrain(host),
+				L"off-render-thread Original switch must mark pending render-thread Original drain");
+			Assert::IsNotNull(sk.GpuDispatcherFor(host),
+				L"off-render-thread Original switch must not destroy WARP SkeletonGpuDispatcher off the render thread");
+
+			// Render-thread Original drain releases the WARP dispatcher and bundle cleanly.
+			sk.OnOriginalPathwayRenderDrain(host);
+			Assert::IsFalse(sk.Active(host), L"OnOriginalPathwayRenderDrain must tear down active bundle");
+			Assert::IsNull(sk.GpuDispatcherFor(host), L"OnOriginalPathwayRenderDrain must release WARP dispatcher");
+
+			// 3. Pass-A HIGH-2: SupportsProduct is static IsDispatcherProduct (P10/P11/P12 true even before AddKernel,
+			// owner-fill FocusMap/EdgeMap false), while missing P10 AddKernel routes to DispatchLive and fails visibly!
+			{
+				SkeletonGpuDispatcher bareDisp(gpu, true);
+				struct BareGuard { SkeletonGpuDispatcher& d; ~BareGuard() { d.Release(); } } bg{ bareDisp };
+				Assert::IsTrue(bareDisp.SupportsProduct(kP10GrainSplit), L"P10 is a static dispatcher product");
+				Assert::IsTrue(bareDisp.SupportsProduct(kP11RegionBlockStats), L"P11 is a static dispatcher product");
+				Assert::IsTrue(bareDisp.SupportsProduct(kP12LightLevel), L"P12 is a static dispatcher product");
+				Assert::IsFalse(bareDisp.SupportsProduct(kFocusMap), L"FocusMap is owner-filled, not a dispatcher product");
+				Assert::IsFalse(bareDisp.SupportsProduct(kEdgeMap), L"EdgeMap is owner-filled, not a dispatcher product");
+
+				Node unregP10;
+				unregP10.id = kP10GrainSplit;
+				unregP10.backend = Backend::GpuCompute;
+				VpSkeleton::Header hdr{};
+				Assert::IsFalse(bareDisp.DispatchLive(unregP10, 1u, 0, hdr, 0u),
+					L"missing P10 AddKernel registration must fail visibly in DispatchLive (Rule 4)");
+				Assert::AreEqual(uint64_t(1), bareDisp.Stats().failures);
+				Assert::AreEqual(std::string("no kernel for the product"), bareDisp.LastError());
+			}
+		}
 	};
 
 	TEST_CLASS(SkeletonDispatcherCostTests)

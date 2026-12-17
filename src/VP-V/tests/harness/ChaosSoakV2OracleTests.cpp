@@ -20,6 +20,7 @@
 #include <VP-V/core/vprenderer/EdgeBlanking.h>
 #include <VP-V/modules/output/presentation/RepeatReusePolicy.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -306,6 +307,61 @@ namespace ChaosSoakV2OracleTest
 				Assert::IsFalse(bad.passed, L"Oracle 1 negative control 1E: Stop()+Destroy() > 3000 ms must fail");
 				Assert::AreEqual(std::string("TEARDOWN_JOIN_TIMEOUT"), bad.failureCode);
 			}
+
+			// Negative Control 1F (Rule 3, MED-1): Live refcount + aliveMagic SourceBuffer tracker catches both
+			// retained post-Destroy() references (refs > 1) and post-destruction Release() UAF!
+			{
+				struct RefTrackedBuffer
+				{
+					std::atomic<uint32_t> aliveMagic{ ChaosSoakV2::kSourceBufferAliveMagic };
+					std::atomic<long> references{ 1 };
+					std::atomic<int>* uafCount = nullptr;
+					void AddRef() noexcept { references.fetch_add(1, std::memory_order_relaxed); }
+					void Release() noexcept
+					{
+						if (aliveMagic.load(std::memory_order_acquire) != ChaosSoakV2::kSourceBufferAliveMagic)
+						{
+							if (uafCount)
+								uafCount->fetch_add(1, std::memory_order_relaxed);
+							return;
+						}
+						references.fetch_sub(1, std::memory_order_acq_rel);
+					}
+					void MarkDestroyed() noexcept { aliveMagic.store(0xDEADDEADu, std::memory_order_release); }
+				};
+
+				std::atomic<int> uafCount{ 0 };
+				RefTrackedBuffer balancedBuf;
+				balancedBuf.uafCount = &uafCount;
+				balancedBuf.AddRef();
+				balancedBuf.Release();
+				ChaosSoakV2::Oracle1LegTrace balancedTrace = valid;
+				balancedTrace.liveSourceBufferRefsAtTeardown =
+					static_cast<int>((std::max)(0L, balancedBuf.references.load(std::memory_order_acquire) - 1L));
+				balancedBuf.MarkDestroyed();
+				balancedTrace.sourceBufferUafCount = uafCount.load(std::memory_order_acquire);
+				Assert::IsTrue(ChaosSoakV2::EvaluateOracle1LegSafetyAndTeardown(balancedTrace).passed);
+
+				// Leaked refcount after teardown fails closed with RETAINED_SOURCE_BUFFER_REFS:
+				RefTrackedBuffer leakedBuf;
+				leakedBuf.uafCount = &uafCount;
+				leakedBuf.AddRef(); // Renderer retained +1 ref across Destroy()!
+				ChaosSoakV2::Oracle1LegTrace retainedTrace = valid;
+				retainedTrace.liveSourceBufferRefsAtTeardown =
+					static_cast<int>((std::max)(0L, leakedBuf.references.load(std::memory_order_acquire) - 1L));
+				const ChaosSoakV2::OracleVerdict badRetained = ChaosSoakV2::EvaluateOracle1LegSafetyAndTeardown(retainedTrace);
+				Assert::IsFalse(badRetained.passed, L"Oracle 1 negative control 1F-1: retained SourceBuffer ref must fail");
+				Assert::AreEqual(std::string("RETAINED_SOURCE_BUFFER_REFS"), badRetained.failureCode);
+
+				// Late Release() after harness destroys buffer increments uafCount via aliveMagic sentinel:
+				leakedBuf.MarkDestroyed();
+				leakedBuf.Release();
+				ChaosSoakV2::Oracle1LegTrace lateReleaseTrace = valid;
+				lateReleaseTrace.sourceBufferUafCount = uafCount.load(std::memory_order_acquire);
+				const ChaosSoakV2::OracleVerdict badUaf = ChaosSoakV2::EvaluateOracle1LegSafetyAndTeardown(lateReleaseTrace);
+				Assert::IsFalse(badUaf.passed, L"Oracle 1 negative control 1F-2: post-destruction Release() must fail as UAF");
+				Assert::AreEqual(std::string("SOURCE_BUFFER_UAF"), badUaf.failureCode);
+			}
 		}
 
 		// =====================================================================
@@ -462,6 +518,25 @@ namespace ChaosSoakV2OracleTest
 				const ChaosSoakV2::OracleVerdict badZero = ChaosSoakV2::EvaluateOracle3BoundedVramGrowth(zeroSpoof);
 				Assert::IsFalse(badZero.passed, L"Oracle 3 negative control 3E-2: 0.0 MiB spoof on hardware must fail closed");
 				Assert::AreEqual(std::string("VRAM_TELEMETRY_ZERO_SPOOFED"), badZero.failureCode);
+			}
+
+			// Negative Control 3F (Rule 3, HIGH-4): Frame-0 Warmup spike exceeding 4 GB RTX 3050 Ti hard ceiling AND
+			// 0.0 MiB zero-clamped WARP PrivateBytes (hardwareRequired=false) must BOTH fail closed!
+			{
+				ChaosSoakV2::Oracle3VramTrace warmupSpike = valid;
+				warmupSpike.samples[0].frameIndex = 0;
+				warmupSpike.samples[0].phase = ChaosSoakV2::VramTransitionKind::Warmup;
+				warmupSpike.samples[0].vramMiB = derived.effectiveHardCeilingMiB + 10.0;
+				const ChaosSoakV2::OracleVerdict badWarmup = ChaosSoakV2::EvaluateOracle3BoundedVramGrowth(warmupSpike);
+				Assert::IsFalse(badWarmup.passed, L"Oracle 3 negative control 3F-1: frame-0 Warmup spike above 4 GB ceiling must fail");
+				Assert::AreEqual(std::string("STEADY_VRAM_CEILING_EXCEEDED"), badWarmup.failureCode);
+
+				ChaosSoakV2::Oracle3VramTrace warpZero = valid;
+				warpZero.hardwareRequired = false;
+				warpZero.samples[6].vramMiB = 0.0;
+				const ChaosSoakV2::OracleVerdict badWarpZero = ChaosSoakV2::EvaluateOracle3BoundedVramGrowth(warpZero);
+				Assert::IsFalse(badWarpZero.passed, L"Oracle 3 negative control 3F-2: 0.0 MiB WARP PrivateBytes must fail closed");
+				Assert::AreEqual(std::string("VRAM_TELEMETRY_ZERO_SPOOFED"), badWarpZero.failureCode);
 			}
 		}
 
@@ -750,6 +825,28 @@ namespace ChaosSoakV2OracleTest
 				Assert::IsFalse(badHung.passed, L"Oracle 6 negative control 6E-2: +1 hung worker thread after teardown must fail");
 				Assert::AreEqual(std::string("HUNG_WORKER_THREADS"), badHung.failureCode);
 			}
+
+			// Negative Control 6F (Rule 3, HIGH-2): Exact (id, reason) standing observation matches ONLY that exact
+			// reason and rejects same-ID functional faults (no blanket ID allowlisting)!
+			{
+				FallbackStatus::Registry exactObserveReg;
+				exactObserveReg.Engage("skeleton_regulator", "regulator input: observe only; shedding off");
+				ChaosSoakV2::Oracle6ParityTrace exactPass = valid;
+				exactPass.faultTransitions[0].exemptExactReasonEntries.push_back(
+					{ "skeleton_regulator", "regulator input: observe only; shedding off" });
+				exactPass.faultTransitions[0].recoveryFallbacksHeading = exactObserveReg.Heading();
+				Assert::IsTrue(ChaosSoakV2::EvaluateOracle6TeardownRecreateAndFallbackParity(exactPass).passed,
+					L"Exact non-fault standing observation reason must pass");
+
+				FallbackStatus::Registry faultSameIdReg;
+				faultSameIdReg.Engage("skeleton_regulator", "shedding active: budget exceeded");
+				ChaosSoakV2::Oracle6ParityTrace sameIdFault = exactPass;
+				sameIdFault.faultTransitions[0].recoveryFallbacksHeading = faultSameIdReg.Heading();
+				const ChaosSoakV2::OracleVerdict badSameId =
+					ChaosSoakV2::EvaluateOracle6TeardownRecreateAndFallbackParity(sameIdFault);
+				Assert::IsFalse(badSameId.passed, L"Oracle 6 negative control 6F: same-ID fault reason must fail closed");
+				Assert::AreEqual(std::string("ZOMBIE_FALLBACK_AFTER_RECOVERY"), badSameId.failureCode);
+			}
 		}
 
 		// =====================================================================
@@ -910,17 +1007,27 @@ namespace ChaosSoakV2OracleTest
 			Assert::IsTrue(fittedFull.top >= 0.0 && fittedFull.bottom <= 1056.0);
 			Assert::IsTrue(std::fabs(((fittedFull.right - fittedFull.left) / (fittedFull.bottom - fittedFull.top)) - (16.0 / 9.0)) < 1e-9);
 
-			// 3. Rejected excessive insets (>= half of axis) & zero insets leave picture bit-identical:
+			// 3. Rejected excessive insets (>= half of axis) & degenerate empty picture leave applied == false:
 			EdgeBlanking::Result rejRes{};
 			const AlphaSourceCrop::PresentationRect rejPic =
 				EdgeBlanking::FitPictureIntoLitArea(anamorphicPic, panel, EdgeBlanking::Insets{ 1000, 0, 0, 0 }, &rejRes);
 			Assert::IsTrue(rejRes.rejected && !rejRes.applied);
 			Assert::AreEqual(anamorphicPic.left, rejPic.left);
 			Assert::AreEqual(anamorphicPic.bottom, rejPic.bottom);
+
+			EdgeBlanking::Result degRes{};
+			const AlphaSourceCrop::PresentationRect emptyPic{ 0.0, 0.0, 0.0, 0.0 };
+			const AlphaSourceCrop::PresentationRect fittedEmpty =
+				EdgeBlanking::FitPictureIntoLitArea(emptyPic, panel, insets, &degRes);
+			Assert::IsFalse(degRes.applied, L"Degenerate empty picture must report applied == false");
+			Assert::AreEqual(0.0, fittedEmpty.right);
 		}
 
 		// =====================================================================
 		// PROD-BUG-DEQUEUE-EPOCH-ORDERING: Red->Green Same-Frame Epoch Reuse
+		// (Pure-CPU SkeletonMemo invariant companion to live DLL integration proof
+		//  WaveSeal-DolbyVisionTunnelR210OnSurvivingHwnd in VirtualHdmiChaosSoakV2Tests.cpp,
+		//  which invokes VpvHostAccess::OnFrameDequeued under VP_DEBUG_COMPUTE_ONCE=1.)
 		// =====================================================================
 		BEGIN_TEST_METHOD_ATTRIBUTE(ProdBugDequeueEpochOrdering_QueueInvalidationBeforeBeginPreventsDuplicateEntranceCompute)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")

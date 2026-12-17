@@ -13,6 +13,7 @@
 #include <VP-V/modules/input/source_analysis/focus_map/FocusMapFill.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneReadback.h>
 #include <VP-V/modules/input/source_analysis/regions/EdgeMapFill.h>
+#include <VP-V/modules/input/source_analysis/regions/P11CropFill.h>
 
 #include <libplacebo/gpu.h>
 
@@ -1128,6 +1129,170 @@ namespace VideoProcessorTest
 			}
 			edgeMod.SetCpuDemand(&hostTag, false, demandPtr);
 			AssertCleanLibplaceboLog(plLog);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(OffRenderThreadSettingsAppliedToOriginalDefersEdgeMapAndP11CropStagingReleaseToRenderDrain)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OffRenderThreadSettingsAppliedToOriginalDefersEdgeMapAndP11CropStagingReleaseToRenderDrain)
+		{
+			using namespace VpSkeleton;
+			using namespace Vpv::Regions;
+
+			VramUsersResetGuard vramGuard;
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_log log = fixture.Log();
+
+			constexpr int kW = 32, kH = 24;
+			std::vector<float> r32Data(size_t(kW) * size_t(kH), 128.0f);
+			ScopedPlTex edgeTex(gpu, MakeSampleableR32f(gpu, kW, kH, r32Data.data()));
+
+			pl_fmt rgba32Fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsNotNull(rgba32Fmt, L"no sampleable RGBA32F format on libplacebo device");
+			std::vector<float> rgbaData(size_t(16) * size_t(12) * 4u, 1.0f);
+			auto makeRgba = [&]() -> pl_tex {
+				pl_tex_params tp{};
+				tp.w = 16;
+				tp.h = 12;
+				tp.format = rgba32Fmt;
+				tp.sampleable = true;
+				tp.initial_data = rgbaData.data();
+				pl_tex t = pl_tex_create(gpu, &tp);
+				Assert::IsNotNull(t);
+				return t;
+			};
+			ScopedPlTex p11T0(gpu, makeRgba());
+			ScopedPlTex p11T1(gpu, makeRgba());
+			ScopedPlTex p11T2(gpu, makeRgba());
+			ScopedPlTex p11T3(gpu, makeRgba());
+			ScopedPlTex p11T4(gpu, makeRgba());
+			ScopedPlTex p11T5(gpu, makeRgba());
+			static_assert(kP11CropTerms == 6, "P11CropFill schedules 6 RGBA32F terms");
+			const pl_tex p11Terms[kP11CropTerms] = {
+				p11T0.tex, p11T1.tex, p11T2.tex, p11T3.tex, p11T4.tex, p11T5.tex
+			};
+
+			int hostAsync = 1;
+			int hostSync = 2;
+			EdgeMapModule edgeMod;
+			P11CropModule p11Mod;
+
+			struct ModuleHostCleanup
+			{
+				EdgeMapModule* edge;
+				P11CropModule* p11;
+				const void* h1;
+				const void* h2;
+				~ModuleHostCleanup()
+				{
+					Vpv::Hub::ExtensionHub::Instance().DrainOriginalPathwayRenderThread(h1);
+					Vpv::Hub::ExtensionHub::Instance().ForgetHost(h1);
+					Vpv::Hub::ExtensionHub::Instance().DrainOriginalPathwayRenderThread(h2);
+					Vpv::Hub::ExtensionHub::Instance().ForgetHost(h2);
+					edge->Forget(h1);
+					edge->Forget(h2);
+					p11->Forget(h1);
+					p11->Forget(h2);
+				}
+			} cleanup{ &edgeMod, &p11Mod, &hostAsync, &hostSync };
+
+			const uint16_t edgeVramId = ProductVramUserId(kEdgeMap);
+			const uint16_t p11VramId = ProductVramUserId(kP11RegionBlockStats);
+
+			// 1. Register render thread via GpuCreated on hostAsync and allocate live D3D11 staging rings on both modules.
+			{
+				RendererExtension::LifecycleFacts gc{};
+				gc.host = &hostAsync;
+				gc.kind = RendererExtension::Lifecycle::GpuCreated;
+				gc.gpu = gpu;
+				edgeMod.OnLifecycle(gc);
+				p11Mod.OnLifecycle(gc);
+			}
+			EdgeMapCpuReadback* edgeRb = edgeMod.ReadbackFor(&hostAsync);
+			P11CpuReadback* p11Rb = p11Mod.ReadbackFor(&hostAsync);
+			Assert::IsNotNull(edgeRb);
+			Assert::IsNotNull(p11Rb);
+			edgeRb->SetDemand(true);
+			p11Rb->SetDemand(true);
+			Assert::IsTrue(edgeRb->ScheduleGpu(log, gpu, 10u, edgeTex.tex));
+			Assert::IsTrue(p11Rb->ScheduleGpu(log, gpu, 10u, p11Terms));
+			Assert::IsTrue(edgeRb->DeclaredVramBytes() > 0u, L"EdgeMap staging VRAM must be declared");
+			Assert::IsTrue(p11Rb->DeclaredVramBytes() > 0u, L"P11 staging VRAM must be declared");
+			Assert::IsTrue(FindVramHeldBytes(edgeVramId, nullptr));
+			Assert::IsTrue(FindVramHeldBytes(p11VramId, nullptr));
+
+			// 2. Pass-A HIGH-1 Rule-2 siblings: off-render-thread SettingsApplied(code = 1) (live VP-V -> Original switch).
+			// Must immediately disable CPU demand (blocking new submits) WITHOUT destroying D3D11 staging textures off-thread!
+			std::thread offThreadOriginal([&]() {
+				RendererExtension::LifecycleFacts toOrig{};
+				toOrig.host = &hostAsync;
+				toOrig.kind = RendererExtension::Lifecycle::SettingsApplied;
+				toOrig.code = 1;
+				edgeMod.OnLifecycle(toOrig);
+				p11Mod.OnLifecycle(toOrig);
+			});
+			offThreadOriginal.join();
+
+			Assert::IsFalse(edgeMod.HasCpuDemand(&hostAsync),
+				L"off-render-thread Original switch must immediately stop EdgeMap CPU demand");
+			Assert::IsFalse(p11Mod.HasCpuDemand(&hostAsync),
+				L"off-render-thread Original switch must immediately stop P11 CPU demand");
+			Assert::IsFalse(edgeRb->ScheduleGpu(log, gpu, 11u, edgeTex.tex),
+				L"EdgeMap ScheduleGpu must refuse new submits after off-thread DeferDemandOff");
+			Assert::IsFalse(p11Rb->ScheduleGpu(log, gpu, 11u, p11Terms),
+				L"P11 ScheduleGpu must refuse new submits after off-thread DeferDemandOff");
+			Assert::IsTrue(edgeRb->DeclaredVramBytes() > 0u,
+				L"EdgeMap D3D11 staging textures must NOT be destroyed off the render thread");
+			Assert::IsTrue(p11Rb->DeclaredVramBytes() > 0u,
+				L"P11 D3D11 staging textures must NOT be destroyed off the render thread");
+			Assert::IsTrue(Vpv::Hub::ExtensionHub::Instance().HasPendingOriginalDrain(&hostAsync),
+				L"off-render-thread Original switch must mark pending render-thread Original drain");
+
+			// 3. Render-thread OnOriginalPathwayRenderDrain releases 100% of deferred staging VRAM cleanly.
+			edgeMod.OnOriginalPathwayRenderDrain(&hostAsync);
+			p11Mod.OnOriginalPathwayRenderDrain(&hostAsync);
+			Assert::AreEqual(uint64_t(0), edgeRb->DeclaredVramBytes(),
+				L"OnOriginalPathwayRenderDrain must release EdgeMap staging VRAM on render thread");
+			Assert::AreEqual(uint64_t(0), p11Rb->DeclaredVramBytes(),
+				L"OnOriginalPathwayRenderDrain must release P11 staging VRAM on render thread");
+			Assert::IsFalse(FindVramHeldBytes(edgeVramId, nullptr));
+			Assert::IsFalse(FindVramHeldBytes(p11VramId, nullptr));
+
+			// 4. Same-render-thread control (Rule 3): SettingsApplied(code = 1) on the render thread releases synchronously.
+			Vpv::Hub::ExtensionHub::Instance().DrainOriginalPathwayRenderThread(&hostAsync);
+			{
+				RendererExtension::LifecycleFacts gc{};
+				gc.host = &hostSync;
+				gc.kind = RendererExtension::Lifecycle::GpuCreated;
+				gc.gpu = gpu;
+				edgeMod.OnLifecycle(gc);
+				p11Mod.OnLifecycle(gc);
+			}
+			EdgeMapCpuReadback* syncEdgeRb = edgeMod.ReadbackFor(&hostSync);
+			P11CpuReadback* syncP11Rb = p11Mod.ReadbackFor(&hostSync);
+			Assert::IsNotNull(syncEdgeRb);
+			Assert::IsNotNull(syncP11Rb);
+			syncEdgeRb->SetDemand(true);
+			syncP11Rb->SetDemand(true);
+			Assert::IsTrue(syncEdgeRb->ScheduleGpu(log, gpu, 20u, edgeTex.tex));
+			Assert::IsTrue(syncP11Rb->ScheduleGpu(log, gpu, 20u, p11Terms));
+			Assert::IsTrue(syncEdgeRb->DeclaredVramBytes() > 0u && syncP11Rb->DeclaredVramBytes() > 0u);
+
+			RendererExtension::LifecycleFacts syncOrig{};
+			syncOrig.host = &hostSync;
+			syncOrig.kind = RendererExtension::Lifecycle::SettingsApplied;
+			syncOrig.code = 1;
+			edgeMod.OnLifecycle(syncOrig);
+			p11Mod.OnLifecycle(syncOrig);
+			Assert::AreEqual(uint64_t(0), syncEdgeRb->DeclaredVramBytes(),
+				L"same-render-thread Original switch must release EdgeMap staging VRAM synchronously");
+			Assert::AreEqual(uint64_t(0), syncP11Rb->DeclaredVramBytes(),
+				L"same-render-thread Original switch must release P11 staging VRAM synchronously");
+			Assert::IsFalse(Vpv::Hub::ExtensionHub::Instance().HasPendingOriginalDrain(&hostSync),
+				L"same-render-thread Original switch must not leave pending Original drain");
 		}
 	};
 }

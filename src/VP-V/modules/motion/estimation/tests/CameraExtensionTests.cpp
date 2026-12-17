@@ -13,17 +13,21 @@
 #include <windows.h>
 #include "CppUnitTest.h"
 
+#include "CameraLinkTestSupport.h"
 #include <VP-V/core/FrameAnalysisStore.h>
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraExtension.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraFitProducer.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 
 #include <atomic>
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -415,6 +419,339 @@ namespace CameraExtensionTestsNs
 			Assert::AreEqual<size_t>(1u, a.ext.HostStates());
 			a.Life(RE::Lifecycle::GpuReleased);
 			Assert::AreEqual<size_t>(0u, a.ext.HostStates());
+		}
+
+		// PROD-BUG-SKELETON-LIVE-TOGGLE-UAF (Rule-3 Red->Green):
+		// Toggling camera_link report -> off destroys CameraLinkCore while the shared VpIndicator::Indicator
+		// remains alive and continues observing frames. Pre-fix code captured raw `this` in
+		// CameraLinkCore::RegisterReader, causing deterministic 0xC0000005 UAF on the next Indicator::Observe.
+		TEST_METHOD(LiveToggleOffAndBackOnDoesNotDangleCameraIndicatorReader)
+		{
+			// 1. Negative control: prove Indicator::Observe actively invokes registered camera-fit
+			//    reset + relatchTiming callbacks on kFull + kTiming advances (cannot pass vacuously).
+			{
+				VpIndicator::Indicator probeInd(1, 64);
+				int resets = 0;
+				int relatches = 0;
+				CameraLink::CameraReaderHooks hooks;
+				hooks.reset = [&resets]() { ++resets; };
+				hooks.relatchTiming = [&relatches]() { ++relatches; };
+				Assert::IsTrue(CameraLink::RegisterCameraReader(probeInd, "camera-fit-probe", std::move(hooks)) >= 0);
+				probeInd.SealAndObserve(1);
+				resets = 0;
+				relatches = 0;
+				probeInd.Advance(VpIndicator::kFull, VpResync::Cause::RendererReset, 2);
+				probeInd.Advance(VpIndicator::kTiming, VpResync::Cause::SourceFormatChanged, 2);
+				probeInd.SealAndObserve(2);
+				Assert::AreEqual(1, resets, L"negative control: kFull advance must fire camera-fit reset hook");
+				Assert::AreEqual(1, relatches, L"negative control: kTiming advance must fire camera-fit relatchTiming hook");
+			}
+
+			// 2. Standalone CameraLinkCore::RegisterReader destroyed before Indicator::Observe must not UAF.
+			{
+				VpIndicator::Indicator ind(2, 64);
+				FrameAnalysis::Store store(FrameAnalysis::RingDepth(4, 4));
+				{
+					std::unique_ptr<CameraLink::CameraLinkCore> core(new CameraLink::CameraLinkCore(store));
+					Assert::IsTrue(core->RegisterReader(ind) >= 0, L"standalone RegisterReader must succeed");
+					ind.SealAndObserve(1);
+				}   // core destroyed here while ind stays alive
+				// Overwrite freed heap memory pressure before Observe fires the callback.
+				std::vector<std::vector<uint8_t>> scrub;
+				for (int i = 0; i < 64; ++i)
+					scrub.emplace_back(2048, static_cast<uint8_t>(0xA5));
+				ind.Advance(VpIndicator::kFull, VpResync::Cause::RendererReset, 2);
+				ind.Advance(VpIndicator::kTiming, VpResync::Cause::SourceFormatChanged, 2);
+				ind.SealAndObserve(2);
+				Assert::AreEqual(0u, ind.RejectedReaders());
+			}
+
+			// 3. Full CameraExtension + ResyncExtension FrameSeal live toggle: report -> off -> report -> GpuReleased.
+			Rig rig("[vpv.skeleton]\ncamera_link=report\n");
+			rig.ResyncApply("on");
+			rig.Life(RE::Lifecycle::GpuCreated);
+			Assert::IsTrue(rig.ext.Active(rig.Host()));
+			Assert::IsNotNull(rig.ext.CoreOf(rig.Host()));
+
+			// Frame 1 seals the Indicator and registers the camera-fit reader via FrameSeal::AddProvider.
+			rig.Frame(1);
+			VpSeal::FrameSeal* seal = ResyncExtension::SealFor(rig.Host());
+			Assert::IsNotNull(seal, L"ResyncExtension must own a FrameSeal");
+			Assert::IsTrue(seal->HasProvider(CameraExtension::kName), L"camera provider must be registered on FrameSeal");
+			const std::shared_ptr<VpIndicator::Indicator> ind = seal->Current();
+			Assert::IsNotNull(ind.get(), L"FrameSeal must have a live Indicator after frame 1");
+
+			// Live toggle camera_link: report -> off (destroys st->core while ind remains alive!).
+			std::map<std::string, std::string> offSkel;
+			offSkel["camera_link"] = "off";
+			RE::AppliedVpvSections offSec;
+			offSec.skeleton = &offSkel;
+			RE::LifecycleFacts applyOff;
+			applyOff.host = rig.Host();
+			applyOff.kind = RE::Lifecycle::SettingsApplied;
+			applyOff.appliedSections = &offSec;
+			rig.ext.OnLifecycle(applyOff);
+			Assert::IsFalse(rig.ext.Active(rig.Host()));
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()), L"camera_link=off must destroy CameraLinkCore");
+
+			// Advance kFull + kTiming and seal frame 2 on the SAME Indicator: pre-fix code crashes 0xC0000005 here!
+			ind->Advance(VpIndicator::kFull, VpResync::Cause::RendererReset, 2);
+			ind->Advance(VpIndicator::kTiming, VpResync::Cause::SourceFormatChanged, 2);
+			rig.Frame(2);
+
+			// Live toggle camera_link: off -> report in the SAME Indicator era: zero late providers, zero rejected readers.
+			std::map<std::string, std::string> onSkel;
+			onSkel["camera_link"] = "report";
+			RE::AppliedVpvSections onSec;
+			onSec.skeleton = &onSkel;
+			RE::LifecycleFacts applyOn;
+			applyOn.host = rig.Host();
+			applyOn.kind = RE::Lifecycle::SettingsApplied;
+			applyOn.appliedSections = &onSec;
+			rig.ext.OnLifecycle(applyOn);
+			Assert::IsTrue(rig.ext.Active(rig.Host()));
+			Assert::IsNotNull(rig.ext.CoreOf(rig.Host()), L"camera_link=report must rebuild CameraLinkCore");
+
+			ind->Advance(VpIndicator::kFull, VpResync::Cause::RendererReset, 3);
+			rig.Frame(3);
+			Assert::AreEqual(0u, seal->LateProviders(), L"live report -> off -> report must not add late providers");
+			Assert::AreEqual(0u, ind->RejectedReaders(), L"live report -> off -> report must not reject readers");
+
+			// GpuReleased must remove the camera provider from FrameSeal (CB-C-3 parity with SkeletonModule).
+			rig.Life(RE::Lifecycle::GpuReleased);
+			Assert::IsFalse(seal->HasProvider(CameraExtension::kName),
+				L"GpuReleased must remove the camera provider from FrameSeal so GPU cycles do not accumulate hooks");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(OffRenderThreadSettingsAppliedDefersFromInitialOffAndDrainsLiveOriginalSwitch)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OffRenderThreadSettingsAppliedDefersFromInitialOffAndDrainsLiveOriginalSwitch)
+		{
+			VideoProcessorTest::CameraLinkTest::Rig p7Rig;
+			Rig rig("[vpv.skeleton]\ncamera_link=off\n");
+			struct HubOriginalCleanup
+			{
+				const void* host;
+				~HubOriginalCleanup()
+				{
+					Vpv::Hub::ExtensionHub::Instance().DrainOriginalPathwayRenderThread(host);
+					Vpv::Hub::ExtensionHub::Instance().ForgetHost(host);
+				}
+			} hubCleanup{ rig.Host() };
+
+			rig.ResyncApply("on");
+			rig.Life(RE::Lifecycle::GpuCreated);
+			rig.Frame(1);
+
+			VpSeal::FrameSeal* seal = ResyncExtension::SealFor(rig.Host());
+			Assert::IsNotNull(seal, L"ResyncExtension must create FrameSeal on frame 1");
+			Assert::IsFalse(rig.ext.Active(rig.Host()), L"initial camera_link=off must be inactive");
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()), L"initial camera_link=off must allocate no CameraLinkCore");
+			Assert::AreEqual<size_t>(0u, rig.ext.HostStates(), L"initial camera_link=off must have 0 active host states");
+			Assert::IsFalse(seal->HasProvider(CameraExtension::kName), L"initial camera_link=off must register no provider");
+
+			// 1. BLKR-2: Real off-render-thread SettingsApplied transitioning camera_link: off -> report.
+			// Must NOT synchronously allocate CameraHostState/CameraLinkCore or touch FrameSeal on the caller thread!
+			std::thread offThreadEnable([&rig]() {
+				std::map<std::string, std::string> onSkel;
+				onSkel["camera_link"] = "report";
+				RE::AppliedVpvSections onSec;
+				onSec.skeleton = &onSkel;
+				RE::LifecycleFacts applyOn;
+				applyOn.host = rig.Host();
+				applyOn.kind = RE::Lifecycle::SettingsApplied;
+				applyOn.appliedSections = &onSec;
+				rig.ext.OnLifecycle(applyOn);
+			});
+			offThreadEnable.join();
+
+			Assert::IsFalse(rig.ext.Active(rig.Host()),
+				L"off-render-thread off -> report must defer activation until render-thread OnFrame");
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()),
+				L"off-render-thread off -> report must not construct CameraLinkCore off the render thread");
+			Assert::IsFalse(seal->HasProvider(CameraExtension::kName),
+				L"off-render-thread off -> report must not mutate FrameSeal off the render thread");
+
+			// Render thread drains pending reconcile cleanly on Frame(2).
+			rig.Frame(2);
+			Assert::IsTrue(rig.ext.Active(rig.Host()), L"render-thread OnFrame must drain deferred off -> report activation");
+			Assert::IsNotNull(rig.ext.CoreOf(rig.Host()), L"render-thread OnFrame must build CameraLinkCore");
+			Assert::AreEqual<size_t>(1u, rig.ext.HostStates());
+			Assert::IsTrue(seal->HasProvider(CameraExtension::kName), L"render-thread OnFrame must hook FrameSeal provider");
+			Assert::AreEqual(1u, seal->LateProviders(),
+				L"deferred off -> report after Frame(1) seal must record 1 visible late provider");
+
+			// 2. Concurrent multi-threaded off-render-thread SettingsApplied toggles while render thread drives frames.
+			const std::shared_ptr<VpIndicator::Indicator> ind = seal->Current();
+			Assert::IsNotNull(ind.get());
+			std::atomic<bool> stopWriter{ false };
+			std::thread writer([&]() {
+				for (int iter = 0; iter < 24 && !stopWriter.load(std::memory_order_relaxed); ++iter)
+				{
+					std::map<std::string, std::string> skelMap;
+					skelMap["camera_link"] = ((iter % 2) == 0) ? "off" : "report";
+					RE::AppliedVpvSections sec;
+					sec.skeleton = &skelMap;
+					RE::LifecycleFacts f;
+					f.host = rig.Host();
+					f.kind = RE::Lifecycle::SettingsApplied;
+					f.appliedSections = &sec;
+					rig.ext.OnLifecycle(f);
+				}
+			});
+			for (int64_t seq = 3; seq <= 26; ++seq)
+			{
+				if ((seq % 4) == 0)
+					ind->Advance(VpIndicator::kFull, VpResync::Cause::RendererReset, seq);
+				if ((seq % 5) == 0)
+					ind->Advance(VpIndicator::kTiming, VpResync::Cause::SourceFormatChanged, seq);
+				rig.Frame(seq);
+			}
+			stopWriter.store(true, std::memory_order_relaxed);
+			writer.join();
+
+			// Converge deterministically back to report via off-render-thread SettingsApplied + render-thread Frame(27).
+			std::thread settleOn([&rig]() {
+				std::map<std::string, std::string> onSkel;
+				onSkel["camera_link"] = "report";
+				RE::AppliedVpvSections onSec;
+				onSec.skeleton = &onSkel;
+				RE::LifecycleFacts applyOn;
+				applyOn.host = rig.Host();
+				applyOn.kind = RE::Lifecycle::SettingsApplied;
+				applyOn.appliedSections = &onSec;
+				rig.ext.OnLifecycle(applyOn);
+			});
+			settleOn.join();
+			rig.Frame(27);
+			Assert::IsTrue(rig.ext.Active(rig.Host()));
+			CameraLink::CameraLinkCore* activeCore = rig.ext.CoreOf(rig.Host());
+			Assert::IsNotNull(activeCore);
+			Assert::AreEqual(1u, seal->LateProviders(),
+				L"24 concurrent off <-> report toggles must not re-add or grow late providers");
+			Assert::AreEqual(0u, ind->RejectedReaders());
+
+			// 3. Pass-A HIGH-1: Live VP-V -> Original switch (SettingsApplied with code = 1) from an off-render thread
+			// while CameraFitWorker thread is actively running: must immediately stop & join worker thread off-thread
+			// (zero pl_gpu calls) and schedule pending Original render-thread drain!
+			CameraLink::CameraLinkSettings workerCfg;
+			workerCfg.p7Wanted = true;
+			workerCfg.deterministic = false;
+			activeCore->OnSettings(workerCfg);
+			activeCore->SetFieldSources(p7Rig.FieldSource(), VpSkeleton::LaneLeaseSource());
+			activeCore->AttachGraph(p7Rig.table.get(), p7Rig.bytes.get(), p7Rig.indicator.get());
+			Assert::IsTrue(activeCore->HasThread(), L"CameraFitWorker must be running before live Original pathway switch");
+
+			std::thread offThreadOriginal([&rig]() {
+				RE::LifecycleFacts toOrig;
+				toOrig.host = rig.Host();
+				toOrig.kind = RE::Lifecycle::SettingsApplied;
+				toOrig.code = 1;
+				rig.ext.OnLifecycle(toOrig);
+			});
+			offThreadOriginal.join();
+
+			Assert::IsFalse(activeCore->HasThread(),
+				L"off-render-thread Original pathway switch must immediately stop and join CameraFitWorker");
+			Assert::IsTrue(Vpv::Hub::ExtensionHub::Instance().HasPendingOriginalDrain(rig.Host()),
+				L"off-render-thread Original pathway switch must mark pending render-thread Original drain");
+
+			// Render thread runs OnOriginalPathwayRenderDrain: tears down live worker/core while keeping the inert
+			// per-GPU-cycle CameraHostState shell (sealHooked=true) so returning Original -> VP-V adds 0 late providers;
+			// GpuReleased then releases the host slot and unhooks FrameSeal completely.
+			rig.ext.OnOriginalPathwayRenderDrain(rig.Host());
+			Assert::IsFalse(rig.ext.Active(rig.Host()), L"Original render drain must deactivate CameraHostState");
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()), L"Original render drain must release CameraLinkCore");
+			Assert::IsFalse(rig.ext.LiveBuilt(rig.Host()), L"Original render drain must release live camera state");
+			Assert::AreEqual<size_t>(1u, rig.ext.HostStates(),
+				L"Original render drain must preserve inert per-GPU-cycle shell for zero-late-provider Original -> VP-V return");
+			Assert::IsTrue(seal->HasProvider(CameraExtension::kName),
+				L"Original render drain must keep FrameSeal provider slot within active GPU cycle");
+
+			rig.Life(RE::Lifecycle::GpuReleased);
+			Assert::AreEqual<size_t>(0u, rig.ext.HostStates(), L"GpuReleased must release CameraHostState slot completely");
+			Assert::IsFalse(seal->HasProvider(CameraExtension::kName),
+				L"GpuReleased must remove camera provider from FrameSeal");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(PostRebuildCameraLinkCoreReceivesSameEraIndicatorResetAndTimingHooks)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PostRebuildCameraLinkCoreReceivesSameEraIndicatorResetAndTimingHooks)
+		{
+			VideoProcessorTest::CameraLinkTest::Rig p7Rig;
+			Rig rig("[vpv.skeleton]\ncamera_link=report\n");
+			rig.ResyncApply("on");
+			rig.Life(RE::Lifecycle::GpuCreated);
+			rig.Frame(1);
+
+			VpSeal::FrameSeal* seal = ResyncExtension::SealFor(rig.Host());
+			Assert::IsNotNull(seal);
+			const std::shared_ptr<VpIndicator::Indicator> ind = seal->Current();
+			Assert::IsNotNull(ind.get());
+			Assert::IsNotNull(rig.ext.CoreOf(rig.Host()));
+
+			// Tear down CameraLinkCore via camera_link=off while keeping the same Indicator era alive.
+			{
+				std::map<std::string, std::string> offSkel;
+				offSkel["camera_link"] = "off";
+				RE::AppliedVpvSections offSec;
+				offSec.skeleton = &offSkel;
+				RE::LifecycleFacts applyOff;
+				applyOff.host = rig.Host();
+				applyOff.kind = RE::Lifecycle::SettingsApplied;
+				applyOff.appliedSections = &offSec;
+				rig.ext.OnLifecycle(applyOff);
+			}
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()));
+			ind->Advance(VpIndicator::kFull, VpResync::Cause::RendererReset, 2);
+			ind->Advance(VpIndicator::kTiming, VpResync::Cause::SourceFormatChanged, 2);
+			rig.Frame(2);
+
+			// Re-enable camera_link=report in the SAME Indicator era -> builds a brand-new CameraLinkCore.
+			{
+				std::map<std::string, std::string> onSkel;
+				onSkel["camera_link"] = "report";
+				RE::AppliedVpvSections onSec;
+				onSec.skeleton = &onSkel;
+				RE::LifecycleFacts applyOn;
+				applyOn.host = rig.Host();
+				applyOn.kind = RE::Lifecycle::SettingsApplied;
+				applyOn.appliedSections = &onSec;
+				rig.ext.OnLifecycle(applyOn);
+			}
+			rig.Frame(3);
+			CameraLink::CameraLinkCore* rebuiltCore = rig.ext.CoreOf(rig.Host());
+			Assert::IsNotNull(rebuiltCore, L"re-enabled camera_link=report must build a fresh CameraLinkCore");
+			CameraLink::CameraLinkSettings detCfg;
+			detCfg.p7Wanted = true;
+			detCfg.deterministic = true;
+			rebuiltCore->OnSettings(detCfg);
+			rebuiltCore->SetFieldSources(p7Rig.FieldSource(), VpSkeleton::LaneLeaseSource());
+			rebuiltCore->AttachGraph(p7Rig.table.get(), p7Rig.bytes.get(), p7Rig.indicator.get());
+			Assert::IsNotNull(rebuiltCore->Producer(), L"rebuilt CameraLinkCore with attached P7 graph must own a CameraFitProducer");
+
+			const uint64_t baseResetGen = rebuiltCore->Producer()->ResetGen();
+			const uint64_t baseTimingGen = rebuiltCore->Producer()->TimingGen();
+
+			// Negative control (Rule 3): sealing Frame(4) without Indicator advances leaves ResetGen/TimingGen unchanged.
+			rig.Frame(4);
+			Assert::AreEqual(baseResetGen, rebuiltCore->Producer()->ResetGen(),
+				L"negative control: Frame(4) without kFull advance must not bump ResetGen");
+			Assert::AreEqual(baseTimingGen, rebuiltCore->Producer()->TimingGen(),
+				L"negative control: Frame(4) without kTiming advance must not bump TimingGen");
+
+			// Positive delivery proof (LOW-1): advancing kFull + kTiming on Frame(5) in the same Indicator era
+			// MUST deliver OnIndicatorReset and OnIndicatorRelatchTiming to the newly rebuilt CameraLinkCore!
+			ind->Advance(VpIndicator::kFull, VpResync::Cause::RendererReset, 5);
+			ind->Advance(VpIndicator::kTiming, VpResync::Cause::SourceFormatChanged, 5);
+			rig.Frame(5);
+			Assert::AreEqual(baseResetGen + 1u, rebuiltCore->Producer()->ResetGen(),
+				L"rebuilt CameraLinkCore must receive kFull OnIndicatorReset hook in same Indicator era");
+			Assert::AreEqual(baseTimingGen + 1u, rebuiltCore->Producer()->TimingGen(),
+				L"rebuilt CameraLinkCore must receive kTiming OnIndicatorRelatchTiming hook in same Indicator era");
+			rebuiltCore->DetachGraph();
 		}
 	};
 }

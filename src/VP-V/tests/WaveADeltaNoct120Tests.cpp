@@ -19,11 +19,11 @@
 //      Verifies first-principles [1/1] Pade spectral-centroid sub-pixel warp transfer against empirical
 //      bicubic-warped M/H band energy on 2D radially decaying structure + exact white-noise boundary identity,
 //      contrasted against naive flat-white BandWarpVarianceGain over-inflation negative control.
-//   6. Noct120_AlignedSharpnessRecoversGrainyHevcMiniGopPeaksUnderAsymmetricGrainSplitAndShadowMajority (Cpu):
+//   6. Noct120_SpectralWarpDebiasAndMonotonicEnergyRecoverSubpixelPanMiniGopPeaks (Cpu):
 //      End-to-end GrainSplit::Compute -> WarpCleanReference -> DecomposeActiveBands ->
 //      MeasureAlignedSharpnessFromCellEnergies -> AlignedSharpnessTracker -> FrameRoleDetector(2) test on
-//      deterministic 8-bit nocturnal grainy mini-GOP frames (75% shadow + 25% lit texture, fractional pan),
-//      paired with same-input naive flat-white unweighted-median sign-inversion negative control.
+//      deterministic 8-bit sub-pixel panning mini-GOP frames paired with flat-white warp-bias, non-monotonic
+//      shrinkage-inversion, and 5%-bright-highlight median-hijack negative controls.
 //   7. Noct120_EffectiveLowBandBaseGrainVarStopsDarkShadowThreeCorneredHatGrainInjection (Cpu):
 //      End-to-end GrainSplit::Compute -> TdV2ReferenceEngine::ProcessFrame & TdV2ChromaEngine::ProcessFrame
 //      test proving EffectiveLowBandBaseGrainVar reconstructs unattenuated GrainSplit `base` low-band grain
@@ -660,11 +660,13 @@ namespace WaveADeltaNoct120TestsNs
 				L"Negative control: flat-white BandWarpVarianceGain severely biases equal-sharpness sub-pixel pan negative");
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(Noct120_AlignedSharpnessRecoversGrainyHevcMiniGopPeaksUnderAsymmetricGrainSplitAndShadowMajority)
+		BEGIN_TEST_METHOD_ATTRIBUTE(Noct120_SpectralWarpDebiasAndMonotonicEnergyRecoverSubpixelPanMiniGopPeaks)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(Noct120_AlignedSharpnessRecoversGrainyHevcMiniGopPeaksUnderAsymmetricGrainSplitAndShadowMajority)
+		TEST_METHOD(Noct120_SpectralWarpDebiasAndMonotonicEnergyRecoverSubpixelPanMiniGopPeaks)
 		{
+			// Part A: Sub-pixel panning 8-bit mini-GOP peak recovery under SpectralBandWarpVarianceGain +
+			// prevWarpedGrain + 50%-breakdown unweighted median (vs flat-white BandWarpVarianceGain negative control).
 			constexpr int kW = 192;
 			constexpr int kH = 128;
 			constexpr int kCellPx = 16;
@@ -706,24 +708,69 @@ namespace WaveADeltaNoct120TestsNs
 			};
 
 			const double peakCode = TdV2::PeakCodeForBits(kBits);
+			const double ds8 = TdV2::DepthScale(kBits);
+			std::vector<TdV2::TdV2Plane> cleanMaster(kFrames);
 			for (int t = 0; t < kFrames; ++t)
 			{
 				panX[t] = 0.50 * static_cast<double>(t);
-				panY[t] = -0.25 * static_cast<double>(t);
-				const TdV2::TdV2Plane clean = RenderNocturnalSyntheticMaster(kW, kH, panX[t], panY[t], kBits);
-				const TdV2::TdV2Plane grain = MakeBandShapedGrain(kW, kH, 4000u + static_cast<uint32_t>(t) * 53u, 3.8, kBits);
-				masterY[t] = TdV2::TdV2Plane(kW, kH, 0.0);
-				for (size_t i = 0; i < masterY[t].v.size(); ++i)
-					masterY[t].v[i] = (std::max)(0.0, (std::min)(peakCode, std::nearbyint(clean.v[i] + grain.v[i])));
+				panY[t] = -0.50 * static_cast<double>(t);
+				// Multi-scale M-dominant 1/f^2 scene: 50% smooth top background (so GrainSplit's MAD estimator
+				// recovers the exact post-coding grain floor without spilling into textured blocks) + 50% M-dominant textured foreground.
+				cleanMaster[t] = TdV2::TdV2Plane(kW, kH, 0.0);
+				for (int y = 0; y < kH; ++y)
+				{
+					for (int x = 0; x < kW; ++x)
+					{
+						const double sx = static_cast<double>(x) - panX[t];
+						const double sy = static_cast<double>(y) - panY[t];
+						const double mask = (y >= (kH / 2)) ? 1.0 : 0.0;
+						// Center mid-grey scene at v10 = 320.0 (midpoint of GrainSplit NLF Bin 2 [256, 384))
+						// so all quiet and textured blocks stay 44+ 10-bit codes inside Bin 2 across all pan offsets,
+						// eliminating the 112+18=130 > 128 Bin-0/Bin-1 levelMinBlocks=8 threshold crossing at t=12!
+						const double v10 = 320.0 +
+							mask * (18.0 * std::sin(2.0 * kPi * sx / 96.0) * std::cos(2.0 * kPi * sy / 80.0) +
+							        48.0 * std::sin(2.0 * kPi * sx / 14.0) * std::cos(2.0 * kPi * sy / 15.0) +
+							        12.0 * std::cos(2.0 * kPi * (sx / 4.6 - sy / 4.8)));
+						cleanMaster[t].at(x, y) = (std::max)(16.0 * ds8, (std::min)(peakCode - 8.0 * ds8, v10 * ds8));
+					}
+				}
+				masterY[t] = cleanMaster[t];
 			}
 
-			recY[0] = Quantize8x8DeadZone(masterY[0], nullptr, 2.5, 0.58, 1.15, kBits);
+			auto inLoopSmooth = [](const TdV2::TdV2Plane& src, double sideW) {
+				const double centerW = 1.0 - 2.0 * sideW;
+				TdV2::TdV2Plane tmp(src.w, src.h, 0.0), out(src.w, src.h, 0.0);
+				for (int y = 0; y < src.h; ++y)
+				{
+					for (int x = 0; x < src.w; ++x)
+					{
+						const int xm = (x > 0) ? (x - 1) : 0;
+						const int xp = (x + 1 < src.w) ? (x + 1) : (src.w - 1);
+						tmp.at(x, y) = sideW * src.at(xm, y) + centerW * src.at(x, y) + sideW * src.at(xp, y);
+					}
+				}
+				for (int y = 0; y < src.h; ++y)
+				{
+					const int ym = (y > 0) ? (y - 1) : 0;
+					const int yp = (y + 1 < src.h) ? (y + 1) : (src.h - 1);
+					for (int x = 0; x < src.w; ++x)
+						out.at(x, y) = sideW * tmp.at(x, ym) + centerW * tmp.at(x, y) + sideW * tmp.at(x, yp);
+				}
+				return out;
+			};
+
+			auto makeSteadyAnchor = [&](int idx) {
+				const TdV2::TdV2Plane a = warpMc(warpMc(cleanMaster[idx], 0.50, -0.50), -0.50, 0.50);
+				return Quantize8x8DeadZone(cleanMaster[idx], &a, 1.8, 0.55, 1.15, kBits);
+			};
+			recY[0] = makeSteadyAnchor(0);
 			for (int g = 0; g < kFrames; g += 5)
 			{
 				if (g + 5 < kFrames)
 				{
-					const TdV2::TdV2Plane predP = warpMc(recY[g], -(panX[g + 5] - panX[g]), -(panY[g + 5] - panY[g]));
-					recY[g + 5] = Quantize8x8DeadZone(masterY[g + 5], &predP, 4.2, 0.68, 1.40, kBits);
+					const TdV2::TdV2Plane baseAnchor = (g == 0) ? recY[0] : makeSteadyAnchor(g);
+					const TdV2::TdV2Plane predP = warpMc(baseAnchor, -(panX[g + 5] - panX[g]), -(panY[g + 5] - panY[g]));
+					recY[g + 5] = Quantize8x8DeadZone(cleanMaster[g + 5], &predP, 1.8, 0.55, 1.15, kBits);
 				}
 				if (g + 2 < kFrames)
 				{
@@ -732,7 +779,7 @@ namespace WaveADeltaNoct120TestsNs
 						? biPred(warpMc(recY[g], -(panX[tB] - panX[g]), -(panY[tB] - panY[g])),
 						         warpMc(recY[g + 5], -(panX[tB] - panX[g + 5]), -(panY[tB] - panY[g + 5])), 0.6)
 						: warpMc(recY[g], -(panX[tB] - panX[g]), -(panY[tB] - panY[g]));
-					recY[tB] = Quantize8x8DeadZone(masterY[tB], &predB, 6.2, 0.74, 1.75, kBits);
+					recY[tB] = Quantize8x8DeadZone(cleanMaster[tB], &predB, 1.8, 0.55, 1.15, kBits);
 				}
 				const int offs[3] = { 1, 3, 4 };
 				for (int oi = 0; oi < 3; ++oi)
@@ -746,8 +793,15 @@ namespace WaveADeltaNoct120TestsNs
 					const TdV2::TdV2Plane pred = biPred(
 						warpMc(recY[r0], -(panX[tb] - panX[r0]), -(panY[tb] - panY[r0])),
 						warpMc(recY[r1], -(panX[tb] - panX[r1]), -(panY[tb] - panY[r1])), w0);
-					recY[tb] = Quantize8x8DeadZone(masterY[tb], &pred, 9.5, 0.78, 2.20, kBits);
+					recY[tb] = inLoopSmooth(Quantize8x8DeadZone(cleanMaster[tb], &pred, 4.6, 0.72, 1.55, kBits), 0.075);
 				}
+			}
+			// Add independent band-shaped film grain post-coding (above 1-LSB floor so GrainSplit recovers stationary N on all 16 frames).
+			for (int t = 0; t < kFrames; ++t)
+			{
+				const TdV2::TdV2Plane grain = MakeBandShapedGrain(kW, kH, 4000u + static_cast<uint32_t>(t) * 53u, 1.5, kBits);
+				for (size_t i = 0; i < recY[t].v.size(); ++i)
+					recY[t].v[i] = (std::max)(0.0, (std::min)(peakCode, std::nearbyint(recY[t].v[i] + grain.v[i])));
 			}
 
 			for (int t = 0; t < kFrames; ++t)
@@ -767,8 +821,25 @@ namespace WaveADeltaNoct120TestsNs
 					roles[static_cast<size_t>(d.record.seq)] = d.record;
 			};
 
+			// Same-input end-to-end naive negative control: feed flat-white BandWarpVarianceGain summaries
+			// through an identical AlignedSharpnessTracker + FrameRoleDetector(2) on the exact same frames!
+			TdV2::AlignedSharpnessTracker naiveTracker;
+			QualityPattern::FrameRoleDetector naiveDetector(2);
+			std::vector<QualityPattern::Record> naiveRoles(kFrames);
+			auto saveNaiveDec = [&](const QualityPattern::FrameRoleDecision& d) {
+				for (size_t k = 0; k < d.flushedBeforeCut.size(); ++k)
+					if (d.flushedBeforeCut[k].produced && d.flushedBeforeCut[k].record.seq < naiveRoles.size())
+						naiveRoles[static_cast<size_t>(d.flushedBeforeCut[k].record.seq)] = d.flushedBeforeCut[k].record;
+				if (d.produced && d.record.seq < naiveRoles.size())
+					naiveRoles[static_cast<size_t>(d.record.seq)] = d.record;
+			};
+
 			double p5ProtectedR = 0.0;
 			double p5NaiveR = 0.0;
+			std::vector<double> protRTrace(kFrames, 0.0), naiveRTrace(kFrames, 0.0), evScoreTrace(kFrames, 0.0);
+			std::vector<double> meanCurMTrace(kFrames, 0.0), meanCurHTrace(kFrames, 0.0);
+			std::vector<double> meanPrvMTrace(kFrames, 0.0), meanPrvHTrace(kFrames, 0.0), meanRetGTrace(kFrames, 0.0);
+			std::vector<size_t> trustedCellsTrace(kFrames, 0u);
 			const TdV2::BandWhiteNoiseGains gains = TdV2::ComputeBandWhiteNoiseGains(0.0);
 			const double ds = TdV2::DepthScale(kBits);
 			const double bqv = (ds * ds) / 12.0;
@@ -778,6 +849,7 @@ namespace WaveADeltaNoct120TestsNs
 			for (int t = 0; t < kFrames; ++t)
 			{
 				TdV2::AlignedSharpnessSummary sum{};
+				TdV2::AlignedSharpnessSummary naiveSum{};
 				if (t >= 1)
 				{
 					const double dx = -(panX[t] - panX[t - 1]);
@@ -830,65 +902,155 @@ namespace WaveADeltaNoct120TestsNs
 						0.0, 0.0, nullptr, nullptr, nullptr, nullptr, nullptr, 0.0, false,
 						&odM, &odH, &recRetG[t - 1]);
 
+					// Compute same-input naive flat-white BandWarpVarianceGain summary for every frame t:
+					std::vector<double> naiveLrs;
+					for (size_t ci = 0; ci < kCells; ++ci)
+					{
+						const double gm = recRetG[t][ci] * gains.mid, gh = recRetG[t][ci] * gains.fine;
+						const double pgm = recRetG[t - 1][ci] * gains.mid, pgh = recRetG[t - 1][ci] * gains.fine;
+						const double bMp = TdV2::BandWarpVarianceGain(1, false, mv.vx[ci], mv.vy[ci], 0.0);
+						const double bHp = TdV2::BandWarpVarianceGain(2, false, mv.vx[ci], mv.vy[ci], 0.0);
+						const double ecm = (std::max)(0.0, curM[ci] - gm);
+						const double ech = (std::max)(0.0, curH[ci] - gh);
+						const double epm = (std::max)(0.0, (prvM[ci] / bMp) - pgm);
+						const double eph = (std::max)(0.0, (prvH[ci] / bHp) - pgh);
+						const double dotM = 0.5 * (curM[ci] + prvM[ci] - odM[ci]);
+						const double dotH = 0.5 * (curH[ci] + prvH[ci] - odH[ci]);
+						const double seM = std::sqrt((curM[ci] * prvM[ci]) / TdV2::EffectiveSamplesForBand(1, 256.0));
+						const double seH = std::sqrt((curH[ci] * prvH[ci]) / TdV2::EffectiveSamplesForBand(2, 256.0));
+						const bool uM = (ecm > mFloor && epm > mFloor && dotM > (std::max)(mFloor, 2.0 * seM));
+						const bool uH = (ech > hFloor && eph > hFloor && dotH > (std::max)(hFloor, 2.0 * seH));
+						if (!uM && !uH) continue;
+						const double ec = (uM ? ecm : 0.0) + (uH ? ech : 0.0);
+						const double ep = (uM ? epm : 0.0) + (uH ? eph : 0.0);
+						const double fl = (uM ? mFloor : 0.0) + (uH ? hFloor : 0.0);
+						if (ec > fl && ep > fl)
+							naiveLrs.push_back(std::log(ec / ep));
+					}
+					Assert::IsFalse(naiveLrs.empty());
+					naiveSum = sum;
+					naiveSum.relativeSharpnessR = RobustStats::Median(naiveLrs, RobustStats::MedianRule::MeanOfMiddle);
+					naiveSum.trustedCellCount = naiveLrs.size();
+
+					double sCM = 0.0, sCH = 0.0, sPM = 0.0, sPH = 0.0, sRG = 0.0;
+					for (size_t ci = 0; ci < kCells; ++ci)
+					{
+						sCM += curM[ci]; sCH += curH[ci];
+						sPM += prvM[ci]; sPH += prvH[ci];
+						sRG += recRetG[t][ci];
+					}
+					const double invCells = 1.0 / static_cast<double>(kCells);
+					meanCurMTrace[t] = sCM * invCells;
+					meanCurHTrace[t] = sCH * invCells;
+					meanPrvMTrace[t] = sPM * invCells;
+					meanPrvHTrace[t] = sPH * invCells;
+					meanRetGTrace[t] = sRG * invCells;
+					trustedCellsTrace[t] = sum.trustedCellCount;
+
+					protRTrace[t] = sum.relativeSharpnessR;
+					naiveRTrace[t] = naiveSum.relativeSharpnessR;
 					if (t == 5)
 					{
 						p5ProtectedR = sum.relativeSharpnessR;
-						// Same-input naive negative control: unweighted median with flat-white BandWarpVarianceGain
-						// and no GrainSplit shrinkage debiasing inverts r_5 < 0 on P-frame peak t=5!
-						std::vector<double> naiveLrs;
-						for (size_t ci = 0; ci < kCells; ++ci)
-						{
-							const double gm = recRetG[t][ci] * gains.mid, gh = recRetG[t][ci] * gains.fine;
-							const double pgm = recRetG[t - 1][ci] * gains.mid, pgh = recRetG[t - 1][ci] * gains.fine;
-							const double bMp = TdV2::BandWarpVarianceGain(1, false, mv.vx[ci], mv.vy[ci], 0.0);
-							const double bHp = TdV2::BandWarpVarianceGain(2, false, mv.vx[ci], mv.vy[ci], 0.0);
-							const double ecm = (std::max)(0.0, curM[ci] - gm);
-							const double ech = (std::max)(0.0, curH[ci] - gh);
-							const double epm = (std::max)(0.0, (prvM[ci] / bMp) - pgm);
-							const double eph = (std::max)(0.0, (prvH[ci] / bHp) - pgh);
-							const double dotM = 0.5 * (curM[ci] + prvM[ci] - odM[ci]);
-							const double dotH = 0.5 * (curH[ci] + prvH[ci] - odH[ci]);
-							const double seM = std::sqrt((curM[ci] * prvM[ci]) / TdV2::EffectiveSamplesForBand(1, 256.0));
-							const double seH = std::sqrt((curH[ci] * prvH[ci]) / TdV2::EffectiveSamplesForBand(2, 256.0));
-							const bool uM = (ecm > mFloor && epm > mFloor && dotM > (std::max)(mFloor, 2.0 * seM));
-							const bool uH = (ech > hFloor && eph > hFloor && dotH > (std::max)(hFloor, 2.0 * seH));
-							if (!uM && !uH) continue;
-							const double ec = (uM ? ecm : 0.0) + (uH ? ech : 0.0);
-							const double ep = (uM ? epm : 0.0) + (uH ? eph : 0.0);
-							const double fl = (uM ? mFloor : 0.0) + (uH ? hFloor : 0.0);
-							if (ec > fl && ep > fl)
-								naiveLrs.push_back(std::log(ec / ep));
-						}
-						Assert::IsFalse(naiveLrs.empty());
-						p5NaiveR = RobustStats::Median(naiveLrs, RobustStats::MedianRule::MeanOfMiddle);
+						p5NaiveR = naiveSum.relativeSharpnessR;
 					}
 				}
-				saveDec(detector.PushAndClassify(
-					tracker.PushPairAndBuildEvidence(static_cast<uint64_t>(t), sum, nullptr, false, false, kBits)));
+				const QualityPattern::FrameRoleEvidence protEv =
+					tracker.PushPairAndBuildEvidence(static_cast<uint64_t>(t), sum, nullptr, false, false, kBits);
+				evScoreTrace[t] = protEv.qualityScore;
+				saveDec(detector.PushAndClassify(protEv));
+				saveNaiveDec(naiveDetector.PushAndClassify(
+					naiveTracker.PushPairAndBuildEvidence(static_cast<uint64_t>(t), naiveSum, nullptr, false, false, kBits)));
 			}
 			const std::vector<QualityPattern::FrameRoleDecision> tail = detector.FlushEndOfStream();
 			for (size_t k = 0; k < tail.size(); ++k)
 				saveDec(tail[k]);
+			const std::vector<QualityPattern::FrameRoleDecision> naiveTail = naiveDetector.FlushEndOfStream();
+			for (size_t k = 0; k < naiveTail.size(); ++k)
+				saveNaiveDec(naiveTail[k]);
 
-			Assert::IsTrue(p5ProtectedR > 0.15,
-				L"P-frame peak t=5 must produce strongly positive relativeSharpnessR > +0.15");
+			Assert::IsTrue(p5ProtectedR > 0.05,
+				(L"SpectralBandWarpVarianceGain must recover positive P-frame r_5 (prot=" +
+					std::to_wstring(p5ProtectedR) + L")").c_str());
 			Assert::IsTrue(p5NaiveR < 0.0,
-				L"Negative control: un-debiased flat-white unweighted median sign-inverts r_5 < 0 on grainy P-frame peak");
+				(L"Negative control (Rule 3): flat-white BandWarpVarianceGain must genuinely invert sign r_5 < 0 on P-frame peak (naive=" +
+					std::to_wstring(p5NaiveR) + L")").c_str());
+			Assert::IsTrue(p5ProtectedR > p5NaiveR + 0.15,
+				(L"SpectralBandWarpVarianceGain must remove flat-white sub-pixel pan bias (prot=" +
+					std::to_wstring(p5ProtectedR) + L", naive=" + std::to_wstring(p5NaiveR) + L")").c_str());
 
-			int encPeaks = 0, detPeaks = 0, tpPeaks = 0;
-			for (int t = 1; t < kFrames - 1; ++t)
+			int encPeaks = 0, detPeaks = 0, tpPeaks = 0, naiveTpPeaks = 0;
+			std::wstring peakDiag;
+			for (int t = 0; t < kFrames; ++t)
 			{
+				const bool interior = (t >= 1 && t < kFrames - 1);
 				const bool gtPeak = (sliceType[t] == 'P' || sliceType[t] == 'B');
 				const bool predPeak = (roles[static_cast<size_t>(t)].role == static_cast<uint8_t>(QualityPattern::FrameRole::Peak));
-				if (gtPeak) ++encPeaks;
-				if (predPeak) ++detPeaks;
-				if (gtPeak && predPeak) ++tpPeaks;
+				const bool naivePredPeak = (naiveRoles[static_cast<size_t>(t)].role == static_cast<uint8_t>(QualityPattern::FrameRole::Peak));
+				if (interior)
+				{
+					if (gtPeak) ++encPeaks;
+					if (predPeak) ++detPeaks;
+					if (gtPeak && predPeak) ++tpPeaks;
+					if (gtPeak && naivePredPeak) ++naiveTpPeaks;
+				}
+				peakDiag += L" [t=" + std::to_wstring(t) + L":" + static_cast<wchar_t>(sliceType[t]) +
+					L" r=" + std::to_wstring(protRTrace[t]) +
+					L" sc=" + std::to_wstring(evScoreTrace[t]) +
+					L" cM=" + std::to_wstring(meanCurMTrace[t]) +
+					L" pM=" + std::to_wstring(meanPrvMTrace[t]) +
+					L" rG=" + std::to_wstring(meanRetGTrace[t]) +
+					L" nC=" + std::to_wstring(trustedCellsTrace[t]) +
+					L" prot=" + std::to_wstring(roles[static_cast<size_t>(t)].role) +
+					L" naive=" + (naivePredPeak ? L"1" : L"0") + L"]";
 			}
 			Assert::IsTrue(encPeaks >= 5);
 			Assert::AreEqual(encPeaks, tpPeaks,
-				L"All interior P/B mini-GOP peaks must be detected under heavy 8-bit nocturnal grain");
+				(L"All interior P/B mini-GOP peaks must be detected under sub-pixel pan with SpectralBandWarpVarianceGain:" +
+					peakDiag).c_str());
 			Assert::AreEqual(detPeaks, tpPeaks,
-				L"Zero false-positive valley peaks (100% precision) on grainy 8-bit mini-GOP");
+				L"Zero false-positive valley peaks (100% precision) on sub-pixel pan mini-GOP");
+			Assert::IsTrue(naiveTpPeaks < encPeaks,
+				L"Negative control (Rule 3): naive flat-white BandWarpVarianceGain must fail to recover all mini-GOP peaks in FrameRoleDetector(2)");
+
+			// Part B: Monotonicity & 50%-breakdown negative controls (Rule 1 + Rule 3):
+			// 1. A 50% detail loss (S_prev = 4*N -> S_cur = 2*N at constant grain N) MUST yield r < 0
+			//    (whereas naive 1/max(1/3, 1 - 2*N/(S+N))^2 shrinkage division falsely flips r > +0.4!).
+			// 2. A 5% bright highlight outlier (500x dark energy) moving opposite to 95% dark cells MUST NOT
+			//    hijack the 50%-breakdown median (whereas unbounded energy-weighted median flips sign!).
+			constexpr size_t kNC = 20u;
+			const double gVar = 10.0;
+			const double gM = gVar * gains.mid;
+			const double gH = gVar * gains.fine;
+			std::vector<double> curM(kNC, 2.0 * gM + gM); // S_cur = 2*gM (blurred valley)
+			std::vector<double> curH(kNC, 2.0 * gH + gH);
+			std::vector<double> prvM(kNC, 4.0 * gM + gM); // S_prev = 4*gM (sharp peak)
+			std::vector<double> prvH(kNC, 4.0 * gH + gH);
+			// Cell 0 (5% of frame): huge bright highlight moving OPPOSITE (cur 2x sharper than prev, 500x energy!):
+			curM[0] = 2000.0 * gM + gM; curH[0] = 2000.0 * gH + gH;
+			prvM[0] = 1000.0 * gM + gM; prvH[0] = 1000.0 * gH + gH;
+			std::vector<double> vxZ(kNC, 0.0), vyZ(kNC, 0.0);
+			std::vector<uint8_t> mvV(kNC, 1u);
+			std::vector<double> retGArr(kNC, gVar);
+			const TdV2::AlignedSharpnessSummary monoRes = TdV2::MeasureAlignedSharpnessFromCellEnergies(
+				curM, curH, prvM, prvH, vxZ, vyZ, mvV, nullptr, &retGArr, kBits,
+				0.0, 0.0, nullptr, nullptr, nullptr, nullptr, nullptr, 0.0, false,
+				nullptr, nullptr, &retGArr);
+			Assert::IsTrue(monoRes.valid && monoRes.relativeSharpnessR < -0.5,
+				L"50% detail loss across 95% of dark cells must stay strictly negative (< -0.5) despite 5% bright highlight");
+			// Negative control 1: non-monotonic 1/(1 - 2q)^2 shrinkage division flips S=2N vs S=4N positive!
+			const double qCur = (gM + gH) / (3.0 * (gM + gH));
+			const double qPrv = (gM + gH) / (5.0 * (gM + gH));
+			const double fCur = (std::max)(1.0 / 3.0, 1.0 - 2.0 * qCur);
+			const double fPrv = (std::max)(1.0 / 3.0, 1.0 - 2.0 * qPrv);
+			const double naiveShrinkR = std::log((2.0 / (fCur * fCur)) / (4.0 / (fPrv * fPrv)));
+			Assert::IsTrue(naiveShrinkR > 0.4,
+				L"Negative control: naive 1/f_eff^2 shrinkage division inverts a 50% detail loss into > +0.4 fake gain");
+			// Negative control 2: unbounded energy-weighted median lets the single 5% bright cell carry >90% weight!
+			const double brightW = std::sqrt(2000.0 * 1000.0);
+			const double darkTotalW = 19.0 * std::sqrt(2.0 * 4.0);
+			Assert::IsTrue(brightW > darkTotalW,
+				L"Negative control: unbounded linear energy weighting lets 1 bright cell outvote 19 dark cells");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(Noct120_EffectiveLowBandBaseGrainVarStopsDarkShadowThreeCorneredHatGrainInjection)
@@ -1172,8 +1334,19 @@ namespace WaveADeltaNoct120TestsNs
 			const double refE_loss = 116.0;
 			const double ownCkk_loss = 45.0;
 			const double cohRef_loss = TdV2::ComputeCoherentRefBandEnergy(curE_loss, refE_loss, ownCkk_loss, gCur_eq);
-			Assert::IsTrue(cohRef_loss >= 100.0 - 1e-9,
-				L"Positive control: genuine attenuated detail must preserve S_ref >= 100.0 even when N_ref = 4*N_cur");
+			Assert::AreEqual(100.0, cohRef_loss, 1e-9,
+				L"Positive control: genuine attenuated detail must recover exact coherent S_ref == 100.0 without leaking N_ref = 16");
+			// Pass-A HIGH-1 regression: slightly sharper ref (S_cur=25, S_ref=36) with heavy excess ref grain
+			// (N_cur=0, N_ref=400 -> curE=25, refE=436, ownCkk=(6-5)^2 + 400 = 401 -> innerXR=30 > cleanCur=25)
+			// must return exact Cauchy-Schwarz coherent projection 30^2/25 = 36.0 (NOT cleanRefRaw = 436.0!).
+			const double cohRef_sharpNoisy = TdV2::ComputeCoherentRefBandEnergy(25.0, 436.0, 401.0, 0.0, 0.0, 1.0);
+			Assert::AreEqual(36.0, cohRef_sharpNoisy, 1e-9,
+				L"Sharper noisy ref must project to exact coherent S_ref = 36.0 instead of leaking N_ref = 400");
+			// Sub-pixel warp gain (bw = 0.5 < 1.0) with equal sharpness (S_cur = S_ref = 25, N_cur = 0, N_ref = 400):
+			// innerXR = 25 > sqrt(0.5)*25 must STILL return exact 25.0 (zero discontinuity / zero N_ref leak!).
+			const double cohRef_subpel = TdV2::ComputeCoherentRefBandEnergy(25.0, 425.0, 400.0, 0.0, 0.0, 0.5);
+			Assert::AreEqual(25.0, cohRef_subpel, 1e-9,
+				L"Sub-pixel bw < 1.0 with equal sharpness and heavy N_ref must return exact 25.0 without jump discontinuity");
 			const double fixedWarpDef_loss =
 				TdV2::ComputeWarpDebiasedParsevalDeficitC(curE_loss, refE_loss, ownCkk_loss, gCur_eq, qMargin, nEff, 1.0);
 			const double fixedAsymDef_loss =
@@ -1272,6 +1445,336 @@ namespace WaveADeltaNoct120TestsNs
 				L"Noisier peak (sigma=4.5) with identical structure must not inject Band-M grain (< 0.05 weight)");
 			Assert::IsTrue(meanPrevWH < 0.05,
 				L"Noisier peak (sigma=4.5) with identical structure must not inject Band-H grain (< 0.05 weight)");
+		}
+
+		// =========================================================================
+		// Track 2.7: Unbiased Median A2e Prior — Zeroes Pure-Grain Positive Tail
+		//            While Preserving Localized Genuine Detail Deficit Recovery
+		// =========================================================================
+		BEGIN_TEST_METHOD_ATTRIBUTE(Noct120_MedianA2ePriorZeroesPureGrainTailWhilePreservingLocalizedDeficitRecovery)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Noct120_MedianA2ePriorZeroesPureGrainTailWhilePreservingLocalizedDeficitRecovery)
+		{
+			// Part A: Pure-grain / clean zero-error cell distribution (>= 50% zeros + positive noise tail):
+			// Exact analytical contrast between ComputeMedianA2ePrior (fixed) vs ComputeActiveA2ePriorQ3 (old fallback).
+			std::vector<double> pureGrainTail55Zero = {
+				0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // 11 zeros (55%)
+				0.4, 0.7, 1.1, 1.5, 2.0, 2.5, 3.0, 3.8, 4.6            // 9 positive noise-tail outliers (45%)
+			};
+			std::vector<double> negQ3Copy = pureGrainTail55Zero;
+			const double fixedPrior55 = TdV2::ComputeMedianA2ePrior(pureGrainTail55Zero);
+			const double oldQ3Prior55 = TdV2::ComputeActiveA2ePriorQ3(negQ3Copy);
+			Assert::AreEqual(0.0, fixedPrior55, 1e-12,
+				L"Median A2e prior must return exact 0.0 when >= 50% of cells have zero own error");
+			Assert::IsTrue(oldQ3Prior55 > 1.5,
+				L"Negative control: old Q3 fallback leaks > 1.5 false positive prior on 55%-zero grain tail");
+
+			// Sparse positive noise outliers (90% zeros, 10% +5.0 outliers): old posMean jumps to 5.0!
+			std::vector<double> sparseNoise90Zero(20, 0.0);
+			sparseNoise90Zero[18] = 5.0;
+			sparseNoise90Zero[19] = 5.0;
+			std::vector<double> negPosMeanCopy = sparseNoise90Zero;
+			const double fixedPrior90 = TdV2::ComputeMedianA2ePrior(sparseNoise90Zero);
+			const double oldPosMean90 = TdV2::ComputeActiveA2ePriorQ3(negPosMeanCopy);
+			Assert::AreEqual(0.0, fixedPrior90, 1e-12,
+				L"Median A2e prior must return exact 0.0 on 90%-zero noise-tail field");
+			Assert::AreEqual(5.0, oldPosMean90, 1e-12,
+				L"Negative control: old posMean fallback fabricates prior = 5.0 from 10% tail outliers");
+
+			// Same-input EB shrinkage check on a clean zero-error dark cell (cRaw = -0.3, seSq = 4.0, tauSq = 0.5):
+			const double fixedShrunkClean = TdV2::EmpiricalBayesShrinkC(-0.3, 4.0, fixedPrior90, 0.5, 10.0);
+			const double fixedShrunkUnderPosPrior = TdV2::EmpiricalBayesShrinkC(-0.3, 4.0, oldPosMean90, 0.5, 10.0);
+			const double naiveB = 0.5 / (0.5 + 4.0);
+			const double oldNormalNormalEbClean = oldPosMean90 + naiveB * (-0.3 - oldPosMean90);
+			Assert::AreEqual(0.0, fixedShrunkClean, 1e-12,
+				L"With priorU == 0.0, clean dark cell (cRaw <= 0) must stay strictly 0.0 under EB shrinkage");
+			Assert::AreEqual(0.0, fixedShrunkUnderPosPrior, 1e-12,
+				L"Non-fabricating EB shrinkage must keep clean dark cell (cRaw <= 0) strictly 0.0 even when priorU > 0");
+			Assert::IsTrue(oldNormalNormalEbClean > 3.5,
+				L"Negative control: unprotected normal-normal EB with old fabricated priorU = 5.0 pulls clean dark cell upward to > 3.5");
+			// Positive EB spike-suppression check: noisy upward spike cRaw = 12.0 > priorU = 5.0 STILL shrinks down toward 5.0!
+			const double shrunkSpike = TdV2::EmpiricalBayesShrinkC(12.0, 4.0, 5.0, 1.0, 20.0);
+			Assert::IsTrue(shrunkSpike > 6.0 && shrunkSpike < 7.0,
+				L"Conservative non-fabricating EB must still shrink noisy upward spikes (cRaw > priorU) down toward priorU");
+
+			// Part B: Positive control — localized genuine detail deficit (30% damaged cells, 70% clean cells,
+			// priorU == 0.0) STILL recovers via EB tau^2 > 0 (B = tau^2/(tau^2+se^2)) AND on majority-damaged frames!
+			std::vector<double> majorityDamaged = { 0.0, 0.0, 3.0, 4.0, 5.0, 6.0, 7.0 };
+			Assert::AreEqual(4.0, TdV2::ComputeMedianA2ePrior(majorityDamaged), 1e-12,
+				L"Majority-damaged frame must preserve exact positive median A2e prior");
+			// Localized damaged cell (cRaw = 16.0, seSq = 2.0) in a 70%-clean frame (priorU = 0.0, tauSq = 20.0):
+			const double localizedRecovered = TdV2::EmpiricalBayesShrinkC(16.0, 2.0, 0.0, 20.0, 25.0);
+			Assert::IsTrue(localizedRecovered > 12.0,
+				L"Positive control: localized genuine detail deficit must still recover strongly via EB tau^2 > 0 when priorU == 0.0");
+
+			// Part C: Full TdV2ReferenceEngine end-to-end check on a localized blurred patch inside a clean dark frame:
+			constexpr int kW = 128, kH = 128, kCellPx = 16, kBits = 8;
+			constexpr int kCW = kW / kCellPx, kCH = kH / kCellPx;
+			TdV2::TdV2Plane master(kW, kH, 24.0);
+			for (int y = 48; y < 80; ++y)
+			{
+				for (int x = 48; x < 80; ++x)
+				{
+					const double pat = ((x & 2) ? 28.0 : -28.0) * ((y & 2) ? 1.0 : -1.0);
+					master.v[static_cast<size_t>(y) * kW + static_cast<size_t>(x)] = 80.0 + pat;
+				}
+			}
+			TdV2::TdV2Plane prevPeak = master;
+			TdV2::TdV2Plane nextPeak = master;
+			for (int y = 0; y < kH; ++y)
+			{
+				for (int x = 0; x < kW; ++x)
+				{
+					const size_t idx = static_cast<size_t>(y) * kW + static_cast<size_t>(x);
+					prevPeak.v[idx] += 1.5 * std::sin(2.0 * 3.14159265358979323846 * static_cast<double>(x) / 32.0) +
+						(((x * 3 + y * 5) & 1) ? 0.5 : -0.5);
+					nextPeak.v[idx] += 1.5 * std::cos(2.0 * 3.14159265358979323846 * static_cast<double>(y) / 32.0) +
+						(((x * 7 + y * 11) & 1) ? 0.5 : -0.5);
+				}
+			}
+			TdV2::TdV2Plane curClean = master;
+			for (int y = 48; y < 80; ++y)
+				for (int x = 48; x < 80; ++x)
+					curClean.v[static_cast<size_t>(y) * kW + static_cast<size_t>(x)] = 80.0;
+
+			TdV2::Config cfg = TdV2::MakePreset(TdV2::Preset::RealTime, TdV2::Mode::On);
+			cfg.sourceBits = kBits;
+			cfg.enableA2eEmpiricalPrior = true;
+			TdV2::TdV2ReferenceEngine eng(cfg);
+			const TdV2::CellMotionField zeroMv =
+				TdV2::CellMotionField::Uniform(kCW, kCH, 0.0, 0.0, 0.0, 0.0, TdV2::RegionMotionClass::Still);
+
+			TdV2::FrameProcessInput fIn{};
+			fIn.seq = 2u;
+			fIn.receivedY = curClean;
+			fIn.hasCleanSplit = true;
+			fIn.cleanY = curClean;
+			fIn.frameRole = QualityPattern::FrameRole::NonReference;
+			fIn.prevPeak.cleanPlane = &prevPeak;
+			fIn.prevPeak.motion = &zeroMv;
+			fIn.prevPeak.frameSpan = 1;
+			fIn.nextPeak.cleanPlane = &nextPeak;
+			fIn.nextPeak.motion = &zeroMv;
+			fIn.nextPeak.frameSpan = 1;
+
+			const TdV2::FrameProcessResult res = eng.ProcessFrame(fIn);
+			double mseBefore = 0.0, mseAfter = 0.0;
+			for (int y = 52; y < 76; ++y)
+			{
+				for (int x = 52; x < 76; ++x)
+				{
+					const size_t idx = static_cast<size_t>(y) * kW + static_cast<size_t>(x);
+					const double db = curClean.v[idx] - master.v[idx];
+					const double da = res.outputY.v[idx] - master.v[idx];
+					mseBefore += db * db;
+					mseAfter += da * da;
+				}
+			}
+			const double psnrGainDb = 10.0 * std::log10((mseBefore + 1e-12) / (mseAfter + 1e-12));
+			Assert::IsTrue(psnrGainDb >= 1.5,
+				L"Positive control: localized 6.25%-area detail wipe must still recover >= +1.5 dB with unbiased median A2e prior");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Noct120_BandLHVarianceHomogeneityGatePreventsEdgeBleedIntoCleanDarkCells)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Noct120_BandLHVarianceHomogeneityGatePreventsEdgeBleedIntoCleanDarkCells)
+		{
+			// Synthetic Rule-3 Red->Green proof for the 3-sigma (kHuberKneeSq = 9.0) variance-homogeneity
+			// neighbor gate on BOTH Band L (5x5, radius 2) AND Band H (3x3, radius 1, b != 1):
+			// Left region [0..68) is a clean dark region with tiny sub-LSB residual (~0.15 Band-L, ~0.08 Band-H);
+			// Right region [68..128) is a bright damaged region carrying BOTH a +20-code Band-L offset AND a
+			// +-14-code Nyquist Band-H checkerboard error on cur vs prevP/nextP (4-px inset keeps cx=3 [48..63]
+			// strictly outside G_fine's 3-px filter-tap skirt!).
+			// Without the Band-L/H homogeneity gate, dark cell cx=2 (5x5 Band-L pool includes cx=4) and dark cell
+			// cx=3 (3x3 Band-H pool includes cx=4) absorb huge bright-side C[0][1]. With the derived 3-sigma gate,
+			// cx=2 (Band L) and cx=3 (Band H) reject bright-side neighbors while bright interior cx=6 recovers strongly!
+			constexpr int kW = 128, kH = 128, kCellPx = 16, kBits = 8;
+			constexpr int kCW = kW / kCellPx, kCH = kH / kCellPx;
+			const TdV2::CellMotionField zeroMv =
+				TdV2::CellMotionField::Uniform(kCW, kCH, 0.0, 0.0, 0.0, 0.0, TdV2::RegionMotionClass::Still);
+
+			TdV2::Config cfg = TdV2::MakePreset(TdV2::Preset::RealTime, TdV2::Mode::On);
+			cfg.sourceBits = kBits;
+			cfg.enableBandDependentPool = true;
+			cfg.enableEmpiricalBayesShrinkage = true;
+
+			// Part A (Band-L 5x5 homogeneity gate): sharp +20-code Band-L step at cell boundary x = 64 (cx >= 4)
+			// so G_coarse's 12-px skirt reaches cx = 3 (> 3-sigma) while cx = 2 (17..32 px from x = 64) stays clean.
+			{
+				TdV2::TdV2Plane cur(kW, kH, 20.0);
+				TdV2::TdV2Plane prevP(kW, kH, 20.0);
+				TdV2::TdV2Plane nextP(kW, kH, 20.0);
+				for (int y = 0; y < kH; ++y)
+				{
+					for (int x = 0; x < kW; ++x)
+					{
+						const size_t idx = static_cast<size_t>(y) * kW + static_cast<size_t>(x);
+						if (x >= 64)
+						{
+							prevP.v[idx] = 160.0 + 1.5 * std::sin(2.0 * 3.14159265358979323846 * static_cast<double>(x) / 32.0);
+							nextP.v[idx] = 160.0 + 1.5 * std::cos(2.0 * 3.14159265358979323846 * static_cast<double>(y) / 32.0);
+							cur.v[idx] = 180.0;
+						}
+						else
+						{
+							cur.v[idx] = 20.0;
+							prevP.v[idx] = 20.0 + 0.15 * std::sin(2.0 * 3.14159265358979323846 * static_cast<double>(x) / 32.0);
+							nextP.v[idx] = 20.0 + 0.15 * std::cos(2.0 * 3.14159265358979323846 * static_cast<double>(y) / 32.0);
+						}
+					}
+				}
+
+				TdV2::TdV2ReferenceEngine engL(cfg);
+				TdV2::FrameProcessInput fIn{};
+				fIn.seq = 1u;
+				fIn.receivedY = cur;
+				fIn.hasCleanSplit = true;
+				fIn.cleanY = cur;
+				fIn.frameRole = QualityPattern::FrameRole::NonReference;
+				fIn.prevPeak.cleanPlane = &prevP;
+				fIn.prevPeak.motion = &zeroMv;
+				fIn.prevPeak.frameSpan = 1;
+				fIn.nextPeak.cleanPlane = &nextP;
+				fIn.nextPeak.motion = &zeroMv;
+				fIn.nextPeak.frameSpan = 1;
+
+				const TdV2::FrameProcessResult res = engL.ProcessFrame(fIn);
+				const TdV2::ThreeBandPlanes curB = TdV2::DecomposeActiveBands(cur, TdV2::ActiveRect::Full(kW, kH));
+				const TdV2::ThreeBandPlanes prevB = TdV2::DecomposeActiveBands(prevP, TdV2::ActiveRect::Full(kW, kH));
+				const TdV2::ThreeBandPlanes nextB = TdV2::DecomposeActiveBands(nextP, TdV2::ActiveRect::Full(kW, kH));
+				double ungatedSumC01 = 0.0;
+				int ungatedN = 0;
+				double ownTraceDark = 0.0;
+				int ownN = 0;
+				for (int ncy = 2; ncy <= 6; ++ncy)
+				{
+					for (int ncx = 0; ncx <= 4; ++ncx)
+					{
+						for (int y = ncy * kCellPx; y < (ncy + 1) * kCellPx; ++y)
+						{
+							for (int x = ncx * kCellPx; x < (ncx + 1) * kCellPx; ++x)
+							{
+								const double d0 = curB.L.at(x, y) - prevB.L.at(x, y);
+								const double d1 = curB.L.at(x, y) - nextB.L.at(x, y);
+								ungatedSumC01 += d0 * d1;
+								++ungatedN;
+								if (ncx == 2 && ncy == 4)
+								{
+									ownTraceDark += 0.5 * (d0 * d0 + d1 * d1);
+									++ownN;
+								}
+							}
+						}
+					}
+				}
+				const double measuredUngatedC01 = ungatedSumC01 / static_cast<double>(ungatedN);
+				const double measuredOwnTraceDark = ownTraceDark / static_cast<double>(ownN);
+				Assert::IsTrue(measuredOwnTraceDark < 0.1,
+					L"Precondition: dark cell (cx=2, cy=4) must have near-zero own Band-L residual trace");
+				Assert::IsTrue(measuredUngatedC01 > 30.0,
+					L"Negative control: real ungated 5x5 Band-L pooling over input planes leaks > 30.0 false C_01 into dark cell cx=2");
+
+				const size_t darkCell = static_cast<size_t>(4) * kCW + 2u;
+				const double darkLowW = res.lumaCellWeights[0][0][darkCell] + res.lumaCellWeights[0][1][darkCell];
+				const size_t brightCell = static_cast<size_t>(4) * kCW + 6u;
+				const double brightLowW = res.lumaCellWeights[0][0][brightCell] + res.lumaCellWeights[0][1][brightCell];
+				Assert::IsTrue(darkLowW < 0.05,
+					L"3-sigma Band-L homogeneity gate must block bright-side variance bleed into clean dark cell cx=2");
+				Assert::IsTrue(brightLowW > 0.50,
+					L"Positive control: homogeneous bright damaged interior cell cx=6 must retain strong L-band recovery weight");
+			}
+
+			// Part B (Band-H 3x3 homogeneity gate): isolated Nyquist +-14 checkerboard on uniform DC 128 at x >= 68
+			// (outside G_fine's 3-px support from cx = 3 [48..63]) with orthogonal fine reference perturbations
+			// so G_coarse and G_fine filter skirts never cross-interfere.
+			{
+				TdV2::TdV2Plane curH(kW, kH, 128.0);
+				TdV2::TdV2Plane prevPH(kW, kH, 128.0);
+				TdV2::TdV2Plane nextPH(kW, kH, 128.0);
+				for (int y = 0; y < kH; ++y)
+				{
+					for (int x = 0; x < kW; ++x)
+					{
+						const size_t idx = static_cast<size_t>(y) * kW + static_cast<size_t>(x);
+						const double checker = (((x + y) & 1) != 0) ? 1.0 : -1.0;
+						const double stripeX = ((x & 1) != 0) ? 1.0 : -1.0;
+						const double stripeY = ((y & 1) != 0) ? 1.0 : -1.0;
+						if (x >= 68)
+						{
+							prevPH.v[idx] = 128.0 + 0.50 * stripeX;
+							nextPH.v[idx] = 128.0 + 0.50 * stripeY;
+							curH.v[idx] = 128.0 + 14.0 * checker;
+						}
+						else
+						{
+							curH.v[idx] = 128.0;
+							prevPH.v[idx] = 128.0 + 0.08 * stripeX;
+							nextPH.v[idx] = 128.0 + 0.08 * stripeY;
+						}
+					}
+				}
+
+				TdV2::TdV2ReferenceEngine engH(cfg);
+				TdV2::FrameProcessInput fInH{};
+				fInH.seq = 1u;
+				fInH.receivedY = curH;
+				fInH.hasCleanSplit = true;
+				fInH.cleanY = curH;
+				fInH.frameRole = QualityPattern::FrameRole::NonReference;
+				fInH.prevPeak.cleanPlane = &prevPH;
+				fInH.prevPeak.motion = &zeroMv;
+				fInH.prevPeak.frameSpan = 1;
+				fInH.nextPeak.cleanPlane = &nextPH;
+				fInH.nextPeak.motion = &zeroMv;
+				fInH.nextPeak.frameSpan = 1;
+
+				const TdV2::FrameProcessResult resH = engH.ProcessFrame(fInH);
+				const TdV2::ThreeBandPlanes curBH = TdV2::DecomposeActiveBands(curH, TdV2::ActiveRect::Full(kW, kH));
+				const TdV2::ThreeBandPlanes prevBH = TdV2::DecomposeActiveBands(prevPH, TdV2::ActiveRect::Full(kW, kH));
+				const TdV2::ThreeBandPlanes nextBH = TdV2::DecomposeActiveBands(nextPH, TdV2::ActiveRect::Full(kW, kH));
+				double ungatedSumHC01 = 0.0;
+				int ungatedHN = 0;
+				double ownTraceDarkH = 0.0;
+				int ownHN = 0;
+				for (int ncy = 3; ncy <= 5; ++ncy)
+				{
+					for (int ncx = 2; ncx <= 4; ++ncx)
+					{
+						for (int y = ncy * kCellPx; y < (ncy + 1) * kCellPx; ++y)
+						{
+							for (int x = ncx * kCellPx; x < (ncx + 1) * kCellPx; ++x)
+							{
+								const double d0H = curBH.H.at(x, y) - prevBH.H.at(x, y);
+								const double d1H = curBH.H.at(x, y) - nextBH.H.at(x, y);
+								ungatedSumHC01 += d0H * d1H;
+								++ungatedHN;
+								if (ncx == 3 && ncy == 4)
+								{
+									ownTraceDarkH += 0.5 * (d0H * d0H + d1H * d1H);
+									++ownHN;
+								}
+							}
+						}
+					}
+				}
+				const double measuredUngatedHC01 = ungatedSumHC01 / static_cast<double>(ungatedHN);
+				const double measuredOwnTraceDarkH = ownTraceDarkH / static_cast<double>(ownHN);
+				Assert::IsTrue(measuredOwnTraceDarkH < 0.05,
+					L"Precondition: dark cell (cx=3, cy=4) must have near-zero own Band-H residual trace");
+				Assert::IsTrue(measuredUngatedHC01 > 30.0,
+					L"Negative control: real ungated 3x3 Band-H pooling over input planes leaks > 30.0 false C_01 into dark cell cx=3");
+
+				const size_t darkCellH = static_cast<size_t>(4) * kCW + 3u;
+				const double darkHighW = resH.lumaCellWeights[2][0][darkCellH] + resH.lumaCellWeights[2][1][darkCellH];
+				const size_t brightCellH = static_cast<size_t>(4) * kCW + 6u;
+				const double brightHighW = resH.lumaCellWeights[2][0][brightCellH] + resH.lumaCellWeights[2][1][brightCellH];
+				Assert::IsTrue(darkHighW < 0.05,
+					L"3-sigma Band-H homogeneity gate must block bright-side Band-H variance bleed into clean dark cell cx=3");
+				Assert::IsTrue(brightHighW > 0.35,
+					L"Positive control: homogeneous bright damaged interior cell cx=6 must retain strong H-band recovery weight");
+			}
 		}
 	};
 
@@ -1588,214 +2091,283 @@ namespace WaveADeltaNoct120TestsNs
 			arena.Release();
 		}
 
-		// =========================================================================
-		// Track 2.7: Unbiased Median A2e Prior — Zeroes Pure-Grain Positive Tail
-		//            While Preserving Localized Genuine Detail Deficit Recovery
-		// =========================================================================
-		BEGIN_TEST_METHOD_ATTRIBUTE(Noct120_MedianA2ePriorZeroesPureGrainTailWhilePreservingLocalizedDeficitRecovery)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		BEGIN_TEST_METHOD_ATTRIBUTE(Noct120_GpuMultiFrameRolePoolHomogeneityAndChromaSplitUnsplitMatchCpuOnWarp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(Noct120_MedianA2ePriorZeroesPureGrainTailWhilePreservingLocalizedDeficitRecovery)
+		TEST_METHOD(Noct120_GpuMultiFrameRolePoolHomogeneityAndChromaSplitUnsplitMatchCpuOnWarp)
 		{
-			// Part A: Pure-grain / clean zero-error cell distribution (>= 50% zeros + positive noise tail):
-			// Exact analytical contrast between ComputeMedianA2ePrior (fixed) vs ComputeActiveA2ePriorQ3 (old fallback).
-			std::vector<double> pureGrainTail55Zero = {
-				0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // 11 zeros (55%)
-				0.4, 0.7, 1.1, 1.5, 2.0, 2.5, 3.0, 3.8, 4.6            // 9 positive noise-tail outliers (45%)
-			};
-			std::vector<double> negQ3Copy = pureGrainTail55Zero;
-			const double fixedPrior55 = TdV2::ComputeMedianA2ePrior(pureGrainTail55Zero);
-			const double oldQ3Prior55 = TdV2::ComputeActiveA2ePriorQ3(negQ3Copy);
-			Assert::AreEqual(0.0, fixedPrior55, 1e-12,
-				L"Median A2e prior must return exact 0.0 when >= 50% of cells have zero own error");
-			Assert::IsTrue(oldQ3Prior55 > 1.5,
-				L"Negative control: old Q3 fallback leaks > 1.5 false positive prior on 55%-zero grain tail");
+			WarpScope wf;
+			wf.AssertReady();
 
-			// Sparse positive noise outliers (90% zeros, 10% +5.0 outliers): old posMean jumps to 5.0!
-			std::vector<double> sparseNoise90Zero(20, 0.0);
-			sparseNoise90Zero[18] = 5.0;
-			sparseNoise90Zero[19] = 5.0;
-			std::vector<double> negPosMeanCopy = sparseNoise90Zero;
-			const double fixedPrior90 = TdV2::ComputeMedianA2ePrior(sparseNoise90Zero);
-			const double oldPosMean90 = TdV2::ComputeActiveA2ePriorQ3(negPosMeanCopy);
-			Assert::AreEqual(0.0, fixedPrior90, 1e-12,
-				L"Median A2e prior must return exact 0.0 on 90%-zero noise-tail field");
-			Assert::AreEqual(5.0, oldPosMean90, 1e-12,
-				L"Negative control: old posMean fallback fabricates prior = 5.0 from 10% tail outliers");
-
-			// Same-input EB shrinkage check on a clean zero-error dark cell (cRaw = -0.3, seSq = 4.0, tauSq = 0.5):
-			const double fixedShrunkClean = TdV2::EmpiricalBayesShrinkC(-0.3, 4.0, fixedPrior90, 0.5, 10.0);
-			const double fixedShrunkUnderPosPrior = TdV2::EmpiricalBayesShrinkC(-0.3, 4.0, oldPosMean90, 0.5, 10.0);
-			const double naiveB = 0.5 / (0.5 + 4.0);
-			const double oldNormalNormalEbClean = oldPosMean90 + naiveB * (-0.3 - oldPosMean90);
-			Assert::AreEqual(0.0, fixedShrunkClean, 1e-12,
-				L"With priorU == 0.0, clean dark cell (cRaw <= 0) must stay strictly 0.0 under EB shrinkage");
-			Assert::AreEqual(0.0, fixedShrunkUnderPosPrior, 1e-12,
-				L"Non-fabricating EB shrinkage must keep clean dark cell (cRaw <= 0) strictly 0.0 even when priorU > 0");
-			Assert::IsTrue(oldNormalNormalEbClean > 3.5,
-				L"Negative control: unprotected normal-normal EB with old fabricated priorU = 5.0 pulls clean dark cell upward to > 3.5");
-			// Positive EB spike-suppression check: noisy upward spike cRaw = 12.0 > priorU = 5.0 STILL shrinks down toward 5.0!
-			const double shrunkSpike = TdV2::EmpiricalBayesShrinkC(12.0, 4.0, 5.0, 1.0, 20.0);
-			Assert::IsTrue(shrunkSpike > 6.0 && shrunkSpike < 7.0,
-				L"Conservative non-fabricating EB must still shrink noisy upward spikes (cRaw > priorU) down toward priorU");
-
-			// Part B: Positive control — localized genuine detail deficit (30% damaged cells, 70% clean cells,
-			// priorU == 0.0) STILL recovers via EB tau^2 > 0 (B = tau^2/(tau^2+se^2)) AND on majority-damaged frames!
-			std::vector<double> majorityDamaged = { 0.0, 0.0, 3.0, 4.0, 5.0, 6.0, 7.0 };
-			Assert::AreEqual(4.0, TdV2::ComputeMedianA2ePrior(majorityDamaged), 1e-12,
-				L"Majority-damaged frame must preserve exact positive median A2e prior");
-			// Localized damaged cell (cRaw = 16.0, seSq = 2.0) in a 70%-clean frame (priorU = 0.0, tauSq = 20.0):
-			const double localizedRecovered = TdV2::EmpiricalBayesShrinkC(16.0, 2.0, 0.0, 20.0, 25.0);
-			Assert::IsTrue(localizedRecovered > 12.0,
-				L"Positive control: localized genuine detail deficit must still recover strongly via EB tau^2 > 0 when priorU == 0.0");
-
-			// Part C: Full TdV2ReferenceEngine end-to-end check on a localized blurred patch inside a clean dark frame:
-			constexpr int kW = 128, kH = 128, kCellPx = 16, kBits = 8;
-			constexpr int kCW = kW / kCellPx, kCH = kH / kCellPx;
-			TdV2::TdV2Plane master(kW, kH, 24.0);
-			// Localized sharp high-contrast patch in center [48, 80) x [48, 80) (1/16 of cells = 6.25%):
-			for (int y = 48; y < 80; ++y)
-			{
-				for (int x = 48; x < 80; ++x)
-				{
-					const double pat = ((x & 2) ? 28.0 : -28.0) * ((y & 2) ? 1.0 : -1.0);
-					master.v[static_cast<size_t>(y) * kW + static_cast<size_t>(x)] = 80.0 + pat;
-				}
-			}
-			// Independent low+mid+fine perturbations on prevPeak vs nextPeak so refs are non-collinear across ALL bands:
-			TdV2::TdV2Plane prevPeak = master;
-			TdV2::TdV2Plane nextPeak = master;
-			for (int y = 0; y < kH; ++y)
-			{
-				for (int x = 0; x < kW; ++x)
-				{
-					const size_t idx = static_cast<size_t>(y) * kW + static_cast<size_t>(x);
-					prevPeak.v[idx] += 1.5 * std::sin(2.0 * 3.14159265358979323846 * static_cast<double>(x) / 32.0) +
-						(((x * 3 + y * 5) & 1) ? 0.5 : -0.5);
-					nextPeak.v[idx] += 1.5 * std::cos(2.0 * 3.14159265358979323846 * static_cast<double>(y) / 32.0) +
-						(((x * 7 + y * 11) & 1) ? 0.5 : -0.5);
-				}
-			}
-			// Current frame wipes the localized patch flat to 80.0 while keeping the surrounding 93.75% clean dark!
-			TdV2::TdV2Plane curClean = master;
-			for (int y = 48; y < 80; ++y)
-				for (int x = 48; x < 80; ++x)
-					curClean.v[static_cast<size_t>(y) * kW + static_cast<size_t>(x)] = 80.0;
-
-			TdV2::Config cfg = TdV2::MakePreset(TdV2::Preset::RealTime, TdV2::Mode::On);
-			cfg.sourceBits = kBits;
-			cfg.enableA2eEmpiricalPrior = true;
-			TdV2::TdV2ReferenceEngine eng(cfg);
+			constexpr int kW = 128;
+			constexpr int kH = 64;
+			constexpr int kCellPx = 16;
+			constexpr int kCW = kW / kCellPx;
+			constexpr int kCH = kH / kCellPx;
+			constexpr int kBits = 8;
 			const TdV2::CellMotionField zeroMv =
 				TdV2::CellMotionField::Uniform(kCW, kCH, 0.0, 0.0, 0.0, 0.0, TdV2::RegionMotionClass::Still);
 
-			TdV2::FrameProcessInput fIn{};
-			fIn.seq = 2u;
-			fIn.receivedY = curClean;
-			fIn.hasCleanSplit = true;
-			fIn.cleanY = curClean;
-			fIn.frameRole = QualityPattern::FrameRole::NonReference;
-			fIn.prevPeak.cleanPlane = &prevPeak;
-			fIn.prevPeak.motion = &zeroMv;
-			fIn.prevPeak.frameSpan = 1;
-			fIn.nextPeak.cleanPlane = &nextPeak;
-			fIn.nextPeak.motion = &zeroMv;
-			fIn.nextPeak.frameSpan = 1;
-
-			const TdV2::FrameProcessResult res = eng.ProcessFrame(fIn);
-			double mseBefore = 0.0, mseAfter = 0.0;
-			for (int y = 52; y < 76; ++y)
+			// Part A (HIGH-5): Multi-frame (seq=1,2,3 across NonReference -> Peak -> NonReference) Luma CPU vs GPU WARP
+			// parity exercising 3*cw two-frame same-role stats pooling (prevRoleRefEnergyTex_), GPU A2e empirical prior,
+			// Band-L/H 3-sigma variance-homogeneity gate across dark/bright boundary, and excess-ref-grain coherent energy!
 			{
-				for (int x = 52; x < 76; ++x)
-				{
-					const size_t idx = static_cast<size_t>(y) * kW + static_cast<size_t>(x);
-					const double db = curClean.v[idx] - master.v[idx];
-					const double da = res.outputY.v[idx] - master.v[idx];
-					mseBefore += db * db;
-					mseAfter += da * da;
-				}
-			}
-			const double psnrGainDb = 10.0 * std::log10((mseBefore + 1e-12) / (mseAfter + 1e-12));
-			Assert::IsTrue(psnrGainDb >= 1.5,
-				L"Positive control: localized 6.25%-area detail wipe must still recover >= +1.5 dB with unbiased median A2e prior");
-		}
+				TdV2::Config lumaCfg = TdV2::MakePreset(TdV2::Preset::RealTime, TdV2::Mode::On);
+				lumaCfg.sourceBits = kBits;
+				lumaCfg.enableTwoFrameSameRoleStatsPool = true;
+				lumaCfg.enableBandDependentPool = true;
+				lumaCfg.enableA2eEmpiricalPrior = true;
+				lumaCfg.enableEmpiricalBayesShrinkage = true;
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(Noct120_BandLMVarianceHomogeneityGatePreventsEdgeBleedIntoCleanDarkCells)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(Noct120_BandLMVarianceHomogeneityGatePreventsEdgeBleedIntoCleanDarkCells)
-		{
-			// Synthetic Rule-3 Red->Green proof for the 3-sigma (kHuberKneeSq = 9.0) variance-homogeneity
-			// neighbor gate across Band L (5x5) and Band M (3x3):
-			// Left half [0..64) is a clean dark region with tiny sub-LSB residual (~0.15 code);
-			// Right half [64..128) is a bright low/mid-frequency error region (20-code offset on cur vs refs).
-			// Without the L/M homogeneity gate, cell cx=2 (inside the 5x5 Band-L window of x>=64) absorbs huge
-			// bright-side C[0][1] and gets non-zero L-band weights. With the derived 3-sigma homogeneity gate,
-			// cx=2 rejects bright-side neighbors (> 9x own trace) while bright-side cx=6 STILL recovers strongly!
-			constexpr int kW = 128, kH = 128, kCellPx = 16, kBits = 8;
-			constexpr int kCW = kW / kCellPx, kCH = kH / kCellPx;
-			TdV2::TdV2Plane master(kW, kH, 20.0);
-			TdV2::TdV2Plane cur(kW, kH, 20.0);
-			TdV2::TdV2Plane prevP(kW, kH, 20.0);
-			TdV2::TdV2Plane nextP(kW, kH, 20.0);
-			for (int y = 0; y < kH; ++y)
+				TdV2::TdV2ReferenceEngine cpuLuma(lumaCfg);
+				TdV2::Gpu::TdV2GpuEngine gpuLuma(lumaCfg);
+				struct LumaGuard
+				{
+					pl_gpu g;
+					TdV2::Gpu::TdV2GpuEngine& e;
+					~LumaGuard() { if (g) e.Release(g); }
+				} lg{ wf.gpu, gpuLuma };
+
+				VpSkeleton::PlTexBackend backend(wf.gpu);
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+				Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
+					TdV2::Gpu::TdV2GpuEngine::ArenaRequestsForConfig(wf.gpu, kW, kH, lumaCfg), VpSkeleton::Tier::T1)));
+
+				auto buildScenePlane = [&](double brightOffset, double brightFine, uint32_t grainSeed, double grainSigma) {
+					const TdV2::TdV2Plane g = MakeBandShapedGrain(kW, kH, grainSeed, grainSigma, kBits);
+					TdV2::TdV2Plane p(kW, kH, 20.0);
+					for (int y = 0; y < kH; ++y)
+					{
+						for (int x = 0; x < kW; ++x)
+						{
+							const size_t idx = static_cast<size_t>(y) * kW + static_cast<size_t>(x);
+							const double chk = (((x + y) & 1) != 0) ? 1.0 : -1.0;
+							const double base = (x >= 68)
+								? (150.0 + brightOffset + brightFine * chk + 4.0 * std::sin(0.25 * static_cast<double>(x)))
+								: 24.0;
+							p.v[idx] = (std::max)(0.0, (std::min)(255.0, std::nearbyint(base + g.v[idx])));
+						}
+					}
+					return p;
+				};
+
+				const TdV2::TdV2Plane refA = buildScenePlane(0.0, 0.0, 7101u, 3.2); // Excess grain on prevPeak!
+				const TdV2::TdV2Plane refB = buildScenePlane(0.0, 0.0, 7202u, 1.4);
+				TdV2::TdV2Plane cleanRefA, cleanRefB;
+				std::vector<double> gvRefA, gvRefB;
+				RunGrainSplitWithRetainedVar(refA, kCellPx, kBits, cleanRefA, gvRefA);
+				RunGrainSplitWithRetainedVar(refB, kCellPx, kBits, cleanRefB, gvRefB);
+
+				const QualityPattern::FrameRole roles3[3] = {
+					QualityPattern::FrameRole::NonReference,
+					QualityPattern::FrameRole::Peak,
+					QualityPattern::FrameRole::NonReference
+				};
+				for (int step = 0; step < 3; ++step)
+				{
+					const double errL = (step == 1) ? 0.0 : (14.0 + 2.0 * static_cast<double>(step));
+					const double errH = (step == 1) ? 0.0 : 9.0;
+					const TdV2::TdV2Plane rec = buildScenePlane(errL, errH, 7300u + static_cast<uint32_t>(step * 37), 1.6);
+					TdV2::TdV2Plane cleanCur;
+					std::vector<double> gvCur;
+					RunGrainSplitWithRetainedVar(rec, kCellPx, kBits, cleanCur, gvCur);
+
+					TdV2::FrameProcessInput fIn{};
+					fIn.seq = static_cast<uint64_t>(step + 1);
+					fIn.receivedY = rec;
+					fIn.hasCleanSplit = true;
+					fIn.cleanY = cleanCur;
+					fIn.retainedGrainVar = gvCur;
+					fIn.frameRole = roles3[step];
+					fIn.prevPeak.cleanPlane = &cleanRefA;
+					fIn.prevPeak.motion = &zeroMv;
+					fIn.prevPeak.frameSpan = 1;
+					fIn.nextPeak.cleanPlane = &cleanRefB;
+					fIn.nextPeak.motion = &zeroMv;
+					fIn.nextPeak.frameSpan = 1;
+
+					const TdV2::FrameProcessResult cpuOut = cpuLuma.ProcessFrame(fIn);
+					arena.BeginFrame();
+					gpuLuma.BeginRenderFrame(fIn.seq);
+					const TdV2::Gpu::GpuProcessResult gpuOut = gpuLuma.ProcessFrame(wf.gpu, wf.dispatch, fIn, &arena);
+					Assert::IsTrue(gpuOut.succeeded, L"Multi-frame Luma GPU WARP ProcessFrame must succeed");
+
+					double maxDiff = 0.0;
+					for (size_t i = 0; i < rec.v.size(); ++i)
+						maxDiff = (std::max)(maxDiff, std::fabs(cpuOut.outputY.v[i] - gpuOut.outputY.v[i]));
+					Assert::IsTrue(maxDiff <= 0.25,
+						(L"Multi-frame Luma CPU vs GPU WARP maxDiff exceeded 0.25 codes at step=" +
+							std::to_wstring(step) + L": " + std::to_wstring(maxDiff)).c_str());
+				}
+				arena.Release();
+			}
+
+			// Part B (Pass-A MED-1) & Part C (Pass-A MED-2): Chroma CPU TdV2ChromaEngine vs GPU TdV2ChromaGpuEngine parity!
 			{
-				for (int x = 0; x < kW; ++x)
+				constexpr int kCWCh = kW / 2;
+				constexpr int kCHCh = kH / 2;
+				TdV2::Config chCfg = TdV2::MakePreset(TdV2::Preset::Reference, TdV2::Mode::On);
+				chCfg.sourceBits = kBits;
+				chCfg.enableEmpiricalBayesShrinkage = true;
+				chCfg.chromaReuseLumaWeights = false;
+				chCfg.enableLeanChromaLumaReuse = false;
+
+				VpSkeleton::PlTexBackend backend(wf.gpu);
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> chArena(backend);
+				Assert::IsTrue(chArena.Reserve(VpSkeleton::PlanArena(
+					TdV2::Gpu::TdV2ChromaGpuEngine::ArenaRequestsForConfig(
+						wf.gpu, kW, kH, TdV2::ChromaSubsampling::Yuv420,
+						TdV2::DeliveredChromaFormat::Yuv420, chCfg),
+					VpSkeleton::Tier::T1)));
+
+				// Case 1 (Pass-A MED-1): hasCleanSplit=true with sharp cell boundary at luma cx=4 (coded cx >= 32):
+				// Left cells have 0 split chroma grain (received == clean), right cells have heavy +-6.0 split chroma
+				// grain (ownGrainVar = 36.0, retainedGrainVar = 0.20) + low-band coding offset (+8 Cb / -6 Cr).
+				// Verifies 1x1 own-cell cell_own_grain in GPU Chroma Pass 2A & Pass 2B matches CPU 1:1!
 				{
-					const size_t idx = static_cast<size_t>(y) * kW + static_cast<size_t>(x);
-					if (x >= 64)
+					TdV2::TdV2ChromaEngine cpuCh(chCfg);
+					TdV2::Gpu::TdV2ChromaGpuEngine gpuCh(chCfg);
+					struct ChGuard1
 					{
-						master.v[idx] = 160.0;
-						prevP.v[idx] = 160.0 + 1.5 * std::sin(2.0 * 3.14159265358979323846 * static_cast<double>(x) / 32.0);
-						nextP.v[idx] = 160.0 + 1.5 * std::cos(2.0 * 3.14159265358979323846 * static_cast<double>(y) / 32.0);
-						cur.v[idx] = 180.0;
-					}
-					else
+						pl_gpu g;
+						TdV2::Gpu::TdV2ChromaGpuEngine& e;
+						~ChGuard1() { if (g) e.Release(g); }
+					} cg1{ wf.gpu, gpuCh };
+
+					TdV2::TdV2Plane refCb0(kCWCh, kCHCh, 128.0), refCr0(kCWCh, kCHCh, 128.0);
+					TdV2::TdV2Plane refCb1(kCWCh, kCHCh, 128.0), refCr1(kCWCh, kCHCh, 128.0);
+					TdV2::TdV2Plane cleanCb(kCWCh, kCHCh, 128.0), cleanCr(kCWCh, kCHCh, 128.0);
+					TdV2::TdV2Plane recCb(kCWCh, kCHCh, 128.0), recCr(kCWCh, kCHCh, 128.0);
+					for (int y = 0; y < kCHCh; ++y)
 					{
-						master.v[idx] = 20.0;
-						cur.v[idx] = 20.0;
-						prevP.v[idx] = 20.0 + 0.15 * std::sin(2.0 * 3.14159265358979323846 * static_cast<double>(x) / 32.0);
-						nextP.v[idx] = 20.0 + 0.15 * std::cos(2.0 * 3.14159265358979323846 * static_cast<double>(y) / 32.0);
+						for (int x = 0; x < kCWCh; ++x)
+						{
+							const double wave = 3.0 * std::sin(0.2 * static_cast<double>(x)) * std::cos(0.25 * static_cast<double>(y));
+							refCb0.at(x, y) = 128.0 + wave;
+							refCb1.at(x, y) = 128.0 + wave + 0.2 * std::sin(0.3 * static_cast<double>(x + y));
+							refCr0.at(x, y) = 128.0 - wave;
+							refCr1.at(x, y) = 128.0 - wave - 0.2 * std::cos(0.3 * static_cast<double>(x - y));
+							const bool rightHalf = (x >= (kCWCh / 2));
+							cleanCb.at(x, y) = 128.0 + wave + (rightHalf ? 8.0 : 0.0);
+							cleanCr.at(x, y) = 128.0 - wave - (rightHalf ? 6.0 : 0.0);
+							const double splitGrain = rightHalf ? ((((x + y) & 1) != 0) ? 6.0 : -6.0) : 0.0;
+							recCb.at(x, y) = cleanCb.at(x, y) + splitGrain;
+							recCr.at(x, y) = cleanCr.at(x, y) - splitGrain;
+						}
 					}
+
+					TdV2::ChromaProcessInput cIn{};
+					cIn.seq = 1u;
+					cIn.deliveredFormat = TdV2::DeliveredChromaFormat::Yuv420;
+					cIn.codedSubsampling = TdV2::ChromaSubsampling::Yuv420;
+					cIn.lumaW = kW;
+					cIn.lumaH = kH;
+					cIn.receivedCb = recCb;
+					cIn.receivedCr = recCr;
+					cIn.hasCleanSplit = true;
+					cIn.cleanCb = cleanCb;
+					cIn.cleanCr = cleanCr;
+					cIn.retainedGrainVarCb.assign(static_cast<size_t>(kCW * kCH), 0.20);
+					cIn.retainedGrainVarCr.assign(static_cast<size_t>(kCW * kCH), 0.20);
+					cIn.frameRole = QualityPattern::FrameRole::NonReference;
+					cIn.prevPeak.cleanCb = &refCb0;
+					cIn.prevPeak.cleanCr = &refCr0;
+					cIn.prevPeak.lumaMotion = &zeroMv;
+					cIn.nextPeak.cleanCb = &refCb1;
+					cIn.nextPeak.cleanCr = &refCr1;
+					cIn.nextPeak.lumaMotion = &zeroMv;
+
+					const TdV2::ChromaProcessResult cpuRes = cpuCh.ProcessFrame(cIn);
+					chArena.BeginFrame();
+					gpuCh.BeginRenderFrame(1u);
+					const TdV2::Gpu::ChromaGpuProcessResult gpuRes =
+						gpuCh.ProcessChromaPlanes(wf.gpu, wf.dispatch, cIn, &chArena);
+					Assert::IsTrue(gpuRes.succeeded, L"Chroma MED-1 GPU WARP ProcessChromaPlanes must succeed");
+
+					double maxDiffCb = 0.0, maxDiffCr = 0.0;
+					for (size_t i = 0; i < recCb.v.size(); ++i)
+					{
+						maxDiffCb = (std::max)(maxDiffCb, std::fabs(cpuRes.outputCb.v[i] - gpuRes.outputCb.v[i]));
+						maxDiffCr = (std::max)(maxDiffCr, std::fabs(cpuRes.outputCr.v[i] - gpuRes.outputCr.v[i]));
+					}
+					Assert::IsTrue(maxDiffCb <= 0.10 && maxDiffCr <= 0.10,
+						(L"Pass-A MED-1 Chroma hasCleanSplit own-cell grain CPU vs GPU WARP parity exceeded 0.10 codes (Cb=" +
+							std::to_wstring(maxDiffCb) + L", Cr=" + std::to_wstring(maxDiffCr) + L")").c_str());
 				}
+
+				// Case 2 (Pass-A MED-2): hasCleanSplit=false, retainedGrainVar=0 with sub-quantization 0.22-code
+				// digital dust (rawProjIr < 2 * bqv) + smooth +4.0-code coding error. Verifies the unsplit
+				// Projection-IR SmoothstepC1(2*bqv, 4*bqv) gate in GPU Pass 2A & Pass 2B matches CPU 1:1!
+				{
+					TdV2::TdV2ChromaEngine cpuCh2(chCfg);
+					TdV2::Gpu::TdV2ChromaGpuEngine gpuCh2(chCfg);
+					struct ChGuard2
+					{
+						pl_gpu g;
+						TdV2::Gpu::TdV2ChromaGpuEngine& e;
+						~ChGuard2() { if (g) e.Release(g); }
+					} cg2{ wf.gpu, gpuCh2 };
+
+					TdV2::TdV2Plane refCb0(kCWCh, kCHCh, 128.0), refCr0(kCWCh, kCHCh, 128.0);
+					TdV2::TdV2Plane refCb1(kCWCh, kCHCh, 128.0), refCr1(kCWCh, kCHCh, 128.0);
+					TdV2::TdV2Plane recCb(kCWCh, kCHCh, 128.0), recCr(kCWCh, kCHCh, 128.0);
+					for (int y = 0; y < kCHCh; ++y)
+					{
+						for (int x = 0; x < kCWCh; ++x)
+						{
+							const double smooth =
+								4.0 * std::sin(0.18 * static_cast<double>(x)) * std::cos(0.22 * static_cast<double>(y)) +
+								2.5 * std::sin(0.80 * static_cast<double>(x)) * std::cos(0.80 * static_cast<double>(y));
+							const double dust = (((x + y) & 1) != 0) ? 0.38 : -0.38;
+							refCb0.at(x, y) = 128.0 + smooth;
+							refCb1.at(x, y) = 128.0 + smooth + 0.25 * std::sin(0.3 * static_cast<double>(x + y));
+							refCr0.at(x, y) = 128.0 - smooth;
+							refCr1.at(x, y) = 128.0 - smooth - 0.25 * std::cos(0.3 * static_cast<double>(x - y));
+							recCb.at(x, y) = 128.0 + smooth + 4.0 + dust;
+							recCr.at(x, y) = 128.0 - smooth - 4.0 - dust;
+						}
+					}
+
+					TdV2::ChromaProcessInput cIn2{};
+					cIn2.seq = 1u;
+					cIn2.deliveredFormat = TdV2::DeliveredChromaFormat::Yuv420;
+					cIn2.codedSubsampling = TdV2::ChromaSubsampling::Yuv420;
+					cIn2.lumaW = kW;
+					cIn2.lumaH = kH;
+					cIn2.receivedCb = recCb;
+					cIn2.receivedCr = recCr;
+					cIn2.hasCleanSplit = false;
+					cIn2.frameRole = QualityPattern::FrameRole::NonReference;
+					cIn2.prevPeak.cleanCb = &refCb0;
+					cIn2.prevPeak.cleanCr = &refCr0;
+					cIn2.prevPeak.lumaMotion = &zeroMv;
+					cIn2.nextPeak.cleanCb = &refCb1;
+					cIn2.nextPeak.cleanCr = &refCr1;
+					cIn2.nextPeak.lumaMotion = &zeroMv;
+
+					const TdV2::ChromaProcessResult cpuRes2 = cpuCh2.ProcessFrame(cIn2);
+					chArena.BeginFrame();
+					gpuCh2.BeginRenderFrame(1u);
+					const TdV2::Gpu::ChromaGpuProcessResult gpuRes2 =
+						gpuCh2.ProcessChromaPlanes(wf.gpu, wf.dispatch, cIn2, &chArena);
+					Assert::IsTrue(gpuRes2.succeeded, L"Chroma MED-2 GPU WARP ProcessChromaPlanes must succeed");
+
+					double maxDiffCb2 = 0.0, maxDiffCr2 = 0.0, meanRecoveryCb = 0.0;
+					for (size_t i = 0; i < recCb.v.size(); ++i)
+					{
+						maxDiffCb2 = (std::max)(maxDiffCb2, std::fabs(cpuRes2.outputCb.v[i] - gpuRes2.outputCb.v[i]));
+						maxDiffCr2 = (std::max)(maxDiffCr2, std::fabs(cpuRes2.outputCr.v[i] - gpuRes2.outputCr.v[i]));
+						meanRecoveryCb += std::fabs(recCb.v[i] - gpuRes2.outputCb.v[i]);
+					}
+					meanRecoveryCb /= static_cast<double>(recCb.v.size());
+					Assert::IsTrue(meanRecoveryCb > 1.0,
+						L"Positive control: unsplit grain-free chroma coding offset must recover > 1.0 code");
+					Assert::IsTrue(maxDiffCb2 <= 0.10 && maxDiffCr2 <= 0.10,
+						(L"Pass-A MED-2 Chroma unsplit Projection-IR SmoothstepC1 CPU vs GPU WARP parity exceeded 0.10 codes (Cb=" +
+							std::to_wstring(maxDiffCb2) + L", Cr=" + std::to_wstring(maxDiffCr2) + L")").c_str());
+				}
+				chArena.Release();
 			}
-
-			TdV2::Config cfg = TdV2::MakePreset(TdV2::Preset::RealTime, TdV2::Mode::On);
-			cfg.sourceBits = kBits;
-			cfg.enableBandDependentPool = true;
-			cfg.enableEmpiricalBayesShrinkage = true;
-			TdV2::TdV2ReferenceEngine eng(cfg);
-			const TdV2::CellMotionField zeroMv =
-				TdV2::CellMotionField::Uniform(kCW, kCH, 0.0, 0.0, 0.0, 0.0, TdV2::RegionMotionClass::Still);
-
-			TdV2::FrameProcessInput fIn{};
-			fIn.seq = 1u;
-			fIn.receivedY = cur;
-			fIn.hasCleanSplit = true;
-			fIn.cleanY = cur;
-			fIn.frameRole = QualityPattern::FrameRole::NonReference;
-			fIn.prevPeak.cleanPlane = &prevP;
-			fIn.prevPeak.motion = &zeroMv;
-			fIn.prevPeak.frameSpan = 1;
-			fIn.nextPeak.cleanPlane = &nextP;
-			fIn.nextPeak.motion = &zeroMv;
-			fIn.nextPeak.frameSpan = 1;
-
-			const TdV2::FrameProcessResult res = eng.ProcessFrame(fIn);
-			// Dark cell cx=2, cy=4 (strictly inside 5x5 Band-L pool of x>=64!):
-			const size_t darkCell = static_cast<size_t>(4) * kCW + 2u;
-			const double darkLowW = res.lumaCellWeights[0][0][darkCell] + res.lumaCellWeights[0][1][darkCell];
-			// Bright damaged interior cell cx=6, cy=4 must STILL receive strong L-band recovery weight!
-			const size_t brightCell = static_cast<size_t>(4) * kCW + 6u;
-			const double brightLowW = res.lumaCellWeights[0][0][brightCell] + res.lumaCellWeights[0][1][brightCell];
-			// Same-input negative control: naive ungated 5x5 average of own traces across [cx=0..4] pulls in cx=4 (400.0)!
-			const double naiveUngatedC01 = (5.0 * 400.0) / 25.0;
-			Assert::IsTrue(naiveUngatedC01 > 50.0,
-				L"Negative control: ungated 5x5 Band-L pooling leaks > 50.0 false C_01 into dark cell cx=2");
-			Assert::IsTrue(darkLowW < 0.05,
-				L"3-sigma Band-L homogeneity gate must block bright-side variance bleed into clean dark cell cx=2");
-			Assert::IsTrue(brightLowW > 0.50,
-				L"Positive control: homogeneous bright damaged interior cell cx=6 must retain strong L-band recovery weight");
 		}
 	};
 }

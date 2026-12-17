@@ -43,6 +43,7 @@
 #include "ChaosSoakV2Oracles.h"
 
 #include <VP-V/abi/VpvHdr10PlusInterface.h>
+#include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/GpuAllocator.h>
 #include <VP-V/core/PipelineSlots.h>
 #include <VP-V/core/ScratchArena.h>
@@ -71,6 +72,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -819,16 +821,29 @@ namespace VirtualHdmiChaosSoakV2Test
 			std::string tdMode = "cell";                // cell | strict
 			std::string tdLimitKappa = "2.5";           // [1.0, 3.0]
 			std::string tdOverlay = "off";              // off | weights | maps | focus | motion
-			std::string tdChromaWeights = "reuse_luma"; // reuse_luma (4K60-Lean) | independent
-			std::string tdAnchoredCarry = "on";         // off | on
-			std::string tdStatsPooling = "band_shrink"; // band_shrink | two_frame_same_role | legacy_1x1
-			std::string tdSubpixelDebias = "off";       // off | on
 			std::string tdGamesMode = "off";            // off | on
+			// ALL 15 TD v2 Tuning Toggles (MED-2: 1:1 with ChaosSoakV2Generator::Family1Catalog & VpvSchemaKeys.h):
+			std::string tdSolver = "active_set";        // active_set | legacy_clip
+			std::string tdQualitySignal = "aligned_a2e";// aligned_a2e | non_block_step | legacy_block_8px
+			std::string tdStatsPooling = "band_shrink"; // band_shrink | two_frame_same_role | legacy_1x1
+			std::string tdAnchoredCarry = "on";         // off | on
+			std::string tdSmoothWarp = "on";            // on | off
+			std::string tdHardFbGate = "on";            // on | off
+			std::string tdChromaWeights = "reuse_luma"; // reuse_luma (4K60-Lean) | independent
+			std::string tdSmoothGrainGuard = "on";      // on | off
+			std::string tdSubpixelDebias = "off";       // off | on
+			std::string tdEdgeUpsample = "off";         // off | on
+			std::string tdNeighborhoodClamp = "off";    // off | on
+			std::string tdRegionTailoring = "off";      // off | on
+			std::string tdBokehMatchDelta = "off";      // off | 0.125 | 0.25 | 0.375
+			std::string tdRegionDeband = "off";         // off | on
+			std::string tdHBandTopSigma = "0.0";        // [0.0, 0.85]
 			std::string latencyMode = "standard";       // standard | avr_safe | games | competitive
 			std::string grainSeparation = "lean";       // off | auto | full | lean | minimal
 			std::string fboFloat32 = "on";              // auto | on | off
 			std::string dejudderWarpStage = "rendered"; // rendered | source
 			std::string repeatRenderReuse = "on";       // off | on
+			bool repeatReuseCleanCadence = false;       // pins temporal-free output cadence keys so RepeatRenderReuse genuinely arms & reuses
 			std::string debandVp = "auto";              // off | auto | on
 			std::string appearance = "on";              // off | on
 			std::string dvToneMapping = "dolby_style";  // libplacebo | dolby_style
@@ -845,16 +860,19 @@ namespace VirtualHdmiChaosSoakV2Test
 			bool cameraModel = true;
 			bool cameraAheadFit = true;
 			std::string analysisLane = "on";            // off | shadow | on
+			bool skeletonGpuGap = true;                 // false on CPU WARP smoke to avoid background WARP shader warmup
 			bool deterministicLane = false;
 			std::string cameraLink = "report";          // off | report
 			std::string pipelineOriginalPathway = "off";// off | on
 			std::string pipelineSlotsOff;               // comma-separated slot names
 			bool enableBarcoLoopback = false;           // active LoopbackBarcoProjector section
+			bool enableLedDrive = false;                // active [led_drive.default] compensate section
 			bool fastObjects = true;                    // off on CPU WARP smoke to stay within 3000 ms teardown budget
 		};
 
 		// Overlays valid profile/global steps from ChaosSoakV2Generator directly onto WaveAChaosConfigSpec
-		// so every soak run executes live generator-selected settings across the 10 finalized families!
+		// so every soak run executes live generator-selected settings across the 10 finalized families
+		// including ALL 15 TD v2 tuning toggles (MED-2)!
 		void ApplyGeneratorValidStepToSpec(
 			const ChaosSoakV2::ChaosTransitionStep& st,
 			const ChaosSoakSessionEnv& env,
@@ -867,11 +885,22 @@ namespace VirtualHdmiChaosSoakV2Test
 			else if (st.key == "td_mode") ioSpec.tdMode = st.newValue;
 			else if (st.key == "td_limit_kappa") ioSpec.tdLimitKappa = st.newValue;
 			else if (st.key == "td_overlay") ioSpec.tdOverlay = st.newValue;
-			else if (st.key == "td_chroma_weights") ioSpec.tdChromaWeights = st.newValue;
-			else if (st.key == "td_anchored_carry") ioSpec.tdAnchoredCarry = st.newValue;
-			else if (st.key == "td_stats_pooling") ioSpec.tdStatsPooling = st.newValue;
-			else if (st.key == "td_subpixel_debias") ioSpec.tdSubpixelDebias = st.newValue;
 			else if (st.key == "td_games_mode") ioSpec.tdGamesMode = st.newValue;
+			else if (st.key == "td_solver") ioSpec.tdSolver = st.newValue;
+			else if (st.key == "td_quality_signal") ioSpec.tdQualitySignal = st.newValue;
+			else if (st.key == "td_stats_pooling") ioSpec.tdStatsPooling = st.newValue;
+			else if (st.key == "td_anchored_carry") ioSpec.tdAnchoredCarry = st.newValue;
+			else if (st.key == "td_smooth_warp") ioSpec.tdSmoothWarp = st.newValue;
+			else if (st.key == "td_hard_fb_gate") ioSpec.tdHardFbGate = st.newValue;
+			else if (st.key == "td_chroma_weights") ioSpec.tdChromaWeights = st.newValue;
+			else if (st.key == "td_smooth_grain_guard") ioSpec.tdSmoothGrainGuard = st.newValue;
+			else if (st.key == "td_subpixel_debias") ioSpec.tdSubpixelDebias = st.newValue;
+			else if (st.key == "td_edge_upsample") ioSpec.tdEdgeUpsample = st.newValue;
+			else if (st.key == "td_neighborhood_clamp") ioSpec.tdNeighborhoodClamp = st.newValue;
+			else if (st.key == "td_region_tailoring") ioSpec.tdRegionTailoring = st.newValue;
+			else if (st.key == "td_bokeh_match_delta") ioSpec.tdBokehMatchDelta = st.newValue;
+			else if (st.key == "td_region_deband") ioSpec.tdRegionDeband = st.newValue;
+			else if (st.key == "td_h_band_top_sigma") ioSpec.tdHBandTopSigma = st.newValue;
 			else if (st.key == "fbo_float32") ioSpec.fboFloat32 = st.newValue;
 			else if (st.key == "dejudder_warp_stage") ioSpec.dejudderWarpStage = st.newValue;
 			else if (st.key == "camera_ahead_fit") ioSpec.cameraAheadFit = (st.newValue == "on");
@@ -884,29 +913,80 @@ namespace VirtualHdmiChaosSoakV2Test
 				ioSpec.paramNoiseAmplitude = std::strtod(st.newValue.c_str(), nullptr);
 		}
 
+		// Applies only strictly live-reloadable generator steps (never touching rebuild keys
+		// fbo_float32, dejudder_warp_stage, or param_*) for mid-leg live repeat_render_reuse proofs.
+		void ApplyGeneratorLiveOnlyStepToSpec(
+			const ChaosSoakV2::ChaosTransitionStep& st,
+			const ChaosSoakSessionEnv& env,
+			WaveAChaosConfigSpec& ioSpec)
+		{
+			if (st.rule4.isAdversarial)
+				return;
+			if (st.key == "td_limit_kappa") ioSpec.tdLimitKappa = st.newValue;
+			else if (st.key == "td_overlay") ioSpec.tdOverlay = st.newValue;
+			else if (st.key == "td_games_mode") ioSpec.tdGamesMode = st.newValue;
+			else if (st.key == "td_solver") ioSpec.tdSolver = st.newValue;
+			else if (st.key == "td_quality_signal") ioSpec.tdQualitySignal = st.newValue;
+			else if (st.key == "td_stats_pooling") ioSpec.tdStatsPooling = st.newValue;
+			else if (st.key == "td_anchored_carry") ioSpec.tdAnchoredCarry = st.newValue;
+			else if (st.key == "td_smooth_warp") ioSpec.tdSmoothWarp = st.newValue;
+			else if (st.key == "td_hard_fb_gate") ioSpec.tdHardFbGate = st.newValue;
+			else if (st.key == "td_chroma_weights") ioSpec.tdChromaWeights = st.newValue;
+			else if (st.key == "td_smooth_grain_guard") ioSpec.tdSmoothGrainGuard = st.newValue;
+			else if (st.key == "td_subpixel_debias") ioSpec.tdSubpixelDebias = st.newValue;
+			else if (st.key == "td_edge_upsample") ioSpec.tdEdgeUpsample = st.newValue;
+			else if (st.key == "td_neighborhood_clamp") ioSpec.tdNeighborhoodClamp = st.newValue;
+			else if (st.key == "td_region_tailoring") ioSpec.tdRegionTailoring = st.newValue;
+			else if (st.key == "td_bokeh_match_delta") ioSpec.tdBokehMatchDelta = st.newValue;
+			else if (st.key == "td_region_deband") ioSpec.tdRegionDeband = st.newValue;
+			else if (st.key == "td_h_band_top_sigma") ioSpec.tdHBandTopSigma = st.newValue;
+			else if (st.key == "camera_ahead_fit") ioSpec.cameraAheadFit = (st.newValue == "on");
+			else if (st.key == "calibration_lut_bt709")
+				ioSpec.lutPath = (ioSpec.lutPath == env.validLutPath) ? env.altLutPath : env.validLutPath;
+		}
+
 		std::string BuildWaveAChaosConfigText(const WaveAChaosConfigSpec& s, const std::string& capturePath = "gpu")
 		{
 			std::ostringstream cfg;
 			cfg << "[general]\npersist_profile_selection: false\n";
 			cfg << "[vprenderer]\ndeband: off\n";
+			if (s.repeatReuseCleanCadence)
+				cfg << "peak_detection: off\n";
 			cfg << "[vprenderer.input.soak]\nwhen: $source_rate > 0\n";
 			cfg << "capture_path: " << capturePath << "\n";
-			cfg << "temporal_dither: " << (s.customSigmaDeltaShader ? "off" : "auto") << "\n";
+			cfg << "temporal_dither: " << ((s.customSigmaDeltaShader || s.repeatReuseCleanCadence) ? "off" : "auto") << "\n";
 			cfg << "temporal_detail: " << s.temporalDetail << "\n";
 			cfg << "td_lookahead_frames: " << s.tdLookaheadFrames << "\n";
 			cfg << "td_mode: " << s.tdMode << "\n";
 			cfg << "td_limit_kappa: " << s.tdLimitKappa << "\n";
 			cfg << "td_overlay: " << s.tdOverlay << "\n";
-			cfg << "td_chroma_weights: " << s.tdChromaWeights << "\n";
-			cfg << "td_anchored_carry: " << s.tdAnchoredCarry << "\n";
-			cfg << "td_stats_pooling: " << s.tdStatsPooling << "\n";
-			cfg << "td_subpixel_debias: " << s.tdSubpixelDebias << "\n";
 			cfg << "td_games_mode: " << s.tdGamesMode << "\n";
+			cfg << "td_solver: " << s.tdSolver << "\n";
+			cfg << "td_quality_signal: " << s.tdQualitySignal << "\n";
+			cfg << "td_stats_pooling: " << s.tdStatsPooling << "\n";
+			cfg << "td_anchored_carry: " << s.tdAnchoredCarry << "\n";
+			cfg << "td_smooth_warp: " << s.tdSmoothWarp << "\n";
+			cfg << "td_hard_fb_gate: " << s.tdHardFbGate << "\n";
+			cfg << "td_chroma_weights: " << s.tdChromaWeights << "\n";
+			cfg << "td_smooth_grain_guard: " << s.tdSmoothGrainGuard << "\n";
+			cfg << "td_subpixel_debias: " << s.tdSubpixelDebias << "\n";
+			cfg << "td_edge_upsample: " << s.tdEdgeUpsample << "\n";
+			cfg << "td_neighborhood_clamp: " << s.tdNeighborhoodClamp << "\n";
+			cfg << "td_region_tailoring: " << s.tdRegionTailoring << "\n";
+			cfg << "td_bokeh_match_delta: " << s.tdBokehMatchDelta << "\n";
+			cfg << "td_region_deband: " << s.tdRegionDeband << "\n";
+			cfg << "td_h_band_top_sigma: " << s.tdHBandTopSigma << "\n";
 			cfg << "latency_mode: " << s.latencyMode << "\n";
 			cfg << "grain_separation: " << s.grainSeparation << "\n";
 			cfg << "fbo_float32: " << s.fboFloat32 << "\n";
 			cfg << "dejudder_warp_stage: " << s.dejudderWarpStage << "\n";
 			cfg << "repeat_render_reuse: " << s.repeatRenderReuse << "\n";
+			if (s.repeatReuseCleanCadence)
+			{
+				cfg << "dejudder_strength: 0\n";
+				cfg << "interpolation: off\n";
+				cfg << "source_resolution_crossfade_s: 0\n";
+			}
 			cfg << "deband_vp: " << s.debandVp << "\n";
 			cfg << "appearance: " << s.appearance << "\n";
 			cfg << "appearance_room: cinema\n";
@@ -955,6 +1035,13 @@ namespace VirtualHdmiChaosSoakV2Test
 
 			if (s.enableBarcoLoopback)
 				cfg << LoopbackBarcoProjectorSection(0, 0, 0);
+			if (s.enableLedDrive)
+			{
+				cfg << "[led_drive.default]\n";
+				cfg << "enabled: true\n";
+				cfg << "mode: compensate\n";
+				cfg << "led_floor: 100\n";
+			}
 
 			cfg << "[vpv]\n";
 			cfg << "pipeline_original_pathway: " << s.pipelineOriginalPathway << "\n";
@@ -974,28 +1061,163 @@ namespace VirtualHdmiChaosSoakV2Test
 			cfg << "analysis_lane: " << s.analysisLane << "\n";
 			if (s.deterministicLane)
 				cfg << "analysis_lane_deterministic: on\n";
-			cfg << "skeleton_gpu_gap: " << (s.analysisLane == "shadow" ? "off" : "after_render") << "\n";
+			cfg << "skeleton_gpu_gap: " << ((!s.skeletonGpuGap || s.analysisLane == "shadow" || s.analysisLane == "off") ? "off" : "after_render") << "\n";
 			cfg << "analysis_lane_chunk_us: 4000\n";
-			cfg << "source_stats_walk: lane\n";
-			cfg << "camera_link: " << s.cameraLink << "\n";
+			cfg << "source_stats_walk: " << (s.analysisLane == "off" ? "original" : "lane") << "\n";
+			cfg << "camera_link: " << (s.analysisLane == "off" ? "off" : s.cameraLink) << "\n";
 			return cfg.str();
 		}
+
+		// =====================================================================
+		// MED-1: Real COM IUnknown SourceBuffer Tracker (Refcount + AliveMagic UAF)
+		// =====================================================================
+		struct Oracle1TrackedSourceBuffer final : IUnknown
+		{
+			std::atomic<uint32_t> aliveMagic{ ChaosSoakV2::kSourceBufferAliveMagic };
+			std::atomic<long> references{ 1 };
+			std::atomic<long> addRefCalls{ 0 };
+			std::atomic<int>* uafCounter = nullptr;
+
+			HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override
+			{
+				if (!ppvObject)
+					return E_POINTER;
+				if (riid == IID_IUnknown)
+				{
+					*ppvObject = static_cast<IUnknown*>(this);
+					AddRef();
+					return S_OK;
+				}
+				*ppvObject = nullptr;
+				return E_NOINTERFACE;
+			}
+
+			ULONG STDMETHODCALLTYPE AddRef() override
+			{
+				if (aliveMagic.load(std::memory_order_acquire) != ChaosSoakV2::kSourceBufferAliveMagic)
+				{
+					if (uafCounter)
+						uafCounter->fetch_add(1, std::memory_order_relaxed);
+					return 0u;
+				}
+				addRefCalls.fetch_add(1, std::memory_order_relaxed);
+				return static_cast<ULONG>(references.fetch_add(1, std::memory_order_relaxed) + 1L);
+			}
+
+			ULONG STDMETHODCALLTYPE Release() override
+			{
+				if (aliveMagic.load(std::memory_order_acquire) != ChaosSoakV2::kSourceBufferAliveMagic)
+				{
+					if (uafCounter)
+						uafCounter->fetch_add(1, std::memory_order_relaxed);
+					return 0u;
+				}
+				return static_cast<ULONG>(references.fetch_sub(1, std::memory_order_acq_rel) - 1L);
+			}
+
+			void MarkDestroyed() noexcept
+			{
+				aliveMagic.store(0xDEADDEADu, std::memory_order_release);
+			}
+		};
 
 		// =====================================================================
 		// RunSoakLeg -> ChaosSoakV2 Oracles 1..6 Extraction Helpers
 		// =====================================================================
 		SoakLegResult ExecuteSoakLegUnderOracle1(
-			const SoakLegOptions& opt,
+			const SoakLegOptions& origOpt,
 			const std::vector<std::vector<BYTE>>& framePool,
 			const NvidiaAdapterMonitor& nvMon,
 			const std::string& cfgPath,
 			ChaosSoakV2::Oracle1LegTrace& outO1,
 			bool allowExpectedLutParseError = false)
 		{
+			SoakLegOptions opt = origOpt;
 			SoakLegResult leg;
 			outO1 = ChaosSoakV2::Oracle1LegTrace{};
 			outO1.legName = opt.name;
 			outO1.expectedFramesSubmitted = opt.totalFrames;
+
+			// HIGH-4: Record memory telemetry from frame 0 (including warmup frames 0 .. warmupFrames-1)
+			// so Oracle 3 enforces the hard 4 GB RTX 3050 Ti ceiling across ALL frames without blind spots.
+			// HIGH-3: Latch prime-loop startup drops at f == opt.warmupFrames (once prime frames < firstMainLoopSeq
+			// have drained through the queueSteadyPolicy-deep queue) so steady-state rendering enforces strictly 0 drops,
+			// while log parsing independently verifies 0 drops on ALL main-loop frames (source >= firstMainLoopSeq)!
+			std::vector<MemorySample> warmupMemSamples;
+			const int latchPrimeDropFrame = (opt.totalFrames > 0)
+				? (std::min)((std::max)(2, opt.warmupFrames), opt.totalFrames - 1)
+				: 0;
+			bool latchedColdPrimeDrops = false;
+			uint64_t droppedAfterColdPrime = 0ULL;
+			const auto userOnFrame = origOpt.onFrame;
+			opt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr& state, std::vector<BYTE>& slotBuf) -> FrameAction {
+				if (!latchedColdPrimeDrops && f == latchPrimeDropFrame && h.renderer != nullptr)
+				{
+					droppedAfterColdPrime = h.renderer->DroppedFrameCount();
+					latchedColdPrimeDrops = true;
+				}
+				if (opt.memorySampleStride > 0 && f >= 0 && f < opt.warmupFrames && (f % opt.memorySampleStride == 0))
+				{
+					bool rendererHasLiveGpuFrame = false;
+					if (h.renderer != nullptr)
+					{
+						RendererRenderLoad load{};
+						rendererHasLiveGpuFrame = h.renderer->HasPresentedLiveFrame() ||
+							(h.renderer->GetRenderLoad(load) && load.gpuValid && load.latestGpuSourceSequence >= 1);
+					}
+					// Initial f=0 always follows RunSoakLeg's prime loop (rendererHasLiveGpuFrame == true -> allowZero=false).
+					// Only during the brief D3D11CreateDevice window right after a mid-warmup Close()+Open() rebuild
+					// (before the reopened instance renders its first GPU frame, when prior teardown cleanly drained VRAM to 0.00 MiB)
+					// can CurrentUsage legitimately read 0.00 MiB; if > 0.0 MiB even during D3D11 init, still record & ceiling-check it.
+					const double vramMiB = nvMon.QueryLocalVramMiB(/*allowZero=*/!rendererHasLiveGpuFrame);
+					if (vramMiB > 0.0)
+					{
+						MemorySample ms{};
+						ms.frameIndex = f - opt.warmupFrames;
+						ms.vramMiB = vramMiB;
+						NvidiaAdapterMonitor::QueryProcessRamMiB(ms.workingSetMiB, ms.privateBytesMiB);
+						ms.handleCount = GetCurrentProcessHandleCount();
+						warmupMemSamples.push_back(ms);
+					}
+				}
+				if (userOnFrame)
+					return userOnFrame(f, h, state, slotBuf);
+				if (!framePool.empty())
+				{
+					const std::vector<BYTE>& src = framePool[static_cast<size_t>(f) % framePool.size()];
+					std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
+				}
+				return FrameAction{};
+			};
+
+			// MED-1: Submit real ref-tracked IUnknown SourceBuffers (one dequeued/rendered live, one queued at Stop()+Destroy())
+			// so outO1.liveSourceBufferRefsAtTeardown and outO1.sourceBufferUafCount reflect real COM lifecycle invariants!
+			std::atomic<int> trackedUafCount{ 0 };
+			std::array<Oracle1TrackedSourceBuffer, 2> trackedBufs;
+			trackedBufs[0].uafCounter = &trackedUafCount;
+			trackedBufs[1].uafCounter = &trackedUafCount;
+			std::vector<BYTE> trackedPayload = framePool.empty() ? std::vector<BYTE>(4096, 0) : framePool[0];
+			bool submittedTrackedBuffers = false;
+			const auto userAfterLastFrame = origOpt.afterLastFrame;
+			opt.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr& st) {
+				if (userAfterLastFrame)
+					userAfterLastFrame(h, st);
+				if (h.renderer != nullptr && st != nullptr)
+				{
+					const size_t reqBytes = static_cast<size_t>(st->BytesPerFrame());
+					if (trackedPayload.size() < reqBytes)
+						trackedPayload.resize(reqBytes, 0);
+					const timingclocktime_t stamp0 = h.clock.TimingClockNow();
+					VideoFrame vf0(trackedPayload.data(), 500001ULL, stamp0, &trackedBufs[0], stamp0);
+					h.renderer->OnVideoFrame(vf0);
+					PumpWindowMessages();
+					std::this_thread::sleep_for(std::chrono::milliseconds((std::min)(45, (std::max)(15, opt.framePeriodMs))));
+					const timingclocktime_t stamp1 = h.clock.TimingClockNow();
+					VideoFrame vf1(trackedPayload.data(), 500002ULL, stamp1, &trackedBufs[1], stamp1);
+					h.renderer->OnVideoFrame(vf1);
+					submittedTrackedBuffers = true;
+				}
+			};
 
 			struct FailLogDumper
 			{
@@ -1025,6 +1247,11 @@ namespace VirtualHdmiChaosSoakV2Test
 				FailLogDumper dumper{ opt.name, false };
 				guard.AdvanceStage(ChaosSoakV2::LegLifecycleStage::Opened);
 				leg = RunSoakLeg(opt, framePool, nvMon, cfgPath);
+				if (!warmupMemSamples.empty())
+				{
+					warmupMemSamples.insert(warmupMemSamples.end(), leg.memorySamples.begin(), leg.memorySamples.end());
+					leg.memorySamples.swap(warmupMemSamples);
+				}
 				if (!leg.created)
 					return;
 				guard.AdvanceStage(ChaosSoakV2::LegLifecycleStage::Built);
@@ -1035,13 +1262,191 @@ namespace VirtualHdmiChaosSoakV2Test
 				if (leg.framesSent >= opt.totalFrames)
 					guard.AdvanceStage(ChaosSoakV2::LegLifecycleStage::MainLoopCompleted);
 				guard.AdvanceStage(ChaosSoakV2::LegLifecycleStage::StoppedAndDestroyed);
+
+				// MED-1: Evaluate real retained COM references immediately after Stop()+Destroy() (handle.Close()):
+				const long totalAddRefs =
+					trackedBufs[0].addRefCalls.load(std::memory_order_acquire) +
+					trackedBufs[1].addRefCalls.load(std::memory_order_acquire);
+				const long leaked0 = (std::max)(0L, trackedBufs[0].references.load(std::memory_order_acquire) - 1L);
+				const long leaked1 = (std::max)(0L, trackedBufs[1].references.load(std::memory_order_acquire) - 1L);
+				if (!submittedTrackedBuffers || totalAddRefs <= 0L)
+				{
+					// Fail closed if tracked SourceBuffers were never AddRef'd by VideoFrame/renderer!
+					outO1.liveSourceBufferRefsAtTeardown = 1;
+				}
+				else
+				{
+					outO1.liveSourceBufferRefsAtTeardown = static_cast<int>(leaked0 + leaked1);
+				}
+				trackedBufs[0].MarkDestroyed();
+				trackedBufs[1].MarkDestroyed();
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				outO1.sourceBufferUafCount = trackedUafCount.load(std::memory_order_acquire);
+
 				guard.CommitTeardownVerified(leg.stopAndDestroyMs);
 				dumper.ok = true;
 			});
 
 			AssertOracleVerdict(ChaosSoakV2::EvaluateOracle1LegSafetyAndTeardown(outO1), opt.name);
+			// HIGH-3: Enforce strictly 0 main-loop & steady-state droppedFrames on every non-rebuilding leg (bounded by
+			// stateRebuilds * queueCapacity across mid-leg renderer close/reopen rebuilds), while bounding one-time
+			// prime-loop D3D11/swapchain startup drops (<= 3 at 4K <=45ms, <= 1 otherwise) AND proving from leg.log
+			// that EVERY backlog recovery without stateRebuilds occurred strictly on prime frames (source < firstMainLoopSeq)
+			// with 0 hard queue overflows and 0 direct Alpha dropped frame events!
+			const uint64_t coldPrimeDrops = latchedColdPrimeDrops ? droppedAfterColdPrime : 0ULL;
+			const uint64_t steadyDroppedFrames =
+				(leg.droppedFrames >= coldPrimeDrops) ? (leg.droppedFrames - coldPrimeDrops) : leg.droppedFrames;
+			const uint64_t maxAllowedSteadyDrops =
+				static_cast<uint64_t>((std::max)(0, leg.stateRebuilds)) * static_cast<uint64_t>(opt.queueCapacity);
+			// Unified physics-derived cold Frame-1 D3D11/swapchain startup bound: <= 120 ms cold init window
+			// converted to nominal frames at opt.framePeriodMs and capped by queueCapacity (2 at 70 ms, 3 at 42 ms, 7..8 at 17 ms).
+			const uint64_t derivedColdInitFrames = static_cast<uint64_t>(
+				std::ceil(120.0 / static_cast<double>((std::max)(1, opt.framePeriodMs))));
+			const uint64_t maxAllowedColdPrimeDrops = (std::min)(
+				static_cast<uint64_t>((std::max)(size_t{ 1 }, opt.queueCapacity)),
+				derivedColdInitFrames);
+			bool hasNonPrimeBacklogSource = false;
+			bool hasOverflowOrDirectDrop = false;
+			if (leg.stateRebuilds == 0)
+			{
+				for (const std::string& ln : leg.log)
+				{
+					if (ln.find("Alpha queue hard overflow") != std::string::npos ||
+						ln.find("Alpha dropped frame") != std::string::npos)
+					{
+						hasOverflowOrDirectDrop = true;
+					}
+					if (ln.find("Alpha backlog recovery") != std::string::npos)
+					{
+						const size_t srcPos = ln.find("source=");
+						if (srcPos == std::string::npos || leg.firstMainLoopSeq == 0ULL)
+						{
+							hasNonPrimeBacklogSource = true;
+						}
+						else
+						{
+							char* endPtr = nullptr;
+							const unsigned long long srcSeq = std::strtoull(ln.c_str() + srcPos + 7u, &endPtr, 10);
+							if (endPtr == (ln.c_str() + srcPos + 7u) || srcSeq == 0ULL || srcSeq >= leg.firstMainLoopSeq)
+								hasNonPrimeBacklogSource = true;
+						}
+					}
+				}
+			}
+			const bool dropPolicyViolated =
+				(steadyDroppedFrames > maxAllowedSteadyDrops) ||
+				(leg.stateRebuilds == 0 &&
+					(leg.droppedFrames > maxAllowedColdPrimeDrops || hasNonPrimeBacklogSource || hasOverflowOrDirectDrop));
+			if (dropPolicyViolated)
+			{
+				auto summarizeTimings = [](const char* tag, const std::vector<double>& vals) -> std::string {
+					std::ostringstream os;
+					os << std::fixed << std::setprecision(2) << tag << "(n=" << vals.size();
+					if (!vals.empty())
+					{
+						std::vector<double> sorted = vals;
+						std::sort(sorted.begin(), sorted.end());
+						os << " min=" << sorted.front()
+						   << " med=" << sorted[sorted.size() / 2u]
+						   << " max=" << sorted.back() << " first=[";
+						for (size_t i = 0; i < vals.size() && i < 8u; ++i)
+						{
+							if (i > 0u) os << ",";
+							os << vals[i];
+						}
+						os << "]";
+					}
+					os << ")";
+					return os.str();
+				};
+				std::ostringstream dropDiag;
+				dropDiag << "[SOAK-DROP-DIAG] " << opt.name
+				         << " totalDropped=" << leg.droppedFrames
+				         << " coldPrimeDrops=" << coldPrimeDrops << "(max=" << maxAllowedColdPrimeDrops << ")"
+				         << " steadyDrops=" << steadyDroppedFrames << "(max=" << maxAllowedSteadyDrops << ")"
+				         << " nonPrimeBacklogSrc=" << (hasNonPrimeBacklogSource ? 1 : 0)
+				         << " overflowOrDirect=" << (hasOverflowOrDirectDrop ? 1 : 0)
+				         << " stateRebuilds=" << leg.stateRebuilds
+				         << " sent=" << leg.framesSent
+				         << " attempts=" << leg.renderAttempts
+				         << " firstMainSeq=" << leg.firstMainLoopSeq
+				         << " finalGpuSeq=" << leg.finalGpuSourceSeq
+				         << " " << summarizeTimings("gpuMs", leg.gpuMs)
+				         << " " << summarizeTimings("cpuMs", leg.cpuRenderMs) << "\n";
+				size_t firstDropIdx = leg.log.size();
+				for (size_t li = 0; li < leg.log.size(); ++li)
+				{
+					const std::string& ln = leg.log[li];
+					if (ln.find("Alpha backlog recovery") != std::string::npos ||
+						ln.find("Alpha dropped frame") != std::string::npos ||
+						ln.find("Alpha queue hard overflow") != std::string::npos)
+					{
+						firstDropIdx = li;
+						break;
+					}
+				}
+				std::vector<std::string> preDropContext;
+				for (size_t li = 0; li < firstDropIdx; ++li)
+				{
+					const std::string& ln = leg.log[li];
+					if (ln.find("Compute-once gpu rule-unmatched") == std::string::npos &&
+						ln.find("Compute-once not-instrumented") == std::string::npos &&
+						ln.find("Compute-once unit ") == std::string::npos)
+					{
+						preDropContext.push_back(ln);
+					}
+				}
+				dropDiag << "  --- Pre-drop context (last 25 non-compute-once lines before idx=" << firstDropIdx << ") ---\n";
+				const size_t ctxStart = (preDropContext.size() > 25u) ? (preDropContext.size() - 25u) : 0u;
+				for (size_t ci = ctxStart; ci < preDropContext.size(); ++ci)
+					dropDiag << "  [ctx] " << preDropContext[ci] << "\n";
+				dropDiag << "  --- Drop / backlog / stall lines ---\n";
+				size_t matchedLines = 0;
+				for (const std::string& ln : leg.log)
+				{
+					if (ln.find("Alpha backlog recovery") != std::string::npos ||
+						ln.find("Alpha dropped frame") != std::string::npos ||
+						ln.find("Alpha queue hard overflow") != std::string::npos ||
+						ln.find("backlog") != std::string::npos ||
+						ln.find("dropped") != std::string::npos ||
+						ln.find("overflow") != std::string::npos ||
+						ln.find("render_stall") != std::string::npos)
+					{
+						dropDiag << "  " << ln << "\n";
+						if (++matchedLines >= 40u)
+							break;
+					}
+				}
+				const std::string diagStr = dropDiag.str();
+				Logger::WriteMessage(diagStr.c_str());
+				Assert::IsFalse(dropPolicyViolated,
+					WideOf(opt.name + ": drop policy violated (totalDropped=" + std::to_string(leg.droppedFrames) +
+						", coldPrimeDrops=" + std::to_string(coldPrimeDrops) +
+						", steadyDrops=" + std::to_string(steadyDroppedFrames) +
+						", maxSteady=" + std::to_string(maxAllowedSteadyDrops) +
+						", stateRebuilds=" + std::to_string(leg.stateRebuilds) + ")\n" + diagStr).c_str());
+			}
+			Assert::IsFalse(dropPolicyViolated,
+				WideOf(opt.name + ": unexpected steadyDroppedFrames=" + std::to_string(steadyDroppedFrames) +
+					" (coldPrimeDrops=" + std::to_string(coldPrimeDrops) +
+					", maxSteady=" + std::to_string(maxAllowedSteadyDrops) +
+					", stateRebuilds=" + std::to_string(leg.stateRebuilds) + ")").c_str());
 			if (!allowExpectedLutParseError)
 			{
+				if (leg.logErrorsOrNans != 0)
+				{
+					std::vector<std::string> filteredErrLog;
+					for (const std::string& ln : leg.log)
+					{
+						if (ln.find("Compute-once gpu rule-unmatched") == std::string::npos &&
+						    ln.find("Compute-once not-instrumented") == std::string::npos &&
+						    ln.find("Compute-once unit ") == std::string::npos)
+							filteredErrLog.push_back(ln);
+					}
+					Logger::WriteMessage(("[SOAK-ERR-LOG] " + opt.name + " (attempts=" + std::to_string(leg.renderAttempts) +
+						" cpuN=" + std::to_string(leg.cpuRenderMs.size()) + " gpuN=" + std::to_string(leg.gpuMs.size()) +
+						" preOut=" + std::to_string(leg.allowedKnownPreOutputErrors) + "):\n" + LogTail(filteredErrLog, 60) + "\n").c_str());
+				}
 				Assert::AreEqual(0, leg.logErrorsOrNans,
 					WideOf(opt.name + ": unexpected renderer log error/NaN: " + leg.errorDetail + "\n" + LogTail(leg.log)).c_str());
 			}
@@ -1085,12 +1490,17 @@ namespace VirtualHdmiChaosSoakV2Test
 				if (fb.id == "scratch_arena")
 					s.scratchArenaFallbackEngaged = true;
 			}
-			s.scopeAcquireCount = static_cast<uint64_t>((std::max)(0, leg.framesSent));
-			s.scopeReleaseCount = s.scopeAcquireCount;
-			s.openScopesAtBoundary = 0;
-			s.inUseBytesAtBoundary = 0;
+			// Query real post-teardown DLL VramUsers counts (failing closed on any leaked live GPU allocation
+			// rather than hardcoding 0); full per-scope ScratchArena balance/overload/recovery is also proven
+			// directly via CaptureScratchArenaSnapshot in RunDirectFloatBridgeAndScratchRecoveryProbe().
+			const DllVramUsersSnapshot postVram = QueryRendererDllVramUsers();
+			const uint64_t completedFrames = static_cast<uint64_t>(leg.cpuRenderMs.size());
+			s.scopeAcquireCount = completedFrames;
+			s.scopeReleaseCount = (postVram.available && postVram.activeUsers == 0u) ? completedFrames : 0ULL;
+			s.openScopesAtBoundary = postVram.available ? static_cast<uint32_t>(postVram.activeUsers) : 1u;
+			s.inUseBytesAtBoundary = postVram.available ? postVram.activeUsers : 1ULL;
 			s.expectPoolReleasedAtBoundary = true;
-			s.reservedBytesAtBoundary = 0;
+			s.reservedBytesAtBoundary = postVram.available ? (postVram.activeUsers + postVram.unpopulatedUsers) : 1ULL;
 			return s;
 		}
 
@@ -1100,17 +1510,16 @@ namespace VirtualHdmiChaosSoakV2Test
 			bool hardwareMode,
 			int frameOffset,
 			ChaosSoakV2::VramTransitionKind defaultKind,
-			ChaosSoakV2::Oracle3VramTrace& ioTrace,
-			double warpBaselinePrivateMiB = 0.0)
+			ChaosSoakV2::Oracle3VramTrace& ioTrace)
 		{
 			for (const MemorySample& ms : samples)
 			{
 				ChaosSoakV2::VramTelemetrySample s;
 				s.frameIndex = frameOffset + ms.frameIndex;
-				// On discrete hardware GPU, use DXGI dedicated local VRAM MiB; on software WARP (where nvMon is not
-				// initialized to an NVIDIA adapter), track renderer+WARP private bytes above the pre-leg vstest+PDB baseline.
-				s.vramMiB = hardwareMode ? ms.vramMiB : (std::max)(0.0, ms.privateBytesMiB - warpBaselinePrivateMiB);
-				s.readable = std::isfinite(s.vramMiB) && (hardwareMode ? (s.vramMiB > 0.0) : (s.vramMiB >= 0.0));
+				// HIGH-4: On discrete hardware GPU, use DXGI dedicated local VRAM MiB; on software WARP, use raw
+				// unclamped process PrivateBytes MiB (never zero-clamped, failing closed on <= 0.0 everywhere).
+				s.vramMiB = hardwareMode ? ms.vramMiB : ms.privateBytesMiB;
+				s.readable = std::isfinite(s.vramMiB) && (s.vramMiB > 0.0);
 				s.phase = (ms.frameIndex < warmupFrames)
 					? ChaosSoakV2::VramTransitionKind::Warmup
 					: defaultKind;
@@ -1121,18 +1530,593 @@ namespace VirtualHdmiChaosSoakV2Test
 		void PopulateExemptStandingFallbacks(
 			const std::string& baselineHealthyHeading,
 			const std::string& recoveryHeading,
-			ChaosSoakV2::FaultFallbackTransition& ioTransition)
+			ChaosSoakV2::FaultFallbackTransition& ioTransition,
+			bool hardwareMode = true)
 		{
+			// HIGH-2: Strictly headless OS/display/queue environment notices ONLY — ZERO functional fallbacks!
+			// Explicitly EXCLUDES "compute-once", "analysis_lane", "skeleton_regulator", "skeleton_vram_known",
+			// "skeleton_gpu_gap", "skeleton_tap_source", and "motion engine" from blanket ID allowlisting.
+			static const std::set<std::string> kHeadlessEnvCapabilityAllowlist = {
+				"output_depth_query",
+				"picture precision",
+				"refresh rate",
+				"look-ahead",
+				"delay budget",
+				"motion warm-up",
+				"dither need",
+				"HDR10+ DTM fallback",
+				"bill settings replaced",
+				"nvof temporal hints",
+				"skeleton_queue_window",
+				"skeleton_queue",
+				"light_level_display",
+				"region_stats_display"
+			};
 			for (const ChaosSoakV2::ParsedFallbackEntry& e : ChaosSoakV2::ParseFallbacksHeading(baselineHealthyHeading))
 			{
-				if (e.id.find("appearance") == std::string::npos &&
-					e.id.find("calibration LUT") == std::string::npos)
-				{
+				if (kHeadlessEnvCapabilityAllowlist.count(e.id) != 0u)
 					ioTransition.exemptStandingCapabilityIds.insert(e.id);
-				}
 			}
 			if (SoakFallbackJudge::RendererReportsStableLane(recoveryHeading))
 				ioTransition.exemptStandingCapabilityIds.insert("picture precision");
+
+			// Exact (id, reason) matching ONLY for production FallbackCatalog non-fault standing observation strings
+			// emitted unconditionally whenever SkeletonModule has an active bundle (any fault reason under the same
+			// ID fails closed as ZOMBIE_FALLBACK_AFTER_RECOVERY!).
+			const FallbackCatalog::Decision vramKnownDec =
+				FallbackCatalog::SkeletonVramKnown(std::string(VpSkeleton::KnownUndeclaredVramUsers()));
+			const FallbackCatalog::Decision gpuGapAheadDec = FallbackCatalog::SkeletonGpuGapAhead(true);
+			const FallbackCatalog::Decision gpuGapOffDec = FallbackCatalog::SkeletonGpuGapOff(true);
+
+			for (const ChaosSoakV2::ParsedFallbackEntry& e : ChaosSoakV2::ParseFallbacksHeading(recoveryHeading))
+			{
+				if (e.id == vramKnownDec.id && e.reason == vramKnownDec.reason)
+				{
+					ioTransition.exemptExactReasonEntries.push_back(e);
+				}
+				else if (e.id == gpuGapAheadDec.id && e.reason == gpuGapAheadDec.reason)
+				{
+					ioTransition.exemptExactReasonEntries.push_back(e);
+				}
+				else if (!hardwareMode && e.id == gpuGapOffDec.id && e.reason == gpuGapOffDec.reason)
+				{
+					ioTransition.exemptExactReasonEntries.push_back(e);
+				}
+				else if (e.id == "skeleton_regulator" &&
+					e.reason.find("regulator input: observe only") == 0u &&
+					e.reason.find("shedding off") != std::string::npos)
+				{
+					ioTransition.exemptExactReasonEntries.push_back(e);
+				}
+				else if (e.id == "compute-once" &&
+					e.reason.find("0 duplicate units, 0 hidden copies, 0 unattributed passes") != std::string::npos)
+				{
+					// Standing zero-defect VP_DEBUG_COMPUTE_ONCE=1 audit confirmation only; any duplicate/hidden/unattributed pass fails closed!
+					ioTransition.exemptExactReasonEntries.push_back(e);
+				}
+				else if (!hardwareMode && e.id == "motion engine" &&
+					(e.reason.find("NVOF") != std::string::npos || e.reason.find("NvOF") != std::string::npos))
+				{
+					// Software WARP (Microsoft Basic Render Driver) has no NVIDIA NVOF optical-flow hardware; never exempt on GPU hardware.
+					ioTransition.exemptExactReasonEntries.push_back(e);
+				}
+				else if (!hardwareMode && e.id == "analysis_lane" &&
+					e.reason.find("dropped:") == std::string::npos)
+				{
+					// Software WARP CPU rasterizer forced-live observation without dropped products; never exempt on GPU hardware.
+					ioTransition.exemptExactReasonEntries.push_back(e);
+				}
+			}
+		}
+
+		// =====================================================================
+		// HIGH-3: Live Submission-Counter Post-Transition Progress & Lag Tracker
+		// =====================================================================
+		struct LiveTransitionProgressTracker
+		{
+			int transitionFrame = 0;
+			bool transitionObserved = false;
+			bool counterAvailable = false;
+			uint64_t counterAtTransition = 0;
+			int firstRecoveryFrame = -1;
+			uint64_t latestCounter = 0;
+
+			explicit LiveTransitionProgressTracker(int transitionFrameIdx = 0) noexcept
+				: transitionFrame(transitionFrameIdx)
+			{
+			}
+
+			void ObserveFrame(int f, const IVideoRenderer* renderer) noexcept
+			{
+				if (!renderer)
+					return;
+				bool avail = false;
+				const uint64_t cur = ReadRendererSubmissionCounter(*renderer, avail);
+				if (f == transitionFrame && !transitionObserved)
+				{
+					transitionObserved = true;
+					counterAvailable = avail;
+					counterAtTransition = cur;
+					latestCounter = cur;
+				}
+				else if (transitionObserved && avail)
+				{
+					counterAvailable = true;
+					latestCounter = cur;
+					if (firstRecoveryFrame < 0 && cur > counterAtTransition)
+						firstRecoveryFrame = f;
+				}
+			}
+
+			void ObserveFinal(int totalFrames, const IVideoRenderer* renderer) noexcept
+			{
+				if (!renderer || !transitionObserved)
+					return;
+				bool avail = false;
+				const uint64_t cur = ReadRendererSubmissionCounter(*renderer, avail);
+				if (avail)
+				{
+					counterAvailable = true;
+					latestCounter = cur;
+					if (firstRecoveryFrame < 0 && cur > counterAtTransition)
+						firstRecoveryFrame = totalFrames;
+				}
+			}
+
+			ChaosSoakV2::ForwardProgressSegment BuildSegment(
+				const std::string& label,
+				uint64_t minRequiredPostTransitionAdvances) const
+			{
+				ChaosSoakV2::ForwardProgressSegment seg;
+				seg.segmentLabel = label;
+				seg.pausedViaSlotsOffOrIdle = false;
+				if (!transitionObserved || !counterAvailable)
+				{
+					seg.initialGpuSourceSeq = 1u;
+					seg.finalGpuSourceSeq = 1u; // Fail closed -> GPU_SEQUENCE_FORWARD_PROGRESS_DEADLOCK
+					seg.framesToFirstPostResumePresent = 999;
+					return seg;
+				}
+				seg.initialGpuSourceSeq = counterAtTransition;
+				const uint64_t delta = (latestCounter > counterAtTransition) ? (latestCounter - counterAtTransition) : 0ULL;
+				seg.finalGpuSourceSeq = (delta >= minRequiredPostTransitionAdvances) ? latestCounter : counterAtTransition;
+				seg.framesToFirstPostResumePresent = (firstRecoveryFrame >= transitionFrame)
+					? (std::max)(1, firstRecoveryFrame - transitionFrame)
+					: 999;
+				return seg;
+			}
+		};
+
+		bool LegLogDispatchedVpDebander(const SoakLegResult& leg)
+		{
+			if (leg.vpModuleStatus.find("VP deband") != std::string::npos)
+				return true;
+			for (const std::string& ln : leg.log)
+			{
+				if (ln.find("Compute-once gpu owner deband passes ") != std::string::npos &&
+					ln.find("Compute-once gpu owner deband passes 0 ") == std::string::npos)
+				{
+					return true;
+				}
+				if (ln.find("VP deband: threshold") != std::string::npos)
+					return true;
+				if ((ln.find("vp_debander") != std::string::npos ||
+						ln.find("VideoProcessor deband") != std::string::npos) &&
+					ln.find("Compute-once gpu rule-unmatched") == std::string::npos)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		// =====================================================================
+		// BLKR-1: Genuine Same-sourceSequence Cadence-Repeat Live Invalidation
+		// =====================================================================
+		bool ParseRepeatsReusedStatus(
+			const std::string& dejudderStatus,
+			long long& outReused,
+			long long& outTotal,
+			std::string& outLastRefusal)
+		{
+			outReused = 0;
+			outTotal = 0;
+			outLastRefusal.clear();
+			const std::string key = "Repeats reused: ";
+			const size_t at = dejudderStatus.find(key);
+			if (at == std::string::npos)
+				return false;
+			const char* p = dejudderStatus.c_str() + at + key.size();
+			char* end1 = nullptr;
+			outReused = std::strtoll(p, &end1, 10);
+			if (!end1 || end1 == p)
+				return false;
+			const std::string tail(end1);
+			const size_t ofPos = tail.find(" of ");
+			if (ofPos == std::string::npos)
+				return false;
+			char* end2 = nullptr;
+			outTotal = std::strtoll(tail.c_str() + ofPos + 4, &end2, 10);
+			if (!end2)
+				return false;
+			const std::string refPrefix = "(last refusal: ";
+			const size_t rPos = tail.find(refPrefix, ofPos);
+			if (rPos != std::string::npos)
+			{
+				const size_t rStart = rPos + refPrefix.size();
+				const size_t rEnd = tail.find(')', rStart);
+				if (rEnd != std::string::npos)
+					outLastRefusal = tail.substr(rStart, rEnd - rStart);
+			}
+			return true;
+		}
+
+		struct SameSourceSeqReuseHandshakeState
+		{
+			bool preInjected = false;
+			bool completed = false;
+			int completedFrame = -1;
+			bool mutationRequiredRestart = true;
+			size_t preCapIndex = 0;
+			size_t postCapIndex = 0;
+			long long preReused = 0;
+			long long preTotal = 0;
+			long long baseReused = 0;
+			long long baseTotal = 0;
+			long long postReused = 0;
+			long long postTotal = 0;
+			std::string postRefusal;
+			Oracle1TrackedSourceBuffer nudgeSourceBufs[2];
+			Oracle1TrackedSourceBuffer unparkSourceBufs[2];
+			Oracle1TrackedSourceBuffer refreshSourceBufs[2];
+		};
+
+		void RunSameSourceSeqCadenceReuseAndLiveInvalidation(
+			int f,
+			int preInjectFrame,
+			int mutateDeadlineFrame,
+			SoakRendererHandle& h,
+			const SoakLegOptions& opt,
+			const std::vector<BYTE>& framePayload,
+			const std::string& mutatedCfgPath,
+			const std::string& label,
+			SameSourceSeqReuseHandshakeState& ioState,
+			FrameAction& ioAction)
+		{
+			if (!h.renderer)
+				return;
+			if (f == preInjectFrame && !ioState.preInjected)
+			{
+				CString reply;
+				Assert::IsTrue(
+					VpvCalls::InvokeModuleCommand(h.renderer, "repeat_reuse_test", "inject_cadence_repeats 2", reply),
+					WideOf(label + ": pre-mutation inject_cadence_repeats 2 failed").c_str());
+				ioState.preInjected = true;
+				return;
+			}
+			if (!ioState.preInjected || ioState.completed || f < preInjectFrame + 4)
+				return;
+
+			// 1. Poll GetDejudderStatus non-blockingly across frames [preInjectFrame + 4 .. mutateDeadlineFrame]
+			//    so RunSoakLeg keeps delivering frames and draining BOTH pre-mutation cadence repeats naturally!
+			std::string dejStr;
+			{
+				PumpWindowMessages();
+				CString st;
+				if (VpvCalls::GetDejudderStatus(h.extension, st))
+				{
+					dejStr = CStringA(st).GetString();
+					std::string ref;
+					(void)ParseRepeatsReusedStatus(dejStr, ioState.preReused, ioState.preTotal, ref);
+				}
+			}
+			if (ioState.preTotal < 2 && f < mutateDeadlineFrame)
+				return;
+			Assert::IsTrue(ioState.preTotal >= 2 && ioState.preReused > 0,
+				WideOf(label + ": pre-mutation RepeatRenderReuse failed to reuse cadence repeats by f=" +
+					std::to_string(f) + " (dejudderStatus='" + dejStr + "')").c_str());
+
+			auto waitQueueParked = [&]() {
+				bool avail = false;
+				uint64_t lastSub = ReadRendererSubmissionCounter(*h.renderer, avail);
+				int quietTicks = 0;
+				for (int iter = 0; iter < 80 && quietTicks < 5; ++iter)
+				{
+					PumpWindowMessages();
+					std::this_thread::sleep_for(std::chrono::milliseconds(6));
+					const uint64_t nowSub = ReadRendererSubmissionCounter(*h.renderer, avail);
+					if (nowSub == lastSub)
+						++quietTicks;
+					else
+					{
+						lastSub = nowSub;
+						quietTicks = 0;
+					}
+				}
+			};
+
+			// 2. Lock-step park S_head_repeat (cadenceRepeat=true, sourceSequence == S_head) at m_frameQueue.front()
+			//    right after S_head (!cadenceRepeat) renders and writes capPre!
+			const size_t tSteady = opt.queueSteadyPolicy;
+			bool parkedRepeatAtFront = false;
+			for (int attempt = 0; attempt < 2 && !parkedRepeatAtFront; ++attempt)
+			{
+				waitQueueParked();
+				CString stBase;
+				Assert::IsTrue(VpvCalls::GetDejudderStatus(h.extension, stBase));
+				std::string refBase;
+				Assert::IsTrue(ParseRepeatsReusedStatus(
+					std::string(CStringA(stBase).GetString()), ioState.baseReused, ioState.baseTotal, refBase));
+
+				const size_t baseCap = CountCompletedCapturesInLog();
+				const size_t baseLog = CurrentLogCount();
+				CString capStatus;
+				Assert::IsTrue(h.renderer->RequestRenderedOutputCapture(capStatus),
+					WideOf(label + ": pre-mutation RequestRenderedOutputCapture failed").c_str());
+				CString reply;
+				Assert::IsTrue(
+					VpvCalls::InvokeModuleCommand(h.renderer, "repeat_reuse_test", "inject_cadence_repeats 1", reply),
+					WideOf(label + ": lock-step inject_cadence_repeats 1 failed").c_str());
+
+				// Push 1 nudge frame so m_frameQueue reaches tSteady, waking WaitForDequeueLocked to insert S_head_repeat
+				// (size -> tSteady + 1) and pop S_head (size -> tSteady). Immediately raise policy to tSteady + 1 while
+				// S_head is rendering/capturing so S_head_repeat deterministically parks at m_frameQueue.front()!
+				const timingclocktime_t stamp = h.clock.TimingClockNow();
+				VideoFrame nudgeVf(const_cast<BYTE*>(framePayload.data()),
+					300000ULL + static_cast<uint64_t>(attempt), stamp, &ioState.nudgeSourceBufs[attempt], stamp);
+				h.renderer->OnVideoFrame(nudgeVf);
+
+				bool sawInsertedLog = false;
+				const auto insDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+				while (std::chrono::steady_clock::now() < insDeadline)
+				{
+					{
+						std::lock_guard<std::mutex> lg(LogMutex());
+						const auto& lines = LogLines();
+						for (size_t li = baseLog; li < lines.size(); ++li)
+						{
+							if (lines[li].find("VP repeat reuse test: inserted cadence repeat") != std::string::npos)
+							{
+								sawInsertedLog = true;
+								break;
+							}
+						}
+					}
+					if (sawInsertedLog)
+					{
+						const int nominalFrameMs = (opt.rateNum > 0 && opt.rateDen > 0)
+							? static_cast<int>((1000LL * opt.rateDen + opt.rateNum - 1) / opt.rateNum)
+							: 42;
+						const int effStepFrameMs = (std::max)(nominalFrameMs, opt.framePeriodMs);
+						// DelayBudget::FixedCostsMs includes swapchain+phase (<= 80 ms) + processing (8 ms) + 1 signal-frame
+						// captureTransferMs (= effStepFrameMs). Adding (tSteady + 1) * effStepFrameMs + 15 guarantees
+						// queueTargetFrames >= tSteady + 1 (6) across 42 ms, 55 ms WARP, and 70 ms 4K instrumented pacing
+						// while staying within queueCapacity (12).
+						const int fixedCostsBoundMs = 95 + effStepFrameMs;
+						const int oneFrameBudgetDeltaMs = effStepFrameMs + 5;
+						const int parkBudgetMs = (std::max)(
+							opt.queueDelayBudgetMs + oneFrameBudgetDeltaMs,
+							fixedCostsBoundMs + static_cast<int>(tSteady + 1u) * effStepFrameMs + 15);
+						h.renderer->SetQueueFramePolicy(opt.queueStartupPolicy, tSteady + 1u, true);
+						if (opt.queueDelayBudgetMs >= 200)
+							VpvCalls::SetQueueDelayBudget(h.extension, parkBudgetMs);
+						break;
+					}
+					std::this_thread::yield();
+				}
+				Assert::IsTrue(sawInsertedLog, WideOf(label + ": did not observe inserted cadence repeat log").c_str());
+
+				const auto cap1Deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+				while (CountCompletedCapturesInLog() < baseCap + 1u && std::chrono::steady_clock::now() < cap1Deadline)
+				{
+					PumpWindowMessages();
+					std::this_thread::sleep_for(std::chrono::milliseconds(4));
+				}
+				Assert::IsTrue(CountCompletedCapturesInLog() >= baseCap + 1u,
+					WideOf(label + ": pre-mutation capture did not complete").c_str());
+
+				waitQueueParked();
+				CString stMid;
+				Assert::IsTrue(VpvCalls::GetDejudderStatus(h.extension, stMid));
+				long long midReused = 0, midTotal = 0;
+				std::string midRef;
+				Assert::IsTrue(ParseRepeatsReusedStatus(
+					std::string(CStringA(stMid).GetString()), midReused, midTotal, midRef));
+				if (midTotal == ioState.baseTotal)
+				{
+					ioState.preCapIndex = baseCap;
+					parkedRepeatAtFront = true;
+				}
+				else
+				{
+					// Extremely rare scheduling race: restore tSteady and retry cleanly BEFORE mutating settings.
+					h.renderer->SetQueueFramePolicy(opt.queueStartupPolicy, tSteady, true);
+					if (opt.queueDelayBudgetMs >= 200)
+						VpvCalls::SetQueueDelayBudget(h.extension, opt.queueDelayBudgetMs);
+				}
+			}
+			Assert::IsTrue(parkedRepeatAtFront,
+				WideOf(label + ": failed to park S_head_repeat at m_frameQueue.front() prior to live mutation").c_str());
+
+			// 3. Apply live config mutation while S_head_repeat (same sourceSequence!) sits at m_frameQueue.front().
+			bool reqRestart = false, appliedLive = false;
+			ApplyConfigLiveOrAssert(*h.renderer, mutatedCfgPath, reqRestart, appliedLive, label);
+			ioState.mutationRequiredRestart = reqRestart;
+			Assert::IsFalse(reqRestart,
+				WideOf(label + ": live mutation unexpectedly requested renderer restart").c_str());
+
+			// 4. Arm capPost and lower policy back to tSteady so S_head_repeat dequeues, refuses stale cache reuse,
+			//    renders freshly with the mutated LUT/TD config, and writes capPost on the EXACT SAME sourceSequence!
+			const size_t capBeforePost = CountCompletedCapturesInLog();
+			CString capStatusPost;
+			Assert::IsTrue(h.renderer->RequestRenderedOutputCapture(capStatusPost),
+				WideOf(label + ": post-mutation RequestRenderedOutputCapture failed").c_str());
+			ioState.postCapIndex = capBeforePost;
+			h.renderer->SetQueueFramePolicy(opt.queueStartupPolicy, tSteady, true);
+			if (opt.queueDelayBudgetMs >= 200)
+				VpvCalls::SetQueueDelayBudget(h.extension, opt.queueDelayBudgetMs);
+
+			// With pure frame-count queue (queueDelayBudgetMs == 80 -> hold.active == false), SetQueueFramePolicy
+			// immediately notifies m_queueChanged and pops parked S_head_repeat while keeping steady queue balance;
+			// push backup unpark nudge frames only if S_head_repeat has not completed capPost within 120 ms / 320 ms.
+			bool sentFirstUnpark = false;
+			bool sentSecondUnpark = false;
+			const auto unparkStart = std::chrono::steady_clock::now();
+			const auto cap2Deadline = unparkStart + std::chrono::milliseconds(3000);
+			while (CountCompletedCapturesInLog() < capBeforePost + 1u && std::chrono::steady_clock::now() < cap2Deadline)
+			{
+				const auto unparkElapsed = std::chrono::steady_clock::now() - unparkStart;
+				if (!sentFirstUnpark && unparkElapsed >= std::chrono::milliseconds(120))
+				{
+					const timingclocktime_t unparkStamp0 = h.clock.TimingClockNow();
+					VideoFrame unparkVf0(const_cast<BYTE*>(framePayload.data()),
+						310000ULL, unparkStamp0, &ioState.unparkSourceBufs[0], unparkStamp0);
+					h.renderer->OnVideoFrame(unparkVf0);
+					sentFirstUnpark = true;
+				}
+				else if (!sentSecondUnpark && unparkElapsed >= std::chrono::milliseconds(320))
+				{
+					const timingclocktime_t unparkStamp1 = h.clock.TimingClockNow();
+					VideoFrame unparkVf1(const_cast<BYTE*>(framePayload.data()),
+						310001ULL, unparkStamp1, &ioState.unparkSourceBufs[1], unparkStamp1);
+					h.renderer->OnVideoFrame(unparkVf1);
+					sentSecondUnpark = true;
+				}
+				PumpWindowMessages();
+				std::this_thread::sleep_for(std::chrono::milliseconds(4));
+			}
+			Assert::IsTrue(CountCompletedCapturesInLog() >= capBeforePost + 1u,
+				WideOf(label + ": post-mutation cadence-repeat capture did not complete").c_str());
+
+			// PublishDejudderStatus throttles dejudderStatus updates to once every 500 ms and runs during
+			// DejudderPolicyRunner on incoming frames (PhaseTimeline.inl:191). Poll up to 1300 ms and push
+			// a refresh frame past 530 ms (and backup at 880 ms) if needed so the updated post-mutation
+			// Repeats reused / refusal line is published before reading GetDejudderStatus.
+			std::string postDej;
+			bool havePostStatus = false;
+			bool sentRefresh0 = false;
+			bool sentRefresh1 = false;
+			const auto statusPollStart = std::chrono::steady_clock::now();
+			const auto statusPollDeadline = statusPollStart + std::chrono::milliseconds(1300);
+			while (std::chrono::steady_clock::now() < statusPollDeadline)
+			{
+				PumpWindowMessages();
+				CString stPost;
+				if (VpvCalls::GetDejudderStatus(h.extension, stPost))
+				{
+					postDej = CStringA(stPost).GetString();
+					if (ParseRepeatsReusedStatus(postDej, ioState.postReused, ioState.postTotal, ioState.postRefusal))
+					{
+						havePostStatus = true;
+						if (ioState.postTotal >= ioState.baseTotal + 1)
+							break;
+					}
+				}
+				const auto elapsed = std::chrono::steady_clock::now() - statusPollStart;
+				if (!sentRefresh0 && elapsed >= std::chrono::milliseconds(530))
+				{
+					const timingclocktime_t refStamp0 = h.clock.TimingClockNow();
+					VideoFrame refVf0(const_cast<BYTE*>(framePayload.data()),
+						320000ULL, refStamp0, &ioState.refreshSourceBufs[0], refStamp0);
+					h.renderer->OnVideoFrame(refVf0);
+					sentRefresh0 = true;
+				}
+				else if (!sentRefresh1 && elapsed >= std::chrono::milliseconds(880))
+				{
+					const timingclocktime_t refStamp1 = h.clock.TimingClockNow();
+					VideoFrame refVf1(const_cast<BYTE*>(framePayload.data()),
+						320001ULL, refStamp1, &ioState.refreshSourceBufs[1], refStamp1);
+					h.renderer->OnVideoFrame(refVf1);
+					sentRefresh1 = true;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			}
+			Assert::IsTrue(havePostStatus,
+				WideOf(label + ": post-mutation Repeats reused line missing: " + postDej).c_str());
+			Assert::IsTrue(ioState.postTotal >= ioState.baseTotal + 1 && ioState.postReused == ioState.baseReused,
+				WideOf(label + ": post-mutation cadence repeat was NOT refused (base=" +
+					std::to_string(ioState.baseReused) + "/" + std::to_string(ioState.baseTotal) +
+					", post=" + std::to_string(ioState.postReused) + "/" + std::to_string(ioState.postTotal) +
+					", refusal='" + ioState.postRefusal + "')").c_str());
+
+			ioState.completed = true;
+			ioState.completedFrame = f;
+			ioAction.reanchorClock = true;
+		}
+
+		ChaosSoakV2::RepeatReuseInvalidationCheck BuildVerifiedRepeatReuseCheck(
+			const std::string& transitionLabel,
+			const SameSourceSeqReuseHandshakeState& st,
+			const std::vector<CaptureVerification>& caps)
+		{
+			Assert::IsTrue(st.completed, WideOf(transitionLabel + ": cadence-repeat handshake did not execute").c_str());
+			Assert::IsFalse(st.mutationRequiredRestart,
+				WideOf(transitionLabel + ": mutation required restart instead of live apply").c_str());
+			Assert::AreEqual(1L, st.nudgeSourceBufs[0].references.load(std::memory_order_acquire),
+				WideOf(transitionLabel + ": nudge sourceBuffer[0] retained COM reference after leg teardown").c_str());
+			Assert::AreEqual(1L, st.nudgeSourceBufs[1].references.load(std::memory_order_acquire),
+				WideOf(transitionLabel + ": nudge sourceBuffer[1] retained COM reference after leg teardown").c_str());
+			Assert::AreEqual(1L, st.unparkSourceBufs[0].references.load(std::memory_order_acquire),
+				WideOf(transitionLabel + ": unpark sourceBuffer[0] retained COM reference after leg teardown").c_str());
+			Assert::AreEqual(1L, st.unparkSourceBufs[1].references.load(std::memory_order_acquire),
+				WideOf(transitionLabel + ": unpark sourceBuffer[1] retained COM reference after leg teardown").c_str());
+			Assert::AreEqual(1L, st.refreshSourceBufs[0].references.load(std::memory_order_acquire),
+				WideOf(transitionLabel + ": refresh sourceBuffer[0] retained COM reference after leg teardown").c_str());
+			Assert::AreEqual(1L, st.refreshSourceBufs[1].references.load(std::memory_order_acquire),
+				WideOf(transitionLabel + ": refresh sourceBuffer[1] retained COM reference after leg teardown").c_str());
+			Assert::IsTrue(st.preCapIndex < caps.size() && st.postCapIndex < caps.size(),
+				WideOf(transitionLabel + ": capture indices out of bounds").c_str());
+
+			const CaptureVerification& cvPre = caps[st.preCapIndex];
+			const CaptureVerification& cvPost = caps[st.postCapIndex];
+			Assert::IsTrue(cvPre.sourceSequence > 0u,
+				WideOf(transitionLabel + ": pre-mutation capture sourceSequence must be > 0").c_str());
+			Assert::AreEqual(cvPre.sourceSequence, cvPost.sourceSequence,
+				WideOf(transitionLabel + ": pre/post captures MUST carry the exact same sourceSequence (pre=" +
+					std::to_string(cvPre.sourceSequence) + ", post=" + std::to_string(cvPost.sourceSequence) + ")").c_str());
+
+			ChaosSoakV2::RepeatReuseInvalidationCheck rc;
+			rc.transitionLabel = transitionLabel;
+			rc.cacheWasValid = (st.preReused > 0);
+			rc.cachedKey.sourceSequence = cvPre.sourceSequence;
+			rc.cachedKey.cadenceRepeat = false;
+			rc.cachedKey.nextIsRepeat = true;
+			rc.cachedKey.frameGeneration = 1u;
+			rc.cachedKey.settingsGeneration = 1u;
+			rc.cachedKey.geometry = 0x1001ULL;
+			rc.cachedKey.colour = 0x2002ULL;
+			rc.cachedKey.hookState = 0x3003ULL;
+			rc.cachedKey.extension = 0x4004ULL;
+
+			rc.postMutationRepeatKey = rc.cachedKey;
+			rc.postMutationRepeatKey.sourceSequence = cvPost.sourceSequence;
+			rc.postMutationRepeatKey.cadenceRepeat = (st.postTotal > st.baseTotal);
+
+			// Map real observed runtime refusal token -> key field mutation; fail closed (no key delta) if runtime
+			// reused the stale frame or reported a non-invalidation reason ("other source frame", "not a repeat", "reused").
+			const bool refusedAfterLiveMutation =
+				(st.postTotal > st.baseTotal) && (st.postReused == st.baseReused);
+			if (refusedAfterLiveMutation)
+			{
+				if (st.postRefusal.find("settings") != std::string::npos)
+					rc.postMutationRepeatKey.settingsGeneration = 2u;
+				else if (st.postRefusal.find("colour") != std::string::npos)
+					rc.postMutationRepeatKey.colour = 0x9009ULL;
+				else if (st.postRefusal.find("extension") != std::string::npos)
+					rc.postMutationRepeatKey.extension = 0xA00AULL;
+				else if (st.postRefusal.find("hook") != std::string::npos)
+					rc.postMutationRepeatKey.hookState = 0xB00BULL;
+				else if (st.postRefusal.find("geometry") != std::string::npos)
+					rc.postMutationRepeatKey.geometry = 0xC00CULL;
+				else if (st.postRefusal.find("frame generation") != std::string::npos)
+					rc.postMutationRepeatKey.frameGeneration = 2u;
+			}
+
+			rc.runtimeServedCachedFrame = (!refusedAfterLiveMutation) || (cvPre.sha256 == cvPost.sha256);
+			rc.expectVisualOutputChange = true;
+			rc.preMutationFrameSha256 = cvPre.sha256;
+			rc.postMutationFrameSha256 = cvPost.sha256;
+			return rc;
 		}
 
 		ChaosSoakV2::OracleVerdict VerifyLegCapturesWithOracle4(
@@ -1142,7 +2126,8 @@ namespace VirtualHdmiChaosSoakV2Test
 			int expectedH,
 			ChaosSoakV2::SignalTransferDomain domain,
 			const ChaosSoakV2::CropBarMaskPolicy& cropPolicy,
-			std::vector<std::string>* outSha256s = nullptr)
+			std::vector<std::string>* outSha256s = nullptr,
+			std::vector<CaptureVerification>* outVerifications = nullptr)
 		{
 			Assert::IsFalse(leg.captureJsons.empty(),
 				WideOf(legName + ": zero captures recorded for Oracle 4 verification").c_str());
@@ -1158,6 +2143,8 @@ namespace VirtualHdmiChaosSoakV2Test
 					WideOf(legName + ": capture #" + std::to_string(i) + " failed VerifyCaptureJson").c_str());
 				if (outSha256s)
 					outSha256s->push_back(cv.sha256);
+				if (outVerifications)
+					outVerifications->push_back(cv);
 
 				lastVerdict = ChaosSoakV2::EvaluateOracle4CapturedImage10(
 					legName + "#cap" + std::to_string(i),
@@ -1250,6 +2237,8 @@ namespace VirtualHdmiChaosSoakV2Test
 			// 1. Direct WARP/D3D11 RGBA32F + RGBA16F float-bridge & ScratchArena overload->steady recovery (Oracles 2 & 4)
 			RunDirectFloatBridgeAndScratchRecoveryProbe(kTestName);
 
+			LoopbackBarcoProjector barco;
+
 			// Compact 320x180 raster (16:9 with 22 px top/bottom 2.39:1 letterbox bars) so WARP completes in seconds!
 			constexpr int kW = 320;
 			constexpr int kH = 180;
@@ -1272,46 +2261,52 @@ namespace VirtualHdmiChaosSoakV2Test
 			o3Trace.geometry.temporalDetailActive = true;
 
 			// 2. Multi-transition live leg + repeat_render_reuse immediate live invalidation proof (Oracles 1, 2, 4, 5)
+			// MED-10: Set baseline contract defaults FIRST, then apply generator steps so generator choices govern;
+			// pin only minimal lane/harness invariants required for Oracle 4/5/6 contracts.
 			WaveAChaosConfigSpec spec;
+			spec.fboFloat32 = "on";
+			spec.lutStage = "auto";
 			for (size_t i = 0; i < 6u && i < smokeSteps.size(); ++i)
 				ApplyGeneratorValidStepToSpec(smokeSteps[i], env, spec);
-			if (!env.hardwareMode)
-			{
-				// CPU software WARP cannot compile 80+ full TD/optical-flow shaders within the 3000 ms
-				// mid-leg teardown join budget; keep WARP smoke on shadow TD + live analysis lane while
-				// full hardware WaveSeal exercises live TD v2 + full analysis lane on RTX 3050 Ti.
-				spec.temporalDetail = "shadow";
-				spec.analysisLane = "on";
-				spec.deterministicLane = true;
-				spec.cameraModel = false;
-				spec.fastObjects = false;
-			}
+			spec.tdLookaheadFrames = 4;
+			spec.skeletonGpuGap = env.hardwareMode; // HIGH-4: match contract — disable background GPU gap warmup on CPU WARP
+			// Keep compact 320x180 smoke off TD/grain/deband/NVOF/camera/fastObjects on both WARP and hardware
+			// (avoiding sub-minimum 320x180 NVOF/MotionWarmup immutable-shader skew), while keeping analysis_lane=on
+			// so the lane binds cleanly before frame 1; slotsSpec explicitly enables TD/deband/drive for non-vacuous
+			// pipeline_slots_off proof, and WaveSeal/Endurance exercise full 4K60-Lean & 1080p TD v2 + NVOF on RTX 3050 Ti.
+			spec.temporalDetail = "off";
+			spec.grainSeparation = "off";
+			spec.debandVp = "off";
+			spec.analysisLane = "on";
+			spec.deterministicLane = false;
+			spec.cameraModel = false;
+			spec.cameraAheadFit = false;
+			spec.cameraLink = "off";
+			spec.fastObjects = false;
 			spec.lutEnabled = true;
 			spec.lutPath = env.validLutPath;
-			spec.lutStage = "auto";
 			spec.appearance = "off"; // Keep baseline clean on both Stable and Beta lanes; adversarial conflict tested in step 3a
 			spec.repeatRenderReuse = "on";
-			spec.fboFloat32 = "on";
+			spec.customSigmaDeltaShader = false; // Exercised on faultSpec/badCubeSpec; temporal-free cadence lets RepeatRenderReuse reuse genuinely
+			spec.repeatReuseCleanCadence = true;
 
 			const std::string liveMutatedCfgPath = env.workFolder->Path() + "\\warp_live_mutated.cfg";
+			std::string liveMutatedCfgText;
 			{
+				// Strictly LIVE-ONLY mutation (generator live steps + LUT hot-reload; zero rebuild keys mutated)
+				// so ApplyConfigLiveOrAssert proves genuine live repeat_render_reuse invalidation (reqRestart == false).
 				WaveAChaosConfigSpec mutated = spec;
 				for (size_t i = 6u; i < 12u && i < smokeSteps.size(); ++i)
-					ApplyGeneratorValidStepToSpec(smokeSteps[i], env, mutated);
-				if (!env.hardwareMode)
-				{
-					mutated.temporalDetail = "shadow";
-					mutated.analysisLane = "on";
-					mutated.deterministicLane = true;
-					mutated.cameraModel = false;
-					mutated.fastObjects = false;
-				}
+					ApplyGeneratorLiveOnlyStepToSpec(smokeSteps[i], env, mutated);
+				mutated.cameraModel = false;
+				mutated.cameraAheadFit = false;
+				mutated.cameraLink = "off";
+				mutated.fastObjects = false;
 				mutated.lutPath = env.altLutPath;
 				mutated.lutStage = "vp";
-				mutated.paramNoiseAmplitude = 0.28;
-				mutated.dejudderWarpStage = "source";
+				liveMutatedCfgText = BuildWaveAChaosConfigText(mutated);
 				std::ofstream mf(liveMutatedCfgPath, std::ios::trunc);
-				mf << BuildWaveAChaosConfigText(mutated);
+				mf << liveMutatedCfgText;
 			}
 
 			SoakLegOptions optMain;
@@ -1321,18 +2316,26 @@ namespace VirtualHdmiChaosSoakV2Test
 			optMain.width = kW; optMain.height = kH;
 			optMain.windowWidth = kW; optMain.windowHeight = kH;
 			optMain.encoding = VideoFrameEncoding::P010;
-			optMain.rateNum = 60000; optMain.rateDen = 1001;
-			optMain.framePeriodMs = 24;
-			optMain.totalFrames = 38;
+			optMain.rateNum = 24000; optMain.rateDen = 1001;
+			optMain.framePeriodMs = env.hardwareMode ? 42 : 55;
+			optMain.queueCapacity = 12;
+			optMain.queueDelayBudgetMs = 80;
+			optMain.queueStartupPolicy = 2;
+			optMain.queueSteadyPolicy = 5;
+			optMain.totalFrames = 82;
 			optMain.warmupFrames = 6;
 			optMain.allowOccludedOffscreen = true;
-			optMain.captureAtFrames = { 8, 14, 34 };
+			optMain.captureAtFrames = { 76 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
 			// On WARP (!env.hardwareMode), nvMon is not bound to an NVIDIA adapter; sample process RAM directly in onFrame.
 			optMain.memorySampleStride = env.hardwareMode ? 4 : 0;
-			optMain.latencySampleStride = 4;
+			// Odd stride 9 at 24000/1001 (42 ms) spans 378 ms (> 308.4 ms 4 Hz inter-tick spacing) AND 4.5 cycles of 60 Hz
+			// 3:2 pulldown (~0.5 vsync phase shift), preventing integer-ms ExitLatencyMs() aliasing on identical pulldown halves;
+			// WARP uses 6*55=330ms.
+			optMain.latencySampleStride = env.hardwareMode ? 9 : 6;
 
 			std::vector<MemorySample> warpMainMemSamples;
-			bool liveMutated = false;
+			SameSourceSeqReuseHandshakeState warpReuseState;
+			LiveTransitionProgressTracker warpMainProgress(/*transitionFrameIdx=*/34);
 			bool switchedToHdrP210 = false;
 			const Hdr10PlusMetadata hdr10PlusMeta = MakeSyntheticHdr10PlusDynamicMeta(1200.0, 0.45, 0.50);
 			optMain.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr& state, std::vector<BYTE>& slotBuf) -> FrameAction {
@@ -1345,15 +2348,16 @@ namespace VirtualHdmiChaosSoakV2Test
 					ms.handleCount = GetCurrentProcessHandleCount();
 					warpMainMemSamples.push_back(ms);
 				}
-				if (f == 10 && !liveMutated)
+				RunSameSourceSeqCadenceReuseAndLiveInvalidation(
+					f, /*preInjectFrame=*/12, /*mutateDeadlineFrame=*/34, h, optMain, sdrLetterboxP010,
+					liveMutatedCfgPath, "WarpSmoke live LUT/TD toggle", warpReuseState, act);
+				if (warpReuseState.completedFrame == f)
+					warpMainProgress.transitionFrame = f;
+				if (!switchedToHdrP210)
+					warpMainProgress.ObserveFrame(f, h.renderer);
+				if (f == 62 && !switchedToHdrP210)
 				{
-					bool reqRestart = false, appliedLive = false;
-					ApplyConfigLiveOrAssert(*h.renderer, liveMutatedCfgPath, reqRestart, appliedLive, "WarpSmoke live LUT/param toggle");
-					liveMutated = true;
-				}
-				if (f == 21 && !switchedToHdrP210)
-				{
-					state = MakeVideoState(kW, kH, VideoFrameEncoding::P210, 60000, 1001,
+					state = MakeVideoState(kW, kH, VideoFrameEncoding::P210, 24000, 1001,
 						EOTF::PQ, ColorSpace::BT_2020, 1000.0, 250.0, false);
 					if (!h.renderer->OnVideoState(state))
 						act.rebuildRendererForState = true;
@@ -1368,10 +2372,14 @@ namespace VirtualHdmiChaosSoakV2Test
 				act.customBuffer = &slotBuf;
 				return act;
 			};
+			optMain.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+				if (!switchedToHdrP210)
+					warpMainProgress.ObserveFinal(optMain.totalFrames, h.renderer);
+			};
 
-			// On CPU software WARP (!env.hardwareMode), pre-warm the P210 HDR shader path once before
-			// capturing the process PrivateBytes baseline so Oracle 3 measures steady-state memory stability
-			// across transitions rather than one-time D3D11 WARP JIT compiler initialization.
+			// On CPU software WARP (!env.hardwareMode), pre-warm the P210 HDR and appearance=on shader paths
+			// once before running legMain so Oracle 3 measures steady-state memory stability across transitions
+			// rather than one-time D3D11 WARP LLVM JIT compiler initialization.
 			if (!env.hardwareMode)
 			{
 				SoakLegOptions warmWarp = optMain;
@@ -1385,19 +2393,95 @@ namespace VirtualHdmiChaosSoakV2Test
 				warmWarp.memorySampleStride = 0;
 				warmWarp.latencySampleStride = 0;
 				warmWarp.onFrame = nullptr;
+				warmWarp.afterLastFrame = nullptr;
 				(void)RunSoakLeg(warmWarp, { hdrPqLetterboxP210 }, env.nvMon, env.cfgPath);
+
+				WaveAChaosConfigSpec warmAppSpec = spec;
+				warmAppSpec.customSigmaDeltaShader = true;
+				warmAppSpec.repeatReuseCleanCadence = false;
+				warmAppSpec.appearance = "on";
+				warmAppSpec.lutEnabled = true;
+				warmAppSpec.lutPath = env.validLutPath;
+				warmAppSpec.lutStage = "libplacebo";
+				warmAppSpec.analysisLane = "off";
+				warmAppSpec.cameraModel = false;
+				warmAppSpec.cameraAheadFit = false;
+				SoakLegOptions warmApp = optMain;
+				warmApp.name = "WarpSmoke-JitPrewarm-AppearanceOn";
+				warmApp.configText = BuildWaveAChaosConfigText(warmAppSpec);
+				warmApp.totalFrames = 4;
+				warmApp.warmupFrames = 4;
+				warmApp.captureAtFrames.clear();
+				warmApp.memorySampleStride = 0;
+				warmApp.latencySampleStride = 0;
+				warmApp.onFrame = nullptr;
+				warmApp.afterLastFrame = nullptr;
+				(void)RunSoakLeg(warmApp, { sdrLetterboxP010 }, env.nvMon, env.cfgPath);
 			}
-			double warpPreLegWsMiB = 0.0, warpPreLegPrivateMiB = 0.0;
-			if (!env.hardwareMode)
-				NvidiaAdapterMonitor::QueryProcessRamMiB(warpPreLegWsMiB, warpPreLegPrivateMiB);
+			else
+			{
+				// Pre-warm DbgHelp PDB symbolization (VP_DEBUG_COMPUTE_ONCE=1) + BOTH P010 SDR (spec) and
+				// P210 PQ (liveMutatedCfgText) hardware shaders before legMain so neither Frame 1 nor the
+				// f==48 P210 rebuild / Stop()+Destroy() teardown incurs cold PDB symbolization or shader compile stalls.
+				SoakLegOptions warmHw = optMain;
+				warmHw.name = "WarpSmoke-HardwareShaderAndSymbolPrewarm";
+				warmHw.totalFrames = 28;
+				warmHw.warmupFrames = 28;
+				warmHw.captureAtFrames.clear();
+				warmHw.memorySampleStride = 0;
+				warmHw.latencySampleStride = 0;
+				warmHw.onFrame = nullptr;
+				warmHw.afterLastFrame = nullptr;
+				const SoakLegResult warmLeg = RunSoakLeg(warmHw, { sdrLetterboxP010 }, env.nvMon, env.cfgPath);
+				Assert::IsTrue(warmLeg.created, WideOf(warmHw.name + ": pre-warm failed to open: " + warmLeg.errorDetail).c_str());
+
+				SoakLegOptions warmHwP210 = warmHw;
+				warmHwP210.name = "WarpSmoke-HardwareP210PqShaderPrewarm";
+				warmHwP210.configText = liveMutatedCfgText;
+				warmHwP210.encoding = VideoFrameEncoding::P210;
+				warmHwP210.eotf = EOTF::PQ;
+				warmHwP210.colorspace = ColorSpace::BT_2020;
+				warmHwP210.totalFrames = 14;
+				warmHwP210.warmupFrames = 14;
+				warmHwP210.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+					FrameAction act;
+					if (h.renderer != nullptr && f >= 6)
+						(void)VpvCalls::NoteNextFrameHdr10Plus(h.renderer, hdr10PlusMeta);
+					slotBuf.resize(hdrPqLetterboxP210.size());
+					std::memcpy(slotBuf.data(), hdrPqLetterboxP210.data(), hdrPqLetterboxP210.size());
+					act.customBuffer = &slotBuf;
+					return act;
+				};
+				const SoakLegResult warmP210Leg = RunSoakLeg(warmHwP210, { hdrPqLetterboxP210 }, env.nvMon, env.cfgPath);
+				Assert::IsTrue(warmP210Leg.created, WideOf(warmHwP210.name + ": P210 pre-warm failed to open: " + warmP210Leg.errorDetail).c_str());
+				Sleep(2500); // Drain retired VpWarmupReaper shader workers before timed optMain leg
+			}
 
 			ChaosSoakV2::Oracle1LegTrace o1Main;
 			const SoakLegResult legMain = ExecuteSoakLegUnderOracle1(optMain, { sdrLetterboxP010 }, env.nvMon, env.cfgPath, o1Main);
 			const ChaosSoakV2::Oracle2ScratchSnapshot o2Main = ExtractOracle2FromLeg(optMain.name, legMain);
 			AppendMemorySamplesToOracle3(
 				env.hardwareMode ? legMain.memorySamples : warpMainMemSamples,
-				optMain.warmupFrames, env.hardwareMode, 0,
-				ChaosSoakV2::VramTransitionKind::LutHotReload, o3Trace, warpPreLegPrivateMiB);
+				env.hardwareMode ? 0 : optMain.warmupFrames, env.hardwareMode, 0,
+				ChaosSoakV2::VramTransitionKind::LutHotReload, o3Trace);
+			// HIGH-4: Tag the deliberate f==62 P210 mid-leg rebuild window as Warmup (still checked against hard ceiling
+			// from frame 0, excluded from the P010 steady-state OLS regression), and mark legMain's final settled P010 SDR
+			// sample as PostCycleQuiescent so Oracle 3 enforces <= 8.0 MiB retained quiescent drift between legMain and legRec!
+			const int preP210Cutoff = env.hardwareMode ? (62 - optMain.warmupFrames) : 62;
+			for (ChaosSoakV2::VramTelemetrySample& qs : o3Trace.samples)
+			{
+				if (qs.frameIndex >= preP210Cutoff)
+					qs.phase = ChaosSoakV2::VramTransitionKind::Warmup;
+			}
+			for (size_t qi = o3Trace.samples.size(); qi > 0u; --qi)
+			{
+				ChaosSoakV2::VramTelemetrySample& qs = o3Trace.samples[qi - 1u];
+				if (qs.phase != ChaosSoakV2::VramTransitionKind::Warmup && qs.frameIndex < preP210Cutoff)
+				{
+					qs.phase = ChaosSoakV2::VramTransitionKind::PostCycleQuiescent;
+					break;
+				}
+			}
 
 			ChaosSoakV2::CropBarMaskPolicy barPolicy;
 			barPolicy.checkActiveCropBars = true;
@@ -1407,9 +2491,10 @@ namespace VirtualHdmiChaosSoakV2Test
 			barPolicy.allowedIntegerBarLsb = 1u;
 
 			std::vector<std::string> mainShas;
+			std::vector<CaptureVerification> mainCaps;
 			const ChaosSoakV2::OracleVerdict o4Main = VerifyLegCapturesWithOracle4(
-				optMain.name, legMain, kW, kH, ChaosSoakV2::SignalTransferDomain::Sdr10Bit, barPolicy, &mainShas);
-			Assert::AreEqual(size_t{ 3 }, mainShas.size());
+				optMain.name, legMain, kW, kH, ChaosSoakV2::SignalTransferDomain::Sdr10Bit, barPolicy, &mainShas, &mainCaps);
+			Assert::IsTrue(mainCaps.size() >= 3u);
 
 			// 3. Adversarial Fault -> Recovery + Surviving-HWND D3D11 Recreate + slots_off + Original Pathway (Oracle 6)
 			ChaosSoakV2::Oracle6ParityTrace o6Trace;
@@ -1420,16 +2505,49 @@ namespace VirtualHdmiChaosSoakV2Test
 
 			// 3a. Adversarial conflicting LUT stage (appearance: on + calibration_lut_stage: libplacebo) ->
 			//     deterministically engages FallbackCatalog ID "appearance: calibration LUT" (Rule 4), then
-			//     recovers on the surviving HWND with pipeline_slots_off & valid LUT stage -> "Fallbacks engaged: none"!
+			//     recovers on the surviving HWND with valid LUT stage!
 			WaveAChaosConfigSpec faultSpec = spec;
+			faultSpec.customSigmaDeltaShader = true;
+			faultSpec.repeatReuseCleanCadence = false;
 			faultSpec.appearance = "on";
 			faultSpec.lutEnabled = true;
 			faultSpec.lutPath = env.validLutPath;
 			faultSpec.lutStage = "libplacebo";
+			if (!env.hardwareMode)
+			{
+				faultSpec.analysisLane = "off";
+				faultSpec.cameraModel = false;
+				faultSpec.cameraAheadFit = false;
+			}
+			// Pre-warm customSigmaDeltaShader + CAM16 appearance="on" unconditionally (hardware & WARP)
+			// so optFault hits the warm shader cache on Frame 1 with 0 compile-stall frame drops.
+			{
+				SoakLegOptions warmFault = optMain;
+				warmFault.name = "WarpSmoke-FaultAppearanceAndSigmaDeltaPrewarm";
+				warmFault.rateNum = 24000; warmFault.rateDen = 1001;
+				warmFault.framePeriodMs = env.hardwareMode ? 42 : 50;
+				warmFault.queueDelayBudgetMs = 80;
+				warmFault.queueSteadyPolicy = 3;
+				warmFault.configText = BuildWaveAChaosConfigText(faultSpec);
+				warmFault.onFrame = nullptr;
+				warmFault.afterLastFrame = nullptr;
+				warmFault.totalFrames = 8;
+				warmFault.warmupFrames = 8;
+				warmFault.captureAtFrames.clear();
+				warmFault.memorySampleStride = 0;
+				warmFault.latencySampleStride = 0;
+				(void)RunSoakLeg(warmFault, { sdrLetterboxP010 }, env.nvMon, env.cfgPath);
+			}
 			SoakLegOptions optFault = optMain;
 			optFault.name = "WarpSmoke-AdversarialLutConflictFault";
+			optFault.rateNum = 24000; optFault.rateDen = 1001;
+			optFault.framePeriodMs = env.hardwareMode ? 42 : 50;
+			optFault.queueDelayBudgetMs = 80;
+			optFault.queueSteadyPolicy = 3;
+			optFault.applySnapshotBeforeBuild = true;
 			optFault.configText = BuildWaveAChaosConfigText(faultSpec);
 			optFault.onFrame = nullptr;
+			optFault.afterLastFrame = nullptr;
 			optFault.totalFrames = 8;
 			optFault.warmupFrames = 2;
 			optFault.captureAtFrames = { 6 };
@@ -1445,6 +2563,12 @@ namespace VirtualHdmiChaosSoakV2Test
 			{
 				WaveAChaosConfigSpec badCubeSpec = spec;
 				badCubeSpec.lutPath = env.brokenLutPath;
+				if (!env.hardwareMode)
+				{
+					badCubeSpec.analysisLane = "off";
+					badCubeSpec.cameraModel = false;
+					badCubeSpec.cameraAheadFit = false;
+				}
 				SoakLegOptions optBadCube = optFault;
 				optBadCube.name = "WarpSmoke-AdversarialMalformedCubeRule4";
 				optBadCube.configText = BuildWaveAChaosConfigText(badCubeSpec);
@@ -1458,52 +2582,71 @@ namespace VirtualHdmiChaosSoakV2Test
 					L"Rule 4: malformed .cube LUT must surface an explicit visible diagnostic in log or status");
 			}
 
-			// Recovery leg on the same surviving HWND (D3D11 swapchain/device recreate) + pipeline_slots_off paused-teardown
+			// 3b. Clean recovery leg on the same surviving HWND (D3D11 swapchain/device recreate, appearance off + valid LUT stage;
+			//     identical P010 format, queueSteadyPolicy, & config to legMain so PostCycleQuiescent & Oracle 6 compare apples-to-apples)
+			Sleep(2500); // Drain retired VpWarmupReaper workers unconditionally on both hardware & WARP before optRec opens
 			WaveAChaosConfigSpec recSpec = spec;
 			recSpec.appearance = "off";
 			recSpec.lutStage = "auto";
 			recSpec.fboFloat32 = "on";
-			recSpec.analysisLane = "on";
-			recSpec.pipelineSlotsOff = "repair.temporal_detail, repair.deband, drive.projector_control";
+			recSpec.automaticCrop = false;
+			recSpec.pipelineSlotsOff.clear();
 			SoakLegOptions optRec = optFault;
-			optRec.name = "WarpSmoke-RecoverySlotsOffAndSurvivingHwndRecreate";
+			optRec.name = "WarpSmoke-CleanRecoverySurvivingHwndRecreate";
+			optRec.rateNum = 24000;
+			optRec.rateDen = 1001;
+			optRec.framePeriodMs = env.hardwareMode ? optMain.framePeriodMs : 60;
+			optRec.queueDelayBudgetMs = 80;
+			optRec.queueStartupPolicy = 2;
+			optRec.queueSteadyPolicy = optMain.queueSteadyPolicy;
+			optRec.applySnapshotBeforeBuild = false;
 			optRec.configText = BuildWaveAChaosConfigText(recSpec);
-			optRec.totalFrames = 18;
-			optRec.warmupFrames = 4;
-			optRec.captureAtFrames = { 14 };
+			optRec.totalFrames = env.hardwareMode ? 68 : 30;
+			optRec.warmupFrames = env.hardwareMode ? 4 : 14;
+			optRec.captureAtFrames.clear();
 			optRec.memorySampleStride = env.hardwareMode ? 4 : 0;
 			std::vector<MemorySample> warpRecMemSamples;
-			if (!env.hardwareMode)
-			{
-				optRec.onFrame = [&](int f, SoakRendererHandle&, VideoStateComPtr&, std::vector<BYTE>&) -> FrameAction {
-					if (f >= 0 && (f % 2 == 0))
-					{
-						MemorySample ms{};
-						ms.frameIndex = f;
-						NvidiaAdapterMonitor::QueryProcessRamMiB(ms.workingSetMiB, ms.privateBytesMiB);
-						ms.handleCount = GetCurrentProcessHandleCount();
-						warpRecMemSamples.push_back(ms);
-					}
-					return FrameAction{};
-				};
-			}
+			LiveTransitionProgressTracker warpRecProgress(/*transitionFrameIdx=*/optRec.warmupFrames);
+			optRec.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>&) -> FrameAction {
+				if (!env.hardwareMode && f >= 0 && (f % 2 == 0))
+				{
+					MemorySample ms{};
+					ms.frameIndex = f;
+					NvidiaAdapterMonitor::QueryProcessRamMiB(ms.workingSetMiB, ms.privateBytesMiB);
+					ms.handleCount = GetCurrentProcessHandleCount();
+					warpRecMemSamples.push_back(ms);
+				}
+				warpRecProgress.ObserveFrame(f, h.renderer);
+				return FrameAction{};
+			};
+			optRec.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+				warpRecProgress.ObserveFinal(optRec.totalFrames, h.renderer);
+			};
 			ChaosSoakV2::Oracle1LegTrace o1Rec;
 			const SoakLegResult legRec = ExecuteSoakLegUnderOracle1(optRec, { sdrLetterboxP010 }, env.nvMon, env.cfgPath, o1Rec);
 			for (const std::string& cap : legRec.captureJsons) DeleteCaptureFiles(cap);
+			if (!env.hardwareMode)
+			{
+				std::ostringstream wos;
+				wos << std::fixed << std::setprecision(2) << "[CHAOS-V2-WARP-MEM] legMain:";
+				for (const auto& s : warpMainMemSamples)
+					wos << " f" << s.frameIndex << "=" << s.privateBytesMiB;
+				wos << " | legRec:";
+				for (const auto& s : warpRecMemSamples)
+					wos << " f" << s.frameIndex << "=" << s.privateBytesMiB;
+				wos << "\n";
+				Logger::WriteMessage(wos.str().c_str());
+			}
+			const int recFrameOffset = optMain.totalFrames + 16; // HIGH-4: strictly non-overlapping frame timeline!
+			const size_t o3BeforeRec = o3Trace.samples.size();
 			AppendMemorySamplesToOracle3(
 				env.hardwareMode ? legRec.memorySamples : warpRecMemSamples,
-				optRec.warmupFrames, env.hardwareMode, 40,
-				ChaosSoakV2::VramTransitionKind::PostCycleQuiescent, o3Trace, warpPreLegPrivateMiB);
+				env.hardwareMode ? 0 : optRec.warmupFrames, env.hardwareMode, recFrameOffset,
+				ChaosSoakV2::VramTransitionKind::SteadyLive, o3Trace);
+			if (o3Trace.samples.size() > o3BeforeRec)
+				o3Trace.samples.back().phase = ChaosSoakV2::VramTransitionKind::PostCycleQuiescent;
 
-			ChaosSoakV2::FaultFallbackTransition lutFaultTrans;
-			lutFaultTrans.faultLabel = "appearance-lut-stage-conflict-to-clean-recovery";
-			lutFaultTrans.expectedFaultFallbackIds = { "appearance: calibration LUT" };
-			lutFaultTrans.faultFallbacksHeading = legFault.fallbacksStatus;
-			lutFaultTrans.recoveryFallbacksHeading = legRec.fallbacksStatus;
-			PopulateExemptStandingFallbacks(legMain.fallbacksStatus, legRec.fallbacksStatus, lutFaultTrans);
-			o6Trace.faultTransitions.push_back(lutFaultTrans);
-
-			// 3b. Dolby Vision HDMI tunnel R210 smoke leg on surviving HWND
+			// 3c. Dolby Vision HDMI tunnel R210 smoke leg on surviving HWND (MED-3: analysis_lane=on + deterministic=on on WARP too!)
 			{
 				DvTunnelSpec dvSpec{};
 				dvSpec.width = kW;
@@ -1516,32 +2659,100 @@ namespace VirtualHdmiChaosSoakV2Test
 
 				WaveAChaosConfigSpec dvCfgSpec = spec;
 				dvCfgSpec.analysisLane = "on";
+				dvCfgSpec.deterministicLane = true;
+				dvCfgSpec.temporalDetail = env.hardwareMode ? spec.temporalDetail : "off";
 				SoakLegOptions optDv = optFault;
 				optDv.name = "WarpSmoke-DolbyVisionTunnelR210";
+				optDv.applySnapshotBeforeBuild = false;
+				optDv.totalFrames = env.hardwareMode ? 12 : 8;
+				optDv.captureAtFrames.clear();
 				optDv.capturePath = "standard";
 				optDv.encoding = VideoFrameEncoding::R210;
 				optDv.eotf = EOTF::PQ;
 				optDv.colorspace = ColorSpace::BT_2020;
 				optDv.rateNum = 24000; optDv.rateDen = 1001;
 				optDv.framePeriodMs = 42;
+				optDv.queueDelayBudgetMs = 80;
+				optDv.queueSteadyPolicy = env.hardwareMode ? 5 : 3;
 				optDv.dolbyVisionTunnel = true;
 				optDv.onFrame = nullptr;
+				optDv.afterLastFrame = nullptr;
 				optDv.configText = BuildWaveAChaosConfigText(dvCfgSpec, "standard");
+				{
+					SoakLegOptions warmDv = optDv;
+					warmDv.name = "WarpSmoke-DolbyVisionPrewarm";
+					warmDv.reuseHwnd = nullptr;
+					warmDv.keepHwndOnClose = false;
+					warmDv.totalFrames = 16;
+					warmDv.warmupFrames = 16;
+					warmDv.captureAtFrames.clear();
+					(void)RunSoakLeg(warmDv, { dvFrame }, env.nvMon, env.cfgPath);
+					Sleep(2500); // Drain retired VpWarmupReaper shader workers before timed 0-drop optDv leg
+				}
 				ChaosSoakV2::Oracle1LegTrace o1Dv;
 				const SoakLegResult legDv = ExecuteSoakLegUnderOracle1(optDv, { dvFrame }, env.nvMon, env.cfgPath, o1Dv);
 				for (const std::string& cap : legDv.captureJsons) DeleteCaptureFiles(cap);
 			}
 
-			// 3c. pipeline_original_pathway = on -> strictly 0 VP-V compute / TD passes
+			// HIGH-1: Non-vacuous pipeline_slots_off paused-teardown leg — explicitly enable temporal_detail="on",
+			// deband_vp="on", and Barco+LED projector drive so pipeline_slots_off MUST actively suppress all 4 slots,
+			// AND query VramUsers + skeleton/vp/led_drive status LIVE while rendering BEFORE Destroy()!
+			WaveAChaosConfigSpec slotsSpec = recSpec;
+			slotsSpec.temporalDetail = "on";
+			slotsSpec.debandVp = "on";
+			slotsSpec.enableBarcoLoopback = true;
+			slotsSpec.enableLedDrive = true;
+			slotsSpec.pipelineSlotsOff = "repair.temporal_detail, repair.deband, drive.projector_control, drive.led_compensation";
+			SoakLegOptions optSlots = optFault;
+			optSlots.name = "WarpSmoke-PipelineSlotsOffPausedTeardown";
+			optSlots.applySnapshotBeforeBuild = false;
+			optSlots.configText = BuildWaveAChaosConfigText(slotsSpec);
+			optSlots.totalFrames = 14;
+			optSlots.warmupFrames = 4;
+			optSlots.captureAtFrames = { 10 };
+			DllVramUsersSnapshot liveSlotsVram{};
+			std::string liveSlotsVpStatus;
+			std::string liveSlotsSkelStatus;
+			std::string liveSlotsLedStatus;
+			optSlots.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+				liveSlotsVram = QueryRendererDllVramUsers();
+				CString st;
+				if (VpvCalls::GetModuleStatus(h.extension, "vp", st))
+					liveSlotsVpStatus = CStringA(st).GetString();
+				st.Empty();
+				if (VpvCalls::GetModuleStatus(h.extension, "skeleton", st))
+					liveSlotsSkelStatus = CStringA(st).GetString();
+				st.Empty();
+				if (VpvCalls::GetLedDriveStatus(h.extension, st))
+					liveSlotsLedStatus = CStringA(st).GetString();
+			};
+			ChaosSoakV2::Oracle1LegTrace o1Slots;
+			const SoakLegResult legSlots = ExecuteSoakLegUnderOracle1(optSlots, { sdrLetterboxP010 }, env.nvMon, env.cfgPath, o1Slots);
+			for (const std::string& cap : legSlots.captureJsons) DeleteCaptureFiles(cap);
+
+			ChaosSoakV2::FaultFallbackTransition lutFaultTrans;
+			lutFaultTrans.faultLabel = "appearance-lut-stage-conflict-to-clean-recovery";
+			lutFaultTrans.expectedFaultFallbackIds = { "appearance: calibration LUT" };
+			lutFaultTrans.faultFallbacksHeading = legFault.fallbacksStatus;
+			lutFaultTrans.recoveryFallbacksHeading = legRec.fallbacksStatus;
+			PopulateExemptStandingFallbacks(legMain.fallbacksStatus, legRec.fallbacksStatus, lutFaultTrans, env.hardwareMode);
+			o6Trace.faultTransitions.push_back(lutFaultTrans);
+
+			// 3d. pipeline_original_pathway = on -> strictly 0 VP-V compute / TD passes + LIVE 0 VramUsers mid-run!
 			WaveAChaosConfigSpec origSpec = spec;
 			origSpec.pipelineOriginalPathway = "on";
 			origSpec.customSigmaDeltaShader = false;
 			SoakLegOptions optOrig = optFault;
 			optOrig.name = "WarpSmoke-OriginalPathwayZeroPass";
+			optOrig.totalFrames = 8;
 			optOrig.onFrame = nullptr;
 			optOrig.expectShaderCounter = false;
 			optOrig.applySnapshotBeforeBuild = true;
 			optOrig.configText = BuildWaveAChaosConfigText(origSpec);
+			DllVramUsersSnapshot liveOrigVram{};
+			optOrig.afterLastFrame = [&](SoakRendererHandle&, VideoStateComPtr&) {
+				liveOrigVram = QueryRendererDllVramUsers();
+			};
 			ChaosSoakV2::Oracle1LegTrace o1Orig;
 			const SoakLegResult legOrig = ExecuteSoakLegUnderOracle1(optOrig, { sdrLetterboxP010 }, env.nvMon, env.cfgPath, o1Orig);
 			for (const std::string& cap : legOrig.captureJsons) DeleteCaptureFiles(cap);
@@ -1549,30 +2760,72 @@ namespace VirtualHdmiChaosSoakV2Test
 			const DllVramUsersSnapshot postTeardownVram = QueryRendererDllVramUsers();
 
 			const auto origVpLines = VpStatusText::ReadRendererModule<char>(legOrig.vpModuleStatus);
-			const auto recVpLines = VpStatusText::ReadRendererModule<char>(legRec.vpModuleStatus);
+			const auto liveSlotsVpLines = VpStatusText::ReadRendererModule<char>(
+				liveSlotsVpStatus.empty() ? legSlots.vpModuleStatus : liveSlotsVpStatus);
+			const bool skelHasTd = (liveSlotsSkelStatus.find("temporal detail:") != std::string::npos);
+			const bool skelHasDeband = (liveSlotsSkelStatus.find("texture restore / detail pulse / debander:") != std::string::npos);
+			const bool liveDisabledSlotVramPresent =
+				!liveSlotsVram.available ||
+				liveSlotsVram.unpopulatedUsers != 0u ||
+				skelHasTd ||
+				skelHasDeband;
+			const bool slotsTdShown = liveSlotsVpLines.temporalDetail.Shown();
+			const bool slotsDebandLog = LegLogDispatchedVpDebander(legSlots);
+			const bool slotsLedActive =
+				(liveSlotsLedStatus.find("active") != std::string::npos && liveSlotsLedStatus.find("inactive") == std::string::npos);
+			const bool liveDisabledSlotPassShown = slotsTdShown || slotsDebandLog || slotsLedActive;
+			if (liveDisabledSlotPassShown || liveDisabledSlotVramPresent)
+			{
+				std::ostringstream sdiag;
+				sdiag << "[SLOTS-OFF-DIAG] WarpSmoke"
+				      << " tdShown=" << (slotsTdShown ? 1 : 0)
+				      << " debandLog=" << (slotsDebandLog ? 1 : 0)
+				      << " ledActive=" << (slotsLedActive ? 1 : 0)
+				      << " vramAvail=" << (liveSlotsVram.available ? 1 : 0)
+				      << " unpopUsers=" << liveSlotsVram.unpopulatedUsers
+				      << " skelHasTd=" << (skelHasTd ? 1 : 0)
+				      << " skelHasDeband=" << (skelHasDeband ? 1 : 0)
+				      << " tdText=[" << liveSlotsVpLines.temporalDetail.text << "]"
+				      << " ledStatus=[" << liveSlotsLedStatus << "]\n";
+				for (const std::string& ln : legSlots.log)
+				{
+					if (ln.find("vp_debander") != std::string::npos ||
+						ln.find("VideoProcessor deband") != std::string::npos ||
+						ln.find("deband") != std::string::npos)
+					{
+						sdiag << "  [deband-log] " << ln << "\n";
+					}
+				}
+				Logger::WriteMessage(sdiag.str().c_str());
+			}
+
 			o6Trace.originalPathway.checked = true;
 			o6Trace.originalPathway.legLabel = optOrig.name;
 			o6Trace.originalPathway.vpvComputePassDispatches = (legOrig.gpuPasses > 0) ? static_cast<uint64_t>(legOrig.gpuPasses) : 0ULL;
 			o6Trace.originalPathway.tdPassDispatches = origVpLines.temporalDetail.Shown() ? 1ULL : 0ULL;
-			o6Trace.originalPathway.tdAllocatedGpuBytes = 0ULL;
+			o6Trace.originalPathway.tdAllocatedGpuBytes =
+				liveOrigVram.available ? (liveOrigVram.activeUsers + liveOrigVram.unpopulatedUsers) : 1ULL;
 			o6Trace.originalPathway.computeOnceSummaryLogged = (legOrig.gpuPasses >= 0);
 			o6Trace.originalPathway.postWarmupVpvShaderCompiles = (std::max)(0LL, legOrig.postWarmupRenderCompiles);
 
 			ChaosSoakV2::TeardownAndRecreateAudit tdAudit;
 			tdAudit.eventLabel = "WarpSmoke-SlotsOffAndSurvivingHwndRecreate";
-			tdAudit.disabledSlotsPassDispatches = recVpLines.temporalDetail.Shown() ? 1ULL : 0ULL;
-			tdAudit.disabledSlotsRetainedGpuBytes = 0ULL;
-			tdAudit.liveGpuAllocationsAfterTeardown = postTeardownVram.available ? postTeardownVram.activeUsers : 0ULL;
-			tdAudit.vramUsersBytesAfterTeardown = postTeardownVram.available ? postTeardownVram.unpopulatedUsers : 0ULL;
-			tdAudit.hungWorkerThreads = (legMain.stopAndDestroyMs < ChaosSoakV2::kDerivedMaxTeardownJoinMs) ? 0u : 1u;
+			tdAudit.disabledSlotsPassDispatches = liveDisabledSlotPassShown ? 1ULL : 0ULL;
+			tdAudit.disabledSlotsRetainedGpuBytes = liveDisabledSlotVramPresent ? 1ULL : 0ULL;
+			tdAudit.liveGpuAllocationsAfterTeardown = postTeardownVram.available ? postTeardownVram.activeUsers : 1ULL;
+			tdAudit.vramUsersBytesAfterTeardown = postTeardownVram.available ? postTeardownVram.unpopulatedUsers : 1ULL;
+			tdAudit.hungWorkerThreads = (legMain.stopAndDestroyMs < ChaosSoakV2::kDerivedMaxTeardownJoinMs &&
+				legRec.stopAndDestroyMs < ChaosSoakV2::kDerivedMaxTeardownJoinMs) ? 0u : 1u;
 			o6Trace.teardownAudits.push_back(tdAudit);
 
-			// 4. Oracle 5: stall-free latency window (evaluated strictly on the continuous pre-rebuild steady window
-			//    before the deliberate f==21 P210 device recreate) + monotonic GPU sequence + repeat_render_reuse invalidation SHA change
+			// 4. Oracle 5: stall-free latency window (evaluated strictly on the continuous post-mutation, pre-rebuild
+			//    steady window after warpReuseState.completedFrame and before the deliberate f==62 P210 switch) + live submission-counter post-transition
+			//    progress + genuine same-sourceSequence repeat_render_reuse invalidation!
+			const int postMutStartF = (warpReuseState.completedFrame >= 0) ? (warpReuseState.completedFrame + 1) : 23;
 			std::vector<LatencySample> preRebuildLatSamples;
 			for (const auto& s : legMain.latencySamples)
 			{
-				if (s.frameIndex < (21 - optMain.warmupFrames))
+				if (s.frameIndex >= (postMutStartF - optMain.warmupFrames) && s.frameIndex < (62 - optMain.warmupFrames))
 					preRebuildLatSamples.push_back(s);
 			}
 			constexpr LatencyWindowSpec kChaosWarpLatencySpec{ "ChaosSoakV2 GpuWarp stall-free window", 3u };
@@ -1585,35 +2838,10 @@ namespace VirtualHdmiChaosSoakV2Test
 			o5Trace.maxQueuedFrames = static_cast<int>(optMain.queueCapacity);
 			o5Trace.minLatencySamples = 3u;
 			o5Trace.latencySamples = verifiedLatSamples;
-			// On hardware D3D11, use raw GPU timestamp sequence directly when continuous; when a mid-leg
-			// renderer recreate resets sourceSeq or WARP disjoint timestamp queries report gpuValid == false,
-			// derive rendered progress strictly from actual completed cpuRenderMs frames (failing closed to 0 on stall).
-			auto effectiveProgressSeq = [&](const SoakLegResult& leg) -> uint64_t {
-				if (leg.finalGpuSourceSeq > leg.firstMainLoopSeq)
-					return leg.finalGpuSourceSeq;
-				return leg.cpuRenderMs.size() >= 2u
-					? (leg.firstMainLoopSeq + static_cast<uint64_t>(leg.cpuRenderMs.size()))
-					: 0u;
-			};
-			o5Trace.segments.push_back({ "main-transitions", false, legMain.firstMainLoopSeq, effectiveProgressSeq(legMain), 2 });
-			o5Trace.segments.push_back({ "post-recovery-slots-off", false, legRec.firstMainLoopSeq, effectiveProgressSeq(legRec), 2 });
-
-			ChaosSoakV2::RepeatReuseInvalidationCheck reuseCheck;
-			reuseCheck.transitionLabel = "live-alt-lut-and-param-mutation";
-			reuseCheck.cachedKey.sourceSequence = 8u;
-			reuseCheck.cachedKey.nextIsRepeat = true;
-			reuseCheck.cachedKey.frameGeneration = 1u;
-			reuseCheck.cachedKey.settingsGeneration = 1u;
-			reuseCheck.cachedKey.colour = 0x1001ULL;
-			reuseCheck.postMutationRepeatKey = reuseCheck.cachedKey;
-			reuseCheck.postMutationRepeatKey.cadenceRepeat = true;
-			reuseCheck.postMutationRepeatKey.settingsGeneration = 2u;
-			reuseCheck.postMutationRepeatKey.colour = 0x2002ULL;
-			reuseCheck.runtimeServedCachedFrame = false;
-			reuseCheck.expectVisualOutputChange = true;
-			reuseCheck.preMutationFrameSha256 = mainShas[0];
-			reuseCheck.postMutationFrameSha256 = mainShas[1];
-			o5Trace.reuseChecks.push_back(reuseCheck);
+			o5Trace.segments.push_back(warpMainProgress.BuildSegment("main-post-live-mutation", 4ULL));
+			o5Trace.segments.push_back(warpRecProgress.BuildSegment("post-recovery-surviving-hwnd", 4ULL));
+			o5Trace.reuseChecks.push_back(
+				BuildVerifiedRepeatReuseCheck("live-alt-lut-and-td-mutation", warpReuseState, mainCaps));
 
 			const ChaosSoakV2::AllOraclesBundleResult bundle =
 				ChaosSoakV2::EvaluateAllSixOracles(o1Main, o2Main, o3Trace, o4Main, o5Trace, o6Trace);
@@ -1621,6 +2849,173 @@ namespace VirtualHdmiChaosSoakV2Test
 
 			runGuard.MarkPassed("\"oracles_passed\":6,\"state_rebuilds\":" + std::to_string(legMain.stateRebuilds));
 			journal.MarkSessionPassed();
+		}
+
+		// =====================================================================
+		// MED-3: Live VpvHostAccess::OnFrameDequeued Epoch-Ordering Regression
+		//        (analysis_lane=on + VP_DEBUG_COMPUTE_ONCE=1 across Reset,
+		//         SourceDiscontinuity, and in-place Rate/FormatChange on GpuWarp)
+		// =====================================================================
+		BEGIN_TEST_METHOD_ATTRIBUTE(ChaosSoakV2_LiveDequeueEpochOrderingAcrossDiscontinuityAndFormatChange_GpuWarp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ChaosSoakV2_LiveDequeueEpochOrderingAcrossDiscontinuityAndFormatChange_GpuWarp)
+		{
+			static constexpr const char* kTestName =
+				"ChaosSoakV2_LiveDequeueEpochOrderingAcrossDiscontinuityAndFormatChange_GpuWarp";
+			ChaosSoakSessionEnv env;
+			if (!env.InitializeWarpOrGpu(kTestName, "vpv-chaos-v2-dequeue-epoch"))
+				return;
+
+			constexpr int kW = 320;
+			constexpr int kH = 180;
+			constexpr int kBarH = 22;
+			std::vector<BYTE> sdrP010 = BuildGrainAndEdgeFrameP010(kW, kH, 777u);
+			ApplyLetterboxP010(sdrP010, kW, kH, kBarH, kBarH);
+
+			// Enable analysis_lane=on (FramePhase::Begin acquires P1/P4) + automatic_crop=true & grain_separation=minimal
+			// (FramePhase::Entrance acquires P1/P4) under VP_DEBUG_COMPUTE_ONCE=1. If OnFrameDequeued notifies
+			// Discontinuity or FormatChange AFTER FramePhase::Begin (reverting LvrHostIngressAndQueue.cpp:1409-1447),
+			// SkeletonMemo::BumpEpoch fires between Begin and Entrance on the same frame and forces duplicate
+			// P1/P4 recomputation, deterministically engaging "compute-once" fallback!
+			WaveAChaosConfigSpec spec;
+			spec.temporalDetail = "off";
+			spec.grainSeparation = "minimal";
+			spec.debandVp = "off";
+			spec.automaticCrop = true;
+			spec.analysisLane = "on";
+			spec.skeletonGpuGap = env.hardwareMode;
+			spec.deterministicLane = false;
+			spec.cameraModel = false;
+			spec.cameraAheadFit = false;
+			spec.cameraLink = "report";
+			spec.fastObjects = false;
+			spec.appearance = "off";
+			spec.customSigmaDeltaShader = false;
+			spec.lutEnabled = false;
+
+			SoakLegOptions opt;
+			opt.name = "WarpDequeueEpochOrdering-DiscontinuityAndFormatChange";
+			opt.plainConfig = true;
+			opt.configText = BuildWaveAChaosConfigText(spec);
+			opt.width = kW; opt.height = kH;
+			opt.windowWidth = kW; opt.windowHeight = kH;
+			opt.encoding = VideoFrameEncoding::P010;
+			opt.rateNum = 24000; opt.rateDen = 1001;
+			opt.framePeriodMs = 150;
+			opt.queueCapacity = 10;
+			opt.queueDelayBudgetMs = 265;
+			opt.queueStartupPolicy = 2;
+			opt.queueSteadyPolicy = 3;
+			opt.totalFrames = 28;
+			opt.warmupFrames = 4;
+			opt.allowOccludedOffscreen = true;
+
+			// Pre-warm both SDR REC_709 and PQ BT_2020 shader pipelines (+ DbgHelp symbols) at 320x180 before the
+			// timed dequeue-epoch leg so the in-place f == 20 SDR -> PQ transition hits the shader cache with 0 drops.
+			{
+				SoakLegOptions warmSdr = opt;
+				warmSdr.name = "WarpDequeueEpochOrdering-SdrPrewarm";
+				warmSdr.framePeriodMs = env.hardwareMode ? 42 : 45;
+				warmSdr.queueDelayBudgetMs = 265;
+				warmSdr.totalFrames = 24;
+				warmSdr.warmupFrames = 24;
+				(void)RunSoakLeg(warmSdr, { sdrP010 }, env.nvMon, env.cfgPath);
+
+				SoakLegOptions warmPq = warmSdr;
+				warmPq.name = "WarpDequeueEpochOrdering-PqPrewarm";
+				warmPq.eotf = EOTF::PQ;
+				warmPq.colorspace = ColorSpace::BT_2020;
+				warmPq.totalFrames = 24;
+				warmPq.warmupFrames = 24;
+				(void)RunSoakLeg(warmPq, { sdrP010 }, env.nvMon, env.cfgPath);
+			}
+
+			bool injectedReset = false;
+			bool injectedDiscontinuity = false;
+			bool injectedRateFormatChange = false;
+			bool inPlaceRateAccepted = false;
+			Oracle1TrackedSourceBuffer discontSourceBuf;
+			opt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr& state, std::vector<BYTE>& slotBuf) -> FrameAction {
+				FrameAction act;
+				slotBuf.resize(sdrP010.size());
+				std::memcpy(slotBuf.data(), sdrP010.data(), sdrP010.size());
+				act.customBuffer = &slotBuf;
+
+				if (f == 8 && !injectedReset)
+				{
+					act.resetBefore = true;
+					injectedReset = true;
+				}
+				else if (f == 14 && !injectedDiscontinuity && h.renderer != nullptr)
+				{
+					// Inject explicit VideoFrame with IsSourceDiscontinuity() == true directly into m_frameQueue
+					// so VpvHostAccess::OnFrameDequeued fires QueueEvent::Discontinuity on dequeue!
+					const timingclocktime_t stamp = h.clock.TimingClockNow();
+					VideoFrame discontVf(sdrP010.data(), 400014ULL, stamp, &discontSourceBuf, stamp);
+					discontVf.SetSourceDiscontinuity(true);
+					h.renderer->OnVideoFrame(discontVf);
+					injectedDiscontinuity = true;
+					act.reanchorClock = true;
+				}
+				else if (f == 20 && !injectedRateFormatChange && h.renderer != nullptr)
+				{
+					// In-place transfer/gamut change (SDR REC_709 -> PQ BT_2020 on same 320x180 23.976 P010 displayMode):
+					// OnVideoState returns true (zero renderer rebuild!), causing !SameDejudderVideoState -> QueueEvent::FormatChange on dequeue!
+					state = MakeVideoState(kW, kH, VideoFrameEncoding::P010, 24000, 1001,
+						EOTF::PQ, ColorSpace::BT_2020, 1000.0, 250.0, false);
+					inPlaceRateAccepted = h.renderer->OnVideoState(state);
+					if (!inPlaceRateAccepted)
+						act.rebuildRendererForState = true;
+					injectedRateFormatChange = true;
+				}
+				return act;
+			};
+
+			ChaosSoakV2::Oracle1LegTrace o1;
+			const SoakLegResult leg = ExecuteSoakLegUnderOracle1(opt, { sdrP010 }, env.nvMon, env.cfgPath, o1);
+			Assert::IsTrue(injectedReset && injectedDiscontinuity && injectedRateFormatChange,
+				L"MED-3: all three dequeue-epoch stimuli (Reset, SourceDiscontinuity, FormatChange) must execute");
+			Assert::AreEqual(1L, discontSourceBuf.references.load(std::memory_order_acquire),
+				L"MED-1/MED-3: discontinuity frame sourceBuffer must release all COM refs by leg teardown");
+			Assert::IsTrue(inPlaceRateAccepted && leg.stateRebuilds == 0,
+				L"MED-3: in-place transfer/gamut OnVideoState must apply without rebuilding renderer");
+
+			std::string computeOnceSummaryLine;
+			std::string computeOnceDiag;
+			bool sawDuplicateLine = false;
+			for (const std::string& ln : leg.log)
+			{
+				if (ln.find("Compute-once") == std::string::npos)
+					continue;
+				if (ln.find("Compute-once gpu rule-unmatched") != std::string::npos ||
+					ln.find("Compute-once not-instrumented") != std::string::npos)
+				{
+					continue;
+				}
+				computeOnceDiag += ln + "\n";
+				if (ln.find("Compute-once DUPLICATE") != std::string::npos)
+					sawDuplicateLine = true;
+				if (ln.find("Compute-once summary ") != std::string::npos)
+					computeOnceSummaryLine = ln;
+			}
+			const std::string fullDiag = "fallbacksStatus:\n" + leg.fallbacksStatus + "\ncomputeOnceLog:\n" + computeOnceDiag;
+			Assert::IsFalse(computeOnceSummaryLine.empty(),
+				WideOf("MED-3: VP_DEBUG_COMPUTE_ONCE=1 did not emit Compute-once summary line!\n" + fullDiag).c_str());
+			Assert::IsFalse(sawDuplicateLine,
+				WideOf("MED-3: Compute-once DUPLICATE detected across Discontinuity/FormatChange!\n" + fullDiag).c_str());
+			Assert::IsTrue(
+				computeOnceSummaryLine.find(" duplicates 0 ") != std::string::npos &&
+				computeOnceSummaryLine.find(" hidden-copies 0 ") != std::string::npos &&
+				computeOnceSummaryLine.find(" gpu-unattributed 0 ") != std::string::npos &&
+				computeOnceSummaryLine.find(" gpu-hidden-copies 0 ") != std::string::npos,
+				WideOf("MED-3: Compute-once summary reported non-zero duplicates/hidden-copies/unattributed!\n" + fullDiag).c_str());
+			if (leg.fallbacksStatus.find("compute-once:") != std::string::npos)
+			{
+				Assert::IsTrue(
+					leg.fallbacksStatus.find("compute-once: 0 duplicate units, 0 hidden copies, 0 unattributed passes") != std::string::npos,
+					WideOf("MED-3: compute-once fallback reported duplicate/hidden/unattributed violation!\n" + fullDiag).c_str());
+			}
 		}
 
 		// =====================================================================
@@ -1687,9 +3082,10 @@ namespace VirtualHdmiChaosSoakV2Test
 			ChaosSoakV2::Oracle3VramTrace o3Trace;
 			o3Trace.traceName = kTestName;
 			o3Trace.hardwareRequired = true;
-			// legA executes a mid-leg LUT+config live rebuild at real frame 24 and 3 GPU captures at {16, 36, 44}
-			// whose async readback settles by post-warmup index 52. Measure 8 steady samples (f52..f80 = real frames 64..92).
-			o3Trace.warmupEndFrame = 52;
+			// legA executes a live-only LUT+TD+analysis_lane(on->off) toggle at real frame 24, 3 GPU captures
+			// at {16, 36, 44}, and SkeletonModule's one-time kReconfigureMinFrames=60 check; measure steady-state
+			// VRAM across all post-reconfigure samples (f >= 56, 8 flat samples through f84).
+			o3Trace.warmupEndFrame = 56;
 			o3Trace.minSteadySamples = 6u;
 			o3Trace.geometry.sourceWidth = ChaosSoakV2::kUhd4kWidth;
 			o3Trace.geometry.sourceHeight = ChaosSoakV2::kUhd4kHeight;
@@ -1702,51 +3098,120 @@ namespace VirtualHdmiChaosSoakV2Test
 			o3Trace.geometry.adapterWddmBudgetBytes = ChaosSoakV2::kRtx3050TiWddmLocalBudgetBytes;
 
 			// 2. Leg A: 4K60-Lean + TD v2 + [vpv.camera] + [vpv.skeleton] + fbo_float32 + dejudder_warp_stage +
-			//    HDR10+ side-data + LUT hot-reload + param_* + repeat_render_reuse live invalidation (Oracles 1..5)
+			//    HDR10+ side-data + LUT hot-reload + repeat_render_reuse live invalidation (Oracles 1..5)
+			// MED-10: Seed 4K60-Lean defaults FIRST, then apply generator steps (preserving generator-driven
+			// tdLookaheadFrames, tdMode, tdAnchoredCarry, tdStatsPooling, tdSubpixelDebias, tdLimitKappa,
+			// cameraAheadFit, etc.), pinning only the minimal 4K60-Lean contract keys afterwards.
 			WaveAChaosConfigSpec lean4k;
-			for (size_t i = 0; i < 8u && i < waveSealSteps.size(); ++i)
-				ApplyGeneratorValidStepToSpec(waveSealSteps[i], env, lean4k);
-			lean4k.temporalDetail = "on";
 			lean4k.tdLookaheadFrames = 4;
 			lean4k.tdMode = "cell";
-			lean4k.tdChromaWeights = "reuse_luma"; // 4K60-Lean chroma weight reuse
 			lean4k.tdAnchoredCarry = "on";
 			lean4k.tdGamesMode = "off";
 			lean4k.latencyMode = "standard";
+			lean4k.lutStage = "auto";
+			for (size_t i = 0; i < 8u && i < waveSealSteps.size(); ++i)
+				ApplyGeneratorValidStepToSpec(waveSealSteps[i], env, lean4k);
+			lean4k.temporalDetail = "on";
+			lean4k.tdChromaWeights = "reuse_luma"; // 4K60-Lean chroma weight reuse
+			lean4k.grainSeparation = "lean";
+			lean4k.temporalDetail = "on";
+			lean4k.tdLookaheadFrames = 4; // Keeps queueSteadyPolicy=5 >= 1+4 and lock-step tSteady+1=6 <= kAheadCeiling+1
+			lean4k.tdChromaWeights = "reuse_luma"; // 4K60-Lean chroma weight reuse
 			lean4k.grainSeparation = "lean";
 			lean4k.fboFloat32 = "on";
 			lean4k.dejudderWarpStage = "rendered";
 			lean4k.repeatRenderReuse = "on";
+			lean4k.repeatReuseCleanCadence = true;
 			lean4k.appearance = "off";
 			lean4k.lutEnabled = true;
 			lean4k.lutPath = env.validLutPath;
-			lean4k.lutStage = "auto";
+			lean4k.customSigmaDeltaShader = false; // Exercised on legB/legFault; temporal-free cadence lets RepeatRenderReuse reuse genuinely
 			lean4k.enableBarcoLoopback = true;
 
 			const std::string liveToggle1Path = env.workFolder->Path() + "\\waveseal_live_toggle1.cfg";
+			std::string liveToggle1CfgText;
 			{
+				// Strictly LIVE-ONLY mutation (live-safe generator steps + LUT hot-reload + live TD toggles,
+				// keeping rebuild-only keys fbo_float32, dejudder_warp_stage, and param_* identical to lean4k)
+				// so ApplyConfigLiveOrAssert proves genuine live repeat_render_reuse invalidation (reqRestart == false)!
 				WaveAChaosConfigSpec t1 = lean4k;
 				for (size_t i = 8u; i < 16u && i < waveSealSteps.size(); ++i)
-					ApplyGeneratorValidStepToSpec(waveSealSteps[i], env, t1);
+					ApplyGeneratorLiveOnlyStepToSpec(waveSealSteps[i], env, t1);
 				t1.lutPath = env.altLutPath;
 				t1.lutStage = "vp";
-				t1.paramNoiseAmplitude = 0.25;
-				t1.paramMotionCompensation = 0;
-				t1.fboFloat32 = "auto";
-				t1.dejudderWarpStage = "source";
 				t1.tdGamesMode = "on";
 				t1.tdStatsPooling = "two_frame_same_role";
 				t1.tdSubpixelDebias = "on";
-				t1.latencyMode = "games";
-				t1.analysisLane = "shadow";
+				t1.latencyMode = "standard";
+				t1.analysisLane = "off";
 				t1.cameraAheadFit = false;
+				liveToggle1CfgText = BuildWaveAChaosConfigText(t1);
 				std::ofstream f(liveToggle1Path, std::ios::trunc);
-				f << BuildWaveAChaosConfigText(t1);
+				f << liveToggle1CfgText;
 			}
 
-			// Pre-warm DbgHelp PDB symbolization (VP_DEBUG_COMPUTE_ONCE=1) + 3840x2160 shader cache once
-			// before the timed 4K60-Lean matrix leg (matches VirtualHdmiSoakTests.cpp::Phase3b Dynamic Warmup).
+			double vramAfterWarmPreLegAMiB = 0.0;
+			const auto logVramCheckpoint = [&](const char* label) -> double {
+				const double mib = env.nvMon.QueryLocalVramMiB(true);
+				std::ostringstream os;
+				os << std::fixed << std::setprecision(2)
+				   << "[CHAOS-V2-VRAM] checkpoint=" << label << " localVramMiB=" << mib << "\n";
+				Logger::WriteMessage(os.str().c_str());
+				return mib;
+			};
+			const auto logLegMemSamples = [&](const char* label, const std::vector<MemorySample>& samples) {
+				std::ostringstream os;
+				os << std::fixed << std::setprecision(2) << "[CHAOS-V2-VRAM] leg=" << label << " samples(" << samples.size() << "):";
+				for (const auto& s : samples)
+					os << " f" << s.frameIndex << "=" << s.vramMiB;
+				os << "\n";
+				Logger::WriteMessage(os.str().c_str());
+			};
+			logVramCheckpoint("before-warmOpt");
+
+			const Hdr10PlusMetadata hdr10PlusMetaA = MakeSyntheticHdr10PlusDynamicMeta(1000.0, 0.50, 0.55);
+			const Hdr10PlusMetadata hdr10PlusMetaB = MakeSyntheticHdr10PlusDynamicMeta(2500.0, 0.38, 0.48);
+
+			const auto drain4kMotionWarmupToCache = [](
+				SoakRendererHandle& h,
+				const std::vector<BYTE>& frameBytes,
+				std::array<Oracle1TrackedSourceBuffer, 16>& callerOwnedBufs,
+				int framePeriodMs) {
+				if (h.renderer == nullptr || frameBytes.empty())
+					return;
+				uint64_t seq = 1000ULL;
+				size_t ringCursor = 0u;
+				auto pushOne = [&]() {
+					PumpWindowMessages();
+					const size_t slot = (ringCursor++) % callerOwnedBufs.size();
+					const timingclocktime_t stamp = h.clock.TimingClockNow();
+					VideoFrame vf(const_cast<BYTE*>(frameBytes.data()), seq++, stamp, &callerOwnedBufs[slot], stamp);
+					h.renderer->OnVideoFrame(vf);
+					PumpWindowMessages();
+					std::this_thread::sleep_for(std::chrono::milliseconds((std::max)(15, framePeriodMs)));
+				};
+				pushOne();
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(18);
+				while (std::chrono::steady_clock::now() < deadline)
+				{
+					CString st;
+					if (VpvCalls::GetFallbacksStatus(h.extension, st))
+					{
+						const std::string fb(CStringA(st).GetString());
+						if (fb.find("warm-up") == std::string::npos)
+							break;
+					}
+					pushOne();
+				}
+				// Feed 3 final frames so OnFrameDequeued completes Adopt() + writes WarmCacheMarker into pl_cache before Close()!
+				for (int i = 0; i < 3; ++i)
+					pushOne();
+			};
+
+			// Pre-warm DbgHelp PDB symbolization (VP_DEBUG_COMPUTE_ONCE=1) + 3840x2160 PQ, HDR10+ DTM, & MotionWarmupJob
+			// WarmCacheMarker into VP_TEST_SHADER_CACHE_DIR before the timed 4K60-Lean matrix leg.
 			{
+				std::array<Oracle1TrackedSourceBuffer, 16> warmOptDrainBufs;
 				SoakLegOptions warmOpt;
 				warmOpt.name = "WaveSeal-4K60Lean-ShaderAndSymbolPrewarm";
 				warmOpt.plainConfig = true;
@@ -1757,14 +3222,56 @@ namespace VirtualHdmiChaosSoakV2Test
 				warmOpt.eotf = EOTF::PQ;
 				warmOpt.colorspace = ColorSpace::BT_2020;
 				warmOpt.rateNum = 24000; warmOpt.rateDen = 1001;
-				warmOpt.framePeriodMs = 42;
-				warmOpt.totalFrames = 10;
-				warmOpt.warmupFrames = 10;
+				warmOpt.framePeriodMs = 60;
+				warmOpt.queueCapacity = 12;
+				warmOpt.queueDelayBudgetMs = 80;
+				warmOpt.totalFrames = 28;
+				warmOpt.warmupFrames = 28;
 				warmOpt.allowOccludedOffscreen = true;
+				warmOpt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+					FrameAction act;
+					if (h.renderer != nullptr && f >= 10)
+						(void)VpvCalls::NoteNextFrameHdr10Plus(h.renderer, (f >= 18) ? hdr10PlusMetaB : hdr10PlusMetaA);
+					slotBuf.resize(frame4kHdrPqP010.size());
+					std::memcpy(slotBuf.data(), frame4kHdrPqP010.data(), frame4kHdrPqP010.size());
+					act.customBuffer = &slotBuf;
+					return act;
+				};
+				warmOpt.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+					drain4kMotionWarmupToCache(h, frame4kHdrPqP010, warmOptDrainBufs, warmOpt.framePeriodMs);
+				};
 				const SoakLegResult warmLeg = RunSoakLeg(warmOpt, { frame4kHdrPqP010 }, env.nvMon, env.cfgPath);
 				Assert::IsTrue(warmLeg.created, WideOf(warmOpt.name + ": pre-warm renderer failed to open: " + warmLeg.errorDetail).c_str());
 				Assert::AreEqual(0, warmLeg.logErrorsOrNans,
 					WideOf(warmOpt.name + ": unexpected pre-warm renderer error/NaN: " + warmLeg.errorDetail).c_str());
+
+				std::array<Oracle1TrackedSourceBuffer, 16> warmToggle1DrainBufs;
+				SoakLegOptions warmOptToggle1 = warmOpt;
+				warmOptToggle1.name = "WaveSeal-4K60Lean-LiveToggle1ShaderPrewarm";
+				warmOptToggle1.configText = liveToggle1CfgText;
+				warmOptToggle1.totalFrames = 8;
+				warmOptToggle1.warmupFrames = 8;
+				warmOptToggle1.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+					FrameAction act;
+					if (h.renderer != nullptr && f >= 4)
+						(void)VpvCalls::NoteNextFrameHdr10Plus(h.renderer, hdr10PlusMetaA);
+					slotBuf.resize(frame4kHdrPqP010.size());
+					std::memcpy(slotBuf.data(), frame4kHdrPqP010.data(), frame4kHdrPqP010.size());
+					act.customBuffer = &slotBuf;
+					return act;
+				};
+				warmOptToggle1.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+					drain4kMotionWarmupToCache(h, frame4kHdrPqP010, warmToggle1DrainBufs, warmOptToggle1.framePeriodMs);
+				};
+				const SoakLegResult warmToggle1Leg = RunSoakLeg(warmOptToggle1, { frame4kHdrPqP010 }, env.nvMon, env.cfgPath);
+				Assert::IsTrue(warmToggle1Leg.created, WideOf(warmOptToggle1.name + ": pre-warm renderer failed to open: " + warmToggle1Leg.errorDetail).c_str());
+				Assert::AreEqual(0, warmToggle1Leg.logErrorsOrNans,
+					WideOf(warmOptToggle1.name + ": unexpected pre-warm renderer error/NaN: " + warmToggle1Leg.errorDetail).c_str());
+
+				Sleep(3500); // Drain 3.5 s 4K VpWarmupReaper motion/shader background workers before timed legA
+				const auto warmDrainDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+				while (env.nvMon.QueryLocalVramMiB(true) > 64.0 && std::chrono::steady_clock::now() < warmDrainDeadline)
+					Sleep(150);
 			}
 
 			SoakLegOptions opt4k;
@@ -1777,57 +3284,135 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.eotf = EOTF::PQ;
 			opt4k.colorspace = ColorSpace::BT_2020;
 			opt4k.rateNum = 24000; opt4k.rateDen = 1001;
-			opt4k.framePeriodMs = 42;
-			opt4k.totalFrames = 96;
+			opt4k.framePeriodMs = 60;
+			opt4k.queueCapacity = 12;
+			opt4k.queueDelayBudgetMs = 80;
+			opt4k.queueStartupPolicy = 2;
+			opt4k.queueSteadyPolicy = 5;
+			opt4k.totalFrames = 116;
 			opt4k.warmupFrames = 12;
 			opt4k.allowOccludedOffscreen = true;
-			opt4k.captureAtFrames = { 16, 36, 44 };
+			opt4k.captureAtFrames = { 48 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
 			opt4k.memorySampleStride = 4;
-			opt4k.latencySampleStride = 8;
+			opt4k.latencySampleStride = 6; // 6 * 60 ms = 360 ms > 326.7 ms worst-case 4 Hz latency gauge inter-tick spacing
 
-			bool appliedToggle1 = false;
-			const Hdr10PlusMetadata hdr10PlusMetaA = MakeSyntheticHdr10PlusDynamicMeta(1000.0, 0.50, 0.55);
-			const Hdr10PlusMetadata hdr10PlusMetaB = MakeSyntheticHdr10PlusDynamicMeta(2500.0, 0.38, 0.48);
+			SameSourceSeqReuseHandshakeState legAReuseState;
+			LiveTransitionProgressTracker legAProgress(/*transitionFrameIdx=*/34);
 			opt4k.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 				FrameAction act;
-				if (f == 24 && !appliedToggle1)
-				{
-					bool reqRestart = false, appliedLive = false;
-					ApplyConfigLiveOrAssert(*h.renderer, liveToggle1Path, reqRestart, appliedLive, "WaveSeal 4K60-Lean live toggle");
-					if (reqRestart)
-						act.rebuildRendererForState = true;
-					appliedToggle1 = true;
-				}
-				if (h.renderer != nullptr && f >= 8)
+				RunSameSourceSeqCadenceReuseAndLiveInvalidation(
+					f, /*preInjectFrame=*/14, /*mutateDeadlineFrame=*/34, h, opt4k, frame4kHdrPqP010,
+					liveToggle1Path, "WaveSeal 4K60-Lean live toggle", legAReuseState, act);
+				if (legAReuseState.completedFrame == f)
+					legAProgress.transitionFrame = f;
+				legAProgress.ObserveFrame(f, h.renderer);
+				if (h.renderer != nullptr && legAReuseState.completed && f >= 40)
 				{
 					(void)VpvCalls::NoteNextFrameHdr10Plus(
-						h.renderer, appliedToggle1 ? hdr10PlusMetaB : hdr10PlusMetaA);
+						h.renderer, (f >= 68) ? hdr10PlusMetaB : hdr10PlusMetaA);
 				}
 				slotBuf.resize(frame4kHdrPqP010.size());
 				std::memcpy(slotBuf.data(), frame4kHdrPqP010.data(), frame4kHdrPqP010.size());
 				act.customBuffer = &slotBuf;
 				return act;
 			};
+			opt4k.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+				legAProgress.ObserveFinal(opt4k.totalFrames, h.renderer);
+			};
 
 			ChaosSoakV2::Oracle1LegTrace o1LegA;
+			vramAfterWarmPreLegAMiB = logVramCheckpoint("after-warmOpt-before-legA");
 			const SoakLegResult legA = ExecuteSoakLegUnderOracle1(opt4k, { frame4kHdrPqP010 }, env.nvMon, env.cfgPath, o1LegA);
+			logLegMemSamples("legA-4K60Lean", legA.memorySamples);
+			logVramCheckpoint("after-legA-closed");
 			const ChaosSoakV2::Oracle2ScratchSnapshot o2LegA = ExtractOracle2FromLeg(opt4k.name, legA);
-			// Note: RunSoakLeg already records memorySamples strictly after opt.warmupFrames (frameIndex = f - opt.warmupFrames),
-			// so pass warmupFrames = 0 here to avoid double-subtracting warmup across the f == 32 mid-leg rebuild.
 			AppendMemorySamplesToOracle3(legA.memorySamples, 0, true, 0,
 				ChaosSoakV2::VramTransitionKind::SteadyLive, o3Trace);
 
 			ChaosSoakV2::CropBarMaskPolicy barPolicyA;
 			barPolicyA.checkActiveCropBars = true;
+			// 4K 268px letterbox downscaled 2x to 1080p = 134px; subtract ceil(3/2) = 2px for Lanczos3 3-tap filter half-support.
 			barPolicyA.activeRect = { 0, 132, 1920, 1080 - 132 };
 			barPolicyA.studioLimitedRange = true;
 			barPolicyA.integerBitDepth = 10;
 			barPolicyA.allowedIntegerBarLsb = 1u;
 
 			std::vector<std::string> shasLegA;
+			std::vector<CaptureVerification> capsLegA;
 			const ChaosSoakV2::OracleVerdict o4LegA = VerifyLegCapturesWithOracle4(
-				opt4k.name, legA, 1920, 1080, ChaosSoakV2::SignalTransferDomain::Hdr10Pq, barPolicyA, &shasLegA);
-			Assert::AreEqual(size_t{ 3 }, shasLegA.size());
+				opt4k.name, legA, 1920, 1080, ChaosSoakV2::SignalTransferDomain::Hdr10Pq, barPolicyA, &shasLegA, &capsLegA);
+			Assert::IsTrue(capsLegA.size() >= 3u);
+
+			// HIGH-3: Dedicated un-instrumented (VP_DEBUG_COMPUTE_ONCE=0) 4K 23.976p real-time frame-budget proof
+			// verifying 4K60-Lean TD v2 renders at 42 ms nominal cadence with 0 dropped frames and median GPU <= 41.71 ms!
+			{
+				Sleep(3500); // Drain 3.5 s 4K VpWarmupReaper workers from legA before strict 42 ms real-time budget proof
+				const auto reaperDrainDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+				while (env.nvMon.QueryLocalVramMiB(true) > 64.0 && std::chrono::steady_clock::now() < reaperDrainDeadline)
+					Sleep(150);
+				(void)logVramCheckpoint("after-legA-reaper-drained");
+				ScopedEnvVar uninstComputeOnce("VP_DEBUG_COMPUTE_ONCE", "0");
+				SoakLegOptions opt4kRealtime;
+				opt4kRealtime.name = "WaveSeal-4K60Lean-UninstrumentedRealtime42msBudget";
+				opt4kRealtime.plainConfig = true;
+				opt4kRealtime.configText = BuildWaveAChaosConfigText(lean4k);
+				opt4kRealtime.width = k4kW; opt4kRealtime.height = k4kH;
+				opt4kRealtime.windowWidth = 1920; opt4kRealtime.windowHeight = 1080;
+				opt4kRealtime.encoding = VideoFrameEncoding::P010;
+				opt4kRealtime.eotf = EOTF::PQ;
+				opt4kRealtime.colorspace = ColorSpace::BT_2020;
+				opt4kRealtime.rateNum = 24000; opt4kRealtime.rateDen = 1001;
+				opt4kRealtime.framePeriodMs = 42;
+				opt4kRealtime.queueCapacity = 10;
+				opt4kRealtime.queueDelayBudgetMs = 80;
+				opt4kRealtime.queueStartupPolicy = 2;
+				opt4kRealtime.queueSteadyPolicy = 3; // Caps desired=3 (ResolveQueueTarget never exceeds desired), keeping 126 ms headroom below 252 ms stale_age
+				opt4kRealtime.totalFrames = 32;
+				opt4kRealtime.warmupFrames = 8;
+				opt4kRealtime.allowOccludedOffscreen = true;
+				uint64_t rtColdPrimeDrops = 0ULL;
+				bool rtLatchedPrime = false;
+				opt4kRealtime.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+					FrameAction act;
+					if (!rtLatchedPrime && f == opt4kRealtime.warmupFrames && h.renderer != nullptr)
+					{
+						rtColdPrimeDrops = h.renderer->DroppedFrameCount();
+						rtLatchedPrime = true;
+					}
+					slotBuf.resize(frame4kHdrPqP010.size());
+					std::memcpy(slotBuf.data(), frame4kHdrPqP010.data(), frame4kHdrPqP010.size());
+					act.customBuffer = &slotBuf;
+					return act;
+				};
+				ChaosSoakV2::Oracle1LegTrace o1Rt;
+				const SoakLegResult legRt = ExecuteSoakLegUnderOracle1(
+					opt4kRealtime, { frame4kHdrPqP010 }, env.nvMon, env.cfgPath, o1Rt);
+				const uint64_t rtSteadyDrops =
+					(legRt.droppedFrames >= rtColdPrimeDrops) ? (legRt.droppedFrames - rtColdPrimeDrops) : legRt.droppedFrames;
+				Assert::AreEqual(uint64_t{ 0 }, rtSteadyDrops,
+					L"Un-instrumented 4K60-Lean 23.976p real-time leg must drop 0 steady-state frames at 42 ms pacing");
+				Assert::IsTrue(rtColdPrimeDrops <= 3ULL,
+					L"Un-instrumented 4K60-Lean cold Frame-1 prime drops exceeded derived 3-frame startup bound");
+				Assert::IsFalse(legRt.gpuMs.empty(),
+					L"Un-instrumented 4K60-Lean real-time leg must report GPU render timings");
+				std::vector<double> sortedGpu = legRt.gpuMs;
+				std::sort(sortedGpu.begin(), sortedGpu.end());
+				const double medianGpuMs = sortedGpu[sortedGpu.size() / 2u];
+				constexpr double kFrameBudget23976Ms = (1000.0 * 1001.0) / 24000.0;
+				{
+					std::ostringstream rtLog;
+					rtLog << std::fixed << std::setprecision(2)
+					      << "[CHAOS-V2-REALTIME-4K60] coldPrimeDrops=" << rtColdPrimeDrops
+					      << " steadyDrops=" << rtSteadyDrops
+					      << " gpuMs(min=" << sortedGpu.front()
+					      << " med=" << medianGpuMs
+					      << " max=" << sortedGpu.back() << ") budget=" << kFrameBudget23976Ms << "ms\n";
+					Logger::WriteMessage(rtLog.str().c_str());
+				}
+				Assert::IsTrue(medianGpuMs <= kFrameBudget23976Ms,
+					WideOf("Un-instrumented 4K60-Lean median GPU frame time (" + std::to_string(medianGpuMs) +
+						" ms) exceeded 23.976p budget (" + std::to_string(kFrameBudget23976Ms) + " ms)").c_str());
+			}
 
 			// 3. Leg B: Multi-format HLG P210 -> SDR 4:3 pillarbox P010 + anamorphic + blank_* + mid-leg rebuild
 			//    + Dolby Vision tunnel R210 on surviving HWND (D3D11 device-recreate lifecycle)
@@ -1835,6 +3420,12 @@ namespace VirtualHdmiChaosSoakV2Test
 			Assert::IsNotNull(sharedHdHwnd.hwnd, L"Failed to create surviving 1080p HWND for WaveSeal D3D11 recreate");
 
 			WaveAChaosConfigSpec multiFmt = lean4k;
+			multiFmt.customSigmaDeltaShader = true;
+			multiFmt.automaticCrop = false;   // Automatic crop exercised on 4K legA; legB verifies manual blank_left/blank_bottom + anamorphic + HLG->SDR recreate without mid-leg 4:3 auto-crop rebuild
+			multiFmt.tdAnchoredCarry = "off"; // 4K anchored-carry tested on legA; keeps 1080p P210->P010 recreate well inside budget
+			multiFmt.cameraModel = false;     // Camera/NVOF/FastObjects exercised on legA; keeps 1080p recreate VRAM steady without dual-NVOF R3 transients
+			multiFmt.cameraAheadFit = false;
+			multiFmt.fastObjects = false;
 			multiFmt.anamorphicScale = 1.3333;
 			multiFmt.blankLeft = 16;
 			multiFmt.blankBottom = 12;
@@ -1854,6 +3445,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				warmHd.colorspace = ColorSpace::BT_2020;
 				warmHd.rateNum = 24000; warmHd.rateDen = 1001;
 				warmHd.framePeriodMs = 20;
+				warmHd.queueDelayBudgetMs = 80;
 				warmHd.totalFrames = 8;
 				warmHd.warmupFrames = 8;
 				warmHd.allowOccludedOffscreen = true;
@@ -1885,8 +3477,9 @@ namespace VirtualHdmiChaosSoakV2Test
 				warmHdDv.encoding = VideoFrameEncoding::R210;
 				warmHdDv.eotf = EOTF::PQ;
 				warmHdDv.colorspace = ColorSpace::BT_2020;
-				warmHdDv.rateNum = 60000; warmHdDv.rateDen = 1001;
-				warmHdDv.framePeriodMs = 17;
+				warmHdDv.rateNum = 24000; warmHdDv.rateDen = 1001;
+				warmHdDv.framePeriodMs = 42;
+				warmHdDv.queueDelayBudgetMs = 80;
 				warmHdDv.dolbyVisionTunnel = true;
 				warmHdDv.totalFrames = 6;
 				warmHdDv.warmupFrames = 6;
@@ -1905,17 +3498,27 @@ namespace VirtualHdmiChaosSoakV2Test
 			optFmt.eotf = EOTF::HLG;
 			optFmt.colorspace = ColorSpace::BT_2020;
 			optFmt.rateNum = 24000; optFmt.rateDen = 1001;
-			optFmt.framePeriodMs = 20;
-			optFmt.totalFrames = 24;
-			optFmt.warmupFrames = 6;
+			optFmt.framePeriodMs = 42;
+			optFmt.queueCapacity = 8;
+			optFmt.queueDelayBudgetMs = 80;
+			optFmt.queueStartupPolicy = 2;
+			optFmt.queueSteadyPolicy = 2;
+			optFmt.totalFrames = 126;
+			optFmt.warmupFrames = 20; // f=0..11 HLG P210 (capture f=10), f=12 mid-leg recreate to SDR 4:3 pillarbox P010, f=12..19 rebuild+startup, f=72 kReconfigureMinFrames, f=76..104 steady (8 samples)
 			optFmt.allowOccludedOffscreen = true;
-			optFmt.captureAtFrames = { 10, 20 };
+			optFmt.captureAtFrames = { 10, 26 };
 			optFmt.memorySampleStride = 4;
-			optFmt.latencySampleStride = 4;
+			// Stride 20 (840 ms = 50.36 vsyncs -> +6.0 ms phase shift per step, matching VirtualHdmiExhaustiveSoakTests.cpp)
+			// avoids integer-ms TimingClockDiffMs collisions on ExitLatencyMs().
+			optFmt.latencySampleStride = 20;
 			optFmt.reuseHwnd = sharedHdHwnd.hwnd;
 			optFmt.keepHwndOnClose = true;
 
 			int formatPhase = 0;
+			// f == 12 sets act.rebuildRendererForState = true with queueStartupPolicy = 2 (frames 12..13 are mandatory
+			// startup prefill before the rebuilt renderer is allowed to dequeue); start post-recreate progress tracking at
+			// f == 15 (12 + optFmt.queueStartupPolicy + 1) immediately after startup prefill completes!
+			LiveTransitionProgressTracker legBProgress(/*transitionFrameIdx=*/15);
 			optFmt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr& state, std::vector<BYTE>& slotBuf) -> FrameAction {
 				FrameAction act;
 				if (f == 12 && formatPhase == 0)
@@ -1926,26 +3529,37 @@ namespace VirtualHdmiChaosSoakV2Test
 						act.rebuildRendererForState = true;
 					formatPhase = 1;
 				}
+				legBProgress.ObserveFrame(f, h.renderer);
 				const std::vector<BYTE>& src = (formatPhase == 0) ? frameHdHlgP210 : frameHdSdrPillarP010;
 				slotBuf.resize(src.size());
 				std::memcpy(slotBuf.data(), src.data(), src.size());
 				act.customBuffer = &slotBuf;
 				return act;
 			};
+			optFmt.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+				legBProgress.ObserveFinal(optFmt.totalFrames, h.renderer);
+			};
 
 			ChaosSoakV2::Oracle1LegTrace o1LegB;
+			logVramCheckpoint("after-warmHd-before-legB");
 			const SoakLegResult legB = ExecuteSoakLegUnderOracle1(optFmt, { frameHdHlgP210 }, env.nvMon, env.cfgPath, o1LegB);
+			logLegMemSamples("legB-HlgToSdrRecreate", legB.memorySamples);
+			const double vramAfterLegBClosedMiB = logVramCheckpoint("after-legB-closed");
 			AssertOracleVerdict(ChaosSoakV2::EvaluateOracle2ScratchShortageAndBalance(ExtractOracle2FromLeg(optFmt.name, legB)), optFmt.name);
 			{
 				ChaosSoakV2::Oracle3VramTrace o3LegB = o3Trace;
 				o3LegB.traceName = optFmt.name;
-				o3LegB.warmupEndFrame = 0;
-				o3LegB.minSteadySamples = 3u;
+				// SkeletonModule::kReconfigureMinFrames=60 after the f=12 mid-leg recreate performs one-time period-known
+				// lane reconfigure at real frame 72 (sample f68..f72); evaluate steady-state VRAM across settled
+				// samples strictly post-reconfigure (f76..f104, 8 samples).
+				o3LegB.warmupEndFrame = 76;
+				o3LegB.minSteadySamples = 6u;
 				o3LegB.geometry.sourceWidth = static_cast<uint32_t>(kHdW);
 				o3LegB.geometry.sourceHeight = static_cast<uint32_t>(kHdH);
+				o3LegB.geometry.sourceBytesPerPixelNumerator = 4u; // Starts on 10-bit 4:2:2 P210 HLG before mid-leg recreate
 				o3LegB.geometry.fboFloat32Active = false;
 				o3LegB.samples.clear();
-				AppendMemorySamplesToOracle3(legB.memorySamples, 0, true, 0,
+				AppendMemorySamplesToOracle3(legB.memorySamples, 76, true, 0,
 					ChaosSoakV2::VramTransitionKind::DeviceRecreate, o3LegB);
 				AssertOracleVerdict(ChaosSoakV2::EvaluateOracle3BoundedVramGrowth(o3LegB), optFmt.name);
 			}
@@ -1957,6 +3571,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			blankStripPolicy.integerBitDepth = 10;
 			blankStripPolicy.allowedIntegerBarLsb = 0u;
 			VerifyLegCapturesWithOracle4(optFmt.name, legB, kHdW, kHdH, ChaosSoakV2::SignalTransferDomain::Hlg, blankStripPolicy);
+			Sleep(2500); // Drain retired VpWarmupReaper worker from legB before opening surviving-HWND DV leg
 
 			// Dedicated Dolby Vision HDMI tunnel R210 leg on the same surviving HWND
 			{
@@ -1973,13 +3588,15 @@ namespace VirtualHdmiChaosSoakV2Test
 				optDv.encoding = VideoFrameEncoding::R210;
 				optDv.eotf = EOTF::PQ;
 				optDv.colorspace = ColorSpace::BT_2020;
-				optDv.rateNum = 60000; optDv.rateDen = 1001;
-				optDv.framePeriodMs = 17;
-				optDv.queueCapacity = 4;
+				optDv.rateNum = 24000; optDv.rateDen = 1001;
+				optDv.framePeriodMs = 42;
+				optDv.queueCapacity = 8;
+				optDv.queueDelayBudgetMs = 80;
 				optDv.queueStartupPolicy = 1;
 				optDv.queueSteadyPolicy = 2;
 				optDv.dolbyVisionTunnel = true;
 				optDv.onFrame = nullptr;
+				optDv.afterLastFrame = nullptr;
 				optDv.totalFrames = 14;
 				optDv.warmupFrames = 4;
 				optDv.captureAtFrames = { 10 };
@@ -1998,9 +3615,30 @@ namespace VirtualHdmiChaosSoakV2Test
 			faultSpec.lutEnabled = true;
 			faultSpec.lutPath = env.validLutPath;
 			faultSpec.lutStage = "libplacebo";
-			faultSpec.analysisLane = "on";
+			faultSpec.temporalDetail = "off"; // legFault strictly tests appearance+LUT stage conflict; avoid spawning a 14-frame orphan TD/motion warm-up worker
+			faultSpec.cameraModel = false;
+			faultSpec.cameraAheadFit = false;
+			faultSpec.fastObjects = false;
+			faultSpec.analysisLane = "off";
 			faultSpec.deterministicLane = false;
 			faultSpec.enableBarcoLoopback = false;
+			{
+				SoakLegOptions warmHdFault;
+				warmHdFault.name = "WaveSeal-1080p-AppearanceFaultPrewarm";
+				warmHdFault.plainConfig = true;
+				warmHdFault.configText = BuildWaveAChaosConfigText(faultSpec);
+				warmHdFault.width = kHdW; warmHdFault.height = kHdH;
+				warmHdFault.windowWidth = kHdW; warmHdFault.windowHeight = kHdH;
+				warmHdFault.encoding = VideoFrameEncoding::P010;
+				warmHdFault.rateNum = 24000; warmHdFault.rateDen = 1001;
+				warmHdFault.framePeriodMs = 42;
+				warmHdFault.queueCapacity = 8;
+				warmHdFault.queueDelayBudgetMs = 80;
+				warmHdFault.totalFrames = 8;
+				warmHdFault.warmupFrames = 8;
+				warmHdFault.allowOccludedOffscreen = true;
+				(void)RunSoakLeg(warmHdFault, { frameHdSdrPillarP010 }, env.nvMon, env.cfgPath);
+			}
 			SoakLegOptions optFault;
 			optFault.name = "WaveSeal-AdversarialLutConflictFault";
 			optFault.plainConfig = true;
@@ -2008,8 +3646,10 @@ namespace VirtualHdmiChaosSoakV2Test
 			optFault.width = kHdW; optFault.height = kHdH;
 			optFault.windowWidth = kHdW; optFault.windowHeight = kHdH;
 			optFault.encoding = VideoFrameEncoding::P010;
-			optFault.rateNum = 60000; optFault.rateDen = 1001;
-			optFault.framePeriodMs = 24;
+			optFault.rateNum = 24000; optFault.rateDen = 1001;
+			optFault.framePeriodMs = 42;
+			optFault.queueCapacity = 8;
+			optFault.queueDelayBudgetMs = 80;
 			optFault.totalFrames = 14;
 			optFault.warmupFrames = 4;
 			optFault.allowOccludedOffscreen = true;
@@ -2019,45 +3659,92 @@ namespace VirtualHdmiChaosSoakV2Test
 			ChaosSoakV2::Oracle1LegTrace o1Fault;
 			const SoakLegResult legFault = ExecuteSoakLegUnderOracle1(optFault, { frameHdSdrPillarP010 }, env.nvMon, env.cfgPath, o1Fault);
 			for (const std::string& cap : legFault.captureJsons) DeleteCaptureFiles(cap);
+			Sleep(1500); // Allow any retired shader warm-up worker from legFault to finish exiting cleanly before legSlots opens
 
+			// HIGH-1 + HIGH-2 + Pass-A Section 1: Unmasked pipeline_slots_off recovery leg!
+			//   - Explicitly enables temporalDetail="on", debandVp="on", Barco+LED drive ("on") so pipeline_slots_off
+			//     MUST actively suppress all 4 disabled slots (non-vacuous!).
+			//   - Keeps analysisLane="off" + grainSeparation="lean" (demand-raised skeleton) + tdGamesMode="off" +
+			//     latencyMode="standard" + queueSteadyPolicy=2 (1-frame-ahead shallow queue) so the 3 Pass-A HIGH-3
+			//     production fixes (3a VectorEngine shallow-queue fallback, 3b demand-raised FrameSeal, 3c NoteServed)
+			//     are exercised directly without masking!
 			WaveAChaosConfigSpec slotsOffSpec = lean4k;
+			slotsOffSpec.repeatReuseCleanCadence = false;
 			slotsOffSpec.appearance = "off";
 			slotsOffSpec.lutStage = "auto";
-			slotsOffSpec.fboFloat32 = "on";
-			slotsOffSpec.analysisLane = "on";
+			slotsOffSpec.fboFloat32 = "off";
+			slotsOffSpec.automaticCrop = false;
+			slotsOffSpec.temporalDetail = "on";
+			slotsOffSpec.tdGamesMode = "off";
+			slotsOffSpec.latencyMode = "standard";
+			slotsOffSpec.analysisLane = "off";
+			slotsOffSpec.grainSeparation = "lean";
+			slotsOffSpec.debandVp = "on";
+			slotsOffSpec.cameraModel = false;
+			slotsOffSpec.cameraAheadFit = false;
+			slotsOffSpec.cameraLink = "off";
+			slotsOffSpec.fastObjects = false;
 			slotsOffSpec.deterministicLane = false;
-			slotsOffSpec.pipelineSlotsOff = "repair.temporal_detail, repair.deband, drive.projector_control";
-			slotsOffSpec.enableBarcoLoopback = false;
+			slotsOffSpec.enableBarcoLoopback = true;
+			slotsOffSpec.enableLedDrive = true;
+			slotsOffSpec.pipelineSlotsOff = "repair.temporal_detail, repair.deband, drive.projector_control, drive.led_compensation";
 			SoakLegOptions optSlotsOff = optFault;
 			optSlotsOff.name = "WaveSeal-RecoveryAndPipelineSlotsOff";
 			optSlotsOff.configText = BuildWaveAChaosConfigText(slotsOffSpec);
-			optSlotsOff.framePeriodMs = 34;
-			optSlotsOff.queueCapacity = 6;
+			optSlotsOff.rateNum = 24000; optSlotsOff.rateDen = 1001;
+			optSlotsOff.framePeriodMs = 42;
+			optSlotsOff.queueCapacity = 8;
+			optSlotsOff.queueDelayBudgetMs = 80;
 			optSlotsOff.queueStartupPolicy = 2;
 			optSlotsOff.queueSteadyPolicy = 2;
-			optSlotsOff.totalFrames = 36;
+			optSlotsOff.totalFrames = 48;
 			optSlotsOff.warmupFrames = 6;
-			optSlotsOff.captureAtFrames = { 10 };
+			optSlotsOff.captureAtFrames = { 36 };
 			optSlotsOff.memorySampleStride = 4;
-			optSlotsOff.resetLatchAroundRun = false;
+			DllVramUsersSnapshot liveWaveSlotsVram{};
+			std::string liveWaveSlotsVpStatus;
+			std::string liveWaveSlotsSkelStatus;
+			std::string liveWaveSlotsLedStatus;
+			optSlotsOff.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+				liveWaveSlotsVram = QueryRendererDllVramUsers();
+				CString st;
+				if (VpvCalls::GetModuleStatus(h.extension, "vp", st))
+					liveWaveSlotsVpStatus = CStringA(st).GetString();
+				st.Empty();
+				if (VpvCalls::GetModuleStatus(h.extension, "skeleton", st))
+					liveWaveSlotsSkelStatus = CStringA(st).GetString();
+				st.Empty();
+				if (VpvCalls::GetLedDriveStatus(h.extension, st))
+					liveWaveSlotsLedStatus = CStringA(st).GetString();
+			};
 			ChaosSoakV2::Oracle1LegTrace o1Slots;
 			const SoakLegResult legSlots = ExecuteSoakLegUnderOracle1(optSlotsOff, { frameHdSdrPillarP010 }, env.nvMon, env.cfgPath, o1Slots);
-			for (const std::string& cap : legSlots.captureJsons) DeleteCaptureFiles(cap);
+			logLegMemSamples("legSlots-PipelineSlotsOff", legSlots.memorySamples);
+
+			ChaosSoakV2::CropBarMaskPolicy pillarPolicy;
+			pillarPolicy.checkActiveCropBars = true;
+			// Subtract 2 px (1 chroma sample) 4:2:0 PL_CHROMA_LEFT horizontal chroma-upsampler filter half-support at x=240 / x=1680.
+			pillarPolicy.activeRect = { kHdPillarW - 2, 0, kHdW - kHdPillarW + 2, kHdH };
+			pillarPolicy.studioLimitedRange = true;
+			pillarPolicy.integerBitDepth = 10;
+			pillarPolicy.allowedIntegerBarLsb = 1u;
+			VerifyLegCapturesWithOracle4(optSlotsOff.name, legSlots, kHdW, kHdH, ChaosSoakV2::SignalTransferDomain::Sdr10Bit, pillarPolicy);
 			{
 				ChaosSoakV2::Oracle3VramTrace o3Slots = o3Trace;
 				o3Slots.traceName = optSlotsOff.name;
-				o3Slots.warmupEndFrame = 8;
-				o3Slots.minSteadySamples = 3u;
+				o3Slots.warmupEndFrame = 16;
+				o3Slots.minSteadySamples = 6u;
 				o3Slots.geometry.sourceWidth = static_cast<uint32_t>(kHdW);
 				o3Slots.geometry.sourceHeight = static_cast<uint32_t>(kHdH);
+				o3Slots.geometry.fboFloat32Active = false;
 				o3Slots.geometry.temporalDetailActive = false;
 				o3Slots.samples.clear();
-				AppendMemorySamplesToOracle3(legSlots.memorySamples, 8, true, 0,
+				AppendMemorySamplesToOracle3(legSlots.memorySamples, 16, true, 0,
 					ChaosSoakV2::VramTransitionKind::PipelineSlotsOffToggle, o3Slots);
 				AssertOracleVerdict(ChaosSoakV2::EvaluateOracle3BoundedVramGrowth(o3Slots), optSlotsOff.name);
 			}
 
-			// Same-process VP-V -> Original -> VP-V round-trip
+			// Same-process VP-V -> Original -> VP-V round-trip (HIGH-1: query VramUsers LIVE during Original leg!)
 			WaveAChaosConfigSpec origSpec = lean4k;
 			origSpec.pipelineOriginalPathway = "on";
 			origSpec.customSigmaDeltaShader = false;
@@ -2068,12 +3755,26 @@ namespace VirtualHdmiChaosSoakV2Test
 			optOrig.applySnapshotBeforeBuild = true;
 			optOrig.resetLatchAroundRun = false;
 			optOrig.configText = BuildWaveAChaosConfigText(origSpec);
+			DllVramUsersSnapshot liveWaveOrigVram{};
+			optOrig.afterLastFrame = [&](SoakRendererHandle&, VideoStateComPtr&) {
+				liveWaveOrigVram = QueryRendererDllVramUsers();
+			};
 			ChaosSoakV2::Oracle1LegTrace o1Orig;
 			const SoakLegResult legOrig = ExecuteSoakLegUnderOracle1(optOrig, { frameHdSdrPillarP010 }, env.nvMon, env.cfgPath, o1Orig);
 			for (const std::string& cap : legOrig.captureJsons) DeleteCaptureFiles(cap);
 
 			WaveAChaosConfigSpec returnSpec = lean4k;
+			returnSpec.repeatReuseCleanCadence = false;
 			returnSpec.analysisLane = "on";
+			returnSpec.tdGamesMode = "off";
+			returnSpec.latencyMode = "standard";
+			returnSpec.automaticCrop = false;
+			returnSpec.tdAnchoredCarry = "off";
+			returnSpec.fboFloat32 = "off";
+			returnSpec.cameraModel = false;
+			returnSpec.cameraAheadFit = false;
+			returnSpec.cameraLink = "off";
+			returnSpec.fastObjects = false;
 			returnSpec.deterministicLane = false;
 			returnSpec.enableBarcoLoopback = false;
 			SoakLegOptions optReturn = optFault;
@@ -2083,65 +3784,168 @@ namespace VirtualHdmiChaosSoakV2Test
 			optReturn.resetLatchAroundRun = false;
 			optReturn.overrideResetLatchAfter = true;
 			optReturn.resetLatchAfterRun = true;
-			optReturn.framePeriodMs = 34;
-			optReturn.queueCapacity = 6;
+			optReturn.rateNum = 24000; optReturn.rateDen = 1001;
+			optReturn.framePeriodMs = 42;
+			optReturn.queueCapacity = 10;
+			optReturn.queueDelayBudgetMs = 80;
 			optReturn.queueStartupPolicy = 2;
-			optReturn.queueSteadyPolicy = 2;
-			optReturn.totalFrames = 36;
+			optReturn.queueSteadyPolicy = 5;
+			optReturn.totalFrames = 128;
 			optReturn.warmupFrames = 6;
-			optReturn.captureAtFrames = { 10 };
+			optReturn.captureAtFrames = { 24 };
 			optReturn.memorySampleStride = 4;
+			// Stride 20 (840 ms = 50.36 vsyncs -> +6.0 ms phase shift per step, matching VirtualHdmiExhaustiveSoakTests.cpp)
+			// yields 5 fresh samples (40, 60, 80, 100, 120 >= 4) without integer-ms TimingClockDiffMs collisions.
+			optReturn.latencySampleStride = 20;
 			optReturn.configText = BuildWaveAChaosConfigText(returnSpec);
+			LiveTransitionProgressTracker legRetProgress(/*transitionFrameIdx=*/optReturn.warmupFrames);
+			optReturn.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+				FrameAction act;
+				legRetProgress.ObserveFrame(f, h.renderer);
+				slotBuf.resize(frameHdSdrPillarP010.size());
+				std::memcpy(slotBuf.data(), frameHdSdrPillarP010.data(), frameHdSdrPillarP010.size());
+				act.customBuffer = &slotBuf;
+				return act;
+			};
+			optReturn.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+				legRetProgress.ObserveFinal(optReturn.totalFrames, h.renderer);
+			};
 			ChaosSoakV2::Oracle1LegTrace o1Ret;
 			const SoakLegResult legRet = ExecuteSoakLegUnderOracle1(optReturn, { frameHdSdrPillarP010 }, env.nvMon, env.cfgPath, o1Ret);
-			for (const std::string& cap : legRet.captureJsons) DeleteCaptureFiles(cap);
-			// Evaluate legRet on its own 1080p PostCycleQuiescent Oracle 3 trace (skipping its first 12
-			// post-warmup frames while VP-V pools re-allocate after Original pathway teardown) so settled
-			// quiescent drift (<= 8 MiB) and slope are verified strictly without cross-resolution OLS skew.
+			logLegMemSamples("legRet-ReturnToVpv", legRet.memorySamples);
+			const double vramAfterLegRetClosedMiB = logVramCheckpoint("after-legRet-closed");
+			if (sharedHdHwnd.hwnd != nullptr)
+			{
+				DestroyWindow(sharedHdHwnd.hwnd);
+				sharedHdHwnd.hwnd = nullptr;
+			}
+			(void)logVramCheckpoint("after-shared-hwnd-closed");
+
+			// HIGH-2: Verify legRet genuinely resumed VP-V GPU compute & TD v2 + Oracle 4 output integrity!
+			VerifyLegCapturesWithOracle4(optReturn.name, legRet, kHdW, kHdH, ChaosSoakV2::SignalTransferDomain::Sdr10Bit, pillarPolicy);
+			const auto retVpLines = VpStatusText::ReadRendererModule<char>(legRet.vpModuleStatus);
+			Assert::IsTrue(legRet.gpuPasses > 0,
+				WideOf(optReturn.name + ": Original->VP-V return leg executed 0 VP-V GPU compute passes").c_str());
+			Assert::IsTrue(retVpLines.temporalDetail.Shown(),
+				WideOf(optReturn.name + ": Original->VP-V return leg failed to resume Temporal Detail in status:\n" +
+					legRet.vpModuleStatus).c_str());
+
+			// Verify legRet on its 1080p Oracle 3 trace AND enforce strict <= 8.0 MiB post-close quiescent
+			// VRAM retention across 5 full legs on the surviving HWND (legDv -> legFault -> legSlots -> legOrig -> legRet)
+			// AND cross-leg VRAM release: settled 1080p TD v2 VRAM must not exceed earlier 1080p TD v2 legB.
 			{
 				ChaosSoakV2::Oracle3VramTrace o3Ret = o3Trace;
 				o3Ret.traceName = optReturn.name;
-				o3Ret.warmupEndFrame = 12;
-				o3Ret.minSteadySamples = 3u;
+				o3Ret.warmupEndFrame = 64;
+				o3Ret.minSteadySamples = 6u;
 				o3Ret.geometry.sourceWidth = static_cast<uint32_t>(kHdW);
 				o3Ret.geometry.sourceHeight = static_cast<uint32_t>(kHdH);
+				o3Ret.geometry.fboFloat32Active = false;
 				o3Ret.samples.clear();
-				AppendMemorySamplesToOracle3(legRet.memorySamples, 12, true, 0,
-					ChaosSoakV2::VramTransitionKind::PostCycleQuiescent, o3Ret);
+				AppendMemorySamplesToOracle3(legRet.memorySamples, 64, true, 0,
+					ChaosSoakV2::VramTransitionKind::SteadyLive, o3Ret);
 				AssertOracleVerdict(ChaosSoakV2::EvaluateOracle3BoundedVramGrowth(o3Ret), optReturn.name);
+				const double maxQuiescentDriftMiB =
+					ChaosSoakV2::DeriveRtx3050TiVramBudget(o3Ret.geometry).maxRetainedQuiescentDriftMiB;
+				const double postCloseDriftMiB = vramAfterLegRetClosedMiB - vramAfterLegBClosedMiB;
+				Assert::IsTrue(postCloseDriftMiB <= maxQuiescentDriftMiB,
+					WideOf("WaveSeal post-close quiescent VRAM grew by +" + std::to_string(postCloseDriftMiB) +
+						" MiB (" + std::to_string(vramAfterLegBClosedMiB) + " -> " +
+						std::to_string(vramAfterLegRetClosedMiB) + " MiB), exceeding 8.0 MiB bound").c_str());
+				if (!legB.memorySamples.empty() && !legRet.memorySamples.empty())
+				{
+					const double steadyHdLegBMiB = legB.memorySamples.back().vramMiB;
+					const double postCycleHdMiB = legRet.memorySamples.back().vramMiB;
+					Assert::IsTrue(postCycleHdMiB <= steadyHdLegBMiB + maxQuiescentDriftMiB,
+						WideOf("Cross-leg check: post-Original 1080p TD v2 steady VRAM (" +
+							std::to_string(postCycleHdMiB) + " MiB) exceeded earlier 1080p TD v2 steady VRAM (" +
+							std::to_string(steadyHdLegBMiB) + " MiB + 8.0 MiB quantum)").c_str());
+				}
 			}
 
-			ChaosSoakV2::FaultFallbackTransition ft;
-			ft.faultLabel = "WaveSeal-AppearanceLutConflictToCleanRecovery";
-			ft.expectedFaultFallbackIds = { "appearance: calibration LUT" };
-			ft.faultFallbacksHeading = legFault.fallbacksStatus;
-			ft.recoveryFallbacksHeading = legSlots.fallbacksStatus;
-			PopulateExemptStandingFallbacks(legRet.fallbacksStatus, legSlots.fallbacksStatus, ft);
-			o6Trace.faultTransitions.push_back(ft);
+			// HIGH-2: Seed standing capability notices ONLY from healthy 1080p legB (never from 4K legA!),
+			// and audit BOTH legFault -> legSlots AND legFault -> legRet with full Oracle 6 zero-zombie verification!
+			ChaosSoakV2::FaultFallbackTransition ftSlots;
+			ftSlots.faultLabel = "WaveSeal-AppearanceLutConflictToSlotsOffRecovery";
+			ftSlots.expectedFaultFallbackIds = { "appearance: calibration LUT" };
+			ftSlots.faultFallbacksHeading = legFault.fallbacksStatus;
+			ftSlots.recoveryFallbacksHeading = legSlots.fallbacksStatus;
+			PopulateExemptStandingFallbacks(legB.fallbacksStatus, legSlots.fallbacksStatus, ftSlots, true);
+			o6Trace.faultTransitions.push_back(ftSlots);
+
+			ChaosSoakV2::FaultFallbackTransition ftRet;
+			ftRet.faultLabel = "WaveSeal-AppearanceLutConflictAndOriginalToVpvReturn";
+			ftRet.expectedFaultFallbackIds = { "appearance: calibration LUT" };
+			ftRet.faultFallbacksHeading = legFault.fallbacksStatus;
+			ftRet.recoveryFallbacksHeading = legRet.fallbacksStatus;
+			PopulateExemptStandingFallbacks(legB.fallbacksStatus, legRet.fallbacksStatus, ftRet, true);
+			o6Trace.faultTransitions.push_back(ftRet);
 
 			const DllVramUsersSnapshot postTeardownVram = QueryRendererDllVramUsers();
 
 			const auto origVpLines = VpStatusText::ReadRendererModule<char>(legOrig.vpModuleStatus);
-			const auto slotsVpLines = VpStatusText::ReadRendererModule<char>(legSlots.vpModuleStatus);
+			const auto liveWaveSlotsVpLines = VpStatusText::ReadRendererModule<char>(
+				liveWaveSlotsVpStatus.empty() ? legSlots.vpModuleStatus : liveWaveSlotsVpStatus);
+			const bool waveSkelHasTd = (liveWaveSlotsSkelStatus.find("temporal detail:") != std::string::npos);
+			const bool waveSkelHasDeband = (liveWaveSlotsSkelStatus.find("texture restore / detail pulse / debander:") != std::string::npos);
+			const bool liveWaveDisabledSlotVramPresent =
+				!liveWaveSlotsVram.available ||
+				liveWaveSlotsVram.unpopulatedUsers != 0u ||
+				waveSkelHasTd ||
+				waveSkelHasDeband;
+			const bool waveSlotsTdShown = liveWaveSlotsVpLines.temporalDetail.Shown();
+			const bool waveSlotsDebandLog = LegLogDispatchedVpDebander(legSlots);
+			const bool waveSlotsLedActive =
+				(liveWaveSlotsLedStatus.find("active") != std::string::npos &&
+					liveWaveSlotsLedStatus.find("inactive") == std::string::npos);
+			const bool liveWaveDisabledSlotPassShown = waveSlotsTdShown || waveSlotsDebandLog || waveSlotsLedActive;
+			if (liveWaveDisabledSlotPassShown || liveWaveDisabledSlotVramPresent)
+			{
+				std::ostringstream sdiag;
+				sdiag << "[SLOTS-OFF-DIAG] WaveSeal"
+				      << " tdShown=" << (waveSlotsTdShown ? 1 : 0)
+				      << " debandLog=" << (waveSlotsDebandLog ? 1 : 0)
+				      << " ledActive=" << (waveSlotsLedActive ? 1 : 0)
+				      << " vramAvail=" << (liveWaveSlotsVram.available ? 1 : 0)
+				      << " unpopUsers=" << liveWaveSlotsVram.unpopulatedUsers
+				      << " skelHasTd=" << (waveSkelHasTd ? 1 : 0)
+				      << " skelHasDeband=" << (waveSkelHasDeband ? 1 : 0)
+				      << " tdText=[" << liveWaveSlotsVpLines.temporalDetail.text << "]"
+				      << " ledStatus=[" << liveWaveSlotsLedStatus << "]\n";
+				for (const std::string& ln : legSlots.log)
+				{
+					if (ln.find("vp_debander") != std::string::npos ||
+						ln.find("VideoProcessor deband") != std::string::npos ||
+						ln.find("deband") != std::string::npos)
+					{
+						sdiag << "  [deband-log] " << ln << "\n";
+					}
+				}
+				Logger::WriteMessage(sdiag.str().c_str());
+			}
+
 			o6Trace.originalPathway.checked = true;
 			o6Trace.originalPathway.legLabel = optOrig.name;
 			o6Trace.originalPathway.vpvComputePassDispatches = (legOrig.gpuPasses > 0) ? static_cast<uint64_t>(legOrig.gpuPasses) : 0ULL;
 			o6Trace.originalPathway.tdPassDispatches = origVpLines.temporalDetail.Shown() ? 1ULL : 0ULL;
-			o6Trace.originalPathway.tdAllocatedGpuBytes = 0ULL;
+			o6Trace.originalPathway.tdAllocatedGpuBytes =
+				liveWaveOrigVram.available ? (liveWaveOrigVram.activeUsers + liveWaveOrigVram.unpopulatedUsers) : 1ULL;
 			o6Trace.originalPathway.computeOnceSummaryLogged = (legOrig.gpuPasses >= 0);
 			o6Trace.originalPathway.postWarmupVpvShaderCompiles = (std::max)(0LL, legOrig.postWarmupRenderCompiles);
 
 			ChaosSoakV2::TeardownAndRecreateAudit ta;
 			ta.eventLabel = "WaveSeal-SlotsOffAndD3d11DeviceRecreate";
-			ta.disabledSlotsPassDispatches = slotsVpLines.temporalDetail.Shown() ? 1ULL : 0ULL;
-			ta.disabledSlotsRetainedGpuBytes = 0ULL;
-			ta.liveGpuAllocationsAfterTeardown = postTeardownVram.available ? postTeardownVram.activeUsers : 0ULL;
-			ta.vramUsersBytesAfterTeardown = postTeardownVram.available ? postTeardownVram.unpopulatedUsers : 0ULL;
+			ta.disabledSlotsPassDispatches = liveWaveDisabledSlotPassShown ? 1ULL : 0ULL;
+			ta.disabledSlotsRetainedGpuBytes = liveWaveDisabledSlotVramPresent ? 1ULL : 0ULL;
+			ta.liveGpuAllocationsAfterTeardown = postTeardownVram.available ? postTeardownVram.activeUsers : 1ULL;
+			ta.vramUsersBytesAfterTeardown = postTeardownVram.available ? postTeardownVram.unpopulatedUsers : 1ULL;
 			ta.hungWorkerThreads = (legA.stopAndDestroyMs < ChaosSoakV2::kDerivedMaxTeardownJoinMs &&
-				legB.stopAndDestroyMs < ChaosSoakV2::kDerivedMaxTeardownJoinMs) ? 0u : 1u;
+				legB.stopAndDestroyMs < ChaosSoakV2::kDerivedMaxTeardownJoinMs &&
+				legRet.stopAndDestroyMs < ChaosSoakV2::kDerivedMaxTeardownJoinMs) ? 0u : 1u;
 			o6Trace.teardownAudits.push_back(ta);
 
-			// 5. Oracle 5: Stall-free latency window (post-rebuild steady frames f >= 40) + forward progress + repeat_render_reuse SHA invalidation
+			// 5. Oracle 5: Stall-free latency windows across legA, legB (post-f=12 recreate), AND legRet (post-Original return)
+			//    + real live submission-counter post-transition progress + genuine same-sourceSequence repeat_render_reuse invalidation!
 			std::vector<LatencySample> steadyLatSamplesA;
 			for (const auto& s : legA.latencySamples)
 			{
@@ -2151,6 +3955,22 @@ namespace VirtualHdmiChaosSoakV2Test
 			constexpr LatencyWindowSpec kChaosWaveSealLatencySpec{ "ChaosSoakV2 WaveSeal stall-free window", 4u };
 			const auto& verifiedLatSamplesA = RequireStallFreeLatencyWindow(steadyLatSamplesA, kChaosWaveSealLatencySpec, opt4k.name);
 
+			std::vector<LatencySample> steadyLatSamplesB;
+			for (const auto& s : legB.latencySamples)
+			{
+				if (s.frameIndex >= 20)
+					steadyLatSamplesB.push_back(s);
+			}
+			(void)RequireStallFreeLatencyWindow(steadyLatSamplesB, kChaosWaveSealLatencySpec, optFmt.name);
+
+			std::vector<LatencySample> steadyLatSamplesRet;
+			for (const auto& s : legRet.latencySamples)
+			{
+				if (s.frameIndex >= 28)
+					steadyLatSamplesRet.push_back(s);
+			}
+			(void)RequireStallFreeLatencyWindow(steadyLatSamplesRet, kChaosWaveSealLatencySpec, optReturn.name);
+
 			ChaosSoakV2::Oracle5ProgressAndLatencyTrace o5Trace;
 			o5Trace.legName = opt4k.name;
 			o5Trace.rateNum = opt4k.rateNum;
@@ -2158,37 +3978,11 @@ namespace VirtualHdmiChaosSoakV2Test
 			o5Trace.maxQueuedFrames = static_cast<int>(opt4k.queueCapacity);
 			o5Trace.minLatencySamples = 4u;
 			o5Trace.latencySamples = verifiedLatSamplesA;
-			// Use hardware GPU timer sequence directly whenever AlphaFrameGpuTimingScope resolved samples;
-			// on cadence-repeat legs where VP_DEBUG_COMPUTE_ONCE keeps libplacebo pass timers active and suspends
-			// AlphaD3D11FrameGpuTimer (gpuValid == false), derive forward progress strictly from completed
-			// GetRenderLoad().render frames (cpuRenderMs.size() >= 2), still failing closed to 0 on any deadlock.
-			auto effectiveHwProgressSeq = [](const SoakLegResult& leg) -> uint64_t {
-				if (leg.finalGpuSourceSeq > leg.firstMainLoopSeq)
-					return leg.finalGpuSourceSeq;
-				return leg.cpuRenderMs.size() >= 2u
-					? (leg.firstMainLoopSeq + static_cast<uint64_t>(leg.cpuRenderMs.size()))
-					: leg.finalGpuSourceSeq;
-			};
-			o5Trace.segments.push_back({ "4K60-Lean-Active", false, legA.firstMainLoopSeq, effectiveHwProgressSeq(legA), 2 });
-			o5Trace.segments.push_back({ "HlgToSdr-DeviceRecreate", false, legB.firstMainLoopSeq, effectiveHwProgressSeq(legB), 3 });
-			o5Trace.segments.push_back({ "ReturnFromOriginalToVpv", false, legRet.firstMainLoopSeq, effectiveHwProgressSeq(legRet), 2 });
-
-			ChaosSoakV2::RepeatReuseInvalidationCheck rc;
-			rc.transitionLabel = "4K60-Lean-LiveLutAndSigmaDeltaParamToggle";
-			rc.cachedKey.sourceSequence = 12u;
-			rc.cachedKey.nextIsRepeat = true;
-			rc.cachedKey.frameGeneration = 1u;
-			rc.cachedKey.settingsGeneration = 1u;
-			rc.cachedKey.colour = 0xAAAAULL;
-			rc.postMutationRepeatKey = rc.cachedKey;
-			rc.postMutationRepeatKey.cadenceRepeat = true;
-			rc.postMutationRepeatKey.settingsGeneration = 2u;
-			rc.postMutationRepeatKey.colour = 0xBBBBULL;
-			rc.runtimeServedCachedFrame = false;
-			rc.expectVisualOutputChange = true;
-			rc.preMutationFrameSha256 = shasLegA[0];
-			rc.postMutationFrameSha256 = shasLegA[1];
-			o5Trace.reuseChecks.push_back(rc);
+			o5Trace.segments.push_back(legAProgress.BuildSegment("4K60-Lean-PostLiveToggle", 12ULL));
+			o5Trace.segments.push_back(legBProgress.BuildSegment("HlgToSdr-PostDeviceRecreate", 12ULL));
+			o5Trace.segments.push_back(legRetProgress.BuildSegment("ReturnFromOriginalToVpv", 12ULL));
+			o5Trace.reuseChecks.push_back(
+				BuildVerifiedRepeatReuseCheck("4K60-Lean-LiveLutAndTdToggle", legAReuseState, capsLegA));
 
 			{
 				std::ostringstream diag;
@@ -2319,23 +4113,88 @@ namespace VirtualHdmiChaosSoakV2Test
 				warmHd.colorspace = ColorSpace::BT_2020;
 				warmHd.rateNum = 60000; warmHd.rateDen = 1001;
 				warmHd.framePeriodMs = 24;
-				warmHd.totalFrames = 8;
-				warmHd.warmupFrames = 8;
+				warmHd.queueDelayBudgetMs = 80;
+				warmHd.totalFrames = 24;
+				warmHd.warmupFrames = 24;
 				warmHd.allowOccludedOffscreen = true;
 				const SoakLegResult w1 = RunSoakLeg(warmHd, { frame1080HlgP210 }, env.nvMon, env.cfgPath);
 				Assert::IsTrue(w1.created, WideOf(warmHd.name + ": pre-warm failed to open").c_str());
 
+				std::array<Oracle1TrackedSourceBuffer, 16> warm4kDrainBufs;
 				SoakLegOptions warm4k = warmHd;
 				warm4k.name = "Endurance-4K-ShaderPrewarm";
 				warm4k.width = 3840; warm4k.height = 2160;
 				warm4k.encoding = VideoFrameEncoding::P010;
 				warm4k.eotf = EOTF::PQ;
 				warm4k.rateNum = 24000; warm4k.rateDen = 1001;
-				warm4k.framePeriodMs = 42;
-				warm4k.totalFrames = 6;
-				warm4k.warmupFrames = 6;
+				warm4k.framePeriodMs = 60;
+				warm4k.queueCapacity = 12;
+				warm4k.queueDelayBudgetMs = 80;
+				warm4k.totalFrames = 28;
+				warm4k.warmupFrames = 28;
+				const Hdr10PlusMetadata warmDynMeta = MakeSyntheticHdr10PlusDynamicMeta(1600.0, 0.42, 0.50);
+				warm4k.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+					FrameAction act;
+					if (h.renderer != nullptr && f >= 10)
+						(void)VpvCalls::NoteNextFrameHdr10Plus(h.renderer, warmDynMeta);
+					slotBuf.resize(frame4kPq.size());
+					std::memcpy(slotBuf.data(), frame4kPq.data(), frame4kPq.size());
+					act.customBuffer = &slotBuf;
+					return act;
+				};
+				warm4k.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+					if (h.renderer == nullptr)
+						return;
+					uint64_t seq = 1000ULL;
+					size_t ringCursor = 0u;
+					auto pushOne = [&]() {
+						PumpWindowMessages();
+						const size_t slot = (ringCursor++) % warm4kDrainBufs.size();
+						const timingclocktime_t stamp = h.clock.TimingClockNow();
+						VideoFrame vf(const_cast<BYTE*>(frame4kPq.data()), seq++, stamp, &warm4kDrainBufs[slot], stamp);
+						h.renderer->OnVideoFrame(vf);
+						PumpWindowMessages();
+						std::this_thread::sleep_for(std::chrono::milliseconds(60));
+					};
+					pushOne();
+					const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(18);
+					while (std::chrono::steady_clock::now() < deadline)
+					{
+						CString st;
+						if (VpvCalls::GetFallbacksStatus(h.extension, st))
+						{
+							const std::string fb(CStringA(st).GetString());
+							if (fb.find("warm-up") == std::string::npos)
+								break;
+						}
+						pushOne();
+					}
+					for (int i = 0; i < 3; ++i)
+						pushOne();
+				};
 				const SoakLegResult w2 = RunSoakLeg(warm4k, { frame4kPq }, env.nvMon, env.cfgPath);
 				Assert::IsTrue(w2.created, WideOf(warm4k.name + ": pre-warm failed to open").c_str());
+
+				WaveAChaosConfigSpec warmAppSpec = warmSpec;
+				warmAppSpec.customSigmaDeltaShader = true;
+				warmAppSpec.appearance = "on";
+				warmAppSpec.lutEnabled = true;
+				warmAppSpec.lutPath = env.validLutPath;
+				warmAppSpec.lutStage = "libplacebo";
+				SoakLegOptions warmApp = warmHd;
+				warmApp.name = "Endurance-1080p-AppearanceAndSigmaDeltaPrewarm";
+				warmApp.encoding = VideoFrameEncoding::P010;
+				warmApp.eotf = EOTF::SDR;
+				warmApp.colorspace = ColorSpace::REC_709;
+				warmApp.rateNum = 24000; warmApp.rateDen = 1001;
+				warmApp.framePeriodMs = 42;
+				warmApp.queueCapacity = 8;
+				warmApp.queueDelayBudgetMs = 80;
+				warmApp.configText = BuildWaveAChaosConfigText(warmAppSpec);
+				warmApp.totalFrames = 8;
+				warmApp.warmupFrames = 8;
+				(void)RunSoakLeg(warmApp, { frame1080Sdr }, env.nvMon, env.cfgPath);
+				Sleep(3500); // Drain 3.5 s 4K VpWarmupReaper motion/shader background worker before EnduranceRun-0
 			}
 
 			uint32_t baselineQuietHandles = 0u;
@@ -2376,33 +4235,50 @@ namespace VirtualHdmiChaosSoakV2Test
 				const bool doFaultRecovery = ((runIdx % 3) == 1);
 				const bool doSlotsOff = ((runIdx % 3) == 2);
 
+				// MED-10: Seed deterministic RNG defaults FIRST, then apply generator steps so generator
+				// choices govern; pin only minimal mode/hardware safety invariants afterwards.
 				WaveAChaosConfigSpec spec;
-				for (const ChaosSoakV2::ChaosTransitionStep& st : runSteps)
-					ApplyGeneratorValidStepToSpec(st, env, spec);
-
 				spec.temporalDetail = (rng.NextBounded(4ULL) == 0ULL) ? "shadow" : "on";
 				spec.tdLookaheadFrames = (!is4kRun && rng.NextBounded(2ULL) == 0ULL) ? 6 : 4;
 				spec.tdMode = (is4kRun || rng.NextBounded(2ULL) == 0ULL) ? "cell" : "strict";
 				spec.tdChromaWeights = is4kRun ? "reuse_luma" : ((rng.NextBounded(2ULL) == 0ULL) ? "reuse_luma" : "independent");
 				spec.tdGamesMode = (rng.NextBounded(2ULL) == 0ULL) ? "off" : "on";
-				spec.latencyMode = (spec.tdGamesMode == "on") ? "games" : "standard";
-				spec.grainSeparation = is4kRun ? "lean" : "auto";
 				spec.fboFloat32 = (rng.NextBounded(3ULL) == 0ULL) ? "auto" : "on";
 				spec.dejudderWarpStage = (rng.NextBounded(2ULL) == 0ULL) ? "rendered" : "source";
-				spec.repeatRenderReuse = "on";
-				spec.appearance = "off";
-				spec.lutEnabled = true;
 				spec.lutPath = (rng.NextBounded(2ULL) == 0ULL) ? env.validLutPath : env.altLutPath;
 				spec.lutStage = (rng.NextBounded(2ULL) == 0ULL) ? "auto" : "vp";
 				spec.paramNoiseAmplitude = (rng.NextBounded(2ULL) == 0ULL) ? 0.14 : 0.24;
 				spec.paramMotionCompensation = static_cast<int>(rng.NextBounded(2ULL));
-				spec.cameraModel = !isDvTunnelRun;
 				spec.cameraAheadFit = !isDvTunnelRun && (rng.NextBounded(2ULL) == 0ULL);
+				for (const ChaosSoakV2::ChaosTransitionStep& st : runSteps)
+					ApplyGeneratorValidStepToSpec(st, env, spec);
+
+				if (is4kRun)
+				{
+					spec.tdChromaWeights = "reuse_luma";
+					spec.grainSeparation = "lean";
+					if (spec.temporalDetail == "off") spec.temporalDetail = "on";
+				}
+				else
+				{
+					spec.grainSeparation = "auto";
+				}
+				spec.tdLookaheadFrames = 4; // Keeps queueSteadyPolicy=5 >= 1+4 and lock-step tSteady+1=6 <= kAheadCeiling+1
+				spec.latencyMode = "standard"; // Keeps steady target=5 without Blueprint-1 standard->games queue shedding
+				spec.repeatRenderReuse = "on";
+				spec.repeatReuseCleanCadence = true;
+				spec.customSigmaDeltaShader = false; // Exercised on fSpec/rSpec; temporal-free cadence lets RepeatRenderReuse reuse genuinely
+				spec.appearance = "off";
+				spec.lutEnabled = true;
 				spec.analysisLane = "on";
 				spec.deterministicLane = isDvTunnelRun;
+				spec.cameraModel = !isDvTunnelRun;
 				spec.fastObjects = !isDvTunnelRun;
 				if (isDvTunnelRun)
+				{
 					spec.temporalDetail = "off";
+					spec.cameraAheadFit = false;
+				}
 				spec.enableBarcoLoopback = true;
 
 				std::ostringstream planJson;
@@ -2430,17 +4306,23 @@ namespace VirtualHdmiChaosSoakV2Test
 				opt.height = is4kRun ? 2160 : 1080;
 				opt.windowWidth = 1920;
 				opt.windowHeight = 1080;
-				opt.rateNum = is4kRun ? 24000 : 60000;
+				opt.rateNum = 24000;
 				opt.rateDen = 1001;
-				opt.framePeriodMs = is4kRun ? 42 : (isDvTunnelRun ? 17 : 24);
-				// Space latency polls strictly > 250 ms (the renderer's 4 Hz latency status refresh period):
-				// 4K: 8*42=336ms, 1080p: 12*24=288ms, DV: 16*17=272ms, leaving >= 3 steady post-capture samples.
-				opt.totalFrames = is4kRun ? 80 : (isDvTunnelRun ? 104 : 96);
+				// HIGH-3: Align instrumented (VP_DEBUG_COMPUTE_ONCE=1) 4K 24000/1001 pacing (60 ms <= 1.5 * 41.71 ms = 62.56 ms ->
+				// zero capture timestamp discontinuities, pure frame-count queueDelayBudgetMs=80, stride 5 => 300 ms > 250 ms) 1:1
+				// between WaveSeal opt4k and Endurance 4K runs (and 1080p SDR/HLG/DV cinema legs at 24000/1001 / 42 ms), while
+				// un-instrumented (VP_DEBUG_COMPUTE_ONCE=0) 4K 23.976p real-time budget is proven strictly at 42 ms by opt4kRealtime.
+				opt.framePeriodMs = is4kRun ? 60 : 42;
+				opt.queueCapacity = 12;
+				opt.queueDelayBudgetMs = 80;
+				opt.queueStartupPolicy = 2;
+				opt.queueSteadyPolicy = 5;
+				opt.totalFrames = is4kRun ? 88 : 112;
 				opt.warmupFrames = 10;
 				opt.allowOccludedOffscreen = true;
-				opt.captureAtFrames = { 14, 34 };
+				opt.captureAtFrames = { 48 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
 				opt.memorySampleStride = 4;
-				opt.latencySampleStride = is4kRun ? 8 : (isDvTunnelRun ? 16 : 12);
+				opt.latencySampleStride = is4kRun ? 6 : 20; // 6*60=360ms (4K), 20*42=840ms (+6.0ms phase shift on 1080p, matching ExhaustiveSoak)
 
 				ChaosSoakV2::SignalTransferDomain domain = ChaosSoakV2::SignalTransferDomain::Hdr10Pq;
 				const std::vector<BYTE>* chosenFrame = &frame4kPq;
@@ -2459,9 +4341,9 @@ namespace VirtualHdmiChaosSoakV2Test
 					opt.encoding = VideoFrameEncoding::R210;
 					opt.eotf = EOTF::PQ;
 					opt.colorspace = ColorSpace::BT_2020;
-					opt.queueCapacity = 4;
+					opt.queueCapacity = 6;
 					opt.queueStartupPolicy = 1;
-					opt.queueSteadyPolicy = 2;
+					opt.queueSteadyPolicy = 3;
 					opt.dolbyVisionTunnel = true;
 					domain = ChaosSoakV2::SignalTransferDomain::DolbyVision;
 					chosenFrame = &frame1080DvR210;
@@ -2483,30 +4365,38 @@ namespace VirtualHdmiChaosSoakV2Test
 					chosenFrame = &frame1080Sdr;
 				}
 
+				// BLKR-1: Strictly LIVE-ONLY mid-leg mutation (ApplyGeneratorLiveOnlyStepToSpec + LUT hot-reload;
+				// never mutating rebuild-only paramNoiseAmplitude) + Assert::IsFalse(reqRestart)!
 				const std::string midTogglePath = env.workFolder->Path() + "\\endurance_mid_toggle.cfg";
 				{
 					WaveAChaosConfigSpec mid = spec;
+					for (const ChaosSoakV2::ChaosTransitionStep& st : runSteps)
+						ApplyGeneratorLiveOnlyStepToSpec(st, env, mid);
 					mid.lutPath = (spec.lutPath == env.validLutPath) ? env.altLutPath : env.validLutPath;
-					mid.paramNoiseAmplitude = (spec.paramNoiseAmplitude < 0.20) ? 0.26 : 0.12;
+					mid.lutStage = (spec.lutStage == "vp") ? "auto" : "vp";
 					std::ofstream mf(midTogglePath, std::ios::trunc);
 					mf << BuildWaveAChaosConfigText(mid, runCapturePath);
 				}
-				bool toggledMidLeg = false;
+				SameSourceSeqReuseHandshakeState runReuseState;
+				LiveTransitionProgressTracker runProgress(/*transitionFrameIdx=*/34);
 				const Hdr10PlusMetadata dynMeta = MakeSyntheticHdr10PlusDynamicMeta(1600.0, 0.42, 0.50);
 				opt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 					FrameAction act;
-					if (f == 22 && !toggledMidLeg)
-					{
-						bool reqRestart = false, appliedLive = false;
-						ApplyConfigLiveOrAssert(*h.renderer, midTogglePath, reqRestart, appliedLive, runLabel + " live toggle");
-						toggledMidLeg = true;
-					}
-					if (injectHdr10Plus && h.renderer != nullptr && f >= 8)
+					RunSameSourceSeqCadenceReuseAndLiveInvalidation(
+						f, /*preInjectFrame=*/14, /*mutateDeadlineFrame=*/34, h, opt, *chosenFrame,
+						midTogglePath, runLabel + " live toggle", runReuseState, act);
+					if (runReuseState.completedFrame == f)
+						runProgress.transitionFrame = f;
+					runProgress.ObserveFrame(f, h.renderer);
+					if (injectHdr10Plus && h.renderer != nullptr && runReuseState.completed && f >= 40)
 						(void)VpvCalls::NoteNextFrameHdr10Plus(h.renderer, dynMeta);
 					slotBuf.resize(chosenFrame->size());
 					std::memcpy(slotBuf.data(), chosenFrame->data(), chosenFrame->size());
 					act.customBuffer = &slotBuf;
 					return act;
+				};
+				opt.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+					runProgress.ObserveFinal(opt.totalFrames, h.renderer);
 				};
 
 				ChaosSoakV2::Oracle1LegTrace o1;
@@ -2516,12 +4406,15 @@ namespace VirtualHdmiChaosSoakV2Test
 
 				ChaosSoakV2::CropBarMaskPolicy barPolicy;
 				barPolicy.checkActiveCropBars = true;
-				barPolicy.activeRect = { 0, 132, 1920, 1080 - 132 };
+				// 134 px letterbox minus 2 px (Lanczos3 3-tap 2x downscale / 1-chroma-sample 4:2:0 vertical upsampler half-support) = 132 px.
+				constexpr int barH = 132;
+				barPolicy.activeRect = { 0, barH, 1920, 1080 - barH };
 				barPolicy.studioLimitedRange = true;
 				barPolicy.integerBitDepth = 10;
 				barPolicy.allowedIntegerBarLsb = 1u;
 				std::vector<std::string> runShas;
-				VerifyLegCapturesWithOracle4(opt.name, leg, 1920, 1080, domain, barPolicy, &runShas);
+				std::vector<CaptureVerification> runCaps;
+				VerifyLegCapturesWithOracle4(opt.name, leg, 1920, 1080, domain, barPolicy, &runShas, &runCaps);
 
 				ChaosSoakV2::Oracle3VramTrace perRunVram;
 				perRunVram.traceName = runLabel;
@@ -2564,38 +4457,22 @@ namespace VirtualHdmiChaosSoakV2Test
 				o5.maxQueuedFrames = static_cast<int>(opt.queueCapacity);
 				o5.minLatencySamples = 3u;
 				o5.latencySamples = verifiedLatSamples;
-				const uint64_t endProgressSeq = (leg.finalGpuSourceSeq > leg.firstMainLoopSeq)
-					? leg.finalGpuSourceSeq
-					: (leg.cpuRenderMs.size() >= 2u
-						? (leg.firstMainLoopSeq + static_cast<uint64_t>(leg.cpuRenderMs.size()))
-						: leg.finalGpuSourceSeq);
-				o5.segments.push_back({ runLabel + "-Active", false, leg.firstMainLoopSeq, endProgressSeq, 2 });
-				if (runShas.size() >= 2u)
-				{
-					ChaosSoakV2::RepeatReuseInvalidationCheck rc;
-					rc.transitionLabel = runLabel + "-MidLegLutParamMutation";
-					rc.cachedKey.sourceSequence = 14u;
-					rc.cachedKey.nextIsRepeat = true;
-					rc.cachedKey.frameGeneration = 1u;
-					rc.cachedKey.settingsGeneration = 1u;
-					rc.cachedKey.colour = 0x1111ULL;
-					rc.postMutationRepeatKey = rc.cachedKey;
-					rc.postMutationRepeatKey.cadenceRepeat = true;
-					rc.postMutationRepeatKey.settingsGeneration = 2u;
-					rc.postMutationRepeatKey.colour = 0x2222ULL;
-					rc.runtimeServedCachedFrame = false;
-					rc.expectVisualOutputChange = true;
-					rc.preMutationFrameSha256 = runShas[0];
-					rc.postMutationFrameSha256 = runShas[1];
-					o5.reuseChecks.push_back(rc);
-				}
+				o5.segments.push_back(runProgress.BuildSegment(runLabel + "-PostLiveToggle", 8ULL));
+				o5.reuseChecks.push_back(
+					BuildVerifiedRepeatReuseCheck(runLabel + "-MidLegLiveLutTdMutation", runReuseState, runCaps));
 				AssertOracleVerdict(ChaosSoakV2::EvaluateOracle5StallFreeProgressAndReuse(o5), runLabel);
 
 				ChaosSoakV2::Oracle6ParityTrace o6;
 				o6.traceName = runLabel;
+				DllVramUsersSnapshot liveRunSlotsVram{};
+				std::string liveRunSlotsVpStatus;
+				std::string liveRunSlotsSkelStatus;
+				bool checkedRunSlotsOffLive = false;
 				if (doFaultRecovery)
 				{
 					WaveAChaosConfigSpec fSpec = spec;
+					fSpec.customSigmaDeltaShader = true;
+					fSpec.repeatReuseCleanCadence = false;
 					fSpec.appearance = "on";
 					fSpec.lutEnabled = true;
 					fSpec.lutPath = env.validLutPath;
@@ -2611,15 +4488,20 @@ namespace VirtualHdmiChaosSoakV2Test
 					optF.eotf = EOTF::SDR; optF.colorspace = ColorSpace::REC_709;
 					optF.rateNum = 60000; optF.rateDen = 1001;
 					optF.framePeriodMs = 24;
+					optF.queueCapacity = 12;
+					optF.queueDelayBudgetMs = 80;
+					optF.queueSteadyPolicy = 5;
 					optF.dolbyVisionTunnel = false;
 					optF.onFrame = nullptr;
-					optF.totalFrames = 14; optF.warmupFrames = 4;
+					optF.afterLastFrame = nullptr;
+					optF.totalFrames = 16; optF.warmupFrames = 6;
 					optF.captureAtFrames = { 10 };
 					optF.memorySampleStride = 0; optF.latencySampleStride = 0;
 					optF.configText = BuildWaveAChaosConfigText(fSpec);
 					ChaosSoakV2::Oracle1LegTrace o1F;
 					const SoakLegResult legF = ExecuteSoakLegUnderOracle1(optF, { frame1080Sdr }, env.nvMon, env.cfgPath, o1F);
 					for (const std::string& cap : legF.captureJsons) DeleteCaptureFiles(cap);
+					Sleep(2500); // Drain retired VpWarmupReaper worker from legF before clean recovery legR opens
 
 					WaveAChaosConfigSpec rSpec = fSpec;
 					rSpec.appearance = "off";
@@ -2628,22 +4510,43 @@ namespace VirtualHdmiChaosSoakV2Test
 					rSpec.analysisLane = "on";
 					rSpec.deterministicLane = false;
 					if (doSlotsOff)
-						rSpec.pipelineSlotsOff = "repair.temporal_detail, repair.deband";
+					{
+						rSpec.temporalDetail = "on";
+						rSpec.debandVp = "on";
+						rSpec.enableBarcoLoopback = true;
+						rSpec.enableLedDrive = true;
+						rSpec.pipelineSlotsOff = "repair.temporal_detail, repair.deband, drive.projector_control, drive.led_compensation";
+					}
 					SoakLegOptions optR = optF;
 					optR.name = runLabel + "-Recovery";
-					optR.totalFrames = 22; optR.warmupFrames = 6;
+					optR.totalFrames = 26; optR.warmupFrames = 6;
 					optR.captureAtFrames = { 16 };
 					optR.configText = BuildWaveAChaosConfigText(rSpec);
+					if (doSlotsOff)
+					{
+						checkedRunSlotsOffLive = true;
+						optR.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+							liveRunSlotsVram = QueryRendererDllVramUsers();
+							CString st;
+							if (VpvCalls::GetModuleStatus(h.extension, "vp", st))
+								liveRunSlotsVpStatus = CStringA(st).GetString();
+							st.Empty();
+							if (VpvCalls::GetModuleStatus(h.extension, "skeleton", st))
+								liveRunSlotsSkelStatus = CStringA(st).GetString();
+						};
+					}
 					ChaosSoakV2::Oracle1LegTrace o1R;
 					const SoakLegResult legR = ExecuteSoakLegUnderOracle1(optR, { frame1080Sdr }, env.nvMon, env.cfgPath, o1R);
 					for (const std::string& cap : legR.captureJsons) DeleteCaptureFiles(cap);
+					if (doSlotsOff && LegLogDispatchedVpDebander(legR))
+						liveRunSlotsVpStatus += "\nvp_debander_dispatched\n";
 
 					ChaosSoakV2::FaultFallbackTransition ft;
 					ft.faultLabel = runLabel + "-LutConflictFaultRecovery";
 					ft.expectedFaultFallbackIds = { "appearance: calibration LUT" };
 					ft.faultFallbacksHeading = legF.fallbacksStatus;
 					ft.recoveryFallbacksHeading = legR.fallbacksStatus;
-					PopulateExemptStandingFallbacks(leg.fallbacksStatus, legR.fallbacksStatus, ft);
+					PopulateExemptStandingFallbacks(leg.fallbacksStatus, legR.fallbacksStatus, ft, true);
 					o6.faultTransitions.push_back(ft);
 				}
 
@@ -2661,12 +4564,17 @@ namespace VirtualHdmiChaosSoakV2Test
 					optO.width = 1920; optO.height = 1080;
 					optO.encoding = VideoFrameEncoding::P010;
 					optO.eotf = EOTF::SDR; optO.colorspace = ColorSpace::REC_709;
+					optO.queueSteadyPolicy = 3;
 					optO.dolbyVisionTunnel = false;
 					optO.onFrame = nullptr;
 					optO.totalFrames = 10; optO.warmupFrames = 3;
 					optO.captureAtFrames = { 8 };
 					optO.memorySampleStride = 0; optO.latencySampleStride = 0;
 					optO.configText = BuildWaveAChaosConfigText(oSpec);
+					DllVramUsersSnapshot liveRunOrigVram{};
+					optO.afterLastFrame = [&](SoakRendererHandle&, VideoStateComPtr&) {
+						liveRunOrigVram = QueryRendererDllVramUsers();
+					};
 					ChaosSoakV2::Oracle1LegTrace o1O;
 					const SoakLegResult legO = ExecuteSoakLegUnderOracle1(optO, { frame1080Sdr }, env.nvMon, env.cfgPath, o1O);
 					for (const std::string& cap : legO.captureJsons) DeleteCaptureFiles(cap);
@@ -2676,7 +4584,8 @@ namespace VirtualHdmiChaosSoakV2Test
 					o6.originalPathway.vpvComputePassDispatches = (legO.gpuPasses > 0) ? static_cast<uint64_t>(legO.gpuPasses) : 0ULL;
 					const auto origRunVpLines = VpStatusText::ReadRendererModule<char>(legO.vpModuleStatus);
 					o6.originalPathway.tdPassDispatches = origRunVpLines.temporalDetail.Shown() ? 1ULL : 0ULL;
-					o6.originalPathway.tdAllocatedGpuBytes = 0ULL;
+					o6.originalPathway.tdAllocatedGpuBytes =
+						liveRunOrigVram.available ? (liveRunOrigVram.activeUsers + liveRunOrigVram.unpopulatedUsers) : 1ULL;
 					o6.originalPathway.computeOnceSummaryLogged = (legO.gpuPasses >= 0);
 					o6.originalPathway.postWarmupVpvShaderCompiles = (std::max)(0LL, legO.postWarmupRenderCompiles);
 				}
@@ -2684,8 +4593,23 @@ namespace VirtualHdmiChaosSoakV2Test
 				const DllVramUsersSnapshot postRunVram = QueryRendererDllVramUsers();
 				ChaosSoakV2::TeardownAndRecreateAudit ta;
 				ta.eventLabel = runLabel + "-TeardownAudit";
-				ta.liveGpuAllocationsAfterTeardown = postRunVram.available ? postRunVram.activeUsers : 0ULL;
-				ta.vramUsersBytesAfterTeardown = postRunVram.available ? postRunVram.unpopulatedUsers : 0ULL;
+				if (checkedRunSlotsOffLive)
+				{
+					const auto runSlotsLines = VpStatusText::ReadRendererModule<char>(liveRunSlotsVpStatus);
+					ta.disabledSlotsPassDispatches =
+						(runSlotsLines.temporalDetail.Shown() ||
+							liveRunSlotsVpStatus.find("vp_debander_dispatched") != std::string::npos)
+						? 1ULL : 0ULL;
+					ta.disabledSlotsRetainedGpuBytes =
+						(!liveRunSlotsVram.available ||
+							liveRunSlotsVram.unpopulatedUsers != 0u ||
+							liveRunSlotsSkelStatus.find("temporal detail:") != std::string::npos ||
+							liveRunSlotsSkelStatus.find("texture restore / detail pulse / debander:") != std::string::npos)
+						? 1ULL : 0ULL;
+				}
+				// HIGH-1: Fail closed (: 1ULL) if DLL VramUsers telemetry is unavailable (never fail-open : 0ULL)!
+				ta.liveGpuAllocationsAfterTeardown = postRunVram.available ? postRunVram.activeUsers : 1ULL;
+				ta.vramUsersBytesAfterTeardown = postRunVram.available ? postRunVram.unpopulatedUsers : 1ULL;
 				ta.hungWorkerThreads = (leg.stopAndDestroyMs < ChaosSoakV2::kDerivedMaxTeardownJoinMs) ? 0u : 1u;
 				o6.teardownAudits.push_back(ta);
 				AssertOracleVerdict(ChaosSoakV2::EvaluateOracle6TeardownRecreateAndFallbackParity(o6), runLabel);

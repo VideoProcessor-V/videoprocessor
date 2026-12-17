@@ -758,6 +758,14 @@ namespace ChaosSoakV2
 				budget.derivation);
 		}
 
+		// On GPU hardware (hardwareRequired == true), enforce geometry-derived effectiveHardCeilingMiB;
+		// on CPU software WARP (hardwareRequired == false), telemetry measures process PrivateBytes
+		// (testhost + libplacebo + WARP JIT), so enforce the 3225.60 MiB VramGovernor hard ceiling from frame 0
+		// while keeping postWarmupBaseline + transientRebuildAllowance, OLS slope, and <= 8.0 MiB quiescent drift strict.
+		const double effectiveTraceHardCeilingMiB = trace.hardwareRequired
+			? budget.effectiveHardCeilingMiB
+			: (static_cast<double>(budget.governorMaxHeadroomBytes) / static_cast<double>(kBytesPerMiB));
+
 		std::vector<double> steadyFrames;
 		std::vector<double> steadyMiB;
 		std::vector<double> quiescentMiB;
@@ -772,12 +780,23 @@ namespace ChaosSoakV2
 				   << ", vramMiB=" << s.vramMiB << ") — failing closed";
 				return Detail::MakeFail(3, "VRAM_TELEMETRY_UNREADABLE_OR_NAN", os.str(), budget.derivation);
 			}
-			if (trace.hardwareRequired && s.vramMiB <= 0.0)
+			if (s.vramMiB <= 0.0)
 			{
 				std::ostringstream os;
-				os << "Oracle 3 [" << trace.traceName << "]: zero-spoofed local VRAM reading (0.0 MiB) at sample #"
-				   << i << " (frame=" << s.frameIndex << ") while hardwareRequired=true — failing closed";
+				os << "Oracle 3 [" << trace.traceName << "]: zero-spoofed VRAM/PrivateBytes reading (0.0 MiB) at sample #"
+				   << i << " (frame=" << s.frameIndex << ", hardwareRequired=" << (trace.hardwareRequired ? 1 : 0)
+				   << ") — failing closed";
 				return Detail::MakeFail(3, "VRAM_TELEMETRY_ZERO_SPOOFED", os.str(), budget.derivation);
+			}
+			// Enforce hard physical 4 GB RTX 3050 Ti ceiling across ALL frames from frame 0 (including Warmup/reconfigure).
+			if (s.vramMiB > effectiveTraceHardCeilingMiB)
+			{
+				std::ostringstream os;
+				os << std::fixed << std::setprecision(2)
+				   << "Oracle 3 [" << trace.traceName << "]: VRAM " << s.vramMiB
+				   << " MiB at frame " << s.frameIndex
+				   << " exceeded 4 GB RTX 3050 Ti hard physical ceiling " << effectiveTraceHardCeilingMiB << " MiB";
+				return Detail::MakeFail(3, "STEADY_VRAM_CEILING_EXCEEDED", os.str(), budget.derivation);
 			}
 
 			if (s.frameIndex >= trace.warmupEndFrame && s.phase != VramTransitionKind::Warmup)
@@ -800,19 +819,19 @@ namespace ChaosSoakV2
 
 		const double postWarmupBaselineMiB = steadyMiB.front();
 		const double dynamicSteadyCeilingMiB = (std::min)(
-			budget.effectiveHardCeilingMiB,
+			effectiveTraceHardCeilingMiB,
 			postWarmupBaselineMiB + budget.transientRebuildAllowanceMiB);
 
 		for (size_t i = 0; i < steadyMiB.size(); ++i)
 		{
-			if (steadyMiB[i] > budget.effectiveHardCeilingMiB || steadyMiB[i] > dynamicSteadyCeilingMiB)
+			if (steadyMiB[i] > effectiveTraceHardCeilingMiB || steadyMiB[i] > dynamicSteadyCeilingMiB)
 			{
 				std::ostringstream os;
 				os << std::fixed << std::setprecision(2)
 				   << "Oracle 3 [" << trace.traceName << "]: steady-state VRAM " << steadyMiB[i]
 				   << " MiB at frame " << static_cast<int>(steadyFrames[i])
 				   << " exceeded 4 GB RTX 3050 Ti derived ceiling " << dynamicSteadyCeilingMiB
-				   << " MiB (hardBudget=" << budget.effectiveHardCeilingMiB
+				   << " MiB (hardBudget=" << effectiveTraceHardCeilingMiB
 				   << " MiB, postWarmupBase=" << postWarmupBaselineMiB << " MiB)";
 				return Detail::MakeFail(3, "STEADY_VRAM_CEILING_EXCEEDED", os.str(), budget.derivation);
 			}
@@ -1631,7 +1650,8 @@ namespace ChaosSoakV2
 		std::vector<std::string> expectedFaultFallbackIds; // Must ALL be present during fault (Rule 4)
 		std::string faultFallbacksHeading;                 // Heading observed during fault leg
 		std::string recoveryFallbacksHeading;              // Heading observed after returning to valid config
-		std::set<std::string> exemptStandingCapabilityIds; // Optional standing capability IDs (e.g. stable-lane capability notice)
+		std::set<std::string> exemptStandingCapabilityIds; // Optional standing headless OS/hardware capability IDs
+		std::vector<ParsedFallbackEntry> exemptExactReasonEntries; // Exact (id, reason) non-fault standing observation strings
 	};
 
 	struct OriginalPathwayAudit
@@ -1714,6 +1734,17 @@ namespace ChaosSoakV2
 			for (const ParsedFallbackEntry& e : recEntries)
 			{
 				if (ft.exemptStandingCapabilityIds.count(e.id) != 0u)
+					continue;
+				bool exactReasonExempt = false;
+				for (const ParsedFallbackEntry& ex : ft.exemptExactReasonEntries)
+				{
+					if (ex.id == e.id && ex.reason == e.reason)
+					{
+						exactReasonExempt = true;
+						break;
+					}
+				}
+				if (exactReasonExempt)
 					continue;
 				if (!zombies.empty())
 					zombies += "; ";
