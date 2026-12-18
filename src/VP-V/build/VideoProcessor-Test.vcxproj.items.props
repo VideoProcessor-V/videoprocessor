@@ -38,6 +38,7 @@
     <ClCompile Include="..\VP-V\tests\suite\ContentIntentTests.cpp" />
     <ClCompile Include="..\VP-V\modules\colour\display_mapping\tests\AmbientAdaptationTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\BlackIntentTests.cpp" />
+    <ClCompile Include="..\VP-V\tests\Sweep2APictureRangeChromaNanRedTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\DisplayIntentTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\LedIntentLimitsTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\MotionIntentTests.cpp" />
