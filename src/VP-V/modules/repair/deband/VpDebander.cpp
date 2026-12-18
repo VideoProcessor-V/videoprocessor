@@ -1040,6 +1040,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			// deband_vp_grain_guard split: grain passes by construction, so neither veto runs
 			// (the vector grain veto read band pumping on a starved stream as grain: H1).
 			const bool useSplit = params.grainGuard && params.grainSplit;
+			const bool ycbcr = pl_color_system_is_ycbcr_like(source.repr.sys);
 			const int ncomp = (std::max)(1, (std::min)(3, source.planes[plane].components));
 			const bool useSemiChroma = !useSplit && ycbcr && plane > 0 && ncomp == 2;
 			pl_fmt weightFmt = StorableLike(gpu, pl_find_named_fmt(gpu, useSemiChroma ? "rg32f" : "r32f"));
@@ -1103,7 +1104,6 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			// 480p/720p, 1.0 at 1080p, 2.0 at 4K, 4.0 at 8K), independent of LaneBound() so
 			// analysis_lane=on and analysis_lane=off are bit-identical with zero duplicate P10
 			// splits while preserving baseSplitScale for synthetic small planes with planeLines >= 1080.
-			const bool ycbcr = pl_color_system_is_ycbcr_like(source.repr.sys);
 			// CF-D D2 / D3: a re-based plane (field scale != 1) asks the grain owners at the stage after scaling.rebase (their planes are the
 			// re-base stage's published ones); a one-plane RGB frame is served per component (kBandMemo) and by its luma-equivalent Y' (P11 / P12).
 			const bool rebasedPlane = params.fieldScale != 1.0 || (params.fieldScaleX > 0.0 && params.fieldScaleX != 1.0);
@@ -1156,8 +1156,8 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			// CF-D A: when no lane slot answers the default key (analysis_lane off, the default), ask the owner's SIZED full-plane key
 			// (P11VariantFor(w, h), no rect): the same P11 / P12 kernels as the crop variants with the whole-plane rect, computed once
 			// per (frame, key). The product's tensor is read like the lane's (plane position x p11_scale; no crop origin).
-			VpSkeleton::ProductId p11Prod = VpSkeleton::kProductCount;
-			for (uint8_t pid = 0; pid < VpSkeleton::kProductCount; ++pid)
+			VpSkeleton::ProductId p11Prod = VpSkeleton::kSkeletonProductEnd;
+			for (uint8_t pid = 0; pid < VpSkeleton::kSkeletonProductEnd; ++pid)
 			{
 				if (static_cast<VpSkeleton::ProductId>(pid) == VpSkeleton::kP11RegionBlockStats)
 				{
@@ -1175,7 +1175,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				pl_tex s1 = cp != nullptr ? cp->terms[Vpv::Regions::kP11CropTensorTerm] : nullptr;
 				if (cp == nullptr)
 				{
-					const std::string detail = p11Prod < VpSkeleton::kProductCount ? params.memo->LastFallbackCause(p11Prod) : std::string();
+					const std::string detail = p11Prod < VpSkeleton::kSkeletonProductEnd ? params.memo->LastFallbackCause(p11Prod) : std::string();
 					p11Why = std::string("P11 unavailable (") + VpSkeleton::Token(memoP11.cause) + (detail.empty() ? ")" : ": " + detail + ")");
 				}
 				else if (!Vpv::Regions::P11CropMatches(*cp, askRect) || cp->block != askBlock)
@@ -1304,7 +1304,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 						pl_tex s1 = cp != nullptr ? cp->terms[Vpv::Regions::kP11CropTensorTerm] : nullptr;
 						if (cp == nullptr)
 						{
-							const std::string detail = p11Prod < VpSkeleton::kProductCount ? params.memo->LastFallbackCause(p11Prod) : std::string();
+							const std::string detail = p11Prod < VpSkeleton::kSkeletonProductEnd ? params.memo->LastFallbackCause(p11Prod) : std::string();
 							p11Why = std::string("P11 crop variant unavailable (") + VpSkeleton::Token(memoP11.cause)
 								+ (detail.empty() ? ")" : ": " + detail + ")");
 						}

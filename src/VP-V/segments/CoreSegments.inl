@@ -609,8 +609,8 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                         const int edgePad = h.bill.bridge.screenEdgePadding ? *h.bill.bridge.screenEdgePadding : 0;
                         const AlphaSourceCrop::PresentationRect avail = {
                             baseTarget.crop.x0, baseTarget.crop.y0, baseTarget.crop.x1, baseTarget.crop.y1 };
-                        const auto screen = AutoPictureAlignment::FitScreen(
-                            cfgScreen, cfgScreen, cfgAspect, anamorphic, avail, align, edgePad);
+                        const auto screen = AnamorphicPresentation::FitScreen(
+                            cfgScreen, cfgAspect, anamorphic, avail, align, edgePad);
                         const auto fit = AnamorphicPresentation::FitPicture(remW / remH, anamorphic, screen, align);
                         if (fit.valid)
                         {

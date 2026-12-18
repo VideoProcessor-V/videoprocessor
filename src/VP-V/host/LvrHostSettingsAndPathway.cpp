@@ -1423,6 +1423,7 @@ void VpvHostAccess::OnApplyApplicationState(
 		snapshot.configuration ? snapshot.configuration : candidateConfig;
 	std::shared_ptr<const ConfigFile> effectiveSourceConfig;
 	bool sourceSidecarFailed = false;
+	bool sourceUsedLegacy = false;
 	std::string sourceSidecarErr;
 	std::shared_ptr<const ConfigFile> effectiveCandidateConfig;
 	bool candidateSidecarFailed = false;
@@ -1432,8 +1433,7 @@ void VpvHostAccess::OnApplyApplicationState(
 		if (sourceHostConfig)
 		{
 			auto vpvCfg = std::make_shared<ConfigFile>();
-			bool usedLegacy = false;
-			if (Vpv::SidecarConfig::LoadEffective(*sourceHostConfig, *vpvCfg, &usedLegacy, &sourceSidecarErr))
+			if (Vpv::SidecarConfig::LoadEffective(*sourceHostConfig, *vpvCfg, &sourceUsedLegacy, &sourceSidecarErr))
 			{
 				effectiveSourceConfig = std::move(vpvCfg);
 			}
@@ -1595,10 +1595,18 @@ void VpvHostAccess::OnApplyApplicationState(
 				}
 			}
 			RendererExtension::SettingsLoad(c);
-			Vpv::ProfileQueueAdvice::ValidateLoadedSidecarQueue(
-				*effectiveSourceConfig,
-				sourceHostConfig.get(),
-				&effectiveRuleLookup);
+			if (sourceHostConfig)
+			{
+				std::string hostQueueProfile;
+				if (effectiveRuleLookup)
+					effectiveRuleLookup("profile.queue", hostQueueProfile);
+				Vpv::ProfileQueueAdvice::ValidateLoadedSidecarQueue(
+					*effectiveSourceConfig,
+					*sourceHostConfig,
+					sourceUsedLegacy,
+					hostQueueProfile,
+					effectiveRuleLookup);
+			}
 		}
 		std::string fallbackChroma;
 		bool fallbackPresentEveryVsync = false;

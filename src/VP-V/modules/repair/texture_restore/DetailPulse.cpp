@@ -1698,16 +1698,16 @@ for (int q = 0; q < 4; q++) {
 			}
 			if (!pin.Ok() || !pin.gpu.Valid())
 			{
-				VpSkeleton::ProductId p11Prod = VpSkeleton::kProductCount;
-				for (uint8_t pid = 0; pid < VpSkeleton::kProductCount; ++pid)
+				uint16_t p11Prod = VpSkeleton::kSkeletonProductEnd;
+				for (uint8_t pid = 0; pid < VpSkeleton::kSkeletonProductEnd; ++pid)
 				{
-					if (static_cast<VpSkeleton::ProductId>(pid) == VpSkeleton::kP11RegionBlockStats)
+					if (static_cast<uint16_t>(pid) == VpSkeleton::kP11RegionBlockStats)
 					{
-						p11Prod = static_cast<VpSkeleton::ProductId>(pid);
+						p11Prod = static_cast<uint16_t>(pid);
 						break;
 					}
 				}
-				const std::string detail = (cropped && p11Prod < VpSkeleton::kProductCount) ? params.memo->LastFallbackCause(p11Prod) : std::string();
+				const std::string detail = (cropped && p11Prod < VpSkeleton::kSkeletonProductEnd) ? params.memo->LastFallbackCause(p11Prod) : std::string();
 				why = std::string(cropped ? "active-picture crop: P11 crop variant unavailable (" : "P11 unavailable (")
 					+ VpSkeleton::Token(pin.cause) + (detail.empty() ? ")" : ": " + detail + ")");
 				pin = VpSkeleton::AcquireResult();

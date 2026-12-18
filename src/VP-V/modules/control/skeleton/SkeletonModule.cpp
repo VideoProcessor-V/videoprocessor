@@ -4938,6 +4938,7 @@ namespace Vpv
 					if (const std::shared_ptr<HostState> hst = std::atomic_load(&rec->lane))
 					{
 						hst->resetSparePending.store(true, std::memory_order_release);
+						if (f.kind == RE::QueueEvent::Flush)
 						{
 							std::lock_guard<std::mutex> runLock(hst->sceneRunMutex);
 							for (size_t ri = 0; ri < kSceneRunRing; ++ri)
@@ -6281,8 +6282,8 @@ addDecision(FallbackCatalog::SkeletonVramKnown(hasBundle ? std::string(VpSkeleto
 					full.push_back(memoLine);   // B1: reused / filled at read / unavailable (cause) per product asked
 				// MV7 ledger (Ctrl+Alt+D): the VRAM users outside the product catalog, as the governor granted them (one line each; products are
 				// listed by the lane's own status). A user below level 0 also has its governor notice in "Analysis: ..." (plan.notice).
-				VpSkeleton::ProductId regionProd = VpSkeleton::kProductCount;
-				for (uint8_t pid = 0; pid < VpSkeleton::kProductCount; ++pid)
+				VpSkeleton::ProductId regionProd = VpSkeleton::kSkeletonProductEnd;
+				for (uint8_t pid = 0; pid < VpSkeleton::kSkeletonProductEnd; ++pid)
 				{
 					if (static_cast<VpSkeleton::ProductId>(pid) == VpSkeleton::kP11RegionBlockStats)
 					{
@@ -6294,7 +6295,7 @@ addDecision(FallbackCatalog::SkeletonVramKnown(hasBundle ? std::string(VpSkeleto
 					for (const VpSkeleton::UserGrant& g : usersPlan->grants)
 						if (g.id < VpSkeleton::kUserProductBase
 							|| g.id == VpSkeleton::ProductVramUserId(VpSkeleton::kEdgeMap)
-							|| (regionProd < VpSkeleton::kProductCount
+							|| (regionProd < VpSkeleton::kSkeletonProductEnd
 								&& g.id == VpSkeleton::ProductVramUserId(regionProd)
 								&& (!laneState || !laneState->graph.Has(regionProd))))
 							full.push_back(std::string("VRAM ") + VpSkeleton::Token(g.tier) + " " + g.name + ": " + VpSkeleton::FormatMB(g.bytes) + " level " +
