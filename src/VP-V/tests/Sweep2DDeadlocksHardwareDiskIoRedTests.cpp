@@ -565,7 +565,7 @@ namespace Sweep2DDeadlocksHardwareDiskIoRedTestsNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(AnalysisLaneWorkerThreadsStartRollbackSafetyAndCleanStop)
 		{
-			VpSkeleton::AnalysisLane inactiveLane;
+			VpSkeleton::AnalysisLane inactiveLane(static_cast<VpIndicator::Indicator*>(nullptr), nullptr);
 			VpSkeleton::LaneWorkerThreads workers(inactiveLane);
 			Assert::IsFalse(workers.Start(), L"inactive lane must not start worker threads");
 			Assert::IsFalse(workers.Running());
