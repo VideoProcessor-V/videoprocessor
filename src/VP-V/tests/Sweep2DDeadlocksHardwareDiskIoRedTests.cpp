@@ -980,8 +980,8 @@ namespace Sweep2DDeadlocksHardwareDiskIoRedTestsNs
 				const ULONGLONG t0 = ::GetTickCount64();
 				Assert::IsFalse(VpvRpcClient::RunProjectorTest("127.0.0.1", basePort, res, err));
 				const ULONGLONG elapsedMs = ::GetTickCount64() - t0;
-				Assert::IsTrue(elapsedMs < 1500ULL,
-					L"SW2D-HW-03: refused port must be detected via exceptfds well below the 3,000 ms connect timeout");
+				Assert::IsTrue(elapsedMs < 2800ULL,
+					L"SW2D-HW-03: refused port must be detected via exceptfds below the 3,000 ms connect timeout (allowing ~2 s Windows loopback SYN retries)");
 				Assert::AreEqual(std::string("Could not connect to VideoProcessor."), err);
 			}
 

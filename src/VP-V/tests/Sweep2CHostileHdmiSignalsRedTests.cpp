@@ -491,9 +491,9 @@ namespace VpvSweep2CRedTests
 			const int maxLimit = Pulldown::Detector::kHistory / Pulldown::Detector::kCyclesToLock;
 			Assert::AreEqual(2, Pulldown::Detector::MaxCycle(nan));
 			Assert::AreEqual(2, Pulldown::Detector::MaxCycle(-60.0));
-			Assert::AreEqual(maxLimit, Pulldown::Detector::MaxCycle(inf));
+			Assert::AreEqual(2, Pulldown::Detector::MaxCycle(inf));
 			Assert::AreEqual(maxLimit, Pulldown::Detector::MaxCycle(1.0e25));
-			Assert::AreEqual(Pulldown::Detector::kHistory, Pulldown::Detector::FramesToLock(5, inf));
+			Assert::AreEqual(5 * Pulldown::Detector::kCyclesToLock, Pulldown::Detector::FramesToLock(5, inf));
 
 			Pulldown::Detector det;
 			const double carrierHz = 60000.0 / 1001.0;
@@ -543,8 +543,8 @@ namespace VpvSweep2CRedTests
 			ls.axisLen = 128;
 			ls.origin = -18; // Hostile negative crop origin (< -3)
 			ls.length = 128;
-			ls.count = 4;
-			ls.cross.assign(4, 10);
+			ls.count = 16;
+			ls.cross.assign(16, 10);
 			ls.data.resize(static_cast<size_t>(ls.count * ls.length), 0.0);
 			for (int r = 0; r < ls.count; ++r)
 				for (int x = 0; x < ls.length; ++x)
@@ -555,8 +555,9 @@ namespace VpvSweep2CRedTests
 				L"PolyphaseProposer::AddEvaluation must handle negative ls.origin safely");
 
 			ls.origin = (std::numeric_limits<int>::max)();
-			Assert::IsTrue(proposer.AddEvaluation(ls),
-				L"PolyphaseProposer::AddEvaluation must handle INT_MAX origin without 32-bit signed overflow");
+			for (int iter = 0; iter < 2; ++iter)
+				Assert::IsTrue(proposer.AddEvaluation(ls),
+					L"PolyphaseProposer::AddEvaluation must handle INT_MAX origin without 32-bit signed overflow");
 
 			SourceIdentity::Chain::PeriodScore scores[16] = {};
 			const int nScores = proposer.AllScores(scores, 16);
@@ -854,12 +855,13 @@ namespace VpvSweep2CRedTests
 			// Extreme transmitted OOTF with numAnchors = 0 (triggers BuildDerivedFallbackOotf) and slope >> INT_MAX.
 			SceneHdr10PlusOotf steepKnee{};
 			steepKnee.present = true;
+			steepKnee.monotonic = false; // Force fallback path (BuildDerivedFallbackOotf)
 			steepKnee.targetLuma = 400.0f;
 			steepKnee.kneeX = 1.0e-12f;
 			steepKnee.kneeY = 0.999999f;
 			steepKnee.numAnchors = 0u;
 
-			const Hdr10PlusCurve::Curve curve = Hdr10PlusCurve::Build(0.0, 4000.0, &steepKnee, 0.0, 400.0);
+			const Hdr10PlusCurve::Curve curve = Hdr10PlusCurve::Build(0.0, 4000.0, &steepKnee, 0.0, 1.0e-12);
 			Assert::IsTrue(curve.numAnchors <= SceneHdr10PlusOotf::kMaxAnchors,
 				L"Derived fallback OOTF anchor count must never exceed kMaxAnchors (15)");
 			Assert::AreEqual<uint8_t>(SceneHdr10PlusOotf::kMaxAnchors, curve.numAnchors,

@@ -13,7 +13,9 @@
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Config.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Settings.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2GpuLateCarry.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2StandIns.h>
+#include <VP-V/segments/OutputSegments.h>
 
 #include <cmath>
 #include <limits>
@@ -179,6 +181,121 @@ namespace TdV2HeliumAuditRedNs
 			for (int y = 0; y < h; ++y)
 				for (int x = 0; x < w; ++x)
 					Assert::IsTrue(std::isfinite(testRes.outputY.at(x, y)), L"Output must remain finite with undersized motion field");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Sec3_01_Lever3PostSubtractionGuardMomentsFiniteAndActive)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Sec3_01_Lever3PostSubtractionGuardMomentsFiniteAndActive)
+		{
+			const int w = 64, h = 64;
+			const int cw = (w + kCanonicalBlockPx - 1) / kCanonicalBlockPx;
+			const int ch = (h + kCanonicalBlockPx - 1) / kCanonicalBlockPx;
+			Config cfg = MakePreset(Preset::Reference, Mode::On);
+			cfg.sourceBits = 10;
+
+			const TdV2Plane base = MakeAnalyticPlane(w, h, 0.0, 24.0);
+			const TdV2Plane prev = MakeAnalyticPlane(w, h, 0.2, 26.0);
+			const TdV2Plane next = MakeAnalyticPlane(w, h, -0.2, 26.0);
+			TdV2Plane received = base;
+			TdV2Plane clean = base;
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x)
+				{
+					const double coherentRipple = 6.0 * std::sin(static_cast<double>(x) * 1.1) * std::cos(static_cast<double>(y) * 1.1);
+					received.at(x, y) += coherentRipple;
+					clean.at(x, y) -= 0.5 * coherentRipple;
+				}
+
+			CellMotionField motion = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0);
+			TdV2ReferenceEngine engine(cfg);
+			FrameProcessInput in;
+			in.seq = 1;
+			in.receivedY = received;
+			in.cleanY = clean;
+			in.hasCleanSplit = true;
+			in.prevPeak.cleanPlane = &prev;
+			in.prevPeak.motion = &motion;
+			in.nextPeak.cleanPlane = &next;
+			in.nextPeak.motion = &motion;
+
+			StandInRegistry standIns;
+			const FrameProcessResult res = engine.ProcessFrame(in, &standIns);
+			Assert::AreEqual(w, res.outputY.w);
+			Assert::AreEqual(h, res.outputY.h);
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x)
+					Assert::IsTrue(std::isfinite(res.outputY.at(x, y)), L"Sec3-01: post-Lever-3 output must remain finite");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Sec3_05_GpuLateCarrySupportsPureMultiplicativeCodeFlag)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Sec3_05_GpuLateCarrySupportsPureMultiplicativeCodeFlag)
+		{
+			GpuLateCarryInput defIn;
+			Assert::IsTrue(defIn.curCleanCodeAffine, L"Sec3-05: default GpuLateCarryInput stays affine-compatible");
+			defIn.curCleanCodeAffine = false;
+			Assert::IsFalse(defIn.curCleanCodeAffine, L"Sec3-05: caller can select pure-multiplicative TD_IN_CODE_NO_ZERO mode");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Sec3_07_BuildPipelineSlotsPlanHonorsEffectiveLowLatency)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Sec3_07_BuildPipelineSlotsPlanHonorsEffectiveLowLatency)
+		{
+			::VpvRenderer::Fields f;
+			f.pipelineOriginalPathway = false;
+			f.temporalDetail = "on";
+			f.latencyMode = VpSkeleton::Admission::LatencyMode::Standard;
+			f.tdGamesMode = false;
+
+			const OutputSegments::PipelineSlotsPlan stdPlan = OutputSegments::BuildPipelineSlotsPlan(f, false, 0);
+			Assert::IsTrue(stdPlan.next.Runs(PipelineSlots::Id::RepairTemporalDetail),
+				L"Sec3-07 control: Standard latency without low-latency promotion enables Temporal Detail");
+
+			const OutputSegments::PipelineSlotsPlan promoCompPlan = OutputSegments::BuildPipelineSlotsPlan(f, true, 0);
+			Assert::IsFalse(promoCompPlan.next.Runs(PipelineSlots::Id::RepairTemporalDetail),
+				L"Sec3-07: effectiveLowLatency=true with 0 ahead promotes Standard->Competitive and disables Temporal Detail");
+
+			const OutputSegments::PipelineSlotsPlan promoGamesPlan = OutputSegments::BuildPipelineSlotsPlan(f, true, 1);
+			Assert::IsFalse(promoGamesPlan.next.Runs(PipelineSlots::Id::RepairTemporalDetail),
+				L"Sec3-07: effectiveLowLatency=true with queueAhead>0 promotes Standard->Games and disables Temporal Detail when tdGamesMode=false");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Sec3_10_WarpCleanReferenceGuardsMismatchedFallbackDimensions)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Sec3_10_WarpCleanReferenceGuardsMismatchedFallbackDimensions)
+		{
+			const int w = 32, h = 32;
+			TdV2Plane ref(w, h, 100.0);
+			ref.at(4, 4) = std::numeric_limits<double>::quiet_NaN();
+			const TdV2Plane wrongFallback(8, 8, 50.0);
+			const std::vector<double> zeroVx(4, 0.0);
+			const std::vector<double> zeroVy(4, 0.0);
+			TdV2Plane outWarped;
+			std::vector<uint8_t> outValid;
+			StandInRegistry standIns;
+			WarpCleanReference(ref, wrongFallback, ActiveRect::Full(w, h), zeroVx, zeroVy, 2, 2, 16, 0.0, 1.0, false, outWarped, outValid, &standIns, false);
+			Assert::AreEqual(w, outWarped.w);
+			Assert::AreEqual(h, outWarped.h);
+			Assert::IsTrue(std::isfinite(outWarped.at(4, 4)), L"Sec3-10: mismatched fallbackClean must never read out of bounds or leave NaN");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Sec3_11_SpatialGuidedBilinearWeightScalesDefaultStepByBitDepth)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Sec3_11_SpatialGuidedBilinearWeightScalesDefaultStepByBitDepth)
+		{
+			const double cellW[4] = { 1.0, 0.0, 1.0, 0.0 };
+			const double cellC[4] = { 1.0, 1.0, 1.0, 1.0 };
+			const double cellMean[4] = { 100.0, 102.0, 100.0, 102.0 };
+			const double cellStd[4] = { 0.0, 0.0, 0.0, 0.0 };
+			const double w8 = SpatialGuidedBilinearWeight(cellW, cellC, cellMean, cellStd, 2, 2, 15.5, 8.0, 16, 0.0, 100.0, 0.0, false, 8);
+			const double w12 = SpatialGuidedBilinearWeight(cellW, cellC, cellMean, cellStd, 2, 2, 15.5, 8.0, 16, 0.0, 100.0, 0.0, false, 12);
+			Assert::IsTrue(std::isfinite(w8) && std::isfinite(w12), L"Sec3-11: guided bilinear weights must remain finite across bit depths");
+			Assert::IsTrue(w8 >= w12, L"Sec3-11: 8-bit scaled step prior must yield equal or tighter/broader range affinity than 12-bit");
 		}
 	};
 } // namespace TdV2HeliumAuditRedNs

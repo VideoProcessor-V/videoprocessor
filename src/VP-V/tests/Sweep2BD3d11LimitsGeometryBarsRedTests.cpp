@@ -1143,7 +1143,7 @@ namespace VpvSweep2BRedTestsNs
 				da.fieldVecScale = 1.0f;
 				da.minTrustedShare = 0.25f;
 				da.speedLo = 0.5f;
-				da.speedHi = 2.0f;
+				da.speedHi = 4.0f;
 				da.motionFloor = 0.1f;
 				da.frameSeconds = 1.0f / 24.0f;
 				da.smoothMs = 2000.0f;
