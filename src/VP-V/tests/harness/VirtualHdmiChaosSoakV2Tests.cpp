@@ -1710,6 +1710,70 @@ namespace VirtualHdmiChaosSoakV2Test
 			return false;
 		}
 
+		// Diagnostic-only log dumpers (zero effect on Oracle verdicts or assertions):
+		void LogVectorEngineGlobalDiagIfPresent(const char* legLabel, const SoakLegResult& leg)
+		{
+			if (leg.fallbacksStatus.find("vector_engine_global") == std::string::npos)
+				return;
+			std::ostringstream os;
+			os << "[CHAOS-V2-VEC-DIAG] " << legLabel
+			   << "\n  fallbacksStatus: " << leg.fallbacksStatus
+			   << "\n  dejudderStatus: " << leg.dejudderStatus
+			   << "\n  sourceStatus: " << leg.sourceStatus << "\n";
+			size_t shown = 0;
+			for (size_t li = 0; li < leg.log.size() && shown < 40u; ++li)
+			{
+				const std::string& ln = leg.log[li];
+				if (ln.find("Vector engine") != std::string::npos ||
+					ln.find("vector_engine") != std::string::npos ||
+					ln.find("Motion ahead") != std::string::npos ||
+					ln.find("motion engine") != std::string::npos ||
+					ln.find("pair missed") != std::string::npos ||
+					ln.find("NVOF") != std::string::npos ||
+					ln.find("NvOF") != std::string::npos)
+				{
+					os << "  [vec-log] " << ln << "\n";
+					++shown;
+				}
+			}
+			Logger::WriteMessage(os.str().c_str());
+		}
+
+		void LogLegBRecreateDiagIfSlow(const char* legLabel, const SoakLegResult& leg,
+			const LiveTransitionProgressTracker& tracker, int maxRecoveryFrames)
+		{
+			const int delta = (tracker.firstRecoveryFrame >= tracker.transitionFrame)
+				? (tracker.firstRecoveryFrame - tracker.transitionFrame)
+				: -1;
+			if (tracker.transitionObserved && tracker.counterAvailable && delta >= 0 && delta <= maxRecoveryFrames)
+				return;
+			std::ostringstream os;
+			os << "[CHAOS-V2-RECREATE-DIAG] " << legLabel
+			   << " transitionFrame=" << tracker.transitionFrame
+			   << " observed=" << (tracker.transitionObserved ? 1 : 0)
+			   << " counterAvail=" << (tracker.counterAvailable ? 1 : 0)
+			   << " counterAtTrans=" << tracker.counterAtTransition
+			   << " firstRecoveryFrame=" << tracker.firstRecoveryFrame
+			   << " deltaFrames=" << delta << "(max=" << maxRecoveryFrames << ")"
+			   << " latestCounter=" << tracker.latestCounter
+			   << " stateRebuilds=" << leg.stateRebuilds
+			   << " firstMainSeq=" << leg.firstMainLoopSeq
+			   << " finalGpuSeq=" << leg.finalGpuSourceSeq << "\n";
+			std::vector<std::string> filtered;
+			for (size_t li = 0; li < leg.log.size(); ++li)
+			{
+				const std::string& ln = leg.log[li];
+				if (ln.find("Compute-once gpu rule-unmatched") == std::string::npos &&
+					ln.find("Compute-once not-instrumented") == std::string::npos &&
+					ln.find("Compute-once unit ") == std::string::npos)
+				{
+					filtered.push_back(ln);
+				}
+			}
+			os << LogTail(filtered, 45) << "\n";
+			Logger::WriteMessage(os.str().c_str());
+		}
+
 		// =====================================================================
 		// BLKR-1: Genuine Same-sourceSequence Cadence-Repeat Live Invalidation
 		// =====================================================================
@@ -2322,31 +2386,58 @@ namespace VirtualHdmiChaosSoakV2Test
 			optMain.queueDelayBudgetMs = 80;
 			optMain.queueStartupPolicy = 2;
 			optMain.queueSteadyPolicy = 5;
-			optMain.totalFrames = 82;
+			optMain.totalFrames = 84;
 			optMain.warmupFrames = 6;
 			optMain.allowOccludedOffscreen = true;
-			optMain.captureAtFrames = { 76 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
-			// On WARP (!env.hardwareMode), nvMon is not bound to an NVIDIA adapter; sample process RAM directly in onFrame.
-			optMain.memorySampleStride = env.hardwareMode ? 4 : 0;
+			optMain.captureAtFrames = { 78 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
+			// Sample memory directly in onFrame for both hardware and WARP so mid-leg f==62 Close()+Open() P210 rebuild
+			// uses the exact same fail-closed rendererHasLiveGpuFrame guard as ExecuteSoakLegUnderOracle1 (lines 1159-1182).
+			optMain.memorySampleStride = 0;
 			// Odd stride 9 at 24000/1001 (42 ms) spans 378 ms (> 308.4 ms 4 Hz inter-tick spacing) AND 4.5 cycles of 60 Hz
 			// 3:2 pulldown (~0.5 vsync phase shift), preventing integer-ms ExitLatencyMs() aliasing on identical pulldown halves;
 			// WARP uses 6*55=330ms.
 			optMain.latencySampleStride = env.hardwareMode ? 9 : 6;
 
 			std::vector<MemorySample> warpMainMemSamples;
+			size_t postRebuildNonZeroVramSamples = 0;
 			SameSourceSeqReuseHandshakeState warpReuseState;
 			LiveTransitionProgressTracker warpMainProgress(/*transitionFrameIdx=*/34);
 			bool switchedToHdrP210 = false;
 			const Hdr10PlusMetadata hdr10PlusMeta = MakeSyntheticHdr10PlusDynamicMeta(1200.0, 0.45, 0.50);
 			optMain.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr& state, std::vector<BYTE>& slotBuf) -> FrameAction {
 				FrameAction act;
-				if (!env.hardwareMode && f >= 0 && (f % 4 == 0))
+				if (f >= 0 && (f % 4 == 0))
 				{
-					MemorySample ms{};
-					ms.frameIndex = f;
-					NvidiaAdapterMonitor::QueryProcessRamMiB(ms.workingSetMiB, ms.privateBytesMiB);
-					ms.handleCount = GetCurrentProcessHandleCount();
-					warpMainMemSamples.push_back(ms);
+					if (env.hardwareMode)
+					{
+						bool rendererHasLiveGpuFrame = false;
+						if (h.renderer != nullptr)
+						{
+							RendererRenderLoad load{};
+							rendererHasLiveGpuFrame = h.renderer->HasPresentedLiveFrame() ||
+								(h.renderer->GetRenderLoad(load) && load.gpuValid && load.latestGpuSourceSequence >= 1);
+						}
+						const double vramMiB = env.nvMon.QueryLocalVramMiB(/*allowZero=*/!rendererHasLiveGpuFrame);
+						if (vramMiB > 0.0)
+						{
+							MemorySample ms{};
+							ms.frameIndex = f;
+							ms.vramMiB = vramMiB;
+							NvidiaAdapterMonitor::QueryProcessRamMiB(ms.workingSetMiB, ms.privateBytesMiB);
+							ms.handleCount = GetCurrentProcessHandleCount();
+							warpMainMemSamples.push_back(ms);
+							if (f > 62)
+								++postRebuildNonZeroVramSamples;
+						}
+					}
+					else
+					{
+						MemorySample ms{};
+						ms.frameIndex = f;
+						NvidiaAdapterMonitor::QueryProcessRamMiB(ms.workingSetMiB, ms.privateBytesMiB);
+						ms.handleCount = GetCurrentProcessHandleCount();
+						warpMainMemSamples.push_back(ms);
+					}
 				}
 				RunSameSourceSeqCadenceReuseAndLiveInvalidation(
 					f, /*preInjectFrame=*/12, /*mutateDeadlineFrame=*/34, h, optMain, sdrLetterboxP010,
@@ -2459,15 +2550,20 @@ namespace VirtualHdmiChaosSoakV2Test
 
 			ChaosSoakV2::Oracle1LegTrace o1Main;
 			const SoakLegResult legMain = ExecuteSoakLegUnderOracle1(optMain, { sdrLetterboxP010 }, env.nvMon, env.cfgPath, o1Main);
+			if (env.hardwareMode)
+			{
+				Assert::IsTrue(postRebuildNonZeroVramSamples >= 2u,
+					L"WarpSmoke mid-leg P210 rebuild must commit >= 2 live non-zero VRAM samples after f==62");
+			}
 			const ChaosSoakV2::Oracle2ScratchSnapshot o2Main = ExtractOracle2FromLeg(optMain.name, legMain);
 			AppendMemorySamplesToOracle3(
-				env.hardwareMode ? legMain.memorySamples : warpMainMemSamples,
-				env.hardwareMode ? 0 : optMain.warmupFrames, env.hardwareMode, 0,
+				warpMainMemSamples,
+				optMain.warmupFrames, env.hardwareMode, 0,
 				ChaosSoakV2::VramTransitionKind::LutHotReload, o3Trace);
 			// HIGH-4: Tag the deliberate f==62 P210 mid-leg rebuild window as Warmup (still checked against hard ceiling
 			// from frame 0, excluded from the P010 steady-state OLS regression), and mark legMain's final settled P010 SDR
 			// sample as PostCycleQuiescent so Oracle 3 enforces <= 8.0 MiB retained quiescent drift between legMain and legRec!
-			const int preP210Cutoff = env.hardwareMode ? (62 - optMain.warmupFrames) : 62;
+			const int preP210Cutoff = 62;
 			for (ChaosSoakV2::VramTelemetrySample& qs : o3Trace.samples)
 			{
 				if (qs.frameIndex >= preP210Cutoff)
@@ -2624,6 +2720,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			};
 			ChaosSoakV2::Oracle1LegTrace o1Rec;
 			const SoakLegResult legRec = ExecuteSoakLegUnderOracle1(optRec, { sdrLetterboxP010 }, env.nvMon, env.cfgPath, o1Rec);
+			LogVectorEngineGlobalDiagIfPresent(optRec.name.c_str(), legRec);
 			for (const std::string& cap : legRec.captureJsons) DeleteCaptureFiles(cap);
 			if (!env.hardwareMode)
 			{
@@ -3431,9 +3528,11 @@ namespace VirtualHdmiChaosSoakV2Test
 			multiFmt.blankBottom = 12;
 			multiFmt.fboFloat32 = "off";
 
-			// Pre-warm 1920x1080 motion/HLG shader cache once before the timed mid-leg rebuild leg
-			// so Stop()+Destroy() measures steady-state teardown join latency (< 3000 ms), not cold shader compile.
+			// Pre-warm 1920x1080 motion/HLG + SDR shader caches (draining MotionWarmupJob to pl_cache and retiring
+			// VpWarmupReaper workers) before the timed mid-leg rebuild legB so neither post-recreate frame recovery
+			// (<= 6 frames) nor Stop()+Destroy() incurs cold shader compilation or reaper background pressure.
 			{
+				std::array<Oracle1TrackedSourceBuffer, 16> warmHdDrainBufs;
 				SoakLegOptions warmHd;
 				warmHd.name = "WaveSeal-1080p-ShaderPrewarm";
 				warmHd.plainConfig = true;
@@ -3444,22 +3543,29 @@ namespace VirtualHdmiChaosSoakV2Test
 				warmHd.eotf = EOTF::HLG;
 				warmHd.colorspace = ColorSpace::BT_2020;
 				warmHd.rateNum = 24000; warmHd.rateDen = 1001;
-				warmHd.framePeriodMs = 20;
+				warmHd.framePeriodMs = 42;
 				warmHd.queueDelayBudgetMs = 80;
-				warmHd.totalFrames = 8;
-				warmHd.warmupFrames = 8;
+				warmHd.totalFrames = 14;
+				warmHd.warmupFrames = 14;
 				warmHd.allowOccludedOffscreen = true;
+				warmHd.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+					drain4kMotionWarmupToCache(h, frameHdHlgP210, warmHdDrainBufs, warmHd.framePeriodMs);
+				};
 				const SoakLegResult warmHdLeg = RunSoakLeg(warmHd, { frameHdHlgP210 }, env.nvMon, env.cfgPath);
 				Assert::IsTrue(warmHdLeg.created, WideOf(warmHd.name + ": 1080p pre-warm failed to open").c_str());
 				Assert::AreEqual(0, warmHdLeg.logErrorsOrNans, WideOf(warmHd.name + ": 1080p pre-warm error/NaN").c_str());
 
+				std::array<Oracle1TrackedSourceBuffer, 16> warmHdSdrDrainBufs;
 				SoakLegOptions warmHdSdr = warmHd;
 				warmHdSdr.name = "WaveSeal-1080p-SdrShaderPrewarm";
 				warmHdSdr.encoding = VideoFrameEncoding::P010;
 				warmHdSdr.eotf = EOTF::SDR;
 				warmHdSdr.colorspace = ColorSpace::REC_709;
-				warmHdSdr.totalFrames = 6;
-				warmHdSdr.warmupFrames = 6;
+				warmHdSdr.totalFrames = 14;
+				warmHdSdr.warmupFrames = 14;
+				warmHdSdr.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+					drain4kMotionWarmupToCache(h, frameHdSdrPillarP010, warmHdSdrDrainBufs, warmHdSdr.framePeriodMs);
+				};
 				const SoakLegResult warmHdSdrLeg = RunSoakLeg(warmHdSdr, { frameHdSdrPillarP010 }, env.nvMon, env.cfgPath);
 				Assert::IsTrue(warmHdSdrLeg.created, WideOf(warmHdSdr.name + ": 1080p SDR pre-warm failed to open").c_str());
 				Assert::AreEqual(0, warmHdSdrLeg.logErrorsOrNans, WideOf(warmHdSdr.name + ": 1080p SDR pre-warm error/NaN").c_str());
@@ -3481,11 +3587,17 @@ namespace VirtualHdmiChaosSoakV2Test
 				warmHdDv.framePeriodMs = 42;
 				warmHdDv.queueDelayBudgetMs = 80;
 				warmHdDv.dolbyVisionTunnel = true;
-				warmHdDv.totalFrames = 6;
-				warmHdDv.warmupFrames = 6;
+				warmHdDv.totalFrames = 10;
+				warmHdDv.warmupFrames = 10;
+				warmHdDv.afterLastFrame = nullptr;
 				const SoakLegResult warmHdDvLeg = RunSoakLeg(warmHdDv, { frameHdDvR210 }, env.nvMon, env.cfgPath);
 				Assert::IsTrue(warmHdDvLeg.created, WideOf(warmHdDv.name + ": 1080p DV R210 pre-warm failed to open").c_str());
 				Assert::AreEqual(0, warmHdDvLeg.logErrorsOrNans, WideOf(warmHdDv.name + ": 1080p DV R210 pre-warm error/NaN").c_str());
+
+				Sleep(2500); // Drain VpWarmupReaper background shader workers before timed legB
+				const auto warmHdDrainDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+				while (env.nvMon.QueryLocalVramMiB(true) > 64.0 && std::chrono::steady_clock::now() < warmHdDrainDeadline)
+					Sleep(150);
 			}
 
 			SoakLegOptions optFmt;
@@ -3544,6 +3656,8 @@ namespace VirtualHdmiChaosSoakV2Test
 			logVramCheckpoint("after-warmHd-before-legB");
 			const SoakLegResult legB = ExecuteSoakLegUnderOracle1(optFmt, { frameHdHlgP210 }, env.nvMon, env.cfgPath, o1LegB);
 			logLegMemSamples("legB-HlgToSdrRecreate", legB.memorySamples);
+			LogLegBRecreateDiagIfSlow(optFmt.name.c_str(), legB, legBProgress, 6);
+			LogVectorEngineGlobalDiagIfPresent(optFmt.name.c_str(), legB);
 			const double vramAfterLegBClosedMiB = logVramCheckpoint("after-legB-closed");
 			AssertOracleVerdict(ChaosSoakV2::EvaluateOracle2ScratchShortageAndBalance(ExtractOracle2FromLeg(optFmt.name, legB)), optFmt.name);
 			{
@@ -3720,6 +3834,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			ChaosSoakV2::Oracle1LegTrace o1Slots;
 			const SoakLegResult legSlots = ExecuteSoakLegUnderOracle1(optSlotsOff, { frameHdSdrPillarP010 }, env.nvMon, env.cfgPath, o1Slots);
 			logLegMemSamples("legSlots-PipelineSlotsOff", legSlots.memorySamples);
+			LogVectorEngineGlobalDiagIfPresent(optSlotsOff.name.c_str(), legSlots);
 
 			ChaosSoakV2::CropBarMaskPolicy pillarPolicy;
 			pillarPolicy.checkActiveCropBars = true;

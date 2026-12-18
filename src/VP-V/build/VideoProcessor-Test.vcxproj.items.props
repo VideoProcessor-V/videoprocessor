@@ -1010,6 +1010,9 @@
     <ClCompile Include="..\VP-V\tests\RepeatReusePolicyTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="..\VP-V\tests\Prophylactic6ClassSweepRedTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="..\VP-V\tests\RepeatReuseGpuTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
@@ -2542,6 +2545,12 @@
     <ClCompile Include="..\VP-V\tests\harness\VirtualHdmiChaosSoakV2Tests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <LanguageStandard>stdcpp17</LanguageStandard>
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+  </ItemGroup>
+  <!-- Red-Team Track 3 (Part 2 Suite): Live Renderer UI-to-Pixel Settings Monotonicity Sweep -->
+  <ItemGroup>
+    <ClCompile Include="..\VP-V\tests\harness\VpvRedTeamUiToPixelSettingsSweepTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
   </ItemGroup>
