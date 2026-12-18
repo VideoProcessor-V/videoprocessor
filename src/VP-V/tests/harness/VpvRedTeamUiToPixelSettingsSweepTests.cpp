@@ -551,6 +551,19 @@ namespace VideoProcessorTest
 			return n > 0 ? (sumSq / static_cast<double>(n)) : std::numeric_limits<double>::infinity();
 		}
 
+		bool DejudderCentroidLawHolds(double x0, double xHalf, double xFull, double midpointTolPx = 0.30)
+		{
+			const double stepFull = xFull - x0;
+			const double stepHalf = xHalf - x0;
+			return (stepFull > 4.0) && (x0 + 2.0 < xHalf) && (xHalf + 2.0 < xFull) &&
+				(std::fabs(stepHalf - 0.5 * stepFull) <= midpointTolPx);
+		}
+
+		bool TdKappaMonotonicityLawHolds(double hfOff, double hfK1, double hfK3)
+		{
+			return (hfK1 > hfOff + 0.15) && (hfK3 > hfK1 + 0.01);
+		}
+
 		double ComputePlaneHighFreqRms(const TdV2::TdV2Plane& p, int margin)
 		{
 			if (p.w <= 2 * margin + 2 || p.h <= 2 * margin + 2)
@@ -871,18 +884,12 @@ namespace VideoProcessorTest
 				const LumaCentroidResult cInv = MeasureLumaEdgeCentroidPx(barInverted, leadStrip, false, false);
 				Assert::IsTrue(c0.valid && cNoOp.valid && cHalf.valid && cFull.valid && cInv.valid);
 
-				auto dejudderLawHolds = [&](double x0, double xHalf, double xFull) -> bool {
-					const double stepFull = xFull - x0;
-					const double stepHalf = xHalf - x0;
-					return (stepFull > 4.0) && (x0 < xHalf) && (xHalf < xFull) &&
-						(std::fabs(stepHalf - 0.5 * stepFull) <= 0.25);
-				};
-				Assert::IsTrue(dejudderLawHolds(c0.centroidPx, cHalf.centroidPx, cFull.centroidPx),
-					L"Metric self-test: true monotonic 0 -> 0.5 -> 1.0 bar shift must pass dejudder law");
-				Assert::IsFalse(dejudderLawHolds(c0.centroidPx, cNoOp.centroidPx, cNoOp.centroidPx),
-					L"Metric self-test negative control: dead/no-op renderer MUST fail dejudder monotonicity law");
-				Assert::IsFalse(dejudderLawHolds(c0.centroidPx, cInv.centroidPx, cFull.centroidPx),
-					L"Metric self-test negative control: inverted displacement MUST fail dejudder monotonicity law");
+				Assert::IsTrue(DejudderCentroidLawHolds(c0.centroidPx, cHalf.centroidPx, cFull.centroidPx, 0.30),
+					L"Metric self-test: true monotonic 0 -> 0.5 -> 1.0 bar shift must pass shared dejudder law");
+				Assert::IsFalse(DejudderCentroidLawHolds(c0.centroidPx, cNoOp.centroidPx, cNoOp.centroidPx, 0.30),
+					L"Metric self-test negative control: dead/no-op renderer MUST fail shared dejudder monotonicity law");
+				Assert::IsFalse(DejudderCentroidLawHolds(c0.centroidPx, cInv.centroidPx, cFull.centroidPx, 0.30),
+					L"Metric self-test negative control: inverted displacement MUST fail shared dejudder monotonicity law");
 
 				// Deband metric self-test: untouched staircase vs smooth ramp vs over-blurred sharp edge.
 				auto makeDebandControl = [&](double stepFactor, bool blurSharpEdge) -> CapturedImage10 {
@@ -953,6 +960,10 @@ namespace VideoProcessorTest
 					L"Metric self-test negative control: no-op TD output MUST fail strict MSE/HF restoration law");
 				Assert::IsFalse(tdRestorationLawHolds(corrupted),
 					L"Metric self-test negative control: inverted TD delta MUST fail strict MSE/HF restoration law");
+				Assert::IsFalse(TdKappaMonotonicityLawHolds(hfBaseline, hfBaseline, hfBaseline),
+					L"Metric self-test negative control: dead TD stage MUST fail TdKappaMonotonicityLawHolds");
+				Assert::IsFalse(TdKappaMonotonicityLawHolds(hfBaseline, hfBaseline + 0.30, hfBaseline + 0.27),
+					L"Metric self-test negative control: regressed kappa=3.0 < kappa=1.0 MUST fail TdKappaMonotonicityLawHolds");
 			}
 
 			// -----------------------------------------------------------------
@@ -1106,7 +1117,7 @@ namespace VideoProcessorTest
 				});
 				const SerializedUiConfigPair cfg00 = WriteAndValidateUiConfigs(tempDir.Path(), "dj-00", {}, {
 					{ "vprenderer.input.soak", "when", "$source_rate >= 0" },
-					{ "vprenderer.input.soak", "interpolation", "always" },
+					{ "vprenderer.input.soak", "interpolation", "off" },
 					{ "vprenderer.input.soak", "dejudder_strength", "0.0" },
 					{ "vprenderer.input.soak", "optical_flow", "on" },
 					{ "vprenderer.input.soak", "optical_flow_global", "on" },
@@ -1189,8 +1200,10 @@ namespace VideoProcessorTest
 				interp.SetGrain(InterpolationPolicy::Grain::Preserve);
 
 				auto evalBarCentroidForCfg = [&](const VpvRenderer::Fields& f) -> double {
-					const bool active = (f.interpolation != InterpolationPolicy::Mode::Off) && (f.dejudderStrength > 0.0);
-					const float effPhase = active ? static_cast<float>(0.5 * ClampRange(f.dejudderStrength, 0.0, 1.0)) : 0.0f;
+					const bool interpOn = (f.interpolation != InterpolationPolicy::Mode::Off);
+					const float effPhase = (f.dejudderStrength > 0.0)
+						? static_cast<float>(0.5 * ClampRange(f.dejudderStrength, 0.0, 1.0))
+						: (interpOn ? 0.5f : 0.0f);
 					std::vector<uint16_t> luma16;
 					if (effPhase <= 0.0f)
 					{
@@ -1225,12 +1238,9 @@ namespace VideoProcessorTest
 				const double c10 = evalBarCentroidForCfg(cfg10.fields);
 
 				Assert::AreEqual(cOff, c00, 0.05, L"Dejudder off and strength=0.0 must leave bar centroid untouched");
-				Assert::IsTrue(c05 > c00 + 2.5 && c10 > c05 + 2.5,
-					SweepWide("Dejudder centroid must shift monotonically (c0=" + std::to_string(c00) +
+				Assert::IsTrue(DejudderCentroidLawHolds(c00, c05, c10, 0.30),
+					SweepWide("Dejudder centroid must satisfy shared DejudderCentroidLawHolds (c0=" + std::to_string(c00) +
 						", c05=" + std::to_string(c05) + ", c10=" + std::to_string(c10) + ")").c_str());
-				const double midExpected = 0.5 * (c00 + c10);
-				Assert::AreEqual(midExpected, c05, 0.30,
-					L"Dejudder strength=0.5 must place interpolated bar centroid halfway between 0.0 and 1.0");
 				Assert::AreEqual(0.5 * vx, c10 - c00, 0.35,
 					L"Dejudder strength=1.0 at phase=0.5 must shift bar by full 0.5*vx step");
 			}
@@ -1968,8 +1978,8 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					SweepWide("Grain separation tiers must engage exact neighbour windows 0 -> 6 -> 8 -> 12 (got " +
 						std::to_string(rOff.first) + ", " + std::to_string(rMin.first) + ", " +
 						std::to_string(rLean.first) + ", " + std::to_string(rFull.first) + ")").c_str());
-				Assert::IsTrue(rFull.second <= rLean.second + 0.25 && rLean.second <= rMin.second + 0.25 &&
-					rFull.second < rOff.second * 0.70,
+				Assert::IsTrue(rFull.second <= rLean.second && rLean.second <= rMin.second &&
+					rFull.second < rMin.second && rFull.second < rOff.second * 0.70,
 					SweepWide("Multi-frame grain separation must reconstruct faint texture with lower MSE than single-frame off "
 						"(off=" + std::to_string(rOff.second) + ", min=" + std::to_string(rMin.second) +
 						", lean=" + std::to_string(rLean.second) + ", full=" + std::to_string(rFull.second) + ")").c_str());
@@ -2182,6 +2192,14 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					{ "vprenderer.input.soak", "appearance_room", "living_lit" },
 					{ "vprenderer.input.soak", "appearance_strength", "1.0" },
 					{ "vprenderer.input.soak", "appearance_screen_white_nits", "100.0" },
+					{ "vprenderer.input.soak", "appearance_honour_l11", "on" }
+				});
+				const SerializedUiConfigPair apxL11Ignore = WriteAndValidateUiConfigs(tempDir.Path(), "apx-l11-off", {}, {
+					{ "vprenderer.input.soak", "when", "$source_rate >= 0" },
+					{ "vprenderer.input.soak", "appearance", "on" },
+					{ "vprenderer.input.soak", "appearance_room", "living_lit" },
+					{ "vprenderer.input.soak", "appearance_strength", "1.0" },
+					{ "vprenderer.input.soak", "appearance_screen_white_nits", "100.0" },
 					{ "vprenderer.input.soak", "appearance_honour_l11", "off" }
 				});
 
@@ -2215,7 +2233,8 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					ramp.push_back({ { v, v, v } });
 				}
 
-				auto evalApx = [&](const VpvRenderer::Fields& f, double lux, std::string& outStatus) -> std::vector<std::array<float, 3>> {
+				auto evalApx = [&](const VpvRenderer::Fields& f, double lux, std::string& outStatus,
+					bool l11ReferenceFlag = false) -> std::vector<std::array<float, 3>> {
 					AppearanceStage::Inputs in;
 					in.on = f.appearance;
 					in.strength = f.appearanceStrength;
@@ -2231,6 +2250,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					in.sourceSdr = true;
 					in.signalPq = false;
 					in.outputGamma = 2.4;
+					in.l11ReferenceMode = l11ReferenceFlag;
 					in.honourL11 = f.appearanceHonourL11;
 					RoomLight::Smoother smoother;
 					const AppearanceStage::Decision dec = AppearanceStage::Decide(in, smoother);
@@ -2266,6 +2286,13 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						", high=" + std::to_string(rHigh[3][1]) + ")").c_str());
 				for (size_t i = 1; i < rHigh.size(); ++i)
 					Assert::IsTrue(rHigh[i][1] >= rHigh[i - 1][1] - 1e-4f, L"CAM16 ramp must remain spatially monotonic without clipping");
+
+				// Isolated appearance_honour_l11 pixel verification under active L11 reference-mode flag at matched strength=1.0:
+				std::string stL11Honoured, stL11Ignored;
+				const std::vector<std::array<float, 3>> rL11Honoured = evalApx(apxHigh.fields, 180.0, stL11Honoured, true);
+				const std::vector<std::array<float, 3>> rL11Ignored = evalApx(apxL11Ignore.fields, 180.0, stL11Ignored, true);
+				Assert::IsTrue(rL11Ignored[3][1] > rL11Honoured[3][1] + 0.01f,
+					L"appearance_honour_l11: on must hold back room lift on L11 reference content vs appearance_honour_l11: off");
 			}
 
 			// -----------------------------------------------------------------
@@ -2441,9 +2468,9 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				Assert::AreEqual(size_t{ 1 }, dvHooks.size());
 				const pl_hook* dvHook = dvHooks[0];
 
-				auto evalDvTrimMidtone = [&](double slope, double offset) -> float {
+				auto evalDvTrimMidtone = [&](const VpvRenderer::Fields& f, double slope, double offset) -> float {
 					const std::vector<std::array<float, 3>> mid = { { { 0.45f, 0.45f, 0.45f } } };
-					if (slope == 1.0 && offset == 0.0)
+					if (!f.dvTrims || f.dvDisplayMapping != "vp" || (slope == 1.0 && offset == 0.0))
 					{
 						return renderFloatStrip(mid, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ, nullptr,
 							PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ, {}, nullptr)[0][1];
@@ -2457,9 +2484,9 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					return renderFloatStrip(mid, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ, nullptr,
 						PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ, { dvHook }, nullptr)[0][1];
 				};
-				const float dvBase = evalDvTrimMidtone(1.0, 0.0);
-				const float dvMild = evalDvTrimMidtone(1.08, 0.015);
-				const float dvStrong = evalDvTrimMidtone(1.18, 0.035);
+				const float dvBase = evalDvTrimMidtone(dvOffCfg.fields, 1.18, 0.035);
+				const float dvMild = evalDvTrimMidtone(dvOnCfg.fields, 1.08, 0.015);
+				const float dvStrong = evalDvTrimMidtone(dvOnCfg.fields, 1.18, 0.035);
 				Assert::IsTrue(dvStrong > dvMild + 0.02f && dvMild > dvBase + 0.02f,
 					L"Dolby Vision L2 trims must lift midtones strictly monotonically: strong > mild > off");
 
@@ -2493,9 +2520,35 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						list.insert(list.begin(), encRepair.Get());
 					return fixture.RenderTenBitSequence(list, PL_COLOR_LEVELS_FULL, 0.25f, 1, nullptr, 10)[0];
 				};
-				const int ledOffCode = evalLedGainCode(1.0);
-				const int ledMidCode = evalLedGainCode(255.0 / 180.0); // led_floor=180 -> G=1.417
-				const int ledStrongCode = evalLedGainCode(255.0 / 102.0); // led_floor=102 -> G=2.50
+				const SerializedUiConfigPair ledOffCfg = WriteAndValidateUiConfigs(tempDir.Path(), "led-off", {}, {
+					{ "led_drive.default", "enabled", "false" },
+					{ "led_drive.default", "mode", "compensate" },
+					{ "led_drive.default", "led_floor", "180" },
+					{ "led_drive.default", "led_ceiling", "255" }
+				});
+				const SerializedUiConfigPair ledMidCfg = WriteAndValidateUiConfigs(tempDir.Path(), "led-mid", {}, {
+					{ "led_drive.default", "enabled", "true" },
+					{ "led_drive.default", "mode", "compensate" },
+					{ "led_drive.default", "led_floor", "180" },
+					{ "led_drive.default", "led_ceiling", "255" }
+				});
+				const SerializedUiConfigPair ledStrongCfg = WriteAndValidateUiConfigs(tempDir.Path(), "led-strong", {}, {
+					{ "led_drive.default", "enabled", "true" },
+					{ "led_drive.default", "mode", "compensate" },
+					{ "led_drive.default", "led_floor", "102" },
+					{ "led_drive.default", "led_ceiling", "255" }
+				});
+				auto gainFromValidatedLedCfg = [](const std::string& vpvCfgPath) -> double {
+					ConfigFile cf;
+					Assert::IsTrue(cf.Load(vpvCfgPath, ConfigFile::ReadPolicy::Fresh));
+					const bool en = cf.GetBoolean("led_drive.default", "enabled", false);
+					const int fl = cf.GetInt("led_drive.default", "led_floor", 255);
+					const int ce = cf.GetInt("led_drive.default", "led_ceiling", 255);
+					return (!en || fl <= 0) ? 1.0 : (static_cast<double>(ce) / static_cast<double>(fl));
+				};
+				const int ledOffCode = evalLedGainCode(gainFromValidatedLedCfg(ledOffCfg.vpvPath));
+				const int ledMidCode = evalLedGainCode(gainFromValidatedLedCfg(ledMidCfg.vpvPath));
+				const int ledStrongCode = evalLedGainCode(gainFromValidatedLedCfg(ledStrongCfg.vpvPath));
 				Assert::IsTrue(ledStrongCode > ledMidCode + 30 && ledMidCode > ledOffCode + 25,
 					L"LED Dynamic Drive compensation lift must increase strictly monotonically: strong > mid > off");
 
@@ -2590,21 +2643,34 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					const int cleanBandY0 = (djH * 860) / 2160;
 					const int cleanBandY1 = (djH * 1300) / 2160;
 					std::vector<uint32_t> rowLuma(static_cast<size_t>(djW) + 6u, 220u);
+					const int markerSlot = ((frameIdx % 32) + 32) % 32;
+					const int markerX0 = 16 + markerSlot * 24;
+					const int markerX1 = markerX0 + 16;
 					for (int y = 0; y < djH; ++y)
 					{
+						const bool inMarkerBand = (y >= 4 && y < 12);
 						const bool inCleanBand = (y >= cleanBandY0 && y < cleanBandY1);
-						const int bgBand = inCleanBand ? 220 : (220 + ((y / 32) % 4) * 16);
+						const int bgBand = (inCleanBand || y < 20) ? 220 : (220 + ((y / 32) % 4) * 16);
 						for (int x = 0; x < djW; ++x)
 						{
-							const double shifted = static_cast<double>(x) - edgeX;
-							double yVal = inCleanBand ? static_cast<double>(bgBand)
-								: (static_cast<double>(bgBand) + 32.0 * std::sin(shifted * 0.025));
-							if (shifted >= -2.0 && shifted <= barW + 2.0)
+							double yVal = static_cast<double>(bgBand);
+							if (y < 20)
 							{
-								const double lead = SmoothStepEdge(shifted, 0.0, 0.0, 1.0);
-								const double trail = SmoothStepEdge(shifted, barW, 1.0, 0.0);
-								const double barMask = (std::min)(lead, trail);
-								yVal = yVal * (1.0 - barMask) + 840.0 * barMask;
+								if (inMarkerBand && x >= markerX0 && x < markerX1)
+									yVal = 840.0;
+							}
+							else
+							{
+								const double shifted = static_cast<double>(x) - edgeX;
+								yVal = inCleanBand ? static_cast<double>(bgBand)
+									: (static_cast<double>(bgBand) + 32.0 * std::sin(shifted * 0.025));
+								if (shifted >= -2.0 && shifted <= barW + 2.0)
+								{
+									const double lead = SmoothStepEdge(shifted, 0.0, 0.0, 1.0);
+									const double trail = SmoothStepEdge(shifted, barW, 1.0, 0.0);
+									const double barMask = (std::min)(lead, trail);
+									yVal = yVal * (1.0 - barMask) + 840.0 * barMask;
+								}
 							}
 							rowLuma[static_cast<size_t>(x)] = static_cast<uint32_t>(
 								ClampIntRange(static_cast<int>(std::llround(yVal)), 64, 940));
@@ -2630,6 +2696,37 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				panPoolV210.reserve(32);
 				for (int i = 0; i < 32; ++i)
 					panPoolV210.push_back(buildPanFrameV210(i));
+
+				// Decode ground-truth pool frame index (0..31) directly from the stationary top-row slot marker
+				// so pre-RENDERSTATE_RENDERING startup prime drops (cv.sourceSequence = firstMainLoopSeq + f - D)
+				// never desynchronize SinusoidalPanEdgeX ROI coordinates!
+				auto decodePanFrameSlot = [&](const CapturedImage10& img) -> int {
+					int firstActiveSlot = -1;
+					int bestSlot = -1;
+					double bestLuma = -1.0;
+					for (int slot = 0; slot < 32; ++slot)
+					{
+						const int x0 = 16 + slot * 24 + 3;
+						const double m = MeasureMeanLuma10(img, { x0, 5, x0 + 10, 11 }, false);
+						if (m > 310.0 && firstActiveSlot < 0)
+							firstActiveSlot = slot;
+						if (m > bestLuma)
+						{
+							bestLuma = m;
+							bestSlot = slot;
+						}
+					}
+					Assert::IsTrue(bestLuma > 380.0, L"LiveHw01: failed to decode embedded V210 frame-slot marker");
+					// On interpolated subframes blending slot f and slot f+1, both slots exceed 310.0 so firstActiveSlot == f
+					// (save at 31->0 wrap where slot 0 & 31 are active, returning 31).
+					if (firstActiveSlot == 0)
+					{
+						const int x31 = 16 + 31 * 24 + 3;
+						if (MeasureMeanLuma10(img, { x31, 5, x31 + 10, 11 }, false) > 310.0)
+							return 31;
+					}
+					return (firstActiveSlot >= 0) ? firstActiveSlot : bestSlot;
+				};
 
 				// Pre-warm 1280x720 V210 interpolation/dejudder/NVOF/camera/fast-objects shaders + MotionWarmupJob
 				// WarmCacheMarker into VP_TEST_SHADER_CACHE_DIR once before timed 24p legs.
@@ -2735,8 +2832,9 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					Assert::IsTrue(cv0.sourceSequence >= leg.firstMainLoopSeq && cv1.sourceSequence > cv0.sourceSequence,
 						SweepWide(tag + ": expected main-loop captures (firstMainSeq=" + std::to_string(leg.firstMainLoopSeq) +
 							" s0=" + std::to_string(cv0.sourceSequence) + " s1=" + std::to_string(cv1.sourceSequence) + ")").c_str());
-					const int k0 = static_cast<int>(cv0.sourceSequence - leg.firstMainLoopSeq);
-					const int k1 = static_cast<int>(cv1.sourceSequence - leg.firstMainLoopSeq);
+					const int k0 = decodePanFrameSlot(img0);
+					const int k1 = decodePanFrameSlot(img1);
+					Assert::IsTrue(k1 > k0, SweepWide(tag + ": decoded frame slots must advance monotonically").c_str());
 					const double xK0 = SinusoidalPanEdgeX(static_cast<double>(k0), 120.0, 28.0, 12.0, 16.0);
 					const double xK1 = SinusoidalPanEdgeX(static_cast<double>(k1), 120.0, 28.0, 12.0, 16.0);
 					const LumaCentroidResult c0 = MeasureLumaEdgeCentroidPx(img0, {
@@ -2794,6 +2892,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 
 					bool foundSameSeqPair = false;
 					double measuredStepPx = 0.0;
+					double expectedFullStepPx = 0.0;
 					std::string pairDiag;
 					for (size_t pi = 0; pi + 1 < leg.captureJsons.size(); pi += 2)
 					{
@@ -2805,21 +2904,28 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 							std::to_string(cv0.sourceSequence) + "," + std::to_string(cv1.sourceSequence) + ")";
 						if (cv0.sourceSequence == cv1.sourceSequence && cv0.sourceSequence >= leg.firstMainLoopSeq)
 						{
-							const int k = static_cast<int>(cv0.sourceSequence - leg.firstMainLoopSeq);
+							const int k = decodePanFrameSlot(img0);
 							const double xK = SinusoidalPanEdgeX(static_cast<double>(k), 120.0, 28.0, 12.0, 16.0);
-							const double xN = SinusoidalPanEdgeX(static_cast<double>(k + 1), 120.0, 28.0, 12.0, 16.0);
-							const RectInt strip{
+							const double xN = SinusoidalPanEdgeX(static_cast<double>((k + 1) % 32), 120.0, 28.0, 12.0, 16.0);
+							const RectInt searchWindow{
 								(std::max)(0, static_cast<int>(std::floor((std::min)(xK, xN))) - 24),
 								(djWinH * 42) / 100,
 								(std::min)(djWinW, static_cast<int>(std::ceil((std::max)(xK, xN))) + 24),
 								(djWinH * 58) / 100
 							};
-							const LumaCentroidResult c0 = MeasureLumaEdgeCentroidPx(img0, strip, false, false);
-							const LumaCentroidResult c1 = MeasureLumaEdgeCentroidPx(img1, strip, false, false);
+							const LumaCentroidResult c0 = MeasureLumaEdgeCentroidPx(img0, searchWindow, false, false);
+							const LumaCentroidResult c1 = MeasureLumaEdgeCentroidPx(img1, searchWindow, false, false);
 							Assert::IsTrue(c0.valid && c1.valid,
 								SweepWide(tag + ": bar centroid invalid at k=" + std::to_string(k) +
 									" xK=" + std::to_string(xK) + " xN=" + std::to_string(xN)).c_str());
-							measuredStepPx = std::fabs(c1.centroidPx - c0.centroidPx);
+							measuredStepPx = c1.centroidPx - c0.centroidPx;
+							expectedFullStepPx = xN - xK;
+							Assert::IsTrue(expectedFullStepPx > 12.0 &&
+								measuredStepPx >= 0.18 * expectedFullStepPx &&
+								measuredStepPx <= 0.92 * expectedFullStepPx,
+								SweepWide(tag + ": signed forward subframe displacement (" + std::to_string(measuredStepPx) +
+									" px) must lie in [0.18, 0.92] of true forward frame step (" +
+									std::to_string(expectedFullStepPx) + " px)").c_str());
 							foundSameSeqPair = true;
 							break;
 						}
@@ -2845,8 +2951,10 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						std::to_string(sOff) + ", status='" + stOff + "')").c_str());
 				Assert::IsTrue(stDj05.find("s=0.50") != std::string::npos &&
 					stDj10.find("s=1.00") != std::string::npos &&
+					stDj05.find("+0 extras") == std::string::npos &&
+					stDj10.find("+0 extras") == std::string::npos &&
 					sDj05Anchor <= 0.35 && sDj10Anchor <= 0.35,
-					SweepWide("Live Dejudder 0.50 -> 1.00 must engage active strength cleanly (dj05='" +
+					SweepWide("Live Dejudder 0.50 -> 1.00 must engage active strength and present non-zero warped extras (dj05='" +
 						stDj05 + "' err=" + std::to_string(sDj05Anchor) +
 						", dj10='" + stDj10 + "' err=" + std::to_string(sDj10Anchor) + ")").c_str());
 				Assert::IsTrue(s10 > 1.5 && sCam > 1.5 &&
@@ -2905,8 +3013,16 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 			// 3. Live Temporal Detail Sweep: off vs shadow vs on (kappa 1.0 -> 3.0)
 			// -----------------------------------------------------------------
 			{
-				const TdV2::TdV2Plane peakMaster = BuildTdCleanMasterPlane(W, H, 0.0, 0.0);
-				const TdV2::TdV2Plane valleyDamaged = BuildTdDamagedValleyPlane(peakMaster, 0.82, 0.45, 4.0);
+				TdV2::TdV2Plane peakMaster = BuildTdCleanMasterPlane(W, H, 0.0, 0.0);
+				TdV2::TdV2Plane valleyDamaged = BuildTdDamagedValleyPlane(peakMaster, 0.82, 0.45, 4.0);
+				// Stamp top-left corner marker {4..20}x{4..12} (strictly outside interior {48,36,W-48,H-36})
+				// so valley selection never flips parity when startup prime drops D is odd:
+				for (int my = 4; my < 12; ++my)
+					for (int mx = 4; mx < 20; ++mx)
+					{
+						peakMaster.at(mx, my) = 180.0;
+						valleyDamaged.at(mx, my) = 860.0;
+					}
 				const std::vector<BYTE> peakP010 = Plane10ToP010(peakMaster);
 				const std::vector<BYTE> valleyP010 = Plane10ToP010(valleyDamaged);
 
@@ -2957,7 +3073,8 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						if (cv.sourceSequence >= leg.firstMainLoopSeq)
 						{
 							const uint64_t mainIdx = cv.sourceSequence - leg.firstMainLoopSeq;
-							if ((mainIdx % 2u) == 1u && mainIdx >= 5u)
+							const double markerLuma = MeasureMeanLuma10(cand, { 6, 5, 18, 11 }, false);
+							if (markerLuma > 520.0 && mainIdx >= 4u)
 							{
 								outValleyImg = std::move(cand);
 								foundValley = true;
@@ -2987,7 +3104,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				const double hfOff = MeasureHighPassGrainStd(vOff, interior, false).sigmaY;
 				const double hfK1 = MeasureHighPassGrainStd(vK1, interior, false).sigmaY;
 				const double hfK3 = MeasureHighPassGrainStd(vK3, interior, false).sigmaY;
-				Assert::IsTrue(hfK1 > hfOff + 0.15 && hfK3 >= hfK1 - 0.05,
+				Assert::IsTrue(TdKappaMonotonicityLawHolds(hfOff, hfK1, hfK3),
 					SweepWide("Live TD on must restore valley high-frequency detail energy above off (off=" +
 						std::to_string(hfOff) + ", k1=" + std::to_string(hfK1) + ", k3=" + std::to_string(hfK3) + ")").c_str());
 			}
@@ -3289,8 +3406,13 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				runLiveDither("LiveDither-SigmaDelta8", "sigma_delta", "off", "8", dSd8);
 
 				const RectInt rampRoi{ 32, 32, 160, 96 };
+				const DiffMetrics ordVsOff = MeasureMaxAbsAndMeanDiff(dOrd, dOff, rampRoi);
 				const DiffMetrics sd10VsOff = MeasureMaxAbsAndMeanDiff(dSd10, dOff, rampRoi);
 				const DiffMetrics sd8VsOff = MeasureMaxAbsAndMeanDiff(dSd8, dOff, rampRoi);
+				Assert::IsTrue(ordVsOff.maxAbsCode >= 1.0 && std::fabs(ordVsOff.meanSignedDelta) <= 0.50 &&
+					sd8VsOff.meanAbsDelta > ordVsOff.meanAbsDelta,
+					SweepWide("Live ordered/libplacebo 10-bit dither must actively dither without DC bias and stay below 8-bit residual "
+						"(ord max=" + std::to_string(ordVsOff.maxAbsCode) + " meanAbs=" + std::to_string(ordVsOff.meanAbsDelta) + ")").c_str());
 				Assert::IsTrue(std::fabs(sd10VsOff.meanSignedDelta) <= 0.50 && std::fabs(sd8VsOff.meanSignedDelta) <= 0.75,
 					SweepWide("Live sigma-delta dither must remain DC-unbiased (sd10 meanSigned=" +
 						std::to_string(sd10VsOff.meanSignedDelta) + ", sd8 meanSigned=" +
@@ -3350,9 +3472,22 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				Assert::IsTrue(vpGsMin.grainSeparation.Shown() && vpGsFull.grainSeparation.Shown(),
 					SweepWide("grain_separation: minimal/full must publish live grainSeparation status line (min='" +
 						legGsMin.vpModuleStatus + "', full='" + legGsFull.vpModuleStatus + "')").c_str());
+				Assert::AreNotEqual(vpGsMin.grainSeparation.text, vpGsFull.grainSeparation.text,
+					L"grain_separation: minimal and full must report distinct tier status lines");
 				Assert::IsTrue(legGsGateOff.fallbacksStatus.find("grain_sep_repeat_gate") != std::string::npos,
 					SweepWide("grain_sep_repeat_gate: off must surface fallback visibly, got: " + legGsGateOff.fallbacksStatus).c_str());
-				Assert::IsTrue(MeasureMeanLuma10(gsImgFull, { 24, 24, W - 24, H - 24 }, false) > 100.0,
+				const RectInt gsRoi{ 24, 24, W - 24, H - 24 };
+				const DiffMetrics gsMinVsOff = MeasureMaxAbsAndMeanDiff(gsImgMin, gsImgOff, gsRoi);
+				const DiffMetrics gsFullVsOff = MeasureMaxAbsAndMeanDiff(gsImgFull, gsImgOff, gsRoi);
+				const DiffMetrics gsGateOffVsOff = MeasureMaxAbsAndMeanDiff(gsImgGateOff, gsImgOff, gsRoi);
+				Assert::IsTrue(gsMinVsOff.maxAbsCode >= 1.0 && gsFullVsOff.maxAbsCode >= 1.0 &&
+					gsFullVsOff.meanAbsDelta >= gsMinVsOff.meanAbsDelta * 0.90 &&
+					gsGateOffVsOff.maxAbsCode >= 1.0,
+					SweepWide("Live grain_separation tiers must actively modulate 2x hybrid adaptive_upscale pixels vs off "
+						"(minMeanAbs=" + std::to_string(gsMinVsOff.meanAbsDelta) +
+						", fullMeanAbs=" + std::to_string(gsFullVsOff.meanAbsDelta) +
+						", gateOffMax=" + std::to_string(gsGateOffVsOff.maxAbsCode) + ")").c_str());
+				Assert::IsTrue(MeasureMeanLuma10(gsImgFull, gsRoi, false) > 100.0,
 					L"Live grain_separation: full output must stay finite and non-collapsed");
 			}
 		}

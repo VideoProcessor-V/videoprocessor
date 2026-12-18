@@ -15,6 +15,7 @@
 #include <VP-V/modules/colour/display_mapping/DvHostStage.h>
 #include <VP-V/modules/control/config/VpvApplyPolicy.h>
 #include <VP-V/modules/control/skeleton/RendererHostHelpers.h>
+#include <VP-V/modules/control/skeleton/SkeletonModule.h>
 #include <VP-V/modules/input/capture/filesource/FileHostSettings.h>
 #include <VP-V/modules/input/source_analysis/focus_map/FocusMapFill.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHost.h>
@@ -100,13 +101,39 @@ namespace VpvProphylactic6ClassSweepTests
 			CalibrationLutHost::EndPatternsForTeardown(nullptr, patternActive, lifecycle);
 			Assert::AreEqual(1, driveResumes, L"SWEEP-01: inactive teardown must not double-resume Dynamic Drive");
 
-			// SWEEP-06: ForgetVpNlsHost clears static VpNlsHostTable entry so ABA ImplState* reuse starts clean.
-			int dummyHostSlot = 42;
-			Vpv::RendererHost::ForgetVpNlsHost(&dummyHostSlot);
-			Assert::IsFalse(Vpv::RendererHost::IsVpNlsSafeFitLatched(&dummyHostSlot),
+			// SWEEP-06: Seed VpNlsHostTable with latched safe-fit & failed signature first (proving non-vacuous
+			// same-input negative control before ForgetVpNlsHost and preservation on an un-forgotten sibling host),
+			// then verify ForgetVpNlsHost erases ABA state for the recycled ImplState* address.
+			int recycledHostSlot = 42;
+			int liveSiblingHostSlot = 99;
+			struct ScopedVpNlsTableCleanup
+			{
+				const void* a;
+				const void* b;
+				~ScopedVpNlsTableCleanup()
+				{
+					Vpv::RendererHost::ForgetVpNlsHost(a);
+					Vpv::RendererHost::ForgetVpNlsHost(b);
+				}
+			} nlsCleanup{ &recycledHostSlot, &liveSiblingHostSlot };
+
+			pl_hook failedNlsHook{};
+			failedNlsHook.signature = 0xDEADBEEFCAFE1234ULL;
+			Vpv::RendererHost::RecordVpNlsSafeFitRetry(&recycledHostSlot, &failedNlsHook);
+			Vpv::RendererHost::RecordVpNlsSafeFitRetry(&liveSiblingHostSlot, &failedNlsHook);
+
+			Assert::IsTrue(Vpv::RendererHost::IsVpNlsSafeFitLatched(&recycledHostSlot),
+				L"SWEEP-06 negative control: recycled host pointer starts latched before ForgetVpNlsHost");
+			Assert::IsTrue(Vpv::RendererHost::HasFailedVpNlsSignature(&recycledHostSlot),
+				L"SWEEP-06 negative control: recycled host pointer carries failed signature before ForgetVpNlsHost");
+
+			Vpv::RendererHost::ForgetVpNlsHost(&recycledHostSlot);
+			Assert::IsFalse(Vpv::RendererHost::IsVpNlsSafeFitLatched(&recycledHostSlot),
 				L"SWEEP-06: ForgetVpNlsHost leaves zero latched safe-fit state for recycled host pointer");
-			Assert::IsFalse(Vpv::RendererHost::HasFailedVpNlsSignature(&dummyHostSlot),
+			Assert::IsFalse(Vpv::RendererHost::HasFailedVpNlsSignature(&recycledHostSlot),
 				L"SWEEP-06: ForgetVpNlsHost leaves zero failed signature state for recycled host pointer");
+			Assert::IsTrue(Vpv::RendererHost::IsVpNlsSafeFitLatched(&liveSiblingHostSlot),
+				L"SWEEP-06 negative control: un-forgotten sibling host retains safeFitLatched");
 		}
 
 		// SWEEP-02 (Class 2): SkeletonMemo::Decisions() and LastFallbackCause() strip per-frame ", frame <seq>"
@@ -154,6 +181,131 @@ namespace VpvProphylactic6ClassSweepTests
 			Assert::AreEqual(size_t(1), dec102.size());
 			Assert::AreEqual(dec101[0].reason, dec102[0].reason,
 				L"SWEEP-02: SkeletonMemo::Decisions() reason must remain invariant across steady-state frames");
+
+			// Also enforce frame-invariance on real production SkeletonGpuDispatcher ("of frame <seq>") and
+			// VectorEngine ("pair <from> -> <to>") decline templates (unmasking incomplete per-frame token removal):
+			VpSkeleton::SkeletonMemo dispMemo;
+			dispMemo.SetRenderThread(std::this_thread::get_id());
+			VpSkeleton::OwnerFill tapDecline;
+			tapDecline.fill = [](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				out.declineReason = "the tap plane of frame " + std::to_string(req.seq) + " is not there";
+				return false;
+			};
+			Assert::IsTrue(dispMemo.RegisterOwnerFill(
+				VpSkeleton::kEdgeMap, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kEdgeMap),
+				std::move(tapDecline)) == VpSkeleton::SkeletonMemo::Registration::Registered);
+			dispMemo.OnSeal(201u);
+			(void)dispMemo.Acquire(VpSkeleton::kEdgeMap, 201u, VpSkeleton::AcquireForm::Cpu);
+			const std::string tapSteady201 = dispMemo.LastFallbackCause(VpSkeleton::kEdgeMap);
+			dispMemo.OnSeal(202u);
+			(void)dispMemo.Acquire(VpSkeleton::kEdgeMap, 202u, VpSkeleton::AcquireForm::Cpu);
+			const std::string tapSteady202 = dispMemo.LastFallbackCause(VpSkeleton::kEdgeMap);
+			Assert::AreEqual(tapSteady201, tapSteady202,
+				L"SWEEP-02: 'of frame <seq>' production decline reason must remain frame-invariant");
+
+			VpSkeleton::SkeletonMemo pairMemo;
+			pairMemo.SetRenderThread(std::this_thread::get_id());
+			VpSkeleton::OwnerFill pairDecline;
+			pairDecline.fill = [](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				out.declineReason = "p2 cpu form: pair " + std::to_string(req.seq - 1u) + " -> " +
+					std::to_string(req.seq) + " refused (stamps or confirmed cut)";
+				return false;
+			};
+			Assert::IsTrue(pairMemo.RegisterOwnerFill(
+				VpSkeleton::kEdgeMap, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kEdgeMap),
+				std::move(pairDecline)) == VpSkeleton::SkeletonMemo::Registration::Registered);
+			pairMemo.OnSeal(201u);
+			(void)pairMemo.Acquire(VpSkeleton::kEdgeMap, 201u, VpSkeleton::AcquireForm::Cpu);
+			const std::string pairSteady201 = pairMemo.LastFallbackCause(VpSkeleton::kEdgeMap);
+			pairMemo.OnSeal(202u);
+			(void)pairMemo.Acquire(VpSkeleton::kEdgeMap, 202u, VpSkeleton::AcquireForm::Cpu);
+			const std::string pairSteady202 = pairMemo.LastFallbackCause(VpSkeleton::kEdgeMap);
+			Assert::AreEqual(pairSteady201, pairSteady202,
+				L"SWEEP-02: 'pair <from> -> <to>' production decline reason must remain frame-invariant");
+		}
+
+		// SWEEP-04 (Class 2): SkeletonModule with analysis_lane=off preserves sealed memo entries across
+		// cadenceRepeat FramePhase::Begin refreshes via activeMemoSealSeq and clears the guard on OnQueue flush/reset.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Sweep04LaneOffCadenceRepeatPreservesSealedMemoAndOnQueueClearsGuard)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Sweep04LaneOffCadenceRepeatPreservesSealedMemoAndOnQueueClearsGuard)
+		{
+			namespace RE = RendererExtension;
+			ScopedTempIniFile laneOffFile("[vpv.skeleton]\nanalysis_lane: off\n");
+			const std::string cfgPath = laneOffFile.path;
+			Vpv::Skeleton::SkeletonModule sk([cfgPath](ConfigFile& c) {
+				return c.Load(cfgPath, ConfigFile::ReadPolicy::Fresh);
+			});
+			int fakeHost = 7;
+			struct ScopedHostRelease
+			{
+				Vpv::Skeleton::SkeletonModule& m;
+				const void* h;
+				~ScopedHostRelease()
+				{
+					RE::LifecycleFacts lf{};
+					lf.host = h;
+					lf.kind = RE::Lifecycle::GpuReleased;
+					m.OnLifecycle(lf);
+				}
+			} releaseGuard{ sk, &fakeHost };
+
+			int fillCalls = 0;
+			VpSkeleton::OwnerFill countingFill;
+			countingFill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				++fillCalls;
+				out.record = std::make_shared<uint64_t>(req.seq);
+				out.bytes = sizeof(uint64_t);
+				return true;
+			};
+			Assert::IsTrue(sk.RegisterOwnerFill(
+				VpSkeleton::kEdgeMap, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kEdgeMap),
+				std::move(countingFill)) == VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			// Materialize MemoHost on fakeHost with analysis_lane=off:
+			const Vpv::Skeleton::FrameMemo fmInit = sk.MemoFor(&fakeHost, 7u);
+			Assert::IsTrue(fmInit.Valid() && fmInit.memo != nullptr);
+			Assert::IsFalse(sk.Active(&fakeHost), L"SWEEP-04 precondition: analysis_lane=off keeps async lane inactive");
+
+			RE::FrameContext begin7{};
+			begin7.host = &fakeHost;
+			begin7.phase = RE::FramePhase::Begin;
+			begin7.seq = 7;
+			(void)sk.OnFrame(begin7);
+			const uint64_t sealsAfterFirstBegin = fmInit.memo->Seals();
+			Assert::IsTrue(fmInit.memo->Acquire(VpSkeleton::kEdgeMap, 7u, VpSkeleton::AcquireForm::Cpu).Available());
+			Assert::AreEqual(1, fillCalls, L"SWEEP-04: initial Begin(seq=7) computes and caches memo entry once");
+
+			// Cadence-repeat refresh on the same seq == 7 must NOT re-seal or evict the cached spot:
+			(void)sk.OnFrame(begin7);
+			Assert::AreEqual(sealsAfterFirstBegin, fmInit.memo->Seals(),
+				L"SWEEP-04: repeated FramePhase::Begin on same seq must not re-run OnSeal when analysis_lane=off");
+			Assert::IsTrue(fmInit.memo->Acquire(VpSkeleton::kEdgeMap, 7u, VpSkeleton::AcquireForm::Cpu).Available());
+			Assert::AreEqual(1, fillCalls, L"SWEEP-04: cadenceRepeat Acquire(seq=7) reuses cached spot without recomputing");
+
+			// Queue flush clears activeMemoSealSeq and bumps epoch so post-flush seq == 7 re-seals cleanly:
+			RE::QueueFacts flushFacts{};
+			flushFacts.host = &fakeHost;
+			flushFacts.kind = RE::QueueEvent::Flush;
+			sk.OnQueue(flushFacts);
+			(void)sk.OnFrame(begin7);
+			Assert::AreEqual(sealsAfterFirstBegin + 1u, fmInit.memo->Seals(),
+				L"SWEEP-04: OnQueue(Flush) must clear activeMemoSealSeq so post-flush seq=7 seals in new epoch");
+			Assert::IsTrue(fmInit.memo->Acquire(VpSkeleton::kEdgeMap, 7u, VpSkeleton::AcquireForm::Cpu).Available());
+			Assert::AreEqual(2, fillCalls, L"SWEEP-04: post-flush seq=7 recomputes cleanly in new epoch");
+
+			// Same-input negative control: calling SkeletonMemo::OnSeal(7) directly twice without activeMemoSealSeq increments Seals():
+			VpSkeleton::SkeletonMemo rawMemo;
+			rawMemo.SetRenderThread(std::this_thread::get_id());
+			rawMemo.OnSeal(7u);
+			const uint64_t rawSeals1 = rawMemo.Seals();
+			rawMemo.OnSeal(7u);
+			Assert::AreEqual(rawSeals1 + 1u, rawMemo.Seals(),
+				L"SWEEP-04 negative control: unguarded OnSeal(7) on cadence repeat re-seals every refresh");
 		}
 
 		// SWEEP-04 + SWEEP-11 (Class 2 + Class 4): PrepareHdr10PlusDtmFallback holds OnePole envelope and cutSnaps
@@ -272,6 +424,18 @@ namespace VpvProphylactic6ClassSweepTests
 			const FileSource::FileHostSettings offSettings = FileSource::ReadFileHostSettings(vpvOff);
 			Assert::IsTrue(offSettings.ambient.empty(),
 				L"negative control: ambient mode=off must not export a room preset into rule variables");
+
+			ScopedTempIniFile vpvDefaultDarkFile("[ambient]\nmode: manual\n");
+			ConfigFile vpvDefaultDark;
+			Assert::IsTrue(vpvDefaultDark.Load(vpvDefaultDarkFile.path, ConfigFile::ReadPolicy::Fresh));
+			Assert::AreEqual(std::string("dark"), FileSource::ReadFileHostSettings(vpvDefaultDark).ambient,
+				L"SWEEP-20: manual ambient with omitted room must default to 'dark'");
+
+			ScopedTempIniFile vpvSensorFile("[ambient]\nmode: sensor\nroom: lit\n");
+			ConfigFile vpvSensor;
+			Assert::IsTrue(vpvSensor.Load(vpvSensorFile.path, ConfigFile::ReadPolicy::Fresh));
+			Assert::IsTrue(FileSource::ReadFileHostSettings(vpvSensor).ambient.empty(),
+				L"SWEEP-20 negative control: sensor ambient mode must not export static manual room preset");
 		}
 
 		// SWEEP-12 + SWEEP-13 (Class 3 + Class 4): Guarded CPU reads avoid sticky NoOwnerFill latches,

@@ -430,10 +430,13 @@ namespace ChaosSoakV2
 			}
 		}
 
-		const std::array<uint64_t, 4>& State() const noexcept { return m_s; }
+		std::array<uint64_t, 4> State() const noexcept
+		{
+			return std::array<uint64_t, 4>{ { m_s[0], m_s[1], m_s[2], m_s[3] } };
+		}
 
 	private:
-		std::array<uint64_t, 4> m_s;
+		uint64_t m_s[4]{ 0ULL, 0ULL, 0ULL, 0ULL };
 	};
 
 	// Pure integer-to-ASCII canonical decimal formatter for milli-units (10^-3).

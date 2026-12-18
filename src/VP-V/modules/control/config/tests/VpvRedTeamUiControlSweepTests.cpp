@@ -68,7 +68,9 @@
 #include <QCoreApplication>
 #include <QDialog>
 #include <QDoubleSpinBox>
+#include <QDoubleValidator>
 #include <QFileInfo>
+#include <QIntValidator>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -88,6 +90,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -2078,13 +2081,118 @@ namespace
 				{
 					if (!swept.count(name.toStdString()) && !le->isReadOnly())
 					{
-						const QString cur = le->text().trimmed();
-						bool numOk = false;
-						const double numVal = cur.toDouble(&numOk);
-						if (numOk)
-							rtDriveLineEdit(le, QString::number(numVal > 0.5 ? numVal * 0.8 : 0.5, 'g', 4));
-						rtRecordSwept(swept, name);
-						++drivenCount;
+						bool droveLineEdit = false;
+						if (name.endsWith(QStringLiteral(".use_mode.rule_edit")))
+						{
+							rtDriveLineEdit(le, QStringLiteral("${cadence} >= 50"));
+							droveLineEdit = true;
+						}
+						else if (name == QStringLiteral("config.led_drive.default.steps_up_dark") ||
+							name == QStringLiteral("config.led_drive.default.steps_up_bright") ||
+							name == QStringLiteral("config.led_drive.default.steps_down"))
+						{
+							rtDriveLineEdit(le, QStringLiteral("100:6, 50:4, 25:2, 10:1, 0:1"));
+							droveLineEdit = true;
+						}
+						else if (name == QStringLiteral("config.led_drive.default.apl_weights"))
+						{
+							rtDriveLineEdit(le, QStringLiteral("0.2126, 0.7152, 0.0722"));
+							droveLineEdit = true;
+						}
+						else if (name == QStringLiteral("config.led_drive.default.curve"))
+						{
+							rtDriveLineEdit(le, QStringLiteral("0:95, 40:190, 100:250, 255:255"));
+							droveLineEdit = true;
+						}
+						else if (name == QStringLiteral("config.projector.default.flux_table"))
+						{
+							rtDriveLineEdit(le, QStringLiteral("60:0.21,255:1"));
+							droveLineEdit = true;
+						}
+						else if (name == QStringLiteral("config.calibration.display_name"))
+						{
+							rtDriveLineEdit(le, QStringLiteral("VPV-Audit-Display"));
+							droveLineEdit = true;
+						}
+						else if (name == QStringLiteral("config.calibration.display_type"))
+						{
+							rtDriveLineEdit(le, QStringLiteral("l"));
+							droveLineEdit = true;
+						}
+						else if (name == QStringLiteral("config.calibration.led_sensor_port") ||
+							name.endsWith(QStringLiteral(".port")))
+						{
+							rtDriveLineEdit(le, QStringLiteral("COM6"));
+							droveLineEdit = true;
+						}
+						else if (name == QStringLiteral("config.vprenderer.sdr_contrast_recovery"))
+						{
+							rtDriveLineEdit(le, QStringLiteral("0.75"));
+							droveLineEdit = true;
+						}
+						else if (const auto* iv = qobject_cast<const QIntValidator*>(le->validator()))
+						{
+							const int lo = (std::max)(0, iv->bottom());
+							const int hi = (std::min)(100000, iv->top());
+							bool curOk = false;
+							const int curInt = le->text().trimmed().toInt(&curOk);
+							const int cand = (std::min)((std::max)(lo + 2, 1), hi);
+							const int target = (curOk && curInt == cand) ? (std::min)(lo + 1, hi) : cand;
+							rtDriveLineEdit(le, QString::number(target));
+							droveLineEdit = true;
+						}
+						else if (const auto* dv = qobject_cast<const QDoubleValidator*>(le->validator()))
+						{
+							const double lo = (std::max)(0.0, dv->bottom());
+							const double hi = (std::min)(1000.0, dv->top());
+							const int dec = (std::max)(1, (std::min)(3, dv->decimals()));
+							const double factor = (dec == 1) ? 10.0 : ((dec == 2) ? 100.0 : 1000.0);
+							double target = std::floor((lo + 0.25 * (hi - lo)) * factor + 0.5) / factor;
+							target = (std::max)(lo, (std::min)(hi, target));
+							rtDriveLineEdit(le, QString::number(target, 'g', 4));
+							droveLineEdit = true;
+						}
+						else
+						{
+							std::string numTok = le->text().trimmed().toStdString();
+							if (numTok.empty())
+							{
+								static const std::regex anchoredPhNumRe(
+									"^\\s*(?:(?:Default|Inherited):\\s*)?(-?[0-9]+(?:\\.[0-9]+)?)(?:\\s*(?:=\\s*off.*|\\(off\\)|\\(default\\)))?\\s*$");
+								const std::string ph = le->placeholderText().toStdString();
+								std::smatch m;
+							if (std::regex_match(ph, m, anchoredPhNumRe))
+									numTok = m[1].str();
+							}
+							if (!numTok.empty())
+							{
+								if (numTok.find('.') == std::string::npos)
+								{
+									bool intOk = false;
+									const int intVal = QString::fromStdString(numTok).toInt(&intOk);
+									if (intOk)
+									{
+										rtDriveLineEdit(le, QString::number(intVal > 1 ? intVal - 1 : 1));
+										droveLineEdit = true;
+									}
+								}
+								else
+								{
+									bool numOk = false;
+									const double numVal = QString::fromStdString(numTok).toDouble(&numOk);
+									if (numOk)
+									{
+										rtDriveLineEdit(le, QString::number(numVal > 0.5 ? numVal * 0.8 : 0.5, 'g', 4));
+										droveLineEdit = true;
+									}
+								}
+							}
+						}
+						if (droveLineEdit)
+						{
+							rtRecordSwept(swept, name);
+							++drivenCount;
+						}
 					}
 				}
 				else if (auto* lw = qobject_cast<QListWidget*>(w))
@@ -2158,15 +2266,30 @@ namespace
 
 			saveVpv(dlg);
 
-			for (const char* checkName : {
-				"config.led_drive.default.led_ceiling",
-				"config.led_drive.default.led_floor",
-				"config.vprenderer.dejudder_roll_hi",
-				"config.vprenderer.adaptive_edge_hi" })
+			for (QWidget* w : dlg.findChildren<QWidget*>())
 			{
-				if (auto* w = dlg.findChild<QWidget*>(QString::fromLatin1(checkName)))
-					expectedAfterSave[checkName] = rtReadWidgetState(w);
+				if (!rtIsValueWidget(w) || rtIsAuditedChromeOrNonPersistControl(w) || !w->isEnabled())
+					continue;
+				if (qobject_cast<QListWidget*>(w) != nullptr)
+					continue;
+				const QString qn = w->objectName();
+				if (qn.contains(QStringLiteral(".use_mode.")))
+					continue;
+				if (qn.startsWith(QStringLiteral("config.led_drive.default.")) ||
+					qn.startsWith(QStringLiteral("config.vprenderer.")) ||
+					qn.startsWith(QStringLiteral("vpv.camera.")) ||
+					qn.startsWith(QStringLiteral("vpv.skeleton.")))
+				{
+					if (auto* le = qobject_cast<QLineEdit*>(w))
+					{
+						if (le->isReadOnly() || le->text().trimmed().isEmpty())
+							continue;
+					}
+					expectedAfterSave[qn.toStdString()] = rtReadWidgetState(w);
+				}
 			}
+			require(expectedAfterSave.size() >= 16u,
+				"Full sweep reload verification must snapshot >= 16 persistent controls across domains");
 		}
 
 		// Validate saved vpv.cfg and verify reload into fresh ConfigEditorWindow + VpvConfigDialog
@@ -2178,7 +2301,13 @@ namespace
 		for (std::map<std::string, QString>::const_iterator it = expectedAfterSave.begin(); it != expectedAfterSave.end(); ++it)
 		{
 			auto* w = requireControl<QWidget>(dlgReload, QString::fromStdString(it->first));
-			require(rtReadWidgetState(w) == it->second,
+			const QString actualState = rtReadWidgetState(w);
+			bool okActual = false, okExpected = false;
+			const double actualNum = actualState.toDouble(&okActual);
+			const double expectedNum = it->second.toDouble(&okExpected);
+			const bool matches = (actualState == it->second) ||
+				(okActual && okExpected && std::abs(actualNum - expectedNum) <= 1e-6);
+			require(matches,
 				("Full sweep round-trip mismatch on " + it->first).c_str());
 		}
 		return drivenCount;
@@ -2238,6 +2367,14 @@ namespace
 			const bool valid = Vpv::SidecarConfig::ValidateVpvConfig(badCfg, err);
 			require(!valid && !err.empty(),
 				(std::string("Negative control failed to reject ") + kNegativeCases[i].label).c_str());
+			if (std::strstr(kNegativeCases[i].label, "[RT-02]") != nullptr)
+			{
+				require(err.find("auto") != std::string::npos &&
+					err.find("v210") != std::string::npos &&
+					err.find("rgb12") != std::string::npos &&
+					err.find("off") != std::string::npos,
+					("[RT-02]: decklink ycbcr_12bit_capture diagnostic must list all accepted values (auto, rgb12, v210, off); got: " + err).c_str());
+			}
 		}
 
 		// Also verify VpvRendererSettings::ReadProfile clamps/flags invalid raw values visibly in pipelineSettingsProblems
@@ -2415,6 +2552,7 @@ namespace
 			"cnn_residual_stabilise", "dither_vectors", "interpolation_grain", "pipeline_original_pathway",
 			"retirement_a", "retirement_b", "retirement_c", "retirement_d",
 			"magewell_recover_faults", "capture_display_fixes",
+			"camera_use_deband", "camera_use_filler",
 			"analysis_lane_chunk_us", "analysis_lane_deterministic", "analysis_lane_test_wait_ms",
 			"source_stats_walk", "skeleton_gpu_gap", "grain_split_storage", "lane_tap_source",
 		};
@@ -2465,11 +2603,12 @@ namespace
 		checkRuleVector("Startup[logging]", MainConfigSchema::SchemaHooks::VpRules("logging"));
 
 		const std::string schemaPath = rtFindRepoSourceFile("src/VP-V/modules/control/config/VpvSchemaKeys.h");
-		if (!schemaPath.empty())
+		require(!schemaPath.empty(),
+			"Auto-maintenance VpvSchemaKeys.h gate: failed to locate src/VP-V/modules/control/config/VpvSchemaKeys.h");
 		{
 			std::ifstream in(schemaPath.c_str(), std::ios::binary);
 			const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-			static const std::regex keyRe("key\\s*==\\s*\"([a-z0-9_]+)\"");
+			static const std::regex keyRe("(?:key|value\\.first)\\s*==\\s*\"([a-z0-9_]+)\"");
 			for (std::sregex_iterator it(text.begin(), text.end(), keyRe), end; it != end; ++it)
 			{
 				const std::string k = (*it)[1].str();
@@ -2478,6 +2617,23 @@ namespace
 					continue;
 				require(sweptKeyNames.count(k) > 0,
 					("Auto-maintenance VpvSchemaKeys.h gate: key '" + k + "' has no swept Qt widget").c_str());
+			}
+		}
+		const std::string validationPath = rtFindRepoSourceFile("src/VP-V/modules/control/config/VpvSchemaValidation.cpp");
+		require(!validationPath.empty(),
+			"Auto-maintenance VpvSchemaValidation.cpp gate: failed to locate src/VP-V/modules/control/config/VpvSchemaValidation.cpp");
+		{
+			std::ifstream in(validationPath.c_str(), std::ios::binary);
+			const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			static const std::regex camAndSkelRe("\"((?:camera|analysis_lane|skeleton|grain_split|lane_tap|source_stats|face_detect|activity_toast|rpc_sidecar)[a-z0-9_]*)\"");
+			for (std::sregex_iterator it(text.begin(), text.end(), camAndSkelRe), end; it != end; ++it)
+			{
+				const std::string k = (*it)[1].str();
+				if (auditedSchemaExceptions.count(k) ||
+					RetiredSettings::FindKey(k) || RetiredSettings::FindVpvKey(k))
+					continue;
+				require(sweptKeyNames.count(k) > 0,
+					("Auto-maintenance VpvSchemaValidation.cpp gate: key '" + k + "' has no swept Qt widget").c_str());
 			}
 		}
 	}

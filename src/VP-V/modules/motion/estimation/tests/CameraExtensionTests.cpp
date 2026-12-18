@@ -425,6 +425,9 @@ namespace CameraExtensionTestsNs
 		// Toggling camera_link report -> off destroys CameraLinkCore while the shared VpIndicator::Indicator
 		// remains alive and continues observing frames. Pre-fix code captured raw `this` in
 		// CameraLinkCore::RegisterReader, causing deterministic 0xC0000005 UAF on the next Indicator::Observe.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LiveToggleOffAndBackOnDoesNotDangleCameraIndicatorReader)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(LiveToggleOffAndBackOnDoesNotDangleCameraIndicatorReader)
 		{
 			// 1. Negative control: prove Indicator::Observe actively invokes registered camera-fit

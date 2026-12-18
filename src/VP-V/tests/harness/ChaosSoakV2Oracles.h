@@ -210,9 +210,18 @@ namespace ChaosSoakV2
 	// `return`, `break`, thrown exception, or skipped teardown check automatically fails Oracle 1 closed.
 	class ScopedLegExecutionGuard
 	{
+		static int ActiveUncaughtExceptions() noexcept
+		{
+#if defined(__cpp_lib_uncaught_exceptions) && __cpp_lib_uncaught_exceptions >= 201411L
+			return std::uncaught_exceptions();
+#else
+			return std::uncaught_exception() ? 1 : 0;
+#endif
+		}
+
 	public:
 		explicit ScopedLegExecutionGuard(Oracle1LegTrace& trace) noexcept
-			: m_trace(trace), m_uncaughtOnEntry(std::uncaught_exceptions())
+			: m_trace(trace), m_uncaughtOnEntry(ActiveUncaughtExceptions())
 		{
 			m_trace.earlyExit = true;
 			m_trace.teardownVerified = false;
@@ -220,7 +229,7 @@ namespace ChaosSoakV2
 
 		~ScopedLegExecutionGuard() noexcept
 		{
-			const int nowUncaught = std::uncaught_exceptions();
+			const int nowUncaught = ActiveUncaughtExceptions();
 			if (nowUncaught > m_uncaughtOnEntry)
 			{
 				m_trace.uncaughtExceptionsDelta = nowUncaught - m_uncaughtOnEntry;
