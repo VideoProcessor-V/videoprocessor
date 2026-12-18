@@ -1161,7 +1161,8 @@ namespace VpvSweep2CRedTests
 			Assert::AreEqual(0.004, floor.Floor(), 1e-6);
 
 			// Same-input negative control: unfixed `(10.01667 - 10.05) / 0.0` yields -Inf, which bypassed `if (delta >= 1.0)`!
-			const double unfixedDelta = (10.0166667 - 10.05) / 0.0;
+			volatile double zeroSourcePeriod = 0.0;
+			const double unfixedDelta = (10.0166667 - 10.05) / zeroSourcePeriod;
 			Assert::IsFalse(unfixedDelta >= 1.0,
 				L"Negative control: -Inf delta from 0.0 sourcePeriod bypassed `delta >= 1.0` stop check");
 		}
