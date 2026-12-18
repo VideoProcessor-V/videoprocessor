@@ -174,7 +174,7 @@ bool VpvHostAccess::RendererState::GetFallbacksStatus(CString& status) const
 	if (!impl->unattachedOriginalLock.load(std::memory_order_acquire) &&
 		!impl->pipelineSlots.OriginalPathway())
 	{
-		const FallbackCatalog::Decision retireFb = VpWarmupReaper::RetireFallbackDecision();
+		const FallbackCatalog::Decision retireFb = VpWarmupReaper::RetireFallbackDecision(impl->warmupReaperOwnerId);
 		if (retireFb.engaged)
 			FallbackStatus::MergeEntry(merged, { retireFb.id, retireFb.reason });
 	}

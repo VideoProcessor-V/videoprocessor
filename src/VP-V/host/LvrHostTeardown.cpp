@@ -430,6 +430,7 @@ namespace VpvHostTeardown
 				VpvHostInternal::SaveTestShaderCacheOverride(*s);
 				s->FlushDejudderHolds();
 				VpSkeleton::VramUsers::Instance().WithdrawAll(s);
+				VpWarmupReaper::UnbindHostOwner(s, s->warmupReaperOwnerId);
 				VpvHostStore::DestroyImpl(ctx.billImpl);
 				return;
 			}
@@ -444,7 +445,10 @@ namespace VpvHostTeardown
 				if (rs && !RendererState::BillImplPtr(*ctx.renderer) && rs->m_boundImpl)
 				{
 					if (const auto bound = VpvHostStore::FindImplShared(rs->m_boundImpl))
+					{
 						VpSkeleton::VramUsers::Instance().WithdrawAll(bound.get());
+						VpWarmupReaper::UnbindHostOwner(bound.get(), bound->warmupReaperOwnerId);
+					}
 					VpvHostStore::DestroyImpl(rs->m_boundImpl);
 					rs->m_boundImpl = nullptr;
 				}
@@ -470,7 +474,10 @@ namespace VpvHostTeardown
 					else
 					{
 						if (const auto bound = VpvHostStore::FindImplShared(rs->m_boundImpl))
+						{
 							VpSkeleton::VramUsers::Instance().WithdrawAll(bound.get());
+							VpWarmupReaper::UnbindHostOwner(bound.get(), bound->warmupReaperOwnerId);
+						}
 						VpvHostStore::DestroyImpl(rs->m_boundImpl);
 					}
 					rs->m_boundImpl = nullptr;
@@ -492,6 +499,7 @@ namespace VpvHostTeardown
 			VpvDrainEarlyUploadWorker(s);
 			VpvClearAnalysisCaches(s);
 			VpSkeleton::VramUsers::Instance().WithdrawAll(s);
+			VpWarmupReaper::ForgetOwner(s, s->warmupReaperOwnerId);
 			Vpv::Diagnostics::ActivityToastGpu::ForgetHostOnDestroy(s);
 			s->FlushDejudderHolds();
 			Vpv::RendererHost::ForgetVpNlsHostState(s);

@@ -1820,7 +1820,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         frameParams.dither_params = nullptr;
         frameParams.error_diffusion = nullptr;
     }
-    h.SyncFallback(VpWarmupReaper::RetireFallbackDecision());
+    h.SyncFallback(VpWarmupReaper::RetireFallbackDecision(h.warmupReaperOwnerId));
     const pl_gpu currentGpu = h.d3d11 ? h.d3d11->gpu : nullptr;
     if (h.outputMerger && h.outputMerger->Gpu() != currentGpu)
     {

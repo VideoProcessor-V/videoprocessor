@@ -731,7 +731,7 @@ namespace Vpv
 								const std::string norm = ConfigFile::NormalizeName(value);
 								return norm == "auto" || norm == "v210" || norm == "rgb12" || norm == "off";
 							},
-							"one of: rgb12, v210, off"
+							"one of: auto, rgb12, v210, off"
 						}
 					};
 					rules.push_back(ConfigSchema::Choice("rgb_8bit_packing", { "AUTO", "ARGB", "BGRA" }));

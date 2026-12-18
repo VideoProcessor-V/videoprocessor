@@ -815,9 +815,9 @@ namespace Vpv
 		struct HostState
 		{
 			explicit HostState(const void* h) : host(h), ownerGen(VpFrameAnalysis::SourceFrameTap::Generation(h)),
-				seenEpoch(VpFrameAnalysis::SourceFrameTap::Epoch()) {}
+				warmupOwnerId(VpWarmupReaper::ResolveHostOwnerId(h)), seenEpoch(VpFrameAnalysis::SourceFrameTap::Epoch()) {}
 			const void* host;
-			const uint64_t ownerGen;   // the tap generation of the renderer this state was built for (address reuse = stale)
+			const uint64_t ownerGen, warmupOwnerId;   // tap generation & per-instance VpWarmupReaper owner token (address reuse = stale)
 			uint64_t seenEpoch;
 
 			// Written by the lifecycle thread (the render thread), read there.
@@ -898,7 +898,7 @@ namespace Vpv
 			VpSkeleton::OverloadStep shownOverloadStep = VpSkeleton::OverloadStep::None;
 			std::string shownOverloadFillLine;      // W4-T1-FIX (L-2): refresh immediately if FillOff names change while step stays FillOff
 			std::string lastOverloadFillNotice;     // one-time FillOff notice captured from TakeFillNotice
-			uint64_t shownQueueKey = ~uint64_t(0);   // the queue-in-use / starve state the cached status text was built for
+			uint64_t shownQueueKey = ~uint64_t(0), shownWarmupRetireKey = 0;   // queue-in-use / starve & per-owner warmup retire state cached text was built for
 
 			// S5 regulator feed (render thread): the module's own clock between its Begin and AfterRender of one frame.
 			uint64_t renderBeginUs = 0;
@@ -6109,13 +6109,18 @@ namespace Vpv
 			const bool liveDriven = st.entranceLiveDriven.load(std::memory_order_acquire);
 			const VpSkeleton::OverloadStep overloadStep = st.overload.State().step;
 			const bool overloadFillMoved = st.overload.FillLine() != st.shownOverloadFillLine;
+			const VpWarmupReaper::RetireState warmupRetireState =
+				VpWarmupReaper::RetireStatusForHost(st.host, st.warmupOwnerId);
+			const uint64_t warmupRetireKey =
+				(static_cast<uint64_t>(warmupRetireState.pending) << 32) ^ warmupRetireState.overdue;
 			const bool due = st.frames <= kEarlyRefreshFrames || st.frames % kRefreshEvery == 1 || st.waiting != st.shownWaiting ||
 				hasBundle != st.shownBundle || queueWired != st.shownQueueWired || queueKey != st.shownQueueKey || vetoCode != st.shownVetoOff ||
 				noGrid != st.shownNoGrid || sceneRunMisses != st.shownSceneRunMisses ||
 				provisionalCutWithdrawn != st.shownProvisionalCutWithdrawn || liveDriven != st.shownEntranceLiveDriven ||
-				overloadStep != st.shownOverloadStep || overloadFillMoved;
+				overloadStep != st.shownOverloadStep || overloadFillMoved || warmupRetireKey != st.shownWarmupRetireKey;
 			if (!due)
 				return;
+			st.shownWarmupRetireKey = warmupRetireKey;
 			st.shownVetoOff = vetoCode;
 			const std::string vetoOff(SceneVetoOffText(vetoCode));
 			st.shownNoGrid = noGrid;
@@ -6148,8 +6153,9 @@ namespace Vpv
 				const std::shared_ptr<FaceMask::Producer> fp = std::atomic_load(&st.face);
 				addDecision(FaceMask::StatusDecision(st.settings.FaceWanted(), fp.get(), st.faceRegistered, false, st.faceRegistrationWhy));
 			}
-			if (!VpWarmupReaper::RetireNote().empty())
-				addDecision(VpWarmupReaper::RetireFallbackDecision());
+			const std::string warmupRetire = VpWarmupReaper::FormatRetireNote(warmupRetireState);
+			if (!warmupRetire.empty())
+				addDecision(VpWarmupReaper::MakeRetireFallbackDecision(warmupRetireState));
 			addDecision(QueueDecision(queueWired));   // visible: the record histories sit at their floors until the queue is delivered
 			{
 				// The live queue feed (owner decision 2026-11-07): a feed above the ring-slot budget is capped, and a lane lead that fell below its
@@ -6343,7 +6349,6 @@ addDecision(FallbackCatalog::SkeletonVramKnown(hasBundle ? std::string(VpSkeleto
 				const std::shared_ptr<FaceMask::Producer> fp = std::atomic_load(&st.face);
 				full.push_back(FaceMask::StatusLine(st.settings.FaceWanted(), fp.get()));   // brief C: Ctrl+I / Config status (on, or a retire pending)
 			}
-			const std::string warmupRetire = VpWarmupReaper::RetireNote();
 			if (!warmupRetire.empty())
 				full.push_back(warmupRetire);
 			full.push_back(st.budgetFeed.StatusLine());   // S0: the spare slot budget, never silent (rule 5)

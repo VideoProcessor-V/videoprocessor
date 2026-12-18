@@ -665,6 +665,8 @@ namespace VpMotionWarmup
 		~Controller() { Stop(); }
 		Controller(const Controller&) = delete;
 		Controller& operator=(const Controller&) = delete;
+		void SetReaperOwnerId(uint64_t ownerId) noexcept { reaperOwnerId = ownerId; }
+		uint64_t ReaperOwnerId() const noexcept { return reaperOwnerId; }
 
 		struct Outcome
 		{
@@ -814,7 +816,7 @@ namespace VpMotionWarmup
 				activeCancel.reset();
 			}
 			if (activeWorker)
-				VpWarmupReaper::Retire(std::move(activeWorker), cancelToRetire);
+				VpWarmupReaper::Retire(std::move(activeWorker), cancelToRetire, reaperOwnerId);
 			worker.Invalidate(true);
 			{
 				std::lock_guard<std::mutex> lock(published->mutex);
@@ -960,6 +962,7 @@ namespace VpMotionWarmup
 
 		NlsPipelinePreparation worker;   // retained for MotionWarmupControllerTests ABI; production jobs run on activeWorker
 		std::shared_ptr<NlsPipelinePreparation> activeWorker;
+		uint64_t reaperOwnerId = 0;
 		mutable std::mutex cancelMutex;
 		std::shared_ptr<std::atomic<bool>> activeCancel;
 		std::shared_ptr<Published> published = std::make_shared<Published>();

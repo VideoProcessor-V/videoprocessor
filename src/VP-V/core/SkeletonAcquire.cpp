@@ -1139,26 +1139,87 @@ std::vector<std::string> SkeletonMemo::StatusLines() const
 
 namespace
 {
+    inline bool IsAsciiDigit(char c)
+    {
+        return c >= '0' && c <= '9';
+    }
+
+    inline bool IsAsciiWordChar(char c)
+    {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '_';
+    }
+
+    inline bool ConsumeSeqToken(const std::string& raw, size_t pos, size_t& afterOut)
+    {
+        if (pos >= raw.size() || !IsAsciiDigit(raw[pos]))
+            return false;
+        size_t j = pos;
+        while (j < raw.size() && IsAsciiDigit(raw[j]))
+            ++j;
+        if (j < raw.size()) {
+            if (IsAsciiWordChar(raw[j]))
+                return false;
+            if ((raw[j] == '.' || raw[j] == ':') && j + 1 < raw.size() && IsAsciiDigit(raw[j + 1]))
+                return false;
+        }
+        afterOut = j;
+        return true;
+    }
+
     std::string StripPerFrameSeqTokens(const std::string& raw)
     {
         std::string out;
         out.reserve(raw.size());
         size_t i = 0;
         while (i < raw.size()) {
-            if (raw.compare(i, 8, ", frame ") == 0 && i + 8 < raw.size()
-                && raw[i + 8] >= '0' && raw[i + 8] <= '9') {
-                i += 8;
-                while (i < raw.size() && raw[i] >= '0' && raw[i] <= '9')
-                    ++i;
+            size_t after = 0;
+            if (raw.compare(i, 8, ", frame ") == 0 && ConsumeSeqToken(raw, i + 8, after)) {
+                i = after;
                 continue;
             }
-            if (raw.compare(i, 10, "for frame ") == 0 && i + 10 < raw.size()
-                && raw[i + 10] >= '0' && raw[i + 10] <= '9') {
-                out += "for frame";
-                i += 10;
-                while (i < raw.size() && raw[i] >= '0' && raw[i] <= '9')
-                    ++i;
-                continue;
+            const bool atWordStart = (i == 0 || !IsAsciiWordChar(raw[i - 1]));
+            if (atWordStart) {
+                if (raw.compare(i, 10, "for frame ") == 0 && ConsumeSeqToken(raw, i + 10, after)) {
+                    out += "for frame";
+                    i = after;
+                    continue;
+                }
+                if (raw.compare(i, 9, "of frame ") == 0 && ConsumeSeqToken(raw, i + 9, after)) {
+                    out += "of frame";
+                    i = after;
+                    continue;
+                }
+                if (raw.compare(i, 17, "for source frame ") == 0 && ConsumeSeqToken(raw, i + 17, after)) {
+                    out += "for source frame";
+                    i = after;
+                    continue;
+                }
+                if (raw.compare(i, 9, "at frame ") == 0 && ConsumeSeqToken(raw, i + 9, after)) {
+                    out += "at frame";
+                    i = after;
+                    continue;
+                }
+                if (raw.compare(i, 13, "for sequence ") == 0 && ConsumeSeqToken(raw, i + 13, after)) {
+                    out += "for sequence";
+                    i = after;
+                    continue;
+                }
+                size_t afterFrom = 0;
+                size_t afterTo = 0;
+                if (raw.compare(i, 5, "pair ") == 0
+                    && ConsumeSeqToken(raw, i + 5, afterFrom)
+                    && raw.compare(afterFrom, 4, " -> ") == 0
+                    && ConsumeSeqToken(raw, afterFrom + 4, afterTo)) {
+                    out += "pair";
+                    i = afterTo;
+                    continue;
+                }
+                if (raw.compare(i, 17, "confirmed cut at ") == 0 && ConsumeSeqToken(raw, i + 17, after)) {
+                    out += "confirmed cut";
+                    i = after;
+                    continue;
+                }
             }
             out.push_back(raw[i++]);
         }

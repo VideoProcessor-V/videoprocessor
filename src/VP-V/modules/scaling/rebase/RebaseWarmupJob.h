@@ -523,6 +523,8 @@ namespace VpRebaseWarmup
 		~Controller() { Stop(); }
 		Controller(const Controller&) = delete;
 		Controller& operator=(const Controller&) = delete;
+		void SetReaperOwnerId(uint64_t ownerId) noexcept { reaperOwnerId = ownerId; }
+		uint64_t ReaperOwnerId() const noexcept { return reaperOwnerId; }
 
 		struct Outcome
 		{
@@ -684,7 +686,7 @@ namespace VpRebaseWarmup
 				activeCancel.reset();
 			}
 			if (activeWorker)
-				VpWarmupReaper::Retire(std::move(activeWorker), cancelToRetire);
+				VpWarmupReaper::Retire(std::move(activeWorker), cancelToRetire, reaperOwnerId);
 			{
 				std::lock_guard<std::mutex> lock(published->mutex);
 				published->blobs.clear();
@@ -844,6 +846,7 @@ namespace VpRebaseWarmup
 		}
 
 		std::shared_ptr<NlsPipelinePreparation> activeWorker;
+		uint64_t reaperOwnerId = 0;
 		std::mutex cancelMutex;
 		std::shared_ptr<std::atomic<bool>> activeCancel;
 		std::shared_ptr<Published> published = std::make_shared<Published>();

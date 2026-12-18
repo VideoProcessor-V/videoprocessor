@@ -184,6 +184,7 @@
 #include <VP-V/modules/motion/estimation/MotionWarmupJob.h>
 #include <VP-V/modules/colour/display_mapping/ContrastRecoveryWarmupJob.h>
 #include <VP-V/core/ShaderCompileCounter.h>
+#include <VP-V/core/WarmupWorkerReaper.h>
 #include <VP-V/modules/scaling/rebase/SourceRebase.h>
 #include <VP-V/segments/EntranceSegment.h>
 #include <VP-V/segments/OutputSegments.h>
@@ -499,6 +500,9 @@ struct VpvHostAccess::ImplState
 	explicit ImplState(const Vpv::HostBridge& billBridge)
 		: bill(billBridge)
 	{
+		rebaseWarmup.SetReaperOwnerId(warmupReaperOwnerId);
+		motionWarmup.SetReaperOwnerId(warmupReaperOwnerId);
+		contrastRecoveryWarmup.SetReaperOwnerId(warmupReaperOwnerId);
 		ReadRgbCpuFailSeam();
 		if (contentIntent)
 			contentIntent->BindSceneOwner(this);
@@ -566,6 +570,7 @@ struct VpvHostAccess::ImplState
 	std::string preOverrideBillChromaUpscaler;
 	bool vpvChromaOverrideApplied = false;
 	uint64_t hostInstanceId = VpvHostStore::NextHostInstanceId();
+	uint64_t warmupReaperOwnerId = VpWarmupReaper::BindHostOwner(this);
 	mutable std::mutex publishedVpvMutex;
 	RendererSettingsExtension publishedVpvSettings;
 	bool publishedOriginalPathway = true;

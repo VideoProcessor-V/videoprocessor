@@ -2876,6 +2876,23 @@ float td_qe_spectral_warp_gain(int b, vec2 mv, float curCleanM, float curCleanH)
     float betaSpec = 1.0 - phi * (1.0 - betaWhite);
     return td_is_bad(betaSpec) ? 1.0 : clamp(betaSpec, 0.05, 1.0);
 }
+
+// Exact 1:1 GPU mirror of TdV2::kGrainSplitShrinkageKappa & TdV2::MatchCommonGrainSplitShrinkage (Rule 1).
+const float TD_GS_SHRINK_KAPPA = 2.0;
+
+float td_qe_match_common_grain_shrinkage(float cleanBandE, float deltaRetGrainBand)
+{
+    if (td_is_bad(cleanBandE) || !(cleanBandE > 0.0))
+        return 0.0;
+    if (td_is_bad(deltaRetGrainBand) || !(deltaRetGrainBand > 0.0))
+        return cleanBandE;
+    float halfPowerScale = TD_GS_SHRINK_KAPPA * TD_GS_SHRINK_KAPPA;
+    float den = cleanBandE + halfPowerScale * deltaRetGrainBand;
+    if (!(den > TD_SOLVE_FLOOR))
+        return cleanBandE;
+    float w = cleanBandE / den;
+    return cleanBandE * w * w;
+}
 )GLSL";
 
 	extern const char* const kPassQualityEvidenceReduce = R"GLSL(
@@ -3068,8 +3085,65 @@ for (int stride = 128; stride > 0; stride >>= 1)
     barrier();
 }
 
+float rawSumCurM = td_qe_cur_m[0];
+float rawSumCurH = td_qe_cur_h[0];
+memoryBarrierShared();
+barrier();
+
+// Parallel 256-thread reduction of frameMaxCurG and frameMaxPrvG across eligible cells (zero extra shmem bytes).
+float localMaxCurG = 0.0;
+float localMaxPrvG = 0.0;
+if (hasPrev)
+{
+    int totalCells = TD_CW * TD_CH;
+    for (int ci = tid; ci < totalCells; ci += 256)
+    {
+        int ccy = ci / TD_CW;
+        int ccx = ci - ccy * TD_CW;
+        int cx0 = max(ax0, ccx * TD_CELL_PX);
+        int cx1 = min(ax1, (ccx + 1) * TD_CELL_PX);
+        int cy0 = max(ay0, ccy * TD_CELL_PX);
+        int cy1 = min(ay1, (ccy + 1) * TD_CELL_PX);
+        if (cx1 <= cx0 || cy1 <= cy0)
+            continue;
+        ivec2 oc = ivec2(ccx, ccy);
+        vec2 omm = texelFetch(motion_meta, oc, 0).xy;
+        vec2 omv = texelFetch(motion_vec, oc, 0).xy;
+        if (!(omm.y >= 0.5) || td_is_bad(omv.x) || td_is_bad(omv.y))
+            continue;
+        vec4 op = texelFetch(cell_prior, oc, 0);
+        if ((int(round(op.y)) & 3) != 0)
+            continue;
+        float ogv = (!td_is_bad(op.x) && op.x > 0.0) ? op.x : 0.0;
+        float opgv = ogv;
+#if defined(TD_HAS_PREV_CELL_PRIOR) && TD_HAS_PREV_CELL_PRIOR
+        float opp = texelFetch(prev_cell_prior, oc, 0).x;
+        opgv = (!td_is_bad(opp) && opp > 0.0) ? opp : 0.0;
+#endif
+        localMaxCurG = max(localMaxCurG, ogv);
+        localMaxPrvG = max(localMaxPrvG, opgv);
+    }
+}
+td_qe_cur_m[tid] = localMaxCurG;
+td_qe_cur_h[tid] = localMaxPrvG;
+memoryBarrierShared();
+barrier();
+
+for (int stride = 128; stride > 0; stride >>= 1)
+{
+    if (tid < stride)
+    {
+        td_qe_cur_m[tid] = max(td_qe_cur_m[tid], td_qe_cur_m[tid + stride]);
+        td_qe_cur_h[tid] = max(td_qe_cur_h[tid], td_qe_cur_h[tid + stride]);
+    }
+    memoryBarrierShared();
+    barrier();
+}
+
 if (tid == 0)
 {
+    float frameMaxCurG = td_qe_cur_m[0];
+    float frameMaxPrvG = td_qe_cur_h[0];
     float cnt = td_qe_px_cnt[0];
     if (cnt <= 0.5 || td_qe_bad[0] != 0u)
     {
@@ -3077,8 +3151,8 @@ if (tid == 0)
         return;
     }
     float invC = 1.0 / cnt;
-    float eCurM = td_qe_cur_m[0] * invC;
-    float eCurH = td_qe_cur_h[0] * invC;
+    float eCurM = rawSumCurM * invC;
+    float eCurH = rawSumCurH * invC;
     float ePrvM = td_qe_prv_m[0] * invC;
     float ePrvH = td_qe_prv_h[0] * invC;
 
@@ -3126,17 +3200,30 @@ if (tid == 0)
     float cleanPrvM = hasPrev ? (max(0.0, ePrvM - prevWarpGM) / betaMp) : 0.0;
     float cleanPrvH = hasPrev ? (max(0.0, ePrvH - prevWarpGH) / betaHp) : 0.0;
 
+    float shrunkCurG = max(0.0, frameMaxCurG - retGVar);
+    float shrunkPrvG = max(0.0, frameMaxPrvG - prevRetGVar);
+    float curFloorM = max(TD_MID_TEX_FLOOR, TD_GS_SHRINK_KAPPA * shrunkCurG * TD_GAIN_MID);
+    float prvFloorM = max(TD_MID_TEX_FLOOR, TD_GS_SHRINK_KAPPA * shrunkPrvG * TD_GAIN_MID);
+    float curFloorH = max(TD_FINE_TEX_FLOOR, TD_GS_SHRINK_KAPPA * shrunkCurG * TD_GAIN_FINE);
+    float prvFloorH = max(TD_FINE_TEX_FLOOR, TD_GS_SHRINK_KAPPA * shrunkPrvG * TD_GAIN_FINE);
+
     float nEffM = max(1.0, cnt / TD_QE_CORR_AREA_M);
     float nEffH = max(1.0, cnt / TD_QE_CORR_AREA_H);
     float dotM = hasPrev ? (td_qe_dot_m[0] * invC) : 0.0;
     float dotH = hasPrev ? (td_qe_dot_h[0] * invC) : 0.0;
     float seM = hasPrev ? sqrt(max(0.0, eCurM * ePrvM) / nEffM) : 0.0;
     float seH = hasPrev ? sqrt(max(0.0, eCurH * ePrvH) / nEffH) : 0.0;
-    bool useM = hasPrev && (cleanCurPostM > TD_MID_TEX_FLOOR) && (cleanPrvM > TD_MID_TEX_FLOOR) && (dotM > max(TD_MID_TEX_FLOOR, 2.0 * seM));
-    bool useH = hasPrev && (cleanCurPostH > TD_FINE_TEX_FLOOR) && (cleanPrvH > TD_FINE_TEX_FLOOR) && (dotH > max(TD_FINE_TEX_FLOOR, 2.0 * seH));
+    bool useM = hasPrev && (cleanCurPostM > curFloorM) && (cleanPrvM > prvFloorM) && (dotM > max(TD_MID_TEX_FLOOR, 2.0 * seM));
+    bool useH = hasPrev && (cleanCurPostH > curFloorH) && (cleanPrvH > prvFloorH) && (dotH > max(TD_FINE_TEX_FLOOR, 2.0 * seH));
     bool isCoherent = useM || useH;
-    float selCur = isCoherent ? ((useM ? cleanCurPostM : 0.0) + (useH ? cleanCurPostH : 0.0)) : cleanCurAll;
-    float selPrv = isCoherent ? ((useM ? cleanPrvM : 0.0) + (useH ? cleanPrvH : 0.0)) : 0.0;
+
+    float cleanCurMatchedM = td_qe_match_common_grain_shrinkage(cleanCurPostM, max(0.0, prevGM - gM));
+    float cleanPrvMatchedM = td_qe_match_common_grain_shrinkage(cleanPrvM, max(0.0, gM - prevGM));
+    float cleanCurMatchedH = td_qe_match_common_grain_shrinkage(cleanCurPostH, max(0.0, prevGH - gH));
+    float cleanPrvMatchedH = td_qe_match_common_grain_shrinkage(cleanPrvH, max(0.0, gH - prevGH));
+
+    float selCur = isCoherent ? ((useM ? cleanCurMatchedM : 0.0) + (useH ? cleanCurMatchedH : 0.0)) : cleanCurAll;
+    float selPrv = isCoherent ? ((useM ? cleanPrvMatchedM : 0.0) + (useH ? cleanPrvMatchedH : 0.0)) : 0.0;
     float selFloor = (useM ? TD_MID_TEX_FLOOR : 0.0) + (useH ? TD_FINE_TEX_FLOOR : 0.0);
 
     // Strictly monotonic staircase step estimate (zero bogus E_H/E_M band-ratio dzStep).

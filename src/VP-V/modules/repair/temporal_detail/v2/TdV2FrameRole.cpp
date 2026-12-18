@@ -799,15 +799,48 @@ namespace TdV2
 		const BandWhiteNoiseGains gains = ComputeBandWhiteNoiseGains(effTopSigma);
 		const double depthScale = DepthScale(sourceBits);
 		const double baseQuantVar = (depthScale * depthScale) / 12.0;
-		// Exact 0-dB SNR texture floors in M, H, and (M + H) band domains against 1-LSB quantization noise.
+		// Exact 0-dB SNR texture floors in M and H band domains against 1-LSB quantization noise.
 		const double midTexFloor = 2.0 * gains.mid * baseQuantVar;
 		const double fineTexFloor = 2.0 * gains.fine * baseQuantVar;
-		const double textureFloor = midTexFloor + fineTexFloor;
 
 		const bool hasSymmetric = (revPrevMidEnergy != nullptr && revPrevFineEnergy != nullptr &&
 		                           revCurWarpedMidEnergy != nullptr && revCurWarpedFineEnergy != nullptr &&
 		                           revPrevMidEnergy->size() == n && revPrevFineEnergy->size() == n &&
 		                           revCurWarpedMidEnergy->size() == n && revCurWarpedFineEnergy->size() == n);
+
+		// Tight observable lower bound N_min_hat = max_j g_j <= N on pre-split grain variance across eligible cells:
+		// when GrainSplit's Wiener dead zone crushes dark-shadow cells (f_i -> 0 => g_i = N * mean_i(f^2) -> 0),
+		// max(0, frameMaxG - g_i) bounds the stripped grain variance whose dead-zone fold contaminates clean energy.
+		double frameMaxCurG = 0.0;
+		double frameMaxPrvG = 0.0;
+		for (size_t i = 0; i < n; ++i)
+		{
+			if (motionValid[i] == 0u)
+				continue;
+			if (cellValidCounts != nullptr && i < cellValidCounts->size() && (*cellValidCounts)[i] == 0u)
+				continue;
+			if (focusFlaggedCells != nullptr && i < focusFlaggedCells->size() && (*focusFlaggedCells)[i] != 0u)
+				continue;
+			if (!std::isfinite(motionVx[i]) || !std::isfinite(motionVy[i]))
+				continue;
+			double gv = 0.0;
+			if (retainedGrainVar != nullptr && i < retainedGrainVar->size())
+			{
+				const double rawGv = (*retainedGrainVar)[i];
+				if (std::isfinite(rawGv) && rawGv > 0.0)
+					gv = rawGv;
+			}
+			double pgv = gv;
+			if (prevRetainedGrainVar != nullptr && i < prevRetainedGrainVar->size())
+			{
+				const double rawPgv = (*prevRetainedGrainVar)[i];
+				pgv = (std::isfinite(rawPgv) && rawPgv > 0.0) ? rawPgv : 0.0;
+			}
+			if (gv > frameMaxCurG)
+				frameMaxCurG = gv;
+			if (pgv > frameMaxPrvG)
+				frameMaxPrvG = pgv;
+		}
 
 		std::vector<double> logRatios;
 		logRatios.reserve(n);
@@ -833,30 +866,26 @@ namespace TdV2
 					standIns->Engage(StandInKind::NonFiniteClosure, "MeasureAlignedSharpness non-finite cell energy");
 				continue;
 			}
+			if (cellValidCounts != nullptr && i < cellValidCounts->size() && (*cellValidCounts)[i] == 0u)
+				continue;
 
-			double grainLeakM = 0.0;
-			double grainLeakH = 0.0;
+			double gv = 0.0;
 			if (retainedGrainVar != nullptr && i < retainedGrainVar->size())
 			{
-				const double gv = (*retainedGrainVar)[i];
-				if (std::isfinite(gv) && gv > 0.0)
-				{
-					grainLeakM = gv * gains.mid;
-					grainLeakH = gv * gains.fine;
-				}
+				const double rawGv = (*retainedGrainVar)[i];
+				if (std::isfinite(rawGv) && rawGv > 0.0)
+					gv = rawGv;
 			}
-
-			double prevGrainLeakM = grainLeakM;
-			double prevGrainLeakH = grainLeakH;
+			double pgv = gv;
 			if (prevRetainedGrainVar != nullptr && i < prevRetainedGrainVar->size())
 			{
-				const double pgv = (*prevRetainedGrainVar)[i];
-				if (std::isfinite(pgv) && pgv > 0.0)
-				{
-					prevGrainLeakM = pgv * gains.mid;
-					prevGrainLeakH = pgv * gains.fine;
-				}
+				const double rawPgv = (*prevRetainedGrainVar)[i];
+				pgv = (std::isfinite(rawPgv) && rawPgv > 0.0) ? rawPgv : 0.0;
 			}
+			const double grainLeakM = gv * gains.mid;
+			const double grainLeakH = gv * gains.fine;
+			const double prevGrainLeakM = pgv * gains.mid;
+			const double prevGrainLeakH = pgv * gains.fine;
 			const double eCurM = (std::max)(0.0, cm - grainLeakM);
 			const double eCurH = (std::max)(0.0, ch - grainLeakH);
 
@@ -871,8 +900,13 @@ namespace TdV2
 			const double ePrevM = (std::max)(0.0, pm - prevWarpedGrainM) / betaMp;
 			const double ePrevH = (std::max)(0.0, ph - prevWarpedGrainH) / betaHp;
 
-			bool useM = (eCurM > midTexFloor && ePrevM > midTexFloor);
-			bool useH = (eCurH > fineTexFloor && ePrevH > fineTexFloor);
+			const double curFloorM = GrainSplitShrunkBandAdmissionFloor(midTexFloor, frameMaxCurG, gv, gains.mid);
+			const double prvFloorM = GrainSplitShrunkBandAdmissionFloor(midTexFloor, frameMaxPrvG, pgv, gains.mid);
+			const double curFloorH = GrainSplitShrunkBandAdmissionFloor(fineTexFloor, frameMaxCurG, gv, gains.fine);
+			const double prvFloorH = GrainSplitShrunkBandAdmissionFloor(fineTexFloor, frameMaxPrvG, pgv, gains.fine);
+
+			bool useM = (eCurM > curFloorM && ePrevM > prvFloorM);
+			bool useH = (eCurH > curFloorH && ePrevH > prvFloorH);
 			if (prevOwnDiffVarM != nullptr && prevOwnDiffVarH != nullptr &&
 			    i < prevOwnDiffVarM->size() && i < prevOwnDiffVarH->size())
 			{
@@ -898,8 +932,17 @@ namespace TdV2
 			if (!useM && !useH)
 				continue;
 
-			const double eCur = (useM ? eCurM : 0.0) + (useH ? eCurH : 0.0);
-			const double ePrev = (useM ? ePrevM : 0.0) + (useH ? ePrevH : 0.0);
+			const double deltaPrvToCurM = (std::max)(0.0, prevGrainLeakM - grainLeakM);
+			const double deltaCurToPrvM = (std::max)(0.0, grainLeakM - prevGrainLeakM);
+			const double deltaPrvToCurH = (std::max)(0.0, prevGrainLeakH - grainLeakH);
+			const double deltaCurToPrvH = (std::max)(0.0, grainLeakH - prevGrainLeakH);
+			const double eCurMatchedM = MatchCommonGrainSplitShrinkage(eCurM, deltaPrvToCurM);
+			const double ePrevMatchedM = MatchCommonGrainSplitShrinkage(ePrevM, deltaCurToPrvM);
+			const double eCurMatchedH = MatchCommonGrainSplitShrinkage(eCurH, deltaPrvToCurH);
+			const double ePrevMatchedH = MatchCommonGrainSplitShrinkage(ePrevH, deltaCurToPrvH);
+
+			const double eCur = (useM ? eCurMatchedM : 0.0) + (useH ? eCurMatchedH : 0.0);
+			const double ePrev = (useM ? ePrevMatchedM : 0.0) + (useH ? ePrevMatchedH : 0.0);
 			const double selFloor = (useM ? midTexFloor : 0.0) + (useH ? fineTexFloor : 0.0);
 			if (eCur <= selFloor || ePrev <= selFloor)
 				continue;
@@ -913,11 +956,17 @@ namespace TdV2
 				const double rch = (*revCurWarpedFineEnergy)[i];
 				if (std::isfinite(rpm) && std::isfinite(rph) && std::isfinite(rcm) && std::isfinite(rch))
 				{
-					const double eRevPrev = (useM ? (std::max)(0.0, rpm - prevGrainLeakM) : 0.0) +
-					                        (useH ? (std::max)(0.0, rph - prevGrainLeakH) : 0.0);
+					const double eRevPrevRawM = (std::max)(0.0, rpm - prevGrainLeakM);
+					const double eRevPrevRawH = (std::max)(0.0, rph - prevGrainLeakH);
 					// PROD-09: Symmetric M-band / betaMp debias matching forward ePrevM and reverse eRevCur H-band.
-					const double eRevCur = (useM ? ((std::max)(0.0, rcm - betaWhiteM * grainLeakM) / betaMp) : 0.0) +
-					                       (useH ? ((std::max)(0.0, rch - betaWhiteH * grainLeakH) / betaHp) : 0.0);
+					const double eRevCurRawM = (std::max)(0.0, rcm - betaWhiteM * grainLeakM) / betaMp;
+					const double eRevCurRawH = (std::max)(0.0, rch - betaWhiteH * grainLeakH) / betaHp;
+					const double eRevPrev =
+						(useM ? MatchCommonGrainSplitShrinkage(eRevPrevRawM, deltaCurToPrvM) : 0.0) +
+						(useH ? MatchCommonGrainSplitShrinkage(eRevPrevRawH, deltaCurToPrvH) : 0.0);
+					const double eRevCur =
+						(useM ? MatchCommonGrainSplitShrinkage(eRevCurRawM, deltaPrvToCurM) : 0.0) +
+						(useH ? MatchCommonGrainSplitShrinkage(eRevCurRawH, deltaPrvToCurH) : 0.0);
 					if (eRevPrev > selFloor && eRevCur > selFloor)
 					{
 						// Symmetric average cancels residual kernel-shape attenuation identically.

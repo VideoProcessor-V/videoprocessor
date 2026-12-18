@@ -1513,6 +1513,57 @@ namespace TdV2
 		return std::isfinite(betaSpec) ? (std::max)(0.05, (std::min)(1.0, betaSpec)) : 1.0;
 	}
 
+	// GrainSplit detail Wiener dead-zone threshold kappa = 2.0 (VpUnit::GrainSplit::Params::kappa:
+	// f(p) = clamp(1 - kappa * N / e_{3x3}(p), 0, 1); f -> 0 dead zone at E_S <= (kappa - 1) * N,
+	// half-power admission boundary f_gate = 1 / kappa = 0.5 at E_S = (2 * kappa - 1) * N).
+	constexpr double kGrainSplitShrinkageKappa = 2.0;
+
+	// Lower-bound Wiener dead-zone admission floor in band b for a cell whose local retainedGrainVar g_i = N * mean_i(f^2)
+	// fell below the frame's eligible-cell maximum N_min_hat = max_j g_j <= N (since f(p) in [0, 1]):
+	// stripped grain variance in cell i is at least max(0, N_min_hat - g_i), so clean energy must exceed
+	// GrainSplit's kappa-sigma Wiener dead-zone uncertainty kappa * max(0, N_min_hat - g_i) * gain_b in addition
+	// to the 1-LSB quantization floor texFloor_b. Identically equals texFloor_b whenever retainedGrainVar is uniform or zero.
+	inline double GrainSplitShrunkBandAdmissionFloor(
+		double texFloorBand,
+		double frameMaxRetainedGrainVar,
+		double cellRetainedGrainVar,
+		double gainBand)
+	{
+		const double floorQ = (std::isfinite(texFloorBand) && texFloorBand > 0.0) ? texFloorBand : 0.0;
+		const double maxG = (std::isfinite(frameMaxRetainedGrainVar) && frameMaxRetainedGrainVar > 0.0)
+			? frameMaxRetainedGrainVar
+			: 0.0;
+		const double curG = (std::isfinite(cellRetainedGrainVar) && cellRetainedGrainVar > 0.0)
+			? cellRetainedGrainVar
+			: 0.0;
+		const double gain = (std::isfinite(gainBand) && gainBand > 0.0) ? gainBand : 0.0;
+		const double shrunkG = (maxG > curG) ? (maxG - curG) : 0.0;
+		return (std::max)(floorQ, kGrainSplitShrinkageKappa * shrunkG * gain);
+	}
+
+	// Strictly separable, globally monotonic common-floor GrainSplit Wiener shrinkage matching:
+	// Under GrainSplit clean = base + f * (d1 + d2) with f = 1 - kappa * N / (E_S + N), post-split signal energy
+	// e = f^2 * E_S and retained grain g = f^2 * N satisfy E_S - e = 2*kappa*g + (3*kappa^2 - 2*kappa)*g^2/E_S + O(g^3/E_S^2).
+	// Rather than dividing by 1 / f_eff^2 (non-monotonic in signal energy), attenuate ONLY the less-shrunk frame
+	// (smaller retained grain g) down to the common shrinkage floor g_max = max(g_cur, g_prev) via deltaG = max(0, g_other - g_self)
+	// anchored at the half-power admission boundary f_gate = 1 / kappa (scale kappa / f_gate = kappa^2 = 4.0):
+	//   F(e; deltaG) = e * (e / (e + kappa^2 * deltaG))^2 = e^3 / (e + kappa^2 * deltaG)^2.
+	// Exact properties: F(e; 0) == e (identity when g_cur == g_prev), dF/de = e^2*(e + 3*kappa^2*deltaG)/(e + kappa^2*deltaG)^3 > 0
+	// for all e > 0 and deltaG >= 0, and cross-frame partial dF(e_self)/de_other == 0 identically.
+	inline double MatchCommonGrainSplitShrinkage(double cleanBandEnergy, double deltaRetainedGrainBand)
+	{
+		if (!std::isfinite(cleanBandEnergy) || !(cleanBandEnergy > 0.0))
+			return 0.0;
+		if (!std::isfinite(deltaRetainedGrainBand) || !(deltaRetainedGrainBand > 0.0))
+			return cleanBandEnergy;
+		constexpr double kHalfPowerShrinkScale = kGrainSplitShrinkageKappa * kGrainSplitShrinkageKappa;
+		const double den = cleanBandEnergy + kHalfPowerShrinkScale * deltaRetainedGrainBand;
+		if (!(den > kSolveNumericalFloor))
+			return cleanBandEnergy;
+		const double w = cleanBandEnergy / den;
+		return cleanBandEnergy * w * w;
+	}
+
 	// Exact Parseval unattenuated low-band (`base`) grain variance inside GrainSplit `clean = base + f*(d1 + d2)`:
 	// GrainSplit attenuates only detail `d1 + d2` (white-noise energy share 1 - gainLow) by `f`, leaving 100% of
 	// low-band grain (share gainLow) inside `clean` even on dark/shadow cells where f -> 0 (`retainedGrainVar` -> 0,
