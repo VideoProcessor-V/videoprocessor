@@ -16,6 +16,7 @@
 
 #include <VP-V/core/AheadCeiling.h>
 #include <VP-V/core/ComputeOnce.h>
+#include <VP-V/core/ProductCatalog.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
@@ -865,6 +866,208 @@ namespace P1AcquireSourceTestsNs
 			afterDestroy.backingOwner.reset();
 			Assert::IsTrue(weakSentinel.expired(),
 				L"S1-M3: post-destroy OfferP1CpuSource must be a clean no-op that releases backingOwner");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(LaneRecycledOrSealedSlotReportsLanePendingWithZeroPrivateU3AndNegativeControl)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LaneRecycledOrSealedSlotReportsLanePendingWithZeroPrivateU3AndNegativeControl)
+		{
+			struct ComputeOnceScope {
+				bool prevEnabled = false;
+				ComputeOnce::ThreadFrame prevFrame;
+				ComputeOnceScope()
+					: prevEnabled(ComputeOnce::Enabled())
+					, prevFrame(ComputeOnce::Current())
+				{
+					ComputeOnce::SetEnabled(true);
+					ComputeOnce::Global().Reset();
+					ComputeOnce::Current() = ComputeOnce::ThreadFrame();
+				}
+				~ComputeOnceScope()
+				{
+					ComputeOnce::Global().Reset();
+					ComputeOnce::Current() = prevFrame;
+					ComputeOnce::SetEnabled(prevEnabled);
+				}
+			} co;
+
+			struct LaneBackedDemand : Vpv::Skeleton::IExternalDemand {
+				SkeletonMemo* memo = nullptr;
+				LaneLease lease;
+				void SetExternalDemand(const void*, const void*, const std::vector<ConsumerDecl>&,
+					const std::vector<ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				LaneLease LeaseFor(const void*, ProductId id) override
+				{
+					return id == kP1HalfLuma ? lease : LaneLease();
+				}
+				SkeletonMemo::Registration RegisterOwnerFill(ProductId id, AcquireForm form,
+					const std::string& unit, OwnerFill fill) override
+				{
+					return memo ? memo->RegisterOwnerFill(id, form, unit, std::move(fill))
+						: SkeletonMemo::Registration::Registered;
+				}
+				bool UnregisterOwnerFill(ProductId id, AcquireForm form, const std::string& unit) override
+				{
+					return memo ? memo->UnregisterOwnerFill(id, form, unit) : true;
+				}
+			};
+
+			struct FakeLaneSkeleton : Vpv::Hub::ISkeletonModule {
+				LaneBackedDemand demand;
+				const char* Name() const override { return "test.p1_cpu_fill.lane_stale_skeleton"; }
+				void* Query(const char* id) override
+				{
+					return id != nullptr && std::strcmp(id, Vpv::Skeleton::kExternalDemandQueryId) == 0
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(&demand) : nullptr;
+				}
+			};
+
+			struct HubResetGuard {
+				~HubResetGuard() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); }
+			} hubGuard;
+			Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+
+			const Frame f = Make(Kind::P010, 5);
+			SourceFrameView view;
+			Assert::IsTrue(VpFrameAnalysis::SourceViewOf(f.source, view));
+
+			ConsumerDecl c;
+			c.id = 9991;
+			c.name = "test_p1_reader";
+			c.hasReducedMode = true;
+			c.consumes[0].product = kP1HalfLuma;
+			c.count = 1;
+			GraphSettings gs;
+			gs.dims = Dims{ view.width, view.height };
+			gs.laneLead = 1;
+			gs.queueDepth = 4;
+			const Graph graph = BuildGraph(SkeletonProducts(), std::vector<ConsumerDecl>{ c }, gs);
+			Assert::IsTrue(graph.valid && graph.Find(kP1HalfLuma) != nullptr);
+
+			VpIndicator::Indicator indicator(16);
+			SlotTable table(graph);
+			table.SetStampSource([&indicator](uint64_t s, VpIndicator::Stamp* out) {
+				*out = indicator.StampOf(s);
+				return true;
+			});
+			CpuBuffers bufs(*graph.Find(kP1HalfLuma));
+			SlotSet* set = table.Find(kP1HalfLuma);
+			Assert::IsNotNull(set);
+			set->SetLaneGranted(true);
+
+			int host = 0;
+			SkeletonMemo memo;
+			memo.SetHost(&host);
+			std::unique_ptr<FakeLaneSkeleton> sk(new FakeLaneSkeleton());
+			sk->demand.memo = &memo;
+			sk->demand.lease = LaneLease::Borrow(&table, &bufs, &indicator);
+			FakeLaneSkeleton* skPtr = sk.get();
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(sk));
+			Vpv::FrameAnalysis::RegisterP1CpuModule();
+			Vpv::FrameAnalysis::NoteP1CpuDemand(&host, true);
+
+			// 1. Same-input negative control: without OfferP1CpuSource, worker ReadEngine8 declines with OwnerDeclined (P1ReadKind::None).
+			{
+				VpFrameAnalysis::P1AcquireSource negReader(
+					[&memo](uint64_t seq) { return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu); });
+				std::vector<uint8_t> got;
+				int gw = 0, gh = 0;
+				P1ReadKind how = P1ReadKind::LiveFill;
+				bool ok = true;
+				std::thread worker([&]() { ok = negReader.ReadEngine8(2, f.source, got, gw, gh, how); });
+				worker.join();
+				Assert::IsFalse(ok);
+				Assert::IsTrue(how == P1ReadKind::None,
+					L"negative control: unoffered frame declines with P1ReadKind::None (OwnerDeclined)");
+			}
+
+			std::vector<uint8_t> refEngine8;
+			int refW = 0, refH = 0;
+			{
+				ComputeOnce::SetEnabled(false);
+				Assert::IsTrue(MotionAhead::HalfLuma8(f.source, refEngine8, refW, refH));
+				ComputeOnce::SetEnabled(true);
+			}
+
+			// 2. Simulate render-thread Seal + ReleaseThrough retiring frame 3 (history == 0 releases kP1HalfLuma immediately),
+			//    then worker-thread P1AcquireSource::ReadEngine8(3) racing on the released Stale slot:
+			//    MUST report AcquireCause::LanePending -> P1ReadKind::Unread (MOA-1 skip, 0 private U3, unlatched memo entry).
+			{
+				LaneTicket t;
+				Assert::IsTrue(set->Claim(3, Provenance::AheadLane, ~uint64_t(0), &t) == ClaimResult::Claimed);
+				Assert::IsTrue(set->StartWriting(t));
+				const size_t halfBytes = VpLaneProducts::HalfLumaBytes(Dims{ view.width, view.height });
+				Assert::AreEqual(halfBytes, bufs.Bytes());
+				{
+					ComputeOnce::SetEnabled(false);
+					Assert::IsTrue(VpLaneProducts::ComputeHalfLuma(view, bufs.Ring(t.slot), halfBytes));
+					ComputeOnce::SetEnabled(true);
+				}
+				set->LaneHeader(t).reads = graph.Find(kP1HalfLuma)->reads;
+				set->LaneHeader(t).honoured = indicator.StampOf(3);
+				Assert::IsTrue(set->Publish(t) == PublishResult::Published);
+				const SealResult sr = set->Seal(3, [](const Header&) { return SealReason::Accepted; });
+				Assert::IsTrue(sr.outcome == SealOutcome::Sealed);
+
+				// While still Sealed (not yet released), worker Stale retry via ReadPublishedBytes copies exact bytes with 0 U3 compute!
+				ComputeOnce::Global().Reset();
+				Vpv::FrameAnalysis::OfferP1CpuSource(&host, 3, f.source);
+				VpFrameAnalysis::P1AcquireSource sealedReader(
+					[&memo](uint64_t seq) { return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu); });
+				std::vector<uint8_t> sealedGot;
+				int sw = 0, sh = 0;
+				P1ReadKind sealedHow = P1ReadKind::None;
+				bool sealedOk = false;
+				std::thread sealedWorker([&]() { sealedOk = sealedReader.ReadEngine8(3, f.source, sealedGot, sw, sh, sealedHow); });
+				sealedWorker.join();
+				Assert::IsTrue(sealedOk && sealedHow == P1ReadKind::LiveFill && sw == refW && sh == refH && sealedGot == refEngine8,
+					L"Stale Sealed slot must be copied cleanly from published ring bytes");
+
+				// Now simulate frame 4 already Sealed + Released before worker ReadEngine8(4) enters Acquire:
+				LaneTicket t4;
+				Assert::IsTrue(set->Claim(4, Provenance::AheadLane, ~uint64_t(0), &t4) == ClaimResult::Claimed);
+				Assert::IsTrue(set->StartWriting(t4));
+				set->LaneHeader(t4).honoured = indicator.StampOf(4);
+				Assert::IsTrue(set->Publish(t4) == PublishResult::Published);
+				Assert::IsTrue(set->Seal(4, [](const Header&) { return SealReason::Accepted; }).outcome == SealOutcome::Sealed);
+				set->ReleaseThrough(4, 0);
+				Assert::IsTrue(set->WordFor(4).state == SlotState::Released);
+
+				ComputeOnce::Global().Reset();
+				Vpv::FrameAnalysis::OfferP1CpuSource(&host, 4, f.source);
+				VpFrameAnalysis::P1AcquireSource recycledReader(
+					[&memo](uint64_t seq) { return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu); });
+				std::vector<uint8_t> recGot;
+				int rw = 0, rh = 0;
+				P1ReadKind recHow = P1ReadKind::None;
+				bool recOk = true;
+				std::thread recWorker([&]() { recOk = recycledReader.ReadEngine8(4, f.source, recGot, rw, rh, recHow); });
+				recWorker.join();
+				Assert::IsFalse(recOk);
+				Assert::IsTrue(recHow == P1ReadKind::Unread,
+					L"recycled Stale lane slot must return AcquireCause::LanePending -> P1ReadKind::Unread (never P1ReadKind::None / private U3)");
+				Assert::AreEqual<uint64_t>(1u, memo.CountersOf(kP1HalfLuma).unavailable[size_t(AcquireCause::LanePending)]);
+
+				// Verify zero U3 calls and zero private U3 hidden copies were emitted on the recycled-slot deferral.
+				uint64_t u3Any = 0;
+				for (const ComputeOnce::UnitRow& row : ComputeOnce::Global().Rows())
+					if (row.unit == "U3")
+						++u3Any;
+				Assert::AreEqual<uint64_t>(0u, u3Any, L"zero U3 / private:motion_ahead executions on recycled lane slot");
+
+				// And because LanePending does NOT latch Entry::Declined on SkeletonMemo, if the lane drops P1 grant later,
+				// frame 4 remains acquirable through the no-lane owner fill!
+				set->SetLaneGranted(false);
+				(void)skPtr;
+				bool afterDropOk = false;
+				P1ReadKind afterDropHow = P1ReadKind::None;
+				std::thread afterDropWorker([&]() { afterDropOk = recycledReader.ReadEngine8(4, f.source, recGot, rw, rh, afterDropHow); });
+				afterDropWorker.join();
+				Assert::IsTrue(afterDropOk && afterDropHow == P1ReadKind::LiveFill,
+					L"unlatched LanePending entry remains acquirable once lane grant drops");
+			}
 		}
 	};
 }

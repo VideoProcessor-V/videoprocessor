@@ -1614,6 +1614,7 @@ namespace SoakCommon
 				extension = nullptr;
 				started = false;
 			}
+			callback.state.store(-1, std::memory_order_release);
 			if (hwnd && ownsHwnd)
 			{
 				DestroyWindow(hwnd);
@@ -1877,11 +1878,18 @@ namespace SoakCommon
 		if (out.errorDetail.empty())
 			out.errorDetail = scan.errorDetail;
 		out.allowedKnownPreOutputErrors = scan.allowedKnownPreOutputErrors;
+		struct OrderedCaptureEntry
+		{
+			std::string stemKey;
+			std::string jsonPath;
+			double renderMs = 0.0;
+		};
+		std::vector<OrderedCaptureEntry> orderedCaptures;
+		orderedCaptures.reserve(scan.captureJsons.size());
 		for (size_t c = 0; c < scan.captureJsons.size(); ++c)
 		{
 			const size_t i = scan.captureLineIndex[c];
 			const std::string& line = log[i];
-			out.captureJsons.push_back(scan.captureJsons[c]);
 			double renderMs = 0.0;
 			if (i < logTimes.size())
 			{
@@ -1891,7 +1899,31 @@ namespace SoakCommon
 					elapsedMs = std::strtod(line.c_str() + el + 11, nullptr);
 				renderMs = std::chrono::duration<double, std::milli>(logTimes[i] - out.legOriginTime).count() - elapsedMs;
 			}
-			out.captureRenderTimesMs.push_back(renderMs);
+			std::string stemKey;
+			const size_t stemStart = scan.captureJsons[c].rfind("VP-rendered-");
+			if (stemStart != std::string::npos)
+			{
+				const size_t framePos = scan.captureJsons[c].find("-frame-", stemStart);
+				stemKey = (framePos != std::string::npos)
+					? scan.captureJsons[c].substr(stemStart, framePos - stemStart)
+					: scan.captureJsons[c].substr(stemStart);
+			}
+			OrderedCaptureEntry entry;
+			entry.stemKey = std::move(stemKey);
+			entry.jsonPath = scan.captureJsons[c];
+			entry.renderMs = renderMs;
+			orderedCaptures.push_back(std::move(entry));
+		}
+		std::stable_sort(orderedCaptures.begin(), orderedCaptures.end(),
+			[](const OrderedCaptureEntry& a, const OrderedCaptureEntry& b) {
+				if (!a.stemKey.empty() && !b.stemKey.empty())
+					return a.stemKey < b.stemKey;
+				return false;
+			});
+		for (size_t c = 0; c < orderedCaptures.size(); ++c)
+		{
+			out.captureJsons.push_back(std::move(orderedCaptures[c].jsonPath));
+			out.captureRenderTimesMs.push_back(orderedCaptures[c].renderMs);
 		}
 		{
 			// soak-shader S1 (tip): accepted known-bug lines are bounded by the leg's render attempts.
@@ -2093,6 +2125,19 @@ namespace SoakCommon
 			handle.renderer->SetSubtitleRepositioningMode(SubtitleRepositionMode::ADVANCED);
 		handle.renderer->Start();
 		handle.started = true;
+		auto waitUntilRendererActive = [&]() {
+			const auto stateDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+			while (std::chrono::steady_clock::now() < stateDeadline)
+			{
+				const int curState = handle.callback.state.load(std::memory_order_acquire);
+				if (curState == static_cast<int>(RendererState::RENDERSTATE_RENDERING) ||
+					curState == static_cast<int>(RendererState::RENDERSTATE_FAILED))
+					break;
+				PumpWindowMessages();
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			}
+		};
+		waitUntilRendererActive();
 
 		const double ticksPerUs = static_cast<double>(handle.clock.TimingClockTicksPerSecond()) / 1e6;
 		timingclocktime_t startTicks = handle.clock.TimingClockNow();
@@ -2150,6 +2195,7 @@ namespace SoakCommon
 		int loopFrameOrigin = 0;
 		uint64_t lastGpuSeq = 0;
 		size_t capturesRequested = 0;
+		const size_t completedCapturesBaseline = CountCompletedCapturesInLog();
 		size_t warmupLogMark = 0;
 		res.firstMainLoopSeq = seq + 1;
 		// soak-shader 4b.5: the warm-up mark is taken on the RENDERER's clock (it has presented or GPU-completed
@@ -2263,6 +2309,58 @@ namespace SoakCommon
 					handle.renderer->SetSubtitleRepositioningMode(SubtitleRepositionMode::ADVANCED);
 				handle.renderer->Start();
 				handle.started = true;
+				waitUntilRendererActive();
+				{
+					const timingclocktime_t minPrimeTicks = lastSentStamp +
+						static_cast<timingclocktime_t>(static_cast<double>(static_cast<int64_t>(activePeriodMs) * 1000LL) * ticksPerUs);
+					const timingclocktime_t nowPrimeTicks = handle.clock.TimingClockNow();
+					startTicks = (nowPrimeTicks > minPrimeTicks) ? nowPrimeTicks : minPrimeTicks;
+					logicalTick = 0;
+
+					const size_t rebuildExpectedBytes = state ? static_cast<size_t>(state->BytesPerFrame()) : slotBuf.size();
+					const std::vector<BYTE>& primeSrc = action.customBuffer ? *action.customBuffer : slotBuf;
+					std::vector<BYTE> rebuildPrimeBuf((std::max)(rebuildExpectedBytes, primeSrc.size()), 0);
+					if (!primeSrc.empty())
+						std::memcpy(rebuildPrimeBuf.data(), primeSrc.data(), primeSrc.size());
+
+					const uint64_t postRebuildMinSeq = seq + 2u;
+					const auto rebuildSyncDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+					auto nextRebuildSync = std::chrono::steady_clock::now();
+					auto isRebuildReady = [&]() -> bool {
+						if (handle.renderer->HasPresentedLiveFrame())
+							return true;
+						if (allowOccluded)
+						{
+							RendererRenderLoad load{};
+							if (handle.renderer->GetRenderLoad(load) && load.gpuValid &&
+								load.latestGpuSourceSequence >= postRebuildMinSeq)
+								return true;
+						}
+						return false;
+					};
+					while (!isRebuildReady() && std::chrono::steady_clock::now() < rebuildSyncDeadline)
+					{
+						const size_t primeSlot = static_cast<size_t>(slotCursor++) % ringCount;
+						if (ring[primeSlot].size() < rebuildPrimeBuf.size())
+							ring[primeSlot].resize(rebuildPrimeBuf.size(), 0);
+						std::memcpy(ring[primeSlot].data(), rebuildPrimeBuf.data(), rebuildPrimeBuf.size());
+						++seq;
+						const timingclocktime_t primeStamp = startTicks +
+							static_cast<timingclocktime_t>(static_cast<double>(logicalTick * static_cast<int64_t>(activePeriodMs) * 1000LL) * ticksPerUs);
+						lastSentStamp = primeStamp;
+						VideoFrame primeVf(ring[primeSlot].data(), seq, primeStamp, &buffers[primeSlot], primeStamp);
+						handle.renderer->OnVideoFrame(primeVf);
+						++logicalTick;
+						PumpWindowMessages();
+						nextRebuildSync += period;
+						std::this_thread::sleep_until(nextRebuildSync);
+					}
+					const timingclocktime_t minNextAfterPrime = lastSentStamp +
+						static_cast<timingclocktime_t>(static_cast<double>(static_cast<int64_t>(activePeriodMs) * 1000LL) * ticksPerUs);
+					const timingclocktime_t nowAfterPrime = handle.clock.TimingClockNow();
+					startTicks = (nowAfterPrime > minNextAfterPrime) ? nowAfterPrime : minNextAfterPrime;
+					logicalTick = 0;
+				}
 				loopStart = std::chrono::steady_clock::now();
 				loopFrameOrigin = f;
 			}
@@ -2326,37 +2424,57 @@ namespace SoakCommon
 				}
 			}
 
-			// SHOULD-2: Sub-vsync 2 ms polling loop to capture two consecutive subframes of the SAME source frame.
+			// SHOULD-2: Sub-vsync polling loop to capture two consecutive subframes of the SAME source frame.
+			// Poll RequestRenderedOutputCapture directly so Capture #2 re-arms immediately upon render-thread
+			// m_renderedOutputCaptureRequested.exchange(false) on subframe 0 instead of waiting on async WIC PNG I/O.
 			for (size_t si = 0; si < opt.subVsyncCapturePairAtFrames.size(); ++si)
 			{
 				if (opt.subVsyncCapturePairAtFrames[si] == f)
 				{
-					const size_t baseCompleted = CountCompletedCapturesInLog();
 					CString capStatus;
-					if (handle.renderer->RequestRenderedOutputCapture(capStatus))
+					const timingclocktime_t waitTicksStart = handle.clock.TimingClockNow();
+					const auto waitWallStart = std::chrono::steady_clock::now();
+					bool queuedFirst = handle.renderer->RequestRenderedOutputCapture(capStatus);
+					for (int firstRetry = 0; !queuedFirst && firstRetry < 300; ++firstRetry)
+					{
+						PumpWindowMessages();
+						std::this_thread::sleep_for(std::chrono::milliseconds(2));
+						queuedFirst = handle.renderer->RequestRenderedOutputCapture(capStatus);
+					}
+					const auto firstWaitWall = std::chrono::steady_clock::now() - waitWallStart;
+					if (firstWaitWall > std::chrono::milliseconds(4))
+					{
+						const timingclocktime_t waitTicksDelta = handle.clock.TimingClockNow() - waitTicksStart;
+						if (waitTicksDelta > 0)
+							startTicks += waitTicksDelta;
+						loopStart += firstWaitWall;
+					}
+					if (queuedFirst)
 					{
 						++capturesRequested;
 						const auto subDeadline = std::chrono::steady_clock::now() +
 							std::chrono::milliseconds((std::max)(42, opt.framePeriodMs));
 						bool queuedSecond = false;
+						unsigned spinCount = 0;
 						while (std::chrono::steady_clock::now() < subDeadline)
 						{
-							PumpWindowMessages();
-							if (!queuedSecond && CountCompletedCapturesInLog() > baseCompleted)
+							if ((spinCount++ & 31u) == 0u)
+								PumpWindowMessages();
+							if (handle.renderer->RequestRenderedOutputCapture(capStatus))
 							{
-								if (handle.renderer->RequestRenderedOutputCapture(capStatus))
-								{
-									++capturesRequested;
-									queuedSecond = true;
-									break;
-								}
+								++capturesRequested;
+								queuedSecond = true;
+								break;
 							}
-							std::this_thread::sleep_for(std::chrono::milliseconds(2));
+							if ((spinCount & 63u) == 0u)
+								std::this_thread::sleep_for(std::chrono::milliseconds(1));
+							else
+								std::this_thread::yield();
 						}
 						if (!queuedSecond)
 						{
 							// Fallback retry if first capture finishes just past single hold window
-							for (int retry = 0; retry < 25; ++retry)
+							for (int retry = 0; retry < 300; ++retry)
 							{
 								PumpWindowMessages();
 								if (handle.renderer->RequestRenderedOutputCapture(capStatus))
@@ -2434,7 +2552,7 @@ namespace SoakCommon
 				WideOf(opt.name + ": failed to accept all requested rendered-output captures").c_str());
 			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 			int extraNudge = 0;
-			while (CountCompletedCapturesInLog() < wantedCaptures && std::chrono::steady_clock::now() < deadline)
+			while ((CountCompletedCapturesInLog() - completedCapturesBaseline) < wantedCaptures && std::chrono::steady_clock::now() < deadline)
 			{
 				PumpWindowMessages();
 				if ((!framePool.empty() || hasLastSentBuf) && extraNudge < 30)

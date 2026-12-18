@@ -1047,10 +1047,18 @@ namespace
 		// have a VP-V control of their own on the VP-V page under another object name (P8 step 2: `.vpv`, e.g.
 		// config.vprenderer.scaling.dithering.vpv, chroma_upscaler.vpv); this checks Bill's, by his name.
 		for (const char* key : { "scaling.deband_strength", "scaling.dithering", "scaling.display_bit_depth", "tone_mapping", "gamut_mapping",
-			"peak_detection", "contrast_recovery", "saturation", "sdr_target_nits", "sdr_black_nits" })
+			"peak_detection", "contrast_recovery", "sdr_target_nits", "sdr_black_nits" })
 		{
 			auto* w = window.findChild<QWidget*>(QStringLiteral("config.vprenderer.") + QString::fromLatin1(key));
-			require(w && !section->isAncestorOf(w), (std::string("Bill's key stays on the Rendering page: ") + key).c_str());
+			require(w && w->window() == &window && !section->isAncestorOf(w),
+				(std::string("Bill's key stays on the Rendering page: ") + key).c_str());
+		}
+		{
+			// Bill retired saturation from his Rendering page; VP-V hosts config.vprenderer.saturation on Colour > Saturation.
+			auto* sat = dlg.findChild<QWidget*>(QStringLiteral("config.vprenderer.saturation"));
+			auto* satCard = dlg.findChild<QWidget*>(Vpv::ObjectName(QStringLiteral("colour.card.saturation.body")));
+			require(sat && satCard && satCard->isAncestorOf(sat) && section->isAncestorOf(sat),
+				"VP-V hosts config.vprenderer.saturation on the Colour > Saturation card");
 		}
 		saveVpv(dlg);
 		requireVpReads(path);
