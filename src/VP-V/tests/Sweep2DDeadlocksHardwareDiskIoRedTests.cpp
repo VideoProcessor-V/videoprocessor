@@ -973,7 +973,7 @@ namespace Sweep2DDeadlocksHardwareDiskIoRedTestsNs
 					L"negative control: Winsock select() without exceptfds misses WSAECONNREFUSED and stalls until timeout");
 			}
 
-			// 1. Production VpvRpcClient::RunProjectorTest against the exact same refused port returns fast (< 1,500 ms vs 3,000 ms).
+			// 1. Production VpvRpcClient::RunProjectorTest against the exact same refused port returns below the 3,000 ms connect timeout (< 2,800 ms, allowing ~2 s Windows loopback SYN retries).
 			{
 				VpvRpcClient::ProjectorTestResult res;
 				std::string err;

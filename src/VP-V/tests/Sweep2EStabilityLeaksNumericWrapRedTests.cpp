@@ -69,6 +69,12 @@ namespace VpvSweep2EStabilityLeaksNumericWrapRedTests
 			const double fallback = hold.Update(0.0, 120.0, true);
 			Assert::IsTrue(std::isfinite(fallback) && std::fabs(fallback - 119.88) < 1e-6,
 				L"DisplayRateHold must remain finite on subsequent zero-measured hold");
+
+			DisplayRateHold cold;
+			Assert::IsTrue(std::isfinite(cold.Update(0.0, MakeInf(), true)),
+				L"DisplayRateHold cold-start must never return +Inf monitor rate");
+			Assert::IsTrue(std::isfinite(cold.Update(0.0, MakeNan(), false)),
+				L"DisplayRateHold hold=false must never return NaN monitor rate");
 		}
 
 		// 2. FeatureTextureIdle::Releaser: +Inf / NaN timestamps must not permanently latch lastActive.
@@ -266,8 +272,15 @@ namespace VpvSweep2EStabilityLeaksNumericWrapRedTests
 
 			feed.NoteCaptureRate(MakeInf());
 			feed.NoteCaptureRate(MakeNan());
-			Assert::IsTrue(std::isfinite(feed.Budget().periodMs),
-				L"SlotBudgetFeed::NoteCaptureRate must keep periodMs finite");
+			VpSkeleton::SpareHost spareHost;
+			Vpv::Skeleton::SlotPresentFacts facts;
+			facts.sourceSequence = 1;
+			facts.rendered = true;
+			facts.renderMs = 4.0;
+			facts.nominalRateHz = 24.0;
+			(void)feed.OnAfterPresent(spareHost, facts, nullptr);
+			Assert::IsTrue(std::isfinite(feed.Budget().periodMs) && std::fabs(feed.Budget().periodMs - (1000.0 / 24.0)) < 1e-3,
+				L"SlotBudgetFeed::NoteCaptureRate must reject NaN/+Inf and fall back cleanly to nominalRateHz");
 		}
 	};
 }

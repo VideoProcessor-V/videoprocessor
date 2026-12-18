@@ -14,6 +14,7 @@
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Settings.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2GpuLateCarry.h>
+#include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2StandIns.h>
 #include <VP-V/segments/OutputSegments.h>
 
@@ -223,9 +224,29 @@ namespace TdV2HeliumAuditRedNs
 			const FrameProcessResult res = engine.ProcessFrame(in, &standIns);
 			Assert::AreEqual(w, res.outputY.w);
 			Assert::AreEqual(h, res.outputY.h);
+
+			// Same-input negative control without split (Lever 3 disabled): outputs must remain finite and distinct
+			// where Lever 3 subtracts coherent ownGrain projection before Layer-4 guard moments.
+			TdV2ReferenceEngine noSplitEngine(cfg);
+			FrameProcessInput noSplitIn = in;
+			noSplitIn.hasCleanSplit = false;
+			noSplitIn.cleanY = received;
+			StandInRegistry noSplitStandIns;
+			const FrameProcessResult noSplitRes = noSplitEngine.ProcessFrame(noSplitIn, &noSplitStandIns);
+			Assert::AreEqual(w, noSplitRes.outputY.w);
+			Assert::AreEqual(h, noSplitRes.outputY.h);
+
+			double maxAbsDiff = 0.0;
 			for (int y = 0; y < h; ++y)
 				for (int x = 0; x < w; ++x)
+				{
 					Assert::IsTrue(std::isfinite(res.outputY.at(x, y)), L"Sec3-01: post-Lever-3 output must remain finite");
+					Assert::IsTrue(std::isfinite(noSplitRes.outputY.at(x, y)), L"Sec3-01 control: non-split output must remain finite");
+					const double d = std::fabs(res.outputY.at(x, y) - noSplitRes.outputY.at(x, y));
+					if (d > maxAbsDiff)
+						maxAbsDiff = d;
+				}
+			Assert::IsTrue(maxAbsDiff > 1e-3, L"Sec3-01: split+Lever-3 path must actively differ from unsplit negative control");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(Sec3_05_GpuLateCarrySupportsPureMultiplicativeCodeFlag)
@@ -233,10 +254,16 @@ namespace TdV2HeliumAuditRedNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Sec3_05_GpuLateCarrySupportsPureMultiplicativeCodeFlag)
 		{
-			GpuLateCarryInput defIn;
+			TdV2::Gpu::GpuLateCarry lc;
+			TdV2::Gpu::GpuLateCarryInput defIn;
 			Assert::IsTrue(defIn.curCleanCodeAffine, L"Sec3-05: default GpuLateCarryInput stays affine-compatible");
 			defIn.curCleanCodeAffine = false;
 			Assert::IsFalse(defIn.curCleanCodeAffine, L"Sec3-05: caller can select pure-multiplicative TD_IN_CODE_NO_ZERO mode");
+			// Exercise production null-GPU rejection path with both affine=true and affine=false modes.
+			Assert::IsFalse(lc.OnOnTimeFrameGpu(nullptr, nullptr, nullptr, nullptr, ActiveRect::Full(32, 32), 1.0f, true),
+				L"Sec3-05 control: affine OnOnTimeFrameGpu rejects null GPU cleanly");
+			Assert::IsFalse(lc.OnOnTimeFrameGpu(nullptr, nullptr, nullptr, nullptr, ActiveRect::Full(32, 32), 1.0f, false),
+				L"Sec3-05: pure-multiplicative OnOnTimeFrameGpu rejects null GPU cleanly");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(Sec3_07_BuildPipelineSlotsPlanHonorsEffectiveLowLatency)
@@ -277,7 +304,7 @@ namespace TdV2HeliumAuditRedNs
 			TdV2Plane outWarped;
 			std::vector<uint8_t> outValid;
 			StandInRegistry standIns;
-			WarpCleanReference(ref, wrongFallback, ActiveRect::Full(w, h), zeroVx, zeroVy, 2, 2, 16, 0.0, 1.0, false, outWarped, outValid, &standIns, false);
+			WarpCleanReference(ref, wrongFallback, ActiveRect::Full(w, h), zeroVx, zeroVy, 2, 2, 16, outWarped, outValid, &standIns);
 			Assert::AreEqual(w, outWarped.w);
 			Assert::AreEqual(h, outWarped.h);
 			Assert::IsTrue(std::isfinite(outWarped.at(4, 4)), L"Sec3-10: mismatched fallbackClean must never read out of bounds or leave NaN");
@@ -295,7 +322,7 @@ namespace TdV2HeliumAuditRedNs
 			const double w8 = SpatialGuidedBilinearWeight(cellW, cellC, cellMean, cellStd, 2, 2, 15.5, 8.0, 16, 0.0, 100.0, 0.0, false, 8);
 			const double w12 = SpatialGuidedBilinearWeight(cellW, cellC, cellMean, cellStd, 2, 2, 15.5, 8.0, 16, 0.0, 100.0, 0.0, false, 12);
 			Assert::IsTrue(std::isfinite(w8) && std::isfinite(w12), L"Sec3-11: guided bilinear weights must remain finite across bit depths");
-			Assert::IsTrue(w8 >= w12, L"Sec3-11: 8-bit scaled step prior must yield equal or tighter/broader range affinity than 12-bit");
+			Assert::IsTrue(w8 > w12 + 0.05, L"Sec3-11: 8-bit scaled step prior must strictly tighten range affinity vs 12-bit (w8 > w12)");
 		}
 	};
 } // namespace TdV2HeliumAuditRedNs
