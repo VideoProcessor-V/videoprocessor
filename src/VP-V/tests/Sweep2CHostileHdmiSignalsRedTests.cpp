@@ -526,7 +526,8 @@ namespace VpvSweep2CRedTests
 				L"FilmClock::Time must remain finite on 0.0 / NaN / +Inf inputs");
 
 			// Same-input negative control: unfixed `signalHz * unique / cycle` on signalHz=0.0 yields filmHz=0.0 (+Inf period).
-			const double unfixedFilmHz = 0.0 * 2.0 / 5.0;
+			volatile double zeroSignalHz = 0.0;
+			const double unfixedFilmHz = zeroSignalHz * 2.0 / 5.0;
 			Assert::IsTrue(zeroHzDec.locked && unfixedFilmHz == 0.0 && !std::isfinite(1.0 / unfixedFilmHz),
 				L"Negative control: unfixed Locked() emitted filmHz == 0.0 (+Inf frame period)");
 		}
@@ -1128,8 +1129,8 @@ namespace VpvSweep2CRedTests
 			Assert::AreEqual(0, InterpolationPolicy::WholeRatio(1.0e20));
 			Assert::AreEqual(0, InterpolationPolicy::WholeRatio(inf));
 
-			InterpolationPolicy::Inputs interpIn{};
-			interpIn.enabled = true;
+			InterpolationPolicy::Input interpIn{};
+			interpIn.mode = InterpolationPolicy::Mode::Always;
 			interpIn.sourceHz = inf;
 			interpIn.displayHz = 60.0;
 			Assert::IsTrue(InterpolationPolicy::Decide(interpIn).reason == InterpolationPolicy::Reason::UnknownRates);
