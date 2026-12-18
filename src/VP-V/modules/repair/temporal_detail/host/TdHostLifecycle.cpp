@@ -720,7 +720,7 @@ namespace TdV2
 		HorizonInput hin;
 		hin.latencyMode = effLatencyMode;
 		hin.tdEnabled = true;
-		hin.tdGamesMode = effTdGamesMode || (effLatencyMode == VpSkeleton::Admission::LatencyMode::Games && f.backwardOnly);
+		hin.tdGamesMode = effTdGamesMode;
 		hin.targetLeadE = targetLead;
 		hin.spareBudgetShort = f.spareBudgetShort || liveSpareShortfall_;
 		hin.farthestDerivativeMissing = f.farthestDerivativeMissing || liveFarthestMissing_;

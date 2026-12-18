@@ -359,6 +359,8 @@ namespace Gpu
 			out.flashAbstained = true;
 			if (standIns != nullptr)
 				standIns->Engage(StandInKind::FlashFrameAbstained, "TdV2ChromaGpuEngine P4 flash abstained (K=0, anchor preserved)");
+			if (hasChromaAnchor_ && !in.isPulldownRepeat && !isAuxChromaPass)
+				++chromaAnchorAge_;
 			if (!isAuxChromaPass)
 			{
 				hasLastSeq_ = true;
@@ -373,8 +375,9 @@ namespace Gpu
 			const bool allowRepeatSameSeq = in.isPulldownRepeat && hasLastSeq_ && (in.seq == lastSeq_);
 			const bool seqDiscontinuous = !isAuxChromaPass && !allowRepeatSameSeq && hasLastSeq_ &&
 				!(in.seq == 0 && lastSeq_ == 0) && (in.seq != lastSeq_ + 1);
+			const bool anchorDimChanged = !isAuxChromaPass && hasChromaAnchor_ && (chromaAnchorW_ != cW || chromaAnchorH_ != cH);
 			const bool anchorActiveChanged = !isAuxChromaPass && hasChromaAnchor_ && !(chromaAnchorLumaActive_ == lumaActive);
-			if (effectiveCut || seqDiscontinuous || anchorActiveChanged)
+			if (effectiveCut || seqDiscontinuous || anchorDimChanged || anchorActiveChanged)
 			{
 				Reset();
 				out.anchorReset = true;

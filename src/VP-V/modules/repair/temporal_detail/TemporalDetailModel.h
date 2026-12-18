@@ -1194,27 +1194,38 @@ namespace TemporalDetail
 				// trackers (rebound counter, softening run, decayed peak)
 				if (!st.have)
 				{
-					st.have = true; st.qPrev = q; st.e2Prev = e2; st.qHigh = q; st.qLow = q; st.rstate = 0;
-					st.qPeak = peakObs ? q : 0.0; st.e2Peak = peakObs ? e2 : 0.0; st.fPeak = peakObs ? F : 0.0;
+					if (peakObs)
+					{
+						st.have = true; st.qPrev = q; st.e2Prev = e2; st.qHigh = q; st.qLow = q; st.rstate = 0;
+						st.qPeak = q; st.e2Peak = e2; st.fPeak = F;
+					}
+					else
+					{
+						st.qPrev = 0.0; st.e2Prev = 0.0; st.qHigh = 0.0; st.qLow = 0.0; st.rstate = 0;
+						st.qPeak = 0.0; st.e2Peak = 0.0; st.fPeak = 0.0;
+					}
 				}
 				else
 				{
 					st.rebounds *= reboundDecay;
-					if (st.rstate == 0)
-					{
-						if (q > st.qHigh) st.qHigh = q;
-						else if (q < st.qHigh * (1.0 - kReboundTau) && st.qHigh - q >= kReboundMinEnergy) { st.rstate = 1; st.qLow = q; }
-					}
-					else
-					{
-						if (q < st.qLow) st.qLow = q;
-						else if (q > st.qLow * (1.0 + kReboundTau) && q - st.qLow >= kReboundMinEnergy) { st.rebounds += 1.0; st.rstate = 0; st.qHigh = q; }
-					}
-					const bool falling = q < st.qPrev * (1.0 - kSoftStep) && e2 < st.e2Prev * (1.0 - kSoftStep) && st.qPrev >= kRetireMinEnergy;
-					st.softRun = falling ? (std::min)(st.softRun + 1, kRunSaturate) : 0;
 					st.qPeak *= peakDecay;
-					if (peakObs && q >= st.qPeak) { st.qPeak = q; st.e2Peak = e2; st.fPeak = F; }
-					st.qPrev = q; st.e2Prev = e2;
+					if (peakObs)
+					{
+						if (st.rstate == 0)
+						{
+							if (q > st.qHigh) st.qHigh = q;
+							else if (q < st.qHigh * (1.0 - kReboundTau) && st.qHigh - q >= kReboundMinEnergy) { st.rstate = 1; st.qLow = q; }
+						}
+						else
+						{
+							if (q < st.qLow) st.qLow = q;
+							else if (q > st.qLow * (1.0 + kReboundTau) && q - st.qLow >= kReboundMinEnergy) { st.rebounds += 1.0; st.rstate = 0; st.qHigh = q; }
+						}
+						const bool falling = q < st.qPrev * (1.0 - kSoftStep) && e2 < st.e2Prev * (1.0 - kSoftStep) && st.qPrev >= kRetireMinEnergy;
+						st.softRun = falling ? (std::min)(st.softRun + 1, kRunSaturate) : 0;
+						if (q >= st.qPeak) { st.qPeak = q; st.e2Peak = e2; st.fPeak = F; }
+						st.qPrev = q; st.e2Prev = e2;
+					}
 				}
 				// crossfade progress
 				if (st.prevSlot >= 0)
@@ -1775,7 +1786,10 @@ namespace TemporalDetail
 			{
 				BlockState& st = m_blocks[static_cast<size_t>(u)];
 				const double* sb = &sums[static_cast<size_t>(u) * kGs];
-				for (int q = 0; q < kGs; ++q) st.ema[q] = alpha * st.ema[q] + sb[q];
+				bool sbFinite = true;
+				for (int q = 0; q < kGs; ++q) sbFinite = sbFinite && Finite(sb[q]);
+				if (sbFinite)
+					for (int q = 0; q < kGs; ++q) st.ema[q] = alpha * st.ema[q] + sb[q];
 			}
 			std::vector<double> emaAll(static_cast<size_t>(nb) * kGs);
 			for (int u = 0; u < nb; ++u)

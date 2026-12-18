@@ -1488,7 +1488,7 @@ namespace TdV2
 				}
 			}
 			if (nextCleanTex != nullptr && BandRingActiveForDims(cfg, w, h) &&
-				!gpu_->lumaEngine.HasWarmBandRingFrame(fSeq, nextCleanTex, cfg.sourceBits, activeAr))
+				!gpu_->lumaEngine.HasWarmBandRingFrame(fSeq, nextCleanTex, cfg.sourceBits, effActiveAr))
 			{
 				if (gpu_->sparePrecomputeRuns > 0u)
 					liveFarthestMissing_ = true;
@@ -1650,8 +1650,8 @@ namespace TdV2
 						const bool floatCompact = (pair != nullptr && floatCb &&
 							(pair->cb.storage == GrainSplit::Storage::Compact || pair->cr.storage == GrainSplit::Storage::Compact));
 						if (!floatCompact && pair != nullptr &&
-							GrainSplit::Gpu::Fits(&pair->cb, cw, ch, expectedChromaB, chromaScale, cuC, 0, seq, chromaGsRect) &&
-							GrainSplit::Gpu::Fits(&pair->cr, cw, ch, expectedChromaB, chromaScale, cuC, 1, seq, chromaGsRect))
+							GrainSplit::Gpu::Fits(&pair->cb, cw, ch, expectedChromaB, chromaScale, cuC, swapUv ? 1 : 0, seq, chromaGsRect) &&
+							GrainSplit::Gpu::Fits(&pair->cr, cw, ch, expectedChromaB, chromaScale, cuC, swapUv ? 0 : 1, seq, chromaGsRect))
 						{
 							p10cRes0 = std::move(pairRes);
 							p10cFrame0 = &pair->cb;
@@ -1748,7 +1748,7 @@ namespace TdV2
 				float uRecCodeScaleCF = static_cast<float>(useNative16C ? chRecCodeScale : 1.0);
 				float uRecNormScaleCF = static_cast<float>(useNative16C ? 1.0 : cuC);
 				float uSwapF = swapUv ? 1.0f : 0.0f;
-				float uSwapP10cF = (semiPlanarUv && swapUv) ? 1.0f : 0.0f;
+				float uSwapP10cF = 0.0f; // GrainSplitVariantOwner already emits logical (Cb, Cr).
 				pl_shader_var repVars[4] = {
 					VpvGpu::Var("u_code_unit_c", &uCuCF),
 					VpvGpu::Var("u_swap_uv", &uSwapF),
@@ -2029,7 +2029,7 @@ namespace TdV2
 					}
 
 					// F2 O(1) UV Ring Pointer Swap (eliminates td_stage4_copy_hist_uv dispatch & DRAM copy!).
-					if (!perPictureOnly && !effectiveCadenceRepeat)
+					if (!perPictureOnly && !effectiveCadenceRepeat && !isFlash && !isCut)
 					{
 						LiveGpuRuntime::ChromaHistSlot& dstHist = gpu_->chromaHist[static_cast<size_t>(gpu_->chromaHistWrite)];
 						pl_tex& srcHistRef = (cleanUvCodeTex != nullptr) ? gpu_->cleanUvCodeTex : gpu_->curUvCodeTex;

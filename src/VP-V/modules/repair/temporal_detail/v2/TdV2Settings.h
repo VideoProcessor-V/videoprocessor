@@ -345,6 +345,7 @@ namespace TdV2
 		cfg.enableSmoothWarpVectors = s.smoothWarp;
 		cfg.enableHardFbOcclusionGate = s.hardFbGate;
 		cfg.chromaReuseLumaWeights = s.chromaReuseLuma;
+		cfg.enableLeanChromaLumaReuse = cfg.enableLeanChromaLumaReuse && s.chromaReuseLuma;
 		cfg.enableSmoothLayer4Guard = s.smoothGrainGuard;
 		cfg.enableSubpixelHAttenuationDebias = s.subpixelDebias;
 		cfg.enableEdgeAwareWeightUpsample = s.edgeUpsample;

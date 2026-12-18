@@ -202,7 +202,7 @@ namespace Gpu
 		};
 		if (!checkTexDim(in.receivedYTex, w, h))
 			return failVisible("TdV2GpuEngine::ProcessFrameGpu receivedYTex dimension mismatch", StandInKind::GpuDispatchFailed);
-		if (hasClean && !checkTexDim(in.cleanYTex, w, h))
+		if (curCleanTex != in.receivedYTex && !checkTexDim(curCleanTex, w, h))
 			return failVisible("TdV2GpuEngine::ProcessFrameGpu cleanYTex dimension mismatch", StandInKind::GpuDispatchFailed);
 		if (!checkTexDim(in.prevPeak.cleanTex, w, h))
 			return failVisible("TdV2GpuEngine::ProcessFrameGpu prevPeak.cleanTex dimension mismatch", StandInKind::GpuDispatchFailed);

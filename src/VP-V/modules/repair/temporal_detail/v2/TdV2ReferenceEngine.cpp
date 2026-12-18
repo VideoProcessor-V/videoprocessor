@@ -3254,8 +3254,8 @@ namespace TdV2
 								const double nEffOwnB = EffectiveSamplesForBand(
 									b, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount), effTopSigma);
 								const double bwB = BandWarpVarianceGain(b, useBilinWarp,
-									refSpecs[k].motion ? refSpecs[k].motion->vx[cIdx] : 0.0,
-									refSpecs[k].motion ? refSpecs[k].motion->vy[cIdx] : 0.0, effTopSigma);
+									(cIdx < refs[k].motionVx.size()) ? refs[k].motionVx[cIdx] : 0.0,
+									(cIdx < refs[k].motionVy.size()) ? refs[k].motionVy[cIdx] : 0.0, effTopSigma);
 								const double deltaE = ComputeWarpDebiasedParsevalDeficitC(
 									curBandEB, refBandEB, ownCkkB, gTermB, qMarginB, nEffOwnB, bwB);
 								if (deltaE > rawA2)
@@ -3277,8 +3277,8 @@ namespace TdV2
 							else
 							{
 								const double bw2b = BandWarpVarianceGain(b, useBilinWarp,
-									refSpecs[k].motion ? refSpecs[k].motion->vx[cIdx] : 0.0,
-									refSpecs[k].motion ? refSpecs[k].motion->vy[cIdx] : 0.0, effTopSigma);
+									(cIdx < refs[k].motionVx.size()) ? refs[k].motionVx[cIdx] : 0.0,
+									(cIdx < refs[k].motionVy.size()) ? refs[k].motionVy[cIdx] : 0.0, effTopSigma);
 								const double nEffPool2b = EffectiveSamplesForBand(
 									b, static_cast<double>(cm.sampleCount), effTopSigma);
 								const double qFloor2b = baseQuantVar * bandTransfer[b];

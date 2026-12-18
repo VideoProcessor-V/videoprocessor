@@ -3048,8 +3048,8 @@ bool focusVeto = (df.x > 0.5);
 bool nonFiniteVeto = (df.y > 0.5) || td_is_bad(curVal);
 bool agreed = !barred && !voterVetoed && !focusVeto && !nonFiniteVeto && (mGateL > 0.5) && (pOld > 0.0);
 
-float outVal = curVal;
-float outPrec = pNew;
+float outVal = td_is_bad(curVal) ? 0.0 : curVal;
+float outPrec = nonFiniteVeto ? 0.0 : pNew;
 int ax0 = int(round(u_ax0)), ay0 = int(round(u_ay0));
 int ax1 = int(round(u_ax1)), ay1 = int(round(u_ay1));
 bool inActive = (p.x >= ax0 && p.x < ax1 && p.y >= ay0 && p.y < ay1);

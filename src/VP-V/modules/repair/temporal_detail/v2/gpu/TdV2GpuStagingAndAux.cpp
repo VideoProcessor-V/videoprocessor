@@ -216,6 +216,7 @@ namespace Gpu
 		{
 			res.noSplitFineBandUntouched = true;
 			hasCarry_ = false;
+			carrySeq_ = kInvalidBandRingSeq;
 			if (standIns != nullptr)
 			{
 				standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2GpuEngine::ProcessFrame no split: fine band untouched");
@@ -1199,12 +1200,8 @@ namespace Gpu
 			return false;
 
 		ownerGpu_ = gpu;
-		if ((lastProcessedW_ > 0 && (lastProcessedW_ != w || lastProcessedH_ != h)) ||
-		    (!lastProcessedActive_.Empty() && !(lastProcessedActive_ == ar)))
-			FlushBandRingCache(gpu);
-		lastProcessedW_ = w;
-		lastProcessedH_ = h;
-		lastProcessedActive_ = ar;
+		// Precompute must NOT flush in-use/protected band-ring slots or mutate live
+		// lastProcessed* geometry (otherwise the next real frame trips ResetCarry).
 		scratchShort_ = false;
 		const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
 		const pl_fmt fmtRG16 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG16);
