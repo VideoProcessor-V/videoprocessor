@@ -92,11 +92,14 @@ VideoProcessorLibplaceboVpvQueryExtension(const IVideoRenderer* renderer, const 
 	return Vpv::QueryLiveBridge(renderer, iid);
 }
 
+void VpvShutdownEarlyUploadWorker() noexcept;
+
 extern "C" __declspec(dllexport) void __cdecl
 VideoProcessorLibplaceboShutdown()
 {
 	try
 	{
+		VpvShutdownEarlyUploadWorker();
 		RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::Shutdown, nullptr);
 	}
 	catch (...)

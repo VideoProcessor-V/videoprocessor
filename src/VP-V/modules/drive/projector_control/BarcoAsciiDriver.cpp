@@ -120,9 +120,14 @@ namespace LedDrive
 				{
 					// The bounded exit's gap wait is also a real-time budget (the same
 					// deadline on the steady clock), so a test clock never holds up an exit.
+					// Non-exit transactions (maxGapWaitMs < 0) yield immediately on Close() / BeginShutdown().
 					const auto realUntil = steady_clock::now() + (until - now);
-					while (clock->Now() < until && !superseded() && (maxGapWaitMs < 0 || steady_clock::now() < realUntil))
+					while (clock->Now() < until && !superseded() &&
+						!(maxGapWaitMs < 0 && (stopping || shuttingDown)) &&
+						(maxGapWaitMs < 0 || steady_clock::now() < realUntil))
 						clock->WaitOnce(gapWake, lock, until);
+					if (maxGapWaitMs < 0 && (stopping || shuttingDown))
+						return false;
 				}
 			}
 			// Rechecked after the gap wait, under stateMutex.
@@ -235,7 +240,7 @@ namespace LedDrive
 					// here only spun holding portMutex.
 					if (!port->IsOpen()) break;
 					std::lock_guard<std::mutex> guard(stateMutex);
-					if (abortable && shuttingDown) break;
+					if (stopping || ((abortable || maxGapWaitMs < 0) && shuttingDown)) break;
 					continue;
 				}
 				std::string name;
@@ -423,9 +428,19 @@ namespace LedDrive
 		}
 		for (const Framing& candidate : candidates)
 		{
+			{
+				std::lock_guard<std::mutex> guard(stateMutex);
+				if (stopping || shuttingDown)
+					return;
+			}
 			framing = candidate;
 			if (config.echo)
-				Transact(Format("ECHO", "1"), "ECHO", nullptr, config.ackTimeoutMs, -1);
+				Transact(Format("ECHO", "1"), "ECHO", nullptr, config.ackTimeoutMs, -1, -1, true);
+			{
+				std::lock_guard<std::mutex> guard(stateMutex);
+				if (stopping || shuttingDown)
+					return;
+			}
 			int light = 0;
 			if (QueryLocked("LPW1", "?", light))
 			{
@@ -457,39 +472,71 @@ namespace LedDrive
 		Close();
 		{
 			std::lock_guard<std::mutex> stateGuard(stateMutex);
+			stopping = false;
+			shuttingDown = false;
 			framingDowngraded = false;   // GEM-192
 			portLinkLost = false;
 			portWriteFailures = 0;
 		}
-		if (!port || !port->Open(config.port, config.baud, error))
-		{
-			if (!port) error = "no serial port";
-			DebugLog::Log("Dynamic Drive: %s; projector control disabled", error.c_str());
-			DiagnosticHistory::Global().RecordLed("port-open", "open failed: control disabled", config.baud);
-			return false;
-		}
 		{
 			std::lock_guard<std::timed_mutex> guard(portMutex);
+			if (!port || !port->Open(config.port, config.baud, error))
+			{
+				if (!port) error = "no serial port";
+				DebugLog::Log("Dynamic Drive: %s; projector control disabled", error.c_str());
+				DiagnosticHistory::Global().RecordLed("port-open", "open failed: control disabled", config.baud);
+				return false;
+			}
 			writeFailures = 0;
 			reopenBackoffMs = 0;
 			reopenAt = std::chrono::steady_clock::time_point();
 			{
 				std::lock_guard<std::mutex> stateGuard(stateMutex);
-				shuttingDown = false;
+				if (stopping || shuttingDown)
+				{
+					port->Close();
+					error = "cancelled during projector open";
+					return false;
+				}
 				shutdownOpenTried = false;   // audit 2026-10-16 / GEM-205
 				framingDowngraded = false;   // GEM-192
 				portLinkLost = false;
 				portWriteFailures = 0;
 			}
 			SelectFraming();
+			bool abortedOpen = false;
+			{
+				std::lock_guard<std::mutex> stateGuard(stateMutex);
+				abortedOpen = stopping || shuttingDown;
+			}
+			if (abortedOpen)
+			{
+				port->Close();
+				error = "cancelled during projector framing probe";
+				return false;
+			}
 			int minimum = 0, maximum = 0;
 			if (framing.acknowledged)
 			{
 				const bool haveMin = config.lightMin >= 0 || QueryLocked("LPW1", " ?N", minimum);
-				const bool haveMax = config.lightMax >= 0 || QueryLocked("LPW1", " ?M", maximum);
+				{
+					std::lock_guard<std::mutex> stateGuard(stateMutex);
+					abortedOpen = stopping || shuttingDown;
+				}
+				const bool haveMax = !abortedOpen && (config.lightMax >= 0 || QueryLocked("LPW1", " ?M", maximum));
+				{
+					std::lock_guard<std::mutex> stateGuard(stateMutex);
+					abortedOpen = abortedOpen || stopping || shuttingDown;
+				}
 				int contrast = 0;
-				const bool haveContrast = QueryLocked("CNTR", "?", contrast);
+				const bool haveContrast = !abortedOpen && QueryLocked("CNTR", "?", contrast);
 				std::lock_guard<std::mutex> stateGuard(stateMutex);
+				if (abortedOpen || stopping || shuttingDown)
+				{
+					port->Close();
+					error = "cancelled during projector range query";
+					return false;
+				}
 				if (haveMin && haveMax)
 				{
 					deviceLightMin = config.lightMin >= 0 ? -1 : minimum;
@@ -504,8 +551,13 @@ namespace LedDrive
 		}
 		{
 			std::lock_guard<std::mutex> guard(stateMutex);
-			stopping = false;
-			shuttingDown = false;
+			if (stopping || shuttingDown)
+			{
+				std::lock_guard<std::timed_mutex> portGuard(portMutex);
+				if (port) port->Close();
+				error = "cancelled during projector open";
+				return false;
+			}
 			pendingLight = -1;
 			pendingContrast = -1;
 			scriptLight = -1;      // audit 2026-10-16
@@ -551,13 +603,18 @@ namespace LedDrive
 			bool stillOpen = false;
 			{
 				std::lock_guard<std::mutex> stateGuard(stateMutex);
-				stillOpen = opened && framing.acknowledged;
+				stillOpen = opened && !stopping && !shuttingDown && framing.acknowledged;
 			}
 			if (stillOpen)
 			{
 				int light = 0, contrast = 0;
 				const bool haveLight = QueryLocked("LPW1", "?", light);
-				const bool haveContrast = QueryLocked("CNTR", "?", contrast);
+				bool abortContrast = false;
+				{
+					std::lock_guard<std::mutex> stateGuard(stateMutex);
+					abortContrast = stopping || shuttingDown;
+				}
+				const bool haveContrast = !abortContrast && QueryLocked("CNTR", "?", contrast);
 				std::lock_guard<std::mutex> stateGuard(stateMutex);
 				if (haveLight) { state.lightKnown = true; state.light = light; }
 				if (haveContrast) { state.contrastKnown = true; state.contrast = contrast; }
@@ -1096,7 +1153,10 @@ namespace LedDrive
 		wake.notify_all();
 		gapWake.notify_all();   // audit 2026-10-16
 		if (worker.joinable()) worker.join();
-		if (port) port->Close();
+		{
+			std::lock_guard<std::timed_mutex> portGuard(portMutex);
+			if (port) port->Close();
+		}
 		if (wasOpened)
 			DiagnosticHistory::Global().RecordLed("port-close", "driver closed");
 	}

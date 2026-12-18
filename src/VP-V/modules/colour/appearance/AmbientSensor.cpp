@@ -96,7 +96,10 @@ namespace Ambient
 			if (!(iss >> value) || !iss.eof())
 				return false;
 #endif
-			if (!std::isfinite(value) || value < 0.0)
+			// Upper physical illuminance bound (1e9 lux; direct sunlight is ~1.3e5 lux) prevents
+			// IEEE-754 double values > FLT_MAX (e.g. "1e308") from overflowing float consumers to +Inf.
+			constexpr double kMaxPhysicalLux = 1.0e9;
+			if (!std::isfinite(value) || value < 0.0 || value > kMaxPhysicalLux)
 				return false;
 			valueOut = value;
 			consumedOut = pos;
@@ -260,8 +263,31 @@ namespace Ambient
 						return;
 					}
 				}
+				// Slice ReadLine waits into <= 50 ms steps checking `stopping` so UI-thread Stop()
+				// joins promptly instead of blocking for the full 1,000 ms readTimeoutMs.
 				std::string line;
-				const bool complete = port->ReadLine(localTiming.readTimeoutMs, line);
+				bool complete = false;
+				const int totalReadWaitMs = (std::max)(1, localTiming.readTimeoutMs);
+				const auto readDeadline = std::chrono::steady_clock::now() +
+					std::chrono::milliseconds(totalReadWaitMs);
+				for (;;)
+				{
+					{
+						std::lock_guard<std::mutex> guard(mutex);
+						if (stopping)
+						{
+							port->Close();
+							return;
+						}
+					}
+					const auto sliceNow = std::chrono::steady_clock::now();
+					const long long remMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+						readDeadline - sliceNow).count();
+					const int sliceMs = static_cast<int>((std::max<long long>)(1, (std::min<long long>)(remMs, 50)));
+					complete = port->ReadLine(sliceMs, line);
+					if (complete || !port->IsOpen() || std::chrono::steady_clock::now() >= readDeadline)
+						break;
+				}
 				const auto now = std::chrono::steady_clock::now();
 				double lux = 0.0;
 				if (complete && ParseLuxLine(line, lux))
@@ -276,8 +302,6 @@ namespace Ambient
 						SetStatus(localPortName + " reading");
 					reading = true;
 				}
-				else if (complete)
-					lastLine = now;   // a banner or comment: the device is there
 				if (!port->IsOpen() ||
 					std::chrono::duration_cast<std::chrono::milliseconds>(now - lastLine).count() > localTiming.silenceReopenMs)
 				{

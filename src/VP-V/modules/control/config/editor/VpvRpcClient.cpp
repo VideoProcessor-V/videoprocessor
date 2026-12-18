@@ -57,11 +57,38 @@ namespace
 		return true;
 	}
 
-	bool RecvAll(SOCKET sock, uint8_t* bytes, size_t size, bool& timedOut)
+	bool RecvAll(SOCKET sock, uint8_t* bytes, size_t size, int timeoutMs,
+		const std::atomic<bool>* cancel, bool& timedOut, bool& cancelled)
 	{
 		timedOut = false;
+		cancelled = false;
+		const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>((std::max)(0, timeoutMs));
 		while (size != 0)
 		{
+			if (cancel && cancel->load(std::memory_order_acquire))
+			{
+				cancelled = true;
+				return false;
+			}
+			const ULONGLONG now = GetTickCount64();
+			if (now >= deadline)
+			{
+				timedOut = true;
+				return false;
+			}
+			const ULONGLONG remainingMs = deadline - now;
+			const long sliceMs = static_cast<long>((std::min<ULONGLONG>)(remainingMs, cancel ? 100ULL : remainingMs));
+			fd_set readable;
+			FD_ZERO(&readable);
+			FD_SET(sock, &readable);
+			timeval tv{};
+			tv.tv_sec = sliceMs / 1000L;
+			tv.tv_usec = (sliceMs % 1000L) * 1000L;
+			const int ready = select(0, &readable, nullptr, nullptr, &tv);
+			if (ready == 0)
+				continue;
+			if (ready == SOCKET_ERROR)
+				return false;
 			const int chunk = static_cast<int>((std::min)(size, static_cast<size_t>(INT_MAX)));
 			const int got = recv(sock, reinterpret_cast<char*>(bytes), chunk, 0);
 			if (got <= 0)
@@ -83,7 +110,8 @@ namespace
 		const std::vector<uint8_t>& payload,
 		int timeoutMs,
 		std::vector<uint8_t>& responsePayload,
-		std::string& error)
+		std::string& error,
+		const std::atomic<bool>* cancel = nullptr)
 	{
 		responsePayload.clear();
 		if (host.empty() || port == 0)
@@ -123,8 +151,14 @@ namespace
 		}
 
 		SocketGuard sock;
+		bool connectCancelled = false;
 		for (addrinfo* addr = addresses; addr; addr = addr->ai_next)
 		{
+			if (cancel && cancel->load(std::memory_order_acquire))
+			{
+				connectCancelled = true;
+				break;
+			}
 			SocketGuard attempt;
 			attempt.value = ::socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
 			if (attempt.value == INVALID_SOCKET)
@@ -134,11 +168,36 @@ namespace
 			const int connected = connect(attempt.value, addr->ai_addr, static_cast<int>(addr->ai_addrlen));
 			if (connected == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK)
 				continue;
-			fd_set writable;
-			FD_ZERO(&writable);
-			FD_SET(attempt.value, &writable);
-			timeval tv{ 3, 0 };
-			if (select(0, nullptr, &writable, nullptr, &tv) <= 0)
+			// Winsock2 signals refused non-blocking connect() via exceptfds (NOT writefds);
+			// poll both writable & excepts in bounded 100 ms slices so refused ports return
+			// immediately instead of stalling 3,000 ms and UI close cancels within <= 100 ms.
+			const ULONGLONG connectDeadline = GetTickCount64() + 3000ULL;
+			int ready = 0;
+			while (GetTickCount64() < connectDeadline)
+			{
+				if (cancel && cancel->load(std::memory_order_acquire))
+				{
+					connectCancelled = true;
+					break;
+				}
+				const ULONGLONG rem = connectDeadline - GetTickCount64();
+				const long sliceMs = static_cast<long>((std::min<ULONGLONG>)(rem, 100ULL));
+				fd_set writable;
+				fd_set excepts;
+				FD_ZERO(&writable);
+				FD_ZERO(&excepts);
+				FD_SET(attempt.value, &writable);
+				FD_SET(attempt.value, &excepts);
+				timeval tv{};
+				tv.tv_sec = sliceMs / 1000L;
+				tv.tv_usec = (sliceMs % 1000L) * 1000L;
+				ready = select(0, nullptr, &writable, &excepts, &tv);
+				if (ready != 0)
+					break;
+			}
+			if (connectCancelled)
+				break;
+			if (ready <= 0)
 				continue;
 			int sockErr = 0;
 			int optLen = sizeof(sockErr);
@@ -154,6 +213,11 @@ namespace
 			break;
 		}
 		freeaddrinfo(addresses);
+		if (connectCancelled)
+		{
+			error = "Cancelled waiting for VideoProcessor.";
+			return false;
+		}
 		if (sock.value == INVALID_SOCKET)
 		{
 			error = "Could not connect to VideoProcessor.";
@@ -170,12 +234,15 @@ namespace
 			return false;
 		}
 		bool timedOut = false;
+		bool cancelled = false;
 		std::array<uint8_t, VpvSidecarRpc::kHeaderBytes> header{};
-		if (!RecvAll(sock.value, header.data(), header.size(), timedOut))
+		if (!RecvAll(sock.value, header.data(), header.size(), timeoutMs, cancel, timedOut, cancelled))
 		{
-			error = timedOut
-				? "Timed out waiting for VideoProcessor to reply."
-				: "VideoProcessor closed the connection before replying.";
+			error = cancelled
+				? "Cancelled waiting for VideoProcessor to reply."
+				: timedOut
+					? "Timed out waiting for VideoProcessor to reply."
+					: "VideoProcessor closed the connection before replying.";
 			return false;
 		}
 		uint16_t respOp = 0;
@@ -186,11 +253,13 @@ namespace
 			return false;
 		}
 		std::vector<uint8_t> respPayload(respLen);
-		if (respLen != 0 && !RecvAll(sock.value, respPayload.data(), respLen, timedOut))
+		if (respLen != 0 && !RecvAll(sock.value, respPayload.data(), respLen, timeoutMs, cancel, timedOut, cancelled))
 		{
-			error = timedOut
-				? "Timed out waiting for VideoProcessor to reply."
-				: "Incomplete RPC response payload from VideoProcessor.";
+			error = cancelled
+				? "Cancelled waiting for VideoProcessor to reply."
+				: timedOut
+					? "Timed out waiting for VideoProcessor to reply."
+					: "Incomplete RPC response payload from VideoProcessor.";
 			return false;
 		}
 		if ((respOp & ErrorFlag) != 0)
@@ -219,11 +288,12 @@ namespace VpvRpcClient
 		const std::string& host,
 		uint16_t port,
 		ProjectorTestResult& result,
-		std::string& error)
+		std::string& error,
+		const std::atomic<bool>* cancel)
 	{
 		result = {};
 		std::vector<uint8_t> resp;
-		if (!ExchangeFrame(host, port, kOpProjectorTest, {}, 50000, resp, error))
+		if (!ExchangeFrame(host, port, kOpProjectorTest, {}, 50000, resp, error, cancel))
 			return false;
 		if (resp.size() < 2)
 		{

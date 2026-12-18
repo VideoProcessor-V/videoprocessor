@@ -52,13 +52,24 @@ namespace MotionAhead
 
 			bool Start(size_t queueCapacity)
 			{
-				std::lock_guard<std::mutex> lock(m_mutex);
+				std::unique_lock<std::mutex> lock(m_mutex);
+				if (m_stopping)
+					m_idleCv.wait(lock, [this]() { return !m_stopping; });
 				if (m_running)
 					return false;
 				m_capacity = queueCapacity < 1 ? 1 : queueCapacity;
 				m_stop = false;
 				m_running = true;
-				m_thread = std::thread([this]() { Loop(); });
+				try
+				{
+					m_thread = std::thread([this]() { Loop(); });
+				}
+				catch (...)
+				{
+					m_running = false;
+					m_idleCv.notify_all();
+					throw;
+				}
 				return true;
 			}
 
@@ -71,17 +82,29 @@ namespace MotionAhead
 			void Stop()
 			{
 				Flush();
+				std::thread toJoin;
 				{
-					std::lock_guard<std::mutex> lock(m_mutex);
-					if (!m_running)
+					std::unique_lock<std::mutex> lock(m_mutex);
+					if (!m_running && !m_stopping)
 						return;
+					if (m_stopping)
+					{
+						m_idleCv.wait(lock, [this]() { return !m_stopping && !m_running; });
+						return;
+					}
+					m_stopping = true;
 					m_stop = true;
+					toJoin = std::move(m_thread);
 				}
 				m_cv.notify_all();
-				if (m_thread.joinable())
-					m_thread.join();
-				std::lock_guard<std::mutex> lock(m_mutex);
-				m_running = false;
+				if (toJoin.joinable())
+					toJoin.join();
+				{
+					std::lock_guard<std::mutex> lock(m_mutex);
+					m_running = false;
+					m_stopping = false;
+				}
+				m_idleCv.notify_all();
 			}
 
 			bool Running() const
@@ -191,6 +214,7 @@ namespace MotionAhead
 			std::deque<std::function<void()>> m_queue;
 			size_t m_capacity = 4;
 			bool m_running = false;
+			bool m_stopping = false;
 			bool m_stop = false;
 			bool m_busy = false;
 			uint64_t m_asyncCompleted = 0;

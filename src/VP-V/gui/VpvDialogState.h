@@ -164,6 +164,7 @@ struct DialogState
 	// Display topology session state (VP-V bounded restore)
 	bool targetOnlyDisplaySessionActive = false;
 	std::string displayRecoveryStatePath;
+	bool closeTeardownRan = false;
 
 	// Shutdown deadline / watchdog / Windows session end
 	ShutdownDeadline::Tracker shutdownDeadline;

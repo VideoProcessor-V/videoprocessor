@@ -2392,8 +2392,21 @@ bool LaneWorkerThreads::Start()
     stop_.store(false, std::memory_order_release);
     lane_.SetWorkersRunning(true);
     running_.store(true, std::memory_order_release);
-    threads_.emplace_back([this]() { Loop(Backend::Ofa); });
-    threads_.emplace_back([this]() { Loop(Backend::Cpu); });
+    try {
+        threads_.reserve(2);
+        threads_.emplace_back([this]() { Loop(Backend::Ofa); });
+        threads_.emplace_back([this]() { Loop(Backend::Cpu); });
+    } catch (...) {
+        stop_.store(true, std::memory_order_release);
+        lane_.NotifyWake();
+        for (std::thread& t : threads_)
+            if (t.joinable())
+                t.join();
+        threads_.clear();
+        running_.store(false, std::memory_order_release);
+        lane_.SetWorkersRunning(false);
+        throw;
+    }
     return true;
 }
 

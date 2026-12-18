@@ -75,7 +75,7 @@ namespace LedDrive
 		}
 		PurgeComm(opened, PURGE_RXCLEAR | PURGE_TXCLEAR);
 		handle = opened;
-		pending.clear();
+		lineBuffer.Reset();
 		return true;
 	}
 
@@ -84,7 +84,7 @@ namespace LedDrive
 		if (handle != INVALID_HANDLE_VALUE)
 			CloseHandle(static_cast<HANDLE>(handle));
 		handle = INVALID_HANDLE_VALUE;
-		pending.clear();
+		lineBuffer.Reset();
 	}
 
 	bool Win32SerialPort::IsOpen() const
@@ -94,7 +94,7 @@ namespace LedDrive
 
 	void Win32SerialPort::DiscardInput()
 	{
-		pending.clear();
+		lineBuffer.Reset();
 		if (IsOpen())
 			PurgeComm(static_cast<HANDLE>(handle), PURGE_RXCLEAR);
 	}
@@ -111,14 +111,26 @@ namespace LedDrive
 			static_cast<DWORD>(bytes.size()), &written, nullptr);
 		if (!ok || written != bytes.size())
 		{
-			const DWORD err = GetLastError();
+			const DWORD err = ok ? 0u : GetLastError();
 			PurgeComm(static_cast<HANDLE>(handle), PURGE_TXABORT | PURGE_TXCLEAR);
-			if (!ok && (err == ERROR_ACCESS_DENIED || err == ERROR_GEN_FAILURE ||
-				err == ERROR_BAD_COMMAND || err == ERROR_DEVICE_NOT_CONNECTED))
+			DWORD commErrors = 0;
+			COMSTAT commStatus{};
+			const bool commLost = !ClearCommError(static_cast<HANDLE>(handle), &commErrors, &commStatus);
+			if (commLost || (!ok && (err == ERROR_ACCESS_DENIED || err == ERROR_GEN_FAILURE ||
+				err == ERROR_BAD_COMMAND || err == ERROR_DEVICE_NOT_CONNECTED ||
+				err == ERROR_OPERATION_ABORTED || err == ERROR_FILE_NOT_FOUND)))
 			{
 				Close();
 			}
-			error = "write failed (Windows error " + std::to_string(err) + ")";
+			if (ok)
+			{
+				error = "write timed out (" + std::to_string(written) + " of " +
+					std::to_string(bytes.size()) + " bytes written)";
+			}
+			else
+			{
+				error = "write failed (Windows error " + std::to_string(err) + ")";
+			}
 			return false;
 		}
 		return true;
@@ -129,17 +141,11 @@ namespace LedDrive
 		line.clear();
 		if (!IsOpen()) return false;
 		const auto deadline = std::chrono::steady_clock::now() +
-			std::chrono::milliseconds(timeoutMs);
+			std::chrono::milliseconds((std::max)(0, timeoutMs));
 		for (;;)
 		{
-			const size_t cr = pending.find('\r');
-			if (cr != std::string::npos)
-			{
-				for (char c : pending.substr(0, cr))
-					if (c != '\n') line += c;
-				pending.erase(0, cr + 1);
+			if (lineBuffer.PopLine(line))
 				return true;
-			}
 			const auto now = std::chrono::steady_clock::now();
 			if (now >= deadline) break;
 			COMMTIMEOUTS timeouts{};
@@ -171,11 +177,9 @@ namespace LedDrive
 					return false;
 				}
 			}
-			pending.append(buffer, read);
-			// Kept partial lines are bounded: noise without a CR never grows it.
-			if (pending.size() > 4096) pending.erase(0, pending.size() - 4096);
+			lineBuffer.Append(buffer, read);
 		}
-		// audit 2026-10-16: a timeout keeps the partial line in `pending` for
+		// audit 2026-10-16: a timeout keeps the partial line in `lineBuffer` for
 		// the next call (a reply split across the driver's short reads was
 		// lost); only a complete line is returned.
 		return false;
@@ -282,7 +286,7 @@ namespace LedDrive
 				DWORD mode = PIPE_READMODE_BYTE | PIPE_WAIT;
 				SetNamedPipeHandleState(opened, &mode, nullptr, nullptr);
 				handle = opened;
-				pending.clear();
+				lineBuffer.Reset();
 				if (!loggedTransport)
 				{
 					// L3 (Rule 4): Always make active test loopback transport visible in logs.
@@ -297,7 +301,7 @@ namespace LedDrive
 				if (handle != INVALID_HANDLE_VALUE)
 					CloseHandle(static_cast<HANDLE>(handle));
 				handle = INVALID_HANDLE_VALUE;
-				pending.clear();
+				lineBuffer.Reset();
 			}
 
 			bool IsOpen() const override
@@ -307,7 +311,7 @@ namespace LedDrive
 
 			void DiscardInput() override
 			{
-				pending.clear();
+				lineBuffer.Reset();
 				if (!IsOpen())
 					return;
 				for (;;)
@@ -355,14 +359,8 @@ namespace LedDrive
 					std::chrono::milliseconds((std::max)(0, timeoutMs));
 				for (;;)
 				{
-					const size_t cr = pending.find('\r');
-					if (cr != std::string::npos)
-					{
-						for (char c : pending.substr(0, cr))
-							if (c != '\n') line += c;
-						pending.erase(0, cr + 1);
+					if (lineBuffer.PopLine(line))
 						return true;
-					}
 					DWORD avail = 0;
 					if (!PeekNamedPipe(static_cast<HANDLE>(handle), nullptr, 0, nullptr, &avail, nullptr))
 					{
@@ -381,9 +379,7 @@ namespace LedDrive
 						}
 						if (read > 0)
 						{
-							pending.append(buffer, read);
-							if (pending.size() > 4096)
-								pending.erase(0, pending.size() - 4096);
+							lineBuffer.Append(buffer, read);
 							continue;
 						}
 					}
@@ -397,7 +393,7 @@ namespace LedDrive
 		private:
 			std::string pipePath;
 			void* handle;
-			std::string pending;
+			SerialLineBuffer lineBuffer;
 			bool loggedTransport = false;
 		};
 	}

@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -144,32 +145,34 @@ namespace PassTimerHook
 		// the Readout text, or empty when no refresh served the request within timeoutMs (the caller must treat that as a failure).
 		std::string RequestReadout(unsigned timeoutMs)
 		{
-			const uint32_t ticket = readoutRequested.fetch_add(1) + 1;
-			const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-			while (readoutServed.load() != ticket && std::chrono::steady_clock::now() < end)
-				std::this_thread::sleep_for(std::chrono::milliseconds(5));
-			if (readoutServed.load() != ticket)
+			const uint32_t ticket = readoutRequested.fetch_add(1, std::memory_order_acq_rel) + 1;
+			std::unique_lock<std::mutex> lock(readoutMutex);
+			const auto servedReached = [this, ticket]() noexcept {
+				return static_cast<int32_t>(readoutServed.load(std::memory_order_acquire) - ticket) >= 0;
+			};
+			if (!readoutCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), servedReached))
 				return std::string();
-			std::lock_guard<std::mutex> guard(readoutMutex);
 			return readoutText;
 		}
 
 	private:
 		void ServeReadoutRequest()
 		{
-			const uint32_t want = readoutRequested.load();
-			if (want == readoutServed.load())
+			const uint32_t want = readoutRequested.load(std::memory_order_acquire);
+			if (want == readoutServed.load(std::memory_order_acquire))
 				return;
 			const std::string text = acc.Readout(sampler.EveryN(), (std::numeric_limits<size_t>::max)());
 			{
 				std::lock_guard<std::mutex> guard(readoutMutex);
 				readoutText = text;
+				readoutServed.store(want, std::memory_order_release);
 			}
-			readoutServed.store(want);
+			readoutCv.notify_all();
 		}
 		std::atomic<uint32_t> readoutRequested{ 0 };
 		std::atomic<uint32_t> readoutServed{ 0 };
 		std::mutex readoutMutex;
+		std::condition_variable readoutCv;
 		std::string readoutText;
 		ShaderCompileCounter* compileCounter = nullptr;
 		pl_cache compileCache = nullptr;

@@ -13,6 +13,7 @@
 #include <VP-V/gui/VpvShortcutPolicy.h>
 #include <VP-V/abi/VpvHostCalls.h>
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/core/lib/SessionEndShutdown.h>
 #include <VP-V/core/lib/SourceRuleVariable.h>
 #include <VP-V/host/CaptureDeliveryHook.h>
 #include <VP-V/host/DialogExtension.h>
@@ -1479,12 +1480,18 @@ struct VpvGuiHost::Detail
 		const auto state = VpvGuiInternal::FindState(&dlg);
 		if (!state)
 			return;
+		state->closeTeardownRan = true;
 		const auto sources = BuildShutdownRendererSources(dlg);
 		VpvGui::ArmShutdownDeadline(*state, "on-close", sources);
 		VpvGui::RestoreLedForExit(*state, "on-close", true, sources);
-		VpvGui::CancelProjectorTestForExit(*state, 3000, "on-close");
+		VpvGui::CancelProjectorTestForExit(*state,
+			ShutdownDeadline::ProjectorTestCancelTimeoutMs, "on-close");
 		state->sidecarRpcServer.Stop();
+		state->ambientSensor.Stop();
 		VpvGui::ShutdownCalibrationController(*state);
+		state->reportRun.WaitForExit(
+			GetTickCount64() + ShutdownDeadline::WorkerQuiesceTimeoutMs,
+			ShutdownDeadline::WorkerQuiesceTimeoutMs);
 		state->activityToast.DetachRenderer();
 	}
 
@@ -1625,9 +1632,21 @@ struct VpvGuiHost::Detail
 				::KillTimer(hwnd, kVpvOneSecondTimerId);
 			state->vpvTimerActive = false;
 			UninstallThreadShortcutHook(state.get());
+			if (!state->closeTeardownRan)
+			{
+				state->closeTeardownRan = true;
+				const auto sources = BuildShutdownRendererSources(dlg);
+				VpvGui::RestoreLedForExit(*state, "on-destroy", true, sources);
+				VpvGui::CancelProjectorTestForExit(*state,
+					ShutdownDeadline::ProjectorTestCancelTimeoutMs, "on-destroy");
+			}
 			state->sidecarRpcServer.Stop();
+			state->ambientSensor.Stop();
 			VpvGui::CancelShutdownWatchdog(*state);
 			VpvGui::ShutdownCalibrationController(*state);
+			state->reportRun.WaitForExit(
+				GetTickCount64() + ShutdownDeadline::WorkerQuiesceTimeoutMs,
+				ShutdownDeadline::WorkerQuiesceTimeoutMs);
 			state->activityToast.Shutdown();
 		}
 		else
@@ -1668,6 +1687,15 @@ struct VpvGuiHost::Detail
 		case WM_COMMAND:
 		{
 			const UINT cmd = LOWORD(wParam);
+			if (ApplicationShutdownPolicy::RoutesCancelThroughClose(cmd))
+			{
+				VpvGui::HandleDialogCancel([hwnd]()
+				{
+					if (hwnd && ::IsWindow(hwnd))
+						::PostMessageW(hwnd, WM_CLOSE, 0, 0);
+				});
+				return 0;
+			}
 			if (VpvShortcuts::IsVpCommand(cmd))
 			{
 				DispatchVpCommandOnDialog(*dlg, cmd);
@@ -1693,7 +1721,8 @@ struct VpvGuiHost::Detail
 			{
 				const auto liveRenderer = LoadLiveRenderer(*dlg);
 				return VpvGui::HandleProjectorTestDoneMessage(*state, liveRenderer.get(),
-					dlg->m_wantToTerminate, state->sidecarRpcServer);
+					dlg->m_wantToTerminate, state->sidecarRpcServer,
+					static_cast<uint32_t>(wParam));
 			}
 			return 0;
 		case VpvGui::kWmCalibrationApplied:

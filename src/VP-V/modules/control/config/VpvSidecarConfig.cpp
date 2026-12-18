@@ -25,6 +25,7 @@
 #include <VP-V/modules/output/calibration_lut/calibration/CalibrationConfig.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <mutex>
 #include <set>
@@ -266,7 +267,224 @@ namespace Vpv
 
 		bool SidecarExistsFor(const std::string& hostConfigPath)
 		{
-			return RegularFileExistsA(ResolveVpvConfigPath(hostConfigPath));
+			if (RegularFileExistsA(ResolveVpvConfigPath(hostConfigPath)))
+				return true;
+			return RegularFileExistsW(ResolveVpvConfigPathW(DecodeUtf8OrAcpPathToWide(hostConfigPath)));
+		}
+
+		bool SidecarExistsForW(const std::wstring& hostConfigPath)
+		{
+			return RegularFileExistsW(ResolveVpvConfigPathW(hostConfigPath));
+		}
+
+		std::string WidePathToUtf8(const std::wstring& pathW)
+		{
+			if (pathW.empty())
+				return std::string();
+			const int req = WideCharToMultiByte(
+				CP_UTF8, 0, pathW.c_str(), static_cast<int>(pathW.size()),
+				nullptr, 0, nullptr, nullptr);
+			if (req <= 0)
+				return std::string();
+			std::string out(static_cast<size_t>(req), '\0');
+			WideCharToMultiByte(
+				CP_UTF8, 0, pathW.c_str(), static_cast<int>(pathW.size()),
+				&out[0], req, nullptr, nullptr);
+			return out;
+		}
+
+		std::wstring DecodeUtf8OrAcpPathToWide(const std::string& path)
+		{
+			if (path.empty())
+				return std::wstring();
+			int req = MultiByteToWideChar(
+				CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), static_cast<int>(path.size()), nullptr, 0);
+			UINT cp = CP_UTF8;
+			DWORD flags = MB_ERR_INVALID_CHARS;
+			if (req <= 0)
+			{
+				cp = CP_ACP;
+				flags = 0;
+				req = MultiByteToWideChar(
+					CP_ACP, 0, path.data(), static_cast<int>(path.size()), nullptr, 0);
+			}
+			if (req <= 0)
+				return std::wstring(path.begin(), path.end());
+			std::wstring wide(static_cast<size_t>(req), L'\0');
+			MultiByteToWideChar(
+				cp, flags, path.data(), static_cast<int>(path.size()), &wide[0], req);
+			return wide;
+		}
+
+		bool ReadConfigRawBytesW(const std::wstring& pathW, std::string& outBytes)
+		{
+			outBytes.clear();
+			if (pathW.empty() || !RegularFileExistsW(pathW))
+				return false;
+			const HANDLE hIn = CreateFileW(
+				pathW.c_str(), GENERIC_READ,
+				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+				nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			if (hIn == INVALID_HANDLE_VALUE)
+				return false;
+			LARGE_INTEGER fileSize{};
+			if (!GetFileSizeEx(hIn, &fileSize) || fileSize.QuadPart < 0 || fileSize.QuadPart > (64LL * 1024LL * 1024LL))
+			{
+				CloseHandle(hIn);
+				return false;
+			}
+			outBytes.resize(static_cast<size_t>(fileSize.QuadPart), '\0');
+			size_t off = 0;
+			while (off < outBytes.size())
+			{
+				DWORD got = 0;
+				const size_t rem = outBytes.size() - off;
+				const DWORD want = rem > 0x40000000u ? 0x40000000u : static_cast<DWORD>(rem);
+				if (!ReadFile(hIn, &outBytes[off], want, &got, nullptr) || got == 0)
+				{
+					CloseHandle(hIn);
+					outBytes.clear();
+					return false;
+				}
+				off += got;
+			}
+			CloseHandle(hIn);
+			return true;
+		}
+
+		bool LoadConfigFileW(
+			const std::wstring& configPathW,
+			ConfigFile& outConfig,
+			const std::wstring& logicalPathOverrideW)
+		{
+			if (configPathW.empty() || !RegularFileExistsW(configPathW))
+				return false;
+			auto tryNarrowAcp = [](const std::wstring& src) -> std::string {
+				BOOL usedDefault = FALSE;
+				const int req = WideCharToMultiByte(
+					CP_ACP, WC_NO_BEST_FIT_CHARS, src.c_str(), static_cast<int>(src.size()),
+					nullptr, 0, nullptr, &usedDefault);
+				if (req <= 0 || usedDefault)
+					return std::string();
+				std::string out(static_cast<size_t>(req), '\0');
+				WideCharToMultiByte(
+					CP_ACP, WC_NO_BEST_FIT_CHARS, src.c_str(), static_cast<int>(src.size()),
+					&out[0], req, nullptr, &usedDefault);
+				return usedDefault ? std::string() : out;
+			};
+
+			const std::wstring& logicalW = logicalPathOverrideW.empty() ? configPathW : logicalPathOverrideW;
+			std::string logicalStr = tryNarrowAcp(logicalW);
+			if (logicalStr.empty())
+				logicalStr = WidePathToUtf8(logicalW);
+
+			std::string directNarrow = tryNarrowAcp(configPathW);
+			if (directNarrow.empty())
+			{
+				wchar_t shortBuf[MAX_PATH * 4] = {};
+				const DWORD shortLen = GetShortPathNameW(configPathW.c_str(), shortBuf, ARRAYSIZE(shortBuf));
+				if (shortLen > 0 && shortLen < ARRAYSIZE(shortBuf))
+					directNarrow = tryNarrowAcp(std::wstring(shortBuf, shortLen));
+			}
+			if (!directNarrow.empty())
+			{
+				if (logicalPathOverrideW.empty() && logicalStr == directNarrow)
+					return outConfig.Load(directNarrow, ConfigFile::ReadPolicy::Fresh);
+				return outConfig.LoadStagedCandidate(
+					directNarrow,
+					logicalStr.empty() ? directNarrow : logicalStr,
+					ConfigFile::ReadPolicy::Fresh);
+			}
+
+			// Non-ACP path on a volume with 8.3 short names disabled: read raw bytes via UTF-16
+			// CreateFileW and parse via an ACP-safe temporary file while preserving logicalStr.
+			std::string rawBytes;
+			if (!ReadConfigRawBytesW(configPathW, rawBytes))
+				return false;
+
+			std::vector<std::wstring> candidateDirs;
+			wchar_t tempDirBuf[MAX_PATH * 4] = {};
+			const DWORD tempLen = GetTempPathW(ARRAYSIZE(tempDirBuf), tempDirBuf);
+			if (tempLen > 0 && tempLen < ARRAYSIZE(tempDirBuf))
+			{
+				candidateDirs.emplace_back(tempDirBuf, tempLen);
+				wchar_t shortTemp[MAX_PATH * 4] = {};
+				const DWORD stLen = GetShortPathNameW(tempDirBuf, shortTemp, ARRAYSIZE(shortTemp));
+				if (stLen > 0 && stLen < ARRAYSIZE(shortTemp))
+					candidateDirs.emplace_back(shortTemp, stLen);
+			}
+			wchar_t winDirBuf[MAX_PATH * 2] = {};
+			const DWORD winLen = GetWindowsDirectoryW(winDirBuf, ARRAYSIZE(winDirBuf));
+			if (winLen > 0 && winLen < ARRAYSIZE(winDirBuf))
+				candidateDirs.push_back(std::wstring(winDirBuf, winLen) + L"\\Temp\\");
+
+			std::wstring chosenDirW;
+			std::string chosenDirA;
+			for (size_t i = 0; i < candidateDirs.size(); ++i)
+			{
+				std::wstring d = candidateDirs[i];
+				if (!d.empty() && d.back() != L'\\' && d.back() != L'/')
+					d.push_back(L'\\');
+				const DWORD attrs = GetFileAttributesW(d.c_str());
+				if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
+					continue;
+				const std::string narrowD = tryNarrowAcp(d);
+				if (!narrowD.empty())
+				{
+					chosenDirW = d;
+					chosenDirA = narrowD;
+					break;
+				}
+			}
+			if (chosenDirW.empty())
+				return false;
+
+			static std::atomic<unsigned int> sStageSeq(0u);
+			const unsigned int seq = sStageSeq.fetch_add(1u, std::memory_order_relaxed) + 1u;
+			const std::string leaf = "vpv-wide-load-" + std::to_string(GetCurrentProcessId()) +
+				"-" + std::to_string(GetCurrentThreadId()) + "-" + std::to_string(seq) + ".cfg";
+			const std::wstring stageW = chosenDirW + std::wstring(leaf.begin(), leaf.end());
+			const std::string stageA = chosenDirA + leaf;
+
+			const HANDLE hOut = CreateFileW(
+				stageW.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+			if (hOut == INVALID_HANDLE_VALUE)
+				return false;
+			bool writeOk = true;
+			size_t writeOff = 0;
+			while (writeOff < rawBytes.size())
+			{
+				DWORD wrote = 0;
+				const size_t rem = rawBytes.size() - writeOff;
+				const DWORD chunk = rem > 0x40000000u ? 0x40000000u : static_cast<DWORD>(rem);
+				if (!WriteFile(hOut, rawBytes.data() + writeOff, chunk, &wrote, nullptr) || wrote != chunk)
+				{
+					writeOk = false;
+					break;
+				}
+				writeOff += wrote;
+			}
+			CloseHandle(hOut);
+			if (!writeOk)
+			{
+				DeleteFileW(stageW.c_str());
+				return false;
+			}
+			const bool loaded = outConfig.LoadStagedCandidate(
+				stageA,
+				logicalStr.empty() ? stageA : logicalStr,
+				ConfigFile::ReadPolicy::Fresh);
+			DeleteFileW(stageW.c_str());
+			return loaded;
+		}
+
+		bool LoadConfigFileUtf8OrAcp(const std::string& path, ConfigFile& outConfig)
+		{
+			if (path.empty())
+				return false;
+			if (RegularFileExistsA(path) && outConfig.Load(path, ConfigFile::ReadPolicy::Fresh))
+				return true;
+			return LoadConfigFileW(DecodeUtf8OrAcpPathToWide(path), outConfig);
 		}
 
 		bool LoadEffective(
@@ -298,10 +516,17 @@ namespace Vpv
 				return true;
 			}
 
-			if (RegularFileExistsA(vpvPath))
+			const std::wstring hostPathW = DecodeUtf8OrAcpPathToWide(hostPath);
+			const std::wstring vpvPathW = ResolveVpvConfigPathW(hostPathW);
+			const bool existsNarrow = RegularFileExistsA(vpvPath);
+			const bool existsWide = !existsNarrow && RegularFileExistsW(vpvPathW);
+			if (existsNarrow || existsWide)
 			{
 				ConfigFile loaded;
-				if (!loaded.Load(vpvPath, ConfigFile::ReadPolicy::Fresh))
+				const bool loadOk = existsNarrow
+					? loaded.Load(vpvPath, ConfigFile::ReadPolicy::Fresh)
+					: LoadConfigFileW(vpvPathW, loaded);
+				if (!loadOk)
 				{
 					const std::string msg = "vpv.cfg: failed to load '" + vpvPath + "'";
 					LogSidecarNotice(msg);
@@ -349,6 +574,16 @@ namespace Vpv
 		bool ValidateVpvConfig(const ConfigFile& config, std::string& error)
 		{
 			return Vpv::Schema::ValidateVpvConfig(config, error);
+		}
+
+		bool ValidateVpvConfigForPaths(
+			const ConfigFile& config,
+			const std::wstring& rawDiskWidePath,
+			const std::wstring& logicalTargetWidePath,
+			std::string& error)
+		{
+			return Vpv::Schema::ValidateVpvConfigForPaths(
+				config, rawDiskWidePath, logicalTargetWidePath, error);
 		}
 
 		bool IsVpvOwnedSection(const std::string& normalizedSection)

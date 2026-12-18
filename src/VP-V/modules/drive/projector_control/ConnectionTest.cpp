@@ -4,8 +4,11 @@
 #include <VP-V/modules/drive/projector_control/ConnectionTest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <mutex>
 #include <thread>
 
 namespace LedDrive
@@ -87,9 +90,65 @@ namespace LedDrive
 		projector.protocol = "barco_ascii";
 		projector.readBack = true;
 		ConnectionTestResult result;
+		const auto cancel = plan.cancel;
+		if (cancel && cancel->load())
+		{
+			result.summary = "FAIL: cancelled before opening " + projector.port;
+			result.lines.push_back(result.summary);
+			return result;
+		}
 		std::unique_ptr<IProjectorDriver> driver = CreateProjectorDriver("barco_ascii", projector, portFactory);
 		std::string error;
-		if (!driver || !driver->Open(error))
+		bool openedOk = false;
+		if (driver)
+		{
+			if (cancel)
+			{
+				std::mutex watchMu;
+				std::condition_variable watchCv;
+				bool openDone = false;
+				IProjectorDriver* const rawDriver = driver.get();
+				std::thread cancelWatcher([&watchMu, &watchCv, &openDone, cancel, rawDriver]() {
+					std::unique_lock<std::mutex> lk(watchMu);
+					while (!openDone)
+					{
+						if (cancel->load())
+						{
+							rawDriver->BeginShutdown();
+							return;
+						}
+						watchCv.wait_for(lk, std::chrono::milliseconds(15));
+					}
+				});
+				try
+				{
+					openedOk = driver->Open(error);
+				}
+				catch (...)
+				{
+					{
+						std::lock_guard<std::mutex> lk(watchMu);
+						openDone = true;
+					}
+					watchCv.notify_all();
+					if (cancelWatcher.joinable())
+						cancelWatcher.join();
+					throw;
+				}
+				{
+					std::lock_guard<std::mutex> lk(watchMu);
+					openDone = true;
+				}
+				watchCv.notify_all();
+				if (cancelWatcher.joinable())
+					cancelWatcher.join();
+			}
+			else
+			{
+				openedOk = driver->Open(error);
+			}
+		}
+		if (!driver || !openedOk)
 		{
 			result.summary = "FAIL: could not open " + projector.port + (error.empty() ? std::string() : ": " + error);
 			result.lines.push_back(result.summary);
@@ -105,7 +164,6 @@ namespace LedDrive
 			return result;
 		}
 		// The hold wakes early on a cancel (bug hunt 3, SH5).
-		const auto cancel = plan.cancel;
 		result = RunConnectionTest(*driver,
 			[cancel](int ms)
 			{

@@ -223,7 +223,7 @@ ProjectorCards::Connection ProjectorCards::BuildConnection()
             {
                 VpvRpcClient::ProjectorTestResult rpcResult;
                 std::string rpcError;
-                if (VpvRpcClient::RunProjectorTest(rpcHost, rpcPort, rpcResult, rpcError))
+                if (VpvRpcClient::RunProjectorTest(rpcHost, rpcPort, rpcResult, rpcError, cancelToken.get()))
                 {
                     outcome->pass = rpcResult.pass;
                     outcome->refused = rpcResult.refused;

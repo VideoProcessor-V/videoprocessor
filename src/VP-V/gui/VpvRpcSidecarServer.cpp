@@ -61,8 +61,12 @@ bool ReceiveExact(SOCKET sock, uint8_t* data, size_t length)
 
 bool SendExact(SOCKET sock, const uint8_t* data, size_t length)
 {
+	const ULONGLONG deadline = ::GetTickCount64() +
+		static_cast<ULONGLONG>(kSocketWaitMilliseconds);
 	while (length != 0)
 	{
+		if (::GetTickCount64() >= deadline)
+			return false;
 		const int chunk = static_cast<int>((std::min<size_t>)(length,
 			static_cast<size_t>((std::numeric_limits<int>::max)())));
 		const int sent = send(sock, reinterpret_cast<const char*>(data), chunk, 0);
@@ -176,15 +180,24 @@ void VpvRpcSidecarServer::Stop()
 	const uintptr_t listener = listener_.exchange(static_cast<uintptr_t>(-1));
 	if (listener != static_cast<uintptr_t>(-1))
 		closesocket(static_cast<SOCKET>(listener));
+	uintptr_t clientToClose = static_cast<uintptr_t>(-1);
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		if (activeClient_ != static_cast<uintptr_t>(-1))
-			shutdown(static_cast<SOCKET>(activeClient_), SD_BOTH);
+		{
+			clientToClose = activeClient_;
+			activeClient_ = static_cast<uintptr_t>(-1);
+		}
 		for (auto& entry : pending_)
 		{
 			if (entry.second && entry.second->completion)
 				::SetEvent(static_cast<HANDLE>(entry.second->completion));
 		}
+	}
+	if (clientToClose != static_cast<uintptr_t>(-1))
+	{
+		shutdown(static_cast<SOCKET>(clientToClose), SD_BOTH);
+		closesocket(static_cast<SOCKET>(clientToClose));
 	}
 	if (worker_.joinable())
 		worker_.join();
@@ -346,12 +359,17 @@ void VpvRpcSidecarServer::Run()
 			if (shouldHandle)
 			{
 				HandleClient(static_cast<uintptr_t>(client));
+				bool closeHere = false;
 				{
 					std::lock_guard<std::mutex> lock(mutex_);
 					if (activeClient_ == static_cast<uintptr_t>(client))
+					{
 						activeClient_ = static_cast<uintptr_t>(-1);
+						closeHere = true;
+					}
 				}
-				closesocket(client);
+				if (closeHere)
+					closesocket(client);
 			}
 			else
 			{

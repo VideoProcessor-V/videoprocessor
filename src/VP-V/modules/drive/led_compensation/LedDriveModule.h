@@ -375,6 +375,7 @@ namespace LedDrive
 		bool pendingFade = false;
 
 		std::unique_ptr<IProjectorDriver> driver;
+		IProjectorDriver* openingDriver = nullptr;
 		bool live = false;
 		CompensationGain gain;
 		int ticks = 0;

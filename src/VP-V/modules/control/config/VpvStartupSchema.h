@@ -51,6 +51,11 @@ namespace Vpv
 		bool ValidateExtraSections(const ConfigFile& config, std::string& error);
 		bool ValidateStartupSections(const ConfigFile& config, std::string& error, bool validateVpv);
 		bool ValidateVpvConfig(const ConfigFile& config, std::string& error);
+		bool ValidateVpvConfigForPaths(
+			const ConfigFile& config,
+			const std::wstring& rawDiskWidePath,
+			const std::wstring& logicalTargetWidePath,
+			std::string& error);
 	}
 	namespace ApplyPolicy
 	{

@@ -117,12 +117,22 @@ void StartProjectorTest(VpvGuiInternal::DialogState& s,
 			shared->done = true;
 		}
 		shared->doneChanged.notify_all();
-		if (!notifyHwnd || !::PostMessageW(notifyHwnd, kWmProjectorTestDone, 0, 0))
+		if (!notifyHwnd || !::PostMessageW(notifyHwnd, kWmProjectorTestDone,
+				static_cast<WPARAM>(shared->generation), 0))
 		{
 			if (pending)
 			{
-				pending->response = std::move(response);
-				if (pending->completion)
+				bool claimFallback = false;
+				{
+					std::lock_guard<std::mutex> guard(shared->mutex);
+					if (!shared->completed)
+					{
+						shared->completed = true;
+						pending->response = std::move(response);
+						claimFallback = true;
+					}
+				}
+				if (claimFallback && pending->completion)
 					::SetEvent(static_cast<HANDLE>(pending->completion));
 			}
 		}
@@ -235,12 +245,10 @@ LRESULT HandleCalibrationAppliedMessage(
 LRESULT HandleProjectorTestDoneMessage(VpvGuiInternal::DialogState& s,
 	IVideoRenderer* renderer,
 	bool wantToTerminate,
-	VpvRpcSidecarServer& rpcServer)
+	VpvRpcSidecarServer& rpcServer,
+	uint32_t expectedGeneration)
 {
-	if (renderer && !wantToTerminate)
-		VpvCalls::ResumeLedDriveAfterTest(renderer);
-	s.projectorTestSuspendedRenderer = false;
-	CompleteProjectorTestSlot(
+	const bool drained = CompleteProjectorTestSlot(
 		s.projectorTestPending,
 		s.projectorTestSharedMutex,
 		s.projectorTestShared,
@@ -252,7 +260,13 @@ LRESULT HandleProjectorTestDoneMessage(VpvGuiInternal::DialogState& s,
 		[&](const std::shared_ptr<VpvRpcSidecarServer::Pending>& pending)
 		{
 			rpcServer.Complete(pending);
-		});
+		},
+		expectedGeneration);
+	if (!drained)
+		return 0;
+	if (s.projectorTestSuspendedRenderer && renderer && !wantToTerminate)
+		VpvCalls::ResumeLedDriveAfterTest(renderer);
+	s.projectorTestSuspendedRenderer = false;
 	return 0;
 }
 } // namespace VpvGui

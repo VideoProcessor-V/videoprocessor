@@ -170,6 +170,19 @@ public:
 	{
 		if (!shared || !data || size == 0)
 			return 0;
+		// Pre-validate worker blob in an isolated temporary CPU pl_cache BEFORE mutating counter
+		// state (`cache_`, `CountGap`, `FinishStages`) or live `shared`, so truncated, zero-object,
+		// or version-mismatched blobs fail closed cleanly without double-counting prior gap growth.
+		{
+			pl_cache_params validateParams{};
+			pl_cache validator = pl_cache_create(&validateParams);
+			if (!validator)
+				return 0;
+			const int validObjects = pl_cache_load(validator, data, size);
+			pl_cache_destroy(&validator);
+			if (validObjects <= 0)
+				return 0;
+		}
 		cache_ = shared;
 		if (open_)
 			CloseLeakedWindow(shared);
@@ -195,7 +208,8 @@ public:
 		};
 		const int before = pl_cache_objects(shared);
 		const int markersBefore = countWarmMarkers(shared);
-		pl_cache_load(shared, data, size);
+		if (pl_cache_load(shared, data, size) < 0)
+			return 0;
 		const Reading after = Read(shared);
 		const int markersAfter = countWarmMarkers(shared);
 		const int markerDelta = markersAfter > markersBefore ? (markersAfter - markersBefore) : 0;

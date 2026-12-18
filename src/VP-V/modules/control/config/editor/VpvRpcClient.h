@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -23,7 +24,8 @@ namespace VpvRpcClient
 		const std::string& host,
 		uint16_t port,
 		ProjectorTestResult& result,
-		std::string& error);
+		std::string& error,
+		const std::atomic<bool>* cancel = nullptr);
 
 	bool Calibration(
 		const std::string& host,

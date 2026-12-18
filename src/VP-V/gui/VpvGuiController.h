@@ -396,7 +396,8 @@ namespace VpvGui
 	LRESULT HandleProjectorTestDoneMessage(VpvGuiInternal::DialogState& state,
 		IVideoRenderer* renderer,
 		bool wantToTerminate,
-		VpvRpcSidecarServer& rpcServer);
+		VpvRpcSidecarServer& rpcServer,
+		uint32_t expectedGeneration = 0);
 
 	// ---- Renderer failure retry, fullscreen teardown, shutdown watchdog ----
 

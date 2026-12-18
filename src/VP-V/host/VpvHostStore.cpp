@@ -304,6 +304,80 @@ namespace
 	// Matches Bill's MAX_SHADER_CACHE_FILE_SIZE (256 MiB, LibplaceboVideoRenderer.cpp:649).
 	constexpr size_t kMaxTestShaderCacheBytes = 256u * 1024u * 1024u;
 
+	std::wstring DecodeShaderPathToWide(const std::string& path)
+	{
+		if (path.empty())
+			return std::wstring();
+		int req = MultiByteToWideChar(
+			CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), static_cast<int>(path.size()), nullptr, 0);
+		UINT cp = CP_UTF8;
+		DWORD flags = MB_ERR_INVALID_CHARS;
+		if (req <= 0)
+		{
+			cp = CP_ACP;
+			flags = 0;
+			req = MultiByteToWideChar(CP_ACP, 0, path.data(), static_cast<int>(path.size()), nullptr, 0);
+		}
+		if (req <= 0)
+			return std::wstring(path.begin(), path.end());
+		std::wstring wide(static_cast<size_t>(req), L'\0');
+		MultiByteToWideChar(cp, flags, path.data(), static_cast<int>(path.size()), &wide[0], req);
+		return wide;
+	}
+
+	std::string EncodeWidePathToUtf8(const std::wstring& wide)
+	{
+		if (wide.empty())
+			return std::string();
+		const int req = WideCharToMultiByte(
+			CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+		if (req <= 0)
+			return std::string();
+		std::string out(static_cast<size_t>(req), '\0');
+		WideCharToMultiByte(
+			CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), &out[0], req, nullptr, nullptr);
+		return out;
+	}
+
+	bool ReadShaderBytesWide(const std::wstring& widePath, std::string& source, std::string& reason)
+	{
+		source.clear();
+		const HANDLE hFile = CreateFileW(
+			widePath.c_str(), GENERIC_READ,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (hFile == INVALID_HANDLE_VALUE)
+		{
+			reason = "cannot open shader file";
+			return false;
+		}
+		LARGE_INTEGER fileSize{};
+		if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart <= 0 ||
+			static_cast<uint64_t>(fileSize.QuadPart) > kMaxUserShaderBytes)
+		{
+			CloseHandle(hFile);
+			reason = "shader file is empty or exceeds 4 MiB";
+			return false;
+		}
+		source.resize(static_cast<size_t>(fileSize.QuadPart));
+		size_t offset = 0;
+		while (offset < source.size())
+		{
+			DWORD got = 0;
+			const DWORD want = static_cast<DWORD>(source.size() - offset);
+			if (!ReadFile(hFile, &source[offset], want, &got, nullptr) || got == 0)
+			{
+				CloseHandle(hFile);
+				source.clear();
+				reason = "cannot read shader file";
+				return false;
+			}
+			offset += got;
+		}
+		CloseHandle(hFile);
+		return true;
+	}
+
 	bool ReadShaderFromAnchorPath(
 		const std::string& filename,
 		const std::string& anchorPath,
@@ -317,27 +391,7 @@ namespace
 		if (!MadVRShaderLoader::ResolveShaderFilename(
 			filename, anchorPath, resolvedPath, reason))
 			return false;
-		std::ifstream input(resolvedPath, std::ios::binary | std::ios::ate);
-		if (!input.is_open())
-		{
-			reason = "cannot open shader file";
-			return false;
-		}
-		const std::streamoff length = input.tellg();
-		if (length <= 0 || static_cast<uint64_t>(length) > kMaxUserShaderBytes)
-		{
-			reason = "shader file is empty or exceeds 4 MiB";
-			return false;
-		}
-		source.resize(static_cast<size_t>(length));
-		input.seekg(0, std::ios::beg);
-		if (!input.read(&source[0], static_cast<std::streamsize>(source.size())))
-		{
-			reason = "cannot read shader file";
-			source.clear();
-			return false;
-		}
-		return true;
+		return ReadShaderBytesWide(DecodeShaderPathToWide(resolvedPath), source, reason);
 	}
 
 	bool ResolveTestShaderCachePaths(std::wstring& rootDir, std::wstring& subDir, std::wstring& filePath)
@@ -518,17 +572,44 @@ namespace VpvHostInternal
 		// RC7: when VP_TEST_SHADER_DIR is unset and the host exe-relative lookup misses (e.g. test host
 		// running out of VS testhost directory), fall back to <dll_dir>\shaders\<filename> (and its parent).
 		HMODULE selfMod = nullptr;
-		char dllPath[MAX_PATH] = {};
-		if (GetModuleHandleExA(
+		if (GetModuleHandleExW(
 				GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-				reinterpret_cast<LPCSTR>(&ReadUserShader),
+				reinterpret_cast<LPCWSTR>(&ReadUserShader),
 				&selfMod) &&
 			selfMod != nullptr)
 		{
-			const DWORD len = GetModuleFileNameA(selfMod, dllPath, ARRAYSIZE(dllPath));
-			if (len > 0 && len < ARRAYSIZE(dllPath))
+			std::vector<wchar_t> dllPathBuf(MAX_PATH, L'\0');
+			DWORD len = 0;
+			while (dllPathBuf.size() <= 32768u)
 			{
-				const std::string dllFile(dllPath, len);
+				len = GetModuleFileNameW(selfMod, dllPathBuf.data(), static_cast<DWORD>(dllPathBuf.size()));
+				if (len == 0 || len < dllPathBuf.size() - 1u)
+					break;
+				dllPathBuf.resize(dllPathBuf.size() * 2u, L'\0');
+			}
+			if (len > 0 && len < dllPathBuf.size() - 1u)
+			{
+				const std::wstring dllFileW(dllPathBuf.data(), len);
+				wchar_t shortDll[MAX_PATH * 4] = {};
+				const DWORD shortLen = GetShortPathNameW(dllFileW.c_str(), shortDll, ARRAYSIZE(shortDll));
+				BOOL usedDefault = FALSE;
+				const std::wstring& anchorSourceW = (shortLen > 0 && shortLen < ARRAYSIZE(shortDll))
+					? std::wstring(shortDll, shortLen) : dllFileW;
+				const int acpLen = WideCharToMultiByte(
+					CP_ACP, WC_NO_BEST_FIT_CHARS, anchorSourceW.data(), static_cast<int>(anchorSourceW.size()),
+					nullptr, 0, nullptr, &usedDefault);
+				std::string dllFile;
+				if (acpLen > 0 && !usedDefault)
+				{
+					dllFile.resize(static_cast<size_t>(acpLen), '\0');
+					WideCharToMultiByte(
+						CP_ACP, WC_NO_BEST_FIT_CHARS, anchorSourceW.data(), static_cast<int>(anchorSourceW.size()),
+						&dllFile[0], acpLen, nullptr, &usedDefault);
+				}
+				else
+				{
+					dllFile = EncodeWidePathToUtf8(dllFileW);
+				}
 				std::string fallbackSource;
 				std::string fallbackResolved;
 				std::string fallbackReason;
@@ -585,21 +666,27 @@ namespace VpvHostInternal
 		const std::streamoff length = input.tellg();
 		if (length <= 0 || static_cast<uint64_t>(length) > kMaxTestShaderCacheBytes)
 		{
-			DebugLog::Log("VP-V test shader cache ignored: invalid size %lld bytes", static_cast<long long>(length));
+			input.close();
+			DeleteFileW(cachePath.c_str());
+			DebugLog::Log("VP-V test shader cache ignored and removed: invalid size %lld bytes", static_cast<long long>(length));
 			return;
 		}
 		std::vector<uint8_t> data(static_cast<size_t>(length));
 		input.seekg(0, std::ios::beg);
 		if (!input.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size())))
 		{
-			DebugLog::Log("VP-V test shader cache ignored: read failed");
+			input.close();
+			DeleteFileW(cachePath.c_str());
+			DebugLog::Log("VP-V test shader cache ignored and removed: read failed");
 			return;
 		}
+		input.close();
 		const int loaded = pl_cache_load(s.cache, data.data(), data.size());
 		if (loaded < 0)
 		{
 			pl_cache_reset(s.cache);
-			DebugLog::Log("VP-V test shader cache ignored: corrupt or incompatible file");
+			DeleteFileW(cachePath.c_str());
+			DebugLog::Log("VP-V test shader cache ignored and removed: corrupt or incompatible file");
 			return;
 		}
 		DebugLog::Log("VP-V test shader cache loaded: %d objects, %zu bytes", loaded, data.size());
@@ -642,15 +729,42 @@ namespace VpvHostInternal
 			std::to_wstring(GetCurrentProcessId()) + L"." +
 			std::to_wstring(GetCurrentThreadId()) + L"." +
 			std::to_wstring(tmpSeq.fetch_add(1, std::memory_order_relaxed) + 1);
+		const int savedObjectCount = pl_cache_objects(s.cache);
 		{
-			std::ofstream output(tmpPath.c_str(), std::ios::binary | std::ios::trunc);
-			if (!output.is_open() ||
-				!output.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size())))
+			const HANDLE hTmp = CreateFileW(
+				tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+			if (hTmp == INVALID_HANDLE_VALUE)
 			{
-				const DWORD writeErr = GetLastError();
-				output.close();
+				const DWORD openErr = GetLastError();
+				DebugLog::Log("VP-V test shader cache not saved: temp file create failed (%lu)", openErr);
+				return;
+			}
+			size_t off = 0;
+			bool writeOk = true;
+			DWORD writeErr = ERROR_SUCCESS;
+			while (off < data.size())
+			{
+				const size_t rem = data.size() - off;
+				const DWORD chunk = rem > 0x40000000u ? 0x40000000u : static_cast<DWORD>(rem);
+				DWORD wrote = 0;
+				if (!WriteFile(hTmp, data.data() + off, chunk, &wrote, nullptr) || wrote != chunk)
+				{
+					writeOk = false;
+					writeErr = GetLastError();
+					break;
+				}
+				off += wrote;
+			}
+			if (writeOk && !FlushFileBuffers(hTmp))
+			{
+				writeOk = false;
+				writeErr = GetLastError();
+			}
+			CloseHandle(hTmp);
+			if (!writeOk)
+			{
 				DeleteFileW(tmpPath.c_str());
-				DebugLog::Log("VP-V test shader cache not saved: temp file write failed (%lu)", writeErr);
+				DebugLog::Log("VP-V test shader cache not saved: temp file write/flush failed (%lu)", writeErr);
 				return;
 			}
 		}
@@ -661,7 +775,7 @@ namespace VpvHostInternal
 			DebugLog::Log("VP-V test shader cache not saved: atomic replace failed (%lu)", moveErr);
 			return;
 		}
-		DebugLog::Log("VP-V test shader cache saved: %d objects, %zu bytes", pl_cache_objects(s.cache), data.size());
+		DebugLog::Log("VP-V test shader cache saved: %d objects, %zu bytes", savedObjectCount, data.size());
 	}
 
 	bool RendererOriginalPathwayOver(const LibplaceboVideoRenderer& r, const void* implKey) noexcept

@@ -935,6 +935,8 @@ namespace LedDrive
 			return stoppedConfirmed;
 		}
 		stopping = true;
+		if (openingDriver)
+			openingDriver->BeginShutdown();
 		lock.unlock();
 		wake.notify_all();
 		if (thread.joinable()) thread.join();
@@ -1888,16 +1890,56 @@ namespace LedDrive
 			DebugLog::Log("Dynamic Drive: command_source: python / mode: listen is retired; this configuration runs VP's "
 				"copy of the script (internal_script), which drives the port itself");
 		std::unique_ptr<IProjectorDriver> opened = CreateProjectorDriver(protocol, startProjector, portFactory, clock);
+		struct OpeningDriverScope
+		{
+			std::mutex& mu;
+			IProjectorDriver*& slot;
+			OpeningDriverScope(std::mutex& m, IProjectorDriver*& s, IProjectorDriver* d, bool& abortNow)
+				: mu(m), slot(s)
+			{
+				std::lock_guard<std::mutex> g(mu);
+				slot = d;
+				if (abortNow && slot)
+					slot->BeginShutdown();
+			}
+			~OpeningDriverScope()
+			{
+				std::lock_guard<std::mutex> g(mu);
+				slot = nullptr;
+			}
+		};
 		std::string error;
 		bool driving = protocol != "none";
-		if (!opened->Open(error))
 		{
-			DebugLog::Log("Dynamic Drive: %s; continuing as a dry run", error.c_str());
-			// Visible, not log-only (ADR-0001): the LED is not driven and the picture not compensated.
-			fallbacks.Engage(kDryRunFallbackId, "not connected: " + error + "; LED drive off (dry run)");
-			opened = CreateProjectorDriver("none", startProjector, portFactory, clock);
-			opened->Open(error);
-			driving = false;
+			OpeningDriverScope openScope(mutex, openingDriver, opened.get(), stopping);
+			if (!opened->Open(error))
+			{
+				bool stopNow = false;
+				{
+					std::lock_guard<std::mutex> g(mutex);
+					stopNow = stopping;
+					openingDriver = nullptr;
+				}
+				if (stopNow)
+				{
+					opened->Close();
+					return;
+				}
+				DebugLog::Log("Dynamic Drive: %s; continuing as a dry run", error.c_str());
+				// Visible, not log-only (ADR-0001): the LED is not driven and the picture not compensated.
+				fallbacks.Engage(kDryRunFallbackId, "not connected: " + error + "; LED drive off (dry run)");
+				opened = CreateProjectorDriver("none", startProjector, portFactory, clock);
+				opened->Open(error);
+				driving = false;
+			}
+		}
+		{
+			std::lock_guard<std::mutex> g(mutex);
+			if (stopping)
+			{
+				opened->Close();
+				return;
+			}
 		}
 		// GEM-192: surface auto-framing downgrade to unacknowledged script bytes immediately after Open().
 		SyncDriverFallbacks(opened->Status().framingDowngraded);
@@ -1906,8 +1948,11 @@ namespace LedDrive
 		// the custom dim with the setting later switched off left the
 		// projector in custom mode.
 		int takeoverLight = -1;
-		BringToKnownState(*opened, startLed.ledCeiling, driving || startLed.ftbCustomDim != FtbCustomDim::Off,
-			startLed.mode == Mode::Script, &takeoverLight);
+		{
+			OpeningDriverScope knownStateScope(mutex, openingDriver, opened.get(), stopping);
+			BringToKnownState(*opened, startLed.ledCeiling, driving || startLed.ftbCustomDim != FtbCustomDim::Off,
+				startLed.mode == Mode::Script, &takeoverLight);
+		}
 		const LightRange range = opened->QueryLightRange();
 		DebugLog::Log("Dynamic Drive: running mode=%s protocol=%s tick=%d ms gamma_boost=%.2f led_latency=%d ms",
 			ModeName(startLed.mode), driving ? protocol.c_str() : "none (dry run)", startLed.tickMs, startLed.gammaBoost,

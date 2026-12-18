@@ -17,6 +17,17 @@
 #include <VP-V/core/lib/ShortcutDefaults.h>
 #include <VP-V/core/ActivityToastModel.h>
 #include <VP-V/gui/VpExtendedShortcuts.h>
+#include <VP-V/modules/control/config/VpvSidecarConfig.h>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -309,15 +320,9 @@ namespace Vpv
 				std::map<std::string, std::vector<std::pair<std::string, std::string>>> entries;
 			};
 
-			RawDiskInventory ParseRawDiskInventory(const ConfigFile& config)
+			RawDiskInventory ParseRawDiskInventoryStream(std::istream& file)
 			{
 				RawDiskInventory inv;
-				const std::string& path = config.GetLoadedPath();
-				if (path.empty())
-					return inv;
-				std::ifstream file(path);
-				if (!file.is_open())
-					return inv;
 				std::string currentSection;
 				std::string line;
 				int lineNumber = 0;
@@ -362,6 +367,31 @@ namespace Vpv
 					return RawDiskInventory{};
 				inv.available = true;
 				return inv;
+			}
+
+			RawDiskInventory ParseRawDiskInventory(const ConfigFile& config, const std::wstring& rawDiskWidePath)
+			{
+#ifdef _WIN32
+				const std::wstring widePath = !rawDiskWidePath.empty()
+					? rawDiskWidePath
+					: Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(config.GetLoadedPath());
+				if (widePath.empty())
+					return RawDiskInventory{};
+				std::string rawBytes;
+				if (!Vpv::SidecarConfig::ReadConfigRawBytesW(widePath, rawBytes))
+					return RawDiskInventory{};
+				std::istringstream mem(rawBytes);
+				return ParseRawDiskInventoryStream(mem);
+#else
+				(void)rawDiskWidePath;
+				const std::string& path = config.GetLoadedPath();
+				if (path.empty())
+					return RawDiskInventory{};
+				std::ifstream file(path);
+				if (!file.is_open())
+					return RawDiskInventory{};
+				return ParseRawDiskInventoryStream(file);
+#endif
 			}
 
 			bool IsVpvShortcutChordKey(const std::string& key)
@@ -548,8 +578,25 @@ namespace Vpv
 				}
 			}
 
-			bool LoadSiblingBillConfig(const ConfigFile& vpvConfig, ConfigFile& billOut)
+			bool LoadSiblingBillConfig(
+				const ConfigFile& vpvConfig,
+				const std::wstring& logicalTargetWidePath,
+				ConfigFile& billOut)
 			{
+#ifdef _WIN32
+				const std::wstring ownerW = !logicalTargetWidePath.empty()
+					? logicalTargetWidePath
+					: Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(vpvConfig.GetLoadedPath());
+				if (ownerW.empty())
+					return false;
+				const std::wstring billNameW = Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(ConfigFile::DEFAULT_FILENAME);
+				const size_t slash = ownerW.find_last_of(L"\\/");
+				const std::wstring siblingW = (slash == std::wstring::npos)
+					? billNameW
+					: (ownerW.substr(0, slash + 1) + billNameW);
+				return Vpv::SidecarConfig::LoadConfigFileW(siblingW, billOut);
+#else
+				(void)logicalTargetWidePath;
 				const std::string& loadedPath = vpvConfig.GetLoadedPath();
 				if (loadedPath.empty())
 					return false;
@@ -558,6 +605,7 @@ namespace Vpv
 					? std::string(ConfigFile::DEFAULT_FILENAME)
 					: (loadedPath.substr(0, slash + 1) + ConfigFile::DEFAULT_FILENAME);
 				return billOut.Load(siblingPath, ConfigFile::ReadPolicy::Fresh);
+#endif
 			}
 
 			bool ValidateSidecarShaderOverrideSection(
@@ -637,13 +685,22 @@ namespace Vpv
 
 		bool ValidateVpvConfig(const ConfigFile& config, std::string& error)
 		{
+			return ValidateVpvConfigForPaths(config, std::wstring(), std::wstring(), error);
+		}
+
+		bool ValidateVpvConfigForPaths(
+			const ConfigFile& config,
+			const std::wstring& rawDiskWidePath,
+			const std::wstring& logicalTargetWidePath,
+			std::string& error)
+		{
 			error.clear();
 			if (!config.GetWarnings().empty())
 			{
 				error = config.GetWarnings().front();
 				return false;
 			}
-			const RawDiskInventory rawDisk = ParseRawDiskInventory(config);
+			const RawDiskInventory rawDisk = ParseRawDiskInventory(config, rawDiskWidePath);
 			ConfigFile siblingBillConfig;
 			bool siblingBillLoaded = false;
 			bool siblingBillChecked = false;
@@ -797,7 +854,7 @@ namespace Vpv
 						if (!siblingBillChecked)
 						{
 							siblingBillChecked = true;
-							siblingBillLoaded = LoadSiblingBillConfig(config, siblingBillConfig);
+							siblingBillLoaded = LoadSiblingBillConfig(config, logicalTargetWidePath, siblingBillConfig);
 						}
 						if (!ValidateSidecarShaderOverrideSection(
 							config, siblingBillLoaded ? &siblingBillConfig : nullptr, sec, error))
@@ -890,58 +947,126 @@ namespace Vpv
 			{
 				// Validate full shader sections through ShaderConfigValidation::Validate (never skip full
 				// schema rules just because sibling param_*-only override sections also exist in vpv.cfg).
-				std::string tempDir;
-#ifdef _WIN32
-				char* envBuf = nullptr;
-				size_t envLen = 0;
-				if (_dupenv_s(&envBuf, &envLen, "TEMP") == 0 && envBuf)
+				std::ostringstream stagedBuf;
+				for (const std::string& sec : fullShaderSections)
 				{
-					tempDir.assign(envBuf);
-					std::free(envBuf);
+					stagedBuf << "[" << sec << "]\n";
+					if (const auto* values = config.GetSectionValues(sec))
+					{
+						for (const auto& kv : *values)
+							stagedBuf << kv.first << ": " << kv.second << "\n";
+					}
+					stagedBuf << "\n";
 				}
-				else if (_dupenv_s(&envBuf, &envLen, "TMP") == 0 && envBuf)
+				const std::string stagedBytes = stagedBuf.str();
+				static std::atomic<uint64_t> sShaderValTempSeq{ 0 };
+				const uint64_t seq = sShaderValTempSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+#ifdef _WIN32
+				auto tryNarrowAcp = [](const std::wstring& src) -> std::string {
+					BOOL usedDefault = FALSE;
+					const int req = WideCharToMultiByte(
+						CP_ACP, WC_NO_BEST_FIT_CHARS, src.c_str(), static_cast<int>(src.size()),
+						nullptr, 0, nullptr, &usedDefault);
+					if (req <= 0 || usedDefault)
+						return std::string();
+					std::string out(static_cast<size_t>(req), '\0');
+					WideCharToMultiByte(
+						CP_ACP, WC_NO_BEST_FIT_CHARS, src.c_str(), static_cast<int>(src.size()),
+						&out[0], req, nullptr, &usedDefault);
+					return usedDefault ? std::string() : out;
+				};
+				std::vector<std::wstring> candidateDirs;
+				wchar_t tempBuf[MAX_PATH * 4] = {};
+				const DWORD tempLen = GetTempPathW(ARRAYSIZE(tempBuf), tempBuf);
+				if (tempLen > 0 && tempLen < ARRAYSIZE(tempBuf))
 				{
-					tempDir.assign(envBuf);
-					std::free(envBuf);
+					candidateDirs.emplace_back(tempBuf, tempLen);
+					wchar_t shortBuf[MAX_PATH * 4] = {};
+					const DWORD stLen = GetShortPathNameW(tempBuf, shortBuf, ARRAYSIZE(shortBuf));
+					if (stLen > 0 && stLen < ARRAYSIZE(shortBuf))
+						candidateDirs.emplace_back(shortBuf, stLen);
+				}
+				wchar_t winBuf[MAX_PATH * 2] = {};
+				const DWORD winLen = GetWindowsDirectoryW(winBuf, ARRAYSIZE(winBuf));
+				if (winLen > 0 && winLen < ARRAYSIZE(winBuf))
+					candidateDirs.push_back(std::wstring(winBuf, winLen) + L"\\Temp\\");
+
+				std::wstring dirW;
+				std::string dirA;
+				for (size_t i = 0; i < candidateDirs.size(); ++i)
+				{
+					std::wstring d = candidateDirs[i];
+					if (!d.empty() && d.back() != L'\\' && d.back() != L'/')
+						d.push_back(L'\\');
+					const DWORD attrs = GetFileAttributesW(d.c_str());
+					if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
+						continue;
+					const std::string na = tryNarrowAcp(d);
+					if (!na.empty())
+					{
+						dirW = d;
+						dirA = na;
+						break;
+					}
+				}
+				if (dirW.empty())
+				{
+					error = "vpv.cfg: unable to resolve temporary directory for shader validation";
+					return false;
+				}
+				const std::string leaf = "vpv_shader_val_" +
+					std::to_string(static_cast<unsigned long long>(GetCurrentProcessId())) + "_" +
+					std::to_string(static_cast<unsigned long long>(GetCurrentThreadId())) + "_" +
+					std::to_string(static_cast<unsigned long long>(seq)) + ".cfg";
+				const std::wstring tempPathW = dirW + std::wstring(leaf.begin(), leaf.end());
+				const std::string tempPath = dirA + leaf;
+				struct TempFileCleanupW
+				{
+					std::wstring path;
+					~TempFileCleanupW() noexcept
+					{
+						if (!path.empty())
+							DeleteFileW(path.c_str());
+					}
+				} cleanup{ tempPathW };
+				const HANDLE hFile = CreateFileW(
+					tempPathW.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+				if (hFile == INVALID_HANDLE_VALUE)
+				{
+					error = "vpv.cfg: unable to stage shader sections for validation";
+					return false;
+				}
+				DWORD written = 0;
+				const bool writeOk = stagedBytes.empty() ||
+					(WriteFile(hFile, stagedBytes.data(), static_cast<DWORD>(stagedBytes.size()), &written, nullptr) != FALSE &&
+					 written == static_cast<DWORD>(stagedBytes.size()));
+				CloseHandle(hFile);
+				if (!writeOk)
+				{
+					error = "vpv.cfg: failed writing staged shader sections for validation";
+					return false;
 				}
 #else
+				std::string tempDir;
 				if (const char* t = std::getenv("TMPDIR"))
 					tempDir.assign(t);
-#endif
-				if (!tempDir.empty() && tempDir.back() != '\\' && tempDir.back() != '/')
-					tempDir.push_back('\\');
-				static std::atomic<uint64_t> sShaderValTempSeq{ 0 };
-				const uint64_t seq = sShaderValTempSeq.fetch_add(1, std::memory_order_relaxed);
+				if (!tempDir.empty() && tempDir.back() != '/')
+					tempDir.push_back('/');
 				const std::string tempPath = tempDir + "vpv_shader_val_" +
-					std::to_string(static_cast<unsigned long long>(seq)) + "_" +
-					std::to_string(static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&config))) + ".cfg";
+					std::to_string(static_cast<unsigned long long>(seq)) + ".cfg";
 				struct TempFileCleanup
 				{
 					std::string path;
-					~TempFileCleanup() noexcept
-					{
-						if (!path.empty())
-							std::remove(path.c_str());
-					}
+					~TempFileCleanup() noexcept { if (!path.empty()) std::remove(path.c_str()); }
 				} cleanup{ tempPath };
+				std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
+				if (!out.is_open() || !(out << stagedBytes) || !(out.flush(), out.good()))
 				{
-					std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
-					if (!out.is_open())
-					{
-						error = "vpv.cfg: unable to stage shader sections for validation";
-						return false;
-					}
-					for (const std::string& sec : fullShaderSections)
-					{
-						out << "[" << sec << "]\n";
-						if (const auto* values = config.GetSectionValues(sec))
-						{
-							for (const auto& kv : *values)
-								out << kv.first << ": " << kv.second << "\n";
-						}
-						out << "\n";
-					}
+					error = "vpv.cfg: unable to stage shader sections for validation";
+					return false;
 				}
+				out.close();
+#endif
 				ConfigFile fullOnlyConfig;
 				const std::string logicalPath = config.GetLoadedPath().empty() ? tempPath : config.GetLoadedPath();
 				if (!fullOnlyConfig.LoadStagedCandidate(tempPath, logicalPath, ConfigFile::ReadPolicy::Fresh))

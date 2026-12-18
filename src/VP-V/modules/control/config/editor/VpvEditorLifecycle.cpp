@@ -780,15 +780,15 @@ void refreshSidecarCache(const QString& configPath, bool isRemote, VpvEditorInte
         state.cachedSidecar = ConfigFile();
         return;
     }
-    const std::string hostPath = configPath.toStdString();
-    const std::string vpvPath = Vpv::SidecarConfig::ResolveVpvConfigPath(hostPath);
-    state.cachedSidecarPath = vpvPath;
-    state.cachedSidecarExists = Vpv::SidecarConfig::SidecarExistsFor(hostPath);
+    const std::wstring hostPathW = configPath.toStdWString();
+    const std::wstring vpvPathW = Vpv::SidecarConfig::ResolveVpvConfigPathW(hostPathW);
+    state.cachedSidecarPath = QString::fromStdWString(vpvPathW).toStdString();
+    state.cachedSidecarExists = Vpv::SidecarConfig::SidecarExistsForW(hostPathW);
     state.cachedSidecarValid = false;
     if (state.cachedSidecarExists)
     {
         ConfigFile loaded;
-        if (loaded.Load(vpvPath, ConfigFile::ReadPolicy::Fresh) && loaded.GetWarnings().empty())
+        if (Vpv::SidecarConfig::LoadConfigFileW(vpvPathW, loaded) && loaded.GetWarnings().empty())
         {
             state.cachedSidecar = loaded;
             state.cachedSidecarValid = true;
@@ -1664,12 +1664,31 @@ void VpvConfigDialog::loadSidecarDocument()
         // Capture persisted DirectShow baseline from on-disk VideoProcessor.cfg (falling back to
         // host document only if not yet created on disk) so unrelated unsaved edits in hostWin_
         // never leak into stagedHostDirectShow_.
+        auto loadDocUtf16 = [](const std::wstring& pathW,
+            ConfigEditorCore::ConfigDocument& doc, std::wstring& errOut) -> bool
+        {
+            QFile qf(QString::fromStdWString(pathW));
+            if (!qf.open(QIODevice::ReadOnly))
+            {
+                errOut = L"Cannot open " + pathW + L": " + qf.errorString().toStdWString();
+                return false;
+            }
+            const QByteArray raw = qf.readAll();
+            if (qf.error() != QFileDevice::NoError)
+            {
+                errOut = L"Cannot read " + pathW + L": " + qf.errorString().toStdWString();
+                return false;
+            }
+            doc.LoadBytes(pathW, std::string(raw.constData(), static_cast<size_t>(raw.size())));
+            doc.remoteSource = false;
+            return true;
+        };
         const std::wstring dsHostPathW = (!isRemoteTarget() && !(hostBridge_.noTarget && hostBridge_.noTarget()) && hostBridge_.configPath)
             ? hostBridge_.configPath().toStdWString() : std::wstring();
         ConfigEditorCore::ConfigDocument diskHost;
         std::wstring diskErr;
         if (!dsHostPathW.empty() && QFile::exists(QString::fromStdWString(dsHostPathW)) &&
-            diskHost.Load(dsHostPathW, diskErr))
+            loadDocUtf16(dsHostPathW, diskHost, diskErr))
         {
             if (!diskHost.lines.empty() && diskHost.lines[0].size() >= 3 &&
                 static_cast<unsigned char>(diskHost.lines[0][0]) == 0xEF &&
@@ -1711,11 +1730,30 @@ void VpvConfigDialog::loadSidecarDocument()
     const std::wstring vpvPathW = Vpv::SidecarConfig::ResolveVpvConfigPathW(hostPathW);
     vpvDoc_ = std::make_unique<ConfigEditorCore::ConfigDocument>();
 
+    auto loadDocWide = [](const std::wstring& pathW,
+        ConfigEditorCore::ConfigDocument& doc, std::wstring& errOut) -> bool
+    {
+        QFile qf(QString::fromStdWString(pathW));
+        if (!qf.open(QIODevice::ReadOnly))
+        {
+            errOut = L"Cannot open " + pathW + L": " + qf.errorString().toStdWString();
+            return false;
+        }
+        const QByteArray raw = qf.readAll();
+        if (qf.error() != QFileDevice::NoError)
+        {
+            errOut = L"Cannot read " + pathW + L": " + qf.errorString().toStdWString();
+            return false;
+        }
+        doc.LoadBytes(pathW, std::string(raw.constData(), static_cast<size_t>(raw.size())));
+        doc.remoteSource = false;
+        return true;
+    };
     const bool sidecarExists = QFile::exists(QString::fromStdWString(vpvPathW));
     if (sidecarExists)
     {
         std::wstring loadErr;
-        if (!vpvDoc_->Load(vpvPathW, loadErr))
+        if (!loadDocWide(vpvPathW, *vpvDoc_, loadErr))
         {
             setStatus(QString::fromStdWString(loadErr.empty()
                 ? std::wstring(L"Could not load vpv.cfg.") : loadErr), true);
@@ -1743,7 +1781,7 @@ void VpvConfigDialog::loadSidecarDocument()
         ConfigEditorCore::ConfigDocument rawHost;
         std::wstring rawErr;
         const ConfigEditorCore::ConfigDocument* hostDoc = hostBridge_.document ? hostBridge_.document() : nullptr;
-        if (!hostPathW.empty() && QFile::exists(QString::fromStdWString(hostPathW)) && rawHost.Load(hostPathW, rawErr))
+        if (!hostPathW.empty() && QFile::exists(QString::fromStdWString(hostPathW)) && loadDocWide(hostPathW, rawHost, rawErr))
         {
             if (!rawHost.lines.empty() && rawHost.lines[0].size() >= 3 &&
                 static_cast<unsigned char>(rawHost.lines[0][0]) == 0xEF &&
@@ -4261,13 +4299,22 @@ QDialog* VpvConfigEditorAccess::OpenVpvDialog(ConfigEditorWindow& win)
             }
             if (QFile::exists(QString::fromStdWString(hostPathW)))
             {
-                std::wstring loadErr;
-                if (!diskDoc.Load(hostPathW, loadErr))
+                QFile qf(QString::fromStdWString(hostPathW));
+                if (!qf.open(QIODevice::ReadOnly))
                 {
-                    if (errOut) *errOut = QString::fromStdWString(loadErr.empty()
-                        ? std::wstring(L"Could not load VideoProcessor.cfg.") : loadErr);
+                    if (errOut) *errOut = QStringLiteral("Cannot open ") +
+                        QString::fromStdWString(hostPathW) + QStringLiteral(": ") + qf.errorString();
                     return false;
                 }
+                const QByteArray raw = qf.readAll();
+                if (qf.error() != QFileDevice::NoError)
+                {
+                    if (errOut) *errOut = QStringLiteral("Cannot read ") +
+                        QString::fromStdWString(hostPathW) + QStringLiteral(": ") + qf.errorString();
+                    return false;
+                }
+                diskDoc.LoadBytes(hostPathW, std::string(raw.constData(), static_cast<size_t>(raw.size())));
+                diskDoc.remoteSource = false;
                 if (!diskDoc.lines.empty() && diskDoc.lines[0].size() >= 3 &&
                     static_cast<unsigned char>(diskDoc.lines[0][0]) == 0xEF &&
                     static_cast<unsigned char>(diskDoc.lines[0][1]) == 0xBB &&

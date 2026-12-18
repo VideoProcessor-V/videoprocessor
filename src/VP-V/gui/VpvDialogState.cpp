@@ -4,6 +4,8 @@
 #include <pch.h>
 
 #include "VpvDialogState.h"
+#include "VpvGuiController.h"
+#include <VP-V/core/lib/SessionEndShutdown.h>
 
 #include <mutex>
 #include <unordered_map>
@@ -56,9 +58,18 @@ void EraseState(const void* owner)
 			registry.states.erase(it);
 		}
 	}
-	// Destroy removed state outside the registry lock to prevent lock inversion.
+	// Quiesce detached workers and destroy removed state outside the registry lock to prevent lock inversion & exit UAF.
 	if (removed)
+	{
+		removed->sidecarRpcServer.Stop();
+		removed->ambientSensor.Stop();
+		VpvGui::CancelProjectorTestForExit(*removed,
+			ShutdownDeadline::ProjectorTestCancelTimeoutMs, "erase-state");
+		removed->reportRun.WaitForExit(
+			GetTickCount64() + ShutdownDeadline::WorkerQuiesceTimeoutMs,
+			ShutdownDeadline::WorkerQuiesceTimeoutMs);
 		removed->activityToast.Shutdown();
+	}
 	removed.reset();
 }
 

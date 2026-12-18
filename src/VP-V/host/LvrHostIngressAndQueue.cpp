@@ -25,6 +25,7 @@
 #include <pch.h>
 
 #include <VP-V/host/LvrHostInternal.h>
+#include <VP-V/modules/input/capture/EarlyUploadWorkerQueue.h>
 #include <VP-V/core/WarmupWorkerReaper.h>
 
 void VpvSyncEarlyUploadVram(VpvHostAccess::ImplState& s) noexcept;
@@ -87,30 +88,22 @@ namespace
 		int height = 0;
 	};
 
-	struct NativeRgbEarlyUploadWorker
-	{
-		std::mutex mu;
-		std::condition_variable idleCv;
-		std::deque<NativeRgbEarlyUploadJob> queue;
-		const VpvHostAccess::ImplState* activeImpl = nullptr;
-		std::thread thread;
-		bool running = false;
+	using NativeRgbEarlyUploadWorker = VpEarlyUpload::PersistentJobWorker<NativeRgbEarlyUploadJob>;
 
-		~NativeRgbEarlyUploadWorker()
-		{
-			if (thread.joinable())
-			{
-				VpWarmupReaper::PinEnclosingModuleForDetach();
-				thread.detach();
-			}
-		}
-	};
-
-	const std::shared_ptr<NativeRgbEarlyUploadWorker>& NativeRgbUploadWorker()
+	void PinEarlyUploadModuleForDetach() noexcept
 	{
-		static const std::shared_ptr<NativeRgbEarlyUploadWorker> worker =
-			std::make_shared<NativeRgbEarlyUploadWorker>();
-		return worker;
+		VpWarmupReaper::PinEnclosingModuleForDetach();
+	}
+
+	const void* NativeRgbJobOwner(const NativeRgbEarlyUploadJob& job) noexcept
+	{
+		return job.impl.get();
+	}
+
+	void CancelNativeRgbUploadJob(const NativeRgbEarlyUploadJob& job) noexcept
+	{
+		if (job.handoff)
+			job.handoff->RunUpload([]() { return std::shared_ptr<void>(); });
 	}
 
 	void RunNativeRgbUploadJob(const NativeRgbEarlyUploadJob& job) noexcept
@@ -131,63 +124,27 @@ namespace
 		});
 	}
 
-	void NativeRgbUploadLoop(std::shared_ptr<NativeRgbEarlyUploadWorker> w) noexcept
+	const NativeRgbEarlyUploadWorker::Ptr& NativeRgbUploadWorker()
 	{
-		std::unique_lock<std::mutex> lk(w->mu);
-		for (;;)
-		{
-			if (w->queue.empty())
-			{
-				w->activeImpl = nullptr;
-				w->running = false;
-				w->idleCv.notify_all();
-				return;
-			}
-			NativeRgbEarlyUploadJob job = std::move(w->queue.front());
-			w->queue.pop_front();
-			w->activeImpl = job.impl.get();
-			lk.unlock();
-			RunNativeRgbUploadJob(job);
-			job = NativeRgbEarlyUploadJob{};
-			lk.lock();
-			w->activeImpl = nullptr;
-			w->idleCv.notify_all();
-		}
+		static const NativeRgbEarlyUploadWorker::Ptr worker =
+			NativeRgbEarlyUploadWorker::Create(
+				&NativeRgbJobOwner,
+				&RunNativeRgbUploadJob,
+				&CancelNativeRgbUploadJob,
+				&PinEarlyUploadModuleForDetach);
+		return worker;
 	}
 
 	void EnqueueNativeRgbEarlyUpload(NativeRgbEarlyUploadJob job) noexcept
 	{
 		if (!job.handoff)
 			return;
-		const std::shared_ptr<NativeRgbEarlyUploadWorker>& w = NativeRgbUploadWorker();
-		std::unique_lock<std::mutex> lk(w->mu);
 		if (!job.impl || !job.impl->EarlyActive() || !job.impl->earlyUpload || !job.impl->earlyUpload->IsOpen())
 		{
-			lk.unlock();
-			job.handoff->RunUpload([]() { return std::shared_ptr<void>(); });
+			CancelNativeRgbUploadJob(job);
 			return;
 		}
-		w->queue.push_back(std::move(job));
-		if (w->running)
-			return;
-		if (w->thread.joinable())
-			w->thread.join();
-		w->running = true;
-		try
-		{
-			w->thread = std::thread([w]() { NativeRgbUploadLoop(w); });
-		}
-		catch (...)
-		{
-			w->activeImpl = nullptr;
-			w->running = false;
-			std::deque<NativeRgbEarlyUploadJob> drained;
-			drained.swap(w->queue);
-			w->idleCv.notify_all();
-			lk.unlock();
-			for (const NativeRgbEarlyUploadJob& pending : drained)
-				pending.handoff->RunUpload([]() { return std::shared_ptr<void>(); });
-		}
+		NativeRgbUploadWorker()->Enqueue(std::move(job));
 	}
 }
 
@@ -195,48 +152,12 @@ void VpvDrainEarlyUploadWorker(const VpvHostAccess::ImplState* target) noexcept
 {
 	if (!target)
 		return;
-	try
-	{
-		const auto& w = NativeRgbUploadWorker();
-		std::unique_lock<std::mutex> lk(w->mu);
-		for (;;)
-		{
-			std::deque<NativeRgbEarlyUploadJob> purged;
-			for (auto it = w->queue.begin(); it != w->queue.end();)
-			{
-				if (it->impl.get() == target)
-				{
-					purged.push_back(std::move(*it));
-					it = w->queue.erase(it);
-				}
-				else
-				{
-					++it;
-				}
-			}
-			if (!purged.empty())
-			{
-				lk.unlock();
-				for (const auto& p : purged)
-				{
-					if (p.handoff)
-						p.handoff->RunUpload([]() { return std::shared_ptr<void>(); });
-				}
-				purged.clear();
-				lk.lock();
-				continue;
-			}
-			if (w->activeImpl == target && w->thread.get_id() != std::this_thread::get_id())
-			{
-				w->idleCv.wait(lk, [&w, target]() { return w->activeImpl != target; });
-				continue;
-			}
-			break;
-		}
-	}
-	catch (...)
-	{
-	}
+	NativeRgbUploadWorker()->DrainOwner(target);
+}
+
+void VpvShutdownEarlyUploadWorker() noexcept
+{
+	NativeRgbUploadWorker()->Shutdown();
 }
 
 namespace

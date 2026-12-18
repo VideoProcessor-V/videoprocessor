@@ -32,6 +32,23 @@ namespace Vpv
 
 		// True when a regular sibling `vpv.cfg` file exists on disk for `hostConfigPath`.
 		bool SidecarExistsFor(const std::string& hostConfigPath);
+		bool SidecarExistsForW(const std::wstring& hostConfigPath);
+
+		// UTF-8 <-> UTF-16 path conversion & raw disk read helpers for non-ACP volumes.
+		std::string WidePathToUtf8(const std::wstring& pathW);
+		std::wstring DecodeUtf8OrAcpPathToWide(const std::string& path);
+		bool ReadConfigRawBytesW(const std::wstring& pathW, std::string& outBytes);
+
+		// Loads an arbitrary UTF-16 configuration file path into Bill's ConfigFile::Load,
+		// transparently staging through an ASCII-safe temporary file when the path contains
+		// characters outside the active Windows ANSI code page and 8.3 short names are disabled.
+		// When `logicalPathOverrideW` is non-empty, `outConfig.GetLoadedPath()` preserves that
+		// logical path (lossless ACP or UTF-8) instead of the temporary file path.
+		bool LoadConfigFileW(
+			const std::wstring& configPathW,
+			ConfigFile& outConfig,
+			const std::wstring& logicalPathOverrideW = std::wstring());
+		bool LoadConfigFileUtf8OrAcp(const std::string& path, ConfigFile& outConfig);
 
 		// Loads effective VP-V configuration:
 		//  - If sibling `vpv.cfg` exists on disk: loads strictly via Bill's ConfigFile::Load(vpvPath, Fresh).
@@ -47,6 +64,11 @@ namespace Vpv
 
 		// Validates `vpv.cfg` strictly via Vpv::Schema::ValidateVpvConfig.
 		bool ValidateVpvConfig(const ConfigFile& config, std::string& error);
+		bool ValidateVpvConfigForPaths(
+			const ConfigFile& config,
+			const std::wstring& rawDiskWidePath,
+			const std::wstring& logicalTargetWidePath,
+			std::string& error);
 
 		// Ownership classification helpers (normalized lowercase section / key names).
 		bool IsVpvOwnedSection(const std::string& normalizedSection);

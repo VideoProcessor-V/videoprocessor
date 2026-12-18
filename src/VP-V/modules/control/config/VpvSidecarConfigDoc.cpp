@@ -21,6 +21,7 @@
 #include <vector>
 
 // Defined in src/VP-V/core/AtomicFileFlush.cpp.
+bool TryFlushAtomicTempFileW(const std::wstring& path, unsigned long* win32ErrorOut = nullptr);
 void FlushAtomicTempFile(const std::string& path);
 
 namespace
@@ -62,7 +63,8 @@ namespace
 			if (!shortDefault && !shortNarrow.empty())
 				return shortNarrow;
 		}
-		return narrow;
+		// Never return a '?' best-fit corrupted path when 8.3 short names are disabled on the volume.
+		return std::string();
 	}
 
 	std::wstring NarrowToWidePath(const std::string& narrow)
@@ -102,7 +104,9 @@ namespace
 			nullptr);
 		if (file == INVALID_HANDLE_VALUE)
 		{
-			error = "Cannot create temporary vpv.cfg beside the target configuration.";
+			const DWORD createErr = GetLastError();
+			error = "Cannot create temporary vpv.cfg beside the target configuration (Win32 error " +
+				std::to_string(createErr) + ").";
 			return false;
 		}
 
@@ -115,8 +119,10 @@ namespace
 			DWORD written = 0;
 			if (!WriteFile(file, bytes.data() + offset, chunk, &written, nullptr) || written != chunk)
 			{
+				const DWORD writeErr = GetLastError();
 				ok = false;
-				error = "Failed while writing temporary vpv.cfg.";
+				error = "Failed while writing temporary vpv.cfg (Win32 error " +
+					std::to_string(writeErr) + ").";
 				break;
 			}
 			offset += written;
@@ -124,8 +130,10 @@ namespace
 
 		if (ok && !FlushFileBuffers(file))
 		{
+			const DWORD flushErr = GetLastError();
 			ok = false;
-			error = "Failed to flush temporary vpv.cfg to storage.";
+			error = "Failed to flush temporary vpv.cfg to storage (Win32 error " +
+				std::to_string(flushErr) + ").";
 		}
 		CloseHandle(file);
 		return ok;
@@ -419,9 +427,8 @@ namespace Vpv
 			if (!WriteAllAndFlush(tempPath, candidateBytes, error))
 				return false;
 
-			const std::string narrowTemp = WideToNarrowForConfigLoad(tempPath);
 			ConfigFile parsed;
-			if (narrowTemp.empty() || !parsed.Load(narrowTemp, ConfigFile::ReadPolicy::Fresh))
+			if (!Vpv::SidecarConfig::LoadConfigFileW(tempPath, parsed, doc.path))
 			{
 				error = "The candidate vpv.cfg could not be parsed by ConfigFile::Load.";
 				return false;
@@ -431,7 +438,7 @@ namespace Vpv
 				error = parsed.GetWarnings().front();
 				return false;
 			}
-			return ValidateVpvConfig(parsed, error);
+			return ValidateVpvConfigForPaths(parsed, tempPath, doc.path, error);
 		}
 
 		bool SaveDocument(
@@ -474,12 +481,16 @@ namespace Vpv
 			if (!WriteAllAndFlush(tempPath, candidateBytes, error))
 				return false;
 
-			const std::string narrowTemp = WideToNarrowForConfigLoad(tempPath);
-			if (!narrowTemp.empty())
-				FlushAtomicTempFile(narrowTemp);
+			unsigned long flushErr = 0;
+			if (!TryFlushAtomicTempFileW(tempPath, &flushErr))
+			{
+				error = "Failed to flush temporary vpv.cfg before atomic replace (Win32 error " +
+					std::to_string(flushErr) + ").";
+				return false;
+			}
 
 			ConfigFile parsed;
-			if (narrowTemp.empty() || !parsed.Load(narrowTemp, ConfigFile::ReadPolicy::Fresh))
+			if (!Vpv::SidecarConfig::LoadConfigFileW(tempPath, parsed, doc.path))
 			{
 				error = "The candidate vpv.cfg could not be parsed by ConfigFile::Load.";
 				return false;
@@ -489,7 +500,7 @@ namespace Vpv
 				error = parsed.GetWarnings().front();
 				return false;
 			}
-			if (!ValidateVpvConfig(parsed, error))
+			if (!ValidateVpvConfigForPaths(parsed, tempPath, doc.path, error))
 				return false;
 
 			const DWORD destAttrs = GetFileAttributesW(doc.path.c_str());
@@ -506,28 +517,42 @@ namespace Vpv
 				backupPath = doc.path + L".before-config-migration." + stamp + L".bak";
 			}
 			bool swapped = false;
+			DWORD swapErr = ERROR_SUCCESS;
 			if (destExists)
 			{
 				swapped = ReplaceFileW(
 					doc.path.c_str(),
 					tempPath.c_str(),
 					backupPath.empty() ? nullptr : backupPath.c_str(),
-					REPLACEFILE_IGNORE_MERGE_ERRORS,
+					REPLACEFILE_WRITE_THROUGH | REPLACEFILE_IGNORE_MERGE_ERRORS,
 					nullptr,
 					nullptr) != FALSE;
+				if (!swapped)
+					swapErr = GetLastError();
 			}
 			if (!swapped)
 			{
 				if (!backupPath.empty() && destExists)
-					CopyFileW(doc.path.c_str(), backupPath.c_str(), FALSE);
+				{
+					if (!CopyFileW(doc.path.c_str(), backupPath.c_str(), FALSE))
+					{
+						const DWORD bakErr = GetLastError();
+						error = "Could not create pre-migration vpv.cfg backup (Win32 error " +
+							std::to_string(bakErr) + "); the existing file was left untouched.";
+						return false;
+					}
+				}
 				swapped = MoveFileExW(
 					tempPath.c_str(),
 					doc.path.c_str(),
 					MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+				if (!swapped)
+					swapErr = GetLastError();
 			}
 			if (!swapped)
 			{
-				error = "Could not atomically replace vpv.cfg; the existing file was left untouched.";
+				error = "Could not atomically replace vpv.cfg (Win32 error " +
+					std::to_string(swapErr) + "); the existing file was left untouched.";
 				return false;
 			}
 

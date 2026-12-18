@@ -5,6 +5,7 @@
 #define NOMINMAX
 #endif
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
+#include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <DebugLog.h>
 
@@ -480,7 +481,7 @@ namespace LedDrive
 	{
 		error.clear();
 		ConfigFile profile;
-		if (!profile.Load(profilePath, ConfigFile::ReadPolicy::Fresh))
+		if (!Vpv::SidecarConfig::LoadConfigFileUtf8OrAcp(profilePath, profile))
 		{
 			error = "[led_drive.Default] profile_file: cannot read " + profilePath;
 			return false;
@@ -529,7 +530,7 @@ namespace LedDrive
 				std::string reactiveRaw;
 				const std::string mainSec = LedProfileSection(config);
 				const bool hasReactive = (!mainSec.empty() && config.TryGetString(mainSec, "led_floor_reactive", reactiveRaw)) ||
-					(profileCfg.Load(profilePath, ConfigFile::ReadPolicy::Fresh) &&
+					(Vpv::SidecarConfig::LoadConfigFileUtf8OrAcp(profilePath, profileCfg) &&
 					 !LedProfileSection(profileCfg).empty() &&
 					 profileCfg.TryGetString(LedProfileSection(profileCfg), "led_floor_reactive", reactiveRaw));
 				if (hasReactive && merged.ledFloorReactive > merged.ledCeiling)
@@ -787,7 +788,7 @@ namespace LedDrive
 		if (!profilePath.empty())
 		{
 			ConfigFile profile;
-			if (profile.Load(profilePath, ConfigFile::ReadPolicy::Fresh))
+			if (Vpv::SidecarConfig::LoadConfigFileUtf8OrAcp(profilePath, profile))
 			{
 				const std::string section = LedProfileSection(profile);
 				if (!section.empty()) ApplyLedDriveSection(profile, section, result);
