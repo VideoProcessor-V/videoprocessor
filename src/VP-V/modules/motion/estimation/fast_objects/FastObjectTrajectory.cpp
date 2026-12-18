@@ -925,7 +925,7 @@ namespace FastObjects
 		const CameraModel::Rect& picture)
 	{
 		TrajectoryClassification out;
-		if (!samples || count < 3)
+		if (!samples || count < 3 || !std::isfinite(pairSeconds) || !(pairSeconds > 0.0))
 			return out;
 		const int n = std::min(count, kWindowRingCapacity);
 

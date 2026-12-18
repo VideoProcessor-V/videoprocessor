@@ -852,7 +852,8 @@ void EvaluateAndApplyDolbyVisionTunnel(VpvGuiInternal::DialogState& s,
 	if (!s.hdrVetoPreviewing &&
 		ShouldResetDolbyVisionTunnelHandoff(s.dvTunnelHandoffSignalKey, signalKey, vsif))
 	{
-		if (s.dvTunnelHandedOff || s.dvTunnelHandoffProbe.load(std::memory_order_acquire))
+		if (s.dvTunnelHandedOff ||
+			(vsif != DolbyVisionVsif::TvLed && s.dvTunnelHandoffProbe.load(std::memory_order_acquire)))
 		{
 			s.dvTunnelHandedOff = false;
 			s.dvTunnelHandoffGeneration.fetch_add(1, std::memory_order_acq_rel);
@@ -871,7 +872,8 @@ void EvaluateAndApplyDolbyVisionTunnel(VpvGuiInternal::DialogState& s,
 	tunnelGate.handedOff = DvTunnelHandedOff(s);
 	videoState.dolbyVisionTunnel = DolbyVisionTunnelCanEnable(
 		tunnelSwitchOn, isLibplacebo, *captureState) && !tunnelGate.handedOff;
-	const bool probeHandoff = DvTunnelHandoffActive(s) &&
+	const bool probeHandoff = (vsif != DolbyVisionVsif::TvLed) &&
+		DvTunnelHandoffActive(s) &&
 		DolbyVisionTunnelGateWouldOpen(tunnelGate);
 	if (!s.hdrVetoPreviewing)
 	{

@@ -422,6 +422,7 @@ namespace GrainSplit
 				}
 				ladder.Reset();
 				hasOffer = false;
+				offer = TemporalFrameOffer{};
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
 				lastTemporalRan = false;
@@ -1183,6 +1184,7 @@ if (gv_li == 0u)
 									TemporalResult tres;
 									const bool computedOk = rt->estimator.Compute(*req.gpu, tin, tres) && tres.ok;
 									rt->offer.prevFlow.flowTex = nullptr;
+									rt->offer.prevFlow.ownedPlane.reset();
 									rt->offer.curD = nullptr;
 									rt->offer.prevD = nullptr;
 									if (computedOk)

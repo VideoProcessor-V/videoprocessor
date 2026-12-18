@@ -308,14 +308,25 @@ void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFram
 	uint64_t nextSeq = 0;
 	{
 		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
+		bool droppedTransition = false;
 		if (r.m_frameQueue.empty())
 		{
+			for (const auto& kv : rs->m_frameMeta)
+				if (kv.second.stateTransitionBefore)
+					droppedTransition = true;
 			rs->m_frameMeta.clear();
+			if (droppedTransition)
+				rs->m_pendingDequeuedStateTransition.store(true, std::memory_order_release);
 		}
 		else
 		{
 			nextSeq = r.m_frameQueue.front().sourceSequence;
+			for (const auto& kv : rs->m_frameMeta)
+				if (kv.first < nextSeq && kv.second.stateTransitionBefore)
+					droppedTransition = true;
 			VpvLvrHelpers::PruneFrameMetaBeforeLocked(rs->m_frameMeta, nextSeq);
+			if (droppedTransition)
+				rs->m_frameMeta[nextSeq].stateTransitionBefore = true;
 		}
 	}
 	RendererExtension::NotifyQueue(
@@ -374,7 +385,13 @@ void VpvHostAccess::OnStateAccepted(
 		rs.ClearPendingHdr10Plus();
 		rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
 		rs.m_pendingDequeuedStateTransition.store(true, std::memory_order_release);
-		ArmRenderSourceTransitionReset(*s);
+		bool queueEmpty = false;
+		{
+			std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
+			queueEmpty = r.m_frameQueue.empty();
+		}
+		if (queueEmpty)
+			ArmRenderSourceTransitionReset(*s);
 		RendererExtension::NotifyLifecycle(
 			RendererExtension::Lifecycle::StateAccepted,
 			s,

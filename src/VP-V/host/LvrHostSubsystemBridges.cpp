@@ -644,8 +644,6 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 					? vpvSettings.dejudderConsistencyPx
 					: 2.0);
 			const float* cellTrust = flowView.CellTrustBackward(trustTolEnginePx);
-			if (cellTrust == nullptr)
-				cellTrust = flowView.CellTrust(trustTolEnginePx);
 			if (cellTrust != nullptr)
 			{
 				const size_t cells = static_cast<size_t>(flowView.gridW) * static_cast<size_t>(flowView.gridH);

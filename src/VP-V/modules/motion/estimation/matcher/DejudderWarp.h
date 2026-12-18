@@ -730,10 +730,10 @@ namespace Dejudder
 			base = given;
 			ApplyScaled(Scaled(given, height));
 		}
-
-	private:
 		// The settings in use for an input of `inputHeight` lines.
 		static Settings Scaled(const Settings& given, int inputHeight);
+
+	private:
 		void ApplyScaled(const Settings& value)
 		{
 			// lowRes switched: the other path's temporal state is stale.
