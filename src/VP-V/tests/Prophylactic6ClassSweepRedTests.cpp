@@ -257,8 +257,8 @@ namespace VpvProphylactic6ClassSweepTests
 			VpSkeleton::OwnerFill countingFill;
 			countingFill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
 				++fillCalls;
-				out.record = std::make_shared<uint64_t>(req.seq);
-				out.bytes = sizeof(uint64_t);
+				out.bytes.resize(sizeof(uint64_t));
+				std::memcpy(out.bytes.data(), &req.seq, sizeof(uint64_t));
 				return true;
 			};
 			Assert::IsTrue(sk.RegisterOwnerFill(
@@ -277,14 +277,14 @@ namespace VpvProphylactic6ClassSweepTests
 			begin7.seq = 7;
 			(void)sk.OnFrame(begin7);
 			const uint64_t sealsAfterFirstBegin = fmInit.memo->Seals();
-			Assert::IsTrue(fmInit.memo->Acquire(VpSkeleton::kEdgeMap, 7u, VpSkeleton::AcquireForm::Cpu).Available());
+			Assert::IsTrue(fmInit.memo->Acquire(VpSkeleton::kEdgeMap, 7u, VpSkeleton::AcquireForm::Cpu).Ok());
 			Assert::AreEqual(1, fillCalls, L"SWEEP-04: initial Begin(seq=7) computes and caches memo entry once");
 
 			// Cadence-repeat refresh on the same seq == 7 must NOT re-seal or evict the cached spot:
 			(void)sk.OnFrame(begin7);
 			Assert::AreEqual(sealsAfterFirstBegin, fmInit.memo->Seals(),
 				L"SWEEP-04: repeated FramePhase::Begin on same seq must not re-run OnSeal when analysis_lane=off");
-			Assert::IsTrue(fmInit.memo->Acquire(VpSkeleton::kEdgeMap, 7u, VpSkeleton::AcquireForm::Cpu).Available());
+			Assert::IsTrue(fmInit.memo->Acquire(VpSkeleton::kEdgeMap, 7u, VpSkeleton::AcquireForm::Cpu).Ok());
 			Assert::AreEqual(1, fillCalls, L"SWEEP-04: cadenceRepeat Acquire(seq=7) reuses cached spot without recomputing");
 
 			// Queue flush clears activeMemoSealSeq and bumps epoch so post-flush seq == 7 re-seals cleanly:
@@ -295,7 +295,7 @@ namespace VpvProphylactic6ClassSweepTests
 			(void)sk.OnFrame(begin7);
 			Assert::AreEqual(sealsAfterFirstBegin + 1u, fmInit.memo->Seals(),
 				L"SWEEP-04: OnQueue(Flush) must clear activeMemoSealSeq so post-flush seq=7 seals in new epoch");
-			Assert::IsTrue(fmInit.memo->Acquire(VpSkeleton::kEdgeMap, 7u, VpSkeleton::AcquireForm::Cpu).Available());
+			Assert::IsTrue(fmInit.memo->Acquire(VpSkeleton::kEdgeMap, 7u, VpSkeleton::AcquireForm::Cpu).Ok());
 			Assert::AreEqual(2, fillCalls, L"SWEEP-04: post-flush seq=7 recomputes cleanly in new epoch");
 
 			// Same-input negative control: calling SkeletonMemo::OnSeal(7) directly twice without activeMemoSealSeq increments Seals():

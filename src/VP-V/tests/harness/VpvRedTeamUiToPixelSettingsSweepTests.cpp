@@ -2541,14 +2541,16 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				auto gainFromValidatedLedCfg = [](const std::string& vpvCfgPath) -> double {
 					ConfigFile cf;
 					Assert::IsTrue(cf.Load(vpvCfgPath, ConfigFile::ReadPolicy::Fresh));
-					const bool en = cf.GetBoolean("led_drive.default", "enabled", false);
-					const int fl = cf.GetInt("led_drive.default", "led_floor", 255);
-					const int ce = cf.GetInt("led_drive.default", "led_ceiling", 255);
+					bool en = false;
+					cf.TryGetBool("led_drive.default", "enabled", en);
+					std::string flStr, ceStr;
+					const int fl = cf.TryGetString("led_drive.default", "led_floor", flStr) ? std::stoi(flStr) : 255;
+					const int ce = cf.TryGetString("led_drive.default", "led_ceiling", ceStr) ? std::stoi(ceStr) : 255;
 					return (!en || fl <= 0) ? 1.0 : (static_cast<double>(ce) / static_cast<double>(fl));
 				};
-				const int ledOffCode = evalLedGainCode(gainFromValidatedLedCfg(ledOffCfg.vpvPath));
-				const int ledMidCode = evalLedGainCode(gainFromValidatedLedCfg(ledMidCfg.vpvPath));
-				const int ledStrongCode = evalLedGainCode(gainFromValidatedLedCfg(ledStrongCfg.vpvPath));
+				const int ledOffCode = evalLedGainCode(gainFromValidatedLedCfg(ledOffCfg.vpvCfgPath));
+				const int ledMidCode = evalLedGainCode(gainFromValidatedLedCfg(ledMidCfg.vpvCfgPath));
+				const int ledStrongCode = evalLedGainCode(gainFromValidatedLedCfg(ledStrongCfg.vpvCfgPath));
 				Assert::IsTrue(ledStrongCode > ledMidCode + 30 && ledMidCode > ledOffCode + 25,
 					L"LED Dynamic Drive compensation lift must increase strictly monotonically: strong > mid > off");
 

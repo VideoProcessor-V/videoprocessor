@@ -2610,7 +2610,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			for (ChaosSoakV2::VramTelemetrySample& qs : o3Trace.samples)
 			{
 				if (qs.frameIndex >= preP210Cutoff)
-					qs.phase = ChaosSoakV2::VramTransitionKind::ModeSwitchRebuild;
+					qs.phase = ChaosSoakV2::VramTransitionKind::RendererRebuild;
 			}
 			for (size_t qi = o3Trace.samples.size(); qi > 0u; --qi)
 			{
