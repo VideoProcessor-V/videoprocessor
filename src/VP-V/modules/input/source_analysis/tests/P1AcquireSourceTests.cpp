@@ -946,11 +946,10 @@ namespace P1AcquireSourceTestsNs
 			const Graph graph = BuildGraph(SkeletonProducts(), std::vector<ConsumerDecl>{ c }, gs);
 			Assert::IsTrue(graph.valid && graph.Find(kP1HalfLuma) != nullptr);
 
-			VpIndicator::Indicator indicator(16);
+			VpIndicator::Indicator indicator(1u, 64u);
 			SlotTable table(graph);
-			table.SetStampSource([&indicator](uint64_t s, VpIndicator::Stamp* out) {
-				*out = indicator.StampOf(s);
-				return true;
+			table.SetStampSource([&indicator](uint64_t s) {
+				return indicator.StampOf(s);
 			});
 			CpuBuffers bufs(*graph.Find(kP1HalfLuma));
 			SlotSet* set = table.Find(kP1HalfLuma);

@@ -62,7 +62,9 @@ namespace VpvSweep2ARedTests
     {
     public:
         // SW2A-01: LedMeasurementHook floatBitsToUint finiteness guard & [0, 255] histogram index clamp.
-        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        BEGIN_TEST_METHOD_ATTRIBUTE(Sw2a01LedMeasureNanSanitizeAndHistogramIndexClamp)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(Sw2a01LedMeasureNanSanitizeAndHistogramIndexClamp)
         {
             const float qnan = BitsToFloat(0x7fc00000u);
@@ -79,7 +81,9 @@ namespace VpvSweep2ARedTests
         }
 
         // SW2A-02: Native RGB ingest EffectiveDrawRgbRange parity across GpuRgbUnpack and pl_color_repr.
-        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        BEGIN_TEST_METHOD_ATTRIBUTE(Sw2a02NativeRgbIngestEffectiveRangeParity)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(Sw2a02NativeRgbIngestEffectiveRangeParity)
         {
             const double unpackedBlack = 0.0;
@@ -103,7 +107,9 @@ namespace VpvSweep2ARedTests
         }
 
         // SW2A-03: Hdr10PlusDtmFallback studio-domain P4 normalization & Q6 maxCode peak measurement.
-        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        BEGIN_TEST_METHOD_ATTRIBUTE(Sw2a03Hdr10PlusDtmFallbackStudioDomainAndPeakQ6)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(Sw2a03Hdr10PlusDtmFallbackStudioDomainAndPeakQ6)
         {
             const uint32_t maxCodeQ6 = 60160u; // 940 << 6
@@ -135,7 +141,9 @@ namespace VpvSweep2ARedTests
         }
 
         // SW2A-04: EntranceSegment ahead path preserves chroma shift, flipped, and 10-bit pl_color_repr CodeUnit.
-        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        BEGIN_TEST_METHOD_ATTRIBUTE(Sw2a04EntranceAheadChromaSitingAndPlaneReprCodeUnit)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(Sw2a04EntranceAheadChromaSitingAndPlaneReprCodeUnit)
         {
             pl_color_repr p010Repr{};
@@ -153,7 +161,9 @@ namespace VpvSweep2ARedTests
         }
 
         // SW2A-05: VpDebander SPLIT YV12 & NV21 PL_CHANNEL_CB / PL_CHANNEL_CR component mapping.
-        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        BEGIN_TEST_METHOD_ATTRIBUTE(Sw2a05VpDebanderSplitYv12AndNv21ChannelMapping)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(Sw2a05VpDebanderSplitYv12AndNv21ChannelMapping)
         {
             const int nv21Map[2] = { PL_CHANNEL_CR, PL_CHANNEL_CB };
@@ -171,7 +181,9 @@ namespace VpvSweep2ARedTests
         }
 
         // SW2A-06: Semi-planar SPLIT dual-channel independence vs coupled v_max_comp cross-talk.
-        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        BEGIN_TEST_METHOD_ATTRIBUTE(Sw2a06VpDebanderSplitSemiPlanarDualChannelIndependence)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(Sw2a06VpDebanderSplitSemiPlanarDualChannelIndependence)
         {
             const double dCb = 1.0, dCr = 80.0, thr = 3.0, sigmaSq2 = 2.0 * 2.5 * 2.5;
@@ -191,7 +203,9 @@ namespace VpvSweep2ARedTests
         }
 
         // SW2A-07: ChromaSiting::SubsampledActiveSpan right-edge coverage on cropped PL_CHROMA_LEFT.
-        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        BEGIN_TEST_METHOD_ATTRIBUTE(Sw2a07ChromaSitingSubsampledActiveSpanRightEdge)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(Sw2a07ChromaSitingSubsampledActiveSpanRightEdge)
         {
             // 1920x1080 4:2:0 (lumaSize=1920, chromaSize=960), MPEG-2 PL_CHROMA_LEFT (shift = -0.5), active luma [2.0, 1919.0].
@@ -209,7 +223,9 @@ namespace VpvSweep2ARedTests
         }
 
         // SW2A-08: LedRawTransfer ITU-R BT.2100 variable-peak HLG OOTF & HDR10 metadata inference.
-        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        BEGIN_TEST_METHOD_ATTRIBUTE(Sw2a08LedRawTransferVariablePeakHlgAndMetadataSignature)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(Sw2a08LedRawTransferVariablePeakHlgAndMetadataSignature)
         {
             pl_color_space srcCs{};
@@ -258,7 +274,9 @@ namespace VpvSweep2ARedTests
         }
 
         // SW2A-09: LED compensation.glsl (+Inf, 0.5, 0.5) * 0.0 highlight roll-off NaN prevention.
-        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        BEGIN_TEST_METHOD_ATTRIBUTE(Sw2a09LedCompensationInfHighlightRollOffGuard)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(Sw2a09LedCompensationInfHighlightRollOffGuard)
         {
             const float infVal = std::numeric_limits<float>::infinity();
@@ -275,7 +293,9 @@ namespace VpvSweep2ARedTests
         }
 
         // SW2A-10: SDR tone shape.glsl P10G_TEX bilinear mix(n00, +Inf, 0.0) NaN prevention.
-        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        BEGIN_TEST_METHOD_ATTRIBUTE(Sw2a10SdrToneShapeP10gBilinearInfTapGuard)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(Sw2a10SdrToneShapeP10gBilinearInfTapGuard)
         {
             const float n00 = 0.42f;
@@ -291,7 +311,9 @@ namespace VpvSweep2ARedTests
         }
 
         // SW2A-11: Temporal Detail GPU Chroma Pass C0 qNaN propagation parity vs silent 512.0 gray latch.
-        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        BEGIN_TEST_METHOD_ATTRIBUTE(Sw2a11TdV2ChromaReduceNanPropagationParity)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(Sw2a11TdV2ChromaReduceNanPropagationParity)
         {
             const float samples[4] = { 700.0f, 700.0f, 700.0f, BitsToFloat(0x7fc00000u) };
@@ -314,7 +336,9 @@ namespace VpvSweep2ARedTests
         }
 
         // SW2A-12: Temporal Detail kPass1BandFromMemo R16 UNORM td_in_code scale & non-affine pedestal parity.
-        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        BEGIN_TEST_METHOD_ATTRIBUTE(Sw2a12TdV2BandFromMemoR16UnormScaleAndAffineParity)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(Sw2a12TdV2BandFromMemoR16UnormScaleAndAffineParity)
         {
             const float texSampleR16 = 500.0f / 65535.0f;
@@ -335,7 +359,9 @@ namespace VpvSweep2ARedTests
         }
 
         // SW2A-13: Temporal Detail MakeRealTime4k60Preset Kalman direct warp vs RG16 +-767.25 highlight clip.
-        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        BEGIN_TEST_METHOD_ATTRIBUTE(Sw2a13TdV2KalmanNorm16DirectWarpHighlightPreservation)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(Sw2a13TdV2KalmanNorm16DirectWarpHighlightPreservation)
         {
             const float peak = 1023.0f;
@@ -354,7 +380,9 @@ namespace VpvSweep2ARedTests
         }
 
         // SW2A-14: Temporal Detail Chroma TD_BASE_QUANT_VAR bit-depth scaling vs hardcoded 1/12.
-        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        BEGIN_TEST_METHOD_ATTRIBUTE(Sw2a14TdV2ChromaBaseQuantVarBitDepthScaling)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(Sw2a14TdV2ChromaBaseQuantVarBitDepthScaling)
         {
             const double q12 = 1023.0 / 4095.0;
@@ -365,7 +393,9 @@ namespace VpvSweep2ARedTests
         }
 
         // SW2A-15: SourceRebase per-axis siting-aware chroma crop span vs letterbox bar bleed & 4:2:2 shrinkage.
-        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        BEGIN_TEST_METHOD_ATTRIBUTE(Sw2a15SourceRebasePerAxisChromaActiveSpan)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(Sw2a15SourceRebasePerAxisChromaActiveSpan)
         {
             int fixedCy0 = 0, fixedCy1 = 0;
@@ -383,7 +413,9 @@ namespace VpvSweep2ARedTests
         }
 
         // SW2A-16: DV trims & DvDisplayMapping wide-gamut ProPhoto positive RGB cone-carry (L > 0, M_lms < 0).
-        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        BEGIN_TEST_METHOD_ATTRIBUTE(Sw2a16DvWideGamutConeCarryAndBtbPreservation)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(Sw2a16DvWideGamutConeCarryAndBtbPreservation)
         {
             const double lumaL = 0.00918;
@@ -404,7 +436,9 @@ namespace VpvSweep2ARedTests
         }
 
         // SW2A-17: CAM16 AppearanceStage::Decide singular/zero rgbToXyz consistent BT.709 fallback across WhiteXyz & HuntChromaGain.
-        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        BEGIN_TEST_METHOD_ATTRIBUTE(Sw2a17Cam16AppearanceSingularMatrixConsistentBt709Fallback)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(Sw2a17Cam16AppearanceSingularMatrixConsistentBt709Fallback)
         {
             AppearanceStage::Inputs bt709In;
@@ -436,7 +470,9 @@ namespace VpvSweep2ARedTests
         }
 
         // SW2A-18: DetailPulse FP32 square-overflow tile finiteness & 24-frame ring NaN-latch rejection.
-        TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        BEGIN_TEST_METHOD_ATTRIBUTE(Sw2a18DetailPulseSquareOverflowAndRingNanLatchGuard)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(Sw2a18DetailPulseSquareOverflowAndRingNanLatchGuard)
         {
             const float extremeFinite = 2.0e19f;
