@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include <VideoProcessor-Config/ConfigEditorWindow.h>
+#include <VideoProcessor-Config/ProfileListController.h>
 #include <VP-V/modules/control/config/editor/VpvConfigEditorAccess.h>
 #include <VP-V/modules/control/config/editor/VpvConfigEditorState.h>
 #include <VP-V/modules/control/config/editor/Helpers.h>
@@ -17,6 +18,7 @@
 #include <VP-V/modules/control/config/config_pages/VpvDitherChoiceSet.h>
 #include <VP-V/modules/control/config/config_pages/VpvGeneralPageCards.h>
 #include <VP-V/modules/control/config/config_pages/VpvProfileUseRows.h>
+#include <VP-V/modules/control/config/config_pages/VpvQueueBillGrey.h>
 #include <VP-V/modules/control/config/config_pages/VpvQueueRows.h>
 #define VPV_RENDERING_DEFAULTS_PURE
 #include <VP-V/modules/control/config/config_pages/VpvRenderingDefaults.h>
@@ -41,10 +43,12 @@
 #include <QButtonGroup>
 #include <QByteArray>
 #include <QCheckBox>
+#include <QChildEvent>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDialog>
+#include <QDir>
 #include <QEvent>
 #include <QFile>
 #include <QFileInfo>
@@ -3737,19 +3741,412 @@ void VpvConfigEditorAccess::BindFormApi(ConfigEditorWindow& win)
     formApi.kit.windowFn = [self]() { return static_cast<QWidget*>(self.data()); };
 }
 
+namespace
+{
+void snapshotActionEnabledState(const ConfigEditorCore::ConfigDocument* doc,
+    std::map<std::string, VpvEditorInternal::ActionEnabledEntry>& out)
+{
+    out.clear();
+    if (!doc)
+        return;
+    for (const std::string& sec : doc->SectionNamesWithPrefix("actions"))
+    {
+        VpvEditorInternal::ActionEnabledEntry entry;
+        size_t lineIdx = 0, valStart = 0, valEnd = 0;
+        entry.hasExplicitEnabled = doc->Find(sec, "enabled", lineIdx, valStart, valEnd);
+        if (entry.hasExplicitEnabled)
+            entry.rawValue = doc->Get(sec.c_str(), "enabled");
+        out[sec] = entry;
+    }
+}
+
+void restoreActionEnabledState(ConfigEditorCore::ConfigDocument* doc,
+    const std::map<std::string, VpvEditorInternal::ActionEnabledEntry>& snap)
+{
+    if (!doc)
+        return;
+    for (const std::string& sec : doc->SectionNamesWithPrefix("actions"))
+    {
+        std::map<std::string, VpvEditorInternal::ActionEnabledEntry>::const_iterator it = snap.find(sec);
+        if (it == snap.end())
+        {
+            const std::string norm = ConfigFile::NormalizeName(sec);
+            for (std::map<std::string, VpvEditorInternal::ActionEnabledEntry>::const_iterator cit = snap.begin();
+                cit != snap.end(); ++cit)
+            {
+                if (ConfigFile::NormalizeName(cit->first) == norm)
+                {
+                    it = cit;
+                    break;
+                }
+            }
+        }
+        if (it == snap.end())
+            continue;
+        if (it->second.hasExplicitEnabled)
+            doc->SetKnown(sec, "enabled", it->second.rawValue);
+        else
+            doc->RemoveKnown(sec, "enabled");
+    }
+}
+
+bool documentHasLegacyOutputSections(const ConfigEditorCore::ConfigDocument* doc)
+{
+    return doc != nullptr &&
+        (!doc->SectionNamesWithPrefix("legacy_output").empty() ||
+         !doc->SectionNamesWithPrefix("vprenderer.output").empty());
+}
+
+void syncPreSaveBaseline(const ConfigEditorCore::ConfigDocument* doc,
+    const QString& configPath,
+    bool isRemote,
+    VpvEditorInternal::WindowState& state)
+{
+    snapshotActionEnabledState(doc, state.actionEnabledSnapshot);
+    state.preSaveRequiresMigrationBackup = doc != nullptr && doc->requiresMigrationBackup;
+    state.preSaveHadLegacyOutput = documentHasLegacyOutputSections(doc);
+    state.preExistingUnifiedBackups.clear();
+    if (!isRemote && !configPath.isEmpty())
+    {
+        const QFileInfo info(configPath);
+        const QDir dir = info.dir();
+        if (dir.exists())
+        {
+            const QStringList existing = dir.entryList(
+                QStringList{ info.fileName() + QStringLiteral(".before-unified-color-output.*.bak") },
+                QDir::Files);
+            for (const QString& f : existing)
+                state.preExistingUnifiedBackups.insert(f);
+        }
+    }
+}
+
+void afterHostSaveAttempt(ConfigEditorCore::ConfigDocument* doc,
+    const QString& configPath,
+    bool isRemote,
+    bool stillDirty,
+    VpvEditorInternal::WindowState& state)
+{
+    if (!doc)
+        return;
+    if (stillDirty)
+    {
+        restoreActionEnabledState(doc, state.actionEnabledSnapshot);
+        return;
+    }
+    if (!isRemote &&
+        state.preSaveRequiresMigrationBackup &&
+        !doc->requiresMigrationBackup &&
+        !state.preSaveHadLegacyOutput &&
+        !configPath.isEmpty())
+    {
+        const QFileInfo info(configPath);
+        const QDir dir = info.dir();
+        if (dir.exists())
+        {
+            const QStringList current = dir.entryList(
+                QStringList{ info.fileName() + QStringLiteral(".before-unified-color-output.*.bak") },
+                QDir::Files);
+            QString created;
+            for (const QString& f : current)
+            {
+                if (state.preExistingUnifiedBackups.find(f) == state.preExistingUnifiedBackups.end())
+                {
+                    created = f;
+                    break;
+                }
+            }
+            if (!created.isEmpty())
+            {
+                const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
+                QString target = info.absoluteFilePath() + QStringLiteral(".before-config-migration.") + stamp + QStringLiteral(".bak");
+                int suffix = 2;
+                while (QFile::exists(target))
+                {
+                    target = info.absoluteFilePath() + QStringLiteral(".before-config-migration.") +
+                        stamp + QStringLiteral("-") + QString::number(suffix++) + QStringLiteral(".bak");
+                }
+                QFile::rename(dir.filePath(created), target);
+            }
+        }
+    }
+    syncPreSaveBaseline(doc, configPath, isRemote, state);
+}
+
+class HostSaveHookFilter final : public QObject
+{
+public:
+    HostSaveHookFilter(QObject* hostObj, std::function<void()> onShellUpdated)
+        : QObject(hostObj), onShellUpdated_(std::move(onShellUpdated))
+    {
+        if (hostObj)
+            hostObj->installEventFilter(this);
+    }
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if (watched == parent() && event && event->type() == QEvent::ChildAdded && onShellUpdated_)
+            onShellUpdated_();
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    std::function<void()> onShellUpdated_;
+};
+} // namespace
+
 void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* navLayout, QButtonGroup* navGroup)
 {
     (void)navGroup; // Stage C invariant: never add VP-V buttons to Bill's navGroup or pages to win.pages_.
     if (!hasAnyConfigProviders())
         return;
     auto& state = VpvEditorInternal::GetOrCreateState(win);
+    const bool isRemote = win.remoteClient_ != nullptr || (win.document_ && win.document_->remoteSource);
+    const bool isRemoteOrNone = win.noTarget_ || isRemote;
     if (!state.formApiBound)
         BindFormApi(win);
     else
-    {
-        const bool isRemote = win.remoteClient_ != nullptr || (win.document_ && win.document_->remoteSource);
         refreshSidecarCache(win.configPath_, isRemote, state);
+
+    if (win.testMode_)
+    {
+        if (!state.testDiscoveryInitialized)
+        {
+            state.testFilteredRenderers = win.filteredRenderers_;
+            state.testAllRenderers = win.allRenderers_;
+            state.testDiscoveryInitialized = true;
+        }
+        else if (state.lastMountWasRemoteOrNoTarget && !isRemoteOrNone)
+        {
+            win.captureDevices_.clear();
+            win.captureConnections_.clear();
+            win.monitors_.clear();
+            win.filteredRenderers_ = state.testFilteredRenderers;
+            win.allRenderers_ = state.testAllRenderers;
+        }
+        else if (!isRemoteOrNone)
+        {
+            state.testFilteredRenderers = win.filteredRenderers_;
+            state.testAllRenderers = win.allRenderers_;
+        }
     }
+    state.lastMountWasRemoteOrNoTarget = isRemoteOrNone;
+
+    const std::string currentSerialized = win.document_ ? win.document_->Serialize() : std::string();
+    const bool freshDocumentLoad = win.configurationLoaded_ && win.document_ &&
+        (state.lastMigratedDoc != win.document_.get() ||
+         state.lastLoadedBytes != win.document_->loadedBytes ||
+         (state.lastPostMountBytes != win.document_->loadedBytes &&
+          currentSerialized == win.document_->loadedBytes));
+    if (freshDocumentLoad)
+    {
+        ConfigEditorCore::ConfigDocument baselineDoc;
+        baselineDoc.LoadBytes(win.document_->path, win.document_->loadedBytes);
+        if (!baselineDoc.lines.empty() && baselineDoc.lines[0].size() >= 3 &&
+            static_cast<unsigned char>(baselineDoc.lines[0][0]) == 0xEF &&
+            static_cast<unsigned char>(baselineDoc.lines[0][1]) == 0xBB &&
+            static_cast<unsigned char>(baselineDoc.lines[0][2]) == 0xBF)
+        {
+            baselineDoc.lines[0].erase(0, 3);
+        }
+        const QString origRenderer = QString::fromStdString(baselineDoc.Get("general", "renderer")).trimmed();
+        const bool hadLegacyRenderer =
+            origRenderer.compare(QStringLiteral("VideoProcessor Renderer (Alpha)"), Qt::CaseInsensitive) == 0 ||
+            origRenderer.compare(QStringLiteral("VP Renderer (Beta)"), Qt::CaseInsensitive) == 0 ||
+            origRenderer.compare(QStringLiteral("VP Renderer (Legacy)"), Qt::CaseInsensitive) == 0 ||
+            origRenderer.compare(QStringLiteral("libplacebo"), Qt::CaseInsensitive) == 0;
+
+        std::vector<std::string> origQueues;
+        bool hadRootQueue = false;
+        for (const std::string& sec : sectionNamesAllowingBom(baselineDoc))
+        {
+            const std::string norm = ConfigFile::NormalizeName(sec);
+            if (norm == "queue")
+            {
+                hadRootQueue = true;
+                origQueues.push_back(sec);
+            }
+            else if (norm.size() > 6 && norm.compare(0, 6, "queue.") == 0)
+            {
+                origQueues.push_back(sec);
+            }
+        }
+        bool hadLegacyQueueKeys =
+            !baselineDoc.Get("queue_recovery", "reset_after_render_restart_seconds").empty() ||
+            !baselineDoc.Get("queue_recovery", "reset_queue_too_large_percent").empty() ||
+            !baselineDoc.Get("directshow", "presentation_lead_frames").empty() ||
+            !baselineDoc.Get("command_line", "queue_size").empty() ||
+            !baselineDoc.Get("general", "queue_size").empty();
+        for (const std::string& qSec : origQueues)
+        {
+            if (!baselineDoc.Get(qSec.c_str(), "steady_reserve_frames").empty())
+                hadLegacyQueueKeys = true;
+        }
+
+        bool queueStructureChanged = false;
+        if (hadRootQueue && origQueues.size() >= 2 &&
+            ConfigFile::NormalizeName(origQueues.front()) != "queue")
+        {
+            size_t rootIdx = 0;
+            for (size_t i = 0; i < origQueues.size(); ++i)
+            {
+                if (ConfigFile::NormalizeName(origQueues[i]) == "queue")
+                {
+                    rootIdx = i;
+                    break;
+                }
+            }
+            const QStringList curQueues = win.profileSections(QStringLiteral("queue"));
+            if (rootIdx > 0 && static_cast<int>(rootIdx) < curQueues.size())
+            {
+                const std::string firstQueue = curQueues.front().toStdString();
+                const std::string origFirstQueue = origQueues.front();
+                const std::string renamedQueue = curQueues[static_cast<int>(rootIdx)].toStdString();
+                struct FoldSpec
+                {
+                    const char* oldSec;
+                    const char* oldKey;
+                    const char* newKey;
+                };
+                static const FoldSpec kBillFolds[] = {
+                    { "queue_recovery", "reset_after_render_restart_seconds", "reset_after_render_restart_seconds" },
+                    { "queue_recovery", "reset_queue_too_large_percent", "reset_queue_too_large_percent" },
+                    { "directshow", "presentation_lead_frames", "lead_frames" },
+                    { "command_line", "queue_size", "queue_size" },
+                };
+                for (const FoldSpec& f : kBillFolds)
+                {
+                    const std::string legacyVal = baselineDoc.Get(f.oldSec, f.oldKey);
+                    if (legacyVal.empty())
+                        continue;
+                    if (baselineDoc.Get(origFirstQueue.c_str(), f.newKey).empty())
+                        win.document_->RemoveKnown(firstQueue, f.newKey);
+                    if (baselineDoc.Get("queue", f.newKey).empty() &&
+                        win.document_->Get(renamedQueue.c_str(), f.newKey).empty())
+                    {
+                        win.document_->SetKnown(renamedQueue, f.newKey, legacyVal);
+                    }
+                }
+                if (win.document_->MoveSectionBefore(renamedQueue, firstQueue))
+                    queueStructureChanged = true;
+            }
+        }
+
+        const bool hadGeneralQueueSize = !win.value(QStringLiteral("general"), QStringLiteral("queue_size")).isEmpty();
+        VpvConfigEditorAccess::MigrateLegacyQueueOwnership(win);
+        if (hadGeneralQueueSize && win.value(QStringLiteral("general"), QStringLiteral("queue_size")).isEmpty())
+            queueStructureChanged = true;
+
+        if (hadLegacyRenderer || hadRootQueue || hadLegacyQueueKeys)
+        {
+            win.dirty_ = true;
+            win.hasPendingMigrations_ = true;
+            if (win.document_->existedAtLoad)
+                win.document_->requiresMigrationBackup = true;
+        }
+        if (queueStructureChanged && state.queueListController)
+        {
+            if (ProfileListController* plc = dynamic_cast<ProfileListController*>(state.queueListController.data()))
+                plc->refresh();
+        }
+
+        state.lastMigratedDoc = win.document_.get();
+        state.lastLoadedBytes = win.document_->loadedBytes;
+        state.lastPostMountBytes = win.document_->Serialize();
+    }
+
+    Vpv::QueueGreyDetail::SyncBillQueuePolicy(&win);
+    syncPreSaveBaseline(win.document_.get(), win.configPath_, isRemote, state);
+
+    QPointer<ConfigEditorWindow> self(&win);
+    auto wireActionControls = [self]()
+    {
+        if (!self) return;
+        VpvEditorInternal::WindowState* st = VpvEditorInternal::FindState(*self);
+        if (!st) return;
+        auto refreshSnap = [self]()
+        {
+            if (!self) return;
+            if (VpvEditorInternal::WindowState* s = VpvEditorInternal::FindState(*self))
+                snapshotActionEnabledState(self->document_.get(), s->actionEnabledSnapshot);
+        };
+        if (QPushButton* addBtn = Vpv::QueueGreyDetail::FindSameWindowWidget<QPushButton>(
+            self.data(), QStringLiteral("config.actions.add")))
+        {
+            if (!addBtn->property("vpvActionSnapWired").toBool())
+            {
+                addBtn->setProperty("vpvActionSnapWired", true);
+                QObject::connect(addBtn, &QPushButton::clicked, addBtn, refreshSnap);
+            }
+        }
+        if (QCheckBox* enBox = Vpv::QueueGreyDetail::FindSameWindowWidget<QCheckBox>(
+            self.data(), QStringLiteral("config.actions.enabled")))
+        {
+            if (!enBox->property("vpvActionSnapWired").toBool())
+            {
+                enBox->setProperty("vpvActionSnapWired", true);
+                QObject::connect(enBox, &QCheckBox::toggled, enBox, [refreshSnap](bool) { refreshSnap(); });
+            }
+        }
+        if (QLineEdit* nameEdit = Vpv::QueueGreyDetail::FindSameWindowWidget<QLineEdit>(
+            self.data(), QStringLiteral("config.actions.name")))
+        {
+            if (!nameEdit->property("vpvActionSnapWired").toBool())
+            {
+                nameEdit->setProperty("vpvActionSnapWired", true);
+                QObject::connect(nameEdit, &QLineEdit::editingFinished, nameEdit, refreshSnap);
+            }
+        }
+        if (QListWidget* itemsList = Vpv::QueueGreyDetail::FindSameWindowWidget<QListWidget>(
+            self.data(), QStringLiteral("config.actions.items")))
+        {
+            if (!itemsList->property("vpvActionSnapWired").toBool() && itemsList->model())
+            {
+                itemsList->setProperty("vpvActionSnapWired", true);
+                QObject::connect(itemsList->model(), &QAbstractItemModel::rowsInserted, itemsList,
+                    [refreshSnap](const QModelIndex&, int, int) { refreshSnap(); });
+                QObject::connect(itemsList->model(), &QAbstractItemModel::rowsRemoved, itemsList,
+                    [refreshSnap](const QModelIndex&, int, int) { refreshSnap(); });
+            }
+        }
+    };
+    wireActionControls();
+
+    auto wireFooterButtons = [self]()
+    {
+        if (!self) return;
+        VpvEditorInternal::WindowState* st = VpvEditorInternal::FindState(*self);
+        if (!st) return;
+        const bool remoteNow = self->remoteClient_ != nullptr ||
+            (self->document_ && self->document_->remoteSource);
+        auto onAfterSave = [self]()
+        {
+            if (!self) return;
+            VpvEditorInternal::WindowState* s = VpvEditorInternal::FindState(*self);
+            if (!s) return;
+            const bool rem = self->remoteClient_ != nullptr ||
+                (self->document_ && self->document_->remoteSource);
+            afterHostSaveAttempt(self->document_.get(), self->configPath_, rem, self->dirty_, *s);
+        };
+        if (self->applyButton_ && st->wiredApplyButton != self->applyButton_)
+        {
+            st->wiredApplyButton = self->applyButton_;
+            syncPreSaveBaseline(self->document_.get(), self->configPath_, remoteNow, *st);
+            QObject::connect(self->applyButton_, &QPushButton::clicked, self->applyButton_, onAfterSave);
+        }
+        if (self->saveButton_ && st->wiredSaveButton != self->saveButton_)
+        {
+            st->wiredSaveButton = self->saveButton_;
+            syncPreSaveBaseline(self->document_.get(), self->configPath_, remoteNow, *st);
+            QObject::connect(self->saveButton_, &QPushButton::clicked, self->saveButton_, onAfterSave);
+        }
+        Vpv::QueueGreyDetail::SyncBillQueuePolicy(self.data());
+    };
+    if (!state.hostEventFilter)
+        state.hostEventFilter = new HostSaveHookFilter(&win, wireFooterButtons);
+    wireFooterButtons();
+
     if (!navLayout)
         return;
     auto* launch = new QPushButton(QStringLiteral("VP-V Settings..."));
@@ -3758,7 +4155,6 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
     launch->setAccessibleDescription(QStringLiteral("Open the detached VP-V settings dialog (backed by vpv.cfg)."));
     launch->setFlat(true);
     launch->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    QPointer<ConfigEditorWindow> self(&win);
     QObject::connect(launch, &QPushButton::clicked, &win, [self]()
     {
         if (!self) return;
@@ -3772,7 +4168,6 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
     navLayout->addWidget(launch);
     if (auto* vpv = dynamic_cast<VpvConfigDialog*>(state.vpvDialog.data()))
     {
-        const bool isRemoteOrNone = win.noTarget_ || win.remoteClient_ != nullptr || (win.document_ && win.document_->remoteSource);
         const std::wstring expectedPath = isRemoteOrNone
             ? std::wstring()
             : Vpv::SidecarConfig::ResolveVpvConfigPathW(win.configPath_.toStdWString());
@@ -3791,6 +4186,18 @@ void VpvConfigEditorAccess::OnBillField(ConfigEditorWindow& win, const QString& 
     auto& state = VpvEditorInternal::GetOrCreateState(win);
     if (!state.formApiBound)
         BindFormApi(win);
+    if (sectionPrefix == QStringLiteral("queue") && win.pages_ && win.pages_->count() == 1)
+    {
+        const QObjectList& kids = win.children();
+        for (int i = kids.size() - 1; i >= 0; --i)
+        {
+            if (ProfileListController* plc = dynamic_cast<ProfileListController*>(kids[i]))
+            {
+                state.queueListController = plc;
+                break;
+            }
+        }
+    }
     ConfigPageHost::OnBillField(sectionPrefix, key, widget, state.formApi);
 }
 
@@ -4063,6 +4470,7 @@ void VpvConfigEditorAccess::RefreshPathway(ConfigEditorWindow& win)
             binding.list->currentItemChanged(current, current);
         }
     }
+    Vpv::QueueGreyDetail::SyncBillQueuePolicy(&win);
     const bool vpvOn = !OriginalPathwayOn(win);
     Vpv::RefreshGlobalActionsPlaceholder(&win, vpvOn);
     if (QDialog* dlg = FindVpvDialog(win))
@@ -4127,7 +4535,17 @@ bool VpvConfigEditorAccess::ResolveUnsavedEdits(ConfigEditorWindow& win,
     prompt.setDefaultButton(QMessageBox::Save);
     const int answer = prompt.exec();
     if (answer == QMessageBox::Save)
+    {
+        if (auto* state = VpvEditorInternal::FindState(win))
+        {
+            const bool rem = win.remoteClient_ != nullptr || (win.document_ && win.document_->remoteSource);
+            syncPreSaveBaseline(win.document_.get(), win.configPath_, rem, *state);
+            const bool saved = win.saveChanges();
+            afterHostSaveAttempt(win.document_.get(), win.configPath_, rem, win.dirty_, *state);
+            return saved && !win.dirty_;
+        }
         return win.saveChanges() && !win.dirty_;
+    }
     if (answer == QMessageBox::Discard)
     {
         if (reloadOnDiscard)

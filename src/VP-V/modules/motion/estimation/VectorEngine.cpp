@@ -47,6 +47,20 @@ namespace VpMotion
 		std::mutex g_sustainRateMutex;
 		int g_unmeasuredSustainEngines = 0;
 
+		bool LaneActivelyGrantsP1(const void* host)
+		{
+			if (host == nullptr)
+				return false;
+			Vpv::Skeleton::IExternalDemand* const demand = Vpv::Skeleton::Demand();
+			if (!demand)
+				return false;
+			const VpSkeleton::LaneLease lease = demand->LeaseFor(host, VpSkeleton::kP1HalfLuma);
+			if (!lease.Valid() || lease.table == nullptr)
+				return false;
+			const VpSkeleton::SlotSet* const set = lease.table->Find(VpSkeleton::kP1HalfLuma);
+			return set != nullptr && set->LaneGranted();
+		}
+
 		// GEM-112 (VE-LIFECYCLE): race-free snapshot of a producer's liveness against HandleEngineFailureLocked (which
 		// mutates `running` and `recovery` under the producer's mutex): reading Running() -> GetHealth() (locks mutex) ->
 		// re-reading Running() guarantees neither running->recovering nor recovering->running tears into (!running && !recovering).
@@ -282,7 +296,7 @@ namespace VpMotion
 					VpFrameAnalysis::P1AcquireSource::kExactP1TapMsbShift,
 					[memoHost](uint64_t seq, const VpvAnalysisLumaSource& src) {
 						const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(memoHost, seq);
-						if (fm.Valid() && !fm.memo->LaneBound())
+						if (fm.Valid() && !LaneActivelyGrantsP1(memoHost))
 							Vpv::FrameAnalysis::OfferP1CpuSource(memoHost, seq, src);
 					}));
 			}
@@ -3209,7 +3223,7 @@ namespace MotionAhead
 			const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host, seq);
 			if (!fm.Valid())
 				return InPlaceP1Result::NoMemo;
-			if (source != nullptr && source->IsValid() && !fm.memo->LaneBound())
+			if (source != nullptr && source->IsValid() && !VpMotion::LaneActivelyGrantsP1(host))
 				Vpv::FrameAnalysis::OfferP1CpuSource(host, seq, *source);
 			const VpSkeleton::AcquireResult r = fm.memo->Acquire(VpSkeleton::kP1HalfLuma, seq, VpSkeleton::AcquireForm::Cpu);
 			return r.Ok() ? InPlaceP1Result::Decoded : InPlaceP1Result::Failed;

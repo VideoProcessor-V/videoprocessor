@@ -13,18 +13,28 @@
 
 #include <QDialog>
 #include <QListWidget>
+#include <QObject>
 #include <QPointer>
 #include <QPushButton>
 #include <QShortcut>
+#include <QStringList>
 #include <QThread>
 
 #include <map>
+#include <set>
 #include <string>
 
 class ConfigEditorWindow;
+namespace ConfigEditorCore { struct ConfigDocument; }
 
 namespace VpvEditorInternal
 {
+	struct ActionEnabledEntry
+	{
+		bool hasExplicitEnabled = false;
+		std::string rawValue;
+	};
+
 	struct WindowState
 	{
 		Vpv::FunctionFormApi formApi;
@@ -33,13 +43,28 @@ namespace VpvEditorInternal
 		QPointer<QDialog> vpvDialog;
 		QPointer<QThread> remoteApplyThread;
 		QPointer<QShortcut> configToggleShortcut;
+		QPointer<QObject> hostEventFilter;
+		QPointer<QObject> queueListController;
+		QPointer<QPushButton> wiredApplyButton;
+		QPointer<QPushButton> wiredSaveButton;
 		ConfigFile cachedSidecar;
 		std::string cachedSidecarPath;
+		const ConfigEditorCore::ConfigDocument* lastMigratedDoc = nullptr;
+		std::string lastLoadedBytes;
+		std::string lastPostMountBytes;
+		QStringList testFilteredRenderers;
+		QStringList testAllRenderers;
+		std::map<std::string, ActionEnabledEntry> actionEnabledSnapshot;
+		std::set<QString> preExistingUnifiedBackups;
 		bool cachedSidecarExists = false;
 		bool cachedSidecarValid = false;
 		bool formApiBound = false;
 		bool seededMotionDefault = false;
 		bool seededOutputDisplayDefault = false;
+		bool testDiscoveryInitialized = false;
+		bool lastMountWasRemoteOrNoTarget = false;
+		bool preSaveRequiresMigrationBackup = false;
+		bool preSaveHadLegacyOutput = false;
 	};
 
 	// UI thread only. Entries are automatically erased on OnEditorClosing and QObject::destroyed.

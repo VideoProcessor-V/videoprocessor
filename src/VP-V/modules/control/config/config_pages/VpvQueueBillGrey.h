@@ -23,9 +23,17 @@
 #include <VP-V/modules/control/config/config_pages/VpvQueueRows.h>
 #include <VP-V/host/ConfigPageHost.h>
 
+#include <QComboBox>
+#include <QLabel>
+#include <QListWidget>
+#include <QListWidgetItem>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QString>
+#include <QToolButton>
 #include <QWidget>
+
+#include <algorithm>
 
 namespace Vpv
 {
@@ -76,6 +84,123 @@ namespace Vpv
 			return top ? top->findChild<QWidget*>(name) : nullptr;
 		}
 
+		inline QWidget* BillHostWindow(QWidget* from)
+		{
+			QWidget* top = from ? from->window() : nullptr;
+			if (top && top->findChild<QComboBox*>(QStringLiteral("config.queue.policy_preset")) == nullptr &&
+				top->parentWidget())
+			{
+				QWidget* parentWin = top->parentWidget()->window();
+				if (parentWin) return parentWin;
+			}
+			return top;
+		}
+
+		template <typename T>
+		inline T* FindSameWindowWidget(QWidget* from, const QString& name)
+		{
+			QWidget* host = BillHostWindow(from);
+			if (!host) return nullptr;
+			const QList<T*> matches = host->findChildren<T*>(name);
+			for (T* candidate : matches)
+				if (candidate && candidate->window() == host)
+					return candidate;
+			return nullptr;
+		}
+
+		inline void SyncBillQueuePolicy(QWidget* from)
+		{
+			QComboBox* queuePolicy = FindSameWindowWidget<QComboBox>(
+				from, QStringLiteral("config.queue.policy_preset"));
+			if (!queuePolicy) return;
+			QSpinBox* targetFrames = FindSameWindowWidget<QSpinBox>(
+				queuePolicy, TargetFramesName());
+			const bool timedTarget = targetFrames &&
+				targetFrames->property("vpvQueueTimedTarget").toBool();
+			auto spinVal = [queuePolicy](const char* key) -> int
+			{
+				QSpinBox* sb = FindSameWindowWidget<QSpinBox>(
+					queuePolicy, QStringLiteral("config.queue.") + QString::fromLatin1(key));
+				return sb ? sb->value() : -1;
+			};
+			QString policyId;
+			QString policySummary;
+			if (!timedTarget &&
+				spinVal("startup_preroll_frames") == 0 &&
+				spinVal("active_picture_lookahead_frames") == 0 &&
+				spinVal("reset_after_render_restart_seconds") == 5 &&
+				spinVal("reset_queue_too_large_percent") == 75)
+			{
+				const int cap = spinVal("queue_size");
+				const int lead = spinVal("lead_frames");
+				const int target = spinVal("target_frames");
+				if (cap == 2 && lead == 0 && target == 1)
+				{
+					policyId = QStringLiteral("low_latency");
+					policySummary = QStringLiteral("Keeps at most two VP queue frames; targets one frame.");
+				}
+				else if (cap == 16 && lead == 3 && target == 2)
+				{
+					policyId = QStringLiteral("balanced");
+					policySummary = QStringLiteral("Uses a moderate queue for ordinary playback.");
+				}
+				else if (cap == 32 && lead == 4 && target == 3)
+				{
+					policyId = QStringLiteral("reliable");
+					policySummary = QStringLiteral("Uses a larger queue for the most resilient playback.");
+				}
+			}
+			{
+				const QSignalBlocker blocker(queuePolicy);
+				queuePolicy->setCurrentIndex((std::max)(0, queuePolicy->findData(policyId)));
+			}
+			if (QLabel* summary = FindSameWindowWidget<QLabel>(
+				queuePolicy, QStringLiteral("config.queue.policy_summary")))
+			{
+				if (policyId.isEmpty())
+				{
+					summary->setText(QStringLiteral("Custom queue values are shown in Advanced."));
+					QToolButton* adv = FindSameWindowWidget<QToolButton>(
+						queuePolicy, QStringLiteral("rendererSection.queueAdvanced"));
+					if (adv && !adv->isChecked())
+						adv->setChecked(true);
+				}
+				else
+				{
+					summary->setText(policySummary);
+				}
+			}
+		}
+
+		inline void WireBillQueuePolicySync(QWidget* from)
+		{
+			QComboBox* queuePolicy = FindSameWindowWidget<QComboBox>(
+				from, QStringLiteral("config.queue.policy_preset"));
+			if (!queuePolicy || queuePolicy->property("vpvPolicySyncWired").toBool())
+				return;
+			queuePolicy->setProperty("vpvPolicySyncWired", true);
+			if (QListWidget* list = FindSameWindowWidget<QListWidget>(
+				queuePolicy, QStringLiteral("config.queue.profiles")))
+			{
+				QObject::connect(list, &QListWidget::currentItemChanged, queuePolicy,
+					[queuePolicy](QListWidgetItem*, QListWidgetItem*) { SyncBillQueuePolicy(queuePolicy); });
+			}
+			static const char* const kSpinKeys[] = {
+				"queue_size", "lead_frames", "startup_preroll_frames", "target_frames",
+				"active_picture_lookahead_frames", "reset_after_render_restart_seconds",
+				"reset_queue_too_large_percent"
+			};
+			for (const char* k : kSpinKeys)
+			{
+				if (QSpinBox* sb = FindSameWindowWidget<QSpinBox>(
+					queuePolicy, QStringLiteral("config.queue.") + QString::fromLatin1(k)))
+				{
+					QObject::connect(sb, qOverload<int>(&QSpinBox::valueChanged), queuePolicy,
+						[queuePolicy](int) { SyncBillQueuePolicy(queuePolicy); });
+				}
+			}
+		}
+
 		// Baseline queue section: prefer exact "queue" (case-insensitive), else first profile section, else "queue".
 		inline QString BaselineQueueSection(const ConfigPageHost::ConfigFormApi& api)
 		{
@@ -117,8 +242,13 @@ namespace Vpv
 					spin->setProperty("vpvQueueGreyWired", true);
 					QObject::connect(spin, qOverload<int>(&QSpinBox::valueChanged), spin, [spin](int value)
 					{
-						GreyBills(FindQueueWidget(spin, TargetFramesName()),
-							!spin->property("vpvQueueOriginal").toBool() && value > 0);
+						const bool timed = !spin->property("vpvQueueOriginal").toBool() && value > 0;
+						if (QSpinBox* tf = FindSameWindowWidget<QSpinBox>(spin, TargetFramesName()))
+						{
+							tf->setProperty("vpvQueueTimedTarget", timed);
+							GreyBills(tf, timed);
+						}
+						SyncBillQueuePolicy(spin);
 					});
 				}
 			}
@@ -143,7 +273,11 @@ namespace Vpv
 				if (raw.isEmpty())
 					raw = Vpv::QueueFallback(original, QStringLiteral("target_latency_ms"),
 						Vpv::QueueOnLowLatencyPath(original, section, api.value(section, QStringLiteral("low_latency_path")).trimmed()));
-				GreyBills(widget, !original && raw.toInt() > 0);
+				const bool timed = !original && raw.toInt() > 0;
+				widget->setProperty("vpvQueueTimedTarget", timed);
+				GreyBills(widget, timed);
+				WireBillQueuePolicySync(widget);
+				SyncBillQueuePolicy(widget);
 			}
 		}
 	};

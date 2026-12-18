@@ -370,7 +370,11 @@ namespace Vpv
 								out.bytes.clear();
 								const VpSkeleton::SlotWord w = set->WordFor(req.seq);
 								const uint64_t slotSeq = set->FrameOf(w);
-								if (slotSeq == req.seq && w.state == VpSkeleton::SlotState::Published)
+								if (slotSeq == req.seq &&
+									(w.state == VpSkeleton::SlotState::Published ||
+									 w.state == VpSkeleton::SlotState::Sealed ||
+									 w.state == VpSkeleton::SlotState::Live ||
+									 w.state == VpSkeleton::SlotState::LiveLaneOwned))
 								{
 									out.bytes.clear();
 									pr = VpSkeleton::ReadPublishedBytes(lease, VpSkeleton::kP1HalfLuma, req.seq, halfBytes,
@@ -381,20 +385,19 @@ namespace Vpv
 										return true;
 									out.bytes.clear();
 								}
-								if (slotSeq == req.seq && w.state == VpSkeleton::SlotState::Writing)
+								if (slotSeq == req.seq &&
+									(w.state == VpSkeleton::SlotState::Claimed ||
+									 w.state == VpSkeleton::SlotState::Writing ||
+									 w.state == VpSkeleton::SlotState::Rejected ||
+									 w.state == VpSkeleton::SlotState::RejectedLaneOwned))
 								{
 									out.lanePending = true;
 									out.declineReason = "p1_cpu: lane writing slot";
 									return false;
 								}
-								if (slotSeq != req.seq ||
-									w.state == VpSkeleton::SlotState::Empty ||
-									w.state == VpSkeleton::SlotState::Released ||
-									w.state == VpSkeleton::SlotState::ReleasedLaneOwned)
-								{
-									out.declineReason = "p1_cpu: lane slot recycled past frame";
-									return false;
-								}
+								out.lanePending = true;
+								out.declineReason = "p1_cpu: lane slot recycled past frame";
+								return false;
 							}
 							else if (cr != VpSkeleton::ClaimResult::Claimed)
 							{
@@ -444,15 +447,18 @@ namespace Vpv
 								pins.Unpin();
 								VpSkeleton::LaneTicket a = ticket;
 								set->Abandon(a);
-								const VpSkeleton::SlotWord wAfter = set->WordFor(req.seq);
-								if (!(set->FrameOf(wAfter) == req.seq &&
-									(wAfter.state == VpSkeleton::SlotState::Rejected ||
-									 wAfter.state == VpSkeleton::SlotState::RejectedLaneOwned)))
-								{
-									out.lanePending = true;
-									out.declineReason = "p1_cpu: seal preempted slot";
-									return false;
-								}
+								out.bytes.clear();
+								const VpSkeleton::PublishedRead prAfter = VpSkeleton::ReadPublishedBytes(
+									lease, VpSkeleton::kP1HalfLuma, req.seq, halfBytes,
+									[&out](const uint8_t* bytes, size_t n) {
+										out.bytes.assign(bytes, bytes + n);
+									});
+								if (prAfter == VpSkeleton::PublishedRead::Copied && out.bytes.size() == halfBytes)
+									return true;
+								out.bytes.clear();
+								out.lanePending = true;
+								out.declineReason = "p1_cpu: seal preempted slot";
+								return false;
 							}
 							else
 							{

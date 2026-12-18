@@ -1770,8 +1770,9 @@ void VpvHostAccess::PlanOutputs(
 	s->drawHasHdr10Plus = rs.m_currentFrameMeta.hasHdr10Plus;
 	s->drawHdr10Plus = rs.m_currentFrameMeta.hasHdr10Plus ? rs.m_currentFrameMeta.hdr10Plus : Hdr10PlusMetadata{};
 	const double signalHz = state && state->displayMode ? state->displayMode->RefreshRateHz() : 0.0;
+	const double effectiveCaptureHz = captureRateHz > 0.0 ? captureRateHz : signalHz;
 	const double contentHz = rs.m_currentFrameMeta.filmHz > 0.0 ?
-		rs.m_currentFrameMeta.filmHz : (captureRateHz > 0.0 ? captureRateHz : signalHz);
+		rs.m_currentFrameMeta.filmHz : effectiveCaptureHz;
 	rs.UpdateQueueDelayHold(contentHz, signalHz > 0.0 ? signalHz : contentHz);
 	s->ApplyResyncLibplaceboFlush(sourceSequence);
 	s->currentFrameCounter = frame.GetCounter();
@@ -1811,9 +1812,9 @@ void VpvHostAccess::PlanOutputs(
 		rawPts = static_cast<double>(frame.GetTimingTimestamp()) /
 			static_cast<double>(r.m_timingClock->TimingClockTicksPerSecond());
 	}
-	else if (captureRateHz > 0.0)
+	else if (effectiveCaptureHz > 0.0)
 	{
-		rawPts = static_cast<double>(sourceSequence) / captureRateHz;
+		rawPts = static_cast<double>(sourceSequence) / effectiveCaptureHz;
 	}
 
 	std::vector<double> plannedOutputs = s->temporalRenderer.outputs;
@@ -1825,7 +1826,7 @@ void VpvHostAccess::PlanOutputs(
 	plan.ptsA = rawPts;
 	plan.ptsB = s->dejudderNextPts;
 	plan.filmHz = rs.m_currentFrameMeta.filmHz;
-	plan.captureHz = captureRateHz;
+	plan.captureHz = effectiveCaptureHz;
 	plan.arrivalQpc = rs.m_currentFrameMeta.arrivalQpc;
 	plan.discontinuity = frame.IsSourceDiscontinuity();
 	plan.fileFrame = rs.m_currentFrameMeta.fileFrame;
