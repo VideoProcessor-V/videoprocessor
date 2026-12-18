@@ -298,7 +298,7 @@ namespace BillIdenticalSchemaTest
 				evaluator.VpvSidecar("[logging]\nauto_report: zzz\n"));
 			Assert::AreEqual(std::string("[ambient] unknown key 'zzz_unknown'"),
 				evaluator.VpvSidecar("[ambient]\nzzz_unknown: 1\n"));
-			Assert::AreEqual(std::string("[decklink] key 'ycbcr_12bit_capture' must be one of: rgb12, v210, off; got 'zzz'"),
+			Assert::AreEqual(std::string("[decklink] key 'ycbcr_12bit_capture' must be one of: auto, rgb12, v210, off; got 'zzz'"),
 				evaluator.VpvSidecar("[decklink]\nycbcr_12bit_capture: zzz\n"));
 			// CC-14: Multi-fault determinism on vpv.cfg — ValidateVpvConfig iterates ConfigFile::GetSectionNames()
 			// in deterministic file section order and reports the exact same first fault across repeated calls.
