@@ -324,7 +324,8 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
     ivec2 fsize = textureSize(field, 0);
     ivec2 own = clamp(ivec2(floor(lp / FIELD_PITCH)), ivec2(0), fsize - ivec2(1));
     vec4 fOwn = texelFetch(field, own, 0);
-    if (fOwn.z > 0.5) {
+    bool ownStillZero = (fOwn.z > 0.5) && (dot(fOwn.xy, fOwn.xy) < 0.00390625);
+    if (fOwn.z > 0.5 && !ownStillZero) {
         if (!sample_trusted_motion(lp, fOwn.xy, v))
             return false;
         vec2 v1;
@@ -335,12 +336,12 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
         }
         return true;
     }
-    // Swept aperture-ambiguous path: own block failed forward-backward consistency only because its raw
-    // forward vector lands on a StillZero flat interior/background block, while upstream pullback along
-    // the motion trajectory hits the trusted moving edge block with a matching vector.
+    // Swept aperture-ambiguous path (handles both untrusted blocks and StillZero flat-interior blocks
+    // swept by a moving edge): first try own raw vector if non-trivial and landing on StillZero,
+    // then fall back to pulling back along the strongest consistent trusted moving neighbour.
     vec2 vRaw = fOwn.xy;
     float rawLen2 = dot(vRaw, vRaw);
-    if (rawLen2 >= 4.0) {
+    if (!ownStillZero && rawLen2 >= 4.0) {
         ivec2 bt = clamp(own + ivec2(floor(vRaw / FIELD_PITCH + vec2(0.5))), ivec2(0), fsize - ivec2(1));
         vec4 fBt = texelFetch(field, bt, 0);
         if (fBt.z > 0.5 && dot(fBt.xy, fBt.xy) < 0.00390625) {
@@ -356,6 +357,42 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
                 }
             }
         }
+    }
+    // Pullback check from surrounding trusted moving blocks whose forward sweep at `phase` reaches `lp`.
+    vec2 bestV = vec2(0.0);
+    float bestErr = 1e30;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            if (dx == 0 && dy == 0)
+                continue;
+            ivec2 nc = clamp(own + ivec2(dx, dy), ivec2(0), fsize - ivec2(1));
+            vec4 fn = texelFetch(field, nc, 0);
+            if (fn.z < 0.5)
+                continue;
+            float nLen2 = dot(fn.xy, fn.xy);
+            if (nLen2 < 4.0)
+                continue;
+            vec2 srcCenter = (vec2(nc) + vec2(0.5)) * FIELD_PITCH;
+            vec2 sweptCenter = srcCenter + phase * fn.xy;
+            float err = length(sweptCenter - lp);
+            float halfDiag = 0.75 * max(FIELD_PITCH.x, FIELD_PITCH.y);
+            if (err <= halfDiag && err < bestErr) {
+                vec2 vCheck;
+                if (sample_trusted_motion(lp - phase * fn.xy, fn.xy, vCheck) &&
+                    dot(vCheck, vCheck) >= 4.0 && length(vCheck - fn.xy) <= max(2.0, 0.25 * sqrt(nLen2))) {
+                    bestErr = err;
+                    bestV = vCheck;
+                }
+            }
+        }
+    }
+    if (bestErr < 1e29) {
+        v = bestV;
+        return true;
+    }
+    if (ownStillZero) {
+        v = vec2(0.0);
+        return true;
     }
     return false;
 }

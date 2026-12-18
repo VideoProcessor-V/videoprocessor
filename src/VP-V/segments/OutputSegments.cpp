@@ -1315,13 +1315,24 @@ namespace OutputSegments
 		return std::find(members.begin(), members.end(), hook) != members.end();
 	}
 
-	PipelineSlotsPlan BuildPipelineSlotsPlan(const ::VpvRenderer::Fields& settings)
+	PipelineSlotsPlan BuildPipelineSlotsPlan(
+		const ::VpvRenderer::Fields& settings,
+		bool effectiveLowLatency,
+		int queueAheadCapacity)
 	{
 		PipelineSlotsPlan out;
+		const VpSkeleton::Admission::LatencyMode effLatencyMode =
+			(!settings.pipelineOriginalPathway &&
+			 settings.latencyMode == VpSkeleton::Admission::LatencyMode::Standard &&
+			 effectiveLowLatency)
+			? ((queueAheadCapacity <= 0)
+				? VpSkeleton::Admission::LatencyMode::Competitive
+				: VpSkeleton::Admission::LatencyMode::Games)
+			: settings.latencyMode;
 		const bool tdPictureActive = !settings.pipelineOriginalPathway &&
 			settings.temporalDetail == "on" &&
-			settings.latencyMode != VpSkeleton::Admission::LatencyMode::Competitive &&
-			(settings.latencyMode != VpSkeleton::Admission::LatencyMode::Games || settings.tdGamesMode);
+			effLatencyMode != VpSkeleton::Admission::LatencyMode::Competitive &&
+			(effLatencyMode != VpSkeleton::Admission::LatencyMode::Games || settings.tdGamesMode);
 		out.next.SetComponent(PipelineSlots::Id::RepairTemporalDetail, tdPictureActive);
 		out.next.SetEnabled(PipelineSlots::Id::RepairTemporalDetail, tdPictureActive);
 		if (settings.pipelineOriginalPathway)

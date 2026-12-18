@@ -504,7 +504,8 @@ namespace TdV2
 		double diff,
 		double cleanY,
 		double quantSigmaFloor,
-		bool enableHuber);
+		bool enableHuber,
+		int sourceBits = 10);
 
 	// ---- Stage A4-1 Pass 3A Edge-Aware Blending (Bilateral + kEdgeMap Edge-Stop Weight Interpolation, Rule 1) ----
 	// Stops temporal weight bleed across sharp object silhouettes using BOTH clean-luma range affinity and an explicit

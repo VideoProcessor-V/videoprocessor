@@ -91,13 +91,14 @@ namespace FileFrameClock
 		unsigned int displayModeTimeScale) noexcept
 	{
 		const double rateHz = (std::isfinite(rawRateHz) && rawRateHz > 0.0) ? rawRateHz : 0.0;
-		const double maxDurationTicks = static_cast<double>((std::numeric_limits<int64_t>::max)() / 2);
+		const uint64_t maxDurationTicksInt = static_cast<uint64_t>((std::numeric_limits<int64_t>::max)() / 2);
+		const double maxDurationTicks = static_cast<double>(maxDurationTicksInt);
 		if (rateHz > 0.0)
 		{
 			const double ticks = 1.0e7 / rateHz;
 			return (std::isfinite(ticks) && ticks < maxDurationTicks)
 				? static_cast<uint64_t>(std::llround((std::max)(0.0, ticks)))
-				: static_cast<uint64_t>(maxDurationTicks);
+				: maxDurationTicksInt;
 		}
 		if (hasDisplayMode && displayModeTimeScale > 0u)
 		{
@@ -105,7 +106,7 @@ namespace FileFrameClock
 				static_cast<double>(displayModeTimeScale);
 			return (std::isfinite(ticks) && ticks < maxDurationTicks)
 				? static_cast<uint64_t>(std::llround((std::max)(0.0, ticks)))
-				: static_cast<uint64_t>(maxDurationTicks);
+				: maxDurationTicksInt;
 		}
 		if (hasDisplayMode)
 			return static_cast<uint64_t>(displayModeFrameDuration);

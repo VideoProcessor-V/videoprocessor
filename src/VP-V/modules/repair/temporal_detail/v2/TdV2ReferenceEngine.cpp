@@ -3864,7 +3864,7 @@ namespace TdV2
 								cellMeanCleanY.data(), cellStdCleanY.data(),
 								res.cellsW, res.cellsH,
 								static_cast<double>(x), static_cast<double>(y), cellPx,
-								diff, curClean.at(x, y), pxQuantSigma, cfg_.enablePerCornerHuber);
+								diff, curClean.at(x, y), pxQuantSigma, cfg_.enablePerCornerHuber, cfg_.sourceBits);
 						}
 						else if (cfg_.enablePerCornerHuber && cfg_.enableActiveCornerHuberRenorm)
 						{
@@ -4060,10 +4060,75 @@ namespace TdV2
 		if (!lmOnlyThisFrame)
 		{
 		const ThreeBandPlanes inFullBands = DecomposeActiveBands(in.receivedY, active, nullptr, false, effTopSigma);
-		const ThreeBandPlanes outFullBands = DecomposeActiveBands(candOut, active, nullptr, false, effTopSigma);
+		ThreeBandPlanes outFullBands = DecomposeActiveBands(candOut, active, nullptr, false, effTopSigma);
 		const ThreeBandPlanes ownGrainBands = splitActive
 			? DecomposeActiveBands(ownGrain, active, nullptr, false, effTopSigma)
 			: ThreeBandPlanes{};
+
+		// Pass 5 (Lever 3): Run temporal-coherent ownGrain overshoot de-duplication BEFORE accumulating
+		// Layer-4 grain-guard moments, then re-decompose post-subtraction outFullBands once if any cell changed.
+		std::vector<double> cellProjScale(numCells, 0.0);
+		bool anyLever3Sub = false;
+		if (splitActive)
+		{
+			for (int cy = 0; cy < res.cellsH; ++cy)
+			{
+				const int y0 = (std::max)(active.y0, cy * cellPx);
+				const int y1 = (std::min)(active.y1, (cy + 1) * cellPx);
+				if (y1 <= y0) continue;
+				for (int cx = 0; cx < res.cellsW; ++cx)
+				{
+					const int x0 = (std::max)(active.x0, cx * cellPx);
+					const int x1 = (std::min)(active.x1, (cx + 1) * cellPx);
+					if (x1 <= x0) continue;
+					const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
+					if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u)
+						continue;
+					if (BokehFineRuleActive(cfg_) && cellBokehFocusConf[cIdx] <= kEngineNumFloor)
+						continue;
+
+					double ownGrainEnergy = 0.0;
+					double covGd = 0.0, varD = 0.0;
+					size_t cnt = 0;
+					for (int y = y0; y < y1; ++y)
+					{
+						for (int x = x0; x < x1; ++x)
+						{
+							const double og = ownGrain.at(x, y);
+							const double dv = deltaPlane.at(x, y);
+							ownGrainEnergy += og * og;
+							covGd += og * dv;
+							varD += dv * dv;
+							++cnt;
+						}
+					}
+					if (cnt == 0 || covGd <= 0.0 || varD <= kEngineNumFloor)
+						continue;
+					const double invC = 1.0 / static_cast<double>(cnt);
+					const double meanVarG = ownGrainEnergy * invC;
+					const double meanVarD = varD * invC;
+					const double meanCovGd = covGd * invC;
+					if (meanVarG > 2.0 * baseQuantVar && meanVarD > kEngineNumFloor)
+					{
+						const double nEffH = EffectiveSamplesForBand(2, static_cast<double>(cnt), effTopSigma);
+						const double rMin = (std::min)(0.5, std::sqrt(kHuberKneeSq) / std::sqrt(nEffH));
+						const double corr = meanCovGd / std::sqrt(meanVarG * meanVarD);
+						const double cohGate = SmoothstepC1(rMin, 2.0 * rMin, corr);
+						const double projScale = (cohGate > 0.0) ? (RampMath::Clamp01(meanCovGd / meanVarD) * cohGate) : 0.0;
+						if (projScale > kEngineNumFloor)
+						{
+							cellProjScale[cIdx] = projScale;
+							anyLever3Sub = true;
+							for (int y = y0; y < y1; ++y)
+								for (int x = x0; x < x1; ++x)
+									candOut.at(x, y) -= projScale * deltaPlane.at(x, y);
+						}
+					}
+				}
+			}
+			if (anyLever3Sub)
+				outFullBands = DecomposeActiveBands(candOut, active, nullptr, false, effTopSigma);
+		}
 
 		std::vector<double> cellAddBackFrac(numCells, 0.0);
 		std::vector<uint8_t> guardNonFiniteSource(numCells, 0u); // P-TD C7: cells whose f came from non-finite statistics
@@ -4118,32 +4183,8 @@ namespace TdV2
 				if (cnt == 0) continue;
 				const double invC = 1.0 / static_cast<double>(cnt);
 
-				// Pass 5 (Lever 3): Temporal-coherent ownGrain overshoot de-duplication.
-				// Genuine random or leaked film grain has E[ownGrain * delta] <= 0 (so projScale == 0.0 bit-exact!).
-				// Only when single-frame GrainSplit over-stripped temporally-coherent valley detail into ownGrain
-				// (covGD > 0 and correlation exceeds 3-sigma rMin = min(0.5, 3/sqrt(N_eff_H))) do we subtract the
-				// statistically proven redundant positive projection along delta (never touching candClean/carryClean).
-				double projScale = 0.0;
-				if (splitActive && covGd > 0.0 && varD > kEngineNumFloor)
-				{
-					const double meanVarG = ownGrainEnergy * invC;
-					const double meanVarD = varD * invC;
-					const double meanCovGd = covGd * invC;
-					if (meanVarG > 2.0 * baseQuantVar && meanVarD > kEngineNumFloor)
-					{
-						const double nEffH = EffectiveSamplesForBand(2, static_cast<double>(cnt), effTopSigma);
-						const double rMin = (std::min)(0.5, std::sqrt(kHuberKneeSq) / std::sqrt(nEffH));
-						const double corr = meanCovGd / std::sqrt(meanVarG * meanVarD);
-						const double cohGate = SmoothstepC1(rMin, 2.0 * rMin, corr);
-						projScale = (cohGate > 0.0) ? (RampMath::Clamp01(meanCovGd / meanVarD) * cohGate) : 0.0;
-						if (projScale > kEngineNumFloor)
-						{
-							for (int y = y0; y < y1; ++y)
-								for (int x = x0; x < x1; ++x)
-									candOut.at(x, y) -= projScale * deltaPlane.at(x, y);
-						}
-					}
-				}
+				// Pass 5 (Lever 3) already ran before outFullBands decomposition above; reuse its cell projScale.
+				const double projScale = cellProjScale[cIdx];
 
 				if (splitActive && ownGrainEnergy * invC <= kEngineNumFloor && cellRetainedGrain[cIdx] <= kEngineNumFloor)
 					continue;

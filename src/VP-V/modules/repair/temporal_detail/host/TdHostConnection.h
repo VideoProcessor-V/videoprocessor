@@ -191,6 +191,7 @@ namespace TdV2
 			// Stage 4: live picture-pass & UnifiedHorizonLadder inputs.
 			bool picturePassConnected = true;
 			VpSkeleton::Admission::LatencyMode latencyMode = VpSkeleton::Admission::LatencyMode::Standard;
+			bool hasLatencyModeOverride = false;
 			bool tdGamesMode = false;
 			bool spareBudgetShort = false;
 			bool farthestDerivativeMissing = false;

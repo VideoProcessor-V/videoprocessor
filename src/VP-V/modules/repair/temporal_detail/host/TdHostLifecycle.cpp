@@ -280,7 +280,7 @@ namespace TdV2
 	{
 		if (gpu != nullptr && retiredGpu_)
 		{
-			retiredGpu_->ReleaseAll(gpu, nullptr);
+			retiredGpu_->ReleaseAll(gpu, this);
 			retiredGpu_.reset();
 		}
 		if (gpu_)
@@ -289,13 +289,20 @@ namespace TdV2
 			{
 				gpu_->UnbindSpare();
 				gpu_->WithdrawScratchArenaExtra(this);
-				if (gpu_->vramDeclared)
-				{
-					VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserTemporalDetail);
-					gpu_->vramDeclared = false;
-				}
 				if (retiredGpu_)
-					retiredGpu_->ReleaseAll(nullptr, nullptr);
+				{
+					if (retiredGpu_->ownerGpu == gpu_->ownerGpu)
+					{
+						retiredGpu_->ReleaseAll(gpu_->ownerGpu, this);
+						retiredGpu_.reset();
+					}
+					else
+					{
+						// Retain retiredGpu_ rather than dropping live handles without its owner pl_gpu.
+						return;
+					}
+				}
+				// Keep kUserTemporalDetail VramUsers accounting active while retiredGpu_ holds VRAM.
 				retiredGpu_ = std::move(gpu_);
 			}
 			else
@@ -304,7 +311,7 @@ namespace TdV2
 				gpu_.reset();
 			}
 		}
-		else
+		else if (!retiredGpu_)
 		{
 			VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserTemporalDetail);
 			VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserScratchArenaExtra);
@@ -486,8 +493,56 @@ namespace TdV2
 		flags |= (faceDeclared_ ? 1ull : 0ull) << 18;
 		flags |= (lastConfig_.enableBandDependentPool ? 1ull : 0ull) << 19;
 		flags |= (lastConfig_.enableEmpiricalBayesShrinkage ? 1ull : 0ull) << 20;
+		flags |= (lastConfig_.enableAqStepScaling ? 1ull : 0ull) << 21;
+		flags |= (lastConfig_.enableLongAnchor ? 1ull : 0ull) << 22;
+		flags |= (lastConfig_.enableGpuCounterSummary ? 1ull : 0ull) << 23;
+		flags |= (lastConfig_.enablePerCornerHuber ? 1ull : 0ull) << 24;
+		flags |= (lastConfig_.enablePhaseATileEarlyOut ? 1ull : 0ull) << 25;
+		flags |= (lastConfig_.disableBandRingAt4k ? 1ull : 0ull) << 26;
+		flags |= (lastConfig_.enableCheckerboardCellStats ? 1ull : 0ull) << 27;
+		flags |= (lastConfig_.enableBilinearHardwareWarp ? 1ull : 0ull) << 28;
+		flags |= (lastConfig_.enableAuto4k60SingleRef ? 1ull : 0ull) << 29;
+		flags |= (lastConfig_.enableAuto4k60LmOnly ? 1ull : 0ull) << 30;
+		flags |= (lastConfig_.enableBimodalWarpSelector ? 1ull : 0ull) << 31;
+		flags |= (lastConfig_.enableMotionDecoupledDiagC ? 1ull : 0ull) << 32;
+		flags |= (lastConfig_.enableAnalyticEnvelopeHuber ? 1ull : 0ull) << 33;
+		flags |= (lastConfig_.enableBicubicRealTimeWarp ? 1ull : 0ull) << 34;
+		flags |= (lastConfig_.enableEdgeAdaptiveKappa ? 1ull : 0ull) << 35;
+		flags |= (lastConfig_.enableIsoContourNeighborhoodClamp ? 1ull : 0ull) << 36;
+		flags |= (lastConfig_.enableSoftFaceGate ? 1ull : 0ull) << 37;
+		flags |= (lastConfig_.enableCoarseAnchoredFocusGuard ? 1ull : 0ull) << 38;
+		flags |= (lastConfig_.enableRoleAdaptiveK ? 1ull : 0ull) << 39;
+		flags |= (lastConfig_.enableCoverageAdaptiveK ? 1ull : 0ull) << 40;
+		flags |= (lastConfig_.enableForensicGopPeakV2 ? 1ull : 0ull) << 41;
+		flags |= (lastConfig_.enablePeakV2SkipGrainFreeze ? 1ull : 0ull) << 42;
+		flags |= (lastConfig_.enablePeakV2AcSparsity ? 1ull : 0ull) << 43;
+		flags |= (lastConfig_.enablePeakV2InnovationBidir ? 1ull : 0ull) << 44;
+		flags |= (lastConfig_.enablePeakV2CadenceLock ? 1ull : 0ull) << 45;
+		flags |= (lastConfig_.enableDpbDetailBankV2 ? 1ull : 0ull) << 46;
+		flags |= (lastConfig_.enableDpbHomographyTracking ? 1ull : 0ull) << 47;
+		flags |= (lastConfig_.enableDpbKalmanAccum ? 1ull : 0ull) << 48;
+		flags |= (lastConfig_.enableDpbAgreementVoter ? 1ull : 0ull) << 49;
+		flags |= (lastConfig_.enableDpbNeighborhoodEnvelopeClamp ? 1ull : 0ull) << 50;
+		flags |= (lastConfig_.enableHalfResLowBandSplit ? 1ull : 0ull) << 51;
+		flags |= (lastConfig_.skipFineBandInBokeh ? 1ull : 0ull) << 52;
+		flags |= (lastConfig_.enableFocusStandInFeed ? 1ull : 0ull) << 53;
+		flags |= (lastConfig_.realTimeLmOnly ? 1ull : 0ull) << 54;
+		flags |= (lastConfig_.enableTrajectoryMotionDilation ? 1ull : 0ull) << 55;
+		flags |= (lastConfig_.enableActiveCornerHuberRenorm ? 1ull : 0ull) << 56;
+		flags |= (lastConfig_.enableEvidenceMotionGate ? 1ull : 0ull) << 57;
+		flags |= (lastConfig_.enableAsymmetricBlindC ? 1ull : 0ull) << 58;
+		flags |= (lastConfig_.enableFocusMapBokehGate ? 1ull : 0ull) << 59;
+		flags |= (lastRuntimeSettings_.gamesMode ? 1ull : 0ull) << 60;
 		mix(flags);
 		mix(static_cast<uint64_t>(lastConfig_.momentPoolRadiusCells));
+		mix(static_cast<uint64_t>(lastConfig_.cellProjIterations));
+		mix(static_cast<uint64_t>(lastConfig_.grainCellPx));
+		mix(static_cast<uint64_t>(lastConfig_.maxBackRefs));
+		mix(static_cast<uint64_t>(lastConfig_.maxAheadRefs));
+		mix(static_cast<uint64_t>(lastConfig_.aheadCeiling));
+		mix(static_cast<uint64_t>(lastConfig_.maxAnchorAgeFrames));
+		mix(static_cast<uint64_t>(lastConfig_.maxDpbBankAgeFrames));
+		mixDouble(lastConfig_.sourceHz);
 		mix(static_cast<uint64_t>(effectiveTier_));
 		return h;
 	}
@@ -577,10 +632,11 @@ namespace TdV2
 		if (snapshot_.engineRequested)
 			PublishHostLiveSnapshot(snapshot_.snapshot);
 
-		const VpSkeleton::Admission::LatencyMode effLatencyMode =
-			(f.latencyMode != VpSkeleton::Admission::LatencyMode::Standard)
+		const VpSkeleton::Admission::LatencyMode effLatencyMode = f.hasLatencyModeOverride
 			? f.latencyMode
-			: (f.settings != nullptr ? f.settings->latencyMode : f.latencyMode);
+			: ((f.latencyMode != VpSkeleton::Admission::LatencyMode::Standard)
+				? f.latencyMode
+				: (f.settings != nullptr ? f.settings->latencyMode : f.latencyMode));
 		const bool effBackwardOnly = f.backwardOnly ||
 			(effLatencyMode == VpSkeleton::Admission::LatencyMode::Games);
 		const int activeAhead = static_cast<int>(aheadDeclared_);
@@ -644,10 +700,11 @@ namespace TdV2
 			rs.lookaheadFrames = ClampLookaheadFrames(f.lookaheadFrames);
 		const Config config = BuildTdV2Config(rs, f.originalPathway);   // Original -> Mode::Off
 		const TdDependencyActivation dep = ResolveTdDependencies(rs, f.originalPathway, true);
-		const VpSkeleton::Admission::LatencyMode effLatencyMode =
-			(f.latencyMode != VpSkeleton::Admission::LatencyMode::Standard)
+		const VpSkeleton::Admission::LatencyMode effLatencyMode = f.hasLatencyModeOverride
 			? f.latencyMode
-			: (f.settings != nullptr ? f.settings->latencyMode : f.latencyMode);
+			: ((f.latencyMode != VpSkeleton::Admission::LatencyMode::Standard)
+				? f.latencyMode
+				: (f.settings != nullptr ? f.settings->latencyMode : f.latencyMode));
 		const bool effTdGamesMode = f.tdGamesMode || rs.gamesMode;
 		const bool effBackwardOnly = f.backwardOnly ||
 			(effLatencyMode == VpSkeleton::Admission::LatencyMode::Games);

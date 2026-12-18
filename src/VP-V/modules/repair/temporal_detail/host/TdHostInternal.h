@@ -808,12 +808,14 @@ namespace TdV2
 			}
 		}
 
-		void EnsureDeviceMatch(pl_gpu gpu, const void* vramOwner)
+		bool EnsureDeviceMatch(pl_gpu gpu, const void* vramOwner)
 		{
+			(void)vramOwner;
 			if (ownerGpu != nullptr && ownerGpu != gpu)
-				ReleaseAll(nullptr, vramOwner);
+				return false;
 			ownerGpu = gpu;
 			arenaBackend.gpu = gpu;
+			return true;
 		}
 
 		int reservedCellPx = 0;

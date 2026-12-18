@@ -275,7 +275,7 @@ namespace TdV2
 
 		if (!boolRebaseOnly)
 		{
-			if (!gpu_->EnsureArenaReserved(gpu, effW, effH, allowChromaArm ? effCW : 0, allowChromaArm ? effCH : 0, delivFmt, codedSub, cfg, this, omitChromaArenaForTest_))
+			if (!gpu_->EnsureArenaReserved(gpu, w, h, allowChromaArm ? cw : 0, allowChromaArm ? ch : 0, delivFmt, codedSub, cfg, this, omitChromaArenaForTest_))
 			{
 				standIns_.Engage(StandInKind::GpuScratchShortage, "ScratchArena reservation refused");
 				if (syncFallback)
@@ -1363,8 +1363,13 @@ namespace TdV2
 			lcPub.wiredToLiveRenderer = true;
 			lcPub.picturePassConnected = true;
 			lcPub.lateCarried = true;
+			lcPub.mapsValid = false;
 			lcPub.deltaValid = true;
 			lcPub.blocksValid = true;
+			lcPub.memoryValid = false;
+			lcPub.anchorPassValid = false;
+			lcPub.anchorRefsValid = false;
+			lcPub.trailValid = false;
 			lcPub.refinedFieldValid = true;
 			lastProductInputs_ = lcPub;
 			snapshot_ = BuildLiveTdProductSnapshot(lcPub);
@@ -1793,18 +1798,28 @@ namespace TdV2
 					++totalDispatches;
 					pl_tex prevUvTex = nullptr;
 					uint64_t prevUvSeq = 0;
+					pl_tex nextUvTex = nullptr;
+					uint64_t nextUvSeq = 0;
+					const bool allowFwdUv = !horizonDecision_.backwardOnly && horizonDecision_.activeLeadE > 0;
 					if (!perPictureOnly)
 					{
 						for (const LiveGpuRuntime::ChromaHistSlot& chs : gpu_->chromaHist)
 						{
-							if (chs.valid && chs.seq + 1u == seq && chs.cw == cw && chs.ch == ch &&
+							const bool compat = chs.valid && chs.cw == cw && chs.ch == ch &&
 								chs.sourceBits == cfg.sourceBits && chs.isNorm16 == useNative16C &&
 								chs.isAffine == chCleanAffine && chs.lumaActive == effActiveAr &&
-								std::fabs(chs.codeScale - chInCodeScale) <= 1e-4 && chs.uvTex != nullptr)
+								std::fabs(chs.codeScale - chInCodeScale) <= 1e-4 && chs.uvTex != nullptr;
+							if (!compat)
+								continue;
+							if (prevUvTex == nullptr && chs.seq + 1u == seq)
 							{
 								prevUvTex = chs.uvTex;
 								prevUvSeq = chs.seq;
-								break;
+							}
+							else if (allowFwdUv && nextUvTex == nullptr && chs.seq == seq + 1u)
+							{
+								nextUvTex = chs.uvTex;
+								nextUvSeq = chs.seq;
 							}
 						}
 					}
@@ -1920,6 +1935,9 @@ namespace TdV2
 						ci.prevPeak.cameraHomography = prevCamH;
 						ci.prevPeak.hasCameraHomography = true;
 					}
+					ci.nextPeak.cleanUvTex = nextUvTex;
+					if (nextUvTex != nullptr)
+						ci.nextPeak.SetCleanSeq(nextUvSeq);
 					if (nextCamH.valid)
 					{
 						ci.nextPeak.cameraHomography = nextCamH;
@@ -2072,10 +2090,18 @@ namespace TdV2
 			pubIn.originalPathway = false;
 			pubIn.wiredToLiveRenderer = true;
 			pubIn.picturePassConnected = true;
-			pubIn.mapsValid = true;
+			const int pubLumaK = (go.lumaActiveRefCount > 0)
+				? go.lumaActiveRefCount
+				: ((go.activeRefCount > 0u) ? gpu_->lumaEngine.LastLumaActiveRefCount() : 0);
+			const bool pubHasFreshLumaExports = (pubLumaK > 0);
+			pubIn.mapsValid = pubHasFreshLumaExports &&
+				(go.lumaCellWeightsTex != nullptr || gpu_->lumaEngine.LastLumaCellWeightsTex() != nullptr);
 			pubIn.deltaValid = true;
 			pubIn.blocksValid = true;
 			pubIn.memoryValid = gpu_->lumaEngine.HasCarry();
+			pubIn.anchorPassValid = gi.isConfirmedPeak;
+			pubIn.anchorRefsValid = hasMultiHopCarryH || (go.activeRefCount > 0u);
+			pubIn.trailValid = (gpu_->lastActiveRefs > 0u) || pubHasFreshLumaExports;
 			pubIn.refinedFieldValid = hasPrevMotion || hasNextMotion || prevCamH.valid || nextCamH.valid;
 			lastProductInputs_ = pubIn;
 			snapshot_ = BuildLiveTdProductSnapshot(pubIn);

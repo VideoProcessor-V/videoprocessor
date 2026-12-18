@@ -132,6 +132,12 @@ namespace LightLevel
 			const double rawSigma = (std::isfinite(sigmaPx) && safeB > 0) ? (sigmaPx / static_cast<double>(safeB)) : 0.25;
 			k.sigmaBlocks = (std::max)(rawSigma, 0.25);
 			const int maxR = (std::max)(p.maxRadiusBlocks, 1);
+			if (std::isinf(p.kernelRadiusSigmas) && p.kernelRadiusSigmas > 0.0)
+			{
+				k.radius = maxR;
+				k.capped = true;
+				return k;
+			}
 			const double rawR = (std::isfinite(p.kernelRadiusSigmas) && p.kernelRadiusSigmas > 0.0)
 				? std::ceil(p.kernelRadiusSigmas * k.sigmaBlocks) : 1.0;
 			int radius = 1;

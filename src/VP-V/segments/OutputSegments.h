@@ -278,7 +278,10 @@ namespace OutputSegments
 		std::vector<FallbackCatalog::Decision> fallbacks;
 		std::string logState;
 	};
-	PipelineSlotsPlan BuildPipelineSlotsPlan(const ::VpvRenderer::Fields& settings);
+	PipelineSlotsPlan BuildPipelineSlotsPlan(
+	const ::VpvRenderer::Fields& settings,
+	bool effectiveLowLatency = false,
+	int queueAheadCapacity = 0);
 	void OrderSlotHooksInPlace(std::vector<const pl_hook*>& frameHooks,
 		const std::vector<std::pair<const pl_hook*, PipelineSlots::Id>>& frameSlotHooks,
 		const PipelineSlots::Registry& pipelineSlots);

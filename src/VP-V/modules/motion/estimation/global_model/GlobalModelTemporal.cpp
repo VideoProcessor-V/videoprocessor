@@ -170,7 +170,7 @@ namespace CameraModel
 			if (m_records[i].seq == seq) { centre = &m_records[i]; break; }
 		if (!centre || !centre->valid || !ReasonUsable(centre->reason)) return false;
 		if (m_lag == 0) { out = centre->params; return true; }
-		if (!(centre->pairSeconds > 0)) return false;
+		if (!std::isfinite(centre->pairSeconds) || !(centre->pairSeconds > 0)) return false;
 		const uint64_t newest = m_records.back().seq;
 		const int lag = m_lag;
 
@@ -219,7 +219,7 @@ namespace CameraModel
 		const double pw = static_cast<double>(centre->picture.Width()), ph = static_cast<double>(centre->picture.Height()), diag = std::hypot(pw, ph);
 		const double thrPx = (centre->absThresholdPx > 0.0) ? centre->absThresholdPx : 0.75 * (std::max)(1.0, (std::max)(pw / 1920.0, ph / 1080.0));
 		auto diffOf = [&](const CameraMotion& r) {
-			if (!(diag > 0.0) || !(r.pairSeconds > 0.0)) return 0.0;
+			if (!(diag > 0.0) || !std::isfinite(r.pairSeconds) || !(r.pairSeconds > 0.0)) return 0.0;
 			const Params sc = (std::fabs(r.pairSeconds - sec) <= 1e-12 * sec) ? r.params : TimeScale(r.params, sec / r.pairSeconds, r.picture);
 			return MaxCornerDifference(centre->params, sc, centre->picture) * diag;
 		};
@@ -249,7 +249,7 @@ namespace CameraModel
 			for (size_t i = 0; i < window.size(); ++i)
 			{
 				const CameraMotion& r = *window[i].rec;
-				if (!(r.pairSeconds > 0.0)) continue;
+				if (!std::isfinite(r.pairSeconds) || !(r.pairSeconds > 0.0)) continue;
 				SimilarityRates rt; if (!ToSimilarity(r.params, r.picture, r.pairSeconds, rt)) rt = r.rates;
 				const double w = window[i].w;
 				sum[0] += w * rt.logScale;
@@ -288,7 +288,7 @@ namespace CameraModel
 		for (size_t i = 0; i < window.size(); ++i)
 		{
 			const CameraMotion& r = *window[i].rec;
-			if (!(r.pairSeconds > 0)) continue;
+			if (!std::isfinite(r.pairSeconds) || !(r.pairSeconds > 0)) continue;
 			const double rw = 0.5 * r.picture.Width(), rh = 0.5 * r.picture.Height();
 			const double cx[4] = { -rw, rw, -rw, rw };
 			const double cy[4] = { -rh, -rh, rh, rh };

@@ -240,6 +240,7 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 		double pixelBoundKappa = kPixelBoundKappaDefault;
 		int cellPx = kCanonicalBlockPx;
 		double curCleanCodeScale = 1.0; // F2: 1.0 for R32F codes, 1/nativeCuY for R16 UNORM bridge
+		bool curCleanCodeAffine = true; // Set false when curCleanCodeScale is pure-multiplicative (TD_IN_CODE_NO_ZERO)
 		int sourceBits = 0; // PROD-05: 0 = inherit OnOnTimeFrameGpu / default 10-bit; 8..16 scales R16 span by DepthScale(bits)
 	};
 
@@ -415,7 +416,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			StandInRegistry* standIns = nullptr,
 			double curCleanCodeScale = 1.0,
 			int sourceBits = 10,
-			const ActiveRect& onTimeActive = ActiveRect{})
+			const ActiveRect& onTimeActive = ActiveRect{},
+			bool curCleanCodeAffine = true)
 		{
 			if (!gpu || !dispatch || !curDeltaTex || !curCleanTex)
 				return false;
@@ -443,6 +445,7 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			std::string scaleDefs = BuildScaleDefinesForBits(effSourceBits);
 			const std::string hdr = Detail::StaticGeomDefines(w, h, cw, ch, kCanonicalBlockPx) +
 				scaleDefs +
+				(!curCleanCodeAffine ? VpvGpu::DefineInt("TD_IN_CODE_NO_ZERO", 1) : std::string()) +
 				Shaders::kCoreHelpers + LateCarryShaders::kPassLateCarryPackHelpers;
 			float uCleanScale = (std::isfinite(curCleanCodeScale) && curCleanCodeScale > 0.0)
 				? static_cast<float>(curCleanCodeScale)
@@ -741,6 +744,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			const int effSourceBits = (in.sourceBits >= 8 && in.sourceBits <= 16) ? in.sourceBits : fallbackBits;
 			std::string scaleDefs = BuildScaleDefinesForBits(effSourceBits);
 			hdr += scaleDefs;
+			if (!in.curCleanCodeAffine)
+				hdr += VpvGpu::DefineInt("TD_IN_CODE_NO_ZERO", 1);
 			if (foTex != nullptr)
 				hdr += "#define TD_LC_HAS_FO_MASK 1\n";
 			hdr += Shaders::kCoreHelpers;

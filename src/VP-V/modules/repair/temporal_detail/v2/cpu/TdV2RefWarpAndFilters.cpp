@@ -34,7 +34,8 @@ namespace TdV2
 		WarpDiagnostics diag;
 		const int w = refClean.w;
 		const int h = refClean.h;
-		outWarped = fallbackClean;
+		const bool fallbackMatches = (fallbackClean.w == w && fallbackClean.h == h);
+		outWarped = fallbackMatches ? fallbackClean : TdV2Plane(w, h, 0.0);
 		outValid.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0u);
 
 		const ActiveRect ar = active.ClampedTo(w, h);
@@ -58,7 +59,7 @@ namespace TdV2
 			{
 				if (!std::isfinite(safeRef.at(x, y)))
 				{
-					safeRef.at(x, y) = fallbackClean.at(x, y);
+					safeRef.at(x, y) = fallbackMatches ? fallbackClean.at(x, y) : 0.0;
 					refFinite[static_cast<size_t>(y) * w + x] = 0u;
 					++diag.nonFinitePixels;
 				}
@@ -912,7 +913,8 @@ namespace TdV2
 		double diff,
 		double cleanY,
 		double quantSigmaFloor,
-		bool enableHuber)
+		bool enableHuber,
+		int sourceBits)
 	{
 		if (cellWeights == nullptr || cellMeanY == nullptr || cellStdY == nullptr ||
 		    (enableHuber && cellDiagC == nullptr) ||
@@ -956,7 +958,8 @@ namespace TdV2
 		const double s01 = (1.0 - tx) * ty;
 		const double s11 = tx * ty;
 
-		const double baseQuantSigma = std::sqrt((kDefaultStepPriorLsb * kDefaultStepPriorLsb) / 12.0);
+		const double scaledStep = kDefaultStepPriorLsb * DepthScale(sourceBits);
+		const double baseQuantSigma = std::sqrt((scaledStep * scaledStep) / 12.0);
 		const double effQuantFloor = (std::isfinite(quantSigmaFloor) && quantSigmaFloor > 0.0)
 			? quantSigmaFloor
 			: baseQuantSigma;
