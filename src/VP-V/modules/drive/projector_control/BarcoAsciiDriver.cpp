@@ -469,11 +469,23 @@ namespace LedDrive
 
 	bool BarcoAsciiDriver::Open(std::string& error)
 	{
+		{
+			std::lock_guard<std::mutex> stateGuard(stateMutex);
+			if (shuttingDown)
+			{
+				error = "cancelled before projector open";
+				return false;
+			}
+		}
 		Close();
 		{
 			std::lock_guard<std::mutex> stateGuard(stateMutex);
+			if (shuttingDown)
+			{
+				error = "cancelled before projector open";
+				return false;
+			}
 			stopping = false;
-			shuttingDown = false;
 			framingDowngraded = false;   // GEM-192
 			portLinkLost = false;
 			portWriteFailures = 0;
@@ -549,20 +561,28 @@ namespace LedDrive
 				state.contrast = contrast;
 			}
 		}
+		bool abortBeforeStart = false;
 		{
 			std::lock_guard<std::mutex> guard(stateMutex);
 			if (stopping || shuttingDown)
 			{
-				std::lock_guard<std::timed_mutex> portGuard(portMutex);
-				if (port) port->Close();
-				error = "cancelled during projector open";
-				return false;
+				abortBeforeStart = true;
 			}
-			pendingLight = -1;
-			pendingContrast = -1;
-			scriptLight = -1;      // audit 2026-10-16
-			scriptContrast = -1;
-			opened = true;
+			else
+			{
+				pendingLight = -1;
+				pendingContrast = -1;
+				scriptLight = -1;      // audit 2026-10-16
+				scriptContrast = -1;
+				opened = true;
+			}
+		}
+		if (abortBeforeStart)
+		{
+			std::lock_guard<std::timed_mutex> portGuard(portMutex);
+			if (port) port->Close();
+			error = "cancelled during projector open";
+			return false;
 		}
 		worker = std::thread(&BarcoAsciiDriver::Worker, this);
 		const LightRange reported = QueryLightRange();

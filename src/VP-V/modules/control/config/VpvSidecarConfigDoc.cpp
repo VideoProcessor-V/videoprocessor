@@ -532,7 +532,8 @@ namespace Vpv
 			}
 			if (!swapped)
 			{
-				if (!backupPath.empty() && destExists)
+				const bool alreadyMovedToBackup = (swapErr == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) && !backupPath.empty();
+				if (!backupPath.empty() && destExists && !alreadyMovedToBackup)
 				{
 					if (!CopyFileW(doc.path.c_str(), backupPath.c_str(), FALSE))
 					{
@@ -547,7 +548,11 @@ namespace Vpv
 					doc.path.c_str(),
 					MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
 				if (!swapped)
+				{
 					swapErr = GetLastError();
+					if (alreadyMovedToBackup)
+						(void)MoveFileExW(backupPath.c_str(), doc.path.c_str(), MOVEFILE_WRITE_THROUGH);
+				}
 			}
 			if (!swapped)
 			{

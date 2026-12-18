@@ -196,8 +196,9 @@ void VpvRpcSidecarServer::Stop()
 	}
 	if (clientToClose != static_cast<uintptr_t>(-1))
 	{
+		// Only shutdown() here so Winsock never recycles the numeric SOCKET handle
+		// while worker_ is still inside HandleClient(); Run() owns closesocket().
 		shutdown(static_cast<SOCKET>(clientToClose), SD_BOTH);
-		closesocket(static_cast<SOCKET>(clientToClose));
 	}
 	if (worker_.joinable())
 		worker_.join();

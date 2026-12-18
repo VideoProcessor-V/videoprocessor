@@ -140,7 +140,7 @@ namespace VpEarlyUpload
 						lk.lock();
 						continue;
 					}
-					if (activeOwner_ == target && thread_.get_id() != std::this_thread::get_id())
+					if (activeOwner_ == target && workerTid_ != std::this_thread::get_id() && thread_.get_id() != std::this_thread::get_id())
 					{
 						idleCv_.wait(lk, [this, target]() { return activeOwner_ != target; });
 						continue;
@@ -157,7 +157,7 @@ namespace VpEarlyUpload
 		void WaitIdle() noexcept
 		{
 			std::unique_lock<std::mutex> lk(mu_);
-			if (thread_.get_id() == std::this_thread::get_id())
+			if (workerTid_ == std::this_thread::get_id() || thread_.get_id() == std::this_thread::get_id())
 				return;
 			idleCv_.wait(lk, [this]() { return (queue_.empty() && activeOwner_ == nullptr && !busy_) || !running_; });
 		}
@@ -175,9 +175,11 @@ namespace VpEarlyUpload
 					stopping_ = true;
 					purged.swap(queue_);
 					workCv_.notify_all();
-					if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id())
+					const bool onWorker = (workerTid_ == std::this_thread::get_id()) ||
+						(thread_.get_id() == std::this_thread::get_id());
+					if (thread_.joinable() && !onWorker)
 						toJoin = std::move(thread_);
-					else if (running_ && thread_.get_id() != std::this_thread::get_id())
+					else if (running_ && !onWorker)
 						idleCv_.wait(lk, [this]() { return !running_; });
 				}
 				if (cancelJob_)
@@ -225,6 +227,7 @@ namespace VpEarlyUpload
 		void Loop() noexcept
 		{
 			std::unique_lock<std::mutex> lk(mu_);
+			workerTid_ = std::this_thread::get_id();
 			for (;;)
 			{
 				workCv_.wait(lk, [this]() { return !queue_.empty() || stopping_; });
@@ -233,6 +236,7 @@ namespace VpEarlyUpload
 					activeOwner_ = nullptr;
 					busy_ = false;
 					running_ = false;
+					workerTid_ = std::thread::id{};
 					idleCv_.notify_all();
 					return;
 				}
@@ -245,11 +249,13 @@ namespace VpEarlyUpload
 				lk.unlock();
 				if (runJob_)
 					runJob_(job);
-				job = JobT{};
 				lk.lock();
 				activeOwner_ = nullptr;
 				busy_ = false;
 				idleCv_.notify_all();
+				lk.unlock();
+				job = JobT{};
+				lk.lock();
 			}
 		}
 
@@ -264,6 +270,7 @@ namespace VpEarlyUpload
 		std::deque<JobT> queue_;
 		const void* activeOwner_ = nullptr;
 		std::thread thread_;
+		std::thread::id workerTid_{};
 		uint64_t spawnCount_ = 0;
 		bool busy_ = false;
 		bool running_ = false;

@@ -590,26 +590,7 @@ namespace VpvHostInternal
 			if (len > 0 && len < dllPathBuf.size() - 1u)
 			{
 				const std::wstring dllFileW(dllPathBuf.data(), len);
-				wchar_t shortDll[MAX_PATH * 4] = {};
-				const DWORD shortLen = GetShortPathNameW(dllFileW.c_str(), shortDll, ARRAYSIZE(shortDll));
-				BOOL usedDefault = FALSE;
-				const std::wstring& anchorSourceW = (shortLen > 0 && shortLen < ARRAYSIZE(shortDll))
-					? std::wstring(shortDll, shortLen) : dllFileW;
-				const int acpLen = WideCharToMultiByte(
-					CP_ACP, WC_NO_BEST_FIT_CHARS, anchorSourceW.data(), static_cast<int>(anchorSourceW.size()),
-					nullptr, 0, nullptr, &usedDefault);
-				std::string dllFile;
-				if (acpLen > 0 && !usedDefault)
-				{
-					dllFile.resize(static_cast<size_t>(acpLen), '\0');
-					WideCharToMultiByte(
-						CP_ACP, WC_NO_BEST_FIT_CHARS, anchorSourceW.data(), static_cast<int>(anchorSourceW.size()),
-						&dllFile[0], acpLen, nullptr, &usedDefault);
-				}
-				else
-				{
-					dllFile = EncodeWidePathToUtf8(dllFileW);
-				}
+				const std::string dllFile = EncodeWidePathToUtf8(dllFileW);
 				std::string fallbackSource;
 				std::string fallbackResolved;
 				std::string fallbackReason;

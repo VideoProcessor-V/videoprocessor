@@ -60,8 +60,8 @@ Counts: R 34, X 3, N 1, NP 35.
 | **edge_map** edge_map | L-B5 | EdgeMapFill.h | P13 | R | EdgeMapFill.h:116; EdgeMapFill.h:189 |
 | **face.mask** face.mask | - | FaceMaskFill.h | (no inputs) | - | |
 | **rebased_planes** rebased_planes | - | RebaseOwnerFills.cpp | (no inputs) | - | |
-| **P10g** grain.level | L-B2 | GrainLevelGpu.h | P10 | R | GrainLevelGpu.h:1004 |
-|  |  |  | P13 | R | GrainLevelGpu.h:960 |
+| **P10g** grain.level | L-B2 | GrainLevelGpu.h | P10 | R | GrainLevelGpu.h:1005 |
+|  |  |  | P13 | R | GrainLevelGpu.h:961 |
 | **P7g** p7g_camera_guide | L-B6 | GuideLaneJob.cpp<br>GuidanceScheduler.cpp<br>GuidanceContext.h<br>CameraExtension.cpp | P7 | R | GuideLaneJob.cpp:16; GuideLaneJob.cpp:17 / camera(N) and its on-time verdict come from the P7 slot (CameraLink::ReadP7Slot / OnTimeVerdictOfSlot): GuidanceScheduler JudgeSlot / ReadP7Reason, GuideLaneJob::OnFitDone, the GuidanceContext.h provider |
 |  |  |  | P4 | R | CameraExtension.cpp:239; CameraExtension.cpp:245 / P4 scene facts through the scene product (SceneGroupOf on the render thread, AcquireScene on the camera worker; MUST-9) |
 | **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:3581 |

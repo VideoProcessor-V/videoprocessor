@@ -239,11 +239,18 @@ namespace Vpv
 
 		std::wstring ResolveVpvConfigPathW(const std::wstring& hostConfigPath)
 		{
-			const std::wstring parent = ParentDirW(hostConfigPath);
+			std::wstring effectiveHost = hostConfigPath;
+			if (effectiveHost.empty())
+			{
+				const std::string configured = ConfigFile::GetRendererConfigurationPath();
+				if (!configured.empty())
+					effectiveHost = DecodeUtf8OrAcpPathToWide(configured);
+			}
+			const std::wstring parent = ParentDirW(effectiveHost);
 			if (!parent.empty())
 			{
-				const wchar_t sep = (hostConfigPath.find(L'/') != std::wstring::npos &&
-					hostConfigPath.find(L'\\') == std::wstring::npos) ? L'/' : L'\\';
+				const wchar_t sep = (effectiveHost.find(L'/') != std::wstring::npos &&
+					effectiveHost.find(L'\\') == std::wstring::npos) ? L'/' : L'\\';
 				return parent + sep + L"vpv.cfg";
 			}
 
