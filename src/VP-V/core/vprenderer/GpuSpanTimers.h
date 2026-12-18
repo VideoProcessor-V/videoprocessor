@@ -90,8 +90,10 @@ public:
 			}
 		}
 	}
-	// Resolve a specific Pending span by token (non-blocking if wait == false; yields until ready if wait == true).
-	// Frees the slot once resolved (or on disjoint/error). Returns true with msOut set when a valid duration resolved.
+	static constexpr int kMaxWaitSpins = kMaxAgeFrames * 64;
+
+	// Resolve a specific Pending span by token (non-blocking if wait == false; bounded yield if wait == true).
+	// Frees the slot once resolved (or on disjoint/error/age-out). Returns true with msOut set when a valid duration resolved.
 	bool PollOne(int token, bool wait, double& msOut)
 	{
 		msOut = 0.0;
@@ -107,10 +109,11 @@ public:
 		{
 			if (!q)
 				return E_FAIL;
+			int spins = 0;
 			for (;;)
 			{
 				const HRESULT hr = context->GetData(q, outData, outBytes, flags);
-				if (hr == S_FALSE && wait)
+				if (hr == S_FALSE && wait && ++spins < kMaxWaitSpins)
 				{
 					SwitchToThread();
 					continue;
@@ -118,9 +121,18 @@ public:
 				return hr;
 			}
 		};
+		auto handlePending = [&]() -> bool
+		{
+			if (++s.age > kMaxAgeFrames)
+			{
+				++dropped;
+				s.state = State::Free;
+			}
+			return false;
+		};
 		const HRESULT hrD = fetchQuery(s.disjoint, &dj, sizeof(dj));
 		if (hrD == S_FALSE)
-			return false;
+			return handlePending();
 		if (FAILED(hrD))
 		{
 			s.state = State::Free;
@@ -128,7 +140,7 @@ public:
 		}
 		const HRESULT hrB = fetchQuery(s.begin, &t0, sizeof(t0));
 		if (hrB == S_FALSE)
-			return false;
+			return handlePending();
 		if (FAILED(hrB))
 		{
 			s.state = State::Free;
@@ -136,7 +148,7 @@ public:
 		}
 		const HRESULT hrE = fetchQuery(s.end, &t1, sizeof(t1));
 		if (hrE == S_FALSE)
-			return false;
+			return handlePending();
 		s.state = State::Free;
 		if (FAILED(hrE) || dj.Disjoint || dj.Frequency == 0 || t1 < t0)
 			return false;

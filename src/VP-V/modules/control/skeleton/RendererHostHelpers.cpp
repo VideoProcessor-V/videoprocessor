@@ -602,18 +602,27 @@ namespace Vpv
 			{
 				std::lock_guard<std::mutex> lock(VpNlsHostMutex());
 				const auto it = VpNlsHostTable().find(hostKey);
-				if (it != VpNlsHostTable().end() && it->second.stagedKey == key && !it->second.stagedSource.empty())
+				if (it != VpNlsHostTable().end() && it->second.stagedKey == key)
+				{
+					if (it->second.stagedSource.empty())
+						return;
 					expanded = it->second.stagedSource;
+				}
 			}
 			if (expanded.empty())
 			{
 				std::string source;
 				std::string resolvedPath;
 				std::string reason;
-				if (!readUserShader(subFile, source, resolvedPath, reason))
+				if (!readUserShader(subFile, source, resolvedPath, reason) ||
+					!CustomHookChain::ApplyTemplates(source, templates, fixedParams, reason))
+				{
+					std::lock_guard<std::mutex> lock(VpNlsHostMutex());
+					VpNlsHostState& st = VpNlsHostTable()[hostKey];
+					st.stagedKey = key;
+					st.stagedSource.clear();
 					return;
-				if (!CustomHookChain::ApplyTemplates(source, templates, fixedParams, reason))
-					return;
+				}
 				expanded = std::move(source);
 			}
 			std::lock_guard<std::mutex> lock(VpNlsHostMutex());
@@ -642,11 +651,11 @@ namespace Vpv
 				if (billNlsShaderSource == st.lastAppliedSource)
 					billNlsShaderSource = st.savedBillSource;
 				st.sourceStaged = false;
-				st.stagedKey.clear();
-				st.stagedSource.clear();
 				st.lastAppliedSource.clear();
 				st.savedBillSource.clear();
 			}
+			st.stagedKey.clear();
+			st.stagedSource.clear();
 		}
 
 		void ForgetVpNlsHostState(const void* hostKey) noexcept

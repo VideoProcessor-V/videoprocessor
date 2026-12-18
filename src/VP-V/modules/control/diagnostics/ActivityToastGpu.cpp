@@ -99,6 +99,25 @@ namespace Vpv
 					return count;
 				}
 
+				std::atomic<uint64_t>& HostStatesGeneration()
+				{
+					static std::atomic<uint64_t> gen{ 1 };
+					return gen;
+				}
+
+				struct ThreadLocalHostCache
+				{
+					uint64_t gen = 0;
+					const void* host = nullptr;
+					std::weak_ptr<ToastState> state;
+				};
+
+				ThreadLocalHostCache& LocalHostCache()
+				{
+					thread_local ThreadLocalHostCache cache;
+					return cache;
+				}
+
 				void ReleaseAndEraseHost(const void* host)
 				{
 					if (!host)
@@ -112,6 +131,7 @@ namespace Vpv
 							state = std::move(it->second);
 							HostStates().erase(it);
 							ActiveHostCount().fetch_sub(1u, std::memory_order_release);
+							HostStatesGeneration().fetch_add(1u, std::memory_order_release);
 						}
 					}
 					if (state)
@@ -136,8 +156,16 @@ namespace Vpv
 				{
 					if (!host)
 						return nullptr;
+					const uint64_t curGen = HostStatesGeneration().load(std::memory_order_acquire);
+					ThreadLocalHostCache& cached = LocalHostCache();
+					if (cached.gen == curGen && cached.host == host)
+					{
+						if (std::shared_ptr<ToastState> hit = cached.state.lock())
+							return hit;
+					}
 					std::shared_ptr<ToastState> state;
 					bool created = false;
+					uint64_t newGen = curGen;
 					{
 						std::lock_guard<std::mutex> mapLock(HostStatesMutex());
 						auto& states = HostStates();
@@ -149,9 +177,13 @@ namespace Vpv
 							state = std::make_shared<ToastState>();
 							states.emplace(host, state);
 							ActiveHostCount().fetch_add(1u, std::memory_order_release);
+							newGen = HostStatesGeneration().fetch_add(1u, std::memory_order_release) + 1u;
 							created = true;
 						}
 					}
+					cached.gen = newGen;
+					cached.host = host;
+					cached.state = state;
 					if (created)
 						RegisterLifecycleForHost(host);
 					return state;
@@ -161,10 +193,22 @@ namespace Vpv
 				{
 					if (!host)
 						return nullptr;
+					const uint64_t curGen = HostStatesGeneration().load(std::memory_order_acquire);
+					ThreadLocalHostCache& cached = LocalHostCache();
+					if (cached.gen == curGen && cached.host == host)
+					{
+						if (std::shared_ptr<ToastState> hit = cached.state.lock())
+							return hit;
+					}
 					std::lock_guard<std::mutex> mapLock(HostStatesMutex());
 					const auto& states = HostStates();
 					const auto it = states.find(host);
-					return it != states.end() ? it->second : nullptr;
+					if (it == states.end())
+						return nullptr;
+					cached.gen = curGen;
+					cached.host = host;
+					cached.state = it->second;
+					return it->second;
 				}
 			}
 
@@ -284,6 +328,7 @@ namespace Vpv
 						state = std::move(it->second);
 						HostStates().erase(it);
 						ActiveHostCount().fetch_sub(1u, std::memory_order_release);
+						HostStatesGeneration().fetch_add(1u, std::memory_order_release);
 					}
 				}
 				if (state)

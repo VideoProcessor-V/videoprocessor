@@ -688,9 +688,10 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     // Owner 2026-12-05: auto is VP's sigma-delta too, so a fresh profile with no shader selection
     // configures the chain on its first frame (appliedTemporalDither starts empty).
     // A new user shader selection (Bill's SetConfiguredShaderSelection, recorded by the seam) reconfigures it too.
-    const std::string effectiveTemporalDither =
+    static const std::string kTemporalDitherOff = "off";
+    const std::string& effectiveTemporalDither =
         (h.vpvSettings.temporalDither == "auto" && h.activeSettings.dithering == "off")
-            ? std::string("off")
+            ? kTemporalDitherOff
             : h.vpvSettings.temporalDither;
     const auto customParams = std::atomic_load(&h.customShaderParams);
     const bool customParamsChanged =

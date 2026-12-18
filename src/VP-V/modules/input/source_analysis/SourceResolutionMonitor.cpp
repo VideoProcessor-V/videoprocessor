@@ -1623,13 +1623,22 @@ if (tile < int(tiles) && g.y < ts) {
 	void Monitor::CollectFinished(double seconds, bool bound)
 	{
 		LedDrive::NativeTexReadback* const native = Native(nativeHolder);
+		const bool isD3d11 = gpu && pl_d3d11_get(gpu) != nullptr;
 
 		// Collect finished copies (never waits: D3D11, a DO_NOT_WAIT map of the staging copy;
-		// elsewhere libplacebo's poll). A copy that reports an error (not "still drawing") is
-		// released as a failed readback, shown as the monitor's error, never kept busy forever.
+		// elsewhere libplacebo's poll). On D3D11 without native staging, never fall back to
+		// pl_buf_read (blocks for a GPU-frame stall on the render thread); fail the slot cleanly.
 		for (int i = 0; i < 2; ++i)
 		{
 			if (!busy[i]) continue;
+			if (!native && isD3d11)
+			{
+				Job done = pendingMeta[i];
+				busy[i] = false;
+				FinishSequence(done.sequence);
+				Fail("the non-blocking tile readback is unavailable", seconds);
+				continue;
+			}
 			bool nativeFailed = false;
 			if (native)
 			{

@@ -1294,11 +1294,15 @@ void VpvHostAccess::AfterRender(
 	if (originalPathway)
 		return DrainOriginalPathwayRenderThreadIfPending(h);
 	ImplState& s = VpvHostStore::ImplOf(h);
-	LARGE_INTEGER renderQpcFreq{};
-	if (s.entranceStartQpc > 0 && QueryPerformanceFrequency(&renderQpcFreq) && renderQpcFreq.QuadPart > 0)
+	static const LARGE_INTEGER kRenderQpcFreq = []() {
+		LARGE_INTEGER f{};
+		QueryPerformanceFrequency(&f);
+		return f;
+	}();
+	if (s.entranceStartQpc > 0 && kRenderQpcFreq.QuadPart > 0)
 	{
 		s.lastRenderMs = static_cast<double>(PerformanceCounterNow() - s.entranceStartQpc) * 1000.0 /
-			static_cast<double>(renderQpcFreq.QuadPart);
+			static_cast<double>(kRenderQpcFreq.QuadPart);
 	}
 	s.lastRenderLockedGeneration = frameGeneration;
 	if (retried)
@@ -1383,11 +1387,14 @@ void VpvHostAccess::AfterPresent(
 	s.dejudderExtrasSpentTime = false;
 	s.shaderCompile.Mark(s.cache, "post-render before after_present");   // L2 stage A gap mark
 
-	LARGE_INTEGER qpcFreq{};
-	QueryPerformanceFrequency(&qpcFreq);
-	const double workMs = (qpcFreq.QuadPart > 0 && s.entranceStartQpc > 0) ?
+	static const LARGE_INTEGER kPresentQpcFreq = []() {
+		LARGE_INTEGER f{};
+		QueryPerformanceFrequency(&f);
+		return f;
+	}();
+	const double workMs = (kPresentQpcFreq.QuadPart > 0 && s.entranceStartQpc > 0) ?
 		static_cast<double>(swapEndQpc - s.entranceStartQpc) * 1000.0 /
-			static_cast<double>(qpcFreq.QuadPart) :
+			static_cast<double>(kPresentQpcFreq.QuadPart) :
 		0.0;
 
 	if (rendered && submitted &&

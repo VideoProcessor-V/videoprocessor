@@ -379,41 +379,44 @@ void RawCaptureRecorder::OnFrame(const VideoFrame& frame)
 {
 	if (!Enabled())
 		return;
+	const uint64_t counter = frame.GetCounter();
 	double rate = 24.0;
+	bool needCheckFiles = false;
+	bool stopForTime = false, checkDiskRec = false, checkDiskBurst = false;
+	std::string rootForDisk;
+	double minFreeGb = 0.0;
 	{
 		std::lock_guard<std::mutex> guard(m_mutex);
 		++m_frameInState;
 		if (m_state && m_state->displayMode && m_state->displayMode->RefreshRateHz() > 0)
 			rate = m_state->displayMode->RefreshRateHz();
-	}
-	const uint64_t checkEvery = static_cast<uint64_t>((std::max)(1.0, std::floor(rate / 2.0)));
-	if (m_filesCheckedAt == 0 || frame.GetCounter() >= m_filesCheckedAt + checkEvery ||
-		frame.GetCounter() < m_filesCheckedAt)
-	{
-		CheckFiles();
-		m_filesCheckedAt = (std::max)(uint64_t(1), frame.GetCounter());
-	}
-	bool stopForTime = false, stopForDisk = false;
-	{
-		std::lock_guard<std::mutex> guard(m_mutex);
+		const uint64_t checkEvery = static_cast<uint64_t>((std::max)(1.0, std::floor(rate / 2.0)));
+		if (m_filesCheckedAt == 0 || counter >= m_filesCheckedAt + checkEvery || counter < m_filesCheckedAt)
+		{
+			needCheckFiles = true;
+			m_filesCheckedAt = (std::max)(uint64_t(1), counter);
+		}
 		if (m_continuous.load())
 		{
 			if (!m_continuousHaveStart)
 			{
 				m_continuousHaveStart = true;
-				m_continuousStartCounter = frame.GetCounter();
+				m_continuousStartCounter = counter;
 				if (m_segmentFolder.empty() || m_session.find("-rec") == std::string::npos)
 					BeginSegmentLocked("rec");
 			}
-			const uint64_t elapsedFrames = frame.GetCounter() >= m_continuousStartCounter ?
-				frame.GetCounter() - m_continuousStartCounter : 0;
+			const uint64_t elapsedFrames = counter >= m_continuousStartCounter ?
+				counter - m_continuousStartCounter : 0;
 			if (rate > 0 && static_cast<double>(elapsedFrames) / rate >= m_options.maxSeconds)
 				stopForTime = true;
 			else if (elapsedFrames % m_options.every == 0)
 			{
-				if (QueueFrameLocked(frame, "rec") && (m_segmentFrames % 48) == 1 &&
-					FreeGb(m_options.root) < m_options.minFreeGb)
-					stopForDisk = true;
+				if (QueueFrameLocked(frame, "rec") && (m_segmentFrames % 48) == 1)
+				{
+					checkDiskRec = true;
+					rootForDisk = m_options.root;
+					minFreeGb = m_options.minFreeGb;
+				}
 			}
 		}
 		else if (m_burstActive)
@@ -422,10 +425,11 @@ void RawCaptureRecorder::OnFrame(const VideoFrame& frame)
 				static_cast<int64_t>(std::llround(rate));
 			if (static_cast<int64_t>(m_frameInState) > skip)
 			{
-				if (m_burstWritten == 0 && FreeGb(m_options.root) < m_options.minFreeGb)
+				if (m_burstWritten == 0)
 				{
-					m_burstActive = false;
-					DebugLog::Log("Raw capture: burst skipped, less than %.0f GB free", m_options.minFreeGb);
+					checkDiskBurst = true;
+					rootForDisk = m_options.root;
+					minFreeGb = m_options.minFreeGb;
 				}
 				else if (QueueFrameLocked(frame, "burst") && ++m_burstWritten >= m_options.burstFrames)
 				{
@@ -436,6 +440,28 @@ void RawCaptureRecorder::OnFrame(const VideoFrame& frame)
 			}
 		}
 	}
+	if (needCheckFiles)
+		CheckFiles();
+	if (checkDiskBurst)
+	{
+		const bool lowDisk = FreeGb(rootForDisk) < minFreeGb;
+		std::lock_guard<std::mutex> guard(m_mutex);
+		if (m_burstActive && m_burstWritten == 0)
+		{
+			if (lowDisk)
+			{
+				m_burstActive = false;
+				DebugLog::Log("Raw capture: burst skipped, less than %.0f GB free", minFreeGb);
+			}
+			else if (QueueFrameLocked(frame, "burst") && ++m_burstWritten >= m_options.burstFrames)
+			{
+				m_burstActive = false;
+				DebugLog::Log("Raw capture: burst of %llu frames recorded in %s",
+					static_cast<unsigned long long>(m_burstWritten), m_segmentFolder.c_str());
+			}
+		}
+	}
+	const bool stopForDisk = checkDiskRec && (FreeGb(rootForDisk) < minFreeGb);
 	if (stopForTime)
 		Stop("time limit (VP_RAW_CAPTURE_MAX_SECONDS)");
 	else if (stopForDisk)
