@@ -611,8 +611,10 @@ namespace TdV2
 		Config cfg_;
 		bool hasCarry_ = false;
 		TdV2Plane carryClean_;
+		ActiveRect carryActive_{};
 		bool hasAnchor_ = false;
 		TdV2Plane anchorClean_;
+		ActiveRect anchorActive_{};
 		std::vector<double> anchorPrecisionCells_;
 		Homography3x3 anchorHomography_;
 		int anchorAgeFrames_ = 0;

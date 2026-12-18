@@ -193,17 +193,20 @@ namespace DitherNeed
 					m_ownerGpu = nullptr;
 				}
 				m_ownerGpu = gpu;
-				bool fresh = !m_valid;
+				bool fresh = !m_valid || m_w != a.gridW || m_h != a.gridH;
 				for (int i = 0; i < 2; ++i)
 				{
 					pl_tex before = m_tex[i];
+					const bool willRecreate = !before || before->params.w != a.gridW || before->params.h != a.gridH ||
+						before->params.format != f4 || !before->params.sampleable || !before->params.storable ||
+						before->params.host_readable != m_hostReadable;
 					if (!EnsureState(gpu, m_tex[i], a.gridW, a.gridH, f4))
 					{
 						Invalidate();
 						m_error = "dither need: no rgba32f storage texture";
 						return false;
 					}
-					if (m_tex[i] != before) { fresh = true; m_valid = false; }
+					if (willRecreate || m_tex[i] != before) { fresh = true; m_valid = false; }
 				}
 				const int prev = m_cur, next = 1 - m_cur;
 				const int reset = (a.reset || fresh) ? 1 : 0, off = 0;

@@ -1146,8 +1146,18 @@ namespace FastObjects
 		const double cScaleY = subsampledChroma ? (scale * static_cast<double>(h) / static_cast<double>(chromaH)) : scale;
 		const double invCScaleX = 1.0 / cScaleX;
 		const double invCScaleY = 1.0 / cScaleY;
-		const double maxValidCX = static_cast<double>(chromaW - 1);
-		const double maxValidCY = static_cast<double>(chromaH - 1);
+		auto activeBoundsAxisD = [](double picLo, double picHi, double sc, double invSc, int dim, double& loOut, double& hiOut)
+		{
+			const double hiLim = (std::max)(0.0, static_cast<double>(dim - 1));
+			loOut = (std::max)(0.0, (std::min)(hiLim, std::ceil(picLo * invSc - 1e-4)));
+			hiOut = (picHi >= hiLim * sc + 0.5)
+				? hiLim
+				: (std::max)(loOut, (std::min)(hiLim, std::floor(picHi * invSc + 1e-4) - 1.0));
+		};
+		double minValidCX = 0.0, maxValidCX = static_cast<double>(chromaW - 1);
+		double minValidCY = 0.0, maxValidCY = static_cast<double>(chromaH - 1);
+		activeBoundsAxisD(static_cast<double>(pic.left), static_cast<double>(pic.right), cScaleX, invCScaleX, chromaW, minValidCX, maxValidCX);
+		activeBoundsAxisD(static_cast<double>(pic.top), static_cast<double>(pic.bottom), cScaleY, invCScaleY, chromaH, minValidCY, maxValidCY);
 		out.chromaUsed = hasChroma;
 
 		BuildLargeObjectMasks(in, maxLargeObjAreaSrcPx2, cfg.enableP8NvofSplit, ws);
@@ -1220,8 +1230,10 @@ namespace FastObjects
 
 		const bool hasGuardGrid = (in.guardGridW > 0 && in.guardGridH > 0 && in.guardBlockSrcPx > 0.0);
 		const double invGuardBlock = hasGuardGrid ? (1.0 / in.guardBlockSrcPx) : 0.0;
-		const double maxValidX = static_cast<double>(w - 1);
-		const double maxValidY = static_cast<double>(h - 1);
+		double minValidX = 0.0, maxValidX = static_cast<double>(w - 1);
+		double minValidY = 0.0, maxValidY = static_cast<double>(h - 1);
+		activeBoundsAxisD(static_cast<double>(pic.left), static_cast<double>(pic.right), scale, 1.0 / scale, w, minValidX, maxValidX);
+		activeBoundsAxisD(static_cast<double>(pic.top), static_cast<double>(pic.bottom), scale, 1.0 / scale, h, minValidY, maxValidY);
 
 		// Pass 1a: compute camera-compensated 3-frame same-polarity residuals and collect MAD samples if needed.
 		for (int hy = 0; hy < h; ++hy)
@@ -1283,8 +1295,8 @@ namespace FastObjects
 				// Exclude frame borders newly uncovered by camera motion (prevents border pan artifacts).
 				if (!CameraModel::IsFiniteBits(hPrevX) || !CameraModel::IsFiniteBits(hPrevY) ||
 					!CameraModel::IsFiniteBits(hNextX) || !CameraModel::IsFiniteBits(hNextY) ||
-					hPrevX < 0.0 || hPrevX > maxValidX || hPrevY < 0.0 || hPrevY > maxValidY ||
-					hNextX < 0.0 || hNextX > maxValidX || hNextY < 0.0 || hNextY > maxValidY)
+					hPrevX < minValidX || hPrevX > maxValidX || hPrevY < minValidY || hPrevY > maxValidY ||
+					hNextX < minValidX || hNextX > maxValidX || hNextY < minValidY || hNextY > maxValidY)
 					continue;
 
 				const double curY = static_cast<double>(in.lumaCur[idx]);
@@ -1348,8 +1360,8 @@ namespace FastObjects
 						cNextY = (cnyC + picCy) * invCScaleY - 0.5;
 						chromaBoundsOk = CameraModel::IsFiniteBits(cPrevX) && CameraModel::IsFiniteBits(cPrevY) &&
 							CameraModel::IsFiniteBits(cNextX) && CameraModel::IsFiniteBits(cNextY) &&
-							cPrevX >= 0.0 && cPrevX <= maxValidCX && cPrevY >= 0.0 && cPrevY <= maxValidCY &&
-							cNextX >= 0.0 && cNextX <= maxValidCX && cNextY >= 0.0 && cNextY <= maxValidCY;
+							cPrevX >= minValidCX && cPrevX <= maxValidCX && cPrevY >= minValidCY && cPrevY <= maxValidCY &&
+							cNextX >= minValidCX && cNextX <= maxValidCX && cNextY >= minValidCY && cNextY <= maxValidCY;
 					}
 					if (chromaBoundsOk)
 					{

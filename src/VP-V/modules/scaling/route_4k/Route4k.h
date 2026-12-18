@@ -240,6 +240,7 @@ namespace Route4k
 		bool motionValid[kMotionSlots] = {};
 		bool motionWasCut[kMotionSlots] = {};
 		pl_tex motionField[kMotionSlots] = {};
+		pl_rect2df motionCrop[kMotionSlots] = {};
 		int activeMotionSlot = -1;
 		pl_tex motionState = nullptr;
 		pl_tex focusUploadTex = nullptr;

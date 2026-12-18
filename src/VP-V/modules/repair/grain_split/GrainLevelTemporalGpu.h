@@ -76,6 +76,7 @@ namespace GrainSplit
 			int epoch = 0;                                         // continuity epoch id (must match curEpoch)
 			int offset = 0;                                        // signed frame offset (< 0 back, > 0 ahead; 0 ignored)
 			GrainLevel::RepeatFact repeatFact = GrainLevel::RepeatFact::Unknown;   // C8 producer repeat fact
+			int activeX0 = 0, activeY0 = 0, activeX1 = 0, activeY1 = 0;            // optional neighbour active rect (empty = inherit split/cur)
 		};
 
 		// Optional caller-supplied output textures (null = owned internally when requested, destroyed in Release).
@@ -110,6 +111,7 @@ namespace GrainSplit
 			int curEpoch = 0;                                      // current continuity epoch id
 			int sourceBits = 0;                                    // source depth (8/10/12); <= 0 falls back to params.split.sourceBits
 			int activeX0 = 0, activeY0 = 0, activeX1 = 0, activeY1 = 0;   // active picture rect (empty = full frame)
+			int prevActiveX0 = 0, prevActiveY0 = 0, prevActiveX1 = 0, prevActiveY1 = 0; // optional explicit prevD active rect
 			float nScale = 1.0f;                                   // Q6 depth-scale multiplier for N_unit4 (1.0f native; base scales by sqrt(nScale))
 			GrainLevel::ActiveGrainTier activeTier = GrainLevel::ActiveGrainTier::Off;
 			int queueAhead = 4;                                    // available look-ahead frames in queue
@@ -351,6 +353,7 @@ namespace GrainSplit
 			bool m_hasPrev = false;
 			int m_prevW = 0;
 			int m_prevH = 0;
+			int m_prevActiveRect[4] = {};
 			int m_ageFrames = 0;
 			bool m_hasMeasuredGpuMs = false;
 			double m_lastMeasuredGpuMs = 0.0;

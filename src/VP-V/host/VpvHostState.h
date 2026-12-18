@@ -719,6 +719,9 @@ struct VpvHostAccess::ImplState
 	void ApplyYieldedDebandGrainPolicy();
 	EdgeBlanking::Insets edgeBlanking;
 	bool edgeBlankingLogged = false;
+	bool hasEdgeBlankedCrop = false;
+	pl_rect2df lastEdgeBlankedCrop{};
+	void ApplyEdgeBlankingToTargetCrop(pl_frame& targetFrame);
 
 	// ---- Entrance-once & B3 state ----
 	uint64_t entranceOnceSnapFor = 0;

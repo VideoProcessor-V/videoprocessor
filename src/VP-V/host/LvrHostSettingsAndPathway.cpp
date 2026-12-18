@@ -156,6 +156,7 @@ namespace VpvLvrHelpers
 		s.vpv.calibration.calibrationStatusAvailable = false;
 		s.edgeBlanking = s.vpvSettings.edgeBlanking;
 		s.edgeBlankingLogged = false;
+		s.hasEdgeBlankedCrop = false;
 		s.CaptureApplySettings();
 		if (s.vpvSettings.pipelineOriginalPathway)
 			s.ResetEntrancePlan();

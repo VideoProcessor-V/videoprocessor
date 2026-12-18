@@ -365,12 +365,16 @@ namespace Gpu
 				lastSeq_ = in.seq;
 			}
 		}
-		else
+		const ActiveRect lumaActive = in.activeRect.Empty()
+			? ActiveRect::Full(in.lumaW, in.lumaH)
+			: in.activeRect.ClampedTo(in.lumaW, in.lumaH);
+		if (!in.isResync && !(in.isFlash && !effectiveCut))
 		{
 			const bool allowRepeatSameSeq = in.isPulldownRepeat && hasLastSeq_ && (in.seq == lastSeq_);
 			const bool seqDiscontinuous = !isAuxChromaPass && !allowRepeatSameSeq && hasLastSeq_ &&
 				!(in.seq == 0 && lastSeq_ == 0) && (in.seq != lastSeq_ + 1);
-			if (effectiveCut || seqDiscontinuous)
+			const bool anchorActiveChanged = !isAuxChromaPass && hasChromaAnchor_ && !(chromaAnchorLumaActive_ == lumaActive);
+			if (effectiveCut || seqDiscontinuous || anchorActiveChanged)
 			{
 				Reset();
 				out.anchorReset = true;
@@ -391,6 +395,7 @@ namespace Gpu
 				if (!isAuxChromaPass && cfg_.enableDpbDetailBankV2 && cfg_.enableAnchoredCarry &&
 				    hasChromaAnchor_ && chromaAnchorUvTex_ != nullptr &&
 				    chromaAnchorW_ == cW && chromaAnchorH_ == cH &&
+				    chromaAnchorLumaActive_ == lumaActive &&
 				    chromaAnchorAge_ >= 1 && chromaAnchorAge_ <= maxChAnchorAge &&
 				    refCount < kMaxChromaGpuRefs &&
 				    (hasPrepackedMotion || in.hasAnchorMotion) &&
@@ -410,9 +415,6 @@ namespace Gpu
 				}
 			}
 		}
-		const ActiveRect lumaActive = in.activeRect.Empty()
-			? ActiveRect::Full(in.lumaW, in.lumaH)
-			: in.activeRect.ClampedTo(in.lumaW, in.lumaH);
 		const ActiveRect cActive = ChromaDetail::ToSubsampledActiveRect(lumaActive, in.lumaW, in.lumaH, cSubX, cSubY, cW, cH);
 		const ActiveRect dActive = ChromaDetail::ToSubsampledActiveRect(lumaActive, in.lumaW, in.lumaH, dSubX, dSubY, dW, dH);
 
@@ -603,6 +605,7 @@ imageStore(dst_uv, p, vec4(td_in_code2(texelFetch(src_uv, p, 0).xy), 0.0, 0.0));
 					chromaAnchorW_ = cW;
 					chromaAnchorH_ = cH;
 					chromaAnchorAge_ = 1;
+					chromaAnchorLumaActive_ = lumaActive;
 					return true;
 				}
 			}

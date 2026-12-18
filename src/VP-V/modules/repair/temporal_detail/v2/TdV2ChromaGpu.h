@@ -437,6 +437,7 @@ namespace Gpu
 				chromaAnchorW_ = 0;
 				chromaAnchorH_ = 0;
 				chromaAnchorAge_ = 0;
+				chromaAnchorLumaActive_ = ActiveRect{};
 			}
 		}
 		const Config& GetConfig() const { return cfg_; }
@@ -628,6 +629,7 @@ namespace Gpu
 		int chromaAnchorW_ = 0;
 		int chromaAnchorH_ = 0;
 		int chromaAnchorAge_ = 0;
+		ActiveRect chromaAnchorLumaActive_{};
 		pl_tex inMotionVecTex_ = nullptr;
 		pl_tex inMotionMetaTex_ = nullptr;
 		pl_tex inCellPriorTex_ = nullptr;

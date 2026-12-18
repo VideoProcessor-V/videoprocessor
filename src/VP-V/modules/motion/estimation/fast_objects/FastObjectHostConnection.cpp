@@ -2581,7 +2581,9 @@ namespace FastObjects
 		cpuIn.width = curP1->p1W;
 		cpuIn.height = curP1->p1H;
 		cpuIn.sourceScale = (curP1->p1W > 0 && srcW > 0)
-			? static_cast<float>(srcW) / static_cast<float>(curP1->p1W)
+			? ((curP1->p1W == (srcW + 1) / 2 && curP1->p1H == (srcH + 1) / 2)
+				? 2.0f
+				: static_cast<float>(srcW) / static_cast<float>(curP1->p1W))
 			: 2.0f;
 		cpuIn.picture = picture;
 		cpuIn.sceneDiscontinuity = sceneDiscontinuity;

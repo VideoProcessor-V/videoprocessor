@@ -32,6 +32,7 @@ namespace AdaptiveDownscale
 		float fieldVecScale = 1.0f;
 		float refinedBlockPx = 8.0f;
 		pl_rect2df sourceCrop{};
+		pl_rect2df prevSourceCrop{};
 	};
 
 	bool DispatchMotionMap(pl_dispatch dispatch, const MotionMapPass& pass);

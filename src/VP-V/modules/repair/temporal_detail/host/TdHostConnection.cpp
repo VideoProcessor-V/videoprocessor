@@ -366,7 +366,7 @@ namespace TdV2
 					for (const LiveGpuRuntime::CodeRingSlot& s : rt->codeRing)
 					{
 						if (s.valid && s.seq == fSeq && s.w == w && s.h == h &&
-							s.sourceBits == cfg.sourceBits && s.codeTex != nullptr)
+							s.sourceBits == cfg.sourceBits && s.active == fullAr && s.codeTex != nullptr)
 						{
 							alreadyWarm = !bandRingActive ||
 								rt->lumaEngine.HasWarmBandRingFrame(fSeq, s.codeTex, cfg.sourceBits, fullAr);
@@ -411,9 +411,16 @@ namespace TdV2
 									(p13Tex->params.format != nullptr && p13Tex->params.format->type != PL_FMT_FLOAT);
 								const double fNativeCu = fNorm16 ? ResolveNativeBridgeCodeUnit(cu, fBits) : 1.0;
 								const double fInCodeScale = fNorm16 ? TdV2::Native16BridgeCodeScale(fBits) : 1.0;
+								pl_frame fCropFrame{};
+								const Vpv::Capture::SourcePlaneSet* fFacts = Vpv::Capture::SourcePlanes::FactsOf(p13);
+								if (fFacts != nullptr)
+									fCropFrame.crop = fFacts->crop;
+								const ActiveRect fAr = (fFacts != nullptr) ? ActiveRectFromFrame(fCropFrame, w, h) : fullAr;
+								if (!(fAr == fullAr))
+									break;
 								pl_tex codeTex = rt->EnsureCodeRingLuma(
 									gpu, dispatch, fSeq, p13Tex, fBits, cu, nullptr, nullptr, hasClean, unpackDisp,
-									true, fNorm16, fNativeCu);
+									true, fNorm16, fNativeCu, fAr);
 								if (codeTex == nullptr)
 									break;
 								if (BandRingActiveForDims(cfg, w, h) &&
@@ -465,9 +472,10 @@ namespace TdV2
 				const bool shNorm16 = ShouldUseNorm16Bands(cfg) &&
 					(lumaTex->params.format != nullptr && lumaTex->params.format->type != PL_FMT_FLOAT);
 				const double shNativeCu = shNorm16 ? ResolveNativeBridgeCodeUnit(cu, cfg.sourceBits) : 1.0;
+				const ActiveRect shActiveAr = ActiveRectFromFrame(renderImage, w, h);
 				pl_tex curCodeTex = gpu_->EnsureCodeRingLuma(
 					gpu, dispatch, input_.seq, lumaTex, cfg.sourceBits, cu, nullptr, nullptr, hasClean, bridgeDisp,
-					true, shNorm16, shNativeCu);
+					true, shNorm16, shNativeCu, shActiveAr);
 				if (curCodeTex != nullptr)
 				{
 					ResampledCellMasks shadowMasks;
@@ -992,10 +1000,12 @@ namespace TdV2
 		if (!fmtR32 || !fmtRG32 || !fmtRGBA32)
 			return false;
 
+		const ActiveRect effActiveAr = activeAr.Empty() ? ActiveRect::Full(w, h) : activeAr.ClampedTo(w, h);
 		// F2 Lazy LateCarry seed materialization: runs BEFORE EnsureCodeRingLuma overwrites recYScratchTex, ONLY when H4 LateCarry actually fires!
 		if (!perPictureOnly && horizonDecision_.level == HorizonLevel::LateCarryH4 && horizonDecision_.allowLateCarry &&
 		    !isCut && allowLateCarryByVram && !gpu_->lateCarry.HasStoredDelta() && gpu_->hasLazyLcSeed &&
 		    gpu_->lazyLcSeq + 1u == seq && gpu_->lazyLcW == w && gpu_->lazyLcH == h &&
+		    gpu_->lazyLcActive == effActiveAr &&
 		    gpu_->lazyLcOutYTex != nullptr && gpu_->lazyLcRecYTex != nullptr && gpu_->lazyLcCleanYTex != nullptr)
 		{
 			if (Gpu::Detail::EnsureTex(gpu, gpu_->tdDeltaTex, w, h, fmtR32, true, true, false, false) &&
@@ -1027,7 +1037,7 @@ namespace TdV2
 					matDescs, nMatDescs, matVars, nMatVars, Gpu::Detail::GroupsFor(w, 16), Gpu::Detail::GroupsFor(h, 16), 0, 16, 16))
 				{
 					++totalDispatches;
-					if (gpu_->lateCarry.OnOnTimeFrameGpu(gpu, dispatch, gpu_->lazyLcSeq, gpu_->tdDeltaTex, gpu_->outYCodeTex, passStandIns, 1.0, gpu_->lazyLcSourceBits))
+					if (gpu_->lateCarry.OnOnTimeFrameGpu(gpu, dispatch, gpu_->lazyLcSeq, gpu_->tdDeltaTex, gpu_->outYCodeTex, passStandIns, 1.0, gpu_->lazyLcSourceBits, gpu_->lazyLcActive))
 						++totalDispatches;
 				}
 			}
@@ -1055,7 +1065,7 @@ namespace TdV2
 		pl_tex curCleanOrCodeTex = gpu_->EnsureCodeRingLuma(
 			gpu, dispatch, seq, srcY, cfg.sourceBits, cuY,
 			p10Frame, needRecYScratch ? gpu_->recYScratchTex : nullptr, hasCleanY, totalDispatches, !perPictureOnly,
-			useNative16Y, nativeCuY);
+			useNative16Y, nativeCuY, effActiveAr);
 		if (curCleanOrCodeTex == nullptr)
 			return false;
 		pl_tex recYCodeTex = needRecYScratch ? gpu_->recYScratchTex : curCleanOrCodeTex;
@@ -1385,7 +1395,8 @@ namespace TdV2
 			for (const LiveGpuRuntime::CodeRingSlot& s : gpu_->codeRing)
 			{
 				if (s.valid && s.seq == seq - 1u && s.w == w && s.h == h && s.sourceBits == cfg.sourceBits &&
-				    s.isNorm16 == useNative16Y && std::fabs(s.codeScale - curInCodeScaleY) <= 1e-4)
+				    s.isNorm16 == useNative16Y && s.active == effActiveAr &&
+				    std::fabs(s.codeScale - curInCodeScaleY) <= 1e-4)
 				{
 					prevCleanTex = s.codeTex;
 					prevCleanSeq = s.seq;
@@ -1404,14 +1415,22 @@ namespace TdV2
 					pl_tex pTex = (p13Prev.Ok() && p13Prev.gpu.Valid())
 						? static_cast<pl_tex>(p13Prev.gpu.resource != nullptr ? p13Prev.gpu.resource : p13Prev.gpu.view)
 						: nullptr;
+					const Vpv::Capture::SourcePlaneSet* prevFacts = Vpv::Capture::SourcePlanes::FactsOf(p13Prev);
+					pl_frame prevCropFrame{};
+					if (prevFacts != nullptr)
+						prevCropFrame.crop = prevFacts->crop;
+					const ActiveRect prevAr = (prevFacts != nullptr)
+						? ActiveRectFromFrame(prevCropFrame, w, h)
+						: ActiveRect::Full(w, h);
 					double prevCu = 0.0;
 					if (pTex != nullptr && pTex->params.w == w && pTex->params.h == h &&
+						prevAr == effActiveAr &&
 						ResolveP13CodeUnitForTargetBits(pTex, p13Prev, source.repr.bits, cfg.sourceBits, prevCu))
 					{
 						bool dummyClean = false;
 						prevCleanTex = gpu_->EnsureCodeRingLuma(
 							gpu, dispatch, seq - 1u, pTex, cfg.sourceBits, prevCu, nullptr, nullptr, dummyClean, totalDispatches,
-							true, useNative16Y, nativeCuY);
+							true, useNative16Y, nativeCuY, prevAr);
 						if (prevCleanTex != nullptr)
 							prevCleanSeq = seq - 1u;
 					}
@@ -1427,7 +1446,8 @@ namespace TdV2
 			for (const LiveGpuRuntime::CodeRingSlot& s : gpu_->codeRing)
 			{
 				if (s.valid && s.seq == fSeq && s.w == w && s.h == h && s.sourceBits == cfg.sourceBits &&
-				    s.isNorm16 == useNative16Y && std::fabs(s.codeScale - curInCodeScaleY) <= 1e-4)
+				    s.isNorm16 == useNative16Y && s.active == effActiveAr &&
+				    std::fabs(s.codeScale - curInCodeScaleY) <= 1e-4)
 				{
 					nextCleanTex = s.codeTex;
 					nextCleanSeq = fSeq;
@@ -1446,14 +1466,22 @@ namespace TdV2
 					pl_tex nTex = (p13Next.Ok() && p13Next.gpu.Valid())
 						? static_cast<pl_tex>(p13Next.gpu.resource != nullptr ? p13Next.gpu.resource : p13Next.gpu.view)
 						: nullptr;
+					const Vpv::Capture::SourcePlaneSet* nextFacts = Vpv::Capture::SourcePlanes::FactsOf(p13Next);
+					pl_frame nextCropFrame{};
+					if (nextFacts != nullptr)
+						nextCropFrame.crop = nextFacts->crop;
+					const ActiveRect nextAr = (nextFacts != nullptr)
+						? ActiveRectFromFrame(nextCropFrame, w, h)
+						: ActiveRect::Full(w, h);
 					double nextCu = 0.0;
 					if (nTex != nullptr && nTex->params.w == w && nTex->params.h == h &&
+						nextAr == effActiveAr &&
 						ResolveP13CodeUnitForTargetBits(nTex, p13Next, source.repr.bits, cfg.sourceBits, nextCu))
 					{
 						bool dummyClean = false;
 						nextCleanTex = gpu_->EnsureCodeRingLuma(
 							gpu, dispatch, fSeq, nTex, cfg.sourceBits, nextCu, nullptr, nullptr, dummyClean, totalDispatches,
-							true, useNative16Y, nativeCuY);
+							true, useNative16Y, nativeCuY, nextAr);
 						if (nextCleanTex != nullptr)
 							nextCleanSeq = fSeq;
 					}
@@ -1566,6 +1594,7 @@ namespace TdV2
 				gpu_->lazyLcInCodeScale = curInCodeScaleY;
 				gpu_->lazyLcRecCodeScale = useNative16Y ? curRecCodeScaleY : 1.0;
 				gpu_->lazyLcSourceBits = cfg.sourceBits;
+				gpu_->lazyLcActive = effActiveAr;
 				gpu_->lazyLcOutYTex = gpu_->outPlanes[slotIdx][0];
 				gpu_->lazyLcRecYTex = recYCodeTex;
 				gpu_->lazyLcCleanYTex = curCleanTex;
@@ -1770,7 +1799,7 @@ namespace TdV2
 						{
 							if (chs.valid && chs.seq + 1u == seq && chs.cw == cw && chs.ch == ch &&
 								chs.sourceBits == cfg.sourceBits && chs.isNorm16 == useNative16C &&
-								chs.isAffine == chCleanAffine &&
+								chs.isAffine == chCleanAffine && chs.lumaActive == effActiveAr &&
 								std::fabs(chs.codeScale - chInCodeScale) <= 1e-4 && chs.uvTex != nullptr)
 							{
 								prevUvTex = chs.uvTex;
@@ -2013,6 +2042,7 @@ namespace TdV2
 						dstHist.isNorm16 = useNative16C;
 						dstHist.isAffine = chCleanAffine;
 						dstHist.codeScale = chInCodeScale;
+						dstHist.lumaActive = effActiveAr;
 						gpu_->chromaHistWrite = 1 - gpu_->chromaHistWrite;
 					}
 				}

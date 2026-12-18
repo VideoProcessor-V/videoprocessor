@@ -458,13 +458,14 @@ vec2 fo_avoid_endpoint(vec2 pos_lp, bool checkB)
 #define DEFINE_LOCAL_CONTRAST(NAME, TEX) \
 float NAME(vec2 p) \
 { \
-    ivec2 hi = textureSize(TEX, 0) - ivec2(1); \
-    ivec2 rc = clamp(ivec2(floor(p)), ivec2(0), hi); \
+    ivec2 hi = textureSize(TEX, 0) - ivec2(1), lo, phi; \
+    gp_bounds(hi, plane_scale, lo, phi); \
+    ivec2 rc = clamp(ivec2(floor(p)), lo, phi); \
     vec3 c  = texelFetch(TEX, rc, 0).rgb; \
-    vec3 n0 = texelFetch(TEX, clamp(rc + ivec2(-1, 0), ivec2(0), hi), 0).rgb; \
-    vec3 n1 = texelFetch(TEX, clamp(rc + ivec2( 1, 0), ivec2(0), hi), 0).rgb; \
-    vec3 n2 = texelFetch(TEX, clamp(rc + ivec2( 0,-1), ivec2(0), hi), 0).rgb; \
-    vec3 n3 = texelFetch(TEX, clamp(rc + ivec2( 0, 1), ivec2(0), hi), 0).rgb; \
+    vec3 n0 = texelFetch(TEX, clamp(rc + ivec2(-1, 0), lo, phi), 0).rgb; \
+    vec3 n1 = texelFetch(TEX, clamp(rc + ivec2( 1, 0), lo, phi), 0).rgb; \
+    vec3 n2 = texelFetch(TEX, clamp(rc + ivec2( 0,-1), lo, phi), 0).rgb; \
+    vec3 n3 = texelFetch(TEX, clamp(rc + ivec2( 0, 1), lo, phi), 0).rgb; \
     vec3 lap = c - 0.25 * (n0 + n1 + n2 + n3); \
     return max(length(lap), 0.25 * max(length(n1 - n0), length(n3 - n2))); \
 }

@@ -431,8 +431,10 @@ bool VpvHostAccess::DrawFrame(
 	s.nlsRetryHooks.WithdrawOnly(parameters);
 	const uint64_t nextSourceSequence = s.dejudderNextSourceSequence;
 	s.outputFinish.OnDraw(parameters, s.dejudderMaskParamSet);
-	pl_frame destWithToast = destination;
-	Vpv::Diagnostics::ActivityToastGpu::ReattachOnRetry(&s, false, destination, destWithToast);
+	pl_frame blankedDest = destination;
+	s.ApplyEdgeBlankingToTargetCrop(blankedDest);
+	pl_frame destWithToast = blankedDest;
+	Vpv::Diagnostics::ActivityToastGpu::ReattachOnRetry(&s, false, blankedDest, destWithToast);
 	// D6 #4: keep hooks unmerged through TryDrawRepeat, contrast-recovery warmup contract inspection,
 	// and RenderCrossfadeMix hook edits; apply OutputSegments::Merger::Scope strictly at leaf renders.
 	// WP-24 repeat reuse, call 2 of 3 (upstreamable): a reusable repeat runs the OUTPUT stage only.

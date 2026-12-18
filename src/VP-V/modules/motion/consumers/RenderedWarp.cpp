@@ -348,7 +348,10 @@ if (q.x < size.x && q.y < size.y) {
 #endif
         {
             vec2 slope = rw_local_slope(p);
-            float m = texture(pix_mask, (sp - d) / vec2(textureSize(pix_mask, 0) * 2)).r;
+            vec2 msz = vec2(textureSize(pix_mask, 0));
+            vec2 mlo = clamp(floor(pix_mask_src_rect.xy * 0.5) + vec2(0.5), vec2(0.5), max(vec2(0.5), msz - vec2(0.5)));
+            vec2 mhi = clamp(ceil(pix_mask_src_rect.zw * 0.5) - vec2(0.5), mlo, max(mlo, msz - vec2(0.5)));
+            float m = texture(pix_mask, clamp((sp - d) * 0.5, mlo, mhi) / msz).r;
 #ifdef LAND_A
             {
                 // The landing check (as the source warp): the pixel taken
@@ -1096,6 +1099,7 @@ if (b.x < size.x && b.y < size.y) {
 		if (object && camera) descriptors[numDesc++] = Sampled("camera", camera);
 		// M6: the pixel weights (bilinear).
 		const bool pixel = ms.pixelTrust && pixelMask;
+		float pixMaskSrcRect[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 		if (pixel)
 		{
 			pl_shader_desc mask = Sampled("pix_mask", pixelMask);
@@ -1103,6 +1107,29 @@ if (b.x < size.x && b.y < size.y) {
 			descriptors[numDesc++] = mask;
 			if (vectorOk)
 				descriptors[numDesc++] = Sampled("vector_ok", vectorOk);
+			const pl_rect2df& mr = (g.hasActiveSourceRect &&
+				std::isfinite(g.activeSourceRect.x0) && std::isfinite(g.activeSourceRect.y0) &&
+				std::isfinite(g.activeSourceRect.x1) && std::isfinite(g.activeSourceRect.y1) &&
+				std::fabs(g.activeSourceRect.x1 - g.activeSourceRect.x0) > 0.0f &&
+				std::fabs(g.activeSourceRect.y1 - g.activeSourceRect.y0) > 0.0f)
+				? g.activeSourceRect
+				: g.sourceCrop;
+			const float fallbackW = static_cast<float>(pixelMask->params.w * 2);
+			const float fallbackH = static_cast<float>(pixelMask->params.h * 2);
+			if (std::isfinite(mr.x0) && std::isfinite(mr.y0) && std::isfinite(mr.x1) && std::isfinite(mr.y1) &&
+			    std::fabs(mr.x1 - mr.x0) > 0.0f && std::fabs(mr.y1 - mr.y0) > 0.0f)
+			{
+				pixMaskSrcRect[0] = (std::min)(mr.x0, mr.x1);
+				pixMaskSrcRect[1] = (std::min)(mr.y0, mr.y1);
+				pixMaskSrcRect[2] = (std::max)(mr.x0, mr.x1);
+				pixMaskSrcRect[3] = (std::max)(mr.y0, mr.y1);
+			}
+			else
+			{
+				pixMaskSrcRect[2] = fallbackW;
+				pixMaskSrcRect[3] = fallbackH;
+			}
+			used[n++] = { pl_var_vec4("pix_mask_src_rect"), pixMaskSrcRect, true };
 		}
 		const bool landCheck = pixel && ms.landingCheck > 0.0f;
 		const float landA = ms.landingCheck;

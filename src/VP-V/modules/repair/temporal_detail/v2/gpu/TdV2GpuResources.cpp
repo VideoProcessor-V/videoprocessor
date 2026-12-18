@@ -438,10 +438,12 @@ namespace Gpu
 		hasCarry_ = false;
 		carryW_ = 0;
 		carryH_ = 0;
+		carryActive_ = ActiveRect{};
 		carrySeq_ = kInvalidBandRingSeq;
 		hasAnchor_ = false;
 		anchorW_ = 0;
 		anchorH_ = 0;
+		anchorActive_ = ActiveRect{};
 		anchorAgeFrames_ = 0;
 		anchorSeq_ = kInvalidBandRingSeq;
 		ancBarSlot_ = 0;
@@ -454,6 +456,7 @@ namespace Gpu
 		anchorSampleH_ = 0;
 		lastProcessedW_ = 0;
 		lastProcessedH_ = 0;
+		lastProcessedActive_ = ActiveRect{};
 		hasLastSeq_ = false;
 		lastSeq_ = 0;
 		elapsedSec_ = 0.0;

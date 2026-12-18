@@ -449,14 +449,19 @@ if (p.x < sz.x && p.y < sz.y) {
         // The previous frame's weight where this content was (constant motion).
         vec2 prev = (lp - f.xy) / to_field;
         if (all(notEqual(floatBitsToUint(f.xyz) & uvec3(0x7f800000u), uvec3(0x7f800000u)))
-            && prev.x >= active_rect.x && prev.x <= active_rect.z && prev.y >= active_rect.y && prev.y <= active_rect.w) {
+            && prev.x >= prev_active_rect.x && prev.x <= prev_active_rect.z
+            && prev.y >= prev_active_rect.y && prev.y <= prev_active_rect.w) {
+            vec2 prev_sz = vec2(textureSize(prev_w, 0));
+            vec2 par_lo = min(prev_active_rect.xy + vec2(0.5), max(vec2(0.5), prev_sz - vec2(0.5)));
+            vec2 par_hi = max(par_lo, prev_active_rect.zw - vec2(0.5));
+            vec2 prev_uv = clamp(prev, par_lo, par_hi) / prev_sz;
 #ifdef SEMI_CHROMA
-            vec2 wp_c = clamp(texture(prev_w, prev / vec2(textureSize(prev_w, 0))).rg, vec2(0.0), vec2(1.0));
+            vec2 wp_c = clamp(texture(prev_w, prev_uv).rg, vec2(0.0), vec2(1.0));
             if (m_c.x < thr_local && wsum_c.x > 0.0) w_c.x = mix(wp_c.x, w_c.x, hold_alpha_eff);
             if (m_c.y < thr_local && wsum_c.y > 0.0) w_c.y = mix(wp_c.y, w_c.y, hold_alpha_eff);
             w = 0.5 * (w_c.x + w_c.y);
 #else
-            float wp = clamp(texture(prev_w, prev / vec2(textureSize(prev_w, 0))).r, 0.0, 1.0);
+            float wp = clamp(texture(prev_w, prev_uv).r, 0.0, 1.0);
             w = mix(wp, w, hold_alpha_eff);
 #endif
         }
@@ -986,6 +991,8 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 		for (int p = 0; p < PL_MAX_PLANES; ++p)
 		{
 			weightW[0][p] = weightW[1][p] = weightH[0][p] = weightH[1][p] = 0;
+			for (int c = 0; c < 4; ++c)
+				weightRect[0][p][c] = weightRect[1][p][c] = 0.0f;
 		}
 	}
 
@@ -1039,6 +1046,8 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 		for (int p = 0; p < PL_MAX_PLANES; ++p)
 		{
 			weightW[0][p] = weightW[1][p] = weightH[0][p] = weightH[1][p] = 0;
+			for (int c = 0; c < 4; ++c)
+				weightRect[0][p][c] = weightRect[1][p][c] = 0.0f;
 		}
 		lastFailureError.clear();
 		lastGrainGuardFallback.clear();
@@ -1257,6 +1266,8 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 				wp.sampleable = true;
 				wp.storable = true;
 				weightW[next][plane] = weightH[next][plane] = 0;
+				for (int c = 0; c < 4; ++c)
+					weightRect[next][plane][c] = 0.0f;
 				if (!wp.format || !pl_tex_recreate(gpu, &weight[next][plane], &wp))
 				{
 					error = "no weight texture";
@@ -2260,14 +2271,18 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 				}
 			}
 			const int writeW = weightOut ? 1 : 0;
-			pl_shader_var v[36];
+			pl_shader_var v[38];
 			int nv = 0;
 			v[nv++] = { pl_var_float("thr"), &thr, true };
 			v[nv++] = { pl_var_float("radius"), &radius, true };
 			v[nv++] = { pl_var_int("write_w"), &writeW, true };
 			v[nv++] = { pl_var_vec4("active_rect"), activeRect, true };
 			if (useHold || useGrain) v[nv++] = { pl_var_vec2("to_field"), toField, true };
-			if (useHold) v[nv++] = { pl_var_float("hold_alpha"), &alpha, true };
+			if (useHold)
+			{
+				v[nv++] = { pl_var_float("hold_alpha"), &alpha, true };
+				v[nv++] = { pl_var_vec4("prev_active_rect"), weightRect[readIndex][plane], true };
+			}
 			if (useGrain) v[nv++] = { pl_var_float("grain_codes"), &grainCodes, true };
 			if (useGuard)
 			{
@@ -2398,6 +2413,8 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 			{
 				weightW[next][plane] = w;
 				weightH[next][plane] = h;
+				for (int c = 0; c < 4; ++c)
+					weightRect[next][plane][c] = activeRect[c];
 			}
 		}
 		// W23-NX-S5-L2 / D-L2 / D5 #11: commit per-Apply fallback status strictly to its own scope so

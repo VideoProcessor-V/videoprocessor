@@ -485,6 +485,9 @@ namespace Gpu
 
 		// H6: Gate seq/dim discontinuity on (hasCarry_ || hasAnchor_) so anchor-only frames reset cleanly too!
 		// AUD-05: Never reset carry/anchor on an auxiliary perPictureOnly pass or same-seq cadence/pulldown repeat.
+		const ActiveRect effActive = in.activeRect.Empty()
+			? ActiveRect::Full(w, h)
+			: in.activeRect.ClampedTo(w, h);
 		const bool allowRepeatSameSeq = in.isPulldownRepeat && hasLastSeq_ && (in.seq == lastSeq_);
 		const bool seqDiscontinuous = !isAuxLumaPass && !allowRepeatSameSeq &&
 			(hasCarry_ || hasAnchor_) && hasLastSeq_ &&
@@ -493,7 +496,11 @@ namespace Gpu
 		const bool dimChanged = (hasCarry_ && (carryW_ != w || carryH_ != h)) ||
 		                        (hasAnchor_ && (anchorW_ != w || anchorH_ != h)) ||
 		                        (lastProcessedW_ > 0 && (lastProcessedW_ != w || lastProcessedH_ != h));
-		if (effectiveCut || seqDiscontinuous || dimChanged)
+		const bool activeChanged = !isAuxLumaPass && (
+			(hasCarry_ && !(carryActive_ == effActive)) ||
+			(hasAnchor_ && !(anchorActive_ == effActive)) ||
+			(!lastProcessedActive_.Empty() && !(lastProcessedActive_ == effActive)));
+		if (effectiveCut || seqDiscontinuous || dimChanged || activeChanged)
 		{
 			ResetCarry(gpu);
 			out.carryReset = true;
@@ -622,11 +629,12 @@ namespace Gpu
 		const int maxAnchorAge = cfg_.enableDpbDetailBankV2
 			? (cfg_.maxDpbBankAgeFrames > 0 ? cfg_.maxDpbBankAgeFrames : 4 * kContractBackRefs)
 			: (cfg_.maxAnchorAgeFrames > 0 ? cfg_.maxAnchorAgeFrames : kContractBackRefs);
-		if (hasAnchor_ && (anchorAgeFrames_ > maxAnchorAge || anchorW_ != w || anchorH_ != h))
+		if (hasAnchor_ && (anchorAgeFrames_ > maxAnchorAge || anchorW_ != w || anchorH_ != h || !(anchorActive_ == effActive)))
 		{
 			hasAnchor_ = false;
 			anchorW_ = 0;
 			anchorH_ = 0;
+			anchorActive_ = ActiveRect{};
 			anchorAgeFrames_ = 0;
 			anchorHomography_ = Homography3x3{};
 		}
@@ -901,6 +909,7 @@ namespace Gpu
 				hasCarry_ = true;
 				carryW_ = w;
 				carryH_ = h;
+				carryActive_ = effActive;
 				carrySeq_ = in.seq;
 			}
 						if (!carryWritesAllowed && in.isConfirmedPeak && cfg_.enableAnchoredCarry && !isFadeActive)
@@ -934,6 +943,7 @@ namespace Gpu
 						hasAnchor_ = true;
 						anchorW_ = w;
 						anchorH_ = h;
+						anchorActive_ = effActive;
 						anchorAgeFrames_ = 1;
 						anchorSeq_ = in.seq;
 						anchorHomography_ = AnchorHomographyAtReanchor(in.stepCameraHomography);

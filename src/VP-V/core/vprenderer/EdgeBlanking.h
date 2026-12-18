@@ -4,6 +4,8 @@
 
 #include <vprenderer/AlphaSourceCropPolicy.h>
 
+#include <cmath>
+
 // Output columns and rows the display cannot show cleanly (for example a
 // colour-cast light-engine edge). The picture is laid out inside what remains;
 // the blanked strips stay part of the cleared black matte. Insets are output
@@ -51,12 +53,18 @@ namespace EdgeBlanking
         if (!Any(insets) || insets.left < 0 || insets.top < 0 ||
             insets.right < 0 || insets.bottom < 0)
             return result;
+        if (!std::isfinite(available.left) || !std::isfinite(available.top) ||
+            !std::isfinite(available.right) || !std::isfinite(available.bottom))
+        {
+            result.rejected = true;
+            return result;
+        }
         const double width = available.right - available.left;
         const double height = available.bottom - available.top;
         const double remainingWidth = width - insets.left - insets.right;
         const double remainingHeight = height - insets.top - insets.bottom;
-        if (width <= 0.0 || height <= 0.0 ||
-            remainingWidth < width * 0.5 || remainingHeight < height * 0.5)
+        if (!(width > 0.0) || !(height > 0.0) ||
+            !(remainingWidth >= width * 0.5) || !(remainingHeight >= height * 0.5))
         {
             result.rejected = true;
             return result;

@@ -805,15 +805,44 @@ namespace TdV2
 		void OnOnTimeFrame(
 			const TdV2Plane& delta,
 			StandInRegistry* standIns = nullptr,
-			const TdV2Plane* onTimeClean = nullptr)
+			const TdV2Plane* onTimeClean = nullptr,
+			const ActiveRect& onTimeActive = ActiveRect{})
 		{
 			prevDelta_ = delta;
 			hasPrevDelta_ = !delta.Empty();
+			const bool armActive = hasPrevDelta_ && !onTimeActive.Empty();
+			const ActiveRect effAr = armActive ? onTimeActive.ClampedTo(delta.w, delta.h) : ActiveRect{};
+			hasPrevActive_ = armActive && !effAr.Empty();
+			prevActive_ = hasPrevActive_ ? effAr : ActiveRect{};
+			if (hasPrevActive_)
+			{
+				for (int y = 0; y < prevDelta_.h; ++y)
+				{
+					const bool yIn = (y >= prevActive_.y0 && y < prevActive_.y1);
+					for (int x = 0; x < prevDelta_.w; ++x)
+					{
+						if (!yIn || x < prevActive_.x0 || x >= prevActive_.x1)
+							prevDelta_.at(x, y) = 0.0;
+					}
+				}
+			}
 			if (onTimeClean != nullptr && !onTimeClean->Empty() &&
 			    onTimeClean->w == delta.w && onTimeClean->h == delta.h)
 			{
 				prevClean_ = *onTimeClean;
 				prevCleanValid_.assign(static_cast<size_t>(onTimeClean->w) * static_cast<size_t>(onTimeClean->h), 1u);
+				if (hasPrevActive_)
+				{
+					for (int y = 0; y < prevClean_.h; ++y)
+					{
+						const bool yIn = (y >= prevActive_.y0 && y < prevActive_.y1);
+						for (int x = 0; x < prevClean_.w; ++x)
+						{
+							if (!yIn || x < prevActive_.x0 || x >= prevActive_.x1)
+								prevCleanValid_[static_cast<size_t>(y) * static_cast<size_t>(prevClean_.w) + static_cast<size_t>(x)] = 0u;
+						}
+					}
+				}
 				hasPrevClean_ = true;
 			}
 			else
@@ -836,6 +865,8 @@ namespace TdV2
 		{
 			prevDelta_ = TdV2Plane{};
 			hasPrevDelta_ = false;
+			hasPrevActive_ = false;
+			prevActive_ = ActiveRect{};
 			prevClean_ = TdV2Plane{};
 			prevCleanValid_.clear();
 			hasPrevClean_ = false;
@@ -953,6 +984,11 @@ namespace TdV2
 			{
 				++lateStreak_;
 				return makeExpired("empty active rect");
+			}
+			if (hasPrevActive_ && !(prevActive_ == ar))
+			{
+				++lateStreak_;
+				return makeExpired("active rect changed vs stored delta");
 			}
 
 			++lateStreak_;
@@ -1317,6 +1353,8 @@ namespace TdV2
 	private:
 		TdV2Plane prevDelta_;
 		bool hasPrevDelta_ = false;
+		bool hasPrevActive_ = false;
+		ActiveRect prevActive_{};
 		TdV2Plane prevClean_;
 		std::vector<uint8_t> prevCleanValid_;
 		bool hasPrevClean_ = false;

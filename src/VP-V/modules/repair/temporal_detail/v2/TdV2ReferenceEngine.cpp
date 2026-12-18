@@ -243,6 +243,7 @@ namespace TdV2
 		{
 			hasAnchor_ = false;
 			anchorClean_ = TdV2Plane();
+			anchorActive_ = ActiveRect{};
 			anchorPrecisionCells_.clear();
 			anchorHomography_ = Homography3x3{};
 			anchorAgeFrames_ = 0;
@@ -269,8 +270,10 @@ namespace TdV2
 	{
 		hasCarry_ = false;
 		carryClean_ = TdV2Plane();
+		carryActive_ = ActiveRect{};
 		hasAnchor_ = false;
 		anchorClean_ = TdV2Plane();
+		anchorActive_ = ActiveRect{};
 		anchorPrecisionCells_.clear();
 		anchorHomography_ = Homography3x3{};
 		anchorAgeFrames_ = 0;
@@ -372,13 +375,18 @@ namespace TdV2
 			return res;
 		}
 
-		// Cut / invalid span, fadeKeep <= 0, resolution change, seek, or non-consecutive frame sequence resets carry & anchor cleanly.
+		const ActiveRect effActive = in.activeRect.Empty()
+			? ActiveRect::Full(w, h)
+			: in.activeRect.ClampedTo(w, h);
+		// Cut / invalid span, fadeKeep <= 0, resolution/active-rect change, seek, or non-consecutive frame sequence resets carry & anchor cleanly.
 		const bool seqDiscontinuous = (hasCarry_ || hasAnchor_) && hasLastSeq_ &&
 			!(in.seq == 0 && lastSeq_ == 0) &&
 			(in.seq != lastSeq_ + 1);
 		const bool dimChanged = (hasCarry_ && (carryClean_.w != w || carryClean_.h != h)) ||
 		                        (hasAnchor_ && (anchorClean_.w != w || anchorClean_.h != h));
-		if (effectiveCut || seqDiscontinuous || dimChanged)
+		const bool activeChanged = (hasCarry_ && !(carryActive_ == effActive)) ||
+		                           (hasAnchor_ && !(anchorActive_ == effActive));
+		if (effectiveCut || seqDiscontinuous || dimChanged || activeChanged)
 		{
 			ResetCarry();
 			res.carryReset = true;
@@ -516,10 +524,11 @@ namespace TdV2
 		const int maxAnchorAge = cfg_.enableDpbDetailBankV2
 			? (cfg_.maxDpbBankAgeFrames > 0 ? cfg_.maxDpbBankAgeFrames : 4 * kContractBackRefs)
 			: (cfg_.maxAnchorAgeFrames > 0 ? cfg_.maxAnchorAgeFrames : kContractBackRefs);
-		if (hasAnchor_ && anchorAgeFrames_ > maxAnchorAge)
+		if (hasAnchor_ && (anchorAgeFrames_ > maxAnchorAge || !(anchorActive_ == active)))
 		{
 			hasAnchor_ = false;
 			anchorClean_ = TdV2Plane();
+			anchorActive_ = ActiveRect{};
 			anchorPrecisionCells_.clear();
 			anchorHomography_ = Homography3x3{};
 			anchorAgeFrames_ = 0;
@@ -702,6 +711,7 @@ namespace TdV2
 				if (carryWritesAllowed)
 				{
 					carryClean_ = curClean;
+					carryActive_ = active;
 					hasCarry_ = true;
 				}
 				else
@@ -719,6 +729,7 @@ namespace TdV2
 			else if (in.isConfirmedPeak && !isFadeActive && !in.isPulldownRepeat)
 			{
 				anchorClean_ = curClean;
+				anchorActive_ = active;
 				hasAnchor_ = true;
 				anchorAgeFrames_ = 1;
 				anchorHomography_ = AnchorHomographyAtReanchor(in.stepCameraHomography);
@@ -804,6 +815,7 @@ namespace TdV2
 			if (carryWritesAllowed)
 			{
 				carryClean_ = curClean;
+				carryActive_ = active;
 				hasCarry_ = true;
 			}
 			else
@@ -4256,6 +4268,7 @@ namespace TdV2
 			{
 				carryClean_ = candClean;
 			}
+			carryActive_ = active;
 			hasCarry_ = true;
 		}
 
@@ -4364,6 +4377,7 @@ namespace TdV2
 					}
 				}
 				hasAnchor_ = true;
+				anchorActive_ = active;
 				anchorAgeFrames_ = 1;
 				anchorHomography_ = AnchorHomographyAtReanchor(in.stepCameraHomography);
 				anchorBarredCells_ = std::move(nextSpanBarredCells);

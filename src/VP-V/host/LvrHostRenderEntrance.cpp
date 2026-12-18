@@ -83,6 +83,63 @@ bool VpvHostAccess::ConsumeSceneDetectorSentinel(void* h) noexcept
 // =========================================================================
 
 // VPV-GATED
+void VpvHostAccess::ImplState::ApplyEdgeBlankingToTargetCrop(pl_frame& targetFrame)
+{
+	if (pipelineSlots.OriginalPathway())
+		return;
+	if (!EdgeBlanking::Any(edgeBlanking) || targetFrame.num_planes <= 0 || targetFrame.planes[0].texture == nullptr)
+		return;
+	if (hasEdgeBlankedCrop &&
+	    std::fabs(targetFrame.crop.x0 - lastEdgeBlankedCrop.x0) <= 1e-3f &&
+	    std::fabs(targetFrame.crop.y0 - lastEdgeBlankedCrop.y0) <= 1e-3f &&
+	    std::fabs(targetFrame.crop.x1 - lastEdgeBlankedCrop.x1) <= 1e-3f &&
+	    std::fabs(targetFrame.crop.y1 - lastEdgeBlankedCrop.y1) <= 1e-3f)
+	{
+		return;
+	}
+	const double panelW = static_cast<double>(targetFrame.planes[0].texture->params.w);
+	const double panelH = static_cast<double>(targetFrame.planes[0].texture->params.h);
+	const AlphaSourceCrop::PresentationRect panel{ 0.0, 0.0, panelW, panelH };
+	const AlphaSourceCrop::PresentationRect curPic{
+		static_cast<double>(targetFrame.crop.x0), static_cast<double>(targetFrame.crop.y0),
+		static_cast<double>(targetFrame.crop.x1), static_cast<double>(targetFrame.crop.y1) };
+	if (!std::isfinite(curPic.left) || !std::isfinite(curPic.top) ||
+	    !std::isfinite(curPic.right) || !std::isfinite(curPic.bottom))
+	{
+		return;
+	}
+	EdgeBlanking::Result litResult{};
+	const AlphaSourceCrop::PresentationRect fitted =
+		EdgeBlanking::FitPictureIntoLitArea(curPic, panel, edgeBlanking, &litResult);
+	if (litResult.applied)
+	{
+		targetFrame.crop.x0 = static_cast<float>(fitted.left);
+		targetFrame.crop.y0 = static_cast<float>(fitted.top);
+		targetFrame.crop.x1 = static_cast<float>(fitted.right);
+		targetFrame.crop.y1 = static_cast<float>(fitted.bottom);
+		hasEdgeBlankedCrop = true;
+		lastEdgeBlankedCrop = targetFrame.crop;
+		if (!edgeBlankingLogged)
+		{
+			DebugLog::Log(
+				"VP edge blanking applied: insets=%d,%d,%d,%d lit=%.0f,%.0f-%.0f,%.0f target=%.1f,%.1f-%.1f,%.1f",
+				edgeBlanking.left, edgeBlanking.top, edgeBlanking.right, edgeBlanking.bottom,
+				litResult.rect.left, litResult.rect.top, litResult.rect.right, litResult.rect.bottom,
+				fitted.left, fitted.top, fitted.right, fitted.bottom);
+			edgeBlankingLogged = true;
+		}
+	}
+	else if (litResult.rejected && !edgeBlankingLogged)
+	{
+		DebugLog::Log(
+			"VP edge blanking rejected: insets=%d,%d,%d,%d leave less than half of %.0fx%.0f",
+			edgeBlanking.left, edgeBlanking.top, edgeBlanking.right, edgeBlanking.bottom,
+			panelW, panelH);
+		edgeBlankingLogged = true;
+	}
+}
+
+// VPV-GATED
 bool VpvHostAccess::PrepareRawPayload(
 	void* h,
 	const VideoState& state,
@@ -1125,49 +1182,11 @@ void VpvHostAccess::OnEntrance(
 	if (s.pipelineSlots.OriginalPathway())
 		return DrainOriginalPathwayRenderThreadIfPending(h);
 	s.ResolveAndApplyOutputDepth(target, nullptr);
-	// PROD-BUG-EDGE-BLANKING-UNAPPLIED: apply VP-V viewport edge blanking (blank_left/top/right/bottom)
-	// to target.crop before NLS template sizing, overlays, hooks, and pl_render_image so blanked panel
-	// edges remain part of the cleared black matte while scaling the fitted picture cleanly inside.
-	if (EdgeBlanking::Any(s.edgeBlanking) && target.num_planes > 0 && target.planes[0].texture != nullptr)
-	{
-		const double panelW = static_cast<double>(target.planes[0].texture->params.w);
-		const double panelH = static_cast<double>(target.planes[0].texture->params.h);
-		const AlphaSourceCrop::PresentationRect panel{ 0.0, 0.0, panelW, panelH };
-		const AlphaSourceCrop::PresentationRect curPic{
-			static_cast<double>(target.crop.x0), static_cast<double>(target.crop.y0),
-			static_cast<double>(target.crop.x1), static_cast<double>(target.crop.y1) };
-		if (std::isfinite(curPic.left) && std::isfinite(curPic.top) &&
-			std::isfinite(curPic.right) && std::isfinite(curPic.bottom))
-		{
-			EdgeBlanking::Result litResult{};
-			const AlphaSourceCrop::PresentationRect fitted =
-				EdgeBlanking::FitPictureIntoLitArea(curPic, panel, s.edgeBlanking, &litResult);
-			if (litResult.applied)
-			{
-				target.crop.x0 = static_cast<float>(fitted.left);
-				target.crop.y0 = static_cast<float>(fitted.top);
-				target.crop.x1 = static_cast<float>(fitted.right);
-				target.crop.y1 = static_cast<float>(fitted.bottom);
-				if (!s.edgeBlankingLogged)
-				{
-					DebugLog::Log(
-						"VP edge blanking applied: insets=%d,%d,%d,%d lit=%.0f,%.0f-%.0f,%.0f target=%.1f,%.1f-%.1f,%.1f",
-						s.edgeBlanking.left, s.edgeBlanking.top, s.edgeBlanking.right, s.edgeBlanking.bottom,
-						litResult.rect.left, litResult.rect.top, litResult.rect.right, litResult.rect.bottom,
-						fitted.left, fitted.top, fitted.right, fitted.bottom);
-					s.edgeBlankingLogged = true;
-				}
-			}
-			else if (litResult.rejected && !s.edgeBlankingLogged)
-			{
-				DebugLog::Log(
-					"VP edge blanking rejected: insets=%d,%d,%d,%d leave less than half of %.0fx%.0f",
-					s.edgeBlanking.left, s.edgeBlanking.top, s.edgeBlanking.right, s.edgeBlanking.bottom,
-					panelW, panelH);
-				s.edgeBlankingLogged = true;
-			}
-		}
-	}
+	// PROD-BUG-EDGE-BLANKING-UNAPPLIED + SWEEP2B-12: reset per-frame idempotence stamp at OnEntrance and
+	// apply VP-V viewport edge blanking (blank_left/top/right/bottom) to target.crop so blanked panel
+	// edges remain part of the cleared black matte across cold NLS fallback, StartupCropHold, retries, and extras.
+	s.hasEdgeBlankedCrop = false;
+	s.ApplyEdgeBlankingToTargetCrop(target);
 
 	// L2 stage A mark: everything since the dequeue (scene analysis, the raw / DV upload, the settings) is charged here.
 	s.shaderCompile.Mark(s.cache, "before entrance (dequeue, upload, scene analysis)");
@@ -1404,9 +1423,11 @@ void VpvHostAccess::AfterPresent(
 				(!owner->m_frameQueue.empty() &&
 				 owner->m_frameQueue.front().generation != frameGeneration);
 		};
+		pl_frame extrasTarget = target;
+		s.ApplyEdgeBlankingToTargetCrop(extrasTarget);
 		Vpv::Dejudder::ExtrasFrame extrasFrame;
 		extrasFrame.image = &renderImage;
-		extrasFrame.target = &target;
+		extrasFrame.target = &extrasTarget;
 		extrasFrame.params = &frameParams;
 		extrasFrame.ledMeasurementHook = s.dynamicDrive.MeasurementHookPointer();
 		extrasFrame.lossless422 = s.lastLossless422Upload;

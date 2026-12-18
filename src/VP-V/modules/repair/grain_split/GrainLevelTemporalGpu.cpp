@@ -149,10 +149,10 @@ bool glt_sample_bicubic_ref(float sx, float sy, out float val)
         val = 0.0;
         return false;
     }
-    float xMin = float(max(0, glt_active_rect.x) + 1);
-    float yMin = float(max(0, glt_active_rect.y) + 1);
-    float xMax = float(min(GLT_W, glt_active_rect.z) - 2);
-    float yMax = float(min(GLT_H, glt_active_rect.w) - 2);
+    float xMin = float(max(0, glt_ref_rect.x) + 1);
+    float yMin = float(max(0, glt_ref_rect.y) + 1);
+    float xMax = float(min(GLT_W, glt_ref_rect.z) - 2);
+    float yMax = float(min(GLT_H, glt_ref_rect.w) - 2);
     if (!(sx >= xMin && sy >= yMin && sx < xMax && sy < yMax))
     {
         val = 0.0;
@@ -1801,6 +1801,7 @@ if (li == 0u)
 			m_hasPrev = false;
 			m_prevW = 0;
 			m_prevH = 0;
+			for (int i = 0; i < 4; ++i) m_prevActiveRect[i] = 0;
 			m_ageFrames = 0;
 			ClearLastP10gCacheMeta();
 			ResetDiagTelemetry();
@@ -1854,6 +1855,7 @@ if (li == 0u)
 			m_hasPrev = false;
 			m_prevW = 0;
 			m_prevH = 0;
+			for (int i = 0; i < 4; ++i) m_prevActiveRect[i] = 0;
 			m_ageFrames = 0;
 			m_hasMeasuredGpuMs = false;
 			m_lastMeasuredGpuMs = 0.0;
@@ -1936,6 +1938,7 @@ if (li == 0u)
 			m_hasPrev = false;
 			m_prevW = 0;
 			m_prevH = 0;
+			for (int i = 0; i < 4; ++i) m_prevActiveRect[i] = 0;
 			m_ageFrames = 0;
 			m_hasMeasuredGpuMs = false;
 			m_lastMeasuredGpuMs = 0.0;
@@ -2120,6 +2123,7 @@ if (li == 0u)
 				m_hasPrev = false;
 				m_prevW = 0;
 				m_prevH = 0;
+				for (int i = 0; i < 4; ++i) m_prevActiveRect[i] = 0;
 				ClearLastP10gCacheMeta();
 				if (in.reset != GrainLevel::Reset::None)
 				{
@@ -2297,6 +2301,23 @@ if (li == 0u)
 			const pl_tex dstGrainD = needPixelOutputs ? (in.targets.grainD ? in.targets.grainD : m_grainDOut) : nullptr;
 			const pl_tex dstKeff = needPixelOutputs ? (in.targets.keff ? in.targets.keff : m_keffOut) : nullptr;
 
+			int prevRefRect[4] = { ax0, ay0, ax1, ay1 };
+			if (in.prevActiveX1 > in.prevActiveX0 && in.prevActiveY1 > in.prevActiveY0)
+			{
+				prevRefRect[0] = (std::max)(0, (std::min)(w - 1, in.prevActiveX0));
+				prevRefRect[1] = (std::max)(0, (std::min)(h - 1, in.prevActiveY0));
+				prevRefRect[2] = (std::max)(prevRefRect[0] + 1, (std::min)(w, in.prevActiveX1));
+				prevRefRect[3] = (std::max)(prevRefRect[1] + 1, (std::min)(h, in.prevActiveY1));
+			}
+			else if (in.prevD == nullptr && m_hasPrev && m_prevW == w && m_prevH == h &&
+			         m_prevActiveRect[2] > m_prevActiveRect[0] && m_prevActiveRect[3] > m_prevActiveRect[1])
+			{
+				prevRefRect[0] = (std::max)(0, (std::min)(w - 1, m_prevActiveRect[0]));
+				prevRefRect[1] = (std::max)(0, (std::min)(h - 1, m_prevActiveRect[1]));
+				prevRefRect[2] = (std::max)(prevRefRect[0] + 1, (std::min)(w, m_prevActiveRect[2]));
+				prevRefRect[3] = (std::max)(prevRefRect[1] + 1, (std::min)(h, m_prevActiveRect[3]));
+			}
+
 			// Helper to save current D_t into m_prevD for the next frame (GLV-03: clears m_hasPrev if copy fails).
 			auto savePrevD = [&](pl_tex curDTex) -> bool {
 				if (curDTex == m_curD && m_curD != nullptr && m_prevD != nullptr)
@@ -2306,6 +2327,8 @@ if (li == 0u)
 					m_hasPrev = true;
 					m_prevW = w;
 					m_prevH = h;
+					m_prevActiveRect[0] = ax0; m_prevActiveRect[1] = ay0;
+					m_prevActiveRect[2] = ax1; m_prevActiveRect[3] = ay1;
 					return true;
 				}
 				if (curDTex != nullptr && m_prevD != nullptr)
@@ -2315,16 +2338,20 @@ if (li == 0u)
 						m_hasPrev = false;
 						m_prevW = 0;
 						m_prevH = 0;
+						for (int i = 0; i < 4; ++i) m_prevActiveRect[i] = 0;
 						return false;
 					}
 					m_hasPrev = true;
 					m_prevW = w;
 					m_prevH = h;
+					m_prevActiveRect[0] = ax0; m_prevActiveRect[1] = ay0;
+					m_prevActiveRect[2] = ax1; m_prevActiveRect[3] = ay1;
 					return true;
 				}
 				m_hasPrev = false;
 				m_prevW = 0;
 				m_prevH = 0;
+				for (int i = 0; i < 4; ++i) m_prevActiveRect[i] = 0;
 				return true;
 			};
 
@@ -2539,9 +2566,10 @@ if (li == 0u)
 				const float skipEfracF = static_cast<float>(in.params.skipEnergyFrac);
 				const float csF = static_cast<float>(cs);
 				const float esF = static_cast<float>(es);
-				const pl_shader_var vars[10] = {
+				const pl_shader_var vars[11] = {
 					{ pl_var_ivec2("glt_origin"), originPx, true },
 					{ pl_var_ivec4("glt_active_rect"), activeRect, true },
+					{ pl_var_ivec4("glt_ref_rect"), prevRefRect, true },
 					VpvGpu::Var("glt_n_scale", &nScaleF),
 					VpvGpu::Var("glt_base_scale", &baseScale),
 					VpvGpu::Var("glt_rho_floor", &rhoFloorF),
@@ -2562,7 +2590,7 @@ if (li == 0u)
 				const size_t shmem = 64u * 3u * sizeof(float);
 				const pl_timer pt = pickPassTimer();
 				if (!VpvGpu::Pass(dispatch, "VP-V grain level temporal: L1/L2 cross regions", header, kCrossRegionsBody,
-					desc.data(), static_cast<int>(desc.size()), vars, 10, rw, rh, shmem, kGroup8, kGroup8, pt))
+					desc.data(), static_cast<int>(desc.size()), vars, 11, rw, rh, shmem, kGroup8, kGroup8, pt))
 				{
 					m_error = "grain level temporal: cross-region pass failed";
 					out.error = m_error;
@@ -2706,6 +2734,7 @@ if (li == 0u)
 				int slot = 0;
 				int flowSlot = 0;
 				int fW = 0, fH = 0, fStep = 16, ssboElems = 0;
+				int refRect[4] = {};
 				bool fBilin = false, fSsbo = false;
 			};
 			std::vector<ActiveNeighbour> candidates;
@@ -2744,6 +2773,21 @@ if (li == 0u)
 					an.src = &nb;
 					an.slot = static_cast<int>(candidates.size());
 					an.flowSlot = 1 + an.slot;
+					an.refRect[0] = ax0; an.refRect[1] = ay0; an.refRect[2] = ax1; an.refRect[3] = ay1;
+					if (nb.activeX1 > nb.activeX0 && nb.activeY1 > nb.activeY0)
+					{
+						an.refRect[0] = (std::max)(0, (std::min)(w - 1, nb.activeX0));
+						an.refRect[1] = (std::max)(0, (std::min)(h - 1, nb.activeY0));
+						an.refRect[2] = (std::max)(an.refRect[0] + 1, (std::min)(w, nb.activeX1));
+						an.refRect[3] = (std::max)(an.refRect[1] + 1, (std::min)(h, nb.activeY1));
+					}
+					else if (nb.split != nullptr && !Gpu::IsFull(nb.split->active, w, h))
+					{
+						an.refRect[0] = (std::max)(0, (std::min)(w - 1, nb.split->active.x0));
+						an.refRect[1] = (std::max)(0, (std::min)(h - 1, nb.split->active.y0));
+						an.refRect[2] = (std::max)(an.refRect[0] + 1, (std::min)(w, nb.split->active.x1));
+						an.refRect[3] = (std::max)(an.refRect[1] + 1, (std::min)(h, nb.split->active.y1));
+					}
 					// Pre-extract neighbour D ONCE per frame into per-slot cache (eliminates 3x redundant extraction).
 					if (hasDTex)
 					{
@@ -2758,7 +2802,7 @@ if (li == 0u)
 						const float nbBaseScale = BaseScaleFromNScale(nb.nScale);
 						const pl_timer pt = pickPassTimer();
 						if (!DispatchExtractD(dispatch, *nb.split, nb.lumaTex, nb.lumaComponent, cu, nbBaseScale,
-								ax0, ay0, ax1, ay1, m_nbDCache[an.slot], pt))
+								an.refRect[0], an.refRect[1], an.refRect[2], an.refRect[3], m_nbDCache[an.slot], pt))
 							continue;
 						recordPassTimed(pt);
 						++out.temporalDispatches;
@@ -2870,9 +2914,10 @@ if (idx < uint(GLT_REP_ELEMS))
 						desc.push_back(MakeSsboDesc("glt_rep_blk", repCountsTargetBuf, &repVar, PL_DESC_ACCESS_READWRITE, true));
 
 						const int slotI = an.slot;
-						const pl_shader_var vars[4] = {
+						const pl_shader_var vars[5] = {
 							{ pl_var_ivec2("glt_origin"), originPx, true },
 							{ pl_var_ivec4("glt_active_rect"), activeRect, true },
+							{ pl_var_ivec4("glt_ref_rect"), an.refRect, true },
 							VpvGpu::VarInt("glt_nb_slot", &slotI),
 							VpvGpu::Var("glt_rep_thr", &repThr),
 						};
@@ -2883,7 +2928,7 @@ if (idx < uint(GLT_REP_ELEMS))
 							"shared vec2 sh_rep[256];\n";
 						const pl_timer pt = pickPassTimer();
 						if (!VpvGpu::Pass(dispatch, "VP-V grain level temporal: C8 repeat block test", header, kRepeatBlockTestBody,
-							desc.data(), static_cast<int>(desc.size()), vars, 4, bw, bh,
+							desc.data(), static_cast<int>(desc.size()), vars, 5, bw, bh,
 							256u * 2u * sizeof(float), kGroup16, kGroup16, pt))
 						{
 							m_error = "grain level temporal: C8 repeat block test pass failed";
@@ -2956,8 +3001,9 @@ if (idx < uint(GLT_REP_ELEMS))
 
 					const int firstK = (k == 0) ? 1 : 0;
 					const int slotI = an.slot;
-					const pl_shader_var vars[3] = {
+					const pl_shader_var vars[4] = {
 						{ pl_var_ivec4("glt_active_rect"), activeRect, true },
+						{ pl_var_ivec4("glt_ref_rect"), an.refRect, true },
 						VpvGpu::VarInt("glt_first_k", &firstK),
 						VpvGpu::VarInt("glt_nb_slot", &slotI),
 					};
@@ -2965,7 +3011,7 @@ if (idx < uint(GLT_REP_ELEMS))
 						FlowSamplerGlsl(an.fW, an.fH, an.fStep, an.fBilin, an.fSsbo) + BicubicRefGlsl();
 					const pl_timer pt = pickPassTimer();
 					if (!VpvGpu::Pass(dispatch, "VP-V grain level temporal: candidate sum", header, kCandAccumBody,
-						desc.data(), static_cast<int>(desc.size()), vars, 3,
+						desc.data(), static_cast<int>(desc.size()), vars, 4,
 						VpvGpu::DispatchGroups(w, kGroup16), VpvGpu::DispatchGroups(h, kGroup16),
 						0, kGroup16, kGroup16, pt))
 					{
@@ -3003,9 +3049,10 @@ if (idx < uint(GLT_REP_ELEMS))
 
 					const int firstK = (k == 0) ? 1 : 0;
 					const int slotI = an.slot;
-					const pl_shader_var vars[5] = {
+					const pl_shader_var vars[6] = {
 						{ pl_var_ivec2("glt_origin"), originPx, true },
 						{ pl_var_ivec4("glt_active_rect"), activeRect, true },
+						{ pl_var_ivec4("glt_ref_rect"), an.refRect, true },
 						VpvGpu::VarInt("glt_first_k", &firstK),
 						VpvGpu::VarInt("glt_nb_slot", &slotI),
 						VpvGpu::Var("glt_loo_gate", &looGateF),
@@ -3017,7 +3064,7 @@ if (idx < uint(GLT_REP_ELEMS))
 					const size_t shmem = 400u * 2u * sizeof(float) + 256u * sizeof(float);
 					const pl_timer pt = pickPassTimer();
 					if (!VpvGpu::Pass(dispatch, "VP-V grain level temporal: LOO 5x5 keep", header, kLooKeepBody,
-						desc.data(), static_cast<int>(desc.size()), vars, 5,
+						desc.data(), static_cast<int>(desc.size()), vars, 6,
 						VpvGpu::DispatchGroups(w, kGroup16), VpvGpu::DispatchGroups(h, kGroup16),
 						shmem, kGroup16, kGroup16, pt))
 					{

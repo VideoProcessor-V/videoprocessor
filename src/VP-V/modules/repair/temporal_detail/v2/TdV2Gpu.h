@@ -1126,12 +1126,15 @@ namespace Gpu
 		bool hasCarry_ = false;
 		int carryW_ = 0;
 		int carryH_ = 0;
+		ActiveRect carryActive_{};
 		int lastProcessedW_ = 0;
 		int lastProcessedH_ = 0;
+		ActiveRect lastProcessedActive_{};
 		uint64_t carrySeq_ = kInvalidBandRingSeq;
 		bool hasAnchor_ = false;
 		int anchorW_ = 0;
 		int anchorH_ = 0;
+		ActiveRect anchorActive_{};
 		int anchorAgeFrames_ = 0;
 		uint64_t anchorSeq_ = kInvalidBandRingSeq;
 		int ancBarSlot_ = 0;

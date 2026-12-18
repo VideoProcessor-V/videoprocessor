@@ -400,6 +400,8 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     // Wave B (T-A5): Output-depth auto-match on VP-V pathway (strictly skipped on Original above).
     const OutputDepthPolicy::OutputDepthDecision outputDepthDecision =
         h.ResolveAndApplyOutputDepth(baseTarget, &target);
+    // SWEEP2B-12: Re-apply EdgeBlanking if cold NLS fallback reset target.crop = linearFallbackCrop after OnEntrance.
+    h.ApplyEdgeBlankingToTargetCrop(target);
 
     // Ambient adaptation & black/display intent (Interconnect HIGH-2, 0 Bill edits):
     // runs strictly on the VP-V pathway (after the OriginalPathway early return above)
@@ -620,6 +622,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                             target.crop.y0 = static_cast<float>(fit.picture.top);
                             target.crop.x1 = static_cast<float>(fit.picture.right);
                             target.crop.y1 = static_cast<float>(fit.picture.bottom);
+                            h.ApplyEdgeBlankingToTargetCrop(target);
                         }
                     }
                 }
@@ -1854,9 +1857,11 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         const float outH = baseTarget.planes[0].texture
             ? static_cast<float>(baseTarget.planes[0].texture->params.h)
             : (baseTarget.crop.y1 - baseTarget.crop.y0);
+        const AlphaSourceCrop::PresentationRect blankedOut = EdgeBlanking::Apply(
+            { 0.0, 0.0, static_cast<double>(outW), static_cast<double>(outH) }, h.edgeBlanking).rect;
         const AnamorphicPresentation::Screen scr = AnamorphicPresentation::FitScreen(
             h.bill.configuredScreenTarget, h.bill.configuredScreenAspect, h.bill.anamorphicScale,
-            { 0.0, 0.0, static_cast<double>(outW), static_cast<double>(outH) },
+            blankedOut,
             ResolveVerticalPictureAlignment(h.bill.verticalAlignment), h.bill.screenEdgePadding);
         const std::shared_ptr<VpIndicator::Indicator> ind = h.resync.GetIndicator();
         const bool dvRgbFb = state.dolbyVisionTunnel && convertedPayload && (

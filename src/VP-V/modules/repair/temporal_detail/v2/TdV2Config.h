@@ -720,6 +720,8 @@ namespace TdV2
 		bool Contains(int x, int y) const { return x >= x0 && x < x1 && y >= y0 && y < y1; }
 		bool Empty() const { return x1 <= x0 || y1 <= y0; }
 		bool IsValid(int w, int h) const { return x0 >= 0 && y0 >= 0 && x1 > x0 && y1 > y0 && x1 <= w && y1 <= h; }
+		bool operator==(const ActiveRect& o) const noexcept { return x0 == o.x0 && y0 == o.y0 && x1 == o.x1 && y1 == o.y1; }
+		bool operator!=(const ActiveRect& o) const noexcept { return !(*this == o); }
 	};
 
 	// Original pathway law: forces TD strictly Off so Original == Bill bit-exact.

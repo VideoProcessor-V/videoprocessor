@@ -849,8 +849,11 @@ namespace Gpu
 		bool bandRingReady = BandRingActiveForDims(cfg_, w, h) && (cfg_.sourceBits >= 8 && cfg_.sourceBits <= 16) &&
 			(PeakCodeForBits(cfg_.sourceBits) > 0.0) &&
 			(p.curCleanTex != inRecYTex_ && p.curCleanTex != inCleanYTex_ && p.curCleanTex != inRefCleanTex_);
+		const bool isAuxCorePassEarly = (p.seq == kInvalidBandRingSeq);
 		lastProcessedW_ = w;
 		lastProcessedH_ = h;
+		if (!isAuxCorePassEarly)
+			lastProcessedActive_ = ar;
 		if (!bandRingReady)
 		{
 			FlushBandRingCache(gpu);
@@ -1220,14 +1223,30 @@ namespace Gpu
 				if (boundRingSlotForRef[j] == slotIdx) return true;
 			return false;
 		};
+		auto matchesBandRingSlot = [&](const BandRingSlot& s, pl_tex srcTex, uint64_t seqKey) -> bool
+		{
+			if (!s.valid || s.srcTex != srcTex || s.seq != seqKey ||
+			    s.w != w || s.h != h || s.sourceBits != cfg_.sourceBits ||
+			    s.compact != compactBands || s.norm16 != useNorm16Bands ||
+			    std::fabs(s.topSigma - effTopSigma) > 1e-6 ||
+			    s.active.x0 != ar.x0 || s.active.y0 != ar.y0 ||
+			    s.active.x1 != ar.x1 || s.active.y1 != ar.y1)
+			{
+				return false;
+			}
+			return compactBands
+				? (s.mhTex != nullptr && s.ld3Tex != nullptr &&
+				   s.mhTex->params.w == w && s.mhTex->params.h == h &&
+				   s.ld3Tex->params.w == wHalf && s.ld3Tex->params.h == hHalf)
+				: (s.fullTex != nullptr && s.fullTex->params.w == w && s.fullTex->params.h == h);
+		};
 		auto findBandRingSlot = [&](pl_tex srcTex, uint64_t seqKey) -> int
 		{
 			if (!bandRingActive || srcTex == nullptr || seqKey == kInvalidBandRingSeq)
 				return -1;
 			for (int i = 0; i < kBandRingSlots; ++i)
 			{
-				if (bandRing_[i].valid && bandRing_[i].srcTex == srcTex && bandRing_[i].seq == seqKey &&
-				    bandRing_[i].sourceBits == cfg_.sourceBits && std::fabs(bandRing_[i].topSigma - effTopSigma) <= 1e-6)
+				if (matchesBandRingSlot(bandRing_[i], srcTex, seqKey))
 				{
 					bandRing_[i].lruTick = ++bandRingTick_;
 					bandRing_[i].boundInRender = true;
@@ -1243,9 +1262,7 @@ namespace Gpu
 			{
 				for (int i = 0; i < kBandRingSlots; ++i)
 				{
-					if (bandRing_[i].valid && bandRing_[i].srcTex == p.curCleanTex &&
-					    bandRing_[i].seq == p.seq && bandRing_[i].sourceBits == cfg_.sourceBits &&
-					    std::fabs(bandRing_[i].topSigma - effTopSigma) <= 1e-6)
+					if (matchesBandRingSlot(bandRing_[i], p.curCleanTex, p.seq))
 					{
 						bandRing_[i].boundInRender = true;
 						break;
@@ -1259,9 +1276,7 @@ namespace Gpu
 					continue;
 				for (int i = 0; i < kBandRingSlots; ++i)
 				{
-					if (bandRing_[i].valid && bandRing_[i].srcTex == rs.gpuCleanTex &&
-					    bandRing_[i].seq == rs.cleanSeq && bandRing_[i].sourceBits == cfg_.sourceBits &&
-					    std::fabs(bandRing_[i].topSigma - effTopSigma) <= 1e-6)
+					if (matchesBandRingSlot(bandRing_[i], rs.gpuCleanTex, rs.cleanSeq))
 					{
 						bandRing_[i].boundInRender = true;
 						break;
@@ -3068,6 +3083,7 @@ imageStore(dst_energy, p, vec4(lowG, rawRetG * gg, 0.0, 0.0));
 			hasCarry_ = true;
 			carryW_ = w;
 			carryH_ = h;
+			carryActive_ = ar;
 			carrySeq_ = p.seq;
 		}
 		// UPG-BLKR-3 + Pass 3C: Progressive multi-keyframe grain-free Kalman bank update or clean peak re-anchor!
@@ -3200,6 +3216,7 @@ imageStore(dst_energy, p, vec4(lowG, rawRetG * gg, 0.0, 0.0));
 					hasAnchor_ = true;
 					anchorW_ = w;
 					anchorH_ = h;
+					anchorActive_ = ar;
 					anchorAgeFrames_ = 1;
 					anchorSeq_ = p.seq;
 					anchorHomography_ = AnchorHomographyAtReanchor(p.stepCameraHomography);

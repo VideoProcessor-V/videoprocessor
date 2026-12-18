@@ -2163,8 +2163,8 @@ if (q.x < size.x && q.y < size.y) {
 #ifdef OBJECT
         va = object_scale(va);
 #endif
-        vec2 from = c - sc * va / luma_scale;
-        float m = texture(pix_mask, from / vec2(size)).r;
+        vec2 from = c - sc * va / luma_scale, msz = vec2(textureSize(pix_mask, 0)), mlo = clamp(floor(pic_min * 0.5) + vec2(0.5), vec2(0.5), max(vec2(0.5), msz - vec2(0.5)));
+        float m = texture(pix_mask, clamp(from * luma_scale * 0.5, mlo, clamp(ceil(pic_max * 0.5) - vec2(0.5), mlo, max(mlo, msz - vec2(0.5)))) / msz).r;
 #ifdef LAND_A
         {
             // The landing check (owner 2026-10-14): the source pixel counts
@@ -2228,8 +2228,8 @@ if (q.x < size.x && q.y < size.y) {
 #ifdef OBJECT
         va = object_scale(va);
 #endif
-        vec2 from = c - sc * va / chroma_scale;
-        float m = texture(pix_mask, from * chroma_scale / vec2(textureSize(pix_mask, 0) * 2)).r;
+        vec2 from = c - sc * va / chroma_scale, msz = vec2(textureSize(pix_mask, 0)), mlo = clamp(floor(pic_min * 0.5) + vec2(0.5), vec2(0.5), max(vec2(0.5), msz - vec2(0.5)));
+        float m = texture(pix_mask, clamp(from * chroma_scale * 0.5, mlo, clamp(ceil(pic_max * 0.5) - vec2(0.5), mlo, max(mlo, msz - vec2(0.5)))) / msz).r;
 #ifdef LAND_A
         {
             vec2 vl = field_vector_all(from * chroma_scale);

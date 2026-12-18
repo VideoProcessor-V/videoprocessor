@@ -340,10 +340,15 @@ namespace VpvGpu
 			groupsX, groupsY, shmem, groupW, groupH, timer) == PassStatus::Ok;
 	}
 
-	// D3D11 hardware API contract (D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT = 14 CBV slots, 0..13).
+	// D3D11 hardware API contracts:
+	//   - D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT = 14 CBV slots (b0..b13).
+	//   - D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT             = 16 sampler slots (s0..s15; 1 per PL_DESC_SAMPLED_TEX).
+	//   - D3D11_PS_CS_UAV_REGISTER_COUNT                    =  8 UAV slots (u0..u7 on Feature Level 11_0).
 	// libplacebo >= 7.388 maps SPIR-V bindings directly to HLSL registers and appends its auto-UBO at
 	// binding == nDescs, rejecting any compute shader with nDescs >= 14 and nVars > 0.
 	constexpr int kD3D11CommonShaderCbvSlotCount = 14;
+	constexpr int kD3D11CommonShaderSamplerSlotCount = 16;
+	constexpr int kD3D11FeatureLevel11_0UavSlotCount = 8;
 	// GLSL std430 / D3D11 raw-buffer alignment granularity (16-byte vec4 block boundary).
 	constexpr size_t kStd430BlockAlignBytes = 16;
 	// Initial reusable param-SSBO floor: 16 std430 vec4 slots (256 bytes) to avoid recreation churn

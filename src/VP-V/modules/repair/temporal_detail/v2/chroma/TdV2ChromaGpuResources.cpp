@@ -211,6 +211,7 @@ namespace Gpu
 		chromaAnchorW_ = 0;
 		chromaAnchorH_ = 0;
 		chromaAnchorAge_ = 0;
+		chromaAnchorLumaActive_ = ActiveRect{};
 		chElapsedSec_ = 0.0;
 		chEbHistSlot_ = 0;
 		chEbHistWriteIdx_ = 0;

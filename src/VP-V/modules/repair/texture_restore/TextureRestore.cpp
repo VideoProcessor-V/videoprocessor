@@ -1170,6 +1170,8 @@ if (p.x < sz.x && p.y < sz.y) {
 		bool have = false, forget = false;
 		uint64_t sequence = 0;
 		int w = 0, h = 0, tile = 0, tw = 0, th = 0;
+		bool hasCrop = false;
+		int picBounds[4] = {};
 	};
 
 	Module::~Module()
@@ -1381,7 +1383,12 @@ if (p.x < sz.x && p.y < sz.y) {
 		const double scale = Scale(params.planeLines > 0.0 ? params.planeLines : h);
 		const int T = TilePx(scale);
 		const int tw = (w + T - 1) / T, th = (h + T - 1) / T;
-		const bool sameSize = m.have && w == m.w && h == m.h && T == m.tile;
+		int picBounds[4] = {};
+		const bool hasCrop = PictureBounds(params.picture, w, h, picBounds);
+		const bool sameCrop = (hasCrop == m.hasCrop) &&
+			(!hasCrop || (picBounds[0] == m.picBounds[0] && picBounds[1] == m.picBounds[1] &&
+			              picBounds[2] == m.picBounds[2] && picBounds[3] == m.picBounds[3]));
+		const bool sameSize = m.have && w == m.w && h == m.h && T == m.tile && sameCrop;
 		const bool repeat = sameSize && !m.forget && params.sequence != 0 && params.sequence == m.sequence;
 		const bool restartAll = !repeat && (!m.have || !sameSize || m.forget || params.sequence == 0 || params.sequence != m.sequence + 1);
 		// One code of the signal in the plane texture's normalised units (shared VpvGpu::CodeUnit).
@@ -1404,8 +1411,6 @@ if (p.x < sz.x && p.y < sz.y) {
 		const int hw = (w + 1) / 2, hh = (h + 1) / 2;
 		const pl_fmt f4 = FloatFormat(gpu, 4), f2 = FloatFormat(gpu, 2);
 		const int next = repeat ? m.cur : 1 - m.cur;
-		int picBounds[4] = {};
-		const bool hasCrop = PictureBounds(params.picture, w, h, picBounds);
 		const int picHBounds[4] = { picBounds[0] / 2, picBounds[1] / 2, picBounds[2] / 2, picBounds[3] / 2 };
 
 		VpSkeleton::AcquireResult memoP11;
@@ -1759,6 +1764,9 @@ if (p.x < sz.x && p.y < sz.y) {
 			m.tile = T;
 			m.tw = tw;
 			m.th = th;
+			m.hasCrop = hasCrop;
+			for (int i = 0; i < 4; ++i)
+				m.picBounds[i] = hasCrop ? picBounds[i] : 0;
 		}
 		++frames;
 		pl_frame frame = source;

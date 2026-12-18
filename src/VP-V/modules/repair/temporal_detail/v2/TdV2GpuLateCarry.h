@@ -73,7 +73,8 @@ if (p.x >= TD_W || p.y >= TD_H)
     return;
 float d = texelFetch(src_delta, p, 0).x;
 float c = td_unpack_bridge_code(texelFetch(src_clean, p, 0).x, u_clean_code_scale);
-bool bad = td_is_bad(d) || td_is_bad(c);
+bool in_act = (p.x >= u_snap_active.x && p.y >= u_snap_active.y && p.x < u_snap_active.z && p.y < u_snap_active.w);
+bool bad = !in_act || td_is_bad(d) || td_is_bad(c);
 imageStore(dst_delta, p, vec4(td_lc_pack_delta(bad ? 0.0 : d), 0.0, 0.0, 0.0));
 imageStore(dst_clean, p, vec4(td_lc_pack_clean(bad ? 0.0 : c), 0.0, 0.0, 0.0));
 imageStore(dst_valid, p, vec4(bad ? 0.0 : 1.0, 0.0, 0.0, 0.0));
@@ -300,6 +301,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 		{
 			// SCO-S-3: handles belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
 			hasPrev_ = false;
+			hasPrevActive_ = false;
+			prevActive_ = ActiveRect{};
 			prevW_ = 0;
 			prevH_ = 0;
 			lateStreak_ = 0;
@@ -323,6 +326,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 		void Reset(pl_gpu gpu = nullptr)
 		{
 			hasPrev_ = false;
+			hasPrevActive_ = false;
+			prevActive_ = ActiveRect{};
 			prevW_ = 0;
 			prevH_ = 0;
 			lateStreak_ = 0;
@@ -409,7 +414,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			pl_tex curCleanTex,
 			StandInRegistry* standIns = nullptr,
 			double curCleanCodeScale = 1.0,
-			int sourceBits = 10)
+			int sourceBits = 10,
+			const ActiveRect& onTimeActive = ActiveRect{})
 		{
 			if (!gpu || !dispatch || !curDeltaTex || !curCleanTex)
 				return false;
@@ -448,9 +454,15 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 				VpvGpu::Storage("dst_clean", cleanTex_[0]),
 				VpvGpu::Storage("dst_valid", validTex_[0])
 			};
-			pl_shader_var vs[1] = { VpvGpu::Var("u_clean_code_scale", &uCleanScale) };
+			const bool armActive = !onTimeActive.Empty();
+			const ActiveRect effSnapAr = armActive ? onTimeActive.ClampedTo(w, h) : ActiveRect::Full(w, h);
+			const int snapAct[4] = { effSnapAr.x0, effSnapAr.y0, effSnapAr.x1, effSnapAr.y1 };
+			pl_shader_var vs[2] = {
+				VpvGpu::Var("u_clean_code_scale", &uCleanScale),
+				{ pl_var_ivec4("u_snap_active"), snapAct, true }
+			};
 			if (!VpvGpu::Pass(dispatch, "td_v2_lc_snapshot", hdr, LateCarryShaders::kPassLateCarrySnapshot,
-			                  d, 5, vs, 1, Detail::GroupsFor(w, 16), Detail::GroupsFor(h, 16), 0, 16, 16))
+			                  d, 5, vs, 2, Detail::GroupsFor(w, 16), Detail::GroupsFor(h, 16), 0, 16, 16))
 			{
 				return false;
 			}
@@ -460,6 +472,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			curSlot_ = 0;
 			prevW_ = w;
 			prevH_ = h;
+			hasPrevActive_ = armActive && !effSnapAr.Empty();
+			prevActive_ = hasPrevActive_ ? effSnapAr : ActiveRect{};
 			hasPrev_ = true;
 			lateStreak_ = 0;
 			expired_ = false;
@@ -593,6 +607,11 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			{
 				++lateStreak_;
 				return makeExpired("empty active rect");
+			}
+			if (hasPrevActive_ && !(prevActive_ == ar))
+			{
+				++lateStreak_;
+				return makeExpired("active rect changed vs stored delta");
 			}
 
 			const pl_fmt fmtR16 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R16);
@@ -810,6 +829,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 		}
 
 		bool hasPrev_ = false;
+		bool hasPrevActive_ = false;
+		ActiveRect prevActive_{};
 		int prevW_ = 0;
 		int prevH_ = 0;
 		int lateStreak_ = 0;

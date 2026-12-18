@@ -91,7 +91,9 @@ if (b.x < blocks.x && b.y < blocks.y) {
     float bpx = max(field_block_px, 1.0);
     vec2 c = (vec2(b) + vec2(0.5)) * bpx;
     vec2 pc = trusted ? c - f.xy * field_vec_scale : c;
-    ivec2 pb = clamp(ivec2(floor(pc / bpx)), crop_blk_lo, crop_blk_hi);
+    ivec2 raw_pb = ivec2(floor(pc / bpx));
+    bool was_outside_prev = any(lessThan(raw_pb, prev_crop_blk_lo)) || any(greaterThan(raw_pb, prev_crop_blk_hi));
+    ivec2 pb = clamp(raw_pb, prev_crop_blk_lo, prev_crop_blk_hi);
     vec4 prev = texelFetch(map_in, pb, 0);
     float wgt = max(mix(1.0, 2.0 * (1.0 - clamp(ge.g / 255.0, 0.0, 1.0)), shadow_bias), 0.0);
     float energy = ge.r * temporal_to_spatial * wgt;
@@ -99,9 +101,10 @@ if (b.x < blocks.x && b.y < blocks.y) {
     float target = mix(grain_floor, 1.0, 1.0 - grain_t);
     vec4 o;
     if (!trusted) {
+        bool self_outside_prev = any(lessThan(b, prev_crop_blk_lo)) || any(greaterThan(b, prev_crop_blk_hi));
         float prev_self = texelFetch(map_in, b, 0).r;
-        o = vec4((reset || !(prev_self >= 0.0) || ad_nonfinite(prev_self)) ? 1.0 : prev_self, 0.0, 0.0, 1.0);
-    } else if (reset || !(prev.a >= 0.5) || !(prev.r >= 0.0) || ad_nonfinite(prev.r))
+        o = vec4((reset || self_outside_prev || !(prev_self >= 0.0) || ad_nonfinite(prev_self)) ? 1.0 : prev_self, 0.0, 0.0, 1.0);
+    } else if (reset || was_outside_prev || !(prev.g >= 0.5) || !(prev.r >= 0.0) || ad_nonfinite(prev.r))
         o = vec4(target, 1.0, 0.0, 1.0);
     else
         o = vec4(mix(prev.r, target, smooth_alpha), 1.0, 0.0, 1.0);
@@ -215,10 +218,12 @@ if (b.x < blocks.x && b.y < blocks.y) {
     vec2 pc = (conf > 0.0 && f_xy_ok) ? c - fxy : c;
     if (ad_nonfinite(pc.x) || ad_nonfinite(pc.y))
         pc = c;
-    // Bilinear temporal advection across block centres in map_in (clamped within active crop blocks).
-    vec2 ppos = clamp(pc / bpx - vec2(0.5), vec2(crop_blk_lo), vec2(crop_blk_hi));
+    // Bilinear temporal advection across block centres in map_in (clamped within previous frame's active crop blocks).
+    ivec2 raw_pb = ivec2(floor(pc / bpx));
+    bool was_outside_prev = any(lessThan(raw_pb, prev_crop_blk_lo)) || any(greaterThan(raw_pb, prev_crop_blk_hi));
+    vec2 ppos = clamp(pc / bpx - vec2(0.5), vec2(prev_crop_blk_lo), vec2(prev_crop_blk_hi));
     ivec2 p0 = ivec2(floor(ppos));
-    ivec2 p1 = min(p0 + ivec2(1), crop_blk_hi);
+    ivec2 p1 = min(p0 + ivec2(1), prev_crop_blk_hi);
     vec2 pt = ppos - vec2(p0);
     vec4 prev00 = texelFetch(map_in, p0, 0);
     vec4 prev10 = texelFetch(map_in, ivec2(p1.x, p0.y), 0);
@@ -229,7 +234,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
     float m01 = ad_nonfinite(prev01.r) ? target : clamp(prev01.r, 0.0, 1.0);
     float m11 = ad_nonfinite(prev11.r) ? target : clamp(prev11.r, 0.0, 1.0);
     float prev = mix(mix(m00, m10, pt.x), mix(m01, m11, pt.x), pt.y);
-    bool reset = first_map > 0.5 || texelFetch(state, ivec2(0), 0).a > 1.5;
+    bool reset = first_map > 0.5 || texelFetch(state, ivec2(0), 0).a > 1.5 || was_outside_prev;
     float alpha = ad_unit_safe(target < prev ? smooth_alpha_attack : smooth_alpha_release);
     float o = reset ? target : mix(prev, target, alpha);
     o = ad_nonfinite(o) ? fl : clamp(o, 0.0, 1.0);
@@ -938,6 +943,10 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			motion.field && motion.frameTrust && !motion.nls.valid &&
 			motion.sourceCrop.x1 > motion.sourceCrop.x0 && motion.sourceCrop.y1 > motion.sourceCrop.y0;
 		halfFloatPicture = false;
+		const bool hadValidState = (state != nullptr && state->params.w == 1 && state->params.h == 1 &&
+			state->params.storable && state->params.sampleable &&
+			state->params.format != nullptr && state->params.format->num_components == 4 &&
+			state->params.format->component_depth[0] >= 32);
 		if ((!oneAxisUpscale && !Ensure(gpu, edge, w, h, 1, 16, false, true)) ||
 			((!oneAxisUpscale || oneAxisStabilise) && !Ensure(gpu, state, 1, 1, 4, 32, false, false)))
 		{
@@ -1008,13 +1017,14 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			// (AD_FAITHFUL_ONLY: w = 0, ga = 0). When residual hold is active, keep only the 1-thread cut-flag state update.
 			if (oneAxisStabilise)
 			{
-				const float advance = sequence != advancedSequence ? 1.0f : 0.0f;
+				const bool doAdvance = sequence != advancedSequence;
+				const float writeState = (doAdvance || !hadValidState) ? 1.0f : 0.0f;
 				float cutIn = 0.0f;
-				if (advance > 0.5f)
+				if (doAdvance)
 					cutIn = ResolveCut() ? 1.0f : 0.0f;
 				const pl_shader_desc d[1] = { Storage("state_io", state, PL_DESC_ACCESS_READWRITE) };
 				const pl_shader_var v[3] = {
-					{ pl_var_float("advance"), &advance, true },
+					{ pl_var_float("advance"), &writeState, true },
 					{ pl_var_float("cut_in"), &cutIn, true },
 					{ pl_var_float("grain_floor"), &settings.grainFloor, true } };
 				if (!Compute(p->dispatch, "VideoProcessor adaptive upscale: cut state", nullptr, CUT_STATE_BODY,
@@ -1023,7 +1033,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 					++failures;
 					return unchanged;
 				}
-				if (advance > 0.5f)
+				if (doAdvance)
 				{
 					advancedSequence = sequence;
 					cutContinuous = true;
@@ -1073,13 +1083,14 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 
 			// 3. Cut-flag state update (once per source frame; ResolveCut populates P4 APL in lastApl / stats.meanLuma).
 			{
-				const float advance = sequence != advancedSequence ? 1.0f : 0.0f;
+				const bool doAdvance = sequence != advancedSequence;
+				const float writeState = (doAdvance || !hadValidState) ? 1.0f : 0.0f;
 				float cutIn = 0.0f;
-				if (advance > 0.5f)
+				if (doAdvance)
 					cutIn = ResolveCut() ? 1.0f : 0.0f;
 				const pl_shader_desc d[1] = { Storage("state_io", state, PL_DESC_ACCESS_READWRITE) };
 				const pl_shader_var v[3] = {
-					{ pl_var_float("advance"), &advance, true },
+					{ pl_var_float("advance"), &writeState, true },
 					{ pl_var_float("cut_in"), &cutIn, true },
 					{ pl_var_float("grain_floor"), &settings.grainFloor, true } };
 				if (!Compute(p->dispatch, upscale.on ? "VideoProcessor adaptive upscale: cut state" : "VideoProcessor adaptive downscale: cut state",
@@ -1088,7 +1099,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 					++failures;
 					return unchanged;
 				}
-				if (advance > 0.5f)
+				if (doAdvance)
 				{
 					advancedSequence = sequence;
 					cutContinuous = true;
@@ -1096,10 +1107,10 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 					stats.meanLuma = lastApl > 0.0f ? lastApl : 0.0f;
 				}
 				// 4. 8-3: the temporal grain map (downscale only; reads state.a > 1.5 cut flag).
-				if (!upscale.on && !UpdateMap(p->dispatch, advance > 0.5f))
+				if (!upscale.on && !UpdateMap(p->dispatch, doAdvance))
 					++failures;
 				// The motion-adapted factor map (reads state.a > 1.5 cut flag).
-				if (!UpdateMotionMap(p->dispatch, advance > 0.5f))
+				if (!UpdateMotionMap(p->dispatch, doAdvance))
 					++failures;
 			}
 		}
@@ -1179,7 +1190,21 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			cropBlkLo[0] = lx; cropBlkLo[1] = ly;
 			cropBlkHi[0] = hx; cropBlkHi[1] = hy;
 		}
-		const pl_shader_var v[12] = {
+		int prevCropBlkLo[2] = { cropBlkLo[0], cropBlkLo[1] };
+		int prevCropBlkHi[2] = { cropBlkHi[0], cropBlkHi[1] };
+		if (!first && std::isfinite(mapSourceCrop.x0) && std::isfinite(mapSourceCrop.y0) &&
+		    std::isfinite(mapSourceCrop.x1) && std::isfinite(mapSourceCrop.y1) &&
+		    mapSourceCrop.x1 > mapSourceCrop.x0 && mapSourceCrop.y1 > mapSourceCrop.y0)
+		{
+			const float prevBpx = mapBlockPx > 0.0f ? mapBlockPx : fieldBlockPx;
+			const int lx = (std::max)(0, (std::min)(bw - 1, static_cast<int>(std::floor(mapSourceCrop.x0 / prevBpx))));
+			const int ly = (std::max)(0, (std::min)(bh - 1, static_cast<int>(std::floor(mapSourceCrop.y0 / prevBpx))));
+			const int hx = (std::max)(lx, (std::min)(bw - 1, static_cast<int>(std::ceil(mapSourceCrop.x1 / prevBpx)) - 1));
+			const int hy = (std::max)(ly, (std::min)(bh - 1, static_cast<int>(std::ceil(mapSourceCrop.y1 / prevBpx)) - 1));
+			prevCropBlkLo[0] = lx; prevCropBlkLo[1] = ly;
+			prevCropBlkHi[0] = hx; prevCropBlkHi[1] = hy;
+		}
+		const pl_shader_var v[14] = {
 			{ pl_var_float("min_trusted_share"), &gf.minTrustedShare, true },
 			{ pl_var_float("first_map"), &firstF, true },
 			{ pl_var_float("shadow_bias"), &settings.shadowBias, true },
@@ -1191,8 +1216,10 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			{ pl_var_float("field_block_px"), &fieldBlockPx, true },
 			{ pl_var_float("field_vec_scale"), &fieldVecScale, true },
 			{ pl_var_ivec2("crop_blk_lo"), cropBlkLo, true },
-			{ pl_var_ivec2("crop_blk_hi"), cropBlkHi, true } };
-		if (!Compute(dispatch, "VideoProcessor adaptive downscale: grain map", NONFINITE_GLSL, MAP_BODY, d, 6, v, 12,
+			{ pl_var_ivec2("crop_blk_hi"), cropBlkHi, true },
+			{ pl_var_ivec2("prev_crop_blk_lo"), prevCropBlkLo, true },
+			{ pl_var_ivec2("prev_crop_blk_hi"), prevCropBlkHi, true } };
+		if (!Compute(dispatch, "VideoProcessor adaptive downscale: grain map", NONFINITE_GLSL, MAP_BODY, d, 6, v, 14,
 			(bw + 15) / 16, (bh + 15) / 16))
 		{
 			mapReady = false;
@@ -1235,6 +1262,19 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			cropBlkLo[0] = lx; cropBlkLo[1] = ly;
 			cropBlkHi[0] = hx; cropBlkHi[1] = hy;
 		}
+		int prevCropBlkLo[2] = { cropBlkLo[0], cropBlkLo[1] };
+		int prevCropBlkHi[2] = { cropBlkHi[0], cropBlkHi[1] };
+		if (!pass.first && std::isfinite(pass.prevSourceCrop.x0) && std::isfinite(pass.prevSourceCrop.y0) &&
+		    std::isfinite(pass.prevSourceCrop.x1) && std::isfinite(pass.prevSourceCrop.y1) &&
+		    pass.prevSourceCrop.x1 > pass.prevSourceCrop.x0 && pass.prevSourceCrop.y1 > pass.prevSourceCrop.y0)
+		{
+			const int lx = (std::max)(0, (std::min)(bw - 1, static_cast<int>(std::floor(pass.prevSourceCrop.x0 / fieldBlockPx))));
+			const int ly = (std::max)(0, (std::min)(bh - 1, static_cast<int>(std::floor(pass.prevSourceCrop.y0 / fieldBlockPx))));
+			const int hx = (std::max)(lx, (std::min)(bw - 1, static_cast<int>(std::ceil(pass.prevSourceCrop.x1 / fieldBlockPx)) - 1));
+			const int hy = (std::max)(ly, (std::min)(bh - 1, static_cast<int>(std::ceil(pass.prevSourceCrop.y1 / fieldBlockPx)) - 1));
+			prevCropBlkLo[0] = lx; prevCropBlkLo[1] = ly;
+			prevCropBlkHi[0] = hx; prevCropBlkHi[1] = hy;
+		}
 		std::vector<pl_shader_desc> d = {
 			Sampled("field", pass.field, false),
 			Sampled("frame_trust", pass.frameTrust, false),
@@ -1255,7 +1295,9 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			{ pl_var_float("field_block_px"), &fieldBlockPx, true },
 			{ pl_var_float("field_vec_scale"), &fieldVecScale, true },
 			{ pl_var_ivec2("crop_blk_lo"), cropBlkLo, true },
-			{ pl_var_ivec2("crop_blk_hi"), cropBlkHi, true }
+			{ pl_var_ivec2("crop_blk_hi"), cropBlkHi, true },
+			{ pl_var_ivec2("prev_crop_blk_lo"), prevCropBlkLo, true },
+			{ pl_var_ivec2("prev_crop_blk_hi"), prevCropBlkHi, true }
 		};
 		std::string hdr = MotionHeader();
 		if (pass.refined != nullptr)
@@ -1364,6 +1406,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		pass.fieldBlockPx = static_cast<float>(motion.fieldBlockPx > 0 ? motion.fieldBlockPx : 16);
 		pass.fieldVecScale = (motion.scaleToSourcePx > 0.0f && std::isfinite(motion.scaleToSourcePx)) ? motion.scaleToSourcePx : 1.0f;
 		pass.sourceCrop = motion.sourceCrop;
+		pass.prevSourceCrop = pass.first ? motion.sourceCrop : motionSourceCrop;
 		if (!DispatchMotionMap(dispatch, pass))
 		{
 			motionReady = false;

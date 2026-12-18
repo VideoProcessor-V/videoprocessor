@@ -781,12 +781,12 @@ if (li == 0u) {
     htot.x = sm[1452] + sm[1453] + sm[1454] + sm[1455];
     htot.y = sm[1456] + sm[1457] + sm[1458] + sm[1459];
 #ifdef PICT
-    // The tile's pixels inside the active picture, and its half texels whose 2 x 2 box is.
+    // The tile's pixels inside the active picture, and its half texels overlapping the active picture.
     ivec2 tlo = max(origin, PIC_LO(sz));
     ivec2 thi = min(min(origin + ivec2(BLK - 1), sz - ivec2(1)), PIC_HI(sz));
     ivec2 tn = max(thi - tlo + ivec2(1), ivec2(0));
-    ivec2 hlo = max(qb, (PIC_LO(sz) + ivec2(1)) / 2);
-    ivec2 hhi2 = min(min(qb + ivec2(HB - 1), hsz - ivec2(1)), (PIC_HI(sz) + ivec2(1)) / 2 - ivec2(1));
+    ivec2 hlo = max(qb, PIC_LO(sz) / 2);
+    ivec2 hhi2 = min(min(qb + ivec2(HB - 1), hsz - ivec2(1)), PIC_HI(sz) / 2);
     ivec2 hn2 = max(hhi2 - hlo + ivec2(1), ivec2(0));
     float n = max(float(tn.x * tn.y), 1.0);
     float hn = max(float(hn2.x * hn2.y), 1.0);
@@ -896,12 +896,12 @@ for (uint s = 128u; s > 0u; s >>= 1u) {
 }
 if (li == 0u) {
 #ifdef PICT
-    // The tile's pixels inside the active picture, and its half texels whose 2 x 2 box is (matching FAST_MEASURE_BODY).
+    // The tile's pixels inside the active picture, and its half texels overlapping the active picture (matching FAST_MEASURE_BODY).
     ivec2 tlo = max(origin, PIC_LO(sz));
     ivec2 thi = min(min(origin + ivec2(BLK - 1), sz - ivec2(1)), PIC_HI(sz));
     ivec2 tn = max(thi - tlo + ivec2(1), ivec2(0));
-    ivec2 hlo = max(qb, (PIC_LO(sz) + ivec2(1)) / 2);
-    ivec2 hhi2 = min(min(qb + ivec2(HB - 1), hsz - ivec2(1)), (PIC_HI(sz) + ivec2(1)) / 2 - ivec2(1));
+    ivec2 hlo = max(qb, PIC_LO(sz) / 2);
+    ivec2 hhi2 = min(min(qb + ivec2(HB - 1), hsz - ivec2(1)), PIC_HI(sz) / 2);
     ivec2 hn2 = max(hhi2 - hlo + ivec2(1), ivec2(0));
     float tile_pixels = float(tn.x * tn.y);
     float n = max(tile_pixels, 1.0);
@@ -1235,7 +1235,15 @@ for (int q = 0; q < 4; q++) {
 		{
 			int w = 0, h = 0;
 			double scale = 0.0;
-			bool operator==(const Geometry& o) const { return w == o.w && h == o.h && scale == o.scale; }
+			bool pict = false;
+			int picBounds[4] = {};
+			bool operator==(const Geometry& o) const
+			{
+				if (w != o.w || h != o.h || scale != o.scale || pict != o.pict)
+					return false;
+				return !pict || (picBounds[0] == o.picBounds[0] && picBounds[1] == o.picBounds[1] &&
+				                 picBounds[2] == o.picBounds[2] && picBounds[3] == o.picBounds[3]);
+			}
 		};
 
 
@@ -1246,7 +1254,7 @@ for (int q = 0; q < 4; q++) {
 #define PIC_LO(hi) ivec2(pic_rect.xy)
 #define PIC_HI(hi) ivec2(pic_rect.zw)
 #define PIC_IN(p) (all(greaterThanEqual(p, ivec2(pic_rect.xy))) && all(lessThanEqual(p, ivec2(pic_rect.zw))))
-#define PIC_HALF_IN(q) (all(greaterThanEqual(2 * (q), ivec2(pic_rect.xy))) && all(lessThanEqual(2 * (q) + ivec2(1), ivec2(pic_rect.zw))))
+#define PIC_HALF_IN(q) (all(greaterThanEqual(2 * (q) + ivec2(1), ivec2(pic_rect.xy))) && all(lessThanEqual(2 * (q), ivec2(pic_rect.zw))))
 )GLSL";
 		const char* const NO_PICT_MACROS = R"GLSL(
 #define PIC_LO(hi) ivec2(0)
@@ -1528,7 +1536,12 @@ for (int q = 0; q < 4; q++) {
 			c.codeScale = static_cast<float>(1.0 / codeUnit);
 			int bounds[4];
 			c.pict = PictureBounds(params.picture, c.geometry.w, c.geometry.h, bounds);
-			for (int i = 0; i < 4; ++i) c.picRect[i] = static_cast<float>(bounds[i]);
+			c.geometry.pict = c.pict;
+			for (int i = 0; i < 4; ++i)
+			{
+				c.geometry.picBounds[i] = c.pict ? bounds[i] : 0;
+				c.picRect[i] = static_cast<float>(bounds[i]);
+			}
 			c.rgb = frame && PlaneKind(*frame) == 1;
 			if (c.rgb)
 			{

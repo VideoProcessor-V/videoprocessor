@@ -183,6 +183,7 @@ namespace TdV2
 			bool hasClean = false;
 			bool isNorm16 = false;
 			double codeScale = 1.0;
+			ActiveRect active{};
 			uint64_t tick = 0;
 			pl_tex srcTex = nullptr;  // source luma texture identity guard (prevents phase/main aliasing)
 			pl_tex codeTex = nullptr; // w x h R16 (native bridge) or R32F signal codes (clean when hasClean, else received codes)
@@ -198,6 +199,7 @@ namespace TdV2
 			bool isNorm16 = false;
 			bool isAffine = false;
 			double codeScale = 1.0;
+			ActiveRect lumaActive{};
 			pl_tex uvTex = nullptr;   // cw x ch RG16 (native bridge) or RG32F signal codes
 		};
 
@@ -261,6 +263,7 @@ namespace TdV2
 		double lazyLcInCodeScale = 1.0;
 		double lazyLcRecCodeScale = 1.0;
 		int lazyLcSourceBits = 10;
+		ActiveRect lazyLcActive{};
 		pl_tex lazyLcOutYTex = nullptr;
 		pl_tex lazyLcRecYTex = nullptr;
 		pl_tex lazyLcCleanYTex = nullptr;
@@ -274,6 +277,7 @@ namespace TdV2
 			lazyLcInCodeScale = 1.0;
 			lazyLcRecCodeScale = 1.0;
 			lazyLcSourceBits = 10;
+			lazyLcActive = ActiveRect{};
 			lazyLcOutYTex = nullptr;
 			lazyLcRecYTex = nullptr;
 			lazyLcCleanYTex = nullptr;
@@ -886,13 +890,15 @@ namespace TdV2
 			int& ioDispatches,
 			bool allowRingCache = true,
 			bool useNorm16 = false,
-			double nativeCodeUnit = 1.0)
+			double nativeCodeUnit = 1.0,
+			const ActiveRect& active = ActiveRect{})
 		{
 			outHasClean = false;
 			if (!gpu || !dispatch || !srcYTex || srcYTex->params.w <= 0 || srcYTex->params.h <= 0 || !(codeUnit > 0.0))
 				return nullptr;
 			const int w = srcYTex->params.w;
 			const int h = srcYTex->params.h;
+			const ActiveRect effAr = active.Empty() ? ActiveRect::Full(w, h) : active.ClampedTo(w, h);
 			const pl_fmt fmtR16 = useNorm16 ? VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R16) : nullptr;
 			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
 			const bool effNorm16 = (useNorm16 && fmtR16 != nullptr && nativeCodeUnit > 0.0);
@@ -946,6 +952,7 @@ namespace TdV2
 				{
 					if (s.srcTex == srcYTex && s.w == w && s.h == h &&
 					    s.sourceBits == sourceBits && s.isNorm16 == effNorm16 &&
+					    s.active == effAr &&
 					    std::fabs(s.codeScale - expectedCodeScale) <= 1e-4 && s.codeTex != nullptr)
 					{
 						sameSeqPick = static_cast<int>(i);
@@ -1007,6 +1014,7 @@ namespace TdV2
 			const bool sameContent = slot.valid && slot.seq == seq && slot.srcTex == srcYTex &&
 				slot.w == w && slot.h == h && slot.sourceBits == sourceBits &&
 				slot.hasClean == wantClean && slot.isNorm16 == effNorm16 &&
+				slot.active == effAr &&
 				std::fabs(slot.codeScale - expectedCodeScale) <= 1e-4;
 			if (!sameContent)
 			{
@@ -1071,6 +1079,7 @@ namespace TdV2
 			slot.hasClean = (p10Frame != nullptr);
 			slot.isNorm16 = effNorm16;
 			slot.codeScale = expectedCodeScale;
+			slot.active = effAr;
 			slot.srcTex = srcYTex;
 			slot.tick = ++codeRingTick;
 			outHasClean = slot.hasClean;

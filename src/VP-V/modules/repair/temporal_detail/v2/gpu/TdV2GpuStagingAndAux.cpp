@@ -141,14 +141,20 @@ namespace Gpu
 			return res;
 		}
 
-		// H6: Cut / invalid span, fadeKeep <= 0, resolution change, seek, or non-consecutive frame sequence resets carry AND anchor!
+		const ActiveRect effActive = in.activeRect.Empty()
+			? ActiveRect::Full(w, h)
+			: in.activeRect.ClampedTo(w, h);
+		// H6: Cut / invalid span, fadeKeep <= 0, resolution/active-rect change, seek, or non-consecutive frame sequence resets carry AND anchor!
 		const bool hasPersistentTemporalState = hasCarry_ || hasAnchor_;
 		const bool seqDiscontinuous = hasPersistentTemporalState && hasLastSeq_ &&
 			!(in.seq == 0 && lastSeq_ == 0) &&
 			(in.seq != lastSeq_ + 1);
 		const bool dimChanged = (hasCarry_ && (carryW_ != w || carryH_ != h)) ||
 		                        (hasAnchor_ && (anchorW_ != w || anchorH_ != h));
-		if (effectiveCut || seqDiscontinuous || dimChanged)
+		const bool activeChanged = (hasCarry_ && !(carryActive_ == effActive)) ||
+		                           (hasAnchor_ && !(anchorActive_ == effActive)) ||
+		                           (!lastProcessedActive_.Empty() && !(lastProcessedActive_ == effActive));
+		if (effectiveCut || seqDiscontinuous || dimChanged || activeChanged)
 		{
 			ResetCarry(gpu);
 			res.carryReset = true;
@@ -311,11 +317,12 @@ namespace Gpu
 		const int maxAnchorAge = cfg_.enableDpbDetailBankV2
 			? (cfg_.maxDpbBankAgeFrames > 0 ? cfg_.maxDpbBankAgeFrames : 4 * kContractBackRefs)
 			: (cfg_.maxAnchorAgeFrames > 0 ? cfg_.maxAnchorAgeFrames : kContractBackRefs);
-		if (hasAnchor_ && (anchorAgeFrames_ > maxAnchorAge || anchorW_ != w || anchorH_ != h))
+		if (hasAnchor_ && (anchorAgeFrames_ > maxAnchorAge || anchorW_ != w || anchorH_ != h || !(anchorActive_ == effActive)))
 		{
 			hasAnchor_ = false;
 			anchorW_ = 0;
 			anchorH_ = 0;
+			anchorActive_ = ActiveRect{};
 			anchorAgeFrames_ = 0;
 			anchorHomography_ = Homography3x3{};
 		}
@@ -468,6 +475,7 @@ namespace Gpu
 				hasCarry_ = true;
 				carryW_ = w;
 				carryH_ = h;
+				carryActive_ = effActive;
 			}
 			if (effFaceMask != nullptr && !effFaceMask->empty())
 			{
@@ -494,6 +502,7 @@ namespace Gpu
 					hasAnchor_ = true;
 					anchorW_ = w;
 					anchorH_ = h;
+					anchorActive_ = effActive;
 					anchorAgeFrames_ = 1;
 					anchorHomography_ = AnchorHomographyAtReanchor(in.stepCameraHomography);
 					anchorSourceTex_ = nullptr;
@@ -561,6 +570,7 @@ namespace Gpu
 				hasCarry_ = true;
 				carryW_ = w;
 				carryH_ = h;
+				carryActive_ = effActive;
 			}
 			else
 			{
@@ -576,6 +586,7 @@ namespace Gpu
 					hasAnchor_ = true;
 					anchorW_ = w;
 					anchorH_ = h;
+					anchorActive_ = effActive;
 					anchorAgeFrames_ = 1;
 					anchorHomography_ = AnchorHomographyAtReanchor(in.stepCameraHomography);
 					anchorSourceTex_ = nullptr;
@@ -1188,10 +1199,12 @@ namespace Gpu
 			return false;
 
 		ownerGpu_ = gpu;
-		if (lastProcessedW_ > 0 && (lastProcessedW_ != w || lastProcessedH_ != h))
+		if ((lastProcessedW_ > 0 && (lastProcessedW_ != w || lastProcessedH_ != h)) ||
+		    (!lastProcessedActive_.Empty() && !(lastProcessedActive_ == ar)))
 			FlushBandRingCache(gpu);
 		lastProcessedW_ = w;
 		lastProcessedH_ = h;
+		lastProcessedActive_ = ar;
 		scratchShort_ = false;
 		const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
 		const pl_fmt fmtRG16 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG16);

@@ -400,6 +400,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			motionValid[m] = false;
 			motionWasCut[m] = false;
 			motionField[m] = nullptr;
+			motionCrop[m] = pl_rect2df{};
 		}
 		if (motionState && gpu)
 			pl_tex_destroy(gpu, &motionState);
@@ -440,6 +441,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				motionValid[m] = false;
 				motionWasCut[m] = false;
 				motionField[m] = nullptr;
+				motionCrop[m] = pl_rect2df{};
 				motionSeq[m] = 0;
 			}
 			activeMotionSlot = -1;
@@ -462,22 +464,33 @@ if (p.x < sz.x && p.y < sz.y) {
 		// from clobbering A = N's active motion map or forcing pass.first = true on cadence repeats.
 		// HIGH #4: guard sequence > 0 (sequence == 0 never caches/poisons slot 0), and on cut == true
 		// invalidate any existing slot with motionSeq == t.sequence so stale pre-cut slots cannot survive.
+		const int blockPx = t.fieldBlockPx > 0 ? t.fieldBlockPx : 16;
+		const int delivW = t.deliveredW > 0 ? t.deliveredW : bw * blockPx;
+		const int delivH = t.deliveredH > 0 ? t.deliveredH : bh * blockPx;
+		const pl_rect2df resolvedCrop = (activeCrop && activeCrop->x1 > activeCrop->x0 && activeCrop->y1 > activeCrop->y0)
+			? *activeCrop
+			: pl_rect2df{ 0.0f, 0.0f, static_cast<float>(delivW), static_cast<float>(delivH) };
 		if (t.sequence > 0)
 		{
 			for (int m = 0; m < kMotionSlots; ++m)
 			{
 				if (motionValid[m] && motionSeq[m] == t.sequence)
 				{
-					if (!t.cut || (motionWasCut[m] && motionField[m] == t.field))
+					const bool sameCrop = std::fabs(motionCrop[m].x0 - resolvedCrop.x0) <= 1e-3f &&
+						std::fabs(motionCrop[m].y0 - resolvedCrop.y0) <= 1e-3f &&
+						std::fabs(motionCrop[m].x1 - resolvedCrop.x1) <= 1e-3f &&
+						std::fabs(motionCrop[m].y1 - resolvedCrop.y1) <= 1e-3f;
+					if (sameCrop && (!t.cut || (motionWasCut[m] && motionField[m] == t.field)))
 					{
 						activeMotionSlot = m;
 						lastMotionReset = false;
 						return true;
 					}
-					// Pre-cut slot (or cut with updated motion field): invalidate and recompute with pass.first = true.
+					// Pre-cut slot, crop change, or cut with updated motion field: invalidate and recompute.
 					motionValid[m] = false;
 					motionWasCut[m] = false;
 					motionField[m] = nullptr;
+					motionCrop[m] = pl_rect2df{};
 				}
 			}
 		}
@@ -514,9 +527,6 @@ if (p.x < sz.x && p.y < sz.y) {
 			}
 		}
 		const int readIdx = (prevIdx >= 0) ? prevIdx : ((writeIdx + 1) % kMotionSlots);
-		const int blockPx = t.fieldBlockPx > 0 ? t.fieldBlockPx : 16;
-		const int delivW = t.deliveredW > 0 ? t.deliveredW : bw * blockPx;
-		const int delivH = t.deliveredH > 0 ? t.deliveredH : bh * blockPx;
 		AdaptiveDownscale::MotionMapPass pass;
 		pass.field = t.field;
 		pass.frameTrust = t.frameTrust;
@@ -550,9 +560,8 @@ if (p.x < sz.x && p.y < sz.y) {
 		pass.focusTex = activeFocusTex;
 		pass.minTrustedShare = t.minTrustedShare;
 		pass.first = (prevIdx < 0) || t.cut;
-		pass.sourceCrop = (activeCrop && activeCrop->x1 > activeCrop->x0 && activeCrop->y1 > activeCrop->y0)
-			? *activeCrop
-			: pl_rect2df{ 0.0f, 0.0f, static_cast<float>(delivW), static_cast<float>(delivH) };
+		pass.sourceCrop = resolvedCrop;
+		pass.prevSourceCrop = pass.first ? resolvedCrop : motionCrop[readIdx];
 		const float activeCropH = pass.sourceCrop.y1 - pass.sourceCrop.y0;
 		pass.cropH = activeCropH > 0.0f ? activeCropH : static_cast<float>(delivH);
 		pass.frameSeconds = t.frameSeconds;
@@ -568,12 +577,14 @@ if (p.x < sz.x && p.y < sz.y) {
 			motionValid[writeIdx] = false;
 			motionWasCut[writeIdx] = false;
 			motionField[writeIdx] = nullptr;
+			motionCrop[writeIdx] = pl_rect2df{};
 			activeMotionSlot = -1;
 			return false;
 		}
 		motionValid[writeIdx] = (t.sequence > 0);
 		motionWasCut[writeIdx] = (t.sequence > 0) && t.cut;
 		motionField[writeIdx] = (t.sequence > 0) ? t.field : nullptr;
+		motionCrop[writeIdx] = (t.sequence > 0) ? resolvedCrop : pl_rect2df{};
 		motionSeq[writeIdx] = t.sequence;
 		activeMotionSlot = writeIdx;
 		lastMotionReset = pass.first;

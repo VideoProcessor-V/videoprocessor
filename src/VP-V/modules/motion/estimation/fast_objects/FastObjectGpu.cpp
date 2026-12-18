@@ -114,6 +114,15 @@ float SampleGrainVar(float sx, float sy)
     return max(0.0, gGrainVar.Load(int3(gx, gy, 0)));
 }
 
+void ActiveTexelBoundsAxis(float picLo, float picHi, float sc, float invSc, int dim, out float loOut, out float hiOut)
+{
+    float hiLim = max(0.0, (float)(dim - 1));
+    loOut = clamp(ceil(picLo * invSc - 1e-4), 0.0, hiLim);
+    hiOut = (picHi >= hiLim * sc + 0.5)
+        ? hiLim
+        : clamp(floor(picHi * invSc + 1e-4) - 1.0, loOut, hiLim);
+}
+
 float2 ApplyHomog(float4 m0, float4 m1, float4 m2, float2 p)
 {
     float w = m1.z * p.x + m1.w * p.y + m2.x;
@@ -482,8 +491,9 @@ void ComputeChannelMad512(
     int hyMax = clamp((int)ceil(picRect.w * invChScale.y), hyMin + 1, h);
     int hxSpan = max(hxMax - hxMin, 1);
     int hySpan = max(hyMax - hyMin, 1);
-    float maxX = (float)(w - 1);
-    float maxY = (float)(h - 1);
+    float minX, maxX, minY, maxY;
+    ActiveTexelBoundsAxis(picRect.x, picRect.z, chScale.x, invChScale.x, w, minX, maxX);
+    ActiveTexelBoundsAxis(picRect.y, picRect.w, chScale.y, invChScale.y, h, minY, maxY);
 
     // 64 x 16 = 1,024 stratified Camera-block probes (4 per thread) with coprime permutation
     // (997 is prime, gcd(997, 1024) == 1 -> bijection over [0..1023]) so sMadBuf[0..511] samples
@@ -512,7 +522,7 @@ void ComputeChannelMad512(
             float2 pc = float2(sx - picScale.x, sy - picScale.y);
             float2 prevC = ApplyHomog(mapPrev0, mapPrev1, mapPrev2, pc);
             float2 hPrev = (prevC + picScale.xy) * invChScale - 0.5;
-            if (hPrev.x >= 0.0 && hPrev.x <= maxX && hPrev.y >= 0.0 && hPrev.y <= maxY)
+            if (hPrev.x >= minX && hPrev.x <= maxX && hPrev.y >= minY && hPrev.y <= maxY)
             {
                 float curV = curTex.Load(int3(hx, hy, 0));
                 float prevV; float4 qP; int2 bP; float2 fP;
@@ -569,8 +579,9 @@ void ComputeChannelMad512RG(
     int hyMax = clamp((int)ceil(picRect.w * invChScale.y), hyMin + 1, h);
     int hxSpan = max(hxMax - hxMin, 1);
     int hySpan = max(hyMax - hyMin, 1);
-    float maxX = (float)(w - 1);
-    float maxY = (float)(h - 1);
+    float minX, maxX, minY, maxY;
+    ActiveTexelBoundsAxis(picRect.x, picRect.z, chScale.x, invChScale.x, w, minX, maxX);
+    ActiveTexelBoundsAxis(picRect.y, picRect.w, chScale.y, invChScale.y, h, minY, maxY);
 
     for (uint stepIdx = 0u; stepIdx < 4u; ++stepIdx)
     {
@@ -595,7 +606,7 @@ void ComputeChannelMad512RG(
             float2 pc = float2(sx - picScale.x, sy - picScale.y);
             float2 prevC = ApplyHomog(mapPrev0, mapPrev1, mapPrev2, pc);
             float2 hPrev = (prevC + picScale.xy) * invChScale - 0.5;
-            if (hPrev.x >= 0.0 && hPrev.x <= maxX && hPrev.y >= 0.0 && hPrev.y <= maxY)
+            if (hPrev.x >= minX && hPrev.x <= maxX && hPrev.y >= minY && hPrev.y <= maxY)
             {
                 float2 curV2 = curTex.Load(int3(hx, hy, 0));
                 float curV = useGreen ? curV2.y : curV2.x;
@@ -1060,10 +1071,11 @@ void CSResidualAndReduce(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupI
         hPrev = (prevC + picScale.xy) * invScale - 0.5;
         hNext = (nextC + picScale.xy) * invScale - 0.5;
 
-        float maxX = (float)(w - 1);
-        float maxY = (float)(h - 1);
-        if (!(hPrev.x >= 0.0 && hPrev.x <= maxX && hPrev.y >= 0.0 && hPrev.y <= maxY &&
-              hNext.x >= 0.0 && hNext.x <= maxX && hNext.y >= 0.0 && hNext.y <= maxY))
+        float minX, maxX, minY, maxY;
+        ActiveTexelBoundsAxis(picRect.x, picRect.z, scale, invScale, w, minX, maxX);
+        ActiveTexelBoundsAxis(picRect.y, picRect.w, scale, invScale, h, minY, maxY);
+        if (!(hPrev.x >= minX && hPrev.x <= maxX && hPrev.y >= minY && hPrev.y <= maxY &&
+              hNext.x >= minX && hNext.x <= maxX && hNext.y >= minY && hNext.y <= maxY))
         {
             ok = false;
         }
@@ -1292,8 +1304,11 @@ void CSResidualAndReduce(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupI
                 float2 cpc = float2(((float)chx + 0.5) * cScale.x - picScale.x, ((float)chy + 0.5) * cScale.y - picScale.y);
                 chPrev = (ApplyHomog(mapPrev0, mapPrev1, mapPrev2, cpc) + picScale.xy) * invCScale - 0.5;
                 chNext = (ApplyHomog(mapNext0, mapNext1, mapNext2, cpc) + picScale.xy) * invCScale - 0.5;
-                chromaBoundsOk = (chPrev.x >= 0.0 && chPrev.x <= (float)(cw - 1) && chPrev.y >= 0.0 && chPrev.y <= (float)(ch - 1) &&
-                                  chNext.x >= 0.0 && chNext.x <= (float)(cw - 1) && chNext.y >= 0.0 && chNext.y <= (float)(ch - 1));
+                float cMinX, cMaxX, cMinY, cMaxY;
+                ActiveTexelBoundsAxis(picRect.x, picRect.z, cScale.x, invCScale.x, cw, cMinX, cMaxX);
+                ActiveTexelBoundsAxis(picRect.y, picRect.w, cScale.y, invCScale.y, ch, cMinY, cMaxY);
+                chromaBoundsOk = (chPrev.x >= cMinX && chPrev.x <= cMaxX && chPrev.y >= cMinY && chPrev.y <= cMaxY &&
+                                  chNext.x >= cMinX && chNext.x <= cMaxX && chNext.y >= cMinY && chNext.y <= cMaxY);
             }
             if (chromaBoundsOk)
             {
@@ -2262,10 +2277,11 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
             float2 pc = float2(sx - picScale.x, sy - picScale.y);
             hPrev = (ApplyHomog(mapPrev0, mapPrev1, mapPrev2, pc) + picScale.xy) * invScale - 0.5;
             hNext = (ApplyHomog(mapNext0, mapNext1, mapNext2, pc) + picScale.xy) * invScale - 0.5;
-            float maxX = (float)(w - 1);
-            float maxY = (float)(h - 1);
-            if (!(hPrev.x >= 0.0 && hPrev.x <= maxX && hPrev.y >= 0.0 && hPrev.y <= maxY &&
-                  hNext.x >= 0.0 && hNext.x <= maxX && hNext.y >= 0.0 && hNext.y <= maxY))
+            float minX, maxX, minY, maxY;
+            ActiveTexelBoundsAxis(picRect.x, picRect.z, scale, invScale, w, minX, maxX);
+            ActiveTexelBoundsAxis(picRect.y, picRect.w, scale, invScale, h, minY, maxY);
+            if (!(hPrev.x >= minX && hPrev.x <= maxX && hPrev.y >= minY && hPrev.y <= maxY &&
+                  hNext.x >= minX && hNext.x <= maxX && hNext.y >= minY && hNext.y <= maxY))
             {
                 ok = false;
             }
@@ -2336,8 +2352,11 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                 float2 cpc = float2(csx - picScale.x, csy - picScale.y);
                 chPrev420 = (ApplyHomog(mapPrev0, mapPrev1, mapPrev2, cpc) + picScale.xy) * invCScale - 0.5;
                 chNext420 = (ApplyHomog(mapNext0, mapNext1, mapNext2, cpc) + picScale.xy) * invCScale - 0.5;
-                if (chPrev420.x >= 0.0 && chPrev420.x <= (float)(cw - 1) && chPrev420.y >= 0.0 && chPrev420.y <= (float)(ch - 1) &&
-                    chNext420.x >= 0.0 && chNext420.x <= (float)(cw - 1) && chNext420.y >= 0.0 && chNext420.y <= (float)(ch - 1))
+                float cMinX, cMaxX, cMinY, cMaxY;
+                ActiveTexelBoundsAxis(picRect.x, picRect.z, cScale, invCScale, cw, cMinX, cMaxX);
+                ActiveTexelBoundsAxis(picRect.y, picRect.w, cScale, invCScale, ch, cMinY, cMaxY);
+                if (chPrev420.x >= cMinX && chPrev420.x <= cMaxX && chPrev420.y >= cMinY && chPrev420.y <= cMaxY &&
+                    chNext420.x >= cMinX && chNext420.x <= cMaxX && chNext420.y >= cMinY && chNext420.y <= cMaxY)
                 {
                     cOk420 = true;
                     int cpx0 = (int)floor(chPrev420.x), cpy0 = (int)floor(chPrev420.y);
@@ -4239,8 +4258,20 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 		const double cScaleY = subsampledChroma ? (scale * static_cast<double>(h) / static_cast<double>(chromaH)) : scale;
 		const double invCScaleX = 1.0 / cScaleX;
 		const double invCScaleY = 1.0 / cScaleY;
-		const float maxValidCXf = static_cast<float>(chromaW - 1);
-		const float maxValidCYf = static_cast<float>(chromaH - 1);
+		auto activeBoundsAxisF = [](double picLo, double picHi, double sc, double invSc, int dim, float& loOut, float& hiOut)
+		{
+			const double hiLim = (std::max)(0.0, static_cast<double>(dim - 1));
+			const double lo = (std::max)(0.0, (std::min)(hiLim, std::ceil(picLo * invSc - 1e-4)));
+			const double hi = (picHi >= hiLim * sc + 0.5)
+				? hiLim
+				: (std::max)(lo, (std::min)(hiLim, std::floor(picHi * invSc + 1e-4) - 1.0));
+			loOut = static_cast<float>(lo);
+			hiOut = static_cast<float>(hi);
+		};
+		float minValidCXf = 0.0f, maxValidCXf = static_cast<float>(chromaW - 1);
+		float minValidCYf = 0.0f, maxValidCYf = static_cast<float>(chromaH - 1);
+		activeBoundsAxisF(static_cast<double>(pic.left), static_cast<double>(pic.right), cScaleX, invCScaleX, chromaW, minValidCXf, maxValidCXf);
+		activeBoundsAxisF(static_cast<double>(pic.top), static_cast<double>(pic.bottom), cScaleY, invCScaleY, chromaH, minValidCYf, maxValidCYf);
 
 		const double sigmaQ = cfg.QuantizationSigma();
 		const double twoSigmaQ2 = 2.0 * sigmaQ * sigmaQ;
@@ -4341,8 +4372,10 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 		constexpr uint8_t kP8SplitMask = 1u << 5;
 		constexpr uint8_t kBorderMask = 1u << 6;
 		constexpr uint8_t kQuadEligible = 1u << 7;
-		const float maxValidXf = static_cast<float>(w - 1);
-		const float maxValidYf = static_cast<float>(h - 1);
+		float minValidXf = 0.0f, maxValidXf = static_cast<float>(w - 1);
+		float minValidYf = 0.0f, maxValidYf = static_cast<float>(h - 1);
+		activeBoundsAxisF(static_cast<double>(pic.left), static_cast<double>(pic.right), scale, 1.0 / scale, w, minValidXf, maxValidXf);
+		activeBoundsAxisF(static_cast<double>(pic.top), static_cast<double>(pic.bottom), scale, 1.0 / scale, h, minValidYf, maxValidYf);
 		const float fadeGainPrevF = static_cast<float>(in.fadeGainPrev);
 		const float fadeOffPrevF = static_cast<float>(in.fadeOffsetPrev);
 		const float fadeGainNextF = static_cast<float>(in.fadeGainNext);
@@ -4485,8 +4518,8 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 					const float hNextY = static_cast<float>((nyC + picCy) * invScaleD - 0.5);
 					if (!CameraModel::IsFiniteBits(hPrevX) || !CameraModel::IsFiniteBits(hPrevY) ||
 						!CameraModel::IsFiniteBits(hNextX) || !CameraModel::IsFiniteBits(hNextY) ||
-						hPrevX < 0.0f || hPrevX > maxValidXf || hPrevY < 0.0f || hPrevY > maxValidYf ||
-						hNextX < 0.0f || hNextX > maxValidXf || hNextY < 0.0f || hNextY > maxValidYf)
+						hPrevX < minValidXf || hPrevX > maxValidXf || hPrevY < minValidYf || hPrevY > maxValidYf ||
+						hNextX < minValidXf || hNextX > maxValidXf || hNextY < minValidYf || hNextY > maxValidYf)
 						continue;
 
 					CellPixStage1& p = pix[pixCount++];
@@ -4578,8 +4611,8 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 							const float cNextY = static_cast<float>((cnyC + picCy) * invCScaleY - 0.5);
 							cOk = CameraModel::IsFiniteBits(cPrevX) && CameraModel::IsFiniteBits(cPrevY) &&
 								CameraModel::IsFiniteBits(cNextX) && CameraModel::IsFiniteBits(cNextY) &&
-								cPrevX >= 0.0f && cPrevX <= maxValidCXf && cPrevY >= 0.0f && cPrevY <= maxValidCYf &&
-								cNextX >= 0.0f && cNextX <= maxValidCXf && cNextY >= 0.0f && cNextY <= maxValidCYf;
+								cPrevX >= minValidCXf && cPrevX <= maxValidCXf && cPrevY >= minValidCYf && cPrevY <= maxValidCYf &&
+								cNextX >= minValidCXf && cNextX <= maxValidCXf && cNextY >= minValidCYf && cNextY <= maxValidCYf;
 							if (cOk)
 							{
 								p.cPrevCoord = MakeBilinCoordF32(chromaW, chromaH, cPrevX, cPrevY);

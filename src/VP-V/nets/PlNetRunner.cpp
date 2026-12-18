@@ -349,6 +349,8 @@ namespace VpNets
 		std::vector<int> scratchIvals;
 		std::vector<float> scratchMuls;
 		std::vector<float> scratchEvalStack;
+		std::string scratchAliasHeader;
+		std::string scratchFullHeader;
 		VpvGpu::ParamSsboPool paramSsboPool;
 		bool renderKeyArmed = false;
 		uint64_t armedRenderKey = 0;
@@ -635,18 +637,40 @@ namespace VpNets
 			m.scratchBusyTex.push_back(t);
 		}
 		m.scratchDescs.clear();
+		m.scratchAliasHeader.clear();
+		auto pushUniqueFusedSampled = [&](const char* descName, pl_tex tex)
+		{
+			for (const pl_shader_desc& existing : m.scratchDescs)
+			{
+				if (existing.desc.type == PL_DESC_SAMPLED_TEX && existing.binding.object == tex)
+				{
+					m.scratchAliasHeader += std::string("#define ") + descName + " " + existing.desc.name + "\n";
+					return;
+				}
+			}
+			m.scratchDescs.push_back(VpvGpu::Sampled(descName, tex));
+		};
 		for (size_t g = 0; g < m.scratchFusedIns.size(); ++g)
-			m.scratchDescs.push_back(VpvGpu::Sampled(pf->inputDescNames[g].c_str(), m.scratchFusedIns[g]));
+			pushUniqueFusedSampled(pf->inputDescNames[g].c_str(), m.scratchFusedIns[g]);
 		if (gate)
-			m.scratchDescs.push_back(VpvGpu::Sampled("NFG_raw", gate));
+			pushUniqueFusedSampled("NFG_raw", gate);
 		for (size_t o = 0; o < m.scratchFusedOuts.size(); ++o)
 			m.scratchDescs.push_back(VpvGpu::Storage(pf->outputDescNames[o].c_str(), m.scratchFusedOuts[o]));
+		const char* fusedHeaderPtr = fs.glsl.c_str();
+		if (!m.scratchAliasHeader.empty())
+		{
+			m.scratchFullHeader.clear();
+			m.scratchFullHeader.reserve(m.scratchAliasHeader.size() + fs.glsl.size());
+			m.scratchFullHeader += m.scratchAliasHeader;
+			m.scratchFullHeader += fs.glsl;
+			fusedHeaderPtr = m.scratchFullHeader.c_str();
+		}
 		const int size[2] = { w, h };
 		pl_shader_var sv{};
 		sv.var = pl_var_ivec2("nf_size");
 		sv.data = size;
 		const VpvGpu::PassStatus st = VpvGpu::PassDetailedWithParamSsboOverflow(m.gpu, dispatch, m.paramSsboPool,
-			"VP fused conv layer", fs.glsl.c_str(), "hook();",
+			"VP fused conv layer", fusedHeaderPtr, "hook();",
 			m.scratchDescs.data(), static_cast<int>(m.scratchDescs.size()), &sv, 1,
 			(w + fs.tileX - 1) / fs.tileX, (h + fs.tileY - 1) / fs.tileY,
 			fs.sharedBytes, fs.groupX, fs.groupY, static_cast<pl_timer>(timerPtr));
@@ -752,13 +776,31 @@ namespace VpNets
 			for (const ConvLayer& L : ExtractConvLayers(pkg))
 			{
 				FusedShader fs = FusedLayerGlsl(L, fusedKind, fusedFp16);
-				const size_t fusedDescs = L.inputs.size() + (L.gate.empty() ? 0u : 1u) + L.outputs.size();
+				const std::string layerStageKey = "@stage:" + L.hook;
+				std::vector<std::string> uniqueFusedSampled;
+				uniqueFusedSampled.reserve(L.inputs.size() + 1u);
+				auto addUniqueFusedSampled = [&](const std::string& nm)
+				{
+					const std::string key = (nm == "HOOKED") ? layerStageKey : ("@stage:" + nm);
+					if (std::find(uniqueFusedSampled.begin(), uniqueFusedSampled.end(), key) == uniqueFusedSampled.end())
+						uniqueFusedSampled.push_back(key);
+				};
+				for (const std::string& inName : L.inputs)
+					addUniqueFusedSampled(inName);
+				if (!L.gate.empty())
+					addUniqueFusedSampled(L.gate);
+				const size_t fusedDescs = uniqueFusedSampled.size() + L.outputs.size();
 				const bool needsSsboOverflow = fusedDescs >= static_cast<size_t>(VpvGpu::kD3D11CommonShaderCbvSlotCount);
 				const bool ssboOverflowOk = !needsSsboOverflow
 					|| (m.gpu->limits.max_ssbo_size > 0 && overflowFusedCount < VpvGpu::kMaxParamSsboOverflowPassesPerFrame);
-				// Stays exported when the tile does not fit shared memory, the layer has more outputs
-				// than D3D11's 8 compute UAV slots, or D3D11 14-CBV overflow cannot spill cleanly into the SSBO pool.
-				if (!storable || fs.sharedBytes > m.gpu->glsl.max_shmem_size || L.outputs.size() > 8 || !ssboOverflowOk) continue;
+				// Stays exported when the tile does not fit shared memory, unique sampled inputs exceed
+				// D3D11's 16 sampler slots (s0..s15), outputs exceed D3D11's 8 FL11_0 compute UAV slots,
+				// or D3D11 14-CBV overflow cannot spill cleanly into the SSBO pool.
+				if (!storable || fs.sharedBytes > m.gpu->glsl.max_shmem_size ||
+				    uniqueFusedSampled.size() > static_cast<size_t>(VpvGpu::kD3D11CommonShaderSamplerSlotCount) ||
+				    L.outputs.size() > static_cast<size_t>(VpvGpu::kD3D11FeatureLevel11_0UavSlotCount) ||
+				    !ssboOverflowOk)
+					continue;
 				if (needsSsboOverflow) ++overflowFusedCount;
 				m.layerAt[L.passes.front()] = m.layers.size();
 				Impl::PreparedFusedLayer pf;
@@ -867,6 +909,23 @@ namespace VpNets
 			{
 				pp.widthExpr = PreparseSizeExpr(pass.width, pass.hook);
 				pp.heightExpr = PreparseSizeExpr(pass.height, pass.hook);
+			}
+			if (m.gpu->limits.max_pushc_size == 0 && m.gpu->limits.max_variable_comps == 0)
+			{
+				std::vector<std::string> uniqueSampledKeys;
+				uniqueSampledKeys.reserve(pp.bindStageKeys.size());
+				for (const std::string& sk : pp.bindStageKeys)
+				{
+					if (std::find(uniqueSampledKeys.begin(), uniqueSampledKeys.end(), sk) == uniqueSampledKeys.end())
+						uniqueSampledKeys.push_back(sk);
+				}
+				if (uniqueSampledKeys.size() > static_cast<size_t>(VpvGpu::kD3D11CommonShaderSamplerSlotCount))
+				{
+					if (error)
+						*error = m.pkg.name + ": pass " + std::to_string(i) + " '" + pass.desc + "': " +
+							std::to_string(uniqueSampledKeys.size()) + " unique sampled textures exceed D3D11 16-sampler limit";
+					return false;
+				}
 			}
 			pp.format = m.PassFormat(pass, isLast, r16Disabled);
 			if (!pp.format)
@@ -1304,6 +1363,7 @@ namespace VpNets
 			m.scratchDescs.clear();
 			m.scratchMuls.clear();
 			m.scratchBusyTex.clear();
+			m.scratchAliasHeader.clear();
 			for (size_t j = 0; j < pass.binds.size(); ++j)
 			{
 				const std::string& b = pass.binds[j];
@@ -1312,7 +1372,19 @@ namespace VpNets
 				const bool filterable = (t->params.format->caps & PL_FMT_CAP_LINEAR) != 0;
 				if (!filterable && pp.bindUsesTex[j])
 					return fail(b + " is sampled bilinearly (" + b + "_tex) but its format is not linear-filterable");
-				m.scratchDescs.push_back(VpvGpu::Sampled(pp.bindRawNames[j].c_str(), t, filterable));
+				const char* existingName = nullptr;
+				for (const pl_shader_desc& existing : m.scratchDescs)
+				{
+					if (existing.desc.type == PL_DESC_SAMPLED_TEX && existing.binding.object == t)
+					{
+						existingName = existing.desc.name;
+						break;
+					}
+				}
+				if (existingName != nullptr)
+					m.scratchAliasHeader += "#define " + pp.bindRawNames[j] + " " + existingName + "\n";
+				else
+					m.scratchDescs.push_back(VpvGpu::Sampled(pp.bindRawNames[j].c_str(), t, filterable));
 				m.scratchMuls.push_back(m.MulOfPrecomputed(b, pp.bindStageKeys[j], pp.bindIsHooked[j]));
 				m.scratchBusyTex.push_back(t);
 			}
@@ -1358,12 +1430,21 @@ namespace VpNets
 			if (isLast && m.params.outputScale != 1.0f && pass.IsCompute())
 				return fail("an output scale needs a fragment output pass");
 			const std::string& fullHeader = pp.FullHeader(m.scratchMuls);
+			const char* headerPtr = fullHeader.c_str();
+			if (!m.scratchAliasHeader.empty())
+			{
+				m.scratchFullHeader.clear();
+				m.scratchFullHeader.reserve(m.scratchAliasHeader.size() + fullHeader.size());
+				m.scratchFullHeader += m.scratchAliasHeader;
+				m.scratchFullHeader += fullHeader;
+				headerPtr = m.scratchFullHeader.c_str();
+			}
 			const VpvGpu::PassStatus st = pass.IsCompute()
-				? VpvGpu::PassDetailedWithParamSsboOverflow(m.gpu, dispatch, m.paramSsboPool, pass.desc.c_str(), fullHeader.c_str(), "hook();",
+				? VpvGpu::PassDetailedWithParamSsboOverflow(m.gpu, dispatch, m.paramSsboPool, pass.desc.c_str(), headerPtr, "hook();",
 					m.scratchDescs.data(), static_cast<int>(m.scratchDescs.size()), m.scratchVars.data(), static_cast<int>(m.scratchVars.size()),
 					(w + pass.computeX - 1) / pass.computeX, (h + pass.computeY - 1) / pass.computeY,
 					0, pass.computeX, pass.computeY, m.timers[i], w, h)
-				: VpvGpu::PassFragmentDetailedWithParamSsboOverflow(m.gpu, dispatch, m.paramSsboPool, target, pass.desc.c_str(), fullHeader.c_str(),
+				: VpvGpu::PassFragmentDetailedWithParamSsboOverflow(m.gpu, dispatch, m.paramSsboPool, target, pass.desc.c_str(), headerPtr,
 					(isLast && m.params.outputScale != 1.0f) ? m.scaledOutputBody.c_str() : "color = hook();",
 					m.scratchDescs.data(), static_cast<int>(m.scratchDescs.size()), m.scratchVars.data(), static_cast<int>(m.scratchVars.size()),
 					m.timers[i]);

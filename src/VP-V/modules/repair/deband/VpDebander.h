@@ -162,6 +162,7 @@ namespace VpDebander
 		bool prevValid = false;                  // weight[1 - curIndex] = weightSequence - 1's
 		uint64_t weightSequence = 0;
 		int weightW[2][PL_MAX_PLANES] = {}, weightH[2][PL_MAX_PLANES] = {};
+		float weightRect[2][PL_MAX_PLANES][4] = {};
 		std::string error, lastFailureError, lastBandMemoFallback, lastGrainGuardFallback, lastJndFallback, lastCropNote, lastEdgeMapFallback, headerScratch;
 		std::string extraGrainGuardFallback, extraBandMemoFallback, extraJndFallback, extraEdgeMapFallback;
 		std::string lastGrainProductsMissing, lastRgbLumaNote;
