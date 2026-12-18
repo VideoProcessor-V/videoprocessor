@@ -191,7 +191,10 @@ namespace AdaptiveDownscaleStage
 					const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::CurrentFrameMemo();
 					if (fm.Valid())
 					{
-						const VpSkeleton::AcquireResult rf = fm.memo->Acquire(VpSkeleton::kFocusMap, fm.seq, VpSkeleton::AcquireForm::Cpu);
+						const VpSkeleton::AcquireResult rf =
+							(fm.memo->HasOwnerFill(VpSkeleton::kFocusMap, VpSkeleton::AcquireForm::Cpu) || fm.memo->HasLaneSource())
+								? fm.memo->Acquire(VpSkeleton::kFocusMap, fm.seq, VpSkeleton::AcquireForm::Cpu)
+								: fm.memo->TryReadPublishedCpu(VpSkeleton::kFocusMap, fm.seq);
 						if (rf.Ok() && rf.cpu != nullptr && rf.cpuBytes >= static_cast<size_t>(FocusMap::kBytesPerBlock) &&
 							(rf.cpuBytes % static_cast<size_t>(FocusMap::kBytesPerBlock)) == 0u)
 						{

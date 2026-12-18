@@ -21,6 +21,7 @@
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/control/config/VpvSidecarRpcWire.h>
 #include <VP-V/modules/control/diagnostics/LogSizeGuard.h>
+#include <VP-V/modules/input/capture/VpvDeckLinkTranslate.h>
 #include <VP-V/modules/input/queue_timing/QueueLookahead.h>
 #include <VP-V/modules/input/signal/HdrInferenceChoice.h>
 
@@ -1872,7 +1873,8 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 		Detail::NoteLiveReloadRejected(dlg, *state,
 			"vpv.cfg load/parse failed (failing closed onto Original pathway)");
 	}
-	if (startupConfigLoaded && !hc.originalPathway)
+	// [RT-06] Both-Pathways startup settings (VP-V > System) apply on BOTH VP-V and Original pathways.
+	if (startupConfigLoaded)
 	{
 		dlg.EnableBoundedInvalidCaptureRecovery(
 			MainConfigSchema::BoundedInvalidCaptureRecoveryEnabled(startupConfig));
@@ -1886,26 +1888,54 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 			dlg.m_rendererResetAutoCheck.SetCheck(
 				state->queueAutoResetConfigured ? BST_CHECKED : BST_UNCHECKED);
 		}
-		if (usingSidecar && startupConfig.HasSection("decklink"))
+		if (startupConfig.HasSection("decklink"))
 		{
-			DeckLinkCaptureFormatPreferences deckLinkPrefs;
+			VpvDeckLinkCaptureFormatPreferences vpvDeckLinkPrefs;
 			std::string deckLinkErr;
-			if (ReadDeckLinkCaptureFormatPreferences(startupConfig, deckLinkPrefs, deckLinkErr))
+			if (ReadVpvDeckLinkCaptureFormatPreferences(startupConfig, vpvDeckLinkPrefs, deckLinkErr))
 			{
-				const DeckLinkCaptureFormatPreferences defaultDeckLinkPrefs;
-				if (deckLinkPrefs.rgb8 != defaultDeckLinkPrefs.rgb8 ||
-					deckLinkPrefs.rgb10 != defaultDeckLinkPrefs.rgb10 ||
-					deckLinkPrefs.rgb12 != defaultDeckLinkPrefs.rgb12)
+				// [RT-02]: publish parsed ycbcr_12bit_capture preference from vpv.cfg / startupConfig.
+				SetActiveDeckLinkYCbCr12Capture(vpvDeckLinkPrefs.ycbcr12);
+				std::string rawRgb8, rawRgb10, rawRgb12;
+				const bool hasRgb8 = startupConfig.TryGetString("decklink", "rgb_8bit_packing", rawRgb8);
+				const bool hasRgb10 = startupConfig.TryGetString("decklink", "rgb_10bit_packing", rawRgb10);
+				const bool hasRgb12 = startupConfig.TryGetString("decklink", "rgb_12bit_packing", rawRgb12);
+				// [RT-06]: override VideoProcessor.cfg whenever a packing key is explicitly present in vpv.cfg
+				// (including explicit "auto"), preserving unspecified keys from VideoProcessor.cfg.
+				if (usingSidecar && (hasRgb8 || hasRgb10 || hasRgb12))
 				{
+					DeckLinkCaptureFormatPreferences effectivePrefs;
+					if (!billPath.empty())
+					{
+						ConfigFile baseCfg;
+						std::string baseErr;
+						if (baseCfg.Load(billPath, ConfigFile::ReadPolicy::Fresh))
+							(void)ReadDeckLinkCaptureFormatPreferences(baseCfg, effectivePrefs, baseErr);
+					}
+					if (hasRgb8) effectivePrefs.rgb8 = vpvDeckLinkPrefs.rgb8;
+					if (hasRgb10) effectivePrefs.rgb10 = vpvDeckLinkPrefs.rgb10;
+					if (hasRgb12) effectivePrefs.rgb12 = vpvDeckLinkPrefs.rgb12;
 					if (dlg.m_blackMagicDeviceDiscoverer)
 					{
 						try { dlg.m_blackMagicDeviceDiscoverer->Stop(); } catch (const std::exception&) {}
 						dlg.m_blackMagicDeviceDiscoverer.Release();
 					}
 					dlg.m_blackMagicDeviceDiscoverer = new BlackMagicDeckLinkCaptureDeviceDiscoverer(
-						dlg, deckLinkPrefs);
+						dlg, effectivePrefs);
 					try { dlg.m_blackMagicDeviceDiscoverer->Start(); }
 					catch (const std::exception& ex) { DebugLog::Log("DeckLink discovery unavailable: %s", ex.what()); }
+					DebugLog::Log(
+						"VP-V DeckLink capture preferences applied: rgb8=%s rgb10=%s rgb12=%s ycbcr12=%s",
+						DeckLinkPixelFormatName(effectivePrefs.rgb8),
+						DeckLinkPixelFormatName(effectivePrefs.rgb10),
+						DeckLinkPixelFormatName(effectivePrefs.rgb12),
+						DeckLinkYCbCr12CaptureName(vpvDeckLinkPrefs.ycbcr12));
+				}
+				else
+				{
+					DebugLog::Log(
+						"VP-V DeckLink 12-bit YCbCr preference applied: ycbcr12=%s",
+						DeckLinkYCbCr12CaptureName(vpvDeckLinkPrefs.ycbcr12));
 				}
 			}
 			else if (!deckLinkErr.empty())

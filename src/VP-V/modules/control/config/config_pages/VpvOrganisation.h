@@ -253,6 +253,8 @@ namespace Vpv
 				{ K::Note, "Full precision (32-bit float intermediates) is chosen once for the profile on the Overview tab." } } },
 			{ "colour", "sdr", "SDR tone shape", "A gentle highlight knee for SDR sources.", false, false, {
 				{ K::Toggle, "sdr_tone_shape" } } },
+			{ "colour", "saturation", "Saturation", "Colour saturation offset for this profile (replaced when CAM16 appearance is on).", false, false, {
+				{ K::Row, "saturation" } } },
 			{ "colour", "appearance", "Room and appearance (experimental)",
 				"Adapts the picture to the room and to the screen white (CAM16). While on it replaces the gamma boost and the saturation steps.", false, false, {
 				{ K::Toggle, "appearance" }, { K::Toggle, "appearance_room" }, { K::Number, "appearance_strength" }, { K::Number, "appearance_screen_white_nits" },

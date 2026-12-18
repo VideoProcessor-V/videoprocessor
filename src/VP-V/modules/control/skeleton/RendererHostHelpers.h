@@ -147,6 +147,7 @@ namespace Vpv
 		bool IsVpNlsSafeFitLatched(const void* hostKey);
 		bool HasFailedVpNlsSignature(const void* hostKey);
 		void ClearVpNlsSafeFit(const void* hostKey, pl_renderer renderer, pl_renderer processingRenderer);
+		void ForgetVpNlsHost(const void* hostKey) noexcept;
 		void StageVpNlsShaderSourceForWarmup(
 			const void* hostKey,
 			std::string& billNlsShaderSource,

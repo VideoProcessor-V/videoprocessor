@@ -131,6 +131,8 @@ namespace Vpv
 		SubtitleBoxResult* subtitleBoxResult = nullptr;
 		UINT* appliedPresentationDepth = nullptr;
 		bool* configuredScreenTarget = nullptr;
+		bool* automaticSourceCrop = nullptr;
+		bool* fixedCropAspectConfigured = nullptr;
 		double* configuredScreenAspect = nullptr;
 		double* anamorphicScale = nullptr;
 		std::string* verticalAlignment = nullptr;

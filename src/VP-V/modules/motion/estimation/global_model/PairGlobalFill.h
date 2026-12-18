@@ -506,7 +506,7 @@ namespace VpMotion
 		bool ok = false;
 		if (!r.Ok())
 		{
-			why = memo.LastCause(VpSkeleton::kP7CameraFit);
+			why = memo.LastFallbackCause(VpSkeleton::kP7CameraFit);
 			if (why.empty())
 				why = VpSkeleton::Token(r.cause);
 		}
@@ -537,7 +537,7 @@ namespace VpMotion
 		bool ok = false;
 		if (!r.Ok())
 		{
-			why = memo.LastCause(VpSkeleton::kP7CameraFit);
+			why = memo.LastFallbackCause(VpSkeleton::kP7CameraFit);
 			if (why.empty())
 				why = VpSkeleton::Token(r.cause);
 		}

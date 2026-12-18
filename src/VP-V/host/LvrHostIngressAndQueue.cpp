@@ -56,6 +56,28 @@ namespace
 			static_cast<VpvHostAccess::RendererState*>(ptr)->m_ingressClassifiedBeforeRate = false;
 	}
 
+	thread_local bool g_resolvingQueueTarget = false;
+
+	struct QueueTargetResolvingScope
+	{
+		QueueTargetResolvingScope() { g_resolvingQueueTarget = true; }
+		~QueueTargetResolvingScope() { g_resolvingQueueTarget = false; }
+	};
+
+	// Steady VP-V queue target (without the transient +1 cadence-repeat / pre-5s startup
+	// backlog-trim exemptions applied only for Bill's backlog recovery in TryResolveQueueTarget).
+	size_t ResolveSteadyQueueTarget(
+		const LibplaceboVideoRenderer* r,
+		size_t billTarget,
+		size_t desired,
+		size_t capacity)
+	{
+		RendererExtension::QueueTargetContext qc;
+		qc.desired = desired;
+		qc.capacity = capacity;
+		return RendererExtension::ResolveQueueTarget(r, qc, billTarget);
+	}
+
 	struct NativeRgbEarlyUploadJob
 	{
 		std::shared_ptr<VpvHostAccess::ImplState> impl;
@@ -889,7 +911,13 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 		return;
 	const size_t futureCount = r.m_frameQueue.size() > 1 ? r.m_frameQueue.size() - 1 : 0;
 	s->queuedFutureFrames.store(futureCount, std::memory_order_release);
-	const size_t target = r.PrefillTargetLocked();
+	size_t billTarget = 0;
+	{
+		const QueueTargetResolvingScope scope;
+		billTarget = r.PrefillTargetLocked();
+	}
+	const size_t target = ResolveSteadyQueueTarget(
+		&r, billTarget, r.m_frameQueueDesiredDepth, r.m_frameQueueMaxSize);
 	s->queueAheadCapacity.store(
 		static_cast<int>(target > 1 ? target - 1 : 0),
 		std::memory_order_release);
@@ -962,6 +990,27 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 			MotionAhead::StageOnDemandAtWalk(s, onDemandHead);
 		}
 	}
+	uint64_t firstPendingEpochBoundarySeq = 0;
+	{
+		VideoStateComPtr prevState = rs.m_motionLastState;
+		for (size_t index = 0; index < r.m_frameQueue.size(); ++index)
+		{
+			const auto& q = r.m_frameQueue[index];
+			if (q.cadenceRepeat || !q.state)
+				continue;
+			const auto metaIt = rs.m_frameMeta.find(q.sourceSequence);
+			const bool qGapBefore = metaIt != rs.m_frameMeta.end() && metaIt->second.gapBefore;
+			const bool qFormatChange = prevState && prevState->valid && q.state->valid &&
+				!VpvLvrUtil::SameDejudderVideoState(prevState, q.state);
+			const bool qGenMismatch = s->currentFrameGeneration != 0 && q.generation != s->currentFrameGeneration;
+			if (q.frame.IsSourceDiscontinuity() || qGapBefore || qFormatChange || qGenMismatch)
+			{
+				firstPendingEpochBoundarySeq = q.sourceSequence;
+				break;
+			}
+			prevState = q.state;
+		}
+	}
 	for (auto& ahead : rs.m_motionAheadFrames)
 	{
 		const auto metaIt = rs.m_frameMeta.find(ahead.sourceSequence);
@@ -972,6 +1021,8 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 			ahead.gapBefore = metaIt->second.gapBefore;
 			ahead.filmUpdate = metaIt->second.filmUpdate;
 		}
+		ahead.pendingEpochBoundary = (firstPendingEpochBoundarySeq != 0 &&
+			ahead.sourceSequence >= firstPendingEpochBoundarySeq);
 		VideoFrameEncoding enc = ahead.converted
 			? Vpv::Capture::CaptureEncodingOf(*ahead.converted)
 			: VideoFrameEncoding::UNKNOWN;
@@ -993,6 +1044,20 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 	}
 }
 
+namespace
+{
+	void DrainPendingDynamicDriveAttach(VpvHostAccess::RendererState& rs)
+	{
+		if (rs.m_pendingDynamicDriveAttach.load(std::memory_order_acquire) &&
+			rs.m_implInitialized.load(std::memory_order_acquire) &&
+			!rs.m_unattachedOriginalLock.load(std::memory_order_acquire) &&
+			rs.m_pendingDynamicDriveAttach.exchange(false, std::memory_order_acq_rel))
+		{
+			rs.m_dynamicDrive.Attach(rs.DynamicDriveContext());
+		}
+	}
+}
+
 // VPV-GATED
 void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 {
@@ -1002,6 +1067,7 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 	RendererState* rs = VpvHostStore::FindRenderer(&r);
 	if (!rs)
 		return;
+	DrainPendingDynamicDriveAttach(*rs);
 	struct PreviewAheadGuard
 	{
 		RendererState* rs;
@@ -1074,6 +1140,7 @@ void VpvHostAccess::OnFrameDequeued(
 	const auto& state = *static_cast<const VideoStateComPtr*>(statePtr);
 	const bool discontinuity = frame.IsSourceDiscontinuity();
 	RendererState& rs = VpvHostStore::RendererOf(r);
+	DrainPendingDynamicDriveAttach(rs);
 	rs.m_fileSlotGate.Notify();
 	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
 	ImplState* const s = sHold.get();
@@ -1091,6 +1158,9 @@ void VpvHostAccess::OnFrameDequeued(
 		s->hasDequeuedTimingTimestamp.store(false, std::memory_order_release);
 	}
 	const uint64_t prevSourceSequence = s->currentSourceSequence;
+	const uint64_t prevFrameGeneration = s->currentFrameGeneration;
+	const bool isRepeatDequeueOfSameFrame =
+		(sourceSequence != 0 && sourceSequence == prevSourceSequence && frameGeneration == prevFrameGeneration);
 	s->currentSourceSequence = sourceSequence;
 	s->currentFrameGeneration = frameGeneration;
 	s->publishedFrameGeneration.store(frameGeneration, std::memory_order_release);
@@ -1103,7 +1173,12 @@ void VpvHostAccess::OnFrameDequeued(
 		if (it != rs.m_frameMeta.end())
 		{
 			dequeuedMeta = it->second;
-			rs.m_frameMeta.erase(it);
+			// Preserve steady per-frame metadata (HDR10+, filmHz, arrivalQpc, fileFrame) across cadenceRepeat
+			// re-dequeues of sourceSequence (pruned when sourceSequence + 1 dequeues), while consuming one-shot
+			// ingress gap/discontinuity transition flags once on the initial dequeue.
+			it->second.gapBefore = false;
+			it->second.gapCause = nullptr;
+			it->second.fileDiscontinuity = false;
 			s->drawFileNominalRange = dequeuedMeta.fileFrame
 				? dequeuedMeta.fileNominalRange
 				: FileFrameTiming::kNominalRangeUnknown;
@@ -1195,25 +1270,39 @@ void VpvHostAccess::OnFrameDequeued(
 					CaptureTimestampGap::AdjacentPairTimes(
 						timeA, timeAFromQpc, timeB, timeBFromQpc, pairRateHz);
 
+				// Native planar P010/P210 streams bypass Bill's ConversionLoop (formatter == nullptr),
+				// so next.converted is null even when a contiguous next queued frame is ready in host RAM.
+				// Publish dejudderNextSourceSequence / dejudderNextPts for such contiguous native planar
+				// frames so VectorEngine::ServeStatistics(seq, seq+1) looks up ahead pairs normally,
+				// while keeping dejudderNextConvertedPayload and gap-fill synthesis gated on next.converted.
+				const bool nextNativePlanar = !next.converted && next.state &&
+					!next.state->dolbyVisionTunnel && next.frame.GetData() != nullptr &&
+					r.m_videoConversionOverride == VideoConversionOverride::VIDEOCONVERSION_NONE &&
+					(next.state->videoFrameEncoding == VideoFrameEncoding::P010 ||
+					 next.state->videoFrameEncoding == VideoFrameEncoding::P210);
 				if (!nextFileMotionOff &&
 					next.generation == frameGeneration && !next.cadenceRepeat &&
 					(!nextGapBefore || fillGap) && !nextFilmUpdate &&
 					(!skipUpdate || spanOk) && adjacentOk &&
-					next.sourceSequence != sourceSequence && next.converted &&
+					next.sourceSequence != sourceSequence &&
+					(next.converted || (nextNativePlanar && !nextGapBefore)) &&
 					VpvLvrUtil::SameDejudderVideoState(state, next.state))
 				{
-					s->dejudderNextConvertedPayload = next.converted;
 					s->dejudderNextSourceSequence = next.sourceSequence;
 					s->dejudderNextPts = timeB;
-					s->vpFillNextSequence = (fillGap || skipUpdate) ? next.sourceSequence : 0;
-					s->vpFillMaxSpan = maxSpan;
-					s->vpFillGapFrames = fillGap ? nextGapFrames : 0;
-					s->vpGapFillStandalone = gapFillStandalone;
-					if (fillGap && ++s->vpGapPairs <= 20)
+					if (next.converted)
 					{
-						DebugLog::Log(
-							"Interpolation: gap pair across %u missed frame(s) (interpolation_fill_gaps)",
-							static_cast<unsigned>(nextGapFrames));
+						s->dejudderNextConvertedPayload = next.converted;
+						s->vpFillNextSequence = (fillGap || skipUpdate) ? next.sourceSequence : 0;
+						s->vpFillMaxSpan = maxSpan;
+						s->vpFillGapFrames = fillGap ? nextGapFrames : 0;
+						s->vpGapFillStandalone = gapFillStandalone;
+						if (fillGap && ++s->vpGapPairs <= 20)
+						{
+							DebugLog::Log(
+								"Interpolation: gap pair across %u missed frame(s) (interpolation_fill_gaps)",
+								static_cast<unsigned>(nextGapFrames));
+						}
 					}
 				}
 				else if (nextGapBefore && s->vpvSettings.interpolationFillGaps &&
@@ -1437,7 +1526,7 @@ void VpvHostAccess::OnFrameDequeued(
 				0,
 				dequeuedMeta.gapCause);
 		}
-		if (dequeuedMeta.fileDiscontinuity || discontinuity)
+		if (dequeuedMeta.fileDiscontinuity || (discontinuity && !isRepeatDequeueOfSameFrame))
 		{
 			RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Discontinuity, s);
 			s->vpv.sourceAnalysis.sourceMonitor.Discontinuity(
@@ -1460,6 +1549,105 @@ void VpvHostAccess::OnFrameDequeued(
 			0,
 			frameW,
 			frameH);
+		// On a 1-frame-ahead shallow queue (queueAheadCapacity == 1, e.g. queueSteadyPolicy = 2),
+		// if the pre-Begin preview-ahead walk deferred frame N+1 because the skeleton lane's
+		// ahead window was still anchored at the previous seal (lastSeal_ == sourceSequence - 1),
+		// FramePhase::Begin just advanced lastSeal_ to sourceSequence so sourceSequence + 1 is now
+		// admitted (AheadOfSeal == true). Retry only strictly-ahead queued frames here, and never
+		// run this synchronous retry on deep queues (queueAheadCapacity > 1) where the background
+		// lane worker produces P1 ahead of dequeue.
+		if (s->queueAheadCapacity.load(std::memory_order_acquire) == 1 &&
+			s->vectorEngine.motionAheadP1DeferStreak.load(std::memory_order_acquire) > 0)
+		{
+			const auto retryProducer = std::atomic_load(&s->vectorEngine.motionProducer);
+			const int retryDepth = s->vectorEngine.motionAheadDepth.load(std::memory_order_acquire);
+			if (retryProducer && retryProducer->Running() && retryDepth > 0)
+			{
+				std::vector<RendererState::VpvMotionAheadFrame> retryFrames;
+				struct RetryFramesGuard
+				{
+					std::vector<RendererState::VpvMotionAheadFrame>& frames;
+					~RetryFramesGuard() noexcept
+					{
+						for (auto& f : frames)
+							f.frame.SourceBufferRelease();
+					}
+				} retryGuard{ retryFrames };
+
+				const uint64_t lastSubmitted = (std::max)(
+					retryProducer->LastSubmitted(),
+					s->vectorEngine.motionAheadLastBypassedSeq);
+				const uint64_t nextSkipSeq = (std::max)(lastSubmitted, sourceSequence);
+				{
+					std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
+					const size_t retryLead = static_cast<size_t>(
+						MotionAhead::LeadFor(retryDepth, r.m_frameQueue.size()));
+					uint64_t retryBoundarySeq = 0;
+					{
+						VideoStateComPtr prevState = state;
+						for (size_t index = 0; index < r.m_frameQueue.size(); ++index)
+						{
+							const auto& q = r.m_frameQueue[index];
+							if (q.cadenceRepeat || !q.state)
+								continue;
+							const auto metaIt = rs.m_frameMeta.find(q.sourceSequence);
+							const bool qGapBefore = metaIt != rs.m_frameMeta.end() && metaIt->second.gapBefore;
+							const bool qFormatChange = prevState && prevState->valid && q.state->valid &&
+								!VpvLvrUtil::SameDejudderVideoState(prevState, q.state);
+							const bool qGenMismatch = s->currentFrameGeneration != 0 && q.generation != s->currentFrameGeneration;
+							if (q.frame.IsSourceDiscontinuity() || qGapBefore || qFormatChange || qGenMismatch)
+							{
+								retryBoundarySeq = q.sourceSequence;
+								break;
+							}
+							prevState = q.state;
+						}
+					}
+					size_t taken = 0;
+					for (size_t index = 0; index < r.m_frameQueue.size() && taken < retryLead; ++index)
+					{
+						const auto& q = r.m_frameQueue[index];
+						if (q.cadenceRepeat || !q.state)
+							continue;
+						++taken;
+						if (q.sourceSequence <= nextSkipSeq)
+							continue;
+						retryFrames.emplace_back(q);
+						auto& ahead = retryFrames.back();
+						ahead.frame.SourceBufferAddRef();
+						const auto metaIt = rs.m_frameMeta.find(ahead.sourceSequence);
+						if (metaIt != rs.m_frameMeta.end())
+						{
+							ahead.filmHz = metaIt->second.filmHz;
+							ahead.arrivalQpc = metaIt->second.arrivalQpc;
+							ahead.gapBefore = metaIt->second.gapBefore;
+							ahead.filmUpdate = metaIt->second.filmUpdate;
+						}
+						ahead.pendingEpochBoundary = (retryBoundarySeq != 0 &&
+							ahead.sourceSequence >= retryBoundarySeq);
+						VideoFrameEncoding enc = ahead.converted
+							? Vpv::Capture::CaptureEncodingOf(*ahead.converted)
+							: VideoFrameEncoding::UNKNOWN;
+						if (enc == VideoFrameEncoding::UNKNOWN && ahead.state)
+							enc = ahead.state->videoFrameEncoding;
+						ahead.payloadCaptureEncoding = enc;
+					}
+				}
+				if (!retryFrames.empty())
+				{
+					MotionAhead::AheadView<
+						ImplState,
+						RendererState::VpvMotionAheadFrame,
+						ITimingClock> retryView{
+						*s,
+						retryFrames,
+						r.m_timingClock,
+						r.m_measuredFrameRate
+					};
+					MotionAhead::RunQueueWalk(retryView);
+				}
+			}
+		}
 	}
 	else if (s->motionLastStateReset.exchange(false, std::memory_order_acq_rel))
 	{
@@ -1793,7 +1981,12 @@ bool VpvHostAccess::TryPresentCalibrationPattern(LibplaceboVideoRenderer& r)
 {
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
+	{
+		if (RendererState* rsOrig = VpvHostStore::FindRenderer(&r))
+			if (CalibrationLutHost::IsTakingOver(rsOrig->m_calibrationPatternActive))
+				rsOrig->EndCalibrationPatternsForTeardown(nullptr);
 		return false;
+	}
 	RendererState* rs = VpvHostStore::FindRenderer(&r);
 	ImplState* s = rs ? rs->FindImpl() : nullptr;
 	if (!s || !CalibrationLutHost::IsTakingOver(rs->m_calibrationPatternActive))
@@ -1916,23 +2109,14 @@ bool VpvHostAccess::TryResolveQueueTarget(
 	if (originalPathway)
 		return false;
 	// Re-entry guard: the nested PrefillTargetLocked() below returns Bill's own expression.
-	thread_local bool resolving = false;
-	if (resolving)
+	if (g_resolvingQueueTarget)
 		return false;
-	struct ResolvingScope
-	{
-		ResolvingScope() { resolving = true; }
-		~ResolvingScope() { resolving = false; }
-	};
 	size_t billTarget = 0;
 	{
-		const ResolvingScope scope;
+		const QueueTargetResolvingScope scope;
 		billTarget = r.PrefillTargetLocked();
 	}
-	RendererExtension::QueueTargetContext qc;
-	qc.desired = r.m_frameQueueDesiredDepth;
-	qc.capacity = r.m_frameQueueMaxSize;
-	out = RendererExtension::ResolveQueueTarget(&r, qc, billTarget);
+	out = ResolveSteadyQueueTarget(&r, billTarget, r.m_frameQueueDesiredDepth, r.m_frameQueueMaxSize);
 	// Preserve a single-frame cadence-repeat excursion at size == out + 1 across BOTH halves of a
 	// cadence repeat: Half 1 (repeat queued at front()) and Half 2 (repeat popped & rendering so
 	// 1 real arriving frame leaves size == out + 1 with non-repeat front()). Genuine multi-frame

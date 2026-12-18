@@ -708,10 +708,13 @@ for (int s = 0; s < BM_TR / 16; s++) {
 				}
 				else
 				{
-					const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireForm::Cpu);
+					const bool hasP13Cpu = memo.HasOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Cpu) || memo.HasLaneSource();
+					const VpSkeleton::AcquireResult src = hasP13Cpu
+						? memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireForm::Cpu)
+						: memo.TryReadPublishedCpu(VpSkeleton::kP13SourceRing, req.seq);
 					if (!src.Ok() || src.cpu == nullptr || src.cpuBytes == 0u)
 					{
-						const std::string cause = memo.LastCause(VpSkeleton::kP13SourceRing);
+						const std::string cause = hasP13Cpu ? memo.LastFallbackCause(VpSkeleton::kP13SourceRing) : std::string();
 						return Detail::Decline(out, c,
 							std::string("no CPU source luma plane") + (cause.empty() ? std::string() : " (" + cause + ")"));
 					}
@@ -765,7 +768,8 @@ for (int s = 0; s < BM_TR / 16; s++) {
 			const char* Name() const override { return "repair.grain_split.band_memo"; }
 			void OnLifecycle(RE::LifecycleFacts& f) override
 			{
-				if (f.host && (f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown))
+				if (f.host && (f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown
+					|| (f.kind == RE::Lifecycle::SettingsApplied && f.code != 0)))
 					Forget(f.host);
 			}
 			bool OnFrame(RE::FrameContext& c) override

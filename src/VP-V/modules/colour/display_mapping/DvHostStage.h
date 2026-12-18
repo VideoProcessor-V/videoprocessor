@@ -137,7 +137,7 @@ public:
 	bool Hdr10PlusToneRunning() const { return m_hdr10PlusToneRunning; }
 	void PrepareHdr10PlusDtmFallback(bool hdr10PlusEnabled, bool hasDynamicMetadata,
 		double measuredPeakNits, double measuredAvgNits, double sourceRateHz, bool confirmedCut,
-		bool peakDetectionEnabled = true);
+		bool peakDetectionEnabled = true, bool cadenceRepeat = false);
 	void ResetHdr10PlusState();
 
 	CustomHookChain::Chain& TrimsHook() { return m_trimsHook; }

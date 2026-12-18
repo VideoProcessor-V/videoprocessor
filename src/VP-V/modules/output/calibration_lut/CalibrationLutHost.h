@@ -114,6 +114,11 @@ namespace CalibrationLutHost
 		std::function<void()> releasePatchFallback;          // the full-field fallback lasts for the run
 	};
 
+	class Adapter;
+	// Clears any active calibration takeover latch and resumes suspended Dynamic Drive on GPU teardown,
+	// renderer stop, or VP-V -> Original switch even when ImplState is already detached.
+	void EndPatternsForTeardown(Adapter* adapter, std::atomic_bool& patternsActive, const PatternLifecycle& lifecycle);
+
 	class Adapter
 	{
 	public:

@@ -1118,7 +1118,7 @@ if (q.x < size.x && q.y < size.y)
 			pin = memo->Acquire(VpSkeleton::kBandMemo, seq, VpSkeleton::AcquireForm::Gpu, variant);
 			if (!pin.Ok() || !pin.gpu.Valid() || pin.gpu.resource == nullptr)
 			{
-				const std::string detail = memo->LastCause(VpSkeleton::kBandMemo);
+				const std::string detail = memo->LastFallbackCause(VpSkeleton::kBandMemo);
 				why = std::string("kBandMemo unavailable (") + VpSkeleton::Token(pin.cause)
 					+ (detail.empty() ? ")" : ": " + detail + ")");
 				return false;

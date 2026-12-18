@@ -152,6 +152,8 @@ inline void BindLaneToMemo(AnalysisLane& lane, SkeletonMemo& memo, LaneGpuHandle
         if (const SlotSet* set = lease.table->Find(id)) {
             const SlotWord w = set->WordFor(seq);
             const uint64_t mine = seq + set->Ring();
+            if (w.seq == mine && (w.state == SlotState::Claimed || w.state == SlotState::Writing))
+                return LaneSlotSource::State::Pending;
             const bool gone = w.seq > mine || (w.seq == mine && (w.state == SlotState::Empty
                 || w.state == SlotState::Released || w.state == SlotState::ReleasedLaneOwned
                 || w.state == SlotState::Abandoned || w.state == SlotState::Rejected

@@ -1710,7 +1710,10 @@ bool ReadMemoVectorTrust(VpSkeleton::SkeletonMemo* memo, uint64_t seq, double* t
     }
 
     // 2. Fallback when P7 is absent: P2 vector-engine pair CPU form (kP2VectorPair, P2PairRecord).
-    const VpSkeleton::AcquireResult p2 = memo->Acquire(VpSkeleton::kP2VectorPair, seq, VpSkeleton::AcquireForm::Cpu);
+    const VpSkeleton::AcquireResult p2 =
+        (memo->HasOwnerFill(VpSkeleton::kP2VectorPair, VpSkeleton::AcquireForm::Cpu) || memo->HasLaneSource())
+            ? memo->Acquire(VpSkeleton::kP2VectorPair, seq, VpSkeleton::AcquireForm::Cpu)
+            : memo->TryReadPublishedCpu(VpSkeleton::kP2VectorPair, seq);
     if (p2.Ok() && p2.cpu != nullptr && p2.cpuBytes == VpMotion::kP2PairRecordBytes)
     {
         VpMotion::P2PairRecord rec;
@@ -1968,7 +1971,25 @@ bool CutTracker::IsBlankOrFlat(const Entry& e)
     return e.flat || e.blank.blank || e.blank.black || e.blank.flat;
 }
 
-bool CutTracker::IsCollapsingFadeStep(const Entry& prev, const Entry& cur)
+EventSignals CutTracker::PairEventsOf(const Entry& prev, const Entry& cur,
+    PairEventsResolver resolver, void* resolverCtx)
+{
+    if (cur.seq == prev.seq + 1u) {
+        if (cur.hasPairEvents)
+            return cur.pairEvents;
+        cur.pairEvents = resolver != nullptr
+            ? resolver(resolverCtx, prev.seq, prev.rec, cur.seq, cur.rec)
+            : ClassifyEvents(prev.rec, cur.rec, false, false);
+        cur.hasPairEvents = true;
+        return cur.pairEvents;
+    }
+    return resolver != nullptr
+        ? resolver(resolverCtx, prev.seq, prev.rec, cur.seq, cur.rec)
+        : ClassifyEvents(prev.rec, cur.rec, false, false);
+}
+
+bool CutTracker::IsCollapsingFadeStep(const Entry& prev, const Entry& cur,
+    PairEventsResolver resolver, void* resolverCtx)
 {
     if (IsBlankOrFlat(prev) || IsBlankOrFlat(cur))
         return false;
@@ -1978,10 +1999,11 @@ bool CutTracker::IsCollapsingFadeStep(const Entry& prev, const Entry& cur)
         return false;
     if (cur.scored && cur.score.S >= kSameStructure && cur.score.A < 1.0 - double(kFadeScaleEps))
         return true;
-    return ClassifyEvents(prev.rec, cur.rec, false, false).fade;
+    return PairEventsOf(prev, cur, resolver, resolverCtx).fade;
 }
 
-bool CutTracker::IsExpandingFadeStep(const Entry& cur, const Entry& next)
+bool CutTracker::IsExpandingFadeStep(const Entry& cur, const Entry& next,
+    PairEventsResolver resolver, void* resolverCtx)
 {
     if (IsBlankOrFlat(cur) || IsBlankOrFlat(next))
         return false;
@@ -2006,7 +2028,7 @@ bool CutTracker::IsExpandingFadeStep(const Entry& cur, const Entry& next)
                 return true;
         }
     }
-    return ClassifyEvents(cur.rec, next.rec, false, false).fade;
+    return PairEventsOf(cur, next, resolver, resolverCtx).fade;
 }
 
 bool CutTracker::DiffersFromAnchor(const Entry& anchor, const Entry& cur)
@@ -2025,7 +2047,10 @@ bool CutTracker::DiffersFromAnchor(const Entry& anchor, const Entry& cur)
     return (std::max)(lFwd, lRev) >= kLowTierL || h > kCutPossibleHistFrac || hd > kCutPossibleHistFrac;
 }
 
-CutVerdict CutTracker::Push(uint64_t seq, const SourceStats::Record& rec)
+CutVerdict CutTracker::Push(uint64_t seq, const SourceStats::Record& rec,
+    const EventSignals* precomputedPairEvents,
+    PairEventsResolver pairResolver,
+    void* pairResolverCtx)
 {
     Entry next;
     next.seq = seq;
@@ -2038,12 +2063,17 @@ CutVerdict CutTracker::Push(uint64_t seq, const SourceStats::Record& rec)
     CutVerdict out;
     if (hasPending_) {
         const bool contiguous = seq == pending_.seq + 1u;
-        if (contiguous)
+        if (contiguous) {
             ScoreAgainst(pending_, &next);
-        out = Judge(&pending_, contiguous ? &next : nullptr);
+            if (precomputedPairEvents != nullptr) {
+                next.pairEvents = *precomputedPairEvents;
+                next.hasPairEvents = true;
+            }
+        }
+        out = Judge(&pending_, contiguous ? &next : nullptr, pairResolver, pairResolverCtx);
         out.confirmed = true;
         pending_.verdict = out;
-        Commit(pending_);
+        Commit(pending_, pairResolver, pairResolverCtx);
         if (!contiguous) {
             count_ = 0;
             preFadeAnchor_ = Entry();
@@ -2059,12 +2089,17 @@ CutVerdict CutTracker::Push(uint64_t seq, const SourceStats::Record& rec)
     return out;
 }
 
-CutVerdict CutTracker::Provisional()
+CutVerdict CutTracker::Provisional(PairEventsResolver pairResolver, void* pairResolverCtx)
 {
     if (!hasPending_)
         return CutVerdict();
     Entry copy = pending_;
-    return Judge(&copy, nullptr);
+    const CutVerdict out = Judge(&copy, nullptr, pairResolver, pairResolverCtx);
+    if (copy.hasPairEvents && !pending_.hasPairEvents) {
+        pending_.pairEvents = copy.pairEvents;
+        pending_.hasPairEvents = true;
+    }
+    return out;
 }
 
 CutVerdict CutTracker::StartVerdict(uint64_t seq)
@@ -2089,7 +2124,7 @@ void CutTracker::ScoreAgainst(const Entry& prev, Entry* cur) const
     }
 }
 
-void CutTracker::Commit(const Entry& e)
+void CutTracker::Commit(const Entry& e, PairEventsResolver resolver, void* resolverCtx)
 {
     const Entry* const prev = Back(1);
     head_ = (head_ + 1) % kHistory;
@@ -2124,7 +2159,7 @@ void CutTracker::Commit(const Entry& e)
         return;
     }
 
-    if (prev != nullptr && IsCollapsingFadeStep(*prev, e)) {
+    if (prev != nullptr && IsCollapsingFadeStep(*prev, e, resolver, resolverCtx)) {
         if (!hasPreFadeAnchor_ && !IsBlankOrFlat(*prev)) {
             preFadeAnchor_ = *prev;
             hasPreFadeAnchor_ = true;
@@ -2136,7 +2171,7 @@ void CutTracker::Commit(const Entry& e)
 
     if (inFadeOrBlack_) {
         if (hasPreFadeAnchor_ && !DiffersFromAnchor(preFadeAnchor_, e) &&
-            prev != nullptr && !IsBlankOrFlat(*prev) && !IsExpandingFadeStep(*prev, e)) {
+            prev != nullptr && !IsBlankOrFlat(*prev) && !IsExpandingFadeStep(*prev, e, resolver, resolverCtx)) {
             inFadeOrBlack_ = false;
             const uint32_t anchorSpread = preFadeAnchor_.rec.p99 > preFadeAnchor_.rec.p01
                 ? preFadeAnchor_.rec.p99 - preFadeAnchor_.rec.p01
@@ -2157,7 +2192,8 @@ bool CutTracker::Lit(const Entry& j, const Entry* before)
     return j.scored && j.score.S >= kSameStructure && !j.flat && before != nullptr && !before->flat;
 }
 
-CutVerdict CutTracker::Judge(Entry* k, const Entry* ahead) const
+CutVerdict CutTracker::Judge(Entry* k, const Entry* ahead,
+    PairEventsResolver resolver, void* resolverCtx) const
 {
     if (k->partStart) {
         k->verdict = StartVerdict(k->seq);
@@ -2171,14 +2207,14 @@ CutVerdict CutTracker::Judge(Entry* k, const Entry* ahead) const
     const Entry* prev = Back(1);
     if (!k->scored || prev == nullptr) {
         if (prev != nullptr && k->fallbackRec == prev->fallbackRec && k->fallbackRec) {
-            const EventSignals e = ClassifyEvents(prev->rec, k->rec, false, false);
+            const EventSignals e = PairEventsOf(*prev, *k, resolver, resolverCtx);
             v.cut = e.cut;
             v.flash = e.flash;
             v.candidate = e.cutPossible;
             v.strength = e.cut ? 1.0f : 0.0f;
             if (!v.cut && !v.flash && ahead != nullptr && ahead->fallbackRec &&
                 hasPreFadeAnchor_ && inFadeOrBlack_ && !IsBlankOrFlat(*k) && !IsBlankOrFlat(*ahead) &&
-                !IsCollapsingFadeStep(*prev, *k) && !IsExpandingFadeStep(*k, *ahead) &&
+                !IsCollapsingFadeStep(*prev, *k, resolver, resolverCtx) && !IsExpandingFadeStep(*k, *ahead, resolver, resolverCtx) &&
                 HistDistance(k->rec, ahead->rec) < uint32_t(kCutPossibleHistFrac * 65535.0) &&
                 DiffersFromAnchor(preFadeAnchor_, *k)) {
                 v.fadeBoundaryCompleted = true;
@@ -2227,7 +2263,7 @@ CutVerdict CutTracker::Judge(Entry* k, const Entry* ahead) const
             return false;
         if (IsBlankOrFlat(*k) || IsBlankOrFlat(*ahead))
             return false;
-        if (IsCollapsingFadeStep(*prev, *k) || IsExpandingFadeStep(*k, *ahead))
+        if (IsCollapsingFadeStep(*prev, *k, resolver, resolverCtx) || IsExpandingFadeStep(*k, *ahead, resolver, resolverCtx))
             return false;
         const double aheadStruct = aheadScored ? aheadScore.S : StructureCorrelation(k->grid, ahead->grid);
         if (aheadStruct < kSameStructure)

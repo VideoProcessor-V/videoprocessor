@@ -489,7 +489,8 @@ namespace Vpv
 			const char* Name() const override { return "input.source_analysis.p1_gpu"; }
 			void OnLifecycle(RE::LifecycleFacts& f) override
 			{
-				if (f.host && state_ && (f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown))
+				if (f.host && state_ && (f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown
+					|| (f.kind == RE::Lifecycle::SettingsApplied && f.code != 0)))
 					state_->Forget(f.host);
 			}
 			bool OnFrame(RE::FrameContext& c) override

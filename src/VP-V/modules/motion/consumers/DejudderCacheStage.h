@@ -35,6 +35,7 @@ namespace DejudderCacheStage
 		// The geometry is kept (the vectors need it); the cache is not armed and no hook is added.
 		bool geometryForVectors = false;
 		uint64_t sourceSequence = 0;
+		uint64_t pictureProcessingEpoch = 0;
 		pl_rect2df sourceCrop{};    // renderImage.crop
 		pl_rect2df targetCrop{};    // target.crop
 		float framebufferW = 0.0f;  // target.planes[0].texture size (0 without a texture)

@@ -49,7 +49,7 @@ namespace DejudderCacheStage
 		}
 		if (mapped && frame.extrasMayFollow && frame.warpRendered && !frame.interpolating)
 		{
-			cache.Arm(frame.sourceSequence);
+			cache.Arm(frame.sourceSequence, frame.pictureProcessingEpoch);
 			hooks.push_back(cache.Hook());
 		}
 		const int stage = mapped ? 1 : 0;

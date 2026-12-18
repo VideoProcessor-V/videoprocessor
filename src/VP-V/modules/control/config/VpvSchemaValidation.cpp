@@ -4,6 +4,7 @@
 #include <ConfigurationApplyPolicy.h>
 #include <DisplayRuleExpression.h>
 #include <RendererProfileConfig.h>
+#include <VP-V/modules/control/config/VpvApplyPolicy.h>
 #include <VP-V/modules/control/config/VpvProfilePolicy.h>
 #include <MainConfigSchema.h>
 #include <ShaderConfigValidation.h>
@@ -980,7 +981,7 @@ namespace Vpv
 					return ConfigurationApplyPolicy::Action::RestartRenderer;
 				if (section == "vpv" && key == "rpc_sidecar_allow_lan")
 					return ConfigurationApplyPolicy::Action::SaveOnly;   // read when the sidecar server starts
-				if (section == "vpv" && Vpv::Schema::IsKnownVpvUiKey(key))
+				if (Vpv::ApplyPolicyDetail::IsVpvInterfaceKey(section, key))
 					return ConfigurationApplyPolicy::Action::ApplyInterface;
 				if (IsVpvLiveSection(section))
 					return ConfigurationApplyPolicy::Action::ApplyProfiles;

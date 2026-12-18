@@ -362,6 +362,15 @@ namespace VpLaneProducts
 		m_history.clear();
 	}
 
+	void LightLevelKernel::Abandon()
+	{
+		for (size_t i = 0; i < kDummies; ++i)
+			m_dummy[i] = nullptr;
+		m_lutTex = nullptr;
+		m_builtGeneration = 0;
+		m_history.clear();
+	}
+
 	std::vector<FallbackCatalog::Decision> LightLevelKernel::Fallbacks() const
 	{
 		std::vector<FallbackCatalog::Decision> out;

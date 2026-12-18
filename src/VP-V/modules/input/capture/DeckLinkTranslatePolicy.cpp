@@ -5,6 +5,7 @@
 
 #pragma warning(disable : 26812)  // class enum over class in BM API
 
+#include <atomic>
 #include <stdexcept>
 
 #include <DeckLinkAPI_h.h>
@@ -171,6 +172,35 @@ bool ReadVpvDeckLinkCaptureFormatPreferences(
 	if (!ReadDeckLinkYCbCr12Preference(config, preferences.ycbcr12, error))
 		return false;
 	return ReadDeckLinkCaptureFormatPreferences(config, preferences, error);
+}
+
+namespace
+{
+	std::atomic<int> g_activeDeckLinkYCbCr12Capture{
+		static_cast<int>(VpvDeckLinkCaptureFormatPreferences::YCbCr12Capture::V210)
+	};
+}
+
+void SetActiveDeckLinkYCbCr12Capture(VpvDeckLinkCaptureFormatPreferences::YCbCr12Capture choice) noexcept
+{
+	g_activeDeckLinkYCbCr12Capture.store(static_cast<int>(choice), std::memory_order_release);
+}
+
+VpvDeckLinkCaptureFormatPreferences::YCbCr12Capture ActiveDeckLinkYCbCr12Capture() noexcept
+{
+	return static_cast<VpvDeckLinkCaptureFormatPreferences::YCbCr12Capture>(
+		g_activeDeckLinkYCbCr12Capture.load(std::memory_order_acquire));
+}
+
+const char* DeckLinkYCbCr12CaptureName(VpvDeckLinkCaptureFormatPreferences::YCbCr12Capture choice) noexcept
+{
+	switch (choice)
+	{
+	case VpvDeckLinkCaptureFormatPreferences::YCbCr12Capture::Rgb12: return "rgb12";
+	case VpvDeckLinkCaptureFormatPreferences::YCbCr12Capture::Off: return "off";
+	case VpvDeckLinkCaptureFormatPreferences::YCbCr12Capture::V210:
+	default: return "v210";
+	}
 }
 
 ColorSpace Translate(

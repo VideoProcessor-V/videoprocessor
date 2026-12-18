@@ -807,7 +807,9 @@ if (b.x < size.x && b.y < size.y) {
 		tex = nullptr;
 		gpu = nullptr;
 		armed = 0;
+		armedEpoch = 0;
 		valid = 0;
+		validEpoch = 0;
 	}
 
 	uint64_t Cache::Blits() const
@@ -857,6 +859,7 @@ if (b.x < size.x && b.y < size.y) {
 		{
 			++failed;
 			armed = 0;
+			armedEpoch = 0;
 			return none;
 		}
 		const bool canBlit = src->params.format && src->params.format == tex->params.format &&
@@ -884,13 +887,16 @@ if (b.x < size.x && b.y < size.y) {
 			{
 				++failed;
 				armed = 0;
+				armedEpoch = 0;
 				return none;
 			}
 		}
 		repr = params->repr;
 		color = params->color;
 		valid = armed;
+		validEpoch = armedEpoch;
 		armed = 0;
+		armedEpoch = 0;
 		++copies;
 		// The picture goes on unchanged (SIG_NONE: handing a pooled texture
 		// back would count as resizing a non-resizable stage).

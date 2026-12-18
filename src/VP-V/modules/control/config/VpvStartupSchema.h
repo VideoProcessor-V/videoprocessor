@@ -163,7 +163,15 @@ namespace MainConfigSchema
 			}
 			else if (name == "decklink")
 			{
-				rules.push_back(ConfigSchema::Choice("ycbcr_12bit_capture", { "rgb12", "v210", "off" }));
+				rules.push_back({
+					"ycbcr_12bit_capture",
+					[](const std::string& value)
+					{
+						const std::string norm = ConfigFile::NormalizeName(value);
+						return norm == "auto" || norm == "v210" || norm == "rgb12" || norm == "off";
+					},
+					"one of: rgb12, v210, off"
+				});
 			}
 			else if (name == "logging")
 			{

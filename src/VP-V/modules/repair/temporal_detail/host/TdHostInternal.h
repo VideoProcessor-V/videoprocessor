@@ -508,29 +508,35 @@ namespace TdV2
 			}
 		}
 
-		void DeclareScratchArenaExtra(const void* vramOwner)
+		uint64_t lastArenaDemandBytes = 0u;
+
+		void DeclareScratchArenaExtraHeld(const void* vramOwner, uint64_t demandBytes, uint64_t heldBytes)
 		{
-			if (vramOwner == nullptr)
-				return;
-			const uint64_t arenaBytes = arena.ReservedBytes();
-			if (arenaBytes == 0u)
+			if (vramOwner == nullptr || demandBytes == 0u)
 			{
 				WithdrawScratchArenaExtra(vramOwner);
 				return;
 			}
+			lastArenaDemandBytes = demandBytes;
 			VpSkeleton::VramUser extra;
 			extra.id = VpSkeleton::kUserScratchArenaExtra;
 			extra.name = "scratch arena (optional temporaries)";
 			extra.tier = VpSkeleton::Tier::T1;
 			extra.shedOrder = 0;
 			extra.lossless = false;
-			extra.levels.push_back(arenaBytes);
+			extra.levels.push_back(demandBytes);
 			extra.levelText.push_back(nullptr);
 			extra.levels.push_back(0u);
 			extra.levelText.push_back("TD scratch arena shed");
 			VpSkeleton::VramUsers::Instance().MarkActive(vramOwner, VpSkeleton::kUserScratchArenaExtra, true);
-			VpSkeleton::VramUsers::Instance().Declare(vramOwner, extra, arenaBytes);
+			VpSkeleton::VramUsers::Instance().Declare(vramOwner, extra, heldBytes);
 			arenaExtraDeclared = true;
+		}
+
+		void DeclareScratchArenaExtra(const void* vramOwner)
+		{
+			const uint64_t arenaBytes = arena.ReservedBytes();
+			DeclareScratchArenaExtraHeld(vramOwner, arenaBytes, arenaBytes);
 		}
 
 		void ReleaseChromaGpu(pl_gpu gpu)

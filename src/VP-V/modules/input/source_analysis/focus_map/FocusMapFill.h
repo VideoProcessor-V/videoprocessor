@@ -116,10 +116,10 @@ namespace FocusMap
 				return false;
 			}
 			// S18 F1: kEdgeMap CPU readback is ALWAYS read at lag >= 1 (NEVER lag 0).
-			if (req.seq == 0)
-			{
-				out.declineReason = "focus_map: requires lag >= 1 edge map (frame 0 has no prior frame)";
-				if (cfg.stats)
+			if (req.seq <= 1u)
+			{ out.pending = (req.seq == 1u);
+				out.declineReason = "focus_map: requires lag >= 1 edge map (frame <= 1 has no prior 1-based frame)";
+				if (cfg.stats && !out.pending)
 				{
 					++cfg.stats->edgeUnavailable;
 					cfg.stats->lastEdgeUnavailable.store(true);
@@ -129,7 +129,7 @@ namespace FocusMap
 				return false;
 			}
 			const uint64_t sampleSeq = req.seq - 1;
-			const bool havePrevSeq = sampleSeq > 0;
+			const bool havePrevSeq = sampleSeq > 1u;
 			const uint64_t prevSeq = havePrevSeq ? sampleSeq - 1 : uint64_t(0);
 
 			// Validate lag-1 frame geometry using sampleSeq (req.seq - 1), NOT req.seq.

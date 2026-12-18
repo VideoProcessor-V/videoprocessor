@@ -662,5 +662,10 @@ namespace Vpv
 			{
 			}
 		}
+
+		void ForgetVpNlsHost(const void* hostKey) noexcept
+		{
+			ForgetVpNlsHostState(hostKey);
+		}
 	}
 }

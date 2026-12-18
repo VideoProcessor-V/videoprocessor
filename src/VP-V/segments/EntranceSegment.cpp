@@ -381,8 +381,13 @@ namespace EntranceSegment
 
 	void Segment::SetRoute4kCflDownstream(bool cflDownstream)
 	{
-		if (route4k)
+		if (route4k && route4k->cfg.cflDownstream != cflDownstream)
+		{
 			route4k->cfg.cflDownstream = cflDownstream;
+			route4k->hasPlan = false;
+			route4k->planKey = 0;
+			entranceCache.Invalidate();
+		}
 	}
 
 	void Segment::SetActivePicture(const pl_rect2df& lumaPx)
@@ -2028,7 +2033,8 @@ namespace EntranceSegment
 			const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(cf.host, termSeq);
 			if (fm.Valid())
 			{
-				rEdge = fm.memo->Acquire(VpSkeleton::kEdgeMap, termSeq, VpSkeleton::AcquireForm::Gpu);
+				if (frame.repr.sys != PL_COLOR_SYSTEM_RGB)
+					rEdge = fm.memo->Acquire(VpSkeleton::kEdgeMap, termSeq, VpSkeleton::AcquireForm::Gpu);
 				if (rEdge.Ok() && rEdge.gpu.Valid() && rEdge.gpu.resource != nullptr)
 				{
 					terms.edgeTex = static_cast<pl_tex>(rEdge.gpu.resource);
@@ -2071,7 +2077,8 @@ namespace EntranceSegment
 					terms.edgeMissingWhy = rEdge.Ok() ? "invalid GPU handle" : VpSkeleton::Token(rEdge.cause);
 				}
 
-				rP10g = fm.memo->Acquire(VpSkeleton::kP10gGrainLevel, termSeq, VpSkeleton::AcquireForm::Gpu);
+				if (frame.repr.sys != PL_COLOR_SYSTEM_RGB)
+					rP10g = fm.memo->Acquire(VpSkeleton::kP10gGrainLevel, termSeq, VpSkeleton::AcquireForm::Gpu);
 				if (rP10g.Ok() && rP10g.gpu.Valid() && rP10g.gpu.resource != nullptr)
 				{
 					terms.p10gTex = static_cast<pl_tex>(rP10g.gpu.resource);
@@ -2208,7 +2215,10 @@ namespace EntranceSegment
 					}
 
 					// Wave-2 B-08: P17 kFocusMap per-block optical defocus gate folded into UpdateMotion (MOTION_BODY).
-					const VpSkeleton::AcquireResult rFocus = fm.memo->Acquire(VpSkeleton::kFocusMap, termSeq, VpSkeleton::AcquireForm::Cpu);
+					const VpSkeleton::AcquireResult rFocus =
+						(fm.memo->HasOwnerFill(VpSkeleton::kFocusMap, VpSkeleton::AcquireForm::Cpu) || fm.memo->HasLaneSource())
+							? fm.memo->Acquire(VpSkeleton::kFocusMap, termSeq, VpSkeleton::AcquireForm::Cpu)
+							: fm.memo->TryReadPublishedCpu(VpSkeleton::kFocusMap, termSeq);
 					if (rFocus.Ok() && rFocus.cpu != nullptr &&
 						rFocus.cpuBytes >= static_cast<size_t>(FocusMap::kBytesPerBlock) &&
 						(rFocus.cpuBytes % static_cast<size_t>(FocusMap::kBytesPerBlock)) == 0u)

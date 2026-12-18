@@ -458,12 +458,34 @@ bool VpvHostAccess::DrawFrame(
 			postEntranceFrame, destWithToast, parameters, s.d3d11->device, s.cache,
 			s.shaderCacheEnabled, s.nlsPreparationNoCompute
 		};
+		VpContrastRecoveryWarmup::SteadyHookFacts steadyHooks;
+		steadyHooks.dejudderCacheHook = s.dejudderExtras.dejudderCache.Hook();
+		steadyHooks.occlusionMaskHook = s.occlusionMaskHook.Get();
+		const bool extrasConfigured = s.vpvSettings.dejudderStrength > 0.0 || s.vpvSettings.dejudderStrengthEven > 0.0;
+		const bool interpOff = s.vpvSettings.interpolation == decltype(s.vpvSettings.interpolation)::Off;
+		const bool nlsMapped = !s.vpNlsHook || s.KnownNlsMapping().valid;
+		steadyHooks.steadyDejudderCache = extrasConfigured && s.vpvSettings.dejudderWarpRendered && interpOff && nlsMapped;
+		steadyHooks.steadyOcclusionMask = extrasConfigured && s.vpvSettings.occlusionMask && !s.vpNlsHook;
+		std::vector<const pl_hook*> steadyChain;
+		for (int hi = 0; parameters.hooks && hi < parameters.num_hooks; ++hi)
+		{
+			const pl_hook* hk = parameters.hooks[hi];
+			if (!hk || hk == s.outputEncodingRepair.Get() || hk == steadyHooks.dejudderCacheHook || hk == steadyHooks.occlusionMaskHook)
+				continue;
+			steadyChain.push_back(hk);
+		}
+		if (steadyHooks.steadyDejudderCache && steadyHooks.dejudderCacheHook)
+			steadyChain.push_back(steadyHooks.dejudderCacheHook);
+		if (steadyHooks.steadyOcclusionMask && steadyHooks.occlusionMaskHook)
+			steadyChain.push_back(steadyHooks.occlusionMaskHook);
+		steadyHooks.steadyEncodingRepair = OutputEncodingRepair::Needed(
+			steadyChain, nullptr, destWithToast.lut ? destWithToast.lut_type : PL_LUT_UNKNOWN);
 		const VpContrastRecoveryWarmup::Controller::Outcome crWarm = s.contrastRecoveryWarmup.Evaluate(
 			s.nlsPreparationRevision, wantRecovery, crCtx, [&]() {
 				return VpContrastRecoveryWarmup::BuildContract(
 					s.nlsPreparationRevision, postEntranceFrame, destWithToast, parameters,
 					parameters.hooks, parameters.num_hooks, s.outputEncodingRepair.Get(),
-					wantActive, s.temporalRenderer.Active(), wantRecovery);
+					wantActive, s.temporalRenderer.Active(), wantRecovery, &steadyHooks);
 			});
 		s.contrastRecoveryWarmupHeld = crWarm.hold;
 		if (crWarm.hold)
@@ -484,13 +506,22 @@ bool VpvHostAccess::DrawFrame(
 	// Bill merge (owner decision 1, TemporalHistoryPolicy): Bill's temporal renderer
 	// renders its own captured history; the entrance stages do not run on its draws and
 	// it gets the captured picture's own crop (never a re-based one).
+	auto applyStartupHoldBlack = [&](bool ok) -> bool
+	{
+		if (ok && s.startupHoldBlack && s.d3d11 && s.d3d11->gpu)
+		{
+			const float black[3] = { 0.0f, 0.0f, 0.0f };
+			pl_frame_clear(s.d3d11->gpu, &destWithToast, black);
+		}
+		return ok;
+	};
 	if (!s.s3Frame.temporalEntrance.runEntrance)
 	{
 		applyContrastRecoveryWarmup(frame);
 		OutputSegments::Merger::Scope mergedOutput(s.outputMerger.get(), parameters, &s.s3Frame.renderErrors);
-		return Vpv::TemporalHistoryColor::RenderWithHistoryColor(
+		return applyStartupHoldBlack(Vpv::TemporalHistoryColor::RenderWithHistoryColor(
 			s.temporalRenderer, s.renderer, frame, destWithToast, parameters, s.pictureProcessingEpoch,
-			s.s3Frame.extendedRangeRelabelled ? &source.color : nullptr);
+			s.s3Frame.extendedRangeRelabelled ? &source.color : nullptr));
 	}
 	// Stage B: the picture at this refresh's phase in place of A's planes (a
 	// composed picture keeps A: hold). Everything after runs on it unchanged.
@@ -540,7 +571,7 @@ bool VpvHostAccess::DrawFrame(
 					s, from, frame, destWithToast, parameters,
 					s.s3Frame.extendedRangeRelabelled ? &source.color : nullptr,
 					s.rebaseFade))
-				return true;
+				return applyStartupHoldBlack(true);
 			// The fallback: libplacebo's frame mixer (linear light: BTB clipped while it runs).
 			float timestamps[2];
 			SourceResolutionMonitor::Monitor::FadeMixTimestamps(s.rebaseFade, timestamps);
@@ -573,7 +604,7 @@ bool VpvHostAccess::DrawFrame(
 			if (mixRendered)
 			{
 				s.SyncFallback(FallbackCatalog::CrossfadeMix(true, false, s.crossfadeMixer.Failures()));
-				return true;
+				return applyStartupHoldBlack(true);
 			}
 			s.SyncFallback(FallbackCatalog::CrossfadeMix(true, true, s.crossfadeMixer.Failures()));
 			if (!s.rebaseFadeFailedLogged)
@@ -587,9 +618,9 @@ bool VpvHostAccess::DrawFrame(
 		s.ReleaseFallback("crossfade mix");
 	VpvImpl::DrainEntranceBeforeRender(s);
 	OutputSegments::Merger::Scope mergedOutput(s.outputMerger.get(), parameters, &s.s3Frame.renderErrors);
-	return Vpv::TemporalHistoryColor::RenderWithHistoryColor(
+	return applyStartupHoldBlack(Vpv::TemporalHistoryColor::RenderWithHistoryColor(
 		s.temporalRenderer, s.renderer, frame, destWithToast, parameters, s.pictureProcessingEpoch,
-		s.s3Frame.extendedRangeRelabelled ? &source.color : nullptr);
+		s.s3Frame.extendedRangeRelabelled ? &source.color : nullptr));
 }
 
 // M2 P4 g: EntranceOnceSnapshotFor (R4 Snapshot) and DejudderLiveFieldFor (R1 LiveValidFor).

@@ -48,6 +48,10 @@ namespace MotionAhead
 		uint64_t* waitSeq, unsigned long long* waitPasses, unsigned long long* outWaitedPasses,
 		bool* outInPlaceAttempted = nullptr, const VpvAnalysisLumaSource* source = nullptr);
 	bool DecodeP1InPlace(const void* host, uint64_t seq, const VpvAnalysisLumaSource* source = nullptr);
+	bool EnsureShallowAheadP1Ready(const void* host, uint64_t seq, double rateHz,
+		const VpvAnalysisLumaSource* source = nullptr, bool sourceCodingFixes = false, bool dolbyVisionTunnel = false);
+	bool OfferNativePlanarAheadP1IfUnfed(const void* host, uint64_t seq,
+		const VpvAnalysisLumaSource* source = nullptr, bool sourceCodingFixes = false, bool dolbyVisionTunnel = false);
 	namespace detail
 	{
 		template <class...> struct P1DeferVoid { using type = void; };
@@ -94,6 +98,9 @@ namespace MotionAhead
 		template <class Impl> const auto& VpvSettingsOfImpl(const Impl& impl, std::true_type) { return impl.vpvSettings; }
 		template <class Impl> const auto& VpvSettingsOfImpl(const Impl& impl, std::false_type) { return impl.activeSettings; }
 		template <class Impl> const auto& VpvSettingsOf(const Impl& impl) { return VpvSettingsOfImpl(impl, HasVpvSettings<Impl>()); }
+		template <class Impl> bool SourceCodingFixesOfImpl(const Impl& impl, std::true_type) { return impl.vpvSettings.sourceCodingFixes; }
+		template <class Impl> bool SourceCodingFixesOfImpl(const Impl&, std::false_type) { return false; }
+		template <class Impl> bool SourceCodingFixesOf(const Impl& impl) { return SourceCodingFixesOfImpl(impl, HasVpvSettings<Impl>()); }
 		template <class Impl, class = void> struct HasEffectiveLatencyMode : std::false_type {};
 		template <class Impl> struct HasEffectiveLatencyMode<Impl, typename P1DeferVoid<decltype(std::declval<Impl&>().EffectiveLatencyMode())>::type> : std::true_type {};
 		template <class Impl> VpSkeleton::Admission::LatencyMode EffectiveLatencyModeImpl(Impl& impl, std::true_type) { return impl.EffectiveLatencyMode(); }
@@ -115,6 +122,50 @@ namespace MotionAhead
 		VideoFrameEncoding PayloadCaptureEncodingOf(const Queued& q, const Payload& p)
 		{
 			return PayloadCaptureEncodingImpl(q, p, HasCaptureEncoding<Payload>());
+		}
+		template <class Queued, class State, class = void> struct HasNativePlanarFields : std::false_type {};
+		template <class Queued, class State> struct HasNativePlanarFields<Queued, State, typename P1DeferVoid<
+			decltype(std::declval<const Queued&>().converted),
+			decltype(std::declval<const Queued&>().frame.IsSourceDiscontinuity()),
+			decltype(std::declval<const State&>().videoFrameEncoding),
+			decltype(std::declval<const State&>().dolbyVisionTunnel)>::type> : std::true_type {};
+		template <class Queued, class State>
+		bool IsNativePlanarUnconvertedImpl(const Queued& q, const State& st, std::true_type)
+		{
+			return !q.converted && !st.dolbyVisionTunnel && !q.frame.IsSourceDiscontinuity() &&
+				(st.videoFrameEncoding == VideoFrameEncoding::P010 || st.videoFrameEncoding == VideoFrameEncoding::P210);
+		}
+		template <class Queued, class State>
+		bool IsNativePlanarUnconvertedImpl(const Queued&, const State&, std::false_type) { return false; }
+		template <class Queued, class State>
+		bool IsNativePlanarUnconvertedOf(const Queued& q, const State& st)
+		{
+			return IsNativePlanarUnconvertedImpl(q, st, HasNativePlanarFields<Queued, State>());
+		}
+		template <class Impl, class Queued, class = void> struct HasQueueGenerationMatch : std::false_type {};
+		template <class Impl, class Queued> struct HasQueueGenerationMatch<Impl, Queued, typename P1DeferVoid<
+			decltype(std::declval<const Impl&>().currentFrameGeneration),
+			decltype(std::declval<const Queued&>().generation)>::type> : std::true_type {};
+		template <class Impl, class Queued>
+		bool SameQueueGenerationImpl(const Impl& impl, const Queued& q, std::true_type)
+		{
+			return impl.currentFrameGeneration == 0 || q.generation == impl.currentFrameGeneration;
+		}
+		template <class Impl, class Queued>
+		bool SameQueueGenerationImpl(const Impl&, const Queued&, std::false_type) { return true; }
+		template <class Impl, class Queued>
+		bool SameQueueGenerationOf(const Impl& impl, const Queued& q)
+		{
+			return SameQueueGenerationImpl(impl, q, HasQueueGenerationMatch<Impl, Queued>());
+		}
+		template <class Queued, class = void> struct HasPendingEpochBoundary : std::false_type {};
+		template <class Queued> struct HasPendingEpochBoundary<Queued, typename P1DeferVoid<
+			decltype(std::declval<const Queued&>().pendingEpochBoundary)>::type> : std::true_type {};
+		template <class Queued> bool PendingEpochBoundaryImpl(const Queued& q, std::true_type) { return q.pendingEpochBoundary; }
+		template <class Queued> bool PendingEpochBoundaryImpl(const Queued&, std::false_type) { return false; }
+		template <class Queued> bool PendingEpochBoundaryOf(const Queued& q)
+		{
+			return PendingEpochBoundaryImpl(q, HasPendingEpochBoundary<Queued>());
 		}
 		template <class Engine> void ClearP1WaitImpl(Engine&, std::false_type) {}
 		template <class Engine, class = void> struct HasP1LastBypassed : std::false_type {};
@@ -436,12 +487,41 @@ namespace MotionAhead
 				unsigned long long p1WaitedPasses = 0;
 				bool p1InPlaceAttempted = false;
 				const VpvAnalysisLumaSource p1Source(prepared.source);
-				const P1GateAction p1Action = detail::RunP1Gate(&impl, impl.vectorEngine, ahead.sourceSequence,
+				P1GateAction p1Action = detail::RunP1Gate(&impl, impl.vectorEngine, ahead.sourceSequence,
 					VpFrameAnalysis::P1EngineViewDiffersFromProducer(p1Source), maxP1DeferPasses, p1WaitedPasses, p1InPlaceAttempted, &p1Source);
 				if (p1Action == P1GateAction::Defer)
 				{
-					detail::NoteP1Deferred(impl.vectorEngine, ahead.sourceSequence);
-					break;
+					// Native planar P010/P210 streams bypass Bill's ConversionLoop (formatter == nullptr),
+					// so OnConvertedPublished / SourceFrameTap::Deliver never feed ahead frames to AnalysisLane
+					// before dequeue. Offer only the lightweight P1 CPU source to P1CpuFill (zero render-thread
+					// decode, zero ahead SourceFrameTap::Deliver / GPU-gap dispatch) strictly within the
+					// current queue generation and admitted ahead window so MotionAhead::Producer computes P1
+					// once off-thread and AnalysisLane adopts it via SkeletonMemo::CopyPublished at Begin.
+					if (!breakBefore &&
+						!detail::PendingEpochBoundaryOf(ahead) &&
+						detail::SameQueueGenerationOf(impl, ahead) &&
+						detail::IsNativePlanarUnconvertedOf(ahead, aheadState) &&
+						OfferNativePlanarAheadP1IfUnfed(&impl, ahead.sourceSequence,
+							&p1Source, detail::SourceCodingFixesOf(impl), aheadState.dolbyVisionTunnel))
+					{
+						p1Action = P1GateAction::SubmitClean;
+					}
+					// Strictly on a 1-frame-ahead shallow queue (queueAheadCapacity == 1, e.g. queueSteadyPolicy = 2),
+					// frame N+1 gets only a single admitted ahead walk before dequeue: deferring it across an entire
+					// frame period starves ServeStatistics(N+1, N+2)'s (N, N+1) fallback and latches vector_engine_global.
+					// Never run this synchronous fallback on deep queues (queueAheadCapacity > 1, e.g. 4K60-Lean), where
+					// the background lane worker produces P1 ahead of dequeue.
+					else if (impl.queueAheadCapacity.load(std::memory_order_acquire) == 1 &&
+						EnsureShallowAheadP1Ready(&impl, ahead.sourceSequence, aheadRateHz,
+							&p1Source, detail::SourceCodingFixesOf(impl), aheadState.dolbyVisionTunnel))
+					{
+						p1Action = P1GateAction::SubmitClean;
+					}
+					else
+					{
+						detail::NoteP1Deferred(impl.vectorEngine, ahead.sourceSequence);
+						break;
+					}
 				}
 				if (p1Action == P1GateAction::SubmitDecodedInPlace)
 				{

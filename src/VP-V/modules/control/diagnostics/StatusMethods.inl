@@ -100,7 +100,22 @@ bool VpvHostAccess::RendererState::SetCalibrationPattern(
 			[this](const char* why) { bill.BeginQueueGeneration(why); },
 			[this]() { m_queueChanged.notify_all(); },
 			[this]() { m_dynamicDrive.ResumeAfterCalibration(DynamicDriveContext()); },
-			[impl]() { impl->ReleaseFallback("calibration patch"); }
+			[impl]() { impl->SyncFallback(FallbackCatalog::Released("calibration patch")); }
+		});
+}
+
+void VpvHostAccess::RendererState::EndCalibrationPatternsForTeardown(ImplState* implHint)
+{
+	ImplState* const impl = implHint ? implHint : FindImpl();
+	CalibrationLutHost::EndPatternsForTeardown(
+		impl ? &impl->calibrationHost : nullptr,
+		m_calibrationPatternActive,
+		{
+			[this]() { return m_dynamicDrive.SuspendForCalibration(DynamicDriveContext()); },
+			[this](const char* why) { bill.BeginQueueGeneration(why); },
+			[this]() { m_queueChanged.notify_all(); },
+			[this]() { m_dynamicDrive.ResumeAfterCalibration(DynamicDriveContext()); },
+			[impl]() { if (impl) impl->SyncFallback(FallbackCatalog::Released("calibration patch")); }
 		});
 }
 

@@ -729,6 +729,7 @@ imageStore(out_mm, ivec2(p.x + 2 * TD_BR_MCW, p.y), mm2);
 			if (!p9.Ok() &&
 			    !fm.memo->Released(pairTo) &&
 			    !fm.memo->AheadOfSeal(pairTo) &&
+			    fm.memo->IsAdmittedSeq(pairTo) &&
 			    fm.memo->HasOwnerFill(VpSkeleton::kP9CameraSmoothed, VpSkeleton::AcquireForm::Cpu) &&
 			    (fm.memo->TryReadPublishedCpu(VpSkeleton::kP7CameraFit, pairTo).Ok() ||
 			     fm.memo->HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu)))
@@ -1341,9 +1342,12 @@ imageStore(out_plane, p, texelFetch(in_plane, p, 0));
 		const Vpv::Skeleton::FrameMemo fm = demand_->MemoFor(host_, seq);
 		if (!fm.Valid())
 			return false;
-		const VpSkeleton::AcquireResult r = fm.memo->HasOwnerFill(id, VpSkeleton::AcquireForm::Cpu)
-			? fm.memo->Acquire(id, seq, VpSkeleton::AcquireForm::Cpu)
-			: fm.memo->TryReadPublishedCpu(id, seq);
+		const VpSkeleton::AcquireResult r =
+			(fm.memo->HasOwnerFill(id, VpSkeleton::AcquireForm::Cpu) &&
+			 !fm.memo->Released(seq) &&
+			 fm.memo->IsAdmittedSeq(seq))
+				? fm.memo->Acquire(id, seq, VpSkeleton::AcquireForm::Cpu)
+				: fm.memo->TryReadPublishedCpu(id, seq);
 		if (!r.Ok() || r.cpu == nullptr || r.cpuBytes < minBytes)
 			return false;
 		out.assign(r.cpu, r.cpu + r.cpuBytes);

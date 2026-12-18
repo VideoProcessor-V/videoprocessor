@@ -486,6 +486,7 @@ void VpvHostAccess::ImplState::RegisterDejudderCacheFrame(
         vectorDemand.Serves(VectorDemand::Consumer::SigmaDelta) && dejudder &&
         !cadenceRepeat && sourceSequence != 0 && !interpolating && !vpTimelineActive;
     cacheFrame.sourceSequence = sourceSequence;
+    cacheFrame.pictureProcessingEpoch = pictureProcessingEpoch;
     cacheFrame.sourceCrop = renderImage.crop;
     cacheFrame.targetCrop = target.crop;
     cacheFrame.framebufferW = framebuffer ? static_cast<float>(framebuffer->params.w) : 0.0f;

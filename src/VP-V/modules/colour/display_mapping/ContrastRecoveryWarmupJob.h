@@ -227,11 +227,20 @@ namespace VpContrastRecoveryWarmup
 	}
 #endif
 
+	struct SteadyHookFacts
+	{
+		const pl_hook* dejudderCacheHook = nullptr;
+		const pl_hook* occlusionMaskHook = nullptr;
+		bool steadyDejudderCache = false;
+		bool steadyOcclusionMask = false;
+		bool steadyEncodingRepair = false;
+	};
+
 	// Builds the full warm-up contract from the finalized live frame, render parameters, and hook chain.
 	inline Contract BuildContract(unsigned long long revision, const pl_frame& source, const pl_frame& target,
 		const pl_render_params& params, const pl_hook* const* hooks, int numHooks,
 		const pl_hook* repairHook, bool targetActive, bool processedSource = false,
-		float targetRecoveryValue = -1.0f)
+		float targetRecoveryValue = -1.0f, const SteadyHookFacts* steadyHooks = nullptr)
 	{
 		Contract c;
 		c.revision = revision;
@@ -320,38 +329,90 @@ namespace VpContrastRecoveryWarmup
 #endif
 
 		detail::HashSink hookSink;
-		hookSink.Int(numHooks > 0 ? numHooks : 0);
-		for (int i = 0; hooks && i < numHooks; ++i)
+		if (steadyHooks == nullptr)
 		{
-			const pl_hook* h = hooks[i];
-			if (!h)
-				continue;
-			hookSink.Int(static_cast<long long>(h->stages));
-			hookSink.Int(static_cast<long long>(h->input));
-			hookSink.Int(static_cast<long long>(h->signature));
-			const bool isRepair = (h == repairHook || h->signature == OutputEncodingRepair::kSignature);
-			const bool isExtendedRangeRestore =
-				(h->signature == detail::kExtendedRangeRestoreSignature ||
-				 h->signature == detail::kExtendedRangeRestoreTexSignature ||
-				 h->signature == detail::kExtendedRangeLateRestoreSignature);
-			if (isRepair)
+			hookSink.Int(numHooks > 0 ? numHooks : 0);
+			for (int i = 0; hooks && i < numHooks; ++i)
+			{
+				const pl_hook* h = hooks[i];
+				if (!h)
+					continue;
+				hookSink.Int(static_cast<long long>(h->stages));
+				hookSink.Int(static_cast<long long>(h->input));
+				hookSink.Int(static_cast<long long>(h->signature));
+				const bool isRepair = (h == repairHook || h->signature == OutputEncodingRepair::kSignature);
+				const bool isExtendedRangeRestore =
+					(h->signature == detail::kExtendedRangeRestoreSignature ||
+					 h->signature == detail::kExtendedRangeRestoreTexSignature ||
+					 h->signature == detail::kExtendedRangeLateRestoreSignature);
+				if (isRepair)
+					c.hasEncodingRepair = true;
+				if (h->signature == detail::kExtendedRangeRestoreTexSignature)
+					c.hasExtendedRangeRestoreTex = true;
+				if (isExtendedRangeRestore)
+				{
+					c.hasExtendedRangeRestore = true;
+					const unsigned int stMask = static_cast<unsigned int>(h->stages) & detail::kTrackedBarrierStages;
+					c.barrierBeforeErRestoreStages |= (c.hookBarrierStages & stMask);
+				}
+				if (h->input == PL_HOOK_SIG_TEX)
+					c.hookBarrierStages |= (static_cast<unsigned int>(h->stages) & detail::kTrackedBarrierStages);
+				else if (h->input == PL_HOOK_SIG_COLOR && !isRepair)
+				{
+					c.colorHookStages |= (static_cast<unsigned int>(h->stages) & detail::kTrackedBarrierStages);
+					if (!isExtendedRangeRestore)
+						c.hasUntwinnedColorHook = true;
+				}
+			}
+		}
+		else
+		{
+			int steadyCount = (steadyHooks->steadyEncodingRepair ? 1 : 0)
+				+ (steadyHooks->steadyDejudderCache ? 1 : 0)
+				+ (steadyHooks->steadyOcclusionMask ? 1 : 0);
+			if (steadyHooks->steadyEncodingRepair)
 				c.hasEncodingRepair = true;
-			if (h->signature == detail::kExtendedRangeRestoreTexSignature)
-				c.hasExtendedRangeRestoreTex = true;
-			if (isExtendedRangeRestore)
+			for (int i = 0; hooks && i < numHooks; ++i)
 			{
-				c.hasExtendedRangeRestore = true;
-				const unsigned int stMask = static_cast<unsigned int>(h->stages) & detail::kTrackedBarrierStages;
-				c.barrierBeforeErRestoreStages |= (c.hookBarrierStages & stMask);
+				const pl_hook* h = hooks[i];
+				if (!h || h->input == PL_HOOK_SIG_NONE)
+					continue;
+				const bool isRepair = (h == repairHook || h->signature == OutputEncodingRepair::kSignature);
+				if (isRepair || h == steadyHooks->dejudderCacheHook || h == steadyHooks->occlusionMaskHook)
+					continue;
+				++steadyCount;
+				hookSink.Int(static_cast<long long>(h->stages));
+				hookSink.Int(static_cast<long long>(h->input));
+				hookSink.Int(static_cast<long long>(h->signature));
+				const bool isExtendedRangeRestore =
+					(h->signature == detail::kExtendedRangeRestoreSignature ||
+					 h->signature == detail::kExtendedRangeRestoreTexSignature ||
+					 h->signature == detail::kExtendedRangeLateRestoreSignature);
+				if (h->signature == detail::kExtendedRangeRestoreTexSignature)
+					c.hasExtendedRangeRestoreTex = true;
+				if (isExtendedRangeRestore)
+				{
+					c.hasExtendedRangeRestore = true;
+					const unsigned int stMask = static_cast<unsigned int>(h->stages) & detail::kTrackedBarrierStages;
+					c.barrierBeforeErRestoreStages |= (c.hookBarrierStages & stMask);
+				}
+				if (h->input == PL_HOOK_SIG_TEX)
+					c.hookBarrierStages |= (static_cast<unsigned int>(h->stages) & detail::kTrackedBarrierStages);
+				else if (h->input == PL_HOOK_SIG_COLOR)
+				{
+					c.colorHookStages |= (static_cast<unsigned int>(h->stages) & detail::kTrackedBarrierStages);
+					if (!isExtendedRangeRestore)
+						c.hasUntwinnedColorHook = true;
+				}
 			}
-			if (h->input == PL_HOOK_SIG_TEX)
-				c.hookBarrierStages |= (static_cast<unsigned int>(h->stages) & detail::kTrackedBarrierStages);
-			else if (h->input == PL_HOOK_SIG_COLOR && !isRepair)
-			{
-				c.colorHookStages |= (static_cast<unsigned int>(h->stages) & detail::kTrackedBarrierStages);
-				if (!isExtendedRangeRestore)
-					c.hasUntwinnedColorHook = true;
-			}
+			if (steadyHooks->steadyDejudderCache)
+				c.hookBarrierStages |= (static_cast<unsigned int>(PL_HOOK_PRE_OUTPUT) & detail::kTrackedBarrierStages);
+			if (steadyHooks->steadyOcclusionMask)
+				c.hookBarrierStages |= (static_cast<unsigned int>(PL_HOOK_OUTPUT) & detail::kTrackedBarrierStages);
+			hookSink.Int(steadyCount);
+			hookSink.Int(steadyHooks->steadyEncodingRepair ? 1 : 0);
+			hookSink.Int(steadyHooks->steadyDejudderCache ? 1 : 0);
+			hookSink.Int(steadyHooks->steadyOcclusionMask ? 1 : 0);
 		}
 		c.liveHooksSignature = hookSink.hash;
 		return c;

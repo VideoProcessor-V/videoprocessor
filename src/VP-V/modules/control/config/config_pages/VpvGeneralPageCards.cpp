@@ -474,8 +474,9 @@ namespace Vpv
 			form->setVerticalSpacing(8);
 			column->addLayout(form);
 			if (QComboBox* ycbcr12 = kit.bindChoiceField(QStringLiteral("decklink"), QStringLiteral("ycbcr_12bit_capture"),
-				{ QStringLiteral("v210"), QStringLiteral("rgb12"), QStringLiteral("off") },
+				{ QStringLiteral("v210"), QStringLiteral("auto"), QStringLiteral("rgb12"), QStringLiteral("off") },
 				{ QStringLiteral("10-bit 4:2:2, keeps BTB/WTW (default)"),
+				  QStringLiteral("Auto (same as 10-bit 4:2:2 v210)"),
 				  QStringLiteral("12-bit RGB from the card, clips BTB/WTW (earlier default)"),
 				  QStringLiteral("Refuse the signal (older behaviour)") }))
 			{
@@ -500,7 +501,7 @@ namespace Vpv
 					"tunnel path: it is shown normally and treated as PQ HDR (8-bit LLDV included) instead of staying black or "
 					"being shown as SDR. A tunnel arriving later takes the signal back. LLDV and HDR10 sent as YCbCr are also "
 					"declined by the tunnel (it is only ever 8-bit RGB), even under a profile set to DV Tunneling, and get the "
-					"normal LLDV / newlldv handling. Default on. Restart VideoProcessor after changing it. Key: dv_tunnel_handoff."));
+					"normal LLDV / newlldv handling. Default on. Applies live when you click Apply. Key: dv_tunnel_handoff."));
 				column->addWidget(handoff);
 			}
 			if (QCheckBox* sdrVeto = kit.bindCheckField(
@@ -518,7 +519,7 @@ namespace Vpv
 				"InfoFrame is shown as PQ HDR after 1.5 s: LLDV, and HDR10 whose HDR flag was dropped (for example an HDFury "
 				"with its HDR toggle off). Metadata comes from the LLDV profile; peak detection works as usual. Never for the "
 				"DV tunnel, BT.709 or a source that sends an HDR InfoFrame. These switches apply to all LLDV profiles and to "
-				"HDR10 without an HDR flag. Restart VideoProcessor after changing them.")));
+				"HDR10 without an HDR flag. VP-V's DV tunnel handoff and SDR veto apply live when you click Apply (Bill's newlldv on the DV page still requires restarting VideoProcessor).")));
 			// Hunt 2 (2026-10-17): VP-0179 recovery policy, read once at startup (default on).
 			if (QCheckBox* boundedRecovery = kit.bindCheckField(QStringLiteral("Bounded invalid-capture recovery"),
 				QStringLiteral("general"), QStringLiteral("bounded_invalid_capture_recovery"), true))
@@ -533,7 +534,7 @@ namespace Vpv
 				QStringLiteral("general"), QStringLiteral("use_frame_queue"), true))
 			{
 				useFrameQueue->setToolTip(QStringLiteral(
-					"The renderer's frame queue at start (the main window's use-queue check); on is the normal setting."));
+					"Enables the renderer's frame queue (applies live when you click Apply and at start; the main window's use-queue check); on is the normal setting."));
 				column->addWidget(useFrameQueue);
 			}
 			if (QCheckBox* queueAutoReset = kit.bindCheckField(QStringLiteral("Reset the queue automatically"),
@@ -556,7 +557,7 @@ namespace Vpv
 				QStringLiteral("general"), QStringLiteral("stats_overlay"), false))
 			{
 				statsOverlay->setToolTip(QStringLiteral(
-					"Shows the statistics overlay at start; the statistics key toggles it until restart."));
+					"Shows the statistics overlay (applies live when you click Apply and at start; the statistics key also toggles it)."));
 				column->addWidget(statsOverlay);
 			}
 			// P-LOST A14: the VP-V recovery switch is inactive (Bill's recovery is in force, the VP-V fix is
@@ -609,15 +610,6 @@ namespace Vpv
 				// GEM-037 + GF-P5 S13: absent key stays empty so saving never writes it, while the placeholder
 				// follows the file's pathway via ShortcutDefaults.h OriginalPathwayForConfig (same rule as the player).
 				const QString absent = QStringLiteral("\x01");   // not a value a key can hold: "the key is absent"
-				const bool originalOn = ::OriginalPathwayForConfig(
-					[&kit, &absent](const char* section, const char* key, std::string& out)
-					{
-						const QString v = kit.value(QString::fromLatin1(section), QString::fromLatin1(key), absent);
-						if (v == absent)
-							return false;
-						out = v.toStdString();
-						return true;
-					});
 				const QString rawGlobalActions = kit.value(QStringLiteral("shortcuts"),
 					QStringLiteral("global_actions"), absent);
 				const bool explicitGlobalActions = (rawGlobalActions != absent);
@@ -626,13 +618,22 @@ namespace Vpv
 				globalActions->setObjectName(kit.controlName(QStringLiteral("shortcuts"), QStringLiteral("global_actions")));
 				globalActions->setAccessibleName(QStringLiteral("Global actions"));
 				globalActions->setProperty("vpvExplicitOverride", explicitGlobalActions);
-				auto updateGlobalActionsPlaceholder = [globalActions, originalOn]() {
+				auto updateGlobalActionsPlaceholder = [k, globalActions, absent]() {
 					const bool isExplicit = globalActions->property("vpvExplicitOverride").toBool();
 					if (isExplicit && globalActions->text().trimmed().isEmpty())
 					{
 						globalActions->setPlaceholderText(QStringLiteral("Explicitly none (click Reset to restore pathway default)"));
 						return;
 					}
+					const bool originalOn = ::OriginalPathwayForConfig(
+						[k, &absent](const char* section, const char* key, std::string& out)
+						{
+							const QString v = k->value(QString::fromLatin1(section), QString::fromLatin1(key), absent);
+							if (v == absent)
+								return false;
+							out = v.toStdString();
+							return true;
+						});
 					globalActions->setPlaceholderText(!originalOn ?
 						QStringLiteral("Default: state_report (for example: state_report, config_editor, toggle_noui)") :
 						QStringLiteral("Default: none (Original pathway; for example: config_editor, toggle_noui)"));

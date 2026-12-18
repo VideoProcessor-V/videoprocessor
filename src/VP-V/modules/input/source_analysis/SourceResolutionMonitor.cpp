@@ -854,6 +854,12 @@ if (tile < int(tiles) && g.y < ts) {
 		nativeTried = false;
 		nativeReadbackFailed.store(false, std::memory_order_release);
 		gpu = nullptr;
+		if (const void* prevHost = boundHost.exchange(nullptr, std::memory_order_acq_rel))
+			VpUnit::CodingEvidence::SummaryRegistry::Instance().SetForensicWanted(prevHost, false);
+		sceneOwnerHost.store(nullptr, std::memory_order_release);
+		sceneDemand.Clear(this);
+		if (chainEnabled.load(std::memory_order_acquire) && chainEst)
+			chainEst->DetachTap();
 	}
 
 	void Monitor::PostDiscontinuity(const char* cause)
@@ -1025,8 +1031,12 @@ if (tile < int(tiles) && g.y < ts) {
 		const SourceIdMode mode = originalPathway.load(std::memory_order_acquire) ? SourceIdMode::Off
 			: static_cast<SourceIdMode>(sourceIdRequested.load(std::memory_order_acquire));
 		const int was = sourceIdMode.exchange(static_cast<int>(mode), std::memory_order_acq_rel);
-		if (const void* ownerHost = sceneOwnerHost.load(std::memory_order_acquire))
-			VpUnit::CodingEvidence::SummaryRegistry::Instance().SetForensicWanted(ownerHost, mode != SourceIdMode::Off);
+		const void* const ownerHost = sceneOwnerHost.load(std::memory_order_acquire);
+		const void* const targetHost = ownerHost ? ownerHost : boundHost.load(std::memory_order_acquire);
+		if (targetHost != nullptr)
+			VpUnit::CodingEvidence::SummaryRegistry::Instance().SetForensicWanted(targetHost, ownerHost != nullptr && mode != SourceIdMode::Off);
+		if (originalPathway.load(std::memory_order_acquire) && chainEnabled.load(std::memory_order_acquire) && chainEst)
+			chainEst->DetachTap();
 		if (was == static_cast<int>(SourceIdMode::Off) && mode != SourceIdMode::Off)
 		{
 			sourceId.Held().Reset();   // records from before an off period must not read as fresh (HeldState is mutex-guarded)

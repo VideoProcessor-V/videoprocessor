@@ -102,12 +102,16 @@ namespace GrainSplit
 				why = "seq == 0 (unkeyed)";
 				return false;
 			}
-			const VpSkeleton::AcquireResult res = memo->Acquire(
-				VpSkeleton::kP10gGrainLevel, seq, VpSkeleton::AcquireForm::Cpu);
+			const bool hasCpuFill = memo->HasOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Cpu);
+			const VpSkeleton::AcquireResult res = hasCpuFill
+				? memo->Acquire(VpSkeleton::kP10gGrainLevel, seq, VpSkeleton::AcquireForm::Cpu)
+				: memo->TryReadPublishedCpu(VpSkeleton::kP10gGrainLevel, seq);
 			if (!res.Ok() || res.cpu == nullptr)
 			{
-				const std::string detail = memo->LastCause(VpSkeleton::kP10gGrainLevel);
-				why = std::string("kP10gGrainLevel unavailable (") + VpSkeleton::Token(res.cause)
+				const VpSkeleton::AcquireCause effCause = (!hasCpuFill && res.cause == VpSkeleton::AcquireCause::None)
+					? VpSkeleton::AcquireCause::NoOwnerFill : res.cause;
+				const std::string detail = hasCpuFill ? memo->LastFallbackCause(VpSkeleton::kP10gGrainLevel) : std::string();
+				why = std::string("kP10gGrainLevel unavailable (") + VpSkeleton::Token(effCause)
 					+ (detail.empty() ? ")" : ": " + detail + ")");
 				return false;
 			}

@@ -1257,8 +1257,8 @@ void VpvHostAccess::OnEntrance(
 		&target,
 		width,
 		height,
-		false,
-		captureRateHz);
+		s.drawCadenceRepeat,
+		captureRateHz > 0.0 ? captureRateHz : nominalSourceRateHz);
 	s.PlanEntrance(
 		renderImage,
 		target,
@@ -1419,11 +1419,12 @@ void VpvHostAccess::AfterPresent(
 		extrasFrame.cadenceRepeat = cadenceRepeat;
 		extrasFrame.frameGeneration = frameGeneration;
 		extrasFrame.sourceSequence = sourceSequence;
+		extrasFrame.pictureProcessingEpoch = s.pictureProcessingEpoch;
 		extrasFrame.nextSourceSequence = s.dejudderNextSourceSequence;
 		extrasFrame.callbackQpc = s.dejudderArrivalQpc > 0 ?
 			s.dejudderArrivalQpc : s.currentCallbackQpc;
 		extrasFrame.mainCallQpc = swapEndQpc;
-		extrasFrame.captureRateHz = captureRateHz;
+		extrasFrame.captureRateHz = captureRateHz > 0.0 ? captureRateHz : s.dejudderSourceHz;
 		extrasFrame.renderMs = s.lastRenderMs;
 		extrasFrame.workMs = workMs;
 		extrasFrame.nextFrameArrived = &nextFrameArrived;
@@ -1452,8 +1453,9 @@ void VpvHostAccess::AfterPresent(
 		(s.dejudderReason == DejudderPolicy::Reason::Active && s.dejudderExtrasAllowed) ?
 			RendererExtension::AfterPresentKind::AfterLastExtra :
 			RendererExtension::AfterPresentKind::NoExtras;
+	const double effectiveCaptureHz = captureRateHz > 0.0 ? captureRateHz : s.dejudderSourceHz;
 	if (kind == RendererExtension::AfterPresentKind::NoExtras)
-		s.UpdateRenderAheadBudget(captureRateHz);
+		s.UpdateRenderAheadBudget(effectiveCaptureHz);
 
 	presentationTargetLeadMs = Vpv::PresentationHost::DispatchAfterPresentWithSwapchain(
 		&s,
@@ -1475,7 +1477,7 @@ void VpvHostAccess::AfterPresent(
 		targetTimingKnown,
 		presentationTargetLeadMs,
 		s.lastRenderMs,
-		captureRateHz);
+		effectiveCaptureHz);
 	s.shaderCompile.Mark(s.cache, "after_present presenter");   // L2 stage A gap mark
 	const ShaderCompileCounter::FrameResult compiled = s.shaderCompile.FrameEnd(s.cache, sourceSequence, rendered);
 	if (compiled.logLine)

@@ -1615,7 +1615,7 @@ for (int q = 0; q < 4; q++) {
 				c.pict ? Vpv::GrainBand::BandMemoVariantFor(key, halfRect) : VpUnit::BandMemo::ToVariant(key));
 			if (!pin.Ok() || !pin.gpu.Valid() || pin.gpu.resource == nullptr)
 			{
-				const std::string detail = params.memo->LastCause(VpSkeleton::kBandMemo);
+				const std::string detail = params.memo->LastFallbackCause(VpSkeleton::kBandMemo);
 				why = std::string("kBandMemo unavailable (") + VpSkeleton::Token(pin.cause)
 					+ (detail.empty() ? ")" : ": " + detail + ")");
 				return false;
@@ -1698,7 +1698,7 @@ for (int q = 0; q < 4; q++) {
 			}
 			if (!pin.Ok() || !pin.gpu.Valid())
 			{
-				const std::string detail = cropped ? params.memo->LastCause(VpSkeleton::kP11RegionBlockStats) : std::string();
+				const std::string detail = cropped ? params.memo->LastFallbackCause(VpSkeleton::kP11RegionBlockStats) : std::string();
 				why = std::string(cropped ? "active-picture crop: P11 crop variant unavailable (" : "P11 unavailable (")
 					+ VpSkeleton::Token(pin.cause) + (detail.empty() ? ")" : ": " + detail + ")");
 				pin = VpSkeleton::AcquireResult();
@@ -2444,7 +2444,7 @@ for (int q = 0; q < 4; q++) {
 					out.fromBandMemo = true;
 					return out;
 				}
-				const std::string detail = memo->LastCause(VpSkeleton::kBandMemo);
+				const std::string detail = memo->LastFallbackCause(VpSkeleton::kBandMemo);
 				out.fallbackReason = std::string("kBandMemo CPU unavailable (") + VpSkeleton::Token(res.cause)
 					+ (detail.empty() ? ")" : ": " + detail + ")");
 			}

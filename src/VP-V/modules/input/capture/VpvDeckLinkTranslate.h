@@ -26,6 +26,9 @@ bool ReadVpvDeckLinkCaptureFormatPreferences(
 	const ConfigFile& config,
 	VpvDeckLinkCaptureFormatPreferences& preferences,
 	std::string& error);
+void SetActiveDeckLinkYCbCr12Capture(VpvDeckLinkCaptureFormatPreferences::YCbCr12Capture choice) noexcept;
+VpvDeckLinkCaptureFormatPreferences::YCbCr12Capture ActiveDeckLinkYCbCr12Capture() noexcept;
+const char* DeckLinkYCbCr12CaptureName(VpvDeckLinkCaptureFormatPreferences::YCbCr12Capture choice) noexcept;
 
 bool DeckLinkRateIs625Family(double frameRateHz);
 bool DeckLinkModeTableFrameRate(

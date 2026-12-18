@@ -140,7 +140,7 @@ namespace Vpv
 				const P11CropProduct* cp = P11CropOf(in11);
 				if (!in11.Ok() || cp == nullptr)
 				{
-					const std::string detail = memo.LastCause(VpSkeleton::kP11RegionBlockStats);
+					const std::string detail = memo.LastFallbackCause(VpSkeleton::kP11RegionBlockStats);
 					return Decline(out, std::string("the P11 crop product is unavailable (") + VpSkeleton::Token(in11.cause)
 						+ (detail.empty() ? ")" : ": " + detail + ")"));
 				}
@@ -395,6 +395,24 @@ namespace Vpv
 						return;
 					dropped = std::move(it->second);
 					P12CropDetail::States().erase(it);
+				}
+			}
+			void OnQueue(const RendererExtension::QueueFacts& f) override
+			{
+				if (f.host == nullptr)
+					return;
+				using QE = RendererExtension::QueueEvent;
+				if (f.kind == QE::Reset || f.kind == QE::LiveQueueReset || f.kind == QE::Flush
+					|| f.kind == QE::Discontinuity || f.kind == QE::Gap || f.kind == QE::FormatChange)
+				{
+					P12CropDetail::HostState dropped;
+					std::lock_guard<std::mutex> g(P12CropDetail::StateMutex());
+					const auto it = P12CropDetail::States().find(f.host);
+					if (it != P12CropDetail::States().end())
+					{
+						dropped = std::move(it->second);
+						P12CropDetail::States().erase(it);
+					}
 				}
 			}
 			bool OnFrame(RendererExtension::FrameContext& c) override

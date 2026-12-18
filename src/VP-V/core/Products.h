@@ -862,11 +862,13 @@ inline void AppendGrainSplitProducts(std::vector<ProductDecl>& decls, bool compa
     using detail::AddTerm;
     using detail::Make;
     using namespace VpIndicator;
-    const CounterMask content = Bit(kFull) | Bit(kContinuity);
+    // Single-frame spatial grain split (like P1/P4/P5): a minor continuity slip (dropped frame / timestamp jitter)
+    // does not alter frame N's pixels, so only kFull (Reset/Discontinuity/FormatChange) and settings invalidate it.
+    const CounterMask fullOnly = Bit(kFull);
     // Same declaration the region-evidence module made privately (token, name, T0: every regional repair depends
     // on it, history 1, reads P4 for the picture rect); only the sizes are the real storage layouts.
     ProductDecl p10 = Make(kP10GrainSplit, kTokenGrainSplit, "grain split (shared)", Backend::GpuCompute, 1,
-                           Tier::T0, content, Bit(kSettingsAnalysis));
+                           Tier::T0, fullOnly, Bit(kSettingsAnalysis));
     p10.sourceFrame = true;
     AddInput(p10, kP4SourceStats, 0);
     AddInput(p10, kP13SourceRing, 0);   // reads the unpacked source planes through the ring views (re-base P0: SA2)
@@ -884,7 +886,7 @@ inline void AppendGrainSplitProducts(std::vector<ProductDecl>& decls, bool compa
     // The chroma owner fill reads no P4 field: its picture/crop comes from the request facts, so no P4 input is declared
     // (luma P10 reads P4 through the shared dispatcher's c.picture; chroma does not). It reads only the P13 source ring.
     ProductDecl c = Make(kP10cGrainSplitChroma, "grain.split.chroma", "grain split (chroma planes)", Backend::GpuCompute,
-                         1, Tier::T1, content, Bit(kSettingsAnalysis));
+                         1, Tier::T1, fullOnly, Bit(kSettingsAnalysis));
     c.sourceFrame = true;
     AddInput(c, kP13SourceRing, 0);
     AddInput(c, kRebasedPlanes, 0);     // CF-D D2: the stage > 0 chroma variant
@@ -907,13 +909,16 @@ inline void AppendRegionProducts(std::vector<ProductDecl>& decls)
     using detail::AddTerm;
     using detail::Make;
     using namespace VpIndicator;
-    const CounterMask content = Bit(kFull) | Bit(kContinuity);
+    // P11 is purely single-frame spatial (zero temporal state), and P12 keys its optional seq-1 one-pole history
+    // strictly on (epoch, seq - 1) in LightLevelKernel (never on kContinuity), so rejecting ahead-published slots
+    // on a minor kContinuity slip only forces duplicate DispatchLive U4/U9 recomputation. Keep Bit(kFull) + settings.
+    const CounterMask fullOnly = Bit(kFull);
 
     // 6 x rgba32f per block (5 stats + aux) = 96 B at the 16 px block edge (an upper bound for the larger blocks of
     // 4K/8K: 0.8 MB at 4K with B = 32). E1/E2/E3 band energies live in re_s2 (e1, e2, e3, off_lap) and N in re_s4.w,
     // populated from P10's blocks term in both Compact and Full storage modes (15c C3).
     ProductDecl p11 = Make(kP11RegionBlockStats, "region_block_stats", "region block statistics", Backend::GpuCompute, 1,
-                           Tier::T0, content, Bit(kSettingsAnalysis) | Bit(kSettingsMotion) | Bit(kSettingsOutput));
+                           Tier::T0, fullOnly, Bit(kSettingsAnalysis) | Bit(kSettingsMotion) | Bit(kSettingsOutput));
     p11.sourceFrame = true;
     AddInput(p11, kP10GrainSplit, 0);
     AddInput(p11, kP4SourceStats, 0);
@@ -926,7 +931,7 @@ inline void AppendRegionProducts(std::vector<ProductDecl>& decls)
 
     // P12: the perceptual light-level LUT (16 KB) + a per-block value (rgba16f: J_surround/J_local/V/conf, WP2 reserved).
     ProductDecl p12 = Make(kP12LightLevel, "p12_light_level", "light level", Backend::GpuCompute, 1, Tier::T1,
-                           content, Bit(kSettingsAnalysis) | Bit(kSettingsOutput));
+                           fullOnly, Bit(kSettingsAnalysis) | Bit(kSettingsOutput));
     AddInput(p12, kP11RegionBlockStats, 0);
     p12.size.fixedBytes = 16384;
     AddTerm(p12, 4, 16);  // rgba32f (the one-pole state must not be half float); 4 = the 16 px cell: exact at 1080p, an upper bound at 4K/8K (8160 blocks = 130 KB)

@@ -480,6 +480,8 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
             Served(id);
             return r;
         }
+        if (s == LaneSlotSource::State::Pending && memo_.find(key) == memo_.end())
+            return Fail(counters_[id], id, seq, AcquireCause::LanePending);
         if (s == LaneSlotSource::State::Released && memo_.find(key) == memo_.end())
             return Fail(counters_[id], id, seq, AcquireCause::FrameReleased);
         ow = OwnerLocked(ownerKey, v);   // re-read after the unlock (a bind may have changed it)
@@ -620,8 +622,16 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     }
     if ((v.Axes() & ~ow->variantAxes) != 0u || v.precision == kPrecisionFloat16)  // float16 is not 12-bit safe: every owner declines it, visibly (N2)
         return Fail(c, id, seq, AcquireCause::VariantUndeclared);
-    if (ow->renderThreadOnly && !declaredRenderThread)
-        return Fail(c, id, seq, AcquireCause::WrongThread);
+    if (ow->renderThreadOnly && !declaredRenderThread) {
+        const auto baseIt = (v.IsDefault() && haveSealed_ && (!windowSet_ || seq > window_.current) && seq > lastSeal_)
+            ? owners_.find(ownerKey) : owners_.end();
+        if (baseIt != owners_.end() && baseIt->second.fill && !baseIt->second.renderThreadOnly
+            && baseIt->second.canFillOffThread && baseIt->second.canFillOffThread(host_, seq)) {
+            ow = &baseIt->second;
+        } else {
+            return Fail(c, id, seq, AcquireCause::WrongThread);
+        }
+    }
     uint64_t reserve = 0;
     const bool allowViewOnly = ow->view || ow->hybridViewOrOwned;
     if (form == AcquireForm::Gpu && !allowViewOnly) {
@@ -698,9 +708,10 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     }
     AcquireCause cause = AcquireCause::None;
     if (!ok) {
-        cause = out.pending ? AcquireCause::ReadbackPending
+        cause = out.lanePending ? AcquireCause::LanePending
+              : (out.pending ? AcquireCause::ReadbackPending
               : (fill.hybridViewOrOwned && gpuContext && gpuContext->OverGrant()
-                 ? AcquireCause::OverBudget : AcquireCause::OwnerDeclined);
+                 ? AcquireCause::OverBudget : AcquireCause::OwnerDeclined));
     }
     // W23-SK-M1: if the memo invalidated / bumped epoch / discarded this entry while the fill ran unlocked,
     // refuse the stale result cleanly (never publish stale epoch data, never increment filledAtRead, never call Served).
@@ -724,6 +735,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         e->cause = cause;
         e->declineReason = out.declineReason;
         if (cause == AcquireCause::ReadbackPending
+            || cause == AcquireCause::LanePending
             || (cause == AcquireCause::OwnerDeclined && out.retryableDecline)) {
             // Non-latched async readback pending (S#1 / R1) or retryable OwnerDeclined (P1-08): erase from memo_ BEFORE
             // notifying waiters so concurrent waiters see the cause while subsequent Acquire calls retry cleanly.
@@ -817,15 +829,29 @@ void SkeletonMemo::NoteGpuRead(const AcquireResult& r, uint64_t fence)
 
 bool SkeletonMemo::CopyPublished(ProductId id, uint64_t seq, uint8_t* dst, size_t n, VariantKey v) const
 {
-    std::lock_guard<std::mutex> g(mutex_);
-    const OwnerFill* ow = OwnerLocked(OwnerKey(id, AcquireForm::Cpu), v);
-    const VariantKey cv = v.Canonical(ow != nullptr ? ow->defaults : VariantKey());
-    const auto it = memo_.find(Key{ id, seq, uint8_t(AcquireForm::Cpu), cv });
-    if (it == memo_.end() || it->second->state != Entry::Ready || it->second->epoch != epoch_
-        || it->second->bytes.size() != n || dst == nullptr)
-        return false;
-    std::memcpy(dst, it->second->bytes.data(), n);
-    return true;
+    std::unique_lock<std::mutex> lk(mutex_);
+    for (;;) {
+        const OwnerFill* ow = OwnerLocked(OwnerKey(id, AcquireForm::Cpu), v);
+        const VariantKey cv = v.Canonical(ow != nullptr ? ow->defaults : VariantKey());
+        const auto it = memo_.find(Key{ id, seq, uint8_t(AcquireForm::Cpu), cv });
+        if (it == memo_.end())
+            return false;
+        const std::shared_ptr<Entry> e = it->second;
+        if (e->state == Entry::Filling) {
+            if (WaitWouldCycleLocked(e))
+                return false;
+            const std::thread::id self = std::this_thread::get_id();
+            waitingOn_[self] = e;
+            cv_.wait(lk, [&e]() { return e->state != Entry::Filling; });
+            waitingOn_.erase(self);
+            continue;
+        }
+        if (e->state != Entry::Ready || e->epoch != epoch_
+            || e->bytes.size() != n || dst == nullptr)
+            return false;
+        std::memcpy(dst, e->bytes.data(), n);
+        return true;
+    }
 }
 
 size_t SkeletonMemo::CopyPublishedPrefix(
@@ -883,6 +909,30 @@ AcquireResult SkeletonMemo::TryReadPublishedCpu(ProductId id, uint64_t seq, Vari
             r.cpu = copy->data();
             r.cpuBytes = copy->size();
             r.pin = copy;
+            return r;
+        }
+    }
+    return AcquireResult();
+}
+
+AcquireResult SkeletonMemo::TryReadPublishedGpu(ProductId id, uint64_t seq, VariantKey vIn) const
+{
+    std::unique_lock<std::mutex> lk(mutex_);
+    const uint32_t ownerKey = OwnerKey(id, AcquireForm::Gpu);
+    const OwnerFill* ow = OwnerLocked(ownerKey, vIn);
+    const VariantKey v = vIn.Canonical(ow != nullptr ? ow->defaults : VariantKey());
+    const Key key{ id, seq, uint8_t(AcquireForm::Gpu), v };
+    const auto it = memo_.find(key);
+    if (it != memo_.end() && it->second->state == Entry::Ready && it->second->epoch == epoch_)
+        return ResultOf(it->second, AcquireStatus::Reused);
+    if (OnRenderThreadLocked() && (v.IsDefault() || (lane_.matchesVariant && lane_.matchesVariant(id, v))) && lane_.read) {
+        LaneSlotSource::Read rd;
+        if (lane_.read(id, seq, AcquireForm::Gpu, &rd) == LaneSlotSource::State::Present && rd.gpu.Valid()) {
+            AcquireResult r;
+            r.status = AcquireStatus::Reused;
+            r.source = AcquireSource::LaneSlot;
+            r.gpu = rd.gpu;
+            r.pin = rd.pin;
             return r;
         }
     }
@@ -1080,6 +1130,35 @@ std::vector<std::string> SkeletonMemo::StatusLines() const
     return lines;
 }
 
+namespace
+{
+    std::string StripPerFrameSeqTokens(const std::string& raw)
+    {
+        std::string out;
+        out.reserve(raw.size());
+        size_t i = 0;
+        while (i < raw.size()) {
+            if (raw.compare(i, 8, ", frame ") == 0 && i + 8 < raw.size()
+                && raw[i + 8] >= '0' && raw[i + 8] <= '9') {
+                i += 8;
+                while (i < raw.size() && raw[i] >= '0' && raw[i] <= '9')
+                    ++i;
+                continue;
+            }
+            if (raw.compare(i, 10, "for frame ") == 0 && i + 10 < raw.size()
+                && raw[i + 10] >= '0' && raw[i + 10] <= '9') {
+                out += "for frame";
+                i += 10;
+                while (i < raw.size() && raw[i] >= '0' && raw[i] <= '9')
+                    ++i;
+                continue;
+            }
+            out.push_back(raw[i++]);
+        }
+        return out;
+    }
+}
+
 std::vector<FallbackCatalog::Decision> SkeletonMemo::Decisions() const
 {
     std::lock_guard<std::mutex> g(mutex_);
@@ -1088,7 +1167,7 @@ std::vector<FallbackCatalog::Decision> SkeletonMemo::Decisions() const
         FallbackCatalog::Decision d;
         d.id = kFallbackPrefix + NameOfLocked(kv.first);
         d.engaged = true;
-        d.reason = kv.second;
+        d.reason = StripPerFrameSeqTokens(kv.second);
         out.push_back(d);
     }
     return out;
@@ -1099,6 +1178,11 @@ std::string SkeletonMemo::LastCause(ProductId id) const
     std::lock_guard<std::mutex> g(mutex_);
     const auto it = lastCause_.find(id);
     return it == lastCause_.end() ? std::string() : it->second;
+}
+
+std::string SkeletonMemo::LastFallbackCause(ProductId id) const
+{
+    return StripPerFrameSeqTokens(LastCause(id));
 }
 
 bool SkeletonMemo::WaitWouldCycleLocked(const std::shared_ptr<Entry>& e) const

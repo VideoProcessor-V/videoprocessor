@@ -1782,7 +1782,7 @@ void DvHostStage::ResetHdr10PlusState()
 
 void DvHostStage::PrepareHdr10PlusDtmFallback(bool hdr10PlusEnabled, bool hasDynamicMetadata,
 	double measuredPeakNits, double measuredAvgNits, double sourceRateHz, bool confirmedCut,
-	bool peakDetectionEnabled)
+	bool peakDetectionEnabled, bool cadenceRepeat)
 {
 	if (!hdr10PlusEnabled)
 	{
@@ -1818,9 +1818,18 @@ void DvHostStage::PrepareHdr10PlusDtmFallback(bool hdr10PlusEnabled, bool hasDyn
 		PublishHdr10PlusStatus("HDR10+ DTM fallback: off (peak_detection off)", true);
 		return;
 	}
-	const Hdr10PlusDtmFallback::State& st = m_hdr10PlusDtmFallback.StepFallback(
-		measuredPeakNits, measuredAvgNits, sourceRateHz, confirmedCut);
-	m_engage("HDR10+ DTM fallback", st.statusText);
+	const Hdr10PlusDtmFallback::State& st = (cadenceRepeat && m_hdr10PlusDtmFallback.Current().active)
+		? m_hdr10PlusDtmFallback.Current()
+		: m_hdr10PlusDtmFallback.StepFallback(
+			measuredPeakNits, measuredAvgNits, sourceRateHz, confirmedCut);
+	const char* const steadyFallbackReason = m_hdr10PlusDtmFallback.IsInitialized()
+		? (st.droppedMidStream
+			? "HDR10+ DTM fallback: metadata dropped mid-stream (measured envelope active)"
+			: "HDR10+ DTM fallback: dynamic metadata absent (measured envelope active)")
+		: (st.droppedMidStream
+			? "HDR10+ DTM fallback: metadata dropped mid-stream (awaiting valid measured peak)"
+			: "HDR10+ DTM fallback: dynamic metadata absent (awaiting valid measured peak)");
+	m_engage("HDR10+ DTM fallback", steadyFallbackReason);
 	m_hdr10PlusFallbackEngaged = true;
 	PublishHdr10PlusStatus(st.statusText, true);
 }

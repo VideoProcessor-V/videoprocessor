@@ -1255,7 +1255,8 @@ namespace Vpv
         struct ChoiceButton { const char* value; QString text; QString tip; };
         // Exclusive buttons over a hidden drop-down: returns the refresh step (also run on profile load).
         auto exclusiveButtons = [receiver, &form, sectionPrefix](QComboBox* combo, const QString& key, const QString& label,
-            const std::vector<ChoiceButton>& choices, const QString& fallback, QWidget** boxOut) -> std::function<void()> {
+            const std::vector<ChoiceButton>& choices, const QString& fallback, QWidget** boxOut,
+            const QString& unsetSuffix = QStringLiteral(".unset")) -> std::function<void()> {
             auto* box = new QWidget;
             if (boxOut) *boxOut = box;
             box->setObjectName(controlName(sectionPrefix, key + QStringLiteral(".buttons")));
@@ -1279,6 +1280,8 @@ namespace Vpv
                 });
             }
             QToolButton* unset = addChoiceUnsetButton(combo, layout, receiver);
+            if (unset && !unsetSuffix.isEmpty() && unsetSuffix != QStringLiteral(".unset"))
+                unset->setObjectName(combo->objectName() + unsetSuffix);
             layout->addStretch(1);
             form->addRow(label, box);
             form->setRowVisible(combo, false);
@@ -1876,7 +1879,7 @@ namespace Vpv
                       { "led_protect", QStringLiteral("Protect shadows from LED dimming"), QStringLiteral(
                           "Also limits how far the LED dimming may go so the shadows stay; never moves code 0 or "
                           "BTB. (Key: intent_black.)") } },
-                    QStringLiteral("report"), &blackBox);
+                    QStringLiteral("report"), &blackBox, QStringLiteral(".mode_unset"));
                 intentSyncs->push_back(syncBlack);
                 wireIntentToggle(black, { blackBox });
             }

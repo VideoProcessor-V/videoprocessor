@@ -258,9 +258,23 @@ struct CutVerdict {
 
 class CutTracker {
 public:
+    // Optional pair-law resolver for CutTracker fade/gridless fallback steps so callers that already
+    // evaluated ClassifyEvents(prev, cur, false, false) (e.g. SkeletonModule::SceneFactsFor) can serve
+    // or cache the single U7 result without recomputing ClassifyEvents inside the same FrameScope.
+    using PairEventsResolver = EventSignals (*)(
+        void* ctx,
+        uint64_t prevSeq,
+        const SourceStats::Record& prev,
+        uint64_t curSeq,
+        const SourceStats::Record& cur);
+
     void Reset();
-    CutVerdict Push(uint64_t seq, const SourceStats::Record& rec);
-    CutVerdict Provisional();
+    CutVerdict Push(uint64_t seq, const SourceStats::Record& rec,
+        const EventSignals* precomputedPairEvents = nullptr,
+        PairEventsResolver pairResolver = nullptr,
+        void* pairResolverCtx = nullptr);
+    CutVerdict Provisional(PairEventsResolver pairResolver = nullptr,
+        void* pairResolverCtx = nullptr);
     uint64_t FadeBoundariesCompleted() const { return fadeBoundariesCompleted_; }
 
 private:
@@ -275,20 +289,27 @@ private:
         double F = 1.0;
         PairScore score;
         bool scored = false;
+        mutable bool hasPairEvents = false;
+        mutable EventSignals pairEvents;
         CutVerdict verdict;
     };
     static constexpr int kHistory = kRefFrames + 1;
 
     static CutVerdict StartVerdict(uint64_t seq);
     static bool IsBlankOrFlat(const Entry& e);
-    static bool IsCollapsingFadeStep(const Entry& prev, const Entry& cur);
-    static bool IsExpandingFadeStep(const Entry& cur, const Entry& next);
+    static EventSignals PairEventsOf(const Entry& prev, const Entry& cur,
+        PairEventsResolver resolver, void* resolverCtx);
+    static bool IsCollapsingFadeStep(const Entry& prev, const Entry& cur,
+        PairEventsResolver resolver, void* resolverCtx);
+    static bool IsExpandingFadeStep(const Entry& cur, const Entry& next,
+        PairEventsResolver resolver, void* resolverCtx);
     static bool DiffersFromAnchor(const Entry& anchor, const Entry& cur);
     const Entry* Back(int i) const;
     void ScoreAgainst(const Entry& prev, Entry* cur) const;
-    void Commit(const Entry& e);
+    void Commit(const Entry& e, PairEventsResolver resolver, void* resolverCtx);
     static bool Lit(const Entry& j, const Entry* before);
-    CutVerdict Judge(Entry* k, const Entry* ahead) const;
+    CutVerdict Judge(Entry* k, const Entry* ahead,
+        PairEventsResolver resolver, void* resolverCtx) const;
 
     Entry history_[kHistory];
     int head_ = 0;

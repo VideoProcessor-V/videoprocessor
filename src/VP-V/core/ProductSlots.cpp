@@ -801,11 +801,13 @@ TierPlan PlanTiers(const Registry& reg, const Graph& g, const CardProfile& card,
         if (uint8_t(prev.tier) < uint8_t(merged.tier))
             merged.tier = prev.tier;
         const uint8_t kAllLossless = 255u;
-        const uint8_t effPrev = prev.lossless ? kAllLossless : prev.losslessSteps;
-        const uint8_t effCur = merged.lossless ? kAllLossless : merged.losslessSteps;
+        const bool prevMulti = prev.levels.size() > 1;
+        const bool curMulti = u.levels.size() > 1;
+        const uint8_t effPrev = (prev.lossless || !prevMulti) ? kAllLossless : prev.losslessSteps;
+        const uint8_t effCur = (merged.lossless || !curMulti) ? kAllLossless : merged.losslessSteps;
         const uint8_t effMin = (std::min)(effPrev, effCur);
-        merged.lossless = (effMin == kAllLossless);
-        merged.losslessSteps = (effMin == kAllLossless) ? 0u : effMin;
+        merged.lossless = (effMin == kAllLossless) && (prevMulti || curMulti || prev.lossless || u.lossless);
+        merged.losslessSteps = merged.lossless ? 0u : (effMin == kAllLossless ? 0u : effMin);
         if (prev.shedOrder > merged.shedOrder)
             merged.shedOrder = prev.shedOrder;
         merged.heldBytes = prev.heldBytes + u.heldBytes;
@@ -886,11 +888,13 @@ TierPlan PlanTiers(const Registry& reg, const Graph& g, const CardProfile& card,
             if (uint8_t(prev.tier) < uint8_t(merged.tier))
                 merged.tier = prev.tier;
             const uint8_t kAllLossless = 255u;
-            const uint8_t effPrev = prev.lossless ? kAllLossless : prev.losslessSteps;
-            const uint8_t effCur = merged.lossless ? kAllLossless : merged.losslessSteps;
+            const bool prevMulti = prev.levels.size() > 1;
+            const bool curMulti = u.levels.size() > 1;
+            const uint8_t effPrev = (prev.lossless || !prevMulti) ? kAllLossless : prev.losslessSteps;
+            const uint8_t effCur = (merged.lossless || !curMulti) ? kAllLossless : merged.losslessSteps;
             const uint8_t effMin = (std::min)(effPrev, effCur);
-            merged.lossless = (effMin == kAllLossless);
-            merged.losslessSteps = (effMin == kAllLossless) ? 0u : effMin;
+            merged.lossless = (effMin == kAllLossless) && (prevMulti || curMulti || prev.lossless || u.lossless);
+            merged.losslessSteps = merged.lossless ? 0u : (effMin == kAllLossless ? 0u : effMin);
             if (prev.shedOrder > merged.shedOrder)
                 merged.shedOrder = prev.shedOrder;
             merged.heldBytes = prev.heldBytes + u.heldBytes;

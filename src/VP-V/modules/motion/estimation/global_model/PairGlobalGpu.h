@@ -405,7 +405,7 @@ namespace VpMotion
 						*outUsedMemoGpu = true;
 					return true;
 				}
-				const std::string cause = memo->LastCause(VpSkeleton::kP7CameraFit);
+				const std::string cause = memo->LastFallbackCause(VpSkeleton::kP7CameraFit);
 				const bool providerAbsent = (res.cause == VpSkeleton::AcquireCause::NoGpuDispatcher)
 					|| (res.cause == VpSkeleton::AcquireCause::OwnerDeclined
 						&& cause.find("pair global: gpu provider absent") != std::string::npos);

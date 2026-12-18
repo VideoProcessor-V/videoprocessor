@@ -13,6 +13,7 @@
 #include <VP-V/modules/motion/estimation/OnDemandIssue.h>
 #include <VP-V/modules/motion/estimation/MotionRecordPublish.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
+#include <VP-V/modules/input/source_analysis/VpFrameAnalysis.h>
 #include <VP-V/modules/input/source_analysis/P1AcquireSource.h>
 #include <VP-V/modules/input/source_analysis/lane/P1CpuFill.h>
 #include <VP-V/modules/input/source_analysis/lane/P1GpuFill.h>
@@ -31,6 +32,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -2514,7 +2516,7 @@ namespace VpMotion
 				const VpSkeleton::AcquireResult plane = fm.memo->Acquire(VpSkeleton::kP13SourceRing, q.seq, VpSkeleton::AcquireForm::Gpu);
 				if (!plane.Ok() || !plane.gpu.Valid())
 				{
-					const std::string why = fm.memo->LastCause(VpSkeleton::kP13SourceRing);
+					const std::string why = fm.memo->LastFallbackCause(VpSkeleton::kP13SourceRing);
 					out.cause = why.empty() ? std::string("no shared source luma for this frame") : why;
 					return out;
 				}
@@ -2561,7 +2563,7 @@ namespace VpMotion
 				VpFrameAnalysis::P1Gpu::MatcherPyramidKey(static_cast<uint8_t>(q.level)));
 			if (!r.Ok() || !r.gpu.Valid() || r.gpu.resource == nullptr)
 			{
-				const std::string why = fm.memo->LastCause(VpSkeleton::kP1HalfLuma);
+				const std::string why = fm.memo->LastFallbackCause(VpSkeleton::kP1HalfLuma);
 				out.cause = why.empty() ? std::string(VpSkeleton::Token(r.cause)) : why;
 				return out;
 			}
@@ -2968,9 +2970,14 @@ namespace VpMotion
 		}
 		in.held = s.ring->Held();
 		s.engine.SetFacts(in, sourceFrame);
+		const bool keyOn = LaneAhead::KeyOn(facts.key, facts.autoAccepted);
+		const bool wantIfUnreduced = !originalPathway && keyOn && facts.matcherActive;
+		if (!wantIfUnreduced)
+			ReleaseAheadRingVram();
 		// D6 #8: honour live VRAM governor reduction/shed grants for kUserMotionMatcher by suspending the
-		// ahead field ring and dropping its held VRAM to 0 while keeping its demand level visible to the governor.
-		if (VpSkeleton::VramUsers::Instance().IsReduced(VpSkeleton::kUserMotionMatcher))
+		// ahead field ring and dropping its held VRAM to 0 while keeping its demand level visible to the governor
+		// ONLY while ahead ring is actually wanted on the VP-V pathway (otherwise ReleaseAheadRingVram above withdrew it).
+		if (wantIfUnreduced && VpSkeleton::VramUsers::Instance().IsReduced(VpSkeleton::kUserMotionMatcher))
 		{
 			s.lastRefusal = "ahead field ring reduced by VRAM governor";
 			if (s.ring)
@@ -2999,7 +3006,6 @@ namespace VpMotion
 			}
 			return;
 		}
-		const bool keyOn = LaneAhead::KeyOn(facts.key, facts.autoAccepted);
 		// The analysis-lane raise (owner's demand-driven rule): only while the key resolves on, the matcher runs and the pathway is VP-V.
 		SyncLaneAheadRaise(s, !originalPathway && keyOn && facts.matcherActive);
 		VpSkeleton::SpareHost* const spare = originalPathway ? nullptr : LaneAheadSpare(s);
@@ -3213,6 +3219,113 @@ namespace MotionAhead
 	bool DecodeP1InPlace(const void* host, uint64_t seq, const VpvAnalysisLumaSource* source)
 	{
 		return DecodeP1InPlaceStatus(host, seq, source) == InPlaceP1Result::Decoded;
+	}
+
+	bool OfferNativePlanarAheadP1IfUnfed(const void* host, uint64_t seq,
+		const VpvAnalysisLumaSource* source, bool sourceCodingFixes, bool dolbyVisionTunnel)
+	{
+		if (host == nullptr || seq == 0 || dolbyVisionTunnel || source == nullptr || !source->IsValid())
+			return false;
+		Vpv::Skeleton::IExternalDemand* const demand = Vpv::Skeleton::Demand();
+		if (!demand)
+			return false;
+		const VpSkeleton::LaneLease lease = demand->LeaseFor(host, VpSkeleton::kP1HalfLuma);
+		if (!lease.Valid() || lease.table == nullptr)
+			return false;
+		const VpSkeleton::SlotSet* const set = lease.table->Find(VpSkeleton::kP1HalfLuma);
+		if (!set || !set->LaneGranted())
+			return false;
+		if (set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
+			return true;
+		if (set->StateOf(seq) != VpSkeleton::SlotState::Empty || demand->HasSourceFrame(host, seq))
+			return false;
+		const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host, seq);
+		VpSkeleton::AcquireCause admitCause = VpSkeleton::AcquireCause::None;
+		if (!fm.Valid() || !fm.memo->LaneBound() || !fm.memo->AheadOfSeal(seq) ||
+			!fm.memo->CheckAheadAdmitted(VpSkeleton::kP1HalfLuma, seq, admitCause))
+		{
+			return false;
+		}
+		VpvAnalysisLumaSource tapSrc = *source;
+		tapSrc.limitedDomain = sourceCodingFixes;
+		tapSrc.fullRangeYuv = tapSrc.limitedDomain &&
+			tapSrc.range == AnalysisLumaRange::Full &&
+			tapSrc.format != AnalysisLumaFormat::NativeRgb &&
+			tapSrc.format != AnalysisLumaFormat::SdrTunnelRgb;
+		Vpv::FrameAnalysis::OfferP1CpuSource(host, seq, tapSrc);
+		return true;
+	}
+
+	bool EnsureShallowAheadP1Ready(const void* host, uint64_t seq, double rateHz,
+		const VpvAnalysisLumaSource* source, bool sourceCodingFixes, bool dolbyVisionTunnel)
+	{
+		if (host == nullptr || seq == 0)
+			return false;
+		Vpv::Skeleton::IExternalDemand* const demand = Vpv::Skeleton::Demand();
+		if (!demand)
+			return false;
+		const VpSkeleton::LaneLease lease = demand->LeaseFor(host, VpSkeleton::kP1HalfLuma);
+		if (!lease.Valid() || lease.table == nullptr)
+			return false;
+		const VpSkeleton::SlotSet* const set = lease.table->Find(VpSkeleton::kP1HalfLuma);
+		if (!set || !set->LaneGranted())
+			return false;
+		if (set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
+			return true;
+		VpSkeleton::SlotState st = set->StateOf(seq);
+		if (st == VpSkeleton::SlotState::Empty)
+		{
+			const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host, seq);
+			VpSkeleton::AcquireCause admitCause = VpSkeleton::AcquireCause::None;
+			if (fm.Valid() && fm.memo->LaneBound() && fm.memo->AheadOfSeal(seq) &&
+				fm.memo->CheckAheadAdmitted(VpSkeleton::kP1HalfLuma, seq, admitCause))
+			{
+				// On capture_path: gpu (or before async analysis completes), the ahead source frame may not
+				// yet be in SkeletonModule's SourceFrameTap ring when RunAheadNow runs synchronously here.
+				// Deliver the prepared view once (matching OnFrameDequeued) so P1 can compute in the lane SlotSet.
+				if (!dolbyVisionTunnel && source != nullptr && source->IsValid() &&
+					VpFrameAnalysis::SourceFrameTap::Wants(host) && !demand->HasSourceFrame(host, seq))
+				{
+					VpvAnalysisLumaSource tapSrc = *source;
+					tapSrc.limitedDomain = sourceCodingFixes;
+					tapSrc.fullRangeYuv = tapSrc.limitedDomain &&
+						tapSrc.range == AnalysisLumaRange::Full &&
+						tapSrc.format != AnalysisLumaFormat::NativeRgb &&
+						tapSrc.format != AnalysisLumaFormat::SdrTunnelRgb;
+					VpSkeleton::SourceFrameView tapView;
+					if (VpFrameAnalysis::SourceViewOf(tapSrc, tapView))
+					{
+						tapView.seq = seq;
+						VpFrameAnalysis::SourceFrameTap::Deliver(host, tapView);
+					}
+				}
+				const VpSkeleton::AcquireResult r = fm.memo->Acquire(VpSkeleton::kP1HalfLuma, seq, VpSkeleton::AcquireForm::Cpu);
+				if (r.Ok() && set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
+					return true;
+			}
+			st = set->StateOf(seq);
+		}
+		if (st == VpSkeleton::SlotState::Claimed || st == VpSkeleton::SlotState::Writing)
+		{
+			// Derived budget: quarter of one source frame period (or reference period if unmeasured).
+			const double frameMs = (rateHz > 0.0 && std::isfinite(rateHz))
+				? (1000.0 / rateHz)
+				: MotionAhead::kSustainReferencePeriodMs;
+			const auto deadline = std::chrono::steady_clock::now() +
+				std::chrono::microseconds(static_cast<int64_t>(frameMs * 250.0));
+			while (std::chrono::steady_clock::now() < deadline)
+			{
+				if (set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
+					return true;
+				const VpSkeleton::SlotState cur = set->StateOf(seq);
+				if (cur != VpSkeleton::SlotState::Claimed && cur != VpSkeleton::SlotState::Writing)
+					break;
+				std::this_thread::yield();
+			}
+			if (set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
+				return true;
+		}
+		return false;
 	}
 
 	P1GateAction EvaluateP1Gate(const void* host, uint64_t seq, bool engineViewDiffers, size_t maxPasses,

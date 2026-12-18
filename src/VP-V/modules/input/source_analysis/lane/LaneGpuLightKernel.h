@@ -98,6 +98,7 @@ namespace VpLaneProducts
 		bool NeedsTap() const override { return false; }
 		// Builds the LUT (CPU) and uploads it; forgets the frame history (a size or settings change resets the one-pole).
 		void SetStaticTextures(IStaticTextures* store) override { m_store = store; }
+		void Abandon() override;
 		bool Prepare(pl_gpu gpu, pl_dispatch dispatch, VpSkeleton::Dims dims) override;
 		bool WarmUp(pl_gpu gpu, pl_dispatch dispatch, VpSkeleton::Dims dims,
 			const WarmUpScratch& scratch, std::string& error) override;

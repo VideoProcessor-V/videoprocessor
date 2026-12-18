@@ -1797,7 +1797,7 @@ if (p.x < sz.x && p.y < sz.y) {
 						out.fromBandMemo = true;
 						return out;
 					}
-					const std::string detail = memo->LastCause(VpSkeleton::kBandMemo);
+					const std::string detail = memo->LastFallbackCause(VpSkeleton::kBandMemo);
 					out.fallbackReason = std::string("kBandMemo CPU unavailable (") + VpSkeleton::Token(res.cause)
 						+ (detail.empty() ? ")" : ": " + detail + ")");
 				}

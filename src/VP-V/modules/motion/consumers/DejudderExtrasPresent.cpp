@@ -307,7 +307,7 @@ namespace Vpv
 				return false;
 			// The composed picture exists only as the cache (checked again below, where
 			// render_ahead off holds as before): render-ahead holds it with the timing kept.
-			if (renderAheadOn && !sourcePlanes && !(interpolating ? nullptr : dejudderExtras.dejudderCache.Texture(f.sourceSequence)))
+			if (renderAheadOn && !sourcePlanes && !(interpolating ? nullptr : dejudderExtras.dejudderCache.TextureForEpoch(f.sourceSequence, f.pictureProcessingEpoch)))
 				holdKeepsTiming(rgbSource ? "RGB source without the rendered picture (the rendered warp only)" :
 					"composed source without the cached picture");
 			if (!host.flipPresentation)
@@ -672,7 +672,7 @@ namespace Vpv
 			// only the OUTPUT-stage hooks (no repair unless still needed).
 			// Interpolation renders the source path only (the interpolated planes go through
 			// the whole chain); a composed or RGB picture holds (owner).
-			const pl_tex cached = interpolating ? nullptr : dejudderExtras.dejudderCache.Texture(f.sourceSequence);
+			const pl_tex cached = interpolating ? nullptr : dejudderExtras.dejudderCache.TextureForEpoch(f.sourceSequence, f.pictureProcessingEpoch);
 			// W23-IR-M1 / W23-REG-M2: surface DejudderRendered::Cache::Apply GPU failures visibly on per-frame increments only.
 			const uint64_t cacheFailed = dejudderExtras.dejudderCache.Failed();
 			if (cacheFailed < dejudderExtras.lastDejudderCacheFailed)

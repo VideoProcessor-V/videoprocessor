@@ -61,7 +61,7 @@ namespace AdaptiveDownscale
 			if (!r.Ok() || !r.gpu.Valid() || r.gpu.resource == nullptr)
 			{
 				// Plan line 69: a genuine Unavailable is visible (the status line) and takes the measure-failure path.
-				const std::string cause = fm.memo->LastCause(VpSkeleton::kEdgeMap);
+				const std::string cause = fm.memo->LastFallbackCause(VpSkeleton::kEdgeMap);
 				status = "Adaptive downscale: edge map unavailable (" +
 					(cause.empty() ? std::string(offered ? "not served" : "stage picture not offered") : cause) + ")";
 				return nullptr;

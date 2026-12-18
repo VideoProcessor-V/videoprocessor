@@ -597,7 +597,11 @@ namespace Vpv
 					DropHostCameraBlend(host, pairTo);
 				}
 			}
-			VpSkeleton::AcquireResult lbl = memo->Acquire(VpSkeleton::kP8CameraLabels, pairTo, VpSkeleton::AcquireForm::Gpu);
+			VpSkeleton::AcquireResult lbl =
+				((memo->HasOwnerFill(VpSkeleton::kP8CameraLabels, VpSkeleton::AcquireForm::Gpu) || memo->HasLaneSource())
+					&& memo->IsAdmittedSeq(pairTo))
+					? memo->Acquire(VpSkeleton::kP8CameraLabels, pairTo, VpSkeleton::AcquireForm::Gpu)
+					: memo->TryReadPublishedGpu(VpSkeleton::kP8CameraLabels, pairTo);
 			if (lbl.Ok() && lbl.gpu.resource != nullptr)
 			{
 				labelsOut = static_cast<pl_tex>(lbl.gpu.resource);

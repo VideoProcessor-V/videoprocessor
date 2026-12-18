@@ -34,7 +34,7 @@ namespace VpDebander
 		// centre reads the texel itself); four samples at a fixed random angle
 		// and distance (a hash of the position); the mean replaces the pixel by
 		// the soft decision w (1 at 0.6 x threshold, 0 at the threshold).
-		const char* const BODY_PART1 = R"GLSL(
+		const char* const BODY_PART1A = R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 ivec2 sz = imageSize(dst);
 if (p.x < sz.x && p.y < sz.y) {
@@ -207,6 +207,79 @@ if (p.x < sz.x && p.y < sz.y) {
     vec4 avg = (wsum > 0.0) ? ((wo * 0.5 * (s1 + s2) + wq * 0.5 * (s3 + s4)) / wsum) : base;
     float m = (wsum > 0.0) ? v_max_comp(abs(base - avg)) : thr_local;
     float w = (wsum > 0.0) ? (1.0 - smoothstep(0.6 * thr_local, thr_local, m)) : 0.0;
+)GLSL";
+		const char* const BODY_PART1B = R"GLSL(#else
+#ifdef SEMI_CHROMA
+    // Semi-planar CbCr (P010/P210): evaluate BBAND independently on .x (Cb) and .y (Cr)
+    // so packed chroma matches planar YUV420P10/422P10 without cross-channel noise coupling.
+    vec4 center = c;
+    ivec2 src_hi = textureSize(src, 0) - ivec2(1);
+    vec2 foot_o = vec2(0.0), foot_q = vec2(0.0), box_o = vec2(0.0), box_q = vec2(0.0);
+    vec2 s_c[4];
+    {
+        vec2 pts[4] = vec2[4](po1, po2, pq1, pq2);
+        for (int ti = 0; ti < 4; ++ti) {
+            vec2 fp = clamp(pts[ti] - vec2(0.5), vec2(0.0), vec2(src_hi));
+            ivec2 i0 = ivec2(floor(fp));
+            vec2 fr = fp - vec2(i0);
+            ivec2 i1 = min(i0 + ivec2(greaterThan(fr, vec2(1e-4))), src_hi);
+            vec2 c00 = texelFetch(src, i0, 0).xy;
+            vec2 fd = abs(c00 - center.xy);
+            vec2 c10 = c00;
+            if (i1.x != i0.x) {
+                c10 = texelFetch(src, ivec2(i1.x, i0.y), 0).xy;
+                fd = max(fd, abs(c10 - center.xy));
+            }
+            vec2 c01 = c00;
+            if (i1.y != i0.y) {
+                c01 = texelFetch(src, ivec2(i0.x, i1.y), 0).xy;
+                fd = max(fd, abs(c01 - center.xy));
+            }
+            vec2 c11 = (i1.x != i0.x) ? c10 : c01;
+            if (i1.x != i0.x && i1.y != i0.y) {
+                c11 = texelFetch(src, i1, 0).xy;
+                fd = max(fd, abs(c11 - center.xy));
+            }
+            vec2 bd = max(max(c00, c10), max(c01, c11)) - min(min(c00, c10), min(c01, c11));
+            s_c[ti] = mix(mix(c00, c10, fr.x), mix(c01, c11, fr.x), fr.y);
+            if (ti < 2) { foot_o = max(foot_o, fd); box_o = max(box_o, bd); } else { foot_q = max(foot_q, fd); box_q = max(box_q, bd); }
+        }
+    }
+    vec2 s1 = s_c[0], s2 = s_c[1], s3 = s_c[2], s4 = s_c[3];
+    vec2 span_o = abs(s1 - s2);
+    vec2 span_q = abs(s3 - s4);
+    vec2 tap_o = max(abs(s1 - center.xy), abs(s2 - center.xy));
+    vec2 tap_q = max(abs(s3 - center.xy), abs(s4 - center.xy));
+    vec2 mid_o = abs(0.5 * (s1 + s2) - center.xy);
+    vec2 mid_q = abs(0.5 * (s3 + s4) - center.xy);
+    bvec2 ramp_o = bvec2(
+        (box_o.x <= thr_local) && (mid_o.x <= 0.5 * thr_local) && (span_o.x <= 3.0 * thr_local) && (tap_o.x <= 1.75 * thr_local) && (foot_o.x <= 2.0 * thr_local),
+        (box_o.y <= thr_local) && (mid_o.y <= 0.5 * thr_local) && (span_o.y <= 3.0 * thr_local) && (tap_o.y <= 1.75 * thr_local) && (foot_o.y <= 2.0 * thr_local));
+    bvec2 ramp_q = bvec2(
+        (box_q.x <= thr_local) && (mid_q.x <= 0.5 * thr_local) && (span_q.x <= 3.0 * thr_local) && (tap_q.x <= 1.75 * thr_local) && (foot_q.x <= 2.0 * thr_local),
+        (box_q.y <= thr_local) && (mid_q.y <= 0.5 * thr_local) && (span_q.y <= 3.0 * thr_local) && (tap_q.y <= 1.75 * thr_local) && (foot_q.y <= 2.0 * thr_local));
+    bvec2 keep_o = bvec2(
+        ((span_o.x <= 2.0 * thr_local) && (tap_o.x <= 1.5 * thr_local) && (mid_o.x <= thr_local) && (foot_o.x <= 1.5 * thr_local)) || ramp_o.x,
+        ((span_o.y <= 2.0 * thr_local) && (tap_o.y <= 1.5 * thr_local) && (mid_o.y <= thr_local) && (foot_o.y <= 1.5 * thr_local)) || ramp_o.y);
+    bvec2 keep_q = bvec2(
+        ((span_q.x <= 2.0 * thr_local) && (tap_q.x <= 1.5 * thr_local) && (mid_q.x <= thr_local) && (foot_q.x <= 1.5 * thr_local)) || ramp_q.x,
+        ((span_q.y <= 2.0 * thr_local) && (tap_q.y <= 1.5 * thr_local) && (mid_q.y <= thr_local) && (foot_q.y <= 1.5 * thr_local)) || ramp_q.y);
+    vec2 wo_c = vec2(keep_o.x ? 1.0 : 0.0, keep_o.y ? 1.0 : 0.0);
+    vec2 wq_c = vec2(keep_q.x ? 1.0 : 0.0, keep_q.y ? 1.0 : 0.0);
+    vec2 wsum_c = wo_c + wq_c;
+    vec2 avg_c = vec2(
+        (wsum_c.x > 0.0) ? ((wo_c.x * 0.5 * (s1.x + s2.x) + wq_c.x * 0.5 * (s3.x + s4.x)) / wsum_c.x) : center.x,
+        (wsum_c.y > 0.0) ? ((wo_c.y * 0.5 * (s1.y + s2.y) + wq_c.y * 0.5 * (s3.y + s4.y)) / wsum_c.y) : center.y);
+    vec2 m_c = vec2(
+        (wsum_c.x > 0.0) ? abs(center.x - avg_c.x) : thr_local,
+        (wsum_c.y > 0.0) ? abs(center.y - avg_c.y) : thr_local);
+    vec2 w_c = vec2(
+        (wsum_c.x > 0.0) ? (1.0 - smoothstep(0.6 * thr_local, thr_local, m_c.x)) : 0.0,
+        (wsum_c.y > 0.0) ? (1.0 - smoothstep(0.6 * thr_local, thr_local, m_c.y)) : 0.0);
+    vec4 avg = vec4(avg_c, center.z, center.w);
+    float m = min(m_c.x, m_c.y);
+    float wsum = max(wsum_c.x, wsum_c.y);
+    float w = 0.5 * (w_c.x + w_c.y);
 #else
     vec4 center = c;
     // W4-6.1 (T1#1) + REP-15: symmetric opposite-pair edge-stopped cross check (BBAND) with exact bilinear-footprint
@@ -273,6 +346,7 @@ if (p.x < sz.x && p.y < sz.y) {
     float m = (wsum > 0.0) ? v_max_comp(abs(center - avg)) : thr_local;
     float w = (wsum > 0.0) ? (1.0 - smoothstep(0.6 * thr_local, thr_local, m)) : 0.0;
 #endif
+#endif
 )GLSL";
 		const char* const BODY_PART2 = R"GLSL(
 #if defined(HOLD) || defined(GRAIN)
@@ -311,14 +385,25 @@ if (p.x < sz.x && p.y < sz.y) {
         if (all(notEqual(floatBitsToUint(f.xyz) & uvec3(0x7f800000u), uvec3(0x7f800000u)))
             && prev.x >= active_rect.x && prev.x <= active_rect.z && prev.y >= active_rect.y && prev.y <= active_rect.w) {
             float wp = clamp(texture(prev_w, prev / vec2(textureSize(prev_w, 0))).r, 0.0, 1.0);
+#ifdef SEMI_CHROMA
+            if (m_c.x < thr_local && wsum_c.x > 0.0) w_c.x = mix(wp, w_c.x, hold_alpha_eff);
+            if (m_c.y < thr_local && wsum_c.y > 0.0) w_c.y = mix(wp, w_c.y, hold_alpha_eff);
+            w = 0.5 * (w_c.x + w_c.y);
+#else
             w = mix(wp, w, hold_alpha_eff);
+#endif
         }
     }
 #endif
 #ifdef GRAIN
     if ((floatBitsToUint(f.z) & 0x7f800000u) != 0x7f800000u && f.z > 0.5) {
         ivec2 gs = textureSize(grain, 0);
-        if (texelFetch(grain, clamp(ivec2(floor(lp / 16.0)), ivec2(0), gs - ivec2(1)), 0).r > grain_codes) w = 0.0;
+        if (texelFetch(grain, clamp(ivec2(floor(lp / 16.0)), ivec2(0), gs - ivec2(1)), 0).r > grain_codes) {
+            w = 0.0;
+#ifdef SEMI_CHROMA
+            w_c = vec2(0.0);
+#endif
+        }
     }
 #endif
 #ifdef SPATIAL_GUARD
@@ -330,14 +415,26 @@ if (p.x < sz.x && p.y < sz.y) {
         vec2 gp_lo = floor(ar_lo / 16.0) * 16.0 + vec2(8.0);
         vec2 gp = (active_rect != vec4(0.0, 0.0, vec2(sz))) ? clamp(pos, gp_lo, max(gp_lo, floor(ar_hi / 16.0) * 16.0 + vec2(8.0))) : pos;
         float share = texture(grain_spatial, gp / 16.0 / vec2(textureSize(grain_spatial, 0))).r;
-        w *= 1.0 - smoothstep(veto_lo, veto_hi, share);
+        float sg = 1.0 - smoothstep(veto_lo, veto_hi, share);
+        w *= sg;
+#ifdef SEMI_CHROMA
+        w_c *= sg;
+#endif
     }
 #endif
+#ifdef SEMI_CHROMA
+    if ((floatBitsToUint(w_c.x) & 0x7f800000u) == 0x7f800000u) w_c.x = 0.0;
+    if ((floatBitsToUint(w_c.y) & 0x7f800000u) == 0x7f800000u) w_c.y = 0.0;
+    w = 0.5 * (w_c.x + w_c.y);
+    if ((floatBitsToUint(w) & 0x7f800000u) == 0x7f800000u) w = 0.0;
+    vec4 outPix = vec4(mix(c.x, avg.x, w_c.x), mix(c.y, avg.y, w_c.y), c.z, c.w);
+#else
     if ((floatBitsToUint(w) & 0x7f800000u) == 0x7f800000u) w = 0.0;
 #ifdef SPLIT
     vec4 outPix = c + w * (avg - base);
 #else
     vec4 outPix = mix(c, avg, w);
+#endif
 #endif
     if (((floatBitsToUint(outPix.x) | floatBitsToUint(outPix.y) | floatBitsToUint(outPix.z)) & 0x7f800000u) == 0x7f800000u)
         outPix = c;
@@ -348,7 +445,7 @@ if (p.x < sz.x && p.y < sz.y) {
 )GLSL";
 		const std::string& BodyGlsl()
 		{
-			static const std::string body = std::string(BODY_PART1) + BODY_PART2;
+			static const std::string body = std::string(BODY_PART1A) + BODY_PART1B + BODY_PART2;
 			return body;
 		}
 
@@ -1054,7 +1151,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				pl_tex s1 = cp != nullptr ? cp->terms[Vpv::Regions::kP11CropTensorTerm] : nullptr;
 				if (cp == nullptr)
 				{
-					const std::string detail = params.memo->LastCause(VpSkeleton::kP11RegionBlockStats);
+					const std::string detail = params.memo->LastFallbackCause(VpSkeleton::kP11RegionBlockStats);
 					p11Why = std::string("P11 unavailable (") + VpSkeleton::Token(memoP11.cause) + (detail.empty() ? ")" : ": " + detail + ")");
 				}
 				else if (!Vpv::Regions::P11CropMatches(*cp, askRect) || cp->block != askBlock)
@@ -1093,18 +1190,30 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				}
 				return false;
 			};
+			const auto canAcquireP12Variant = [&](const VpSkeleton::VariantKey& vk) -> bool {
+				if (!params.memo->HasOwnerFill(VpSkeleton::kP12LightLevel, VpSkeleton::AcquireForm::Gpu, vk))
+					return false;
+				Vpv::Skeleton::IExternalDemand* const dem = Vpv::Skeleton::Demand();
+				const void* const mh = params.memo->Host();
+				return dem == nullptr || mh == nullptr || dem->LightLevelKernelOf(mh) != nullptr;
+			};
 			auto tryFullPlaneP12 = [&](int askW, int askH, int askBlock, double scaleX, double scaleY) -> bool {
 				GrainSplit::Gpu::ActiveRect askRect;
 				askRect.x1 = askW;
 				askRect.y1 = askH;
-				memoP12 = params.memo->Acquire(VpSkeleton::kP12LightLevel, params.sequence, VpSkeleton::AcquireForm::Gpu,
-					Vpv::Regions::P12VariantFor(askW, askH));
+				const VpSkeleton::VariantKey askVar = Vpv::Regions::P12VariantFor(askW, askH);
+				const bool askLive = canAcquireP12Variant(askVar);
+				memoP12 = askLive
+					? params.memo->Acquire(VpSkeleton::kP12LightLevel, params.sequence, VpSkeleton::AcquireForm::Gpu, askVar)
+					: params.memo->TryReadPublishedGpu(VpSkeleton::kP12LightLevel, params.sequence, askVar);
 				const Vpv::Regions::P12CropProduct* lp = Vpv::Regions::P12CropOf(memoP12);
 				pl_tex s12 = lp != nullptr ? lp->light : nullptr;
 				if (lp == nullptr)
 				{
-					const std::string detail = params.memo->LastCause(VpSkeleton::kP12LightLevel);
-					p12Why = std::string("P12 unavailable (") + VpSkeleton::Token(memoP12.cause) + (detail.empty() ? ")" : ": " + detail + ")");
+					const VpSkeleton::AcquireCause effCause = (!askLive && memoP12.cause == VpSkeleton::AcquireCause::None)
+						? VpSkeleton::AcquireCause::NoOwnerFill : memoP12.cause;
+					const std::string detail = askLive ? params.memo->LastFallbackCause(VpSkeleton::kP12LightLevel) : std::string();
+					p12Why = std::string("P12 unavailable (") + VpSkeleton::Token(effCause) + (detail.empty() ? ")" : ": " + detail + ")");
 				}
 				else if (!Vpv::Regions::P12CropMatches(*lp, askRect) || lp->block != askBlock)
 					p12Why = "P12 full-plane product is stamped for another rect or block size (not read)";
@@ -1171,7 +1280,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 						pl_tex s1 = cp != nullptr ? cp->terms[Vpv::Regions::kP11CropTensorTerm] : nullptr;
 						if (cp == nullptr)
 						{
-							const std::string detail = params.memo->LastCause(VpSkeleton::kP11RegionBlockStats);
+							const std::string detail = params.memo->LastFallbackCause(VpSkeleton::kP11RegionBlockStats);
 							p11Why = std::string("P11 crop variant unavailable (") + VpSkeleton::Token(memoP11.cause)
 								+ (detail.empty() ? ")" : ": " + detail + ")");
 						}
@@ -1216,14 +1325,19 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 					// says why (never the uncropped product).
 					auto tryCropP12 = [&](int askW, int askH, const GrainSplit::Gpu::ActiveRect& askRect, int askBlock,
 						double scaleX, double scaleY) -> bool {
-						memoP12 = params.memo->Acquire(VpSkeleton::kP12LightLevel, params.sequence, VpSkeleton::AcquireForm::Gpu,
-							Vpv::Regions::P12VariantFor(askW, askH, askRect));
+						const VpSkeleton::VariantKey askCropVar = Vpv::Regions::P12VariantFor(askW, askH, askRect);
+						const bool askCropLive = canAcquireP12Variant(askCropVar);
+						memoP12 = askCropLive
+							? params.memo->Acquire(VpSkeleton::kP12LightLevel, params.sequence, VpSkeleton::AcquireForm::Gpu, askCropVar)
+							: params.memo->TryReadPublishedGpu(VpSkeleton::kP12LightLevel, params.sequence, askCropVar);
 						const Vpv::Regions::P12CropProduct* lp = Vpv::Regions::P12CropOf(memoP12);
 						pl_tex s12c = lp != nullptr ? lp->light : nullptr;
 						if (lp == nullptr)
 						{
-							const std::string detail = params.memo->LastCause(VpSkeleton::kP12LightLevel);
-							p12Why = std::string("P12 crop variant unavailable (") + VpSkeleton::Token(memoP12.cause)
+							const VpSkeleton::AcquireCause effCause = (!askCropLive && memoP12.cause == VpSkeleton::AcquireCause::None)
+								? VpSkeleton::AcquireCause::NoOwnerFill : memoP12.cause;
+							const std::string detail = askCropLive ? params.memo->LastFallbackCause(VpSkeleton::kP12LightLevel) : std::string();
+							p12Why = std::string("P12 crop variant unavailable (") + VpSkeleton::Token(effCause)
 								+ (detail.empty() ? ")" : ": " + detail + ")");
 						}
 						else if (!Vpv::Regions::P12CropMatches(*lp, askRect) || lp->block != askBlock)
@@ -1269,34 +1383,37 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 					if (frameCropNote.empty() && (!cropNoteP11.empty() || !cropNoteP12.empty()))
 						frameCropNote = cropNoteP11 + (cropNoteP11.empty() || cropNoteP12.empty() ? "" : "; ")
 							+ (cropNoteP12.empty() ? "" : "P12 crop: ") + cropNoteP12;
-					auto tryCropEdgeMap = [&](int askW, int askH, const GrainSplit::Gpu::ActiveRect& askRect) -> pl_tex {
-						memoEdgeMap = params.memo->Acquire(VpSkeleton::kEdgeMap, params.sequence, VpSkeleton::AcquireForm::Gpu,
-							Vpv::Regions::EdgeMapVariantFor(askW, askH, askRect));
-						pl_tex cand = (memoEdgeMap.Ok() && memoEdgeMap.gpu.Valid())
-							? static_cast<pl_tex>(memoEdgeMap.gpu.resource != nullptr ? memoEdgeMap.gpu.resource : memoEdgeMap.gpu.view) : nullptr;
-						if (cand != nullptr && cand->params.sampleable && cand->params.w == askW && cand->params.h == askH)
-							return cand;
-						return nullptr;
-					};
-					pl_tex emc = tryCropEdgeMap(nativeW, nativeH, nativeRect);
-					if (emc == nullptr && (lw != nativeW || lh != nativeH))
-						emc = tryCropEdgeMap(lw, lh, lumaRect);
-					if (emc != nullptr)
+					if (!ycbcr || plane == 0)
 					{
-						edgeMapTex = emc;
-						++edgeMapHits;
-					}
-					else
-					{
-						++edgeMapFallbacks;
-						if (frameEdgeMapFallback.empty())
+						auto tryCropEdgeMap = [&](int askW, int askH, const GrainSplit::Gpu::ActiveRect& askRect) -> pl_tex {
+							memoEdgeMap = params.memo->Acquire(VpSkeleton::kEdgeMap, params.sequence, VpSkeleton::AcquireForm::Gpu,
+								Vpv::Regions::EdgeMapVariantFor(askW, askH, askRect));
+							pl_tex cand = (memoEdgeMap.Ok() && memoEdgeMap.gpu.Valid())
+								? static_cast<pl_tex>(memoEdgeMap.gpu.resource != nullptr ? memoEdgeMap.gpu.resource : memoEdgeMap.gpu.view) : nullptr;
+							if (cand != nullptr && cand->params.sampleable && cand->params.w == askW && cand->params.h == askH)
+								return cand;
+							return nullptr;
+						};
+						pl_tex emc = tryCropEdgeMap(nativeW, nativeH, nativeRect);
+						if (emc == nullptr && (lw != nativeW || lh != nativeH))
+							emc = tryCropEdgeMap(lw, lh, lumaRect);
+						if (emc != nullptr)
 						{
-							const std::string detail = params.memo->LastCause(VpSkeleton::kEdgeMap);
-							frameEdgeMapFallback = emc != nullptr ? std::string("kEdgeMap crop texture is not the luma plane size (not read)")
-								: std::string("kEdgeMap crop variant unavailable (") + VpSkeleton::Token(memoEdgeMap.cause)
-									+ (detail.empty() ? ")" : ": " + detail + ")");
+							edgeMapTex = emc;
+							++edgeMapHits;
 						}
-						memoEdgeMap = VpSkeleton::AcquireResult();
+						else
+						{
+							++edgeMapFallbacks;
+							if (frameEdgeMapFallback.empty())
+							{
+								const std::string detail = params.memo->LastFallbackCause(VpSkeleton::kEdgeMap);
+								frameEdgeMapFallback = emc != nullptr ? std::string("kEdgeMap crop texture is not the luma plane size (not read)")
+									: std::string("kEdgeMap crop variant unavailable (") + VpSkeleton::Token(memoEdgeMap.cause)
+										+ (detail.empty() ? ")" : ": " + detail + ")");
+							}
+							memoEdgeMap = VpSkeleton::AcquireResult();
+						}
 					}
 				}
 				else
@@ -1340,7 +1457,11 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 					if (p11TensorTex == nullptr)
 						askFullPlaneP11();
 
-					memoP12 = params.memo->Acquire(VpSkeleton::kP12LightLevel, params.sequence, VpSkeleton::AcquireForm::Gpu);
+					const bool canAskDefaultP12 = params.memo->HasOwnerFill(VpSkeleton::kP12LightLevel, VpSkeleton::AcquireForm::Gpu)
+						|| params.memo->HasLaneSource();
+					memoP12 = canAskDefaultP12
+						? params.memo->Acquire(VpSkeleton::kP12LightLevel, params.sequence, VpSkeleton::AcquireForm::Gpu)
+						: params.memo->TryReadPublishedGpu(VpSkeleton::kP12LightLevel, params.sequence);
 					if (memoP12.Ok() && memoP12.gpu.Valid())
 					{
 						pl_tex s12 = nullptr;
@@ -1374,7 +1495,9 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 					}
 					else
 					{
-						p12Why = std::string("P12 unavailable (") + VpSkeleton::Token(memoP12.cause) + ")";
+						const VpSkeleton::AcquireCause effP12Cause = (!canAskDefaultP12 && memoP12.cause == VpSkeleton::AcquireCause::None)
+							? VpSkeleton::AcquireCause::NoOwnerFill : memoP12.cause;
+						p12Why = std::string("P12 unavailable (") + VpSkeleton::Token(effP12Cause) + ")";
 						memoP12 = VpSkeleton::AcquireResult();
 					}
 					if (p12LightTex == nullptr && askFullPlaneP12())
@@ -1386,34 +1509,37 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 							frameJndFallback = p12Why;
 					}
 
-					memoEdgeMap = params.memo->Acquire(VpSkeleton::kEdgeMap, params.sequence, VpSkeleton::AcquireForm::Gpu);
-					if (memoEdgeMap.Ok() && memoEdgeMap.gpu.Valid())
+					if (!ycbcr || plane == 0)
 					{
-						pl_tex em = nullptr;
-						if (memoEdgeMap.gpu.resource != nullptr)
-							em = static_cast<pl_tex>(memoEdgeMap.gpu.resource);
-						else if (memoEdgeMap.gpu.view != nullptr)
-							em = static_cast<pl_tex>(memoEdgeMap.gpu.view);
-
-						if (em != nullptr && em->params.sampleable && em->params.w > 0 && em->params.h > 0)
+						memoEdgeMap = params.memo->Acquire(VpSkeleton::kEdgeMap, params.sequence, VpSkeleton::AcquireForm::Gpu);
+						if (memoEdgeMap.Ok() && memoEdgeMap.gpu.Valid())
 						{
-							edgeMapTex = em;
-							++edgeMapHits;
+							pl_tex em = nullptr;
+							if (memoEdgeMap.gpu.resource != nullptr)
+								em = static_cast<pl_tex>(memoEdgeMap.gpu.resource);
+							else if (memoEdgeMap.gpu.view != nullptr)
+								em = static_cast<pl_tex>(memoEdgeMap.gpu.view);
+
+							if (em != nullptr && em->params.sampleable && em->params.w > 0 && em->params.h > 0)
+							{
+								edgeMapTex = em;
+								++edgeMapHits;
+							}
+							else
+							{
+								++edgeMapFallbacks;
+								if (frameEdgeMapFallback.empty())
+									frameEdgeMapFallback = "kEdgeMap texture missing/unusable";
+								memoEdgeMap = VpSkeleton::AcquireResult();
+							}
 						}
 						else
 						{
 							++edgeMapFallbacks;
 							if (frameEdgeMapFallback.empty())
-								frameEdgeMapFallback = "kEdgeMap texture missing/unusable";
+								frameEdgeMapFallback = std::string("kEdgeMap unavailable (") + VpSkeleton::Token(memoEdgeMap.cause) + ")";
 							memoEdgeMap = VpSkeleton::AcquireResult();
 						}
-					}
-					else
-					{
-						++edgeMapFallbacks;
-						if (frameEdgeMapFallback.empty())
-							frameEdgeMapFallback = std::string("kEdgeMap unavailable (") + VpSkeleton::Token(memoEdgeMap.cause) + ")";
-						memoEdgeMap = VpSkeleton::AcquireResult();
 					}
 				}
 			}
@@ -1424,9 +1550,12 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				++jndFallbacks;
 				if (frameJndFallback.empty())
 					frameJndFallback = reason;
-				++edgeMapFallbacks;
-				if (frameEdgeMapFallback.empty())
-					frameEdgeMapFallback = reason;
+				if (!ycbcr || plane == 0)
+				{
+					++edgeMapFallbacks;
+					if (frameEdgeMapFallback.empty())
+						frameEdgeMapFallback = reason;
+				}
 			}
 
 			// CF-D D3: say which luma weights the RGB frame's shared P11 / P12 were measured with (untagged primaries included): the owner's note.
@@ -1510,7 +1639,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 							slotRes = VpSkeleton::AcquireResult();
 							return false;
 						}
-						const std::string detail = params.memo->LastCause(grainProd);
+						const std::string detail = params.memo->LastFallbackCause(grainProd);
 						guardFbReason = std::string(prodName)
 							+ " unavailable (" + VpSkeleton::Token(slotRes.cause)
 							+ (detail.empty() ? ")" : ": " + detail + ")");
@@ -1706,7 +1835,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 							else
 							{
 								++bandMemoFallbacks;
-								const std::string detail = params.memo->LastCause(VpSkeleton::kBandMemo);
+								const std::string detail = params.memo->LastFallbackCause(VpSkeleton::kBandMemo);
 								bandFbReason = std::string("kBandMemo unavailable (") + VpSkeleton::Token(holder.cause)
 									+ (detail.empty() ? ")" : ": " + detail + ")");
 								allBands = false;
@@ -1823,9 +1952,14 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			const int footHalf = useP10 ? GrainSplit::V3HalfRadius(GrainSplit::DefaultParams().sigmaBase * splitScale)
 				: GrainPreserve::LowRadius(VpUnit::BandFromBase::kSigmaLow * splitScale);
 			const float footR = static_cast<float>(2 * footHalf + 3);
-			const bool useP11 = p11TensorTex != nullptr;
+			// In non-SPLIT mode, P11's re_s1.w is ONLY used for Laplacian texture/grain damping;
+			// skip binding P11 when grainGuard is explicitly off so grain_guard: off cannot silently
+			// damp threshold on film grain. kEdgeMap is luma 3x3 Sobel |G_Y| so keep it on luma/RGB
+			// only (chroma has exact chroma-domain BBAND edge-stopping).
+			const bool useP11 = params.grainGuard && p11TensorTex != nullptr;
 			const bool useP12 = p12LightTex != nullptr;
-			const bool useEdgeMap = !useSplit && edgeMapTex != nullptr;
+			const bool useEdgeMap = !useSplit && edgeMapTex != nullptr && (!ycbcr || plane == 0);
+			const bool useSemiChroma = !useSplit && ycbcr && plane > 0 && ncomp == 2;
 			const float codeScale = static_cast<float>(1.0 / codeUnit);
 			descScratch.clear();
 			descScratch.push_back(Sampled("src", in, true));
@@ -1931,6 +2065,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			if (useP12) headerScratch += "#define P12_JND 1\n";
 			if (useP12 && p12Crop) headerScratch += "#define P12_CROP 1\n";
 			if (useEdgeMap) headerScratch += "#define EDGE_MAP 1\n";
+			if (useSemiChroma) headerScratch += "#define SEMI_CHROMA 1\n";
 			if (useSplit)
 			{
 				headerScratch += "#define SPLIT 1\n";

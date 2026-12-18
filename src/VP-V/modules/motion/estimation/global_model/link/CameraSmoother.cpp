@@ -778,7 +778,8 @@ namespace CameraLink
 			{
 				if (!f.host)
 					return;
-				if (f.kind == RendererExtension::Lifecycle::Shutdown || f.kind == RendererExtension::Lifecycle::GpuReleased)
+				if (f.kind == RendererExtension::Lifecycle::Shutdown || f.kind == RendererExtension::Lifecycle::GpuReleased
+					|| (f.kind == RendererExtension::Lifecycle::SettingsApplied && f.code != 0))
 				{
 					const void* memoPtr = nullptr;
 					{

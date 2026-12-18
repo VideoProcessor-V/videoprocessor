@@ -141,6 +141,7 @@ namespace VpvHostTeardown
 					{
 						rs->m_fileSlotGate.Cancel();
 						rs->m_testInjectCadenceRepeats.store(0u, std::memory_order_release);
+						rs->m_pendingDynamicDriveAttach.store(false, std::memory_order_release);
 					}
 				}
 				if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(ctx.billImpl))
@@ -168,8 +169,10 @@ namespace VpvHostTeardown
 				ctx.rendererState = rs;
 				if (rs)
 				{
+					rs->EndCalibrationPatternsForTeardown(nullptr);
 					VpvHostStore::UnregisterUnattachedBuildConfig(rs->m_unattachedBuildConfig);
 					rs->m_unattachedBuildConfig = nullptr;
+					rs->m_pendingDynamicDriveAttach.store(false, std::memory_order_release);
 					rs->m_dynamicDrive.ParkForHoldover(rs->DynamicDriveContext());
 					if (rs->m_boundImpl && rs->m_boundImpl == RendererState::BillImplPtr(*ctx.renderer))
 					{
@@ -190,6 +193,9 @@ namespace VpvHostTeardown
 					return;
 				s->hasDequeuedTimingTimestamp.store(false, std::memory_order_release);
 				s->vpvExitLatencyMs.store(-1.0, std::memory_order_release);
+				if (s->ownerRenderer)
+					if (RendererState* const rs = VpvHostStore::FindRenderer(s->ownerRenderer))
+						rs->EndCalibrationPatternsForTeardown(s);
 				// Withdraw async demands, scene-seam / HDR-inference demands & tracker state strictly
 				// before Stage 2 ExtensionHub teardown and device release (SCO-S-3 / Phase 1b).
 				VpvHostInternal::ClearSceneSeamDemand(s->vpv.sourceAnalysis, s);
@@ -206,6 +212,9 @@ namespace VpvHostTeardown
 					return;
 				s->hasDequeuedTimingTimestamp.store(false, std::memory_order_release);
 				s->vpvExitLatencyMs.store(-1.0, std::memory_order_release);
+				if (s->ownerRenderer)
+					if (RendererState* const rs = VpvHostStore::FindRenderer(s->ownerRenderer))
+						rs->EndCalibrationPatternsForTeardown(s);
 				VpMotion::ReleaseVpTimeline(s->dejudderPolicy, [s](const char* what) { VpvImpl::LogVpTimeline(*s, what); });
 				s->tdHost.Release(s->d3d11 ? s->d3d11->gpu : nullptr);
 				s->fastObjectsHost.Release([s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });
@@ -219,6 +228,8 @@ namespace VpvHostTeardown
 				s->vectorEngine.motionAheadLastBypassedSeq = 0;
 				s->vectorEngine.motionAheadP1DeferStreak.store(0, std::memory_order_relaxed);
 				s->vpPhasePlanesValid = false;
+				s->startupHoldBlack = false;
+				s->startupCropHold.SetEnabled(false);
 				const VpRebaseWarmup::Controller::Outcome warm = s->rebaseWarmup.EnterOriginalPathway();
 				if (warm.fallbackChanged) s->SyncFallback(warm.fallback);
 				const VpMotionWarmup::Controller::Outcome motionWarm = s->motionWarmup.EnterOriginalPathway();   // fix soak-shader
@@ -253,8 +264,8 @@ namespace VpvHostTeardown
 			s->drawHdr10Plus = Hdr10PlusMetadata{};
 			s->extendedRange.Release();
 			Vpv::RendererHost::RestoreBillNlsShaderSource(s, s->nlsShaderSource);
-			Vpv::RendererHost::ForgetVpNlsHostState(s);
 			Vpv::RendererHost::ReleaseVpNlsHook(s->vpNlsHook, s->vpNlsHookKey, s->vpNlsMissingReason);
+			Vpv::RendererHost::ForgetVpNlsHost(s);
 			s->ReleaseFallback("vp_nls_shader");
 			s->ResetLowLatencyState(true);
 			s->grainSeparationHost.Release(s, [s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });
@@ -426,6 +437,8 @@ namespace VpvHostTeardown
 				if (!ctx.renderer)
 					return;
 				RendererState* const rs = VpvHostStore::FindRenderer(ctx.renderer);
+				if (rs)
+					rs->EndCalibrationPatternsForTeardown(nullptr);
 				if (rs && !RendererState::BillImplPtr(*ctx.renderer) && rs->m_boundImpl)
 				{
 					if (const auto bound = VpvHostStore::FindImplShared(rs->m_boundImpl))

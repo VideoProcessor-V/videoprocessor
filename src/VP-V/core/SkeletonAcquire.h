@@ -217,6 +217,9 @@ struct OwnerFillOutput {
     // Non-latched async readback pending (S#1 / R1): when the fill returns false with pending = true, Acquire reports
     // AcquireCause::ReadbackPending and does NOT latch Declined in memo_ so subsequent calls retry (mirrors LanePending).
     bool pending = false;
+    // Non-latched lane-slot coordination miss: when an off-thread CPU fill loses a SlotSet Claim/StartWriting race
+    // against LaneRunner or Seal, Acquire reports AcquireCause::LanePending without latching Declined in memo_.
+    bool lanePending = false;
     // P1-08: transient decline (e.g. EarlyUpload Pending/Uploading) that still reports OwnerDeclined
     // without latching Entry::Declined in memo_ so later intra-frame slices can retry.
     bool retryableDecline = false;
@@ -276,6 +279,11 @@ struct OwnerFill {
     // allowing param0-scoped fills (e.g. PairGlobalFill param0 == 1) to coexist with default param0 == 0 readers/fills.
     bool hasRequiredParam0 = false;
     uint16_t requiredParam0 = 0;
+    // Optional off-thread fallback predicate: when a render-thread-only lane owner fill shadows a
+    // thread-safe base OwnerFill (e.g. P1CpuFill for native planar P010/P210 ahead frames that
+    // bypass ConversionLoop / SourceFrameTap), Acquire on a worker thread may use the base fill
+    // strictly when canFillOffThread(host, seq) returns true (preserving WrongThread otherwise).
+    std::function<bool(const void*, uint64_t)> canFillOffThread;
 };
 
 // The lane's slots as the first G2 source (SkeletonAcquireLane.h binds it). Default variant only.
@@ -478,6 +486,27 @@ public:
     {
         std::lock_guard<std::mutex> g(mutex_);
         host_ = host;
+    }
+    const void* Host() const
+    {
+        std::lock_guard<std::mutex> g(mutex_);
+        return host_;
+    }
+    bool HasLaneSource() const
+    {
+        std::lock_guard<std::mutex> g(mutex_);
+        return static_cast<bool>(lane_.read) || static_cast<bool>(lane_.copyPublished);
+    }
+    bool IsAdmittedSeq(uint64_t seq) const
+    {
+        std::lock_guard<std::mutex> g(mutex_);
+        if (!haveSealed_ || !windowSet_)
+            return true;
+        if (seq > lastSeal_ + uint64_t(ahead_) || seq > lastSeal_ + uint64_t(window_.aheadCompute))
+            return false;
+        if (seq > lastSeal_ && (stalledAcrossBump_ || IsPresentsStalledLocked()))
+            return false;
+        return true;
     }
     void SetLaneSource(LaneSlotSource src)
     {
@@ -706,6 +735,7 @@ public:
     // AUD03-P1-15 / AUD03-P1-17: non-blocking, non-mutating read of already-published CPU payload (memo or lane slot)
     // without invoking OwnerFill, waiting on in-flight fills, or mutating lastCause_ / Decisions().
     AcquireResult TryReadPublishedCpu(ProductId id, uint64_t seq, VariantKey v = VariantKey()) const;
+    AcquireResult TryReadPublishedGpu(ProductId id, uint64_t seq, VariantKey v = VariantKey()) const;
     // Non-mutating Ready CPU checks (current epoch, zero Fail() mutation / allocation).
     bool HasReadyCpu(ProductId id, uint64_t seq, VariantKey v = VariantKey(), size_t* outBytes = nullptr) const;
     size_t PublishedCpuBytes(ProductId id, uint64_t seq, VariantKey v = VariantKey()) const {
@@ -760,6 +790,9 @@ public:
     std::vector<FallbackCatalog::Decision> Decisions() const;
     // The current Unavailable cause text of a product ("" = served / never asked).
     std::string LastCause(ProductId id) const;
+    // Frame-invariant form of LastCause (strips per-frame ", frame <seq>" / "for frame <seq>" suffixes
+    // so steady-state FallbackCatalog / RepeatRenderReuse signatures do not churn every frame).
+    std::string LastFallbackCause(ProductId id) const;
     // Number of threads currently blocked waiting on an in-flight fill (deterministic sync helper for contention tests).
     size_t ActiveWaiterCount() const {
     	std::lock_guard<std::mutex> g(mutex_);
@@ -937,7 +970,7 @@ private:
     std::map<Key, ViewRecord> viewRecords_;   // the last zero-work view noted per key (ComputeOnce only); guarded by mutex_
 
     mutable std::mutex mutex_;
-    std::condition_variable cv_;
+    mutable std::condition_variable cv_;
     std::map<uint32_t, OwnerFill> owners_;        // module registrations
     std::map<VariantOwnerKey, OwnerFill> variantOwners_;   // param0-scoped module registrations (hasRequiredParam0 == true)
     std::map<uint32_t, OwnerFill> laneOwners_;    // the bound lane's fills (precedence while bound)
@@ -974,7 +1007,7 @@ private:
     const void* host_ = nullptr;
     std::map<Key, std::shared_ptr<Entry>> memo_;
     std::vector<std::shared_ptr<Entry>> retired_;
-    std::map<std::thread::id, std::shared_ptr<Entry>> waitingOn_;   // a thread -> the Filling entry it waits for (cycle detection)
+    mutable std::map<std::thread::id, std::shared_ptr<Entry>> waitingOn_;   // a thread -> the Filling entry it waits for (cycle detection)
     std::map<ProductId, AcquireCounters> counters_;
     std::map<ProductId, std::string> names_;
     std::map<ProductId, std::string> lastCause_;

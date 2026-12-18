@@ -10,6 +10,7 @@
 
 #include <VP-V/modules/input/source_analysis/VpvAnalysisLuma.h>
 #include <VP-V/core/AheadCeiling.h>
+#include <VP-V/core/AnalysisLane.h>
 #include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/Products.h>
 #include <VP-V/core/SkeletonAcquire.h>
@@ -182,6 +183,23 @@ namespace Vpv
 					SyncRegistration(demand);
 				}
 
+				bool HasSource(const void* host, uint64_t seq) const
+				{
+					if (host == nullptr || seq == 0 || shutdown_.load(std::memory_order_acquire))
+						return false;
+					std::lock_guard<std::mutex> lock(mutex_);
+					for (const HostEntry& h : hosts_)
+					{
+						if (h.host != host)
+							continue;
+						for (const Offer& o : h.ring)
+							if (o.seq == seq)
+								return true;
+						return false;
+					}
+					return false;
+				}
+
 				bool FindSource(const void* host, uint64_t seq, VpvAnalysisLumaSource& out) const
 				{
 					if (host == nullptr || shutdown_.load(std::memory_order_acquire))
@@ -260,6 +278,20 @@ namespace Vpv
 					fill.aheadDepth = aheadDepth;
 					fill.aheadBy = aheadDepth > 0 ? "motion_ahead" : nullptr;
 					std::weak_ptr<P1CpuState> weakSelf = shared_from_this();
+					fill.canFillOffThread = [weakSelf](const void* host, uint64_t seq) -> bool {
+						if (host == nullptr || seq == 0 || Hub::ExtensionHub::Instance().OriginalPathway(host))
+							return false;
+						const std::shared_ptr<P1CpuState> self = weakSelf.lock();
+						if (!self || !self->HasSource(host, seq))
+							return false;
+						if (Skeleton::IExternalDemand* demand = static_cast<Skeleton::IExternalDemand*>(
+							Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId)))
+						{
+							if (demand->HasSourceFrame(host, seq))
+								return false;
+						}
+						return true;
+					};
 					fill.fill = [weakSelf](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&,
 						VpSkeleton::OwnerFillOutput& out) -> bool {
 						if (req.host != nullptr && Hub::ExtensionHub::Instance().OriginalPathway(req.host))
@@ -287,10 +319,127 @@ namespace Vpv
 							out.declineReason = "p1_cpu: source view unavailable";
 							return false;
 						}
+						const VpSkeleton::Dims dims{ view.width, view.height };
+						const size_t halfBytes = VpLaneProducts::HalfLumaBytes(dims);
+						// When the analysis lane is active and granted for kP1HalfLuma, coordinate atomically
+						// through the lane's SlotSet (Claim -> Writable -> StartWriting -> Publish) so P1CpuFill
+						// and LaneRunner::PrepareJob / Seal can never both execute U3 for the same frame.
+						VpSkeleton::LaneLease lease;
+						if (req.host != nullptr)
+						{
+							if (Skeleton::IExternalDemand* demand = static_cast<Skeleton::IExternalDemand*>(
+								Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId)))
+							{
+								lease = demand->LeaseFor(req.host, VpSkeleton::kP1HalfLuma);
+							}
+						}
+						VpSkeleton::SlotSet* const set = lease.Valid() ? lease.table->Find(VpSkeleton::kP1HalfLuma) : nullptr;
+						if (set != nullptr && set->LaneGranted())
+						{
+							if (lease.indicator != nullptr && lease.indicator->HandedOver())
+							{
+								out.lanePending = true;
+								out.declineReason = "p1_cpu: lane discontinuity handover";
+								return false;
+							}
+							if (lease.bytes == nullptr || lease.bytes->Bytes() != halfBytes)
+							{
+								out.lanePending = true;
+								out.declineReason = "p1_cpu: lane buffer size mismatch";
+								return false;
+							}
+							VpSkeleton::LaneTicket ticket;
+							const VpSkeleton::ClaimResult cr = set->Claim(
+								req.seq, VpSkeleton::Provenance::AheadLane, ~uint64_t(0), &ticket);
+							if (cr == VpSkeleton::ClaimResult::Stale)
+							{
+								VpSkeleton::PublishedRead pr = VpSkeleton::PublishedRead::Absent;
+								for (int attempt = 0; attempt < 3; ++attempt)
+								{
+									out.bytes.clear();
+									pr = VpSkeleton::ReadPublishedBytes(lease, VpSkeleton::kP1HalfLuma, req.seq, halfBytes,
+										[&out](const uint8_t* bytes, size_t n) {
+											out.bytes.assign(bytes, bytes + n);
+										});
+									if (pr != VpSkeleton::PublishedRead::Recycled)
+										break;
+								}
+								if (pr == VpSkeleton::PublishedRead::Copied && out.bytes.size() == halfBytes)
+									return true;
+								out.bytes.clear();
+								out.lanePending = true;
+								out.declineReason = "p1_cpu: lane claimed slot";
+								return false;
+							}
+							if (cr != VpSkeleton::ClaimResult::Claimed)
+							{
+								out.lanePending = true;
+								out.declineReason = "p1_cpu: lane slot unavailable";
+								return false;
+							}
+							if (!set->Writable(ticket))
+							{
+								set->Unclaim(ticket);
+								out.lanePending = true;
+								out.declineReason = "p1_cpu: lane slot pinned";
+								return false;
+							}
+							VpSkeleton::Header scratch;
+							VpSkeleton::LaneInputs pins;
+							if (!lease.table->LaneAncestors(VpSkeleton::kP1HalfLuma, req.seq, scratch, pins, /*countWaits*/ false))
+							{
+								set->Unclaim(ticket);
+								out.lanePending = true;
+								out.declineReason = "p1_cpu: lane ancestors unavailable";
+								return false;
+							}
+							VpSkeleton::Header& hdr = set->LaneHeader(ticket);
+							hdr.ancestors = scratch.ancestors;
+							hdr.ancestorCount = scratch.ancestorCount;
+							hdr.chainReduced = scratch.chainReduced;
+							hdr.reads = scratch.reads;
+							hdr.honoured = lease.indicator ? lease.indicator->StampOf(req.seq) : VpIndicator::Stamp();
+							hdr.costUs = 0;
+							if (lease.indicator != nullptr && lease.indicator->HandedOver())
+							{
+								pins.Unpin();
+								set->Unclaim(ticket);
+								out.lanePending = true;
+								out.declineReason = "p1_cpu: lane discontinuity handover";
+								return false;
+							}
+							if (!set->StartWriting(ticket))
+							{
+								pins.Unpin();
+								VpSkeleton::LaneTicket a = ticket;
+								set->Abandon(a);
+								out.lanePending = true;
+								out.declineReason = "p1_cpu: seal preempted slot";
+								return false;
+							}
+							uint8_t* const ringDst = lease.bytes->Ring(size_t(ticket.slot));
+							const ::ComputeOnce::FrameScope frameScope(
+								static_cast<int64_t>(req.seq), "p1-cpu-fill", static_cast<int64_t>(req.id));
+							if (!VpLaneProducts::ComputeHalfLuma(view, ringDst, halfBytes))
+							{
+								pins.Unpin();
+								VpSkeleton::LaneTicket a = ticket;
+								set->Abandon(a);
+								out.declineReason = "p1_cpu: half-luma compute failed";
+								return false;
+							}
+							// Copy out.bytes BEFORE Publish while this thread exclusively owns the Writing slot.
+							out.bytes.assign(ringDst, ringDst + halfBytes);
+							set->MarkRenderMade(req.seq);
+							const VpSkeleton::PublishResult pr = set->Publish(ticket);
+							pins.Unpin();
+							if (pr != VpSkeleton::PublishResult::Published)
+								set->ClearRenderMade(req.seq);
+							return true;
+						}
 						const ::ComputeOnce::FrameScope frameScope(
 							static_cast<int64_t>(req.seq), "p1-cpu-fill", static_cast<int64_t>(req.id));
-						const VpSkeleton::Dims dims{ view.width, view.height };
-						out.bytes.resize(VpLaneProducts::HalfLumaBytes(dims));
+						out.bytes.resize(halfBytes);
 						if (!VpLaneProducts::ComputeHalfLuma(view, out.bytes.data(), out.bytes.size()))
 						{
 							out.bytes.clear();

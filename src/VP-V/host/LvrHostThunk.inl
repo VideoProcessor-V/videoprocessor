@@ -272,6 +272,8 @@ Vpv::HostBridge VpvHostAccess::BuildHostBridge(void* rawImpl)
 	b.subtitleBoxResult = &h.subtitleBoxResult;
 	b.appliedPresentationDepth = &h.appliedPresentationDepth;
 	b.configuredScreenTarget = &h.configuredScreenTarget;
+	b.automaticSourceCrop = &h.automaticSourceCrop;
+	b.fixedCropAspectConfigured = &h.fixedCropAspectConfigured;
 	b.configuredScreenAspect = &h.configuredScreenAspect;
 	b.anamorphicScale = &h.anamorphicScale;
 	b.verticalAlignment = &h.verticalAlignment;

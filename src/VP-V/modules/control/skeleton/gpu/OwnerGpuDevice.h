@@ -34,6 +34,12 @@ namespace Vpv
 	{
 		class OwnerGpuDevice : public VpSkeleton::IOwnerGpuDevice
 		{
+			struct DeadTex
+			{
+				pl_tex tex = nullptr;
+				VpSkeleton::TexShape shape{};
+			};
+
 		public:
 			struct Stats
 			{
@@ -42,6 +48,7 @@ namespace Vpv
 				uint64_t forgotten = 0;   // handed back after the pool closed (device released or lost): not destroyed here
 				uint64_t live = 0;        // held by memo spots now
 				uint64_t liveBytes = 0;
+				uint64_t recycled = 0;    // retired same-shape textures reused before FlushReleases
 			};
 
 			explicit OwnerGpuDevice(pl_gpu gpu) : m_gpu(gpu), m_backend(gpu), m_pool(std::make_shared<Pool>()) {}
@@ -75,16 +82,51 @@ namespace Vpv
 					why = "the render device is gone";
 					return false;
 				}
-				const pl_tex tex = m_backend.Create(shape);
-				if (tex == nullptr)
-				{
-					why = m_backend.lastError.empty() ? std::string("the GPU refused an owner texture ") + std::to_string(shape.w) + "x" +
-						std::to_string(shape.h) : m_backend.lastError;
-					return false;
-				}
 				const uint64_t bytes = VpSkeleton::ShapeBytes(shape);
 				const std::shared_ptr<Pool> pool = m_pool;
+				pl_tex tex = nullptr;
 				{
+					// Reuse an exact-shape texture retired by Begin's OnSeal (awaiting AfterRender FlushReleases)
+					// instead of allocating a duplicate 4K RGBA32F (~127 MiB) texture while the previous frame's
+					// spot sits in `dead` or D3D11 deferred destruction. Unused shapes are still freed at FlushReleases.
+					std::lock_guard<std::mutex> g(pool->mutex);
+					for (size_t i = pool->dead.size(); i > 0; --i)
+					{
+						const DeadTex& d = pool->dead[i - 1u];
+						if (d.tex != nullptr && d.shape.w == shape.w && d.shape.h == shape.h && d.shape.fmt == shape.fmt)
+						{
+							tex = d.tex;
+							pool->dead[i - 1u] = pool->dead.back();
+							pool->dead.pop_back();
+							++pool->stats.recycled;
+							++pool->stats.live;
+							pool->stats.liveBytes += bytes;
+							break;
+						}
+					}
+				}
+				if (tex == nullptr)
+				{
+					tex = m_backend.Create(shape);
+					if (tex == nullptr)
+					{
+						bool hadDead = false;
+						{
+							std::lock_guard<std::mutex> g(pool->mutex);
+							hadDead = !pool->dead.empty();
+						}
+						if (hadDead)
+						{
+							FlushReleases();
+							tex = m_backend.Create(shape);
+						}
+					}
+					if (tex == nullptr)
+					{
+						why = m_backend.lastError.empty() ? std::string("the GPU refused an owner texture ") + std::to_string(shape.w) + "x" +
+							std::to_string(shape.h) : m_backend.lastError;
+						return false;
+					}
 					std::lock_guard<std::mutex> g(pool->mutex);
 					++pool->stats.made;
 					++pool->stats.live;
@@ -95,22 +137,24 @@ namespace Vpv
 				out.height = shape.h;
 				out.format = uint32_t(shape.fmt);
 				out.bytes = bytes;
-				out.keepAlive = std::shared_ptr<void>(out.resource, [pool, bytes](void* p) { pool->Retire(static_cast<pl_tex>(p), bytes); });
+				out.keepAlive = std::shared_ptr<void>(out.resource, [pool, shape, bytes](void* p) {
+					pool->Retire(static_cast<pl_tex>(p), shape, bytes);
+				});
 				return true;
 			}
 
 			// Render thread, GPU-legal phase: destroy the textures the memo handed back.
 			void FlushReleases()
 			{
-				std::vector<pl_tex> dead;
+				std::vector<DeadTex> dead;
 				{
 					std::lock_guard<std::mutex> g(m_pool->mutex);
 					dead.swap(m_pool->dead);
 					m_pool->stats.destroyed += dead.size();
 				}
-				for (pl_tex& t : dead)
-					if (m_gpu != nullptr)
-						pl_tex_destroy(m_gpu, &t);
+				for (DeadTex& d : dead)
+					if (m_gpu != nullptr && d.tex != nullptr)
+						pl_tex_destroy(m_gpu, &d.tex);
 			}
 			// The device is alive and goes (GpuReleased / Shutdown): everything handed back is destroyed, the dispatch too; the pool
 			// closes (a later hand-back is forgotten). The memo released its GPU spots first.
@@ -149,16 +193,21 @@ namespace Vpv
 			{
 				std::mutex mutex;
 				bool open = true;
-				std::vector<pl_tex> dead;
+				std::vector<DeadTex> dead;
 				Stats stats;
-				void Retire(pl_tex t, uint64_t bytes)
+				void Retire(pl_tex t, const VpSkeleton::TexShape& shape, uint64_t bytes)
 				{
 					std::lock_guard<std::mutex> g(mutex);
 					if (stats.live > 0)
 						--stats.live;
 					stats.liveBytes = stats.liveBytes >= bytes ? stats.liveBytes - bytes : 0;
 					if (open)
-						dead.push_back(t);
+					{
+						DeadTex entry;
+						entry.tex = t;
+						entry.shape = shape;
+						dead.push_back(entry);
+					}
 					else
 						++stats.forgotten;   // the device went first: never destroyed through a device that may be gone
 				}

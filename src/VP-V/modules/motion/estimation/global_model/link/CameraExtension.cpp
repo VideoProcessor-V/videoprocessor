@@ -241,7 +241,7 @@ namespace Vpv
 				}
 				else
 				{
-					VpSkeleton::SceneRecordReader::SceneVerdict verdict;
+					VpSkeleton::SceneRecordReader::SceneVerdict verdict; if (st.host) { if (!VpSkeleton::SceneRecordReader::AcquireSceneForOwner(st.host, seq, verdict, &why)) return false; } else
 					if (!VpSkeleton::SceneRecordReader::AcquireScene(seq, verdict, &why)) return false;
 					cut = verdict.cut; fade = verdict.fade;
 				}

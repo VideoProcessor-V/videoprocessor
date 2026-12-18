@@ -1670,12 +1670,17 @@ namespace TemporalDetail
 				}
 				else
 				{
-					const VpSkeleton::AcquireResult lag1Res = memo->Acquire(
-						VpSkeleton::kP10GrainSplit, in.seq - 1u, VpSkeleton::AcquireForm::Cpu);
+					const bool canAskLag1 = (memo->HasOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Cpu)
+						|| memo->HasLaneSource()) && memo->IsAdmittedSeq(in.seq - 1u);
+					const VpSkeleton::AcquireResult lag1Res = canAskLag1
+						? memo->Acquire(VpSkeleton::kP10GrainSplit, in.seq - 1u, VpSkeleton::AcquireForm::Cpu)
+						: memo->TryReadPublishedCpu(VpSkeleton::kP10GrainSplit, in.seq - 1u);
 					if (!lag1Res.Ok() || lag1Res.cpu == nullptr)
 					{
-						const std::string detail = memo->LastCause(VpSkeleton::kP10GrainSplit);
-						lag1Why = std::string("lag-1 kP10GrainSplit unavailable (") + VpSkeleton::Token(lag1Res.cause)
+						const VpSkeleton::AcquireCause effCause = (!canAskLag1 && lag1Res.cause == VpSkeleton::AcquireCause::None)
+							? VpSkeleton::AcquireCause::NoOwnerFill : lag1Res.cause;
+						const std::string detail = canAskLag1 ? memo->LastFallbackCause(VpSkeleton::kP10GrainSplit) : std::string();
+						lag1Why = std::string("lag-1 kP10GrainSplit unavailable (") + VpSkeleton::Token(effCause)
 							+ (detail.empty() ? ")" : ": " + detail + ")");
 					}
 					else if (!Detail::UnpackCpuGrainPlane(lag1Res.cpu, lag1Res.cpuBytes, w, h, lag1Pin))

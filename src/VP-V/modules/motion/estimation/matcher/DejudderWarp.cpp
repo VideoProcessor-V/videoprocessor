@@ -4491,6 +4491,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		{
 			w->cameraGuidanceUse = CameraGuidanceUse();
 			w->lastPairGlobalFallback = FallbackCatalog::PairGlobalUnavailable(false);
+			w->lastU7SceneFallback.clear();
 			w->seedFed = false;
 			w->seedSkipped = false;
 			w->fadeMatchApplied = false;
@@ -4634,7 +4635,10 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			else if (skeletonMemo != nullptr && skeletonSeq != 0)
 			{
 				VpSkeleton::SceneRecordReader::SceneVerdict sv;
-				u7Known = VpSkeleton::SceneRecordReader::AcquireScene(skeletonSeq, sv, &why);
+				const void* const memoHost = skeletonMemo->Host();
+				u7Known = memoHost != nullptr
+					? VpSkeleton::SceneRecordReader::AcquireSceneForOwner(memoHost, skeletonSeq, sv, &why)
+					: VpSkeleton::SceneRecordReader::AcquireScene(skeletonSeq, sv, &why);
 				if (u7Known)
 				{
 					u7Cut = sv.cut;

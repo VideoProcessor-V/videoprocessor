@@ -392,8 +392,9 @@ namespace FileSource
 			StateVariables::VideoStateLookup(videoState) : DisplayRuleExpression::ValueLookup();
 		const std::string name = rendererName;
 		const double refresh = actualRefreshHz;
+		const std::string amb = settings.ambient;
 		const DisplayRuleExpression::ValueLookup base =
-			[stateValues, name, refresh](const std::string& key, std::string& value)
+			[stateValues, name, refresh, amb](const std::string& key, std::string& value)
 		{
 			if (key == "renderer")
 			{
@@ -409,6 +410,11 @@ namespace FileSource
 				text.precision(17);
 				text << refresh;
 				value = text.str();
+				return true;
+			}
+			if (key == "ambient" && !amb.empty())
+			{
+				value = amb;
 				return true;
 			}
 			return stateValues ? stateValues(key, value) : false;
@@ -442,6 +448,7 @@ namespace FileSource
 		useBetaLibplacebo.store(settings.useBetaLibplacebo, std::memory_order_release);
 		Vpv::ProfileRules::RuleVariables vars;
 		vars.source = SourceRuleVariable::kFile;
+		vars.ambient = settings.ambient;
 		vars.renderer = rendererName;
 		vars.actualRefreshHz = actualRefreshHz;
 		Vpv::ProfileRules::SetActiveRuleVariables(vars);
@@ -491,6 +498,7 @@ namespace FileSource
 				vars.source = SourceRuleVariable::kFile;
 				{
 					std::lock_guard<std::mutex> stateGuard(mutex);
+					vars.ambient = settings.ambient;
 					vars.renderer = rendererName;
 					vars.actualRefreshHz = actualRefreshHz;
 				}

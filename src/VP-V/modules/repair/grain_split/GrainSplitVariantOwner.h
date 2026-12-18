@@ -587,7 +587,8 @@ namespace GrainSplit
 			const char* Name() const override { return "repair.grain_split.variant_owner"; }
 			void OnLifecycle(RendererExtension::LifecycleFacts& f) override
 			{
-				if (f.host && (f.kind == RendererExtension::Lifecycle::GpuReleased || f.kind == RendererExtension::Lifecycle::Shutdown))
+				if (f.host && (f.kind == RendererExtension::Lifecycle::GpuReleased || f.kind == RendererExtension::Lifecycle::Shutdown
+					|| (f.kind == RendererExtension::Lifecycle::SettingsApplied && f.code != 0)))
 					Forget(f.host);
 			}
 			bool OnFrame(RendererExtension::FrameContext& c) override

@@ -108,16 +108,23 @@ namespace DejudderRendered
 		~Cache();
 
 		// Arm before A's render: the hook then copies A's PRE_OUTPUT picture.
-		void Arm(uint64_t sequence) {
+		void Arm(uint64_t sequence, uint64_t epoch = 0) {
 			armed = sequence;
+			armedEpoch = epoch;
 			valid = 0;
+			validEpoch = 0;
 		}
-		void Disarm() { armed = 0; }
+		void Disarm() {
+			armed = 0;
+			armedEpoch = 0;
+		}
 		// Hunt 2 10-layout M1: a picture copied from a draw that was then redrawn (the NLS
 		// hook recovery) is not A's: no copy, and the extras find none.
 		void Invalidate() {
 			armed = 0;
+			armedEpoch = 0;
 			valid = 0;
+			validEpoch = 0;
 		}
 		// Frees the texture while its device still exists (audit stage10-6d
 		// blocker 1: before the renderer destroys the device).
@@ -125,6 +132,11 @@ namespace DejudderRendered
 		const pl_hook* Hook() const { return &hook; }
 		// The cached picture of this source frame, or nullptr.
 		pl_tex Texture(uint64_t sequence) const { return sequence != 0 && valid == sequence ? tex : nullptr; }
+		// Epoch-checked lookup for de-judder extras so live settings/custom-shader epoch bumps
+		// reject stale cached pictures without wiping RepeatRenderReuse's cacheValid/cachedKey.
+		pl_tex TextureForEpoch(uint64_t sequence, uint64_t expectedEpoch) const {
+			return sequence != 0 && valid == sequence && validEpoch == expectedEpoch ? tex : nullptr;
+		}
 		const pl_color_repr& Repr() const { return repr; }
 		const pl_color_space& Color() const { return color; }
 		unsigned long long Copies() const { return copies; }
@@ -141,7 +153,9 @@ namespace DejudderRendered
 		pl_color_repr repr{};
 		pl_color_space color{};
 		uint64_t armed = 0;
+		uint64_t armedEpoch = 0;
 		uint64_t valid = 0;
+		uint64_t validEpoch = 0;
 		unsigned long long copies = 0;
 		unsigned long long failed = 0;
 		uint64_t blits = 0;

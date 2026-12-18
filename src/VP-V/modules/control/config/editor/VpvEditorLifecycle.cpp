@@ -503,7 +503,8 @@ HostDirectShowSnapshot captureHostDirectShow(const ConfigEditorCore::ConfigDocum
     return snap;
 }
 
-void restoreHostDirectShow(ConfigEditorCore::ConfigDocument& doc, const HostDirectShowSnapshot& snap)
+void applyHostDirectShow(ConfigEditorCore::ConfigDocument& doc,
+    const HostDirectShowSnapshot& target, const HostDirectShowSnapshot& sectionBaseline)
 {
     static const std::pair<const char*, const char*> kKeys[] = {
         { "directshow.conversion", "conversion_method" },
@@ -514,20 +515,20 @@ void restoreHostDirectShow(ConfigEditorCore::ConfigDocument& doc, const HostDire
     };
     for (const auto& entry : kKeys)
     {
-        const auto secIt = snap.values.find(entry.first);
-        std::string restored;
-        if (secIt != snap.values.end())
+        const auto secIt = target.values.find(entry.first);
+        std::string desired;
+        if (secIt != target.values.end())
         {
             const auto keyIt = secIt->second.find(entry.second);
             if (keyIt != secIt->second.end())
-                restored = keyIt->second;
+                desired = keyIt->second;
         }
-        if (!restored.empty())
+        if (!desired.empty())
         {
-            if (!doc.SetKnown(entry.first, entry.second, restored))
+            if (!doc.SetKnown(entry.first, entry.second, desired))
             {
                 doc.AddSection(entry.first);
-                doc.SetKnown(entry.first, entry.second, restored);
+                doc.SetKnown(entry.first, entry.second, desired);
             }
         }
         else
@@ -535,9 +536,9 @@ void restoreHostDirectShow(ConfigEditorCore::ConfigDocument& doc, const HostDire
             doc.RemoveKnown(entry.first, entry.second);
         }
     }
-    if (!snap.hasConversionSection && sectionSettingsAllowingEquals(doc, "directshow.conversion").empty())
+    if (!sectionBaseline.hasConversionSection && sectionSettingsAllowingEquals(doc, "directshow.conversion").empty())
         doc.RemoveSection("directshow.conversion");
-    if (!snap.hasPpmSection && sectionSettingsAllowingEquals(doc, "directshow.ppm").empty())
+    if (!sectionBaseline.hasPpmSection && sectionSettingsAllowingEquals(doc, "directshow.ppm").empty())
         doc.RemoveSection("directshow.ppm");
 }
 
@@ -553,12 +554,8 @@ struct HostBridge
     std::function<ConfigPageHost::EditorKit::RemoteTarget()> remoteTarget;
     std::function<const ConfigEditorCore::ConfigDocument*()> document;
     std::function<QString(const QString&, const QString&)> value;
-    std::function<void(const QString&, const QString&, const QString&)> setHostValue;
-    std::function<void(const QString&, const QString&)> removeHostValue;
-    std::function<void()> markHostDirty;
-    std::function<bool(QString*)> validateHostDocument;
-    std::function<bool(QString*)> saveHostDocument;
-    std::function<void(const HostDirectShowSnapshot&)> restoreHostDirectShow;
+    std::function<bool(const HostDirectShowSnapshot&, QString*)> validateHostDirectShow;
+    std::function<bool(const HostDirectShowSnapshot&, QString*)> saveHostDirectShow;
     std::function<QStringList(const QString&)> profileSections;
     std::function<QWidget*(const QString&, const QString&, QWidget*)> createCard;
     std::function<QWidget*(const QString&, const QString&, QWidget*)> createPage;
@@ -706,6 +703,7 @@ private:
     void loadSidecarDocument();
     bool hasPendingSidecarChange() const;
     bool hasPendingRendererRebuildChange() const;
+    QWidget* firstInvalidInputWidget() const;
     void updateDirtyUi();
     void markDirty(QObject* edited = nullptr);
     void setStatus(const QString& text, bool error = false);
@@ -737,6 +735,7 @@ private:
     std::unique_ptr<ConfigEditorCore::ConfigDocument> vpvDoc_;
     std::map<std::string, std::map<std::string, std::string>> savedSnapshot_;
     HostDirectShowSnapshot savedHostDirectShowSnapshot_;
+    HostDirectShowSnapshot stagedHostDirectShow_;
     bool hostDirectShowDirty_ = false;
     bool loaded_ = false;
     bool dirty_ = false;
@@ -934,6 +933,11 @@ VpvConfigDialog::VpvConfigDialog(ConfigEditorWindow& hostWin, HostBridge hostBri
     connect(okBtn_, &QPushButton::clicked, this, [this]()
     {
         commitFocusedControl();
+        if (firstInvalidInputWidget())
+        {
+            saveChanges();
+            return;
+        }
         if (!dirty_ || saveChanges())
             accept();
     });
@@ -1065,11 +1069,18 @@ QString VpvConfigDialog::readRendererValue(const QString& section, const QString
 
 QString VpvConfigDialog::readSidecarValue(const QString& section, const QString& key, const QString& fallback) const
 {
-    if (isHostRoutedDirectShowKey(section, key) && hostBridge_.value)
+    if (isHostRoutedDirectShowKey(section, key))
     {
-        const QString hostVal = hostBridge_.value(section, key);
-        if (!hostVal.isEmpty())
-            return hostVal;
+        const std::string normSec = ConfigFile::NormalizeName(section.toStdString());
+        const std::string normKey = ConfigFile::NormalizeName(key.toStdString());
+        const auto secIt = stagedHostDirectShow_.values.find(normSec);
+        if (secIt != stagedHostDirectShow_.values.end())
+        {
+            const auto keyIt = secIt->second.find(normKey);
+            if (keyIt != secIt->second.end() && !keyIt->second.empty())
+                return Vpv::DecodeConfigValue(keyIt->second);
+        }
+        return fallback;
     }
     if (!loaded_ || !vpvDoc_)
         return fallback;
@@ -1091,8 +1102,23 @@ void VpvConfigDialog::writeSidecarKnown(const QString& section, const QString& k
 {
     if (isHostRoutedDirectShowKey(section, key))
     {
-        if (hostBridge_.setHostValue)
-            hostBridge_.setHostValue(section, key, value);
+        const std::string normSec = ConfigFile::NormalizeName(section.toStdString());
+        const std::string normKey = ConfigFile::NormalizeName(key.toStdString());
+        const std::string bytes = value.toUtf8().toStdString();
+        if (bytes.empty())
+        {
+            auto secIt = stagedHostDirectShow_.values.find(normSec);
+            if (secIt != stagedHostDirectShow_.values.end())
+            {
+                secIt->second.erase(normKey);
+                if (secIt->second.empty())
+                    stagedHostDirectShow_.values.erase(secIt);
+            }
+        }
+        else
+        {
+            stagedHostDirectShow_.values[normSec][normKey] = bytes;
+        }
         if (vpvDoc_)
         {
             const std::string stored = Vpv::ConfigAlias::StoredSection(*vpvDoc_, section.toStdString());
@@ -1105,8 +1131,6 @@ void VpvConfigDialog::writeSidecarKnown(const QString& section, const QString& k
                 ++vpvDocRevision_;
             }
         }
-        if (hostBridge_.markHostDirty)
-            hostBridge_.markHostDirty();
         return;
     }
     if (!vpvDoc_) return;
@@ -1132,8 +1156,15 @@ void VpvConfigDialog::removeSidecarKnown(const QString& section, const QString& 
 {
     if (isHostRoutedDirectShowKey(section, key))
     {
-        if (hostBridge_.removeHostValue)
-            hostBridge_.removeHostValue(section, key);
+        const std::string normSec = ConfigFile::NormalizeName(section.toStdString());
+        const std::string normKey = ConfigFile::NormalizeName(key.toStdString());
+        auto secIt = stagedHostDirectShow_.values.find(normSec);
+        if (secIt != stagedHostDirectShow_.values.end())
+        {
+            secIt->second.erase(normKey);
+            if (secIt->second.empty())
+                stagedHostDirectShow_.values.erase(secIt);
+        }
         if (vpvDoc_)
         {
             const std::string stored = Vpv::ConfigAlias::StoredSection(*vpvDoc_, section.toStdString());
@@ -1146,8 +1177,6 @@ void VpvConfigDialog::removeSidecarKnown(const QString& section, const QString& 
                 ++vpvDocRevision_;
             }
         }
-        if (hostBridge_.markHostDirty)
-            hostBridge_.markHostDirty();
         return;
     }
     if (!vpvDoc_) return;
@@ -1286,16 +1315,27 @@ bool VpvConfigDialog::hasPendingRendererRebuildChange() const
         {
             const std::string bv = (bIt != before.end() && bIt->second.count(key)) ? bIt->second.at(key) : std::string();
             const std::string av = (aIt != after.end() && aIt->second.count(key)) ? aIt->second.at(key) : std::string();
-            if (bv != av && Vpv::ApplyPolicy::IsVpvRendererRebuildKey(sec, key))
+            if (bv != av && Vpv::ApplyPolicy::IsVpvDialogRendererRebuildKey(sec, key))
                 return true;
         }
     }
     return false;
 }
 
+QWidget* VpvConfigDialog::firstInvalidInputWidget() const
+{
+    for (QWidget* w : findChildren<QWidget*>())
+    {
+        if (w && (w->property("vpvInvalidInput").toBool() || w->property("invalidValue").toBool()))
+            return w;
+    }
+    return nullptr;
+}
+
 void VpvConfigDialog::updateDirtyUi()
 {
     const bool remote = isRemoteTarget();
+    const bool hasInvalid = (firstInvalidInputWidget() != nullptr);
     if (effectSummary_)
     {
         if (remote)
@@ -1314,7 +1354,9 @@ void VpvConfigDialog::updateDirtyUi()
             effectSummary_->setText(QStringLiteral("Pending changes (vpv.cfg)"));
     }
     if (applyBtn_)
-        applyBtn_->setEnabled(!remote && dirty_ && loaded_);
+        applyBtn_->setEnabled(!remote && dirty_ && loaded_ && !hasInvalid);
+    if (okBtn_)
+        okBtn_->setEnabled(!hasInvalid);
     if (discardBtn_)
         discardBtn_->setEnabled(!remote && loaded_);
 }
@@ -1323,9 +1365,7 @@ void VpvConfigDialog::markDirty(QObject*)
 {
     if (!loaded_ || !vpvDoc_ || migrating_) return;
     ++vpvDocRevision_;
-    const HostDirectShowSnapshot currentHostDs = captureHostDirectShow(
-        hostBridge_.document ? hostBridge_.document() : nullptr);
-    hostDirectShowDirty_ = (currentHostDs != savedHostDirectShowSnapshot_);
+    hostDirectShowDirty_ = (stagedHostDirectShow_ != savedHostDirectShowSnapshot_);
     dirty_ = hasPendingSidecarChange() || hostDirectShowDirty_;
     updateDirtyUi();
 }
@@ -1616,7 +1656,31 @@ void VpvConfigDialog::loadSidecarDocument()
     dirty_ = false;
     hostDirectShowDirty_ = false;
     savedSnapshot_.clear();
-    savedHostDirectShowSnapshot_ = captureHostDirectShow(hostBridge_.document ? hostBridge_.document() : nullptr);
+    {
+        // Capture persisted DirectShow baseline from on-disk VideoProcessor.cfg (falling back to
+        // host document only if not yet created on disk) so unrelated unsaved edits in hostWin_
+        // never leak into stagedHostDirectShow_.
+        const std::wstring dsHostPathW = (hostBridge_.configPath ? hostBridge_.configPath() : QString()).toStdWString();
+        ConfigEditorCore::ConfigDocument diskHost;
+        std::wstring diskErr;
+        if (!dsHostPathW.empty() && QFile::exists(QString::fromStdWString(dsHostPathW)) &&
+            diskHost.Load(dsHostPathW, diskErr))
+        {
+            if (!diskHost.lines.empty() && diskHost.lines[0].size() >= 3 &&
+                static_cast<unsigned char>(diskHost.lines[0][0]) == 0xEF &&
+                static_cast<unsigned char>(diskHost.lines[0][1]) == 0xBB &&
+                static_cast<unsigned char>(diskHost.lines[0][2]) == 0xBF)
+            {
+                diskHost.lines[0].erase(0, 3);
+            }
+            savedHostDirectShowSnapshot_ = captureHostDirectShow(&diskHost);
+        }
+        else
+        {
+            savedHostDirectShowSnapshot_ = captureHostDirectShow(hostBridge_.document ? hostBridge_.document() : nullptr);
+        }
+        stagedHostDirectShow_ = savedHostDirectShowSnapshot_;
+    }
     vpvDoc_.reset();
 
     if (!hostWin_ ||
@@ -2584,10 +2648,31 @@ void VpvConfigDialog::buildStagedScalingCards(QWidget* stagingParent)
         form->addRow(QString(), status);
     };
 
+    const size_t firstScalingCard = pageDir_.unitCardStash().size();
     Vpv::AddVpvScalingRows(form, addChoice, addAutoStatus,
         [](QFormLayout* f, QWidget* w, double ms, bool measured) { Vpv::MarkGpuCost(f, w, ms, measured); },
         [](const QString& v) { return vpvFriendlyChoiceLabel(v); },
         pageDir_.unitCardStash());
+    auto attachScalingPicker = [scalingList](QWidget* cardBody, const QString& objectName)
+    {
+        auto* cardForm = cardBody ? qobject_cast<QFormLayout*>(cardBody->layout()) : nullptr;
+        if (!cardForm) return;
+        auto* picker = new QComboBox;
+        picker->setObjectName(objectName);
+        picker->setAccessibleName(QStringLiteral("Scaling profile"));
+        picker->setToolTip(QStringLiteral(
+            "The Scaling profile ([vprenderer.scaling.*]) in vpv.cfg that these controls edit."));
+        cardForm->insertRow(0, QStringLiteral("Scaling profile"), picker);
+        Vpv::ProfileUseDetail::FollowList(picker, scalingList);
+    };
+    for (size_t i = firstScalingCard; i < pageDir_.unitCardStash().size(); ++i)
+    {
+        const Vpv::UnitCard& card = pageDir_.unitCardStash()[i];
+        if (card.unit == QStringLiteral("scaling") && card.id == QStringLiteral("chroma"))
+            attachScalingPicker(card.body, QStringLiteral("vpv.scaling.profile"));
+        else if (card.unit == QStringLiteral("output") && card.id == QStringLiteral("dither_choice"))
+            attachScalingPicker(card.body, QStringLiteral("vpv.output.scaling_profile"));
+    }
 
     auto loadScalingProfile = [self, scalingList, state, fields, scalingEffectiveFallback](const QString& section)
     {
@@ -2651,6 +2736,14 @@ void VpvConfigDialog::buildStagedViewportCard(QWidget* stagingParent)
     auto* body = new QWidget;
     QFormLayout* form = createStagedForm(body);
     QPointer<VpvConfigDialog> self(this);
+
+    auto* viewportPicker = new QComboBox;
+    viewportPicker->setObjectName(QStringLiteral("vpv.viewport.profile"));
+    viewportPicker->setAccessibleName(QStringLiteral("Screen profile"));
+    viewportPicker->setToolTip(QStringLiteral(
+        "The Screen profile ([vprenderer.viewport.*]) in vpv.cfg that edge blanking edits."));
+    form->addRow(QStringLiteral("Screen profile"), viewportPicker);
+    Vpv::ProfileUseDetail::FollowList(viewportPicker, viewportList);
 
     auto addText = [self, form, state, fields, sectionPrefix](const QString& label,
         const QString& key, const QString& unit) -> QLineEdit*
@@ -2752,6 +2845,14 @@ void VpvConfigDialog::buildStagedMotionCard(QWidget* stagingParent)
     auto* body = new QWidget;
     QFormLayout* form = createStagedForm(body);
     QPointer<VpvConfigDialog> self(this);
+
+    auto* motionPicker = new QComboBox;
+    motionPicker->setObjectName(QStringLiteral("vpv.motion.profile"));
+    motionPicker->setAccessibleName(QStringLiteral("Motion profile"));
+    motionPicker->setToolTip(QStringLiteral(
+        "The Motion profile ([vprenderer.motion.*]) in vpv.cfg that motion handling edits."));
+    form->addRow(QStringLiteral("Motion profile"), motionPicker);
+    Vpv::ProfileUseDetail::FollowList(motionPicker, motionList);
 
     auto* combo = new QComboBox;
     combo->setObjectName(vpvControlName(sectionPrefix, QStringLiteral("motion_engine")));
@@ -3307,25 +3408,22 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
         if (statusOut) *statusOut = msg;
         return true;
     }
-    for (QWidget* w : findChildren<QWidget*>())
+    if (QWidget* w = firstInvalidInputWidget())
     {
-        if (w && w->property("vpvInvalidInput").toBool())
-        {
-            const QString fieldLabel = !w->accessibleName().isEmpty()
-                ? w->accessibleName()
-                : w->objectName();
-            const QString err = QStringLiteral("Invalid value in %1; fix or clear it before saving.").arg(fieldLabel);
-            setStatus(err, true);
-            if (statusOut) *statusOut = err;
-            return false;
-        }
+        const QString fieldLabel = !w->accessibleName().isEmpty()
+            ? w->accessibleName()
+            : w->objectName();
+        const QString err = QStringLiteral("Invalid value in %1; fix or clear it before saving.").arg(fieldLabel);
+        setStatus(err, true);
+        if (statusOut) *statusOut = err;
+        return false;
     }
     const bool sidecarNeedsSave = hasPendingSidecarChange() || vpvDoc_->requiresMigrationBackup;
-    const bool hostNeedsSave = hostDirectShowDirty_ && hostBridge_.saveHostDocument;
-    if (hostNeedsSave && hostBridge_.validateHostDocument)
+    const bool hostNeedsSave = hostDirectShowDirty_ && hostBridge_.saveHostDirectShow;
+    if (hostNeedsSave && hostBridge_.validateHostDirectShow)
     {
         QString hostErr;
-        if (!hostBridge_.validateHostDocument(&hostErr))
+        if (!hostBridge_.validateHostDirectShow(stagedHostDirectShow_, &hostErr))
         {
             const QString errText = hostErr.isEmpty()
                 ? QStringLiteral("VideoProcessor.cfg validation failed.") : hostErr;
@@ -3429,7 +3527,7 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
     if (hostNeedsSave)
     {
         QString hostErr;
-        if (!hostBridge_.saveHostDocument(&hostErr))
+        if (!hostBridge_.saveHostDirectShow(stagedHostDirectShow_, &hostErr))
         {
             const QString errText = hostErr.isEmpty()
                 ? QStringLiteral("Could not save VideoProcessor.cfg.") : hostErr;
@@ -3437,7 +3535,7 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
             if (statusOut) *statusOut = errText;
             return false;
         }
-        savedHostDirectShowSnapshot_ = captureHostDirectShow(hostBridge_.document ? hostBridge_.document() : nullptr);
+        savedHostDirectShowSnapshot_ = stagedHostDirectShow_;
         hostDirectShowDirty_ = false;
     }
     dirty_ = false;
@@ -3467,7 +3565,7 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
     {
         VpvConfigEditorAccess::RefreshPathway(*hostWin_);
         const bool testMode = hostBridge_.testMode && hostBridge_.testMode();
-        if (!hostNeedsSave && !isRemoteTarget() && !testMode && hostBridge_.notifyVideoProcessor)
+        if (!isRemoteTarget() && !testMode && hostBridge_.notifyVideoProcessor)
             hostBridge_.notifyVideoProcessor();
     }
     return true;
@@ -3568,13 +3666,6 @@ Vpv::UnitCard VpvConfigDialog::buildShaderSettingsCard()
 
 void VpvConfigDialog::discardEdits()
 {
-    if (hostDirectShowDirty_ && hostBridge_.restoreHostDirectShow)
-    {
-        hostBridge_.restoreHostDirectShow(savedHostDirectShowSnapshot_);
-        hostDirectShowDirty_ = false;
-        if (hostBridge_.markHostDirty)
-            hostBridge_.markHostDirty();
-    }
     loadSidecarDocument();
     rebuildPages();
     if (!isRemoteTarget())
@@ -3726,51 +3817,96 @@ QDialog* VpvConfigEditorAccess::OpenVpvDialog(ConfigEditorWindow& win)
         {
             return host ? host->value(section, key) : QString();
         };
-        bridge.setHostValue = [host](const QString& section, const QString& key, const QString& value)
-        {
-            if (!host || !host->document_) return;
-            const std::string sec = section.toStdString();
-            const std::string k = key.toStdString();
-            const std::string v = value.toUtf8().toStdString();
-            if (!host->document_->SetKnown(sec, k.c_str(), v))
-            {
-                host->document_->AddSection(sec);
-                host->document_->SetKnown(sec, k.c_str(), v);
-            }
-        };
-        bridge.removeHostValue = [host](const QString& section, const QString& key)
-        {
-            if (!host || !host->document_) return;
-            const std::string sec = section.toStdString();
-            const std::string k = key.toStdString();
-            host->document_->RemoveKnown(sec, k.c_str());
-        };
-        bridge.markHostDirty = [host]()
-        {
-            if (host) host->markDirty();
-        };
-        bridge.validateHostDocument = [host](QString* errOut) -> bool
-        {
-            if (!host || !host->document_) return true;
-            std::wstring err;
-            if (host->validateCandidate(err))
-                return true;
-            if (errOut) *errOut = QString::fromStdWString(err);
-            return false;
-        };
-        bridge.saveHostDocument = [host](QString* errOut) -> bool
+        auto buildSurgicalDirectShowDoc = [host](const HostDirectShowSnapshot& staged,
+            ConfigEditorCore::ConfigDocument& diskDoc, QString* errOut) -> bool
         {
             if (!host) return false;
-            if (host->saveChanges())
+            const std::wstring hostPathW = host->configPath_.toStdWString();
+            if (hostPathW.empty())
+            {
+                if (errOut) *errOut = QStringLiteral("No VideoProcessor.cfg path is configured.");
+                return false;
+            }
+            if (QFile::exists(QString::fromStdWString(hostPathW)))
+            {
+                std::wstring loadErr;
+                if (!diskDoc.Load(hostPathW, loadErr))
+                {
+                    if (errOut) *errOut = QString::fromStdWString(loadErr.empty()
+                        ? std::wstring(L"Could not load VideoProcessor.cfg.") : loadErr);
+                    return false;
+                }
+            }
+            else
+            {
+                diskDoc.path = hostPathW;
+                diskDoc.existedAtLoad = false;
+            }
+            const HostDirectShowSnapshot diskBaseline = captureHostDirectShow(&diskDoc);
+            applyHostDirectShow(diskDoc, staged, diskBaseline);
+            return true;
+        };
+        bridge.validateHostDirectShow = [buildSurgicalDirectShowDoc](
+            const HostDirectShowSnapshot& staged, QString* errOut) -> bool
+        {
+            ConfigEditorCore::ConfigDocument diskDoc;
+            if (!buildSurgicalDirectShowDoc(staged, diskDoc, errOut))
+                return false;
+            std::wstring valErr;
+            if (ConfigEditorCore::ValidateCandidate(diskDoc, valErr))
                 return true;
-            if (errOut && host->status_)
-                *errOut = host->status_->text();
+            if (errOut) *errOut = QString::fromStdWString(valErr);
             return false;
         };
-        bridge.restoreHostDirectShow = [host](const HostDirectShowSnapshot& snap)
+        bridge.saveHostDirectShow = [host, buildSurgicalDirectShowDoc](
+            const HostDirectShowSnapshot& staged, QString* errOut) -> bool
         {
-            if (host && host->document_)
-                restoreHostDirectShow(*host->document_, snap);
+            if (!host) return false;
+            ConfigEditorCore::ConfigDocument diskDoc;
+            if (!buildSurgicalDirectShowDoc(staged, diskDoc, errOut))
+                return false;
+            std::wstring valErr;
+            if (!ConfigEditorCore::ValidateCandidate(diskDoc, valErr))
+            {
+                if (errOut) *errOut = QString::fromStdWString(valErr);
+                return false;
+            }
+            ConfigEditorCore::SaveResult saveResult;
+            std::wstring saveErr;
+            if (!ConfigEditorCore::SaveSafely(diskDoc, saveResult, saveErr, true))
+            {
+                if (errOut) *errOut = QString::fromStdWString(saveErr);
+                return false;
+            }
+            // Surgically sync ONLY the 5 DirectShow keys and on-disk baseline into hostWin_
+            // without touching unrelated unsaved edits or hostWin_->dirty_.
+            if (host->document_)
+            {
+                const HostDirectShowSnapshot hostBaseline = captureHostDirectShow(host->document_.get());
+                applyHostDirectShow(*host->document_, staged, hostBaseline);
+                host->document_->loadedBytes = diskDoc.loadedBytes;
+                host->document_->existedAtLoad = true;
+            }
+            static const char* const kDsSections[] = { "directshow.conversion", "directshow.ppm" };
+            for (const char* secName : kDsSections)
+            {
+                for (auto it = host->savedSnapshot_.begin(); it != host->savedSnapshot_.end(); )
+                {
+                    if (ConfigFile::NormalizeName(it->first) == secName)
+                        it = host->savedSnapshot_.erase(it);
+                    else
+                        ++it;
+                }
+                for (const std::string& diskSec : sectionNamesAllowingBom(diskDoc))
+                {
+                    if (ConfigFile::NormalizeName(diskSec) != secName)
+                        continue;
+                    auto& dst = host->savedSnapshot_[diskSec];
+                    for (const auto& kv : sectionSettingsAllowingEquals(diskDoc, diskSec))
+                        dst[kv.first] = kv.second;
+                }
+            }
+            return true;
         };
         bridge.profileSections = [host](const QString& root)
         {

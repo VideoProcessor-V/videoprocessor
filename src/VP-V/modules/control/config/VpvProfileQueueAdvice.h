@@ -85,7 +85,8 @@ namespace Vpv
 		SnapshotAdvice ForSnapshot(const UnifiedProfileRuntime::Snapshot& snapshot,
 			const Vpv::ProfileRules::RuleVariables* ruleVars = nullptr,
 			const ConfigFile* retainedVpvConfig = nullptr,
-			bool retainedIsLegacyFallback = false);
+			bool retainedIsLegacyFallback = false,
+			DisplayRuleExpression::ValueLookup fallbackLookup = DisplayRuleExpression::ValueLookup());
 
 		// Validates VP-V sidecar [queue] / [queue.<profile>] keys (target_latency_ms, low_latency_path,
 		// active_picture_lookahead_frames) during OnSettingsLoaded so InvalidChoice notices survive Build / OnVideoState.

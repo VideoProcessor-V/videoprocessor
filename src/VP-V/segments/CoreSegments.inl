@@ -108,6 +108,7 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	}
 	// Settings seam (refs/107 s2.4): release VP-V state, GPU pools, demand, and fallbacks before NotifyLifecycle(SettingsApplied).
 	renderAheadPresenter.SetOriginalPathway(settings.pipelineOriginalPathway, RenderAheadNow());
+	vpv.sourceAnalysis.sourceMonitor.SetOriginalPathway(settings.pipelineOriginalPathway);
 	pl_gpu activeGpu = d3d11 ? d3d11->gpu : nullptr;
 	if (settings.pipelineOriginalPathway) {
 		outputFinish.ReleaseGpu(activeGpu);
@@ -497,7 +498,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             const double dtmRateHz = captureRateHz > 0.0 ? captureRateHz : h.SourceRateHz(state);
             h.dvStage.PrepareHdr10PlusDtmFallback(
                 true, hasValidDynamic, measuredPeakNits, measuredAvgNits,
-                dtmRateHz, confirmedCut, peakDetectionEnabled);
+                dtmRateHz, confirmedCut, peakDetectionEnabled, h.drawCadenceRepeat);
             if (!hasValidDynamic && h.dvStage.Hdr10PlusFallbackState().active)
             {
                 const SceneDescriptor fallbackScene = h.dvStage.ActiveHdr10PlusFallbackScene(frameScene);
@@ -600,6 +601,8 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         h.appliedTemporalDither = effectiveTemporalDither;
         h.appliedShaderGeneration = h.shaderSelection.generation;
         h.appliedCustomShaderParams = customParams;
+        if (customParamsChanged)
+            ++h.pictureProcessingEpoch;
         std::vector<ConfiguredShaderRule> effective =
             VpvHostAccess::ImplState::TemporalDitherSelection(
                 h.shaderSelection.requested, h.appliedTemporalDither);
@@ -1361,6 +1364,65 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         else
             h.ReleaseFallback("extended range one-pass carry");
         h.SyncFallback(h.extendedRange.Fallback(h.vpvSettings.preserveExtendedRange));
+    }
+    // h3-latch K3 ([RT-03]): active_picture_startup_hold runtime consumer — holds black on scope/NLS
+    // startup until the first active-picture crop decision lands (or maximumHold expires), and
+    // re-applies remembered crop across resets of the same raster/format.
+    {
+        const bool holdEnabled = h.vpvSettings.activePictureStartupHold && !h.pipelineSlots.OriginalPathway();
+        h.startupCropHold.SetEnabled(holdEnabled);
+        const double nowSec = std::chrono::duration<double>(SteadyClock::now().time_since_epoch()).count();
+        const uint64_t req = h.startupHoldRequests.load(std::memory_order_acquire);
+        if (req != h.startupHoldSeen)
+        {
+            h.startupHoldSeen = req;
+            h.startupCropHold.Begin(nowSec);
+        }
+        const bool autoCrop = h.bill.bridge.automaticSourceCrop && *h.bill.bridge.automaticSourceCrop;
+        const bool fixedCrop = h.bill.bridge.fixedCropAspectConfigured && *h.bill.bridge.fixedCropAspectConfigured;
+        const bool cropWanted = !fixedCrop && ((autoCrop && h.bill.configuredScreenTarget) || effectiveNls != nullptr);
+        const int rL = static_cast<int>(std::lround(renderImage.crop.x0));
+        const int rT = static_cast<int>(std::lround(renderImage.crop.y0));
+        const int rR = static_cast<int>(std::lround(renderImage.crop.x1));
+        const int rB = static_cast<int>(std::lround(renderImage.crop.y1));
+        const bool cropApplied = width > 0 && height > 0 && rR > rL && rB > rT &&
+            (rL > 0 || rT > 0 || rR < width || rB < height);
+        const bool decided = cropApplied ||
+            (hdrTrustedPicture.available && hdrTrustedPicture.sourceGeneration == frameGeneration);
+        StartupCropHold::Key holdKey{};
+        holdKey.width = width;
+        holdKey.height = height;
+        holdKey.format = VpvHostInternal::AlphaSourceFormatKey(state);
+        StartupCropHold::Rect holdRect{};
+        if (cropApplied)
+        {
+            holdRect.left = rL;
+            holdRect.top = rT;
+            holdRect.right = rR;
+            holdRect.bottom = rB;
+        }
+        const StartupCropHold::Action holdAction = h.startupCropHold.Frame(
+            holdKey, nowSec, cropWanted, decided, cropApplied, holdRect);
+        h.startupHoldBlack = (holdAction == StartupCropHold::Action::Black);
+        if (holdAction == StartupCropHold::Action::Remembered)
+        {
+            const StartupCropHold::Rect& rem = h.startupCropHold.RememberedCrop();
+            if (rem.Valid() && rem.left >= 0 && rem.top >= 0 && rem.right <= width && rem.bottom <= height)
+            {
+                renderImage.crop.x0 = static_cast<float>(rem.left);
+                renderImage.crop.y0 = static_cast<float>(rem.top);
+                renderImage.crop.x1 = static_cast<float>(rem.right);
+                renderImage.crop.y1 = static_cast<float>(rem.bottom);
+            }
+        }
+        if (holdAction != h.startupHoldLogged)
+        {
+            h.startupHoldLogged = holdAction;
+            DebugLog::Log("VP startup crop hold: action=%s source=%llu crop=%d,%d-%d,%d",
+                StartupCropHold::Name(holdAction),
+                static_cast<unsigned long long>(sourceSequence),
+                rL, rT, rR, rB);
+        }
     }
     // Stage 6d (motion.consumers): the de-judder rendered-picture cache and the extras' geometry.
     h.RegisterDejudderCacheFrame(

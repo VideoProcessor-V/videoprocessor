@@ -143,10 +143,15 @@ namespace AdaptiveDownscale
 	// The frame's APL from its P4 record through the memo (Acquire, CPU form: the standard get-or-compute-and-publish).
 	inline void ReadAplFromMemo(VpSkeleton::SkeletonMemo& memo, uint64_t sequence, CutVerdict& v)
 	{
-		const VpSkeleton::AcquireResult r = memo.Acquire(VpSkeleton::kP4SourceStats, sequence, VpSkeleton::AcquireForm::Cpu);
+		const bool canAskP4 = memo.HasOwnerFill(VpSkeleton::kP4SourceStats, VpSkeleton::AcquireForm::Cpu) || memo.HasLaneSource();
+		const VpSkeleton::AcquireResult r = canAskP4
+			? memo.Acquire(VpSkeleton::kP4SourceStats, sequence, VpSkeleton::AcquireForm::Cpu)
+			: memo.TryReadPublishedCpu(VpSkeleton::kP4SourceStats, sequence);
 		if (!r.Ok())
 		{
-			v.aplCause = std::string("P4 source stats unavailable: ") + VpSkeleton::Token(r.cause);
+			const VpSkeleton::AcquireCause effCause = (!canAskP4 && r.cause == VpSkeleton::AcquireCause::None)
+				? VpSkeleton::AcquireCause::NoOwnerFill : r.cause;
+			v.aplCause = std::string("P4 source stats unavailable: ") + VpSkeleton::Token(effCause);
 			return;
 		}
 		VpLaneProducts::SourceStatsRecord cur;

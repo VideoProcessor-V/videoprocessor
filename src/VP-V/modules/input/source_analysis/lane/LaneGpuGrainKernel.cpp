@@ -147,6 +147,11 @@ namespace VpLaneProducts
 		m_liveAllocBytes = 0;
 	}
 
+	void GrainSplitKernel::Abandon()
+	{
+		Release(nullptr);
+	}
+
 	bool GrainSplitKernel::BuildFrame(const GpuProductTextures& set, bool ring, int index, uint64_t seq,
 		VpSkeleton::Dims dims, GrainSplit::Gpu::Frame* out) const
 	{

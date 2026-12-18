@@ -18,6 +18,7 @@
 #include <QDoubleSpinBox>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QObject>
 #include <QRadioButton>
@@ -59,7 +60,7 @@ namespace Vpv
 				const QSignalBlocker blocker(picker);
 				picker->clear();
 				for (int row = 0; row < list->count(); ++row)
-					picker->addItem(list->item(row)->text());
+					picker->addItem(list->item(row)->text(), list->item(row)->data(Qt::UserRole));
 				picker->setCurrentIndex(list->currentRow());
 			};
 			rebuild();
@@ -213,11 +214,24 @@ namespace Vpv
 			}
 			useLayout->addStretch();
 			layout->addWidget(useRow);
+			auto* ruleRow = new QWidget;
+			auto* ruleLayout = new QHBoxLayout(ruleRow);
+			ruleLayout->setContentsMargins(0, 0, 0, 0);
+			ruleLayout->addWidget(new QLabel(QStringLiteral("Rule")));
+			auto* ruleEdit = new QLineEdit;
+			ruleEdit->setObjectName(Name(sectionPrefix, QStringLiteral("use_mode.rule_edit")));
+			ruleEdit->setAccessibleName(QStringLiteral("Queue rule expression"));
+			ruleEdit->setPlaceholderText(QStringLiteral("e.g. ${cadence} >= 49 or ${width} >= 3840"));
+			ruleEdit->setToolTip(QStringLiteral(
+				"Rule expression saved to [queue.<name>] when in vpv.cfg when 'By rules' is selected."));
+			ruleLayout->addWidget(ruleEdit, 1);
+			layout->addWidget(ruleRow);
 			layout->addWidget(help(QStringLiteral(
-				"An empty rule is not saved in vpv.cfg: the queue is then used only when chosen. A hand-written rule in "
-				"vpv.cfg is kept aside while one of the other two choices is on, and By rules brings it back.")));
+				"An empty rule is not saved in vpv.cfg: the queue is then used only when chosen. When By rules is "
+				"selected, edit the rule above (a hand-written rule is kept aside while one of the other two choices "
+				"is on, and By rules brings it back).")));
 
-			syncUse = [state, readRule, offButton, rulesButton, rateButton, isRateRule]()
+			syncUse = [state, readRule, offButton, rulesButton, rateButton, ruleEdit, isRateRule]()
 			{
 				const bool editable = CanWriteRuleForSection(state->section);
 				const QString text = readRule(state->section);
@@ -226,15 +240,17 @@ namespace Vpv
 					state->customRules[state->section] = text;
 					state->queueRulesModeSelected = false;
 				}
-				const QSignalBlocker a(offButton), b(rulesButton), c(rateButton);
+				const QSignalBlocker a(offButton), b(rulesButton), c(rateButton), d(ruleEdit);
 				offButton->setEnabled(editable);
 				rulesButton->setEnabled(editable);
 				rateButton->setEnabled(editable);
 				const bool isRate = isRateRule(text);
-				const bool isRules = (!text.isEmpty() && !isRate) || (text.isEmpty() && state->queueRulesModeSelected);
+				const bool isRules = (!text.isEmpty() && !isRate) || state->queueRulesModeSelected;
 				offButton->setChecked(text.isEmpty() && !state->queueRulesModeSelected);
-				rateButton->setChecked(isRate);
+				rateButton->setChecked(isRate && !state->queueRulesModeSelected);
 				rulesButton->setChecked(isRules);
+				ruleEdit->setEnabled(editable && isRules);
+				ruleEdit->setText(isRules ? text : QString());
 			};
 
 			auto keepCustom = [state, readRule, isRateRule]()
@@ -244,30 +260,50 @@ namespace Vpv
 					state->customRules[state->section] = text;
 			};
 
-			QObject::connect(offButton, &QRadioButton::toggled, useRow, [state, writeRule, keepCustom](bool on)
+			QObject::connect(offButton, &QRadioButton::toggled, useRow, [state, writeRule, keepCustom, ruleEdit](bool on)
 			{
 				if (!on || state->loading) return;
 				keepCustom();
 				state->queueRulesModeSelected = false;
 				writeRule(state->section, QString());
+				const QSignalBlocker b(ruleEdit);
+				ruleEdit->setEnabled(false);
+				ruleEdit->clear();
 			});
-			QObject::connect(rulesButton, &QRadioButton::toggled, useRow, [state, readRule, writeRule, isRateRule](bool on)
+			QObject::connect(rulesButton, &QRadioButton::toggled, useRow, [state, readRule, writeRule, isRateRule, ruleEdit](bool on)
 			{
 				if (!on || state->loading) return;
 				state->queueRulesModeSelected = true;
 				const QString text = readRule(state->section);
-				if (text.isEmpty() || isRateRule(text))
+				const auto it = state->customRules.find(state->section);
+				if (it != state->customRules.end() && !it->second.isEmpty() && (text.isEmpty() || isRateRule(text)))
 				{
-					const auto it = state->customRules.find(state->section);
-					writeRule(state->section, it != state->customRules.end() ? it->second : QString());
+					writeRule(state->section, it->second);
 				}
+				const bool editable = CanWriteRuleForSection(state->section);
+				const QSignalBlocker b(ruleEdit);
+				ruleEdit->setEnabled(editable);
+				ruleEdit->setText(readRule(state->section));
 			});
-			QObject::connect(rateButton, &QRadioButton::toggled, useRow, [state, writeRule, keepCustom](bool on)
+			QObject::connect(rateButton, &QRadioButton::toggled, useRow, [state, writeRule, keepCustom, ruleEdit](bool on)
 			{
 				if (!on || state->loading) return;
 				keepCustom();
 				state->queueRulesModeSelected = false;
 				writeRule(state->section, kRate5060);
+				const QSignalBlocker b(ruleEdit);
+				ruleEdit->setEnabled(false);
+				ruleEdit->clear();
+			});
+			QObject::connect(ruleEdit, &QLineEdit::textChanged, useRow, [state, rulesButton, writeRule, isRateRule](const QString& text)
+			{
+				if (state->loading || !rulesButton->isChecked()) return;
+				const QString trimmed = text.trimmed();
+				if (!trimmed.isEmpty() && !isRateRule(trimmed))
+					state->customRules[state->section] = trimmed;
+				else if (trimmed.isEmpty())
+					state->customRules.erase(state->section);
+				writeRule(state->section, trimmed);
 			});
 		}
 		layout->addWidget(rateRow);

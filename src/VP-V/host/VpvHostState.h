@@ -1467,12 +1467,14 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	bool m_lowLatencyQueue = false;
 	std::atomic<bool> m_unattachedOriginalLock{ false };
 	std::atomic_bool m_calibrationPatternActive{ false };
+	void EndCalibrationPatternsForTeardown(ImplState* implHint = nullptr);
 	struct VpvMotionAheadFrame : public QueuedFrame
 	{
 		double filmHz = 0.0;
 		int64_t arrivalQpc = 0;
 		bool gapBefore = false;
 		bool filmUpdate = false;
+		bool pendingEpochBoundary = false;
 		VideoFrameEncoding payloadCaptureEncoding = VideoFrameEncoding::UNKNOWN;
 
 		VpvMotionAheadFrame() = default;
@@ -1541,6 +1543,11 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	};
 	mutable std::mutex m_deferredRestartMutex;
 	DeferredRestartState m_deferredRestart;
+	// Cold-start / post-Build DynamicDrive attach coordination: AfterBuild runs before RenderLoop sets
+	// m_implInitialized = true, so VP-V builds arm m_pendingDynamicDriveAttach for post-Initialize Attach().
+	std::atomic<bool> m_pendingDynamicDriveAttach{ false };
+	std::atomic<bool> m_hasAcceptedDriveSnapshot{ false };
+	std::atomic<bool> m_acceptedDriveProjectorRuns{ false };
 	// Last member: unregisters before any state above is destroyed.
 	Vpv::Ingress::HostBinding m_ingressBinding;
 

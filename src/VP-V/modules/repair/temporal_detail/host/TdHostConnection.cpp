@@ -221,10 +221,15 @@ namespace TdV2
 		VpSkeleton::VramUsers::Instance().Declare(this, vUser, gpu_->TotalAllocatedPersistentBytes());
 		gpu_->vramDeclared = true;
 
-		if (VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserTemporalDetail))
+		const bool tdUserShed = VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserTemporalDetail);
+		const bool arenaExtraShed = !tdUserShed && VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserScratchArenaExtra);
+		if (tdUserShed || arenaExtraShed)
 		{
 			vramShedFallbackEngaged_ = true;
+			const uint64_t keepArenaDemand = gpu_->arena.ReservedBytes() > 0u ? gpu_->arena.ReservedBytes() : gpu_->lastArenaDemandBytes;
 			gpu_->ReleaseGpuTextures(gpu, this);
+			if (arenaExtraShed && keepArenaDemand > 0u)
+				gpu_->DeclareScratchArenaExtraHeld(this, keepArenaDemand, 0u);
 			hasMainHistorySeq_ = false;
 			lastMainHistorySeq_ = 0;
 			lastMainOutPlanes_ = 0;
@@ -768,10 +773,15 @@ namespace TdV2
 		const VpSkeleton::VramUser vUserCheck = LiveGpuRuntime::MakeHostVramUser(
 			w, h, cw, ch, delivFmt, codedSub, cfg, &lumaEst, &chromaEst, &lcEst,
 			curYIsFloat, curCIsFloat, gpu_->lastYOutBpp, gpu_->lastCOutBpp);
-		if (VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserTemporalDetail))
+		const bool tdUserShed = VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserTemporalDetail);
+		const bool arenaExtraShed = !tdUserShed && VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserScratchArenaExtra);
+		if (tdUserShed || arenaExtraShed)
 		{
 			vramShedFallbackEngaged_ = true;
+			const uint64_t keepArenaDemand = gpu_->arena.ReservedBytes() > 0u ? gpu_->arena.ReservedBytes() : gpu_->lastArenaDemandBytes;
 			gpu_->ReleaseGpuTextures(gpu, this);
+			if (arenaExtraShed && keepArenaDemand > 0u)
+				gpu_->DeclareScratchArenaExtraHeld(this, keepArenaDemand, 0u);
 			hasMainHistorySeq_ = false;
 			lastMainHistorySeq_ = 0;
 			lastMainOutPlanes_ = 0;

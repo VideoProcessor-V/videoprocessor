@@ -15,6 +15,28 @@
 
 namespace CalibrationLutHost
 {
+	void EndPatternsForTeardown(Adapter* adapter, std::atomic_bool& patternsActive, const PatternLifecycle& lifecycle)
+	{
+		if (adapter)
+		{
+			Calibration::PatternRequest offReq{};
+			offReq.active = false;
+			(void)adapter->SetPatterns(offReq, patternsActive, lifecycle);
+			return;
+		}
+		if (patternsActive.exchange(false, std::memory_order_acq_rel))
+		{
+			if (lifecycle.beginQueueGeneration)
+				lifecycle.beginQueueGeneration("calibration patterns ended");
+			if (lifecycle.notifyQueue)
+				lifecycle.notifyQueue();
+			if (lifecycle.resumeDrive)
+				lifecycle.resumeDrive();
+			if (lifecycle.releasePatchFallback)
+				lifecycle.releasePatchFallback();
+		}
+	}
+
 	TakeOver TakeOverPresentation(const std::atomic_bool& patternsActive, const TakeOverEnv& env)
 	{
 		if (!IsTakingOver(patternsActive))

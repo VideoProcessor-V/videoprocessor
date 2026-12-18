@@ -29,6 +29,8 @@ namespace FileSource
 		bool useBetaLibplacebo = true;
 		// Effective pathway from [vpv] pathway (true = Original; fail-closed on corrupt vpv.cfg).
 		bool originalPathway = false;
+		// Effective [ambient] preset from vpv.cfg (or host config fallback) for ambient=<preset> rule clauses.
+		std::string ambient;
 	};
 
 	inline bool ParseOptionalBool(const std::string& text, bool& value)
@@ -131,6 +133,15 @@ namespace FileSource
 			{
 				return config.TryGetString(section, key, out);
 			});
+		std::string rawAmbMode, rawAmbRoom;
+		const bool hasMode = config.TryGetString("ambient", "mode", rawAmbMode)
+			|| (baseConfig != nullptr && baseConfig->TryGetString("ambient", "mode", rawAmbMode));
+		const bool hasRoom = config.TryGetString("ambient", "room", rawAmbRoom)
+			|| (baseConfig != nullptr && baseConfig->TryGetString("ambient", "room", rawAmbRoom));
+		const std::string normMode = hasMode ? ConfigFile::NormalizeName(ConfigFile::Trim(rawAmbMode)) : std::string();
+		const std::string normRoom = hasRoom ? ConfigFile::NormalizeName(ConfigFile::Trim(rawAmbRoom)) : std::string("dark");
+		if (normMode == "manual" && (normRoom == "dark" || normRoom == "lit"))
+			settings.ambient = normRoom;
 		return settings;
 	}
 }

@@ -138,9 +138,11 @@ namespace OutputSegments
 				return;
 			}
 		}
-		// Secondary fallback (and NLS path): CPU kP10gGrainLevel scalar grain_gate.
-		const VpSkeleton::AcquireResult cpuRes = fm.memo->Acquire(
-			VpSkeleton::kP10gGrainLevel, sourceSequence, VpSkeleton::AcquireForm::Cpu);
+		// Secondary fallback (and NLS path): CPU kP10gGrainLevel scalar grain_gate (never latch NoOwnerFill when no CPU fill exists).
+		const VpSkeleton::AcquireResult cpuRes =
+			fm.memo->HasOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Cpu)
+				? fm.memo->Acquire(VpSkeleton::kP10gGrainLevel, sourceSequence, VpSkeleton::AcquireForm::Cpu)
+				: fm.memo->TryReadPublishedCpu(VpSkeleton::kP10gGrainLevel, sourceSequence);
 		const size_t kBlockBytes = sizeof(GrainSplit::LevelCpu::BlockLevel);
 		if (cpuRes.Ok() && cpuRes.cpu != nullptr && cpuRes.cpuBytes >= kBlockBytes && (cpuRes.cpuBytes % kBlockBytes) == 0)
 		{
@@ -171,7 +173,7 @@ namespace OutputSegments
 			tone.grainGateFallback = "P10g GPU map skipped under NLS (CPU P10g unavailable; grain_gate = 1.0)";
 			return;
 		}
-		const std::string detail = fm.memo->LastCause(VpSkeleton::kP10gGrainLevel);
+		const std::string detail = fm.memo->LastFallbackCause(VpSkeleton::kP10gGrainLevel);
 		tone.grainGateFallback = std::string("P10g unavailable (") + VpSkeleton::Token(gpuRes.cause)
 			+ (detail.empty() ? "" : ": " + detail) + "; grain_gate = 1.0)";
 	}

@@ -508,11 +508,11 @@ QWidget* LedDriveBuilder::createLedDrivePage()
     // LPW1's 60; 0 is off).
     auto* customStart = numberSetting(QStringLiteral("ftb_custom_start"), 1, 40, 40, QString());
     experimentForm->addRow(QStringLiteral("Starting custom level (1-40)"), customStart);
-    auto* customFloor = numberSetting(QStringLiteral("ftb_custom_floor"), 0, 39, 0, QString());
+    const int customFloorMax = (std::max)(0, customStart->value() - 1);
+    auto* customFloor = numberSetting(QStringLiteral("ftb_custom_floor"), 0, customFloorMax, 0, QString());
     experimentForm->addRow(QStringLiteral("Deepest custom level (0 = off)"), customFloor);
-    customFloor->setMaximum(customStart->value() - 1);
     connect(customStart, qOverload<int>(&QSpinBox::valueChanged), customFloor,
-        [customFloor](int start) { customFloor->setMaximum(start - 1); });
+        [customFloor](int start) { customFloor->setMaximum((std::max)(0, start - 1)); });
     experimentForm->addRow(QString(), helpLabel(QStringLiteral(
         "When the picture has been black for half a second and the LED is at its "
         "fade-to-black level, VP switches the projector to its custom LED dim and steps the red, green and "
@@ -799,7 +799,7 @@ QWidget* LedDriveBuilder::createLedDrivePage()
         layout->setContentsMargins(0, 0, 0, 0);
         layout->addWidget(numberControl(led, QStringLiteral("rate_gain_up"), 0.0, 100.0, 2, 0.05, 0.25, preset));
         layout->addWidget(numberControl(led, QStringLiteral("rate_min_up"), 0.0, 10000.0, 1, 0.5, 2.5, preset));
-        layout->addWidget(numberControl(led, QStringLiteral("rate_max_up"), 1.0, 10000.0, 1, 0.5, 17.5, preset));
+        layout->addWidget(numberControl(led, QStringLiteral("rate_max_up"), 0.0, 10000.0, 1, 0.5, 17.5, preset));
         return row;
     }());
     speedsForm->addRow(QStringLiteral("Dimming: gain / min / max"), [&]
@@ -809,7 +809,7 @@ QWidget* LedDriveBuilder::createLedDrivePage()
         layout->setContentsMargins(0, 0, 0, 0);
         layout->addWidget(numberControl(led, QStringLiteral("rate_gain_down"), 0.0, 100.0, 2, 0.05, 0.15, preset));
         layout->addWidget(numberControl(led, QStringLiteral("rate_min_down"), 0.0, 10000.0, 1, 0.5, 2.5, preset));
-        layout->addWidget(numberControl(led, QStringLiteral("rate_max_down"), 1.0, 10000.0, 1, 0.5, 12.5, preset));
+        layout->addWidget(numberControl(led, QStringLiteral("rate_max_down"), 0.0, 10000.0, 1, 0.5, 12.5, preset));
         return row;
     }());
     speedsForm->addRow(QStringLiteral("Fade-up after a cut: gain / min / max"), [&]
@@ -981,11 +981,12 @@ QWidget* LedDriveBuilder::createLedDrivePage()
                 QStringLiteral("Not valid (VP refuses the configuration until it is fixed): ") + syntax + QStringLiteral("."));
             problem->setVisible(!ok);
             edit->setProperty("invalidValue", !ok);
+            edit->setProperty("vpvInvalidInput", !ok);
         };
         check();
         auto* reset = ledResetButton(edit->objectName());
         reset->setEnabled(!raw.isEmpty());
-        connect(edit, &QLineEdit::textEdited, this, [this, led, key, reset, check](const QString& text)
+        connect(edit, &QLineEdit::textChanged, this, [this, led, key, reset, check](const QString& text)
         {
             if (!document_) return;
             const std::string section = led.toStdString();

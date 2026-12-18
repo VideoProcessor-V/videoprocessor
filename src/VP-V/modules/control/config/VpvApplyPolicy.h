@@ -119,5 +119,12 @@ namespace Vpv
 		{
 			return ApplyPolicyDetail::IsVpvRendererRebuildKey(normalizedSection, normalizedKey);
 		}
+		inline bool IsVpvDialogRendererRebuildKey(const std::string& normalizedSection, const std::string& normalizedKey)
+		{
+			const std::string sec = ApplyPolicyDetail::ToLowerAscii(normalizedSection);
+			const std::string key = ApplyPolicyDetail::ToLowerAscii(normalizedKey);
+			return ApplyPolicyDetail::IsVpvRendererRebuildKey(sec, key)
+				|| ApplyPolicyDetail::IsVpvRestartKey(sec, key);
+		}
 	}
 }

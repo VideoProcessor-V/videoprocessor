@@ -2777,7 +2777,10 @@ namespace Vpv
 					layout->addWidget(other.frame);
 					for (const Toggle& t : unit.toggles)
 						if (!placed.count(t.key) && !table.FindRetirement(t.key, "vprenderer"))
+						{
+							DetachStagedDuplicate(state, Q(t.key));
 							AddToggleRow(state, unitId, t, other.Form());
+						}
 				}
 			}
 			if (unit.id == std::string("input"))
@@ -3124,7 +3127,7 @@ namespace Vpv
 			QObject::connect(cameraAheadFit, &QCheckBox::toggled, cameraAheadFit, [state, camSection](bool on)
 			{
 				if (state->refreshing || !state->host.setValue) return;
-				state->host.setValue(camSection, QStringLiteral("camera_ahead_fit"), on ? QStringLiteral("on") : QString());
+				state->host.setValue(camSection, QStringLiteral("camera_ahead_fit"), on ? QStringLiteral("on") : QStringLiteral("off"));
 				state->RefreshAll();
 			});
 
@@ -3346,7 +3349,11 @@ namespace Vpv
 				layout->addWidget(toggles.frame);
 				for (const Unit& u : table.units)
 					for (const Toggle& t : u.toggles)
-						if (table.FindRetirement(t.key, "vprenderer")) AddToggleRow(state, Q(u.id), t, toggles.Form());
+						if (table.FindRetirement(t.key, "vprenderer"))
+						{
+							DetachStagedDuplicate(state, Q(t.key));
+							AddToggleRow(state, Q(u.id), t, toggles.Form());
+						}
 			}
 			std::set<std::string> unused;
 			for (const Card& spec : Organisation())
@@ -5270,6 +5277,7 @@ namespace Vpv
 						QStringLiteral("Profile-wide precision choice: keeps intermediate pictures in 32-bit float by default."),
 						false);
 					overviewLayout->addWidget(precisionCard.frame);
+					DetachStagedDuplicate(state, Q(t.key));
 					AddToggleRow(state, Q(u.id), t, precisionCard.Form());
 					if (auto* combo = precisionCard.body->findChild<QComboBox*>(ObjectName(Q(u.id) + QStringLiteral(".fbo_float32"))))
 					{

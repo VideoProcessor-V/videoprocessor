@@ -31,6 +31,7 @@ namespace VpLaneProducts
 			const WarmUpScratch& scratch, std::string& error) override;
 		bool Step(KernelContext& c, uint32_t step) override;
 		void Release(pl_gpu gpu) override;
+		void Abandon() override;
 		std::string LastError() const override { return m_error; }
 		// Working set of one Splitter (the arena-free layout, unit 5): GrainSplit::Gpu::WorkingBytes = two half-size rg32f
 		// planes, the rgba32f `part` partial sums and the block grid, the same for both layouts; the lane form counts two

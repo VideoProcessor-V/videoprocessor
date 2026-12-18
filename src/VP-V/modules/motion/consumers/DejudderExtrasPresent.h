@@ -161,6 +161,7 @@ namespace Vpv
 			bool cadenceRepeat = false;
 			uint64_t frameGeneration = 0;
 			uint64_t sourceSequence = 0;
+			uint64_t pictureProcessingEpoch = 0;
 			uint64_t nextSourceSequence = 0;   // B, if known
 			int64_t callbackQpc = 0;   // A's capture callback
 			int64_t mainCallQpc = 0;   // A's present call

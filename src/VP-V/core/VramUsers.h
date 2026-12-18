@@ -378,11 +378,16 @@ public:
             size_t most = 0;
             size_t levels = 0;
             bool first = true;
+            bool mergedHasMultiLevel = false;
+            bool mergedAnyExplicitLossless = false;
             for (const Entry& e : entries_) {
                 if (e.user.id != id)
                     continue;
+                const bool curMulti = e.user.levels.size() > 1;
                 if (first) {
                     merged = e.user;
+                    mergedHasMultiLevel = curMulti;
+                    mergedAnyExplicitLossless = e.user.lossless;
                     merged.levels.clear();
                     merged.levelText.clear();
                     first = false;
@@ -390,11 +395,13 @@ public:
                     if (uint8_t(e.user.tier) < uint8_t(merged.tier))
                         merged.tier = e.user.tier;
                     const uint8_t kAllLossless = 255u;
-                    const uint8_t effA = merged.lossless ? kAllLossless : merged.losslessSteps;
-                    const uint8_t effB = e.user.lossless ? kAllLossless : e.user.losslessSteps;
+                    const uint8_t effA = (merged.lossless || !mergedHasMultiLevel) ? kAllLossless : merged.losslessSteps;
+                    const uint8_t effB = (e.user.lossless || !curMulti) ? kAllLossless : e.user.losslessSteps;
                     const uint8_t effM = (std::min)(effA, effB);
-                    merged.lossless = (effM == kAllLossless);
-                    merged.losslessSteps = (effM == kAllLossless) ? 0u : effM;
+                    mergedHasMultiLevel = mergedHasMultiLevel || curMulti;
+                    mergedAnyExplicitLossless = mergedAnyExplicitLossless || e.user.lossless;
+                    merged.lossless = (effM == kAllLossless) && (mergedHasMultiLevel || mergedAnyExplicitLossless);
+                    merged.losslessSteps = merged.lossless ? 0u : (effM == kAllLossless ? 0u : effM);
                     if (e.user.shedOrder > merged.shedOrder)
                         merged.shedOrder = e.user.shedOrder;
                     merged.heldBytes += e.user.heldBytes;

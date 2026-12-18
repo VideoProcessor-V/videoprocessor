@@ -48,10 +48,15 @@ namespace Vpv
 				return false;
 			}
 
-			double ParseSourceCadenceHz(const UnifiedProfileRuntime::Snapshot& snapshot)
+			double ParseSourceCadenceHz(const UnifiedProfileRuntime::Snapshot& snapshot,
+				const DisplayRuleExpression::ValueLookup& fallbackLookup)
 			{
+				auto lookupRate = [&](const char* key, std::string& text) -> bool {
+					if (snapshot.LookupVariable(key, text)) return true;
+					return fallbackLookup ? fallbackLookup(key, text) : false;
+				};
 				std::string text;
-				if (snapshot.LookupVariable("source_rate", text) || snapshot.LookupVariable("cadence", text))
+				if (lookupRate("source_rate", text) || lookupRate("cadence", text))
 				{
 					const double v = std::atof(text.c_str());
 					if (std::isfinite(v) && v > 0.0) return v;
@@ -445,7 +450,8 @@ namespace Vpv
 		SnapshotAdvice ForSnapshot(const UnifiedProfileRuntime::Snapshot& snapshot,
 			const Vpv::ProfileRules::RuleVariables* ruleVars,
 			const ConfigFile* retainedVpvConfig,
-			bool retainedIsLegacyFallback)
+			bool retainedIsLegacyFallback,
+			DisplayRuleExpression::ValueLookup fallbackLookup)
 		{
 			SnapshotAdvice out;
 			out.hasActivePictureLookaheadFrames = snapshot.queue.hasActivePictureLookaheadFrames;
@@ -470,8 +476,9 @@ namespace Vpv
 			const Vpv::ProfileRules::RuleVariables activeVars =
 				ruleVars ? *ruleVars : Vpv::ProfileRules::ActiveRuleVariables();
 			const DisplayRuleExpression::ValueLookup combinedLookup = Vpv::ProfileRules::WrapLookup(
-				[&snapshot](const std::string& name, std::string& value) {
-					return snapshot.LookupVariable(name, value);
+				[&snapshot, &fallbackLookup](const std::string& name, std::string& value) {
+					if (snapshot.LookupVariable(name, value)) return true;
+					return fallbackLookup ? fallbackLookup(name, value) : false;
 				},
 				activeVars);
 			const DisplayRuleExpression::ValueLookup* const sidecarWhenLookup =
@@ -529,7 +536,7 @@ namespace Vpv
 				out.hasActivePictureLookaheadFrames = queueCopy.hasActivePictureLookaheadFrames;
 				out.activePictureLookaheadFrames = queueCopy.activePictureLookaheadFrames;
 			}
-			const double sourceHz = ParseSourceCadenceHz(snapshot);
+			const double sourceHz = ParseSourceCadenceHz(snapshot, combinedLookup);
 			auto setting = [&](const char* key, const std::string& fallback) {
 				if (!hasEffective) return fallback;
 				return LookupEffectiveSetting(
