@@ -118,8 +118,11 @@ namespace TdV2
 	{
 		if (gpu != nullptr && retiredGpu_)
 		{
-			retiredGpu_->ReleaseAll(gpu, nullptr);
-			retiredGpu_.reset();
+			if (retiredGpu_->ownerGpu == nullptr || retiredGpu_->ownerGpu == gpu)
+			{
+				retiredGpu_->ReleaseAll(gpu, this);
+				retiredGpu_.reset();
+			}
 		}
 		if (!active_.load(std::memory_order_relaxed) || mode_ == Mode::Off)
 			return;
@@ -132,7 +135,8 @@ namespace TdV2
 
 		if (!gpu_)
 			gpu_.reset(new LiveGpuRuntime());
-		gpu_->EnsureDeviceMatch(gpu, this);
+		if (!gpu_->EnsureDeviceMatch(gpu, this))
+			return;
 		gpu_->vectorEngine = vectorEngine;
 		if (vectorEngine != nullptr)
 		{
@@ -592,12 +596,16 @@ namespace TdV2
 				return true;
 			if (gpu != nullptr && retiredGpu_)
 			{
-				retiredGpu_->ReleaseAll(gpu, nullptr);
-				retiredGpu_.reset();
+				if (retiredGpu_->ownerGpu == nullptr || retiredGpu_->ownerGpu == gpu)
+				{
+					retiredGpu_->ReleaseAll(gpu, this);
+					retiredGpu_.reset();
+				}
 			}
 			if (!gpu_)
 				gpu_.reset(new LiveGpuRuntime());
-			gpu_->EnsureDeviceMatch(gpu, this);
+			if (!gpu_->EnsureDeviceMatch(gpu, this))
+				return false;
 			const int slotIdx = (std::max)(0, (std::min)(2, outSlot));
 			gpu_->bridgeSsboPool.BeginRenderFrame(ResolveActiveRenderKey());
 			bool anyPlaneCopied = false;
@@ -641,12 +649,16 @@ namespace TdV2
 
 		if (gpu != nullptr && retiredGpu_)
 		{
-			retiredGpu_->ReleaseAll(gpu, nullptr);
-			retiredGpu_.reset();
+			if (retiredGpu_->ownerGpu == nullptr || retiredGpu_->ownerGpu == gpu)
+			{
+				retiredGpu_->ReleaseAll(gpu, this);
+				retiredGpu_.reset();
+			}
 		}
 		if (!gpu_)
 			gpu_.reset(new LiveGpuRuntime());
-		gpu_->EnsureDeviceMatch(gpu, this);
+		if (!gpu_->EnsureDeviceMatch(gpu, this))
+			return false;
 
 		const pl_tex srcY = source.planes[0].texture;
 		const int w = srcY->params.w;
@@ -1676,8 +1688,8 @@ namespace TdV2
 						const bool fc = floatCb && ((c0 && c0->storage == GrainSplit::Storage::Compact) ||
 						                            (c1 && c1->storage == GrainSplit::Storage::Compact));
 						if (!fc &&
-							GrainSplit::Gpu::Fits(c0, cw, ch, expectedChromaB, chromaScale, cuC, 0, seq, chromaGsRect) &&
-							GrainSplit::Gpu::Fits(c1, cw, ch, expectedChromaB, chromaScale, cuC, 1, seq, chromaGsRect))
+							GrainSplit::Gpu::Fits(c0, cw, ch, expectedChromaB, chromaScale, cuC, swapUv ? 1 : 0, seq, chromaGsRect) &&
+							GrainSplit::Gpu::Fits(c1, cw, ch, expectedChromaB, chromaScale, cuC, swapUv ? 0 : 1, seq, chromaGsRect))
 						{
 							p10cFrame0 = c0;
 							p10cFrame1 = c1;

@@ -280,27 +280,30 @@ namespace TdV2
 	{
 		if (gpu != nullptr && retiredGpu_)
 		{
-			retiredGpu_->ReleaseAll(gpu, this);
-			retiredGpu_.reset();
+			if (retiredGpu_->ownerGpu == nullptr || retiredGpu_->ownerGpu == gpu)
+			{
+				retiredGpu_->ReleaseAll(gpu, this);
+				retiredGpu_.reset();
+			}
 		}
 		if (gpu_)
 		{
 			if (gpu == nullptr && gpu_->ownerGpu != nullptr && gpu_->HoldsAnyGpu())
 			{
+				if (retiredGpu_ && retiredGpu_->ownerGpu != gpu_->ownerGpu)
+				{
+					// Retain retiredGpu_ rather than dropping live handles without its owner pl_gpu;
+					// do not partially tear down gpu_ before returning.
+					vramShedFallbackEngaged_ = false;
+					hasMainHistorySeq_ = false;
+					return;
+				}
 				gpu_->UnbindSpare();
 				gpu_->WithdrawScratchArenaExtra(this);
 				if (retiredGpu_)
 				{
-					if (retiredGpu_->ownerGpu == gpu_->ownerGpu)
-					{
-						retiredGpu_->ReleaseAll(gpu_->ownerGpu, this);
-						retiredGpu_.reset();
-					}
-					else
-					{
-						// Retain retiredGpu_ rather than dropping live handles without its owner pl_gpu.
-						return;
-					}
+					retiredGpu_->ReleaseAll(gpu_->ownerGpu, this);
+					retiredGpu_.reset();
 				}
 				// Keep kUserTemporalDetail VramUsers accounting active while retiredGpu_ holds VRAM.
 				retiredGpu_ = std::move(gpu_);

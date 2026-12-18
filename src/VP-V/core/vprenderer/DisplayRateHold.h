@@ -36,9 +36,10 @@ public:
 			m_held = measured;
 			return measured;
 		}
-		if (hold && m_held > 0.0 && (!(monitor > 0.0) || std::abs(m_held - monitor) <= kPlausible * monitor))
+		const bool monitorValid = std::isfinite(monitor) && monitor > 0.0;
+		if (hold && m_held > 0.0 && (!monitorValid || std::abs(m_held - monitor) <= kPlausible * monitor))
 			return m_held;
-		return monitor;
+		return monitorValid ? monitor : (std::isfinite(m_monitor) && m_monitor > 0.0 ? m_monitor : 0.0);
 	}
 
 	void Reset()

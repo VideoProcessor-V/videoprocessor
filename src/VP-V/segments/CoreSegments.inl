@@ -26,7 +26,15 @@ static bool ReadHookListTraceEnv()
 void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtension& settings)
 {
 	Vpv::RunningPathway::Store(settings.pipelineOriginalPathway);   // Owner Option A: keep process pathway in sync with active renderer settings
-	OutputSegments::PipelineSlotsPlan plan = OutputSegments::BuildPipelineSlotsPlan(settings);
+	// Wave B (T-A3 / T-A4 / T-A5 / T-A6 / T-A1): sync effective LatencyMode before building pipeline slots so
+	// BuildPipelineSlotsPlan sees the same EffectiveLowLatency() promotion as the TD release guard below.
+	const VpSkeleton::Admission::LatencyMode nextLatencyMode = settings.pipelineOriginalPathway
+		? VpSkeleton::Admission::LatencyMode::Standard
+		: settings.latencyMode;
+	activeLatencyMode.store(static_cast<int>(nextLatencyMode), std::memory_order_release);
+	SyncEffectiveLowLatency();
+	OutputSegments::PipelineSlotsPlan plan = OutputSegments::BuildPipelineSlotsPlan(
+		settings, EffectiveLowLatency(), queueAheadCapacity.load(std::memory_order_acquire));
 	for (const FallbackCatalog::Decision& fb : plan.fallbacks)
 		SyncFallback(fb);
 	calibrationHost.NoteConfiguredStage(settings.calibrationLutStageConfigured == "auto");
@@ -37,12 +45,6 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		EngageFallback("ingress switches", "not published (host table full): capture-thread fix switches keep their built values and the Original-pathway gate was not recorded");   // counted: ExtensionHub::PathwayRefusals
 	else
 		ReleaseFallback("ingress switches");
-	// Wave B (T-A3 / T-A4 / T-A5 / T-A6 / T-A1): sync effective LatencyMode, grain separation, output depth, HDR10+, and vp_NLS.
-	const VpSkeleton::Admission::LatencyMode nextLatencyMode = settings.pipelineOriginalPathway
-		? VpSkeleton::Admission::LatencyMode::Standard
-		: settings.latencyMode;
-	activeLatencyMode.store(static_cast<int>(nextLatencyMode), std::memory_order_release);
-	SyncEffectiveLowLatency();
 	if (settings.pipelineOriginalPathway || !VpQueueTiming::IsLowLatencyMode(nextLatencyMode))
 		ResetLowLatencyState(true);
 	const VpSkeleton::Admission::LatencyMode tdCheckLatencyMode =

@@ -4060,15 +4060,13 @@ namespace TdV2
 		if (!lmOnlyThisFrame)
 		{
 		const ThreeBandPlanes inFullBands = DecomposeActiveBands(in.receivedY, active, nullptr, false, effTopSigma);
-		ThreeBandPlanes outFullBands = DecomposeActiveBands(candOut, active, nullptr, false, effTopSigma);
 		const ThreeBandPlanes ownGrainBands = splitActive
 			? DecomposeActiveBands(ownGrain, active, nullptr, false, effTopSigma)
 			: ThreeBandPlanes{};
 
-		// Pass 5 (Lever 3): Run temporal-coherent ownGrain overshoot de-duplication BEFORE accumulating
-		// Layer-4 grain-guard moments, then re-decompose post-subtraction outFullBands once if any cell changed.
+		// Pass 5 (Lever 3): Run temporal-coherent ownGrain overshoot de-duplication BEFORE decomposing
+		// outFullBands and accumulating Layer-4 grain-guard moments (single decomposition, post-subtraction).
 		std::vector<double> cellProjScale(numCells, 0.0);
-		bool anyLever3Sub = false;
 		if (splitActive)
 		{
 			for (int cy = 0; cy < res.cellsH; ++cy)
@@ -4118,7 +4116,6 @@ namespace TdV2
 						if (projScale > kEngineNumFloor)
 						{
 							cellProjScale[cIdx] = projScale;
-							anyLever3Sub = true;
 							for (int y = y0; y < y1; ++y)
 								for (int x = x0; x < x1; ++x)
 									candOut.at(x, y) -= projScale * deltaPlane.at(x, y);
@@ -4126,9 +4123,8 @@ namespace TdV2
 					}
 				}
 			}
-			if (anyLever3Sub)
-				outFullBands = DecomposeActiveBands(candOut, active, nullptr, false, effTopSigma);
 		}
+		const ThreeBandPlanes outFullBands = DecomposeActiveBands(candOut, active, nullptr, false, effTopSigma);
 
 		std::vector<double> cellAddBackFrac(numCells, 0.0);
 		std::vector<uint8_t> guardNonFiniteSource(numCells, 0u); // P-TD C7: cells whose f came from non-finite statistics
@@ -4154,14 +4150,12 @@ namespace TdV2
 				double inFineE = 0.0, outFineE = 0.0;
 				double inOutFineE = 0.0; // P-TD C6: sum(inH * outH), the add-back operand covariance C
 				double inCovOwn = 0.0, outCovOwn = 0.0;
-				double covGd = 0.0, varD = 0.0;
 				size_t cnt = 0;
 				for (int y = y0; y < y1; ++y)
 				{
 					for (int x = x0; x < x1; ++x)
 					{
 						const double og = ownGrain.at(x, y);
-						const double dv = deltaPlane.at(x, y);
 						const double inf = inFullBands.H.at(x, y);
 						const double outf = outFullBands.H.at(x, y);
 						ownGrainEnergy += og * og;
@@ -4171,8 +4165,6 @@ namespace TdV2
 							ownGrainFineE += ogf * ogf;
 							inCovOwn += inf * ogf;
 							outCovOwn += outf * ogf;
-							covGd += og * dv;
-							varD += dv * dv;
 						}
 						inFineE += inf * inf;
 						outFineE += outf * outf;
