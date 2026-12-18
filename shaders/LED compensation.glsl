@@ -335,9 +335,20 @@ vec3 preserve_extended(vec3 result, vec3 original, float lift)
     return c + k * e;
 }
 
+vec4 led_comp_sanitize(vec4 v)
+{
+    uvec4 b = floatBitsToUint(v);
+    bvec4 bad = equal(b & uvec4(0x7f800000u), uvec4(0x7f800000u));
+    return vec4(
+        bad.r ? 0.0 : v.r,
+        bad.g ? 0.0 : v.g,
+        bad.b ? 0.0 : v.b,
+        bad.a ? 1.0 : v.a);
+}
+
 vec4 hook()
 {
-    vec4 color = HOOKED_texOff(0);
+    vec4 color = led_comp_sanitize(HOOKED_texOff(0));
     float lift = shadow_lift * veil;
     if (gain == 1.0 && boost == 1.0 && !(lift > 0.0))
         return color;

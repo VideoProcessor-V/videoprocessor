@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include "RebaseOwnerFills.h"
-
+#include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/PipelineSlots.h>
 #include <VP-V/core/hub/ExtensionHub.h>
@@ -749,8 +749,8 @@ namespace VpRebase
 				runReq.host = req.host;
 				runReq.seq = req.seq;
 				runReq.aSequence = req.seq > 0 ? req.seq - 1 : 0;
-				runReq.lumaTex = rLuma.gpu.resource;
-				runReq.chromaTex = rChroma.gpu.resource;
+				runReq.lumaTex = rLuma.gpu.resource; runReq.lumaFacts = Vpv::Capture::SourcePlanes::FactsOf(rLuma);
+				runReq.chromaTex = rChroma.gpu.resource; runReq.chromaFacts = Vpv::Capture::SourcePlanes::FactsOf(rChroma);
 				runReq.acquireP3 = [&memo](uint64_t targetSeq) -> void*
 				{
 					const VpSkeleton::AcquireResult rP3 = memo.Acquire(VpSkeleton::kP3AnalysisField, targetSeq, VpSkeleton::AcquireForm::Gpu);

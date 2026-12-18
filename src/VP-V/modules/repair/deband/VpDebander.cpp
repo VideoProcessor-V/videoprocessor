@@ -155,6 +155,71 @@ if (p.x < sz.x && p.y < sz.y) {
     float jd_p11 = J_p11.x - J_p11.y;
     float eig_diff_p11 = sqrt(jd_p11 * jd_p11 + 4.0 * J_p11.z * J_p11.z);
     float lmin_p11 = 0.5 * max(tr_p11 - eig_diff_p11, 0.0);
+#if defined(SEMI_CHROMA) && defined(P10_GRAIN_DUAL)
+    // Semi-planar 2-component chroma (P010/P210/NV12/NV21): evaluate SPLIT contour orientation,
+    // along-contour residual integration, 5-point edge-stop footprint, and blend weights independently
+    // on component .x and component .y so packed chroma matches planar YUV420P/422P without cross-talk.
+    vec3 J0 = J_p11.xyz, J1 = J_p11.xyz;
+    if (eig_diff_p11 < coh_hi * (tr_p11 + coh_eps)) {
+        mat2x3 J_low2 = split_base_cov_dual(pos, ar_lo, ar_hi, along_step, code_scale * along_step, p10_cu, p10_cu_cr);
+        float thr_codes = thr * code_scale;
+        float band_j_max = (thr_codes * thr_codes) / (SPLIT_BAND_HALF_SIGMA_SQ * 3.14159265);
+        if (lmin_p11 > coh_eps || (J_low2[0].x + J_low2[0].y) <= band_j_max)
+            J0 = J_low2[0];
+        if (lmin_p11 > coh_eps || (J_low2[1].x + J_low2[1].y) <= band_j_max)
+            J1 = J_low2[1];
+    }
+    float jd0 = J0.x - J0.y, jd1 = J1.x - J1.y;
+    vec2 coh_c = vec2(
+        sqrt(jd0 * jd0 + 4.0 * J0.z * J0.z) / (J0.x + J0.y + coh_eps),
+        sqrt(jd1 * jd1 + 4.0 * J1.z * J1.z) / (J1.x + J1.y + coh_eps));
+    float theta0 = (abs(jd0) + abs(J0.z) > 0.0) ? 0.5 * atan(2.0 * J0.z, jd0) : 0.0;
+    float theta1 = (abs(jd1) + abs(J1.z) > 0.0) ? 0.5 * atan(2.0 * J1.z, jd1) : 0.0;
+    vec2 along0 = vec2(-sin(theta0) * RX_SCALE, cos(theta0)) * along_step;
+    vec2 along1 = vec2(-sin(theta1) * RX_SCALE, cos(theta1)) * along_step;
+    vec2 ra_c = vec2(0.0), ra2_c = vec2(0.0);
+    for (int k = -ALONG_N; k <= ALONG_N; k++) {
+        vec2 sp0 = clamp(pos + float(k) * along0, ar_lo, ar_hi);
+        vec2 sp1 = clamp(pos + float(k) * along1, ar_lo, ar_hi);
+        float rv0 = texture(src, sp0 * inv).x - p10_base_at(sp0, hi, p10_cu).x;
+        float rv1 = texture(src, sp1 * inv).y - p10_base_cr_at(sp1, hi, p10_cu_cr);
+        vec2 rv = vec2(rv0, rv1);
+        float wk = along_w(k);
+        ra_c += wk * rv;
+        ra2_c += wk * rv * rv;
+    }
+    vec2 rho_c = abs(ra_c) / sqrt(max(ra2_c - ra_c * ra_c, vec2(0.0)) * along_inv_neff + rho_eps);
+    vec2 base_c = lowc.xy + ra_c * (smoothstep(vec2(coh_lo), vec2(coh_hi), coh_c) * smoothstep(vec2(rho_lo), vec2(rho_hi), rho_c));
+    vec4 base = vec4(base_c, 0.0, 0.0);
+    float foot_bnd = 0.75 * thr_local;
+    vec2 fc_center = split_foot_dual(pos, lowc.xy, ar_lo, ar_hi, foot_r, p10_cu, p10_cu_cr);
+    vec2 foot_o = max(
+        split_foot_dual(po1, s1.xy, ar_lo, ar_hi, foot_r, p10_cu, p10_cu_cr),
+        split_foot_dual(po2, s2.xy, ar_lo, ar_hi, foot_r, p10_cu, p10_cu_cr));
+    vec2 foot_q = max(
+        split_foot_dual(pq1, s3.xy, ar_lo, ar_hi, foot_r, p10_cu, p10_cu_cr),
+        split_foot_dual(pq2, s4.xy, ar_lo, ar_hi, foot_r, p10_cu, p10_cu_cr));
+    vec2 wo_c = vec2(
+        (fc_center.x <= foot_bnd && foot_o.x <= foot_bnd) ? 1.0 : 0.0,
+        (fc_center.y <= foot_bnd && foot_o.y <= foot_bnd) ? 1.0 : 0.0);
+    vec2 wq_c = vec2(
+        (fc_center.x <= foot_bnd && foot_q.x <= foot_bnd) ? 1.0 : 0.0,
+        (fc_center.y <= foot_bnd && foot_q.y <= foot_bnd) ? 1.0 : 0.0);
+    vec2 wsum_c = wo_c + wq_c;
+    vec2 avg_c = vec2(
+        (wsum_c.x > 0.0) ? ((wo_c.x * 0.5 * (s1.x + s2.x) + wq_c.x * 0.5 * (s3.x + s4.x)) / wsum_c.x) : base_c.x,
+        (wsum_c.y > 0.0) ? ((wo_c.y * 0.5 * (s1.y + s2.y) + wq_c.y * 0.5 * (s3.y + s4.y)) / wsum_c.y) : base_c.y);
+    vec2 m_c = vec2(
+        (wsum_c.x > 0.0) ? abs(base_c.x - avg_c.x) : thr_local,
+        (wsum_c.y > 0.0) ? abs(base_c.y - avg_c.y) : thr_local);
+    vec2 w_c = vec2(
+        (wsum_c.x > 0.0) ? (1.0 - smoothstep(0.6 * thr_local, thr_local, m_c.x)) : 0.0,
+        (wsum_c.y > 0.0) ? (1.0 - smoothstep(0.6 * thr_local, thr_local, m_c.y)) : 0.0);
+    vec4 avg = vec4(avg_c, c.z, c.w);
+    float m = min(m_c.x, m_c.y);
+    float wsum = max(wsum_c.x, wsum_c.y);
+    float w = 0.5 * (w_c.x + w_c.y);
+#else
     vec3 J = J_p11.xyz;
     // On incoherent P11 blocks, query the bound grain-free low band: accept unconditionally when P11 carries
     // isotropic noise (lmin_p11 > coh_eps), or on flat P11 blocks within a 1-threshold banding step's peak
@@ -207,6 +272,7 @@ if (p.x < sz.x && p.y < sz.y) {
     vec4 avg = (wsum > 0.0) ? ((wo * 0.5 * (s1 + s2) + wq * 0.5 * (s3 + s4)) / wsum) : base;
     float m = (wsum > 0.0) ? v_max_comp(abs(base - avg)) : thr_local;
     float w = (wsum > 0.0) ? (1.0 - smoothstep(0.6 * thr_local, thr_local, m)) : 0.0;
+#endif
 )GLSL";
 		const char* const BODY_PART1B = R"GLSL(#else
 #ifdef SEMI_CHROMA
@@ -428,7 +494,11 @@ if (p.x < sz.x && p.y < sz.y) {
     if ((floatBitsToUint(w_c.y) & 0x7f800000u) == 0x7f800000u) w_c.y = 0.0;
     w = 0.5 * (w_c.x + w_c.y);
     if ((floatBitsToUint(w) & 0x7f800000u) == 0x7f800000u) w = 0.0;
+#ifdef SPLIT
+    vec4 outPix = vec4(c.x + w_c.x * (avg.x - base.x), c.y + w_c.y * (avg.y - base.y), c.z, c.w);
+#else
     vec4 outPix = vec4(mix(c.x, avg.x, w_c.x), mix(c.y, avg.y, w_c.y), c.z, c.w);
+#endif
 #else
     if ((floatBitsToUint(w) & 0x7f800000u) == 0x7f800000u) w = 0.0;
 #ifdef SPLIT
@@ -493,6 +563,30 @@ vec4 p10_base_at(vec2 sp, ivec2 hi, float cu)
 }
 )GLSL";
 		const char* const P10_BASE_DUAL_HELPER_GLSL = R"GLSL(
+vec4 p10_base_at(vec2 sp, ivec2 hi, float cu)
+{
+    vec2 q = clamp(sp - vec2(0.5), vec2(0.0), vec2(hi));
+    ivec2 i0 = ivec2(floor(q));
+    ivec2 i1 = min(i0 + ivec2(1), hi);
+    vec2 fr = q - vec2(i0);
+    float a = gs_fetch(i0).w;
+    float b = gs_fetch(ivec2(i1.x, i0.y)).w;
+    float c0 = gs_fetch(ivec2(i0.x, i1.y)).w;
+    float d0 = gs_fetch(i1).w;
+    return vec4(mix(mix(a, b, fr.x), mix(c0, d0, fr.x), fr.y) * cu, 0.0, 0.0, 0.0);
+}
+float p10_base_cr_at(vec2 sp, ivec2 hi, float cu1)
+{
+    vec2 q = clamp(sp - vec2(0.5), vec2(0.0), vec2(hi));
+    ivec2 i0 = ivec2(floor(q));
+    ivec2 i1 = min(i0 + ivec2(1), hi);
+    vec2 fr = q - vec2(i0);
+    float a1 = gs_fetch_cr(i0).w;
+    float b1 = gs_fetch_cr(ivec2(i1.x, i0.y)).w;
+    float c1 = gs_fetch_cr(ivec2(i0.x, i1.y)).w;
+    float d1 = gs_fetch_cr(i1).w;
+    return mix(mix(a1, b1, fr.x), mix(c1, d1, fr.x), fr.y) * cu1;
+}
 vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 {
     vec2 q = clamp(sp - vec2(0.5), vec2(0.0), vec2(hi));
@@ -656,6 +750,64 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
     }
     return f;
 }
+#if defined(SEMI_CHROMA) && defined(P10_GRAIN_DUAL)
+mat2x3 split_base_cov_dual(vec2 pos, vec2 lo, vec2 hi, float astep, float cs, float cu0, float cu1)
+{
+    ivec2 hi_i = ivec2(floor(hi));
+    float xs[6];
+    float ys[6];
+    for (int i = 0; i < 6; ++i) {
+        float off = (float(i) - 2.5) * astep;
+        xs[i] = clamp(pos.x + off * RX_SCALE, lo.x, hi.x);
+        ys[i] = clamp(pos.y + off, lo.y, hi.y);
+    }
+    vec2 g[36];
+    for (int j = 0; j < 6; ++j) {
+        for (int i = 0; i < 6; ++i) {
+            if ((i == 0 || i == 5) && (j == 0 || j == 5)) {
+                g[j * 6 + i] = vec2(0.0);
+            } else {
+                g[j * 6 + i] = p10_base_dual_at(vec2(xs[i], ys[j]), hi_i, cu0, cu1).xy;
+            }
+        }
+    }
+    vec3 J0 = vec3(0.0), J1 = vec3(0.0);
+    float cnt = 0.0;
+    for (int j = 1; j <= 4; ++j) {
+        float dy = ys[j + 1] - ys[j - 1];
+        if (dy <= 0.5) continue;
+        float ky = cs / dy;
+        for (int i = 1; i <= 4; ++i) {
+            float dx = (xs[i + 1] - xs[i - 1]) / RX_SCALE;
+            if (dx <= 0.5) continue;
+            vec2 gx = (cs / dx) * (g[j * 6 + (i + 1)] - g[j * 6 + (i - 1)]);
+            vec2 gy = ky * (g[(j + 1) * 6 + i] - g[(j - 1) * 6 + i]);
+            J0 += vec3(gx.x * gx.x, gy.x * gy.x, gx.x * gy.x);
+            J1 += vec3(gx.y * gx.y, gy.y * gy.y, gx.y * gy.y);
+            cnt += 1.0;
+        }
+    }
+    float invCnt = 1.0 / max(cnt, 1.0);
+    return mat2x3(J0 * invCnt, J1 * invCnt);
+}
+vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, float cu1)
+{
+    ivec2 hi_i = ivec2(floor(hi));
+    vec2 f = vec2(0.0);
+    for (int k = 0; k < 2; ++k) {
+        vec2 d = r * vec2(RX_SCALE, (k == 0) ? 1.0 : -1.0);
+        vec2 vm1 = p10_base_dual_at(clamp(sp - d, lo, hi), hi_i, cu0, cu1).xy;
+        vec2 vm5 = p10_base_dual_at(clamp(sp - 0.5 * d, lo, hi), hi_i, cu0, cu1).xy;
+        vec2 vp5 = p10_base_dual_at(clamp(sp + 0.5 * d, lo, hi), hi_i, cu0, cu1).xy;
+        vec2 vp1 = p10_base_dual_at(clamp(sp + d, lo, hi), hi_i, cu0, cu1).xy;
+        vec2 dm = abs(vm5 - 0.5 * (vm1 + ref));
+        vec2 d0 = abs(ref - 0.5 * (vm1 + vp1));
+        vec2 dp = abs(vp5 - 0.5 * (ref + vp1));
+        f = max(f, max(dm, max(d0, dp)));
+    }
+    return f;
+}
+#endif
 )GLSL";
 
 		using VpvGpu::Pass;
@@ -992,12 +1144,59 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			float activeRect[4] = { 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h) };
 			if (hasSourceCrop && luma->params.w > 0 && luma->params.h > 0)
 			{
-				const float sx = static_cast<float>(w) / static_cast<float>(luma->params.w);
-				const float sy = static_cast<float>(h) / static_cast<float>(luma->params.h);
-				const float ax0 = (std::max)(0.0f, (std::min)(static_cast<float>(w - 1), std::ceil(rawCx0 * sx - 1e-4f)));
-				const float ay0 = (std::max)(0.0f, (std::min)(static_cast<float>(h - 1), std::ceil(rawCy0 * sy - 1e-4f)));
-				const float ax1 = (std::max)(ax0 + 1.0f, (std::min)(static_cast<float>(w), std::floor(rawCx1 * sx + 1e-4f)));
-				const float ay1 = (std::max)(ay0 + 1.0f, (std::min)(static_cast<float>(h), std::floor(rawCy1 * sy + 1e-4f)));
+				const int lw = luma->params.w, lh = luma->params.h;
+				const int lumaX0 = (std::max)(0, (std::min)(lw - 1, static_cast<int>(std::floor(rawCx0))));
+				const int lumaY0 = (std::max)(0, (std::min)(lh - 1, static_cast<int>(std::floor(rawCy0))));
+				const int lumaX1 = (std::max)(lumaX0 + 1, (std::min)(lw, static_cast<int>(std::ceil(rawCx1))));
+				const int lumaY1 = (std::max)(lumaY0 + 1, (std::min)(lh, static_cast<int>(std::ceil(rawCy1))));
+				float ax0 = 0.0f, ax1 = static_cast<float>(w);
+				float ay0 = 0.0f, ay1 = static_cast<float>(h);
+				if (plane > 0 && w < lw)
+				{
+					int cLoX = 0, cHiX = w;
+					([](double lumaLo, double lumaHi, int lumaSize, int chromaSize, double shiftLumaPx, int& outLo, int& outHi) {
+						if (chromaSize <= 0 || lumaSize <= 0) { outLo = 0; outHi = (std::max)(0, chromaSize); return; }
+						const double factor = static_cast<double>(lumaSize) / static_cast<double>(chromaSize);
+						const int lo = (lumaLo <= 0.0) ? 0 : (std::max)(0, (std::min)(chromaSize - 1,
+							static_cast<int>(std::ceil((lumaLo + 0.5 - shiftLumaPx) / factor - 0.5 - 1e-9))));
+						const int hi = (lumaHi >= static_cast<double>(lumaSize)) ? chromaSize : (std::max)(lo + 1, (std::min)(chromaSize,
+							static_cast<int>(std::floor((lumaHi - 0.5 - shiftLumaPx) / factor - 0.5 + 1e-9)) + 1));
+						if (hi <= lo) { outLo = 0; outHi = chromaSize; } else { outLo = lo; outHi = hi; }
+					})(
+						static_cast<double>(lumaX0), static_cast<double>(lumaX1),
+						lw, w, static_cast<double>(source.planes[plane].shift_x), cLoX, cHiX);
+					ax0 = static_cast<float>(cLoX);
+					ax1 = static_cast<float>(cHiX);
+				}
+				else
+				{
+					const float sx = static_cast<float>(w) / static_cast<float>(lw);
+					ax0 = (std::max)(0.0f, (std::min)(static_cast<float>(w - 1), std::ceil(rawCx0 * sx - 1e-4f)));
+					ax1 = (std::max)(ax0 + 1.0f, (std::min)(static_cast<float>(w), std::floor(rawCx1 * sx + 1e-4f)));
+				}
+				if (plane > 0 && h < lh)
+				{
+					int cLoY = 0, cHiY = h;
+					([](double lumaLo, double lumaHi, int lumaSize, int chromaSize, double shiftLumaPx, int& outLo, int& outHi) {
+						if (chromaSize <= 0 || lumaSize <= 0) { outLo = 0; outHi = (std::max)(0, chromaSize); return; }
+						const double factor = static_cast<double>(lumaSize) / static_cast<double>(chromaSize);
+						const int lo = (lumaLo <= 0.0) ? 0 : (std::max)(0, (std::min)(chromaSize - 1,
+							static_cast<int>(std::ceil((lumaLo + 0.5 - shiftLumaPx) / factor - 0.5 - 1e-9))));
+						const int hi = (lumaHi >= static_cast<double>(lumaSize)) ? chromaSize : (std::max)(lo + 1, (std::min)(chromaSize,
+							static_cast<int>(std::floor((lumaHi - 0.5 - shiftLumaPx) / factor - 0.5 + 1e-9)) + 1));
+						if (hi <= lo) { outLo = 0; outHi = chromaSize; } else { outLo = lo; outHi = hi; }
+					})(
+						static_cast<double>(lumaY0), static_cast<double>(lumaY1),
+						lh, h, static_cast<double>(source.planes[plane].shift_y), cLoY, cHiY);
+					ay0 = static_cast<float>(cLoY);
+					ay1 = static_cast<float>(cHiY);
+				}
+				else
+				{
+					const float sy = static_cast<float>(h) / static_cast<float>(lh);
+					ay0 = (std::max)(0.0f, (std::min)(static_cast<float>(h - 1), std::ceil(rawCy0 * sy - 1e-4f)));
+					ay1 = (std::max)(ay0 + 1.0f, (std::min)(static_cast<float>(h), std::floor(rawCy1 * sy + 1e-4f)));
+				}
 				activeRect[0] = ax0;
 				activeRect[1] = ay0;
 				activeRect[2] = ax1;
@@ -1042,7 +1241,8 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			const bool useSplit = params.grainGuard && params.grainSplit;
 			const bool ycbcr = pl_color_system_is_ycbcr_like(source.repr.sys);
 			const int ncomp = (std::max)(1, (std::min)(3, source.planes[plane].components));
-			const bool useSemiChroma = !useSplit && ycbcr && plane > 0 && ncomp == 2;
+			const bool useSemiChroma = ycbcr && plane > 0 && ncomp == 2
+				&& (!useSplit || (in->params.format != nullptr && in->params.format->num_components == 2 && source.num_planes == 2));
 			pl_fmt weightFmt = StorableLike(gpu, pl_find_named_fmt(gpu, useSemiChroma ? "rg32f" : "r32f"));
 			if (!weightFmt && useSemiChroma)
 				weightFmt = StorableLike(gpu, pl_find_named_fmt(gpu, "rgba32f"));
@@ -1679,57 +1879,92 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 
 					if (ycbcr && inComps == 1 && plane <= 2)
 					{
-						const VpSkeleton::ProductId grainProd = (plane == 0) ? VpSkeleton::kP10GrainSplit : VpSkeleton::kP10cGrainSplitChroma;
-						const VpSkeleton::VariantKey gKey = (plane == 0)
-							? GrainSplit::Gpu::VariantFor(w, h, splitScale, params.colorDepth, planeRect, planeStage)
-							: GrainSplit::Gpu::ChromaVariantFor(plane, w, h, splitScale, params.colorDepth, planeRect, planeStage);
-						tryAcquireP10(grainProd, gKey, splitScale, expectedB, 0, plane == 0 ? "kP10GrainSplit" : "kP10cGrainSplitChroma", memoGrain, p10Frame, p10Cu);
+						int logicalChromaPlane = plane;
+						if (plane > 0)
+						{
+							const int cm0 = source.planes[plane].component_mapping[0];
+							if (cm0 == PL_CHANNEL_CB)
+								logicalChromaPlane = 1;
+							else if (cm0 == PL_CHANNEL_CR)
+								logicalChromaPlane = 2;
+							else
+								logicalChromaPlane = -1;
+						}
+						if (logicalChromaPlane < 0)
+						{
+							guardFbReason = "planar chroma component_mapping is neither PL_CHANNEL_CB nor PL_CHANNEL_CR";
+						}
+						else
+						{
+							const VpSkeleton::ProductId grainProd = (plane == 0) ? VpSkeleton::kP10GrainSplit : VpSkeleton::kP10cGrainSplitChroma;
+							const VpSkeleton::VariantKey gKey = (plane == 0)
+								? GrainSplit::Gpu::VariantFor(w, h, splitScale, params.colorDepth, planeRect, planeStage)
+								: GrainSplit::Gpu::ChromaVariantFor(logicalChromaPlane, w, h, splitScale, params.colorDepth, planeRect, planeStage);
+							tryAcquireP10(grainProd, gKey, splitScale, expectedB, 0, plane == 0 ? "kP10GrainSplit" : "kP10cGrainSplitChroma", memoGrain, p10Frame, p10Cu);
+						}
 					}
 					else if (ycbcr && semiPlanarCbCr)
 					{
-						// P3-OPPORTUNITY-1c: try the packed semi-planar vec2 CbCr variant first (7 passes instead of 14);
-						// fall back cleanly to separate Cb (plane 1) + Cr (plane 2) acquires when pair variant is declined.
-						bool pairOk = false;
+						// Resolve physical texture component indices for logical Cb and Cr (0/1 on NV12/P010/P210; 1/0 on NV21).
+						const int cm0 = source.planes[plane].component_mapping[0];
+						const int cm1 = source.planes[plane].component_mapping[1];
+						const int cbComp = (cm0 == PL_CHANNEL_CB) ? 0 : ((cm1 == PL_CHANNEL_CB) ? 1 : -1);
+						const int crComp = (cm0 == PL_CHANNEL_CR) ? 0 : ((cm1 == PL_CHANNEL_CR) ? 1 : -1);
+						if (cbComp < 0 || crComp < 0 || cbComp == crComp)
 						{
-							const VpSkeleton::VariantKey pairKey = GrainSplit::Gpu::ChromaPairVariantFor(w, h, splitScale, params.colorDepth, planeRect, planeStage);
-							VpSkeleton::AcquireResult pairRes = params.memo->Acquire(
-								VpSkeleton::kP10cGrainSplitChroma, params.sequence, VpSkeleton::AcquireForm::Gpu, pairKey);
-							if (pairRes.Ok() && pairRes.gpu.resource != nullptr)
+							guardFbReason = "semi-planar chroma component_mapping is missing distinct Cb/Cr channels";
+						}
+						else
+						{
+							const bool swappedVu = (cbComp == 1 && crComp == 0);
+							// P3-OPPORTUNITY-1c: try the packed semi-planar vec2 CbCr variant first (7 passes instead of 14);
+							// fall back cleanly to separate Cb (plane 1) + Cr (plane 2) acquires when pair variant is declined.
+							bool pairOk = false;
 							{
-								const GrainSplit::Gpu::ChromaPairFrame* pair = GrainSplit::Gpu::ChromaPairFrameOf(pairRes);
-								const bool fitCb = pair != nullptr
-									&& GrainSplit::Gpu::Fits(&pair->cb, w, h, expectedB, splitScale, planeCu, 0, params.sequence, planeRect);
-								const bool fitCr = pair != nullptr
-									&& GrainSplit::Gpu::Fits(&pair->cr, w, h, expectedB, splitScale, planeCu, 1, params.sequence, planeRect);
-								const bool floatPlaneCompact = (pair != nullptr
-									&& (pair->cb.storage == GrainSplit::Storage::Compact || pair->cr.storage == GrainSplit::Storage::Compact)
-									&& in->params.format != nullptr && in->params.format->type == PL_FMT_FLOAT);
-								if (fitCb && fitCr && !floatPlaneCompact)
+								const VpSkeleton::VariantKey pairKey = GrainSplit::Gpu::ChromaPairVariantFor(w, h, splitScale, params.colorDepth, planeRect, planeStage);
+								VpSkeleton::AcquireResult pairRes = params.memo->Acquire(
+									VpSkeleton::kP10cGrainSplitChroma, params.sequence, VpSkeleton::AcquireForm::Gpu, pairKey);
+								if (pairRes.Ok() && pairRes.gpu.resource != nullptr)
 								{
-									memoGrain = std::move(pairRes);
-									p10Frame = &pair->cb;
-									p10FrameCr = &pair->cr;
-									p10Cu = static_cast<float>(pair->cb.codeUnit);
-									p10CuCr = static_cast<float>(pair->cr.codeUnit);
-									pairOk = true;
+									const GrainSplit::Gpu::ChromaPairFrame* pair = GrainSplit::Gpu::ChromaPairFrameOf(pairRes);
+									const bool fitCb = pair != nullptr
+										&& GrainSplit::Gpu::Fits(&pair->cb, w, h, expectedB, splitScale, planeCu, cbComp, params.sequence, planeRect);
+									const bool fitCr = pair != nullptr
+										&& GrainSplit::Gpu::Fits(&pair->cr, w, h, expectedB, splitScale, planeCu, crComp, params.sequence, planeRect);
+									const bool floatPlaneCompact = (pair != nullptr
+										&& (pair->cb.storage == GrainSplit::Storage::Compact || pair->cr.storage == GrainSplit::Storage::Compact)
+										&& in->params.format != nullptr && in->params.format->type == PL_FMT_FLOAT);
+									if (fitCb && fitCr && !floatPlaneCompact)
+									{
+										memoGrain = std::move(pairRes);
+										const GrainSplit::Gpu::Frame* const comp0Frame = swappedVu ? &pair->cr : &pair->cb;
+										const GrainSplit::Gpu::Frame* const comp1Frame = swappedVu ? &pair->cb : &pair->cr;
+										p10Frame = comp0Frame;
+										p10FrameCr = comp1Frame;
+										p10Cu = static_cast<float>(comp0Frame->codeUnit);
+										p10CuCr = static_cast<float>(comp1Frame->codeUnit);
+										pairOk = true;
+									}
 								}
 							}
-						}
-						if (!pairOk)
-						{
-							// Fallback: acquire separate Cb (plane 1, comp 0) and Cr (plane 2, comp 1) from kP10cGrainSplitChroma.
-							const VpSkeleton::VariantKey cbKey = GrainSplit::Gpu::ChromaVariantFor(1, w, h, splitScale, params.colorDepth, planeRect, planeStage);
-							const VpSkeleton::VariantKey crKey = GrainSplit::Gpu::ChromaVariantFor(2, w, h, splitScale, params.colorDepth, planeRect, planeStage);
-							const bool cbOk = tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, cbKey, splitScale, expectedB, 0,
-								"kP10cGrainSplitChroma(Cb)", memoGrain, p10Frame, p10Cu);
-							const bool crOk = cbOk && tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, crKey, splitScale, expectedB, 1,
-								"kP10cGrainSplitChroma(Cr)", memoGrainCr, p10FrameCr, p10CuCr);
-							if (!crOk)
+							if (!pairOk)
 							{
-								p10Frame = nullptr;
-								p10FrameCr = nullptr;
-								memoGrain = VpSkeleton::AcquireResult();
-								memoGrainCr = VpSkeleton::AcquireResult();
+								// Fallback: map texture component 0 -> p10Frame (gs_fetch) and texture component 1 -> p10FrameCr (gs_fetch_cr).
+								const int comp0LogicalPlane = swappedVu ? 2 : 1;
+								const int comp1LogicalPlane = swappedVu ? 1 : 2;
+								const VpSkeleton::VariantKey c0Key = GrainSplit::Gpu::ChromaVariantFor(comp0LogicalPlane, w, h, splitScale, params.colorDepth, planeRect, planeStage);
+								const VpSkeleton::VariantKey c1Key = GrainSplit::Gpu::ChromaVariantFor(comp1LogicalPlane, w, h, splitScale, params.colorDepth, planeRect, planeStage);
+								const bool c0Ok = tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, c0Key, splitScale, expectedB, 0,
+									swappedVu ? "kP10cGrainSplitChroma(Cr)" : "kP10cGrainSplitChroma(Cb)", memoGrain, p10Frame, p10Cu);
+								const bool c1Ok = c0Ok && tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, c1Key, splitScale, expectedB, 1,
+									swappedVu ? "kP10cGrainSplitChroma(Cb)" : "kP10cGrainSplitChroma(Cr)", memoGrainCr, p10FrameCr, p10CuCr);
+								if (!c1Ok)
+								{
+									p10Frame = nullptr;
+									p10FrameCr = nullptr;
+									memoGrain = VpSkeleton::AcquireResult();
+									memoGrainCr = VpSkeleton::AcquireResult();
+								}
 							}
 						}
 					}
@@ -2094,7 +2329,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			if (useP12) headerScratch += "#define P12_JND 1\n";
 			if (useP12 && p12Crop) headerScratch += "#define P12_CROP 1\n";
 			if (useEdgeMap) headerScratch += "#define EDGE_MAP 1\n";
-			if (useSemiChroma) headerScratch += "#define SEMI_CHROMA 1\n";
+			if (useSemiChroma && (!useSplit || useP10Dual)) headerScratch += "#define SEMI_CHROMA 1\n";
 			if (useSplit)
 			{
 				headerScratch += "#define SPLIT 1\n";

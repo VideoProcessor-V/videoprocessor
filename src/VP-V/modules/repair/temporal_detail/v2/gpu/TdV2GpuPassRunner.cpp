@@ -859,9 +859,13 @@ namespace Gpu
 		{
 			for (BandRingSlot& s : bandRing_)
 			{
+				const double effInScaleSlot = useInCodeScale ? static_cast<double>(uInCodeScale) : 1.0;
+				const bool effInAffineSlot = useInCodeScale ? useInCodeAffine : true;
 				if (s.valid && (s.w != w || s.h != h || s.sourceBits != cfg_.sourceBits ||
 				                s.compact != compactBands || s.norm16 != useNorm16Bands ||
 				                std::fabs(s.topSigma - effTopSigma) > 1e-6 ||
+				                std::fabs(s.inCodeScale - effInScaleSlot) > 1e-6 ||
+				                s.inCodeAffine != effInAffineSlot ||
 				                s.active.x0 != ar.x0 || s.active.y0 != ar.y0 || s.active.x1 != ar.x1 || s.active.y1 != ar.y1))
 				{
 					s.valid = false; s.srcTex = nullptr; s.seq = 0; s.sourceBits = 0;
@@ -884,7 +888,7 @@ namespace Gpu
 		}
 		const bool bandRingActive = bandRingReady;
 		const bool preserveWarpedAnchorForKalman =
-			(effTopSigma > 0.0) && p.isConfirmedPeak && cfg_.enableAnchoredCarry &&
+			((effTopSigma > 0.0) || useNorm16Bands) && p.isConfirmedPeak && cfg_.enableAnchoredCarry &&
 			cfg_.enableDpbDetailBankV2 && cfg_.enableDpbKalmanAccum &&
 			p.anchoredCarryRefIdx >= 0 && p.anchoredCarryRefIdx < K;
 		auto ringWarpCommutatorSafe = [&](const ActiveRefSpec& r) -> bool
@@ -1323,6 +1327,8 @@ namespace Gpu
 			slot.compact = compactBands;
 			slot.norm16 = useNorm16Bands;
 			slot.topSigma = ClampHBandTopSigma(cfg_.hBandTopSigma);
+			slot.inCodeScale = useInCodeScale ? static_cast<double>(uInCodeScale) : 1.0;
+			slot.inCodeAffine = useInCodeScale ? useInCodeAffine : true;
 			slot.boundInRender = true;
 			slot.lruTick = ++bandRingTick_;
 			return pick;
@@ -1359,7 +1365,7 @@ namespace Gpu
 			std::string& memoHdr = coreHeaderCache_.memoHdr[memoIsHalf ? 1u : 0u];
 			if (memoHdr.empty())
 			{
-				memoHdr = staticGeom + norm16Defines;
+				memoHdr = staticGeom + norm16Defines + inCodeScaleDef;
 				memoHdr += VpvGpu::DefineInt("TD_MEMO_COMPACT", compactBands ? 1 : 0);
 				memoHdr += VpvGpu::DefineInt("TD_MEMO_IS_HALF", memoIsHalf ? 1 : 0);
 				memoHdr += VpvGpu::DefineInt("TD_MEMO_FULL_D3", memoFullD3 ? 1 : 0);
@@ -1370,7 +1376,7 @@ namespace Gpu
 				memoHdr += Shaders::kPass1BandFromMemoHeader;
 			}
 
-			pl_shader_var rectAllV[8] = {
+			pl_shader_var rectAllV[9] = {
 				VpvGpu::Var("u_ax0", &uAx0),
 				VpvGpu::Var("u_ay0", &uAy0),
 				VpvGpu::Var("u_ax1", &uAx1),
@@ -1378,8 +1384,10 @@ namespace Gpu
 				VpvGpu::Var("u_hax0", &uHAx0),
 				VpvGpu::Var("u_hay0", &uHAy0),
 				VpvGpu::Var("u_hax1", &uHAx1),
-				VpvGpu::Var("u_hay1", &uHAy1)
+				VpvGpu::Var("u_hay1", &uHAy1),
+				VpvGpu::Var("u_in_code_scale", &uInCodeScale)
 			};
+			const int nMemoV = useInCodeScale ? 9 : 8;
 			bool memoOk = false;
 			if (!compactBands)
 			{
@@ -1389,7 +1397,7 @@ namespace Gpu
 					VpvGpu::Storage("bands_out", sc.curBands)
 				};
 				memoOk = runPass("td_v2_p1_band_from_memo", memoHdr, Shaders::kPass1BandFromMemo,
-				                 dm, 3, rectAllV, 8, fullGx, fullGy, 16, 16, shmemMemo);
+				                 dm, 3, rectAllV, nMemoV, fullGx, fullGy, 16, 16, shmemMemo);
 			}
 			else
 			{
@@ -1400,7 +1408,7 @@ namespace Gpu
 					VpvGpu::Storage("bands_ld3_out", sc.curBandsLD3)
 				};
 				memoOk = runPass("td_v2_p1_band_from_memo", memoHdr, Shaders::kPass1BandFromMemo,
-				                 dm, 4, rectAllV, 8, fullGx, fullGy, 16, 16, shmemMemo);
+				                 dm, 4, rectAllV, nMemoV, fullGx, fullGy, 16, 16, shmemMemo);
 			}
 			if (!memoOk)
 			{
@@ -3094,7 +3102,7 @@ imageStore(dst_energy, p, vec4(lowG, rawRetG * gg, 0.0, 0.0));
 					const float uMaxBankPrec = (baseQuantVar > 1e-12)
 						? static_cast<float>(static_cast<double>(maxAgeBank) / baseQuantVar)
 						: 32.0f;
-					const bool kalmanUseDirectWarp = (effTopSigma > 0.0) && warpedValHoldsAnchorClean && (sc.warpedVal != nullptr);
+					const bool kalmanUseDirectWarp = ((effTopSigma > 0.0) || useNorm16Bands) && warpedValHoldsAnchorClean && (sc.warpedVal != nullptr);
 					std::string& kHdr = kalmanUseDirectWarp ? coreHeaderCache_.dpbKalmanDirectHdr : coreHeaderCache_.dpbKalmanHdr;
 					if (kHdr.empty())
 					{

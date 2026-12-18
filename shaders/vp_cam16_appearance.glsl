@@ -708,7 +708,7 @@ vec4 hook()
     // FIX1 SHOULD 3 + W23-C2-S3-L2: apx_knee is an SDR gamma fraction of diffuse white (0..0.5);
     // on PQ outputs convert via apx_gamma rather than ST.2084 ap_nits_from_pq so toe thresholds match.
     float luma = dot(lin, vec3(apm_10, apm_11, apm_12));
-    float knee_rel = apx_pq > 0.5 ? pow(max(apx_knee, 0.0), apx_gamma) : ap_to_rel(apx_knee);
+    float knee_rel = apx_pq > 0.5 ? (apx_knee > 0.0 ? pow(apx_knee, max(apx_gamma, 1e-6)) : 0.0) : ap_to_rel(apx_knee);
     float toe = apx_knee > 0.0 ? smoothstep(0.0, max(knee_rel, 1e-12), luma) : 1.0;
     float w = clamp(apx_strength, 0.0, 1.0) * toe;
 

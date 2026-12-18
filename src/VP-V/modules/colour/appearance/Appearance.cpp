@@ -463,6 +463,33 @@ namespace AppearanceStage
 		p.push_back({ names[9], s.flQuarter });
 	}
 
+	namespace
+	{
+		void ResolveRgbToXyz(const double candidate[9], double outToXyz[9], double outFromXyz[9])
+		{
+			bool finiteAll = true;
+			for (int i = 0; i < 9; ++i)
+				if (!std::isfinite(candidate[i]))
+					finiteAll = false;
+			double white[3] = { 0.0, 0.0, 0.0 };
+			if (finiteAll)
+				WhiteXyz(candidate, white);
+			const bool whiteValid = finiteAll &&
+				std::isfinite(white[0]) && std::isfinite(white[1]) && std::isfinite(white[2]) &&
+				white[0] > 1e-6 && white[1] > 1e-6 && white[2] > 1e-6;
+			if (whiteValid && DvMath::Invert(candidate, outFromXyz))
+			{
+				for (int i = 0; i < 9; ++i)
+					outToXyz[i] = candidate[i];
+				return;
+			}
+			const Inputs defIn;
+			for (int i = 0; i < 9; ++i)
+				outToXyz[i] = defIn.rgbToXyz[i];
+			DvMath::Invert(defIn.rgbToXyz, outFromXyz);
+		}
+	}
+
 	ParameterList ShaderParameters(const Cam16::Cam16Uniforms& u, const Inputs& in, double huntScale)
 	{
 		static const char* const ref[10] = { "apr_dc_r", "apr_dc_g", "apr_dc_b", "apr_fl", "apr_nbb", "apr_aw", "apr_cz", "apr_nc", "apr_t", "apr_flq" };
@@ -478,19 +505,14 @@ namespace AppearanceStage
 		p.push_back({ "apx_screen_nits", u.screenWhiteNits });
 		p.push_back({ "apx_ref_nits", u.referenceWhiteNits });
 		p.push_back({ "apx_pq", in.signalPq ? 1.0 : 0.0 });
-		p.push_back({ "apx_gamma", in.outputGamma });
+		p.push_back({ "apx_gamma", (std::isfinite(in.outputGamma) && in.outputGamma > 0.0) ? in.outputGamma : 2.4 });
 		p.push_back({ "apx_trc_kind", static_cast<double>(in.transferKind) });
-		p.push_back({ "apx_trc_param", in.transferParam });
-		p.push_back({ "apx_knee", (std::min)(0.5, (std::max)(0.0, in.toeKnee)) });   // FIX1 SHOULD 3: gamma_boost_knee, not a fixed 0
-		// NIT 1: publish a consistent invertible (apm_*, apn_*) matrix pair; fall back to BT.709 on singular primaries.
-		const Inputs defIn;
-		const double* toXyz = in.rgbToXyz;
-		double fromXyz[9];
-		if (!DvMath::Invert(in.rgbToXyz, fromXyz))
-		{
-			toXyz = defIn.rgbToXyz;
-			DvMath::Invert(defIn.rgbToXyz, fromXyz);
-		}
+		p.push_back({ "apx_trc_param", std::isfinite(in.transferParam) ? in.transferParam : 0.0 });
+		const double safeKnee = std::isfinite(in.toeKnee) ? (std::min)(0.5, (std::max)(0.0, in.toeKnee)) : 0.0;
+		p.push_back({ "apx_knee", safeKnee });   // FIX1 SHOULD 3: gamma_boost_knee, not a fixed 0
+		// NIT 1: publish a consistent invertible (apm_*, apn_*) matrix pair; fall back to BT.709 on singular/non-finite primaries.
+		double toXyz[9], fromXyz[9];
+		ResolveRgbToXyz(in.rgbToXyz, toXyz, fromXyz);
 		for (int i = 0; i < 9; ++i)
 			p.push_back({ mat[i], toXyz[i] });
 		for (int i = 0; i < 9; ++i)
@@ -545,13 +567,18 @@ namespace AppearanceStage
 		ui.screenSurround = d.room.surround;
 		ui.veilNits = d.room.veilNits;
 		ui.strength = in.strength;
-		WhiteXyz(in.rgbToXyz, ui.whiteXyz);   // FIX1 SHOULD 3: the output's own white
+		double effectiveToXyz[9], effectiveFromXyz[9];
+		ResolveRgbToXyz(in.rgbToXyz, effectiveToXyz, effectiveFromXyz);
+		WhiteXyz(effectiveToXyz, ui.whiteXyz);   // FIX1 SHOULD 3: matched to the resolved invertible apm_* matrix
 		const int wpCct = (in.honourL11 && in.l11Whitepoint > 0) ? DvFidelity::L11WhitepointCct(in.l11Whitepoint) : 0;
 		ui.hasReferenceWhiteXyz = wpCct > 0 && DvFidelity::L11WhitepointXyz(in.l11Whitepoint, ui.referenceWhiteXyz);
 		d.uniforms = Cam16::PackUniforms(ui);
-		d.huntGain = HuntChromaGain(ui, in.rgbToXyz);
+		d.huntGain = HuntChromaGain(ui, effectiveToXyz);
 		d.huntScale = HuntScale(in.trimApplied, in.trimSaturationGain, d.huntGain);
-		d.parameters = ShaderParameters(d.uniforms, in, d.huntScale);
+		Inputs effIn = in;
+		for (int i = 0; i < 9; ++i)
+			effIn.rgbToXyz[i] = effectiveToXyz[i];
+		d.parameters = ShaderParameters(d.uniforms, effIn, d.huntScale);
 		d.active = d.uniforms.strength > 0.0f;
 		static const char kStatusPrefix[] = "appearance on: ";
 		static const char kStatusUnmeasured[] = " (screen white not measured)";

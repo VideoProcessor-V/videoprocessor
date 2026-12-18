@@ -2431,7 +2431,7 @@ for (int idx = tid; idx < fTileN; idx += 256)
     int gy = baseY - TD_RAD_FINE + ty;
     int sx = validRect ? clamp(gx, xMin, xMax) : clamp(gx, 0, TD_W - 1);
     int sy = validRect ? clamp(gy, yMin, yMax) : clamp(gy, 0, TD_H - 1);
-    float sv = texelFetch(src_tex, ivec2(sx, sy), 0).x;
+    float sv = td_in_code(texelFetch(src_tex, ivec2(sx, sy), 0).x);
     td_sh_m0[ty][tx] = td_is_bad(sv) ? 0.0 : sv;
 }
 

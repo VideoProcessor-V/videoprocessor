@@ -995,7 +995,8 @@ namespace Gpu
 			const ActiveRect& active,
 			int sourceBits = 0,
 			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>* arena = nullptr,
-			double inputCodeScale = 1.0);
+			double inputCodeScale = 1.0,
+			bool inputCodeAffine = true);
 
 		void SetProtectedBandRingSeqs(const uint64_t* seqs, size_t count)
 		{
@@ -1158,6 +1159,8 @@ namespace Gpu
 			bool compact = false;
 			bool norm16 = false;
 			double topSigma = 0.0;
+			double inCodeScale = 1.0;
+			bool inCodeAffine = true;
 			bool boundInRender = false;
 			uint64_t lruTick = 0;
 			pl_tex fullTex = nullptr;

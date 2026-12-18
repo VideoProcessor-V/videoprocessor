@@ -725,8 +725,15 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 		raw->contract = GpuRgbUnpack::Contract(queued.state->videoFrameEncoding);
 		const int rangeOverride =
 			s->vpv.capture.sourceRangeOverride.load(std::memory_order_acquire);
+		const int fileNominal = meta.fileFrame
+			? meta.fileNominalRange
+			: FileFrameTiming::kNominalRangeUnknown;
+		const bool defaultFullRange =
+			(fileNominal == FileFrameTiming::kNominalRangeFull) ? true :
+			(fileNominal == FileFrameTiming::kNominalRangeLimited) ? false :
+			(raw->contract.sampleRange == VideoFrameSampleRange::FULL);
 		capture->rawFullRange = Vpv::Capture::ResolveRawFullRange(
-			raw->contract.sampleRange == VideoFrameSampleRange::FULL,
+			defaultFullRange,
 			rangeOverride);
 		capture->rawBt2020 = queued.state->colorspace == ColorSpace::BT_2020;
 		capture->rawBt601 = (queued.state->colorspace == ColorSpace::REC_601_525 ||

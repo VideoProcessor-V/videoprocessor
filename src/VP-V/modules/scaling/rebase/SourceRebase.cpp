@@ -791,19 +791,32 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 				const double pActY1 = static_cast<double>(actY1) * planeScaleY;
 				const double planeFx = static_cast<double>(w) / static_cast<double>(in->params.w);
 				const double planeFy = static_cast<double>(h) / static_cast<double>(in->params.h);
-				if (plane > 0 && (in->params.w != srcLumaW || in->params.h != srcLumaH))
+				if (plane > 0 && in->params.w < srcLumaW)
 				{
-					// Inward chroma bounds: exclude any chroma texel straddling a bar boundary.
-					inCropLo[0] = (std::max)(0, (std::min)(in->params.w - 1, static_cast<int>(std::ceil(pActX0 - 1e-4))));
-					inCropLo[1] = (std::max)(0, (std::min)(in->params.h - 1, static_cast<int>(std::ceil(pActY0 - 1e-4))));
-					inCropHi[0] = (std::max)(inCropLo[0], (std::min)(in->params.w - 1, static_cast<int>(std::floor(pActX1 + 1e-4)) - 1));
-					inCropHi[1] = (std::max)(inCropLo[1], (std::min)(in->params.h - 1, static_cast<int>(std::floor(pActY1 + 1e-4)) - 1));
+					int cLoX = 0, cHiX = in->params.w;
+					ChromaSiting::SubsampledActiveSpan(
+						static_cast<double>(actX0), static_cast<double>(actX1),
+						srcLumaW, in->params.w, static_cast<double>(source.planes[plane].shift_x), cLoX, cHiX);
+					inCropLo[0] = cLoX;
+					inCropHi[0] = (std::max)(cLoX, cHiX - 1);
 				}
 				else
 				{
 					inCropLo[0] = (std::max)(0, (std::min)(in->params.w - 1, static_cast<int>(std::floor(pActX0 + 1e-4))));
-					inCropLo[1] = (std::max)(0, (std::min)(in->params.h - 1, static_cast<int>(std::floor(pActY0 + 1e-4))));
 					inCropHi[0] = (std::max)(inCropLo[0], (std::min)(in->params.w - 1, static_cast<int>(std::ceil(pActX1 - 1e-4)) - 1));
+				}
+				if (plane > 0 && in->params.h < srcLumaH)
+				{
+					int cLoY = 0, cHiY = in->params.h;
+					ChromaSiting::SubsampledActiveSpan(
+						static_cast<double>(actY0), static_cast<double>(actY1),
+						srcLumaH, in->params.h, static_cast<double>(source.planes[plane].shift_y), cLoY, cHiY);
+					inCropLo[1] = cLoY;
+					inCropHi[1] = (std::max)(cLoY, cHiY - 1);
+				}
+				else
+				{
+					inCropLo[1] = (std::max)(0, (std::min)(in->params.h - 1, static_cast<int>(std::floor(pActY0 + 1e-4))));
 					inCropHi[1] = (std::max)(inCropLo[1], (std::min)(in->params.h - 1, static_cast<int>(std::ceil(pActY1 - 1e-4)) - 1));
 				}
 				outCropLo[0] = (std::max)(0, (std::min)(w - 1, static_cast<int>(std::floor(pActX0 * planeFx + 1e-4))));

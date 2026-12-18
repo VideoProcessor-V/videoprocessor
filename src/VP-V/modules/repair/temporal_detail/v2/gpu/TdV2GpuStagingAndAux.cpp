@@ -1159,7 +1159,8 @@ namespace Gpu
 		const ActiveRect& active,
 		int sourceBits,
 		VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>* arena,
-		double inputCodeScale)
+		double inputCodeScale,
+		bool inputCodeAffine)
 	{
 		if (gpu != nullptr && ownerGpu_ != nullptr && ownerGpu_ != gpu)
 			Release(nullptr);
@@ -1206,8 +1207,12 @@ namespace Gpu
 		const int wHalf = (w + 1) / 2;
 		const int hHalf = (h + 1) / 2;
 		const double effTop = ClampHBandTopSigma(cfg_.hBandTopSigma);
+		const bool useRingInScale = std::isfinite(inputCodeScale) && inputCodeScale > 0.0 && (std::fabs(inputCodeScale - 1.0) > 1e-9);
+		const float uRingInScale = useRingInScale ? static_cast<float>(inputCodeScale) : 1.0f;
+		const double effRingInScale = static_cast<double>(uRingInScale);
+		const bool effRingInAffine = useRingInScale ? inputCodeAffine : true;
 
-		// Fast path: already warm with matching geometry, sourceBits, active rect, topSigma, and band representation.
+		// Fast path: already warm with matching geometry, sourceBits, active rect, topSigma, bridge scale/affine, and band representation.
 		for (int i = 0; i < kBandRingSlots; ++i)
 		{
 			if (bandRing_[i].valid && bandRing_[i].srcTex == srcTex && bandRing_[i].seq == seq &&
@@ -1215,7 +1220,9 @@ namespace Gpu
 			    bandRing_[i].active.x0 == ar.x0 && bandRing_[i].active.y0 == ar.y0 &&
 			    bandRing_[i].active.x1 == ar.x1 && bandRing_[i].active.y1 == ar.y1 &&
 			    bandRing_[i].compact == compactBands && bandRing_[i].norm16 == useNorm16Bands &&
-			    std::fabs(bandRing_[i].topSigma - effTop) <= 1e-6)
+			    std::fabs(bandRing_[i].topSigma - effTop) <= 1e-6 &&
+			    std::fabs(bandRing_[i].inCodeScale - effRingInScale) <= 1e-6 &&
+			    bandRing_[i].inCodeAffine == effRingInAffine)
 			{
 				bandRing_[i].lruTick = ++bandRingTick_;
 				return true;
@@ -1245,7 +1252,9 @@ namespace Gpu
 			const bool shapeMismatch = (s.w != w || s.h != h || s.sourceBits != effBits ||
 			    s.active.x0 != ar.x0 || s.active.y0 != ar.y0 || s.active.x1 != ar.x1 || s.active.y1 != ar.y1 ||
 			    s.compact != compactBands || s.norm16 != useNorm16Bands ||
-			    std::fabs(s.topSigma - effTop) > 1e-6);
+			    std::fabs(s.topSigma - effTop) > 1e-6 ||
+			    std::fabs(s.inCodeScale - effRingInScale) > 1e-6 ||
+			    s.inCodeAffine != effRingInAffine);
 			const bool recycledTex = (s.srcTex == srcTex && s.seq != seq);
 			if (shapeMismatch || recycledTex)
 			{
@@ -1352,6 +1361,8 @@ namespace Gpu
 		slot.compact = compactBands;
 		slot.norm16 = useNorm16Bands;
 		slot.topSigma = ClampHBandTopSigma(cfg_.hBandTopSigma);
+		slot.inCodeScale = effRingInScale;
+		slot.inCodeAffine = effRingInAffine;
 		slot.lruTick = ++bandRingTick_;
 
 		// Reset non-finite flag for `pick` slot.
@@ -1413,9 +1424,9 @@ namespace Gpu
 				gpu, dispatch, paramSsboPool_, name, hdr, body, descs, nDescs, vars, nVars, gx, gy, shmem, bx, by);
 		};
 
-		const bool useRingInScale = std::isfinite(inputCodeScale) && inputCodeScale > 0.0 && (std::fabs(inputCodeScale - 1.0) > 1e-9);
-		const float uRingInScale = useRingInScale ? static_cast<float>(inputCodeScale) : 1.0f;
-		const std::string ringInScaleDef = useRingInScale ? VpvGpu::DefineInt("TD_IN_CODE_SCALE", 1) : std::string();
+		const std::string ringInScaleDef = useRingInScale
+			? (VpvGpu::DefineInt("TD_IN_CODE_SCALE", 1) + (!effRingInAffine ? VpvGpu::DefineInt("TD_IN_CODE_NO_ZERO", 1) : std::string()))
+			: std::string();
 
 		bool ok = false;
 		const double effRingTopSigma = ClampHBandTopSigma(cfg_.hBandTopSigma);

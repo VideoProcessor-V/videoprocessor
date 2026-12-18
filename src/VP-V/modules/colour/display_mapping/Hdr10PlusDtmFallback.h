@@ -25,6 +25,7 @@
 
 #include <VP-V/core/OnePole.h>
 #include <VP-V/core/lib/SceneDescriptor.h>
+#include <VP-V/modules/colour/display_mapping/DvMath.h>
 
 #include <cmath>
 #include <cstdint>
@@ -37,6 +38,47 @@ namespace Hdr10PlusDtmFallback
 	constexpr double kDefaultTauAttackSeconds = 0.05;  // Bloch's-law flash response (~50 ms)
 	constexpr double kDefaultTauReleaseSeconds = 1.5;  // perceptual dark adaptation (30 * tau_attack)
 	constexpr double kMaxSt2084LuminanceNits = 10000.0; // SMPTE ST 2084 ceiling (prevents float +Inf overflow)
+
+	// Converts Q6 analysis-axis luma stats (10-bit 0..1023 << 6 = 0..65472) into SMPTE ST 2084 nits.
+	// When VpvAnalysisLumaSource ran with sourceCodingFixes && !OriginalPathway(), full-range sources
+	// were already remapped into studio [64..940] (Q6 [4096..60160]) before P4 accumulation, so
+	// p4InStudioDomain must be true regardless of renderImage.repr.levels; uses exact maxCodeQ6 / 65472.0
+	// on the same kAxisQ6Max scale as SourceStats::NormalisedMean so uniform frames never violate peak >= avg.
+	inline void MeasureNitsFromP4Codes(
+		uint32_t maxCodeQ6,
+		uint32_t hiBin,
+		bool hasNonZeroHist,
+		double meanNorm,
+		bool p4InStudioDomain,
+		double& outPeakNits,
+		double& outAvgNits)
+	{
+		constexpr double kAxisMax = 1023.0;
+		constexpr double kAxisQ6Max = 65472.0; // 1023u << 6 (Vpv::AnalysisDomain::kAxisQ6Max)
+		constexpr double kStudioLo10 = 64.0;
+		constexpr double kStudioSpan10 = 940.0 - 64.0;
+		const double loCode = p4InStudioDomain ? (kStudioLo10 / kAxisMax) : 0.0;
+		const double spanCode = p4InStudioDomain ? (kStudioSpan10 / kAxisMax) : 1.0;
+		const auto codeToPq = [loCode, spanCode](double normAxis) {
+			if (!std::isfinite(normAxis))
+				return 0.0;
+			const double v = (normAxis - loCode) / spanCode;
+			return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+		};
+		double peakNorm = 0.0;
+		if (maxCodeQ6 > 0u)
+		{
+			const double raw = static_cast<double>(maxCodeQ6) / kAxisQ6Max;
+			peakNorm = raw > 1.0 ? 1.0 : raw;
+		}
+		else if (hasNonZeroHist)
+		{
+			const double raw = static_cast<double>(hiBin) / kAxisMax;
+			peakNorm = raw > 1.0 ? 1.0 : raw;
+		}
+		outPeakNits = DvMath::NitsFromPq(codeToPq(peakNorm));
+		outAvgNits = DvMath::NitsFromPq(codeToPq(meanNorm));
+	}
 
 	struct Params
 	{

@@ -467,21 +467,23 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                 if (VpSkeleton::SceneRecordReader::AcquireSourceStatsForOwner(&h, sourceSequence, p4Stats, nullptr) &&
                     p4Stats.pixelCount > 0u)
                 {
-                    const bool limitedRange = pl_color_levels_guess(&renderImage.repr) != PL_COLOR_LEVELS_FULL;
-                    const double loCode = limitedRange ? (64.0 / 1023.0) : 0.0;
-                    const double spanCode = limitedRange ? ((940.0 - 64.0) / 1023.0) : 1.0;
-                    const auto codeToPq = [loCode, spanCode](double norm16) {
-                        const double v = (norm16 - loCode) / spanCode;
-                        return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
-                    };
+                    const bool p4InStudioDomain =
+                        (h.vpvSettings.sourceCodingFixes && !h.pipelineSlots.OriginalPathway()) ||
+                        (pl_color_levels_guess(&renderImage.repr) != PL_COLOR_LEVELS_FULL);
                     uint32_t hiBin = 0;
+                    bool hasNonZeroHist = false;
                     for (uint32_t b = 0; b < VpUnit::SourceStats::kHistBins; ++b)
+                    {
                         if (p4Stats.hist[b] > 0u)
+                        {
                             hiBin = b;
-                    const double hiNorm = (static_cast<double>(hiBin) + 0.5) / static_cast<double>(VpUnit::SourceStats::kHistBins);
+                            hasNonZeroHist = true;
+                        }
+                    }
                     const double meanNorm = VpUnit::SourceStats::NormalisedMean(p4Stats);
-                    measuredPeakNits = DvMath::NitsFromPq(codeToPq(hiNorm));
-                    measuredAvgNits = DvMath::NitsFromPq(codeToPq(meanNorm));
+                    Hdr10PlusDtmFallback::MeasureNitsFromP4Codes(
+                        p4Stats.maxCode, hiBin, hasNonZeroHist, meanNorm, p4InStudioDomain,
+                        measuredPeakNits, measuredAvgNits);
                 }
                 else if (state.hdrData)
                 {

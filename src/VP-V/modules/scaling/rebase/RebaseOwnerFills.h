@@ -70,6 +70,8 @@ namespace VpRebase
 			uint64_t aSequence = 0;      // current A sequence (defaults to seq - 1 on standalone Acquire)
 			void* lumaTex = nullptr;     // opaque pl_tex from Acquire(kP13SourceRing, seq, Gpu, plane 1)
 			void* chromaTex = nullptr;   // opaque pl_tex from Acquire(kP13SourceRing, seq, Gpu, plane 2)
+			const void* lumaFacts = nullptr;   // const Vpv::Capture::SourcePlaneSet* from SourcePlanes::FactsOf(rLuma)
+			const void* chromaFacts = nullptr; // const Vpv::Capture::SourcePlaneSet* from SourcePlanes::FactsOf(rChroma)
 			Decision decision;           // from Acquire(kP0RebaseDecision, seq, Cpu)
 			// H-02: deferred optional P3 acquisition invoked ONLY by stateful entrance stages AFTER FieldAhead succeeds.
 			std::function<void*(uint64_t)> acquireP3;

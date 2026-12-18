@@ -233,22 +233,34 @@ vec4 htot = reduce4(hacc);
 if (li == 0u) {
     float n = max(tot.z, 1.0);
     float hn = max(htot.z, 1.0);
+    float e1_tile = tot.x / n;
+    float e2_tile = tot.y / n;
     float hm = htot.x / hn;
     float mean_l = shift + hm;
-    float spread = sqrt(max(htot.y / hn - hm * hm, 0.0));
-    imageStore(stats_out, blk, vec4(tot.x / n, tot.y / n, mean_l, spread));
+    float var_l = htot.y / hn - hm * hm;
+    bool e_ok = all(notEqual(floatBitsToUint(vec2(e1_tile, e2_tile)) & uvec2(0x7f800000u), uvec2(0x7f800000u)));
+    bool l_ok = ((floatBitsToUint(mean_l) & 0x7f800000u) != 0x7f800000u) && ((floatBitsToUint(var_l) & 0x7f800000u) != 0x7f800000u);
+    if (!e_ok) { e1_tile = 0.0; e2_tile = 0.0; }
+    if (!l_ok) { mean_l = 0.0; var_l = 0.0; }
+    float spread = sqrt(max(var_l, 0.0));
+    imageStore(stats_out, blk, vec4(e1_tile, e2_tile, mean_l, spread));
     float u = tot.w / n;
     float change = 0.0;
     float w = 1.0;
-    float measurable = 1.0;
+    float measurable = (e_ok && l_ok) ? 1.0 : 0.0;
 #ifdef PREV
     vec4 pv = texelFetch(prev_stats, blk, 0);
-    change = max(abs(mean_l - pv.z), abs(spread - pv.w));
-    // A tile whose band energy jumped (either way) since the previous frame shows new content
-    // (an edge moving in, a flash): left out of the frame's energy.
-    float en = (tot.x + tot.y) / n, ep = pv.x + pv.y;
-    if (en > energy_jump * ep || ep > energy_jump * en)
+    bool pv_ok = all(notEqual(floatBitsToUint(pv) & uvec4(0x7f800000u), uvec4(0x7f800000u)));
+    if (pv_ok && l_ok) {
+        change = max(abs(mean_l - pv.z), abs(spread - pv.w));
+        // A tile whose band energy jumped (either way) since the previous frame shows new content
+        // (an edge moving in, a flash): left out of the frame's energy.
+        float en = e1_tile + e2_tile, ep = pv.x + pv.y;
+        if (!e_ok || en > energy_jump * ep || ep > energy_jump * en)
+            measurable = 0.0;
+    } else {
         measurable = 0.0;
+    }
 #endif
 #ifdef FIELD
     w = 1.0 - smoothstep(0.0, untrusted_share, u);
@@ -293,9 +305,17 @@ vec4 reduce4(vec4 v)
     }
     return vec4(rd[0], rd[1], rd[2], rd[3]);
 }
+bool dp_is_finite(float x)
+{
+    return (floatBitsToUint(x) & 0x7f800000u) != 0x7f800000u;
+}
+bool dp_is_finite2(vec2 v)
+{
+    return all(notEqual(floatBitsToUint(v) & uvec2(0x7f800000u), uvec2(0x7f800000u)));
+}
 float gain_law(float r, float e, float lim)
 {
-    if (!(e > 0.0))
+    if (!dp_is_finite(r) || !dp_is_finite(e) || !(e > 0.0))
         return 1.0;
     float q = r / e;
     if (q <= 1.0 + dead_zone)
@@ -313,30 +333,38 @@ for (int i = int(li); i < n; i += 256) {
     ivec2 t = ivec2(i % nt.x, i / nt.x);
     vec4 s = texelFetch(stats_in, t, 0);
     vec4 b = texelFetch(weight_in, t, 0);
-    if (s.x + s.y >= floor_energy && b.x >= 0.5 && b.w > 0.5)
+    bool s_xy_ok = dp_is_finite2(s.xy) && dp_is_finite(s.x + s.y);
+    if (s_xy_ok && s.x + s.y >= floor_energy && b.x >= 0.5 && b.w > 0.5)
         a1 += vec4(s.x, s.y, 1.0, 0.0);
-    if (b.w > -0.5)
+    if (b.w > -0.5 && dp_is_finite(s.z))
         a2 += vec4(s.z, 0.0, 0.0, 1.0);
 }
 vec4 t1 = reduce4(a1);
 vec4 t2 = reduce4(a2);
-float m1 = t1.x / max(t1.z, 1.0), m2 = t1.y / max(t1.z, 1.0);
+float m1 = dp_is_finite(t1.x) ? (t1.x / max(t1.z, 1.0)) : 0.0;
+float m2 = dp_is_finite(t1.y) ? (t1.y / max(t1.z, 1.0)) : 0.0;
 vec4 a3 = vec4(0.0);
 for (int i = int(li); i < n; i += 256) {
     ivec2 t = ivec2(i % nt.x, i / nt.x);
     vec4 s = texelFetch(stats_in, t, 0);
     vec4 b = texelFetch(weight_in, t, 0);
-    if (s.x + s.y >= floor_energy && b.x >= 0.5 && b.w > 0.5)
-        a3 += vec4(min(s.x, winsorise * m1), min(s.y, winsorise * m2), 0.0, 0.0);
+    bool s_xy_ok = dp_is_finite2(s.xy) && dp_is_finite(s.x + s.y);
+    if (s_xy_ok && s.x + s.y >= floor_energy && b.x >= 0.5 && b.w > 0.5) {
+        float wx = dp_is_finite(winsorise * m1) ? min(s.x, winsorise * m1) : s.x;
+        float wy = dp_is_finite(winsorise * m2) ? min(s.y, winsorise * m2) : s.y;
+        a3 += vec4(wx, wy, 0.0, 0.0);
+    }
 }
 vec4 t3 = reduce4(a3);
 if (li == 0u) {
-    bool measured = t1.z > 0.0;
+    bool measured = t1.z > 0.0 && dp_is_finite2(t3.xy);
     float e1 = measured ? t3.x / t1.z : 0.0;
     float e2 = measured ? t3.y / t1.z : 0.0;
-    float my = t2.x / max(t2.w, 1.0);
+    if (!dp_is_finite2(vec2(e1, e2))) { e1 = 0.0; e2 = 0.0; measured = false; }
+    float my = dp_is_finite(t2.x) ? (t2.x / max(t2.w, 1.0)) : 0.0;
+    if (!dp_is_finite(my)) my = 0.0;
 #ifdef AHEAD
-    imageStore(ring, ivec2(RING + 1, 0), vec4(e1, e2, my, 1.0));
+    imageStore(ring, ivec2(RING + 1, 0), vec4(e1, e2, my, measured ? 1.0 : 0.0));
 #else
     // The cut verdict is the shared judge's (scene_restart, from the P4 scene group); no private judge here. A fade is no
     // restart (U7 v3 partial reset): a reference of age j is scaled by the product of the fade keeps squared (e holds energies)
@@ -347,22 +375,26 @@ if (li == 0u) {
     vec2 r = e;
     if (!restart) {
         float dec = 1.0;
-        float kp = fade_keep2;   // the keep2 of the frame after the reference (this frame first)
+        float kp = dp_is_finite(fade_keep2) ? fade_keep2 : 1.0;   // the keep2 of the frame after the reference (this frame first)
         for (int j = 1; j <= n_use; j++) {
             vec4 s = imageLoad(ring, ivec2((cur + RING - j) % RING, 0));
             dec *= decay * kp;
-            if (s.w < 0.5)
+            if (!dp_is_finite(s.w) || s.w < 0.5)
                 break;
-            r = max(r, s.xy * dec);
+            if (dp_is_finite2(s.xy) && dp_is_finite(dec))
+                r = max(r, s.xy * dec);
             if (s.w > 1.5)
                 break;
-            kp = imageLoad(ring, ivec2((cur + RING - j) % RING, 1)).x;   // that slot's own keep2, for the next older reference
+            float nextKp = imageLoad(ring, ivec2((cur + RING - j) % RING, 1)).x;   // that slot's own keep2, for the next older reference
+            kp = dp_is_finite(nextKp) ? nextKp : 1.0;
         }
         if (ahead_valid > 0) {
             vec4 a = imageLoad(ring, ivec2(RING + 1, 0));
-            float ra = (a.x + a.y) / max(e1 + e2, 1e-20);
-            if (ra <= ahead_ratio && ra * ahead_ratio >= 1.0)
-                r = max(r, a.xy * decay * ahead_keep2);
+            if (dp_is_finite(a.w) && a.w >= 0.5 && dp_is_finite2(a.xy) && dp_is_finite(a.x + a.y)) {
+                float ra = (a.x + a.y) / max(e1 + e2, 1e-20);
+                if (dp_is_finite(ra) && ra <= ahead_ratio && ra * ahead_ratio >= 1.0)
+                    r = max(r, a.xy * decay * ahead_keep2);
+            }
         }
     }
     vec2 g = vec2(1.0);
@@ -765,20 +797,32 @@ if (li == 0u) {
     float n = float(tn.x * tn.y);
     float hn = float(hn2.x * hn2.y);
 #endif
+    float e1_tile = tot.x / n;
+    float e2_tile = tot.y / n;
     float hm = htot.x / hn;
     float mean_l = shift + hm;
-    float spread = sqrt(max(htot.y / hn - hm * hm, 0.0));
-    imageStore(stats_out, blk, vec4(tot.x / n, tot.y / n, mean_l, spread));
+    float var_l = htot.y / hn - hm * hm;
+    bool e_ok = all(notEqual(floatBitsToUint(vec2(e1_tile, e2_tile)) & uvec2(0x7f800000u), uvec2(0x7f800000u)));
+    bool l_ok = ((floatBitsToUint(mean_l) & 0x7f800000u) != 0x7f800000u) && ((floatBitsToUint(var_l) & 0x7f800000u) != 0x7f800000u);
+    if (!e_ok) { e1_tile = 0.0; e2_tile = 0.0; }
+    if (!l_ok) { mean_l = 0.0; var_l = 0.0; }
+    float spread = sqrt(max(var_l, 0.0));
+    imageStore(stats_out, blk, vec4(e1_tile, e2_tile, mean_l, spread));
     float u = tot.w / n;
     float change = 0.0;
     float w = 1.0;
-    float measurable = 1.0;
+    float measurable = (e_ok && l_ok) ? 1.0 : 0.0;
 #ifdef PREV
     vec4 pv = texelFetch(prev_stats, blk, 0);
-    change = max(abs(mean_l - pv.z), abs(spread - pv.w));
-    float en = (tot.x + tot.y) / n, ep = pv.x + pv.y;
-    if (en > energy_jump * ep || ep > energy_jump * en)
+    bool pv_ok = all(notEqual(floatBitsToUint(pv) & uvec4(0x7f800000u), uvec4(0x7f800000u)));
+    if (pv_ok && l_ok) {
+        change = max(abs(mean_l - pv.z), abs(spread - pv.w));
+        float en = e1_tile + e2_tile, ep = pv.x + pv.y;
+        if (!e_ok || en > energy_jump * ep || ep > energy_jump * en)
+            measurable = 0.0;
+    } else {
         measurable = 0.0;
+    }
 #endif
 #ifdef FIELD
     w = 1.0 - smoothstep(0.0, untrusted_share, u);
@@ -871,7 +915,10 @@ if (li == 0u) {
 #endif
     float hm = sm[256] / hn;
     float mean_l = shift + hm;
-    float spread = sqrt(max(sm[512] / hn - hm * hm, 0.0));
+    float var_l = sm[512] / hn - hm * hm;
+    bool l_ok = ((floatBitsToUint(mean_l) & 0x7f800000u) != 0x7f800000u) && ((floatBitsToUint(var_l) & 0x7f800000u) != 0x7f800000u);
+    if (!l_ok) { mean_l = 0.0; var_l = 0.0; }
+    float spread = sqrt(max(var_l, 0.0));
     float u = sm[0] / n;
 #else
 load_low(qb, hi, hhi);
@@ -908,7 +955,10 @@ if (li == 0u) {
     float hn = max(htot.z, 1.0);
     float hm = htot.x / hn;
     float mean_l = shift + hm;
-    float spread = sqrt(max(htot.y / hn - hm * hm, 0.0));
+    float var_l = htot.y / hn - hm * hm;
+    bool l_ok = ((floatBitsToUint(mean_l) & 0x7f800000u) != 0x7f800000u) && ((floatBitsToUint(var_l) & 0x7f800000u) != 0x7f800000u);
+    if (!l_ok) { mean_l = 0.0; var_l = 0.0; }
+    float spread = sqrt(max(var_l, 0.0));
     float u = tot.w / n;
 #endif
     ivec2 t0 = origin;
@@ -941,16 +991,23 @@ if (li == 0u) {
         }
     }
     vec2 e12 = a_acc > 0.0 ? (e_acc / a_acc) * p11_code_scale2 : vec2(0.0);
+    bool e_ok = all(notEqual(floatBitsToUint(e12) & uvec2(0x7f800000u), uvec2(0x7f800000u)));
+    if (!e_ok) e12 = vec2(0.0);
     imageStore(stats_out, blk, vec4(e12.x, e12.y, mean_l, spread));
     float change = 0.0;
     float w = 1.0;
-    float measurable = 1.0;
+    float measurable = (e_ok && l_ok) ? 1.0 : 0.0;
 #ifdef PREV
     vec4 pv = texelFetch(prev_stats, blk, 0);
-    change = max(abs(mean_l - pv.z), abs(spread - pv.w));
-    float en = e12.x + e12.y, ep = pv.x + pv.y;
-    if (en > energy_jump * ep || ep > energy_jump * en)
+    bool pv_ok = all(notEqual(floatBitsToUint(pv) & uvec4(0x7f800000u), uvec4(0x7f800000u)));
+    if (pv_ok && l_ok) {
+        change = max(abs(mean_l - pv.z), abs(spread - pv.w));
+        float en = e12.x + e12.y, ep = pv.x + pv.y;
+        if (!e_ok || en > energy_jump * ep || ep > energy_jump * en)
+            measurable = 0.0;
+    } else {
         measurable = 0.0;
+    }
 #endif
 #ifdef FIELD
     w = 1.0 - smoothstep(0.0, untrusted_share, u);

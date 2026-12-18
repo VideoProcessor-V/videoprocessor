@@ -210,7 +210,11 @@ namespace DolbyVisionTrims
 	{
 		double L[3];
 		for (int c = 0; c < 3; ++c)
+		{
+			if (!std::isfinite(rgb[c]))
+				rgb[c] = 0.0;
 			L[c] = ToNits(rgb[c], s);
+		}
 		const double Y = s.kr * L[0] + s.kg * L[1] + s.kb * L[2];
 		if (!(Y > 0.0))
 			return;
@@ -726,6 +730,9 @@ namespace DvTrimSelection
 
 	void ApplyPixel(double rgb[3], const ExtParams& p, const Signal& s, bool wtwExcessGamutCap)
 	{
+		for (int c = 0; c < 3; ++c)
+			if (!std::isfinite(rgb[c]))
+				rgb[c] = 0.0;
 		if (ExtrasNeutral(p))
 		{
 			DolbyVisionTrims::ApplyPixel(rgb, p.base, s, wtwExcessGamutCap);
@@ -1081,12 +1088,18 @@ namespace DvDolbyStyle
 		const DolbyVisionTrims::Signal& s = is.signal;
 		double L[3];
 		for (int c = 0; c < 3; ++c)
-			L[c] = DolbyVisionTrims::ToNits(rgb[c], s);
-		if (coneSpaceExtendedCarry && (L[0] < 0.0 || L[1] < 0.0 || L[2] < 0.0))
 		{
-			const double lin[3] = { L[0] / 10000.0, L[1] / 10000.0, L[2] / 10000.0 };
-			double lms[3], lmsPos[3], lmsCarry[3];
-			Mul(is.toLms, lin, lms);
+			if (!std::isfinite(rgb[c]))
+				rgb[c] = 0.0;
+			L[c] = DolbyVisionTrims::ToNits(rgb[c], s);
+		}
+		const double lin[3] = { L[0] / 10000.0, L[1] / 10000.0, L[2] / 10000.0 };
+		double lms[3];
+		Mul(is.toLms, lin, lms);
+		if (coneSpaceExtendedCarry &&
+			(L[0] < 0.0 || L[1] < 0.0 || L[2] < 0.0 || lms[0] < 0.0 || lms[1] < 0.0 || lms[2] < 0.0))
+		{
+			double lmsPos[3], lmsCarry[3];
 			for (int k = 0; k < 3; ++k)
 			{
 				lmsPos[k] = lms[k] > 0.0 ? lms[k] : 0.0;

@@ -63,19 +63,38 @@ namespace LedDrive
 			return DvMath::PqFromNits(clamped);
 		}
 
-		double HlgToNits(double x)
+		// ITU-R BT.2100-2 Table 5 Note 5f system gamma + libplacebo pl_signal_black lift:
+		// gamma = 1.2 * 1.111^log2(L_W / 1000), reducing identically to 1.2 at L_W = 1000 nits.
+		void HlgSystemParams(double black, double white, double& outPeak, double& outGamma, double& outBeta)
 		{
-			const double a = 0.17883277, b = 0.28466892, c = 0.55991073;
-			const double scene = x <= 0.5 ? x * x / 3.0 : (std::exp((x - c) / a) + b) / 12.0;
-			return 1000.0 * std::pow(scene, 1.2);
+			outPeak = (std::isfinite(white) && white > 1e-6) ? white : static_cast<double>(PL_COLOR_HLG_PEAK);
+			outGamma = 1.2 * std::pow(1.111, std::log2(std::max(outPeak, 1.0) / static_cast<double>(PL_COLOR_HLG_PEAK)));
+			const double sigBlack = (std::isfinite(black) && black > static_cast<double>(PL_COLOR_HDR_BLACK)) ? black : 0.0;
+			outBeta = (sigBlack > 0.0 && sigBlack < outPeak)
+				? std::sqrt(3.0 * std::pow(sigBlack / outPeak, 1.0 / outGamma))
+				: 0.0;
 		}
 
-		// Exact inverse of HlgToNits (ITU-R BT.2100 / ARIB STD-B67, 1000-nit reference display, gamma = 1.2).
-		double NitsToHlg(double nits)
+		double HlgToNits(double x, double black, double white)
 		{
 			const double a = 0.17883277, b = 0.28466892, c = 0.55991073;
-			const double scene = std::pow(std::max(0.0, std::min(nits / 1000.0, 1.0)), 1.0 / 1.2);
-			return scene <= 1.0 / 12.0 ? std::sqrt(3.0 * scene) : a * std::log(12.0 * scene - b) + c;
+			double peak = 1000.0, gamma = 1.2, beta = 0.0;
+			HlgSystemParams(black, white, peak, gamma, beta);
+			const double xb = (1.0 - beta) * std::max(x, 0.0) + beta;
+			const double scene = xb <= 0.5 ? (xb * xb / 3.0) : ((std::exp((xb - c) / a) + b) / 12.0);
+			return peak * std::pow(std::max(scene, 0.0), gamma);
+		}
+
+		// Exact inverse of HlgToNits for arbitrary (black, white) display bounds (ITU-R BT.2100 Note 5f).
+		double NitsToHlg(double nits, double black, double white)
+		{
+			const double a = 0.17883277, b = 0.28466892, c = 0.55991073;
+			double peak = 1000.0, gamma = 1.2, beta = 0.0;
+			HlgSystemParams(black, white, peak, gamma, beta);
+			const double norm = !(nits > 0.0) ? 0.0 : std::min(nits / peak, 1.0);
+			const double scene = std::pow(norm, 1.0 / gamma);
+			const double raw = scene <= (1.0 / 12.0) ? std::sqrt(3.0 * scene) : (a * std::log(12.0 * scene - b) + c);
+			return beta < (1.0 - 1e-9) ? std::max(0.0, std::min((raw - beta) / (1.0 - beta), 1.0)) : 0.0;
 		}
 
 		// Nits back to the target signal, the inverse of the transfer functions above.
@@ -84,7 +103,7 @@ namespace LedDrive
 			if (transfer == PL_COLOR_TRC_PQ)
 				return NitsToPq(nits);
 			if (transfer == PL_COLOR_TRC_HLG)
-				return NitsToHlg(nits);
+				return NitsToHlg(nits, black, white);
 			if (transfer == PL_COLOR_TRC_BT_1886)
 			{
 				const double lw = std::pow(std::max(white, 0.0), 1.0 / 2.4), lb = std::pow(std::max(black, 0.0), 1.0 / 2.4);
@@ -98,23 +117,80 @@ namespace LedDrive
 			return std::pow(v, 1.0 / GammaOf(transfer));
 		}
 
+		float LegacyToneMapParam(const pl_color_map_params* colorMap)
+		{
+			if (!colorMap)
+				return 0.0f;
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4996)
+#elif defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+			const float p = colorMap->tone_mapping_param;
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#elif defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+			return std::isfinite(p) ? p : 0.0f;
+		}
+
+		void SetLegacyToneMapParam(pl_tone_map_params& toneMap, float param)
+		{
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4996)
+#elif defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+			toneMap.param = param;
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#elif defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+		}
+
 		void Infer(const pl_color_space& sourceIn, const pl_color_space& targetIn,
-			pl_color_space& source, pl_color_space& target, float range[4])
+			const pl_color_map_params* colorMap,
+			pl_color_space& source, pl_color_space& target,
+			float range[4], float& outInputAvg, float srcEotfRange[2])
 		{
 			source = sourceIn;
 			target = targetIn;
 			pl_color_space_infer_map(&source, &target);
-			pl_nominal_luma_params luma{};
-			luma.metadata = PL_HDR_METADATA_ANY;
-			luma.scaling = PL_HDR_NITS;
-			luma.color = &source;
-			luma.out_min = &range[0];
-			luma.out_max = &range[1];
-			pl_color_space_nominal_luma_ex(&luma);
-			luma.color = &target;
-			luma.out_min = &range[2];
-			luma.out_max = &range[3];
-			pl_color_space_nominal_luma_ex(&luma);
+
+			// Tone-map nominal bounds follow pl_shader_color_map_ex: source uses colorMap->metadata
+			// (with out_avg populated for scene_avg / DV L1 avg_pq_y), target uses PL_HDR_METADATA_HDR10.
+			pl_nominal_luma_params srcLuma{};
+			srcLuma.metadata = colorMap ? colorMap->metadata : PL_HDR_METADATA_ANY;
+			srcLuma.scaling = PL_HDR_NITS;
+			srcLuma.color = &source;
+			srcLuma.out_min = &range[0];
+			srcLuma.out_max = &range[1];
+			outInputAvg = 0.0f;
+			srcLuma.out_avg = &outInputAvg;
+			pl_color_space_nominal_luma_ex(&srcLuma);
+
+			// EOTF nominal bounds follow pl_color_linearize (PL_HDR_METADATA_HDR10 static mastering bounds).
+			pl_nominal_luma_params srcEotf{};
+			srcEotf.metadata = PL_HDR_METADATA_HDR10;
+			srcEotf.scaling = PL_HDR_NITS;
+			srcEotf.color = &source;
+			srcEotf.out_min = &srcEotfRange[0];
+			srcEotf.out_max = &srcEotfRange[1];
+			pl_color_space_nominal_luma_ex(&srcEotf);
+
+			pl_nominal_luma_params dstLuma{};
+			dstLuma.metadata = PL_HDR_METADATA_HDR10;
+			dstLuma.scaling = PL_HDR_NITS;
+			dstLuma.color = &target;
+			dstLuma.out_min = &range[2];
+			dstLuma.out_max = &range[3];
+			pl_color_space_nominal_luma_ex(&dstLuma);
 		}
 
 		void Hash(uint64_t& hash, const void* data, size_t size)
@@ -156,15 +232,19 @@ namespace LedDrive
 	{
 		pl_color_space source{}, target{};
 		float range[4] = {};
-		Infer(sourceIn, targetIn, source, target, range);
+		float inputAvg = 0.0f;
+		float srcEotfRange[2] = {};
+		Infer(sourceIn, targetIn, colorMap, source, target, range, inputAvg, srcEotfRange);
 		pl_tone_map_params toneMap{};
 		toneMap.function = colorMap && colorMap->tone_mapping_function ?
 			colorMap->tone_mapping_function : &pl_tone_map_spline;
 		toneMap.constants = colorMap ? colorMap->tone_constants : pl_color_map_default_params.tone_constants;
+		SetLegacyToneMapParam(toneMap, LegacyToneMapParam(colorMap));
 		toneMap.input_scaling = PL_HDR_NITS;
 		toneMap.output_scaling = PL_HDR_NITS;
 		toneMap.input_min = range[0];
 		toneMap.input_max = range[1];
+		toneMap.input_avg = inputAvg;
 		toneMap.output_min = range[2];
 		toneMap.output_max = range[3];
 		toneMap.hdr = source.hdr;
@@ -177,8 +257,8 @@ namespace LedDrive
 			const double x = static_cast<double>(i) / (RAW_TRANSFER_SIZE - 1);
 			double nits;
 			if (source.transfer == PL_COLOR_TRC_PQ) nits = PqToNits(x);
-			else if (source.transfer == PL_COLOR_TRC_HLG) nits = HlgToNits(x);
-			else nits = SdrToNits(source.transfer, x, range[0], range[1]);
+			else if (source.transfer == PL_COLOR_TRC_HLG) nits = HlgToNits(x, srcEotfRange[0], srcEotfRange[1]);
+			else nits = SdrToNits(source.transfer, x, srcEotfRange[0], srcEotfRange[1]);
 			const double mapped = noop ? nits : pl_tone_map_sample(static_cast<float>(nits), &toneMap);
 			transfer[i] = static_cast<float>(NitsToSignal(target.transfer, mapped, range[2], range[3]));
 		}
@@ -190,14 +270,22 @@ namespace LedDrive
 	{
 		pl_color_space source{}, target{};
 		float range[4] = {};
-		Infer(sourceIn, targetIn, source, target, range);
+		float inputAvg = 0.0f;
+		float srcEotfRange[2] = {};
+		Infer(sourceIn, targetIn, colorMap, source, target, range, inputAvg, srcEotfRange);
 		uint64_t hash = 14695981039346656037ull;
 		const int transfers[2] = { static_cast<int>(source.transfer), static_cast<int>(target.transfer) };
 		Hash(hash, transfers, sizeof(transfers));
 		Hash(hash, range, sizeof(range));
+		Hash(hash, &inputAvg, sizeof(inputAvg));
+		Hash(hash, srcEotfRange, sizeof(srcEotfRange));
 		HashHdrMetadata(hash, source.hdr);
 		const void* function = colorMap ? colorMap->tone_mapping_function : nullptr;
 		Hash(hash, &function, sizeof(function));
+		const int metaType = static_cast<int>(colorMap ? colorMap->metadata : PL_HDR_METADATA_ANY);
+		Hash(hash, &metaType, sizeof(metaType));
+		const float legacyParam = LegacyToneMapParam(colorMap);
+		Hash(hash, &legacyParam, sizeof(legacyParam));
 		if (colorMap) Hash(hash, &colorMap->tone_constants, sizeof(colorMap->tone_constants));
 		return hash;
 	}
@@ -208,15 +296,19 @@ namespace LedDrive
 		ToneCurveSamples out;
 		pl_color_space source{}, target{};
 		float range[4] = {};
-		Infer(sourceIn, targetIn, source, target, range);
+		float inputAvg = 0.0f;
+		float srcEotfRange[2] = {};
+		Infer(sourceIn, targetIn, colorMap, source, target, range, inputAvg, srcEotfRange);
 		pl_tone_map_params toneMap{};
 		toneMap.function = colorMap && colorMap->tone_mapping_function ?
 			colorMap->tone_mapping_function : &pl_tone_map_spline;
 		toneMap.constants = colorMap ? colorMap->tone_constants : pl_color_map_default_params.tone_constants;
+		SetLegacyToneMapParam(toneMap, LegacyToneMapParam(colorMap));
 		toneMap.input_scaling = PL_HDR_NITS;
 		toneMap.output_scaling = PL_HDR_NITS;
 		toneMap.input_min = range[0];
 		toneMap.input_max = range[1];
+		toneMap.input_avg = inputAvg;
 		toneMap.output_min = range[2];
 		toneMap.output_max = range[3];
 		toneMap.hdr = source.hdr;

@@ -31,6 +31,14 @@ namespace LedDrive
 		// rectangles of the hooked texture (pixels, right/bottom exclusive)
 		// left out of every statistic; an unused one is all zero.
 		const char* const MASK_HEADER = R"GLSL(
+float led_finite_01(float x)
+{
+    return (floatBitsToUint(x) & 0x7f800000u) != 0x7f800000u ? clamp(x, 0.0, 1.0) : 0.0;
+}
+vec3 led_finite_rgb01(vec3 v)
+{
+    return vec3(led_finite_01(v.r), led_finite_01(v.g), led_finite_01(v.b));
+}
 bool in_rect(vec2 p, vec4 m)
 {
     return p.x >= m.x && p.x < m.z && p.y >= m.y && p.y < m.w;
@@ -52,7 +60,7 @@ float block_mean(ivec2 b, ivec2 lo, ivec2 hi)
     for (int dy = 0; dy < 3; dy++)
         for (int dx = 0; dx < 3; dx++) {
             ivec2 p = clamp(origin + ivec2(dx, dy), lo, hi);
-            vec3 rgb = clamp(texelFetch(src, p, 0).rgb, vec3(0.0), vec3(1.0));
+            vec3 rgb = led_finite_rgb01(texelFetch(src, p, 0).rgb);
             if (boost != 1.0) {
                 vec3 boosted = pow(rgb, vec3(boost));
                 if (boost_knee > 0.0) {
@@ -72,6 +80,14 @@ shared uint s_max;
 )GLSL";
 
 		const char* const PEAK_HEADER = R"GLSL(
+float led_finite_01(float x)
+{
+    return (floatBitsToUint(x) & 0x7f800000u) != 0x7f800000u ? clamp(x, 0.0, 1.0) : 0.0;
+}
+vec3 led_finite_rgb01(vec3 v)
+{
+    return vec3(led_finite_01(v.r), led_finite_01(v.g), led_finite_01(v.b));
+}
 bool in_rect(vec2 p, vec4 m)
 {
     return p.x >= m.x && p.x < m.z && p.y >= m.y && p.y < m.w;
@@ -118,7 +134,9 @@ float grain_at(vec2 picture_px)
     vec2 s = src_crop.xy + u * src_crop.zw;
     ivec2 gs = textureSize(grain_map, 0);
     vec4 m = texelFetch(grain_map, clamp(ivec2(floor(s / max(grain_pitch, vec2(1.0)))), ivec2(0), gs - ivec2(1)), 0);
-    return m.g > 0.5 ? clamp((1.0 - m.r) / max(1.0 - grain_floor, 1e-3), 0.0, 1.0) : 0.0;
+    bool mg_ok = (floatBitsToUint(m.g) & 0x7f800000u) != 0x7f800000u && m.g > 0.5;
+    bool mr_ok = (floatBitsToUint(m.r) & 0x7f800000u) != 0x7f800000u;
+    return (mg_ok && mr_ok) ? clamp((1.0 - m.r) / max(1.0 - grain_floor, 1e-3), 0.0, 1.0) : 0.0;
 }
 )GLSL";
 
@@ -174,7 +192,7 @@ if (b.x < int(blocks.x) && b.y < int(blocks.y) && !masked(block_centre(b))) {
         hist_code = 16.0 + 219.0 * clamp(mix(mean, wide_mean, g), 0.0, 1.0);
     }
 #endif
-    atomicAdd(s_hist[min(int(hist_code), 255)], 1u);
+    atomicAdd(s_hist[clamp(int(hist_code), 0, 255)], 1u);
     atomicAdd(s_sum, scaled);
     atomicAdd(s_blocks, 1u);
 #ifndef FULL_PEAK
@@ -219,7 +237,7 @@ if (b.x < int(peak_boxes.x) && b.y < int(peak_boxes.y)) {
             if (wx <= 0.0 || masked(vec2(float(x), float(y)) + vec2(0.5)))
                 continue;
             ivec2 p = clamp(ivec2(x, y), ivec2(rect_px.xy), last);
-            vec3 rgb = clamp(texelFetch(src, p, 0).rgb, vec3(0.0), vec3(1.0));
+            vec3 rgb = led_finite_rgb01(texelFetch(src, p, 0).rgb);
             if (boost != 1.0) {
                 vec3 boosted = pow(rgb, vec3(boost));
                 if (boost_knee > 0.0) {

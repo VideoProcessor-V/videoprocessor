@@ -178,21 +178,26 @@ ivec2 td_coded_to_luma_cell(ivec2 cp)
 		// ---- PASS C0: Sited Reduction of Delivered YUV (RG32F) or RGB (RGBA32F) -> Coded Grid (RG32F) ----
 		// Skipped completely (0 dispatches) when deliveredFormat is YUV and codedSubsampling == deliveredSubsampling!
 		extern const char* const kPassChromaReduceHeader = R"GLSL(
-vec2 td_fetch_deliv_uv(ivec2 q)
+vec2 td_fetch_deliv_uv_checked(ivec2 q, out bvec2 outBad)
 {
 #if TD_REDUCE_FROM_RGB
     vec3 rgb = texelFetch(src_deliv, q, 0).xyz;
     if (td_is_bad(rgb.x) || td_is_bad(rgb.y) || td_is_bad(rgb.z))
+    {
+        outBad = bvec2(true, true);
         return vec2(u_mid_code, u_mid_code);
+    }
     float y = u_kr * rgb.x + u_kg * rgb.y + u_kb * rgb.z;
     float denB = 2.0 * (1.0 - u_kb);
     float denR = 2.0 * (1.0 - u_kr);
     float cb = (denB > TD_NUM_FLOOR) ? (u_mid_code + (rgb.z - y) / denB) : u_mid_code;
     float cr = (denR > TD_NUM_FLOOR) ? (u_mid_code + (rgb.x - y) / denR) : u_mid_code;
-    return vec2(cb, cr);
+    outBad = bvec2(td_is_bad(cb), td_is_bad(cr));
+    return vec2(outBad.x ? u_mid_code : cb, outBad.y ? u_mid_code : cr);
 #else
     vec2 uv = td_in_code2(texelFetch(src_deliv, q, 0).xy);
-    return vec2(td_is_bad(uv.x) ? u_mid_code : uv.x, td_is_bad(uv.y) ? u_mid_code : uv.y);
+    outBad = bvec2(td_is_bad(uv.x), td_is_bad(uv.y));
+    return vec2(outBad.x ? u_mid_code : uv.x, outBad.y ? u_mid_code : uv.y);
 #endif
 }
 )GLSL";
@@ -217,6 +222,7 @@ float dxLocal = (lx + 0.5 - dsx) / float(TD_DSUB_X) - 0.5 - float(dax0);
 float dyLocal = (ly + 0.5 - dsy) / float(TD_DSUB_Y) - 0.5 - float(day0);
 
 vec2 outUv = vec2(u_mid_code);
+bvec2 anyBad = bvec2(false, false);
 if (dxLocal >= 1.0 && dyLocal >= 1.0 && dxLocal < float(dAw) - 2.0 && dyLocal < float(dAh) - 2.0)
 {
     ivec2 i0 = ivec2(floor(vec2(dxLocal, dyLocal)));
@@ -229,7 +235,11 @@ if (dxLocal >= 1.0 && dyLocal >= 1.0 && dxLocal < float(dAw) - 2.0 && dyLocal < 
         for (int i = 0; i < 4; ++i)
         {
             ivec2 gq = ivec2(dax0 + i0.x - 1 + i, day0 + i0.y - 1 + j);
-            row += wx[i] * td_fetch_deliv_uv(gq);
+            bvec2 tapBad;
+            vec2 tapUv = td_fetch_deliv_uv_checked(gq, tapBad);
+            if (wx[i] != 0.0 && wy[j] != 0.0)
+                anyBad = bvec2(anyBad.x || tapBad.x, anyBad.y || tapBad.y);
+            row += wx[i] * tapUv;
         }
         acc += wy[j] * row;
     }
@@ -241,14 +251,26 @@ else
     ivec2 i0 = ivec2(floor(cl));
     ivec2 i1 = min(ivec2(dAw - 1, dAh - 1), i0 + ivec2(1));
     vec2 f = cl - vec2(i0);
-    vec2 v00 = td_fetch_deliv_uv(ivec2(dax0 + i0.x, day0 + i0.y));
-    vec2 v10 = td_fetch_deliv_uv(ivec2(dax0 + i1.x, day0 + i0.y));
-    vec2 v01 = td_fetch_deliv_uv(ivec2(dax0 + i0.x, day0 + i1.y));
-    vec2 v11 = td_fetch_deliv_uv(ivec2(dax0 + i1.x, day0 + i1.y));
+    bvec2 b00, b10, b01, b11;
+    vec2 v00 = td_fetch_deliv_uv_checked(ivec2(dax0 + i0.x, day0 + i0.y), b00);
+    vec2 v10 = td_fetch_deliv_uv_checked(ivec2(dax0 + i1.x, day0 + i0.y), b10);
+    vec2 v01 = td_fetch_deliv_uv_checked(ivec2(dax0 + i0.x, day0 + i1.y), b01);
+    vec2 v11 = td_fetch_deliv_uv_checked(ivec2(dax0 + i1.x, day0 + i1.y), b11);
+    float w00 = (1.0 - f.x) * (1.0 - f.y);
+    float w10 = f.x * (1.0 - f.y);
+    float w01 = (1.0 - f.x) * f.y;
+    float w11 = f.x * f.y;
+    if (w00 != 0.0) anyBad = bvec2(anyBad.x || b00.x, anyBad.y || b00.y);
+    if (w10 != 0.0) anyBad = bvec2(anyBad.x || b10.x, anyBad.y || b10.y);
+    if (w01 != 0.0) anyBad = bvec2(anyBad.x || b01.x, anyBad.y || b01.y);
+    if (w11 != 0.0) anyBad = bvec2(anyBad.x || b11.x, anyBad.y || b11.y);
     vec2 top = v00 + (v10 - v00) * f.x;
     vec2 bot = v01 + (v11 - v01) * f.x;
     outUv = top * (1.0 - f.y) + bot * f.y;
 }
+float qNan = uintBitsToFloat(0x7FC00000u);
+if (anyBad.x || td_is_bad(outUv.x)) outUv.x = qNan;
+if (anyBad.y || td_is_bad(outUv.y)) outUv.y = qNan;
 
 imageStore(dst_coded, cp, vec4(outUv, 0.0, 0.0));
 )GLSL";
@@ -3164,7 +3186,7 @@ float td_chroma_unsplit_proj_ir(ivec2 cell, int chIdx, int K, int hPoolR)
         return 0.0;
     float invH = 1.0 / hCnt;
     float meanCur = sumCurH2 * invH;
-    float refQuantFloor = (1.0 / 12.0) * TD_GAIN_FINE;
+    float refQuantFloor = TD_BASE_QUANT_VAR * TD_GAIN_FINE;
     float sumProj = 0.0;
     float validRefCnt = 0.0;
     for (int k = 0; k < K; ++k)

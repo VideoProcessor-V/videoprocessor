@@ -910,6 +910,8 @@ namespace Gpu
 			s.h = 0;
 			s.sourceBits = 0;
 			s.topSigma = 0.0;
+			s.inCodeScale = 1.0;
+			s.inCodeAffine = true;
 			s.active = ActiveRect{};
 			s.compact = false;
 			s.norm16 = false;

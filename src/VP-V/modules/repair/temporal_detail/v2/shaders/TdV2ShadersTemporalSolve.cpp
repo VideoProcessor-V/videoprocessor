@@ -3045,7 +3045,8 @@ float mGateL = texelFetch(motion_gate, ivec2(ancIdx * TD_CW + cx, cy), 0).x;
 bool barred = (driftInfo.y > 0.5) || (driftInfo.x > TD_ANCHOR_DRIFT_BAR_PX);
 bool voterVetoed = ((int(round(df.w)) & 2) != 0);
 bool focusVeto = (df.x > 0.5);
-bool agreed = !barred && !voterVetoed && !focusVeto && (mGateL > 0.5) && (pOld > 0.0);
+bool nonFiniteVeto = (df.y > 0.5) || td_is_bad(curVal);
+bool agreed = !barred && !voterVetoed && !focusVeto && !nonFiniteVeto && (mGateL > 0.5) && (pOld > 0.0);
 
 float outVal = curVal;
 float outPrec = pNew;

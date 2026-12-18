@@ -776,14 +776,14 @@ bool dv_out_of_gamut_ext(vec3 o, vec3 chan_floor)
 vec4 dv_hook_ictcp(vec4 color)
 {
     vec3 L = vec3(to_nits(color.r), to_nits(color.g), to_nits(color.b));
-    if (L.r < 0.0 || L.g < 0.0 || L.b < 0.0) {
-        vec3 r0 = vec3(dv_lms00, dv_lms01, dv_lms02);
-        vec3 r1 = vec3(dv_lms10, dv_lms11, dv_lms12);
-        vec3 r2 = vec3(dv_lms20, dv_lms21, dv_lms22);
+    vec3 r0 = vec3(dv_lms00, dv_lms01, dv_lms02);
+    vec3 r1 = vec3(dv_lms10, dv_lms11, dv_lms12);
+    vec3 r2 = vec3(dv_lms20, dv_lms21, dv_lms22);
+    vec3 lms_all = dv_mul_rows(r0, r1, r2, L / 10000.0);
+    if (L.r < 0.0 || L.g < 0.0 || L.b < 0.0 || lms_all.x < 0.0 || lms_all.y < 0.0 || lms_all.z < 0.0) {
         vec3 ir0 = vec3(dv_ilms00, dv_ilms01, dv_ilms02);
         vec3 ir1 = vec3(dv_ilms10, dv_ilms11, dv_ilms12);
         vec3 ir2 = vec3(dv_ilms20, dv_ilms21, dv_ilms22);
-        vec3 lms_all = dv_mul_rows(r0, r1, r2, L / 10000.0);
         vec3 lms_pos = max(lms_all, vec3(0.0));
         vec3 lms_carry = lms_all - lms_pos;
         float lms_pos_sum = lms_pos.x + lms_pos.y + lms_pos.z;
@@ -995,9 +995,20 @@ vec4 dv_hook_ictcp(vec4 color)
     return color;
 }
 
+vec4 dv_sanitize_rgba(vec4 v)
+{
+    uvec4 b = floatBitsToUint(v);
+    bvec4 bad = equal(b & uvec4(0x7f800000u), uvec4(0x7f800000u));
+    return vec4(
+        bad.r ? 0.0 : v.r,
+        bad.g ? 0.0 : v.g,
+        bad.b ? 0.0 : v.b,
+        bad.a ? 1.0 : v.a);
+}
+
 vec4 hook()
 {
-    vec4 color = HOOKED_texOff(0);
+    vec4 color = dv_sanitize_rgba(HOOKED_texOff(0));
     bool dv_l8_neutral = dv_ext < 0.5 || (dv_mid_contrast == 0.0 && dv_clip_trim == 0.0
         && dv_rotate < 0.5 && dv_sat_neutral());
     bool dv_base_neutral = dv_slope == 1.0 && dv_offset == 0.0 && dv_power == 1.0

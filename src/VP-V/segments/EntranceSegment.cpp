@@ -61,6 +61,7 @@ namespace EntranceSegment
 				setB.componentMapping[size_t(i)][size_t(c)] = rawB.planes[i].component_mapping[c];
 			setB.shiftX[size_t(i)] = rawB.planes[i].shift_x;
 			setB.shiftY[size_t(i)] = rawB.planes[i].shift_y;
+			setB.flipped[size_t(i)] = rawB.planes[i].flipped;
 		}
 		setB.repr = rawB.repr;
 		setB.color = rawB.color;
@@ -1133,28 +1134,41 @@ namespace EntranceSegment
 					// H-01: standalone Acquire(kP6EntranceAhead) reconstructs the full pl_frame from
 					// SourcePlanes::Find so RingKey(frameB, fx, fy) == RingKey(rawB, fx, fy) identically
 					// (0 duplicate GPU compute when ProcessedB runs afterwards).
-					const std::shared_ptr<const Vpv::Capture::SourcePlaneSet> setB =
+					const std::shared_ptr<const Vpv::Capture::SourcePlaneSet> offeredB =
 						Vpv::Capture::SourcePlanes::Find(req.host, req.seq);
-					frameB.num_planes = (setB && setB->planes >= 2) ? (setB->planes < 4 ? setB->planes : 4) : 2;
+					const Vpv::Capture::SourcePlaneSet* const p13Chroma =
+						static_cast<const Vpv::Capture::SourcePlaneSet*>(req.chromaFacts);
+					const Vpv::Capture::SourcePlaneSet* const p13Luma =
+						static_cast<const Vpv::Capture::SourcePlaneSet*>(req.lumaFacts);
+					const Vpv::Capture::SourcePlaneSet* const factsB = offeredB ? offeredB.get()
+						: ((p13Chroma && p13Chroma->planes >= 2) ? p13Chroma : p13Luma);
+					frameB.num_planes = (factsB && factsB->planes >= 2) ? (factsB->planes < 4 ? factsB->planes : 4) : 2;
 					frameB.planes[0].texture = static_cast<pl_tex>(req.lumaTex);
-					frameB.planes[0].components = (setB && setB->components[0] > 0) ? setB->components[0] : 1;
+					frameB.planes[0].components = (factsB && factsB->components[0] > 0) ? factsB->components[0] : 1;
 					frameB.planes[1].texture = static_cast<pl_tex>(req.chromaTex);
-					frameB.planes[1].components = (setB && setB->components[1] > 0) ? setB->components[1] : 2;
-					if (setB)
+					frameB.planes[1].components = (factsB && factsB->components[1] > 0)
+						? factsB->components[1]
+						: ((p13Chroma && p13Chroma->components[1] > 0) ? p13Chroma->components[1] : 2);
+					if (factsB)
 					{
 						for (int p = 0; p < frameB.num_planes; ++p)
 						{
+							const Vpv::Capture::SourcePlaneSet* const planeFacts =
+								(p == 1 && !offeredB && p13Chroma && p13Chroma->planes >= 2) ? p13Chroma : factsB;
 							if (p >= 2)
 							{
-								frameB.planes[p].texture = setB->tex[size_t(p)];
-								frameB.planes[p].components = setB->components[size_t(p)];
+								frameB.planes[p].texture = planeFacts->tex[size_t(p)];
+								frameB.planes[p].components = planeFacts->components[size_t(p)];
 							}
+							frameB.planes[p].shift_x = planeFacts->shiftX[size_t(p)];
+							frameB.planes[p].shift_y = planeFacts->shiftY[size_t(p)];
+							frameB.planes[p].flipped = planeFacts->flipped[size_t(p)];
 							for (int c = 0; c < 4; ++c)
-								frameB.planes[p].component_mapping[c] = setB->componentMapping[size_t(p)][size_t(c)];
+								frameB.planes[p].component_mapping[c] = planeFacts->componentMapping[size_t(p)][size_t(c)];
 						}
-						frameB.repr = setB->repr;
-						frameB.color = setB->color;
-						frameB.crop = setB->crop;
+						frameB.repr = factsB->repr;
+						frameB.color = factsB->color;
+						frameB.crop = factsB->crop;
 					}
 					else
 					{

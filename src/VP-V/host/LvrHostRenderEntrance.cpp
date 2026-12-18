@@ -748,7 +748,7 @@ int VpvHostAccess::TryUploadRawOrDv(
 		image.planes[0].flipped = state.invertedVertical;
 		image.num_planes = 1;
 		const VideoFrameEncoding enc = Vpv::Capture::RawEncodingOf(*convertedPayload);
-		VpvLvrHelpers::SetKernelRgbRepr(image, enc, s.drawRgbRange);
+		VpvLvrHelpers::SetKernelRgbRepr(image, enc, s.EffectiveDrawRgbRange());
 		s.drawUploadedRgbRaw = true;
 		s.dejudderRgbLuma = s.rgbIngestLuma;
 		s.dejudderRgbBt2020 = state.colorspace == ColorSpace::BT_2020;
@@ -906,7 +906,7 @@ void VpvHostAccess::FinishUploadedImageRepr(
 		{
 			// The kernel's texture carries the override in its repr (levels, depth and shift together).
 			const VideoFrameEncoding enc = rec ? rec->rgbEncoding : Vpv::Capture::RawEncodingOf(*convertedPayload);
-			VpvLvrHelpers::SetKernelRgbRepr(image, enc, rec ? rec->rgbRange : s->drawRgbRange);
+			VpvLvrHelpers::SetKernelRgbRepr(image, enc, rec ? rec->rgbRange : s->EffectiveDrawRgbRange());
 		}
 		else if (cpuFallbackRepr)
 		{
@@ -987,9 +987,10 @@ void VpvHostAccess::FinishUploadedImageRepr(
 	if (!s || s->pipelineSlots.OriginalPathway() || !s->drawUploadAttempted)
 		return;
 	// Recorded at every VP-V upload attempt (overwritten each time); Bill's restore of these planes re-reads it above.
+	const GpuRgbUnpack::RangeOverride effectiveUploadedRgbRange = s->EffectiveDrawRgbRange();
 	s->vpUploadedRepr = VpvUploadedRepr{ true, image.planes[0].texture, image.num_planes, s->drawUploadedRgbRaw,
 		s->drawUploadedRgbRaw && convertedPayload ? Vpv::Capture::RawEncodingOf(*convertedPayload) : VideoFrameEncoding::UNKNOWN,
-		s->drawRgbRange, s->drawRgbCpuFallback, s->drawRgbCpuContract };
+		effectiveUploadedRgbRange, s->drawRgbCpuFallback, s->drawRgbCpuContract };
 	if (!s->drawUploadReused && !s->drawNativeRgbUpload && !s->drawUploadedRgbRaw &&
 		image.num_planes == 2)
 	{
@@ -1008,14 +1009,7 @@ void VpvHostAccess::FinishUploadedImageRepr(
 		s->dejudderRgbBt601 = (state.colorspace == ColorSpace::REC_601_525 ||
 			state.colorspace == ColorSpace::REC_601_576 ||
 			state.colorspace == ColorSpace::REC_601_625);
-		GpuRgbUnpack::RangeOverride effectiveDrawRgbRange = s->drawRgbRange;
-		if (effectiveDrawRgbRange == GpuRgbUnpack::RangeOverride::Auto)
-		{
-			if (s->drawFileNominalRange == FileFrameTiming::kNominalRangeFull)
-				effectiveDrawRgbRange = GpuRgbUnpack::RangeOverride::Full;
-			else if (s->drawFileNominalRange == FileFrameTiming::kNominalRangeLimited)
-				effectiveDrawRgbRange = GpuRgbUnpack::RangeOverride::Limited;
-		}
+		const GpuRgbUnpack::RangeOverride effectiveDrawRgbRange = effectiveUploadedRgbRange;
 		VideoFrameFormatterOutputContract dejudderContract = convertedPayload->contract;
 		dejudderContract.sampleRange = GpuRgbUnpack::Repr(Vpv::Capture::RawEncodingOf(*convertedPayload), effectiveDrawRgbRange).full
 			? VideoFrameSampleRange::FULL

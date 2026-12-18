@@ -142,6 +142,22 @@ vec3 to_linear(vec3 v)
 #define luma_kb 0.0722
 #endif
 
+vec4 sdr_sanitize_rgba(vec4 v)
+{
+    uvec4 b = floatBitsToUint(v);
+    bvec4 bad = equal(b & uvec4(0x7f800000u), uvec4(0x7f800000u));
+    return vec4(
+        bad.r ? 0.0 : v.r,
+        bad.g ? 0.0 : v.g,
+        bad.b ? 0.0 : v.b,
+        bad.a ? 1.0 : v.a);
+}
+
+float sdr_p10g_tap(float v)
+{
+    return (floatBitsToUint(v) & 0x7f800000u) != 0x7f800000u ? max(v, 0.0) : 0.0;
+}
+
 vec3 sdr_pos_tap(vec3 raw, vec3 fallback_pos)
 {
     uvec3 b = floatBitsToUint(raw);
@@ -152,7 +168,7 @@ vec3 sdr_pos_tap(vec3 raw, vec3 fallback_pos)
 
 vec4 hook()
 {
-    vec4 color = HOOKED_texOff(0);
+    vec4 color = sdr_sanitize_rgba(HOOKED_texOff(0));
     if (headroom == 0.0 && strength == 0.0)
         return color;
     // GEM-015 (Gemini PERF-5, as written): headroom only (no knee) is a scale in linear light, i.e. one
@@ -220,10 +236,10 @@ vec4 hook()
                 vec2 p10g_fr = clamp(p10g_u - p10g_f0, vec2(0.0), vec2(1.0));
                 ivec2 i0 = clamp(ivec2(p10g_f0), p10g_lo, p10g_hi);
                 ivec2 i1 = clamp(ivec2(p10g_f0) + ivec2(1), p10g_lo, p10g_hi);
-                float n00 = max(texelFetch(P10G_TEX, ivec2(i0.x, i0.y), 0).x, 0.0);
-                float n10 = max(texelFetch(P10G_TEX, ivec2(i1.x, i0.y), 0).x, 0.0);
-                float n01 = max(texelFetch(P10G_TEX, ivec2(i0.x, i1.y), 0).x, 0.0);
-                float n11 = max(texelFetch(P10G_TEX, ivec2(i1.x, i1.y), 0).x, 0.0);
+                float n00 = sdr_p10g_tap(texelFetch(P10G_TEX, ivec2(i0.x, i0.y), 0).x);
+                float n10 = sdr_p10g_tap(texelFetch(P10G_TEX, ivec2(i1.x, i0.y), 0).x);
+                float n01 = sdr_p10g_tap(texelFetch(P10G_TEX, ivec2(i0.x, i1.y), 0).x);
+                float n11 = sdr_p10g_tap(texelFetch(P10G_TEX, ivec2(i1.x, i1.y), 0).x);
                 float nb = mix(mix(n00, n10, p10g_fr.x), mix(n01, n11, p10g_fr.x), p10g_fr.y);
                 float sigma10 = sqrt(nb) * p10g_scale;
                 eff_grain_gate *= 1.0 - smoothstep(0.5, 2.5, sigma10);
