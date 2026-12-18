@@ -410,6 +410,8 @@ namespace LedDrive
 			lastSequence - sourceSequence < 1000)
 			return;
 		const std::shared_ptr<const RawTransfer> current = module.CurrentRawTransfer();
+		if (!current)
+			return;
 		const double boost = BoostExponentUnderAppearance(cachedConfig.gammaBoost, module.DisplayGamma(), module.BoostReplaced());
 		const double knee = (std::max)(0.0, cachedConfig.gammaBoostKnee);
 		const double kneeWidth = (std::max)(1e-4, cachedConfig.gammaBoostKneeWidth);

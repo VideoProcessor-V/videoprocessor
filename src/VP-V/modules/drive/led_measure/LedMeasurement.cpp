@@ -484,6 +484,8 @@ namespace LedDrive
 		// and the newest one from before the window began.
 		double WindowMinimum(std::deque<StatsBuilder::Sample>& history, double timeMs, double value, int windowMs)
 		{
+			if (!std::isfinite(timeMs) || !std::isfinite(value))
+				return history.empty() ? 0.0 : history.back().value;
 			// Hunt 3 (LED1): time going backwards is a new time base (the old
 			// samples would never expire): the window restarts. Bounded too.
 			if (!history.empty() && timeMs < history.back().time)

@@ -1375,7 +1375,7 @@ namespace LedDrive
 			const double lo = led.shadowLiftAnsiRampLo, hi = std::max(lo + 1e-6, led.shadowLiftAnsiRampHi);
 			const double t = std::max(0.0, std::min((statistic - lo) / (hi - lo), 1.0));
 			const double target = t * t * (3.0 - 2.0 * t);
-			if (latest.cut || !veilValid)
+			if (latest.cut || !veilValid || !std::isfinite(gain.veil))
 				gain.veil = target;
 			else
 			{

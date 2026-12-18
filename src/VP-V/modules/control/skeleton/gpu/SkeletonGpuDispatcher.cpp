@@ -1099,6 +1099,17 @@ namespace Vpv
 			std::string why;
 			if (!CreateR16(m_gpu, victim->tap, w, h, readable, why) || !CreateR16(m_gpu, victim->extended, w, h, readable, why))
 			{
+				victim->used = false;
+				victim->pinned = false;
+				victim->seq = 0;
+				victim->bands = 0;
+				victim->tapLuma = nullptr;
+				victim->tapShift = 0;
+				victim->p13Built = false;
+				victim->p13Tex = nullptr;
+				victim->p13Shift = 0;
+				victim->sourceBits = 0;
+				victim->extendedDone = false;
 				m_tapError = why;
 				return nullptr;
 			}

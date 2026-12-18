@@ -319,9 +319,11 @@ namespace RoomLight
 
 	double Smoother::Step(double lux, bool atCut, double now, double tauUp, double tauDown)
 	{
+		if (!std::isfinite(now) || !std::isfinite(tauUp) || !std::isfinite(tauDown))
+			return m_init && std::isfinite(m_applied) ? Lux() : 0.0;
 		const double off = AmbientAdapt::kLuxOffset;
 		const double target = std::log2((std::max)(0.0, std::isfinite(lux) ? lux : 0.0) + off);
-		if (!m_init)
+		if (!m_init || !std::isfinite(m_ema) || !std::isfinite(m_applied) || !std::isfinite(m_last))
 		{
 			m_ema = m_applied = target;
 			m_last = now;
@@ -338,6 +340,11 @@ namespace RoomLight
 		{
 			const double maxStep = std::log2(1.0 + AmbientAdapt::kSlewPerSecond) * dt;
 			m_applied += (std::min)(maxStep, (std::max)(-maxStep, m_ema - m_applied));
+		}
+		if (!std::isfinite(m_ema) || !std::isfinite(m_applied))
+		{
+			m_ema = m_applied = target;
+			m_last = now;
 		}
 		return Lux();
 	}

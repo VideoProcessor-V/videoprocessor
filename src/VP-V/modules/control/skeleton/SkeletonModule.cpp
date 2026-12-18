@@ -2387,7 +2387,7 @@ namespace Vpv
 		{
 			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			const std::shared_ptr<Bundle> b = st ? std::atomic_load(&st->bundle) : nullptr;
-			if (!b || !(st->periodMs > 0.0) || !(renderOnlyMs >= 0.0))
+			if (!b || !std::isfinite(st->periodMs) || !(st->periodMs > 0.0) || !std::isfinite(renderOnlyMs) || !(renderOnlyMs >= 0.0))
 				return false;
 			++st->timing.noted;   // B4 S2: recorded in both gates
 			st->timing.notedMsSum += renderOnlyMs;

@@ -27,11 +27,11 @@ public:
 	// monitor's nominal rate (0 = not known); hold: the fix is on.
 	double Update(double measured, double monitor, bool hold)
 	{
-		if (monitor > 0.0 && m_monitor > 0.0 && std::abs(monitor - m_monitor) > kModeChange * m_monitor)
+		if (std::isfinite(monitor) && monitor > 0.0 && m_monitor > 0.0 && std::abs(monitor - m_monitor) > kModeChange * m_monitor)
 			m_held = 0.0;   // a mode change: the old measurement is not this mode's
-		if (monitor > 0.0)
+		if (std::isfinite(monitor) && monitor > 0.0)
 			m_monitor = monitor;
-		if (measured > 0.0)
+		if (std::isfinite(measured) && measured > 0.0)
 		{
 			m_held = measured;
 			return measured;

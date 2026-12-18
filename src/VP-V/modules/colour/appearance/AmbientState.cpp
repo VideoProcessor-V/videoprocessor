@@ -60,7 +60,7 @@ namespace Ambient
 
 	bool State::AddReading(double lux, double now)
 	{
-		if (settings.mode != Mode::Sensor || !std::isfinite(lux) || lux < 0.0)
+		if (settings.mode != Mode::Sensor || !std::isfinite(lux) || lux < 0.0 || !std::isfinite(now))
 			return false;
 		lastReading = now;
 		haveReading = true;
@@ -98,7 +98,7 @@ namespace Ambient
 
 	bool State::DetectorLost(double now) const
 	{
-		return !haveReading || now - lastReading > settings.lostSeconds;
+		return !haveReading || !std::isfinite(now) || !std::isfinite(lastReading) || now - lastReading > settings.lostSeconds;
 	}
 
 	bool State::Current(double now, Room& room) const

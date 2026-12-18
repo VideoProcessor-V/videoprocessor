@@ -284,12 +284,21 @@ namespace LedDrive
 
 	void ScriptSmoother::Plan(const std::vector<std::pair<double, int>>& landings)
 	{
+		static constexpr size_t kMaxPendingLandings = 64u;
 		for (const auto& landing : landings)
+		{
+			if (!std::isfinite(landing.first))
+				continue;
+			if (pending.size() >= kMaxPendingLandings)
+				pending.erase(pending.begin());
 			pending.push_back({ landing.first, landing.second, false });
+		}
 	}
 
 	void ScriptSmoother::Sent(double landMs)
 	{
+		if (!std::isfinite(landMs))
+			return;
 		for (Landing& landing : pending)
 			if (!landing.sent)
 			{
@@ -304,6 +313,12 @@ namespace LedDrive
 
 	double ScriptSmoother::Gain(double timeMs)
 	{
+		if (!std::isfinite(smooth))
+			smooth = static_cast<double>(landed);
+		if (!std::isfinite(timeMs))
+			return landed > 0 ? std::min(1.0, smooth / landed) : 1.0;
+		if (!std::isfinite(lastMs))
+			lastMs = timeMs;
 		const double previous = lastMs < 0.0 ? timeMs : std::min(lastMs, timeMs);
 		lastMs = std::max(lastMs, timeMs);
 		// Commands that have landed: the projector is at their value now.
@@ -595,6 +610,7 @@ namespace LedDrive
 			bright += stats.histogram[code];
 		const double areaNow = stats.blocks > 0 ? static_cast<double>(bright) / stats.blocks : 0.0;
 		area = std::max(areaNow, area * std::exp(-elapsed / std::max(1, config.highlightReleaseMs)));
+		if (area < 1e-12) area = 0.0;
 		const double span = std::max(1e-9, config.highlightAreaLarge - config.highlightAreaSmall);
 		double large = std::max(0.0, std::min((area - config.highlightAreaSmall) / span, 1.0));
 		large = large * large * (3.0 - 2.0 * large); // smoothstep
@@ -820,7 +836,8 @@ namespace LedDrive
 		const int commanded = static_cast<int>(std::lround(level));
 		if (commanded != light) out.lightCommand = commanded;
 		light = commanded;
-		previousApl = stats.apl;
+		if (std::isfinite(stats.apl))
+			previousApl = stats.apl;
 
 		out.light = light;
 		out.gainDomain = GainDomain::Linear;

@@ -603,6 +603,8 @@ namespace Vpv
 				}
 				plannedIds.emplace_back(mainPresentId, plannedFirstVsync);
 				renderAheadPresenter.presentIntervals.emplace_back(mainPresentId, renderAheadLastMainInterval);
+				while (renderAheadPresenter.presentIntervals.size() > 128)
+					renderAheadPresenter.presentIntervals.pop_front();
 				renderAheadLastMainInterval = 1;
 				renderAheadPresenter.targetLeadMs = f.swapEndQpc > 0 ?
 					(plannedFirstVsync - static_cast<double>(f.swapEndQpc) / qpc) * 1000.0 : 0.0;
@@ -788,7 +790,7 @@ namespace Vpv
 						spent = true;
 						if (FAILED(native->GetFrameStatistics(&statistics)))
 							break;
-						if (statistics.PresentCount >= presentId)
+						if (static_cast<int32_t>(statistics.PresentCount - presentId) >= 0)
 						{
 							previousVsync = static_cast<double>(statistics.SyncQPCTime.QuadPart) / qpc -
 								static_cast<double>(static_cast<int32_t>(statistics.SyncRefreshCount -

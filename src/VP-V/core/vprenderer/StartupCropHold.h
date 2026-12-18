@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 
 // h3-latch 2026-10-18 (bug hunt round 3 K3): the uncropped first frame.
@@ -71,7 +72,7 @@ public:
 		}
 		if (!holding)
 			return Action::Present;
-		if (now - start >= maximumHold)
+		if (!std::isfinite(now) || !std::isfinite(start) || now - start >= maximumHold)
 		{
 			holding = false;
 			timeouts++;

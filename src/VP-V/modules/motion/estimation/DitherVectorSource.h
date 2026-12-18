@@ -454,8 +454,8 @@ namespace DitherVectors
 			out.push_back(FallbackCatalog::DitherVectorsOnDemand(Recent(Step::OnDemand, nowMs)));
 			out.push_back(FallbackCatalog::DitherVectorsOwnSearch(Recent(Step::OwnSearch, nowMs),
 				std::string(WhyName(lastOwn_.why)) + OnDemandNote(lastOwn_)));
-			out.push_back(FallbackCatalog::DitherVectorsUnvalidated(spanUnknown_ > 0 && nowMs - lastUnknownMs_ < kHoldMs));
-			out.push_back(FallbackCatalog::DitherMotionCompensationOff(lastCompensationOffMs_ != 0 && nowMs - lastCompensationOffMs_ < kHoldMs,
+			out.push_back(FallbackCatalog::DitherVectorsUnvalidated(spanUnknown_ > 0 && nowMs >= lastUnknownMs_ && nowMs - lastUnknownMs_ < kHoldMs));
+			out.push_back(FallbackCatalog::DitherMotionCompensationOff(lastCompensationOffMs_ != 0 && nowMs >= lastCompensationOffMs_ && nowMs - lastCompensationOffMs_ < kHoldMs,
 				CompensationText(lastCompensationOff_)));
 			return out;
 		}
@@ -478,7 +478,7 @@ namespace DitherVectors
 		bool Recent(Step s, unsigned long long nowMs) const
 		{
 			const unsigned long long at = lastAutomaticMs_[static_cast<int>(s)];
-			return at != 0 && nowMs - at < kHoldMs;
+			return at != 0 && nowMs >= at && nowMs - at < kHoldMs;
 		}
 
 		unsigned long long counts_[kSteps] = {};

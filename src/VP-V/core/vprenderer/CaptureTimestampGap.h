@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include <climits>
 #include <cmath>
 #include <cstdint>
 
@@ -40,22 +41,24 @@ namespace CaptureTimestampGap
 	inline Step Classify(long long observedTicks, long long expectedFrameTicks, long long ticksPerSecond = 0)
 	{
 		Step step;
-		if (expectedFrameTicks <= 0)
-			return step;   // no expectation yet: not judged
+		if (expectedFrameTicks <= 0 || expectedFrameTicks > (LLONG_MAX / 2))
+			return step;   // no expectation yet or unrepresentable tick period: not judged
+		const long long halfPeriod = expectedFrameTicks / 2;
 		const long long periods = observedTicks > 0 ?
-			(observedTicks + expectedFrameTicks / 2) / expectedFrameTicks : 0;
-		const long long remainder = observedTicks - periods * expectedFrameTicks;
+			(observedTicks <= (LLONG_MAX - halfPeriod) ? (observedTicks + halfPeriod) / expectedFrameTicks : observedTicks / expectedFrameTicks) : 0;
+		const long long remainder = (periods <= (LLONG_MAX / expectedFrameTicks))
+			? (observedTicks - periods * expectedFrameTicks) : expectedFrameTicks;
 		step.periods = periods;
 		const bool withinSpan = ticksPerSecond > 0 ?
-			static_cast<double>(periods * expectedFrameTicks) <= kMissedMaxSeconds * static_cast<double>(ticksPerSecond) :
+			(static_cast<double>(periods) * static_cast<double>(expectedFrameTicks) <= kMissedMaxSeconds * static_cast<double>(ticksPerSecond)) :
 			periods <= kMissedMaxPeriodsUntimed;
 		if (periods >= 2 && withinSpan && remainder < expectedFrameTicks / 4 && remainder > -expectedFrameTicks / 4)
 		{
 			step.kind = Kind::Missed;
 			step.missed = periods - 1;
 		}
-		else if (observedTicks <= 0 || observedTicks > expectedFrameTicks * 3 / 2 ||
-			observedTicks < expectedFrameTicks / 2)
+		else if (observedTicks <= 0 || observedTicks > expectedFrameTicks + halfPeriod ||
+			observedTicks < halfPeriod)
 			step.kind = Kind::Break;
 		return step;
 	}

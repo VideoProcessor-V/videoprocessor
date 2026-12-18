@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 // Efficiency audit 2026-10-24 #8b: a VP feature's GPU textures (ExtendedRange's two source-size
@@ -48,6 +49,8 @@ namespace FeatureTextureIdle
 		// whether it holds textures now, and the time. True = release the textures now.
 		bool Note(bool active, bool holdsTextures, double nowSeconds, bool memoryPressure = false)
 		{
+			if (!std::isfinite(nowSeconds))
+				return false;
 			if (active)
 			{
 				if (releasedAt >= 0.0 && nowSeconds - releasedAt < settings.thrashWindowSeconds)

@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <limits>
@@ -126,7 +127,9 @@ namespace PassTimerHook
 		{
 			if (timedFrames == 0 || acc.Empty())
 				return std::string();
-			if (lastReadout < 0.0)
+			if (!std::isfinite(nowSeconds))
+				return std::string();
+			if (lastReadout < 0.0 || !std::isfinite(lastReadout) || nowSeconds < lastReadout)
 			{
 				lastReadout = nowSeconds;
 				return std::string();

@@ -100,8 +100,15 @@ namespace CameraModel
 
 	void TemporalFilter::Update(double dtSeconds, const SimilarityRates& measured, const double* floorSigma)
 	{
+		if (!std::isfinite(dtSeconds))
+			return;
 		double m[4];
 		ToArray(measured, m);
+		for (int c = 0; c < 4; ++c)
+		{
+			if (!std::isfinite(m[c]) || (floorSigma != nullptr && !std::isfinite(floorSigma[c])))
+				return;
+		}
 		if (!m_valid)
 		{
 			for (int c = 0; c < 4; ++c)
@@ -136,6 +143,11 @@ namespace CameraModel
 				if (r > lim) r = lim;
 				if (r < -lim) r = -lim;
 				m_rate[c] = r;
+			}
+			if (!std::isfinite(m_value[c]) || !std::isfinite(m_rate[c]) || !std::isfinite(m_var[c]) || !std::isfinite(m_env[c]))
+			{
+				Reset();
+				return;
 			}
 		}
 	}

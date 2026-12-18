@@ -556,7 +556,7 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 						break;
 					}
 				}
-				if (repeatStillQueued || rs.m_currentFrameMeta.arrivalQpc == it->second.arrivalQpc)
+				if (repeatStillQueued || (rs.m_currentFrameMeta.arrivalQpc != 0 && rs.m_currentFrameMeta.arrivalQpc == it->second.arrivalQpc))
 					++it;
 				else
 					it = rs.m_frameMeta.erase(it);

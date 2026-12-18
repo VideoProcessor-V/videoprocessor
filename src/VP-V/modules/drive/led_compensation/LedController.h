@@ -447,7 +447,9 @@ namespace LedDrive
 		void Land(double v) { target = v; if (settleMs == 0.0) value = v; }
 		double Step(double elapsedMs)
 		{
-			if (settleMs > 0.0 && elapsedMs > 0.0)
+			if (!std::isfinite(value))
+				value = std::isfinite(target) ? target : 1.0;
+			if (settleMs > 0.0 && std::isfinite(elapsedMs) && elapsedMs > 0.0 && std::isfinite(target))
 				value += (target - value) * OnePole::AlphaForMs(elapsedMs, settleMs);   // core/OnePole.h (ND05)
 			return value;
 		}

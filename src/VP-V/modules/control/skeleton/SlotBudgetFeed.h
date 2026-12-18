@@ -17,6 +17,7 @@
 #include <VP-V/modules/output/presentation/RenderAheadPolicy.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -72,12 +73,14 @@ namespace Vpv
 				}
 				originalSeen_ = false;
 				// R1: a render sample only from a frame that rendered a new source frame.
-				if (f.rendered && !f.plain && !f.cadenceRepeat && f.renderMs > 0.0)
+				if (f.rendered && !f.plain && !f.cadenceRepeat && std::isfinite(f.renderMs) && f.renderMs > 0.0)
 				{
 					budget_.Note(f.renderMs);
 					lastFrameRenderMs_.store(f.renderMs, std::memory_order_release);
 				}
-				const double hz = f.captureRateHz > 0.0 ? f.captureRateHz : cachedRateHz_ > 0.0 ? cachedRateHz_ : f.nominalRateHz;   // measured first, nominal only when unmeasured (rule 6)
+				const double hz = (std::isfinite(f.captureRateHz) && f.captureRateHz > 0.0) ? f.captureRateHz
+					: (std::isfinite(cachedRateHz_) && cachedRateHz_ > 0.0) ? cachedRateHz_
+					: (std::isfinite(f.nominalRateHz) && f.nominalRateHz > 0.0) ? f.nominalRateHz : 0.0;   // measured first, nominal only when unmeasured (rule 6)
 				rateHz_ = hz;
 				periodMs_ = hz > 0.0 ? 1000.0 / hz : 0.0;
 				const bool newSource = !f.cadenceRepeat && (f.sourceSequence != lastSource_ || !sourceSeen_);
@@ -100,7 +103,8 @@ namespace Vpv
 				last_ = r;
 				// R2: the slot's use per source frame (EWMA 1/8, as the render budget) + the declared TD slice, shared with the gate. Only a decision of
 				// the slot for a frame counts (Ran / NothingToDo); NoBudget, Off and AlreadyRan carry no use.
-				if (r.outcome == VpSkeleton::SpareOutcome::Ran || r.outcome == VpSkeleton::SpareOutcome::NothingToDo)
+				if ((r.outcome == VpSkeleton::SpareOutcome::Ran || r.outcome == VpSkeleton::SpareOutcome::NothingToDo)
+					&& std::isfinite(r.usedMs) && r.usedMs >= 0.0)
 				{
 					usedEwmaMs_ = usedSeen_ ? usedEwmaMs_ + (r.usedMs - usedEwmaMs_) / 8.0 : r.usedMs;
 					usedSeen_ = true;
@@ -112,9 +116,9 @@ namespace Vpv
 			}
 
 			// The measured source rate of the Entrance fan-out (FrameContext::captureRateHz; 0 = unknown keeps the last value off: a 0 clears it).
-			void NoteCaptureRate(double hz) { cachedRateHz_ = hz > 0.0 ? hz : 0.0; }
+			void NoteCaptureRate(double hz) { cachedRateHz_ = (std::isfinite(hz) && hz > 0.0) ? hz : 0.0; }
 			// The slice share the slot declares for the TD (R5: a Configure-time value; 0 until the admission table exists).
-			void SetDeclaredSliceMs(double ms) { declaredSliceMs_ = ms > 0.0 ? ms : 0.0; }
+			void SetDeclaredSliceMs(double ms) { declaredSliceMs_ = (std::isfinite(ms) && ms > 0.0) ? ms : 0.0; }
 			// A new source / resync: the slot's own use starts over; the render EWMA stays (the renderer did not change).
 			void ResetSource(RenderAhead::Presenter* presenter = nullptr)
 			{
