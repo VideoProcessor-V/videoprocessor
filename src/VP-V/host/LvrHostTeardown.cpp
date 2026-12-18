@@ -135,6 +135,7 @@ namespace VpvHostTeardown
 		{
 			if (ctx.reason == TeardownReason::BeforeStop)
 			{
+				const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(ctx.billImpl);
 				if (ctx.renderer)
 				{
 					if (RendererState* rs = VpvHostStore::FindRenderer(ctx.renderer))
@@ -142,9 +143,10 @@ namespace VpvHostTeardown
 						rs->m_fileSlotGate.Cancel();
 						rs->m_testInjectCadenceRepeats.store(0u, std::memory_order_release);
 						rs->m_pendingDynamicDriveAttach.store(false, std::memory_order_release);
+						rs->EndCalibrationPatternsForTeardown(s.get());
 					}
 				}
-				if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(ctx.billImpl))
+				if (s)
 				{
 					s->hasDequeuedTimingTimestamp.store(false, std::memory_order_release);
 					s->vpvExitLatencyMs.store(-1.0, std::memory_order_release);

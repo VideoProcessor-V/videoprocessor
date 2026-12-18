@@ -1188,14 +1188,17 @@ namespace Vpv
 					foldedE.fade = runFade || rawE.fade;
 					HostState::SceneRunEntry& kept =
 						(storeAhead ? ctx->st->sceneRunsAhead : ctx->st->sceneRuns)[static_cast<size_t>(curSeq % kSceneRunRing)];
-					kept.seq = curSeq;
-					kept.hasPair = true;
-					kept.prevPrint = prevPrint;
-					kept.curPrint = curPrint;
-					kept.events = foldedE;
-					kept.rawPairEvents = rawE;
-					kept.fadeKeep = fadeKeep;
-					kept.run = run;
+					if (storeAhead || kept.seq <= curSeq)
+					{
+						kept.seq = curSeq;
+						kept.hasPair = true;
+						kept.prevPrint = prevPrint;
+						kept.curPrint = curPrint;
+						kept.events = foldedE;
+						kept.rawPairEvents = rawE;
+						kept.fadeKeep = fadeKeep;
+						kept.run = run;
+					}
 				}
 				return rawE;
 			}
@@ -2450,7 +2453,10 @@ namespace Vpv
 							laneGpuDispatcher = hb->lane.HasGpuDispatcher();
 					std::lock_guard<std::mutex> lock(ownerFillsMutex_);   // SHOULD 1: the lock BEFORE the Find, so a MemoHostOf registration cannot slip between them
 					if (const std::shared_ptr<MemoHost> mh = MemoEntryOf(f.host))
+					{
+						mh->activeMemoSealSeq.store(0, std::memory_order_release);
 						DetachMemoGpu(*mh, false, laneGpuDispatcher);
+					}
 				}
 				if (const std::shared_ptr<HostRecord> rec = RecordOf(f.host, true))
 				{
@@ -2665,6 +2671,7 @@ namespace Vpv
 						// GpuCreated (which abandons any older device first, audit S3): the store registering at the first SettingsApplied after it
 						// moves the tap generation and lands here, and detaching that device would leave the new renderer without one (never
 						// re-attached: every GPU owner fill would decline). A later GpuCreated still abandons a device it finds.
+						mh->activeMemoSealSeq.store(0, std::memory_order_release);
 						const void* currentGpu = rec->plGpu.load(std::memory_order_acquire);
 						if (!(mh->gpuDevice && currentGpu != nullptr && mh->gpuDevice->OwnerGpu() == currentGpu))
 							DetachMemoGpu(*mh, false);   // R2: nor are its owner textures (forgotten, counted)
@@ -2857,6 +2864,7 @@ namespace Vpv
 									fp->Reset();
 								if (const std::shared_ptr<MemoHost> mhq = MemoEntryOf(host))
 								{
+									mhq->activeMemoSealSeq.store(0, std::memory_order_release);
 									mhq->lastPresentedSeq.store(0, std::memory_order_release);
 									mhq->resetPresentLag.store(true, std::memory_order_release);
 									mhq->memo->Clear();
@@ -4930,6 +4938,14 @@ namespace Vpv
 					if (const std::shared_ptr<HostState> hst = std::atomic_load(&rec->lane))
 					{
 						hst->resetSparePending.store(true, std::memory_order_release);
+						{
+							std::lock_guard<std::mutex> runLock(hst->sceneRunMutex);
+							for (size_t ri = 0; ri < kSceneRunRing; ++ri)
+							{
+								hst->sceneRuns[ri] = HostState::SceneRunEntry();
+								hst->sceneRunsAhead[ri] = HostState::SceneRunEntry();
+							}
+						}
 						if (const std::shared_ptr<FaceMask::Producer> fp = std::atomic_load(&hst->face))
 							fp->Reset();
 					}
@@ -5259,10 +5275,13 @@ namespace Vpv
 			const std::shared_ptr<HostState> st = rec ? std::atomic_load(&rec->lane) : nullptr;
 			const std::shared_ptr<MemoHost> mhPre = (c.phase == RE::FramePhase::Begin && c.seq > 0 && rec)
 				? std::atomic_load(&rec->memo) : nullptr;
-			// W23-BLOCKER1 + SWEEP-04: cadenceRepeat keeps sourceSequence sealed & unretired even when analysis_lane=off.
+			// W23-BLOCKER1 + SWEEP-04: cadenceRepeat keeps sourceSequence sealed & unretired even when analysis_lane=off;
+			// if analysis_lane became active between refreshes (activeRenderSeq == 0), let Begin(*st) run to seal the lane.
+			const bool laneActiveNow = st && st->active.load(std::memory_order_acquire);
 			if (c.phase == RE::FramePhase::Begin && c.seq > 0
 				&& ((st && st->activeRenderSeq == static_cast<uint64_t>(c.seq))
-					|| (mhPre && mhPre->activeMemoSealSeq.load(std::memory_order_acquire) == static_cast<uint64_t>(c.seq))))
+					|| (!laneActiveNow && mhPre &&
+						mhPre->activeMemoSealSeq.load(std::memory_order_acquire) == static_cast<uint64_t>(c.seq))))
 				return false;
 			// L-CORE s3: the renderer's memo is sealed at every Begin with or without the lane. With a bound lane Begin() seals it after
 			// the lane's seal (the seal reuses a publication); otherwise (no lane, lane waiting, lane off) it is sealed here.
@@ -6262,12 +6281,22 @@ addDecision(FallbackCatalog::SkeletonVramKnown(hasBundle ? std::string(VpSkeleto
 					full.push_back(memoLine);   // B1: reused / filled at read / unavailable (cause) per product asked
 				// MV7 ledger (Ctrl+Alt+D): the VRAM users outside the product catalog, as the governor granted them (one line each; products are
 				// listed by the lane's own status). A user below level 0 also has its governor notice in "Analysis: ..." (plan.notice).
+				VpSkeleton::ProductId regionProd = VpSkeleton::kProductCount;
+				for (uint8_t pid = 0; pid < VpSkeleton::kProductCount; ++pid)
+				{
+					if (static_cast<VpSkeleton::ProductId>(pid) == VpSkeleton::kP11RegionBlockStats)
+					{
+						regionProd = static_cast<VpSkeleton::ProductId>(pid);
+						break;
+					}
+				}
 				if (const std::shared_ptr<const VpSkeleton::GovernorPlan> usersPlan = lane.CurrentGovernorPlan())   // GF-P2b MUST-4 (2): the current users plan
 					for (const VpSkeleton::UserGrant& g : usersPlan->grants)
 						if (g.id < VpSkeleton::kUserProductBase
 							|| g.id == VpSkeleton::ProductVramUserId(VpSkeleton::kEdgeMap)
-							|| (g.id == VpSkeleton::ProductVramUserId(VpSkeleton::kP11RegionBlockStats)
-								&& (!laneState || !laneState->graph.Has(VpSkeleton::kP11RegionBlockStats))))
+							|| (regionProd < VpSkeleton::kProductCount
+								&& g.id == VpSkeleton::ProductVramUserId(regionProd)
+								&& (!laneState || !laneState->graph.Has(regionProd))))
 							full.push_back(std::string("VRAM ") + VpSkeleton::Token(g.tier) + " " + g.name + ": " + VpSkeleton::FormatMB(g.bytes) + " level " +
 								std::to_string(g.level) + (g.shed ? " (off)" : g.reduced ? " (reduced)" : ""));
 				if (gd != nullptr)

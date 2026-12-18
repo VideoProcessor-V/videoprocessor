@@ -541,6 +541,97 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     VpvHostInternal::SaveS3RenderParams(&h, &frameParams, frameParams);
     VpvS3FrameGuard guard(&h, &ReleaseS3FrameState);
     h.s3Frame.nextVectorGuard.Release();
+    // h3-latch K3 ([RT-03]): evaluate active_picture_startup_hold BEFORE entrance.SetActivePicture,
+    // SDR tone shape, AdaptiveDownscale, and occlusionMaskHook consume renderImage.crop / target.crop,
+    // and refit linear target.crop when re-applying a remembered crop so aspect ratio is never stretched.
+    bool startupRememberedCropApplied = false;
+    {
+        const bool holdEnabled = h.vpvSettings.activePictureStartupHold && !h.pipelineSlots.OriginalPathway();
+        h.startupCropHold.SetEnabled(holdEnabled);
+        const double nowSec = std::chrono::duration<double>(SteadyClock::now().time_since_epoch()).count();
+        const uint64_t req = h.startupHoldRequests.load(std::memory_order_acquire);
+        if (req != h.startupHoldSeen)
+        {
+            h.startupHoldSeen = req;
+            h.startupCropHold.Begin(nowSec);
+        }
+        const bool autoCrop = h.bill.bridge.automaticSourceCrop && *h.bill.bridge.automaticSourceCrop;
+        const bool fixedCrop = h.bill.bridge.fixedCropAspectConfigured && *h.bill.bridge.fixedCropAspectConfigured;
+        const bool cropWanted = !fixedCrop && ((autoCrop && h.bill.configuredScreenTarget) || submittedNls != nullptr);
+        const int rL = static_cast<int>(std::lround(renderImage.crop.x0));
+        const int rT = static_cast<int>(std::lround(renderImage.crop.y0));
+        const int rR = static_cast<int>(std::lround(renderImage.crop.x1));
+        const int rB = static_cast<int>(std::lround(renderImage.crop.y1));
+        const bool cropApplied = width > 0 && height > 0 && rR > rL && rB > rT &&
+            (rL > 0 || rT > 0 || rR < width || rB < height);
+        const bool decided = cropApplied ||
+            (hdrTrustedPicture.available && hdrTrustedPicture.sourceGeneration == frameGeneration);
+        StartupCropHold::Key holdKey{};
+        holdKey.width = width;
+        holdKey.height = height;
+        holdKey.format = VpvHostInternal::AlphaSourceFormatKey(state);
+        StartupCropHold::Rect holdRect{};
+        if (cropApplied)
+        {
+            holdRect.left = rL;
+            holdRect.top = rT;
+            holdRect.right = rR;
+            holdRect.bottom = rB;
+        }
+        const StartupCropHold::Action holdAction = h.startupCropHold.Frame(
+            holdKey, nowSec, cropWanted, decided, cropApplied, holdRect);
+        h.startupHoldBlack = (holdAction == StartupCropHold::Action::Black);
+        if (holdAction == StartupCropHold::Action::Remembered)
+        {
+            const StartupCropHold::Rect& rem = h.startupCropHold.RememberedCrop();
+            if (rem.Valid() && rem.left >= 0 && rem.top >= 0 && rem.right <= width && rem.bottom <= height)
+            {
+                renderImage.crop.x0 = static_cast<float>(rem.left);
+                renderImage.crop.y0 = static_cast<float>(rem.top);
+                renderImage.crop.x1 = static_cast<float>(rem.right);
+                renderImage.crop.y1 = static_cast<float>(rem.bottom);
+                startupRememberedCropApplied = true;
+                if (submittedNls == nullptr)
+                {
+                    const double remW = static_cast<double>(rem.right - rem.left);
+                    const double remH = static_cast<double>(rem.bottom - rem.top);
+                    const double outW = static_cast<double>(baseTarget.crop.x1 - baseTarget.crop.x0);
+                    const double outH = static_cast<double>(baseTarget.crop.y1 - baseTarget.crop.y0);
+                    if (remW > 0.0 && remH > 0.0 && outW > 0.0 && outH > 0.0)
+                    {
+                        const bool cfgScreen = h.bill.bridge.configuredScreenTarget && *h.bill.bridge.configuredScreenTarget;
+                        const double cfgAspect = (h.bill.bridge.configuredScreenAspect && *h.bill.bridge.configuredScreenAspect > 0.0)
+                            ? *h.bill.bridge.configuredScreenAspect : (outW / outH);
+                        const double anamorphic = (h.bill.bridge.anamorphicScale && *h.bill.bridge.anamorphicScale > 0.0)
+                            ? *h.bill.bridge.anamorphicScale : 1.0;
+                        const auto align = ResolveVerticalPictureAlignment(
+                            h.bill.bridge.verticalAlignment ? *h.bill.bridge.verticalAlignment : std::string());
+                        const int edgePad = h.bill.bridge.screenEdgePadding ? *h.bill.bridge.screenEdgePadding : 0;
+                        const AlphaSourceCrop::PresentationRect avail = {
+                            baseTarget.crop.x0, baseTarget.crop.y0, baseTarget.crop.x1, baseTarget.crop.y1 };
+                        const auto screen = AutoPictureAlignment::FitScreen(
+                            cfgScreen, cfgScreen, cfgAspect, anamorphic, avail, align, edgePad);
+                        const auto fit = AnamorphicPresentation::FitPicture(remW / remH, anamorphic, screen, align);
+                        if (fit.valid)
+                        {
+                            target.crop.x0 = static_cast<float>(fit.picture.left);
+                            target.crop.y0 = static_cast<float>(fit.picture.top);
+                            target.crop.x1 = static_cast<float>(fit.picture.right);
+                            target.crop.y1 = static_cast<float>(fit.picture.bottom);
+                        }
+                    }
+                }
+            }
+        }
+        if (holdAction != h.startupHoldLogged)
+        {
+            h.startupHoldLogged = holdAction;
+            DebugLog::Log("VP startup crop hold: action=%s source=%llu crop=%d,%d-%d,%d",
+                StartupCropHold::Name(holdAction),
+                static_cast<unsigned long long>(sourceSequence),
+                rL, rT, rR, rB);
+        }
+    }
     h.dejudderPicture = hdrTrustedPicture;
     {
         pl_rect2df rebaseActivePx{};
@@ -557,6 +648,10 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             rebaseActivePx.y0 = static_cast<float>(hdrTrustedPicture.top);
             rebaseActivePx.x1 = static_cast<float>(hdrTrustedPicture.right);
             rebaseActivePx.y1 = static_cast<float>(hdrTrustedPicture.bottom);
+        }
+        else if (startupRememberedCropApplied && lumaW == width && lumaH == height)
+        {
+            rebaseActivePx = renderImage.crop;
         }
         h.entrance.SetActivePicture(rebaseActivePx);
     }
@@ -1365,65 +1460,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             h.ReleaseFallback("extended range one-pass carry");
         h.SyncFallback(h.extendedRange.Fallback(h.vpvSettings.preserveExtendedRange));
     }
-    // h3-latch K3 ([RT-03]): active_picture_startup_hold runtime consumer — holds black on scope/NLS
-    // startup until the first active-picture crop decision lands (or maximumHold expires), and
-    // re-applies remembered crop across resets of the same raster/format.
-    {
-        const bool holdEnabled = h.vpvSettings.activePictureStartupHold && !h.pipelineSlots.OriginalPathway();
-        h.startupCropHold.SetEnabled(holdEnabled);
-        const double nowSec = std::chrono::duration<double>(SteadyClock::now().time_since_epoch()).count();
-        const uint64_t req = h.startupHoldRequests.load(std::memory_order_acquire);
-        if (req != h.startupHoldSeen)
-        {
-            h.startupHoldSeen = req;
-            h.startupCropHold.Begin(nowSec);
-        }
-        const bool autoCrop = h.bill.bridge.automaticSourceCrop && *h.bill.bridge.automaticSourceCrop;
-        const bool fixedCrop = h.bill.bridge.fixedCropAspectConfigured && *h.bill.bridge.fixedCropAspectConfigured;
-        const bool cropWanted = !fixedCrop && ((autoCrop && h.bill.configuredScreenTarget) || effectiveNls != nullptr);
-        const int rL = static_cast<int>(std::lround(renderImage.crop.x0));
-        const int rT = static_cast<int>(std::lround(renderImage.crop.y0));
-        const int rR = static_cast<int>(std::lround(renderImage.crop.x1));
-        const int rB = static_cast<int>(std::lround(renderImage.crop.y1));
-        const bool cropApplied = width > 0 && height > 0 && rR > rL && rB > rT &&
-            (rL > 0 || rT > 0 || rR < width || rB < height);
-        const bool decided = cropApplied ||
-            (hdrTrustedPicture.available && hdrTrustedPicture.sourceGeneration == frameGeneration);
-        StartupCropHold::Key holdKey{};
-        holdKey.width = width;
-        holdKey.height = height;
-        holdKey.format = VpvHostInternal::AlphaSourceFormatKey(state);
-        StartupCropHold::Rect holdRect{};
-        if (cropApplied)
-        {
-            holdRect.left = rL;
-            holdRect.top = rT;
-            holdRect.right = rR;
-            holdRect.bottom = rB;
-        }
-        const StartupCropHold::Action holdAction = h.startupCropHold.Frame(
-            holdKey, nowSec, cropWanted, decided, cropApplied, holdRect);
-        h.startupHoldBlack = (holdAction == StartupCropHold::Action::Black);
-        if (holdAction == StartupCropHold::Action::Remembered)
-        {
-            const StartupCropHold::Rect& rem = h.startupCropHold.RememberedCrop();
-            if (rem.Valid() && rem.left >= 0 && rem.top >= 0 && rem.right <= width && rem.bottom <= height)
-            {
-                renderImage.crop.x0 = static_cast<float>(rem.left);
-                renderImage.crop.y0 = static_cast<float>(rem.top);
-                renderImage.crop.x1 = static_cast<float>(rem.right);
-                renderImage.crop.y1 = static_cast<float>(rem.bottom);
-            }
-        }
-        if (holdAction != h.startupHoldLogged)
-        {
-            h.startupHoldLogged = holdAction;
-            DebugLog::Log("VP startup crop hold: action=%s source=%llu crop=%d,%d-%d,%d",
-                StartupCropHold::Name(holdAction),
-                static_cast<unsigned long long>(sourceSequence),
-                rL, rT, rR, rB);
-        }
-    }
+
     // Stage 6d (motion.consumers): the de-judder rendered-picture cache and the extras' geometry.
     h.RegisterDejudderCacheFrame(
         target, renderImage, relocatedSubtitle, subtitleCompositionSucceeded,

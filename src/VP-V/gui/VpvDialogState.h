@@ -104,6 +104,10 @@ struct DialogState
 	uint64_t dvTunnelTakeBackHeldFrames = 0;
 	std::string dvTunnelHandoffReason;
 	std::string lastDvTunnelDiagnostic;
+	uint64_t latchedDiffuseGen = 0;
+	bool latchedDiffuseActive = false;
+	unsigned latchedDiffuseWhite = 0;
+	unsigned latchedDiffuseCut = 0;
 
 	// Report-a-problem and diagnostic history state
 	StateReportSettings::Settings stateReportSettings;

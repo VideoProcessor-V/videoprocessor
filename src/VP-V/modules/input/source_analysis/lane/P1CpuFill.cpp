@@ -349,6 +349,7 @@ namespace Vpv
 								return false;
 							}
 							VpSkeleton::LaneTicket ticket;
+							bool publishIntoSlot = false;
 							const VpSkeleton::ClaimResult cr = set->Claim(
 								req.seq, VpSkeleton::Provenance::AheadLane, ~uint64_t(0), &ticket);
 							if (cr == VpSkeleton::ClaimResult::Stale)
@@ -367,25 +368,55 @@ namespace Vpv
 								if (pr == VpSkeleton::PublishedRead::Copied && out.bytes.size() == halfBytes)
 									return true;
 								out.bytes.clear();
-								out.lanePending = true;
-								out.declineReason = "p1_cpu: lane claimed slot";
-								return false;
+								const VpSkeleton::SlotWord w = set->WordFor(req.seq);
+								const uint64_t slotSeq = set->FrameOf(w);
+								if (slotSeq == req.seq && w.state == VpSkeleton::SlotState::Published)
+								{
+									out.bytes.clear();
+									pr = VpSkeleton::ReadPublishedBytes(lease, VpSkeleton::kP1HalfLuma, req.seq, halfBytes,
+										[&out](const uint8_t* bytes, size_t n) {
+											out.bytes.assign(bytes, bytes + n);
+										});
+									if (pr == VpSkeleton::PublishedRead::Copied && out.bytes.size() == halfBytes)
+										return true;
+									out.bytes.clear();
+								}
+								if (slotSeq == req.seq && w.state == VpSkeleton::SlotState::Writing)
+								{
+									out.lanePending = true;
+									out.declineReason = "p1_cpu: lane writing slot";
+									return false;
+								}
+								if (slotSeq != req.seq ||
+									w.state == VpSkeleton::SlotState::Empty ||
+									w.state == VpSkeleton::SlotState::Released ||
+									w.state == VpSkeleton::SlotState::ReleasedLaneOwned)
+								{
+									out.declineReason = "p1_cpu: lane slot recycled past frame";
+									return false;
+								}
 							}
-							if (cr != VpSkeleton::ClaimResult::Claimed)
+							else if (cr != VpSkeleton::ClaimResult::Claimed)
 							{
 								out.lanePending = true;
 								out.declineReason = "p1_cpu: lane slot unavailable";
 								return false;
 							}
-							if (!set->Writable(ticket))
+							else
 							{
-								set->Unclaim(ticket);
-								out.lanePending = true;
-								out.declineReason = "p1_cpu: lane slot pinned";
-								return false;
+								publishIntoSlot = true;
 							}
-							VpSkeleton::Header scratch;
-							VpSkeleton::LaneInputs pins;
+							if (publishIntoSlot)
+							{
+								if (!set->Writable(ticket))
+								{
+									set->Unclaim(ticket);
+									out.lanePending = true;
+									out.declineReason = "p1_cpu: lane slot pinned";
+									return false;
+								}
+								VpSkeleton::Header scratch;
+								VpSkeleton::LaneInputs pins;
 							if (!lease.table->LaneAncestors(VpSkeleton::kP1HalfLuma, req.seq, scratch, pins, /*countWaits*/ false))
 							{
 								set->Unclaim(ticket);
@@ -413,29 +444,38 @@ namespace Vpv
 								pins.Unpin();
 								VpSkeleton::LaneTicket a = ticket;
 								set->Abandon(a);
-								out.lanePending = true;
-								out.declineReason = "p1_cpu: seal preempted slot";
-								return false;
+								const VpSkeleton::SlotWord wAfter = set->WordFor(req.seq);
+								if (!(set->FrameOf(wAfter) == req.seq &&
+									(wAfter.state == VpSkeleton::SlotState::Rejected ||
+									 wAfter.state == VpSkeleton::SlotState::RejectedLaneOwned)))
+								{
+									out.lanePending = true;
+									out.declineReason = "p1_cpu: seal preempted slot";
+									return false;
+								}
 							}
-							uint8_t* const ringDst = lease.bytes->Ring(size_t(ticket.slot));
-							const ::ComputeOnce::FrameScope frameScope(
-								static_cast<int64_t>(req.seq), "p1-cpu-fill", static_cast<int64_t>(req.id));
-							if (!VpLaneProducts::ComputeHalfLuma(view, ringDst, halfBytes))
+							else
 							{
+								uint8_t* const ringDst = lease.bytes->Ring(size_t(ticket.slot));
+								const ::ComputeOnce::FrameScope frameScope(
+									static_cast<int64_t>(req.seq), "p1-cpu-fill", static_cast<int64_t>(req.id));
+								if (!VpLaneProducts::ComputeHalfLuma(view, ringDst, halfBytes))
+								{
+									pins.Unpin();
+									VpSkeleton::LaneTicket a = ticket;
+									set->Abandon(a);
+									out.declineReason = "p1_cpu: half-luma compute failed";
+									return false;
+								}
+								out.bytes.assign(ringDst, ringDst + halfBytes);
+								set->MarkRenderMade(req.seq);
+								const VpSkeleton::PublishResult pr = set->Publish(ticket);
 								pins.Unpin();
-								VpSkeleton::LaneTicket a = ticket;
-								set->Abandon(a);
-								out.declineReason = "p1_cpu: half-luma compute failed";
-								return false;
+								if (pr != VpSkeleton::PublishResult::Published)
+									set->ClearRenderMade(req.seq);
+								return true;
 							}
-							// Copy out.bytes BEFORE Publish while this thread exclusively owns the Writing slot.
-							out.bytes.assign(ringDst, ringDst + halfBytes);
-							set->MarkRenderMade(req.seq);
-							const VpSkeleton::PublishResult pr = set->Publish(ticket);
-							pins.Unpin();
-							if (pr != VpSkeleton::PublishResult::Published)
-								set->ClearRenderMade(req.seq);
-							return true;
+							}
 						}
 						const ::ComputeOnce::FrameScope frameScope(
 							static_cast<int64_t>(req.seq), "p1-cpu-fill", static_cast<int64_t>(req.id));

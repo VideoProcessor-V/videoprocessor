@@ -511,9 +511,9 @@ namespace VpMotionWarmup
 			if (!o.vectors->Run(o.matcher->Field(), o.matcher->FrameTrust(), m.minTrustedShare, 0.5f, geometry, cached->params.w,
 				cached->params.h, vectorsOut, o.matcher->SubField(), &m, o.matcher->Camera()))
 				return false;
-			// Release vector-field and matcher pyramid textures before the final rendered-warp output pass.
+			// Release vector-field scratch before the final rendered-warp output pass; keep o.matcher alive until
+			// pl_render_image finishes because o.occlusion (PL_HOOK_OUTPUT) samples o.matcher->Occlusion(0).
 			o.vectors.reset();
-			o.matcher.reset();
 			if (Cancelled())
 				return false;
 			// The extra: the warped picture 1:1 with only the OUTPUT-stage hooks (matching DejudderExtrasPresent.cpp:
@@ -540,7 +540,10 @@ namespace VpMotionWarmup
 			target.crop = geometry.targetCrop;
 			target.lut = nullptr;
 			target.lut_type = PL_LUT_UNKNOWN;
-			return pl_render_image(o.renderer, &frame, &target, &extra);
+			const bool ok = pl_render_image(o.renderer, &frame, &target, &extra);
+			o.occlusion.reset();
+			o.matcher.reset();
+			return ok;
 		}
 	};
 

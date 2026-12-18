@@ -204,7 +204,7 @@ namespace CameraLink
 		FitCounters& MutableCounters() { return m_counters; }
 		uint64_t HistoryHash() const { return m_producer ? m_producer->HistoryHash() : 0; }
 		CameraFitProducer* Producer() { return m_producer.get(); }
-		CameraFitWorker* Worker() { return m_worker.get(); }
+		CameraFitWorker* Worker() { const std::shared_ptr<CameraFitWorker> w = std::atomic_load(&m_worker); return w.get(); }
 		CameraRecordPool* Pool() { return m_pool.get(); }
 		CameraSmoother* Smoother() { return m_smoother.get(); }
 		// Updates the P9 smoother's lead from the measured queue / lane depth (no-op when P9 is off).
@@ -237,6 +237,7 @@ namespace CameraLink
 		std::function<std::shared_ptr<const CameraModel::GuidanceFrame>(uint64_t)> guideProvider;
 
 	private:
+		std::shared_ptr<CameraFitWorker> WorkerShared() const { return std::atomic_load(&m_worker); }
 		void Teardown();
 		void AttachLease(const VpSkeleton::LaneLease& first, VpSkeleton::LaneLeaseSource source);
 		void OnLaneRebound();

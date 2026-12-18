@@ -510,6 +510,23 @@ namespace TdV2
 
 		uint64_t lastArenaDemandBytes = 0u;
 
+		static uint64_t EstimateArenaDemandBytes(pl_gpu gpu, int w, int h, int cw, int ch,
+			DeliveredChromaFormat delivFmt, ChromaSubsampling codedSub, const Config& cfg)
+		{
+			if (gpu == nullptr || w <= 0 || h <= 0)
+				return 0u;
+			std::vector<VpSkeleton::ArenaRequest> allReqs =
+				Gpu::TdV2GpuEngine::ArenaRequestsForConfig(gpu, w, h, cfg);
+			if (cw > 0 && ch > 0)
+			{
+				const std::vector<VpSkeleton::ArenaRequest> chromaReqs =
+					Gpu::TdV2ChromaGpuEngine::ArenaRequestsForConfig(
+						gpu, w, h, codedSub, delivFmt, cfg, ChromaGridStatus::Identified);
+				allReqs.insert(allReqs.end(), chromaReqs.begin(), chromaReqs.end());
+			}
+			return VpSkeleton::PlanArena(allReqs, VpSkeleton::Tier::T2).bytes;
+		}
+
 		void DeclareScratchArenaExtraHeld(const void* vramOwner, uint64_t demandBytes, uint64_t heldBytes)
 		{
 			if (vramOwner == nullptr || demandBytes == 0u)

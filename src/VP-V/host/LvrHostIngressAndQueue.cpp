@@ -591,6 +591,23 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 		for (auto it = rs.m_frameMeta.begin(); it != rs.m_frameMeta.end(); )
 		{
 			const uint64_t seq = it->first;
+			if (it->second.dequeuedOnce)
+			{
+				bool repeatStillQueued = false;
+				for (const auto& qf : r.m_frameQueue)
+				{
+					if (qf.sourceSequence == seq)
+					{
+						repeatStillQueued = true;
+						break;
+					}
+				}
+				if (repeatStillQueued || rs.m_currentFrameMeta.arrivalQpc == it->second.arrivalQpc)
+					++it;
+				else
+					it = rs.m_frameMeta.erase(it);
+				continue;
+			}
 			bool stillQueued = false;
 			for (const auto& qf : r.m_frameQueue)
 			{
@@ -1176,9 +1193,12 @@ void VpvHostAccess::OnFrameDequeued(
 			// Preserve steady per-frame metadata (HDR10+, filmHz, arrivalQpc, fileFrame) across cadenceRepeat
 			// re-dequeues of sourceSequence (pruned when sourceSequence + 1 dequeues), while consuming one-shot
 			// ingress gap/discontinuity transition flags once on the initial dequeue.
+			it->second.dequeuedOnce = true;
 			it->second.gapBefore = false;
+			it->second.gapFrames = 0;
 			it->second.gapCause = nullptr;
 			it->second.fileDiscontinuity = false;
+			it->second.filmUpdate = false;
 			s->drawFileNominalRange = dequeuedMeta.fileFrame
 				? dequeuedMeta.fileNominalRange
 				: FileFrameTiming::kNominalRangeUnknown;
@@ -1231,7 +1251,7 @@ void VpvHostAccess::OnFrameDequeued(
 					return pairRateHz > 0.0 ? static_cast<double>(seq) / pairRateHz : 0.0;
 				};
 				const bool interpolatingNow = s->interpolating;
-				const bool frontFilmUpdate = frontMeta && frontMeta->filmUpdate;
+				const bool frontFilmUpdate = !r.m_frameQueue.front().cadenceRepeat && frontMeta && frontMeta->filmUpdate;
 				const bool frontGapBefore = frontMeta && frontMeta->gapBefore;
 				const VpvQueuedFrameMeta* const secondMeta =
 					r.m_frameQueue.size() >= 2 ? metaOf(r.m_frameQueue[1].sourceSequence) : nullptr;
@@ -1910,7 +1930,17 @@ void VpvHostAccess::PlanOutputs(
 				{
 					auto dropped = std::move(r.m_frameQueue.front());
 					r.m_frameQueue.pop_front();
-					rs.m_frameMeta.erase(dropped.sourceSequence);
+					bool sameSeqRemaining = false;
+					for (const auto& qf : r.m_frameQueue)
+					{
+						if (qf.sourceSequence == dropped.sourceSequence)
+						{
+							sameSeqRemaining = true;
+							break;
+						}
+					}
+					if (!sameSeqRemaining)
+						rs.m_frameMeta.erase(dropped.sourceSequence);
 					r.m_activePictureTimeline.MarkDiscarded(
 						dropped.activePictureIdentity,
 						dropped.frame.GetCounter(),
@@ -1981,12 +2011,7 @@ bool VpvHostAccess::TryPresentCalibrationPattern(LibplaceboVideoRenderer& r)
 {
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
-	{
-		if (RendererState* rsOrig = VpvHostStore::FindRenderer(&r))
-			if (CalibrationLutHost::IsTakingOver(rsOrig->m_calibrationPatternActive))
-				rsOrig->EndCalibrationPatternsForTeardown(nullptr);
 		return false;
-	}
 	RendererState* rs = VpvHostStore::FindRenderer(&r);
 	ImplState* s = rs ? rs->FindImpl() : nullptr;
 	if (!s || !CalibrationLutHost::IsTakingOver(rs->m_calibrationPatternActive))

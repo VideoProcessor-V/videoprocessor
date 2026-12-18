@@ -2120,7 +2120,7 @@ namespace EntranceSegment
 					}
 					else
 					{
-						terms.p10gMissingWhy = rP10g.Ok() ? "invalid GPU handle" : VpSkeleton::Token(rP10g.cause);
+						terms.p10gMissingWhy = rRgbSplit.Ok() ? "invalid GPU handle" : VpSkeleton::Token(rRgbSplit.cause);
 					}
 				}
 				else

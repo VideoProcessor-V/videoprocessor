@@ -93,6 +93,10 @@ namespace Vpv
 			pathwayRefusals_.store(0, std::memory_order_relaxed);
 			pendingDrainCount_.store(0, std::memory_order_relaxed);
 			pendingDrainOverflow_.store(0, std::memory_order_relaxed);
+			{
+				std::lock_guard<std::mutex> lock(pendingOverflowMutex_);
+				pendingOverflowHosts_.clear();
+			}
 			ClearCurrentFrameTableForTesting();
 			ResetThisThreadFrameForTesting();
 		}
@@ -158,19 +162,19 @@ namespace Vpv
 		{
 			if (!host)
 				return;
-			bool wasSet = false;
-			const bool ok = pathway_.UpsertTransform(host, [&wasSet](uint64_t cur, bool) {
-				wasSet = (cur & kPathwayPendingDrainBit) != 0u;
+			const bool ok = pathway_.UpsertTransform(host, [this](uint64_t cur, bool) {
+				if ((cur & kPathwayPendingDrainBit) == 0u)
+					pendingDrainCount_.fetch_add(1u, std::memory_order_acq_rel);
 				return cur | kPathwayPendingDrainBit;
 			});
-			if (ok)
+			if (!ok)
 			{
-				if (!wasSet)
-					pendingDrainCount_.fetch_add(1u, std::memory_order_release);
-			}
-			else
-			{
-				pendingDrainOverflow_.fetch_add(1u, std::memory_order_release);
+				std::lock_guard<std::mutex> lock(pendingOverflowMutex_);
+				if (std::find(pendingOverflowHosts_.begin(), pendingOverflowHosts_.end(), host) == pendingOverflowHosts_.end())
+				{
+					pendingOverflowHosts_.push_back(host);
+					pendingDrainOverflow_.fetch_add(1u, std::memory_order_acq_rel);
+				}
 			}
 		}
 
@@ -178,23 +182,36 @@ namespace Vpv
 		{
 			if (!host || !AnyPendingOriginalDrain())
 				return false;
-			if (pendingDrainOverflow_.load(std::memory_order_acquire) != 0u)
-				return true;
 			uint64_t word = 0;
-			return pathway_.Read(host, word) && (word & kPathwayPendingDrainBit) != 0u;
+			if (pathway_.Read(host, word) && (word & kPathwayPendingDrainBit) != 0u)
+				return true;
+			if (pendingDrainOverflow_.load(std::memory_order_acquire) != 0u)
+			{
+				std::lock_guard<std::mutex> lock(pendingOverflowMutex_);
+				return std::find(pendingOverflowHosts_.begin(), pendingOverflowHosts_.end(), host) != pendingOverflowHosts_.end();
+			}
+			return false;
 		}
 
 		void ExtensionHub::DrainOriginalPathwayRenderThread(const void* host)
 		{
 			if (!host || !HasPendingOriginalDrain(host))
 				return;
-			bool wasSet = false;
-			pathway_.TransformIfPresent(host, [&wasSet](uint64_t cur) {
-				wasSet = (cur & kPathwayPendingDrainBit) != 0u;
+			pathway_.TransformIfPresent(host, [this](uint64_t cur) {
+				if ((cur & kPathwayPendingDrainBit) != 0u)
+					pendingDrainCount_.fetch_sub(1u, std::memory_order_acq_rel);
 				return cur & ~kPathwayPendingDrainBit;
 			});
-			if (wasSet)
-				pendingDrainCount_.fetch_sub(1u, std::memory_order_acq_rel);
+			if (pendingDrainOverflow_.load(std::memory_order_acquire) != 0u)
+			{
+				std::lock_guard<std::mutex> lock(pendingOverflowMutex_);
+				const auto it = std::find(pendingOverflowHosts_.begin(), pendingOverflowHosts_.end(), host);
+				if (it != pendingOverflowHosts_.end())
+				{
+					pendingOverflowHosts_.erase(it);
+					pendingDrainOverflow_.fetch_sub(1u, std::memory_order_acq_rel);
+				}
+			}
 			RE::Context ctx;
 			ctx.host = host;
 			// Strict teardown order matching OnLifecycle(GpuReleased / SettingsApplied original=1):
@@ -364,13 +381,21 @@ namespace Vpv
 				std::lock_guard<std::mutex> lock(hostsMutex_);
 				hosts_.erase(host);
 			}
-			bool wasPendingDrain = false;
-			pathway_.TransformIfPresent(host, [&wasPendingDrain](uint64_t cur) {
-				wasPendingDrain = (cur & kPathwayPendingDrainBit) != 0u;
+			pathway_.TransformIfPresent(host, [this](uint64_t cur) {
+				if ((cur & kPathwayPendingDrainBit) != 0u)
+					pendingDrainCount_.fetch_sub(1u, std::memory_order_acq_rel);
 				return cur & ~kPathwayPendingDrainBit;
 			});
-			if (wasPendingDrain)
-				pendingDrainCount_.fetch_sub(1u, std::memory_order_acq_rel);
+			if (pendingDrainOverflow_.load(std::memory_order_acquire) != 0u)
+			{
+				std::lock_guard<std::mutex> lock(pendingOverflowMutex_);
+				const auto it = std::find(pendingOverflowHosts_.begin(), pendingOverflowHosts_.end(), host);
+				if (it != pendingOverflowHosts_.end())
+				{
+					pendingOverflowHosts_.erase(it);
+					pendingDrainOverflow_.fetch_sub(1u, std::memory_order_acq_rel);
+				}
+			}
 			pathway_.Remove(host);
 			ForgetCurrentFrame(host);   // L-CORE: a renderer recreated at this address starts with no frame
 		}

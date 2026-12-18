@@ -137,7 +137,8 @@ namespace CameraLink
 	void CameraLinkCore::OnLaneRebound()
 	{
 		// A rebuilt graph can size the P7 ring differently: the seal marks follow it (the pool keeps its own capacity).
-		const VpSkeleton::LaneLease l = m_worker ? m_worker->Lease() : VpSkeleton::LaneLease();
+		const std::shared_ptr<CameraFitWorker> w = WorkerShared();
+		const VpSkeleton::LaneLease l = w ? w->Lease() : VpSkeleton::LaneLease();
 		VpSkeleton::SlotSet* set = l.table ? l.table->Find(VpSkeleton::kP7CameraFit) : nullptr;
 		if (set && set->Ring() != m_sealedMark.size())
 			m_sealedMark.assign(set->Ring(), ~uint64_t(0));
@@ -344,7 +345,8 @@ namespace CameraLink
 
 	bool CameraLinkCore::SubmitAheadField(std::shared_ptr<const FieldCopy> field, const AheadCopy* global)
 	{
-		if (!m_worker || !field || field->origin != FieldOrigin::Ahead)
+		const std::shared_ptr<CameraFitWorker> worker = WorkerShared();
+		if (!worker || !field || field->origin != FieldOrigin::Ahead)
 			return false;
 		CameraFitJob job;
 		job.seq = field->seq;
@@ -368,7 +370,7 @@ namespace CameraLink
 			job.facts.engineGx = global->globalX;
 			job.facts.engineGy = global->globalY;
 		}
-		if (!m_worker->Submit(job))
+		if (!worker->Submit(job))
 			return false;
 		if (job.seq > m_lastSubmittedSeq)
 			m_lastSubmittedSeq = job.seq;
@@ -379,7 +381,8 @@ namespace CameraLink
 
 	bool CameraLinkCore::SubmitAheadCopy(std::shared_ptr<const AheadCopy> copy)
 	{
-		if (!m_worker || !copy)
+		const std::shared_ptr<CameraFitWorker> worker = WorkerShared();
+		if (!worker || !copy)
 			return false;
 		CameraFitJob job;
 		job.seq = copy->seq;
@@ -405,7 +408,7 @@ namespace CameraLink
 		job.tsFrom = d.tsFrom;
 		job.tsTo = d.tsTo;
 		job.facts.deadlineMicros = 0;
-		if (!m_worker->Submit(job))
+		if (!worker->Submit(job))
 			return false;
 		if (job.seq > m_lastSubmittedSeq)
 			m_lastSubmittedSeq = job.seq;
@@ -427,7 +430,8 @@ namespace CameraLink
 
 	void CameraLinkCore::PollAhead()
 	{
-		if (!AheadActive() || !m_worker || !m_pool)
+		const std::shared_ptr<CameraFitWorker> worker = WorkerShared();
+		if (!AheadActive() || !worker || !m_pool)
 			return;
 		// A seed fallback is in flight: its frame must be fitted before any later ahead pair (the fit history is in frame order).
 		if (!m_seedPending.empty())
@@ -438,10 +442,10 @@ namespace CameraLink
 			const uint64_t latest = m_engine ? m_engine->LatestVerifiedFieldSeq() : 0;
 			m_aheadNext = (std::max)((std::max)(m_renderSeq, latest), m_lastRequestedField) + 1;
 		}
-		const VpSkeleton::LaneLease lease = m_worker->Lease();
+		const VpSkeleton::LaneLease lease = worker->Lease();
 		for (uint64_t k = 0; k < kMaxFieldsPerPump; ++k)
 		{
-			if (m_worker->Pending() >= kAheadQueue)
+			if (worker->Pending() >= kAheadQueue)
 				break;   // back-pressure: ask again at the next phase (never a drop)
 			const uint64_t seq = m_aheadNext;
 			AheadCopy copy;
@@ -483,7 +487,8 @@ namespace CameraLink
 		PoolEntry e;
 		const bool have = m_pool->Get(seq, e, true);
 		// Re-check at the seal: the stamp honoured at the publish against the frame's stamp now (a resync after the publish rejects it).
-		VpIndicator::Indicator* ind = l.indicator ? l.indicator : (m_worker ? m_worker->Lease().indicator : nullptr);
+		const std::shared_ptr<CameraFitWorker> worker = WorkerShared();
+		VpIndicator::Indicator* ind = l.indicator ? l.indicator : (worker ? worker->Lease().indicator : nullptr);
 		if (sealed && have && e.haveHonoured && ind && !VpIndicator::SameFor(e.honoured, ind->StampOf(seq), kP7StampMask))
 			sealed = false;
 		if (sealed && have && P2Stale(e))
@@ -520,7 +525,8 @@ namespace CameraLink
 	bool CameraLinkCore::SubmitField(std::shared_ptr<const FieldCopy> field, const FramePhaseFacts& f)
 	{
 		(void)f;
-		if (!m_worker || !field)
+		const std::shared_ptr<CameraFitWorker> worker = WorkerShared();
+		if (!worker || !field)
 			return false;
 		// F2 provenance: the GUIDED live matcher field is never fitted (the fit would re-measure its own guide). Seed, Ahead (the
 		// producer's unguided NVOF pair, AheadFlow.h) and Synthetic are accepted.
@@ -552,7 +558,7 @@ namespace CameraLink
 		// Decision (overrides doc 56 1.4 deadline row): the Fitter gets NO deadline. Every pair is fully fitted, so the history is
 		// deterministic; lateness is judged only at the publish / seal.
 		job.facts.deadlineMicros = 0;
-		if (!m_worker->Submit(job))
+		if (!worker->Submit(job))
 			return false;
 		if (job.seq > m_lastSubmittedSeq)
 			m_lastSubmittedSeq = job.seq;
@@ -564,7 +570,8 @@ namespace CameraLink
 	{
 		if (!m_active || !m_pool)
 			return;
-		if (m_worker && m_worker->Rebind())   // the lane was rebuilt: take the new lease (and size the seal marks)
+		const std::shared_ptr<CameraFitWorker> worker = WorkerShared();
+		if (worker && worker->Rebind())   // the lane was rebuilt: take the new lease (and size the seal marks)
 			OnLaneRebound();
 		// GEM-127 AMEND-2: the vectors-valid epoch (IVectorEngine::FieldEra: a seek / resync / gap restarted the numbering) is judged FIRST,
 		// before any seal, so the old era's on-time / retired marks never judge the first frame of the new numbering.
@@ -587,8 +594,8 @@ namespace CameraLink
 				ClearAheadMarks();
 				if (m_ring)
 					m_ring->Clear();   // POD1-H5: transition in-flight native slots to Draining on renumber/reset
-				if (m_worker)
-					m_worker->ResetRenderPosition(0);
+				if (worker)
+					worker->ResetRenderPosition(0);
 				if (renumber)
 				{
 					if (m_pool)
@@ -738,11 +745,11 @@ namespace CameraLink
 				}
 			}
 			PollAhead();
-			if (m_worker)
-				m_worker->Tick(m_renderSeq);   // the parked results see the new render position (the bridge's markers of it exist now)
+			if (worker)
+				worker->Tick(m_renderSeq);   // the parked results see the new render position (the bridge's markers of it exist now)
 		}
-		if (m_settings.deterministic && m_worker)
-			m_worker->ProcessQueued();
+		if (m_settings.deterministic && worker)
+			worker->ProcessQueued();
 		// Queue-full drops since the last frame.
 		const uint64_t qf = m_counters.queueFull.load(std::memory_order_relaxed);
 		if (qf != m_seenQueueFull)
@@ -795,14 +802,15 @@ namespace CameraLink
 			// AHEAD FIT: after the render the on-time target's inputs of the next frame exist (the skeleton feeds them at AfterRender):
 			// the parked results try again, and pairs the producer finished meanwhile are taken.
 			PollAhead();
-			if (m_worker)
-				m_worker->Tick(m_renderSeq);
+			if (const std::shared_ptr<CameraFitWorker> worker = WorkerShared())
+				worker->Tick(m_renderSeq);
 		}
 	}
 
 	size_t CameraLinkCore::ProcessPending()
 	{
-		return m_worker ? m_worker->ProcessQueued() : 0;
+		const std::shared_ptr<CameraFitWorker> worker = WorkerShared();
+		return worker ? worker->ProcessQueued() : 0;
 	}
 
 	uint64_t CameraLinkCore::ReadbackFlushCount() const
@@ -933,10 +941,11 @@ namespace CameraLink
 			return;
 		lines.push_back(StatusLine(m_counters));
 		lines.push_back(PhotometricStatusLine(m_counters));
-		if (m_worker && !m_settings.deterministic)
+		if (const std::shared_ptr<CameraFitWorker> worker = WorkerShared())
+			if (!m_settings.deterministic)
 		{
 			// H2: where the R3 GPU form runs, and how often it was later than the pair period (skipped, the vector model stood).
-			const std::string adapter = m_worker->PhotoGpuAdapter();
+			const std::string adapter = worker->PhotoGpuAdapter();
 			lines.push_back("camera photometric refine GPU: " + (adapter.empty() ? std::string("not made yet (no luma pair yet)") : adapter)
 				+ "; " + std::to_string(m_counters.photoSkippedLate.load()) + " pairs skipped late (the GPU had not answered within the pair period)");
 		}
@@ -985,11 +994,12 @@ namespace CameraLink
 			m_counters.p2RefusedUse.fetch_add(1, std::memory_order_relaxed);   // G-A3 at the consumer read
 			return nullptr;
 		}
-		if (e.haveHonoured && m_worker)
+		const std::shared_ptr<CameraFitWorker> worker = WorkerShared();
+		if (e.haveHonoured && worker)
 		{
 			// AHEAD FIT re-check at consumption: the stamp honoured at the publish must still be the frame's stamp in the Indicator of the
 			// lane it was published into (a resync after the publish rejects the record here too; counted, shown in the ahead status line).
-			const VpSkeleton::LaneLease l = e.onTime && m_onTimeSource ? m_onTimeSource() : m_worker->Lease();
+			const VpSkeleton::LaneLease l = e.onTime && m_onTimeSource ? m_onTimeSource() : worker->Lease();
 			if (l.indicator && !VpIndicator::SameFor(e.honoured, l.indicator->StampOf(seq), kP7StampMask))
 			{
 				m_counters.staleAtUse.fetch_add(1, std::memory_order_relaxed);
@@ -1004,7 +1014,8 @@ namespace CameraLink
 		// The slot the owner published into: the on-time target first (an on-time record is there), then its own lag-bridge lane.
 		if (m_onTimeSource && ReadP7Slot(m_onTimeSource(), seq, r, withBlocks))
 			return true;
-		return m_worker && ReadP7Slot(m_worker->Lease(), seq, r, withBlocks);
+		const std::shared_ptr<CameraFitWorker> worker = WorkerShared();
+		return worker && ReadP7Slot(worker->Lease(), seq, r, withBlocks);
 	}
 
 	std::shared_ptr<const CameraModel::CameraMotion> CameraLinkCore::OnTimeRecord(uint64_t seq, OnTimeCheck check, OnTimeMiss& why) const

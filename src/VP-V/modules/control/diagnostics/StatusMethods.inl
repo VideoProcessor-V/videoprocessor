@@ -106,7 +106,8 @@ bool VpvHostAccess::RendererState::SetCalibrationPattern(
 
 void VpvHostAccess::RendererState::EndCalibrationPatternsForTeardown(ImplState* implHint)
 {
-	ImplState* const impl = implHint ? implHint : FindImpl();
+	const std::shared_ptr<ImplState> implHold = implHint ? std::shared_ptr<ImplState>() : FindImplShared();
+	ImplState* const impl = implHint ? implHint : implHold.get();
 	CalibrationLutHost::EndPatternsForTeardown(
 		impl ? &impl->calibrationHost : nullptr,
 		m_calibrationPatternActive,

@@ -146,37 +146,28 @@ namespace Vpv
 			// Render thread, GPU-legal phase: destroy the textures the memo handed back.
 			void FlushReleases()
 			{
-				std::vector<DeadTex> dead;
-				{
-					std::lock_guard<std::mutex> g(m_pool->mutex);
-					dead.swap(m_pool->dead);
-					m_pool->stats.destroyed += dead.size();
-				}
-				for (DeadTex& d : dead)
-					if (m_gpu != nullptr && d.tex != nullptr)
-						pl_tex_destroy(m_gpu, &d.tex);
+				FlushReleasesImpl(false);
 			}
 			// The device is alive and goes (GpuReleased / Shutdown): everything handed back is destroyed, the dispatch too; the pool
-			// closes (a later hand-back is forgotten). The memo released its GPU spots first.
+			// closes atomically under the same lock so no off-thread Retire() can slip into dead[] after the final drain.
 			void Release()
 			{
-				FlushReleases();
-				Close();
+				FlushReleasesImpl(true);
 				if (m_dispatch != nullptr && m_gpu != nullptr)
 					pl_dispatch_destroy(&m_dispatch);
 				m_dispatch = nullptr;
 				m_gpu = nullptr;
 				m_backend.gpu = nullptr;
 			}
-			// The device died without GpuReleased: forget every device object WITHOUT calling libplacebo.
+			// The device died without GpuReleased: close the pool and forget every device object WITHOUT calling libplacebo.
 			void Abandon()
 			{
 				{
 					std::lock_guard<std::mutex> g(m_pool->mutex);
+					m_pool->open = false;
 					m_pool->stats.forgotten += m_pool->dead.size();
 					m_pool->dead.clear();
 				}
-				Close();
 				m_dispatch = nullptr;
 				m_gpu = nullptr;
 				m_backend.gpu = nullptr;
@@ -212,10 +203,32 @@ namespace Vpv
 						++stats.forgotten;   // the device went first: never destroyed through a device that may be gone
 				}
 			};
+			void FlushReleasesImpl(bool closePool)
+			{
+				std::vector<DeadTex> dead;
+				{
+					std::lock_guard<std::mutex> g(m_pool->mutex);
+					if (closePool)
+						m_pool->open = false;
+					dead.swap(m_pool->dead);
+					if (m_gpu != nullptr)
+						m_pool->stats.destroyed += dead.size();
+					else
+						m_pool->stats.forgotten += dead.size();
+				}
+				if (m_gpu != nullptr)
+				{
+					for (DeadTex& d : dead)
+						if (d.tex != nullptr)
+							pl_tex_destroy(m_gpu, &d.tex);
+				}
+			}
 			void Close()
 			{
 				std::lock_guard<std::mutex> g(m_pool->mutex);
 				m_pool->open = false;
+				m_pool->stats.forgotten += m_pool->dead.size();
+				m_pool->dead.clear();
 			}
 
 			pl_gpu m_gpu = nullptr;

@@ -357,7 +357,11 @@ vec2 ownGrainVar = (u_has_clean_split > 0.5 && ogCell.z > 0.5)
                        max(0.0, hVarCell - chRetGVar * TD_GAIN_FINE * u_psd_fine);
     int cellAc = (cleanTexMH > u_activity_tex_floor) ? 1 : 0;
     if (!cellNonFinite && u_has_clean_split < 0.5 && chRetGVar <= TD_NUM_FLOOR && !coarseOnly && !isFace && !focusChange && !isDefocused)
-        chRetGVar = td_chroma_unsplit_proj_ir(cell, chIdx, K, hPoolR);
+    {
+        float rawProjIr = td_chroma_unsplit_proj_ir(cell, chIdx, K, hPoolR);
+        float projGate = td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, rawProjIr);
+        chRetGVar = rawProjIr * projGate;
+    }
 
     bool refBlurrierM0 = false;
     bool refBlurrierM1 = false;

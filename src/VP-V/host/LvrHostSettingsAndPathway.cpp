@@ -1185,38 +1185,44 @@ void VpvHostAccess::AfterBuild(LibplaceboVideoRenderer& r)
 			const bool effectiveOriginal = haveBuildOriginal ? buildOriginal : deferred.candidateOriginalPathway;
 			const bool effectiveProjectorRuns = !effectiveOriginal && deferred.projectorRuns;
 			rs.m_lowLatencyQueue = !effectiveOriginal && deferred.lowLatencyQueue;
-			rs.m_dynamicDrive.ApplyAcceptedSnapshot(
-				&r,
-				deferred.effectiveDriveCandidate.get(),
-				deferred.hasExplicitPathway,
-				effectiveOriginal,
-				deferred.effectiveDriveSnapshot,
-				deferred.sourceKind,
-				rs.DynamicDriveContext(),
-				/*rebuilding=*/false,
-				/*implInitialized=*/false,
-				effectiveProjectorRuns);
-			rs.m_hasAcceptedDriveSnapshot.store(!effectiveOriginal, std::memory_order_release);
-			rs.m_acceptedDriveProjectorRuns.store(effectiveProjectorRuns, std::memory_order_release);
-			rs.m_pendingDynamicDriveAttach.store(effectiveProjectorRuns, std::memory_order_release);
+			{
+				std::lock_guard<std::mutex> stateGuard(r.m_stateMutex);
+				rs.m_dynamicDrive.ApplyAcceptedSnapshot(
+					&r,
+					deferred.effectiveDriveCandidate.get(),
+					deferred.hasExplicitPathway,
+					effectiveOriginal,
+					deferred.effectiveDriveSnapshot,
+					deferred.sourceKind,
+					rs.DynamicDriveContext(),
+					/*rebuilding=*/false,
+					/*implInitialized=*/false,
+					effectiveProjectorRuns);
+				rs.m_hasAcceptedDriveSnapshot.store(!effectiveOriginal, std::memory_order_release);
+				rs.m_acceptedDriveProjectorRuns.store(effectiveProjectorRuns, std::memory_order_release);
+				rs.m_pendingDynamicDriveAttach.store(!effectiveOriginal, std::memory_order_release);
+			}
 		}
 		else if (haveBuildOriginal && buildOriginal)
 		{
 			rs.m_lowLatencyQueue = false;
-			rs.m_dynamicDrive.ApplyAcceptedSnapshot(
-				&r,
-				buildSidecarOk ? &buildVpvCfg : nullptr,
-				/*hasExplicitPathway=*/true,
-				/*explicitOriginalPathway=*/true,
-				std::shared_ptr<const ConfigFile>(),
-				std::string(),
-				rs.DynamicDriveContext(),
-				/*rebuilding=*/false,
-				/*implInitialized=*/false,
-				/*candidateProjectorAllowedIn=*/false);
-			rs.m_hasAcceptedDriveSnapshot.store(false, std::memory_order_release);
-			rs.m_acceptedDriveProjectorRuns.store(false, std::memory_order_release);
-			rs.m_pendingDynamicDriveAttach.store(false, std::memory_order_release);
+			{
+				std::lock_guard<std::mutex> stateGuard(r.m_stateMutex);
+				rs.m_dynamicDrive.ApplyAcceptedSnapshot(
+					&r,
+					buildSidecarOk ? &buildVpvCfg : nullptr,
+					/*hasExplicitPathway=*/true,
+					/*explicitOriginalPathway=*/true,
+					std::shared_ptr<const ConfigFile>(),
+					std::string(),
+					rs.DynamicDriveContext(),
+					/*rebuilding=*/false,
+					/*implInitialized=*/false,
+					/*candidateProjectorAllowedIn=*/false);
+				rs.m_hasAcceptedDriveSnapshot.store(false, std::memory_order_release);
+				rs.m_acceptedDriveProjectorRuns.store(false, std::memory_order_release);
+				rs.m_pendingDynamicDriveAttach.store(false, std::memory_order_release);
+			}
 		}
 		else if (haveBuildOriginal && !buildOriginal && buildSidecarOk)
 		{
@@ -1243,23 +1249,27 @@ void VpvHostAccess::AfterBuild(LibplaceboVideoRenderer& r)
 					buildSourceKind = rs.m_ruleVariables.source;
 				}
 				const auto buildDriveCfg = std::make_shared<const ConfigFile>(buildVpvCfg);
-				rs.m_dynamicDrive.ApplyAcceptedSnapshot(
-					&r,
-					buildDriveCfg.get(),
-					/*hasExplicitPathway=*/true,
-					/*explicitOriginalPathway=*/false,
-					buildDriveCfg,
-					buildSourceKind,
-					rs.DynamicDriveContext(),
-					/*rebuilding=*/false,
-					/*implInitialized=*/false,
-					buildProjectorRuns);
-				rs.m_pendingDynamicDriveAttach.store(buildProjectorRuns, std::memory_order_release);
+				{
+					std::lock_guard<std::mutex> stateGuard(r.m_stateMutex);
+					rs.m_dynamicDrive.ApplyAcceptedSnapshot(
+						&r,
+						buildDriveCfg.get(),
+						/*hasExplicitPathway=*/true,
+						/*explicitOriginalPathway=*/false,
+						buildDriveCfg,
+						buildSourceKind,
+						rs.DynamicDriveContext(),
+						/*rebuilding=*/false,
+						/*implInitialized=*/false,
+						buildProjectorRuns);
+					rs.m_pendingDynamicDriveAttach.store(!buildVpv.pipelineOriginalPathway, std::memory_order_release);
+				}
 			}
 			else
 			{
+				std::lock_guard<std::mutex> stateGuard(r.m_stateMutex);
 				rs.m_pendingDynamicDriveAttach.store(
-					rs.m_acceptedDriveProjectorRuns.load(std::memory_order_acquire),
+					rs.m_hasAcceptedDriveSnapshot.load(std::memory_order_acquire),
 					std::memory_order_release);
 			}
 		}
@@ -1416,6 +1426,7 @@ void VpvHostAccess::OnApplyApplicationState(
 	std::string sourceSidecarErr;
 	std::shared_ptr<const ConfigFile> effectiveCandidateConfig;
 	bool candidateSidecarFailed = false;
+	std::string candidateSidecarErr;
 	if (!unattachedLocked)
 	{
 		if (sourceHostConfig)
@@ -1440,13 +1451,13 @@ void VpvHostAccess::OnApplyApplicationState(
 			{
 				effectiveCandidateConfig = effectiveSourceConfig;
 				candidateSidecarFailed = sourceSidecarFailed;
+				candidateSidecarErr = sourceSidecarErr;
 			}
 			else
 			{
 				auto vpvCfg = std::make_shared<ConfigFile>();
 				bool usedLegacy = false;
-				std::string err;
-				if (Vpv::SidecarConfig::LoadEffective(*candidateConfig, *vpvCfg, &usedLegacy, &err))
+				if (Vpv::SidecarConfig::LoadEffective(*candidateConfig, *vpvCfg, &usedLegacy, &candidateSidecarErr))
 				{
 					effectiveCandidateConfig = std::move(vpvCfg);
 				}
@@ -1455,7 +1466,7 @@ void VpvHostAccess::OnApplyApplicationState(
 					candidateSidecarFailed = true;
 					// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error fails closed (no VideoProcessor.cfg fallback)
 					DebugLog::Log("vpv.cfg: OnApplyApplicationState rejected candidate sidecar config (fail-closed): %s",
-						err.empty() ? "failed to load vpv.cfg" : err.c_str());
+						candidateSidecarErr.empty() ? "failed to load vpv.cfg" : candidateSidecarErr.c_str());
 				}
 			}
 		}
@@ -1502,10 +1513,14 @@ void VpvHostAccess::OnApplyApplicationState(
 	}
 	else if (sourceSidecarFailed || candidateSidecarFailed)
 	{
+		InvalidChoice::ResetSession();
+		RetiredChoice::ResetSession();
 		candidateVpv = RendererSettingsExtension{};
 		candidateVpv.pipelineOriginalPathway = true;
 		if (!sourceSidecarErr.empty())
 			candidateVpv.pipelineSettingsProblems += sourceSidecarErr + "; ";
+		if (!candidateSidecarErr.empty() && candidateSidecarErr != sourceSidecarErr)
+			candidateVpv.pipelineSettingsProblems += candidateSidecarErr + "; ";
 		hasExplicitPathway = true;
 	}
 	else if (hasVideoState && hadStaging)
@@ -1580,6 +1595,10 @@ void VpvHostAccess::OnApplyApplicationState(
 				}
 			}
 			RendererExtension::SettingsLoad(c);
+			Vpv::ProfileQueueAdvice::ValidateLoadedSidecarQueue(
+				*effectiveSourceConfig,
+				sourceHostConfig.get(),
+				&effectiveRuleLookup);
 		}
 		std::string fallbackChroma;
 		bool fallbackPresentEveryVsync = false;
@@ -1600,13 +1619,6 @@ void VpvHostAccess::OnApplyApplicationState(
 			RetiredChoice::ResetSession();
 		}
 		hasExplicitPathway = true;
-	}
-	else if (sourceSidecarFailed && !sourceSidecarErr.empty())
-	{
-		InvalidChoice::ResetSession();
-		RetiredChoice::ResetSession();
-		candidateVpv.pipelineOriginalPathway = true;
-		candidateVpv.pipelineSettingsProblems += sourceSidecarErr + "; ";
 	}
 
 	if (s && implReady && (hasVideoState || effectiveSourceConfig || sourceSidecarFailed || candidateSidecarFailed))
@@ -1640,7 +1652,7 @@ void VpvHostAccess::OnApplyApplicationState(
 		}
 	}
 
-	if (s && !unattachedLocked && !rendererRestartRequired && !sourceSidecarFailed)
+	if (s && !unattachedLocked && !rendererRestartRequired && !sourceSidecarFailed && !candidateSidecarFailed)
 	{
 		if (hadStaging)
 		{
@@ -1699,21 +1711,25 @@ void VpvHostAccess::OnApplyApplicationState(
 		// Retires A3-R4 cleanly: Dynamic Drive learns every accepted snapshot (including Original
 		// to close the port, and build-in-progress / no-renderer cases). Pass effective sidecar
 		// vpv.cfg (never stale VideoProcessor.cfg once vpv.cfg exists; fail-closed on sidecar error).
-		rs.m_dynamicDrive.ApplyAcceptedSnapshot(
-			&r,
-			effectiveDriveCandidate.get(),
-			hasExplicitPathway,
-			candidateVpv.pipelineOriginalPathway,
-			effectiveDriveSnapshot,
-			sourceKind,
-			rs.DynamicDriveContext(),
-			rendererRestartRequired,
-			implReady,
-			projectorRuns);
-		const bool acceptedVpvDrive = !unattachedLocked && !sourceSidecarFailed && !candidateVpv.pipelineOriginalPathway;
-		rs.m_hasAcceptedDriveSnapshot.store(acceptedVpvDrive, std::memory_order_release);
-		rs.m_acceptedDriveProjectorRuns.store(acceptedVpvDrive && projectorRuns, std::memory_order_release);
-		rs.m_pendingDynamicDriveAttach.store(!implReady && acceptedVpvDrive && projectorRuns, std::memory_order_release);
+		const bool acceptedVpvDrive = !unattachedLocked && !sourceSidecarFailed && !candidateSidecarFailed && !candidateVpv.pipelineOriginalPathway;
+		{
+			std::lock_guard<std::mutex> stateGuard(r.m_stateMutex);
+			const bool implReadyNow = s != nullptr && r.m_implInitialized.load(std::memory_order_acquire);
+			rs.m_dynamicDrive.ApplyAcceptedSnapshot(
+				&r,
+				effectiveDriveCandidate.get(),
+				hasExplicitPathway,
+				candidateVpv.pipelineOriginalPathway,
+				effectiveDriveSnapshot,
+				sourceKind,
+				rs.DynamicDriveContext(),
+				rendererRestartRequired,
+				implReadyNow,
+				projectorRuns);
+			rs.m_hasAcceptedDriveSnapshot.store(acceptedVpvDrive, std::memory_order_release);
+			rs.m_acceptedDriveProjectorRuns.store(acceptedVpvDrive && projectorRuns, std::memory_order_release);
+			rs.m_pendingDynamicDriveAttach.store(!implReadyNow && acceptedVpvDrive, std::memory_order_release);
+		}
 
 		rs.m_lowLatencyQueue = nextLowLatencyQueue;
 		if (s)

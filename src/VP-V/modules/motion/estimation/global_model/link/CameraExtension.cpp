@@ -726,7 +726,7 @@ namespace Vpv
 		// field (its dimensions size the declarations); until then the status says "waiting for the first vector field".
 		bool CameraExtension::EnsureLive(CameraHostState& st, const void* host, const std::shared_ptr<VpIndicator::Indicator>& indicator)
 		{
-			if (!st.fitWanted || !st.core || !indicator || st.graphRefused)
+			if (!st.active.load(std::memory_order_acquire) || !st.fitWanted || !st.core || !indicator || st.graphRefused)
 				return false;
 			VpMotion::IVectorEngine* engine = FindEngine(host);
 			if (!engine)

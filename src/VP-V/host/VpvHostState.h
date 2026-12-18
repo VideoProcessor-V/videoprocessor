@@ -296,6 +296,7 @@ struct VpvQueuedFrameMeta
 	int64_t callbackQpc = 0;
 	int64_t arrivalQpc = 0;
 	bool arrivalIsFrameStart = false;
+	bool dequeuedOnce = false;
 	bool gapBefore = false;
 	const char* gapCause = nullptr;
 	uint32_t gapFrames = 0;

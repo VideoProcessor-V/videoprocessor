@@ -169,6 +169,8 @@ namespace Vpv
 			std::atomic<uint32_t> pathwayRefusals_{ 0 };
 			std::atomic<uint32_t> pendingDrainCount_{ 0 };
 			std::atomic<uint32_t> pendingDrainOverflow_{ 0 };
+			mutable std::mutex pendingOverflowMutex_;
+			std::vector<const void*> pendingOverflowHosts_;
 			HostAtomicWordSlots<16> pathway_;   // PHASE 1 / COR-10: packed {fixBits:0..31, fixPublished:32, original:33, pendingDrain:34} (lock-free readers, zero shared_ptr spinlock)
 		};
 

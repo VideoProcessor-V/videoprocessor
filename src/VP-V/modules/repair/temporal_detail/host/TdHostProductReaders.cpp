@@ -747,6 +747,7 @@ imageStore(out_mm, ivec2(p.x + 2 * TD_BR_MCW, p.y), mm2);
 				if (!p7.Ok() &&
 				    !fm.memo->Released(pairTo) &&
 				    !fm.memo->AheadOfSeal(pairTo) &&
+				    fm.memo->IsAdmittedSeq(pairTo) &&
 				    fm.memo->HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu))
 				{
 					p7 = fm.memo->Acquire(VpSkeleton::kP7CameraFit, pairTo, VpSkeleton::AcquireForm::Cpu);

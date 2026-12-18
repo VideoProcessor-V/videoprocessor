@@ -47,9 +47,7 @@
     <ClCompile Include="..\VP-V\gui\VpvActivityToast.cpp" />
     <ClCompile Include="..\VP-V\gui\VpvGuiHost.cpp" />
     <ClCompile Include="..\VP-V\gui\VpvRpcSidecarServer.cpp" />
-    <!-- [RT-02]/[RT-06]: DeckLink YCbCr12 preference parser & active policy used by VpvGuiHost.cpp -->
-    <ClCompile Include="..\VP-V\modules\input\capture\DeckLinkTranslatePolicy.cpp" />
-    <ClCompile Include="..\VP-V\modules\input\signal\CaptureColorimetry.cpp" />
+    <!-- [RT-02]/[RT-06]: DeckLink preference parsing lives locally in VpvGuiHost.cpp (parked capture units stay parked). -->
     <!-- Stage C vpv.cfg ConfigDocument save/migration helper (mirrors ConfigEditorCore.cpp in GUI) -->
     <ClCompile Include="..\VP-V\modules\control\config\VpvSidecarConfigDoc.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>

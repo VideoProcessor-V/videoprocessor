@@ -723,7 +723,17 @@ namespace Vpv
 				}
 				if (sec == "decklink")
 				{
-					std::vector<ConfigSchema::KeyRule> rules = MainConfigSchema::SchemaHooks::VpRules("decklink");
+					std::vector<ConfigSchema::KeyRule> rules = {
+						{
+							"ycbcr_12bit_capture",
+							[](const std::string& value)
+							{
+								const std::string norm = ConfigFile::NormalizeName(value);
+								return norm == "auto" || norm == "v210" || norm == "rgb12" || norm == "off";
+							},
+							"one of: rgb12, v210, off"
+						}
+					};
 					rules.push_back(ConfigSchema::Choice("rgb_8bit_packing", { "AUTO", "ARGB", "BGRA" }));
 					rules.push_back(ConfigSchema::Choice("rgb_10bit_packing", { "AUTO", "R210", "R10B", "R10L" }));
 					rules.push_back(ConfigSchema::Choice("rgb_12bit_packing", { "AUTO", "R12B", "R12L" }));

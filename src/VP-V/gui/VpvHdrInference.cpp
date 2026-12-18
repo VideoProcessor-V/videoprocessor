@@ -465,25 +465,21 @@ LRESULT HandleHdrInferencePictureMessage(VpvGuiInternal::DialogState& s,
 	// HI-4: the diffuse-white check keeping the veto disarmed is shown (Ctrl+I / Fallbacks), released when not blocked.
 	// Latch initial diffuseWhite code across contiguous blocked frames in the same generation so 1-code PQ p95 jitter
 	// does not churn fallbacksSignature at 60 Hz.
-	static uint64_t s_latchedDiffuseGen = 0;
-	static bool s_latchedDiffuseActive = false;
-	static unsigned s_latchedDiffuseWhite = 0;
-	static unsigned s_latchedDiffuseCut = 0;
 	const unsigned curDiffuseWhite = static_cast<unsigned>(picture.diffuseWhite);
 	const unsigned curDiffuseCut = static_cast<unsigned>(picture.diffuseNeeded);
 	if (!picture.diffuseBlocked)
 	{
-		s_latchedDiffuseActive = false;
+		s.latchedDiffuseActive = false;
 	}
-	else if (!s_latchedDiffuseActive || s_latchedDiffuseGen != message->generation || s_latchedDiffuseCut != curDiffuseCut)
+	else if (!s.latchedDiffuseActive || s.latchedDiffuseGen != message->generation || s.latchedDiffuseCut != curDiffuseCut || picture.cut)
 	{
-		s_latchedDiffuseActive = true;
-		s_latchedDiffuseGen = message->generation;
-		s_latchedDiffuseWhite = curDiffuseWhite;
-		s_latchedDiffuseCut = curDiffuseCut;
+		s.latchedDiffuseActive = true;
+		s.latchedDiffuseGen = message->generation;
+		s.latchedDiffuseWhite = curDiffuseWhite;
+		s.latchedDiffuseCut = curDiffuseCut;
 	}
 	HostFallbacks::Sync(FallbackCatalog::HdrVetoDiffuse(picture.diffuseBlocked,
-		s_latchedDiffuseWhite, curDiffuseCut));
+		s.latchedDiffuseWhite, curDiffuseCut));
 	if (picture.cut && DebugLog::IsEnhancedLoggingEnabled())
 	{
 		const char* src = message->cutUsedFallback

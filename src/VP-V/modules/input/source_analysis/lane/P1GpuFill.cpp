@@ -414,7 +414,23 @@ namespace Vpv
 				const uint64_t want = ReserveFor(maxLuma);
 				const uint16_t depth = matcherActive ? VpFrameAnalysis::P1Gpu::kMatcherStructuralAhead : uint16_t(0);
 				const bool ok = registered_.load(std::memory_order_acquire);
-				if (want == 0 || (ok && want == reserve_ && depth == depth_) || (want == tried_ && depth == triedDepth_))
+				if (want == 0)
+				{
+					if (!ok)
+						return false;
+					if (demand == nullptr)
+						demand = static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
+					if (demand != nullptr && demand->UnregisterOwnerFill(VpSkeleton::kP1HalfLuma, VpSkeleton::AcquireForm::Gpu, kP1GpuUnit))
+					{
+						reserve_ = uint64_t(0);
+						tried_ = uint64_t(0);
+						depth_ = uint16_t(0);
+						triedDepth_ = uint16_t(0);
+						registered_.store(false, std::memory_order_release);
+					}
+					return registered_.load(std::memory_order_acquire);
+				}
+				if ((ok && want == reserve_ && depth == depth_) || (want == tried_ && depth == triedDepth_))
 					return ok;
 				if (demand == nullptr)
 					demand = static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));

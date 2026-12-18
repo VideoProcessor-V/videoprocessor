@@ -168,12 +168,46 @@ public:
         for (State& st : states_) {
             if (!st.node)
                 continue;
-            if (st.node->backend == Backend::Cpu) {
+            if (st.node->backend == Backend::Cpu || st.node->backend == Backend::Ofa) {
                 std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
                 st.laned.store(false, std::memory_order_release);
             } else {
                 st.laned.store(false, std::memory_order_release);
             }
+        }
+    }
+
+    // Render thread (after CarryCpuFrom / before exposing a replacement LaneState): waits for any
+    // concurrent worker Step() on this superseded runner to exit (stepMutex), then cancels and
+    // abandons any remaining Phase::Claimed / Running / Completing / Abandoning CPU or OFA job under
+    // cpuChunkMutex so shared stateful ILaneProducer instances and st.pins/st.src/st.ticket never race.
+    void CancelRemainingInFlight()
+    {
+        for (State& st : states_) {
+            if (!st.node || (st.node->backend != Backend::Cpu && st.node->backend != Backend::Ofa))
+                continue;
+            SourceFrameView droppedSrc;
+            std::lock_guard<std::mutex> stepLock(st.stepMutex);
+            std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
+            st.laned.store(false, std::memory_order_release);
+            const Phase p = st.phase.load(std::memory_order_acquire);
+            if (p == Phase::Idle)
+                continue;
+            if (p == Phase::Claimed) {
+                st.pins.Unpin();
+                ReleaseSource(st, &droppedSrc);
+                st.set->Unclaim(st.ticket);
+                st.phase.store(Phase::Idle, std::memory_order_release);
+                st.activeSeq.store(~uint64_t(0), std::memory_order_release);
+                continue;
+            }
+            if (p == Phase::Running && st.producer) {
+                st.producer->Cancel(st.job);
+                st.counters.cancelled.fetch_add(1, std::memory_order_relaxed);
+            }
+            st.phase.store(Phase::Abandoning, std::memory_order_release);
+            st.activeSeq.store(~uint64_t(0), std::memory_order_release);
+            AbandonJobLocked(st, &droppedSrc);
         }
     }
     bool Laned(ProductId id) const
@@ -279,8 +313,11 @@ public:
         if (!sp || !sp->producer || !sp->node)
             return StepOutcome::NoProducer;
         State& st = *sp;
+        std::unique_lock<std::mutex> stepGuard;
+        if (st.node->backend == Backend::Cpu || st.node->backend == Backend::Ofa)
+            stepGuard = std::unique_lock<std::mutex>(st.stepMutex);
         if (!st.laned.load(std::memory_order_acquire)) {
-            if (st.node->backend == Backend::Cpu) {
+            if (st.node->backend == Backend::Cpu || st.node->backend == Backend::Ofa) {
                 std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
                 const Phase p = st.phase.load(std::memory_order_acquire);
                 if (p == Phase::Idle)
@@ -340,8 +377,11 @@ private:
         bool readsSource = false;
         std::atomic<bool> laned{ true };
         LaneProductCounters counters;
-        // Per-product pure-CPU cooperative handoff lock (Backend::Cpu ONLY; never locked for Ofa or GpuCompute).
-        // Serialises StartWriting+Begin, RunChunk, CompleteJobLocked, AbandonJobLocked, and TakeOverCpuInFlight.
+        // Per-product worker Step() exclusion lock (Backend::Cpu and Backend::Ofa; never locked by TakeOverCpuInFlight
+        // or QuiesceAndDisableAll). Lock order: stepMutex -> (SkeletonMemo::mutex_ inside adopt_) -> cpuChunkMutex.
+        std::mutex stepMutex;
+        // Per-product chunk & cooperative handoff lock (Backend::Cpu and Backend::Ofa; never locked for GpuCompute).
+        // Serialises StartWriting+Begin, RunChunk, CompleteJobLocked, AbandonJobLocked, QuiesceAndDisableAll, and TakeOverCpuInFlight.
         std::mutex cpuChunkMutex;
         // lane-thread private (for Backend::Cpu, synchronized by cpuChunkMutex across Running/Completing/Abandoning)
         std::atomic<Phase> phase{ Phase::Idle };
@@ -524,6 +564,11 @@ private:
         // Runs strictly outside cpuChunkMutex (adopt_ takes SkeletonMemo's lock).
         if (adopt_ && st.node->backend == Backend::Cpu && job.out != nullptr && job.outBytes != 0
             && adopt_(st.node->id, st.seq, job.out, job.outBytes)) {
+            std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
+            if (!st.laned.load(std::memory_order_acquire)) {
+                st.phase.store(Phase::Abandoning, std::memory_order_release);
+                return true;
+            }
             st.counters.workerAdopted.fetch_add(1, std::memory_order_relaxed);
             st.activeSeq.store(st.seq, std::memory_order_release);
             st.phase.store(Phase::Completing, std::memory_order_release);   // began stays false: nothing was submitted (the default fence values apply)
@@ -552,7 +597,7 @@ private:
             return true;
         };
 
-        if (st.node->backend == Backend::Cpu) {
+        if (st.node->backend == Backend::Cpu || st.node->backend == Backend::Ofa) {
             std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
             return enterWritingAndBegin();
         }
@@ -591,7 +636,7 @@ private:
 
     StepOutcome RunJob(State& st, uint32_t budgetUs, bool completeOnDone)
     {
-        if (st.node->backend == Backend::Cpu) {
+        if (st.node->backend == Backend::Cpu || st.node->backend == Backend::Ofa) {
             SourceFrameView droppedSrc;   // destroyed AFTER cpuChunkMutex is unlocked
             std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
             return RunJobLocked(st, budgetUs, completeOnDone, &droppedSrc);
@@ -628,7 +673,7 @@ private:
 
     StepOutcome CompleteJob(State& st)
     {
-        if (st.node->backend == Backend::Cpu) {
+        if (st.node->backend == Backend::Cpu || st.node->backend == Backend::Ofa) {
             SourceFrameView droppedSrc;   // destroyed AFTER cpuChunkMutex is unlocked
             std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
             return CompleteJobLocked(st, &droppedSrc);
@@ -655,7 +700,7 @@ private:
 
     StepOutcome AbandonJob(State& st)
     {
-        if (st.node->backend == Backend::Cpu) {
+        if (st.node->backend == Backend::Cpu || st.node->backend == Backend::Ofa) {
             SourceFrameView droppedSrc;   // destroyed AFTER cpuChunkMutex is unlocked
             std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
             return AbandonJobLocked(st, &droppedSrc);

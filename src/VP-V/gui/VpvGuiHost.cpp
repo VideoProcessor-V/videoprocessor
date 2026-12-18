@@ -21,7 +21,7 @@
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/control/config/VpvSidecarRpcWire.h>
 #include <VP-V/modules/control/diagnostics/LogSizeGuard.h>
-#include <VP-V/modules/input/capture/VpvDeckLinkTranslate.h>
+#include <blackmagic_decklink/BlackMagicDeckLinkTranslate.h>
 #include <VP-V/modules/input/queue_timing/QueueLookahead.h>
 #include <VP-V/modules/input/signal/HdrInferenceChoice.h>
 
@@ -1890,12 +1890,28 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 		}
 		if (startupConfig.HasSection("decklink"))
 		{
-			VpvDeckLinkCaptureFormatPreferences vpvDeckLinkPrefs;
+			DeckLinkCaptureFormatPreferences vpvDeckLinkPrefs;
+			const char* ycbcr12Name = "v210";
 			std::string deckLinkErr;
-			if (ReadVpvDeckLinkCaptureFormatPreferences(startupConfig, vpvDeckLinkPrefs, deckLinkErr))
+			std::string rawYcbcr12;
+			bool ycbcr12Ok = true;
+			if (startupConfig.TryGetString("decklink", "ycbcr_12bit_capture", rawYcbcr12))
 			{
-				// [RT-02]: publish parsed ycbcr_12bit_capture preference from vpv.cfg / startupConfig.
-				SetActiveDeckLinkYCbCr12Capture(vpvDeckLinkPrefs.ycbcr12);
+				const std::string normYcc = ConfigFile::NormalizeName(rawYcbcr12);
+				if (normYcc == "auto" || normYcc == "v210")
+					ycbcr12Name = "v210";
+				else if (normYcc == "rgb12")
+					ycbcr12Name = "rgb12";
+				else if (normYcc == "off")
+					ycbcr12Name = "off";
+				else
+				{
+					ycbcr12Ok = false;
+					deckLinkErr = "Invalid [decklink] ycbcr_12bit_capture='" + rawYcbcr12 + "'";
+				}
+			}
+			if (ycbcr12Ok && ReadDeckLinkCaptureFormatPreferences(startupConfig, vpvDeckLinkPrefs, deckLinkErr))
+			{
 				std::string rawRgb8, rawRgb10, rawRgb12;
 				const bool hasRgb8 = startupConfig.TryGetString("decklink", "rgb_8bit_packing", rawRgb8);
 				const bool hasRgb10 = startupConfig.TryGetString("decklink", "rgb_10bit_packing", rawRgb10);
@@ -1929,13 +1945,13 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 						DeckLinkPixelFormatName(effectivePrefs.rgb8),
 						DeckLinkPixelFormatName(effectivePrefs.rgb10),
 						DeckLinkPixelFormatName(effectivePrefs.rgb12),
-						DeckLinkYCbCr12CaptureName(vpvDeckLinkPrefs.ycbcr12));
+						ycbcr12Name);
 				}
 				else
 				{
 					DebugLog::Log(
 						"VP-V DeckLink 12-bit YCbCr preference applied: ycbcr12=%s",
-						DeckLinkYCbCr12CaptureName(vpvDeckLinkPrefs.ycbcr12));
+						ycbcr12Name);
 				}
 			}
 			else if (!deckLinkErr.empty())

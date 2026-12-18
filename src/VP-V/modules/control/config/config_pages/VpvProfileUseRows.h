@@ -221,7 +221,7 @@ namespace Vpv
 			auto* ruleEdit = new QLineEdit;
 			ruleEdit->setObjectName(Name(sectionPrefix, QStringLiteral("use_mode.rule_edit")));
 			ruleEdit->setAccessibleName(QStringLiteral("Queue rule expression"));
-			ruleEdit->setPlaceholderText(QStringLiteral("e.g. ${cadence} >= 49 or ${width} >= 3840"));
+			ruleEdit->setPlaceholderText(QStringLiteral("e.g. ${cadence} >= 49 or ${width} >= 3840"));   // GENERAL-REF: illustrative UI placeholder example for user-authored width rule
 			ruleEdit->setToolTip(QStringLiteral(
 				"Rule expression saved to [queue.<name>] when in vpv.cfg when 'By rules' is selected."));
 			ruleLayout->addWidget(ruleEdit, 1);

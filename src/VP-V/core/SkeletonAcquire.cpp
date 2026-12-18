@@ -715,7 +715,8 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     }
     // W23-SK-M1: if the memo invalidated / bumped epoch / discarded this entry while the fill ran unlocked,
     // refuse the stale result cleanly (never publish stale epoch data, never increment filledAtRead, never call Served).
-    if (cause == AcquireCause::None && (e->orphaned || e->epoch != epoch_)) {
+    const bool staleEpochFill = (e->epoch != epoch_);
+    if (e->orphaned || staleEpochFill) {
         cause = AcquireCause::FrameReleased;
         if (out.declineReason.empty())
             out.declineReason = "frame invalidated while filling";
@@ -758,6 +759,12 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         lk.unlock();
         out = OwnerFillOutput();   // released outside the lock
         lk.lock();
+        if (staleEpochFill || e->epoch != epoch_) {
+            AcquireResult staleFailed;
+            staleFailed.source = AcquireSource::None;
+            staleFailed.cause = AcquireCause::FrameReleased;
+            return staleFailed;
+        }
         AcquireResult failed = Fail(counters_[id], id, seq, cause);
         if (!reason.empty())
             lastCause_[id] += " (" + reason + ")";

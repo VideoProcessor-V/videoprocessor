@@ -1660,7 +1660,8 @@ void VpvConfigDialog::loadSidecarDocument()
         // Capture persisted DirectShow baseline from on-disk VideoProcessor.cfg (falling back to
         // host document only if not yet created on disk) so unrelated unsaved edits in hostWin_
         // never leak into stagedHostDirectShow_.
-        const std::wstring dsHostPathW = (hostBridge_.configPath ? hostBridge_.configPath() : QString()).toStdWString();
+        const std::wstring dsHostPathW = (!isRemoteTarget() && !(hostBridge_.noTarget && hostBridge_.noTarget()) && hostBridge_.configPath)
+            ? hostBridge_.configPath().toStdWString() : std::wstring();
         ConfigEditorCore::ConfigDocument diskHost;
         std::wstring diskErr;
         if (!dsHostPathW.empty() && QFile::exists(QString::fromStdWString(dsHostPathW)) &&
@@ -3770,7 +3771,16 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
     });
     navLayout->addWidget(launch);
     if (auto* vpv = dynamic_cast<VpvConfigDialog*>(state.vpvDialog.data()))
-        vpv->rebuildPages();
+    {
+        const bool isRemoteOrNone = win.noTarget_ || win.remoteClient_ != nullptr || (win.document_ && win.document_->remoteSource);
+        const std::wstring expectedPath = isRemoteOrNone
+            ? std::wstring()
+            : Vpv::SidecarConfig::ResolveVpvConfigPathW(win.configPath_.toStdWString());
+        if (isRemoteOrNone ? vpv->isLoaded() : (!vpv->isLoaded() || vpv->loadedSidecarPath() != expectedPath))
+            vpv->discardEdits();
+        else
+            vpv->rebuildPages();
+    }
 }
 
 void VpvConfigEditorAccess::OnBillField(ConfigEditorWindow& win, const QString& sectionPrefix,
@@ -3836,6 +3846,13 @@ QDialog* VpvConfigEditorAccess::OpenVpvDialog(ConfigEditorWindow& win)
                         ? std::wstring(L"Could not load VideoProcessor.cfg.") : loadErr);
                     return false;
                 }
+                if (!diskDoc.lines.empty() && diskDoc.lines[0].size() >= 3 &&
+                    static_cast<unsigned char>(diskDoc.lines[0][0]) == 0xEF &&
+                    static_cast<unsigned char>(diskDoc.lines[0][1]) == 0xBB &&
+                    static_cast<unsigned char>(diskDoc.lines[0][2]) == 0xBF)
+                {
+                    diskDoc.lines[0].erase(0, 3);
+                }
             }
             else
             {
@@ -3897,12 +3914,12 @@ QDialog* VpvConfigEditorAccess::OpenVpvDialog(ConfigEditorWindow& win)
                     else
                         ++it;
                 }
-                for (const std::string& diskSec : sectionNamesAllowingBom(diskDoc))
+                for (const std::string& diskSec : diskDoc.SectionNames())
                 {
                     if (ConfigFile::NormalizeName(diskSec) != secName)
                         continue;
                     auto& dst = host->savedSnapshot_[diskSec];
-                    for (const auto& kv : sectionSettingsAllowingEquals(diskDoc, diskSec))
+                    for (const auto& kv : diskDoc.SectionSettings(diskSec))
                         dst[kv.first] = kv.second;
                 }
             }

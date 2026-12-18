@@ -573,8 +573,12 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
     uint8_t* dst = st->bufs[size_t(idx)]->Ring(size_t(t.slot));
     const size_t bytes = st->bufs[size_t(idx)]->Bytes();
     const uint64_t t0 = nowUs_ ? nowUs_() : 0u;
-    const ::ComputeOnce::FrameScope frameScope(static_cast<int64_t>(seq), "lane", static_cast<int64_t>(id));   // compute-once: the ahead job's frame
-    const bool ok = RunCpuLive(*st, n, seq, 0u, dst, bytes, InputResolver(), /*allowPublishedInputs=*/true);
+    const bool adopted = CopyCarriedCpu(id, seq, dst, bytes) || (workerAdopt_ && workerAdopt_(id, seq, dst, bytes));
+    bool ok = adopted;
+    if (!adopted) {
+        const ::ComputeOnce::FrameScope frameScope(static_cast<int64_t>(seq), "lane", static_cast<int64_t>(id));   // compute-once: the ahead job's frame
+        ok = RunCpuLive(*st, n, seq, 0u, dst, bytes, InputResolver(), /*allowPublishedInputs=*/true);
+    }
     const uint64_t t1 = nowUs_ ? nowUs_() : t0;
     if (!ok) {
         const bool held = st->ring->Find(seq, nullptr);
@@ -585,7 +589,8 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
         out.ownerMayFill = !held;
         return out;
     }
-    VPV_COMPUTE_ONCE_AT(("lane:" + std::to_string(int(id))).c_str(), seq, ::ComputeOnce::Variant(0));   // compute-once: the ahead live compute (recorded only when computed)
+    if (!adopted)
+        VPV_COMPUTE_ONCE_AT(("lane:" + std::to_string(int(id))).c_str(), seq, ::ComputeOnce::Variant(0));   // compute-once: the ahead live compute (recorded only when computed)
     if (set.LaneContinue(t))
         set.LaneHeader(t).costUs = t1 > t0 ? uint32_t(t1 - t0) : 0u;
     set.MarkRenderMade(seq);   // before the Publish: a worker that sees the slot taken finds the mark
@@ -741,6 +746,10 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
     const std::shared_ptr<LaneState> cur = std::atomic_load(&state_);
     const Graph& g = owner_.Current();
     if (!g.valid) {
+        if (cur && cur->runner) {
+            cur->runner->QuiesceAndDisableAll();
+            cur->runner->CancelRemainingInFlight();
+        }
         error_ = g.ErrorText();
         stateGeneration_.fetch_add(1, std::memory_order_acq_rel);
         std::atomic_store(&state_, std::shared_ptr<LaneState>());
@@ -801,6 +810,10 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
     if (!st->capsMismatch.empty()) {
         // The graph was sized for the trial's history grant but the real plan grants otherwise: the memory plan
         // does not describe the rings. Fail closed and visibly (Analysis lane unavailable + the Fallbacks entry).
+        if (cur && cur->runner) {
+            cur->runner->QuiesceAndDisableAll();
+            cur->runner->CancelRemainingInFlight();
+        }
         error_ = st->capsMismatch;
         stateGeneration_.fetch_add(1, std::memory_order_acq_rel);
         std::atomic_store(&state_, std::shared_ptr<LaneState>());
@@ -843,6 +856,8 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
     } else if (carried_) {
         carried_->Clear();
     }
+    if (cur && cur->runner)
+        cur->runner->CancelRemainingInFlight();
     NotifyNewest(*st);
     std::atomic_store(&state_, st);
     VramUsers::Instance().SetGovernorPlan(this, CurrentGovernorPlan());
@@ -1625,6 +1640,12 @@ std::string AnalysisLane::NameOf(const LaneState& st, ProductId id)
 
 void AnalysisLane::Clear()
 {
+    if (const std::shared_ptr<LaneState> cur = std::atomic_load(&state_)) {
+        if (cur->runner) {
+            cur->runner->QuiesceAndDisableAll();
+            cur->runner->CancelRemainingInFlight();
+        }
+    }
     stateGeneration_.fetch_add(1, std::memory_order_acq_rel);
     std::atomic_store(&state_, std::shared_ptr<LaneState>());
     renderState_.reset();

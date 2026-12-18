@@ -384,12 +384,13 @@ if (p.x < sz.x && p.y < sz.y) {
         vec2 prev = (lp - f.xy) / to_field;
         if (all(notEqual(floatBitsToUint(f.xyz) & uvec3(0x7f800000u), uvec3(0x7f800000u)))
             && prev.x >= active_rect.x && prev.x <= active_rect.z && prev.y >= active_rect.y && prev.y <= active_rect.w) {
-            float wp = clamp(texture(prev_w, prev / vec2(textureSize(prev_w, 0))).r, 0.0, 1.0);
 #ifdef SEMI_CHROMA
-            if (m_c.x < thr_local && wsum_c.x > 0.0) w_c.x = mix(wp, w_c.x, hold_alpha_eff);
-            if (m_c.y < thr_local && wsum_c.y > 0.0) w_c.y = mix(wp, w_c.y, hold_alpha_eff);
+            vec2 wp_c = clamp(texture(prev_w, prev / vec2(textureSize(prev_w, 0))).rg, vec2(0.0), vec2(1.0));
+            if (m_c.x < thr_local && wsum_c.x > 0.0) w_c.x = mix(wp_c.x, w_c.x, hold_alpha_eff);
+            if (m_c.y < thr_local && wsum_c.y > 0.0) w_c.y = mix(wp_c.y, w_c.y, hold_alpha_eff);
             w = 0.5 * (w_c.x + w_c.y);
 #else
+            float wp = clamp(texture(prev_w, prev / vec2(textureSize(prev_w, 0))).r, 0.0, 1.0);
             w = mix(wp, w, hold_alpha_eff);
 #endif
         }
@@ -440,7 +441,11 @@ if (p.x < sz.x && p.y < sz.y) {
         outPix = c;
     imageStore(dst, p, outPix);
     if (write_w != 0)
+#ifdef SEMI_CHROMA
+        imageStore(w_out, p, vec4(w_c, 0.0, 1.0));
+#else
         imageStore(w_out, p, vec4(w, 0.0, 0.0, 1.0));
+#endif
 }
 )GLSL";
 		const std::string& BodyGlsl()
@@ -764,7 +769,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 
 	bool Module::HoldsTextures() const
 	{
-		if (weightDummy)
+		if (weightDummy || weightDummy2)
 			return true;
 		for (int s = 0; s < kSlots; ++s)
 			if (paramSsboPool[s].AnyAllocated())
@@ -820,6 +825,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			for (int p = 0; p < PL_MAX_PLANES; ++p)
 				weight[i][p] = nullptr;
 		weightDummy = nullptr;
+		weightDummy2 = nullptr;
 		for (int s = 0; s < kSlots; ++s)
 			paramSsboPool[s].Forget();
 		ownerGpu = nullptr;
@@ -860,6 +866,8 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			}
 		if (weightDummy && sameGpu) pl_tex_destroy(gpu, &weightDummy);
 		weightDummy = nullptr;
+		if (weightDummy2 && sameGpu) pl_tex_destroy(gpu, &weightDummy2);
+		weightDummy2 = nullptr;
 		for (int s = 0; s < kSlots; ++s)
 			for (int p = 0; p < PL_MAX_PLANES; ++p)
 			{
@@ -1029,13 +1037,22 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				++failures;
 				return false;
 			}
+			// deband_vp_grain_guard split: grain passes by construction, so neither veto runs
+			// (the vector grain veto read band pumping on a starved stream as grain: H1).
+			const bool useSplit = params.grainGuard && params.grainSplit;
+			const int ncomp = (std::max)(1, (std::min)(3, source.planes[plane].components));
+			const bool useSemiChroma = !useSplit && ycbcr && plane > 0 && ncomp == 2;
+			pl_fmt weightFmt = StorableLike(gpu, pl_find_named_fmt(gpu, useSemiChroma ? "rg32f" : "r32f"));
+			if (!weightFmt && useSemiChroma)
+				weightFmt = StorableLike(gpu, pl_find_named_fmt(gpu, "rgba32f"));
+			pl_tex& activeWeightDummy = useSemiChroma ? weightDummy2 : weightDummy;
 			pl_tex weightOut = nullptr, weightIn = nullptr;
 			if (mainFrame)
 			{
 				pl_tex_params wp{};
 				wp.w = w;
 				wp.h = h;
-				wp.format = StorableLike(gpu, pl_find_named_fmt(gpu, "r32f"));
+				wp.format = weightFmt;
 				wp.sampleable = true;
 				wp.storable = true;
 				weightW[next][plane] = weightH[next][plane] = 0;
@@ -1047,17 +1064,19 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 					return false;
 				}
 				weightOut = weight[next][plane];
-				if (hold && weight[readIndex][plane] && weightW[readIndex][plane] == w && weightH[readIndex][plane] == h)
+				if (hold && weight[readIndex][plane] &&
+					weight[readIndex][plane]->params.format == wp.format &&
+					weightW[readIndex][plane] == w && weightH[readIndex][plane] == h)
 					weightIn = weight[readIndex][plane];
 			}
-			else if (!weightDummy)
+			else if (!activeWeightDummy)
 			{
 				pl_tex_params dp{};
 				dp.w = 1;
 				dp.h = 1;
-				dp.format = StorableLike(gpu, pl_find_named_fmt(gpu, "r32f"));
+				dp.format = weightFmt;
 				dp.storable = true;
-				if (!dp.format || !pl_tex_recreate(gpu, &weightDummy, &dp))
+				if (!dp.format || !pl_tex_recreate(gpu, &activeWeightDummy, &dp))
 				{
 					error = "no dummy weight texture";
 					lastFailureError = error;
@@ -1066,9 +1085,6 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				}
 			}
 			const bool useHold = weightIn != nullptr;
-			// deband_vp_grain_guard split: grain passes by construction, so neither veto runs
-			// (the vector grain veto read band pumping on a starved stream as grain: H1).
-			const bool useSplit = params.grainGuard && params.grainSplit;
 			const bool useGrain = haveField && params.grainError != nullptr && !useSplit;
 			// The plane's pixels in field (native luma) pixels.
 			const float toField[2] = {
@@ -1077,7 +1093,6 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			const float radius = static_cast<float>((std::max)(2.0, (std::min)(64.0, 16.0 * params.radiusScale * h / (std::max)(1, luma->params.h))));
 			const float alpha = static_cast<float>(params.holdAlpha);
 			const float grainCodes = static_cast<float>(params.grainCodes);
-			const int ncomp = (std::max)(1, (std::min)(3, source.planes[plane].components));
 
 			// deband_vp_grain_guard: the plane's spatial grain estimate first.
 			const bool useGuard = params.grainGuard && !useSplit;
@@ -1141,6 +1156,15 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			// CF-D A: when no lane slot answers the default key (analysis_lane off, the default), ask the owner's SIZED full-plane key
 			// (P11VariantFor(w, h), no rect): the same P11 / P12 kernels as the crop variants with the whole-plane rect, computed once
 			// per (frame, key). The product's tensor is read like the lane's (plane position x p11_scale; no crop origin).
+			VpSkeleton::ProductId p11Prod = VpSkeleton::kProductCount;
+			for (uint8_t pid = 0; pid < VpSkeleton::kProductCount; ++pid)
+			{
+				if (static_cast<VpSkeleton::ProductId>(pid) == VpSkeleton::kP11RegionBlockStats)
+				{
+					p11Prod = static_cast<VpSkeleton::ProductId>(pid);
+					break;
+				}
+			}
 			auto tryFullPlaneP11 = [&](int askW, int askH, int askBlock, double scaleX, double scaleY) -> bool {
 				GrainSplit::Gpu::ActiveRect askRect;
 				askRect.x1 = askW;
@@ -1151,7 +1175,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				pl_tex s1 = cp != nullptr ? cp->terms[Vpv::Regions::kP11CropTensorTerm] : nullptr;
 				if (cp == nullptr)
 				{
-					const std::string detail = params.memo->LastFallbackCause(VpSkeleton::kP11RegionBlockStats);
+					const std::string detail = p11Prod < VpSkeleton::kProductCount ? params.memo->LastFallbackCause(p11Prod) : std::string();
 					p11Why = std::string("P11 unavailable (") + VpSkeleton::Token(memoP11.cause) + (detail.empty() ? ")" : ": " + detail + ")");
 				}
 				else if (!Vpv::Regions::P11CropMatches(*cp, askRect) || cp->block != askBlock)
@@ -1280,7 +1304,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 						pl_tex s1 = cp != nullptr ? cp->terms[Vpv::Regions::kP11CropTensorTerm] : nullptr;
 						if (cp == nullptr)
 						{
-							const std::string detail = params.memo->LastFallbackCause(VpSkeleton::kP11RegionBlockStats);
+							const std::string detail = p11Prod < VpSkeleton::kProductCount ? params.memo->LastFallbackCause(p11Prod) : std::string();
 							p11Why = std::string("P11 crop variant unavailable (") + VpSkeleton::Token(memoP11.cause)
 								+ (detail.empty() ? ")" : ": " + detail + ")");
 						}
@@ -1310,7 +1334,8 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 						memoP11 = VpSkeleton::AcquireResult();
 						return false;
 					};
-					if (!tryCropP11(nativeW, nativeH, nativeRect, regionBlock, static_cast<double>(toField[0]), static_cast<double>(toField[1]))
+					if (params.grainGuard &&
+						!tryCropP11(nativeW, nativeH, nativeRect, regionBlock, static_cast<double>(toField[0]), static_cast<double>(toField[1]))
 						&& rebasedPlane && !useRebasedStage && (lw != nativeW || lh != nativeH))
 					{
 						const std::string primaryWhy = p11Why;
@@ -1418,6 +1443,8 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				}
 				else
 				{
+					if (params.grainGuard)
+					{
 					memoP11 = params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, params.sequence, VpSkeleton::AcquireForm::Gpu);
 					if (memoP11.Ok() && memoP11.gpu.Valid())
 					{
@@ -1456,6 +1483,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 					}
 					if (p11TensorTex == nullptr)
 						askFullPlaneP11();
+					}
 
 					const bool canAskDefaultP12 = params.memo->HasOwnerFill(VpSkeleton::kP12LightLevel, VpSkeleton::AcquireForm::Gpu)
 						|| params.memo->HasLaneSource();
@@ -1562,9 +1590,11 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			if (rgbPlane && frameRgbLumaNote.empty())
 			{
 				const Vpv::Regions::P11CropProduct* rgbP11 = (memoP11.source == VpSkeleton::AcquireSource::Memo ? Vpv::Regions::P11CropOf(memoP11) : nullptr);
-				const size_t at = rgbP11 != nullptr ? rgbP11->note.find("luma-equivalent") : std::string::npos;
+				const Vpv::Regions::P12CropProduct* rgbP12 = (memoP12.source == VpSkeleton::AcquireSource::Memo ? Vpv::Regions::P12CropOf(memoP12) : nullptr);
+				const std::string* noteSrc = rgbP11 != nullptr ? &rgbP11->note : (rgbP12 != nullptr ? &rgbP12->note : nullptr);
+				const size_t at = noteSrc != nullptr ? noteSrc->find("luma-equivalent") : std::string::npos;
 				if (at != std::string::npos)
-					frameRgbLumaNote = rgbP11->note.substr(at);
+					frameRgbLumaNote = noteSrc->substr(at);
 			}
 			if (useSplit)
 			{
@@ -1959,12 +1989,11 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			const bool useP11 = params.grainGuard && p11TensorTex != nullptr;
 			const bool useP12 = p12LightTex != nullptr;
 			const bool useEdgeMap = !useSplit && edgeMapTex != nullptr && (!ycbcr || plane == 0);
-			const bool useSemiChroma = !useSplit && ycbcr && plane > 0 && ncomp == 2;
 			const float codeScale = static_cast<float>(1.0 / codeUnit);
 			descScratch.clear();
 			descScratch.push_back(Sampled("src", in, true));
 			descScratch.push_back(Storage("dst", out[slot][plane]));
-			descScratch.push_back(Storage("w_out", weightOut ? weightOut : weightDummy));
+			descScratch.push_back(Storage("w_out", weightOut ? weightOut : activeWeightDummy));
 			if (useHold || useGrain) descScratch.push_back(Sampled("field", params.field, false));
 			if (useHold) descScratch.push_back(Sampled("prev_w", weightIn, true));
 			if (useGrain) descScratch.push_back(Sampled("grain", params.grainError, false));
