@@ -93,8 +93,8 @@ namespace CameraLink
 		GuidanceOutcome o;
 		if (c == nullptr)
 			return o;
-		constexpr uint32_t kU32Max = (std::numeric_limits<uint32_t>::max)();
-		constexpr double kU32MaxD = static_cast<double>(kU32Max);
+		static constexpr uint32_t kU32Max = (std::numeric_limits<uint32_t>::max)();
+		static constexpr double kU32MaxD = static_cast<double>(kU32Max);
 		auto satAdd = [](uint32_t a, uint32_t b) noexcept -> uint32_t {
 			return (b > kU32Max - a) ? kU32Max : (a + b);
 		};

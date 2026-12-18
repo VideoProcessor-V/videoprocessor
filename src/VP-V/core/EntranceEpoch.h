@@ -52,6 +52,14 @@ namespace EntranceEpoch
 		}
 		template <class Plane>
 		void AddPlanePlacement(Key&, const Plane&, long) {}
+		template <class Repr>
+		auto AddReprDovi(Key& key, const Repr& r, int)
+			-> decltype((void)r.dovi, void())
+		{
+			key.Add(static_cast<const void*>(r.dovi));
+		}
+		template <class Repr>
+		void AddReprDovi(Key&, const Repr&, long) {}
 	}
 
 	// Every field of the frame the stages read or pass on: its planes (texture identity and
@@ -75,7 +83,7 @@ namespace EntranceEpoch
 		key.Add(frame.crop.x0).Add(frame.crop.y0).Add(frame.crop.x1).Add(frame.crop.y1);
 		key.Add(static_cast<int>(frame.repr.sys)).Add(static_cast<int>(frame.repr.levels)).Add(static_cast<int>(frame.repr.alpha));
 		if (textureIdentity)
-			key.Add(static_cast<const void*>(frame.repr.dovi));
+			Detail::AddReprDovi(key, frame.repr, 0);
 		key.Add(frame.repr.bits.sample_depth).Add(frame.repr.bits.color_depth).Add(frame.repr.bits.bit_shift);
 		key.Add(static_cast<int>(frame.color.primaries)).Add(static_cast<int>(frame.color.transfer));
 		key.Add(frame.color.hdr.min_luma).Add(frame.color.hdr.max_luma);
