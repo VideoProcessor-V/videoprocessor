@@ -304,10 +304,27 @@ namespace NvOpticalFlow
 		sessionKind = kind;
 		sessionPreset = preset;
 		Sessions::Opened(sessionKind, sessionAdapter);   // SK-MV: the one-engine guard counts the open session (P-NVOF-SPLIT: Engine or Camera)
+		int hwW = w, hwH = h;
+		if (f->nvOFGetCaps)
+		{
+			uint32_t minW = 0, minH = 0, capSize = 1;
+			if (f->nvOFGetCaps(h0, NV_OF_CAPS_WIDTH_MIN, &minW, &capSize) == NV_OF_SUCCESS &&
+			    minW > 0 && hwW < static_cast<int>(minW))
+				hwW = static_cast<int>(minW);
+			capSize = 1;
+			if (f->nvOFGetCaps(h0, NV_OF_CAPS_HEIGHT_MIN, &minH, &capSize) == NV_OF_SUCCESS &&
+			    minH > 0 && hwH < static_cast<int>(minH))
+				hwH = static_cast<int>(minH);
+		}
+		if (hwW != w || hwH != h)
+		{
+			hwW = ((hwW + Grid - 1) / Grid) * Grid;
+			hwH = ((hwH + Grid - 1) / Grid) * Grid;
+		}
 		device = deviceIn;
 		context = contextIn;
-		width = w;
-		height = h;
+		width = hwW;
+		height = hwH;
 		costs = wantCosts;
 		hintsEnabled = false;
 		activeHintsMode = false;
@@ -323,8 +340,8 @@ namespace NvOpticalFlow
 			}
 		}
 		NV_OF_INIT_PARAMS init{};
-		init.width = static_cast<uint32_t>(w);
-		init.height = static_cast<uint32_t>(h);
+		init.width = static_cast<uint32_t>(width);
+		init.height = static_cast<uint32_t>(height);
 		init.outGridSize = NV_OF_OUTPUT_VECTOR_GRID_SIZE_4;
 		init.hintGridSize = externalHints ? NV_OF_HINT_VECTOR_GRID_SIZE_4 : NV_OF_HINT_VECTOR_GRID_SIZE_UNDEFINED;   // hintGridSize >= outGridSize
 		init.mode = NV_OF_MODE_OPTICALFLOW;

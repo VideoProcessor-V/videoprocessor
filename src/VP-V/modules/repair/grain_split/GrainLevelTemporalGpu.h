@@ -28,6 +28,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -45,17 +46,26 @@ namespace GrainSplit
 		// or a CPU VpComposed::Plane (uploaded via per-slot readonly SSBO; zero private texture copies).
 		struct TemporalFlowInput
 		{
-			pl_tex flowTex = nullptr;                              // optional GPU RGBA32F (dx, dy, trust, unc)
+			pl_tex flowTex = nullptr;                              // optional GPU RGBA32F/RGBA16F (dx, dy, trust, unc)
 			int flowStepPx = 16;                                   // source px per flow cell (e.g. B or VpComposed::kBlockStep)
+			float vectorScale = 1.0f;                              // scale factor multiplying (dx, dy) into source px
 			bool bilinear = false;                                 // false = BlockField nearest block; true = ComposedVectors bilinear
+			bool invertForward = false;                            // true when flowTex holds forward (t-1 -> t) vectors to invert into (t -> t-1)
 			const GrainLevel::BlockField* blockField = nullptr;    // optional CPU block field
 			const VpComposed::Plane* composedPlane = nullptr;      // optional CPU composed vector plane
+			std::shared_ptr<const VpComposed::Plane> ownedPlane;   // optional value-owned composed vector plane
+
+			const VpComposed::Plane* EffectiveComposedPlane() const
+			{
+				return composedPlane != nullptr ? composedPlane : ownedPlane.get();
+			}
 
 			bool Has() const
 			{
 				if (flowTex != nullptr && flowStepPx > 0)
 					return true;
-				if (composedPlane != nullptr && composedPlane->w > 0 && composedPlane->h > 0 && composedPlane->step > 0)
+				const VpComposed::Plane* const cp = EffectiveComposedPlane();
+				if (cp != nullptr && cp->w > 0 && cp->h > 0 && cp->step > 0)
 					return true;
 				if (blockField != nullptr && blockField->Has() && blockField->B > 0)
 					return true;
@@ -256,7 +266,8 @@ namespace GrainSplit
 			void ResetDiagTelemetry();
 			bool EnsureFlowBuffer(pl_gpu gpu, int slot, size_t vec4Count);
 			bool UploadFlow(pl_gpu gpu, int slot, const TemporalFlowInput& flow,
-				int& flowW, int& flowH, int& flowStepPx, bool& bilinear, bool& useSsbo, int& ssboElemCount);
+				int& flowW, int& flowH, int& flowStepPx, float& flowScale,
+				bool& bilinear, bool& invertForward, bool& useSsbo, int& ssboElemCount);
 			bool DispatchCopyTexR32F(pl_dispatch dispatch, pl_tex src, pl_tex dst, int w, int h, pl_timer timer);
 			bool DispatchCopyTexRGBA32F(pl_dispatch dispatch, pl_tex src, pl_tex dst, int w, int h, pl_timer timer);
 			bool DispatchExtractD(pl_dispatch dispatch, const Gpu::Frame& split, pl_tex luma, int comp,

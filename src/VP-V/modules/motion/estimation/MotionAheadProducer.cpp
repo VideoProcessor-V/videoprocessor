@@ -561,11 +561,11 @@ namespace MotionAhead
 			FailCameraSession(forcedWhy, true);
 			return false;
 		}
-		// Bytes this session holds in video memory: its forward / backward flow and cost textures. NvOpticalFlow::RingBytes (MV7) is the
-		// producer-sized function: two sets of (input + flow + cost); the camera session shares the producer's two input textures
-		// (they are the producer's own, counted under its user), so its own bytes are RingBytes less the two input planes.
-		const uint64_t ringBytes = NvOpticalFlow::RingBytes(halfW, halfH, false, false);
-		const uint64_t inputBytes = 2ull * static_cast<uint64_t>(halfW) * static_cast<uint64_t>(halfH);
+		// Camera session VRAM bytes: forward/backward flow+cost textures at the producer's NVOF session dimensions (RingBytes minus shared inputs).
+		const int camHwW = (halfW == sizeW && hwSizeW > halfW) ? hwSizeW : halfW;
+		const int camHwH = (halfH == sizeH && hwSizeH > halfH) ? hwSizeH : halfH;
+		const uint64_t ringBytes = NvOpticalFlow::RingBytes(camHwW, camHwH, false, false);
+		const uint64_t inputBytes = 2ull * static_cast<uint64_t>(camHwW) * static_cast<uint64_t>(camHwH);
 		const uint64_t bytes = ringBytes > inputBytes ? ringBytes - inputBytes : 0;
 		std::string why;
 		if (CameraVramRefused(bytes, why))
@@ -573,7 +573,7 @@ namespace MotionAhead
 			FailCameraSession(why);
 			return false;
 		}
-		const int gw = (halfW + 3) / 4, gh = (halfH + 3) / 4;
+		const int gw = (camHwW + 3) / 4, gh = (camHwH + 3) / 4;
 		bool outOfMemory = false;
 		auto make = [&](DXGI_FORMAT format, bool staging, CComPtr<ID3D11Texture2D>& tex) {
 			D3D11_TEXTURE2D_DESC desc{};
@@ -609,7 +609,7 @@ namespace MotionAhead
 			return false;
 		}
 		cameraEngine = MakeEngine();
-		if (!cameraEngine->Open(device, context, halfW, halfH, preset, true, NvOpticalFlow::SessionKind::Camera))
+		if (!cameraEngine->Open(device, context, camHwW, camHwH, preset, true, NvOpticalFlow::SessionKind::Camera))
 		{
 			const std::string why2 = cameraEngine->LastError();
 			cameraEngine.reset();
@@ -658,7 +658,7 @@ namespace MotionAhead
 		testPrevLuma.clear();
 		testPrevHalfW = testPrevHalfH = 0;
 		engineReady = false;
-		sizeW = sizeH = 0;
+		sizeW = sizeH = 0; hwSizeW = hwSizeH = 0;
 		consecutiveFailures = 0;
 		onTimeRecoveryRun = 0;
 		requestRunning = requestOwnsGeneration = false;
@@ -1174,7 +1174,7 @@ namespace MotionAhead
 		lumaRing.Clear();
 		ReleaseRequestTextures();   // W2-C5b
 		ReleaseLongPairTextures();   // CFA-4
-		sizeW = sizeH = 0;
+		sizeW = sizeH = 0; hwSizeW = hwSizeH = 0;
 		havePrevious = false;
 		hintSequence = UINT64_MAX;
 	}
@@ -1522,41 +1522,8 @@ namespace MotionAhead
 				lumaTex[i].Release();
 			lumaRing.Clear();
 			havePrevious = false;
-			const int gw = (halfW + 3) / 4, gh = (halfH + 3) / 4;
-			auto make = [&](int tw, int th, DXGI_FORMAT format, bool staging, CComPtr<ID3D11Texture2D>& tex) {
-				D3D11_TEXTURE2D_DESC desc{};
-				desc.Width = static_cast<UINT>(tw); desc.Height = static_cast<UINT>(th);
-				desc.MipLevels = 1;
-				desc.ArraySize = 1;
-				desc.Format = format;
-				desc.SampleDesc.Count = 1;
-				desc.Usage = staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
-				desc.BindFlags = staging ? 0 : (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
-				desc.CPUAccessFlags = staging ? D3D11_CPU_ACCESS_READ : 0;
-				return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &tex));
-			};
-			for (int i = 0; i < kLumaRingSlots; ++i)
-				if (!make(halfW, halfH, NvOpticalFlow::Engine::InputFormat(), false, lumaTex[i]))
-					return fail("cannot create its textures");
-			for (int i = 0; i < 2; ++i)
-				if (!make(gw, gh, NvOpticalFlow::Engine::FlowFormat(), false, flowTex[i]) ||
-					!make(gw, gh, NvOpticalFlow::Engine::CostFormat(), false, costTex[i]))
-					return fail("cannot create its textures");
-			D3D11_QUERY_DESC qd{};
-			qd.Query = D3D11_QUERY_EVENT;
-			for (int k = 0; k < kStagingSets; ++k)
-			{
-				for (int i = 0; i < 2; ++i)
-					if (!make(gw, gh, NvOpticalFlow::Engine::FlowFormat(), true, stagingSets[k].flowRead[i]) ||
-						!make(gw, gh, NvOpticalFlow::Engine::CostFormat(), true, stagingSets[k].costRead[i]))
-						return fail("cannot create its textures");
-				if (FAILED(device->CreateQuery(&qd, &stagingSets[k].eventQuery)) ||
-					FAILED(device->CreateQuery(&qd, &stagingSets[k].camEventQuery)))
-					return fail("cannot create its event query");
-			}
 		}
-		// CFA-4: with external hints only once a long pair asked for them (longPairHintsWanted); a driver that refuses them keeps the plain
-		// session (the long pair then declines with the reason, visibly) and the producer is not failed for an optional feature.
+		// CFA-4: open with external hints only once a long pair asked for them; fall back to plain session on driver refusal.
 		bool opened = false;
 		for (int attempt = 0; attempt < 2 && !opened; ++attempt)
 		{
@@ -1576,12 +1543,45 @@ namespace MotionAhead
 			return fail(engine->LastError());
 		if (!sameSizeReopen)
 		{
+			const int hwW = (std::max)(halfW, engine->SessionWidth()), hwH = (std::max)(halfH, engine->SessionHeight());
+			const int gw = (hwW + 3) / 4, gh = (hwH + 3) / 4;
+			auto make = [&](int tw, int th, DXGI_FORMAT format, bool staging, CComPtr<ID3D11Texture2D>& tex) {
+				D3D11_TEXTURE2D_DESC desc{};
+				desc.Width = static_cast<UINT>(tw); desc.Height = static_cast<UINT>(th);
+				desc.MipLevels = 1;
+				desc.ArraySize = 1;
+				desc.Format = format;
+				desc.SampleDesc.Count = 1;
+				desc.Usage = staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
+				desc.BindFlags = staging ? 0 : (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+				desc.CPUAccessFlags = staging ? D3D11_CPU_ACCESS_READ : 0;
+				return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &tex));
+			};
+			for (int i = 0; i < kLumaRingSlots; ++i)
+				if (!make(hwW, hwH, NvOpticalFlow::Engine::InputFormat(), false, lumaTex[i]))
+					return fail("cannot create its textures");
+			for (int i = 0; i < 2; ++i)
+				if (!make(gw, gh, NvOpticalFlow::Engine::FlowFormat(), false, flowTex[i]) ||
+					!make(gw, gh, NvOpticalFlow::Engine::CostFormat(), false, costTex[i]))
+					return fail("cannot create its textures");
+			D3D11_QUERY_DESC qd{};
+			qd.Query = D3D11_QUERY_EVENT;
+			for (int k = 0; k < kStagingSets; ++k)
+			{
+				for (int i = 0; i < 2; ++i)
+					if (!make(gw, gh, NvOpticalFlow::Engine::FlowFormat(), true, stagingSets[k].flowRead[i]) ||
+						!make(gw, gh, NvOpticalFlow::Engine::CostFormat(), true, stagingSets[k].costRead[i]))
+						return fail("cannot create its textures");
+				if (FAILED(device->CreateQuery(&qd, &stagingSets[k].eventQuery)) ||
+					FAILED(device->CreateQuery(&qd, &stagingSets[k].camEventQuery)))
+					return fail("cannot create its event query");
+			}
 			sizeW = halfW;
 			sizeH = halfH;
-			// MV7: the ring textures (2 sets) are this producer's VRAM; the governor counts them (VramUsers.h). The readback staging copies are system RAM: not counted.
-			// The engine-luma ring holds kLumaRingSlots luma textures (RingBytes counts two): the extra ones are declared here too.
+			hwSizeW = hwW;
+			hwSizeH = hwH;
 			VpSkeleton::VramUsers::Instance().DeclareFixed(this, VpSkeleton::kUserNvofProducer,
-				NvOpticalFlow::RingBytes(halfW, halfH, false, false) + static_cast<uint64_t>(kLumaRingSlots - 2) * static_cast<uint64_t>(halfW) * static_cast<uint64_t>(halfH));
+				NvOpticalFlow::RingBytes(hwW, hwH, false, false) + static_cast<uint64_t>(kLumaRingSlots - 2) * static_cast<uint64_t>(hwW) * static_cast<uint64_t>(hwH));
 		}
 		return true;
 	}
@@ -1654,7 +1654,7 @@ namespace MotionAhead
 			previousLuma.reset();
 			return false;
 		}
-		context->UpdateSubresource(lumaTex[texIndex], 0, nullptr, lumaBuffer.data(), static_cast<UINT>(halfW), 0);
+		UploadEngineLuma(lumaTex[texIndex], lumaBuffer.data(), halfW, halfH);
 		// R3 / S10J B-4: this frame's P1-derived 8-bit engine luma is kept (one shared plane per frame, declared on kP2VectorPair in
 		// core/Products.h AddTerm(p2, 1, 1)) only while the camera fit consumes the pair stream; the next pair reuses it as `lumaFrom`. No copy otherwise.
 		std::shared_ptr<const std::vector<uint8_t>> currentLuma; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
@@ -2247,8 +2247,10 @@ namespace MotionAhead
 	{
 		if (requestTex[0] && requestTex[1] && requestTexW == w && requestTexH == h) return true;
 		ReleaseRequestTextures();
+		const int texW = (w == sizeW && hwSizeW > w) ? hwSizeW : w;
+		const int texH = (h == sizeH && hwSizeH > h) ? hwSizeH : h;
 		D3D11_TEXTURE2D_DESC desc{};
-		desc.Width = static_cast<UINT>(w); desc.Height = static_cast<UINT>(h);
+		desc.Width = static_cast<UINT>(texW); desc.Height = static_cast<UINT>(texH);
 		desc.MipLevels = 1;
 		desc.ArraySize = 1;
 		desc.Format = NvOpticalFlow::Engine::InputFormat();
@@ -2268,7 +2270,7 @@ namespace MotionAhead
 		// Their own declaration (owner key: the pair's address), beside the ring's; made on the first off-chain request only,
 		// so a producer that never serves one declares nothing more.
 		VpSkeleton::VramUsers::Instance().DeclareFixed(&requestTex[0], VpSkeleton::kUserNvofProducer,
-			2ull * static_cast<uint64_t>(w) * static_cast<uint64_t>(h));
+			2ull * static_cast<uint64_t>(texW) * static_cast<uint64_t>(texH));
 		return true;
 	}
 
@@ -2545,7 +2547,7 @@ namespace MotionAhead
 				answer(Status::Failed);
 				return false;
 			}
-			context->UpdateSubresource(lumaTex[toIndex], 0, nullptr, lumaBuffer.data(), static_cast<UINT>(w), 0);
+			UploadEngineLuma(lumaTex[toIndex], lumaBuffer.data(), w, h);
 			texFrom = lumaTex[fromIndex];
 			texTo = lumaTex[toIndex];
 			lumaSlotA = fromIndex;
@@ -2572,8 +2574,8 @@ namespace MotionAhead
 				answer(Status::Failed);
 				return false;
 			}
-			context->UpdateSubresource(lumaTex[fromIndex], 0, nullptr, requestLumaBuffer.data(), static_cast<UINT>(w), 0);
-			context->UpdateSubresource(lumaTex[toIndex], 0, nullptr, lumaBuffer.data(), static_cast<UINT>(w), 0);
+			UploadEngineLuma(lumaTex[fromIndex], requestLumaBuffer.data(), w, h);
+			UploadEngineLuma(lumaTex[toIndex], lumaBuffer.data(), w, h);
 			texFrom = lumaTex[fromIndex];
 			texTo = lumaTex[toIndex];
 			lumaSlotA = fromIndex;
@@ -2586,8 +2588,8 @@ namespace MotionAhead
 				answer(Status::Failed);
 				return false;
 			}
-			context->UpdateSubresource(requestTex[0], 0, nullptr, requestLumaBuffer.data(), static_cast<UINT>(w), 0);
-			context->UpdateSubresource(requestTex[1], 0, nullptr, lumaBuffer.data(), static_cast<UINT>(w), 0);
+			UploadEngineLuma(requestTex[0], requestLumaBuffer.data(), w, h);
+			UploadEngineLuma(requestTex[1], lumaBuffer.data(), w, h);
 			texFrom = requestTex[0];
 			texTo = requestTex[1];
 			usesReqTex = true;
@@ -2854,7 +2856,7 @@ namespace MotionAhead
 				*why = err;
 			if (wantHints && !engine->IsOpen() && device && context && sizeW > 0 && sizeH > 0)
 			{
-				engine->Open(device, context, sizeW, sizeH, preset, true, NvOpticalFlow::SessionKind::Engine, false);
+				engine->Open(device, context, hwSizeW > sizeW ? hwSizeW : sizeW, hwSizeH > sizeH ? hwSizeH : sizeH, preset, true, NvOpticalFlow::SessionKind::Engine, false);
 			}
 			if (!engine || !engine->IsOpen())
 			{
@@ -2941,18 +2943,32 @@ namespace MotionAhead
 				return false;
 			}
 		}
-		if (!WaitForRequestTexFree() || !EnsureRequestTextures(job.w, job.h) || !EnsureLongPairTextures(gridW, gridH))
+		const int lpHwGw = ((hwSizeW > job.w ? hwSizeW : job.w) + 3) / 4;
+		const int lpHwGh = ((hwSizeH > job.h ? hwSizeH : job.h) + 3) / 4;
+		if (!WaitForRequestTexFree() || !EnsureRequestTextures(job.w, job.h) || !EnsureLongPairTextures(lpHwGw, lpHwGh))
 		{
 			std::lock_guard<std::mutex> lock(mutex);
 			why = error.empty() ? std::string("cannot create the long pair's textures") : error;
 			return false;
 		}
-		context->UpdateSubresource(requestTex[0], 0, nullptr, job.lumaA, static_cast<UINT>(job.w), 0);
-		context->UpdateSubresource(requestTex[1], 0, nullptr, job.lumaB, static_cast<UINT>(job.w), 0);
+		UploadEngineLuma(requestTex[0], job.lumaA, job.w, job.h);
+		UploadEngineLuma(requestTex[1], job.lumaB, job.w, job.h);
 		ID3D11Texture2D* hintTexture = nullptr;
 		if (job.hint)
 		{
-			context->UpdateSubresource(longPairHintTex, 0, nullptr, job.hint->data(), static_cast<UINT>(gridW * 4), 0);
+			if (lpHwGw == gridW && lpHwGh == gridH)
+			{
+				context->UpdateSubresource(longPairHintTex, 0, nullptr, job.hint->data(), static_cast<UINT>(gridW * 4), 0);
+			}
+			else
+			{
+				std::vector<int16_t> padHint(static_cast<size_t>(lpHwGw) * static_cast<size_t>(lpHwGh) * 2u, 0);
+				for (int hy = 0; hy < gridH; ++hy)
+					std::memcpy(&padHint[static_cast<size_t>(hy) * static_cast<size_t>(lpHwGw) * 2u],
+						&(*job.hint)[static_cast<size_t>(hy) * static_cast<size_t>(gridW) * 2u],
+						static_cast<size_t>(gridW) * 2u * sizeof(int16_t));
+				context->UpdateSubresource(longPairHintTex, 0, nullptr, padHint.data(), static_cast<UINT>(lpHwGw * 4), 0);
+			}
 			hintTexture = longPairHintTex;
 		}
 		if (engine->NeedsHintsModeSwitch(hintTexture != nullptr) && !PrepareForHintsModeSwitch(hintTexture != nullptr, &why))
@@ -3087,7 +3103,7 @@ namespace MotionAhead
 		testPrevLuma.clear();
 		testPrevHalfW = testPrevHalfH = 0;
 		engineReady = false;
-		sizeW = sizeH = 0;
+		sizeW = sizeH = 0; hwSizeW = hwSizeH = 0;
 		consecutiveFailures = 0;
 		onTimeRecoveryRun = 0;
 		requestRunning = requestOwnsGeneration = false;
@@ -3318,4 +3334,27 @@ namespace MotionAhead
 		}
 		return ok;
 	}
+	void Producer::UploadEngineLuma(ID3D11Texture2D* dst, const uint8_t* src, int w, int h) // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
+	{
+		if (!context || !dst || !src || w <= 0 || h <= 0)
+			return;
+		const int texW = (w == sizeW && hwSizeW > w) ? hwSizeW : w;
+		const int texH = (h == sizeH && hwSizeH > h) ? hwSizeH : h;
+		if (texW == w && texH == h)
+		{
+			context->UpdateSubresource(dst, 0, nullptr, src, static_cast<UINT>(w), 0);
+			return;
+		}
+		padLumaBuffer.resize(static_cast<size_t>(texW) * static_cast<size_t>(texH));
+		for (int y = 0; y < texH; ++y)
+		{
+			const uint8_t* srcRow = src + static_cast<size_t>((std::min)(y, h - 1)) * static_cast<size_t>(w);
+			uint8_t* dstRow = padLumaBuffer.data() + static_cast<size_t>(y) * static_cast<size_t>(texW); // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
+			std::memcpy(dstRow, srcRow, static_cast<size_t>(w));
+			if (texW > w)
+				std::memset(dstRow + w, srcRow[w - 1], static_cast<size_t>(texW - w));
+		}
+		context->UpdateSubresource(dst, 0, nullptr, padLumaBuffer.data(), static_cast<UINT>(texW), 0);
+	}
+
 }

@@ -631,6 +631,13 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         } else {
             return Fail(c, id, seq, AcquireCause::WrongThread);
         }
+    } else if (ow->renderThreadOnly && declaredRenderThread && laneAheadTried
+        && v.IsDefault() && haveSealed_ && (!windowSet_ || seq > window_.current) && seq > lastSeal_) {
+        const auto baseIt = owners_.find(ownerKey);
+        if (baseIt != owners_.end() && baseIt->second.fill && !baseIt->second.renderThreadOnly
+            && baseIt->second.canFillOffThread && baseIt->second.canFillOffThread(host_, seq)) {
+            ow = &baseIt->second;
+        }
     }
     uint64_t reserve = 0;
     const bool allowViewOnly = ow->view || ow->hybridViewOrOwned;

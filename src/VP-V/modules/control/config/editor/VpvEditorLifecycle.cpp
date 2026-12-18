@@ -3883,11 +3883,21 @@ public:
             hostObj->installEventFilter(this);
     }
 
+    void setOnShellUpdated(std::function<void()> onShellUpdated)
+    {
+        onShellUpdated_ = std::move(onShellUpdated);
+    }
+
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override
     {
-        if (watched == parent() && event && event->type() == QEvent::ChildAdded && onShellUpdated_)
+        if (watched == parent() && event && onShellUpdated_ &&
+            (event->type() == QEvent::ChildAdded ||
+             event->type() == QEvent::Polish ||
+             event->type() == QEvent::Show))
+        {
             onShellUpdated_();
+        }
         return QObject::eventFilter(watched, event);
     }
 
@@ -4111,8 +4121,6 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
             }
         }
     };
-    wireActionControls();
-
     auto wireFooterButtons = [self]()
     {
         if (!self) return;
@@ -4143,9 +4151,16 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
         }
         Vpv::QueueGreyDetail::SyncBillQueuePolicy(self.data());
     };
+    auto wireShellControls = [wireActionControls, wireFooterButtons]()
+    {
+        wireActionControls();
+        wireFooterButtons();
+    };
     if (!state.hostEventFilter)
-        state.hostEventFilter = new HostSaveHookFilter(&win, wireFooterButtons);
-    wireFooterButtons();
+        state.hostEventFilter = new HostSaveHookFilter(&win, wireShellControls);
+    else
+        static_cast<HostSaveHookFilter*>(state.hostEventFilter.data())->setOnShellUpdated(wireShellControls);
+    wireShellControls();
 
     if (!navLayout)
         return;

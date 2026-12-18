@@ -24,6 +24,7 @@
 #include <VP-V/host/ConfigPageHost.h>
 
 #include <QComboBox>
+#include <QDialog>
 #include <QLabel>
 #include <QListWidget>
 #include <QListWidgetItem>
@@ -96,6 +97,24 @@ namespace Vpv
 			return top;
 		}
 
+		inline bool BelongsToHostWindow(const QWidget* candidate, const QWidget* host)
+		{
+			if (!candidate || !host) return false;
+			if (candidate->window() == host) return true;
+			// During QMainWindow::setCentralWidget(root), QEvent::ChildAdded fires inside
+			// QObjectPrivate::setParent_helper before QWidgetPrivate::setParent_sys clears Qt::Window
+			// on `root`, so candidate->window() transiently points to `root`. Accept descendants of
+			// `host` that do not cross any child QDialog or other non-central top-level window.
+			for (const QWidget* p = candidate; p && p != host; p = p->parentWidget())
+			{
+				if (qobject_cast<const QDialog*>(p) != nullptr)
+					return false;
+				if (p->parentWidget() != host && p->isWindow())
+					return false;
+			}
+			return true;
+		}
+
 		template <typename T>
 		inline T* FindSameWindowWidget(QWidget* from, const QString& name)
 		{
@@ -103,7 +122,7 @@ namespace Vpv
 			if (!host) return nullptr;
 			const QList<T*> matches = host->findChildren<T*>(name);
 			for (T* candidate : matches)
-				if (candidate && candidate->window() == host)
+				if (BelongsToHostWindow(candidate, host))
 					return candidate;
 			return nullptr;
 		}

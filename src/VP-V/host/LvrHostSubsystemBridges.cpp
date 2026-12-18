@@ -31,6 +31,7 @@
 #include <VP-V/host/VpvPreparedAnalysisOwner.h>
 
 #include <cctype>
+#include <cmath>
 
 namespace
 {
@@ -619,21 +620,152 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 		return;
 	bool confirmedCut = false;
 	(void)VpSkeleton::SceneRecordReader::CutOfForOwner(this, sourceSequence, confirmedCut);
-	// P3FieldSet::field is forward (t -> t+1), NOT backward (t -> t-1) with trust in .z > 0.0.
-	// Never pass forward flow as prevFlow (would warp in the opposite direction); pass nullptr
-	// cleanly until a true backward (t -> t-1) flow texture with trust is available.
+	const double nowMs = static_cast<double>(GetTickCount64());
+	const int queueAhead = queueAheadCapacity.load(std::memory_order_acquire);
+	const bool lowLatency = EffectiveLowLatency();
+	const int motionEpoch = static_cast<int>(motionValidity.Epoch());
+	const bool engineOn = MotionVectorsRun();
+
+	if (engineOn && !discontinuity && !confirmedCut && sourceSequence >= 2u)
+	{
+		// 1. Primary P2 optical-flow path: native backward (t -> t-1) vectors + per-cell backward trust memo.
+		VpMotion::FlowView flowView;
+		if (vectorEngine.FlowOf(sourceSequence, flowView) &&
+		    flowView.from + 1u == sourceSequence &&
+		    flowView.to == sourceSequence &&
+		    flowView.rawBackward != nullptr &&
+		    flowView.gridW > 0 && flowView.gridH > 0 &&
+		    flowView.rawUnitsPerEnginePx > 0.0 &&
+		    flowView.enginePxToSource > 0.0 &&
+		    flowView.blockSize > 0.0)
+		{
+			const float trustTolEnginePx = static_cast<float>(
+				(std::isfinite(vpvSettings.dejudderConsistencyPx) && vpvSettings.dejudderConsistencyPx > 0.0)
+					? vpvSettings.dejudderConsistencyPx
+					: 2.0);
+			const float* cellTrust = flowView.CellTrustBackward(trustTolEnginePx);
+			if (cellTrust == nullptr)
+				cellTrust = flowView.CellTrust(trustTolEnginePx);
+			if (cellTrust != nullptr)
+			{
+				const size_t cells = static_cast<size_t>(flowView.gridW) * static_cast<size_t>(flowView.gridH);
+				const double ey = (flowView.enginePxToSourceY > 0.0)
+					? flowView.enginePxToSourceY
+					: flowView.enginePxToSource;
+				const double toSourceX = flowView.enginePxToSource / flowView.rawUnitsPerEnginePx;
+				const double toSourceY = ey / flowView.rawUnitsPerEnginePx;
+				const pl_tex srcTex = (renderImage.num_planes > 0) ? renderImage.planes[0].texture : nullptr;
+
+				VpComposed::Plane plane;
+				plane.seq = sourceSequence;
+				plane.dir = VpComposed::Dir::Back;
+				plane.k = 1;
+				plane.step = (std::max)(1, static_cast<int>(std::lround(flowView.blockSize)));
+				plane.srcW = srcTex ? srcTex->params.w : static_cast<int>(std::lround(flowView.engineW * flowView.enginePxToSource));
+				plane.srcH = srcTex ? srcTex->params.h : static_cast<int>(std::lround(flowView.engineH * ey));
+				plane.w = flowView.gridW;
+				plane.h = flowView.gridH;
+				plane.dx.resize(cells);
+				plane.dy.resize(cells);
+				plane.trust.resize(cells);
+				plane.unc.assign(cells, 0.0f);
+				bool anyTrusted = false;
+				for (size_t i = 0; i < cells; ++i)
+				{
+					plane.dx[i] = static_cast<float>(flowView.rawBackward[i * 2] * toSourceX);
+					plane.dy[i] = static_cast<float>(flowView.rawBackward[i * 2 + 1] * toSourceY);
+					const float tr = (std::isfinite(cellTrust[i]) && cellTrust[i] > 0.0f) ? cellTrust[i] : 0.0f;
+					plane.trust[i] = tr;
+					if (tr > 0.0f)
+						anyTrusted = true;
+				}
+				if (anyTrusted)
+				{
+					grainSeparationHost.OfferFrameWithPlane(
+						this,
+						sourceSequence,
+						sourceRateHz,
+						nowMs,
+						queueAhead,
+						lowLatency,
+						discontinuity,
+						confirmedCut,
+						motionEpoch,
+						engineOn,
+						true,
+						std::move(plane));
+					return;
+				}
+			}
+		}
+
+		// 2. Fallback P3 verified matcher field (optical_flow: off, non-NVIDIA/WARP, or P2 miss).
+		VpMotion::VerifiedField vf;
+		if (vectorEngine.FieldOf(sourceSequence, vf) &&
+		    vf.pairFrom + 1u == sourceSequence &&
+		    vf.pairTo == sourceSequence)
+		{
+			const int stepPx = vf.blockSize > 0 ? vf.blockSize : 16;
+			const float scalePx = (std::isfinite(vf.scaleToSourcePx) && vf.scaleToSourcePx > 0.0f)
+				? vf.scaleToSourcePx
+				: 1.0f;
+			if (vf.bwd != nullptr)
+			{
+				grainSeparationHost.OfferFrame(
+					this,
+					renderImage,
+					sourceSequence,
+					sourceRateHz,
+					nowMs,
+					queueAhead,
+					lowLatency,
+					discontinuity,
+					confirmedCut,
+					motionEpoch,
+					engineOn,
+					true,
+					vf.bwd,
+					stepPx,
+					scalePx,
+					false);
+				return;
+			}
+			if (vf.fwd != nullptr)
+			{
+				grainSeparationHost.OfferFrame(
+					this,
+					renderImage,
+					sourceSequence,
+					sourceRateHz,
+					nowMs,
+					queueAhead,
+					lowLatency,
+					discontinuity,
+					confirmedCut,
+					motionEpoch,
+					engineOn,
+					true,
+					vf.fwd,
+					stepPx,
+					scalePx,
+					true);
+				return;
+			}
+		}
+	}
+
 	grainSeparationHost.OfferFrame(
 		this,
 		renderImage,
 		sourceSequence,
 		sourceRateHz,
-		static_cast<double>(GetTickCount64()),
-		queueAheadCapacity.load(std::memory_order_acquire),
-		EffectiveLowLatency(),
+		nowMs,
+		queueAhead,
+		lowLatency,
 		discontinuity,
 		confirmedCut,
-		static_cast<int>(motionValidity.Epoch()),
-		MotionVectorsRun(),
+		motionEpoch,
+		engineOn,
 		false,
 		nullptr);
 }

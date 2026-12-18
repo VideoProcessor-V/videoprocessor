@@ -18,8 +18,11 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <cmath>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 
 namespace Vpv
 {
@@ -73,9 +76,9 @@ namespace Vpv
 					ReleaseFallbacks(syncFallback);
 			}
 
-			// Note: prevBackwardFlowTex MUST be a current-to-previous (t -> t-1) RGBA32F flow texture
-			// with valid trust in .z > 0.0 (never forward t -> t+1 P3FieldSet::field). Pass nullptr when
-			// no backward flow texture is available so TemporalEstimator never warps in the wrong direction.
+			// Note: prevBackwardFlowTex MUST represent pair (t-1, t) with valid trust in .z > 0.0 (never future pair (t, t+1)):
+			// either directly backward (t -> t-1) with invertForwardFlow == false, or VerifiedField::fwd (t-1 -> t) with
+			// invertForwardFlow == true (inverted on the GPU in FlowSamplerGlsl).
 			void OfferFrame(
 				const void* host,
 				const pl_frame& renderImage,
@@ -89,7 +92,10 @@ namespace Vpv
 				int motionEpoch,
 				bool motionEngineOn,
 				bool pairTrusted,
-				pl_tex prevBackwardFlowTex)
+				pl_tex prevBackwardFlowTex,
+				int flowStepPxOverride = 0,
+				float flowVectorScale = 1.0f,
+				bool invertForwardFlow = false)
 			{
 				if (mode_.load(std::memory_order_acquire) == GrainLevel::GrainSeparationMode::Off)
 					return;
@@ -117,9 +123,60 @@ namespace Vpv
 					const pl_tex srcTex = (renderImage.num_planes > 0) ? renderImage.planes[0].texture : nullptr;
 					const int srcW = srcTex ? srcTex->params.w : 0;
 					const int flowW = prevBackwardFlowTex->params.w;
-					offer.prevFlow.flowStepPx = (srcW > 0 && flowW > 0)
-						? (std::max)(1, (srcW + flowW / 2) / flowW)
-						: 16;
+					offer.prevFlow.flowStepPx = (flowStepPxOverride > 0)
+						? flowStepPxOverride
+						: ((srcW > 0 && flowW > 0) ? (std::max)(1, (srcW + flowW / 2) / flowW) : 16);
+					offer.prevFlow.vectorScale = (std::isfinite(flowVectorScale) && flowVectorScale > 0.0f) ? flowVectorScale : 1.0f;
+					offer.prevFlow.bilinear = true;
+					offer.prevFlow.invertForward = invertForwardFlow;
+				}
+				gm->OfferTemporalFrame(host, sourceSequence, offer);
+			}
+
+			void OfferFrameWithPlane(
+				const void* host,
+				uint64_t sourceSequence,
+				double sourceRateHz,
+				double nowMs,
+				int queueAhead,
+				bool lowLatency,
+				bool discontinuity,
+				bool confirmedCut,
+				int motionEpoch,
+				bool motionEngineOn,
+				bool pairTrusted,
+				VpComposed::Plane&& prevBackwardPlane)
+			{
+				if (mode_.load(std::memory_order_acquire) == GrainLevel::GrainSeparationMode::Off)
+					return;
+				GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule();
+				if (!gm)
+					return;
+				GrainSplit::LevelGpu::TemporalFrameOffer offer;
+				offer.nowMs = nowMs;
+				offer.sourceHz = sourceRateHz > 0.0 ? sourceRateHz : 0.0;
+				offer.sourcePeriodMs = sourceRateHz > 0.0 ? (1000.0 / sourceRateHz) : 0.0;
+				offer.queueAhead = queueAhead;
+				offer.lowLatency = lowLatency;
+				if (discontinuity)
+					offer.reset = GrainLevel::Reset::MotionEpoch;
+				else if (confirmedCut)
+					offer.reset = GrainLevel::Reset::Cut;
+				else
+					offer.reset = GrainLevel::Reset::None;
+				offer.curEpoch = motionEpoch;
+				offer.engineOn = motionEngineOn;
+				const size_t n = (prevBackwardPlane.w > 0 && prevBackwardPlane.h > 0)
+					? static_cast<size_t>(prevBackwardPlane.w) * static_cast<size_t>(prevBackwardPlane.h)
+					: 0u;
+				const bool validPlane = pairTrusted && n > 0u && prevBackwardPlane.step > 0 &&
+					prevBackwardPlane.dx.size() >= n && prevBackwardPlane.dy.size() >= n && prevBackwardPlane.trust.size() >= n;
+				offer.pairTrusted = validPlane;
+				if (validPlane)
+				{
+					const int stepPx = prevBackwardPlane.step;
+					offer.prevFlow.ownedPlane = std::make_shared<const VpComposed::Plane>(std::move(prevBackwardPlane));
+					offer.prevFlow.flowStepPx = stepPx;
 					offer.prevFlow.bilinear = true;
 				}
 				gm->OfferTemporalFrame(host, sourceSequence, offer);

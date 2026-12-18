@@ -70,16 +70,27 @@ namespace GrainSplit
 				return (std::isfinite(nScale) && nScale > 0.0f) ? std::sqrt(nScale) : 1.0f;
 			}
 
-			inline std::string FlowSamplerGlsl(int flowW, int flowH, int flowStepPx, bool bilinear, bool useSsbo)
+			inline std::string FlowSamplerGlsl(int flowW, int flowH, int flowStepPx, bool bilinear, bool useSsbo,
+				float flowScale = 1.0f, bool invertForward = false)
 			{
 				std::string h;
 				h += VpvGpu::DefineInt("GLT_FLOW_W", flowW);
 				h += VpvGpu::DefineInt("GLT_FLOW_H", flowH);
 				h += VpvGpu::DefineInt("GLT_FLOW_STEP", flowStepPx);
+				h += VpvGpu::Define("GLT_FLOW_SCALE", static_cast<double>(flowScale));
 				h += VpvGpu::DefineInt("GLT_FLOW_BILINEAR", bilinear ? 1 : 0);
+				h += VpvGpu::DefineInt("GLT_FLOW_INVERT_FWD", invertForward ? 1 : 0);
 				h += VpvGpu::DefineInt("GLT_FLOW_SSBO", useSsbo ? 1 : 0);
 				h += R"GLSL(
-vec4 glt_flow_cell(ivec2 c)
+bool glt_scalar_finite(float v)
+{
+    return (floatBitsToUint(v) & 0x7f800000u) != 0x7f800000u;
+}
+bool glt_flow_finite(vec3 f)
+{
+    return glt_scalar_finite(f.x) && glt_scalar_finite(f.y) && glt_scalar_finite(f.z);
+}
+vec4 glt_raw_flow_cell(ivec2 c)
 {
     ivec2 cc = clamp(c, ivec2(0), ivec2(GLT_FLOW_W - 1, GLT_FLOW_H - 1));
 #if GLT_FLOW_SSBO
@@ -88,13 +99,54 @@ vec4 glt_flow_cell(ivec2 c)
     return texelFetch(glt_flow_tex, cc, 0);
 #endif
 }
-bool glt_scalar_finite(float v)
+vec4 glt_flow_cell(ivec2 c)
 {
-    return (floatBitsToUint(v) & 0x7f800000u) != 0x7f800000u;
-}
-bool glt_flow_finite(vec3 f)
-{
-    return glt_scalar_finite(f.x) && glt_scalar_finite(f.y) && glt_scalar_finite(f.z);
+    ivec2 sp = clamp(c, ivec2(0), ivec2(GLT_FLOW_W - 1, GLT_FLOW_H - 1));
+#if GLT_FLOW_INVERT_FWD
+    float stepScale = float(GLT_FLOW_SCALE) / float(GLT_FLOW_STEP);
+    vec2 qFp = vec2(sp);
+    for (int it = 0; it < 3; ++it)
+    {
+        ivec2 qi = clamp(ivec2(floor(qFp + vec2(0.5))), ivec2(0), ivec2(GLT_FLOW_W - 1, GLT_FLOW_H - 1));
+        vec4 fq = glt_raw_flow_cell(qi);
+        if (glt_flow_finite(fq.xyz) && (fq.z > 0.05))
+            qFp = clamp(vec2(sp) - fq.xy * stepScale, vec2(0.0), vec2(float(GLT_FLOW_W - 1), float(GLT_FLOW_H - 1)));
+    }
+    ivec2 cFp = clamp(ivec2(floor(qFp + vec2(0.5))), ivec2(0), ivec2(GLT_FLOW_W - 1, GLT_FLOW_H - 1));
+    float bestDist = 1.0e9;
+    vec4 candBest = vec4(0.0);
+    bool found = false;
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        ivec2 baseC = (pass == 0) ? sp : cFp;
+        if (pass == 1 && baseC == sp)
+            continue;
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                ivec2 q = clamp(baseC + ivec2(dx, dy), ivec2(0), ivec2(GLT_FLOW_W - 1, GLT_FLOW_H - 1));
+                vec4 fq = glt_raw_flow_cell(q);
+                if (!glt_flow_finite(fq.xyz) || !(fq.z > 0.05))
+                    continue;
+                vec2 dispCell = fq.xy * stepScale;
+                float dist = length((vec2(q) + dispCell) - vec2(sp));
+                if (dist <= 1.5 && dist < bestDist)
+                {
+                    bestDist = dist;
+                    candBest = fq;
+                    found = true;
+                }
+            }
+        }
+    }
+    if (!found)
+        return vec4(0.0);
+    return vec4(-candBest.xy * float(GLT_FLOW_SCALE), candBest.z, candBest.w);
+#else
+    vec4 raw = glt_raw_flow_cell(sp);
+    return vec4(raw.xy * float(GLT_FLOW_SCALE), raw.z, raw.w);
+#endif
 }
 vec3 glt_sample_flow(ivec2 p)
 {
@@ -1385,21 +1437,27 @@ if (li == 0u)
 		}
 
 		bool TemporalEstimator::UploadFlow(pl_gpu gpu, int slot, const TemporalFlowInput& flow,
-			int& flowW, int& flowH, int& flowStepPx, bool& bilinear, bool& useSsbo, int& ssboElemCount)
+			int& flowW, int& flowH, int& flowStepPx, float& flowScale,
+			bool& bilinear, bool& invertForward, bool& useSsbo, int& ssboElemCount)
 		{
+			flowScale = 1.0f;
+			invertForward = false;
 			if (flow.flowTex != nullptr && flow.flowStepPx > 0)
 			{
 				flowW = flow.flowTex->params.w;
 				flowH = flow.flowTex->params.h;
 				flowStepPx = flow.flowStepPx;
+				flowScale = (std::isfinite(flow.vectorScale) && flow.vectorScale > 0.0f) ? flow.vectorScale : 1.0f;
 				bilinear = flow.bilinear;
+				invertForward = flow.invertForward;
 				useSsbo = false;
 				ssboElemCount = 0;
 				return flowW > 0 && flowH > 0;
 			}
-			if (flow.composedPlane != nullptr && flow.composedPlane->w > 0 && flow.composedPlane->h > 0 && flow.composedPlane->step > 0)
+			const VpComposed::Plane* const composed = flow.EffectiveComposedPlane();
+			if (composed != nullptr && composed->w > 0 && composed->h > 0 && composed->step > 0)
 			{
-				const VpComposed::Plane& cp = *flow.composedPlane;
+				const VpComposed::Plane& cp = *composed;
 				flowW = cp.w;
 				flowH = cp.h;
 				flowStepPx = cp.step;
@@ -2536,8 +2594,9 @@ if (li == 0u)
 			// Pass 2: L1/L2 CrossRegions (active-rect masked so letterbox bars never pollute bin 0).
 			{
 				int fW = 0, fH = 0, fStep = 16, ssboElems = 0;
-				bool fBilin = false, fSsbo = false;
-				if (!UploadFlow(gpu, 0, in.prevFlow, fW, fH, fStep, fBilin, fSsbo, ssboElems))
+				float fScale = 1.0f;
+				bool fBilin = false, fInvFwd = false, fSsbo = false;
+				if (!UploadFlow(gpu, 0, in.prevFlow, fW, fH, fStep, fScale, fBilin, fInvFwd, fSsbo, ssboElems))
 				{
 					m_error = "grain level temporal: failed to prepare lag-1 flow field";
 					out.error = m_error;
@@ -2584,7 +2643,7 @@ if (li == 0u)
 					VpvGpu::DefineInt("GLT_B", B) + VpvGpu::DefineInt("GLT_BW", bw) + VpvGpu::DefineInt("GLT_BH", bh) +
 					VpvGpu::DefineInt("GLT_R", R) + VpvGpu::DefineInt("GLT_RW", rw) + VpvGpu::DefineInt("GLT_RH", rh) +
 					VpvGpu::DefineInt("GLT_LEVEL_BINS", bins) +
-					FlowSamplerGlsl(fW, fH, fStep, fBilin, fSsbo) +
+					FlowSamplerGlsl(fW, fH, fStep, fBilin, fSsbo, fScale, fInvFwd) +
 					BicubicRefGlsl() +
 					"shared float sh_e[64];\nshared float sh_c[64];\nshared float sh_ok[64];\n";
 				const size_t shmem = 64u * 3u * sizeof(float);
@@ -2734,8 +2793,9 @@ if (li == 0u)
 				int slot = 0;
 				int flowSlot = 0;
 				int fW = 0, fH = 0, fStep = 16, ssboElems = 0;
+				float fScale = 1.0f;
 				int refRect[4] = {};
-				bool fBilin = false, fSsbo = false;
+				bool fBilin = false, fInvFwd = false, fSsbo = false;
 			};
 			std::vector<ActiveNeighbour> candidates;
 			if (needPixelOutputs && in.neighbours != nullptr && in.neighbourCount > 0)
@@ -2808,7 +2868,7 @@ if (li == 0u)
 						++out.temporalDispatches;
 						an.dTex = m_nbDCache[an.slot];
 					}
-					if (!UploadFlow(gpu, an.flowSlot, nb.flow, an.fW, an.fH, an.fStep, an.fBilin, an.fSsbo, an.ssboElems))
+					if (!UploadFlow(gpu, an.flowSlot, nb.flow, an.fW, an.fH, an.fStep, an.fScale, an.fBilin, an.fInvFwd, an.fSsbo, an.ssboElems))
 						continue;
 					candidates.push_back(an);
 				}
@@ -2923,7 +2983,7 @@ if (idx < uint(GLT_REP_ELEMS))
 						};
 						const std::string header = VpvGpu::DefineInt("GLT_W", w) + VpvGpu::DefineInt("GLT_H", h) +
 							VpvGpu::DefineInt("GLT_B", B) + VpvGpu::DefineInt("GLT_BW", bw) + VpvGpu::DefineInt("GLT_BH", bh) +
-							FlowSamplerGlsl(an.fW, an.fH, an.fStep, an.fBilin, an.fSsbo) +
+							FlowSamplerGlsl(an.fW, an.fH, an.fStep, an.fBilin, an.fSsbo, an.fScale, an.fInvFwd) +
 							BicubicRefGlsl() +
 							"shared vec2 sh_rep[256];\n";
 						const pl_timer pt = pickPassTimer();
@@ -3008,7 +3068,7 @@ if (idx < uint(GLT_REP_ELEMS))
 						VpvGpu::VarInt("glt_nb_slot", &slotI),
 					};
 					const std::string header = VpvGpu::DefineInt("GLT_W", w) + VpvGpu::DefineInt("GLT_H", h) +
-						FlowSamplerGlsl(an.fW, an.fH, an.fStep, an.fBilin, an.fSsbo) + BicubicRefGlsl();
+						FlowSamplerGlsl(an.fW, an.fH, an.fStep, an.fBilin, an.fSsbo, an.fScale, an.fInvFwd) + BicubicRefGlsl();
 					const pl_timer pt = pickPassTimer();
 					if (!VpvGpu::Pass(dispatch, "VP-V grain level temporal: candidate sum", header, kCandAccumBody,
 						desc.data(), static_cast<int>(desc.size()), vars, 4,
@@ -3059,7 +3119,7 @@ if (idx < uint(GLT_REP_ELEMS))
 					};
 					const std::string header = VpvGpu::DefineInt("GLT_W", w) + VpvGpu::DefineInt("GLT_H", h) +
 						VpvGpu::DefineInt("GLT_B", B) + VpvGpu::DefineInt("GLT_BW", bw) + VpvGpu::DefineInt("GLT_BH", bh) +
-						FlowSamplerGlsl(an.fW, an.fH, an.fStep, an.fBilin, an.fSsbo) + BicubicRefGlsl() +
+						FlowSamplerGlsl(an.fW, an.fH, an.fStep, an.fBilin, an.fSsbo, an.fScale, an.fInvFwd) + BicubicRefGlsl() +
 						"shared vec2 sh_r2[400];\nshared float sh_wk[256];\n";
 					const size_t shmem = 400u * 2u * sizeof(float) + 256u * sizeof(float);
 					const pl_timer pt = pickPassTimer();

@@ -613,6 +613,7 @@ namespace MotionAhead
 		bool EnsureRequestTextures(int w, int h);   // W2-C5b: the off-chain pair (made on first use; its own VRAM declaration)
 		void ReleaseRequestTextures();
 		bool EnsureSize(int halfW, int halfH);
+		void UploadEngineLuma(ID3D11Texture2D* dst, const uint8_t* src, int w, int h); // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
 		void ReleaseEngine();
 		bool CreateDevice(std::string& why);
 		// Failure accounting + 3-strike device-lost recovery (called on ENGINE with mutex held).
@@ -696,6 +697,7 @@ namespace MotionAhead
 		uint64_t camHintSequence = UINT64_MAX, camHintGeneration = 0;   // the "to" frame of the camera engine's last pair (its own hint chain)
 		int cameraTriedW = 0, cameraTriedH = 0;   // the size of the last open attempt (a failure is retried on a size change, not per frame)
 		int sizeW = 0, sizeH = 0;
+		int hwSizeW = 0, hwSizeH = 0;
 		// 105 s3.5: the engine-luma ring replaces the previous / current ping-pong: kLumaRingSlots textures, frames held by key
 		// (generation, sequence). The ring never sizes from the lead; 3 = N-1, N, N+1 (fits inside the 4-6 ahead cap).
 		enum : int { kLumaRingSlots = 3 };
@@ -725,6 +727,7 @@ namespace MotionAhead
 		std::vector<uint8_t> testPrevLuma;          // CPU test-seam previous half-luma for deterministic synthetic Flow // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma test buffer
 		int testPrevHalfW = 0, testPrevHalfH = 0;
 		std::vector<uint8_t> requestLumaBuffer;   // W2-C5b: a request's `from` frame (Adopt / OffChain)
+		std::vector<uint8_t> padLumaBuffer;       // edge-clamped min-size NVOF upload scratch // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
 		CComPtr<ID3D11Texture2D> longPairHintTex;                          // CFA-4: the long pair's hint (R16G16_SINT, grid 4), worker only
 		CComPtr<ID3D11Texture2D> longPairFlowRead[2], longPairCostRead[2];   // CFA-4: its CPU readback copies (system RAM), worker only
 		CComPtr<ID3D11Query> longPairEvent;

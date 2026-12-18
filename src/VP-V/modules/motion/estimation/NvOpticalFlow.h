@@ -109,6 +109,8 @@ namespace NvOpticalFlow
 		void Close();
 		void Unregister(ID3D11Texture2D* texture);
 		bool IsOpen() const { return handle != nullptr; }
+		int SessionWidth() const { return width; }
+		int SessionHeight() const { return height; }
 		bool ExternalHints() const { return handle != nullptr && hintsEnabled; }
 		bool NeedsHintsModeSwitch(bool wantHints) const { return handle != nullptr && hintsEnabled && activeHintsMode != wantHints; }
 		bool SwitchHintsMode(bool wantHints) { return NeedsHintsModeSwitch(wantHints) ? ReinitHintsMode(wantHints) : (handle != nullptr); }

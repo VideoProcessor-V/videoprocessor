@@ -273,6 +273,16 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 		serve.pictureHeight = dejudderPicture.available && dejudderPicture.rasterHeight == height &&
 			dejudderPicture.bottom > dejudderPicture.top ? dejudderPicture.bottom - dejudderPicture.top : height;
 		vectorEngine.ServeStatistics(sourceSequence, nextSourceSequence, width, height, serve, vectorHost);
+		if (vectorDemand.mode == VectorDemand::Mode::Forward && !vectorDemand.estimate && !serve.legacyConsumer &&
+		    vectorEngine.motionProducer && vectorEngine.motionProducer->Running() && width > 0 && height > 0 &&
+		    !vectorDemand.Serves(VectorDemand::Consumer::SourceMonitorPan) &&
+		    !vectorDemand.Serves(VectorDemand::Consumer::MotionIntent))
+		{
+			int engineW = 0, engineH = 0, halvings = 0;
+			VpMotion::VectorEngine::SizeFor(serve.lowResSearch, width, height, engineW, engineH, halvings);
+			vectorEngine.NoteFlowSourceSize(width, height, engineW, engineH);
+			vectorEngine.motionProducer->SetTargetSize(engineW, engineH);
+		}
 	}
 	}
 	// VPV-HOOK-END

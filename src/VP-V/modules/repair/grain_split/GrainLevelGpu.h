@@ -302,7 +302,7 @@ namespace GrainSplit
 				if (cfg.mode == GrainLevel::GrainSeparationMode::Off)
 				{
 					ladder.Reset();
-					estimator.Forget();
+					estimator.Forget(); hasOffer = false; offer = TemporalFrameOffer{};
 					hasLastComputedSeq = false;
 					lastComputedSeq = 0;
 					lastTemporalRan = false;
@@ -340,7 +340,7 @@ namespace GrainSplit
 			{
 				std::lock_guard<std::mutex> g(mutex);
 				estimator.Forget();
-				hasOffer = false;
+				hasOffer = false; offer = TemporalFrameOffer{};
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
 				lastTemporalRan = false;
@@ -356,7 +356,7 @@ namespace GrainSplit
 				std::lock_guard<std::mutex> g(mutex);
 				estimator.ForgetGpuHandles();
 				lastDeviceHandle = nullptr;
-				hasOffer = false;
+				hasOffer = false; offer = TemporalFrameOffer{};
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
 				lastTemporalRan = false;
@@ -373,7 +373,7 @@ namespace GrainSplit
 			{
 				std::lock_guard<std::mutex> g(mutex);
 				estimator.Forget();
-				hasOffer = false;
+				hasOffer = false; offer = TemporalFrameOffer{};
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
 				lastTemporalRan = false;
@@ -394,7 +394,7 @@ namespace GrainSplit
 					estimator.ReleaseOpaque(lastDeviceHandle);
 					lastDeviceHandle = nullptr;
 				}
-				hasOffer = false;
+				hasOffer = false; offer = TemporalFrameOffer{};
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
 				lastTemporalRan = false;
@@ -1181,7 +1181,11 @@ if (gv_li == 0u)
 									tin.targets.p10g = dst;
 
 									TemporalResult tres;
-									if (rt->estimator.Compute(*req.gpu, tin, tres) && tres.ok)
+									const bool computedOk = rt->estimator.Compute(*req.gpu, tin, tres) && tres.ok;
+									rt->offer.prevFlow.flowTex = nullptr;
+									rt->offer.curD = nullptr;
+									rt->offer.prevD = nullptr;
+									if (computedOk)
 									{
 										temporalHandledDst = true;
 										temporalRan = tres.usedTemporal;

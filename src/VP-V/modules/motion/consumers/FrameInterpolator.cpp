@@ -96,18 +96,12 @@ if (q.x < size.x && q.y < size.y) {
 #endif
         if (!foHandled) {
         vec2 v = vec2(0.0);
-        bool haveV = field_vector(lp, v);
+        bool haveV = resolve_phase_vector(lp, v);
         bool fromCam = false;
         bool uncovered = false;
         vec2 v_bg = vec2(0.0);
         bool haveBg = false;
-        if (haveV) {
-            // The vector of the content that is here at the phase (one fixed-point
-            // step: at a moving edge the output position's own block is the wrong one).
-            vec2 v1;
-            if (field_vector(lp - phase * v, v1))
-                v = v1;
-        } else {
+        if (!haveV) {
 #ifdef OCCLUSION
             // Disocclusion: no trusted A vector here, B's own block is content A did not have,
             // and the uncover test passes - a trusted neighbouring block moves away from this
@@ -257,6 +251,114 @@ if (q.x < size.x && q.y < size.y) {
 		// back) and full precision for 16-bit planes, which the hardware's filtering of
 		// UNORM16 does not guarantee. Positions in this plane's pixels.
 		const char* const BILERP_HEADER = R"GLSL(
+bool sample_trusted_motion(vec2 lp, vec2 v_ref, out vec2 v)
+{
+    ivec2 fsize = textureSize(field, 0);
+    ivec2 own = clamp(ivec2(floor(lp / FIELD_PITCH)), ivec2(0), fsize - ivec2(1));
+    v = vec2(0.0);
+    if (texelFetch(frame_trust, ivec2(0), 0).r < min_trusted_share)
+        return false;
+#ifdef SPLIT
+    {
+        ivec2 ssize = textureSize(sub_field, 0);
+        vec4 sown = texelFetch(sub_field, clamp(ivec2(floor(lp / SUB_PITCH)), ivec2(0), ssize - ivec2(1)), 0);
+        if (sown.w > 0.5)
+            return field_vector(lp, v);
+    }
+#endif
+    vec4 fOwn = texelFetch(field, own, 0);
+    if (fOwn.z < 0.5)
+        return false;
+    bool ownStill = dot(fOwn.xy, fOwn.xy) < 0.00390625;
+    bool refMoving = dot(v_ref, v_ref) >= 4.0;
+    if (ownStill && refMoving)
+        return true;
+    vec2 g = lp / FIELD_PITCH - vec2(0.5);
+    ivec2 g0 = ivec2(floor(g));
+    vec2 t = g - vec2(g0);
+    float wsum = 0.0;
+    for (int y = 0; y <= 1; y++)
+        for (int x = 0; x <= 1; x++) {
+            ivec2 c = clamp(g0 + ivec2(x, y), ivec2(0), fsize - ivec2(1));
+            vec4 f = texelFetch(field, c, 0);
+            if (f.z > 0.5) {
+                float fl2 = dot(f.xy, f.xy);
+                if (refMoving && fl2 < 0.00390625)
+                    continue;
+                if (!refMoving && ownStill && fl2 >= 4.0)
+                    continue;
+                float w = (x == 1 ? t.x : 1.0 - t.x) * (y == 1 ? t.y : 1.0 - t.y);
+                v += w * f.xy;
+                wsum += w;
+            }
+        }
+    if (wsum <= 0.0) {
+        v = fOwn.xy;
+        return true;
+    }
+    v /= wsum;
+    return true;
+}
+bool resolve_phase_vector(vec2 lp, out vec2 v)
+{
+    v = vec2(0.0);
+    if (texelFetch(frame_trust, ivec2(0), 0).r < min_trusted_share)
+        return false;
+#ifdef SPLIT
+    {
+        ivec2 ssize = textureSize(sub_field, 0);
+        vec4 sown = texelFetch(sub_field, clamp(ivec2(floor(lp / SUB_PITCH)), ivec2(0), ssize - ivec2(1)), 0);
+        if (sown.w > 0.5) {
+            if (!field_vector(lp, v))
+                return false;
+            vec2 v1;
+            if (field_vector(lp - phase * v, v1)) {
+                float vl2 = dot(v, v);
+                if (!(vl2 >= 4.0 && dot(v1, v1) < 0.5 * vl2 && phase * length(v - v1) > 2.0))
+                    v = v1;
+            }
+            return true;
+        }
+    }
+#endif
+    ivec2 fsize = textureSize(field, 0);
+    ivec2 own = clamp(ivec2(floor(lp / FIELD_PITCH)), ivec2(0), fsize - ivec2(1));
+    vec4 fOwn = texelFetch(field, own, 0);
+    if (fOwn.z > 0.5) {
+        if (!sample_trusted_motion(lp, fOwn.xy, v))
+            return false;
+        vec2 v1;
+        if (sample_trusted_motion(lp - phase * v, v, v1)) {
+            float vl2 = dot(v, v);
+            if (!(vl2 >= 4.0 && dot(v1, v1) < 0.5 * vl2 && phase * length(v - v1) > 2.0))
+                v = v1;
+        }
+        return true;
+    }
+    // Swept aperture-ambiguous path: own block failed forward-backward consistency only because its raw
+    // forward vector lands on a StillZero flat interior/background block, while upstream pullback along
+    // the motion trajectory hits the trusted moving edge block with a matching vector.
+    vec2 vRaw = fOwn.xy;
+    float rawLen2 = dot(vRaw, vRaw);
+    if (rawLen2 >= 4.0) {
+        ivec2 bt = clamp(own + ivec2(floor(vRaw / FIELD_PITCH + vec2(0.5))), ivec2(0), fsize - ivec2(1));
+        vec4 fBt = texelFetch(field, bt, 0);
+        if (fBt.z > 0.5 && dot(fBt.xy, fBt.xy) < 0.00390625) {
+            float rawLen = sqrt(rawLen2);
+            float tol = max(2.0, 0.25 * rawLen);
+            for (int stepIdx = 0; stepIdx < 3; ++stepIdx) {
+                float backScale = (stepIdx == 0) ? phase : ((stepIdx == 1) ? (0.5 * (phase + 1.0)) : 1.0);
+                vec2 v1;
+                if (sample_trusted_motion(lp - backScale * vRaw, vRaw, v1) &&
+                    dot(v1, v1) >= 4.0 && length(v1 - vRaw) <= tol) {
+                    v = v1;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 bool in_pic(vec2 lp) { return all(greaterThanEqual(lp, pic_min)) && all(lessThan(lp, pic_max)); }
 void clip_pic_ab(inout vec2 la, inout vec2 lb, out bool aIn, out bool bIn) {
     aIn = in_pic(la); bIn = in_pic(lb);
@@ -691,15 +793,11 @@ if (inside) {
 #endif
         if (!foHandled) {
         vec2 v = vec2(0.0);
-        bool haveV = field_vector(lp, v);
+        bool haveV = resolve_phase_vector(lp, v);
         bool uncovered = false;
         vec2 v_bg = vec2(0.0);
         bool haveBg = false;
-        if (haveV) {
-            vec2 v1;
-            if (field_vector(lp - phase * v, v1))
-                v = v1;
-        } else {
+        if (!haveV) {
 #ifdef OCCLUSION
             {
                 ivec2 osize = textureSize(occ_b, 0);
