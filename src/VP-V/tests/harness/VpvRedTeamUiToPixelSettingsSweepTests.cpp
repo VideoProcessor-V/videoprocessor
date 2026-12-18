@@ -2876,6 +2876,10 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.totalFrames = 30;
 					opt.warmupFrames = 6;
 					opt.subVsyncCapturePairAtFrames = { 18, 21, 24 };
+					const double liveMonHz = ExactMonitorHz();
+					opt.subVsyncMinRefreshSpacing = (liveMonHz > 135.0)
+						? (static_cast<int>(std::ceil(0.26 * liveMonHz / 24.0)) + 1)
+						: 1;
 					opt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 						const std::vector<BYTE>& src = panPoolV210[static_cast<size_t>(f) % panPoolV210.size()];
 						std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
@@ -3431,8 +3435,37 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				const int gsSrcW = 320, gsSrcH = 180;
 				std::vector<std::vector<BYTE>> grainSeq;
 				for (int i = 0; i < 8; ++i)
-					grainSeq.push_back(BuildGrainAndEdgeFrameP010(gsSrcW, gsSrcH, 0x7700ULL + static_cast<uint64_t>(i), 3.5, 2.0, 420, 64));
+				{
+					std::vector<BYTE> gf = BuildGrainAndEdgeFrameP010(gsSrcW, gsSrcH, 0x7700ULL + static_cast<uint64_t>(i), 3.5, 2.0, 420, 64);
+					// Stamp ground-truth 8-slot pool index marker in top dark border [4+i*12 .. 10+i*12) x [2..6)
+					// (-> [8+i*24 .. 20+i*24) x [4..12) after 2x upscale, strictly outside gsRoi {24, 24, W-24, H-24})
+					// so all legs compare the exact same dequeued grainSeq[slot] regardless of startup prime drops.
+					const int sx0 = 4 + i * 12;
+					for (int sy = 2; sy < 6; ++sy)
+						for (int sx = sx0; sx < sx0 + 6; ++sx)
+							SetP010Y(gf, gsSrcW, sx, sy, 640);
+					grainSeq.push_back(std::move(gf));
+				}
+				auto decodeGrainPoolSlot = [&](const CapturedImage10& img) -> size_t {
+					int bestSlot = 0;
+					double bestLuma = -1.0;
+					for (int slot = 0; slot < 8; ++slot)
+					{
+						const int ox0 = 8 + slot * 24 + 2;
+						const double m = MeasureMeanLuma10(img, { ox0, 5, ox0 + 8, 11 }, false);
+						if (m > bestLuma)
+						{
+							bestLuma = m;
+							bestSlot = slot;
+						}
+					}
+					Assert::IsTrue(bestLuma > 300.0, L"LiveHw02: failed to decode embedded P010 grainSeq slot marker");
+					return static_cast<size_t>(bestSlot);
+				};
 
+				bool haveTargetGrainSeq = false;
+				uint64_t targetGrainMainIdx = 0;
+				size_t targetGrainPoolIdx = 0;
 				auto runLiveGrainSep = [&](const std::string& tag, const char* gsMode, bool repeatGateAuto,
 					CapturedImage10& outImg) -> SoakLegResult
 				{
@@ -3452,12 +3485,66 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.queueSteadyPolicy = 5;
 					opt.queueDelayBudgetMs = 120;
 					opt.framePeriodMs = 17;
-					opt.totalFrames = 16;
-					opt.warmupFrames = 4;
-					opt.captureAtFrames = { 13 };
+					opt.totalFrames = 24;
+					opt.warmupFrames = 6;
+					// Capture an 8-frame steady-state window across the 8-frame grainSeq cycle so all legs
+					// compare the exact same dequeued source stimulus frame without cold-compile VSync jitter.
+					opt.captureAtFrames = { 13, 14, 15, 16, 17, 18, 19, 20 };
 					const SoakLegResult leg = RunSoakLeg(opt, grainSeq, env.nvMon, env.cfgPath);
-					AssertLiveSweepLegClean(tag, leg, 1u);
-					Assert::IsTrue(VerifyCaptureJson(leg.captureJsons[0], W, H, &outImg).valid);
+					AssertLiveSweepLegClean(tag, leg, opt.captureAtFrames.size());
+					struct DecodedGsCap
+					{
+						uint64_t mainIdx = 0;
+						size_t poolIdx = 0;
+						CapturedImage10 img;
+					};
+					std::vector<DecodedGsCap> caps;
+					std::string seqDiag;
+					for (size_t ci = 0; ci < leg.captureJsons.size(); ++ci)
+					{
+						CapturedImage10 cand;
+						const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[ci], W, H, &cand);
+						Assert::IsTrue(cv.valid);
+						seqDiag += " " + std::to_string(cv.sourceSequence);
+						if (cv.sourceSequence >= leg.firstMainLoopSeq + 5u)
+						{
+							DecodedGsCap dc;
+							dc.mainIdx = cv.sourceSequence - leg.firstMainLoopSeq;
+							dc.poolIdx = decodeGrainPoolSlot(cand);
+							dc.img = std::move(cand);
+							caps.push_back(std::move(dc));
+						}
+					}
+					Assert::IsFalse(caps.empty(),
+						SweepWide(tag + ": no steady-state main-loop frame captured (firstMainSeq=" +
+							std::to_string(leg.firstMainLoopSeq) + ", seqs:" + seqDiag + ")").c_str());
+					if (!haveTargetGrainSeq)
+					{
+						const size_t mid = caps.size() / 2u;
+						targetGrainMainIdx = caps[mid].mainIdx;
+						targetGrainPoolIdx = caps[mid].poolIdx;
+						outImg = std::move(caps[mid].img);
+						haveTargetGrainSeq = true;
+					}
+					else
+					{
+						int bestIdx = -1;
+						for (size_t i = 0; i < caps.size(); ++i)
+						{
+							if (caps[i].poolIdx == targetGrainPoolIdx && caps[i].mainIdx == targetGrainMainIdx)
+							{
+								bestIdx = static_cast<int>(i);
+								break;
+							}
+							if (bestIdx < 0 && caps[i].poolIdx == targetGrainPoolIdx)
+								bestIdx = static_cast<int>(i);
+						}
+						Assert::IsTrue(bestIdx >= 0,
+							SweepWide(tag + ": failed to match target grainSeq pool index " +
+								std::to_string(targetGrainPoolIdx) + " (firstMainSeq=" +
+								std::to_string(leg.firstMainLoopSeq) + ", seqs:" + seqDiag + ")").c_str());
+						outImg = std::move(caps[static_cast<size_t>(bestIdx)].img);
+					}
 					return leg;
 				};
 

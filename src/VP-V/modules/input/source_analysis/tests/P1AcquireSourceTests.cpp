@@ -1024,10 +1024,14 @@ namespace P1AcquireSourceTestsNs
 				Assert::IsTrue(sealedOk && sealedHow == P1ReadKind::LiveFill && sw == refW && sh == refH && sealedGot == refEngine8,
 					L"Stale Sealed slot must be copied cleanly from published ring bytes");
 
-				// Now simulate frame 4 already Sealed + Released before worker ReadEngine8(4) enters Acquire:
+				// Now simulate frame 4 already Sealed + Released before worker ReadEngine8(4) enters Acquire.
+				// kP1HalfLuma has ring == 4 (history 1 + 1 + R 0 + L 1 + q 1), so SlotOf(4) == 0 starts seeded for
+				// frame 0; retire frame 0 first while keeping frame 3 Sealed in slot 3 so slot 0 is claimable for frame 4.
+				Assert::IsTrue(set->Discard(0));
 				LaneTicket t4;
 				Assert::IsTrue(set->Claim(4, Provenance::AheadLane, ~uint64_t(0), &t4) == ClaimResult::Claimed);
 				Assert::IsTrue(set->StartWriting(t4));
+				set->LaneHeader(t4).reads = graph.Find(kP1HalfLuma)->reads;
 				set->LaneHeader(t4).honoured = indicator.StampOf(4);
 				Assert::IsTrue(set->Publish(t4) == PublishResult::Published);
 				Assert::IsTrue(set->Seal(4, [](const Header&) { return SealReason::Accepted; }).outcome == SealOutcome::Sealed);

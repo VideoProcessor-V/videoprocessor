@@ -1748,6 +1748,7 @@ namespace
 			auto* repReuse = requireControl<QComboBox>(dlg, QStringLiteral("config.vprenderer.repeat_render_reuse"));
 			auto* intBlack = requireControl<QComboBox>(dlg, QStringLiteral("config.vprenderer.intent_black"));
 			auto* intDisp = requireControl<QComboBox>(dlg, QStringLiteral("config.vprenderer.intent_display"));
+			auto* dvCapFolder = requireControl<QLineEdit>(dlg, QStringLiteral("config.vprenderer.dv_compare_capture_folder"));
 
 			rtRecordSwept(swept, hdrInf->objectName());
 			rtRecordSwept(swept, entOnce->objectName());
@@ -1761,6 +1762,7 @@ namespace
 			rtRecordSwept(swept, repReuse->objectName());
 			rtRecordSwept(swept, intBlack->objectName());
 			rtRecordSwept(swept, intDisp->objectName());
+			rtRecordSwept(swept, dvCapFolder->objectName());
 
 			rtSelectComboChoice(hdrInf, QStringLiteral("original"));
 			rtDriveCheck(entOnce, false);
@@ -1774,6 +1776,7 @@ namespace
 			rtSelectComboChoice(repReuse, QStringLiteral("on"));
 			rtSelectComboChoice(intBlack, QStringLiteral("led_protect"));
 			rtSelectComboChoice(intDisp, QStringLiteral("report"));
+			rtDriveLineEdit(dvCapFolder, QStringLiteral("C:/captures/dv_compare_rt"));
 
 			// [RT-03]: active_picture_startup_hold round-trip
 			auto* startupHold = requireControl<QComboBox>(dlg, QStringLiteral("config.vprenderer.active_picture_startup_hold"));
@@ -1807,9 +1810,16 @@ namespace
 				snap.fields.activePictureStartupHold &&
 				snap.fields.repeatRenderReuse && snap.fields.intentBlack == BlackIntentMode::LedProtect &&
 				snap.fields.intentDisplay &&
+				snap.fields.dvCompareCaptureFolder == "C:/captures/dv_compare_rt" &&
 				snap.fields.vpvSkeletonValues.count("analysis_lane") == 1 &&
 				snap.fields.vpvSkeletonValues.count("face_detect") == 1,
 				"Expert/Developer/Skeleton round-trip parse mismatch");
+
+			ConfigEditorWindow winReload(hostPath, 0, true);
+			QDialog& dlgReload = openVpv(winReload);
+			require(rtReadWidgetState(requireControl<QWidget>(dlgReload, QStringLiteral("config.vprenderer.dv_compare_capture_folder"))) ==
+				QStringLiteral("C:/captures/dv_compare_rt"),
+				"config.vprenderer.dv_compare_capture_folder widget round-trip reload mismatch");
 		}
 
 		// 6C. [RT-04] + SWEEP-10: vpv.configurationEffectSummary displays "Rebuilds renderer" when editing any of the
@@ -2130,6 +2140,11 @@ namespace
 							rtDriveLineEdit(le, QStringLiteral("0.75"));
 							droveLineEdit = true;
 						}
+						else if (name == QStringLiteral("config.vprenderer.dv_compare_capture_folder"))
+						{
+							rtDriveLineEdit(le, QStringLiteral("C:/captures/dv_sweep"));
+							droveLineEdit = true;
+						}
 						else if (const auto* iv = qobject_cast<const QIntValidator*>(le->validator()))
 						{
 							const int lo = (std::max)(0, iv->bottom());
@@ -2350,6 +2365,7 @@ namespace
 			{ "out-of-range blank_left > 4000", "[vprenderer.viewport.Default]\nblank_left: 5000\n" },
 			{ "out-of-range appearance_strength > 1.0", "[vprenderer.Default]\nappearance_strength: 1.5\n" },
 			{ "out-of-range saturation > 100 ([RT-01])", "[vprenderer.Default]\nsaturation: 150\n" },
+			{ "double-quote in dv_compare_capture_folder", "[vprenderer.Default]\ndv_compare_capture_folder: C:/captures/\"bad\"\n" },
 			{ "invalid decklink ycbcr_12bit_capture enum ([RT-02])", "[decklink]\nycbcr_12bit_capture: yuv444\n" },
 			{ "LED floor exceeding LED ceiling", "[led_drive.default]\nenabled: true\nled_floor: 240\nled_ceiling: 180\n" },
 			{ "unknown key in [vprenderer.Default]", "[vprenderer.Default]\nnonexistent_redteam_key: 42\n" },
@@ -2393,52 +2409,81 @@ namespace
 				"Neutral default vpv.cfg must keep off/unset features strictly off");
 		}
 
-		// 7B. Exact Baseline Revert Proof: mutate multiple live + restart controls, verify SettingsFingerprint changes,
-		//     then revert every control via the Qt UI back to its baseline state and prove exact fingerprint + widget equality.
+		// UI-level negative validation control for config.vprenderer.dv_compare_capture_folder:
+		// double-quote characters in folder path MUST be rejected by SaveVpvDialog (VpvSchemaKeys.h:125).
+		{
+			QTemporaryDir negUiDir;
+			const QString negHostPath = writePair(negUiDir, kRtBaseHostIni, kRtBaseVpvIni);
+			ConfigEditorWindow negWin(negHostPath, 0, true);
+			QDialog& negDlg = openVpv(negWin);
+			rtDriveCheck(requireControl<QCheckBox>(negDlg, QStringLiteral("vpv.developer.toggle")), true);
+			auto* dvCapNeg = requireControl<QLineEdit>(negDlg, QStringLiteral("config.vprenderer.dv_compare_capture_folder"));
+			rtDriveLineEdit(dvCapNeg, QStringLiteral("C:/captures/\"quoted_bad\""));
+			QString negBlockedStatus;
+			require(!VpvConfigEditorAccess::SaveVpvDialog(negDlg, &negBlockedStatus) && !negBlockedStatus.isEmpty(),
+				"SaveVpvDialog must reject double-quote in config.vprenderer.dv_compare_capture_folder");
+		}
+
+		// 7B. Exact Baseline Revert Proof: mutate multiple live + restart controls (including dv_compare_capture_folder),
+		//     verify SettingsFingerprint changes, then revert every control via the Qt UI back to its baseline state
+		//     and prove exact fingerprint + widget equality.
 		{
 			QTemporaryDir revDir;
 			const QString hostPath = writePair(revDir, kRtBaseHostIni, kRtBaseVpvIni);
 			const RtParsedSnapshot baseSnap = rtLoadParsedSnapshot(hostPath);
+			require(baseSnap.fields.dvCompareCaptureFolder.empty(),
+				"Baseline dvCompareCaptureFolder must start empty");
 
 			QString baseFboState;
 			QString baseTdState;
 			QString baseHdr10State;
+			QString baseDvCapState;
 			{
 				ConfigEditorWindow win0(hostPath, 0, true);
 				QDialog& dlg0 = openVpv(win0);
+				rtDriveCheck(requireControl<QCheckBox>(dlg0, QStringLiteral("vpv.developer.toggle")), true);
 				baseFboState = rtReadWidgetState(requireControl<QWidget>(dlg0, QStringLiteral("vpv.colour.fbo_float32")));
 				baseTdState = rtReadWidgetState(requireControl<QWidget>(dlg0, QStringLiteral("vpv.repair.temporal_detail")));
 				baseHdr10State = rtReadWidgetState(requireControl<QWidget>(dlg0, QStringLiteral("vpv.colour.hdr10_plus")));
+				baseDvCapState = rtReadWidgetState(requireControl<QWidget>(dlg0, QStringLiteral("config.vprenderer.dv_compare_capture_folder")));
+				require(baseDvCapState.isEmpty(), "Baseline config.vprenderer.dv_compare_capture_folder widget state must start empty");
 
 				rtSelectComboChoice(requireControl<QComboBox>(dlg0, QStringLiteral("vpv.colour.fbo_float32")), QStringLiteral("off"));
 				rtSelectComboChoice(requireControl<QComboBox>(dlg0, QStringLiteral("vpv.repair.temporal_detail")), QStringLiteral("on"));
 				rtSelectComboChoice(requireControl<QComboBox>(dlg0, QStringLiteral("vpv.colour.hdr10_plus")), QStringLiteral("auto"));
+				rtDriveLineEdit(requireControl<QLineEdit>(dlg0, QStringLiteral("config.vprenderer.dv_compare_capture_folder")),
+					QStringLiteral("C:/captures/dv_baseline_revert"));
 				saveVpv(dlg0);
 			}
 			const RtParsedSnapshot mutatedSnap = rtLoadParsedSnapshot(hostPath);
-			require(mutatedSnap.fullFingerprint != baseSnap.fullFingerprint &&
+			require(mutatedSnap.fields.dvCompareCaptureFolder == "C:/captures/dv_baseline_revert" &&
+				mutatedSnap.fullFingerprint != baseSnap.fullFingerprint &&
 				mutatedSnap.restartFingerprint != baseSnap.restartFingerprint,
-				"Mutating fbo_float32, temporal_detail, and hdr10_plus must change both live and restart fingerprints");
+				"Mutating fbo_float32, temporal_detail, hdr10_plus, and dv_compare_capture_folder must update parsed fields and fingerprints");
 
 			// Revert back to baseline Default/unset (index 0, QString()) via Qt UI so explicit overrides are removed
 			{
 				ConfigEditorWindow win1(hostPath, 0, true);
 				QDialog& dlg1 = openVpv(win1);
+				rtDriveCheck(requireControl<QCheckBox>(dlg1, QStringLiteral("vpv.developer.toggle")), true);
 				rtSelectComboIndex(requireControl<QComboBox>(dlg1, QStringLiteral("vpv.colour.fbo_float32")), 0);
 				rtSelectComboIndex(requireControl<QComboBox>(dlg1, QStringLiteral("vpv.repair.temporal_detail")), 0);
 				rtSelectComboIndex(requireControl<QComboBox>(dlg1, QStringLiteral("vpv.colour.hdr10_plus")), 0);
+				rtDriveLineEdit(requireControl<QLineEdit>(dlg1, QStringLiteral("config.vprenderer.dv_compare_capture_folder")), QString());
 				saveVpv(dlg1);
 			}
 			const RtParsedSnapshot revertedSnap = rtLoadParsedSnapshot(hostPath);
-			require(revertedSnap.fullFingerprint == baseSnap.fullFingerprint &&
+			require(revertedSnap.fields.dvCompareCaptureFolder.empty() &&
+				revertedSnap.fullFingerprint == baseSnap.fullFingerprint &&
 				revertedSnap.restartFingerprint == baseSnap.restartFingerprint,
-				"Reverting controls to baseline must restore exact live and restart SettingsFingerprints");
+				"Reverting controls to baseline must clear dvCompareCaptureFolder and restore exact live and restart SettingsFingerprints");
 
 			ConfigEditorWindow win2(hostPath, 0, true);
 			QDialog& dlg2 = openVpv(win2);
 			require(rtReadWidgetState(requireControl<QWidget>(dlg2, QStringLiteral("vpv.colour.fbo_float32"))) == baseFboState &&
 				rtReadWidgetState(requireControl<QWidget>(dlg2, QStringLiteral("vpv.repair.temporal_detail"))) == baseTdState &&
-				rtReadWidgetState(requireControl<QWidget>(dlg2, QStringLiteral("vpv.colour.hdr10_plus"))) == baseHdr10State,
+				rtReadWidgetState(requireControl<QWidget>(dlg2, QStringLiteral("vpv.colour.hdr10_plus"))) == baseHdr10State &&
+				rtReadWidgetState(requireControl<QWidget>(dlg2, QStringLiteral("config.vprenderer.dv_compare_capture_folder"))) == baseDvCapState,
 				"Reverting controls to baseline must restore exact baseline Qt widget states");
 		}
 

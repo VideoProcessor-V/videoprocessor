@@ -2006,6 +2006,7 @@ namespace SoakCommon
 		std::vector<int> captureAtFrames;
 		// SHOULD-2: frames where two consecutive subframes are captured via 2 ms sub-vsync polling
 		std::vector<int> subVsyncCapturePairAtFrames;
+		int subVsyncMinRefreshSpacing = 1;
 		int memorySampleStride = 0;
 		int latencySampleStride = 0;
 		// BLOCKER-3: explicit queue policy & delay budget (default preserves legacy 2/3; >= 0 calls SetQueueDelayBudget).
@@ -2452,6 +2453,9 @@ namespace SoakCommon
 					if (queuedFirst)
 					{
 						++capturesRequested;
+						const long long firstArmedSerial = (opt.subVsyncMinRefreshSpacing > 1)
+							? RenderAttempts(handle.renderer)
+							: -1LL;
 						const auto subDeadline = std::chrono::steady_clock::now() +
 							std::chrono::milliseconds((std::max)(42, opt.framePeriodMs));
 						bool queuedSecond = false;
@@ -2460,7 +2464,10 @@ namespace SoakCommon
 						{
 							if ((spinCount++ & 31u) == 0u)
 								PumpWindowMessages();
-							if (handle.renderer->RequestRenderedOutputCapture(capStatus))
+							const bool spacingSatisfied = (opt.subVsyncMinRefreshSpacing <= 1) ||
+								(firstArmedSerial < 0) ||
+								(RenderAttempts(handle.renderer) >= firstArmedSerial + static_cast<long long>(opt.subVsyncMinRefreshSpacing));
+							if (spacingSatisfied && handle.renderer->RequestRenderedOutputCapture(capStatus))
 							{
 								++capturesRequested;
 								queuedSecond = true;

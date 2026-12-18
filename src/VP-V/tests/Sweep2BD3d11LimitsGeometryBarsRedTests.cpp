@@ -183,7 +183,11 @@ namespace VpvSweep2BRedTestsNs
 
 		inline ScopedPlTex MakeR16UnormTex(pl_gpu gpu, int w, int h, const std::vector<uint16_t>& codes16)
 		{
-			const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, PL_FMT_CAP_SAMPLEABLE);
+			const enum pl_fmt_caps reqCaps = static_cast<enum pl_fmt_caps>(
+				PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR);
+			pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, reqCaps);
+			if (fmt == nullptr)
+				fmt = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, PL_FMT_CAP_SAMPLEABLE);
 			Assert::IsNotNull(fmt, L"R16 UNORM format unavailable");
 			pl_tex_params tp{};
 			tp.w = w;
@@ -194,6 +198,51 @@ namespace VpvSweep2BRedTestsNs
 			tp.initial_data = codes16.data();
 			pl_tex t = pl_tex_create(gpu, &tp);
 			Assert::IsNotNull(t, L"pl_tex_create R16 UNORM failed");
+			return ScopedPlTex(gpu, t);
+		}
+
+		inline ScopedPlTex MakeRg16UnormTex(pl_gpu gpu, int w, int h, const std::vector<uint16_t>& codes16Pair)
+		{
+			const enum pl_fmt_caps reqCaps = static_cast<enum pl_fmt_caps>(
+				PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR);
+			const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_UNORM, 2, 16, 16, reqCaps);
+			Assert::IsNotNull(fmt, L"RG16 UNORM storable format unavailable");
+			pl_tex_params tp{};
+			tp.w = w;
+			tp.h = h;
+			tp.format = fmt;
+			tp.sampleable = true;
+			tp.blit_src = (fmt->caps & PL_FMT_CAP_BLITTABLE) != 0;
+			tp.initial_data = codes16Pair.data();
+			pl_tex t = pl_tex_create(gpu, &tp);
+			Assert::IsNotNull(t, L"pl_tex_create RG16 UNORM failed");
+			return ScopedPlTex(gpu, t);
+		}
+
+		inline ScopedPlTex MakeRgba32fTex(pl_gpu gpu, int w, int h, float r, float g, float b, float a, bool storable = true)
+		{
+			const pl_fmt fmt = VpvGpu::FloatFormat(gpu, 4);
+			Assert::IsNotNull(fmt, L"RGBA32F format unavailable");
+			const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+			std::vector<float> init(n * 4u, 0.0f);
+			for (size_t i = 0; i < n; ++i)
+			{
+				init[i * 4u + 0u] = r;
+				init[i * 4u + 1u] = g;
+				init[i * 4u + 2u] = b;
+				init[i * 4u + 3u] = a;
+			}
+			pl_tex_params tp{};
+			tp.w = w;
+			tp.h = h;
+			tp.format = fmt;
+			tp.sampleable = true;
+			tp.storable = storable && ((fmt->caps & PL_FMT_CAP_STORABLE) != 0);
+			tp.renderable = (fmt->caps & PL_FMT_CAP_RENDERABLE) != 0;
+			tp.blit_src = (fmt->caps & PL_FMT_CAP_BLITTABLE) != 0;
+			tp.initial_data = init.data();
+			pl_tex t = pl_tex_create(gpu, &tp);
+			Assert::IsNotNull(t, L"pl_tex_create RGBA32F failed");
 			return ScopedPlTex(gpu, t);
 		}
 
@@ -549,6 +598,7 @@ namespace VpvSweep2BRedTestsNs
 			TdV2::Config cfg = TdV2::MakePreset(TdV2::Preset::Reference, TdV2::Mode::On);
 			cfg.sourceBits = 10;
 			cfg.cellPx = 16;
+			cfg.enableBandRingCache = true;
 			cfg.disableBandRingAt4k = false;
 			cfg.enableAnchoredCarry = true;
 			cfg.enableDpbDetailBankV2 = true;
@@ -708,17 +758,19 @@ namespace VpvSweep2BRedTestsNs
 				L"Negative control: full-res 1:1 input preserves sourceScale == 1.0f");
 
 			// SWEEP2B-11: Camera-compensated backward/forward taps landing inside letterbox black bars must be excluded.
-			const int w = 64;
-			const int h = 64;
+			// Use 240x160 half-res (480x320 source, active picture [0, 32, 480, 288], picH = 256 src px ->
+			// minorDiamGateSrcPx = 0.03 * 256 + 1.0 = 8.68 src px > 2*rEst = 6.93 src px) so both 3-row bar-cliff
+			// streaks (without SWEEP2B-11 clamp) and 3x3 interior fast objects clear the 3%-of-picH physical size gate.
+			const int w = 240;
+			const int h = 160;
+			const int barHalf = 16;
 			const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
-			// Source is 128x128 (sourceScale = 2.0f); top/bottom 16 source px (8 half-res rows) are black bars (0.0f),
-			// active picture [0, 16, 128, 112] is uniform 0.50f.
 			std::vector<float> prevY(n, 0.50f);
 			std::vector<float> curY(n, 0.50f);
 			std::vector<float> nextY(n, 0.50f);
 			for (int hy = 0; hy < h; ++hy)
 			{
-				if (hy < 8 || hy >= h - 8)
+				if (hy < barHalf || hy >= h - barHalf)
 				{
 					for (int hx = 0; hx < w; ++hx)
 					{
@@ -738,7 +790,7 @@ namespace VpvSweep2BRedTestsNs
 			in.width = w;
 			in.height = h;
 			in.sourceScale = 2.0f;
-			in.picture = { 0, 16, 128, 112 };
+			in.picture = { 0, barHalf * 2, w * 2, (h - barHalf) * 2 };
 			in.uniformGrainSigma = 0.01;
 			// Vertical camera tilt (ty = +6 src px => prev/next warps reach into top/bottom black bars for border rows).
 			in.camPrevUsable = true;
@@ -756,10 +808,20 @@ namespace VpvSweep2BRedTestsNs
 			Assert::AreEqual(0u, outBar.blobCount,
 				L"SWEEP2B-11: warped coordinates landing inside letterbox black bars must produce zero false bar-cliff blobs");
 
-			// Same-input negative control: a genuine bright fast object inside the active interior (hx=32, hy=32) IS detected!
+			// Negative control 1: without active-picture warp tap bounds (picture declared full-frame), the bar cliff produces false blobs!
+			FastObjects::ResidualInput inUnclampedBar = in;
+			inUnclampedBar.picture = { 0, 0, w * 2, h * 2 };
+			FastObjects::ResidualOutput outBarUnclamped{};
+			Assert::IsTrue(FastObjects::DetectFastObjectBlobs(cfg, inUnclampedBar, ws, outBarUnclamped));
+			Assert::IsTrue(outBarUnclamped.blobCount >= 1u,
+				L"Negative control: without active-picture warp tap bounds, camera tilt across letterbox bar cliffs emits false blobs");
+
+			// Negative control 2: a genuine bright fast object inside the active interior (hx=w/2, hy=h/2) IS detected!
+			const int objHx = w / 2;
+			const int objHy = h / 2;
 			for (int dy = -1; dy <= 1; ++dy)
 				for (int dx = -1; dx <= 1; ++dx)
-					curY[static_cast<size_t>(32 + dy) * static_cast<size_t>(w) + static_cast<size_t>(32 + dx)] = 0.95f;
+					curY[static_cast<size_t>(objHy + dy) * static_cast<size_t>(w) + static_cast<size_t>(objHx + dx)] = 0.95f;
 			FastObjects::ResidualOutput outObj{};
 			Assert::IsTrue(FastObjects::DetectFastObjectBlobs(cfg, in, ws, outObj));
 			Assert::IsTrue(outObj.blobCount >= 1u,
@@ -844,14 +906,18 @@ namespace VpvSweep2BRedTestsNs
 					tin.activeTier = GrainLevel::ActiveGrainTier::Minimal;
 					tin.lowLatency = true;
 					tin.wantPixelOutputs = true;
-					GrainSplit::LevelGpu::TemporalNeighbourInput nb{};
-					nb.dTex = prevDTex.tex;
-					nb.flow = tin.prevFlow;
-					nb.epoch = 1;
-					nb.offset = -1;
-					nb.activeX0 = 0; nb.activeY0 = prevY0; nb.activeX1 = w; nb.activeY1 = prevY1;
-					tin.neighbours = &nb;
-					tin.neighbourCount = 1;
+					tin.params.repeatGate = false;
+					GrainSplit::LevelGpu::TemporalNeighbourInput nbs[2]{};
+					for (int k = 0; k < 2; ++k)
+					{
+						nbs[k].dTex = prevDTex.tex;
+						nbs[k].flow = tin.prevFlow;
+						nbs[k].epoch = 1;
+						nbs[k].offset = -(k + 1);
+						nbs[k].activeX0 = 0; nbs[k].activeY0 = prevY0; nbs[k].activeX1 = w; nbs[k].activeY1 = prevY1;
+					}
+					tin.neighbours = nbs;
+					tin.neighbourCount = 2;
 					GrainSplit::LevelGpu::TemporalResult res{};
 					Assert::IsTrue(est.Compute(wc.gpu, wc.dispatch, tin, res) && res.ok, WideMsg(est.LastError()).c_str());
 					Assert::IsNotNull(res.cleanD);
@@ -947,16 +1013,22 @@ namespace VpvSweep2BRedTestsNs
 
 			// Part A (SWEEP2B-18): DitherNeed::Gpu::BlockPass forces reset=1 on grid resize even when caller passes a.reset=false.
 			{
-				auto makeLut = [&](float fillVal) {
-					return MakeFloatTex(wc.gpu, LightLevel::kLutSize, 1, 1, fillVal, false, false);
+				// LightLevel LUTs are 1024x1 RGBA32F: light_level_lut stores V in .z; light_level_out stores Sout in .y.
+				ScopedPlTex lut = MakeRgba32fTex(wc.gpu, LightLevel::kLutSize, 1, 0.0f, 0.0f, 1.0f, 0.0f, false);
+				ScopedPlTex lutOut = MakeRgba32fTex(wc.gpu, LightLevel::kLutSize, 1, 0.0f, 1.0f, 0.0f, 0.0f, false);
+
+				auto fillFlatBandingPrecursors = [&](int gw, int gh, ScopedPlTex (&pre)[RegionEvidence::kPrecursorTextures]) {
+					pre[0] = MakeRgba32fTex(wc.gpu, gw, gh, 400.0f, 400.0f, 400.0f, 0.0f, true); // S0: meanY=400, min/max=400, gmax=0
+					pre[1] = MakeRgba32fTex(wc.gpu, gw, gh, 0.0f, 0.0f, 0.0f, 0.0f, true);       // S1: Jxx/Jyy/Jxy/lapE = 0
+					pre[2] = MakeRgba32fTex(wc.gpu, gw, gh, 0.0f, 0.0f, 0.0f, 0.0f, true);       // S2: E1=E2=E3=offLap = 0 -> texture=0
+					pre[3] = MakeRgba32fTex(wc.gpu, gw, gh, 0.0f, 0.0f, 50.0f, 0.4f, true);      // S3: slopeX=slopeY=0 -> banding=1
+					pre[4] = MakeRgba32fTex(wc.gpu, gw, gh, 1.0f, 1.0f, 1.0f, 0.0f, true);       // S4: coverage=1 (in_picture), N=0 (have_split)
+					pre[5] = MakeRgba32fTex(wc.gpu, gw, gh, 0.0f, 1.0f, 0.0f, 0.0f, true);       // Aux: overlay=0 (!overlay)
 				};
-				ScopedPlTex lut = makeLut(0.5f);
-				ScopedPlTex lutOut = makeLut(0.5f);
 
 				ScopedPlTex gs4 = MakeFloatTex(wc.gpu, 4, 4, 4, 0.0f, true, false);
 				ScopedPlTex pre4[RegionEvidence::kPrecursorTextures];
-				for (int i = 0; i < RegionEvidence::kPrecursorTextures; ++i)
-					pre4[i] = MakeFloatTex(wc.gpu, 4, 4, 4, 0.5f, true, false);
+				fillFlatBandingPrecursors(4, 4, pre4);
 
 				DitherNeed::Gpu::BlockPass bp;
 				struct ScopedBp { DitherNeed::Gpu::BlockPass& b; pl_gpu g; ~ScopedBp() { b.Release(g); } } bpg{ bp, wc.gpu };
@@ -972,8 +1044,8 @@ namespace VpvSweep2BRedTestsNs
 				a.gridH = 4;
 				a.blockPx = 16;
 				a.derive = RegionEvidence::Uniforms(RegionEvidence::DeriveParams());
-				a.params.aBase = 0.25;
-				a.params.aNeed = 0.50;
+				a.params.aBase = 0.70;
+				a.params.aNeed = 0.90;
 				a.params.aMax = 1.00;
 				a.qOut = DitherNeed::QOut(10);
 				a.alpha = 0.01;
@@ -982,18 +1054,17 @@ namespace VpvSweep2BRedTestsNs
 				Assert::IsTrue(bp.Run(wc.gpu, wc.dispatch, a), WideMsg(bp.LastError()).c_str());
 				Assert::AreEqual(4, bp.GridW());
 
-				// Resize to odd 3x3 grid with aBase changed to 0.75 AND caller passing a.reset = false:
+				// Resize to odd 3x3 grid with aBase changed to 0.25 (tgt = 0.90 - 0.25 = 0.65) AND caller passing a.reset = false:
 				// SWEEP2B-18 must detect m_w != a.gridW / willRecreate and force dn_reset = 1!
 				ScopedPlTex gs3 = MakeFloatTex(wc.gpu, 3, 3, 4, 0.0f, true, false);
 				ScopedPlTex pre3[RegionEvidence::kPrecursorTextures];
-				for (int i = 0; i < RegionEvidence::kPrecursorTextures; ++i)
-					pre3[i] = MakeFloatTex(wc.gpu, 3, 3, 4, 0.5f, true, false);
+				fillFlatBandingPrecursors(3, 3, pre3);
 				a.gsBlocks = gs3.tex;
 				for (int i = 0; i < RegionEvidence::kPrecursorTextures; ++i)
 					a.precursors[i] = pre3[i].tex;
 				a.gridW = 3;
 				a.gridH = 3;
-				a.params.aBase = 0.75;
+				a.params.aBase = 0.25;
 				a.reset = false;
 				Assert::IsTrue(bp.Run(wc.gpu, wc.dispatch, a), WideMsg(bp.LastError()).c_str());
 				Assert::AreEqual(3, bp.GridW());
@@ -1002,15 +1073,18 @@ namespace VpvSweep2BRedTestsNs
 
 				DitherNeed::Gpu::BlockPass bpRef;
 				struct ScopedBpRef { DitherNeed::Gpu::BlockPass& b; pl_gpu g; ~ScopedBpRef() { b.Release(g); } } bprg{ bpRef, wc.gpu };
+				bpRef.SetHostReadable(true);
 				DitherNeed::Gpu::Args aRef = a;
 				aRef.reset = true;
 				Assert::IsTrue(bpRef.Run(wc.gpu, wc.dispatch, aRef));
 				const std::vector<float> refRb = DownloadTexRgba32f(wc.gpu, wc.dispatch, bpRef.Current());
+				Assert::AreEqual(0.65f, refRb[0], 1e-5f);
 				Assert::AreEqual(refRb[0], resizedRb[0], 1e-5f,
 					L"SWEEP2B-18: grid resize with a.reset=false must force dn_reset=1 and match fresh target state");
 
-				// Same-input negative control: same 3x3 grid WITHOUT resize and a.reset=false + alpha=0.01 holds decayed 0.75 history!
-				a.params.aBase = 0.10;
+				// Same-input negative control: same 3x3 grid WITHOUT resize and a.reset=false + alpha=0.01 holds decayed 0.65 history
+				// when target drops to 0.10 (aBase = 0.80 -> heldRb = 0.6445 vs resetLowRb = 0.10)!
+				a.params.aBase = 0.80;
 				a.reset = false;
 				Assert::IsTrue(bp.Run(wc.gpu, wc.dispatch, a));
 				const std::vector<float> heldRb = DownloadTexRgba32f(wc.gpu, wc.dispatch, bp.Current());
@@ -1308,6 +1382,8 @@ namespace VpvSweep2BRedTestsNs
 
 				Interpolator::FrameInterpolator interp(wc.log, wc.gpu, true);
 				struct ScopedInterp { Interpolator::FrameInterpolator& i; ~ScopedInterp() { i.Release(); } } ig{ interp };
+				// Exercise INTERPOLATE_BODY where SWEEP2B-15's DEFINE_LOCAL_CONTRAST 5-tap Laplacian stencil runs.
+				interp.SetGrain(InterpolationPolicy::Grain::Blend);
 
 				Interpolator::Motion motClamped{};
 				motClamped.field = fieldTex.tex;
@@ -1332,7 +1408,12 @@ namespace VpvSweep2BRedTestsNs
 					L"SWEEP2B-15: DEFINE_LOCAL_CONTRAST must clamp 5-tap stencil inside active picture with zero bar-cliff bleed");
 
 				Interpolator::Motion motUnclamped = motClamped;
-				Assert::IsTrue(Interpolator::ApplyActivePictureRect(motUnclamped, false, W, H, 0, barTop, W, barBot, W, H));
+				Assert::IsFalse(Interpolator::ApplyActivePictureRect(motUnclamped, false, W, H, 0, barTop, W, barBot, W, H));
+				motUnclamped.hasActivePicture = false;
+				motUnclamped.picX0 = 0.0f;
+				motUnclamped.picY0 = 0.0f;
+				motUnclamped.picX1 = 0.0f;
+				motUnclamped.picY1 = 0.0f;
 				Assert::IsTrue(interp.Run(paDark, pbDark, motUnclamped, 0.5f, InterpolationPolicy::Fallback::Hold, outUnclamped));
 				const std::vector<float> rbUnclamped = DownloadTexRgba32f(wc.gpu, wc.dispatch, outUnclamped.luma);
 				Assert::IsTrue(std::fabs(rbUnclamped[borderIdx] - rbMatch[borderIdx]) > 1e-4f,
@@ -1342,8 +1423,11 @@ namespace VpvSweep2BRedTestsNs
 			// Part B (SWEEP2B-16): Odd-dimension (127x63) letterboxed Dejudder::MotionWarp + DejudderRendered::Warp with pixelTrust=true.
 			{
 				const int oddW = 127, oddH = 63, barY0 = 8, barY1 = 55;
+				const int oddCw = (oddW + 1) / 2, oddCh = (oddH + 1) / 2;
 				std::vector<uint16_t> lumaA(static_cast<size_t>(oddW) * static_cast<size_t>(oddH), 1024u);
 				std::vector<uint16_t> lumaB(static_cast<size_t>(oddW) * static_cast<size_t>(oddH), 1024u);
+				std::vector<uint16_t> chromaABuf(static_cast<size_t>(oddCw) * static_cast<size_t>(oddCh) * 2u, 32768u);
+				std::vector<uint16_t> chromaBBuf(static_cast<size_t>(oddCw) * static_cast<size_t>(oddCh) * 2u, 32768u);
 				std::vector<float> rgbaA(static_cast<size_t>(oddW) * static_cast<size_t>(oddH) * 4u, 0.02f);
 				for (int y = barY0; y < barY1; ++y)
 				{
@@ -1364,6 +1448,8 @@ namespace VpvSweep2BRedTestsNs
 				}
 				ScopedPlTex texA = MakeR16UnormTex(wc.gpu, oddW, oddH, lumaA);
 				ScopedPlTex texB = MakeR16UnormTex(wc.gpu, oddW, oddH, lumaB);
+				ScopedPlTex chromaA = MakeRg16UnormTex(wc.gpu, oddCw, oddCh, chromaABuf);
+				ScopedPlTex chromaB = MakeRg16UnormTex(wc.gpu, oddCw, oddCh, chromaBBuf);
 				pl_tex_params cp{};
 				cp.w = oddW; cp.h = oddH; cp.format = VpvGpu::FloatFormat(wc.gpu, 4); cp.sampleable = true; cp.initial_data = rgbaA.data();
 				ScopedPlTex cachedRgb(wc.gpu, pl_tex_create(wc.gpu, &cp));
@@ -1374,7 +1460,13 @@ namespace VpvSweep2BRedTestsNs
 				mw.SetPictureArea(0, barY0, oddW, barY1);
 				Dejudder::Planes pA{}, pB{}, warpedOut{};
 				pA.luma = texA.tex;
+				pA.chroma = chromaA.tex;
+				pA.chromaShiftX = 1;
+				pA.chromaShiftY = 1;
 				pB.luma = texB.tex;
+				pB.chroma = chromaB.tex;
+				pB.chromaShiftX = 1;
+				pB.chromaShiftY = 1;
 				Assert::IsTrue(mw.Estimate(pA, pB), WideMsg(mw.LastError()).c_str());
 				Assert::IsNotNull(mw.PixelMask(), L"pixelTrust=true must produce half-res ceil(127/2)xceil(63/2) pix_mask");
 				Assert::AreEqual(64, mw.PixelMask()->params.w);
