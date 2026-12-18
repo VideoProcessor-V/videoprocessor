@@ -2198,7 +2198,7 @@ namespace FastObjects
 			ring_[slot].assocLumaCur = nullptr;
 			ring_[slot].assocLumaPrevU16 = nullptr;
 			ring_[slot].assocLumaCurU16 = nullptr;
-			if (ringCount_ > 1 && obs.dtFromPrevSec > 0.0)
+			if (ringCount_ > 1 && std::isfinite(obs.dtFromPrevSec) && obs.dtFromPrevSec > 0.0)
 			{
 				for (uint32_t i = 0; i < kMaxTracksHardCap; ++i)
 				{
@@ -2216,7 +2216,7 @@ namespace FastObjects
 		}
 
 		// Repeat frame (dt == 0): do not advance kinematic prediction or add duplicate zero-dt samples.
-		if (ringCount_ > 1 && !(obs.dtFromPrevSec > 0.0))
+		if (ringCount_ > 1 && (!std::isfinite(obs.dtFromPrevSec) || !(obs.dtFromPrevSec > 0.0) || !std::isfinite(obs.timestampSec)))
 		{
 			lastHotspotSuppressed_ = 0;
 			lastBirthsRefused_ = 0;
@@ -3845,7 +3845,7 @@ namespace FastObjects
 		bool hasLookAhead = false;
 		for (int s = targetSlot + 1; s < ringCount_; ++s)
 		{
-			if (!ring_[s].cameraBridgeOnly && ring_[s].dtFromPrevSec > 0.0)
+			if (!ring_[s].cameraBridgeOnly && std::isfinite(ring_[s].dtFromPrevSec) && ring_[s].dtFromPrevSec > 0.0)
 			{
 				hasLookAhead = true;
 				break;
@@ -3856,10 +3856,15 @@ namespace FastObjects
 		const double targetCy = targetObs.picture.Empty() ? 0.0 : targetObs.picture.CentreY();
 
 		// Inter-frame duration for pair (t, t+1): exact if t+1 is in ring, else fallback to dtFromPrevSec.
-		double pairSeconds = targetObs.dtFromPrevSec;
-		if (targetSlot + 1 < ringCount_ && ring_[targetSlot + 1].dtFromPrevSec > 0.0)
+		double pairSeconds = (std::isfinite(targetObs.dtFromPrevSec) && targetObs.dtFromPrevSec > 0.0)
+			? targetObs.dtFromPrevSec : 0.0;
+		if (targetSlot + 1 < ringCount_ &&
+			std::isfinite(ring_[targetSlot + 1].dtFromPrevSec) &&
+			ring_[targetSlot + 1].dtFromPrevSec > 0.0)
+		{
 			pairSeconds = ring_[targetSlot + 1].dtFromPrevSec;
-		if (!(pairSeconds > 0.0))
+		}
+		if (!(std::isfinite(pairSeconds) && pairSeconds > 0.0))
 		{
 			// M4 (vp-general-not-fixed): no measured pair duration -> abstain visibly; never assume 1/60 s.
 			outSet.count = 0;

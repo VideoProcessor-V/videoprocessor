@@ -4,8 +4,10 @@
 
 #include <VP-V/core/lib/FileFrameTiming.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 // ABI 37 (VP Renderer DirectShow filter): the film clock of a file frame,
 // computed from its FileFrameTiming alone (no capture rate measurement, no
@@ -43,7 +45,8 @@ namespace FileFrameClock
 	// then falls back to the signal's nominal rate, as for capture).
 	inline double FilmHz(const FileFrameTiming& timing)
 	{
-		return SourceRateHz(timing) * PlaybackRate(timing);
+		const double hz = SourceRateHz(timing) * PlaybackRate(timing);
+		return std::isfinite(hz) && hz > 0.0 ? hz : 0.0;
 	}
 
 	// True only at normal speed (rate exactly 1, as DirectShow passes it), not
@@ -77,5 +80,48 @@ namespace FileFrameClock
 		if (Due(nowQpc, presentationQpc, leadQpc, paused))
 			return 0;
 		return presentationQpc - (leadQpc > 0 ? leadQpc : 0) - nowQpc;
+	}
+
+	// Sweep 2C (SW2C-04): null-safe, overflow-safe 100-ns frame duration and 1-second persistence threshold
+	// for AnalyzeScene across 0-fps untimed file streams, sub-1e-12 Hz rates, and +Inf/NaN rates.
+	inline uint64_t ComputeSceneFrameDuration100ns(
+		double rawRateHz,
+		bool hasDisplayMode,
+		unsigned int displayModeFrameDuration,
+		unsigned int displayModeTimeScale) noexcept
+	{
+		const double rateHz = (std::isfinite(rawRateHz) && rawRateHz > 0.0) ? rawRateHz : 0.0;
+		const double maxDurationTicks = static_cast<double>((std::numeric_limits<int64_t>::max)() / 2);
+		if (rateHz > 0.0)
+		{
+			const double ticks = 1.0e7 / rateHz;
+			return (std::isfinite(ticks) && ticks < maxDurationTicks)
+				? static_cast<uint64_t>(std::llround((std::max)(0.0, ticks)))
+				: static_cast<uint64_t>(maxDurationTicks);
+		}
+		if (hasDisplayMode && displayModeTimeScale > 0u)
+		{
+			const double ticks = 1.0e7 * static_cast<double>(displayModeFrameDuration) /
+				static_cast<double>(displayModeTimeScale);
+			return (std::isfinite(ticks) && ticks < maxDurationTicks)
+				? static_cast<uint64_t>(std::llround((std::max)(0.0, ticks)))
+				: static_cast<uint64_t>(maxDurationTicks);
+		}
+		if (hasDisplayMode)
+			return static_cast<uint64_t>(displayModeFrameDuration);
+		return 0ULL;
+	}
+
+	inline double ComputeSceneUnknownPersistFrames(double rawRateHz, uint64_t frameDuration100ns) noexcept
+	{
+		const double rateHz = (std::isfinite(rawRateHz) && rawRateHz > 0.0) ? rawRateHz : 0.0;
+		if (rateHz > 0.0)
+			return rateHz;
+		if (frameDuration100ns > 0ULL)
+		{
+			const double derivedHz = 1.0e7 / static_cast<double>(frameDuration100ns);
+			return (std::isfinite(derivedHz) && derivedHz > 0.0) ? derivedHz : 0.0;
+		}
+		return 0.0;
 	}
 }

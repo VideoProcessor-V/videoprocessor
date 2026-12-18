@@ -462,7 +462,7 @@ namespace MotionAhead
 				// DV tunnel, when the pair is not trusted (DolbyVisionPairTrusted).
 				DejudderPolicy::MotionAheadFrame aheadFrame;
 				aheadFrame.time = aheadTime(ahead);
-				aheadFrame.filmClock = ahead.filmHz > 0.0;
+				aheadFrame.filmClock = std::isfinite(ahead.filmHz) && ahead.filmHz > 0.0;
 				// Hunt 2 02-dv L1: the kind by the payload's capture encoding, as the dequeue
 				// classifies it (ClassifyDolbyVisionPayload), not the walk's state encoding.
 				if (ahead.converted)
@@ -472,11 +472,14 @@ namespace MotionAhead
 						detail::PayloadCaptureEncodingOf(ahead, *ahead.converted));
 					aheadFrame.matrices = DejudderPolicy::DolbyVisionMatricesOf(ahead.converted->dolby);
 				}
-				double aheadRateHz = ahead.filmHz;
+				double aheadRateHz = (std::isfinite(ahead.filmHz) && ahead.filmHz > 0.0) ? ahead.filmHz : 0.0;
 				if (!(aheadRateHz > 0.0))
 				{
 					const double measuredRate = view.measuredFrameRate.load(std::memory_order_relaxed);
-					aheadRateHz = measuredRate > 0.0 ? measuredRate : aheadState.displayMode->RefreshRateHz();
+					const double displayRate = aheadState.displayMode ? aheadState.displayMode->RefreshRateHz() : 0.0;
+					aheadRateHz = (std::isfinite(measuredRate) && measuredRate > 0.0)
+						? measuredRate
+						: ((std::isfinite(displayRate) && displayRate > 0.0) ? displayRate : 0.0);
 				}
 				const bool havePrev = impl.vectorEngine.motionAheadPrevKnown && impl.vectorEngine.motionAheadPrevGeneration == generation;
 				const bool breakBefore = DejudderPolicy::MotionAheadBreakBefore(ahead.gapBefore, ahead.filmUpdate,

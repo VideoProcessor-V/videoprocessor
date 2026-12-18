@@ -2560,14 +2560,18 @@ namespace FastObjects
 
 		const double effDt = (havePrevCam && prevCam.pairSeconds > 0.0 && std::isfinite(prevCam.pairSeconds))
 			? prevCam.pairSeconds
-			: f.dtFromPrevSec;
-		double effTimestampSec = f.timestampSec;
+			: ((std::isfinite(f.dtFromPrevSec) && f.dtFromPrevSec > 0.0) ? f.dtFromPrevSec : 0.0);
+		double effTimestampSec = std::isfinite(f.timestampSec) ? f.timestampSec : 0.0;
 		if (isAhead && seq > f.seq && effDt > 0.0)
-			effTimestampSec = f.timestampSec + static_cast<double>(seq - f.seq) * effDt;
-		if (hasLastSubmittedSeq_ && seq > lastSubmittedSeq_ && effDt > 0.0)
+		{
+			const double extrapolated = effTimestampSec + static_cast<double>(seq - f.seq) * effDt;
+			if (std::isfinite(extrapolated))
+				effTimestampSec = extrapolated;
+		}
+		if (hasLastSubmittedSeq_ && seq > lastSubmittedSeq_ && effDt > 0.0 && std::isfinite(lastSubmittedTimestampSec_))
 		{
 			const double minMonotonic = lastSubmittedTimestampSec_ + effDt;
-			if (effTimestampSec < minMonotonic)
+			if (std::isfinite(minMonotonic) && effTimestampSec < minMonotonic)
 				effTimestampSec = minMonotonic;
 		}
 

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 
 // Bug hunt 2026-10-17: the capture timestamp step between two delivered
@@ -76,6 +77,90 @@ namespace CaptureTimestampGap
 		if (filmClockA != filmClockB)
 			return true;
 		return AdjacentPairTimes(timeA, timeB, pairRateHz);
+	}
+
+	// Sweep 2C (SW2C-02): hardware capture timestamps may be TIMING_CLOCK_TIME_INVALID (INT64_MIN) or <= 0 on
+	// initial lock, hot-plug return, or negative frame-offset startup. Reject non-positive/invalid ticks cleanly.
+	inline bool TryHardwareTimestampSeconds(
+		long long timingTimestamp,
+		long long invalidSentinel,
+		long long ticksPerSecond,
+		double& outSeconds) noexcept
+	{
+		if (timingTimestamp == invalidSentinel || timingTimestamp <= 0 || ticksPerSecond <= 0)
+		{
+			outSeconds = 0.0;
+			return false;
+		}
+		const double sec = static_cast<double>(timingTimestamp) / static_cast<double>(ticksPerSecond);
+		if (!std::isfinite(sec) || !(sec > 0.0))
+		{
+			outSeconds = 0.0;
+			return false;
+		}
+		outSeconds = sec;
+		return true;
+	}
+
+	struct LowLatencyPtsMapping
+	{
+		double sourceTimeSeconds = 0.0;
+		bool hasArrivalTime = false;
+		double arrivalTimeSeconds = 0.0;
+	};
+
+	inline LowLatencyPtsMapping MapCapturePtsToQpcEpoch(
+		bool hasHardwarePts,
+		double rawPtsSeconds,
+		bool hasArrivalQpc,
+		double arrivalQpcSeconds,
+		bool& ioHasPtsToQpcOffset,
+		double& ioPtsToQpcOffsetSeconds) noexcept
+	{
+		LowLatencyPtsMapping out{};
+		if (hasArrivalQpc && std::isfinite(arrivalQpcSeconds))
+		{
+			out.hasArrivalTime = true;
+			out.arrivalTimeSeconds = arrivalQpcSeconds;
+			if (hasHardwarePts && std::isfinite(rawPtsSeconds))
+			{
+				if (!ioHasPtsToQpcOffset)
+				{
+					ioPtsToQpcOffsetSeconds = arrivalQpcSeconds - rawPtsSeconds;
+					ioHasPtsToQpcOffset = true;
+				}
+				out.sourceTimeSeconds = rawPtsSeconds + ioPtsToQpcOffsetSeconds;
+			}
+			else
+			{
+				out.sourceTimeSeconds = arrivalQpcSeconds;
+			}
+		}
+		else
+		{
+			out.sourceTimeSeconds = std::isfinite(rawPtsSeconds) ? rawPtsSeconds : 0.0;
+			out.hasArrivalTime = false;
+		}
+		return out;
+	}
+
+	// Sweep 2C (SW2C-03): render-thread source-transition boundary carried on the first queued frame of a new
+	// state epoch (and preserved across queue-overflow merges) so HDR10+ DTM fallback, scene descriptors,
+	// grain history, and low-latency pace anchors reset on dequeue of the first new-stream frame.
+	inline void MergeQueuedTransitionMarker(bool& survivorStateTransitionBefore, bool droppedStateTransitionBefore) noexcept
+	{
+		survivorStateTransitionBefore = survivorStateTransitionBefore || droppedStateTransitionBefore;
+	}
+
+	inline bool DequeuedSourceTransitionBoundary(
+		bool metaStateTransitionBefore,
+		bool hasLastDequeuedValidState,
+		bool hasCurrentValidState,
+		bool sameDejudderVideoState) noexcept
+	{
+		if (metaStateTransitionBefore)
+			return true;
+		return hasLastDequeuedValidState && hasCurrentValidState && !sameDejudderVideoState;
 	}
 }
 

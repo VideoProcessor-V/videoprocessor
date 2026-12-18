@@ -74,9 +74,11 @@ namespace CameraLink
 		Consume(job);
 		CameraFitResult res;
 		PairFacts facts = job.facts;
-		if (!(facts.pairSeconds > 0))
+		if (!std::isfinite(facts.pairSeconds) || !(facts.pairSeconds > 0.0))
 			facts.pairSeconds = m_timing.Seconds(job.uniqueFramesBetween, job.haveTimestamps, job.tsFrom, job.tsTo);
-		res.timingUnknown = !(facts.pairSeconds > 0);
+		if (!std::isfinite(facts.pairSeconds) || !(facts.pairSeconds > 0.0))
+			facts.pairSeconds = 0.0;
+		res.timingUnknown = !(facts.pairSeconds > 0.0);
 
 		CameraModel::PairInput in;
 		AssembleInfo info;

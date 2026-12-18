@@ -115,20 +115,36 @@ namespace LightLevel
 		inline Kernel KernelFor(const Params& p)
 		{
 			Kernel k;
+			const int safeB = p.B > 0 ? p.B : RegionEvidence::BlockSizeFor(p.h);
+			const double safeDiv = (std::isfinite(p.fallbackSigmaDivisor) && p.fallbackSigmaDivisor > 0.0)
+				? p.fallbackSigmaDivisor : Params().fallbackSigmaDivisor;
 			const RegionEvidence::Rect pic = RegionEvidence::PictureOrFrame(p.picture, p.w, p.h);
 			const double picH = static_cast<double>(pic.bottom - pic.top);
 			double sigmaPx;
-			if (p.viewingDistancePictureHeights > 0.0)
+			if (std::isfinite(p.viewingDistancePictureHeights) && p.viewingDistancePictureHeights > 0.0 &&
+				std::isfinite(p.sigmaDegrees) && p.sigmaDegrees > 0.0)
 			{
 				sigmaPx = std::tan(p.sigmaDegrees * 3.14159265358979323846 / 180.0) * p.viewingDistancePictureHeights * picH;
 				k.fromViewing = true;
 			}
 			else
-				sigmaPx = picH / p.fallbackSigmaDivisor;
-			k.sigmaBlocks = std::max(sigmaPx / static_cast<double>(p.B), 0.25);
-			int radius = static_cast<int>(std::ceil(p.kernelRadiusSigmas * k.sigmaBlocks));
-			if (radius > p.maxRadiusBlocks) { radius = p.maxRadiusBlocks; k.capped = true; }
-			k.radius = std::max(radius, 1);
+				sigmaPx = picH / safeDiv;
+			const double rawSigma = (std::isfinite(sigmaPx) && safeB > 0) ? (sigmaPx / static_cast<double>(safeB)) : 0.25;
+			k.sigmaBlocks = (std::max)(rawSigma, 0.25);
+			const int maxR = (std::max)(p.maxRadiusBlocks, 1);
+			const double rawR = (std::isfinite(p.kernelRadiusSigmas) && p.kernelRadiusSigmas > 0.0)
+				? std::ceil(p.kernelRadiusSigmas * k.sigmaBlocks) : 1.0;
+			int radius = 1;
+			if (!std::isfinite(rawR) || rawR > static_cast<double>(maxR))
+			{
+				radius = maxR;
+				k.capped = true;
+			}
+			else if (rawR > 1.0)
+			{
+				radius = static_cast<int>(rawR);
+			}
+			k.radius = (std::max)(radius, 1);
 			return k;
 		}
 

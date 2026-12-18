@@ -74,9 +74,12 @@ namespace FastObjects
 	// clamped to [minFrames, capFrames]. Returns 0 when dt is unknown (<= 0): callers abstain rather than assume a rate.
 	inline uint32_t FramesForSeconds(double sec, double dtSec, uint32_t minFrames, uint32_t capFrames)
 	{
-		if (!(dtSec > 0.0) || !(sec > 0.0))
+		if (!std::isfinite(dtSec) || !(dtSec > 0.0) || !std::isfinite(sec) || !(sec > 0.0))
 			return 0u;
-		const double f = std::floor(sec / dtSec + 1e-9);
+		const double q = sec / dtSec;
+		if (!std::isfinite(q))
+			return 0u;
+		const double f = std::floor(q + 1e-9);
 		const double clamped = std::fmin(static_cast<double>(capFrames), std::fmax(static_cast<double>(minFrames), f));
 		return static_cast<uint32_t>(clamped);
 	}

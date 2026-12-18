@@ -435,15 +435,18 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             : SceneDescriptorParsers::FromStaticHdr(state.hdrData.get());
         if (state.dolbyVisionTunnel && !intentTunnelRgbFallback && convertedPayload)
             frameScene = SceneDescriptorParsers::FromDolbyVisionTunnel(intentDvMeta, frameScene);
-        const bool hdrNonDvPicture = !state.dolbyVisionTunnel && !inputIsSdr && pl_color_space_is_hdr(&renderImage.color);
+        const bool pqNonDvPicture = !state.dolbyVisionTunnel && !inputIsSdr &&
+            state.eotf == EOTF::PQ && renderImage.color.transfer == PL_COLOR_TRC_PQ;
         MappingPolicy shadowMappingPolicy = MappingPolicies::Default();
-        if (hdr10PlusAutoWanted && hdrNonDvPicture)
+        if (hdr10PlusAutoWanted && pqNonDvPicture)
         {
             hdr10PlusEnabledThisFrame = true;
-            const bool hasValidDynamic = h.drawHasHdr10Plus && h.drawHdr10Plus.valid;
+            const SceneDescriptor staticFrameScene = frameScene;
+            if (h.drawHasHdr10Plus)
+                frameScene = SceneDescriptorParsers::FromHdr10Plus(h.drawHdr10Plus, staticFrameScene);
+            const bool hasValidDynamic = h.drawHasHdr10Plus && frameScene.valid;
             if (hasValidDynamic)
             {
-                frameScene = SceneDescriptorParsers::FromHdr10Plus(h.drawHdr10Plus, frameScene);
                 const DisplayProfile tmpDp;
                 renderImage.color.hdr = MappingPolicies::ToLibplaceboHdrMetadata(
                     frameScene, tmpDp, shadowMappingPolicy);
@@ -505,19 +508,20 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                 dtmRateHz, confirmedCut, peakDetectionEnabled, h.drawCadenceRepeat);
             if (!hasValidDynamic && h.dvStage.Hdr10PlusFallbackState().active)
             {
-                const SceneDescriptor fallbackScene = h.dvStage.ActiveHdr10PlusFallbackScene(frameScene);
+                const SceneDescriptor fallbackScene = h.dvStage.ActiveHdr10PlusFallbackScene(staticFrameScene);
                 if (fallbackScene.valid)
                 {
-                    frameScene = fallbackScene;
                     shadowMappingPolicy.useMeasuredDtmFallback = true;
                     const DisplayProfile tmpDp;
                     renderImage.color.hdr = MappingPolicies::ToLibplaceboHdrMetadata(
-                        frameScene, tmpDp, shadowMappingPolicy);
+                        fallbackScene, tmpDp, shadowMappingPolicy);
+                    if (!h.drawHasHdr10Plus)
+                        frameScene = fallbackScene;
                 }
             }
             hdr10PlusFrameScene = frameScene;
         }
-        else if (!hdr10PlusAutoWanted)
+        else
         {
             h.dvStage.PrepareHdr10PlusDtmFallback(false, false, 0.0, 0.0, 0.0, false, peakDetectionEnabled);
         }

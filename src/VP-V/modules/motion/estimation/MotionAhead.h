@@ -6,10 +6,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 
 #include <VP-V/core/lib/GeneralRate.h>
 #include <VP-V/core/lib/GeneralRateLog.h>
 #include <VP-V/core/AheadCeiling.h>
+#include <VP-V/core/DelayBudget.h>
+#include <VP-V/core/RateBounds.h>
 
 // How far ahead the optical-flow engine works (docs/VP-nvof-ahead.md; owner
 // 2026-10-16: "by default accumulate the optical flow vectors to 4 frame max
@@ -212,6 +215,21 @@ namespace MotionAhead
 	inline unsigned ProducerSkipSustainFrames(double periodMs) { return SustainFramesFor(kProducerSkipReferenceFrames, periodMs); }
 	inline unsigned GlobalPairRunFrames(double periodMs) { return SustainFramesFor(kGlobalPairRunReferenceFrames, periodMs); }
 	inline unsigned LeadCapRunFrames(double periodMs) { return SustainFramesFor(kLeadCapReferenceFrames, periodMs); }
+
+	// Sweep 2C (SW2C-18): quarter of one valid capture frame period in microseconds, bounded by DelayBudget::kProcessingAllowanceMs
+	// so post-0-fps-pause sub-10-Hz measured rates never spin-stall the render thread for seconds or overflow int64_t.
+	inline int64_t ShallowAheadP1WaitBudgetUs(double rateHz) noexcept
+	{
+		const double validFrameMs = CaptureRateBounds::Accepts(rateHz)
+			? (1000.0 / rateHz)
+			: kSustainReferencePeriodMs;
+		const double quarterFrameUs = validFrameMs * 250.0;
+		const double maxAllowanceUs = DelayBudget::kProcessingAllowanceMs * 1000.0;
+		const double boundedUs = quarterFrameUs < 0.0
+			? 0.0
+			: (quarterFrameUs < maxAllowanceUs ? quarterFrameUs : maxAllowanceUs);
+		return static_cast<int64_t>(boundedUs);
+	}
 
 	// The queue level swings by a frame as frames arrive and are shown: the visible state changes only after kLeadCapRun frames in a
 	// row either way (the same 24-frame run as the global-pair miss, VectorEngine::NoteGlobalPair). Render thread.

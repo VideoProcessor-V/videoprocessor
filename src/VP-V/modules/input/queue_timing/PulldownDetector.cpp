@@ -88,16 +88,25 @@ namespace Pulldown
 
 	int Detector::MaxCycle(double signalHz)
 	{
-		const int second = signalHz > 0.0 ? static_cast<int>(std::ceil(signalHz)) : 2;
 		const int limit = kHistory / kCyclesToLock;
-		return second < limit ? second : limit;
+		if (!(std::isfinite(signalHz) && signalHz > 0.0))
+			return 2 < limit ? 2 : limit;
+		const double ceiled = std::ceil(signalHz);
+		return ceiled < static_cast<double>(limit) ? static_cast<int>(ceiled) : limit;
 	}
 
 	int Detector::FramesToLock(int cycle, double signalHz)
 	{
-		int need = cycle * kCyclesToLock;
-		const int seconds = signalHz > 0.0 ? static_cast<int>(std::ceil(signalHz * kSecondsToLock)) : 0;
-		need = seconds > need ? seconds : need;
+		const int maxCycles = kHistory / kCyclesToLock;
+		const int clampedCycle = cycle <= 0 ? 0 : (cycle < maxCycles ? cycle : maxCycles);
+		int need = clampedCycle * kCyclesToLock;
+		if (std::isfinite(signalHz) && signalHz > 0.0)
+		{
+			const double secFrames = std::ceil(signalHz * kSecondsToLock);
+			const int seconds = secFrames < static_cast<double>(kHistory) ? static_cast<int>(secFrames) : kHistory;
+			if (seconds > need)
+				need = seconds;
+		}
 		return need < kHistory ? need : kHistory;
 	}
 
@@ -154,15 +163,16 @@ namespace Pulldown
 
 	Decision Detector::Decide(bool repeat, bool gap, double signalHz, int missedFrames)
 	{
+		const double cleanHz = (std::isfinite(signalHz) && signalHz > 0.0) ? signalHz : 0.0;
 		// The fixed 0.5% rule. Bug hunt 35 #3 / 25a R5: also in `on` (timing re-latch), as a backstop
 		// for a move the timing event cannot see (a window that never fills between gaps); a re-latch
 		// moves m_signalHz first, so a move it already handled never trips it.
-		if (m_signalHz > 0.0 && signalHz > 0.0 && std::fabs(signalHz - m_signalHz) > m_signalHz * 0.005)
+		if (m_signalHz > 0.0 && cleanHz > 0.0 && std::fabs(cleanHz - m_signalHz) > m_signalHz * 0.005)
 			ResetState();
 		else if (gap && !SkipMissed(missedFrames))
 			ResetState();
-		if (signalHz > 0.0 && m_signalHz <= 0.0)
-			m_signalHz = signalHz;
+		if (cleanHz > 0.0 && m_signalHz <= 0.0)
+			m_signalHz = cleanHz;
 		++m_frames;
 		m_history.push_back(repeat ? 'R' : 'N');
 		if (static_cast<int>(m_history.size()) > kHistory)
@@ -171,9 +181,16 @@ namespace Pulldown
 		Decision decision;
 		if (m_locked)
 		{
+			const double activeHz = cleanHz > 0.0
+				? cleanHz
+				: ((std::isfinite(m_signalHz) && m_signalHz > 0.0) ? m_signalHz : 0.0);
 			m_phase = (m_phase + 1) % static_cast<int>(m_pattern.size());
-			const uint64_t window = static_cast<uint64_t>(std::ceil(
-				(signalHz > 0.0 ? signalHz : 60.0) * kContradictionSeconds)); // GENERAL-REF: fallback signal rate only when measured signalHz <= 0
+			const double rawWindow = std::ceil(
+				(activeHz > 0.0 ? activeHz : 60.0) * kContradictionSeconds); // GENERAL-REF: fallback signal rate only when measured signalHz <= 0
+			const uint64_t maxWindow = static_cast<uint64_t>(kHistory) * 4ULL;
+			const uint64_t window = (!std::isfinite(rawWindow) || rawWindow >= static_cast<double>(maxWindow))
+				? maxWindow
+				: (rawWindow <= 1.0 ? 1ULL : static_cast<uint64_t>(rawWindow));
 			while (!m_contradictions.empty() && m_frames - m_contradictions.front() >= window)
 				m_contradictions.pop_front();
 			// Audit 2026-10-16 (D4): the first frame after a counted miss
@@ -183,7 +200,7 @@ namespace Pulldown
 			const bool carry = m_missCarry;
 			m_missCarry = false;
 			if (carry && m_pattern[m_phase] == 'R')
-				return Locked(decision, signalHz, repeat, false, false, false);
+				return Locked(decision, activeHz, repeat, false, false, false);
 			const char observed = repeat ? 'R' : 'N';
 			char expected = m_pattern[m_phase];
 			bool contradiction = expected == 'R' && !repeat;
@@ -231,7 +248,7 @@ namespace Pulldown
 				// shifts (an edit and a rate-mismatch slip may still fall close).
 				if (rephased)
 				{
-					const uint64_t lockFrames = static_cast<uint64_t>(FramesToLock(static_cast<int>(m_pattern.size()), signalHz));
+					const uint64_t lockFrames = static_cast<uint64_t>(FramesToLock(static_cast<int>(m_pattern.size()), activeHz));
 					while (!m_rephases.empty() && m_frames - m_rephases.front() >= lockFrames)
 						m_rephases.pop_front();
 					m_rephases.push_back(m_frames);
@@ -245,17 +262,17 @@ namespace Pulldown
 				else
 				{
 					decision.rephased = rephased;
-					return Locked(decision, signalHz, expected == 'R' && repeat, false, expected == 'R' && !repeat);
+					return Locked(decision, activeHz, expected == 'R' && repeat, false, expected == 'R' && !repeat);
 				}
 			}
 		}
 
 		// Not locked: the shortest cycle the latest frames follow exactly.
 		const int size = static_cast<int>(m_history.size());
-		const int maxCycle = MaxCycle(signalHz);
+		const int maxCycle = MaxCycle(cleanHz);
 		for (int cycle = 2; cycle <= maxCycle; ++cycle)
 		{
-			const int need = FramesToLock(cycle, signalHz);
+			const int need = FramesToLock(cycle, cleanHz);
 			if (size < need)
 				break;   // longer cycles need at least as much history
 			bool periodic = true;
@@ -269,7 +286,7 @@ namespace Pulldown
 			int unique = 0;
 			for (char c : pattern)
 				unique += c == 'N' ? 1 : 0;
-			const double filmHz = signalHz * unique / cycle;
+			const double filmHz = cleanHz * unique / cycle;
 			if (!IsEvenPattern(pattern) || (m_settings.maximallyEvenPattern && !IsMaximallyEvenPattern(pattern)) ||
 				!AboveFilmFloor(filmHz, m_settings.exclusiveFilmFloor))
 				break;
@@ -284,7 +301,7 @@ namespace Pulldown
 			m_retrying = false;
 			m_missCarry = false;
 			BuildLateness();
-			return Locked(decision, signalHz, repeat && pattern[m_phase] == 'R', true, false);
+			return Locked(decision, cleanHz, repeat && pattern[m_phase] == 'R', true, false);
 		}
 		return decision;
 	}
@@ -293,7 +310,7 @@ namespace Pulldown
 	{
 		if (m_locked)
 			return false;
-		const double hz = signalHz > 0.0 ? signalHz : m_signalHz;
+		const double hz = (std::isfinite(signalHz) && signalHz > 0.0) ? signalHz : m_signalHz;
 		const int size = static_cast<int>(m_history.size());
 		const int maxCycle = MaxCycle(hz);
 		for (int cycle = 2; cycle <= maxCycle; ++cycle)
@@ -324,7 +341,7 @@ namespace Pulldown
 
 	bool Detector::RelatchSignalHz(double signalHz)
 	{
-		if (!(signalHz > 0.0))
+		if (!(std::isfinite(signalHz) && signalHz > 0.0))
 			return false;
 		if (m_signalHz > 0.0 && m_locked && !m_pattern.empty())
 		{
@@ -574,8 +591,11 @@ namespace Pulldown
 
 	double FilmClock::Time(uint64_t filmIndex, double arrival, double filmHz, double lateness, double latenessMax)
 	{
-		if (!(filmHz > 0.0))
-			return arrival;
+		if (!std::isfinite(filmHz) || !(filmHz > 0.0) ||
+			!std::isfinite(arrival) || !std::isfinite(lateness) || !std::isfinite(latenessMax))
+		{
+			return std::isfinite(arrival) ? arrival : 0.0;
+		}
 		double ideal = static_cast<double>(filmIndex) / filmHz;
 		if (m_rebase)
 		{

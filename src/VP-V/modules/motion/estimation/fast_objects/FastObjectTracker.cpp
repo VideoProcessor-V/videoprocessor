@@ -190,9 +190,10 @@ namespace FastObjects
 		uint32_t idle = kDormantIdleFrames;
 		if (cfg.dormantIdleFrames > 0u)
 			idle = cfg.dormantIdleFrames;
-		else if (dtSec > 0.0 && cfg.dormantIdleSec > 0.0)
+		else if (std::isfinite(dtSec) && dtSec > 0.0 && std::isfinite(cfg.dormantIdleSec) && cfg.dormantIdleSec > 0.0 &&
+			std::isfinite(cfg.dormantIdleSec / dtSec))
 			idle = static_cast<uint32_t>(std::fmin(static_cast<double>(1u << 20), std::fmax(1.0, std::ceil(cfg.dormantIdleSec / dtSec - 1e-9))));
-		return std::max(idle, kTentativeConfirmationFrames);
+		return (std::max)(idle, kTentativeConfirmationFrames);
 	}
 
 	uint32_t FastObjectTracker::DormantHeartbeatFramesFor(const Config& cfg, double dtSec)
@@ -1320,7 +1321,7 @@ namespace FastObjects
 
 		// Audit M4 (vp-general-not-fixed): after the first frame every pair needs its measured duration; none -> abstain
 		// (and restart the chain), never an assumed rate.
-		if (hasLastPushedFrame_ && !(in.dtFromPrevSec > 0.0))
+		if (hasLastPushedFrame_ && (!std::isfinite(in.dtFromPrevSec) || !(in.dtFromPrevSec > 0.0) || !std::isfinite(in.timestampSec)))
 		{
 			ResetScene();
 			currentMode_ = activeTier;

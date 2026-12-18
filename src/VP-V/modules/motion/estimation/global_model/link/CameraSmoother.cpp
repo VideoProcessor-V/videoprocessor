@@ -42,7 +42,7 @@ namespace CameraLink
 
 		inline bool SameSegmentUsable(const CameraModel::CameraMotion& r, const CameraModel::CameraMotion& centre)
 		{
-			return !BreaksSegment(r, centre) && CameraModel::ReasonUsable(r.reason) && r.pairSeconds > 0.0;
+			return !BreaksSegment(r, centre) && CameraModel::ReasonUsable(r.reason) && std::isfinite(r.pairSeconds) && r.pairSeconds > 0.0;
 		}
 
 		struct WeightedMember
@@ -54,7 +54,7 @@ namespace CameraLink
 		// Interpolates a set of weighted same-segment usable neighbours to `centre.pairSeconds` (zero weight on centre).
 		bool InterpolateMembers(const WeightedMember* members, size_t count, const CameraModel::CameraMotion& centre, CameraModel::Params& out)
 		{
-			if (members == nullptr || count == 0 || !(centre.pairSeconds > 0.0) || centre.picture.Empty())
+			if (members == nullptr || count == 0 || !std::isfinite(centre.pairSeconds) || !(centre.pairSeconds > 0.0) || centre.picture.Empty())
 				return false;
 			CameraModel::ModelType highest = CameraModel::ModelType::None;
 			for (size_t i = 0; i < count; ++i)

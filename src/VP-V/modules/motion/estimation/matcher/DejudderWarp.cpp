@@ -25,7 +25,7 @@
 
 #include <libplacebo/shaders/custom.h>
 #include <libplacebo/d3d11.h>
-
+#include <limits>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -2338,28 +2338,28 @@ if (q.x < size.x && q.y < size.y) {
 	Settings MotionWarp::Scaled(const Settings& given, int inputHeight)
 	{
 		Settings s = given;
-		if (inputHeight > 0 && given.referenceHeight > 0.0f)
+		if (inputHeight > 0 && std::isfinite(given.referenceHeight) && given.referenceHeight > 0.0f)
 		{
 			const float k = static_cast<float>(inputHeight) / given.referenceHeight;
-			s.motionScaleLo *= k;
-			s.motionScaleHi *= k;
-			s.rollLo *= k;
-			s.rollHi *= k;
-			s.holdFeatherPx *= k;
-			if (s.landingCheck > 0.0f)
-				s.landingCheck = std::max(0.75f, s.landingCheck * k);
+			if (std::isfinite(k) && k > 0.0f)
+			{
+				s.motionScaleLo *= k; s.motionScaleHi *= k;
+				s.rollLo *= k; s.rollHi *= k; s.holdFeatherPx *= k;
+				if (s.landingCheck > 0.0f) s.landingCheck = (std::max)(0.75f, s.landingCheck * k);
+			}
 		}
-		// The rates: converted once, by the outermost matcher (an inner, with
-		// referenceHeight < 0, receives them converted; it keeps sourceHz for
-		// its fade test).
-		if (given.sourceHz > 0.0 && given.referenceRateHz > 0.0 && given.referenceHeight >= 0.0f)
+		if (std::isfinite(given.sourceHz) && given.sourceHz > 0.0 && std::isfinite(given.referenceRateHz) &&
+			given.referenceRateHz > 0.0 && std::isfinite(given.referenceHeight) && given.referenceHeight >= 0.0f)
 		{
-			// Per frame at the reference rate -> per frame at this rate.
 			const double r = given.referenceRateHz / given.sourceHz;
-			if (s.strengthRate > 0.0f && s.strengthRate < 1.0f)
-				s.strengthRate = static_cast<float>(1.0 - std::pow(1.0 - s.strengthRate, r));
-			if (s.holdHysteresis > 1)
-				s.holdHysteresis = std::max(1, static_cast<int>(std::lround(s.holdHysteresis / r)));
+			if (std::isfinite(r) && r > 0.0)
+			{
+				if (s.strengthRate > 0.0f && s.strengthRate < 1.0f) s.strengthRate = static_cast<float>(1.0 - std::pow(1.0 - s.strengthRate, r));
+				const double sh = static_cast<double>(s.holdHysteresis) / r, mh = static_cast<double>((std::numeric_limits<int>::max)());
+				if (s.holdHysteresis > 1)
+					s.holdHysteresis = (!std::isfinite(sh) || sh + 0.5 >= mh) ? (std::numeric_limits<int>::max)()
+						: (sh + 0.5 <= 1.0 ? 1 : static_cast<int>(std::floor(sh + 0.5)));
+			}
 		}
 		return s;
 	}
@@ -2390,7 +2390,7 @@ if (q.x < size.x && q.y < size.y) {
 		if (!dispatch) { error = "no dispatch"; return false; }
 		// a.chroma may be missing: an RGB source gives the matcher its luma
 		// only (roadmap item 2); then there is no source warp (Warp refuses).
-		if (!a.luma) { error = "missing planes"; return false; }
+		if (!a.luma || a.luma->params.w <= 0 || a.luma->params.h <= 0 || (a.chroma && (a.chroma->params.w <= 0 || a.chroma->params.h <= 0))) { error = "missing planes"; return false; }
 		width = a.luma->params.w;
 		height = a.luma->params.h;
 		// GEM-141: record Estimate's plane layout and destroy stale warped output
@@ -4456,8 +4456,15 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		// when the test fails).
 		// The window per frame: 0.75 to 24 codes per frame at the reference
 		// rate, scaled to this source rate (general, owner 2026-10-14).
-		const float perFrame = settings.sourceHz > 0.0 && settings.referenceRateHz > 0.0 ?
-			static_cast<float>(settings.referenceRateHz / settings.sourceHz) : 1.0f;
+		float perFrame = 1.0f;
+		if (std::isfinite(settings.sourceHz) && settings.sourceHz > 0.0 &&
+			std::isfinite(settings.referenceRateHz) && settings.referenceRateHz > 0.0)
+		{
+			const double ratio = settings.referenceRateHz / settings.sourceHz;
+			const double maxScale = static_cast<double>((std::numeric_limits<float>::max)()) / 32.0;
+			if (std::isfinite(ratio) && ratio > 0.0 && ratio <= maxScale)
+				perFrame = static_cast<float>(ratio);
+		}
 		const VpUnit::CutFadeJudge::FadeParams fadeLaw;   // the unit's window (0.75 to 24 codes per reference frame)
 		const float fadeLo = fadeLaw.minStepCodes * perFrame, fadeHi = fadeLaw.maxStepCodes * perFrame;
 		const pl_shader_var fadeVars[2] = { { pl_var_float("fade_lo"), &fadeLo, true }, { pl_var_float("fade_hi"), &fadeHi, true } };
@@ -5437,6 +5444,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			// size or chroma layout (e.g. 4:2:2 -> 4:2:0) or a luma-only estimate
 			// before lazily allocating warpedLuma / warpedChroma.
 			if (!a.luma || !a.chroma || innerOfLowRes || !lumaFormat || !chromaFormat ||
+				width <= 0 || height <= 0 || chromaW <= 0 || chromaH <= 0 ||
 				a.luma->params.w != width || a.luma->params.h != height ||
 				a.luma->params.format != lumaFormat ||
 				a.chroma->params.w != chromaW || a.chroma->params.h != chromaH ||
@@ -5475,7 +5483,9 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		{
 			// B3: the processed frame of the source frame Estimate saw, at its own size. The field
 			// stays in estimate px; the shaders map positions (luma_scale, chroma_scale).
-			if (!a.luma || !a.chroma || width <= 0 || height <= 0)
+			if (!a.luma || !a.chroma || width <= 0 || height <= 0 ||
+				a.luma->params.w <= 0 || a.luma->params.h <= 0 ||
+				a.chroma->params.w <= 0 || a.chroma->params.h <= 0)
 			{
 				error = "WarpProcessed without planes or an estimate";
 				return false;
@@ -5483,9 +5493,10 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			for (const auto& plane : { std::make_pair(a.luma, &processedLuma), std::make_pair(a.chroma, &processedChroma) })
 			{
 				const pl_tex in = plane.first;
-				if (!(in->params.format->caps & PL_FMT_CAP_STORABLE))
+				const pl_fmt fmt = in->params.format;
+				if (!fmt || !(fmt->caps & PL_FMT_CAP_STORABLE))
 				{
-					error = std::string("processed plane format not storable: ") + in->params.format->name;
+					error = std::string("processed plane format not storable: ") + (fmt && fmt->name ? fmt->name : "unknown");
 					return false;
 				}
 				pl_tex_params params{};

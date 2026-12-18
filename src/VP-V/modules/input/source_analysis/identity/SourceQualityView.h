@@ -92,7 +92,11 @@ namespace SourceIdentity
 			why = "unit version";
 		else if ((record->flags & kFlagShadow) != 0)
 			why = "shadow record";             // a shadow record is for logs only: never an input (defence in depth)
-		else if (record->maxAgeUs > 0 && (nowUs - record->timeUs > record->maxAgeUs || nowUs < record->timeUs - record->maxAgeUs))
+		else if (record->maxAgeUs > 0 &&
+			((nowUs >= record->timeUs
+				? static_cast<uint64_t>(nowUs) - static_cast<uint64_t>(record->timeUs)
+				: static_cast<uint64_t>(record->timeUs) - static_cast<uint64_t>(nowUs)) >
+			 static_cast<uint64_t>(record->maxAgeUs)))
 			why = "stale";
 		else if (record->tier < 0 || !record->Latched(Field::Quality))
 			why = "quality not latched yet";

@@ -192,8 +192,9 @@ bool PollHdrInferenceCandidateOnTimer(VpvGuiInternal::DialogState& s,
 		ApplyHdrInferenceVetoEvent(s, eventCode, effectiveChanged, "timer", ctx, callbacks);
 		return false;
 	}
-	return eventCode == static_cast<int>(HdrInferenceEvent::Inferred) &&
-		HdrModesPermitInference(s, ctx);
+	const bool inferredNow = IsNewlyInferredPqEvent(
+		static_cast<HdrInferenceEvent>(eventCode), effectiveChanged, s.hdrInference.IsInferredPq());
+	return inferredNow && HdrModesPermitInference(s, ctx);
 }
 
 const TCHAR* InferredEotfDisplayText(const VpvGuiInternal::DialogState& s)
@@ -545,8 +546,10 @@ bool ProbeDvTunnelHandoffTakeBack(VpvGuiInternal::DialogState& s,
 	if (s.dvTunnelOriginalPathway.load(std::memory_order_acquire) || !state || !state->valid ||
 		state->exactSignal || !state->displayMode || !frame.GetData())
 		return false;
+	const uint64_t captureSignalKey = BuildDolbyVisionTunnelHandoffSignalKey(state.p);
 	if (!s.dvTunnelHandoffCaptureActive ||
-		generation != s.dvTunnelHandoffCaptureGeneration)
+		generation != s.dvTunnelHandoffCaptureGeneration ||
+		captureSignalKey != s.dvTunnelHandoffCaptureSignalKey)
 	{
 		s.dvTunnelTakeBackPending.store(false, std::memory_order_release);
 		DolbyVisionTunnelHandoffSignal signal;
@@ -556,6 +559,7 @@ bool ProbeDvTunnelHandoffTakeBack(VpvGuiInternal::DialogState& s,
 		signal.frameRate = state->displayMode->RefreshRateHz();
 		s.dvTunnelHandoffCaptureProbe.Reset(signal);
 		s.dvTunnelHandoffCaptureGeneration = generation;
+		s.dvTunnelHandoffCaptureSignalKey = captureSignalKey;
 		s.dvTunnelHandoffCaptureActive = true;
 	}
 	VpvDolbyVisionTunnelFormatter::RasterView raster;
@@ -815,11 +819,12 @@ void EvaluateAndApplyDolbyVisionTunnel(VpvGuiInternal::DialogState& s,
 		videoState.dolbyVisionTunnel = false;
 		if (!s.hdrVetoPreviewing)
 		{
-			if (s.dvTunnelHandoffProbe.load(std::memory_order_acquire))
+			if (s.dvTunnelHandoffProbe.load(std::memory_order_acquire) || s.dvTunnelHandedOff)
 			{
 				s.dvTunnelHandedOff = false;
 				s.dvTunnelHandoffGeneration.fetch_add(1, std::memory_order_acq_rel);
 			}
+			s.dvTunnelHandoffSignalKey = 0;
 			s.dvTunnelHandoffProbe.store(false, std::memory_order_release);
 			s.lastDvTunnelDiagnostic.clear();
 		}
@@ -835,11 +840,26 @@ void EvaluateAndApplyDolbyVisionTunnel(VpvGuiInternal::DialogState& s,
 		if (!s.hdrVetoPreviewing)
 		{
 			s.dvTunnelHandedOff = false;
+			s.dvTunnelHandoffSignalKey = 0;
 			s.dvTunnelHandoffProbe.store(false, std::memory_order_release);
 			s.lastDvTunnelDiagnostic.clear();
 		}
 		return;
 	}
+
+	const uint64_t signalKey = BuildDolbyVisionTunnelHandoffSignalKey(captureState);
+	const DolbyVisionVsif vsif = Vpv::VideoStateMeta::GetVsif(captureState);
+	if (!s.hdrVetoPreviewing &&
+		ShouldResetDolbyVisionTunnelHandoff(s.dvTunnelHandoffSignalKey, signalKey, vsif))
+	{
+		if (s.dvTunnelHandedOff || s.dvTunnelHandoffProbe.load(std::memory_order_acquire))
+		{
+			s.dvTunnelHandedOff = false;
+			s.dvTunnelHandoffGeneration.fetch_add(1, std::memory_order_acq_rel);
+		}
+	}
+	if (!s.hdrVetoPreviewing)
+		s.dvTunnelHandoffSignalKey = signalKey;
 
 	DolbyVisionTunnelGateInput tunnelGate;
 	tunnelGate.tunnelSwitch = tunnelSwitchOn;
@@ -855,11 +875,13 @@ void EvaluateAndApplyDolbyVisionTunnel(VpvGuiInternal::DialogState& s,
 		DolbyVisionTunnelGateWouldOpen(tunnelGate);
 	if (!s.hdrVetoPreviewing)
 	{
-		if (!probeHandoff && s.dvTunnelHandoffProbe.load(std::memory_order_acquire))
+		if (!probeHandoff && (s.dvTunnelHandoffProbe.load(std::memory_order_acquire) || s.dvTunnelHandedOff))
 		{
 			s.dvTunnelHandedOff = false;
 			s.dvTunnelHandoffGeneration.fetch_add(1, std::memory_order_acq_rel);
 		}
+		if (!probeHandoff)
+			s.dvTunnelHandoffSignalKey = 0;
 		s.dvTunnelHandoffProbe.store(probeHandoff, std::memory_order_release);
 	}
 	std::string dvTunnelDiagnostic;

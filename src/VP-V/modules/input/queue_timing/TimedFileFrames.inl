@@ -328,6 +328,7 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 			meta.hasHdr10Plus = sampleHasHdr10Plus;
 			meta.hdr10Plus = sampleHdr10Plus;
 			meta.fileNominalRange = timing.fileNominalRange;
+			meta.stateTransitionBefore = m_pendingDequeuedStateTransition.exchange(false, std::memory_order_acq_rel);
 
 			// Insert metadata before push_back; track `pushed` so any subsequent throw pops the
 			// dangling queue entry before SourceBufferRelease() runs in catch.

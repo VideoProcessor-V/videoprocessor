@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <string>
 
 // VP's 50/60p frame interpolation: when the HDR optical-flow interpolator runs
@@ -73,7 +74,10 @@ namespace InterpolationPolicy
 	// Refreshes per source frame (display / source).
 	inline double Ratio(double sourceHz, double displayHz)
 	{
-		return sourceHz > 0.0 && displayHz > 0.0 ? displayHz / sourceHz : 0.0;
+		if (!(std::isfinite(sourceHz) && sourceHz > 0.0 && std::isfinite(displayHz) && displayHz > 0.0))
+			return 0.0;
+		const double q = displayHz / sourceHz;
+		return std::isfinite(q) ? q : 0.0;
 	}
 
 	// The nearest whole number n when the ratio is within the tolerance of it
@@ -82,12 +86,15 @@ namespace InterpolationPolicy
 	// 50 Hz (0.833) and 50p on 60 Hz (1.2) are not whole; 59.94p on 60 Hz is 1.
 	inline int WholeRatio(double ratio)
 	{
-		if (!(ratio > 0.0))
+		if (!(std::isfinite(ratio) && ratio > 0.0))
 			return 0;
 		const bool below = ratio < 1.0;
-		const double r = below ? 1.0 / ratio : ratio;
+		const double r = below ? (1.0 / ratio) : ratio;
+		if (!std::isfinite(r))
+			return 0;
 		const double n = std::round(r);
-		if (!(n >= 1.0) || std::abs(r - n) > kRatioTolerance * n)
+		const double maxWhole = static_cast<double>((std::numeric_limits<int>::max)());
+		if (!(n >= 1.0 && n <= maxWhole) || std::abs(r - n) > kRatioTolerance * n)
 			return 0;
 		return below && n >= 2.0 ? -static_cast<int>(n) : static_cast<int>(n);
 	}
@@ -227,7 +234,8 @@ namespace InterpolationPolicy
 			d.reason = Reason::Interlaced;
 			return d;
 		}
-		if (!(in.sourceHz > 0.0) || !(in.displayHz > 0.0)) {
+		if (!(std::isfinite(in.sourceHz) && in.sourceHz > 0.0) ||
+			!(std::isfinite(in.displayHz) && in.displayHz > 0.0)) {
 			d.reason = Reason::UnknownRates;
 			return d;
 		}

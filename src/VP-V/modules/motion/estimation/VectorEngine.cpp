@@ -3311,12 +3311,9 @@ namespace MotionAhead
 		}
 		if (st == VpSkeleton::SlotState::Claimed || st == VpSkeleton::SlotState::Writing)
 		{
-			// Derived budget: quarter of one source frame period (or reference period if unmeasured).
-			const double frameMs = (rateHz > 0.0 && std::isfinite(rateHz))
-				? (1000.0 / rateHz)
-				: MotionAhead::kSustainReferencePeriodMs;
+			// Derived budget: quarter of one valid capture frame period, capped by DelayBudget::kProcessingAllowanceMs.
 			const auto deadline = std::chrono::steady_clock::now() +
-				std::chrono::microseconds(static_cast<int64_t>(frameMs * 250.0));
+				std::chrono::microseconds(MotionAhead::ShallowAheadP1WaitBudgetUs(rateHz));
 			while (std::chrono::steady_clock::now() < deadline)
 			{
 				if (set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)

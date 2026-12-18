@@ -922,7 +922,11 @@ namespace SourceIdentity
 					{
 						haveResetClock = true;
 						resetSeq = clock.back().seq;
-						resetTimeUs = static_cast<int64_t>(std::llround(clock.back().seconds * 1e6));
+						const double rawUs = clock.back().seconds * 1e6;
+						constexpr double kMaxTimeUs = static_cast<double>((std::numeric_limits<int64_t>::max)() / 4);
+						resetTimeUs = std::isfinite(rawUs)
+							? static_cast<int64_t>(std::llround(rawUs < -kMaxTimeUs ? -kMaxTimeUs : (rawUs > kMaxTimeUs ? kMaxTimeUs : rawUs)))
+							: 0;
 					}
 					jobs.clear();
 					events.clear();
@@ -1134,7 +1138,13 @@ namespace SourceIdentity
 				snap->seq = v.seq;
 				snap->rasterW = static_cast<int32_t>(v.width);    // SID r2 L3: the delivered raster (R2 / R3 ratios)
 				snap->rasterH = static_cast<int32_t>(v.height);
-				snap->timeUs = static_cast<int64_t>(std::llround(seconds * 1e6));
+				{
+					const double rawUs = seconds * 1e6;
+					constexpr double kMaxTimeUs = static_cast<double>((std::numeric_limits<int64_t>::max)() / 4);
+					snap->timeUs = std::isfinite(rawUs)
+						? static_cast<int64_t>(std::llround(rawUs < -kMaxTimeUs ? -kMaxTimeUs : (rawUs > kMaxTimeUs ? kMaxTimeUs : rawUs)))
+						: 0;
+				}
 				snap->streamKey = key;
 				Job job;
 				job.gen = g;
@@ -2627,8 +2637,9 @@ namespace SourceIdentity
 					// the scene after it (and a deferred starvation release waits for that shot's dwell, ChainLatch N1). Rate-limited to
 					// one per minimum shot dwell since the previous shot start (a backward time step re-anchors).
 					const double minDwell = cfg.evidence.minShotDwellSec > 0.0 ? cfg.evidence.minShotDwellSec : kMinShotDwellSec;
-					const int64_t since = s.timeUs - shotStartUs;
-					if (!haveShotStart || since < 0 || static_cast<double>(since) / 1e6 >= minDwell)
+					const bool dwellMet = !haveShotStart || s.timeUs < shotStartUs ||
+						(static_cast<double>(static_cast<uint64_t>(s.timeUs) - static_cast<uint64_t>(shotStartUs)) / 1e6 >= minDwell);
+					if (dwellMet)
 					{
 						++shotId;
 						shotStartedNow = true;

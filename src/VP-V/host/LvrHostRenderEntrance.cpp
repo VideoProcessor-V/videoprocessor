@@ -269,21 +269,13 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 	if (cadenceRepeat || !vpvSource.IsValid())
 		return SceneDetectorResult{};
 
-	const double rateHz = s->SourceRateHz(state);
-	uint64_t frameDuration100ns = 0;
-	if (rateHz > 0.0)
-	{
-		frameDuration100ns = static_cast<uint64_t>(std::llround(1.0e7 / rateHz));
-	}
-	else if (state.displayMode->TimeScale() > 0)
-	{
-		frameDuration100ns = static_cast<uint64_t>(std::llround(
-			1.0e7 * state.displayMode->FrameDuration() / state.displayMode->TimeScale()));
-	}
-	else
-	{
-		frameDuration100ns = static_cast<uint64_t>(state.displayMode->FrameDuration());
-	}
+	const double rawRateHz = s->SourceRateHz(state);
+	const bool hasDisplayMode = state.displayMode != nullptr;
+	const uint64_t frameDuration100ns = FileFrameClock::ComputeSceneFrameDuration100ns(
+		rawRateHz,
+		hasDisplayMode,
+		hasDisplayMode ? state.displayMode->FrameDuration() : 0u,
+		hasDisplayMode ? state.displayMode->TimeScale() : 0u);
 
 	// U7's answer for this renderer (`s` is the extension host key) and the shared P4 record.
 	Vpv::Skeleton::SceneAnswer answer;
@@ -340,7 +332,7 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 
 	// No silent fallback: unanswered frames are shown (status line) and, past 1 s of source time at the measured rate, a Fallbacks entry.
 	sa.billSceneUnansweredRun = answer.known ? 0 : sa.billSceneUnansweredRun + 1;
-	const double persistFrames = rateHz > 0.0 ? rateHz : 1.0e7 / static_cast<double>((std::max)(uint64_t{ 1 }, frameDuration100ns));
+	const double persistFrames = FileFrameClock::ComputeSceneUnknownPersistFrames(rawRateHz, frameDuration100ns);
 	const bool persistent = static_cast<double>(sa.billSceneUnansweredRun) > persistFrames;
 	s->SyncFallback(FallbackCatalog::SceneCutU7Unknown(persistent, answer.why != nullptr ? answer.why : "scene unknown"));
 	sa.statusU7Cuts.store(sa.billSceneU7.u7Cuts, std::memory_order_relaxed);

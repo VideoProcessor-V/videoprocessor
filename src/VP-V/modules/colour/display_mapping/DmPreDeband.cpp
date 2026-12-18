@@ -207,7 +207,17 @@ namespace DmPreDeband
 			}
 		}
 		double ax0 = cx0, ay0 = cy0, ax1 = cx1, ay1 = cy1;
-		if (hasL5 && l5Left >= 0 && l5Top >= 0 && l5Right >= 0 && l5Bottom >= 0)
+		const bool trustedValid = hasTrusted && trustW == frameWidth && trustH == frameHeight &&
+			trustLeft >= 0 && trustTop >= 0 && trustRight <= frameWidth && trustBottom <= frameHeight &&
+			trustRight > trustLeft && trustBottom > trustTop;
+		if (trustedValid)
+		{
+			ax0 = (std::max)(ax0, static_cast<double>(trustLeft));
+			ay0 = (std::max)(ay0, static_cast<double>(trustTop));
+			ax1 = (std::min)(ax1, static_cast<double>(trustRight));
+			ay1 = (std::min)(ay1, static_cast<double>(trustBottom));
+		}
+		else if (hasL5 && l5Left >= 0 && l5Top >= 0 && l5Right >= 0 && l5Bottom >= 0)
 		{
 			const double lx0 = static_cast<double>(l5Left);
 			const double ly0 = static_cast<double>(l5Top);
@@ -220,14 +230,6 @@ namespace DmPreDeband
 				ax1 = (std::min)(ax1, lx1);
 				ay1 = (std::min)(ay1, ly1);
 			}
-		}
-		if (hasTrusted && trustW == frameWidth && trustH == frameHeight &&
-			trustRight > trustLeft && trustBottom > trustTop)
-		{
-			ax0 = (std::max)(ax0, static_cast<double>(trustLeft));
-			ay0 = (std::max)(ay0, static_cast<double>(trustTop));
-			ax1 = (std::min)(ax1, static_cast<double>(trustRight));
-			ay1 = (std::min)(ay1, static_cast<double>(trustBottom));
 		}
 		const double spanX = cx1 - cx0;
 		const double spanY = cy1 - cy0;

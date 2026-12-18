@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -94,7 +95,10 @@ namespace DejudderPolicy
 	// Refreshes per source frame (P_s / P_d).
 	inline double CadenceRatio(double sourceHz, double displayHz)
 	{
-		return sourceHz > 0.0 ? displayHz / sourceHz : 0.0;
+		if (!(std::isfinite(sourceHz) && sourceHz > 0.0 && std::isfinite(displayHz) && displayHz > 0.0))
+			return 0.0;
+		const double q = displayHz / sourceHz;
+		return std::isfinite(q) ? q : 0.0;
 	}
 
 	// Everything here is general (owner 2026-10-14): no source rate, display
@@ -154,8 +158,11 @@ namespace DejudderPolicy
 	// 0 when not even. Its extras sit at the exact phases k/N.
 	inline int EvenCycle(double ratio)
 	{
+		if (!std::isfinite(ratio))
+			return 0;
 		const double n = std::round(ratio);
-		return n >= 2.0 && std::abs(ratio - n) <= kCadenceTolerance ? static_cast<int>(n) : 0;
+		const double maxWhole = static_cast<double>((std::numeric_limits<int>::max)());
+		return n >= 2.0 && n <= maxWhole && std::abs(ratio - n) <= kCadenceTolerance ? static_cast<int>(n) : 0;
 	}
 	inline bool IsEvenCadence(double ratio) { return EvenCycle(ratio) != 0; }
 
@@ -198,10 +205,13 @@ namespace DejudderPolicy
 	// stops earlier when the next frame is due.
 	inline int MaxExtras(double ratio)
 	{
-		if (!(ratio > 1.0))
+		if (!(std::isfinite(ratio) && ratio > 1.0))
 			return 0;
-		const int owned = static_cast<int>(std::ceil(ratio - kCadenceTolerance));
-		return std::min(std::max(owned - 1, 0), 15);
+		const double rawOwned = std::ceil(ratio - kCadenceTolerance);
+		if (!std::isfinite(rawOwned) || !(rawOwned > 1.0))
+			return 0;
+		const int owned = rawOwned >= 16.0 ? 16 : static_cast<int>(rawOwned);
+		return owned - 1;
 	}
 
 	// The order is the order of the checks: the first that fails is the
@@ -218,7 +228,8 @@ namespace DejudderPolicy
 		if (in.smoothMotion) return Reason::SmoothMotion;
 		if (in.lowLatency) return Reason::LowLatency;
 		if (in.interlaced) return Reason::Interlaced;
-		if (!(in.sourceHz > 0.0) || !(in.displayHz > 0.0)) return Reason::UnknownRates;
+		if (!(std::isfinite(in.sourceHz) && in.sourceHz > 0.0) ||
+			!(std::isfinite(in.displayHz) && in.displayHz > 0.0)) return Reason::UnknownRates;
 		const bool extras = EffectiveStrength(in) > 0.0;
 		if (!extras && !alone)
 			return Reason::IneligibleCadence;
@@ -534,6 +545,13 @@ namespace DejudderPolicy
 	inline ExtraDecision PlanExtra(const ExtraInput& in)
 	{
 		ExtraDecision decision;
+		if (!std::isfinite(in.previousVsync) || !std::isfinite(in.displayPeriod) || !(in.displayPeriod > 0.0) ||
+			!std::isfinite(in.callbackA) || !std::isfinite(in.sourcePeriod) || !(in.sourcePeriod > 0.0) ||
+			!std::isfinite(in.latencyFloor) || !std::isfinite(in.callToCallback) || !std::isfinite(in.renderAllowance))
+		{
+			decision.stop = Stop::PastNextFrame;
+			return decision;
+		}
 		decision.targetVsync = in.previousVsync + in.displayPeriod;
 		if (in.nextFrameArrived) {
 			decision.stop = Stop::NextFrameArrived;
@@ -550,6 +568,11 @@ namespace DejudderPolicy
 			return decision;
 		}
 		decision.delta = (decision.targetVsync - in.callbackA - in.latencyFloor) / in.sourcePeriod;
+		if (!std::isfinite(decision.delta)) {
+			decision.delta = 0.0;
+			decision.stop = Stop::PastNextFrame;
+			return decision;
+		}
 		if (!(decision.delta < 1.0)) {
 			decision.stop = Stop::PastNextFrame;
 			return decision;
@@ -609,8 +632,17 @@ namespace DejudderPolicy
 		// starts over.
 		void SetSourceRate(double sourceHz)
 		{
-			const size_t frames = sourceHz > 0.0 ?
-				std::min(Capacity, std::max<size_t>(20, static_cast<size_t>(std::ceil(sourceHz * kWindowSeconds)))) : 120;
+			size_t frames = 120; // GENERAL-REF: 5 s at 24p reference window until a source rate is measured
+			if (std::isfinite(sourceHz) && sourceHz > 0.0)
+			{
+				const double rawFrames = std::ceil(sourceHz * kWindowSeconds);
+				if (!std::isfinite(rawFrames) || rawFrames >= static_cast<double>(Capacity))
+					frames = Capacity;
+				else if (rawFrames <= 20.0)
+					frames = 20;
+				else
+					frames = static_cast<size_t>(rawFrames);
+			}
 			if (frames != window) {
 				window = frames;
 				Reset();
@@ -619,9 +651,11 @@ namespace DejudderPolicy
 		size_t Window() const { return window; }
 		void Add(double value)
 		{
+			if (!std::isfinite(value))
+				return;
 			values[next] = value;
 			next = (next + 1) % window;
-			count = std::min(count + 1, window);
+			count = (std::min)(count + 1, window);
 		}
 		size_t Count() const { return count; }
 		// The minimum while few values are known; from 20 on the 5th

@@ -451,7 +451,8 @@ namespace SceneDescriptorParsers
         auto inNits = [](double v) { return std::isfinite(v) && v >= 0.0 && v <= 10000.0; };
         auto inUnit = [](double v) { return std::isfinite(v) && v >= 0.0 && v <= 1.0; };
 
-        if (!inNits(meta.targetedSystemDisplayMaximumLuminance))
+        if (!inNits(meta.targetedSystemDisplayMaximumLuminance) ||
+            (meta.toneMapping && !(meta.targetedSystemDisplayMaximumLuminance > 0.0)))
             return d;
 
         double histMaxNits = 0.0;

@@ -125,9 +125,10 @@ namespace Vpv
 
 		double SourceRateHz(double pulldownFilmHz, double displayModeRefreshHz)
 		{
-			if (pulldownFilmHz > 0.0)
+			if (std::isfinite(pulldownFilmHz) && pulldownFilmHz > 0.0)
 				return pulldownFilmHz;
-			return displayModeRefreshHz;
+			return (std::isfinite(displayModeRefreshHz) && displayModeRefreshHz > 0.0)
+				? displayModeRefreshHz : 0.0;
 		}
 
 		void RequestMotionInvalidate(MotionValidity::State& motionValidity,

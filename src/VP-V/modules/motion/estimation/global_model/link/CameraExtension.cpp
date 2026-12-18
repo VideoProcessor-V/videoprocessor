@@ -108,8 +108,8 @@ namespace Vpv
 			std::string graphProblem;                   // the camera graph was refused (visible)
 			std::string seedProblem;                    // F2: the engine has fields but no optical-flow seed (visible camera_fit)
 			uint64_t lastFieldNoted = 0;
-			CameraLink::TimingFacts timing;
-			bool haveTiming = false;
+			CameraLink::TimingFacts timing; std::weak_ptr<const VpIndicator::Indicator> timingIndicator;
+			bool haveTiming = false; VpIndicator::Stamp timingStamp{};
 			std::atomic<double> periodSeconds{ 0.0 };   // the latched source period (0 = unknown): the guide lane's nextPairSeconds
 			std::atomic<std::thread::id> renderThread{ std::thread::id() };
 			std::atomic<unsigned long long> sceneUnknown{ 0 };   // pairs described without a scene record (cut / fade unknown)
@@ -345,32 +345,32 @@ namespace Vpv
 
 			// The timing the fit latches (film lock when the cadence is locked, else the measured source rate). Relatched only when it moved
 			// by more than 1%: a relatch resets the fit's timing basis.
-			void UpdateTiming(CameraHostState& st, Resync::HostResync* resync, FrameAnalysis::Store* store, uint64_t seq)
+			void UpdateTiming(CameraHostState& st, Resync::HostResync* resync, FrameAnalysis::Store* store, const std::shared_ptr<VpIndicator::Indicator>& indicator, uint64_t seq)
 			{
+				constexpr VpIndicator::CounterMask kMask = VpIndicator::Bit(VpIndicator::kFull) | VpIndicator::Bit(VpIndicator::kTiming);
 				CameraLink::TimingFacts t;
-				if (resync)
-					t.measuredSourceHz = resync->measuredRateHz.load(std::memory_order_relaxed);
-				// C7b (CameraLink::ApplyCadenceRead): a seq-1 record not written yet / evicted (Missing, Late) holds the latched film
-				// timing; only an Ok read decides locked / unlocked; a stale epoch, an invalid group or the store off unlock.
+				if (resync) t.measuredSourceHz = resync->measuredRateHz.load(std::memory_order_relaxed);
+				const VpIndicator::Stamp curStamp = indicator ? indicator->StampOf(seq) : VpIndicator::Stamp{};
+				const bool latchedSameEra = st.haveTiming && (!indicator || (st.timingIndicator.lock() == indicator && VpIndicator::SameFor(st.timingStamp, curStamp, kMask)));
+				const bool prevSameEra = (seq > 1) && (!indicator || VpIndicator::TemporalValid(*indicator, seq - 1, seq, kMask));
 				CameraLink::CadenceRead read = CameraLink::CadenceRead::None;
 				double filmHz = 0.0;
-				if (store && seq > 1)
+				if (store && seq > 1 && prevSameEra)
 				{
 					FrameAnalysis::Record rec;
-					const FrameAnalysis::ReadStatus rs = store->Read(seq - 1, FrameAnalysis::Use::SingleFrame, FrameAnalysis::kCadence, rec);
-					read = CameraLink::CadenceReadOf(rs);
-					if (read == CameraLink::CadenceRead::Ok)
-						filmHz = rec.cadence.filmHz;
+					const FrameAnalysis::Use readUse = indicator ? FrameAnalysis::Use::SingleFrame : FrameAnalysis::Use::Temporal;
+					read = CameraLink::CadenceReadOf(store->Read(seq - 1, readUse, FrameAnalysis::kCadence, rec));
+					if (read == CameraLink::CadenceRead::Ok) filmHz = rec.cadence.filmHz;
 				}
-				CameraLink::ApplyCadenceRead(t, read, filmHz, st.haveTiming, st.timing);
-				auto moved = [](double a, double b) { return (a > 0.0) != (b > 0.0) || (a > 0.0 && std::fabs(a - b) > 0.01 * b); };
-				if (st.haveTiming && st.timing.cadenceLocked == t.cadenceLocked && !moved(st.timing.measuredSourceHz, t.measuredSourceHz) &&
+				CameraLink::ResolveEraCadenceRead(t, read, filmHz, prevSameEra, latchedSameEra, st.timing);
+				st.timingIndicator = indicator; st.timingStamp = curStamp;
+				auto moved = [](double a, double b) { const bool ap = std::isfinite(a) && a > 0.0, bp = std::isfinite(b) && b > 0.0; return ap != bp || (ap && std::fabs(a - b) > 0.01 * b); };
+				if (latchedSameEra && st.timing.cadenceLocked == t.cadenceLocked && !moved(st.timing.measuredSourceHz, t.measuredSourceHz) &&
 					!moved(st.timing.filmHz, t.filmHz))
 					return;
-				st.timing = t;
-				st.haveTiming = true;
-				const double hz = t.cadenceLocked && t.filmHz > 0.0 ? t.filmHz : t.measuredSourceHz;
-				st.periodSeconds.store(hz > 0.0 ? 1.0 / hz : 0.0, std::memory_order_relaxed);
+				st.timing = t; st.haveTiming = true;
+				const double hz = (t.cadenceLocked && std::isfinite(t.filmHz) && t.filmHz > 0.0) ? t.filmHz : t.measuredSourceHz;
+				double period = 0.0; (void)CameraLink::ValidRatePeriod(hz, period); st.periodSeconds.store(period, std::memory_order_relaxed);
 				if (st.core)
 				{
 					st.core->SetTimingFacts(t);
@@ -1014,7 +1014,7 @@ namespace Vpv
 				indicator = seal->Current();
 			if (st.fitWanted && EnsureLive(st, host, indicator))
 			{
-				UpdateTiming(st, resync, st.builtStore, seq);
+				UpdateTiming(st, resync, st.builtStore, indicator, seq);
 				// The engine's fields since the last frame (a cadence repeat has none): the seal of a frame without one is not a late fit.
 				VpMotion::IVectorEngine* engine = st.engine;
 				const uint64_t latest = engine->LatestVerifiedFieldSeq();

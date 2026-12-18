@@ -95,7 +95,8 @@ public:
 		m_signal = signal;
 		// IN-A-07: an unmeasured rate is a visible "rate assumed" fallback (the window length is unchanged).
 		// The notice is per probe: one probe's measured rate only clears the assumed line this probe raised itself.
-		const double rate = GeneralRate::NoteFallback(m_rateNotice.notice, signal.frameRate > 0, RateFallbackSite(),
+		const bool finitePositiveRate = std::isfinite(signal.frameRate) && signal.frameRate > 0.0 && signal.frameRate < 1.0e9;
+		const double rate = GeneralRate::NoteFallback(m_rateNotice.notice, finitePositiveRate, RateFallbackSite(),
 			kDefaultFrameRate) ? signal.frameRate : kDefaultFrameRate;
 		m_windowPictures = static_cast<uint64_t>((std::max)(1.0, std::ceil(rate * kHandoffSeconds - 1e-9)));
 		m_handedOff = false;
@@ -226,4 +227,38 @@ inline const char* ToString(VpvDolbyVisionTunnelFormatter::RgbContent content)
 	case VpvDolbyVisionTunnelFormatter::RgbContent::TEN_BIT: return "10-bit RGB";
 	default: return "undecided";
 	}
+}
+
+// Sweep 2C (SW2C-12): physical HDMI signal contract identity for DV tunnel hand-off so valid-to-valid RGB
+// mode switches (e.g. BT.2020 24p -> Rec.709 60p LOW8 SDR, or LowLatency -> TvLed VSIF) never inherit a
+// stale dvTunnelHandedOff latch or stale capture-probe window without bump of dvTunnelHandoffGeneration.
+inline uint64_t BuildDolbyVisionTunnelHandoffSignalKey(const VideoState* state) noexcept
+{
+	if (!state || !state->valid)
+		return 0ULL;
+	uint64_t key = (static_cast<uint64_t>(state->videoFrameEncoding) & 0xffULL) + 1ULL;
+	if (const DisplayModeSharedPtr& mode = state->displayMode)
+	{
+		key = (key * 1099511628211ULL) ^ static_cast<uint64_t>(mode->FrameWidth());
+		key = (key * 1099511628211ULL) ^ static_cast<uint64_t>(mode->FrameHeight());
+		const double hz = mode->RefreshRateHz();
+		const uint64_t milliHz = (std::isfinite(hz) && hz > 0.0 && hz < 1.0e9)
+			? static_cast<uint64_t>(std::llround(hz * 1000.0)) : 0ULL;
+		key = (key * 1099511628211ULL) ^ milliHz;
+		key = (key * 1099511628211ULL) ^ (mode->IsInterlaced() ? 1ULL : 0ULL);
+	}
+	key = (key * 1099511628211ULL) ^ static_cast<uint64_t>(state->colorspace);
+	key = (key * 1099511628211ULL) ^ (state->hdrData != nullptr ? 1ULL : 0ULL);
+	key = (key * 1099511628211ULL) ^ static_cast<uint64_t>(Vpv::VideoStateMeta::GetVsif(state));
+	return key == 0ULL ? 1ULL : key;
+}
+
+inline bool ShouldResetDolbyVisionTunnelHandoff(
+	uint64_t previousSignalKey,
+	uint64_t currentSignalKey,
+	DolbyVisionVsif vsif) noexcept
+{
+	if (vsif == DolbyVisionVsif::TvLed)
+		return true;
+	return previousSignalKey != 0ULL && currentSignalKey != previousSignalKey;
 }

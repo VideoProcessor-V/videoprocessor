@@ -327,6 +327,7 @@ void VpvHostAccess::OnQueueFlush(
 	rs.m_hasPendingIngressMeta = false;
 	rs.ClearPendingHdr10Plus();
 	rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
+	rs.m_pendingDequeuedStateTransition.store(false, std::memory_order_release);
 	rs.m_dequeuedCadenceRepeatInFlight = false;
 	rs.m_dequeuedRenderInFlight = false;
 	rs.m_dequeuedRenderStartQpc = 0;
@@ -409,6 +410,26 @@ void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFram
 }
 
 // VPV-GATED
+namespace
+{
+	void ArmRenderSourceTransitionReset(VpvHostAccess::ImplState& s)
+	{
+		{
+			std::lock_guard<std::mutex> lock(s.ingressStatusMutex);
+			s.sceneDescriptor = {};
+			s.sceneDescriptorObserved = false;
+		}
+		s.lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
+		s.lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> guard(s.llPaceMutex);
+			s.llPaceAnchor = VpvHostAccess::ImplState::LowLatencyPaceAnchor{};
+		}
+		s.hdr10PlusResetPending.store(true, std::memory_order_release);
+		s.grainSeparationHost.ForgetHistory(&s);
+	}
+}
+
 void VpvHostAccess::OnStateAccepted(
 	LibplaceboVideoRenderer& r,
 	bool materialSourceTransition)
@@ -431,14 +452,8 @@ void VpvHostAccess::OnStateAccepted(
 		rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
 		rs.ClearPendingHdr10Plus();
 		rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
-		s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
-		s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
-		{
-			std::lock_guard<std::mutex> guard(s->llPaceMutex);
-			s->llPaceAnchor = ImplState::LowLatencyPaceAnchor{};
-		}
-		s->hdr10PlusResetPending.store(true, std::memory_order_release);
-		s->grainSeparationHost.ForgetHistory(s);
+		rs.m_pendingDequeuedStateTransition.store(true, std::memory_order_release);
+		ArmRenderSourceTransitionReset(*s);
 		RendererExtension::NotifyLifecycle(
 			RendererExtension::Lifecycle::StateAccepted,
 			s,
@@ -577,6 +592,7 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 	}
 	meta.callbackQpc = queued.callbackQpc;
 	meta.hasHdr10Plus = rs.ConsumePendingHdr10Plus(meta.hdr10Plus);
+	meta.stateTransitionBefore = rs.m_pendingDequeuedStateTransition.exchange(false, std::memory_order_acq_rel);
 
 	// D2 #2: detect any frames Bill's overflow loop evicted from r.m_frameQueue under m_queueMutex
 	// between DecideIngress and OnFrameEnqueued, merge each evicted frame's gap metadata into its
@@ -662,10 +678,12 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 				}
 				succMeta.gapBefore = merged.gapBefore;
 				succMeta.gapFrames = merged.gapFrames;
+				succMeta.stateTransitionBefore = succMeta.stateTransitionBefore || droppedMeta.stateTransitionBefore;
 				overflowSuccessorSeq = succSeq;
 			}
 			else
 			{
+				meta.stateTransitionBefore = meta.stateTransitionBefore || droppedMeta.stateTransitionBefore;
 				const VpQueueRules::GapState nextGap{ meta.gapBefore, meta.gapFrames };
 				const bool nextNoFill = meta.gapBefore && meta.gapFrames == 0;
 				const VpQueueRules::GapState merged =
@@ -1250,10 +1268,14 @@ void VpvHostAccess::OnFrameDequeued(
 					int64_t arrival, const VideoFrame& f) -> double {
 					if ((filmHz > 0.0 || isFileFrame) && arrival > 0 && qpcKnown)
 						return static_cast<double>(arrival) / static_cast<double>(qpcFrequencyPair.QuadPart);
-					if (r.m_timingClock && r.m_timingClock->TimingClockTicksPerSecond() > 0)
+					double hwSec = 0.0;
+					if (r.m_timingClock && CaptureTimestampGap::TryHardwareTimestampSeconds(
+						static_cast<long long>(f.GetTimingTimestamp()),
+						static_cast<long long>(TIMING_CLOCK_TIME_INVALID),
+						static_cast<long long>(r.m_timingClock->TimingClockTicksPerSecond()),
+						hwSec))
 					{
-						return static_cast<double>(f.GetTimingTimestamp()) /
-							static_cast<double>(r.m_timingClock->TimingClockTicksPerSecond());
+						return hwSec;
 					}
 					return pairRateHz > 0.0 ? static_cast<double>(seq) / pairRateHz : 0.0;
 				};
@@ -1367,10 +1389,14 @@ void VpvHostAccess::OnFrameDequeued(
 					double fallbackRateHz) -> double {
 					if (m && (m->filmHz > 0.0 || m->fileFrame) && m->arrivalQpc > 0 && qpcKnownAfter)
 						return static_cast<double>(m->arrivalQpc) / static_cast<double>(qpcFrequencyAfter.QuadPart);
-					if (r.m_timingClock && r.m_timingClock->TimingClockTicksPerSecond() > 0)
+					double hwSec = 0.0;
+					if (r.m_timingClock && CaptureTimestampGap::TryHardwareTimestampSeconds(
+						static_cast<long long>(q.frame.GetTimingTimestamp()),
+						static_cast<long long>(TIMING_CLOCK_TIME_INVALID),
+						static_cast<long long>(r.m_timingClock->TimingClockTicksPerSecond()),
+						hwSec))
 					{
-						return static_cast<double>(q.frame.GetTimingTimestamp()) /
-							static_cast<double>(r.m_timingClock->TimingClockTicksPerSecond());
+						return hwSec;
 					}
 					return fallbackRateHz > 0.0 ? static_cast<double>(q.sourceSequence) / fallbackRateHz : 0.0;
 				};
@@ -1563,9 +1589,15 @@ void VpvHostAccess::OnFrameDequeued(
 		}
 		if (s->motionLastStateReset.exchange(false, std::memory_order_acq_rel))
 			rs.m_motionLastState = nullptr;
-		if (rs.m_motionLastState && state &&
+		const bool formatChanged = rs.m_motionLastState && state &&
 			rs.m_motionLastState->valid && state->valid &&
-			!VpvLvrUtil::SameDejudderVideoState(rs.m_motionLastState, state))
+			!VpvLvrUtil::SameDejudderVideoState(rs.m_motionLastState, state);
+		if (!isRepeatDequeueOfSameFrame && VpvLvrUtil::DequeuedSourceTransitionBoundary(
+			dequeuedMeta.stateTransitionBefore, rs.m_motionLastState, state))
+		{
+			ArmRenderSourceTransitionReset(*s);
+		}
+		if (formatChanged)
 		{
 			RendererExtension::NotifyQueue(RendererExtension::QueueEvent::FormatChange, s);
 		}
@@ -1807,6 +1839,7 @@ void VpvHostAccess::PlanOutputs(
 	s->dvStage.OnTunnelState(dvTunnelActive, convertedPayload ? &dvPlanMeta : nullptr, dv12BitContainer);
 
 	double rawPts = 0.0;
+	bool hasHardwarePts = false;
 	LARGE_INTEGER qpcFreqFile{};
 	if (rs.m_currentFrameMeta.fileFrame && rs.m_currentFrameMeta.arrivalQpc > 0 &&
 		QueryPerformanceFrequency(&qpcFreqFile) && qpcFreqFile.QuadPart > 0)
@@ -1814,10 +1847,13 @@ void VpvHostAccess::PlanOutputs(
 		rawPts = static_cast<double>(rs.m_currentFrameMeta.arrivalQpc) /
 			static_cast<double>(qpcFreqFile.QuadPart);
 	}
-	else if (r.m_timingClock && r.m_timingClock->TimingClockTicksPerSecond() > 0)
+	else if (r.m_timingClock && CaptureTimestampGap::TryHardwareTimestampSeconds(
+		static_cast<long long>(frame.GetTimingTimestamp()),
+		static_cast<long long>(TIMING_CLOCK_TIME_INVALID),
+		static_cast<long long>(r.m_timingClock->TimingClockTicksPerSecond()),
+		rawPts))
 	{
-		rawPts = static_cast<double>(frame.GetTimingTimestamp()) /
-			static_cast<double>(r.m_timingClock->TimingClockTicksPerSecond());
+		hasHardwarePts = true;
 	}
 	else if (effectiveCaptureHz > 0.0)
 	{
@@ -1883,21 +1919,15 @@ void VpvHostAccess::PlanOutputs(
 			llin.hasArrivalTime = hasArrivalQpc;
 			llin.arrivalTimeSeconds = arrivalSec;
 		}
-		else if (hasArrivalQpc)
-		{
-			if (!s->llHasPtsToQpcOffset)
-			{
-				s->llPtsToQpcOffsetSec = arrivalSec - rawPts;
-				s->llHasPtsToQpcOffset = true;
-			}
-			llin.sourceTimeSeconds = rawPts + s->llPtsToQpcOffsetSec;
-			llin.hasArrivalTime = true;
-			llin.arrivalTimeSeconds = arrivalSec;
-		}
 		else
 		{
-			llin.sourceTimeSeconds = rawPts;
-			llin.hasArrivalTime = false;
+			const CaptureTimestampGap::LowLatencyPtsMapping mapped =
+				CaptureTimestampGap::MapCapturePtsToQpcEpoch(
+					hasHardwarePts, rawPts, hasArrivalQpc, arrivalSec,
+					s->llHasPtsToQpcOffset, s->llPtsToQpcOffsetSec);
+			llin.sourceTimeSeconds = mapped.sourceTimeSeconds;
+			llin.hasArrivalTime = mapped.hasArrivalTime;
+			llin.arrivalTimeSeconds = mapped.arrivalTimeSeconds;
 		}
 		llin.sourceRateHz = contentHz;
 		llin.displayRateHz = s->TimelineDisplayHz();
@@ -1911,7 +1941,7 @@ void VpvHostAccess::PlanOutputs(
 			const double ticksPerSec = (r.m_timingClock && r.m_timingClock->TimingClockTicksPerSecond() > 0)
 				? static_cast<double>(r.m_timingClock->TimingClockTicksPerSecond())
 				: 0.0;
-			if (dec.valid && hasArrivalQpc && ticksPerSec > 0.0 && !rs.m_currentFrameMeta.fileFrame && s->llHasPtsToQpcOffset)
+			if (dec.valid && hasArrivalQpc && hasHardwarePts && ticksPerSec > 0.0 && !rs.m_currentFrameMeta.fileFrame && s->llHasPtsToQpcOffset)
 			{
 				nextAnchor.valid = true;
 				nextAnchor.anchorSourceQpcSec = llin.sourceTimeSeconds;
@@ -2237,6 +2267,7 @@ void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
 	rs.ClearPendingHdr10Plus();
 	rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
+	rs.m_pendingDequeuedStateTransition.store(false, std::memory_order_release);
 	{
 		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
 		rs.m_dequeuedCadenceRepeatInFlight = false;
@@ -2274,6 +2305,7 @@ void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
 	rs.ClearPendingHdr10Plus();
 	rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
+	rs.m_pendingDequeuedStateTransition.store(false, std::memory_order_release);
 	{
 		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
 		rs.m_dequeuedCadenceRepeatInFlight = false;

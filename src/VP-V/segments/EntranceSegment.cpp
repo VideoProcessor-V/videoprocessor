@@ -102,6 +102,7 @@ namespace EntranceSegment
 			return raw;
 		pl_frame out = e.frame;
 		out.color = raw.color;
+		out.repr.dovi = raw.repr.dovi;
 		const double sx = static_cast<double>(e.frame.planes[0].texture->params.w) / e.rawW;
 		const double sy = static_cast<double>(e.frame.planes[0].texture->params.h) / e.rawH;
 		out.crop.x0 = static_cast<float>(e.frame.crop.x0 + (raw.crop.x0 - e.rawCrop.x0) * sx);

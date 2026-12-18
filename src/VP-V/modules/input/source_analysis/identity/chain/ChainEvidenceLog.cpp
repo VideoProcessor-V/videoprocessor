@@ -831,7 +831,12 @@ namespace SourceIdentity
 		void EvidenceLog::AccumulateSegment(const LogEval& e)
 		{
 			Segment& g = seg_;
-			const int64_t dt = e.timeUs - g.endUs;
+			const uint64_t rawDt = e.timeUs > g.endUs
+				? (static_cast<uint64_t>(e.timeUs) - static_cast<uint64_t>(g.endUs))
+				: 0ull;
+			const int64_t dt = rawDt <= static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())
+				? static_cast<int64_t>(rawDt)
+				: (std::numeric_limits<int64_t>::max)();
 			g.endUs = e.timeUs;
 			g.lastSeq = e.seq;
 			++g.evals;
@@ -1018,13 +1023,21 @@ namespace SourceIdentity
 			if (e.axis[0].informative || e.axis[1].informative)
 				++aggInformative_;
 			aggCostSum_ += e.costMs;
-			if (e.timeUs - lastAggUs_ < s_.aggregateEveryUs)
+			const uint64_t aggSpanUs = e.timeUs > lastAggUs_
+				? (static_cast<uint64_t>(e.timeUs) - static_cast<uint64_t>(lastAggUs_))
+				: 0ull;
+			if (s_.aggregateEveryUs > 0 && aggSpanUs < static_cast<uint64_t>(s_.aggregateEveryUs))
 				return;
+			if (s_.aggregateEveryUs <= 0 && e.timeUs < lastAggUs_)
+				return;
+			const int64_t windowUs = aggSpanUs <= static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())
+				? static_cast<int64_t>(aggSpanUs)
+				: (std::numeric_limits<int64_t>::max)();
 			Json j;
 			j.Obj();
 			j.Key("t").Str("agg");
 			j.Key("srcUs").Int(e.timeUs);
-			j.Key("windowUs").Int(e.timeUs - lastAggUs_);
+			j.Key("windowUs").Int(windowUs);
 			j.Key("era").UInt(e.streamKey);
 			j.Key("evals").UInt(aggEvals_);
 			j.Key("informative").UInt(aggInformative_);
@@ -1153,7 +1166,11 @@ namespace SourceIdentity
 				{
 					if (holdSinceUs_[a] < 0)
 						holdSinceUs_[a] = e.timeUs;
-					if (!holdRaised_[a] && e.timeUs - holdSinceUs_[a] > s_.holdTriggerUs)
+					const uint64_t holdSpanUs = e.timeUs > holdSinceUs_[a]
+						? (static_cast<uint64_t>(e.timeUs) - static_cast<uint64_t>(holdSinceUs_[a]))
+						: 0ull;
+					const uint64_t holdTrigger = s_.holdTriggerUs > 0 ? static_cast<uint64_t>(s_.holdTriggerUs) : 0ull;
+					if (!holdRaised_[a] && holdSpanUs > holdTrigger)
 					{
 						hold = true;
 						holdRaised_[a] = true;
@@ -1170,7 +1187,10 @@ namespace SourceIdentity
 			// The power window: unseen in more than powerUnseenShare of the probes over powerWindowUs.
 			bool power = false;
 			{
-				const int64_t cutoff = e.timeUs - s_.powerWindowUs;
+				const int64_t powerWin = s_.powerWindowUs > 0 ? s_.powerWindowUs : 0;
+				const int64_t cutoff = (e.timeUs < (std::numeric_limits<int64_t>::min)() + powerWin)
+					? (std::numeric_limits<int64_t>::min)()
+					: (e.timeUs - powerWin);
 				while (probes_.size() >= 2 && probes_[1].timeUs <= cutoff)
 					probes_.erase(probes_.begin());
 				if (!probes_.empty() && probes_.front().timeUs <= cutoff)

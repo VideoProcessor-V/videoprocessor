@@ -100,6 +100,8 @@ struct DialogState
 	DolbyVisionTunnelHandoffProbe dvTunnelHandoffCaptureProbe;
 	uint64_t dvTunnelHandoffCaptureGeneration = 0;
 	bool dvTunnelHandoffCaptureActive = false;
+	uint64_t dvTunnelHandoffSignalKey = 0;
+	uint64_t dvTunnelHandoffCaptureSignalKey = 0;
 	const void* dvTunnelTakeBackRenderer = nullptr;
 	uint64_t dvTunnelTakeBackHeldFrames = 0;
 	std::string dvTunnelHandoffReason;

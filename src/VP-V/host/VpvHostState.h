@@ -283,6 +283,18 @@ namespace VpvLvrUtil
 		return *a->displayMode == *b->displayMode;
 	}
 
+	inline bool DequeuedSourceTransitionBoundary(
+		bool metaStateTransitionBefore,
+		const VideoStateComPtr& lastDequeuedState,
+		const VideoStateComPtr& currentState)
+	{
+		const bool lastValid = lastDequeuedState && lastDequeuedState->valid;
+		const bool curValid = currentState && currentState->valid;
+		const bool same = lastValid && curValid && SameDejudderVideoState(lastDequeuedState, currentState);
+		return CaptureTimestampGap::DequeuedSourceTransitionBoundary(
+			metaStateTransitionBefore, lastValid, curValid, same);
+	}
+
 	inline double MonitorDisplayConfigHz(HWND window)
 	{
 		const auto fn = VpvHostBridgeStore::LvrHooks().monitorDisplayConfigHz;
@@ -308,6 +320,7 @@ struct VpvQueuedFrameMeta
 	int64_t filePresentationQpc = 0;
 	bool filePaused = false;
 	bool fileMotionOff = false;
+	bool stateTransitionBefore = false;
 	bool fileDiscontinuity = false;
 	uint8_t fileNominalRange = 0;
 	bool hasHdr10Plus = false;
@@ -1523,6 +1536,9 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	Hdr10PlusMetadata m_pendingHdr10Plus;
 	// Wave B (T-A3): pending immediate frame drop when Competitive 0-frame queue was momentarily empty at PlanOutputs.
 	std::atomic<bool> m_pendingLowLatencyDrop{ false };
+	// Sweep 2C (SW2C-03): marks the first frame enqueued after an in-place OnStateAccepted source transition
+	// so render-thread HDR10+/low-latency/grain/scene resets fire at the exact dequeued transition boundary.
+	std::atomic<bool> m_pendingDequeuedStateTransition{ false };
 	// Narrow test-only cadence-repeat injection counter (default 0; reset on flush/teardown).
 	std::atomic<uint32_t> m_testInjectCadenceRepeats{ 0 };
 	// Half-2 cadence-repeat excursion guard (guarded by r.m_queueMutex): true while the frame

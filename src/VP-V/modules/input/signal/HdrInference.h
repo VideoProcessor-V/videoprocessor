@@ -133,6 +133,16 @@ struct HdrInferenceUpdate
 	bool effectiveChanged = false;  // IsInferredPq() changed
 };
 
+// Sweep 2C (SW2C-16): true when an HdrInferenceTracker update newly transitions into active InferredPq,
+// including immediate Suspended -> InferredPq resumption (HdrInferenceEvent::NewEpoch + effectiveChanged)
+// after an HDMI signal-loss gap < resumeWindowMs.
+inline bool IsNewlyInferredPqEvent(HdrInferenceEvent eventCode, bool effectiveChanged, bool isInferredPq) noexcept
+{
+	if (eventCode == HdrInferenceEvent::Inferred)
+		return true;
+	return eventCode == HdrInferenceEvent::NewEpoch && effectiveChanged && isInferredPq;
+}
+
 class HdrInferenceTracker
 {
 public:

@@ -218,18 +218,21 @@ HdrInferenceUpdate HdrInferenceTracker::OnSignal(
 		return update;
 	}
 
+	const uint64_t colorKey = HdrColorimetryKey(signal);
+
 	if (m_state == HdrInferenceState::Suspended)
 	{
 		if (nowMs < m_suspendedSinceMs || nowMs - m_suspendedSinceMs < m_options.resumeWindowMs)   // GEM-010
 		{
 			// Bug hunt 37 S1: the signal is back and eligible within the window. A new epoch
-			// (as a valid-to-valid mode change) that stays PQ, with fresh veto evidence.
+			// (as a valid-to-valid mode change) that stays PQ when colorimetry matches or LLDV VSIF is asserted.
 			// HI-2: a suspended SDR veto resumes the same way, but only with the same colorimetry.
 			const bool wasVeto = m_suspendedFrom == HdrInferenceState::VetoedSdr;
-			const bool sameColor = HdrColorimetryKey(signal) == m_colorKey;
-			if (!wasVeto || sameColor)
+			const bool sameColor = colorKey == m_colorKey;
+			const bool canResume = wasVeto ? sameColor : (sameColor || signal.lldvIndicated);
+			if (canResume)
 			{
-				StartEpoch(nowMs, signal.signalKey, HdrColorimetryKey(signal));
+				StartEpoch(nowMs, signal.signalKey, colorKey);
 				m_state = wasVeto ? HdrInferenceState::VetoedSdr : HdrInferenceState::InferredPq;
 				m_reason = wasVeto ? "SDR veto kept (resumed after a signal gap, same colorimetry)"
 					: "inferred (resumed after a signal gap)";
@@ -239,12 +242,12 @@ HdrInferenceUpdate HdrInferenceTracker::OnSignal(
 				return update;
 			}
 		}
-		m_state = HdrInferenceState::NotEligible;   // too late (or the veto's colorimetry changed): stabilise from scratch below
+		m_state = HdrInferenceState::NotEligible;   // too late (or colorimetry changed): stabilise from scratch below
 	}
 
 	if (!IsCandidate())
 	{
-		StartEpoch(nowMs, signal.signalKey, HdrColorimetryKey(signal));
+		StartEpoch(nowMs, signal.signalKey, colorKey);
 		m_state = HdrInferenceState::Waiting;
 		m_reason = "stabilising";
 		update.event = HdrInferenceEvent::CandidateSeen;
@@ -252,18 +255,16 @@ HdrInferenceUpdate HdrInferenceTracker::OnSignal(
 	}
 
 	// Bill's original heuristic has no signal epochs: a mode change while still a candidate keeps it.
-	if (!m_options.originalHeuristic && signal.signalKey != m_signalKey)
+	// Sweep 2C (SW2C-05): start a new epoch on in-place colorimetry/VSIF changes even when signalKey is unchanged.
+	if (!m_options.originalHeuristic && (signal.signalKey != m_signalKey || colorKey != m_colorKey))
 	{
-		// Mode/rate/format change while still eligible: a new epoch. A PQ
-		// epoch stays PQ (no flicker through SDR); a vetoed or still waiting
-		// epoch stabilises again before PQ is inferred.
-		// HI-2: a vetoed epoch whose colorimetry is unchanged keeps its veto (the picture is the same kind of SDR).
 		const HdrInferenceState previous = m_state;
-		const uint64_t colorKey = HdrColorimetryKey(signal);
-		const bool vetoKept = previous == HdrInferenceState::VetoedSdr && colorKey == m_colorKey;
+		const bool sameColor = colorKey == m_colorKey;
+		const bool pqKept = previous == HdrInferenceState::InferredPq && (sameColor || signal.lldvIndicated);
+		const bool vetoKept = previous == HdrInferenceState::VetoedSdr && sameColor;
 		StartEpoch(nowMs, signal.signalKey, colorKey);
 		update.event = HdrInferenceEvent::NewEpoch;
-		if (previous == HdrInferenceState::InferredPq)
+		if (pqKept)
 		{
 			m_state = HdrInferenceState::InferredPq;
 			m_reason = "inferred (new epoch)";
@@ -277,6 +278,7 @@ HdrInferenceUpdate HdrInferenceTracker::OnSignal(
 		{
 			m_state = HdrInferenceState::Waiting;
 			m_reason = "stabilising";
+			update.effectiveChanged = previous == HdrInferenceState::InferredPq;
 		}
 		return update;
 	}

@@ -120,7 +120,10 @@ namespace SourceIdentity
 						v[k] = y[k] - mean;
 					int ph[33];
 					for (int q = 2; q <= s_.qMax; ++q)
-						ph[q] = (origin_ + 3) % q;   // phase class of sample k = 3; advanced by 1 per sample (no division in the loop)
+					{
+						const int rem = static_cast<int>((static_cast<int64_t>(origin_) + 3) % static_cast<int64_t>(q));
+						ph[q] = rem < 0 ? rem + q : rem;   // phase class of sample k = 3; Euclidean remainder in [0, q - 1]
+					}
 					for (int k = 3; k <= ls.length - 3; ++k)
 					{
 						const double f[kTaps] = { v[k - 3], v[k - 2], v[k - 1], v[k + 1], v[k + 2] };

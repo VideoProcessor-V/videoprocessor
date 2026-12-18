@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <cstring>
 
@@ -90,23 +91,36 @@ namespace CameraLink
 	GuidanceOutcome ParseGuidanceCounts(const float c[4], uint32_t narrowBlocksPlanned, uint32_t e1EligibleBlocks)
 	{
 		GuidanceOutcome o;
+		if (c == nullptr)
+			return o;
+		constexpr uint32_t kU32Max = (std::numeric_limits<uint32_t>::max)();
+		constexpr double kU32MaxD = static_cast<double>(kU32Max);
+		auto satAdd = [](uint32_t a, uint32_t b) noexcept -> uint32_t {
+			return (b > kU32Max - a) ? kU32Max : (a + b);
+		};
+		auto toCount = [](float v) noexcept -> uint32_t {
+			const double rounded = static_cast<double>(v) + 0.5;
+			if (!(rounded >= 0.0))
+				return 0u;
+			return rounded >= kU32MaxD ? kU32Max : static_cast<uint32_t>(rounded);
+		};
 		for (int i = 0; i < 2; ++i)
-			if (c[i] >= 0.0f)
+			if (std::isfinite(c[i]) && c[i] >= 0.0f)
 			{
 				o.valid = true;
-				o.narrowPlanned += narrowBlocksPlanned;
-				o.narrowAccepted += static_cast<uint32_t>(c[i] + 0.5f);
+				o.narrowPlanned = satAdd(o.narrowPlanned, narrowBlocksPlanned);
+				o.narrowAccepted = satAdd(o.narrowAccepted, toCount(c[i]));
 			}
 		for (int i = 2; i < 4; ++i)
-			if (c[i] >= 0.0f)
+			if (std::isfinite(c[i]) && c[i] >= 0.0f)
 			{
 				o.valid = true;
-				o.e1Eligible += e1EligibleBlocks;
-				o.e1Accepted += static_cast<uint32_t>(c[i] + 0.5f);
+				o.e1Eligible = satAdd(o.e1Eligible, e1EligibleBlocks);
+				o.e1Accepted = satAdd(o.e1Accepted, toCount(c[i]));
 			}
 		const uint32_t nFail = o.narrowPlanned > o.narrowAccepted ? o.narrowPlanned - o.narrowAccepted : 0u;
 		const uint32_t eFail = o.e1Eligible > o.e1Accepted ? o.e1Eligible - o.e1Accepted : 0u;
-		o.escalated = nFail + eFail;
+		o.escalated = satAdd(nFail, eFail);
 		return o;
 	}
 

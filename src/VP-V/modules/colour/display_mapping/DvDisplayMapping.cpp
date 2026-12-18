@@ -1529,24 +1529,26 @@ namespace Hdr10PlusCurve
 		const double displayPeakNits = toNits(params->output_scaling, params->output_max);
 
 		SceneHdr10PlusOotf ootf;
-		const bool hasOotf = params->hdr.ootf.target_luma > 0.0f ||
+		const bool hasOotf = !(params->hdr.ootf.target_luma == 0.0f) ||
 			params->hdr.ootf.num_anchors > 0 ||
-			params->hdr.ootf.knee_x > 0.0f || params->hdr.ootf.knee_y > 0.0f;
+			!(params->hdr.ootf.knee_x == 0.0f) || !(params->hdr.ootf.knee_y == 0.0f);
 		if (hasOotf)
 		{
 			ootf.present = true;
 			ootf.targetLuma = params->hdr.ootf.target_luma;
 			ootf.kneeX = params->hdr.ootf.knee_x;
 			ootf.kneeY = params->hdr.ootf.knee_y;
-			const uint8_t n = params->hdr.ootf.num_anchors <= SceneHdr10PlusOotf::kMaxAnchors
+			ootf.numAnchors = params->hdr.ootf.num_anchors;
+			const uint8_t copyCount = params->hdr.ootf.num_anchors <= SceneHdr10PlusOotf::kMaxAnchors
 				? params->hdr.ootf.num_anchors : SceneHdr10PlusOotf::kMaxAnchors;
-			ootf.numAnchors = n;
-			ootf.monotonic = !(ootf.kneeX == 0.0f && ootf.kneeY > 0.0f) &&
+			ootf.monotonic = ootf.numAnchors <= SceneHdr10PlusOotf::kMaxAnchors &&
+				!(ootf.kneeX == 0.0f && ootf.kneeY > 0.0f) &&
 				!(ootf.kneeX >= 1.0f && ootf.kneeY < 1.0f);
-			for (uint8_t i = 0; i < n; ++i)
+			for (uint8_t i = 0; i < copyCount; ++i)
 			{
 				ootf.anchors[i] = params->hdr.ootf.anchors[i];
-				if (i > 0 && ootf.anchors[i] < ootf.anchors[i - 1])
+				if (!std::isfinite(ootf.anchors[i]) || ootf.anchors[i] < 0.0f || ootf.anchors[i] > 1.0f ||
+					(i > 0 && ootf.anchors[i] < ootf.anchors[i - 1]))
 					ootf.monotonic = false;
 			}
 		}
@@ -2108,8 +2110,9 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 	// CF1-FIN SHOULD A: a DV picture whose VP display mapping (the trims or the Dolby-style curve) wants to run: both stop
 	// with libplacebo's LUT before them, so calibration_lut_stage auto takes the VP stage for them (from the next frame).
 	m_dmWantsLutAfter = dvTonePicture && (trimsEffective || dvToneDolby);
-	const bool hdrSource = pl_color_space_is_hdr(&renderImage.color);
-	const bool hdr10PlusEnabledOnSource = !dvTonePicture && hdrSource && f.hdr10PlusEnabled && f.colourStageRuns;
+	// Sweep 2C (SW2C-11): SMPTE ST 2094-40 (HDR10+) applies strictly to SMPTE ST 2084 PQ sources, never ITU-R BT.2100 HLG.
+	const bool pqHdrSource = renderImage.color.transfer == PL_COLOR_TRC_PQ;
+	const bool hdr10PlusEnabledOnSource = !dvTonePicture && pqHdrSource && f.hdr10PlusEnabled && f.colourStageRuns;
 	const bool hdr10PlusDynamic = hdr10PlusEnabledOnSource &&
 		f.scene != nullptr && f.scene->source == SceneMetadataSource::Hdr10Plus;
 	const bool hdr10PlusDtmEpisode = hdr10PlusEnabledOnSource &&

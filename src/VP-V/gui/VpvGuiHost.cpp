@@ -1200,7 +1200,31 @@ struct VpvGuiHost::Detail
 	static void OnCardState(CVideoProcessorDlg& dlg, const CaptureDeviceCardState& cardState)
 	{
 		if (const auto state = VpvGuiInternal::FindState(&dlg))
+		{
+			const bool depthChanged = state->captureInputBitDepth != cardState.inputBitDepth;
 			state->captureInputBitDepth = cardState.inputBitDepth;
+			if (depthChanged && !state->dvTunnelOriginalPathway.load(std::memory_order_acquire))
+			{
+				const bool hdrBefore = state->hdrInferredApplied;
+				bool stateAdjusted = false;
+				const auto hdrCtx = BuildHdrContext(dlg, *state);
+				bool effectiveChanged = false;
+				const int eventCode = VpvGui::RefreshNewLldvCandidateEvent(*state, hdrCtx, &effectiveChanged);
+				const bool newlyInferred =
+					IsNewlyInferredPqEvent(
+						static_cast<HdrInferenceEvent>(eventCode), effectiveChanged, state->hdrInference.IsInferredPq()) &&
+					VpvGui::HdrModesPermitInference(*state, hdrCtx);
+				ReconcileHdrInferenceAndTunnel(dlg, *state, false, newlyInferred, &stateAdjusted);
+				if (state->hdrInferredApplied != hdrBefore)
+					RefreshProfilesForRuleVariables(dlg, *state, "hdr-inferred");
+				else if (stateAdjusted)
+				{
+					dlg.RefreshUnifiedProfilesForRuleContext("hdr-tunnel-reconcile");
+					const auto liveRenderer = LoadLiveRenderer(dlg);
+					SyncQueueDelayBudget(dlg, *state, liveRenderer.get());
+				}
+			}
+		}
 		DialogTelemetry::RecordRawCardState(cardState);
 	}
 
@@ -1779,9 +1803,8 @@ struct VpvGuiHost::Detail
 				bool effectiveChanged = false;
 				const int eventCode = VpvGui::RefreshNewLldvCandidateEvent(*state, hdrCtx, &effectiveChanged);
 				const bool newlyInferred =
-					(eventCode == static_cast<int>(HdrInferenceEvent::Inferred) ||
-					 (eventCode == static_cast<int>(HdrInferenceEvent::NewEpoch) &&
-					  effectiveChanged && state->hdrInference.IsInferredPq())) &&
+					IsNewlyInferredPqEvent(
+						static_cast<HdrInferenceEvent>(eventCode), effectiveChanged, state->hdrInference.IsInferredPq()) &&
 					VpvGui::HdrModesPermitInference(*state, hdrCtx);
 				ReconcileHdrInferenceAndTunnel(*dlg, *state, false, newlyInferred, &stateAdjusted);
 				if (state->hdrInferredApplied != hdrBefore)

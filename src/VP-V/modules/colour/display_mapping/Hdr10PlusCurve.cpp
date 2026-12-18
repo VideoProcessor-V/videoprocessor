@@ -96,11 +96,12 @@ namespace Hdr10PlusCurve
 			const double slope = (c.kneeX > 0.0 && c.kneeY < 1.0)
 				? ((c.kneeY / c.kneeX) * ((1.0 - c.kneeX) / (1.0 - c.kneeY))) : 1.0;
 			constexpr int kMaxDegree = static_cast<int>(SceneHdr10PlusOotf::kMaxAnchors) + 1;
-			int degree = static_cast<int>(std::ceil(slope));
-			if (degree < 2)
-				degree = 2;
-			if (degree > kMaxDegree)
-				degree = kMaxDegree;
+			const double ceilSlope = std::isfinite(slope) ? std::ceil(slope) : 2.0;
+			const int degree = !(ceilSlope > 2.0)
+				? 2
+				: (ceilSlope < static_cast<double>(kMaxDegree)
+					? static_cast<int>(ceilSlope)
+					: kMaxDegree);
 
 			c.numAnchors = static_cast<uint8_t>(degree - 1);
 			c.anchors[0] = BezierIntercept(degree, c.kneeX, c.kneeY);
@@ -486,14 +487,28 @@ namespace Hdr10PlusCurve
 
 	double LutInterpolationError(const Curve& curve, size_t size)
 	{
-		if (curve.identity || size < 2 || !(curve.sMax > curve.sMin))
+		if (curve.identity || size < 2 ||
+			!std::isfinite(curve.sMin) || !std::isfinite(curve.sMax) ||
+			!std::isfinite(curve.tMin) || !std::isfinite(curve.tMax) ||
+			!(curve.sMax > curve.sMin))
+			return 0.0;
+		const double span = curve.sMax - curve.sMin;
+		if (!std::isfinite(span) || !(span > 0.0))
 			return 0.0;
 		std::vector<double> lut(size);
-		const double span = curve.sMax - curve.sMin;
 		for (size_t i = 0; i < size; ++i)
+		{
 			lut[i] = curve.MapPq(curve.sMin + span * static_cast<double>(i) / static_cast<double>(size - 1));
-		const long first = static_cast<long>(std::ceil(curve.sMin * DmCurve::kCodeScale));
-		const long last = static_cast<long>(std::floor(curve.sMax * DmCurve::kCodeScale));
+			if (!std::isfinite(lut[i]))
+				return 0.0;
+		}
+		const double firstRaw = std::ceil(curve.sMin * DmCurve::kCodeScale);
+		const double lastRaw = std::floor(curve.sMax * DmCurve::kCodeScale);
+		if (!std::isfinite(firstRaw) || !std::isfinite(lastRaw))
+			return 0.0;
+		const long maxCode = static_cast<long>(DmCurve::kCodeScale);
+		const long first = firstRaw < 0.0 ? 0L : (firstRaw > DmCurve::kCodeScale ? maxCode + 1L : static_cast<long>(firstRaw));
+		const long last = lastRaw < 0.0 ? -1L : (lastRaw > DmCurve::kCodeScale ? maxCode : static_cast<long>(lastRaw));
 		double worst = 0.0;
 		for (long code = first; code <= last; ++code)
 		{
@@ -504,7 +519,9 @@ namespace Hdr10PlusCurve
 			if (i >= size - 1) i = size - 2;
 			const double f = pos - static_cast<double>(i);
 			const double interpolated = lut[i] + (lut[i + 1] - lut[i]) * f;
-			worst = (std::max)(worst, std::fabs(interpolated - curve.MapPq(x)) * DmCurve::kCodeScale);
+			const double exact = curve.MapPq(x);
+			if (std::isfinite(interpolated) && std::isfinite(exact))
+				worst = (std::max)(worst, std::fabs(interpolated - exact) * DmCurve::kCodeScale);
 		}
 		return worst;
 	}
@@ -512,7 +529,13 @@ namespace Hdr10PlusCurve
 	DmCurve::LutChoice ChooseLutSize(const Curve& curve, double maxErrorCodes)
 	{
 		DmCurve::LutChoice choice;
-		if (curve.identity || !(curve.sMax > curve.sMin))
+		if (curve.identity ||
+			!std::isfinite(curve.sMin) || !std::isfinite(curve.sMax) ||
+			!std::isfinite(curve.tMin) || !std::isfinite(curve.tMax) ||
+			!(curve.sMax > curve.sMin))
+			return choice;
+		const double span = curve.sMax - curve.sMin;
+		if (!std::isfinite(span) || !(span > 0.0))
 			return choice;
 		for (size_t size : DmCurve::Candidates())
 		{
