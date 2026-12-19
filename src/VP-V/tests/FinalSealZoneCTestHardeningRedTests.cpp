@@ -145,9 +145,10 @@ namespace VpvFinalSealZoneCTestHardeningRedTests
 			Assert::AreEqual(1.0, TextureRestore::Scale(1080.0), 0.0);
 			Assert::AreEqual(1.0, TextureRestore::Scale(2160.0), 0.0);
 			Assert::AreEqual(1.0, TextureRestore::Scale(nan), 0.0);
-			// Above 2160 lines, Scale grows linearly up to kMaxScale (2.5).
+			// Above 2160 lines, finite Scale grows linearly up to kMaxScale (2.5); +Inf returns 1.0 safely.
 			Assert::IsTrue(TextureRestore::Scale(4320.0) > 1.0 && TextureRestore::Scale(4320.0) <= TextureRestore::kMaxScale);
-			Assert::AreEqual(TextureRestore::kMaxScale, TextureRestore::Scale(inf), 0.0);
+			Assert::AreEqual(TextureRestore::kMaxScale, TextureRestore::Scale(100000.0), 0.0);
+			Assert::AreEqual(1.0, TextureRestore::Scale(inf), 0.0);
 
 			// TilePx must always be a positive multiple of kSubBlocks.
 			const int t1 = TextureRestore::TilePx(1.0);

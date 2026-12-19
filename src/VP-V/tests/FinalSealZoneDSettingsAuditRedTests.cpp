@@ -70,6 +70,9 @@ namespace FinalSealZoneDSettingsAuditRedTestsNs
 			Assert::IsTrue(Vpv::ApplyPolicy::IsVpvDialogRendererRebuildKey("vprenderer.Movie", "dejudder_warp_stage"));
 			Assert::IsFalse(Vpv::ApplyPolicyDetail::IsVpvRestartKey("vprenderer.Movie", "dejudder_warp_stage"));
 
+			// Zone D S2-01: [general] use_frame_queue restarts the renderer and must show the dialog rebuild banner.
+			Assert::IsTrue(Vpv::ApplyPolicy::IsVpvDialogRendererRebuildKey("general", "use_frame_queue"));
+
 			// Negative control: unrelated key / non-renderer section must never trigger rebuild/restart.
 			Assert::IsFalse(Vpv::ApplyPolicy::IsVpvRendererRebuildKey("general", "fbo_float32"));
 			Assert::IsFalse(Vpv::ApplyPolicy::IsVpvDialogRendererRebuildKey("vpv", "activity_toast"));

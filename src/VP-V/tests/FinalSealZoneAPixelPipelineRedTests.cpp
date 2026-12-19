@@ -65,20 +65,20 @@ namespace FinalSealZoneARedTestsNs
 		TEST_METHOD(CameraModelGeometry_HorizonHomography_Rejected)
 		{
 			CameraModel::Rect pic{};
-			pic.x = 0.0;
-			pic.y = 0.0;
-			pic.w = 1920.0;
-			pic.h = 1080.0;
+			pic.left = 0;
+			pic.top = 0;
+			pic.right = 1920;
+			pic.bottom = 1080;
 
 			// Negative control: identity homography is valid and non-degenerate.
 			CameraModel::Params id{};
-			id.type = CameraModel::ModelType::Projective;
+			id.type = CameraModel::ModelType::Homography;
 			Assert::IsFalse(CameraModel::IsDegenerate(id, pic), L"Identity homography must be valid");
 			Assert::AreEqual(0.0, CameraModel::MaxCornerDifference(id, id, pic), 1e-12);
 
 			// Horizon homography: h[6]*x + h[7]*y + h[8] crosses 0 inside picture center-x.
 			CameraModel::Params horizon{};
-			horizon.type = CameraModel::ModelType::Projective;
+			horizon.type = CameraModel::ModelType::Homography;
 			horizon.h[6] = 1.0 / 960.0;
 			horizon.h[7] = 0.0;
 			horizon.h[8] = -0.5;
