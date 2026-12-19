@@ -1633,8 +1633,10 @@ public:
 				for (int y = 20; y < 44; ++y)
 					for (int x = 74; x <= 79; ++x)
 						maxZeroShearBleed = (std::max)(maxZeroShearBleed, std::fabs(pZero.at(x, y) - curNoisy.at(x, y)));
-				Assert::IsTrue(maxZeroShearBleed > 10.0,
-					L"M4-06 negative control: zero-shear MV atlas on 860.0 foreground block must bleed > 10.0 codes into x in [74..79]");
+				// EvPassB: At default pixelBoundKappa = 1.0 with Delta = 16.0, phi = 1/6, pi0 = 0:
+				// totalVar = 49.7778, jointBound = sqrt(49.7778 * (gL+gM+gH)) = 6.3983 LSB (sum of per-band = 8.5059 LSB < 10.0).
+				Assert::IsTrue(maxZeroShearBleed > 3.0,
+					L"M4-06 negative control: zero-shear MV atlas on 860.0 foreground block must bleed > 3.0 codes into x in [74..79]");
 			}
 		}
 
