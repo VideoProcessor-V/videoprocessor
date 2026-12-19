@@ -11,6 +11,8 @@
 #include <VP-V/modules/drive/led_measure/LedLookahead.h>
 #include <VP-V/modules/drive/led_measure/NativeReadback.h>
 #include <VP-V/modules/output/dither/SigmaDeltaDomain.h>
+#include <VP-V/core/LumaWeights.h>
+#include <VP-V/modules/colour/display_mapping/DolbyVisionTrims.h>
 #include <DebugLog.h>
 #include <DisplayRefreshRatePolicy.h>
 #include <VP-V/core/RateBounds.h>
@@ -348,10 +350,26 @@ namespace LedDrive
 		if (outputDomain.supported)
 		{
 			const SigmaDeltaDomain::CodeLimits codes = SigmaDeltaDomain::Limits(outputDomain.color, outputFullRange);
-			const double unit = std::ldexp(1.0, outputDomain.color - 8);
-			const double whiteCode = outputFullRange ? std::ldexp(1.0, outputDomain.color) - 1.0 : 235.0 * unit;
+			const double whiteCode = codes.White();
 			p.extendedFloor = (codes.min - codes.black) / (whiteCode - codes.black);
 			p.extendedCeiling = (codes.max - codes.black) / (whiteCode - codes.black);
+		}
+		// Unsupported/float depths other than 12-bit fall back to 10-bit span (matching LED compensation.glsl default 876.0).
+		const int spanBits = (outputDomain.supported || outputDomain.color == 12) ? outputDomain.color : 10;
+		const SigmaDeltaDomain::CodeLimits spanCodes = SigmaDeltaDomain::Limits(spanBits, outputFullRange);
+		p.codeSpan = (std::max)(spanCodes.White() - spanCodes.Black(), 2.0);
+		p.lumaKr = LumaCoeff::kBt709Kr;
+		p.lumaKb = LumaCoeff::kBt709Kb;
+		if (const pl_raw_primaries* outPrim = pl_raw_primaries_get(target.color.primaries))
+		{
+			const double r[2] = { outPrim->red.x, outPrim->red.y };
+			const double g[2] = { outPrim->green.x, outPrim->green.y };
+			const double b[2] = { outPrim->blue.x, outPrim->blue.y };
+			const double w[2] = { outPrim->white.x, outPrim->white.y };
+			double kr = LumaCoeff::kBt709Kr, kg = LumaCoeff::kBt709Kg, kb = LumaCoeff::kBt709Kb;
+			DolbyVisionTrims::LuminanceWeights(r, g, b, w, kr, kg, kb);
+			p.lumaKr = kr;
+			p.lumaKb = kb;
 		}
 		frameCompensationIdentity = p.gain == 1.0 && p.boost == 1.0 && !(p.shadowLift * p.veil > 0.0);
 	}

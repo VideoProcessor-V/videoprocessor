@@ -624,6 +624,15 @@ bool VpvHostAccess::DrawFrame(
 				s.rebaseFadeFailedLogged = true;
 			}
 		}
+		else
+		{
+			s.SyncFallback(FallbackCatalog::CrossfadeMix(true, true, s.crossfadeMixer.Failures()));
+			if (!s.rebaseFadeFailedLogged)
+			{
+				DebugLog::Log("Source resolution: the crossfade source frame was unavailable; the change is shown at once");
+				s.rebaseFadeFailedLogged = true;
+			}
+		}
 	}
 	else
 		s.ReleaseFallback("crossfade mix");

@@ -210,7 +210,7 @@ if (cf_weight >= 1.0) {
 		const float outRect[4] = { r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0 };
 		const float fromRect[4] = { f.x0, f.y0, f.x1 - f.x0, f.y1 - f.y0 };
 		auto okR = [](const float q[4]) { return std::isfinite(q[0]) && std::isfinite(q[1]) && std::isfinite(q[2]) && std::isfinite(q[3]) && std::fabs(q[2]) > 1e-6f && std::fabs(q[3]) > 1e-6f; };
-		if (!okR(outRect) || !okR(fromRect)) { self->capturedValid = false; return pl_hook_res{}; }
+		if (!okR(outRect) || !okR(fromRect)) { ++self->failures; self->capturedValid = false; return pl_hook_res{}; }
 		const float weight = self->weight;
 		const pl_shader_var variables[3] = {
 			{ pl_var_vec4("cf_out_rect"), outRect, true },

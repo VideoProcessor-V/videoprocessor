@@ -362,6 +362,9 @@ namespace OutputSegments
 				SetHookParameter(hooks[i], "btb_passthrough", c.btbPassthrough);
 				SetHookParameter(hooks[i], "extended_floor", c.extendedFloor);
 				SetHookParameter(hooks[i], "extended_ceiling", c.extendedCeiling);
+				SetHookParameter(hooks[i], "code_span", c.codeSpan);
+				SetHookParameter(hooks[i], "luma_kr", c.lumaKr);
+				SetHookParameter(hooks[i], "luma_kb", c.lumaKb);
 			}
 			counts.ledCompensation = hooks.size() - start;
 			note(start, Id::DriveLedCompensation);

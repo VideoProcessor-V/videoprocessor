@@ -545,7 +545,7 @@ float ap_upper()
 // Flare toe: g(o) = o (o + f) / (o + 2 f), normalised to g(u) = u (u = ap_upper()). Monotonic, no level crushed to 0, f = 0 identity.
 float ap_flare(float o, float f)
 {
-    if (f <= 0.0)
+    if (!(f > 0.0))
         return o;
     o = max(o, 0.0);
     float u = ap_upper();

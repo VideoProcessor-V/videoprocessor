@@ -74,6 +74,8 @@ namespace OutputSegments
 		// GEM-LED-EXTRANGE-HOST: exact 10-bit limited SDI/HDMI extended code bounds [4, 1019] over [64, 940]
 		// -> [(4-64)/876, (1019-64)/876] = [-60/876, 955/876]; full-range targets set [0.0, 1.0].
 		double extendedFloor = -60.0 / 876.0, extendedCeiling = 955.0 / 876.0;
+		double codeSpan = 876.0;
+		double lumaKr = LumaCoeff::kBt709Kr, lumaKb = LumaCoeff::kBt709Kb;
 	};
 
 	// What the host decided for this frame (the decisions, logging and fallbacks stay in the host
