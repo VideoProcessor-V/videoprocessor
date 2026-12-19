@@ -159,7 +159,7 @@ namespace LedDrive
 		uint64_t slotSequence[RING] = {};
 		uint64_t sequence = 0;
 		MeasurementRect rect;
-		float weights[3] = { 0.114f, 0.587f, 0.299f };
+		float weights[3] = { 0.299f, 0.587f, 0.114f };
 		float boost = 1.0f;
 		float boostKnee = 0.0f;
 		float boostKneeWidth = 0.05f;

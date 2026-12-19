@@ -281,7 +281,7 @@ namespace VpNets
 			const size_t sp = d.find(' ');
 			const std::string key = d.substr(0, sp);
 			const std::string arg = sp == std::string::npos ? std::string() : Trim(d.substr(sp + 1));
-			const bool newPass = key == "DESC" || (key == "HOOK" && (block != Block::Pass || passBodyStarted || !pass->hook.empty()));
+			const bool newPass = (key == "DESC" && (block != Block::Param || paramValueSeen)) || (key == "HOOK" && (block != Block::Pass || passBodyStarted || !pass->hook.empty()));
 			if (key == "PARAM")
 			{
 				pkg.params.push_back(NetParam());

@@ -444,6 +444,7 @@ namespace DitherNeed
 				// (the caller reports DitherNeed::kNoSetTexture / kPassFailed from MissingAfterApply). A null state binds nothing.
 				bool Apply(const pl_hook* const* hooks, int count, pl_tex state, const Placement& p)
 				{
+					Release();
 					if (!Supported() || !state || !hooks) return false;
 					for (int i = 0; i < count; ++i)
 					{

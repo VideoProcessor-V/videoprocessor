@@ -27,6 +27,7 @@ namespace Vpv
 	{
 	public:
 		explicit ProjectorCards(ConfigPageHost::EditorKit& kit) : DriveConfig::DriveConfigBase(kit) {}
+		~ProjectorCards() override { JoinTest(); }
 
 		// The "Projector connection" content: protocol, port, response times, read-back, the RS-232 test.
 		struct Connection { QWidget* content = nullptr; QComboBox* protocolChoice = nullptr; };

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <sstream>
@@ -660,7 +661,8 @@ namespace Calibration
 				bool any = false;
 				while (pos < version.size() && std::isdigit(static_cast<unsigned char>(version[pos])))
 				{
-					v = v * 10 + (version[pos] - '0');
+					const int digit = static_cast<int>(version[pos] - '0');
+					v = (v <= (INT_MAX - digit) / 10) ? (v * 10 + digit) : INT_MAX;
 					any = true;
 					++pos;
 				}
@@ -721,7 +723,8 @@ namespace Calibration
 				bool any = false;
 				while (p < line.size() && std::isdigit(static_cast<unsigned char>(line[p])))
 				{
-					port = port * 10 + (line[p] - '0');
+					const int digit = static_cast<int>(line[p] - '0');
+					port = (port <= (INT_MAX - digit) / 10) ? (port * 10 + digit) : INT_MAX;
 					any = true;
 					++p;
 				}

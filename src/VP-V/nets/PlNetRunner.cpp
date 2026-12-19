@@ -1044,8 +1044,16 @@ namespace VpNets
 		}
 		const NetDeviceContext device = DeviceFromHook(params);
 		// The picture is the destination rect's size at the texture origin (AdaptiveDownscale::Blending).
-		const int w = static_cast<int>(std::abs(params->dst_rect.x1 - params->dst_rect.x0));
-		const int h = static_cast<int>(std::abs(params->dst_rect.y1 - params->dst_rect.y0));
+		const double dw = std::fabs(static_cast<double>(params->dst_rect.x1) - static_cast<double>(params->dst_rect.x0));
+		const double dh = std::fabs(static_cast<double>(params->dst_rect.y1) - static_cast<double>(params->dst_rect.y0));
+		if (!std::isfinite(dw) || !std::isfinite(dh) || dw < 1.0 || dh < 1.0 ||
+			dw > static_cast<double>(params->tex->params.w) || dh > static_cast<double>(params->tex->params.h))
+		{
+			if (error) *error = "POST_KERNEL: the hook texture is smaller than the destination rect";
+			return false;
+		}
+		const int w = static_cast<int>(dw);
+		const int h = static_cast<int>(dh);
 		if (w <= 0 || h <= 0 || params->tex->params.w < w || params->tex->params.h < h)
 		{
 			if (error) *error = "POST_KERNEL: the hook texture is smaller than the destination rect";

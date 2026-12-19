@@ -185,7 +185,7 @@ QWidget* CalibrationPage::Build(State& st)
         spin->setRange(minimum, maximum);
         bool ok = false;
         const int configured = value(section, key).toInt(&ok);
-        spin->setValue(ok ? std::min(std::max(configured, minimum), maximum) : fallback);
+        spin->setValue(ok ? (std::min)((std::max)(configured, minimum), maximum) : fallback);
         if (!suffix.isEmpty()) spin->setSuffix(QStringLiteral(" ") + suffix);
         spin->setMaximumWidth(140);
         QObject::connect(spin, qOverload<int>(&QSpinBox::valueChanged), spin,
@@ -202,7 +202,7 @@ QWidget* CalibrationPage::Build(State& st)
         spin->setDecimals(decimals);
         bool ok = false;
         const double configured = value(section, key).toDouble(&ok);
-        spin->setValue(ok ? std::min(std::max(configured, minimum), maximum) : fallback);
+        spin->setValue(ok ? (std::min)((std::max)(configured, minimum), maximum) : fallback);
         if (!suffix.isEmpty()) spin->setSuffix(QStringLiteral(" ") + suffix);
         spin->setMaximumWidth(140);
         QObject::connect(spin, qOverload<double>(&QDoubleSpinBox::valueChanged), spin,

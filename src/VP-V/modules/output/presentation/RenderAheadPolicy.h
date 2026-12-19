@@ -50,7 +50,7 @@ namespace RenderAhead
 		if (!(ratio > 0.0) || !std::isfinite(ratio))
 			return kMaxBuffers;
 		const int wanted = static_cast<int>(std::ceil(ratio - kTolerance)) + 2;
-		return std::min(kMaxBuffers, std::max(kMinBuffers, wanted));
+		return (std::min)(kMaxBuffers, (std::max)(kMinBuffers, wanted));
 	}
 
 	// The most extras a source frame may own at this ratio (as
@@ -60,7 +60,7 @@ namespace RenderAhead
 		if (!(ratio > 1.0) || !std::isfinite(ratio))
 			return 0;
 		const int owned = static_cast<int>(std::ceil(ratio - kTolerance));
-		return std::min(std::max(owned - 1, 0), 15);
+		return (std::min)((std::max)(owned - 1, 0), 15);
 	}
 
 	// The planned lead (design step 7): the display time the queued extras occupy
@@ -91,7 +91,7 @@ namespace RenderAhead
 	{
 		if (desiredDepth <= 2)
 			return 0;
-		return std::min(CreditFrames(lead, sourcePeriod), desiredDepth - 2);
+		return (std::min)(CreditFrames(lead, sourcePeriod), desiredDepth - 2);
 	}
 
 	// r6 fix 4 (2026-10-24, look-ahead inventory item 41): render-ahead must fit INSIDE the fixed
@@ -263,8 +263,8 @@ namespace RenderAhead
 			return kPhaseEpsilon;
 		const double jitterRefreshes = in.arrivalJitter > 0.0 && std::isfinite(in.arrivalJitter) ?
 			kJitterMargin * in.arrivalJitter / in.displayPeriod : 0.0;
-		const double refreshes = std::min(kMaxToleranceRefreshes, std::max(kTolerance, jitterRefreshes));
-		return std::max(kPhaseEpsilon, refreshes * in.displayPeriod / in.sourcePeriod);
+		const double refreshes = (std::min)(kMaxToleranceRefreshes, (std::max)(kTolerance, jitterRefreshes));
+		return (std::max)(kPhaseEpsilon, refreshes * in.displayPeriod / in.sourcePeriod);
 	}
 
 	float ShiftFor(const FrameInput& in, double delta);
@@ -491,8 +491,8 @@ namespace RenderAhead
 	//                    search (skipped when it already does)
 	//   level 1 + d      d extras dropped per frame, the smallest s*delta first
 	//   level 1 + max    hold (no extras)
-	inline int DropsAt(int level) { return std::max(0, level - 1); }
-	inline int HoldLevel(int maxExtras) { return 1 + std::max(0, maxExtras); }
+	inline int DropsAt(int level) { return (std::max)(0, level - 1); }
+	inline int HoldLevel(int maxExtras) { return 1 + (std::max)(0, maxExtras); }
 
 	// Average extras per source frame with d dropped: a fraction frac(r) of the
 	// frames own ceil(r) refreshes, the rest floor(r) (an even cadence: all r).
@@ -503,14 +503,14 @@ namespace RenderAhead
 		const double lo = std::floor(ratio + kTolerance);
 		double frac = ratio - lo;
 		if (frac < kTolerance) frac = 0.0;
-		const double extrasLo = std::max(0.0, lo - 1.0 - drops);
-		const double extrasHi = std::max(0.0, lo - drops);
+		const double extrasLo = (std::max)(0.0, lo - 1.0 - drops);
+		const double extrasHi = (std::max)(0.0, lo - drops);
 		return frac * extrasHi + (1.0 - frac) * extrasLo;
 	}
 
 	inline int MaxExtrasPerFrame(double ratio, int drops)
 	{
-		return std::max(0, MaxExtras(ratio) - drops);
+		return (std::max)(0, MaxExtras(ratio) - drops);
 	}
 
 	struct GateCosts
@@ -628,7 +628,7 @@ namespace RenderAhead
 		{
 			if (mode == TdEpochMode::Off)
 				return 0;
-			const int depth = std::max(0, std::min(aheadFrames, 255));
+			const int depth = (std::max)(0, (std::min)(aheadFrames, 255));
 			return static_cast<uint32_t>(mode) | (static_cast<uint32_t>(depth) << 8);
 		}
 	};
@@ -896,7 +896,7 @@ namespace RenderAhead
 		int TakeMainInterval(int pending)   // VPV-GATED
 		{
 			if (originalPathway) return 1;   // Bill presents every main frame at SyncInterval 1
-			const int interval = std::max(1, std::min(pending, kMaxSyncInterval));
+			const int interval = (std::max)(1, (std::min)(pending, kMaxSyncInterval));
 			lastMainInterval = interval;
 			if (interval > 1)
 				++intervalPresents;

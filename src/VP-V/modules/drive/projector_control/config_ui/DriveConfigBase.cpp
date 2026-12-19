@@ -38,7 +38,7 @@ int ledDisplayDecimals(const QString& raw, int decimals)
 void flagClampedLedValue(QAbstractSpinBox* spin, const QString& raw, double minimum, double maximum)
 {
     bool valid = false;
-    const double stored = raw.trimmed().toDouble(&valid);
+    const double stored = QLocale::c().toDouble(raw.trimmed(), &valid);
     if (!valid || (stored >= minimum && stored <= maximum)) return;
     const QString note = QStringLiteral("The saved value %1 is outside %2 to %3; it is shown as %4 and kept in the "
         "file until this box is changed.").arg(raw.trimmed()).arg(minimum).arg(maximum)

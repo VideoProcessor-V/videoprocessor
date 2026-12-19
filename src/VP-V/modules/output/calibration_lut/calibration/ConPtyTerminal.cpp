@@ -269,7 +269,7 @@ namespace Calibration
 		STARTUPINFOW startup{};
 		startup.cb = sizeof(startup);
 		startup.dwFlags = STARTF_USESTDHANDLES;
-		startup.hStdInput = nul;
+		startup.hStdInput = (nul && nul != INVALID_HANDLE_VALUE) ? nul : nullptr;
 		startup.hStdOutput = writeEnd;
 		startup.hStdError = writeEnd;
 		PROCESS_INFORMATION info{};

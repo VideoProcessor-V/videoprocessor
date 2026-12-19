@@ -62,11 +62,7 @@ namespace CustomHookChain
             char stackBuf[128];
             std::string heapBuf;
             const char* cstr = nullptr;
-            if (*end == '\0')
-            {
-                cstr = begin;
-            }
-            else if (len < sizeof(stackBuf))
+            if (len < sizeof(stackBuf))
             {
                 std::memcpy(stackBuf, begin, len);
                 stackBuf[len] = '\0';

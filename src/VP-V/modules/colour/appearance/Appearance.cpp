@@ -426,7 +426,7 @@ namespace AppearanceStage
 			return 100.0;
 		if (in.trimApplied && in.trimTargetNits > 0.0)
 			return (std::min)(in.trimTargetNits, 203.0);
-		if (in.sdrTargetNits > 0.0)
+		if (std::isfinite(in.sdrTargetNits) && in.sdrTargetNits > 0.0)
 			return in.sdrTargetNits;
 		return 100.0;
 	}
@@ -577,7 +577,7 @@ namespace AppearanceStage
 			d.room = RoomLight::Resolve(in.room, in.recordAvailable ? in.record : RoomLight::Record{}, smoother, in.atCut, in.now);
 		Cam16::UniformInputs ui;
 		ui.referenceWhiteNits = d.referenceWhiteNits;
-		ui.screenWhiteNits = in.screenWhiteNits > 0.0 ? in.screenWhiteNits : d.referenceWhiteNits;
+		ui.screenWhiteNits = (std::isfinite(in.screenWhiteNits) && in.screenWhiteNits > 0.0) ? in.screenWhiteNits : d.referenceWhiteNits;
 		ui.referenceSurround = Cam16::kSurroundDim;
 		ui.screenSurround = d.room.surround;
 		ui.veilNits = d.room.veilNits;

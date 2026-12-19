@@ -135,6 +135,7 @@ namespace VpNets
 			std::vector<TexView> textures;
 			ImageView image;
 			std::string error;      // a runtime error stops the pass
+			int callDepth = 0;      // guards against recursive shader calls
 		};
 
 		struct Program

@@ -1276,6 +1276,8 @@ namespace VpNets
 
 			static Value Fetch(const TexView& tv, int x, int y)
 			{
+				if (!tv.rgba || tv.width <= 0 || tv.height <= 0)
+					return Value::Vec(0, 0, 0, 0);
 				x = (std::min)((std::max)(x, 0), tv.width - 1);
 				y = (std::min)((std::max)(y, 0), tv.height - 1);
 				const float* px = tv.rgba + (static_cast<size_t>(y) * tv.width + x) * 4;
@@ -1285,11 +1287,19 @@ namespace VpNets
 			// textureLod(tex, pos, 0) with LINEAR filtering and CLAMP addressing (libplacebo sh_bind).
 			static Value Bilinear(const TexView& tv, float u, float v)
 			{
-				const float tx = u * tv.width - 0.5f, ty = v * tv.height - 0.5f;
+				if (!tv.rgba || tv.width <= 0 || tv.height <= 0)
+					return Value::Vec(0, 0, 0, 0);
+				const float txRaw = u * tv.width - 0.5f, tyRaw = v * tv.height - 0.5f;
+				if (!std::isfinite(txRaw) || !std::isfinite(tyRaw))
+					return Value::Vec(0, 0, 0, 0);
+				const float tx = (std::min)((std::max)(txRaw, 0.0f), static_cast<float>(tv.width - 1));
+				const float ty = (std::min)((std::max)(tyRaw, 0.0f), static_cast<float>(tv.height - 1));
 				const float fx0 = std::floor(tx), fy0 = std::floor(ty);
 				const float ax = tx - fx0, ay = ty - fy0;
 				const int x0 = static_cast<int>(fx0), y0 = static_cast<int>(fy0);
-				const Value a = Fetch(tv, x0, y0), b = Fetch(tv, x0 + 1, y0), c = Fetch(tv, x0, y0 + 1), d = Fetch(tv, x0 + 1, y0 + 1);
+				const int x1 = (std::min)(x0, tv.width - 1) < tv.width - 1 ? x0 + 1 : x0;
+				const int y1 = (std::min)(y0, tv.height - 1) < tv.height - 1 ? y0 + 1 : y0;
+				const Value a = Fetch(tv, x0, y0), b = Fetch(tv, x1, y0), c = Fetch(tv, x0, y1), d = Fetch(tv, x1, y1);
 				Value r = Value::Vec(0, 0, 0, 0);
 				for (int k = 0; k < 4; ++k)
 				{
@@ -1335,6 +1345,7 @@ namespace VpNets
 				auto compare = [&](int mode) -> Value
 				{
 					if (!need(2)) return Value();
+					if (a[0].n != a[1].n) { RtFail(ctx, nd, "component count mismatch"); return Value(); }
 					Value r;
 					r.base = Base::Bool;
 					r.n = a[0].n;
@@ -1501,6 +1512,7 @@ namespace VpNets
 				case BI::Dot:
 				{
 					if (!need(2)) return Value();
+					if (a[0].n != a[1].n) { RtFail(ctx, nd, "component count mismatch"); return Value(); }
 					float s = 0.0f;
 					for (int k = 0; k < a[0].n; ++k) s += a[0].F(k) * a[1].F(k);
 					return Value::Float(s);
@@ -1515,6 +1527,7 @@ namespace VpNets
 				case BI::Distance:
 				{
 					if (!need(2)) return Value();
+					if (a[0].n != a[1].n) { RtFail(ctx, nd, "component count mismatch"); return Value(); }
 					float s = 0.0f;
 					for (int k = 0; k < a[0].n; ++k) { const float d = a[0].F(k) - a[1].F(k); s += d * d; }
 					return Value::Float(std::sqrt(s));
@@ -1629,6 +1642,7 @@ namespace VpNets
 				{
 					if (!need(3)) return Value();
 					if (!ctx.image.rgba) { RtFail(ctx, nd, "imageStore without an out_image (not a compute pass)"); return Value(); }
+					if (a[2].n < 1 || a[2].n > 4) { RtFail(ctx, nd, "imageStore value must be scalar or vector"); return Value(); }
 					const int x = a[1].I(0), y = a[1].I(1);
 					if (x < 0 || y < 0 || x >= ctx.image.width || y >= ctx.image.height) return Value();   // GPU: ignored
 					float* px = ctx.image.rgba + (static_cast<size_t>(y) * ctx.image.width + x) * 4;
@@ -1662,6 +1676,9 @@ namespace VpNets
 				if (tn.kind == NK::Swizzle && nodes[tn.kids[0]].kind == NK::Local)
 				{
 					Value& base = frame[nodes[tn.kids[0]].slot];
+					if (base.n == 16) { RtFail(ctx, nd, "cannot swizzle matrix"); return Value(); }
+					for (int k = 0; k < tn.swzN; ++k)
+						if (tn.swz[k] < 0 || tn.swz[k] >= base.n) { RtFail(ctx, nd, "swizzle out of range"); return Value(); }
 					Value curVal;
 					curVal.base = base.base;
 					curVal.n = tn.swzN;
@@ -1852,8 +1869,16 @@ namespace VpNets
 
 			Value Invoke(const Function& fn, Context& ctx, std::vector<Value>& frame) const
 			{
+				static const int kMaxCallDepth = 64;
+				if (ctx.callDepth >= kMaxCallDepth)
+				{
+					ctx.error = "call depth limit exceeded in " + fn.name;
+					return Value();
+				}
+				++ctx.callDepth;
 				Value ret;
 				Exec(fn.body, ctx, frame, ret, &fn);
+				--ctx.callDepth;
 				return fn.ret.base == Base::Void ? Value() : Convert(ret, fn.ret);
 			}
 
@@ -1920,10 +1945,11 @@ namespace VpNets
 		{
 			impl.reset(new Impl());
 			Impl& m = *impl;
-			if (!Tokenize(source, m.toks, error)) return false;
+			if (!Tokenize(source, m.toks, error)) { impl.reset(new Impl()); return false; }
 			if (!m.ParseTop())
 			{
 				if (error) *error = m.err;
+				impl.reset(new Impl());
 				return false;
 			}
 			// Global constants: evaluated once (literals and constructors of literals only).
@@ -1936,6 +1962,7 @@ namespace VpNets
 				if (!c.error.empty())
 				{
 					if (error) *error = "global initialiser: " + c.error;
+					impl.reset(new Impl());
 					return false;
 				}
 			}

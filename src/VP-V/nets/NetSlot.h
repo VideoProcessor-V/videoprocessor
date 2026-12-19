@@ -73,7 +73,8 @@ namespace VpNets
 			std::string err;
 			if (!runner.Run(device, in, out, &err)) return Refuse(err, false);
 			lastRunOk = true;
-			bypass.Clear(pkg.name);
+			const std::string n = pkg.name.empty() ? std::string("net") : pkg.name;
+			bypass.Clear(n);
 			std::string degraded;
 			if (r.neighbourFallback) degraded = "no valid neighbours: single-frame fallback";
 			if (!r.missingLabels.empty())
@@ -82,8 +83,8 @@ namespace VpNets
 				for (const std::string& x : r.missingLabels) l += (l.empty() ? "" : " ") + x;
 				degraded += (degraded.empty() ? "" : "; ") + std::string("labels missing (export defaults): ") + l;
 			}
-			if (degraded.empty()) bypass.Restore(pkg.name);
-			else bypass.Degrade(pkg.name, degraded);
+			if (degraded.empty()) bypass.Restore(n);
+			else bypass.Degrade(n, degraded);
 			return true;
 		}
 

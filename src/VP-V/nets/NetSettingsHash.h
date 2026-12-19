@@ -10,8 +10,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <iomanip>
+#include <locale>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -62,14 +65,18 @@ namespace VpNets
 			if (std::isnan(x)) return "NaN";
 			if (std::isinf(x)) return x > 0 ? "Infinity" : "-Infinity";
 			if (x == 0.0) return std::signbit(x) ? "-0.0" : "0.0";
-			char buf[64];
-			int prec = 1;
-			for (; prec <= 17; ++prec)
+			std::string t;   // [-]d.ddde[+-]XX
+			for (int prec = 1; prec <= 17; ++prec)
 			{
-				std::snprintf(buf, sizeof buf, "%.*e", prec - 1, x);
-				if (std::strtod(buf, nullptr) == x) break;
+				std::ostringstream oss;
+				oss.imbue(std::locale::classic());
+				oss << std::scientific << std::setprecision(prec - 1) << x;
+				t = oss.str();
+				std::istringstream iss(t);
+				iss.imbue(std::locale::classic());
+				double roundtrip = 0.0;
+				if ((iss >> roundtrip) && roundtrip == x) break;
 			}
-			std::string t = buf;   // [-]d.ddde[+-]XX
 			const bool neg = t[0] == '-';
 			if (neg) t = t.substr(1);
 			const size_t e = t.find('e');

@@ -112,13 +112,13 @@ namespace RenderAhead
 		{
 			// Delta 10: an even cadence's extras sit at the exact phases k/N; a phase
 			// within the tolerance below k/N is still k (the same tolerance in k).
-			const double toleranceK = std::min(0.49, std::max(1e-6, tolerance * in.evenCycle));
+			const double toleranceK = (std::min)(0.49, (std::max)(1e-6, tolerance * in.evenCycle));
 			const double k = std::floor(delta * in.evenCycle + toleranceK);
 			if (!(k >= 1.0))
 				return 0.0f;
-			return static_cast<float>(in.strength * std::min(k, static_cast<double>(in.evenCycle - 1)) / in.evenCycle);
+			return static_cast<float>(in.strength * (std::min)(k, static_cast<double>(in.evenCycle - 1)) / in.evenCycle);
 		}
-		return static_cast<float>(in.strength * std::min(delta, 1.0));
+		return static_cast<float>(in.strength * (std::min)(delta, 1.0));
 	}
 
 	void AssignIntervals(FramePlan& plan)
@@ -171,7 +171,7 @@ namespace RenderAhead
 		const int leadRefreshes = !(leadRatio > 0.0) ? 0 :
 			(!std::isfinite(leadRatio) || leadRatio >= static_cast<double>(kMaxLeadRefreshes)) ? kMaxLeadRefreshes :
 			static_cast<int>(std::ceil(leadRatio - 1e-6));
-		const int ownedCap = std::max(1, in.maxExtras + 1 + (kMaxSyncInterval - 1) + leadRefreshes);
+		const int ownedCap = (std::max)(1, in.maxExtras + 1 + (kMaxSyncInterval - 1) + leadRefreshes);
 		int refreshes = 1;
 		while (refreshes < ownedCap &&
 			Phase(in, in.firstVsync + refreshes * in.displayPeriod) < 1.0 - tolerance)
@@ -181,7 +181,7 @@ namespace RenderAhead
 		{
 			Slot slot;
 			slot.vsync = in.firstVsync + k * in.displayPeriod;
-			slot.delta = std::max(0.0, std::min(Phase(in, slot.vsync), std::nextafter(1.0, 0.0)));
+			slot.delta = (std::max)(0.0, (std::min)(Phase(in, slot.vsync), std::nextafter(1.0, 0.0)));
 			slot.shift = ShiftFor(in, Phase(in, slot.vsync));
 			slot.render = slot.shift > 0.0f && in.strength > 0.0;
 			plan.slots.push_back(slot);
@@ -253,7 +253,7 @@ namespace RenderAhead
 	{
 		if (restart || !anchored)
 		{
-			anchorLatency = firstVsync - filmTime - std::max(0.0, withoutLead);
+			anchorLatency = firstVsync - filmTime - (std::max)(0.0, withoutLead);
 			anchored = true;
 			tooLateSince = -1.0;
 		}
@@ -268,7 +268,7 @@ namespace RenderAhead
 			return false;
 		}
 		const double phi0 = (firstVsync - filmTime - anchorLatency - lead) / sourcePeriod;
-		if (!(phi0 < -std::max(0.0, lead) / sourcePeriod - kAnchorLateMarginPeriods))
+		if (!(phi0 < -(std::max)(0.0, lead) / sourcePeriod - kAnchorLateMarginPeriods))
 		{
 			tooLateSince = -1.0;
 			return false;
@@ -291,7 +291,7 @@ namespace RenderAhead
 		{
 			const double step = std::abs(filmTime - lastFilm - sourcePeriod);
 			if (step < 0.5 * sourcePeriod)
-				arrivalJitter = std::max(step, arrivalJitter * kJitterDecay);
+				arrivalJitter = (std::max)(step, arrivalJitter * kJitterDecay);
 		}
 		lastFilm = filmTime;
 		haveLastFilm = std::isfinite(filmTime);
@@ -637,11 +637,11 @@ namespace RenderAhead
 		if (!l1Available)
 		{
 			// One mode for every level (dither_vectors not own): the dearer of what was timed.
-			c.extraMs = std::max(ownMs, externalMs);
+			c.extraMs = (std::max)(ownMs, externalMs);
 			return c;
 		}
 		c.extraMs = ownMs > 0.0 ? ownMs : externalMs > 0.0 ? externalMs + saving : 0.0;
-		c.extraCheaperMs = externalMs > 0.0 ? externalMs : ownMs > 0.0 ? std::max(0.0, ownMs - saving) : 0.0;
+		c.extraCheaperMs = externalMs > 0.0 ? externalMs : ownMs > 0.0 ? (std::max)(0.0, ownMs - saving) : 0.0;
 		return c;
 	}
 
@@ -649,7 +649,7 @@ namespace RenderAhead
 	{
 		const double ratio = in.sourcePeriod / in.displayPeriod;
 		const double extras = ExtrasPerFrame(ratio, DropsAt(level));
-		const double x = level >= 1 && in.costs.extraCheaperMs > 0.0 ? std::min(in.costs.extraMs, in.costs.extraCheaperMs) :
+		const double x = level >= 1 && in.costs.extraCheaperMs > 0.0 ? (std::min)(in.costs.extraMs, in.costs.extraCheaperMs) :
 			in.costs.extraMs;
 		return in.costs.newFrameMs + (extras > 0.0 ? in.costs.estimateMs : 0.0) + extras * x + in.costs.spareSlotMs;
 	}
@@ -662,7 +662,7 @@ namespace RenderAhead
 		if (FrameCostMs(in, level) + in.marginMs > utilisation * 1000.0 * in.sourcePeriod)
 			return false;
 		const int n = MaxExtrasPerFrame(ratio, DropsAt(level));
-		const double x = level >= 1 && in.costs.extraCheaperMs > 0.0 ? std::min(in.costs.extraMs, in.costs.extraCheaperMs) :
+		const double x = level >= 1 && in.costs.extraCheaperMs > 0.0 ? (std::min)(in.costs.extraMs, in.costs.extraCheaperMs) :
 			in.costs.extraMs;
 		return in.costs.newFrameMs + x * n <= (n + in.queueDepth - 1) * 1000.0 * in.displayPeriod;
 	}
@@ -679,14 +679,14 @@ namespace RenderAhead
 	{
 		int next = level + 1;
 		if (next == 1 && !l1Available) next = 2;
-		return std::min(next, HoldLevel(maxExtras));
+		return (std::min)(next, HoldLevel(maxExtras));
 	}
 
 	int Gate::Up(int level, bool l1Available)
 	{
 		int next = level - 1;
 		if (next == 1 && !l1Available) next = 0;
-		return std::max(0, next);
+		return (std::max)(0, next);
 	}
 
 	GateChange Gate::Update(double now, const GateInput& in, bool lateFrame)

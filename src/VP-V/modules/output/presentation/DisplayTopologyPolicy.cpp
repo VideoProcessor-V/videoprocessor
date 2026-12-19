@@ -1051,12 +1051,15 @@ namespace Vpv
 					out.flush();
 					if (!out)
 					{
+						out.close();
+						DeleteUtf8File(tmpPath);
 						qErr = "cannot flush quarantined state file";
 						return false;
 					}
 				}
 				if (!ReplaceUtf8File(tmpPath, statePath))
 				{
+					DeleteUtf8File(tmpPath);
 					qErr = "cannot replace state file during quarantine";
 					return false;
 				}
@@ -1118,6 +1121,8 @@ namespace Vpv
 				std::string restoreError;
 				Vpv::DisplayTopologyPolicy::RestorePending(
 					statePath, "target-only-inactive-query-failure", restored, restoreError);
+				if (!restoreError.empty())
+					error += "; restore: " + restoreError;
 				return false;
 			}
 			std::string maximumModeError;

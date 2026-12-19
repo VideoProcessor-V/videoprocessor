@@ -906,7 +906,7 @@ namespace LedDrive
 
 	double CntrPairing::Light(int value) const
 	{
-		return std::pow(value / 50.0, eotf);
+		return (eotf > 0.0 && std::isfinite(eotf)) ? std::pow((std::max)(0, value) / 50.0, eotf) : 0.0;
 	}
 
 	int CntrPairing::DumpTarget(double ledFraction, double gainCeiling, double maxCutDip, int cutLevel) const

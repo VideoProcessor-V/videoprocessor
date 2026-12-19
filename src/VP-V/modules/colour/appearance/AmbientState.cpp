@@ -51,6 +51,12 @@ namespace Ambient
 			value.baud != settings.baud;
 		settings = value;
 		candidateSince = -1.0;
+		if (detectorChanged)
+		{
+			haveReading = false;
+			lastReading = 0.0;
+			lastLux = 0.0;
+		}
 		if (detectorChanged || !sensed)
 		{
 			sensorRoom = settings.room;

@@ -969,7 +969,7 @@ namespace LedDrive
 				{
 					// Experimental custom dim: its own spacing (ftb_step_ms, like
 					// the old script's 100 ms contrast steps), ahead of targets.
-					while (!stopping && clock->Now() < sequenceNextAllowed)
+					while (!stopping && !shuttingDown && clock->Now() < sequenceNextAllowed)
 						clock->WaitOnce(wake, lock, sequenceNextAllowed);
 					if (stopping) return;
 					if (shuttingDown || sequence.empty()) continue;

@@ -6,6 +6,7 @@
 #include "Terminal.h"
 
 #include <algorithm>
+#include <climits>
 #include <cwctype>
 
 namespace Calibration
@@ -86,7 +87,8 @@ namespace Calibration
 			bool any = false;
 			while (i < folderName.size() && std::iswdigit(folderName[i]))
 			{
-				v = v * 10 + (folderName[i] - L'0');
+				const int digit = static_cast<int>(folderName[i] - L'0');
+				v = (v <= (INT_MAX - digit) / 10) ? (v * 10 + digit) : INT_MAX;
 				any = true;
 				++i;
 			}

@@ -74,7 +74,7 @@ namespace SigmaDeltaDomain
 	// code-limit clamp needs the bound (anti-windup).
 	inline double ResidualBound(double noiseAmplitude)
 	{
-		return 0.5 + std::max(0.0, noiseAmplitude);
+		return 0.5 + (std::max)(0.0, noiseAmplitude);
 	}
 
 	// CPU model of one quantiser step of `Temporal sigma-delta.glsl` (one channel, same pixel, gate passed):

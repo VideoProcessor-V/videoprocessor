@@ -2544,7 +2544,8 @@ void DvHostStage::FinishTrims(size_t collected)
 	// without dv_trims.
 	if (p.dvTonePicture) {
 		m_referenceConditions = DvDolbyStyle::Conditions(*p.dm, p.selection, m_toneDolbyRunning, p.libplaceboCurve, p.selection.l8FromExtension ? p.dvFidelity : nullptr);
-		if (!m_trimsWillRun || (p.collect && collected == 0)) m_referenceConditions.trimApplied = false;
+		if (p.collect && collected == 0) { m_trimsWillRun = false; m_trimsSaturationGain = 1.0; m_trimAuthoredTargetNits = 0.0; }
+		if (!m_trimsWillRun) m_referenceConditions.trimApplied = false;
 	} else m_referenceConditions = DvDolbyStyle::ReferenceConditions(); // no DV reference after DV -> HDR10 (bug hunt 37 S10)
 	if (!p.ran)
 		return;

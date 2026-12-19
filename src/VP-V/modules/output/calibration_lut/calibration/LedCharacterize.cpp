@@ -185,7 +185,8 @@ namespace Calibration
 					return fit;
 				}
 			}
-			const double t0 = s.samples.front().seconds, t1 = s.samples.back().seconds;
+			double t0 = s.samples.front().seconds, t1 = t0;
+			for (const TimedSample& x : s.samples) { t0 = (std::min)(t0, x.seconds); t1 = (std::max)(t1, x.seconds); }
 			const double from = t1 - (t1 - t0) * (std::min)((std::max)(options.settledFraction, 0.05), 1.0);
 			std::vector<double> settled;
 			for (const TimedSample& x : s.samples)

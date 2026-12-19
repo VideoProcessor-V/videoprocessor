@@ -171,7 +171,7 @@ namespace Hdr10PlusCurve
 
 	double EvaluateBezier(double u, const double* anchors, uint8_t numAnchors)
 	{
-		if (u <= 0.0)
+		if (std::isnan(u) || u <= 0.0)
 			return 0.0;
 		if (u >= 1.0)
 			return 1.0;
@@ -201,6 +201,8 @@ namespace Hdr10PlusCurve
 	{
 		if (identity)
 			return x;
+		if (std::isnan(x))
+			return 0.0;
 		if (x == 0.0)
 			return 0.0;
 		if (x == 1.0)
@@ -221,6 +223,8 @@ namespace Hdr10PlusCurve
 	{
 		if (identity)
 			return nits;
+		if (std::isnan(nits))
+			return 0.0;
 		// When the display black floor is 0 (infinite contrast), normalize from 0 so
 		// dark values in [0, sceneMinNits) are never crushed flat to 0.
 		const double effSceneMin = displayMinNits > 0.0 ? sceneMinNits : 0.0;
