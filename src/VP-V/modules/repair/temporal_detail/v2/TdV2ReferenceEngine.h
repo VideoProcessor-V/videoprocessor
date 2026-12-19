@@ -115,7 +115,8 @@ namespace TdV2
 
 		TdV2Plane() = default;
 		TdV2Plane(int width, int height, double fill = 0.0)
-			: w(width), h(height), v(static_cast<size_t>(width) * static_cast<size_t>(height), fill)
+			: w(width > 0 ? width : 0), h(height > 0 ? height : 0),
+			  v((width > 0 && height > 0) ? (static_cast<size_t>(width) * static_cast<size_t>(height)) : 0u, fill)
 		{
 		}
 

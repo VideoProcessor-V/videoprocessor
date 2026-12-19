@@ -604,8 +604,8 @@ for (int i = int(li); i < LR * LR; i += 256) {
 barrier();
 // The horizontal Gaussian on every box row, at this block's columns: a thread per row and 8
 // columns (LR * LT / 8 <= 256 items).
-if (int(li) < LR * (LT / 8)) {
-    int r = int(li) % LR, g = int(li) / LR;
+for (int i = int(li); i < LR * (LT / 8); i += 256) {
+    int r = i % LR, g = i / LR;
     gp_across8(r * LRP + 8 * g, O_HOR + r * LTP + 8 * g);
 }
 barrier();
@@ -668,8 +668,7 @@ void block_codes(ivec2 origin, vec2 isz, int n)
 // Their horizontal fine half: a thread per row and 8 columns (n = SW * BLK / 8 <= 256, or 0).
 void block_across(int n)
 {
-    int i = int(gl_LocalInvocationIndex);
-    if (i < n) {
+    for (int i = int(gl_LocalInvocationIndex); i < n; i += 256) {
         int r = i % SW, g = i / SW;
         across8(O_SY + r * SWP + 8 * g, O_SH + r * BLKP + 8 * g);
     }
@@ -1509,10 +1508,15 @@ for (int q = 0; q < 4; q++) {
 			c.geometry.w = luma->params.w;
 			c.geometry.h = luma->params.h;
 			c.geometry.scale = Scale((std::isfinite(params.planeLines) && params.planeLines > 0.0) ? params.planeLines : luma->params.h);
-			while (!params.fast && gpu && gpu->glsl.max_shmem_size && c.geometry.scale > 1.0)
+			while (gpu && gpu->glsl.max_shmem_size && c.geometry.scale > 1.0)
 			{
-				const int a = kTilePx + 2 * FineRadius(c.geometry.scale), b = 18 + 2 * GrainPreserve::LowRadius(WideSigma(c.geometry.scale));
-				if (sizeof(float) * (a * a + a * kTilePx + 18 * 18 + 1024 + b * b + b * 18 + 9) <= gpu->glsl.max_shmem_size) break;
+				const int r1s = FineRadius(c.geometry.scale), gprs = GrainPreserve::LowRadius(WideSigma(c.geometry.scale));
+				const int a = kTilePx + 2 * r1s, hl = kTilePx / 2 + 2, b = hl + 2 * gprs;
+				const size_t need = params.fast
+					? (std::max)(sizeof(float) * (a * (a + 1) + a * (kTilePx + 1) + hl * hl + 9),
+					             sizeof(float) * ((kLowTile + 2 * gprs) * (kLowTile + 2 * gprs + 1) + (kLowTile + 2 * gprs) * (kLowTile + 1)))
+					: sizeof(float) * (a * a + a * kTilePx + hl * hl + 1024 + b * b + b * hl + 9);
+				if (need <= gpu->glsl.max_shmem_size) break;
 				c.geometry.scale = (std::max)(1.0, c.geometry.scale - 0.25);
 			}
 			c.headers = CachedHeadersFor(c.geometry.scale, luma->params.format->gatherable);

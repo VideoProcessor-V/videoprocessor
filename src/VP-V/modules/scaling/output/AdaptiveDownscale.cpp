@@ -917,8 +917,8 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		if (ratio == 2)
 		{
 			const int hx0 = static_cast<int>(std::floor(sx0)), hy0 = static_cast<int>(std::floor(sy0));
-			const int lw = std::max(1, (static_cast<int>(std::ceil(sx1)) - hx0 + 1) / 2);
-			const int lh = std::max(1, (static_cast<int>(std::ceil(sy1)) - hy0 + 1) / 2);
+			const int lw = (std::max)(1, (static_cast<int>(std::ceil(sx1)) - hx0 + 1) / 2);
+			const int lh = (std::max)(1, (static_cast<int>(std::ceil(sy1)) - hy0 + 1) / 2);
 			if (!Ensure(gpu, lowres, lw, lh, 4, 32, false, true))
 			{
 				++failures;
@@ -941,8 +941,8 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			sy1 = (sy1 - hy0) * 0.5f;
 		}
 		const int ox = static_cast<int>(std::floor(sx0)), oy = static_cast<int>(std::floor(sy0));
-		const int w = std::max(1, static_cast<int>(std::ceil(sx1)) - ox);
-		const int h = std::max(1, static_cast<int>(std::ceil(sy1)) - oy);
+		const int w = (std::max)(1, static_cast<int>(std::ceil(sx1)) - ox);
+		const int h = (std::max)(1, static_cast<int>(std::ceil(sy1)) - oy);
 		const int gx = (w + 15) / 16, gy = (h + 15) / 16;
 		// GEM-077: one-axis upscale is faithful-only (w = 0, ga = 0 in BLEND_BODY), so it never reads edge, partial, or
 		// motion_map; without residual hold it does not read state either, and with residual hold it only needs state.a (cut flag).
@@ -965,8 +965,8 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		// 1. The faithful branch: libplacebo's polar ewa_lanczossharp, or
 		// (adaptive_faithful ortho) two separable Lanczos passes; auto: separable when the
 		// axes' ratios differ by more than 10 %.
-		const double ratioX = (sx1 - sx0) / std::max(1, dw), ratioY = (sy1 - sy0) / std::max(1, dh);
-		const bool unequal = std::max(ratioX, ratioY) > 1.1 * std::max(1e-6, std::min(ratioX, ratioY));
+		const double ratioX = (sx1 - sx0) / (std::max)(1, dw), ratioY = (sy1 - sy0) / (std::max)(1, dh);
+		const bool unequal = (std::max)(ratioX, ratioY) > 1.1 * (std::max)(1e-6, (std::min)(ratioX, ratioY));
 		// ScalerPass (refs/123 N1): ortho = Lanczos r3 down-first (vertical over whole source columns, then across),
 		// polar = ewa_lanczossharp; the call sequence is the one this branch always made. 32-bit float unless
 		// float32Picture is off (an explicit setting, announced by the unit's Note).

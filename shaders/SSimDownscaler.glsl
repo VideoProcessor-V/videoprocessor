@@ -57,7 +57,7 @@ vec4 hook() {
         avg += w * tex * tex;
         W += w;
     }
-    avg /= W;
+    if (abs(W) > 1e-6) avg /= W;
 
     return avg;
 }
@@ -94,7 +94,7 @@ vec4 hook() {
         avg += w * textureLod(L2_raw, pos, 0.0) * L2_mul;
         W += w;
     }
-    avg /= W;
+    if (abs(W) > 1e-6) avg /= W;
 
     return avg;
 }
@@ -135,7 +135,7 @@ mat3x3 ScaleH(vec2 pos) {
         avg += w * mat3x3(L, L*L, L2_tex(pos).rgb);
         W += w;
     }
-    avg /= W;
+    if (abs(W) > 1e-6) avg /= W;
 
     return avg;
 }
@@ -157,7 +157,7 @@ vec4 hook() {
         avg += w * ScaleH(pos);
         W += w;
     }
-    avg /= W;
+    if (abs(W) > 1e-6) avg /= W;
 
     float Sl = Luma(max(avg[1] - avg[0] * avg[0], 0.));
     float Sh = Luma(max(avg[2] - avg[0] * avg[0], 0.));
@@ -198,7 +198,7 @@ mat3x3 ScaleH(vec2 pos) {
         avg += w * mat3x3(MR.a*MR.rgb, MR.rgb, MR.aaa);
         W += w;
     }
-    avg /= W;
+    if (abs(W) > 1e-6) avg /= W;
 
     return avg;
 }
@@ -220,7 +220,7 @@ vec4 hook() {
         avg += w * ScaleH(pos);
         W += w;
     }
-    avg /= W;
+    if (abs(W) > 1e-6) avg /= W;
     vec4 L = POSTKERNEL_texOff(0);
     return vec4(avg[1] + avg[2] * L.rgb - avg[0], L.a);
 }

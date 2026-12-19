@@ -796,8 +796,8 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			const int uCsize[2] = { pcw, pch };
 			const float uScale[2] = { static_cast<float>(fx), static_cast<float>(fy) };
 			const float uShift[2] = { static_cast<float>(sx), static_cast<float>(sy) };
-			const float uEps = static_cast<float>(eps);
-			const float uEps1 = static_cast<float>(eps1);
+			const float uEps = (std::max)(static_cast<float>(eps), 1e-12f);
+			const float uEps1 = (std::max)(static_cast<float>(eps1), 1e-12f);
 			const float uInvCuL = static_cast<float>(1.0 / cuL);
 			const float uInvCuC = static_cast<float>(1.0 / cuC);
 			const float uCuOut = static_cast<float>(cuOut);

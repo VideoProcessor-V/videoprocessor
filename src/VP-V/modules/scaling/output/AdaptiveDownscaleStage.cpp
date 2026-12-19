@@ -666,7 +666,8 @@ namespace AdaptiveDownscaleStage
 			if (statsTick == 0 || GetTickCount64() - statsTick >= 1000)
 			{
 				statsTick = GetTickCount64();
-				host.publishStatus();
+				if (host.publishStatus)
+					host.publishStatus();
 			}
 		}
 		if (!downscaleOn && !upscaleBlend)

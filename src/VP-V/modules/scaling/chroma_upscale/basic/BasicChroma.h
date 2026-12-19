@@ -256,6 +256,11 @@ namespace BasicChroma
 		if (g.fx == 1 && g.fy == 1) { r.cb = cb; r.cr = cr; r.status = "4:4:4: nothing to upsample"; return r; }
 		r.cb = UpsamplePlane(cb, g);
 		r.cr = UpsamplePlane(cr, g);
+		if (r.cb.v.empty() || r.cr.v.empty())
+		{
+			r.status = "chroma upscale: upsample failed";
+			return r;
+		}
 		r.status = "ok";
 		return r;
 	}

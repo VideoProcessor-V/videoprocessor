@@ -137,10 +137,14 @@ if (p.x < sz.x && p.y < sz.y) {
             vec2 mv01 = ((floatBitsToUint(mm01.b) & 0x7fffffffu) >= 0x7f800000u || (floatBitsToUint(mm01.a) & 0x7fffffffu) >= 0x7f800000u) ? vec2(0.0) : mm01.ba;
             vec2 mv11 = ((floatBitsToUint(mm11.b) & 0x7fffffffu) >= 0x7f800000u || (floatBitsToUint(mm11.a) & 0x7fffffffu) >= 0x7f800000u) ? vec2(0.0) : mm11.ba;
             vec2 mv = mix(mix(mv00, mv10, mt.x), mix(mv01, mv11, mt.x), mt.y) * motion_vel_scale;
-            vec4 fL = texelFetch(safe_tex, clamp(p + ivec2(-1, 0), ivec2(0), sz - ivec2(1)), 0);
-            vec4 fR = texelFetch(safe_tex, clamp(p + ivec2( 1, 0), ivec2(0), sz - ivec2(1)), 0);
-            vec4 fU = texelFetch(safe_tex, clamp(p + ivec2( 0,-1), ivec2(0), sz - ivec2(1)), 0);
-            vec4 fD = texelFetch(safe_tex, clamp(p + ivec2( 0, 1), ivec2(0), sz - ivec2(1)), 0);
+            ivec2 s_lo = clamp(ivec2(floor(crop_uv.xy * vec2(sz) + vec2(1e-6))), ivec2(0), sz - ivec2(1));
+            ivec2 s_hi = clamp(ivec2(ceil(crop_uv.zw * vec2(sz) - vec2(1e-6))) - ivec2(1), s_lo, sz - ivec2(1));
+            ivec2 g_lo = (p.x >= s_lo.x && p.x <= s_hi.x && p.y >= s_lo.y && p.y <= s_hi.y) ? s_lo : ivec2(0);
+            ivec2 g_hi = (p.x >= s_lo.x && p.x <= s_hi.x && p.y >= s_lo.y && p.y <= s_hi.y) ? s_hi : (sz - ivec2(1));
+            vec4 fL = texelFetch(safe_tex, clamp(p + ivec2(-1, 0), g_lo, g_hi), 0);
+            vec4 fR = texelFetch(safe_tex, clamp(p + ivec2( 1, 0), g_lo, g_hi), 0);
+            vec4 fU = texelFetch(safe_tex, clamp(p + ivec2( 0,-1), g_lo, g_hi), 0);
+            vec4 fD = texelFetch(safe_tex, clamp(p + ivec2( 0, 1), g_lo, g_hi), 0);
             float yL = (rgb_luma_only != 0) ? dot(fL.rgb, kw) : fL.r;
             float yR = (rgb_luma_only != 0) ? dot(fR.rgb, kw) : fR.r;
             float yU = (rgb_luma_only != 0) ? dot(fU.rgb, kw) : fU.r;
@@ -149,7 +153,7 @@ if (p.x < sz.x && p.y < sz.y) {
             float veff = hb_normal_projected_velocity(mv, grad, motion_sigma_grad);
             float ps = hb_phase_shimmer_survival(veff) * hb_shutter_mtf_envelope(veff, motion_shutter_duty, 0.5);
             float fl_m = clamp(motion_floor_raw, 0.0, 1.0);
-            macc = clamp(fl_m + (macc - fl_m) * ps, 0.0, 1.0);
+            macc = clamp(macc > fl_m ? (fl_m + (macc - fl_m) * ps) : macc, 0.0, 1.0);
         }
 #endif
         m = 1.0 - motion_strength * (1.0 - macc);

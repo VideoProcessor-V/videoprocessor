@@ -57,20 +57,21 @@ namespace NlsMaskMapping
 	{
 		double strength = 1.0;
 		Number(p, "strength", strength);
-		strength = std::max(0.0, std::min(1.0, strength));
+		strength = (std::max)(0.0, (std::min)(1.0, strength));
 		xScale = yScale = 1.0;
 		double balance = 0.5, zoom = 1.08, requested = 0.0, effective = 0.0;
 		if (plus == 1 || (plus < 0 && p.find("axis_balance") != p.end()))
 		{
 			Number(p, "axis_balance", balance);
-			balance = std::max(0.0, std::min(1.0, balance));
+			balance = (std::max)(0.0, (std::min)(1.0, balance));
 			Number(p, "max_center_zoom", zoom);
-			zoom = std::max(1.0, std::min(1.25, zoom));
+			zoom = (std::max)(1.0, (std::min)(1.25, zoom));
 			requested = balance * strength;
 			effective = requested;
 			if (stretchRatio > 1.000001)
-				effective = std::min(effective, std::max(0.0, std::min(1.0, std::log(zoom) / std::log(stretchRatio))));
-			const double q = verticalWarp ? 1.0 / stretchRatio : stretchRatio;
+				effective = (std::min)(effective, (std::max)(0.0, (std::min)(1.0, std::log(zoom) / std::log(stretchRatio))));
+			const double safeRatio = stretchRatio > 1e-6 ? stretchRatio : 1.0;
+			const double q = verticalWarp ? 1.0 / safeRatio : safeRatio;
 			xScale = std::pow(q, verticalWarp ? effective : 1.0 - effective);
 			yScale = std::pow(q, verticalWarp ? effective - 1.0 : -effective);
 		}
@@ -94,7 +95,7 @@ namespace NlsMaskMapping
 		double geometry = 0.0;
 		if (!Number(p, "curve", m.curve) || !Number(p, "geometry", geometry))
 			return m;
-		m.curve = std::max(1.0, std::min(2.9, m.curve));
+		m.curve = (std::max)(1.0, (std::min)(2.9, m.curve));
 		// As the shaders: int(clamp(geometry, 0, 1)), the fraction cut off.
 		m.geometry = geometry >= 1.0 ? 1 : 0;
 		const bool plus = nlsPlus;
@@ -129,13 +130,13 @@ namespace NlsMaskMapping
 		if (radius <= protect)
 			return radius * scale;
 		const double span = 1.0 - protect;
-		const double t = std::max(0.0, std::min(1.0, (radius - protect) / span));
+		const double t = (std::max)(0.0, (std::min)(1.0, (radius - protect) / span));
 		const double t2 = t * t, t3 = t2 * t, t4 = t3 * t, t5 = t4 * t;
 		const double h00 = 1.0 - 10.0 * t3 + 15.0 * t4 - 6.0 * t5;
 		const double h10 = t - 6.0 * t3 + 8.0 * t4 - 3.0 * t5;
 		const double h01 = 10.0 * t3 - 15.0 * t4 + 6.0 * t5;
 		const double h11 = -4.0 * t3 + 7.0 * t4 - 3.0 * t5;
-		const double edgeSlope = std::max(0.20, 1.0 - 0.5 * (scale - 1.0) * curve);
+		const double edgeSlope = (std::max)(0.20, 1.0 - 0.5 * (scale - 1.0) * curve);
 		return h00 * protect * scale + h10 * span * scale + h01 + h11 * span * edgeSlope;
 	}
 

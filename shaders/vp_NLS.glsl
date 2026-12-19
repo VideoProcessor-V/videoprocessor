@@ -211,7 +211,7 @@ vec4 nls_sample(vec2 pos, vec2 slope, bvec2 warped, vec2 active_range)
         wsum += wy * rsum;
     }
     // Normalised: a widened kernel's taps do not sum to exactly one.
-    return HOOKED_mul * (acc / wsum);
+    return HOOKED_mul * (abs(wsum) > 1e-6 ? (acc / wsum) : texelFetch(HOOKED_raw, clamp(ivec2(floor(c + vec2(0.5))), lim, hi), 0));
 }
 
 vec4 hook()

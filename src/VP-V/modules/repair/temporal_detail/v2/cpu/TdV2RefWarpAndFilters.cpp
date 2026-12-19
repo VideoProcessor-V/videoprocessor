@@ -1027,7 +1027,9 @@ namespace TdV2
 		const size_t i10 = static_cast<size_t>(y0) * cellsW + x1;
 		const size_t i01 = static_cast<size_t>(y1) * cellsW + x0;
 		const size_t i11 = static_cast<size_t>(y1) * cellsW + x1;
-		const size_t iOwn = static_cast<size_t>(ownCy) * cellsW + ownCx;
+		const int safeOwnCx = (std::max)(0, (std::min)(cellsW - 1, ownCx));
+		const int safeOwnCy = (std::max)(0, (std::min)(cellsH - 1, ownCy));
+		const size_t iOwn = static_cast<size_t>(safeOwnCy) * cellsW + safeOwnCx;
 
 		const double w00 = cellWeights[i00], w10 = cellWeights[i10], w01 = cellWeights[i01], w11 = cellWeights[i11];
 		if (!std::isfinite(w00) || !std::isfinite(w10) || !std::isfinite(w01) || !std::isfinite(w11))

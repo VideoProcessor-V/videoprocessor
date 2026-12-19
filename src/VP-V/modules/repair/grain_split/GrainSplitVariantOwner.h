@@ -164,7 +164,7 @@ namespace GrainSplit
 			// (nothing is made for it).
 			static uint64_t ReserveFor(const VpSkeleton::VariantKey& v)
 			{
-				if (v.width == 0 || v.height == 0 || v.plane > 3 || !ScaleAxisServed(v.scale))   // plane 1..3: an RGB component (D3)
+				if (v.width == 0 || v.height == 0 || v.width > static_cast<uint32_t>(INT_MAX) || v.height > static_cast<uint32_t>(INT_MAX) || v.plane > 3 || !ScaleAxisServed(v.scale))   // plane 1..3: an RGB component (D3)
 					return 0;
 				return ContextShapesOf(static_cast<int>(v.width), static_cast<int>(v.height), BlockFor(ScaleOfAxis(v.scale)), DefaultParams()).Bytes();
 			}
@@ -174,7 +174,7 @@ namespace GrainSplit
 			// returns 0 and is visibly declined by FillChroma.
 			static uint64_t ChromaReserveFor(const VpSkeleton::VariantKey& v)
 			{
-				if (v.width == 0 || v.height == 0 || !ScaleAxisServed(v.scale))
+				if (v.width == 0 || v.height == 0 || v.width > static_cast<uint32_t>(INT_MAX) || v.height > static_cast<uint32_t>(INT_MAX) || !ScaleAxisServed(v.scale))
 					return 0;
 				if (v.param0 == 0)
 				{

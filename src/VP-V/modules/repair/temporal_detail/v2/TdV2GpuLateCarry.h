@@ -431,13 +431,13 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			const pl_fmt fmtR16 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R16);
 			if (!fmtR16)
 				return false;
+			ownerGpu_ = gpu;
 			if (!Detail::EnsureTex(gpu, deltaTex_[0], w, h, fmtR16, true, true, false, false) ||
 			    !Detail::EnsureTex(gpu, cleanTex_[0], w, h, fmtR16, true, true, false, false) ||
 			    !Detail::EnsureTex(gpu, validTex_[0], w, h, fmtR16, true, true, false, false))
 			{
 				return false;
 			}
-			ownerGpu_ = gpu;
 
 			const int effSourceBits = (sourceBits >= 8 && sourceBits <= 16) ? sourceBits : 10;
 			const int cw = (w + kCanonicalBlockPx - 1) / kCanonicalBlockPx;

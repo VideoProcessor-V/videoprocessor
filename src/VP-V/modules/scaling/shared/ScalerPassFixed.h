@@ -222,9 +222,9 @@ namespace ScalerPass
 			const char* const kRangeTemplate = R"GLSL(
 void @p_range(int x, int L, int R, int cL, int cR, int cn, out int lo, out int hi)
 {
-    if (x >= L && x < R) { lo = cL; hi = cR - 1; }
+    if (x >= L && x < R) { lo = cL; hi = max(lo, cR - 1); }
     else if (x < L) { lo = 0; hi = max(cL - 1, 0); }
-    else { lo = min(cR, cn - 1); hi = cn - 1; }
+    else { lo = min(cR, cn - 1); hi = max(lo, cn - 1); }
 }
 )GLSL";
 			const char* const kBodyTemplate = R"GLSL(

@@ -209,8 +209,11 @@ namespace TdV2
 			WarpDiagnostics diag;
 			const int w = refPlane.w;
 			const int h = refPlane.h;
-			outWarped = fallbackPlane;
-			outValid.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0u);
+			const int safeW = (std::max)(0, w);
+			const int safeH = (std::max)(0, h);
+			const bool fallbackMatches = (fallbackPlane.w == w && fallbackPlane.h == h && safeW == w && safeH == h);
+			outWarped = fallbackMatches ? fallbackPlane : TdV2Plane(safeW, safeH, 0.0);
+			outValid.assign(static_cast<size_t>(safeW) * static_cast<size_t>(safeH), 0u);
 
 			const ActiveRect ar = planeActive.ClampedTo(w, h);
 			const size_t expectedCells = (cellsW > 0 && cellsH > 0)
@@ -227,14 +230,14 @@ namespace TdV2
 
 			// Sanitize non-finite reference pixels inside active rect before sampling.
 			TdV2Plane safeRef = refPlane;
-			std::vector<uint8_t> refFinite(static_cast<size_t>(w) * static_cast<size_t>(h), 1u);
+			std::vector<uint8_t> refFinite(static_cast<size_t>(safeW) * static_cast<size_t>(safeH), 1u);
 			for (int y = ar.y0; y < ar.y1; ++y)
 			{
 				for (int x = ar.x0; x < ar.x1; ++x)
 				{
 					if (!std::isfinite(safeRef.at(x, y)))
 					{
-						safeRef.at(x, y) = fallbackPlane.at(x, y);
+						safeRef.at(x, y) = fallbackMatches ? fallbackPlane.at(x, y) : 0.0;
 						refFinite[static_cast<size_t>(y) * w + x] = 0u;
 						++diag.nonFinitePixels;
 					}

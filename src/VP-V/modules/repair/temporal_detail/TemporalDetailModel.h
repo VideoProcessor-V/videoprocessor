@@ -1097,8 +1097,8 @@ namespace TemporalDetail
 					for (int by = 0; by < bh; ++by)
 						for (int bx = 0; bx < bw; ++bx)
 						{
-							const int cbx = (std::min)(camView.gridW - 1, static_cast<int>(((bx + 0.5) * B + camView.originX) / camView.blockSize));
-							const int cby = (std::min)(camView.gridH - 1, static_cast<int>(((by + 0.5) * B + camView.originY) / camView.blockSize));
+							const int cbx = (std::max)(0, (std::min)(camView.gridW - 1, static_cast<int>(((bx + 0.5) * B + camView.originX) / camView.blockSize)));
+							const int cby = (std::max)(0, (std::min)(camView.gridH - 1, static_cast<int>(((by + 0.5) * B + camView.originY) / camView.blockSize)));
 							camBlock[static_cast<size_t>(by) * bw + bx] = camView.label[static_cast<size_t>(cby) * camView.gridW + cbx] == 1 ? 1 : 0;
 						}
 			}

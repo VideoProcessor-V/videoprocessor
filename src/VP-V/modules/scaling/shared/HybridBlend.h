@@ -160,7 +160,10 @@ float hb_grain_block(float nb, float grain_lo, float grain_hi, float grain_floor
 	{
 		c = c > 0.0 ? c : 0.0;
 		if (trcMode < 0.5f)
-			return static_cast<double>(a) * std::pow(c + static_cast<double>(b), static_cast<double>(g));
+		{
+			const double cb = c + static_cast<double>(b);
+			return static_cast<double>(a) * (cb > 0.0 ? std::pow(cb, static_cast<double>(g)) : 0.0);
+		}
 		if (trcMode < 1.5f)
 		{
 			const double e = std::pow(c, 1.0 / 78.84375);
@@ -542,7 +545,9 @@ float hb_optical_defocus_gate(float defocus, float conf)
 }
 float hb_physics_antiring_clamp(float acc, float near0, float near1, float nb, float q_eff, float strength)
 {
-    if (!hb_phys_is_finite(acc) || !hb_phys_is_finite(near0) || !hb_phys_is_finite(near1))
+    if (!hb_phys_is_finite(acc))
+        return 0.0;
+    if (!hb_phys_is_finite(near0) || !hb_phys_is_finite(near1))
         return acc;
     float s = hb_phys_is_finite(strength) ? clamp(strength, 0.0, 1.0) : 0.0;
     if (!(s > 0.0))

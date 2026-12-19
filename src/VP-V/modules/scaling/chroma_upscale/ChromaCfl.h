@@ -225,8 +225,9 @@ namespace ChromaUpscale
 		const int w = ylo.w, h = ylo.h;
 		const int winEdge = 2 * radius + 1;
 		const double n = static_cast<double>(winEdge * winEdge);
-		// WGIF floor (0.001 * L)^2 when passed explicitly, else 0.25 * eps (exact when epsFrac = 0.002).
-		const double wgifEps1 = eps1 > 0.0 ? eps1 : (0.25 * eps);
+		// WGIF floor (0.001 * L)^2 when passed explicitly, else 0.25 * safeEps (exact when epsFrac = 0.002).
+		const double safeEps = (std::max)(eps, 1e-12);
+		const double wgifEps1 = eps1 > 0.0 ? eps1 : (std::max)(0.25 * safeEps, 1e-12);
 		// Window-geometry ratio bounds [1 / (2r+1), 2r+1] derived from the (2r+1) regression window edge.
 		const double gammaMax = static_cast<double>((std::max)(1, winEdge));
 		const double gammaMin = 1.0 / gammaMax;
@@ -252,11 +253,11 @@ namespace ChromaUpscale
 				const double vY3 = LocalVar3x3(ylo, x, y);
 				v3.at(x, y) = vY3;
 				const double gamma = (std::max)(gammaMin, (std::min)(gammaMax, (vY3 + wgifEps1) / (vY + wgifEps1)));
-				const double regEps = eps / gamma;
+				const double regEps = safeEps / gamma;
 				const double aa = cov / (vY + regEps);
 				a.at(x, y) = aa;
 				b.at(x, y) = mC - aa * mY;
-				r.rho2.at(x, y) = RampMath::Clamp01<double>(cov * cov / ((vY + regEps) * (vC + eps)));
+				r.rho2.at(x, y) = RampMath::Clamp01<double>(cov * cov / ((vY + regEps) * (vC + safeEps)));
 				double lo = 1e300, hi = -1e300;
 				for (int j = -clampR; j <= clampR; ++j)
 					for (int i = -clampR; i <= clampR; ++i)
@@ -271,7 +272,7 @@ namespace ChromaUpscale
 			for (int x = 0; x < w; ++x)
 			{
 				const double yc = ylo.at(x, y);
-				const double sigmaE2 = (std::max)(v3.at(x, y), eps);
+				const double sigmaE2 = (std::max)(v3.at(x, y), safeEps);
 				double sa = 0.0, sb = 0.0, sw = 0.0;
 				for (int j = -radius; j <= radius; ++j)
 					for (int i = -radius; i <= radius; ++i)
