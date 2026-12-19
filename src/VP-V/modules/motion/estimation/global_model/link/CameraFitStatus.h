@@ -9,6 +9,8 @@
 // Pure, header-only, C++14, deterministic.
 #pragma once
 
+#include <cmath>
+
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraMotion.h>
 #include <VP-V/modules/motion/estimation/global_model/PhotometricWiring.h>
@@ -147,7 +149,7 @@ namespace CameraLink
 		{
 			if (reason == CameraModel::Reason::Ambiguous)
 			{
-				m_seconds += pairSeconds > 0 ? pairSeconds : 0;
+				m_seconds += (std::isfinite(pairSeconds) && pairSeconds > 0.0) ? pairSeconds : 0.0;
 				if (m_seconds >= kAmbiguousEngageSeconds)
 					m_engaged = true;
 			}

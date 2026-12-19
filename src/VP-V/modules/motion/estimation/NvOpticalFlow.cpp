@@ -395,6 +395,8 @@ namespace NvOpticalFlow
 				stale = registered.erase(stale);   // releases CComPtr<ID3D11Texture2D> strictly AFTER nvOFUnregisterResourceD3D11
 			}
 		}
+		if (!texture || !handle)
+			return nullptr;
 		NvOFGPUBufferHandle buffer = nullptr;
 		if (f->nvOFRegisterResourceD3D11(static_cast<NvOFHandle>(handle), texture, &buffer) != NV_OF_SUCCESS)
 			return nullptr;
@@ -459,7 +461,19 @@ namespace NvOpticalFlow
 		{
 			context->End(queryStart);
 			context->Flush();
-			while (context->GetData(queryStart, nullptr, 0, 0) == S_FALSE) {}
+			const auto waitStart = std::chrono::steady_clock::now();
+			for (;;)
+			{
+				const HRESULT qhr = context->GetData(queryStart, nullptr, 0, 0);
+				if (qhr == S_OK)
+					break;
+				if (FAILED(qhr) || (device && FAILED(device->GetDeviceRemovedReason())) || std::chrono::steady_clock::now() - waitStart > std::chrono::seconds(10))
+				{
+					error = "optical flow start query timed out or device lost";
+					return false;
+				}
+				std::this_thread::yield();
+			}
 			QueryPerformanceFrequency(&frequency);
 			QueryPerformanceCounter(&t0);
 		}
@@ -477,7 +491,19 @@ namespace NvOpticalFlow
 		{
 			context->End(queryStart);
 			context->Flush();
-			while (context->GetData(queryStart, nullptr, 0, 0) == S_FALSE) {}
+			const auto waitEnd = std::chrono::steady_clock::now();
+			for (;;)
+			{
+				const HRESULT qhr = context->GetData(queryStart, nullptr, 0, 0);
+				if (qhr == S_OK)
+					break;
+				if (FAILED(qhr) || (device && FAILED(device->GetDeviceRemovedReason())) || std::chrono::steady_clock::now() - waitEnd > std::chrono::seconds(10))
+				{
+					error = "optical flow end query timed out or device lost";
+					return false;
+				}
+				std::this_thread::yield();
+			}
 			QueryPerformanceCounter(&t1);
 			result->gpuMs = frequency.QuadPart > 0 ?
 				static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(frequency.QuadPart) : 0.0;

@@ -66,7 +66,7 @@ RWTexture2D<unorm float> dstHalf : register(u0);
 [numthreads(16, 16, 1)]
 void main(uint3 tid : SV_DispatchThreadID)
 {
-    if (tid.x >= dstW || tid.y >= dstH)
+    if (srcW == 0u || srcH == 0u || tid.x >= dstW || tid.y >= dstH)
         return;
     uint x0 = min(tid.x * 2u, srcW - 1u);
     uint x1 = min(tid.x * 2u + 1u, srcW - 1u);
@@ -97,7 +97,7 @@ RWTexture2D<unorm float> dstQuarter : register(u0);
 [numthreads(16, 16, 1)]
 void main(uint3 tid : SV_DispatchThreadID)
 {
-    if (tid.x >= dstW || tid.y >= dstH)
+    if (srcW == 0u || srcH == 0u || tid.x >= dstW || tid.y >= dstH)
         return;
     uint x0 = min(tid.x * 2u, srcW - 1u);
     uint x1 = min(tid.x * 2u + 1u, srcW - 1u);

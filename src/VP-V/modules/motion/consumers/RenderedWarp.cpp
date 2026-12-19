@@ -15,6 +15,7 @@
 
 #include <libplacebo/shaders/custom.h>
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <mutex>
@@ -982,6 +983,11 @@ if (b.x < size.x && b.y < size.y) {
 			return false;
 		}
 		const int w = cached->params.w, h = cached->params.h;
+		if (w <= 0 || h <= 0)
+		{
+			error = "invalid cached picture dimensions";
+			return false;
+		}
 		if (!Ensure(gpu, warped, w, h, hostReadable, true))
 		{
 			error = "no storable rgba32f texture";
@@ -1009,9 +1015,10 @@ if (b.x < size.x && b.y < size.y) {
 		const float nlsGeometry = static_cast<float>(g.nls.geometry);
 		const float nlsScale[2] = { static_cast<float>(g.nls.xScale), static_cast<float>(g.nls.yScale) };
 		const float nlsProtect[2] = { static_cast<float>(g.nls.xProtect), static_cast<float>(g.nls.yProtect) };
-		const float domain[4] = { g.nlsDomain.x0, g.nlsDomain.y0,
-			std::fabs(g.nlsDomain.x1 - g.nlsDomain.x0) > 0.0f ? g.nlsDomain.x1 - g.nlsDomain.x0 : 1.0f,
-			std::fabs(g.nlsDomain.y1 - g.nlsDomain.y0) > 0.0f ? g.nlsDomain.y1 - g.nlsDomain.y0 : 1.0f };
+		const float domSx = std::fabs(g.nlsDomain.x1 - g.nlsDomain.x0);
+		const float domSy = std::fabs(g.nlsDomain.y1 - g.nlsDomain.y0);
+		const float domain[4] = { (std::min)(g.nlsDomain.x0, g.nlsDomain.x1), (std::min)(g.nlsDomain.y0, g.nlsDomain.y1),
+			domSx > 0.0f ? domSx : 1.0f, domSy > 0.0f ? domSy : 1.0f };
 		const Dejudder::Settings none;
 		const Dejudder::Settings& ms = matcher ? *matcher : none;
 		const float featherPx = ms.holdFeatherPx;
@@ -1315,9 +1322,10 @@ if (b.x < size.x && b.y < size.y) {
 		const float nlsGeometry = static_cast<float>(g.nls.geometry);
 		const float nlsScale[2] = { static_cast<float>(g.nls.xScale), static_cast<float>(g.nls.yScale) };
 		const float nlsProtect[2] = { static_cast<float>(g.nls.xProtect), static_cast<float>(g.nls.yProtect) };
-		const float domain[4] = { g.nlsDomain.x0, g.nlsDomain.y0,
-			std::fabs(g.nlsDomain.x1 - g.nlsDomain.x0) > 0.0f ? g.nlsDomain.x1 - g.nlsDomain.x0 : 1.0f,
-			std::fabs(g.nlsDomain.y1 - g.nlsDomain.y0) > 0.0f ? g.nlsDomain.y1 - g.nlsDomain.y0 : 1.0f };
+		const float domSx = std::fabs(g.nlsDomain.x1 - g.nlsDomain.x0);
+		const float domSy = std::fabs(g.nlsDomain.y1 - g.nlsDomain.y0);
+		const float domain[4] = { (std::min)(g.nlsDomain.x0, g.nlsDomain.x1), (std::min)(g.nlsDomain.y0, g.nlsDomain.y1),
+			domSx > 0.0f ? domSx : 1.0f, domSy > 0.0f ? domSy : 1.0f };
 		const Dejudder::Settings none;
 		const Dejudder::Settings& ms = matcher ? *matcher : none;
 		const float taperTol = ms.matchTolerance;

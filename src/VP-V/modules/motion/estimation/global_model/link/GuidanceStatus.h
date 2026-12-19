@@ -17,6 +17,8 @@
 // Pure, header-only, C++14, deterministic. No clock: the hold runs on the pair durations the host measured.
 #pragma once
 
+#include <cmath>
+
 #include "GuidanceGate.h"
 
 #include <VP-V/core/FallbackCatalog.h>
@@ -57,7 +59,7 @@ namespace CameraLink
 				m_last = r;
 				return;
 			}
-			m_remaining -= pairSeconds > 0 ? pairSeconds : kGuidanceRefusalHoldSeconds;
+			m_remaining -= (std::isfinite(pairSeconds) && pairSeconds > 0.0) ? pairSeconds : kGuidanceRefusalHoldSeconds;
 			if (m_remaining < 0)
 				m_remaining = 0;
 		}

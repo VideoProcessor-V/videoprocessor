@@ -111,7 +111,7 @@ namespace CameraModel
 		if (in.cut) why = "scene cut";
 		else if (prev == nullptr) why = "no camera record";
 		else if (!prev->valid) { why = UnusableReason(prev->reason); if (why == nullptr) why = "camera record not valid"; }
-		else if (prev->confidence < cfg.minConfidence) why = "low confidence";
+		else if (!std::isfinite(prev->confidence) || prev->confidence < cfg.minConfidence) why = "low confidence";
 		else if (UnusableReason(prev->reason) != nullptr) why = UnusableReason(prev->reason);
 		if (why != nullptr)
 		{
@@ -126,9 +126,9 @@ namespace CameraModel
 			const size_t n = static_cast<size_t>(b->gridW) * static_cast<size_t>(b->gridH);
 			blocksOk = b->label.size() >= n && b->modelX.size() >= n && b->modelY.size() >= n;
 		}
-		const double k = (in.nextPairSeconds > 0.0 && prev->pairSeconds > 0.0) ? in.nextPairSeconds / prev->pairSeconds : 1.0;
+		const double k = (std::isfinite(in.nextPairSeconds) && in.nextPairSeconds > 0.0 && std::isfinite(prev->pairSeconds) && prev->pairSeconds > 0.0) ? in.nextPairSeconds / prev->pairSeconds : 1.0;
 		const double blockSize = b != nullptr && b->blockSize > 0 ? b->blockSize : 16.0;
-		const double precision = in.precisionPx > 0.0 ? in.precisionPx : 0.25 * blockSize / 16.0;
+		const double precision = (std::isfinite(in.precisionPx) && in.precisionPx > 0.0) ? in.precisionPx : 0.25 * blockSize / 16.0;
 
 		// ---- model as D1's global ----
 		if (sw.modelGlobal)

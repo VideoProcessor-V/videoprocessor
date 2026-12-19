@@ -31,6 +31,8 @@ bool VpvHostAccess::ImplFn::RunVpPhaseInterpolation(VpvHostAccess::ImplState& se
 	const FastObjects::FastObjectTrackSet* foPtr =
 		(self.fastObjectsHost.Active() && self.fastObjectsHost.TrackSetForFrame(self.dejudderExtras.vpPhaseSeqA, foTracks))
 		? &foTracks : nullptr;
+	if (!self.d3d11 || !self.d3d11->gpu)
+		return false;
 	return Vpv::MotionHost::RunVpPhaseInterpolationHost(
 		&self, self.frameInterpolator, self.log, self.d3d11->gpu, self.vpvSettings,
 		self.vpPhaseA, self.vpPhaseB, self.vpPhaseMotion, self.vpPhaseT, self.vpPhasePlanes,
@@ -145,7 +147,7 @@ void VpvHostAccess::ImplState::PrepareVpPhasePicture(
 	{
 		// W23-IR-M3: multi-period standalone gap fill traverses whole missed periods at unit rate and applies
 		// partial de-judder strength only to the sub-period fractional phase (eliminating end-of-gap snap).
-		const double k = static_cast<double>(vpFillGapFrames + 1u);
+		const double k = static_cast<double>(vpFillGapFrames) + 1.0;
 		const double u = vpOutputPhase * k;
 		const double whole = std::floor(u);
 		const double frac = u - whole;

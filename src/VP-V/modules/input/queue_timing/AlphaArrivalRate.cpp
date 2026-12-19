@@ -95,7 +95,7 @@ void AlphaArrivalRateEstimator::Add(double arrivalSeconds, double rateHintHz)
 		m_index += periods;
 	}
 	m_last = arrivalSeconds;
-	const double keep = std::exp(-1.0 / (rate * kWindowSeconds));
+	const double keep = std::exp(-periods / (rate * kWindowSeconds));
 	const double x = m_index;
 	const double y = arrivalSeconds - m_t0;
 	m_w = m_w * keep + 1.0;
@@ -491,7 +491,8 @@ AlphaCadenceCorrectionDecision VpvAlphaCadenceCorrectionPolicy::Evaluate(
 	decision.action = requested;
 	decision.deadlineFallback = !sceneAuthorized;
 	decision.sceneEventId = sceneAuthorized ? input.sceneEventId : 0;
-	m_lastSceneEventId = input.sceneEventId;
+	if (sceneAuthorized)
+		m_lastSceneEventId = input.sceneEventId;
 	m_phaseFrames += requested == AlphaCadenceAction::Drop ? -1.0 : 1.0;
 	m_plannedFrames = 0;
 	m_verificationPending = true;

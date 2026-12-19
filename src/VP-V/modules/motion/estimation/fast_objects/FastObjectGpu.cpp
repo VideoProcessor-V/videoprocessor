@@ -6773,8 +6773,11 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 				}
 				allocatedVramBytes_ = impl_->ComputeActualVramBytes();
 				D3D11_MAPPED_SUBRESOURCE tmapped = {};
-				if (FAILED(context->Map(impl_->activeTileBuf.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &tmapped)))
+				const HRESULT tileMapHr = context->Map(impl_->activeTileBuf.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &tmapped);
+				if (FAILED(tileMapHr) || !tmapped.pData)
 				{
+					if (SUCCEEDED(tileMapHr))
+						context->Unmap(impl_->activeTileBuf.Get(), 0);
 					SetFailure(GpuFailure::ResourceCreate, "Map(activeTileBuf) failed");
 					return false;
 				}
@@ -7000,8 +7003,11 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 		cb.mapNext2[3] = 1.0f / static_cast<float>(chromaH);
 
 		D3D11_MAPPED_SUBRESOURCE mapped = {};
-		if (FAILED(context->Map(impl_->cbParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+		const HRESULT cbMapHr = context->Map(impl_->cbParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+		if (FAILED(cbMapHr) || !mapped.pData)
 		{
+			if (SUCCEEDED(cbMapHr))
+				context->Unmap(impl_->cbParams.Get(), 0);
 			SetFailure(GpuFailure::ResourceCreate, "Map(cbParams) failed");
 			return false;
 		}
@@ -7847,8 +7853,11 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 		}
 
 		D3D11_MAPPED_SUBRESOURCE mapped = {};
-		if (FAILED(context->Map(impl_->cbSweptMask.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+		const HRESULT sweptMapHr = context->Map(impl_->cbSweptMask.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+		if (FAILED(sweptMapHr) || !mapped.pData)
 		{
+			if (SUCCEEDED(sweptMapHr))
+				context->Unmap(impl_->cbSweptMask.Get(), 0);
 			SetFailure(GpuFailure::ResourceCreate, "Map(cbSweptMask) failed");
 			return false;
 		}

@@ -1960,8 +1960,11 @@ namespace MotionAhead
 				vectors.resize(cells * 2);
 				costs.resize(cells);
 				D3D11_MAPPED_SUBRESOURCE map{};
-				if (!flowRead[i] || FAILED(context->Map(flowRead[i], 0, D3D11_MAP_READ, 0, &map)))
+				const HRESULT flowMapHr = flowRead[i] ? context->Map(flowRead[i], 0, D3D11_MAP_READ, 0, &map) : E_POINTER;
+				if (FAILED(flowMapHr) || !map.pData)
 				{
+					if (SUCCEEDED(flowMapHr) && flowRead[i])
+						context->Unmap(flowRead[i], 0);
 					std::lock_guard<std::mutex> lock(mutex);
 					error = "staging flow map failed";
 					return false;
@@ -1971,8 +1974,11 @@ namespace MotionAhead
 						static_cast<const uint8_t*>(map.pData) + static_cast<size_t>(y) * map.RowPitch,
 						static_cast<size_t>(f.gridW) * 4);
 				context->Unmap(flowRead[i], 0);
-				if (!costRead[i] || FAILED(context->Map(costRead[i], 0, D3D11_MAP_READ, 0, &map)))
+				const HRESULT costMapHr = costRead[i] ? context->Map(costRead[i], 0, D3D11_MAP_READ, 0, &map) : E_POINTER;
+				if (FAILED(costMapHr) || !map.pData)
 				{
+					if (SUCCEEDED(costMapHr) && costRead[i])
+						context->Unmap(costRead[i], 0);
 					std::lock_guard<std::mutex> lock(mutex);
 					error = "staging cost map failed";
 					return false;
@@ -2995,9 +3001,9 @@ namespace MotionAhead
 			const HRESULT hr = context->GetData(longPairEvent, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
 			if (hr == S_OK)
 				break;
-			if (FAILED(hr))
+			if (FAILED(hr) || (device && FAILED(device->GetDeviceRemovedReason())))
 			{
-				why = "the long pair's completion query failed";
+				why = "the long pair's completion query failed or device lost";
 				return false;
 			}
 			if (stoppingAtomic.load(std::memory_order_acquire) || std::chrono::steady_clock::now() - waitStart > std::chrono::seconds(10))

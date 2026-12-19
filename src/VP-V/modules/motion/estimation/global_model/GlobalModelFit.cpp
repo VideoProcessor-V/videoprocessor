@@ -837,7 +837,7 @@ namespace CameraModel
 
 		bool BuildField(const PairInput& in, const Config& c, Field& f, const std::vector<uint8_t>* waterMask = nullptr)
 		{
-			if (in.gridW <= 0 || in.gridH <= 0 || in.picture.Empty() || !(in.blockSize > 0) || !(in.pairSeconds > 0)
+			if (in.gridW <= 0 || in.gridH <= 0 || in.picture.Empty() || !std::isfinite(in.blockSize) || !(in.blockSize > 0.0) || !std::isfinite(in.pairSeconds) || !(in.pairSeconds > 0.0)
 				|| in.fwdX == nullptr || in.fwdY == nullptr || in.fwdTrust == nullptr)
 				return false;
 			f.gridW = in.gridW;
@@ -1087,7 +1087,7 @@ namespace CameraModel
 		{
 			const double W = pic.Width(), H = pic.Height();
 			const double r = 0.25 * std::sqrt(W * W + H * H);
-			const double t = pairSeconds > 0 ? pairSeconds : 1.0;
+			const double t = (std::isfinite(pairSeconds) && pairSeconds > 0.0) ? pairSeconds : 1.0;
 			out[0] = out[1] = (r > 0 ? prec / r : 0.0) / t;
 			out[2] = out[3] = prec / t;
 		}
@@ -2077,7 +2077,8 @@ namespace CameraModel
 		static void ApplyTl(Fitter& F, const PairInput& in, const CameraMotion& fit, const TlNext& n)
 		{
 			TwoLayerState& s = F.m_tl;
-			const int M = std::max(1, static_cast<int>(std::lround(F.m_config.layerSwapSeconds / in.pairSeconds)));
+			const double mRaw = (std::isfinite(in.pairSeconds) && in.pairSeconds > 0.0 && std::isfinite(F.m_config.layerSwapSeconds)) ? (F.m_config.layerSwapSeconds / in.pairSeconds) : 1.0;
+			const int M = std::max(1, static_cast<int>(std::lround(std::min(mRaw, 1.0e6))));
 			const bool ran = n.have && fit.valid;
 			if (ran)
 			{
@@ -3533,7 +3534,8 @@ namespace CameraModel
 			{
 				flags = 1;
 				const TwoLayerState& st = F.m_tl;
-				const int M = std::max(1, static_cast<int>(std::lround(c.layerSwapSeconds / in.pairSeconds)));
+				const double mRaw = (std::isfinite(in.pairSeconds) && in.pairSeconds > 0.0 && std::isfinite(c.layerSwapSeconds)) ? (c.layerSwapSeconds / in.pairSeconds) : 1.0;
+				const int M = std::max(1, static_cast<int>(std::lround(std::min(mRaw, 1.0e6))));
 				const int ringX = std::max(1, static_cast<int>(std::lround(c.borderRingFraction * (f.bx1 - f.bx0))));
 				const int ringY = std::max(1, static_cast<int>(std::lround(c.borderRingFraction * (f.by1 - f.by0))));
 				std::vector<uint8_t> ringMask(f.s.size(), 0);
@@ -4273,7 +4275,7 @@ namespace CameraModel
 		};
 		try
 		{
-			if (!(in.pairSeconds > 0) || in.gridW <= 0 || in.gridH <= 0 || in.picture.Empty() || !(in.blockSize > 0)
+			if (!std::isfinite(in.pairSeconds) || !(in.pairSeconds > 0.0) || in.gridW <= 0 || in.gridH <= 0 || in.picture.Empty() || !std::isfinite(in.blockSize) || !(in.blockSize > 0.0)
 				|| in.fwdX == nullptr || in.fwdY == nullptr || in.fwdTrust == nullptr)
 			{
 				rec.valid = false;
@@ -4328,10 +4330,10 @@ namespace CameraModel
 						rec.valid = true;
 						rec.seededFromNext = true;
 						rec.reason = Reason::PostCutSeeded;
-						const double dtRatio = (in.next->pairSeconds > 0.0 && in.pairSeconds > 0.0)
+						const double dtRatio = (std::isfinite(in.next->pairSeconds) && in.next->pairSeconds > 0.0 && std::isfinite(in.pairSeconds) && in.pairSeconds > 0.0)
 							? (in.pairSeconds / in.next->pairSeconds) : 1.0;
 						rec.params = seed.params;
-						if (in.next->pairSeconds != in.pairSeconds && in.next->pairSeconds > 0)
+						if (in.next->pairSeconds != in.pairSeconds && std::isfinite(in.next->pairSeconds) && in.next->pairSeconds > 0.0)
 							rec.params = TimeScale(seed.params, dtRatio, in.picture);
 						rec.rates = seed.rates;
 						rec.confidence = seed.confidence;
@@ -4364,7 +4366,7 @@ namespace CameraModel
 				rec.reason = Reason::Flash;
 				rec.confidence = 0;
 				if (in.next != nullptr && m_havePrevious && m_previous.valid && ReasonUsable(m_previous.reason)
-					&& m_previous.pairSeconds > 0 && in.next->pairSeconds > 0)
+					&& std::isfinite(m_previous.pairSeconds) && m_previous.pairSeconds > 0.0 && std::isfinite(in.next->pairSeconds) && in.next->pairSeconds > 0.0)
 				{
 					const Params pre = TimeScale(m_previous.params, in.pairSeconds / m_previous.pairSeconds, in.picture);
 					const Params preForNext = TimeScale(m_previous.params, in.next->pairSeconds / m_previous.pairSeconds, in.next->picture);
@@ -4424,7 +4426,7 @@ namespace CameraModel
 			Params h0;
 			const Params* h0p = nullptr;
 			if (m_havePrevious && m_previous.valid && ReasonUsable(m_previous.reason)
-				&& m_previous.pairSeconds > 0 && m_previous.picture == in.picture
+				&& std::isfinite(m_previous.pairSeconds) && m_previous.pairSeconds > 0.0 && m_previous.picture == in.picture
 				&& m_previous.params.type != ModelType::None
 				&& (m_previous.verdictFlags & kVerdictAnyDemotion) == 0)   // NIT-1: any unusable or demoted record seeds nothing (no h0, no early exit)
 			{

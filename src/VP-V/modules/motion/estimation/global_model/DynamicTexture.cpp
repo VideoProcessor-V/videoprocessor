@@ -27,10 +27,10 @@ namespace CameraModel
 		// when called directly (resolvedPrecPx <= 0), still honour the uniform quantization sigma q / sqrt(12).
 		inline double ResolvePrecision(const PairInput& in, double resolvedPrecPx)
 		{
-			if (resolvedPrecPx > 0.0)
+			if (IsFiniteBits(resolvedPrecPx) && resolvedPrecPx > 0.0)
 				return resolvedPrecPx;
-			const double base = in.precisionPx > 0.0 ? in.precisionPx : 0.25 * in.blockSize / 16.0;
-			return in.quantumPx > 0.0 ? (std::max)(base, in.quantumPx / std::sqrt(12.0)) : base;
+			const double base = (IsFiniteBits(in.precisionPx) && in.precisionPx > 0.0) ? in.precisionPx : 0.25 * in.blockSize / 16.0;
+			return (IsFiniteBits(in.quantumPx) && in.quantumPx > 0.0) ? (std::max)(base, in.quantumPx / std::sqrt(12.0)) : base;
 		}
 
 		// Evaluates the symmetric discrete vector curvature norm |nabla^2 v| and its derived noise sigma at (bx, by).
@@ -403,7 +403,7 @@ namespace CameraModel
 	{
 		DynTextureResult out;
 		const int gw = in.gridW, gh = in.gridH;
-		if (gw <= 0 || gh <= 0 || in.picture.Empty() || !(in.blockSize > 0) || !(in.pairSeconds > 0) || in.fwdX == nullptr
+		if (gw <= 0 || gh <= 0 || in.picture.Empty() || !IsFiniteBits(in.blockSize) || !(in.blockSize > 0.0) || !IsFiniteBits(in.pairSeconds) || !(in.pairSeconds > 0.0) || in.fwdX == nullptr
 			|| in.fwdY == nullptr || in.fwdTrust == nullptr || model.type == ModelType::None)
 			return out;
 		const size_t nb = static_cast<size_t>(gw) * static_cast<size_t>(gh);
@@ -412,7 +412,7 @@ namespace CameraModel
 		const double absThr2 = absThr * absThr;
 		const double absThrSafeLo2 = absThr2 * (1.0 - 1e-9);
 		const double rel2 = cfg.rel * cfg.rel;
-		const bool prevOk = state.have && state.gridW == gw && state.gridH == gh && state.picture == in.picture && state.seconds > 0;
+		const bool prevOk = state.have && state.gridW == gw && state.gridH == gh && state.picture == in.picture && IsFiniteBits(state.seconds) && state.seconds > 0.0;
 		const double k = prevOk ? in.pairSeconds / state.seconds : 1.0;
 
 		DynTextureBuffers& cb = state.cur;
@@ -636,7 +636,7 @@ namespace CameraModel
 		const double prec = ResolvePrecision(in, precPx);
 		const bool seqContinuous = !(in.pairFrom != 0 && state.lastPairTo != 0 && in.pairFrom != state.lastPairTo);
 		const bool prevOk = !in.cut && seqContinuous && state.have && state.gridW == gw && state.gridH == gh &&
-			state.picture == in.picture && state.seconds > 0 && in.pairSeconds > 0 &&
+			state.picture == in.picture && IsFiniteBits(state.seconds) && state.seconds > 0.0 && IsFiniteBits(in.pairSeconds) && in.pairSeconds > 0.0 &&
 			state.prev.valid.size() == nb;
 		const double k = prevOk ? in.pairSeconds / state.seconds : 1.0;
 		// Derived temporal difference threshold: for i.i.d. noise sigma = prec on each pair,
@@ -1013,7 +1013,7 @@ namespace CameraModel
 	void RecordRawFieldForWaterExclusion(const PairInput& in, DynTextureState& state)
 	{
 		const int gw = in.gridW, gh = in.gridH;
-		if (gw <= 0 || gh <= 0 || in.picture.Empty() || !(in.blockSize > 0) || !(in.pairSeconds > 0) ||
+		if (gw <= 0 || gh <= 0 || in.picture.Empty() || !IsFiniteBits(in.blockSize) || !(in.blockSize > 0.0) || !IsFiniteBits(in.pairSeconds) || !(in.pairSeconds > 0.0) ||
 			in.fwdX == nullptr || in.fwdY == nullptr || in.fwdTrust == nullptr)
 		{
 			state.Reset();

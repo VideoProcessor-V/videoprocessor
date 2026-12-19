@@ -11,6 +11,8 @@
 // Every transition is visible: trips and the remaining cool-down are counted for the status line. Deterministic.
 #pragma once
 
+#include <cmath>
+
 #include <VP-V/modules/motion/estimation/global_model/GlobalModelMeasurement.h>
 
 #include <cstdint>
@@ -47,7 +49,7 @@ namespace CameraLink
 			bool tripped = false;
 			if (m_cooldown > 0)
 			{
-				m_cooldown -= r.pairSeconds > 0 ? r.pairSeconds : 0;
+				m_cooldown -= (std::isfinite(r.pairSeconds) && r.pairSeconds > 0.0) ? r.pairSeconds : 0.0;
 				if (m_cooldown <= 0)
 				{
 					m_cooldown = 0;
@@ -74,7 +76,7 @@ namespace CameraLink
 		{
 			if (m_cooldown <= 0)
 				return;
-			m_cooldown -= pairSeconds > 0 ? pairSeconds : 0;
+			m_cooldown -= (std::isfinite(pairSeconds) && pairSeconds > 0.0) ? pairSeconds : 0.0;
 			if (m_cooldown <= 0)
 			{
 				m_cooldown = 0;

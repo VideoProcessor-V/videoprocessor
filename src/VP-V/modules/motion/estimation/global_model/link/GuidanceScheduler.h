@@ -18,6 +18,8 @@
 // Render thread except PublishLane (camera worker). Deterministic.
 #pragma once
 
+#include <cmath>
+
 #include "CameraLink.h"
 #include "CameraUsable.h"
 #include "GuidanceGate.h"
@@ -112,7 +114,7 @@ namespace CameraLink
 	{
 		if (fromSeq != 0)
 			return record.pairFrom == fromSeq;
-		if (!(nextPairSeconds > 0) || !(record.pairSeconds > 0))
+		if (!std::isfinite(nextPairSeconds) || !(nextPairSeconds > 0.0) || !std::isfinite(record.pairSeconds) || !(record.pairSeconds > 0.0))
 			return true;
 		const double r = nextPairSeconds / record.pairSeconds;
 		return r <= kSameCameraPairRatio && r >= 1.0 / kSameCameraPairRatio;

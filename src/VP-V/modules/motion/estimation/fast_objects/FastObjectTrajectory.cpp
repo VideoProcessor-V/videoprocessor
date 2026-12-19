@@ -586,7 +586,7 @@ namespace FastObjects
 					if (!(1.0 + kVal * sw.tNorm[i] > 0.25))
 						return false;
 				}
-				if (pairSeconds > 0.0 && !(1.0 + kVal * (pairSeconds / sw.tScale) > 0.25))
+				if (std::isfinite(pairSeconds) && pairSeconds > 0.0 && !(1.0 + kVal * (pairSeconds / sw.tScale) > 0.25))
 					return false;
 				const int dim = 2 * order;
 				double A[6][6];
@@ -743,7 +743,7 @@ namespace FastObjects
 			if (!CameraModel::IsFiniteBits(vx0) || !CameraModel::IsFiniteBits(vy0) ||
 				!CameraModel::IsFiniteBits(nextDispX) || !CameraModel::IsFiniteBits(nextDispY) ||
 				std::hypot(vx0, vy0) > maxSpeedPxSec ||
-				(pairSeconds > 0.0 && std::hypot(nextDispX, nextDispY) > maxSpeedPxSec * pairSeconds))
+				(std::isfinite(pairSeconds) && pairSeconds > 0.0 && std::hypot(nextDispX, nextDispY) > maxSpeedPxSec * pairSeconds))
 			{
 				return out;
 			}
@@ -876,7 +876,7 @@ namespace FastObjects
 			double pairSeconds,
 			bool hasStrongNvofBallSupport)
 		{
-			if (!cfg.enableEpipolarParallaxFilter || !obs.camPrevUsable || !(pairSeconds > 0.0) || winCount < 3)
+			if (!cfg.enableEpipolarParallaxFilter || !obs.camPrevUsable || !std::isfinite(pairSeconds) || !(pairSeconds > 0.0) || winCount < 3)
 				return false;
 			// Never reject Ballistic gravity arcs, Impulse bounces, motion-blur stretched balls,
 			// non-zero tangential acceleration fits, or physically corroborated balls.
@@ -2166,6 +2166,8 @@ namespace FastObjects
 
 		// Insert into ordered fixed-capacity ring (evicting oldest when full).
 		int slot = 0;
+		if (!std::isfinite(obs.timestampSec) || !std::isfinite(obs.dtFromPrevSec) || obs.dtFromPrevSec < 0.0)
+			return;
 		if (ringCount_ < kWindowRingCapacity)
 		{
 			slot = ringCount_++;
@@ -4317,7 +4319,7 @@ namespace FastObjects
 
 			// Impulse vertex bracketing check for pair (t, t+1).
 			if (cls.type == TrajectoryType::Impulse && cls.hasImpulse &&
-				cls.impulseTauSec > 0.0 && cls.impulseTauSec < pairSeconds)
+				std::isfinite(pairSeconds) && cls.impulseTauSec > 0.0 && cls.impulseTauSec < pairSeconds)
 			{
 				const double tauFrac = cls.impulseTauSec / pairSeconds;
 				double impImgX = cls.impulseX;

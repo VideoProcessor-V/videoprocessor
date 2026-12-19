@@ -28,14 +28,14 @@ namespace CameraModel
 		out.seedX.assign(n, 0.0f);
 		out.seedY.assign(n, 0.0f);
 
-		const double precision = precisionPx > 0.0 ? precisionPx : 0.25 * b.blockSize / 16.0;
+		const double precision = (std::isfinite(precisionPx) && precisionPx > 0.0) ? precisionPx : 0.25 * b.blockSize / 16.0;
 		out.narrowRadiusPx = cfg.narrowRadiusSigmas * precision;
 		const bool haveModel = b.modelX.size() >= n && b.modelY.size() >= n;
 		const bool haveLabel = b.label.size() >= n;
 		// 3:2 and other uneven cadences: the next pair can last longer or shorter than the previous one,
 		// so every seed vector (model and previous forward vector) is scaled by the ratio of the pair
 		// durations (a displacement is proportional to the time it spans). <= 0 means no scaling.
-		const double k = (nextPairSeconds > 0.0 && prev->pairSeconds > 0.0) ? nextPairSeconds / prev->pairSeconds : 1.0;
+		const double k = (std::isfinite(nextPairSeconds) && nextPairSeconds > 0.0 && std::isfinite(prev->pairSeconds) && prev->pairSeconds > 0.0) ? nextPairSeconds / prev->pairSeconds : 1.0;
 		const bool haveExcluded = b.excluded.size() >= n;
 		if (haveModel)
 			for (size_t i = 0; i < n; ++i) { out.seedX[i] = static_cast<float>(k * b.modelX[i]); out.seedY[i] = static_cast<float>(k * b.modelY[i]); }

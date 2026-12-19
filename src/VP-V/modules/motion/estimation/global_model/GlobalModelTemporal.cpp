@@ -67,7 +67,7 @@ namespace CameraModel
 	bool TemporalFilter::Predict(double dtSeconds, SimilarityRates& out) const
 	{
 		if (!m_valid) return false;
-		const double dt = dtSeconds > 0 ? dtSeconds : 0;
+		const double dt = (std::isfinite(dtSeconds) && dtSeconds > 0.0) ? dtSeconds : 0.0;
 		double p[4];
 		for (int c = 0; c < 4; ++c) p[c] = m_value[c] + m_rate[c] * dt;
 		out = FromArray(p);
@@ -77,7 +77,7 @@ namespace CameraModel
 	double TemporalFilter::Consistency(double dtSeconds, const SimilarityRates& measured, const double* floorSigma) const
 	{
 		if (!m_valid) return 0.5;
-		const double dt = dtSeconds > 0 ? dtSeconds : 0;
+		const double dt = (std::isfinite(dtSeconds) && dtSeconds > 0.0) ? dtSeconds : 0.0;
 		double m[4];
 		ToArray(measured, m);
 		double pred[4];

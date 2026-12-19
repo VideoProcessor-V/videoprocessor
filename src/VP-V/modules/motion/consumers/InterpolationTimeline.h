@@ -109,7 +109,7 @@ namespace InterpolationTimeline
 			return d;
 		const float s = std::isfinite(effectiveStrength) ? RampMath::Clamp01NanToZero(effectiveStrength) : 1.0f;
 		d.keepActive = true;
-		d.strength = effectiveStrength;
+		d.strength = s;
 		d.phaseScale = s;
 		return d;
 	}
@@ -153,15 +153,16 @@ namespace InterpolationTimeline
 			double sourceHz, double displayHz, bool discontinuity)
 		{
 			outputs.clear();
+			const double period = (std::isfinite(sourceHz) && sourceHz > 0.0) ? (1.0 / sourceHz) : 0.0;
+			const double displayPeriod = (std::isfinite(displayHz) && displayHz > 0.0) ? (trim / displayHz) : 0.0;
 			if (!(sourceHz > 0.0) || !(displayHz > 0.0) || !std::isfinite(pts) || !std::isfinite(sourceHz) ||
-				!std::isfinite(displayHz))
+				!std::isfinite(displayHz) || !(period > 0.0) || !std::isfinite(period) || !(displayPeriod > 0.0) || !std::isfinite(displayPeriod))
 			{
 				// Rates unknown: A at its own time, today's single present.
 				Reset();
-				outputs.push_back({ pts, 0.0 });
+				outputs.push_back({ std::isfinite(pts) ? pts : 0.0, 0.0 });
 				return outputs;
 			}
-			const double period = 1.0 / sourceHz, displayPeriod = trim / displayHz;
 			const int maxSpan = MaxSpanFrames(sourceHz, spanInTime);
 			const int pairSpan = MaxPairSpanFrames(sourceHz, displayHz, spanInTime);   // fits kMaxOutputs
 			if (initialized && !discontinuity && generation == lastGeneration && sequence == lastSequence &&

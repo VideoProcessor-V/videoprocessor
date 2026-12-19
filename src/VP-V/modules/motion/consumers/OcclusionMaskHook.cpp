@@ -25,7 +25,10 @@ namespace OcclusionMask
 float nls_radius(float radius, float scale, float protect)
 {
     if (nls_geometry < 0.5 || protect <= 0.0)
-        return scale * radius - (scale - 1.0) * pow(radius, nls_curve);
+    {
+        float r = max(radius, 0.0);
+        return scale * r - (scale - 1.0) * (r <= 0.0 ? 0.0 : pow(r, max(nls_curve, 1e-4)));
+    }
     if (radius <= protect)
         return radius * scale;
     float span = 1.0 - protect;

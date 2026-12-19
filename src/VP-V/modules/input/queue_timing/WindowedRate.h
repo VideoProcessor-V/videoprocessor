@@ -120,7 +120,8 @@ public:
         if (!(sxx > 0.0) || !(sxy > 0.0))
             return 0.0;
         const double period = sxy / sxx;
-        return std::isfinite(period) && period > 0.0 ? 1.0 / period : 0.0;
+        const double hz = (std::isfinite(period) && period > 0.0) ? (1.0 / period) : 0.0;
+        return std::isfinite(hz) ? hz : 0.0;
     }
 
 private:

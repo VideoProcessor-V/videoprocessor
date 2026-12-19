@@ -608,7 +608,7 @@ namespace DejudderPolicy
 		if (extraIds.empty() || !isExtra(presentCount))
 			return false;
 		uint32_t main = presentCount;
-		while (main > 0 && isExtra(main))
+		for (size_t i = 0; i <= extraIds.size() && isExtra(main); ++i)
 			--main;
 		presentCount = main;
 		for (const auto& entry : mainRefresh)

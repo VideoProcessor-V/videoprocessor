@@ -1193,9 +1193,10 @@ namespace CameraModel
 			runIndirect(kCand, filtArgs, kIndFiltCand);
 			if (!useStrat)
 			{
+				ctx->CSSetUnorderedAccessViews(0, 1, &indGnUav, nullptr);
+				ctx->CSSetShaderResources(5, 1, &binSrv);
 				runIndirect(kThr, filtArgs, kIndFiltOne);
 				ctx->CSSetUnorderedAccessViews(0, 1, &nullBinUav, nullptr);
-				ctx->CSSetShaderResources(5, 1, &binSrv);
 			}
 			else
 			{
@@ -1213,7 +1214,9 @@ namespace CameraModel
 			runIndirect(kRowPrefix, filtArgs, kIndFiltOne);
 			runIndirect(kCompact, filtArgs, kIndFiltRows);
 			runIndirect(kResid, filtArgs, kIndFiltResid);
+			ctx->CSSetUnorderedAccessViews(0, 1, &indGnUav, nullptr);
 			runIndirect(kMedian, filtArgs, kIndFiltOne);
+			ctx->CSSetUnorderedAccessViews(0, 1, &nullBinUav, nullptr);
 		};
 		// Phase 0: measure candidates and initial robustSigma on UNBLURRED raw planes first.
 		ctx->CSSetConstantBuffers(0, 1, cbsBase);
@@ -1319,12 +1322,12 @@ namespace CameraModel
 		const RefineOptions& o = m_options;
 		uint32_t st[kStateSlots * 2] = {};
 		D3D11_MAPPED_SUBRESOURCE map = {};
-		bool read = queryOk && SUCCEEDED(context->Map(im.staging.Get(), 0, D3D11_MAP_READ, 0, &map));
+		const HRESULT mapHr = queryOk ? context->Map(im.staging.Get(), 0, D3D11_MAP_READ, 0, &map) : E_FAIL;
+		bool read = SUCCEEDED(mapHr) && map.pData != nullptr;
 		if (read)
-		{
 			std::memcpy(st, map.pData, sizeof(st));
+		if (SUCCEEDED(mapHr))
 			context->Unmap(im.staging.Get(), 0);
-		}
 		if (im.timed)
 		{
 			double gpuMs = 0.0;

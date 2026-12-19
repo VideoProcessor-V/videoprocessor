@@ -739,13 +739,18 @@ private:
                     const Sampled w = SampleField(*ba, rx, ry);
                     if (!std::isfinite(w.dx) || !std::isfinite(w.dy) || !std::isfinite(w.trust))
                         continue;
-                    const double ex = static_cast<double>(v.dx) + static_cast<double>(w.dx);
-                    const double ey = static_cast<double>(v.dy) + static_cast<double>(w.dy);
-                    const double ed = std::sqrt(ex * ex + ey * ey);
-                    if (!std::isfinite(ed))
-                        continue;
-                    e = static_cast<float>(ed);
-                    consistency = OpticalFlowTrust::FallOff(tol, 2.0f * tol, e);
+                    if (w.trust > 0.0f) {
+                        const double ex = static_cast<double>(v.dx) + static_cast<double>(w.dx);
+                        const double ey = static_cast<double>(v.dy) + static_cast<double>(w.dy);
+                        const double ed = std::sqrt(ex * ex + ey * ey);
+                        if (!std::isfinite(ed))
+                            continue;
+                        e = static_cast<float>(ed);
+                        consistency = OpticalFlowTrust::FallOff(tol, 2.0f * tol, e);
+                    } else {
+                        e = 2.0f * tol;
+                        consistency = noRevTrust;
+                    }
                 } else {
                     e = 2.0f * tol;
                     consistency = noRevTrust;

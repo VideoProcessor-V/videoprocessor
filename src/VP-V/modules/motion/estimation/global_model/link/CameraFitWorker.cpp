@@ -750,7 +750,7 @@ namespace CameraLink
 		{
 			const uint64_t fromSeq = job.field ? job.field->pairFrom : 0;
 			const uint64_t toSeq = job.field ? job.field->pairTo : 0;
-			if (job.facts.pairSeconds > 0)
+			if (std::isfinite(job.facts.pairSeconds) && job.facts.pairSeconds > 0.0)
 				m_lastPairSeconds = job.facts.pairSeconds;   // the measured pair period (never a rate literal)
 			// R-H2: the wait budget fits the whole job inside one pair period. At the refine, the fit has spent `elapsed` (field assembly,
 			// RANSAC, the ladder: the bulk of it); the rest after R3 (signals, labels) is bounded by that, so the GPU may take what remains

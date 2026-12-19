@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <cstddef>
 #include <cstdint>
 
@@ -203,6 +204,9 @@ namespace MotionAhead
 		if (!measured)
 			return referenceFrames;
 		const double frames = std::floor(static_cast<double>(referenceFrames) * kSustainReferencePeriodMs / periodMs + 0.5);
+		const double maxFrames = static_cast<double>((std::numeric_limits<unsigned>::max)());
+		if (!std::isfinite(frames) || frames >= maxFrames)
+			return (std::numeric_limits<unsigned>::max)();
 		return frames < 1.0 ? 1u : static_cast<unsigned>(frames);
 	}
 	inline unsigned SustainFramesFor(unsigned referenceFrames, double periodMs)

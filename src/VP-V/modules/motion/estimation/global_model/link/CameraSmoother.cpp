@@ -78,7 +78,7 @@ namespace CameraLink
 				for (size_t i = 0; i < count; ++i)
 				{
 					const CameraModel::CameraMotion& r = *members[i].rec;
-					if (!(r.pairSeconds > 0.0)) continue;
+					if (!std::isfinite(r.pairSeconds) || !(r.pairSeconds > 0.0)) continue;
 					CameraModel::SimilarityRates rates;
 					if (!CameraModel::ToSimilarity(r.params, r.picture, r.pairSeconds, rates))
 						rates = r.rates;
@@ -120,7 +120,7 @@ namespace CameraLink
 			for (size_t i = 0; i < count; ++i)
 			{
 				const CameraModel::CameraMotion& r = *members[i].rec;
-				if (!(r.pairSeconds > 0.0))
+				if (!std::isfinite(r.pairSeconds) || !(r.pairSeconds > 0.0))
 					continue;
 				const double rw = 0.5 * r.picture.Width(), rh = 0.5 * r.picture.Height();
 				const double cx[4] = { -rw, rw, -rw, rw };
@@ -187,7 +187,7 @@ namespace CameraLink
 		LooEval EvaluateLooInnovation(uint64_t seq, const CameraModel::CameraMotion& causal, FindPtrFn&& findPtr)
 		{
 			LooEval eval;
-			if (seq == 0 || !(causal.pairSeconds > 0.0) || causal.picture.Empty())
+			if (seq == 0 || !std::isfinite(causal.pairSeconds) || !(causal.pairSeconds > 0.0) || causal.picture.Empty())
 				return eval;
 			const CameraModel::CameraMotion* prev1 = findPtr(seq - 1);
 			const CameraModel::CameraMotion* next1 = findPtr(seq + 1);
@@ -208,9 +208,9 @@ namespace CameraLink
 					const double diag = std::hypot(static_cast<double>(causal.picture.Width()),
 						static_cast<double>(causal.picture.Height()));
 					eval.innovationPx = CameraModel::MaxCornerDifference(causal.params, eval.looHat, causal.picture) * diag;
-					const double baseThrPx = (causal.blocks && causal.blocks->absThresholdPx > 0.0f)
+					const double baseThrPx = (causal.blocks && std::isfinite(causal.blocks->absThresholdPx) && causal.blocks->absThresholdPx > 0.0f)
 						? static_cast<double>(causal.blocks->absThresholdPx)
-						: (causal.absThresholdPx > 0.0
+						: ((std::isfinite(causal.absThresholdPx) && causal.absThresholdPx > 0.0)
 							? causal.absThresholdPx
 							: DerivedLooBaseThresholdPx(causal.picture));
 					const double looThrPx = baseThrPx * (haveCubic4 ? std::sqrt(35.0 / 18.0) : std::sqrt(1.5)), sideThr = baseThrPx * std::sqrt(2.0);

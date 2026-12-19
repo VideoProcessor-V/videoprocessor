@@ -387,7 +387,7 @@ namespace CameraLink
 			++m_counters.notOnTime[size_t(out.miss)];
 		m_hold.Observe(out.refusal, pairSeconds);
 		if (m_narrowIdleRemaining > 0)
-			m_narrowIdleRemaining -= pairSeconds > 0 ? pairSeconds : kGuidanceRefusalHoldSeconds;
+			m_narrowIdleRemaining -= (std::isfinite(pairSeconds) && pairSeconds > 0.0) ? pairSeconds : kGuidanceRefusalHoldSeconds;
 		if (m_bench && !out.frame)
 		{
 			BenchRow row;

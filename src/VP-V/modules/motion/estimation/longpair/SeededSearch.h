@@ -32,7 +32,9 @@ namespace VpLongPair
 	inline void SearchDirection(const uint8_t* a, const uint8_t* b, int w, int h, const std::vector<int16_t>& seedS105,
 		int radius, std::vector<int16_t>& vec, std::vector<uint8_t>& cost)
 	{
-		const int gw = GridOf(w), gh = GridOf(h), win = 8, margin = 2, n = 2 * radius + 1;
+		const int gw = GridOf(w), gh = GridOf(h), win = 8, margin = 2;
+		if (radius < 0 || gw <= 0 || gh <= 0) { vec.clear(); cost.clear(); return; }
+		const int n = 2 * radius + 1;
 		vec.assign(static_cast<size_t>(gw) * gh * 2, 0);
 		cost.assign(static_cast<size_t>(gw) * gh, 0);
 		std::vector<int> costs(static_cast<size_t>(n) * n);
@@ -192,7 +194,7 @@ namespace VpLongPair
 	// Both directions. `hint` may be null or invalid (zero seed).
 	inline bool SeededSearchPair(const uint8_t* a, const uint8_t* b, int w, int h, const HintField* hint, Field& out, int radius = kSearchRadius)
 	{
-		if (!a || !b || w <= 0 || h <= 0)
+		if (!a || !b || w <= 0 || h <= 0 || radius < 0)
 			return false;
 		out.gridW = GridOf(w);
 		out.gridH = GridOf(h);
