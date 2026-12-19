@@ -68,7 +68,7 @@ namespace VpLongPair
 		if (!std::isfinite(v))
 			return 0;
 		const float s = std::floor(v * 32.0f + 0.5f);
-		return static_cast<int16_t>(std::min(std::max(s, -32767.0f), 32767.0f));
+		return static_cast<int16_t>((std::min)((std::max)(s, -32767.0f), 32767.0f));
 	}
 	inline float FromS105(int16_t v) { return static_cast<float>(v) / 32.0f; }
 
@@ -84,7 +84,7 @@ namespace VpLongPair
 		out.assign(static_cast<size_t>(gw) * gh * 2, 0);
 		auto at = [&](const std::vector<float>& v, int x, int y)
 		{
-			const float f = v[static_cast<size_t>(std::min(std::max(y, 0), hint.gridH - 1)) * hint.gridW + std::min(std::max(x, 0), hint.gridW - 1)];
+			const float f = v[static_cast<size_t>((std::min)((std::max)(y, 0), hint.gridH - 1)) * hint.gridW + (std::min)((std::max)(x, 0), hint.gridW - 1)];
 			return std::isfinite(f) ? f : 0.0f;
 		};
 		for (int cy = 0; cy < gh; ++cy)

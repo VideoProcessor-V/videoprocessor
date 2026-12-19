@@ -79,8 +79,8 @@ namespace VpUnit
 			const float fx = std::floor(x), fy = std::floor(y);
 			const float tx = x - fx, ty = y - fy;
 			const int ix = static_cast<int>(fx), iy = static_cast<int>(fy);
-			const int x0 = std::min(std::max(ix, 0), w - 1), x1 = std::min(std::max(ix + 1, 0), w - 1);
-			const int y0 = std::min(std::max(iy, 0), h - 1), y1 = std::min(std::max(iy + 1, 0), h - 1);
+			const int x0 = (std::min)((std::max)(ix, 0), w - 1), x1 = (std::min)((std::max)(ix + 1, 0), w - 1);
+			const int y0 = (std::min)((std::max)(iy, 0), h - 1), y1 = (std::min)((std::max)(iy + 1, 0), h - 1);
 			const float a = plane[static_cast<size_t>(y0) * w + x0], b = plane[static_cast<size_t>(y0) * w + x1];
 			const float c = plane[static_cast<size_t>(y1) * w + x0], d = plane[static_cast<size_t>(y1) * w + x1];
 			const float top = a * (1.0f - tx) + b * tx;
@@ -95,7 +95,7 @@ namespace VpUnit
 			for (int j = 0; j < win; ++j)
 				for (int i = 0; i < win; ++i)
 				{
-					const int ax = std::min(std::max(ox + i, 0), in.w - 1), ay = std::min(std::max(oy + j, 0), in.h - 1);
+					const int ax = (std::min)((std::max)(ox + i, 0), in.w - 1), ay = (std::min)((std::max)(oy + j, 0), in.h - 1);
 					const float a = in.lumaA[static_cast<size_t>(ay) * in.w + ax];
 					const float b = Sample(in.lumaB, in.w, in.h, static_cast<float>(ox + i) + bx, static_cast<float>(oy + j) + by);
 					s += std::fabs(a - b);
@@ -110,7 +110,7 @@ namespace VpUnit
 			if (!(den > 1e-6f))
 				return 0.0f;
 			const float off = (cm - cp) / (2.0f * den);
-			return std::min(std::max(off, -0.5f), 0.5f);
+			return (std::min)((std::max)(off, -0.5f), 0.5f);
 		}
 
 		struct Surface
@@ -197,7 +197,7 @@ namespace VpUnit
 			if (win->mean > 1e-6f)
 			{
 				float c = 1.0f - win->best / win->mean;
-				c = std::min(std::max(c, 0.0f), 1.0f);
+				c = (std::min)((std::max)(c, 0.0f), 1.0f);
 				out.confidence = static_cast<uint8_t>(std::floor(255.0f * c + 0.5f));
 			}
 			bool boundary = saturated;
@@ -311,23 +311,28 @@ namespace VpUnit
 		inline void Offset(const Block* field, int gridW, int gridH, int blockSource, float px, float py, float& ox, float& oy)
 		{
 			ox = oy = 0.0f;
+			if (!field || gridW <= 0 || gridH <= 0 || blockSource <= 0 || !std::isfinite(px) || !std::isfinite(py))
+				return;
 			const float bs = static_cast<float>(blockSource);
-			const int cx = std::min(std::max(static_cast<int>(std::floor(px / bs)), 0), gridW - 1);
-			const int cy = std::min(std::max(static_cast<int>(std::floor(py / bs)), 0), gridH - 1);
+			const float fcx = (std::min)((std::max)(std::floor(px / bs), 0.0f), static_cast<float>(gridW - 1));
+			const float fcy = (std::min)((std::max)(std::floor(py / bs), 0.0f), static_cast<float>(gridH - 1));
+			const int cx = static_cast<int>(fcx);
+			const int cy = static_cast<int>(fcy);
 			const Block& own = field[static_cast<size_t>(cy) * gridW + cx];
-			if (own.flags & (kBoundary | kOccluded | kInvalid))
+			if ((own.flags & (kBoundary | kOccluded | kInvalid)) || !std::isfinite(own.vx) || !std::isfinite(own.vy))
 				return;
 			const float u = px / bs - 0.5f, v = py / bs - 0.5f;
 			const float fu = std::floor(u), fv = std::floor(v);
 			const float tx = u - fu, ty = v - fv;
-			const int i0 = static_cast<int>(fu), j0 = static_cast<int>(fv);
+			const int i0 = static_cast<int>((std::min)((std::max)(fu, -1.0f), static_cast<float>(gridW)));
+			const int j0 = static_cast<int>((std::min)((std::max)(fv, -1.0f), static_cast<float>(gridH)));
 			float vx[4], vy[4];
 			for (int k = 0; k < 4; ++k)
 			{
-				const int ii = std::min(std::max(i0 + (k & 1), 0), gridW - 1);
-				const int jj = std::min(std::max(j0 + (k >> 1), 0), gridH - 1);
+				const int ii = (std::min)((std::max)(i0 + (k & 1), 0), gridW - 1);
+				const int jj = (std::min)((std::max)(j0 + (k >> 1), 0), gridH - 1);
 				const Block& b = field[static_cast<size_t>(jj) * gridW + ii];
-				const bool use = !(b.flags & (kBoundary | kOccluded | kInvalid));
+				const bool use = !(b.flags & (kBoundary | kOccluded | kInvalid)) && std::isfinite(b.vx) && std::isfinite(b.vy);
 				vx[k] = use ? b.vx : own.vx;
 				vy[k] = use ? b.vy : own.vy;
 			}

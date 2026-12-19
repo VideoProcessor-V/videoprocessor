@@ -577,7 +577,7 @@ namespace DejudderPolicy
 			decision.stop = Stop::PastNextFrame;
 			return decision;
 		}
-		decision.delta = std::max(0.0, decision.delta);
+		decision.delta = (std::max)(0.0, decision.delta);
 		decision.present = true;
 		return decision;
 	}

@@ -180,7 +180,8 @@ bool last_in_a_;
 
 float luma_prev(ivec2 p)
 {
-    p = clamp(p, ivec2(0), min(full_size, imageSize(PREV_NEXT)) - ivec2(1));
+    ivec2 psize = last_in_a_ ? imageSize(PREV) : imageSize(PREV_NEXT);
+    p = clamp(p, ivec2(0), max(ivec2(0), min(full_size, psize) - ivec2(1)));
     // Audit 2026-10-16: PREV/PREV_NEXT hold the quantizer's x = src * in_scale,
     // which in true 10-bit mode (color_bits > 9) is 10-bit codes (x1023), while
     // luma_cur and the match tolerance are in 8-bit units (x1023/4). Bring the
@@ -297,7 +298,7 @@ void hook()
     bool searching = motion_compensation >= 0.5 && vector_source <= 0.5 && static_refresh <= 0.5;
     vec4 tag = imageLoad(LQPREV, ivec2(0));
     prev_valid = !ods_nonfinite4(tag) && abs(tag.g - VALID_TAG) < 1e-3;
-    if (prev_valid && lq_size.x > 1) {
+    if (prev_valid && lq_size.x > 1 && imageSize(LQPREV).x > 1) {
         float lq1_inst = imageLoad(LQPREV, ivec2(1, 0)).a;
         prev_valid = !ods_nonfinite(lq1_inst) && abs(lq1_inst - INSTANCE_STAMP) < 0.25;
     }
@@ -419,7 +420,9 @@ void hook()
     full_scale = color_bits > 9.0 ? 1023.0 / 4.0 :
         ((levels_full < 0.5 && swapchain_bits > 9.0) ? 255.75 : 255.0);
     ivec2 corner = block * 16;
-    ivec2 tagpos = clamp(corner, ivec2(0), min(imageSize(RESID_NEXT), imageSize(PREV_NEXT)) - ivec2(1));
+    ivec2 rsize = last_in_a_ ? imageSize(RESID) : imageSize(RESID_NEXT);
+    ivec2 psize = last_in_a_ ? imageSize(PREV) : imageSize(PREV_NEXT);
+    ivec2 tagpos = clamp(corner, ivec2(0), max(ivec2(0), min(rsize, psize) - ivec2(1)));
     vec4 rtag = last_in_a_ ? imageLoad(RESID, tagpos) : imageLoad(RESID_NEXT, tagpos);
     vec4 ptag = last_in_a_ ? imageLoad(PREV, tagpos) : imageLoad(PREV_NEXT, tagpos);
     bool refine = run_search && !ods_nonfinite4(rtag) && !ods_nonfinite4(ptag) &&

@@ -145,6 +145,7 @@ namespace VpMotion
 			vpSkipOutput=planned.empty();
 			vpSkipIsUpdate=planned.empty()&&vpTimeline.Updates()!=updatesBefore;
 			motionOutputs.clear();
+			vpPhases.clear();
 			for(const auto& o:planned){
 				motionOutputs.push_back(o.pts);
 				vpPhases.push_back(o.phase);

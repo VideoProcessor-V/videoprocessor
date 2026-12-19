@@ -483,6 +483,8 @@ namespace CameraLink
 		std::lock_guard<std::mutex> lock(m_mutex);
 		m_running.store(false, std::memory_order_release);
 		m_queue.clear();
+		m_tick = false;
+		m_idleCv.notify_all();
 	}
 
 	bool CameraFitWorker::Submit(const CameraFitJob& submitted)

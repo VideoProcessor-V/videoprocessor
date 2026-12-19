@@ -1951,7 +1951,7 @@ namespace MotionAhead
 		flow->gridW = (s.halfW + 3) / 4;
 		flow->gridH = (s.halfH + 3) / 4;
 		// Reads one stream's staging copies (flow, cost; forward then backward) into `f`; false (error set) on a map failure.
-		auto readStream = [&](Flow& f, CComPtr<ID3D11Texture2D>* flowRead, CComPtr<ID3D11Texture2D>* costRead) {
+		auto readStream = [&](Flow& f, CComPtr<ID3D11Texture2D>* flowRead, CComPtr<ID3D11Texture2D>* costRead, bool reportSharedError) {
 			const size_t cells = static_cast<size_t>(f.gridW) * f.gridH;
 			for (int i = 0; i < 2; ++i)
 			{
@@ -1965,8 +1965,11 @@ namespace MotionAhead
 				{
 					if (SUCCEEDED(flowMapHr) && flowRead[i])
 						context->Unmap(flowRead[i], 0);
-					std::lock_guard<std::mutex> lock(mutex);
-					error = "staging flow map failed";
+					if (reportSharedError)
+					{
+						std::lock_guard<std::mutex> lock(mutex);
+						error = "staging flow map failed";
+					}
 					return false;
 				}
 				for (int y = 0; y < f.gridH; ++y)
@@ -1979,8 +1982,11 @@ namespace MotionAhead
 				{
 					if (SUCCEEDED(costMapHr) && costRead[i])
 						context->Unmap(costRead[i], 0);
-					std::lock_guard<std::mutex> lock(mutex);
-					error = "staging cost map failed";
+					if (reportSharedError)
+					{
+						std::lock_guard<std::mutex> lock(mutex);
+						error = "staging cost map failed";
+					}
 					return false;
 				}
 				for (int y = 0; y < f.gridH; ++y)
@@ -1991,7 +1997,7 @@ namespace MotionAhead
 			}
 			return true;
 		};
-		if (!readStream(*flow, s.flowRead, s.costRead))
+		if (!readStream(*flow, s.flowRead, s.costRead, true))
 			return false;
 		// RA1-M2: capture shared mapMs before mapping the camera stream so shared serviceMs excludes camera readback.
 		const double mapMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mapStart).count();
@@ -2004,7 +2010,7 @@ namespace MotionAhead
 			cameraFlow->halfH = flow->halfH;
 			cameraFlow->gridW = flow->gridW;
 			cameraFlow->gridH = flow->gridH;
-			if (!readStream(*cameraFlow, s.camFlowRead, s.camCostRead))
+			if (!readStream(*cameraFlow, s.camFlowRead, s.camCostRead, false))
 			{
 				cameraFlow.reset();
 				FailCameraSession("the camera session's readback failed");

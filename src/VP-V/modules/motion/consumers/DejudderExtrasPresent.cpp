@@ -769,7 +769,7 @@ namespace Vpv
 					decision.present = true;
 					decision.targetVsync = slot.vsync;
 					decision.delta = slot.delta;
-					syncInterval = static_cast<UINT>(std::max(1, std::min(slot.interval, RenderAhead::kMaxSyncInterval)));
+					syncInterval = static_cast<UINT>((std::max)(1, (std::min)(slot.interval, RenderAhead::kMaxSyncInterval)));
 					plannedShift = slot.shift;
 				}
 				else
@@ -854,7 +854,7 @@ namespace Vpv
 					}
 					// Too late to render for that vsync: B's refresh must stay free.
 					if (static_cast<double>(PerformanceCounterNow()) / qpc +
-						std::max(f.renderMs, dejudderExtras.dejudderExtraStats.lastMs) / 1000.0 + 0.004 > decision.targetVsync)
+						(std::max)(f.renderMs, dejudderExtras.dejudderExtraStats.lastMs) / 1000.0 + 0.004 > decision.targetVsync)
 					{
 						failure = "too late for the refresh";
 						break;
@@ -1281,12 +1281,12 @@ namespace Vpv
 					SteadyClock::now() - extraStart).count();
 				if (queuedMode && !renderAheadTimersReady)   // no GPU timer: the CPU time without the FIFO wait
 					(externalThisExtra ? renderAheadExtraCostExternal : renderAheadExtraCostOwn).Add(RenderAheadNow(),
-						std::max(0.0, dejudderExtras.dejudderExtraStats.lastMs - blockMs));
+						(std::max)(0.0, dejudderExtras.dejudderExtraStats.lastMs - blockMs));
 				// Render-ahead: a full FIFO is the back-pressure that paces it, not a stall.
 				if (!queuedMode && blockMs > 500.0 * displayPeriod)
 					++dejudderExtras.dejudderExtraStats.swapchainFull;
-				native->GetLastPresentCount(&presentId);
-				if (queuedMode)
+				const bool havePresentId = SUCCEEDED(native->GetLastPresentCount(&presentId)) && presentId != 0;
+				if (queuedMode && havePresentId)
 				{
 					plannedIds.emplace_back(presentId, decision.targetVsync);
 					renderAheadPresenter.presentIntervals.emplace_back(presentId, static_cast<int>(syncInterval));
@@ -1302,12 +1302,15 @@ namespace Vpv
 					if (lateBy > 0)
 					{
 						++renderAheadPresenter.lateByPresent;
-						openLoopLateRefreshes = std::max(openLoopLateRefreshes, lateBy);
+						openLoopLateRefreshes = (std::max)(openLoopLateRefreshes, lateBy);
 					}
 				}
-				dejudderExtras.dejudderExtraIds.push_back(presentId);
-				if (dejudderExtras.dejudderExtraIds.size() > 256)
-					dejudderExtras.dejudderExtraIds.pop_front();
+				if (havePresentId)
+				{
+					dejudderExtras.dejudderExtraIds.push_back(presentId);
+					if (dejudderExtras.dejudderExtraIds.size() > 256)
+						dejudderExtras.dejudderExtraIds.pop_front();
+				}
 				static GeneralRate::LogInterval extrasLog = GeneralRate::LogInterval::ForFrames(240);   // fixed-constant batch B7 2026-10-18: seconds, not frames
 				if (dejudderExtras.dejudderExtraStats.extras <= 200 || extrasLog.Due())
 					DebugLog::Log("De-judder extra: source=%llu k=%d phi0=%.3f delta=%.3f shift=%.3f ms=%.2f block_ms=%.2f latency_floor_ms=%.2f extras=%llu%s%s",

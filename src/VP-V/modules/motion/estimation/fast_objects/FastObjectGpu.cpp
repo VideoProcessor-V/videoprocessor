@@ -3282,12 +3282,12 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 				return true;
 			case DXGI_FORMAT_R16G16_FLOAT: // PRECISION-OK OWNER-2026-12-04: analysis-only ball-detector RG16F input validation (never modifies video pixels)
 				outEnc = PackedChromaEncoding::Rg16Float;
-				outNeutral = 0.5f;
+				outNeutral = 0.0f;
 				outTexelBytes = 4u;
 				return true;
 			case DXGI_FORMAT_R32G32_FLOAT:
 				outEnc = PackedChromaEncoding::Rg32Float;
-				outNeutral = 0.5f;
+				outNeutral = 0.0f;
 				outTexelBytes = 8u;
 				return true;
 			case DXGI_FORMAT_R8G8_SNORM: // PRECISION-OK OWNER-2026-12-04: analysis-only ball-detector RG8S input validation (never modifies video pixels)
