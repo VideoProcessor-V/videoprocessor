@@ -497,8 +497,8 @@ namespace VpvSweep2CRedTests
 
 			Pulldown::Detector det;
 			const double carrierHz = 60000.0 / 1001.0;
-			// Lock 3:2 pulldown ('N','R','N','N','R') over 150 frames (> 2.0 s and >= 3 cycles).
-			const bool kPatternRepeat[5] = { false, true, false, false, true };
+			// Lock 3:2 pulldown ('N','R','N','R','R') over 150 frames (> 2.0 s and >= 3 cycles).
+			const bool kPatternRepeat[5] = { false, true, false, true, true };
 			Pulldown::Decision lastDec{};
 			for (int i = 0; i < 150; ++i)
 				lastDec = det.Next(kPatternRepeat[i % 5], false, carrierHz, -1);
