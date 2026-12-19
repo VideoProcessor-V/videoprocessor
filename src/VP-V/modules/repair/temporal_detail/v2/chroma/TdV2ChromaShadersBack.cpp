@@ -687,7 +687,7 @@ vec2 ownGrainVar = (u_has_clean_split > 0.5 && ogCell.z > 0.5)
                     ? ((u_a2_sigma_sent + (exactCopy ? 0.0 : u_a2_sigma_zero)) * cellStepScaleSq * a2BandTransfer)
                     : 0.0;
                 int partner = td_find_independent_a1_partner_masked(K, k, centerMask);
-                if (partner >= 0 && td_refs_collinear(C[k][k], C[partner][partner], C[k][partner], bGain))
+                if (partner >= 0 && !coarseOnly && td_refs_collinear(C[k][k], C[partner][partner], C[k][partner], bGain))
                     partner = -1;
                 float gTerm = max(0.0, effChBandRetGVar) * max(0.0, bGain) * max(0.0, psdScale);
                 float poolGTerm = max(0.0, poolChBandGVar) * max(0.0, bGain) * max(0.0, psdScale);
@@ -788,7 +788,7 @@ vec2 ownGrainVar = (u_has_clean_split > 0.5 && ogCell.z > 0.5)
                     float cRawBase = C[k][partner] - poolGTerm;
                     float cRaw = cRawBase;
                     float upperCap = max(0.0, min(C[k][k], C[partner][partner]));
-                    betaBiPred = td_bipred_indicator(C[k][k], C[partner][partner], C[k][partner], nEff, TD_BASE_QUANT_VAR * bGain);
+                    betaBiPred = coarseOnly ? 0.0 : td_bipred_indicator(C[k][k], C[partner][partner], C[k][partner], nEff, TD_BASE_QUANT_VAR * bGain);
                     if (betaBiPred > 0.0 && hasOwnCM)
                     {
                         float rEmK = (k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z);
@@ -853,7 +853,7 @@ vec2 ownGrainVar = (u_has_clean_split > 0.5 && ogCell.z > 0.5)
                         cRaw = mix(cRawBase, cBiPred, betaBiPred);
                         upperCap = mix(upperCap, cSelfCap, betaBiPred);
                     }
-                    if (asymBlindC && cAsymK > 0.0 && !blurrierK)
+                    if (asymBlindC && !coarseOnly && cAsymK > 0.0 && !blurrierK)
                     {
                         cRaw = max(cRaw, cAsymK);
                         upperCap = max(upperCap, cAsymK);
@@ -929,7 +929,7 @@ vec2 ownGrainVar = (u_has_clean_split > 0.5 && ogCell.z > 0.5)
                         ++nC;
                     }
                 }
-                diagOut.w = (nC > 0) ? (asymBlindC ? maxC : (sumC / float(nC))) : 0.0;
+                diagOut.w = (nC > 0) ? ((asymBlindC && !coarseOnly) ? maxC : (sumC / float(nC))) : 0.0;
             }
 
             if (u_reuse_luma_weights < 0.5)
