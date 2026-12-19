@@ -18,7 +18,8 @@ uint32_t TwoPlane420RowBytesPolicy(VideoFrameEncoding encoding, unsigned int wid
 		P210FrameLayout layout;
 		if (GetP010FrameLayout(width, height, layout))
 			return static_cast<uint32_t>(layout.rowBytes);
-		return 0u;
+		if ((width & 1u) == 0u && (height & 1u) == 0u)
+			return 0u;
 	}
 	const uint64_t evenWidth = (static_cast<uint64_t>(width) + 1ull) & ~1ull;
 	const uint64_t bytesPerSample = (encoding == Vpv::FileEncoding::kNv12) ? 1ull : 2ull;
@@ -37,7 +38,8 @@ uint32_t TwoPlane420FrameBytesPolicy(VideoFrameEncoding encoding, unsigned int w
 		P210FrameLayout layout;
 		if (GetP010FrameLayout(width, height, layout))
 			return static_cast<uint32_t>(layout.frameBytes);
-		return 0u;
+		if ((width & 1u) == 0u && (height & 1u) == 0u)
+			return 0u;
 	}
 	const uint64_t totalRows = static_cast<uint64_t>(height) + (static_cast<uint64_t>(height) + 1ull) / 2ull;
 	if (totalRows > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)()) / static_cast<uint64_t>(rowBytes))

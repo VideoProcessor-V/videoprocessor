@@ -1777,7 +1777,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 #ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
-		if (!hook || !lut)
+		if (!hook || !hook->priv || !lut)
 		{
 			RecordFallbackLocked("CAM16 3D LUT fallback: hook or 3D LUT texture missing");
 			return false;
@@ -1801,7 +1801,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 	void Cache::UnbindHook(const pl_hook* hook)
 	{
 #ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
-		if (hook)
+		if (hook && hook->priv)
 			pl_mpv_user_shader_set_texture(hook, "AP_LUT3D", nullptr);
 #else
 		(void)hook;

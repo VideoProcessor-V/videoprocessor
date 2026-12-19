@@ -422,7 +422,7 @@ namespace DitherNeed
 			inline bool SetState(const pl_hook* hook, pl_tex state)
 			{
 #ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
-				return hook && pl_mpv_user_shader_set_texture(hook, "VPDN", state);
+				return hook && hook->priv && pl_mpv_user_shader_set_texture(hook, "VPDN", state);
 #else
 				(void)hook;
 				(void)state;

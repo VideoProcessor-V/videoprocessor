@@ -1176,6 +1176,7 @@ namespace FallbackCatalog
 			"bill settings replaced",
 			"BTB/WTW",
 			"calibration LUT",
+			"calibration LUT stage",
 			"calibration LUT: display mapping",
 			"calibration patch",
 			"camera_link",

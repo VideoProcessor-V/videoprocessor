@@ -539,6 +539,13 @@ void VpvHostAccess::ImplState::PlanEntrance(
 // Owner Ruling G2 (2026-11-24) & P-07: OriginalPathway() returns immediately in PlanEntrance before SRM.
 // ResetEntrancePlan() clears all VP-V entrance state including sourceAutoActive and sourceRebase.Kernel()
 // so a live VP-V -> Original switch stops RenderLoop RunAheadWalk immediately without a spurious frame.
+void VpvHostAccess::ImplState::ResetDetailRestoreParams()
+{
+	detailPulseRuns = textureRestoreRuns = false;
+	detailPulseParams = DetailPulse::Params();
+	textureRestoreParams = TextureRestore::Params();
+}
+
 void VpvHostAccess::ImplState::ResetEntrancePlan()
 {
 	sourceAutoActive.store(false, std::memory_order_release);
@@ -558,8 +565,7 @@ void VpvHostAccess::ImplState::ResetEntrancePlan()
 	debandThreshold = 0.0;
 	vpDebandParams = VpDebander::Params();
 	detailPulseRuns = textureRestoreRuns = false;
-	detailPulseParams = DetailPulse::Params();
-	textureRestoreParams = TextureRestore::Params();
+	ResetDetailRestoreParams();
 	rebaseP0Status.Clear();
 	EntranceSegment::ClearP0Decision(this);
 	SyncFallback(FallbackCatalog::RebasePaused(false, rebasePauseSeconds, sourceRebase.LastError()));

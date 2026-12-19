@@ -1264,6 +1264,7 @@ struct VpvHostAccess::ImplState
 		double nominalSourceRateHz,
 		const VideoState& state);
 	void ResetEntrancePlan();
+	void ResetDetailRestoreParams();
 	bool EntranceOnceSnapshotFor(uint64_t aSequence) const;
 	bool EntranceOnceFieldAhead(uint64_t aSequence, uint64_t bSequence, std::string& why);
 	bool DejudderLiveFieldFor(uint64_t sequence) const;

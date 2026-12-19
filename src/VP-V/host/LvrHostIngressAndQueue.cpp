@@ -26,6 +26,7 @@
 
 #include <VP-V/host/LvrHostInternal.h>
 #include <VP-V/modules/input/capture/EarlyUploadWorkerQueue.h>
+#include <VP-V/core/RateBounds.h>
 #include <VP-V/core/WarmupWorkerReaper.h>
 
 void VpvSyncEarlyUploadVram(VpvHostAccess::ImplState& s) noexcept;
@@ -2144,7 +2145,7 @@ bool VpvHostAccess::TryResolveQueueTarget(
 		const double nominalHz = (front.state && front.state->displayMode)
 			? front.state->displayMode->RefreshRateHz()
 			: 0.0;
-		if (nominalHz >= 10.0 && nominalHz < AlphaQueuePolicy::DEFAULT_FRAME_RATE_HZ)
+		if (nominalHz >= DisplayRefreshBounds::kMinimumHz && nominalHz < AlphaQueuePolicy::DEFAULT_FRAME_RATE_HZ)
 		{
 			LARGE_INTEGER qpcFreq{};
 			const int64_t nowQpc = PerformanceCounterNow();

@@ -349,9 +349,15 @@ namespace filesource
 		if (biWidth == 0)
 			return 0;
 		if (e == VideoFrameEncoding::V210)
-			return FileRowBytes(e, biWidth);
-		const uint64_t bytes = static_cast<uint64_t>(biWidth) * static_cast<uint64_t>(FileBytesPerSample(e));
-		return bytes > UINT32_MAX ? 0u : static_cast<uint32_t>(bytes);
+		{
+			const uint32_t row = FileRowBytes(e, biWidth);
+			return row > static_cast<uint32_t>(INT32_MAX) ? 0u : row;
+		}
+		const uint32_t bps = FileBytesPerSample(e);
+		if (bps == 0)
+			return 0;
+		const uint64_t bytes = static_cast<uint64_t>(biWidth) * static_cast<uint64_t>(bps);
+		return bytes > static_cast<uint64_t>(INT32_MAX) ? 0u : static_cast<uint32_t>(bytes);
 	}
 
 	inline FileVideoFormat ParseFileMediaType(const AM_MEDIA_TYPE& mt)

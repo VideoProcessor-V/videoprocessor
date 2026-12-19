@@ -237,11 +237,15 @@ namespace TdV2
 		if (tdUserShed || arenaExtraShed)
 		{
 			vramShedFallbackEngaged_ = true;
-			const uint64_t liveArenaDemand = LiveGpuRuntime::EstimateArenaDemandBytes(
-				gpu, effW, effH, effCW, effCH, delivFmt, codedSub, cfg);
-			const uint64_t keepArenaDemand = liveArenaDemand > 0u
-				? liveArenaDemand
-				: (gpu_->arena.ReservedBytes() > 0u ? gpu_->arena.ReservedBytes() : gpu_->lastArenaDemandBytes);
+			uint64_t keepArenaDemand = 0u;
+			if (arenaExtraShed)
+			{
+				const uint64_t liveArenaDemand = LiveGpuRuntime::EstimateArenaDemandBytes(
+					gpu, effW, effH, effCW, effCH, delivFmt, codedSub, cfg);
+				keepArenaDemand = liveArenaDemand > 0u
+					? liveArenaDemand
+					: (gpu_->arena.ReservedBytes() > 0u ? gpu_->arena.ReservedBytes() : gpu_->lastArenaDemandBytes);
+			}
 			gpu_->ReleaseGpuTextures(gpu, this);
 			if (arenaExtraShed && keepArenaDemand > 0u)
 				gpu_->DeclareScratchArenaExtraHeld(this, keepArenaDemand, 0u);
@@ -823,11 +827,15 @@ namespace TdV2
 		if (tdUserShed || arenaExtraShed)
 		{
 			vramShedFallbackEngaged_ = true;
-			const uint64_t liveArenaDemand = LiveGpuRuntime::EstimateArenaDemandBytes(
-				gpu, w, h, cw, ch, delivFmt, codedSub, cfg);
-			const uint64_t keepArenaDemand = liveArenaDemand > 0u
-				? liveArenaDemand
-				: (gpu_->arena.ReservedBytes() > 0u ? gpu_->arena.ReservedBytes() : gpu_->lastArenaDemandBytes);
+			uint64_t keepArenaDemand = 0u;
+			if (arenaExtraShed)
+			{
+				const uint64_t liveArenaDemand = LiveGpuRuntime::EstimateArenaDemandBytes(
+					gpu, w, h, cw, ch, delivFmt, codedSub, cfg);
+				keepArenaDemand = liveArenaDemand > 0u
+					? liveArenaDemand
+					: (gpu_->arena.ReservedBytes() > 0u ? gpu_->arena.ReservedBytes() : gpu_->lastArenaDemandBytes);
+			}
 			gpu_->ReleaseGpuTextures(gpu, this);
 			if (arenaExtraShed && keepArenaDemand > 0u)
 				gpu_->DeclareScratchArenaExtraHeld(this, keepArenaDemand, 0u);

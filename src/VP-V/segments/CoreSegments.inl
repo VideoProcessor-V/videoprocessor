@@ -147,10 +147,7 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	}
 	if (!pipelineSlots.Runs(PipelineSlots::Id::RepairTextureRestore))
 	{
-		detailPulseRuns = false;
-		textureRestoreRuns = false;
-		detailPulseParams = DetailPulse::Params();
-		textureRestoreParams = TextureRestore::Params();
+		ResetDetailRestoreParams();
 		if (activeGpu && detailPulse.HoldsTextures())
 			detailPulse.Release(activeGpu);
 		else

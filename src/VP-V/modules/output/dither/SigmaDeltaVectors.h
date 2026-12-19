@@ -37,7 +37,7 @@ namespace
 	inline bool SetPixel(const pl_hook* hook, pl_tex displacement)
 	{
 #ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
-		return hook && pl_mpv_user_shader_set_texture(hook, "VPPIX", displacement);
+		return hook && hook->priv && pl_mpv_user_shader_set_texture(hook, "VPPIX", displacement);
 #else
 		(void)hook;
 		(void)displacement;
@@ -48,7 +48,7 @@ namespace
 	inline bool Set(const pl_hook* hook, pl_tex vectors)
 	{
 #ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
-		return hook && pl_mpv_user_shader_set_texture(hook, "VPVEC", vectors);
+		return hook && hook->priv && pl_mpv_user_shader_set_texture(hook, "VPVEC", vectors);
 #else
 		(void)hook;
 		(void)vectors;
