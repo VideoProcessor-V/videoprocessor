@@ -57,6 +57,7 @@
 #include <thread>
 #include <vector>
 #include <VP-V/core/DelayBudget.h>
+#include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/core/hub/HostSlots.h>
 #include <VP-V/core/vprenderer/RepeatRenderReuse.h>
@@ -2547,6 +2548,11 @@ namespace VideoProcessorTest
 			const Vpv::Hub::CurrentFrame afterOrig = Vpv::Hub::CurrentFrameOf(&fakeHost);
 			Assert::IsFalse(afterOrig.Valid(), L"GAP-04: SettingsApplied(code!=0) must forget CurrentFrameOf");
 			Assert::IsTrue(hub.OriginalPathway(&fakeHost));
+		}
+
+		TEST_METHOD(FindProductEntryNullIdReturnsNull)
+		{
+			Assert::IsNull(FallbackCatalog::FindProductEntry(nullptr));
 		}
 	};
 }
