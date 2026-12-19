@@ -272,7 +272,7 @@ vec4 hook() {
     }
 
     vec2 corr = clamp(abs(luma_chroma_cov_12 / max(sqrt(luma_var_12 * chroma_var_12), 1e-6)), 0.0, 1.0);
-    mix_coeff = pow(corr, corr_exponent) * mix_coeff;
+    mix_coeff = mix(vec2(0.0), pow(max(corr, vec2(1e-30)), corr_exponent), greaterThan(corr, vec2(0.0))) * mix_coeff;
 
     float luma_range_12 = max(luma_max_12 - luma_min_12, 1e-6);
     float extrapolation = max(max(luma_zero - luma_max_12, luma_min_12 - luma_zero), 0.0) / luma_range_12;

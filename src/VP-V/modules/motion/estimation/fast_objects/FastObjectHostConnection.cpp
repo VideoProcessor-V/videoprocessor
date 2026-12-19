@@ -451,7 +451,10 @@ namespace FastObjects
 					{
 						return wrappedTargets[i];
 					}
-					pl_tex_destroy(gpu, &wrappedTargets[i]);
+					if (boundGpu == nullptr || boundGpu == gpu)
+						pl_tex_destroy(gpu, &wrappedTargets[i]);
+					else
+						wrappedTargets[i] = nullptr;
 					rawTargets[i] = nullptr;
 					break;
 				}
@@ -469,7 +472,10 @@ namespace FastObjects
 			{
 				slot = nextEvictSlot;
 				nextEvictSlot = (nextEvictSlot + 1) % FastObjectGpuUploader::kChromaRingSlots;
-				pl_tex_destroy(gpu, &wrappedTargets[slot]);
+				if (boundGpu == nullptr || boundGpu == gpu)
+					pl_tex_destroy(gpu, &wrappedTargets[slot]);
+				else
+					wrappedTargets[slot] = nullptr;
 				rawTargets[slot] = nullptr;
 			}
 			pl_d3d11_wrap_params wp{};

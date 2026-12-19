@@ -627,7 +627,7 @@ vec4 dv_hook_ext(vec4 color)
     v = dv_shoulder(max(v, 0.0), dv_slope + dv_offset);
     v = clamp(v, 0.0, 1.0);
     if (dv_power != 1.0)
-        v = dv_power <= 0.0 ? 1.0 : (v > 0.0 ? pow(v, dv_power) : 0.0);   // GEM-012: pow(v, 1.0) skipped; SM5 0^0 safe
+        v = dv_power <= 0.0 ? 1.0 : dv_pow_pos(v, dv_power);   // GEM-012: pow(v, 1.0) skipped; SM5 0^0 safe
     v = dv_clip_bend(dv_mid_bend(v));
     if (t > 1.0)
         v += t - 1.0;
@@ -817,7 +817,7 @@ vec4 dv_hook_ictcp(vec4 color)
         v = dv_shoulder(max(v, 0.0), dv_slope + dv_offset);
         v = clamp(v, 0.0, 1.0);
         if (dv_power != 1.0)
-            v = dv_power <= 0.0 ? 1.0 : (v > 0.0 ? pow(v, dv_power) : 0.0);
+            v = dv_power <= 0.0 ? 1.0 : dv_pow_pos(v, dv_power);
         if (dv_ext > 0.5)
             v = dv_clip_bend(dv_mid_bend(v));
         if (t > 1.0)
@@ -902,7 +902,7 @@ vec4 dv_hook_ictcp(vec4 color)
         float carry_scale = (I2 < ictcp.x && i1_nits > 1e-6) ? (i2_nits / i1_nits) : 1.0;
         vec3 final_nits = max(outn, floor_nits) + carry_rgb * carry_scale;
         color.rgb = vec3(from_nits(final_nits.r), from_nits(final_nits.g), from_nits(final_nits.b));
-        return color;
+        return dv_sanitize_rgba(color);
     }
     vec3 pos = max(L, vec3(0.0));
     vec3 carry = L - pos;
@@ -922,7 +922,7 @@ vec4 dv_hook_ictcp(vec4 color)
     v = dv_shoulder(max(v, 0.0), dv_slope + dv_offset);
     v = clamp(v, 0.0, 1.0);
     if (dv_power != 1.0)
-        v = dv_power <= 0.0 ? 1.0 : (v > 0.0 ? pow(v, dv_power) : 0.0);   // GEM-012: pow(v, 1.0) skipped; SM5 0^0 safe
+        v = dv_power <= 0.0 ? 1.0 : dv_pow_pos(v, dv_power);   // GEM-012: pow(v, 1.0) skipped; SM5 0^0 safe
     if (dv_ext > 0.5)
         v = dv_clip_bend(dv_mid_bend(v));
     if (t > 1.0)
@@ -1038,7 +1038,7 @@ vec4 hook()
     v = dv_shoulder(max(v, 0.0), dv_slope + dv_offset);
     v = clamp(v, 0.0, 1.0);
     if (dv_power != 1.0)
-        v = dv_power <= 0.0 ? 1.0 : (v > 0.0 ? pow(v, dv_power) : 0.0);   // GEM-012: pow(v, 1.0) skipped; SM5 0^0 safe
+        v = dv_power <= 0.0 ? 1.0 : dv_pow_pos(v, dv_power);   // GEM-012: pow(v, 1.0) skipped; SM5 0^0 safe
     if (t > 1.0)
         v += t - 1.0;
     float Y2 = nits_from_pq(v * peak_pq);

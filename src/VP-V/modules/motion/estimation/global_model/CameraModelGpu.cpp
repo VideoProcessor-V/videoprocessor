@@ -44,16 +44,18 @@ if (blk.x < cm_grid.x && blk.y < cm_grid.y) {
     precise float ny = cm_a.w * x + cm_b.x * y + cm_b.y;
     float dx;
     float dy;
+    bool perspValid = true;
     if (cm_persp != 0) {
         precise float e = cm_b.z * x + cm_b.w * y + cm_c.x;
         precise float w = 1.0 + e;
-        if (w != 0.0) {
+        if (CM_FINITE(w) && w > 1e-6) {
             precise float iw = 1.0 / w;
             dx = (nx - x * e) * iw;
             dy = (ny - y * e) * iw;
         } else {
-            dx = -x;
-            dy = -y;
+            dx = 0.0;
+            dy = 0.0;
+            perspValid = false;
         }
     } else {
         dx = nx;
@@ -62,6 +64,7 @@ if (blk.x < cm_grid.x && blk.y < cm_grid.y) {
     if (!CM_FINITE(dx) || !CM_FINITE(dy)) {
         dx = 0.0;
         dy = 0.0;
+        perspValid = false;
     }
     precise float mm2 = dx * dx + dy * dy;
     precise float abs2 = cm_t.x * cm_t.x;
@@ -85,6 +88,10 @@ if (blk.x < cm_grid.x && blk.y < cm_grid.y) {
     int t = 0;
     if (ex) {
         l = 3;
+    } else if (!perspValid) {
+        l = 0;
+        r2 = 0.0;
+        zc = 0.0;
     } else if (cm_have_res != 0 && CM_FINITE(pres) && pres >= cm_t.z) {
         l = 2;
         t = 1;
@@ -222,12 +229,13 @@ if (blk.x < cm_grid.x && blk.y < cm_grid.y) {
 		volatile float t3 = k.h[3] * x, t4 = k.dh[1] * y;
 		const float ny = (t3 + t4) + k.h[5];
 		float dx, dy;
+		bool perspValid = true;
 		if (k.perspective != 0)
 		{
 			volatile float e1 = k.h[6] * x, e2 = k.h[7] * y;
 			const float e = (e1 + e2) + k.dh[2];
 			const float w = 1.0f + e;
-			if (w != 0.0f)
+			if (FiniteF(w) && w > 1e-6f)
 			{
 				const float iw = 1.0f / w;
 				volatile float xe = x * e, ye = y * e;
@@ -236,8 +244,9 @@ if (blk.x < cm_grid.x && blk.y < cm_grid.y) {
 			}
 			else
 			{
-				dx = -x;
-				dy = -y;
+				dx = 0.0f;
+				dy = 0.0f;
+				perspValid = false;
 			}
 		}
 		else
@@ -249,6 +258,7 @@ if (blk.x < cm_grid.x && blk.y < cm_grid.y) {
 		{
 			dx = 0.0f;
 			dy = 0.0f;
+			perspValid = false;
 		}
 		volatile float m1 = dx * dx, m2 = dy * dy;
 		const float mm2 = m1 + m2;
@@ -272,6 +282,11 @@ if (blk.x < cm_grid.x && blk.y < cm_grid.y) {
 		int l, t = 0;
 		if (ex)
 			l = 3;
+		else if (!perspValid)
+		{
+			l = 0;
+			zc = 0.0f;
+		}
 		else if (k.haveResidual != 0 && FiniteF(pres) && pres >= k.pixMin)
 		{
 			l = 2;

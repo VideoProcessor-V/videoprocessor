@@ -1089,6 +1089,11 @@ namespace TdV2
 		const pl_fmt yCodeFmt = useNative16Y ? fmtR16 : fmtR32;
 
 		const bool needRecYScratch = (p10Frame != nullptr) || perPictureOnly || useNative16Y;
+		if (needRecYScratch && gpu_->hasLazyLcSeed && gpu_->lazyLcRecYTex != nullptr &&
+			gpu_->lazyLcRecYTex == gpu_->recYScratchTex)
+		{
+			gpu_->ClearLazyLcSeed();
+		}
 		if (needRecYScratch &&
 			!Gpu::Detail::EnsureTex(gpu, gpu_->recYScratchTex, w, h, yCodeFmt, true, true, false, false))
 		{

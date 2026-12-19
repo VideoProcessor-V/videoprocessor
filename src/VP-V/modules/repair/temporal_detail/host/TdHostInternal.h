@@ -747,7 +747,12 @@ namespace TdV2
 				return wrappedFoMaskTex;
 			}
 			if (wrappedFoMaskTex != nullptr)
-				pl_tex_destroy(gpu, &wrappedFoMaskTex);
+			{
+				if (ownerGpu == nullptr || ownerGpu == gpu)
+					pl_tex_destroy(gpu, &wrappedFoMaskTex);
+				else
+					wrappedFoMaskTex = nullptr;
+			}
 			wrappedFoMaskSrc = nullptr;
 			pl_d3d11_wrap_params wp{};
 			wp.tex = reinterpret_cast<ID3D11Resource*>(d3dTex);

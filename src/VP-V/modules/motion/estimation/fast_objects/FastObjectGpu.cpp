@@ -7323,6 +7323,8 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 			return false;
 		if (FAILED(mhr) || !mapped.pData)
 		{
+			if (SUCCEEDED(mhr))
+				context->Unmap(slot.staging.Get(), 0);
 			SetFailure(GpuFailure::Readback, "Map(staging) failed");
 			slot.inFlight = false;
 			impl_->readHead = (impl_->readHead + 1) % kStagingRingSlots;
@@ -9024,9 +9026,11 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 			return false;
 
 		D3D11_MAPPED_SUBRESOURCE mapped = {};
-		if (FAILED(context->Map(impl_->chromaStageTex[slot].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped)) ||
-			mapped.pData == nullptr)
+		const HRESULT mhr = context->Map(impl_->chromaStageTex[slot].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+		if (FAILED(mhr) || mapped.pData == nullptr)
 		{
+			if (SUCCEEDED(mhr))
+				context->Unmap(impl_->chromaStageTex[slot].Get(), 0);
 			return false;
 		}
 

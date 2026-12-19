@@ -1302,6 +1302,10 @@ namespace CameraModel
 		if (!context)
 			return false;
 		bool queryOk = true;
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		Microsoft::WRL::ComPtr<ID3D11Device> dev;
+		if (wait)
+			context->GetDevice(&dev);
 		for (;;)
 		{
 			const HRESULT hr = context->GetData(im.done.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
@@ -1315,6 +1319,18 @@ namespace CameraModel
 			}
 			if (!wait)
 				return false;
+			if (dev && FAILED(dev->GetDeviceRemovedReason()))
+			{
+				queryOk = false;
+				m_lastError = "device removed during event query";
+				break;
+			}
+			if (std::chrono::steady_clock::now() >= deadline)
+			{
+				queryOk = false;
+				m_lastError = "event query timed out";
+				break;
+			}
 			std::this_thread::sleep_for(std::chrono::microseconds(200));
 		}
 		im.pending = false;

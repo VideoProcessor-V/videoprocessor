@@ -189,13 +189,24 @@ void LoadP(out double h[9])
 	[unroll] for (uint q = 0; q < 9; ++q) h[q] = GetD(S_P + q);
 }
 
-void ApplyP(double h[9], double x, double y, out double ox, out double oy)
+bool ApplyP(double h[9], double x, double y, out double ox, out double oy)
 {
 	precise double w = h[6] * x + h[7] * y + h[8];
-	double iw = (w != 0.0L) ? RcpD(w) : 0.0L;
+	if (!(isfinite(w) && w > 1e-6L))
+	{
+		ox = 0.0L; oy = 0.0L;
+		return false;
+	}
+	double iw = RcpD(w);
 	precise double px = (h[0] * x + h[1] * y + h[2]) * iw;
 	precise double py = (h[3] * x + h[4] * y + h[5]) * iw;
+	if (!(isfinite(px) && isfinite(py)))
+	{
+		ox = 0.0L; oy = 0.0L;
+		return false;
+	}
 	ox = px; oy = py;
+	return true;
 }
 
 double Huber(double r, double c)
@@ -572,10 +583,10 @@ void CSResid(uint3 dt : SV_DispatchThreadID)
 		X = LD(pg.X); Y = LD(pg.Y); T = LD(pg.T);
 	}
 	double qx, qy;
-	ApplyP(h, X, Y, qx, qy);
+	bool projOk = ApplyP(h, X, Y, qx, qy);
 	precise double u = (qx + gCx) * gInvS - 0.5L, v = (qy + gCy) * gInvS - 0.5L;
-	double iv;
-	bool ok = SampleB(u, v, iv, useFilt);
+	double iv = 0.0L;
+	bool ok = projOk && SampleB(u, v, iv, useFilt);
 	precise double r = ok ? gain * T + offset - iv : 0.0L;
 	uint2 rb = SD(r);
 	uint flags = (packed & IDX_MASK) | (ok ? OK_BIT : 0u);
@@ -882,8 +893,10 @@ double CornerStep(double a[9], double b[9])
 	[unroll] for (uint q = 0; q < 5; ++q)
 	{
 		double ax, ay, bx, by;
-		ApplyP(a, cxs[q], cys[q], ax, ay);
-		ApplyP(b, cxs[q], cys[q], bx, by);
+		bool okA = ApplyP(a, cxs[q], cys[q], ax, ay);
+		bool okB = ApplyP(b, cxs[q], cys[q], bx, by);
+		if (!okA || !okB)
+			return gDiag * 1e6L;
 		double dax = ax - cxs[q], day = ay - cys[q], dbx = bx - cxs[q], dby = by - cys[q];
 		double d = SqrtD((dax - dbx) * (dax - dbx) + (day - dby) * (day - dby));
 		worst = max(worst, d);
