@@ -2688,6 +2688,14 @@ public:
 				FrameProcessInput f1{};
 				f1.seq = 1; f1.receivedY = valY; f1.cleanY = valY; f1.hasCleanSplit = true;
 				(void)cL.ProcessFrame(f1);
+
+				ChromaGpuInput s1{};
+				s1.seq = 1; s1.lumaW = w; s1.lumaH = h;
+				s1.receivedTex = tValUv.tex; s1.cleanUvTex = tValUv.tex;
+				s1.hasCleanSplit = true;
+				ChromaGpuOutput o1{}; o1.outCodedDeltaTex = tCD.tex; o1.outDeliveredUvTex = tDUv.tex;
+				agCh.arena.BeginFrame();
+				Assert::IsTrue(gC.eng.ProcessChromaGpu(ctx.gpu, ctx.dispatch, s1, o1, &agCh.arena));
 			}
 
 			FrameProcessInput f2{};
@@ -2882,11 +2890,28 @@ public:
 				Assert::IsTrue(gC.eng.ProcessChromaGpu(ctx.gpu, ctx.dispatch, s0, o0, &agC.arena));
 			}
 
-			// Frame 1: advance anchorAgeFrames_ to 2
+			// Frame 1: advance anchorAgeFrames_ to 2 (keep chroma seq continuous)
 			{
 				FrameProcessInput f1{};
 				f1.seq = 1; f1.receivedY = valY; f1.cleanY = valY; f1.hasCleanSplit = true;
 				(void)cL.ProcessFrame(f1);
+
+				ChromaProcessInput ch1{};
+				ch1.seq = 1; ch1.lumaW = w; ch1.lumaH = h;
+				ch1.deliveredFormat = DeliveredChromaFormat::Yuv420;
+				ch1.codedSubsampling = ChromaSubsampling::Yuv420;
+				ch1.receivedCb = valCb; ch1.receivedCr = valCr;
+				ch1.cleanCb = valCb; ch1.cleanCr = valCr;
+				ch1.hasCleanSplit = true; ch1.enableAnchorCanvasRef = true; ch1.enableCarriedCfl = false;
+				(void)cC.ProcessFrame(ch1);
+
+				ChromaGpuInput s1{};
+				s1.seq = 1; s1.lumaW = w; s1.lumaH = h;
+				s1.receivedTex = tValUv.tex; s1.cleanUvTex = tValUv.tex;
+				s1.hasCleanSplit = true;
+				ChromaGpuOutput o1{}; o1.outCodedDeltaTex = tCD.tex; o1.outDeliveredUvTex = tDUv.tex;
+				agC.arena.BeginFrame();
+				Assert::IsTrue(gC.eng.ProcessChromaGpu(ctx.gpu, ctx.dispatch, s1, o1, &agC.arena));
 			}
 
 			// Frame 2: Luma exports fadeKeep-tapered lumaCellWeights for RefRole::PrevPeak2; feed IDENTICAL weights to CPU & GPU Chroma!

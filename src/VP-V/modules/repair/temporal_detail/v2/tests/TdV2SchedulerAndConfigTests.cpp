@@ -2880,6 +2880,7 @@ namespace TdV2SchedulerConfigNs
 			TdV2RuntimeSettings rtSettings;
 			rtSettings.mode = Mode::On;
 			rtSettings.preset = Preset::RealTime;
+			rtSettings.chromaReuseLuma = true;
 			const Config rtCfg = BuildTdV2Config(rtSettings, false);
 			Assert::IsTrue(rtCfg.enableNorm16RealTimeBands && rtCfg.enableHalfResChromaL &&
 				rtCfg.enableLeanChromaLumaReuse && rtCfg.enablePhaseATileEarlyOut &&

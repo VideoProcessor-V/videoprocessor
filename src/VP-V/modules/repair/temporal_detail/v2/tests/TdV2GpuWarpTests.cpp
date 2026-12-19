@@ -7520,11 +7520,12 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 						TdV2ChromaEngine cpuCh(cCfg);
 						sharedChromaGuard.engine.SetConfig(cCfg);
 						sharedChromaGuard.engine.Reset();
+						const uint64_t seedSeq = static_cast<uint64_t>(2100 + (smoothL4 ? 1 : 0));
 						if (refK == 3)
-							seedChromaAnchorCpuAndGpu(cpuCh, static_cast<uint64_t>(2100 + (smoothL4 ? 1 : 0)));
+							seedChromaAnchorCpuAndGpu(cpuCh, seedSeq);
 
 						ChromaProcessInput cIn{};
-						cIn.seq = static_cast<uint64_t>(2110 + refK * 10 + (smoothL4 ? 1 : 0));
+						cIn.seq = (refK == 3) ? (seedSeq + 1u) : static_cast<uint64_t>(2110 + refK * 10 + (smoothL4 ? 1 : 0));
 						cIn.deliveredFormat = DeliveredChromaFormat::Yuv420;
 						cIn.codedSubsampling = ChromaSubsampling::Yuv420;
 						cIn.siting = siting;

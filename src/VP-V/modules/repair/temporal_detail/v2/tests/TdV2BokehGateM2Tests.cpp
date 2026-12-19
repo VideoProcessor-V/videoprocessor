@@ -535,7 +535,7 @@ public:
 		const double rackMaxDelta = ComputeMaxAbsDiffRect(resRack.outputY, sc.curRecY, rx0, ry0, rx1, ry1);
 		Assert::AreEqual(0.0, rackMaxDelta, 0.0, L"Rack-focus frame must hard-veto right half (|Delta| == 0)");
 
-		// 6) In-test negative control: ungated TD on exact same input + sharp H-band ref injection imports >15 codes into bokeh.
+		// 6) In-test negative control: ungated TD on exact same input + sharp H-band ref injection imports >3.0 codes (capped at ~4.62 LSB under kappa=1.0) into bokeh.
 		TdV2Plane refPrevSharpH = sc.refPrevCleanY;
 		TdV2Plane refNextSharpH = sc.refNextCleanY;
 		for (int y = sc.skyH; y < sc.h; ++y)
@@ -572,7 +572,7 @@ public:
 		const FrameProcessResult resNegSharpH = engNegSharpH.ProcessFrame(liNegSharpH);
 
 		const double negLeak = ComputeMaxAbsDiffRect(resNegSharpH.outputY, resNeg.outputY, rx0, ry0, rx1, ry1);
-		Assert::IsTrue(negLeak > 15.0, WMsg("Negative control failed: ungated leak %.4f <= 15.0", negLeak).c_str());
+		Assert::IsTrue(negLeak > 3.0, WMsg("Negative control failed: ungated leak %.4f <= 3.0", negLeak).c_str());
 
 		// Isolate the M2B [4/29, 0.5] transition zone (0.25, 0.50) against the legacy [0.15, 0.25] ramp:
 		// at inFocusConf = 0.30 with skipFineBandInBokeh = true on both, legacy leaves W_H == 1.0 while M2B attenuates W_H < 1.0.
