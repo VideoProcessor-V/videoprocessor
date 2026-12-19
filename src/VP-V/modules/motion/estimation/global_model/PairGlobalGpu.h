@@ -278,7 +278,7 @@ namespace VpMotion
 				*outMemoPin = VpSkeleton::AcquireResult();
 
 			if (!in.cutOrFlash && in.globalPrior && memo != nullptr
-				&& memo->HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Gpu))
+				&& memo->HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Gpu, PairGlobalKey()))
 			{
 				PairGlobalGpuView view;
 				VpSkeleton::AcquireResult res;
@@ -435,7 +435,7 @@ namespace VpMotion
 	}
 
 	// Unified GPU entry point for BOTH skeleton-wired and standalone callers:
-	//   - When `!in.cutOrFlash && in.globalPrior && memo != nullptr && memo->HasOwnerFill(kP7CameraFit, Gpu)`:
+	//   - When `!in.cutOrFlash && in.globalPrior && memo != nullptr && memo->HasOwnerFill(kP7CameraFit, Gpu, PairGlobalKey())`:
 	//     invokes memo->Acquire(kP7CameraFit, seq, Gpu, PairGlobalKey()). If served, returns the published view; if the
 	//     registered fill failed for a real reason (not merely an unbound default GPU provider / missing dispatcher),
 	//     engages FallbackCatalog::PairGlobalUnavailable and aborts (Ruling 2).

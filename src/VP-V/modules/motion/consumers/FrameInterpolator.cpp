@@ -362,8 +362,8 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
     vec2 bestV = vec2(0.0);
     float bestErr = 1e30;
     float halfDiag = 0.75 * max(FIELD_PITCH.x, FIELD_PITCH.y);
-    for (int dy = -3; dy <= 3; ++dy) {
-        for (int dx = -3; dx <= 3; ++dx) {
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
             if (dx == 0 && dy == 0)
                 continue;
             ivec2 nc = clamp(own + ivec2(dx, dy), ivec2(0), fsize - ivec2(1));
@@ -378,16 +378,10 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
             float err = length(sweptCenter - lp);
             if (err <= halfDiag && err < bestErr) {
                 vec2 vCheck;
-                bool hasCheck = sample_trusted_motion(lp - phase * fn.xy, fn.xy, vCheck);
-                if (hasCheck && dot(vCheck, vCheck) >= 4.0) {
-                    if (length(vCheck - fn.xy) <= max(2.0, 0.25 * sqrt(nLen2))) {
-                        bestErr = err;
-                        bestV = vCheck;
-                    }
-                } else {
-                    // Pullback landed on StillZero or untrusted border: retain trusted moving neighbour.
+                if (sample_trusted_motion(lp - phase * fn.xy, fn.xy, vCheck) &&
+                    dot(vCheck, vCheck) >= 4.0 && length(vCheck - fn.xy) <= max(2.0, 0.25 * sqrt(nLen2))) {
                     bestErr = err;
-                    bestV = fn.xy;
+                    bestV = vCheck;
                 }
             }
         }

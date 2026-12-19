@@ -1388,8 +1388,8 @@ if (p.x < sz.x && p.y < sz.y) {
 		const bool sameCrop = (hasCrop == m.hasCrop) &&
 			(!hasCrop || (picBounds[0] == m.picBounds[0] && picBounds[1] == m.picBounds[1] &&
 			              picBounds[2] == m.picBounds[2] && picBounds[3] == m.picBounds[3]));
-		const bool sameSize = m.have && w == m.w && h == m.h && T == m.tile && sameCrop;
-		const bool repeat = sameSize && !m.forget && params.sequence != 0 && params.sequence == m.sequence;
+		const bool sameSize = m.have && w == m.w && h == m.h && T == m.tile;
+		const bool repeat = sameSize && sameCrop && !m.forget && params.sequence != 0 && params.sequence == m.sequence;
 		const bool restartAll = !repeat && (!m.have || !sameSize || m.forget || params.sequence == 0 || params.sequence != m.sequence + 1);
 		// One code of the signal in the plane texture's normalised units (shared VpvGpu::CodeUnit).
 		const int safeDepth = (std::max)(8, (std::min)(16, params.colorDepth));

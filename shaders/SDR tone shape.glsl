@@ -130,16 +130,11 @@
 //!BIND P10G_TEX
 //!DESC VideoProcessor SDR tone shape
 
-vec3 sdr_pow_abs(vec3 v, float e)
+vec3 to_linear(vec3 v)
 {
     vec3 a = abs(v);
     bvec3 pos = greaterThan(a, vec3(0.0));
-    return sign(v) * mix(vec3(0.0), pow(mix(vec3(1.0), a, pos), vec3(e)), pos);
-}
-
-vec3 to_linear(vec3 v)
-{
-    return sdr_pow_abs(v, eotf);
+    return sign(v) * mix(vec3(0.0), pow(mix(vec3(1.0), a, pos), vec3(eotf)), pos);
 }
 
 #ifndef luma_kr
@@ -260,6 +255,10 @@ vec4 hook()
             shaped = mix(shaped, shaped * gain, vec3(greaterThanEqual(color.rgb, vec3(0.0))));
         }
     }
-    color.rgb = sdr_pow_abs(shaped, 1.0 / eotf);
+    {
+        vec3 a = abs(shaped);
+        bvec3 pos = greaterThan(a, vec3(0.0));
+        color.rgb = sign(shaped) * mix(vec3(0.0), pow(mix(vec3(1.0), a, pos), vec3(1.0 / eotf)), pos);
+    }
     return color;
 }

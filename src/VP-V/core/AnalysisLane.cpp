@@ -345,7 +345,10 @@ void AnalysisLane::BindIndicator(const std::shared_ptr<VpIndicator::Indicator>& 
 
 void AnalysisLane::OnSealed(uint64_t seq, VpIndicator::CounterMask changed)
 {
-    if (regulatorSheddingEnabled_.load(std::memory_order_acquire) && observedOnce_ && changed != 0)
+    const VpIndicator::CounterMask hardResyncMask =
+        VpIndicator::Bit(VpIndicator::kFull) | VpIndicator::Bit(VpIndicator::kGraph);
+    if (observedOnce_ && changed != 0 &&
+        ((changed & hardResyncMask) != 0 || regulatorSheddingEnabled_.load(std::memory_order_acquire)))
         regulator_.OnIndicatorChange(changed);   // the first observation is not a change
     observedOnce_ = true;
     sealedSeq_ = seq;
@@ -906,7 +909,10 @@ const std::vector<ProductFrameResult>& AnalysisLane::OnRenderStart(uint64_t seq,
             ++externalSealMisses_;
     } else {
         const VpIndicator::CounterMask changed = ind_->SealAndObserve(seq);
-        if (regulatorSheddingEnabled_.load(std::memory_order_acquire) && observedOnce_ && changed != 0)
+        const VpIndicator::CounterMask hardResyncMask =
+            VpIndicator::Bit(VpIndicator::kFull) | VpIndicator::Bit(VpIndicator::kGraph);
+        if (observedOnce_ && changed != 0 &&
+            ((changed & hardResyncMask) != 0 || regulatorSheddingEnabled_.load(std::memory_order_acquire)))
             regulator_.OnIndicatorChange(changed);   // the first observation is not a change
         observedOnce_ = true;
         ApplyStorm();

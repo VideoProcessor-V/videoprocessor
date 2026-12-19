@@ -167,6 +167,8 @@ namespace CameraLink
 				continue;
 			}
 			const int idx = static_cast<int>(i);
+			if (m_native->HasPendingFlush())
+				continue;   // GEM-135: do not trigger an early unbatched flush before OnFrameStart()
 			const LedDrive::ReadState st = m_native->Poll(idx);
 			if (st == LedDrive::ReadState::Pending)
 				continue;   // GPU still holds the cleared copy: keep Draining, never reuse yet

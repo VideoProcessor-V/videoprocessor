@@ -538,9 +538,7 @@ namespace Vpv
 			if (!cam.Ok() &&
 				!memo->Released(pairTo) &&
 				!memo->AheadOfSeal(pairTo) &&
-				memo->HasOwnerFill(VpSkeleton::kP9CameraSmoothed, VpSkeleton::AcquireForm::Cpu) &&
-				(memo->TryReadPublishedCpu(VpSkeleton::kP7CameraFit, pairTo).Ok() ||
-				 memo->HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu)))
+				memo->HasOwnerFill(VpSkeleton::kP9CameraSmoothed, VpSkeleton::AcquireForm::Cpu))
 			{
 				cam = memo->Acquire(VpSkeleton::kP9CameraSmoothed, pairTo, VpSkeleton::AcquireForm::Cpu);
 			}

@@ -116,6 +116,8 @@ namespace CameraModel
 		if (why != nullptr)
 		{
 			plan.fallbackReason = why;
+			if (!plan.fadeNormalised)
+				plan.active = false;
 			return plan;
 		}
 
