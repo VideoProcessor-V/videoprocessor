@@ -1264,7 +1264,11 @@ float td_eff_low_band_base_grain_var(float rawRetG, float ownG, float gainLow, f
     float g = (!td_is_bad(gate) && gate > 0.0) ? min(1.0, gate) : 0.0;
     if (!hasCleanSplit)
         return retG * g;
-    // EvPassB (1:1 CPU EffectiveLowBandBaseGrainVar): avoid ~33x inflation on full-band clean splits.
+    float og = (!td_is_bad(ownG) && ownG > 0.0) ? ownG : 0.0;
+    if (td_is_bad(gainLow) || !(gainLow > 0.0) || !((1.0 - gainLow) > TD_NUM_FLOOR))
+        return retG * g;
+    if (retG * (1.0 - gainLow) < gainLow * og)
+        return g * (retG + (og / (1.0 - gainLow)));
     return retG * g;
 }
 
@@ -1492,10 +1496,11 @@ float td_warp_debiased_parseval_deficit(
         return 0.0;
     float curE = max(0.0, curBandE - max(0.0, gTerm));
     float bw = clamp(warpGain, 0.05, 1.0);
-    // EvPassB (1:1 CPU): block orthogonal/anti-correlated noisy refs even when curBandE <= gCurCoh.
-    if (curE > TD_NUM_FLOOR && !(0.5 * (curBandE + refBandERaw - ownCkk) > 0.0))
+    float innerXR = 0.5 * (curBandE + refBandERaw - ownCkk);
+    if (curE > TD_NUM_FLOOR && !(innerXR > 0.0))
         return 0.0;
-    float gCurCoh = max(0.0, gTerm) + max(0.0, qMargin);
+    float qCoh = min(max(0.0, qMargin), max(0.0, innerXR - curE));
+    float gCurCoh = max(0.0, gTerm) + qCoh;
     float refERaw = td_coherent_ref_band_energy(curBandE, refBandERaw, ownCkk, gCurCoh, gTerm, bw);
     if (!(refERaw > TD_NUM_FLOOR))
         return 0.0;
@@ -1517,8 +1522,7 @@ float td_warp_debiased_parseval_deficit(
     float sqrtTerm = sqrt(hatS) - sqrt(bw * curE);
     if (!(sqrtTerm > 0.0))
         return 0.0;
-    float rawDeficit = max(0.0, refERaw - bw * curE);
-    float dE = rawDeficit * dropGate * snrGate;
+    float dE = (1.0 - alpha) * sqrtTerm * sqrt(refERaw * bw) * dropGate * snrGate;
     return (!td_is_bad(dE) && dE > 0.0) ? dE : 0.0;
 }
 
@@ -2527,7 +2531,7 @@ for (int b = 0; b < 3; ++b)
                     float qMarginEb = effBlurNoiseEb * bGain * ebStepSc * ebStepSc;
                     float cleanCurEEb = 0.0;
                     float cleanRefEEb = 0.0;
-                    bool blurrierEb = (k == 0) ? refBlurrierM0 : ((k == 1) ? refBlurrierM1 : refBlurrierM2);
+                    bool blurrierEb = (b >= 1) && ((k == 0) ? refBlurrierM0 : ((k == 1) ? refBlurrierM1 : refBlurrierM2));
                     if (b == 1)
                     {
                         float refBandE = (k == 0) ? refE_M.x : ((k == 1) ? refE_M.y : refE_M.z);
@@ -2543,6 +2547,12 @@ for (int b = 0; b < 3; ++b)
                                 float poolRefEK = (k == 0) ? poolRefE.x : ((k == 1) ? poolRefE.y : poolRefE.z);
                                 float nEffPoolEb = td_effective_samples_for_band(1, nPool);
                                 blurrierEb = td_ref_spatially_blurrier(poolCurE, poolRefEK, C[k][k], gTerm, qMarginEb, nEffPoolEb, wgMEbPool);
+                                if (blurrierEb)
+                                {
+                                    if (k == 0) refBlurrierM0 = true;
+                                    else if (k == 1) refBlurrierM1 = true;
+                                    else refBlurrierM2 = true;
+                                }
                             }
                         }
                         if (!hasOwnCMEb)
@@ -2553,6 +2563,12 @@ for (int b = 0; b < 3; ++b)
                             bool hAlsoAttenEb = (max(0.0, refBandHEb - gTermHEb) < wgHEb * max(0.0, hVar - gTermHEb));
                             float nEffOwnEb = td_effective_samples_for_band(1, nPool);
                             blurrierEb = hAlsoAttenEb && td_ref_spatially_blurrier(mVar, refBandE, C[k][k], gTerm, qMarginEb, nEffOwnEb, wgMEb);
+                            if (blurrierEb)
+                            {
+                                if (k == 0) refBlurrierM0 = true;
+                                else if (k == 1) refBlurrierM1 = true;
+                                else refBlurrierM2 = true;
+                            }
                         }
                     }
                     else if (b == 2)

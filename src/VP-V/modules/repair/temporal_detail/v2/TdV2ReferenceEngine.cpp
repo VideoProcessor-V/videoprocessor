@@ -3349,9 +3349,10 @@ namespace TdV2
 							}
 						}
 
-						if (!refs[k].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && refBlurrierBand[k])
+						const bool blurrierZero = (b >= 1) && refBlurrierBand[k];
+						if (!refs[k].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && blurrierZero)
 							cA1 = 0.0;
-						const double effBetaBiPred = (refs[k].isExactCopy || refBlurrierBand[k]) ? 0.0 : cm.cIvBetaBiPred[k];
+						const double effBetaBiPred = (refs[k].isExactCopy || blurrierZero) ? 0.0 : cm.cIvBetaBiPred[k];
 						if (cfg_.enableAsymmetricBlindC)
 						{
 							// M1B Candidate C: lift strictly toward own-cell bi-pred/deficit c_own,k (pre-EB).

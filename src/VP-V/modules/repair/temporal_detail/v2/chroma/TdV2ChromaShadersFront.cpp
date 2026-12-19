@@ -3556,7 +3556,7 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                         }
                         float cleanCurE = 0.0;
                         float cleanRefE = 0.0;
-                        bool blurrierEb = (k == 0) ? refBlurrierM0 : ((k == 1) ? refBlurrierM1 : refBlurrierM2);
+                        bool blurrierEb = (b >= 1) && ((k == 0) ? refBlurrierM0 : ((k == 1) ? refBlurrierM1 : refBlurrierM2));
                         if (b == 1)
                         {
                             float refBandE = (k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z);
@@ -3572,6 +3572,12 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                                 bool hAlsoAttenEb = (max(0.0, refBandHEb - gTermHEb) < wgHEb * max(0.0, chRefEH.w - gTermHEb));
                                 float nEffOwnEb = td_effective_samples_for_band(1, nPool);
                                 blurrierEb = hAlsoAttenEb && td_ref_spatially_blurrier(chRefEM.w, refBandE, C[k][k], gTerm, qMarginChEb, nEffOwnEb, wgMEb);
+                                if (blurrierEb)
+                                {
+                                    if (k == 0) refBlurrierM0 = true;
+                                    else if (k == 1) refBlurrierM1 = true;
+                                    else refBlurrierM2 = true;
+                                }
                             }
                         }
                         else if (b == 2)

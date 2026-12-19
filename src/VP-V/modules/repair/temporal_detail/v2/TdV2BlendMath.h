@@ -1564,8 +1564,9 @@ namespace TdV2
 		return cleanBandEnergy * w * w;
 	}
 
-	// Effective low-band retained grain variance. EvPassB: returns gate * retG without unconditionally
-	// adding ownG / (1 - gainLow), avoiding ~33x low-band grain over-inflation on full-band clean splits.
+	// Effective low-band retained grain variance. Reconstructs Parseval unattenuated GrainSplit `base`
+	// low-band grain only when `retG` is strictly below the single-band low-pass share implied by `ownG`
+	// (dark-shadow high-pass GrainSplit where f -> 0 leaves 100% of low-band grain in `base`).
 	inline double EffectiveLowBandBaseGrainVar(
 		double rawRetainedGrainVar,
 		double ownGrainVar,
@@ -1579,10 +1580,11 @@ namespace TdV2
 			: 0.0;
 		if (!hasCleanSplit)
 			return retG * gate;
-		// EvPassB: Do not unconditionally add ownG / (1 - gainLow), which assumes strictly high-pass
-		// GrainSplit (zero L-band energy in ownGrain) and inflates low-band grain ~33x on full-band splits.
-		(void)ownGrainVar;
-		(void)gainLow;
+		const double ownG = (std::isfinite(ownGrainVar) && ownGrainVar > 0.0) ? ownGrainVar : 0.0;
+		if (!std::isfinite(gainLow) || !(gainLow > 0.0) || !((1.0 - gainLow) > kSolveNumericalFloor))
+			return retG * gate;
+		if (retG * (1.0 - gainLow) < gainLow * ownG)
+			return gate * (retG + (ownG / (1.0 - gainLow)));
 		return retG * gate;
 	}
 
@@ -2156,10 +2158,13 @@ namespace TdV2
 		}
 		const double curE = (std::max)(0.0, curBandE - (std::max)(0.0, gTerm));
 		const double bw = (std::max)(0.05, (std::min)(1.0, warpGain));
-		// EvPassB: Guard against gCurCoh clamping cleanCur -> 0 and bypassing innerXR > 0 on orthogonal noisy refs.
-		if (curE > kSolveNumericalFloor && !(0.5 * (curBandE + refBandERaw - ownCkk) > 0.0))
+		const double innerXR = 0.5 * (curBandE + refBandERaw - ownCkk);
+		if (curE > kSolveNumericalFloor && !(innerXR > 0.0))
 			return 0.0;
-		const double gCurCoh = (std::max)(0.0, gTerm) + (std::max)(0.0, qMargin);
+		// Only debit coding/quant error qMargin from cleanCur when the noise-immune inner product proves innerXR > curE;
+		// on equal-structure noisy refs (innerXR <= curE), gCurCoh reduces identically to gTerm (zero N_ref leak).
+		const double qCoh = (std::min)((std::max)(0.0, qMargin), (std::max)(0.0, innerXR - curE));
+		const double gCurCoh = (std::max)(0.0, gTerm) + qCoh;
 		const double refERaw = ComputeCoherentRefBandEnergy(curBandE, refBandERaw, ownCkk, gCurCoh, gTerm, bw);
 		if (!(refERaw > kSolveNumericalFloor))
 			return 0.0;
@@ -2181,8 +2186,7 @@ namespace TdV2
 		const double sqrtTerm = std::sqrt(hatS) - std::sqrt(bw * curE);
 		if (!(sqrtTerm > 0.0))
 			return 0.0;
-		const double rawDeficit = (std::max)(0.0, refERaw - bw * curE);
-		const double deltaE = rawDeficit * dropGate * snrGate;
+		const double deltaE = (1.0 - alpha) * sqrtTerm * std::sqrt(refERaw * bw) * dropGate * snrGate;
 		return (std::isfinite(deltaE) && deltaE > 0.0) ? deltaE : 0.0;
 	}
 

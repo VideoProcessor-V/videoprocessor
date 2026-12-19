@@ -828,7 +828,7 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
     if (wasRebindPending && reasons != 0u)
         ++rebindRebuilds_;
     ConfigureRegulatorFor(*st, reg, consumers, gs, card, tier);
-    if (regulatorSheddingEnabled_.load(std::memory_order_acquire) && (reasons & kRebuildFull) != 0u)
+    if ((reasons & kRebuildFull) != 0u)
         regulator_.OnIndicatorChange(VpIndicator::Bit(VpIndicator::kFull));
     if (stormHold_) {
         stormEdgePending_ = true;

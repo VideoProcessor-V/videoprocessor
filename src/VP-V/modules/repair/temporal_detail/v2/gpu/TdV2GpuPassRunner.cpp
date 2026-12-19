@@ -2642,9 +2642,12 @@ if (u_has_clean_split > 0.5)
     if (!td_is_bad(fiY) && fiY > 0.0) ownGL = fiY;
 }
 float gg = td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, ownGL + rawRetG);
-float lowG = (u_has_clean_split > 0.5 && (1.0 - TD_GAIN_LOW) > TD_NUM_FLOOR)
-    ? (gg * (rawRetG + ownGL / (1.0 - TD_GAIN_LOW)))
-    : (rawRetG * gg);
+float lowG = rawRetG * gg;
+if (u_has_clean_split > 0.5 && TD_GAIN_LOW > 0.0 && (1.0 - TD_GAIN_LOW) > TD_NUM_FLOOR &&
+    rawRetG * (1.0 - TD_GAIN_LOW) < TD_GAIN_LOW * ownGL)
+{
+    lowG = gg * (rawRetG + (ownGL / (1.0 - TD_GAIN_LOW)));
+}
 imageStore(dst_energy, p, vec4(lowG, rawRetG * gg, 0.0, 0.0));
 )GLSL";
 					std::string copyRefEnergyHdr = staticGeom +

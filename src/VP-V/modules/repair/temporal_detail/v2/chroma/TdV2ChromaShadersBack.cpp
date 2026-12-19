@@ -693,7 +693,7 @@ vec2 ownGrainVar = (u_has_clean_split > 0.5 && ogCell.z > 0.5)
                 float poolGTerm = max(0.0, poolChBandGVar) * max(0.0, bGain) * max(0.0, psdScale);
                 float cleanCurE = 0.0;
                 float cleanRefE = 0.0;
-                bool blurrierK = (k == 0) ? refBlurrierM0 : ((k == 1) ? refBlurrierM1 : refBlurrierM2);
+                bool blurrierK = (b >= 1) && ((k == 0) ? refBlurrierM0 : ((k == 1) ? refBlurrierM1 : refBlurrierM2));
                 if (b >= 1)
                 {
                     float curBandE = (b == 1) ? chRefEM.w : chRefEH.w;

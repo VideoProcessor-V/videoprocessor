@@ -341,7 +341,7 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
     // then fall back to pulling back along the strongest consistent trusted moving neighbour.
     vec2 vRaw = fOwn.xy;
     float rawLen2 = dot(vRaw, vRaw);
-    if (!ownStillZero && rawLen2 >= 4.0) {
+    if (!ownStillZero && rawLen2 >= 4.0 && rawLen2 < 1e20) {
         ivec2 bt = clamp(own + ivec2(floor(vRaw / FIELD_PITCH + vec2(0.5))), ivec2(0), fsize - ivec2(1));
         vec4 fBt = texelFetch(field, bt, 0);
         if (fBt.z > 0.5 && dot(fBt.xy, fBt.xy) < 0.00390625) {

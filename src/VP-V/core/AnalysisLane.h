@@ -522,9 +522,9 @@ public:
     bool GpuLiveDeferred() const { return gpuLiveDeferred_; }
 
     // B4 S2 gate parity: when false (SkeletonModule::RegulatorGate::Observe, "shedding off"),
-    // indicator/cut/storm events must not step the regulator down into ForcedLive/Dropped while
-    // OnFrameTiming is withheld (preventing unrecoverable ForcedLive stranding). Default true
-    // preserves standalone AnalysisLane / SkeletonRegulator unit test behavior.
+    // soft indicator/cut/storm events must not step the regulator down into ForcedLive/Dropped while
+    // OnFrameTiming is withheld, while hard resyncs (kFull/kGraph/kRebuildFull) still pass through
+    // to preserve ConservativeFloor. Default true preserves standalone unit test behavior.
     void SetRegulatorSheddingEnabled(bool enabled) { regulatorSheddingEnabled_.store(enabled, std::memory_order_release); }
     bool RegulatorSheddingEnabled() const { return regulatorSheddingEnabled_.load(std::memory_order_acquire); }
 

@@ -354,6 +354,8 @@ namespace TdV2
 		bool horizonInitialized_ = false;
 		bool horizonStepped_ = false;
 		int lastConfiguredTargetLeadE_ = -1;
+		VpSkeleton::Admission::LatencyMode lastLatencyMode_ = VpSkeleton::Admission::LatencyMode::Standard;
+		bool lastTdGamesMode_ = false;
 		bool liveSpareShortfall_ = false;
 		bool liveFarthestMissing_ = false;
 		TdV2RuntimeSettings lastRuntimeSettings_;

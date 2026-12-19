@@ -3189,9 +3189,10 @@ namespace TdV2
 									cA1 = (std::min)(cA1, excess > 0.0 ? excess : 0.0);
 								}
 							}
-							if (!refs[static_cast<size_t>(k)].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && refBlurrierBand[k])
+							const bool blurrierZero = (b >= 1) && refBlurrierBand[k];
+							if (!refs[static_cast<size_t>(k)].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && blurrierZero)
 								cA1 = 0.0;
-							const double effBetaCh = (refs[static_cast<size_t>(k)].isExactCopy || refBlurrierBand[k]) ? 0.0 : cm.cIvBetaBiPred[ai];
+							const double effBetaCh = (refs[static_cast<size_t>(k)].isExactCopy || blurrierZero) ? 0.0 : cm.cIvBetaBiPred[ai];
 							if (cfg_.enableAsymmetricBlindC)
 							{
 								const double cOwnCh = (partner >= 0) ? cm.cIvClipped[ai] : cA1;

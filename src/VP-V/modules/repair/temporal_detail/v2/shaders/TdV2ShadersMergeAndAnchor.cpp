@@ -703,7 +703,7 @@ for (int b = 0; b < 3; ++b)
             float qMarginK = effBlurNoiseK * bGain * cellStepScaleSq;
             float cleanCurEK = 0.0;
             float cleanRefEK = 0.0;
-            bool blurrierK = (k == 0) ? refBlurrierM0 : ((k == 1) ? refBlurrierM1 : refBlurrierM2);
+            bool blurrierK = (b >= 1) && ((k == 0) ? refBlurrierM0 : ((k == 1) ? refBlurrierM1 : refBlurrierM2));
             if (b >= 1)
             {
                 float curBandEK = (b == 1) ? curMVar : curHVar;

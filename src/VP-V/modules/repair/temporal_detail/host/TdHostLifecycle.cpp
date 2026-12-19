@@ -358,6 +358,8 @@ namespace TdV2
 		horizonInitialized_ = false;
 		horizonStepped_ = false;
 		lastConfiguredTargetLeadE_ = -1;
+		lastLatencyMode_ = VpSkeleton::Admission::LatencyMode::Standard;
+		lastTdGamesMode_ = false;
 		horizonDecision_ = HorizonDecision{};
 		liveSpareShortfall_ = false;
 		liveFarthestMissing_ = false;
@@ -787,7 +789,8 @@ namespace TdV2
 		hin.tdEnabled = true;
 		hin.tdGamesMode = effTdGamesMode;
 		hin.targetLeadE = targetLead;
-		if (!f.repeatOfPrevious || !horizonStepped_ || f.sceneCut)
+		if (!f.repeatOfPrevious || !horizonStepped_ || f.sceneCut ||
+			effLatencyMode != lastLatencyMode_ || effTdGamesMode != lastTdGamesMode_)
 		{
 			standIns_.Reset();
 			hin.spareBudgetShort = f.spareBudgetShort || liveSpareShortfall_;
@@ -800,6 +803,8 @@ namespace TdV2
 
 			horizonDecision_ = horizonLadder_.Step(hin, &standIns_);
 			horizonStepped_ = true;
+			lastLatencyMode_ = effLatencyMode;
+			lastTdGamesMode_ = effTdGamesMode;
 		}
 		if (horizonDecision_.passthroughZero &&
 			(effLatencyMode == VpSkeleton::Admission::LatencyMode::Competitive ||
