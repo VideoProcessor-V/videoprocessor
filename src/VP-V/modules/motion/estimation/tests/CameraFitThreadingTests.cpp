@@ -12,6 +12,8 @@
 #include <VP-V/modules/motion/estimation/global_model/CameraReaders.h>
 
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <thread>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -410,6 +412,38 @@ namespace VideoProcessorTest
 			Assert::IsTrue(counters.fitted.load() >= 1 && counters.fitted.load() <= uint64_t(submitted), L"pairs were fitted, none invented");
 			Assert::IsTrue(counters.rebound.load() >= 1, L"the rebuilds were noticed");
 			Assert::IsTrue(counters.staleLane.load() + counters.late.load() + counters.published.load() <= uint64_t(submitted));
+		}
+
+		TEST_METHOD(WaitIdleWakesWhenStoppedWithQueuedWork)
+		{
+			LaneRig rig;
+			rig.Configure();
+			CameraLink::FitCounters counters;
+			CameraLink::CameraFitProducer producer(CameraModel::Config(), &counters);
+			VpSkeleton::LaneLease first = rig.Source()();
+			CameraLink::CameraRecordPool pool(first.table->Find(VpSkeleton::kP7CameraFit)->Ring());
+			CameraLink::CameraFitEnv env;
+			env.lease = first;
+			env.leaseSource = rig.Source();
+			env.pool = &pool;
+			env.counters = &counters;
+			env.queueCapacity = 8;
+			first = VpSkeleton::LaneLease();
+			CameraLink::CameraFitWorker worker(producer, env);
+			env.lease = VpSkeleton::LaneLease();
+			Assert::IsTrue(worker.Start());
+			for (int i = 1; i <= 8; ++i)
+				worker.Submit(CameraLinkTest::PanJob(static_cast<uint64_t>(i), 5.0 + i * 0.1));
+			std::promise<void> donePromise;
+			std::future<void> doneFuture = donePromise.get_future();
+			std::thread waiter([&]() { worker.WaitIdle(); donePromise.set_value(); });
+			worker.Stop();
+			const bool woke = doneFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+			if (woke)
+				waiter.join();
+			else
+				waiter.detach();
+			Assert::IsTrue(woke, L"WaitIdle must wake and return when Stop clears pending work");
 		}
 	};
 }

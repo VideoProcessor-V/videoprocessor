@@ -311,5 +311,38 @@ namespace VideoProcessorTest
 			Assert::IsFalse(prod.Decision(false).engaged);
 			Assert::IsTrue(prod.StatusLine().find("motion:") == 0);
 		}
+
+		TEST_METHOD(OffsetGuardsReturnZeroForNullInvalidDimsAndNonFinite)
+		{
+			using namespace VpUnit::FieldRefine;
+			float ox = 1.0f, oy = 1.0f;
+			Offset(nullptr, 2, 2, 16, 8.0f, 8.0f, ox, oy);
+			Assert::AreEqual(0.0f, ox, 0.0f, L"null field must return zero");
+			Assert::AreEqual(0.0f, oy, 0.0f, L"null field y must return zero");
+
+			Block valid[4] = {};
+			for (int i = 0; i < 4; ++i) { valid[i].vx = 2.0f; valid[i].vy = -1.0f; valid[i].flags = kKept; }
+			ox = oy = 1.0f;
+			Offset(valid, 0, 2, 16, 8.0f, 8.0f, ox, oy);
+			Assert::IsTrue(ox == 0.0f && oy == 0.0f, L"gridW <= 0 must return zero");
+			ox = oy = 1.0f;
+			Offset(valid, 2, 0, 16, 8.0f, 8.0f, ox, oy);
+			Assert::IsTrue(ox == 0.0f && oy == 0.0f, L"gridH <= 0 must return zero");
+			ox = oy = 1.0f;
+			Offset(valid, 2, 2, 0, 8.0f, 8.0f, ox, oy);
+			Assert::IsTrue(ox == 0.0f && oy == 0.0f, L"blockSource <= 0 must return zero");
+			ox = oy = 1.0f;
+			Offset(valid, 2, 2, 16, std::numeric_limits<float>::quiet_NaN(), 8.0f, ox, oy);
+			Assert::IsTrue(ox == 0.0f && oy == 0.0f, L"non-finite px must return zero");
+
+			valid[1].vx = std::numeric_limits<float>::infinity();
+			Offset(valid, 2, 2, 16, 15.5f, 8.0f, ox, oy);
+			Assert::IsTrue(ox == 0.0f && oy == 0.0f, L"non-finite neighbour must be substituted with own vector");
+
+			valid[0].vy = std::numeric_limits<float>::quiet_NaN();
+			ox = oy = 1.0f;
+			Offset(valid, 2, 2, 16, 8.0f, 8.0f, ox, oy);
+			Assert::IsTrue(ox == 0.0f && oy == 0.0f, L"non-finite own vector must return zero");
+		}
 	};
 }

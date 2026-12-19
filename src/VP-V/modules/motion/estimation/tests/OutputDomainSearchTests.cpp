@@ -108,6 +108,9 @@ namespace VideoProcessorTest
 			{ "    float v = imageLoad(LQPREV, p).r;\n"
 				"    return ods_nonfinite(v) ? 0.0 : v;",
 				"    return imageLoad(LQPREV, p).r;" },
+			{ "    ivec2 psize = last_in_a_ ? imageSize(PREV) : imageSize(PREV_NEXT);\n"
+				"    p = clamp(p, ivec2(0), max(ivec2(0), min(full_size, psize) - ivec2(1)));",
+				"    p = clamp(p, ivec2(0), min(full_size, imageSize(PREV_NEXT)) - ivec2(1));" },
 			{ "    vec4 ps = last_in_a_ ? imageLoad(PREV, p) : imageLoad(PREV_NEXT, p);\n"
 				"    if (ods_nonfinite4(ps) || !(abs(ps.a - INSTANCE_STAMP) < 0.25))\n"
 				"        return 0.0;\n"
@@ -117,7 +120,7 @@ namespace VideoProcessorTest
 				"    return ods_nonfinite(v) ? 0.0 : v;",
 				"    return imageLoad(LQPREV, p).b;" },
 			{ "    prev_valid = !ods_nonfinite4(tag) && abs(tag.g - VALID_TAG) < 1e-3;\n"
-				"    if (prev_valid && lq_size.x > 1) {\n"
+				"    if (prev_valid && lq_size.x > 1 && imageSize(LQPREV).x > 1) {\n"
 				"        float lq1_inst = imageLoad(LQPREV, ivec2(1, 0)).a;\n"
 				"        prev_valid = !ods_nonfinite(lq1_inst) && abs(lq1_inst - INSTANCE_STAMP) < 0.25;\n"
 				"    }\n"
@@ -155,7 +158,9 @@ namespace VideoProcessorTest
 				"            imageStore(MVPREV, block, vec4(0.0, 0.0, 0.0, VALID_TAG));\n"
 				"        }\n"
 				"    }" },
-			{ "    ivec2 tagpos = clamp(corner, ivec2(0), min(imageSize(RESID_NEXT), imageSize(PREV_NEXT)) - ivec2(1));\n"
+			{ "    ivec2 rsize = last_in_a_ ? imageSize(RESID) : imageSize(RESID_NEXT);\n"
+				"    ivec2 psize = last_in_a_ ? imageSize(PREV) : imageSize(PREV_NEXT);\n"
+				"    ivec2 tagpos = clamp(corner, ivec2(0), max(ivec2(0), min(rsize, psize) - ivec2(1)));\n"
 				"    vec4 rtag = last_in_a_ ? imageLoad(RESID, tagpos) : imageLoad(RESID_NEXT, tagpos);\n"
 				"    vec4 ptag = last_in_a_ ? imageLoad(PREV, tagpos) : imageLoad(PREV_NEXT, tagpos);\n"
 				"    bool refine = run_search && !ods_nonfinite4(rtag) && !ods_nonfinite4(ptag) &&\n"
