@@ -378,11 +378,14 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
             float err = length(sweptCenter - lp);
             if (err <= halfDiag && err < bestErr) {
                 vec2 vCheck;
-                if (sample_trusted_motion(lp - phase * fn.xy, fn.xy, vCheck) &&
-                    dot(vCheck, vCheck) >= 4.0 && length(vCheck - fn.xy) <= max(2.0, 0.25 * sqrt(nLen2))) {
-                    bestErr = err;
-                    bestV = vCheck;
+                bool hasCheck = sample_trusted_motion(lp - phase * fn.xy, fn.xy, vCheck);
+                if (hasCheck && dot(vCheck, vCheck) >= 4.0) {
+                    if (length(vCheck - fn.xy) <= max(2.0, 0.25 * sqrt(nLen2))) {
+                        bestErr = err;
+                        bestV = vCheck;
+                    }
                 } else {
+                    // Pullback landed on StillZero or untrusted border: retain trusted moving neighbour.
                     bestErr = err;
                     bestV = fn.xy;
                 }
@@ -391,6 +394,10 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
     }
     if (bestErr < 1e29) {
         v = bestV;
+        return true;
+    }
+    if (ownStillZero) {
+        v = vec2(0.0);
         return true;
     }
     return false;

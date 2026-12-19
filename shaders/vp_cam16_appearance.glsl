@@ -380,7 +380,7 @@
 
 float ap_pow_pos(float base, float exp_v)
 {
-    return base > 0.0 ? pow(base, exp_v) : 0.0;
+    return base > 0.0 ? pow(max(base, 1e-30), exp_v) : 0.0;
 }
 
 float ap_pq_from_nits(float nits)
