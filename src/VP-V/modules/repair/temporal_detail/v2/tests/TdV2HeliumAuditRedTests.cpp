@@ -93,8 +93,11 @@ namespace TdV2HeliumAuditRedNs
 		{
 			const int w = 32, h = 32;
 
+			TemporalDetail::Settings tdSet;
+			tdSet.mode = TemporalDetail::Mode::On;
+
 			// Negative control: purely finite stream produces finite outputs.
-			TemporalDetail::Model cleanModel;
+			TemporalDetail::Model cleanModel(tdSet);
 			for (uint64_t seq = 0; seq < 4; ++seq)
 			{
 				TemporalDetail::Model::FrameIn fin;
@@ -108,7 +111,7 @@ namespace TdV2HeliumAuditRedNs
 			}
 
 			// Test: NaN injected on frame 0 and frame 2 must not latch permanently into subsequent finite frames.
-			TemporalDetail::Model nanModel;
+			TemporalDetail::Model nanModel(tdSet);
 			for (uint64_t seq = 0; seq < 5; ++seq)
 			{
 				TemporalDetail::Model::FrameIn fin;
@@ -254,7 +257,7 @@ namespace TdV2HeliumAuditRedNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Sec3_05_GpuLateCarrySupportsPureMultiplicativeCodeFlag)
 		{
-			TdV2::Gpu::GpuLateCarry lc;
+			TdV2::Gpu::TdV2GpuLateCarryController lc;
 			TdV2::Gpu::GpuLateCarryInput defIn;
 			Assert::IsTrue(defIn.curCleanCodeAffine, L"Sec3-05: default GpuLateCarryInput stays affine-compatible");
 			defIn.curCleanCodeAffine = false;
