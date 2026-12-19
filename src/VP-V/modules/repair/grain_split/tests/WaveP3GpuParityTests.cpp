@@ -2532,14 +2532,6 @@ namespace WaveP3GpuParityTestsNs
 
 				const int sDepth = isFloat ? 32 : 16;
 				const int bShift = isFloat ? 0 : 6;
-				pl_frame o1{}, o2{}, o3{};
-				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(tex1, sDepth, 10, bShift), p1, o1, false),
-					Wide(mod.mod.LastError()).c_str());
-				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(tex2, sDepth, 10, bShift), p2, o2, false),
-					Wide(mod.mod.LastError()).c_str());
-				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(tex1, sDepth, 10, bShift), p3, o3, false),
-					Wide(mod.mod.LastError()).c_str());
-
 				auto dlCodes = [&](pl_tex t) {
 					const std::vector<float> rgba = DownloadRgba32F(gpu, dev.dispatch, t);
 					Image im(W, H);
@@ -2549,8 +2541,16 @@ namespace WaveP3GpuParityTestsNs
 							im.at(x, y) = static_cast<double>(rgba[(static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 4u]) * scaleToCodes;
 					return im;
 				};
+				// Download immediately after each Apply because TextureRestore::Module::Apply reuses a single persistent output texture (m.out).
+				pl_frame o1{}, o2{}, o3{};
+				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(tex1, sDepth, 10, bShift), p1, o1, false),
+					Wide(mod.mod.LastError()).c_str());
 				out1 = dlCodes(o1.planes[0].texture);
+				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(tex2, sDepth, 10, bShift), p2, o2, false),
+					Wide(mod.mod.LastError()).c_str());
 				out2 = dlCodes(o2.planes[0].texture);
+				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(tex1, sDepth, 10, bShift), p3, o3, false),
+					Wide(mod.mod.LastError()).c_str());
 				out3 = dlCodes(o3.planes[0].texture);
 			};
 
