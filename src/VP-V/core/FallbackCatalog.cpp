@@ -1016,6 +1016,8 @@ namespace FallbackCatalog
 
 	const ProductEntry* FindProductEntry(const char* id)
 	{
+		if (!id)
+			return nullptr;
 		size_t n = 0;
 		const ProductEntry* e = ProductEntries(&n);
 		for (size_t i = 0; i < n; ++i)

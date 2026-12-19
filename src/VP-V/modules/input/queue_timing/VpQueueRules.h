@@ -36,14 +36,14 @@ namespace VpQueueRules
 	{
 		const double framePeriodMs =
 			1000.0 / ValidFrameRateOrDefault(frameRateHz);
-		return std::max(MINIMUM_RENDER_STALL_MS, framePeriodMs * 2.0);
+		return (std::max)(MINIMUM_RENDER_STALL_MS, framePeriodMs * 2.0);
 	}
 
 	inline double StaleBacklogAgeThresholdMs(double frameRateHz)
 	{
 		const double framePeriodMs =
 			1000.0 / ValidFrameRateOrDefault(frameRateHz);
-		return std::max(MINIMUM_STALE_BACKLOG_AGE_MS, framePeriodMs * 3.0);
+		return (std::max)(MINIMUM_STALE_BACKLOG_AGE_MS, framePeriodMs * 3.0);
 	}
 
 	// led_lookahead_ms (2026-10-17): the queued-frame walk visits

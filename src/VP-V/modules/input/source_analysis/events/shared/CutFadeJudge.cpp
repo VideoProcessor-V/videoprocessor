@@ -790,7 +790,7 @@ EventSignals ClassifyEvents(const SourceStats::Record& prev, const SourceStats::
 
     const uint32_t spreadPrev = prev.p99 > prev.p01 ? prev.p99 - prev.p01 : 0u;
     const uint32_t spreadCur = cur.p99 > cur.p01 ? cur.p99 - cur.p01 : 0u;
-    const int64_t spread = int64_t(std::max<uint32_t>(1u, std::max(spreadPrev, spreadCur)));
+    const int64_t spread = int64_t((std::max<uint32_t>)(1u, (std::max)(spreadPrev, spreadCur)));
     const int64_t dMean = int64_t(cur.mean) - int64_t(prev.mean);
     const int64_t aMean = dMean < 0 ? -dMean : dMean;
     const int64_t dSpread = int64_t(spreadCur) - int64_t(spreadPrev);

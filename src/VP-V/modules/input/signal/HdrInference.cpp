@@ -325,7 +325,7 @@ HdrInferenceUpdate HdrInferenceTracker::OnPicture(
 		return update;
 
 	const uint64_t dt = m_havePicture && nowMs >= m_lastPictureMs ?   // GEM-010: an earlier tick adds no evidence time
-		std::min<uint64_t>(nowMs - m_lastPictureMs, m_options.maxSampleGapMs) : 0;
+		(std::min<uint64_t>)(nowMs - m_lastPictureMs, m_options.maxSampleGapMs) : 0;
 	m_lastPictureMs = nowMs;
 	m_havePicture = true;
 
@@ -374,7 +374,7 @@ double HdrInference::SdrDiffuseWhiteCutCode(const HdrVetoThresholds& thresholds)
 	const double c1 = 3424.0 / 4096.0, c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
 	const double diffuseHeadroomNits = kDiffuseHeadroomFactor * thresholds.pqDiffuseWhiteNits;
 	const double norm = thresholds.pqCeilingNits > 0.0 ? (diffuseHeadroomNits / thresholds.pqCeilingNits) : 0.0;
-	const double y = std::pow(std::min(std::max(norm, 0.0), 1.0), m1);
+	const double y = std::pow((std::min)((std::max)(norm, 0.0), 1.0), m1);
 	const double pq = std::pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
 	const double blackCode = 64.0, whiteCode = 940.0;   // limited 10-bit
 	return blackCode + (whiteCode - blackCode) * pq;
@@ -392,7 +392,7 @@ HdrVetoFrameStats MeasureHdrVetoGrid(const uint16_t* grid, int columns, int rows
 	std::array<double, HdrVetoFrameStats::GRID_COLUMNS * HdrVetoFrameStats::GRID_ROWS> sums{};
 	std::array<uint32_t, HdrVetoFrameStats::GRID_COLUMNS * HdrVetoFrameStats::GRID_ROWS> counts{};
 	std::array<uint32_t, HdrVetoFrameStats::HISTOGRAM_BINS> bins{};
-	const uint32_t activeThreshold = std::max<uint32_t>(1, static_cast<uint32_t>(
+	const uint32_t activeThreshold = (std::max<uint32_t>)(1, static_cast<uint32_t>(
 		std::ceil(thresholds.activeRowFraction * columns)));
 	int firstActive = -1;
 	int lastActive = -1;
@@ -403,7 +403,7 @@ HdrVetoFrameStats MeasureHdrVetoGrid(const uint16_t* grid, int columns, int rows
 		uint32_t aboveBlack = 0;
 		for (int x = 0; x < columns; ++x)
 		{
-			const uint16_t code = std::min<uint16_t>(row[x], 1023);
+			const uint16_t code = (std::min<uint16_t>)(row[x], 1023);
 			const int cx = x * HdrVetoFrameStats::GRID_COLUMNS / columns;
 			const size_t cell = static_cast<size_t>(cy) * HdrVetoFrameStats::GRID_COLUMNS + cx;
 			sums[cell] += code;

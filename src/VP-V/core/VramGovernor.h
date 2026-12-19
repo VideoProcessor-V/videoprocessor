@@ -125,7 +125,7 @@ inline uint64_t OthersUsage(const CardProfile& card, uint64_t own)
 
 inline uint64_t GovernorBudget(const CardProfile& card, uint64_t own, double headroomIn)
 {
-    const double headroom = std::min(kHeadroomMax, std::max(kHeadroomMin, headroomIn));
+    const double headroom = (std::min)(kHeadroomMax, (std::max)(kHeadroomMin, headroomIn));
     const uint64_t others = OthersUsage(card, own);
     const uint64_t avail = card.vramBudgetBytes > others ? card.vramBudgetBytes - others : 0;
     return uint64_t(double(avail) * headroom);

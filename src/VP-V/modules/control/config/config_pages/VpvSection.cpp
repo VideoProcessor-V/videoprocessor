@@ -36,6 +36,7 @@
 #include <QHash>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLocale>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMargins>
@@ -1115,7 +1116,7 @@ namespace Vpv
 					Vpv::QueueOnLowLatencyPath(false, baselineQueue, lowLatencyRaw));
 			}
 			bool ok = false;
-			const double budget = stored.toDouble(&ok);
+			const double budget = QLocale::c().toDouble(stored, &ok);
 			if (!ok || budget <= 0.0)
 				return text + QStringLiteral("<br>Not set on Input > Main (uses Target frames on the Queue page).");
 			text += QStringLiteral("<br>Input > Main \u2014 Target delay: <b>%1 ms</b>%2:").arg(budget, 0, 'f', 0)
@@ -1786,7 +1787,7 @@ namespace Vpv
 				*forceSync = false;
 				const QString raw = QString::fromStdString(state->Get(k));
 				bool ok = false;
-				const double parsed = raw.toDouble(&ok);
+				const double parsed = QLocale::c().toDouble(raw, &ok);
 				const double target = (!raw.isEmpty() && ok && std::isfinite(parsed)) ? parsed : defaultVal;
 				if (force || state->reloading || !spin->hasFocus())
 				{
@@ -1883,7 +1884,7 @@ namespace Vpv
 			if (!rawStrength.empty())
 			{
 				bool ok = false;
-				const double parsed = QString::fromStdString(rawStrength).toDouble(&ok);
+				const double parsed = QLocale::c().toDouble(QString::fromStdString(rawStrength), &ok);
 				if (ok && std::isfinite(parsed) && parsed >= 0.0 && parsed <= 1.0)
 					strength = parsed;
 			}

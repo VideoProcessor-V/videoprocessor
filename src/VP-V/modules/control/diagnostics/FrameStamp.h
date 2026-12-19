@@ -135,10 +135,10 @@ namespace VpFrameStamp
 		const double u = UnitOf(h);
 		double bx, by;
 		BlockOrigin(w, h, corner, bx, by);
-		x0 = std::max(PixStart(bx), 0);
-		x1 = std::min(PixStart(bx + kBlockW * u), w);
-		y0 = std::max(PixStart(by), 0);
-		y1 = std::min(PixStart(by + kBlockH * u), h);
+		x0 = (std::max)(PixStart(bx), 0);
+		x1 = (std::min)(PixStart(bx + kBlockW * u), w);
+		y0 = (std::max)(PixStart(by), 0);
+		y1 = (std::min)(PixStart(by + kBlockH * u), h);
 	}
 
 	// Paints the stamp into a luma plane (stride in samples). T = uint8_t or uint16_t.
@@ -160,10 +160,10 @@ namespace VpFrameStamp
 			{
 				if (!BitAt(word, col, row))
 					continue;
-				const int cx0 = std::max(PixStart(bx + (1 + col) * u), 0);
-				const int cx1 = std::min(PixStart(bx + (2 + col) * u), w);
-				const int cy0 = std::max(PixStart(by + (1 + row) * u), 0);
-				const int cy1 = std::min(PixStart(by + (2 + row) * u), h);
+				const int cx0 = (std::max)(PixStart(bx + (1 + col) * u), 0);
+				const int cx1 = (std::min)(PixStart(bx + (2 + col) * u), w);
+				const int cy0 = (std::max)(PixStart(by + (1 + row) * u), 0);
+				const int cy1 = (std::min)(PixStart(by + (2 + row) * u), h);
 				for (int y = cy0; y < cy1; ++y)
 					for (int x = cx0; x < cx1; ++x)
 						plane[static_cast<size_t>(y) * stride + x] = static_cast<T>(white);

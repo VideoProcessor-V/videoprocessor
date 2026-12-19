@@ -95,7 +95,7 @@ namespace LightLevel
 		{
 			e = RampMath::Clamp01NanToZero(e);
 			const double p = std::pow(e, 1.0 / M2);
-			return Ceiling * std::pow(std::max(p - C1, 0.0) / (C2 - C3 * p), 1.0 / M1);
+			return Ceiling * std::pow((std::max)(p - C1, 0.0) / (C2 - C3 * p), 1.0 / M1);
 		}
 		inline double Oetf(double nits)
 		{
@@ -125,14 +125,14 @@ namespace LightLevel
 				outMax = pq::Oetf(dstPeak);
 				const double mn = c[T::KneeMinimum], mx = c[T::KneeMaximum], df = c[T::KneeDefault];
 				double srcKnee = Mix(inMin, inMax, df);
-				srcKnee = std::min(std::max(srcKnee, Mix(inMin, inMax, mn)), Mix(inMin, inMax, mx));
+				srcKnee = (std::min)((std::max)(srcKnee, Mix(inMin, inMax, mn)), Mix(inMin, inMax, mx));
 				const double target = inMax > inMin ? (srcKnee - inMin) / (inMax - inMin) : 0.0;
 				const double adapted = Mix(outMin, outMax, target);
 				const double tuning = 1.0 - RampMath::Smoothstep(mx, df, target, RampMath::SmoothRule::StepWhenEqual) * RampMath::Smoothstep(mn, df, target,
 					RampMath::SmoothRule::StepWhenEqual);
 				const double adaptation = Mix(c[T::KneeAdaptation], 1.0, tuning);
 				double dstKnee = Mix(srcKnee, adapted, adaptation);
-				dstKnee = std::min(std::max(dstKnee, Mix(outMin, outMax, mn)), Mix(outMin, outMax, mx));
+				dstKnee = (std::min)((std::max)(dstKnee, Mix(outMin, outMax, mn)), Mix(outMin, outMax, mx));
 				sp = srcKnee;
 				dp = dstKnee;
 				if (inMax <= outMax || !(srcKnee > inMin)) { // no compression needed
@@ -142,7 +142,7 @@ namespace LightLevel
 				identity = false;
 				double slope = (dstKnee - outMin) / (srcKnee - inMin);
 				double ratio = inMax / outMax - 1.0;
-				ratio = std::min(std::max(c[T::SlopeTuning] * ratio, c[T::SlopeOffset]), 1.0 + c[T::SlopeOffset]);
+				ratio = (std::min)((std::max)(c[T::SlopeTuning] * ratio, c[T::SlopeOffset]), 1.0 + c[T::SlopeOffset]);
 				slope = std::pow(slope, (1.0 - c[T::SplineContrast]) * ratio);
 				const double iMin = inMin - srcKnee, iMax = inMax - srcKnee;
 				const double oMin = outMin - dstKnee, oMax = outMax - dstKnee;
@@ -157,8 +157,8 @@ namespace LightLevel
 			// PQ in -> PQ out, input clipped to [inMin, inMax] as the libplacebo LUT.
 			double operator()(double x) const
 			{
-				x = std::min(std::max(x, inMin), inMax);
-				if (identity) return std::min(x, outMax);
+				x = (std::min)((std::max)(x, inMin), inMax);
+				if (identity) return (std::min)(x, outMax);
 				const double u = x - sp;
 				return (u > 0 ? ((Qa * u + Qb) * u + Qc) * u : (Pa * u + Pb) * u) + dp;
 			}
@@ -177,33 +177,45 @@ namespace LightLevel
 				if (transfer == Transfer::Bt1886)
 				{
 					power = 2.4;    // BT.1886 definition
-					const double lw = std::pow(white, 1.0 / power), lb = std::pow(black, 1.0 / power);
-					a = std::pow(lw - lb, power);
-					b = lb / (lw - lb);
+					const double lw = std::pow((std::max)(white, 0.0), 1.0 / power);
+					const double lb = std::pow((std::max)(black, 0.0), 1.0 / power);
+					const double denom = lw - lb;
+					if (denom > 0.0)
+					{
+						a = std::pow(denom, power);
+						b = lb / denom;
+					}
+					else
+					{
+						a = 1.0;
+						b = 0.0;
+					}
 				}
 			}
 			double operator()(double v) const
 			{
 				double l;
 				if (transfer == Transfer::Bt1886)
-					l = a * std::pow(std::max(v + b, 0.0), power);
+					l = a * std::pow((std::max)(v + b, 0.0), power);
 				else if (transfer == Transfer::Srgb)
 				{
-					const double x = std::max(v, 0.0);
+					const double x = (std::max)(v, 0.0);
 					const double lin = x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
 					l = black + (white - black) * lin;
 				}
 				else
-					l = black + (white - black) * std::pow(std::max(v, 0.0), power);
-				return std::min(l, white);
+					l = black + (white - black) * std::pow((std::max)(v, 0.0), power);
+				return (std::min)(l, white);
 			}
 			// Exact inverse of operator() for L in [black, white]: nits -> signal. L below black gives signal 0
 			// (piecewise forms) or the BT.1886 signal that reproduces L.
 			double Inverse(double nits) const
 			{
 				if (transfer == Transfer::Bt1886)
-					return std::pow(std::max(nits, 0.0) / a, 1.0 / power) - b;
-				const double lin = std::max(nits - black, 0.0) / (white - black);
+					return a > 0.0 ? std::pow((std::max)(nits, 0.0) / a, 1.0 / power) - b : 0.0;
+				if (!(white > black))
+					return 0.0;
+				const double lin = (std::max)(nits - black, 0.0) / (white - black);
 				if (transfer == Transfer::Srgb)
 					return lin <= 0.04045 / 12.92 ? lin * 12.92 : 1.055 * std::pow(lin, 1.0 / 2.4) - 0.055;
 				return std::pow(lin, 1.0 / power);
@@ -237,7 +249,7 @@ namespace LightLevel
 					e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks + (t3 - 2.0 * t2 + t) * (1.0 - ks) + (-2.0 * t3 + 3.0 * t2) * maxT;
 				}
 				const double e3 = e2 + minT * std::pow(1.0 - e2, 4.0);
-				return std::min(pq::Eotf(e3 * range + minLum), dstPeak);
+				return (std::min)(pq::Eotf(e3 * range + minLum), dstPeak);
 			}
 		};
 
@@ -301,12 +313,12 @@ namespace LightLevel
 				{
 					const double nits = pq::Eotf(v);
 					const double peak = ctx.displayPeakNits > 0.0 ? ctx.displayPeakNits : srcPeak;
-					return std::max(eetf(nits, peak), s.displayBlackNits);
+					return (std::max)(eetf(nits, peak), s.displayBlackNits);
 				}
 				default:    // HdrToSdr
 				{
-					const double out = pq::Eotf(spline(std::min(std::max(v, 0.0), 1.0)));
-					const double sig = target.Inverse(std::min(std::max(out, s.sdrBlackNits), s.sdrTargetNits));
+					const double out = pq::Eotf(spline((std::min)((std::max)(v, 0.0), 1.0)));
+					const double sig = target.Inverse((std::min)((std::max)(out, s.sdrBlackNits), s.sdrTargetNits));
 					sdrCode = 64.0 + 876.0 * sig;
 					return display(sig);
 				}
@@ -416,7 +428,7 @@ namespace LightLevel
 			en.J = pq::Oetf(en.L);
 			en.S = (pq::Oetf(lHi) - pq::Oetf(lLo)) / span;
 			const double dL = std::fabs(lHi - lLo) / span;
-			const double denom = s.weber * std::max(en.L + s.ambientNits, lowestStep);
+			const double denom = s.weber * (std::max)(en.L + s.ambientNits, lowestStep);
 			en.V = dL / denom;
 		}
 		return lut;
@@ -430,7 +442,7 @@ namespace LightLevel
 		if (!(idx > 0.0)) idx = 0.0;
 		if (idx > static_cast<double>(kLutSize - 1)) idx = static_cast<double>(kLutSize - 1);
 		const int i0 = static_cast<int>(std::floor(idx));
-		const int i1 = std::min(i0 + 1, kLutSize - 1);
+		const int i1 = (std::min)(i0 + 1, kLutSize - 1);
 		const double t = idx - static_cast<double>(i0);
 		const Entry& a = lut.e[static_cast<std::size_t>(i0)];
 		const Entry& b = lut.e[static_cast<std::size_t>(i1)];
@@ -458,7 +470,7 @@ namespace LightLevel
 		if (idx > T(kLutSize - 1)) idx = T(kLutSize - 1);
 		const T f = std::floor(idx);
 		const int i0 = static_cast<int>(f);
-		const int i1 = std::min(i0 + 1, kLutSize - 1);
+		const int i1 = (std::min)(i0 + 1, kLutSize - 1);
 		const T t = idx - f;
 		const float* a = texels + static_cast<std::size_t>(i0) * 4;
 		const float* b = texels + static_cast<std::size_t>(i1) * 4;

@@ -516,14 +516,21 @@ namespace Vpv
 
 				if (needsSync)
 				{
-					if (state->gpu == nullptr)
+					bool needRegister = false;
+					{
+						std::lock_guard<std::mutex> lock(state->mutex);
+						if (state->gpu == nullptr || state->gpu != gpu)
+							needRegister = true;
+					}
+					if (needRegister)
 						RegisterLifecycleForHost(host);
-					else if (state->gpu != gpu)
+
+					std::lock_guard<std::mutex> lock(state->mutex);
+					if (state->gpu != nullptr && state->gpu != gpu)
 					{
 						state->tex = nullptr;
 						state->texWidth = 0;
 						state->texHeight = 0;
-						RegisterLifecycleForHost(host);
 					}
 					state->gpu = gpu;
 					state->appliedCorner = pendingCorner;
@@ -566,10 +573,13 @@ namespace Vpv
 					}
 				}
 
-				if (!state->tex)
 				{
-					state->toastAttachedThisFrame = false;
-					return false;
+					std::lock_guard<std::mutex> lock(state->mutex);
+					if (!state->tex)
+					{
+						state->toastAttachedThisFrame = false;
+						return false;
+					}
 				}
 
 				// ---- 3. Compute placement & attach 5th pl_overlay ----

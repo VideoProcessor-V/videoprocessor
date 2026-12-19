@@ -662,17 +662,20 @@ namespace Vpv
 					for (const auto& kv : hostReserves_)
 						if (kv.second > target)
 							target = kv.second;
+					if (!registered_.load(std::memory_order_acquire))
+						return;
 					if (target == configuredReserve_)
 						return;
-					configuredReserve_ = target;
 				}
-				if (!registered_.load(std::memory_order_acquire))
-					return;
 				if (demand == nullptr)
 					demand = demand_ != nullptr ? demand_
 						: static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
 				if (demand != nullptr)
+				{
 					demand->ReplaceOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill(target));
+					std::lock_guard<std::mutex> lock(reserveMutex_);
+					configuredReserve_ = target;
+				}
 			}
 			std::atomic<bool> registered_{ false };
 			Skeleton::IExternalDemand* demand_ = nullptr;

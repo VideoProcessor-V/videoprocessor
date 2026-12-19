@@ -304,7 +304,8 @@ void VpvHostAccess::ImplState::ReportRenderErrors()
     std::vector<uint64_t> allDisabled;
     if (!mergedFailed.empty())
     {
-        allDisabled.assign(hookErrors.disabled_hooks, hookErrors.disabled_hooks + hookErrors.num_disabled_hooks);
+        if (hookErrors.disabled_hooks && hookErrors.num_disabled_hooks > 0)
+            allDisabled.assign(hookErrors.disabled_hooks, hookErrors.disabled_hooks + hookErrors.num_disabled_hooks);
         allDisabled.insert(allDisabled.end(), mergedFailed.begin(), mergedFailed.end());
         hookErrors.disabled_hooks = allDisabled.data();
         hookErrors.num_disabled_hooks = static_cast<int>(allDisabled.size());

@@ -173,7 +173,7 @@ public:
         maxLevel_ = uint16_t(laneSteps_);
         lane_ = uint16_t(laneSteps_);
 
-        windowFrames_ = size_t(std::max(8.0, std::floor(cfg_.windowSeconds * 1000.0 / periodMs_ + 0.5)));
+        windowFrames_ = size_t((std::max)(8.0, std::floor(cfg_.windowSeconds * 1000.0 / periodMs_ + 0.5)));
         slack_.clear();
         render_.clear();
         slack_.reserve(windowFrames_);
@@ -183,7 +183,7 @@ public:
         ema_ = 0.0;
         emaInit_ = false;
         freeze_ = 0;
-        marginMs_ = std::max(cfg_.marginMinFrac * periodMs_, 0.0);
+        marginMs_ = (std::max)(cfg_.marginMinFrac * periodMs_, 0.0);
         decisionMargin_ = marginMs_;
         lastSlackLow_ = 0.0;
         haveWindow_ = false;
@@ -572,14 +572,14 @@ private:
         const double slackLow = RobustStats::Quantile(s, 0.05, RobustStats::RankRule::FloorIndex);
         const double p50 = RobustStats::Quantile(r, 0.50, RobustStats::RankRule::FloorIndex);
         const double p99 = RobustStats::Quantile(std::move(r), 0.99, RobustStats::RankRule::FloorIndex);
-        const double spread = std::max(0.0, p99 - p50);
+        const double spread = (std::max)(0.0, p99 - p50);
 
         // Margin from the render-only spread; the long EMA is frozen after a back-off.
         const bool frozen = freeze_ > 0;
         const double cand = emaInit_ ? ema_ + cfg_.emaLongAlpha * (spread - ema_) : spread;
         const double useEma = frozen && emaInit_ ? ema_ : cand;
         const double floorMargin = cfg_.marginMinFrac * periodMs_;
-        const double m = std::max(floorMargin, cfg_.k * useEma);
+        const double m = (std::max)(floorMargin, cfg_.k * useEma);
         const bool low = slackLow < m;
 
         haveWindow_ = true;
@@ -590,7 +590,7 @@ private:
             --freeze_;
         if (low) {
             freeze_ = 1;   // this window and the next do not feed the EMA
-            marginMs_ = emaInit_ ? std::max(floorMargin, cfg_.k * ema_) : m;
+            marginMs_ = emaInit_ ? (std::max)(floorMargin, cfg_.k * ema_) : m;
         }
         else if (!frozen) {
             ema_ = cand;

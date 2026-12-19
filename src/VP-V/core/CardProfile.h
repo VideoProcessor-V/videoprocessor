@@ -107,14 +107,14 @@ public:
 
     void OnPressure()
     {
-        value_ = std::max(kHeadroomMin, value_ * kHeadroomShrink);
+        value_ = (std::max)(kHeadroomMin, value_ * kHeadroomShrink);
         calm_ = 0;
     }
 
     void OnCalmWindow()
     {
         if (++calm_ >= kHeadroomDwellWindows) {
-            value_ = std::min(kHeadroomMax, value_ + kHeadroomGrowStep);
+            value_ = (std::min)(kHeadroomMax, value_ + kHeadroomGrowStep);
             calm_ = 0;
         }
     }

@@ -164,7 +164,10 @@ namespace Vpv
 						GetProcAddress(module, "VideoProcessorLibplaceboIsBeta")) :
 					nullptr;
 				if (isBeta)
-					return isBeta();
+				{
+					try { return isBeta(); }
+					catch (...) { return false; }
+				}
 				if (!pluginPath)
 					return false;
 				std::wstring lower(pluginPath);
@@ -179,7 +182,12 @@ namespace Vpv
 			const auto getBuildId = module ?
 				reinterpret_cast<VpvBuildIdFn>(GetProcAddress(module, kVpvBuildIdExport)) :
 				nullptr;
-			const char* pluginId = getBuildId ? getBuildId() : nullptr;
+			const char* pluginId = nullptr;
+			if (getBuildId)
+			{
+				try { pluginId = getBuildId(); }
+				catch (...) { pluginId = nullptr; }
+			}
 
 			bool ok = VpBuildIdentity::CheckPair(VpBuildIdentity::Id(), pluginId, reason);
 			if (ok)

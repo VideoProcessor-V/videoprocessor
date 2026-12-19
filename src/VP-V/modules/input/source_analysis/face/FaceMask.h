@@ -97,7 +97,7 @@ namespace FaceMask
 		float score = 0;                         // 0..1
 		float W() const { return x1 - x0; }
 		float H() const { return y1 - y0; }
-		float Area() const { return std::max(0.0f, W()) * std::max(0.0f, H()); }
+		float Area() const { return (std::max)(0.0f, W()) * (std::max)(0.0f, H()); }
 	};
 
 	// ---- network input (CPU reference of the resize; the same buffer feeds the CPU and the DirectML session) ---------------
@@ -118,7 +118,7 @@ namespace FaceMask
 	{
 		if (srcW <= 0 || srcH <= 0 || maxModelWidth < 32)
 			return false;
-		int mw = std::min(maxModelWidth & ~31, RoundUp32(srcW));
+		int mw = (std::min)(maxModelWidth & ~31, RoundUp32(srcW));
 		if (mw < 32) mw = 32;
 		const float scale = float(mw) / float(srcW);
 		int used = int(std::lround(double(srcH) * scale));
@@ -144,15 +144,15 @@ namespace FaceMask
 		const double sy = double(srcH) / double(m.usedHeight);
 		std::vector<int> xs(size_t(m.width) + 1);
 		for (int x = 0; x <= m.width; ++x)
-			xs[size_t(x)] = std::min(srcW, std::max(0, int(std::floor(x * sx + 0.5))));
+			xs[size_t(x)] = (std::min)(srcW, (std::max)(0, int(std::floor(x * sx + 0.5))));
 		for (int y = 0; y < m.usedHeight; ++y)
 		{
-			int y0 = std::min(srcH - 1, int(std::floor(y * sy + 0.5)));
-			int y1 = std::min(srcH, std::max(y0 + 1, int(std::floor((y + 1) * sy + 0.5))));
+			int y0 = (std::min)(srcH - 1, int(std::floor(y * sy + 0.5)));
+			int y1 = (std::min)(srcH, (std::max)(y0 + 1, int(std::floor((y + 1) * sy + 0.5))));
 			for (int x = 0; x < m.width; ++x)
 			{
-				int x0 = std::min(srcW - 1, xs[size_t(x)]);
-				int x1 = std::min(srcW, std::max(x0 + 1, xs[size_t(x) + 1]));
+				int x0 = (std::min)(srcW - 1, xs[size_t(x)]);
+				int x1 = (std::min)(srcW, (std::max)(x0 + 1, xs[size_t(x) + 1]));
 				uint64_t sum = 0;
 				for (int yy = y0; yy < y1; ++yy)
 				{
@@ -162,7 +162,7 @@ namespace FaceMask
 				}
 				const double v16 = double(sum) / double((x1 - x0) * (y1 - y0));
 				const double code10 = v16 / 64.0;
-				const double gray = std::min(255.0, std::max(0.0, (code10 - 64.0) * 255.0 / (940.0 - 64.0)));
+				const double gray = (std::min)(255.0, (std::max)(0.0, (code10 - 64.0) * 255.0 / (940.0 - 64.0)));
 				const size_t at = size_t(y) * size_t(m.width) + size_t(x);
 				const float g = float(gray);
 				m.planes[at] = g;
@@ -193,8 +193,8 @@ namespace FaceMask
 
 	inline float IoU(const Box& a, const Box& b)
 	{
-		const float ix = std::max(0.0f, std::min(a.x1, b.x1) - std::max(a.x0, b.x0));
-		const float iy = std::max(0.0f, std::min(a.y1, b.y1) - std::max(a.y0, b.y0));
+		const float ix = (std::max)(0.0f, (std::min)(a.x1, b.x1) - (std::max)(a.x0, b.x0));
+		const float iy = (std::max)(0.0f, (std::min)(a.y1, b.y1) - (std::max)(a.y0, b.y0));
 		const float inter = ix * iy;
 		const float uni = a.Area() + b.Area() - inter;
 		return uni > 0.0f ? inter / uni : 0.0f;
@@ -217,8 +217,8 @@ namespace FaceMask
 				for (int c = 0; c < cols; ++c)
 				{
 					const size_t k = size_t(r) * size_t(cols) + size_t(c);
-					const float cl = std::min(1.0f, std::max(0.0f, h.cls[i][k]));
-					const float ob = std::min(1.0f, std::max(0.0f, h.obj[i][k]));
+					const float cl = (std::min)(1.0f, (std::max)(0.0f, h.cls[i][k]));
+					const float ob = (std::min)(1.0f, (std::max)(0.0f, h.obj[i][k]));
 					const float score = std::sqrt(cl * ob);
 					if (!(score >= p.scoreThreshold))
 						continue;
@@ -258,10 +258,10 @@ namespace FaceMask
 		std::vector<Box> kept;
 		for (Box b : boxes)
 		{
-			b.x0 = std::min(float(srcW), std::max(0.0f, b.x0 * inv));
-			b.x1 = std::min(float(srcW), std::max(0.0f, b.x1 * inv));
-			b.y0 = std::min(float(srcH), std::max(0.0f, b.y0 * inv));
-			b.y1 = std::min(float(srcH), std::max(0.0f, b.y1 * inv));
+			b.x0 = (std::min)(float(srcW), (std::max)(0.0f, b.x0 * inv));
+			b.x1 = (std::min)(float(srcW), (std::max)(0.0f, b.x1 * inv));
+			b.y0 = (std::min)(float(srcH), (std::max)(0.0f, b.y0 * inv));
+			b.y1 = (std::min)(float(srcH), (std::max)(0.0f, b.y1 * inv));
 			if (b.W() > 0 && b.H() > 0)
 				kept.push_back(b);
 		}
@@ -269,7 +269,7 @@ namespace FaceMask
 	}
 
 	// ---- rasterisation -------------------------------------------------------------------------------------------------
-	inline uint8_t ToU8(float v) { return uint8_t(std::lround(std::min(255.0f, std::max(0.0f, v * 255.0f)))); }
+	inline uint8_t ToU8(float v) { return uint8_t(std::lround((std::min)(255.0f, (std::max)(0.0f, v * 255.0f)))); }
 
 	// Cell confidence: max over faces of score x (area of cell inside the box / cell area), for the cell's area clipped to the frame.
 	inline void RasterCells(const Grid& g, const std::vector<Box>& boxes, uint8_t* cells)
@@ -278,18 +278,18 @@ namespace FaceMask
 		std::memset(cells, 0, size_t(cw) * size_t(ch));
 		for (const Box& b : boxes)
 		{
-			const int cx0 = std::max(0, int(std::floor(b.x0)) >> kCellShift), cx1 = std::min(cw - 1, int(std::ceil(b.x1) - 1) >> kCellShift);
-			const int cy0 = std::max(0, int(std::floor(b.y0)) >> kCellShift), cy1 = std::min(ch - 1, int(std::ceil(b.y1) - 1) >> kCellShift);
+			const int cx0 = (std::max)(0, int(std::floor(b.x0)) >> kCellShift), cx1 = (std::min)(cw - 1, int(std::ceil(b.x1) - 1) >> kCellShift);
+			const int cy0 = (std::max)(0, int(std::floor(b.y0)) >> kCellShift), cy1 = (std::min)(ch - 1, int(std::ceil(b.y1) - 1) >> kCellShift);
 			for (int cy = cy0; cy <= cy1; ++cy)
 				for (int cx = cx0; cx <= cx1; ++cx)
 				{
-					const float px0 = float(cx * kCellPx), px1 = float(std::min(g.width, (cx + 1) * kCellPx));
-					const float py0 = float(cy * kCellPx), py1 = float(std::min(g.height, (cy + 1) * kCellPx));
-					const float ix = std::max(0.0f, std::min(px1, b.x1) - std::max(px0, b.x0));
-					const float iy = std::max(0.0f, std::min(py1, b.y1) - std::max(py0, b.y0));
+					const float px0 = float(cx * kCellPx), px1 = float((std::min)(g.width, (cx + 1) * kCellPx));
+					const float py0 = float(cy * kCellPx), py1 = float((std::min)(g.height, (cy + 1) * kCellPx));
+					const float ix = (std::max)(0.0f, (std::min)(px1, b.x1) - (std::max)(px0, b.x0));
+					const float iy = (std::max)(0.0f, (std::min)(py1, b.y1) - (std::max)(py0, b.y0));
 					const float cover = (ix * iy) / ((px1 - px0) * (py1 - py0));
 					uint8_t& c = cells[size_t(cy) * size_t(cw) + size_t(cx)];
-					c = std::max(c, ToU8(b.score * cover));
+					c = (std::max)(c, ToU8(b.score * cover));
 				}
 		}
 	}
@@ -307,17 +307,17 @@ namespace FaceMask
 			if (ax <= 0 || ay <= 0) continue;
 			const float cx = (b.x0 + b.x1) * 0.5f, cy = (b.y0 + b.y1) * 0.5f;
 			const float reach = 1.0f + kSoftFeather;
-			const int tx0 = std::max(0, int(std::floor((cx - ax * reach) / kSoftPx))), tx1 = std::min(sw - 1, int(std::ceil((cx + ax * reach) / kSoftPx)));
-			const int ty0 = std::max(0, int(std::floor((cy - ay * reach) / kSoftPx))), ty1 = std::min(sh - 1, int(std::ceil((cy + ay * reach) / kSoftPx)));
+			const int tx0 = (std::max)(0, int(std::floor((cx - ax * reach) / kSoftPx))), tx1 = (std::min)(sw - 1, int(std::ceil((cx + ax * reach) / kSoftPx)));
+			const int ty0 = (std::max)(0, int(std::floor((cy - ay * reach) / kSoftPx))), ty1 = (std::min)(sh - 1, int(std::ceil((cy + ay * reach) / kSoftPx)));
 			for (int ty = ty0; ty <= ty1; ++ty)
 				for (int tx = tx0; tx <= tx1; ++tx)
 				{
 					const float px = (float(tx) + 0.5f) * kSoftPx, py = (float(ty) + 0.5f) * kSoftPx;
 					const float dx = (px - cx) / ax, dy = (py - cy) / ay;
 					const float d = std::sqrt(dx * dx + dy * dy);
-					const float w = d <= 1.0f ? 1.0f : std::max(0.0f, 1.0f - (d - 1.0f) / kSoftFeather);
+					const float w = d <= 1.0f ? 1.0f : (std::max)(0.0f, 1.0f - (d - 1.0f) / kSoftFeather);
 					uint8_t& s = soft[size_t(ty) * size_t(sw) + size_t(tx)];
-					s = std::max(s, ToU8(b.score * w));
+					s = (std::max)(s, ToU8(b.score * w));
 				}
 		}
 	}

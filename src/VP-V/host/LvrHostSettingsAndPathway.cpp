@@ -268,11 +268,14 @@ void VpvHostAccess::OnSettingsLoaded(
 	if (sidecarOk)
 	{
 		RendererSettingsHooks::ReadBase(vpvConfig, ext);
+		const size_t problemsBeforeEarlyGlobal = ext.pipelineSettingsProblems.size();
 		RendererExtension::SettingsLoadContext earlyGlobalCtx;
 		earlyGlobalCtx.settings = &ext;
 		earlyGlobalCtx.phase = RendererExtension::SettingsPhase::ReadGlobal;
 		earlyGlobalCtx.config = &vpvConfig;
 		RendererExtension::SettingsLoad(earlyGlobalCtx);
+		// Second ReadGlobal runs below after profile sections; drop problems appended here so each invalid key is reported once.
+		ext.pipelineSettingsProblems.resize(problemsBeforeEarlyGlobal);
 	}
 	else
 	{
@@ -1621,11 +1624,13 @@ void VpvHostAccess::OnApplyApplicationState(
 		InvalidChoice::ResetSession();
 		RetiredChoice::ResetSession();
 		RendererSettingsHooks::ReadBase(*effectiveSourceConfig, candidateVpv);
+		const size_t problemsBeforeGlobal = candidateVpv.pipelineSettingsProblems.size();
 		RendererExtension::SettingsLoadContext c;
 		c.phase = RendererExtension::SettingsPhase::ReadGlobal;
 		c.config = effectiveSourceConfig.get();
 		c.settings = &candidateVpv;
 		RendererExtension::SettingsLoad(c);
+		const size_t problemsAfterGlobal = candidateVpv.pipelineSettingsProblems.size();
 		if (!candidateVpv.pipelineOriginalPathway)
 		{
 			std::set<std::string> appliedSidecarSections;
@@ -1681,6 +1686,14 @@ void VpvHostAccess::OnApplyApplicationState(
 						*effectiveSourceConfig, m.section, m.name, m.contentGated, candidateVpv);
 					appliedSidecarSections.insert(m.section);
 				}
+			}
+			// Remove problems appended by the first ReadGlobal (preserving ReadBase and ReadProfile problems)
+			// before the second ReadGlobal runs so each invalid key is reported once.
+			if (problemsAfterGlobal > problemsBeforeGlobal &&
+				problemsAfterGlobal <= candidateVpv.pipelineSettingsProblems.size())
+			{
+				candidateVpv.pipelineSettingsProblems.erase(
+					problemsBeforeGlobal, problemsAfterGlobal - problemsBeforeGlobal);
 			}
 			RendererExtension::SettingsLoad(c);
 			if (sourceHostConfig)

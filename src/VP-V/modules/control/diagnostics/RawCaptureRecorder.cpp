@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 namespace
@@ -59,7 +60,10 @@ namespace
 	{
 		ULARGE_INTEGER available{};
 		if (!GetDiskFreeSpaceExA(path.c_str(), &available, nullptr, nullptr))
-			return 1e9;
+		{
+			DebugLog::Log("Raw capture: GetDiskFreeSpaceExA failed for %s (err=%lu)", path.c_str(), static_cast<unsigned long>(GetLastError()));
+			return -1.0;
+		}
 		return static_cast<double>(available.QuadPart) / (1024.0 * 1024.0 * 1024.0);
 	}
 
@@ -131,7 +135,9 @@ RawCaptureOptions RawCaptureOptions::FromEnvironment()
 	o.every = static_cast<uint32_t>(EnvNumber("VP_RAW_CAPTURE_EVERY", 1, 1.0, 1.0e6));
 	o.maxSeconds = EnvNumber("VP_RAW_CAPTURE_MAX_SECONDS", 30.0, 0.5, 7.0 * 24.0 * 3600.0);
 	o.minFreeGb = EnvNumber("VP_RAW_CAPTURE_MIN_FREE_GB", 30.0, 0.0, 1.0e6);
-	o.queueBytes = static_cast<size_t>(EnvNumber("VP_RAW_CAPTURE_QUEUE_MB", 2048, 64.0, 65536.0)) << 20;
+	const size_t maxMb = (std::numeric_limits<size_t>::max)() >> 20;
+	const size_t reqMb = static_cast<size_t>(EnvNumber("VP_RAW_CAPTURE_QUEUE_MB", 2048, 64.0, 65536.0));
+	o.queueBytes = (reqMb > maxMb ? maxMb : reqMb) << 20;
 	o.note = Env("VP_RAW_CAPTURE_NOTE");
 	return o;
 }
@@ -317,7 +323,7 @@ bool RawCaptureRecorder::QueueFrameLocked(const VideoFrame& frame, const char*)
 	size_t bytes = 0;
 	try { bytes = m_state->BytesPerFrame(); }
 	catch (...) { return false; }
-	if (m_queuedBytes + bytes > m_options.queueBytes)
+	if (bytes > m_options.queueBytes || m_queuedBytes > m_options.queueBytes - bytes)
 	{
 		const uint64_t skipped = ++m_framesSkipped;
 		if ((skipped & (skipped - 1)) == 0)
@@ -444,7 +450,8 @@ void RawCaptureRecorder::OnFrame(const VideoFrame& frame)
 		CheckFiles();
 	if (checkDiskBurst)
 	{
-		const bool lowDisk = FreeGb(rootForDisk) < minFreeGb;
+		const double burstFreeGb = FreeGb(rootForDisk);
+		const bool lowDisk = burstFreeGb < 0.0 || burstFreeGb < minFreeGb;
 		std::lock_guard<std::mutex> guard(m_mutex);
 		if (m_burstActive && m_burstWritten == 0)
 		{
@@ -461,7 +468,8 @@ void RawCaptureRecorder::OnFrame(const VideoFrame& frame)
 			}
 		}
 	}
-	const bool stopForDisk = checkDiskRec && (FreeGb(rootForDisk) < minFreeGb);
+	const double recFreeGb = checkDiskRec ? FreeGb(rootForDisk) : 0.0;
+	const bool stopForDisk = checkDiskRec && (recFreeGb < 0.0 || recFreeGb < minFreeGb);
 	if (stopForTime)
 		Stop("time limit (VP_RAW_CAPTURE_MAX_SECONDS)");
 	else if (stopForDisk)
@@ -481,7 +489,8 @@ std::string RawCaptureRecorder::Start(const char* reason)
 		std::lock_guard<std::mutex> guard(m_mutex);
 		if (m_continuous.load())
 			return "Raw capture: already recording in " + m_session;
-		if (FreeGb(m_options.root) < m_options.minFreeGb)
+		const double startFreeGb = FreeGb(m_options.root);
+		if (startFreeGb < 0.0 || startFreeGb < m_options.minFreeGb)
 		{
 			const std::string text = "Raw capture: not started, less than the minimum free space on the drive";
 			DebugLog::Log("%s", text.c_str());
@@ -561,6 +570,8 @@ void RawCaptureRecorder::WriterThread()
 		{
 			std::ofstream out(job.folder + "\\capture.txt", std::ios::trunc);
 			out << job.sidecar;
+			if (!out)
+				DebugLog::Log("Raw capture: writing capture.txt failed in %s", job.folder.c_str());
 		}
 		else
 		{
@@ -575,6 +586,8 @@ void RawCaptureRecorder::WriterThread()
 			{
 				std::ofstream csv(job.folder + "\\frames.csv", std::ios::app);
 				csv << job.csvLine << "\n";
+				if (!csv)
+					DebugLog::Log("Raw capture: writing frames.csv failed in %s", job.folder.c_str());
 			}
 			if (!job.file.empty())
 			{

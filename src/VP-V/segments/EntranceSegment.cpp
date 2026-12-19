@@ -975,17 +975,16 @@ namespace EntranceSegment
 	{
 		const pl_dispatch dispatch = host.Dispatch();
 		const pl_gpu gpu = host.Gpu();
+		if (!gpu || !dispatch || in.num_planes <= 0 || in.num_planes > 4)
+			return false;
 		if (entranceRingOwnerGpu && entranceRingOwnerGpu != gpu)
-		{
-			// SCO-S-3: ring textures belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
-			ReleaseRing(nullptr);
-		}
+			return false;
 		entranceRingOwnerGpu = gpu;
 		out.frame = in;
 		for (int p = 0; p < in.num_planes; ++p)
 		{
 			const pl_tex src = in.planes[p].texture;
-			if (!src || !src->params.sampleable || !(src->params.format->caps & PL_FMT_CAP_RENDERABLE))
+			if (!src || !src->params.format || !src->params.sampleable || !(src->params.format->caps & PL_FMT_CAP_RENDERABLE))
 				return false;
 			bool shared = false;
 			for (int q = 0; q < p; ++q)
@@ -1029,8 +1028,18 @@ namespace EntranceSegment
 
 	bool Segment::StoreOwned(uint64_t sequence, uint64_t key, Role role, const pl_frame& raw, const pl_frame& result)
 	{
+		const bool isIdentity = SamePlanes(raw, result);
+		if (!isIdentity)
+		{
+			const pl_gpu gpu = host.Gpu();
+			if (entranceRingOwnerGpu && entranceRingOwnerGpu != gpu)
+			{
+				// SCO-S-3: ring textures belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
+				ReleaseRing(nullptr);
+			}
+		}
 		OwnedEntrance& entry = entranceRing.Claim(sequence, key, role);
-		entry.identity = SamePlanes(raw, result);
+		entry.identity = isIdentity;
 		entry.rawCrop = raw.crop;
 		entry.rawW = raw.planes[0].texture ? raw.planes[0].texture->params.w : 0;
 		entry.rawH = raw.planes[0].texture ? raw.planes[0].texture->params.h : 0;
@@ -1047,7 +1056,7 @@ namespace EntranceSegment
 		entranceRing.ForEachPayload([&](OwnedEntrance& e)
 			{
 				for (pl_tex t : e.tex)
-					if (t) bytes += static_cast<size_t>(t->params.w) * static_cast<size_t>(t->params.h) * t->params.format->texel_size;
+					if (t && t->params.format) bytes += static_cast<size_t>(t->params.w) * static_cast<size_t>(t->params.h) * t->params.format->texel_size;
 			});
 		if (bytes != entranceRingBytesLogged)
 		{

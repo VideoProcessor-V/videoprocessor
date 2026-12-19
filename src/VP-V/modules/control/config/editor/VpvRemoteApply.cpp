@@ -189,10 +189,10 @@ void StartAsyncRemoteApply(AsyncRemoteApplyArgs args)
     QThread* worker = *args.remoteApplyThread;
     args.setBusy(true);
     args.setStatus(QStringLiteral("Applying on the target\u2026 VP can take up to a minute to answer."), false);
+    QObject::connect(worker, &QThread::finished, worker, &QObject::deleteLater);
     QObject::connect(worker, &QThread::finished, args.receiver, [args = std::move(args), worker, outcome]
     {
         if (*args.remoteApplyThread == worker) *args.remoteApplyThread = nullptr;
-        worker->deleteLater();
         args.setBusy(false);
         if (!*args.document) return;
         if (!outcome->ok && !outcome->confirmedAfterTimeout)

@@ -1409,8 +1409,8 @@ namespace VpvRendererSettings
 		}
 		settings.profileValues = savedProfileValues;
 		std::string rawValue;
-		settings.downscaleLight = ReadChoice(config, "downscale_light", "linear", { "linear", "gamma" });
-		settings.upscaleLight = ReadChoice(config, "upscale_light", "linear", { "linear", "gamma" });
+		settings.downscaleLight = ReadChoice(config, "downscale_light", settings.downscaleLight.empty() ? "linear" : settings.downscaleLight.c_str(), { "linear", "gamma" });
+		settings.upscaleLight = ReadChoice(config, "upscale_light", settings.upscaleLight.empty() ? "linear" : settings.upscaleLight.c_str(), { "linear", "gamma" });
 		if (TryGetDisplayString(config, "deband_grain", rawValue))
 		{
 			const std::string value = ConfigFile::NormalizeName(rawValue);

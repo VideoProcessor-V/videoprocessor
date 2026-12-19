@@ -176,8 +176,8 @@ namespace LightLevel
 			const bool inPicture = own[kCoverage] >= T(0.5);
 			const bool haveGrain = own[kStatN] >= T(0);
 			T sw = T(0), sj = T(0);
-			const int y0 = std::max(0, by - k.radius), y1 = std::min(gh - 1, by + k.radius);
-			const int x0 = std::max(0, bx - k.radius), x1 = std::min(gw - 1, bx + k.radius);
+			const int y0 = (std::max)(0, by - k.radius), y1 = (std::min)(gh - 1, by + k.radius);
+			const int x0 = (std::max)(0, bx - k.radius), x1 = (std::min)(gw - 1, bx + k.radius);
 			const T sigma = T(k.sigmaBlocks);
 			for (int y = y0; y <= y1; ++y)
 			{
@@ -200,7 +200,7 @@ namespace LightLevel
 			}
 			out[kJSurround] = js;
 			out[kJLocal] = inPicture ? own[kMeanPq] : js;
-			out[kV] = inPicture ? std::min(FetchPacked<T>(lut, own[kMeanY]).V, T(kVCap)) : T(0);
+			out[kV] = inPicture ? (std::min)(FetchPacked<T>(lut, own[kMeanY]).V, T(kVCap)) : T(0);
 			out[kConf] = (inPicture && haveGrain) ? gate : T(0);
 			(void)p;
 		}
@@ -219,8 +219,8 @@ namespace LightLevel
 			const T flx = std::floor(fx), fly = std::floor(fy);
 			const int xa = static_cast<int>(flx), ya = static_cast<int>(fly);
 			const T tx = fx - flx, ty = fy - fly;
-			const int xs[2] = { std::min(std::max(xa, 0), gw - 1), std::min(std::max(xa + 1, 0), gw - 1) };
-			const int ys[2] = { std::min(std::max(ya, 0), gh - 1), std::min(std::max(ya + 1, 0), gh - 1) };
+			const int xs[2] = { (std::min)((std::max)(xa, 0), gw - 1), (std::min)((std::max)(xa + 1, 0), gw - 1) };
+			const int ys[2] = { (std::min)((std::max)(ya, 0), gh - 1), (std::min)((std::max)(ya + 1, 0), gh - 1) };
 			auto at = [&](int x, int y, int c) { return blocks[(static_cast<size_t>(y) * gw + x) * kChannels + c]; };
 			auto bil = [&](int c) {
 				const T top = at(xs[0], ys[0], c) + (at(xs[1], ys[0], c) - at(xs[0], ys[0], c)) * tx;
@@ -322,7 +322,7 @@ namespace LightLevel
 					for (size_t i = 0; i < n; ++i)
 					{
 						double* o = &out.data[i * kChannels];
-						o[kJSurround] = e.J; o[kJLocal] = e.J; o[kV] = std::min(e.V, kVCap); o[kConf] = p.frameLevelConf;
+						o[kJSurround] = e.J; o[kJLocal] = e.J; o[kV] = (std::min)(e.V, kVCap); o[kConf] = p.frameLevelConf;
 					}
 					out.status = std::string("Light level: reduced (") + reason + "; frame level from the source APL)";
 				}

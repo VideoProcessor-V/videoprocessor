@@ -430,7 +430,7 @@ namespace Vpv
                     if (value.isEmpty()) value = QString::fromLatin1(kDefaults[i]);
                     const QString want = QString::fromLatin1(kPositions[p].values[i]);
                     bool okA = false, okB = false;
-                    const double a = value.toDouble(&okA), b = want.toDouble(&okB);
+                    const double a = QLocale::c().toDouble(value, &okA), b = QLocale::c().toDouble(want, &okB);
                     if (okA && okB ? std::fabs(a - b) > 1e-9 : value.compare(want, Qt::CaseInsensitive) != 0)
                         return false;
                 }
@@ -927,7 +927,7 @@ namespace Vpv
                     if (value.isEmpty()) value = QString::fromLatin1(kDefaults[i]);
                     const QString want = QString::fromLatin1(kPositions[p].values[i]);
                     bool okA = false, okB = false;
-                    const double a = value.toDouble(&okA), b = want.toDouble(&okB);
+                    const double a = QLocale::c().toDouble(value, &okA), b = QLocale::c().toDouble(want, &okB);
                     if (okA && okB ? std::fabs(a - b) > 1e-9 : value.compare(want, Qt::CaseInsensitive) != 0)
                         return false;
                 }
@@ -2122,7 +2122,7 @@ namespace Vpv
             auto number = [](QLineEdit* edit)
             {
                 bool ok = false;
-                const double parsed = edit->text().trimmed().toDouble(&ok);
+                const double parsed = QLocale::c().toDouble(edit->text().trimmed(), &ok);
                 return ok ? parsed : 0.0;
             };
             QWidget* estimationSection = dejudderEstimationForm->parentWidget();
@@ -2169,7 +2169,7 @@ namespace Vpv
                 auto pairCheck = [](QLineEdit* lo, QLineEdit* hi, double loDefault, double hiDefault)
                 {
                     bool okLo = false, okHi = false;
-                    const double a = lo->text().trimmed().toDouble(&okLo), b = hi->text().trimmed().toDouble(&okHi);
+                    const double a = QLocale::c().toDouble(lo->text().trimmed(), &okLo), b = QLocale::c().toDouble(hi->text().trimmed(), &okHi);
                     const bool wrong = (okLo || okHi) && (okLo ? a : loDefault) >= (okHi ? b : hiDefault) &&
                         (okHi ? b : hiDefault) > 0.0;
                     if (hi->property("vpvPairError").toBool() != wrong)

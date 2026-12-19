@@ -13,6 +13,7 @@
 #include <QList>
 #include <QSignalBlocker>
 #include <QString>
+#include <QLocale>
 #include <QStringList>
 #include <QWidget>
 
@@ -107,15 +108,15 @@ QList<GlslShaderParameter> readGlslShaderParameters(const QString& path, bool& f
             else if (key == QStringLiteral("TYPE"))
                 current.integer = !argument.contains(QStringLiteral("float"), Qt::CaseInsensitive);
             else if (key == QStringLiteral("MINIMUM"))
-                current.minimum = argument.toDouble(&current.hasMinimum);
+                current.minimum = QLocale::c().toDouble(argument, &current.hasMinimum);
             else if (key == QStringLiteral("MAXIMUM"))
-                current.maximum = argument.toDouble(&current.hasMaximum);
+                current.maximum = QLocale::c().toDouble(argument, &current.hasMaximum);
             else inParameter = false;
             continue;
         }
         if (!inParameter || line.isEmpty()) continue;
         bool numeric = false;
-        current.defaultValue = line.toDouble(&numeric);
+        current.defaultValue = QLocale::c().toDouble(line, &numeric);
         if (numeric) parameters.push_back(current);
         inParameter = false;
     }

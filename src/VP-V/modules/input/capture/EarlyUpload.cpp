@@ -80,7 +80,7 @@ bool EarlyUpload::Open(ID3D11Device* renderDeviceIn, pl_gpu gpuIn, int slots, si
 	else if (SUCCEEDED(adapter->GetDesc(&adapterDesc)))
 	{
 		const uint64_t fallbackBudget = static_cast<uint64_t>(
-			std::max<size_t>(adapterDesc.DedicatedVideoMemory, adapterDesc.SharedSystemMemory));
+			(std::max<size_t>)(adapterDesc.DedicatedVideoMemory, adapterDesc.SharedSystemMemory));
 		capBytesIn = static_cast<size_t>(
 			EarlyUploadPolicy::PoolCapBytes(fallbackBudget, static_cast<uint64_t>(capBytesIn)));
 	}
@@ -318,7 +318,7 @@ EarlyUpload::SlotHandle EarlyUpload::Upload(const void* data, size_t rowBytes, i
 		std::lock_guard<std::mutex> guard(lock);
 		// The pool's bytes, capped (a bigger frame than the cap allows: none).
 		const size_t frameBytes = rowBytes * static_cast<size_t>(height);
-		const size_t allowed = capBytes / std::max<size_t>(frameBytes, 1);
+		const size_t allowed = capBytes / (std::max<size_t>)(frameBytes, 1);
 		// A free slot whose every GPU use has been released.
 		const uint64_t released = releasedFence->GetCompletedValue();
 		if (released == UINT64_MAX)
@@ -698,8 +698,58 @@ bool EarlyUpload::AttachReader(ID3D11Device* readerDeviceIn)
 void EarlyUpload::DetachReader()
 {
 	std::lock_guard<std::mutex> life(lifecycle);
+	CComPtr<ID3D11DeviceContext4> ctx;
+	CComPtr<ID3D11Fence> fenceR;
+	CComPtr<ID3D11Fence> fence;
+	uint64_t waitValue = 0;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		RefreshTimedOutDetachLocked();
+		if (readerContext && readerReleasedFenceR && readerReleasedFence)
+		{
+			waitValue = ++nextReaderValue;
+			ctx = readerContext;
+			fenceR = readerReleasedFenceR;
+			fence = readerReleasedFence;
+			ctx->Signal(fenceR, waitValue);
+			ctx->Flush();
+		}
+	}
+	if (fence && waitValue != 0)
+	{
+		const uint64_t initialCompleted = fence->GetCompletedValue();
+		if (initialCompleted != UINT64_MAX && initialCompleted < waitValue)
+		{
+			HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+			if (done && SUCCEEDED(fence->SetEventOnCompletion(waitValue, done)))
+				WaitForSingleObject(done, 100);
+			if (done)
+				CloseHandle(done);
+		}
+	}
 	std::lock_guard<std::mutex> guard(lock);
-	DetachReaderLocked();
+	if (fence && waitValue != 0 && readerReleasedFence == fence)
+	{
+		const uint64_t afterCompleted = fence->GetCompletedValue();
+		if (afterCompleted == UINT64_MAX || afterCompleted < waitValue)
+		{
+			++stats.readerDetachTimeouts;
+			timedOutFence = readerReleasedFence;
+			timedOutValue = waitValue;
+		}
+	}
+	for (Entry& e : entries)
+	{
+		e.readerTex.Release();
+		e.readerGeneration = 0;
+		e.readerReleaseValue = timedOutFence ? timedOutValue : 0;
+	}
+	readerUploadedFenceR.Release();
+	readerReleasedFenceR.Release();
+	readerReleasedFence.Release();
+	readerContext.Release();
+	readerDevice.Release();
+	nextReaderValue = 0;
 }
 
 void EarlyUpload::RefreshTimedOutDetachLocked()

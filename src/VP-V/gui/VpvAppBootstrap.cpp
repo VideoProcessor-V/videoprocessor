@@ -317,6 +317,7 @@ namespace AppBootstrap
 				HdrInferenceChoice::StartupLine(true, cfg),
 				HdrInferenceChoice::StartupLine(false, cfg),
 				i > configuredArgCount);
+			++i;
 		}
 		if (ReadBoolOption(pArgs, i, iNumOfArgs, L"/dv_tunnel_handoff", booleanValue))
 			VpvGui::EnableDolbyVisionTunnelHandoff(*state, booleanValue);

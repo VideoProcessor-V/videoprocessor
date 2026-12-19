@@ -210,11 +210,13 @@ void ArmShutdownDeadline(VpvGuiInternal::DialogState& s,
 					ShutdownDeadline::WatchdogGraceMs),
 				[&watchdog]() { return watchdog->cancelled; }))
 				return;
+			auto callback = std::move(watchdog->onTimeout);
+			lock.unlock();
 			DebugLog::Log(
 				"Application shutdown watchdog expired: the UI thread did not "
 				"complete or force the exit");
-			if (watchdog->onTimeout)
-				watchdog->onTimeout("shutdown-watchdog", "ui-thread-unresponsive");
+			if (callback)
+				callback("shutdown-watchdog", "ui-thread-unresponsive");
 		}).detach();
 		s.shutdownWatchdog = std::move(watchdog);
 	}

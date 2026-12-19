@@ -98,11 +98,13 @@ namespace Vpv
 				explicit ActivityToastImpl(LibplaceboVideoRenderer& r) : renderer(r) {}
 				bool SetOverlay(const uint32_t* bgraPixels, int width, int height, int strideBytes, int corner) override
 				{
-					return VpvHostAccess::SetActivityToastOverlay(renderer, bgraPixels, width, height, strideBytes, corner);
+					try { return VpvHostAccess::SetActivityToastOverlay(renderer, bgraPixels, width, height, strideBytes, corner); }
+					catch (...) { return false; }
 				}
 				bool GetSnapshot(VpvActivityToast::LiveActivitySnapshot& snapshot) const override
 				{
-					return VpvHostAccess::GetActivityToastSnapshot(renderer, snapshot);
+					try { return VpvHostAccess::GetActivityToastSnapshot(renderer, snapshot); }
+					catch (...) { return false; }
 				}
 				LibplaceboVideoRenderer& renderer;
 			};
@@ -112,7 +114,8 @@ namespace Vpv
 				explicit ActivityToastHostIdImpl(LibplaceboVideoRenderer& r) : renderer(r) {}
 				uint64_t GetHostInstanceId() const override
 				{
-					return VpvHostAccess::GetActivityToastHostInstanceId(renderer);
+					try { return VpvHostAccess::GetActivityToastHostInstanceId(renderer); }
+					catch (...) { return 0; }
 				}
 				LibplaceboVideoRenderer& renderer;
 			};
@@ -122,19 +125,23 @@ namespace Vpv
 				explicit HdrVetoSceneImpl(LibplaceboVideoRenderer& r) : renderer(r) {}
 				void SyncSceneDemand(bool running) override
 				{
-					VpvHostAccess::SyncHdrVetoSceneDemand(renderer, running);
+					try { VpvHostAccess::SyncHdrVetoSceneDemand(renderer, running); }
+					catch (...) {}
 				}
 				bool ResolveCaptureSequence(uint64_t captureCounter, int64_t timestampTicks, uint64_t& sourceSeqOut) const override
 				{
-					return VpvHostAccess::ResolveHdrVetoCaptureSequence(renderer, captureCounter, timestampTicks, sourceSeqOut);
+					try { return VpvHostAccess::ResolveHdrVetoCaptureSequence(renderer, captureCounter, timestampTicks, sourceSeqOut); }
+					catch (...) { return false; }
 				}
 				bool PeekSceneCut(uint64_t sequence, bool& cutOut) const override
 				{
-					return VpvHostAccess::PeekHdrVetoSceneCut(renderer, sequence, cutOut);
+					try { return VpvHostAccess::PeekHdrVetoSceneCut(renderer, sequence, cutOut); }
+					catch (...) { return false; }
 				}
 				uint64_t LatestSealedSceneSequence(uint64_t* storeDepthOut) const override
 				{
-					return VpvHostAccess::LatestSealedHdrVetoSceneSequence(renderer, storeDepthOut);
+					try { return VpvHostAccess::LatestSealedHdrVetoSceneSequence(renderer, storeDepthOut); }
+					catch (...) { return 0; }
 				}
 				LibplaceboVideoRenderer& renderer;
 			};
@@ -144,15 +151,18 @@ namespace Vpv
 				explicit Hdr10PlusSideDataImpl(LibplaceboVideoRenderer& r) : renderer(r) {}
 				void NoteNextFrameHdr10Plus(const Hdr10PlusMetadata& meta) override
 				{
-					VpvHostAccess::NoteNextFrameHdr10Plus(renderer, meta);
+					try { VpvHostAccess::NoteNextFrameHdr10Plus(renderer, meta); }
+					catch (...) {}
 				}
 				bool NoteNextFrameHdr10PlusT35(const uint8_t* data, size_t size) override
 				{
-					return VpvHostAccess::NoteNextFrameHdr10PlusT35(renderer, data, size);
+					try { return VpvHostAccess::NoteNextFrameHdr10PlusT35(renderer, data, size); }
+					catch (...) { return false; }
 				}
 				void ClearPendingHdr10Plus() override
 				{
-					VpvHostAccess::ClearPendingHdr10Plus(renderer);
+					try { VpvHostAccess::ClearPendingHdr10Plus(renderer); }
+					catch (...) {}
 				}
 				LibplaceboVideoRenderer& renderer;
 			};

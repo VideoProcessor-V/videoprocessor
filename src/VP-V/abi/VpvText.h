@@ -9,6 +9,7 @@
 #include <VP-V/abi/VpvTextSink.h>
 
 #include <atlstr.h>
+#include <limits>
 #include <string>
 
 namespace Vpv
@@ -32,7 +33,7 @@ namespace Vpv
 	inline CString FromUtf8(const char* utf8, size_t length)
 	{
 		CString out;
-		if (!utf8 || length == 0)
+		if (!utf8 || length == 0 || length > static_cast<size_t>((std::numeric_limits<int>::max)()))
 			return out;
 		const int chars = MultiByteToWideChar(CP_UTF8, 0, utf8, static_cast<int>(length), nullptr, 0);
 		if (chars <= 0)

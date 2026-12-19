@@ -72,6 +72,7 @@
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QString>
+#include <QLocale>
 #include <QStringList>
 #include <QStyle>
 #include <QThread>
@@ -2107,7 +2108,7 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent, int fixedU
                 if (displayScale != 1.0)
                 {
                     bool ok = false;
-                    const double displayed = text.trimmed().toDouble(&ok);
+                    const double displayed = QLocale::c().toDouble(text.trimmed(), &ok);
                     if (ok) stored = QString::number(displayed / displayScale, 'g', 12);
                 }
                 self->writeSidecarKnown(state->section, key, stored);
@@ -2286,7 +2287,7 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent, int fixedU
                     if (field.displayScale != 1.0)
                     {
                         bool ok = false;
-                        const double stored = raw.toDouble(&ok);
+                        const double stored = QLocale::c().toDouble(raw, &ok);
                         if (ok) displayed = QString::number(stored * field.displayScale, 'g', 12);
                     }
                 }
@@ -2294,7 +2295,7 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent, int fixedU
                 if (field.displayScale != 1.0 && !placeholderVal.isEmpty())
                 {
                     bool ok = false;
-                    const double stored = placeholderVal.toDouble(&ok);
+                    const double stored = QLocale::c().toDouble(placeholderVal, &ok);
                     if (ok) placeholderVal = QString::number(stored * field.displayScale, 'g', 12);
                 }
                 if (!placeholderVal.isEmpty())

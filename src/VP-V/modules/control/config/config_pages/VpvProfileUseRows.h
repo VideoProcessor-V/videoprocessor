@@ -23,6 +23,7 @@
 #include <QObject>
 #include <QRadioButton>
 #include <QRegularExpression>
+#include <QLocale>
 #include <QSignalBlocker>
 #include <QString>
 #include <QVBoxLayout>
@@ -322,7 +323,7 @@ namespace Vpv
 				"^\\$\\{(?:cadence|source_rate)\\}\\s*>\\s*([0-9]+(?:\\.[0-9]+)?)$")).match(text);
 			const bool custom = !text.isEmpty() && !match.hasMatch();
 			rateRule->setChecked(match.hasMatch());
-			if (match.hasMatch()) rateThreshold->setValue(match.captured(1).toDouble());
+			if (match.hasMatch()) rateThreshold->setValue(QLocale::c().toDouble(match.captured(1)));
 			rateRule->setEnabled(editable && !custom);
 			rateThreshold->setEnabled(editable && !custom);
 			rateNote->setVisible(custom);

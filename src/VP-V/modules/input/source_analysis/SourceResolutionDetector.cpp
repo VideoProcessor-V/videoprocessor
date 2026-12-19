@@ -609,6 +609,7 @@ namespace SourceResolution
 			const int axes = (useV ? 1 : 0) | (useH ? 2 : 0);
 			const double rate = both ? frame.ratio : (useV ? frame.ratioV : frame.ratioH);
 			const double rateV = frame.vertical.ratio, rateH = frame.horizontal.ratio;
+			if (tiles.empty()) return;
 			const int n = tiles.front().n;
 			const double effStepCodes = (t.effectiveStepCodes > 0.0) ? t.effectiveStepCodes : 1.0;
 			const double step = effStepCodes / (std::max)(1, t.codeMaximum);

@@ -2367,8 +2367,9 @@ void AnalysisLane::RebuildOnRebind(uint64_t seq)
         return;
     const SavedConfig c = *cfg_;
     const uint64_t skipBefore = workersRunning_.load(std::memory_order_acquire) != 0 ? (seq + 1u) : seq;
-    Configure(settings_, c.reg, c.consumers, c.gs, c.card, c.tier, seq, c.hostDet, skipBefore);
-    ++rebindRebuilds_;
+    const uint32_t reasons = Configure(settings_, c.reg, c.consumers, c.gs, c.card, c.tier, seq, c.hostDet, skipBefore);
+    if (reasons != 0u)
+        ++rebindRebuilds_;
     // SK-10: no storm re-application here. Configure (above) already re-derives the regulator for the new graph and floors it at T0
     // again for a storm hold in force (its own stormEdgePending_ / ApplyStorm block), so a second application in the same frame
     // traced the ConservativeFloor twice. When Configure kept the graph (nothing to rebuild) the regulator is unchanged and the

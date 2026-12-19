@@ -79,8 +79,10 @@ inline HdrInferenceSignal BuildHdrInferenceSignalFromState(const VideoState* sta
 	{
 		key = (key << 14) ^ (mode->FrameWidth() & 0x3fff);
 		key = (key << 14) ^ (mode->FrameHeight() & 0x3fff);
-		key = (key << 20) ^ (static_cast<uint64_t>(
-			std::llround(mode->RefreshRateHz() * 1000.0)) & 0xfffff);
+		const double hz = mode->RefreshRateHz();
+		const uint64_t milliHz = (std::isfinite(hz) && hz > 0.0 && hz < 1.0e9)
+			? static_cast<uint64_t>(std::llround(hz * 1000.0)) : 0ULL;
+		key = (key << 20) ^ (milliHz & 0xfffff);
 		key = (key << 1) ^ (mode->IsInterlaced() ? 1 : 0);
 	}
 	signal.signalKey = key;

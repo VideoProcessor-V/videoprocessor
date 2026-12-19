@@ -488,35 +488,46 @@ ReadInfo SlotSet::Read(uint64_t seq, bool allowPublished) const
 
 PublishedSlotView SlotSet::PublishedViewOf(uint64_t seq) const
 {
-    PublishedSlotView v;
     if (seq > kSlotSeqMask - ring_)
-        return v;
+        return PublishedSlotView{};
     const uint16_t idx = SlotOf(seq);
     const Slot& s = slots_[idx];
-    const SlotWord w = Unpack(s.word.load(std::memory_order_acquire));
-    if (w.seq != Biased(seq) || !HasContent(w.state))
-        return v;
-    v.present = true;
-    v.seq = seq;
-    v.gen = w.gen;
-    v.state = w.state;
-    const AtomicStamp* pubStamp = nullptr;
-    if (UsesLaneHeader(w.state)) {
-        v.index = int(idx);
-        v.cgen = s.laneCgen.load(std::memory_order_acquire);
-        pubStamp = &s.laneStampPub;
-    } else {
-        v.index = int(s.liveIndexPub.load(std::memory_order_acquire));
-        v.cgen = s.liveCgen.load(std::memory_order_acquire);
-        pubStamp = &s.liveStampPub;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const uint64_t raw = s.word.load(std::memory_order_acquire);
+        const SlotWord w = Unpack(raw);
+        if (w.seq != Biased(seq) || !HasContent(w.state))
+            return PublishedSlotView{};
+        PublishedSlotView v;
+        v.present = true;
+        v.seq = seq;
+        v.gen = w.gen;
+        v.state = w.state;
+        const AtomicStamp* pubStamp = nullptr;
+        const bool lane = UsesLaneHeader(w.state);
+        if (lane) {
+            v.index = int(idx);
+            v.cgen = s.laneCgen.load(std::memory_order_acquire);
+            pubStamp = &s.laneStampPub;
+        } else {
+            v.index = int(s.liveIndexPub.load(std::memory_order_acquire));
+            v.cgen = s.liveCgen.load(std::memory_order_acquire);
+            pubStamp = &s.liveStampPub;
+        }
+        v.honoured.era = pubStamp->era.load(std::memory_order_relaxed);
+        v.honoured.ancient = pubStamp->ancient.load(std::memory_order_relaxed) != 0;
+        v.reads = pubStamp->reads.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < size_t(VpIndicator::kCounterCount); ++i)
+            v.honoured.v[i] = pubStamp->v[i].load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t cgenAfter = lane
+            ? s.laneCgen.load(std::memory_order_acquire)
+            : s.liveCgen.load(std::memory_order_acquire);
+        if (cgenAfter == v.cgen && s.word.load(std::memory_order_acquire) == raw) {
+            v.hasStamp = true;
+            return v;
+        }
     }
-    v.honoured.era = pubStamp->era.load(std::memory_order_relaxed);
-    v.honoured.ancient = pubStamp->ancient.load(std::memory_order_relaxed) != 0;
-    v.reads = pubStamp->reads.load(std::memory_order_relaxed);
-    for (size_t i = 0; i < size_t(VpIndicator::kCounterCount); ++i)
-        v.honoured.v[i] = pubStamp->v[i].load(std::memory_order_relaxed);
-    v.hasStamp = true;
-    return v;
+    return PublishedSlotView{};
 }
 
 void SlotSet::Ack(LaneTicket& t)

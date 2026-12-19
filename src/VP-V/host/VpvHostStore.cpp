@@ -191,16 +191,36 @@ namespace VpvHostStore
 
 	VpvHostAccess::ImplState& ImplOf(void* billImpl)
 	{
-		std::lock_guard<std::mutex> lock(StoreMutex());
-		auto& slot = ImplMap()[static_cast<const void*>(billImpl)];
-		if (!slot)
+		const void* const key = static_cast<const void*>(billImpl);
 		{
-			const auto& hooks = VpvHostBridgeStore::LvrHooks();
-			if (!hooks.buildHostBridge)
-				throw std::runtime_error("VpvHostBridge factory was not registered");
-			slot.reset(new VpvHostAccess::ImplState(hooks.buildHostBridge(billImpl)));
+			std::lock_guard<std::mutex> lock(StoreMutex());
+			const auto it = ImplMap().find(key);
+			if (it != ImplMap().end() && it->second)
+				return *it->second;
 		}
-		return *slot;
+		const auto& hooks = VpvHostBridgeStore::LvrHooks();
+		if (!hooks.buildHostBridge)
+			throw std::runtime_error("VpvHostBridge factory was not registered");
+		std::shared_ptr<VpvHostAccess::ImplState> created(
+			new VpvHostAccess::ImplState(hooks.buildHostBridge(billImpl)));
+		std::shared_ptr<VpvHostAccess::ImplState> loser;
+		VpvHostAccess::ImplState* result = nullptr;
+		{
+			std::lock_guard<std::mutex> lock(StoreMutex());
+			auto& slot = ImplMap()[key];
+			if (!slot)
+			{
+				slot = std::move(created);
+				result = slot.get();
+			}
+			else
+			{
+				loser = std::move(created);
+				result = slot.get();
+			}
+		}
+		loser.reset();
+		return *result;
 	}
 
 	VpvHostAccess::ImplState* FindImpl(const void* billImpl)
