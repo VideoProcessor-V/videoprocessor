@@ -5,6 +5,7 @@
 #include "PipelineSlots.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 
 // Per-slot GPU timing and the projected 3090 result (owner 2026-10-24, barrier B4).
@@ -28,6 +29,8 @@ namespace SlotTiming
 		void Record(Id id, double gpuMs)
 		{
 			const size_t i = static_cast<size_t>(id);
+			if (i >= kSlots || !std::isfinite(gpuMs) || gpuMs < 0.0)
+				return;
 			sumMs[i] += gpuMs;
 			++count[i];
 			if (gpuMs > maxMs[i]) maxMs[i] = gpuMs;
@@ -65,9 +68,10 @@ namespace SlotTiming
 			if (!acc.Samples(id))
 				continue;
 			const double mean = acc.MeanMs(id);
-			const bool measured = ratio[i] > 0.0;
+			const bool measured = std::isfinite(ratio[i]) && ratio[i] > 0.0;
+			const double safeFallback = (std::isfinite(fallbackRatio) && fallbackRatio >= 0.0) ? fallbackRatio : 0.0;
 			p.laptopMs += mean;
-			p.projectedMs += mean * (measured ? ratio[i] : fallbackRatio);
+			p.projectedMs += mean * (measured ? ratio[i] : safeFallback);
 			if (!measured) ++p.unmeasuredRatios;
 		}
 		p.fitsFrame = frameBudgetMs > 0.0 && p.projectedMs <= frameBudgetMs;

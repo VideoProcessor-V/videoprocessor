@@ -12,6 +12,8 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <locale>
+#include <sstream>
 
 namespace VpDiagnostics
 {
@@ -27,10 +29,10 @@ namespace VpDiagnostics
 		for (const char c : body)
 			if (!(std::isdigit(static_cast<unsigned char>(c)) || c == '+' || c == '-' || c == '.' || c == 'e' || c == 'E'))
 				return false;
-		char* stop = nullptr;
-		errno = 0;
-		const double v = std::strtod(body.c_str(), &stop);
-		if (stop != body.c_str() + body.size() || errno == ERANGE || !std::isfinite(v))
+		std::istringstream iss(body);
+		iss.imbue(std::locale::classic());
+		double v = 0.0;
+		if (!(iss >> v) || !iss.eof() || !std::isfinite(v))
 			return false;
 		out = v;
 		return true;

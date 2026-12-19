@@ -123,6 +123,13 @@ bool VpvHostAccess::ImplFn::EntranceOncePhasePicture(
 		source.crop, self.vpPhaseA.luma ? self.vpPhaseA.luma->params.w : 0, self.vpPhaseA.luma ? self.vpPhaseA.luma->params.h : 0,
 		drawnA.crop, a.luma ? a.luma->params.w : 0, a.luma ? a.luma->params.h : 0,
 		foCropX, foCropY);
+	if (!self.d3d11 || !self.d3d11->gpu || !self.vpPhaseA.luma)
+	{
+		self.entrance.OnceFallback("interpolation on the processed planes skipped (missing GPU device or phase-A luma)");
+		if (heldA) *heldA = pa;
+		self.dejudderExtras.entranceOnceInterpFailed = true;
+		return false;
+	}
 	const bool ran = Vpv::MotionHost::RunEntranceOncePhaseInterpolationHost(
 		&self, self.frameInterpolator, self.log, self.d3d11->gpu,
 		self.vpvSettings, a, b, self.vpPhaseMotion, self.vpPhaseT, out,
@@ -343,7 +350,8 @@ bool VpvHostAccess::ImplFn::RenderCrossfadeMix(
 		}
 		fromParameters.hooks = fromHooks.empty() ? nullptr : fromHooks.data();
 		fromParameters.num_hooks = static_cast<int>(fromHooks.size());
-		ok = self.crossfadeMixer.RenderFrom(self.renderer, self.d3d11->gpu, from, destination, fromParameters, late);
+		ok = (self.d3d11 && self.d3d11->gpu) &&
+			self.crossfadeMixer.RenderFrom(self.renderer, self.d3d11->gpu, from, destination, fromParameters, late);
 		if (strippedBlend)
 		{
 			const double toGrainStrength = (self.adaptiveStage.UpscaleThisFrame() &&
@@ -356,7 +364,8 @@ bool VpvHostAccess::ImplFn::RenderCrossfadeMix(
 	{
 		ChromaUpscale::ApplyCflHookOffsets(from, self.frameHooks, self.shaderSelection.requested,
 			self.pipelineSlots.OriginalPathway());
-		ok = self.crossfadeMixer.RenderFrom(self.renderer, self.d3d11->gpu, from, destination, parameters, late);
+		ok = (self.d3d11 && self.d3d11->gpu) &&
+			self.crossfadeMixer.RenderFrom(self.renderer, self.d3d11->gpu, from, destination, parameters, late);
 	}
 	ChromaUpscale::ApplyCflHookOffsets(to, self.frameHooks, self.shaderSelection.requested,
 		self.pipelineSlots.OriginalPathway());

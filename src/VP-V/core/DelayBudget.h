@@ -130,6 +130,10 @@ namespace DelayBudget
 		Plan plan;
 		if (!std::isfinite(in.sourceFps) || !std::isfinite(in.budgetMs) || !(in.sourceFps > 0.0) || !(in.budgetMs > 0.0))
 			return plan;
+		if (!std::isfinite(in.refreshHz) || !std::isfinite(in.renderAheadMs) ||
+			!std::isfinite(in.processingMs) || !std::isfinite(in.captureTransferMs) ||
+			!std::isfinite(in.cadenceLeadMs))
+			return plan;
 		const double period = 1000.0 / in.sourceFps;
 		if (!std::isfinite(period) || !(period > 0.0))
 			return plan;

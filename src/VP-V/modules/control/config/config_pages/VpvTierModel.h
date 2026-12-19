@@ -19,7 +19,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <functional>
+#include <locale>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -168,11 +170,14 @@ namespace Vpv
 	inline bool SameValue(const std::string& a, const std::string& b)
 	{
 		const std::string x = Canonical(a), y = Canonical(b);
-		char* endX = nullptr;
-		char* endY = nullptr;
-		const double dx = std::strtod(x.c_str(), &endX);
-		const double dy = std::strtod(y.c_str(), &endY);
-		if (!x.empty() && !y.empty() && *endX == 0 && *endY == 0)
+		double dx = 0.0;
+		double dy = 0.0;
+		std::istringstream issX(x);
+		std::istringstream issY(y);
+		issX.imbue(std::locale::classic());
+		issY.imbue(std::locale::classic());
+		if (!x.empty() && !y.empty() && (issX >> dx) && issX.eof() &&
+			(issY >> dy) && issY.eof() && std::isfinite(dx) && std::isfinite(dy))
 			return std::abs(dx - dy) < 1e-9;
 		return x == y;
 	}

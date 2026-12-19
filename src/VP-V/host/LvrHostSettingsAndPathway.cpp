@@ -162,7 +162,7 @@ namespace VpvLvrHelpers
 		s.edgeBlankingLogged = false;
 		s.hasEdgeBlankedCrop = false;
 		s.CaptureApplySettings();
-		if (s.vpvSettings.pipelineOriginalPathway)
+		if (s.pipelineSlots.OriginalPathway())
 			s.ResetEntrancePlan();
 		{
 			std::lock_guard<std::mutex> lock(s.publishedVpvMutex);

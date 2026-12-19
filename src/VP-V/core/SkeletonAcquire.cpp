@@ -53,7 +53,7 @@ bool OwnerGpuContext::Allocate(const TexShape& shape, GpuMemoHandle& out, std::s
         why = "no skeleton GPU device";
     } else if (bytes == 0) {
         why = "an empty texture shape";
-    } else if (used_ + bytes > grant_) {
+    } else if (used_ > grant_ || bytes > grant_ - used_) {
         overGrant_ = true;
         why = "a texture of " + std::to_string(bytes) + " bytes would pass the fill's reserve (" + std::to_string(used_) + " of "
               + std::to_string(grant_) + " used; OwnerFill::reserveBytes)";
@@ -647,7 +647,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         if (!gpuGranted_)
             return Fail(c, id, seq, AcquireCause::NoLedgerGrant);
         reserve = ow->reserveFor ? ow->reserveFor(v) : ow->reserveBytes;
-        if (gpuBytes_ + reserve > gpuBudget_)
+        if (gpuBytes_ > gpuBudget_ || reserve > gpuBudget_ - gpuBytes_)
             return Fail(c, id, seq, AcquireCause::OverBudget);
     }
     const bool hybridCanAlloc = form == AcquireForm::Gpu && ow->hybridViewOrOwned && gpuPresent_ && gpuGranted_ && gpuDevice_ != nullptr;

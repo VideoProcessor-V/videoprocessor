@@ -177,9 +177,6 @@ bool VpvRpcSidecarServer::Start(void* dialogWindow, unsigned int requestMessage,
 void VpvRpcSidecarServer::Stop()
 {
 	stopping_.store(true);
-	const uintptr_t listener = listener_.exchange(static_cast<uintptr_t>(-1));
-	if (listener != static_cast<uintptr_t>(-1))
-		closesocket(static_cast<SOCKET>(listener));
 	uintptr_t clientToClose = static_cast<uintptr_t>(-1);
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
@@ -201,6 +198,12 @@ void VpvRpcSidecarServer::Stop()
 	}
 	if (worker_.joinable())
 		worker_.join();
+	else
+	{
+		const uintptr_t listener = listener_.exchange(static_cast<uintptr_t>(-1));
+		if (listener != static_cast<uintptr_t>(-1))
+			closesocket(static_cast<SOCKET>(listener));
+	}
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		pending_.clear();
@@ -389,4 +392,7 @@ void VpvRpcSidecarServer::Run()
 			closesocket(client);
 		}
 	}
+	const uintptr_t listener = listener_.exchange(static_cast<uintptr_t>(-1));
+	if (listener != static_cast<uintptr_t>(-1))
+		closesocket(static_cast<SOCKET>(listener));
 }

@@ -201,6 +201,8 @@ public:
         unfedFrames_ = 0;
         if (windowFrames_ == 0)
             return;
+        if (!std::isfinite(slackMs) || !std::isfinite(renderOnlyMs))
+            return;
         slack_.push_back(deadlineMissed && slackMs > 0.0 ? 0.0 : slackMs);
         render_.push_back(renderOnlyMs);
         if (slack_.size() >= windowFrames_)

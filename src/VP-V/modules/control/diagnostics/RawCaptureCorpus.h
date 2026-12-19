@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <windows.h>
 #include <fstream>
+#include <locale>
 #include <map>
 #include <sstream>
 #include <string>
@@ -183,9 +184,15 @@ inline bool LoadRawCorpusSegment(const std::string& folder, RawCorpusSegment& se
 			if (eq != std::string::npos)
 				seg.keys[Trim(line.substr(0, eq))] = Trim(line.substr(eq + 1));
 		}
-		auto num = [&seg](const char* key, double fallback) {
+		auto parseClassicDouble = [](const std::string& text, double fallback) {
+			std::istringstream iss(text);
+			iss.imbue(std::locale::classic());
+			double value = 0.0;
+			return (iss >> value) && std::isfinite(value) ? value : fallback;
+		};
+		auto num = [&seg, &parseClassicDouble](const char* key, double fallback) {
 			const auto it = seg.keys.find(key);
-			return it == seg.keys.end() || it->second.empty() ? fallback : std::atof(it->second.c_str()); };
+			return it == seg.keys.end() || it->second.empty() ? fallback : parseClassicDouble(it->second, fallback); };
 		seg.width = static_cast<uint32_t>(num("width", 0));
 		seg.height = static_cast<uint32_t>(num("height", 0));
 		seg.interlaced = num("interlaced", 0) != 0;
@@ -238,7 +245,7 @@ inline bool LoadRawCorpusSegment(const std::string& folder, RawCorpusSegment& se
 					{
 						seg.width = w;
 						seg.height = h;
-						RateFromHz(std::atof(words[k + 1].c_str()), seg.rateNumerator, seg.rateDenominator);
+						RateFromHz(parseClassicDouble(words[k + 1], 0.0), seg.rateNumerator, seg.rateDenominator);
 						if (k + 3 < words.size())
 							seg.encoding = EncodingFromDeckLinkName(words[k + 3]);
 						break;

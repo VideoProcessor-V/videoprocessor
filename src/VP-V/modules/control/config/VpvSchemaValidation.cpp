@@ -566,16 +566,10 @@ namespace Vpv
 						g == "center_protected" || g == "centerprotected")
 						return true;
 				}
-				try
-				{
-					size_t consumed = 0;
-					const double numeric = std::stod(trimmed, &consumed);
-					return consumed == trimmed.size() && std::isfinite(numeric);
-				}
-				catch (const std::exception&)
-				{
-					return false;
-				}
+				std::istringstream iss(trimmed);
+				iss.imbue(std::locale::classic());
+				double numeric = 0.0;
+				return (iss >> numeric) && iss.eof() && std::isfinite(numeric);
 			}
 
 			bool LoadSiblingBillConfig(
@@ -2014,9 +2008,10 @@ namespace Vpv
 					}
 					else if (key == "actual_refresh")
 					{
-						char* end = nullptr;
-						const double hz = std::strtod(val.c_str(), &end);
-						if (end != val.c_str() && *end == '\0' && std::isfinite(hz) && hz > 0.0)
+						std::istringstream iss(val);
+						iss.imbue(std::locale::classic());
+						double hz = 0.0;
+						if ((iss >> hz) && (iss >> std::ws).eof() && std::isfinite(hz) && hz > 0.0)
 							out.actualRefreshHz = hz;
 						sawKnownKey = true;
 					}

@@ -177,17 +177,20 @@ void VpvHostAccess::ImplState::PlanEntrance(
 	if (!pipelineSlots.OriginalPathway()) // VPV-HOOK
 	{ // VPV-HOOK
 		// FX-RB: hold a re-base on the current path until a worker has its shaders // VPV-HOOK
-		const VpRebaseWarmup::Context warmContext{ renderImage, target, renderParams, d3d11->device, cache, // VPV-HOOK
-			shaderCacheEnabled, nlsPreparationRevision, nlsPreparationNoCompute, sourceRebase.Kernel() }; // VPV-HOOK
-		const VpRebaseWarmup::Controller::Outcome warm = rebaseWarmup.Frame(luma && // VPV-HOOK
-			!pipelineSlots.OriginalPathway() && pipelineSlots.Runs(PipelineSlots::Id::ScalingRebase), // VPV-HOOK
-			warmContext, rebaseFactorX, rebaseFactor, previousRebaseX, previousRebase); // VPV-HOOK
-		if (warm.hold) { // VPV-HOOK
-			rebaseFactorX = warm.x;
-			rebaseFactor = warm.y;
-			rebaseHeldByWarmup = true;
-		}
-		if (warm.fallbackChanged) SyncFallback(warm.fallback); // VPV-HOOK
+		if (d3d11 && d3d11->device) // VPV-HOOK
+		{ // VPV-HOOK
+			const VpRebaseWarmup::Context warmContext{ renderImage, target, renderParams, d3d11->device, cache, // VPV-HOOK
+				shaderCacheEnabled, nlsPreparationRevision, nlsPreparationNoCompute, sourceRebase.Kernel() }; // VPV-HOOK
+			const VpRebaseWarmup::Controller::Outcome warm = rebaseWarmup.Frame(luma && // VPV-HOOK
+				!pipelineSlots.OriginalPathway() && pipelineSlots.Runs(PipelineSlots::Id::ScalingRebase), // VPV-HOOK
+				warmContext, rebaseFactorX, rebaseFactor, previousRebaseX, previousRebase); // VPV-HOOK
+			if (warm.hold) { // VPV-HOOK
+				rebaseFactorX = warm.x;
+				rebaseFactor = warm.y;
+				rebaseHeldByWarmup = true;
+			}
+			if (warm.fallbackChanged) SyncFallback(warm.fallback); // VPV-HOOK
+		} // VPV-HOOK
 		PlanMotionWarmup(renderImage, target); // VPV-HOOK
 	} // VPV-HOOK
 	// Silent-fallbacks batch: with scaling.rebase switched off the planes stay native, so every

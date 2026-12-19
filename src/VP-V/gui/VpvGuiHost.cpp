@@ -45,6 +45,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -501,26 +502,33 @@ struct VpvGuiHost::Detail
 
 	static double ResolveSourceRateHz(CVideoProcessorDlg& dlg, const UnifiedProfileRuntime::Snapshot* snapshot)
 	{
+		auto parseRateHz = [](const std::string& text, double& hz) -> bool {
+			std::istringstream iss(text);
+			iss.imbue(std::locale::classic());
+			double value = 0.0;
+			if ((iss >> value) && (iss >> std::ws).eof() && std::isfinite(value) && value > 0.0)
+			{
+				hz = value;
+				return true;
+			}
+			return false;
+		};
 		if (snapshot)
 		{
 			std::string text;
-			if (snapshot->LookupVariable("source_rate", text) || snapshot->LookupVariable("cadence", text))
-			{
-				const double hz = std::atof(text.c_str());
-				if (std::isfinite(hz) && hz > 0.0)
-					return hz;
-			}
+			double hz = 0.0;
+			if ((snapshot->LookupVariable("source_rate", text) || snapshot->LookupVariable("cadence", text)) &&
+				parseRateHz(text, hz))
+				return hz;
 		}
 		if (dlg.m_captureDeviceVideoState)
 		{
 			const auto lookup = StateVariables::VideoStateLookup(dlg.m_captureDeviceVideoState);
 			std::string text;
-			if (lookup && (lookup("source_rate", text) || lookup("cadence", text)))
-			{
-				const double hz = std::atof(text.c_str());
-				if (std::isfinite(hz) && hz > 0.0)
-					return hz;
-			}
+			double hz = 0.0;
+			if (lookup && (lookup("source_rate", text) || lookup("cadence", text)) &&
+				parseRateHz(text, hz))
+				return hz;
 		}
 		return 0.0;
 	}

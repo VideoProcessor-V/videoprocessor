@@ -562,10 +562,11 @@ namespace CodingEvidence
 	bool Deserialise(const uint8_t* bytes, size_t size, std::vector<TileMeasure>& tiles)
 	{
 		tiles.clear();
+		if (bytes == nullptr) return false;
 		const uint8_t* p = bytes;
 		const uint8_t* end = bytes + size;
 		Header h{};
-		if (bytes == nullptr || !Take(p, end, h) || h.magic != kMagic || h.version != kUnitVersion) return false;
+		if (!Take(p, end, h) || h.magic != kMagic || h.version != kUnitVersion) return false;
 		if (h.tiles > size) return false;   // a record is larger than a byte: a corrupt count cannot allocate
 		tiles.resize(h.tiles);
 		for (TileMeasure& t : tiles)

@@ -425,7 +425,15 @@ EarlyUpload::SlotHandle EarlyUpload::Upload(const void* data, size_t rowBytes, i
 	QueryPerformanceCounter(&copyStart);
 	uploadContext->UpdateSubresource(e.uploadTex, 0, nullptr, data, static_cast<UINT>(rowBytes), 0);
 	const uint64_t value = ++nextUploadValue;
-	uploadContext->Signal(uploadedFence, value);
+	const HRESULT signalHr = uploadContext->Signal(uploadedFence, value);
+	if (FAILED(signalHr))
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		e.busy = false;
+		++stats.failures;
+		error = "upload fence signal failed";
+		return nullptr;
+	}
 	uploadContext->Flush();
 	QueryPerformanceCounter(&copyEnd);
 	QueryPerformanceFrequency(&qpcFrequency);
@@ -502,7 +510,11 @@ pl_tex EarlyUpload::Acquire(Slot& slot)
 		e.wrappedGeneration = e.generation;
 	}
 	// The render side's GPU work waits for this slot's upload.
-	renderContext->Wait(uploadedFenceR, slot.uploadValue);
+	if (uploadedFenceR->GetCompletedValue() == UINT64_MAX || FAILED(renderContext->Wait(uploadedFenceR, slot.uploadValue)))
+	{
+		error = "upload fence wait failed";
+		return nullptr;
+	}
 	return e.wrapped;
 }
 

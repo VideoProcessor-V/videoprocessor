@@ -243,7 +243,7 @@ namespace Vpv
 			ConfigEditorCore::ConfigDocument& outDoc)
 		{
 			if (outDoc.path.empty() && !hostConfig.GetLoadedPath().empty())
-				outDoc.path = NarrowToWidePath(ResolveVpvConfigPath(hostConfig.GetLoadedPath()));
+				outDoc.path = ResolveVpvConfigPathW(DecodeUtf8OrAcpPathToWide(hostConfig.GetLoadedPath()));
 
 			const std::vector<std::string> sections = hostConfig.GetSectionNames();
 			bool hasVpvOwned = false;
