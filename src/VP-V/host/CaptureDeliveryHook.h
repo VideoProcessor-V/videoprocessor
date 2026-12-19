@@ -19,10 +19,22 @@
 // capture thread: they must not block or lock. A throw from an observer is swallowed
 // here and never reaches the capture path. ResetForTesting() is for unit tests only.
 
+#include <atomic>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <utility>
 #include <vector>
+
+#ifndef NOMINMAX
+#define VPV_CAPTURE_DELIVERY_DEFINED_NOMINMAX 1
+#define NOMINMAX
+#endif
+#include <DebugLog.h>
+#ifdef VPV_CAPTURE_DELIVERY_DEFINED_NOMINMAX
+#undef NOMINMAX
+#undef VPV_CAPTURE_DELIVERY_DEFINED_NOMINMAX
+#endif
 
 class VideoFrame;
 class VideoState;
@@ -61,13 +73,44 @@ namespace CaptureDeliveryHook
 	inline bool Any() { return !Observers().empty(); }
 	inline void ResetForTesting() { Observers().clear(); }
 
+	namespace Detail
+	{
+		inline std::atomic<uint64_t>& FaultCount() noexcept
+		{
+			static std::atomic<uint64_t> count(0);
+			return count;
+		}
+
+		inline void RecordFault(const char* op, const char* what) noexcept
+		{
+			const uint64_t n = FaultCount().fetch_add(1u, std::memory_order_relaxed) + 1u;
+			if (n <= 3u || (n & 255u) == 0u)
+			{
+				try
+				{
+					DebugLog::Log("CaptureDeliveryHook::%s observer exception (count=%llu): %s",
+						op ? op : "?",
+						static_cast<unsigned long long>(n),
+						what ? what : "unknown");
+				}
+				catch (...) {}
+			}
+		}
+	}
+
+	inline uint64_t FailureCount() noexcept
+	{
+		return Detail::FaultCount().load(std::memory_order_relaxed);
+	}
+
 	inline void Frame(const CaptureFrameFacts& facts) noexcept
 	{
 		if (!Any()) return;
 		for (auto& o : Observers())
 		{
 			try { o->OnCaptureFrame(facts); }
-			catch (...) {}
+			catch (const std::exception& e) { Detail::RecordFault("Frame", e.what()); }
+			catch (...) { Detail::RecordFault("Frame", "unknown"); }
 		}
 	}
 
@@ -77,7 +120,8 @@ namespace CaptureDeliveryHook
 		for (auto& o : Observers())
 		{
 			try { o->OnCaptureFrameData(frame, state); }
-			catch (...) {}
+			catch (const std::exception& e) { Detail::RecordFault("FrameData", e.what()); }
+			catch (...) { Detail::RecordFault("FrameData", "unknown"); }
 		}
 	}
 
@@ -87,7 +131,8 @@ namespace CaptureDeliveryHook
 		for (auto& o : Observers())
 		{
 			try { o->OnSourceFormatChange(facts); }
-			catch (...) {}
+			catch (const std::exception& e) { Detail::RecordFault("FormatChange", e.what()); }
+			catch (...) { Detail::RecordFault("FormatChange", "unknown"); }
 		}
 	}
 }

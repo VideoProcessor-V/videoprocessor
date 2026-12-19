@@ -2116,6 +2116,25 @@ VpvGuiHost::CaptureFrameScope::CaptureFrameScope(CaptureFrameScope&& other) noex
 	other.active = false;
 }
 
+namespace
+{
+	void LogPostRenderHookFault(const char* what) noexcept
+	{
+		static std::atomic<uint64_t> s_postRenderHookFaults(0);
+		const uint64_t n = s_postRenderHookFaults.fetch_add(1u, std::memory_order_relaxed) + 1u;
+		if (n <= 3u || (n & 255u) == 0u)
+		{
+			try
+			{
+				DebugLog::Log("VpvGuiHost: HandleCapturePostRenderHooks exception (count=%llu): %s",
+					static_cast<unsigned long long>(n),
+					what ? what : "unknown");
+			}
+			catch (...) {}
+		}
+	}
+}
+
 VpvGuiHost::CaptureFrameScope::~CaptureFrameScope() noexcept
 {
 	VideoStateComPtr ownedState;
@@ -2150,8 +2169,13 @@ VpvGuiHost::CaptureFrameScope::~CaptureFrameScope() noexcept
 				renderer);
 		}
 	}
+	catch (const std::exception& e)
+	{
+		LogPostRenderHookFault(e.what());
+	}
 	catch (...)
 	{
+		LogPostRenderHookFault("unknown");
 	}
 }
 

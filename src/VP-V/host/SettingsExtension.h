@@ -12,8 +12,21 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstdint>
+#include <exception>
 #include <string>
 #include <vector>
+
+#ifndef NOMINMAX
+#define VPV_SETTINGS_EXT_DEFINED_NOMINMAX 1
+#define NOMINMAX
+#endif
+#include <DebugLog.h>
+#ifdef VPV_SETTINGS_EXT_DEFINED_NOMINMAX
+#undef NOMINMAX
+#undef VPV_SETTINGS_EXT_DEFINED_NOMINMAX
+#endif
 
 // Settings extension point.
 //
@@ -66,17 +79,56 @@ namespace SettingsExtension
 			static std::vector<const ISettingsExtension*> registry;
 			return registry;
 		}
+
+		inline std::atomic<uint64_t>& FaultCount() noexcept
+		{
+			static std::atomic<uint64_t> count(0);
+			return count;
+		}
+
+		inline void RecordFailure(const char* op, const char* what) noexcept
+		{
+			const uint64_t n = FaultCount().fetch_add(1u, std::memory_order_relaxed) + 1u;
+			if (n <= 3u || (n & 255u) == 0u)
+			{
+				try
+				{
+					DebugLog::Log("SettingsExtension::%s exception (count=%llu): %s",
+						op ? op : "?",
+						static_cast<unsigned long long>(n),
+						what ? what : "unknown");
+				}
+				catch (...) {}
+			}
+		}
+
+		inline void SetValidationExceptionError(std::string& error,
+			const std::string& group, const std::string& key, const char* what) noexcept
+		{
+			try
+			{
+				error = "[" + group + "] key '" + key + "' validation threw an exception: " +
+					(what ? what : "unknown");
+			}
+			catch (...) {}
+		}
+	}
+
+	inline uint64_t FailureCount() noexcept
+	{
+		return Detail::FaultCount().load(std::memory_order_relaxed);
 	}
 
 	// Start-up only. A null pointer is ignored.
 	inline void Register(const ISettingsExtension* extension) noexcept
 	{
 		try { if (extension) Detail::Registry().push_back(extension); }
-		catch (...) {}
+		catch (const std::exception& e) { Detail::RecordFailure("Register", e.what()); }
+		catch (...) { Detail::RecordFailure("Register", "unknown"); }
 	}
 
 	// NotMine when nothing is registered or no extension claims the key. An extension that
-	// throws is treated as NotMine. An Invalid verdict always carries a non-empty `error`.
+	// throws fails closed as Verdict::Invalid with a non-empty `error`.
 	inline Verdict Validate(const std::string& group, const std::string& key,
 		const std::string& value, std::string& error) noexcept
 	{
@@ -97,10 +149,32 @@ namespace SettingsExtension
 					}
 					return verdict;
 				}
-				catch (...) {}
+				catch (const std::exception& e)
+				{
+					Detail::RecordFailure("Validate", e.what());
+					Detail::SetValidationExceptionError(error, group, key, e.what());
+					return Verdict::Invalid;
+				}
+				catch (...)
+				{
+					Detail::RecordFailure("Validate", "unknown");
+					Detail::SetValidationExceptionError(error, group, key, "unknown");
+					return Verdict::Invalid;
+				}
 			}
 		}
-		catch (...) {}
+		catch (const std::exception& e)
+		{
+			Detail::RecordFailure("Validate", e.what());
+			Detail::SetValidationExceptionError(error, group, key, e.what());
+			return Verdict::Invalid;
+		}
+		catch (...)
+		{
+			Detail::RecordFailure("Validate", "unknown");
+			Detail::SetValidationExceptionError(error, group, key, "unknown");
+			return Verdict::Invalid;
+		}
 		return Verdict::NotMine;
 	}
 
@@ -111,10 +185,12 @@ namespace SettingsExtension
 			for (const ISettingsExtension* extension : Detail::Registry())
 			{
 				try { if (extension->IsKnownKey(section, key)) return true; }
-				catch (...) {}
+				catch (const std::exception& e) { Detail::RecordFailure("IsKnownKey", e.what()); }
+				catch (...) { Detail::RecordFailure("IsKnownKey", "unknown"); }
 			}
 		}
-		catch (...) {}
+		catch (const std::exception& e) { Detail::RecordFailure("IsKnownKey", e.what()); }
+		catch (...) { Detail::RecordFailure("IsKnownKey", "unknown"); }
 		return false;
 	}
 
@@ -126,10 +202,12 @@ namespace SettingsExtension
 			for (const ISettingsExtension* extension : Detail::Registry())
 			{
 				try { if (extension->DefaultValue(group, key, value)) return true; }
-				catch (...) {}
+				catch (const std::exception& e) { Detail::RecordFailure("DefaultValue", e.what()); }
+				catch (...) { Detail::RecordFailure("DefaultValue", "unknown"); }
 			}
 		}
-		catch (...) {}
+		catch (const std::exception& e) { Detail::RecordFailure("DefaultValue", e.what()); }
+		catch (...) { Detail::RecordFailure("DefaultValue", "unknown"); }
 		return false;
 	}
 
@@ -151,7 +229,18 @@ namespace SettingsExtension
 		if (StartupUnknownKeyHook hook = UnknownKeyHook())
 		{
 			try { return hook(section, key, value, error); }
-			catch (...) {}
+			catch (const std::exception& e)
+			{
+				Detail::RecordFailure("ValidateForSchema", e.what());
+				Detail::SetValidationExceptionError(error, section, key, e.what());
+				return Verdict::Invalid;
+			}
+			catch (...)
+			{
+				Detail::RecordFailure("ValidateForSchema", "unknown");
+				Detail::SetValidationExceptionError(error, section, key, "unknown");
+				return Verdict::Invalid;
+			}
 		}
 		return Verdict::NotMine;
 	}
@@ -161,7 +250,14 @@ namespace SettingsExtension
 	{
 		try {
 			Detail::Registry().clear();
-		} catch (...) {
+		}
+		catch (const std::exception& e)
+		{
+			Detail::RecordFailure("ResetForTesting", e.what());
+		}
+		catch (...)
+		{
+			Detail::RecordFailure("ResetForTesting", "unknown");
 		}
 	}
 }

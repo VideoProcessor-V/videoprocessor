@@ -2623,6 +2623,12 @@ namespace TdV2
 											1, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
 										blurrierC = hAlsoAttenC && IsRefSpatiallyBlurrier(
 											cellCurMidE[cIdx], cellRefMidE[k][cIdx], cm.ownCkk[ai], gTerm, qMarginC, nEffOwnC, warpGainMC2a);
+										if (!blurrierC && hAlsoAttenC && cfg_.enableAsymmetricBlindC && cm.ownSampleCount > 0 && cm.sampleCount > cm.ownSampleCount)
+										{
+											const double nEffPoolC = EffectiveSamplesForBand(1, static_cast<double>(cm.sampleCount));
+											blurrierC = IsRefSpatiallyBlurrier(
+												cm.poolCurE, cm.poolRefE[ai], cm.C[ai][ai], gTerm, qMarginC, nEffPoolC, warpGainMC2a);
+										}
 										if (blurrierC)
 											refBlurrierM2a[k] = true;
 									}
@@ -3016,6 +3022,12 @@ namespace TdV2
 									}
 									refBlurrierM[k] = hAlsoAtten && IsRefSpatiallyBlurrier(
 										cellCurMidE[cIdx], cellRefMidE[k][cIdx], cmM.ownCkk[ai], gTermM, qMarginM, nEffOwnM, warpGainMC);
+									if (!refBlurrierM[k] && hAlsoAtten && cfg_.enableAsymmetricBlindC && cmM.ownSampleCount > 0 && cmM.sampleCount > cmM.ownSampleCount)
+									{
+										const double nEffPoolM = EffectiveSamplesForBand(1, static_cast<double>(cmM.sampleCount));
+										refBlurrierM[k] = IsRefSpatiallyBlurrier(
+											cmM.poolCurE, cmM.poolRefE[ai], cmM.C[ai][ai], gTermM, qMarginM, nEffPoolM, warpGainMC);
+									}
 								}
 							}
 						}

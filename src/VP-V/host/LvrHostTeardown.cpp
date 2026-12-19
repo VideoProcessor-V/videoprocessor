@@ -58,6 +58,22 @@
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/host/LvrHostInternal.h>
 
+#include <exception>
+
+namespace
+{
+	void LogTeardownException(const char* phase, const char* what) noexcept
+	{
+		try
+		{
+			DebugLog::Log("VpvHostAccess::%s caught exception: %s",
+				phase ? phase : "?",
+				what ? what : "unknown");
+		}
+		catch (...) {}
+	}
+}
+
 void VpvDrainEarlyUploadWorker(const VpvHostAccess::ImplState* target) noexcept;
 void VpvClearAnalysisCaches(const VpvHostAccess::ImplState* host) noexcept;
 #include <VP-V/modules/control/diagnostics/ActivityToastGpu.h>
@@ -623,8 +639,13 @@ void VpvHostAccess::BeforeStop(LibplaceboVideoRenderer& r) noexcept
 		ctx.renderer = &r;
 		VpvHostTeardown::TeardownAll(ctx);
 	}
+	catch (const std::exception& e)
+	{
+		LogTeardownException("BeforeStop", e.what());
+	}
 	catch (...)
 	{
+		LogTeardownException("BeforeStop", "unknown");
 	}
 }
 
@@ -639,8 +660,13 @@ void VpvHostAccess::AfterRetire(LibplaceboVideoRenderer& r) noexcept
 		ctx.renderer = &r;
 		VpvHostTeardown::TeardownAll(ctx);
 	}
+	catch (const std::exception& e)
+	{
+		LogTeardownException("AfterRetire", e.what());
+	}
 	catch (...)
 	{
+		LogTeardownException("AfterRetire", "unknown");
 	}
 }
 
@@ -655,7 +681,12 @@ void VpvHostAccess::BeforeRendererDestroying(LibplaceboVideoRenderer& r) noexcep
 		ctx.renderer = &r;
 		VpvHostTeardown::TeardownAll(ctx);
 	}
+	catch (const std::exception& e)
+	{
+		LogTeardownException("BeforeRendererDestroying", e.what());
+	}
 	catch (...)
 	{
+		LogTeardownException("BeforeRendererDestroying", "unknown");
 	}
 }

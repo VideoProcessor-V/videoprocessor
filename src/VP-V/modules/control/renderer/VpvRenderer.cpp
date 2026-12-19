@@ -33,6 +33,23 @@ static_assert(std::is_base_of<LibplaceboVideoRenderer, Vpv::Renderer>::value,
 static_assert(std::is_nothrow_destructible<Vpv::Renderer>::value,
 	"Vpv::Renderer must not throw from its destructor");
 
+namespace
+{
+	void LogIngressDrainFault(const char* op, const char* what) noexcept
+	{
+		static std::atomic<uint64_t> s_drainFaults(0);
+		const uint64_t n = s_drainFaults.fetch_add(1u, std::memory_order_relaxed) + 1u;
+		try
+		{
+			DebugLog::Log("Vpv::Renderer::%s IngressGate::CloseAndDrain exception (count=%llu): %s",
+				op ? op : "?",
+				static_cast<unsigned long long>(n),
+				what ? what : "unknown");
+		}
+		catch (...) {}
+	}
+}
+
 namespace Vpv
 {
 	void RegisterLiveBridge(const IVideoRenderer* renderer, RendererAbiBridge* bridge);
@@ -119,8 +136,13 @@ namespace Vpv
 		{
 			VpvHostAccess::IngressGate(*this).CloseAndDrain();
 		}
+		catch (const std::exception& e)
+		{
+			LogIngressDrainFault("~Renderer", e.what());
+		}
 		catch (...)
 		{
+			LogIngressDrainFault("~Renderer", "unknown");
 		}
 		VpvHostAccess::BeforeRendererDestroying(*this);
 		m_abiBridge.reset();
@@ -188,8 +210,13 @@ namespace Vpv
 		{
 			VpvHostAccess::IngressGate(*this).CloseAndDrain();
 		}
+		catch (const std::exception& e)
+		{
+			LogIngressDrainFault("Retire", e.what());
+		}
 		catch (...)
 		{
+			LogIngressDrainFault("Retire", "unknown");
 		}
 		VpvHostAccess::BeforeStop(*this);
 		LibplaceboVideoRenderer::Retire();
@@ -202,8 +229,13 @@ namespace Vpv
 		{
 			VpvHostAccess::IngressGate(*this).CloseAndDrain();
 		}
+		catch (const std::exception& e)
+		{
+			LogIngressDrainFault("FinalizeRetirementForShutdown", e.what());
+		}
 		catch (...)
 		{
+			LogIngressDrainFault("FinalizeRetirementForShutdown", "unknown");
 		}
 		const bool finalized = LibplaceboVideoRenderer::FinalizeRetirementForShutdown();
 		VpvHostAccess::AfterRetire(*this);

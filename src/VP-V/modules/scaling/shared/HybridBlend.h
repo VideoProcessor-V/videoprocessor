@@ -216,27 +216,34 @@ float hb_grain_block(float nb, float grain_lo, float grain_hi, float grain_floor
 float gd_lin(float c)
 {
     c = max(c, 0.0);
-    if (gd_trc < 0.5)
-        return gd_a * pow(c + gd_b, gd_g);
+    if (gd_trc < 0.5) {
+        float cb = c + gd_b;
+        return gd_a * (cb > 0.0 ? pow(cb, gd_g) : 0.0);
+    }
     if (gd_trc < 1.5) {
-        float e = pow(c, 1.0 / 78.84375);
+        float e = c > 0.0 ? pow(c, 1.0 / 78.84375) : 0.0;
         float n = max(e - 0.8359375, 0.0) / max(18.8515625 - 18.6875 * e, 1e-6);
-        return pow(n, 1.0 / 0.1593017578125) * (10000.0 / 203.0);
+        return (n > 0.0 ? pow(n, 1.0 / 0.1593017578125) : 0.0) * (10000.0 / 203.0);
     }
     float x = (1.0 - gd_b) * c + gd_b;
     float s = (x <= 0.5 ? 4.0 * x * x : exp((x - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
-    return gd_a * pow(max(s, 0.0), gd_g);
+    return gd_a * (s > 0.0 ? pow(s, gd_g) : 0.0);
 }
 float gd_code(float y)
 {
     y = max(y, 0.0);
-    if (gd_trc < 0.5)
-        return max(pow(y / max(gd_a, 1e-6), 1.0 / (gd_g > 1e-6 ? gd_g : 2.2)) - gd_b, 0.0);
-    if (gd_trc < 1.5) {
-        float v = pow(y * (203.0 / 10000.0), 0.1593017578125);
-        return pow((0.8359375 + 18.8515625 * v) / (1.0 + 18.6875 * v), 78.84375);
+    if (gd_trc < 0.5) {
+        float b = y / max(gd_a, 1e-6);
+        return max((b > 0.0 ? pow(b, 1.0 / (gd_g > 1e-6 ? gd_g : 2.2)) : 0.0) - gd_b, 0.0);
     }
-    float v = pow(y / max(gd_a, 1e-6), 1.0 / (gd_g > 1e-6 ? gd_g : 1.2)) * 12.0;
+    if (gd_trc < 1.5) {
+        float pq_y = y * (203.0 / 10000.0);
+        float v = pq_y > 0.0 ? pow(pq_y, 0.1593017578125) : 0.0;
+        float pq_r = (0.8359375 + 18.8515625 * v) / (1.0 + 18.6875 * v);
+        return pq_r > 0.0 ? pow(pq_r, 78.84375) : 0.0;
+    }
+    float hlg_b = y / max(gd_a, 1e-6);
+    float v = (hlg_b > 0.0 ? pow(hlg_b, 1.0 / (gd_g > 1e-6 ? gd_g : 1.2)) : 0.0) * 12.0;
     float x = v <= 1.0 ? 0.5 * sqrt(v) : 0.17883277 * log(max(v - 0.28466892, 1e-6)) + 0.55991073;
     return (x - gd_b) / max(1.0 - gd_b, 1e-6);
 }
@@ -248,7 +255,9 @@ float hb_grain_slope(float hooked_luma)
     const float h = 1.0 / 16384.0;
     float lo = max(c - h, 0.0);
     float hi = max(c + h, lo + h);
-    float s = (pow(max(gd_lin(hi), 0.0), 1.0 / 2.2) - pow(max(gd_lin(lo), 0.0), 1.0 / 2.2)) / (hi - lo);
+    float lhi = gd_lin(hi);
+    float llo = gd_lin(lo);
+    float s = ((lhi > 0.0 ? pow(lhi, 1.0 / 2.2) : 0.0) - (llo > 0.0 ? pow(llo, 1.0 / 2.2) : 0.0)) / (hi - lo);
     if ((floatBitsToUint(s) & 0x7fffffffu) >= 0x7f800000u)
         s = 1.0;
     return clamp(s, 1.0 / 16.0, 16.0);

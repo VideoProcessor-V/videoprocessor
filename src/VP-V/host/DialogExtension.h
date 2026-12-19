@@ -12,9 +12,22 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstdint>
+#include <exception>
 #include <string>
 #include <utility>
 #include <vector>
+
+#ifndef NOMINMAX
+#define VPV_DIALOG_EXT_DEFINED_NOMINMAX 1
+#define NOMINMAX
+#endif
+#include <DebugLog.h>
+#ifdef VPV_DIALOG_EXT_DEFINED_NOMINMAX
+#undef NOMINMAX
+#undef VPV_DIALOG_EXT_DEFINED_NOMINMAX
+#endif
 
 // Main dialog extension point: an extension is told about the dialog's one-second timer, may
 // answer remote requests, add statistics rows, adjust the renderer-failure policy and take
@@ -54,19 +67,56 @@ namespace DialogExtension
 			static std::vector<IDialogExtension*> registry;
 			return registry;
 		}
+
+		inline std::atomic<uint64_t>& FaultCount() noexcept
+		{
+			static std::atomic<uint64_t> count(0);
+			return count;
+		}
+
+		inline void RecordFailure(const char* op, const char* what) noexcept
+		{
+			const uint64_t n = FaultCount().fetch_add(1u, std::memory_order_relaxed) + 1u;
+			if (n <= 3u || (n & 255u) == 0u)
+			{
+				try
+				{
+					DebugLog::Log("DialogExtension::%s exception (count=%llu): %s",
+						op ? op : "?",
+						static_cast<unsigned long long>(n),
+						what ? what : "unknown");
+				}
+				catch (...) {}
+			}
+		}
+	}
+
+	inline uint64_t FailureCount() noexcept
+	{
+		return Detail::FaultCount().load(std::memory_order_relaxed);
 	}
 
 	// Start-up only. A null pointer is ignored.
 	inline void Register(IDialogExtension* extension) noexcept
 	{
 		try { if (extension) Detail::Registry().push_back(extension); }
-		catch (...) {}
+		catch (const std::exception& e) { Detail::RecordFailure("Register", e.what()); }
+		catch (...) { Detail::RecordFailure("Register", "unknown"); }
 	}
 
 	inline void OnTimer() noexcept
 	{
-		try { for (IDialogExtension* e : Detail::Registry()) { try { e->OnTimer(); } catch (...) {} } }
-		catch (...) {}
+		try
+		{
+			for (IDialogExtension* e : Detail::Registry())
+			{
+				try { e->OnTimer(); }
+				catch (const std::exception& ex) { Detail::RecordFailure("OnTimer", ex.what()); }
+				catch (...) { Detail::RecordFailure("OnTimer", "unknown"); }
+			}
+		}
+		catch (const std::exception& ex) { Detail::RecordFailure("OnTimer", ex.what()); }
+		catch (...) { Detail::RecordFailure("OnTimer", "unknown"); }
 	}
 
 	// First extension that returns true wins.
@@ -76,17 +126,29 @@ namespace DialogExtension
 		{
 			for (IDialogExtension* e : Detail::Registry())
 			{
-				try { if (e->OnRpcRequest(verb, payload, reply)) return true; } catch (...) {}
+				try { if (e->OnRpcRequest(verb, payload, reply)) return true; }
+				catch (const std::exception& ex) { Detail::RecordFailure("OnRpcRequest", ex.what()); }
+				catch (...) { Detail::RecordFailure("OnRpcRequest", "unknown"); }
 			}
 		}
-		catch (...) {}
+		catch (const std::exception& ex) { Detail::RecordFailure("OnRpcRequest", ex.what()); }
+		catch (...) { Detail::RecordFailure("OnRpcRequest", "unknown"); }
 		return false;
 	}
 
 	inline void StatsRows(std::vector<StatsRow>& rows) noexcept
 	{
-		try { for (IDialogExtension* e : Detail::Registry()) { try { e->StatsRows(rows); } catch (...) {} } }
-		catch (...) {}
+		try
+		{
+			for (IDialogExtension* e : Detail::Registry())
+			{
+				try { e->StatsRows(rows); }
+				catch (const std::exception& ex) { Detail::RecordFailure("StatsRows", ex.what()); }
+				catch (...) { Detail::RecordFailure("StatsRows", "unknown"); }
+			}
+		}
+		catch (const std::exception& ex) { Detail::RecordFailure("StatsRows", ex.what()); }
+		catch (...) { Detail::RecordFailure("StatsRows", "unknown"); }
 	}
 
 	// Each extension sees the previous one's answer; an extension that throws is skipped.
@@ -97,10 +159,13 @@ namespace DialogExtension
 		{
 			for (IDialogExtension* e : Detail::Registry())
 			{
-				try { policy = e->OnRendererFailure(policy); } catch (...) {}
+				try { policy = e->OnRendererFailure(policy); }
+				catch (const std::exception& ex) { Detail::RecordFailure("OnRendererFailure", ex.what()); }
+				catch (...) { Detail::RecordFailure("OnRendererFailure", "unknown"); }
 			}
 		}
-		catch (...) {}
+		catch (const std::exception& ex) { Detail::RecordFailure("OnRendererFailure", ex.what()); }
+		catch (...) { Detail::RecordFailure("OnRendererFailure", "unknown"); }
 		return policy;
 	}
 
@@ -111,16 +176,21 @@ namespace DialogExtension
 		{
 			for (IDialogExtension* e : Detail::Registry())
 			{
-				try { if (e->OnShortcut(id)) return true; } catch (...) {}
+				try { if (e->OnShortcut(id)) return true; }
+				catch (const std::exception& ex) { Detail::RecordFailure("OnShortcut", ex.what()); }
+				catch (...) { Detail::RecordFailure("OnShortcut", "unknown"); }
 			}
 		}
-		catch (...) {}
+		catch (const std::exception& ex) { Detail::RecordFailure("OnShortcut", ex.what()); }
+		catch (...) { Detail::RecordFailure("OnShortcut", "unknown"); }
 		return false;
 	}
 
 	// Tests only.
 	inline void ResetForTesting() noexcept
 	{
-		try { Detail::Registry().clear(); } catch (...) {}
+		try { Detail::Registry().clear(); }
+		catch (const std::exception& ex) { Detail::RecordFailure("ResetForTesting", ex.what()); }
+		catch (...) { Detail::RecordFailure("ResetForTesting", "unknown"); }
 	}
 }

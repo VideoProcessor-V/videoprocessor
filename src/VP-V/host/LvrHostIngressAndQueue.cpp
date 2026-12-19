@@ -25,6 +25,9 @@
 #include <pch.h>
 
 #include <VP-V/host/LvrHostInternal.h>
+#include <atomic>
+#include <cstdint>
+#include <exception>
 #include <VP-V/modules/input/capture/EarlyUploadWorkerQueue.h>
 #include <VP-V/core/RateBounds.h>
 #include <VP-V/core/WarmupWorkerReaper.h>
@@ -2077,10 +2080,32 @@ bool VpvHostAccess::WaitForDequeueLocked(
 					r.m_frameQueue.insert(r.m_frameQueue.begin() + 1, std::move(repeatFrame));
 					inserted = true;
 				}
+				catch (const std::exception& e)
+				{
+					if (!inserted)
+						repeatFrame.frame.SourceBufferRelease();
+					static std::atomic<uint64_t> s_repeatInsertFaults(0);
+					const uint64_t n = s_repeatInsertFaults.fetch_add(1u, std::memory_order_relaxed) + 1u;
+					try
+					{
+						DebugLog::Log("VP repeat reuse test: insert failed (count=%llu): %s",
+							static_cast<unsigned long long>(n),
+							e.what() ? e.what() : "unknown");
+					}
+					catch (...) {}
+				}
 				catch (...)
 				{
 					if (!inserted)
 						repeatFrame.frame.SourceBufferRelease();
+					static std::atomic<uint64_t> s_repeatInsertUnknownFaults(0);
+					const uint64_t n = s_repeatInsertUnknownFaults.fetch_add(1u, std::memory_order_relaxed) + 1u;
+					try
+					{
+						DebugLog::Log("VP repeat reuse test: insert failed with unknown exception (count=%llu)",
+							static_cast<unsigned long long>(n));
+					}
+					catch (...) {}
 				}
 				if (inserted)
 				{

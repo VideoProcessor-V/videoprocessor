@@ -26,7 +26,18 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <functional>
+
+#ifndef NOMINMAX
+#define VPV_SESSION_END_DEFINED_NOMINMAX 1
+#define NOMINMAX
+#endif
+#include <DebugLog.h>
+#ifdef VPV_SESSION_END_DEFINED_NOMINMAX
+#undef NOMINMAX
+#undef VPV_SESSION_END_DEFINED_NOMINMAX
+#endif
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -157,12 +168,33 @@ namespace ShutdownDeadline
 					lock.unlock();
 					if (onExpiry) onExpiry();
 				});
+				m_armed = true;
 			}
-			catch (...) {}
+			catch (const std::exception& e)
+			{
+				m_armed = false;
+				try
+				{
+					DebugLog::Log("ShutdownDeadline::ExitGuard failed to start thread: %s",
+						e.what() ? e.what() : "unknown");
+				}
+				catch (...) {}
+			}
+			catch (...)
+			{
+				m_armed = false;
+				try
+				{
+					DebugLog::Log("ShutdownDeadline::ExitGuard failed to start thread: unknown exception");
+				}
+				catch (...) {}
+			}
 		}
 		~ExitGuard() { Cancel(); }
 		ExitGuard(const ExitGuard&) = delete;
 		ExitGuard& operator=(const ExitGuard&) = delete;
+
+		bool Armed() const noexcept { return m_armed; }
 
 		// True when cancelled before the action ran.
 		bool Cancel()
@@ -192,5 +224,6 @@ namespace ShutdownDeadline
 		};
 		std::shared_ptr<State> m_state;
 		std::thread m_thread;
+		bool m_armed = false;
 	};
 }

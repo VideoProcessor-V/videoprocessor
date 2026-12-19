@@ -22,6 +22,9 @@
 #include <pch.h>
 
 #include <VP-V/host/LvrHostInternal.h>
+#include <atomic>
+#include <cstdint>
+#include <exception>
 #include <VP-V/modules/control/diagnostics/ActivityToastGpu.h>
 
 #include <cmath>

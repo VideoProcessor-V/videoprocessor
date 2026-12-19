@@ -343,8 +343,28 @@ bool VpvHostAccess::RendererState::InvokeModuleCommand(
 					return true;
 				}
 			}
+			catch (const std::exception& e)
+			{
+				static std::atomic<uint64_t> s_repeatCmdFaults(0);
+				const uint64_t n = s_repeatCmdFaults.fetch_add(1u, std::memory_order_relaxed) + 1u;
+				try
+				{
+					DebugLog::Log("VP repeat reuse test: inject_cadence_repeats parse failed (count=%llu): %s",
+						static_cast<unsigned long long>(n),
+						e.what() ? e.what() : "unknown");
+				}
+				catch (...) {}
+			}
 			catch (...)
 			{
+				static std::atomic<uint64_t> s_repeatCmdUnknownFaults(0);
+				const uint64_t n = s_repeatCmdUnknownFaults.fetch_add(1u, std::memory_order_relaxed) + 1u;
+				try
+				{
+					DebugLog::Log("VP repeat reuse test: inject_cadence_repeats parse failed with unknown exception (count=%llu)",
+						static_cast<unsigned long long>(n));
+				}
+				catch (...) {}
 			}
 		}
 		reply = TEXT("status=invalid");

@@ -32,7 +32,9 @@
 #include <VP-V/core/Ramp.h>
 #include <VP-V/core/VramUsers.h>
 
+#include <atomic>
 #include <cmath>
+#include <exception>
 
 namespace
 {
@@ -64,8 +66,34 @@ bool VpvHostAccess::ConsumeSceneDetectorSentinel(void* h) noexcept
 		{
 			ClearSceneSeamDemand(s->vpv.sourceAnalysis, s);
 		}
+		catch (const std::exception& e)
+		{
+			static std::atomic<uint64_t> s_sceneSentinelFaults(0);
+			const uint64_t n = s_sceneSentinelFaults.fetch_add(1u, std::memory_order_relaxed) + 1u;
+			if (n <= 3u || (n & 255u) == 0u)
+			{
+				try
+				{
+					DebugLog::Log("VpvHostAccess::ConsumeSceneDetectorSentinel exception (count=%llu): %s",
+						static_cast<unsigned long long>(n),
+						e.what() ? e.what() : "unknown");
+				}
+				catch (...) {}
+			}
+		}
 		catch (...)
 		{
+			static std::atomic<uint64_t> s_sceneSentinelUnknownFaults(0);
+			const uint64_t n = s_sceneSentinelUnknownFaults.fetch_add(1u, std::memory_order_relaxed) + 1u;
+			if (n <= 3u || (n & 255u) == 0u)
+			{
+				try
+				{
+					DebugLog::Log("VpvHostAccess::ConsumeSceneDetectorSentinel unknown exception (count=%llu)",
+						static_cast<unsigned long long>(n));
+				}
+				catch (...) {}
+			}
 		}
 	}
 	if (s && s->vpv.sourceAnalysis.sceneDetectorSentinelArmed)

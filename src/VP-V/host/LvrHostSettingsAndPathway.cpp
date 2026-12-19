@@ -31,6 +31,8 @@
 #include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
+#include <atomic>
+#include <exception>
 #include <iterator>
 #include <sstream>
 
@@ -1038,8 +1040,34 @@ void VpvHostAccess::BeginThreadRuleContext(LibplaceboVideoRenderer& r, VideoStat
 			VpvHostStore::SetLatestRuleLookup(lookup);
 		VpvHostStore::ThreadSettings().activeRuleLookup = std::move(lookup);
 	}
+	catch (const std::exception& e)
+	{
+		static std::atomic<uint64_t> s_ruleCtxFaults(0);
+		const uint64_t n = s_ruleCtxFaults.fetch_add(1u, std::memory_order_relaxed) + 1u;
+		if (n <= 3u || (n & 255u) == 0u)
+		{
+			try
+			{
+				DebugLog::Log("VpvHostAccess::BeginThreadRuleContext(VideoState) exception (count=%llu): %s",
+					static_cast<unsigned long long>(n),
+					e.what() ? e.what() : "unknown");
+			}
+			catch (...) {}
+		}
+	}
 	catch (...)
 	{
+		static std::atomic<uint64_t> s_ruleCtxUnknownFaults(0);
+		const uint64_t n = s_ruleCtxUnknownFaults.fetch_add(1u, std::memory_order_relaxed) + 1u;
+		if (n <= 3u || (n & 255u) == 0u)
+		{
+			try
+			{
+				DebugLog::Log("VpvHostAccess::BeginThreadRuleContext(VideoState) unknown exception (count=%llu)",
+					static_cast<unsigned long long>(n));
+			}
+			catch (...) {}
+		}
 	}
 }
 
@@ -1079,8 +1107,34 @@ void VpvHostAccess::BeginThreadRuleContext(
 		VpvHostStore::SetLatestRuleLookup(effectiveLookup);
 		VpvHostStore::ThreadSettings().activeRuleLookup = std::move(effectiveLookup);
 	}
+	catch (const std::exception& e)
+	{
+		static std::atomic<uint64_t> s_ruleSnapFaults(0);
+		const uint64_t n = s_ruleSnapFaults.fetch_add(1u, std::memory_order_relaxed) + 1u;
+		if (n <= 3u || (n & 255u) == 0u)
+		{
+			try
+			{
+				DebugLog::Log("VpvHostAccess::BeginThreadRuleContext(Snapshot) exception (count=%llu): %s",
+					static_cast<unsigned long long>(n),
+					e.what() ? e.what() : "unknown");
+			}
+			catch (...) {}
+		}
+	}
 	catch (...)
 	{
+		static std::atomic<uint64_t> s_ruleSnapUnknownFaults(0);
+		const uint64_t n = s_ruleSnapUnknownFaults.fetch_add(1u, std::memory_order_relaxed) + 1u;
+		if (n <= 3u || (n & 255u) == 0u)
+		{
+			try
+			{
+				DebugLog::Log("VpvHostAccess::BeginThreadRuleContext(Snapshot) unknown exception (count=%llu)",
+					static_cast<unsigned long long>(n));
+			}
+			catch (...) {}
+		}
 	}
 }
 

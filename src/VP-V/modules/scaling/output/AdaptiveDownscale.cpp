@@ -500,13 +500,18 @@ if (q.x < size.x && q.y < size.y) {
 float rs_code(float y)
 {
     y = max(y, 0.0);
-    if (rs_trc < 0.5)
-        return max(pow(y / max(rs_a, 1e-6), 1.0 / max(rs_g, 1e-6)) - rs_b, 0.0);
-    if (rs_trc < 1.5) {
-        float v = pow(y * (203.0 / 10000.0), 0.1593017578125);
-        return pow((0.8359375 + 18.8515625 * v) / (1.0 + 18.6875 * v), 78.84375);
+    if (rs_trc < 0.5) {
+        float b = y / max(rs_a, 1e-6);
+        return max((b > 0.0 ? pow(b, 1.0 / max(rs_g, 1e-6)) : 0.0) - rs_b, 0.0);
     }
-    float v = pow(y / max(rs_a, 1e-6), 1.0 / max(rs_g, 1e-6)) * 12.0;
+    if (rs_trc < 1.5) {
+        float pq_y = y * (203.0 / 10000.0);
+        float v = pq_y > 0.0 ? pow(pq_y, 0.1593017578125) : 0.0;
+        float pq_r = (0.8359375 + 18.8515625 * v) / (1.0 + 18.6875 * v);
+        return pq_r > 0.0 ? pow(pq_r, 78.84375) : 0.0;
+    }
+    float hlg_b = y / max(rs_a, 1e-6);
+    float v = (hlg_b > 0.0 ? pow(hlg_b, 1.0 / max(rs_g, 1e-6)) : 0.0) * 12.0;
     float x = v <= 1.0 ? 0.5 * sqrt(v) : 0.17883277 * log(max(v - 0.28466892, 1e-6)) + 0.55991073;
     return (x - rs_b) / max(1.0 - rs_b, 1e-6);
 }
@@ -515,18 +520,20 @@ float rs_code(float y)
 float rs_lin(float c)
 {
     c = max(c, 0.0);
-    if (rs_trc < 0.5)
-        return rs_a * pow(c + rs_b, rs_g);
+    if (rs_trc < 0.5) {
+        float cb = c + rs_b;
+        return rs_a * (cb > 0.0 ? pow(cb, rs_g) : 0.0);
+    }
     if (rs_trc < 1.5) {
-        float e = pow(c, 1.0 / 78.84375);
+        float e = c > 0.0 ? pow(c, 1.0 / 78.84375) : 0.0;
         // Numerical singularity guard: for valid PQ c in [0, 1], 18.8515625 - 18.6875 * e >= 21/128 = 0.1640625 >> 1e-6;
         // clamping at 1e-6 prevents 0/0 or negative-base pow NaN on WTW/overshoot PQ codes c > 1.0.
         float n = max(e - 0.8359375, 0.0) / max(18.8515625 - 18.6875 * e, 1e-6);
-        return pow(n, 1.0 / 0.1593017578125) * (10000.0 / 203.0);
+        return (n > 0.0 ? pow(n, 1.0 / 0.1593017578125) : 0.0) * (10000.0 / 203.0);
     }
     float x = (1.0 - rs_b) * c + rs_b;
     float s = (x <= 0.5 ? 4.0 * x * x : exp((x - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
-    return rs_a * pow(max(s, 0.0), rs_g);
+    return rs_a * (s > 0.0 ? pow(s, rs_g) : 0.0);
 }
 float rs_slope(float y)
 {

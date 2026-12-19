@@ -3276,6 +3276,10 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
     bool refBlurrierM0 = false;
     bool refBlurrierM1 = false;
     bool refBlurrierM2 = false;
+    bool hAttEbM0 = false;
+    bool hAttEbM1 = false;
+    bool hAttEbM2 = false;
+    float ownNmEbPoolRef = 0.0;
     float ownCMEb[3][3];
     for (int oi = 0; oi < 3; ++oi) for (int oj = 0; oj < 3; ++oj) ownCMEb[oi][oj] = 0.0;
     bool hasOwnCMEb = false;
@@ -3285,6 +3289,7 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                                 : texelFetch(cell_stats_cr, ivec2(TD_CW + cell.x, cell.y), 0);
         if (mT0.x > 0.5)
         {
+            ownNmEbPoolRef = mT0.x;
             vec4 mT1 = (chIdx == 0) ? texelFetch(cell_stats_cb, ivec2(TD_CW + cell.x, TD_CH + cell.y), 0)
                                     : texelFetch(cell_stats_cr, ivec2(TD_CW + cell.x, TD_CH + cell.y), 0);
             vec4 mT2 = (chIdx == 0) ? texelFetch(cell_stats_cb, ivec2(TD_CW + cell.x, 2 * TD_CH + cell.y), 0)
@@ -3336,6 +3341,7 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                 float wgM0 = td_band_warp_gain(1, mvC0), wgH0 = td_band_warp_gain(2, mvC0);
                 bool hAtt0 = (max(0.0, chRefEH0.x - gTermHM) < wgH0 * curCleanHChM) ||
                              (asymEbPrep && (((chRefEH0.x - wgH0 * chRefEH0.w) - ownDhEb.x) <= qMarginChHM));
+                hAttEbM0 = hAtt0;
                 refBlurrierM0 = hAtt0 && td_ref_spatially_blurrier(chRefEM0.w, chRefEM0.x, ownDm.x, gTermM, qMarginChM, nEffOwnM, wgM0);
             }
             if (K > 1 && !td_is_exact_copy(1) && texelFetch(motion_gate, ivec2(TD_CW + cell.x, cell.y), 0).y > 0.0)
@@ -3344,6 +3350,7 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                 float wgM1 = td_band_warp_gain(1, mvC1), wgH1 = td_band_warp_gain(2, mvC1);
                 bool hAtt1 = (max(0.0, chRefEH0.y - gTermHM) < wgH1 * curCleanHChM) ||
                              (asymEbPrep && (((chRefEH0.y - wgH1 * chRefEH0.w) - ownDhEb.y) <= qMarginChHM));
+                hAttEbM1 = hAtt1;
                 refBlurrierM1 = hAtt1 && td_ref_spatially_blurrier(chRefEM0.w, chRefEM0.y, ownDm.y, gTermM, qMarginChM, nEffOwnM, wgM1);
             }
             if (K > 2 && !td_is_exact_copy(2) && texelFetch(motion_gate, ivec2(2 * TD_CW + cell.x, cell.y), 0).y > 0.0)
@@ -3352,6 +3359,7 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                 float wgM2 = td_band_warp_gain(1, mvC2), wgH2 = td_band_warp_gain(2, mvC2);
                 bool hAtt2 = (max(0.0, chRefEH0.z - gTermHM) < wgH2 * curCleanHChM) ||
                              (asymEbPrep && (((chRefEH0.z - wgH2 * chRefEH0.w) - ownDhEb.z) <= qMarginChHM));
+                hAttEbM2 = hAtt2;
                 refBlurrierM2 = hAtt2 && td_ref_spatially_blurrier(chRefEM0.w, chRefEM0.z, ownDm.z, gTermM, qMarginChM, nEffOwnM, wgM2);
             }
         }
@@ -3563,6 +3571,24 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                             float ownCkkCoh1 = hasOwnCMEb ? ownCMEb[k][k] : C[k][k];
                             cleanCurE = max(0.0, chRefEM.w - gTerm);
                             cleanRefE = td_coherent_ref_band_energy(chRefEM.w, refBandE, ownCkkCoh1, gTerm);
+                            if (!blurrierEb && hasOwnCMEb && asymEbLoop && nPool > ownNmEbPoolRef + 0.5)
+                            {
+                                bool hAttEbK = (k == 0) ? hAttEbM0 : ((k == 1) ? hAttEbM1 : hAttEbM2);
+                                if (hAttEbK)
+                                {
+                                    vec2 mvCKPool = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(k), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / vec2(max(1.0, float(TD_CSUB_X)), max(1.0, float(TD_CSUB_Y)));
+                                    float wgMEbPool = td_band_warp_gain(1, mvCKPool);
+                                    float poolRefEK = (k == 0) ? poolRefE.x : ((k == 1) ? poolRefE.y : poolRefE.z);
+                                    float nEffPoolEb = td_effective_samples_for_band(1, nPool);
+                                    blurrierEb = td_ref_spatially_blurrier(poolCurE, poolRefEK, C[k][k], gTerm, qMarginChEb, nEffPoolEb, wgMEbPool);
+                                    if (blurrierEb)
+                                    {
+                                        if (k == 0) refBlurrierM0 = true;
+                                        else if (k == 1) refBlurrierM1 = true;
+                                        else refBlurrierM2 = true;
+                                    }
+                                }
+                            }
                             if (!hasOwnCMEb)
                             {
                                 vec2 mvCK = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(k), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / vec2(max(1.0, float(TD_CSUB_X)), max(1.0, float(TD_CSUB_Y)));

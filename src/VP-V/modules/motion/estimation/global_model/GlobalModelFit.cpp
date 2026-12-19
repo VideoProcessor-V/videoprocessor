@@ -12,8 +12,19 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <vector>
+
+#ifndef NOMINMAX
+#define VPV_GLOBAL_MODEL_FIT_DEFINED_NOMINMAX 1
+#define NOMINMAX
+#endif
+#include <DebugLog.h>
+#ifdef VPV_GLOBAL_MODEL_FIT_DEFINED_NOMINMAX
+#undef NOMINMAX
+#undef VPV_GLOBAL_MODEL_FIT_DEFINED_NOMINMAX
+#endif
 
 #ifdef CAMERA_MODEL_PROFILE
 // Test-only per-step profile (defined only by a profiling build of the tests; never in the product).
@@ -4473,8 +4484,39 @@ namespace CameraModel
 			finish(fit);
 			return fit;
 		}
+		catch (const std::exception& e)
+		{
+			static std::atomic<uint64_t> s_fitFaults(0);
+			const uint64_t n = s_fitFaults.fetch_add(1u, std::memory_order_relaxed) + 1u;
+			if (n <= 3u || (n & 255u) == 0u)
+			{
+				try
+				{
+					DebugLog::Log("GlobalModelFit: internal exception (fault_count=%llu): %s",
+						static_cast<unsigned long long>(n),
+						e.what() ? e.what() : "unknown");
+				}
+				catch (...) {}
+			}
+			CameraMotion bad;
+			Impl::FillIdentity(bad, in);
+			bad.valid = false;
+			bad.reason = Reason::NoInput;
+			return bad;
+		}
 		catch (...)
 		{
+			static std::atomic<uint64_t> s_fitUnknownFaults(0);
+			const uint64_t n = s_fitUnknownFaults.fetch_add(1u, std::memory_order_relaxed) + 1u;
+			if (n <= 3u || (n & 255u) == 0u)
+			{
+				try
+				{
+					DebugLog::Log("GlobalModelFit: internal unknown exception (fault_count=%llu)",
+						static_cast<unsigned long long>(n));
+				}
+				catch (...) {}
+			}
 			CameraMotion bad;
 			Impl::FillIdentity(bad, in);
 			bad.valid = false;

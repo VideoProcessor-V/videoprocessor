@@ -18,7 +18,18 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
+
+#ifndef NOMINMAX
+#define VPV_ANALYSIS_LUMA_DBG_NOMINMAX 1
+#define NOMINMAX
+#endif
+#include <DebugLog.h>
+#ifdef VPV_ANALYSIS_LUMA_DBG_NOMINMAX
+#undef NOMINMAX
+#undef VPV_ANALYSIS_LUMA_DBG_NOMINMAX
+#endif
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -218,8 +229,13 @@ public:
 			slot.range = nominalRange;
 			reg_[payload.get()] = std::move(slot);
 		}
+		catch (const std::exception& e)
+		{
+			RecordFault("Track", e.what());
+		}
 		catch (...)
 		{
+			RecordFault("Track", "unknown");
 		}
 	}
 
@@ -245,8 +261,16 @@ public:
 			outRange = it->second.range;
 			return true;
 		}
+		catch (const std::exception& e)
+		{
+			RecordFault("Lookup", e.what());
+			outOwner.reset();
+			outRange = 0u;
+			return false;
+		}
 		catch (...)
 		{
+			RecordFault("Lookup", "unknown");
 			outOwner.reset();
 			outRange = 0u;
 			return false;
@@ -267,10 +291,17 @@ public:
 			}
 			nextSweep_ = (std::max)(size_t(32u), reg_.size() * 2u);
 		}
+		catch (const std::exception& e)
+		{
+			RecordFault("ClearForHost", e.what());
+		}
 		catch (...)
 		{
+			RecordFault("ClearForHost", "unknown");
 		}
 	}
+
+	uint64_t FaultCount() const noexcept { return faultCount_.load(std::memory_order_relaxed); }
 
 	size_t Size() const noexcept
 	{
@@ -286,6 +317,24 @@ private:
 		std::weak_ptr<const PayloadT> payload;
 		uint8_t range = 0u;
 	};
+
+	void RecordFault(const char* op, const char* what) const noexcept
+	{
+		const uint64_t n = faultCount_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+		if (n <= 3u || (n & 255u) == 0u)
+		{
+			try
+			{
+				DebugLog::Log("VpvAnalysisLuma::%s exception (count=%llu): %s",
+					op ? op : "?",
+					static_cast<unsigned long long>(n),
+					what ? what : "unknown");
+			}
+			catch (...) {}
+		}
+	}
+
+	mutable std::atomic<uint64_t> faultCount_{ 0u };
 
 	void SweepExpiredLocked() noexcept
 	{
