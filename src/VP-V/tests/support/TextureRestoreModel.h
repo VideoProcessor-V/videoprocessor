@@ -482,7 +482,7 @@ namespace TextureRestoreModel
 			const T sNTotal = sNSum / whiteSum;
 			const T gDom = T(1) - smooth01(excess, excess + sigLo, (qBest * denomEff) / (std::max)(sNTotal * calD + sigFloor, T(1e-30)));
 			const T sn1Target = (std::min)(sN1, (sNTotal * calD / denomEff) * f1);
-			const T sn2Target = (std::max)(sN2, (sNTotal * calD / denomEff) * f2);
+			const T sn2Target = (std::max)(sN2, (std::max)((sNTotal * calD / denomEff) * f2, qE2 * smooth01(T(0), T(1), tSoft)));
 			sN1 = sN1 + (sn1Target - sN1) * gDom;
 			sN2 = sN2 + (sn2Target - sN2) * gDom;
 		}
@@ -531,10 +531,14 @@ namespace TextureRestoreModel
 			const double scale = Scale(lines);
 			const int T = TilePx(scale);
 			const int ntw = (y.w + T - 1) / T, nth = (y.h + T - 1) / T;
-			const bool sameSize = have && ntw == tw && nth == th && T == tilePx && y.w == width && y.h == height;
+			int pb[4] = {};
+			const bool hc = PictureBounds(p.picture, y.w, y.h, pb);
+			const bool sameCrop = (hc == hasCrop) && (!hc || (pb[0] == picBounds[0] && pb[1] == picBounds[1] && pb[2] == picBounds[2] && pb[3] == picBounds[3]));
+			const bool sameSize = have && ntw == tw && nth == th && T == tilePx && y.w == width && y.h == height && sameCrop;
 			const bool repeat = have && sameSize && !forget && p.sequence != 0 && p.sequence == sequence;
 			const bool restartAll = !repeat && (!have || !sameSize || forget || p.sequence == 0 || p.sequence != sequence + 1);
-			tw = ntw; th = nth; tilePx = T; width = y.w; height = y.h;
+			tw = ntw; th = nth; tilePx = T; width = y.w; height = y.h; hasCrop = hc;
+			for (int k = 0; k < 4; ++k) picBounds[k] = pb[k];
 			const Bands b = MakeBands(y, scale);
 			if (!repeat)
 			{
@@ -563,6 +567,8 @@ namespace TextureRestoreModel
 		double lastHistoryKeep = 1.0;
 		uint64_t sequence = 0;
 		int tw = 0, th = 0, tilePx = 16, width = 0, height = 0;
+		bool hasCrop = false;
+		int picBounds[4] = {};
 		TileGrid ref, gains;   // ref: (N1r, T1r, T2r, Fr); gains: (gG, gT1, gT2, N1)
 		Image prevLow2;        // the previous frame's L2 (half resolution)
 		double m1 = 0.0, m2 = 0.0;
@@ -822,8 +828,8 @@ namespace TextureRestoreModel
 					newRef.at(tx, ty) = r;
 					const double bandRatio = (sN1 > 1e-6 * fg) ? (sN2 / sN1) : whiteR21;
 					const double gG = Clamp(std::sqrt((r.x + fg) / ((sN1 + fg) * (1.0 + kGrainMargin))), 1.0, (std::min)(cap, 1.0 + kGrainGainBound));
-					// P-TD E4 (mirrors the REF shader): C1-smooth Parseval spillover subtraction over r.x / r.y in [1, 2].
-					const double r1SpillW = RampMath::Smoothstep<double>(1.0, 2.0, r.x / (std::max)(r.y, 1e-6), RampMath::SmoothRule::Unguarded);
+					// P-TD E4 (mirrors the REF shader): C1-smooth Parseval spillover subtraction over [EXCESS, EXCESS + SIG_LO].
+					const double r1SpillW = RampMath::Smoothstep<double>(kGrainExcess, kGrainExcess + kTextureSigLo, r.x / (std::max)(r.y, 1e-30), RampMath::SmoothRule::Unguarded);
 					const double r1Sig = (std::max)(r.y - r1SpillW * (std::max)(r.x - sN1, 0.0), T1);
 					double gT1 = Clamp(std::sqrt((r1Sig + ft) / (T1 + kTextureMargin * sN1 + ft)), 1.0, cap);
 					double gT2 = Clamp(std::sqrt((r.z + ft) / (T2 + kTextureMargin * sN2 + ft)), 1.0, cap);
@@ -940,10 +946,14 @@ namespace TextureRestoreModel
 			const double scale = Scale(lines);
 			const int T = TilePx(scale);
 			const int ntw = (y.w + T - 1) / T, nth = (y.h + T - 1) / T;
-			const bool sameSize = have && ntw == tw && nth == th && T == tilePx && y.w == width && y.h == height;
+			int pb[4] = {};
+			const bool hc = PictureBounds(p.picture, y.w, y.h, pb);
+			const bool sameCrop = (hc == hasCrop) && (!hc || (pb[0] == picBounds[0] && pb[1] == picBounds[1] && pb[2] == picBounds[2] && pb[3] == picBounds[3]));
+			const bool sameSize = have && ntw == tw && nth == th && T == tilePx && y.w == width && y.h == height && sameCrop;
 			const bool repeat = have && sameSize && !forget && p.sequence != 0 && p.sequence == sequence;
 			const bool restartAll = !repeat && (!have || !sameSize || forget || p.sequence == 0 || p.sequence != sequence + 1);
-			tw = ntw; th = nth; tilePx = T; width = y.w; height = y.h;
+			tw = ntw; th = nth; tilePx = T; width = y.w; height = y.h; hasCrop = hc;
+			for (int k = 0; k < 4; ++k) picBounds[k] = pb[k];
 			const FloatPlane srcNorm = ToNormR16(y);
 			const FloatPlane low2 = MakeLow2F(srcNorm, scale);
 			if (!repeat)
@@ -1006,6 +1016,8 @@ namespace TextureRestoreModel
 		bool have = false, forget = false;
 		uint64_t sequence = 0;
 		int tw = 0, th = 0, tilePx = 16, width = 0, height = 0;
+		bool hasCrop = false;
+		int picBounds[4] = {};
 		FTileGrid ref, gains;
 		FloatPlane prevLow2;
 
@@ -1253,8 +1265,9 @@ namespace TextureRestoreModel
 					newRef.at(tx, ty) = r;
 					const float bandRatioG = (sN1 > 1e-6f * fg) ? (sN2 / sN1) : whiteR21;
 					const float gG = (std::max)(1.0f, (std::min)((std::min)(capF, 1.0f + static_cast<float>(kGrainGainBound)), std::sqrt((r.x + fg) / ((sN1 + fg) * (1.0f + static_cast<float>(kGrainMargin))))));
-					// P-TD E4 (mirrors the REF shader): same-band Parseval spillover subtraction, lambda = n1Share / n1Share = 1.
-					const float r1Sig = (std::max)(r.y - (std::max)(r.x - sN1, 0.0f), T1);
+					// P-TD E4 (mirrors the REF shader): C1-smooth Parseval spillover subtraction over [EXCESS, EXCESS + SIG_LO].
+					const float r1SpillW = ssF(static_cast<float>(kGrainExcess), static_cast<float>(kGrainExcess + kTextureSigLo), r.x / (std::max)(r.y, 1e-30f));
+					const float r1Sig = (std::max)(r.y - r1SpillW * (std::max)(r.x - sN1, 0.0f), T1);
 					const float gT1 = (std::max)(1.0f, (std::min)(capF, std::sqrt((r1Sig + ft) / (T1 + static_cast<float>(kTextureMargin) * sN1 + ft))));
 					const float gT2 = (std::max)(1.0f, (std::min)(capF, std::sqrt((r.z + ft) / (T2 + static_cast<float>(kTextureMargin) * sN2 + ft))));
 					const float w = ssF(static_cast<float>(kFocusLo), static_cast<float>(kFocusHi), F) *

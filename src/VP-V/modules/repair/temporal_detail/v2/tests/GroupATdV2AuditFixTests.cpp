@@ -1580,16 +1580,17 @@ public:
 				Config cfgNoEvRing = cfgRing;
 				cfgNoEvRing.enableEvidenceMotionGate = false;
 				cfgNoEvRing.enableEmpiricalBayesShrinkage = false;
+				// Use A1_ThreeCorneredHat and pixelBoundKappa = 3.0 on ALL engines so the Delta = 16.0
+				// A2 prior cap does not suppress bleed independently of the shear gate.
+				cfgNoEvRing.estimator = VarianceEstimator::A1_ThreeCorneredHat;
+				cfgNoEvRing.pixelBoundKappa = 3.0;
 				Config cfgNoEvUnc = cfgUncached;
 				cfgNoEvUnc.enableEvidenceMotionGate = false;
 				cfgNoEvUnc.enableEmpiricalBayesShrinkage = false;
+				cfgNoEvUnc.estimator = VarianceEstimator::A1_ThreeCorneredHat;
+				cfgNoEvUnc.pixelBoundKappa = 3.0;
 
-				Config cfgZeroShear = cfgNoEvRing;
-				// Use A1_ThreeCorneredHat and pixelBoundKappa = 3.0 for the negative control so the Delta = 16.0
-				// A2 prior cap does not drive w_prev ~= 1e-4..3e-3 independently of the shear gate.
-				cfgZeroShear.estimator = VarianceEstimator::A1_ThreeCorneredHat;
-				cfgZeroShear.pixelBoundKappa = 3.0;
-				TdV2GpuEngine engRing(cfgNoEvRing), engUnc(cfgNoEvUnc), engZero(cfgZeroShear);
+				TdV2GpuEngine engRing(cfgNoEvRing), engUnc(cfgNoEvUnc), engZero(cfgNoEvRing);
 				ScopedGpuRelease<TdV2GpuEngine> gRing{ &engRing, wc.gpu }, gUnc{ &engUnc, wc.gpu }, gZero{ &engZero, wc.gpu };
 				arenaB.BeginFrame();
 				Assert::IsTrue(engRing.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 20u, tPrev.tex, bFull, 10, &arenaB));

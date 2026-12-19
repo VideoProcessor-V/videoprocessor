@@ -2418,8 +2418,9 @@ namespace WaveP3GpuParityTestsNs
 						Wide("cropped localSplit frame 1 (cropA): no history -> GPU output bit-identical to the input on active rows; first " +
 							firstChanged).c_str());
 				}
+				// Frame 2 shifts cropA -> cropB, which must reset IIR history (matching DetailPulse / SWEEP2B-14).
 				const CropParity p2 = cropParity(cropDark2, cpu2, rcpu2, f2DarkShift, rep2, 18);
-				assertCropParity(p2, "cropped localSplit frame 2 (cropB shifted 2px)", true);
+				assertCropParity(p2, "cropped localSplit frame 2 (cropB shifted 2px, history reset)", false);
 
 				// Negative control: frame 2 bumped by +1 code on rows H/2 - 8 .. H/2 + 7 (interior rows, 46 rows from either bar),
 				// run through the same GPU path, against the unbumped reference: the interior bound must see it.
@@ -2511,29 +2512,32 @@ namespace WaveP3GpuParityTestsNs
 			const pl_rect2df cropA{ 0.0f, 16.0f / float(H), 1.0f, float(H - 16) / float(H) };
 			const pl_rect2df cropB{ 0.0f, 18.0f / float(H), 1.0f, float(H - 18) / float(H) };
 
-			auto runPair = [&](pl_tex tex1, pl_tex tex2, bool isFloat, Image& out1, Image& out2) {
+			auto runPair = [&](pl_tex tex1, pl_tex tex2, bool isFloat, Image& out1, Image& out2, Image& out3) {
 				VpvTestSupport::P11MemoRig p11Rig(gpu);
 				p11Rig.Offer(821u, f1Dark);
 				p11Rig.Offer(822u, f2DarkShift);
+				p11Rig.Offer(823u, f1Dark);
 				GrainSplit::Gpu::VariantOwner variantOwner;
 				Assert::IsTrue(variantOwner.Register(p11Rig.memo, W, H) == VpSkeleton::SkeletonMemo::Registration::Registered);
 
 				TextureRestoreGuard mod(gpu);
-				TextureRestore::Params p1, p2;
-				p1.cap = p2.cap = 1.8;
-				p1.colorDepth = p2.colorDepth = 10;
-				p1.sourceHz = p2.sourceHz = 24.0;
-				p1.sequence = 821u; p2.sequence = 822u;
-				p1.sceneReader = p2.sceneReader = &NoCutSceneReader;
-				p1.memo = p2.memo = &p11Rig.memo;
-				p1.picture = cropA; p2.picture = cropB;
+				TextureRestore::Params p1, p2, p3;
+				p1.cap = p2.cap = p3.cap = 1.8;
+				p1.colorDepth = p2.colorDepth = p3.colorDepth = 10;
+				p1.sourceHz = p2.sourceHz = p3.sourceHz = 24.0;
+				p1.sequence = 821u; p2.sequence = 822u; p3.sequence = 823u;
+				p1.sceneReader = p2.sceneReader = p3.sceneReader = &NoCutSceneReader;
+				p1.memo = p2.memo = p3.memo = &p11Rig.memo;
+				p1.picture = cropA; p2.picture = cropB; p3.picture = cropB;
 
 				const int sDepth = isFloat ? 32 : 16;
 				const int bShift = isFloat ? 0 : 6;
-				pl_frame o1{}, o2{};
+				pl_frame o1{}, o2{}, o3{};
 				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(tex1, sDepth, 10, bShift), p1, o1, false),
 					Wide(mod.mod.LastError()).c_str());
 				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(tex2, sDepth, 10, bShift), p2, o2, false),
+					Wide(mod.mod.LastError()).c_str());
+				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(tex1, sDepth, 10, bShift), p3, o3, false),
 					Wide(mod.mod.LastError()).c_str());
 
 				auto dlCodes = [&](pl_tex t) {
@@ -2547,11 +2551,12 @@ namespace WaveP3GpuParityTestsNs
 				};
 				out1 = dlCodes(o1.planes[0].texture);
 				out2 = dlCodes(o2.planes[0].texture);
+				out3 = dlCodes(o3.planes[0].texture);
 			};
 
-			Image reuse1, reuse2, fused1, fused2;
-			runPair(t1Unorm.tex, t2Unorm.tex, false, reuse1, reuse2);
-			runPair(t1Float.tex, t2Float.tex, true, fused1, fused2);
+			Image reuse1, reuse2, reuse3, fused1, fused2, fused3;
+			runPair(t1Unorm.tex, t2Unorm.tex, false, reuse1, reuse2, reuse3);
+			runPair(t1Float.tex, t2Float.tex, true, fused1, fused2, fused3);
 
 			auto maxActiveDiff = [&](const Image& a, const Image& b, int barPx) {
 				double worst = 0.0;
@@ -2560,17 +2565,24 @@ namespace WaveP3GpuParityTestsNs
 						worst = (std::max)(worst, std::fabs(a.at(x, y) - b.at(x, y)));
 				return worst;
 			};
-			const double diff1 = maxActiveDiff(reuse1, fused1, 16);
-			const double diff2 = maxActiveDiff(reuse2, fused2, 18);
-			const double activeDelta2 = maxActiveDiff(reuse2, f2DarkShift, 18);
-			Assert::IsTrue(activeDelta2 > 2.0,
-				Wide("cropB must apply non-trivial restoration delta (got " + std::to_string(activeDelta2) + " codes)").c_str());
 			// Both cropA and cropB must agree to R16_UNORM half-LSB output quantization (0.5 / 64 = 0.0078125 codes)
 			// plus 1e-3 float32 ULP margin (since UNORM writes R16_UNORM while R32F writes unquantized float32),
 			// proving P3-OPPORTUNITY-2 localSplit low-band reuse is mathematically neutral vs non-reuse fused path.
 			constexpr double kR16HalfLsbPlusUlp = (0.5 / 64.0) + 1e-3;
+			const double diff1 = maxActiveDiff(reuse1, fused1, 16);
+			const double diff2 = maxActiveDiff(reuse2, fused2, 18);
+			const double diff3 = maxActiveDiff(reuse3, fused3, 18);
+			// Frame 2 shifts cropA -> cropB, which must reset IIR history (matching DetailPulse / SWEEP2B-14).
+			const double activeDelta2 = maxActiveDiff(reuse2, f2DarkShift, 18);
+			Assert::IsTrue(activeDelta2 <= kR16HalfLsbPlusUlp,
+				Wide("cropA -> cropB shift must reset history to unit gains (got " + std::to_string(activeDelta2) + " codes)").c_str());
+			// Frame 3 stays at cropB consecutively, verifying non-unit IIR restoration delta and reuse parity.
+			const double activeDelta3 = maxActiveDiff(reuse3, f1Dark, 18);
+			Assert::IsTrue(activeDelta3 > 2.0,
+				Wide("consecutive cropB frames must apply non-trivial restoration delta (got " + std::to_string(activeDelta3) + " codes)").c_str());
 			Assert::IsTrue(diff1 <= kR16HalfLsbPlusUlp, Wide("cropA reuse vs non-reuse max diff=" + std::to_string(diff1) + " codes").c_str());
-			Assert::IsTrue(diff2 <= kR16HalfLsbPlusUlp, Wide("cropB reuse vs non-reuse max diff=" + std::to_string(diff2) + " codes").c_str());
+			Assert::IsTrue(diff2 <= kR16HalfLsbPlusUlp, Wide("cropB reset reuse vs non-reuse max diff=" + std::to_string(diff2) + " codes").c_str());
+			Assert::IsTrue(diff3 <= kR16HalfLsbPlusUlp, Wide("cropB consecutive reuse vs non-reuse max diff=" + std::to_string(diff3) + " codes").c_str());
 		}
 
 		// REP-15 (!SPLIT corner-reuse edge-stop on odd 131x97 including borders x=0, w-1, y=0, h-1) +
