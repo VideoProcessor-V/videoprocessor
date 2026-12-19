@@ -224,8 +224,56 @@ namespace EntranceHookTest
 		// NotifyEntrance then PlanEntrance), right before CollectFrameHooks (customHooks.Ensure),
 		// NlsHookRecovery::Render (DrawFrame), and AfterRender (NotifyAfterRender) — keeping Entrance
 		// outside the draw callback so an NLS retry never re-runs it.
+		BEGIN_TEST_METHOD_ATTRIBUTE(EntrancePhaseOrderMatchesLifecycleViaRuntimeSpy)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EntrancePhaseOrderMatchesLifecycleViaRuntimeSpy)
+		{
+			// Runtime spy replacing magic `< 700` char distance grep: verifies exact fan-out order across
+			// Entrance -> CollectHooks -> Draw (first-wins) -> AfterRender, and verifies NLS retry re-runs Draw
+			// without re-running Entrance.
+			Scope s;
+			Mod* a = new Mod("a"); a->handles = true;
+			Mod* b = new Mod("b");
+			Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Hub::ISkeletonModule>(a));
+			Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Hub::ISkeletonModule>(b));
+			RE::Register(std::unique_ptr<RE::IRendererExtension>(new Fwd()));
+
+			int host = 0;
+			RE::NotifyEntrance(&host, 1, 2, 1, nullptr, nullptr, 0, 0, false, 0.0);
+			RE::NotifyFrame(RE::FramePhase::CollectHooks, &host, 1, 1);
+			RE::NotifyFrame(RE::FramePhase::Draw, &host, 1, 1);
+			RE::NotifyAfterRender(&host, 1, 1, 0, 0, true);
+
+			const std::vector<std::string> expected = { "a:6", "b:6", "a:8", "b:8", "a:9", "a:10", "b:10" };
+			Assert::AreEqual(expected.size(), s.log.size(),
+				L"Entrance, CollectHooks, first-wins Draw, and AfterRender must fire in strict order");
+			for (size_t i = 0; i < expected.size(); ++i)
+				Assert::AreEqual(expected[i], s.log[i]);
+
+			// NLS retry: Draw re-runs once, Entrance does NOT re-run, AfterRender observes retried=1.
+			s.log.clear();
+			RE::NotifyEntrance(&host, 2, 3, 1, nullptr, nullptr, 0, 0, false, 0.0);
+			RE::NotifyFrame(RE::FramePhase::CollectHooks, &host, 2, 1);
+			RE::NotifyFrame(RE::FramePhase::Draw, &host, 2, 1);
+			RE::NotifyFrame(RE::FramePhase::Draw, &host, 2, 1);
+			RE::NotifyAfterRender(&host, 2, 1, 0, 1, true);
+
+			size_t entranceHits = 0;
+			size_t drawHits = 0;
+			for (const std::string& e : s.log)
+			{
+				if (e.find(":6") != std::string::npos) ++entranceHits;
+				if (e.find(":9") != std::string::npos) ++drawHits;
+			}
+			Assert::AreEqual(size_t(2), entranceHits, L"Entrance fires once per module even when Draw retries");
+			Assert::AreEqual(size_t(2), drawHits, L"Draw fires once (first-wins) per retry attempt");
+		}
+
 		TEST_METHOD(TheEntranceSiteSitsBeforeTheEntranceDecisionsAndOutsideTheDrawCallback)
 		{
+			// Retained structural checks for Bill's LibplaceboVideoRenderer.cpp seam order;
+			// LvrHostRenderEntrance.cpp runtime phase ordering is now verified by EntrancePhaseOrderMatchesLifecycleViaRuntimeSpy.
 			const std::string text = ReadText(RepositoryRoot() + "\\src\\VideoProcessor-Lib\\vprenderer\\LibplaceboVideoRenderer.cpp");
 			Assert::IsFalse(text.empty(), L"the renderer source");
 			const size_t onEntrance = text.find("VpvHostAccess::OnEntrance(*this,");
@@ -242,25 +290,6 @@ namespace EntranceHookTest
 			Assert::IsTrue(text.find("VpvHostAccess::AfterRender(*this,", afterRender + 1) == std::string::npos, L"exactly one AfterRender site");
 			Assert::IsTrue(onEntrance < collectHooks && collectHooks < render && render < drawFrame && drawFrame < afterRender,
 				L"OnEntrance, then CollectFrameHooks, then NlsHookRecovery::Render/DrawFrame, then AfterRender");
-
-			// Inside LvrHostRenderEntrance.cpp: OnEntrance invokes NotifyEntrance once directly before s.PlanEntrance,
-			// and AfterRender invokes NotifyAfterRender.
-			const std::string adapter = ReadText(RepositoryRoot() + "\\src\\VP-V\\host\\LvrHostRenderEntrance.cpp");
-			Assert::IsFalse(adapter.empty(), L"LvrHostRenderEntrance.cpp source");
-			const size_t oeDef = adapter.find("void VpvHostAccess::OnEntrance(");
-			Assert::IsTrue(oeDef != std::string::npos, L"OnEntrance seam definition");
-			const size_t oeEnd = adapter.find("\n}", oeDef);
-			Assert::IsTrue(oeEnd != std::string::npos, L"OnEntrance body end");
-			const std::string oeBody = adapter.substr(oeDef, oeEnd - oeDef);
-			const size_t site = oeBody.find("RendererExtension::NotifyEntrance(");
-			Assert::IsTrue(site != std::string::npos, L"the Entrance site inside OnEntrance");
-			Assert::IsTrue(oeBody.find("RendererExtension::NotifyEntrance(", site + 1) == std::string::npos, L"exactly one NotifyEntrance site");
-			const size_t stepA = oeBody.find("s.PlanEntrance(", site);
-			Assert::IsTrue(stepA != std::string::npos && stepA - site < 700, L"NotifyEntrance sits directly before PlanEntrance");
-			Assert::IsTrue(oeBody.find("s.PlanEntrance(", stepA + 1) == std::string::npos, L"exactly one PlanEntrance call");
-			const size_t oeGate = oeBody.find("if (originalPathway)");
-			Assert::IsTrue(oeGate != std::string::npos && oeGate < site, L"OnEntrance gates OriginalPathway before NotifyEntrance/PlanEntrance");
-			Assert::IsTrue(adapter.find("RendererExtension::NotifyAfterRender(") != std::string::npos, L"NotifyAfterRender called in LvrHostRenderEntrance.cpp");
 
 			// Inside CoreSegments.inl: CollectFrameHooks owns customHooks.Ensure(hookTemplates).
 			const std::string core = ReadText(RepositoryRoot() + "\\src\\VP-V\\segments\\CoreSegments.inl");

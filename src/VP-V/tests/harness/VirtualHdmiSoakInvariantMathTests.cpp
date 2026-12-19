@@ -1457,6 +1457,22 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0.0, none.gpuP99, 0.0, L"no rate: no budget, every sample fails");
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(SteadyQueueLatencyToleranceTightensFromLegacyBound)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SteadyQueueLatencyToleranceTightensFromLegacyBound)
+		{
+			const double t24 = 1000.0 * 1001.0 / 24000.0;
+			const double t60 = 1000.0 * 1001.0 / 60000.0;
+			const double t120 = 1000.0 * 1001.0 / 120000.0;
+			Assert::AreEqual(22.6833333333, SteadyQueueLatencyToleranceMs(t60), 1e-6);
+			Assert::IsTrue(SteadyQueueLatencyToleranceMs(t60) < 1.5 * t60 + 8.0,
+				L"tightened bound must be strictly tighter than legacy 1.5*tFrameMs + 8.0");
+			Assert::IsTrue(SteadyQueueLatencyToleranceMs(t120) < SteadyQueueLatencyToleranceMs(t60) &&
+				SteadyQueueLatencyToleranceMs(t60) < SteadyQueueLatencyToleranceMs(t24),
+				L"tolerance scales monotonically with frame period");
+		}
+
 		// ---------------------------------------------------------------------------------------------------------
 		// P-LATENCY rework (R1-B1): every soak latency window (Phases 10a, 10b, 11 ON/OFF, 12a A1/A2, 12b B1/B2, Phase 13
 		// canonical) fails on ANY stale sample as a render stall; nothing is filtered. On 151bf3f0f these windows went

@@ -1189,52 +1189,37 @@ namespace LookAheadAt4095TestsNs
 		// that the same block releases each loop; the render stores sourceAutoActive from source_resolution == "auto" and, with no
 		// return in between, calls AutoFactors inside the "auto" branch. Catches: the host walking in non-auto (the gate removed
 		// or a fill outside it), a walked queue kept across loops, AutoFactors outside the auto branch or a return before it.
+		BEGIN_TEST_METHOD_ATTRIBUTE(SoakDetC8dNonAutoSelectionFeedsTheWalkNothing)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(SoakDetC8dNonAutoSelectionFeedsTheWalkNothing)
 		{
-			const size_t npos = std::string::npos;
-			const std::string host = RepositoryText("\\src\\VP-V\\host\\LvrHostIngressAndQueue.cpp");
-			Assert::IsFalse(host.empty(), L"LvrHostIngressAndQueue.cpp read");
-			const size_t collect = host.find("void VpvHostAccess::CollectPreviewAhead(");
-			const size_t collectEnd = collect == npos ? npos : host.find("\nvoid VpvHostAccess::", collect + 1);
-			const size_t gate = collect == npos ? npos : host.find("if (s->sourceAutoActive.load(", collect);
-			size_t open = 0, close = 0;
-			Assert::IsTrue(gate < collectEnd && BlockAfter(host, gate, open, close), L"CollectPreviewAhead gates on sourceAutoActive");
-			int fills = 0;
-			for (const char* fill : { "m_sourceAheadFrames.push_back(", "m_sourceAheadFrames.emplace_back(", "m_sourceAheadFrames.insert(",
-				"m_sourceAheadFrames.assign(", "m_sourceAheadFrames.swap(" })
+			// Behavioral test of SourceResolution::IsAutoMode and SourceResolution::ShouldCollectSourceAhead
+			// (shared helpers called directly by EntrancePlanner.inl and LvrHostIngressAndQueue.cpp).
+			Assert::IsTrue(SourceResolution::IsAutoMode("auto"), L"exact lowercase 'auto' enables source auto mode");
+			Assert::IsFalse(SourceResolution::IsAutoMode("native"), L"'native' disables source auto mode");
+			Assert::IsFalse(SourceResolution::IsAutoMode("off"), L"'off' disables source auto mode");
+			Assert::IsFalse(SourceResolution::IsAutoMode(""), L"empty string disables source auto mode");
+			Assert::IsFalse(SourceResolution::IsAutoMode("AUTO"), L"case-sensitive check rejects 'AUTO'");
+
+			for (size_t count = 0; count <= 5; ++count)
 			{
-				for (size_t at = host.find(fill); at != npos; at = host.find(fill, at + 1))
-				{
-					++fills;
-					Assert::IsTrue(at > open && at < close, Wide(std::string("the ahead queue is filled only under sourceAutoActive: ") + fill).c_str());
-				}
+				Assert::IsFalse(SourceResolution::ShouldCollectSourceAhead(false, false, true, count),
+					L"non-auto mode must never collect look-ahead frames");
+				Assert::IsFalse(SourceResolution::ShouldCollectSourceAhead(true, true, true, count),
+					L"cadence repeat frames must never be collected");
+				Assert::IsFalse(SourceResolution::ShouldCollectSourceAhead(true, false, false, count),
+					L"frames without state must never be collected");
 			}
-			Assert::IsTrue(fills >= 1, L"the ahead queue's fill exists (else this guard checks nothing)");
-			// Control on the block extraction: the motion queue, collected in the same function, lies outside the source gate.
-			const size_t motion = host.find("MotionAhead::CollectQueueAhead(", collect);
-			Assert::IsTrue(motion < collectEnd && (motion < open || motion > close), L"control: the gated block is not the whole function");
-			const size_t walks = host.find("void VpvHostAccess::RunPreviewAheadWalks(");
-			const size_t nonEmpty = walks == npos ? npos : host.find("if (!rs->m_sourceAheadFrames.empty())", walks);
-			size_t wOpen = 0, wClose = 0;
-			Assert::IsTrue(BlockAfter(host, nonEmpty, wOpen, wClose), L"RunPreviewAheadWalks walks only a non-empty queue");
-			int walkCalls = 0;
-			for (size_t at = host.find("SourceResolution::RunAheadWalk("); at != npos; at = host.find("SourceResolution::RunAheadWalk(", at + 1))
+			for (size_t count = 0; count < 4; ++count)
 			{
-				++walkCalls;
-				Assert::IsTrue(at > wOpen && at < wClose, L"the source walk runs only inside the non-empty-queue block");
+				Assert::IsTrue(SourceResolution::ShouldCollectSourceAhead(true, false, true, count),
+					L"auto + non-repeat + state + count < 4 must collect");
 			}
-			Assert::IsTrue(walkCalls >= 1, L"the source walk call exists");
-			const size_t release = host.find("m_sourceAheadFrames.clear();", wOpen);
-			Assert::IsTrue(release < wClose, L"the walked queue is released each loop (a later non-auto loop walks nothing)");
-			const std::string planner = RepositoryText("\\src\\VP-V\\segments\\EntrancePlanner.inl");
-			Assert::IsFalse(planner.empty(), L"EntrancePlanner.inl read");
-			const size_t store = planner.find("sourceAutoActive.store(vpvSettings.sourceResolution == \"auto\"");
-			const size_t autoIf = store == npos ? npos : planner.find("if (vpvSettings.sourceResolution == \"auto\")", store);
-			size_t aOpen = 0, aClose = 0;
-			Assert::IsTrue(BlockAfter(planner, autoIf, aOpen, aClose), L"the render stores sourceAutoActive, then branches on auto");
-			Assert::IsTrue(planner.substr(store, autoIf - store).find("return") == npos, L"no return between the flag and the auto branch");
-			const size_t factors = planner.find("sourceMonitor.AutoFactors(", aOpen);
-			Assert::IsTrue(factors < aClose, L"the auto render calls AutoFactors (the consumer) inside the auto branch");
+			Assert::IsFalse(SourceResolution::ShouldCollectSourceAhead(true, false, true, 4),
+				L"count == cap (4) must stop collecting");
+			Assert::IsFalse(SourceResolution::ShouldCollectSourceAhead(true, false, true, 5),
+				L"count > cap must not collect");
 		}
 
 		// X3 (preflight fix; compile-RED at 7f7640ac0: DiscontinuityWithWindowForTest does not exist; on the old reader the walk in

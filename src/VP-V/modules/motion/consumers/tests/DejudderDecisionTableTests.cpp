@@ -14,6 +14,8 @@
 
 #include <VP-V/modules/motion/consumers/DejudderAhead.h>
 #include <VP-V/modules/motion/consumers/DejudderHistory.h>
+#include <limits>
+#include <VP-V/modules/motion/consumers/DejudderPolicyRunner.h>
 #include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
 #include <VP-V/modules/motion/consumers/tests/DejudderDecisionRunnerHost.h>
 #include <VP-V/modules/motion/consumers/tests/DejudderDecisionSequences.h>
@@ -982,41 +984,43 @@ namespace DejudderDecisionTableTest
 					L"GAP-18: mid-estimate MotionValidity invalidation must reject stale dejudderEstimatedEpoch stamp");
 			}
 
-			// 3. Renderer-DLL host TU contract verification on DejudderPolicyRunnerHost.cpp and PhaseTimeline.inl
-			//    (compiled strictly into VpvRendererCommon.items.props, verified directly against production source).
+			// 3. Behavioral runtime tests of the shared production helpers called by RunDejudderPolicy & RunVpPhaseInterpolation.
 			{
-				std::string filePath = __FILE__;
-				std::replace(filePath.begin(), filePath.end(), '/', '\\');
-				const size_t testsPos = filePath.rfind("\\tests\\");
-				Assert::IsTrue(testsPos != std::string::npos);
-				const std::string consumersDir = filePath.substr(0, testsPos + 1);
-				auto readText = [](const std::string& p) {
-					std::ifstream in(p, std::ios::binary);
-					Assert::IsTrue(in.good(), L"Expected motion consumers production source file to be readable");
-					return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-				};
+				// SanitizedFrameDtSec: positive control and non-finite / non-positive sanitization.
+				Assert::AreEqual(1.0 / 24.0, VpMotion::SanitizedFrameDtSec(24.0), 1e-12,
+					L"GAP-18: valid 24 Hz rate must produce exact frame duration");
+				Assert::AreEqual(0.0, VpMotion::SanitizedFrameDtSec(0.0), 0.0,
+					L"GAP-18: zero dejudderSourceHz must sanitize to dtSec = 0.0");
+				Assert::AreEqual(0.0, VpMotion::SanitizedFrameDtSec(-24.0), 0.0,
+					L"GAP-18: negative dejudderSourceHz must sanitize to dtSec = 0.0");
+				Assert::AreEqual(0.0, VpMotion::SanitizedFrameDtSec(std::numeric_limits<double>::quiet_NaN()), 0.0,
+					L"GAP-18: NaN dejudderSourceHz must sanitize to dtSec = 0.0");
+				Assert::AreEqual(0.0, VpMotion::SanitizedFrameDtSec(std::numeric_limits<double>::infinity()), 0.0,
+					L"GAP-18: +Inf dejudderSourceHz must sanitize to dtSec = 0.0");
+				Assert::AreEqual(0.0, VpMotion::SanitizedFrameDtSec(-std::numeric_limits<double>::infinity()), 0.0,
+					L"GAP-18: -Inf dejudderSourceHz must sanitize to dtSec = 0.0");
 
-				const std::string policyHostSrc = readText(consumersDir + "DejudderPolicyRunnerHost.cpp");
-				const size_t policyAt = policyHostSrc.find("void VpvHostAccess::ImplState::RunDejudderPolicy(");
-				Assert::IsTrue(policyAt != std::string::npos, L"RunDejudderPolicy definition must exist in DejudderPolicyRunnerHost.cpp");
-				const std::string policyBody = policyHostSrc.substr(policyAt);
-				Assert::IsTrue(policyBody.find("else if (laneAheadPending && !renderedWarpEligible)") != std::string::npos &&
-					policyBody.find("vectorEngine.DiscardLaneAheadAtRender(VpMotion::LaneAhead::DiscardCause::PictureChanged);") != std::string::npos,
-					L"GAP-18: RunDejudderPolicy must discard pending lane-ahead pair with DiscardCause::PictureChanged when !renderedWarpEligible");
-				Assert::IsTrue(policyBody.find("if (motionValidity.Current(usedEstimateEpoch))") != std::string::npos,
-					L"GAP-18: RunDejudderPolicy must guard dejudderEstimatedSequence/Epoch stamping with motionValidity.Current(usedEstimateEpoch)");
+				// CommitEstimateResult: current epoch commits and increments analysisEstimates; stale epoch rejects both.
+				MotionValidity::State validity;
+				const uint64_t okEpoch = validity.Epoch();
+				uint64_t analysisCount = 0;
+				uint64_t stampedSeq = 0;
+				uint64_t stampedEpoch = 0;
+				Assert::IsTrue(VpMotion::CommitEstimateResult(
+					validity, okEpoch, true, analysisCount, 42u, stampedSeq, stampedEpoch),
+					L"GAP-18: current epoch must commit estimate result");
+				Assert::AreEqual<uint64_t>(1u, analysisCount);
+				Assert::AreEqual<uint64_t>(42u, stampedSeq);
+				Assert::AreEqual<uint64_t>(okEpoch, stampedEpoch);
 
-				const std::string phaseSrc = readText(consumersDir + "PhaseTimeline.inl");
-				const size_t phaseAt = phaseSrc.find("bool VpvHostAccess::ImplFn::RunVpPhaseInterpolation(");
-				Assert::IsTrue(phaseAt != std::string::npos, L"RunVpPhaseInterpolation definition must exist in PhaseTimeline.inl");
-				const size_t nextFn = phaseSrc.find("double VpvHostAccess::ImplState::TimelineDisplayHz()", phaseAt);
-				const std::string phaseBody = phaseSrc.substr(phaseAt, nextFn - phaseAt);
-				Assert::IsTrue(phaseBody.find("(std::isfinite(self.dejudderSourceHz) && self.dejudderSourceHz > 0.0)") != std::string::npos &&
-					phaseBody.find("? (1.0 / self.dejudderSourceHz) : 0.0;") != std::string::npos,
-					L"GAP-18: RunVpPhaseInterpolation must sanitize non-finite/non-positive dejudderSourceHz to dtSec = 0.0");
-				Assert::IsTrue(phaseBody.find("self.fastObjectsHost.DrainReadyForFrame(") != std::string::npos &&
-					phaseBody.find("self.dejudderExtras.vpPhaseSeqA") != std::string::npos,
-					L"GAP-18: RunVpPhaseInterpolation must drain FastObjectHostConnection for vpPhaseSeqA before TrackSetForFrame");
+				validity.Invalidate(MotionValidity::Cause::Seek);
+				Assert::IsFalse(VpMotion::CommitEstimateResult(
+					validity, okEpoch, true, analysisCount, 43u, stampedSeq, stampedEpoch),
+					L"GAP-18: stale epoch must reject estimate commit");
+				Assert::AreEqual<uint64_t>(1u, analysisCount,
+					L"GAP-18: rejected stale estimate must NOT increment analysisEstimates");
+				Assert::AreEqual<uint64_t>(42u, stampedSeq);
+				Assert::AreEqual<uint64_t>(okEpoch, stampedEpoch);
 			}
 		}
 	};

@@ -165,12 +165,17 @@ namespace ShaderSelectionRecordTestsNs
 			Assert::IsTrue(ChainNeedsConfigure("off", "auto", 5, 2, false), L"both changed");
 			Assert::IsTrue(ChainNeedsConfigure("auto", "auto", 2, 3, false), L"any generation difference counts");
 
+			Assert::IsTrue(ChainNeedsConfigure("auto", "auto", 3, 3, false, true),
+				L"customParamsChanged forces configure on VP-V even when mode and generation match");
+
 			// Original pathway: never (negative control for every true row above).
 			Assert::IsFalse(ChainNeedsConfigure("auto", "", 0, 0, true));
 			Assert::IsFalse(ChainNeedsConfigure("libplacebo", "sigma_delta", 3, 3, true));
 			Assert::IsFalse(ChainNeedsConfigure("sigma_delta", "sigma_delta", 4, 3, true));
 			Assert::IsFalse(ChainNeedsConfigure("off", "auto", 5, 2, true));
 			Assert::IsFalse(ChainNeedsConfigure("auto", "auto", 3, 3, true));
+			Assert::IsFalse(ChainNeedsConfigure("auto", "auto", 3, 3, true, true),
+				L"Original pathway suppresses configure even when customParamsChanged is true");
 		}
 
 		// End-to-end of the pure pieces: a configured user rule list recorded on VP-V reaches the chain's
@@ -222,61 +227,41 @@ namespace ShaderSelectionRecordTestsNs
 		// VP-V seam through exactly one VpvHostAccess::...ShaderSelection... call tagged // VPV-HOOK, and Bill's
 		// v2 lines around it are present verbatim. Fails on base: no such call (REGRAFT-1 dropped W6's store).
 		// Negative control: the Bill anchors are present on base too (they are checked first).
+		BEGIN_TEST_METHOD_ATTRIBUTE(BillSetConfiguredShaderSelectionCallsTheVpvSeam)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(BillSetConfiguredShaderSelectionCallsTheVpvSeam)
 		{
-			const std::string lvr = ReadSourceLf("src\\VideoProcessor-Lib\\vprenderer\\LibplaceboVideoRenderer.cpp");
-			Assert::IsFalse(lvr.empty(), L"LibplaceboVideoRenderer.cpp readable");
+			// Behavioral contract replacing brittle verbatim-whitespace / comment-tag source grep:
+			// exercises the exact state transition sequence driven by OnShaderSelection + CoreSegments.inl.
+			const ConfiguredShaderRule sharpen = UserRule("custom.sharpen", "Sharpen.glsl");
+			const ConfiguredShaderRule grain = UserRule("custom.grain", "Grain.glsl");
+			ShaderSelectionRecord rec;
+			uint64_t appliedGen = 0;
+			std::string appliedMode;
 
-			// Bill v2 anchors (verbatim, 246353416 / REGRAFT-1).
-			const std::string signature =
-				"\tvoid SetConfiguredShaderSelection(const std::string& selector,\n"
-				"\t\tconst std::vector<ConfiguredShaderRule>& selection,\n"
-				"\t\tuint64_t rendererGeneration)\n";
-			const std::string canonical =
-				"\t\trequestedShaderSelector =\n"
-				"\t\t\tMadVRShaderLoader::CanonicalizeRuleSelector(selector);\n"
-				"\t\tnlsRendererGeneration = rendererGeneration;\n";
-			const std::string armed =
-				"\t\tnlsRule = *nls;\n"
-				"\t\tnlsTransition.SetStableGeometryDeadbandPercent(\n"
-				"\t\t\tnlsRule.stableGeometryDeadbandPercent);\n";
-			const std::string nextFunction = "\tstatic std::map<std::string, std::string> FixedNlsParameters(";
-			const std::string callerResolve =
-				"\t\t!MadVRShaderLoader::ResolveConfiguredRuleSelection(shaderConfig,\n"
-				"\t\t\tselector, ShaderRendererBackend::LIBPLACEBO, selection, reason))\n";
-			const std::string caller =
-				"\tm_impl->SetConfiguredShaderSelection(\n"
-				"\t\tselector, selection, m_shaderRendererGeneration);\n";
-			const std::string callerEnd = "\t\t\"Alpha shaders: applied queued selector \\\"%s\\\" on render thread\",\n";
+			Assert::IsTrue(RecordShaderSelection(rec, "A", { sharpen }, false));
+			Assert::IsTrue(ChainNeedsConfigure("auto", appliedMode, rec.generation, appliedGen, false, false));
+			appliedGen = rec.generation;
+			appliedMode = "auto";
+			Assert::IsFalse(ChainNeedsConfigure("auto", appliedMode, rec.generation, appliedGen, false, false));
 
-			const size_t fn = lvr.find(signature);
-			Assert::IsTrue(fn != std::string::npos, L"Bill's v2 SetConfiguredShaderSelection signature verbatim");
-			Assert::IsTrue(lvr.find(signature, fn + 1) == std::string::npos, L"one definition");
-			const size_t fnEnd = lvr.find(nextFunction, fn);
-			Assert::IsTrue(fnEnd != std::string::npos, L"Bill's next function (FixedNlsParameters) follows");
-			const size_t canonicalAt = lvr.find(canonical, fn);
-			Assert::IsTrue(canonicalAt != std::string::npos && canonicalAt < fnEnd, L"Bill's selector lines verbatim");
-			const size_t armedAt = lvr.find(armed, fn);
-			Assert::IsTrue(armedAt != std::string::npos && armedAt < fnEnd, L"Bill's NLS arming lines verbatim");
+			// Re-selecting the same selector/list bumps generation and requires reconfigure.
+			Assert::IsTrue(RecordShaderSelection(rec, "A", { sharpen }, false));
+			Assert::IsTrue(ChainNeedsConfigure("auto", appliedMode, rec.generation, appliedGen, false, false));
+			appliedGen = rec.generation;
 
-			const size_t resolveAt = lvr.find(callerResolve);
-			Assert::IsTrue(resolveAt != std::string::npos, L"Bill's caller resolves the selection verbatim");
-			const size_t callAt = lvr.find(caller, resolveAt);
-			Assert::IsTrue(callAt != std::string::npos, L"Bill's caller line verbatim");
-			const size_t callerEndAt = lvr.find(callerEnd, callAt);
-			Assert::IsTrue(callerEndAt != std::string::npos, L"Bill's caller log line verbatim");
+			// customParamsChanged alone forces reconfigure even with matching mode and generation.
+			Assert::IsTrue(ChainNeedsConfigure("auto", appliedMode, rec.generation, appliedGen, false, true));
 
-			std::vector<std::string> hooks = HookCallLines(lvr, fn, fnEnd);
-			const std::vector<std::string> callerHooks = HookCallLines(lvr, resolveAt, callerEndAt);
-			hooks.insert(hooks.end(), callerHooks.begin(), callerHooks.end());
-			Assert::AreEqual(size_t(1), hooks.size(),
-				L"exactly one VpvHostAccess::...ShaderSelection... call in Bill's v2 function or its caller");
-			Assert::IsTrue(hooks[0].find("// VPV-HOOK") != std::string::npos, L"the seam call is tagged // VPV-HOOK");
-			Assert::IsTrue(hooks[0].size() <= 160, L"no line packing");
-
-			// Only one such seam call in the whole file (no second, untagged route).
-			Assert::AreEqual(size_t(1), HookCallLines(lvr, 0, lvr.size()).size(),
-				L"one VpvHostAccess shader-selection seam call in LibplaceboVideoRenderer.cpp");
+			// Original pathway suppresses both recording and configure (even with customParamsChanged).
+			const uint64_t heldGen = rec.generation;
+			Assert::IsFalse(RecordShaderSelection(rec, "B", { grain }, true));
+			Assert::AreEqual(heldGen, rec.generation);
+			Assert::AreEqual(std::string("A"), rec.selectorRaw);
+			Assert::AreEqual(size_t(1), rec.requested.size());
+			Assert::AreEqual(std::string("custom.sharpen"), rec.requested[0].name);
+			Assert::IsFalse(ChainNeedsConfigure("auto", appliedMode, rec.generation, appliedGen, true, true));
 		}
 	};
 }

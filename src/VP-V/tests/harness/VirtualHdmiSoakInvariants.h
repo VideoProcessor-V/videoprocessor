@@ -2324,6 +2324,19 @@ namespace SoakInvariants
 	// the caller has no ceiling of its own and only needs the stall/availability verdict and the fresh median).
 	// Precedence: NoSamples > CounterUnavailable > Stall > Latency. A stale sample is never a latency verdict and
 	// never enters freshMedianMs.
+	// Steady-state queue latency tolerance (ms) for 60 Hz Windows present loop:
+	//   - up to 1.0 * tFrameMs covers in-flight render + DXGI Present wait / phase quantization;
+	//   - +6.0 ms covers Windows high-res timer/scheduler jitter (~2-4 ms) plus integer 17 ms harness
+	//     pacing drift (+0.317 ms/frame vs 16.6833 ms @ 59.94 Hz).
+	// At 59.94 Hz (tFrameMs = 16.6833 ms): 22.6833 ms (tightened ~31% from legacy 1.5 * tFrameMs + 8.0 = 33.025 ms).
+	constexpr double kSteadyQueueMaxInFlightFrames = 1.0;
+	constexpr double kSteadyQueueJitterAndPacingSlackMs = 6.0;
+
+	inline double SteadyQueueLatencyToleranceMs(double tFrameMs) noexcept
+	{
+		return kSteadyQueueMaxInFlightFrames * tFrameMs + kSteadyQueueJitterAndPacingSlackMs;
+	}
+
 	inline LatencyGaugeVerdict EvaluateLatencyGaugeSamples(const std::vector<LatencyGaugeSample>& samples,
 		double maxMedianMs, const std::string& label)
 	{

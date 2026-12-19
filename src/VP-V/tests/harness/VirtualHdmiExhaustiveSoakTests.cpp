@@ -3382,7 +3382,7 @@ namespace VideoProcessorTest
 					const double tFrameMs = 1000.0 * 1001.0 / 60000.0;
 					const double medLat = ComputeTimingStats(latMs).p50;
 					const double expectedQueueMs = ComputeTimingStats(qDepth).p50 * tFrameMs;
-					Assert::IsTrue(std::fabs(medLat - expectedQueueMs) <= 1.5 * tFrameMs + 8.0,
+					Assert::IsTrue(std::fabs(medLat - expectedQueueMs) <= SteadyQueueLatencyToleranceMs(tFrameMs),
 						WideOf("Phase 12a A1 ExitLatencyMs mismatch (median=" + std::to_string(medLat) +
 							" ms vs expectedQueue=" + std::to_string(expectedQueueMs) + " ms)").c_str());
 				}
@@ -3463,7 +3463,7 @@ namespace VideoProcessorTest
 				const double tFrameMs = 1000.0 * 1001.0 / 60000.0;
 				const double preLatMed = ComputeTimingStats(preLat).p50;
 				const double postLatMed = ComputeTimingStats(postLat).p50;
-				Assert::IsTrue(postLatMed <= preLatMed + 1.5 * tFrameMs + 8.0,
+				Assert::IsTrue(postLatMed <= preLatMed + SteadyQueueLatencyToleranceMs(tFrameMs),
 					WideOf("Phase 12a A2 (M3): post-recovery latency did not recover to pre-overload baseline (" +
 						std::to_string(postLatMed) + " ms vs pre " + std::to_string(preLatMed) + " ms)").c_str());
 				for (const std::string& cap : legA2.captureJsons)
@@ -3679,7 +3679,7 @@ namespace VideoProcessorTest
 					const double tFrameMs = 1000.0 * 1001.0 / 60000.0;
 					const double medLat = ComputeTimingStats(lMs).p50;
 					const double expectedQueueMs = ComputeTimingStats(qDepth).p50 * tFrameMs;
-					Assert::IsTrue(std::fabs(medLat - expectedQueueMs) <= 1.5 * tFrameMs + 8.0,
+					Assert::IsTrue(std::fabs(medLat - expectedQueueMs) <= SteadyQueueLatencyToleranceMs(tFrameMs),
 						WideOf("Phase 12b B1 ExitLatencyMs mismatch (median=" + std::to_string(medLat) +
 							" ms vs expectedQueue=" + std::to_string(expectedQueueMs) + " ms)").c_str());
 				}
@@ -3758,7 +3758,7 @@ namespace VideoProcessorTest
 				const double tFrameMs = 1000.0 * 1001.0 / 60000.0;
 				const double preLatMed = ComputeTimingStats(preLat).p50;
 				const double postLatMed = ComputeTimingStats(postLat).p50;
-				Assert::IsTrue(postLatMed <= preLatMed + 1.5 * tFrameMs + 8.0,
+				Assert::IsTrue(postLatMed <= preLatMed + SteadyQueueLatencyToleranceMs(tFrameMs),
 					WideOf("Phase 12b B2 (M3): post-recovery latency did not recover to pre-overload baseline (" +
 						std::to_string(postLatMed) + " ms vs pre " + std::to_string(preLatMed) + " ms)").c_str());
 				for (const std::string& cap : legB2.captureJsons)

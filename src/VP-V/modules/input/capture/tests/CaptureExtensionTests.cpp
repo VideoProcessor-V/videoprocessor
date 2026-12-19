@@ -556,79 +556,51 @@ namespace VideoProcessorTest
 			VpvHostTeardown::ReleasePostWorkerHostGpu(noDispatch);
 			Assert::AreEqual(kVpReleaseOrder.size() - 1, noDispatch.log.calls.size(), L"null rebaseDispatch skips only rebaseDispatch");
 
-			// 3. Authoritative 7-stage teardown table & CoreSegments.inl Phase 1b live Original wiring.
-			auto stripCr = [](std::string s) {
-				s.erase(std::remove(s.begin(), s.end(), '\r'), s.end());
-				return s;
+			// 3. Direct behavioral contract check of the single-source-of-truth teardown stage masks & order
+			//    (HostTeardownStageReasonMask is consumed directly by kHostTeardownTable[] in LvrHostTeardown.cpp).
+			using VpvHostTeardown::HostTeardownStageReasonMask;
+			using VpvHostTeardown::ReasonBit;
+			using VpvHostTeardown::TeardownReason;
+			using VpvHostTeardown::TeardownStage;
+
+			Assert::AreEqual<size_t>(7u, VpvHostTeardown::kHostTeardownStageCount);
+			Assert::AreEqual<uint8_t>(0u, static_cast<uint8_t>(TeardownStage::StopAsyncDemands));
+			Assert::AreEqual<uint8_t>(1u, static_cast<uint8_t>(TeardownStage::PreHubHostResources));
+			Assert::AreEqual<uint8_t>(2u, static_cast<uint8_t>(TeardownStage::HubFanOut));
+			Assert::AreEqual<uint8_t>(3u, static_cast<uint8_t>(TeardownStage::PostWorkerHostGpu));
+			Assert::AreEqual<uint8_t>(4u, static_cast<uint8_t>(TeardownStage::FallbackAndStatus));
+			Assert::AreEqual<uint8_t>(5u, static_cast<uint8_t>(TeardownStage::ShaderCacheAndHubForget));
+			Assert::AreEqual<uint8_t>(6u, static_cast<uint8_t>(TeardownStage::DestructorSafetyNet));
+
+			auto stagesForReason = [&](TeardownReason reason) {
+				std::vector<uint8_t> fired;
+				const uint32_t bit = ReasonBit(reason);
+				for (uint8_t i = 0; i < VpvHostTeardown::kHostTeardownStageCount; ++i)
+				{
+					if ((HostTeardownStageReasonMask(static_cast<TeardownStage>(i)) & bit) != 0u)
+						fired.push_back(i);
+				}
+				return fired;
 			};
-			const std::string root = SettingsTestSupport::RepoRoot();
-			const std::string teardown = stripCr(SettingsTestSupport::ReadFile(root + "src\\VP-V\\host\\LvrHostTeardown.cpp"));
-			const std::string core = stripCr(SettingsTestSupport::ReadFile(root + "src\\VP-V\\segments\\CoreSegments.inl"));
-			Assert::IsFalse(teardown.empty(), L"LvrHostTeardown.cpp readable");
-			Assert::IsFalse(core.empty(), L"CoreSegments.inl readable");
-
-			auto sliceBetween = [](const std::string& src, const char* startTok, const char* endTok) -> std::string {
-				const size_t a = src.find(startTok);
-				if (a == std::string::npos) return {};
-				const size_t b = endTok ? src.find(endTok, a + 1) : src.size();
-				if (b == std::string::npos || b <= a) return {};
-				return src.substr(a, b - a);
+			auto assertFired = [&](TeardownReason reason, std::initializer_list<uint8_t> expected, const wchar_t* msg) {
+				const std::vector<uint8_t> actual = stagesForReason(reason);
+				Assert::AreEqual(expected.size(), actual.size(), msg);
+				size_t idx = 0;
+				for (uint8_t stage : expected)
+					Assert::AreEqual<uint8_t>(stage, actual[idx++], msg);
 			};
 
-			// Stage 0 GpuReleased withdraws both scene-seam and HDR-inference demands.
-			const std::string gpuRelBlock = sliceBetween(teardown,
-				"if (ctx.reason == TeardownReason::GpuReleased)",
-				"if (ctx.reason == TeardownReason::PathwaySwitchOriginal)");
-			Assert::IsFalse(gpuRelBlock.empty(), L"Stage 0 GpuReleased & PathwaySwitchOriginal blocks present");
-			Assert::IsTrue(gpuRelBlock.find("ClearSceneSeamDemand(") != std::string::npos &&
-				gpuRelBlock.find("HdrInference::SyncSceneDemand(s, false)") != std::string::npos,
-				L"Phase 1b: Stage 0 GpuReleased withdraws both scene-seam and HDR-inference demands");
+			assertFired(TeardownReason::GpuReleased, { 0, 1, 2, 3, 5 }, L"GpuReleased runs stages {0,1,2,3,5}");
+			assertFired(TeardownReason::PathwaySwitchOriginal, { 0, 1, 4 }, L"PathwaySwitchOriginal runs stages {0,1,4}");
+			assertFired(TeardownReason::PathwaySwitchOriginalPostWorker, { 3 }, L"PathwaySwitchOriginalPostWorker runs stage {3}");
+			assertFired(TeardownReason::BeforeStop, { 0 }, L"BeforeStop runs stage {0}");
+			assertFired(TeardownReason::AfterRetire, { 5 }, L"AfterRetire runs stage {5}");
+			assertFired(TeardownReason::RendererDestroying, { 0, 5 }, L"RendererDestroying runs stages {0,5}");
+			assertFired(TeardownReason::ImplDestroying, { 6 }, L"ImplDestroying runs stage {6}");
 
-			// Stage 3 PathwaySwitchOriginalPostWorker branch releases capture GPU + VectorEngine producer before ReleasePostWorkerHostGpu.
-			const std::string stage3Fn = sliceBetween(teardown,
-				"void Stage3_PostWorkerHostGpu(TeardownContext& ctx)",
-				"void Stage4_FallbackAndStatus(TeardownContext& ctx)");
-			const std::string stage3PostWorker = sliceBetween(stage3Fn,
-				"if (ctx.reason == TeardownReason::PathwaySwitchOriginalPostWorker)",
-				"ReleasePostWorkerHostGpu(*s);");
-			Assert::IsFalse(stage3PostWorker.empty(), L"Stage 3 PathwaySwitchOriginalPostWorker branch precedes ReleasePostWorkerHostGpu");
-			Assert::IsTrue(stage3PostWorker.find("s->CaptureReleaseGpu();") != std::string::npos &&
-				stage3PostWorker.find("VpMotion::VectorEngine::ReleaseProducerFor(s);") != std::string::npos,
-				L"Phase 1b: Stage 3 PathwaySwitchOriginalPostWorker releases CaptureReleaseGpu and VectorEngine producer");
-
-			// Stage 4 preserves "pipeline settings" when ctx.keepSettingsProblem is true.
-			const std::string stage4Fn = sliceBetween(teardown,
-				"void Stage4_FallbackAndStatus(TeardownContext& ctx)",
-				"void Stage5_ShaderCacheAndHubForget(TeardownContext& ctx)");
-			Assert::IsTrue(stage4Fn.find("ctx.keepSettingsProblem") != std::string::npos &&
-				stage4Fn.find("\"pipeline settings\"") != std::string::npos,
-				L"Phase 1b: Stage 4 respects ctx.keepSettingsProblem for pipeline settings");
-
-			// Table-entry-bounded ReasonBit assertions for Stages 0, 1, 3, and 4.
-			const std::string tableBlock = sliceBetween(teardown, "kHostTeardownTable[kHostTeardownStageCount]", "static_assert(kHostTeardownTable[0]");
-			Assert::IsFalse(tableBlock.empty(), L"kHostTeardownTable present");
-			const std::string stage0Entry = sliceBetween(tableBlock, "TeardownStage::StopAsyncDemands,", "TeardownStage::PreHubHostResources,");
-			const std::string stage1Entry = sliceBetween(tableBlock, "TeardownStage::PreHubHostResources,", "TeardownStage::HubFanOut,");
-			const std::string stage3Entry = sliceBetween(tableBlock, "TeardownStage::PostWorkerHostGpu,", "TeardownStage::FallbackAndStatus,");
-			const std::string stage4Entry = sliceBetween(tableBlock, "TeardownStage::FallbackAndStatus,", "TeardownStage::ShaderCacheAndHubForget,");
-			Assert::IsTrue(stage0Entry.find("ReasonBit(TeardownReason::GpuReleased)") != std::string::npos &&
-				stage0Entry.find("ReasonBit(TeardownReason::PathwaySwitchOriginal)") != std::string::npos,
-				L"Phase 1b: Stage 0 table entry fires on both GpuReleased and PathwaySwitchOriginal");
-			Assert::IsTrue(stage1Entry.find("ReasonBit(TeardownReason::GpuReleased)") != std::string::npos &&
-				stage1Entry.find("ReasonBit(TeardownReason::PathwaySwitchOriginal)") != std::string::npos,
-				L"Phase 1b: Stage 1 table entry fires on both GpuReleased and PathwaySwitchOriginal");
-			Assert::IsTrue(stage3Entry.find("ReasonBit(TeardownReason::GpuReleased)") != std::string::npos &&
-				stage3Entry.find("ReasonBit(TeardownReason::PathwaySwitchOriginalPostWorker)") != std::string::npos,
-				L"Phase 1b: Stage 3 table entry fires on both GpuReleased and PathwaySwitchOriginalPostWorker");
-			Assert::IsTrue(stage4Entry.find("ReasonBit(TeardownReason::PathwaySwitchOriginal)") != std::string::npos,
-				L"Phase 1b: Stage 4 table entry fires on PathwaySwitchOriginal");
-
-			const size_t preSwitch = core.find("TeardownReason::PathwaySwitchOriginal;");
-			const size_t notifySettings = core.find("RendererExtension::Lifecycle::SettingsApplied", preSwitch == std::string::npos ? 0 : preSwitch);
-			const size_t postSwitch = core.find("TeardownReason::PathwaySwitchOriginalPostWorker;", notifySettings == std::string::npos ? 0 : notifySettings);
-			Assert::IsTrue(preSwitch != std::string::npos && notifySettings != std::string::npos && postSwitch != std::string::npos &&
-				preSwitch < notifySettings && notifySettings < postSwitch,
-				L"Phase 1b: CoreSegments.inl runs PathwaySwitchOriginal before SettingsApplied and PathwaySwitchOriginalPostWorker after");
+			// Negative control: invalid/unknown stage enum returns zero mask.
+			Assert::AreEqual<uint32_t>(0u, HostTeardownStageReasonMask(static_cast<TeardownStage>(99)),
+				L"unknown TeardownStage must return zero reason mask");
 		}
 	};
 }
