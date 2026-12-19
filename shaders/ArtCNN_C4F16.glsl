@@ -1,5 +1,5 @@
-// VideoProcessor modification (2026-10-09): every WHEN directive below tests the
-// height ratio only. Upstream requires a 1.3x enlargement on BOTH axes; with
+// VideoProcessor modification (2026-10-09): every WHEN directive below tests
+// whether either axis > 1.3x while both axes are strictly enlarging (> 1.0x). Upstream requires a 1.3x enlargement on BOTH axes; with
 // the 1.33x anamorphic lens VP compresses the picture horizontally, so a
 // 1080p 16:9 source is enlarged ~1.48x vertically but only ~1.11x
 // horizontally and the upstream rule would never engage. Original rule:

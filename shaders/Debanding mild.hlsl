@@ -62,7 +62,7 @@ float4 main(float2 texcoord : TEXCOORD0) : COLOR
 {
 	float h;
 	// Initialize the PRNG by hashing the position + a random uniform
-	float3 m = float3(texcoord, clock * 0.0002) + 1.0;
+	float3 m = float3(texcoord, frac(clock * 0.0002)) + 1.0;
 	h = permute(permute(permute(m.x) + m.y) + m.z);
 
 	// Sample the source pixel
@@ -76,7 +76,8 @@ float4 main(float2 texcoord : TEXCOORD0) : COLOR
 		// Sample the average pixel and use it instead of the original if the difference is below the given threshold
 		avg = average(s0, texcoord, i * Range, h);
 		diff = abs(col - avg);
-		col = lerp(avg, col, diff > Threshold * 0.00006103515625 * i);
+		float maxDiff = max(diff.r, max(diff.g, diff.b));
+		col = (maxDiff > Threshold * 0.00006103515625 * i) ? col : avg;
 	}
 
 	if (Grain > 0.0) {

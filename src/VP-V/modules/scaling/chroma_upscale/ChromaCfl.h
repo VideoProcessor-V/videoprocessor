@@ -325,8 +325,9 @@ namespace ChromaUpscale
 
 		// B + C
 		const Plane ylo = TentAtSites(yc, cr.x0, cr.y0, cr.W(), cr.H(), fx, fy, shiftX, shiftY, lr.x0, lr.y0);
+		const int safeBits = (colorDepth >= 1 && colorDepth <= 16) ? colorDepth : 10;
 		double peak = 1.0;
-		for (int i = 0; i < colorDepth; ++i) peak *= 2.0;
+		for (int i = 0; i < safeBits; ++i) peak *= 2.0;
 		const double eps = (p.epsFrac * (peak - 1.0)) * (p.epsFrac * (peak - 1.0));
 		const double eps1 = (0.001 * (peak - 1.0)) * (0.001 * (peak - 1.0));
 		const Regression rB = Regress(ylo, ccB, p.radius, eps, p.clampR, eps1), rR = Regress(ylo, ccR, p.radius, eps, p.clampR, eps1);

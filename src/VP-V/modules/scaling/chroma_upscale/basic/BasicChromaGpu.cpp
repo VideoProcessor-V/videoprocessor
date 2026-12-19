@@ -59,6 +59,7 @@ namespace BasicChroma
 			}
 			m_ownerGpu = gpu;
 			if (!VpvGpu::Ensure(gpu, m_out, g.lumaW, g.lumaH, fmt, true)) return fail("no storage texture for the output");
+			if (src == m_out) return fail("source and destination texture alias");
 			// MV7: the kept output texture is declared to the governor with its real size (inert: no call site makes it yet).
 			const uint64_t held = VpSkeleton::TexBytesOf(m_out);
 			if (held != m_declared)   // Apply is per frame: the registry is touched only when the texture size moved

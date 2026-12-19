@@ -1145,7 +1145,8 @@ if (gv_li == 0u)
 								else
 								{
 									// Non-adjacent sequence gap invalidates saved D_{t-1} and L1 history before temporal compute.
-									if (rt->hasLastComputedSeq && req.seq != rt->lastComputedSeq + 1u)
+									// Preserve history across VSync repeat retries (req.seq == rt->lastComputedSeq).
+									if (rt->hasLastComputedSeq && req.seq != rt->lastComputedSeq && req.seq != rt->lastComputedSeq + 1u)
 										rt->estimator.Forget();
 									TemporalInput tin;
 									tin.curSplit = gs;

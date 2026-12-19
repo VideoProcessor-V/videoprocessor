@@ -756,13 +756,16 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			}
 
 			// --- Headers & dynamic uniforms (GEM-076: per-frame geometry/crop/siting/eps/scale are pl_shader_var uniforms) ---
+			const int safeBits = (params.colorDepth >= 1 && params.colorDepth <= 16) ? params.colorDepth : 10;
 			double peak = 1.0;
-			for (int i = 0; i < params.colorDepth; ++i) peak *= 2.0;
+			for (int i = 0; i < safeBits; ++i) peak *= 2.0;
 			const double eps = (params.cfl.epsFrac * (peak - 1.0)) * (params.cfl.epsFrac * (peak - 1.0));
 			const double eps1 = (0.001 * (peak - 1.0)) * (0.001 * (peak - 1.0));
-			const int stHalo = (std::max)(1, (std::max)(params.cfl.radius, params.cfl.clampR));
+			// D3D11 CS 5.0 LDS limit is 32,768 B; avgShmem holds 5 floats (20 B) per tile texel.
+			constexpr int kMaxHaloCs50 = 12; // floor((sqrt(32768 / 20) - 16) / 2) = 12 -> 40*40*20 = 32,000 B
+			const int stHalo = (std::min)(kMaxHaloCs50, (std::max)(1, (std::max)(params.cfl.radius, params.cfl.clampR)));
 			const int stTile = kWg + 2 * stHalo;
-			const int avgHalo = (std::max)(1, params.cfl.radius);
+			const int avgHalo = (std::min)(kMaxHaloCs50, (std::max)(1, params.cfl.radius));
 			const int avgTile = kWg + 2 * avgHalo;
 			const int upTileW = UpTileDim(fx);
 			const int upTileH = UpTileDim(fy);

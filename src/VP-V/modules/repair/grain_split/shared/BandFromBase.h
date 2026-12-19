@@ -67,7 +67,7 @@ namespace BandFromBase
 	}
 
 	// The half-resolution sigma of a full-resolution split.
-	inline double HalfSigma(double sigma) { return std::sqrt(sigma * sigma - 0.25) / 2.0; }
+	inline double HalfSigma(double sigma) { const double inner = sigma * sigma - 0.25; return (std::isfinite(inner) && inner > 0.0) ? std::sqrt(inner) / 2.0 : 0.0; }
 
 	// The band sigma table (px at <= 2160 lines; every caller multiplies by its own scale). The single owner of these
 	// values: repair.grain_split's Params defaults, texture_restore's kSigma1/2/3, detail_pulse's kSigmaFine and the
@@ -132,7 +132,7 @@ namespace BandFromBase
 	// then columns down). sigma <= 0 returns the input.
 	inline std::vector<double> Blur(const std::vector<double>& in, int w, int h, double sigma)
 	{
-		if (!(sigma > 0.0)) return in;
+		if (!std::isfinite(sigma) || !(sigma > 0.0)) return in;
 		VPV_COMPUTE_ONCE("U2", ::ComputeOnce::Variant(w, h, static_cast<int64_t>(sigma * 1024.0)));
 		const int r = Radius(sigma, 3.0, true, 0.0);
 		std::vector<double> k(static_cast<size_t>(2 * r + 1));

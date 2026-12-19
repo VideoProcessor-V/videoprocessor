@@ -991,6 +991,10 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 						polarSrc.tex = polarClampSrc[slot][plane];
 						usedPolarClamp = true;
 					}
+					else
+					{
+						AppendNote(note, "plane " + std::to_string(plane) + ": polar active-crop clamp unavailable (bars may ring)");
+					}
 				}
 			}
 			pl_tex outTex = nullptr;

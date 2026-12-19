@@ -80,6 +80,11 @@ namespace ScalerPass
 				// Normalise the truncated kernel first (its taps do not sum to 1), then round; only the true rounding remainder
 				// (a few units of 1/16384) goes to the largest tap.
 				int sum = 0, best = 0;
+				if (!(dsum > 0.0) || !std::isfinite(dsum))
+				{
+					if (t.taps > 0) t.w[p][t.taps / 2] = kWeightOne;
+					continue;
+				}
 				for (int k = 0; k < t.taps; ++k)
 				{
 					t.w[p][k] = static_cast<int>(std::floor(raw[k] / dsum * kWeightOne + 0.5));
@@ -111,9 +116,9 @@ namespace ScalerPass
 		// the bar's side outside. L, R: the active interval in output pixels, cL, cR in source samples, cn: source size.
 		inline void ClampRange(int x, int L, int R, int cL, int cR, int cn, int& lo, int& hi)
 		{
-			if (x >= L && x < R) { lo = cL; hi = cR - 1; }
+			if (x >= L && x < R) { lo = cL; hi = (std::max)(lo, cR - 1); }
 			else if (x < L) { lo = 0; hi = (std::max)(cL - 1, 0); }
-			else { lo = (std::min)(cR, cn - 1); hi = cn - 1; }
+			else { lo = (std::min)(cR, cn - 1); hi = (std::max)(lo, cn - 1); }
 		}
 
 		// One axis of an upsample: the output size, the source size, the factor, the quadrupled shift and the active interval

@@ -67,7 +67,7 @@ namespace GrainSplit
 
 			inline float BaseScaleFromNScale(float nScale)
 			{
-				return (std::isfinite(nScale) && nScale > 0.0f) ? std::sqrt(nScale) : 1.0f;
+				return (std::isfinite(nScale) && nScale >= 0.0f) ? std::sqrt(nScale) : 0.0f;
 			}
 
 			inline std::string FlowSamplerGlsl(int flowW, int flowH, int flowStepPx, bool bilinear, bool useSsbo,
@@ -2463,9 +2463,14 @@ if (li == 0u)
 				if (curDTex == nullptr && in.curLuma != nullptr)
 				{
 					const double cu = in.curLumaCodeUnit > 0.0 ? in.curLumaCodeUnit : split.codeUnit;
-					if (DispatchExtractD(dispatch, split, in.curLuma, in.curLumaComponent, cu, baseScale,
+					if (!DispatchExtractD(dispatch, split, in.curLuma, in.curLumaComponent, cu, baseScale,
 							ax0, ay0, ax1, ay1, m_curD, nullptr))
-						curDTex = m_curD;
+					{
+						m_error = "grain level temporal: failed to extract D_t for single-frame fallback";
+						out.error = m_error;
+						return false;
+					}
+					curDTex = m_curD;
 				}
 				if (needPixelOutputs)
 				{

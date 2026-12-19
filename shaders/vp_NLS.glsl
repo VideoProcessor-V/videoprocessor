@@ -69,8 +69,9 @@ float nls_map(float coordinate, float effective_ratio, float curve,
         // default 16:9-to-scope ratio and curve=2, making the sides appear
         // crushed. This normalized power curve gives 0.678 instead: plainly
         // nonlinear while retaining believable edge geometry.
+	float radius_pow = radius > 0.0 ? pow(radius, curve) : 0.0;
         mapped_radius = effective_ratio * radius -
-            (effective_ratio - 1.0) * pow(radius, curve);
+	    (effective_ratio - 1.0) * radius_pow;
     } else if (radius <= center_protection) {
         mapped_radius = radius * effective_ratio;
     } else {

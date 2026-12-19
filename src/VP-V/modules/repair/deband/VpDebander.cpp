@@ -1621,17 +1621,22 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 							+ (cropNoteP12.empty() ? "" : "P12 crop: ") + cropNoteP12;
 					if (!ycbcr || plane == 0)
 					{
+						bool edgeMapSizeMismatch = false;
 						auto tryCropEdgeMap = [&](int askW, int askH, const GrainSplit::Gpu::ActiveRect& askRect) -> pl_tex {
 							memoEdgeMap = params.memo->Acquire(VpSkeleton::kEdgeMap, params.sequence, VpSkeleton::AcquireForm::Gpu,
 								Vpv::Regions::EdgeMapVariantFor(askW, askH, askRect));
 							pl_tex cand = (memoEdgeMap.Ok() && memoEdgeMap.gpu.Valid())
 								? static_cast<pl_tex>(memoEdgeMap.gpu.resource != nullptr ? memoEdgeMap.gpu.resource : memoEdgeMap.gpu.view) : nullptr;
-							if (cand != nullptr && cand->params.sampleable && cand->params.w == askW && cand->params.h == askH)
-								return cand;
+							if (cand != nullptr)
+							{
+								if (cand->params.sampleable && cand->params.format != nullptr && cand->params.w == askW && cand->params.h == askH)
+									return cand;
+								edgeMapSizeMismatch = true;
+							}
 							return nullptr;
 						};
 						pl_tex emc = tryCropEdgeMap(nativeW, nativeH, nativeRect);
-						if (emc == nullptr && (lw != nativeW || lh != nativeH))
+						if (emc == nullptr && rebasedPlane && !useRebasedStage && (lw != nativeW || lh != nativeH))
 							emc = tryCropEdgeMap(lw, lh, lumaRect);
 						if (emc != nullptr)
 						{
@@ -1644,7 +1649,7 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 							if (frameEdgeMapFallback.empty())
 							{
 								const std::string detail = params.memo->LastFallbackCause(VpSkeleton::kEdgeMap);
-								frameEdgeMapFallback = emc != nullptr ? std::string("kEdgeMap crop texture is not the luma plane size (not read)")
+								frameEdgeMapFallback = edgeMapSizeMismatch ? std::string("kEdgeMap crop texture is not the luma plane size (not read)")
 									: std::string("kEdgeMap crop variant unavailable (") + VpSkeleton::Token(memoEdgeMap.cause)
 										+ (detail.empty() ? ")" : ": " + detail + ")");
 							}
@@ -1759,7 +1764,7 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 							else if (memoEdgeMap.gpu.view != nullptr)
 								em = static_cast<pl_tex>(memoEdgeMap.gpu.view);
 
-							if (em != nullptr && em->params.sampleable && em->params.w > 0 && em->params.h > 0)
+							if (em != nullptr && em->params.sampleable && em->params.format != nullptr && em->params.w > 0 && em->params.h > 0)
 							{
 								edgeMapTex = em;
 								++edgeMapHits;
@@ -2096,7 +2101,7 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 							{
 								pl_tex t = static_cast<pl_tex>(holder.gpu.resource);
 								if (t->params.w == hw && t->params.h == hh && t->params.sampleable
-									&& (t->params.format->caps & PL_FMT_CAP_LINEAR))
+									&& t->params.format != nullptr && (t->params.format->caps & PL_FMT_CAP_LINEAR))
 								{
 									*texs[chan] = t;
 									++bandMemoHits;

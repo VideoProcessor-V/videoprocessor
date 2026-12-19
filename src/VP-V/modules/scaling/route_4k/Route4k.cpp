@@ -1095,6 +1095,9 @@ if (p.x < sz.x && p.y < sz.y) {
 				vars.push_back({ pl_var_float("p10g_scale"), &p10gScale, true });
 				vars.push_back({ pl_var_float("y_range_offset"), &yRangeOffset, true });
 				vars.push_back({ pl_var_float("y_range_inv_span"), &yRangeInvSpan, true });
+				terms.grainLo = (std::isfinite(terms.grainLo) && terms.grainLo >= 0.0f) ? terms.grainLo : 0.0f;
+				terms.grainHi = (std::isfinite(terms.grainHi) && terms.grainHi >= terms.grainLo) ? terms.grainHi : terms.grainLo;
+				terms.grainFloor = std::isfinite(terms.grainFloor) ? (std::max)(0.0f, (std::min)(1.0f, terms.grainFloor)) : 0.0f;
 				vars.push_back({ pl_var_float("grain_lo"), &terms.grainLo, true });
 				vars.push_back({ pl_var_float("grain_hi"), &terms.grainHi, true });
 				vars.push_back({ pl_var_float("grain_floor"), &terms.grainFloor, true });
@@ -1178,10 +1181,14 @@ if (p.x < sz.x && p.y < sz.y) {
 		}
 		if (cropFinite)
 		{
-			result.crop.x0 = static_cast<float>(source.crop.x0 * fx);
-			result.crop.y0 = static_cast<float>(source.crop.y0 * fy);
-			result.crop.x1 = static_cast<float>(source.crop.x1 * fx);
-			result.crop.y1 = static_cast<float>(source.crop.y1 * fy);
+			auto clampCrop = [](double v, int limit) -> float {
+				const double lim = static_cast<double>((std::max)(0, limit));
+				return std::isfinite(v) ? static_cast<float>((std::max)(0.0, (std::min)(lim, v))) : 0.0f;
+			};
+			result.crop.x0 = clampCrop(source.crop.x0 * fx, dstW);
+			result.crop.y0 = clampCrop(source.crop.y0 * fy, dstH);
+			result.crop.x1 = clampCrop(source.crop.x1 * fx, dstW);
+			result.crop.y1 = clampCrop(source.crop.y1 * fy, dstH);
 		}
 		else
 		{

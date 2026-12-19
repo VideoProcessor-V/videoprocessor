@@ -18,8 +18,8 @@ namespace CrossfadeMix
 		constexpr unsigned kOutputStages = PL_HOOK_PRE_OUTPUT | PL_HOOK_OUTPUT;
 
 		// The captured picture at the output pixel's position in its own rectangle (the two
-		// renders share the target and its crop, so this is the same pixel; nearest, no
-		// filtering), mixed with the new path's colour in the signal domain.
+		// renders share the target and its crop; manual clamped bilinear interpolation),
+		// mixed with the new path's colour in the signal domain.
 		const char* const MIX_HEADER = R"GLSL(
 vec3 cf_from_at(vec2 q)
 {

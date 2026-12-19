@@ -2298,6 +2298,7 @@ for (int q = 0; q < 4; q++) {
 		if (!ApplyPass(dispatch, luma, m.out, m.weight, m.ring, c, nullptr, error, activeLow, !lowFromMemo && repeat, lowFromMemo))
 		{
 			++failures;
+			m.decided = false;
 			return false;
 		}
 		pl_frame frame = source;

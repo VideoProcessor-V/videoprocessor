@@ -73,8 +73,9 @@ float nls_plus_map_radius(float radius, float center_scale,
         // This normalized power curve fixes both edges at one. It is monotonic
         // for the complete supported centre-slope range, including the
         // below-one slope used by the complementary axis.
+	float radius_pow = radius > 0.0 ? pow(radius, curve) : 0.0;
         return center_scale * radius -
-            (center_scale - 1.0) * pow(radius, curve);
+	    (center_scale - 1.0) * radius_pow;
     }
 
     if (radius <= center_protection)

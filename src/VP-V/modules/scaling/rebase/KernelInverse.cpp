@@ -139,7 +139,7 @@ namespace KernelInverse
 		fit.bestResidual = 1e9;
 		fit.secondResidual = 1e9;
 		const int margin = 32;   // the filters' reach at the tile's edges
-		if (!tile || n <= 2 * margin || stride < n || codeMaximum <= 0)
+		if (!tile || n <= 2 * margin || (n & 1) != 0 || stride < n || codeMaximum <= 0)
 			return fit;
 		const auto& list = Candidates();
 		const int m = n / 2;

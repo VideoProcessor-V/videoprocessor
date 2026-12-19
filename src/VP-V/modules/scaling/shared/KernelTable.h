@@ -170,7 +170,12 @@ namespace ScalerKernels
 			f[static_cast<size_t>(t)] = Weight(spec, s - (p.first + t));
 			sum += f[static_cast<size_t>(t)];
 		}
-		p.taps.resize(f.size());
+		p.taps.assign(f.size(), 0.0f);
+		if (!(sum > 0.0) || !std::isfinite(sum)) {
+			const int nearest = (std::max)(0, (std::min)(n - 1, static_cast<int>(std::llround(s)) - p.first));
+			p.taps[static_cast<size_t>(nearest)] = 1.0f;
+			return p;
+		}
 		for (int t = 0; t < n; ++t) p.taps[static_cast<size_t>(t)] = static_cast<float>(f[static_cast<size_t>(t)] / sum);
 		return p;
 	}

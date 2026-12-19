@@ -134,8 +134,9 @@ float4 main(float2 tex : TEXCOORD0) : COLOR {
 	                  + abs(kernel[12]-kernel[7])  + abs(kernel[12]-kernel[14])
 	                  + 0.5*(abs(kernel[12]-kernel[6]) + abs(kernel[12]-kernel[8])) );
 
-	float4 weights  = float4( (min((mdiff_c0/mdiff_c9), 2)), (min((mdiff_c0/mdiff_c10),2)),
-	                          (min((mdiff_c0/mdiff_c11),2)), (min((mdiff_c0/mdiff_c12),2)) );
+	const float mdiff_eps = 1e-6;
+	float4 weights  = float4( (min((mdiff_c0/max(mdiff_c9, mdiff_eps)), 2)), (min((mdiff_c0/max(mdiff_c10, mdiff_eps)), 2)),
+				  (min((mdiff_c0/max(mdiff_c11, mdiff_eps)), 2)), (min((mdiff_c0/max(mdiff_c12, mdiff_eps)), 2)) );
 
 	// Negative laplace matrix
 	// Matrix, relative weights, *Varying 0<->8
@@ -151,8 +152,9 @@ float4 main(float2 tex : TEXCOORD0) : COLOR {
 	                      /      (5 + weights.x + weights.y + weights.z + weights.w);
 
 	// Compute sharpening magnitude function, x = edge mag, y = laplace operator mag
-	float sharpen_val =  0.01 + (curve_height/(curveslope*pow(edge, 3.5) + 0.5))
-	                          - (curve_height/(8192*pow((edge*2.2), 4.5) + 0.5));
+	float edge_safe = max(edge, 1e-6);
+	float sharpen_val =  0.01 + (curve_height/(curveslope*pow(edge_safe, 3.5) + 0.5))
+				  - (curve_height/(8192*pow((edge_safe*2.2), 4.5) + 0.5));
 
 	// Calculate sharpening diff and scale
 	float sharpdiff = (c0_Y - neg_laplace)*(sharpen_val*0.8);
