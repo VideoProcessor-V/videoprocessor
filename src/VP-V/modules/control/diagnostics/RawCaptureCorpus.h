@@ -173,6 +173,12 @@ inline bool LoadRawCorpusSegment(const std::string& folder, RawCorpusSegment& se
 	using namespace RawCorpusDetail;
 	seg = RawCorpusSegment();
 	seg.folder = folder;
+	auto parseClassicDouble = [](const std::string& text, double fallback) {
+		std::istringstream iss(text);
+		iss.imbue(std::locale::classic());
+		double value = 0.0;
+		return (iss >> value) && std::isfinite(value) ? value : fallback;
+	};
 	std::ifstream sidecar(folder + "\\capture.txt");
 	if (sidecar)
 	{
@@ -184,12 +190,6 @@ inline bool LoadRawCorpusSegment(const std::string& folder, RawCorpusSegment& se
 			if (eq != std::string::npos)
 				seg.keys[Trim(line.substr(0, eq))] = Trim(line.substr(eq + 1));
 		}
-		auto parseClassicDouble = [](const std::string& text, double fallback) {
-			std::istringstream iss(text);
-			iss.imbue(std::locale::classic());
-			double value = 0.0;
-			return (iss >> value) && std::isfinite(value) ? value : fallback;
-		};
 		auto num = [&seg, &parseClassicDouble](const char* key, double fallback) {
 			const auto it = seg.keys.find(key);
 			return it == seg.keys.end() || it->second.empty() ? fallback : parseClassicDouble(it->second, fallback); };
