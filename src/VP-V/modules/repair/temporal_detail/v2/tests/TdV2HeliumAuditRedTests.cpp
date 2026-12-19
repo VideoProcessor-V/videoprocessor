@@ -94,7 +94,7 @@ namespace TdV2HeliumAuditRedNs
 			const int w = 32, h = 32;
 
 			TemporalDetail::Settings tdSet;
-			tdSet.mode = TemporalDetail::Mode::On;
+			tdSet.mode = TemporalDetail::Mode::Steady;
 
 			// Negative control: purely finite stream produces finite outputs.
 			TemporalDetail::Model cleanModel(tdSet);
@@ -263,9 +263,9 @@ namespace TdV2HeliumAuditRedNs
 			defIn.curCleanCodeAffine = false;
 			Assert::IsFalse(defIn.curCleanCodeAffine, L"Sec3-05: caller can select pure-multiplicative TD_IN_CODE_NO_ZERO mode");
 			// Exercise production null-GPU rejection path with both affine=true and affine=false modes.
-			Assert::IsFalse(lc.OnOnTimeFrameGpu(nullptr, nullptr, nullptr, nullptr, ActiveRect::Full(32, 32), 1.0f, true),
+			Assert::IsFalse(lc.OnOnTimeFrameGpu(nullptr, nullptr, 1u, nullptr, nullptr, nullptr, 1.0, 10, ActiveRect::Full(32, 32), true),
 				L"Sec3-05 control: affine OnOnTimeFrameGpu rejects null GPU cleanly");
-			Assert::IsFalse(lc.OnOnTimeFrameGpu(nullptr, nullptr, nullptr, nullptr, ActiveRect::Full(32, 32), 1.0f, false),
+			Assert::IsFalse(lc.OnOnTimeFrameGpu(nullptr, nullptr, 1u, nullptr, nullptr, nullptr, 1.0, 10, ActiveRect::Full(32, 32), false),
 				L"Sec3-05: pure-multiplicative OnOnTimeFrameGpu rejects null GPU cleanly");
 		}
 
