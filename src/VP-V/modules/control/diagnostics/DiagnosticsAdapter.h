@@ -70,7 +70,10 @@ namespace VpDiagnostics
 	// False when unset, empty or 1024 characters or longer: the caller keeps its normal path.
 	inline bool TestFolderOverride(TestFolder folder, std::wstring& path)
 	{
-		const wchar_t* name = folder == TestFolder::Shaders ? L"VP_TEST_SHADER_DIR" : L"VP_TEST_SHADER_CACHE_DIR";
+		const wchar_t* name = folder == TestFolder::Shaders ? L"VP_TEST_SHADER_DIR"
+			: folder == TestFolder::ShaderCache ? L"VP_TEST_SHADER_CACHE_DIR" : L"";
+		if (name[0] == L'\0')
+			return false;
 		wchar_t value[1024] = {};
 		const DWORD length = GetEnvironmentVariableW(name, value, 1024);
 		if (length == 0 || length >= 1024)
@@ -81,8 +84,11 @@ namespace VpDiagnostics
 
 	inline bool TestFolderOverride(TestFolder folder, std::string& path)
 	{
+		const char* name = TestFolderVariable(folder);
+		if (name[0] == '\0')
+			return false;
 		char value[1024] = {};
-		const DWORD length = GetEnvironmentVariableA(TestFolderVariable(folder), value, 1024);
+		const DWORD length = GetEnvironmentVariableA(name, value, 1024);
 		if (length == 0 || length >= 1024)
 			return false;
 		path.assign(value, length);

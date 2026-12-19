@@ -91,6 +91,32 @@ namespace VpvHostTeardown
 
 	constexpr size_t kHostTeardownStageCount = 7u;
 
+	constexpr uint32_t HostTeardownStageReasonMask(TeardownStage stage) noexcept
+	{
+		return stage == TeardownStage::StopAsyncDemands
+			? (ReasonBit(TeardownReason::GpuReleased) |
+			   ReasonBit(TeardownReason::BeforeStop) |
+			   ReasonBit(TeardownReason::RendererDestroying) |
+			   ReasonBit(TeardownReason::PathwaySwitchOriginal))
+			: stage == TeardownStage::PreHubHostResources
+			? (ReasonBit(TeardownReason::GpuReleased) |
+			   ReasonBit(TeardownReason::PathwaySwitchOriginal))
+			: stage == TeardownStage::HubFanOut
+			? ReasonBit(TeardownReason::GpuReleased)
+			: stage == TeardownStage::PostWorkerHostGpu
+			? (ReasonBit(TeardownReason::GpuReleased) |
+			   ReasonBit(TeardownReason::PathwaySwitchOriginalPostWorker))
+			: stage == TeardownStage::FallbackAndStatus
+			? ReasonBit(TeardownReason::PathwaySwitchOriginal)
+			: stage == TeardownStage::ShaderCacheAndHubForget
+			? (ReasonBit(TeardownReason::GpuReleased) |
+			   ReasonBit(TeardownReason::AfterRetire) |
+			   ReasonBit(TeardownReason::RendererDestroying))
+			: stage == TeardownStage::DestructorSafetyNet
+			? ReasonBit(TeardownReason::ImplDestroying)
+			: 0u;
+	}
+
 	// =====================================================================
 	// 2. Teardown Execution Context & Table Entry Descriptor
 	// =====================================================================

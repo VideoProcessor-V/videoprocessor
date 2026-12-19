@@ -473,12 +473,15 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	uint64_t usedEstimateEpoch = estimateEpoch;
 	if (RunDejudderEstimate(a, b, sourceSequence, nextSourceSequence, false, &usedEstimateEpoch))
 	{
-		if (analysisEstimate)
-			++vectorEngine.WorkCounters().analysisEstimates;
-		if (motionValidity.Current(usedEstimateEpoch))
+		if (VpMotion::CommitEstimateResult(
+			motionValidity,
+			usedEstimateEpoch,
+			analysisEstimate,
+			vectorEngine.WorkCounters().analysisEstimates,
+			sourceSequence,
+			dejudderEstimatedSequence,
+			dejudderEstimatedEpoch))
 		{
-			dejudderEstimatedSequence = sourceSequence;
-			dejudderEstimatedEpoch = usedEstimateEpoch;
 			dejudderAhead.NoteEpoch(usedEstimateEpoch);   // E12: an entry made ahead of this field keeps its epoch
 			vectorEstimate.dejudderEstimatedNextSequence = nextSourceSequence;   // T-AR3-N1 (a gap pair: B != A + 1)
 			// Bug hunt 3 F10: a gap pair's field spans the missed periods too.

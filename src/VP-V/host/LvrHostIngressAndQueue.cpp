@@ -257,6 +257,7 @@ void VpvHostAccess::OnQueueFlush(
 	rs.m_dequeuedRenderInFlight = false;
 	rs.m_dequeuedRenderStartQpc = 0;
 	rs.m_dequeuedMeasuredRateHz = 0.0;
+	rs.m_startupSlackOverrideCount.store(0u, std::memory_order_relaxed);
 	const uint32_t clearedTestRepeats = rs.m_testInjectCadenceRepeats.exchange(0u, std::memory_order_acq_rel);
 	if (clearedTestRepeats > 0u)
 	{
@@ -1019,13 +1020,19 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 			enc = ahead.state->videoFrameEncoding;
 		ahead.payloadCaptureEncoding = enc;
 	}
-	if (s->sourceAutoActive.load(std::memory_order_acquire))
+	const bool autoActive = s->sourceAutoActive.load(std::memory_order_acquire);
+	if (autoActive)
 	{
 		for (size_t index = 1;
-			index < r.m_frameQueue.size() && rs.m_sourceAheadFrames.size() < 4;
+			index < r.m_frameQueue.size() && rs.m_sourceAheadFrames.size() < SourceResolution::kSourceAheadCap;
 			++index)
 		{
-			if (r.m_frameQueue[index].cadenceRepeat || !r.m_frameQueue[index].state)
+			if (!SourceResolution::ShouldCollectSourceAhead(
+				autoActive,
+				r.m_frameQueue[index].cadenceRepeat,
+				r.m_frameQueue[index].state != nullptr,
+				rs.m_sourceAheadFrames.size(),
+				SourceResolution::kSourceAheadCap))
 				continue;
 			rs.m_sourceAheadFrames.push_back(r.m_frameQueue[index]);
 			rs.m_sourceAheadFrames.back().frame.SourceBufferAddRef();
@@ -2161,38 +2168,58 @@ bool VpvHostAccess::TryResolveQueueTarget(
 		++out;
 	}
 	else if (rs && rs->m_dequeuedRenderInFlight &&
-		!r.m_frameQueue.empty() && r.m_frameQueue.size() > out && r.m_frameQueue.size() <= out + 2 &&
+		!r.m_frameQueue.empty() && r.m_frameQueue.size() > out &&
 		(r.m_measuredFrameRate.load(std::memory_order_relaxed) <= 0.0 ||
 		 rs->m_dequeuedMeasuredRateHz <= 0.0))
 	{
-		// Pre-5s startup guard: before m_measuredFrameRate publishes (> 0), Bill's ShouldRecoverBacklog
-		// substitutes 60 Hz (50 ms stall / 100 ms stale-age) even on a 23.976/24/25/30 Hz signal, falsely
-		// dropping real frames on healthy 1-2 frame startup phase excursions.
-		// Evaluate Bill's exact AlphaQueuePolicy::ShouldRecoverBacklog at the queued frame's nominal
-		// displayMode rate (under r.m_queueMutex, zero m_stateMutex lock); genuine stalls, stale ages,
-		// larger backlogs (size > out + 2), measured streams (> 0 Hz), and Original Pathway stay untouched.
-		const auto& front = r.m_frameQueue.front();
-		const double nominalHz = (front.state && front.state->displayMode)
-			? front.state->displayMode->RefreshRateHz()
-			: 0.0;
-		if (nominalHz >= DisplayRefreshBounds::kMinimumHz && nominalHz < AlphaQueuePolicy::DEFAULT_FRAME_RATE_HZ)
+		// Pre-5s startup guard: derive max allowed startup excursion from AlphaQueuePolicy's
+		// healthy band plus the single arriving-frame phase-excursion margin (matches
+		// StaleBacklogAgeThresholdMs's `desiredDepth + 1.0` contract). Overflow-safe delta check.
+		constexpr size_t kArrivalPhaseSlack = 1u;
+		const size_t healthyHigh = AlphaQueuePolicy::HealthyHighWater(out);
+		const size_t healthyLow = AlphaQueuePolicy::HealthyLowWater(out);
+		const size_t maxStartupSlack =
+			(healthyHigh > healthyLow ? (healthyHigh - healthyLow) : 0u) + kArrivalPhaseSlack;
+		const size_t qSize = r.m_frameQueue.size();
+		if ((qSize - out) <= maxStartupSlack)
 		{
-			LARGE_INTEGER qpcFreq{};
-			const int64_t nowQpc = PerformanceCounterNow();
-			if (nowQpc > 0 && rs->m_dequeuedRenderStartQpc > 0 &&
-				QueryPerformanceFrequency(&qpcFreq) && qpcFreq.QuadPart > 0)
+			// Before m_measuredFrameRate publishes (> 0), Bill's ShouldRecoverBacklog substitutes
+			// 60 Hz (50 ms stall / 100 ms stale-age) even on a 23.976/24/25/30 Hz signal, falsely
+			// dropping real frames on healthy startup phase excursions.
+			// Evaluate Bill's exact AlphaQueuePolicy::ShouldRecoverBacklog at the queued frame's nominal
+			// displayMode rate (under r.m_queueMutex, zero m_stateMutex lock); genuine stalls, stale ages,
+			// larger backlogs, measured streams (> 0 Hz), and Original Pathway stay untouched.
+			const auto& front = r.m_frameQueue.front();
+			const double nominalHz = (front.state && front.state->displayMode)
+				? front.state->displayMode->RefreshRateHz()
+				: 0.0;
+			if (nominalHz >= DisplayRefreshBounds::kMinimumHz && nominalHz < AlphaQueuePolicy::DEFAULT_FRAME_RATE_HZ)
 			{
-				const double ticksToMs = 1000.0 / static_cast<double>(qpcFreq.QuadPart);
-				const double oldestMs = nowQpc > front.enqueueQpc
-					? static_cast<double>(nowQpc - front.enqueueQpc) * ticksToMs
-					: 0.0;
-				const double elapsedRenderMs = nowQpc > rs->m_dequeuedRenderStartQpc
-					? static_cast<double>(nowQpc - rs->m_dequeuedRenderStartQpc) * ticksToMs
-					: 0.0;
-				const size_t qSize = r.m_frameQueue.size();
-				if (!AlphaQueuePolicy::ShouldRecoverBacklog(qSize, out, oldestMs, elapsedRenderMs, nominalHz))
+				LARGE_INTEGER qpcFreq{};
+				const int64_t nowQpc = PerformanceCounterNow();
+				if (nowQpc > 0 && rs->m_dequeuedRenderStartQpc > 0 && front.enqueueQpc > 0 &&
+					QueryPerformanceFrequency(&qpcFreq) && qpcFreq.QuadPart > 0)
 				{
-					out = qSize;
+					const double ticksToMs = 1000.0 / static_cast<double>(qpcFreq.QuadPart);
+					const double oldestMs = nowQpc > front.enqueueQpc
+						? static_cast<double>(nowQpc - front.enqueueQpc) * ticksToMs
+						: 0.0;
+					const double elapsedRenderMs = nowQpc > rs->m_dequeuedRenderStartQpc
+						? static_cast<double>(nowQpc - rs->m_dequeuedRenderStartQpc) * ticksToMs
+						: 0.0;
+					if (!AlphaQueuePolicy::ShouldRecoverBacklog(qSize, out, oldestMs, elapsedRenderMs, nominalHz))
+					{
+						const uint64_t overrides =
+							rs->m_startupSlackOverrideCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+						if (overrides == 1u || (overrides % 60u) == 0u)
+						{
+							DebugLog::Log(
+								"VP startup slack override: count=%llu qSize=%zu target=%zu slack=%zu nominalHz=%.3f oldestMs=%.2f renderMs=%.2f",
+								static_cast<unsigned long long>(overrides), qSize, out, maxStartupSlack,
+								nominalHz, oldestMs, elapsedRenderMs);
+						}
+						out = qSize;
+					}
 				}
 			}
 		}
@@ -2244,6 +2271,7 @@ void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 		rs.m_dequeuedRenderInFlight = false;
 		rs.m_dequeuedRenderStartQpc = 0;
 		rs.m_dequeuedMeasuredRateHz = 0.0;
+		rs.m_startupSlackOverrideCount.store(0u, std::memory_order_relaxed);
 	}
 	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
 	{
@@ -2282,6 +2310,7 @@ void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 		rs.m_dequeuedRenderInFlight = false;
 		rs.m_dequeuedRenderStartQpc = 0;
 		rs.m_dequeuedMeasuredRateHz = 0.0;
+		rs.m_startupSlackOverrideCount.store(0u, std::memory_order_relaxed);
 	}
 	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
 	{

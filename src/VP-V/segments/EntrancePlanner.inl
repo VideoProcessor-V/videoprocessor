@@ -119,8 +119,9 @@ void VpvHostAccess::ImplState::PlanEntrance(
 	vpv.sourceAnalysis.sourceMonitor.SetEvidence(
 		vpvSettings.sourceResolutionEvidenceShots,
 		vpvSettings.sourceResolutionEvidenceSeconds);
-	sourceAutoActive.store(vpvSettings.sourceResolution == "auto", std::memory_order_release);
-	if (vpvSettings.sourceResolution == "auto")
+	const bool autoMode = SourceResolution::IsAutoMode(vpvSettings.sourceResolution);
+	sourceAutoActive.store(autoMode, std::memory_order_release);
+	if (autoMode)
 	{
 		std::string why;
 		// Per axis (owner 2026-10-16): the uniform factor when engaged, else the width

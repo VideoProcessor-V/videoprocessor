@@ -22,6 +22,7 @@
 #include <VP-V/modules/motion/estimation/VectorDemand.h>
 #include <VP-V/modules/motion/consumers/DejudderPolicy.h>
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 
@@ -354,5 +355,29 @@ namespace VpMotion
 			InterpolationPolicy::Name(activeSettings.interpolationFallback), InterpolationPolicy::Name(in.sourceClass),
 			in.sourceHz, in.pulldownLocked ? " (pulldown film clock)" : "", in.displayHz, interpolationDecision.ratio,
 			interpolationDecision.filmLike ? "film-like" : "video", interpolatedPresents);
+	}
+
+	inline double SanitizedFrameDtSec(double sourceHz)
+	{
+		return (std::isfinite(sourceHz) && sourceHz > 0.0) ? (1.0 / sourceHz) : 0.0;
+	}
+
+	template<class ValidityState>
+	bool CommitEstimateResult(
+		const ValidityState& validity,
+		uint64_t usedEstimateEpoch,
+		bool analysisEstimate,
+		uint64_t& analysisEstimatesCounter,
+		uint64_t srcSeq,
+		uint64_t& dejudderEstimatedSequence,
+		uint64_t& dejudderEstimatedEpoch)
+	{
+		if (!validity.Current(usedEstimateEpoch))
+			return false;
+		if (analysisEstimate)
+			++analysisEstimatesCounter;
+		dejudderEstimatedSequence = srcSeq;
+		dejudderEstimatedEpoch = usedEstimateEpoch;
+		return true;
 	}
 }

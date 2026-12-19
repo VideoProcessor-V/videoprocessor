@@ -529,50 +529,43 @@ namespace VpvHostTeardown
 			{
 				TeardownStage::StopAsyncDemands,
 				"Stage0_StopAsyncDemands",
-				ReasonBit(TeardownReason::GpuReleased) |
-					ReasonBit(TeardownReason::BeforeStop) |
-					ReasonBit(TeardownReason::RendererDestroying) |
-					ReasonBit(TeardownReason::PathwaySwitchOriginal),
+				HostTeardownStageReasonMask(TeardownStage::StopAsyncDemands),
 				&Stage0_StopAsyncDemands
 			},
 			{
 				TeardownStage::PreHubHostResources,
 				"Stage1_PreHubHostResources",
-				ReasonBit(TeardownReason::GpuReleased) |
-					ReasonBit(TeardownReason::PathwaySwitchOriginal),
+				HostTeardownStageReasonMask(TeardownStage::PreHubHostResources),
 				&Stage1_PreHubHostResources
 			},
 			{
 				TeardownStage::HubFanOut,
 				"Stage2_HubFanOut",
-				ReasonBit(TeardownReason::GpuReleased),
+				HostTeardownStageReasonMask(TeardownStage::HubFanOut),
 				&Stage2_HubFanOut
 			},
 			{
 				TeardownStage::PostWorkerHostGpu,
 				"Stage3_PostWorkerHostGpu",
-				ReasonBit(TeardownReason::GpuReleased) |
-					ReasonBit(TeardownReason::PathwaySwitchOriginalPostWorker),
+				HostTeardownStageReasonMask(TeardownStage::PostWorkerHostGpu),
 				&Stage3_PostWorkerHostGpu
 			},
 			{
 				TeardownStage::FallbackAndStatus,
 				"Stage4_FallbackAndStatus",
-				ReasonBit(TeardownReason::PathwaySwitchOriginal),
+				HostTeardownStageReasonMask(TeardownStage::FallbackAndStatus),
 				&Stage4_FallbackAndStatus
 			},
 			{
 				TeardownStage::ShaderCacheAndHubForget,
 				"Stage5_ShaderCacheAndHubForget",
-				ReasonBit(TeardownReason::GpuReleased) |
-					ReasonBit(TeardownReason::AfterRetire) |
-					ReasonBit(TeardownReason::RendererDestroying),
+				HostTeardownStageReasonMask(TeardownStage::ShaderCacheAndHubForget),
 				&Stage5_ShaderCacheAndHubForget
 			},
 			{
 				TeardownStage::DestructorSafetyNet,
 				"Stage6_DestructorSafetyNet",
-				ReasonBit(TeardownReason::ImplDestroying),
+				HostTeardownStageReasonMask(TeardownStage::DestructorSafetyNet),
 				&Stage6_DestructorSafetyNet
 			}
 		};

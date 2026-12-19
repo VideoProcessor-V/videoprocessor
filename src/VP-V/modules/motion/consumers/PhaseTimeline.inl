@@ -19,8 +19,7 @@ bool VpvHostAccess::ImplFn::RunVpPhaseInterpolation(VpvHostAccess::ImplState& se
 {
 	if (self.fastObjectsHost.Active())
 	{
-		const double dtSec = (std::isfinite(self.dejudderSourceHz) && self.dejudderSourceHz > 0.0)
-			? (1.0 / self.dejudderSourceHz) : 0.0;
+		const double dtSec = VpMotion::SanitizedFrameDtSec(self.dejudderSourceHz);
 		self.fastObjectsHost.DrainReadyForFrame(
 			&self.vpvSettings,
 			self.d3d11 ? self.d3d11->device : nullptr,

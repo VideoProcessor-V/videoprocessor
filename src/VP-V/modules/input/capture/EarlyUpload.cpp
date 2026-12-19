@@ -242,10 +242,10 @@ void EarlyUpload::CloseLocked()
 		control->owner = nullptr;
 	}
 	control = std::make_shared<Control>();
+	DetachReaderUnderLifecycle();
 	std::lock_guard<std::mutex> guard(lock);
 	quietAlive.reset();
 	pendingQuietReleaseValue = 0;
-	DetachReaderLocked();
 	for (Entry& e : entries)
 	{
 		if (e.wrapped && gpu)
@@ -639,65 +639,104 @@ void EarlyUpload::Used(Slot& slot)
 bool EarlyUpload::AttachReader(ID3D11Device* readerDeviceIn)
 {
 	std::lock_guard<std::mutex> life(lifecycle);
-	std::lock_guard<std::mutex> guard(lock);
-	DetachReaderLocked();
-	if (!ready.load(std::memory_order_acquire) || !readerDeviceIn)
+	// D-04: wait for any previous reader outside `lock` while keeping `lifecycle` held.
+	DetachReaderUnderLifecycle();
+	const char* failReason = nullptr;
 	{
-		error = "no pool or no reader device";
+		std::lock_guard<std::mutex> guard(lock);
+		if (!ready.load(std::memory_order_acquire) || !readerDeviceIn)
+		{
+			error = "no pool or no reader device";
+			return false;
+		}
+		if (timedOutFence)
+		{
+			// A reader detached earlier is still reading slots: a new reader's fence would lose that hold.
+			error = "the previous reader's detach has not completed on the GPU";
+			return false;
+		}
+		CComPtr<ID3D11Multithread> mt;
+		if (FAILED(readerDeviceIn->QueryInterface(IID_PPV_ARGS(&mt))) || !mt)
+		{
+			failReason = "the reader device has no multithread protection";
+		}
+		else
+		{
+			mt->SetMultithreadProtected(TRUE);
+			CComPtr<ID3D11Device5> reader5;
+			CComPtr<ID3D11DeviceContext> immediate;
+			readerDeviceIn->GetImmediateContext(&immediate);
+			if (FAILED(readerDeviceIn->QueryInterface(IID_PPV_ARGS(&reader5))) || !immediate ||
+				FAILED(immediate->QueryInterface(IID_PPV_ARGS(&readerContext))) ||
+				FAILED(readerDeviceIn->QueryInterface(IID_PPV_ARGS(&readerDevice))))
+			{
+				failReason = "the reader device has no fences (D3D11.4)";
+			}
+			else
+			{
+				// The "uploaded" fence opened again on the reader device, and the reader's own "released" fence (made on the
+				// upload device, as the render side's is, and opened on the reader device).
+				HANDLE uploadedHandle = nullptr, releasedHandle = nullptr;
+				const bool ok = SUCCEEDED(uploadedFence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &uploadedHandle)) &&
+					SUCCEEDED(reader5->OpenSharedFence(uploadedHandle, IID_PPV_ARGS(&readerUploadedFenceR))) &&
+					SUCCEEDED(uploadDevice->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&readerReleasedFence))) &&
+					SUCCEEDED(readerReleasedFence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &releasedHandle)) &&
+					SUCCEEDED(reader5->OpenSharedFence(releasedHandle, IID_PPV_ARGS(&readerReleasedFenceR)));
+				if (uploadedHandle)
+					CloseHandle(uploadedHandle);
+				if (releasedHandle)
+					CloseHandle(releasedHandle);
+				if (!ok)
+					failReason = "cannot share fences with the reader device";
+			}
+		}
+		if (!failReason)
+		{
+			nextReaderValue = 0;
+			for (Entry& e : entries)
+				e.readerReleaseValue = 0;
+			return true;
+		}
+		// Clean up half-attached reader state while still holding `lock` (the previous reader was
+		// already detached under `lifecycle` above, so there is no GPU wait to perform here).
+		for (Entry& e : entries)
+		{
+			e.readerTex.Release();
+			e.readerGeneration = 0;
+			e.readerReleaseValue = timedOutFence ? timedOutValue : 0;
+		}
+		readerUploadedFenceR.Release();
+		readerReleasedFenceR.Release();
+		readerReleasedFence.Release();
+		readerContext.Release();
+		readerDevice.Release();
+		nextReaderValue = 0;
+		error = failReason;
 		return false;
 	}
-	if (timedOutFence)
-	{
-		// A reader detached earlier is still reading slots: a new reader's fence would lose that hold.
-		error = "the previous reader's detach has not completed on the GPU";
-		return false;
-	}
-	CComPtr<ID3D11Multithread> mt;
-	if (FAILED(readerDeviceIn->QueryInterface(IID_PPV_ARGS(&mt))) || !mt)
-	{
-		DetachReaderLocked();
-		error = "the reader device has no multithread protection";
-		return false;
-	}
-	mt->SetMultithreadProtected(TRUE);
-	CComPtr<ID3D11Device5> reader5;
-	CComPtr<ID3D11DeviceContext> immediate;
-	readerDeviceIn->GetImmediateContext(&immediate);
-	if (FAILED(readerDeviceIn->QueryInterface(IID_PPV_ARGS(&reader5))) || !immediate ||
-		FAILED(immediate->QueryInterface(IID_PPV_ARGS(&readerContext))) ||
-		FAILED(readerDeviceIn->QueryInterface(IID_PPV_ARGS(&readerDevice))))
-	{
-		DetachReaderLocked();
-		error = "the reader device has no fences (D3D11.4)";
-		return false;
-	}
-	// The "uploaded" fence opened again on the reader device, and the reader's own "released" fence (made on the
-	// upload device, as the render side's is, and opened on the reader device).
-	HANDLE uploadedHandle = nullptr, releasedHandle = nullptr;
-	const bool ok = SUCCEEDED(uploadedFence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &uploadedHandle)) &&
-		SUCCEEDED(reader5->OpenSharedFence(uploadedHandle, IID_PPV_ARGS(&readerUploadedFenceR))) &&
-		SUCCEEDED(uploadDevice->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&readerReleasedFence))) &&
-		SUCCEEDED(readerReleasedFence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &releasedHandle)) &&
-		SUCCEEDED(reader5->OpenSharedFence(releasedHandle, IID_PPV_ARGS(&readerReleasedFenceR)));
-	if (uploadedHandle)
-		CloseHandle(uploadedHandle);
-	if (releasedHandle)
-		CloseHandle(releasedHandle);
-	if (!ok)
-	{
-		DetachReaderLocked();
-		error = "cannot share fences with the reader device";
-		return false;
-	}
-	nextReaderValue = 0;
-	for (Entry& e : entries)
-		e.readerReleaseValue = 0;
-	return true;
 }
 
 void EarlyUpload::DetachReader()
 {
 	std::lock_guard<std::mutex> life(lifecycle);
+	DetachReaderUnderLifecycle();
+}
+
+void EarlyUpload::RefreshTimedOutDetachLocked()
+{
+	if (!timedOutFence)
+		return;
+	const uint64_t completed = timedOutFence->GetCompletedValue();
+	if (completed == UINT64_MAX || completed < timedOutValue)
+		return;
+	timedOutFence.Release();
+	timedOutValue = 0;
+	for (Entry& e : entries)
+		e.readerReleaseValue = 0;
+}
+
+void EarlyUpload::DetachReaderUnderLifecycle()
+{
 	CComPtr<ID3D11DeviceContext4> ctx;
 	CComPtr<ID3D11Fence> fenceR;
 	CComPtr<ID3D11Fence> fence;
@@ -707,6 +746,9 @@ void EarlyUpload::DetachReader()
 		RefreshTimedOutDetachLocked();
 		if (readerContext && readerReleasedFenceR && readerReleasedFence)
 		{
+			// A final release after everything the reader queued (a dead reader's acquired slots included), then a
+			// bounded wait for it outside `lock`: no slot goes back while the reader's GPU may still read it,
+			// unless the wait runs out (counted: readerDetachTimeouts).
 			waitValue = ++nextReaderValue;
 			ctx = readerContext;
 			fenceR = readerReleasedFenceR;
@@ -734,68 +776,10 @@ void EarlyUpload::DetachReader()
 		if (afterCompleted == UINT64_MAX || afterCompleted < waitValue)
 		{
 			++stats.readerDetachTimeouts;
+			// IN-A-09: the reader's GPU work may still read the slots: keep them busy until the fence reaches
+			// `waitValue` (the final release was queued after everything the reader submitted).
 			timedOutFence = readerReleasedFence;
 			timedOutValue = waitValue;
-		}
-	}
-	for (Entry& e : entries)
-	{
-		e.readerTex.Release();
-		e.readerGeneration = 0;
-		e.readerReleaseValue = timedOutFence ? timedOutValue : 0;
-	}
-	readerUploadedFenceR.Release();
-	readerReleasedFenceR.Release();
-	readerReleasedFence.Release();
-	readerContext.Release();
-	readerDevice.Release();
-	nextReaderValue = 0;
-}
-
-void EarlyUpload::RefreshTimedOutDetachLocked()
-{
-	if (!timedOutFence)
-		return;
-	const uint64_t completed = timedOutFence->GetCompletedValue();
-	if (completed == UINT64_MAX || completed < timedOutValue)
-		return;
-	timedOutFence.Release();
-	timedOutValue = 0;
-	for (Entry& e : entries)
-		e.readerReleaseValue = 0;
-}
-
-void EarlyUpload::DetachReaderLocked()
-{
-	RefreshTimedOutDetachLocked();
-	if (readerContext && readerReleasedFenceR && readerReleasedFence)
-	{
-		// A final release after everything the reader queued (a dead reader's acquired slots included), then a
-		// bounded wait for it: no slot goes back while the reader's GPU may still read it, unless the wait runs out
-		// (counted: readerDetachTimeouts).
-		const uint64_t value = ++nextReaderValue;
-		readerContext->Signal(readerReleasedFenceR, value);
-		readerContext->Flush();
-		const uint64_t initialCompleted = readerReleasedFence->GetCompletedValue();
-		if (initialCompleted == UINT64_MAX || initialCompleted < value)
-		{
-			if (initialCompleted != UINT64_MAX)
-			{
-				HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-				if (done && SUCCEEDED(readerReleasedFence->SetEventOnCompletion(value, done)))
-					WaitForSingleObject(done, 100);
-				if (done)
-					CloseHandle(done);
-			}
-			const uint64_t afterCompleted = readerReleasedFence->GetCompletedValue();
-			if (afterCompleted == UINT64_MAX || afterCompleted < value)
-			{
-				++stats.readerDetachTimeouts;
-				// IN-A-09: the reader's GPU work may still read the slots: keep them busy until the fence reaches
-				// `value` (the final release was queued after everything the reader submitted).
-				timedOutFence = readerReleasedFence;
-				timedOutValue = value;
-			}
 		}
 	}
 	for (Entry& e : entries)

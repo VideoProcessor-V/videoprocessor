@@ -121,6 +121,10 @@ namespace FastObjects
 		uint64_t DormantP7ScoutSkips() const { return dormantP7ScoutSkips_; }
 		uint64_t StaleGpuReadbacksDiscarded() const { return staleGpuReadbacksDiscarded_; }
 		uint64_t ChromaHostLumaOnlyForced() const { return chromaHostLumaOnlyForced_; }
+		uint64_t P10gReadbacksDroppedOnReinit() const;
+		uint64_t P10gReadbackCreateFailures() const;
+		uint64_t P10gReadbackStartFailures() const;
+		uint64_t P10gReadbackDrainFailures() const;
 		uint64_t LumaRingPlaneUploads() const { return uploader_.LumaRingPlaneUploads(); }
 		uint64_t LumaRingUploadedBytes() const { return uploader_.LumaRingUploadedBytes(); }
 		void FlushWorker()

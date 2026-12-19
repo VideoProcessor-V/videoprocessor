@@ -1556,6 +1556,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	bool m_dequeuedRenderInFlight = false;
 	int64_t m_dequeuedRenderStartQpc = 0;
 	double m_dequeuedMeasuredRateHz = 0.0;
+	mutable std::atomic<uint64_t> m_startupSlackOverrideCount{ 0 };
 	// Deferred restart-path state captured by OnApplyApplicationState when (rendererRestartRequired && implReady)
 	// and consumed on the subsequent AfterBuild so in-instance Stop()->Build()->Start() applies the new pathway cleanly.
 	struct DeferredRestartState

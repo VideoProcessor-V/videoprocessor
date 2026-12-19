@@ -147,7 +147,7 @@ private:
 		uint64_t readerReleaseValue = 0;       // the reader's last "released" value (kReaderPending while it holds it)
 	};
 	void CloseLocked();                      // lifecycle held
-	void DetachReaderLocked();               // lifecycle and lock held
+	void DetachReaderUnderLifecycle();       // lifecycle held; lock NOT held (waits outside lock)
 	void Return(int index);
 	bool MakeTexture(Entry& e, size_t rowBytes, int height);
 	ID3D11Texture2D* AcquireReaderImplLocked(Slot& slot);   // lock held

@@ -86,6 +86,10 @@ namespace FastObjects
 		InFlightOriginEntry inFlightOrigins[kInFlightSlots];
 		size_t nextOriginSlot = 0;
 		std::vector<float> scratchNb;
+		uint64_t pendingDroppedOnReinit = 0;
+		uint64_t readbackCreateFailures = 0;
+		uint64_t readbackStartFailures = 0;
+		uint64_t readbackDrainFailures = 0;
 
 		void SetInFlightOrigin(uint64_t token, double ox, double oy)
 		{
@@ -276,11 +280,20 @@ namespace FastObjects
 								pending[i].sourceBits, pending[i].blockSrcPx,
 								pending[i].originSrcX, pending[i].originSrcY, scratchNb.data());
 						}
+						else
+						{
+							++readbackDrainFailures;
+						}
 					}
 					else
 					{
+						++readbackDrainFailures;
 						readback.Discard(i);
 					}
+				}
+				else if (st == LedDrive::ReadState::Failed)
+				{
+					++readbackDrainFailures;
 				}
 				pending[i].busy = false;
 			}
@@ -353,12 +366,35 @@ namespace FastObjects
 
 			if (boundGpu != gpu || rbW != gw || rbH != gh || !readback.Active())
 			{
-				if (boundGpu != nullptr && boundGpu != gpu)
+				const bool gpuChanged = (boundGpu != nullptr && boundGpu != gpu);
+				if (gpuChanged)
 					readback.AbandonDevice();
+				uint64_t dropped = 0;
 				for (PendingSlot& p : pending)
+				{
+					if (p.busy)
+						++dropped;
 					p.busy = false;
+				}
+				if (dropped > 0u)
+				{
+					pendingDroppedOnReinit += dropped;
+					if (log != nullptr)
+					{
+						PL_WARN(log,
+							"FastObjects P10gGpuReader: dropped %llu pending readback slot(s) on reinit (%dx%d -> %dx%d, gpuChanged=%d)",
+							static_cast<unsigned long long>(dropped), rbW, rbH, gw, gh, gpuChanged ? 1 : 0);
+					}
+				}
 				if (!readback.Create(log, gpu, kReadbackSlots, gw, gh, 1, LedDrive::CopyFormat::R32F))
 				{
+					++readbackCreateFailures;
+					if (log != nullptr)
+					{
+						PL_ERR(log,
+							"FastObjects P10gGpuReader: NativeCopyReadback::Create failed (%dx%d, R32F)",
+							gw, gh);
+					}
 					boundGpu = nullptr;
 					rbW = rbH = 0;
 					return false;
@@ -395,7 +431,16 @@ namespace FastObjects
 				return true;   // GPU product exists, ring temporarily saturated; keep existing slots intact
 
 			if (!readback.Start(chosen, tex, nullptr))
+			{
+				++readbackStartFailures;
+				if (log != nullptr)
+				{
+					PL_WARN(log,
+						"FastObjects P10gGpuReader: NativeCopyReadback::Start failed (slot=%d, %dx%d)",
+						chosen, gw, gh);
+				}
 				return false;
+			}
 			(void)readback.FlushPending();
 			pending[chosen].busy = true;
 			pending[chosen].seq = seq;
@@ -3265,4 +3310,24 @@ namespace FastObjects
 		}
 		PublishSnapshotAndStatus(cfg, f.seq, f.dtFromPrevSec, f.syncFallback, /*skeletonMissing=*/false);
 	}
+uint64_t FastObjectHostConnection::P10gReadbacksDroppedOnReinit() const
+{
+	return p10gReader_ ? p10gReader_->pendingDroppedOnReinit : 0u;
+}
+
+uint64_t FastObjectHostConnection::P10gReadbackCreateFailures() const
+{
+	return p10gReader_ ? p10gReader_->readbackCreateFailures : 0u;
+}
+
+uint64_t FastObjectHostConnection::P10gReadbackStartFailures() const
+{
+	return p10gReader_ ? p10gReader_->readbackStartFailures : 0u;
+}
+
+uint64_t FastObjectHostConnection::P10gReadbackDrainFailures() const
+{
+	return p10gReader_ ? p10gReader_->readbackDrainFailures : 0u;
+}
+
 }

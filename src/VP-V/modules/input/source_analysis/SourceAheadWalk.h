@@ -10,7 +10,9 @@
 //
 // Threading: the render-loop thread, outside renderMutex (as before). The LookAheadFailures counter
 // (Impl::sourceAheadFailures) is touched by that thread only; no atomics.
+#include <cstddef>
 #include <exception>
+#include <string>
 #include <vector>
 
 #include <AnalysisFrame.h>
@@ -22,6 +24,23 @@
 
 namespace SourceResolution
 {
+	constexpr size_t kSourceAheadCap = 4u;
+
+	inline bool IsAutoMode(const std::string& sourceResolution) noexcept
+	{
+		return sourceResolution == "auto";
+	}
+
+	inline bool ShouldCollectSourceAhead(
+		bool sourceAutoActive,
+		bool cadenceRepeat,
+		bool hasState,
+		size_t collectedCount,
+		size_t cap = kSourceAheadCap) noexcept
+	{
+		return sourceAutoActive && !cadenceRepeat && hasState && collectedCount < cap;
+	}
+
 	template <class Impl, class Queued>
 	struct SourceAheadView
 	{

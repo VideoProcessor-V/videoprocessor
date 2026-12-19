@@ -1197,13 +1197,23 @@ void VpvHostAccess::BeforeBuild(LibplaceboVideoRenderer& r)
 	VpvHostStore::ThreadSettings().unattachedOriginalLock = locked;
 	if (locked)
 	{
-		std::lock_guard<std::mutex> guard(r.m_stateMutex);
-		auto uniqueBuildConfig = r.m_rendererConfiguration
-			? std::make_shared<ConfigFile>(*r.m_rendererConfiguration)
+		// S2A4-03: keep disk I/O and VpvHostStore registration outside r.m_stateMutex.
+		std::shared_ptr<const ConfigFile> existingConfig;
+		{
+			std::lock_guard<std::mutex> guard(r.m_stateMutex);
+			existingConfig = r.m_rendererConfiguration;
+		}
+		auto uniqueBuildConfig = existingConfig
+			? std::make_shared<ConfigFile>(*existingConfig)
 			: std::make_shared<ConfigFile>();
-		if (!r.m_rendererConfiguration)
+		if (!existingConfig)
 			uniqueBuildConfig->Load(ConfigFile::RENDERER_FILENAME);
-		r.m_rendererConfiguration = uniqueBuildConfig;
+		{
+			std::lock_guard<std::mutex> guard(r.m_stateMutex);
+			if (r.m_rendererConfiguration && r.m_rendererConfiguration != existingConfig)
+				uniqueBuildConfig = std::make_shared<ConfigFile>(*r.m_rendererConfiguration);
+			r.m_rendererConfiguration = uniqueBuildConfig;
+		}
 		VpvHostStore::RegisterUnattachedBuildConfig(uniqueBuildConfig.get());
 		rs.m_unattachedBuildConfig = uniqueBuildConfig.get();
 	}

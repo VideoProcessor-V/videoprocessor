@@ -274,9 +274,10 @@ void VpvHostAccess::ImplState::NoteEncodingRepairActive(const pl_color_repr& tar
 void VpvHostAccess::ImplState::OrderFrameSlotHooks()
 {
 	FallbackCatalog::Decision held;
-	if (sourceAutoActive.load(std::memory_order_acquire) && vpv.sourceAnalysis.sourceMonitor.ConventionHoldChanged(held))
+	const bool autoActive = sourceAutoActive.load(std::memory_order_acquire);
+	if (autoActive && vpv.sourceAnalysis.sourceMonitor.ConventionHoldChanged(held))
 		SyncFallback(held);
-	if (sourceAutoActive.load(std::memory_order_acquire))   // IN-S17: engaged only while not reading with an error (as Describe)
+	if (autoActive)   // IN-S17: engaged only while not reading with an error (as Describe)
 	{
 		const SourceResolutionMonitor::Snapshot gpuSnap = vpv.sourceAnalysis.sourceMonitor.Read();
 		SyncFallback(FallbackCatalog::SourceResolutionGpu(gpuSnap.reading ? std::string() : gpuSnap.error));
