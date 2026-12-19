@@ -228,8 +228,11 @@ namespace HookLayerSettingsTest
 			SE::Register(&a);
 			SE::Register(&b);
 			std::string error;
-			// Both throw for "boom": the caller sees NotMine, never an exception.
-			Assert::IsTrue(SE::Validate("grp", "boom", "x", error) == SE::Verdict::NotMine);
+			const uint64_t faultsBefore = SE::FailureCount();
+			// W2S4-02 fail-closed: throwing extension returns Verdict::Invalid with non-empty error, never an exception.
+			Assert::IsTrue(SE::Validate("grp", "boom", "x", error) == SE::Verdict::Invalid);
+			Assert::IsFalse(error.empty(), L"fail-closed Verdict::Invalid must populate error");
+			Assert::IsTrue(SE::FailureCount() > faultsBefore, L"throwing extension must increment FailureCount()");
 		}
 
 		TEST_METHOD(BillsKeysComeFirstAndExtensionFillsTheFallThrough)

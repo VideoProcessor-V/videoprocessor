@@ -961,7 +961,7 @@ namespace TextureRestoreModel
 				AdvanceP11(y, low2, p, field, cap, scale, restartAll);
 				prevLow2 = low2;
 			}
-			return ApplyGainsF(srcNorm, low2, scale);
+			return ApplyGainsF(srcNorm, low2, scale, 1.0, 1.0, p.picture);
 		}
 
 		Image ForeignFrame(const Image& y, const TextureRestore::Params& p) const
@@ -971,7 +971,7 @@ namespace TextureRestoreModel
 			const double scale = Scale(p.planeLines > 0.0 ? p.planeLines : y.h);
 			const FloatPlane srcNorm = ToNormR16(y);
 			const FloatPlane low2 = MakeLow2F(srcNorm, scale);
-			return ApplyGainsF(srcNorm, low2, scale, static_cast<double>(width) / y.w, static_cast<double>(height) / y.h);
+			return ApplyGainsF(srcNorm, low2, scale, static_cast<double>(width) / y.w, static_cast<double>(height) / y.h, p.picture);
 		}
 
 		void Forget() { forget = true; }
@@ -1285,7 +1285,7 @@ namespace TextureRestoreModel
 			forget = false;
 		}
 
-		Image ApplyGainsF(const FloatPlane& srcNorm, const FloatPlane& low2, double scale, double rx = 1.0, double ry = 1.0) const
+		Image ApplyGainsF(const FloatPlane& srcNorm, const FloatPlane& low2, double scale, double rx = 1.0, double ry = 1.0, const pl_rect2df& picture = {}) const
 		{
 			using namespace TextureRestore;
 			const double cu = 64.0 / 65535.0;
@@ -1317,6 +1317,31 @@ namespace TextureRestoreModel
 			Image out(srcNorm.w, srcNorm.h);
 			const float tf = static_cast<float>(tilePx);
 			const float rxf = static_cast<float>(rx), ryf = static_cast<float>(ry);
+			// W1S2-01: mirror Model::ApplyGains active-picture tile clamping so bar tiles
+			// never bleed across active-picture borders.
+			int tloX = 0, tloY = 0, thiX = gains.w - 1, thiY = gains.h - 1;
+			if (picture.x1 > picture.x0 && picture.y1 > picture.y0 &&
+				(picture.x0 > 0.0f || picture.y0 > 0.0f || picture.x1 < 1.0f || picture.y1 < 1.0f))
+			{
+				const int picX0 = (std::max)(0, (std::min)(srcNorm.w - 1, static_cast<int>(std::floor(picture.x0 * srcNorm.w))));
+				const int picY0 = (std::max)(0, (std::min)(srcNorm.h - 1, static_cast<int>(std::floor(picture.y0 * srcNorm.h))));
+				const int picX1 = (std::max)(picX0, (std::min)(srcNorm.w - 1, static_cast<int>(std::ceil(picture.x1 * srcNorm.w)) - 1));
+				const int picY1 = (std::max)(picY0, (std::min)(srcNorm.h - 1, static_cast<int>(std::ceil(picture.y1 * srcNorm.h)) - 1));
+				if (rx != 1.0 || ry != 1.0)
+				{
+					tloX = (std::max)(0, (std::min)(gains.w - 1, static_cast<int>(std::floor((picX0 + 0.5) * rx / tilePx))));
+					tloY = (std::max)(0, (std::min)(gains.h - 1, static_cast<int>(std::floor((picY0 + 0.5) * ry / tilePx))));
+					thiX = (std::max)(tloX, (std::min)(gains.w - 1, static_cast<int>(std::floor((picX1 + 0.5) * rx / tilePx))));
+					thiY = (std::max)(tloY, (std::min)(gains.h - 1, static_cast<int>(std::floor((picY1 + 0.5) * ry / tilePx))));
+				}
+				else
+				{
+					tloX = (std::max)(0, (std::min)(gains.w - 1, picX0 / tilePx));
+					tloY = (std::max)(0, (std::min)(gains.h - 1, picY0 / tilePx));
+					thiX = (std::max)(tloX, (std::min)(gains.w - 1, picX1 / tilePx));
+					thiY = (std::max)(tloY, (std::min)(gains.h - 1, picY1 / tilePx));
+				}
+			}
 			for (int yy = 0; yy < srcNorm.h; ++yy)
 				for (int xx = 0; xx < srcNorm.w; ++xx)
 				{
@@ -1332,9 +1357,20 @@ namespace TextureRestoreModel
 					const float yv = srcNorm.at(xx, yy);
 					const float l2 = LowAtPosF(low2, static_cast<float>(xx) + 0.5f, static_cast<float>(yy) + 0.5f);
 					const float dd2 = (yv - dd1) - l2;
-					const float uvx = (std::max)(0.0f, (std::min)(static_cast<float>(tw - 1), (static_cast<float>(xx) + 0.5f) * rxf / tf - 0.5f));
-					const float uvy = (std::max)(0.0f, (std::min)(static_cast<float>(th - 1), (static_cast<float>(yy) + 0.5f) * ryf / tf - 0.5f));
-					const FVec4 g = gains.bilinear(uvx, uvy);
+					const float uvx = (std::max)(static_cast<float>(tloX), (std::min)(static_cast<float>(thiX), (static_cast<float>(xx) + 0.5f) * rxf / tf - 0.5f));
+					const float uvy = (std::max)(static_cast<float>(tloY), (std::min)(static_cast<float>(thiY), (static_cast<float>(yy) + 0.5f) * ryf / tf - 0.5f));
+					const int x0 = static_cast<int>(std::floor(uvx)), y0 = static_cast<int>(std::floor(uvy));
+					const float fx = uvx - static_cast<float>(x0), fy = uvy - static_cast<float>(y0);
+					auto clampTileF = [&](int tx, int ty) -> const FVec4& {
+						return gains.at((std::max)(tloX, (std::min)(thiX, tx)), (std::max)(tloY, (std::min)(thiY, ty)));
+					};
+					const FVec4& a = clampTileF(x0, y0); const FVec4& bT = clampTileF(x0 + 1, y0);
+					const FVec4& c = clampTileF(x0, y0 + 1); const FVec4& d = clampTileF(x0 + 1, y0 + 1);
+					auto mixF = [&](float pa, float pb, float pc, float pd) {
+						return (pa * (1.0f - fx) + pb * fx) * (1.0f - fy) + (pc * (1.0f - fx) + pd * fx) * fy;
+					};
+					const FVec4 g{ mixF(a.x, bT.x, c.x, d.x), mixF(a.y, bT.y, c.y, d.y),
+						mixF(a.z, bT.z, c.z, d.z), mixF(a.w, bT.w, c.w, d.w) };
 					const float f = (std::max)(0.0f, (std::min)(1.0f, 1.0f - static_cast<float>(kWienerKappa) * g.w / (e1 + eps)));
 					const float o = yv + (g.x - 1.0f) * (1.0f - f) * dd1 + (g.y - 1.0f) * f * dd1 + (g.z - 1.0f) * f * dd2;
 					const float clamped = (std::max)(0.0f, (std::min)(1.0f, o));

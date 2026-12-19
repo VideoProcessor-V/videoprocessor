@@ -17,6 +17,13 @@
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2StandIns.h>
 #include <VP-V/segments/OutputSegments.h>
+#if defined(_WIN32)
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
+#include <VP-V/tests/support/SharedTestPlCache.h>
+#include <libplacebo/d3d11.h>
+#else
+#include <libplacebo/dummy.h>
+#endif
 
 #include <cmath>
 #include <limits>
@@ -253,20 +260,137 @@ namespace TdV2HeliumAuditRedNs
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(Sec3_05_GpuLateCarrySupportsPureMultiplicativeCodeFlag)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Sec3_05_GpuLateCarrySupportsPureMultiplicativeCodeFlag)
 		{
-			TdV2::Gpu::TdV2GpuLateCarryController lc;
-			TdV2::Gpu::GpuLateCarryInput defIn;
+			// Create real WARP pl_gpu device + dispatch matching GroupATdV2AuditFixTests.cpp.
+			pl_log_params lp = pl_log_default_params;
+			lp.log_level = PL_LOG_WARN;
+			pl_log log = pl_log_create(PL_API_VER, &lp);
+			Assert::IsNotNull(log, L"Sec3-05: pl_log_create failed on WARP");
+#if defined(_WIN32)
+			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
+			pl_d3d11 d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
+			Assert::IsNotNull(d3d11, L"Sec3-05: pl_d3d11_create failed on WARP");
+			pl_gpu gpu = d3d11->gpu;
+#else
+			pl_gpu_dummy_params dp = pl_gpu_dummy_default_params;
+			pl_gpu gpu = pl_gpu_dummy_create(log, &dp);
+#endif
+			Assert::IsNotNull(gpu, L"Sec3-05: WARP pl_gpu is null");
+			pl_dispatch dispatch = pl_dispatch_create(log, gpu);
+			Assert::IsNotNull(dispatch, L"Sec3-05: pl_dispatch_create failed on WARP");
+
+			struct ScopedWarp
+			{
+				pl_log log;
+#if defined(_WIN32)
+				pl_d3d11 d3d11;
+#endif
+				pl_gpu gpu;
+				pl_dispatch dispatch;
+				~ScopedWarp()
+				{
+					if (dispatch) pl_dispatch_destroy(&dispatch);
+#if defined(_WIN32)
+					if (d3d11) ::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
+#else
+					if (gpu) pl_gpu_dummy_destroy(&gpu);
+#endif
+					if (log) pl_log_destroy(&log);
+				}
+			} warpGuard{ log,
+#if defined(_WIN32)
+				d3d11,
+#endif
+				gpu, dispatch };
+
+			auto makeTex = [&](int tw, int th, int comps, bool storable, const float* data) -> pl_tex
+			{
+				pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, comps, 32, 32,
+					static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | (storable ? PL_FMT_CAP_STORABLE : 0)));
+				Assert::IsNotNull(fmt, L"Sec3-05: float format unavailable");
+				pl_tex_params tp{};
+				tp.w = tw;
+				tp.h = th;
+				tp.format = fmt;
+				tp.sampleable = true;
+				tp.storable = storable;
+				tp.host_readable = true;
+				tp.host_writable = (data == nullptr);
+				tp.initial_data = data;
+				pl_tex t = pl_tex_create(gpu, &tp);
+				Assert::IsNotNull(t, L"Sec3-05: pl_tex_create failed");
+				return t;
+			};
+			struct OwnedTex
+			{
+				pl_gpu g;
+				pl_tex t;
+				~OwnedTex() { if (g && t) pl_tex_destroy(g, &t); }
+			};
+
+			constexpr int w = 32, h = 32, cellPx = 16;
+			const int cw = w / cellPx, ch = h / cellPx;
+			const double cleanCode10 = 300.0;
+			const double cleanCode11 = 295.0;
+			const double codeScale = 1024.0;
+			const double stepTotalVar = 16.0;
+			const double zeroNorm = 11520.0 / 65535.0;
+			const float v11Norm = static_cast<float>(cleanCode11 / codeScale);
+
+			std::vector<float> fClean10(static_cast<size_t>(w * h), static_cast<float>(cleanCode10));
+			std::vector<float> fDelta10(static_cast<size_t>(w * h), 3.0f);
+			std::vector<float> fClean11Norm(static_cast<size_t>(w * h), v11Norm);
+			OwnedTex tClean10{ gpu, makeTex(w, h, 1, false, fClean10.data()) };
+			OwnedTex tDelta10{ gpu, makeTex(w, h, 1, false, fDelta10.data()) };
+			OwnedTex tClean11{ gpu, makeTex(w, h, 1, false, fClean11Norm.data()) };
+			OwnedTex tOutAff{ gpu, makeTex(w, h, 1, true, nullptr) };
+			OwnedTex tOutMul{ gpu, makeTex(w, h, 1, true, nullptr) };
+			const CellMotionField motion = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0);
+
+			auto runMode = [&](bool affine, pl_tex outTex) -> double
+			{
+				TdV2::Gpu::TdV2GpuLateCarryController lc;
+				struct ScopedReset { TdV2::Gpu::TdV2GpuLateCarryController* c; pl_gpu g; ~ScopedReset() { c->Reset(g); } } rg{ &lc, gpu };
+				StandInRegistry standIns;
+				Assert::IsTrue(lc.OnOnTimeFrameGpu(gpu, dispatch, 10u, tDelta10.t, tClean10.t, &standIns, 1.0, 10, ActiveRect::Full(w, h), affine),
+					L"Sec3-05: OnOnTimeFrameGpu failed");
+				TdV2::Gpu::GpuLateCarryInput in{};
+				in.seq = 11u;
+				in.curCleanTex = tClean11.t;
+				in.cpuMotion = &motion;
+				in.stepTotalVar = stepTotalVar;
+				in.pixelBoundKappa = 1.0;
+				in.cellPx = cellPx;
+				in.curCleanCodeScale = codeScale;
+				in.curCleanCodeAffine = affine;
+				in.sourceBits = 10;
+				const TdV2::Gpu::GpuLateCarryDecision dec = lc.OnLateFrameGpu(gpu, dispatch, in, outTex, &standIns);
+				Assert::IsTrue(dec.carried && !dec.expired && dec.lateStreak == 1,
+					L"Sec3-05: OnLateFrameGpu must carry frame 11");
+				TdV2Plane outPlane;
+				Assert::IsTrue(TdV2::Gpu::Detail::DownloadPlaneR32F(gpu, outTex, w, h, outPlane),
+					L"Sec3-05: DownloadPlaneR32F failed");
+				return outPlane.at(w / 2, h / 2);
+			};
+
+			// Default GpuLateCarryInput stays affine-compatible.
+			const TdV2::Gpu::GpuLateCarryInput defIn;
 			Assert::IsTrue(defIn.curCleanCodeAffine, L"Sec3-05: default GpuLateCarryInput stays affine-compatible");
-			defIn.curCleanCodeAffine = false;
-			Assert::IsFalse(defIn.curCleanCodeAffine, L"Sec3-05: caller can select pure-multiplicative TD_IN_CODE_NO_ZERO mode");
-			// Exercise production null-GPU rejection path with both affine=true and affine=false modes.
-			Assert::IsFalse(lc.OnOnTimeFrameGpu(nullptr, nullptr, 1u, nullptr, nullptr, nullptr, 1.0, 10, ActiveRect::Full(32, 32), true),
-				L"Sec3-05 control: affine OnOnTimeFrameGpu rejects null GPU cleanly");
-			Assert::IsFalse(lc.OnOnTimeFrameGpu(nullptr, nullptr, 1u, nullptr, nullptr, nullptr, 1.0, 10, ActiveRect::Full(32, 32), false),
-				L"Sec3-05: pure-multiplicative OnOnTimeFrameGpu rejects null GPU cleanly");
+
+			// Affine: curC = (v11 - 11520/65535) * 1024 -> desiredDir = 300 - curC ~= 185.0027 -> Huber taper (sqrt(9*16)/desiredDir).
+			// Multiplicative (TD_IN_CODE_NO_ZERO): curC = v11 * 1024 = 295 -> desiredDir = 5.0 -> no taper -> out = 3.0 * (2/3) = 2.0.
+			const double outAff = runMode(true, tOutAff.t);
+			const double outMul = runMode(false, tOutMul.t);
+			const double desiredAff = cleanCode10 - (static_cast<double>(v11Norm) - zeroNorm) * codeScale;
+			const double expectedAff = 2.0 * std::sqrt((9.0 * stepTotalVar) / (desiredAff * desiredAff));
+			const double expectedMul = 2.0;
+			Assert::IsTrue(std::isfinite(outAff) && std::isfinite(outMul), L"Sec3-05: GPU outputs must be finite");
+			Assert::AreEqual(expectedMul, outMul, 1e-3, L"Sec3-05: multiplicative mode must unpack curC = v * scale");
+			Assert::AreEqual(expectedAff, outAff, 1e-3, L"Sec3-05: affine mode must unpack curC = (v - 11520/65535) * scale");
+			Assert::IsTrue(std::fabs(outMul - outAff) > 1.0, L"Sec3-05: affine vs multiplicative outputs must be strongly distinct");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(Sec3_07_BuildPipelineSlotsPlanHonorsEffectiveLowLatency)

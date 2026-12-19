@@ -11541,8 +11541,8 @@ namespace Tests
 			Assert::IsTrue(burstMin >= 0 && burstMax <= 1023 && (burstMax - burstMin) > 200,
 				HarnessWide("GAP-22: recovered burst output lost nominal 10-bit contrast range: [" +
 					std::to_string(burstMin) + ".." + std::to_string(burstMax) + "]").c_str());
-			Assert::IsTrue(std::abs(burstMin - ctrlMin) <= 40 && std::abs(burstMax - ctrlMax) <= 40 &&
-				std::abs(burstMean - ctrlMean) <= 80.0,
+			Assert::IsTrue(std::abs(burstMin - ctrlMin) <= 4 && std::abs(burstMax - ctrlMax) <= 4 &&
+				std::abs(burstMean - ctrlMean) <= 2.0,
 				HarnessWide("GAP-22: recovered burst sample range diverged from steady control (ctrl mean=" +
 					std::to_string(ctrlMean) + ", burst mean=" + std::to_string(burstMean) + ")").c_str());
 		}

@@ -2422,6 +2422,39 @@ namespace WaveP3GpuParityTestsNs
 				const CropParity p2 = cropParity(cropDark2, cpu2, rcpu2, f2DarkShift, rep2, 18);
 				assertCropParity(p2, "cropped localSplit frame 2 (cropB shifted 2px, history reset)", false);
 
+				// Frame 3 continues on cropB (consecutive, non-reset): history carries with real gains and bars reach the reference.
+				{
+					const Image f3Dark = applyBars(fineFrame, 18, 64.0);
+					const Image rep3 = replicateCropBars(f3Dark, 18);
+					TexGuard t3Dark(gpu, UploadTextureRestoreImage(gpu, f3Dark));
+					VpvTestSupport::P11MemoRig p11Rig3(gpu);
+					p11Rig3.Offer(811u, f1Dark);
+					p11Rig3.Offer(812u, f2DarkShift);
+					p11Rig3.Offer(813u, f3Dark);
+					GrainSplit::Gpu::VariantOwner variantOwner3;
+					Assert::IsTrue(variantOwner3.Register(p11Rig3.memo, W, H) == VpSkeleton::SkeletonMemo::Registration::Registered);
+					TextureRestoreGuard mod3(gpu);
+					TextureRestore::Params cp3 = cp2;
+					cp3.sequence = 813u;
+					cp3.picture = cropB;
+					TextureRestore::Params gp1 = cp1, gp2 = cp2, gp3 = cp3;
+					gp1.memo = gp2.memo = gp3.memo = &p11Rig3.memo;
+					pl_frame o1{}, o2{}, o3{};
+					Assert::IsTrue(mod3.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(t1Dark.tex, 16, 10, 6), gp1, o1, false),
+						Wide(mod3.mod.LastError()).c_str());
+					(void)DownloadR16AsTenBitCodes(gpu, dev.dispatch, o1.planes[0].texture);
+					Assert::IsTrue(mod3.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(t2Dark.tex, 16, 10, 6), gp2, o2, false),
+						Wide(mod3.mod.LastError()).c_str());
+					(void)DownloadR16AsTenBitCodes(gpu, dev.dispatch, o2.planes[0].texture);
+					Assert::IsTrue(mod3.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(t3Dark.tex, 16, 10, 6), gp3, o3, false),
+						Wide(mod3.mod.LastError()).c_str());
+					const Image cropDark3 = DownloadR16AsTenBitCodes(gpu, dev.dispatch, o3.planes[0].texture);
+					const Image cpu3 = cpuCrop.Frame(f3Dark, cp3);
+					const Image rcpu3 = cpuCropReplicated.Frame(rep3, cp3);
+					const CropParity p3 = cropParity(cropDark3, cpu3, rcpu3, f3Dark, rep3, 18);
+					assertCropParity(p3, "cropped localSplit frame 3 (cropB consecutive)", true);
+				}
+
 				// Negative control: frame 2 bumped by +1 code on rows H/2 - 8 .. H/2 + 7 (interior rows, 46 rows from either bar),
 				// run through the same GPU path, against the unbumped reference: the interior bound must see it.
 				{
