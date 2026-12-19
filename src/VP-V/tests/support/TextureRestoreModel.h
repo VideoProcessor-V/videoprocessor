@@ -482,7 +482,7 @@ namespace TextureRestoreModel
 			const T sNTotal = sNSum / whiteSum;
 			const T gDom = T(1) - smooth01(excess, excess + sigLo, (qBest * denomEff) / (std::max)(sNTotal * calD + sigFloor, T(1e-30)));
 			const T sn1Target = (std::min)(sN1, (sNTotal * calD / denomEff) * f1);
-			const T sn2Target = (std::max)(sN2, (std::max)((sNTotal * calD / denomEff) * f2, qE2));
+			const T sn2Target = (std::max)(sN2, (sNTotal * calD / denomEff) * f2);
 			sN1 = sN1 + (sn1Target - sN1) * gDom;
 			sN2 = sN2 + (sn2Target - sN2) * gDom;
 		}
@@ -822,8 +822,9 @@ namespace TextureRestoreModel
 					newRef.at(tx, ty) = r;
 					const double bandRatio = (sN1 > 1e-6 * fg) ? (sN2 / sN1) : whiteR21;
 					const double gG = Clamp(std::sqrt((r.x + fg) / ((sN1 + fg) * (1.0 + kGrainMargin))), 1.0, (std::min)(cap, 1.0 + kGrainGainBound));
-					// P-TD E4 (mirrors the REF shader): same-band Parseval spillover subtraction, lambda = n1Share / n1Share = 1.
-					const double r1Sig = (std::max)(r.y - (std::max)(r.x - sN1, 0.0), T1);
+					// P-TD E4 (mirrors the REF shader): C1-smooth Parseval spillover subtraction over r.x / r.y in [1, 2].
+					const double r1SpillW = RampMath::Smoothstep<double>(1.0, 2.0, r.x / (std::max)(r.y, 1e-6), RampMath::SmoothRule::Unguarded);
+					const double r1Sig = (std::max)(r.y - r1SpillW * (std::max)(r.x - sN1, 0.0), T1);
 					double gT1 = Clamp(std::sqrt((r1Sig + ft) / (T1 + kTextureMargin * sN1 + ft)), 1.0, cap);
 					double gT2 = Clamp(std::sqrt((r.z + ft) / (T2 + kTextureMargin * sN2 + ft)), 1.0, cap);
 					const double w = RampMath::Smoothstep<double>(kFocusLo, kFocusHi, F, RampMath::SmoothRule::Unguarded) * RampMath::Smoothstep<double>(kFocusLo, kFocusHi, r.w, RampMath::SmoothRule::Unguarded) *

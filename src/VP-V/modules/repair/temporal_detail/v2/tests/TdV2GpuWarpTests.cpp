@@ -7715,7 +7715,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 						seedChromaAnchorCpuAndGpu(cpuChReuse, 2210u);
 
 					ChromaProcessInput cInNonLean{};
-					cInNonLean.seq = static_cast<uint64_t>(2215 + refK);
+					cInNonLean.seq = (refK == 3) ? 2211u : static_cast<uint64_t>(2215 + refK);
 					cInNonLean.deliveredFormat = DeliveredChromaFormat::Yuv420;
 					cInNonLean.codedSubsampling = ChromaSubsampling::Yuv420;
 					cInNonLean.siting = siting;
@@ -7822,7 +7822,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 						seedChromaAnchorCpuAndGpu(cpuChLean, 2220u);
 
 					ChromaProcessInput cInLean = cInNonLean;
-					cInLean.seq = static_cast<uint64_t>(2225 + refK);
+					cInLean.seq = (refK == 3) ? 2221u : static_cast<uint64_t>(2225 + refK);
 					cInLean.lumaCellDiagC = &cpuLumaRes.lumaCellDiagC;
 					const ChromaProcessResult cpuLeanRes = cpuChLean.ProcessFrame(cInLean, nullptr);
 					Assert::AreEqual(static_cast<size_t>(refK), cpuLeanRes.activeRefCount);

@@ -1584,7 +1584,12 @@ public:
 				cfgNoEvUnc.enableEvidenceMotionGate = false;
 				cfgNoEvUnc.enableEmpiricalBayesShrinkage = false;
 
-				TdV2GpuEngine engRing(cfgNoEvRing), engUnc(cfgNoEvUnc), engZero(cfgNoEvRing);
+				Config cfgZeroShear = cfgNoEvRing;
+				// Use A1_ThreeCorneredHat and pixelBoundKappa = 3.0 for the negative control so the Delta = 16.0
+				// A2 prior cap does not drive w_prev ~= 1e-4..3e-3 independently of the shear gate.
+				cfgZeroShear.estimator = VarianceEstimator::A1_ThreeCorneredHat;
+				cfgZeroShear.pixelBoundKappa = 3.0;
+				TdV2GpuEngine engRing(cfgNoEvRing), engUnc(cfgNoEvUnc), engZero(cfgZeroShear);
 				ScopedGpuRelease<TdV2GpuEngine> gRing{ &engRing, wc.gpu }, gUnc{ &engUnc, wc.gpu }, gZero{ &engZero, wc.gpu };
 				arenaB.BeginFrame();
 				Assert::IsTrue(engRing.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 20u, tPrev.tex, bFull, 10, &arenaB));
@@ -1633,10 +1638,8 @@ public:
 				for (int y = 20; y < 44; ++y)
 					for (int x = 74; x <= 79; ++x)
 						maxZeroShearBleed = (std::max)(maxZeroShearBleed, std::fabs(pZero.at(x, y) - curNoisy.at(x, y)));
-				// EvPassB: At default pixelBoundKappa = 1.0 with Delta = 16.0, phi = 1/6, pi0 = 0:
-				// totalVar = 49.7778, jointBound = sqrt(49.7778 * (gL+gM+gH)) = 6.3983 LSB (sum of per-band = 8.5059 LSB < 10.0).
-				Assert::IsTrue(maxZeroShearBleed > 3.0,
-					L"M4-06 negative control: zero-shear MV atlas on 860.0 foreground block must bleed > 3.0 codes into x in [74..79]");
+				Assert::IsTrue(maxZeroShearBleed > 10.0,
+					L"M4-06 negative control: zero-shear MV atlas on 860.0 foreground block must bleed > 10.0 codes into x in [74..79]");
 			}
 		}
 
