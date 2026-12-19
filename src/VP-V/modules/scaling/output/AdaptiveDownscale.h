@@ -198,14 +198,14 @@ namespace AdaptiveDownscale
 	{
 		y = y > 0.0 ? y : 0.0;
 		if (t.mode < 0.5)
-			return (std::max)(std::pow(y / (std::max)(t.a, 1e-6), 1.0 / (std::max)(t.g, 1e-6)) - t.b, 0.0);
+			return (std::max)(std::pow(y / (std::max)(static_cast<double>(t.a), 1e-6), 1.0 / (std::max)(static_cast<double>(t.g), 1e-6)) - t.b, 0.0);
 		if (t.mode < 1.5)
 		{
 			const double v = std::pow(y * (203.0 / 10000.0), 0.1593017578125);
 			const double pqR = (0.8359375 + 18.8515625 * v) / (1.0 + 18.6875 * v);
 			return pqR > 0.0 ? std::pow(pqR, 78.84375) : 0.0;
 		}
-		const double v = std::pow(y / (std::max)(t.a, 1e-6), 1.0 / (std::max)(t.g, 1e-6)) * 12.0;
+		const double v = std::pow(y / (std::max)(static_cast<double>(t.a), 1e-6), 1.0 / (std::max)(static_cast<double>(t.g), 1e-6)) * 12.0;
 		const double x = v <= 1.0 ? 0.5 * std::sqrt(v) : 0.17883277 * std::log((std::max)(v - 0.28466892, 1e-6)) + 0.55991073;
 		return (x - t.b) / (std::max)(1.0 - t.b, 1e-6);
 	}

@@ -26,6 +26,7 @@
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/modules/repair/grain_split/P10gCpu.h>
 #include <VP-V/modules/repair/grain_split/P10gFacts.h>
+#include <DebugLog.h>
 #include <libplacebo/d3d11.h>
 
 #include <algorithm>
@@ -379,22 +380,16 @@ namespace FastObjects
 				if (dropped > 0u)
 				{
 					pendingDroppedOnReinit += dropped;
-					if (log != nullptr)
-					{
-						PL_WARN(log,
-							"FastObjects P10gGpuReader: dropped %llu pending readback slot(s) on reinit (%dx%d -> %dx%d, gpuChanged=%d)",
-							static_cast<unsigned long long>(dropped), rbW, rbH, gw, gh, gpuChanged ? 1 : 0);
-					}
+					DebugLog::Log(
+						"FastObjects P10gGpuReader: dropped %llu pending readback slot(s) on reinit (%dx%d -> %dx%d, gpuChanged=%d)",
+						static_cast<unsigned long long>(dropped), rbW, rbH, gw, gh, gpuChanged ? 1 : 0);
 				}
 				if (!readback.Create(log, gpu, kReadbackSlots, gw, gh, 1, LedDrive::CopyFormat::R32F))
 				{
 					++readbackCreateFailures;
-					if (log != nullptr)
-					{
-						PL_ERR(log,
-							"FastObjects P10gGpuReader: NativeCopyReadback::Create failed (%dx%d, R32F)",
-							gw, gh);
-					}
+					DebugLog::Log(
+						"FastObjects P10gGpuReader: NativeCopyReadback::Create failed (%dx%d, R32F)",
+						gw, gh);
 					boundGpu = nullptr;
 					rbW = rbH = 0;
 					return false;
@@ -433,12 +428,9 @@ namespace FastObjects
 			if (!readback.Start(chosen, tex, nullptr))
 			{
 				++readbackStartFailures;
-				if (log != nullptr)
-				{
-					PL_WARN(log,
-						"FastObjects P10gGpuReader: NativeCopyReadback::Start failed (slot=%d, %dx%d)",
-						chosen, gw, gh);
-				}
+				DebugLog::Log(
+					"FastObjects P10gGpuReader: NativeCopyReadback::Start failed (slot=%d, %dx%d)",
+					chosen, gw, gh);
 				return false;
 			}
 			(void)readback.FlushPending();

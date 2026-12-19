@@ -421,6 +421,7 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
     }
     return false;
 }
+)GLSL" R"GLSL(
 bool in_pic(vec2 lp) { return all(greaterThanEqual(lp, pic_min)) && all(lessThan(lp, pic_max)); }
 void clip_pic_ab(inout vec2 la, inout vec2 lb, out bool aIn, out bool bIn) {
     aIn = in_pic(la); bIn = in_pic(lb);

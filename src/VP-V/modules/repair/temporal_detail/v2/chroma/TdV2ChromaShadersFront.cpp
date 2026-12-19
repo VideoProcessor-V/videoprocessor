@@ -3620,6 +3620,9 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                                 blurrierEb = td_ref_spatially_blurrier(chRefEH.w, refBandE, ownCkkEb, gTerm, qMarginChEb, nEffOwnEb, wgHEb);
                             }
                         }
+)GLSL";
+
+		extern const char* const kPassChromaEbPriorPrepPart2b = R"GLSL(
                         if (betaBiPred > 0.0)
                         {
                             float uPerpClean = td_est_ortho_bipred(C[k][k], C[partner][partner], C[k][partner], poolBandGChEb, bGain, psdScale, 0.0);
@@ -3759,7 +3762,7 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
 		const std::string& CachedPassChromaEbPriorPrepBody()
 		{
 			static const std::string cached =
-				std::string(kPassChromaEbPriorPrepPart1) + kPassChromaEbPriorPrepPart1b + kPassChromaEbPriorPrepPart2;
+				std::string(kPassChromaEbPriorPrepPart1) + kPassChromaEbPriorPrepPart1b + kPassChromaEbPriorPrepPart2 + kPassChromaEbPriorPrepPart2b;
 			return cached;
 		}
 
