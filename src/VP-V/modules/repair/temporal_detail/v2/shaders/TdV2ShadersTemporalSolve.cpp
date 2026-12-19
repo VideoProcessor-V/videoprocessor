@@ -1264,10 +1264,8 @@ float td_eff_low_band_base_grain_var(float rawRetG, float ownG, float gainLow, f
     float g = (!td_is_bad(gate) && gate > 0.0) ? min(1.0, gate) : 0.0;
     if (!hasCleanSplit)
         return retG * g;
-    if (td_is_bad(gainLow) || !((1.0 - gainLow) > TD_NUM_FLOOR))
-        return retG * g;
-    float og = (!td_is_bad(ownG) && ownG > 0.0) ? ownG : 0.0;
-    return g * (retG + (og / (1.0 - gainLow)));
+    // EvPassB (1:1 CPU EffectiveLowBandBaseGrainVar): avoid ~33x inflation on full-band clean splits.
+    return retG * g;
 }
 
 float td_band_origin(int b)
@@ -1494,7 +1492,11 @@ float td_warp_debiased_parseval_deficit(
         return 0.0;
     float curE = max(0.0, curBandE - max(0.0, gTerm));
     float bw = clamp(warpGain, 0.05, 1.0);
-    float refERaw = td_coherent_ref_band_energy(curBandE, refBandERaw, ownCkk, gTerm, gTerm, bw);
+    // EvPassB (1:1 CPU): block orthogonal/anti-correlated noisy refs even when curBandE <= gCurCoh.
+    if (curE > TD_NUM_FLOOR && !(0.5 * (curBandE + refBandERaw - ownCkk) > 0.0))
+        return 0.0;
+    float gCurCoh = max(0.0, gTerm) + max(0.0, qMargin);
+    float refERaw = td_coherent_ref_band_energy(curBandE, refBandERaw, ownCkk, gCurCoh, gTerm, bw);
     if (!(refERaw > TD_NUM_FLOOR))
         return 0.0;
     float hatS = refERaw / bw;
@@ -1515,7 +1517,8 @@ float td_warp_debiased_parseval_deficit(
     float sqrtTerm = sqrt(hatS) - sqrt(bw * curE);
     if (!(sqrtTerm > 0.0))
         return 0.0;
-    float dE = (1.0 - alpha) * sqrtTerm * sqrt(refERaw * bw) * dropGate * snrGate;
+    float rawDeficit = max(0.0, refERaw - bw * curE);
+    float dE = rawDeficit * dropGate * snrGate;
     return (!td_is_bad(dE) && dE > 0.0) ? dE : 0.0;
 }
 

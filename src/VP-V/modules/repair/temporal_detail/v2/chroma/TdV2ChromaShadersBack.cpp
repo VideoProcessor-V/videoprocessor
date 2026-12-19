@@ -531,7 +531,7 @@ vec2 ownGrainVar = (u_has_clean_split > 0.5 && ogCell.z > 0.5)
                         ? texelFetch(cell_stats_cb, ivec2(b * TD_CW + ncx, TD_CH + ncy), 0)
                         : texelFetch(cell_stats_cr, ivec2(b * TD_CW + ncx, TD_CH + ncy), 0);
                     vec2 t2 = t2full.xy;
-                    if (b != 1 && (dx != 0 || dy != 0) && hasOwnStats)
+                    if (!coarseOnly && b != 1 && (dx != 0 || dy != 0) && hasOwnStats)
                     {
                         float invNc = 1.0 / nc;
                         float nTr = 0.0;

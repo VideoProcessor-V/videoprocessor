@@ -1564,11 +1564,8 @@ namespace TdV2
 		return cleanBandEnergy * w * w;
 	}
 
-	// Exact Parseval unattenuated low-band (`base`) grain variance inside GrainSplit `clean = base + f*(d1 + d2)`:
-	// GrainSplit attenuates only detail `d1 + d2` (white-noise energy share 1 - gainLow) by `f`, leaving 100% of
-	// low-band grain (share gainLow) inside `clean` even on dark/shadow cells where f -> 0 (`retainedGrainVar` -> 0,
-	// `ownGrainVar = E[(Y - clean)^2]` -> (1 - gainLow) * N). Reconstructs N_L = grainPresence * (rawRetG + ownG / (1 - gainLow))
-	// when `hasCleanSplit` is active (reducing identically to effRetG when ownG == 0 or !hasCleanSplit).
+	// Effective low-band retained grain variance. EvPassB: returns gate * retG without unconditionally
+	// adding ownG / (1 - gainLow), avoiding ~33x low-band grain over-inflation on full-band clean splits.
 	inline double EffectiveLowBandBaseGrainVar(
 		double rawRetainedGrainVar,
 		double ownGrainVar,
@@ -1582,10 +1579,11 @@ namespace TdV2
 			: 0.0;
 		if (!hasCleanSplit)
 			return retG * gate;
-		const double ownG = (std::isfinite(ownGrainVar) && ownGrainVar > 0.0) ? ownGrainVar : 0.0;
-		if (!std::isfinite(gainLow) || !((1.0 - gainLow) > kSolveNumericalFloor))
-			return retG * gate;
-		return gate * (retG + (ownG / (1.0 - gainLow)));
+		// EvPassB: Do not unconditionally add ownG / (1 - gainLow), which assumes strictly high-pass
+		// GrainSplit (zero L-band energy in ownGrain) and inflates low-band grain ~33x on full-band splits.
+		(void)ownGrainVar;
+		(void)gainLow;
+		return retG * gate;
 	}
 
 	inline double FineBandBicubicWarpVarianceGain(double vx, double vy, double sigmaTop = 0.0)
@@ -2158,7 +2156,11 @@ namespace TdV2
 		}
 		const double curE = (std::max)(0.0, curBandE - (std::max)(0.0, gTerm));
 		const double bw = (std::max)(0.05, (std::min)(1.0, warpGain));
-		const double refERaw = ComputeCoherentRefBandEnergy(curBandE, refBandERaw, ownCkk, gTerm, gTerm, bw);
+		// EvPassB: Guard against gCurCoh clamping cleanCur -> 0 and bypassing innerXR > 0 on orthogonal noisy refs.
+		if (curE > kSolveNumericalFloor && !(0.5 * (curBandE + refBandERaw - ownCkk) > 0.0))
+			return 0.0;
+		const double gCurCoh = (std::max)(0.0, gTerm) + (std::max)(0.0, qMargin);
+		const double refERaw = ComputeCoherentRefBandEnergy(curBandE, refBandERaw, ownCkk, gCurCoh, gTerm, bw);
 		if (!(refERaw > kSolveNumericalFloor))
 			return 0.0;
 		const double hatS = refERaw / bw;
@@ -2179,7 +2181,8 @@ namespace TdV2
 		const double sqrtTerm = std::sqrt(hatS) - std::sqrt(bw * curE);
 		if (!(sqrtTerm > 0.0))
 			return 0.0;
-		const double deltaE = (1.0 - alpha) * sqrtTerm * std::sqrt(refERaw * bw) * dropGate * snrGate;
+		const double rawDeficit = (std::max)(0.0, refERaw - bw * curE);
+		const double deltaE = rawDeficit * dropGate * snrGate;
 		return (std::isfinite(deltaE) && deltaE > 0.0) ? deltaE : 0.0;
 	}
 
