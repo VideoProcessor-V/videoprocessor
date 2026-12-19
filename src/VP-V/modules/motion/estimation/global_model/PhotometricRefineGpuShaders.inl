@@ -192,7 +192,7 @@ void LoadP(out double h[9])
 bool ApplyP(double h[9], double x, double y, out double ox, out double oy)
 {
 	precise double w = h[6] * x + h[7] * y + h[8];
-	if (!(isfinite(w) && w > 1e-6L))
+	if (!(FiniteD(w) && w > 1e-6L))
 	{
 		ox = 0.0L; oy = 0.0L;
 		return false;
@@ -200,7 +200,7 @@ bool ApplyP(double h[9], double x, double y, out double ox, out double oy)
 	double iw = RcpD(w);
 	precise double px = (h[0] * x + h[1] * y + h[2]) * iw;
 	precise double py = (h[3] * x + h[4] * y + h[5]) * iw;
-	if (!(isfinite(px) && isfinite(py)))
+	if (!(FiniteD(px) && FiniteD(py)))
 	{
 		ox = 0.0L; oy = 0.0L;
 		return false;

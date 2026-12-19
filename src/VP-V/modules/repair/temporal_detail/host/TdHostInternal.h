@@ -741,7 +741,7 @@ namespace TdV2
 				wrappedFoMaskSrc = nullptr;
 				return nullptr;
 			}
-			if (wrappedFoMaskTex != nullptr && wrappedFoMaskSrc == d3dTex &&
+			if (wrappedFoMaskTex != nullptr && (ownerGpu == nullptr || ownerGpu == gpu) && wrappedFoMaskSrc == d3dTex &&
 				wrappedFoMaskTex->params.w == expectedCw && wrappedFoMaskTex->params.h == expectedCh)
 			{
 				return wrappedFoMaskTex;

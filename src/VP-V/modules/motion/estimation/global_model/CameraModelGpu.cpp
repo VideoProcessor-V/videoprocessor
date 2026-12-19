@@ -278,7 +278,7 @@ if (blk.x < cm_grid.x && blk.y < cm_grid.y) {
 				zc = 8.0f;
 		}
 		volatile float q1 = rx * rx, q2 = ry * ry;
-		const float r2 = q1 + q2;
+		float r2 = q1 + q2;
 		int l, t = 0;
 		if (ex)
 			l = 3;
@@ -286,6 +286,7 @@ if (blk.x < cm_grid.x && blk.y < cm_grid.y) {
 		{
 			l = 0;
 			zc = 0.0f;
+			r2 = 0.0f;
 		}
 		else if (k.haveResidual != 0 && FiniteF(pres) && pres >= k.pixMin)
 		{

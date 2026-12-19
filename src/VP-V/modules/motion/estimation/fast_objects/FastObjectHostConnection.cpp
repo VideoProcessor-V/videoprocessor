@@ -446,7 +446,8 @@ namespace FastObjects
 			{
 				if (rawTargets[i] == dstD3dTex && wrappedTargets[i] != nullptr)
 				{
-					if (wrappedTargets[i]->params.w == static_cast<int>(dstDesc.Width) &&
+					if ((boundGpu == nullptr || boundGpu == gpu) &&
+						wrappedTargets[i]->params.w == static_cast<int>(dstDesc.Width) &&
 						wrappedTargets[i]->params.h == static_cast<int>(dstDesc.Height))
 					{
 						return wrappedTargets[i];
