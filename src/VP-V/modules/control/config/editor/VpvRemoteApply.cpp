@@ -230,8 +230,13 @@ void StartAsyncRemoteApply(AsyncRemoteApplyArgs args)
                     "its configuration before applying again."), true);
                 return;
             }
-            *args.configPath = QString::fromUtf8(outcome->targetPath);
-            (*args.document)->LoadBytes(args.configPath->toStdWString(), outcome->targetBytes);
+            const QString reloadedPath = QString::fromUtf8(outcome->targetPath);
+            if (!(*args.document)->LoadBytes(reloadedPath.toStdWString(), outcome->targetBytes))
+            {
+                args.setStatus(QStringLiteral("Failed to reload the target's current configuration; keeping your edits."), true);
+                return;
+            }
+            *args.configPath = reloadedPath;
             args.refreshSavedSnapshot();
             *args.hasPendingMigrations = false;
             *args.dirty = false;

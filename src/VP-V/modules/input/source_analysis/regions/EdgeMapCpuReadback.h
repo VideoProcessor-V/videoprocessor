@@ -230,6 +230,8 @@ if (li == 0u)
 				custom.compute_group_size[1] = 16;
 
 				pl_shader sh = pl_dispatch_begin(dispatch_);
+				if (!sh)
+					return false;
 				if (!pl_shader_custom(sh, &custom))
 				{
 					pl_dispatch_abort(dispatch_, &sh);

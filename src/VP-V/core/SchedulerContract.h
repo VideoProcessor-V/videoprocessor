@@ -27,6 +27,7 @@
 
 #include <VP-V/core/PostPresentSpare.h>
 
+#include <cmath>
 #include <cstdint>
 
 namespace VpSkeleton {
@@ -39,8 +40,8 @@ class RenderBudget {
 public:
     void Note(double renderMs)
     {
-        if (!(renderMs >= 0.0))
-            return;   // NaN or negative: ignored
+        if (!std::isfinite(renderMs) || renderMs < 0.0)
+            return;   // NaN, Inf, or negative: ignored
         ewmaMs_ = measured_ ? ewmaMs_ + (renderMs - ewmaMs_) / 8.0 : renderMs;
         measured_ = true;
     }

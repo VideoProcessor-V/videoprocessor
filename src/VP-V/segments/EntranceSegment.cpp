@@ -1007,6 +1007,8 @@ namespace EntranceSegment
 			if (!pl_tex_recreate(gpu, &out.tex[p], &tp))
 				return false;
 			pl_shader sh = pl_dispatch_begin(dispatch);
+			if (!sh)
+				return false;
 			pl_sample_src sample{};
 			sample.tex = src;
 			sample.components = src->params.format->num_components;

@@ -60,7 +60,7 @@ namespace OnePole
 	// The coefficient of ONE frame at rateHz for time constant tauSeconds: 1 - exp(-1 / (tau * rate)).
 	inline double AlphaPerFrame(double tauSeconds, double rateHz)
 	{
-		if (!(tauSeconds > 0.0)) return 1.0;
+		if (!(tauSeconds > 0.0) || !(rateHz > 0.0)) return 1.0;
 		return 1.0 - std::exp(-1.0 / (tauSeconds * rateHz));
 	}
 

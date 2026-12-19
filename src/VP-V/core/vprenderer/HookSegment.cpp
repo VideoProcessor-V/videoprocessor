@@ -253,6 +253,11 @@ namespace HookSegment
 			{
 				// As libplacebo's img_sh: the whole texture, default components.
 				q.sh = pl_dispatch_begin(params->dispatch);
+				if (!q.sh)
+				{
+					MarkFailed(h, "dispatch begin failed");
+					continue;
+				}
 				pl_sample_src src{};
 				src.tex = current;
 				if (!pl_shader_sample_direct(q.sh, &src))

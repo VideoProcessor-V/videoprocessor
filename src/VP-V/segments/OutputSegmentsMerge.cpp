@@ -33,8 +33,7 @@ namespace OutputSegments
 		const pl_gpu releaseGpu = canDestroy ? gpu : nullptr;
 		s3.ReleaseGpu(releaseGpu);
 		runner.Release(releaseGpu);
-		if (!canDestroy)
-			gpu = nullptr;
+		gpu = nullptr;
 	}
 
 	bool Merger::Configure(const PipelineSlots::Registry& registry, bool mergedWanted, uint32_t sampleEvery,

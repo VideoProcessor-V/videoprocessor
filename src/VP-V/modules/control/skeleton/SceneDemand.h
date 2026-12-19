@@ -54,7 +54,12 @@ namespace Vpv
 				std::lock_guard<std::mutex> lock(mutex_);
 				IExternalDemand* demand = host != nullptr ? Demand() : nullptr;
 				if (demand == nullptr)
+				{
+					active_ = false;
+					host_ = nullptr;
+					erasures_ = 0;
 					return false;
+				}
 				const uint64_t erasures = demand->ExternalErasures(host);
 				if (active_ && host_ == host && erasures_ == erasures)
 					return true;

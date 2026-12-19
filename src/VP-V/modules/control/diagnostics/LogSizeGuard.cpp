@@ -235,6 +235,17 @@ namespace Vpv
 				return result;
 			}
 
+			struct SwitchingGuard {
+				std::mutex& mu;
+				std::atomic<bool>& flag;
+				bool active = true;
+				~SwitchingGuard() {
+					if (active) {
+						std::lock_guard<std::mutex> lock(mu);
+						flag.store(false, std::memory_order_release);
+					}
+				}
+			} switchingGuard{ mutex_, switching_, true };
 			{
 				std::lock_guard<std::mutex> lock(mutex_);
 				buffered_.clear();
@@ -256,6 +267,7 @@ namespace Vpv
 			{
 				std::lock_guard<std::mutex> lock(mutex_);
 				switching_.store(false, std::memory_order_release);
+				switchingGuard.active = false;
 				kept.swap(buffered_);
 				dropped = dropped_;
 				dropped_ = 0;

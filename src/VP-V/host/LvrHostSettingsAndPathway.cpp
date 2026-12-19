@@ -27,6 +27,7 @@
 
 #include <VP-V/host/LvrHostInternal.h>
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/core/VramUsers.h>
 #include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/core/lib/RetiredChoiceNotice.h>
 
@@ -1129,7 +1130,14 @@ void VpvHostAccess::BeforeBuild(LibplaceboVideoRenderer& r)
 		if (rs.m_boundImpl == r.m_impl.get())
 			VpvHostAccess::OnGpuReleased(static_cast<void*>(rs.m_boundImpl));
 		else
+		{
+			if (const std::shared_ptr<ImplState> bound = VpvHostStore::FindImplShared(rs.m_boundImpl))
+			{
+				VpSkeleton::VramUsers::Instance().WithdrawAll(bound.get());
+				VpWarmupReaper::UnbindHostOwner(bound.get(), bound->warmupReaperOwnerId);
+			}
 			VpvHostStore::DestroyImpl(rs.m_boundImpl);
+		}
 		rs.m_boundImpl = nullptr;
 	}
 	if (r.m_impl)

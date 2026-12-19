@@ -1518,7 +1518,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	bool m_ingressSourceDiscontinuity = false;
 	// Bounded map of per-sequence metadata (under m_queueMutex; pruned on dequeue/flush).
 	std::unordered_map<uint64_t, VpvQueuedFrameMeta> m_frameMeta;
-	// Last-dequeued frame metadata (render thread only).
+	// Last-dequeued frame metadata (writes guarded by m_queueMutex; read under m_queueMutex on capture thread or on render thread).
 	VpvQueuedFrameMeta m_currentFrameMeta;
 	// Pointer to the Impl currently paired with this renderer (for clean teardown).
 	LibplaceboVideoRenderer::Impl* m_boundImpl = nullptr;

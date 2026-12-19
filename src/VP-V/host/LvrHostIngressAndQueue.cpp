@@ -1404,8 +1404,8 @@ void VpvHostAccess::OnFrameDequeued(
 				s->dejudderAheadPayloadSequence = after.sourceSequence;
 			}
 		}
+		rs.m_currentFrameMeta = dequeuedMeta;
 	}
-	rs.m_currentFrameMeta = dequeuedMeta;
 	s->currentCallbackQpc = dequeuedMeta.callbackQpc;
 	s->dejudderArrivalQpc = dequeuedMeta.arrivalQpc;
 	s->dejudderArrivalIsFrameStart = dequeuedMeta.arrivalIsFrameStart;

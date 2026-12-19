@@ -109,8 +109,10 @@ public:
             const uint64_t actual = after > before ? after - before : 0;
 
             Learned& l = LearnedFor(pickIdx);
-            l.emaUs = static_cast<uint64_t>(static_cast<int64_t>(l.emaUs) +
-                (static_cast<int64_t>(actual) - static_cast<int64_t>(l.emaUs)) / 4);
+            if (actual >= l.emaUs)
+                l.emaUs += (actual - l.emaUs) / 4;
+            else
+                l.emaUs -= (l.emaUs - actual) / 4;
 
             ++r.chunks;
             r.usedUs[static_cast<size_t>(pick->Class())] += actual;

@@ -173,14 +173,17 @@ namespace
 			// immediately instead of stalling 3,000 ms and UI close cancels within <= 100 ms.
 			const ULONGLONG connectDeadline = GetTickCount64() + 3000ULL;
 			int ready = 0;
-			while (GetTickCount64() < connectDeadline)
+			for (;;)
 			{
+				const ULONGLONG now = GetTickCount64();
+				if (now >= connectDeadline)
+					break;
 				if (cancel && cancel->load(std::memory_order_acquire))
 				{
 					connectCancelled = true;
 					break;
 				}
-				const ULONGLONG rem = connectDeadline - GetTickCount64();
+				const ULONGLONG rem = connectDeadline - now;
 				const long sliceMs = static_cast<long>((std::min<ULONGLONG>)(rem, 100ULL));
 				fd_set writable;
 				fd_set excepts;

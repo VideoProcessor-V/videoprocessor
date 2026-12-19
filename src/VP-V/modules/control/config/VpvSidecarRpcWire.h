@@ -41,6 +41,8 @@ namespace VpvSidecarRpc
 
 	inline std::vector<uint8_t> EncodeFrame(const ConfigurationRpcProtocol::Frame& frame)
 	{
+		if (frame.payload.size() > kMaxPayloadBytes)
+			return {};
 		const uint32_t payloadBytes = static_cast<uint32_t>(frame.payload.size());
 		std::vector<uint8_t> wire(kHeaderBytes + frame.payload.size());
 		std::memcpy(wire.data(), kMagic, 4u);

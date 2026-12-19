@@ -295,6 +295,8 @@ bool EarlyUpload::MakeTexture(Entry& e, size_t rowBytes, int height)
 		FAILED(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &e.shared)))
 	{
 		e.uploadTex.Release();
+		e.rowBytes = 0;
+		e.height = 0;
 		return false;
 	}
 	e.rowBytes = rowBytes;
@@ -319,12 +321,16 @@ EarlyUpload::SlotHandle EarlyUpload::Upload(const void* data, size_t rowBytes, i
 		const size_t allowed = capBytes / std::max<size_t>(frameBytes, 1);
 		// A free slot whose every GPU use has been released.
 		const uint64_t released = releasedFence->GetCompletedValue();
+		if (released == UINT64_MAX)
+			return nullptr;
 		// refs/105 5a: the second reader's releases too (a slot it still reads is not free).
 		RefreshTimedOutDetachLocked();
 		// A detached reader whose wait ran out still holds its slots until timedOutFence reaches its value.
 		ID3D11Fence* const readerFence = readerReleasedFence ? readerReleasedFence.p : timedOutFence.p;
 		const bool reader = readerFence != nullptr;
 		const uint64_t readerReleased = reader ? readerFence->GetCompletedValue() : 0;
+		if (reader && readerReleased == UINT64_MAX)
+			return nullptr;
 		// audit 2026-10-16: after a frame size change, free the textures the
 		// new size will not reuse (beyond the slots the cap allows, or of the
 		// old size), so the pool stays within its byte cap. Slots still held
@@ -524,7 +530,13 @@ pl_tex EarlyUpload::AcquireQuietAware(Slot& slot, bool* uploadPendingOut)
 	Entry& e = entries[static_cast<size_t>(slot.index)];
 	if (!e.uploadTex || !e.shared)
 		return nullptr;
-	if (uploadedFence->GetCompletedValue() < slot.uploadValue)
+	const uint64_t completedUpload = uploadedFence->GetCompletedValue();
+	if (completedUpload == UINT64_MAX)
+	{
+		error = "upload fence device removed";
+		return nullptr;
+	}
+	if (completedUpload < slot.uploadValue)
 	{
 		if (uploadPendingOut)
 			*uploadPendingOut = true;
@@ -680,7 +692,10 @@ void EarlyUpload::DetachReader()
 
 void EarlyUpload::RefreshTimedOutDetachLocked()
 {
-	if (!timedOutFence || timedOutFence->GetCompletedValue() < timedOutValue)
+	if (!timedOutFence)
+		return;
+	const uint64_t completed = timedOutFence->GetCompletedValue();
+	if (completed == UINT64_MAX || completed < timedOutValue)
 		return;
 	timedOutFence.Release();
 	timedOutValue = 0;
@@ -699,14 +714,19 @@ void EarlyUpload::DetachReaderLocked()
 		const uint64_t value = ++nextReaderValue;
 		readerContext->Signal(readerReleasedFenceR, value);
 		readerContext->Flush();
-		if (readerReleasedFence->GetCompletedValue() < value)
+		const uint64_t initialCompleted = readerReleasedFence->GetCompletedValue();
+		if (initialCompleted == UINT64_MAX || initialCompleted < value)
 		{
-			HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-			if (done && SUCCEEDED(readerReleasedFence->SetEventOnCompletion(value, done)))
-				WaitForSingleObject(done, 100);
-			if (done)
-				CloseHandle(done);
-			if (readerReleasedFence->GetCompletedValue() < value)
+			if (initialCompleted != UINT64_MAX)
+			{
+				HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+				if (done && SUCCEEDED(readerReleasedFence->SetEventOnCompletion(value, done)))
+					WaitForSingleObject(done, 100);
+				if (done)
+					CloseHandle(done);
+			}
+			const uint64_t afterCompleted = readerReleasedFence->GetCompletedValue();
+			if (afterCompleted == UINT64_MAX || afterCompleted < value)
 			{
 				++stats.readerDetachTimeouts;
 				// IN-A-09: the reader's GPU work may still read the slots: keep them busy until the fence reaches

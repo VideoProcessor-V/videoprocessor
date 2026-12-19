@@ -40,6 +40,11 @@ namespace Vpv
 			custom.compute_group_size[0] = 16;
 			custom.compute_group_size[1] = 16;
 			pl_shader sh = pl_dispatch_begin(dispatch);
+			if (!sh)
+			{
+				why = "edge_map: dispatch begin failed";
+				return false;
+			}
 			if (!pl_shader_custom(sh, &custom))
 			{
 				pl_dispatch_abort(dispatch, &sh);

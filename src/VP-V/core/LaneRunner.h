@@ -302,7 +302,7 @@ public:
         const StepOutcome res = CompleteJobLocked(st, &droppedSrc);
         if (res == StepOutcome::Published)
             st.counters.renderAssisted.fetch_add(1, std::memory_order_relaxed);
-        return true;
+        return res != StepOutcome::WaitingDevice;
     }
 
     // ---- the product's lane thread only ----

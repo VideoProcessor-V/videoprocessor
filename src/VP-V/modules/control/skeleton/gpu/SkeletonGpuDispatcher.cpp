@@ -535,6 +535,8 @@ namespace Vpv
 							++m_counters.releasesDone;
 						}
 					}
+					if (ps.timer && m_gpu)
+						pl_timer_destroy(m_gpu, &ps.timer);
 					ok = false;
 				}
 			if (dims.width > 0 && dims.height > 0 && !m_products.empty())
@@ -561,7 +563,7 @@ namespace Vpv
 			{
 				m_graphKey = key;
 				m_settingsGen = settingsGen;
-				if (m_counters.failures == 0)
+				if (m_counters.failures == 0 && m_counters.warmupFailures == 0)
 					m_error.clear();
 			}
 			return ok;
@@ -813,9 +815,12 @@ namespace Vpv
 				}
 			}
 
-			m_warmedGpu = m_gpu;
-			m_warmedKey = warmKey;
-			if (!warmOk)
+			if (warmOk)
+			{
+				m_warmedGpu = m_gpu;
+				m_warmedKey = warmKey;
+			}
+			else
 			{
 				++m_counters.warmupFailures;
 				if (m_error.empty())
@@ -923,13 +928,14 @@ namespace Vpv
 				{
 					if (kv.second.tex.use_count() == 1)
 						++m_counters.releasesDone;
+					else
+						m_graveyard.push_back(kv.second.tex);
 					kv.second.tex.reset();
 				}
 				if (kv.second.timer && m_gpu)
 					pl_timer_destroy(m_gpu, &kv.second.timer);
 			}
 			m_products.clear();
-			m_graveyard.clear();
 			DrainRetiredTextures();
 			for (Tap& t : m_taps)
 			{

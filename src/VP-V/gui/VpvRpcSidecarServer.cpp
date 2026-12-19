@@ -186,7 +186,6 @@ void VpvRpcSidecarServer::Stop()
 		if (activeClient_ != static_cast<uintptr_t>(-1))
 		{
 			clientToClose = activeClient_;
-			activeClient_ = static_cast<uintptr_t>(-1);
 		}
 		for (auto& entry : pending_)
 		{
@@ -311,6 +310,8 @@ void VpvRpcSidecarServer::HandleClient(uintptr_t rawSocket)
 	if (stopping_.load())
 		return;
 	const std::vector<uint8_t> encoded = VpvSidecarRpc::EncodeFrame(response);
+	if (encoded.empty())
+		return;
 	SendExact(client, encoded.data(), encoded.size());
 }
 

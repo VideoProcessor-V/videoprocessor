@@ -249,13 +249,11 @@ namespace VpEarlyUpload
 				lk.unlock();
 				if (runJob_)
 					runJob_(job);
+				job = JobT{};
 				lk.lock();
 				activeOwner_ = nullptr;
 				busy_ = false;
 				idleCv_.notify_all();
-				lk.unlock();
-				job = JobT{};
-				lk.lock();
 			}
 		}
 

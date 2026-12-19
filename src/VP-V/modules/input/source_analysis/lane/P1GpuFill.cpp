@@ -141,6 +141,11 @@ namespace P1Gpu
 			custom.compute_group_size[0] = p.group;
 			custom.compute_group_size[1] = p.group;
 			pl_shader sh = pl_dispatch_begin(dispatch);
+			if (!sh)
+			{
+				why = std::string("dispatch begin failed: ") + p.description;
+				return false;
+			}
 			if (!pl_shader_custom(sh, &custom))
 			{
 				pl_dispatch_abort(dispatch, &sh);
