@@ -1073,6 +1073,9 @@ if (p.x < sz.x && p.y < sz.y) {
 				std::sqrt(1.5 * static_cast<double>((std::max)(0.0f, grainVarNorm))));
 			const float motionShutterDuty = HybridBlend::SanitizeUnit(terms.shutterDuty);
 			const float motionFloorRaw = HybridBlend::SanitizeUnit(terms.motionFloor);
+			const float safeGrainLo = (std::isfinite(terms.grainLo) && terms.grainLo >= 0.0f) ? terms.grainLo : 0.0f;
+			const float safeGrainHi = (std::isfinite(terms.grainHi) && terms.grainHi >= safeGrainLo) ? terms.grainHi : safeGrainLo;
+			const float safeGrainFloor = std::isfinite(terms.grainFloor) ? (std::max)(0.0f, (std::min)(1.0f, terms.grainFloor)) : 0.0f;
 
 			std::string header = HybridBlend::WeightGlsl();
 			if (hasLiveEdge || hasLiveP10g || (hasLiveMotion && terms.physicsMotion))
@@ -1095,12 +1098,9 @@ if (p.x < sz.x && p.y < sz.y) {
 				vars.push_back({ pl_var_float("p10g_scale"), &p10gScale, true });
 				vars.push_back({ pl_var_float("y_range_offset"), &yRangeOffset, true });
 				vars.push_back({ pl_var_float("y_range_inv_span"), &yRangeInvSpan, true });
-				terms.grainLo = (std::isfinite(terms.grainLo) && terms.grainLo >= 0.0f) ? terms.grainLo : 0.0f;
-				terms.grainHi = (std::isfinite(terms.grainHi) && terms.grainHi >= terms.grainLo) ? terms.grainHi : terms.grainLo;
-				terms.grainFloor = std::isfinite(terms.grainFloor) ? (std::max)(0.0f, (std::min)(1.0f, terms.grainFloor)) : 0.0f;
-				vars.push_back({ pl_var_float("grain_lo"), &terms.grainLo, true });
-				vars.push_back({ pl_var_float("grain_hi"), &terms.grainHi, true });
-				vars.push_back({ pl_var_float("grain_floor"), &terms.grainFloor, true });
+				vars.push_back({ pl_var_float("grain_lo"), &safeGrainLo, true });
+				vars.push_back({ pl_var_float("grain_hi"), &safeGrainHi, true });
+				vars.push_back({ pl_var_float("grain_floor"), &safeGrainFloor, true });
 				vars.push_back({ pl_var_float("gd_mode"), &gdMode, true });
 				vars.push_back({ pl_var_float("gd_trc"), &gdTransfer.mode, true });
 				vars.push_back({ pl_var_float("gd_a"), &gdTransfer.a, true });

@@ -231,11 +231,12 @@ void StartAsyncRemoteApply(AsyncRemoteApplyArgs args)
                 return;
             }
             const QString reloadedPath = QString::fromUtf8(outcome->targetPath);
-            if (!(*args.document)->LoadBytes(reloadedPath.toStdWString(), outcome->targetBytes))
+            if (reloadedPath.isEmpty() || outcome->targetBytes.empty())
             {
-                args.setStatus(QStringLiteral("Failed to reload the target's current configuration; keeping your edits."), true);
+                args.setStatus(QStringLiteral("Failed to reload the target's current configuration (empty target payload); keeping your edits."), true);
                 return;
             }
+            (*args.document)->LoadBytes(reloadedPath.toStdWString(), outcome->targetBytes);
             *args.configPath = reloadedPath;
             args.refreshSavedSnapshot();
             *args.hasPendingMigrations = false;

@@ -276,9 +276,9 @@ namespace OpenLoopDisplayRate
 		const double refreshes = error / displayPeriod;
 		if (!std::isfinite(refreshes) || refreshes <= 0.0)
 			return 0;
-		const double maxInt = static_cast<double>(std::numeric_limits<int>::max());
+		const double maxInt = static_cast<double>((std::numeric_limits<int>::max)());
 		if (refreshes >= maxInt)
-			return std::numeric_limits<int>::max();
+			return (std::numeric_limits<int>::max)();
 		return static_cast<int>(std::ceil(refreshes - 1e-9));
 	}
 }

@@ -763,9 +763,11 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			const double eps1 = (0.001 * (peak - 1.0)) * (0.001 * (peak - 1.0));
 			// D3D11 CS 5.0 LDS limit is 32,768 B; avgShmem holds 5 floats (20 B) per tile texel.
 			constexpr int kMaxHaloCs50 = 12; // floor((sqrt(32768 / 20) - 16) / 2) = 12 -> 40*40*20 = 32,000 B
-			const int stHalo = (std::min)(kMaxHaloCs50, (std::max)(1, (std::max)(params.cfl.radius, params.cfl.clampR)));
+			const int safeRadius = (std::min)(kMaxHaloCs50, (std::max)(0, params.cfl.radius));
+			const int safeClampR = (std::min)(kMaxHaloCs50, (std::max)(0, params.cfl.clampR));
+			const int stHalo = (std::max)(1, (std::max)(safeRadius, safeClampR));
 			const int stTile = kWg + 2 * stHalo;
-			const int avgHalo = (std::min)(kMaxHaloCs50, (std::max)(1, params.cfl.radius));
+			const int avgHalo = (std::max)(1, safeRadius);
 			const int avgTile = kWg + 2 * avgHalo;
 			const int upTileW = UpTileDim(fx);
 			const int upTileH = UpTileDim(fy);
@@ -854,8 +856,8 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			}
 			// --- C: fused WGIF regression and neighbour range (tiled sh_lo[CFL_ST_T][CFL_ST_T]) ---
 			{
-				const std::string hdr = DefineInt("CFL_WG", kWg) + DefineInt("CFL_R", params.cfl.radius) +
-					DefineInt("CFL_CLAMPR", params.cfl.clampR) + DefineInt("CFL_ST_H", stHalo) + DefineInt("CFL_ST_T", stTile) + STATS_HEADER;
+				const std::string hdr = DefineInt("CFL_WG", kWg) + DefineInt("CFL_R", safeRadius) +
+					DefineInt("CFL_CLAMPR", safeClampR) + DefineInt("CFL_ST_H", stHalo) + DefineInt("CFL_ST_T", stTile) + STATS_HEADER;
 				const pl_shader_desc d[4] = { Sampled("t_lo", loTex), Storage("o_ab", abTex), Storage("o_rho", rhoTex), Storage("o_lohi", lohiTex) };
 				const pl_shader_var v[3] = {
 					{ pl_var_ivec2("cfl_csize"), uCsize, true },
@@ -866,7 +868,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			}
 			// --- C2: luma-edge-weighted average of a and b (tiled sh_ab + sh_y) ---
 			{
-				const std::string hdr = DefineInt("CFL_WG", kWg) + DefineInt("CFL_R", params.cfl.radius) +
+				const std::string hdr = DefineInt("CFL_WG", kWg) + DefineInt("CFL_R", safeRadius) +
 					DefineInt("CFL_AVG_H", avgHalo) + DefineInt("CFL_AVG_T", avgTile) + AVG_HEADER;
 				const pl_shader_desc d[3] = { Sampled("t_ab", abTex), Sampled("t_lo", loTex), Storage("o_avg", avgTex) };
 				const pl_shader_var v[2] = {

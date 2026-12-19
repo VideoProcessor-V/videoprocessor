@@ -494,8 +494,8 @@ namespace Hdr10PlusCurve
 			return 0.0;
 		// Match Hdr10PlusCurve::Function() which declares g.scaling = PL_HDR_NITS:
 		// libplacebo samples the 1D LUT uniformly in linear nits, not PQ.
-		const double nMin = NitsFromPq(curve.sMin);
-		const double nMax = NitsFromPq(curve.sMax);
+		const double nMin = DvMath::NitsFromPq(curve.sMin);
+		const double nMax = DvMath::NitsFromPq(curve.sMax);
 		const double nSpan = nMax - nMin;
 		if (!std::isfinite(nMin) || !std::isfinite(nMax) || !std::isfinite(nSpan) || !(nSpan > 0.0))
 			return 0.0;
@@ -503,7 +503,7 @@ namespace Hdr10PlusCurve
 		for (size_t i = 0; i < size; ++i)
 		{
 			const double nits = nMin + nSpan * static_cast<double>(i) / static_cast<double>(size - 1);
-			lut[i] = NitsFromPq(curve.MapPq(PqFromNits(nits)));
+			lut[i] = DvMath::NitsFromPq(curve.MapPq(DvMath::PqFromNits(nits)));
 			if (!std::isfinite(lut[i]))
 				return 0.0;
 		}
@@ -518,14 +518,14 @@ namespace Hdr10PlusCurve
 		for (long code = first; code <= last; ++code)
 		{
 			const double x = static_cast<double>(code) / DmCurve::kCodeScale;
-			const double xNits = NitsFromPq(x);
+			const double xNits = DvMath::NitsFromPq(x);
 			double pos = (xNits - nMin) / nSpan * static_cast<double>(size - 1);
 			if (pos < 0.0) pos = 0.0;
 			size_t i = static_cast<size_t>(pos);
 			if (i >= size - 1) i = size - 2;
 			const double f = pos - static_cast<double>(i);
 			const double interpNits = lut[i] + (lut[i + 1] - lut[i]) * f;
-			const double interpolated = PqFromNits(interpNits);
+			const double interpolated = DvMath::PqFromNits(interpNits);
 			const double exact = curve.MapPq(x);
 			if (std::isfinite(interpolated) && std::isfinite(exact))
 				worst = (std::max)(worst, std::fabs(interpolated - exact) * DmCurve::kCodeScale);

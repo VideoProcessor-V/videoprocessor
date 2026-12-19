@@ -174,6 +174,11 @@ const uint VPU_FR_OCCLUDED = 8u;
 const uint VPU_FR_INVALID = 16u;
 #endif
 
+bool vpu_fr_finite(float v)
+{
+    return (floatBitsToUint(v) & 0x7f800000u) != 0x7f800000u;
+}
+
 vec2 vpu_field_refine_offset(vec2 px)
 {
     const uint exclude_mask = VPU_FR_BOUNDARY | VPU_FR_OCCLUDED | VPU_FR_INVALID;
@@ -181,7 +186,7 @@ vec2 vpu_field_refine_offset(vec2 px)
     ivec2 g = vpu_field_refine_grid;
     ivec2 c = clamp(ivec2(floor(px / bs)), ivec2(0), g - ivec2(1));
     vec4 own = texelFetch(vpu_field_refine_tex, c, 0);
-    if (isnan(own.x) || isinf(own.x) || isnan(own.y) || isinf(own.y) || isnan(own.w) || isinf(own.w)) return vec2(0.0);
+    if (!vpu_fr_finite(own.x) || !vpu_fr_finite(own.y) || !vpu_fr_finite(own.w)) return vec2(0.0);
     uint own_flags = uint(max(own.w, 0.0) + 0.5);
     if ((own_flags & exclude_mask) != 0u) return vec2(0.0);
     vec2 uv = px / bs - vec2(0.5);
@@ -192,7 +197,7 @@ vec2 vpu_field_refine_offset(vec2 px)
     for (int k = 0; k < 4; ++k) {
         ivec2 q = clamp(i0 + ivec2(k & 1, k >> 1), ivec2(0), g - ivec2(1));
         vec4 b = texelFetch(vpu_field_refine_tex, q, 0);
-        bool bfin = !(isnan(b.x) || isinf(b.x) || isnan(b.y) || isinf(b.y) || isnan(b.w) || isinf(b.w));
+        bool bfin = vpu_fr_finite(b.x) && vpu_fr_finite(b.y) && vpu_fr_finite(b.w);
         bool use = bfin && ((uint(max(b.w, 0.0) + 0.5) & exclude_mask) == 0u);
         v[k] = use ? b.xy : own.xy;
     }

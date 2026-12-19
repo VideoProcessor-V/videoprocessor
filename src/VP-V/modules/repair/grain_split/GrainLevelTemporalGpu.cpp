@@ -67,7 +67,7 @@ namespace GrainSplit
 
 			inline float BaseScaleFromNScale(float nScale)
 			{
-				return (std::isfinite(nScale) && nScale >= 0.0f) ? std::sqrt(nScale) : 0.0f;
+				return (std::isfinite(nScale) && nScale > 0.0f) ? std::sqrt(nScale) : 1.0f;
 			}
 
 			inline std::string FlowSamplerGlsl(int flowW, int flowH, int flowStepPx, bool bilinear, bool useSsbo,
