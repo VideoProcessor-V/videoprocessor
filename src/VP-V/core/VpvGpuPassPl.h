@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <locale.h>
 #include <string>
 #include <vector>
@@ -359,7 +360,7 @@ namespace VpvGpu
 	// Upper bound on parameter-SSBO overflow passes (nDescs >= 14) per engine per frame:
 	// TD v2 Luma runs up to 4 (p1_anchor_audit, p2a, p2b, p3) and Chroma up to 3 (c2a, c2b, c3); 8 gives multi-pass headroom.
 	constexpr size_t kMaxParamSsboOverflowPassesPerFrame = 8;
-	// Hard pool capacity ceiling: max overflow passes per frame x triple-buffered in-flight frame depth (12 slots).
+	// Hard pool capacity ceiling: max overflow passes per frame x triple-buffered in-flight frame depth (24 slots).
 	constexpr size_t kMaxParamSsboPoolSlots = kMaxParamSsboOverflowPassesPerFrame * static_cast<size_t>(kParamSsboInFlightFrames);
 
 	// Bounded per-pass parameter SSBO pool preventing same-frame and cross-frame pl_buf_write(offset 0) hazards
@@ -565,6 +566,8 @@ namespace VpvGpu
 				offset = bvars[static_cast<size_t>(i)].layout.offset + bvars[static_cast<size_t>(i)].layout.size;
 			}
 			const size_t alignMask = kStd430BlockAlignBytes - 1u;
+			if (offset > (std::numeric_limits<size_t>::max)() - alignMask)
+				return false;
 			totalBytes = (std::max)(kStd430BlockAlignBytes, (offset + alignMask) & ~alignMask);
 			bytes.assign(totalBytes, 0);
 			for (int i = 0; i < nVars; ++i)

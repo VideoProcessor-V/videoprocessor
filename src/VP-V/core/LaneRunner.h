@@ -577,6 +577,7 @@ private:
 
         auto enterWritingAndBegin = [&]() -> bool {
             if (!st.laned.load(std::memory_order_acquire)
+                || DiscontinuityMoved(st.seq, &hdr.honoured)
                 || (indicator_ && indicator_->HasSealed() && st.seq + st.node->sealLag <= indicator_->LastSealed())
                 || !st.set->StartWriting(st.ticket)) {
                 st.phase.store(Phase::Abandoning, std::memory_order_release);

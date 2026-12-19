@@ -1235,11 +1235,9 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     SigmaDeltaDomain::Domain ditherDomain = SigmaDeltaDomain::FromTarget(target.repr);
     bool outputFloat32 = false;
 #if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
-    if (!h.pipelineSlots.OriginalPathway() && ditherDomain.supported && ditherDomain.color >= 10 &&
-        PicturePrecision::FboFloat32(h.vpvSettings.fboFloat32))
-    {
-        h.renderParams.output_fbo_float32 = true;
-    }
+    h.renderParams.output_fbo_float32 =
+        !h.pipelineSlots.OriginalPathway() && ditherDomain.supported && ditherDomain.color >= 10 &&
+        PicturePrecision::FboFloat32(h.vpvSettings.fboFloat32);
     auto supportsFloat32 = [](const void* g) {
         const pl_fmt f = pl_find_fmt(static_cast<pl_gpu>(g), PL_FMT_FLOAT, 4, 32, 0,
             static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE));
@@ -1931,7 +1929,13 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         toastIn.dvDolbyStyle = dvVpMapping && dolbyStyleWanted;
         toastIn.eotfCode = state.eotf == EOTF::PQ ? 1 : (state.eotf == EOTF::HLG ? 2 : 0);
         toastIn.ledModule = h.dynamicDrive.Module();
-        toastIn.fallbackHeading = h.fallbacks.Heading();
+        const uint64_t fbRev = h.fallbacks.Revision();
+        if (fbRev != h.lastToastFallbackRev)
+        {
+            h.lastToastFallbackHeading = h.fallbacks.Heading();
+            h.lastToastFallbackRev = fbRev;
+        }
+        toastIn.fallbackHeading = h.lastToastFallbackHeading;
         Vpv::Diagnostics::ActivityToastGpu::UpdateFrameAndOverlay(&h, false, toastIn);
     }
     return guard;

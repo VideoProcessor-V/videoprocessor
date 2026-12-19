@@ -236,7 +236,7 @@ namespace
 			if (!Vpv::SidecarConfig::SidecarExistsFor(hostHint))
 				return false;
 			const std::string vpvPath = Vpv::SidecarConfig::ResolveVpvConfigPath(hostHint);
-			if (!effectiveConfig.Load(vpvPath, ConfigFile::ReadPolicy::Fresh) ||
+			if (!Vpv::SidecarConfig::LoadConfigFileUtf8OrAcp(vpvPath, effectiveConfig) ||
 				!effectiveConfig.GetWarnings().empty())
 			{
 				const std::string detail = !effectiveConfig.GetWarnings().empty()

@@ -86,7 +86,7 @@ namespace AppBootstrap
 			if (Vpv::SidecarConfig::SidecarExistsFor(hostHint))
 			{
 				const std::string vpvPath = Vpv::SidecarConfig::ResolveVpvConfigPath(hostHint);
-				if (vpvConfig.Load(vpvPath, ConfigFile::ReadPolicy::Fresh) &&
+				if (Vpv::SidecarConfig::LoadConfigFileUtf8OrAcp(vpvPath, vpvConfig) &&
 					vpvConfig.GetWarnings().empty())
 				{
 					haveVpvConfig = true;

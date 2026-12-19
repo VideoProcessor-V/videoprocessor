@@ -677,7 +677,7 @@ namespace VpvHostInternal
 	{
 		if (!s.shaderCacheEnabled || !s.cache)
 			return;
-		if (s.pipelineSlots.OriginalPathway() || s.unattachedOriginalLock.load(std::memory_order_acquire))
+		if (!s.testShaderCacheLoaded && (s.pipelineSlots.OriginalPathway() || s.unattachedOriginalLock.load(std::memory_order_acquire)))
 			return;
 		std::wstring rootDir, subDir, cachePath;
 		if (!ResolveTestShaderCachePaths(rootDir, subDir, cachePath))

@@ -931,6 +931,8 @@ struct VpvHostAccess::ImplState
 	void NoteEncodingRepairActive(const pl_color_repr& targetRepr);
 	CustomHookChain::Chain sdrToneShape{ GlslHookLoader() };
 	FallbackStatus::Registry fallbacks;
+	uint64_t lastToastFallbackRev = ~uint64_t(0);
+	std::string lastToastFallbackHeading;
 	uint64_t retiredChoiceSynced = ~uint64_t(0); // D11: RetiredChoice::SessionGeneration() last synced (never equal at first)
 	uint64_t invalidChoiceSynced = ~uint64_t(0); // SR-13: InvalidChoice::SessionGeneration() last synced (never equal at first)
 	uint64_t rateAssumedSynced = ~uint64_t(0);   // P6-RATE: GeneralRate::AssumedRatesGeneration() last synced

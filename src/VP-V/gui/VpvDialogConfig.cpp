@@ -175,7 +175,7 @@ bool LoadEffectiveVpvConfig(ConfigFile& outConfig,
 	if (Vpv::SidecarConfig::SidecarExistsFor(configuredBillPath))
 	{
 		ConfigFile loaded;
-		if (!loaded.Load(sidecarPath, ConfigFile::ReadPolicy::Fresh) ||
+		if (!Vpv::SidecarConfig::LoadConfigFileUtf8OrAcp(sidecarPath, loaded) ||
 			!loaded.GetWarnings().empty())
 		{
 			const std::string detail = !loaded.GetWarnings().empty()

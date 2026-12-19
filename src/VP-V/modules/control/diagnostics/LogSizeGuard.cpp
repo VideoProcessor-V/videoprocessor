@@ -143,7 +143,7 @@ namespace Vpv
 			else if (Vpv::SidecarConfig::SidecarExistsFor(configuredPath))
 			{
 				const std::string sidecarPath = Vpv::SidecarConfig::ResolveVpvConfigPath(configuredPath);
-				effectiveLoaded = effectiveConfig.Load(sidecarPath.c_str(), ConfigFile::ReadPolicy::Fresh) &&
+				effectiveLoaded = Vpv::SidecarConfig::LoadConfigFileUtf8OrAcp(sidecarPath, effectiveConfig) &&
 					effectiveConfig.GetWarnings().empty();
 				unreadable = !effectiveLoaded;
 			}

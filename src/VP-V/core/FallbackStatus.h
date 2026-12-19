@@ -135,6 +135,7 @@ namespace FallbackStatus
 				if (!found)
 					entries.push_back({ id, reason });
 				entryCount_.store(entries.size(), std::memory_order_release);
+				revision_.fetch_add(1u, std::memory_order_release);
 			}
 			VpEvent::Emit(VpEvent::Kind::fallback, { { "state", "engaged" }, { "id", id }, { "reason", reason } });
 			return true;
@@ -152,6 +153,7 @@ namespace FallbackStatus
 				reason = it->reason;
 				entries.erase(it);
 				entryCount_.store(entries.size(), std::memory_order_release);
+				revision_.fetch_add(1u, std::memory_order_release);
 			}
 			VpEvent::Emit(VpEvent::Kind::fallback, { { "state", "released" }, { "id", id }, { "reason", reason } });
 			return true;
@@ -171,6 +173,7 @@ namespace FallbackStatus
 				reason = it->reason;
 				entries.erase(it);
 				entryCount_.store(entries.size(), std::memory_order_release);
+				revision_.fetch_add(1u, std::memory_order_release);
 			}
 			VpEvent::Emit(VpEvent::Kind::fallback, { { "state", "released" }, { "id", releasedId }, { "reason", reason } });
 			return true;
@@ -222,17 +225,26 @@ namespace FallbackStatus
 		{
 			return entryCount_.load(std::memory_order_acquire) == 0;
 		}
+		uint64_t Revision() const
+		{
+			return revision_.load(std::memory_order_acquire);
+		}
 		void Clear()
 		{
 			std::lock_guard<std::mutex> guard(mutex);
-			entries.clear();
-			entryCount_.store(entries.size(), std::memory_order_release);
+			if (!entries.empty())
+			{
+				entries.clear();
+				entryCount_.store(0, std::memory_order_release);
+				revision_.fetch_add(1u, std::memory_order_release);
+			}
 		}
 
 	private:
 		mutable std::mutex mutex;
 		std::vector<Entry> entries;
 		std::atomic<size_t> entryCount_{ 0 };
+		std::atomic<uint64_t> revision_{ 0 };
 	};
 
 	// The GUI side: each fallback id is announced once per session (a brief transient notice),

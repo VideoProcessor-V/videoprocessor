@@ -319,8 +319,26 @@ namespace ComputeOnceReport
 		const std::string noSymbols = SymbolsUnavailableText();
 		if (t.duplicates == 0 && t.gpuUnattributed == 0 && t.gaps == 0 && t.hiddenCopies == 0 && t.gpuHiddenCopies == 0)
 			return noSymbols.empty() ? std::string() : "compute-once: " + noSymbols;
+		std::string firstHidden;
+		if (t.hiddenCopies > 0)
+		{
+			for (const ComputeOnce::UnitRow& r : ComputeOnce::Global().Rows())
+			{
+				if (IsPrivate(r))
+				{
+					firstHidden = " [" + r.unit + "/" + r.variant + "]";
+					break;
+				}
+			}
+		}
+		else if (t.gpuHiddenCopies > 0)
+		{
+			const auto priv = GpuAttribution::Global().PrivateCopies();
+			if (!priv.empty())
+				firstHidden = " [" + priv.front().unit + ":" + priv.front().step + "]";
+		}
 		return "compute-once: " + std::to_string(t.duplicates) + " duplicate units, " + std::to_string(t.hiddenCopies + t.gpuHiddenCopies)
-			+ " hidden copies, " + std::to_string(t.gpuUnattributed) + " unattributed passes, " + std::to_string(t.gaps) + " coverage gaps"
+			+ " hidden copies" + firstHidden + ", " + std::to_string(t.gpuUnattributed) + " unattributed passes, " + std::to_string(t.gaps) + " coverage gaps"
 			+ (noSymbols.empty() ? std::string() : ", " + noSymbols);
 	}
 }

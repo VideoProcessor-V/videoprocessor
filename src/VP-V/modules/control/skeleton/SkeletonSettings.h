@@ -98,7 +98,7 @@ namespace Vpv
 			{
 				const std::string vpvPath = Vpv::SidecarConfig::ResolveVpvConfigPath(configuredPath);
 				ConfigFile sidecarConfig;
-				if (!sidecarConfig.Load(vpvPath, ConfigFile::ReadPolicy::Fresh))
+				if (!Vpv::SidecarConfig::LoadConfigFileUtf8OrAcp(vpvPath, sidecarConfig))
 				{
 					if (errorOut)
 						*errorOut = "vpv.cfg: failed to load '" + vpvPath + "'";

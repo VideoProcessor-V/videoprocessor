@@ -30,6 +30,9 @@
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/core/lib/RetiredChoiceNotice.h>
+#include <VP-V/modules/control/config/VpvSidecarConfig.h>
+#include <iterator>
+#include <sstream>
 
 namespace
 {
@@ -299,10 +302,24 @@ void VpvHostAccess::OnSettingsLoaded(
 			}
 		}
 		const std::string hostPath = config.GetLoadedPath();
-		std::ifstream rawFile;
+		std::string rawBytes;
+		bool haveRawStream = false;
+#if defined(_WIN32)
 		if (!hostPath.empty())
-			rawFile.open(hostPath);
-		if (rawFile.is_open())
+			haveRawStream = Vpv::SidecarConfig::ReadConfigRawBytesW(
+				Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(hostPath), rawBytes);
+#else
+		std::ifstream rawFileIn;
+		if (!hostPath.empty())
+			rawFileIn.open(hostPath, std::ios::binary);
+		if (rawFileIn.is_open())
+		{
+			rawBytes.assign((std::istreambuf_iterator<char>(rawFileIn)), std::istreambuf_iterator<char>());
+			haveRawStream = true;
+		}
+#endif
+		std::istringstream rawFile(rawBytes);
+		if (haveRawStream)
 		{
 			auto stripComment = [](const std::string& value) -> std::string {
 				for (size_t i = 0; i < value.size(); ++i)

@@ -164,8 +164,11 @@ namespace
 		fileSizeOut = 0;
 		if (path.empty())
 			return false;
+		const std::wstring widePath = Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(path);
+		if (widePath.empty())
+			return false;
 		WIN32_FILE_ATTRIBUTE_DATA data{};
-		if (!::GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data))
+		if (!::GetFileAttributesExW(widePath.c_str(), GetFileExInfoStandard, &data))
 			return false;
 		if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
 			return false;

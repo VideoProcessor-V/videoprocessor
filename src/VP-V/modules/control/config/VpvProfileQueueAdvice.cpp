@@ -21,6 +21,8 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <locale>
+#include <sstream>
 #include <vector>
 
 namespace Vpv
@@ -29,6 +31,20 @@ namespace Vpv
 	{
 		namespace
 		{
+			bool ParseDoubleClassic(const std::string& raw, double& out)
+			{
+				std::istringstream iss(raw);
+				iss.imbue(std::locale::classic());
+				double v = 0.0;
+				if (!(iss >> v) || !std::isfinite(v))
+					return false;
+				iss >> std::ws;
+				if (!iss.eof())
+					return false;
+				out = v;
+				return true;
+			}
+
 			bool ParseIntClamped(const std::string& raw, int lo, int hi, int& out)
 			{
 				const std::string t = ConfigFile::Trim(raw);
@@ -58,8 +74,8 @@ namespace Vpv
 				std::string text;
 				if (lookupRate("source_rate", text) || lookupRate("cadence", text))
 				{
-					const double v = std::atof(text.c_str());
-					if (std::isfinite(v) && v > 0.0) return v;
+					double v = 0.0;
+					if (ParseDoubleClassic(text, v) && v > 0.0) return v;
 				}
 				return 0.0;
 			}
@@ -427,9 +443,13 @@ namespace Vpv
 			}
 			const bool engine = setting("vector_demand", "on") != "off";
 			const bool flow = setting("optical_flow", "on") != "off";
-			const bool ahead = std::atof(setting("motion_ahead_frames", "4").c_str()) > 0.0;
-			const bool dejudder = std::atof(setting("dejudder_strength", "0").c_str()) > 0.0 ||
-				std::atof(setting("dejudder_strength_even", "0").c_str()) > 0.0;
+			auto parsePositive = [](const std::string& raw) {
+				double v = 0.0;
+				return ParseDoubleClassic(raw, v) && v > 0.0;
+			};
+			const bool ahead = parsePositive(setting("motion_ahead_frames", "4"));
+			const bool dejudder = parsePositive(setting("dejudder_strength", "0")) ||
+				parsePositive(setting("dejudder_strength_even", "0"));
 			const bool interpolation = setting("interpolation", "off") != "off";
 			advice.generalRateFixes = setting("general_rate_fixes", "on") != "off";
 			if (engine && flow && ahead && (dejudder || interpolation))
