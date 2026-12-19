@@ -170,6 +170,27 @@
 //!MAXIMUM 2.0
 1.0901826
 
+//!PARAM code_span
+//!DESC Legal code span of the active output domain (default: 10-bit limited 940 - 64 = 876)
+//!TYPE DYNAMIC float
+//!MINIMUM 2.0
+//!MAXIMUM 65535.0
+876.0
+
+//!PARAM luma_kr
+//!DESC Output primaries red luminance weight for extended-range classification (default: BT.709)
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+0.2126
+
+//!PARAM luma_kb
+//!DESC Output primaries blue luminance weight for extended-range classification (default: BT.709)
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+0.0722
+
 //!HOOK PREOUTPUT
 //!BIND HOOKED
 //!DESC VideoProcessor Dynamic Drive compensation
@@ -201,7 +222,8 @@ float knee_at(float g, bool linear)
 {
     if (!(knee > 0.0001))
         return knee;
-    float eps = linear ? 1.0 - pow(1.0 - 1.0 / 876.0, compensation_eotf) : 1.0 / 876.0;
+    float inv_span = 1.0 / max(code_span, 2.0);
+    float eps = linear ? 1.0 - pow(1.0 - inv_span, compensation_eotf) : inv_span;
     float l = log(knee / eps) - 1.0;
     float a = l > 1e-3 ? 1.0 / l : 1e9;
     return min(knee, a * (g - 1.0));
@@ -290,7 +312,8 @@ vec3 preserve_extended(vec3 result, vec3 original, float lift)
     bool anyBelow = btb && any(below);
     if (!anyAbove && !anyBelow)
         return result;
-    float y = dot(original, vec3(0.2126, 0.7152, 0.0722));
+    float luma_kg = max(1.0 - luma_kr - luma_kb, 0.0);
+    float y = dot(original, vec3(luma_kr, luma_kg, luma_kb));
     // True BTB passes bit-identically at every gain; true WTW passes bit-identically at every gain >= 1
     // (A4, colour HIGH-1: OD 2026-11-21 14:38 "BTB/WTW exact ... all gains", 14:42 "at gain > 1 match the
     // neighbours"). The only exception is gain < 1 (OD 14:44 "follow compensated white; no step", 22:48

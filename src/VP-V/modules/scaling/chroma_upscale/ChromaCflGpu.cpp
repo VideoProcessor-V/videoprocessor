@@ -52,7 +52,7 @@ if (j.x < cfl_csize.x && j.y < cfl_csize.y) {
             float wx = max(0.0, 1.0 - abs(float(x) - px) / cfl_scale.x);
             rs += wx * cfl_yc(ivec2(clamp(x - cfl_lrect.x, 0, cfl_lrect.z - 1), clamp(y - cfl_lrect.y, 0, cfl_lrect.w - 1)));
         }
-        acc += (wy / wsy) * (rs / wsx);
+        if (wsx > 0.0 && wsy > 0.0) acc += (wy / wsy) * (rs / wsx);
     }
     vec2 cc = cfl_cc(j);
     imageStore(o_lo, j, vec4(acc, cc.x, cc.y, 0.0));
@@ -185,7 +185,7 @@ if (j.x < cfl_csize.x && j.y < cfl_csize.y) {
             s += w * sh_ab[cy + jj][cx + ii];
             sw += w;
         }
-    imageStore(o_avg, j, s / sw);
+    imageStore(o_avg, j, sw > 0.0 ? s / sw : vec4(0.0));
 }
 )GLSL";
 

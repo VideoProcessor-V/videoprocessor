@@ -2763,6 +2763,10 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 			case 4:
 			{
+				static constexpr size_t kD3d11MaxTgsmBytes = 32768u;
+				static constexpr size_t kMaxSingleBins = kD3d11MaxTgsmBytes / (sizeof(uint32_t) * 161u);
+				if (params.levelBins <= 0 || size_t(params.levelBins) > kMaxSingleBins)
+					return fail("grain split: levelBins exceeds D3D11 32 KB shared-memory limit");
 				const pl_shader_desc d[3] = { Sampled("quiet", r.quiet), Sampled("low", r.low), VpvGpu::Storage("level_out", r.level) };
 				const size_t shmem = sizeof(uint32_t) * (size_t(params.levelBins) * 160u + size_t(params.levelBins));
 				if (!Pass(dispatch, "VideoProcessor grain split: noise level function",
@@ -3212,6 +3216,10 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 			// 4. LEVEL_PAIR: 10th-percentile NLF histograms for both Cb and Cr (with neutral-chroma bin guard).
 			{
+				static constexpr size_t kD3d11MaxTgsmBytes = 32768u;
+				static constexpr size_t kMaxPairBins = kD3d11MaxTgsmBytes / (2u * sizeof(uint32_t) * 161u);
+				if (params.levelBins <= 0 || size_t(params.levelBins) > kMaxPairBins)
+					return fail("grain split pair: levelBins exceeds D3D11 32 KB shared-memory limit");
 				const pl_shader_desc d[5] = { Sampled("quiet0", quiet0), Sampled("quiet1", quiet1), Sampled("low", low),
 					VpvGpu::Storage("level_out0", level0), VpvGpu::Storage("level_out1", level1) };
 				const size_t shmem = 2u * sizeof(uint32_t) * (size_t(params.levelBins) * 160u + size_t(params.levelBins));
@@ -3599,6 +3607,13 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 			// 4. LEVEL
 			{
+				static constexpr size_t kD3d11MaxTgsmBytes = 32768u;
+				static constexpr size_t kMaxSingleBins = kD3d11MaxTgsmBytes / (sizeof(uint32_t) * 161u);
+				if (params.levelBins <= 0 || size_t(params.levelBins) > kMaxSingleBins)
+				{
+					error = "grain split warm-up: levelBins exceeds D3D11 32 KB shared-memory limit";
+					return false;
+				}
 				const pl_shader_desc d[3] = { Sampled("quiet", tex.quiet), Sampled("low", tex.low), VpvGpu::Storage("level_out", tex.level) };
 				const size_t shmem = sizeof(uint32_t) * (size_t(params.levelBins) * 160u + size_t(params.levelBins));
 				if (!Pass(dispatch, "VideoProcessor grain split: noise level function",

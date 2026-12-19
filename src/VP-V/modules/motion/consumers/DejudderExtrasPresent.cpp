@@ -899,7 +899,8 @@ namespace Vpv
 				const pl_tex renderedWarpLabels = renderedWarpHomography ? extraCameraLabels : nullptr;
 				{
 					int pL = 0, pT = 0, pR = 0, pB = 0;
-					if (!dejudderExtras.dejudderGeometry.hasActiveSourceRect && a.luma && dejudder->GivenPictureArea(pL, pT, pR, pB) &&
+					if (a.luma && dejudder->GivenPictureArea(pL, pT, pR, pB) &&
+						pR > pL && pB > pT &&
 						dejudder->EstimateWidth() == a.luma->params.w && dejudder->EstimateHeight() == a.luma->params.h)
 					{
 						dejudderExtras.dejudderGeometry.activeSourceRect = { static_cast<float>(pL), static_cast<float>(pT), static_cast<float>(pR), static_cast<float>(pB) };
@@ -1375,7 +1376,8 @@ namespace Vpv
 				pl_tex next = nullptr;
 				{
 					int pL = 0, pT = 0, pR = 0, pB = 0;
-					if (!dejudderExtras.dejudderGeometry.hasActiveSourceRect && a.luma && dejudder->GivenPictureArea(pL, pT, pR, pB) &&
+					if (a.luma && dejudder->GivenPictureArea(pL, pT, pR, pB) &&
+						pR > pL && pB > pT &&
 						dejudder->EstimateWidth() == a.luma->params.w && dejudder->EstimateHeight() == a.luma->params.h)
 					{
 						dejudderExtras.dejudderGeometry.activeSourceRect = { static_cast<float>(pL), static_cast<float>(pT), static_cast<float>(pR), static_cast<float>(pB) };

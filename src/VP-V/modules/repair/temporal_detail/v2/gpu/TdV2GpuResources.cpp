@@ -385,10 +385,13 @@ namespace Gpu
 			hasAnchor_ = false;
 			anchorW_ = 0;
 			anchorH_ = 0;
+			anchorActive_ = ActiveRect{};
 			anchorAgeFrames_ = 0;
 			anchorSeq_ = kInvalidBandRingSeq;
+			ancBarSlot_ = 0;
 			anchorSourceTex_ = nullptr;
 			anchorHomography_ = Homography3x3{};
+			anchorPrecSlot_ = 0;
 			hasAnchorSampleSig_ = false;
 			anchorSampleSig_.clear();
 			anchorSampleW_ = 0;
@@ -416,6 +419,20 @@ namespace Gpu
 				s.seq = 0;
 				s.topSigma = 0.0;
 			}
+			hasAnchor_ = false;
+			anchorW_ = 0;
+			anchorH_ = 0;
+			anchorActive_ = ActiveRect{};
+			anchorAgeFrames_ = 0;
+			anchorSeq_ = kInvalidBandRingSeq;
+			ancBarSlot_ = 0;
+			anchorSourceTex_ = nullptr;
+			anchorHomography_ = Homography3x3{};
+			anchorPrecSlot_ = 0;
+			hasAnchorSampleSig_ = false;
+			anchorSampleSig_.clear();
+			anchorSampleW_ = 0;
+			anchorSampleH_ = 0;
 			ebHistResetPending_ = true;
 			gpuEbHistoryWarm_ = false;
 			ebPriorIsZeroed_ = false;

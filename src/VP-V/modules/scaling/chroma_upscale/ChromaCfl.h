@@ -185,7 +185,7 @@ namespace ChromaUpscale
 						const double wx = (std::max)(0.0, 1.0 - std::fabs(x - px) / fx);
 						rs += wx * src.get(x - left, y - top);
 					}
-					acc += (wy / wsy) * (rs / wsx);
+					if (wsx > 0.0 && wsy > 0.0) acc += (wy / wsy) * (rs / wsx);
 				}
 				o.at(i, j) = acc;
 			}
@@ -283,8 +283,8 @@ namespace ChromaUpscale
 						sb += wgt * b.get(x + i, y + j);
 						sw += wgt;
 					}
-				r.a.at(x, y) = sa / sw;
-				r.b.at(x, y) = sb / sw;
+				r.a.at(x, y) = sw > 0.0 ? sa / sw : 0.0;
+				r.b.at(x, y) = sw > 0.0 ? sb / sw : 0.0;
 			}
 		return r;
 	}

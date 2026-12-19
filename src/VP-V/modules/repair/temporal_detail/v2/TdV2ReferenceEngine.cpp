@@ -257,6 +257,14 @@ namespace TdV2
 		}
 		if (ClampHBandTopSigma(cfg.hBandTopSigma) != ClampHBandTopSigma(cfg_.hBandTopSigma))
 		{
+			hasAnchor_ = false;
+			anchorClean_ = TdV2Plane();
+			anchorActive_ = ActiveRect{};
+			anchorPrecisionCells_.clear();
+			anchorHomography_ = Homography3x3{};
+			anchorAgeFrames_ = 0;
+			anchorBarredCells_.clear();
+			anchorReseedCells_.clear();
 			a2eHistory_.Reset();
 			for (auto& hRef : a2eHistoryPerRef_)
 				hRef.Reset();
