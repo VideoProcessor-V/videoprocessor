@@ -23,6 +23,7 @@
 #include "../../../../tests/SettingsTestSupport.h"
 
 #include <array>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -296,11 +297,119 @@ namespace Tests
 			Assert::AreEqual(dark.reference.fl, lit.reference.fl, L"the reference side is unchanged");
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(ShaderUsesTheToeNotTheClip)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ShaderUsesTheToeNotTheClip)
 		{
-			const std::string glsl = Fix1ReadUp("shaders\\vp_cam16_appearance.glsl");
-			Assert::IsTrue(Fix1Has(glsl, "float ap_flare(float o, float f)"));
-			Assert::IsFalse(Fix1Has(glsl, "(outLin - vec3(apx_veil))"), L"the subtract-and-clip is gone");
+#if defined(_WIN64)
+			pl_log_params logParams{};
+			logParams.log_level = PL_LOG_NONE;
+			pl_log log = pl_log_create(PL_API_VER, &logParams);
+			std::string devName;
+			const pl_d3d11_params devParams = ExtendedRangeGpuProbe::TestDeviceParams(&devName);
+			pl_d3d11 d3d = pl_d3d11_create(log, &devParams);
+			Assert::IsNotNull(d3d, L"Could not create D3D11 WARP device");
+			pl_gpu gpu = d3d->gpu;
+			pl_renderer renderer = pl_renderer_create(log, gpu);
+
+			std::string glsl = Fix1ReadUp("shaders\\vp_cam16_appearance.glsl");
+			glsl.erase(std::remove(glsl.begin(), glsl.end(), '\r'), glsl.end());
+			std::string expandErr;
+			Assert::IsTrue(CustomHookChain::ExpandVpIncludes(glsl, expandErr), L"ExpandVpIncludes failed");
+			const pl_hook* hook = pl_mpv_user_shader_parse(gpu, glsl.data(), glsl.size());
+			Assert::IsNotNull(hook, L"libplacebo failed to parse vp_cam16_appearance.glsl");
+
+			RoomLight::Smoother smoother;
+			AppearanceStage::Inputs in;
+			in.on = true;
+			in.signalPq = false;
+			in.sourceSdr = true;
+			in.outputGamma = 2.4;
+			in.strength = 1.0;
+			in.screenWhiteNits = 48.0;
+			in.toeKnee = 0.0;
+			in.room.room = RoomLight::Room::Auto;
+			in.room.reflectNitsPerLux = 0.2;
+			in.room.maxBlackNits = 5.0;
+			in.recordAvailable = true;
+			in.record.valid = true;
+			in.record.smoothedLux = 150.0;
+			const AppearanceStage::Decision d = AppearanceStage::Decide(in, smoother);
+			Assert::IsTrue(d.active);
+			Assert::IsTrue(d.uniforms.veil > 0.04f, L"non-zero apx_veil required");
+			for (const auto& kv : d.parameters)
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, kv.first, kv.second));
+
+			const float levels[] = { 0.0f, 1.0f / 255.0f, 4.0f / 255.0f, 8.0f / 255.0f, 16.0f / 255.0f, 32.0f / 255.0f, 1.0f };
+			constexpr int kW = static_cast<int>(sizeof(levels) / sizeof(levels[0]));
+			constexpr int kH = 2;
+			std::vector<float> srcRgba(static_cast<size_t>(kW) * kH * 4u, 1.0f);
+			for (int y = 0; y < kH; ++y)
+				for (int x = 0; x < kW; ++x)
+				{
+					const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+					srcRgba[idx + 0] = srcRgba[idx + 1] = srcRgba[idx + 2] = levels[x];
+				}
+
+			const pl_fmt fmt32 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(fmt32);
+			pl_tex_params sp{}; sp.w = kW; sp.h = kH; sp.format = fmt32; sp.sampleable = true; sp.initial_data = srcRgba.data();
+			pl_tex_params dp{}; dp.w = kW; dp.h = kH; dp.format = fmt32; dp.renderable = true; dp.host_readable = true;
+			pl_tex srcTex = pl_tex_create(gpu, &sp);
+			pl_tex dstTex = pl_tex_create(gpu, &dp);
+			Assert::IsNotNull(srcTex);
+			Assert::IsNotNull(dstTex);
+
+			pl_frame image{};
+			image.num_planes = 1;
+			image.planes[0].texture = srcTex;
+			image.planes[0].components = 4;
+			for (int c = 0; c < 4; ++c) image.planes[0].component_mapping[c] = c;
+			image.repr.sys = PL_COLOR_SYSTEM_RGB;
+			image.repr.levels = PL_COLOR_LEVELS_FULL;
+			image.color.primaries = PL_COLOR_PRIM_BT_709;
+			image.color.transfer = PL_COLOR_TRC_GAMMA24;
+			pl_frame target = image;
+			target.planes[0].texture = dstTex;
+
+			pl_render_params rparams = pl_render_fast_params;
+			rparams.dither_params = nullptr;
+			rparams.error_diffusion = nullptr;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+			rparams.fbo_float32 = true;
+#endif
+#if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+			rparams.output_fbo_float32 = true;
+#endif
+			rparams.hooks = &hook;
+			rparams.num_hooks = 1;
+			Assert::IsTrue(pl_render_image(renderer, &image, &target, &rparams));
+			pl_gpu_finish(gpu);
+			std::vector<float> out(srcRgba.size(), 0.0f);
+			pl_tex_transfer_params dl{}; dl.tex = dstTex; dl.ptr = out.data();
+			Assert::IsTrue(pl_tex_download(gpu, &dl));
+
+			pl_tex_destroy(gpu, &dstTex);
+			pl_tex_destroy(gpu, &srcTex);
+			pl_mpv_user_shader_destroy(&hook);
+			pl_renderer_destroy(&renderer);
+			pl_d3d11_destroy(&d3d);
+			pl_log_destroy(&log);
+
+			double prev = -1.0;
+			for (int x = 0; x < kW; ++x)
+			{
+				const double g = static_cast<double>(out[static_cast<size_t>(x) * 4u + 1u]);
+				Assert::IsTrue(std::isfinite(g), L"ap_flare output must be finite");
+				Assert::IsTrue(g > prev, L"shadow ramp under non-zero apx_veil must be strictly monotonic (toe, not clip)");
+				if (x > 0)
+					Assert::IsTrue(g > 0.0, L"non-zero shadow pixel below veil must not be crushed to 0");
+				prev = g;
+			}
+			Assert::AreEqual(0.0, static_cast<double>(out[1]), 1e-5, L"exact black stays at 0");
+#endif
 		}
 
 		// S2-B1 (pure CPU): PQ flare must normalise at the PQ ceiling (upper = 10000 / screenWhiteNits),
@@ -739,7 +848,7 @@ namespace Tests
 			Assert::AreEqual(inv[8], Fix1Param(d, "apn_22"), 1e-12);
 			const std::string glsl = Fix1ReadUp("shaders\\vp_cam16_appearance.glsl");
 			Assert::IsFalse(Fix1Has(glsl, "inverse(toXyz)"));
-			Assert::IsTrue(Fix1Has(glsl, "a hard 6-step bisection"), L"NIT 2: the comment says what the compression is");
+			Assert::IsTrue(Fix1Has(glsl, "for (int i = 0; i < 6; i++)"), L"NIT 2: bounded 6-step bisection loop present");
 		}
 
 		// S2-H2: CAM16 appearance gates unsupported output transfers visibly (fallback + status),

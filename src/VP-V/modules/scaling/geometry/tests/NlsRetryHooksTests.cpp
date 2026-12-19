@@ -359,5 +359,53 @@ namespace NlsRetryHooksTestsNs
 				settings.find("RestoreBillNlsShaderSource(") != std::string::npos,
 				L"LvrHostSettingsAndPathway.cpp must clear safe-fit latch and restore Bill NLS source on reset");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(VpNlsSafeFitIsIsolatedPerHostAndHandlesFailurePaths)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(VpNlsSafeFitIsIsolatedPerHostAndHandlesFailurePaths)
+		{
+			int hostA = 0;
+			int hostB = 0;
+			pl_hook hookA{};
+			hookA.signature = 0x1111222233334444ULL;
+
+			Vpv::RendererHost::ClearVpNlsSafeFit(&hostA, nullptr, nullptr);
+			Vpv::RendererHost::ClearVpNlsSafeFit(&hostB, nullptr, nullptr);
+
+			// Null guards must be no-ops.
+			Vpv::RendererHost::RecordVpNlsSafeFitRetry(nullptr, &hookA);
+			Vpv::RendererHost::RecordVpNlsSafeFitRetry(&hostA, nullptr);
+			Assert::IsFalse(Vpv::RendererHost::IsVpNlsSafeFitLatched(nullptr));
+			Assert::IsFalse(Vpv::RendererHost::IsVpNlsSafeFitLatched(&hostA));
+			Assert::IsFalse(Vpv::RendererHost::HasFailedVpNlsSignature(&hostA));
+
+			// Per-host latch isolation.
+			Vpv::RendererHost::RecordVpNlsSafeFitRetry(&hostA, &hookA);
+			Assert::IsTrue(Vpv::RendererHost::IsVpNlsSafeFitLatched(&hostA));
+			Assert::IsTrue(Vpv::RendererHost::HasFailedVpNlsSignature(&hostA));
+			Assert::IsFalse(Vpv::RendererHost::IsVpNlsSafeFitLatched(&hostB));
+			Assert::IsFalse(Vpv::RendererHost::HasFailedVpNlsSignature(&hostB));
+
+			Vpv::RendererHost::ClearVpNlsSafeFit(&hostA, nullptr, nullptr);
+			Assert::IsFalse(Vpv::RendererHost::IsVpNlsSafeFitLatched(&hostA));
+			Assert::IsFalse(Vpv::RendererHost::HasFailedVpNlsSignature(&hostA));
+
+			// Warm-up failure path: unreadable shader leaves Bill's source untouched.
+			std::string billSource = "//!HOOK OUTPUT\n// original bill\n";
+			const std::string expected = billSource;
+			ConfiguredShaderRule nlsRule{};
+			nlsRule.filename = "NLS.glsl";
+			const std::map<std::string, std::string> fixedParams;
+			const CustomHookChain::TemplateValues templates{};
+			auto failReader = [](const std::string&, std::string&, std::string&, std::string&) -> bool { return false; };
+			Vpv::RendererHost::StageVpNlsShaderSourceForWarmup(&hostB, billSource, nlsRule, fixedParams, templates, failReader);
+			Assert::AreEqual(expected, billSource);
+			Vpv::RendererHost::StageVpNlsShaderSourceForWarmup(&hostB, billSource, nlsRule, fixedParams, templates, nullptr);
+			Assert::AreEqual(expected, billSource);
+			Assert::IsFalse(Vpv::RendererHost::IsVpNlsSafeFitLatched(&hostB));
+			Assert::IsFalse(Vpv::RendererHost::HasFailedVpNlsSignature(&hostB));
+			Vpv::RendererHost::ForgetVpNlsHost(&hostB);
+		}
 	};
 }

@@ -402,6 +402,9 @@ namespace TdV2M2bBokehNs
 TEST_CLASS(TdV2BokehGateM2Tests)
 {
 public:
+	BEGIN_TEST_METHOD_ATTRIBUTE(ShallowDofBokehKeepsLowMidRepairBlocksHighBandAndRackFocus)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+	END_TEST_METHOD_ATTRIBUTE()
 	TEST_METHOD(ShallowDofBokehKeepsLowMidRepairBlocksHighBandAndRackFocus)
 	{
 		using namespace TdV2M2bBokehNs;
@@ -572,7 +575,27 @@ public:
 		const FrameProcessResult resNegSharpH = engNegSharpH.ProcessFrame(liNegSharpH);
 
 		const double negLeak = ComputeMaxAbsDiffRect(resNegSharpH.outputY, resNeg.outputY, rx0, ry0, rx1, ry1);
+		// Analytical lower bound under kappa=1.0: uniform quantisation sigma_q = Delta / sqrt(12) for Delta = sc.quantStep.
+		const double k1UniformSigmaQ = kPixelBoundKappaDefault * (sc.quantStep / std::sqrt(12.0));
 		Assert::IsTrue(negLeak > 3.0, WMsg("Negative control failed: ungated leak %.4f <= 3.0", negLeak).c_str());
+		Assert::IsTrue(negLeak >= k1UniformSigmaQ,
+			WMsg("Analytical lower bound failed: ungated kappa=1.0 leak %.4f < %.4f", negLeak, k1UniformSigmaQ).c_str());
+
+		// Matched-config kappa=3.0 negative-control pair: same ungated inputs with widened Owner D3 bound.
+		Config cfgUngatedK3 = cfgUngated;
+		cfgUngatedK3.pixelBoundKappa = kPixelBoundKappaMax;
+		TdV2ReferenceEngine engNegK3(cfgUngatedK3);
+		const FrameProcessResult resNegK3 = engNegK3.ProcessFrame(liNeg);
+		TdV2ReferenceEngine engNegSharpHK3(cfgUngatedK3);
+		const FrameProcessResult resNegSharpHK3 = engNegSharpHK3.ProcessFrame(liNegSharpH);
+		const double negLeakK3 = ComputeMaxAbsDiffRect(resNegSharpHK3.outputY, resNegK3.outputY, rx0, ry0, rx1, ry1);
+		// Analytical lower bound under kappa=3.0: 3 * (Delta / sqrt(12)) = 10.3923 LSB for Delta = 12.0.
+		// (Hard-coded 15.0 exceeds 3 * ~4.62 ≈ 13.86 LSB observed under kappa=1.0 scaling.)
+		const double k3UniformSigmaQ = kPixelBoundKappaMax * (sc.quantStep / std::sqrt(12.0));
+		Assert::IsTrue(negLeakK3 > k3UniformSigmaQ,
+			WMsg("Matched kappa=3.0 negative control failed: ungated leak %.4f <= %.4f", negLeakK3, k3UniformSigmaQ).c_str());
+		Assert::IsTrue(negLeakK3 > negLeak,
+			WMsg("Matched kappa=3.0 leak %.4f must exceed kappa=1.0 leak %.4f", negLeakK3, negLeak).c_str());
 
 		// Isolate the M2B [4/29, 0.5] transition zone (0.25, 0.50) against the legacy [0.15, 0.25] ramp:
 		// at inFocusConf = 0.30 with skipFineBandInBokeh = true on both, legacy leaves W_H == 1.0 while M2B attenuates W_H < 1.0.

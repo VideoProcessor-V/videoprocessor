@@ -5231,17 +5231,163 @@ if (g.y == 0 && g.x < DN_N) {
 				Assert::IsTrue(sep != std::string::npos);
 				ditherDir.resize(sep);
 			}
-			std::ifstream repairIn(ditherDir + "/OutputEncodingRepair.cpp");
-			std::string line, repairSrc;
-			while (std::getline(repairIn, line))
-			{
-				repairSrc += line;
-				repairSrc.push_back('\n');
-			}
-			Assert::IsFalse(repairSrc.empty(), L"OutputEncodingRepair.cpp must be readable from module tree");
-			Assert::IsTrue(repairSrc.find("res.rect = params->rect;") != std::string::npos);
-			Assert::IsTrue(repairSrc.find("src.rect") == std::string::npos,
-				L"P1-1: OutputEncodingRepair::Hook::Repair must not set src.rect on full-texture PL_HOOK_OUTPUT pass");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(OutputEncodingRepairPreservesNonTrivialRectOnWarp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OutputEncodingRepairPreservesNonTrivialRectOnWarp)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(fmt);
+
+			const int w = 8, h = 4;
+			std::vector<float> srcData(static_cast<size_t>(w) * h * 4, 0.0f);
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x)
+				{
+					float* px = &srcData[(static_cast<size_t>(y) * w + x) * 4];
+					px[0] = (x >= 2 && x < 6 && y >= 1 && y < 3) ? 1.0f : 0.0f;
+					px[1] = 0.0f;
+					px[2] = 0.0f;
+					px[3] = 1.0f;
+				}
+			pl_tex_params inParams{};
+			inParams.w = w; inParams.h = h; inParams.format = fmt;
+			inParams.sampleable = true; inParams.initial_data = srcData.data();
+			ScopedPlTex inTex(gpu, pl_tex_create(gpu, &inParams));
+			Assert::IsNotNull(inTex.get());
+
+			struct GetTexCtx { pl_gpu gpu; pl_fmt fmt; pl_tex out; } ctx{ gpu, fmt, nullptr };
+			ScopedPlDispatch disp(pl_dispatch_create(fixture.Log(), gpu));
+			Assert::IsNotNull(disp.get());
+
+			OutputEncodingRepair::Hook repair;
+			pl_color_repr targetRepr{};
+			targetRepr.sys = PL_COLOR_SYSTEM_RGB;
+			targetRepr.levels = PL_COLOR_LEVELS_LIMITED;
+			repair.SetTarget(targetRepr);
+
+			pl_hook_params hp{};
+			hp.gpu = gpu;
+			hp.dispatch = disp.get();
+			hp.priv = &ctx;
+			hp.get_tex = [](void* p, int tw, int th) -> pl_tex {
+				GetTexCtx* c = static_cast<GetTexCtx*>(p);
+				pl_tex_params tp{};
+				tp.w = tw; tp.h = th; tp.format = c->fmt;
+				tp.sampleable = true; tp.renderable = true; tp.host_readable = true;
+				c->out = pl_tex_create(c->gpu, &tp);
+				return c->out;
+			};
+			hp.stage = PL_HOOK_OUTPUT;
+			hp.tex = inTex.get();
+			hp.components = 3;
+			hp.repr.sys = PL_COLOR_SYSTEM_RGB;
+			hp.repr.levels = PL_COLOR_LEVELS_FULL;
+			hp.rect = { 2.0f, 1.0f, 6.0f, 3.0f };
+
+			const pl_hook* hook = repair.Get();
+			const pl_hook_res res = hook->hook(hook->priv, &hp);
+			ScopedPlTex outTex(gpu, ctx.out);
+			Assert::IsFalse(res.failed);
+			Assert::IsTrue(res.output == PL_HOOK_SIG_TEX);
+			Assert::IsNotNull(outTex.get());
+			Assert::AreEqual(uint64_t{ 1 }, repair.Applied());
+			Assert::AreEqual(hp.rect.x0, res.rect.x0, 1e-6f);
+			Assert::AreEqual(hp.rect.y0, res.rect.y0, 1e-6f);
+			Assert::AreEqual(hp.rect.x1, res.rect.x1, 1e-6f);
+			Assert::AreEqual(hp.rect.y1, res.rect.y1, 1e-6f);
+
+			pl_gpu_finish(gpu);
+			std::vector<float> outData(static_cast<size_t>(w) * h * 4, -1.0f);
+			pl_tex_transfer_params dl{};
+			dl.tex = outTex.get();
+			dl.ptr = outData.data();
+			Assert::IsTrue(pl_tex_download(gpu, &dl));
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x)
+				{
+					const float wantR = (x >= 2 && x < 6 && y >= 1 && y < 3) ? (235.0f / 255.0f) : (16.0f / 255.0f);
+					const float gotR = outData[(static_cast<size_t>(y) * w + x) * 4];
+					Assert::IsTrue(std::fabs(gotR - wantR) <= (1.0f / 255.0f));
+				}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(SigmaDeltaSanitizesNanInfAndOutOfRangeHookedRawOnWarp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SigmaDeltaSanitizesNanInfAndOutOfRangeHookedRawOnWarp)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			const int width = 32, height = 8;
+			CustomHookChain::Chain chain({
+				[](const std::string& file, std::string& source, std::string& reason)
+				{
+					source = LoadBundledShader(file.c_str());
+					if (source.empty()) { reason = "bundled shader not found"; return false; }
+					return true;
+				},
+				[&fixture](const std::string& source) -> const pl_hook*
+				{
+					return pl_mpv_user_shader_parse(fixture.Gpu(), source.data(), source.size());
+				},
+				[](const pl_hook*& hook) { pl_mpv_user_shader_destroy(&hook); } });
+			ConfiguredShaderRule sigma;
+			sigma.name = "sigma_delta";
+			sigma.filename = "Temporal sigma-delta.glsl";
+			sigma.stageOrder = 90;
+			sigma.parameters = { { "enabled", "1" }, { "levels_full", "1" }, { "swapchain_bits", "8" },
+				{ "color_bits", "8" }, { "noise_amplitude", "0" }, { "motion_threshold", "1" },
+				{ "motion_compensation", "0" } };
+			chain.Configure({ sigma });
+			CustomHookChain::TemplateValues values;
+			values.outputWidth = width; values.outputHeight = height;
+			values.sourceWidth = width; values.sourceHeight = height;
+			values.refreshHz = 60.0; values.sourceFps = 60.0;
+			std::string log;
+			fixture.CaptureLog(&log);
+			chain.Ensure(values);
+			fixture.CaptureLog(nullptr);
+			std::vector<const pl_hook*> hooks;
+			chain.Collect(false, hooks);
+			Assert::AreEqual(size_t{ 1 }, hooks.size());
+			AssertCleanLibplaceboLog(log);
+
+			const double qnan = std::numeric_limits<double>::quiet_NaN();
+			const double pinf = std::numeric_limits<double>::infinity();
+			const double ninf = -std::numeric_limits<double>::infinity();
+			fixture.CaptureLog(&log);
+			const std::vector<std::vector<int>> out = fixture.RenderSequence(hooks[0], width, height, 2,
+				[qnan, pinf, ninf](int, int x, int) -> double
+				{
+					if (x < 6) return qnan;
+					if (x < 12) return pinf;
+					if (x < 18) return ninf;
+					if (x < 24) return -50.0;
+					if (x < 28) return 500.0;
+					return 100.3;
+				});
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(log);
+			Assert::AreEqual(size_t{ 2 }, out.size());
+			for (int f = 0; f < 2; ++f)
+				for (int y = 0; y < height; ++y)
+					for (int x = 0; x < width; ++x)
+					{
+						const int got = out[static_cast<size_t>(f)][static_cast<size_t>(y) * width + x];
+						if (x < 24)
+							Assert::AreEqual(0, got);
+						else if (x < 28)
+							Assert::AreEqual(255, got);
+						else
+							Assert::AreEqual(f == 0 ? 100 : 101, got);
+					}
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(Audit04SigmaDeltaShaderDnExtraClampAndHookedRawFiniteGuards)

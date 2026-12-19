@@ -41,6 +41,7 @@
 #include <VP-V/tests/support/VpvTestText.h>
 
 #include <libplacebo/d3d11.h>
+#include <libplacebo/dispatch.h>
 #include <libplacebo/renderer.h>
 #include <libplacebo/swapchain.h>
 
@@ -48,7 +49,9 @@
 #include <dxgi.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -413,13 +416,6 @@ namespace CalibrationLutPatchOwnerTest
 			hp.get_tex = nullptr;
 			Assert::IsTrue(h->hook(h->priv, &hp).failed);
 			Assert::AreEqual(2ull, hook.Failures());
-			const std::string sp = __FILE__;
-			std::ifstream sf(sp.substr(0, sp.find_last_of("\\/")) + "/../CalibrationLutStage.cpp");
-			std::string sc, ln;
-			while (std::getline(sf, ln))
-				sc += ln;
-			Assert::IsTrue(sc.find("0x7f800000u") != std::string::npos &&
-				sc.find("isnan(") == std::string::npos && sc.find("isinf(") == std::string::npos);
 			std::string status = "Loaded";
 			const CalibrationLutHost::TakeResult frame1 = adapter.TakeLut(
 				&lut, CalibrationLutHost::FrameStageFacts("vp", "vp", false, true), "luts/cal.cube", status);
@@ -558,6 +554,109 @@ namespace CalibrationLutPatchOwnerTest
 						L"Device B output after dead-GPU ReleaseGpu(nullptr) must match Device A within 1 code");
 				adapter.ReleaseGpu(devB.d3d->gpu);
 			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(CalibrationLutStageSanitizesNanAndSignedInfPixelsToFiniteBlack)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CalibrationLutStageSanitizesNanAndSignedInfPixelsToFiniteBlack)
+		{
+			pl_log_params lp{};
+			lp.log_level = PL_LOG_WARN;
+			pl_log log = pl_log_create(PL_API_VER, &lp);
+			pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
+			dp.debug = false;
+			pl_d3d11 d3d = pl_d3d11_create(log, &dp);
+			Assert::IsNotNull(d3d, L"pl_d3d11_create failed");
+			pl_gpu gpu = d3d->gpu;
+			pl_dispatch dispatch = pl_dispatch_create(log, gpu);
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed");
+			const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(fmt, L"RGBA32F format unavailable");
+
+			constexpr int kSide = 17;
+			std::vector<float> lutData(static_cast<size_t>(kSide * kSide * kSide * 3), 0.0f);
+			for (int b = 0; b < kSide; ++b)
+				for (int g = 0; g < kSide; ++g)
+					for (int r = 0; r < kSide; ++r)
+					{
+						const size_t idx = (static_cast<size_t>(b * kSide + g) * static_cast<size_t>(kSide) + static_cast<size_t>(r)) * 3u;
+						lutData[idx + 0] = 0.10f + 0.50f * (static_cast<float>(r) / static_cast<float>(kSide - 1));
+						lutData[idx + 1] = 0.10f + 0.50f * (static_cast<float>(g) / static_cast<float>(kSide - 1));
+						lutData[idx + 2] = 0.10f + 0.50f * (static_cast<float>(b) / static_cast<float>(kSide - 1));
+					}
+
+			pl_custom_lut carryLut{};
+			carryLut.signature = 0xCA110501ull;
+			carryLut.size[0] = carryLut.size[1] = carryLut.size[2] = kSide;
+			carryLut.data = lutData.data();
+
+			pl_custom_lut fallbackLut = carryLut;
+			fallbackLut.signature = 0xCA110502ull;
+			fallbackLut.shaper_in.m[0][0] = 1.0f;
+			fallbackLut.shaper_in.m[1][1] = 1.0f;
+			fallbackLut.shaper_in.m[2][2] = 1.0f;
+
+			const float qnan = std::numeric_limits<float>::quiet_NaN();
+			const float pinf = std::numeric_limits<float>::infinity();
+			const float ninf = -std::numeric_limits<float>::infinity();
+			const float srcPixels[4 * 4] = {
+				qnan, pinf, ninf, 1.0f,
+				pinf, pinf, pinf, 1.0f,
+				ninf, ninf, ninf, 1.0f,
+				0.5f, 0.5f, 0.5f, 1.0f,
+			};
+			pl_tex_params tp{};
+			tp.w = 4; tp.h = 1; tp.format = fmt;
+			tp.sampleable = true; tp.renderable = true; tp.host_readable = true;
+			tp.initial_data = srcPixels;
+			pl_tex inTex = pl_tex_create(gpu, &tp);
+			tp.initial_data = nullptr;
+			pl_tex outTex = pl_tex_create(gpu, &tp);
+			Assert::IsNotNull(inTex);
+			Assert::IsNotNull(outTex);
+
+			CalibrationLutStage::Hook hook;
+			for (const pl_custom_lut* activeLut : { &carryLut, &fallbackLut })
+			{
+				hook.SetLut(activeLut);
+				pl_hook_params hp{};
+				hp.gpu = gpu;
+				hp.dispatch = dispatch;
+				hp.tex = inTex;
+				hp.components = 4;
+				hp.rect = { 0.0f, 0.0f, 4.0f, 1.0f };
+				hp.priv = outTex;
+				hp.get_tex = [](void* priv, int, int) -> pl_tex { return static_cast<pl_tex>(priv); };
+				const pl_hook* h = hook.Get();
+				const pl_hook_res res = h->hook(h->priv, &hp);
+				Assert::IsFalse(res.failed, L"CalibrationLutStage hook failed");
+				Assert::IsTrue(res.output == PL_HOOK_SIG_TEX && res.tex == outTex);
+
+				float dst[4 * 4]{};
+				pl_tex_transfer_params dl{};
+				dl.tex = outTex; dl.ptr = dst;
+				Assert::IsTrue(pl_tex_download(gpu, &dl), L"pl_tex_download failed");
+				for (int px = 0; px < 3; ++px)
+					for (int c = 0; c < 3; ++c)
+					{
+						Assert::IsTrue(std::isfinite(dst[px * 4 + c]), L"non-finite output leaked from CalibrationLutStage");
+						Assert::IsTrue(std::fabs(dst[px * 4 + c] - 0.10f) <= 1e-3f, L"sanitized pixel must map to lut(0.0) = 0.10");
+					}
+				for (int c = 0; c < 3; ++c)
+					Assert::IsTrue(std::fabs(dst[3 * 4 + c] - 0.35f) <= 1e-3f, L"finite control pixel must map to lut(0.5) = 0.35");
+				if (activeLut == &carryLut)
+					Assert::AreEqual(1ull, hook.SlopeApplied(), L"carryLut must execute the slope path");
+				else
+					Assert::AreEqual(1ull, hook.SlopeFallbacks(), L"fallbackLut must execute the slope-1 fallback path");
+			}
+			hook.Release(gpu);
+			pl_tex_destroy(gpu, &outTex);
+			pl_tex_destroy(gpu, &inTex);
+			pl_dispatch_destroy(&dispatch);
+			pl_d3d11_destroy(&d3d);
+			pl_log_destroy(&log);
 		}
 	};
 }

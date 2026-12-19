@@ -21,6 +21,8 @@
 #include <VP-V/modules/output/calibration_lut/CalibrationLutStage.h>
 #include <VP-V/modules/motion/consumers/OcclusionMaskHook.h>
 #include <VP-V/modules/output/dither/OutputEncodingRepair.h>
+#include <VP-V/modules/colour/display_mapping/DolbyVisionTrims.h>
+#include <VP-V/modules/output/dither/SigmaDeltaDomain.h>
 #include <algorithm>
 #include <atomic>
 #include <Windows.h>
@@ -742,6 +744,70 @@ namespace VideoProcessorTest
 				Assert::AreEqual(0.0, static_cast<double>(floorData.f), 1e-7, L"extended_floor forwarded as 0.0 for full-range");
 				Assert::AreEqual(1.0, static_cast<double>(ceilData.f), 1e-7, L"extended_ceiling forwarded as 1.0 for full-range");
 			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(LedCompensationCodeSpanAndLumaWeightsWirePerTarget)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LedCompensationCodeSpanAndLumaWeightsWirePerTarget)
+		{
+			pl_var_data spanData{}; spanData.f = -1.0f;
+			pl_var_data krData{}; krData.f = -1.0f;
+			pl_var_data kbData{}; kbData.f = -1.0f;
+			pl_hook_par pars[3]{};
+			pars[0].name = "code_span"; pars[0].type = PL_VAR_FLOAT; pars[0].data = &spanData; pars[0].minimum.f = 2.0f; pars[0].maximum.f = 65535.0f;
+			pars[1].name = "luma_kr"; pars[1].type = PL_VAR_FLOAT; pars[1].data = &krData; pars[1].minimum.f = 0.0f; pars[1].maximum.f = 1.0f;
+			pars[2].name = "luma_kb"; pars[2].type = PL_VAR_FLOAT; pars[2].data = &kbData; pars[2].minimum.f = 0.0f; pars[2].maximum.f = 1.0f;
+			pl_hook dummy{};
+			dummy.stages = PL_HOOK_PRE_OUTPUT;
+			dummy.parameters = pars;
+			dummy.num_parameters = 3;
+
+			CustomHookChain::Loader loader{
+				[](const std::string&, std::string& source, std::string&) { source = "//!HOOK PREOUTPUT\n"; return true; },
+				[&dummy](const std::string&) -> const pl_hook* { return &dummy; },
+				[](const pl_hook*& hook) { hook = nullptr; } };
+			std::shared_ptr<QueuedFrameStatistics::IObserver> observer;
+			FallbackStatus::Registry fallbacks;
+			LedDrive::DynamicDriveFrame frame(observer, fallbacks, loader);
+			LedDrive::DynamicDriveParams boosted;
+			boosted.gammaBoost = 2.4;
+			frame.PublishParams(boosted);
+
+			// Independent published standard values (ITU-R BT.709 / BT.2020 & studio/full code spans).
+			struct PrimCase { enum pl_color_primaries prim; double kr; double kb; };
+			const PrimCase primCases[] = {
+				{ PL_COLOR_PRIM_BT_709, 0.2126, 0.0722 },
+				{ PL_COLOR_PRIM_BT_2020, 0.2627, 0.0593 },
+			};
+			struct SpanCase { int bits; bool full; double span; };
+			const SpanCase spanCases[] = {
+				{ 8, false, 219.0 }, { 8, true, 255.0 },
+				{ 10, false, 876.0 }, { 10, true, 1023.0 },
+				{ 12, false, 3504.0 }, { 12, true, 4095.0 },
+			};
+			for (const PrimCase& pc : primCases)
+				for (const SpanCase& sc : spanCases)
+				{
+					FrameFacts facts;
+					facts.target.color.primaries = pc.prim;
+					facts.target.repr.sys = PL_COLOR_SYSTEM_RGB;
+					facts.target.repr.levels = sc.full ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
+					facts.target.repr.bits.sample_depth = sc.bits;
+					facts.target.repr.bits.color_depth = sc.bits;
+					OutputSegments::ColourFrame colour;
+					frame.DecideFrame(facts.in, colour);
+					Assert::AreEqual(sc.span, colour.compensation.codeSpan, 1e-9);
+					Assert::AreEqual(pc.kr, colour.compensation.lumaKr, 1e-4);
+					Assert::AreEqual(pc.kb, colour.compensation.lumaKb, 1e-4);
+					spanData.f = -1.0f; krData.f = -1.0f; kbData.f = -1.0f;
+					std::vector<const pl_hook*> hooks;
+					const auto counts = RunS2(frame, facts.in, hooks, NoTag);
+					Assert::AreEqual(size_t{ 1 }, counts.ledCompensation);
+					Assert::AreEqual(sc.span, static_cast<double>(spanData.f), 1e-3);
+					Assert::AreEqual(pc.kr, static_cast<double>(krData.f), 1e-4);
+					Assert::AreEqual(pc.kb, static_cast<double>(kbData.f), 1e-4);
+				}
 		}
 
 	private:
