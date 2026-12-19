@@ -20,6 +20,8 @@
 #include <VP-V/core/lib/RetiredSettings.h>
 #include <VP-V/modules/colour/sdr_tone_shape/SdrToneShape.h>
 #include <VP-V/modules/control/config/VpvApplyPolicy.h>
+#include <ConfigurationApplyPolicy.h>
+#include <VP-V/modules/control/config/VpvStartupSchema.h>
 #include <VP-V/modules/input/queue_timing/LowLatencySlip.h>
 #include <VP-V/modules/output/dither/SigmaDeltaDomain.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Scheduler.h>
@@ -258,6 +260,28 @@ namespace FinalSealZoneDSettingsAuditRedTestsNs
 		TEST_METHOD(AheadCeiling_SingleSourceOfTruthContract)
 		{
 			Assert::AreEqual(static_cast<unsigned int>(6), static_cast<unsigned int>(VpSkeleton::kAheadCeiling));
+		}
+
+		// Box 2 C-02: Vpv::ApplyPolicy::ClassifyChanges delegates to ApplyPolicyDetail::IsVpvLiveSection (dotted sub-sections).
+		BEGIN_TEST_METHOD_ATTRIBUTE(ApplyPolicy_LiveSectionDottedPrefixContract)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ApplyPolicy_LiveSectionDottedPrefixContract)
+		{
+			using Action = ConfigurationApplyPolicy::Action;
+			auto classify = [](const char* section) {
+				return Vpv::ApplyPolicy::ClassifyChanges({ { section, "probe" } }, false);
+			};
+			Assert::IsTrue(classify("projector") == Action::ApplyProfiles);
+			Assert::IsTrue(classify("projector.jvc") == Action::ApplyProfiles);
+			Assert::IsTrue(classify("projector_foo") == Action::SaveOnly);
+			Assert::IsTrue(classify("calibration") == Action::ApplyProfiles);
+			Assert::IsTrue(classify("calibration.lut") == Action::ApplyProfiles);
+			Assert::IsTrue(classify("calibration_bar") == Action::SaveOnly);
+			Assert::IsTrue(classify("led_drive.barco") == Action::ApplyProfiles);
+			Assert::IsTrue(classify("led_drive_fake") == Action::SaveOnly);
+			Assert::IsTrue(classify("dynamic_drive.zone") == Action::ApplyProfiles);
+			Assert::IsTrue(classify("dynamic_drive_fake") == Action::SaveOnly);
 		}
 	};
 }

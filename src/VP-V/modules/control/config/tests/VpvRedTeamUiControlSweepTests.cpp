@@ -679,8 +679,10 @@ namespace
 				"[RT-05]: dv_tunnel_handoff tooltip must state live apply, not restart");
 			require(!sdrVeto->toolTip().contains(QStringLiteral("Restart VideoProcessor after changing it"), Qt::CaseInsensitive),
 				"[RT-05]: newlldv_sdr_veto tooltip must not falsely require restart");
-			require(useFrameQueue->toolTip().contains(QStringLiteral("applies live"), Qt::CaseInsensitive),
-				"[RT-05]: use_frame_queue tooltip must state live apply");
+			// Zone D S2-01 / Box 2 C-01: [general] use_frame_queue restarts the renderer (VpvApplyPolicy.h:128, VpvDialogConfig.cpp:365-374).
+			require(useFrameQueue->toolTip().contains(QStringLiteral("restarts the renderer"), Qt::CaseInsensitive) &&
+				!useFrameQueue->toolTip().contains(QStringLiteral("applies live"), Qt::CaseInsensitive),
+				"[RT-05]: use_frame_queue tooltip must state renderer restart, not live apply");
 			require(statsOverlay->toolTip().contains(QStringLiteral("applies live"), Qt::CaseInsensitive),
 				"[RT-05]: stats_overlay tooltip must state live apply");
 
