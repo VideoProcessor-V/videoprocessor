@@ -745,9 +745,10 @@ namespace VideoProcessorTest
                 std::wstring(error.begin(), error.end()).c_str());
             Assert::IsTrue(ShaderConfigValidation::Validate(config, error),
                 std::wstring(error.begin(), error.end()).c_str());
-            if (Vpv::SidecarConfig::SidecarExistsFor(dir.hostPath))
+            ConfigFile vpvCfg;
+            const bool hasVpvCfg = Vpv::SidecarConfig::SidecarExistsFor(dir.hostPath);
+            if (hasVpvCfg)
             {
-                ConfigFile vpvCfg;
                 Assert::IsTrue(vpvCfg.Load(dir.vpvPath, ConfigFile::ReadPolicy::Fresh));
                 Assert::IsTrue(Vpv::SidecarConfig::ValidateVpvConfig(vpvCfg, error),
                     std::wstring(error.begin(), error.end()).c_str());
@@ -789,7 +790,17 @@ namespace VideoProcessorTest
                 "@shader-profiles:standard.sigma_delta",
                 ShaderRendererBackend::LIBPLACEBO, sigma, error));
             // Stage C: custom GLSL param_* parsing lives in VP-V's TargetShaderPolicy (Bill's MadVRShaderLoader is untouched).
-            Vpv::TargetShaderPolicy::PopulateCustomShaderParameters(config, sigma);
+            // WriteSplitLegacy moves VP-V-owned param_* keys into sibling vpv.cfg, so read both files.
+            if (hasVpvCfg)
+            {
+                Vpv::TargetShaderPolicy::CustomShaderParamTable table;
+                Vpv::TargetShaderPolicy::CollectCustomShaderParametersWithSidecar(config, vpvCfg, table);
+                Vpv::TargetShaderPolicy::ApplyCustomShaderParameters(table, sigma);
+            }
+            else
+            {
+                Vpv::TargetShaderPolicy::PopulateCustomShaderParameters(config, sigma);
+            }
             const auto& parameters = sigma.front().parameters;
             Assert::AreEqual(size_t{ 6 }, parameters.size());
             Assert::AreEqual(0.15, std::stod(parameters.at("noise_amplitude")), 1e-12);

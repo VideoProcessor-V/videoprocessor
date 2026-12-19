@@ -181,7 +181,7 @@ namespace MeasureEdgeMapTestsNs
 				const pl_tex em = AdaptiveDownscale::AcquireMeasureEdgeMap(Frame(m, &host, 7), ordinals, &base, Bt709(),
 					PL_COLOR_SYSTEM_BT_709, PL_COLOR_PRIM_BT_709, NeverLocal, status);
 				Assert::IsTrue(em == nullptr, L"not served: the measure takes its failure path");
-				const std::string cause = m->LastCause(kEdgeMap);
+				const std::string cause = m->LastFallbackCause(kEdgeMap);
 				Assert::IsFalse(cause.empty(), L"the memo says why");
 				Assert::AreEqual("Adaptive downscale: edge map unavailable (" + cause + ")", status, L"the status line, worded");
 				Assert::IsTrue(Has(status, "test device makes no texture"), L"the device's own reason is visible");
@@ -194,7 +194,7 @@ namespace MeasureEdgeMapTestsNs
 				const pl_tex em = AdaptiveDownscale::AcquireMeasureEdgeMap(Frame(m, &host, 8), ordinals, &base, Bt709(),
 					PL_COLOR_SYSTEM_BT_709, PL_COLOR_PRIM_BT_709, NeverLocal, status);
 				Assert::IsTrue(em == nullptr, L"no owner: not served");
-				const std::string cause = m->LastCause(kEdgeMap);
+				const std::string cause = m->LastFallbackCause(kEdgeMap);
 				Assert::IsFalse(cause.empty(), L"the memo says why");
 				Assert::AreEqual("Adaptive downscale: edge map unavailable (" + cause + ")", status, L"the status line, worded");
 				SourcePlanes::Forget(&host);

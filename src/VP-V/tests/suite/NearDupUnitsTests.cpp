@@ -475,6 +475,7 @@ namespace NearDupUnitsTest
 				"    ivec2 p = ivec2(HOOKED_pos * HOOKED_size);\n"
 				"    vec4 c = texelFetch(HOOKED_raw, p, 0) * HOOKED_mul;\n"
 				"    float y = vp_kr * c.x + (1.0 - vp_kr - vp_kb) * c.y + vp_kb * c.z;\n"
+				"    if ((floatBitsToUint(y) & 0x7f800000u) == 0x7f800000u) y = 0.0;\n"
 				"    return vec4(y * vp_range_scale + vp_range_offset, 0.0, 0.0, 1.0);\n"
 				"}\n";
 			Assert::AreEqual(expected, std::string(VpNets::kLumaFromRgbPass));
