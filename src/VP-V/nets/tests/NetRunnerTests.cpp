@@ -1708,5 +1708,59 @@ namespace NetRunnerTestsNs
 			Assert::IsTrue(sa.ok, W(sa.error).c_str());
 			Assert::AreEqual(size_t(0), ExtractConvLayers(sa.package).size());
 		}
+
+		TEST_METHOD(Box3AuditRegressions)
+		{
+			// 1) //!DESC inside //!PARAM must not start a bogus pass or drop the param.
+			const std::string paramDescShader =
+				"// VP-NN T_pd: test\n"
+				"//!PARAM p_gain\n"
+				"//!DESC gain factor\n"
+				"//!TYPE float\n"
+				"//!MINIMUM 0.0\n"
+				"//!MAXIMUM 4.0\n"
+				"1.5\n"
+				"//!DESC out\n"
+				"//!HOOK LUMA\n"
+				"//!BIND HOOKED\n"
+				"//!COMPONENTS 1\n"
+				"vec4 hook() { return vec4(p_gain, 0.0, 0.0, 1.0); }\n";
+			const ParseResult pd = ParseShaderText(paramDescShader, "T_pd");
+			Assert::IsTrue(pd.ok, W(pd.error).c_str());
+			Assert::AreEqual(size_t(1), pd.package.params.size());
+			Assert::AreEqual(1.5, pd.package.params[0].defaultValue, 1e-12);
+			Assert::AreEqual(size_t(1), pd.package.passes.size());
+			Assert::AreEqual(std::string("out"), pd.package.passes[0].desc);
+
+			// 2) Recursive GLSL function call must fail cleanly instead of overflowing stack.
+			Glsl::Program rec;
+			std::string err;
+			Assert::IsTrue(rec.Parse("float f(float x) { return f(x); } vec4 hook() { return vec4(f(1.0), 0.0, 0.0, 1.0); }", &err), W(err).c_str());
+			Glsl::Context rctx;
+			Glsl::Value rval;
+			rec.Call("hook", rctx, rval);
+			Assert::IsFalse(rctx.error.empty());
+
+			// 3) Program::Parse failure must reset partial AST state.
+			Glsl::Program bad;
+			Assert::IsFalse(bad.Parse("float f() { return 1.0; } vec4 hook() { return @; }", &err));
+			Assert::IsFalse(bad.HasFunction("f"));
+
+			// 4) Swizzle write out of range on vec2 must fail cleanly.
+			Glsl::Program swz;
+			Assert::IsTrue(swz.Parse("vec4 hook() { vec2 v = vec2(1.0, 2.0); v.w = 3.0; return vec4(v, 0.0, 1.0); }", &err), W(err).c_str());
+			Glsl::Context sctx;
+			Glsl::Value sval;
+			swz.Call("hook", sctx, sval);
+			Assert::IsFalse(sctx.error.empty());
+
+			// 5) Component-count mismatch in dot() must fail cleanly.
+			Glsl::Program dm;
+			Assert::IsTrue(dm.Parse("vec4 hook() { return vec4(dot(vec4(1.0), vec2(1.0)), 0.0, 0.0, 1.0); }", &err), W(err).c_str());
+			Glsl::Context dctx;
+			Glsl::Value dval;
+			dm.Call("hook", dctx, dval);
+			Assert::IsFalse(dctx.error.empty());
+		}
 	};
 }

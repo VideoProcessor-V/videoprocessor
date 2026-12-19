@@ -2103,5 +2103,21 @@ namespace Tests
 				Assert::AreEqual(c1.MapNits(80.0 * k), c0.MapNits(80.0 * k), 0.0);
 			}
 		}
+
+		TEST_METHOD(NonFiniteInputsDoNotPropagateNaN)
+		{
+			const double qnan = std::numeric_limits<double>::quiet_NaN();
+			const double pinf = std::numeric_limits<double>::infinity();
+			const double anchors[2] = { 0.3, 0.7 };
+			Assert::AreEqual(0.0, Hdr10PlusCurve::EvaluateBezier(qnan, anchors, 2), 0.0);
+			Assert::AreEqual(1.0, Hdr10PlusCurve::EvaluateBezier(pinf, anchors, 2), 0.0);
+			SceneHdr10PlusOotf ootf;
+			ootf.present = true; ootf.targetLuma = 400.0f; ootf.kneeX = 0.2f; ootf.kneeY = 0.3f; ootf.numAnchors = 1u; ootf.anchors[0] = 0.6f;
+			const auto c = Hdr10PlusCurve::Build(0, 4000, &ootf, 0, 200);
+			Assert::AreEqual(0.0, c.EvaluateOotf(qnan), 0.0);
+			Assert::AreEqual(0.0, c.MapNits(qnan), 0.0);
+			Assert::IsTrue(c.MapNits(pinf) > c.displayPeakNits);
+			Assert::IsFalse(std::isnan(c.MapNits(pinf)));
+		}
 	};
 }
