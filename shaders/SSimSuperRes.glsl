@@ -66,7 +66,7 @@ vec4 hook() {
         avg += w * tex;
         W += w;
     }
-    avg /= W;
+    avg = abs(W) > 1e-12 ? (avg / W) : vec4(0.0);
 
     return vec4(avg.rgb, max(abs(avg.a - Luma(avg.rgb)), 5e-7));
 }
@@ -112,7 +112,7 @@ vec4 hook() {
         avg += w * tex;
         W += w;
     }
-    avg /= W;
+    avg = abs(W) > 1e-12 ? (avg / W) : vec4(0.0);
 
     return vec4(avg.rgb, max(abs(avg.a - Luma(avg.rgb)), 5e-7) + LOWRES_texOff(0).a);
 }
@@ -210,15 +210,15 @@ vec4 hook() {
     for (int X = minX; X <= maxX; X++)
     for (int Y = minX; Y <= maxX; Y++)
     {
-        float R = (-1.0 - oversharp) * sqrt(var(X,Y).r / (var(X,Y).g + mVar.r));
+        float R = (-1.0 - oversharp) * sqrt(max(var(X,Y).r, 0.0) / max(var(X,Y).g + mVar.r, 1e-12));
 
         vec2 krnl = Kernel(vec2(X,Y) - offset);
-        float weight = krnl.r * krnl.g / (Luma((c0.rgb - GetH(X,Y).rgb)) + GetH(X,Y).a);
+        float weight = krnl.r * krnl.g / max(Luma((c0.rgb - GetH(X,Y).rgb)) + GetH(X,Y).a, 1e-12);
 
         diff += weight * (GetL(X,Y) + GetH(X,Y).rgb * R + (-1.0 - R) * (c0.rgb));
         weightSum += weight;
     }
-    diff /= weightSum;
+    diff = weightSum > 1e-12 ? (diff / weightSum) : vec3(0.0);
 
     if (vp_grain_strength > 0.5) {
         float vp_s = clamp(c0.a, 0.0, 1.0);

@@ -1930,7 +1930,7 @@ if (deferSmoothGuard)
     {
         if (regInCellPx)
         {
-            float outF = (regInActive && !cellIsFace) ? regFineDiff : 0.0;
+            float outF = (regInActive && !cellIsFace) ? (regFineDiff * (1.0 - cellProjScale)) : 0.0;
 #if defined(TD_SMOOTH_GUARD_R32F) && TD_SMOOTH_GUARD_R32F
             imageStore(out_y, regP, vec4(outF, 0.0, 0.0, 0.0));
 #else
@@ -1952,7 +1952,7 @@ if (subTiles == 1)
         {
             outVal = regCandOut - cellProjScale * regDelta;
             if (applyAddBack)
-                outVal += cellAddBack * regFineDiff;
+                outVal += cellAddBack * (regFineDiff * (1.0 - cellProjScale));
         }
         imageStore(out_y, regP, vec4(td_out_code(outVal), 0.0, 0.0, 0.0));
     }
@@ -2073,10 +2073,10 @@ else
                 if (applyAddBack)
                 {
 #if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
-                    outVal += cellAddBack * (subGdFine - subGdTop);
+                    outVal += cellAddBack * ((subGdFine - subGdTop) * (1.0 - cellProjScale));
 #else
                     int cIdx2 = (ly + TD_RAD_FINE) * tileDim + (lx + TD_RAD_FINE);
-                    outVal += cellAddBack * (subGdFine - td_sh_d[cIdx2]);
+                    outVal += cellAddBack * ((subGdFine - td_sh_d[cIdx2]) * (1.0 - cellProjScale));
 #endif
                 }
                 imageStore(out_y, p, vec4(td_out_code(outVal), 0.0, 0.0, 0.0));
@@ -2190,7 +2190,13 @@ if (inActPx)
         int dFlSg = int(round(dTexSg.y));
         bool badDSg = td_is_bad(dTexSg.x) || ((dFlSg & 2) != 0);
         if (!badDSg && dTexSg.x != 0.0)
+        {
             curOut = recVSg + (1.0 - sgProj) * dTexSg.x;
+#if TD_CELL_PX > 16
+            // TD_CELL_PX == 16 already scaled outF in Pass 4A (avoid double-scaling).
+            fineDiffSg *= (1.0 - sgProj);
+#endif
+        }
     }
 }
 #else
@@ -2206,7 +2212,10 @@ if (inActPx)
     float pscV = texelFetch(proj_scale_in, ivec2(cxV, cyV), 0).x;
     float sgProj = td_is_bad(pscV) ? 0.0 : clamp(pscV, 0.0, 1.0);
     if (!td_is_bad(rawRecSg) && sgProj > 0.0)
+    {
         curOut -= sgProj * (curOut - rawRecSg);
+        fineDiffSg *= (1.0 - sgProj);
+    }
 }
 #endif
 #endif
