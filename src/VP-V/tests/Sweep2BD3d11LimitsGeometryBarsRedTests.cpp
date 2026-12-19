@@ -1232,7 +1232,7 @@ namespace VpvSweep2BRedTestsNs
 					tp.w = 4; tp.h = 4; tp.format = VpvGpu::FloatFormat(wc.gpu, 4); tp.sampleable = true; tp.initial_data = tf.data();
 					trustedFld.Reset(pl_tex_create(wc.gpu, &tp));
 				}
-				ScopedPlTex highErr = MakeFloatTex(wc.gpu, 4, 4, 1, 0.25f, false, false);
+				ScopedPlTex highErr = MakeFloatTex(wc.gpu, 4, 4, 1, 1.0f, false, false);
 				s.grainMapSmoothMs = 5000.0f;
 				ad.SetFrame(s, 1u, 1.0f / 24.0f);
 				gf.field = trustedFld.tex;
@@ -1241,16 +1241,16 @@ namespace VpvSweep2BRedTestsNs
 				const pl_hook_res hres1 = mh->hook(mh->priv, &hp);
 				Assert::IsFalse(hres1.failed);
 				const std::vector<float> gm1 = DownloadTexRgba32f(wc.gpu, wc.dispatch, ad.GrainMap());
-				Assert::AreEqual(1.0f, gm1[0], 1e-4f,
-					L"SWEEP2B-05: block transitioning from untrusted (prev.g==0, prev.a==1) must snap to target 1.0 instead of smoothing");
+				Assert::AreEqual(0.4f, gm1[0], 1e-4f,
+					L"SWEEP2B-05: block transitioning from untrusted (prev.g==0, prev.a==1) must snap to target 0.4 instead of smoothing from 1.0");
 
 				ad.SetFrame(s, 2u, 1.0f / 24.0f);
 				gf.error = errTex.tex;
 				ad.SetGrainField(gf);
 				(void)mh->hook(mh->priv, &hp);
 				const std::vector<float> gm2 = DownloadTexRgba32f(wc.gpu, wc.dispatch, ad.GrainMap());
-				Assert::IsTrue(gm2[0] > 0.95f,
-					L"Negative control: previously trusted block (prev.g == 1.0) smooths slowly instead of snapping");
+				Assert::IsTrue(gm2[0] < 0.45f,
+					L"Negative control: previously trusted block (prev.g == 1.0) smooths slowly from 0.4 instead of snapping");
 			}
 		}
 

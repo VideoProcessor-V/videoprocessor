@@ -1381,7 +1381,7 @@ namespace VideoProcessorTest
 			std::string preFixSrc = LoadBundledShader("vp_cam16_appearance.glsl");
 			Assert::IsFalse(preFixSrc.empty(), L"bundled vp_cam16_appearance.glsl required");
 			preFixSrc.erase(std::remove(preFixSrc.begin(), preFixSrc.end(), '\r'), preFixSrc.end());
-			const std::string postFixKneeLine = "float knee_rel = apx_pq > 0.5 ? pow(max(apx_knee, 0.0), apx_gamma) : ap_to_rel(apx_knee);";
+			const std::string postFixKneeLine = "float knee_rel = apx_pq > 0.5 ? ap_pow_pos(apx_knee, max(apx_gamma, 1e-6)) : ap_to_rel(apx_knee);";
 			const size_t kneePos = preFixSrc.find(postFixKneeLine);
 			Assert::IsTrue(kneePos != std::string::npos, L"W23-C2-S3-L2 knee_rel line not found in vp_cam16_appearance.glsl");
 			preFixSrc.replace(kneePos, postFixKneeLine.size(), "float knee_rel = ap_to_rel(apx_knee);");

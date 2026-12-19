@@ -755,7 +755,7 @@ namespace WaveP3GpuVramKernelTestsNs
 				{ "Shaders::Pass2SolverHeader",       &TdV2::Gpu::Shaders::BuildPass2SolverHeader,       &TdV2::Gpu::Shaders::CachedPass2SolverHeader,       "float" },
 				{ "Shaders::Pass2EbPriorPrepBody",    &TdV2::Gpu::Shaders::BuildPass2EbPriorPrepBody,    &TdV2::Gpu::Shaders::CachedPass2EbPriorPrepBody,    "imageStore" },
 				{ "Shaders::Pass2MergeAndSolveBody",  &TdV2::Gpu::Shaders::BuildPass2MergeAndSolveBody,  &TdV2::Gpu::Shaders::CachedPass2MergeAndSolveBody,  "imageStore" },
-				{ "Shaders::Pass3BlendAndBoundBody",  &TdV2::Gpu::Shaders::BuildPass3BlendAndBoundBody,  &TdV2::Gpu::Shaders::CachedPass3BlendAndBoundBody,  "imageStore" },
+				{ "Shaders::Pass3BlendAndBoundBody",  &TdV2::Gpu::Shaders::BuildPass3BlendAndBoundBody,  &TdV2::Gpu::Shaders::CachedPass3BlendAndBoundBody,  "td_store_delta" },
 				{ "Shaders::Pass4FusedApplyGuardBody",&TdV2::Gpu::Shaders::BuildPass4FusedApplyGuardBody,&TdV2::Gpu::Shaders::CachedPass4FusedApplyGuardBody,"imageStore" },
 				{ "Shaders::PassAnchorAuditFusedBody",&TdV2::Gpu::Shaders::BuildPassAnchorAuditFusedBody,&TdV2::Gpu::Shaders::CachedPassAnchorAuditFusedBody,"imageStore" },
 				// 7 Chroma TdV2::Gpu::ChromaShaders builders

@@ -1248,7 +1248,11 @@ namespace
 				dir = exe.substr(0, sl) + L"\\shaders";
 				dst = dir + L"\\NLS.glsl";
 				if (GetFileAttributesW(dir.c_str()) == INVALID_FILE_ATTRIBUTES)
+				{
 					createdDir = CreateDirectoryW(dir.c_str(), nullptr) != FALSE;
+					if (!createdDir)
+						Logger::WriteMessage(("ScopedExeNlsShader: CreateDirectoryW failed err=" + std::to_string(GetLastError()) + "\n").c_str());
+				}
 				if (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES)
 				{
 					std::ifstream ex(dst, std::ios::binary | std::ios::ate);
@@ -1263,7 +1267,7 @@ namespace
 				}
 				std::ofstream out(dst, std::ios::binary | std::ios::trunc);
 				if (out.is_open() && out.write(bytes.data(), bytes.size()).good()) staged = true;
-				else Logger::WriteMessage("ScopedExeNlsShader: failed to stage NLS.glsl beside test host\n");
+				else Logger::WriteMessage(("ScopedExeNlsShader: failed to stage NLS.glsl beside test host err=" + std::to_string(GetLastError()) + "\n").c_str());
 			}
 			~ScopedExeNlsShader() noexcept
 			{
@@ -10172,7 +10176,11 @@ namespace Tests
 					dir = exe.substr(0, sl) + L"\\shaders";
 					dst = dir + L"\\NLS.glsl";
 					if (GetFileAttributesW(dir.c_str()) == INVALID_FILE_ATTRIBUTES)
+					{
 						createdDir = CreateDirectoryW(dir.c_str(), nullptr) != FALSE;
+						if (!createdDir)
+							Logger::WriteMessage(("LocalExeNlsGuard: CreateDirectoryW failed err=" + std::to_string(GetLastError()) + "\n").c_str());
+					}
 					if (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES)
 					{
 						std::ifstream ex(dst, std::ios::binary | std::ios::ate);

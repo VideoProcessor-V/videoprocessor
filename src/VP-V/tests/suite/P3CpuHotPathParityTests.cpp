@@ -1567,7 +1567,7 @@ namespace P3CpuHotPathParityTestsNs
 				negZero[27].second = -0.0;
 				const Cam16LutCache::Key kPos = Cam16LutCache::KeyFromParameters(posZero, 1u);
 				const Cam16LutCache::Key kNeg = Cam16LutCache::KeyFromParameters(negZero, 1u);
-				Assert::IsFalse(Cam16LutCache::KeyEqual(kPos, kNeg), L"-0.0f and +0.0f have distinct float bit patterns");
+				Assert::IsTrue(Cam16LutCache::KeyEqual(kPos, kNeg), L"-0.0f and +0.0f must canonicalise to identical keys");
 				std::reverse(negZero.begin(), negZero.end());
 				Assert::IsTrue(Cam16LutCache::KeyEqual(kNeg, Cam16LutCache::KeyFromParameters(negZero, 1u)));
 			}
@@ -1604,23 +1604,17 @@ namespace P3CpuHotPathParityTestsNs
 				nullExtra49.push_back({ nullptr, 999.0 });
 				nullExtra49.insert(nullExtra49.end(), distinctParams.begin(), distinctParams.end());
 				const Cam16LutCache::Key kNullSkipped = Cam16LutCache::KeyFromParameters(nullExtra49, 9u);
-				Assert::IsTrue(kNullSkipped.valid);
-				Assert::IsTrue(Cam16LutCache::KeyEqual(expectedKey, kNullSkipped));
+				Assert::IsFalse(kNullSkipped.valid, L"size != 48 with nullptr entry must be rejected");
 			}
 
-			// 3. Duplicate parameter name: first occurrence wins (exact parity with original O(N^2) loop).
+			// 3. Duplicate parameter name (size == 49 and size == 48): strict schema rejects duplicates and size != 48.
 			{
 				AppearanceStage::ParameterList withLeadingDup;
 				const double firstOverride = 777.25;
 				withLeadingDup.push_back({ "apx_strength", firstOverride });
 				withLeadingDup.insert(withLeadingDup.end(), distinctParams.begin(), distinctParams.end());
 				const Cam16LutCache::Key kDup = Cam16LutCache::KeyFromParameters(withLeadingDup, 9u);
-				Assert::IsTrue(kDup.valid);
-
-				AppearanceStage::ParameterList manualFirstWins = distinctParams;
-				manualFirstWins[20].second = firstOverride;
-				Assert::IsTrue(Cam16LutCache::KeyEqual(Cam16LutCache::KeyFromParameters(manualFirstWins, 9u), kDup),
-					L"Duplicate parameter name must keep the first occurrence");
+				Assert::IsFalse(kDup.valid, L"Duplicate parameter list (size 49) must be rejected");
 
 				// Size == 48 trap: replacing index 47 ("apx_hunt_scale") with duplicate "apr_dc_r" must yield valid == false!
 				AppearanceStage::ParameterList dup48MissingLast = distinctParams;
@@ -1628,20 +1622,18 @@ namespace P3CpuHotPathParityTestsNs
 				Assert::IsFalse(Cam16LutCache::KeyFromParameters(dup48MissingLast, 9u).valid);
 			}
 
-			// 4. Extra unknown 49th parameter (both appended and prepended) -> valid == true with identical key.
+			// 4. Extra unknown 49th parameter (both appended and prepended) -> valid == false (size != 48 rejected).
 			{
 				AppearanceStage::ParameterList extraTail = distinctParams;
 				extraTail.push_back({ "apx_future_unused_param", 42.0 });
 				const Cam16LutCache::Key kTail = Cam16LutCache::KeyFromParameters(extraTail, 9u);
-				Assert::IsTrue(kTail.valid);
-				Assert::IsTrue(Cam16LutCache::KeyEqual(expectedKey, kTail));
+				Assert::IsFalse(kTail.valid, L"Extra trailing unknown parameter (size 49) must be rejected");
 
 				AppearanceStage::ParameterList extraHead;
 				extraHead.push_back({ "apx_future_unused_param", 42.0 });
 				extraHead.insert(extraHead.end(), distinctParams.begin(), distinctParams.end());
 				const Cam16LutCache::Key kHead = Cam16LutCache::KeyFromParameters(extraHead, 9u);
-				Assert::IsTrue(kHead.valid);
-				Assert::IsTrue(Cam16LutCache::KeyEqual(expectedKey, kHead));
+				Assert::IsFalse(kHead.valid, L"Extra leading unknown parameter (size 49) must be rejected");
 			}
 
 			// 5. Swapped two adjacent names at size == 48 -> triggers fallback mid-scan cleanly and produces identical key.
