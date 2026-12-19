@@ -8,7 +8,7 @@
 
 #include <VP-V/core/FallbackStatus.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
-#include <VP-V/modules/input/cadence/PulldownDetector.h>
+#include <VP-V/modules/input/queue_timing/PulldownDetector.h>
 
 #include <cmath>
 #include <cstdint>
@@ -107,7 +107,7 @@ namespace VpvSeamAuditS2RedTests
 			Assert::AreEqual(2, Pulldown::Detector::MaxCycle(0.0));
 			Assert::AreEqual(2, Pulldown::Detector::MaxCycle(nan));
 			Assert::AreEqual(2, Pulldown::Detector::MaxCycle(-60.0));
-			Assert::IsTrue(Pulldown::Detector::MaxCycle(inf) >= 2);
+			Assert::AreEqual(2, Pulldown::Detector::MaxCycle(inf));
 		}
 	};
 }

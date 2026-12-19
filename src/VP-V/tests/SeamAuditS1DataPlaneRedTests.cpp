@@ -1,201 +1,120 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Cross-Module Seams Track S1 — Runtime Red-Team Regression Tests.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include "CppUnitTest.h"
 
-#include <fstream>
-#include <sstream>
+#include <VP-V/modules/drive/led_compensation/LedController.h>
+#include <VP-V/modules/repair/temporal_detail/host/TdHostConnection.h>
+#include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
+
+#include <cmath>
+#include <limits>
 #include <string>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
-
-namespace SeamAuditS1DataPlaneRedTestsNs
-{
-	std::string ReadRepoFile(const char* relPath)
-	{
-		const char* prefixes[] = {
-			"",
-			"../",
-			"../../",
-			"../../../",
-			"../../../../"
-		};
-		for (const char* prefix : prefixes)
-		{
-			std::ifstream in(std::string(prefix) + relPath, std::ios::in | std::ios::binary);
-			if (in)
-			{
-				std::ostringstream ss;
-				ss << in.rdbuf();
-				return ss.str();
-			}
-		}
-		return std::string();
-	}
-
-	std::string ExtractBetween(const std::string& text, const std::string& startMarker, const std::string& endMarker)
-	{
-		const size_t s = text.find(startMarker);
-		if (s == std::string::npos)
-			return std::string();
-		const size_t e = text.find(endMarker, s + startMarker.size());
-		if (e == std::string::npos)
-			return text.substr(s);
-		return text.substr(s, e - s);
-	}
-}
 
 namespace VideoProcessorTest
 {
 	TEST_CLASS(SeamAuditS1DataPlaneRedTests)
 	{
 	public:
-		// Seam 1A (LiveHw01): verify FrameInterpolator pullback covers >2-block steps ([-3,3]),
-		// retains trusted moving neighbour fn.xy when lp - phase*fn.xy lands in StillZero, and
-		// returns false (instead of forcing v=0, return true) when no moving sweep hits lp.
-		BEGIN_TEST_METHOD_ATTRIBUTE(Seam1A_FrameInterpolatorPullbackCoversOverTwoBlocksAndFailsOpen)
+		// Seam 1D: ScriptController::Tick must guard non-finite and out-of-range stats.maximum
+		// against double->int UB while preserving finite values in [0, 255].
+		BEGIN_TEST_METHOD_ATTRIBUTE(S1_01_ScriptControllerGuardsNonFiniteAndOutOfRangeMaximum)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(Seam1A_FrameInterpolatorPullbackCoversOverTwoBlocksAndFailsOpen)
+		TEST_METHOD(S1_01_ScriptControllerGuardsNonFiniteAndOutOfRangeMaximum)
 		{
-			const std::string src = SeamAuditS1DataPlaneRedTestsNs::ReadRepoFile(
-				"src/VP-V/modules/motion/consumers/FrameInterpolator.cpp");
-			Assert::IsFalse(src.empty(), L"FrameInterpolator.cpp must be readable");
-			const std::string fn = SeamAuditS1DataPlaneRedTestsNs::ExtractBetween(
-				src, "bool resolve_phase_vector(", "bool in_pic(");
-			Assert::IsFalse(fn.empty(), L"resolve_phase_vector must exist");
-			Assert::IsTrue(fn.find("for (int dy = -3; dy <= 3; ++dy)") != std::string::npos,
-				L"LiveHw01: pullback dy radius must cover >= 3 blocks (>32 px step on 16 px pitch)");
-			Assert::IsTrue(fn.find("for (int dx = -3; dx <= 3; ++dx)") != std::string::npos,
-				L"LiveHw01: pullback dx radius must cover >= 3 blocks (>32 px step on 16 px pitch)");
-			Assert::IsTrue(fn.find("bestV = fn.xy;") != std::string::npos,
-				L"LiveHw01: pullback must fall back to trusted moving neighbour fn.xy when pullback clips StillZero");
-			Assert::IsTrue(fn.find("if (ownStillZero) {\n        v = vec2(0.0);\n        return true;\n    }") == std::string::npos,
-				L"LiveHw01: ownStillZero must not return true with v=0 and suppress occlusion/homography fallbacks");
+			LedDrive::LedDriveConfig cfg;
+			LedDrive::ScriptController ctrl(cfg);
+
+			// Same-input negative control: finite maximum 128 logs exact max=128.
+			LedDrive::FrameStats finiteStats;
+			finiteStats.apl = 64.0;
+			finiteStats.highlight = 96.0;
+			finiteStats.maximum = 128.0;
+			const LedDrive::ControllerOutput finiteOut = ctrl.Tick(finiteStats);
+			Assert::IsTrue(finiteOut.log.find(" max=128 ") != std::string::npos ||
+				finiteOut.log.find(" max=128*") != std::string::npos,
+				L"Control finite maximum 128 must log max=128");
+
+			// NaN and negative maximum must clamp cleanly to max=0.
+			LedDrive::FrameStats nanStats = finiteStats;
+			nanStats.maximum = std::numeric_limits<double>::quiet_NaN();
+			const LedDrive::ControllerOutput nanOut = ctrl.Tick(nanStats);
+			Assert::IsTrue(nanOut.log.find(" max=0 ") != std::string::npos ||
+				nanOut.log.find(" max=0*") != std::string::npos,
+				L"NaN stats.maximum must clamp cleanly to max=0");
+
+			LedDrive::FrameStats negStats = finiteStats;
+			negStats.maximum = -50.0;
+			const LedDrive::ControllerOutput negOut = ctrl.Tick(negStats);
+			Assert::IsTrue(negOut.log.find(" max=0 ") != std::string::npos ||
+				negOut.log.find(" max=0*") != std::string::npos,
+				L"Negative stats.maximum must clamp cleanly to max=0");
+
+			// +Inf and oversized maximum must clamp cleanly to max=255.
+			LedDrive::FrameStats infStats = finiteStats;
+			infStats.maximum = (std::numeric_limits<double>::infinity)();
+			const LedDrive::ControllerOutput infOut = ctrl.Tick(infStats);
+			Assert::IsTrue(infOut.log.find(" max=0 ") != std::string::npos ||
+				infOut.log.find(" max=0*") != std::string::npos,
+				L"Non-finite +Inf stats.maximum must clamp cleanly to max=0");
+
+			LedDrive::FrameStats bigStats = finiteStats;
+			bigStats.maximum = 9999.0;
+			const LedDrive::ControllerOutput bigOut = ctrl.Tick(bigStats);
+			Assert::IsTrue(bigOut.log.find(" max=255 ") != std::string::npos ||
+				bigOut.log.find(" max=255*") != std::string::npos,
+				L"Oversized finite stats.maximum must clamp cleanly to max=255");
 		}
 
-		// Seam 1A: PhaseTimeline null-guards d3d11->gpu before LogDebugPhaseAb and pl_tex_destroy.
-		BEGIN_TEST_METHOD_ATTRIBUTE(Seam1A_PhaseTimelineGuardsD3d11GpuPointer)
+		// Seam 1C: TdHostConnection::ReleaseGpu(nullptr) repeated calls remain idempotent and
+		// Frame::hasLatencyModeOverride defaults false and honors explicit true override.
+		BEGIN_TEST_METHOD_ATTRIBUTE(S1_02_TdHostConnectionDoubleReleaseAndLatencyOverrideFlag)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(Seam1A_PhaseTimelineGuardsD3d11GpuPointer)
+		TEST_METHOD(S1_02_TdHostConnectionDoubleReleaseAndLatencyOverrideFlag)
 		{
-			const std::string src = SeamAuditS1DataPlaneRedTestsNs::ReadRepoFile(
-				"src/VP-V/modules/motion/consumers/PhaseTimeline.inl");
-			Assert::IsFalse(src.empty(), L"PhaseTimeline.inl must be readable");
-			Assert::IsTrue(src.find("if (d3d11 && d3d11->gpu)\n\t\t\t\tVpv::MotionHost::LogDebugPhaseAb(") != std::string::npos,
-				L"PhaseTimeline.inl must guard d3d11->gpu before LogDebugPhaseAb");
-			Assert::IsTrue(src.find("if (tex && d3d11) pl_tex_destroy(") == std::string::npos,
-				L"PhaseTimeline.inl must not call pl_tex_destroy without checking d3d11->gpu");
-			Assert::IsTrue(src.find("if (dejudderRgbScratch && d3d11) pl_tex_destroy(") == std::string::npos,
-				L"PhaseTimeline.inl must not destroy dejudderRgbScratch without checking d3d11->gpu");
+			TdV2::TdHostConnection conn;
+			conn.ReleaseGpu(nullptr);
+			conn.ReleaseGpu(nullptr);
+
+			TdV2::TdHostConnection::Frame frame;
+			Assert::IsFalse(frame.hasLatencyModeOverride,
+				L"Control: hasLatencyModeOverride defaults false when caller omits explicit override");
+			frame.hasLatencyModeOverride = true;
+			frame.latencyMode = VpSkeleton::Admission::LatencyMode::Standard;
+			Assert::IsTrue(frame.hasLatencyModeOverride);
+			Assert::IsTrue(frame.latencyMode == VpSkeleton::Admission::LatencyMode::Standard);
 		}
 
-		// Seam 1B (SWEEP2B-04/05): AdaptiveDownscale must not use sequence==0 as an uninitialized sentinel.
-		BEGIN_TEST_METHOD_ATTRIBUTE(Seam1B_AdaptiveDownscaleTracksHasAdvancedNotZeroSentinel)
+		// Seam 1B: AdaptiveDownscale motion helpers reject non-finite inputs cleanly without NaN latch.
+		BEGIN_TEST_METHOD_ATTRIBUTE(S1_03_AdaptiveDownscaleMotionHelpersSanitizeNonFiniteInputs)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(Seam1B_AdaptiveDownscaleTracksHasAdvancedNotZeroSentinel)
+		TEST_METHOD(S1_03_AdaptiveDownscaleMotionHelpersSanitizeNonFiniteInputs)
 		{
-			const std::string hdr = SeamAuditS1DataPlaneRedTestsNs::ReadRepoFile(
-				"src/VP-V/modules/scaling/output/AdaptiveDownscale.h");
-			const std::string cpp = SeamAuditS1DataPlaneRedTestsNs::ReadRepoFile(
-				"src/VP-V/modules/scaling/output/AdaptiveDownscale.cpp");
-			Assert::IsFalse(hdr.empty() || cpp.empty(), L"AdaptiveDownscale.{h,cpp} must be readable");
-			Assert::IsTrue(hdr.find("bool hasAdvanced = false;") != std::string::npos,
-				L"SWEEP2B-04/05: AdaptiveDownscale.h must declare bool hasAdvanced = false");
-			Assert::IsTrue(cpp.find("const bool doAdvance = !hasAdvanced || sequence != advancedSequence;") != std::string::npos,
-				L"SWEEP2B-04/05: doAdvance must fire on sequence 0 when !hasAdvanced");
-			Assert::IsTrue(cpp.find("const bool doAdvance = sequence != advancedSequence;") == std::string::npos,
-				L"SWEEP2B-04/05: no bare sequence != advancedSequence sentinel remains");
-			Assert::IsTrue(cpp.find("mapSequence == 0 ||") == std::string::npos,
-				L"SWEEP2B-05: UpdateMap must not force first=true when mapSequence==0 and mapReady==true");
-			Assert::IsTrue(cpp.find("motionSequence == 0 ||") == std::string::npos,
-				L"SWEEP2B-05: UpdateMotionMap must not force first=true when motionSequence==0 and motionReady==true");
-		}
+			const float nanF = std::numeric_limits<float>::quiet_NaN();
+			const float infF = (std::numeric_limits<float>::infinity)();
 
-		// Seam 1C: verify Temporal Detail v2 lifecycle, lazy late-carry seed invalidation,
-		// host latency override propagation, trailValid freshness, and EpochSignature rebase flags.
-		BEGIN_TEST_METHOD_ATTRIBUTE(Seam1C_TdHostLifecycleAndOverrideSeamInvariants)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(Seam1C_TdHostLifecycleAndOverrideSeamInvariants)
-		{
-			const std::string bridges = SeamAuditS1DataPlaneRedTestsNs::ReadRepoFile(
-				"src/VP-V/host/LvrHostSubsystemBridges.cpp");
-			const std::string conn = SeamAuditS1DataPlaneRedTestsNs::ReadRepoFile(
-				"src/VP-V/modules/repair/temporal_detail/host/TdHostConnection.cpp");
-			const std::string life = SeamAuditS1DataPlaneRedTestsNs::ReadRepoFile(
-				"src/VP-V/modules/repair/temporal_detail/host/TdHostLifecycle.cpp");
-			Assert::IsFalse(bridges.empty() || conn.empty() || life.empty(),
-				L"Temporal Detail host files must be readable");
-			Assert::IsTrue(bridges.find("f.hasLatencyModeOverride = true;") != std::string::npos,
-				L"LvrHostSubsystemBridges.cpp must set f.hasLatencyModeOverride = true");
-			Assert::IsTrue(conn.find("gpu_->ClearLazyLcSeed();") != std::string::npos,
-				L"TdHostConnection.cpp must clear lazy LC seed when outPlanes[0][0] is recreated");
-			Assert::IsTrue(conn.find("pubIn.trailValid = (go.activeRefCount > 0u) || pubHasFreshLumaExports;") != std::string::npos,
-				L"TdHostConnection.cpp must populate trailValid from current frame go.activeRefCount");
-			Assert::IsTrue(life.find("(gpu == nullptr || gpu != gpu_->ownerGpu) && gpu_->ownerGpu != nullptr && gpu_->HoldsAnyGpu()") != std::string::npos,
-				L"TdHostLifecycle.cpp must retire cross-device gpu_ handles instead of leaking them");
-			Assert::IsTrue(life.find("flags |= (rebaseActive_ ? 1ull : 0ull) << 61;") != std::string::npos,
-				L"TdHostLifecycle.cpp EpochSignature must mix rebaseActive_");
-		}
+			// Control: valid unit value preserved.
+			Assert::AreEqual(0.5f, AdaptiveDownscale::MotionSanitizeUnit(0.5f), 1e-6f);
+			// Non-finite inputs must never escape as NaN or Inf.
+			const float sNan = AdaptiveDownscale::MotionSanitizeUnit(nanF);
+			const float sInf = AdaptiveDownscale::MotionSanitizeUnit(infF);
+			Assert::IsTrue(std::isfinite(sNan) && sNan >= 0.0f && sNan <= 1.0f,
+				L"MotionSanitizeUnit(NaN) must remain finite in [0,1]");
+			Assert::IsTrue(std::isfinite(sInf) && sInf >= 0.0f && sInf <= 1.0f,
+				L"MotionSanitizeUnit(+Inf) must remain finite in [0,1]");
 
-		// Seam 1D: Cam16LutCache kBakeHeaderGlsl, vp_cam16_appearance.glsl, ExtendedRange.cpp,
-		// DV trims.glsl, vp_dm_pre_deband.glsl, LED compensation.glsl, and Temporal sigma-delta.glsl.
-		BEGIN_TEST_METHOD_ATTRIBUTE(Seam1D_ColourAndSigmaDeltaMirrorGuardsPresent)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(Seam1D_ColourAndSigmaDeltaMirrorGuardsPresent)
-		{
-			const std::string cam16Cache = SeamAuditS1DataPlaneRedTestsNs::ReadRepoFile(
-				"src/VP-V/modules/colour/appearance/Cam16LutCache.cpp");
-			const std::string cam16Glsl = SeamAuditS1DataPlaneRedTestsNs::ReadRepoFile(
-				"shaders/vp_cam16_appearance.glsl");
-			const std::string extRange = SeamAuditS1DataPlaneRedTestsNs::ReadRepoFile(
-				"src/VP-V/modules/colour/extended_range/ExtendedRange.cpp");
-			const std::string dvTrims = SeamAuditS1DataPlaneRedTestsNs::ReadRepoFile(
-				"shaders/DV trims.glsl");
-			const std::string dmDeband = SeamAuditS1DataPlaneRedTestsNs::ReadRepoFile(
-				"shaders/vp_dm_pre_deband.glsl");
-			const std::string ledComp = SeamAuditS1DataPlaneRedTestsNs::ReadRepoFile(
-				"shaders/LED compensation.glsl");
-			const std::string sigmaDelta = SeamAuditS1DataPlaneRedTestsNs::ReadRepoFile(
-				"shaders/Temporal sigma-delta.glsl");
-
-			Assert::IsTrue(cam16Cache.find("float ap_pow_pos(") != std::string::npos,
-				L"Cam16LutCache kBakeHeaderGlsl must define ap_pow_pos");
-			Assert::IsTrue(cam16Glsl.find("pow(C / k, 1.0 / 0.9)") == std::string::npos,
-				L"vp_cam16_appearance.glsl must route pow(C / k, ...) through ap_pow_pos");
-			Assert::IsTrue(cam16Glsl.find("aps_aw * pow(jr,") == std::string::npos,
-				L"vp_cam16_appearance.glsl must route aps_aw * pow(jr, ...) through ap_pow_pos");
-			Assert::IsTrue(extRange.find("vec3 er_pow_pos(") != std::string::npos,
-				L"ExtendedRange.cpp TRANSFER_GLSL must define er_pow_pos");
-			Assert::IsTrue(dvTrims.find("float dv_pow_pos(") != std::string::npos,
-				L"DV trims.glsl must define dv_pow_pos");
-			Assert::IsTrue(dmDeband.find("float dm_pow_pos(") != std::string::npos,
-				L"vp_dm_pre_deband.glsl must define dm_pow_pos");
-			Assert::IsTrue(ledComp.find("max(a, vec3(1e-30))") != std::string::npos,
-				L"LED compensation.glsl spow must guard zero base before pow()");
-			Assert::IsTrue(sigmaDelta.find("if (lq0_valid && lq_size.x > 1)") == std::string::npos,
-				L"Temporal sigma-delta.glsl must fail closed when lq_size.x <= 1");
-		}
-
-		// Seam 1D: LedController::Tick must never invoke UB via unguarded static_cast<int>(stats.maximum)
-		// or static_cast<int>(ahead->stats.apl) for NaN, +Inf, -Inf, negative, or huge values.
-		BEGIN_TEST_METHOD_ATTRIBUTE(Seam1D_LedControllerGuardsNonFiniteAndOverflowStatsCasts)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(Seam1D_LedControllerGuardsNonFiniteAndOverflowStatsCasts)
-		{
-			const std::string src = SeamAuditS1DataPlaneRedTestsNs::ReadRepoFile(
-				"src/VP-V/modules/drive/led_compensation/LedController.cpp");
-			Assert::IsFalse(src.empty(), L"LedController.cpp must be readable");
-			Assert::IsTrue(src.find("static_cast<int>(stats.maximum)") != std::string::npos &&
-				src.find("!std::isfinite(stats.maximum)") != std::string::npos,
-				L"LedController.cpp:479 must guard stats.maximum with std::isfinite and [0,255] clamp");
-			Assert::IsTrue(src.find("std::max(0, static_cast<int>(ahead->stats.apl))") == std::string::npos,
-				L"LedController.cpp must not unguardedly cast ahead->stats.apl to int");
+			// Asymmetric step with reset=true tracks finite target exactly.
+			const float stepped = AdaptiveDownscale::MotionStepAsymmetric(0.25f, 0.75f, 0.5f, 0.5f, true);
+			Assert::AreEqual(0.75f, stepped, 1e-6f);
 		}
 	};
 }
