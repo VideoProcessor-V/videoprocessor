@@ -256,8 +256,11 @@ namespace CalibrationLutHost
 			return decision;
 		}
 		bool disabled = stage.Failures() > 0;
-		for (int i = 0; !disabled && i < errors.num_disabled_hooks; ++i)
-			disabled = errors.disabled_hooks[i] == stage.Get()->signature;
+		if (errors.disabled_hooks && stage.Get())
+		{
+			for (int i = 0; !disabled && i < errors.num_disabled_hooks; ++i)
+				disabled = errors.disabled_hooks[i] == stage.Get()->signature;
+		}
 		if (!disabled)
 		{
 			NoteSlopeFallbackLogged();

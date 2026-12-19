@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstddef>
 #include <vector>
 
@@ -272,6 +273,12 @@ namespace OpenLoopDisplayRate
 		const double error = presentReturned - plannedVsync;
 		if (!(error > displayPeriod * (1.0 + 1e-9)))   // exactly one refresh (rounding) is on time
 			return 0;
-		return static_cast<int>(std::ceil(error / displayPeriod - 1e-9));
+		const double refreshes = error / displayPeriod;
+		if (!std::isfinite(refreshes) || refreshes <= 0.0)
+			return 0;
+		const double maxInt = static_cast<double>(std::numeric_limits<int>::max());
+		if (refreshes >= maxInt)
+			return std::numeric_limits<int>::max();
+		return static_cast<int>(std::ceil(refreshes - 1e-9));
 	}
 }

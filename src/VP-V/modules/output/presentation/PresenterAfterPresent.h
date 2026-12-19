@@ -282,7 +282,8 @@ namespace RenderAhead
 		PresenterCommit c;
 		c.nextFirstVsync = plan.plannedFirstVsync;
 		c.nextInterval = plan.syncInterval;
-		c.expectedPresent = in.mainPresentId != 0 ? in.mainPresentId + 1 : 0;
+		const uint32_t nextId = in.mainPresentId + 1u;
+		c.expectedPresent = in.mainPresentId != 0u ? (nextId != 0u ? nextId : 1u) : 0u;
 		c.lateRefreshes = 0;
 		c.displayPeriod = in.displayPeriod;
 		c.storeCredit = false;

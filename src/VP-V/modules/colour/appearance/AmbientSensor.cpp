@@ -151,7 +151,15 @@ namespace Ambient
 			status = "starting";
 		}
 		running.store(true, std::memory_order_release);
-		worker = std::thread(&SensorReader::Run, this);
+		try
+		{
+			worker = std::thread(&SensorReader::Run, this);
+		}
+		catch (...)
+		{
+			running.store(false, std::memory_order_release);
+			throw;
+		}
 	}
 
 	void SensorReader::Stop()

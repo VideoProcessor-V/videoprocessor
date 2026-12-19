@@ -596,6 +596,17 @@ bool dv_sat_neutral()
 }
 
 // The L8 path (dv_ext = 1): DvTrimSelection::ApplyPixel, kept identical.
+vec4 dv_sanitize_rgba(vec4 v)
+{
+    uvec4 b = floatBitsToUint(v);
+    bvec4 bad = equal(b & uvec4(0x7f800000u), uvec4(0x7f800000u));
+    return vec4(
+        bad.r ? 0.0 : v.r,
+        bad.g ? 0.0 : v.g,
+        bad.b ? 0.0 : v.b,
+        bad.a ? 1.0 : v.a);
+}
+
 vec4 dv_hook_ext(vec4 color)
 {
     vec3 L = vec3(to_nits(color.r), to_nits(color.g), to_nits(color.b));
@@ -616,7 +627,7 @@ vec4 dv_hook_ext(vec4 color)
     if (t > 1.0)
         v += t - 1.0;
     float Y2 = nits_from_pq(v * peak_pq);
-    float r = Y2 / Y;
+    float r = Y2 / max(Y, 1e-6);
     vec3 C = L - vec3(Y);
     // SCO-C-8: above the trims' peak (t > 1) C becomes its in-range part C_in = C * Yw / Y (Yw = nits_from_pq(peak_pq));
     // the above-white excess C_ex passes unchanged (DvTrimSelection::ApplyPixel). t <= 1: C untouched.
@@ -683,7 +694,7 @@ vec4 dv_hook_ext(vec4 color)
     if (t > 1.0)
         outn += c_ex;
     color.rgb = vec3(from_nits(outn.r), from_nits(outn.g), from_nits(outn.b));
-    return color;
+    return dv_sanitize_rgba(color);
 }
 
 // feat/dv-l8 task 5: the trims in ICtCp (DvDolbyStyle::ApplyPixelIctcp).
@@ -992,19 +1003,9 @@ vec4 dv_hook_ictcp(vec4 color)
     }
     outn = max(outn, vec3(0.0)) + carry;
     color.rgb = vec3(from_nits(outn.r), from_nits(outn.g), from_nits(outn.b));
-    return color;
+    return dv_sanitize_rgba(color);
 }
 
-vec4 dv_sanitize_rgba(vec4 v)
-{
-    uvec4 b = floatBitsToUint(v);
-    bvec4 bad = equal(b & uvec4(0x7f800000u), uvec4(0x7f800000u));
-    return vec4(
-        bad.r ? 0.0 : v.r,
-        bad.g ? 0.0 : v.g,
-        bad.b ? 0.0 : v.b,
-        bad.a ? 1.0 : v.a);
-}
 
 vec4 hook()
 {
@@ -1036,7 +1037,7 @@ vec4 hook()
     if (t > 1.0)
         v += t - 1.0;
     float Y2 = nits_from_pq(v * peak_pq);
-    float r = Y2 / Y;
+    float r = Y2 / max(Y, 1e-6);
     float sat = clamp(dv_sat_gain * (dv_chroma_weight == 0.0 ? 1.0 : pow(max(r, 1e-6), dv_chroma_weight)), 0.0, 2.0);
     float y_near = max(dv_near_black_nits, 1e-6);   // GEM-012: the CPU reference's value
     float w = clamp((Y - y_near) / y_near, 0.0, 1.0);
@@ -1070,5 +1071,5 @@ vec4 hook()
     if (t > 1.0)
         outn += c_ex;
     color.rgb = vec3(from_nits(outn.r), from_nits(outn.g), from_nits(outn.b));
-    return color;
+    return dv_sanitize_rgba(color);
 }

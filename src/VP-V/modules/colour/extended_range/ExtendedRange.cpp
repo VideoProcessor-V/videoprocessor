@@ -787,8 +787,10 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 			break;
 		case TransferKind::Bt1886:
 		{
-			const double b = t.param, k = std::pow(b, 2.4);
-			r = (std::pow(a + b, 2.4) - k) / (std::pow(1.0 + b, 2.4) - k);
+			const double b = (std::isfinite(t.param) && t.param > 0.0) ? static_cast<double>(t.param) : 0.0;
+			const double k = std::pow(b, 2.4);
+			const double span = std::pow(1.0 + b, 2.4) - k;
+			r = span > 0.0 ? (std::pow(a + b, 2.4) - k) / span : a;
 			break;
 		}
 		case TransferKind::Srgb:
@@ -811,8 +813,10 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 			break;
 		case TransferKind::Bt1886:
 		{
-			const double b = t.param, k = std::pow(b, 2.4);
-			r = std::pow(a * (std::pow(1.0 + b, 2.4) - k) + k, 1.0 / 2.4) - b;
+			const double b = (std::isfinite(t.param) && t.param > 0.0) ? static_cast<double>(t.param) : 0.0;
+			const double k = std::pow(b, 2.4);
+			const double span = std::pow(1.0 + b, 2.4) - k;
+			r = std::pow((std::max)(a * span + k, 0.0), 1.0 / 2.4) - b;
 			break;
 		}
 		case TransferKind::Srgb:

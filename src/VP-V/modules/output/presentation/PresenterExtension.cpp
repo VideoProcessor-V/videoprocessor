@@ -13,6 +13,7 @@
 // RenderAheadPolicy.h before PresenterAfterPresent.h: the latter includes <windows.h> (min / max macros) and
 // the Presenter's inline bodies use the plain std::min / std::max forms.
 #include <VP-V/modules/output/presentation/RenderAheadPolicy.h>
+#include <mutex>
 #include "PresenterAfterPresent.h"
 
 #include <DebugLog.h>
@@ -244,11 +245,10 @@ namespace Vpv
 
 		void RegisterPresenterExtension()
 		{
-			static bool registered = false;
-			if (registered)
-				return;
-			registered = true;
-			Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Hub::ISkeletonModule>(new PresenterExtension()));
+			static std::once_flag once;
+			std::call_once(once, []() {
+				Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Hub::ISkeletonModule>(new PresenterExtension()));
+			});
 		}
 	}
 }

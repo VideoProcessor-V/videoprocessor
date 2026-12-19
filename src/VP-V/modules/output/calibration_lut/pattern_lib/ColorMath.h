@@ -156,7 +156,10 @@ namespace Calibration
 	// McCamy's approximation of the correlated colour temperature (K).
 	inline double CctMcCamy(const Chromaticity& c)
 	{
-		const double n = (c.x - 0.3320) / (0.1858 - c.y);
+		const double denom = 0.1858 - c.y;
+		if (!std::isfinite(denom) || std::fabs(denom) == 0.0)
+			return std::numeric_limits<double>::quiet_NaN();
+		const double n = (c.x - 0.3320) / denom;
 		return 449.0 * n * n * n + 3525.0 * n * n + 6823.3 * n + 5520.33;
 	}
 }

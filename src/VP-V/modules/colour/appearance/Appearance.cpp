@@ -57,10 +57,18 @@ namespace Cam16
 		return d < 0.0 ? -v : v;
 	}
 
+	namespace
+	{
+		double ClampMinFinite(double x, double floorVal)
+		{
+			return (std::isfinite(x) && x > floorVal) ? x : floorVal;
+		}
+	}
+
 	Prepared Prepare(const Conditions& cond)
 	{
 		Prepared p;
-		const double la = (std::max)(cond.adaptingNits, 1e-6);
+		const double la = ClampMinFinite(cond.adaptingNits, 1e-6);
 		double d = cond.discount;
 		if (d < 0.0)
 			d = cond.surround.F * (1.0 - (1.0 / 3.6) * std::exp((-la - 42.0) / 92.0));
@@ -96,20 +104,20 @@ namespace Cam16
 		if (hDeg >= 360.0)
 			hDeg = 0.0;
 		o.h = hDeg;
-		const double ratio = (std::max)(aa / (std::max)(p.aw, 1e-12), 0.0);
+		const double ratio = ClampMinFinite(aa / ClampMinFinite(p.aw, 1e-12), 0.0);
 		o.J = 100.0 * std::pow(ratio, p.c * p.z);
 		const double denom = ra + ga + 1.05 * ba;
 		const double et = Eccentricity(hDeg * kPi / 180.0);
 		const double t = std::fabs(denom) > 1e-12 ? (50000.0 / 13.0 * p.nc * p.nbb * et * std::sqrt(a * a + b * b)) / denom : 0.0;
-		o.C = std::pow((std::max)(t, 0.0), 0.9) * std::sqrt(o.J / 100.0) * std::pow(1.64 - std::pow(0.29, p.n), 0.73);
+		o.C = std::pow(ClampMinFinite(t, 0.0), 0.9) * std::sqrt(ClampMinFinite(o.J, 0.0) / 100.0) * std::pow(1.64 - std::pow(0.29, p.n), 0.73);
 		o.M = o.C * std::pow(p.fl, 0.25);
 		return o;
 	}
 
 	Vec3 Inverse(const Prepared& p, double J, double M, double hDeg)
 	{
-		const double C = M / (std::max)(std::pow((std::max)(p.fl, 1e-12), 0.25), 1e-12);
-		const double jr = (std::max)(J, 0.0) / 100.0;
+		const double C = M / ClampMinFinite(std::pow(ClampMinFinite(p.fl, 1e-12), 0.25), 1e-12);
+		const double jr = ClampMinFinite(J, 0.0) / 100.0;
 		const double k = std::sqrt(jr) * std::pow(1.64 - std::pow(0.29, p.n), 0.73);
 		const double t = (k > 1e-12 && C > 0.0) ? std::pow(C / k, 1.0 / 0.9) : 0.0;
 		const double hr = hDeg * kPi / 180.0;
@@ -227,7 +235,7 @@ namespace Cam16
 		u.strength = static_cast<float>((std::min)(1.0, (std::max)(0.0, in.strength)));
 		u.screenWhiteNits = static_cast<float>(in.screenWhiteNits);
 		u.referenceWhiteNits = static_cast<float>(in.referenceWhiteNits);
-		u.veil = static_cast<float>(in.screenWhiteNits > 0.0 ? (std::max)(0.0, in.veilNits) / in.screenWhiteNits : 0.0);
+		u.veil = static_cast<float>(std::isfinite(in.screenWhiteNits) && in.screenWhiteNits > 0.0 ? (std::max)(0.0, in.veilNits) / in.screenWhiteNits : 0.0);
 		return u;
 	}
 }

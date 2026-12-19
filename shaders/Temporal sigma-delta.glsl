@@ -394,10 +394,6 @@
 //!HOOK OUTPUT
 //!BIND HOOKED
 //!BIND LUMAQ
-//!BIND RESID
-//!BIND PREV
-//!BIND RESID_NEXT
-//!BIND PREV_NEXT
 //!BIND LUMAC
 //!BIND LQPREV
 //!SAVE SIGMA_DELTA_STATE
@@ -609,7 +605,8 @@ void hook()
     // GEM-SD-CARRY / GEM-026 (Rule 1: ITU-R BT.601/BT.709/BT.2020 limited-range
     // nominal black is 16 * 2^(n-8) = 16 at 8-bit, 64 at 10-bit; 0 in full range).
     float black_code = limited ? 16.0 * code_unit : 0.0;
-    vec3 code_max = vec3(limited ? 255.0 * code_unit - 1.0 : exp2(code_bits) - 1.0);
+    float legal_white = 235.0 * code_unit;
+    vec3 timing_max = vec3(limited ? 255.0 * code_unit - 1.0 : exp2(code_bits) - 1.0);
 
     vec4 src = HOOKED_mul * texelFetch(HOOKED_raw, pos, 0);
     if (tsd_nonfinite3(src.rgb))
@@ -663,6 +660,7 @@ void hook()
     // For x >= black_code, clamping k up to black_code keeps x - k >= 0 so
     // r_next = x + r - k stays within +-resid_bound(amp) and unbiased.
     vec3 code_min = mix(vec3(timing_min), vec3(black_code), vec3(greaterThanEqual(x, vec3(black_code))));
+    vec3 code_max = limited ? mix(timing_max, vec3(legal_white), vec3(lessThanEqual(x, vec3(legal_white)))) : timing_max;
 
     vec3 k;
     // libplacebo adds 1 to `frame` for every pass it runs and this is the
@@ -733,24 +731,29 @@ void hook()
         vec3 r_next = clamp(x + r - k, -resid_bound(amp), resid_bound(amp));
         r_next = mix(r_next, vec3(0.0), exact_code);
 
-        if (write_a_) {
-            imageStore(RESID, spos, vec4(r_next, VALID_TAG));
-            imageStore(PREV, spos, vec4(x, INSTANCE_STAMP));
-        } else {
-            imageStore(RESID_NEXT, spos, vec4(r_next, VALID_TAG));
-            imageStore(PREV_NEXT, spos, vec4(x, INSTANCE_STAMP));
+        if (all(lessThan(pos, state_size))) {
+            if (write_a_) {
+                imageStore(RESID, spos, vec4(r_next, VALID_TAG));
+                imageStore(PREV, spos, vec4(x, INSTANCE_STAMP));
+            } else {
+                imageStore(RESID_NEXT, spos, vec4(r_next, VALID_TAG));
+                imageStore(PREV_NEXT, spos, vec4(x, INSTANCE_STAMP));
+            }
         }
     } else {
         k = clamp(floor(x + d + 0.5), code_min, code_max);
         // The state this refresh does not write keeps its value, as the
         // copies did (ping-pong: carried into the pair written now).
-        ivec2 spos = clamp(pos, ivec2(0), imageSize(RESID) - ivec2(1));
-        if (write_a_) {
-            imageStore(RESID, spos, imageLoad(RESID_NEXT, spos));
-            imageStore(PREV, spos, imageLoad(PREV_NEXT, spos));
-        } else {
-            imageStore(RESID_NEXT, spos, imageLoad(RESID, spos));
-            imageStore(PREV_NEXT, spos, imageLoad(PREV, spos));
+        ivec2 state_size = imageSize(RESID);
+        if (all(lessThan(pos, state_size))) {
+            ivec2 spos = pos;
+            if (write_a_) {
+                imageStore(RESID, spos, imageLoad(RESID_NEXT, spos));
+                imageStore(PREV, spos, imageLoad(PREV_NEXT, spos));
+            } else {
+                imageStore(RESID_NEXT, spos, imageLoad(RESID, spos));
+                imageStore(PREV_NEXT, spos, imageLoad(PREV, spos));
+            }
         }
     }
 

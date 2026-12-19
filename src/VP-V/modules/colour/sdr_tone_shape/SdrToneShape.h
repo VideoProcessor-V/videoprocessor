@@ -129,7 +129,8 @@ namespace SdrToneShape
 	{
 		if (!std::isfinite(v) || !std::isfinite(gamma) || !(gamma > 0.0))
 			return v;
-		const double white = !std::isfinite(headroom) ? 1.0 : (headroom > 1.0 ? 0.0 : 1.0 - headroom);
+		const double h = std::isfinite(headroom) ? (std::min)((std::max)(headroom, 0.0), 1.0) : 0.0;
+		const double white = 1.0 - h;
 		const double sign = v < 0.0 ? -1.0 : 1.0;
 		const double linear = white > 0.0 ? std::pow(std::fabs(v), gamma) * white : 0.0;
 		const double shaped = v < 0.0 ? linear : Knee(linear, start, strength, nullptr, white);

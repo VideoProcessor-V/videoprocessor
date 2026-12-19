@@ -218,7 +218,8 @@ namespace DolbyVisionTrims
 		const double Y = s.kr * L[0] + s.kg * L[1] + s.kb * L[2];
 		if (!(Y > 0.0))
 			return;
-		const double peakPq = PqFromNits(s.peakNits);
+		const double safePeak = (std::isfinite(s.peakNits) && s.peakNits > 0.0) ? s.peakNits : 100.0;
+		const double peakPq = PqFromNits(safePeak);
 		const double t = PqFromNits(Y) / peakPq;
 		const double t2 = Curve(t, p, kOffsetFadePq / peakPq);
 		const double Y2 = NitsFromPq(t2 * peakPq);
@@ -744,7 +745,8 @@ namespace DvTrimSelection
 		const double Y = s.kr * L[0] + s.kg * L[1] + s.kb * L[2];
 		if (!(Y > 0.0))
 			return;
-		const double peakPq = DolbyVisionTrims::PqFromNits(s.peakNits);
+		const double safePeak = (std::isfinite(s.peakNits) && s.peakNits > 0.0) ? s.peakNits : 100.0;
+		const double peakPq = DolbyVisionTrims::PqFromNits(safePeak);
 		const double t = DolbyVisionTrims::PqFromNits(Y) / peakPq;
 		const double t2 = Curve(t, p, DolbyVisionTrims::kOffsetFadePq / peakPq);
 		const double Y2 = DolbyVisionTrims::NitsFromPq(t2 * peakPq);
@@ -1114,7 +1116,8 @@ namespace DvDolbyStyle
 			Mul(kLmsToIctcp, pqPos, ictcp);
 			if (!(ictcp[0] > 0.0))
 				return;
-			const double peakPq = DolbyVisionTrims::PqFromNits(s.peakNits);
+			const double safePeak = (std::isfinite(s.peakNits) && s.peakNits > 0.0) ? s.peakNits : 100.0;
+			const double peakPq = DolbyVisionTrims::PqFromNits(safePeak);
 			const double t = ictcp[0] / peakPq;
 			const double t2 = DvTrimSelection::Curve(t, p, DolbyVisionTrims::kOffsetFadePq / peakPq);
 			const double I2 = t2 * peakPq;
@@ -1228,7 +1231,8 @@ namespace DvDolbyStyle
 		ToIctcp(pos, is.toLms, ictcp);
 		if (!(ictcp[0] > 0.0))
 			return;
-		const double peakPq = DolbyVisionTrims::PqFromNits(s.peakNits);
+		const double safePeak = (std::isfinite(s.peakNits) && s.peakNits > 0.0) ? s.peakNits : 100.0;
+		const double peakPq = DolbyVisionTrims::PqFromNits(safePeak);
 		const double t = ictcp[0] / peakPq;
 		const double t2 = DvTrimSelection::Curve(t, p, DolbyVisionTrims::kOffsetFadePq / peakPq);
 		const double I2 = t2 * peakPq;

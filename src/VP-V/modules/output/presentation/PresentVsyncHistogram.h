@@ -115,8 +115,8 @@ namespace Vpv
 				if (havePeriodPrev_)
 				{
 					const uint32_t dRef = s.syncRefreshCount - periodPrevRef_;
-					const int64_t dQpc = s.syncQpc - periodPrevQpc_;
-					if (static_cast<int32_t>(dRef) < 0 || dQpc < 0)
+					const int64_t dQpc = s.syncQpc >= periodPrevQpc_ ? s.syncQpc - periodPrevQpc_ : -1;
+					if (static_cast<int32_t>(dRef) < 0 || s.syncQpc < periodPrevQpc_)
 					{
 						sumRef_ = 0.0;   // counters went backwards: restart the estimate
 						sumQpc_ = 0.0;

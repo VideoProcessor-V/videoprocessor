@@ -25,7 +25,9 @@ namespace RenderAhead
 		if (!(lead > 0.0) || !(sourcePeriod > 0.0) || !std::isfinite(lead / sourcePeriod))
 			return d;
 		constexpr double kSlackMs = 0.5;   // timestamp rounding
-		const size_t wanted = static_cast<size_t>(std::ceil(lead / sourcePeriod - 1e-9));
+		const double wantedD = std::ceil(lead / sourcePeriod - 1e-9);
+		const size_t maxWanted = queueFrames > kBudgetMinQueued ? queueFrames - kBudgetMinQueued + 1 : 1;
+		const size_t wanted = wantedD >= static_cast<double>(maxWanted) ? maxWanted : static_cast<size_t>(wantedD);
 		if (creditOn && queueFrames >= wanted + kBudgetMinQueued)
 		{
 			// The floor the queue keeps (CombineQueueTarget: never above the target, except RaiseQueue, which is never above
@@ -164,9 +166,12 @@ namespace RenderAhead
 		// A owns refreshes while the phase is below 1; at most its extras, the restart
 		// lead's refreshes and DXGI's longest run of holds (a long restart lead is shown
 		// as holds and re-rendered A's at most, all on A: B then continues the chain).
-		const int leadRefreshes = in.lead > 0.0 ?
-			static_cast<int>(std::ceil(in.lead / in.displayPeriod - 1e-6)) : 0;
-		const int ownedCap = std::max(1, in.maxExtras + 1 + (kMaxSyncInterval - 1) + std::min(leadRefreshes, 16));
+		constexpr int kMaxLeadRefreshes = 16;
+		const double leadRatio = (in.lead > 0.0 && std::isfinite(in.lead)) ? (in.lead / in.displayPeriod) : 0.0;
+		const int leadRefreshes = !(leadRatio > 0.0) ? 0 :
+			(!std::isfinite(leadRatio) || leadRatio >= static_cast<double>(kMaxLeadRefreshes)) ? kMaxLeadRefreshes :
+			static_cast<int>(std::ceil(leadRatio - 1e-6));
+		const int ownedCap = std::max(1, in.maxExtras + 1 + (kMaxSyncInterval - 1) + leadRefreshes);
 		int refreshes = 1;
 		while (refreshes < ownedCap &&
 			Phase(in, in.firstVsync + refreshes * in.displayPeriod) < 1.0 - tolerance)

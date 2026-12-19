@@ -348,7 +348,7 @@ if (i < READBACK_WORDS) {
 	{
 		rect = rectIn;
 		sequence = sequenceIn;
-		boost = static_cast<float>(boostIn);
+		boost = (std::isfinite(boostIn) && boostIn > 0.0) ? static_cast<float>(boostIn) : 1.0f;
 		boostKnee = static_cast<float>((std::max)(0.0, boostKneeIn));
 		boostKneeWidth = static_cast<float>((std::max)(1e-4, boostKneeWidthIn));
 		for (int i = 0; i < 3; ++i) weights[i] = static_cast<float>(weightsIn[i]);

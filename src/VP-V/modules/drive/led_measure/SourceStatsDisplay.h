@@ -185,13 +185,14 @@ namespace LedDrive
 							r = (std::max)(0.0, (std::min)(r, 1.0));
 							g = (std::max)(0.0, (std::min)(g, 1.0));
 							b = (std::max)(0.0, (std::min)(b, 1.0));
-							if (params.boost != 1.0)
+							const double safeBoost = (std::isfinite(params.boost) && params.boost > 0.0) ? params.boost : 1.0;
+							if (safeBoost != 1.0)
 							{
 								auto applyBoost = [&](double c) -> double {
-									double bc = std::pow(c, params.boost);
+									double bc = std::pow(c, safeBoost);
 									if (params.boostKnee > 0.0)
 									{
-										const double toe = (params.boost > 1.0) ? (c * std::pow(params.boostKnee, params.boost - 1.0)) : c;
+										const double toe = (safeBoost > 1.0) ? (c * std::pow(params.boostKnee, safeBoost - 1.0)) : c;
 										const double kw = (std::max)(1e-4, params.boostKneeWidth);
 										const double t = (std::max)(0.0, (std::min)(1.0, (c - params.boostKnee) / kw));
 										bc = toe + (bc - toe) * (t * t * (3.0 - 2.0 * t));
@@ -233,13 +234,14 @@ namespace LedDrive
 						r = (std::max)(0.0, (std::min)(r, 1.0));
 						g = (std::max)(0.0, (std::min)(g, 1.0));
 						b = (std::max)(0.0, (std::min)(b, 1.0));
-						if (params.boost != 1.0)
+						const double safeBoost = (std::isfinite(params.boost) && params.boost > 0.0) ? params.boost : 1.0;
+							if (safeBoost != 1.0)
 						{
 							auto applyBoost = [&](double c) -> double {
-								double bc = std::pow(c, params.boost);
+								double bc = std::pow(c, safeBoost);
 								if (params.boostKnee > 0.0)
 								{
-									const double toe = (params.boost > 1.0) ? (c * std::pow(params.boostKnee, params.boost - 1.0)) : c;
+									const double toe = (safeBoost > 1.0) ? (c * std::pow(params.boostKnee, safeBoost - 1.0)) : c;
 									const double kw = (std::max)(1e-4, params.boostKneeWidth);
 									const double t = (std::max)(0.0, (std::min)(1.0, (c - params.boostKnee) / kw));
 									bc = toe + (bc - toe) * (t * t * (3.0 - 2.0 * t));

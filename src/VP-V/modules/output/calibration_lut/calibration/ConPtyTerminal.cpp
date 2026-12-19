@@ -286,11 +286,12 @@ namespace Calibration
 			if (job) CloseHandle(job);
 			return false;
 		}
-		if (job) AssignProcessToJobObject(job, info.hProcess);
+		if (job && !AssignProcessToJobObject(job, info.hProcess)) { CloseHandle(job); job = nullptr; }
 		ResumeThread(info.hThread);
 		CloseHandle(info.hThread);
 		const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>((std::max)(timeoutMs, 0));
 		bool timedOut = false;
+		constexpr size_t kMaxCapturedBytes = 1024 * 1024;
 		char chunk[4096];
 		for (;;)
 		{
@@ -300,16 +301,19 @@ namespace Calibration
 				DWORD got = 0;
 				if (!ReadFile(readEnd, chunk, (std::min)(available, static_cast<DWORD>(sizeof(chunk))), &got, nullptr) || got == 0)
 					break;
-				output.append(chunk, got);
-				if (output.size() > 1024 * 1024) break;
+				if (output.size() < kMaxCapturedBytes)
+					output.append(chunk, (std::min)(static_cast<size_t>(got), kMaxCapturedBytes - output.size()));
 			}
 			if (WaitForSingleObject(info.hProcess, 20) == WAIT_OBJECT_0)
 			{
-				// Drain what is left.
+				// Drain what is left without growing output past kMaxCapturedBytes.
 				DWORD got = 0;
 				while (PeekNamedPipe(readEnd, nullptr, 0, nullptr, &available, nullptr) && available > 0 &&
 					ReadFile(readEnd, chunk, (std::min)(available, static_cast<DWORD>(sizeof(chunk))), &got, nullptr) && got > 0)
-					output.append(chunk, got);
+				{
+					if (output.size() < kMaxCapturedBytes)
+						output.append(chunk, (std::min)(static_cast<size_t>(got), kMaxCapturedBytes - output.size()));
+				}
 				break;
 			}
 			if (GetTickCount64() > deadline)

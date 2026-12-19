@@ -137,7 +137,7 @@ namespace LedDrive
 		auto highlightOf = [&](const FrameStats& stats) { return stats.maximum >= config.scriptHighlightCode; };
 		auto lightOf = [&](const FrameStats& stats)
 		{
-			return controller.LightTargetFor(std::max(0, static_cast<int>(stats.apl)));
+			return controller.LightTargetFor((!std::isfinite(stats.apl) || stats.apl <= 0.0) ? 0 : (stats.apl >= 255.0 ? 255 : static_cast<int>(stats.apl)));
 		};
 		// A cut's commands need no measuring time: the look-ahead already holds the
 		// scene's statistics (the script's screenshot delay was a coding limitation).
@@ -153,7 +153,7 @@ namespace LedDrive
 			plan.cutMs = cutMs;
 			plan.stats = stats;
 			const int contrastTarget = ScriptController::ContrastTargetFor(
-				std::max(0, static_cast<int>(stats.apl)), highlightOf(stats));
+				(!std::isfinite(stats.apl) || stats.apl <= 0.0) ? 0 : (stats.apl >= 255.0 ? 255 : static_cast<int>(stats.apl)), highlightOf(stats));
 			plan.sends.push_back({ lightAt, true, lightTarget });
 			if (contrastTarget != in.contrast)
 			{
@@ -395,7 +395,7 @@ namespace LedDrive
 	{
 		ControllerOutput out;
 		// The script truncates the mean (mean2 = int(mean)).
-		const int apl = std::max(0, static_cast<int>(stats.apl));
+		const int apl = (!std::isfinite(stats.apl) || stats.apl <= 0.0) ? 0 : (stats.apl >= 255.0 ? 255 : static_cast<int>(stats.apl));
 		// The script tested the brightest pixel of its 854x480 downscale; the
 		// maximum is the same measure (led_peak_full_coverage: the largest area
 		// mean over boxes of that share of the screen, picture only; off: the
@@ -491,6 +491,7 @@ namespace LedDrive
 	double FluxModel::Flux(double value) const
 	{
 		if (table.empty()) return value;
+		if (!std::isfinite(value)) return table.back().second;
 		if (value <= table.front().first) return table.front().second;
 		if (value >= table.back().first) return table.back().second;
 		for (size_t i = 1; i < table.size(); ++i)
@@ -498,7 +499,8 @@ namespace LedDrive
 			{
 				const auto& a = table[i - 1];
 				const auto& b = table[i];
-				return a.second + (b.second - a.second) * (value - a.first) / (b.first - a.first);
+				return b.first > a.first ?
+					a.second + (b.second - a.second) * (value - a.first) / (b.first - a.first) : b.second;
 			}
 		return table.back().second;
 	}
@@ -512,6 +514,7 @@ namespace LedDrive
 	double FluxModel::LevelOf(double fluxValue) const
 	{
 		if (table.empty()) return fluxValue;
+		if (!std::isfinite(fluxValue)) return table.back().first;
 		if (fluxValue <= table.front().second) return table.front().first;
 		if (fluxValue >= table.back().second) return table.back().first;
 		for (size_t i = 1; i < table.size(); ++i)
@@ -575,10 +578,12 @@ namespace LedDrive
 			covered ? config.ledFloor : std::max(config.ledFloor, config.ledFloorReactive));
 		ControllerOutput out;
 		const int ceiling = config.ledCeiling;
-		const double eotf = config.compensationEotf;
+		const double eotf = (std::isfinite(config.compensationEotf) && config.compensationEotf > 0.0)
+			? config.compensationEotf : 1.0;
 		const double knee = config.knee;
 		// The LED target follows the sustained APL: never chase a flash.
-		const int apl = std::max(0, static_cast<int>(stats.sustainedApl));
+		const int apl = (!std::isfinite(stats.sustainedApl) || stats.sustainedApl <= 0.0) ? 0
+			: (stats.sustainedApl >= 255.0 ? 255 : static_cast<int>(stats.sustainedApl));
 		const double elapsed = std::max(1.0, elapsedMs);
 		auto linearOf = [eotf](double code)
 		{
@@ -851,7 +856,8 @@ namespace LedDrive
 		out.holdGain = fadeToBlack;
 		out.gain = CompensationGainFor(flux, ceiling, light, out);
 		lastLog.apl = apl;
-		lastLog.sustainedHighlight = static_cast<int>(stats.sustainedHighlight);
+		lastLog.sustainedHighlight = (!std::isfinite(stats.sustainedHighlight) || stats.sustainedHighlight <= 0.0) ? 0
+			: (stats.sustainedHighlight >= 255.0 ? 255 : static_cast<int>(stats.sustainedHighlight));
 		lastLog.target = target;
 		lastLog.early = early;
 		lastLog.cut = stats.cut;

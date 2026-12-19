@@ -349,9 +349,15 @@ vec4 led_comp_sanitize(vec4 v)
 vec4 hook()
 {
     vec4 color = led_comp_sanitize(HOOKED_texOff(0));
+    bool badUniform = ((floatBitsToUint(gain) & 0x7f800000u) == 0x7f800000u)
+        || ((floatBitsToUint(boost) & 0x7f800000u) == 0x7f800000u)
+        || ((floatBitsToUint(compensation_eotf) & 0x7f800000u) == 0x7f800000u)
+        || !(compensation_eotf > 0.0);
+    if (badUniform)
+        return color;
     float lift = shadow_lift * veil;
     if (gain == 1.0 && boost == 1.0 && !(lift > 0.0))
         return color;
     color.rgb = preserve_extended(compensate(color.rgb, lift), color.rgb, lift);
-    return color;
+    return led_comp_sanitize(color);
 }

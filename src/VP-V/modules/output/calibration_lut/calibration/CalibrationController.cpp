@@ -446,7 +446,16 @@ namespace Calibration
 			startCancel = false;
 			startingKind = kind;
 			startFailed = false;
-			worker = std::thread([this, pending]() { RunWorker(pending); });
+			try
+			{
+				worker = std::thread([this, pending]() { RunWorker(pending); });
+			}
+			catch (...)
+			{
+				starting = false;
+				startFailed = true;
+				throw;
+			}
 		}
 		return StatusText();
 	}
