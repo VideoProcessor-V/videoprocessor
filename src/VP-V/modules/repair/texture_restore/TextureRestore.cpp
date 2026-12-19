@@ -476,9 +476,8 @@ if (t.x < ts.x && t.y < ts.y) {
             //   (qBest * denomEff) / (N * calD + sig_floor) over [EXCESS, EXCESS + SIG_LO] (existing contract
             //   constants), so white grain over mid-band texture (ratio >> EXCESS + SIG_LO) leaves BOTH sN.x
             //   and sN.y untouched at their exact white Parseval shares. Inside the grain-dominated regime,
-            //   sn2Target also honors the quietest 5x5 tile's measured mid-band floor qE2 so coarse DCT
-            //   dead-zoning of GrainSplit's 4x4 sub-block N cannot under-report defocused soft grain (at
-            //   pure white f2 == WHITE_W2, qE2 == sN.y, preserving exact C0 continuity).
+            //   sn2Target uses the continuous Parseval partition (sNTotal * calD / denomEff) * f2 without
+            //   flooring at qE2 so soft grain on coded texture does not over-inflate sN.y and suppress w.
             // - g2_local only sets the low-band change tolerance (never sN/T2/w), so it keeps the continuous
             //   Parseval partition (gtN * calD / denomEff) * f2 without false tile restarts on structured contrast drops.
             float tSoft = max(0.0, (f2 - WHITE_W2) / max(1.0 - WHITE_W2, 1e-6));
@@ -493,7 +492,7 @@ if (t.x < ts.x && t.y < ts.y) {
                 float sNTotal = sNSum / WHITE_SUM;
                 float gDom = 1.0 - smoothstep(EXCESS, EXCESS + SIG_LO, (qBest * denomEff) / max(sNTotal * calD + sig_floor, 1e-30));
                 float sn1Target = min(sN.x, (sNTotal * calD / denomEff) * f1);
-                float sn2Target = max(sN.y, max((sNTotal * calD / denomEff) * f2, qE2));
+                float sn2Target = max(sN.y, (sNTotal * calD / denomEff) * f2);
                 sN.x = mix(sN.x, sn1Target, gDom);
                 sN.y = mix(sN.y, sn2Target, gDom);
             }
@@ -539,9 +538,11 @@ if (t.x < ts.x && t.y < ts.y) {
         // max(r.x - sN.x, 0) is D1 grain energy that the held D1 excess r.y may have absorbed. Both r.x and the
         // grain part of sE.x are nv * n1_share (the P11 ingest's Parseval D1 share), so the same-band spillover
         // weight is lambda = n1_share / n1_share = 1 (DetailPulse's cross-band D1 -> D2 weight is GrainBandEnergyRatio).
-        // The subtraction floors at the current T1, so with no reference grain surplus (r.x == sN.x) r1_sig == r.y and
-        // real fine texture is never attenuated, while a grain-only spike can never lift gT1 above the current frame.
-        float r1_sig = max(r.y - max(r.x - sN.x, 0.0), T1);
+        // The subtraction floors at the current T1 and ramps C1-smoothly in on r.x / r.y over [1, 2] so
+        // grain-dominated reference spikes (r.x >= 2 * r.y) receive full Parseval spillover subtraction
+        // while texture-dominated tiles (r.x <= r.y) preserve real fine-band recovery without a jump discontinuity.
+        float r1_spill_w = smoothstep(1.0, 2.0, r.x / max(r.y, 1e-6));
+        float r1_sig = max(r.y - r1_spill_w * max(r.x - sN.x, 0.0), T1);
         float gG = clamp(sqrt((r.x + fg) / ((sN.x + fg) * (1.0 + GRAIN_MARGIN))), 1.0, min(cap, 1.0 + GRAIN_GAIN_BOUND));
         float gT1 = clamp(sqrt((r1_sig + ft) / (T1 + TEX_MARGIN * sN.x + ft)), 1.0, cap);
         float gT2 = clamp(sqrt((r.z + ft) / (T2 + TEX_MARGIN * sN.y + ft)), 1.0, cap);

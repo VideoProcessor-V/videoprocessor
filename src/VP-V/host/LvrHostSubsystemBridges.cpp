@@ -432,6 +432,7 @@ void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImag
 	f.originalPathway = pipelineSlots.OriginalPathway();
 	f.host = this;
 	f.seq = sourceSequence;
+	f.repeatOfPrevious = drawCadenceRepeat;
 	if (renderImage.num_planes > 0 && renderImage.planes[0].texture)
 	{
 		f.sourceWidth = renderImage.planes[0].texture->params.w;

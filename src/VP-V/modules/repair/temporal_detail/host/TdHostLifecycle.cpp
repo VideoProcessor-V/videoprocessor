@@ -356,6 +356,7 @@ namespace TdV2
 		lastDeclaredSliceMs_ = 0.0;
 		usableLeadE_ = 0;
 		horizonInitialized_ = false;
+		horizonStepped_ = false;
 		lastConfiguredTargetLeadE_ = -1;
 		horizonDecision_ = HorizonDecision{};
 		liveSpareShortfall_ = false;
@@ -745,6 +746,7 @@ namespace TdV2
 		{
 			horizonLadder_.Reset(targetLead);
 			horizonInitialized_ = true;
+			horizonStepped_ = false;
 			lastConfiguredTargetLeadE_ = targetLead;
 		}
 
@@ -780,22 +782,25 @@ namespace TdV2
 		picturePassConnected_ = f.picturePassConnected;
 		lastRuntimeSettings_ = rs;
 		lastConfig_ = config;
-		standIns_.Reset();
-
 		HorizonInput hin;
 		hin.latencyMode = effLatencyMode;
 		hin.tdEnabled = true;
 		hin.tdGamesMode = effTdGamesMode;
 		hin.targetLeadE = targetLead;
-		hin.spareBudgetShort = f.spareBudgetShort || liveSpareShortfall_;
-		hin.farthestDerivativeMissing = f.farthestDerivativeMissing || liveFarthestMissing_;
-		hin.renderHeadroomAllowsAssist = f.renderHeadroomAllowsAssist;
-		hin.renderBudgetExceeded = f.renderBudgetExceeded;
-		hin.sceneCut = f.sceneCut;
-		liveSpareShortfall_ = false;
-		liveFarthestMissing_ = false;
+		if (!f.repeatOfPrevious || !horizonStepped_ || f.sceneCut)
+		{
+			standIns_.Reset();
+			hin.spareBudgetShort = f.spareBudgetShort || liveSpareShortfall_;
+			hin.farthestDerivativeMissing = f.farthestDerivativeMissing || liveFarthestMissing_;
+			hin.renderHeadroomAllowsAssist = f.renderHeadroomAllowsAssist;
+			hin.renderBudgetExceeded = f.renderBudgetExceeded;
+			hin.sceneCut = f.sceneCut;
+			liveSpareShortfall_ = false;
+			liveFarthestMissing_ = false;
 
-		horizonDecision_ = horizonLadder_.Step(hin, &standIns_);
+			horizonDecision_ = horizonLadder_.Step(hin, &standIns_);
+			horizonStepped_ = true;
+		}
 		if (horizonDecision_.passthroughZero &&
 			(effLatencyMode == VpSkeleton::Admission::LatencyMode::Competitive ||
 			 (effLatencyMode == VpSkeleton::Admission::LatencyMode::Games && !hin.tdGamesMode)))

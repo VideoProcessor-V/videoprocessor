@@ -198,6 +198,7 @@ namespace TdV2
 			bool renderHeadroomAllowsAssist = true;
 			bool renderBudgetExceeded = false;
 			bool sceneCut = false;
+			bool repeatOfPrevious = false;
 			bool rebaseActive = false;
 			bool rebaseScaled = false;
 			std::function<void(const FallbackCatalog::Decision&)> syncFallback;
@@ -351,6 +352,7 @@ namespace TdV2
 		UnifiedHorizonLadder horizonLadder_;
 		HorizonDecision horizonDecision_;
 		bool horizonInitialized_ = false;
+		bool horizonStepped_ = false;
 		int lastConfiguredTargetLeadE_ = -1;
 		bool liveSpareShortfall_ = false;
 		bool liveFarthestMissing_ = false;

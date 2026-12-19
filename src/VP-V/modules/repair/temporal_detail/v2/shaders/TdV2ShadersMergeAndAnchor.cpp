@@ -189,6 +189,11 @@ bool rtLmOnly = (u_realtime_lm_only > 0.5);
 bool refBlurrierM0 = false;
 bool refBlurrierM1 = false;
 bool refBlurrierM2 = false;
+bool hAttM0 = false;
+bool hAttM1 = false;
+bool hAttM2 = false;
+float ownNmPoolRef = 0.0;
+float effBlurNoiseMPool = max(2.0 * TD_BASE_QUANT_VAR, (u_a2_valid > 0.5) ? max(0.0, u_a2_total_var) : 0.0);
 float ownCM[3][3];
 for (int oi = 0; oi < 3; ++oi) for (int oj = 0; oj < 3; ++oj) ownCM[oi][oj] = 0.0;
 bool hasOwnCM = false;
@@ -208,6 +213,7 @@ bool hasOwnCM = false;
         ownCM[0][2] = mT1.z * invNm + mT0.y * mT0.w; ownCM[2][0] = ownCM[0][2];
         ownCM[1][2] = mT2.x * invNm + mT0.z * mT0.w; ownCM[2][1] = ownCM[1][2];
         hasOwnCM = true;
+        ownNmPoolRef = mT0.x;
         if (estMode != 1)
         {
             float curMVm = max(0.0, mT2.z);
@@ -241,6 +247,7 @@ bool hasOwnCM = false;
                 float wgM0 = td_band_warp_gain(1, mv0), wgH0 = td_band_warp_gain(2, mv0);
                 bool hAtt0 = (max(0.0, refE_H.x - gTermHM) < wgH0 * curCleanHM) ||
                              (asym2bInit && (((refE_H.x - wgH0 * spatialDetailRms * spatialDetailRms) - ownDh2b.x) <= qMarginHM));
+                hAttM0 = hAtt0;
                 refBlurrierM0 = hAtt0 && td_ref_spatially_blurrier(curMVm, refE_M.x, ownDm.x, gTermM, qMarginM, nEffOwnM, wgM0);
             }
             if (K > 1 && !td_is_exact_copy(1) && texelFetch(motion_gate, ivec2(TD_CW + cell.x, cell.y), 0).y > 0.0)
@@ -249,6 +256,7 @@ bool hasOwnCM = false;
                 float wgM1 = td_band_warp_gain(1, mv1), wgH1 = td_band_warp_gain(2, mv1);
                 bool hAtt1 = (max(0.0, refE_H.y - gTermHM) < wgH1 * curCleanHM) ||
                              (asym2bInit && (((refE_H.y - wgH1 * spatialDetailRms * spatialDetailRms) - ownDh2b.y) <= qMarginHM));
+                hAttM1 = hAtt1;
                 refBlurrierM1 = hAtt1 && td_ref_spatially_blurrier(curMVm, refE_M.y, ownDm.y, gTermM, qMarginM, nEffOwnM, wgM1);
             }
             if (K > 2 && !td_is_exact_copy(2) && texelFetch(motion_gate, ivec2(2 * TD_CW + cell.x, cell.y), 0).y > 0.0)
@@ -257,6 +265,7 @@ bool hasOwnCM = false;
                 float wgM2 = td_band_warp_gain(1, mv2), wgH2 = td_band_warp_gain(2, mv2);
                 bool hAtt2 = (max(0.0, refE_H.z - gTermHM) < wgH2 * curCleanHM) ||
                              (asym2bInit && (((refE_H.z - wgH2 * spatialDetailRms * spatialDetailRms) - ownDh2b.z) <= qMarginHM));
+                hAttM2 = hAtt2;
                 refBlurrierM2 = hAtt2 && td_ref_spatially_blurrier(curMVm, refE_M.z, ownDm.z, gTermM, qMarginM, nEffOwnM, wgM2);
             }
         }
@@ -553,6 +562,18 @@ for (int b = 0; b < 3; ++b)
             : max(0.0, ebInfo.y);
         bool ebValid = (ebInfo.z > 0.5);
         bool asymBlindC = (u_enable_asym_blind_c > 0.5);
+        if (b == 1 && asymBlindC && nPool > ownNmPoolRef + 0.5)
+        {
+            float gTermMP = effRetGVar * TD_GAIN_MID * u_psd_mid;
+            float qMarginMP = effBlurNoiseMPool * TD_GAIN_MID * cellStepScaleSq;
+            float nEffPoolM = td_effective_samples_for_band(1, nPool);
+            if (K > 0 && !refBlurrierM0 && hAttM0 && !td_is_exact_copy(0) && texelFetch(motion_gate, ivec2(cell.x, cell.y), 0).y > 0.0)
+                refBlurrierM0 = td_ref_spatially_blurrier(poolCurE, poolRefE.x, C[0][0], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, refMv[0]));
+            if (K > 1 && !refBlurrierM1 && hAttM1 && !td_is_exact_copy(1) && texelFetch(motion_gate, ivec2(TD_CW + cell.x, cell.y), 0).y > 0.0)
+                refBlurrierM1 = td_ref_spatially_blurrier(poolCurE, poolRefE.y, C[1][1], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, refMv[1]));
+            if (K > 2 && !refBlurrierM2 && hAttM2 && !td_is_exact_copy(2) && texelFetch(motion_gate, ivec2(2 * TD_CW + cell.x, cell.y), 0).y > 0.0)
+                refBlurrierM2 = td_ref_spatially_blurrier(poolCurE, poolRefE.z, C[2][2], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, refMv[2]));
+        }
         bool anyEbValid = ebValid;
         float voterEbPriorU = ebValid ? max(0.0, ebInfo.x) : 0.0;
         if (asymBlindC)

@@ -358,8 +358,10 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
             }
         }
     }
-    // Pullback check only for StillZero flat-interior blocks swept by a moving edge (not untrusted occlusion holes).
-    if (ownStillZero) {
+    // Pullback check: always allowed for StillZero flat-interior blocks swept by a moving edge;
+    // for untrusted blocks (!ownStillZero), require a StillZero block along the pullback ray so true
+    // occlusion holes (surrounded only by moving blocks) keep holding.
+    {
         vec2 bestV = vec2(0.0);
         float bestErr = 1e30;
         float halfDiag = 0.75 * max(FIELD_PITCH.x, FIELD_PITCH.y);
@@ -372,8 +374,16 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
                 if (fn.z < 0.5)
                     continue;
                 float nLen2 = dot(fn.xy, fn.xy);
-                if (nLen2 < 4.0)
+                if (!(nLen2 >= 4.0 && nLen2 < 1e20))
                     continue;
+                if (!ownStillZero) {
+                    ivec2 btUnclamped = own + ivec2(floor(fn.xy / FIELD_PITCH + vec2(0.5)));
+                    if (any(lessThan(btUnclamped, ivec2(0))) || any(greaterThanEqual(btUnclamped, fsize)))
+                        continue;
+                    vec4 fBt = texelFetch(field, btUnclamped, 0);
+                    if (!(fBt.z > 0.5 && dot(fBt.xy, fBt.xy) < 0.00390625))
+                        continue;
+                }
                 vec2 srcCenter = (vec2(nc) + vec2(0.5)) * FIELD_PITCH;
                 vec2 sweptCenter = srcCenter + phase * fn.xy;
                 float err = length(sweptCenter - lp);

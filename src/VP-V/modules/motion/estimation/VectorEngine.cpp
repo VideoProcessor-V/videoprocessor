@@ -285,9 +285,7 @@ namespace VpMotion
 					},
 					VpFrameAnalysis::P1AcquireSource::kExactP1TapMsbShift,
 					[memoHost](uint64_t seq, const VpvAnalysisLumaSource& src) {
-						const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(memoHost, seq);
-						if (fm.Valid())
-							Vpv::FrameAnalysis::OfferP1CpuSource(memoHost, seq, src);
+						Vpv::FrameAnalysis::OfferP1CpuSource(memoHost, seq, src);
 					}));
 			}
 			if (!startFailureInjected && d3d && d3d->device && producer->Start(d3d->device, preset))

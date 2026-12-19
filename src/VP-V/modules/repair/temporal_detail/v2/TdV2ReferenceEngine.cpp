@@ -2111,6 +2111,12 @@ namespace TdV2
 									1, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
 								blurrierRef2a = hAlsoAtten2a && IsRefSpatiallyBlurrier(
 									curMVar, cellRefMidE[k][cIdx], cm.ownCkk[k], grainTerm, quantMargin2a, nEffOwn2a, warpGainM2a);
+								if (!blurrierRef2a && hAlsoAtten2a && cfg_.enableAsymmetricBlindC && cm.ownSampleCount > 0 && cm.sampleCount > cm.ownSampleCount)
+								{
+									const double nEffPool2a = EffectiveSamplesForBand(1, static_cast<double>(cm.sampleCount));
+									blurrierRef2a = IsRefSpatiallyBlurrier(
+										cm.poolCurE, cm.poolRefE[k], cm.C[k][k], grainTerm, quantMargin2a, nEffPool2a, warpGainM2a);
+								}
 								if (blurrierRef2a)
 									refBlurrierM2a[k] = true;
 							}
@@ -2497,6 +2503,12 @@ namespace TdV2
 									1, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
 								baseBlurrierM = hAlsoAtten1 && IsRefSpatiallyBlurrier(
 									cellCurMidE[ci], cellRefMidE[k][ci], cm.ownCkk[k], grainTermM, quantMarginM, nEffOwn1, warpGainM1);
+								if (!baseBlurrierM && hAlsoAtten1 && cfg_.enableAsymmetricBlindC && cm.ownSampleCount > 0 && cm.sampleCount > cm.ownSampleCount)
+								{
+									const double nEffPool1 = EffectiveSamplesForBand(1, static_cast<double>(cm.sampleCount));
+									baseBlurrierM = IsRefSpatiallyBlurrier(
+										cm.poolCurE, cm.poolRefE[k], cm.C[k][k], grainTermM, quantMarginM, nEffPool1, warpGainM1);
+								}
 							}
 							else if (b == 2)
 							{
@@ -3024,6 +3036,12 @@ namespace TdV2
 								}
 								refBlurrierM[k] = hAlsoAtten && IsRefSpatiallyBlurrier(
 									cellCurMidE[cIdx], cellRefMidE[k][cIdx], cmM.ownCkk[k], gTermM, qMarginM, nEffOwnM, warpGainM);
+								if (!refBlurrierM[k] && hAlsoAtten && cfg_.enableAsymmetricBlindC && cmM.ownSampleCount > 0 && cmM.sampleCount > cmM.ownSampleCount)
+								{
+									const double nEffPoolM = EffectiveSamplesForBand(1, static_cast<double>(cmM.sampleCount));
+									refBlurrierM[k] = IsRefSpatiallyBlurrier(
+										cmM.poolCurE, cmM.poolRefE[k], cmM.C[k][k], gTermM, qMarginM, nEffPoolM, warpGainM);
+								}
 							}
 						}
 					}
