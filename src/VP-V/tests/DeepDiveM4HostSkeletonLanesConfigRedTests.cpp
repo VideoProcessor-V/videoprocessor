@@ -4,11 +4,9 @@
 // Track M4 Deep-Dive Adversarial Audit — Additive Red-Team Tests (commit 13bd75b8b).
 // Targets pure-CPU, header-only contracts across Core Lanes, Scheduler, OnePole,
 // EarlyUploadWorkerQueue, and VpvSidecarRpcWire.
-//
-// Note: Do NOT register in VideoProcessor-Test.vcxproj.items.props here to keep
-// parallel M1-M4 patches conflict-free; register locally during integration.
-#include "pch.h"
-
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "CppUnitTest.h"
 
 #include <ConfigurationRpcProtocol.h>
@@ -109,7 +107,12 @@ namespace DeepDiveM4RedTests
 			void Release()
 			{
 				if (active && liveCount)
-					liveCount->fetch_sub(1, std::memory_order_relaxed);
+				{
+					// Deliberate hold during destruction so pre-fix WaitIdle() returning before
+					// `job = JobT{}` deterministically observes liveCount > 0.
+					std::this_thread::sleep_for(std::chrono::milliseconds(15));
+					liveCount->fetch_sub(1, std::memory_order_release);
+				}
 				active = false;
 			}
 		};

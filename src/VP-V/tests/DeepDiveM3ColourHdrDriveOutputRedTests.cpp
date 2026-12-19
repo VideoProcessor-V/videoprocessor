@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // Track M3 Deep-Dive Adversarial Audit — Additive Red-Team Regression Tests.
-// Note: Intentionally NOT registered in VideoProcessor-Test.vcxproj.items.props
-// to avoid M1-M4 merge conflicts; integrate via the 4-line .props entry locally.
-
-#include "pch.h"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "CppUnitTest.h"
 
 #include <VP-V/modules/colour/appearance/Cam16.h>
 #include <VP-V/modules/colour/display_mapping/DolbyVisionTrims.h>
@@ -38,12 +38,8 @@ namespace VideoProcessorTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Hdr10PlusLutError_ReflectsLinearNitsShadowBin)
 		{
-			Hdr10PlusCurve::Curve curve;
-			curve.identity = false;
-			curve.sMin = 0.0;
-			curve.sMax = Hdr10PlusCurve::PqFromNits(4000.0);
-			curve.tMin = 0.0;
-			curve.tMax = Hdr10PlusCurve::PqFromNits(100.0);
+			const Hdr10PlusCurve::Curve curve = Hdr10PlusCurve::Build(0.0, 4000.0, nullptr, 0.0, 100.0);
+			Assert::IsFalse(curve.identity, L"4000->100 nit HDR10+ curve must not be identity");
 
 			const double err256 = Hdr10PlusCurve::LutInterpolationError(curve, 256);
 			Assert::IsTrue(std::isfinite(err256), L"LUT interpolation error must be finite");

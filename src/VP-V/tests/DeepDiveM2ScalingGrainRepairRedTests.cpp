@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // Track M2 Deep-Dive Adversarial Red-Team Tests (Scaling, Grain Separation, Deband, Repair).
-// Strictly additive; NOT registered in VideoProcessor-Test.vcxproj.items.props here to avoid
-// parallel .props merge conflicts across M1-M4.
-#include "pch.h"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "CppUnitTest.h"
 
 #include <VP-V/modules/repair/grain_split/shared/BandFromBase.h>
