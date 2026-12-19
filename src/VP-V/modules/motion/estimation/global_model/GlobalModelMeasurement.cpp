@@ -303,7 +303,7 @@ namespace CameraModel
 
 	void MeasurementDiagnostics::Add(const MeasurementPlan& plan)
 	{
-		if (!plan.active) return;
+		if (!plan.active && (plan.fallbackReason == nullptr || plan.fallbackReason[0] == '\0')) return;
 		++frames;
 		narrow += plan.counters.narrowBlocks;
 		full += plan.counters.fullBlocks;

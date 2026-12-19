@@ -366,6 +366,9 @@ vec2 ownGrainVar = (u_has_clean_split > 0.5 && ogCell.z > 0.5)
     bool refBlurrierM0 = false;
     bool refBlurrierM1 = false;
     bool refBlurrierM2 = false;
+    bool refBlurrierPoolM0 = false;
+    bool refBlurrierPoolM1 = false;
+    bool refBlurrierPoolM2 = false;
     bool hAttM0 = false;
     bool hAttM1 = false;
     bool hAttM2 = false;
@@ -458,6 +461,9 @@ vec2 ownGrainVar = (u_has_clean_split > 0.5 && ogCell.z > 0.5)
             }
         }
     }
+)GLSL";
+
+		static const char* const kPassChromaMergeSolvePart2a2 = R"GLSL(
     for (int b = 0; b < 3; ++b)
     {
         if (realTimeLmOnly && b == 2)
@@ -677,22 +683,22 @@ vec2 ownGrainVar = (u_has_clean_split > 0.5 && ogCell.z > 0.5)
                 if (K > 0 && !refBlurrierM0 && hAttM0 && !td_is_exact_copy(0) && texelFetch(motion_gate, ivec2(cell.x, cell.y), 0).y > 0.0)
                 {
                     vec2 mvCP0 = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(0), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / cSubVecP;
-                    refBlurrierM0 = td_ref_spatially_blurrier(poolCurE, poolRefE.x, C[0][0], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, mvCP0));
+                    refBlurrierPoolM0 = td_ref_spatially_blurrier(poolCurE, poolRefE.x, C[0][0], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, mvCP0));
                 }
                 if (K > 1 && !refBlurrierM1 && hAttM1 && !td_is_exact_copy(1) && texelFetch(motion_gate, ivec2(TD_CW + cell.x, cell.y), 0).y > 0.0)
                 {
                     vec2 mvCP1 = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(1), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / cSubVecP;
-                    refBlurrierM1 = td_ref_spatially_blurrier(poolCurE, poolRefE.y, C[1][1], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, mvCP1));
+                    refBlurrierPoolM1 = td_ref_spatially_blurrier(poolCurE, poolRefE.y, C[1][1], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, mvCP1));
                 }
                 if (K > 2 && !refBlurrierM2 && hAttM2 && !td_is_exact_copy(2) && texelFetch(motion_gate, ivec2(2 * TD_CW + cell.x, cell.y), 0).y > 0.0)
                 {
                     vec2 mvCP2 = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(2), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / cSubVecP;
-                    refBlurrierM2 = td_ref_spatially_blurrier(poolCurE, poolRefE.z, C[2][2], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, mvCP2));
+                    refBlurrierPoolM2 = td_ref_spatially_blurrier(poolCurE, poolRefE.z, C[2][2], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, mvCP2));
                 }
             }
-            bool blurBand0 = refBlurrierM0;
-            bool blurBand1 = refBlurrierM1;
-            bool blurBand2 = refBlurrierM2;
+            bool blurBand0 = refBlurrierM0 || (b >= 1 && refBlurrierPoolM0);
+            bool blurBand1 = refBlurrierM1 || (b >= 1 && refBlurrierPoolM1);
+            bool blurBand2 = refBlurrierM2 || (b >= 1 && refBlurrierPoolM2);
             bool anyEbHasA2e = ebHasA2e;
             float anyEbPriorU = ebPriorU;
             if (asymBlindC)
@@ -725,7 +731,7 @@ vec2 ownGrainVar = (u_has_clean_split > 0.5 && ogCell.z > 0.5)
                 float poolGTerm = max(0.0, poolChBandGVar) * max(0.0, bGain) * max(0.0, psdScale);
                 float cleanCurE = 0.0;
                 float cleanRefE = 0.0;
-                bool blurrierK = (b >= 1) && ((k == 0) ? refBlurrierM0 : ((k == 1) ? refBlurrierM1 : refBlurrierM2));
+                bool blurrierK = (k == 0) ? blurBand0 : ((k == 1) ? blurBand1 : blurBand2);
                 if (b >= 1)
                 {
                     float curBandE = (b == 1) ? chRefEM.w : chRefEH.w;
@@ -1151,7 +1157,7 @@ if (chIdx == 0)
 		const std::string& CachedPassChromaMergeSolveBody()
 		{
 			static const std::string cached =
-				std::string(kPassChromaMergeSolvePart1) + kPassChromaMergeSolvePart2a + kPassChromaMergeSolvePart2b + kPassChromaMergeSolvePart2bMid + kPassChromaMergeSolvePart2bTail + kPassChromaMergeSolvePart3;
+				std::string(kPassChromaMergeSolvePart1) + kPassChromaMergeSolvePart2a + kPassChromaMergeSolvePart2a2 + kPassChromaMergeSolvePart2b + kPassChromaMergeSolvePart2bMid + kPassChromaMergeSolvePart2bTail + kPassChromaMergeSolvePart3;
 			return cached;
 		}
 

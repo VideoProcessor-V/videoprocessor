@@ -1869,6 +1869,7 @@ namespace TdV2
 				}
 
 				bool refBlurrierM2a[kMaxBlendRefs] = {};
+				bool refBlurrierPoolM2a[kMaxBlendRefs] = {};
 				double ownCM2a[kMaxBlendRefs][kMaxBlendRefs] = {};
 				bool hasOwnCM2a = false;
 				constexpr int kBandOrder2a[3] = { 1, 2, 0 };
@@ -2099,7 +2100,7 @@ namespace TdV2
 							const double quantMargin2a = effBlurNoise2a * bandTransfer[b] * csVal2a * csVal2a;
 							double cleanCurE2a = 0.0;
 							double cleanRefE2a = 0.0;
-							bool blurrierRef2a = refBlurrierM2a[k];
+							bool blurrierRef2a = refBlurrierM2a[k] || (b >= 1 && refBlurrierPoolM2a[k]);
 							const double mvXk2a = (cIdx < refs[k].motionVx.size()) ? refs[k].motionVx[cIdx] : 0.0;
 							const double mvYk2a = (cIdx < refs[k].motionVy.size()) ? refs[k].motionVy[cIdx] : 0.0;
 							if (b == 1)
@@ -2117,16 +2118,20 @@ namespace TdV2
 								}
 								const double nEffOwn2a = EffectiveSamplesForBand(
 									1, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
-								blurrierRef2a = hAlsoAtten2a && IsRefSpatiallyBlurrier(
+								const bool ownBlur2a = hAlsoAtten2a && IsRefSpatiallyBlurrier(
 									curMVar, cellRefMidE[k][cIdx], cm.ownCkk[k], grainTerm, quantMargin2a, nEffOwn2a, warpGainM2a);
+								if (ownBlur2a)
+									refBlurrierM2a[k] = true;
+								blurrierRef2a = ownBlur2a;
 								if (!blurrierRef2a && hAlsoAtten2a && cfg_.enableAsymmetricBlindC && cm.ownSampleCount > 0 && cm.sampleCount > cm.ownSampleCount)
 								{
 									const double nEffPool2a = EffectiveSamplesForBand(1, static_cast<double>(cm.sampleCount));
-									blurrierRef2a = IsRefSpatiallyBlurrier(
+									const bool poolBlur2a = IsRefSpatiallyBlurrier(
 										cm.poolCurE, cm.poolRefE[k], cm.C[k][k], grainTerm, quantMargin2a, nEffPool2a, warpGainM2a);
+									if (poolBlur2a)
+										refBlurrierPoolM2a[k] = true;
+									blurrierRef2a = poolBlur2a;
 								}
-								if (blurrierRef2a)
-									refBlurrierM2a[k] = true;
 							}
 							else if (b == 2)
 							{
@@ -2368,8 +2373,18 @@ namespace TdV2
 			if (rolesMatch)
 			{
 				const double maxStaticSpeedPx = 0.5 * static_cast<double>(cellPx);
-				for (int b = 0; b < 3; ++b)
+				// Process bands in { M, H, L } order so b == 2 and b == 0 inherit merged b == 1 blurrierRef flags
+				// while keeping optional enableAsymmetricBlindC 3x3 pooled promotion scoped strictly to b >= 1.
+				std::vector<uint8_t> mergedOwnBlurM(numCells * static_cast<size_t>(K), 0u);
+				std::vector<uint8_t> mergedPoolBlurM(numCells * static_cast<size_t>(K), 0u);
+				for (size_t ciInit = 0; ciInit < numCells; ++ciInit)
+					for (int ki = 0; ki < K; ++ki)
+						mergedOwnBlurM[ciInit * static_cast<size_t>(K) + static_cast<size_t>(ki)] =
+							cellMoments[1][ciInit].blurrierRef[ki] ? 1u : 0u;
+				constexpr int kBandOrder2f[3] = { 1, 2, 0 };
+				for (int bOrd = 0; bOrd < 3; ++bOrd)
 				{
+					const int b = kBandOrder2f[bOrd];
 					a2eSamples[b][0].clear();
 					a2eSamples[b][1].clear();
 					for (int kr = 0; kr < K; ++kr)
@@ -2494,33 +2509,48 @@ namespace TdV2
 						for (int k = 0; k < K; ++k)
 						{
 							bool baseBlurrierM = false;
-							if (b == 1 && !refs[k].isExactCopy && refs[k].motionGate.gateMH[ci] > 0.0)
+							if (b == 1)
 							{
-								const double mvXk1 = (ci < refs[k].motionVx.size()) ? refs[k].motionVx[ci] : 0.0;
-								const double mvYk1 = (ci < refs[k].motionVy.size()) ? refs[k].motionVy[ci] : 0.0;
-								const double warpGainM1 = BandWarpVarianceGain(1, useBilinWarp, mvXk1, mvYk1);
-								const double warpGainH1 = BandWarpVarianceGain(2, useBilinWarp, mvXk1, mvYk1, effTopSigma);
-								const double gTermH1 = (std::max)(0.0, effRetainedGrainVarM) * bandTransfer[2] * (std::max)(0.0, in.psdShape.ForBand(2));
-								bool hAlsoAtten1 = ((std::max)(0.0, cellRefFineE[k][ci] - gTermH1) < warpGainH1 * (std::max)(0.0, cellCurFineE[ci] - gTermH1));
-								if (cfg_.enableAsymmetricBlindC && !hAlsoAtten1 && cm.ownSampleCount > 0)
+								const size_t blurIdx = ci * static_cast<size_t>(K) + static_cast<size_t>(k);
+								mergedOwnBlurM[blurIdx] = 0u;
+								mergedPoolBlurM[blurIdx] = 0u;
+								if (!refs[k].isExactCopy && refs[k].motionGate.gateMH[ci] > 0.0)
 								{
-									const double qMarginH1 = effBlurNoiseM * bandTransfer[2] * csValM * csValM;
-									hAlsoAtten1 = (((cellRefFineE[k][ci] - warpGainH1 * cellCurFineE[ci]) - cellOwnDiagH[ci][k]) <= qMarginH1);
-								}
-								const double nEffOwn1 = EffectiveSamplesForBand(
-									1, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
-								baseBlurrierM = hAlsoAtten1 && IsRefSpatiallyBlurrier(
-									cellCurMidE[ci], cellRefMidE[k][ci], cm.ownCkk[k], grainTermM, quantMarginM, nEffOwn1, warpGainM1);
-								if (!baseBlurrierM && hAlsoAtten1 && cfg_.enableAsymmetricBlindC && cm.ownSampleCount > 0 && cm.sampleCount > cm.ownSampleCount)
-								{
-									const double nEffPool1 = EffectiveSamplesForBand(1, static_cast<double>(cm.sampleCount));
-									baseBlurrierM = IsRefSpatiallyBlurrier(
-										cm.poolCurE, cm.poolRefE[k], cm.C[k][k], grainTermM, quantMarginM, nEffPool1, warpGainM1);
+									const double mvXk1 = (ci < refs[k].motionVx.size()) ? refs[k].motionVx[ci] : 0.0;
+									const double mvYk1 = (ci < refs[k].motionVy.size()) ? refs[k].motionVy[ci] : 0.0;
+									const double warpGainM1 = BandWarpVarianceGain(1, useBilinWarp, mvXk1, mvYk1);
+									const double warpGainH1 = BandWarpVarianceGain(2, useBilinWarp, mvXk1, mvYk1, effTopSigma);
+									const double gTermH1 = (std::max)(0.0, effRetainedGrainVarM) * bandTransfer[2] * (std::max)(0.0, in.psdShape.ForBand(2));
+									bool hAlsoAtten1 = ((std::max)(0.0, cellRefFineE[k][ci] - gTermH1) < warpGainH1 * (std::max)(0.0, cellCurFineE[ci] - gTermH1));
+									if (cfg_.enableAsymmetricBlindC && !hAlsoAtten1 && cm.ownSampleCount > 0)
+									{
+										const double qMarginH1 = effBlurNoiseM * bandTransfer[2] * csValM * csValM;
+										hAlsoAtten1 = (((cellRefFineE[k][ci] - warpGainH1 * cellCurFineE[ci]) - cellOwnDiagH[ci][k]) <= qMarginH1);
+									}
+									const double nEffOwn1 = EffectiveSamplesForBand(
+										1, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
+									const bool ownBlurM = hAlsoAtten1 && IsRefSpatiallyBlurrier(
+										cellCurMidE[ci], cellRefMidE[k][ci], cm.ownCkk[k], grainTermM, quantMarginM, nEffOwn1, warpGainM1);
+									mergedOwnBlurM[blurIdx] = ownBlurM ? 1u : 0u;
+									bool poolBlurM = false;
+									if (!ownBlurM && hAlsoAtten1 && cfg_.enableAsymmetricBlindC && cm.ownSampleCount > 0 && cm.sampleCount > cm.ownSampleCount)
+									{
+										const double nEffPool1 = EffectiveSamplesForBand(1, static_cast<double>(cm.sampleCount));
+										poolBlurM = IsRefSpatiallyBlurrier(
+											cm.poolCurE, cm.poolRefE[k], cm.C[k][k], grainTermM, quantMarginM, nEffPool1, warpGainM1);
+										mergedPoolBlurM[blurIdx] = poolBlurM ? 1u : 0u;
+									}
+									baseBlurrierM = ownBlurM || poolBlurM;
 								}
 							}
 							else if (b == 2)
 							{
-								baseBlurrierM = cellMoments[1][ci].blurrierRef[k];
+								const size_t blurIdx = ci * static_cast<size_t>(K) + static_cast<size_t>(k);
+								baseBlurrierM = (mergedOwnBlurM[blurIdx] != 0u) || (mergedPoolBlurM[blurIdx] != 0u);
+							}
+							else
+							{
+								baseBlurrierM = (mergedOwnBlurM[ci * static_cast<size_t>(K) + static_cast<size_t>(k)] != 0u);
 							}
 							const int partner = ((ciMask & (1 << k)) != 0) ? findIndependentA1PartnerMasked(k, ciMask) : -1;
 							const bool hasIndepM = (partner >= 0) && !refsCollinearM(cm.C[k][k], cm.C[partner][partner], cm.C[k][partner]);
@@ -3012,6 +3042,7 @@ namespace TdV2
 				double cellDebandQuantStep = 0.0;
 				double cellDpbVoterGate = 1.0;
 				bool refBlurrierM[kMaxBlendRefs] = {};
+				bool refBlurrierPoolM[kMaxBlendRefs] = {};
 				const double grainGate2b =
 					SmoothstepC1(2.0 * baseQuantVar, 4.0 * baseQuantVar, cellOwnGrainVar + cellRetainedGrainVar);
 				const double effRetainedGrainVar2b = cellRetainedGrainVar * grainGate2b;
@@ -3047,7 +3078,7 @@ namespace TdV2
 								if (!refBlurrierM[k] && hAlsoAtten && cfg_.enableAsymmetricBlindC && cmM.ownSampleCount > 0 && cmM.sampleCount > cmM.ownSampleCount)
 								{
 									const double nEffPoolM = EffectiveSamplesForBand(1, static_cast<double>(cmM.sampleCount));
-									refBlurrierM[k] = IsRefSpatiallyBlurrier(
+									refBlurrierPoolM[k] = IsRefSpatiallyBlurrier(
 										cmM.poolCurE, cmM.poolRefE[k], cmM.C[k][k], gTermM, qMarginM, nEffPoolM, warpGainM);
 								}
 							}
@@ -3140,7 +3171,7 @@ namespace TdV2
 					// occluded, barred, voter-vetoed, or rack-focus-mismatched refs NEVER distort C^-1 or steal simplex budget!
 					bool refBlurrierBand[kMaxBlendRefs] = {};
 					for (int k = 0; k < K; ++k)
-						refBlurrierBand[k] = refBlurrierM[k];
+						refBlurrierBand[k] = refBlurrierM[k] || (b >= 1 && refBlurrierPoolM[k]);
 					if (cfg_.enableAsymmetricBlindC && b == 2 && cfg_.estimator != VarianceEstimator::A2_RoundingCells)
 					{
 						const double gTermH2b = (std::max)(0.0, effRetainedGrainVar2b) * bandTransfer[2] * in.psdShape.ForBand(2);
@@ -3357,10 +3388,9 @@ namespace TdV2
 							}
 						}
 
-						const bool blurrierZero = (b >= 1) && refBlurrierBand[k];
-						if (!refs[k].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && blurrierZero)
+						if (!refs[k].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && refBlurrierBand[k])
 							cA1 = 0.0;
-						const double effBetaBiPred = (refs[k].isExactCopy || blurrierZero) ? 0.0 : cm.cIvBetaBiPred[k];
+						const double effBetaBiPred = (refs[k].isExactCopy || refBlurrierBand[k]) ? 0.0 : cm.cIvBetaBiPred[k];
 						if (cfg_.enableAsymmetricBlindC)
 						{
 							// M1B Candidate C: lift strictly toward own-cell bi-pred/deficit c_own,k (pre-EB).

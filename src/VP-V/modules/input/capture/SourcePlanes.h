@@ -48,6 +48,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -641,7 +642,6 @@ namespace Vpv
 		private:
 			void SyncReserve(const void* host, uint64_t wantReserve, Skeleton::IExternalDemand* demand = nullptr)
 			{
-				uint64_t target = 0;
 				{
 					std::lock_guard<std::mutex> lock(reserveMutex_);
 					bool found = false;
@@ -659,27 +659,57 @@ namespace Vpv
 					for (size_t i = hostReserves_.size(); i-- > 0;)
 						if (hostReserves_[i].second == 0)
 							hostReserves_.erase(hostReserves_.begin() + static_cast<std::ptrdiff_t>(i));
-					for (const auto& kv : hostReserves_)
-						if (kv.second > target)
-							target = kv.second;
-					if (!registered_.load(std::memory_order_acquire))
-						return;
-					if (target == configuredReserve_)
-						return;
 				}
-				if (demand == nullptr)
-					demand = demand_ != nullptr ? demand_
-						: static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
-				if (demand != nullptr)
+				for (;;)
 				{
-					demand->ReplaceOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill(target));
-					std::lock_guard<std::mutex> lock(reserveMutex_);
-					configuredReserve_ = target;
+					uint64_t target = 0;
+					{
+						std::unique_lock<std::mutex> lock(reserveMutex_);
+						if (!registered_.load(std::memory_order_acquire))
+							return;
+						if (syncInFlight_)
+						{
+							syncCv_.wait(lock, [this]() { return !syncInFlight_; });
+							continue;
+						}
+						for (const auto& kv : hostReserves_)
+							if (kv.second > target)
+								target = kv.second;
+						if (target == configuredReserve_)
+							return;
+						syncInFlight_ = true;
+					}
+					if (demand == nullptr)
+						demand = demand_ != nullptr ? demand_
+							: static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
+					bool replaced = false;
+					if (demand != nullptr)
+					{
+						demand->ReplaceOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill(target));
+						replaced = true;
+					}
+					bool moreWork = false;
+					{
+						std::lock_guard<std::mutex> lock(reserveMutex_);
+						if (replaced)
+							configuredReserve_ = target;
+						syncInFlight_ = false;
+						uint64_t latestTarget = 0;
+						for (const auto& kv : hostReserves_)
+							if (kv.second > latestTarget)
+								latestTarget = kv.second;
+						moreWork = replaced && (latestTarget != configuredReserve_);
+					}
+					syncCv_.notify_all();
+					if (!moreWork)
+						return;
 				}
 			}
 			std::atomic<bool> registered_{ false };
 			Skeleton::IExternalDemand* demand_ = nullptr;
 			std::mutex reserveMutex_;
+			std::condition_variable syncCv_;
+			bool syncInFlight_ = false;
 			std::vector<std::pair<const void*, uint64_t>> hostReserves_;
 			uint64_t configuredReserve_ = 0;
 		};

@@ -279,16 +279,16 @@ bool VpvHostAccess::RendererState::GetModuleStatus(
 						sa.statusU7Cuts.load(std::memory_order_relaxed), sa.statusUnanswered.load(std::memory_order_relaxed)).c_str());
 					lines.sceneCuts.Set(true, sceneCuts.GetString());
 				}
+				std::vector<std::string> extensionLines;
+				RendererExtension::CollectStatusLines(
+					RendererExtension::StatusKind::Lines, impl.get(), extensionLines);
+				VpStatusText::SetExtensionLines(
+					lines,
+					extensionLines,
+					[](const std::string& s) {
+						return std::wstring(CString(s.c_str()).GetString());
+					});
 			}
-			std::vector<std::string> extensionLines;
-			RendererExtension::CollectStatusLines(
-				RendererExtension::StatusKind::Lines, impl.get(), extensionLines);
-			VpStatusText::SetExtensionLines(
-				lines,
-				extensionLines,
-				[](const std::string& s) {
-					return std::wstring(CString(s.c_str()).GetString());
-				});
 		},
 		text);
 	status = text.c_str();

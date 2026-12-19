@@ -1029,14 +1029,11 @@ namespace EntranceSegment
 	bool Segment::StoreOwned(uint64_t sequence, uint64_t key, Role role, const pl_frame& raw, const pl_frame& result)
 	{
 		const bool isIdentity = SamePlanes(raw, result);
-		if (!isIdentity)
+		const pl_gpu gpu = host.Gpu();
+		if (entranceRingOwnerGpu && entranceRingOwnerGpu != gpu)
 		{
-			const pl_gpu gpu = host.Gpu();
-			if (entranceRingOwnerGpu && entranceRingOwnerGpu != gpu)
-			{
-				// SCO-S-3: ring textures belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
-				ReleaseRing(nullptr);
-			}
+			// SCO-S-3: ring textures belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
+			ReleaseRing(nullptr);
 		}
 		OwnedEntrance& entry = entranceRing.Claim(sequence, key, role);
 		entry.identity = isIdentity;

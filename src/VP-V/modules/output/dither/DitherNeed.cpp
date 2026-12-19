@@ -127,10 +127,16 @@ namespace DitherNeed
 									const int i1 = (std::min)((std::max)(x0 + 1, 0), a.grid.gw - 1);
 									const int j0 = (std::min)((std::max)(y0, 0), a.grid.gh - 1);
 									const int j1 = (std::min)((std::max)(y0 + 1, 0), a.grid.gh - 1);
-									const T v00 = prevState[static_cast<size_t>(j0) * a.grid.gw + i0];
-									const T v10 = prevState[static_cast<size_t>(j0) * a.grid.gw + i1];
-									const T v01 = prevState[static_cast<size_t>(j1) * a.grid.gw + i0];
-									const T v11 = prevState[static_cast<size_t>(j1) * a.grid.gw + i1];
+									const size_t srcIdx = static_cast<size_t>(sy) * a.grid.gw + sx;
+									const T fallback = prevState[srcIdx];
+									auto tapPrev = [&](int tx, int ty) -> T {
+										const size_t idx = static_cast<size_t>(ty) * a.grid.gw + tx;
+										return blocks[idx].inPicture ? prevState[idx] : fallback;
+									};
+									const T v00 = tapPrev(i0, j0);
+									const T v10 = tapPrev(i1, j0);
+									const T v01 = tapPrev(i0, j1);
+									const T v11 = tapPrev(i1, j1);
 									const T top = v00 + (v10 - v00) * fx;
 									const T bot = v01 + (v11 - v01) * fx;
 									prev = top + (bot - top) * fy;

@@ -6,6 +6,7 @@
 
 #include "CameraDump.h"
 #include "CameraLabelFill.h"
+#include "CameraLabelsOwnerFill.h"
 #include "CameraLabelProducer.h"
 #include "CameraLane.h"
 #include "CameraLinkCore.h"
@@ -947,36 +948,21 @@ namespace Vpv
 				Skeleton::IExternalDemand* ownerDemand = st.demand ? st.demand : Skeleton::Demand();
 				if (ownerDemand)
 				{
-					VpSkeleton::OwnerFill fill;
-					fill.view = true;
-					fill.frameScoped = true;
-					fill.renderThreadOnly = true;
 					CameraExtension* ext = this;
-					fill.fill = [ext](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) -> bool {
-						if (!req.host)
-						{
-							out.declineReason = "camera labels unavailable";
-							return false;
-						}
-						CameraLink::CameraLinkCore* core = ext->CoreOf(req.host);
-						if (!core)
-						{
-							out.declineReason = "camera labels unavailable";
-							return false;
-						}
-						CameraLink::CameraLabelsView view;
-						if (!core->LabelsFor(req.seq, CameraLink::CameraConsumer::OcclusionFiller, view) ||
-							!view.available || view.tex == nullptr)
-						{
-							out.declineReason = "camera labels unavailable";
-							return false;
-						}
-						out.gpu.resource = const_cast<void*>(static_cast<const void*>(view.tex));
-						out.gpu.width = static_cast<uint32_t>(view.gridW);
-						out.gpu.height = static_cast<uint32_t>(view.gridH);
-						out.gpu.bytes = 0;
-						return true;
-					};
+					VpSkeleton::OwnerFill fill = MakeCameraLabelsGpuOwnerFill(
+						[ext](const void* reqHost, uint64_t seq, void*& resOut, uint32_t& wOut, uint32_t& hOut) -> bool {
+							CameraLink::CameraLinkCore* core = ext->CoreOf(reqHost);
+							if (!core)
+								return false;
+							CameraLink::CameraLabelsView view;
+							if (!core->LabelsFor(seq, CameraLink::CameraConsumer::OcclusionFiller, view) ||
+								!view.available || view.tex == nullptr)
+								return false;
+							resOut = const_cast<void*>(static_cast<const void*>(view.tex));
+							wOut = static_cast<uint32_t>(view.gridW);
+							hOut = static_cast<uint32_t>(view.gridH);
+							return true;
+						});
 					ownerDemand->ReplaceOwnerFill(VpSkeleton::kP8CameraLabels, VpSkeleton::AcquireForm::Gpu,
 						VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP8CameraLabels), std::move(fill));
 					st.p8OwnerFillRegistered = true;

@@ -476,9 +476,9 @@ if (t.x < ts.x && t.y < ts.y) {
             //   (qBest * denomEff) / (N * calD + sig_floor) over [EXCESS, EXCESS + SIG_LO] (existing contract
             //   constants), so white grain over mid-band texture (ratio >> EXCESS + SIG_LO) leaves BOTH sN.x
             //   and sN.y untouched at their exact white Parseval shares. Inside the grain-dominated regime,
-            //   sn2Target floors at qE2 weighted by smoothstep(0.0, 1.0, tSoft) so DCT dead-zoning of
-            //   soft grain on defocused regions cannot leak T2 > SIG_LO*(sN.y+sig_floor) while leaving
-            //   zero/white-grain coded texture unattenuated (tSoft == 0 at f2 <= WHITE_W2).
+            //   sn2Target floors at qE2 so DCT dead-zoning of soft grain on defocused regions cannot
+            //   leak T2 > SIG_LO*(sN.y+sig_floor); gDom already gates off on texture-dominated tiles
+            //   and qE2 == sN.y on pure white grain (preserving exact C0 continuity at f2 == WHITE_W2).
             // - g2_local only sets the low-band change tolerance (never sN/T2/w), so it keeps the continuous
             //   Parseval partition (gtN * calD / denomEff) * f2 without false tile restarts on structured contrast drops.
             float tSoft = max(0.0, (f2 - WHITE_W2) / max(1.0 - WHITE_W2, 1e-6));
@@ -493,7 +493,7 @@ if (t.x < ts.x && t.y < ts.y) {
                 float sNTotal = sNSum / WHITE_SUM;
                 float gDom = 1.0 - smoothstep(EXCESS, EXCESS + SIG_LO, (qBest * denomEff) / max(sNTotal * calD + sig_floor, 1e-30));
                 float sn1Target = min(sN.x, (sNTotal * calD / denomEff) * f1);
-                float sn2Target = max(sN.y, max((sNTotal * calD / denomEff) * f2, qE2 * smoothstep(0.0, 1.0, tSoft)));
+                float sn2Target = max(sN.y, max((sNTotal * calD / denomEff) * f2, qE2));
                 sN.x = mix(sN.x, sn1Target, gDom);
                 sN.y = mix(sN.y, sn2Target, gDom);
             }

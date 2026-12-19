@@ -189,6 +189,9 @@ bool rtLmOnly = (u_realtime_lm_only > 0.5);
 bool refBlurrierM0 = false;
 bool refBlurrierM1 = false;
 bool refBlurrierM2 = false;
+bool refBlurrierPoolM0 = false;
+bool refBlurrierPoolM1 = false;
+bool refBlurrierPoolM2 = false;
 bool hAttM0 = false;
 bool hAttM1 = false;
 bool hAttM2 = false;
@@ -568,11 +571,11 @@ for (int b = 0; b < 3; ++b)
             float qMarginMP = effBlurNoiseMPool * TD_GAIN_MID * cellStepScaleSq;
             float nEffPoolM = td_effective_samples_for_band(1, nPool);
             if (K > 0 && !refBlurrierM0 && hAttM0 && !td_is_exact_copy(0) && texelFetch(motion_gate, ivec2(cell.x, cell.y), 0).y > 0.0)
-                refBlurrierM0 = td_ref_spatially_blurrier(poolCurE, poolRefE.x, C[0][0], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, refMv[0]));
+                refBlurrierPoolM0 = td_ref_spatially_blurrier(poolCurE, poolRefE.x, C[0][0], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, refMv[0]));
             if (K > 1 && !refBlurrierM1 && hAttM1 && !td_is_exact_copy(1) && texelFetch(motion_gate, ivec2(TD_CW + cell.x, cell.y), 0).y > 0.0)
-                refBlurrierM1 = td_ref_spatially_blurrier(poolCurE, poolRefE.y, C[1][1], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, refMv[1]));
+                refBlurrierPoolM1 = td_ref_spatially_blurrier(poolCurE, poolRefE.y, C[1][1], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, refMv[1]));
             if (K > 2 && !refBlurrierM2 && hAttM2 && !td_is_exact_copy(2) && texelFetch(motion_gate, ivec2(2 * TD_CW + cell.x, cell.y), 0).y > 0.0)
-                refBlurrierM2 = td_ref_spatially_blurrier(poolCurE, poolRefE.z, C[2][2], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, refMv[2]));
+                refBlurrierPoolM2 = td_ref_spatially_blurrier(poolCurE, poolRefE.z, C[2][2], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, refMv[2]));
         }
         bool anyEbValid = ebValid;
         float voterEbPriorU = ebValid ? max(0.0, ebInfo.x) : 0.0;
@@ -676,9 +679,9 @@ for (int b = 0; b < 3; ++b)
 
         float cVec[3];
         cVec[0] = 0.0; cVec[1] = 0.0; cVec[2] = 0.0;
-        bool blurBand0 = refBlurrierM0;
-        bool blurBand1 = refBlurrierM1;
-        bool blurBand2 = refBlurrierM2;
+        bool blurBand0 = refBlurrierM0 || (b >= 1 && refBlurrierPoolM0);
+        bool blurBand1 = refBlurrierM1 || (b >= 1 && refBlurrierPoolM1);
+        bool blurBand2 = refBlurrierM2 || (b >= 1 && refBlurrierPoolM2);
         for (int k = 0; k < K; ++k)
         {
             if ((cellActMask & (1 << k)) == 0)
@@ -703,7 +706,7 @@ for (int b = 0; b < 3; ++b)
             float qMarginK = effBlurNoiseK * bGain * cellStepScaleSq;
             float cleanCurEK = 0.0;
             float cleanRefEK = 0.0;
-            bool blurrierK = (b >= 1) && ((k == 0) ? refBlurrierM0 : ((k == 1) ? refBlurrierM1 : refBlurrierM2));
+            bool blurrierK = (k == 0) ? blurBand0 : ((k == 1) ? blurBand1 : blurBand2);
             if (b >= 1)
             {
                 float curBandEK = (b == 1) ? curMVar : curHVar;

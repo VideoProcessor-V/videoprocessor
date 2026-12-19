@@ -171,6 +171,7 @@ private:
 	CComPtr<ID3D11Fence> readerReleasedFence;                        // upload device side (read by Upload)
 	CComPtr<ID3D11Fence> readerReleasedFenceR, readerUploadedFenceR; // opened on the reader device
 	uint64_t nextReaderValue = 0;
+	bool readerDetaching = false;   // true during unlocked detach wait so concurrent reader calls cannot race
 	// IN-A-09: a detach whose bounded wait ran out keeps the reader's "released" fence alive here, and every slot's
 	// readerReleaseValue at the final value, so SlotReusable holds the slots until the reader's GPU work completes.
 	CComPtr<ID3D11Fence> timedOutFence;

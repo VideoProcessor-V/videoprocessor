@@ -2192,11 +2192,11 @@ if (inActPx)
         if (!badDSg && dTexSg.x != 0.0)
         {
             curOut = recVSg + (1.0 - sgProj) * dTexSg.x;
-#if TD_CELL_PX > 16
-            // TD_CELL_PX == 16 already scaled outF in Pass 4A (avoid double-scaling).
-            fineDiffSg *= (1.0 - sgProj);
-#endif
         }
+#if TD_CELL_PX > 16
+        // TD_CELL_PX == 16 already scaled outF in Pass 4A (avoid double-scaling).
+        fineDiffSg *= (1.0 - sgProj);
+#endif
     }
 }
 #else

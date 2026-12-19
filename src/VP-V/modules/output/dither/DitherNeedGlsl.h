@@ -55,7 +55,7 @@ float dn_smoothstep(float e0, float e1, float x)
 }
 
 #if defined(DN_HAS_MOTION) || defined(DN_HAS_HOMOGRAPHY)
-float dn_bilerp_prev(vec2 pb)
+float dn_bilerp_prev(vec2 pb, ivec2 src_blk)
 {
     float fx0 = floor(pb.x);
     float fy0 = floor(pb.y);
@@ -67,10 +67,15 @@ float dn_bilerp_prev(vec2 pb)
     int i1 = min(max(x0 + 1, 0), re_grid.x - 1);
     int j0 = min(max(y0, 0), re_grid.y - 1);
     int j1 = min(max(y0 + 1, 0), re_grid.y - 1);
-    float a = texelFetch(dn_prev, ivec2(i0, j0), 0).x;
-    float b = texelFetch(dn_prev, ivec2(i1, j0), 0).x;
-    float c = texelFetch(dn_prev, ivec2(i0, j1), 0).x;
-    float d = texelFetch(dn_prev, ivec2(i1, j1), 0).x;
+    float fallback = texelFetch(dn_prev, src_blk, 0).x;
+    ivec2 t00 = ivec2(i0, j0);
+    ivec2 t10 = ivec2(i1, j0);
+    ivec2 t01 = ivec2(i0, j1);
+    ivec2 t11 = ivec2(i1, j1);
+    float a = ((region_evidence(t00).flags & 1) != 0) ? texelFetch(dn_prev, t00, 0).x : fallback;
+    float b = ((region_evidence(t10).flags & 1) != 0) ? texelFetch(dn_prev, t10, 0).x : fallback;
+    float c = ((region_evidence(t01).flags & 1) != 0) ? texelFetch(dn_prev, t01, 0).x : fallback;
+    float d = ((region_evidence(t11).flags & 1) != 0) ? texelFetch(dn_prev, t11, 0).x : fallback;
     float top = a + (b - a) * fx;
     float bot = c + (d - c) * fx;
     return top + (bot - top) * fy;
@@ -156,7 +161,7 @@ if (blk.x < re_grid.x && blk.y < re_grid.y) {
                     prev_blk.y >= -0.5 && prev_blk.y <= float(re_grid.y) - 0.5) {
                     ivec2 src_blk = clamp(ivec2(floor(prev_blk + vec2(0.5))), ivec2(0), re_grid - ivec2(1));
                     if ((region_evidence(src_blk).flags & 1) != 0)
-                        prev = dn_bilerp_prev(prev_blk);
+                        prev = dn_bilerp_prev(prev_blk, src_blk);
                     else
                         border_reveal = true;
                 } else {

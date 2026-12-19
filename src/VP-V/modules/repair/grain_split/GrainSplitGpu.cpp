@@ -215,7 +215,10 @@ if (blk.x < GS_BW && blk.y < GS_BH) {
                     s += texelFetch(part, ivec2((blk.x * GS_SUB + si) * GS_S + kx - x0 / CH, (blk.y * GS_SUB + sj) * GS_S + ky - y0 / CH), 0);
             c = float(max(0, min(borg.x + x1, GS_AX1) - max(borg.x + x0, GS_AX0)) * max(0, min(borg.y + y1, GS_AY1) - max(borg.y + y0, GS_AY0)));
         }
-        if (((floatBitsToUint(s.x) | floatBitsToUint(s.y) | floatBitsToUint(s.z) | floatBitsToUint(s.w)) & 0x7f800000u) == 0x7f800000u) badBlock = true;
+        if ((floatBitsToUint(s.x) & 0x7f800000u) == 0x7f800000u ||
+            (floatBitsToUint(s.y) & 0x7f800000u) == 0x7f800000u ||
+            (floatBitsToUint(s.z) & 0x7f800000u) == 0x7f800000u ||
+            (floatBitsToUint(s.w) & 0x7f800000u) == 0x7f800000u) badBlock = true;
         if (c > 0.0) { e[n] = s.x / c; n++; }
         tot += s;
         cnt += c;
@@ -1153,7 +1156,10 @@ vec4 gs_reduce_part(sampler2D p_tex, ivec2 blk)
                     s += texelFetch(p_tex, ivec2((blk.x * GS_SUB + si) * GS_S + kx - x0 / CH, (blk.y * GS_SUB + sj) * GS_S + ky - y0 / CH), 0);
             c = float(max(0, min(borg.x + x1, GS_AX1) - max(borg.x + x0, GS_AX0)) * max(0, min(borg.y + y1, GS_AY1) - max(borg.y + y0, GS_AY0)));
         }
-        if (((floatBitsToUint(s.x) | floatBitsToUint(s.y) | floatBitsToUint(s.z) | floatBitsToUint(s.w)) & 0x7f800000u) == 0x7f800000u) badBlock = true;
+        if ((floatBitsToUint(s.x) & 0x7f800000u) == 0x7f800000u ||
+            (floatBitsToUint(s.y) & 0x7f800000u) == 0x7f800000u ||
+            (floatBitsToUint(s.z) & 0x7f800000u) == 0x7f800000u ||
+            (floatBitsToUint(s.w) & 0x7f800000u) == 0x7f800000u) badBlock = true;
         if (c > 0.0) { e[n] = s.x / c; n++; }
         tot += s;
         cnt += c;

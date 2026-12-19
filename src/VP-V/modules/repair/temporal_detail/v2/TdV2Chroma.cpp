@@ -2363,6 +2363,7 @@ namespace TdV2
 						const double effLowGrainVar2a = cellEffLowGrainVar[cIdx];
 
 						bool refBlurrierM2a[kMaxBlendRefs] = {};
+						bool refBlurrierPoolM2a[kMaxBlendRefs] = {};
 						double ownCM2a[kMaxBlendRefs][kMaxBlendRefs] = {};
 						bool hasOwnCM2a = false;
 						constexpr int kBandOrderCh2a[3] = { 1, 2, 0 };
@@ -2600,7 +2601,7 @@ namespace TdV2
 									const double qMarginC = effBlurNoiseC * bandTransfer[b] * csValC * csValC;
 									double cleanCurEC = 0.0;
 									double cleanRefEC = 0.0;
-									bool blurrierC = refBlurrierM2a[k];
+									bool blurrierC = refBlurrierM2a[k] || (b >= 1 && refBlurrierPoolM2a[k]);
 									const bool useBilinCh2a = (cfg_.preset == Preset::RealTime) && cfg_.enableBilinearHardwareWarp && !cfg_.enableBicubicRealTimeWarp;
 									const double mvXkC2a = (cIdx < refs[static_cast<size_t>(k)].motionVx.size())
 										? (refs[static_cast<size_t>(k)].motionVx[cIdx] / static_cast<double>((std::max)(1, cSubX))) : 0.0;
@@ -2621,16 +2622,20 @@ namespace TdV2
 										}
 										const double nEffOwnC = EffectiveSamplesForBand(
 											1, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
-										blurrierC = hAlsoAttenC && IsRefSpatiallyBlurrier(
+										const bool ownBlurC = hAlsoAttenC && IsRefSpatiallyBlurrier(
 											cellCurMidE[cIdx], cellRefMidE[k][cIdx], cm.ownCkk[ai], gTerm, qMarginC, nEffOwnC, warpGainMC2a);
+										if (ownBlurC)
+											refBlurrierM2a[k] = true;
+										blurrierC = ownBlurC;
 										if (!blurrierC && hAlsoAttenC && cfg_.enableAsymmetricBlindC && cm.ownSampleCount > 0 && cm.sampleCount > cm.ownSampleCount)
 										{
 											const double nEffPoolC = EffectiveSamplesForBand(1, static_cast<double>(cm.sampleCount));
-											blurrierC = IsRefSpatiallyBlurrier(
+											const bool poolBlurC = IsRefSpatiallyBlurrier(
 												cm.poolCurE, cm.poolRefE[ai], cm.C[ai][ai], gTerm, qMarginC, nEffPoolC, warpGainMC2a);
+											if (poolBlurC)
+												refBlurrierPoolM2a[k] = true;
+											blurrierC = poolBlurC;
 										}
-										if (blurrierC)
-											refBlurrierM2a[k] = true;
 									}
 									else if (b == 2)
 									{
@@ -2991,6 +2996,7 @@ namespace TdV2
 					const double effLowGrainVar2b = EffectiveLowBandBaseGrainVar(
 						cellGrainVar, cellOwnGrainVar, bandTransfer[0], grainGate2b, splitActive);
 					bool refBlurrierM[kMaxBlendRefs] = {};
+					bool refBlurrierPoolM[kMaxBlendRefs] = {};
 					const double effBlurNoiseC2b = (std::max)(2.0 * baseQuantVarC, a2Stats.valid ? (std::max)(0.0, a2Stats.totalVar) : 0.0);
 					{
 						const ChromaCellBandMom& cmM = cellMom[1][cIdx];
@@ -3025,7 +3031,7 @@ namespace TdV2
 									if (!refBlurrierM[k] && hAlsoAtten && cfg_.enableAsymmetricBlindC && cmM.ownSampleCount > 0 && cmM.sampleCount > cmM.ownSampleCount)
 									{
 										const double nEffPoolM = EffectiveSamplesForBand(1, static_cast<double>(cmM.sampleCount));
-										refBlurrierM[k] = IsRefSpatiallyBlurrier(
+										refBlurrierPoolM[k] = IsRefSpatiallyBlurrier(
 											cmM.poolCurE, cmM.poolRefE[ai], cmM.C[ai][ai], gTermM, qMarginM, nEffPoolM, warpGainMC);
 									}
 								}
@@ -3044,7 +3050,7 @@ namespace TdV2
 						const double psdScale = in.psdShape.ForBand(b);
 						bool refBlurrierBand[kMaxBlendRefs] = {};
 						for (int k = 0; k < K; ++k)
-							refBlurrierBand[k] = refBlurrierM[k];
+							refBlurrierBand[k] = refBlurrierM[k] || (b >= 1 && refBlurrierPoolM[k]);
 						if (cfg_.enableAsymmetricBlindC && b == 2 && cfg_.estimator != VarianceEstimator::A2_RoundingCells)
 						{
 							const double gTermH2b = (std::max)(0.0, effGrainVar2b) * bandTransfer[2] * (std::max)(0.0, psdScale);
@@ -3201,10 +3207,9 @@ namespace TdV2
 									cA1 = (std::min)(cA1, excess > 0.0 ? excess : 0.0);
 								}
 							}
-							const bool blurrierZero = (b >= 1) && refBlurrierBand[k];
-							if (!refs[static_cast<size_t>(k)].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && blurrierZero)
+							if (!refs[static_cast<size_t>(k)].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && refBlurrierBand[k])
 								cA1 = 0.0;
-							const double effBetaCh = (refs[static_cast<size_t>(k)].isExactCopy || blurrierZero) ? 0.0 : cm.cIvBetaBiPred[ai];
+							const double effBetaCh = (refs[static_cast<size_t>(k)].isExactCopy || refBlurrierBand[k]) ? 0.0 : cm.cIvBetaBiPred[ai];
 							if (cfg_.enableAsymmetricBlindC)
 							{
 								const double cOwnCh = (partner >= 0) ? cm.cIvClipped[ai] : cA1;

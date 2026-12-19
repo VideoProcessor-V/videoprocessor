@@ -755,6 +755,11 @@ void EarlyUpload::DetachReaderUnderLifecycle()
 			ctx = readerContext;
 			fenceR = readerReleasedFenceR;
 			fence = readerReleasedFence;
+			readerDetaching = true;
+			timedOutFence = fence;
+			timedOutValue = waitValue;
+			for (Entry& e : entries)
+				e.readerReleaseValue = waitValue;
 			ctx->Signal(fenceR, waitValue);
 			ctx->Flush();
 		}
@@ -780,10 +785,16 @@ void EarlyUpload::DetachReaderUnderLifecycle()
 			++stats.readerDetachTimeouts;
 			// IN-A-09: the reader's GPU work may still read the slots: keep them busy until the fence reaches
 			// `waitValue` (the final release was queued after everything the reader submitted).
-			timedOutFence = readerReleasedFence;
+			timedOutFence = fence;
 			timedOutValue = waitValue;
 		}
+		else
+		{
+			timedOutFence.Release();
+			timedOutValue = 0;
+		}
 	}
+	readerDetaching = false;
 	for (Entry& e : entries)
 	{
 		e.readerTex.Release();
@@ -801,13 +812,13 @@ void EarlyUpload::DetachReaderUnderLifecycle()
 bool EarlyUpload::HasReader() const
 {
 	std::lock_guard<std::mutex> guard(lock);
-	return readerDevice != nullptr;
+	return readerDevice != nullptr && !readerDetaching;
 }
 
 ID3D11Texture2D* EarlyUpload::AcquireReaderImplLocked(Slot& slot)
 {
 	if (!ready.load(std::memory_order_acquire) || slot.pool != poolId.load(std::memory_order_acquire) ||
-		!readerDevice || static_cast<size_t>(slot.index) >= entries.size())
+		!readerDevice || readerDetaching || static_cast<size_t>(slot.index) >= entries.size())
 		return nullptr;
 	// The reader's opened copies of freed slots go (they keep the shared memory alive), as in Acquire.
 	for (Entry& stale : entries)
@@ -854,7 +865,7 @@ void EarlyUpload::UsedReader(Slot& slot)
 		return;
 	std::lock_guard<std::mutex> guard(lock);
 	if (!ready.load(std::memory_order_acquire) || slot.pool != poolId.load(std::memory_order_acquire) ||
-		!readerContext || !readerReleasedFenceR || static_cast<size_t>(slot.index) >= entries.size())
+		!readerContext || !readerReleasedFenceR || readerDetaching || static_cast<size_t>(slot.index) >= entries.size())
 		return;
 	const uint64_t value = ++nextReaderValue;
 	readerContext->Signal(readerReleasedFenceR, value);

@@ -518,7 +518,7 @@ PublishedSlotView SlotSet::PublishedViewOf(uint64_t seq) const
         v.reads = pubStamp->reads.load(std::memory_order_relaxed);
         for (size_t i = 0; i < size_t(VpIndicator::kCounterCount); ++i)
             v.honoured.v[i] = pubStamp->v[i].load(std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_acquire);
+        std::atomic_thread_fence(std::memory_order_acq_rel);
         const uint64_t cgenAfter = lane
             ? s.laneCgen.load(std::memory_order_acquire)
             : s.liveCgen.load(std::memory_order_acquire);

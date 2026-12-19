@@ -3276,6 +3276,9 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
     bool refBlurrierM0 = false;
     bool refBlurrierM1 = false;
     bool refBlurrierM2 = false;
+    bool refBlurrierPoolM0 = false;
+    bool refBlurrierPoolM1 = false;
+    bool refBlurrierPoolM2 = false;
     bool hAttEbM0 = false;
     bool hAttEbM1 = false;
     bool hAttEbM2 = false;
@@ -3564,7 +3567,10 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                         }
                         float cleanCurE = 0.0;
                         float cleanRefE = 0.0;
-                        bool blurrierEb = (b >= 1) && ((k == 0) ? refBlurrierM0 : ((k == 1) ? refBlurrierM1 : refBlurrierM2));
+                        bool blurrierEb = (k == 0)
+                            ? (refBlurrierM0 || (b >= 1 && refBlurrierPoolM0))
+                            : ((k == 1) ? (refBlurrierM1 || (b >= 1 && refBlurrierPoolM1))
+                                        : (refBlurrierM2 || (b >= 1 && refBlurrierPoolM2)));
                         if (b == 1)
                         {
                             float refBandE = (k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z);
@@ -3583,9 +3589,9 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                                     blurrierEb = td_ref_spatially_blurrier(poolCurE, poolRefEK, C[k][k], gTerm, qMarginChEb, nEffPoolEb, wgMEbPool);
                                     if (blurrierEb)
                                     {
-                                        if (k == 0) refBlurrierM0 = true;
-                                        else if (k == 1) refBlurrierM1 = true;
-                                        else refBlurrierM2 = true;
+                                        if (k == 0) refBlurrierPoolM0 = true;
+                                        else if (k == 1) refBlurrierPoolM1 = true;
+                                        else refBlurrierPoolM2 = true;
                                     }
                                 }
                             }

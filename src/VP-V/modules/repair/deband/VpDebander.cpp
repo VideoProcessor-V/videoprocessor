@@ -512,7 +512,9 @@ if (p.x < sz.x && p.y < sz.y) {
     vec4 outPix = mix(c, avg, w);
 #endif
 #endif
-    if (((floatBitsToUint(outPix.x) | floatBitsToUint(outPix.y) | floatBitsToUint(outPix.z)) & 0x7f800000u) == 0x7f800000u)
+    if ((floatBitsToUint(outPix.x) & 0x7f800000u) == 0x7f800000u ||
+        (floatBitsToUint(outPix.y) & 0x7f800000u) == 0x7f800000u ||
+        (floatBitsToUint(outPix.z) & 0x7f800000u) == 0x7f800000u)
         outPix = c;
     imageStore(dst, p, outPix);
     if (write_w != 0)
