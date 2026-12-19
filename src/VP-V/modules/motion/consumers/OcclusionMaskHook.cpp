@@ -31,7 +31,7 @@ float nls_radius(float radius, float scale, float protect)
     }
     if (radius <= protect)
         return radius * scale;
-    float span = 1.0 - protect;
+    float span = max(1.0 - protect, 1e-6);
     float t = clamp((radius - protect) / span, 0.0, 1.0);
     float t2 = t * t;
     float t3 = t2 * t;

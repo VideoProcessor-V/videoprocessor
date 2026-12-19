@@ -143,11 +143,27 @@ for (int t = 0; t < u_taps; ++t) {
         hi = max(hi, v);
     }
 }
-if (u_antiring > 0.0 && u_near0 >= 0) {
+bool sp_bad = ((floatBitsToUint(acc.x) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(acc.y) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(acc.z) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(acc.w) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(lo.x) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(lo.y) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(lo.z) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(lo.w) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(hi.x) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(hi.y) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(hi.z) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(hi.w) & 0x7fffffffu) >= 0x7f800000u);
+if (u_antiring > 0.0 && u_near0 >= 0 && !sp_bad) {
     vec4 sl = vec4(max(u_slack, 0.0));
     acc = mix(acc, clamp(acc, lo - sl, hi + sl), u_antiring);
 }
-color = acc;
+color = vec4(
+    ((floatBitsToUint(acc.x) & 0x7fffffffu) >= 0x7f800000u) ? 0.0 : acc.x,
+    ((floatBitsToUint(acc.y) & 0x7fffffffu) >= 0x7f800000u) ? 0.0 : acc.y,
+    ((floatBitsToUint(acc.z) & 0x7fffffffu) >= 0x7f800000u) ? 0.0 : acc.z,
+    ((floatBitsToUint(acc.w) & 0x7fffffffu) >= 0x7f800000u) ? 0.0 : acc.w);
 )GLSL";
 
 		bool IsIntegerUnitAxis(float a0, float a1, int dim)
@@ -302,11 +318,27 @@ for (int t = 0; t < 64; ++t) {
 }
 if (abs(wsum) > 1e-12)
     acc /= wsum;
-if (u_antiring > 0.0 && have_near) {
+bool sp_bad = ((floatBitsToUint(acc.x) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(acc.y) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(acc.z) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(acc.w) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(lo.x) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(lo.y) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(lo.z) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(lo.w) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(hi.x) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(hi.y) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(hi.z) & 0x7fffffffu) >= 0x7f800000u) ||
+              ((floatBitsToUint(hi.w) & 0x7fffffffu) >= 0x7f800000u);
+if (u_antiring > 0.0 && have_near && !sp_bad) {
     vec4 sl = vec4(max(u_slack, 0.0));
     acc = mix(acc, clamp(acc, lo - sl, hi + sl), u_antiring);
 }
-color = acc;
+color = vec4(
+    ((floatBitsToUint(acc.x) & 0x7fffffffu) >= 0x7f800000u) ? 0.0 : acc.x,
+    ((floatBitsToUint(acc.y) & 0x7fffffffu) >= 0x7f800000u) ? 0.0 : acc.y,
+    ((floatBitsToUint(acc.z) & 0x7fffffffu) >= 0x7f800000u) ? 0.0 : acc.z,
+    ((floatBitsToUint(acc.w) & 0x7fffffffu) >= 0x7f800000u) ? 0.0 : acc.w);
 )GLSL";
 
 		bool MapPhysicsOrthoKernel(const ScalerKernels::Spec& spec, int& kindOut, float& radiusOut, float& bOut, float& cOut)

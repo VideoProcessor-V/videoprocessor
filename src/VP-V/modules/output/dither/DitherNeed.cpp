@@ -112,20 +112,29 @@ namespace DitherNeed
 							if (pbx >= T(-0.5) && pbx <= T(a.grid.gw) - T(0.5) &&
 								pby >= T(-0.5) && pby <= T(a.grid.gh) - T(0.5))
 							{
-								const T fx0 = std::floor(pbx), fy0 = std::floor(pby);
-								const T fx = pbx - fx0, fy = pby - fy0;
-								const int x0 = static_cast<int>(fx0), y0 = static_cast<int>(fy0);
-								const int i0 = (std::min)((std::max)(x0, 0), a.grid.gw - 1);
-								const int i1 = (std::min)((std::max)(x0 + 1, 0), a.grid.gw - 1);
-								const int j0 = (std::min)((std::max)(y0, 0), a.grid.gh - 1);
-								const int j1 = (std::min)((std::max)(y0 + 1, 0), a.grid.gh - 1);
-								const T v00 = prevState[static_cast<size_t>(j0) * a.grid.gw + i0];
-								const T v10 = prevState[static_cast<size_t>(j0) * a.grid.gw + i1];
-								const T v01 = prevState[static_cast<size_t>(j1) * a.grid.gw + i0];
-								const T v11 = prevState[static_cast<size_t>(j1) * a.grid.gw + i1];
-								const T top = v00 + (v10 - v00) * fx;
-								const T bot = v01 + (v11 - v01) * fx;
-								prev = top + (bot - top) * fy;
+								const int sx = (std::min)((std::max)(static_cast<int>(std::floor(pbx + T(0.5))), 0), a.grid.gw - 1);
+								const int sy = (std::min)((std::max)(static_cast<int>(std::floor(pby + T(0.5))), 0), a.grid.gh - 1);
+								if (!blocks[static_cast<size_t>(sy) * a.grid.gw + sx].inPicture)
+								{
+									borderReveal = true;
+								}
+								else
+								{
+									const T fx0 = std::floor(pbx), fy0 = std::floor(pby);
+									const T fx = pbx - fx0, fy = pby - fy0;
+									const int x0 = static_cast<int>(fx0), y0 = static_cast<int>(fy0);
+									const int i0 = (std::min)((std::max)(x0, 0), a.grid.gw - 1);
+									const int i1 = (std::min)((std::max)(x0 + 1, 0), a.grid.gw - 1);
+									const int j0 = (std::min)((std::max)(y0, 0), a.grid.gh - 1);
+									const int j1 = (std::min)((std::max)(y0 + 1, 0), a.grid.gh - 1);
+									const T v00 = prevState[static_cast<size_t>(j0) * a.grid.gw + i0];
+									const T v10 = prevState[static_cast<size_t>(j0) * a.grid.gw + i1];
+									const T v01 = prevState[static_cast<size_t>(j1) * a.grid.gw + i0];
+									const T v11 = prevState[static_cast<size_t>(j1) * a.grid.gw + i1];
+									const T top = v00 + (v10 - v00) * fx;
+									const T bot = v01 + (v11 - v01) * fx;
+									prev = top + (bot - top) * fy;
+								}
 							}
 							else
 							{

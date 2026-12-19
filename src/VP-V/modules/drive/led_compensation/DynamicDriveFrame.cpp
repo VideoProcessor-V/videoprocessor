@@ -347,16 +347,16 @@ namespace LedDrive
 		// black 16 and white 235 scaled by 2^(n-8) when limited, 0 and 2^n - 1 when full. At 10 bits the
 		// integer-valued doubles give exactly -60/876 and 955/876 (and 0, 1 when full), as above.
 		const SigmaDeltaDomain::Domain outputDomain = SigmaDeltaDomain::FromTarget(target.repr);
-		if (outputDomain.supported)
-		{
-			const SigmaDeltaDomain::CodeLimits codes = SigmaDeltaDomain::Limits(outputDomain.color, outputFullRange);
-			const double whiteCode = codes.White();
-			p.extendedFloor = (codes.min - codes.black) / (whiteCode - codes.black);
-			p.extendedCeiling = (codes.max - codes.black) / (whiteCode - codes.black);
-		}
 		// Unsupported/float depths other than 12-bit fall back to 10-bit span (matching LED compensation.glsl default 876.0).
-		const int spanBits = (outputDomain.supported || outputDomain.color == 12) ? outputDomain.color : 10;
+		const bool exactDomain = outputDomain.supported || outputDomain.color == 12;
+		const int spanBits = exactDomain ? outputDomain.color : 10;
 		const SigmaDeltaDomain::CodeLimits spanCodes = SigmaDeltaDomain::Limits(spanBits, outputFullRange);
+		if (exactDomain)
+		{
+			const double whiteCode = spanCodes.White();
+			p.extendedFloor = (spanCodes.min - spanCodes.black) / (whiteCode - spanCodes.black);
+			p.extendedCeiling = (spanCodes.max - spanCodes.black) / (whiteCode - spanCodes.black);
+		}
 		p.codeSpan = (std::max)(spanCodes.White() - spanCodes.Black(), 2.0);
 		p.lumaKr = LumaCoeff::kBt709Kr;
 		p.lumaKb = LumaCoeff::kBt709Kb;

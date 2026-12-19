@@ -33,7 +33,7 @@ float4 p1  : register(c1);
 #define curve_height    1.0                  // Main sharpening strength, POSITIVE VALUE ONLY!
                                              // 0.3 <-> 1.5 is a reasonable range of values
 
-#define video_level_out false                // True to preserve BTB & WTW (minor summation error)
+#define video_level_out true                 // True to preserve BTB & WTW (minor summation error)
                                              // Normally it should be set to false
 
 // Defined values under this row are "optimal" DO NOT CHANGE IF YOU DO NOT KNOW WHAT YOU ARE DOING!

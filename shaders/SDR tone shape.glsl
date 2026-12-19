@@ -175,7 +175,7 @@ vec4 hook()
         return color;
     // GEM-015 (Gemini PERF-5, as written): headroom only (no knee) is a scale in linear light, i.e. one
     // factor in the signal: (L (1 - h))^(1/eotf) = v (1 - h)^(1/eotf), sign kept. Within an ulp of the full form.
-    if (strength <= 0.0) { color.rgb *= pow(1.0 - headroom, 1.0 / eotf); return color; }
+    if (strength <= 0.0) { color.rgb *= pow(1.0 - headroom, 1.0 / max(eotf, 1e-6)); return color; }
     vec3 L = to_linear(color.rgb);
     vec3 y = L * (1.0 - headroom);
     vec3 shaped = y;
@@ -258,7 +258,7 @@ vec4 hook()
     {
         vec3 a = abs(shaped);
         bvec3 pos = greaterThan(a, vec3(0.0));
-        color.rgb = sign(shaped) * mix(vec3(0.0), pow(mix(vec3(1.0), a, pos), vec3(1.0 / eotf)), pos);
+        color.rgb = sign(shaped) * mix(vec3(0.0), pow(mix(vec3(1.0), a, pos), vec3(1.0 / max(eotf, 1e-6))), pos);
     }
     return color;
 }

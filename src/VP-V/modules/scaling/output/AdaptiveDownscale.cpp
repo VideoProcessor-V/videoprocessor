@@ -371,8 +371,8 @@ if (q.x < size.x && q.y < size.y) {
             for (int x = 0; x <= 1; x++) {
                 vec4 mm = texelFetch(motion_map, clamp(m0 + ivec2(x, y), m_lo, m_hi), 0);
                 float mwt = (x == 1 ? mt.x : 1.0 - mt.x) * (y == 1 ? mt.y : 1.0 - mt.y);
-                macc += mwt * mm.r;
-                mtrust += mwt * clamp(mm.g, 0.0, 1.0);
+                macc += mwt * (ad_nonfinite(mm.r) ? 0.0 : clamp(mm.r, 0.0, 1.0));
+                mtrust += mwt * (ad_nonfinite(mm.g) ? 0.0 : clamp(mm.g, 0.0, 1.0));
                 vec2 mxy = (ad_nonfinite(mm.b) || ad_nonfinite(mm.a)) ? vec2(0.0) : mm.ba;
                 mv += mwt * mxy;
             }
@@ -598,7 +598,8 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
     shear = max(shear, rs_neighbor_dv(fn3, f.xy, f_xy_ok, vscale)); \
     float boundary_flag = rs_p8_boundary(blk, fsz); \
     float hold_gate = smoothstep(0.25, 0.75, conf) * (1.0 - smoothstep(0.5, 2.0, shear)) * (1.0 - boundary_flag); \
-    if (rs_prev_valid > 0.5 && frame_ok && hold_gate > 0.0 && texelFetch(state, ivec2(0), 0).a < 1.5) { \
+    float st_a = texelFetch(state, ivec2(0), 0).a; \
+    if (rs_prev_valid > 0.5 && frame_ok && hold_gate > 0.0 && !ad_nonfinite(st_a) && st_a < 1.5) { \
         vec2 sprev = s - (f.xy * vscale) * src_size / max(rs_crop.zw, vec2(1e-6)); \
         vec2 qprev = (sprev - src_origin) / src_per_dst; \
         ivec2 psz = textureSize(rs_prev, 0); \

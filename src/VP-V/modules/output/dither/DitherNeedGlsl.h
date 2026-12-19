@@ -154,7 +154,11 @@ if (blk.x < re_grid.x && blk.y < re_grid.y) {
                 vec2 prev_blk = prev_px / float(re_block) - vec2(0.5);
                 if (prev_blk.x >= -0.5 && prev_blk.x <= float(re_grid.x) - 0.5 &&
                     prev_blk.y >= -0.5 && prev_blk.y <= float(re_grid.y) - 0.5) {
-                    prev = dn_bilerp_prev(prev_blk);
+                    ivec2 src_blk = clamp(ivec2(floor(prev_blk + vec2(0.5))), ivec2(0), re_grid - ivec2(1));
+                    if ((region_evidence(src_blk).flags & 1) != 0)
+                        prev = dn_bilerp_prev(prev_blk);
+                    else
+                        border_reveal = true;
                 } else {
                     border_reveal = true;
                 }

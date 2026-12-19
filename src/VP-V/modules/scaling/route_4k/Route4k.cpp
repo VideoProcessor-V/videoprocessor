@@ -125,10 +125,10 @@ if (p.x < sz.x && p.y < sz.y) {
         vec4 mm10 = texelFetch(motion_tex, clamp(m0 + ivec2(1, 0), m_lo, m_hi), 0);
         vec4 mm01 = texelFetch(motion_tex, clamp(m0 + ivec2(0, 1), m_lo, m_hi), 0);
         vec4 mm11 = texelFetch(motion_tex, clamp(m0 + ivec2(1, 1), m_lo, m_hi), 0);
-        float m00 = clamp(mm00.r, 0.0, 1.0);
-        float m10 = clamp(mm10.r, 0.0, 1.0);
-        float m01 = clamp(mm01.r, 0.0, 1.0);
-        float m11 = clamp(mm11.r, 0.0, 1.0);
+        float m00 = ((floatBitsToUint(mm00.r) & 0x7fffffffu) >= 0x7f800000u) ? 0.0 : clamp(mm00.r, 0.0, 1.0);
+        float m10 = ((floatBitsToUint(mm10.r) & 0x7fffffffu) >= 0x7f800000u) ? 0.0 : clamp(mm10.r, 0.0, 1.0);
+        float m01 = ((floatBitsToUint(mm01.r) & 0x7fffffffu) >= 0x7f800000u) ? 0.0 : clamp(mm01.r, 0.0, 1.0);
+        float m11 = ((floatBitsToUint(mm11.r) & 0x7fffffffu) >= 0x7f800000u) ? 0.0 : clamp(mm11.r, 0.0, 1.0);
         float macc = mix(mix(m00, m10, mt.x), mix(m01, m11, mt.x), mt.y);
 #ifdef R4K_PHYSICS_MOTION
         {

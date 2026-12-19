@@ -123,8 +123,10 @@ if (j.x < cfl_csize.x && j.y < cfl_csize.y) {
     float regEps = cfl_eps / gamma;
     float aB = covB / (vY + regEps), bB = mCB - aB * mY;
     float aR = covR / (vY + regEps), bR = mCR - aR * mY;
-    float rho2B = clamp(covB * covB / ((vY + regEps) * (vCB + cfl_eps)), 0.0, 1.0);
-    float rho2R = clamp(covR * covR / ((vY + regEps) * (vCR + cfl_eps)), 0.0, 1.0);
+    float rho2B_raw = covB * covB / ((vY + regEps) * (vCB + cfl_eps));
+    float rho2R_raw = covR * covR / ((vY + regEps) * (vCR + cfl_eps));
+    float rho2B = ((floatBitsToUint(rho2B_raw) & 0x7fffffffu) >= 0x7f800000u) ? 0.0 : clamp(rho2B_raw, 0.0, 1.0);
+    float rho2R = ((floatBitsToUint(rho2R_raw) & 0x7fffffffu) >= 0x7f800000u) ? 0.0 : clamp(rho2R_raw, 0.0, 1.0);
     float mnB = 1e30, mxB = -1e30, mnR = 1e30, mxR = -1e30;
     for (int jj = -CFL_CLAMPR; jj <= CFL_CLAMPR; jj++)
         for (int ii = -CFL_CLAMPR; ii <= CFL_CLAMPR; ii++) {
@@ -274,7 +276,9 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
             sP += wv[m] * rP;
         }
         vec2 am = vec2(sA.x, sA.z), bm = vec2(sA.y, sA.w);
-        vec2 mm = clamp(sR, 0.0, 1.0);
+        vec2 mm = vec2(
+            ((floatBitsToUint(sR.x) & 0x7fffffffu) >= 0x7f800000u) ? 0.0 : clamp(sR.x, 0.0, 1.0),
+            ((floatBitsToUint(sR.y) & 0x7fffffffu) >= 0x7f800000u) ? 0.0 : clamp(sR.y, 0.0, 1.0));
         float yv = cfl_yc(p - cfl_active.xy);
         vec2 lo2 = min(vec2(sL.x, sL.z), vec2(sL.y, sL.w));
         vec2 hi2 = max(vec2(sL.x, sL.z), vec2(sL.y, sL.w));
