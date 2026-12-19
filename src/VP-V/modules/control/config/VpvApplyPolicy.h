@@ -124,7 +124,8 @@ namespace Vpv
 			const std::string sec = ApplyPolicyDetail::ToLowerAscii(normalizedSection);
 			const std::string key = ApplyPolicyDetail::ToLowerAscii(normalizedKey);
 			return ApplyPolicyDetail::IsVpvRendererRebuildKey(sec, key)
-				|| ApplyPolicyDetail::IsVpvRestartKey(sec, key);
+				|| ApplyPolicyDetail::IsVpvRestartKey(sec, key)
+				|| (sec == "general" && key == "use_frame_queue");
 		}
 	}
 }

@@ -451,9 +451,7 @@ void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImag
 		 (rebaseFactorX > 0.0 && rebaseFactorX < 1.0 - 1e-4));
 	f.syncFallback = [this](const FallbackCatalog::Decision& d) { SyncFallback(d); };
 	const bool tdSlotSwitchedOff =
-		HasPipelineSlotOffToken(vpvSettings.pipelineSlotsOff, "repair.temporal_detail") ||
-		((vpvSettings.temporalDetail == "on" || pipelineSlots.HasComponent(PipelineSlots::Id::RepairTemporalDetail)) &&
-		 !pipelineSlots.Enabled(PipelineSlots::Id::RepairTemporalDetail));
+		HasPipelineSlotOffToken(vpvSettings.pipelineSlotsOff, "repair.temporal_detail");
 	if (f.originalPathway || vpvSettings.temporalDetail == "off" || tdSlotSwitchedOff)
 	{
 		if (tdSlotSwitchedOff)

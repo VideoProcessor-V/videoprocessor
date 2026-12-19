@@ -90,12 +90,20 @@ namespace VpvLvrHelpers
 			s.renderAheadEpoch.Invalidate();
 		if (effectiveVpv.outputDepth != s.vpvSettings.outputDepth)
 			s.InvalidateOutputDepthCache();
+		const VpSkeleton::Admission::LatencyMode effLatForEpoch =
+			(!effectiveVpv.pipelineOriginalPathway &&
+			 effectiveVpv.latencyMode == VpSkeleton::Admission::LatencyMode::Standard &&
+			 s.EffectiveLowLatency())
+			? ((s.queueAheadCapacity.load(std::memory_order_acquire) <= 0)
+				? VpSkeleton::Admission::LatencyMode::Competitive
+				: VpSkeleton::Admission::LatencyMode::Games)
+			: effectiveVpv.latencyMode;
 		const bool tdActiveForEpoch = !effectiveVpv.pipelineOriginalPathway &&
 			effectiveVpv.temporalDetail != "off" &&
 			!TdV2::TdHostConnection::HasTemporalDetailSlotOff(&effectiveVpv) &&
-			effectiveVpv.latencyMode != VpSkeleton::Admission::LatencyMode::Competitive &&
-			!(effectiveVpv.latencyMode == VpSkeleton::Admission::LatencyMode::Games && !effectiveVpv.tdGamesMode);
-		const int tdAheadForEpoch = (!tdActiveForEpoch || VpQueueTiming::IsLowLatencyMode(effectiveVpv.latencyMode))
+			effLatForEpoch != VpSkeleton::Admission::LatencyMode::Competitive &&
+			!(effLatForEpoch == VpSkeleton::Admission::LatencyMode::Games && !effectiveVpv.tdGamesMode);
+		const int tdAheadForEpoch = (!tdActiveForEpoch || VpQueueTiming::IsLowLatencyMode(effLatForEpoch))
 			? DelayBudget::kDesignDepth
 			: TdV2::ClampLookaheadFrames(effectiveVpv.tdLookaheadFrames);
 		const RenderAhead::TdEpochState td = RenderAhead::TdEpochStateFor(

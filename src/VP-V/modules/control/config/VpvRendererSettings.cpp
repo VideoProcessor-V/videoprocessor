@@ -1697,6 +1697,7 @@ namespace VpvRendererSettings
 		settings.preserveExtendedRange = false;            // key=preserve_extended_range
 		settings.extendedRangeMoreCases = false;           // key=extended_range_more_cases
 		settings.sdrTone.knee = false;                     // key=sdr_tone_shape
+		settings.sdrTone.headroom = 0.0;                   // key=sdr_tone_headroom
 		settings.intentContent = false;                    // key=intent_content
 		settings.intentMotion = false;                     // key=intent_motion
 		settings.intentDisplay = false;                    // key=intent_display

@@ -1235,9 +1235,9 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     SigmaDeltaDomain::Domain ditherDomain = SigmaDeltaDomain::FromTarget(target.repr);
     bool outputFloat32 = false;
 #if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+    const int targetColorBits = ditherDomain.color > 0 ? ditherDomain.color : ditherDomain.sample;
     h.renderParams.output_fbo_float32 =
-        !h.pipelineSlots.OriginalPathway() && ditherDomain.supported && ditherDomain.color >= 10 &&
-        PicturePrecision::FboFloat32(h.vpvSettings.fboFloat32);
+        !h.pipelineSlots.OriginalPathway() && targetColorBits >= 10;
     auto supportsFloat32 = [](const void* g) {
         const pl_fmt f = pl_find_fmt(static_cast<pl_gpu>(g), PL_FMT_FLOAT, 4, 32, 0,
             static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE));

@@ -534,7 +534,7 @@ namespace Vpv
 				QStringLiteral("general"), QStringLiteral("use_frame_queue"), true))
 			{
 				useFrameQueue->setToolTip(QStringLiteral(
-					"Enables the renderer's frame queue (applies live when you click Apply and at start; the main window's use-queue check); on is the normal setting."));
+					"Enables the renderer's frame queue (restarts the renderer when you click Apply and applies at start; the main window's use-queue check); on is the normal setting."));
 				column->addWidget(useFrameQueue);
 			}
 			if (QCheckBox* queueAutoReset = kit.bindCheckField(QStringLiteral("Reset the queue automatically"),

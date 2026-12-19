@@ -168,7 +168,7 @@ namespace MainConfigSchema
 			}
 			else if (name == "decklink")
 			{
-				rules.push_back(ConfigSchema::Choice("ycbcr_12bit_capture", { "rgb12", "v210", "off" }));
+				rules.push_back(ConfigSchema::Choice("ycbcr_12bit_capture", { "auto", "rgb12", "v210", "off" }));
 			}
 			else if (name == "logging")
 			{
