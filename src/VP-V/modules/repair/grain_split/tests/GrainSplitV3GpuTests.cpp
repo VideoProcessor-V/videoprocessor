@@ -70,11 +70,7 @@ namespace GrainSplitV3GpuTestsNs
 			{
 				double v;
 				if (x < w / 3)
-				{
-					const double lw = static_cast<double>((std::max)(1, w / 3));
-					const double lh = static_cast<double>((std::max)(1, h));
-					v = 250.0 + 300.0 * static_cast<double>(x) / lw + 200.0 * static_cast<double>(y) / lh;
-				}
+					v = 250.0 + 0.4 * x + 0.3 * y;
 				else if (x < 2 * w / 3)
 					v = 350.0 + 14.0 * std::sin(2.0 * kPi * x / 5.0) * std::cos(2.0 * kPi * y / 6.5) + 9.0 * std::sin(2.0 * kPi * (x + y) / 9.0);
 				else

@@ -34,13 +34,15 @@ namespace FinalSealZoneARedTestsNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DvMath_PqTransfer_ZeroAndBoundaryInputsFinite)
 		{
+			// SMPTE ST 2084: PQ(Y<=0) = c1^m2 = (3424/4096)^(2523/4096*128) ≈ 7.309559e-7, matching DvMathTests.
+			const double kPqBlack = std::pow(3424.0 / 4096.0, 2523.0 / 4096.0 * 128.0);
 			const double zeroPq = DvMath::PqFromNits(0.0);
 			Assert::IsFalse(std::isnan(zeroPq) || std::isinf(zeroPq), L"PqFromNits(0.0) must be finite");
-			Assert::AreEqual(0.0, zeroPq, 1e-12);
+			Assert::AreEqual(kPqBlack, zeroPq, 1e-12);
 
 			const double negPq = DvMath::PqFromNits(-50.0);
 			Assert::IsFalse(std::isnan(negPq) || std::isinf(negPq), L"PqFromNits(-50.0) must be finite");
-			Assert::AreEqual(0.0, negPq, 1e-12);
+			Assert::AreEqual(kPqBlack, negPq, 1e-12);
 
 			const double zeroNits = DvMath::NitsFromPq(0.0);
 			Assert::IsFalse(std::isnan(zeroNits) || std::isinf(zeroNits), L"NitsFromPq(0.0) must be finite");
