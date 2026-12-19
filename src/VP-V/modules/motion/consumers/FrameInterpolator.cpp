@@ -361,8 +361,9 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
     // Pullback check from surrounding trusted moving blocks whose forward sweep at `phase` reaches `lp`.
     vec2 bestV = vec2(0.0);
     float bestErr = 1e30;
-    for (int dy = -2; dy <= 2; ++dy) {
-        for (int dx = -2; dx <= 2; ++dx) {
+    float halfDiag = 0.75 * max(FIELD_PITCH.x, FIELD_PITCH.y);
+    for (int dy = -3; dy <= 3; ++dy) {
+        for (int dx = -3; dx <= 3; ++dx) {
             if (dx == 0 && dy == 0)
                 continue;
             ivec2 nc = clamp(own + ivec2(dx, dy), ivec2(0), fsize - ivec2(1));
@@ -375,23 +376,21 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
             vec2 srcCenter = (vec2(nc) + vec2(0.5)) * FIELD_PITCH;
             vec2 sweptCenter = srcCenter + phase * fn.xy;
             float err = length(sweptCenter - lp);
-            float halfDiag = 0.75 * max(FIELD_PITCH.x, FIELD_PITCH.y);
             if (err <= halfDiag && err < bestErr) {
                 vec2 vCheck;
                 if (sample_trusted_motion(lp - phase * fn.xy, fn.xy, vCheck) &&
                     dot(vCheck, vCheck) >= 4.0 && length(vCheck - fn.xy) <= max(2.0, 0.25 * sqrt(nLen2))) {
                     bestErr = err;
                     bestV = vCheck;
+                } else {
+                    bestErr = err;
+                    bestV = fn.xy;
                 }
             }
         }
     }
     if (bestErr < 1e29) {
         v = bestV;
-        return true;
-    }
-    if (ownStillZero) {
-        v = vec2(0.0);
         return true;
     }
     return false;

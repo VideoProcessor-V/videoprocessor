@@ -91,6 +91,11 @@
 // Linear extension above 1.0 keeps WTW strictly invertible with zero clipping and zero poles.
 #define DM_PQ_SLOPE_1 (((1.0 + DM_PQ_C3) / (DM_PQ_C2 - DM_PQ_C3)) / (DM_PQ_M1 * DM_PQ_M2))
 
+float dm_pow_pos(float base, float exp_v)
+{
+    return base > 0.0 ? pow(max(base, 1e-30), exp_v) : 0.0;
+}
+
 float dm_pq_to_lin(float v)
 {
     float a = abs(v);
@@ -98,10 +103,10 @@ float dm_pq_to_lin(float v)
     if (a > 1.0) {
         r = 1.0 + DM_PQ_SLOPE_1 * (a - 1.0);
     } else {
-        float e = pow(a, 1.0 / DM_PQ_M2);
+        float e = dm_pow_pos(a, 1.0 / DM_PQ_M2);
         float num = max(e - DM_PQ_C1, 0.0);
         float den = max(DM_PQ_C2 - DM_PQ_C3 * e, 1e-6);
-        r = pow(num / den, 1.0 / DM_PQ_M1);
+        r = dm_pow_pos(num / den, 1.0 / DM_PQ_M1);
     }
     return v < 0.0 ? -r : r;
 }
@@ -113,8 +118,8 @@ float dm_lin_to_pq(float l)
     if (a > 1.0) {
         r = 1.0 + (a - 1.0) / DM_PQ_SLOPE_1;
     } else {
-        float p = pow(a, DM_PQ_M1);
-        r = pow((DM_PQ_C1 + DM_PQ_C2 * p) / (1.0 + DM_PQ_C3 * p), DM_PQ_M2);
+        float p = dm_pow_pos(a, DM_PQ_M1);
+        r = dm_pow_pos((DM_PQ_C1 + DM_PQ_C2 * p) / (1.0 + DM_PQ_C3 * p), DM_PQ_M2);
     }
     return l < 0.0 ? -r : r;
 }

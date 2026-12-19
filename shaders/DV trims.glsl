@@ -469,18 +469,23 @@
 #define PQ_C2 (2413.0 / 4096.0 * 32.0)
 #define PQ_C3 (2392.0 / 4096.0 * 32.0)
 
+float dv_pow_pos(float base, float exp_v)
+{
+    return base > 0.0 ? pow(max(base, 1e-30), exp_v) : 0.0;
+}
+
 float pq_from_nits(float nits)
 {
-    float p = pow(max(nits, 0.0) / 10000.0, PQ_M1);
-    return pow((PQ_C1 + PQ_C2 * p) / (1.0 + PQ_C3 * p), PQ_M2);
+    float p = dv_pow_pos(max(nits, 0.0) / 10000.0, PQ_M1);
+    return dv_pow_pos((PQ_C1 + PQ_C2 * p) / (1.0 + PQ_C3 * p), PQ_M2);
 }
 
 float nits_from_pq(float pq)
 {
-    float e = pow(max(pq, 0.0), 1.0 / PQ_M2);
+    float e = dv_pow_pos(max(pq, 0.0), 1.0 / PQ_M2);
     // GEM-W1B V1 colour-dv-hdr MUST-2: the denominator floored (DolbyVisionTrims::NitsFromPq mirrors this).
     float den = PQ_C2 - PQ_C3 * e;
-    return 10000.0 * pow(max(e - PQ_C1, 0.0) / (den > 1e-4 ? den : 1e-4), 1.0 / PQ_M1);
+    return 10000.0 * dv_pow_pos(max(e - PQ_C1, 0.0) / (den > 1e-4 ? den : 1e-4), 1.0 / PQ_M1);
 }
 
 // GEM-008 (Gemini colour-dv-hdr SHOULD-3): BT.1886 and sRGB outputs in relative linear light, odd below 0.
@@ -492,11 +497,11 @@ float dv_trc_lin(float v)
     float r = a;
     if (dv_trc_kind < 1.5) {
         float b = max(dv_trc_param, 0.0);
-        float k = pow(b, 2.4);
-        float denom = max(pow(1.0 + b, 2.4) - k, 1e-6);
-        r = (pow(a + b, 2.4) - k) / denom;
+        float k = dv_pow_pos(b, 2.4);
+        float denom = max(dv_pow_pos(1.0 + b, 2.4) - k, 1e-6);
+        r = (dv_pow_pos(a + b, 2.4) - k) / denom;
     } else {
-        r = a <= 0.04045 ? a * (1.0 / 12.92) : pow((a + 0.055) * (1.0 / 1.055), 2.4);
+        r = a <= 0.04045 ? a * (1.0 / 12.92) : dv_pow_pos((a + 0.055) * (1.0 / 1.055), 2.4);
     }
     return v < 0.0 ? -r : r;
 }
@@ -507,11 +512,11 @@ float dv_trc_enc(float l)
     float r = a;
     if (dv_trc_kind < 1.5) {
         float b = max(dv_trc_param, 0.0);
-        float k = pow(b, 2.4);
-        float span = max(pow(1.0 + b, 2.4) - k, 1e-6);
-        r = pow(a * span + k, 1.0 / 2.4) - b;
+        float k = dv_pow_pos(b, 2.4);
+        float span = max(dv_pow_pos(1.0 + b, 2.4) - k, 1e-6);
+        r = dv_pow_pos(a * span + k, 1.0 / 2.4) - b;
     } else {
-        r = a <= 0.0031308 ? a * 12.92 : 1.055 * pow(a, 1.0 / 2.4) - 0.055;
+        r = a <= 0.0031308 ? a * 12.92 : 1.055 * dv_pow_pos(a, 1.0 / 2.4) - 0.055;
     }
     return l < 0.0 ? -r : r;
 }
@@ -526,7 +531,7 @@ float to_nits(float v)
         return sign(v) * nits_from_pq(abs(v));   // below-black kept
     if (dv_trc_kind > 0.5)
         return dv_trc_lin(v) * peak;     // GEM-008: BT.1886 / sRGB
-    return sign(v) * pow(abs(v), gam) * peak;
+    return sign(v) * dv_pow_pos(abs(v), gam) * peak;
 }
 
 float from_nits(float n)
@@ -537,7 +542,7 @@ float from_nits(float n)
         return sign(n) * pq_from_nits(abs(n));
     if (dv_trc_kind > 0.5)
         return dv_trc_enc(n / peak);     // GEM-008: BT.1886 / sRGB
-    return sign(n) * pow(abs(n) / peak, 1.0 / gam);
+    return sign(n) * dv_pow_pos(abs(n) / peak, 1.0 / gam);
 }
 
 // DolbyVisionTrims constants: the offset fade-in (16 PQ codes), the near-black

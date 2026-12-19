@@ -463,6 +463,7 @@ namespace AdaptiveDownscale
 			};
 			mix(sequence);
 			mix(advancedSequence);
+			mix(hasAdvanced ? 1u : 0u);
 			mix(mapReady ? 1u : 0u);
 			mix(mapSequence);
 			mix(static_cast<uint64_t>(mapState));
@@ -573,6 +574,7 @@ namespace AdaptiveDownscale
 		Settings settings{};
 		uint64_t sequence = 0;
 		uint64_t advancedSequence = 0;
+		bool hasAdvanced = false;
 		CutSource cutSource;
 		// C5: true after an advance with no discontinuity since: the next cut ask covers the frames since advancedSequence.
 		bool cutContinuous = false;

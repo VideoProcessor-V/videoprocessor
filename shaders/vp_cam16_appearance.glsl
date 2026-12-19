@@ -502,9 +502,9 @@ vec3 ap_inverse(float J, float M, float h)
     float C = M / max(aps_flq, 1e-12);
     float jr = max(J, 0.0) / 100.0;
     float k = sqrt(jr) * aps_t;
-    float t = (k > 1e-12 && C > 0.0) ? pow(C / k, 1.0 / 0.9) : 0.0;
+    float t = (k > 1e-12 && C > 0.0) ? ap_pow_pos(C / k, 1.0 / 0.9) : 0.0;
     float et = ap_ecc(h);
-    float aa = aps_aw * pow(jr, 1.0 / max(aps_cz, 1e-12));
+    float aa = aps_aw * ap_pow_pos(jr, 1.0 / max(aps_cz, 1e-12));
     float p1 = t > 1e-12 ? (50000.0 / 13.0 * aps_nc * aps_nbb * et) / t : 0.0;
     float p2 = aa / max(aps_nbb, 1e-12) + 0.305;
     float p3 = 21.0 / 20.0;

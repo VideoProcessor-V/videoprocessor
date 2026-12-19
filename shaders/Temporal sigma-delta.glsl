@@ -423,10 +423,14 @@ void hook()
         bool lq0_valid = (floatBitsToUint(lq0.g) & 0x7f800000u) != 0x7f800000u &&
                          (floatBitsToUint(lq0.a) & 0x7f800000u) != 0x7f800000u &&
                          abs(lq0.g - VALID_TAG) < 1e-3;
-        if (lq0_valid && lq_size.x > 1) {
-            float lq1_inst = imageLoad(LQPREV, ivec2(1, 0)).a;
-            lq0_valid = (floatBitsToUint(lq1_inst) & 0x7f800000u) != 0x7f800000u &&
-                        abs(lq1_inst - INSTANCE_STAMP) < 0.25;
+        if (lq0_valid) {
+            if (lq_size.x > 1) {
+                float lq1_inst = imageLoad(LQPREV, ivec2(1, 0)).a;
+                lq0_valid = (floatBitsToUint(lq1_inst) & 0x7f800000u) != 0x7f800000u &&
+                            abs(lq1_inst - INSTANCE_STAMP) < 0.25;
+            } else {
+                lq0_valid = false;
+            }
         }
         // Deterministically start on side A (0.75) on refresh 1 instead of reading uninitialised VRAM.
         pair = lq0_valid ? (lq0.a > 0.5 ? 0.25 : 0.75) : 0.75;

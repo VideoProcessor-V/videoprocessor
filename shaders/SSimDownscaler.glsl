@@ -179,7 +179,7 @@ vec4 hook() {
 #define Kernel(x)   pow(1.0 / locality, abs(x))
 #define taps        3.0
 
-#define Gamma(x)    ( pow(x, vec3(1.0/2.0)) )
+#define Gamma(x)    ( mix(vec3(0.0), pow(max(x, vec3(1e-30)), vec3(1.0/2.0)), greaterThan(x, vec3(0.0))) )
 #define GammaInv(x) ( pow(clamp(x, 0.0, 1.0), vec3(2.0)) )
 
 mat3x3 ScaleH(vec2 pos) {

@@ -778,6 +778,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		active = false;
 		blendHalfFloatPicture = false;
 		advancedSequence = 0;
+		hasAdvanced = false;
 		cutContinuous = false;
 		cutResolved = false;
 		stats = Stats();
@@ -806,7 +807,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 	{
 		// After a discontinuity (ForgetMap) only this frame's own group is read (previous = sequence - 1: no scan of skipped frames);
 		// after a Release advancedSequence is 0 (the first frame).
-		const uint64_t previous = cutContinuous || advancedSequence == 0 ? advancedSequence : (sequence > 0 ? sequence - 1 : 0);
+		const uint64_t previous = cutContinuous || !hasAdvanced ? advancedSequence : (sequence > 0 ? sequence - 1 : 0);
 		// Audit x5dup S3: the same (frame, previous) pair already asked (the frame did not advance after it): the same verdict, not
 		// asked or counted again (the visible state from that ask stands).
 		if (cutResolved && cutResolvedSequence == sequence && cutResolvedPrevious == previous)
@@ -1017,7 +1018,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			// (AD_FAITHFUL_ONLY: w = 0, ga = 0). When residual hold is active, keep only the 1-thread cut-flag state update.
 			if (oneAxisStabilise)
 			{
-				const bool doAdvance = sequence != advancedSequence;
+				const bool doAdvance = !hasAdvanced || sequence != advancedSequence;
 				const float writeState = (doAdvance || !hadValidState) ? 1.0f : 0.0f;
 				float cutIn = 0.0f;
 				if (doAdvance)
@@ -1036,6 +1037,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 				if (doAdvance)
 				{
 					advancedSequence = sequence;
+					hasAdvanced = true;
 					cutContinuous = true;
 					stats.valid = true;
 					stats.meanLuma = lastApl > 0.0f ? lastApl : 0.0f;
@@ -1083,7 +1085,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 
 			// 3. Cut-flag state update (once per source frame; ResolveCut populates P4 APL in lastApl / stats.meanLuma).
 			{
-				const bool doAdvance = sequence != advancedSequence;
+				const bool doAdvance = !hasAdvanced || sequence != advancedSequence;
 				const float writeState = (doAdvance || !hadValidState) ? 1.0f : 0.0f;
 				float cutIn = 0.0f;
 				if (doAdvance)
@@ -1102,6 +1104,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 				if (doAdvance)
 				{
 					advancedSequence = sequence;
+					hasAdvanced = true;
 					cutContinuous = true;
 					stats.valid = true;
 					stats.meanLuma = lastApl > 0.0f ? lastApl : 0.0f;
@@ -1170,7 +1173,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		}
 		// A gap in the source sequence (the measure paused, a drop) starts over: the old map no
 		// longer follows the content (GEM-071).
-		const bool first = resized || mapSequence == 0 || !mapReady || sequence != mapSequence + 1;
+		const bool first = resized || !mapReady || sequence != mapSequence + 1;
 		const int next = 1 - mapIndex;
 		const float firstF = first ? 1.0f : 0.0f;
 		const float alpha = OnePole::AlphaForMs(frameSeconds * 1000.0f, settings.grainMapSmoothMs, OnePole::DtRule::AsGiven);
@@ -1396,7 +1399,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		pass.mapOut = motionMap[next];
 		pass.focusTex = activeFocusTex;
 		pass.minTrustedShare = motion.minTrustedShare;
-		pass.first = resized || motionSequence == 0 || !motionReady || sequence != motionSequence + 1;
+		pass.first = resized || !motionReady || sequence != motionSequence + 1;
 		pass.cropH = motion.sourceCrop.y1 - motion.sourceCrop.y0;
 		pass.frameSeconds = frameSeconds;
 		pass.speedLo = settings.motionSpeedLo;

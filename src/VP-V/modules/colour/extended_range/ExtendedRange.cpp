@@ -31,17 +31,21 @@ vec3 er_sanitize_finite(vec3 v)
         (u.z & 0x7f800000u) != 0x7f800000u ? v.z : 0.0);
 }
 float er_sanitize_finite1(float x) { return (floatBitsToUint(x) & 0x7f800000u) != 0x7f800000u ? x : 0.0; }
+vec3 er_pow_pos(vec3 base, vec3 exp_v)
+{
+    return mix(vec3(0.0), pow(max(base, vec3(1e-30)), exp_v), greaterThan(base, vec3(0.0)));
+}
 vec3 er_to_linear_bt(vec3 v, float kind, float p, vec2 bt)
 {
     vec3 a = abs(v);
     vec3 r = a;
     if (kind < 0.5) {
-        r = pow(a, vec3(p));
+        r = er_pow_pos(a, vec3(p));
     } else if (kind < 1.5) {
-        r = (pow(a + vec3(p), vec3(2.4)) - vec3(bt.x)) * bt.y;
+        r = (er_pow_pos(a + vec3(p), vec3(2.4)) - vec3(bt.x)) * bt.y;
     } else if (kind < 2.5) {
         vec3 lo = a * (1.0 / 12.92);
-        vec3 hi = pow((a + vec3(0.055)) * (1.0 / 1.055), vec3(2.4));
+        vec3 hi = er_pow_pos((a + vec3(0.055)) * (1.0 / 1.055), vec3(2.4));
         r = mix(hi, lo, lessThanEqual(a, vec3(0.04045)));
     }
     return mix(r, -r, lessThan(v, vec3(0.0)));
@@ -51,12 +55,12 @@ vec3 er_from_linear_bt(vec3 l, float kind, float p, vec2 bt)
     vec3 a = abs(l);
     vec3 r = a;
     if (kind < 0.5) {
-        r = pow(a, vec3(1.0 / max(p, 1e-6)));
+        r = er_pow_pos(a, vec3(1.0 / max(p, 1e-6)));
     } else if (kind < 1.5) {
-        r = pow(a * bt.y + vec3(bt.x), vec3(1.0 / 2.4)) - vec3(p);
+        r = er_pow_pos(a * bt.y + vec3(bt.x), vec3(1.0 / 2.4)) - vec3(p);
     } else if (kind < 2.5) {
         vec3 lo = a * 12.92;
-        vec3 hi = vec3(1.055) * pow(a, vec3(1.0 / 2.4)) - vec3(0.055);
+        vec3 hi = vec3(1.055) * er_pow_pos(a, vec3(1.0 / 2.4)) - vec3(0.055);
         r = mix(hi, lo, lessThanEqual(a, vec3(0.0031308)));
     }
     return mix(r, -r, lessThan(l, vec3(0.0)));
@@ -90,7 +94,7 @@ if (er_convert_gamma > 0.5 || er_convert_primaries > 0.5) {
     if (er_src_kind < 0.5 && er_out_kind < 0.5) {
         float er_inv_out = 1.0 / max(er_out_param, 1e-6);
         if (er_convert_primaries > 0.5) {
-            vec3 er_l = sign(color.rgb) * pow(abs(color.rgb), vec3(er_src_param));
+            vec3 er_l = sign(color.rgb) * er_pow_pos(abs(color.rgb), vec3(er_src_param));
             if (er_gamut_clip > 0.5) {
                 vec3 er_l_in = clamp(er_l, 0.0, 1.0);
                 vec3 er_l_ex = er_l - er_l_in;
@@ -101,9 +105,9 @@ if (er_convert_gamma > 0.5 || er_convert_primaries > 0.5) {
             } else {
                 er_l = er_matrix * er_l;
             }
-            color.rgb = sign(er_l) * pow(abs(er_l), vec3(er_inv_out));
+            color.rgb = sign(er_l) * er_pow_pos(abs(er_l), vec3(er_inv_out));
         } else if (er_convert_gamma > 0.5) {
-            color.rgb = sign(color.rgb) * pow(abs(color.rgb), vec3(er_src_param * er_inv_out));
+            color.rgb = sign(color.rgb) * er_pow_pos(abs(color.rgb), vec3(er_src_param * er_inv_out));
         }
     } else {
         vec3 er_l = er_to_linear_bt(color.rgb, er_src_kind, er_src_param, vec2(er_src_bt.x, er_src_bt.z));

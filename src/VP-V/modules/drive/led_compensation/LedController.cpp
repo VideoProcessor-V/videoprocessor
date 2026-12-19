@@ -476,7 +476,9 @@ namespace LedDrive
 		out.knee = config.knee;
 		out.durationMs = elapsed;
 		std::ostringstream log;
-		log << "LED script: apl=" << apl << " max=" << static_cast<int>(stats.maximum)
+		const int maxCode = (!std::isfinite(stats.maximum) || stats.maximum <= 0.0) ? 0
+                : (stats.maximum >= 255.0 ? 255 : static_cast<int>(stats.maximum));
+            log << "LED script: apl=" << apl << " max=" << maxCode
 			<< (highlight ? "*" : "") << " light " << light << "/" << out.lightTarget
 			<< (out.lightCommand >= 0 ? " sent" : "") << " contrast " << contrast << "/"
 			<< out.contrastTarget << " gain=" << out.gain;
@@ -659,7 +661,8 @@ namespace LedDrive
 		if (ahead && config.earlyRamp &&
 			(ahead->cutAhead || std::abs(ahead->stats.apl - stats.apl) >= config.cutThreshold))
 		{
-			const int aheadApl = std::max(0, static_cast<int>(ahead->stats.apl));
+			const int aheadApl = (!std::isfinite(ahead->stats.apl) || ahead->stats.apl <= 0.0) ? 0
+                : (ahead->stats.apl >= 255.0 ? 255 : static_cast<int>(ahead->stats.apl));
 			const int aheadTarget = std::max(config.ledFloorBlack, std::min(ceiling, aheadApl < 20 ?
 				config.ledFloorBlack : std::max(CurveLevel(config, aheadApl), floor)));
 			if (aheadTarget > target)
@@ -747,7 +750,8 @@ namespace LedDrive
 			cutLeadSent = false;
 		else if (!preposition)
 		{
-			const int aheadApl = std::max(0, static_cast<int>(ahead->stats.apl));
+			const int aheadApl = (!std::isfinite(ahead->stats.apl) || ahead->stats.apl <= 0.0) ? 0
+                : (ahead->stats.apl >= 255.0 ? 255 : static_cast<int>(ahead->stats.apl));
 			int leadTarget = std::max(config.ledFloorBlack, std::min(ceiling, aheadApl < 20 ?
 				config.ledFloorBlack : std::max(CurveLevel(config, aheadApl), floor)));
 			if (config.blackPreliftMax < 255 && stats.apl < 20.0)

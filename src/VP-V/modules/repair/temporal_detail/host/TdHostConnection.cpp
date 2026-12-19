@@ -120,7 +120,8 @@ namespace TdV2
 		{
 			if (retiredGpu_->ownerGpu == nullptr || retiredGpu_->ownerGpu == gpu)
 			{
-				retiredGpu_->ReleaseAll(gpu, this);
+				const bool keepVram = (gpu_ && gpu_->vramDeclared);
+				retiredGpu_->ReleaseAll(gpu, keepVram ? nullptr : this);
 				retiredGpu_.reset();
 			}
 		}
@@ -136,7 +137,13 @@ namespace TdV2
 		if (!gpu_)
 			gpu_.reset(new LiveGpuRuntime());
 		if (!gpu_->EnsureDeviceMatch(gpu, this))
-			return;
+		{
+			ReleaseGpu(gpu);
+			if (!gpu_)
+				gpu_.reset(new LiveGpuRuntime());
+			if (!gpu_->EnsureDeviceMatch(gpu, this))
+				return;
+		}
 		gpu_->vectorEngine = vectorEngine;
 		if (vectorEngine != nullptr)
 		{
@@ -598,14 +605,21 @@ namespace TdV2
 			{
 				if (retiredGpu_->ownerGpu == nullptr || retiredGpu_->ownerGpu == gpu)
 				{
-					retiredGpu_->ReleaseAll(gpu, this);
+					const bool keepVram = (gpu_ && gpu_->vramDeclared);
+					retiredGpu_->ReleaseAll(gpu, keepVram ? nullptr : this);
 					retiredGpu_.reset();
 				}
 			}
 			if (!gpu_)
 				gpu_.reset(new LiveGpuRuntime());
 			if (!gpu_->EnsureDeviceMatch(gpu, this))
-				return false;
+			{
+				ReleaseGpu(gpu);
+				if (!gpu_)
+					gpu_.reset(new LiveGpuRuntime());
+				if (!gpu_->EnsureDeviceMatch(gpu, this))
+					return false;
+			}
 			const int slotIdx = (std::max)(0, (std::min)(2, outSlot));
 			gpu_->bridgeSsboPool.BeginRenderFrame(ResolveActiveRenderKey());
 			bool anyPlaneCopied = false;
@@ -651,14 +665,21 @@ namespace TdV2
 		{
 			if (retiredGpu_->ownerGpu == nullptr || retiredGpu_->ownerGpu == gpu)
 			{
-				retiredGpu_->ReleaseAll(gpu, this);
+				const bool keepVram = (gpu_ && gpu_->vramDeclared);
+				retiredGpu_->ReleaseAll(gpu, keepVram ? nullptr : this);
 				retiredGpu_.reset();
 			}
 		}
 		if (!gpu_)
 			gpu_.reset(new LiveGpuRuntime());
 		if (!gpu_->EnsureDeviceMatch(gpu, this))
-			return false;
+		{
+			ReleaseGpu(gpu);
+			if (!gpu_)
+				gpu_.reset(new LiveGpuRuntime());
+			if (!gpu_->EnsureDeviceMatch(gpu, this))
+				return false;
+		}
 
 		const pl_tex srcY = source.planes[0].texture;
 		const int w = srcY->params.w;
@@ -867,8 +888,11 @@ namespace TdV2
 
 		// Allocate persistent stage output textures matching source plane formats (StorableLike, preserving num_planes 1:1!).
 		pl_fmt outFmtY = VpvGpu::StorableLike(gpu, srcY->params.format);
+		const pl_tex prevOutYTex = gpu_->outPlanes[slotIdx][0];
 		if (!outFmtY || !Gpu::Detail::EnsureTex(gpu, gpu_->outPlanes[slotIdx][0], w, h, outFmtY, true, true, false, false, false, true))
 			return false;
+		if (slotIdx == 0 && prevOutYTex != gpu_->outPlanes[slotIdx][0])
+			gpu_->ClearLazyLcSeed();
 		{
 			const uint64_t pxY = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
 			gpu_->lastYOutBpp = (pxY > 0u) ? (VpSkeleton::TexBytesOf(gpu_->outPlanes[slotIdx][0]) / pxY) : 0u;
@@ -2113,7 +2137,7 @@ namespace TdV2
 			pubIn.memoryValid = gpu_->lumaEngine.HasCarry();
 			pubIn.anchorPassValid = gi.isConfirmedPeak;
 			pubIn.anchorRefsValid = hasMultiHopCarryH || (go.activeRefCount > 0u);
-			pubIn.trailValid = (gpu_->lastActiveRefs > 0u) || pubHasFreshLumaExports;
+			pubIn.trailValid = (go.activeRefCount > 0u) || pubHasFreshLumaExports;
 			pubIn.refinedFieldValid = hasPrevMotion || hasNextMotion || prevCamH.valid || nextCamH.valid;
 			lastProductInputs_ = pubIn;
 			snapshot_ = BuildLiveTdProductSnapshot(pubIn);

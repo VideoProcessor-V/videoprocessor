@@ -62,7 +62,7 @@ float block_mean(ivec2 b, ivec2 lo, ivec2 hi)
             ivec2 p = clamp(origin + ivec2(dx, dy), lo, hi);
             vec3 rgb = led_finite_rgb01(texelFetch(src, p, 0).rgb);
             if (boost != 1.0) {
-                vec3 boosted = pow(rgb, vec3(boost));
+                vec3 boosted = mix(vec3(0.0), pow(max(rgb, vec3(1e-30)), vec3(boost)), greaterThan(rgb, vec3(0.0)));
                 if (boost_knee > 0.0) {
                     vec3 toe = boost > 1.0 ? rgb * pow(boost_knee, max(boost - 1.0, 0.0)) : rgb;
                     boosted = mix(toe, boosted, smoothstep(vec3(boost_knee), vec3(boost_knee + max(boost_knee_width, 1e-4)), rgb));
@@ -239,7 +239,7 @@ if (b.x < int(peak_boxes.x) && b.y < int(peak_boxes.y)) {
             ivec2 p = clamp(ivec2(x, y), ivec2(rect_px.xy), last);
             vec3 rgb = led_finite_rgb01(texelFetch(src, p, 0).rgb);
             if (boost != 1.0) {
-                vec3 boosted = pow(rgb, vec3(boost));
+                vec3 boosted = mix(vec3(0.0), pow(max(rgb, vec3(1e-30)), vec3(boost)), greaterThan(rgb, vec3(0.0)));
                 if (boost_knee > 0.0) {
                     vec3 toe = boost > 1.0 ? rgb * pow(boost_knee, max(boost - 1.0, 0.0)) : rgb;
                     boosted = mix(toe, boosted, smoothstep(vec3(boost_knee), vec3(boost_knee + max(boost_knee_width, 1e-4)), rgb));

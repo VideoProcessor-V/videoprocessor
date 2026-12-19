@@ -490,6 +490,7 @@ void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImag
 	}
 	f.picturePassConnected = EntranceSegment::Wired(EntranceSegment::Stage::TemporalDetail);
 	f.latencyMode = effLat;
+	f.hasLatencyModeOverride = true;
 	f.tdGamesMode = vpvSettings.tdGamesMode;
 	f.lookaheadFrames = qp.tdBackwardOnly ? 0 : EffectiveTdLookaheadFrames();
 	f.backwardOnly = qp.tdBackwardOnly;

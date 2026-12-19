@@ -134,7 +134,8 @@ void VpvHostAccess::ImplState::PrepareVpPhasePicture(
 		{
 			++debugCount;
 			EnsureRebaseDispatch();
-			Vpv::MotionHost::LogDebugPhaseAb(d3d11->gpu, rebaseDispatch, a.luma, b.luma, motion.field, sourceSequence, nextSourceSequence, vpOutputPhase, vectors);
+			if (d3d11 && d3d11->gpu)
+				Vpv::MotionHost::LogDebugPhaseAb(d3d11->gpu, rebaseDispatch, a.luma, b.luma, motion.field, sourceSequence, nextSourceSequence, vpOutputPhase, vectors);
 		}
 	}
 	// Bug hunt 3 F5: a standalone gap pair on an active de-judder at its strength.
@@ -251,13 +252,13 @@ void VpvHostAccess::ImplState::ReleaseDejudder()
 	for (const FallbackCatalog::Decision& decision : VpMotion::DitherVectors::Tracker::Released())
 		SyncFallback(decision);
 	for (pl_tex& tex : dejudderNextTextures)
-		if (tex && d3d11) pl_tex_destroy(d3d11->gpu, &tex);
+		if (tex && d3d11 && d3d11->gpu) pl_tex_destroy(d3d11->gpu, &tex);
 	dejudderNextUploadedSequence = 0;
 	dejudderNextUpload.Clear();
 	dejudderAheadUpload.Clear();
 	for (pl_tex& tex : dejudderAheadTextures)
-		if (tex && d3d11) pl_tex_destroy(d3d11->gpu, &tex);
-	if (dejudderRgbScratch && d3d11) pl_tex_destroy(d3d11->gpu, &dejudderRgbScratch);
+		if (tex && d3d11 && d3d11->gpu) pl_tex_destroy(d3d11->gpu, &tex);
+	if (dejudderRgbScratch && d3d11 && d3d11->gpu) pl_tex_destroy(d3d11->gpu, &dejudderRgbScratch);
 	dejudderRgbLuma = nullptr;
 	dejudderAhead.Reset();
 	dejudderAheadPayload.reset();

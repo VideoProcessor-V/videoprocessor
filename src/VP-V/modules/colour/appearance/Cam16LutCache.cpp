@@ -36,17 +36,22 @@ namespace Cam16LutCache
 #define AP_PQ_C3 (2392.0 / 4096.0 * 32.0)
 #define AP_PI 3.14159265358979323846
 
+float ap_pow_pos(float base, float exp_v)
+{
+    return base > 0.0 ? pow(max(base, 1e-30), exp_v) : 0.0;
+}
+
 float ap_pq_from_nits(float nits)
 {
-    float p = pow(max(nits, 0.0) / 10000.0, AP_PQ_M1);
-    return pow((AP_PQ_C1 + AP_PQ_C2 * p) / (1.0 + AP_PQ_C3 * p), AP_PQ_M2);
+    float p = ap_pow_pos(max(nits, 0.0) / 10000.0, AP_PQ_M1);
+    return ap_pow_pos((AP_PQ_C1 + AP_PQ_C2 * p) / (1.0 + AP_PQ_C3 * p), AP_PQ_M2);
 }
 
 float ap_nits_from_pq(float pq)
 {
-    float e = pow(max(pq, 0.0), 1.0 / AP_PQ_M2);
+    float e = ap_pow_pos(max(pq, 0.0), 1.0 / AP_PQ_M2);
     float den = AP_PQ_C2 - AP_PQ_C3 * e;
-    return 10000.0 * pow(max(e - AP_PQ_C1, 0.0) / max(den, 1e-4), 1.0 / AP_PQ_M1);
+    return 10000.0 * ap_pow_pos(max(e - AP_PQ_C1, 0.0) / max(den, 1e-4), 1.0 / AP_PQ_M1);
 }
 
 float ap_trc_lin(float v)
@@ -55,10 +60,10 @@ float ap_trc_lin(float v)
     float r = a;
     if (apx_trc_kind < 1.5) {
         float b = max(apx_trc_param, 0.0);
-        float k = pow(b, 2.4);
-        r = (pow(a + b, 2.4) - k) / max(pow(1.0 + b, 2.4) - k, 1e-6);
+        float k = ap_pow_pos(b, 2.4);
+        r = (ap_pow_pos(a + b, 2.4) - k) / max(ap_pow_pos(1.0 + b, 2.4) - k, 1e-6);
     } else {
-        r = a <= 0.04045 ? a * (1.0 / 12.92) : pow((a + 0.055) * (1.0 / 1.055), 2.4);
+        r = a <= 0.04045 ? a * (1.0 / 12.92) : ap_pow_pos((a + 0.055) * (1.0 / 1.055), 2.4);
     }
     return v < 0.0 ? -r : r;
 }
@@ -69,10 +74,10 @@ float ap_trc_enc(float l)
     float r = a;
     if (apx_trc_kind < 1.5) {
         float b = max(apx_trc_param, 0.0);
-        float k = pow(b, 2.4);
-        r = pow(a * (pow(1.0 + b, 2.4) - k) + k, 1.0 / 2.4) - b;
+        float k = ap_pow_pos(b, 2.4);
+        r = ap_pow_pos(a * (ap_pow_pos(1.0 + b, 2.4) - k) + k, 1.0 / 2.4) - b;
     } else {
-        r = a <= 0.0031308 ? a * 12.92 : 1.055 * pow(a, 1.0 / 2.4) - 0.055;
+        r = a <= 0.0031308 ? a * 12.92 : 1.055 * ap_pow_pos(a, 1.0 / 2.4) - 0.055;
     }
     return l < 0.0 ? -r : r;
 }
@@ -83,7 +88,7 @@ float ap_to_rel(float v)
         return ap_nits_from_pq(v) / max(apx_ref_nits, 1e-6);
     if (apx_trc_kind > 0.5)
         return ap_trc_lin(v);
-    return pow(max(v, 0.0), max(apx_gamma, 1e-6));
+    return ap_pow_pos(max(v, 0.0), max(apx_gamma, 1e-6));
 }
 
 float ap_from_rel(float r)
@@ -93,7 +98,7 @@ float ap_from_rel(float r)
         return ap_pq_from_nits(r * max(apx_ref_nits, 1e-6));
     if (apx_trc_kind > 0.5)
         return ap_trc_enc(r);
-    return pow(r, 1.0 / max(apx_gamma, 1e-6));
+    return ap_pow_pos(r, 1.0 / max(apx_gamma, 1e-6));
 }
 
 const mat3 AP_M16 = mat3(0.401288, -0.250268, -0.002079,
@@ -105,7 +110,7 @@ const mat3 AP_M16_INV = mat3(1.862067855087233, 0.387526542878237, -0.0158414988
 
 float ap_compress(float fl, float x)
 {
-    float p = pow(fl * abs(x) / 100.0, 0.42);
+    float p = ap_pow_pos(fl * abs(x) / 100.0, 0.42);
     float v = 400.0 * p / (27.13 + p);
     return (x < 0.0 ? -v : v) + 0.1;
 }
@@ -114,7 +119,7 @@ float ap_uncompress(float fl, float ra)
 {
     float d = ra - 0.1;
     float ad = min(abs(d), 400.0);
-    float p = pow(27.13 * ad / max(400.0 - ad, 1.0 / 32768.0), 1.0 / 0.42);
+    float p = ap_pow_pos(27.13 * ad / max(400.0 - ad, 1.0 / 32768.0), 1.0 / 0.42);
     float v = min(100.0 / max(fl, 1e-12) * p, 1e30);
     return d < 0.0 ? -v : v;
 }
@@ -135,10 +140,10 @@ vec3 ap_forward(vec3 xyz)
         h += 2.0 * AP_PI;
     if (h >= 2.0 * AP_PI)
         h = 0.0;
-    float J = 100.0 * pow(max(aa / max(apr_aw, 1e-12), 0.0), apr_cz);
+    float J = 100.0 * ap_pow_pos(max(aa / max(apr_aw, 1e-12), 0.0), apr_cz);
     float denom = ra + ga + 1.05 * ba;
     float t = abs(denom) > 1e-12 ? (50000.0 / 13.0 * apr_nc * apr_nbb * ap_ecc(h) * sqrt(a * a + b * b)) / denom : 0.0;
-    float C = pow(max(t, 0.0), 0.9) * sqrt(J / 100.0) * apr_t;
+    float C = ap_pow_pos(max(t, 0.0), 0.9) * sqrt(J / 100.0) * apr_t;
     return vec3(J, C * apr_flq, h);
 }
 
@@ -147,9 +152,9 @@ vec3 ap_inverse(float J, float M, float h)
     float C = M / max(aps_flq, 1e-12);
     float jr = max(J, 0.0) / 100.0;
     float k = sqrt(jr) * aps_t;
-    float t = (k > 1e-12 && C > 0.0) ? pow(C / k, 1.0 / 0.9) : 0.0;
+    float t = (k > 1e-12 && C > 0.0) ? ap_pow_pos(C / k, 1.0 / 0.9) : 0.0;
     float et = ap_ecc(h);
-    float aa = aps_aw * pow(jr, 1.0 / max(aps_cz, 1e-12));
+    float aa = aps_aw * ap_pow_pos(jr, 1.0 / max(aps_cz, 1e-12));
     float p1 = t > 1e-12 ? (50000.0 / 13.0 * aps_nc * aps_nbb * et) / t : 0.0;
     float p2 = aa / max(aps_nbb, 1e-12) + 0.305;
     float p3 = 21.0 / 20.0;

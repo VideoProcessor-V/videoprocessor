@@ -177,7 +177,8 @@
 // Sign-preserving power: below-black values keep their sign and magnitude.
 vec3 spow(vec3 v, float e)
 {
-    return sign(v) * pow(abs(v), vec3(e));
+    vec3 a = abs(v);
+    return sign(v) * mix(vec3(0.0), pow(max(a, vec3(1e-30)), vec3(e)), greaterThan(a, vec3(0.0)));
 }
 
 vec3 soft_knee(vec3 x, float k)

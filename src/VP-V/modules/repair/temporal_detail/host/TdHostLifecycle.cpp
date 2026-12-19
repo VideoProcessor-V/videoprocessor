@@ -282,13 +282,14 @@ namespace TdV2
 		{
 			if (retiredGpu_->ownerGpu == nullptr || retiredGpu_->ownerGpu == gpu)
 			{
-				retiredGpu_->ReleaseAll(gpu, this);
+				const bool keepVram = (gpu_ && gpu_->vramDeclared);
+				retiredGpu_->ReleaseAll(gpu, keepVram ? nullptr : this);
 				retiredGpu_.reset();
 			}
 		}
 		if (gpu_)
 		{
-			if (gpu == nullptr && gpu_->ownerGpu != nullptr && gpu_->HoldsAnyGpu())
+			if ((gpu == nullptr || gpu != gpu_->ownerGpu) && gpu_->ownerGpu != nullptr && gpu_->HoldsAnyGpu())
 			{
 				if (retiredGpu_ && retiredGpu_->ownerGpu != gpu_->ownerGpu)
 				{
@@ -296,13 +297,15 @@ namespace TdV2
 					// do not partially tear down gpu_ before returning.
 					vramShedFallbackEngaged_ = false;
 					hasMainHistorySeq_ = false;
+					lastMainHistorySeq_ = 0;
+					lastMainOutPlanes_ = 0;
 					return;
 				}
 				gpu_->UnbindSpare();
 				gpu_->WithdrawScratchArenaExtra(this);
 				if (retiredGpu_)
 				{
-					retiredGpu_->ReleaseAll(gpu_->ownerGpu, this);
+					retiredGpu_->ReleaseAll(gpu_->ownerGpu, nullptr);
 					retiredGpu_.reset();
 				}
 				// Keep kUserTemporalDetail VramUsers accounting active while retiredGpu_ holds VRAM.
@@ -475,6 +478,8 @@ namespace TdV2
 		mixDouble(lastRebaseFactorX_);
 		mixDouble(lastRebaseFactorY_);
 		uint64_t flags = 0;
+		flags |= (rebaseActive_ ? 1ull : 0ull) << 61;
+		flags |= (lastRebaseScaled_ ? 1ull : 0ull) << 62;
 		flags |= (lastConfig_.enableA2eEmpiricalPrior ? 1ull : 0ull) << 0;
 		flags |= (lastConfig_.enableTwoFrameSameRoleStatsPool ? 1ull : 0ull) << 1;
 		flags |= (lastConfig_.enableAnchoredCarry ? 1ull : 0ull) << 2;
