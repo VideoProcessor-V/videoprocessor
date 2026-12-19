@@ -1275,7 +1275,7 @@ void VpvHostAccess::AfterBuild(LibplaceboVideoRenderer& r)
 		{
 			const bool effectiveOriginal = haveBuildOriginal ? buildOriginal : deferred.candidateOriginalPathway;
 			const bool effectiveProjectorRuns = !effectiveOriginal && deferred.projectorRuns;
-			rs.m_lowLatencyQueue = !effectiveOriginal && deferred.lowLatencyQueue;
+			rs.m_lowLatencyQueue.store(!effectiveOriginal && deferred.lowLatencyQueue, std::memory_order_release);
 			{
 				std::lock_guard<std::mutex> stateGuard(r.m_stateMutex);
 				rs.m_dynamicDrive.ApplyAcceptedSnapshot(
@@ -1296,7 +1296,7 @@ void VpvHostAccess::AfterBuild(LibplaceboVideoRenderer& r)
 		}
 		else if (haveBuildOriginal && buildOriginal)
 		{
-			rs.m_lowLatencyQueue = false;
+			rs.m_lowLatencyQueue.store(false, std::memory_order_release);
 			{
 				std::lock_guard<std::mutex> stateGuard(r.m_stateMutex);
 				rs.m_dynamicDrive.ApplyAcceptedSnapshot(
@@ -1370,7 +1370,7 @@ void VpvHostAccess::AfterBuild(LibplaceboVideoRenderer& r)
 		rs.m_pendingDynamicDriveAttach.store(false, std::memory_order_release);
 	}
 	s.diagRendererGeneration = r.m_callbackGeneration;
-	s.queueProfileLowLatency.store(rs.m_lowLatencyQueue, std::memory_order_release);
+	s.queueProfileLowLatency.store(rs.m_lowLatencyQueue.load(std::memory_order_acquire), std::memory_order_release);
 	s.SyncEffectiveLowLatency();
 	DiagnosticHistory::Global().RecordDecision(
 		"renderer-build",
@@ -1840,10 +1840,10 @@ void VpvHostAccess::OnApplyApplicationState(
 			rs.m_pendingDynamicDriveAttach.store(!implReadyNow && acceptedVpvDrive, std::memory_order_release);
 		}
 
-		rs.m_lowLatencyQueue = nextLowLatencyQueue;
+		rs.m_lowLatencyQueue.store(nextLowLatencyQueue, std::memory_order_release);
 		if (s)
 		{
-			s->queueProfileLowLatency.store(rs.m_lowLatencyQueue, std::memory_order_release);
+			s->queueProfileLowLatency.store(rs.m_lowLatencyQueue.load(std::memory_order_acquire), std::memory_order_release);
 			s->SyncEffectiveLowLatency();
 		}
 	}

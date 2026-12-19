@@ -1489,7 +1489,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	bool m_ingressClassifiedBeforeRate = false;
 	std::string m_requestedShaderFingerprint;
 	LedDrive::DynamicDriveHost m_dynamicDrive;
-	bool m_lowLatencyQueue = false;
+	std::atomic<bool> m_lowLatencyQueue{ false };
 	std::atomic<bool> m_unattachedOriginalLock{ false };
 	std::atomic_bool m_calibrationPatternActive{ false };
 	void EndCalibrationPatternsForTeardown(ImplState* implHint = nullptr);

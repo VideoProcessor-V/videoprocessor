@@ -194,30 +194,35 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 		using ActiveImplCandidate = VpvPreparedAnalysisOwnerCandidate;
 		std::vector<ActiveImplCandidate> candidates;
 		size_t matchedIdx = ~size_t(0);
+		std::vector<std::shared_ptr<ImplState>> implSnapshot;
 		{
 			std::lock_guard<std::mutex> storeLock(VpvHostStore::StoreMutex());
-			candidates.reserve(VpvHostStore::ImplMap().size());
+			implSnapshot.reserve(VpvHostStore::ImplMap().size());
 			for (const auto& kv : VpvHostStore::ImplMap())
 			{
-				if (!kv.second)
-					continue;
-				ActiveImplCandidate c;
-				{
-					std::lock_guard<std::mutex> pubLock(kv.second->publishedVpvMutex);
-					c.havePublished = kv.second->publishedVpvAvailable;
-					if (c.havePublished)
-					{
-						c.originalPathway = kv.second->publishedOriginalPathway;
-						c.sourceRange = kv.second->publishedVpvSettings.sourceRange;
-					}
-				}
-				c.drawNominalRange = kv.second->publishedDrawFileNominalRange.load(std::memory_order_acquire);
-				c.currentGen = kv.second->publishedFrameGeneration.load(std::memory_order_acquire);
-				c.currentFormatKey = kv.second->publishedFormatKey.load(std::memory_order_acquire);
-				if (cacheOwner && kv.second == cacheOwner)
-					matchedIdx = candidates.size();
-				candidates.push_back(std::move(c));
+				if (kv.second)
+					implSnapshot.push_back(kv.second);
 			}
+		}
+		candidates.reserve(implSnapshot.size());
+		for (const auto& impl : implSnapshot)
+		{
+			ActiveImplCandidate c;
+			{
+				std::lock_guard<std::mutex> pubLock(impl->publishedVpvMutex);
+				c.havePublished = impl->publishedVpvAvailable;
+				if (c.havePublished)
+				{
+					c.originalPathway = impl->publishedOriginalPathway;
+					c.sourceRange = impl->publishedVpvSettings.sourceRange;
+				}
+			}
+			c.drawNominalRange = impl->publishedDrawFileNominalRange.load(std::memory_order_acquire);
+			c.currentGen = impl->publishedFrameGeneration.load(std::memory_order_acquire);
+			c.currentFormatKey = impl->publishedFormatKey.load(std::memory_order_acquire);
+			if (cacheOwner && impl == cacheOwner)
+				matchedIdx = candidates.size();
+			candidates.push_back(std::move(c));
 		}
 		if (matchedIdx == ~size_t(0))
 			queuedNominalRange = FileFrameTiming::kNominalRangeUnknown;

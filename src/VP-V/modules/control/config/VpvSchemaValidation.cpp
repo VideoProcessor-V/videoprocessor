@@ -1081,38 +1081,18 @@ namespace Vpv
 	{
 		namespace
 		{
-			bool IsVpvLiveSection(const std::string& normalized)
-			{
-				return normalized == "vpv" || normalized == "vpv.camera" || normalized == "vpv.skeleton" ||
-					normalized == "ambient" ||
-					normalized == "led_drive" || ConfigurationApplyPolicy::HasPrefix(normalized, "led_drive") ||
-					normalized == "dynamic_drive" || ConfigurationApplyPolicy::HasPrefix(normalized, "dynamic_drive") ||
-					normalized == "projector" || ConfigurationApplyPolicy::HasPrefix(normalized, "projector") ||
-					normalized == "calibration" || ConfigurationApplyPolicy::HasPrefix(normalized, "calibration");
-			}
-
-			bool IsVpvRestartKey(const std::string& section, const std::string& key)
-			{
-				if (section != "vpv" && section != "vprenderer" && section != "vpvr.display" && section != "display")
-					return false;
-				return key == "pipeline_original_pathway" || key == "pipeline_order" ||
-					key == "pipeline_entrance_once" || key == "output_segments_merged" ||
-					key == "frame_analysis_store" || key == "resync_event" ||
-					key == "entrance_gpu_drain";
-			}
-
 			ConfigurationApplyPolicy::Action ClassifyOne(const ConfigurationApplyPolicy::Change& change,
 				bool directShowActive)
 			{
 				const std::string section = ConfigurationApplyPolicy::NormalizeSection(change.section);
 				const std::string key = ConfigurationApplyPolicy::NormalizeSection(change.key);
-				if (IsVpvRestartKey(section, key))
+				if (Vpv::ApplyPolicyDetail::IsVpvRestartKey(section, key))
 					return ConfigurationApplyPolicy::Action::RestartRenderer;
 				if (section == "vpv" && key == "rpc_sidecar_allow_lan")
 					return ConfigurationApplyPolicy::Action::SaveOnly;   // read when the sidecar server starts
 				if (Vpv::ApplyPolicyDetail::IsVpvInterfaceKey(section, key))
 					return ConfigurationApplyPolicy::Action::ApplyInterface;
-				if (IsVpvLiveSection(section))
+				if (Vpv::ApplyPolicyDetail::IsVpvLiveSection(section))
 					return ConfigurationApplyPolicy::Action::ApplyProfiles;
 				return ConfigurationApplyPolicy::ClassifyChange(change, directShowActive);
 			}

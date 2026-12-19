@@ -824,6 +824,7 @@ namespace Vpv
 			Settings settings;
 			Vpv::TapSource::Counters tapCounters;   // P10 D5: per-frame GPU-source / CPU-tap causes (the phase C reader counts into it)
 			uint64_t activeRenderSeq = 0;           // W23-BLOCKER1: unretired sourceSequence across multi-draw & cadenceRepeat
+			std::atomic<bool> resetActiveRenderSeqPending{ false };  // Box2 A-01: cross-thread reset on epoch bump / discontinuity
 			uint64_t lastAfterRenderSeq = 0;        // W23-NEON-H2: detects secondary draws / cadence repeats without inflating skipped
 			std::atomic<bool> active{ false };
 			std::atomic<bool> reporting{ false };   // off, but an invalid key is being shown
@@ -2860,6 +2861,7 @@ namespace Vpv
 							if (!curHr || curHr->seal.Eras() > 1u)
 							{
 								s2->resetSparePending.store(true, std::memory_order_release);
+								s2->resetActiveRenderSeqPending.store(true, std::memory_order_release);
 								if (const std::shared_ptr<FaceMask::Producer> fp = std::atomic_load(&s2->face))
 									fp->Reset();
 								if (const std::shared_ptr<MemoHost> mhq = MemoEntryOf(host))
@@ -4938,6 +4940,7 @@ namespace Vpv
 					if (const std::shared_ptr<HostState> hst = std::atomic_load(&rec->lane))
 					{
 						hst->resetSparePending.store(true, std::memory_order_release);
+						hst->resetActiveRenderSeqPending.store(true, std::memory_order_release);
 						if (f.kind == RE::QueueEvent::Flush)
 						{
 							std::lock_guard<std::mutex> runLock(hst->sceneRunMutex);
@@ -5278,6 +5281,11 @@ namespace Vpv
 				? std::atomic_load(&rec->memo) : nullptr;
 			// W23-BLOCKER1 + SWEEP-04: cadenceRepeat keeps sourceSequence sealed & unretired even when analysis_lane=off;
 			// if analysis_lane became active between refreshes (activeRenderSeq == 0), let Begin(*st) run to seal the lane.
+			if (c.phase == RE::FramePhase::Begin && st && st->resetActiveRenderSeqPending.exchange(false, std::memory_order_acq_rel))
+			{
+				st->activeRenderSeq = 0;
+				st->lastAfterRenderSeq = 0;
+			}
 			const bool laneActiveNow = st && st->active.load(std::memory_order_acquire);
 			if (c.phase == RE::FramePhase::Begin && c.seq > 0
 				&& ((st && st->activeRenderSeq == static_cast<uint64_t>(c.seq))

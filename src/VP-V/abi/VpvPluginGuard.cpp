@@ -289,6 +289,8 @@ namespace Vpv
 					std::lock_guard<std::mutex> lock(g_refusalMutex);
 					modules[0] = g_attachedModules[0];
 					modules[1] = g_attachedModules[1];
+					g_attachedModules[0] = nullptr;
+					g_attachedModules[1] = nullptr;
 				}
 				for (size_t i = 0; i < 2; ++i)
 				{

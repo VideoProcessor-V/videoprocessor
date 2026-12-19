@@ -111,7 +111,6 @@ namespace Vpv
             if (text.isEmpty()) return;
             bool ok = false;
             double value = QLocale::c().toDouble(text, &ok);
-            if (!ok) value = text.toDouble(&ok);
             if (!ok) return;
             value = (std::min)(hi, (std::max)(lo, lo + std::round((value - lo) / step) * step));
             const QString clean = QString::number(std::round(value * 100.0) / 100.0, 'g', 12);
@@ -129,7 +128,6 @@ namespace Vpv
             if (text.isEmpty() || text.compare(QStringLiteral("Auto"), Qt::CaseInsensitive) == 0) return;
             bool ok = false;
             double value = QLocale::c().toDouble(text, &ok);
-            if (!ok) value = text.toDouble(&ok);
             if (!ok) { edit->clear(); return; }
             value = (std::min)(hi, (std::max)(lo, value));
             const double scale = std::pow(10.0, decimals);
@@ -522,22 +520,6 @@ namespace Vpv
                 if (auto* label = qobject_cast<QLabel*>(dejudderTasteForm->labelForField(edit)))
                     label->setText(label->text() + QStringLiteral(" (") + range + QStringLiteral(")"));
                 edit->setAccessibleDescription(QStringLiteral("Allowed: %1.").arg(range));
-                QObject::connect(edit, &QLineEdit::editingFinished, receiver, [edit, lo, hi, decimals]() {
-                    // Leaving an inherited field untouched writes no override (hunt 2, L5).
-                    if (edit->property("inherited").toBool()) return;
-                    QString text = edit->text().trimmed();
-                    if (text.isEmpty() || text.compare(QStringLiteral("Auto"), Qt::CaseInsensitive) == 0)
-                        return;   // unset: the default
-                    bool ok = false;
-                    double value = QLocale::c().toDouble(text, &ok);
-                    if (!ok) value = text.toDouble(&ok);
-                    if (!ok) { edit->clear(); return; }
-                    value = (std::min)(hi, (std::max)(lo, value));
-                    const double scale = std::pow(10.0, decimals);
-                    value = std::round(value * scale) / scale;
-                    const QString clean = QString::number(value, 'g', 12);
-                    if (clean != edit->text()) edit->setText(clean);
-                });
                 // The reset inside the field: this one value back to the slider position's.
                 QAction* fieldReset = edit->addAction(edit->style()->standardIcon(QStyle::SP_BrowserReload), QLineEdit::TrailingPosition);
                 fieldReset->setObjectName(edit->objectName() + QStringLiteral(".reset"));
@@ -1017,22 +999,6 @@ namespace Vpv
                 if (auto* label = qobject_cast<QLabel*>(pictureForm->labelForField(edit)))
                     label->setText(label->text() + QStringLiteral(" (") + range + QStringLiteral(")"));
                 edit->setAccessibleDescription(QStringLiteral("Allowed: %1.").arg(range));
-                QObject::connect(edit, &QLineEdit::editingFinished, receiver, [edit, lo, hi, decimals]() {
-                    // Leaving an inherited field untouched writes no override (hunt 2, L5).
-                    if (edit->property("inherited").toBool()) return;
-                    QString text = edit->text().trimmed();
-                    if (text.isEmpty() || text.compare(QStringLiteral("Auto"), Qt::CaseInsensitive) == 0)
-                        return;   // unset: the default
-                    bool ok = false;
-                    double value = QLocale::c().toDouble(text, &ok);
-                    if (!ok) value = text.toDouble(&ok);
-                    if (!ok) { edit->clear(); return; }
-                    value = (std::min)(hi, (std::max)(lo, value));
-                    const double scale = std::pow(10.0, decimals);
-                    value = std::round(value * scale) / scale;
-                    const QString clean = QString::number(value, 'g', 12);
-                    if (clean != edit->text()) edit->setText(clean);
-                });
                 QAction* fieldReset = edit->addAction(edit->style()->standardIcon(QStyle::SP_BrowserReload), QLineEdit::TrailingPosition);
                 fieldReset->setObjectName(edit->objectName() + QStringLiteral(".reset"));
                 fieldReset->setToolTip(QStringLiteral("Back to the slider position's value"));

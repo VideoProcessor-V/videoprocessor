@@ -573,13 +573,11 @@ namespace Vpv
 					}
 				}
 
+				std::lock_guard<std::mutex> lock(state->mutex);
+				if (!state->tex)
 				{
-					std::lock_guard<std::mutex> lock(state->mutex);
-					if (!state->tex)
-					{
-						state->toastAttachedThisFrame = false;
-						return false;
-					}
+					state->toastAttachedThisFrame = false;
+					return false;
 				}
 
 				// ---- 3. Compute placement & attach 5th pl_overlay ----
@@ -647,7 +645,10 @@ namespace Vpv
 				if (originalPathway)
 					return false;
 				const std::shared_ptr<ToastState> state = LoadState(host);
-				if (!state || !state->toastAttachedThisFrame || !state->tex)
+				if (!state)
+					return false;
+				std::lock_guard<std::mutex> lock(state->mutex);
+				if (!state->toastAttachedThisFrame || !state->tex)
 					return false;
 
 				const bool overlaysStripped = (destination.overlays != state->mergedOverlays);

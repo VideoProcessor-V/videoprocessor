@@ -107,10 +107,13 @@ namespace
 			InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeBytes);
 			std::vector<unsigned char> attributeStorage(attributeBytes);
 			auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributeStorage.data());
-			if (!InitializeProcThreadAttributeList(attributes, 1, 0, &attributeBytes) ||
+			const bool attrInit = InitializeProcThreadAttributeList(attributes, 1, 0, &attributeBytes) != FALSE;
+			if (!attrInit ||
 				!UpdateProcThreadAttribute(attributes, 0, kPseudoConsoleAttribute, console, sizeof(console), nullptr, nullptr))
 			{
 				error = LastErrorText("UpdateProcThreadAttribute");
+				if (attrInit)
+					DeleteProcThreadAttributeList(attributes);
 				Shutdown();
 				return false;
 			}
@@ -150,6 +153,7 @@ namespace
 
 		bool Write(const std::string& bytes) override
 		{
+			std::lock_guard<std::mutex> writeLock(inputWriteMutex);
 			if (!inputWrite) return false;
 			DWORD written = 0;
 			return WriteFile(inputWrite, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
@@ -217,12 +221,18 @@ namespace
 				Api().close(console);   // ends the console host; the reader then sees the pipe close
 				console = nullptr;
 			}
-			if (inputWrite) { CloseHandle(inputWrite); inputWrite = nullptr; }
+			{
+				std::lock_guard<std::mutex> writeLock(inputWriteMutex);
+				if (inputWrite) { CloseHandle(inputWrite); inputWrite = nullptr; }
+			}
 			if (reader.joinable())
 			{
 				const HANDLE thread = reader.native_handle();
-				if (WaitForSingleObject(thread, 3000) == WAIT_TIMEOUT)
-					CancelSynchronousIo(thread);
+				while (WaitForSingleObject(thread, 3000) == WAIT_TIMEOUT)
+				{
+					if (!CancelSynchronousIo(thread) && GetLastError() != ERROR_NOT_FOUND)
+						break;
+				}
 				reader.join();
 			}
 			if (outputRead) { CloseHandle(outputRead); outputRead = nullptr; }
@@ -237,6 +247,7 @@ namespace
 		HANDLE process = nullptr;
 		HANDLE job = nullptr;
 		std::thread reader;
+		std::mutex inputWriteMutex;
 		std::mutex mutex;
 		std::condition_variable changed;
 		std::string buffer;

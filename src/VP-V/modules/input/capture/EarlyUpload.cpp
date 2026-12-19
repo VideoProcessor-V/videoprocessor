@@ -868,7 +868,7 @@ void EarlyUpload::UsedReader(Slot& slot)
 		return;
 	std::lock_guard<std::mutex> guard(lock);
 	if (!ready.load(std::memory_order_acquire) || slot.pool != poolId.load(std::memory_order_acquire) ||
-		!readerContext || static_cast<size_t>(slot.index) >= entries.size())
+		!readerContext || !readerReleasedFenceR || static_cast<size_t>(slot.index) >= entries.size())
 		return;
 	const uint64_t value = ++nextReaderValue;
 	readerContext->Signal(readerReleasedFenceR, value);

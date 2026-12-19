@@ -396,12 +396,17 @@ void VpvHostAccess::OnStateAccepted(
 		}
 		if (queueEmpty)
 			ArmRenderSourceTransitionReset(*s);
+		VideoStateComPtr stateRef;
+		{
+			std::lock_guard<std::mutex> stateGuard(r.m_stateMutex);
+			stateRef = r.m_videoState;
+		}
 		RendererExtension::NotifyLifecycle(
 			RendererExtension::Lifecycle::StateAccepted,
 			s,
 			nullptr,
 			nullptr,
-			r.m_videoState.p);
+			stateRef.p);
 	}
 }
 
