@@ -154,8 +154,10 @@ void VpvHostAccess::RendererState::ResumeLedDriveAfterTest()
 bool VpvHostAccess::RendererState::GetDejudderStatus(CString& status) const
 {
 	status.Empty();
+	if (m_unattachedOriginalLock.load(std::memory_order_acquire))
+		return false;
 	const std::shared_ptr<ImplState> impl = FindImplShared();
-	if (!impl || impl->pipelineSlots.OriginalPathway())
+	if (!impl || impl->unattachedOriginalLock.load(std::memory_order_acquire) || impl->pipelineSlots.OriginalPathway())
 		return false;
 	std::lock_guard<std::mutex> guard(impl->dejudderStatusMutex);
 	if (impl->dejudderStatus.empty())
@@ -170,20 +172,23 @@ bool VpvHostAccess::RendererState::GetFallbacksStatus(CString& status) const
 	const std::shared_ptr<ImplState> impl = FindImplShared();
 	if (!impl)
 		return false;
-	std::vector<FallbackStatus::Entry> merged = impl->fallbacks.Entries();
-	if (!impl->unattachedOriginalLock.load(std::memory_order_acquire) &&
-		!impl->pipelineSlots.OriginalPathway())
+	const bool originalPath = m_unattachedOriginalLock.load(std::memory_order_acquire) ||
+		impl->unattachedOriginalLock.load(std::memory_order_acquire) ||
+		impl->pipelineSlots.OriginalPathway();
+	std::vector<FallbackStatus::Entry> merged;
+	if (!originalPath)
 	{
+		merged = impl->fallbacks.Entries();
 		const FallbackCatalog::Decision retireFb = VpWarmupReaper::RetireFallbackDecision(impl->warmupReaperOwnerId);
 		if (retireFb.engaged)
 			FallbackStatus::MergeEntry(merged, { retireFb.id, retireFb.reason });
+		std::vector<std::string> extra;
+		RendererExtension::CollectStatusLines(
+			RendererExtension::StatusKind::Fallbacks,
+			impl.get(),
+			extra);
+		FallbackStatus::MergeStatusLines(merged, extra);
 	}
-	std::vector<std::string> extra;
-	RendererExtension::CollectStatusLines(
-		RendererExtension::StatusKind::Fallbacks,
-		impl.get(),
-		extra);
-	FallbackStatus::MergeStatusLines(merged, extra);
 	const std::string line = FallbackStatus::Format(merged);
 	status = CString(line.c_str());
 	return true;
@@ -204,9 +209,10 @@ bool VpvHostAccess::RendererState::GetModuleStatus(
 			const auto take = [&line](VpStatusText::Line<wchar_t>& to, bool known) {
 				to.Set(known, line.GetString());
 			};
-			const bool originalPath = impl
-				? impl->pipelineSlots.OriginalPathway()
-				: m_unattachedOriginalLock.load(std::memory_order_acquire);
+			const bool originalPath = m_unattachedOriginalLock.load(std::memory_order_acquire) ||
+				!impl ||
+				impl->unattachedOriginalLock.load(std::memory_order_acquire) ||
+				impl->pipelineSlots.OriginalPathway();
 			take(lines.fallbacks, GetFallbacksStatus(line));
 			if (!originalPath)
 			{
@@ -432,6 +438,12 @@ bool VpvHostAccess::RendererState::ToggleDvCompareCapture(CString& status)
 
 bool VpvHostAccess::RendererState::GetLedDriveStatus(CString& status) const
 {
+	status.Empty();
+	if (m_unattachedOriginalLock.load(std::memory_order_acquire))
+		return false;
+	const std::shared_ptr<ImplState> impl = FindImplShared();
+	if (impl && (impl->unattachedOriginalLock.load(std::memory_order_acquire) || impl->pipelineSlots.OriginalPathway()))
+		return false;
 	status = CString(m_dynamicDrive.StatusText().c_str());
 	return true;
 }
@@ -439,8 +451,10 @@ bool VpvHostAccess::RendererState::GetLedDriveStatus(CString& status) const
 bool VpvHostAccess::RendererState::GetSourceResolutionStatus(CString& status) const
 {
 	status.Empty();
+	if (m_unattachedOriginalLock.load(std::memory_order_acquire))
+		return false;
 	const std::shared_ptr<ImplState> impl = FindImplShared();
-	if (!impl || impl->pipelineSlots.OriginalPathway())
+	if (!impl || impl->unattachedOriginalLock.load(std::memory_order_acquire) || impl->pipelineSlots.OriginalPathway())
 		return false;
 	const auto& monitor = impl->vpv.sourceAnalysis.sourceMonitor;
 	const std::string selection = monitor.Selection();
@@ -458,8 +472,10 @@ bool VpvHostAccess::RendererState::GetContentIntentStatus(
 	ContentIntentStatus& status) const
 {
 	status = {};
+	if (m_unattachedOriginalLock.load(std::memory_order_acquire))
+		return false;
 	const std::shared_ptr<ImplState> impl = FindImplShared();
-	if (!impl || impl->pipelineSlots.OriginalPathway())
+	if (!impl || impl->unattachedOriginalLock.load(std::memory_order_acquire) || impl->pipelineSlots.OriginalPathway())
 		return false;
 	status = impl->contentIntent->Status();
 	return status.enabled;
@@ -470,8 +486,10 @@ bool VpvHostAccess::RendererState::GetContentIntentStatus(
 bool VpvHostAccess::RendererState::GetIntentStatus(IntentStatus& status) const
 {
 	status = {};
+	if (m_unattachedOriginalLock.load(std::memory_order_acquire))
+		return false;
 	const std::shared_ptr<ImplState> impl = FindImplShared();
-	if (!impl || impl->pipelineSlots.OriginalPathway())
+	if (!impl || impl->unattachedOriginalLock.load(std::memory_order_acquire) || impl->pipelineSlots.OriginalPathway())
 		return false;
 	status.motion = impl->vpv.motion.intent.intentInterpreter->MotionStatus();
 	auto& ledIntent = impl->vpv.led.intent;
@@ -494,8 +512,10 @@ bool VpvHostAccess::RendererState::GetIntentStatus(IntentStatus& status) const
 void VpvHostAccess::RendererState::SetAmbientLux(
 	double lux, bool valid, double nowSeconds)
 {
+	if (m_unattachedOriginalLock.load(std::memory_order_acquire))
+		return;
 	const std::shared_ptr<ImplState> impl = FindImplShared();
-	if (!impl || impl->pipelineSlots.OriginalPathway())
+	if (!impl || impl->unattachedOriginalLock.load(std::memory_order_acquire) || impl->pipelineSlots.OriginalPathway())
 		return;
 	auto& ledIntent = impl->vpv.led.intent;
 	std::lock_guard<std::mutex> guard(ledIntent.intentMutex);

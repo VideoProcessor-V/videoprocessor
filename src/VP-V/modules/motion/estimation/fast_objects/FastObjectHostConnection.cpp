@@ -368,8 +368,18 @@ namespace FastObjects
 			if (boundGpu != gpu || rbW != gw || rbH != gh || !readback.Active())
 			{
 				const bool gpuChanged = (boundGpu != nullptr && boundGpu != gpu);
+				const bool dimsChanged = (rbW != gw || rbH != gh);
 				if (gpuChanged)
 					readback.AbandonDevice();
+				if (gpuChanged || dimsChanged)
+				{
+					for (CachedMap& c : cache)
+					{
+						c.valid = false;
+						c.seq = 0;
+						c.varNorm.clear();
+					}
+				}
 				uint64_t dropped = 0;
 				for (PendingSlot& p : pending)
 				{

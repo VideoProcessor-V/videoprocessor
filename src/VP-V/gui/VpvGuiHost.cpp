@@ -1996,7 +1996,7 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 					if (hasRgb12) effectivePrefs.rgb12 = vpvDeckLinkPrefs.rgb12;
 					if (dlg.m_blackMagicDeviceDiscoverer)
 					{
-						try { dlg.m_blackMagicDeviceDiscoverer->Stop(); } catch (const std::exception&) {}
+						try { dlg.m_blackMagicDeviceDiscoverer->Stop(); } catch (const std::exception& ex) { DebugLog::Log("DeckLink discoverer stop failed: %s", ex.what()); }
 						dlg.m_blackMagicDeviceDiscoverer.Release();
 					}
 					dlg.m_blackMagicDeviceDiscoverer = new BlackMagicDeckLinkCaptureDeviceDiscoverer(

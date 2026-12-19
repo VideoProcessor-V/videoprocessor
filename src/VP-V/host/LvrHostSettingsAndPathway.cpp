@@ -1396,6 +1396,8 @@ void VpvHostAccess::BeforeDisplayChange(LibplaceboVideoRenderer& r)
 	if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get()))
 	{
 		s->InvalidateOutputDepthCache();
+		if (s->unattachedOriginalLock.load(std::memory_order_acquire) || s->pipelineSlots.OriginalPathway())
+			return;
 		s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
 		s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
 		{

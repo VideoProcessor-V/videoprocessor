@@ -16,10 +16,10 @@ namespace CameraLink
 
 	GuidanceCountsRing::~GuidanceCountsRing()
 	{
-		if (!m_gpu)
-			return;
 		if (m_native)
 			m_native->Release();
+		if (!m_gpu)
+			return;
 		bool any = false;
 		for (const Entry& e : m_entries)
 			any = any || e.busy;

@@ -14,7 +14,9 @@
 #include <VP-V/host/VpvLvrSeam.h>
 
 #include <DebugLog.h>
+#include <atomic>
 #include <cstring>
+#include <exception>
 
 // VP-V extension ABI (M2 P2, D-P2b): the export the loader requires (VpvPluginGuard.h refuses a DLL without it or
 // with another number). It lives here, in a VP-V file compiled into both renderer DLLs, so the host's export file
@@ -28,6 +30,25 @@ VideoProcessorLibplaceboVpvAbi()
 namespace
 {
 	Vpv::AttachGate g_attachGate;   // this DLL instance's handshake state
+	std::atomic<uint64_t> g_abiBoundaryFaults{ 0 };
+
+	void RecordAbiFault(const char* op, const char* what) noexcept
+	{
+		const uint64_t n = g_abiBoundaryFaults.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (n <= 3u || (n & 255u) == 0u)
+		{
+			try
+			{
+				DebugLog::Log("VP-V ABI boundary fault in %s (#%llu): %s",
+					op ? op : "unknown",
+					static_cast<unsigned long long>(n),
+					(what && what[0]) ? what : "unknown exception");
+			}
+			catch (...)
+			{
+			}
+		}
+	}
 }
 
 // F1 of the P2 opus gate: the attach export. A VP loader calls it with kVpvExtensionAbi after the pairing checks;
@@ -42,8 +63,14 @@ VideoProcessorLibplaceboVpvAttach(uint32_t abi)
 		DebugLog::Log("VP-V extension attach: abi=%u expected=%u %s", abi, Vpv::kVpvExtensionAbi, accepted ? "accepted" : "refused");
 		return accepted;
 	}
+	catch (const std::exception& e)
+	{
+		RecordAbiFault("VideoProcessorLibplaceboVpvAttach", e.what());
+		return false;
+	}
 	catch (...)
 	{
+		RecordAbiFault("VideoProcessorLibplaceboVpvAttach", nullptr);
 		return false;
 	}
 }
@@ -99,12 +126,14 @@ namespace Vpv
 				bool SetOverlay(const uint32_t* bgraPixels, int width, int height, int strideBytes, int corner) override
 				{
 					try { return VpvHostAccess::SetActivityToastOverlay(renderer, bgraPixels, width, height, strideBytes, corner); }
-					catch (...) { return false; }
+					catch (const std::exception& e) { RecordAbiFault("ActivityToast::SetOverlay", e.what()); return false; }
+					catch (...) { RecordAbiFault("ActivityToast::SetOverlay", nullptr); return false; }
 				}
 				bool GetSnapshot(VpvActivityToast::LiveActivitySnapshot& snapshot) const override
 				{
 					try { return VpvHostAccess::GetActivityToastSnapshot(renderer, snapshot); }
-					catch (...) { return false; }
+					catch (const std::exception& e) { RecordAbiFault("ActivityToast::GetSnapshot", e.what()); return false; }
+					catch (...) { RecordAbiFault("ActivityToast::GetSnapshot", nullptr); return false; }
 				}
 				LibplaceboVideoRenderer& renderer;
 			};
@@ -115,7 +144,8 @@ namespace Vpv
 				uint64_t GetHostInstanceId() const override
 				{
 					try { return VpvHostAccess::GetActivityToastHostInstanceId(renderer); }
-					catch (...) { return 0; }
+					catch (const std::exception& e) { RecordAbiFault("ActivityToastHostId::GetHostInstanceId", e.what()); return 0; }
+					catch (...) { RecordAbiFault("ActivityToastHostId::GetHostInstanceId", nullptr); return 0; }
 				}
 				LibplaceboVideoRenderer& renderer;
 			};
@@ -126,22 +156,26 @@ namespace Vpv
 				void SyncSceneDemand(bool running) override
 				{
 					try { VpvHostAccess::SyncHdrVetoSceneDemand(renderer, running); }
-					catch (...) {}
+					catch (const std::exception& e) { RecordAbiFault("HdrVetoScene::SyncSceneDemand", e.what());  }
+					catch (...) { RecordAbiFault("HdrVetoScene::SyncSceneDemand", nullptr);  }
 				}
 				bool ResolveCaptureSequence(uint64_t captureCounter, int64_t timestampTicks, uint64_t& sourceSeqOut) const override
 				{
 					try { return VpvHostAccess::ResolveHdrVetoCaptureSequence(renderer, captureCounter, timestampTicks, sourceSeqOut); }
-					catch (...) { return false; }
+					catch (const std::exception& e) { RecordAbiFault("HdrVetoScene::ResolveCaptureSequence", e.what()); return false; }
+					catch (...) { RecordAbiFault("HdrVetoScene::ResolveCaptureSequence", nullptr); return false; }
 				}
 				bool PeekSceneCut(uint64_t sequence, bool& cutOut) const override
 				{
 					try { return VpvHostAccess::PeekHdrVetoSceneCut(renderer, sequence, cutOut); }
-					catch (...) { return false; }
+					catch (const std::exception& e) { RecordAbiFault("HdrVetoScene::PeekSceneCut", e.what()); return false; }
+					catch (...) { RecordAbiFault("HdrVetoScene::PeekSceneCut", nullptr); return false; }
 				}
 				uint64_t LatestSealedSceneSequence(uint64_t* storeDepthOut) const override
 				{
 					try { return VpvHostAccess::LatestSealedHdrVetoSceneSequence(renderer, storeDepthOut); }
-					catch (...) { return 0; }
+					catch (const std::exception& e) { RecordAbiFault("HdrVetoScene::LatestSealedSceneSequence", e.what()); return 0; }
+					catch (...) { RecordAbiFault("HdrVetoScene::LatestSealedSceneSequence", nullptr); return 0; }
 				}
 				LibplaceboVideoRenderer& renderer;
 			};
@@ -152,17 +186,20 @@ namespace Vpv
 				void NoteNextFrameHdr10Plus(const Hdr10PlusMetadata& meta) override
 				{
 					try { VpvHostAccess::NoteNextFrameHdr10Plus(renderer, meta); }
-					catch (...) {}
+					catch (const std::exception& e) { RecordAbiFault("Hdr10PlusSideData::NoteNextFrameHdr10Plus", e.what());  }
+					catch (...) { RecordAbiFault("Hdr10PlusSideData::NoteNextFrameHdr10Plus", nullptr);  }
 				}
 				bool NoteNextFrameHdr10PlusT35(const uint8_t* data, size_t size) override
 				{
 					try { return VpvHostAccess::NoteNextFrameHdr10PlusT35(renderer, data, size); }
-					catch (...) { return false; }
+					catch (const std::exception& e) { RecordAbiFault("Hdr10PlusSideData::NoteNextFrameHdr10PlusT35", e.what()); return false; }
+					catch (...) { RecordAbiFault("Hdr10PlusSideData::NoteNextFrameHdr10PlusT35", nullptr); return false; }
 				}
 				void ClearPendingHdr10Plus() override
 				{
 					try { VpvHostAccess::ClearPendingHdr10Plus(renderer); }
-					catch (...) {}
+					catch (const std::exception& e) { RecordAbiFault("Hdr10PlusSideData::ClearPendingHdr10Plus", e.what());  }
+					catch (...) { RecordAbiFault("Hdr10PlusSideData::ClearPendingHdr10Plus", nullptr);  }
 				}
 				LibplaceboVideoRenderer& renderer;
 			};

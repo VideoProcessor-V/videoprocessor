@@ -28,6 +28,7 @@
 #include <VP-V/modules/scaling/rebase/EntranceGpuDrain.h>
 #include <VP-V/segments/CoreSegmentCaches.h>
 #include <DebugLog.h>
+#include <atomic>
 
 #include <algorithm>
 #include <cmath>
@@ -884,8 +885,21 @@ namespace OutputSegments
 				}
 				if (st.lutCache.LastRebuilt() || !st.lutTex || !st.lutOutTex)
 				{
-					DitherNeedGpuState::UploadLut1024(req.gpu, st.lutTex, LightLevel::PackTexels(*lutPtr));
-					DitherNeedGpuState::UploadLut1024(req.gpu, st.lutOutTex, LightLevel::PackOutputTexels(*lutPtr));
+					const bool lutOk = DitherNeedGpuState::UploadLut1024(req.gpu, st.lutTex, LightLevel::PackTexels(*lutPtr));
+					const bool lutOutOk = DitherNeedGpuState::UploadLut1024(req.gpu, st.lutOutTex, LightLevel::PackOutputTexels(*lutPtr));
+					if (!lutOk || !lutOutOk)
+					{
+						static std::atomic<uint64_t> s_lutUploadFaults{ 0 };
+						const uint64_t n = s_lutUploadFaults.fetch_add(1, std::memory_order_relaxed) + 1;
+						if (n <= 3u || (n & 255u) == 0u)
+							DebugLog::Log("DitherNeed: UploadLut1024 failed (lut=%d lutOut=%d, #%llu)",
+								lutOk ? 1 : 0, lutOutOk ? 1 : 0, static_cast<unsigned long long>(n));
+						st.ResetSteppedSequence();
+						st.SyncVram(this);
+						DitherNeedSeam::Outcome lutFail;
+						ditherNeed.RecordGpuFailure(lutFail, DitherNeed::kPassFailed, false);
+						return lutFail;
+					}
 				}
 			}
 		}

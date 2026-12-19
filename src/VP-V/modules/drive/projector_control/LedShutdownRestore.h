@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include <DebugLog.h>
 #include <chrono>
 #include <exception>
 #include <functional>
@@ -47,8 +48,14 @@ namespace LedDrive
 				{
 					result = stop() ? BoundedRestoreResult::Restored : BoundedRestoreResult::NotConfirmed;
 				}
+				catch (const std::exception& ex)
+				{
+					try { DebugLog::Log("LED shutdown restore threw: %s", ex.what()); } catch (...) {}
+					result = BoundedRestoreResult::Failed;
+				}
 				catch (...)
 				{
+					try { DebugLog::Log("LED shutdown restore threw unknown exception"); } catch (...) {}
 					result = BoundedRestoreResult::Failed;
 				}
 				try { promise->set_value(result); } catch (...) {}

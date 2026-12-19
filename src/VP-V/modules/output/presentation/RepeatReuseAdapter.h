@@ -147,6 +147,8 @@ namespace VpRepeatReuse
 				"//!HOOK OUTPUT\n//!BIND HOOKED\n//!DESC vp repeat reuse probe\nvec4 hook() { return HOOKED_tex(HOOKED_pos); }\n";
 			m_probe = pl_mpv_user_shader_parse(gpu, kProbe, std::strlen(kProbe));
 			m_mpvHookFn = m_probe ? reinterpret_cast<const void*>(m_probe->hook) : nullptr;
+			if (!m_probe)
+				DebugLog::Log("RepeatReuse: probe shader parse failed; mpv hooks treated as opaque");
 		}
 
 		std::vector<HookInfo> HookInfos(const std::vector<const pl_hook*>& hooks, const std::vector<KnownHook>& known) const

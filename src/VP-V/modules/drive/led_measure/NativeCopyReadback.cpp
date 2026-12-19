@@ -5,6 +5,8 @@
 
 #include <libplacebo/shaders/custom.h>
 
+#include <DebugLog.h>
+#include <atomic>
 #include <cstring>
 #include <utility>
 #if defined(_M_X64) || defined(_M_IX86)
@@ -214,6 +216,10 @@ if (p.x < d.x && p.y < d.y) {
 		pl_shader sh = pl_dispatch_begin(m_dispatch);
 		if (!pl_shader_custom(sh, &custom))
 		{
+			static std::atomic<uint64_t> s_shaderFails{ 0 };
+			const uint64_t n = s_shaderFails.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (n <= 3u || (n & 255u) == 0u)
+				DebugLog::Log("NativeCopyReadback: pl_shader_custom failed (#%llu)", static_cast<unsigned long long>(n));
 			pl_dispatch_abort(m_dispatch, &sh);
 			return false;
 		}
@@ -223,7 +229,13 @@ if (p.x < d.x && p.y < d.y) {
 		compute.dispatch_size[1] = (m_h + 7) / 8;
 		compute.dispatch_size[2] = 1;
 		if (!pl_dispatch_compute(m_dispatch, &compute))
+		{
+			static std::atomic<uint64_t> s_dispatchFails{ 0 };
+			const uint64_t n = s_dispatchFails.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (n <= 3u || (n & 255u) == 0u)
+				DebugLog::Log("NativeCopyReadback: pl_dispatch_compute failed (#%llu)", static_cast<unsigned long long>(n));
 			return false;
+		}
 		m_native->QueueDeferred(slot);
 		// GEM-135 (AB1#3) + P1-19: when FrameQuiet is armed/flushing, EndFrame() owns the single post-present flush.
 		const auto& deferred = DeferredCopies::ForThisThread();

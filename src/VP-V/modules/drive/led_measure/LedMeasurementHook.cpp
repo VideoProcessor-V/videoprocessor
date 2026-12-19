@@ -5,6 +5,7 @@
 #include "SourceStatsDisplay.h"
 
 #include <DebugLog.h>
+#include <atomic>
 #include <VP-V/modules/drive/led_measure/NativeReadback.h>
 #include <VP-V/core/GpuAttribution.h>
 
@@ -755,7 +756,17 @@ if (i < READBACK_WORDS) {
 					}
 				}
 				if (!read)
+				{
 					read = pl_buf_read(gpu, ring[slot], 0, &raw, sizeof(raw));
+					if (!read)
+					{
+						static std::atomic<uint64_t> s_readbackDrops{ 0 };
+						const uint64_t n = s_readbackDrops.fetch_add(1, std::memory_order_relaxed) + 1;
+						if (n <= 3u || (n & 255u) == 0u)
+							DebugLog::Log("Dynamic Drive: pl_buf_read failed on slot %d (dropped=%llu)",
+								slot, static_cast<unsigned long long>(n));
+					}
+				}
 				if (read)
 				{
 					out.push_back(raw);

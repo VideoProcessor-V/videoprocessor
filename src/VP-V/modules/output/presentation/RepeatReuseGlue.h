@@ -60,9 +60,21 @@ namespace VpRepeatReuse
 
 		void SetOptions(const Options& o)
 		{
+			const bool wasActive = m_policy.Active();
 			m_policy.SetOptions(o);
 			if (!m_policy.Active())
 			{
+				if (wasActive)
+				{
+					m_drawFailedThisStream = false;
+					m_policy.Reset();
+					m_decision = Decision{};
+					m_failed = false;
+					m_generation = 0;
+					m_cachedExtension = VpExtension{};
+					m_hasCachedExtension = false;
+					m_cacheTargetCrop = pl_rect2df{};
+				}
 				m_subtitleSignature = 0;
 				SetFallback(std::string());
 			}

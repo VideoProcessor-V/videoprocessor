@@ -3,6 +3,7 @@
 // Out-of-line non-template bodies of VpSkeleton::OwnerGpuContext and VpSkeleton::SkeletonMemo (see SkeletonAcquire.h).
 #include <VP-V/core/SkeletonAcquire.h>
 
+#include <exception>
 #include <new>
 
 #ifdef _MSC_VER
@@ -693,10 +694,20 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     FillingOnThisThread().push_back(FillingKey{ this, key });
     try {
         ok = fill.fill(req, *this, out);
+    } catch (const std::exception& e) {
+        ok = false;   // a throwing fill is a decline (counted, visible), never a stuck Filling entry
+        out.pending = false;
+        out.retryableDecline = false;
+        if (out.declineReason.empty()) {
+            try { out.declineReason = std::string("owner fill threw exception: ") + (e.what() ? e.what() : ""); } catch (...) {}
+        }
     } catch (...) {
         ok = false;   // a throwing fill is a decline (counted, visible), never a stuck Filling entry
         out.pending = false;
         out.retryableDecline = false;
+        if (out.declineReason.empty()) {
+            try { out.declineReason = "owner fill threw exception"; } catch (...) {}
+        }
     }
     FillingOnThisThread().pop_back();
     if (gpuContext)

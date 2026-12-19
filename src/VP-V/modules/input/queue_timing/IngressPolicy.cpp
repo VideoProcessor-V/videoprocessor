@@ -134,7 +134,10 @@ namespace Vpv
 			if (entry->fault)
 			{
 				try { entry->fault(entry->self); }
-				catch (...) {}
+				catch (...)
+				{
+					try { DebugLog::Log("Ingress policy fault-reset callback threw"); } catch (...) {}
+				}
 			}
 			return true;
 		}

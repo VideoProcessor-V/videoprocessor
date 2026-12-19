@@ -786,7 +786,7 @@ namespace Vpv
 		{
 			void* found = nullptr;
 			for (auto& m : modules_)
-				if (!found) { try { found = m->Query(iid); } catch (...) {} }
+				if (!found) { try { found = m->Query(iid); } catch (...) { Contain(RE::Context{}, m->Name()); } }
 			return found;
 		}
 

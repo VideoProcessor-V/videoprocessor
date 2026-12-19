@@ -186,6 +186,7 @@ void EarlyUpload::SyncVramDeclaration(const void* owner, bool active) const noex
 	}
 	catch (...)
 	{
+		try { DebugLog::Log("EarlyUpload: SyncVramDeclaration threw"); } catch (...) {}
 	}
 }
 
@@ -200,6 +201,7 @@ void EarlyUpload::ReleaseVramDeclaration(const void* owner) noexcept
 	}
 	catch (...)
 	{
+		try { DebugLog::Log("EarlyUpload: ReleaseVramDeclaration threw"); } catch (...) {}
 	}
 }
 

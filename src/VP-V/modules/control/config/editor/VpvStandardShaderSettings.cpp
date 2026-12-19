@@ -164,7 +164,7 @@ std::shared_ptr<std::function<void()>> AttachStandardShaderSettingsPanel(const S
             const double stored = QLocale::c().toDouble(args.getValue(section, key).trimmed(), &configured);
             const double minimum = parameter.hasMinimum ? parameter.minimum : -1.0e6;
             const double maximum = parameter.hasMaximum ? parameter.maximum : 1.0e6;
-            const double current = std::max(minimum, std::min(configured ? stored : parameter.defaultValue, maximum));
+            const double current = (std::max)(minimum, (std::min)(configured ? stored : parameter.defaultValue, maximum));
             QWidget* control = nullptr;
             const QString objectName = QStringLiteral("vpv.shader.setting.") + parameter.name;
             const auto save = [args, key](const QString& text)

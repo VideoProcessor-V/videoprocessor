@@ -231,7 +231,12 @@ std::string RawCaptureRecorder::SidecarLocked() const
 			s << "bytes_per_row=" << m_state->BytesPerRow() << "\n";
 			s << "bytes_per_frame=" << m_state->BytesPerFrame() << "\n";
 		}
-		catch (...) {}
+		catch (...)
+		{
+			s << "bytes_per_row=unavailable\n";
+			s << "bytes_per_frame=unavailable\n";
+			DebugLog::Log("Raw capture: failed to read frame byte layout for sidecar");
+		}
 		s << "eotf=" << Narrow(ToString(m_state->eotf)) << "\n";
 		s << "eotf_id=" << static_cast<int>(m_state->eotf) << "\n";
 		s << "colorspace=" << Narrow(ToString(m_state->colorspace)) << "\n";
@@ -322,7 +327,14 @@ bool RawCaptureRecorder::QueueFrameLocked(const VideoFrame& frame, const char*)
 		return false;
 	size_t bytes = 0;
 	try { bytes = m_state->BytesPerFrame(); }
-	catch (...) { return false; }
+	catch (...)
+	{
+		const uint64_t skipped = ++m_framesSkipped;
+		if (skipped <= 3u || (skipped & (skipped - 1)) == 0)
+			DebugLog::Log("Raw capture: BytesPerFrame() threw; %llu frame(s) skipped",
+				static_cast<unsigned long long>(skipped));
+		return false;
+	}
 	if (bytes > m_options.queueBytes || m_queuedBytes > m_options.queueBytes - bytes)
 	{
 		const uint64_t skipped = ++m_framesSkipped;

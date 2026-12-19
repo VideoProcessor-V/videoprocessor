@@ -887,7 +887,7 @@ bool VpvHostAccess::ImplFn::UnpackDolbyVisionPayload(
 	if (self.dvGpuFailed.load(std::memory_order_acquire))
 		return false;
 	const Vpv::Capture::PayloadExtension* const raw = Vpv::Capture::RawOf(payload);
-	if (!raw)
+	if (!raw || !self.d3d11)
 		return false;
 	GpuDolbyVisionTunnelUnpack& unpack = self.dvUnpack.Unpacker(self.log, self.d3d11->gpu);
 	VpvImpl::SyncEarlyUpload(self, raw->rawBytes);

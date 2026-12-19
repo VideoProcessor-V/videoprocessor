@@ -30,7 +30,7 @@ int ledDisplayDecimals(const QString& raw, int decimals)
     if (!valid || point < 0) return decimals;
     int digits = 0;
     for (int i = point + 1; i < text.size() && text[i].isDigit(); ++i) ++digits;
-    return std::max(decimals, std::min(digits, 6));
+    return (std::max)(decimals, (std::min)(digits, 6));
 }
 
 // A stored value outside the control's range is shown clamped: flag the box

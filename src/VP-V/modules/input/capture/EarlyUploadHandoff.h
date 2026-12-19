@@ -19,7 +19,11 @@
 // the object still being alive even if the render has dropped the payload).
 #pragma once
 
+#include <DebugLog.h>
+#include <atomic>
 #include <condition_variable>
+#include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -113,9 +117,21 @@ public:
 		{
 			s = upload();
 		}
+		catch (const std::exception& e)
+		{
+			s = nullptr;
+			static std::atomic<uint64_t> s_earlyUploadFaults{ 0 };
+			const uint64_t n = s_earlyUploadFaults.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (n <= 3u || (n & 255u) == 0u)
+				try { DebugLog::Log("EarlyUpload handoff exception (#%llu): %s", static_cast<unsigned long long>(n), e.what() ? e.what() : ""); } catch (...) {}
+		}
 		catch (...)
 		{
 			s = nullptr;
+			static std::atomic<uint64_t> s_earlyUploadFaults{ 0 };
+			const uint64_t n = s_earlyUploadFaults.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (n <= 3u || (n & 255u) == 0u)
+				try { DebugLog::Log("EarlyUpload handoff unknown exception (#%llu)", static_cast<unsigned long long>(n)); } catch (...) {}
 		}
 		scope.Finish(std::move(s));
 		return true;

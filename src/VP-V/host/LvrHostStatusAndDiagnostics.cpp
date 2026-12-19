@@ -80,8 +80,13 @@ bool VpvHostAccess::TryGetExitLatencyMs(const LibplaceboVideoRenderer& r, double
 
 bool VpvHostAccess::IsRebaseWarmupPending(const LibplaceboVideoRenderer& r)
 {
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (!rs || rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
+		return false;
 	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get());
-	return s && (s->rebaseWarmup.Pending() || s->motionWarmup.Pending() || s->contrastRecoveryWarmup.Pending());
+	if (!s || s->unattachedOriginalLock.load(std::memory_order_acquire) || s->pipelineSlots.OriginalPathway())
+		return false;
+	return s->rebaseWarmup.Pending() || s->motionWarmup.Pending() || s->contrastRecoveryWarmup.Pending();
 }
 
 bool VpvHostAccess::SetActivityToastOverlay(
@@ -92,16 +97,26 @@ bool VpvHostAccess::SetActivityToastOverlay(
 	int strideBytes,
 	int corner)
 {
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (!rs || rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
+		return false;
 	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get());
-	return s && Vpv::Diagnostics::ActivityToastGpu::SetOverlay(s.get(), bgraPixels, width, height, strideBytes, corner);
+	if (!s || s->unattachedOriginalLock.load(std::memory_order_acquire) || s->pipelineSlots.OriginalPathway())
+		return false;
+	return Vpv::Diagnostics::ActivityToastGpu::SetOverlay(s.get(), bgraPixels, width, height, strideBytes, corner);
 }
 
 bool VpvHostAccess::GetActivityToastSnapshot(
 	const LibplaceboVideoRenderer& r,
 	VpvActivityToast::LiveActivitySnapshot& snapshot)
 {
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (!rs || rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
+		return false;
 	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get());
-	return s && Vpv::Diagnostics::ActivityToastGpu::GetSnapshot(s.get(), snapshot);
+	if (!s || s->unattachedOriginalLock.load(std::memory_order_acquire) || s->pipelineSlots.OriginalPathway())
+		return false;
+	return Vpv::Diagnostics::ActivityToastGpu::GetSnapshot(s.get(), snapshot);
 }
 
 uint64_t VpvHostAccess::GetActivityToastHostInstanceId(const LibplaceboVideoRenderer& r)

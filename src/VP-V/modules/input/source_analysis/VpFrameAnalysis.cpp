@@ -11,6 +11,7 @@
 #include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
 #include <VP-V/core/RobustStats.h>
 #include <VP-V/core/ComputeOnce.h>
+#include <DebugLog.h>
 
 #include <algorithm>
 #include <cassert>
@@ -929,10 +930,41 @@ namespace VpFrameAnalysis
 			if (DropIfStale(job))
 				continue;
 			const auto started = std::chrono::steady_clock::now();
-			Process(m_store, job);
-			m_lastMs.store(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(),
-				std::memory_order_relaxed);
-			m_processed.fetch_add(1, std::memory_order_relaxed);
+			bool ok = true;
+			try
+			{
+				Process(m_store, job);
+			}
+			catch (const std::exception& e)
+			{
+				ok = false;
+				const uint64_t dropped = m_dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+				{
+					std::lock_guard<std::mutex> lock(m_mutex);
+					m_cleanSinceDrop = 0;
+				}
+				if (dropped <= 3u || (dropped & (dropped - 1u)) == 0u)
+					try { DebugLog::Log("VpFrameAnalysis producer caught exception (#%llu): %s",
+						static_cast<unsigned long long>(dropped), e.what() ? e.what() : ""); } catch (...) {}
+			}
+			catch (...)
+			{
+				ok = false;
+				const uint64_t dropped = m_dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+				{
+					std::lock_guard<std::mutex> lock(m_mutex);
+					m_cleanSinceDrop = 0;
+				}
+				if (dropped <= 3u || (dropped & (dropped - 1u)) == 0u)
+					try { DebugLog::Log("VpFrameAnalysis producer caught unknown exception (#%llu)",
+						static_cast<unsigned long long>(dropped)); } catch (...) {}
+			}
+			if (ok)
+			{
+				m_lastMs.store(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(),
+					std::memory_order_relaxed);
+				m_processed.fetch_add(1, std::memory_order_relaxed);
+			}
 		}
 	}
 

@@ -13,12 +13,34 @@
 #include <VP-V/host/RendererExtension.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveHoldover.h>
 
+#include <DebugLog.h>
+#include <atomic>
+#include <exception>
 #include <mutex>
 #include <unordered_map>
 
 namespace
 {
 	std::mutex g_liveBridgeMutex;
+	std::atomic<uint64_t> g_pluginExportFaults{ 0 };
+
+	void RecordPluginExportFault(const char* op, const char* what) noexcept
+	{
+		const uint64_t n = g_pluginExportFaults.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (n <= 3u || (n & 255u) == 0u)
+		{
+			try
+			{
+				DebugLog::Log("VP-V plugin export fault in %s (#%llu): %s",
+					op ? op : "unknown",
+					static_cast<unsigned long long>(n),
+					(what && what[0]) ? what : "unknown exception");
+			}
+			catch (...)
+			{
+			}
+		}
+	}
 	std::unordered_map<const IVideoRenderer*, Vpv::RendererAbiBridge*> g_liveBridges;
 }
 
@@ -41,8 +63,13 @@ namespace Vpv
 			std::lock_guard<std::mutex> lock(g_liveBridgeMutex);
 			g_liveBridges.erase(renderer);
 		}
+		catch (const std::exception& e)
+		{
+			RecordPluginExportFault("UnregisterLiveBridge", e.what());
+		}
 		catch (...)
 		{
+			RecordPluginExportFault("UnregisterLiveBridge", nullptr);
 		}
 	}
 
@@ -60,8 +87,14 @@ namespace Vpv
 				return nullptr;
 			return it->second->Query(iid);
 		}
+		catch (const std::exception& e)
+		{
+			RecordPluginExportFault("QueryLiveBridge", e.what());
+			return nullptr;
+		}
 		catch (...)
 		{
+			RecordPluginExportFault("QueryLiveBridge", nullptr);
 			return nullptr;
 		}
 	}
@@ -80,8 +113,14 @@ VideoProcessorLibplaceboEndHeldLedDrive()
 	{
 		return LedDrive::EndHeldLedDrive("the VP Renderer filter is closing") ? 1 : 0;
 	}
+	catch (const std::exception& e)
+	{
+		RecordPluginExportFault("VideoProcessorLibplaceboEndHeldLedDrive", e.what());
+		return 0;
+	}
 	catch (...)
 	{
+		RecordPluginExportFault("VideoProcessorLibplaceboEndHeldLedDrive", nullptr);
 		return 0;
 	}
 }
@@ -102,7 +141,12 @@ VideoProcessorLibplaceboShutdown()
 		VpvShutdownEarlyUploadWorker();
 		RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::Shutdown, nullptr);
 	}
+	catch (const std::exception& e)
+	{
+		RecordPluginExportFault("VideoProcessorLibplaceboShutdown", e.what());
+	}
 	catch (...)
 	{
+		RecordPluginExportFault("VideoProcessorLibplaceboShutdown", nullptr);
 	}
 }

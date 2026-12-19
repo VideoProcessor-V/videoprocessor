@@ -101,6 +101,7 @@ struct RegCounts {
     uint64_t levelDown = 0;   // BackOff, StepDownCut, StepDownMinor, ConservativeFloor
     uint64_t levelUp = 0;     // Grow
     uint64_t other = 0;       // SkipToNext, PinnedMin
+    uint64_t invalidSamples = 0; // non-finite slackMs or renderOnlyMs ignored
 };
 
 inline const char* RegActionName(RegAction a)
@@ -202,7 +203,10 @@ public:
         if (windowFrames_ == 0)
             return;
         if (!std::isfinite(slackMs) || !std::isfinite(renderOnlyMs))
+        {
+            ++counts_.invalidSamples;
             return;
+        }
         slack_.push_back(deadlineMissed && slackMs > 0.0 ? 0.0 : slackMs);
         render_.push_back(renderOnlyMs);
         if (slack_.size() >= windowFrames_)

@@ -218,6 +218,10 @@ namespace VpvHostTeardown
 				// before Stage 2 ExtensionHub teardown and device release (SCO-S-3 / Phase 1b).
 				VpvHostInternal::ClearSceneSeamDemand(s->vpv.sourceAnalysis, s);
 				HdrInference::SyncSceneDemand(s, false);
+				s->rebaseWarmup.Cancel();
+				s->motionWarmup.Cancel();
+				s->contrastRecoveryWarmup.Cancel();
+				s->shaderCompile.Disarm();
 				s->tdHost.Release(s->d3d11 ? s->d3d11->gpu : nullptr);   // Stage 4: withdraws demand, spare work, VramUsers & live GPU state
 				s->fastObjectsHost.Release([s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });
 				return;

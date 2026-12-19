@@ -7,6 +7,8 @@
 // thread.join()-under-mutex, and _beginthreadex PEB loader-lock acquisition
 // while the caller holds LibplaceboVideoRenderer::m_queueMutex.
 
+#include <DebugLog.h>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -244,11 +246,39 @@ namespace VpEarlyUpload
 					continue;
 				JobT job = std::move(queue_.front());
 				queue_.pop_front();
-				activeOwner_ = ownerOf_ ? ownerOf_(job) : nullptr;
+				const void* jobOwner = nullptr;
+				if (ownerOf_)
+				{
+					try { jobOwner = ownerOf_(job); }
+					catch (...)
+					{
+						static std::atomic<uint64_t> s_ownerFaults{ 0 };
+						const uint64_t n = s_ownerFaults.fetch_add(1, std::memory_order_relaxed) + 1;
+						if (n <= 3u || (n & 255u) == 0u)
+							try { DebugLog::Log("EarlyUploadWorkerQueue: ownerOf threw (#%llu)", static_cast<unsigned long long>(n)); } catch (...) {}
+					}
+				}
+				activeOwner_ = jobOwner;
 				busy_ = true;
 				lk.unlock();
 				if (runJob_)
-					runJob_(job);
+				{
+					try { runJob_(job); }
+					catch (const std::exception& e)
+					{
+						static std::atomic<uint64_t> s_runFaults{ 0 };
+						const uint64_t n = s_runFaults.fetch_add(1, std::memory_order_relaxed) + 1;
+						if (n <= 3u || (n & 255u) == 0u)
+							try { DebugLog::Log("EarlyUploadWorkerQueue: runJob threw (#%llu): %s", static_cast<unsigned long long>(n), e.what() ? e.what() : ""); } catch (...) {}
+					}
+					catch (...)
+					{
+						static std::atomic<uint64_t> s_runFaults{ 0 };
+						const uint64_t n = s_runFaults.fetch_add(1, std::memory_order_relaxed) + 1;
+						if (n <= 3u || (n & 255u) == 0u)
+							try { DebugLog::Log("EarlyUploadWorkerQueue: runJob threw unknown exception (#%llu)", static_cast<unsigned long long>(n)); } catch (...) {}
+					}
+				}
 				job = JobT{};
 				lk.lock();
 				activeOwner_ = nullptr;
