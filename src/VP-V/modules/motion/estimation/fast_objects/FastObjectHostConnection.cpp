@@ -200,14 +200,19 @@ namespace FastObjects
 			return nullptr;
 		}
 
-		bool IsPending(uint64_t seq, uint64_t resyncGen) const
+		const PendingSlot* FindPending(uint64_t seq, uint64_t resyncGen) const
 		{
 			for (const PendingSlot& p : pending)
 			{
 				if (p.busy && p.seq == seq && p.resyncGen == resyncGen)
-					return true;
+					return &p;
 			}
-			return false;
+			return nullptr;
+		}
+
+		bool IsPending(uint64_t seq, uint64_t resyncGen) const
+		{
+			return FindPending(seq, resyncGen) != nullptr;
 		}
 
 		void StoreNormalized(uint64_t seq, uint64_t resyncGen, int gw, int gh, int bits, double blockPx,
@@ -305,6 +310,21 @@ namespace FastObjects
 				if (outOriginSrcY) *outOriginSrcY = hit->originSrcY;
 				return true;
 			}
+			// Check in-flight readback BEFORE memo->Acquire so frame-scoped products
+			// (grain.level / grain.split / U1) are not re-executed on frame N+1 after OnSeal eviction.
+			if (boundGpu == gpu && readback.Active())
+			{
+				if (const PendingSlot* pend = FindPending(seq, resyncGen))
+				{
+					outGridW = pend->gridW;
+					outGridH = pend->gridH;
+					outBits = pend->sourceBits;
+					outBlockPx = pend->blockSrcPx;
+					if (outOriginSrcX) *outOriginSrcX = pend->originSrcX;
+					if (outOriginSrcY) *outOriginSrcY = pend->originSrcY;
+					return true;
+				}
+			}
 
 			const VpSkeleton::AcquireResult r = memo->Acquire(
 				VpSkeleton::kP10gGrainLevel, seq, VpSkeleton::AcquireForm::Gpu);
@@ -330,9 +350,6 @@ namespace FastObjects
 			outBlockPx = blockPx;
 			if (outOriginSrcX) *outOriginSrcX = originX;
 			if (outOriginSrcY) *outOriginSrcY = originY;
-
-			if (IsPending(seq, resyncGen))
-				return true;
 
 			if (boundGpu != gpu || rbW != gw || rbH != gh || !readback.Active())
 			{

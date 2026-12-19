@@ -2131,16 +2131,16 @@ bool VpvHostAccess::TryResolveQueueTarget(
 		++out;
 	}
 	else if (rs && rs->m_dequeuedRenderInFlight &&
-		!r.m_frameQueue.empty() && r.m_frameQueue.size() == out + 1 &&
+		!r.m_frameQueue.empty() && r.m_frameQueue.size() > out && r.m_frameQueue.size() <= out + 2 &&
 		(r.m_measuredFrameRate.load(std::memory_order_relaxed) <= 0.0 ||
 		 rs->m_dequeuedMeasuredRateHz <= 0.0))
 	{
 		// Pre-5s startup guard: before m_measuredFrameRate publishes (> 0), Bill's ShouldRecoverBacklog
 		// substitutes 60 Hz (50 ms stall / 100 ms stale-age) even on a 23.976/24/25/30 Hz signal, falsely
-		// dropping a real frame on a healthy 1-frame phase excursion permitted by AlphaQueuePolicy.h:151.
+		// dropping real frames on healthy 1-2 frame startup phase excursions.
 		// Evaluate Bill's exact AlphaQueuePolicy::ShouldRecoverBacklog at the queued frame's nominal
 		// displayMode rate (under r.m_queueMutex, zero m_stateMutex lock); genuine stalls, stale ages,
-		// multi-frame backlogs (size > out + 1), measured streams (> 0 Hz), and Original Pathway stay untouched.
+		// larger backlogs (size > out + 2), measured streams (> 0 Hz), and Original Pathway stay untouched.
 		const auto& front = r.m_frameQueue.front();
 		const double nominalHz = (front.state && front.state->displayMode)
 			? front.state->displayMode->RefreshRateHz()
@@ -2159,9 +2159,10 @@ bool VpvHostAccess::TryResolveQueueTarget(
 				const double elapsedRenderMs = nowQpc > rs->m_dequeuedRenderStartQpc
 					? static_cast<double>(nowQpc - rs->m_dequeuedRenderStartQpc) * ticksToMs
 					: 0.0;
-				if (!AlphaQueuePolicy::ShouldRecoverBacklog(out + 1, out, oldestMs, elapsedRenderMs, nominalHz))
+				const size_t qSize = r.m_frameQueue.size();
+				if (!AlphaQueuePolicy::ShouldRecoverBacklog(qSize, out, oldestMs, elapsedRenderMs, nominalHz))
 				{
-					++out;
+					out = qSize;
 				}
 			}
 		}

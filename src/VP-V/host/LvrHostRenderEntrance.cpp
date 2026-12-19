@@ -1308,10 +1308,8 @@ void VpvHostAccess::AfterRender(
 	if (retried)
 	{
 		if (s.vpNlsHook != nullptr)
-		{
 			Vpv::RendererHost::RecordVpNlsSafeFitRetry(&s, s.vpNlsHook);
-			s.SyncFallback(FallbackCatalog::GeometrySafeFit(true));
-		}
+		s.SyncFallback(FallbackCatalog::GeometrySafeFit(true));
 		s.dejudderExtras.dejudderCache.Invalidate();
 		s.dejudderExtras.dejudderGeometryValid = false;
 		s.dejudderExtras.dejudderGeometry.numHolds = 0;

@@ -87,6 +87,8 @@ namespace VpRepeatReuse
 			m_generation = 0;
 			m_hooks = nullptr;
 			m_cacheTargetCrop = pl_rect2df{};
+			m_cachedExtension = VpExtension{};
+			m_hasCachedExtension = false;
 		}
 
 		// From the subtitle composition (each refresh it composes): everything that shapes the composed
@@ -129,6 +131,8 @@ namespace VpRepeatReuse
 			{
 				m_generation = m_key.frameGeneration;   // sticky per stream: a new stream starts clean
 				m_drawFailedThisStream = false;
+				m_cachedExtension = VpExtension{};
+				m_hasCachedExtension = false;
 				SetFallback(std::string());
 			}
 			m_decision = m_policy.Decide(m_key, m_ctx.cache->Texture(m_key.sourceSequence) != nullptr, now);
@@ -137,8 +141,15 @@ namespace VpRepeatReuse
 				if (m_decision.reuse)
 					SetFallback(std::string());
 				else if (m_policy.ArmingBackedOff(now) && Persistent(m_decision.refusal))
+				{
+					std::string detail;
+					if (m_decision.refusal == Refusal::HookStateOpaque)
+						detail = m_key.opaqueDetail;
+					else if (m_decision.refusal == Refusal::ExtensionChanged && m_hasCachedExtension)
+						detail = DiffExtensions(m_cachedExtension, extension);
 					SetFallback(std::string("repeats render in full (") + RepeatRenderReuse::Describe(m_decision.refusal) +
-						(m_key.opaqueDetail.empty() || m_decision.refusal != Refusal::HookStateOpaque ? std::string() : ": " + m_key.opaqueDetail) + ")");
+						(detail.empty() ? std::string() : ": " + detail) + ")");
+				}
 			}
 			// The de-judder arms the same cache only for frames with extras - temporal state, for which
 			// WantArm is false - so the two never arm the same frame (no Cache::Armed needed: keeps
@@ -150,6 +161,8 @@ namespace VpRepeatReuse
 			}
 			if (!m_key.cadenceRepeat)
 			{
+				m_cachedExtension = extension;
+				m_hasCachedExtension = true;
 				if (m_ctx.image && m_ctx.target)
 				{
 					const pl_tex fb = m_ctx.target->num_planes > 0 ? m_ctx.target->planes[0].texture : nullptr;
@@ -209,6 +222,24 @@ namespace VpRepeatReuse
 			m_fallbackReason = reason;
 		}
 
+		static std::string DiffExtensions(const VpExtension& a, const VpExtension& b)
+		{
+			std::string d;
+			auto add = [&d](const char* name) {
+				if (!d.empty()) d += ",";
+				d += name;
+			};
+			if (a.rebaseFactor != b.rebaseFactor) add("rebaseFactor");
+			if (a.rebaseFactorX != b.rebaseFactorX) add("rebaseFactorX");
+			if (a.rebaseKernel != b.rebaseKernel) add("rebaseKernel");
+			if (a.lutSignature != b.lutSignature) add("lutSignature");
+			if (a.subtitleSignature != b.subtitleSignature) add("subtitleSignature");
+			if (a.fallbacksSignature != b.fallbacksSignature) add("fallbacksSignature");
+			if (a.registryFingerprint != b.registryFingerprint) add("registryFingerprint");
+			if (a.entranceEpoch != b.entranceEpoch) add("entranceEpoch");
+			return d;
+		}
+
 		static double NowSeconds()
 		{
 			return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -228,5 +259,7 @@ namespace VpRepeatReuse
 		bool m_drawFailedThisStream = false;
 		std::vector<const pl_hook*>* m_hooks = nullptr;
 		pl_rect2df m_cacheTargetCrop{};
+		VpExtension m_cachedExtension{};
+		bool m_hasCachedExtension = false;
 	};
 }
