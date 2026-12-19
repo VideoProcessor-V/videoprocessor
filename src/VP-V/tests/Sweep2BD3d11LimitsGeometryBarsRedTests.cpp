@@ -1220,7 +1220,7 @@ namespace VpvSweep2BRedTestsNs
 				Assert::IsFalse(hres.failed, L"SWEEP2B-04: Measure hook at sequence == 0 must succeed cleanly");
 				Assert::IsNotNull(ad.GrainMap(), L"SWEEP2B-04/05: GrainMap produced cleanly on sequence 0");
 				const std::vector<float> gm0 = DownloadTexRgba32f(wc.gpu, wc.dispatch, ad.GrainMap());
-				Assert::AreEqual(0.4f, gm0[0], 1e-4f);
+				Assert::AreEqual(1.0f, gm0[0], 1e-4f, L"Untrusted block resets to 1.0 (full-grain fallback)");
 				Assert::AreEqual(0.0f, gm0[1], 1e-4f, L"Untrusted block writes prev.g == 0.0 while prev.a == 1.0");
 				Assert::AreEqual(1.0f, gm0[3], 1e-4f);
 

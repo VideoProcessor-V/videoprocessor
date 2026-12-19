@@ -4743,9 +4743,9 @@ namespace VideoProcessorTest
 				out << sec.Build("gpu", true);
 				return path;
 			};
-			const std::string cfgGrainOn = writeCfg("a6-grain-on.cfg", "deband_vp: off\ndeband_vp_exclusive: on\n", "deband_grain: 4.0\n");
-			const std::string cfgOff = writeCfg("a6-trigger-off.cfg", "deband_vp: off\ndeband_vp_exclusive: on\n", "deband_grain: 0.0\n");
-			const std::string cfgYield = writeCfg("a6-yield.cfg", "deband_vp: on\ndeband_vp_exclusive: on\n", "deband_grain: 0.0\n");
+			const std::string cfgGrainOn = writeCfg("a6-grain-on.cfg", "deband_vp: off\ndeband_vp_exclusive: on\n", "deband_grain: on\n");
+			const std::string cfgOff = writeCfg("a6-trigger-off.cfg", "deband_vp: off\ndeband_vp_exclusive: on\n", "deband_grain: off\n");
+			const std::string cfgYield = writeCfg("a6-yield.cfg", "deband_vp: on\ndeband_vp_exclusive: on\n", "deband_grain: off\n");
 
 			const int kToggleFrame = 14;
 			auto options = [&](const std::string& name, const std::string& cfg) {
