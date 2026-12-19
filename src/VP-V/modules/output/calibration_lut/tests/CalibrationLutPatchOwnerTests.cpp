@@ -627,7 +627,7 @@ namespace CalibrationLutPatchOwnerTest
 				hp.tex = inTex;
 				hp.components = 4;
 				hp.rect = { 0.0f, 0.0f, 4.0f, 1.0f };
-				hp.priv = outTex;
+				hp.priv = const_cast<void*>(static_cast<const void*>(outTex));
 				hp.get_tex = [](void* priv, int, int) -> pl_tex { return static_cast<pl_tex>(priv); };
 				const pl_hook* h = hook.Get();
 				const pl_hook_res res = h->hook(h->priv, &hp);
