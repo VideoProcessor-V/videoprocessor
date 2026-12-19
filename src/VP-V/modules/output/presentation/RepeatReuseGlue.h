@@ -135,7 +135,10 @@ namespace VpRepeatReuse
 				m_hasCachedExtension = false;
 				SetFallback(std::string());
 			}
-			m_decision = m_policy.Decide(m_key, m_ctx.cache->Texture(m_key.sourceSequence) != nullptr, now);
+			std::string extDiff;
+			if (m_key.cadenceRepeat && m_hasCachedExtension && m_cachedExtension.Signature() != m_key.extension)
+				extDiff = DiffExtensions(m_cachedExtension, extension);
+			m_decision = m_policy.Decide(m_key, m_ctx.cache->Texture(m_key.sourceSequence) != nullptr, now, extDiff);
 			if (m_key.cadenceRepeat && !m_drawFailedThisStream)
 			{
 				if (m_decision.reuse)
@@ -145,8 +148,6 @@ namespace VpRepeatReuse
 					std::string detail;
 					if (m_decision.refusal == Refusal::HookStateOpaque)
 						detail = m_key.opaqueDetail;
-					else if (m_decision.refusal == Refusal::ExtensionChanged && m_hasCachedExtension)
-						detail = DiffExtensions(m_cachedExtension, extension);
 					SetFallback(std::string("repeats render in full (") + RepeatRenderReuse::Describe(m_decision.refusal) +
 						(detail.empty() ? std::string() : ": " + detail) + ")");
 				}

@@ -202,14 +202,16 @@ namespace VpRepeatReuse
 		}
 
 		// At the hook point. nowSeconds: the render thread's clock (for the arm window).
-		Decision Decide(const RepeatFrameKey& now, bool cacheValid, double nowSeconds)
+		Decision Decide(const RepeatFrameKey& now, bool cacheValid, double nowSeconds, const std::string& extensionDetail = std::string())
 		{
 			Decision d;
 			if (!Active())
 				d.refusal = Refusal::Disabled;
 			else
 				d = RepeatReuseRules::Compare(m_cached, cacheValid && m_cachedValid, now);
-			m_stats.Note(now.cadenceRepeat, d, d.refusal == Refusal::HookStateOpaque ? now.opaqueDetail : std::string());
+			const std::string detail = d.refusal == Refusal::HookStateOpaque ? now.opaqueDetail
+				: (d.refusal == Refusal::ExtensionChanged ? extensionDetail : std::string());
+			m_stats.Note(now.cadenceRepeat, d, detail);
 			if (now.cadenceRepeat && Active())
 			{
 				m_persistentRun = Persistent(d.refusal) ? m_persistentRun + 1 : 0;
