@@ -711,9 +711,13 @@ namespace VpvProphylactic6ClassSweepTests
 			gi.card.vramBudgetBytes = 125 * kMB;   // 80% safe cap = 100 MB; full = 52 + 64 = 116 MB > 100 MB
 			gi.users = { upstreamP10, snapAB.users[0] };
 			const VpSkeleton::GovernorPlan fixedPlan = VpSkeleton::PlanVram(gi);
-			Assert::AreEqual(size_t(1), fixedPlan.Find(p11Id)->level,
+			const auto* fixedP11 = fixedPlan.Find(p11Id);
+			const auto* fixedP10 = fixedPlan.Find(upstreamP10.id);
+			Assert::IsNotNull(fixedP11, L"SWEEP-17: fixedPlan must contain P11 entry");
+			Assert::IsNotNull(fixedP10, L"SWEEP-17: fixedPlan must contain upstream P10 entry");
+			Assert::AreEqual(size_t(1), fixedP11->level,
 				L"SWEEP-17: downstream P11 (shedOrder 10, lossless=true) must shed ring before upstream P10 (shedOrder 20)");
-			Assert::AreEqual(size_t(0), fixedPlan.Find(upstreamP10.id)->level,
+			Assert::AreEqual(size_t(0), fixedP10->level,
 				L"SWEEP-17: upstream P10 stays at level 0 once downstream P11 ring reduction fits budget");
 
 			// Same-input negative control: pre-fix clobbered lossless=false on P11 forces upstream P10 to shed first!
@@ -721,9 +725,13 @@ namespace VpvProphylactic6ClassSweepTests
 			clobberedP11.lossless = false;
 			gi.users = { upstreamP10, clobberedP11 };
 			const VpSkeleton::GovernorPlan buggyPlan = VpSkeleton::PlanVram(gi);
-			Assert::AreEqual(size_t(1), buggyPlan.Find(upstreamP10.id)->level,
+			const auto* buggyP10 = buggyPlan.Find(upstreamP10.id);
+			const auto* buggyP11 = buggyPlan.Find(p11Id);
+			Assert::IsNotNull(buggyP10, L"negative control: buggyPlan must contain upstream P10 entry");
+			Assert::IsNotNull(buggyP11, L"negative control: buggyPlan must contain P11 entry");
+			Assert::AreEqual(size_t(1), buggyP10->level,
 				L"negative control: clobbered lossless=false inverts T0 shedding and evicts upstream P10 before P11");
-			Assert::AreEqual(size_t(0), buggyPlan.Find(p11Id)->level);
+			Assert::AreEqual(size_t(0), buggyP11->level);
 		}
 	};
 }

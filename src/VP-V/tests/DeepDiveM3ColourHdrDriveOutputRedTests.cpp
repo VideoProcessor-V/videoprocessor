@@ -135,7 +135,11 @@ namespace VideoProcessorTest
 		{
 			const Calibration::Chromaticity cOff{ 0.4, 0.1858 };
 			const double cct = Calibration::CctMcCamy(cOff);
-			Assert::IsFalse(std::isinf(cct), L"CctMcCamy must not return +/-Inf at c.y == 0.1858");
+			Assert::IsTrue(std::isnan(cct) && !std::isinf(cct), L"CctMcCamy must return quiet NaN (never +/-Inf or bogus finite K) at c.y == 0.1858");
+			// Positive control: D65 chromaticity must map near 6504 K.
+			const double cctD65 = Calibration::CctMcCamy(Calibration::Chromaticity{ 0.3127, 0.3290 });
+			Assert::IsTrue(std::isfinite(cctD65) && std::fabs(cctD65 - 6504.0) <= 15.0,
+				L"CctMcCamy positive control: D65 must evaluate near 6504 K");
 		}
 
 		// [S3-01] LedDrive::FluxModel::Flux must guard duplicate x knots and NaN inputs.

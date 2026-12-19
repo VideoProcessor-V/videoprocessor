@@ -57,7 +57,7 @@ namespace VideoProcessorTest
 				negOut.log.find(" max=0*") != std::string::npos,
 				L"Negative stats.maximum must clamp cleanly to max=0");
 
-			// +Inf and oversized maximum must clamp cleanly to max=255.
+			// Non-finite +Inf stats.maximum must clamp cleanly to max=0; oversized finite maximum clamps to max=255.
 			LedDrive::FrameStats infStats = finiteStats;
 			infStats.maximum = (std::numeric_limits<double>::infinity)();
 			const LedDrive::ControllerOutput infOut = ctrl.Tick(infStats);
@@ -107,10 +107,10 @@ namespace VideoProcessorTest
 			// Non-finite inputs must never escape as NaN or Inf.
 			const float sNan = AdaptiveDownscale::MotionSanitizeUnit(nanF);
 			const float sInf = AdaptiveDownscale::MotionSanitizeUnit(infF);
-			Assert::IsTrue(std::isfinite(sNan) && sNan >= 0.0f && sNan <= 1.0f,
-				L"MotionSanitizeUnit(NaN) must remain finite in [0,1]");
-			Assert::IsTrue(std::isfinite(sInf) && sInf >= 0.0f && sInf <= 1.0f,
-				L"MotionSanitizeUnit(+Inf) must remain finite in [0,1]");
+			Assert::AreEqual(0.0f, sNan, 0.0f,
+				L"MotionSanitizeUnit(NaN) must return exact 0.0f (untrusted/off)");
+			Assert::AreEqual(0.0f, sInf, 0.0f,
+				L"MotionSanitizeUnit(+Inf) must return exact 0.0f (never clamp +Inf to 1.0f)");
 
 			// Asymmetric step with reset=true tracks finite target exactly.
 			const float stepped = AdaptiveDownscale::MotionStepAsymmetric(0.25f, 0.75f, 0.5f, 0.5f, true);

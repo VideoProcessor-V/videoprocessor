@@ -3005,7 +3005,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				const DebandStepResult dDefault = runLiveDeband("LiveDb-Default", "default", "off", "on");
 				const DebandStepResult dVpOn = runLiveDeband("LiveDb-VpOn", "off", "on", "off");
 
-				Assert::IsTrue(dOff.stepY > dLight.stepY && dLight.stepY >= dDefault.stepY &&
+				Assert::IsTrue(dOff.stepY > dLight.stepY && dLight.stepY > dDefault.stepY &&
 					MeasureDebandStepReduction(dOff.stepY, dVpOn.stepY) >= 0.40,
 					SweepWide("Live Deband must reduce staircase steps monotonically (off=" + std::to_string(dOff.stepY) +
 						", light=" + std::to_string(dLight.stepY) + ", default=" + std::to_string(dDefault.stepY) +
@@ -3570,7 +3570,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				const DiffMetrics gsFullVsOff = MeasureMaxAbsAndMeanDiff(gsImgFull, gsImgOff, gsRoi);
 				const DiffMetrics gsGateOffVsOff = MeasureMaxAbsAndMeanDiff(gsImgGateOff, gsImgOff, gsRoi);
 				Assert::IsTrue(gsMinVsOff.maxAbsCode >= 1.0 && gsFullVsOff.maxAbsCode >= 1.0 &&
-					gsFullVsOff.meanAbsDelta >= gsMinVsOff.meanAbsDelta * 0.90 &&
+					gsFullVsOff.meanAbsDelta > gsMinVsOff.meanAbsDelta &&
 					gsGateOffVsOff.maxAbsCode >= 1.0,
 					SweepWide("Live grain_separation tiers must actively modulate 2x hybrid adaptive_upscale pixels vs off "
 						"(minMeanAbs=" + std::to_string(gsMinVsOff.meanAbsDelta) +
@@ -3656,7 +3656,8 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				const double yTrimOff = MeasureMeanLuma10(dvDsNoTrims, midCol, true);
 				const double yTrimMild = MeasureMeanLuma10(dvDsMildTrims, midCol, true);
 				const double yTrimStrong = MeasureMeanLuma10(dvDsStrongTrims, midCol, true);
-				Assert::IsTrue(std::fabs(yTrimStrong - yTrimOff) > std::fabs(yTrimMild - yTrimOff) &&
+				Assert::IsTrue(((yTrimStrong - yTrimOff) * (yTrimMild - yTrimOff) > 0.0) &&
+					std::fabs(yTrimStrong - yTrimOff) > std::fabs(yTrimMild - yTrimOff) &&
 					std::fabs(yTrimMild - yTrimOff) >= 1.5,
 					SweepWide("Live DV L2 trims must shift midtones monotonically (off=" + std::to_string(yTrimOff) +
 						", mild=" + std::to_string(yTrimMild) + ", strong=" + std::to_string(yTrimStrong) + ")").c_str());
