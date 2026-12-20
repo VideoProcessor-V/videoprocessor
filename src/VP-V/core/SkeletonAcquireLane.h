@@ -161,7 +161,7 @@ inline void BindLaneToMemo(AnalysisLane& lane, SkeletonMemo& memo, LaneGpuHandle
             const uint64_t mine = seq + set->Ring();
             if (w.seq == mine && HasContent(w.state)) {
                 // Close concurrent-publish TOCTOU (Writing/Rejected* -> Published/Sealed/Live/LiveLaneOwned
-                // between ReadPublishedBytes above and WordFor here) by retrying ReadPublishedBytes once.
+                // between ReadPublishedBytes above and WordFor here) by retrying ReadPublishedBytes.
                 for (int attempt = 0; attempt < 3; ++attempt) {
                     copy->clear();
                     pr = ReadPublishedBytes(lease, id, seq, lease.bytes->Bytes(), [copy](const uint8_t* bytes, size_t n) {
@@ -173,6 +173,11 @@ inline void BindLaneToMemo(AnalysisLane& lane, SkeletonMemo& memo, LaneGpuHandle
                 if (pr == PublishedRead::Copied)
                     return LaneSlotSource::State::Present;
                 copy->clear();
+                if (lease.indicator != nullptr && lease.indicator->HandedOver())
+                    return LaneSlotSource::State::Pending;
+                if (carried && !SlotBlocksCarried(*set, seq)
+                    && carried->Copy(id, seq, lease.bytes->Bytes(), copy, lease.indicator))
+                    return LaneSlotSource::State::Present;
                 if (lease.indicator != nullptr && lease.indicator->HandedOver())
                     return LaneSlotSource::State::Pending;
                 return LaneSlotSource::State::Released;

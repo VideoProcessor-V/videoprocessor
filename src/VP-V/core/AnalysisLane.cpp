@@ -597,7 +597,6 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
             if (!pv.present || !pv.hasStamp) {
                 pins.Unpin();
                 out.why = "an input stamp is stale";
-                out.ownerMayFill = true;
                 return out;
             }
             const bool sameFrame = pins.seqs[k] == seq;
@@ -891,7 +890,9 @@ bool AnalysisLane::ComputeCpuOwnerForm(ProductId id, uint64_t seq, uint8_t* dst,
     const bool canCache = (carried_ != nullptr && ind_ != nullptr
                            && haveRenderSeq_ && seq >= st->firstSeq && !isExternal
                            && !SlotBlocksCarriedWrite(set, seq) && CanCachePreSealCpuNode(*st, node) && !RegulatorDropped(id));
-    const bool stampCacheable = canCache && !liveStamp.ancient;
+    const bool stampCacheable = canCache && !liveStamp.ancient
+        && !(st->discontinuityMask != 0u && st->builtStamp.era != 0u
+             && !SameDiscontinuityStamp(st->builtStamp, liveStamp, node.reads & st->discontinuityMask));
     bool anyInputMissing = false;
     const InputResolver wrappedInputOf = [&inputOf, &anyInputMissing](ProductId pid, uint64_t aseq, size_t bytes) -> const uint8_t* {
         if (!inputOf) {
@@ -1085,13 +1086,15 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
             cur->runner->QuiesceAndDisableAll();
         st->ring->CopyFrom(*cur->ring);
     }
-    // Include kRebuildFull | kRebuildSettings | kRebuildAxis: CarryCpuFrom, CarryGpuFrom, and
-    // CarriedCpuCache::Find all enforce per-node CanCarry*Node(...) and VpIndicator::SameFor(honoured,
-    // StampOf(seq), cn.reads & ~Bit(kGraph)), so any product that actually reads the changed settings,
-    // rebase, or kFull counter is rejected automatically while unaffected P1/P4 slots carry cleanly
-    // across settings rebuilds (e.g. kSettingsMotion) without duplicate U3/U6 recomputation.
-    const uint32_t kCarryReasons = kRebuildQueue | kRebuildCard | kRebuildConsumers
-        | kRebuildHistory | kRebuildFull | kRebuildSettings | kRebuildAxis;
+    // Include kRebuildSettings | kRebuildAxis when discontinuity deferral is active: CarryCpuFrom,
+    // CarryGpuFrom, and ComputeCpuOwnerForm all enforce per-node CanCarry*Node(...) plus both
+    // SameDiscontinuityStamp(oldSt.builtStamp, curStamp, cn.reads & oldSt.discontinuityMask) and
+    // VpIndicator::SameFor(honoured, curStamp, cn.reads & ~Bit(kGraph)), so any node whose settings
+    // or axis counter moved is rejected while unaffected P1/P4 slots carry cleanly without duplicate U3/U6.
+    const uint32_t kCarryReasonsBase = kRebuildQueue | kRebuildCard | kRebuildConsumers | kRebuildHistory | kRebuildFull;
+    const uint32_t kCarryReasons = deferAheadOnDiscontinuity_
+        ? (kCarryReasonsBase | kRebuildSettings | kRebuildAxis)
+        : kCarryReasonsBase;
     const bool mayCarryCpu = cur && (reasons & ~kCarryReasons) == 0u;
     if (mayCarryCpu) {
         CarryCpuFrom(*cur, *st, fromSeq);
@@ -1971,16 +1974,20 @@ bool AnalysisLane::CanCarryCpuNode(const Graph& oldG, const Graph& newG, Product
         return false;
     for (size_t i = 0; i < cn->inputCount; ++i) {
         if (cn->inputs[i].product != nn->inputs[i].product
-            || cn->inputs[i].lag != nn->inputs[i].lag
+            || cn->inputs[i].lag != 0 || nn->inputs[i].lag != 0
             || cn->inputs[i].lead != 0 || nn->inputs[i].lead != 0)
             return false;
         const Node* cIn = oldG.Find(cn->inputs[i].product);
         const Node* nIn = newG.Find(nn->inputs[i].product);
-        if (cIn && cIn->backend == Backend::RenderOnly && cIn->laneVisible) {
+        if (cIn == nullptr)
+            return false;
+        if (cIn->backend == Backend::RenderOnly && cIn->laneVisible) {
             if (!nIn || nIn->backend != Backend::RenderOnly || !nIn->laneVisible || cIn->reads != nIn->reads)
                 return false;
             continue;
         }
+        if ((cIn->reads & ~cn->reads & ~VpIndicator::Bit(VpIndicator::kGraph)) != 0u)
+            return false;
         if (!CanCarryCpuNode(oldG, newG, cn->inputs[i].product, depth + 1u))
             return false;
     }
@@ -2025,7 +2032,9 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
                 continue;
             const ReadInfo ri = cset.Read(v.seq, true);
             const VpIndicator::Stamp curStamp = ind_ != nullptr ? ind_->StampOf(v.seq) : VpIndicator::Stamp();
-            if (ri.header == nullptr || ri.header->prov == Provenance::LiveFallback
+            const bool oldBuildMoved = ind_ != nullptr && oldSt.builtStamp.era != 0u && oldSt.discontinuityMask != 0u
+                && !SameDiscontinuityStamp(oldSt.builtStamp, curStamp, cn.reads & oldSt.discontinuityMask);
+            if (ri.header == nullptr || ri.header->prov == Provenance::LiveFallback || oldBuildMoved
                 || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient || !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask))))
                 continue;
             tmp.clear();
@@ -2035,10 +2044,11 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
             if (pr != PublishedRead::Copied || tmp.size() != oldSt.bufs[ci]->Bytes())
                 continue;
             bool publishedInNew = false;
+            bool ancestorsOk = true;
             if (v.seq >= fromSeq) {
                 Header scratch;
                 LaneInputs pins;
-                const bool ancestorsOk = nn.inputCount == 0
+                ancestorsOk = nn.inputCount == 0
                     || newSt.table->LaneAncestors(nn.id, v.seq, scratch, pins, /*countWaits=*/false);
                 if (ancestorsOk) {
                     LaneTicket t;
@@ -2063,7 +2073,7 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
                     pins.Unpin();
                 }
             }
-            if (!publishedInNew)
+            if (!publishedInNew && (v.seq < fromSeq || ancestorsOk))
                 carried_->Put(cn.id, v.seq, std::make_shared<const std::vector<uint8_t>>(tmp), curStamp, carryMask);
         }
     }
@@ -2125,7 +2135,7 @@ bool AnalysisLane::CanCarryGpuNode(const Graph& oldG, const Graph& newG, Product
         return false;
     for (size_t i = 0; i < cn->inputCount; ++i) {
         if (cn->inputs[i].product != nn->inputs[i].product
-            || cn->inputs[i].lag != nn->inputs[i].lag
+            || cn->inputs[i].lag != 0 || nn->inputs[i].lag != 0
             || cn->inputs[i].lead != 0 || nn->inputs[i].lead != 0)
             return false;
         const Node* cIn = oldG.Find(cn->inputs[i].product);
@@ -2137,6 +2147,8 @@ bool AnalysisLane::CanCarryGpuNode(const Graph& oldG, const Graph& newG, Product
                 return false;
             continue;
         }
+        if ((cIn->reads & ~cn->reads & ~VpIndicator::Bit(VpIndicator::kGraph)) != 0u)
+            return false;
         const bool inOk = cIn->backend == Backend::Cpu
             ? CanCarryCpuNode(oldG, newG, cn->inputs[i].product, depth + 1u)
             : CanCarryGpuNode(oldG, newG, cn->inputs[i].product, depth + 1u);
@@ -2173,7 +2185,9 @@ void AnalysisLane::CarryGpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
                 continue;
             const ReadInfo ri = cset.Read(v.seq, true);
             const VpIndicator::Stamp curStamp = ind_ != nullptr ? ind_->StampOf(v.seq) : VpIndicator::Stamp();
-            if (ri.header == nullptr || ri.header->prov == Provenance::LiveFallback
+            const bool oldBuildMoved = ind_ != nullptr && oldSt.builtStamp.era != 0u && oldSt.discontinuityMask != 0u
+                && !SameDiscontinuityStamp(oldSt.builtStamp, curStamp, cn.reads & oldSt.discontinuityMask);
+            if (ri.kind != ReadInfo::Ring || ri.header == nullptr || ri.header->prov == Provenance::LiveFallback || oldBuildMoved
                 || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient || !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask))))
                 continue;
             Header scratch;

@@ -520,7 +520,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         }
         const auto curIt = memo_.find(key);
         const bool hasCurrentMemo = curIt != memo_.end()
-            && (curIt->second->epoch == epoch_ || curIt->second->state == Entry::Filling);
+            && curIt->second->epoch == epoch_ && !curIt->second->orphaned;
         if (s == LaneSlotSource::State::Pending && !hasCurrentMemo)
             return Fail(counters_[id], id, seq, AcquireCause::LanePending);
         if (s == LaneSlotSource::State::Released && !hasCurrentMemo)
