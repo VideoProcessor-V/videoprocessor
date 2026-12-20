@@ -881,12 +881,19 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 				active.at(lx, ly) = v;
 				M = (std::max)(M, std::fabs(v));
 			}
-		const Plane g1Active = GrainSplit::Gauss(active, p.sigmaFine * scale);
+		const double s1 = p.sigmaFine * scale;
+		if (!(std::isfinite(s1) && s1 > 0.0 && std::isfinite(s1 * s1) && s1 * s1 > 0.0))
+		{
+			res.structuralOk = false;
+			char line[192];
+			std::snprintf(line, sizeof line, "invalid sigmaFine * scale: %.9g (must be finite > 0 with finite positive square)", s1);
+			res.firstViolation = line;
+			return res;
+		}
+		const Plane g1Active = GrainSplit::Gauss(active, s1);
 		// Full-plane separable G1 with per-tap active-rect clamping matching G1H_BODY (:648-665),
 		// STATS32_G1V_BODY / STATS_G1V_BODY (:680-707, :767-791), G1V_BARS_BODY (:825-833), and APPLY_BODY (:365-406).
-		const double s1 = p.sigmaFine * scale;
 		Plane g1Full(w, h, 0.0);
-		if (s1 > 0.0)
 		{
 			const int r1 = GrainSplit::Gpu::GaussRadius(s1);
 			std::vector<double> w1(static_cast<size_t>(2 * r1 + 1));
@@ -912,15 +919,6 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 						acc += w1[static_cast<size_t>(k + r1)] * g1H.at(px, (std::max)(ay0, (std::min)(ay1 - 1, py + k)));
 					g1Full.at(px, py) = acc;
 				}
-		}
-		else
-		{
-			for (int py = 0; py < h; ++py)
-			{
-				const int sy = (std::max)(ay0, (std::min)(ay1 - 1, py));
-				for (int px = 0; px < w; ++px)
-					g1Full.at(px, py) = y.at((std::max)(ax0, (std::min)(ax1 - 1, px)), sy);
-			}
 		}
 		for (int ly = 0; ly < rh; ++ly)
 			for (int lx = 0; lx < rw; ++lx)
@@ -3158,6 +3156,9 @@ public:
 						cc.ax0, cc.ay0, cc.ax1, cc.ay1, cc.isChroma, uncSameGrid, refProd);
 					Assert::IsFalse(rUncPx.Ok(),
 						L"negative control: uncropped split pixels must fail CompareCrossKernelV6V5Hw even ignoring block grid size");
+					Assert::IsTrue(rUncPx.activeViolations > 0u && rUncPx.barViolations > 0u,
+						Wide("negative control: uncropped split pixels must violate both activeRect and bar bounds (active="
+							+ std::to_string(rUncPx.activeViolations) + ", bar=" + std::to_string(rUncPx.barViolations) + ")").c_str());
 				}
 
 				// Unit-6 run on a pre-dirtied Splitter: first run an uncropped bright noisy frame so every texel of m_g1H and m_g1

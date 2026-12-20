@@ -111,6 +111,9 @@ namespace VideoProcessorTest
 					return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
 						(c >= '0' && c <= '9') || c == '_';
 				};
+				auto isHexDigit = [](char c) -> bool {
+					return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+				};
 				auto isRawStringStart = [&](const std::string& src, size_t i) -> bool {
 					if (src[i] != 'R' || i + 1 >= src.size() || src[i + 1] != '"')
 						return false;
@@ -123,6 +126,8 @@ namespace VideoProcessorTest
 					return false;
 				};
 				auto skipQuotedLiteral = [&](const std::string& src, size_t i) -> size_t {
+					if (i >= src.size())
+						return std::string::npos;
 					const char ch = src[i];
 					if (isRawStringStart(src, i))
 					{
@@ -154,15 +159,20 @@ namespace VideoProcessorTest
 					{
 						if (ch == '\'' && i > 0)
 						{
-							const char prev = src[i - 1];
-							const bool prevIsHexDigit =
-								(prev >= '0' && prev <= '9') ||
-								(prev >= 'a' && prev <= 'f') ||
-								(prev >= 'A' && prev <= 'F');
-							const bool isU8Prefix =
-								i >= 2 && src[i - 2] == 'u' && prev == '8' &&
-								(i == 2 || !isIdentChar(src[i - 3]));
-							if (prevIsHexDigit && !isU8Prefix)
+							// Walk the preceding token backward so C++14 digit separators (e.g. 1'000, 0x1'a'b, .5'0,
+							// 1e1'0, 0b1'0101) stay numeric while char literals after keywords/prefixes (e.g. case'{',
+							// case'"':, else'a', u8'x', L'x') are skipped as quoted literals.
+							size_t k = i;
+							while (k > 0)
+							{
+								if (isIdentChar(src[k - 1]))
+									--k;
+								else if (src[k - 1] == '\'' && k >= 2 && isHexDigit(src[k - 2]))
+									k -= 2;
+								else
+									break;
+							}
+							if (k < i && src[k] >= '0' && src[k] <= '9')
 								return std::string::npos;
 						}
 						const char quote = ch;
@@ -303,7 +313,7 @@ namespace VideoProcessorTest
 						pushSpace();
 						continue;
 					}
-					const bool ws = (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n');
+					const bool ws = isAsciiSpace(ch);
 					if (!ws) stripped.push_back(ch);
 					else pushSpace();
 				}
@@ -408,7 +418,7 @@ namespace VideoProcessorTest
 				}
 				Assert::IsTrue(!scopeExitedBeforeGate && relDepth == 0,
 					L"GetModuleStatus must not exit originalPath's scope with '}' or leave an unclosed '{' before if (impl && !originalPath)");
-				// Verify originalPath is not re-declared, shadowed, assigned, or const_cast between initEnd and gatePos.
+				// Verify originalPath is not re-declared, shadowed, assigned, address-taken, or cast between initEnd and gatePos.
 				auto isAssignOrIncAt = [&](const std::string& src, size_t pos) -> bool {
 					if (pos >= src.size())
 						return false;
@@ -426,35 +436,348 @@ namespace VideoProcessorTest
 						return true;
 					return false;
 				};
-				auto isConstCastBeforeParen = [&](const std::string& src, size_t openParenIdx) -> bool {
+				auto isParenBeforeGroupingExpr = [&](const std::string& src, size_t openParenIdx) -> bool {
 					size_t q = openParenIdx;
 					while (q > 0 && isAsciiSpace(src[q - 1]))
 						--q;
-					if (q == 0 || src[q - 1] != '>')
-						return false;
-					int angleDepth = 0;
-					while (q > 0)
-					{
+					if (q == 0 || !isIdentChar(src[q - 1]))
+						return true;
+					const size_t tokEnd = q;
+					while (q > 0 && isIdentChar(src[q - 1]))
 						--q;
-						if (src[q] == '>')
-							++angleDepth;
-						else if (src[q] == '<' && --angleDepth == 0)
-							break;
-					}
-					if (angleDepth != 0)
-						return false;
-					while (q > 0 && isAsciiSpace(src[q - 1]))
-						--q;
-					const char* kw = "const_cast";
-					const size_t kwLen = std::strlen(kw);
-					if (q < kwLen || src.compare(q - kwLen, kwLen, kw) != 0)
-						return false;
-					return q == kwLen || !isIdentChar(src[q - kwLen - 1]);
+					const std::string tok = src.substr(q, tokEnd - q);
+					return tok == "return" || tok == "else" || tok == "do" || tok == "case" || tok == "throw";
 				};
-				bool originalPathMutatedOrShadowed = false;
+				auto isTypeCastExpr = [&](const std::string& src, size_t openPos, size_t closePos, bool requirePtrOrRef) -> bool {
+					if (openPos >= closePos || closePos >= src.size() || src[openPos] != '(' || src[closePos] != ')')
+						return false;
+					if (!isParenBeforeGroupingExpr(src, openPos))
+						return false;
+					bool sawIdent = false;
+					bool lastWasPtrOrRef = false;
+					size_t idx = openPos + 1;
+					while (idx < closePos)
+					{
+						if (isAsciiSpace(src[idx]))
+						{
+							++idx;
+							continue;
+						}
+						const char tc = src[idx];
+						if ((tc >= 'a' && tc <= 'z') || (tc >= 'A' && tc <= 'Z') || tc == '_')
+						{
+							const size_t tStart = idx;
+							while (idx < closePos && isIdentChar(src[idx]))
+								++idx;
+							const std::string tok = src.substr(tStart, idx - tStart);
+							if (tok == "decltype")
+							{
+								while (idx < closePos && isAsciiSpace(src[idx]))
+									++idx;
+								if (idx >= closePos || src[idx] != '(')
+									return false;
+								int dp = 0;
+								while (idx < closePos)
+								{
+									const size_t litEnd = skipQuotedLiteral(src, idx);
+									if (litEnd != std::string::npos)
+									{
+										idx = litEnd + 1;
+										continue;
+									}
+									if (src[idx] == '(') ++dp;
+									else if (src[idx] == ')' && --dp == 0) { ++idx; break; }
+									++idx;
+								}
+								if (dp != 0)
+									return false;
+								sawIdent = true;
+								lastWasPtrOrRef = false;
+								continue;
+							}
+							sawIdent = true;
+							if (tok != "const" && tok != "volatile")
+								lastWasPtrOrRef = false;
+							continue;
+						}
+						if (tc == ':' && idx + 1 < closePos && src[idx + 1] == ':')
+						{
+							idx += 2;
+							continue;
+						}
+						if (tc == '*')
+						{
+							lastWasPtrOrRef = true;
+							++idx;
+							continue;
+						}
+						if (tc == '&' && (idx + 1 >= closePos || src[idx + 1] != '&'))
+						{
+							lastWasPtrOrRef = true;
+							++idx;
+							continue;
+						}
+						if (tc == '<')
+						{
+							int aDepth = 0;
+							int ap = 0;
+							while (idx < closePos)
+							{
+								const size_t litEnd = skipQuotedLiteral(src, idx);
+								if (litEnd != std::string::npos)
+								{
+									idx = litEnd + 1;
+									continue;
+								}
+								const char ac = src[idx];
+								if (ac == '(') ++ap;
+								else if (ac == ')' && ap > 0) --ap;
+								else if (ap == 0)
+								{
+									if (aDepth == 1 && idx + 1 < closePos &&
+										((ac == '&' && src[idx + 1] == '&') || (ac == '|' && src[idx + 1] == '|')))
+										return false;
+									if (ac == '<') ++aDepth;
+									else if (ac == '>' && --aDepth == 0) { ++idx; break; }
+								}
+								++idx;
+							}
+							if (aDepth != 0)
+								return false;
+							sawIdent = true;
+							lastWasPtrOrRef = false;
+							continue;
+						}
+						return false;
+					}
+					return sawIdent && (!requirePtrOrRef || lastWasPtrOrRef);
+				};
+				auto hasCStylePtrOrRefCast = [&](const std::string& src) -> bool {
+					for (size_t idx = 0; idx < src.size(); ++idx)
+					{
+						const size_t litEnd = skipQuotedLiteral(src, idx);
+						if (litEnd != std::string::npos)
+						{
+							idx = litEnd;
+							continue;
+						}
+						if (src[idx] != '(' || !isParenBeforeGroupingExpr(src, idx))
+							continue;
+						int depth = 0;
+						size_t closePos = std::string::npos;
+						for (size_t scan = idx; scan < src.size(); ++scan)
+						{
+							const size_t innerLit = skipQuotedLiteral(src, scan);
+							if (innerLit != std::string::npos)
+							{
+								scan = innerLit;
+								continue;
+							}
+							if (src[scan] == '(') ++depth;
+							else if (src[scan] == ')' && --depth == 0)
+							{
+								closePos = scan;
+								break;
+							}
+						}
+						if (closePos != std::string::npos && isTypeCastExpr(src, idx, closePos, true))
+							return true;
+					}
+					return false;
+				};
+				auto findMatchingOpenParen = [&](const std::string& src, size_t closePos) -> size_t {
+					std::vector<size_t> openStack;
+					for (size_t idx = 0; idx <= closePos && idx < src.size(); ++idx)
+					{
+						const size_t litEnd = skipQuotedLiteral(src, idx);
+						if (litEnd != std::string::npos)
+						{
+							idx = litEnd;
+							continue;
+						}
+						if (src[idx] == '(')
+							openStack.push_back(idx);
+						else if (src[idx] == ')')
+						{
+							if (idx == closePos)
+								return openStack.empty() ? std::string::npos : openStack.back();
+							if (!openStack.empty())
+								openStack.pop_back();
+						}
+					}
+					return std::string::npos;
+				};
+				auto isUnaryAmpContext = [&](const std::string& src, size_t ampBefore) -> bool {
+					if (ampBefore == 0)
+						return true;
+					const char bc = src[ampBefore - 1];
+					if (bc == ')')
+					{
+						const size_t openPos = findMatchingOpenParen(src, ampBefore - 1);
+						return openPos != std::string::npos && isTypeCastExpr(src, openPos, ampBefore - 1, false);
+					}
+					if (bc == ']')
+						return false;
+					if (isIdentChar(bc))
+					{
+						size_t tokStart = ampBefore;
+						while (tokStart > 0 && isIdentChar(src[tokStart - 1]))
+							--tokStart;
+						const std::string tok = src.substr(tokStart, ampBefore - tokStart);
+						return tok == "return" || tok == "else" || tok == "do" || tok == "case" || tok == "throw";
+					}
+					return true;
+				};
+				auto isCommaDeclBefore = [&](const std::string& src, size_t commaPos) -> bool {
+					size_t stmtStart = 0;
+					int ternaryDepth = 0;
+					int pDepth = 0;
+					int bDepth = 0;
+					for (size_t idx = 0; idx < commaPos; ++idx)
+					{
+						const size_t litEnd = skipQuotedLiteral(src, idx);
+						if (litEnd != std::string::npos)
+						{
+							idx = litEnd;
+							continue;
+						}
+						const char sc = src[idx];
+						if (sc == '(') ++pDepth;
+						else if (sc == ')' && pDepth > 0) --pDepth;
+						else if (sc == '[') ++bDepth;
+						else if (sc == ']' && bDepth > 0) --bDepth;
+						else if (pDepth == 0 && bDepth == 0)
+						{
+							if (sc == ';' || sc == '{' || sc == '}')
+							{
+								stmtStart = idx + 1;
+								ternaryDepth = 0;
+							}
+							else if (sc == '?')
+								++ternaryDepth;
+							else if (sc == ':')
+							{
+								if (idx + 1 < src.size() && src[idx + 1] == ':')
+									++idx;
+								else if (ternaryDepth > 0)
+									--ternaryDepth;
+								else
+									stmtStart = idx + 1;
+							}
+						}
+					}
+					size_t q = stmtStart;
+					while (q < commaPos && isAsciiSpace(src[q]))
+						++q;
+					if (q + 1 < commaPos && src[q] == ':' && src[q + 1] == ':')
+						q += 2;
+					while (q < commaPos && isAsciiSpace(src[q]))
+						++q;
+					if (q >= commaPos || !((src[q] >= 'a' && src[q] <= 'z') || (src[q] >= 'A' && src[q] <= 'Z') || src[q] == '_'))
+						return false;
+					const size_t tokStart = q;
+					while (q < commaPos && isIdentChar(src[q]))
+						++q;
+					const std::string firstTok = src.substr(tokStart, q - tokStart);
+					const bool isExprLead =
+						firstTok == "return" || firstTok == "throw" || firstTok == "delete" || firstTok == "new" ||
+						firstTok == "sizeof" || firstTok == "alignof" || firstTok == "typeid" || firstTok == "if" ||
+						firstTok == "else" || firstTok == "while" || firstTok == "for" || firstTok == "switch" ||
+						firstTok == "do" || firstTok == "static_cast" || firstTok == "const_cast" ||
+						firstTok == "reinterpret_cast" || firstTok == "dynamic_cast" ||
+						firstTok == "true" || firstTok == "false" || firstTok == "nullptr";
+					if (isExprLead)
+						return false;
+					const bool isDeclLead =
+						firstTok == "bool" || firstTok == "char" || firstTok == "wchar_t" || firstTok == "char16_t" ||
+						firstTok == "char32_t" || firstTok == "short" || firstTok == "int" || firstTok == "long" ||
+						firstTok == "signed" || firstTok == "unsigned" || firstTok == "float" || firstTok == "double" ||
+						firstTok == "void" || firstTok == "auto" || firstTok == "const" || firstTok == "volatile" ||
+						firstTok == "static" || firstTok == "register" || firstTok == "mutable" ||
+						firstTok == "thread_local" || firstTok == "extern" || firstTok == "inline" ||
+						firstTok == "constexpr" || firstTok == "struct" || firstTok == "class" ||
+						firstTok == "enum" || firstTok == "union" || firstTok == "typename" || firstTok == "decltype";
+					if (isDeclLead)
+						return true;
+					for (;;)
+					{
+						while (q < commaPos && isAsciiSpace(src[q]))
+							++q;
+						if (q + 1 < commaPos && src[q] == ':' && src[q + 1] == ':')
+						{
+							q += 2;
+							while (q < commaPos && isAsciiSpace(src[q]))
+								++q;
+							if (q >= commaPos || !isIdentChar(src[q]))
+								return false;
+							while (q < commaPos && isIdentChar(src[q]))
+								++q;
+							continue;
+						}
+						if (q < commaPos && src[q] == '<')
+						{
+							int aDepth = 0;
+							int ap = 0;
+							size_t scan = q;
+							while (scan < commaPos)
+							{
+								const size_t litEnd = skipQuotedLiteral(src, scan);
+								if (litEnd != std::string::npos)
+								{
+									scan = litEnd + 1;
+									continue;
+								}
+								const char ac = src[scan];
+								if (ac == '(') ++ap;
+								else if (ac == ')' && ap > 0) --ap;
+								else if (ap == 0)
+								{
+									if (aDepth == 1 && scan + 1 < commaPos &&
+										((ac == '&' && src[scan + 1] == '&') || (ac == '|' && src[scan + 1] == '|')))
+										return false;
+									if (ac == '<') ++aDepth;
+									else if (ac == '>' && --aDepth == 0) { ++scan; break; }
+								}
+								++scan;
+							}
+							if (aDepth != 0)
+								return false;
+							q = scan;
+							continue;
+						}
+						break;
+					}
+					while (q < commaPos && isAsciiSpace(src[q]))
+						++q;
+					if (q >= commaPos)
+						return false;
+					const char afterType = src[q];
+					if (isIdentChar(afterType) || afterType == '*')
+						return true;
+					if (afterType == '&' && (q + 1 >= commaPos || src[q + 1] != '&'))
+					{
+						for (size_t scan = q + 1; scan < commaPos; ++scan)
+						{
+							const size_t litEnd = skipQuotedLiteral(src, scan);
+							if (litEnd != std::string::npos)
+							{
+								scan = litEnd;
+								continue;
+							}
+							if (src[scan] == '=' || src[scan] == '{' || src[scan] == '(')
+								return true;
+						}
+					}
+					return false;
+				};
+				bool originalPathMutatedOrShadowed =
+					countIdentOutsideLiterals(betweenInitAndGate, "const_cast") > 0 ||
+					countIdentOutsideLiterals(betweenInitAndGate, "reinterpret_cast") > 0 ||
+					countIdentOutsideLiterals(betweenInitAndGate, "addressof") > 0 ||
+					hasCStylePtrOrRefCast(betweenInitAndGate);
 				const char* opIdent = "originalPath";
 				const size_t opIdentLen = std::strlen(opIdent);
-				for (size_t i = 0; i < betweenInitAndGate.size(); ++i)
+				for (size_t i = 0; !originalPathMutatedOrShadowed && i < betweenInitAndGate.size(); ++i)
 				{
 					const size_t litEnd = skipQuotedLiteral(betweenInitAndGate, i);
 					if (litEnd != std::string::npos)
@@ -477,10 +800,24 @@ namespace VideoProcessorTest
 					size_t next = endPos;
 					while (next < betweenInitAndGate.size() && isAsciiSpace(betweenInitAndGate[next]))
 						++next;
-					size_t afterParen = next;
-					while (afterParen < betweenInitAndGate.size() &&
-						(betweenInitAndGate[afterParen] == ')' || isAsciiSpace(betweenInitAndGate[afterParen])))
-						++afterParen;
+					// Only unwrap trailing ')' when its matching '(' directly groups originalPath
+					// (not an enclosing if/while/for/switch condition or function call argument list).
+					size_t wrapLeft = prev;
+					size_t wrapRight = next;
+					while (wrapLeft > 0 && wrapRight < betweenInitAndGate.size())
+					{
+						if (betweenInitAndGate[wrapLeft - 1] != '(' || betweenInitAndGate[wrapRight] != ')')
+							break;
+						if (!isParenBeforeGroupingExpr(betweenInitAndGate, wrapLeft - 1))
+							break;
+						--wrapLeft;
+						while (wrapLeft > 0 && isAsciiSpace(betweenInitAndGate[wrapLeft - 1]))
+							--wrapLeft;
+						++wrapRight;
+						while (wrapRight < betweenInitAndGate.size() && isAsciiSpace(betweenInitAndGate[wrapRight]))
+							++wrapRight;
+					}
+					const size_t afterParen = wrapRight;
 					const bool prefixIncDec = prev >= 2 &&
 						((betweenInitAndGate[prev - 2] == '+' && betweenInitAndGate[prev - 1] == '+') ||
 							(betweenInitAndGate[prev - 2] == '-' && betweenInitAndGate[prev - 1] == '-'));
@@ -488,30 +825,33 @@ namespace VideoProcessorTest
 					const bool nextIsInitOrBrace = next < betweenInitAndGate.size() &&
 						(betweenInitAndGate[next] == '{' || betweenInitAndGate[next] == '(');
 					const bool declBeforeSemi = prev > 0 &&
-						(betweenInitAndGate[prev - 1] == ',' || betweenInitAndGate[prev - 1] == '*' ||
-							betweenInitAndGate[prev - 1] == '>') &&
-						next < betweenInitAndGate.size() && betweenInitAndGate[next] == ';';
-					bool inConstCast = false;
+						next < betweenInitAndGate.size() && betweenInitAndGate[next] == ';' &&
+						(betweenInitAndGate[prev - 1] == '*' || betweenInitAndGate[prev - 1] == '>' ||
+							(betweenInitAndGate[prev - 1] == ',' && isCommaDeclBefore(betweenInitAndGate, prev - 1)));
+					bool inAddressOrCast = false;
 					size_t beforeOp = prev;
-					if (beforeOp > 0 && betweenInitAndGate[beforeOp - 1] == '&' &&
-						!(beforeOp >= 2 && betweenInitAndGate[beforeOp - 2] == '&'))
+					for (;;)
 					{
-						--beforeOp;
 						while (beforeOp > 0 && isAsciiSpace(betweenInitAndGate[beforeOp - 1]))
 							--beforeOp;
-					}
-					while (beforeOp > 0 && betweenInitAndGate[beforeOp - 1] == '(')
-					{
-						if (isConstCastBeforeParen(betweenInitAndGate, beforeOp - 1))
+						if (beforeOp > 0 && betweenInitAndGate[beforeOp - 1] == '(')
 						{
-							inConstCast = true;
+							--beforeOp;
+							continue;
+						}
+						if (beforeOp > 0 && betweenInitAndGate[beforeOp - 1] == '&' &&
+							!(beforeOp >= 2 && betweenInitAndGate[beforeOp - 2] == '&'))
+						{
+							size_t ampBefore = beforeOp - 1;
+							while (ampBefore > 0 && isAsciiSpace(betweenInitAndGate[ampBefore - 1]))
+								--ampBefore;
+							if (isUnaryAmpContext(betweenInitAndGate, ampBefore))
+								inAddressOrCast = true;
 							break;
 						}
-						--beforeOp;
-						while (beforeOp > 0 && isAsciiSpace(betweenInitAndGate[beforeOp - 1]))
-							--beforeOp;
+						break;
 					}
-					if (prefixIncDec || prevIsIdent || nextIsInitOrBrace || declBeforeSemi || inConstCast ||
+					if (prefixIncDec || prevIsIdent || nextIsInitOrBrace || declBeforeSemi || inAddressOrCast ||
 						isAssignOrIncAt(betweenInitAndGate, next) ||
 						isAssignOrIncAt(betweenInitAndGate, afterParen))
 					{

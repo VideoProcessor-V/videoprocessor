@@ -1002,6 +1002,9 @@ namespace DejudderDecisionTableTest
 					return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
 						(c >= '0' && c <= '9') || c == '_';
 				};
+				auto isHexDigit = [](char c) -> bool {
+					return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+				};
 				auto isRawStringStart = [&](const std::string& src, size_t i) -> bool {
 					if (i >= src.size() || src[i] != 'R' || i + 1 >= src.size() || src[i + 1] != '"')
 						return false;
@@ -1047,15 +1050,20 @@ namespace DejudderDecisionTableTest
 					{
 						if (ch == '\'' && i > 0)
 						{
-							const char prev = src[i - 1];
-							const bool prevIsHexDigit =
-								(prev >= '0' && prev <= '9') ||
-								(prev >= 'a' && prev <= 'f') ||
-								(prev >= 'A' && prev <= 'F');
-							const bool isU8Prefix =
-								i >= 2 && src[i - 2] == 'u' && prev == '8' &&
-								(i == 2 || !isIdentChar(src[i - 3]));
-							if (prevIsHexDigit && !isU8Prefix)
+							// Walk the preceding token backward so C++14 digit separators (e.g. 1'000, 0x1'a'b, .5'0,
+							// 1e1'0, 0b1'0101) stay numeric while char literals after keywords/prefixes (e.g. case'{',
+							// case'"':, else'a', u8'x', L'x') are skipped as quoted literals.
+							size_t k = i;
+							while (k > 0)
+							{
+								if (isIdentChar(src[k - 1]))
+									--k;
+								else if (src[k - 1] == '\'' && k >= 2 && isHexDigit(src[k - 2]))
+									k -= 2;
+								else
+									break;
+							}
+							if (k < i && src[k] >= '0' && src[k] <= '9')
 								return std::string::npos;
 						}
 						const char quote = ch;
