@@ -42,6 +42,25 @@ struct StackOwnerGpuContext {
     OwnerGpuContext* operator->() const { return ptr; }
 };
 
+// Retention rank matching AheadLadderStates' explicit shed order (QueueWindow.cpp: Fill, Derived, Slice; Core/Unpack never shed)
+// and SchedulerContract.h (Unpack precedes Core). Never assume raw JobClass enum ordering.
+int ClassRank(JobClass c)
+{
+    switch (c) {
+    case JobClass::Fill: return 0;
+    case JobClass::Derived: return 1;
+    case JobClass::Slice: return 2;
+    case JobClass::Core: return 3;
+    case JobClass::Unpack: return 4;
+    }
+    return 0;
+}
+
+bool HigherPriorityClass(JobClass a, JobClass b)
+{
+    return ClassRank(a) > ClassRank(b);
+}
+
 }  // namespace
 
 bool OwnerGpuContext::Allocate(const TexShape& shape, GpuMemoHandle& out, std::string& why)
@@ -379,8 +398,6 @@ void SkeletonMemo::FillAheadNeedLocked(AheadNeed& n, const QueueWindow& w, Queue
             c.measured = measured != 0;
             if (f.DeclaredHistory() > back)
                 back = f.DeclaredHistory();
-            if (bypass != nullptr && bypass->DeclaredHistory() > back)
-                back = bypass->DeclaredHistory();
         } else {
             if (gpuOnly || measured == 0)
                 return;   // a CPU fill costs no VRAM; one that never ran costs nothing known yet
@@ -388,7 +405,7 @@ void SkeletonMemo::FillAheadNeedLocked(AheadNeed& n, const QueueWindow& w, Queue
         }
         const uint16_t primaryDepth = (f.aheadDepth > 0 && (!f.aheadActive || f.aheadActive(host_))) ? f.aheadDepth : uint16_t(0);
         const uint16_t bypassDepth = (bypass != nullptr && bypass->aheadDepth > 0 && (!bypass->aheadActive || bypass->aheadActive(host_))) ? bypass->aheadDepth : uint16_t(0);
-        if (bypassDepth > primaryDepth) {
+        if (bypassDepth > primaryDepth || (bypassDepth > 0 && bypassDepth == primaryDepth && HigherPriorityClass(bypass->jobClass, f.jobClass))) {
             c.cls = bypass->jobClass;
             c.declaredDepth = bypassDepth;
         } else {
@@ -430,7 +447,8 @@ std::vector<SkeletonMemo::AheadDemand> SkeletonMemo::ActiveAheadDemands() const
         const uint16_t bypassDepth = bypass != nullptr ? effectiveDepth(*bypass) : uint16_t(0);
         if (primaryDepth == 0 && bypassDepth == 0)
             return;
-        const bool useBypass = bypassDepth > primaryDepth;
+        const bool useBypass = bypassDepth > primaryDepth
+            || (bypassDepth > 0 && bypassDepth == primaryDepth && HigherPriorityClass(bypass->jobClass, f.jobClass));
         const OwnerFill& winner = useBypass ? *bypass : f;
         AheadDemand d;
         d.id = uint16_t(ownerKey >> 1);

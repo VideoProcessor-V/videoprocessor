@@ -1493,9 +1493,9 @@ if (b.x < blocks.x && b.y < blocks.y) {
     float costDecision_ = f.z;
 #endif
 #ifdef TAPER
-    bool photoGood_ = costDecision_ <= taper_sad + extra_;
+    bool photoGood_ = fwFinite_ && (costDecision_ <= taper_sad + extra_);
 #else
-    bool photoGood_ = costDecision_ <= tolerance + extra_;
+    bool photoGood_ = fwFinite_ && (costDecision_ <= tolerance + extra_);
 #endif
 #else
     bool photoGood_ = good;

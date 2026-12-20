@@ -26,6 +26,7 @@
 #include <VP-V/core/VramUsers.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -3234,18 +3235,77 @@ namespace MotionAhead
 		const VpSkeleton::LaneLease lease = demand->LeaseFor(host, VpSkeleton::kP1HalfLuma);
 		if (!lease.Valid() || lease.table == nullptr)
 			return false;
+		auto shouldLogDefer = [seq]() -> bool {
+			static std::atomic<uint64_t> lastLogSeq{ ~uint64_t(0) };
+			const uint64_t last = lastLogSeq.load(std::memory_order_relaxed);
+			if (seq == 0 || last == ~uint64_t(0) || seq < last || seq - last > 16u)
+			{
+				lastLogSeq.store(seq, std::memory_order_relaxed);
+				return true;
+			}
+			return false;
+		};
+		auto logDefer = [seq](bool laneGranted, const char* slotStateTok, bool hasSource,
+			bool fmValid, bool laneBound, bool aheadOfSeal, VpSkeleton::AcquireCause admitCause,
+			uint16_t windowAhead, uint16_t windowAheadCompute)
+		{
+			DebugLog::Log("Motion ahead: OfferNativePlanarAheadP1IfUnfed deferred "
+				"(seq=%llu laneGranted=%d slotState=%s hasSource=%d fmValid=%d laneBound=%d "
+				"aheadOfSeal=%d admitCause=%s windowAhead=%u windowAheadCompute=%u)",
+				static_cast<unsigned long long>(seq), laneGranted ? 1 : 0,
+				slotStateTok, hasSource ? 1 : 0,
+				fmValid ? 1 : 0, laneBound ? 1 : 0, aheadOfSeal ? 1 : 0,
+				VpSkeleton::Token(admitCause), unsigned(windowAhead), unsigned(windowAheadCompute));
+		};
 		const VpSkeleton::SlotSet* const set = lease.table->Find(VpSkeleton::kP1HalfLuma);
 		if (!set || !set->LaneGranted())
+		{
+			if (shouldLogDefer())
+			{
+				const char* const slotStateTok = set ? VpSkeleton::Token(set->StateOf(seq)) : "none";
+				const bool hasSource = demand->HasSourceFrame(host, seq);
+				const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host, seq);
+				const bool fmValid = fm.Valid();
+				const VpSkeleton::QueueWindow win = fmValid ? fm.memo->Window() : VpSkeleton::QueueWindow();
+				logDefer(false, slotStateTok, hasSource, fmValid,
+					fmValid && fm.memo->LaneBound(), fmValid && fm.memo->AheadOfSeal(seq),
+					VpSkeleton::AcquireCause::None, win.ahead, win.aheadCompute);
+			}
 			return false;
+		}
 		if (set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
 			return true;
-		if (set->StateOf(seq) != VpSkeleton::SlotState::Empty || demand->HasSourceFrame(host, seq))
+		const VpSkeleton::SlotState slotState = set->StateOf(seq);
+		const bool hasSource = (slotState == VpSkeleton::SlotState::Empty) ? demand->HasSourceFrame(host, seq) : false;
+		if (slotState != VpSkeleton::SlotState::Empty || hasSource)
+		{
+			if (shouldLogDefer())
+			{
+				const bool logHasSource = (slotState == VpSkeleton::SlotState::Empty) ? hasSource : demand->HasSourceFrame(host, seq);
+				const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host, seq);
+				const bool fmValid = fm.Valid();
+				const VpSkeleton::QueueWindow win = fmValid ? fm.memo->Window() : VpSkeleton::QueueWindow();
+				logDefer(true, VpSkeleton::Token(slotState), logHasSource, fmValid,
+					fmValid && fm.memo->LaneBound(), fmValid && fm.memo->AheadOfSeal(seq),
+					VpSkeleton::AcquireCause::None, win.ahead, win.aheadCompute);
+			}
 			return false;
+		}
 		const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host, seq);
+		const bool fmValid = fm.Valid();
+		const bool laneBound = fmValid && fm.memo->LaneBound();
+		const bool aheadOfSeal = laneBound && fm.memo->AheadOfSeal(seq);
 		VpSkeleton::AcquireCause admitCause = VpSkeleton::AcquireCause::None;
-		if (!fm.Valid() || !fm.memo->LaneBound() || !fm.memo->AheadOfSeal(seq) ||
+		if (!fmValid || !laneBound || !aheadOfSeal ||
 			!fm.memo->CheckAheadAdmitted(VpSkeleton::kP1HalfLuma, seq, admitCause))
 		{
+			if (shouldLogDefer())
+			{
+				const VpSkeleton::QueueWindow win = fmValid ? fm.memo->Window() : VpSkeleton::QueueWindow();
+				const bool logAheadOfSeal = laneBound ? aheadOfSeal : (fmValid && fm.memo->AheadOfSeal(seq));
+				logDefer(true, VpSkeleton::Token(slotState), hasSource, fmValid, laneBound,
+					logAheadOfSeal, admitCause, win.ahead, win.aheadCompute);
+			}
 			return false;
 		}
 		VpvAnalysisLumaSource tapSrc = *source;

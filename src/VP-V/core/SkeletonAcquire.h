@@ -887,7 +887,11 @@ private:
                 fn(l->first, l->second, static_cast<const OwnerFill*>(nullptr));
                 ++l;
             } else {
-                fn(l->first, l->second, IsOffThreadBypass(o->second) ? &o->second : static_cast<const OwnerFill*>(nullptr));
+                const bool canBypass = (l->first & 1u) == 0u
+                    && static_cast<bool>(l->second.fill)
+                    && l->second.renderThreadOnly
+                    && IsOffThreadBypass(o->second);
+                fn(l->first, l->second, canBypass ? &o->second : static_cast<const OwnerFill*>(nullptr));
                 ++o;
                 ++l;
             }
