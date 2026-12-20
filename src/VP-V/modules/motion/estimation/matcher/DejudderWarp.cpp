@@ -1242,11 +1242,15 @@ if (b.x < size.x && b.y < size.y) {
     float eff = st.r, count = st.g;
     vec2 last = raw > 0.5 ? f.xy : st.ba;
     // Never carry a stale StillZero vector (|v| < 1/16 px; (1/16)^2 = 0.00390625) across a trust drop.
-    // Fail closed if st.ba carries NaN/Inf.
+    // Fail closed if st.ba carries NaN/Inf. Pre-arm count = max(0.0, hysteresis - 1.0) and clear last:
+    // - this frame drops eff=0.0 immediately (no stale (0,0) hold);
+    // - if the next frame stays untrusted (raw=0), raw==eff resets count=0.0 (full hysteresis kept);
+    // - if the next frame is a cut, cut resets eff=0.0, count=0.0;
+    // - if the next frame brings a trusted moving edge (raw=1), count reaches hysteresis and restores eff=1.0 at once.
     float stLen2 = dot(st.ba, st.ba);
     bool wasStill = !(stLen2 >= 0.00390625) || ((floatBitsToUint(stLen2) & 0x7f800000u) == 0x7f800000u);
     if (cut) { eff = 0.0; count = 0.0; }
-    else if (raw < 0.5 && eff > 0.5 && wasStill) { eff = 0.0; count = 0.0; }
+    else if (raw < 0.5 && eff > 0.5 && wasStill) { eff = 0.0; count = max(0.0, hysteresis - 1.0); last = vec2(0.0); }
     else if (raw == eff) count = 0.0;
     else {
         count += 1.0;
@@ -1462,8 +1466,10 @@ if (b.x < blocks.x && b.y < blocks.y) {
         }
     }
     float extra_ = texture_tol * tex_ / 128.0;
+    bool extraFinite_ = (floatBitsToUint(extra_) & 0x7f800000u) != 0x7f800000u;
 #else
     float extra_ = 0.0;
+    bool extraFinite_ = true;
 #endif
     // decision_: the error the trust decision sees. The field's w keeps the raw SAD
     // (integration 2026-10-17: the engine's penalty used to inflate the stored SAD, which
@@ -1473,29 +1479,34 @@ if (b.x < blocks.x && b.y < blocks.y) {
     // The engine's trust weight (w: its cost, its own forward/backward consistency; 1 =
     // none): a less sure engine vector counts as a worse match - tapered, or untrusted.
     bool fwFinite_ = (floatBitsToUint(f.w) & 0x7f800000u) != 0x7f800000u;
+    bool fwOk_ = fwFinite_;
     float fwSafe_ = fwFinite_ ? clamp(f.w, 0.0, 1.0) : 0.0;
     decision_ += (1.0 - fwSafe_) * of_penalty;
+#else
+    bool fwOk_ = true;
 #endif
 #ifdef TAPER
-    bool good = decision_ <= taper_sad + extra_;   // delta 9 H3: marginal blocks warp, tapered
+    bool good = fwOk_ && extraFinite_ && (decision_ <= taper_sad + extra_);   // delta 9 H3: marginal blocks warp, tapered
 #else
-    bool good = decision_ <= tolerance + extra_;
+    bool good = fwOk_ && extraFinite_ && (decision_ <= tolerance + extra_);
 #endif
 #if defined(OF_TRUST) && defined(OF_FB_WAIVE)
 #ifdef OF_COST_WEIGHT
     ivec2 wCoord_ = min(b >> of_weight_shift, textureSize(of_weight, 0) - ivec2(1));
     float rawCw_ = texelFetch(of_weight, wCoord_, 0).g;
     bool cwFinite_ = (floatBitsToUint(rawCw_) & 0x7f800000u) != 0x7f800000u;
+    bool cwOk_ = cwFinite_;
     float cwSafe_ = cwFinite_ ? clamp(rawCw_, 0.0, 1.0) : 0.0;
     float costW_ = max(fwSafe_, cwSafe_);
     float costDecision_ = f.z + (1.0 - costW_) * of_penalty;
 #else
+    bool cwOk_ = true;
     float costDecision_ = f.z;
 #endif
 #ifdef TAPER
-    bool photoGood_ = fwFinite_ && (costDecision_ <= taper_sad + extra_);
+    bool photoGood_ = fwOk_ && cwOk_ && extraFinite_ && (costDecision_ <= taper_sad + extra_);
 #else
-    bool photoGood_ = fwFinite_ && (costDecision_ <= tolerance + extra_);
+    bool photoGood_ = fwOk_ && cwOk_ && extraFinite_ && (costDecision_ <= tolerance + extra_);
 #endif
 #else
     bool photoGood_ = good;

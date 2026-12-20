@@ -500,8 +500,11 @@ namespace MotionAhead
 					// decode, zero ahead SourceFrameTap::Deliver / GPU-gap dispatch) strictly within the
 					// current queue generation and admitted ahead window so MotionAhead::Producer computes P1
 					// once off-thread and AnalysisLane adopts it via SkeletonMemo::CopyPublished at Begin.
-					if (!breakBefore &&
-						!detail::PendingEpochBoundaryOf(ahead) &&
+					// Do not gate on !breakBefore: after a backlog drop, the first surviving ahead frame of the
+					// new run has breakBefore == true (against stale pre-gap motionAheadPrev) once the boundary
+					// frame dequeues and clears pendingEpochBoundary; blocking it here would prevent it from
+					// getting P1, submitting with breakBefore=true, or advancing motionAheadPrev, deadlocking MotionAhead.
+					if (!detail::PendingEpochBoundaryOf(ahead) &&
 						detail::SameQueueGenerationOf(impl, ahead) &&
 						detail::IsNativePlanarUnconvertedOf(ahead, aheadState) &&
 						OfferNativePlanarAheadP1IfUnfed(&impl, ahead.sourceSequence,
