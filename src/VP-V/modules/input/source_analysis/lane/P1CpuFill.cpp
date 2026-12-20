@@ -347,13 +347,13 @@ namespace Vpv
 						// through the lane's SlotSet (Claim -> Writable -> StartWriting -> Publish) so P1CpuFill
 						// and LaneRunner::PrepareJob / Seal can never both execute U3 for the same frame.
 						VpSkeleton::LaneLease lease;
+						Skeleton::IExternalDemand* demand = nullptr;
 						if (req.host != nullptr)
 						{
-							if (Skeleton::IExternalDemand* demand = static_cast<Skeleton::IExternalDemand*>(
-								Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId)))
-							{
+							demand = static_cast<Skeleton::IExternalDemand*>(
+								Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
+							if (demand != nullptr)
 								lease = demand->LeaseFor(req.host, VpSkeleton::kP1HalfLuma);
-							}
 						}
 						if (lease.indicator != nullptr && lease.indicator->HandedOver())
 						{
@@ -542,6 +542,13 @@ namespace Vpv
 								pins.Unpin();
 								if (pr != VpSkeleton::PublishResult::Published)
 									set->ClearRenderMade(req.seq);
+								if (lease.indicator != nullptr && lease.indicator->HandedOver())
+								{
+									out.bytes.clear();
+									out.lanePending = true;
+									out.declineReason = "p1_cpu: lane discontinuity handover";
+									return false;
+								}
 								return true;
 							}
 							}
@@ -555,6 +562,8 @@ namespace Vpv
 							out.declineReason = "p1_cpu: half-luma compute failed";
 							return false;
 						}
+						if (lease.indicator == nullptr && demand != nullptr)
+							lease = demand->LeaseFor(req.host, VpSkeleton::kP1HalfLuma);
 						if (lease.indicator != nullptr && lease.indicator->HandedOver())
 						{
 							out.bytes.clear();

@@ -225,6 +225,8 @@ public:
 
     void Clear();
 
+    void EraseSeq(uint64_t seq);
+
     template <class KeepFn>
     void Prune(uint64_t sealedSeq, KeepFn keepOf)
     {
