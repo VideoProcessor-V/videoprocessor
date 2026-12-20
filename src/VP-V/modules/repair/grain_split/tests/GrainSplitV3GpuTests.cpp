@@ -881,24 +881,24 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 				active.at(lx, ly) = v;
 				M = (std::max)(M, std::fabs(v));
 			}
-		const double s1 = p.sigmaFine * scale;
-		if (!(std::isfinite(s1) && s1 > 0.0 && std::isfinite(s1 * s1) && s1 * s1 > 0.0))
+		const double sigma1 = p.sigmaFine * scale;
+		if (!(std::isfinite(sigma1) && sigma1 > 0.0 && std::isfinite(sigma1 * sigma1) && sigma1 * sigma1 > 0.0))
 		{
 			res.structuralOk = false;
 			char line[192];
-			std::snprintf(line, sizeof line, "invalid sigmaFine * scale: %.9g (must be finite > 0 with finite positive square)", s1);
+			std::snprintf(line, sizeof line, "invalid sigmaFine * scale: %.9g (must be finite > 0 with finite positive square)", sigma1);
 			res.firstViolation = line;
 			return res;
 		}
-		const Plane g1Active = GrainSplit::Gauss(active, s1);
+		const Plane g1Active = GrainSplit::Gauss(active, sigma1);
 		// Full-plane separable G1 with per-tap active-rect clamping matching G1H_BODY (:648-665),
 		// STATS32_G1V_BODY / STATS_G1V_BODY (:680-707, :767-791), G1V_BARS_BODY (:825-833), and APPLY_BODY (:365-406).
 		Plane g1Full(w, h, 0.0);
 		{
-			const int r1 = GrainSplit::Gpu::GaussRadius(s1);
+			const int r1 = GrainSplit::Gpu::GaussRadius(sigma1);
 			std::vector<double> w1(static_cast<size_t>(2 * r1 + 1));
 			for (int k = -r1; k <= r1; ++k)
-				w1[static_cast<size_t>(k + r1)] = GrainSplit::Gpu::GaussWeight(k, s1);
+				w1[static_cast<size_t>(k + r1)] = GrainSplit::Gpu::GaussWeight(k, sigma1);
 			Plane g1H(w, h, 0.0);
 			for (int py = 0; py < h; ++py)
 			{

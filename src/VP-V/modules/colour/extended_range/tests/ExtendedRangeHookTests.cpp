@@ -19,6 +19,7 @@
 #include <cstring>
 #include <limits>
 #include <thread>
+#include <vector>
 
 namespace VideoProcessorTest
 {
@@ -115,7 +116,7 @@ namespace VideoProcessorTest
 					return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 				};
 				auto isRawStringStart = [&](const std::string& src, size_t i) -> bool {
-					if (src[i] != 'R' || i + 1 >= src.size() || src[i + 1] != '"')
+					if (i >= src.size() || src[i] != 'R' || i + 1 >= src.size() || src[i + 1] != '"')
 						return false;
 					if (i == 0 || !isIdentChar(src[i - 1]))
 						return true;
@@ -172,7 +173,8 @@ namespace VideoProcessorTest
 								else
 									break;
 							}
-							if (k < i && src[k] >= '0' && src[k] <= '9')
+							if (k < i && ((src[k] >= '0' && src[k] <= '9') ||
+								((src[k] == 'e' || src[k] == 'E') && k >= 2 && src[k - 1] == '.' && src[k - 2] >= '0' && src[k - 2] <= '9')))
 								return std::string::npos;
 						}
 						const char quote = ch;

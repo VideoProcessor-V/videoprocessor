@@ -1063,7 +1063,8 @@ namespace DejudderDecisionTableTest
 								else
 									break;
 							}
-							if (k < i && src[k] >= '0' && src[k] <= '9')
+							if (k < i && ((src[k] >= '0' && src[k] <= '9') ||
+								((src[k] == 'e' || src[k] == 'E') && k >= 2 && src[k - 1] == '.' && src[k - 2] >= '0' && src[k - 2] <= '9')))
 								return std::string::npos;
 						}
 						const char quote = ch;
