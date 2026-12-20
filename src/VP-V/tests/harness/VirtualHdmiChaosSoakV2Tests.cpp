@@ -1931,14 +1931,6 @@ namespace VirtualHdmiChaosSoakV2Test
 					(void)ParseRepeatsReusedStatus(dejStr, ioState.preReused, ioState.preTotal, ref);
 				}
 			}
-			// After Repeat #1 executes, pause once and drain deterministically until the queue
-			// reaches < opt.queueSteadyPolicy (never relying on waitQueueParked()'s 30 ms quiet
-			// window, which can exit mid-frame on slow 4K/WARP frames). CanDequeueLocked() pops at
-			// >= PrefillTargetLocked() (parked depth is queueSteadyPolicy - 1), so draining below
-			// opt.queueSteadyPolicy guarantees RunSoakLeg's immediate OnVideoFrame(vf) pushes the
-			// queue back to <= opt.queueSteadyPolicy rather than queueSteadyPolicy + 1, keeping
-			// Repeat #2 unblocked. Re-anchor RunSoakLeg's clock whenever the drain actually slept
-			// so pacing stays burst-free and latency stays uninflated.
 			// Drain once below opt.queueSteadyPolicy whenever a pre-mutation cadence repeat is stalled behind startup
 			// slack (size = 6..7 vs PrefillTargetLocked() = 5, both for Repeat #1 once f >= preInjectFrame + 6 and for
 			// Repeat #2 once preTotal == 1), so WaitForDequeueLocked's size() <= PrefillTargetLocked() guard admits

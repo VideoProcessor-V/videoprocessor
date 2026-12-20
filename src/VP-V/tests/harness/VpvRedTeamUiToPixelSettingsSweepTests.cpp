@@ -3091,7 +3091,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					for (size_t ci = 0; ci < leg.captureJsons.size(); ++ci)
 					{
 						CapturedImage10 cand;
-						const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[ci], gsWinW, gsWinH, &cand);
+						const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[ci], W, H, &cand);
 						Assert::IsTrue(cv.valid);
 						seqDiag += " " + std::to_string(cv.sourceSequence);
 						if (cv.sourceSequence >= leg.firstMainLoopSeq)
@@ -3794,11 +3794,11 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						"' fullGs='" + vpGsFull.grainSeparation.text +
 						"' offFb='" + legGsOff.fallbacksStatus + "' fullFb='" + legGsFull.fallbacksStatus + "'").c_str());
 				// Directional HF-energy / sharpness-contrast sign check on gsRoi (reusing MeasureHighPassGrainStd,
-				// 4-neighbor discrete Laplacian std/sqrt(20), gain = 4 - 4*cos(0.75) = 1.0732 at the 2x-upscaled
-				// persistent 1.50 rad/px -> 0.75 rad/out-px texture, cancelling DC and linear gradients). On the
-				// sub-Nyquist A = 24.0, w = 1.50 (< pi/2 = 1.5708), sigmaY = 4.5 corner-anchor stimulus, |H_L3(1.50)| > |H_CR(1.50)|
+				// 4-neighbor discrete Laplacian std/sqrt(20), gain = 4 - 4*cos(0.675) = 0.8772 at the 2x-upscaled
+				// persistent 1.35 rad/px -> 0.675 rad/out-px texture, cancelling DC and linear gradients). On the
+				// sub-Nyquist A = 18.0, w = 1.35 (< pi/2 = 1.5708), sigmaY = 4.5 macro-anchored stimulus, |H_L3(1.35)| > |H_CR(1.35)|
 				// at non-integer phases and HybridBlend pulls luma toward lanczos3 as g rises (g_off = 0.400 ->
-				// g_active ~ 0.858, dg ~ +0.458, Sobel e = 0.000 across ~88.7% of gsRoi), so active
+				// g_active ~ 0.86, dg ~ +0.46, Sobel meanE ~ 0.00014 across >94% of gsRoi), so active
 				// temporal grain separation must strictly raise high-pass Laplacian energy over off. All 3 active legs
 				// run on distinct grainSeq frames (seeds 0x7700..0x7707), so L1/L2 drives kP10gGrainLevel alike.
 				const double hfOff = MeasureHighPassGrainStd(gsImgOff, gsRoi, false).sigmaY;

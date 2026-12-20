@@ -5932,14 +5932,15 @@ namespace AnalysisLaneTestsNs
 			}
 		}
 
-		// 5. Settings rebuild (kRebuildSettings) carries unaffected P1/P4 slots while rejecting moved-counter slots,
-		//    and RunAheadNow on a stale Published slot declines with ownerMayFill == false.
+		// 5. Settings/axis rebuilds (kRebuildSettings / kRebuildAxis) under discontinuity deferral carry unaffected P1/P4
+		//    slots while rejecting moved-counter slots, and RunAheadNow declines stale published / stale input slots with ownerMayFill == false.
 		BEGIN_TEST_METHOD_ATTRIBUTE(SettingsRebuildCarriesUnaffectedCpuProductsAndStalePublishedForbidsOwnerFill)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(SettingsRebuildCarriesUnaffectedCpuProductsAndStalePublishedForbidsOwnerFill)
 		{
 			Rig r;
+			r.Register();   // register Rig defaults FIRST so our counting lambdas below are not overwritten
 			std::atomic<uint32_t> p1LiveCalls{ 0 };
 			std::atomic<uint32_t> p4LiveCalls{ 0 };
 			r.lane.RegisterCpuLiveCompute(kP1HalfLuma,
@@ -5952,69 +5953,209 @@ namespace AnalysisLaneTestsNs
 					p4LiveCalls.fetch_add(1u, std::memory_order_relaxed);
 					return in[0] != nullptr && VpLaneProducts::ComputeSourceStats(in[0], Dims{ kW, kH }, dst, n);
 				});
+			r.lane.SetDeferAheadOnDiscontinuity(true);
 			Assert::IsTrue(r.Configure(LaneSettings::Mode::On, false) != 0u);
 
 			for (uint64_t s = 0; s < 4u; ++s)
 				r.lane.OnSourceFrame(r.View(s));
-			// Publish ahead frames 0, 1, 2 via worker (0 extra live calls).
+			// Publish ahead frames 0, 1, 2 via worker (0 live calls).
 			for (int i = 0; i < 64; ++i)
 				if (!r.lane.StepWorker(Backend::Cpu, 1000))
 					break;
 			r.lane.OnRenderStart(0, 4000);
+			const std::vector<uint8_t> expectedP40 = r.Bytes(kP4SourceStats, 0);
+			Assert::IsFalse(expectedP40.empty(), L"frame 0 P4 bytes must be present before rebuild");
 			const uint32_t p1Before = p1LiveCalls.load(std::memory_order_relaxed);
 			const uint32_t p4Before = p4LiveCalls.load(std::memory_order_relaxed);
 
-			// Advance kSettingsMotion (read by neither P1 nor P4) and rebuild with kRebuildSettings at fromSeq = 1.
+			// 1) Pure kRebuildSettings (kSettingsMotion, read by neither P1 nor P4) at fromSeq = 1 with matching Rig params & workerSkipBefore = 0.
 			r.ind.Advance(VpIndicator::kSettingsMotion, VpResync::Cause::SettingsApply, 1);
-			LaneSettings ls;
-			ls.mode = LaneSettings::Mode::On;
-			GraphSettings gs;
-			gs.dims = Dims{ kW, kH };
-			gs.queueDepth = 4;
-			gs.laneLead = 2;
-			CardProfile card;
-			card.vramBudgetBytes = 1ull << 30;
-			card.systemRamFreeBytes = 1ull << 30;
-			TierInput tier;
-			tier.framePeriodMs = 40.0;
-			Assert::IsTrue(r.lane.Configure(ls, FirstProducts(), { Consumer(1, { kP4SourceStats }) }, gs, card, tier, 1, false,
-				VpSkeleton::kRebuildSettings) != 0u);
+			const uint32_t settingsReasons = r.lane.Configure(
+				r.Settings(LaneSettings::Mode::On), r.reg, r.consumers, r.gs, r.card, r.tier, 1, false, 0);
+			Assert::AreEqual(uint32_t(VpSkeleton::kRebuildSettings), settingsReasons,
+				L"isolated kSettingsMotion advance must trigger exact kRebuildSettings");
 
 			const std::shared_ptr<LaneState> st1 = r.lane.State();
 			Assert::IsNotNull(st1.get());
 			const int p1Idx = st1->IndexOf(kP1HalfLuma);
 			const int p4Idx = st1->IndexOf(kP4SourceStats);
 			Assert::IsTrue(p1Idx >= 0 && p4Idx >= 0);
-			// Frame 0 (< fromSeq = 1) must remain readable from carried_ without recomputing; frame 1 (>= fromSeq) must carry into newSt->table.
 			Assert::IsTrue(r.lane.ReadOf(kP4SourceStats, 0).state == AnalysisLane::ProductRead::Live,
 				L"unaffected P4(0) (< fromSeq) must survive kRebuildSettings via carried_");
 			Assert::IsTrue(st1->table->At(size_t(p1Idx)).StateOf(1) == SlotState::Published,
 				L"unaffected P1(1) (>= fromSeq) must carry into new table across kRebuildSettings");
 			Assert::IsTrue(st1->table->At(size_t(p4Idx)).StateOf(1) == SlotState::Published,
 				L"unaffected P4(1) (>= fromSeq) must carry into new table across kRebuildSettings");
-			// Owner-form lookup of frame 0 must reuse carried_ with 0 live recomputations.
-			std::vector<uint8_t> p4Out(st1->bufs[size_t(p4Idx)]->Bytes(), 0);
+			std::vector<uint8_t> p4Out(expectedP40.size(), 0);
 			Assert::IsTrue(r.lane.ComputeCpuOwnerForm(kP4SourceStats, 0, p4Out.data(), p4Out.size()),
 				L"ComputeCpuOwnerForm(P4, 0) must reuse carried bytes after kRebuildSettings");
+			Assert::IsTrue(p4Out == expectedP40, L"carried P4(0) bytes must match pre-rebuild reference");
 			Assert::AreEqual(p1Before, p1LiveCalls.load(std::memory_order_relaxed), L"P1 must not recompute across unrelated kRebuildSettings");
 			Assert::AreEqual(p4Before, p4LiveCalls.load(std::memory_order_relaxed), L"P4 must not recompute across unrelated kRebuildSettings");
 
-			// Negative control: advance kSettingsAnalysis (read by P4, NOT P1) at seq 1 -> RunAheadNow(P4, 1) must decline with ownerMayFill == false,
-			// and a kRebuildSettings rebuild must carry P1(1) while rejecting stale P4(1).
-			r.ind.Advance(VpIndicator::kSettingsAnalysis, VpResync::Cause::SettingsApply, 1);
-			const AnalysisLane::AheadRunResult staleP4 = r.lane.RunAheadNow(kP4SourceStats, 1);
-			Assert::IsTrue(staleP4.kind == AnalysisLane::AheadRun::Declined,
-				L"RunAheadNow must decline when published P4(1) stamp is stale");
-			Assert::IsFalse(staleP4.ownerMayFill,
-				L"stale published P4(1) must set ownerMayFill == false to avoid duplicate owner-fill compute");
+			// 2) Pure kRebuildAxis (kRebaseH, read by neither P1 nor P4) at fromSeq = 1 must also carry P1(1) and P4(1).
+			r.ind.Advance(VpIndicator::kRebaseH, VpResync::Cause::SettingsApply, 1);
+			const uint32_t axisReasons = r.lane.Configure(
+				r.Settings(LaneSettings::Mode::On), r.reg, r.consumers, r.gs, r.card, r.tier, 1, false, 0);
+			Assert::AreEqual(uint32_t(VpSkeleton::kRebuildAxis), axisReasons,
+				L"isolated kRebaseH advance must trigger exact kRebuildAxis");
+			const std::shared_ptr<LaneState> stAxis = r.lane.State();
+			Assert::IsTrue(stAxis->table->At(size_t(stAxis->IndexOf(kP1HalfLuma))).StateOf(1) == SlotState::Published,
+				L"unaffected P1(1) must carry across kRebuildAxis");
+			Assert::IsTrue(stAxis->table->At(size_t(stAxis->IndexOf(kP4SourceStats))).StateOf(1) == SlotState::Published,
+				L"unaffected P4(1) must carry across kRebuildAxis");
 
-			Assert::IsTrue(r.lane.Configure(ls, FirstProducts(), { Consumer(1, { kP4SourceStats }) }, gs, card, tier, 1, false,
-				VpSkeleton::kRebuildSettings) != 0u);
+			// 3) Negative control for RunAheadNowAt stale Published (line 652) AND stale pinned input (line 616):
+			//    advance kFull (not in discontinuityMask) at seq 1 -> P4(1) is Published stale, P4(2) is Empty with stale Published P1(2).
+			Assert::IsTrue(stAxis->table->At(size_t(stAxis->IndexOf(kP1HalfLuma))).StateOf(2) == SlotState::Published
+				|| r.lane.RunAheadNow(kP1HalfLuma, 2).kind == AnalysisLane::AheadRun::Ran,
+				L"ensure P1(2) is Published before kFull advance");
+			stAxis->table->At(size_t(stAxis->IndexOf(kP4SourceStats))).Discard(2);
+			r.ind.Advance(VpIndicator::kFull, VpResync::Cause::SettingsApply, 1);
+
+			const AnalysisLane::AheadRunResult stalePub = r.lane.RunAheadNow(kP4SourceStats, 1);
+			Assert::IsTrue(stalePub.kind == AnalysisLane::AheadRun::Declined && !stalePub.ownerMayFill
+				&& Has(stalePub.why, "published slot stamp is stale"),
+				L"stale Published P4(1) must decline with ownerMayFill == false and exact reason");
+
+			const AnalysisLane::AheadRunResult staleIn = r.lane.RunAheadNow(kP4SourceStats, 2);
+			Assert::IsTrue(staleIn.kind == AnalysisLane::AheadRun::Declined && !staleIn.ownerMayFill
+				&& Has(staleIn.why, "an input stamp is stale"),
+				L"stale pinned P1(2) input must decline P4(2) with ownerMayFill == false and exact reason");
+
+			// 4) Negative control for kRebuildSettings rejection + live-counter liveness proof:
+			//    rebuild after kFull (cleanly seeds), publish P1(1)+P4(1), then advance kSettingsAnalysis (read by P4, NOT P1).
+			Assert::IsTrue(r.lane.Configure(
+				r.Settings(LaneSettings::Mode::On), r.reg, r.consumers, r.gs, r.card, r.tier, 1, false, 0) != 0u);
+			Assert::IsTrue(r.lane.RunAheadNow(kP4SourceStats, 1).kind == AnalysisLane::AheadRun::Ran,
+				L"publish fresh P1(1)+P4(1) before kSettingsAnalysis advance");
+			r.ind.Advance(VpIndicator::kSettingsAnalysis, VpResync::Cause::SettingsApply, 1);
+			const uint32_t analysisReasons = r.lane.Configure(
+				r.Settings(LaneSettings::Mode::On), r.reg, r.consumers, r.gs, r.card, r.tier, 1, false, 0);
+			Assert::AreEqual(uint32_t(VpSkeleton::kRebuildSettings), analysisReasons,
+				L"kSettingsAnalysis advance must trigger exact kRebuildSettings");
 			const std::shared_ptr<LaneState> st2 = r.lane.State();
 			Assert::IsTrue(st2->table->At(size_t(st2->IndexOf(kP1HalfLuma))).StateOf(1) == SlotState::Published,
 				L"P1(1) does not read kSettingsAnalysis and must still carry");
 			Assert::IsTrue(st2->table->At(size_t(st2->IndexOf(kP4SourceStats))).StateOf(1) == SlotState::Empty,
 				L"negative control: stale P4(1) must be rejected on kRebuildSettings carry");
+			// Render frame 1: P4(1) is Empty so OnRenderStart must invoke our counting live compute (proving p4LiveCalls is live, not a 0==0 tautology).
+			const uint32_t p4BeforeLive = p4LiveCalls.load(std::memory_order_relaxed);
+			r.lane.OnRenderStart(1, 4000);
+			Assert::IsTrue(p4LiveCalls.load(std::memory_order_relaxed) == p4BeforeLive + 1u,
+				L"live-counter liveness proof: uncarried P4(1) must invoke counting live compute exactly once");
+		}
+
+		// 6. Stale-epoch Entry::Filling in SkeletonMemo does not bypass off-thread LanePending/FrameReleased,
+		//    and SkeletonAcquireLane copyPublished serves SlotState::Live via ReadPublishedBytes rather than returning Released.
+		BEGIN_TEST_METHOD_ATTRIBUTE(StaleEpochFillingHonoursLanePendingAndCopyPublishedServesLiveSlot)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(StaleEpochFillingHonoursLanePendingAndCopyPublishedServesLiveSlot)
+		{
+			// Part A: Off-thread Acquire with a stale-epoch Entry::Filling in memo_ must return LanePending (not WrongThread / G3).
+			{
+				SkeletonMemo memo;
+				memo.SetRenderThread(std::this_thread::get_id());
+				std::mutex mtx;
+				std::condition_variable cv;
+				bool entered = false;
+				bool releaseFill = false;
+				std::atomic<int> fillCalls{ 0 };
+
+				LaneSlotSource src;
+				src.owner = &memo;
+				std::atomic<bool> lanePending{ false };
+				src.copyPublished = [&](ProductId, uint64_t, std::vector<uint8_t>*) {
+					return lanePending.load(std::memory_order_acquire)
+						? LaneSlotSource::State::Pending
+						: LaneSlotSource::State::Absent;
+				};
+				OwnerFill ow;
+				ow.renderThreadOnly = false;
+				ow.fill = [&](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& out) {
+					fillCalls.fetch_add(1, std::memory_order_acq_rel);
+					{
+						std::lock_guard<std::mutex> lk(mtx);
+						entered = true;
+					}
+					cv.notify_all();
+					{
+						std::unique_lock<std::mutex> lk(mtx);
+						cv.wait_for(lk, std::chrono::seconds(2), [&]() { return releaseFill; });
+					}
+					out.bytes.assign(4, uint8_t(0x42));
+					return true;
+				};
+				std::map<std::pair<ProductId, AcquireForm>, OwnerFill> fills;
+				fills[std::make_pair(kP4SourceStats, AcquireForm::Cpu)] = ow;
+				memo.BindLane(std::move(src), std::move(fills));
+
+				std::thread filler([&]() {
+					(void)memo.Acquire(kP4SourceStats, 10, AcquireForm::Cpu);
+				});
+				struct Joiner {
+					std::mutex& m;
+					std::condition_variable& c;
+					bool& rel;
+					std::thread& t;
+					~Joiner() {
+						{ std::lock_guard<std::mutex> lk(m); rel = true; }
+						c.notify_all();
+						if (t.joinable()) t.join();
+					}
+				} joiner{ mtx, cv, releaseFill, filler };
+
+				{
+					std::unique_lock<std::mutex> lk(mtx);
+					Assert::IsTrue(cv.wait_for(lk, std::chrono::seconds(2), [&]() { return entered; }),
+						L"epoch-0 fill must enter before BumpEpoch");
+				}
+				memo.BumpEpoch(SkeletonMemo::InvalidateCause::Gap);
+				lanePending.store(true, std::memory_order_release);
+
+				// Off-render-thread Acquire sees stale-epoch Filling in memo_ + LaneSlotSource::Pending -> must immediately return LanePending.
+				AcquireResult offRes;
+				std::thread offReader([&]() {
+					offRes = memo.Acquire(kP4SourceStats, 10, AcquireForm::Cpu);
+				});
+				offReader.join();
+				Assert::IsFalse(offRes.Ok(), L"off-thread Acquire must fail closed when lane is Pending");
+				Assert::IsTrue(offRes.cause == AcquireCause::LanePending,
+					L"stale-epoch Filling must not bypass LanePending into cv_.wait / G3");
+				Assert::AreEqual(1, fillCalls.load(std::memory_order_acquire),
+					L"no second owner fill may run while lane is Pending");
+			}
+
+			// Part B: BindLaneToMemo copyPublished serves SlotState::Live via ReadPublishedBytes (not Released).
+			{
+				Rig r;
+				Assert::IsTrue(r.Configure(LaneSettings::Mode::On, false) != 0u);
+				SkeletonMemo memo;
+				memo.SetRenderThread(std::this_thread::get_id());
+				BindLaneToMemo(r.lane, memo, r.consumers);
+				r.lane.OnSourceFrame(r.View(0));
+				// Live-fill frame 0 (no worker pumped -> SlotState::Live).
+				r.lane.OnRenderStart(0, 4000);
+				const std::shared_ptr<LaneState> st = r.lane.State();
+				Assert::IsNotNull(st.get());
+				const int p1Idx = st->IndexOf(kP1HalfLuma);
+				Assert::IsTrue(st->table->At(size_t(p1Idx)).StateOf(0) == SlotState::Live,
+					L"frame 0 P1 must be in SlotState::Live");
+				// Clear carried_ so copyPublished must read the SlotState::Live buffer via ReadPublishedBytes.
+				r.lane.ClearCarried();
+				AcquireResult offRes;
+				std::thread offReader([&]() {
+					offRes = memo.Acquire(kP1HalfLuma, 0, AcquireForm::Cpu);
+				});
+				offReader.join();
+				Assert::IsTrue(offRes.Ok() && offRes.source == AcquireSource::LaneSlot,
+					L"off-thread Acquire must read SlotState::Live from lane slot (not FrameReleased)");
+				Assert::IsTrue(offRes.cpuBytes == r.ExpectedHalf(0).size()
+					&& std::memcmp(offRes.cpu, r.ExpectedHalf(0).data(), offRes.cpuBytes) == 0,
+					L"off-thread Live slot bytes must match expected P1");
+				UnbindLaneFromMemo(r.lane, memo);
+			}
 		}
 	};
 }
