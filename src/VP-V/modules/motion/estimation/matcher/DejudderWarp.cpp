@@ -1203,7 +1203,10 @@ if (b.x < size.x && b.y < size.y) {
     float raw = f.z > 0.5 ? 1.0 : 0.0;
     float eff = st.r, count = st.g;
     vec2 last = raw > 0.5 ? f.xy : st.ba;
+    // Never carry a stale StillZero vector (|v| < 1/16 px; (1/16)^2 = 0.00390625) across a trust drop.
+    bool wasStill = dot(st.ba, st.ba) < 0.00390625;
     if (cut) { eff = 0.0; count = 0.0; }
+    else if (raw < 0.5 && eff > 0.5 && wasStill) { eff = 0.0; count = 0.0; }
     else if (raw == eff) count = 0.0;
     else {
         count += 1.0;

@@ -348,9 +348,17 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
         rawLen2 >= 4.0) {
         ivec2 bt = clamp(own + ivec2(floor(vRaw / FIELD_PITCH + vec2(0.5))), ivec2(0), fsize - ivec2(1));
         vec4 fBt = texelFetch(field, bt, 0);
-        if (fBt.z > 0.5 && dot(fBt.xy, fBt.xy) < 0.00390625) {
-            float rawLen = sqrt(rawLen2);
-            float tol = max(2.0, 0.25 * rawLen);
+        float rawLen = sqrt(rawLen2);
+        float tol = max(2.0, 0.25 * rawLen);
+        bool btStill = fBt.z > 0.5 && dot(fBt.xy, fBt.xy) < 0.00390625;
+        bool btSameMotion = fBt.z > 0.5 && length(fBt.xy - vRaw) <= tol;
+        ivec2 btStep = bt + ivec2(sign(vRaw));
+        bool btStepStill = false;
+        if (all(greaterThanEqual(btStep, ivec2(0))) && all(lessThan(btStep, fsize))) {
+            vec4 fBtStep = texelFetch(field, btStep, 0);
+            btStepStill = fBtStep.z > 0.5 && dot(fBtStep.xy, fBtStep.xy) < 0.00390625;
+        }
+        if (btStill || btSameMotion || btStepStill) {
             for (int stepIdx = 0; stepIdx < 3; ++stepIdx) {
                 float backScale = (stepIdx == 0) ? phase : ((stepIdx == 1) ? (0.5 * (phase + 1.0)) : 1.0);
                 vec2 v1;
@@ -368,7 +376,7 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
     {
         vec2 bestV = vec2(0.0);
         float bestErr = 1e30;
-        float halfDiag = 0.75 * max(FIELD_PITCH.x, FIELD_PITCH.y);
+        float halfDiag = 1.0 * max(FIELD_PITCH.x, FIELD_PITCH.y);
         for (int dy = -3; dy <= 3; ++dy) {
             for (int dx = -3; dx <= 3; ++dx) {
                 if (dx == 0 && dy == 0)
@@ -388,7 +396,15 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
                     if (any(lessThan(btUnclamped, ivec2(0))) || any(greaterThanEqual(btUnclamped, fsize)))
                         continue;
                     vec4 fBt = texelFetch(field, btUnclamped, 0);
-                    if (!(fBt.z > 0.5 && dot(fBt.xy, fBt.xy) < 0.00390625))
+                    bool btStill = fBt.z > 0.5 && dot(fBt.xy, fBt.xy) < 0.00390625;
+                    bool btSameMotion = fBt.z > 0.5 && length(fBt.xy - fn.xy) <= max(2.0, 0.25 * sqrt(nLen2));
+                    ivec2 btStep = btUnclamped + ivec2(sign(fn.xy));
+                    bool btStepStill = false;
+                    if (all(greaterThanEqual(btStep, ivec2(0))) && all(lessThan(btStep, fsize))) {
+                        vec4 fBtStep = texelFetch(field, btStep, 0);
+                        btStepStill = fBtStep.z > 0.5 && dot(fBtStep.xy, fBtStep.xy) < 0.00390625;
+                    }
+                    if (!(btStill || btSameMotion || btStepStill))
                         continue;
                 }
                 vec2 srcCenter = (vec2(nc) + vec2(0.5)) * FIELD_PITCH;

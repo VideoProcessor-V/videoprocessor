@@ -1018,14 +1018,16 @@ VpRepeatReuse::VpContext VpvHostAccess::ImplState::RepeatReuseContext(
 		entrance.PostScalingFactorX(),
 		sourceRebase.Kernel(),
 		DisplayLutSignature(),
-		fallbacks.Heading(),
+		std::string(),
 		pipelineSlots,
 		&outputFinish.RepairLatch(),
 		occlusionMaskHook.Get(),
 		{},
 		0,
 		vpv.sourceAnalysis.sourceMonitorSequence != 0,
-		entrance.PlannedStageEpoch(image)
+		entrance.PlannedStageEpoch(image),
+		true,
+		Vpv::PresentationHost::RepeatReuseFallbacksSignature(fallbacks)
 	};
 	auto addExtraKnown = [&](const pl_hook* hook, VpRepeatReuse::HookKind kind, uint64_t gen, const char* name)
 	{

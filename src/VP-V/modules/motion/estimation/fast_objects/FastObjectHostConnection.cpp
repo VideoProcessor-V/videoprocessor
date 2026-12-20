@@ -3221,6 +3221,9 @@ namespace FastObjects
 			gpuFailureReason_ = "null D3D11 immediate context";
 			gpuOk = false;
 		}
+		// Freeze cadence repeats of an already-synced source frame before draining GPU readbacks or republishing status/fallbacks.
+		if (f.repeatOfPrevious && hasLastRenderedSeq_ && f.seq == lastRenderedSeq_ && fallbacksSynced_)
+			return;
 		if (gpuOk)
 			DrainGpuReadbacks(cfg, f.context);
 

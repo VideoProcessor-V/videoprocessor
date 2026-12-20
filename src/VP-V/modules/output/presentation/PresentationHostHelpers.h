@@ -126,6 +126,11 @@ namespace Vpv
 		uint64_t DisplayLutSignature(uint64_t observedBytes, uint64_t observedWriteTime,
 			bool displayLutParsed, bool hasDisplayLut);
 
+		// Hashes (entry.id, entry.reason) for picture-affecting fallbacks only, excluding non-picture
+		// look-ahead, async-worker, scheduling, and self-refusal telemetry that cannot change a repeat
+		// frame's rendered picture. Never hides any entry from Heading(), Ctrl+I, Config status, or logs.
+		uint64_t RepeatReuseFallbacksSignature(const FallbackStatus::Registry& fallbacks);
+
 		struct RepeatReuseHost
 		{
 			bool phasePicture = false;
@@ -154,6 +159,8 @@ namespace Vpv
 			int extraKnownCount = 0;
 			bool ledPerSourceFrame = true;                                     // M4-05: LedDriveModule deduplicates per sourceSequence != 0
 			uint64_t entranceEpoch = 0;                                        // S1 planned stage epoch for repeat-reuse invalidation
+			bool hasFallbacksSignature = false;                                // true when caller supplied RepeatReuseFallbacksSignature
+			uint64_t fallbacksSignature = 0;
 		};
 
 		VpRepeatReuse::VpContext BuildRepeatReuseContext(const RepeatReuseHost& h,

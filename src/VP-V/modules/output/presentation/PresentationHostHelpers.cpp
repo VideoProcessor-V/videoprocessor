@@ -26,6 +26,57 @@ namespace Vpv
 		namespace
 		{
 			using SteadyClock = std::chrono::steady_clock;
+
+			bool IsNonPictureRepeatReuseFallback(const std::string& id)
+			{
+				static const char* const kExcluded[] = {
+					// Look-ahead / NVOF telemetry
+					"motion ahead P1",
+					"motion look-ahead",
+					"motion_field_ahead",
+					"motion_lookahead_capped",
+					"vector producer behind",
+					"nvof camera session",
+					"nvof temporal hints",
+					"nvof sessions",
+					"motion engine pressure",
+					"motion snapshot",
+					// FastObjects async telemetry
+					"fast objects camera",
+					"fast objects noise",
+					"fast objects no look-ahead",
+					"fast objects active tile cap",
+					"fast objects gpu",
+					"fast objects async",
+					// Presentation / queue scheduling / self-refusal
+					"render-ahead",
+					"queue analysis floor",
+					"presentation",
+					"refresh rate",
+					"delay budget",
+					"early upload pool full",
+					"repeat reuse",
+				};
+				for (const char* excluded : kExcluded)
+				{
+					if (id == excluded)
+						return true;
+				}
+				return false;
+			}
+		}
+
+		uint64_t RepeatReuseFallbacksSignature(const FallbackStatus::Registry& fallbacks)
+		{
+			RepeatRenderReuse::Signature sig;
+			const std::vector<FallbackStatus::Entry> entries = fallbacks.Entries();
+			for (const FallbackStatus::Entry& entry : entries)
+			{
+				if (IsNonPictureRepeatReuseFallback(entry.id))
+					continue;
+				sig.Add(entry.id).Add(entry.reason);
+			}
+			return sig.Value();
 		}
 
 		int64_t PerformanceCounterNow()
@@ -358,8 +409,11 @@ namespace Vpv
 			c.repairLatch = h.repairLatch;
 			c.image = &image;
 			c.target = &target;
+			const uint64_t fallbacksSig = h.hasFallbacksSignature
+				? h.fallbacksSignature
+				: RepeatRenderReuse::Signature().Add(h.fallbacksHeading).Value();
 			c.extension = { h.rebaseFactor, h.rebaseFactorX, h.rebaseKernel, h.displayLutSignature, 0,
-				RepeatRenderReuse::Signature().Add(h.fallbacksHeading).Value(), VpRepeatReuse::RegistryFingerprint(h.pipelineSlots),
+				fallbacksSig, VpRepeatReuse::RegistryFingerprint(h.pipelineSlots),
 				h.entranceEpoch };
 			using K = VpRepeatReuse::HookKind;
 			const uint64_t adaptiveGen = h.adaptiveDownscale.StateGeneration();

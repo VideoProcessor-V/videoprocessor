@@ -48,6 +48,33 @@ namespace
 	using VpvHostInternal::ResolveVerticalPictureAlignment;
 	using VpvHostInternal::SaveTestShaderCacheOverride;
 	using VpvHostInternal::SteadyClock;
+
+	// Restore subsampled 4:2:0 chroma siting overwritten by Bill's unconditional PL_CHROMA_LEFT
+	// in LibplaceboVideoRenderer.cpp:14614-14615. Reusable by OnEntrance and any path rebuilding
+	// renderImage from Bill's image.
+	void ApplySubsampledChromaLocation(
+		pl_frame& frame,
+		bool nativeRgb,
+		const VideoState& state,
+		const Vpv::Capture::PayloadExtension* capExt)
+	{
+		if (nativeRgb || frame.num_planes < 2 || !frame.planes[0].texture || !frame.planes[1].texture)
+			return;
+		if (frame.planes[1].texture->params.h >= frame.planes[0].texture->params.h)
+			return;
+		if (capExt &&
+			capExt->rawChromaLocation > static_cast<int>(PL_CHROMA_UNKNOWN) &&
+			capExt->rawChromaLocation < static_cast<int>(PL_CHROMA_COUNT))
+		{
+			pl_frame_set_chroma_location(&frame, static_cast<enum pl_chroma_location>(capExt->rawChromaLocation));
+		}
+		else if (state.colorspace == ColorSpace::BT_2020 ||
+			frame.repr.sys == PL_COLOR_SYSTEM_BT_2020_NC ||
+			frame.repr.sys == PL_COLOR_SYSTEM_BT_2020_C)
+		{
+			pl_frame_set_chroma_location(&frame, PL_CHROMA_TOP_LEFT);
+		}
+	}
 }
 
 // ImplState render/entrance/phase-timeline .inl bodies (PhaseTimeline.inl and
@@ -1276,6 +1303,9 @@ void VpvHostAccess::OnEntrance(
 		 (s.vpvSettings.dvTunnelFixes &&
 		  DolbyVisionTunnelR10SdrPassthrough(state.videoFrameEncoding, convertedPayload->dolby)));
 	s.dejudderExtras.vpPlanNativeRgb = rawRgb || billNativeRgb || dvSdrFallback;
+	const Vpv::Capture::PayloadExtension* const capExt =
+		convertedPayload ? Vpv::Capture::CaptureOf(*convertedPayload) : nullptr;
+	ApplySubsampledChromaLocation(renderImage, s.dejudderExtras.vpPlanNativeRgb, state, capExt);
 
 	const double cropSpanX = (std::isfinite(renderImage.crop.x0) && std::isfinite(renderImage.crop.x1))
 		? std::fabs(static_cast<double>(renderImage.crop.x1) - static_cast<double>(renderImage.crop.x0)) : 0.0;
