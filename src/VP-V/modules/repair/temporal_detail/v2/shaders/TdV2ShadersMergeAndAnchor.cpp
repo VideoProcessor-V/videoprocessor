@@ -276,6 +276,183 @@ bool hasOwnCM = false;
 }
 )GLSL";
 
+	// R2-P4: Match CPU TdV2ReferenceEngine.cpp:3057-3092 when ownSampleCount == 0 (!hasOwnCM) and pooled M-band nPool > 0.5,
+	// BEFORE b == 0 runs (keeping {0, 1, 2} loop order intact so cellDpbVoterGate from b == 0 still gates b == 1 and b == 2!).
+	static const char* const kPass2MergeAndSolvePart1aTail = R"GLSL(
+if (!hasOwnCM && estMode != 1 && !isFace && !cellNonFinite && !cellRegNonFinite && !cellStepScaleBad)
+{
+#if TD_NEED_REGION_AUX
+    int centerMaskM = regEffMaskMH;
+#else
+    bool focusVetoM = focusChange || (isDefocused && (!(u_bokeh_mode > 1.5) || !bokehAllowL));
+    int centerMaskM = 0;
+    if (!focusVetoM)
+    {
+        for (int kk = 0; kk < K; ++kk)
+        {
+            if (kk == p2bAncIdx && p2bAncBarred) continue;
+            if (texelFetch(motion_gate, ivec2(kk * TD_CW + cell.x, cell.y), 0).y > 0.0)
+                centerMaskM |= (1 << kk);
+        }
+    }
+#endif
+    if (centerMaskM != 0)
+    {
+        int bandPoolRM = int(round(u_pool_r_m));
+        float nPoolM = 0.0;
+        vec3 muPoolM = vec3(0.0);
+        float s00M = 0.0, s11M = 0.0, s22M = 0.0;
+        for (int dy = -2; dy <= 2; ++dy)
+        {
+            if (abs(dy) > bandPoolRM) continue;
+            int ncy = cell.y + dy;
+            if (ncy < 0 || ncy >= TD_CH) continue;
+            for (int dx = -2; dx <= 2; ++dx)
+            {
+                if (abs(dx) > bandPoolRM) continue;
+                int ncx = cell.x + dx;
+                if (ncx < 0 || ncx >= TD_CW) continue;
+#if TD_NEED_REGION_AUX
+                if (u_has_region_priors > 0.5)
+                {
+                    vec4 nExtPM = texelFetch(region_priors_in, ivec2(ncx, ncy), 0);
+                    if (td_is_bad(nExtPM.x) || td_is_bad(nExtPM.y)) continue;
+                }
+#endif
+                vec4 t0M = texelFetch(cell_stats, ivec2(TD_CW + ncx, ncy), 0);
+                float ncM = t0M.x;
+                if (ncM <= 0.5) continue;
+                vec4 t2M = texelFetch(cell_stats, ivec2(TD_CW + ncx, 2 * TD_CH + ncy), 0);
+                if ((int(round(t2M.w)) & centerMaskM) != centerMaskM) continue;
+                vec3 mucM = t0M.yzw;
+                vec4 t1M = texelFetch(cell_stats, ivec2(TD_CW + ncx, TD_CH + ncy), 0);
+                if (nPoolM <= 0.5)
+                {
+                    nPoolM = ncM; muPoolM = mucM;
+                    s00M = t1M.x; s11M = t1M.w; s22M = t2M.y;
+                }
+                else
+                {
+                    float nNewM = nPoolM + ncM;
+                    vec3 dM = mucM - muPoolM;
+                    float wM = (nPoolM * ncM) / nNewM;
+                    muPoolM += dM * (ncM / nNewM);
+                    s00M += t1M.x + dM.x * dM.x * wM;
+                    s11M += t1M.w + dM.y * dM.y * wM;
+                    s22M += t2M.y + dM.z * dM.z * wM;
+                    nPoolM = nNewM;
+                }
+            }
+        }
+        bool lowMotionM = mergePrevStats;
+        if (lowMotionM)
+        {
+            float maxSpdM = 0.5 * float(TD_CELL_PX);
+            for (int kk = 0; kk < K; ++kk)
+            {
+                int slotM = clamp(td_p2b_motion_slot(kk), 0, 2);
+                vec2 mvLM = texelFetch(motion_vec, ivec2(slotM * TD_CW + cell.x, cell.y), 0).xy;
+                if (td_is_bad(mvLM.x) || td_is_bad(mvLM.y) || length(mvLM) >= maxSpdM)
+                {
+                    lowMotionM = false;
+                    break;
+                }
+            }
+        }
+        if (lowMotionM && nPoolM > 0.5)
+        {
+            for (int dy = -2; dy <= 2; ++dy)
+            {
+                if (abs(dy) > bandPoolRM) continue;
+                int ncy = cell.y + dy;
+                if (ncy < 0 || ncy >= TD_CH) continue;
+                for (int dx = -2; dx <= 2; ++dx)
+                {
+                    if (abs(dx) > bandPoolRM) continue;
+                    int ncx = cell.x + dx;
+                    if (ncx < 0 || ncx >= TD_CW) continue;
+                    vec4 pt0M = texelFetch(prev_cell_stats, ivec2(TD_CW + ncx, ncy), 0);
+                    float pncM = pt0M.x;
+                    if (pncM <= 0.5) continue;
+                    vec4 pt2M = texelFetch(prev_cell_stats, ivec2(TD_CW + ncx, 2 * TD_CH + ncy), 0);
+                    if ((int(round(pt2M.w)) & centerMaskM) != centerMaskM) continue;
+                    vec3 pmucM = pt0M.yzw;
+                    vec4 pt1M = texelFetch(prev_cell_stats, ivec2(TD_CW + ncx, TD_CH + ncy), 0);
+                    float nNewM = nPoolM + pncM;
+                    vec3 dM = pmucM - muPoolM;
+                    float wM = (nPoolM * pncM) / nNewM;
+                    muPoolM += dM * (pncM / nNewM);
+                    s00M += pt1M.x + dM.x * dM.x * wM;
+                    s11M += pt1M.w + dM.y * dM.y * wM;
+                    s22M += pt2M.y + dM.z * dM.z * wM;
+                    nPoolM = nNewM;
+                }
+            }
+        }
+        if (nPoolM > 0.5)
+        {
+            float invNmP = 1.0 / nPoolM;
+            vec3 poolDm = vec3(
+                max(0.0, s00M * invNmP + muPoolM.x * muPoolM.x),
+                max(0.0, s11M * invNmP + muPoolM.y * muPoolM.y),
+                max(0.0, s22M * invNmP + muPoolM.z * muPoolM.z));
+            float curMVm = max(0.0, texelFetch(cell_stats, ivec2(TD_CW + cell.x, 2 * TD_CH + cell.y), 0).z);
+            float effRetGM = cellRetGVar * td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, cellOwnGrainVar + cellRetGVar);
+            float gTermM = effRetGM * TD_GAIN_MID * u_psd_mid;
+            float gTermHM = effRetGM * TD_GAIN_FINE * u_psd_fine;
+            float effBlurNoiseM = max(2.0 * TD_BASE_QUANT_VAR, (u_a2_valid > 0.5) ? max(0.0, u_a2_total_var) : 0.0);
+            float qMarginM = effBlurNoiseM * TD_GAIN_MID * cellStepScaleSq;
+            float qMarginHM = effBlurNoiseM * TD_GAIN_FINE * cellStepScaleSq;
+            float nEffPoolM = td_effective_samples_for_band(1, nPoolM);
+            float curCleanHM = max(0.0, spatialDetailRms * spatialDetailRms - gTermHM);
+            bool asym2bInit = (u_enable_asym_blind_c > 0.5);
+            vec3 ownDh2b = vec3(0.0);
+            if (asym2bInit)
+            {
+                vec4 hT0 = texelFetch(cell_stats, ivec2(2 * TD_CW + cell.x, cell.y), 0);
+                if (hT0.x > 0.5)
+                {
+                    vec4 hT1 = texelFetch(cell_stats, ivec2(2 * TD_CW + cell.x, TD_CH + cell.y), 0);
+                    vec4 hT2 = texelFetch(cell_stats, ivec2(2 * TD_CW + cell.x, 2 * TD_CH + cell.y), 0);
+                    float invNh = 1.0 / hT0.x;
+                    ownDh2b = vec3(
+                        max(0.0, hT1.x * invNh + hT0.y * hT0.y),
+                        max(0.0, hT1.w * invNh + hT0.z * hT0.z),
+                        max(0.0, hT2.y * invNh + hT0.w * hT0.w));
+                }
+            }
+            if (K > 0 && !td_is_exact_copy(0) && texelFetch(motion_gate, ivec2(cell.x, cell.y), 0).y > 0.0)
+            {
+                vec2 mv0 = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(0), 0, 2) * TD_CW + cell.x, cell.y), 0).xy;
+                float wgM0 = td_band_warp_gain(1, mv0), wgH0 = td_band_warp_gain(2, mv0);
+                bool hAtt0 = (max(0.0, refE_H.x - gTermHM) < wgH0 * curCleanHM) ||
+                             (asym2bInit && (((refE_H.x - wgH0 * spatialDetailRms * spatialDetailRms) - ownDh2b.x) <= qMarginHM));
+                hAttM0 = hAtt0;
+                refBlurrierM0 = hAtt0 && td_ref_spatially_blurrier(curMVm, refE_M.x, poolDm.x, gTermM, qMarginM, nEffPoolM, wgM0);
+            }
+            if (K > 1 && !td_is_exact_copy(1) && texelFetch(motion_gate, ivec2(TD_CW + cell.x, cell.y), 0).y > 0.0)
+            {
+                vec2 mv1 = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(1), 0, 2) * TD_CW + cell.x, cell.y), 0).xy;
+                float wgM1 = td_band_warp_gain(1, mv1), wgH1 = td_band_warp_gain(2, mv1);
+                bool hAtt1 = (max(0.0, refE_H.y - gTermHM) < wgH1 * curCleanHM) ||
+                             (asym2bInit && (((refE_H.y - wgH1 * spatialDetailRms * spatialDetailRms) - ownDh2b.y) <= qMarginHM));
+                hAttM1 = hAtt1;
+                refBlurrierM1 = hAtt1 && td_ref_spatially_blurrier(curMVm, refE_M.y, poolDm.y, gTermM, qMarginM, nEffPoolM, wgM1);
+            }
+            if (K > 2 && !td_is_exact_copy(2) && texelFetch(motion_gate, ivec2(2 * TD_CW + cell.x, cell.y), 0).y > 0.0)
+            {
+                vec2 mv2 = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(2), 0, 2) * TD_CW + cell.x, cell.y), 0).xy;
+                float wgM2 = td_band_warp_gain(1, mv2), wgH2 = td_band_warp_gain(2, mv2);
+                bool hAtt2 = (max(0.0, refE_H.z - gTermHM) < wgH2 * curCleanHM) ||
+                             (asym2bInit && (((refE_H.z - wgH2 * spatialDetailRms * spatialDetailRms) - ownDh2b.z) <= qMarginHM));
+                hAttM2 = hAtt2;
+                refBlurrierM2 = hAtt2 && td_ref_spatially_blurrier(curMVm, refE_M.z, poolDm.z, gTermM, qMarginM, nEffPoolM, wgM2);
+            }
+        }
+    }
+}
+)GLSL";
+
 	extern const char* const kPass2MergeAndSolvePart1b = R"GLSL(
 for (int b = 0; b < 3; ++b)
 {
@@ -565,7 +742,7 @@ for (int b = 0; b < 3; ++b)
             : max(0.0, ebInfo.y);
         bool ebValid = (ebInfo.z > 0.5);
         bool asymBlindC = (u_enable_asym_blind_c > 0.5);
-        if (b == 1 && asymBlindC && nPool > ownNmPoolRef + 0.5)
+        if (b == 1 && asymBlindC && hasOwnCM && estMode != 1 && nPool > ownNmPoolRef + 0.5)
         {
             float gTermMP = effRetGVar * TD_GAIN_MID * u_psd_mid;
             float qMarginMP = effBlurNoiseMPool * TD_GAIN_MID * cellStepScaleSq;
@@ -1252,7 +1429,7 @@ imageStore(cell_diag_flags, cell, vec4(
 	const std::string& CachedPass2MergeAndSolveBody()
 	{
 		static const std::string cached =
-			std::string(kPass2MergeAndSolvePart1a) + kPass2MergeAndSolvePart1b + kPass2MergeAndSolvePart2a + kPass2MergeAndSolvePart2aTail + kPass2MergeAndSolvePart2b + kPass2MergeAndSolvePart3;
+			std::string(kPass2MergeAndSolvePart1a) + kPass2MergeAndSolvePart1aTail + kPass2MergeAndSolvePart1b + kPass2MergeAndSolvePart2a + kPass2MergeAndSolvePart2aTail + kPass2MergeAndSolvePart2b + kPass2MergeAndSolvePart3;
 		return cached;
 	}
 

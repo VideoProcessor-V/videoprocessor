@@ -45,7 +45,6 @@
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/core/hub/HostSlots.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
-#include <DebugLog.h>
 
 #include <array>
 #include <atomic>
@@ -95,6 +94,11 @@ namespace Vpv
 		bool FillSourcePlane(const void* host, uint64_t seq, uint64_t epoch, const VpSkeleton::VariantKey& variant,
 			VpSkeleton::OwnerGpuContext* gpuCtx, const void* factsTag, const void* stageFactsTag,
 			VpSkeleton::OwnerFillOutput& out);
+
+		// Out-of-line SyncReserve diagnostics (implemented in CaptureExtension.cpp so SourcePlanes.h stays Win32-free
+		// without pulling <DebugLog.h> / <Windows.h>).
+		void LogSyncReserveDeferred(uint64_t target, uint64_t configured);
+		void LogSyncReserveRefused(uint64_t target, uint64_t configured, VpSkeleton::SkeletonMemo::Registration reg);
 
 		// One stage picture on the render device (S1). `tex` is the offering stage's texture (not owned): one RGB(A) picture, so a
 		// single plane. The colour facts are the ones the offering stage measures in (X5: the hooked colour space and the source's
@@ -622,16 +626,20 @@ namespace Vpv
 			}
 			bool Registered() const { return registered_.load(std::memory_order_acquire); }
 			uint64_t MissingDemandCount() const { return missingDemandCount_.load(std::memory_order_relaxed); }
+			uint64_t RefusedReserveCount() const { return refusedReserveCount_.load(std::memory_order_relaxed); }
 			// Registers the P13 fill through the skeleton found by the hub (tests pass their own demand).
 			bool EnsureRegistered(Skeleton::IExternalDemand* demand = nullptr)
 			{
 				if (demand != nullptr)
-					demand_ = demand;
+					demand_.store(demand, std::memory_order_release);
 				if (registered_.load(std::memory_order_acquire))
 					return true;
 				if (demand == nullptr)
-					demand = demand_ != nullptr ? demand_
+				{
+					Skeleton::IExternalDemand* const cached = demand_.load(std::memory_order_acquire);
+					demand = cached != nullptr ? cached
 						: static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
+				}
 				if (demand == nullptr)
 					return false;
 				const VpSkeleton::SkeletonMemo::Registration r =
@@ -681,6 +689,9 @@ namespace Vpv
 						{
 							demandMissingLogged_ = false;
 							lastMissingTarget_ = 0;
+							reserveRefusedLogged_ = false;
+							lastRefusedTarget_ = 0;
+							lastRefusedReg_ = VpSkeleton::SkeletonMemo::Registration::Registered;
 							return;
 						}
 						syncInFlight_ = true;
@@ -689,6 +700,9 @@ namespace Vpv
 					bool moreWork = false;
 					bool demandMissing = false;
 					bool shouldLogMissing = false;
+					bool reserveRefused = false;
+					bool shouldLogRefused = false;
+					VpSkeleton::SkeletonMemo::Registration refusedReg = VpSkeleton::SkeletonMemo::Registration::Registered;
 					uint64_t staleReserve = 0;
 					{
 						struct SyncInFlightGuard
@@ -699,6 +713,9 @@ namespace Vpv
 							bool& moreWork;
 							bool& demandMissing;
 							bool& shouldLogMissing;
+							bool& reserveRefused;
+							bool& shouldLogRefused;
+							VpSkeleton::SkeletonMemo::Registration& refusedReg;
 							uint64_t& staleReserve;
 							~SyncInFlightGuard()
 							{
@@ -708,6 +725,9 @@ namespace Vpv
 									self.configuredReserve_ = target;
 									self.demandMissingLogged_ = false;
 									self.lastMissingTarget_ = 0;
+									self.reserveRefusedLogged_ = false;
+									self.lastRefusedTarget_ = 0;
+									self.lastRefusedReg_ = VpSkeleton::SkeletonMemo::Registration::Registered;
 								}
 								else if (demandMissing && (!self.demandMissingLogged_ || self.lastMissingTarget_ != target))
 								{
@@ -715,6 +735,14 @@ namespace Vpv
 									self.lastMissingTarget_ = target;
 									staleReserve = self.configuredReserve_;
 									shouldLogMissing = true;
+								}
+								else if (reserveRefused && (!self.reserveRefusedLogged_ || self.lastRefusedTarget_ != target || self.lastRefusedReg_ != refusedReg))
+								{
+									self.reserveRefusedLogged_ = true;
+									self.lastRefusedTarget_ = target;
+									self.lastRefusedReg_ = refusedReg;
+									staleReserve = self.configuredReserve_;
+									shouldLogRefused = true;
 								}
 								self.syncInFlight_ = false;
 								uint64_t latestTarget = 0;
@@ -724,14 +752,25 @@ namespace Vpv
 								moreWork = replaced && (latestTarget != self.configuredReserve_);
 								self.syncCv_.notify_all();
 							}
-						} guard{ *this, target, replaced, moreWork, demandMissing, shouldLogMissing, staleReserve };
+						} guard{ *this, target, replaced, moreWork, demandMissing, shouldLogMissing, reserveRefused, shouldLogRefused, refusedReg, staleReserve };
 						if (demand == nullptr)
-							demand = demand_ != nullptr ? demand_
+						{
+							Skeleton::IExternalDemand* const cached = demand_.load(std::memory_order_acquire);
+							demand = cached != nullptr ? cached
 								: static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
+						}
 						if (demand != nullptr)
 						{
-							demand->ReplaceOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill(target));
-							replaced = true;
+							const VpSkeleton::SkeletonMemo::Registration reg =
+								demand->ReplaceOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill(target));
+							replaced = (reg == VpSkeleton::SkeletonMemo::Registration::Replaced
+								|| reg == VpSkeleton::SkeletonMemo::Registration::Registered);
+							if (!replaced)
+							{
+								reserveRefused = true;
+								refusedReg = reg;
+								refusedReserveCount_.fetch_add(1, std::memory_order_relaxed);
+							}
 						}
 						else
 						{
@@ -740,25 +779,27 @@ namespace Vpv
 						}
 					}
 					if (demandMissing && shouldLogMissing)
-					{
-						DebugLog::Log("SourcePlanes: SyncReserve deferred (external demand unavailable; target %llu B, configured %llu B)",
-							static_cast<unsigned long long>(target),
-							static_cast<unsigned long long>(staleReserve));
-					}
+						LogSyncReserveDeferred(target, staleReserve);
+					else if (reserveRefused && shouldLogRefused)
+						LogSyncReserveRefused(target, staleReserve, refusedReg);
 					if (!moreWork)
 						return;
 				}
 			}
 			std::atomic<bool> registered_{ false };
-			Skeleton::IExternalDemand* demand_ = nullptr;
+			std::atomic<Skeleton::IExternalDemand*> demand_{ nullptr };
 			std::mutex reserveMutex_;
 			std::condition_variable syncCv_;
 			bool syncInFlight_ = false;
 			std::vector<std::pair<const void*, uint64_t>> hostReserves_;
 			uint64_t configuredReserve_ = 0;
 			std::atomic<uint64_t> missingDemandCount_{ 0 };
+			std::atomic<uint64_t> refusedReserveCount_{ 0 };
 			bool demandMissingLogged_ = false;
 			uint64_t lastMissingTarget_ = 0;
+			bool reserveRefusedLogged_ = false;
+			uint64_t lastRefusedTarget_ = 0;
+			VpSkeleton::SkeletonMemo::Registration lastRefusedReg_ = VpSkeleton::SkeletonMemo::Registration::Registered;
 		};
 
 		// Start-up only (HubBootstrap), after the skeleton module; idempotent.

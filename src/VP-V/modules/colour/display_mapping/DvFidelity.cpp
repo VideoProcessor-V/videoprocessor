@@ -512,6 +512,9 @@ namespace DvFidelity
 	// and the PRE_OUTPUT trims, so the I_source it recovers is an approximation, not an exact inverse of the chain.
 	double InverseToneMapIntensity(const ToneCurveParams& c, double y)
 	{
+		// Non-finite NaN / -inf clamp to black 0.0 (matching forward curve contract); +inf and finite BTB/WTW stay intact.
+		if (std::isnan(y) || (!std::isfinite(y) && y < 0.0))
+			return 0.0;
 		if (!c.active)
 			return y;
 		if (y < c.tMin)

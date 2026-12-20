@@ -464,8 +464,10 @@ vec2 ownGrainVar = (u_has_clean_split > 0.5 && ogCell.z > 0.5)
 )GLSL";
 
 		static const char* const kPassChromaMergeSolvePart2a2 = R"GLSL(
-    for (int b = 0; b < 3; ++b)
+    // R2-P4: Loop {M, H, L} so b == 1 populates !hasOwnCM refBlurrierM and refBlurrierPoolM before b == 2 and b == 0 read them (1:1 CPU/C2-EB-PREP).
+    for (int bOrd = 0; bOrd < 3; ++bOrd)
     {
+        int b = (bOrd == 0) ? 1 : ((bOrd == 1) ? 2 : 0);
         if (realTimeLmOnly && b == 2)
         {
             bandW[2] = vec4(0.0);
@@ -674,28 +676,95 @@ vec2 ownGrainVar = (u_has_clean_split > 0.5 && ogCell.z > 0.5)
             float cVec[3];
             cVec[0] = 0.0; cVec[1] = 0.0; cVec[2] = 0.0;
             bool asymBlindC = (u_enable_asym_blind_c > 0.5);
-            if (b == 1 && asymBlindC && nPool > ownNmPoolRef + 0.5 && estMode != 1 && hasOwnCM)
+            if (b == 1 && !coarseOnly && estMode != 1)
             {
-                float gTermMP = max(0.0, effChRetGVar) * TD_GAIN_MID * max(0.0, u_psd_mid);
-                float qMarginMP = effBlurNoiseMPool * TD_GAIN_MID * cellStepScaleSq;
-                float nEffPoolM = td_effective_samples_for_band(1, nPool);
-                vec2 cSubVecP = vec2(max(1.0, float(TD_CSUB_X)), max(1.0, float(TD_CSUB_Y)));
-                if (K > 0 && !refBlurrierM0 && hAttM0 && !td_is_exact_copy(0) && texelFetch(motion_gate, ivec2(cell.x, cell.y), 0).y > 0.0)
+                if (hasOwnCM)
                 {
-                    vec2 mvCP0 = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(0), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / cSubVecP;
-                    refBlurrierPoolM0 = td_ref_spatially_blurrier(poolCurE, poolRefE.x, C[0][0], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, mvCP0));
-                }
-                if (K > 1 && !refBlurrierM1 && hAttM1 && !td_is_exact_copy(1) && texelFetch(motion_gate, ivec2(TD_CW + cell.x, cell.y), 0).y > 0.0)
-                {
-                    vec2 mvCP1 = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(1), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / cSubVecP;
-                    refBlurrierPoolM1 = td_ref_spatially_blurrier(poolCurE, poolRefE.y, C[1][1], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, mvCP1));
-                }
-                if (K > 2 && !refBlurrierM2 && hAttM2 && !td_is_exact_copy(2) && texelFetch(motion_gate, ivec2(2 * TD_CW + cell.x, cell.y), 0).y > 0.0)
-                {
-                    vec2 mvCP2 = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(2), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / cSubVecP;
-                    refBlurrierPoolM2 = td_ref_spatially_blurrier(poolCurE, poolRefE.z, C[2][2], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, mvCP2));
+                    if (asymBlindC && nPool > ownNmPoolRef + 0.5)
+                    {
+                        float gTermMP = max(0.0, effChRetGVar) * TD_GAIN_MID * max(0.0, u_psd_mid);
+                        float qMarginMP = effBlurNoiseMPool * TD_GAIN_MID * cellStepScaleSq;
+                        float nEffPoolM = td_effective_samples_for_band(1, nPool);
+                        vec2 cSubVecP = vec2(max(1.0, float(TD_CSUB_X)), max(1.0, float(TD_CSUB_Y)));
+                        if (K > 0 && !refBlurrierM0 && hAttM0 && !td_is_exact_copy(0) && (centerMask & 1) != 0)
+                        {
+                            vec2 mvCP0 = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(0), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / cSubVecP;
+                            refBlurrierPoolM0 = td_ref_spatially_blurrier(poolCurE, poolRefE.x, C[0][0], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, mvCP0));
+                        }
+                        if (K > 1 && !refBlurrierM1 && hAttM1 && !td_is_exact_copy(1) && (centerMask & 2) != 0)
+                        {
+                            vec2 mvCP1 = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(1), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / cSubVecP;
+                            refBlurrierPoolM1 = td_ref_spatially_blurrier(poolCurE, poolRefE.y, C[1][1], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, mvCP1));
+                        }
+                        if (K > 2 && !refBlurrierM2 && hAttM2 && !td_is_exact_copy(2) && (centerMask & 4) != 0)
+                        {
+                            vec2 mvCP2 = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(2), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / cSubVecP;
+                            refBlurrierPoolM2 = td_ref_spatially_blurrier(poolCurE, poolRefE.z, C[2][2], gTermMP, qMarginMP, nEffPoolM, td_band_warp_gain(1, mvCP2));
+                        }
+                    }
                 }
             }
+)GLSL";
+
+		static const char* const kPassChromaMergeSolvePart2bBlur = R"GLSL(
+            if (b == 1 && !coarseOnly && estMode != 1 && !hasOwnCM)
+            {
+                // R2-P4: !hasOwnCM && nPool > 0.5 fallback matching CPU TdV2Chroma.cpp:3003-3030 (cmM.ownCkk[ai] = C[ai][ai], nEffOwnM = nEff(1, nPool)).
+                float gTermM = max(0.0, effChRetGVar) * TD_GAIN_MID * max(0.0, u_psd_mid);
+                float gTermHM = max(0.0, effChRetGVar) * TD_GAIN_FINE * max(0.0, u_psd_fine);
+                float qMarginM = effBlurNoiseCh * TD_GAIN_MID * cellStepScaleSq;
+                float qMarginHM = effBlurNoiseCh * TD_GAIN_FINE * cellStepScaleSq;
+                float curCleanHChM = max(0.0, chRefEH.w - gTermHM);
+                vec3 ownDh2b = vec3(0.0);
+                if (asymBlindC)
+                {
+                    vec4 hT0 = (chIdx == 0) ? texelFetch(cell_stats_cb, ivec2(2 * TD_CW + cell.x, cell.y), 0)
+                                            : texelFetch(cell_stats_cr, ivec2(2 * TD_CW + cell.x, cell.y), 0);
+                    if (hT0.x > 0.5)
+                    {
+                        vec4 hT1 = (chIdx == 0) ? texelFetch(cell_stats_cb, ivec2(2 * TD_CW + cell.x, TD_CH + cell.y), 0)
+                                                : texelFetch(cell_stats_cr, ivec2(2 * TD_CW + cell.x, TD_CH + cell.y), 0);
+                        vec4 hT2 = (chIdx == 0) ? texelFetch(cell_stats_cb, ivec2(2 * TD_CW + cell.x, 2 * TD_CH + cell.y), 0)
+                                                : texelFetch(cell_stats_cr, ivec2(2 * TD_CW + cell.x, 2 * TD_CH + cell.y), 0);
+                        float invNh = 1.0 / hT0.x;
+                        ownDh2b = vec3(
+                            max(0.0, hT1.x * invNh + hT0.y * hT0.y),
+                            max(0.0, hT1.w * invNh + hT0.z * hT0.z),
+                            max(0.0, hT2.y * invNh + hT0.w * hT0.w));
+                    }
+                }
+                vec2 cSubVec2b = vec2(max(1.0, float(TD_CSUB_X)), max(1.0, float(TD_CSUB_Y)));
+                if (K > 0 && !td_is_exact_copy(0) && (centerMask & 1) != 0)
+                {
+                    vec2 mvC0 = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(0), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / cSubVec2b;
+                    float wgM0 = td_band_warp_gain(1, mvC0), wgH0 = td_band_warp_gain(2, mvC0);
+                    bool hAtt0 = (max(0.0, chRefEH.x - gTermHM) < wgH0 * curCleanHChM) ||
+                                 (asymBlindC && (((chRefEH.x - wgH0 * chRefEH.w) - ownDh2b.x) <= qMarginHM));
+                    hAttM0 = hAtt0;
+                    refBlurrierM0 = hAtt0 && td_ref_spatially_blurrier(chRefEM.w, chRefEM.x, C[0][0], gTermM, qMarginM, nEff, wgM0);
+                }
+                if (K > 1 && !td_is_exact_copy(1) && (centerMask & 2) != 0)
+                {
+                    vec2 mvC1 = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(1), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / cSubVec2b;
+                    float wgM1 = td_band_warp_gain(1, mvC1), wgH1 = td_band_warp_gain(2, mvC1);
+                    bool hAtt1 = (max(0.0, chRefEH.y - gTermHM) < wgH1 * curCleanHChM) ||
+                                 (asymBlindC && (((chRefEH.y - wgH1 * chRefEH.w) - ownDh2b.y) <= qMarginHM));
+                    hAttM1 = hAtt1;
+                    refBlurrierM1 = hAtt1 && td_ref_spatially_blurrier(chRefEM.w, chRefEM.y, C[1][1], gTermM, qMarginM, nEff, wgM1);
+                }
+                if (K > 2 && !td_is_exact_copy(2) && (centerMask & 4) != 0)
+                {
+                    vec2 mvC2 = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(2), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / cSubVec2b;
+                    float wgM2 = td_band_warp_gain(1, mvC2), wgH2 = td_band_warp_gain(2, mvC2);
+                    bool hAtt2 = (max(0.0, chRefEH.z - gTermHM) < wgH2 * curCleanHChM) ||
+                                 (asymBlindC && (((chRefEH.z - wgH2 * chRefEH.w) - ownDh2b.z) <= qMarginHM));
+                    hAttM2 = hAtt2;
+                    refBlurrierM2 = hAtt2 && td_ref_spatially_blurrier(chRefEM.w, chRefEM.z, C[2][2], gTermM, qMarginM, nEff, wgM2);
+                }
+            }
+)GLSL";
+
+		static const char* const kPassChromaMergeSolvePart2bCont = R"GLSL(
             bool blurBand0 = refBlurrierM0 || (b >= 1 && refBlurrierPoolM0);
             bool blurBand1 = refBlurrierM1 || (b >= 1 && refBlurrierPoolM1);
             bool blurBand2 = refBlurrierM2 || (b >= 1 && refBlurrierPoolM2);
@@ -1157,7 +1226,7 @@ if (chIdx == 0)
 		const std::string& CachedPassChromaMergeSolveBody()
 		{
 			static const std::string cached =
-				std::string(kPassChromaMergeSolvePart1) + kPassChromaMergeSolvePart2a + kPassChromaMergeSolvePart2a2 + kPassChromaMergeSolvePart2b + kPassChromaMergeSolvePart2bMid + kPassChromaMergeSolvePart2bTail + kPassChromaMergeSolvePart3;
+				std::string(kPassChromaMergeSolvePart1) + kPassChromaMergeSolvePart2a + kPassChromaMergeSolvePart2a2 + kPassChromaMergeSolvePart2b + kPassChromaMergeSolvePart2bBlur + kPassChromaMergeSolvePart2bCont + kPassChromaMergeSolvePart2bMid + kPassChromaMergeSolvePart2bTail + kPassChromaMergeSolvePart3;
 			return cached;
 		}
 

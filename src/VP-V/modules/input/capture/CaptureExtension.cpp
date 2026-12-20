@@ -55,6 +55,21 @@ namespace Vpv
 				const auto it = table.hosts.find(host);
 				return it == table.hosts.end() ? std::shared_ptr<ICaptureHost>() : it->second;
 			}
+
+			const char* RegistrationName(VpSkeleton::SkeletonMemo::Registration reg)
+			{
+				using Reg = VpSkeleton::SkeletonMemo::Registration;
+				switch (reg)
+				{
+				case Reg::Registered: return "registered";
+				case Reg::Replaced: return "replaced";
+				case Reg::NotOwner: return "not owner";
+				case Reg::NotInCatalog: return "not in catalog";
+				case Reg::AlreadyRegistered: return "already registered";
+				case Reg::BadDefaults: return "bad defaults";
+				}
+				return "unknown";
+			}
 		}
 
 		HostBinding::HostBinding(const void* host, std::unique_ptr<ICaptureHost> view)
@@ -185,6 +200,22 @@ namespace Vpv
 			if (f->sourceBits > 0)
 				return f->sourceBits;
 			return f->repr.bits.color_depth > 0 ? f->repr.bits.color_depth : f->repr.bits.sample_depth;
+		}
+
+		void LogSyncReserveDeferred(uint64_t target, uint64_t configured)
+		{
+			DebugLog::Log("SourcePlanes: SyncReserve deferred (external demand unavailable; target %llu B, configured %llu B)",
+				static_cast<unsigned long long>(target),
+				static_cast<unsigned long long>(configured));
+		}
+
+		void LogSyncReserveRefused(uint64_t target, uint64_t configured, VpSkeleton::SkeletonMemo::Registration reg)
+		{
+			DebugLog::Log("SourcePlanes: SyncReserve refused (%s [%u]; target %llu B, configured %llu B)",
+				RegistrationName(reg),
+				static_cast<unsigned>(reg),
+				static_cast<unsigned long long>(target),
+				static_cast<unsigned long long>(configured));
 		}
 
 		bool FillSourcePlane(const void* host, uint64_t seq, uint64_t epoch, const VpSkeleton::VariantKey& variant,

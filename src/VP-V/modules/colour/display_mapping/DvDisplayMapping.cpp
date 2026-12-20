@@ -197,6 +197,9 @@ namespace DolbyVisionTrims
 
 	double Curve(double t, const Params& p, double fadeT)
 	{
+		// Non-finite NaN / -inf clamp to black 0.0; +inf and finite BTB (< 0.0) / WTW (> 1.0) stay intact.
+		if (std::isnan(t) || (!std::isfinite(t) && t < 0.0))
+			return 0.0;
 		const double inside = t < 1.0 ? t : 1.0;
 		const double fade = fadeT > 0.0 ? Clamp(inside / fadeT, 0.0, 1.0) : 1.0;
 		double v = inside * p.slope + p.offset * fade;
@@ -670,6 +673,9 @@ namespace DvTrimSelection
 
 	double MidContrast(double v, double mc)
 	{
+		// Non-finite NaN / -inf clamp to black 0.0; +inf and finite values stay intact.
+		if (std::isnan(v) || (!std::isfinite(v) && v < 0.0))
+			return 0.0;
 		if (mc == 0.0 || !(v > 0.0) || !(v < 1.0))
 			return v;
 		return v + mc * (v - 0.5) * 4.0 * v * (1.0 - v);
@@ -677,6 +683,9 @@ namespace DvTrimSelection
 
 	double ClipTrim(double v, double ct)
 	{
+		// Non-finite NaN / -inf clamp to black 0.0; +inf and finite values stay intact.
+		if (std::isnan(v) || (!std::isfinite(v) && v < 0.0))
+			return 0.0;
 		if (ct == 0.0)
 			return v;
 		const double u = DolbyVisionTrims::Clamp((v - 0.5) / 0.5, 0.0, 1.0);
@@ -685,6 +694,9 @@ namespace DvTrimSelection
 
 	double Curve(double t, const ExtParams& p, double fadeT)
 	{
+		// Non-finite NaN / -inf clamp to black 0.0; +inf and finite BTB (< 0.0) / WTW (> 1.0) stay intact.
+		if (std::isnan(t) || (!std::isfinite(t) && t < 0.0))
+			return 0.0;
 		const double inside = t < 1.0 ? t : 1.0;
 		const double fade = fadeT > 0.0 ? DolbyVisionTrims::Clamp(inside / fadeT, 0.0, 1.0) : 1.0;
 		double v = inside * p.base.slope + p.base.offset * fade;
@@ -918,9 +930,11 @@ namespace DvDolbyStyle
 
 	double Curve::Map(double x) const
 	{
-		// Non-finite NaN / -inf clamp to black 0.0; finite BTB (< 0.0) and WTW (> 1.0) headroom stay intact.
+		// Non-finite NaN / -inf clamp to black 0.0; +inf passes through; finite BTB (< 0.0) and WTW (> 1.0) headroom stay intact.
 		if (std::isnan(x) || (!std::isfinite(x) && x < 0.0))
 			return 0.0;
+		if (!std::isfinite(x))
+			return x;
 		if (identity)
 			return x;
 		if (x < sMin)

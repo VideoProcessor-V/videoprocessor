@@ -259,9 +259,11 @@ namespace Hdr10PlusCurve
 
 	double Curve::MapPq(double pq) const
 	{
-		// Non-finite NaN / -inf clamp to black 0.0; finite BTB (< 0.0) and WTW (> 1.0) headroom stay intact.
+		// Non-finite NaN / -inf clamp to black 0.0; +inf passes through; finite BTB (< 0.0) and WTW (> 1.0) headroom stay intact.
 		if (std::isnan(pq) || (!std::isfinite(pq) && pq < 0.0))
 			return 0.0;
+		if (!std::isfinite(pq))
+			return pq;
 		if (identity)
 			return pq;
 		const double nitsIn = pq < 0.0 ? -DvMath::NitsFromPq(-pq) : DvMath::NitsFromPq(pq);

@@ -31,6 +31,7 @@
 #include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
+#include <ProfileSectionIdentity.h>
 #include <atomic>
 #include <exception>
 #include <iterator>
@@ -338,7 +339,7 @@ namespace VpvLvrHelpers
 				const std::string trimmed = ConfigFile::Trim(stripComment(line));
 				if (trimmed.empty())
 					continue;
-				if (trimmed.front() == '[' && trimmed.back() == ']' && trimmed.size() > 2)
+				if (trimmed.front() == '[' && trimmed.back() == ']' && trimmed.size() >= 2)
 				{
 					currentSection = ConfigFile::NormalizeName(trimmed.substr(1, trimmed.size() - 2));
 					continue;
@@ -1893,6 +1894,9 @@ void VpvHostAccess::OnApplyApplicationState(
 		{
 			std::vector<std::string> hostMatchedSections;
 			const bool targetModel = RendererProfileConfig::IsTargetModel(*sourceHostConfig);
+			const std::vector<std::string> hostSectionNames = targetModel
+				? sourceHostConfig->GetSectionNames()
+				: std::vector<std::string>();
 			static const char* const kHostSelectionGroups[] = {
 				"display", "input", "scaling", "motion", "viewport", "color", "output", "zoom"
 			};
@@ -1900,20 +1904,57 @@ void VpvHostAccess::OnApplyApplicationState(
 			{
 				const std::string group(kHostSelectionGroups[gi]);
 				const auto selIt = snapshot.effectiveSelections.find(group);
-				if (selIt == snapshot.effectiveSelections.end())
+				if (selIt == snapshot.effectiveSelections.end() || selIt->second.empty())
 					continue;
 				const std::string root = (group == "display")
 					? std::string("vprenderer")
 					: ("vprenderer." + group);
+				const bool hasRoot = targetModel && sourceHostConfig->HasSection(root);
+				std::string defaultSelection;
+				if (targetModel && !hasRoot)
+				{
+					// Mirror RendererProfileConfig::ReadTarget: namedBaseline picks the first
+					// valid variant in file order (no special precedence for "default").
+					const std::string prefix = root + ".";
+					for (const std::string& candidate : hostSectionNames)
+					{
+						if (candidate.rfind(prefix, 0) != 0)
+							continue;
+						const std::string name = candidate.substr(prefix.size());
+						if (group == "display" && RendererProfileConfig::IsRendererChildNamespace(name))
+							continue;
+						if (name.find('.') != std::string::npos ||
+							!RendererProfileConfig::IsIdentifier(name) ||
+							((group == "viewport" || group == "zoom") &&
+								RendererProfileConfig::IsReservedViewportIdentifier(name)))
+							continue;
+						defaultSelection = name;
+						break;
+					}
+				}
 				for (const std::string& profileName : selIt->second)
 				{
 					if (profileName.empty())
 						continue;
 					if (targetModel)
 					{
-						if (group != "display" && !sourceHostConfig->HasSection(root) && profileName != "default")
-							hostMatchedSections.push_back(root + ".default");
-						hostMatchedSections.push_back(root + "." + profileName);
+						const std::string normProfile = ConfigFile::NormalizeName(profileName);
+						if (normProfile.empty())
+							continue;
+						const std::string section =
+							ProfileSectionIdentity::Resolve(*sourceHostConfig, root, profileName);
+						// Mirror LibplaceboVideoRenderer.cpp ApplyAutomaticProfiles target-model order.
+						if (group == "color" && normProfile != "base" && hasRoot)
+							hostMatchedSections.push_back(root);
+						if (!hasRoot && !defaultSelection.empty())
+						{
+							const std::string baselineSection =
+								ProfileSectionIdentity::Resolve(*sourceHostConfig, root, defaultSelection);
+							if (!baselineSection.empty() && baselineSection != section)
+								hostMatchedSections.push_back(baselineSection);
+						}
+						if (!section.empty())
+							hostMatchedSections.push_back(section);
 					}
 					else
 					{

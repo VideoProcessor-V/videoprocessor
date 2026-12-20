@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -124,16 +125,18 @@ namespace ChromaUpscale
 	inline Rect ChromaRect(const ActiveRect& r, double fx, double fy, int cw, int ch,
 		double shiftX = 0.0, double shiftY = 0.0, int W = 0, int H = 0)
 	{
+		// When W <= 0 (or H <= 0), keep the right/bottom uncropped-edge shortcut disabled by supplying
+		// a positive lumaSize strictly above r.right / r.bottom (without signed int overflow).
+		const int effW = (W > 0) ? W
+			: ((r.right > 0 && r.right < (std::numeric_limits<int>::max)()) ? r.right + 1 : (std::max)(1, r.right));
+		const int effH = (H > 0) ? H
+			: ((r.bottom > 0 && r.bottom < (std::numeric_limits<int>::max)()) ? r.bottom + 1 : (std::max)(1, r.bottom));
 		Rect c;
-		c.x0 = (r.left <= 0) ? 0 : (std::max)(0, (std::min)(cw - 1,
-			static_cast<int>(std::ceil((static_cast<double>(r.left) + 0.5 - shiftX) / fx - 0.5 - 1e-9))));
-		c.x1 = (W > 0 && r.right >= W) ? cw : (std::max)(c.x0 + 1, (std::min)(cw,
-			static_cast<int>(std::floor((static_cast<double>(r.right) - 0.5 - shiftX) / fx - 0.5 + 1e-9)) + 1));
-		c.y0 = (r.top <= 0) ? 0 : (std::max)(0, (std::min)(ch - 1,
-			static_cast<int>(std::ceil((static_cast<double>(r.top) + 0.5 - shiftY) / fy - 0.5 - 1e-9))));
-		c.y1 = (H > 0 && r.bottom >= H) ? ch : (std::max)(c.y0 + 1, (std::min)(ch,
-			static_cast<int>(std::floor((static_cast<double>(r.bottom) - 0.5 - shiftY) / fy - 0.5 + 1e-9)) + 1));
-		if (c.x1 <= c.x0 || c.y1 <= c.y0) { c.x0 = 0; c.y0 = 0; c.x1 = cw; c.y1 = ch; }
+		ChromaSiting::SubsampledActiveSpanForFactor(
+			static_cast<double>(r.left), static_cast<double>(r.right), effW, cw, fx, shiftX, c.x0, c.x1);
+		ChromaSiting::SubsampledActiveSpanForFactor(
+			static_cast<double>(r.top), static_cast<double>(r.bottom), effH, ch, fy, shiftY, c.y0, c.y1);
+		if (c.x1 <= c.x0 || c.y1 <= c.y0) { c.x0 = 0; c.y0 = 0; c.x1 = (std::max)(0, cw); c.y1 = (std::max)(0, ch); }
 		return c;
 	}
 
