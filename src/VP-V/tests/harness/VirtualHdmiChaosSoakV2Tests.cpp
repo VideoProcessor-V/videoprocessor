@@ -1856,6 +1856,7 @@ namespace VirtualHdmiChaosSoakV2Test
 		{
 			bool preInjected = false;
 			long long lastDrainedPreTotal = -1;
+			int lastDrainFrame = -1;
 			bool completed = false;
 			int completedFrame = -1;
 			bool mutationRequiredRestart = true;
@@ -1931,17 +1932,20 @@ namespace VirtualHdmiChaosSoakV2Test
 					(void)ParseRepeatsReusedStatus(dejStr, ioState.preReused, ioState.preTotal, ref);
 				}
 			}
-			// Drain once below opt.queueSteadyPolicy whenever a pre-mutation cadence repeat is stalled behind startup
-			// slack (size = 6..7 vs PrefillTargetLocked() = 5, both for Repeat #1 once f >= preInjectFrame + 6 and for
-			// Repeat #2 once preTotal == 1), so WaitForDequeueLocked's size() <= PrefillTargetLocked() guard admits
-			// both cadence repeats deterministically even with zero startup backlog drops. Re-anchor RunSoakLeg's clock
-			// whenever the drain actually slept so pacing stays burst-free and latency stays uninflated.
-			if (ioState.preTotal < 2 && ioState.lastDrainedPreTotal != ioState.preTotal
-				&& (ioState.preTotal > 0 || f >= preInjectFrame + 6) && f < mutateDeadlineFrame)
+			// Drain below opt.queueSteadyPolicy whenever a pre-mutation cadence repeat is stalled behind startup
+			// slack (size >= opt.queueSteadyPolicy vs PrefillTargetLocked() == opt.queueSteadyPolicy, both for Repeat #1
+			// and Repeat #2), so WaitForDequeueLocked's size() <= PrefillTargetLocked() guard admits both cadence repeats
+			// deterministically even with zero startup backlog drops. Only consume the drain latch when the queue is
+			// actually >= opt.queueSteadyPolicy, and re-arm after 4 frames if preTotal has not yet advanced.
+			if (ioState.preTotal < 2 && f >= preInjectFrame + 6 && f < mutateDeadlineFrame
+				&& opt.queueSteadyPolicy > 0 && h.renderer->GetFrameQueueSize() >= opt.queueSteadyPolicy
+				&& (ioState.lastDrainedPreTotal != ioState.preTotal
+					|| (ioState.lastDrainFrame >= 0 && f >= ioState.lastDrainFrame + 4)))
 			{
 				ioState.lastDrainedPreTotal = ioState.preTotal;
+				ioState.lastDrainFrame = f;
 				bool drainedSlept = false;
-				for (int iter = 0; iter < 100 && opt.queueSteadyPolicy > 0 && h.renderer->GetFrameQueueSize() >= opt.queueSteadyPolicy; ++iter)
+				for (int iter = 0; iter < 100 && h.renderer->GetFrameQueueSize() >= opt.queueSteadyPolicy; ++iter)
 				{
 					drainedSlept = true;
 					PumpWindowMessages();
