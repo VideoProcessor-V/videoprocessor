@@ -3461,11 +3461,12 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				// - Top-right corner x in [288..320), y in [0..80) (bx = 18..19, by = 0..4 => 2 * 5 = 10 blocks >= levelMinBlocks = 8):
 				//   bin-2 flat-noise anchor (baseCode - 160 -> Y~300 in [256..384), sigmaY = 4.5, zero hfTex, clamped to [64..940]).
 				//   Because I / N_u4 ~ 0.98 >> 0.25, bin 2 populates nlf_t[2] ~ 19.0 on every frame.
-				// - Bin 3 holds 240 - 10 = 230 blocks; 10th-percentile rank = ceil(10 * 230 / 100) = 23rd sorted block (k[22]).
-				//   The 5x5 NMIN shadow of [18..19] x [0..4] spans [16..19] x [0..6] minus [18..19] x [0..4] = 28 - 10 = 18 bin-3 blocks
-				//   (18 / 230 = 7.8% < 10%, 5 full blocks below rank 23). Thus single-frame NLF_s[3] ~ 187 stays high in LiveGs-Off
-				//   (g_off = 0.400), while those 18 shadow blocks (~50+ non-border 8x8 regions/frame) have N_u4 ~ 20, pass skipGuard
-				//   (I / N_u4 ~ 0.95 >> 0.25), and populate nlf_t[3] ~ 19.0 (g_active ~ 0.858, dg ~ +0.458 across ~88.7% of gsRoi).
+				// - Bin 3 holds 240 - 10 = 230 blocks: pre-NMIN LEVEL has quiet ~ 248..272 on all 230 bin-3 blocks; 10th-percentile rank =
+				//   ceil(10 * 230 / 100) = 23rd sorted block (k[22]). The 5x5 NMIN shadow of [18..19] x [0..4] spans [16..19] x [0..6]
+				//   minus [18..19] x [0..4] = 28 - 10 = 18 bin-3 blocks (18 / 230 = 7.8% < 10%, 5 full blocks below rank 23). Thus
+				//   single-frame NLF_s[3] ~ 187 stays high in LiveGs-Off (g_off = 0.400), while post-NMIN shadow leaves N_u4 ~ 21..25 on
+				//   those 18 shadow blocks (~50+ non-border 8x8 regions/frame), which pass skipGuard (I / N_u4 ~ 0.95 >> 0.25) and feed
+				//   nlf_t[3] ~ 19.0 (g_active ~ 0.858, dg ~ +0.458), raising high-N_u4 gsRoi share from 38.5% to 88.7%.
 				const int gsSrcW = 320, gsSrcH = 180;
 				const int gsAnchorX0 = 288;
 				const int gsAnchorY1 = 80;
@@ -3498,7 +3499,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					}
 					// Stamp ground-truth 8-slot pool index marker directly over the active texture at [4+i*12 .. 10+i*12) x [2..6)
 					// (-> [8+i*24 .. 20+i*24) x [4..12) after 2x upscale, strictly outside gsRoi {24, 24, W-24, H-24} and away from [288..320))
-					// with Y=860 (+400 contrast over ~460 background; higher variance never lowers 10th-percentile NLF_s[3], Cb=Cr=512 unchanged)
+					// with Y=860 (+400 contrast over ~460 background; higher variance never lowers 10th-percentile NLF_s[3], BuildGrainAndEdgeFrameP010 chroma with sigmaC = 2.0 left untouched by stamping Y)
 					// so all legs compare the exact same dequeued grainSeq[slot] regardless of startup prime drops.
 					const int sx0 = 4 + i * 12;
 					for (int sy = 2; sy < 6; ++sy)
@@ -3774,9 +3775,10 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				// adaptive_upscale under production defaults (lanczos3 vs catmull_rom, antiring = 0.5, wBase = 1.0, motion = off):
 				// with the top-right corner bin-2 anchor + full-frame sub-Nyquist sigmaY = 4.5 stimulus (w = 1.50 rad/px < pi/2 = 1.5708;
 				// bw = 20, bh = 12 => 240 blocks; corner [18..19] x [0..4] = 10 blocks in bin 2 at Y~300, zero hfTex -> I/N_u4 ~ 0.98
-				// populates nlf_t[2] ~ 19.0; bin 3 holds 230 blocks with 18 shadow blocks = 7.8% < 10% (5 blocks below rank 23), keeping
-				// single-frame NLF_s[3] ~ 187 in LiveGs-Off (g_off = 0.400) while shadow blocks feed nlf_t[3] ~ 19.0 (g_active ~ 0.858,
-				// dg ~ +0.458, Sobel e = 0.000) across ~88.7% of gsRoi).
+				// populates nlf_t[2] ~ 19.0; bin 3 holds 230 blocks with pre-NMIN LEVEL quiet ~ 248..272 on all 230 blocks and 18 post-NMIN
+				// shadow blocks = 7.8% < 10% (5 blocks below rank 23), keeping single-frame NLF_s[3] ~ 187 in LiveGs-Off (g_off = 0.400)
+				// while post-NMIN shadow N_u4 ~ 21..25 on the 18 shadow blocks feeds nlf_t[3] ~ 19.0 (g_active ~ 0.858, dg ~ +0.458,
+				// Sobel e = 0.000), raising high-N_u4 gsRoi share from 38.5% to 88.7%).
 				constexpr double kGrainSepMinMeanAbsCodes10 = 1.0 / 8.0;
 				Assert::IsTrue(gsMinVsOff.maxAbsCode >= 1.0 && gsMinVsOff.meanAbsDelta >= kGrainSepMinMeanAbsCodes10 &&
 					gsFullVsOff.maxAbsCode >= 1.0 && gsFullVsOff.meanAbsDelta >= kGrainSepMinMeanAbsCodes10 &&

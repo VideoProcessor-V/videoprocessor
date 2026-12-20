@@ -1067,6 +1067,7 @@ namespace LookAheadWalkTest
 			std::memset(bufs->Ring(t5.slot), 0x55, bufs->Bytes());
 			VpSkeleton::Header h5{};
 			h5.seq = 5;
+			h5.honoured = ind.StampOf(5);
 			set->LaneHeader(t5) = h5;
 			Assert::IsTrue(set->Publish(t5, 0, ~uint64_t(0)) == VpSkeleton::PublishResult::Published);
 

@@ -4828,7 +4828,7 @@ namespace AnalysisLaneTestsNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(CarriedCpuCacheAndSlotBlocksCarriedResurrectionMatrix)
 		{
-			// Part A: SlotBlocksCarried state & sequence-ordering matrix on a 4-slot ring.
+			// Part A: SlotBlocksCarried / SlotBlocksCarriedWrite state & sequence-ordering matrix on a 4-slot ring (Bug 4A-preserving contract).
 			{
 				constexpr uint16_t kRing = 4u;
 				constexpr uint16_t kLivePool = 2u;
@@ -4843,11 +4843,13 @@ namespace AnalysisLaneTestsNs
 				LaneTicket t0;
 				Assert::IsTrue(set.Claim(0, Provenance::AheadLane, ~uint64_t(0), &t0) == ClaimResult::Claimed);
 				Assert::IsTrue(set.StateOf(0) == SlotState::Claimed);
-				Assert::IsTrue(SlotBlocksCarried(set, 0), L"Claimed slot must block carried resurrection");
+				Assert::IsTrue(SlotBlocksCarried(set, 0), L"Claimed slot must block carried lookup");
+				Assert::IsFalse(SlotBlocksCarriedWrite(set, 0), L"Claimed slot must allow carried write");
 
 				Assert::IsTrue(set.StartWriting(t0));
 				Assert::IsTrue(set.StateOf(0) == SlotState::Writing);
-				Assert::IsTrue(SlotBlocksCarried(set, 0), L"Writing slot must block carried resurrection");
+				Assert::IsTrue(SlotBlocksCarried(set, 0), L"Writing slot must block carried lookup");
+				Assert::IsTrue(SlotBlocksCarriedWrite(set, 0), L"Writing slot must block carried write");
 
 				Assert::IsTrue(set.Publish(t0) == PublishResult::Published);
 				Assert::IsTrue(set.StateOf(0) == SlotState::Published);
@@ -4859,15 +4861,15 @@ namespace AnalysisLaneTestsNs
 
 				Assert::IsTrue(set.Release(0, 0));
 				Assert::IsTrue(set.StateOf(0) == SlotState::Released);
-				Assert::IsTrue(SlotBlocksCarried(set, 0), L"Released slot must block carried resurrection");
+				Assert::IsFalse(SlotBlocksCarried(set, 0), L"Released slot must allow carried lookup (Bug 4A)");
 				Assert::IsFalse(SlotBlocksCarried(set, uint64_t(kRing)), L"older-seq tenant (0 < 4) must not block newer seq 4");
 
-				// Reuse slot 0 with newer seq 4 -> must block stale seq 0 while allowing seq 4 and future seq 8.
+				// Reuse slot 0 with newer seq 4 -> w.seq > mine must allow carried lookup for seq 0 (Bug 4A) while allowing seq 4 and future seq 8.
 				LaneTicket t4;
 				Assert::IsTrue(set.Claim(uint64_t(kRing), Provenance::AheadLane, ~uint64_t(0), &t4) == ClaimResult::Claimed);
 				Assert::IsTrue(set.StartWriting(t4));
 				Assert::IsTrue(set.Publish(t4) == PublishResult::Published);
-				Assert::IsTrue(SlotBlocksCarried(set, 0), L"newer-seq slot (4 > 0) must block stale carried seq 0");
+				Assert::IsFalse(SlotBlocksCarried(set, 0), L"newer-seq slot (4 > 0) must allow carried lookup for seq 0 (Bug 4A)");
 				Assert::IsFalse(SlotBlocksCarried(set, uint64_t(kRing)), L"Published seq 4 itself must stay allowed");
 				Assert::IsFalse(SlotBlocksCarried(set, uint64_t(kRing) * 2u), L"older-seq tenant (4 < 8) must not block seq 8");
 
@@ -4877,11 +4879,13 @@ namespace AnalysisLaneTestsNs
 				Assert::IsTrue(set.StartWriting(t1));
 				Assert::IsTrue(set.Abandon(t1));
 				Assert::IsTrue(set.StateOf(1) == SlotState::Abandoned);
-				Assert::IsTrue(SlotBlocksCarried(set, 1), L"Abandoned slot must block carried resurrection");
+				Assert::IsTrue(SlotBlocksCarried(set, 1), L"Abandoned slot must block carried lookup");
+				Assert::IsTrue(SlotBlocksCarriedWrite(set, 1), L"Abandoned slot must block carried write");
 
 				Assert::IsTrue(set.Seal(1, acceptAll).outcome == SealOutcome::NeedsLive);
 				Assert::IsTrue(set.StateOf(1) == SlotState::Rejected);
-				Assert::IsTrue(SlotBlocksCarried(set, 1), L"Rejected slot must block carried resurrection");
+				Assert::IsTrue(SlotBlocksCarried(set, 1), L"Rejected slot must block carried lookup");
+				Assert::IsTrue(SlotBlocksCarriedWrite(set, 1), L"Rejected slot must block carried write");
 
 				Assert::IsTrue(set.BeginLive(1) >= 0);
 				Header liveHdr;
@@ -4889,17 +4893,24 @@ namespace AnalysisLaneTestsNs
 				Assert::IsTrue(set.StateOf(1) == SlotState::Live);
 				Assert::IsFalse(SlotBlocksCarried(set, 1), L"Live slot must allow carried lookup");
 
-				// Slot 2: RejectedLaneOwned -> ReleasedLaneOwned.
+				// Slot 2: RejectedLaneOwned -> LiveLaneOwned -> ReleasedLaneOwned.
 				LaneTicket t2;
 				Assert::IsTrue(set.Claim(2, Provenance::AheadLane, ~uint64_t(0), &t2) == ClaimResult::Claimed);
 				Assert::IsTrue(set.StartWriting(t2));
 				Assert::IsTrue(set.Seal(2, acceptAll).outcome == SealOutcome::NeedsLive);
 				Assert::IsTrue(set.StateOf(2) == SlotState::RejectedLaneOwned);
-				Assert::IsTrue(SlotBlocksCarried(set, 2), L"RejectedLaneOwned slot must block carried resurrection");
+				Assert::IsTrue(SlotBlocksCarried(set, 2), L"RejectedLaneOwned slot must block carried lookup");
+				Assert::IsTrue(SlotBlocksCarriedWrite(set, 2), L"RejectedLaneOwned slot must block carried write");
+
+				Assert::IsTrue(set.BeginLive(2) >= 0);
+				Header liveLaneHdr;
+				Assert::IsTrue(set.CommitLive(2, liveLaneHdr));
+				Assert::IsTrue(set.StateOf(2) == SlotState::LiveLaneOwned);
+				Assert::IsFalse(SlotBlocksCarried(set, 2), L"LiveLaneOwned slot must allow carried lookup");
 
 				Assert::IsTrue(set.Release(2, 0));
 				Assert::IsTrue(set.StateOf(2) == SlotState::ReleasedLaneOwned);
-				Assert::IsTrue(SlotBlocksCarried(set, 2), L"ReleasedLaneOwned slot must block carried resurrection");
+				Assert::IsFalse(SlotBlocksCarried(set, 2), L"ReleasedLaneOwned slot must allow carried lookup (Bug 4A)");
 			}
 
 			// Part B: CarriedCpuCache::Put / Find stamp, null-indicator, handover, and erase methods.
@@ -5026,25 +5037,52 @@ namespace AnalysisLaneTestsNs
 					L"BindIndicator(nullptr) must clear carried cache so old era bytes cannot resurrect");
 			}
 
-			// Part C3: AnalysisLane::OnFrameDropped(seq)
+			// Part C3: AnalysisLane::OnFrameDropped(seq) (Bug 4A-preserving: erases seq and strictly < seq - h, preserves seq - h).
 			{
 				Rig r(16);
 				Assert::IsTrue(r.Configure(LaneSettings::Mode::On, false) != 0u);
 				const std::shared_ptr<LaneState> st = r.lane.State();
 				Assert::IsNotNull(st.get());
-				const size_t p1Bytes = st->bufs[size_t(st->IndexOf(kP1HalfLuma))]->Bytes();
+				const int p1Idx = st->IndexOf(kP1HalfLuma);
+				Assert::IsTrue(p1Idx >= 0);
+				const size_t p1Bytes = st->bufs[size_t(p1Idx)]->Bytes();
+				const uint64_t p1Lag = uint64_t(st->table->NodeAt(size_t(p1Idx)).history) + st->graph.maxSealLag;
+				Assert::AreEqual(uint64_t(1), p1Lag, L"kP1HalfLuma history window h must be 1 in Rig");
+
+				// Render and retire frames 0 and 1 so nextExpectedRetire == 2 while frames 0 and 1 remain in carried_.
 				r.lane.OnSourceFrame(r.View(0));
 				r.lane.OnRenderStart(0, 4000);
+				r.lane.OnFrameRetired(0, 0);
+				r.lane.OnSourceFrame(r.View(1));
+				r.lane.OnRenderStart(1, 4000);
+				r.lane.OnFrameRetired(1, 0);
+				// Populate unrendered ahead frame 2 in carried_ without advancing PruneCarriedCpu past seq 0.
+				r.lane.OnSourceFrame(r.View(2));
+				Assert::IsTrue(r.lane.RunAheadNow(kP1HalfLuma, 2).kind == AnalysisLane::AheadRun::Ran,
+					L"positive control: RunAheadNow populates unrendered frame 2 before drop");
 				Assert::IsNotNull(r.lane.CarriedCpu()->Find(kP1HalfLuma, 0, p1Bytes, &r.ind).get(),
-					L"positive control: carried cache populated prior to OnFrameDropped");
-				r.lane.OnFrameDropped(0);
+					L"positive control: frame 0 present in carried cache prior to OnFrameDropped(2)");
+				Assert::IsNotNull(r.lane.CarriedCpu()->Find(kP1HalfLuma, 1, p1Bytes, &r.ind).get(),
+					L"positive control: frame 1 present in carried cache prior to OnFrameDropped(2)");
+				Assert::IsNotNull(r.lane.CarriedCpu()->Find(kP1HalfLuma, 2, p1Bytes, &r.ind).get(),
+					L"positive control: frame 2 present in carried cache prior to OnFrameDropped(2)");
+
+				r.lane.OnFrameDropped(2);
+				Assert::IsNull(r.lane.CarriedCpu()->Find(kP1HalfLuma, 2, p1Bytes, &r.ind).get(),
+					L"OnFrameDropped(2) must erase dropped frame 2 from carried cache");
+				Assert::IsTrue(r.lane.ReadOf(kP1HalfLuma, 2).state == AnalysisLane::ProductRead::None,
+					L"OnFrameDropped(2) must prevent stale carried resurrection for frame 2");
 				Assert::IsNull(r.lane.CarriedCpu()->Find(kP1HalfLuma, 0, p1Bytes, &r.ind).get(),
-					L"OnFrameDropped must erase dropped frame from carried cache");
+					L"OnFrameDropped(2) must erase seq < 2 - h (frame 0) from carried cache");
 				Assert::IsTrue(r.lane.ReadOf(kP1HalfLuma, 0).state == AnalysisLane::ProductRead::None,
-					L"OnFrameDropped must prevent stale carried resurrection via ReadOf");
+					L"OnFrameDropped(2) must prevent stale carried resurrection for frame 0");
+				Assert::IsNotNull(r.lane.CarriedCpu()->Find(kP1HalfLuma, 1, p1Bytes, &r.ind).get(),
+					L"OnFrameDropped(2) must preserve seq - h (frame 1) in carried cache for Bug 4A");
+				Assert::IsTrue(r.lane.ReadOf(kP1HalfLuma, 1).state == AnalysisLane::ProductRead::Live,
+					L"frame 1 must remain readable from carried cache after OnFrameDropped(2)");
 			}
 
-			// Part C4: AnalysisLane::OnFrameRetired(seq, 0)
+			// Part C4: AnalysisLane::OnFrameRetired(seq, 0) preserves seq - h for Bug 4A; OnRenderStart prunes older frames.
 			{
 				Rig r(32);
 				Assert::IsTrue(r.Configure(LaneSettings::Mode::On, false) != 0u);
@@ -5063,10 +5101,23 @@ namespace AnalysisLaneTestsNs
 				Assert::IsTrue(r.lane.ReadOf(kP1HalfLuma, 0).state == AnalysisLane::ProductRead::Live,
 					L"positive control: frame 0 readable prior to retire");
 				r.lane.OnFrameRetired(p1Lag, 0);
+				Assert::IsNotNull(r.lane.CarriedCpu()->Find(kP1HalfLuma, 0, p1Bytes, &r.ind).get(),
+					L"OnFrameRetired must preserve seq - h (frame 0) in carried cache for Bug 4A");
+				Assert::IsTrue(r.lane.ReadOf(kP1HalfLuma, 0).state == AnalysisLane::ProductRead::Live,
+					L"frame 0 must remain readable from carried cache after OnFrameRetired(p1Lag, 0)");
+
+				// Advance past the history window via OnRenderStart: PruneCarriedCpu evicts frame 0 while retaining p1Lag.
+				const uint64_t keep = (std::max)(p1Lag, uint64_t(1u));
+				for (uint64_t s = p1Lag + 1u; s <= keep + 1u; ++s) {
+					r.lane.OnSourceFrame(r.View(s));
+					r.lane.OnRenderStart(s, 4000);
+				}
 				Assert::IsNull(r.lane.CarriedCpu()->Find(kP1HalfLuma, 0, p1Bytes, &r.ind).get(),
-					L"OnFrameRetired must erase retired frame from carried cache");
+					L"OnRenderStart past the history window must prune frame 0 from carried cache");
 				Assert::IsTrue(r.lane.ReadOf(kP1HalfLuma, 0).state == AnalysisLane::ProductRead::None,
-					L"OnFrameRetired must prevent stale carried resurrection via ReadOf");
+					L"pruned frame 0 must not resurrect via ReadOf");
+				Assert::IsNotNull(r.lane.CarriedCpu()->Find(kP1HalfLuma, p1Lag, p1Bytes, &r.ind).get(),
+					L"OnRenderStart must keep frame p1Lag inside the history window");
 			}
 
 			// Part C5: Regulator-drop on a sheddable T1 CPU product clears carried cache & blocks ReadOf / ReadAndPinOf.
@@ -5148,18 +5199,42 @@ namespace AnalysisLaneTestsNs
 				sf.strideSamples = kW;
 				lane.OnSourceFrame(sf);
 				lane.OnRenderStart(0, 4000);
-				Assert::IsNotNull(lane.CarriedCpu()->Find(kP5MonitorTiles, 0, p5Bytes, &ind).get(),
-					L"positive control: carried cache populated for kP5MonitorTiles before regulator drop");
+
+				// Populate carried_ for UNSEALED frame 1 while slot 1 in SlotSet remains Empty so ReadOf / ReadAndPinOf serve from carried_.
+				std::vector<uint16_t> luma1(size_t(kW) * kH, 0x3100u);
+				SourceFrameView sf1 = sf;
+				sf1.seq = 1;
+				sf1.luma = luma1.data();
+				lane.OnSourceFrame(sf1);
+				Assert::IsTrue(lane.RunAheadNow(kP1HalfLuma, 1).kind == AnalysisLane::AheadRun::Ran,
+					L"positive control: RunAheadNow publishes kP1HalfLuma for unsealed frame 1");
+				const AnalysisLane::PinnedProductRead p1Pin = lane.ReadAndPinOf(kP1HalfLuma, 1);
+				Assert::IsTrue(p1Pin.read.cpu != nullptr && p1Pin.read.cpuBytes > 0u,
+					L"positive control: published kP1HalfLuma bytes readable for frame 1");
+				std::vector<uint8_t> p5Out(p5Bytes, 0);
+				const AnalysisLane::InputResolver p1InputOf = [&p1Pin](ProductId pid, uint64_t aseq, size_t needBytes) -> const uint8_t* {
+					return (pid == kP1HalfLuma && aseq == 1u && needBytes == p1Pin.read.cpuBytes) ? p1Pin.read.cpu : nullptr;
+				};
+				Assert::IsTrue(lane.ComputeCpuOwnerForm(kP5MonitorTiles, 1, p5Out.data(), p5Out.size(), p1InputOf),
+					L"positive control: ComputeCpuOwnerForm populates carried cache for unsealed frame 1");
+				Assert::IsTrue(st->table->At(size_t(st->IndexOf(kP5MonitorTiles))).StateOf(1) == SlotState::Empty,
+					L"positive control: kP5MonitorTiles slot 1 remains Empty so reads must resolve via carried cache");
+				Assert::IsNotNull(lane.CarriedCpu()->Find(kP5MonitorTiles, 1, p5Bytes, &ind).get(),
+					L"positive control: carried cache populated for kP5MonitorTiles frame 1 before regulator drop");
+				Assert::IsTrue(lane.ReadOf(kP5MonitorTiles, 1).state == AnalysisLane::ProductRead::Live,
+					L"positive control: ReadOf resolves unsealed carried kP5MonitorTiles frame 1 before regulator drop");
+				Assert::IsTrue(lane.ReadAndPinOf(kP5MonitorTiles, 1).read.state == AnalysisLane::ProductRead::Live,
+					L"positive control: ReadAndPinOf resolves unsealed carried kP5MonitorTiles frame 1 before regulator drop");
 
 				for (uint64_t i = 0; i < 100u; ++i)
 					lane.OnFrameTiming(1000u + i, -5.0, 1.0, true);
 				Assert::IsTrue(lane.GetRegulator().StateOf(kP5MonitorTiles) == ProductState::Dropped
 					&& lane.RegulatorDropped(kP5MonitorTiles), L"regulator must drop sheddable T1 CPU product");
-				Assert::IsNull(lane.CarriedCpu()->Find(kP5MonitorTiles, 0, p5Bytes, &ind).get(),
+				Assert::IsNull(lane.CarriedCpu()->Find(kP5MonitorTiles, 1, p5Bytes, &ind).get(),
 					L"regulator drop must erase product from carried cache");
-				Assert::IsTrue(lane.ReadOf(kP5MonitorTiles, 0).state == AnalysisLane::ProductRead::None,
+				Assert::IsTrue(lane.ReadOf(kP5MonitorTiles, 1).state == AnalysisLane::ProductRead::None,
 					L"regulator drop must prevent carried resurrection in ReadOf");
-				Assert::IsTrue(lane.ReadAndPinOf(kP5MonitorTiles, 0).read.state == AnalysisLane::ProductRead::None,
+				Assert::IsTrue(lane.ReadAndPinOf(kP5MonitorTiles, 1).read.state == AnalysisLane::ProductRead::None,
 					L"regulator drop must prevent carried resurrection in ReadAndPinOf");
 			}
 		}
@@ -5284,7 +5359,7 @@ namespace AnalysisLaneTestsNs
 			constexpr uint64_t kPhasedFrames = 32u;
 			constexpr uint64_t kNoSeq = ~uint64_t(0);
 
-			std::vector<uint16_t> store(size_t(kFrames) * kW * kH);
+			std::vector<uint16_t> store(size_t(kFrames + 1u) * kW * kH);
 			uint32_t rng = 0x51A7BEEFu;
 			for (size_t i = 0; i < store.size(); ++i) {
 				rng = rng * 1664525u + 1013904223u;
@@ -5300,7 +5375,7 @@ namespace AnalysisLaneTestsNs
 				return v;
 			};
 
-			std::array<std::atomic<uint32_t>, size_t(kFrames)> computeCounts;
+			std::array<std::atomic<uint32_t>, size_t(kFrames + 1u)> computeCounts;
 			for (size_t i = 0; i < computeCounts.size(); ++i)
 				computeCounts[i].store(0u, std::memory_order_relaxed);
 
@@ -5310,6 +5385,7 @@ namespace AnalysisLaneTestsNs
 			bool holdWorker = true;
 			bool workerPaused = false;
 			uint64_t inClaimedSeq = kNoSeq;
+			uint64_t renderSawClaimedSeq = kNoSeq;
 			uint64_t inWritingSeq = kNoSeq;
 			uint64_t renderSawWritingSeq = kNoSeq;
 			uint64_t renderComputedSeq = kNoSeq;
@@ -5340,9 +5416,9 @@ namespace AnalysisLaneTestsNs
 				ChunkResult RunChunk(const LaneJobContext& job, uint32_t) override
 				{
 					if (chunk_ == 0u) {
-						if (job.seq < phased_ && (job.seq % 4u) == 2u) {
+						if (job.seq <= phased_ && (job.seq % 4u) == 2u) {
 							std::unique_lock<std::mutex> lk(mtx_);
-							cv_.wait_for(lk, std::chrono::milliseconds(5), [&]() {
+							cv_.wait_for(lk, std::chrono::milliseconds(50), [&]() {
 								return stop_ || (sawWritingSeq_ != ~uint64_t(0) && sawWritingSeq_ >= job.seq);
 							});
 						}
@@ -5387,14 +5463,15 @@ namespace AnalysisLaneTestsNs
 				});
 			// Hold worker inside PrepareJob (Phase::Claimed) briefly on phased Claimed frames without risking deadlock.
 			lane.SetWorkerAdopt([&](ProductId id, uint64_t seq, uint8_t*, size_t) -> bool {
-				if (id == kP1HalfLuma && seq < kPhasedFrames && (seq % 4u) == 1u) {
-					claimedHits.fetch_add(1u, std::memory_order_relaxed);
+				if (id == kP1HalfLuma && seq <= kPhasedFrames && (seq % 4u) == 1u) {
 					std::unique_lock<std::mutex> lk(syncMtx);
 					inClaimedSeq = seq;
 					syncCv.notify_all();
-					syncCv.wait_for(lk, std::chrono::milliseconds(5), [&]() {
+					const bool wokeByRender = syncCv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
 						return stop || renderComputedSeq == seq;
 					});
+					if (wokeByRender && !stop && renderSawClaimedSeq == seq)
+						claimedHits.fetch_add(1u, std::memory_order_relaxed);
 				}
 				return false;
 			});
@@ -5417,6 +5494,11 @@ namespace AnalysisLaneTestsNs
 			Assert::IsTrue(p1Idx >= 0);
 			SlotSet& set = st->table->At(size_t(p1Idx));
 			const size_t halfBytes = st->bufs[size_t(p1Idx)]->Bytes();
+
+			// Prime frame 0 so haveRenderSeq_ is true before starting the worker thread and concurrent frames 1..kFrames.
+			lane.OnSourceFrame(viewOf(0));
+			lane.OnRenderStart(0, 4000);
+			lane.OnFrameRetired(0, 0);
 
 			lane.SetWorkersRunning(true);
 			std::thread worker([&]() {
@@ -5463,28 +5545,30 @@ namespace AnalysisLaneTestsNs
 			std::vector<uint8_t> out(halfBytes, 0);
 			std::vector<uint8_t> expected(halfBytes, 0);
 
-			for (uint64_t s = 0; s < kFrames; ++s) {
+			for (uint64_t s = 1; s <= kFrames; ++s) {
 				const SourceFrameView sf = viewOf(s);
 				Assert::IsTrue(VpLaneProducts::ComputeHalfLuma(sf, expected.data(), expected.size()));
 
-				if (s < kPhasedFrames && (s % 4u) == 0u) {
+				if (s <= kPhasedFrames && (s % 4u) == 0u) {
 					// Idle: keep worker paused outside StepWorker while ComputeCpuOwnerForm runs first.
+					bool workerIdlePaused = false;
 					{
 						std::unique_lock<std::mutex> lk(syncMtx);
 						holdWorker = true;
-						syncCv.wait_for(lk, std::chrono::milliseconds(50), [&]() { return workerPaused; });
+						workerIdlePaused = syncCv.wait_for(lk, std::chrono::milliseconds(50), [&]() { return workerPaused; });
 					}
 					lane.OnSourceFrame(sf);
 					Assert::IsTrue(lane.ComputeCpuOwnerForm(kP1HalfLuma, s, out.data(), out.size()),
 						L"Idle phase ComputeCpuOwnerForm must succeed");
 					Assert::IsTrue(out == expected, L"Idle phase output must be bit-exact");
-					++idleHits;
+					if (workerIdlePaused)
+						++idleHits;
 					{
 						std::lock_guard<std::mutex> lk(syncMtx);
 						holdWorker = false;
 					}
 					syncCv.notify_all();
-				} else if (s < kPhasedFrames && (s % 4u) == 1u) {
+				} else if (s <= kPhasedFrames && (s % 4u) == 1u) {
 					// Claimed: worker enters PrepareJob and pauses briefly inside workerAdopt_ (Phase::Claimed).
 					{
 						std::lock_guard<std::mutex> lk(syncMtx);
@@ -5494,12 +5578,13 @@ namespace AnalysisLaneTestsNs
 					lane.OnSourceFrame(sf);
 					{
 						std::unique_lock<std::mutex> lk(syncMtx);
-						syncCv.wait_for(lk, std::chrono::milliseconds(50), [&]() { return inClaimedSeq == s; });
+						if (syncCv.wait_for(lk, std::chrono::milliseconds(50), [&]() { return inClaimedSeq == s; }))
+							renderSawClaimedSeq = s;
 					}
 					Assert::IsTrue(lane.ComputeCpuOwnerForm(kP1HalfLuma, s, out.data(), out.size()),
 						L"Claimed phase ComputeCpuOwnerForm must succeed");
 					Assert::IsTrue(out == expected, L"Claimed phase output must be bit-exact");
-				} else if (s < kPhasedFrames && (s % 4u) == 2u) {
+				} else if (s <= kPhasedFrames && (s % 4u) == 2u) {
 					// Writing: wait until worker enters Begin, release chunk 1 wait, then invoke ComputeCpuOwnerForm.
 					{
 						std::lock_guard<std::mutex> lk(syncMtx);
@@ -5518,7 +5603,7 @@ namespace AnalysisLaneTestsNs
 					Assert::IsTrue(lane.ComputeCpuOwnerForm(kP1HalfLuma, s, out.data(), out.size()),
 						L"Writing phase ComputeCpuOwnerForm must succeed");
 					Assert::IsTrue(out == expected, L"Writing phase output must be bit-exact");
-				} else if (s < kPhasedFrames && (s % 4u) == 3u) {
+				} else if (s <= kPhasedFrames && (s % 4u) == 3u) {
 					// Published: let worker publish before calling ComputeCpuOwnerForm.
 					{
 						std::lock_guard<std::mutex> lk(syncMtx);
@@ -5561,9 +5646,11 @@ namespace AnalysisLaneTestsNs
 			Assert::IsTrue(writingHits > 0u, L"Writing timing phase must be exercised");
 			Assert::IsTrue(publishedHits > 0u, L"Published timing phase must be exercised");
 
+			Assert::AreEqual(uint32_t(1), computeCounts[0].load(std::memory_order_acquire),
+				L"primed frame 0 must be computed exactly once");
 			uint64_t duplicateFrames = 0u;
 			uint64_t missingFrames = 0u;
-			for (uint64_t s = 0; s < kFrames; ++s) {
+			for (uint64_t s = 1; s <= kFrames; ++s) {
 				const uint32_t c = computeCounts[size_t(s)].load(std::memory_order_acquire);
 				if (c > 1u)
 					++duplicateFrames;
@@ -5649,12 +5736,24 @@ namespace AnalysisLaneTestsNs
 				bool failP4Live = false;
 				constexpr uint8_t kFullTag = 0x55u;
 				constexpr uint8_t kMissingTag = 0xAAu;
+				constexpr uint8_t kLiveP1Tag = 0x77u;
+				constexpr uint8_t kReplacedP4Tag = 0x33u;
+				r.lane.RegisterCpuLiveCompute(kP1HalfLuma,
+					[](const Node&, const SourceFrameView* v, const std::array<const uint8_t*, kMaxInputs>&, uint8_t* dst, size_t n) {
+						if (v == nullptr || n == 0u)
+							return false;
+						std::fill_n(dst, n, uint8_t(0x11u));
+						return true;
+					});
 				r.lane.RegisterCpuLiveCompute(kP4SourceStats,
-					[&failP4Live, kFullTag, kMissingTag](const Node&, const SourceFrameView*,
+					[&failP4Live, kFullTag, kMissingTag, kLiveP1Tag, kReplacedP4Tag](const Node&, const SourceFrameView*,
 						const std::array<const uint8_t*, kMaxInputs>& in, uint8_t* dst, size_t n) {
 						if (failP4Live || n == 0u)
 							return false;
-						std::fill_n(dst, n, in[0] != nullptr ? kFullTag : kMissingTag);
+						const uint8_t tag = (in[0] == nullptr)
+							? kMissingTag
+							: (in[0][0] == kLiveP1Tag ? kReplacedP4Tag : kFullTag);
+						std::fill_n(dst, n, tag);
 						return true;
 					});
 				Assert::IsTrue(r.Configure(LaneSettings::Mode::On, false) != 0u);
@@ -5664,11 +5763,13 @@ namespace AnalysisLaneTestsNs
 				const int p4Idx = st->IndexOf(kP4SourceStats);
 				Assert::IsTrue(p1Idx >= 0 && p4Idx >= 0);
 				SlotSet& p1Set = st->table->At(size_t(p1Idx));
+				const size_t p1Bytes = st->bufs[size_t(p1Idx)]->Bytes();
 				const size_t p4Bytes = st->bufs[size_t(p4Idx)]->Bytes();
 
 				for (uint64_t s = 0; s < 4u; ++s)
 					r.lane.OnSourceFrame(r.View(s));
 				r.lane.OnRenderStart(0, 4000);
+				r.lane.OnFrameRetired(0, 0);
 
 				// Frame 1: pre-seal RunAheadNow caches kFullTag in carried_ under unchanged Indicator stamp;
 				// discarding P1(1) yields SealReason::AncestorGone + missing != 0 at seal time.
@@ -5690,6 +5791,7 @@ namespace AnalysisLaneTestsNs
 					L"LiveFillOf must compute missing-input form rather than resurrecting carried kFullTag");
 				Assert::IsNull(r.lane.CarriedCpu()->Find(kP4SourceStats, 1, p4Bytes, &r.ind).get(),
 					L"LiveFillOf must erase stale pre-seal carried_ entry when missing != 0 (even with unchanged Indicator stamp)");
+				r.lane.OnFrameRetired(1, 0);
 
 				// Frame 2: StampMismatch (Invalid) with live fill failing must neither resurrect nor leave stale carried_ entry.
 				Assert::IsTrue(r.lane.RunAheadNow(kP4SourceStats, 2).kind == AnalysisLane::AheadRun::Ran,
@@ -5709,6 +5811,41 @@ namespace AnalysisLaneTestsNs
 					L"stale carried_ entry must not survive StampMismatch");
 				Assert::IsTrue(r.lane.ReadOf(kP4SourceStats, 2).state == AnalysisLane::ProductRead::None,
 					L"ReadOf must return None rather than resurrecting stale carried_ entry on StampMismatch");
+				r.lane.OnFrameRetired(2, 0);
+
+				// Frame 3: AncestorReplaced with missing == 0 and unchanged Indicator stamp must recompute P4 from new live P1 bytes.
+				failP4Live = false;
+				Assert::IsTrue(r.lane.RunAheadNow(kP4SourceStats, 3).kind == AnalysisLane::AheadRun::Ran,
+					L"positive control: RunAheadNow populated P4(3)");
+				const std::shared_ptr<const std::vector<uint8_t>> pre3 = r.lane.CarriedCpu()->Find(kP4SourceStats, 3, p4Bytes, &r.ind);
+				Assert::IsTrue(pre3 && (*pre3)[0] == kFullTag,
+					L"positive control: pre-seal carried cache holds kFullTag for P4(3)");
+				const VpIndicator::Stamp stampBefore3 = r.ind.StampOf(3);
+				Assert::IsTrue(p1Set.Seal(3, [](const Header&) { return SealReason::StampMismatch; }).outcome == SealOutcome::NeedsLive,
+					L"reject published P1(3) so it can be replaced by live-filled bytes");
+				const int p1Live3 = p1Set.BeginLive(3);
+				Assert::IsTrue(p1Live3 >= 0, L"acquire live buffer for P1(3)");
+				std::fill_n(st->bufs[size_t(p1Idx)]->Live(size_t(p1Live3)), p1Bytes, kLiveP1Tag);
+				Header p1LiveHdr3;
+				p1LiveHdr3.reads = st->graph.nodes[size_t(p1Idx)].reads;
+				p1LiveHdr3.honoured = stampBefore3;
+				p1LiveHdr3.prov = Provenance::LiveRender;
+				Assert::IsTrue(p1Set.CommitLive(3, p1LiveHdr3), L"commit live-filled P1(3) with kLiveP1Tag");
+				Assert::IsTrue(VpIndicator::SameFor(stampBefore3, r.ind.StampOf(3), st->graph.nodes[size_t(p4Idx)].reads),
+					L"Indicator stamp must remain unchanged for AncestorReplaced subcase");
+
+				const std::vector<ProductFrameResult> res3 = r.lane.OnRenderStart(3, 4000);
+				const ProductFrameResult& p4r3 = Rig::Res(res3, kP4SourceStats);
+				Assert::IsTrue(p4r3.seal.reason == SealReason::AncestorReplaced,
+					L"replaced P1(3) cgen must reject P4(3) seal with AncestorReplaced");
+				Assert::IsTrue(p4r3.missingInputs == 0u && p4r3.liveFilled,
+					L"P4(3) must live-fill with missing == 0 from replaced P1(3)");
+				const AnalysisLane::ProductRead read3 = r.lane.ReadOf(kP4SourceStats, 3);
+				Assert::IsTrue(read3.cpu != nullptr && read3.cpu[0] == kReplacedP4Tag,
+					L"LiveFillOf must recompute P4(3) from kLiveP1Tag rather than resurrecting carried kFullTag");
+				const std::shared_ptr<const std::vector<uint8_t>> post3 = r.lane.CarriedCpu()->Find(kP4SourceStats, 3, p4Bytes, &r.ind);
+				Assert::IsTrue(post3 && (*post3)[0] == kReplacedP4Tag,
+					L"carried cache must hold recomputed kReplacedP4Tag rather than stale kFullTag after AncestorReplaced");
 			}
 		}
 	};
