@@ -956,7 +956,9 @@ namespace SoakInvariants
 				int yCode = 300;
 				if (y < splitY)
 				{
-					const int stepIdx = (x / bandWidthPx) % 64;
+					const int raw = x / bandWidthPx;
+					const int cycle = raw % 126;
+					const int stepIdx = (cycle <= 63) ? cycle : (126 - cycle);
 					yCode = 240 + stepIdx * 2;
 				}
 				else
@@ -975,7 +977,9 @@ namespace SoakInvariants
 				int cb = 512, cr = 512;
 				if (py < splitY)
 				{
-					const int stepIdx = (px / bandWidthPx) % 64;
+					const int raw = px / bandWidthPx;
+					const int cycle = raw % 126;
+					const int stepIdx = (cycle <= 63) ? cycle : (126 - cycle);
 					cb = 460 + stepIdx * 2;
 					cr = 564 - stepIdx * 2;
 				}

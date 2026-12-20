@@ -3409,12 +3409,22 @@ namespace VirtualHdmiChaosSoakV2Test
 				// bounded VRAM-settle poll (50 ms cadence, <= 400 ms cap) so legA starts with GPU awake in P0.
 				const auto warmDrainDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
 				double prevWarmVramMiB = env.nvMon.QueryLocalVramMiB(true);
+				int flatWarmVramCount = 0;
 				while (prevWarmVramMiB > 64.0 && std::chrono::steady_clock::now() < warmDrainDeadline)
 				{
 					Sleep(50);
 					const double curWarmVramMiB = env.nvMon.QueryLocalVramMiB(true);
-					if (std::fabs(curWarmVramMiB - prevWarmVramMiB) <= 1.0)
+					if (curWarmVramMiB <= 64.0)
 						break;
+					if (std::fabs(curWarmVramMiB - prevWarmVramMiB) <= 1.0)
+					{
+						if (++flatWarmVramCount >= 2)
+							break;
+					}
+					else
+					{
+						flatWarmVramCount = 0;
+					}
 					prevWarmVramMiB = curWarmVramMiB;
 				}
 			}
@@ -3439,7 +3449,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.allowOccludedOffscreen = true;
 			opt4k.captureAtFrames = { 48 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
 			opt4k.memorySampleStride = 4;
-			opt4k.latencySampleStride = 6; // 6 * 60 ms = 360 ms > 326.7 ms worst-case 4 Hz latency gauge inter-tick spacing
+			opt4k.latencySampleStride = 6; // 6 * 60 ms = 360 ms ExitLatencyMs() per-submitted-frame sampling (matches Endurance 4K)
 
 			SameSourceSeqReuseHandshakeState legAReuseState;
 			LiveTransitionProgressTracker legAProgress(/*transitionFrameIdx=*/34);

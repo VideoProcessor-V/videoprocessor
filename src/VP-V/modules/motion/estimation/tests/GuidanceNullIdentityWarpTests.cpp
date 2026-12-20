@@ -3448,5 +3448,156 @@ namespace VideoProcessorTest
 
 			AssertCleanLibplaceboLog(log, "LetterboxSearchSeedRespectsPictureAreaAndSettingsChangeInvalidatesCamera");
 		}
+
+		// RECIPROCAL_SAD + OF_TRUST regression and negative control:
+		//   1. On a flat-band moving vertical edge where f.w = 0.0 (OF_TRUST penalty inflates decision_ > tolerance),
+		//      RECIPROCAL_SAD gates on raw photoGood_ (f.z <= tolerance + extra_) and rescues trust == 1.0 when
+		//      reciprocal SAD passes (eBack_ <= tolerance, eBack_ < g.z if bwdBad_, eZero_ > tolerance).
+		//   2. Negative control: on a matched opposing vertical occluder (f = (0, +8), g = (0, +8) with
+		//      g.z <= tolerance on periodic horizontal stripes where eBack_ <= tolerance and eZero_ > tolerance),
+		//      bwdApertureOrBad_ must be FALSE so trust == 0.0 (no vacuous 0 + 0 <= consistency certification).
+		BEGIN_TEST_METHOD_ATTRIBUTE(ReciprocalSadRescuesFlatBandOfTrustPenaltyAndRejectsMatchedOpposingOccluder)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ReciprocalSadRescuesFlatBandOfTrustPenaltyAndRejectsMatchedOpposingOccluder)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			ScopedPlLogCapture logGuard(fixture, &log);
+			pl_gpu gpu = fixture.Gpu();
+
+			constexpr int kTestW = 256, kTestH = 128;
+			constexpr int kHalfW = kTestW / 2, kHalfH = kTestH / 2;
+			constexpr int kGridW = (kHalfW + 3) / 4, kGridH = (kHalfH + 3) / 4;
+			constexpr int kCells = kGridW * kGridH;
+
+			auto makeSettings = []() {
+				Dejudder::Settings s = DejudderTestSettings();
+				s.opticalFlow = true;
+				s.opticalFlowFbCheck = true;
+				s.opticalFlowCostTrust = false;
+				s.opticalFlowGlobal = false;
+				s.estCandidates = false;
+				s.blockTaper = false;
+				s.estQpel = false;
+				s.vectorSmooth = false;
+				s.verifyPixels = false;
+				s.estStillZero = false;
+				s.estSplit = false;
+				s.holdHysteresis = false;
+				s.textureTolerance = 0.0f;
+				s.matchTolerance = 3.0f;
+				s.consistencyPixels = 1.0f;
+				s.pictureArea = false;
+				s.globalPrior = false;
+				s.lowRes = false;
+				s.generalRates = false;
+				s.referenceHeight = 0.0f;
+				s.hostReadable = true;
+				return s;
+			};
+
+			auto makeFlow = [kHalfW, kHalfH, kGridW, kGridH, kCells](int16_t fx, int16_t fy, int16_t bx, int16_t by) {
+				auto flow = std::make_shared<MotionAhead::Flow>();
+				flow->halfW = kHalfW;
+				flow->halfH = kHalfH;
+				flow->gridW = kGridW;
+				flow->gridH = kGridH;
+				flow->forward.assign(static_cast<size_t>(kCells) * 2u, 0);
+				flow->backward.assign(static_cast<size_t>(kCells) * 2u, 0);
+				flow->forwardCost.assign(static_cast<size_t>(kCells), 10u);
+				flow->backwardCost.assign(static_cast<size_t>(kCells), 10u);
+				for (int i = 0; i < kCells; ++i)
+				{
+					flow->forward[static_cast<size_t>(i) * 2u] = fx;
+					flow->forward[static_cast<size_t>(i) * 2u + 1u] = fy;
+					flow->backward[static_cast<size_t>(i) * 2u] = bx;
+					flow->backward[static_cast<size_t>(i) * 2u + 1u] = by;
+				}
+				MotionAhead::FlowExtras(*flow);
+				return flow;
+			};
+
+			const Dejudder::Settings settings = makeSettings();
+
+			// 1. Flat-band moving vertical edge (half-res edge x=66 -> x=74, +8.0 half-res px) with bwd collapsed to (0, 0).
+			//    fbError from FlowExtras is 8.0 >= 2 * consistencyPixels, so f.w == 0.0 (OF_TRUST penalty active).
+			{
+				const DejudderFrame fa = MakeDejudderFrame(kTestW, kTestH,
+					[](int x, int) -> uint16_t { return (x < 132) ? uint16_t(16384) : uint16_t(49152); },
+					[](int, int, int) -> uint16_t { return uint16_t(32768); });
+				const DejudderFrame fb = MakeDejudderFrame(kTestW, kTestH,
+					[](int x, int) -> uint16_t { return (x < 148) ? uint16_t(16384) : uint16_t(49152); },
+					[](int, int, int) -> uint16_t { return uint16_t(32768); });
+				DejudderGpuPlanes a, b;
+				UploadDejudderFrame(gpu, fa, a);
+				UploadDejudderFrame(gpu, fb, b);
+
+				Dejudder::MotionWarp warp(fixture.Log(), gpu, settings);
+				warp.SetExternalFlow(makeFlow(static_cast<int16_t>(8 * 32), 0, 0, 0));
+				Assert::IsTrue(warp.Estimate(a.planes, b.planes), L"flat-band moving edge Estimate failed");
+				pl_gpu_finish(gpu);
+				Assert::IsTrue(warp.OpticalFlowUsed(), L"external flow must drive Forward/Backward directly");
+
+				const DejudderField field = DownloadField(gpu, warp);
+				const DejudderField fwd = DownloadField(gpu, warp, warp.Forward());
+				const DejudderField bwd = DownloadField(gpu, warp, warp.Backward());
+				const size_t idxF = (static_cast<size_t>(4) * static_cast<size_t>(fwd.blocksX) + 8u) * 4u;
+				const size_t idxB = (static_cast<size_t>(4) * static_cast<size_t>(bwd.blocksX) + 9u) * 4u;
+				Assert::AreEqual(8.0f, fwd.texels[idxF], 0.05f, L"precondition: f.x == +8.0");
+				Assert::AreEqual(0.0f, fwd.texels[idxF + 1u], 0.05f, L"precondition: f.y == 0.0");
+				Assert::IsTrue(fwd.texels[idxF + 2u] <= settings.matchTolerance,
+					L"precondition: raw photometric f.z <= matchTolerance (photoGood_ holds)");
+				Assert::AreEqual(0.0f, fwd.texels[idxF + 3u], 1e-4f,
+					L"precondition: f.w == 0.0 so OF_TRUST penalty is active");
+				Assert::AreEqual(0.0f, bwd.texels[idxB], 0.05f, L"precondition: g.x == 0.0 at landed block (9, 4)");
+				Assert::AreEqual(0.0f, bwd.texels[idxB + 1u], 0.05f, L"precondition: g.y == 0.0 at landed block (9, 4)");
+				Assert::IsTrue(field.trusted(8, 4),
+					L"RECIPROCAL_SAD must rescue trust == 1.0 when photoGood_ holds despite f.w == 0.0 OF_TRUST penalty");
+			}
+
+			// 2. Negative control: matched opposing vertical occluder on period-16 half-res horizontal stripes shifted by +8.
+			//    f = (0, +8) at b = (8, 3) lands on bt = (8, 4) where g = (0, +8) has g.z <= tolerance, eBack_ <= tolerance,
+			//    and eZero_ >> tolerance. Only bwdApertureOrBad_ == false prevents vacuous 0 + 0 <= consistency certification.
+			{
+				const DejudderFrame fa = MakeDejudderFrame(kTestW, kTestH,
+					[](int, int y) -> uint16_t { return ((y % 32) < 16) ? uint16_t(16384) : uint16_t(49152); },
+					[](int, int, int) -> uint16_t { return uint16_t(32768); });
+				const DejudderFrame fb = MakeDejudderFrame(kTestW, kTestH,
+					[](int, int y) -> uint16_t { return (((y + 16) % 32) < 16) ? uint16_t(16384) : uint16_t(49152); },
+					[](int, int, int) -> uint16_t { return uint16_t(32768); });
+				DejudderGpuPlanes a, b;
+				UploadDejudderFrame(gpu, fa, a);
+				UploadDejudderFrame(gpu, fb, b);
+
+				auto flowNeg = makeFlow(0, static_cast<int16_t>(8 * 32), 0, static_cast<int16_t>(8 * 32));
+				flowNeg->fbError.assign(static_cast<size_t>(kCells), 0.0f);   // keep f.w == 1.0 so good == true independently
+
+				Dejudder::MotionWarp warp(fixture.Log(), gpu, settings);
+				warp.SetExternalFlow(flowNeg);
+				Assert::IsTrue(warp.Estimate(a.planes, b.planes), L"opposing vertical occluder Estimate failed");
+				pl_gpu_finish(gpu);
+				Assert::IsTrue(warp.OpticalFlowUsed(), L"external flow must drive Forward/Backward directly");
+
+				const DejudderField field = DownloadField(gpu, warp);
+				const DejudderField fwd = DownloadField(gpu, warp, warp.Forward());
+				const DejudderField bwd = DownloadField(gpu, warp, warp.Backward());
+				const size_t idxF = (static_cast<size_t>(3) * static_cast<size_t>(fwd.blocksX) + 8u) * 4u;
+				const size_t idxB = (static_cast<size_t>(4) * static_cast<size_t>(bwd.blocksX) + 8u) * 4u;
+				Assert::AreEqual(0.0f, fwd.texels[idxF], 0.05f, L"precondition: f.x == 0.0");
+				Assert::AreEqual(8.0f, fwd.texels[idxF + 1u], 0.05f, L"precondition: f.y == +8.0");
+				Assert::IsTrue(fwd.texels[idxF + 2u] <= settings.matchTolerance, L"precondition: f.z <= tolerance");
+				Assert::AreEqual(1.0f, fwd.texels[idxF + 3u], 1e-4f, L"precondition: f.w == 1.0 (good == true)");
+				Assert::AreEqual(0.0f, bwd.texels[idxB], 0.05f, L"precondition: g.x == 0.0 at landed block (8, 4)");
+				Assert::AreEqual(8.0f, bwd.texels[idxB + 1u], 0.05f, L"precondition: g.y == +8.0 at landed block (8, 4)");
+				Assert::IsTrue(bwd.texels[idxB + 2u] <= settings.matchTolerance,
+					L"precondition: g.z <= tolerance (bwdBad_ == false)");
+				Assert::IsFalse(field.trusted(8, 3),
+					L"negative control: matched opposing vertical occluder must keep trust == 0.0 (no vacuous 0 + 0 <= consistency)");
+			}
+
+			AssertCleanLibplaceboLog(log, "ReciprocalSadRescuesFlatBandOfTrustPenaltyAndRejectsMatchedOpposingOccluder");
+		}
 	};
 }

@@ -2029,5 +2029,64 @@ namespace ProductSlotsTestsNs
 					L"failed Unclaim cleanly acknowledged RejectedLaneOwned -> Rejected");
 			}
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ReleaseThroughCatchesUpSlotSeqAfterBurstDropOverrun)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ReleaseThroughCatchesUpSlotSeqAfterBurstDropOverrun)
+		{
+			const auto acceptAll = [](const Header&) { return SealReason::Accepted; };
+			auto publishAndSeal = [&](SlotSet& set, uint64_t seq) {
+				LaneTicket t;
+				Assert::IsTrue(set.Claim(seq, Provenance::AheadLane, kNoFence, &t) == ClaimResult::Claimed);
+				Assert::IsTrue(set.StartWriting(t));
+				Assert::IsTrue(set.Publish(t) == PublishResult::Published);
+				Assert::IsTrue(set.Seal(seq, acceptAll).outcome == SealOutcome::Sealed);
+			};
+
+			constexpr uint16_t kRing = 8;
+
+			// Case A: 1-revolution (>= ring_) burst drop hits active Sealed slot 0 (frame 0).
+			SlotSet s(kA, kRing, 4);
+			publishAndSeal(s, 0u);
+			Assert::IsFalse(s.Discard(uint64_t(kRing)),
+				L"Discard(ring_) on active Sealed slot 0 must fail as an overrun");
+			Assert::AreEqual(uint64_t(1), s.Counters().overruns.load(),
+				L"burst drop hitting active Sealed slot must increment overruns");
+			// Negative control: BEFORE ReleaseThrough catches up w.seq, Claim(2 * ring_) is still TooEarly.
+			Assert::IsTrue(s.Claim(uint64_t(kRing) * 2u, Provenance::AheadLane, kNoFence, nullptr) == ClaimResult::TooEarly,
+				L"negative control: before ReleaseThrough, slot 0 still lags behind frame 2 * ring_");
+
+			Assert::AreEqual(1u, s.ReleaseThrough(uint64_t(kRing), 50u),
+				L"ReleaseThrough(ring_) releases Sealed slot 0 and advances its w.seq past the dropped revolution");
+			Assert::IsTrue(s.StateOf(uint64_t(kRing)) == SlotState::Released,
+				L"slot 0 w.seq caught up to Biased(ring_) in Released state");
+			Assert::IsTrue(s.Claim(uint64_t(kRing) * 2u, Provenance::AheadLane, 49u, nullptr) == ClaimResult::ReleasePending,
+				L"releaseValue 50 still gates reuse after w.seq catch-up");
+			Assert::IsTrue(s.Claim(uint64_t(kRing) * 2u, Provenance::AheadLane, 50u, nullptr) == ClaimResult::Claimed,
+				L"after ReleaseThrough(ring_), Claim(2 * ring_) succeeds on slot 0");
+			Assert::AreEqual(uint64_t(0), s.Counters().orderErrors.load());
+
+			// Case B: 2-revolution burst drop catches up both the active Sealed slot 0 and lagging Empty slot 1.
+			SlotSet s2(kA, kRing, 4);
+			publishAndSeal(s2, 0u);
+			const uint64_t jumpSeq = uint64_t(kRing) * 2u;   // 16
+			Assert::IsFalse(s2.Discard(jumpSeq),
+				L"Discard(2 * ring_) on active Sealed slot 0 must fail as an overrun");
+			Assert::AreEqual(uint64_t(1), s2.Counters().overruns.load());
+			// Negative control: BEFORE ReleaseThrough, both Sealed slot 0 and Empty slot 1 return TooEarly.
+			Assert::IsTrue(s2.Claim(jumpSeq + uint64_t(kRing), Provenance::AheadLane, kNoFence, nullptr) == ClaimResult::TooEarly,
+				L"negative control: before ReleaseThrough, Sealed slot 0 returns TooEarly for frame 3 * ring_");
+			Assert::IsTrue(s2.Claim(jumpSeq + uint64_t(kRing) + 1u, Provenance::AheadLane, kNoFence, nullptr) == ClaimResult::TooEarly,
+				L"negative control: before ReleaseThrough, Empty slot 1 returns TooEarly for frame 3 * ring_ + 1");
+
+			Assert::AreEqual(1u, s2.ReleaseThrough(jumpSeq, 0u),
+				L"ReleaseThrough(2 * ring_) releases Sealed slot 0 and advances lagging free slots");
+			Assert::IsTrue(s2.Claim(jumpSeq + uint64_t(kRing), Provenance::AheadLane, 0u, nullptr) == ClaimResult::Claimed,
+				L"after ReleaseThrough(2 * ring_), Claim(3 * ring_) succeeds on caught-up slot 0");
+			Assert::IsTrue(s2.Claim(jumpSeq + uint64_t(kRing) + 1u, Provenance::AheadLane, 0u, nullptr) == ClaimResult::Claimed,
+				L"after ReleaseThrough(2 * ring_), Claim(3 * ring_ + 1) succeeds on caught-up Empty slot 1");
+			Assert::AreEqual(uint64_t(0), s2.Counters().orderErrors.load());
+		}
 	};
 }

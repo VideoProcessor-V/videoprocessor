@@ -2730,19 +2730,24 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					return (firstActiveSlot >= 0) ? firstActiveSlot : bestSlot;
 				};
 
-				// Pre-warm 1280x720 V210 interpolation/dejudder/NVOF/camera/fast-objects shaders + MotionWarmupJob
-				// WarmCacheMarker into VP_TEST_SHADER_CACHE_DIR once before timed 24p legs.
+				// Pre-warm both 1280x720 V210 interpolation/dejudder/NVOF shader variants (base + camera/fast-objects)
+				// plus MotionWarmupJob WarmCacheMarker into VP_TEST_SHADER_CACHE_DIR once before timed 24p legs.
+				for (const bool camAndFastObj : { false, true })
 				{
 					std::array<SoakSourceBuffer, 16> prewarmDrainBufs;
-					SoakLegOptions preOpt;
-					preOpt.name = "LiveDj-Prewarm";
-					preOpt.useSections = true;
-					preOpt.sections = MakeProbeSec(
+					std::string preInSec =
 						"interpolation: always\ndejudder_strength: 0.0\ndejudder_strength_even: 0.0\n"
-						"optical_flow: on\noptical_flow_global: on\n"
-						"fast_objects: on\nfast_object_storm_ceiling: 6\nocclusion_mask: on\n",
-						"", "", "", "", "", "", "",
-						"[vpv.camera]\ncamera_model: on\ncamera_use_dejudder: on\n");
+						"optical_flow: on\noptical_flow_global: on\n";
+					std::string preExtraSec;
+					if (camAndFastObj)
+					{
+						preInSec += "fast_objects: on\nfast_object_storm_ceiling: 6\nocclusion_mask: on\n";
+						preExtraSec = "[vpv.camera]\ncamera_model: on\ncamera_use_dejudder: on\n";
+					}
+					SoakLegOptions preOpt;
+					preOpt.name = camAndFastObj ? "LiveDj-Prewarm-CamFastObj" : "LiveDj-Prewarm-Base";
+					preOpt.useSections = true;
+					preOpt.sections = MakeProbeSec(preInSec.c_str(), "", "", "", "", "", "", "", preExtraSec.c_str());
 					preOpt.width = djW; preOpt.height = djH;
 					preOpt.windowWidth = djWinW; preOpt.windowHeight = djWinH;
 					preOpt.encoding = VideoFrameEncoding::V210;
@@ -3511,16 +3516,17 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.name = tag;
 					opt.useSections = true;
 					opt.sections = MakeProbeSec(inCfg.c_str(), "", "", "", "",
-						"low_latency_path: off\ntarget_latency_ms: 270\n");
+						"low_latency_path: off\ntarget_latency_ms: 0\n");
 					opt.width = gsSrcW; opt.height = gsSrcH;
 					opt.windowWidth = W; opt.windowHeight = H;
 					opt.encoding = VideoFrameEncoding::P010;
 					opt.queueCapacity = 14;
 					opt.queueStartupPolicy = 5;
 					opt.queueSteadyPolicy = 5;
-					opt.queueDelayBudgetMs = 270;
-					// Match 24000/1001 (41.708 ms) with feasible DelayBudget (DelayBudget.h:23,69-75:
-					// fixedMs 99.75 + kDesignDepth(4) * 41.708 = 266.6 ms -> 270 ms) so HoldPlan::active stays true.
+					opt.queueDelayBudgetMs = 0;
+					// Match 24000/1001 (41.708 ms) in frame-count mode (target_latency_ms: 0 / queueDelayBudgetMs = 0):
+					// HoldPlan::active == false unconditionally across all refresh rates, so queueSteadyPolicy = 5 delivers
+					// queueAheadCapacity = 4 and laneLead = 4 (unclamped full (8+4) and lean (6+2)).
 					opt.framePeriodMs = 42;
 					opt.totalFrames = 48;
 					opt.warmupFrames = 12;
@@ -3594,14 +3600,14 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					preOpt.sections = MakeProbeSec(
 						"grain_separation: minimal\ngrain_sep_repeat_gate: auto\nadaptive_upscale: on\nadaptive_motion: off\n",
 						"", "", "", "",
-						"low_latency_path: off\ntarget_latency_ms: 270\n");
+						"low_latency_path: off\ntarget_latency_ms: 0\n");
 					preOpt.width = gsSrcW; preOpt.height = gsSrcH;
 					preOpt.windowWidth = W; preOpt.windowHeight = H;
 					preOpt.encoding = VideoFrameEncoding::P010;
 					preOpt.queueCapacity = 14;
 					preOpt.queueStartupPolicy = 5;
 					preOpt.queueSteadyPolicy = 5;
-					preOpt.queueDelayBudgetMs = 270;
+					preOpt.queueDelayBudgetMs = 0;
 					preOpt.framePeriodMs = 42;
 					preOpt.totalFrames = 18;
 					preOpt.warmupFrames = 18;
@@ -3667,14 +3673,13 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				Assert::IsTrue(vpGsFull.grainSeparation.text.find("grain separation: full (8+") == 0,
 					SweepWide("grain_separation: full must publish exact full (8+N) tier status, got: '" +
 						vpGsFull.grainSeparation.text + "'").c_str());
-				// For opt.queueCapacity = 14 / queueSteadyPolicy = 5 / queueDelayBudgetMs = 270 / framePeriodMs = 42:
-				// DelayBudget::Compute is feasible (fixedMs 99.75 + 4 * 41.708 = 266.6 ms <= 270 ms), so HoldPlan::active
-				// holds queueTargetFrames >= 4 (queueAheadCapacity >= 3 >= 2; LvrHostIngressAndQueue.cpp:909-913).
+				// For opt.queueCapacity = 14 / queueSteadyPolicy = 5 / queueDelayBudgetMs = 0 / target_latency_ms: 0:
+				// frame-count mode keeps HoldPlan::active == false unconditionally across 59.94-240 Hz monitors, so
+				// queueSteadyPolicy = 5 delivers queueAheadCapacity = 4 and laneLead = 4 (LvrHostIngressAndQueue.cpp).
 				// LiveGs-RepeatGateOff runs post-warmup at steady 42 ms pacing and ResolveWindow(Lean, ahead, false) yields 6+2
 				// (repeatGate does not alter back/ahead), so it strictly asserts fail-closed "lean (6+2)".
 				// LiveGs-Full retains prefix "full (8+" (paired with the bidirectional grain_separation_queue_clamp parity check
-				// below) to guard against an early arrival-rate burst / prime-drain engaging DelayBudget hold with ahead < 4
-				// (ahead = min(4, queueAhead)).
+				// below) to guard against any transient queue clamping below ahead = 4 (ahead = min(4, queueAhead)).
 				Assert::IsTrue(vpGsGateOff.grainSeparation.text.find("grain separation: lean (6+2)") == 0,
 					SweepWide("grain_separation: lean must publish exact lean (6+2) tier status, got: '" +
 						vpGsGateOff.grainSeparation.text + "'").c_str());
@@ -3691,11 +3696,11 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				// while the other 6 IDs must be absent. On healthy explicit minimal/full/lean legs, all 5
 				// non-gate/non-clamp IDs (and grain_sep_repeat_gate when repeat_gate is auto) must be absent.
 				// Queue-clamp parity (GrainTierPolicy.h:227-274,482-487): Off and Minimal (6+0) never set
-				// aheadClamped. LiveGs-RepeatGateOff runs post-warmup at steady 42 ms pacing (hold inactive,
-				// queueAheadCapacity = 4 >= 2), so Lean (6+2) strictly asserts fail-closed grain_separation_queue_clamp
-				// absent. LiveGs-Full retains its prefix "full (8+" + bidirectional grain_separation_queue_clamp parity
-				// check: absent when unclamped at full (8+4), visibly present if an early arrival-rate burst /
-				// prime-drain engaged DelayBudget hold (ahead < 4).
+				// aheadClamped. LiveGs-RepeatGateOff runs post-warmup at steady 42 ms pacing with target_latency_ms: 0 /
+				// queueDelayBudgetMs = 0 (frame-count mode, HoldPlan::active == false, queueAheadCapacity = 4 >= 2), so
+				// Lean (6+2) strictly asserts fail-closed grain_separation_queue_clamp absent. LiveGs-Full retains its prefix
+				// "full (8+" + bidirectional grain_separation_queue_clamp parity check: absent when unclamped at full (8+4),
+				// visibly present if queueAhead drops below 4.
 				const char* const kUnexpectedGsOffFallbacks[] = {
 					"grain_separation_stepdown", "grain_separation_queue_clamp", "grain_sep_repeat_gate",
 					"grain_level_declined", "grain_level_unregistered", "grain_level_temporal_error"
