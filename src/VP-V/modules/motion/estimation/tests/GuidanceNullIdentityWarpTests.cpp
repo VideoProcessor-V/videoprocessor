@@ -3456,6 +3456,9 @@ namespace VideoProcessorTest
 		//   2. Negative control: on a matched opposing vertical occluder (f = (0, +8), g = (0, +8) with
 		//      g.z <= tolerance on periodic horizontal stripes where eBack_ <= tolerance and eZero_ > tolerance),
 		//      bwdApertureOrBad_ must be FALSE so trust == 0.0 (no vacuous 0 + 0 <= consistency certification).
+		//   3. costWeight veto vs fbWeight rescue under opticalFlowCostTrust = true && opticalFlowFbCheck = true:
+		//      (3a) costWeight == 0.0 at (8, 4) with high fbError must keep trust == 0.0 (RECIPROCAL_SAD never bypasses
+		//      hardware cost trust); (3b) costWeight == 1.0 at (8, 4) with high fbError (fbWeight == 0.0) must rescue trust == 1.0.
 		BEGIN_TEST_METHOD_ATTRIBUTE(ReciprocalSadRescuesFlatBandOfTrustPenaltyAndRejectsMatchedOpposingOccluder)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -3555,6 +3558,8 @@ namespace VideoProcessorTest
 				Assert::AreEqual(0.0f, bwd.texels[idxB + 1u], 0.05f, L"precondition: g.y == 0.0 at landed block (9, 4)");
 				Assert::IsTrue(field.trusted(8, 4),
 					L"RECIPROCAL_SAD must rescue trust == 1.0 when photoGood_ holds despite f.w == 0.0 OF_TRUST penalty");
+				Assert::IsFalse(field.trusted(2, 4),
+					L"negative control: flat-interior block (2, 4) must remain untrusted (f.w == 0.0, eZero_ == 0)");
 			}
 
 			// 2. Negative control: matched opposing vertical occluder on period-16 half-res horizontal stripes shifted by +8.
@@ -3595,6 +3600,62 @@ namespace VideoProcessorTest
 					L"precondition: g.z <= tolerance (bwdBad_ == false)");
 				Assert::IsFalse(field.trusted(8, 3),
 					L"negative control: matched opposing vertical occluder must keep trust == 0.0 (no vacuous 0 + 0 <= consistency)");
+			}
+
+			// 3. costWeight veto vs fbWeight rescue under opticalFlowCostTrust = true && opticalFlowFbCheck = true.
+			//    Same flat-band moving vertical edge as Subtest 1, with fbError high (fbWeight == 0.0 at (8, 4)).
+			{
+				const DejudderFrame fa = MakeDejudderFrame(kTestW, kTestH,
+					[](int x, int) -> uint16_t { return (x < 132) ? uint16_t(16384) : uint16_t(49152); },
+					[](int, int, int) -> uint16_t { return uint16_t(32768); });
+				const DejudderFrame fb = MakeDejudderFrame(kTestW, kTestH,
+					[](int x, int) -> uint16_t { return (x < 148) ? uint16_t(16384) : uint16_t(49152); },
+					[](int, int, int) -> uint16_t { return uint16_t(32768); });
+				DejudderGpuPlanes a, b;
+				UploadDejudderFrame(gpu, fa, a);
+				UploadDejudderFrame(gpu, fb, b);
+
+				Dejudder::Settings sCost = makeSettings();
+				sCost.opticalFlowCostTrust = true;
+				sCost.opticalFlowFbCheck = true;
+
+				auto runCostCase = [&](float costWeightAtEdge, bool expectTrusted, const wchar_t* msg) {
+					auto flow = makeFlow(static_cast<int16_t>(8 * 32), 0, 0, 0);
+					Assert::AreEqual(kHalfW / MotionAhead::Flow::kBlockPx, flow->blocksX, L"precondition: blocksX == 16");
+					Assert::AreEqual(kHalfH / MotionAhead::Flow::kBlockPx, flow->blocksY, L"precondition: blocksY == 8");
+					Assert::AreEqual(static_cast<size_t>(flow->blocksX) * static_cast<size_t>(flow->blocksY),
+						flow->costWeight.size(), L"precondition: costWeight sized blocksX * blocksY");
+					const size_t costIdx = static_cast<size_t>(4) * static_cast<size_t>(flow->blocksX) + 8u;
+					flow->costWeight[costIdx] = costWeightAtEdge;
+
+					Dejudder::MotionWarp warp(fixture.Log(), gpu, sCost);
+					warp.SetExternalFlow(flow);
+					Assert::IsTrue(warp.Estimate(a.planes, b.planes), L"costWeight veto/rescue Estimate failed");
+					pl_gpu_finish(gpu);
+					Assert::IsTrue(warp.OpticalFlowUsed(), L"external flow must drive Forward/Backward directly");
+
+					const DejudderField field = DownloadField(gpu, warp);
+					const DejudderField fwd = DownloadField(gpu, warp, warp.Forward());
+					const DejudderField bwd = DownloadField(gpu, warp, warp.Backward());
+					const size_t idxF = (static_cast<size_t>(4) * static_cast<size_t>(fwd.blocksX) + 8u) * 4u;
+					const size_t idxB = (static_cast<size_t>(4) * static_cast<size_t>(bwd.blocksX) + 9u) * 4u;
+					Assert::AreEqual(8.0f, fwd.texels[idxF], 0.05f, L"precondition: f.x == +8.0");
+					Assert::AreEqual(0.0f, fwd.texels[idxF + 1u], 0.05f, L"precondition: f.y == 0.0");
+					Assert::IsTrue(fwd.texels[idxF + 2u] <= sCost.matchTolerance,
+						L"precondition: raw photometric f.z <= matchTolerance (photoGood_ holds)");
+					Assert::AreEqual(0.0f, fwd.texels[idxF + 3u], 1e-4f,
+						L"precondition: f.w == 0.0 (OF_TRUST penalty active)");
+					Assert::AreEqual(0.0f, bwd.texels[idxB], 0.05f, L"precondition: g.x == 0.0 at landed block (9, 4)");
+					Assert::AreEqual(0.0f, bwd.texels[idxB + 1u], 0.05f, L"precondition: g.y == 0.0 at landed block (9, 4)");
+					Assert::AreEqual(expectTrusted, field.trusted(8, 4), msg);
+				};
+
+				// 3a: hardware cost veto negative control (costWeight == 0.0, fbWeight == 0.0).
+				runCostCase(0.0f, false,
+					L"negative control: RECIPROCAL_SAD must never bypass opticalFlowCostTrust when costWeight == 0.0");
+				// 3b: production-default rescue (costWeight == 1.0, fbWeight == 0.0).
+				runCostCase(1.0f, true,
+					L"RECIPROCAL_SAD must rescue trust == 1.0 when costWeight == 1.0 and only fbWeight == 0.0");
 			}
 
 			AssertCleanLibplaceboLog(log, "ReciprocalSadRescuesFlatBandOfTrustPenaltyAndRejectsMatchedOpposingOccluder");

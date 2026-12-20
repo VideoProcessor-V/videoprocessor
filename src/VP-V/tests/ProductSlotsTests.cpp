@@ -2077,16 +2077,99 @@ namespace ProductSlotsTestsNs
 			// Negative control: BEFORE ReleaseThrough, both Sealed slot 0 and Empty slot 1 return TooEarly.
 			Assert::IsTrue(s2.Claim(jumpSeq + uint64_t(kRing), Provenance::AheadLane, kNoFence, nullptr) == ClaimResult::TooEarly,
 				L"negative control: before ReleaseThrough, Sealed slot 0 returns TooEarly for frame 3 * ring_");
-			Assert::IsTrue(s2.Claim(jumpSeq + uint64_t(kRing) + 1u, Provenance::AheadLane, kNoFence, nullptr) == ClaimResult::TooEarly,
-				L"negative control: before ReleaseThrough, Empty slot 1 returns TooEarly for frame 3 * ring_ + 1");
+			Assert::IsTrue(s2.Claim(jumpSeq + 1u, Provenance::AheadLane, kNoFence, nullptr) == ClaimResult::TooEarly,
+				L"negative control: before ReleaseThrough, Empty slot 1 returns TooEarly for frame 2 * ring_ + 1");
 
 			Assert::AreEqual(1u, s2.ReleaseThrough(jumpSeq, 0u),
 				L"ReleaseThrough(2 * ring_) releases Sealed slot 0 and advances lagging free slots");
 			Assert::IsTrue(s2.Claim(jumpSeq + uint64_t(kRing), Provenance::AheadLane, 0u, nullptr) == ClaimResult::Claimed,
 				L"after ReleaseThrough(2 * ring_), Claim(3 * ring_) succeeds on caught-up slot 0");
-			Assert::IsTrue(s2.Claim(jumpSeq + uint64_t(kRing) + 1u, Provenance::AheadLane, 0u, nullptr) == ClaimResult::Claimed,
-				L"after ReleaseThrough(2 * ring_), Claim(3 * ring_ + 1) succeeds on caught-up Empty slot 1");
+			LaneTicket tOver;
+			Assert::IsTrue(s2.Claim(jumpSeq + uint64_t(kRing) + 1u, Provenance::AheadLane, ~uint64_t(0), &tOver) == ClaimResult::TooEarly,
+				L"negative control: ReleaseThrough(2 * ring_) must not over-advance Empty slot 1 past frame 2 * ring_ + 1");
+			Assert::IsTrue(s2.Claim(jumpSeq + 1u, Provenance::AheadLane, 0u, nullptr) == ClaimResult::Claimed,
+				L"after ReleaseThrough(2 * ring_), Claim(2 * ring_ + 1) succeeds on caught-up Empty slot 1");
 			Assert::AreEqual(uint64_t(0), s2.Counters().orderErrors.load());
+
+			// Case C: lane-owned states (RejectedLaneOwned, LiveLaneOwned, pre-existing ReleasedLaneOwned)
+			// must have w.seq caught up by ReleaseThrough so Abandon (via private Ack) immediately unlocks Claim.
+			{
+				// C1: RejectedLaneOwned on slot 0 (frame 0).
+				SlotSet s3(kA, kRing, 4);
+				LaneTicket t0;
+				Assert::IsTrue(s3.Claim(0u, Provenance::AheadLane, kNoFence, &t0) == ClaimResult::Claimed);
+				Assert::IsTrue(s3.StartWriting(t0));
+				const SealResult sr = s3.Seal(0u, acceptAll);
+				Assert::IsTrue(sr.outcome == SealOutcome::NeedsLive && sr.reason == SealReason::LaneLate);
+				Assert::IsTrue(s3.StateOf(0u) == SlotState::RejectedLaneOwned);
+				Assert::IsFalse(s3.Discard(uint64_t(kRing)),
+					L"Discard(ring_) on RejectedLaneOwned slot 0 must fail as an overrun");
+				Assert::AreEqual(uint64_t(1), s3.Counters().overruns.load());
+				Assert::AreEqual(1u, s3.ReleaseThrough(uint64_t(kRing), 0u),
+					L"ReleaseThrough(ring_) transitions RejectedLaneOwned slot 0 to ReleasedLaneOwned and advances w.seq");
+				Assert::IsTrue(s3.StateOf(uint64_t(kRing)) == SlotState::ReleasedLaneOwned,
+					L"RejectedLaneOwned slot 0 must advance w.seq to Biased(ring_) in ReleasedLaneOwned state");
+				Assert::IsTrue(s3.Abandon(t0),
+					L"Abandon (Ack) must release caught-up ReleasedLaneOwned slot 0 to Empty");
+				Assert::IsTrue(s3.WordFor(uint64_t(kRing)).seq == uint64_t(kRing) * 2u &&
+					s3.StateOf(uint64_t(kRing)) == SlotState::Empty,
+					L"Abandon must leave slot 0 Empty at Biased(ring_)");
+				Assert::IsTrue(s3.Claim(uint64_t(kRing) * 2u, Provenance::AheadLane, 0u, nullptr) == ClaimResult::Claimed,
+					L"after ReleaseThrough + Abandon on RejectedLaneOwned, Claim(2 * ring_) succeeds immediately");
+				Assert::AreEqual(uint64_t(0), s3.Counters().orderErrors.load());
+			}
+			{
+				// C2: LiveLaneOwned on slot 0 (frame 0).
+				SlotSet s4(kA, kRing, 4);
+				LaneTicket t0;
+				Assert::IsTrue(s4.Claim(0u, Provenance::AheadLane, kNoFence, &t0) == ClaimResult::Claimed);
+				Assert::IsTrue(s4.StartWriting(t0));
+				const SealResult sr = s4.Seal(0u, acceptAll);
+				Assert::IsTrue(sr.outcome == SealOutcome::NeedsLive && sr.reason == SealReason::LaneLate);
+				Assert::IsTrue(s4.BeginLive(0u) >= 0);
+				Header liveHdr{};
+				liveHdr.prov = Provenance::LiveRender;
+				Assert::IsTrue(s4.CommitLive(0u, liveHdr));
+				Assert::IsTrue(s4.StateOf(0u) == SlotState::LiveLaneOwned);
+				Assert::IsFalse(s4.Discard(uint64_t(kRing)),
+					L"Discard(ring_) on LiveLaneOwned slot 0 must fail as an overrun");
+				Assert::AreEqual(uint64_t(1), s4.Counters().overruns.load());
+				Assert::AreEqual(1u, s4.ReleaseThrough(uint64_t(kRing), 0u),
+					L"ReleaseThrough(ring_) transitions LiveLaneOwned slot 0 to ReleasedLaneOwned and advances w.seq");
+				Assert::IsTrue(s4.StateOf(uint64_t(kRing)) == SlotState::ReleasedLaneOwned,
+					L"LiveLaneOwned slot 0 must advance w.seq to Biased(ring_) in ReleasedLaneOwned state");
+				Assert::IsTrue(s4.Abandon(t0),
+					L"Abandon (Ack) must release caught-up ReleasedLaneOwned slot 0 to Empty");
+				Assert::IsTrue(s4.WordFor(uint64_t(kRing)).seq == uint64_t(kRing) * 2u &&
+					s4.StateOf(uint64_t(kRing)) == SlotState::Empty,
+					L"Abandon must leave slot 0 Empty at Biased(ring_)");
+				Assert::IsTrue(s4.Claim(uint64_t(kRing) * 2u, Provenance::AheadLane, 0u, nullptr) == ClaimResult::Claimed,
+					L"after ReleaseThrough + Abandon on LiveLaneOwned, Claim(2 * ring_) succeeds immediately");
+				Assert::AreEqual(uint64_t(0), s4.Counters().orderErrors.load());
+			}
+			{
+				// C3: pre-existing ReleasedLaneOwned on slot 1 (frame 1).
+				SlotSet s5(kA, kRing, 4);
+				LaneTicket t1;
+				Assert::IsTrue(s5.Claim(1u, Provenance::AheadLane, kNoFence, &t1) == ClaimResult::Claimed);
+				Assert::IsTrue(s5.StartWriting(t1));
+				Assert::IsTrue(s5.Discard(1u));
+				Assert::IsTrue(s5.StateOf(1u) == SlotState::ReleasedLaneOwned);
+				// Negative control: before ReleaseThrough catches up w.seq, Claim(2 * ring_ + 1) is TooEarly.
+				Assert::IsTrue(s5.Claim(uint64_t(kRing) * 2u + 1u, Provenance::AheadLane, kNoFence, nullptr) == ClaimResult::TooEarly,
+					L"negative control: before ReleaseThrough, pre-existing ReleasedLaneOwned slot 1 lags behind 2 * ring_ + 1");
+				s5.ReleaseThrough(uint64_t(kRing) + 1u, 0u);
+				Assert::IsTrue(s5.StateOf(uint64_t(kRing) + 1u) == SlotState::ReleasedLaneOwned,
+					L"pre-existing ReleasedLaneOwned slot 1 must advance w.seq to Biased(ring_ + 1)");
+				Assert::IsTrue(s5.Abandon(t1),
+					L"Abandon (Ack) must release caught-up pre-existing ReleasedLaneOwned slot 1 to Empty");
+				Assert::IsTrue(s5.WordFor(uint64_t(kRing) + 1u).seq == uint64_t(kRing) * 2u + 1u &&
+					s5.StateOf(uint64_t(kRing) + 1u) == SlotState::Empty,
+					L"Abandon must leave slot 1 Empty at Biased(ring_ + 1)");
+				Assert::IsTrue(s5.Claim(uint64_t(kRing) * 2u + 1u, Provenance::AheadLane, 0u, nullptr) == ClaimResult::Claimed,
+					L"after ReleaseThrough + Abandon on pre-existing ReleasedLaneOwned, Claim(2 * ring_ + 1) succeeds immediately");
+				Assert::AreEqual(uint64_t(0), s5.Counters().orderErrors.load());
+			}
 		}
 	};
 }
