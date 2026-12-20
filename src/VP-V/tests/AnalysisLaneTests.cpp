@@ -6337,5 +6337,153 @@ namespace AnalysisLaneTestsNs
 					L"off-thread reader must have observed LanePending before Publish on every frame");
 			}
 		}
+
+		// 7. CarryGpuFrom skips RenderOnly && laneVisible views (kP13SourceRing, kRebasedPlanes) in TransitiveReadsMask
+		//    so P10/P11/P12 carry across kContinuity, kRebuildAxis, and kSettingsRebase; still rejects P11+P12 when P11's
+		//    kSettingsMotion moves; rejects P11 when kCodingEvidence is newly added; and skips unsupported GPU products.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuCarryTransitiveReadsSkipsRenderOnlyViewsAndRejectsMovedAncestor)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GpuCarryTransitiveReadsSkipsRenderOnlyViewsAndRejectsMovedAncestor)
+		{
+			class SelectiveGpuDispatcher : public IGpuDispatcher {
+			public:
+				bool SupportsProduct(ProductId id) const override
+				{
+					return id == kP10GrainSplit || id == kP11RegionBlockStats || id == kP12LightLevel;
+				}
+				bool Dispatch(const LaneJobContext&, uint32_t, uint32_t) override { return true; }
+				bool DispatchLive(const Node&, uint64_t, int, const Header&, uint32_t) override { return true; }
+			};
+
+			SelectiveGpuDispatcher disp;
+			Rig r;
+			r.reg = SkeletonProducts();
+			r.consumers.clear();
+			r.consumers.push_back(Consumer(1, { kP1HalfLuma, kP4SourceStats, kP10GrainSplit, kP11RegionBlockStats, kP12LightLevel, kP5MonitorTiles, kP6EntranceAhead }));
+			r.Register();
+			r.lane.SetGpuDispatcher(&disp);
+			r.lane.SetDeferAheadOnDiscontinuity(true);
+			Assert::IsTrue(r.Configure(LaneSettings::Mode::On, false) != 0u);
+			const std::shared_ptr<LaneState> st0 = r.lane.State();
+			Assert::IsNotNull(st0.get());
+			Assert::IsTrue(st0->graph.hasRebasedPlane, L"graph must have hasRebasedPlane == true");
+
+			for (uint64_t s = 0; s < 4u; ++s)
+				r.lane.OnSourceFrame(r.View(s));
+			Assert::IsTrue(r.lane.RunAheadNow(kP4SourceStats, 1).kind == AnalysisLane::AheadRun::Ran,
+				L"publish P1(1)+P4(1) before GPU carry");
+
+			auto publishGpu = [&](const std::shared_ptr<LaneState>& st, ProductId pid, uint64_t seq) {
+				const int idx = st->IndexOf(pid);
+				Assert::IsTrue(idx >= 0, L"GPU product must be in graph");
+				SlotSet& set = st->table->At(size_t(idx));
+				if (HasContent(set.StateOf(seq)))
+					return;
+				const Node& n = st->table->NodeAt(size_t(idx));
+				Header scratch;
+				LaneInputs pins;
+				Assert::IsTrue(n.inputCount == 0 || st->table->LaneAncestors(pid, seq, scratch, pins, false),
+					L"GPU product ancestors must be present before publish");
+				LaneTicket t;
+				Assert::IsTrue(set.Claim(seq, Provenance::AheadLane, ~uint64_t(0), &t) == ClaimResult::Claimed,
+					L"GPU slot claim must succeed");
+				Assert::IsTrue(set.StartWriting(t), L"GPU slot StartWriting must succeed");
+				Header& hdr = set.LaneHeader(t);
+				hdr.ancestors = scratch.ancestors;
+				hdr.ancestorCount = scratch.ancestorCount;
+				hdr.chainReduced = scratch.chainReduced;
+				hdr.reads = n.reads;
+				hdr.honoured = r.ind.StampOf(seq);
+				hdr.costUs = 0;
+				Assert::IsTrue(set.Publish(t) == PublishResult::Published, L"GPU slot Publish must succeed");
+				pins.Unpin();
+			};
+			auto hasCarry = [](const std::vector<std::pair<ProductId, uint64_t>>& list, ProductId pid, uint64_t seq) {
+				for (const auto& item : list)
+					if (item.first == pid && item.second == seq)
+						return true;
+				return false;
+			};
+
+			publishGpu(st0, kP10GrainSplit, 1);
+			publishGpu(st0, kP11RegionBlockStats, 1);
+			publishGpu(st0, kP12LightLevel, 1);
+			publishGpu(st0, kP5MonitorTiles, 1);
+
+			// 1) kContinuity slip + kRebuildQueue: P10/P11/P12 must ALL carry (RenderOnly views kP13/kRebasedPlanes must NOT pollute masks),
+			//    while unsupported GPU product kP5MonitorTiles must NOT be carried.
+			r.ind.Advance(VpIndicator::kContinuity, VpResync::Cause::DroppedFrame, 1);
+			r.gs.queueDepth = 6;
+			const uint32_t qReasons = r.lane.Configure(
+				r.Settings(LaneSettings::Mode::On), r.reg, r.consumers, r.gs, r.card, r.tier, 1, false, 0);
+			Assert::AreEqual(uint32_t(VpSkeleton::kRebuildQueue), qReasons, L"queueDepth change must trigger exact kRebuildQueue");
+			const std::shared_ptr<LaneState> st1 = r.lane.State();
+			Assert::IsNotNull(st1.get());
+			const auto carried1 = r.lane.TakePendingGpuCarry();
+			Assert::IsTrue(st1->table->At(size_t(st1->IndexOf(kP10GrainSplit))).StateOf(1) == SlotState::Published
+				&& hasCarry(carried1, kP10GrainSplit, 1), L"P10(1) must carry across kContinuity + kRebuildQueue");
+			Assert::IsTrue(st1->table->At(size_t(st1->IndexOf(kP11RegionBlockStats))).StateOf(1) == SlotState::Published
+				&& hasCarry(carried1, kP11RegionBlockStats, 1), L"P11(1) must carry across kContinuity + kRebuildQueue");
+			Assert::IsTrue(st1->table->At(size_t(st1->IndexOf(kP12LightLevel))).StateOf(1) == SlotState::Published
+				&& hasCarry(carried1, kP12LightLevel, 1), L"P12(1) must carry across kContinuity + kRebuildQueue");
+			Assert::IsTrue(st1->table->At(size_t(st1->IndexOf(kP5MonitorTiles))).StateOf(1) == SlotState::Empty
+				&& !hasCarry(carried1, kP5MonitorTiles, 1), L"unsupported GPU product P5 must not carry");
+
+			// 2) kRebuildAxis (kRebaseH) + kSettingsRebase (kRebuildSettings): P10/P11/P12 must still ALL carry.
+			r.ind.Advance(VpIndicator::kRebaseH, VpResync::Cause::SettingsApply, 1);
+			Assert::AreEqual(uint32_t(VpSkeleton::kRebuildAxis),
+				r.lane.Configure(r.Settings(LaneSettings::Mode::On), r.reg, r.consumers, r.gs, r.card, r.tier, 1, false, 0),
+				L"kRebaseH advance must trigger exact kRebuildAxis");
+			const std::shared_ptr<LaneState> stAxis = r.lane.State();
+			Assert::IsNotNull(stAxis.get());
+			(void)r.lane.TakePendingGpuCarry();
+			Assert::IsTrue(stAxis->table->At(size_t(stAxis->IndexOf(kP10GrainSplit))).StateOf(1) == SlotState::Published, L"P10(1) must carry across kRebuildAxis");
+			Assert::IsTrue(stAxis->table->At(size_t(stAxis->IndexOf(kP11RegionBlockStats))).StateOf(1) == SlotState::Published, L"P11(1) must carry across kRebuildAxis");
+			Assert::IsTrue(stAxis->table->At(size_t(stAxis->IndexOf(kP12LightLevel))).StateOf(1) == SlotState::Published, L"P12(1) must carry across kRebuildAxis");
+
+			r.ind.Advance(VpIndicator::kSettingsRebase, VpResync::Cause::SettingsApply, 1);
+			Assert::AreEqual(uint32_t(VpSkeleton::kRebuildSettings),
+				r.lane.Configure(r.Settings(LaneSettings::Mode::On), r.reg, r.consumers, r.gs, r.card, r.tier, 1, false, 0),
+				L"kSettingsRebase advance must trigger exact kRebuildSettings");
+			const std::shared_ptr<LaneState> stReb = r.lane.State();
+			Assert::IsNotNull(stReb.get());
+			(void)r.lane.TakePendingGpuCarry();
+			Assert::IsTrue(stReb->table->At(size_t(stReb->IndexOf(kP10GrainSplit))).StateOf(1) == SlotState::Published, L"P10(1) must carry across kSettingsRebase");
+			Assert::IsTrue(stReb->table->At(size_t(stReb->IndexOf(kP11RegionBlockStats))).StateOf(1) == SlotState::Published, L"P11(1) must carry across kSettingsRebase");
+			Assert::IsTrue(stReb->table->At(size_t(stReb->IndexOf(kP12LightLevel))).StateOf(1) == SlotState::Published, L"P12(1) must carry across kSettingsRebase");
+
+			// 3) Negative control: kSettingsMotion (read by P11, NOT P10 or P12) must keep P10(1) carried while rejecting BOTH P11(1) AND P12(1).
+			r.ind.Advance(VpIndicator::kSettingsMotion, VpResync::Cause::SettingsApply, 1);
+			Assert::AreEqual(uint32_t(VpSkeleton::kRebuildSettings),
+				r.lane.Configure(r.Settings(LaneSettings::Mode::On), r.reg, r.consumers, r.gs, r.card, r.tier, 1, false, 0),
+				L"kSettingsMotion advance must trigger exact kRebuildSettings");
+			const std::shared_ptr<LaneState> stMot = r.lane.State();
+			Assert::IsNotNull(stMot.get());
+			const auto carriedMot = r.lane.TakePendingGpuCarry();
+			Assert::IsTrue(stMot->table->At(size_t(stMot->IndexOf(kP10GrainSplit))).StateOf(1) == SlotState::Published
+				&& hasCarry(carriedMot, kP10GrainSplit, 1), L"P10(1) does not read kSettingsMotion and must carry");
+			Assert::IsTrue(stMot->table->At(size_t(stMot->IndexOf(kP11RegionBlockStats))).StateOf(1) == SlotState::Empty
+				&& !hasCarry(carriedMot, kP11RegionBlockStats, 1), L"negative control: P11(1) reads kSettingsMotion and must NOT carry");
+			Assert::IsTrue(stMot->table->At(size_t(stMot->IndexOf(kP12LightLevel))).StateOf(1) == SlotState::Empty
+				&& !hasCarry(carriedMot, kP12LightLevel, 1), L"negative control: P12(1) depends on P11 and must NOT carry when kSettingsMotion moved");
+
+			// 4) Negative control (BUG-6): adding kCodingEvidence consumer must reject carrying P11(1) (which lacked fused P16 passes).
+			publishGpu(stMot, kP11RegionBlockStats, 1);
+			publishGpu(stMot, kP12LightLevel, 1);
+			r.consumers.push_back(Consumer(3, { kCodingEvidence }));
+			Assert::AreEqual(uint32_t(VpSkeleton::kRebuildConsumers),
+				r.lane.Configure(r.Settings(LaneSettings::Mode::On), r.reg, r.consumers, r.gs, r.card, r.tier, 1, false, 0),
+				L"adding kCodingEvidence must trigger exact kRebuildConsumers");
+			const std::shared_ptr<LaneState> stP16 = r.lane.State();
+			Assert::IsNotNull(stP16.get());
+			const auto carriedP16 = r.lane.TakePendingGpuCarry();
+			Assert::IsTrue(stP16->table->At(size_t(stP16->IndexOf(kP10GrainSplit))).StateOf(1) == SlotState::Published
+				&& hasCarry(carriedP16, kP10GrainSplit, 1), L"P10(1) must still carry when kCodingEvidence is added");
+			Assert::IsTrue(stP16->table->At(size_t(stP16->IndexOf(kP11RegionBlockStats))).StateOf(1) == SlotState::Empty
+				&& !hasCarry(carriedP16, kP11RegionBlockStats, 1), L"negative control: P11(1) must NOT carry when kCodingEvidence is newly added");
+			Assert::IsTrue(stP16->table->At(size_t(stP16->IndexOf(kP12LightLevel))).StateOf(1) == SlotState::Empty
+				&& !hasCarry(carriedP16, kP12LightLevel, 1), L"negative control: P12(1) must NOT carry when P11(1) was rejected");
+		}
 	};
 }
