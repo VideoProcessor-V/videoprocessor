@@ -1855,7 +1855,7 @@ namespace VirtualHdmiChaosSoakV2Test
 		struct SameSourceSeqReuseHandshakeState
 		{
 			bool preInjected = false;
-			bool preDrainPauseDone = false;
+			long long lastDrainedPreTotal = -1;
 			bool completed = false;
 			int completedFrame = -1;
 			bool mutationRequiredRestart = true;
@@ -1939,9 +1939,15 @@ namespace VirtualHdmiChaosSoakV2Test
 			// queue back to <= opt.queueSteadyPolicy rather than queueSteadyPolicy + 1, keeping
 			// Repeat #2 unblocked. Re-anchor RunSoakLeg's clock whenever the drain actually slept
 			// so pacing stays burst-free and latency stays uninflated.
-			if (ioState.preTotal == 1 && !ioState.preDrainPauseDone && f < mutateDeadlineFrame)
+			// Drain once below opt.queueSteadyPolicy whenever a pre-mutation cadence repeat is stalled behind startup
+			// slack (size = 6..7 vs PrefillTargetLocked() = 5, both for Repeat #1 once f >= preInjectFrame + 6 and for
+			// Repeat #2 once preTotal == 1), so WaitForDequeueLocked's size() <= PrefillTargetLocked() guard admits
+			// both cadence repeats deterministically even with zero startup backlog drops. Re-anchor RunSoakLeg's clock
+			// whenever the drain actually slept so pacing stays burst-free and latency stays uninflated.
+			if (ioState.preTotal < 2 && ioState.lastDrainedPreTotal != ioState.preTotal
+				&& (ioState.preTotal > 0 || f >= preInjectFrame + 6) && f < mutateDeadlineFrame)
 			{
-				ioState.preDrainPauseDone = true;
+				ioState.lastDrainedPreTotal = ioState.preTotal;
 				bool drainedSlept = false;
 				for (int iter = 0; iter < 100 && opt.queueSteadyPolicy > 0 && h.renderer->GetFrameQueueSize() >= opt.queueSteadyPolicy; ++iter)
 				{

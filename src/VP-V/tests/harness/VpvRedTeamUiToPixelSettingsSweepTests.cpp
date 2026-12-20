@@ -3091,7 +3091,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					for (size_t ci = 0; ci < leg.captureJsons.size(); ++ci)
 					{
 						CapturedImage10 cand;
-						const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[ci], W, H, &cand);
+						const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[ci], gsWinW, gsWinH, &cand);
 						Assert::IsTrue(cv.valid);
 						seqDiag += " " + std::to_string(cv.sourceSequence);
 						if (cv.sourceSequence >= leg.firstMainLoopSeq)
@@ -3447,81 +3447,88 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						", sd8 max=" + std::to_string(sd8VsOff.maxAbsCode) + " meanAbs=" + std::to_string(sd8VsOff.meanAbsDelta) + ")").c_str());
 
 				// Grain Separation live sweep (`off` vs `minimal` -> `lean` -> `full` + `grain_sep_repeat_gate: off` fallback).
-				// Drive built-in 2x hybrid adaptive_upscale (320x180 -> 640x360, adaptive_motion: off, production
+				// Drive built-in 2x hybrid adaptive_upscale (640x360 -> 1280x720, adaptive_motion: off, production
 				// defaults upscale_sharp: lanczos3 / upscale_safe: catmull_rom / upscale_sharp_antiring: 0.5)
 				// so AdaptiveDownscaleStage::ReadGrain acquires kP10gGrainLevel (AcquireForm::Gpu) on every frame
 				// without depending on external SSimDownscaler.glsl!
-				// Use darkEdgeY = 0 in BuildGrainAndEdgeFrameP010 with a corner flat-noise anchor + full-frame sub-Nyquist stimulus
-				// (320x180, sigmaY = 4.5, baseY = 460; bw = 20, bh = (180 + 15) / 16 = 12, 240 blocks total, by = 11 partial 4 rows;
-				// GrainSplit::Params: levelBins = 8 (128 codes/bin), levelPercentile = 10, levelMinBlocks = 8, neighbourhood = 2 -> 5x5 NMIN):
-				// - ALL rows y in [0..180) carry baseCode (Y~460, bin 3 [384..512), sigmaY = 4.5) + persistent static sub-Nyquist
-				//   HF texture (24.0 * sin(1.50x) * cos(1.50y)) clamped to [64..940], EXCEPT the top-right corner flat-noise bin-2 anchor.
-				//   No flat black top strip: removing y in [0..16) eliminates zero-quiet 5x5 NMIN bleed into post-NMIN N_u4 on by = 1..2.
-				//   Because w = 1.50 rad/px < pi/2 (1.5708), the texture stays strictly below half-res Nyquist (NVOF sees Sobel e = 0.000).
-				// - Top-right corner x in [288..320), y in [0..80) (bx = 18..19, by = 0..4 => 2 * 5 = 10 blocks >= levelMinBlocks = 8):
-				//   bin-2 flat-noise anchor (baseCode - 160 -> Y~300 in [256..384), sigmaY = 4.5, zero hfTex, clamped to [64..940]).
-				//   Because I / N_u4 ~ 0.98 >> 0.25, bin 2 populates nlf_t[2] ~ 19.0 on every frame.
-				// - Bin 3 holds 240 - 10 = 230 blocks: pre-NMIN LEVEL sees quiet min ~230 / p10 ~256 on all 230 bin-3 blocks (NLF_s[3] ~ 248..256),
-				//   while post-NMIN 5x5 NMIN shadow of [18..19] x [0..4] spans [16..19] x [0..6] minus [18..19] x [0..4] = 18 bin-3 blocks.
-				//   The 212 non-shadow bin-3 blocks retain high post-NMIN N_u4 ~ 230..256 in LiveGs-Off (g_off = 0.400, 88.7% of gsRoi),
-				//   while the 18 shadow blocks have post-NMIN N_u4 ~ 21..25 (~50+ non-border 8x8 regions/frame), pass skipGuard
-				//   (I / N_u4 ~ 0.95 >> 0.25), and feed nlf_t[3] ~ 19.0 (g_active ~ 0.858, dg ~ +0.458), up from 38.5% high-N_u4 gsRoi.
-				const int gsSrcW = 320, gsSrcH = 180;
-				const int gsAnchorX0 = 288;
+				// Use 640x360 (HalfLuma8 = 320x180, strictly above Ampere NV_OF_CAPS_HEIGHT_MIN = 144 with zero edge padding)
+				// with darkEdgeY = 0 in BuildGrainAndEdgeFrameP010 (baseY = 448, sigmaY = 4.5):
+				// - Non-periodic low-frequency macro anchor (amp 40, w <= 0.21 rad/px -> Sobel meanE ~ 0.00014, cancelled by
+				//   GrainSplit high-pass D = Y - G(2.5)Y, stays strictly in bin 3 [384..512) -> ~98.5% exact (0,0) NVOF lock).
+				// - Persistent static sub-Nyquist HF texture (18.0 * sin(1.35x) * cos(1.35y), w = 1.35 < pi/2): keeps post-NMIN
+				//   N_u4 ~ 158 >> 78.5 (g_off = 0.400) across >94% of gsRoi while staying phase-tolerant (I <= 38 << 78.5 under
+				//   small NVOF jitter) so temporal L1 cleanly separates N_b ~ 19 -> g_active ~ 0.86 (dg ~ +0.46, meanAbs >= 0.40 >> 0.125).
+				// - Top-right corner x in [608..640), y in [0..80) (bx = 38..39, by = 0..4 => 10 blocks >= levelMinBlocks = 8):
+				//   bin-2 flat-noise anchor (baseCode - 148 + 0.5*macro -> Y~300 in [256..384), sigmaY = 4.5, zero hfTex) so bin 2
+				//   populates nlf_t[2] ~ 19.0 and its 18 bin-3 5x5-NMIN shadow blocks feed nlf_t[3] ~ 19.0.
+				// - Static-position 3-bit binary-coded slot pad at x = 8, 24, 40 (width 8, y in [2..6)) encodes i in [0..7] in place
+				//   (Y = 860 for 1, Y = 160 for 0) with ZERO frame-to-frame horizontal marker motion for NVOF.
+				const int gsSrcW = 640, gsSrcH = 360;
+				const int gsWinW = gsSrcW * 2, gsWinH = gsSrcH * 2;
+				const int gsAnchorX0 = gsSrcW - 32;
 				const int gsAnchorY1 = 80;
-				const int gsAnchorShift = 160;
-				const int gsMarkerLuma = 860;
+				const int gsAnchorShift = 148;
+				const int gsBitOneLuma = 860;
+				const int gsBitZeroLuma = 160;
 				std::vector<std::vector<BYTE>> grainSeq;
 				for (int i = 0; i < 8; ++i)
 				{
-					std::vector<BYTE> gf = BuildGrainAndEdgeFrameP010(gsSrcW, gsSrcH, 0x7700ULL + static_cast<uint64_t>(i), 4.5, 2.0, 460, 0);
+					std::vector<BYTE> gf = BuildGrainAndEdgeFrameP010(gsSrcW, gsSrcH, 0x7700ULL + static_cast<uint64_t>(i), 4.5, 2.0, 448, 0);
 					const uint16_t* const yPlane = reinterpret_cast<const uint16_t*>(gf.data());
-					// Populate all rows y in [0..gsSrcH): top-right bin-2 flat-noise anchor (Y~300, zero hfTex) and bin-3 sub-Nyquist HF elsewhere (Y~460).
 					for (int y = 0; y < gsSrcH; ++y)
 					{
-						const double cy = std::cos(1.50 * static_cast<double>(y));
+						const double yd = static_cast<double>(y);
+						const double cy = std::cos(1.35 * yd);
 						const bool anchorRow = (y < gsAnchorY1);
 						for (int x = 0; x < gsSrcW; ++x)
 						{
+							const double xd = static_cast<double>(x);
 							const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(gsSrcW) + static_cast<size_t>(x);
 							const int baseCode = static_cast<int>(yPlane[idx] >> 6);
+							const double macro = 40.0 * (
+								0.45 * std::sin(0.07 * xd + 0.049 * yd) +
+								0.35 * std::cos(0.13 * xd - 0.104 * yd + 0.8) +
+								0.20 * std::sin(0.21 * xd + 0.189 * yd + 1.7));
 							if (anchorRow && x >= gsAnchorX0)
 							{
-								SetP010Y(gf, gsSrcW, x, y, ClampIntRange(baseCode - gsAnchorShift, 64, 940));
+								const double val = static_cast<double>(baseCode - gsAnchorShift) + 0.5 * macro;
+								SetP010Y(gf, gsSrcW, x, y, ClampIntRange(static_cast<int>(std::llround(val)), 64, 940));
 							}
 							else
 							{
-								const double hfTex = 24.0 * std::sin(1.50 * static_cast<double>(x)) * cy;
-								SetP010Y(gf, gsSrcW, x, y, ClampIntRange(static_cast<int>(std::llround(static_cast<double>(baseCode) + hfTex)), 64, 940));
+								const double hfTex = 18.0 * std::sin(1.35 * xd) * cy;
+								const double val = static_cast<double>(baseCode) + macro + hfTex;
+								SetP010Y(gf, gsSrcW, x, y, ClampIntRange(static_cast<int>(std::llround(val)), 64, 940));
 							}
 						}
 					}
-					// Stamp ground-truth 8-slot pool index marker directly over the active texture at [4+i*12 .. 10+i*12) x [2..6)
-					// (-> [8+i*24 .. 20+i*24) x [4..12) after 2x upscale, strictly outside gsRoi {24, 24, W-24, H-24} and away from [288..320))
-					// with Y=860 (+400 contrast over ~460 background; higher variance never lowers 10th-percentile NLF_s[3], BuildGrainAndEdgeFrameP010 chroma with sigmaC = 2.0 left untouched by stamping Y)
-					// so all legs compare the exact same dequeued grainSeq[slot] regardless of startup prime drops.
-					const int sx0 = 4 + i * 12;
-					for (int sy = 2; sy < 6; ++sy)
-						for (int sx = sx0; sx < sx0 + 6; ++sx)
-							SetP010Y(gf, gsSrcW, sx, sy, gsMarkerLuma);
+					// Stamp static-position 3-bit binary-coded pool index pads at [8+b*16 .. 16+b*16) x [2..6)
+					// (-> [16+b*32 .. 32+b*32) x [4..12) after 2x upscale, strictly outside gsRoi {24, 24, gsWinW-24, gsWinH-24})
+					// so all legs compare the exact same dequeued grainSeq[slot] with zero moving-marker motion for NVOF.
+					for (int b = 0; b < 3; ++b)
+					{
+						const int sx0 = 8 + b * 16;
+						const int padY = ((i >> b) & 1) ? gsBitOneLuma : gsBitZeroLuma;
+						for (int sy = 2; sy < 6; ++sy)
+							for (int sx = sx0; sx < sx0 + 8; ++sx)
+								SetP010Y(gf, gsSrcW, sx, sy, padY);
+					}
 					grainSeq.push_back(std::move(gf));
 				}
 				auto decodeGrainPoolSlot = [&](const CapturedImage10& img) -> size_t {
-					int bestSlot = 0;
-					double bestLuma = -1.0;
-					for (int slot = 0; slot < 8; ++slot)
+					size_t slot = 0u;
+					for (int b = 0; b < 3; ++b)
 					{
-						const int ox0 = 8 + slot * 24 + 2;
+						const int ox0 = 16 + b * 32 + 4;
 						const double m = MeasureMeanLuma10(img, { ox0, 5, ox0 + 8, 11 }, false);
-						if (m > bestLuma)
-						{
-							bestLuma = m;
-							bestSlot = slot;
-						}
+						// Midpoint between 160 (bit 0) and 860 (bit 1) is 510; require >= 150-code separation.
+						Assert::IsTrue(std::fabs(m - 510.0) > 150.0,
+							SweepWide("LiveHw02: ambiguous embedded P010 grainSeq bit " + std::to_string(b) +
+								" (mean=" + std::to_string(m) + ")").c_str());
+						if (m > 510.0)
+							slot |= (size_t(1u) << b);
 					}
-					// Midpoint threshold between ~460 active texture background and 860 pool marker (+400 contrast).
-					Assert::IsTrue(bestLuma > 650.0, L"LiveHw02: failed to decode embedded P010 grainSeq slot marker");
-					return static_cast<size_t>(bestSlot);
+					return slot;
 				};
 
 				bool haveTargetGrainSeq = false;
@@ -3539,7 +3546,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.sections = MakeProbeSec(inCfg.c_str(), "", "automatic_crop: false\n", "", "",
 						"low_latency_path: off\ntarget_latency_ms: 1\n");
 					opt.width = gsSrcW; opt.height = gsSrcH;
-					opt.windowWidth = W; opt.windowHeight = H;
+					opt.windowWidth = gsWinW; opt.windowHeight = gsWinH;
 					opt.encoding = VideoFrameEncoding::P010;
 					opt.queueCapacity = 14;
 					opt.queueStartupPolicy = 5;
@@ -3570,7 +3577,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					for (size_t ci = 0; ci < leg.captureJsons.size(); ++ci)
 					{
 						CapturedImage10 cand;
-						const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[ci], W, H, &cand);
+						const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[ci], gsWinW, gsWinH, &cand);
 						Assert::IsTrue(cv.valid);
 						seqDiag += " " + std::to_string(cv.sourceSequence);
 						if (cv.sourceSequence >= leg.firstMainLoopSeq + 5u)
@@ -3626,7 +3633,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						"", "automatic_crop: false\n", "", "",
 						"low_latency_path: off\ntarget_latency_ms: 1\n");
 					preOpt.width = gsSrcW; preOpt.height = gsSrcH;
-					preOpt.windowWidth = W; preOpt.windowHeight = H;
+					preOpt.windowWidth = gsWinW; preOpt.windowHeight = gsWinH;
 					preOpt.encoding = VideoFrameEncoding::P010;
 					preOpt.queueCapacity = 14;
 					preOpt.queueStartupPolicy = 5;
@@ -3766,17 +3773,15 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				// On the live DLL path OfferGrainSeparationFrame fills P10g-only (wantPixelOutputs=false, no Option-B neighbours),
 				// so activeTier differentiates tier policy/status while L1/L2 drives kP10gGrainLevel identically across active tiers
 				// (direct Option-B CleanD/GrainD tier differentiation is tested in the TemporalEstimator::Compute test above).
-				const RectInt gsRoi{ 24, 24, W - 24, H - 24 };
+				const RectInt gsRoi{ 24, 24, gsWinW - 24, gsWinH - 24 };
 				const DiffMetrics gsMinVsOff = MeasureMaxAbsAndMeanDiff(gsImgMin, gsImgOff, gsRoi);
 				const DiffMetrics gsFullVsOff = MeasureMaxAbsAndMeanDiff(gsImgFull, gsImgOff, gsRoi);
 				const DiffMetrics gsGateOffVsOff = MeasureMaxAbsAndMeanDiff(gsImgGateOff, gsImgOff, gsRoi);
 				// Analytic 10-bit quantization floor (1/8 LSB = 0.125 code; strictly tighter than 0.10) for 2x hybrid
 				// adaptive_upscale under production defaults (lanczos3 vs catmull_rom, antiring = 0.5, wBase = 1.0, motion = off):
-				// with the top-right corner bin-2 anchor + full-frame sub-Nyquist sigmaY = 4.5 stimulus (w = 1.50 rad/px < pi/2 = 1.5708;
-				// bw = 20, bh = 12 => 240 blocks; corner [18..19] x [0..4] = 10 blocks in bin 2 at Y~300, zero hfTex -> I/N_u4 ~ 0.98
-				// populates nlf_t[2] ~ 19.0; bin 3 holds 230 blocks with pre-NMIN LEVEL quiet min ~230 / p10 ~256 (NLF_s[3] ~ 248..256), leaving
-				// post-NMIN N_u4 ~ 230..256 on the 212 non-shadow bin-3 blocks in LiveGs-Off (g_off = 0.400, 88.7% of gsRoi) while the 18
-				// post-NMIN shadow blocks (N_u4 ~ 21..25) feed nlf_t[3] ~ 19.0 (g_active ~ 0.858, dg ~ +0.458, Sobel e = 0.000)).
+				// with the 640x360 -> 1280x720 macro-anchored + sub-Nyquist 18.0*sin(1.35x)*cos(1.35y) stimulus, >94% of gsRoi holds
+				// N_u4 ~ 158 >> 78.5 in LiveGs-Off (g_off = 0.400) while NVOF locks ~98.5% exact (0,0) and temporal L1 resolves
+				// N_b ~ 19 -> g_active ~ 0.86 (dg ~ +0.46, Sobel meanE ~ 0.00014), yielding meanAbs >= 0.40 >> 0.125.
 				constexpr double kGrainSepMinMeanAbsCodes10 = 1.0 / 8.0;
 				Assert::IsTrue(gsMinVsOff.maxAbsCode >= 1.0 && gsMinVsOff.meanAbsDelta >= kGrainSepMinMeanAbsCodes10 &&
 					gsFullVsOff.maxAbsCode >= 1.0 && gsFullVsOff.meanAbsDelta >= kGrainSepMinMeanAbsCodes10 &&
