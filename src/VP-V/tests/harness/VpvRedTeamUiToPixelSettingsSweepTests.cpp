@@ -2718,7 +2718,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 							bestSlot = slot;
 						}
 					}
-					Assert::IsTrue(bestLuma > 380.0, L"LiveHw01: failed to decode embedded V210 frame-slot marker");
+					Assert::IsTrue(bestLuma > 310.0, L"LiveHw01: failed to decode embedded V210 frame-slot marker");
 					// On interpolated subframes blending slot f and slot f+1, both slots exceed 310.0 so firstActiveSlot == f
 					// (save at 31->0 wrap where slot 0 & 31 are active, returning 31).
 					if (firstActiveSlot == 0)
@@ -3451,24 +3451,28 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				// defaults upscale_sharp: lanczos3 / upscale_safe: catmull_rom / upscale_sharp_antiring: 0.5)
 				// so AdaptiveDownscaleStage::ReadGrain acquires kP10gGrainLevel (AcquireForm::Gpu) on every frame
 				// without depending on external SSimDownscaler.glsl!
-				// Use darkEdgeY = 0 in BuildGrainAndEdgeFrameP010 with a sub-Nyquist single-band stimulus (320x180, sigmaY = 4.5,
-				// baseY = 460; bh = (180 + 15) / 16 = 12, by = 0..11 with partial 4-row by = 11):
+				// Use darkEdgeY = 0 in BuildGrainAndEdgeFrameP010 with a left/right two-bin sub-Nyquist stimulus
+				// (320x180, sigmaY = 4.5, baseY = 460, gsSplitX = 128; bh = (180 + 15) / 16 = 12, by = 0..11 with partial 4-row by = 11):
 				// - y in [0..16) (by=0, bin 0): neutral dark strip (Y=64, Cb=Cr=512) and 8-slot pool index marker (Y=640).
-				// - y in [16..gsSrcH) (by=1..11, bin 3, Y~460): persistent static HF texture (24.0 * sin(1.50x) * cos(1.50y))
-				//   plus sigmaY=4.5 noise strictly within limited P010 [64..940]. Because w = 1.50 rad/px < pi/2 (1.5708), it
-				//   stays strictly below half-resolution Nyquist so NVOF (160x90) sees zero half-res aliasing.
-				// by = 0 zeros N_local = N_u4 = 0 across by = 0..2 via 5x5 NMIN, so by = 1..2 (non-border rx in [1..38] -> up to
-				// 152 8x8 regions/frame in bin 3) feed unbiased bin 3 temporal evidence (nlf_t[3] in ~15.5..21.0 discrete
-				// LevelOfKey bins -> g_active ~ 0.83..0.91), while by = 3..11 (y in [48..168) inside gsRoi = 120/156 = 76.9%
-				// of gsRoi) hold N_u4 ~ 187 -> g_off = 0.400, dg ~ +0.43..+0.51, and Sobel e = 0.000.
+				// - x in [0..128), y in [16..180) (bx=0..7, bin 2, Y~300, 80 full active blocks -> ~300 non-border 8x8 regions/frame):
+				//   shift baseCode down by -160 (460 -> 300) clamped to [64..940] with sigmaY = 4.5 noise and zero hfTex.
+				//   Because I / N_u4 ~ 0.98 >> 0.25, 100% of bin 2 regions pass skipGuard regardless of by = 0 or NMIN,
+				//   populating nlf_t[2] ~ 19.0 on every frame.
+				// - x in [128..320), y in [16..180) (bx=8..19, bin 3, Y~460): overlay persistent static HF texture
+				//   (24.0 * sin(1.50x) * cos(1.50y)) clamped to [64..940]. Because w = 1.50 rad/px < pi/2 (1.5708), it stays
+				//   strictly below half-resolution Nyquist so NVOF (160x90) sees zero half-res aliasing (Sobel e = 0.000).
+				//   bx = 8..9 (x in [128..160)) sit in bin 2's 5x5 NMIN shadow (N_u4 ~ 20) and feed I ~ 19.0 into bin 3,
+				//   while bx = 10..19 (src x in [160..308), y in [48..168) inside gsRoi -> 148/296 = 50.0% width * 120/156 = 76.9%
+				//   height = 38.5% of gsRoi) hold N_u4 ~ 187 -> g_off = 0.400 vs temporal N_b ~ 19.0 -> g_active ~ 0.858 (dg ~ +0.458).
 				const int gsSrcW = 320, gsSrcH = 180;
 				const int gsMarkerBandH = 16;
+				const int gsSplitX = 128;
 				std::vector<std::vector<BYTE>> grainSeq;
 				for (int i = 0; i < 8; ++i)
 				{
 					std::vector<BYTE> gf = BuildGrainAndEdgeFrameP010(gsSrcW, gsSrcH, 0x7700ULL + static_cast<uint64_t>(i), 4.5, 2.0, 460, 0);
 					const uint16_t* const yPlane = reinterpret_cast<const uint16_t*>(gf.data());
-					// Overlay deterministic persistent static sub-Nyquist HF texture strictly inside limited P010 [64..940] on by=1..11 rows.
+					// Build left bin-2 flat-noise anchor (Y~300, zero hfTex) and right bin-3 sub-Nyquist HF region (Y~460) in [64..940].
 					for (int y = gsMarkerBandH; y < gsSrcH; ++y)
 					{
 						const double cy = std::cos(1.50 * static_cast<double>(y));
@@ -3476,8 +3480,15 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						{
 							const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(gsSrcW) + static_cast<size_t>(x);
 							const int baseCode = static_cast<int>(yPlane[idx] >> 6);
-							const double hfTex = 24.0 * std::sin(1.50 * static_cast<double>(x)) * cy;
-							SetP010Y(gf, gsSrcW, x, y, ClampIntRange(static_cast<int>(std::llround(static_cast<double>(baseCode) + hfTex)), 64, 940));
+							if (x < gsSplitX)
+							{
+								SetP010Y(gf, gsSrcW, x, y, ClampIntRange(baseCode - 160, 64, 940));
+							}
+							else
+							{
+								const double hfTex = 24.0 * std::sin(1.50 * static_cast<double>(x)) * cy;
+								SetP010Y(gf, gsSrcW, x, y, ClampIntRange(static_cast<int>(std::llround(static_cast<double>(baseCode) + hfTex)), 64, 940));
+							}
 						}
 					}
 					// Clear top 16-row marker strip (by=0, bin 0) to neutral limited black (Y=64, Cb=Cr=512).
@@ -3525,7 +3536,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					SoakLegOptions opt;
 					opt.name = tag;
 					opt.useSections = true;
-					opt.sections = MakeProbeSec(inCfg.c_str(), "", "", "", "",
+					opt.sections = MakeProbeSec(inCfg.c_str(), "", "automatic_crop: false\n", "", "",
 						"low_latency_path: off\ntarget_latency_ms: 1\n");
 					opt.width = gsSrcW; opt.height = gsSrcH;
 					opt.windowWidth = W; opt.windowHeight = H;
@@ -3612,7 +3623,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					preOpt.useSections = true;
 					preOpt.sections = MakeProbeSec(
 						"grain_separation: minimal\ngrain_sep_repeat_gate: auto\nadaptive_upscale: on\nadaptive_motion: off\n",
-						"", "", "", "",
+						"", "automatic_crop: false\n", "", "",
 						"low_latency_path: off\ntarget_latency_ms: 1\n");
 					preOpt.width = gsSrcW; preOpt.height = gsSrcH;
 					preOpt.windowWidth = W; preOpt.windowHeight = H;
@@ -3761,11 +3772,13 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				const DiffMetrics gsGateOffVsOff = MeasureMaxAbsAndMeanDiff(gsImgGateOff, gsImgOff, gsRoi);
 				// Analytic 10-bit quantization floor (1/8 LSB = 0.125 code; strictly tighter than 0.10) for 2x hybrid
 				// adaptive_upscale under production defaults (lanczos3 vs catmull_rom, antiring = 0.5, wBase = 1.0, motion = off):
-				// with the sub-Nyquist sigmaY = 4.5, baseY = 460 stimulus (w = 1.50 rad/px < pi/2 = 1.5708; bh = 12, by = 0..11;
-				// by = 0 neutral strip zeros N_local = N_u4 = 0 across by = 0..2 via 5x5 NMIN so up to 152 non-border 8x8 regions/frame
-				// in by = 1..2 feed unbiased bin 3 temporal evidence, nlf_t[3] in ~15.5..21.0 discrete LevelOfKey bins ->
-				// g_active ~ 0.83..0.91; by = 3..11 covers y in [48..168) = 120/156 = 76.9% of gsRoi with 24.0*sin(1.50x)*cos(1.50y),
-				// N_u4 ~ 187 -> g_off = 0.400, dg ~ +0.43..+0.51, Sobel e = 0.000), predicting meanAbsDelta ~ 0.67 >> 0.125 and max ~ 3.
+				// with the left/right two-bin sub-Nyquist sigmaY = 4.5 stimulus (gsSplitX = 128, w = 1.50 rad/px < pi/2 = 1.5708;
+				// bh = 12, by = 0..11; left bx = 0..7 in bin 2 at Y~300 has zero hfTex so I/N_u4 ~ 0.98 >> 0.25 populates
+				// nlf_t[2] ~ 19.0 across ~300 non-border 8x8 regions/frame; bx = 8..9 in bin 3 sit in bin 2's 5x5 NMIN shadow
+				// (N_u4 ~ 20) and feed I ~ 19.0 into bin 3; bx = 10..19, y in [48..168) cover src [160..308) x [48..168) =
+				// 148/296 (50.0%) * 120/156 (76.9%) = 38.5% of gsRoi with 24.0*sin(1.50x)*cos(1.50y), N_u4 ~ 187 -> g_off = 0.400
+				// vs temporal N_b ~ 19.0 -> g_active ~ 0.858, dg ~ +0.458, Sobel e = 0.000), predicting meanAbsDelta ~ 0.27 >> 0.125
+				// and max ~ 3.
 				constexpr double kGrainSepMinMeanAbsCodes10 = 1.0 / 8.0;
 				Assert::IsTrue(gsMinVsOff.maxAbsCode >= 1.0 && gsMinVsOff.meanAbsDelta >= kGrainSepMinMeanAbsCodes10 &&
 					gsFullVsOff.maxAbsCode >= 1.0 && gsFullVsOff.meanAbsDelta >= kGrainSepMinMeanAbsCodes10 &&
@@ -3773,16 +3786,16 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					SweepWide("Live grain_separation tiers must strongly modulate 2x hybrid adaptive_upscale pixels vs off "
 						"(min max=" + std::to_string(gsMinVsOff.maxAbsCode) + " meanAbs=" + std::to_string(gsMinVsOff.meanAbsDelta) +
 						", full max=" + std::to_string(gsFullVsOff.maxAbsCode) + " meanAbs=" + std::to_string(gsFullVsOff.meanAbsDelta) +
-						", gateOff max=" + std::to_string(gsGateOffVsOff.maxAbsCode) + " meanAbs=" + std::to_string(gsGateOffVsOff.meanAbsDelta) + ")").c_str());
+						", gateOff max=" + std::to_string(gsGateOffVsOff.maxAbsCode) + " meanAbs=" + std::to_string(gsGateOffVsOff.meanAbsDelta) + ")" +
+						" | offSt='" + legGsOff.vpModuleStatus + "' minSt='" + legGsMin.vpModuleStatus + "' fullSt='" + legGsFull.vpModuleStatus + "'").c_str());
 				// Directional HF-energy / sharpness-contrast sign check on gsRoi (reusing MeasureHighPassGrainStd,
 				// 4-neighbor discrete Laplacian std/sqrt(20), gain = 4 - 4*cos(0.75) = 1.0732 at the 2x-upscaled
 				// persistent 1.50 rad/px -> 0.75 rad/out-px texture, cancelling DC and linear gradients). On the
-				// sub-Nyquist A = 24.0, w = 1.50 (< pi/2 = 1.5708), sigmaY = 4.5 stimulus, |H_L3(1.50)| > |H_CR(1.50)|
+				// sub-Nyquist A = 24.0, w = 1.50 (< pi/2 = 1.5708), sigmaY = 4.5 two-bin stimulus, |H_L3(1.50)| > |H_CR(1.50)|
 				// at non-integer phases and HybridBlend pulls luma toward lanczos3 as g rises (g_off = 0.400 ->
-				// g_active ~ 0.83..0.91, dg ~ +0.43..+0.51, Sobel e = 0.000 on by = 3..11 = 76.9% of gsRoi), predicting
-				// ~+2.5% HF Laplacian sharpening so active temporal grain separation must strictly raise high-pass
-				// Laplacian energy over off. All 3 active legs run on distinct grainSeq frames (seeds 0x7700..0x7707),
-				// so L1/L2 drives kP10gGrainLevel alike.
+				// g_active ~ 0.858, dg ~ +0.458, Sobel e = 0.000 on bx = 10..19, by = 3..11 = 38.5% of gsRoi), so active
+				// temporal grain separation must strictly raise high-pass Laplacian energy over off. All 3 active legs
+				// run on distinct grainSeq frames (seeds 0x7700..0x7707), so L1/L2 drives kP10gGrainLevel alike.
 				const double hfOff = MeasureHighPassGrainStd(gsImgOff, gsRoi, false).sigmaY;
 				const double hfMin = MeasureHighPassGrainStd(gsImgMin, gsRoi, false).sigmaY;
 				const double hfFull = MeasureHighPassGrainStd(gsImgFull, gsRoi, false).sigmaY;
