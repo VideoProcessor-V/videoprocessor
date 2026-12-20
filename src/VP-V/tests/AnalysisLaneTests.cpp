@@ -4837,7 +4837,14 @@ namespace AnalysisLaneTestsNs
 
 				Assert::IsTrue(set.StateOf(0) == SlotState::Empty, L"fresh slot 0 starts Empty");
 				Assert::IsFalse(SlotBlocksCarried(set, 0), L"Empty slot must allow carried lookup");
+				Assert::IsFalse(SlotBlocksCarriedWrite(set, 0), L"Empty slot must allow carried write");
 				Assert::IsFalse(SlotBlocksCarried(set, 3), L"Empty slot 3 must allow carried lookup");
+				Assert::IsFalse(SlotBlocksCarriedWrite(set, 3), L"Empty slot 3 must allow carried write");
+
+				// Overflow boundary guard (seq > kSlotSeqMask - kRing): both helpers fail closed.
+				const uint64_t kOverflowSeq = kSlotSeqMask - uint64_t(kRing) + 1u;
+				Assert::IsTrue(SlotBlocksCarried(set, kOverflowSeq), L"overflow seq must fail closed for carried lookup");
+				Assert::IsTrue(SlotBlocksCarriedWrite(set, kOverflowSeq), L"overflow seq must fail closed for carried write");
 
 				// Slot 0: Claimed -> Writing -> Published -> Sealed -> Released.
 				LaneTicket t0;
@@ -4854,24 +4861,35 @@ namespace AnalysisLaneTestsNs
 				Assert::IsTrue(set.Publish(t0) == PublishResult::Published);
 				Assert::IsTrue(set.StateOf(0) == SlotState::Published);
 				Assert::IsFalse(SlotBlocksCarried(set, 0), L"Published slot must allow carried lookup");
+				Assert::IsFalse(SlotBlocksCarriedWrite(set, 0), L"Published slot must allow carried write");
 
 				Assert::IsTrue(set.Seal(0, acceptAll).outcome == SealOutcome::Sealed);
 				Assert::IsTrue(set.StateOf(0) == SlotState::Sealed);
 				Assert::IsFalse(SlotBlocksCarried(set, 0), L"Sealed slot must allow carried lookup");
+				Assert::IsFalse(SlotBlocksCarriedWrite(set, 0), L"Sealed slot must allow carried write");
 
 				Assert::IsTrue(set.Release(0, 0));
 				Assert::IsTrue(set.StateOf(0) == SlotState::Released);
 				Assert::IsFalse(SlotBlocksCarried(set, 0), L"Released slot must allow carried lookup (Bug 4A)");
+				Assert::IsFalse(SlotBlocksCarriedWrite(set, 0), L"Released slot must allow carried write");
 				Assert::IsFalse(SlotBlocksCarried(set, uint64_t(kRing)), L"older-seq tenant (0 < 4) must not block newer seq 4");
+				Assert::IsFalse(SlotBlocksCarriedWrite(set, uint64_t(kRing)), L"older-seq tenant (0 < 4) must not block carried write for seq 4");
 
-				// Reuse slot 0 with newer seq 4 -> w.seq > mine must allow carried lookup for seq 0 (Bug 4A) while allowing seq 4 and future seq 8.
+				// Reuse slot 0 with newer seq 4 -> w.seq != mine must not block seq 0 or seq 8 even while slot 0 is Writing seq 4.
 				LaneTicket t4;
 				Assert::IsTrue(set.Claim(uint64_t(kRing), Provenance::AheadLane, ~uint64_t(0), &t4) == ClaimResult::Claimed);
 				Assert::IsTrue(set.StartWriting(t4));
+				Assert::IsFalse(SlotBlocksCarried(set, 0), L"Writing seq 4 must not block carried lookup for older seq 0 (Bug 4A)");
+				Assert::IsFalse(SlotBlocksCarriedWrite(set, 0), L"Writing seq 4 must not block carried write for older seq 0");
+				Assert::IsFalse(SlotBlocksCarried(set, uint64_t(kRing) * 2u), L"Writing seq 4 must not block carried lookup for newer seq 8");
+				Assert::IsFalse(SlotBlocksCarriedWrite(set, uint64_t(kRing) * 2u), L"Writing seq 4 must not block carried write for newer seq 8");
 				Assert::IsTrue(set.Publish(t4) == PublishResult::Published);
 				Assert::IsFalse(SlotBlocksCarried(set, 0), L"newer-seq slot (4 > 0) must allow carried lookup for seq 0 (Bug 4A)");
+				Assert::IsFalse(SlotBlocksCarriedWrite(set, 0), L"newer-seq slot (4 > 0) must allow carried write for seq 0");
 				Assert::IsFalse(SlotBlocksCarried(set, uint64_t(kRing)), L"Published seq 4 itself must stay allowed");
+				Assert::IsFalse(SlotBlocksCarriedWrite(set, uint64_t(kRing)), L"Published seq 4 itself must stay allowed for write");
 				Assert::IsFalse(SlotBlocksCarried(set, uint64_t(kRing) * 2u), L"older-seq tenant (4 < 8) must not block seq 8");
+				Assert::IsFalse(SlotBlocksCarriedWrite(set, uint64_t(kRing) * 2u), L"older-seq tenant (4 < 8) must not block carried write for seq 8");
 
 				// Slot 1: Abandoned -> Rejected -> Live.
 				LaneTicket t1;
@@ -4892,6 +4910,7 @@ namespace AnalysisLaneTestsNs
 				Assert::IsTrue(set.CommitLive(1, liveHdr));
 				Assert::IsTrue(set.StateOf(1) == SlotState::Live);
 				Assert::IsFalse(SlotBlocksCarried(set, 1), L"Live slot must allow carried lookup");
+				Assert::IsFalse(SlotBlocksCarriedWrite(set, 1), L"Live slot must allow carried write");
 
 				// Slot 2: RejectedLaneOwned -> LiveLaneOwned -> ReleasedLaneOwned.
 				LaneTicket t2;
@@ -4907,10 +4926,12 @@ namespace AnalysisLaneTestsNs
 				Assert::IsTrue(set.CommitLive(2, liveLaneHdr));
 				Assert::IsTrue(set.StateOf(2) == SlotState::LiveLaneOwned);
 				Assert::IsFalse(SlotBlocksCarried(set, 2), L"LiveLaneOwned slot must allow carried lookup");
+				Assert::IsFalse(SlotBlocksCarriedWrite(set, 2), L"LiveLaneOwned slot must allow carried write");
 
 				Assert::IsTrue(set.Release(2, 0));
 				Assert::IsTrue(set.StateOf(2) == SlotState::ReleasedLaneOwned);
 				Assert::IsFalse(SlotBlocksCarried(set, 2), L"ReleasedLaneOwned slot must allow carried lookup (Bug 4A)");
+				Assert::IsFalse(SlotBlocksCarriedWrite(set, 2), L"ReleasedLaneOwned slot must allow carried write");
 			}
 
 			// Part B: CarriedCpuCache::Put / Find stamp, null-indicator, handover, and erase methods.
@@ -5306,8 +5327,8 @@ namespace AnalysisLaneTestsNs
 			Assert::IsFalse(oldInd->HandedOver());
 			Assert::IsTrue(PublishedSlotValid(set, 1, oldInd.get(), mask),
 				L"positive control: PublishedSlotValid must return true before HandOverTo");
-			Assert::IsTrue(PublishedSlotValid(set, 1, oldInd.get(), 0),
-				L"positive control: PublishedSlotValid with readsMask=0 must return true before HandOverTo");
+			Assert::IsTrue(PublishedSlotValid(set, 1, oldInd.get()),
+				L"positive control: PublishedSlotValid with default readsMask sentinel must return true before HandOverTo");
 
 			std::vector<uint8_t> dst(bufs.Bytes(), uint8_t(0xA5));
 			const PublishedRead prBefore = ReadPublishedBytes(set, bufs, 1,
@@ -5321,8 +5342,8 @@ namespace AnalysisLaneTestsNs
 			Assert::IsTrue(oldInd->HandedOver());
 			Assert::IsFalse(PublishedSlotValid(set, 1, oldInd.get(), mask),
 				L"PublishedSlotValid must return false after HandOverTo");
-			Assert::IsFalse(PublishedSlotValid(set, 1, oldInd.get(), 0),
-				L"PublishedSlotValid with readsMask=0 must return false after HandOverTo");
+			Assert::IsFalse(PublishedSlotValid(set, 1, oldInd.get()),
+				L"PublishedSlotValid with default readsMask sentinel must return false after HandOverTo");
 
 			const uint8_t kSentinel = 0x5Au;
 			std::fill(dst.begin(), dst.end(), kSentinel);
@@ -5343,9 +5364,9 @@ namespace AnalysisLaneTestsNs
 				[&dst, &passCalled](const uint8_t* p, size_t n) {
 					passCalled = true;
 					std::copy_n(p, n, dst.data());
-				}, oldInd.get(), 0);
+				}, oldInd.get());
 			Assert::IsTrue(prAfterDefaultMask == PublishedRead::Recycled && !passCalled,
-				L"ReadPublishedBytes with readsMask=0 must fail closed after HandOverTo");
+				L"ReadPublishedBytes with default readsMask sentinel must fail closed after HandOverTo");
 		}
 
 		// 3. Concurrent ComputeCpuOwnerForm vs LaneRunner::PrepareJob across 240 consecutive frames
@@ -5418,7 +5439,7 @@ namespace AnalysisLaneTestsNs
 					if (chunk_ == 0u) {
 						if (job.seq <= phased_ && (job.seq % 4u) == 2u) {
 							std::unique_lock<std::mutex> lk(mtx_);
-							cv_.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+							cv_.wait_for(lk, std::chrono::milliseconds(200), [&]() {
 								return stop_ || (sawWritingSeq_ != ~uint64_t(0) && sawWritingSeq_ >= job.seq);
 							});
 						}
@@ -5467,7 +5488,7 @@ namespace AnalysisLaneTestsNs
 					std::unique_lock<std::mutex> lk(syncMtx);
 					inClaimedSeq = seq;
 					syncCv.notify_all();
-					const bool wokeByRender = syncCv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+					const bool wokeByRender = syncCv.wait_for(lk, std::chrono::milliseconds(200), [&]() {
 						return stop || renderComputedSeq == seq;
 					});
 					if (wokeByRender && !stop && renderSawClaimedSeq == seq)
@@ -5500,151 +5521,156 @@ namespace AnalysisLaneTestsNs
 			lane.OnRenderStart(0, 4000);
 			lane.OnFrameRetired(0, 0);
 
-			lane.SetWorkersRunning(true);
-			std::thread worker([&]() {
-				for (;;) {
-					{
-						std::unique_lock<std::mutex> lk(syncMtx);
-						if (stop)
-							break;
-						if (holdWorker) {
-							workerPaused = true;
-							syncCv.notify_all();
-							syncCv.wait(lk, [&]() { return stop || !holdWorker; });
-							workerPaused = false;
-							if (stop)
-								break;
-						}
-					}
-					if (!lane.StepWorker(Backend::Cpu, 1000))
-						std::this_thread::yield();
-				}
-			});
-			struct WorkerJoinGuard {
-				std::mutex& mtx;
-				std::condition_variable& cv;
-				bool& stopFlag;
-				std::thread& th;
-				AnalysisLane& ln;
-				~WorkerJoinGuard()
-				{
-					{
-						std::lock_guard<std::mutex> lk(mtx);
-						stopFlag = true;
-					}
-					cv.notify_all();
-					if (th.joinable())
-						th.join();
-					ln.SetWorkersRunning(false);
-				}
-			} joinGuard{ syncMtx, syncCv, stop, worker, lane };
-
 			uint64_t idleHits = 0;
 			uint64_t writingHits = 0;
 			uint64_t publishedHits = 0;
-			std::vector<uint8_t> out(halfBytes, 0);
-			std::vector<uint8_t> expected(halfBytes, 0);
-
-			for (uint64_t s = 1; s <= kFrames; ++s) {
-				const SourceFrameView sf = viewOf(s);
-				Assert::IsTrue(VpLaneProducts::ComputeHalfLuma(sf, expected.data(), expected.size()));
-
-				if (s <= kPhasedFrames && (s % 4u) == 0u) {
-					// Idle: keep worker paused outside StepWorker while ComputeCpuOwnerForm runs first.
-					bool workerIdlePaused = false;
-					{
-						std::unique_lock<std::mutex> lk(syncMtx);
-						holdWorker = true;
-						workerIdlePaused = syncCv.wait_for(lk, std::chrono::milliseconds(50), [&]() { return workerPaused; });
-					}
-					lane.OnSourceFrame(sf);
-					Assert::IsTrue(lane.ComputeCpuOwnerForm(kP1HalfLuma, s, out.data(), out.size()),
-						L"Idle phase ComputeCpuOwnerForm must succeed");
-					Assert::IsTrue(out == expected, L"Idle phase output must be bit-exact");
-					if (workerIdlePaused)
-						++idleHits;
-					{
-						std::lock_guard<std::mutex> lk(syncMtx);
-						holdWorker = false;
-					}
-					syncCv.notify_all();
-				} else if (s <= kPhasedFrames && (s % 4u) == 1u) {
-					// Claimed: worker enters PrepareJob and pauses briefly inside workerAdopt_ (Phase::Claimed).
-					{
-						std::lock_guard<std::mutex> lk(syncMtx);
-						holdWorker = false;
-					}
-					syncCv.notify_all();
-					lane.OnSourceFrame(sf);
-					{
-						std::unique_lock<std::mutex> lk(syncMtx);
-						if (syncCv.wait_for(lk, std::chrono::milliseconds(50), [&]() { return inClaimedSeq == s; }))
-							renderSawClaimedSeq = s;
-					}
-					Assert::IsTrue(lane.ComputeCpuOwnerForm(kP1HalfLuma, s, out.data(), out.size()),
-						L"Claimed phase ComputeCpuOwnerForm must succeed");
-					Assert::IsTrue(out == expected, L"Claimed phase output must be bit-exact");
-				} else if (s <= kPhasedFrames && (s % 4u) == 2u) {
-					// Writing: wait until worker enters Begin, release chunk 1 wait, then invoke ComputeCpuOwnerForm.
-					{
-						std::lock_guard<std::mutex> lk(syncMtx);
-						holdWorker = false;
-					}
-					syncCv.notify_all();
-					lane.OnSourceFrame(sf);
-					{
-						std::unique_lock<std::mutex> lk(syncMtx);
-						if (syncCv.wait_for(lk, std::chrono::milliseconds(50), [&]() { return inWritingSeq == s; })) {
-							++writingHits;
-							renderSawWritingSeq = s;
+			{
+				lane.SetWorkersRunning(true);
+				std::thread worker([&]() {
+					for (;;) {
+						{
+							std::unique_lock<std::mutex> lk(syncMtx);
+							if (stop)
+								break;
+							if (holdWorker) {
+								workerPaused = true;
+								syncCv.notify_all();
+								syncCv.wait(lk, [&]() { return stop || !holdWorker; });
+								workerPaused = false;
+								if (stop)
+									break;
+							}
 						}
+						if (!lane.StepWorker(Backend::Cpu, 1000))
+							std::this_thread::yield();
 					}
-					syncCv.notify_all();
-					Assert::IsTrue(lane.ComputeCpuOwnerForm(kP1HalfLuma, s, out.data(), out.size()),
-						L"Writing phase ComputeCpuOwnerForm must succeed");
-					Assert::IsTrue(out == expected, L"Writing phase output must be bit-exact");
-				} else if (s <= kPhasedFrames && (s % 4u) == 3u) {
-					// Published: let worker publish before calling ComputeCpuOwnerForm.
+				});
+				struct WorkerJoinGuard {
+					std::mutex& mtx;
+					std::condition_variable& cv;
+					bool& stopFlag;
+					std::thread& th;
+					AnalysisLane& ln;
+					~WorkerJoinGuard()
 					{
-						std::lock_guard<std::mutex> lk(syncMtx);
-						holdWorker = false;
+						{
+							std::lock_guard<std::mutex> lk(mtx);
+							stopFlag = true;
+						}
+						cv.notify_all();
+						if (th.joinable())
+							th.join();
+						ln.SetWorkersRunning(false);
 					}
-					syncCv.notify_all();
-					lane.OnSourceFrame(sf);
-					const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
-					while (set.StateOf(s) != SlotState::Published && std::chrono::steady_clock::now() < deadline)
-						std::this_thread::yield();
-					if (set.StateOf(s) == SlotState::Published)
-						++publishedHits;
-					Assert::IsTrue(lane.ComputeCpuOwnerForm(kP1HalfLuma, s, out.data(), out.size()),
-						L"Published phase ComputeCpuOwnerForm must succeed");
-					Assert::IsTrue(out == expected, L"Published phase output must be bit-exact");
-				} else {
-					// Free-running concurrent stress across remaining frames.
-					{
-						std::lock_guard<std::mutex> lk(syncMtx);
-						holdWorker = false;
-					}
-					syncCv.notify_all();
-					lane.OnSourceFrame(sf);
-					Assert::IsTrue(lane.ComputeCpuOwnerForm(kP1HalfLuma, s, out.data(), out.size()),
-						L"Concurrent ComputeCpuOwnerForm must succeed");
-					Assert::IsTrue(out == expected, L"Concurrent output must be bit-exact");
-				}
+				} joinGuard{ syncMtx, syncCv, stop, worker, lane };
 
-				const auto pubDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
-				while (!HasContent(set.StateOf(s)) && std::chrono::steady_clock::now() < pubDeadline)
-					std::this_thread::yield();
-				Assert::IsTrue(HasContent(set.StateOf(s)),
-					L"worker must publish or adopt frame before render seals it");
-				lane.OnRenderStart(s, 4000);
-				lane.OnFrameRetired(s, 0);
+				std::vector<uint8_t> out(halfBytes, 0);
+				std::vector<uint8_t> expected(halfBytes, 0);
+
+				for (uint64_t s = 1; s <= kFrames; ++s) {
+					const SourceFrameView sf = viewOf(s);
+					Assert::IsTrue(VpLaneProducts::ComputeHalfLuma(sf, expected.data(), expected.size()));
+
+					if (s <= kPhasedFrames && (s % 4u) == 0u) {
+						// Idle: keep worker paused outside StepWorker while ComputeCpuOwnerForm runs first.
+						bool workerIdlePaused = false;
+						{
+							std::unique_lock<std::mutex> lk(syncMtx);
+							holdWorker = true;
+							workerIdlePaused = syncCv.wait_for(lk, std::chrono::milliseconds(200), [&]() { return workerPaused; });
+						}
+						lane.OnSourceFrame(sf);
+						Assert::IsTrue(lane.ComputeCpuOwnerForm(kP1HalfLuma, s, out.data(), out.size()),
+							L"Idle phase ComputeCpuOwnerForm must succeed");
+						Assert::IsTrue(out == expected, L"Idle phase output must be bit-exact");
+						if (workerIdlePaused)
+							++idleHits;
+						{
+							std::lock_guard<std::mutex> lk(syncMtx);
+							holdWorker = false;
+						}
+						syncCv.notify_all();
+					} else if (s <= kPhasedFrames && (s % 4u) == 1u) {
+						// Claimed: worker enters PrepareJob and pauses briefly inside workerAdopt_ (Phase::Claimed).
+						{
+							std::lock_guard<std::mutex> lk(syncMtx);
+							holdWorker = false;
+						}
+						syncCv.notify_all();
+						lane.OnSourceFrame(sf);
+						{
+							std::unique_lock<std::mutex> lk(syncMtx);
+							if (syncCv.wait_for(lk, std::chrono::milliseconds(200), [&]() { return inClaimedSeq == s; }))
+								renderSawClaimedSeq = s;
+						}
+						Assert::IsTrue(lane.ComputeCpuOwnerForm(kP1HalfLuma, s, out.data(), out.size()),
+							L"Claimed phase ComputeCpuOwnerForm must succeed");
+						Assert::IsTrue(out == expected, L"Claimed phase output must be bit-exact");
+					} else if (s <= kPhasedFrames && (s % 4u) == 2u) {
+						// Writing: wait until worker enters Begin, release chunk 1 wait, then invoke ComputeCpuOwnerForm.
+						{
+							std::lock_guard<std::mutex> lk(syncMtx);
+							holdWorker = false;
+						}
+						syncCv.notify_all();
+						lane.OnSourceFrame(sf);
+						const uint64_t assistedBefore = st->runner->Counters(kP1HalfLuma).renderAssisted.load(std::memory_order_relaxed);
+						{
+							std::unique_lock<std::mutex> lk(syncMtx);
+							if (syncCv.wait_for(lk, std::chrono::milliseconds(200), [&]() { return inWritingSeq == s; }))
+								renderSawWritingSeq = s;
+						}
+						syncCv.notify_all();
+						Assert::IsTrue(lane.ComputeCpuOwnerForm(kP1HalfLuma, s, out.data(), out.size()),
+							L"Writing phase ComputeCpuOwnerForm must succeed");
+						if (st->runner->Counters(kP1HalfLuma).renderAssisted.load(std::memory_order_relaxed) > assistedBefore)
+							++writingHits;
+						Assert::IsTrue(out == expected, L"Writing phase output must be bit-exact");
+					} else if (s <= kPhasedFrames && (s % 4u) == 3u) {
+						// Published: let worker publish before calling ComputeCpuOwnerForm.
+						{
+							std::lock_guard<std::mutex> lk(syncMtx);
+							holdWorker = false;
+						}
+						syncCv.notify_all();
+						lane.OnSourceFrame(sf);
+						const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+						while (set.StateOf(s) != SlotState::Published && std::chrono::steady_clock::now() < deadline)
+							std::this_thread::yield();
+						if (set.StateOf(s) == SlotState::Published)
+							++publishedHits;
+						Assert::IsTrue(lane.ComputeCpuOwnerForm(kP1HalfLuma, s, out.data(), out.size()),
+							L"Published phase ComputeCpuOwnerForm must succeed");
+						Assert::IsTrue(out == expected, L"Published phase output must be bit-exact");
+					} else {
+						// Free-running concurrent stress across remaining frames.
+						{
+							std::lock_guard<std::mutex> lk(syncMtx);
+							holdWorker = false;
+						}
+						syncCv.notify_all();
+						lane.OnSourceFrame(sf);
+						Assert::IsTrue(lane.ComputeCpuOwnerForm(kP1HalfLuma, s, out.data(), out.size()),
+							L"Concurrent ComputeCpuOwnerForm must succeed");
+						Assert::IsTrue(out == expected, L"Concurrent output must be bit-exact");
+					}
+
+					const auto pubDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+					while (!HasContent(set.StateOf(s)) && std::chrono::steady_clock::now() < pubDeadline)
+						std::this_thread::yield();
+					Assert::IsTrue(HasContent(set.StateOf(s)),
+						L"worker must publish or adopt frame before render seals it");
+					lane.OnRenderStart(s, 4000);
+					lane.OnFrameRetired(s, 0);
+				}
 			}
 
 			Assert::IsTrue(idleHits > 0u, L"Idle timing phase must be exercised");
 			Assert::IsTrue(claimedHits.load(std::memory_order_relaxed) > 0u, L"Claimed timing phase must be exercised");
-			Assert::IsTrue(writingHits > 0u, L"Writing timing phase must be exercised");
+			Assert::IsTrue(writingHits > 0u, L"Writing timing phase (renderAssisted takeover) must be exercised");
 			Assert::IsTrue(publishedHits > 0u, L"Published timing phase must be exercised");
+			Assert::IsTrue(st->runner->Counters(kP1HalfLuma).workerAdopted.load(std::memory_order_relaxed) > 0u,
+				L"workerAdopted must confirm cooperative carried adoption ran");
 
 			Assert::AreEqual(uint32_t(1), computeCounts[0].load(std::memory_order_acquire),
 				L"primed frame 0 must be computed exactly once");
@@ -5688,7 +5714,7 @@ namespace AnalysisLaneTestsNs
 					[](const Node&, const SourceFrameView*, const std::array<const uint8_t*, kMaxInputs>& in, uint8_t* dst, size_t n) {
 						return in[0] != nullptr && VpLaneProducts::ComputeSourceStats(in[0], Dims{ kW, kH }, dst, n);
 					});
-				lane.SetDeferAheadOnDiscontinuity(true);
+				// Default deferAheadOnDiscontinuity_ == false exercises the unconditional RunAheadNowAt HandedOver() guard.
 
 				LaneSettings ls;
 				ls.mode = LaneSettings::Mode::On;
