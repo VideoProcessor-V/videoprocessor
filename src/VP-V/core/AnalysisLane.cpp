@@ -577,6 +577,12 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
         out.why = "awaiting discontinuity graph rebuild";
         return out;
     }
+    if (deferAheadOnDiscontinuity_ && ind_ != nullptr && st->discontinuityMask != 0u && st->builtStamp.era != 0u
+        && !SameDiscontinuityStamp(st->builtStamp, runStamp, st->discontinuityMask)) {
+        pins.Unpin();
+        out.why = "awaiting discontinuity graph rebuild";
+        return out;
+    }
     if (ind_ != nullptr && runStamp.ancient) {
         pins.Unpin();
         out.why = "frame stamp is ancient";
@@ -723,7 +729,9 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
     std::shared_ptr<const std::vector<uint8_t>> carriedBytes;
     VpIndicator::Stamp carriedHonoured{};
     VpIndicator::CounterMask carriedMask = 0;
-    if (!adopted && carried_ && ind_ != nullptr && !ind_->HandedOver() && !rebuildPending_
+    const bool discMoved = deferAheadOnDiscontinuity_ && ind_ != nullptr && st->discontinuityMask != 0u && st->builtStamp.era != 0u
+        && !SameDiscontinuityStamp(st->builtStamp, hdr.honoured, n.reads & st->discontinuityMask);
+    if (!adopted && !discMoved && carried_ && ind_ != nullptr && !ind_->HandedOver() && !rebuildPending_
         && st->indicator == ind_ && !hdr.honoured.ancient && CanCachePreSealCpuNode(*st, n) && !RegulatorDropped(id)) {
         carriedBytes = std::make_shared<const std::vector<uint8_t>>(dst, dst + bytes);
         carriedHonoured = hdr.honoured;
@@ -2005,11 +2013,15 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
     std::vector<uint8_t> tmp;
     for (size_t ci = 0; ci < oldSt.table->Count(); ++ci) {
         const Node& cn = oldSt.table->NodeAt(ci);
-        if (RegulatorDropped(cn.id) || !CanCarryCpuNode(oldSt.graph, newSt.graph, cn.id) || !oldSt.bufs[ci])
+        if (RegulatorDropped(cn.id) || !CanCarryCpuNode(oldSt.graph, newSt.graph, cn.id) || !oldSt.bufs[ci]) {
+            carried_->EraseProduct(cn.id);
             continue;
+        }
         const int ni = newSt.IndexOf(cn.id);
-        if (ni < 0 || !newSt.bufs[size_t(ni)] || newSt.bufs[size_t(ni)]->Bytes() != oldSt.bufs[ci]->Bytes())
+        if (ni < 0 || !newSt.bufs[size_t(ni)] || newSt.bufs[size_t(ni)]->Bytes() != oldSt.bufs[ci]->Bytes()) {
+            carried_->EraseProduct(cn.id);
             continue;
+        }
         const Node& nn = newSt.table->NodeAt(size_t(ni));
         SlotSet& newSet = newSt.table->At(size_t(ni));
         // kGraph was just advanced by GraphOwner::Update for this non-discontinuity rebuild; check every other
@@ -2035,8 +2047,10 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
             const bool oldBuildMoved = ind_ != nullptr && oldSt.builtStamp.era != 0u && oldSt.discontinuityMask != 0u
                 && !SameDiscontinuityStamp(oldSt.builtStamp, curStamp, cn.reads & oldSt.discontinuityMask);
             if (ri.header == nullptr || ri.header->prov == Provenance::LiveFallback || oldBuildMoved
-                || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient || !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask))))
+                || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient || !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask)))) {
+                carried_->Erase(cn.id, v.seq);
                 continue;
+            }
             tmp.clear();
             const PublishedRead pr = ReadPublishedBytes(cset, *oldSt.bufs[ci], v.seq, [&tmp](const uint8_t* p, size_t n) {
                 tmp.assign(p, p + n);
@@ -2073,8 +2087,12 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
                     pins.Unpin();
                 }
             }
-            if (!publishedInNew && (v.seq < fromSeq || ancestorsOk))
-                carried_->Put(cn.id, v.seq, std::make_shared<const std::vector<uint8_t>>(tmp), curStamp, carryMask);
+            if (!publishedInNew) {
+                if (v.seq < fromSeq || ancestorsOk)
+                    carried_->Put(cn.id, v.seq, std::make_shared<const std::vector<uint8_t>>(tmp), curStamp, carryMask);
+                else
+                    carried_->Erase(cn.id, v.seq);
+            }
         }
     }
 }
@@ -2181,7 +2199,8 @@ void AnalysisLane::CarryGpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
         const SlotSet& cset = oldSt.table->At(ci);
         for (uint16_t k = 0; k < cset.Ring(); ++k) {
             const VpAncestry::SlotView v = cset.ViewAt(k);
-            if (!v.present || !(v.lanePublished || v.valid) || v.seq < fromSeq)
+            if (!v.present || !(v.lanePublished || v.valid) || v.seq < fromSeq
+                || (pendingState_ == &oldSt && IsFailed(cn.id, v.seq)))
                 continue;
             const ReadInfo ri = cset.Read(v.seq, true);
             const VpIndicator::Stamp curStamp = ind_ != nullptr ? ind_->StampOf(v.seq) : VpIndicator::Stamp();
@@ -2628,7 +2647,9 @@ bool AnalysisLane::LiveFillOf(LaneState& st, const Node& n, uint64_t seq, int li
                 // Bug 4A (A2 hidden U3 copy fix): retain live-filled CPU bytes in carried_ so off-thread readers
                 // (e.g. MotionAhead::Producer across a backlog flush after the 2-slot Live pool recycles) hit CarriedCpu
                 // instead of missing into a private U3 recompute.
-                if (missing == 0 && carried_ && CanCachePreSealCpuNode(st, n) && !RegulatorDropped(n.id)
+                const bool discMoved = deferAheadOnDiscontinuity_ && ind_ != nullptr && st.discontinuityMask != 0u && st.builtStamp.era != 0u
+                    && !SameDiscontinuityStamp(st.builtStamp, hdr.honoured, n.reads & st.discontinuityMask);
+                if (missing == 0 && !discMoved && carried_ && CanCachePreSealCpuNode(st, n) && !RegulatorDropped(n.id)
                     && !hdr.honoured.ancient && indValid && !rebuildPending_) {
                     const VpIndicator::CounterMask carryMask = n.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
                     carried_->Put(n.id, seq, std::make_shared<const std::vector<uint8_t>>(dst, dst + bytes), hdr.honoured, carryMask);

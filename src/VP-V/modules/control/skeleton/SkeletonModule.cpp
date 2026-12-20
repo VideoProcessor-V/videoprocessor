@@ -5317,9 +5317,9 @@ namespace Vpv
 				? std::atomic_load(&rec->memo) : nullptr;
 			// W23-BLOCKER1 + SWEEP-04: cadenceRepeat keeps sourceSequence sealed & unretired even when analysis_lane=off;
 			// if analysis_lane became active between refreshes (activeRenderSeq == 0), let Begin(*st) run to seal the lane.
-			if (c.phase == RE::FramePhase::Begin && st && st->resetActiveRenderSeqPending.exchange(false, std::memory_order_acq_rel))
+			if (c.phase == RE::FramePhase::Begin && c.seq > 0 && st && st->resetActiveRenderSeqPending.exchange(false, std::memory_order_acq_rel))
 			{
-				if (st->activeRenderSeq != 0 && st->activeRenderSeq < static_cast<uint64_t>(c.seq))
+				if (st->activeRenderSeq != 0 && st->activeRenderSeq != static_cast<uint64_t>(c.seq))
 				{
 					if (const std::shared_ptr<Bundle> prevB = std::atomic_load(&st->bundle))
 						prevB->lane.OnFrameRetired(st->activeRenderSeq, 0u);
