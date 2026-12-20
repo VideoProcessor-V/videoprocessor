@@ -11,7 +11,7 @@ namespace Vpv
 {
 	namespace Camera
 	{
-		// Builds the P8 camera-labels GPU OwnerFill without pulling pl_gpu into this header
+		// Builds the P8 camera-labels GPU OwnerFill without pulling device-texture headers in here
 		// (OwnerFillsTakeNoPrivateDeviceTextures invariant). The caller supplies a lookup callback
 		// that resolves the current frame's camera-label texture handle and dimensions as void*.
 		inline VpSkeleton::OwnerFill MakeCameraLabelsGpuOwnerFill(
