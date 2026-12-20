@@ -355,15 +355,15 @@ namespace Vpv
 								lease = demand->LeaseFor(req.host, VpSkeleton::kP1HalfLuma);
 							}
 						}
+						if (lease.Valid() && lease.indicator != nullptr && lease.indicator->HandedOver())
+						{
+							out.lanePending = true;
+							out.declineReason = "p1_cpu: lane discontinuity handover";
+							return false;
+						}
 						VpSkeleton::SlotSet* const set = lease.Valid() ? lease.table->Find(VpSkeleton::kP1HalfLuma) : nullptr;
 						if (set != nullptr && set->LaneGranted())
 						{
-							if (lease.indicator != nullptr && lease.indicator->HandedOver())
-							{
-								out.lanePending = true;
-								out.declineReason = "p1_cpu: lane discontinuity handover";
-								return false;
-							}
 							if (lease.bytes == nullptr || lease.bytes->Bytes() != halfBytes)
 							{
 								out.lanePending = true;
@@ -495,6 +495,16 @@ namespace Vpv
 									out.declineReason = "p1_cpu: half-luma compute failed";
 									return false;
 								}
+								if (lease.Valid() && lease.indicator != nullptr && lease.indicator->HandedOver())
+								{
+									pins.Unpin();
+									VpSkeleton::LaneTicket a = ticket;
+									set->Abandon(a);
+									out.bytes.clear();
+									out.lanePending = true;
+									out.declineReason = "p1_cpu: lane discontinuity handover";
+									return false;
+								}
 								out.bytes.assign(ringDst, ringDst + halfBytes);
 								set->MarkRenderMade(req.seq);
 								const VpSkeleton::PublishResult pr = set->Publish(ticket);
@@ -512,6 +522,13 @@ namespace Vpv
 						{
 							out.bytes.clear();
 							out.declineReason = "p1_cpu: half-luma compute failed";
+							return false;
+						}
+						if (lease.Valid() && lease.indicator != nullptr && lease.indicator->HandedOver())
+						{
+							out.bytes.clear();
+							out.lanePending = true;
+							out.declineReason = "p1_cpu: lane discontinuity handover";
 							return false;
 						}
 						return true;
