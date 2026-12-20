@@ -2527,7 +2527,7 @@ namespace TdV2
 									const double warpGainH1 = BandWarpVarianceGain(2, useBilinWarp, mvXk1, mvYk1, effTopSigma);
 									const double gTermH1 = (std::max)(0.0, effRetainedGrainVarM) * bandTransfer[2] * (std::max)(0.0, in.psdShape.ForBand(2));
 									bool hAlsoAtten1 = ((std::max)(0.0, cellRefFineE[k][ci] - gTermH1) < warpGainH1 * (std::max)(0.0, cellCurFineE[ci] - gTermH1));
-									if (cfg_.enableAsymmetricBlindC && !hAlsoAtten1 && cm.ownSampleCount > 0)
+									if (cfg_.enableAsymmetricBlindC && !hAlsoAtten1)
 									{
 										const double qMarginH1 = effBlurNoiseM * bandTransfer[2] * csValM * csValM;
 										hAlsoAtten1 = (((cellRefFineE[k][ci] - warpGainH1 * cellCurFineE[ci]) - cellOwnDiagH[ci][k]) <= qMarginH1);

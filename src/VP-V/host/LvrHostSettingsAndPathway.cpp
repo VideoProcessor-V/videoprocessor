@@ -266,27 +266,51 @@ namespace VpvLvrHelpers
 	// deband_strength: default) are never mistaken for an explicit user choice.
 	ExplicitBillOverrides ScanExplicitBillOverrides(
 		const ConfigFile& config,
-		const std::vector<std::string>& matchedSections,
-		bool addLegacyScalingAlias = true)
+		const std::vector<std::string>& matchedSections)
 	{
-		ExplicitBillOverrides result{};
-		std::set<std::string> candidateSections;
-		candidateSections.insert("vprenderer");
-		candidateSections.insert("vpvr.display");
-		candidateSections.insert("display");
-		candidateSections.insert("libplacebo");
-		for (const auto& section : matchedSections)
+		enum class DebandTriState
 		{
-			const std::string normSec = ConfigFile::NormalizeName(section);
-			if (!normSec.empty())
-			{
-				candidateSections.insert(normSec);
-				// Legacy-only rewrite: in target-model configs, [vprenderer.scaling.<name>] and
-				// [vprenderer.<name>] are distinct groups, so never pull in an unselected display variant.
-				if (addLegacyScalingAlias && normSec.compare(0, 19, "vprenderer.scaling.") == 0)
-					candidateSections.insert("vprenderer." + normSec.substr(19));
-			}
-		}
+			Unset,
+			Auto,
+			Explicit
+		};
+		struct RawSectionKeys
+		{
+			std::string debandStrength;
+			std::string deband;
+			bool hasChroma = false;
+			bool hasDithering = false;
+		};
+
+		// Mirror QualityProfileMigration::Variants(order, "vprenderer"): a single
+		// non-child variant label "vprenderer.<name>" (no extra '.', not a child namespace).
+		auto isRenderingVariant = [](const std::string& normSec) -> bool {
+			if (normSec.size() <= 11 || normSec.compare(0, 11, "vprenderer.") != 0)
+				return false;
+			const std::string rest = normSec.substr(11);
+			return rest.find('.') == std::string::npos &&
+				!RendererProfileConfig::IsRendererChildNamespace(rest);
+		};
+		auto isRenderingSection = [&](const std::string& normSec) -> bool {
+			return normSec == "vprenderer" || isRenderingVariant(normSec);
+		};
+		auto debandTriStateOfValues = [](const std::string& strengthVal, const std::string& legacyVal) -> DebandTriState {
+			const std::string normStrength = ConfigFile::NormalizeName(strengthVal);
+			if (!normStrength.empty())
+				return normStrength == "auto" ? DebandTriState::Auto : DebandTriState::Explicit;
+			const std::string normLegacy = ConfigFile::NormalizeName(legacyVal);
+			if (!normLegacy.empty())
+				return normLegacy == "auto" ? DebandTriState::Auto : DebandTriState::Explicit;
+			return DebandTriState::Unset;
+		};
+
+		ExplicitBillOverrides result{};
+		DebandTriState debandState = DebandTriState::Unset;
+		auto foldDeband = [&](DebandTriState next) {
+			if (next != DebandTriState::Unset)
+				debandState = next;
+		};
+
 		const std::string hostPath = config.GetLoadedPath();
 		std::string rawBytes;
 		bool haveRawStream = false;
@@ -319,10 +343,13 @@ namespace VpvLvrHelpers
 				}
 				return value;
 			};
-			// Track last-write-wins value per (section, key), clearing on blank or "auto", so
-			// duplicate keys inside one section match ConfigFile::Load while keeping cross-section
-			// overrides (e.g. [vprenderer] winning over [vprenderer.scaling.default]) explicit.
-			std::set<std::pair<std::string, std::string>> explicitDebandKeys;
+			// Track last-write-wins values per raw section (blank erases the key, empty [] resets
+			// currentSection, BOM/comments match ConfigFile::Load), then fold in Bill's effective
+			// precedence order so a higher-precedence Auto clears a lower-precedence Explicit and
+			// QualityProfileMigration::Build ownership transfers are mirrored verbatim.
+			std::map<std::string, RawSectionKeys> rawSections;
+			std::vector<std::string> rawSectionOrder;
+			std::set<std::string> rawSectionsSeen;
 			std::string line;
 			std::string currentSection;
 			bool firstLine = true;
@@ -345,32 +372,140 @@ namespace VpvLvrHelpers
 				if (trimmed.front() == '[' && trimmed.back() == ']' && trimmed.size() >= 2)
 				{
 					currentSection = ConfigFile::NormalizeName(trimmed.substr(1, trimmed.size() - 2));
+					if (!currentSection.empty() && rawSectionsSeen.insert(currentSection).second)
+					{
+						rawSectionOrder.push_back(currentSection);
+						rawSections[currentSection];
+					}
 					continue;
 				}
-				if (currentSection.empty() || candidateSections.find(currentSection) == candidateSections.end())
+				if (currentSection.empty())
 					continue;
 				const size_t sep = trimmed.find_first_of(":=");
 				if (sep == std::string::npos)
 					continue;
 				const std::string key = ConfigFile::NormalizeName(trimmed.substr(0, sep));
 				const std::string val = ConfigFile::Trim(trimmed.substr(sep + 1));
-				if (key == "deband_strength" || key == "deband")
+				RawSectionKeys& secKeys = rawSections[currentSection];
+				if (key == "deband_strength")
 				{
 					const std::string normVal = ConfigFile::NormalizeName(val);
-					if (normVal.empty() || normVal == "auto")
-						explicitDebandKeys.erase(std::make_pair(currentSection, key));
+					if (normVal.empty())
+						secKeys.debandStrength.clear();
 					else
-						explicitDebandKeys.insert(std::make_pair(currentSection, key));
-					continue;
+						secKeys.debandStrength = normVal;
 				}
-				if (val.empty())
-					continue;
-				if (key == "chroma_upscaler")
-					result.chromaExplicit = true;
+				else if (key == "deband")
+				{
+					const std::string normVal = ConfigFile::NormalizeName(val);
+					if (normVal.empty())
+						secKeys.deband.clear();
+					else
+						secKeys.deband = normVal;
+				}
+				else if (key == "chroma_upscaler")
+				{
+					secKeys.hasChroma = !val.empty();
+				}
 				else if (key == "dithering")
-					result.ditheringExplicit = true;
+				{
+					secKeys.hasDithering = !val.empty();
+				}
 			}
-			result.debandExplicit = !explicitDebandKeys.empty();
+
+			// Mirror QualityProfileMigration::Build (lines 243-246): rendering[0] is literal
+			// [vprenderer] if present in the raw file, else the first named [vprenderer.<first>]
+			// variant in file order (excluding child namespaces and nested dotted names).
+			const bool rawHasVprendererRoot = rawSectionsSeen.count("vprenderer") != 0;
+			const bool rawHasScalingRoot = rawSectionsSeen.count("vprenderer.scaling") != 0;
+			std::string rawRenderingFirst;
+			if (rawHasVprendererRoot)
+			{
+				rawRenderingFirst = "vprenderer";
+			}
+			else
+			{
+				for (const std::string& sec : rawSectionOrder)
+				{
+					if (isRenderingVariant(sec))
+					{
+						rawRenderingFirst = sec;
+						break;
+					}
+				}
+			}
+
+			auto applyRawSection = [&](const std::string& normSec) {
+				const auto it = rawSections.find(normSec);
+				if (it == rawSections.end())
+					return;
+				if (it->second.hasChroma)
+					result.chromaExplicit = true;
+				if (it->second.hasDithering)
+					result.ditheringExplicit = true;
+				foldDeband(debandTriStateOfValues(it->second.debandStrength, it->second.deband));
+			};
+
+			// 1. Base sections in RendererConfigView::TryGetDisplayString precedence order.
+			// When literal [vprenderer] exists, QualityProfileMigration::Build:291-322 moves its
+			// processing keys to scaling sections and removes them from [vprenderer]; legacy
+			// display bases are ignored by RendererConfigView.
+			if (!rawHasVprendererRoot)
+			{
+				if (rawSectionsSeen.count("vpvr.display") != 0)
+				{
+					applyRawSection("vpvr.display");
+				}
+				else
+				{
+					applyRawSection("libplacebo");
+					applyRawSection("display");
+				}
+			}
+
+			// 2. Matched sections in application order, mirroring QualityProfileMigration::Build:286-322:
+			//    - For [vprenderer.scaling] or [vprenderer.scaling.<suffix>] (single non-dotted label):
+			//      raw scaling section < rendering[0] < [vprenderer.<suffix>] (when present and distinct).
+			//      If literal [vprenderer.scaling] existed in the raw file and [vprenderer.scaling.<suffix>]
+			//      did not (synthesized by Build:309), Build did not copy rendering[0] into it and
+			//      ApplyAutomaticProfiles skips baselineRule.
+			//    - Rendering sections ([vprenderer] / [vprenderer.<name>]) have all four keys erased
+			//      by Build:320-321, so they never supply them directly outside scaling migration.
+			for (const std::string& section : matchedSections)
+			{
+				const std::string normSec = ConfigFile::NormalizeName(section);
+				if (normSec.empty())
+					continue;
+				if (normSec == "vprenderer.scaling")
+				{
+					applyRawSection(normSec);
+					if (!rawRenderingFirst.empty())
+						applyRawSection(rawRenderingFirst);
+				}
+				else if (normSec.compare(0, 19, "vprenderer.scaling.") == 0)
+				{
+					const std::string suffix = normSec.substr(19);
+					applyRawSection(normSec);
+					if (!suffix.empty() && suffix.find('.') == std::string::npos)
+					{
+						if (!rawRenderingFirst.empty() &&
+							(!rawHasScalingRoot || rawSectionsSeen.count(normSec) != 0))
+						{
+							applyRawSection(rawRenderingFirst);
+						}
+						if (!RendererProfileConfig::IsRendererChildNamespace(suffix))
+						{
+							const std::string aliasSec = "vprenderer." + suffix;
+							if (aliasSec != rawRenderingFirst)
+								applyRawSection(aliasSec);
+						}
+					}
+				}
+				else if (!isRenderingSection(normSec))
+				{
+					applyRawSection(normSec);
+				}
+			}
 		}
 		else
 		{
@@ -385,35 +520,31 @@ namespace VpvLvrHelpers
 				DebugLog::Log(
 					"vpv.cfg: host config has no loaded path to check explicit Bill overrides; falling back to in-memory config");
 			}
-			auto isExplicitDebandValue = [](const std::string& value) -> bool {
-				const std::string normVal = ConfigFile::NormalizeName(value);
-				return !normVal.empty() && normVal != "auto";
-			};
+			const RendererConfigView view(config);
 			std::string raw;
-			if (RendererConfigView(config).TryGetDisplayString("chroma_upscaler", raw))
+			if (view.TryGetDisplayString("chroma_upscaler", raw) && !ConfigFile::Trim(raw).empty())
 				result.chromaExplicit = true;
-			if (RendererConfigView(config).TryGetDisplayString("dithering", raw))
+			if (view.TryGetDisplayString("dithering", raw) && !ConfigFile::Trim(raw).empty())
 				result.ditheringExplicit = true;
-			if (RendererConfigView(config).TryGetDisplayString("deband_strength", raw) &&
-				isExplicitDebandValue(raw))
-				result.debandExplicit = true;
-			if (RendererConfigView(config).TryGetDisplayString("deband", raw) &&
-				isExplicitDebandValue(raw))
-				result.debandExplicit = true;
-			for (const auto& section : matchedSections)
+			std::string baseStrength;
+			std::string baseDeband;
+			view.TryGetDisplayString("deband_strength", baseStrength);
+			view.TryGetDisplayString("deband", baseDeband);
+			foldDeband(debandTriStateOfValues(baseStrength, baseDeband));
+			for (const std::string& section : matchedSections)
 			{
-				if (config.TryGetString(section, "chroma_upscaler", raw))
+				if (config.TryGetString(section, "chroma_upscaler", raw) && !ConfigFile::Trim(raw).empty())
 					result.chromaExplicit = true;
-				if (config.TryGetString(section, "dithering", raw))
+				if (config.TryGetString(section, "dithering", raw) && !ConfigFile::Trim(raw).empty())
 					result.ditheringExplicit = true;
-				if (config.TryGetString(section, "deband_strength", raw) &&
-					isExplicitDebandValue(raw))
-					result.debandExplicit = true;
-				if (config.TryGetString(section, "deband", raw) &&
-					isExplicitDebandValue(raw))
-					result.debandExplicit = true;
+				std::string secStrength;
+				std::string secDeband;
+				config.TryGetString(section, "deband_strength", secStrength);
+				config.TryGetString(section, "deband", secDeband);
+				foldDeband(debandTriStateOfValues(secStrength, secDeband));
 			}
 		}
+		result.debandExplicit = (debandState == DebandTriState::Explicit);
 		return result;
 	}
 
@@ -517,8 +648,7 @@ void VpvHostAccess::OnSettingsLoaded(
 			matchedHostSections.push_back(rule.section);
 	}
 	const VpvLvrHelpers::ExplicitBillOverrides explicitBill =
-		VpvLvrHelpers::ScanExplicitBillOverrides(
-			config, matchedHostSections, !RendererProfileConfig::IsTargetModel(config));
+		VpvLvrHelpers::ScanExplicitBillOverrides(config, matchedHostSections);
 	const bool billChromaExplicit = explicitBill.chromaExplicit;
 	const bool billDitheringExplicit = explicitBill.ditheringExplicit;
 	const bool billDebandExplicit = explicitBill.debandExplicit;
@@ -1904,7 +2034,7 @@ void VpvHostAccess::OnApplyApplicationState(
 				? sourceHostConfig->GetSectionNames()
 				: std::vector<std::string>();
 			static const char* const kHostSelectionGroups[] = {
-				"display", "input", "scaling", "motion", "viewport", "color", "output", "zoom"
+				"input", "scaling", "motion", "display", "color", "viewport", "zoom", "output"
 			};
 			for (size_t gi = 0; gi < sizeof(kHostSelectionGroups) / sizeof(kHostSelectionGroups[0]); ++gi)
 			{
@@ -1973,7 +2103,7 @@ void VpvHostAccess::OnApplyApplicationState(
 				}
 			}
 			candidateBillDebandExplicit = VpvLvrHelpers::ScanExplicitBillOverrides(
-				*sourceHostConfig, hostMatchedSections, !targetModel).debandExplicit;
+				*sourceHostConfig, hostMatchedSections).debandExplicit;
 			hasCandidateBillDebandExplicit = true;
 		}
 		if (candidateVpv.pipelineOriginalPathway)

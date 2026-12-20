@@ -950,7 +950,7 @@ namespace Vpv
 
 		// Registers the crop owner once, at the first Entrance after the skeleton exists (the skeleton re-applies stored owner fills to
 		// each new memo), and schedules demand-gated async GPU -> CPU staging readback for kP11RegionBlockStats whenever kFocusMap is
-		// admitted in the host's product graph (or explicit test demand is active). A refused GPU registration is shown on Fallbacks.
+		// admitted in the host's product graph (or explicit test demand is active). A refused GPU or CPU registration is shown on Fallbacks.
 		class P11CropModule : public Hub::ISkeletonModule
 		{
 		public:
@@ -1244,8 +1244,12 @@ namespace Vpv
 				if (kind != RendererExtension::StatusKind::Fallbacks || Hub::ExtensionHub::Instance().OriginalPathway(ctx.host))
 					return;
 				std::lock_guard<std::mutex> g(mutex_);
-				if (!problem_.empty())
+				if (!problem_.empty() && !cpuProblem_.empty())
+					lines.push_back("p11_crop_owner_unregistered: " + problem_ + "; " + cpuProblem_);
+				else if (!problem_.empty())
 					lines.push_back("p11_crop_owner_unregistered: " + problem_);
+				else if (!cpuProblem_.empty())
+					lines.push_back("p11_crop_owner_unregistered: " + cpuProblem_);
 			}
 
 		private:
@@ -1286,8 +1290,9 @@ namespace Vpv
 					demand = static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
 				if (demand == nullptr)
 					return;
+				using Reg = VpSkeleton::SkeletonMemo::Registration;
 				std::weak_ptr<SharedState> weakState = state_;
-				const VpSkeleton::SkeletonMemo::Registration cr =
+				const Reg cr =
 					demand->RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Cpu, kP11CropUnit,
 						MakeP11CpuOwnerFill([weakState](const void* host) -> std::shared_ptr<P11CpuReadback> {
 							const std::shared_ptr<SharedState> st = weakState.lock();
@@ -1299,15 +1304,29 @@ namespace Vpv
 									return h.readback;
 							return nullptr;
 						}));
-				if (cr == VpSkeleton::SkeletonMemo::Registration::Registered || cr == VpSkeleton::SkeletonMemo::Registration::AlreadyRegistered)
+				const bool ok = (cr == Reg::Registered || cr == Reg::AlreadyRegistered);
+				if (ok)
 				{
 					cpuRegistered_.store(true, std::memory_order_release);
-					if (cr == VpSkeleton::SkeletonMemo::Registration::Registered)
+					if (cr == Reg::Registered)
 					{
 						cpuOwnedRegistration_ = true;
 						cpuDemand_ = fromHub ? nullptr : demand;
 						cpuFromHub_ = fromHub;
 					}
+				}
+				std::lock_guard<std::mutex> g(mutex_);
+				if (ok)
+				{
+					cpuProblem_.clear();
+				}
+				else
+				{
+					const char* reason = (cr == Reg::NotOwner) ? "not owner"
+						: (cr == Reg::NotInCatalog) ? "not in catalog"
+						: (cr == Reg::BadDefaults) ? "bad defaults"
+						: "unexpected refusal";
+					cpuProblem_ = std::string("the P11 CPU owner fill was not registered (") + reason + ")";
 				}
 			}
 			std::shared_ptr<SharedState> state_ = std::make_shared<SharedState>();
@@ -1321,6 +1340,7 @@ namespace Vpv
 			std::atomic<bool> cpuRegistered_{ false };
 			mutable std::mutex mutex_;
 			std::string problem_;
+			std::string cpuProblem_;
 		};
 
 		// Start-up only (HubBootstrap), after the skeleton module; idempotent.

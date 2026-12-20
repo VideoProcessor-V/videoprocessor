@@ -580,8 +580,9 @@ namespace Vpv
 						return h.readback.get();
 				return nullptr;
 			}
-			// Records `host`'s source luma size and (re-)registers the fill when the derived reserve changes. True = a fill with the
-			// current reserve is registered.
+			// Records `host`'s source luma size and (re-)registers the fill when the derived reserve changes. True = a fill is
+			// registered (a refused registration or replacement is reported via OnStatus(Fallbacks); a failed replacement keeps
+			// the previously registered fill active).
 			bool Observe(const void* host, VpSkeleton::Dims luma, Skeleton::IExternalDemand* demand = nullptr)
 			{
 				std::lock_guard<std::mutex> g(state_->mutex);
@@ -622,6 +623,24 @@ namespace Vpv
 				std::lock_guard<std::mutex> g(state_->mutex);
 				return registered_.load(std::memory_order_acquire) ? reserve_ : uint64_t(0);
 			}
+			void OnStatus(const RE::Context& ctx, RE::StatusKind kind, std::vector<std::string>& lines,
+				const char*, const char*) override
+			{
+				if (kind != RE::StatusKind::Fallbacks
+					|| (ctx.host != nullptr && Hub::ExtensionHub::Instance().OriginalPathway(ctx.host)))
+					return;
+				std::string gpuProb;
+				std::string cpuProb;
+				{
+					std::lock_guard<std::mutex> g(state_->mutex);
+					gpuProb = gpuProblem_;
+					cpuProb = cpuProblem_;
+				}
+				if (!gpuProb.empty())
+					lines.push_back("edge_map_owner_unregistered: " + gpuProb);
+				if (!cpuProb.empty())
+					lines.push_back("edge_map_cpu_owner_unregistered: " + cpuProb);
+			}
 		private:
 			static constexpr size_t kMaxHosts = 16;   // the skeleton's renderer table (HostSlots)
 			struct HostSize
@@ -661,14 +680,37 @@ namespace Vpv
 						return true;
 				return false;
 			}
+			static std::string RegistrationText(VpSkeleton::SkeletonMemo::Registration r)
+			{
+				using R = VpSkeleton::SkeletonMemo::Registration;
+				switch (r)
+				{
+				case R::Registered: return "registered";
+				case R::Replaced: return "replaced";
+				case R::NotOwner: return "refused: not the catalog's owning unit";
+				case R::NotInCatalog: return "refused: not in the catalog";
+				case R::AlreadyRegistered: return "refused: another fill is already registered";
+				case R::BadDefaults: return "refused: bad defaults";
+				}
+				return "refused";
+			}
 			void RegisterCpuFillLocked(Skeleton::IExternalDemand* demand, bool fromHub)
 			{
 				if (cpuRegistered_.load(std::memory_order_acquire))
+				{
+					cpuProblem_.clear();
 					return;
+				}
 				if (demand == nullptr)
+				{
+					fromHub = true;
 					demand = static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
+				}
 				if (demand == nullptr)
+				{
+					cpuProblem_ = "CPU owner fill: no skeleton to register with (the skeleton module is not registered yet); retried on demand";
 					return;
+				}
 				std::weak_ptr<SharedState> weakState = state_;
 				const VpSkeleton::SkeletonMemo::Registration cr =
 					demand->RegisterOwnerFill(VpSkeleton::kEdgeMap, VpSkeleton::AcquireForm::Cpu, kEdgeMapUnit,
@@ -682,16 +724,20 @@ namespace Vpv
 									return h.readback;
 							return nullptr;
 						}));
-				if (cr == VpSkeleton::SkeletonMemo::Registration::Registered || cr == VpSkeleton::SkeletonMemo::Registration::AlreadyRegistered)
+				using R = VpSkeleton::SkeletonMemo::Registration;
+				if (cr == R::Registered || cr == R::Replaced || cr == R::AlreadyRegistered)
 				{
 					cpuRegistered_.store(true, std::memory_order_release);
-					if (cr == VpSkeleton::SkeletonMemo::Registration::Registered)
+					cpuProblem_.clear();
+					if (cr == R::Registered || cr == R::Replaced)
 					{
 						cpuOwnedRegistration_ = true;
 						cpuDemand_ = fromHub ? nullptr : demand;
 						cpuFromHub_ = fromHub;
 					}
+					return;
 				}
+				cpuProblem_ = "CPU owner fill " + RegistrationText(cr) + "; retried on demand";
 			}
 			bool UpdateLocked(Skeleton::IExternalDemand* demand)
 			{
@@ -703,26 +749,54 @@ namespace Vpv
 					if (h.bytes > want)
 						want = h.bytes;
 				const bool ok = registered_.load(std::memory_order_acquire);
-				if (want == 0 || (ok && want == reserve_) || want == tried_)
+				if (want == 0)
+				{
+					// No live size: nothing is owed. Reset tried_ so a previously refused size is retried (and shown
+					// again) when a host returns; an active registration stays short-circuited via ok && want == reserve_.
+					gpuProblem_.clear();
+					tried_ = 0;
+					return ok;
+				}
+				if (ok && want == reserve_)
+				{
+					gpuProblem_.clear();
+					tried_ = reserve_;
+					return true;
+				}
+				if (want == tried_)
 					return ok;
 				if (demand == nullptr)
 					demand = static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
 				if (demand == nullptr)
+				{
+					gpuProblem_ = "no skeleton to register with (the skeleton module is not registered yet); retried at the next Entrance";
 					return ok;   // no skeleton yet: retried at the next Entrance
+				}
 				tried_ = want;   // a refused registration is retried at the next size change, not every frame
-				if (ok)
-					demand->UnregisterOwnerFill(VpSkeleton::kEdgeMap, VpSkeleton::AcquireForm::Gpu, kEdgeMapUnit);
-				const VpSkeleton::SkeletonMemo::Registration r =
-					demand->RegisterOwnerFill(VpSkeleton::kEdgeMap, VpSkeleton::AcquireForm::Gpu, kEdgeMapUnit, MakeEdgeMapOwnerFill(want));
-				const bool now = r == VpSkeleton::SkeletonMemo::Registration::Registered;
-				reserve_ = now ? want : uint64_t(0);
-				registered_.store(now, std::memory_order_release);
+				using R = VpSkeleton::SkeletonMemo::Registration;
+				const R r = ok
+					? demand->ReplaceOwnerFill(VpSkeleton::kEdgeMap, VpSkeleton::AcquireForm::Gpu, kEdgeMapUnit, MakeEdgeMapOwnerFill(want))
+					: demand->RegisterOwnerFill(VpSkeleton::kEdgeMap, VpSkeleton::AcquireForm::Gpu, kEdgeMapUnit, MakeEdgeMapOwnerFill(want));
+				const bool now = (r == R::Registered || r == R::Replaced);
 				if (now)
 				{
+					reserve_ = want;
+					registered_.store(true, std::memory_order_release);
 					gpuDemand_ = fromHub ? nullptr : demand;
 					gpuFromHub_ = fromHub;
+					gpuProblem_.clear();
+					return true;
 				}
-				return now;
+				// Failed replace leaves the previously registered fill active on SkeletonModule: preserve registered_ and reserve_,
+				// while keeping gpuProblem_ visibly populated with the failed replace reason and requested reserve (Rule 4).
+				if (!ok)
+				{
+					reserve_ = uint64_t(0);
+					registered_.store(false, std::memory_order_release);
+				}
+				gpuProblem_ = "owner fill " + RegistrationText(r)
+					+ " (reserve " + std::to_string(want) + " B; retried at the next size change)";
+				return ok;
 			}
 			std::shared_ptr<SharedState> state_ = std::make_shared<SharedState>();
 			uint64_t reserve_ = 0;   // the registered fill's reserve
@@ -732,6 +806,8 @@ namespace Vpv
 			Skeleton::IExternalDemand* cpuDemand_ = nullptr;
 			bool cpuFromHub_ = false;
 			bool cpuOwnedRegistration_ = false;
+			std::string gpuProblem_;   // guarded by state_->mutex; empty when healthy or no size observed
+			std::string cpuProblem_;   // guarded by state_->mutex; empty when healthy or no refusal
 			std::atomic<bool> registered_{ false };
 			std::atomic<bool> cpuRegistered_{ false };
 		};
