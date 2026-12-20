@@ -3604,10 +3604,14 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					SweepWide("grain_separation: full must publish exact full (8+N) tier status, got: '" +
 						vpGsFull.grainSeparation.text + "'").c_str());
 				// For opt.queueCapacity = 14 / queueSteadyPolicy = 5 / queueDelayBudgetMs = 120 / framePeriodMs = 42:
-				// at steady 23.976 Hz (period 41.71 ms), DelayBudget fixed costs >= 8.0 + 41.71 = 49.71 ms leave <= 70.29 ms < 2 * 41.71 ms,
-				// so hold stays inactive on all refresh rates, steady target = 5, queueAheadCapacity = target - 1 = 4 >= 2
-				// (LvrHostIngressAndQueue.cpp:909-913), and ResolveWindow(Lean, 4, false) yields 6+2 (repeatGate does not alter back/ahead).
-				// Note: full keeps prefix "full (8+" because ahead = min(4, queueAhead) varies if hold engages with queueAhead < 4.
+				// at steady 42.0 ms pacing (23.81 Hz), DelayBudget fixed costs fixedMs >= 8.0 + 42.0 = 50.0 ms leave
+				// <= 70.0 ms < 2 * 42.0 = 84.0 ms, so DelayBudget hold stays inactive at steady pacing across all refresh rates,
+				// yielding target = 5, queueAheadCapacity = target - 1 = 4 >= 2 (LvrHostIngressAndQueue.cpp:909-913).
+				// LiveGs-RepeatGateOff runs post-warmup at steady 42 ms pacing and ResolveWindow(Lean, 4, false) yields 6+2
+				// (repeatGate does not alter back/ahead), so it strictly asserts fail-closed "lean (6+2)".
+				// LiveGs-Full retains prefix "full (8+" (paired with the bidirectional grain_separation_queue_clamp parity check
+				// below) to guard against an early arrival-rate burst / prime-drain engaging DelayBudget hold with ahead < 4
+				// (ahead = min(4, queueAhead)).
 				Assert::IsTrue(vpGsGateOff.grainSeparation.text.find("grain separation: lean (6+2)") == 0,
 					SweepWide("grain_separation: lean must publish exact lean (6+2) tier status, got: '" +
 						vpGsGateOff.grainSeparation.text + "'").c_str());
@@ -3624,8 +3628,10 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				// while the other 6 IDs must be absent. On healthy explicit minimal/full/lean legs, all 5
 				// non-gate/non-clamp IDs (and grain_sep_repeat_gate when repeat_gate is auto) must be absent.
 				// Queue-clamp parity (GrainTierPolicy.h:227-274,482-487): Off and Minimal (6+0) never set
-				// aheadClamped; Lean (6+2) strictly asserts queue_clamp absent; Full asserts queue_clamp absent
-				// whenever unclamped at full (8+4), and visibly present if an early arrival-rate burst /
+				// aheadClamped. LiveGs-RepeatGateOff runs post-warmup at steady 42 ms pacing (hold inactive,
+				// queueAheadCapacity = 4 >= 2), so Lean (6+2) strictly asserts fail-closed grain_separation_queue_clamp
+				// absent. LiveGs-Full retains its prefix "full (8+" + bidirectional grain_separation_queue_clamp parity
+				// check: absent when unclamped at full (8+4), visibly present if an early arrival-rate burst /
 				// prime-drain engaged DelayBudget hold (ahead < 4).
 				const char* const kUnexpectedGsOffFallbacks[] = {
 					"grain_separation_stepdown", "grain_separation_queue_clamp", "grain_sep_repeat_gate",
