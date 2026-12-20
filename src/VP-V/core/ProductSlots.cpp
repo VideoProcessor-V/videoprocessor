@@ -416,9 +416,31 @@ bool SlotSet::Discard(uint64_t seq)
 
 bool SlotSet::ReleaseSlotIfThrough(Slot& s, uint64_t limit, uint64_t releaseValue)
 {
+    const uint64_t slotIdx = uint64_t(size_t(&s - slots_.data()));
+    const uint64_t upToSeq = limit - ring_;
+    const bool hasTarget = upToSeq >= slotIdx;
+    uint64_t targetBiased = 0;
+    if (hasTarget) {
+        const uint64_t rem = upToSeq % uint64_t(ring_);
+        const uint64_t delta = (rem >= slotIdx) ? (rem - slotIdx) : (rem + uint64_t(ring_) - slotIdx);
+        const uint64_t highestRetiredSeq = upToSeq - delta;
+        targetBiased = Biased(highestRetiredSeq);
+    }
     for (;;) {
         uint64_t raw = s.word.load(std::memory_order_acquire);
         const SlotWord w = Unpack(raw);
+        if (w.state == SlotState::Empty || w.state == SlotState::Released) {
+            if (!hasTarget || w.seq >= targetBiased)
+                return false;
+            SlotWord next = w;
+            next.seq = targetBiased;
+            next.prov = Provenance::None;
+            // seq_cst: pairs with Claim/PinRef when advancing a lagging free slot past a dropped revolution.
+            if (!s.word.compare_exchange_strong(raw, Pack(next), std::memory_order_seq_cst,
+                                                std::memory_order_acquire))
+                continue;
+            return false;
+        }
         if (w.seq < ring_ || w.seq > limit)
             return false;
         SlotWord next = w;
@@ -430,6 +452,8 @@ bool SlotSet::ReleaseSlotIfThrough(Slot& s, uint64_t limit, uint64_t releaseValu
             if (releaseValue > s.releaseValue.load(std::memory_order_relaxed))
                 s.releaseValue.store(releaseValue, std::memory_order_relaxed);
             next.state = SlotState::Released;
+            if (hasTarget && next.seq < targetBiased)
+                next.seq = targetBiased;
             break;
         case SlotState::LiveLaneOwned:
         case SlotState::RejectedLaneOwned:

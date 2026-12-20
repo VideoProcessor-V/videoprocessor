@@ -1420,8 +1420,8 @@ ivec2 blocks = imageSize(dst);
 if (b.x < blocks.x && b.y < blocks.y) {
     vec4 f = texelFetch(fwd, b, 0);
     vec2 landed = vec2(b * 8) + vec2(4.0) + f.xy;
-    ivec2 btRaw_ = ivec2(floor(landed / 8.0));
-    ivec2 bt = clamp(btRaw_, ivec2(0), blocks - ivec2(1));
+    vec2 btF_ = floor(landed / 8.0);
+    ivec2 bt = ivec2(clamp(btF_, vec2(0.0), vec2(blocks - ivec2(1))));
     vec4 g = texelFetch(bwd, bt, 0);
     bool consistent = length(f.xy + g.xy) <= consistency;
 #ifdef TEXTURE_TOL
@@ -1470,17 +1470,23 @@ if (b.x < blocks.x && b.y < blocks.y) {
     decision_ += (1.0 - clamp(f.w, 0.0, 1.0)) * of_penalty;
 #endif
 #ifdef TAPER
+    bool photoGood_ = f.z <= taper_sad + extra_;
     bool good = decision_ <= taper_sad + extra_;   // delta 9 H3: marginal blocks warp, tapered
 #else
+    bool photoGood_ = f.z <= tolerance + extra_;
     bool good = decision_ <= tolerance + extra_;
 #endif
 #ifdef RECIPROCAL_SAD
-    // Reciprocal photometric check: require btRaw_ in-bounds so off-frame-exiting vectors are never
-    // certified against a clamped border block. eZero_ > tolerance proves bt genuinely moved (cannot
-    // be a flat/static foreground occluder) while allowing 1-D vertical-edge / flat-interior aperture
-    // blocks where g collapsed to (0,0) or slipped vertically (g.z <= tolerance) to be verified
-    // reciprocally against to_half/from_half. Require eBack_ < g.z when g.z > tolerance.
-    // fLen2_ >= 4.0: |f| >= 2.0 half-res px (4.0 full-res px) minimum displacement for reciprocal edge verification.
+    // Reciprocal photometric check: require btF_ in-bounds (checked in float space before ivec2
+    // conversion) so off-frame-exiting vectors are never certified against a clamped border block.
+    // Gate on raw photometric photoGood_ (before OF_TRUST penalty) so NVOF's own fbWeight == 0 does
+    // not starve reciprocal verification on flat-band moving edges. eZero_ > tolerance proves bt
+    // genuinely moved (cannot be a flat/static foreground occluder) while allowing flat-interior /
+    // degenerate backward matches (|g| < consistency) and axis-aligned 1-D vertical or horizontal
+    // aperture edges (motion along that axis exceeding consistency while the backward vector cancels
+    // that axis within consistency) to be verified reciprocally against to_half/from_half. Require
+    // eBack_ < g.z when g.z > tolerance. fLen2_ >= 4.0: |f| >= 2.0 half-res px (4.0 full-res px)
+    // minimum displacement for reciprocal edge verification.
     bool fFinite_ = ((floatBitsToUint(f.x) & 0x7f800000u) != 0x7f800000u) &&
                     ((floatBitsToUint(f.y) & 0x7f800000u) != 0x7f800000u);
     bool gFinite_ = ((floatBitsToUint(g.x) & 0x7f800000u) != 0x7f800000u) &&
@@ -1490,10 +1496,12 @@ if (b.x < blocks.x && b.y < blocks.y) {
     bool fLen2Finite_ = ((floatBitsToUint(fLen2_) & 0x7f800000u) != 0x7f800000u);
     float gLen2_ = dot(g.xy, g.xy);
     bool gLen2Finite_ = ((floatBitsToUint(gLen2_) & 0x7f800000u) != 0x7f800000u);
-    bool btInBounds_ = all(greaterThanEqual(btRaw_, ivec2(0))) && all(lessThan(btRaw_, blocks));
+    bool btInBounds_ = fFinite_ && all(greaterThanEqual(btF_, vec2(0.0))) && all(lessThan(btF_, vec2(blocks)));
     bool bwdBad_ = g.z > tolerance;
-    bool bwdApertureOrBad_ = bwdBad_ || (gLen2Finite_ && gLen2_ < 1.0) || (abs(g.x + f.x) <= consistency);
-    if (!consistent && good && fFinite_ && gFinite_ && fLen2Finite_ && btInBounds_ && fLen2_ >= 4.0 && bwdApertureOrBad_) {
+    bool bwdApertureX_ = abs(f.x) > consistency && abs(g.x + f.x) <= consistency;
+    bool bwdApertureY_ = abs(f.y) > consistency && abs(g.y + f.y) <= consistency;
+    bool bwdApertureOrBad_ = bwdBad_ || (gLen2Finite_ && gLen2_ < consistency * consistency) || bwdApertureX_ || bwdApertureY_;
+    if (!consistent && photoGood_ && fFinite_ && gFinite_ && fLen2Finite_ && btInBounds_ && fLen2_ >= 4.0 && bwdApertureOrBad_) {
         ivec2 fhSize_ = textureSize(from_half, 0);
         ivec2 thSize_ = textureSize(to_half, 0);
         if (fhSize_.x > 0 && fhSize_.y > 0 && thSize_.x > 0 && thSize_.y > 0) {
@@ -1525,8 +1533,10 @@ if (b.x < blocks.x && b.y < blocks.y) {
                 float eZero_ = sadZero_ / 144.0;
                 bool eOk_ = ((floatBitsToUint(eBack_) & 0x7f800000u) != 0x7f800000u) &&
                             ((floatBitsToUint(eZero_) & 0x7f800000u) != 0x7f800000u);
-                if (eOk_ && eBack_ <= tolerance && (!bwdBad_ || eBack_ < g.z) && eZero_ > tolerance)
+                if (eOk_ && eBack_ <= tolerance && (!bwdBad_ || eBack_ < g.z) && eZero_ > tolerance) {
                     consistent = true;
+                    good = true;
+                }
             }
         }
     }
