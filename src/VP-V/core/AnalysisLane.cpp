@@ -2165,8 +2165,6 @@ bool AnalysisLane::CanCarryGpuNode(const Graph& oldG, const Graph& newG, Product
                 return false;
             continue;
         }
-        if ((cIn->reads & ~cn->reads & ~VpIndicator::Bit(VpIndicator::kGraph)) != 0u)
-            return false;
         const bool inOk = cIn->backend == Backend::Cpu
             ? CanCarryCpuNode(oldG, newG, cn->inputs[i].product, depth + 1u)
             : CanCarryGpuNode(oldG, newG, cn->inputs[i].product, depth + 1u);
@@ -2175,6 +2173,30 @@ bool AnalysisLane::CanCarryGpuNode(const Graph& oldG, const Graph& newG, Product
     }
     return true;
 }
+
+namespace {
+
+VpIndicator::CounterMask TransitiveReadsMask(const Graph& g, ProductId id, unsigned depth = 0)
+{
+    if (depth > kMaxInputs)
+        return 0u;
+    const Node* n = g.Find(id);
+    if (n == nullptr)
+        return 0u;
+    VpIndicator::CounterMask mask = n->reads;
+    for (size_t i = 0; i < n->inputCount; ++i) {
+        const Node* in = g.Find(n->inputs[i].product);
+        if (in == nullptr)
+            continue;
+        if (in->backend == Backend::RenderOnly && in->laneVisible)
+            mask |= in->reads;
+        else
+            mask |= TransitiveReadsMask(g, in->id, depth + 1u);
+    }
+    return mask;
+}
+
+} // namespace
 
 void AnalysisLane::CarryGpuFrom(const LaneState& oldSt, LaneState& newSt, uint64_t fromSeq)
 {
@@ -2195,7 +2217,12 @@ void AnalysisLane::CarryGpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
             continue;
         const Node& nn = newSt.table->NodeAt(size_t(ni));
         SlotSet& newSet = newSt.table->At(size_t(ni));
-        const VpIndicator::CounterMask carryMask = cn.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
+        // CarryGpuFrom publishes directly into newSt.table (never CarriedCpuCache) after verifying
+        // LaneAncestors in topological order. Validate the transitive union of cn and its ancestors'
+        // reads masks so products like P12 (whose input P11 reads kSettingsMotion) still carry cleanly
+        // across unrelated rebuilds while rejecting whenever any ancestor's counter moved.
+        const VpIndicator::CounterMask effectiveReads = TransitiveReadsMask(oldSt.graph, cn.id);
+        const VpIndicator::CounterMask carryMask = effectiveReads & ~VpIndicator::Bit(VpIndicator::kGraph);
         const SlotSet& cset = oldSt.table->At(ci);
         for (uint16_t k = 0; k < cset.Ring(); ++k) {
             const VpAncestry::SlotView v = cset.ViewAt(k);
@@ -2205,7 +2232,7 @@ void AnalysisLane::CarryGpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
             const ReadInfo ri = cset.Read(v.seq, true);
             const VpIndicator::Stamp curStamp = ind_ != nullptr ? ind_->StampOf(v.seq) : VpIndicator::Stamp();
             const bool oldBuildMoved = ind_ != nullptr && oldSt.builtStamp.era != 0u && oldSt.discontinuityMask != 0u
-                && !SameDiscontinuityStamp(oldSt.builtStamp, curStamp, cn.reads & oldSt.discontinuityMask);
+                && !SameDiscontinuityStamp(oldSt.builtStamp, curStamp, effectiveReads & oldSt.discontinuityMask);
             if (ri.kind != ReadInfo::Ring || ri.header == nullptr || ri.header->prov == Provenance::LiveFallback || oldBuildMoved
                 || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient || !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask))))
                 continue;
