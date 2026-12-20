@@ -429,7 +429,7 @@ bool SlotSet::ReleaseSlotIfThrough(Slot& s, uint64_t limit, uint64_t releaseValu
     for (;;) {
         uint64_t raw = s.word.load(std::memory_order_acquire);
         const SlotWord w = Unpack(raw);
-        if (w.state == SlotState::Empty || w.state == SlotState::Released) {
+        if (w.state == SlotState::Empty || w.state == SlotState::Released || w.state == SlotState::ReleasedLaneOwned) {
             if (!hasTarget || w.seq >= targetBiased)
                 return false;
             SlotWord next = w;
@@ -458,6 +458,8 @@ bool SlotSet::ReleaseSlotIfThrough(Slot& s, uint64_t limit, uint64_t releaseValu
         case SlotState::LiveLaneOwned:
         case SlotState::RejectedLaneOwned:
             next.state = SlotState::ReleasedLaneOwned;
+            if (hasTarget && next.seq < targetBiased)
+                next.seq = targetBiased;
             break;
         default:
             renderHeld = false;

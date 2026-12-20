@@ -1419,9 +1419,14 @@ ivec2 b = ivec2(gl_GlobalInvocationID.xy);
 ivec2 blocks = imageSize(dst);
 if (b.x < blocks.x && b.y < blocks.y) {
     vec4 f = texelFetch(fwd, b, 0);
+    bool fFinite_ = ((floatBitsToUint(f.x) & 0x7f800000u) != 0x7f800000u) &&
+                    ((floatBitsToUint(f.y) & 0x7f800000u) != 0x7f800000u) &&
+                    ((floatBitsToUint(f.z) & 0x7f800000u) != 0x7f800000u);
     vec2 landed = vec2(b * 8) + vec2(4.0) + f.xy;
     vec2 btF_ = floor(landed / 8.0);
-    ivec2 bt = ivec2(clamp(btF_, vec2(0.0), vec2(blocks - ivec2(1))));
+    ivec2 bt = fFinite_
+        ? clamp(ivec2(clamp(btF_, vec2(0.0), vec2(blocks - ivec2(1)))), ivec2(0), blocks - ivec2(1))
+        : ivec2(0);
     vec4 g = texelFetch(bwd, bt, 0);
     bool consistent = length(f.xy + g.xy) <= consistency;
 #ifdef TEXTURE_TOL
@@ -1470,25 +1475,37 @@ if (b.x < blocks.x && b.y < blocks.y) {
     decision_ += (1.0 - clamp(f.w, 0.0, 1.0)) * of_penalty;
 #endif
 #ifdef TAPER
-    bool photoGood_ = f.z <= taper_sad + extra_;
     bool good = decision_ <= taper_sad + extra_;   // delta 9 H3: marginal blocks warp, tapered
 #else
-    bool photoGood_ = f.z <= tolerance + extra_;
     bool good = decision_ <= tolerance + extra_;
+#endif
+#if defined(OF_TRUST) && defined(OF_FB_WAIVE)
+#ifdef OF_COST_WEIGHT
+    float costW_ = max(clamp(f.w, 0.0, 1.0),
+        clamp(texelFetch(of_weight, min(b, textureSize(of_weight, 0) - ivec2(1)), 0).g, 0.0, 1.0));
+    float costDecision_ = f.z + (1.0 - costW_) * of_penalty;
+#else
+    float costDecision_ = f.z;
+#endif
+#ifdef TAPER
+    bool photoGood_ = costDecision_ <= taper_sad + extra_;
+#else
+    bool photoGood_ = costDecision_ <= tolerance + extra_;
+#endif
+#else
+    bool photoGood_ = good;
 #endif
 #ifdef RECIPROCAL_SAD
     // Reciprocal photometric check: require btF_ in-bounds (checked in float space before ivec2
     // conversion) so off-frame-exiting vectors are never certified against a clamped border block.
-    // Gate on raw photometric photoGood_ (before OF_TRUST penalty) so NVOF's own fbWeight == 0 does
-    // not starve reciprocal verification on flat-band moving edges. eZero_ > tolerance proves bt
+    // Gate on photoGood_ (waiving NVOF's own fbWeight while preserving opticalFlowCostTrust) so
+    // fbWeight == 0 does not starve reciprocal verification on flat-band moving edges. eZero_ > tolerance proves bt
     // genuinely moved (cannot be a flat/static foreground occluder) while allowing flat-interior /
     // degenerate backward matches (|g| < consistency) and axis-aligned 1-D vertical or horizontal
     // aperture edges (motion along that axis exceeding consistency while the backward vector cancels
     // that axis within consistency) to be verified reciprocally against to_half/from_half. Require
     // eBack_ < g.z when g.z > tolerance. fLen2_ >= 4.0: |f| >= 2.0 half-res px (4.0 full-res px)
     // minimum displacement for reciprocal edge verification.
-    bool fFinite_ = ((floatBitsToUint(f.x) & 0x7f800000u) != 0x7f800000u) &&
-                    ((floatBitsToUint(f.y) & 0x7f800000u) != 0x7f800000u);
     bool gFinite_ = ((floatBitsToUint(g.x) & 0x7f800000u) != 0x7f800000u) &&
                     ((floatBitsToUint(g.y) & 0x7f800000u) != 0x7f800000u) &&
                     ((floatBitsToUint(g.z) & 0x7f800000u) != 0x7f800000u);
@@ -4208,25 +4225,34 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		if (!OpticalFlowTrust::Combine(settings.opticalFlowCostTrust ? &flow.costWeight : nullptr, fb ? t.fbWeights : nullptr,
 				blocks, *t.weights))
 			return true;   // nothing to apply: exactly as without the extras
-		if (!*t.weight || (*t.weight)->params.w != blocksX || (*t.weight)->params.h != blocksY)
+		pl_fmt rg32 = pl_find_fmt(gpu, PL_FMT_FLOAT, 2, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+		if (!*t.weight || (*t.weight)->params.w != blocksX || (*t.weight)->params.h != blocksY ||
+			!rg32 || (*t.weight)->params.format != rg32)
 		{
-			pl_fmt r32 = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32, PL_FMT_CAP_SAMPLEABLE);
 			pl_tex_params params{};
 			params.w = blocksX;
 			params.h = blocksY;
-			params.format = r32;
+			params.format = rg32;
 			params.sampleable = true;
 			params.host_writable = true;
-			if (!r32 || !pl_tex_recreate(gpu, t.weight, &params))
+			if (!rg32 || !pl_tex_recreate(gpu, t.weight, &params))
 			{
 				++engineWeightUploadDrops;
 				return true;   // no float texture: the weights are skipped (as without them)
 			}
 		}
+		// .r keeps combined costWeight * fbWeight for OF_TO_SEARCH_BODY; .g carries costWeight alone.
+		const bool hasCostWeight = settings.opticalFlowCostTrust && flow.costWeight.size() == blocks;
+		std::vector<float> rgWeights(blocks * 2u);
+		for (size_t i = 0; i < blocks; ++i)
+		{
+			rgWeights[i * 2u] = (*t.weights)[i];
+			rgWeights[i * 2u + 1u] = hasCostWeight ? flow.costWeight[i] : 1.0f;
+		}
 		pl_tex_transfer_params upload{};
 		upload.tex = *t.weight;
-		upload.ptr = t.weights->data();
-		upload.row_pitch = static_cast<size_t>(blocksX) * sizeof(float);
+		upload.ptr = rgWeights.data();
+		upload.row_pitch = static_cast<size_t>(blocksX) * 2u * sizeof(float);
 		if (!pl_tex_upload(gpu, &upload))
 		{
 			++engineWeightUploadDrops;
@@ -5089,7 +5115,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			// The consistency pass writes `field` directly, or a raw field that
 			// E3 (quarter-pel) and D3 (smoothing) refine into `field`.
 			const bool refined = settings.vectorSmooth || settings.estQpel;
-			pl_shader_desc descriptors[6];
+			pl_shader_desc descriptors[7];
 			int numDescriptors = 0;
 			descriptors[numDescriptors++] = Sampled("fwd", forward, false);
 			descriptors[numDescriptors++] = Sampled("bwd", backward, false);
@@ -5110,6 +5136,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			// The engine's trust weights (in the searches' w; 1 everywhere else): a weight of 0
 			// adds twice the pass limit to the block's error.
 			const bool ofTrust = settings.opticalFlow && (settings.opticalFlowCostTrust || settings.opticalFlowFbCheck);
+			const bool ofFbWaive = ofTrust && settings.opticalFlowFbCheck;
+			const bool ofCostWeightTex = ofFbWaive && settings.opticalFlowCostTrust && ofWeighted && ofWeight != nullptr;
 			const float ofPenalty = 2.0f * (settings.blockTaper ? taperSad : tolerance);
 			if (ofTrust)
 				consistencyVars[numConsistencyVars++] = { pl_var_float("of_penalty"), &ofPenalty, true };
@@ -5121,13 +5149,18 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			const bool withPicture = settings.pictureArea && picture;
 			if (withPicture)
 				descriptors[numDescriptors++] = Sampled("picture", picture, false);
+			if (ofCostWeightTex)
+				descriptors[numDescriptors++] = Sampled("of_weight", ofWeight, false);
 			static ShaderHeaderCache consistencyHeaders;
 			const uint32_t cKey = (settings.blockTaper ? 1u : 0u) | (textureTol ? 2u : 0u) |
-				(withPicture ? 4u : 0u) | (ofTrust ? 8u : 0u) | (hasHalves ? 16u : 0u);
+				(withPicture ? 4u : 0u) | (ofTrust ? 8u : 0u) | (hasHalves ? 16u : 0u) |
+				(ofFbWaive ? 32u : 0u) | (ofCostWeightTex ? 64u : 0u);
 			const char* consistencyHeader = consistencyHeaders.Get(cKey, [&]() {
 				return std::string(settings.blockTaper ? "#define TAPER 1\n" : "") +
 					(textureTol ? "#define TEXTURE_TOL 1\n" : "") + (withPicture ? "#define PICTURE 1\n" : "") +
-					(ofTrust ? "#define OF_TRUST 1\n" : "") + (hasHalves ? "#define RECIPROCAL_SAD 1\n" : "");
+					(ofTrust ? "#define OF_TRUST 1\n" : "") + (hasHalves ? "#define RECIPROCAL_SAD 1\n" : "") +
+					(ofFbWaive ? "#define OF_FB_WAIVE 1\n" : "") +
+					(ofCostWeightTex ? "#define OF_COST_WEIGHT 1\n" : "");
 			});
 			if (!Dispatch("VideoProcessor de-judder: consistency", consistencyHeader[0] ? consistencyHeader : nullptr,
 				CONSISTENCY_BODY, descriptors, numDescriptors, consistencyVars,
