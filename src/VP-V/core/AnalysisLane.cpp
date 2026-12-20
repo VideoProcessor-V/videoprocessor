@@ -1403,6 +1403,23 @@ AnalysisLane::DeferredReport AnalysisLane::RunDeferredLive(uint64_t seq)
     return r;
 }
 
+bool AnalysisLane::CancelDeferredLive(uint64_t seq)
+{
+    if (livePending_.empty())
+        return false;
+    std::vector<LivePending> todo;
+    todo.swap(livePending_);
+    const LaneState* st = renderState_.get();
+    for (const LivePending& e : todo) {
+        MarkFailed(e.id, e.seq);
+        if (st == nullptr || e.seq != seq || pendingState_ != st)
+            ++deferredTotals_.stale;
+        else
+            ++deferredTotals_.failed;
+    }
+    return true;
+}
+
 AnalysisLane::ProductRead AnalysisLane::ReadOf(ProductId id, uint64_t seq) const
 {
     ProductRead out;
@@ -2032,6 +2049,31 @@ bool AnalysisLane::CanCarryCpuNode(const Graph& oldG, const Graph& newG, Product
     return true;
 }
 
+bool AnalysisLane::AncestorsAvailableForCarry(const LaneState& newSt, const Node& nn, uint64_t seq) const
+{
+    if (!newSt.table)
+        return false;
+    for (size_t i = 0; i < nn.inputCount; ++i) {
+        const ProductId inId = nn.inputs[i].product;
+        uint64_t inSeq = 0;
+        if (!InputSeq(nn.inputs[i], seq, &inSeq))
+            return false;
+        const int inIdx = newSt.IndexOf(inId);
+        if (inIdx < 0)
+            return false;
+        const Node& inNode = newSt.table->NodeAt(size_t(inIdx));
+        if (inNode.backend == Backend::RenderOnly && inNode.laneVisible)
+            continue;
+        if (HasContent(newSt.table->At(size_t(inIdx)).StateOf(inSeq)))
+            continue;
+        if (carried_ && size_t(inIdx) < newSt.bufs.size() && newSt.bufs[size_t(inIdx)]
+            && carried_->Find(inId, inSeq, newSt.bufs[size_t(inIdx)]->Bytes(), ind_) != nullptr)
+            continue;
+        return false;
+    }
+    return true;
+}
+
 void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64_t fromSeq)
 {
     if (!oldSt.table || !newSt.table || !carried_)
@@ -2078,6 +2120,7 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
             const bool oldBuildMoved = ind_ != nullptr && oldSt.builtStamp.era != 0u && oldSt.discontinuityMask != 0u
                 && !SameDiscontinuityStamp(oldSt.builtStamp, curStamp, cn.reads & oldSt.discontinuityMask);
             if (ri.header == nullptr || ri.header->prov == Provenance::LiveFallback || oldBuildMoved
+                || (ri.header->honoured.era != 0u && ind_ == nullptr)
                 || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient || !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask)))) {
                 carried_->Erase(cn.id, v.seq);
                 continue;
@@ -2123,7 +2166,7 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
                 }
             }
             if (!publishedInNew) {
-                if (v.seq < fromSeq || ancestorsOk)
+                if (v.seq < fromSeq || ancestorsOk || AncestorsAvailableForCarry(newSt, nn, v.seq))
                     carried_->Put(cn.id, v.seq, std::make_shared<const std::vector<uint8_t>>(tmp), curStamp, carryMask);
                 else
                     carried_->Erase(cn.id, v.seq);
@@ -2147,21 +2190,19 @@ void AnalysisLane::SeedCarriedCpuFrom(const AnalysisLane& prev, uint64_t fromSeq
     if (oldSt->graph.settings.dims.width != newSt->graph.settings.dims.width
         || oldSt->graph.settings.dims.height != newSt->graph.settings.dims.height)
         return;
-    if (ind_ != nullptr && oldSt->indicator != nullptr && oldSt->indicator != ind_)
+    if (oldSt->indicator != ind_)
         return;
 
-    CarryCpuFrom(*oldSt, *newSt, fromSeq);
-
-    if (!prev.carried_)
-        return;
     std::vector<std::pair<std::pair<ProductId, uint64_t>, CarriedCpuEntry>> entries;
-    prev.carried_->Snapshot(entries);
-    if (entries.empty())
-        return;
+    if (prev.carried_)
+        prev.carried_->Snapshot(entries);
 
+    std::vector<uint8_t> tmp;
     for (size_t ci = 0; ci < oldSt->table->Count(); ++ci) {
         const Node& cn = oldSt->table->NodeAt(ci);
-        if (RegulatorDropped(cn.id) || !CanCarryCpuNode(oldSt->graph, newSt->graph, cn.id) || !oldSt->bufs[ci])
+        const bool prevExternal = std::find(prev.externalIds_.begin(), prev.externalIds_.end(), cn.id) != prev.externalIds_.end();
+        if (RegulatorDropped(cn.id) || prev.RegulatorDropped(cn.id) || prevExternal
+            || !CanCarryCpuNode(oldSt->graph, newSt->graph, cn.id) || !oldSt->bufs[ci])
             continue;
         const int ni = newSt->IndexOf(cn.id);
         if (ni < 0 || !newSt->bufs[size_t(ni)] || newSt->bufs[size_t(ni)]->Bytes() != oldSt->bufs[ci]->Bytes())
@@ -2172,6 +2213,75 @@ void AnalysisLane::SeedCarriedCpuFrom(const AnalysisLane& prev, uint64_t fromSeq
         const VpIndicator::CounterMask carryMask = cn.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
         const uint64_t keepHistory = (std::max)(uint64_t(nn.history) + uint64_t(newSt->graph.maxSealLag), uint64_t(1u));
         const size_t nBytes = newSt->bufs[size_t(ni)]->Bytes();
+
+        // 1) Take over any mid-chunk CPU job and carry valid slots from oldSt->table in topological order.
+        if (oldSt->runner) {
+            for (uint16_t k = 0; k < cset.Ring(); ++k) {
+                const VpAncestry::SlotView v = cset.ViewAt(k);
+                const SlotState ss = v.present ? cset.StateOf(v.seq) : SlotState::Empty;
+                if (v.present && !v.lanePublished && !v.valid && (ss == SlotState::Writing || ss == SlotState::Claimed))
+                    oldSt->runner->TakeOverCpuInFlight(cn.id, v.seq);
+            }
+        }
+        for (uint16_t k = 0; k < cset.Ring(); ++k) {
+            const VpAncestry::SlotView v = cset.ViewAt(k);
+            if (!v.present || !(v.lanePublished || v.valid))
+                continue;
+            if (v.seq < fromSeq && v.seq + keepHistory < fromSeq)
+                continue;
+            const ReadInfo ri = cset.Read(v.seq, true);
+            const VpIndicator::Stamp curStamp = ind_ != nullptr ? ind_->StampOf(v.seq) : VpIndicator::Stamp();
+            const bool oldBuildMoved = ind_ != nullptr && oldSt->builtStamp.era != 0u && oldSt->discontinuityMask != 0u
+                && !SameDiscontinuityStamp(oldSt->builtStamp, curStamp, cn.reads & oldSt->discontinuityMask);
+            if (ri.header == nullptr || ri.header->prov == Provenance::LiveFallback || oldBuildMoved
+                || (ri.header->honoured.era != 0u && ind_ == nullptr)
+                || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient || !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask))))
+                continue;
+            tmp.clear();
+            const PublishedRead pr = ReadPublishedBytes(cset, *oldSt->bufs[ci], v.seq, [&tmp](const uint8_t* p, size_t n) {
+                tmp.assign(p, p + n);
+            }, ind_, carryMask);
+            if (pr != PublishedRead::Copied || tmp.size() != nBytes)
+                continue;
+            bool publishedInNew = false;
+            bool ancestorsOk = true;
+            if (v.seq >= fromSeq) {
+                Header scratch;
+                LaneInputs pins;
+                ancestorsOk = nn.inputCount == 0
+                    || newSt->table->LaneAncestors(nn.id, v.seq, scratch, pins, /*countWaits=*/false);
+                if (ancestorsOk) {
+                    LaneTicket t;
+                    const ClaimResult cr = newSet.Claim(v.seq, Provenance::AheadLane, ~uint64_t(0), &t);
+                    if (cr == ClaimResult::Claimed) {
+                        if (newSet.Writable(t) && newSet.StartWriting(t)) {
+                            Header& hdr = newSet.LaneHeader(t);
+                            hdr.ancestors = scratch.ancestors;
+                            hdr.ancestorCount = scratch.ancestorCount;
+                            hdr.chainReduced = scratch.chainReduced;
+                            hdr.reads = nn.reads;
+                            hdr.honoured = curStamp;
+                            hdr.costUs = 0;
+                            std::copy_n(tmp.data(), nBytes, newSt->bufs[size_t(ni)]->Ring(size_t(t.slot)));
+                            if (cset.RenderMade(v.seq))
+                                newSet.MarkRenderMade(v.seq);
+                            publishedInNew = newSet.Publish(t) == PublishResult::Published;
+                            if (!publishedInNew && cset.RenderMade(v.seq))
+                                newSet.ClearRenderMade(v.seq);
+                        } else {
+                            newSet.Unclaim(t);
+                        }
+                    } else if (cr == ClaimResult::Stale) {
+                        publishedInNew = HasContent(newSet.StateOf(v.seq));
+                    }
+                    pins.Unpin();
+                }
+            }
+            if (!publishedInNew && (v.seq < fromSeq || ancestorsOk || AncestorsAvailableForCarry(*newSt, nn, v.seq)))
+                carried_->Put(cn.id, v.seq, std::make_shared<const std::vector<uint8_t>>(tmp), curStamp, carryMask);
+        }
+
+        // 2) Carry prev.carried_ entries for the SAME node before advancing to dependent nodes (e.g. P1 before P4).
         for (const auto& kv : entries) {
             if (kv.first.first != cn.id)
                 continue;
@@ -2214,7 +2324,11 @@ void AnalysisLane::SeedCarriedCpuFrom(const AnalysisLane& prev, uint64_t fromSeq
                             hdr.honoured = curStamp;
                             hdr.costUs = 0;
                             std::copy_n(ce.bytes->data(), nBytes, newSt->bufs[size_t(ni)]->Ring(size_t(t.slot)));
+                            if (cset.RenderMade(s))
+                                newSet.MarkRenderMade(s);
                             publishedInNew = newSet.Publish(t) == PublishResult::Published;
+                            if (!publishedInNew && cset.RenderMade(s))
+                                newSet.ClearRenderMade(s);
                         } else {
                             newSet.Unclaim(t);
                         }
@@ -2224,8 +2338,9 @@ void AnalysisLane::SeedCarriedCpuFrom(const AnalysisLane& prev, uint64_t fromSeq
                     pins.Unpin();
                 }
             }
-            if (!publishedInNew && (s < fromSeq || ancestorsOk) && !carried_->Find(cn.id, s, nBytes, ind_))
-                carried_->Put(cn.id, s, ce.bytes, curStamp, carryMask);
+            if (!publishedInNew && (s < fromSeq || ancestorsOk || AncestorsAvailableForCarry(*newSt, nn, s))
+                && !carried_->Find(cn.id, s, nBytes, ind_))
+                carried_->Put(cn.id, s, ce.bytes, curStamp, effMask);
         }
     }
 }

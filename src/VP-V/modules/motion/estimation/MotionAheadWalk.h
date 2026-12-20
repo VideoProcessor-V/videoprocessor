@@ -342,7 +342,9 @@ namespace MotionAhead
 		// takes it over; inert without extensions. Host = the Impl, as at Begin.
 		const size_t queuedAhead = impl->queuedFutureFrames.load(std::memory_order_acquire);
 		const int aheadCap = detail::QueueAheadCapacityOf(*impl);
-		const size_t cappedLaneAhead = (aheadCap >= 0 && queuedAhead > static_cast<size_t>(aheadCap))
+		const bool allowZeroCap = detail::HasEffectiveLatencyMode<Impl>::value;
+		const size_t cappedLaneAhead = ((aheadCap > 0 || (aheadCap == 0 && allowZeroCap))
+			&& queuedAhead > static_cast<size_t>(aheadCap))
 			? static_cast<size_t>(aheadCap)
 			: queuedAhead;
 		{

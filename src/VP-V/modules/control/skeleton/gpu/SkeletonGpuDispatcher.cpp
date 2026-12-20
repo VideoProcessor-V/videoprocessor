@@ -313,7 +313,7 @@ namespace Vpv
 			// so chunked P10 taps never evict an in-flight frame prematurely.
 			const size_t wantTaps = (std::min<size_t>)(kMaxTapRing, (std::max<size_t>)(kTapRing, 1u + maxGpuRing));
 			const bool sizeChanged = dims.width != m_dims.width || dims.height != m_dims.height;
-			if (key == m_graphKey && settingsGen == m_settingsGen && !m_products.empty() && allAllocated && m_taps.size() == wantTaps)
+			if (!sizeChanged && key == m_graphKey && settingsGen == m_settingsGen && !m_products.empty() && allAllocated && m_taps.size() == wantTaps)
 			{
 				if (carriedSlots != nullptr)
 				{
@@ -330,7 +330,7 @@ namespace Vpv
 					return true;
 				return WarmUpConfiguredShaders(dims, warmKey);
 			}
-			const bool rebuildTextures = key != m_graphKey || m_products.empty() || !allAllocated;
+			const bool rebuildTextures = sizeChanged || key != m_graphKey || m_products.empty() || !allAllocated;
 			bool ok = true;
 			if (rebuildTextures)
 			{
@@ -521,7 +521,7 @@ namespace Vpv
 				if (oldJobsJoined)
 					DrainRetiredTextures();
 			}
-			else if (carriedSlots != nullptr)
+			else if (!sizeChanged && carriedSlots != nullptr)
 			{
 				for (size_t i = 0; i < carriedSlots->size(); ++i)
 				{
@@ -1535,7 +1535,7 @@ namespace Vpv
 				return Fail("no kernel for the product");
 			KernelContext c;
 			if (!BuildContext(c, node, seq, true, nullptr, missingInputs))
-				return Fail("the product has no textures");
+				return Fail(c.error.empty() ? "the product has no textures" : c.error);
 			for (size_t t = 0; t < c.out.size(); ++t)
 				c.out[t] = c.own->Live(size_t(liveIndex), t);
 			while (c.outCount < c.out.size() && c.out[c.outCount])

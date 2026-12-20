@@ -4938,9 +4938,6 @@ namespace Vpv
 			{
 				VpSkeleton::SceneRecordReader::ClearCaptureSequences(f.host);
 				VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(f.host);
-				if (const std::shared_ptr<HostState> qSt = LaneStateOf(f.host))
-					if (const std::shared_ptr<Bundle> qb = std::atomic_load(&qSt->bundle))
-						qb->lane.ClearCarried();
 			}
 			// QKP B (design s3 / amendment M5): the memo's epoch moves AT the call (any thread, coalesced per Begin interval); a Drop discards
 			// its frames' spots. BacklogFlush is a timing restart, not a generation: nothing is released. Memo-only hosts included.
@@ -4978,6 +4975,8 @@ namespace Vpv
 					mhq->resetPresentLag.store(true, std::memory_order_release);
 					if (const std::shared_ptr<HostState> hst = std::atomic_load(&rec->lane))
 					{
+						if (const std::shared_ptr<Bundle> qb = std::atomic_load(&hst->bundle))
+							qb->lane.ClearCarried();
 						hst->resetSparePending.store(true, std::memory_order_release);
 						hst->resetActiveRenderSeqPending.store(true, std::memory_order_release);
 						if (f.kind == RE::QueueEvent::Flush)
@@ -5278,35 +5277,36 @@ namespace Vpv
 					{
 						if (const std::shared_ptr<Bundle> b = std::atomic_load(&e->bundle))
 						{
-							if (b->wiring.dispatcher != nullptr && e->dispatcher && b->wiring.dispatcher == e->dispatcher.get())
+							if (b->wiring.dispatcher != nullptr && e->dispatcher && b->wiring.dispatcher == e->dispatcher.get() && e->gpuMemoryNote.empty())
 							{
-								if (e->gpuMemoryNote.empty())
-								{
-									e->dispatcher->FlushReleases();
-									if (const std::shared_ptr<VpSkeleton::LaneState> ls = b->lane.State())
-										if (ls->graph.valid)
-										{
-											const auto carried = b->lane.TakePendingGpuCarry();
-											std::vector<std::pair<VpSkeleton::ProductId, uint64_t>> uncarried;
-											e->dispatcher->Configure(ls->graph, b->registry, ls->plan, b->dims, b->configuredGen, e->oldBundleJobsJoined,
-												carried.empty() ? nullptr : &carried, carried.empty() ? nullptr : &uncarried);
-											if (!uncarried.empty())
-												b->lane.InvalidateCarriedGpu(uncarried);
-										}
-									const AnalysisLane::DeferredReport rep = b->lane.RunDeferredLive(static_cast<uint64_t>(c.seq));
-									const bool prevDriven = e->entranceLiveDriven.exchange(true, std::memory_order_acq_rel);
-									if (!prevDriven || rep.run > 0 || rep.failed > 0 || rep.stale > 0)
-										Refresh(*e);
-								}
-								else
-								{
-									const auto uncarried = b->lane.TakePendingGpuCarry();
-									if (!uncarried.empty())
-										b->lane.InvalidateCarriedGpu(uncarried);
-									if (e->dispatcher->HoldsVideoMemory())
-										e->dispatcher->Release();
+								e->dispatcher->FlushReleases();
+								if (const std::shared_ptr<VpSkeleton::LaneState> ls = b->lane.State())
+									if (ls->graph.valid)
+									{
+										const auto carried = b->lane.TakePendingGpuCarry();
+										std::vector<std::pair<VpSkeleton::ProductId, uint64_t>> uncarried;
+										e->dispatcher->Configure(ls->graph, b->registry, ls->plan, b->dims, b->configuredGen, e->oldBundleJobsJoined,
+											carried.empty() ? nullptr : &carried, carried.empty() ? nullptr : &uncarried);
+										if (!uncarried.empty())
+											b->lane.InvalidateCarriedGpu(uncarried);
+									}
+								const AnalysisLane::DeferredReport rep = b->lane.RunDeferredLive(static_cast<uint64_t>(c.seq));
+								const bool prevDriven = e->entranceLiveDriven.exchange(true, std::memory_order_acq_rel);
+								if (!prevDriven || rep.run > 0 || rep.failed > 0 || rep.stale > 0)
 									Refresh(*e);
-								}
+							}
+							else if (e->dispatcher && !e->gpuMemoryNote.empty())
+							{
+								const auto uncarried = b->lane.TakePendingGpuCarry();
+								const bool hadUncarried = !uncarried.empty();
+								if (hadUncarried)
+									b->lane.InvalidateCarriedGpu(uncarried);
+								const bool cancelledLive = b->lane.CancelDeferredLive(static_cast<uint64_t>(c.seq));
+								const bool releasedMem = e->dispatcher->HoldsVideoMemory();
+								if (releasedMem)
+									e->dispatcher->Release();
+								if (hadUncarried || cancelledLive || releasedMem)
+									Refresh(*e);
 							}
 						}
 					}
@@ -5892,14 +5892,14 @@ namespace Vpv
 				b->lane.SetExternalProducts(outside);
 				b->lane.Configure(st.settings.lane, b->registry, consumers, gs, card, tier, seq, false,
 					startWorkers_ ? (seq + 1u) : seq);
-				if (rebuild && current)
+				bool seededCpu = false;
+				if (rebuild && current && SameDims(current->dims, dims) && b->memo->Epoch() == memoEpochPreSeed)
 				{
 					// Carry live-stamp-valid pure causal CPU products (P1/P4) into the replacement lane's own
 					// SlotTable + carried_ cache across same-dims wiring rebuilds (if no concurrent OnQueue
 					// reset/flush moved the memo epoch during the rebuild window).
-					if (SameDims(current->dims, dims) && b->memo->Epoch() == memoEpochPreSeed)
-						b->lane.SeedCarriedCpuFrom(current->lane, seq);
-					current->lane.ClearCarried();
+					b->lane.SeedCarriedCpuFrom(current->lane, seq);
+					seededCpu = true;
 				}
 				if (!st.gpuMemoryNote.empty())
 				{
@@ -5911,9 +5911,27 @@ namespace Vpv
 				{
 					// Published after the graph is configured and BEFORE BindConsumers binds the lane to memo,
 					// so off-thread Acquire never sees LaneBound() == true with a null/unconfigured bundle.
+					// Dekker-ordered with OnQueue (BumpEpoch then load bundle; here store bundle then load Epoch).
 					std::atomic_store(&st.bundle, b);
 					if (b->memo->Epoch() != memoEpochPreSeed)
-						b->lane.ClearCarried();
+					{
+						if (seededCpu)
+						{
+							b->lane.ResetForRebuild();
+							b->lane.Configure(st.settings.lane, b->registry, consumers, gs, card, tier, seq, false,
+								startWorkers_ ? (seq + 1u) : seq);
+							if (!st.gpuMemoryNote.empty())
+							{
+								const auto uncarried = b->lane.TakePendingGpuCarry();
+								if (!uncarried.empty())
+									b->lane.InvalidateCarriedGpu(uncarried);
+							}
+						}
+						else
+						{
+							b->lane.ClearCarried();
+						}
+					}
 					DrainPending(st, *b);
 				}
 				{
@@ -5946,6 +5964,8 @@ namespace Vpv
 				// GF-P2b (gate G6 C2): the lane fills take the configured consumers' declared ahead depths (rebound when they move: also after
 				// an extMoved Configure whose only change is a depth, which keeps the graph).
 				b->BindConsumers(consumers);
+				if (rebuild && current)
+					current->lane.ClearCarried();
 				// Refresh the memo window immediately after BindConsumers so MakeAheadNeed sees the newly bound ahead depths (not the
 				// pre-bind aheadCompute=0 snapshot from OnFrame before Begin).
 				if (const std::shared_ptr<MemoHost> mh = MemoEntryOf(st.host))

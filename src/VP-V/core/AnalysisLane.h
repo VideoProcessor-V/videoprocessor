@@ -636,6 +636,8 @@ public:
     // failed this frame runs in the product's missing-input form when declared, else fails too (cascade).
     // Entries of another frame or graph are stale: never dispatched, counted, their reads say Failed.
     DeferredReport RunDeferredLive(uint64_t seq);
+    // Render thread: fails and drains pending deferred GPU live fills without dispatching (e.g. VRAM refusal at Entrance).
+    bool CancelDeferredLive(uint64_t seq);
     const DeferredReport& DeferredTotals() const { return deferredTotals_; }
 
     // Where the render reads product `id` of frame `seq` (render thread). A GPU live fill still pending is
@@ -704,6 +706,8 @@ public:
     const Regulator& GetRegulator() const { return regulator_; }
     std::shared_ptr<const CarriedCpuCache> CarriedCpu() const { return carried_; }
     void ClearCarried() { if (carried_) carried_->Clear(); }
+    // Render thread: resets built state and carried cache cleanly before a forced clean Configure (e.g. rollback on concurrent OnQueue epoch move).
+    void ResetForRebuild() { Clear(); }
     // Render thread: carries live-stamp-valid pure causal CPU products (SlotTable + carried_) from a superseded
     // same-dims lane whose worker threads have already stopped into this newly configured lane.
     void SeedCarriedCpuFrom(const AnalysisLane& prev, uint64_t fromSeq);
@@ -753,6 +757,7 @@ private:
     // (queue / card / consumer / history / VRAM plan): directly publishes in-ring frames >= fromSeq into the
     // replacement SlotTable before the atomic state swap (zero off-thread P1 gap), and caches beyond-ring
     // overflow and recent history (< fromSeq) in carried_ for off-thread copyPublished / render-thread Acquire.
+    bool AncestorsAvailableForCarry(const LaneState& newSt, const Node& nn, uint64_t seq) const;
     void CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64_t fromSeq);
 
     // Pure causal lane-owned GPU compute products whose law inputs are invariant across non-discontinuity reconfigures.
