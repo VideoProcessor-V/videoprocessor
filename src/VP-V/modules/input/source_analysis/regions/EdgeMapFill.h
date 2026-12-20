@@ -289,8 +289,8 @@ namespace Vpv
 
 		// Registers the kEdgeMap fill with the skeleton found by the hub (tests pass their own demand). The reserve is derived
 		// (EdgeMapFillReserveBytes) from the LARGEST source luma size over the live hosts, observed at Entrance (the image the P13 view
-		// serves, before this frame's readers run); the fill is registered on the first size and re-registered (unregister, then
-		// register) only when that largest size changes, so one figure serves every host's memo (module-wide registration). A host
+		// serves, before this frame's readers run); the fill is registered on the first size and replaced atomically via
+		// ReplaceOwnerFill only when that largest size changes, so one figure serves every host's memo (module-wide registration). A host
 		// is forgotten at GpuReleased / Shutdown. Nothing is registered before a size is known (an Acquire then is a visible
 		// NoOwnerFill). Cost per frame: one short lock and a lookup in at most sixteen entries.
 		class EdgeMapModule : public Hub::ISkeletonModule
@@ -441,7 +441,8 @@ namespace Vpv
 				VpSkeleton::Dims luma;
 				luma.width = uint32_t(c.image->planes[0].texture->params.w);
 				luma.height = uint32_t(c.image->planes[0].texture->params.h);
-				Observe(c.host, luma);
+				Skeleton::IExternalDemand* observedCpuDemand = nullptr;
+				ObserveImpl(c.host, luma, nullptr, &observedCpuDemand);
 				Skeleton::IExternalDemand* demand =
 					static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
 				bool graphAdmitted = false;
@@ -470,7 +471,8 @@ namespace Vpv
 						}
 						rb = h->readback;
 					}
-					if (cpuWanted && demand != nullptr)
+					if (cpuWanted && demand != nullptr && !cpuRegistered_.load(std::memory_order_acquire)
+						&& (observedCpuDemand != demand || cpuProblem_.empty()))
 						RegisterCpuFillLocked(demand, true);
 				}
 				if (c.seq >= 0 && !c.cadenceRepeat && cpuWanted && demand != nullptr)
@@ -555,6 +557,8 @@ namespace Vpv
 				}
 				if (active)
 					RegisterCpuFillLocked(demand, demand == nullptr);
+				else
+					ClearCpuProblemIfUnwantedLocked();
 			}
 			bool HasCpuDemand(const void* host) const
 			{
@@ -585,16 +589,7 @@ namespace Vpv
 			// the previously registered fill active).
 			bool Observe(const void* host, VpSkeleton::Dims luma, Skeleton::IExternalDemand* demand = nullptr)
 			{
-				std::lock_guard<std::mutex> g(state_->mutex);
-				if (HostSize* h = FindOrAddHostLocked(host))
-				{
-					if (h->luma.width != luma.width || h->luma.height != luma.height)
-					{
-						h->luma = luma;
-						h->bytes = EdgeMapFillReserveBytes(luma);   // only when the size changes (no per-frame work beyond the lookup)
-					}
-				}
-				return UpdateLocked(demand);
+				return ObserveImpl(host, luma, demand, nullptr);
 			}
 			// Forgets `host`; releases its CPU readback / withdraws VRAM; a smaller largest size re-registers the fill with the smaller reserve (none left: registration kept).
 			void Forget(const void* host, Skeleton::IExternalDemand* demand = nullptr)
@@ -614,6 +609,7 @@ namespace Vpv
 					}
 				}
 				UpdateLocked(demand);
+				ClearCpuProblemIfUnwantedLocked();
 			}
 			bool Registered() const { return registered_.load(std::memory_order_acquire); }
 			bool CpuRegistered() const { return cpuRegistered_.load(std::memory_order_acquire); }
@@ -680,6 +676,32 @@ namespace Vpv
 						return true;
 				return false;
 			}
+			bool AnyCpuDemandFlagLocked() const
+			{
+				for (const HostSize& h : state_->hosts)
+					if (h.explicitCpuDemand || h.autoCpuDemand)
+						return true;
+				return false;
+			}
+			void ClearCpuProblemIfUnwantedLocked()
+			{
+				if (!cpuRegistered_.load(std::memory_order_acquire) && !AnyCpuDemandFlagLocked() && !AnyCpuDemandLocked())
+					cpuProblem_.clear();
+			}
+			bool ObserveImpl(const void* host, VpSkeleton::Dims luma, Skeleton::IExternalDemand* demand,
+				Skeleton::IExternalDemand** attemptedCpuDemand)
+			{
+				std::lock_guard<std::mutex> g(state_->mutex);
+				if (HostSize* h = FindOrAddHostLocked(host))
+				{
+					if (h->luma.width != luma.width || h->luma.height != luma.height)
+					{
+						h->luma = luma;
+						h->bytes = EdgeMapFillReserveBytes(luma);   // only when the size changes (no per-frame work beyond the lookup)
+					}
+				}
+				return UpdateLocked(demand, attemptedCpuDemand);
+			}
 			static std::string RegistrationText(VpSkeleton::SkeletonMemo::Registration r)
 			{
 				using R = VpSkeleton::SkeletonMemo::Registration;
@@ -694,7 +716,8 @@ namespace Vpv
 				}
 				return "refused";
 			}
-			void RegisterCpuFillLocked(Skeleton::IExternalDemand* demand, bool fromHub)
+			void RegisterCpuFillLocked(Skeleton::IExternalDemand* demand, bool fromHub,
+				Skeleton::IExternalDemand** attemptedDemand = nullptr)
 			{
 				if (cpuRegistered_.load(std::memory_order_acquire))
 				{
@@ -711,6 +734,8 @@ namespace Vpv
 					cpuProblem_ = "CPU owner fill: no skeleton to register with (the skeleton module is not registered yet); retried on demand";
 					return;
 				}
+				if (attemptedDemand != nullptr)
+					*attemptedDemand = demand;
 				std::weak_ptr<SharedState> weakState = state_;
 				const VpSkeleton::SkeletonMemo::Registration cr =
 					demand->RegisterOwnerFill(VpSkeleton::kEdgeMap, VpSkeleton::AcquireForm::Cpu, kEdgeMapUnit,
@@ -739,11 +764,11 @@ namespace Vpv
 				}
 				cpuProblem_ = "CPU owner fill " + RegistrationText(cr) + "; retried on demand";
 			}
-			bool UpdateLocked(Skeleton::IExternalDemand* demand)
+			bool UpdateLocked(Skeleton::IExternalDemand* demand, Skeleton::IExternalDemand** attemptedCpuDemand = nullptr)
 			{
 				const bool fromHub = (demand == nullptr);
 				if (AnyCpuDemandLocked())
-					RegisterCpuFillLocked(demand, fromHub);
+					RegisterCpuFillLocked(demand, fromHub, attemptedCpuDemand);
 				uint64_t want = 0;
 				for (const HostSize& h : state_->hosts)
 					if (h.bytes > want)
@@ -754,6 +779,7 @@ namespace Vpv
 					// No live size: nothing is owed. Reset tried_ so a previously refused size is retried (and shown
 					// again) when a host returns; an active registration stays short-circuited via ok && want == reserve_.
 					gpuProblem_.clear();
+					ClearCpuProblemIfUnwantedLocked();
 					tried_ = 0;
 					return ok;
 				}

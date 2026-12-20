@@ -1097,7 +1097,15 @@ namespace Vpv
 				Skeleton::IExternalDemand* demand =
 					static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
 				if (demand == nullptr)
+				{
+					if (!registered_.load(std::memory_order_acquire))
+					{
+						std::lock_guard<std::mutex> g(mutex_);
+						if (!registered_.load(std::memory_order_relaxed))
+							problem_ = "the P11 crop owner fill has no skeleton to register with (retried at the next Entrance)";
+					}
 					return false;   // no skeleton yet: retried at the next Entrance
+				}
 				if (!registered_.load(std::memory_order_acquire))
 				{
 					using Reg = VpSkeleton::SkeletonMemo::Registration;
@@ -1113,12 +1121,11 @@ namespace Vpv
 							gpuDemand_ = nullptr;
 							gpuFromHub_ = true;
 						}
-						if (ok)
-							registered_.store(true, std::memory_order_release);
 						std::lock_guard<std::mutex> g(mutex_);
 						if (ok)
 						{
 							problem_.clear();
+							registered_.store(true, std::memory_order_release);
 						}
 						else
 						{
@@ -1194,6 +1201,8 @@ namespace Vpv
 				}
 				if (active)
 					RegisterCpuFillLocked(demand, demand == nullptr);
+				else
+					ClearCpuProblemIfUnwantedLocked();
 			}
 			bool HasCpuDemand(const void* host) const
 			{
@@ -1235,13 +1244,15 @@ namespace Vpv
 						break;
 					}
 				}
+				ClearCpuProblemIfUnwantedLocked();
 			}
 			bool Registered() const { return registered_.load(std::memory_order_acquire); }
 			bool CpuRegistered() const { return cpuRegistered_.load(std::memory_order_acquire); }
 			void OnStatus(const RendererExtension::Context& ctx, RendererExtension::StatusKind kind, std::vector<std::string>& lines,
 				const char*, const char*) override
 			{
-				if (kind != RendererExtension::StatusKind::Fallbacks || Hub::ExtensionHub::Instance().OriginalPathway(ctx.host))
+				if (kind != RendererExtension::StatusKind::Fallbacks
+					|| (ctx.host != nullptr && Hub::ExtensionHub::Instance().OriginalPathway(ctx.host)))
 					return;
 				std::lock_guard<std::mutex> g(mutex_);
 				if (!problem_.empty() && !cpuProblem_.empty())
@@ -1282,6 +1293,21 @@ namespace Vpv
 				state_->hosts.push_back(std::move(h));
 				return &state_->hosts.back();
 			}
+			bool AnyCpuDemandFlagLocked() const
+			{
+				for (const HostEntry& h : state_->hosts)
+					if (h.explicitCpuDemand || h.autoCpuDemand)
+						return true;
+				return false;
+			}
+			void ClearCpuProblemIfUnwantedLocked()
+			{
+				if (!cpuRegistered_.load(std::memory_order_acquire) && !AnyCpuDemandFlagLocked())
+				{
+					std::lock_guard<std::mutex> pg(mutex_);
+					cpuProblem_.clear();
+				}
+			}
 			void RegisterCpuFillLocked(Skeleton::IExternalDemand* demand, bool fromHub)
 			{
 				if (cpuRegistered_.load(std::memory_order_acquire))
@@ -1289,7 +1315,12 @@ namespace Vpv
 				if (demand == nullptr)
 					demand = static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
 				if (demand == nullptr)
+				{
+					std::lock_guard<std::mutex> g(mutex_);
+					if (!cpuRegistered_.load(std::memory_order_relaxed))
+						cpuProblem_ = "the P11 CPU owner fill has no skeleton to register with (retried on demand)";
 					return;
+				}
 				using Reg = VpSkeleton::SkeletonMemo::Registration;
 				std::weak_ptr<SharedState> weakState = state_;
 				const Reg cr =
@@ -1305,20 +1336,17 @@ namespace Vpv
 							return nullptr;
 						}));
 				const bool ok = (cr == Reg::Registered || cr == Reg::AlreadyRegistered);
-				if (ok)
+				if (ok && cr == Reg::Registered)
 				{
-					cpuRegistered_.store(true, std::memory_order_release);
-					if (cr == Reg::Registered)
-					{
-						cpuOwnedRegistration_ = true;
-						cpuDemand_ = fromHub ? nullptr : demand;
-						cpuFromHub_ = fromHub;
-					}
+					cpuOwnedRegistration_ = true;
+					cpuDemand_ = fromHub ? nullptr : demand;
+					cpuFromHub_ = fromHub;
 				}
 				std::lock_guard<std::mutex> g(mutex_);
 				if (ok)
 				{
 					cpuProblem_.clear();
+					cpuRegistered_.store(true, std::memory_order_release);
 				}
 				else
 				{
