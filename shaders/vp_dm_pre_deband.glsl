@@ -141,7 +141,7 @@ bool dm_finite1(float x)
 bool dm_finite3(vec3 v)
 {
     uvec3 b = floatBitsToUint(v);
-    return ((b.x | b.y | b.z) & 0x7f800000u) != 0x7f800000u;
+    return !any(equal(b & uvec3(0x7f800000u), uvec3(0x7f800000u)));
 }
 
 vec3 dm_lms_to_rgb2020(vec3 lms)

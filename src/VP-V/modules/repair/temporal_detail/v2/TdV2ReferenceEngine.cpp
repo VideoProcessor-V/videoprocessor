@@ -1757,6 +1757,9 @@ namespace TdV2
 		}
 		const auto& cellOwnDiagH = cellOwnDiag[2];
 
+		std::vector<uint8_t> pass2aOwnBlurM(numCells * static_cast<size_t>(K), 0u);
+		std::vector<uint8_t> pass2aPoolBlurM(numCells * static_cast<size_t>(K), 0u);
+
 		for (int cy = 0; cy < res.cellsH; ++cy)
 		{
 			for (int cx = 0; cx < res.cellsW; ++cx)
@@ -2121,7 +2124,10 @@ namespace TdV2
 								const bool ownBlur2a = hAlsoAtten2a && IsRefSpatiallyBlurrier(
 									curMVar, cellRefMidE[k][cIdx], cm.ownCkk[k], grainTerm, quantMargin2a, nEffOwn2a, warpGainM2a);
 								if (ownBlur2a)
+								{
 									refBlurrierM2a[k] = true;
+									pass2aOwnBlurM[cIdx * static_cast<size_t>(K) + static_cast<size_t>(k)] = 1u;
+								}
 								blurrierRef2a = ownBlur2a;
 								if (!blurrierRef2a && hAlsoAtten2a && cfg_.enableAsymmetricBlindC && cm.ownSampleCount > 0 && cm.sampleCount > cm.ownSampleCount)
 								{
@@ -2129,7 +2135,10 @@ namespace TdV2
 									const bool poolBlur2a = IsRefSpatiallyBlurrier(
 										cm.poolCurE, cm.poolRefE[k], cm.C[k][k], grainTerm, quantMargin2a, nEffPool2a, warpGainM2a);
 									if (poolBlur2a)
+									{
 										refBlurrierPoolM2a[k] = true;
+										pass2aPoolBlurM[cIdx * static_cast<size_t>(K) + static_cast<size_t>(k)] = 1u;
+									}
 									blurrierRef2a = poolBlur2a;
 								}
 							}
@@ -2375,12 +2384,8 @@ namespace TdV2
 				const double maxStaticSpeedPx = 0.5 * static_cast<double>(cellPx);
 				// Process bands in { M, H, L } order so b == 2 and b == 0 inherit merged b == 1 blurrierRef flags
 				// while keeping optional enableAsymmetricBlindC 3x3 pooled promotion scoped strictly to b >= 1.
-				std::vector<uint8_t> mergedOwnBlurM(numCells * static_cast<size_t>(K), 0u);
-				std::vector<uint8_t> mergedPoolBlurM(numCells * static_cast<size_t>(K), 0u);
-				for (size_t ciInit = 0; ciInit < numCells; ++ciInit)
-					for (int ki = 0; ki < K; ++ki)
-						mergedOwnBlurM[ciInit * static_cast<size_t>(K) + static_cast<size_t>(ki)] =
-							cellMoments[1][ciInit].blurrierRef[ki] ? 1u : 0u;
+				std::vector<uint8_t> mergedOwnBlurM = pass2aOwnBlurM;
+				std::vector<uint8_t> mergedPoolBlurM = pass2aPoolBlurM;
 				constexpr int kBandOrder2f[3] = { 1, 2, 0 };
 				for (int bOrd = 0; bOrd < 3; ++bOrd)
 				{

@@ -178,6 +178,7 @@ namespace VpvLvrHelpers
 			std::lock_guard<std::mutex> lock(s.publishedVpvMutex);
 			s.publishedVpvSettings = s.vpvSettings;
 			s.publishedOriginalPathway = s.pipelineSlots.OriginalPathway();
+			s.publishedBillDebandExplicit = s.billDebandExplicit.load(std::memory_order_acquire);
 			s.publishedVpvAvailable = true;
 		}
 	}
@@ -186,6 +187,8 @@ namespace VpvLvrHelpers
 	{
 		RendererSettingsExtension pending;
 		bool havePending = false;
+		bool pendingBillDebandExplicit = true;
+		bool havePendingBillDebandExplicit = false;
 		{
 			std::lock_guard<std::mutex> lock(s.pendingVpvMutex);
 			if (s.hasPendingVpvSettings)
@@ -194,9 +197,48 @@ namespace VpvLvrHelpers
 				s.hasPendingVpvSettings = false;
 				havePending = true;
 			}
+			if (s.hasPendingBillDebandExplicit)
+			{
+				pendingBillDebandExplicit = s.pendingBillDebandExplicit;
+				s.hasPendingBillDebandExplicit = false;
+				havePendingBillDebandExplicit = true;
+			}
+		}
+		if (havePendingBillDebandExplicit)
+		{
+			s.billDebandExplicit.store(pendingBillDebandExplicit, std::memory_order_release);
+			s.RecomputeBillDebandEligibility();
 		}
 		if (havePending)
+		{
 			ApplyVpvSettingsToImpl(s, pending);
+		}
+		else if (havePendingBillDebandExplicit)
+		{
+			const bool orig = s.pipelineSlots.OriginalPathway();
+			s.RefreshDebandYield(orig);
+			if (!orig)
+			{
+				if (s.renderParams.deband_params)
+				{
+					if (s.renderParams.deband_params != &s.debandParams)
+						s.debandParams = *s.renderParams.deband_params;
+					if (s.vpvSettings.debandGrain)
+					{
+						if (s.hasBillDebandGrain)
+							s.debandParams.grain = s.billDebandGrain;
+					}
+					else
+					{
+						s.debandParams.grain = 0.0f;
+					}
+					s.renderParams.deband_params = &s.debandParams;
+				}
+				s.ApplyYieldedDebandGrainPolicy();
+			}
+			std::lock_guard<std::mutex> lock(s.publishedVpvMutex);
+			s.publishedBillDebandExplicit = s.billDebandExplicit.load(std::memory_order_acquire);
+		}
 	}
 
 }
@@ -230,6 +272,7 @@ void VpvHostAccess::OnSettingsLoaded(
 	int& subtitleNearBarDistance)
 {
 	auto& staging = VpvHostStore::ThreadSettings();
+	staging.billDebandExplicit = true;
 
 	staging.preOverridePresentEveryVsync = presentEveryVsync;
 	staging.preOverrideChromaUpscaler = chromaUpscaler;
@@ -292,10 +335,11 @@ void VpvHostAccess::OnSettingsLoaded(
 
 	// OD-2 2026-12-05: which Bill keys are EXPLICIT in the host VideoProcessor.cfg (base or a matched rule
 	// section). Scan the raw file at config.GetLoadedPath() so keys synthesized in memory by Bill's
-	// QualityProfileMigration::Apply (such as [vprenderer.scaling.default] dithering: blue_noise) are
-	// never mistaken for an explicit user choice.
+	// QualityProfileMigration::Apply (such as [vprenderer.scaling.default] dithering: blue_noise or
+	// deband_strength: default) are never mistaken for an explicit user choice.
 	bool billChromaExplicit = false;
 	bool billDitheringExplicit = false;
+	bool billDebandExplicit = false;
 	{
 		std::set<std::string> candidateSections;
 		candidateSections.insert("vprenderer");
@@ -346,6 +390,10 @@ void VpvHostAccess::OnSettingsLoaded(
 				}
 				return value;
 			};
+			// Track last non-empty value per (section, key) so duplicate keys inside one section
+			// follow ConfigFile::Load's last-write-wins semantics while keeping cross-section
+			// overrides (e.g. [vprenderer] winning over [vprenderer.scaling.default]) explicit.
+			std::set<std::pair<std::string, std::string>> explicitDebandKeys;
 			std::string line;
 			std::string currentSection;
 			bool firstLine = true;
@@ -383,7 +431,16 @@ void VpvHostAccess::OnSettingsLoaded(
 					billChromaExplicit = true;
 				else if (key == "dithering")
 					billDitheringExplicit = true;
+				else if (key == "deband_strength" || key == "deband")
+				{
+					const std::string normVal = ConfigFile::NormalizeName(val);
+					if (normVal == "auto")
+						explicitDebandKeys.erase(std::make_pair(currentSection, key));
+					else if (!normVal.empty())
+						explicitDebandKeys.insert(std::make_pair(currentSection, key));
+				}
 			}
+			billDebandExplicit = !explicitDebandKeys.empty();
 		}
 		else
 		{
@@ -393,11 +450,21 @@ void VpvHostAccess::OnSettingsLoaded(
 					"vpv.cfg: unable to open host config '%s' to check explicit Bill overrides; falling back to in-memory config",
 					hostPath.c_str());
 			}
+			auto isExplicitDebandValue = [](const std::string& value) -> bool {
+				const std::string normVal = ConfigFile::NormalizeName(value);
+				return !normVal.empty() && normVal != "auto";
+			};
 			std::string raw;
 			if (RendererConfigView(config).TryGetDisplayString("chroma_upscaler", raw))
 				billChromaExplicit = true;
 			if (RendererConfigView(config).TryGetDisplayString("dithering", raw))
 				billDitheringExplicit = true;
+			if (RendererConfigView(config).TryGetDisplayString("deband_strength", raw) &&
+				isExplicitDebandValue(raw))
+				billDebandExplicit = true;
+			if (RendererConfigView(config).TryGetDisplayString("deband", raw) &&
+				isExplicitDebandValue(raw))
+				billDebandExplicit = true;
 			for (const auto& rule : staging.matchedRules)
 			{
 				if (rule.config != &config)
@@ -406,6 +473,12 @@ void VpvHostAccess::OnSettingsLoaded(
 					billChromaExplicit = true;
 				if (config.TryGetString(rule.section, "dithering", raw))
 					billDitheringExplicit = true;
+				if (config.TryGetString(rule.section, "deband_strength", raw) &&
+					isExplicitDebandValue(raw))
+					billDebandExplicit = true;
+				if (config.TryGetString(rule.section, "deband", raw) &&
+					isExplicitDebandValue(raw))
+					billDebandExplicit = true;
 			}
 		}
 	}
@@ -757,6 +830,7 @@ void VpvHostAccess::OnSettingsLoaded(
 	staging.customShaderParams = std::move(customParams);
 
 	staging.lastLoaded = ext;
+	staging.billDebandExplicit = billDebandExplicit;
 	staging.hasLastLoaded = true;
 }
 
@@ -777,6 +851,7 @@ VpvDeviceParamsGuard VpvHostAccess::PrepareGpuDevice(void* h, pl_d3d11_params& d
 	if (locked)
 	{
 		staging.hasLastLoaded = false;
+		staging.billDebandExplicit = true;
 		staging.customShaderParams.reset();
 		if (staging.hasPreOverrideBillSettings)
 		{
@@ -791,6 +866,7 @@ VpvDeviceParamsGuard VpvHostAccess::PrepareGpuDevice(void* h, pl_d3d11_params& d
 			s.hasLockedBillChromaUpscaler = true;
 			s.bill.PublishSettingsState();
 		}
+		s.billDebandExplicit.store(true, std::memory_order_release);
 		std::atomic_store(&s.customShaderParams,
 			std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable>());
 		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, RendererSettingsExtension{});
@@ -804,14 +880,17 @@ VpvDeviceParamsGuard VpvHostAccess::PrepareGpuDevice(void* h, pl_d3d11_params& d
 			s.vpvChromaOverrideApplied = !staging.lastLoaded.pipelineOriginalPathway &&
 				s.activeSettings.chromaUpscaler != staging.preOverrideChromaUpscaler;
 		}
+		s.billDebandExplicit.store(staging.billDebandExplicit, std::memory_order_release);
 		std::atomic_store(&s.customShaderParams, staging.customShaderParams);
 		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, staging.lastLoaded);
 		staging.hasLastLoaded = false;
+		staging.billDebandExplicit = true;
 		staging.customShaderParams.reset();
 	}
 	else
 	{
 		s.hasLockedBillChromaUpscaler = false;
+		s.billDebandExplicit.store(true, std::memory_order_release);
 		std::atomic_store(&s.customShaderParams,
 			std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable>());
 		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, RendererSettingsExtension{});
@@ -1155,6 +1234,7 @@ void VpvHostAccess::ClearThreadStagedSettings() noexcept
 	staging.preOverrideDithering.clear();
 	staging.preOverrideSubtitleHoldMs = 0;
 	staging.preOverrideSubtitleNearBarDistance = 0;
+	staging.billDebandExplicit = true;
 }
 
 void VpvHostAccess::BeforeBuild(LibplaceboVideoRenderer& r)
@@ -1414,8 +1494,10 @@ bool VpvHostAccess::OnVideoStateCheckRebuild(LibplaceboVideoRenderer& r)
 	auto& staging = VpvHostStore::ThreadSettings();
 	const bool haveLoaded = staging.hasLastLoaded;
 	const RendererSettingsExtension candidate = staging.lastLoaded;
+	const bool stagedBillDebandExplicit = staging.billDebandExplicit;
 	const auto stagedCustomParams = staging.customShaderParams;
 	staging.hasLastLoaded = false;
+	staging.billDebandExplicit = true;
 	staging.customShaderParams.reset();
 	if (!haveLoaded)
 		return true;
@@ -1431,6 +1513,7 @@ bool VpvHostAccess::OnVideoStateCheckRebuild(LibplaceboVideoRenderer& r)
 		return candidate.pipelineOriginalPathway;
 	}
 	RendererSettingsExtension published;
+	bool publishedBillDebandExplicit = true;
 	{
 		std::lock_guard<std::mutex> lock(s->publishedVpvMutex);
 		if (!s->publishedVpvAvailable)
@@ -1439,6 +1522,7 @@ bool VpvHostAccess::OnVideoStateCheckRebuild(LibplaceboVideoRenderer& r)
 			return true;
 		}
 		published = s->publishedVpvSettings;
+		publishedBillDebandExplicit = s->publishedBillDebandExplicit;
 	}
 	RendererSettingsExtension currentTransport = published;
 	RendererSettingsHooks::CopyLive(currentTransport, candidate);
@@ -1448,12 +1532,22 @@ bool VpvHostAccess::OnVideoStateCheckRebuild(LibplaceboVideoRenderer& r)
 		return false;
 	}
 	std::atomic_store(&s->customShaderParams, stagedCustomParams);
-	if (RendererSettingsHooks::Fingerprint(published, true) !=
-		RendererSettingsHooks::Fingerprint(candidate, true))
+	const bool vpvChanged = RendererSettingsHooks::Fingerprint(published, true) !=
+		RendererSettingsHooks::Fingerprint(candidate, true);
+	const bool debandExplicitChanged = stagedBillDebandExplicit != publishedBillDebandExplicit;
 	{
 		std::lock_guard<std::mutex> lock(s->pendingVpvMutex);
-		s->pendingVpvSettings = candidate;
-		s->hasPendingVpvSettings = true;
+		if (vpvChanged || debandExplicitChanged)
+		{
+			s->pendingVpvSettings = candidate;
+			s->hasPendingVpvSettings = true;
+			s->pendingBillDebandExplicit = stagedBillDebandExplicit;
+			s->hasPendingBillDebandExplicit = true;
+		}
+		else if (s->hasPendingBillDebandExplicit)
+		{
+			s->pendingBillDebandExplicit = stagedBillDebandExplicit;
+		}
 	}
 	return true;
 }
@@ -1501,8 +1595,10 @@ void VpvHostAccess::OnApplyApplicationState(
 	auto& staging = VpvHostStore::ThreadSettings();
 	const bool hadStaging = staging.hasLastLoaded;
 	const RendererSettingsExtension stagedSettings = staging.lastLoaded;
+	const bool stagedBillDebandExplicit = staging.billDebandExplicit;
 	const auto stagedCustomParams = staging.customShaderParams;
 	staging.hasLastLoaded = false;
+	staging.billDebandExplicit = true;
 	staging.customShaderParams.reset();
 	if (!accepted)
 		return;
@@ -1607,11 +1703,15 @@ void VpvHostAccess::OnApplyApplicationState(
 		Vpv::ProfileRules::WrapLookup(chainedBaseLookup, activeRuleVars);
 
 	RendererSettingsExtension candidateVpv{};
+	bool candidateBillDebandExplicit = true;
+	bool hasCandidateBillDebandExplicit = false;
 	bool hasExplicitPathway = false;
 	if (unattachedLocked)
 	{
 		candidateVpv = RendererSettingsExtension{};
 		candidateVpv.pipelineOriginalPathway = true;
+		candidateBillDebandExplicit = true;
+		hasCandidateBillDebandExplicit = true;
 		hasExplicitPathway = true;
 	}
 	else if (sourceSidecarFailed || candidateSidecarFailed)
@@ -1620,6 +1720,8 @@ void VpvHostAccess::OnApplyApplicationState(
 		RetiredChoice::ResetSession();
 		candidateVpv = RendererSettingsExtension{};
 		candidateVpv.pipelineOriginalPathway = true;
+		candidateBillDebandExplicit = true;
+		hasCandidateBillDebandExplicit = true;
 		if (!sourceSidecarErr.empty())
 			candidateVpv.pipelineSettingsProblems += sourceSidecarErr + "; ";
 		if (!candidateSidecarErr.empty() && candidateSidecarErr != sourceSidecarErr)
@@ -1629,6 +1731,8 @@ void VpvHostAccess::OnApplyApplicationState(
 	else if (hasVideoState && hadStaging)
 	{
 		candidateVpv = stagedSettings;
+		candidateBillDebandExplicit = stagedBillDebandExplicit;
+		hasCandidateBillDebandExplicit = true;
 		hasExplicitPathway = true;
 	}
 	else if (effectiveSourceConfig)
@@ -1745,12 +1849,16 @@ void VpvHostAccess::OnApplyApplicationState(
 	if (s && implReady && (hasVideoState || effectiveSourceConfig || sourceSidecarFailed || candidateSidecarFailed))
 	{
 		RendererSettingsExtension published;
+		bool publishedBillDebandExplicit = true;
 		bool havePublished = false;
 		{
 			std::lock_guard<std::mutex> lock(s->publishedVpvMutex);
 			havePublished = s->publishedVpvAvailable;
 			if (havePublished)
+			{
 				published = s->publishedVpvSettings;
+				publishedBillDebandExplicit = s->publishedBillDebandExplicit;
+			}
 		}
 		if (havePublished)
 		{
@@ -1763,12 +1871,27 @@ void VpvHostAccess::OnApplyApplicationState(
 			{
 				rendererRestartRequired = true;
 			}
-			else if (RendererSettingsHooks::Fingerprint(published, true) !=
-				RendererSettingsHooks::Fingerprint(candidateVpv, true))
+			else
 			{
+				const bool vpvChanged = RendererSettingsHooks::Fingerprint(published, true) !=
+					RendererSettingsHooks::Fingerprint(candidateVpv, true);
+				const bool debandExplicitChanged = hasCandidateBillDebandExplicit &&
+					candidateBillDebandExplicit != publishedBillDebandExplicit;
 				std::lock_guard<std::mutex> lock(s->pendingVpvMutex);
-				s->pendingVpvSettings = candidateVpv;
-				s->hasPendingVpvSettings = true;
+				if (vpvChanged || debandExplicitChanged)
+				{
+					s->pendingVpvSettings = candidateVpv;
+					s->hasPendingVpvSettings = true;
+					if (hasCandidateBillDebandExplicit)
+					{
+						s->pendingBillDebandExplicit = candidateBillDebandExplicit;
+						s->hasPendingBillDebandExplicit = true;
+					}
+				}
+				else if (hasCandidateBillDebandExplicit && s->hasPendingBillDebandExplicit)
+				{
+					s->pendingBillDebandExplicit = candidateBillDebandExplicit;
+				}
 			}
 		}
 	}

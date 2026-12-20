@@ -44,6 +44,47 @@ namespace Route4k
 			dst += entry;
 		}
 
+		// Exact integer subsampling factor matching libplacebo src/renderer.c:1870-1877:
+		// rx = planeDim / lumaDim; rrx = rx >= 1 ? roundf(rx) : 1 / roundf(1 / rx).
+		int SubsamplingFactor(int planeDim, int lumaDim)
+		{
+			if (planeDim <= 0 || lumaDim <= 0 || planeDim >= lumaDim)
+				return 1;
+			const float r = static_cast<float>(planeDim) / static_cast<float>(lumaDim);
+			return (std::max)(1, static_cast<int>(std::lround(1.0f / r)));
+		}
+
+		// Match libplacebo's plane-to-luma mapping (src/renderer.c:1870-1890) across even/odd luma and chroma sizes.
+		// Output chroma texel j sits at output luma (j + 0.5) * subOut + shift * (dstLumaDim / srcLumaDim);
+		// input chroma texel i sits at input luma (i + 0.5) * subIn + shift. Solving for input chroma coordinate
+		// cancels shift identically: x_cIn(j) = (j + 0.5) * (subOut / subIn) * (srcLumaDim / dstLumaDim).
+		void ComputeChromaAxis(int cInDim, int srcLumaDim, int dstLumaDim, int& outDim, float& srcSpan)
+		{
+			const int subIn = SubsamplingFactor(cInDim, srcLumaDim);
+			if (subIn <= 1)
+			{
+				const double f = static_cast<double>(dstLumaDim) / static_cast<double>(srcLumaDim);
+				outDim = (dstLumaDim == srcLumaDim)
+					? (std::max)(1, cInDim)
+					: (std::max)(1, static_cast<int>(std::lround(static_cast<double>(cInDim) * f)));
+				srcSpan = static_cast<float>(cInDim);
+				return;
+			}
+			outDim = (dstLumaDim == srcLumaDim)
+				? (std::max)(1, cInDim)
+				: (std::max)(1, (dstLumaDim / subIn) + ((dstLumaDim % subIn) != 0 ? 1 : 0));
+			const int subOut = SubsamplingFactor(outDim, dstLumaDim);
+			const double num = (subOut == subIn)
+				? (static_cast<double>(outDim) * static_cast<double>(srcLumaDim))
+				: (static_cast<double>(outDim) * static_cast<double>(subOut) * static_cast<double>(srcLumaDim));
+			const double den = (subOut == subIn)
+				? static_cast<double>(dstLumaDim)
+				: (static_cast<double>(subIn) * static_cast<double>(dstLumaDim));
+			srcSpan = (num == static_cast<double>(cInDim) * den)
+				? static_cast<float>(cInDim)
+				: static_cast<float>(num / den);
+		}
+
 		const char* const CROP_CLAMP_BODY = R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 ivec2 sz = imageSize(dst_img);
@@ -718,7 +759,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			// and LEFT/TOP_LEFT siting never include black-bar chroma texels.
 			if (planeIdx > 0 && pw < srcW)
 			{
-				const double fxSub = static_cast<double>(srcW) / static_cast<double>(pw);
+				const double fxSub = static_cast<double>(SubsamplingFactor(pw, srcW));
 				const double rawShiftX = static_cast<double>(source.planes[planeIdx].shift_x);
 				const double shiftX = std::isfinite(rawShiftX) ? (std::max)(-4.0, (std::min)(4.0, rawShiftX)) : 0.0;
 				ax0 = (rawCx0 <= 0.5f) ? 0 : (std::max)(0, (std::min)(pw - 1,
@@ -733,7 +774,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			}
 			if (planeIdx > 0 && ph < srcH)
 			{
-				const double fySub = static_cast<double>(srcH) / static_cast<double>(ph);
+				const double fySub = static_cast<double>(SubsamplingFactor(ph, srcH));
 				const double rawShiftY = static_cast<double>(source.planes[planeIdx].shift_y);
 				const double shiftY = std::isfinite(rawShiftY) ? (std::max)(-4.0, (std::min)(4.0, rawShiftY)) : 0.0;
 				ay0 = (rawCy0 <= 0.5f) ? 0 : (std::max)(0, (std::min)(ph - 1,
@@ -1147,18 +1188,21 @@ if (p.x < sz.x && p.y < sz.y) {
 				cIn->params.w <= 0 || cIn->params.h <= 0)
 				return fail("plane " + std::to_string(plane) + " is not sampleable");
 
-			const int cw = (std::max)(1, static_cast<int>(std::lround(static_cast<double>(cIn->params.w) * fx)));
-			const int ch = (std::max)(1, static_cast<int>(std::lround(static_cast<double>(cIn->params.h) * fy)));
+			int cw = 1, ch = 1;
+			float cSrcX1 = static_cast<float>(cIn->params.w);
+			float cSrcY1 = static_cast<float>(cIn->params.h);
+			ComputeChromaAxis(cIn->params.w, srcW, dstW, cw, cSrcX1);
+			ComputeChromaAxis(cIn->params.h, srcH, dstH, ch, cSrcY1);
 			pl_tex cSampleTex = cIn;
 			if (!clampPlaneToActiveCrop(cIn, plane, cSampleTex))
 				return fail("active crop edge clamp failed for plane " + std::to_string(plane));
-			// W23-NEON-H4: sample the full input chroma span [0, cInW] x [0, cInH] -> [0, cw] x [0, ch] so
-			// output chroma matches libplacebo's plane-dimension mapping (dstW/cw, dstH/ch) + ShiftAfterResample
-			// with zero progressive drift when cInW * fx is non-integer.
+			// P3: size subsampled chroma as ceil(dst / subIn) and sample [0, cSrcX1] x [0, cSrcY1]
+			// so output chroma aligns exactly with libplacebo's integer-ratio plane mapping (src/renderer.c:1870-1890)
+			// + ShiftAfterResample on both even and odd source/target dimensions.
 			const ScalerPass::Source cSrc = {
 				cSampleTex, 0.0f, 0.0f,
-				static_cast<float>(cIn->params.w),
-				static_cast<float>(cIn->params.h)
+				cSrcX1,
+				cSrcY1
 			};
 			const bool subsampledChroma = (cIn->params.w < srcW || cIn->params.h < srcH);
 			const bool useSafeChroma = plan.oneAxis || (cfg.cflDownstream && subsampledChroma);

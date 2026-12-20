@@ -384,6 +384,28 @@ void VpvHostAccess::RestoreLockedBillChroma(void* h)
 	}
 }
 
+void VpvHostAccess::ImplState::RecomputeBillDebandEligibility()
+{
+	if (!billDebandCaptured)
+		return;
+	const std::string normStrength = ConfigFile::NormalizeName(lastRawDebandStrength);
+	const bool isExplicit = billDebandExplicit.load(std::memory_order_acquire);
+	const bool migratedDefault = !isExplicit && normStrength == "default";
+	billDebandMigratedDefault = migratedDefault;
+	billDeband.eligible = migratedDefault
+		? true
+		: (lastRawDebandStrength == "auto" && lastRawDebandIsAuto);
+	if (normStrength == "default" && !lastRawDebandIsAuto &&
+		(!billDebandDefaultLogValid || billDebandDefaultLogExplicit != isExplicit))
+	{
+		billDebandDefaultLogValid = true;
+		billDebandDefaultLogExplicit = isExplicit;
+		DebugLog::Log(isExplicit
+			? "libplacebo deband: deband_strength=default kept explicit (not eligible for deband_vp_exclusive yield)"
+			: "libplacebo deband: deband_strength=default recognized as QualityProfileMigration default from auto/absent (eligible for deband_vp_exclusive yield)");
+	}
+}
+
 void VpvHostAccess::ImplState::RefreshDebandYield(bool originalPathway)
 {
 	if (!billDebandCaptured)
@@ -401,8 +423,12 @@ void VpvHostAccess::ImplState::RefreshDebandYield(bool originalPathway)
 	if (wasYielded != debandYieldedToVp)
 	{
 		DebugLog::Log(debandYieldedToVp
-			? "libplacebo deband: yields to VP's debander (deband_vp_exclusive)"
-			: "libplacebo deband: restored (VP's debander no longer replaces it)");
+			? (billDebandMigratedDefault
+				? "libplacebo deband: yields to VP's debander (deband_vp_exclusive) [Bill deband_strength=default migrated from auto/absent]"
+				: "libplacebo deband: yields to VP's debander (deband_vp_exclusive)")
+			: (billDeband.eligible
+				? "libplacebo deband: restored (VP's debander no longer replaces it)"
+				: "libplacebo deband: restored (VP's debander no longer replaces it) [Bill deband explicit or non-auto]"));
 	}
 }
 
@@ -428,8 +454,11 @@ void VpvHostAccess::CaptureBillDeband(void* h, const std::string& debandStrength
 	if (originalPathway)
 		return;
 	ImplState& s = VpvHostStore::ImplOf(h);
+	s.lastRawDebandStrength = debandStrength;
+	s.lastRawDebandIsAuto = debandIsAuto;
 	s.billDeband = Vpv::DebandYield::Capture(debandStrength, debandIsAuto, s.renderParams);
 	s.billDebandCaptured = true;
+	s.RecomputeBillDebandEligibility();
 }
 
 // VPV-GATED

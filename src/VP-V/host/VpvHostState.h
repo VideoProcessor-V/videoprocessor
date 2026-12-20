@@ -591,6 +591,9 @@ struct VpvHostAccess::ImplState
 	std::mutex pendingVpvMutex;
 	RendererSettingsExtension pendingVpvSettings;
 	bool hasPendingVpvSettings = false;
+	bool publishedBillDebandExplicit = true;
+	bool pendingBillDebandExplicit = true;
+	bool hasPendingBillDebandExplicit = false;
 	uint64_t activeSettingsGeneration = 0;
 
 	// ---- Capture / GPU unpack / early upload ----
@@ -722,10 +725,20 @@ struct VpvHostAccess::ImplState
 	bool hasBillDebandGrain = false;
 	Vpv::DebandYield::BillDebandSnapshot billDeband{};
 	bool billDebandCaptured = false;
+	// True unless OnSettingsLoaded proved raw VideoProcessor.cfg has no explicit non-auto deband/deband_strength
+	// in base or matched sections (fail-safe: unknown callers never treat explicit "default" as migrated "auto").
+	std::atomic<bool> billDebandExplicit{ true };
+	std::string lastRawDebandStrength;
+	bool lastRawDebandIsAuto = false;
+	bool billDebandMigratedDefault = false;
+	bool billDebandDefaultLogValid = false;
+	bool billDebandDefaultLogExplicit = false;
 	struct pl_deband_params yieldedDebandParams{};
 	bool debandYieldedToVp = false;
 	bool yieldedDebandOn = false;
 	bool yieldedDebandLogged = false;
+	// Recomputes billDeband.eligible from (lastRawDebandStrength, lastRawDebandIsAuto, billDebandExplicit).
+	void RecomputeBillDebandEligibility();
 	// deband_vp_exclusive: decide (DebandYield::Decide) and apply on renderParams from the captured Bill snapshot.
 	void RefreshDebandYield(bool originalPathway);
 	// VP-V grain policy for the yielded (temporal-frame) deband params.
@@ -1746,6 +1759,7 @@ namespace VpvHostStore
 		std::string preOverrideDithering;
 		int preOverrideSubtitleHoldMs = 0;
 		int preOverrideSubtitleNearBarDistance = 0;
+		bool billDebandExplicit = true;
 	};
 
 	// ---- Out-of-line authoritative storage & accessors (defined once in VpvHostStore.cpp) ----

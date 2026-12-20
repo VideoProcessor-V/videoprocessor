@@ -461,11 +461,8 @@ namespace DvFidelity
 			RawPrimaries custom;
 			if (ParseL9CustomPrimaries(payload, length, custom))
 			{
-				if (ext)
-				{
-					ext->hasL9CustomPrimaries = true;
-					ext->l9CustomPrimaries = custom;
-				}
+				ext->hasL9CustomPrimaries = true;
+				ext->l9CustomPrimaries = custom;
 			}
 			else if (payload[0] == 255)
 				return false;

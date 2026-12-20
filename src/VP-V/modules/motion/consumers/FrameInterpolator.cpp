@@ -402,7 +402,7 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
                             bestErr = err;
                             bestV = vCheck;
                         }
-                    } else if (ownStillZero) {
+                    } else {
                         // Pullback landed on StillZero or untrusted border: retain trusted moving neighbour.
                         bestErr = err;
                         bestV = fn.xy;

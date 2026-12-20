@@ -3368,8 +3368,9 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
         }
     }
     bool asymEbLoop = (u_enable_asym_blind_c > 0.5);
-    for (int b = 0; b < 3; ++b)
+    for (int bOrd = 0; bOrd < 3; ++bOrd)
     {
+        int b = (bOrd == 0) ? 1 : ((bOrd == 1) ? 2 : 0);
         vec4 outRec = vec4(0.0);
         vec4 outRecPerRef[4];
         outRecPerRef[0] = vec4(0.0);

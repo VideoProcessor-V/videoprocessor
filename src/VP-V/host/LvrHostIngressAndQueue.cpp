@@ -2055,6 +2055,10 @@ bool VpvHostAccess::WaitForDequeueLocked(
 	// Runs right before dequeue while r.m_queueMutex is held and CanDequeueLocked() is true,
 	// eliminating any race with ConversionLoop or RenderLoop wakeup.
 	// Fast-path atomic load keeps production default (0) completely lock-free.
+	// Defer consuming/injecting while size() > PrefillTargetLocked(): CanDequeueLocked() guarantees
+	// size() >= target (so '<' would never fire); '<=' keeps post-insert size <= target + 1 (not
+	// previewBacklog) and post-pop size <= target (so 1 arriving frame stays inside TryResolveQueueTarget's
+	// +1 repeat excursion guard instead of triggering Alpha backlog recovery).
 	if (rs.m_testInjectCadenceRepeats.load(std::memory_order_acquire) > 0u && !r.m_frameQueue.empty())
 	{
 		const auto& front = r.m_frameQueue.front();
@@ -2063,7 +2067,8 @@ bool VpvHostAccess::WaitForDequeueLocked(
 			r.m_frameQueue[1].sourceSequence == front.sourceSequence;
 		const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
 		const bool formatterActive = sHold && sHold->formatter != nullptr;
-		if (!front.cadenceRepeat && (!formatterActive || front.converted != nullptr) && !alreadyRepeated)
+		if (!front.cadenceRepeat && (!formatterActive || front.converted != nullptr) && !alreadyRepeated &&
+			r.m_frameQueue.size() <= r.PrefillTargetLocked())
 		{
 			uint32_t remaining = rs.m_testInjectCadenceRepeats.load(std::memory_order_acquire);
 			while (remaining > 0 &&

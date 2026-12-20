@@ -679,28 +679,38 @@ namespace Vpv
 							return;
 						syncInFlight_ = true;
 					}
-					if (demand == nullptr)
-						demand = demand_ != nullptr ? demand_
-							: static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
 					bool replaced = false;
-					if (demand != nullptr)
-					{
-						demand->ReplaceOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill(target));
-						replaced = true;
-					}
 					bool moreWork = false;
 					{
-						std::lock_guard<std::mutex> lock(reserveMutex_);
-						if (replaced)
-							configuredReserve_ = target;
-						syncInFlight_ = false;
-						uint64_t latestTarget = 0;
-						for (const auto& kv : hostReserves_)
-							if (kv.second > latestTarget)
-								latestTarget = kv.second;
-						moreWork = replaced && (latestTarget != configuredReserve_);
+						struct SyncInFlightGuard
+						{
+							SourcePlanesModule& self;
+							uint64_t target;
+							bool& replaced;
+							bool& moreWork;
+							~SyncInFlightGuard()
+							{
+								std::lock_guard<std::mutex> lock(self.reserveMutex_);
+								if (replaced)
+									self.configuredReserve_ = target;
+								self.syncInFlight_ = false;
+								uint64_t latestTarget = 0;
+								for (const auto& kv : self.hostReserves_)
+									if (kv.second > latestTarget)
+										latestTarget = kv.second;
+								moreWork = replaced && (latestTarget != self.configuredReserve_);
+								self.syncCv_.notify_all();
+							}
+						} guard{ *this, target, replaced, moreWork };
+						if (demand == nullptr)
+							demand = demand_ != nullptr ? demand_
+								: static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
+						if (demand != nullptr)
+						{
+							demand->ReplaceOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill(target));
+							replaced = true;
+						}
 					}
-					syncCv_.notify_all();
 					if (!moreWork)
 						return;
 				}

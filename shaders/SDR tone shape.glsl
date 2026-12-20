@@ -163,7 +163,7 @@ float sdr_p10g_tap(float v)
 vec3 sdr_pos_tap(vec3 raw, vec3 fallback_pos)
 {
     uvec3 b = floatBitsToUint(raw);
-    if (((b.x | b.y | b.z) & 0x7f800000u) == 0x7f800000u)
+    if (any(equal(b & uvec3(0x7f800000u), uvec3(0x7f800000u))))
         return fallback_pos;
     return max(to_linear(raw), vec3(0.0));
 }

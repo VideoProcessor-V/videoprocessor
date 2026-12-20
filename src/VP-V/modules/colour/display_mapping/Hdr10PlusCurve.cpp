@@ -199,10 +199,10 @@ namespace Hdr10PlusCurve
 
 	double Curve::EvaluateOotf(double x) const
 	{
+		if (std::isnan(x) || (!std::isfinite(x) && x < 0.0))
+			return 0.0;
 		if (identity)
 			return x;
-		if (std::isnan(x))
-			return 0.0;
 		if (x == 0.0)
 			return 0.0;
 		if (x == 1.0)
@@ -221,10 +221,10 @@ namespace Hdr10PlusCurve
 
 	double Curve::MapNits(double nits) const
 	{
+		if (std::isnan(nits) || (!std::isfinite(nits) && nits < 0.0))
+			return 0.0;
 		if (identity)
 			return nits;
-		if (std::isnan(nits))
-			return 0.0;
 		// When the display black floor is 0 (infinite contrast), normalize from 0 so
 		// dark values in [0, sceneMinNits) are never crushed flat to 0.
 		const double effSceneMin = displayMinNits > 0.0 ? sceneMinNits : 0.0;

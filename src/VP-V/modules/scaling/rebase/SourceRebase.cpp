@@ -255,8 +255,9 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
     int axisLast = inDim - 1;
     int domLo = coord < out_crop_lo ? 0 : (coord > out_crop_hi ? min(axisLast, in_crop_hi + 1) : in_crop_lo);
     int domHi = coord < out_crop_lo ? max(0, in_crop_lo - 1) : (coord > out_crop_hi ? axisLast : in_crop_hi);
-    float scale = float(outDim) / float(inDim);
-    float invScale = float(inDim) / float(outDim);
+    float span = src_span > 0.0 ? src_span : float(inDim);
+    float scale = float(outDim) / span;
+    float invScale = span / float(outDim);
     float center = (float(coord) + 0.5) * invScale - 0.5;
     float effRadius = 3.0 * invScale;
     int t0 = int(floor(center - effRadius));
@@ -322,7 +323,9 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
         int domHiX = p.x < out_crop_lo_x ? max(0, in_crop_lo_x - 1) : (p.x > out_crop_hi_x ? last.x : in_crop_hi_x);
         int domLoY = p.y < out_crop_lo_y ? 0 : (p.y > out_crop_hi_y ? min(last.y, in_crop_hi_y + 1) : in_crop_lo_y);
         int domHiY = p.y < out_crop_lo_y ? max(0, in_crop_lo_y - 1) : (p.y > out_crop_hi_y ? last.y : in_crop_hi_y);
-        vec2 c = (vec2(p) + vec2(0.5)) * (vec2(srcSize) / vec2(dstSize)) - vec2(0.5);
+        vec2 span = vec2(src_span_x > 0.0 ? src_span_x : float(srcSize.x),
+                         src_span_y > 0.0 ? src_span_y : float(srcSize.y));
+        vec2 c = (vec2(p) + vec2(0.5)) * (span / vec2(dstSize)) - vec2(0.5);
         vec2 f = floor(c);
         vec2 w = clamp(c - f, vec2(0.0), vec2(1.0));
         ivec2 i0 = clamp(ivec2(f), ivec2(domLoX, domLoY), ivec2(domHiX, domHiY));
@@ -376,6 +379,120 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 					? " (UNORM fallback: 32-bit and 16-bit float unavailable)"
 					: " (fallback: 32-bit and 16-bit float unavailable)"));
 			return fallbackFormat;
+		}
+
+		// Exact integer subsampling factor matching libplacebo src/renderer.c:1870-1877:
+		// rx = planeDim / lumaDim; rrx = rx >= 1 ? roundf(rx) : 1 / roundf(1 / rx).
+		int SubsamplingFactor(int planeDim, int lumaDim)
+		{
+			if (planeDim <= 0 || lumaDim <= 0 || planeDim >= lumaDim)
+				return 1;
+			const float r = static_cast<float>(planeDim) / static_cast<float>(lumaDim);
+			return (std::max)(1, static_cast<int>(std::lround(1.0f / r)));
+		}
+
+		// Match libplacebo's plane-to-luma mapping (src/renderer.c:1870-1890) across even/odd luma and chroma sizes.
+		// Output chroma texel j sits at output luma (j + 0.5) * subOut + shift * (dstLumaDim / srcLumaDim);
+		// input chroma texel i sits at input luma (i + 0.5) * subIn + shift. Solving for input chroma coordinate
+		// cancels shift identically: x_cIn(j) = (j + 0.5) * (subOut / subIn) * (srcLumaDim / dstLumaDim).
+		void ComputeChromaAxis(int cInDim, int srcLumaDim, int dstLumaDim, int& outDim, float& srcSpan)
+		{
+			const int subIn = SubsamplingFactor(cInDim, srcLumaDim);
+			if (subIn <= 1)
+			{
+				const double f = static_cast<double>(dstLumaDim) / static_cast<double>(srcLumaDim);
+				outDim = (dstLumaDim == srcLumaDim)
+					? (std::max)(1, cInDim)
+					: (std::max)(1, static_cast<int>(std::lround(static_cast<double>(cInDim) * f)));
+				srcSpan = static_cast<float>(cInDim);
+				return;
+			}
+			outDim = (dstLumaDim == srcLumaDim)
+				? (std::max)(1, cInDim)
+				: (std::max)(1, (dstLumaDim / subIn) + ((dstLumaDim % subIn) != 0 ? 1 : 0));
+			const int subOut = SubsamplingFactor(outDim, dstLumaDim);
+			const double num = (subOut == subIn)
+				? (static_cast<double>(outDim) * static_cast<double>(srcLumaDim))
+				: (static_cast<double>(outDim) * static_cast<double>(subOut) * static_cast<double>(srcLumaDim));
+			const double den = (subOut == subIn)
+				? static_cast<double>(dstLumaDim)
+				: (static_cast<double>(subIn) * static_cast<double>(dstLumaDim));
+			srcSpan = (num == static_cast<double>(cInDim) * den)
+				? static_cast<float>(cInDim)
+				: static_cast<float>(num / den);
+		}
+
+		// Inward chroma active-picture half-open span [outLo, outHi) using libplacebo's integer subsampling factor.
+		void SubsampledActiveSpanForFactor(double lumaLo, double lumaHi, int lumaSize, int chromaSize,
+			int subFactor, double shiftLumaPx, int& outLo, int& outHi)
+		{
+			if (chromaSize <= 0 || lumaSize <= 0 || subFactor <= 0)
+			{
+				outLo = 0;
+				outHi = (std::max)(0, chromaSize);
+				return;
+			}
+			const double factor = static_cast<double>(subFactor);
+			const int lo = (lumaLo <= 0.0) ? 0 : (std::max)(0, (std::min)(chromaSize - 1,
+				static_cast<int>(std::ceil((lumaLo + 0.5 - shiftLumaPx) / factor - 0.5 - 1e-9))));
+			const int hi = (lumaHi >= static_cast<double>(lumaSize)) ? chromaSize : (std::max)(lo + 1, (std::min)(chromaSize,
+				static_cast<int>(std::floor((lumaHi - 0.5 - shiftLumaPx) / factor - 0.5 + 1e-9)) + 1));
+			if (hi <= lo)
+			{
+				outLo = 0;
+				outHi = chromaSize;
+			}
+			else
+			{
+				outLo = lo;
+				outHi = hi;
+			}
+		}
+
+		bool RunLanczos1DClampedPass(pl_dispatch dispatch, pl_tex src, pl_tex dst, int horizontal, int ow, int oh,
+			int inLo, int inHi, int outLo, int outHi, float antiring, float srcSpan)
+		{
+			const pl_shader_desc d[2] = { VpvGpu::Sampled("src", src), VpvGpu::Storage("dst", dst) };
+			const float ar = (std::max)(0.0f, (std::min)(1.0f, antiring));
+			const pl_shader_var v[7] = {
+				{ pl_var_int("horizontal"), &horizontal, false },
+				{ pl_var_int("in_crop_lo"), &inLo, true },
+				{ pl_var_int("in_crop_hi"), &inHi, true },
+				{ pl_var_int("out_crop_lo"), &outLo, true },
+				{ pl_var_int("out_crop_hi"), &outHi, true },
+				{ pl_var_float("ar"), &ar, true },
+				{ pl_var_float("src_span"), &srcSpan, true }
+			};
+			const char* desc = horizontal ? "VideoProcessor re-base: 1D Lanczos3 clamped across"
+			                              : "VideoProcessor re-base: 1D Lanczos3 clamped down";
+			return VpvGpu::Pass(dispatch, desc, static_cast<const char*>(nullptr), LANCZOS3_1D_CLAMP_BODY,
+				d, 2, v, 7, (ow + 15) / 16, (oh + 15) / 16);
+		}
+
+		bool RunCompositeActiveBarsPass(pl_dispatch dispatch, pl_tex src, pl_tex activeTex, pl_tex dst, int ow, int oh,
+			int inLoX, int inLoY, int inHiX, int inHiY, int outLoX, int outLoY, int outHiX, int outHiY,
+			float srcSpanX, float srcSpanY)
+		{
+			const pl_shader_desc d[3] = {
+				VpvGpu::Sampled("src", src),
+				VpvGpu::Sampled("active_tex", activeTex),
+				VpvGpu::Storage("dst", dst)
+			};
+			const pl_shader_var v[10] = {
+				{ pl_var_int("in_crop_lo_x"), &inLoX, true },
+				{ pl_var_int("in_crop_lo_y"), &inLoY, true },
+				{ pl_var_int("in_crop_hi_x"), &inHiX, true },
+				{ pl_var_int("in_crop_hi_y"), &inHiY, true },
+				{ pl_var_int("out_crop_lo_x"), &outLoX, true },
+				{ pl_var_int("out_crop_lo_y"), &outLoY, true },
+				{ pl_var_int("out_crop_hi_x"), &outHiX, true },
+				{ pl_var_int("out_crop_hi_y"), &outHiY, true },
+				{ pl_var_float("src_span_x"), &srcSpanX, true },
+				{ pl_var_float("src_span_y"), &srcSpanY, true }
+			};
+			return VpvGpu::Pass(dispatch, "VideoProcessor re-base: composite active picture with visible bars",
+				static_cast<const char*>(nullptr), COMPOSITE_ACTIVE_BARS_BODY,
+				d, 3, v, 10, (ow + 15) / 16, (oh + 15) / 16);
 		}
 	}
 
@@ -486,20 +603,7 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 	bool Module::Lanczos1DClampedPass(pl_dispatch dispatch, pl_tex src, pl_tex dst, int horizontal, int ow, int oh,
 		int inLo, int inHi, int outLo, int outHi) const
 	{
-		const pl_shader_desc d[2] = { VpvGpu::Sampled("src", src), VpvGpu::Storage("dst", dst) };
-		const float ar = (std::max)(0.0f, (std::min)(1.0f, antiring));
-		const pl_shader_var v[6] = {
-			{ pl_var_int("horizontal"), &horizontal, false },
-			{ pl_var_int("in_crop_lo"), &inLo, true },
-			{ pl_var_int("in_crop_hi"), &inHi, true },
-			{ pl_var_int("out_crop_lo"), &outLo, true },
-			{ pl_var_int("out_crop_hi"), &outHi, true },
-			{ pl_var_float("ar"), &ar, true }
-		};
-		const char* desc = horizontal ? "VideoProcessor re-base: 1D Lanczos3 clamped across"
-		                              : "VideoProcessor re-base: 1D Lanczos3 clamped down";
-		return VpvGpu::Pass(dispatch, desc, static_cast<const char*>(nullptr), LANCZOS3_1D_CLAMP_BODY,
-			d, 2, v, 6, (ow + 15) / 16, (oh + 15) / 16);
+		return RunLanczos1DClampedPass(dispatch, src, dst, horizontal, ow, oh, inLo, inHi, outLo, outHi, antiring, 0.0f);
 	}
 
 	bool Module::CropClampSourcePass(pl_dispatch dispatch, pl_tex src, pl_tex dst,
@@ -520,24 +624,8 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 	bool Module::CompositeActiveBarsPass(pl_dispatch dispatch, pl_tex src, pl_tex activeTex, pl_tex dst, int ow, int oh,
 		int inLoX, int inLoY, int inHiX, int inHiY, int outLoX, int outLoY, int outHiX, int outHiY) const
 	{
-		const pl_shader_desc d[3] = {
-			VpvGpu::Sampled("src", src),
-			VpvGpu::Sampled("active_tex", activeTex),
-			VpvGpu::Storage("dst", dst)
-		};
-		const pl_shader_var v[8] = {
-			{ pl_var_int("in_crop_lo_x"), &inLoX, true },
-			{ pl_var_int("in_crop_lo_y"), &inLoY, true },
-			{ pl_var_int("in_crop_hi_x"), &inHiX, true },
-			{ pl_var_int("in_crop_hi_y"), &inHiY, true },
-			{ pl_var_int("out_crop_lo_x"), &outLoX, true },
-			{ pl_var_int("out_crop_lo_y"), &outLoY, true },
-			{ pl_var_int("out_crop_hi_x"), &outHiX, true },
-			{ pl_var_int("out_crop_hi_y"), &outHiY, true }
-		};
-		return VpvGpu::Pass(dispatch, "VideoProcessor re-base: composite active picture with visible bars",
-			static_cast<const char*>(nullptr), COMPOSITE_ACTIVE_BARS_BODY,
-			d, 3, v, 8, (ow + 15) / 16, (oh + 15) / 16);
+		return RunCompositeActiveBarsPass(dispatch, src, activeTex, dst, ow, oh,
+			inLoX, inLoY, inHiX, inHiY, outLoX, outLoY, outHiX, outHiY, 0.0f, 0.0f);
 	}
 
 	Module::~Module()
@@ -674,6 +762,12 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 		VpvGpu::AnchorOutputFrameBitEncoding(srcLumaTex, result.repr.bits);
 		const int srcLumaW = srcLumaTex ? srcLumaTex->params.w : 0;
 		const int srcLumaH = srcLumaTex ? srcLumaTex->params.h : 0;
+		const int dstLumaW = srcLumaW > 0 ? Scaled(srcLumaW, factorX) : 0;
+		const int dstLumaH = srcLumaH > 0 ? Scaled(srcLumaH, factorY) : 0;
+		const double actualFx = (srcLumaW > 0 && dstLumaW > 0)
+			? (static_cast<double>(dstLumaW) / static_cast<double>(srcLumaW)) : factorX;
+		const double actualFy = (srcLumaH > 0 && dstLumaH > 0)
+			? (static_cast<double>(dstLumaH) / static_cast<double>(srcLumaH)) : factorY;
 		const bool srcCropFinite = std::isfinite(source.crop.x0) && std::isfinite(source.crop.y0) &&
 			std::isfinite(source.crop.x1) && std::isfinite(source.crop.y1);
 		float scx0 = srcCropFinite ? (std::min)(source.crop.x0, source.crop.x1) : 0.0f;
@@ -726,7 +820,27 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 				++failures;
 				return false;
 			}
-			const int w = Scaled(in->params.w, factorX), h = Scaled(in->params.h, factorY);
+			int w = 0, h = 0;
+			float srcSpanX = static_cast<float>(in->params.w);
+			float srcSpanY = static_cast<float>(in->params.h);
+			int subInX = 1, subInY = 1;
+			if (plane > 0 && srcLumaW > 0 && srcLumaH > 0 && dstLumaW > 0 && dstLumaH > 0)
+			{
+				subInX = SubsamplingFactor(in->params.w, srcLumaW);
+				subInY = SubsamplingFactor(in->params.h, srcLumaH);
+				ComputeChromaAxis(in->params.w, srcLumaW, dstLumaW, w, srcSpanX);
+				ComputeChromaAxis(in->params.h, srcLumaH, dstLumaH, h, srcSpanY);
+			}
+			else if (plane == 0 && dstLumaW > 0 && dstLumaH > 0)
+			{
+				w = dstLumaW;
+				h = dstLumaH;
+			}
+			else
+			{
+				w = Scaled(in->params.w, factorX);
+				h = Scaled(in->params.h, factorY);
+			}
 			// A storable (or renderable) format of the plane's own kind: the
 			// shader writes the plane's components, its mapping is unchanged.
 			pl_tex_params params{};
@@ -783,20 +897,31 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 			int outCropHi[2] = { w - 1, h - 1 };
 			if (hasActiveClamp)
 			{
-				const double planeScaleX = srcLumaW > 0 ? (static_cast<double>(in->params.w) / static_cast<double>(srcLumaW)) : 1.0;
-				const double planeScaleY = srcLumaH > 0 ? (static_cast<double>(in->params.h) / static_cast<double>(srcLumaH)) : 1.0;
-				const double pActX0 = static_cast<double>(actX0) * planeScaleX;
-				const double pActX1 = static_cast<double>(actX1) * planeScaleX;
-				const double pActY0 = static_cast<double>(actY0) * planeScaleY;
-				const double pActY1 = static_cast<double>(actY1) * planeScaleY;
-				const double planeFx = static_cast<double>(w) / static_cast<double>(in->params.w);
-				const double planeFy = static_cast<double>(h) / static_cast<double>(in->params.h);
+				const double pActX0 = (subInX > 1)
+					? (static_cast<double>(actX0) / static_cast<double>(subInX))
+					: (srcLumaW > 0 ? static_cast<double>(actX0) * (static_cast<double>(in->params.w) / static_cast<double>(srcLumaW)) : static_cast<double>(actX0));
+				const double pActX1 = (subInX > 1)
+					? (static_cast<double>(actX1) / static_cast<double>(subInX))
+					: (srcLumaW > 0 ? static_cast<double>(actX1) * (static_cast<double>(in->params.w) / static_cast<double>(srcLumaW)) : static_cast<double>(actX1));
+				const double pActY0 = (subInY > 1)
+					? (static_cast<double>(actY0) / static_cast<double>(subInY))
+					: (srcLumaH > 0 ? static_cast<double>(actY0) * (static_cast<double>(in->params.h) / static_cast<double>(srcLumaH)) : static_cast<double>(actY0));
+				const double pActY1 = (subInY > 1)
+					? (static_cast<double>(actY1) / static_cast<double>(subInY))
+					: (srcLumaH > 0 ? static_cast<double>(actY1) * (static_cast<double>(in->params.h) / static_cast<double>(srcLumaH)) : static_cast<double>(actY1));
+				const double planeFx = srcSpanX > 0.0f ? (static_cast<double>(w) / static_cast<double>(srcSpanX)) : 1.0;
+				const double planeFy = srcSpanY > 0.0f ? (static_cast<double>(h) / static_cast<double>(srcSpanY)) : 1.0;
 				if (plane > 0 && in->params.w < srcLumaW)
 				{
 					int cLoX = 0, cHiX = in->params.w;
-					ChromaSiting::SubsampledActiveSpan(
-						static_cast<double>(actX0), static_cast<double>(actX1),
-						srcLumaW, in->params.w, static_cast<double>(source.planes[plane].shift_x), cLoX, cHiX);
+					if (subInX > 1)
+						SubsampledActiveSpanForFactor(
+							static_cast<double>(actX0), static_cast<double>(actX1),
+							srcLumaW, in->params.w, subInX, static_cast<double>(source.planes[plane].shift_x), cLoX, cHiX);
+					else
+						ChromaSiting::SubsampledActiveSpan(
+							static_cast<double>(actX0), static_cast<double>(actX1),
+							srcLumaW, in->params.w, static_cast<double>(source.planes[plane].shift_x), cLoX, cHiX);
 					inCropLo[0] = cLoX;
 					inCropHi[0] = (std::max)(cLoX, cHiX - 1);
 				}
@@ -808,9 +933,14 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 				if (plane > 0 && in->params.h < srcLumaH)
 				{
 					int cLoY = 0, cHiY = in->params.h;
-					ChromaSiting::SubsampledActiveSpan(
-						static_cast<double>(actY0), static_cast<double>(actY1),
-						srcLumaH, in->params.h, static_cast<double>(source.planes[plane].shift_y), cLoY, cHiY);
+					if (subInY > 1)
+						SubsampledActiveSpanForFactor(
+							static_cast<double>(actY0), static_cast<double>(actY1),
+							srcLumaH, in->params.h, subInY, static_cast<double>(source.planes[plane].shift_y), cLoY, cHiY);
+					else
+						ChromaSiting::SubsampledActiveSpan(
+							static_cast<double>(actY0), static_cast<double>(actY1),
+							srcLumaH, in->params.h, static_cast<double>(source.planes[plane].shift_y), cLoY, cHiY);
 					inCropLo[1] = cLoY;
 					inCropHi[1] = (std::max)(cLoY, cHiY - 1);
 				}
@@ -819,10 +949,14 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 					inCropLo[1] = (std::max)(0, (std::min)(in->params.h - 1, static_cast<int>(std::floor(pActY0 + 1e-4))));
 					inCropHi[1] = (std::max)(inCropLo[1], (std::min)(in->params.h - 1, static_cast<int>(std::ceil(pActY1 - 1e-4)) - 1));
 				}
-				outCropLo[0] = (std::max)(0, (std::min)(w - 1, static_cast<int>(std::floor(pActX0 * planeFx + 1e-4))));
-				outCropLo[1] = (std::max)(0, (std::min)(h - 1, static_cast<int>(std::floor(pActY0 * planeFy + 1e-4))));
-				outCropHi[0] = (std::max)(outCropLo[0], (std::min)(w - 1, static_cast<int>(std::ceil(pActX1 * planeFx - 1e-4)) - 1));
-				outCropHi[1] = (std::max)(outCropLo[1], (std::min)(h - 1, static_cast<int>(std::ceil(pActY1 * planeFy - 1e-4)) - 1));
+				outCropLo[0] = (actX0 <= 0.0f) ? 0
+					: (std::max)(0, (std::min)(w - 1, static_cast<int>(std::floor(pActX0 * planeFx + 1e-4))));
+				outCropLo[1] = (actY0 <= 0.0f) ? 0
+					: (std::max)(0, (std::min)(h - 1, static_cast<int>(std::floor(pActY0 * planeFy + 1e-4))));
+				outCropHi[0] = (actX1 >= static_cast<float>(srcLumaW)) ? (w - 1)
+					: (std::max)(outCropLo[0], (std::min)(w - 1, static_cast<int>(std::ceil(pActX1 * planeFx - 1e-4)) - 1));
+				outCropHi[1] = (actY1 >= static_cast<float>(srcLumaH)) ? (h - 1)
+					: (std::max)(outCropLo[1], (std::min)(h - 1, static_cast<int>(std::ceil(pActY1 * planeFy - 1e-4)) - 1));
 			}
 
 			// Kernel-matched (luma, exactly 2:1 on each re-based axis, a kernel identified).
@@ -848,7 +982,7 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 				continue;
 			}
 			const ScalerPass::Source src = {
-				in, 0.0f, 0.0f, static_cast<float>(in->params.w), static_cast<float>(in->params.h)
+				in, 0.0f, 0.0f, srcSpanX, srcSpanY
 			};
 			if (!oneAxis && separable && plane > 0)   // chroma only: 2-pass separable 1D Lanczos3
 			{
@@ -870,10 +1004,10 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 						outParams.storable = true;
 						if (!pl_tex_recreate(gpu, &clampedTemp[slot], &tp)
 							|| !pl_tex_recreate(gpu, &clampedPlanes[slot][plane], &outParams)
-							|| !Lanczos1DClampedPass(dispatch, in, clampedTemp[slot], 1, w, in->params.h,
-								inCropLo[0], inCropHi[0], outCropLo[0], outCropHi[0])
-							|| !Lanczos1DClampedPass(dispatch, clampedTemp[slot], clampedPlanes[slot][plane], 0, w, h,
-								inCropLo[1], inCropHi[1], outCropLo[1], outCropHi[1]))
+							|| !RunLanczos1DClampedPass(dispatch, in, clampedTemp[slot], 1, w, in->params.h,
+								inCropLo[0], inCropHi[0], outCropLo[0], outCropHi[0], antiring, srcSpanX)
+							|| !RunLanczos1DClampedPass(dispatch, clampedTemp[slot], clampedPlanes[slot][plane], 0, w, h,
+								inCropLo[1], inCropHi[1], outCropLo[1], outCropHi[1], antiring, srcSpanY))
 						{
 							error = "clamped separable chroma pass failed";
 							++failures;
@@ -905,15 +1039,20 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 				passX.precision = ScalerPass::Precision::Target;
 				passX.targetFormat = tempFmt;
 				passX.antiring = antiring;
+				// Keep each pass's unscaled axis at its exact integer texture extent so ScalerPass's
+				// IntegerWindow check never expands a fractional srcSpan on the unscaled axis.
+				const ScalerPass::Source passXSrc = {
+					in, 0.0f, 0.0f, srcSpanX, static_cast<float>(in->params.h)
+				};
 				pl_tex tempTex = nullptr;
-				if (!chromaTempPasses[plane].Apply(gpu, dispatch, src, w, in->params.h, passX, tempTex, slot))
+				if (!chromaTempPasses[plane].Apply(gpu, dispatch, passXSrc, w, in->params.h, passX, tempTex, slot))
 				{
 					error = "downscale pass failed: " + chromaTempPasses[plane].LastError();
 					++failures;
 					return false;
 				}
 				const ScalerPass::Source tempSrc = {
-					tempTex, 0.0f, 0.0f, static_cast<float>(tempTex->params.w), static_cast<float>(tempTex->params.h)
+					tempTex, 0.0f, 0.0f, static_cast<float>(tempTex->params.w), srcSpanY
 				};
 				ScalerPass::Settings passY = passX;
 				passY.axis = ScalerPass::Axis::Y;
@@ -933,11 +1072,12 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 				// F-09: 1-axis luma/chroma 1D Lanczos3 with 3-domain partition tap clamping.
 				const int horizontal = factorX < 1.0 ? 1 : 0;
 				const int axis = horizontal ? 0 : 1;
+				const float axisSpan = horizontal ? srcSpanX : srcSpanY;
 				pl_tex_params outParams = params;
 				outParams.storable = true;
 				if (!pl_tex_recreate(gpu, &clampedPlanes[slot][plane], &outParams)
-					|| !Lanczos1DClampedPass(dispatch, in, clampedPlanes[slot][plane], horizontal, w, h,
-						inCropLo[axis], inCropHi[axis], outCropLo[axis], outCropHi[axis]))
+					|| !RunLanczos1DClampedPass(dispatch, in, clampedPlanes[slot][plane], horizontal, w, h,
+						inCropLo[axis], inCropHi[axis], outCropLo[axis], outCropHi[axis], antiring, axisSpan))
 				{
 					error = "clamped 1-axis pass failed";
 					++failures;
@@ -969,7 +1109,13 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 			// cannot ring into the active picture, and always composite [outCropLo..outCropHi] from the
 			// active-clamped polar output with 3-domain bar strips so black/neutral bars and bar subtitles
 			// remain exact across the full output plane whether bars lie inside or outside source.crop.
-			ScalerPass::Source polarSrc = src;
+			ScalerPass::Source polarSrc = oneAxis
+				? ScalerPass::Source{
+					in, 0.0f, 0.0f,
+					factorX < 1.0 ? srcSpanX : static_cast<float>(in->params.w),
+					factorX < 1.0 ? static_cast<float>(in->params.h) : srcSpanY
+				}
+				: src;
 			bool usedPolarClamp = false;
 			if (!oneAxis && hasActiveClamp && (params.format->caps & PL_FMT_CAP_STORABLE))
 			{
@@ -1009,9 +1155,10 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 				pl_tex_params outParams = params;
 				outParams.storable = true;
 				if (!pl_tex_recreate(gpu, &clampedPlanes[slot][plane], &outParams)
-					|| !CompositeActiveBarsPass(dispatch, in, outTex, clampedPlanes[slot][plane], w, h,
+					|| !RunCompositeActiveBarsPass(dispatch, in, outTex, clampedPlanes[slot][plane], w, h,
 						inCropLo[0], inCropLo[1], inCropHi[0], inCropHi[1],
-						outCropLo[0], outCropLo[1], outCropHi[0], outCropHi[1]))
+						outCropLo[0], outCropLo[1], outCropHi[0], outCropHi[1],
+						srcSpanX, srcSpanY))
 				{
 					error = "bar-preserving polar composite pass failed";
 					++failures;
@@ -1023,12 +1170,8 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 		}
 		// Chroma siting (research/chroma 2026-10-24 + Wave-2 B-13/2.3.3 rounded-dimension fix):
 		// scale siting shifts and active crop by the actual integer-rounded luma output/input ratio
-		// (exact factorX/factorY when unrounded; prevents progressive sub-pel siting drift on odd dimensions).
+		// (computed before the plane loop; prevents progressive sub-pel siting drift on odd dimensions).
 		const pl_tex dstLumaTex = (result.num_planes > 0) ? result.planes[0].texture : nullptr;
-		const double actualFx = (srcLumaTex && dstLumaTex && srcLumaTex->params.w > 0 && dstLumaTex->params.w > 0)
-			? (static_cast<double>(dstLumaTex->params.w) / static_cast<double>(srcLumaTex->params.w)) : factorX;
-		const double actualFy = (srcLumaTex && dstLumaTex && srcLumaTex->params.h > 0 && dstLumaTex->params.h > 0)
-			? (static_cast<double>(dstLumaTex->params.h) / static_cast<double>(srcLumaTex->params.h)) : factorY;
 		for (int plane = 0; plane < result.num_planes; ++plane)
 		{
 			result.planes[plane].shift_x = ChromaSiting::ShiftAfterResample(source.planes[plane].shift_x, actualFx);
