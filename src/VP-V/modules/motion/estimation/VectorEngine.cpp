@@ -3257,6 +3257,8 @@ namespace MotionAhead
 			return false;
 		const VpSkeleton::SlotWord w = set->WordFor(seq);
 		const uint64_t mine = seq + set->Ring();
+		if (w.seq == mine && VpSkeleton::HasContent(w.state))
+			return VpSkeleton::PublishedSlotValid(*set, seq, lease.indicator, p1Reads);
 		if (w.seq > mine || (w.seq == mine && w.state != VpSkeleton::SlotState::Empty) ||
 			demand->HasSourceFrame(host, seq))
 			return false;
@@ -3302,6 +3304,8 @@ namespace MotionAhead
 		if (w.seq > mine)
 			return false;
 		VpSkeleton::SlotState st = (w.seq == mine) ? w.state : VpSkeleton::SlotState::Empty;
+		if (VpSkeleton::HasContent(st))
+			return VpSkeleton::PublishedSlotValid(*set, seq, lease.indicator, p1Reads);
 		if (st == VpSkeleton::SlotState::Empty)
 		{
 			const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host, seq);
