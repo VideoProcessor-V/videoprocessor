@@ -3451,38 +3451,43 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				// defaults upscale_sharp: lanczos3 / upscale_safe: catmull_rom / upscale_sharp_antiring: 0.5)
 				// so AdaptiveDownscaleStage::ReadGrain acquires kP10gGrainLevel (AcquireForm::Gpu) on every frame
 				// without depending on external SSimDownscaler.glsl!
-				// Use darkEdgeY = 0 in BuildGrainAndEdgeFrameP010 with a left/right two-bin sub-Nyquist stimulus
-				// (320x180, sigmaY = 4.5, baseY = 460, gsSplitX = 128; bh = (180 + 15) / 16 = 12, by = 0..11 with partial 4-row by = 11):
-				// - y in [0..16) (by=0, bin 0): neutral dark strip (Y=64, Cb=Cr=512) and 8-slot pool index marker (Y=640).
-				// - x in [0..128), y in [16..180) (bx=0..7, bin 2, Y~300, 80 full active blocks -> ~300 non-border 8x8 regions/frame):
-				//   shift baseCode down by -160 (460 -> 300) clamped to [64..940] with sigmaY = 4.5 noise and zero hfTex.
-				//   Because I / N_u4 ~ 0.98 >> 0.25, 100% of bin 2 regions pass skipGuard regardless of by = 0 or NMIN,
-				//   populating nlf_t[2] ~ 19.0 on every frame.
-				// - x in [128..320), y in [16..180) (bx=8..19, bin 3, Y~460): overlay persistent static HF texture
-				//   (24.0 * sin(1.50x) * cos(1.50y)) clamped to [64..940]. Because w = 1.50 rad/px < pi/2 (1.5708), it stays
-				//   strictly below half-resolution Nyquist so NVOF (160x90) sees zero half-res aliasing (Sobel e = 0.000).
-				//   bx = 8..9 (x in [128..160)) sit in bin 2's 5x5 NMIN shadow (N_u4 ~ 20) and feed I ~ 19.0 into bin 3,
-				//   while bx = 10..19 (src x in [160..308), y in [48..168) inside gsRoi -> 148/296 = 50.0% width * 120/156 = 76.9%
-				//   height = 38.5% of gsRoi) hold N_u4 ~ 187 -> g_off = 0.400 vs temporal N_b ~ 19.0 -> g_active ~ 0.858 (dg ~ +0.458).
+				// Use darkEdgeY = 0 in BuildGrainAndEdgeFrameP010 with a corner flat-noise anchor + full-frame sub-Nyquist stimulus
+				// (320x180, sigmaY = 4.5, baseY = 460; bw = 20, bh = (180 + 15) / 16 = 12, 240 blocks total, by = 11 partial 4 rows;
+				// GrainSplit::Params: levelBins = 8 (128 codes/bin), levelPercentile = 10, levelMinBlocks = 8, neighbourhood = 2 -> 5x5 NMIN):
+				// - ALL rows y in [0..180) carry baseCode (Y~460, bin 3 [384..512), sigmaY = 4.5) + persistent static sub-Nyquist
+				//   HF texture (24.0 * sin(1.50x) * cos(1.50y)) clamped to [64..940], EXCEPT the top-right corner flat-noise bin-2 anchor.
+				//   No flat black top strip: removing y in [0..16) eliminates the zero-quiet 5x5 NMIN bleed that previously collapsed NLF_s[3].
+				//   Because w = 1.50 rad/px < pi/2 (1.5708), the texture stays strictly below half-res Nyquist (NVOF sees Sobel e = 0.000).
+				// - Top-right corner x in [288..320), y in [0..80) (bx = 18..19, by = 0..4 => 2 * 5 = 10 blocks >= levelMinBlocks = 8):
+				//   bin-2 flat-noise anchor (baseCode - 160 -> Y~300 in [256..384), sigmaY = 4.5, zero hfTex, clamped to [64..940]).
+				//   Because I / N_u4 ~ 0.98 >> 0.25, bin 2 populates nlf_t[2] ~ 19.0 on every frame.
+				// - Bin 3 holds 240 - 10 = 230 blocks; 10th-percentile rank = ceil(10 * 230 / 100) = 23rd sorted block (k[22]).
+				//   The 5x5 NMIN shadow of [18..19] x [0..4] spans [16..19] x [0..6] minus [18..19] x [0..4] = 28 - 10 = 18 bin-3 blocks
+				//   (18 / 230 = 7.8% < 10%, 5 full blocks below rank 23). Thus single-frame NLF_s[3] ~ 187 stays high in LiveGs-Off
+				//   (g_off = 0.400), while those 18 shadow blocks (~50+ non-border 8x8 regions/frame) have N_u4 ~ 20, pass skipGuard
+				//   (I / N_u4 ~ 0.95 >> 0.25), and populate nlf_t[3] ~ 19.0 (g_active ~ 0.858, dg ~ +0.458 across ~88.7% of gsRoi).
 				const int gsSrcW = 320, gsSrcH = 180;
-				const int gsMarkerBandH = 16;
-				const int gsSplitX = 128;
+				const int gsAnchorX0 = 288;
+				const int gsAnchorY1 = 80;
+				const int gsAnchorShift = 160;
+				const int gsMarkerLuma = 860;
 				std::vector<std::vector<BYTE>> grainSeq;
 				for (int i = 0; i < 8; ++i)
 				{
 					std::vector<BYTE> gf = BuildGrainAndEdgeFrameP010(gsSrcW, gsSrcH, 0x7700ULL + static_cast<uint64_t>(i), 4.5, 2.0, 460, 0);
 					const uint16_t* const yPlane = reinterpret_cast<const uint16_t*>(gf.data());
-					// Build left bin-2 flat-noise anchor (Y~300, zero hfTex) and right bin-3 sub-Nyquist HF region (Y~460) in [64..940].
-					for (int y = gsMarkerBandH; y < gsSrcH; ++y)
+					// Populate all rows y in [0..gsSrcH): top-right bin-2 flat-noise anchor (Y~300, zero hfTex) and bin-3 sub-Nyquist HF elsewhere (Y~460).
+					for (int y = 0; y < gsSrcH; ++y)
 					{
 						const double cy = std::cos(1.50 * static_cast<double>(y));
+						const bool anchorRow = (y < gsAnchorY1);
 						for (int x = 0; x < gsSrcW; ++x)
 						{
 							const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(gsSrcW) + static_cast<size_t>(x);
 							const int baseCode = static_cast<int>(yPlane[idx] >> 6);
-							if (x < gsSplitX)
+							if (anchorRow && x >= gsAnchorX0)
 							{
-								SetP010Y(gf, gsSrcW, x, y, ClampIntRange(baseCode - 160, 64, 940));
+								SetP010Y(gf, gsSrcW, x, y, ClampIntRange(baseCode - gsAnchorShift, 64, 940));
 							}
 							else
 							{
@@ -3491,20 +3496,14 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 							}
 						}
 					}
-					// Clear top 16-row marker strip (by=0, bin 0) to neutral limited black (Y=64, Cb=Cr=512).
-					for (int y = 0; y < gsMarkerBandH; ++y)
-						for (int x = 0; x < gsSrcW; ++x)
-							SetP010Y(gf, gsSrcW, x, y, 64);
-					for (int cy = 0; cy < gsMarkerBandH / 2; ++cy)
-						for (int cx = 0; cx < gsSrcW / 2; ++cx)
-							SetP010Uv(gf, gsSrcW, gsSrcH, cx, cy, 512, 512);
-					// Stamp ground-truth 8-slot pool index marker in top dark border [4+i*12 .. 10+i*12) x [2..6)
-					// (-> [8+i*24 .. 20+i*24) x [4..12) after 2x upscale, strictly outside gsRoi {24, 24, W-24, H-24})
+					// Stamp ground-truth 8-slot pool index marker directly over the active texture at [4+i*12 .. 10+i*12) x [2..6)
+					// (-> [8+i*24 .. 20+i*24) x [4..12) after 2x upscale, strictly outside gsRoi {24, 24, W-24, H-24} and away from [288..320))
+					// with Y=860 (+400 contrast over ~460 background; higher variance never lowers 10th-percentile NLF_s[3], Cb=Cr=512 unchanged)
 					// so all legs compare the exact same dequeued grainSeq[slot] regardless of startup prime drops.
 					const int sx0 = 4 + i * 12;
 					for (int sy = 2; sy < 6; ++sy)
 						for (int sx = sx0; sx < sx0 + 6; ++sx)
-							SetP010Y(gf, gsSrcW, sx, sy, 640);
+							SetP010Y(gf, gsSrcW, sx, sy, gsMarkerLuma);
 					grainSeq.push_back(std::move(gf));
 				}
 				auto decodeGrainPoolSlot = [&](const CapturedImage10& img) -> size_t {
@@ -3520,7 +3519,8 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 							bestSlot = slot;
 						}
 					}
-					Assert::IsTrue(bestLuma > 300.0, L"LiveHw02: failed to decode embedded P010 grainSeq slot marker");
+					// Midpoint threshold between ~460 active texture background and 860 pool marker (+400 contrast).
+					Assert::IsTrue(bestLuma > 650.0, L"LiveHw02: failed to decode embedded P010 grainSeq slot marker");
 					return static_cast<size_t>(bestSlot);
 				};
 
@@ -3772,13 +3772,11 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				const DiffMetrics gsGateOffVsOff = MeasureMaxAbsAndMeanDiff(gsImgGateOff, gsImgOff, gsRoi);
 				// Analytic 10-bit quantization floor (1/8 LSB = 0.125 code; strictly tighter than 0.10) for 2x hybrid
 				// adaptive_upscale under production defaults (lanczos3 vs catmull_rom, antiring = 0.5, wBase = 1.0, motion = off):
-				// with the left/right two-bin sub-Nyquist sigmaY = 4.5 stimulus (gsSplitX = 128, w = 1.50 rad/px < pi/2 = 1.5708;
-				// bh = 12, by = 0..11; left bx = 0..7 in bin 2 at Y~300 has zero hfTex so I/N_u4 ~ 0.98 >> 0.25 populates
-				// nlf_t[2] ~ 19.0 across ~300 non-border 8x8 regions/frame; bx = 8..9 in bin 3 sit in bin 2's 5x5 NMIN shadow
-				// (N_u4 ~ 20) and feed I ~ 19.0 into bin 3; bx = 10..19, y in [48..168) cover src [160..308) x [48..168) =
-				// 148/296 (50.0%) * 120/156 (76.9%) = 38.5% of gsRoi with 24.0*sin(1.50x)*cos(1.50y), N_u4 ~ 187 -> g_off = 0.400
-				// vs temporal N_b ~ 19.0 -> g_active ~ 0.858, dg ~ +0.458, Sobel e = 0.000), predicting meanAbsDelta ~ 0.27 >> 0.125
-				// and max ~ 3.
+				// with the top-right corner bin-2 anchor + full-frame sub-Nyquist sigmaY = 4.5 stimulus (w = 1.50 rad/px < pi/2 = 1.5708;
+				// bw = 20, bh = 12 => 240 blocks; corner [18..19] x [0..4] = 10 blocks in bin 2 at Y~300, zero hfTex -> I/N_u4 ~ 0.98
+				// populates nlf_t[2] ~ 19.0; bin 3 holds 230 blocks with 18 shadow blocks = 7.8% < 10% (5 blocks below rank 23), keeping
+				// single-frame NLF_s[3] ~ 187 in LiveGs-Off (g_off = 0.400) while shadow blocks feed nlf_t[3] ~ 19.0 (g_active ~ 0.858,
+				// dg ~ +0.458, Sobel e = 0.000) across ~88.7% of gsRoi).
 				constexpr double kGrainSepMinMeanAbsCodes10 = 1.0 / 8.0;
 				Assert::IsTrue(gsMinVsOff.maxAbsCode >= 1.0 && gsMinVsOff.meanAbsDelta >= kGrainSepMinMeanAbsCodes10 &&
 					gsFullVsOff.maxAbsCode >= 1.0 && gsFullVsOff.meanAbsDelta >= kGrainSepMinMeanAbsCodes10 &&
@@ -3787,13 +3785,15 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						"(min max=" + std::to_string(gsMinVsOff.maxAbsCode) + " meanAbs=" + std::to_string(gsMinVsOff.meanAbsDelta) +
 						", full max=" + std::to_string(gsFullVsOff.maxAbsCode) + " meanAbs=" + std::to_string(gsFullVsOff.meanAbsDelta) +
 						", gateOff max=" + std::to_string(gsGateOffVsOff.maxAbsCode) + " meanAbs=" + std::to_string(gsGateOffVsOff.meanAbsDelta) + ")" +
-						" | offSt='" + legGsOff.vpModuleStatus + "' minSt='" + legGsMin.vpModuleStatus + "' fullSt='" + legGsFull.vpModuleStatus + "'").c_str());
+						" | offGs='" + vpGsOff.grainSeparation.text + "' minGs='" + vpGsMin.grainSeparation.text +
+						"' fullGs='" + vpGsFull.grainSeparation.text +
+						"' offFb='" + legGsOff.fallbacksStatus + "' fullFb='" + legGsFull.fallbacksStatus + "'").c_str());
 				// Directional HF-energy / sharpness-contrast sign check on gsRoi (reusing MeasureHighPassGrainStd,
 				// 4-neighbor discrete Laplacian std/sqrt(20), gain = 4 - 4*cos(0.75) = 1.0732 at the 2x-upscaled
 				// persistent 1.50 rad/px -> 0.75 rad/out-px texture, cancelling DC and linear gradients). On the
-				// sub-Nyquist A = 24.0, w = 1.50 (< pi/2 = 1.5708), sigmaY = 4.5 two-bin stimulus, |H_L3(1.50)| > |H_CR(1.50)|
+				// sub-Nyquist A = 24.0, w = 1.50 (< pi/2 = 1.5708), sigmaY = 4.5 corner-anchor stimulus, |H_L3(1.50)| > |H_CR(1.50)|
 				// at non-integer phases and HybridBlend pulls luma toward lanczos3 as g rises (g_off = 0.400 ->
-				// g_active ~ 0.858, dg ~ +0.458, Sobel e = 0.000 on bx = 10..19, by = 3..11 = 38.5% of gsRoi), so active
+				// g_active ~ 0.858, dg ~ +0.458, Sobel e = 0.000 across ~88.7% of gsRoi), so active
 				// temporal grain separation must strictly raise high-pass Laplacian energy over off. All 3 active legs
 				// run on distinct grainSeq frames (seeds 0x7700..0x7707), so L1/L2 drives kP10gGrainLevel alike.
 				const double hfOff = MeasureHighPassGrainStd(gsImgOff, gsRoi, false).sigmaY;
