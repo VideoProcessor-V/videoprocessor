@@ -46,6 +46,7 @@
 #include <VP-V/core/hub/HostSlots.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -54,6 +55,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Vpv
@@ -647,6 +649,16 @@ namespace Vpv
 				const bool ok = r == VpSkeleton::SkeletonMemo::Registration::Registered
 					|| r == VpSkeleton::SkeletonMemo::Registration::AlreadyRegistered;
 				registered_.store(ok, std::memory_order_release);
+				if (!ok)
+				{
+					refusedReserveCount_.fetch_add(1, std::memory_order_relaxed);
+					uint64_t configured = 0;
+					{
+						std::lock_guard<std::mutex> lock(reserveMutex_);
+						configured = configuredReserve_;
+					}
+					LogSyncReserveRefused(0, configured, r);
+				}
 				return ok;
 			}
 		private:
@@ -729,20 +741,31 @@ namespace Vpv
 									self.lastRefusedTarget_ = 0;
 									self.lastRefusedReg_ = VpSkeleton::SkeletonMemo::Registration::Registered;
 								}
-								else if (demandMissing && (!self.demandMissingLogged_ || self.lastMissingTarget_ != target))
+								else if (demandMissing)
 								{
-									self.demandMissingLogged_ = true;
-									self.lastMissingTarget_ = target;
-									staleReserve = self.configuredReserve_;
-									shouldLogMissing = true;
+									self.reserveRefusedLogged_ = false;
+									self.lastRefusedTarget_ = 0;
+									self.lastRefusedReg_ = VpSkeleton::SkeletonMemo::Registration::Registered;
+									if (!self.demandMissingLogged_ || self.lastMissingTarget_ != target)
+									{
+										self.demandMissingLogged_ = true;
+										self.lastMissingTarget_ = target;
+										staleReserve = self.configuredReserve_;
+										shouldLogMissing = true;
+									}
 								}
-								else if (reserveRefused && (!self.reserveRefusedLogged_ || self.lastRefusedTarget_ != target || self.lastRefusedReg_ != refusedReg))
+								else if (reserveRefused)
 								{
-									self.reserveRefusedLogged_ = true;
-									self.lastRefusedTarget_ = target;
-									self.lastRefusedReg_ = refusedReg;
-									staleReserve = self.configuredReserve_;
-									shouldLogRefused = true;
+									self.demandMissingLogged_ = false;
+									self.lastMissingTarget_ = 0;
+									if (!self.reserveRefusedLogged_ || self.lastRefusedTarget_ != target || self.lastRefusedReg_ != refusedReg)
+									{
+										self.reserveRefusedLogged_ = true;
+										self.lastRefusedTarget_ = target;
+										self.lastRefusedReg_ = refusedReg;
+										staleReserve = self.configuredReserve_;
+										shouldLogRefused = true;
+									}
 								}
 								self.syncInFlight_ = false;
 								uint64_t latestTarget = 0;

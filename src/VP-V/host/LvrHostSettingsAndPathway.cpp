@@ -266,7 +266,8 @@ namespace VpvLvrHelpers
 	// deband_strength: default) are never mistaken for an explicit user choice.
 	ExplicitBillOverrides ScanExplicitBillOverrides(
 		const ConfigFile& config,
-		const std::vector<std::string>& matchedSections)
+		const std::vector<std::string>& matchedSections,
+		bool addLegacyScalingAlias = true)
 	{
 		ExplicitBillOverrides result{};
 		std::set<std::string> candidateSections;
@@ -280,7 +281,9 @@ namespace VpvLvrHelpers
 			if (!normSec.empty())
 			{
 				candidateSections.insert(normSec);
-				if (normSec.compare(0, 19, "vprenderer.scaling.") == 0)
+				// Legacy-only rewrite: in target-model configs, [vprenderer.scaling.<name>] and
+				// [vprenderer.<name>] are distinct groups, so never pull in an unselected display variant.
+				if (addLegacyScalingAlias && normSec.compare(0, 19, "vprenderer.scaling.") == 0)
 					candidateSections.insert("vprenderer." + normSec.substr(19));
 			}
 		}
@@ -514,7 +517,8 @@ void VpvHostAccess::OnSettingsLoaded(
 			matchedHostSections.push_back(rule.section);
 	}
 	const VpvLvrHelpers::ExplicitBillOverrides explicitBill =
-		VpvLvrHelpers::ScanExplicitBillOverrides(config, matchedHostSections);
+		VpvLvrHelpers::ScanExplicitBillOverrides(
+			config, matchedHostSections, !RendererProfileConfig::IsTargetModel(config));
 	const bool billChromaExplicit = explicitBill.chromaExplicit;
 	const bool billDitheringExplicit = explicitBill.ditheringExplicit;
 	const bool billDebandExplicit = explicitBill.debandExplicit;
@@ -1809,14 +1813,16 @@ void VpvHostAccess::OnApplyApplicationState(
 				const auto selIt = snapshot.effectiveSelections.find(group);
 				if (selIt == snapshot.effectiveSelections.end())
 					continue;
+				const std::string root = (group == "display")
+					? std::string("vprenderer")
+					: ("vprenderer." + group);
 				for (const std::string& profileName : selIt->second)
 				{
 					if (profileName.empty())
 						continue;
-					const std::string sec = (group == "display")
-						? ("vprenderer." + profileName)
-						: ("vprenderer." + group + "." + profileName);
-					if (!effectiveSourceConfig->HasSection(sec))
+					const std::string sec =
+						ProfileSectionIdentity::Resolve(*effectiveSourceConfig, root, profileName);
+					if (sec.empty() || !effectiveSourceConfig->HasSection(sec))
 						continue;
 					std::string rawWhen;
 					bool allowSec = true;
@@ -1906,64 +1912,68 @@ void VpvHostAccess::OnApplyApplicationState(
 				const auto selIt = snapshot.effectiveSelections.find(group);
 				if (selIt == snapshot.effectiveSelections.end() || selIt->second.empty())
 					continue;
-				const std::string root = (group == "display")
-					? std::string("vprenderer")
-					: ("vprenderer." + group);
-				const bool hasRoot = targetModel && sourceHostConfig->HasSection(root);
-				std::string defaultSelection;
-				if (targetModel && !hasRoot)
+				if (targetModel)
 				{
-					// Mirror RendererProfileConfig::ReadTarget: namedBaseline picks the first
-					// valid variant in file order (no special precedence for "default").
-					const std::string prefix = root + ".";
-					for (const std::string& candidate : hostSectionNames)
-					{
-						if (candidate.rfind(prefix, 0) != 0)
-							continue;
-						const std::string name = candidate.substr(prefix.size());
-						if (group == "display" && RendererProfileConfig::IsRendererChildNamespace(name))
-							continue;
-						if (name.find('.') != std::string::npos ||
-							!RendererProfileConfig::IsIdentifier(name) ||
-							((group == "viewport" || group == "zoom") &&
-								RendererProfileConfig::IsReservedViewportIdentifier(name)))
-							continue;
-						defaultSelection = name;
-						break;
-					}
-				}
-				for (const std::string& profileName : selIt->second)
-				{
-					if (profileName.empty())
+					// Mirror LibplaceboVideoRenderer.cpp ApplyAutomaticProfiles: target model
+					// evaluates only the first selected profile and skips the group if missing.
+					const std::string& profileName = selIt->second.front();
+					const std::string normProfile = ConfigFile::NormalizeName(profileName);
+					if (normProfile.empty())
 						continue;
-					if (targetModel)
+					const std::string root = (group == "display")
+						? std::string("vprenderer")
+						: ("vprenderer." + group);
+					const std::string section =
+						ProfileSectionIdentity::Resolve(*sourceHostConfig, root, profileName);
+					if (section.empty() || !sourceHostConfig->HasSection(section))
+						continue;
+					const bool hasRoot = sourceHostConfig->HasSection(root);
+					// Mirror LibplaceboVideoRenderer.cpp ApplyAutomaticProfiles target-model order.
+					if (group == "color" && normProfile != "base" && hasRoot)
+						hostMatchedSections.push_back(root);
+					if (!hasRoot)
 					{
-						const std::string normProfile = ConfigFile::NormalizeName(profileName);
-						if (normProfile.empty())
-							continue;
-						const std::string section =
-							ProfileSectionIdentity::Resolve(*sourceHostConfig, root, profileName);
-						// Mirror LibplaceboVideoRenderer.cpp ApplyAutomaticProfiles target-model order.
-						if (group == "color" && normProfile != "base" && hasRoot)
-							hostMatchedSections.push_back(root);
-						if (!hasRoot && !defaultSelection.empty())
+						// Mirror RendererProfileConfig::ReadTarget: namedBaseline picks the first
+						// valid variant in file order (no special precedence for "default").
+						std::string defaultSelection;
+						const std::string prefix = root + ".";
+						for (const std::string& candidate : hostSectionNames)
+						{
+							if (candidate.rfind(prefix, 0) != 0)
+								continue;
+							const std::string name = candidate.substr(prefix.size());
+							if (group == "display" && RendererProfileConfig::IsRendererChildNamespace(name))
+								continue;
+							if (name.find('.') != std::string::npos ||
+								!RendererProfileConfig::IsIdentifier(name) ||
+								((group == "viewport" || group == "zoom") &&
+									RendererProfileConfig::IsReservedViewportIdentifier(name)))
+								continue;
+							defaultSelection = name;
+							break;
+						}
+						if (!defaultSelection.empty())
 						{
 							const std::string baselineSection =
 								ProfileSectionIdentity::Resolve(*sourceHostConfig, root, defaultSelection);
-							if (!baselineSection.empty() && baselineSection != section)
+							if (!baselineSection.empty() && baselineSection != section &&
+								sourceHostConfig->HasSection(baselineSection))
 								hostMatchedSections.push_back(baselineSection);
 						}
-						if (!section.empty())
-							hostMatchedSections.push_back(section);
 					}
-					else
+					hostMatchedSections.push_back(section);
+				}
+				else
+				{
+					for (const std::string& profileName : selIt->second)
 					{
-						hostMatchedSections.push_back("profiles." + group + "." + profileName);
+						if (!profileName.empty())
+							hostMatchedSections.push_back("profiles." + group + "." + profileName);
 					}
 				}
 			}
 			candidateBillDebandExplicit = VpvLvrHelpers::ScanExplicitBillOverrides(
-				*sourceHostConfig, hostMatchedSections).debandExplicit;
+				*sourceHostConfig, hostMatchedSections, !targetModel).debandExplicit;
 			hasCandidateBillDebandExplicit = true;
 		}
 		if (candidateVpv.pipelineOriginalPathway)

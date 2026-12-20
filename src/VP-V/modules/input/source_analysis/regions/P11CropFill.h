@@ -1100,22 +1100,35 @@ namespace Vpv
 					return false;   // no skeleton yet: retried at the next Entrance
 				if (!registered_.load(std::memory_order_acquire))
 				{
-					const VpSkeleton::SkeletonMemo::Registration r =
-						demand->RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu, kP11CropUnit, MakeP11CropOwnerFill());
-					const bool ok = r == VpSkeleton::SkeletonMemo::Registration::Registered;
-					registered_.store(ok, std::memory_order_release);
+					using Reg = VpSkeleton::SkeletonMemo::Registration;
+					std::lock_guard<std::mutex> regGuard(state_->mutex);
+					if (!registered_.load(std::memory_order_relaxed))
 					{
-						std::lock_guard<std::mutex> g(state_->mutex);
-						if (ok)
+						const Reg r =
+							demand->RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu, kP11CropUnit, MakeP11CropOwnerFill());
+						const bool ok = (r == Reg::Registered || r == Reg::AlreadyRegistered);
+						if (r == Reg::Registered)
 						{
 							gpuOwnedRegistration_ = true;
 							gpuDemand_ = nullptr;
 							gpuFromHub_ = true;
 						}
+						if (ok)
+							registered_.store(true, std::memory_order_release);
+						std::lock_guard<std::mutex> g(mutex_);
+						if (ok)
+						{
+							problem_.clear();
+						}
+						else
+						{
+							const char* reason = (r == Reg::NotOwner) ? "not owner"
+								: (r == Reg::NotInCatalog) ? "not in catalog"
+								: (r == Reg::BadDefaults) ? "bad defaults"
+								: "unexpected refusal";
+							problem_ = std::string("the P11 crop owner fill was not registered (") + reason + ")";
+						}
 					}
-					std::lock_guard<std::mutex> g(mutex_);
-					problem_ = ok ? std::string()
-						: std::string("the P11 crop owner fill was not registered (not owner, not in catalog, duplicate or bad defaults)");
 				}
 				const std::shared_ptr<const VpSkeleton::Graph> graph = demand->LaneGraphOf(c.host);
 				const bool graphAdmitted = graph != nullptr && graph->Has(VpSkeleton::kFocusMap);

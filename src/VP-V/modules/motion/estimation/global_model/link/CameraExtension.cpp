@@ -67,6 +67,21 @@ namespace Vpv
 				}
 				return on;
 			}
+
+			const char* RegistrationName(VpSkeleton::SkeletonMemo::Registration reg)
+			{
+				using Reg = VpSkeleton::SkeletonMemo::Registration;
+				switch (reg)
+				{
+				case Reg::Registered: return "registered";
+				case Reg::Replaced: return "replaced";
+				case Reg::NotOwner: return "not owner";
+				case Reg::NotInCatalog: return "not in catalog";
+				case Reg::AlreadyRegistered: return "already registered";
+				case Reg::BadDefaults: return "bad defaults";
+				}
+				return "unknown";
+			}
 		}
 
 		struct CameraHostState
@@ -125,7 +140,7 @@ namespace Vpv
 			std::unique_ptr<CameraLink::CameraGuidanceAdapter> adapter;
 			int builtGridW = 0;
 			int builtGridH = 0;
-			bool p8OwnerFillRegistered = false;
+			std::atomic<bool> p8OwnerFillRegistered{ false };
 			uint64_t adapterEra = 0;   // W1-C2a A3: the engine's validity epoch (FieldEra) the adapter last saw (0 = none yet)
 
 			uint64_t frames = 0;
@@ -677,13 +692,13 @@ namespace Vpv
 				st.onTimeLiveAlive.reset();
 			}
 			st.lane.DetachSkeletonHooks();   // X2: clear seal observer & external live-fill BEFORE clearing demand or destroying labelFill
-			if (st.p8OwnerFillRegistered)
+			if (st.p8OwnerFillRegistered.load(std::memory_order_acquire))
 			{
-				st.p8OwnerFillRegistered = false;
+				st.p8OwnerFillRegistered.store(false, std::memory_order_release);
 				bool anyOther = false;
 				records_.ForEach([&](const void*, const std::shared_ptr<CameraHostRecord>& rec) {
 					const std::shared_ptr<CameraHostState> other = std::atomic_load(&rec->state);
-					if (other && other.get() != &st && other->p8OwnerFillRegistered)
+					if (other && other.get() != &st && other->p8OwnerFillRegistered.load(std::memory_order_acquire))
 						anyOther = true;
 				});
 				if (!anyOther)
@@ -963,9 +978,17 @@ namespace Vpv
 							hOut = static_cast<uint32_t>(view.gridH);
 							return true;
 						});
-					ownerDemand->ReplaceOwnerFill(VpSkeleton::kP8CameraLabels, VpSkeleton::AcquireForm::Gpu,
+					using Reg = VpSkeleton::SkeletonMemo::Registration;
+					const bool wasRegistered = st.p8OwnerFillRegistered.load(std::memory_order_acquire);
+					const Reg reg = ownerDemand->ReplaceOwnerFill(VpSkeleton::kP8CameraLabels, VpSkeleton::AcquireForm::Gpu,
 						VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP8CameraLabels), std::move(fill));
-					st.p8OwnerFillRegistered = true;
+					const bool registered = (reg == Reg::Registered || reg == Reg::Replaced);
+					st.p8OwnerFillRegistered.store(registered, std::memory_order_release);
+					if (!registered)
+					{
+						DebugLog::Log("Camera: P8 GPU owner fill ReplaceOwnerFill refused (%s [%u]; wasRegistered=%d)",
+							RegistrationName(reg), static_cast<unsigned>(reg), wasRegistered ? 1 : 0);
+					}
 				}
 			}
 			return true;

@@ -2172,6 +2172,22 @@ float ownNmEbPoolRef = 0.0;
 float ownCMEb[3][3];
 for (int oi = 0; oi < 3; ++oi) for (int oj = 0; oj < 3; ++oj) ownCMEb[oi][oj] = 0.0;
 bool hasOwnCMEb = false;
+bool asymEbPrep = (u_enable_asym_blind_c > 0.5);
+vec3 ownDhEb = vec3(0.0);
+if (asymEbPrep && !cellNonFin)
+{
+    vec4 hT0 = texelFetch(cell_stats, ivec2(2 * TD_CW + cell.x, cell.y), 0);
+    if (hT0.x > 0.5)
+    {
+        vec4 hT1 = texelFetch(cell_stats, ivec2(2 * TD_CW + cell.x, TD_CH + cell.y), 0);
+        vec4 hT2 = texelFetch(cell_stats, ivec2(2 * TD_CW + cell.x, 2 * TD_CH + cell.y), 0);
+        float invNh = 1.0 / hT0.x;
+        ownDhEb = vec3(
+            max(0.0, hT1.x * invNh + hT0.y * hT0.y),
+            max(0.0, hT1.w * invNh + hT0.z * hT0.z),
+            max(0.0, hT2.y * invNh + hT0.w * hT0.w));
+    }
+}
 {
     vec4 mT0 = texelFetch(cell_stats, ivec2(TD_CW + cell.x, cell.y), 0);
     if (mT0.x > 0.5)
@@ -2198,29 +2214,13 @@ bool hasOwnCMEb = false;
         float qMarginM = effBlurNoiseM * TD_GAIN_MID * ebStepScM * ebStepScM;
         float nEffOwnM = td_effective_samples_for_band(1, mT0.x);
         float curCleanHM = max(0.0, hVar - gTermHM);
-        bool asymEb = (u_enable_asym_blind_c > 0.5);
-        vec3 ownDhEb = vec3(0.0);
         float qMarginHM = effBlurNoiseM * TD_GAIN_FINE * ebStepScM * ebStepScM;
-        if (asymEb)
-        {
-            vec4 hT0 = texelFetch(cell_stats, ivec2(2 * TD_CW + cell.x, cell.y), 0);
-            if (hT0.x > 0.5)
-            {
-                vec4 hT1 = texelFetch(cell_stats, ivec2(2 * TD_CW + cell.x, TD_CH + cell.y), 0);
-                vec4 hT2 = texelFetch(cell_stats, ivec2(2 * TD_CW + cell.x, 2 * TD_CH + cell.y), 0);
-                float invNh = 1.0 / hT0.x;
-                ownDhEb = vec3(
-                    max(0.0, hT1.x * invNh + hT0.y * hT0.y),
-                    max(0.0, hT1.w * invNh + hT0.z * hT0.z),
-                    max(0.0, hT2.y * invNh + hT0.w * hT0.w));
-            }
-        }
         if (K > 0 && !td_is_exact_copy(0) && texelFetch(motion_gate, ivec2(cell.x, cell.y), 0).y > 0.0)
         {
             vec2 mv0Eb = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(0), 0, 2) * TD_CW + cell.x, cell.y), 0).xy;
             float wgM0 = td_band_warp_gain(1, mv0Eb), wgH0 = td_band_warp_gain(2, mv0Eb);
             bool hAtt0 = (max(0.0, refE_H.x - gTermHM) < wgH0 * curCleanHM) ||
-                         (asymEb && (((refE_H.x - wgH0 * hVar) - ownDhEb.x) <= qMarginHM));
+                         (asymEbPrep && (((refE_H.x - wgH0 * hVar) - ownDhEb.x) <= qMarginHM));
             hAttEbM0 = hAtt0;
             refBlurrierM0 = hAtt0 && td_ref_spatially_blurrier(curMVm, refE_M.x, ownDm.x, gTermM, qMarginM, nEffOwnM, wgM0);
         }
@@ -2229,7 +2229,7 @@ bool hasOwnCMEb = false;
             vec2 mv1Eb = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(1), 0, 2) * TD_CW + cell.x, cell.y), 0).xy;
             float wgM1 = td_band_warp_gain(1, mv1Eb), wgH1 = td_band_warp_gain(2, mv1Eb);
             bool hAtt1 = (max(0.0, refE_H.y - gTermHM) < wgH1 * curCleanHM) ||
-                         (asymEb && (((refE_H.y - wgH1 * hVar) - ownDhEb.y) <= qMarginHM));
+                         (asymEbPrep && (((refE_H.y - wgH1 * hVar) - ownDhEb.y) <= qMarginHM));
             hAttEbM1 = hAtt1;
             refBlurrierM1 = hAtt1 && td_ref_spatially_blurrier(curMVm, refE_M.y, ownDm.y, gTermM, qMarginM, nEffOwnM, wgM1);
         }
@@ -2238,13 +2238,12 @@ bool hasOwnCMEb = false;
             vec2 mv2Eb = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(2), 0, 2) * TD_CW + cell.x, cell.y), 0).xy;
             float wgM2 = td_band_warp_gain(1, mv2Eb), wgH2 = td_band_warp_gain(2, mv2Eb);
             bool hAtt2 = (max(0.0, refE_H.z - gTermHM) < wgH2 * curCleanHM) ||
-                         (asymEb && (((refE_H.z - wgH2 * hVar) - ownDhEb.z) <= qMarginHM));
+                         (asymEbPrep && (((refE_H.z - wgH2 * hVar) - ownDhEb.z) <= qMarginHM));
             hAttEbM2 = hAtt2;
             refBlurrierM2 = hAtt2 && td_ref_spatially_blurrier(curMVm, refE_M.z, ownDm.z, gTermM, qMarginM, nEffOwnM, wgM2);
         }
     }
 }
-bool asymEbPrep = (u_enable_asym_blind_c > 0.5);
 )GLSL";
 
 	static const char* const kPass2EbPriorPrepPart1b = R"GLSL(
@@ -2567,7 +2566,10 @@ for (int bOrd = 0; bOrd < 3; ++bOrd)
                             float wgMEb = td_band_warp_gain(1, mvKEb), wgHEb = td_band_warp_gain(2, mvKEb);
                             float refBandHEb = (k == 0) ? refE_H.x : ((k == 1) ? refE_H.y : refE_H.z);
                             float gTermHEb = retG * TD_GAIN_FINE * u_psd_fine;
-                            bool hAlsoAttenEb = (max(0.0, refBandHEb - gTermHEb) < wgHEb * max(0.0, hVar - gTermHEb));
+                            float qMarginHEb = effBlurNoiseEb * TD_GAIN_FINE * ebStepSc * ebStepSc;
+                            float ownDhEbK = (k == 0) ? ownDhEb.x : ((k == 1) ? ownDhEb.y : ownDhEb.z);
+                            bool hAlsoAttenEb = (max(0.0, refBandHEb - gTermHEb) < wgHEb * max(0.0, hVar - gTermHEb)) ||
+                                                (asymEbPrep && (((refBandHEb - wgHEb * hVar) - ownDhEbK) <= qMarginHEb));
                             float nEffOwnEb = td_effective_samples_for_band(1, nPool);
                             blurrierEb = hAlsoAttenEb && td_ref_spatially_blurrier(mVar, refBandE, C[k][k], gTerm, qMarginEb, nEffOwnEb, wgMEb);
                             if (blurrierEb)

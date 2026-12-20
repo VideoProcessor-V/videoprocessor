@@ -515,6 +515,8 @@ namespace DvFidelity
 		// Non-finite NaN / -inf clamp to black 0.0 (matching forward curve contract); +inf and finite BTB/WTW stay intact.
 		if (std::isnan(y) || (!std::isfinite(y) && y < 0.0))
 			return 0.0;
+		if (!std::isfinite(y))
+			return y;
 		if (!c.active)
 			return y;
 		if (y < c.tMin)
