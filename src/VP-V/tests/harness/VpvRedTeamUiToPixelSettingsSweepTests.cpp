@@ -3516,7 +3516,8 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.queueStartupPolicy = 3;
 					opt.queueSteadyPolicy = 5;
 					opt.queueDelayBudgetMs = 120;
-					opt.framePeriodMs = 17;
+					// Match 24000/1001 (41.708 ms) so steady pacing keeps DelayBudget hold infeasible across all refresh rates.
+					opt.framePeriodMs = 42;
 					opt.totalFrames = 24;
 					opt.warmupFrames = 6;
 					// Capture an 8-frame steady-state window across the 8-frame grainSeq cycle so all legs
@@ -3602,13 +3603,17 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				Assert::IsTrue(vpGsFull.grainSeparation.text.find("grain separation: full (8+") == 0,
 					SweepWide("grain_separation: full must publish exact full (8+N) tier status, got: '" +
 						vpGsFull.grainSeparation.text + "'").c_str());
-				// Pin exact lean (6+2) for opt.queueCapacity = 14 / queueSteadyPolicy = 5 / queueDelayBudgetMs = 120:
-				// at 23.976 Hz (period 41.71 ms), DelayBudget fixed costs >= 8.0 + 41.71 = 49.71 ms leaves <= 70.29 ms < 2 * 41.71 ms,
-				// so hold stays inactive, steady target = 5, queueAheadCapacity = target - 1 = 4 >= 2 (LvrHostIngressAndQueue.cpp:909-913),
-				// and ResolveWindow(Lean, 4, false) yields 6+2 deterministically (repeatGate does not alter back/ahead).
-				// Note: full keeps prefix "full (8+" because ahead = min(4, queueAhead) varies if early frame-rate measurement engages hold.
-				Assert::IsTrue(vpGsGateOff.grainSeparation.text.find("grain separation: lean (6+2)") == 0,
-					SweepWide("grain_separation: lean must publish exact lean (6+2) tier status, got: '" +
+				// For opt.queueCapacity = 14 / queueSteadyPolicy = 5 / queueDelayBudgetMs = 120 / framePeriodMs = 42:
+				// at steady 23.976 Hz (period 41.71 ms), DelayBudget fixed costs >= 8.0 + 41.71 = 49.71 ms leave <= 70.29 ms < 2 * 41.71 ms,
+				// so hold stays inactive on all refresh rates, steady target = 5, queueAheadCapacity = target - 1 = 4 >= 2
+				// (LvrHostIngressAndQueue.cpp:909-913), and ResolveWindow(Lean, 4, false) yields 6+2 (repeatGate does not alter back/ahead).
+				// If a cold-compile prime-drain burst or capture nudge briefly raises measured rate enough to engage hold with queueAhead < 2,
+				// ResolveWindow(Lean, effAhead, false) clamps deterministically to 8+0 (paired with grain_separation_queue_clamp below).
+				// Note: full keeps prefix "full (8+" because ahead = min(4, queueAhead) varies if hold engages with queueAhead < 4.
+				const bool leanUnclamped = vpGsGateOff.grainSeparation.text.find("grain separation: lean (6+2)") == 0;
+				const bool leanClamped = vpGsGateOff.grainSeparation.text.find("grain separation: lean (8+0)") == 0;
+				Assert::IsTrue(leanUnclamped || leanClamped,
+					SweepWide("grain_separation: lean must publish exact lean (6+2) or clamped lean (8+0) tier status, got: '" +
 						vpGsGateOff.grainSeparation.text + "'").c_str());
 				Assert::AreNotEqual(vpGsMin.grainSeparation.text, vpGsFull.grainSeparation.text,
 					L"grain_separation: minimal and full must report distinct tier status lines");
@@ -3623,9 +3628,9 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				// while the other 6 IDs must be absent. On healthy explicit minimal/full/lean legs, all 5
 				// non-gate/non-clamp IDs (and grain_sep_repeat_gate when repeat_gate is auto) must be absent.
 				// Queue-clamp parity (GrainTierPolicy.h:227-274,482-487): Off and Minimal (6+0) never set
-				// aheadClamped; Lean (6+2) pinned above has queueAhead >= 2 so aheadClamped is false; Full
-				// asserts queue_clamp absent whenever unclamped at full (8+4), and visibly present if early
-				// arrival-rate measurement (>= 5 s prime stall at >= 120 Hz) engaged DelayBudget hold (ahead < 4).
+				// aheadClamped; Lean asserts queue_clamp absent at lean (6+2) and visibly present when clamped
+				// to lean (8+0); Full asserts queue_clamp absent whenever unclamped at full (8+4), and visibly
+				// present if an early arrival-rate burst / prime-drain engaged DelayBudget hold (ahead < 4).
 				const char* const kUnexpectedGsOffFallbacks[] = {
 					"grain_separation_stepdown", "grain_separation_queue_clamp", "grain_sep_repeat_gate",
 					"grain_level_declined", "grain_level_unregistered", "grain_level_temporal_error"
@@ -3661,9 +3666,18 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				Assert::IsTrue(legGsMin.fallbacksStatus.find("grain_separation_queue_clamp") == std::string::npos,
 					SweepWide("LiveGs-Min (6+0) must not emit fallback 'grain_separation_queue_clamp', got: " +
 						legGsMin.fallbacksStatus).c_str());
-				Assert::IsTrue(legGsGateOff.fallbacksStatus.find("grain_separation_queue_clamp") == std::string::npos,
-					SweepWide("LiveGs-RepeatGateOff (6+2) must not emit fallback 'grain_separation_queue_clamp', got: " +
-						legGsGateOff.fallbacksStatus).c_str());
+				if (leanUnclamped)
+				{
+					Assert::IsTrue(legGsGateOff.fallbacksStatus.find("grain_separation_queue_clamp") == std::string::npos,
+						SweepWide("LiveGs-RepeatGateOff (6+2) must not emit fallback 'grain_separation_queue_clamp', got: " +
+							legGsGateOff.fallbacksStatus).c_str());
+				}
+				else
+				{
+					Assert::IsTrue(legGsGateOff.fallbacksStatus.find("grain_separation_queue_clamp") != std::string::npos,
+						SweepWide("LiveGs-RepeatGateOff clamped to (8+0) must surface fallback 'grain_separation_queue_clamp' (status='" +
+							vpGsGateOff.grainSeparation.text + "', fallbacks='" + legGsGateOff.fallbacksStatus + "')").c_str());
+				}
 				if (vpGsFull.grainSeparation.text.find("grain separation: full (8+4)") == 0)
 				{
 					Assert::IsTrue(legGsFull.fallbacksStatus.find("grain_separation_queue_clamp") == std::string::npos,

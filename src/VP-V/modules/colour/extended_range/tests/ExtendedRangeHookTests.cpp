@@ -236,6 +236,33 @@ namespace VideoProcessorTest
 					}
 					return count;
 				};
+				auto countIdentOutsideLiterals = [&](const std::string& src, const char* ident) -> size_t {
+					const size_t identLen = std::strlen(ident);
+					if (identLen == 0)
+						return 0;
+					size_t count = 0;
+					for (size_t i = 0; i < src.size(); ++i)
+					{
+						const size_t litEnd = skipQuotedLiteral(src, i);
+						if (litEnd != std::string::npos)
+						{
+							i = litEnd;
+							continue;
+						}
+						if (i > 0 && isIdentChar(src[i - 1]))
+							continue;
+						if (identLen > src.size() - i)
+							break;
+						if (src.compare(i, identLen, ident) != 0)
+							continue;
+						const size_t endPos = i + identLen;
+						if (endPos < src.size() && isIdentChar(src[endPos]))
+							continue;
+						++count;
+						i = endPos - 1;
+					}
+					return count;
+				};
 				std::string stripped;
 				stripped.reserve(rawMethods.size());
 				auto pushSpace = [&]() {
@@ -351,8 +378,150 @@ namespace VideoProcessorTest
 				Assert::IsTrue(originalPathOrValid && p == originalPathExpr.size(),
 					L"GetModuleStatus must compute originalPath as m_unattachedOriginalLock.load(...) || !impl || impl->unattachedOriginalLock.load(...) || impl->pipelineSlots.OriginalPathway()");
 				const size_t gatePos = methodBody.find("if (impl && !originalPath) {", hoistPos);
-				Assert::IsTrue(gatePos != std::string::npos,
+				Assert::IsTrue(gatePos != std::string::npos && gatePos > initEnd,
 					L"GetModuleStatus must gate VP-V module status lines on if (impl && !originalPath) {");
+				const std::string betweenInitAndGate = methodBody.substr(initEnd + 1, gatePos - (initEnd + 1));
+				// Verify originalPath remains in the exact same block scope (balanced nested blocks such as
+				// if (!originalPath) { ... } are allowed; exiting originalPath's scope via '}' or leaving
+				// an unclosed '{' before gatePos is not).
+				int relDepth = 0;
+				bool scopeExitedBeforeGate = false;
+				for (size_t i = 0; i < betweenInitAndGate.size(); ++i)
+				{
+					const size_t litEnd = skipQuotedLiteral(betweenInitAndGate, i);
+					if (litEnd != std::string::npos)
+					{
+						i = litEnd;
+						continue;
+					}
+					if (betweenInitAndGate[i] == '{')
+						++relDepth;
+					else if (betweenInitAndGate[i] == '}')
+					{
+						--relDepth;
+						if (relDepth < 0)
+						{
+							scopeExitedBeforeGate = true;
+							break;
+						}
+					}
+				}
+				Assert::IsTrue(!scopeExitedBeforeGate && relDepth == 0,
+					L"GetModuleStatus must not exit originalPath's scope with '}' or leave an unclosed '{' before if (impl && !originalPath)");
+				// Verify originalPath is not re-declared, shadowed, assigned, or const_cast between initEnd and gatePos.
+				auto isAssignOrIncAt = [&](const std::string& src, size_t pos) -> bool {
+					if (pos >= src.size())
+						return false;
+					const char ch = src[pos];
+					if (ch == '=')
+						return pos + 1 >= src.size() || src[pos + 1] != '=';
+					if ((ch == '&' || ch == '|' || ch == '^' || ch == '+' || ch == '-' ||
+						ch == '*' || ch == '/' || ch == '%') &&
+						pos + 1 < src.size() && src[pos + 1] == '=')
+						return true;
+					if ((ch == '<' || ch == '>') && pos + 2 < src.size() &&
+						src[pos + 1] == ch && src[pos + 2] == '=')
+						return true;
+					if ((ch == '+' || ch == '-') && pos + 1 < src.size() && src[pos + 1] == ch)
+						return true;
+					return false;
+				};
+				auto isConstCastBeforeParen = [&](const std::string& src, size_t openParenIdx) -> bool {
+					size_t q = openParenIdx;
+					while (q > 0 && isAsciiSpace(src[q - 1]))
+						--q;
+					if (q == 0 || src[q - 1] != '>')
+						return false;
+					int angleDepth = 0;
+					while (q > 0)
+					{
+						--q;
+						if (src[q] == '>')
+							++angleDepth;
+						else if (src[q] == '<' && --angleDepth == 0)
+							break;
+					}
+					if (angleDepth != 0)
+						return false;
+					while (q > 0 && isAsciiSpace(src[q - 1]))
+						--q;
+					const char* kw = "const_cast";
+					const size_t kwLen = std::strlen(kw);
+					if (q < kwLen || src.compare(q - kwLen, kwLen, kw) != 0)
+						return false;
+					return q == kwLen || !isIdentChar(src[q - kwLen - 1]);
+				};
+				bool originalPathMutatedOrShadowed = false;
+				const char* opIdent = "originalPath";
+				const size_t opIdentLen = std::strlen(opIdent);
+				for (size_t i = 0; i < betweenInitAndGate.size(); ++i)
+				{
+					const size_t litEnd = skipQuotedLiteral(betweenInitAndGate, i);
+					if (litEnd != std::string::npos)
+					{
+						i = litEnd;
+						continue;
+					}
+					if (i > 0 && isIdentChar(betweenInitAndGate[i - 1]))
+						continue;
+					if (opIdentLen > betweenInitAndGate.size() - i)
+						break;
+					if (betweenInitAndGate.compare(i, opIdentLen, opIdent) != 0)
+						continue;
+					const size_t endPos = i + opIdentLen;
+					if (endPos < betweenInitAndGate.size() && isIdentChar(betweenInitAndGate[endPos]))
+						continue;
+					size_t prev = i;
+					while (prev > 0 && isAsciiSpace(betweenInitAndGate[prev - 1]))
+						--prev;
+					size_t next = endPos;
+					while (next < betweenInitAndGate.size() && isAsciiSpace(betweenInitAndGate[next]))
+						++next;
+					size_t afterParen = next;
+					while (afterParen < betweenInitAndGate.size() &&
+						(betweenInitAndGate[afterParen] == ')' || isAsciiSpace(betweenInitAndGate[afterParen])))
+						++afterParen;
+					const bool prefixIncDec = prev >= 2 &&
+						((betweenInitAndGate[prev - 2] == '+' && betweenInitAndGate[prev - 1] == '+') ||
+							(betweenInitAndGate[prev - 2] == '-' && betweenInitAndGate[prev - 1] == '-'));
+					const bool prevIsIdent = prev > 0 && isIdentChar(betweenInitAndGate[prev - 1]);
+					const bool nextIsInitOrBrace = next < betweenInitAndGate.size() &&
+						(betweenInitAndGate[next] == '{' || betweenInitAndGate[next] == '(');
+					const bool declBeforeSemi = prev > 0 &&
+						(betweenInitAndGate[prev - 1] == ',' || betweenInitAndGate[prev - 1] == '*' ||
+							betweenInitAndGate[prev - 1] == '>') &&
+						next < betweenInitAndGate.size() && betweenInitAndGate[next] == ';';
+					bool inConstCast = false;
+					size_t beforeOp = prev;
+					if (beforeOp > 0 && betweenInitAndGate[beforeOp - 1] == '&' &&
+						!(beforeOp >= 2 && betweenInitAndGate[beforeOp - 2] == '&'))
+					{
+						--beforeOp;
+						while (beforeOp > 0 && isAsciiSpace(betweenInitAndGate[beforeOp - 1]))
+							--beforeOp;
+					}
+					while (beforeOp > 0 && betweenInitAndGate[beforeOp - 1] == '(')
+					{
+						if (isConstCastBeforeParen(betweenInitAndGate, beforeOp - 1))
+						{
+							inConstCast = true;
+							break;
+						}
+						--beforeOp;
+						while (beforeOp > 0 && isAsciiSpace(betweenInitAndGate[beforeOp - 1]))
+							--beforeOp;
+					}
+					if (prefixIncDec || prevIsIdent || nextIsInitOrBrace || declBeforeSemi || inConstCast ||
+						isAssignOrIncAt(betweenInitAndGate, next) ||
+						isAssignOrIncAt(betweenInitAndGate, afterParen))
+					{
+						originalPathMutatedOrShadowed = true;
+						break;
+					}
+					i = endPos - 1;
+				}
+				Assert::IsFalse(originalPathMutatedOrShadowed,
+					L"GetModuleStatus must not re-declare, shadow, or assign originalPath between its initializer and if (impl && !originalPath)");
 				const size_t blockOpen = methodBody.find('{', gatePos);
 				const size_t blockEnd = findMatchingBrace(methodBody, blockOpen);
 				Assert::IsTrue(blockEnd != std::string::npos && blockEnd > gatePos,
@@ -366,6 +535,10 @@ namespace VideoProcessorTest
 					L"GetModuleStatus must gate lines.btbWtw on !originalPath matching lines.appearance");
 				Assert::AreEqual(btbWtwInGuarded, btbWtwInMethod,
 					L"GetModuleStatus must not call lines.btbWtw.Set( outside the !originalPath guarded block");
+				const size_t btbWtwIdentInGuarded = countIdentOutsideLiterals(guardedBlock, "btbWtw");
+				const size_t btbWtwIdentInMethod = countIdentOutsideLiterals(methodBody, "btbWtw");
+				Assert::AreEqual(btbWtwIdentInGuarded, btbWtwIdentInMethod,
+					L"GetModuleStatus must not reference btbWtw outside the !originalPath guarded block");
 
 				// Negative controls: without the !OriginalPathway() gate, a paused switch leaks stale VP-V text
 				// and a cold Original start leaks an empty btb_wtw= wire entry.

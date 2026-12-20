@@ -1002,16 +1002,29 @@ namespace DejudderDecisionTableTest
 					return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
 						(c >= '0' && c <= '9') || c == '_';
 				};
+				auto isRawStringStart = [&](const std::string& src, size_t i) -> bool {
+					if (i >= src.size() || src[i] != 'R' || i + 1 >= src.size() || src[i + 1] != '"')
+						return false;
+					if (i == 0 || !isIdentChar(src[i - 1]))
+						return true;
+					if (src[i - 1] == 'L' || src[i - 1] == 'u' || src[i - 1] == 'U')
+						return i == 1 || !isIdentChar(src[i - 2]);
+					if (i >= 2 && src[i - 2] == 'u' && src[i - 1] == '8')
+						return i == 2 || !isIdentChar(src[i - 3]);
+					return false;
+				};
 				auto skipQuotedLiteral = [&](const std::string& src, size_t i) -> size_t {
+					if (i >= src.size())
+						return std::string::npos;
 					const char ch = src[i];
-					if (ch == 'R' && (i == 0 || !isIdentChar(src[i - 1])) &&
-						i + 1 < src.size() && src[i + 1] == '"')
+					if (isRawStringStart(src, i))
 					{
+						// Raw string literal [L|u|U|u8]R"delim(...)delim"
 						const size_t openParen = src.find('(', i + 2);
 						if (openParen != std::string::npos)
 						{
 							const std::string rawDelim = src.substr(i + 2, openParen - (i + 2));
-							bool validDelim = rawDelim.size() <= 16u;
+							bool validDelim = rawDelim.size() <= size_t(16);
 							for (char dc : rawDelim)
 							{
 								if (dc == ' ' || dc == '\t' || dc == '\r' || dc == '\n' ||
@@ -1032,6 +1045,19 @@ namespace DejudderDecisionTableTest
 					}
 					if (ch == '"' || ch == '\'')
 					{
+						if (ch == '\'' && i > 0)
+						{
+							const char prev = src[i - 1];
+							const bool prevIsHexDigit =
+								(prev >= '0' && prev <= '9') ||
+								(prev >= 'a' && prev <= 'f') ||
+								(prev >= 'A' && prev <= 'F');
+							const bool isU8Prefix =
+								i >= 2 && src[i - 2] == 'u' && prev == '8' &&
+								(i == 2 || !isIdentChar(src[i - 3]));
+							if (prevIsHexDigit && !isU8Prefix)
+								return std::string::npos;
+						}
 						const char quote = ch;
 						for (size_t j = i + 1; j < src.size(); ++j)
 						{

@@ -850,6 +850,27 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 			return top + (bot - top) * fy;
 		};
 
+		// Shared-tile low_s(ivec2(qx, qy), lo) matching LOW_S_GLSL (:99-110) with s_l loaded at [lo, lo + la - 1]
+		// clamped to [ahx0, ahx1 - 1] x [ahy0, ahy1 - 1] and tile index clamped to [0, la - 2] (unclamped f).
+		// On cropped runs both Unit-5 (APPLY_BODY, :2835) and Unit-6 (APPLY16_NOG1_BODY, :2801) force AC = 16, LA = 10;
+		// on uncropped runs this equals lowAtCropped for both AC = 16 and AC = 32.
+		const int applyAc = 16;
+		const int applyLa = applyAc / 2 + 2;
+		auto lowSTile = [&](const Plane& hp, int qx, int qy, int loX, int loY, int la) -> double {
+			const double hx = (qx + 0.5) * 0.5 - 0.5, hy = (qy + 0.5) * 0.5 - 0.5;
+			const int i0 = static_cast<int>(std::floor(hx)), j0 = static_cast<int>(std::floor(hy));
+			const double fx = hx - i0, fy = hy - j0;
+			const int ax = (std::max)(0, (std::min)(la - 2, i0 - loX));
+			const int ay = (std::max)(0, (std::min)(la - 2, j0 - loY));
+			const int x0 = (std::max)(ahx0, (std::min)(ahx1 - 1, loX + ax));
+			const int x1 = (std::max)(ahx0, (std::min)(ahx1 - 1, loX + ax + 1));
+			const int y0 = (std::max)(ahy0, (std::min)(ahy1 - 1, loY + ay));
+			const int y1 = (std::max)(ahy0, (std::min)(ahy1 - 1, loY + ay + 1));
+			const double a = hp.at(x0, y0), b = hp.at(x1, y0), c = hp.at(x0, y1), d = hp.at(x1, y1);
+			const double top = a + (b - a) * fx, bot = c + (d - c) * fx;
+			return top + (bot - top) * fy;
+		};
+
 		// Active picture crop (all G1H/G1V/STATS/APPLY taps clamp into [ax0, ax1) x [ay0, ay1)).
 		Plane active(rw, rh, 0.0);
 		double M = 0.0;
@@ -861,7 +882,60 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 				M = (std::max)(M, std::fabs(v));
 			}
 		const Plane g1Active = GrainSplit::Gauss(active, p.sigmaFine * scale);
-		Plane d1Active(rw, rh, 0.0), d2Active(rw, rh, 0.0), d3Active(rw, rh, 0.0), dApplyActive(rw, rh, 0.0);
+		// Full-plane separable G1 with per-tap active-rect clamping matching G1H_BODY (:648-665),
+		// STATS32_G1V_BODY / STATS_G1V_BODY (:680-707, :767-791), G1V_BARS_BODY (:825-833), and APPLY_BODY (:365-406).
+		const double s1 = p.sigmaFine * scale;
+		Plane g1Full(w, h, 0.0);
+		if (s1 > 0.0)
+		{
+			const int r1 = GrainSplit::Gpu::GaussRadius(s1);
+			std::vector<double> w1(static_cast<size_t>(2 * r1 + 1));
+			for (int k = -r1; k <= r1; ++k)
+				w1[static_cast<size_t>(k + r1)] = GrainSplit::Gpu::GaussWeight(k, s1);
+			Plane g1H(w, h, 0.0);
+			for (int py = 0; py < h; ++py)
+			{
+				const int sy = (std::max)(ay0, (std::min)(ay1 - 1, py));
+				for (int px = 0; px < w; ++px)
+				{
+					double acc = 0.0;
+					for (int k = -r1; k <= r1; ++k)
+						acc += w1[static_cast<size_t>(k + r1)] * y.at((std::max)(ax0, (std::min)(ax1 - 1, px + k)), sy);
+					g1H.at(px, py) = acc;
+				}
+			}
+			for (int py = 0; py < h; ++py)
+				for (int px = 0; px < w; ++px)
+				{
+					double acc = 0.0;
+					for (int k = -r1; k <= r1; ++k)
+						acc += w1[static_cast<size_t>(k + r1)] * g1H.at(px, (std::max)(ay0, (std::min)(ay1 - 1, py + k)));
+					g1Full.at(px, py) = acc;
+				}
+		}
+		else
+		{
+			for (int py = 0; py < h; ++py)
+			{
+				const int sy = (std::max)(ay0, (std::min)(ay1 - 1, py));
+				for (int px = 0; px < w; ++px)
+					g1Full.at(px, py) = y.at((std::max)(ax0, (std::min)(ax1 - 1, px)), sy);
+			}
+		}
+		for (int ly = 0; ly < rh; ++ly)
+			for (int lx = 0; lx < rw; ++lx)
+			{
+				const double diff = std::fabs(g1Full.at(ax0 + lx, ay0 + ly) - g1Active.at(lx, ly));
+				if (!(diff < 1e-12))
+				{
+					res.structuralOk = false;
+					char line[192];
+					std::snprintf(line, sizeof line, "g1Full vs g1Active mismatch at (%d,%d): diff=%.9g", lx, ly, diff);
+					res.firstViolation = line;
+					return res;
+				}
+			}
+		Plane d1Active(rw, rh, 0.0), d2Active(rw, rh, 0.0), d3Active(rw, rh, 0.0);
 		for (int ly = 0; ly < rh; ++ly)
 			for (int lx = 0; lx < rw; ++lx)
 			{
@@ -872,7 +946,6 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 				d1Active.at(lx, ly) = yv - g1v;
 				d2Active.at(lx, ly) = g1v - gbv;
 				d3Active.at(lx, ly) = gbv - g6v;
-				dApplyActive.at(lx, ly) = yv - gbv;
 			}
 
 		const V3Budget bud = MakeV3Budget(M, scale, p);
@@ -1154,13 +1227,17 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 				const Texel t5 = Decode(u5, i);
 				const int clx = (std::max)(ax0, (std::min)(ax1 - 1, px)) - ax0;
 				const int cly = (std::max)(ay0, (std::min)(ay1 - 1, py)) - ay0;
+				const int orgX = (px / applyAc) * applyAc;
+				const int orgY = (py / applyAc) * applyAc;
+				const int loX = orgX / 2 - 1;
+				const int loY = orgY / 2 - 1;
 				double e = 0.0;
 				for (int j = -1; j <= 1; ++j)
 					for (int k = -1; k <= 1; ++k)
 					{
-						const int qlx = (std::max)(ax0, (std::min)(ax1 - 1, px + k)) - ax0;
-						const int qly = (std::max)(ay0, (std::min)(ay1 - 1, py + j)) - ay0;
-						const double dv = dApplyActive.at(qlx, qly);
+						const int qx = (std::max)(ax0, (std::min)(ax1 - 1, px + k));
+						const int qy = (std::max)(ay0, (std::min)(ay1 - 1, py + j));
+						const double dv = y.at(qx, qy) - lowSTile(gbHalf, qx, qy, loX, loY, applyLa);
 						e += dv * dv;
 					}
 				e /= 9.0;
@@ -1173,12 +1250,12 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 				const double fHi = (std::min)(1.0, fOf(nLo[bi], e + eErr) + 4.0 * kU);
 				note("f", fbKind, isBar, t6.f, t5.f, fLo - fStore, fHi + fStore, px, py);
 
-				const double b0 = lowAtCropped(gbHalf, px, py);
+				const double b0 = lowSTile(gbHalf, px, py, loX, loY, applyLa);
 				const double baseStore = u6.compact ? unormTol / kCodeUnit + 2.0 * kU * std::fabs(b0) : kU * std::fabs(b0);
 				note("base", fbKind, isBar, t6.base, t5.base, b0 - bud.base - baseStore, b0 + bud.base + baseStore, px, py);
 
 				const double yv = active.at(clx, cly);
-				const double g1v = g1Active.at(clx, cly);
+				const double g1v = g1Full.at(px, py);
 				auto sInterval = [&](double d, double dErr, double& lo, double& hi) {
 					const double c[4] = { fLo * (d - dErr), fLo * (d + dErr), fHi * (d - dErr), fHi * (d + dErr) };
 					lo = (std::min)((std::min)(c[0], c[1]), (std::min)(c[2], c[3]));
