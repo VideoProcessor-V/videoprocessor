@@ -396,10 +396,10 @@ namespace Vpv
 											h.readback->Release();
 									}
 								}
-								ClearCpuProblemIfUnwantedLocked();
 								break;
 							}
 						}
+						ClearCpuProblemIfUnwantedLocked();
 					}
 					if (noteDrain)
 						Hub::ExtensionHub::Instance().NotePendingOriginalDrain(f.host);

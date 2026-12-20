@@ -537,7 +537,11 @@ namespace VpvLvrHelpers
 			// processing keys to scaling sections and removes them from [vprenderer]; legacy
 			// display bases are ignored by RendererConfigView. If no scaling section matched,
 			// fold rawRenderingFirst here so non-scaling overrides (e.g. color/output) still apply over it.
-			if (!rawHasVprendererRoot)
+			const bool hasLegacyDisplayBase =
+				rawSectionsSeen.count("vpvr.display") != 0 ||
+				rawSectionsSeen.count("display") != 0 ||
+				rawSectionsSeen.count("libplacebo") != 0;
+			if (!rawHasVprendererRoot && hasLegacyDisplayBase)
 			{
 				if (rawSectionsSeen.count("vpvr.display") != 0)
 				{
@@ -581,7 +585,7 @@ namespace VpvLvrHelpers
 					}
 				}
 			}
-			else if (!sawScalingSection)
+			else if (!sawScalingSection && !rawRenderingFirst.empty())
 			{
 				const auto renderIt = rawSections.find(rawRenderingFirst);
 				if (renderIt != rawSections.end())
