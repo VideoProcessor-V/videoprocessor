@@ -189,6 +189,78 @@ namespace LookAheadWalkTest
 			} vectorEngine;
 			template <class... A> static Prepared PrepareFrameAnalysis(A&&...) { Prepared p; p.source = ValidLuma(); return p; }
 		};
+
+		// Hoisted to namespace scope so MSVC allows the member template PrepareFrameAnalysis (no C2892).
+		struct FakeNativeState
+		{
+			std::shared_ptr<FakeMode> displayMode;
+			bool dolbyVisionTunnel = false;
+			VideoFrameEncoding videoFrameEncoding = VideoFrameEncoding::P010;
+		};
+		struct FakeNativeFrame
+		{
+			std::shared_ptr<int> addRefs = std::make_shared<int>(0);
+			long long timestamp = 0;
+			bool discontinuity = false;
+			long long GetTimingTimestamp() const { return timestamp; }
+			bool IsSourceDiscontinuity() const { return discontinuity; }
+			void SourceBufferAddRef() { ++*addRefs; }
+		};
+		struct FakeNativeQueued
+		{
+			FakeNativeFrame frame;
+			std::shared_ptr<FakeNativeState> state;
+			std::shared_ptr<const FakeConverted> converted;
+			std::shared_ptr<int> analysis;
+			FakeIdentity activePictureIdentity;
+			double filmHz = 0.0;
+			long long arrivalQpc = 0;
+			bool gapBefore = false, filmUpdate = false, cadenceRepeat = false;
+			bool pendingEpochBoundary = false;
+			unsigned long long sourceSequence = 0;
+		};
+		struct RecordingProducer
+		{
+			MotionAhead::Producer::Health health;
+			std::vector<std::pair<unsigned long long, bool>> submitted;
+			MotionAhead::Producer::Health GetHealth() const { return health; }
+			unsigned long long LastSubmitted() const { return submitted.empty() ? 0ull : submitted.back().first; }
+			void SetLead(int) {}
+			void Submit(unsigned long long seq, unsigned long long, const AnalysisLumaSource&, bool breakBefore, int = 0)
+			{
+				submitted.emplace_back(seq, breakBefore);
+			}
+		};
+		struct NativeP1WalkImpl
+		{
+			FallbackStatus::Registry fallbacks;
+			void SyncFallback(const FallbackCatalog::Decision& d) { FallbackCatalog::Sync(fallbacks, d); }
+			FallbackCatalog::LookAheadFailures motionAheadFailures = FallbackCatalog::MotionAheadWorker();
+			FakeValidity motionValidity;
+			std::atomic<size_t> queuedFutureFrames{ 2 };
+			struct { bool vectorDemand = false, timingContinuityFixes = true, motionHistoryFixes = false; } activeSettings;
+			std::atomic<int> queueAheadCapacity{ 4 };
+			VectorDemand::Decision vectorDemand;
+			struct
+			{
+				std::atomic<int> motionAheadConfigured{ 2 }, motionAheadDepth{ 2 };
+				bool motionAheadEngaged = true;
+				unsigned long long motionAheadEngagedGeneration = 1;
+				std::shared_ptr<RecordingProducer> motionProducer;
+				bool motionAheadPrevKnown = false;
+				unsigned long long motionAheadPrevGeneration = 0;
+				DejudderPolicy::MotionAheadFrame motionAheadPrev;
+				std::atomic<unsigned long long> motionAheadP1Deferred{ 0 };
+				std::atomic<uint64_t> motionAheadP1LastDeferredSeq{ 0 };
+				std::atomic<unsigned long long> motionAheadP1DeferStreak{ 0 };
+				std::atomic<unsigned long long> motionAheadP1DeferMaxStreak{ 0 };
+				uint64_t motionAheadP1WaitSeq = 0;
+				unsigned long long motionAheadP1WaitPasses = 0;
+				bool motionAheadP1BypassShown = false;
+				uint64_t motionAheadLastBypassedSeq = 0;
+			} vectorEngine;
+			template <class... A> static Prepared PrepareFrameAnalysis(A&&...) { Prepared p; p.source = ValidLuma(); return p; }
+		};
 	}
 
 	// P5a-rest item h: the look-ahead copy (render loop, queue lock), moved verbatim into CollectQueueAhead. The rule:
@@ -1259,7 +1331,7 @@ namespace LookAheadWalkTest
 		// submits with breakBefore == true, resets the P1 defer streak, and advances motionAheadPrev so the next
 		// contiguous frame submits with breakBefore == false.
 		// Negative controls:
-		//   Case 2: pendingEpochBoundary == true must NOT offer P1 or submit, and must increment
+		//   Case 2: pendingEpochBoundary == true with gapBefore == false must NOT offer P1 or submit, and must increment
 		//           motionAheadP1Deferred / motionAheadP1DeferStreak (preserving the cross-epoch boundary guard).
 		//   Case 3 (MED-1): ahead.gapBefore == true with pendingEpochBoundary == false must still NOT offer P1
 		//           or submit on an un-dequeued gapBefore frame (epochClear blocks OfferNativePlanarAheadP1IfUnfed
@@ -1271,76 +1343,6 @@ namespace LookAheadWalkTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(NativePlanarBreakBeforeStillOffersAheadP1AndAdvancesPrevAfterGap)
 		{
-			struct FakeNativeState
-			{
-				std::shared_ptr<FakeMode> displayMode;
-				bool dolbyVisionTunnel = false;
-				VideoFrameEncoding videoFrameEncoding = VideoFrameEncoding::P010;
-			};
-			struct FakeNativeFrame
-			{
-				std::shared_ptr<int> addRefs = std::make_shared<int>(0);
-				long long timestamp = 0;
-				bool discontinuity = false;
-				long long GetTimingTimestamp() const { return timestamp; }
-				bool IsSourceDiscontinuity() const { return discontinuity; }
-				void SourceBufferAddRef() { ++*addRefs; }
-			};
-			struct FakeNativeQueued
-			{
-				FakeNativeFrame frame;
-				std::shared_ptr<FakeNativeState> state;
-				std::shared_ptr<const FakeConverted> converted;
-				std::shared_ptr<int> analysis;
-				FakeIdentity activePictureIdentity;
-				double filmHz = 0.0;
-				long long arrivalQpc = 0;
-				bool gapBefore = false, filmUpdate = false, cadenceRepeat = false;
-				bool pendingEpochBoundary = false;
-				unsigned long long sourceSequence = 0;
-			};
-			struct RecordingProducer
-			{
-				MotionAhead::Producer::Health health;
-				std::vector<std::pair<unsigned long long, bool>> submitted;
-				MotionAhead::Producer::Health GetHealth() const { return health; }
-				unsigned long long LastSubmitted() const { return submitted.empty() ? 0ull : submitted.back().first; }
-				void SetLead(int) {}
-				void Submit(unsigned long long seq, unsigned long long, const AnalysisLumaSource&, bool breakBefore, int = 0)
-				{
-					submitted.emplace_back(seq, breakBefore);
-				}
-			};
-			struct NativeP1WalkImpl
-			{
-				FallbackStatus::Registry fallbacks;
-				void SyncFallback(const FallbackCatalog::Decision& d) { FallbackCatalog::Sync(fallbacks, d); }
-				FallbackCatalog::LookAheadFailures motionAheadFailures = FallbackCatalog::MotionAheadWorker();
-				FakeValidity motionValidity;
-				std::atomic<size_t> queuedFutureFrames{ 2 };
-				struct { bool vectorDemand = false, timingContinuityFixes = true, motionHistoryFixes = false; } activeSettings;
-				std::atomic<int> queueAheadCapacity{ 4 };
-				VectorDemand::Decision vectorDemand;
-				struct
-				{
-					std::atomic<int> motionAheadConfigured{ 2 }, motionAheadDepth{ 2 };
-					bool motionAheadEngaged = true;
-					unsigned long long motionAheadEngagedGeneration = 1;
-					std::shared_ptr<RecordingProducer> motionProducer;
-					bool motionAheadPrevKnown = false;
-					unsigned long long motionAheadPrevGeneration = 0;
-					DejudderPolicy::MotionAheadFrame motionAheadPrev;
-					std::atomic<unsigned long long> motionAheadP1Deferred{ 0 };
-					std::atomic<uint64_t> motionAheadP1LastDeferredSeq{ 0 };
-					std::atomic<unsigned long long> motionAheadP1DeferStreak{ 0 };
-					std::atomic<unsigned long long> motionAheadP1DeferMaxStreak{ 0 };
-					uint64_t motionAheadP1WaitSeq = 0;
-					unsigned long long motionAheadP1WaitPasses = 0;
-					bool motionAheadP1BypassShown = false;
-					uint64_t motionAheadLastBypassedSeq = 0;
-				} vectorEngine;
-				template <class... A> static Prepared PrepareFrameAnalysis(A&&...) { Prepared p; p.source = ValidLuma(); return p; }
-			};
 			struct NativeLeaseMemoDemand final : public Vpv::Hub::ISkeletonModule, public Vpv::Skeleton::IExternalDemand
 			{
 				const void* host = nullptr;
@@ -1469,9 +1471,9 @@ namespace LookAheadWalkTest
 			Assert::AreEqual(0.542, impl.vectorEngine.motionAheadPrev.time, 1e-6,
 				L"motionAheadPrev.time must advance to seq 12 (0.542 s)");
 
-			// Case 2 (negative control): pendingEpochBoundary == true must NOT offer P1 or submit across the epoch boundary.
+			// Case 2 (negative control): pendingEpochBoundary == true with gapBefore == false must NOT offer P1 or submit across the epoch boundary.
 			std::vector<FakeNativeQueued> batch2;
-			batch2.push_back(makeNativeFrame(13ull, 1000, true, true));
+			batch2.push_back(makeNativeFrame(13ull, 1000, false, true));
 			MotionAhead::AheadView<NativeP1WalkImpl, FakeNativeQueued, FakeClock> view2{ impl, batch2, &clock, rate };
 			MotionAhead::RunQueueWalk(view2);
 

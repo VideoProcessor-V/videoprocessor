@@ -3768,8 +3768,10 @@ namespace VideoProcessorTest
 
 			// Same proven textured geometry as HoldHysteresisNeedsTwoFrames: block (5, 3) matches cleanly in P
 			// with moving displacement (dx=12, dy=6) and fails to match in Q (landing replaced).
-			// Flat-different frame C (65535 luma, >= 9535 codes above DejudderTexture's [8000, 56000) range)
-			// mismatches every block so frame_trust drops below minTrustedShare (cut).
+			// Frame C matches P inside block (kBx, kBy) (with 4-px margin) and its moving landing neighborhood
+			// (at most 9/128 blocks, ~7%, well below minTrustedShare = 0.25f) while setting the rest of the frame
+			// to flat 65535 luma (>= 9535 codes above DejudderTexture's [8000, 56000) range) / 32768 chroma, so
+			// block (kBx, kBy) matches with raw=1.0 while frame_trust < minTrustedShare triggers cut.
 			constexpr int kWidth = 256, kHeight = 128;
 			constexpr int kDx = 12, kDy = 6, kBx = 5, kBy = 3;
 			auto chroma = [](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); };
@@ -3785,9 +3787,20 @@ namespace VideoProcessorTest
 			const DejudderFrame q = MakeDejudderFrame(kWidth, kHeight,
 				[&](int x, int y) { return landing(x, y) ? DejudderTexture(x, y, 33) : DejudderTexture(x - kDx, y - kDy); },
 				[kDx, kDy](int x, int y, int c) { return DejudderTexture((x - kDx / 2) * 2, y - kDy, 7 + c); });
+			auto inMatchRegion = [kBx, kBy, landing](int x, int y)
+			{
+				return (x >= kBx * 16 - 4 && x < (kBx + 1) * 16 + 4 &&
+					y >= kBy * 16 - 4 && y < (kBy + 1) * 16 + 4) || landing(x, y);
+			};
 			const DejudderFrame c = MakeDejudderFrame(kWidth, kHeight,
-				[](int, int) { return uint16_t(65535); },
-				[](int, int, int) { return uint16_t(32768); });
+				[kDx, kDy, inMatchRegion](int x, int y)
+				{
+					return inMatchRegion(x, y) ? DejudderTexture(x - kDx, y - kDy) : uint16_t(65535);
+				},
+				[kDx, kDy, inMatchRegion](int x, int y, int ch)
+				{
+					return inMatchRegion(x * 2, y) ? DejudderTexture((x - kDx / 2) * 2, y - kDy, 7 + ch) : uint16_t(32768);
+				});
 
 			DejudderGpuPlanes pa, pp, pq, pc;
 			UploadDejudderFrame(gpu, a, pa);
@@ -3875,7 +3888,7 @@ namespace VideoProcessorTest
 
 				const DejudderField cutFrame = runStep(warpCut, pc.planes);
 				Assert::IsTrue(trustAt(cutFrame, kBx, kBy) < 0.5f,
-					L"cut control: flat-different frame C must trigger cut (eff < 0.5, count = 0)");
+					L"cut control: frame C (matching at (kBx, kBy) with flat-different surround) must trigger cut and override raw=1.0 (eff < 0.5, count = 0)");
 
 				const DejudderField cutMatch1 = runStep(warpCut, pp.planes);
 				Assert::IsTrue(trustAt(cutMatch1, kBx, kBy) < 0.5f,
@@ -3893,9 +3906,14 @@ namespace VideoProcessorTest
 		}
 
 		// Red-green under opticalFlow + opticalFlowFbCheck + opticalFlowCostTrust + textureTolerance (0.25f):
-		//   (i)  CONSISTENCY_BODY fails closed (trust < 0.5, sanitized vx == 0, vy == 0, finite stored SAD) on a block
+		//   (ia) CONSISTENCY_BODY fails closed (trust < 0.5, sanitized vx == 0, vy == 0, finite stored SAD) on a block
 		//        with +Inf luma in from_half (via R32F a.luma + out-of-reach forward vector emitting finite 1e4 SAD so
-		//        only TEXTURE_TOL's extra_ = +Inf could wrongly certify good == true), while a finite sibling stays trusted (> 0.5);
+		//        only TEXTURE_TOL's extraFinite_ guard prevents extra_ = +Inf from wrongly certifying good == true),
+		//        while a finite sibling stays trusted (> 0.5);
+		//   (ib) On the same +Inf from_half input with an in-reach non-zero flow vector (fx = 4, fy = 0; bx = -4, by = 0),
+		//        OF_TO_SEARCH_BODY emits non-zero f.xy and non-finite f.z (+Inf) entering CONSISTENCY_BODY, proving
+		//        !fFinite_ sanitization fails closed (trust < 0.5, vx == 0, vy == 0, finite high fail SAD >= 100.0 in
+		//        dst.w), while the finite sibling stays trusted (> 0.5);
 		//   (ii) UploadEngineWeights CPU NaN sanitization clamps NaN flow.costWeight to 0.0f (fwd.w == 0.0f, before
 		//        CONSISTENCY_BODY's fwOk_/cwOk_ shader check runs) and keeps low-texture block (4, 4) untrusted (< 0.5)
 		//        even when TEXTURE_TOL is active and the block matches photometrically (SAD <= matchTolerance), while a
@@ -3990,7 +4008,7 @@ namespace VideoProcessorTest
 				return f.texels[(static_cast<size_t>(by) * static_cast<size_t>(f.blocksX) + static_cast<size_t>(bx)) * 4u + 2u];
 			};
 
-			// (i) +Inf in from_half at block (4, 4) under TEXTURE_TOL with out-of-reach fwd vector (finite 1e4 SAD sentinel).
+			// (i) +Inf in from_half at block (4, 4) under TEXTURE_TOL.
 			{
 				std::vector<float> aLuma(static_cast<size_t>(kTestW) * static_cast<size_t>(kTestH), 0.5f);
 				const std::vector<float> bLuma(static_cast<size_t>(kTestW) * static_cast<size_t>(kTestH), 0.5f);
@@ -4000,35 +4018,78 @@ namespace VideoProcessorTest
 				uploadFloatFrame(aLuma, a);
 				uploadFloatFrame(bLuma, b);
 
-				const int reachPx = static_cast<int>(std::ceil(DejudderPolicy::OpticalFlowReach(
-					DejudderPolicy::ScaledSearchRange(s.coarseRange, s.referenceHeight, kTestH)))) + 16;
-				Assert::IsTrue(reachPx > 0 && reachPx <= 1000, L"precondition: reachPx fits in S10.5 int16_t");
-				auto flow = makeZeroFlow();
-				for (int dy = 0; dy < 2; ++dy)
-					for (int dx = 0; dx < 2; ++dx)
-						flow->forward[(static_cast<size_t>(kBadBy * 2 + dy) * static_cast<size_t>(kGridW) + static_cast<size_t>(kBadBx * 2 + dx)) * 2u] =
-							static_cast<int16_t>(reachPx * 32);
+				const float flowReach = DejudderPolicy::OpticalFlowReach(
+					DejudderPolicy::ScaledSearchRange(s.coarseRange, s.referenceHeight, kTestH));
 
-				Dejudder::MotionWarp warp(fixture.Log(), gpu, s);
-				warp.SetExternalFlow(flow);
-				Assert::IsTrue(warp.Estimate(a.planes, b.planes), L"+Inf from_half Estimate failed");
-				pl_gpu_finish(gpu);
-				Assert::IsTrue(warp.OpticalFlowUsed(), L"external flow must drive Forward/Backward directly");
+				// (ia) Out-of-reach fwd vector emits finite 1e4 SAD sentinel so TEXTURE_TOL's extraFinite_ guard is exercised.
+				{
+					const int reachPx = static_cast<int>(std::ceil(flowReach)) + 16;
+					Assert::IsTrue(reachPx > 0 && reachPx <= 1000, L"precondition: reachPx fits in S10.5 int16_t");
+					auto flow = makeZeroFlow();
+					for (int dy = 0; dy < 2; ++dy)
+						for (int dx = 0; dx < 2; ++dx)
+							flow->forward[(static_cast<size_t>(kBadBy * 2 + dy) * static_cast<size_t>(kGridW) + static_cast<size_t>(kBadBx * 2 + dx)) * 2u] =
+								static_cast<int16_t>(reachPx * 32);
 
-				const DejudderField field = DownloadField(gpu, warp);
-				const DejudderField fwd = DownloadField(gpu, warp, warp.Forward());
-				const size_t idxF = (static_cast<size_t>(kBadBy) * static_cast<size_t>(fwd.blocksX) + static_cast<size_t>(kBadBx)) * 4u;
-				Assert::IsTrue(std::isfinite(fwd.texels[idxF + 2u]) && fwd.texels[idxF + 2u] > 9000.0f,
-					L"precondition: out-of-reach forward vector emits finite 1e4 SAD so only TEXTURE_TOL extra_=+Inf can pass");
-				Assert::IsTrue(trustAt(field, kBadBx, kBadBy) < 0.5f,
-					L"+Inf luma in from_half under TEXTURE_TOL must fail closed (trust < 0.5)");
-				const size_t idxOut = (static_cast<size_t>(kBadBy) * static_cast<size_t>(field.blocksX) + static_cast<size_t>(kBadBx)) * 4u;
-				Assert::IsTrue(field.vx(kBadBx, kBadBy) == 0.0f && field.vy(kBadBx, kBadBy) == 0.0f,
-					L"+Inf luma in from_half must emit sanitized zero vector (vx == 0.0, vy == 0.0)");
-				Assert::IsTrue(std::isfinite(field.texels[idxOut + 3u]),
-					L"+Inf luma in from_half must emit finite stored SAD in dst.w");
-				Assert::IsTrue(trustAt(field, kSibBx, kSibBy) > 0.5f,
-					L"negative control: clean finite sibling block must remain trusted (trust > 0.5)");
+					Dejudder::MotionWarp warp(fixture.Log(), gpu, s);
+					warp.SetExternalFlow(flow);
+					Assert::IsTrue(warp.Estimate(a.planes, b.planes), L"+Inf from_half Estimate failed");
+					pl_gpu_finish(gpu);
+					Assert::IsTrue(warp.OpticalFlowUsed(), L"external flow must drive Forward/Backward directly");
+
+					const DejudderField field = DownloadField(gpu, warp);
+					const DejudderField fwd = DownloadField(gpu, warp, warp.Forward());
+					const size_t idxF = (static_cast<size_t>(kBadBy) * static_cast<size_t>(fwd.blocksX) + static_cast<size_t>(kBadBx)) * 4u;
+					Assert::IsTrue(std::isfinite(fwd.texels[idxF + 2u]) && fwd.texels[idxF + 2u] > 9000.0f,
+						L"precondition: out-of-reach forward vector emits finite 1e4 SAD so only TEXTURE_TOL extra_=+Inf can pass");
+					Assert::IsTrue(trustAt(field, kBadBx, kBadBy) < 0.5f,
+						L"+Inf luma in from_half under TEXTURE_TOL must fail closed (trust < 0.5)");
+					const size_t idxOut = (static_cast<size_t>(kBadBy) * static_cast<size_t>(field.blocksX) + static_cast<size_t>(kBadBx)) * 4u;
+					Assert::IsTrue(field.vx(kBadBx, kBadBy) == 0.0f && field.vy(kBadBx, kBadBy) == 0.0f,
+						L"+Inf luma in from_half must emit sanitized zero vector (vx == 0.0, vy == 0.0)");
+					Assert::IsTrue(std::isfinite(field.texels[idxOut + 3u]),
+						L"+Inf luma in from_half must emit finite stored SAD in dst.w");
+					Assert::IsTrue(trustAt(field, kSibBx, kSibBy) > 0.5f,
+						L"negative control: clean finite sibling block must remain trusted (trust > 0.5)");
+				}
+
+				// (ib) In-reach non-zero flow vector (fx = 4, fy = 0; bx = -4, by = 0) on the same +Inf from_half input:
+				//      OF_TO_SEARCH_BODY emits non-zero f.xy and non-finite f.z (+Inf) entering CONSISTENCY_BODY,
+				//      exercising !fFinite_ sanitization (zero vector + finite high fail SAD 1e4).
+				{
+					Assert::IsTrue(flowReach > 4.0f, L"precondition: in-reach vector (4, 0) must lie strictly inside OpticalFlowReach");
+					auto flowSan = makeZeroFlow();
+					for (int dy = 0; dy < 2; ++dy)
+						for (int dx = 0; dx < 2; ++dx)
+						{
+							const size_t fIdx = (static_cast<size_t>(kBadBy * 2 + dy) * static_cast<size_t>(kGridW) + static_cast<size_t>(kBadBx * 2 + dx)) * 2u;
+							flowSan->forward[fIdx] = static_cast<int16_t>(4 * 32);
+							flowSan->forward[fIdx + 1u] = 0;
+							flowSan->backward[fIdx] = static_cast<int16_t>(-4 * 32);
+							flowSan->backward[fIdx + 1u] = 0;
+						}
+
+					Dejudder::MotionWarp warpSan(fixture.Log(), gpu, s);
+					warpSan.SetExternalFlow(flowSan);
+					Assert::IsTrue(warpSan.Estimate(a.planes, b.planes), L"+Inf from_half in-reach Estimate failed");
+					pl_gpu_finish(gpu);
+					Assert::IsTrue(warpSan.OpticalFlowUsed(), L"external flow must drive Forward/Backward directly");
+
+					const DejudderField fieldSan = DownloadField(gpu, warpSan);
+					const DejudderField fwdSan = DownloadField(gpu, warpSan, warpSan.Forward());
+					const size_t idxF = (static_cast<size_t>(kBadBy) * static_cast<size_t>(fwdSan.blocksX) + static_cast<size_t>(kBadBx)) * 4u;
+					Assert::IsTrue(std::fabs(fwdSan.vx(kBadBx, kBadBy)) > 0.5f && !std::isfinite(fwdSan.texels[idxF + 2u]),
+						L"precondition: in-reach vector with +Inf from_half emits non-zero f.xy and non-finite f.z entering CONSISTENCY_BODY");
+					Assert::IsTrue(trustAt(fieldSan, kBadBx, kBadBy) < 0.5f,
+						L"+Inf f.z with non-zero f.xy must fail closed in CONSISTENCY_BODY (trust < 0.5)");
+					const size_t idxOut = (static_cast<size_t>(kBadBy) * static_cast<size_t>(fieldSan.blocksX) + static_cast<size_t>(kBadBx)) * 4u;
+					Assert::IsTrue(fieldSan.vx(kBadBx, kBadBy) == 0.0f && fieldSan.vy(kBadBx, kBadBy) == 0.0f,
+						L"CONSISTENCY_BODY !fFinite_ sanitization must emit zero vector (vx == 0.0, vy == 0.0)");
+					Assert::IsTrue(std::isfinite(fieldSan.texels[idxOut + 3u]) && fieldSan.texels[idxOut + 3u] >= 100.0f,
+						L"CONSISTENCY_BODY !fFinite_ sanitization must emit finite high fail SAD (>= 100.0, sentinel 1e4) in dst.w");
+					Assert::IsTrue(trustAt(fieldSan, kSibBx, kSibBy) > 0.5f,
+						L"negative control: clean finite sibling block must remain trusted (trust > 0.5)");
+				}
 			}
 
 			// (ii) UploadEngineWeights CPU NaN sanitization clamps NaN flow.costWeight to 0.0f (fwd.w == 0.0f)

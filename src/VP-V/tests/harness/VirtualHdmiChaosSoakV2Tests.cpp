@@ -1932,15 +1932,18 @@ namespace VirtualHdmiChaosSoakV2Test
 				}
 			}
 			// After Repeat #1 executes, pause once and drain deterministically until the queue
-			// reaches <= opt.queueSteadyPolicy (never relying on waitQueueParked()'s 30 ms quiet
-			// window, which can exit mid-frame on slow 4K/WARP frames) so Repeat #2 is no longer
-			// blocked behind a full queue by the 60 ms feed loop. Re-anchor RunSoakLeg's clock
-			// whenever the drain actually slept so pacing stays burst-free and latency stays uninflated.
+			// reaches < opt.queueSteadyPolicy (never relying on waitQueueParked()'s 30 ms quiet
+			// window, which can exit mid-frame on slow 4K/WARP frames). CanDequeueLocked() pops at
+			// >= PrefillTargetLocked() (parked depth is queueSteadyPolicy - 1), so draining below
+			// opt.queueSteadyPolicy guarantees RunSoakLeg's immediate OnVideoFrame(vf) pushes the
+			// queue back to <= opt.queueSteadyPolicy rather than queueSteadyPolicy + 1, keeping
+			// Repeat #2 unblocked. Re-anchor RunSoakLeg's clock whenever the drain actually slept
+			// so pacing stays burst-free and latency stays uninflated.
 			if (ioState.preTotal == 1 && !ioState.preDrainPauseDone && f < mutateDeadlineFrame)
 			{
 				ioState.preDrainPauseDone = true;
 				bool drainedSlept = false;
-				for (int iter = 0; iter < 100 && h.renderer->GetFrameQueueSize() > opt.queueSteadyPolicy; ++iter)
+				for (int iter = 0; iter < 100 && opt.queueSteadyPolicy > 0 && h.renderer->GetFrameQueueSize() >= opt.queueSteadyPolicy; ++iter)
 				{
 					drainedSlept = true;
 					PumpWindowMessages();
