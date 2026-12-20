@@ -998,47 +998,220 @@ namespace DejudderDecisionTableTest
 					return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 				};
 
-				const std::string policyHostSrc = readText(consumersDir + "DejudderPolicyRunnerHost.cpp");
+				auto isIdentChar = [](char c) -> bool {
+					return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+						(c >= '0' && c <= '9') || c == '_';
+				};
+				auto skipQuotedLiteral = [&](const std::string& src, size_t i) -> size_t {
+					const char ch = src[i];
+					if (ch == 'R' && (i == 0 || !isIdentChar(src[i - 1])) &&
+						i + 1 < src.size() && src[i + 1] == '"')
+					{
+						const size_t openParen = src.find('(', i + 2);
+						if (openParen != std::string::npos)
+						{
+							const std::string rawDelim = src.substr(i + 2, openParen - (i + 2));
+							bool validDelim = rawDelim.size() <= 16u;
+							for (char dc : rawDelim)
+							{
+								if (dc == ' ' || dc == '\t' || dc == '\r' || dc == '\n' ||
+									dc == '\v' || dc == '\f' || dc == '\\' || dc == ')')
+								{
+									validDelim = false;
+									break;
+								}
+							}
+							if (validDelim)
+							{
+								const std::string closeDelim = ")" + rawDelim + "\"";
+								const size_t closePos = src.find(closeDelim, openParen + 1);
+								if (closePos != std::string::npos)
+									return closePos + closeDelim.size() - 1;
+							}
+						}
+					}
+					if (ch == '"' || ch == '\'')
+					{
+						const char quote = ch;
+						for (size_t j = i + 1; j < src.size(); ++j)
+						{
+							if (src[j] == '\\' && j + 1 < src.size())
+								++j;
+							else if (src[j] == quote)
+								return j;
+						}
+						return src.size() - 1;
+					}
+					return std::string::npos;
+				};
+				auto stripComments = [&](const std::string& src) -> std::string {
+					std::string out;
+					out.reserve(src.size());
+					auto pushSpace = [&]() {
+						if (out.empty() || out.back() != ' ')
+							out.push_back(' ');
+					};
+					for (size_t i = 0; i < src.size(); ++i)
+					{
+						const size_t litEnd = skipQuotedLiteral(src, i);
+						if (litEnd != std::string::npos)
+						{
+							out.append(src, i, litEnd - i + 1);
+							i = litEnd;
+							continue;
+						}
+						const char ch = src[i];
+						if (i + 1 < src.size() && ch == '/' && src[i + 1] == '/')
+						{
+							i += 2;
+							while (i < src.size())
+							{
+								if (src[i] == '\n')
+								{
+									const size_t prev = (i > 0 && src[i - 1] == '\r') ? i - 1 : i;
+									if (prev == 0 || src[prev - 1] != '\\')
+										break;
+								}
+								++i;
+							}
+							pushSpace();
+							continue;
+						}
+						if (i + 1 < src.size() && ch == '/' && src[i + 1] == '*')
+						{
+							i += 2;
+							while (i + 1 < src.size() && !(src[i] == '*' && src[i + 1] == '/')) ++i;
+							if (i + 1 < src.size()) ++i;
+							else i = src.size();
+							pushSpace();
+							continue;
+						}
+						if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f')
+							pushSpace();
+						else
+							out.push_back(ch);
+					}
+					return out;
+				};
+				auto findMatching = [&](const std::string& src, size_t openPos, char openCh, char closeCh) -> size_t {
+					if (openPos == std::string::npos || openPos >= src.size() || src[openPos] != openCh)
+						return std::string::npos;
+					int depth = 0;
+					for (size_t i = openPos; i < src.size(); ++i)
+					{
+						const size_t litEnd = skipQuotedLiteral(src, i);
+						if (litEnd != std::string::npos)
+						{
+							i = litEnd;
+							continue;
+						}
+						if (src[i] == openCh) ++depth;
+						else if (src[i] == closeCh && --depth == 0) return i;
+					}
+					return std::string::npos;
+				};
+				auto splitCallArgs = [&](const std::string& src, size_t openParen, size_t closeParen) -> std::vector<std::string> {
+					std::vector<std::string> args;
+					int parenDepth = 0;
+					int braceDepth = 0;
+					int bracketDepth = 0;
+					size_t start = openParen + 1;
+					auto pushTrimmed = [&](size_t from, size_t to) {
+						while (from < to && src[from] == ' ') ++from;
+						while (to > from && src[to - 1] == ' ') --to;
+						args.push_back(src.substr(from, to - from));
+					};
+					for (size_t i = openParen + 1; i < closeParen; ++i)
+					{
+						const size_t litEnd = skipQuotedLiteral(src, i);
+						if (litEnd != std::string::npos)
+						{
+							i = litEnd;
+							continue;
+						}
+						const char ch = src[i];
+						if (ch == '(') ++parenDepth;
+						else if (ch == ')') --parenDepth;
+						else if (ch == '{') ++braceDepth;
+						else if (ch == '}') --braceDepth;
+						else if (ch == '[') ++bracketDepth;
+						else if (ch == ']') --bracketDepth;
+						else if (ch == ',' && parenDepth == 0 && braceDepth == 0 && bracketDepth == 0)
+						{
+							pushTrimmed(start, i);
+							start = i + 1;
+						}
+					}
+					if (start < closeParen || !args.empty())
+						pushTrimmed(start, closeParen);
+					return args;
+				};
+
+				const std::string policyHostSrc = stripComments(readText(consumersDir + "DejudderPolicyRunnerHost.cpp"));
 				const size_t policyAt = policyHostSrc.find("void VpvHostAccess::ImplState::RunDejudderPolicy(");
 				Assert::IsTrue(policyAt != std::string::npos, L"RunDejudderPolicy definition must exist in DejudderPolicyRunnerHost.cpp");
 				const size_t policyEnd = policyHostSrc.find("void VpvHostAccess::ImplFn::LogInterpolationDecision(", policyAt);
 				Assert::IsTrue(policyEnd != std::string::npos, L"LogInterpolationDecision boundary must exist after RunDejudderPolicy");
 				const std::string policyBody = policyHostSrc.substr(policyAt, policyEnd - policyAt);
-				Assert::IsTrue(policyBody.find("else if (laneAheadPending && !renderedWarpEligible)") != std::string::npos &&
-					policyBody.find("vectorEngine.DiscardLaneAheadAtRender(VpMotion::LaneAhead::DiscardCause::PictureChanged);") != std::string::npos,
+				const std::string discardIfHeader = "else if (laneAheadPending && !renderedWarpEligible)";
+				const size_t discardIfAt = policyBody.find(discardIfHeader);
+				Assert::IsTrue(discardIfAt != std::string::npos,
+					L"GAP-18: RunDejudderPolicy must branch on else if (laneAheadPending && !renderedWarpEligible)");
+				size_t discardOpen = discardIfAt + discardIfHeader.size();
+				while (discardOpen < policyBody.size() && policyBody[discardOpen] == ' ') ++discardOpen;
+				const size_t discardClose = findMatching(policyBody, discardOpen, '{', '}');
+				Assert::IsTrue(discardClose != std::string::npos,
+					L"GAP-18: else if (laneAheadPending && !renderedWarpEligible) block must close cleanly");
+				const std::string discardBlock = policyBody.substr(discardOpen, discardClose - discardOpen + 1);
+				Assert::IsTrue(
+					discardBlock.find("vectorEngine.DiscardLaneAheadAtRender(VpMotion::LaneAhead::DiscardCause::PictureChanged);") != std::string::npos,
 					L"GAP-18: RunDejudderPolicy must discard pending lane-ahead pair with DiscardCause::PictureChanged when !renderedWarpEligible");
 				const size_t commitAt = policyBody.find("VpMotion::CommitEstimateResult(");
 				Assert::IsTrue(commitAt != std::string::npos,
 					L"GAP-18: RunDejudderPolicy must commit estimate results through VpMotion::CommitEstimateResult");
 				const size_t commitOpen = policyBody.find('(', commitAt);
-				int commitDepth = 0;
-				size_t commitClose = std::string::npos;
-				for (size_t i = commitOpen; commitOpen != std::string::npos && i < policyBody.size(); ++i)
-				{
-					if (policyBody[i] == '(') ++commitDepth;
-					else if (policyBody[i] == ')' && --commitDepth == 0) { commitClose = i; break; }
-				}
+				const size_t commitClose = findMatching(policyBody, commitOpen, '(', ')');
 				Assert::IsTrue(commitClose != std::string::npos,
 					L"GAP-18: VpMotion::CommitEstimateResult call must close cleanly inside RunDejudderPolicy");
-				const std::string commitCall = policyBody.substr(commitAt, commitClose - commitAt + 1);
-				Assert::IsTrue(commitCall.find("motionValidity") != std::string::npos &&
-					commitCall.find("usedEstimateEpoch") != std::string::npos,
-					L"GAP-18: RunDejudderPolicy must pass motionValidity and usedEstimateEpoch to VpMotion::CommitEstimateResult");
+				const std::vector<std::string> commitArgs = splitCallArgs(policyBody, commitOpen, commitClose);
+				Assert::IsTrue(commitArgs.size() == 7u &&
+					commitArgs[0] == "motionValidity" &&
+					commitArgs[1] == "usedEstimateEpoch" &&
+					commitArgs[2] == "analysisEstimate" &&
+					commitArgs[3] == "vectorEngine.WorkCounters().analysisEstimates" &&
+					commitArgs[4] == "sourceSequence" &&
+					commitArgs[5] == "dejudderEstimatedSequence" &&
+					commitArgs[6] == "dejudderEstimatedEpoch",
+					L"GAP-18: RunDejudderPolicy must pass motionValidity, usedEstimateEpoch, analysisEstimate, vectorEngine.WorkCounters().analysisEstimates, sourceSequence, dejudderEstimatedSequence, and dejudderEstimatedEpoch to VpMotion::CommitEstimateResult");
 
-				const std::string phaseSrc = readText(consumersDir + "PhaseTimeline.inl");
+				const std::string phaseSrc = stripComments(readText(consumersDir + "PhaseTimeline.inl"));
 				const size_t phaseAt = phaseSrc.find("bool VpvHostAccess::ImplFn::RunVpPhaseInterpolation(");
 				Assert::IsTrue(phaseAt != std::string::npos, L"RunVpPhaseInterpolation definition must exist in PhaseTimeline.inl");
 				const size_t nextFn = phaseSrc.find("double VpvHostAccess::ImplState::TimelineDisplayHz()", phaseAt);
 				Assert::IsTrue(nextFn != std::string::npos, L"TimelineDisplayHz boundary must exist after RunVpPhaseInterpolation");
 				const std::string phaseBody = phaseSrc.substr(phaseAt, nextFn - phaseAt);
-				const size_t sanitizeAt = phaseBody.find("VpMotion::SanitizedFrameDtSec(self.dejudderSourceHz)");
+				const std::string sanitizeStmt = "const double dtSec = VpMotion::SanitizedFrameDtSec(self.dejudderSourceHz);";
+				const size_t sanitizeAt = phaseBody.find(sanitizeStmt);
 				const size_t drainAt = phaseBody.find("self.fastObjectsHost.DrainReadyForFrame(");
 				Assert::IsTrue(sanitizeAt != std::string::npos,
-					L"GAP-18: RunVpPhaseInterpolation must sanitize self.dejudderSourceHz via VpMotion::SanitizedFrameDtSec");
-				Assert::IsTrue(drainAt != std::string::npos &&
-					sanitizeAt < drainAt &&
-					phaseBody.find("self.dejudderExtras.vpPhaseSeqA", drainAt) != std::string::npos,
-					L"GAP-18: RunVpPhaseInterpolation must sanitize dtSec before DrainReadyForFrame for vpPhaseSeqA");
+					L"GAP-18: RunVpPhaseInterpolation must assign const double dtSec = VpMotion::SanitizedFrameDtSec(self.dejudderSourceHz);");
+				Assert::IsTrue(drainAt != std::string::npos && sanitizeAt < drainAt,
+					L"GAP-18: RunVpPhaseInterpolation must sanitize dtSec before calling DrainReadyForFrame");
+				const size_t sanitizeEnd = sanitizeAt + sanitizeStmt.size();
+				const std::string betweenSanitizeAndDrain = phaseBody.substr(sanitizeEnd, drainAt - sanitizeEnd);
+				Assert::IsTrue(
+					betweenSanitizeAndDrain.find('}') == std::string::npos &&
+					betweenSanitizeAndDrain.find("dtSec") == std::string::npos,
+					L"GAP-18: sanitized dtSec must stay in scope and unshadowed until DrainReadyForFrame");
+				const size_t drainOpen = phaseBody.find('(', drainAt);
+				const size_t drainClose = findMatching(phaseBody, drainOpen, '(', ')');
+				Assert::IsTrue(drainClose != std::string::npos,
+					L"GAP-18: self.fastObjectsHost.DrainReadyForFrame call must close cleanly inside RunVpPhaseInterpolation");
+				const std::vector<std::string> drainArgs = splitCallArgs(phaseBody, drainOpen, drainClose);
+				Assert::IsTrue(drainArgs.size() == 4u &&
+					drainArgs[2] == "self.dejudderExtras.vpPhaseSeqA" &&
+					drainArgs[3] == "dtSec",
+					L"GAP-18: RunVpPhaseInterpolation must pass self.dejudderExtras.vpPhaseSeqA and sanitized dtSec to DrainReadyForFrame");
 			}
 
 			// 4. Behavioral runtime tests of the shared production helpers called by RunDejudderPolicy & RunVpPhaseInterpolation.

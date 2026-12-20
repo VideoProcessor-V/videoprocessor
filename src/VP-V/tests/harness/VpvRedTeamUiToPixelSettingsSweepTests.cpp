@@ -3429,31 +3429,36 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						", sd8 max=" + std::to_string(sd8VsOff.maxAbsCode) + " meanAbs=" + std::to_string(sd8VsOff.meanAbsDelta) + ")").c_str());
 
 				// Grain Separation live sweep (`off` vs `minimal` -> `lean` -> `full` + `grain_sep_repeat_gate: off` fallback).
-				// Drive built-in 2x hybrid adaptive_upscale (320x180 -> 640x360, adaptive_motion: off, upscale_safe: hermite)
+				// Drive built-in 2x hybrid adaptive_upscale (320x180 -> 640x360, adaptive_motion: off, production
+				// defaults upscale_sharp: lanczos3 / upscale_safe: catmull_rom / upscale_sharp_antiring: 0.5)
 				// so AdaptiveDownscaleStage::ReadGrain acquires kP10gGrainLevel (AcquireForm::Gpu) on every frame
 				// without depending on external SSimDownscaler.glsl!
 				// Use darkEdgeY = 0 in BuildGrainAndEdgeFrameP010 and keep only a single 16-row top dark strip y in [0..16)
 				// (block row by=0, bin 0, excluded by zero-energy NLF rule) for the slot marker so midtone NLF_s(bin 3)
 				// and the 5x5 block minimum are never collapsed by dark bands straddling active rows.
-				// Overlay a persistent static HF texture (40 * sin(1.2x) * cos(1.2y)) alongside sigmaY = 16.0 white noise
-				// strictly within limited P010 [64..940] so single-frame Unit-4 overestimates N_unit4 (~682, sqrt~6.5 8-bit)
-				// while temporal L1/L2 cancels the static HF term (I/N_unit4 ~0.36 >= 0.25 skipEnergyFrac, N_b ~216, sqrt~3.7 8-bit).
+				// Overlay a persistent static HF texture (11.5 * sin(2.2x) * cos(2.2y)) alongside sigmaY = 4.5 white noise
+				// strictly within limited P010 [64..940]. Using the true HybridBlend::GrainBlockTerm scale
+				// GrainLevelEnergyScale(255/1023) * gslope(BT.1886 at Y=420) = 0.8894 * 1.0052 = 0.8941 against
+				// [grain_lo=2.0, grain_hi=8.0] (active N in [5.0, 80.1]), w = 2.2 rad/px sits at the peak of
+				// |H_L3(w) - H_CR(w)| = 0.1672 (vs 0.0518 at w = 1.2) while keeping BOTH single-frame Unit-4
+				// (N_unit4 ~55.7, e ~6.68, g ~0.475) and temporal L1/L2 (N_b ~19.0, e ~3.90, g ~0.858, dg ~0.383,
+				// 652/800 = 81.5% regions above skipEnergyFrac = 0.25) strictly unsaturated inside [2.0, 8.0].
 				const int gsSrcW = 320, gsSrcH = 180;
 				const int gsMarkerBandH = 16;
 				std::vector<std::vector<BYTE>> grainSeq;
 				for (int i = 0; i < 8; ++i)
 				{
-					std::vector<BYTE> gf = BuildGrainAndEdgeFrameP010(gsSrcW, gsSrcH, 0x7700ULL + static_cast<uint64_t>(i), 16.0, 2.0, 420, 0);
+					std::vector<BYTE> gf = BuildGrainAndEdgeFrameP010(gsSrcW, gsSrcH, 0x7700ULL + static_cast<uint64_t>(i), 4.5, 2.0, 420, 0);
 					// Overlay deterministic persistent static HF texture strictly inside limited P010 [64..940] on active rows.
 					const uint16_t* const yPlane = reinterpret_cast<const uint16_t*>(gf.data());
 					for (int y = gsMarkerBandH; y < gsSrcH; ++y)
 					{
-						const double cy = std::cos(1.2 * static_cast<double>(y));
+						const double cy = std::cos(2.2 * static_cast<double>(y));
 						for (int x = 0; x < gsSrcW; ++x)
 						{
 							const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(gsSrcW) + static_cast<size_t>(x);
 							const int baseCode = static_cast<int>(yPlane[idx] >> 6);
-							const double hfTex = 40.0 * std::sin(1.2 * static_cast<double>(x)) * cy;
+							const double hfTex = 11.5 * std::sin(2.2 * static_cast<double>(x)) * cy;
 							SetP010Y(gf, gsSrcW, x, y, ClampIntRange(static_cast<int>(std::llround(static_cast<double>(baseCode) + hfTex)), 64, 940));
 						}
 					}
@@ -3498,7 +3503,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				{
 					const std::string inCfg = std::string("grain_separation: ") + gsMode +
 						"\ngrain_sep_repeat_gate: " + (repeatGateAuto ? "auto\n" : "off\n") +
-						"adaptive_upscale: on\nadaptive_motion: off\nupscale_safe: hermite\n";
+						"adaptive_upscale: on\nadaptive_motion: off\n";
 					SoakLegOptions opt;
 					opt.name = tag;
 					opt.useSections = true;
@@ -3597,8 +3602,13 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				Assert::IsTrue(vpGsFull.grainSeparation.text.find("grain separation: full (8+") == 0,
 					SweepWide("grain_separation: full must publish exact full (8+N) tier status, got: '" +
 						vpGsFull.grainSeparation.text + "'").c_str());
-				Assert::IsTrue(vpGsGateOff.grainSeparation.text.find("grain separation: lean (") == 0,
-					SweepWide("grain_separation: lean must publish exact lean tier status, got: '" +
+				// Pin exact lean (6+2) for opt.queueCapacity = 14 / queueSteadyPolicy = 5 / queueDelayBudgetMs = 120:
+				// at 23.976 Hz (period 41.71 ms), DelayBudget fixed costs >= 8.0 + 41.71 = 49.71 ms leaves <= 70.29 ms < 2 * 41.71 ms,
+				// so hold stays inactive, steady target = 5, queueAheadCapacity = target - 1 = 4 >= 2 (LvrHostIngressAndQueue.cpp:909-913),
+				// and ResolveWindow(Lean, 4, false) yields 6+2 deterministically (repeatGate does not alter back/ahead).
+				// Note: full keeps prefix "full (8+" because ahead = min(4, queueAhead) varies if early frame-rate measurement engages hold.
+				Assert::IsTrue(vpGsGateOff.grainSeparation.text.find("grain separation: lean (6+2)") == 0,
+					SweepWide("grain_separation: lean must publish exact lean (6+2) tier status, got: '" +
 						vpGsGateOff.grainSeparation.text + "'").c_str());
 				Assert::AreNotEqual(vpGsMin.grainSeparation.text, vpGsFull.grainSeparation.text,
 					L"grain_separation: minimal and full must report distinct tier status lines");
@@ -3611,9 +3621,16 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				const DiffMetrics gsMinVsOff = MeasureMaxAbsAndMeanDiff(gsImgMin, gsImgOff, gsRoi);
 				const DiffMetrics gsFullVsOff = MeasureMaxAbsAndMeanDiff(gsImgFull, gsImgOff, gsRoi);
 				const DiffMetrics gsGateOffVsOff = MeasureMaxAbsAndMeanDiff(gsImgGateOff, gsImgOff, gsRoi);
-				Assert::IsTrue(gsMinVsOff.maxAbsCode >= 1.0 && gsMinVsOff.meanAbsDelta >= 0.10 &&
-					gsFullVsOff.maxAbsCode >= 1.0 && gsFullVsOff.meanAbsDelta >= 0.10 &&
-					gsGateOffVsOff.maxAbsCode >= 1.0 && gsGateOffVsOff.meanAbsDelta >= 0.10,
+				// Analytic 10-bit quantization floor (1/8 LSB = 0.125 code; strictly tighter than 0.10) for 2x hybrid
+				// adaptive_upscale under production defaults (lanczos3 vs catmull_rom, antiring = 0.5, wBase = 1.0, motion = off):
+				// with sigmaY = 4.5 and 11.5*sin(2.2x)*cos(2.2y) (1D |H_L3(2.2)-H_CR(2.2)| = 0.1672), full 2D GrainSplit+L1+upscale
+				// simulation (gscale = 0.8941, N_unit4 ~55.7 -> g ~0.475, N_b ~19.0 -> g ~0.858, dg ~0.383, 81.5% regions kept,
+				// Sobel edge mask (1-e), cleared by=0 row zeroing by=0..2 via 5x5 min) predicts meanAbsDelta ~0.405 full-range
+				// 10-bit codes (max ~2.26; even at 0.5*dg: meanAbsDelta ~0.202, max ~1.13).
+				constexpr double kGrainSepMinMeanAbsCodes10 = 1.0 / 8.0;
+				Assert::IsTrue(gsMinVsOff.maxAbsCode >= 1.0 && gsMinVsOff.meanAbsDelta >= kGrainSepMinMeanAbsCodes10 &&
+					gsFullVsOff.maxAbsCode >= 1.0 && gsFullVsOff.meanAbsDelta >= kGrainSepMinMeanAbsCodes10 &&
+					gsGateOffVsOff.maxAbsCode >= 1.0 && gsGateOffVsOff.meanAbsDelta >= kGrainSepMinMeanAbsCodes10,
 					SweepWide("Live grain_separation tiers must strongly modulate 2x hybrid adaptive_upscale pixels vs off "
 						"(min max=" + std::to_string(gsMinVsOff.maxAbsCode) + " meanAbs=" + std::to_string(gsMinVsOff.meanAbsDelta) +
 						", full max=" + std::to_string(gsFullVsOff.maxAbsCode) + " meanAbs=" + std::to_string(gsFullVsOff.meanAbsDelta) +

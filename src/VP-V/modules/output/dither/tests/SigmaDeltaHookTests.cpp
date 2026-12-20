@@ -5356,8 +5356,8 @@ if (g.y == 0 && g.x < DN_N) {
 			const std::vector<std::vector<int>> out = fixture.RenderSequence(hooks[0], width, height, 3,
 				[qnan, pinf, ninf](int frame, int x, int) -> double
 				{
-					// Frame 0 poisons x < 28; frames 1 and 2 feed finite 100.3 everywhere to prove zero
-					// RESID/PREV poison carry-over and clean recovery (100 then 101).
+					// Frame 0 poisons x < 28 (no RESID/PREV carry-over: motion gate resets frame 1 -> 100 then 101);
+					// x >= 28 stays finite 100.3 (carries +0.3 then -0.4 -> 101 then 100; Temporal sigma-delta.glsl:567,730-732).
 					if (frame == 0)
 					{
 						if (x < 6) return qnan;

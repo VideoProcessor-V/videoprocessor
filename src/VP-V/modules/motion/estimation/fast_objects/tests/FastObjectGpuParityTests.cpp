@@ -159,7 +159,11 @@ namespace VideoProcessorTest
 				}
 				else
 				{
-					slot->hardware.reason = "D3D11 hardware device unavailable: " + devName;
+					char hrBuf[32] = {};
+					std::snprintf(hrBuf, sizeof(hrBuf), "0x%08lX", static_cast<unsigned long>(hr));
+					slot->hardware.reason = "D3D11 hardware device unavailable: "
+						+ (devName.empty() ? std::string("<unknown>") : devName)
+						+ " (hr=" + hrBuf + ")";
 				}
 				slot->hardwareInitialized = true;
 			}
@@ -192,7 +196,11 @@ namespace VideoProcessorTest
 					}
 					else
 					{
-						slot->warp.reason = "D3D11 WARP CS 5.0 device unavailable";
+						char hrBuf[32] = {};
+						std::snprintf(hrBuf, sizeof(hrBuf), "0x%08lX", static_cast<unsigned long>(hr));
+						slot->warp.reason = "D3D11 WARP CS 5.0 device unavailable: "
+							+ (devName.empty() ? std::string("<unknown>") : devName)
+							+ " (hr=" + hrBuf + ")";
 					}
 				}
 				slot->warpInitialized = true;

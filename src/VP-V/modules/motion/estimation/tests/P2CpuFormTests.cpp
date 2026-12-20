@@ -2641,7 +2641,8 @@ namespace VideoProcessorTest
 				recMock.Reset();
 				Assert::IsTrue(AcquireOrFillPairGlobalGpu(&naiveMemo, 21, nullptr, gatedIn, ctx, naiveRec, naiveOutcome, naiveFb, naiveErr),
 					L"negative control call 1: unbound stub falls through once");
-				Assert::IsFalse(naiveMemo.Decisions().empty(),
+				const size_t decisionsAfterCall1 = naiveMemo.Decisions().size();
+				Assert::IsTrue(decisionsAfterCall1 > 0,
 					L"negative control: unbound stub GPU fill pollutes naiveMemo.Decisions()");
 				Assert::IsFalse(naiveMemo.LastCause(kP7CameraFit).empty());
 
@@ -2651,8 +2652,22 @@ namespace VideoProcessorTest
 				Assert::IsFalse(naiveFb.engaged);
 				Assert::AreEqual(std::string("motion.pair_global_unavailable"), naiveFb.id);
 				Assert::AreEqual(size_t(4), recMock.calls.size());
-				Assert::IsFalse(naiveMemo.Decisions().empty(),
-					L"negative control call 2: cached decline keeps polluting naiveMemo.Decisions()");
+				// Decisions() builds one entry per unit in lastCause_, so call 2 overwrites kP7CameraFit (same size, still polluted).
+				const std::vector<FallbackCatalog::Decision> decisionsAfterCall2 = naiveMemo.Decisions();
+				Assert::IsFalse(decisionsAfterCall2.empty(),
+					L"negative control call 2: cached decline remains in naiveMemo.Decisions()");
+				Assert::AreEqual(decisionsAfterCall1, decisionsAfterCall2.size(),
+					L"negative control call 2: Decisions() holds one entry per unit in lastCause_ (overwrites kP7CameraFit rather than growing)");
+				const std::string expectedP7DecisionId =
+					std::string(SkeletonMemo::kFallbackPrefix) + "product " + std::to_string(kP7CameraFit);
+				bool sawP7Decision = false;
+				for (const FallbackCatalog::Decision& d : decisionsAfterCall2)
+				{
+					if (d.id == expectedP7DecisionId && d.engaged && Has(d.reason, "pair global: gpu provider absent"))
+						sawP7Decision = true;
+				}
+				Assert::IsTrue(sawP7Decision,
+					L"negative control call 2: Decisions() must contain engaged kP7CameraFit entry with 'pair global: gpu provider absent'");
 				Assert::IsFalse(naiveMemo.LastCause(kP7CameraFit).empty());
 				Assert::IsTrue(Has(naiveMemo.LastCause(kP7CameraFit), "pair global: gpu provider absent"),
 					L"negative control call 2: cached Entry::Declined preserves declineReason (31d393b57)");

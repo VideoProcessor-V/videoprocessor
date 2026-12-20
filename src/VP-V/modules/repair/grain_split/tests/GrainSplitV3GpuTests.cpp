@@ -1592,7 +1592,7 @@ public:
 		using GrainSplit::Gpu::StatsPath;
 		using GrainSplit::Gpu::StatsVariant;
 		GpuDevice dev;
-		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		Assert::IsTrue(dev.Create(true), L"Could not create the libplacebo WARP test device");
 		pl_gpu gpu = dev.Gpu();
 		const int B = RegionEvidence::BlockSizeFor(2160);
 		const double scale = double(B) / 16.0;
@@ -1792,7 +1792,7 @@ public:
 		// Phase 1: first WARP device (negative controls, mid-step Release(nullptr), and handle-forgetting verification).
 		{
 			GpuDevice dev1;
-			Assert::IsTrue(dev1.Create(), L"Could not create first libplacebo WARP test device");
+			Assert::IsTrue(dev1.Create(true), L"Could not create first libplacebo WARP test device");
 			pl_gpu gpu1 = dev1.Gpu();
 			TexGuard tex1{ gpu1, UploadLuma(gpu1, y) };
 			Assert::IsNotNull(tex1.tex, L"upload plane on dev1");
@@ -1937,7 +1937,7 @@ public:
 		// Phase 2: create a brand-new WARP device and reuse the SAME Splitter instance across all 9 texture slots.
 		{
 			GpuDevice dev2;
-			Assert::IsTrue(dev2.Create(), L"Could not create second libplacebo WARP test device");
+			Assert::IsTrue(dev2.Create(true), L"Could not create second libplacebo WARP test device");
 			pl_gpu gpu2 = dev2.Gpu();
 			SplitterGuard splitterGuard{ gpu2, &splitter };
 			TexGuard tex2{ gpu2, UploadLuma(gpu2, y) };
@@ -2011,7 +2011,7 @@ public:
 		using namespace GrainSplitV3GpuTestsNs;
 
 		GpuDevice dev;
-		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo WARP test device");
+		Assert::IsTrue(dev.Create(true), L"Could not create the libplacebo WARP test device");
 		pl_gpu gpu = dev.Gpu();
 
 		const int w = 64, h = 64, B = 16;

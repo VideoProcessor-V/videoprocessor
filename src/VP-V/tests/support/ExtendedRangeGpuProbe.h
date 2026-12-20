@@ -488,7 +488,10 @@ namespace ExtendedRangeGpuProbe
 	// The device parameters for the GPU tests: by default (or with
 	// VP_TEST_GPU=hardware) the adapter matching VP_TEST_ADAPTER or the NVIDIA discrete adapter when there is one,
 	// else Windows' default hardware adapter (allow_software stays false so hardware runs never silently fall back
-	// to WARP). With VP_TEST_GPU=warp or VP_TEST_GPU=software, selects WARP explicitly. `name` says which.
+	// to WARP). When VP_TEST_ADAPTER is explicitly set and matches no hardware adapter (or CreateDXGIFactory1 fails),
+	// returns fail-closed parameters (non-null sentinel adapter_luid and inverted min/max feature levels) so
+	// pl_d3d11_create fails without falling back to the default adapter or WARP, even if `name` is null or ignored.
+	// With VP_TEST_GPU=warp or VP_TEST_GPU=software, selects WARP explicitly. `name` says which.
 	inline pl_d3d11_params TestDeviceParams(std::string* name = nullptr)
 	{
 		pl_d3d11_params params{};
@@ -511,9 +514,16 @@ namespace ExtendedRangeGpuProbe
 			if (name && !selectedName.empty())
 				*name = selectedName;
 		}
-		else if (!filter.empty() && name)
+		else if (!filter.empty())
 		{
-			*name = selectedName.empty() ? ("VP_TEST_ADAPTER='" + filter + "' matched no hardware adapter") : selectedName;
+			// Fail closed inside pl_d3d11_create: non-null sentinel LUID (so callers never read {0,0} as
+			// "default adapter"), plus max_feature_level < min_feature_level so get_feature_levels() returns 0
+			// and create_device() aborts before D3D11CreateDevice (bypassing both default-hardware and WARP fallbacks).
+			params.adapter_luid = { static_cast<DWORD>(0xFFFFFFFFu), static_cast<LONG>(0x7FFFFFFF) };
+			params.min_feature_level = D3D_FEATURE_LEVEL_12_1;
+			params.max_feature_level = D3D_FEATURE_LEVEL_9_1;
+			if (name)
+				*name = selectedName.empty() ? ("VP_TEST_ADAPTER='" + filter + "' matched no hardware adapter") : selectedName;
 		}
 		return params;
 	}

@@ -51,13 +51,23 @@ namespace GrainUnitGpuTestsNs
 			if (d3d11) pl_d3d11_destroy(&d3d11);
 			if (log) pl_log_destroy(&log);
 		}
-		bool Create()
+		bool Create(bool forceWarp = false)
 		{
 			pl_log_params lp{};
 			lp.log_level = PL_LOG_ERR;
 			log = pl_log_create(PL_API_VER, &lp);
 			std::string name;
-			const pl_d3d11_params params = ExtendedRangeGpuProbe::TestDeviceParams(&name);
+			pl_d3d11_params params{};
+			if (forceWarp)
+			{
+				params.force_software = true;
+				params.allow_software = true;
+				name = "WARP (software, explicit)";
+			}
+			else
+			{
+				params = ExtendedRangeGpuProbe::TestDeviceParams(&name);
+			}
 			Logger::WriteMessage(("grain unit GPU tests on: " + name).c_str());
 			d3d11 = pl_d3d11_create(log, &params);
 			if (!d3d11) return false;
@@ -484,7 +494,7 @@ namespace GrainUnitGpuTestsNs
 		TEST_METHOD(GrainUnitLaneAndRenderInstancesAreBitIdentical)
 		{
 			GpuDevice dev;
-			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+			Assert::IsTrue(dev.Create(true), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = dev.Gpu();
 			TexGuard planeGuard(gpu, UploadR16(gpu, MakeCodes(kW, kH, 23u), kW, kH, 64.0));
 			pl_tex plane = planeGuard.tex;
@@ -738,7 +748,7 @@ namespace GrainUnitGpuTestsNs
 		TEST_METHOD(GrainUnitContextEntryEqualsCompute)
 		{
 			GpuDevice dev;
-			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+			Assert::IsTrue(dev.Create(true), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = dev.Gpu();
 			TexGuard planeGuard(gpu, UploadR16(gpu, MakeCodes(kW, kH, 23u), kW, kH, 64.0));
 			pl_tex plane = planeGuard.tex;
@@ -1340,7 +1350,7 @@ namespace GrainUnitGpuTestsNs
 		TEST_METHOD(GrainChromaVariantSpotHoldsOnlyTheOutputs)
 		{
 			GpuDevice dev;
-			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
+			Assert::IsTrue(dev.Create(true), L"Could not create libplacebo WARP test device");
 			pl_gpu gpu = dev.Gpu();
 
 			const int w = 256, h = 144, cw = 128, ch = 72;
@@ -1663,7 +1673,7 @@ namespace GrainUnitGpuTestsNs
 			};
 
 			GpuDevice dev;
-			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+			Assert::IsTrue(dev.Create(true), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = dev.Gpu();
 
 			constexpr int w = 256, h = 144, B = 16;

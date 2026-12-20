@@ -921,33 +921,71 @@ namespace Tests
 			}
 			Assert::IsFalse(std::regex_search(code, std::regex(R"(\binverse\s*\(\s*toXyz\s*\))")),
 				L"vp_cam16_appearance.glsl must not invert toXyz per pixel");
+			auto findClosingBrace = [](const std::string& src, size_t openBrace) -> size_t {
+				if (openBrace == std::string::npos || openBrace >= src.size() || src[openBrace] != '{')
+					return std::string::npos;
+				int depth = 0;
+				for (size_t i = openBrace; i < src.size(); ++i)
+				{
+					if (src[i] == '{') ++depth;
+					else if (src[i] == '}' && --depth == 0) return i;
+				}
+				return std::string::npos;
+			};
 			std::smatch oorMatch;
 			const std::regex oorRx(R"(if\s*\(\s*ap_out_of_range\s*\(\s*outLin\s*\)\s*\)\s*\{)");
 			Assert::IsTrue(std::regex_search(code, oorMatch, oorRx),
 				L"vp_cam16_appearance.glsl must contain if (ap_out_of_range(outLin)) { ... }");
 			const size_t oorOpen = static_cast<size_t>(oorMatch.position() + oorMatch.length() - 1);
-			int oorDepth = 0;
-			size_t oorClose = std::string::npos;
-			for (size_t i = oorOpen; i < code.size(); ++i)
-			{
-				if (code[i] == '{') ++oorDepth;
-				else if (code[i] == '}' && --oorDepth == 0) { oorClose = i; break; }
-			}
+			const size_t oorClose = findClosingBrace(code, oorOpen);
 			Assert::IsTrue(oorClose != std::string::npos,
 				L"if (ap_out_of_range(outLin)) block must close cleanly");
 			const std::string oorBody = code.substr(oorOpen, oorClose - oorOpen + 1);
-			Assert::IsTrue(std::regex_search(oorBody,
-				std::regex(R"(for\s*\(\s*int\s+i\s*=\s*0\s*;\s*i\s*<\s*6\s*;\s*(?:\+\+i|i\+\+|i\s*\+=\s*1)\s*\))")),
+			std::smatch forMatch;
+			Assert::IsTrue(std::regex_search(oorBody, forMatch,
+				std::regex(R"(\bfor\s*\(\s*int\s+i\s*=\s*0\s*;\s*i\s*<\s*6\s*;\s*(?:\+\+i|i\+\+|i\s*\+=\s*1)\s*\)\s*\{)")),
 				L"gamut compression must use a bounded 6-step for loop inside if (ap_out_of_range(outLin))");
-			Assert::IsTrue(std::regex_search(oorBody,
-				std::regex(R"(0\.5\s*\*\s*\(\s*lo\s*\+\s*hi\s*\)|\(\s*lo\s*\+\s*hi\s*\)\s*\*\s*0\.5)")),
-				L"6-step bisection loop must compute midpoint of [lo, hi]");
-			Assert::IsTrue(std::regex_search(oorBody,
-				std::regex(R"(ap_out_of_range\s*\(\s*fromXyz\s*\*\s*ap_inverse\s*\(\s*jmh\.x\s*,\s*mid\s*,\s*jmh\.z\s*\))")),
-				L"6-step bisection must test ap_out_of_range(fromXyz * ap_inverse(jmh.x, mid, jmh.z) ...)");
-			Assert::IsTrue(std::regex_search(oorBody, std::regex(R"(\bhi\s*=\s*mid\s*;)")) &&
-				std::regex_search(oorBody, std::regex(R"(\blo\s*=\s*mid\s*;)")),
-				L"6-step bisection must narrow hi = mid and lo = mid");
+			const size_t forOpen = static_cast<size_t>(forMatch.position() + forMatch.length() - 1);
+			const size_t forClose = findClosingBrace(oorBody, forOpen);
+			Assert::IsTrue(forClose != std::string::npos,
+				L"6-step bisection for loop block must close cleanly");
+			const std::string forBody = oorBody.substr(forOpen, forClose - forOpen + 1);
+			std::smatch midMatch;
+			Assert::IsTrue(std::regex_search(forBody, midMatch,
+				std::regex(R"(\bmid\s*=\s*(?:0\.5\s*\*\s*\(\s*lo\s*\+\s*hi\s*\)|\(\s*lo\s*\+\s*hi\s*\)\s*\*\s*0\.5)\s*;)")),
+				L"6-step bisection loop must compute midpoint mid of [lo, hi]");
+			std::smatch bisIfMatch;
+			Assert::IsTrue(std::regex_search(forBody, bisIfMatch,
+				std::regex(R"(\bif\s*\(\s*ap_out_of_range\s*\(\s*fromXyz\s*\*\s*ap_inverse\s*\(\s*jmh\.x\s*,\s*mid\s*,\s*jmh\.z\s*\)\s*\*\s*0\.01\s*\)\s*\)\s*\{)")),
+				L"6-step bisection must branch on if (ap_out_of_range(fromXyz * ap_inverse(jmh.x, mid, jmh.z) * 0.01)) { ... }");
+			Assert::IsTrue(midMatch.position() < bisIfMatch.position(),
+				L"6-step bisection must compute mid before branching on ap_out_of_range(...)");
+			const size_t thenOpen = static_cast<size_t>(bisIfMatch.position() + bisIfMatch.length() - 1);
+			const size_t thenClose = findClosingBrace(forBody, thenOpen);
+			Assert::IsTrue(thenClose != std::string::npos,
+				L"6-step bisection if branch must close cleanly");
+			const std::string thenBody = forBody.substr(thenOpen, thenClose - thenOpen + 1);
+			std::smatch elseMatch;
+			Assert::IsTrue(std::regex_search(
+				forBody.cbegin() + static_cast<std::string::difference_type>(thenClose + 1),
+				forBody.cend(),
+				elseMatch,
+				std::regex(R"(\s*else\s*\{)"),
+				std::regex_constants::match_continuous),
+				L"6-step bisection if branch must be followed immediately by else { ... }");
+			const size_t elseOpen = thenClose + 1 + static_cast<size_t>(elseMatch.length() - 1);
+			const size_t elseClose = findClosingBrace(forBody, elseOpen);
+			Assert::IsTrue(elseClose != std::string::npos,
+				L"6-step bisection else branch must close cleanly");
+			const std::string elseBody = forBody.substr(elseOpen, elseClose - elseOpen + 1);
+			Assert::IsTrue(
+				std::regex_search(thenBody, std::regex(R"(\bhi\s*=\s*mid\s*;)")) &&
+				!std::regex_search(thenBody, std::regex(R"(\blo\s*=[^=])")),
+				L"6-step bisection must assign hi = mid (and not lo = ...) inside the out-of-range if branch");
+			Assert::IsTrue(
+				std::regex_search(elseBody, std::regex(R"(\blo\s*=\s*mid\s*;)")) &&
+				!std::regex_search(elseBody, std::regex(R"(\bhi\s*=[^=])")),
+				L"6-step bisection must assign lo = mid (and not hi = ...) inside the in-range else branch");
 			Assert::IsFalse(std::regex_search(oorBody, std::regex(R"(\bwhile\s*\()")),
 				L"gamut compression must not use an unbounded while loop");
 

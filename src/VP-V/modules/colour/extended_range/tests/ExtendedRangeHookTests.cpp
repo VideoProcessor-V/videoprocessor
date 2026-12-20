@@ -219,11 +219,43 @@ namespace VideoProcessorTest
 				Assert::IsTrue(initEnd != std::string::npos,
 					L"GetModuleStatus originalPath declaration must terminate");
 				const std::string originalPathExpr = methodBody.substr(hoistPos, initEnd - hoistPos);
-				Assert::IsTrue(
-					originalPathExpr.find("!impl") != std::string::npos &&
-					originalPathExpr.find("impl->unattachedOriginalLock.load(") != std::string::npos &&
-					originalPathExpr.find("impl->pipelineSlots.OriginalPathway()") != std::string::npos,
-					L"GetModuleStatus must compute originalPath from m_unattachedOriginalLock, !impl, impl->unattachedOriginalLock, and impl->pipelineSlots.OriginalPathway()");
+				auto skipSpace = [&](size_t& p) {
+					while (p < originalPathExpr.size() && originalPathExpr[p] == ' ') ++p;
+				};
+				auto expectLiteral = [&](size_t& p, const char* tok) -> bool {
+					skipSpace(p);
+					const size_t len = std::strlen(tok);
+					if (originalPathExpr.compare(p, len, tok) != 0)
+						return false;
+					p += len;
+					return true;
+				};
+				auto expectLoadCall = [&](size_t& p, const char* prefix) -> bool {
+					if (!expectLiteral(p, prefix))
+						return false;
+					if (p == 0 || originalPathExpr[p - 1] != '(')
+						return false;
+					int depth = 1;
+					for (; p < originalPathExpr.size() && depth > 0; ++p)
+					{
+						if (originalPathExpr[p] == '(') ++depth;
+						else if (originalPathExpr[p] == ')') --depth;
+					}
+					return depth == 0;
+				};
+				size_t p = 0;
+				const bool originalPathOrValid =
+					expectLiteral(p, "const bool originalPath =") &&
+					expectLoadCall(p, "m_unattachedOriginalLock.load(") &&
+					expectLiteral(p, "||") &&
+					expectLiteral(p, "!impl") &&
+					expectLiteral(p, "||") &&
+					expectLoadCall(p, "impl->unattachedOriginalLock.load(") &&
+					expectLiteral(p, "||") &&
+					expectLiteral(p, "impl->pipelineSlots.OriginalPathway()");
+				skipSpace(p);
+				Assert::IsTrue(originalPathOrValid && p == originalPathExpr.size(),
+					L"GetModuleStatus must compute originalPath as m_unattachedOriginalLock.load(...) || !impl || impl->unattachedOriginalLock.load(...) || impl->pipelineSlots.OriginalPathway()");
 				const size_t gatePos = methodBody.find("if (impl && !originalPath) {", hoistPos);
 				Assert::IsTrue(gatePos != std::string::npos,
 					L"GetModuleStatus must gate VP-V module status lines on if (impl && !originalPath) {");

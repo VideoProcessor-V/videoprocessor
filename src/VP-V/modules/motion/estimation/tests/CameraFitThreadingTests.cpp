@@ -504,7 +504,8 @@ namespace VideoProcessorTest
 						std::unique_lock<std::mutex> lk(s->gateMx);
 						s->inJob1 = true;
 						s->gateCv.notify_all();
-						s->gateCv.wait_for(lk, std::chrono::seconds(5), [&]() { return s->releaseJob1; });
+						// Keep a 2x margin above stopDeadline (5s) so scheduler stalls cannot release job 1 early.
+						s->gateCv.wait_for(lk, std::chrono::seconds(10), [&]() { return s->releaseJob1; });
 					}
 				};
 				first = VpSkeleton::LaneLease();
