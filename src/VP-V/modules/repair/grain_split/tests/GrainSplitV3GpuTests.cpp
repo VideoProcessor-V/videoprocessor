@@ -1720,6 +1720,9 @@ public:
 	//   R"GLSL(...)GLSL" of GrainSplitGpu.cpp at 4c5091603 by name, FNV-1a 64 over the 18 constants in FullShaderFingerprint()'s
 	//   order with '\r' skipped; on the unchanged text it reproduces 0xb91bc301c48fd99f (the script's control), then the one
 	//   line is replaced in STATS32_HEADER only (STATS_HEADER keeps its own s_y[AP * AP]).
+	//   -> 0xb711aaf290641f78 (bb3806055): REDUCE_BODY expanded the floatBitsToUint NaN/Inf check from s.x only to
+	//   s.x || s.y || s.z || s.w. FNV-1a 64 verified offline over the 18 GLSL constants in FullShaderFingerprint()'s order
+	//   with '\r' skipped (reproduces 0xcd4e101fb33022dc on ceb2bf2a6 and 0xb711aaf290641f78 on HEAD).
 	//   Backing check (this test): the GPU product of the pinned text against GrainSplit::Compute (the untouched CPU law, doubles)
 	//   at the derived FP32 budget of CheckV3Bound, Full and Compact, block edges 16 / 17 / 32 at their lane scale and B = 32 at
 	//   scale 2.5. With the s_y sizing, B = 32 runs the Unit-5 32x32 STATS at scale 2 (the lane pairing, r1 = 6) and at scale 2.5
@@ -1733,7 +1736,7 @@ public:
 	TEST_METHOD(V3PinnedPassTextMatchesCpuLawWithinDerivedFp32Bound)
 	{
 		using namespace GrainSplitV3GpuTestsNs;
-		constexpr uint64_t kPinned = 0xcd4e101fb33022dcull;
+		constexpr uint64_t kPinned = 0xb711aaf290641f78ull;
 		Assert::IsTrue(GrainSplit::Gpu::FullShaderFingerprint() == kPinned, L"Full pass GLSL fingerprint (see the pin history above)");
 
 		GpuDevice dev;

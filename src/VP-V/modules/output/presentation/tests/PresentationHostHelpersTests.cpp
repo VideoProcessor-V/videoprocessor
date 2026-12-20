@@ -5,6 +5,7 @@
 #include <VP-V/modules/output/presentation/DisplayTopologyPolicy.h>
 
 #include <DisplayRefreshRatePolicy.h>
+#include <VP-V/core/FallbackStatus.h>
 #include <VP-V/core/RateBounds.h>
 #include <DisplayTopologySession.h>
 #include <VP-V/modules/output/presentation/MonitorRefreshQuery.h>
@@ -1022,6 +1023,119 @@ namespace VideoProcessorTest
 			const size_t qPos = rewritten.find("display_recovery.v1.quarantined-");
 			Assert::IsTrue(qPos != std::string::npos, L"recovery key must be rewritten to quarantined record");
 			Assert::IsTrue(rewritten.find(": DEADBEEF", qPos) != std::string::npos);
+		}
+
+		// Unit test + negative control for Vpv::PresentationHost::RepeatReuseFallbacksSignature:
+		// non-picture look-ahead / async-worker fallbacks must stay visible in FallbackStatus::Registry::Heading()
+		// (Rule 4) without invalidating repeat-frame reuse, whereas picture-affecting fallbacks must change the
+		// signature and force ExtensionChanged refusal in VpRepeatReuse::Policy.
+		BEGIN_TEST_METHOD_ATTRIBUTE(RepeatReuseFallbacksSignatureIgnoresNonPictureLookaheadAndDetectsPictureFallbacks)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RepeatReuseFallbacksSignatureIgnoresNonPictureLookaheadAndDetectsPictureFallbacks)
+		{
+			FallbackStatus::Registry reg;
+			const uint64_t baseSig = Vpv::PresentationHost::RepeatReuseFallbacksSignature(reg);
+			Assert::AreEqual(baseSig, Vpv::PresentationHost::RepeatReuseFallbacksSignature(reg),
+				L"RepeatReuseFallbacksSignature must be deterministic on empty registry");
+
+			const char* const kNonPictureIds[] = {
+				"motion ahead P1",
+				"fast objects camera",
+				"fast objects noise",
+				"nvof camera session"
+			};
+			// Positive control: each non-picture fallback individually stays visible in Heading() and preserves baseSig.
+			for (const char* id : kNonPictureIds)
+			{
+				reg.Engage(id, "worker look-ahead state A");
+				const std::string headingA = reg.Heading();
+				Assert::IsTrue(headingA.find(id) != std::string::npos,
+					L"non-picture fallback must remain visible in FallbackStatus::Registry::Heading()");
+				Assert::AreEqual(baseSig, Vpv::PresentationHost::RepeatReuseFallbacksSignature(reg),
+					L"non-picture fallback engagement must not invalidate RepeatReuseFallbacksSignature");
+
+				reg.Engage(id, "worker look-ahead state B");
+				Assert::AreEqual(baseSig, Vpv::PresentationHost::RepeatReuseFallbacksSignature(reg),
+					L"non-picture fallback reason update must not invalidate RepeatReuseFallbacksSignature");
+				reg.Release(id);
+			}
+			// All four engaged simultaneously still preserve baseSig while all four remain visible in Heading().
+			for (const char* id : kNonPictureIds)
+				reg.Engage(id, "active concurrently");
+			const std::string allNonPicHeading = reg.Heading();
+			for (const char* id : kNonPictureIds)
+			{
+				Assert::IsTrue(allNonPicHeading.find(id) != std::string::npos,
+					L"concurrent non-picture fallback must remain visible in Heading()");
+			}
+			const uint64_t nonPicSig = Vpv::PresentationHost::RepeatReuseFallbacksSignature(reg);
+			Assert::AreEqual(baseSig, nonPicSig,
+				L"concurrent non-picture fallbacks must preserve RepeatReuseFallbacksSignature");
+
+			// End-to-end policy check: repeat reuse stays allowed when only non-picture fallbacks engage.
+			VpRepeatReuse::Policy policy;
+			VpRepeatReuse::Options opts;
+			opts.enabled = true;
+			policy.SetOptions(opts);
+			VpRepeatReuse::VpExtension extBase;
+			extBase.fallbacksSignature = baseSig;
+			RepeatRenderReuse::RepeatFrameKey firstKey;
+			firstKey.sourceSequence = 10u;
+			firstKey.frameGeneration = 1u;
+			firstKey.settingsGeneration = 1u;
+			firstKey.extension = extBase.Signature();
+			policy.NoteFullRender(firstKey, true);
+
+			RepeatRenderReuse::RepeatFrameKey nonPicRepeat = firstKey;
+			nonPicRepeat.cadenceRepeat = true;
+			VpRepeatReuse::VpExtension extNonPic;
+			extNonPic.fallbacksSignature = nonPicSig;
+			nonPicRepeat.extension = extNonPic.Signature();
+			const RepeatRenderReuse::Decision dNonPic = policy.Decide(nonPicRepeat, true, 1.0);
+			Assert::IsTrue(dNonPic.reuse && dNonPic.refusal == RepeatRenderReuse::Refusal::None,
+				L"non-picture look-ahead fallbacks must allow cadence repeat reuse");
+
+			// Negative controls: picture-affecting fallbacks must change RepeatReuseFallbacksSignature
+			// (both alongside non-picture fallbacks and alone) and refuse repeat reuse via ExtensionChanged.
+			const char* const kPictureIds[] = {
+				"product.temporal_detail",
+				"geometry"
+			};
+			for (const char* picId : kPictureIds)
+			{
+				reg.Engage(picId, "picture path degraded");
+				Assert::IsTrue(reg.Heading().find(picId) != std::string::npos,
+					L"picture-affecting fallback must remain visible in Heading()");
+				const uint64_t picWithNonPicSig = Vpv::PresentationHost::RepeatReuseFallbacksSignature(reg);
+				Assert::AreNotEqual(baseSig, picWithNonPicSig,
+					L"picture-affecting fallback alongside non-picture fallbacks must change signature");
+
+				RepeatRenderReuse::RepeatFrameKey picRepeat = firstKey;
+				picRepeat.cadenceRepeat = true;
+				VpRepeatReuse::VpExtension extPic;
+				extPic.fallbacksSignature = picWithNonPicSig;
+				picRepeat.extension = extPic.Signature();
+				const RepeatRenderReuse::Decision dPic = policy.Decide(picRepeat, true, 2.0);
+				Assert::IsFalse(dPic.reuse,
+					L"picture-affecting fallback must refuse cadence repeat reuse");
+				Assert::IsTrue(dPic.refusal == RepeatRenderReuse::Refusal::ExtensionChanged,
+					L"picture-affecting fallback must refuse repeat reuse via ExtensionChanged");
+
+				reg.Release(picId);
+				Assert::AreEqual(baseSig, Vpv::PresentationHost::RepeatReuseFallbacksSignature(reg),
+					L"releasing picture-affecting fallback must restore RepeatReuseFallbacksSignature");
+			}
+
+			// Picture-affecting fallback alone on an empty registry must also differ from baseSig.
+			FallbackStatus::Registry picOnlyReg;
+			picOnlyReg.Engage("product.temporal_detail", "active");
+			Assert::AreNotEqual(baseSig, Vpv::PresentationHost::RepeatReuseFallbacksSignature(picOnlyReg),
+				L"product.temporal_detail alone must change RepeatReuseFallbacksSignature");
+			picOnlyReg.Clear();
+			picOnlyReg.Engage("geometry", "NLS safe fit");
+			Assert::AreNotEqual(baseSig, Vpv::PresentationHost::RepeatReuseFallbacksSignature(picOnlyReg),
+				L"geometry alone must change RepeatReuseFallbacksSignature");
 		}
 	};
 }

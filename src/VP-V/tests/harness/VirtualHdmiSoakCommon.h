@@ -2407,6 +2407,8 @@ namespace SoakCommon
 				if (opt.captureAtFrames[ci] == f)
 				{
 					CString capStatus;
+					const timingclocktime_t waitTicksStart = handle.clock.TimingClockNow();
+					const auto waitWallStart = std::chrono::steady_clock::now();
 					if (handle.renderer->RequestRenderedOutputCapture(capStatus))
 						++capturesRequested;
 					else
@@ -2421,6 +2423,14 @@ namespace SoakCommon
 								break;
 							}
 						}
+					}
+					const auto capWaitWall = std::chrono::steady_clock::now() - waitWallStart;
+					if (capWaitWall > std::chrono::milliseconds(4))
+					{
+						const timingclocktime_t waitTicksDelta = handle.clock.TimingClockNow() - waitTicksStart;
+						if (waitTicksDelta > 0)
+							startTicks += waitTicksDelta;
+						loopStart += capWaitWall;
 					}
 				}
 			}

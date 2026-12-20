@@ -2873,9 +2873,9 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.encoding = VideoFrameEncoding::V210;
 					opt.rateNum = 24; opt.rateDen = 1;
 					opt.framePeriodMs = 42;
-					opt.totalFrames = 30;
+					opt.totalFrames = 32;
 					opt.warmupFrames = 6;
-					opt.subVsyncCapturePairAtFrames = { 18, 21, 24 };
+					opt.subVsyncCapturePairAtFrames = { 22, 25, 28 };
 					const double liveMonHz = ExactMonitorHz();
 					opt.subVsyncMinRefreshSpacing = (liveMonHz > 135.0)
 						? (static_cast<int>(std::ceil(0.26 * liveMonHz / 24.0)) + 1)
@@ -2883,7 +2883,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 						const std::vector<BYTE>& src = panPoolV210[static_cast<size_t>(f) % panPoolV210.size()];
 						std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
-						if (f >= 12 && f <= 27 && liveInterpStatus.find("interpolating") == std::string::npos)
+						if (f >= 12 && f <= 30 && liveInterpStatus.find("interpolating") == std::string::npos)
 						{
 							CString st;
 							if (VpvCalls::GetDejudderStatus(h.extension, st) && !st.IsEmpty())
@@ -2937,7 +2937,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						}
 					}
 					Assert::IsTrue(foundSameSeqPair,
-						SweepWide(tag + ": no {18,21,24} sub-vsync pair shared main-loop sourceSequence (firstMainSeq=" +
+						SweepWide(tag + ": no {22,25,28} sub-vsync pair shared main-loop sourceSequence (firstMainSeq=" +
 							std::to_string(leg.firstMainLoopSeq) + pairDiag + ")").c_str());
 					if (outLiveStatus != nullptr)
 						*outLiveStatus = liveInterpStatus;
@@ -3580,6 +3580,65 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					}
 					return leg;
 				};
+
+				// Pre-warm all 6 GrainLevelTemporalGpu compute shaders into VP_TEST_SHADER_CACHE_DIR once before timed LiveGs legs.
+				{
+					std::array<SoakSourceBuffer, 16> prewarmDrainBufs;
+					SoakLegOptions preOpt;
+					preOpt.name = "LiveGs-Prewarm";
+					preOpt.useSections = true;
+					preOpt.sections = MakeProbeSec(
+						"grain_separation: minimal\ngrain_sep_repeat_gate: auto\nadaptive_upscale: on\nadaptive_motion: off\n",
+						"", "", "", "",
+						"low_latency_path: off\ntarget_latency_ms: 120\n");
+					preOpt.width = gsSrcW; preOpt.height = gsSrcH;
+					preOpt.windowWidth = W; preOpt.windowHeight = H;
+					preOpt.encoding = VideoFrameEncoding::P010;
+					preOpt.queueCapacity = 14;
+					preOpt.queueStartupPolicy = 3;
+					preOpt.queueSteadyPolicy = 5;
+					preOpt.queueDelayBudgetMs = 120;
+					preOpt.framePeriodMs = 42;
+					preOpt.totalFrames = 18;
+					preOpt.warmupFrames = 18;
+					preOpt.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+						if (h.renderer == nullptr || grainSeq.empty())
+							return;
+						uint64_t drainSeq = 1000ULL;
+						size_t ringCursor = 0u;
+						auto pushOne = [&]() {
+							PumpWindowMessages();
+							const size_t slot = (ringCursor++) % prewarmDrainBufs.size();
+							const std::vector<BYTE>& src = grainSeq[slot % grainSeq.size()];
+							const timingclocktime_t stamp = h.clock.TimingClockNow();
+							VideoFrame vf(const_cast<BYTE*>(src.data()), drainSeq++, stamp, &prewarmDrainBufs[slot], stamp);
+							h.renderer->OnVideoFrame(vf);
+							PumpWindowMessages();
+							std::this_thread::sleep_for(std::chrono::milliseconds(30));
+						};
+						const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+						while (std::chrono::steady_clock::now() < deadline)
+						{
+							CString st;
+							if (VpvCalls::GetFallbacksStatus(h.extension, st))
+							{
+								const std::string fb(CStringA(st).GetString());
+								if (fb.find("warm-up") == std::string::npos)
+									break;
+							}
+							pushOne();
+						}
+						for (int i = 0; i < 3; ++i)
+							pushOne();
+					};
+					const SoakLegResult preLeg = RunSoakLeg(preOpt, grainSeq, env.nvMon, env.cfgPath);
+					Assert::IsTrue(preLeg.created,
+						SweepWide(preOpt.name + ": pre-warm renderer failed to open: " + preLeg.errorDetail).c_str());
+					Assert::AreEqual(0, preLeg.logErrorsOrNans,
+						SweepWide(preOpt.name + ": pre-warm GPU/NaN error: " + preLeg.errorDetail).c_str());
+					Assert::AreEqual(0, preLeg.exactTokens.configIgnoredOrWarned,
+						SweepWide(preOpt.name + ": config warning: " + preLeg.configWarningDetail).c_str());
+				}
 
 				CapturedImage10 gsImgOff, gsImgMin, gsImgFull, gsImgGateOff;
 				const SoakLegResult legGsOff = runLiveGrainSep("LiveGs-Off", "off", true, gsImgOff);
