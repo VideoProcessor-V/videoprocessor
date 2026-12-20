@@ -73,17 +73,7 @@ namespace VideoProcessorTest
 
 		bool HardwareGpuOptedIn()
 		{
-			char buf[64] = {};
-			const DWORD n = GetEnvironmentVariableA("VP_TEST_GPU", buf, static_cast<DWORD>(sizeof(buf)));
-			if (n == 0 || n >= sizeof(buf))
-				return false;
-			std::string val(buf, n);
-			for (char& ch : val)
-			{
-				if (ch >= 'A' && ch <= 'Z')
-					ch = static_cast<char>(ch - 'A' + 'a');
-			}
-			return val == "hardware";
+			return ExtendedRangeGpuProbe::OnHardwareGpu();
 		}
 
 		// Released explicitly in TEST_CLASS_CLEANUP (never under the DLL unload loader lock).
@@ -93,118 +83,119 @@ namespace VideoProcessorTest
 			return sRig;
 		}
 
-		std::string NarrowAscii(const wchar_t* ws)
-		{
-			std::string out;
-			if (!ws)
-				return out;
-			for (const wchar_t* p = ws; *p != 0; ++p)
-				out.push_back((*p >= 32 && *p < 127) ? static_cast<char>(*p) : '?');
-			return out;
-		}
-
 		const GpuTestRig& EnsureGpuTestRig(bool needHardware = false)
 		{
 			std::unique_ptr<GpuTestRig>& slot = GlobalRigSlot();
 			if (!slot)
 				slot.reset(new GpuTestRig());
 
+			const bool onHw = ExtendedRangeGpuProbe::OnHardwareGpu();
 			const bool wantHardware = needHardware || HardwareGpuOptedIn();
 			if (slot->warpInitialized && (!wantHardware || slot->hardwareInitialized))
 				return *slot;
 
 			const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
 
-			// 1. Create test D3D11 CS 5.0 device honoring VP_TEST_GPU (hardware when OnHardwareGpu() is true, else WARP).
-			if (!slot->warpInitialized)
+			// 1. Create hardware D3D11 CS 5.0 device via CreateTestD3d11Device when OnHardwareGpu() is true
+			//    (or SelectHardwareAdapter + D3D11CreateDevice when needHardware is forced under VP_TEST_GPU=warp).
+			if (wantHardware && !slot->hardwareInitialized)
 			{
 				D3D_FEATURE_LEVEL gotLevel = D3D_FEATURE_LEVEL_11_0;
 				std::string devName;
-				const bool onHw = ExtendedRangeGpuProbe::OnHardwareGpu();
-				HRESULT hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(
-					0, levels, 2, &slot->warp.device, &gotLevel, &slot->warp.context, &devName);
-				if (FAILED(hr))
+				HRESULT hr = E_FAIL;
+				if (onHw)
 				{
 					hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(
-						0, levels + 1, 1, &slot->warp.device, &gotLevel, &slot->warp.context, &devName);
-				}
-				if (SUCCEEDED(hr) && slot->warp.device && slot->warp.context)
-				{
-					slot->warp.name = onHw ? devName : "WARP";
-					slot->warp.isHardware = onHw;
-					slot->warp.available = true;
+						0, levels, 2, &slot->hardware.device, &gotLevel, &slot->hardware.context, &devName);
+					if (FAILED(hr) && hr != DXGI_ERROR_NOT_FOUND)
+					{
+						hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(
+							0, levels + 1, 1, &slot->hardware.device, &gotLevel, &slot->hardware.context, &devName);
+					}
 				}
 				else
 				{
-					slot->warp.reason = onHw ? ("D3D11 hardware device unavailable: " + devName) : "D3D11 WARP CS 5.0 device unavailable";
-				}
-				slot->warpInitialized = true;
-			}
-
-			// 2. Enumerate hardware DXGI adapters only when explicitly requested (GpuHardware or VP_TEST_GPU=hardware).
-			if (wantHardware && !slot->hardwareInitialized)
-			{
-				ComPtr<IDXGIFactory1> factory;
-				if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf()))))
-				{
-					ComPtr<IDXGIAdapter1> bestAdapter;
-					std::string bestName;
-					SIZE_T bestVram = 0;
-					bool haveBest = false;
-
-					ComPtr<IDXGIAdapter1> ad;
-					for (UINT i = 0; factory->EnumAdapters1(i, ad.ReleaseAndGetAddressOf()) == S_OK; ++i)
+					IDXGIAdapter1* adapter = nullptr;
+					if (ExtendedRangeGpuProbe::SelectHardwareAdapter(&adapter, nullptr, &devName))
 					{
-						DXGI_ADAPTER_DESC1 desc = {};
-						if (FAILED(ad->GetDesc1(&desc)))
-							continue;
-						if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0)
-							continue;
-						const std::string adName = NarrowAscii(desc.Description);
-						if (!haveBest || desc.DedicatedVideoMemory > bestVram)
-						{
-							bestAdapter = ad;
-							bestName = adName;
-							bestVram = desc.DedicatedVideoMemory;
-							haveBest = true;
-						}
-					}
-
-					if (haveBest && bestAdapter)
-					{
-						D3D_FEATURE_LEVEL gotLevel = D3D_FEATURE_LEVEL_11_0;
-						HRESULT hr = D3D11CreateDevice(
-							bestAdapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+						hr = D3D11CreateDevice(
+							adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
 							levels, 2, D3D11_SDK_VERSION,
 							&slot->hardware.device, &gotLevel, &slot->hardware.context);
 						if (FAILED(hr))
 						{
 							hr = D3D11CreateDevice(
-								bestAdapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+								adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
 								levels + 1, 1, D3D11_SDK_VERSION,
 								&slot->hardware.device, &gotLevel, &slot->hardware.context);
 						}
-						if (SUCCEEDED(hr) && slot->hardware.device && slot->hardware.context)
-						{
-							slot->hardware.name = bestName;
-							slot->hardware.isHardware = true;
-							slot->hardware.available = true;
-						}
-						else
-						{
-							slot->hardware.reason = "D3D11CreateDevice failed on hardware adapter " + bestName;
-						}
+						adapter->Release();
+					}
+					else if (!ExtendedRangeGpuProbe::ReadTestAdapterFilter().empty())
+					{
+						hr = DXGI_ERROR_NOT_FOUND;
 					}
 					else
 					{
-						slot->hardware.reason = "no non-software DXGI hardware adapter present";
+						devName = "default hardware adapter";
+						hr = D3D11CreateDevice(
+							nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+							levels, 2, D3D11_SDK_VERSION,
+							&slot->hardware.device, &gotLevel, &slot->hardware.context);
+						if (FAILED(hr))
+						{
+							hr = D3D11CreateDevice(
+								nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+								levels + 1, 1, D3D11_SDK_VERSION,
+								&slot->hardware.device, &gotLevel, &slot->hardware.context);
+						}
 					}
+				}
+				if (SUCCEEDED(hr) && slot->hardware.device && slot->hardware.context)
+				{
+					slot->hardware.name = devName;
+					slot->hardware.isHardware = true;
+					slot->hardware.available = true;
 				}
 				else
 				{
-					slot->hardware.reason = "CreateDXGIFactory1 failed";
+					slot->hardware.reason = "D3D11 hardware device unavailable: " + devName;
 				}
 				slot->hardwareInitialized = true;
+			}
+
+			// 2. When OnHardwareGpu() is true, do NOT create a duplicate hardware device inside slot->warp;
+			//    alias slot->warp to slot->hardware so existing rig.warp.available checks share the single device.
+			//    When OnHardwareGpu() is false, create the WARP software CS 5.0 device via CreateTestD3d11Device.
+			if (!slot->warpInitialized)
+			{
+				if (onHw)
+				{
+					slot->warp = slot->hardware;
+				}
+				else
+				{
+					D3D_FEATURE_LEVEL gotLevel = D3D_FEATURE_LEVEL_11_0;
+					std::string devName;
+					HRESULT hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(
+						0, levels, 2, &slot->warp.device, &gotLevel, &slot->warp.context, &devName);
+					if (FAILED(hr))
+					{
+						hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(
+							0, levels + 1, 1, &slot->warp.device, &gotLevel, &slot->warp.context, &devName);
+					}
+					if (SUCCEEDED(hr) && slot->warp.device && slot->warp.context)
+					{
+						slot->warp.name = "WARP";
+						slot->warp.isHardware = false;
+						slot->warp.available = true;
+					}
+					else
+					{
+						slot->warp.reason = "D3D11 WARP CS 5.0 device unavailable";
+					}
+				}
+				slot->warpInitialized = true;
 			}
 
 			return *slot;
@@ -217,8 +208,6 @@ namespace VideoProcessorTest
 			{
 				if (rig.hardware.available)
 					list.push_back(&rig.hardware);
-				else if (rig.warp.available)
-					list.push_back(&rig.warp);
 				return list;
 			}
 			if (rig.warp.available)

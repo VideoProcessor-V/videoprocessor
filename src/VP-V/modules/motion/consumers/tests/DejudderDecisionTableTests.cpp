@@ -1001,24 +1001,44 @@ namespace DejudderDecisionTableTest
 				const std::string policyHostSrc = readText(consumersDir + "DejudderPolicyRunnerHost.cpp");
 				const size_t policyAt = policyHostSrc.find("void VpvHostAccess::ImplState::RunDejudderPolicy(");
 				Assert::IsTrue(policyAt != std::string::npos, L"RunDejudderPolicy definition must exist in DejudderPolicyRunnerHost.cpp");
-				const std::string policyBody = policyHostSrc.substr(policyAt);
+				const size_t policyEnd = policyHostSrc.find("void VpvHostAccess::ImplFn::LogInterpolationDecision(", policyAt);
+				Assert::IsTrue(policyEnd != std::string::npos, L"LogInterpolationDecision boundary must exist after RunDejudderPolicy");
+				const std::string policyBody = policyHostSrc.substr(policyAt, policyEnd - policyAt);
 				Assert::IsTrue(policyBody.find("else if (laneAheadPending && !renderedWarpEligible)") != std::string::npos &&
 					policyBody.find("vectorEngine.DiscardLaneAheadAtRender(VpMotion::LaneAhead::DiscardCause::PictureChanged);") != std::string::npos,
 					L"GAP-18: RunDejudderPolicy must discard pending lane-ahead pair with DiscardCause::PictureChanged when !renderedWarpEligible");
-				Assert::IsTrue(policyBody.find("if (motionValidity.Current(usedEstimateEpoch))") != std::string::npos,
-					L"GAP-18: RunDejudderPolicy must guard dejudderEstimatedSequence/Epoch stamping with motionValidity.Current(usedEstimateEpoch)");
+				const size_t commitAt = policyBody.find("VpMotion::CommitEstimateResult(");
+				Assert::IsTrue(commitAt != std::string::npos,
+					L"GAP-18: RunDejudderPolicy must commit estimate results through VpMotion::CommitEstimateResult");
+				const size_t commitOpen = policyBody.find('(', commitAt);
+				int commitDepth = 0;
+				size_t commitClose = std::string::npos;
+				for (size_t i = commitOpen; commitOpen != std::string::npos && i < policyBody.size(); ++i)
+				{
+					if (policyBody[i] == '(') ++commitDepth;
+					else if (policyBody[i] == ')' && --commitDepth == 0) { commitClose = i; break; }
+				}
+				Assert::IsTrue(commitClose != std::string::npos,
+					L"GAP-18: VpMotion::CommitEstimateResult call must close cleanly inside RunDejudderPolicy");
+				const std::string commitCall = policyBody.substr(commitAt, commitClose - commitAt + 1);
+				Assert::IsTrue(commitCall.find("motionValidity") != std::string::npos &&
+					commitCall.find("usedEstimateEpoch") != std::string::npos,
+					L"GAP-18: RunDejudderPolicy must pass motionValidity and usedEstimateEpoch to VpMotion::CommitEstimateResult");
 
 				const std::string phaseSrc = readText(consumersDir + "PhaseTimeline.inl");
 				const size_t phaseAt = phaseSrc.find("bool VpvHostAccess::ImplFn::RunVpPhaseInterpolation(");
 				Assert::IsTrue(phaseAt != std::string::npos, L"RunVpPhaseInterpolation definition must exist in PhaseTimeline.inl");
 				const size_t nextFn = phaseSrc.find("double VpvHostAccess::ImplState::TimelineDisplayHz()", phaseAt);
+				Assert::IsTrue(nextFn != std::string::npos, L"TimelineDisplayHz boundary must exist after RunVpPhaseInterpolation");
 				const std::string phaseBody = phaseSrc.substr(phaseAt, nextFn - phaseAt);
-				Assert::IsTrue(phaseBody.find("(std::isfinite(self.dejudderSourceHz) && self.dejudderSourceHz > 0.0)") != std::string::npos &&
-					phaseBody.find("? (1.0 / self.dejudderSourceHz) : 0.0;") != std::string::npos,
-					L"GAP-18: RunVpPhaseInterpolation must sanitize non-finite/non-positive dejudderSourceHz to dtSec = 0.0");
-				Assert::IsTrue(phaseBody.find("self.fastObjectsHost.DrainReadyForFrame(") != std::string::npos &&
-					phaseBody.find("self.dejudderExtras.vpPhaseSeqA") != std::string::npos,
-					L"GAP-18: RunVpPhaseInterpolation must drain FastObjectHostConnection for vpPhaseSeqA before TrackSetForFrame");
+				const size_t sanitizeAt = phaseBody.find("VpMotion::SanitizedFrameDtSec(self.dejudderSourceHz)");
+				const size_t drainAt = phaseBody.find("self.fastObjectsHost.DrainReadyForFrame(");
+				Assert::IsTrue(sanitizeAt != std::string::npos,
+					L"GAP-18: RunVpPhaseInterpolation must sanitize self.dejudderSourceHz via VpMotion::SanitizedFrameDtSec");
+				Assert::IsTrue(drainAt != std::string::npos &&
+					sanitizeAt < drainAt &&
+					phaseBody.find("self.dejudderExtras.vpPhaseSeqA", drainAt) != std::string::npos,
+					L"GAP-18: RunVpPhaseInterpolation must sanitize dtSec before DrainReadyForFrame for vpPhaseSeqA");
 			}
 
 			// 4. Behavioral runtime tests of the shared production helpers called by RunDejudderPolicy & RunVpPhaseInterpolation.

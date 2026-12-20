@@ -479,21 +479,25 @@ namespace
 		const double shiftX = static_cast<double>(out.planes[1].shift_x);
 		const double shiftY = static_cast<double>(out.planes[1].shift_y);
 
-		// Reconstruct 10-bit RGB CapturedImage10 honoring Route4k's exact output plane dimensions & siting shifts.
+		// Reconstruct 10-bit RGB CapturedImage10 using libplacebo's exact integer chroma-to-luma
+		// scaling ratios (renderer.c pass_read_image: rrx = 1/round(1/rx), rry = 1/round(1/ry) for rx,ry <= 1)
+		// so fractional subsampling ratios on odd output dimensions are not masked.
+		const double rrx = 1.0 / (std::max)(1.0, std::round(static_cast<double>(outW) / static_cast<double>(outCw)));
+		const double rry = 1.0 / (std::max)(1.0, std::round(static_cast<double>(outH) / static_cast<double>(outCh)));
 		CapturedImage10 img;
 		img.width = outW;
 		img.height = outH;
 		img.rgb.resize(static_cast<size_t>(outW) * static_cast<size_t>(outH) * 3u, 0);
 		for (int y = 0; y < outH; ++y)
 		{
-			const double cy = ClampDouble(((static_cast<double>(y) + 0.5 - shiftY) * static_cast<double>(outCh) / static_cast<double>(outH)) - 0.5,
+			const double cy = ClampDouble(((static_cast<double>(y) + 0.5 - shiftY) * rry) - 0.5,
 				0.0, static_cast<double>(outCh - 1));
 			const int cy0 = static_cast<int>(std::floor(cy));
 			const int cy1 = (std::min)(outCh - 1, cy0 + 1);
 			const double fy = cy - static_cast<double>(cy0);
 			for (int x = 0; x < outW; ++x)
 			{
-				const double cx = ClampDouble(((static_cast<double>(x) + 0.5 - shiftX) * static_cast<double>(outCw) / static_cast<double>(outW)) - 0.5,
+				const double cx = ClampDouble(((static_cast<double>(x) + 0.5 - shiftX) * rrx) - 0.5,
 					0.0, static_cast<double>(outCw - 1));
 				const int cx0 = static_cast<int>(std::floor(cx));
 				const int cx1 = (std::min)(outCw - 1, cx0 + 1);

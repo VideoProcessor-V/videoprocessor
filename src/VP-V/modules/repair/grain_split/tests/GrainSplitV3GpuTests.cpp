@@ -86,6 +86,39 @@ namespace GrainSplitV3GpuTestsNs
 		return p;
 	}
 
+	// Same fixture layout as MakePlane, with the left-third ramp normalized to [0, 1] coordinates (matching 681169e12) so
+	// 4K (3840x2160) never clips at 1023.0 and spans [250, 750) (bins 1..5 of 8 pre-noise; [230, 770] even at +/-10 sigma).
+	// MakePlane above stays untouched for V5ChunkedStatsEqualsUnit4's 10 pinned unit-4 FNV-1a hashes.
+	Plane MakePlaneNormalized(int w, int h, uint32_t seed)
+	{
+		Plane p(w, h);
+		std::mt19937 g(seed);
+		std::normal_distribution<double> noise(0.0, 2.0);
+		for (int y = 0; y < h; ++y)
+			for (int x = 0; x < w; ++x)
+			{
+				double v;
+				if (x < w / 3)
+				{
+					const double lw = static_cast<double>((std::max)(1, w / 3));
+					const double lh = static_cast<double>((std::max)(1, h));
+					v = 250.0 + 300.0 * static_cast<double>(x) / lw + 200.0 * static_cast<double>(y) / lh;
+				}
+				else if (x < 2 * w / 3)
+					v = 350.0 + 14.0 * std::sin(2.0 * kPi * x / 5.0) * std::cos(2.0 * kPi * y / 6.5) + 9.0 * std::sin(2.0 * kPi * (x + y) / 9.0);
+				else
+				{
+					const double rx0 = 0.72 * w, rx1 = 0.92 * w, ry0 = 0.2 * h, ry1 = 0.8 * h;
+					const double inX = 0.5 * (std::tanh((x - rx0) / 0.7) - std::tanh((x - rx1) / 0.7));
+					const double inY = 0.5 * (std::tanh((y - ry0) / 0.7) - std::tanh((y - ry1) / 0.7));
+					v = 300.0 + 250.0 * inX * inY + 80.0 * std::tanh((x * 0.6 + y * 0.8 - 0.70 * w) / 0.9);
+				}
+				v += noise(g);
+				p.at(x, y) = std::round((std::min)(1023.0, (std::max)(0.0, v)) * 64.0) / 64.0;
+			}
+		return p;
+	}
+
 	struct GpuDevice
 	{
 		pl_log log = nullptr;
@@ -1377,7 +1410,7 @@ public:
 			const uint32_t baseSeed = 1601u + static_cast<uint32_t>(ci);
 			for (uint32_t attempt = 0; attempt < 64u; ++attempt)
 			{
-				y = MakePlane(cs.w, cs.h, baseSeed + attempt * 17u);
+				y = MakePlaneNormalized(cs.w, cs.h, baseSeed + attempt * 17u);
 				if (VerifyFixtureCertified(y, cs.scale, cs.B, nominal))
 				{
 					certified = true;
@@ -1517,7 +1550,7 @@ public:
 		Assert::AreEqual(PathCode(StatsPath::Whole32), PathCode(ExpectedStatsPath(B4, scale4, law, false)),
 			L"the gate derivation: the lane pairing fits the 32x32 STATS (20808 B <= 32768 B)");
 
-		TexGuard tex4Guard(gpu, UploadLuma(gpu, MakePlane(w4, h4, 1701u)));
+		TexGuard tex4Guard(gpu, UploadLuma(gpu, MakePlaneNormalized(w4, h4, 1701u)));
 		pl_tex tex4 = tex4Guard.tex;
 		Assert::IsNotNull(tex4, L"4K upload");
 		for (Storage storage : { Storage::Full, Storage::Compact })
@@ -1574,7 +1607,7 @@ public:
 			bool certified = false;
 			for (uint32_t attempt = 0; attempt < 64u; ++attempt)
 			{
-				y = MakePlane(w, h, baseSeed + attempt * 17u);
+				y = MakePlaneNormalized(w, h, baseSeed + attempt * 17u);
 				if (VerifyFixtureCertified(y, scale, B, nominal))
 				{
 					certified = true;
@@ -2092,7 +2125,7 @@ public:
 		using namespace GrainSplitV3GpuTestsNs;
 
 		GpuDevice dev;
-		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		Assert::IsTrue(dev.Create(true), L"Could not create the libplacebo WARP test device");
 		pl_gpu gpu = dev.Gpu();
 
 		// P6-GRAIN-TESTS item 1 (S03 N2 = audit-td-grain #7): Unit-6 engagement. Splitter::Begin silently falls back to Unit-5
@@ -2404,7 +2437,7 @@ public:
 		using namespace GrainSplitV3GpuTestsNs;
 
 		GpuDevice dev;
-		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		Assert::IsTrue(dev.Create(true), L"Could not create the libplacebo WARP test device");
 		pl_gpu gpu = dev.Gpu();
 
 		auto makeCroppedPlane = [](int w, int h, int ax0, int ay0, int ax1, int ay1, bool isChroma, uint32_t seed) -> Plane {
@@ -2660,7 +2693,7 @@ public:
 		// Phase 1: dev1 — run through Step(2) (executing G1H + STATS32_G1V so m_g1H and m_g1 are live), then Release(nullptr).
 		{
 			GpuDevice dev1;
-			Assert::IsTrue(dev1.Create(), L"Could not create first libplacebo test device");
+			Assert::IsTrue(dev1.Create(true), L"Could not create first libplacebo WARP test device");
 			pl_gpu gpu1 = dev1.Gpu();
 			TexGuard tex1{ gpu1, UploadLuma(gpu1, yRel) };
 			Assert::IsNotNull(tex1.tex, L"upload yRel on dev1");
@@ -2741,7 +2774,7 @@ public:
 		// Phase 2: fresh WARP dev2 — verify survivingSplitter recovers cleanly AND verify Private <-> Arena <-> Unit-5 transitions.
 		{
 			GpuDevice dev2;
-			Assert::IsTrue(dev2.Create(), L"Could not create second libplacebo test device");
+			Assert::IsTrue(dev2.Create(true), L"Could not create second libplacebo WARP test device");
 			pl_gpu gpu2 = dev2.Gpu();
 			VpSkeleton::PlTexBackend backend(gpu2);
 			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);

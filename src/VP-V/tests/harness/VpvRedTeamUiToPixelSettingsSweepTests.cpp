@@ -3429,14 +3429,41 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						", sd8 max=" + std::to_string(sd8VsOff.maxAbsCode) + " meanAbs=" + std::to_string(sd8VsOff.meanAbsDelta) + ")").c_str());
 
 				// Grain Separation live sweep (`off` vs `minimal` -> `lean` -> `full` + `grain_sep_repeat_gate: off` fallback).
-				// Drive built-in 2x hybrid adaptive_upscale (320x180 -> 640x360, adaptive_motion: off) so
-				// AdaptiveDownscaleStage::ReadGrain acquires kP10gGrainLevel (AcquireForm::Gpu) on every frame
+				// Drive built-in 2x hybrid adaptive_upscale (320x180 -> 640x360, adaptive_motion: off, upscale_safe: hermite)
+				// so AdaptiveDownscaleStage::ReadGrain acquires kP10gGrainLevel (AcquireForm::Gpu) on every frame
 				// without depending on external SSimDownscaler.glsl!
+				// Use darkEdgeY = 0 in BuildGrainAndEdgeFrameP010 and keep only a single 16-row top dark strip y in [0..16)
+				// (block row by=0, bin 0, excluded by zero-energy NLF rule) for the slot marker so midtone NLF_s(bin 3)
+				// and the 5x5 block minimum are never collapsed by dark bands straddling active rows.
+				// Overlay a persistent static HF texture (40 * sin(1.2x) * cos(1.2y)) alongside sigmaY = 16.0 white noise
+				// strictly within limited P010 [64..940] so single-frame Unit-4 overestimates N_unit4 (~682, sqrt~6.5 8-bit)
+				// while temporal L1/L2 cancels the static HF term (I/N_unit4 ~0.36 >= 0.25 skipEnergyFrac, N_b ~216, sqrt~3.7 8-bit).
 				const int gsSrcW = 320, gsSrcH = 180;
+				const int gsMarkerBandH = 16;
 				std::vector<std::vector<BYTE>> grainSeq;
 				for (int i = 0; i < 8; ++i)
 				{
-					std::vector<BYTE> gf = BuildGrainAndEdgeFrameP010(gsSrcW, gsSrcH, 0x7700ULL + static_cast<uint64_t>(i), 3.5, 2.0, 420, 64);
+					std::vector<BYTE> gf = BuildGrainAndEdgeFrameP010(gsSrcW, gsSrcH, 0x7700ULL + static_cast<uint64_t>(i), 16.0, 2.0, 420, 0);
+					// Overlay deterministic persistent static HF texture strictly inside limited P010 [64..940] on active rows.
+					const uint16_t* const yPlane = reinterpret_cast<const uint16_t*>(gf.data());
+					for (int y = gsMarkerBandH; y < gsSrcH; ++y)
+					{
+						const double cy = std::cos(1.2 * static_cast<double>(y));
+						for (int x = 0; x < gsSrcW; ++x)
+						{
+							const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(gsSrcW) + static_cast<size_t>(x);
+							const int baseCode = static_cast<int>(yPlane[idx] >> 6);
+							const double hfTex = 40.0 * std::sin(1.2 * static_cast<double>(x)) * cy;
+							SetP010Y(gf, gsSrcW, x, y, ClampIntRange(static_cast<int>(std::llround(static_cast<double>(baseCode) + hfTex)), 64, 940));
+						}
+					}
+					// Clear top 16-row marker strip (by=0, bin 0) to neutral limited black (Y=64, Cb=Cr=512).
+					for (int y = 0; y < gsMarkerBandH; ++y)
+						for (int x = 0; x < gsSrcW; ++x)
+							SetP010Y(gf, gsSrcW, x, y, 64);
+					for (int cy = 0; cy < gsMarkerBandH / 2; ++cy)
+						for (int cx = 0; cx < gsSrcW / 2; ++cx)
+							SetP010Uv(gf, gsSrcW, gsSrcH, cx, cy, 512, 512);
 					// Stamp ground-truth 8-slot pool index marker in top dark border [4+i*12 .. 10+i*12) x [2..6)
 					// (-> [8+i*24 .. 20+i*24) x [4..12) after 2x upscale, strictly outside gsRoi {24, 24, W-24, H-24})
 					// so all legs compare the exact same dequeued grainSeq[slot] regardless of startup prime drops.
@@ -3471,7 +3498,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				{
 					const std::string inCfg = std::string("grain_separation: ") + gsMode +
 						"\ngrain_sep_repeat_gate: " + (repeatGateAuto ? "auto\n" : "off\n") +
-						"adaptive_upscale: on\nadaptive_motion: off\n";
+						"adaptive_upscale: on\nadaptive_motion: off\nupscale_safe: hermite\n";
 					SoakLegOptions opt;
 					opt.name = tag;
 					opt.useSections = true;
@@ -3557,25 +3584,40 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				const auto vpGsOff = VpStatusText::ReadRendererModule<char>(legGsOff.vpModuleStatus);
 				const auto vpGsMin = VpStatusText::ReadRendererModule<char>(legGsMin.vpModuleStatus);
 				const auto vpGsFull = VpStatusText::ReadRendererModule<char>(legGsFull.vpModuleStatus);
+				const auto vpGsGateOff = VpStatusText::ReadRendererModule<char>(legGsGateOff.vpModuleStatus);
 				Assert::IsFalse(vpGsOff.grainSeparation.Shown(), L"grain_separation: off must hide grainSeparation status line");
-				Assert::IsTrue(vpGsMin.grainSeparation.Shown() && vpGsFull.grainSeparation.Shown(),
-					SweepWide("grain_separation: minimal/full must publish live grainSeparation status line (min='" +
-						legGsMin.vpModuleStatus + "', full='" + legGsFull.vpModuleStatus + "')").c_str());
+				Assert::IsTrue(vpGsMin.grainSeparation.Shown() && vpGsFull.grainSeparation.Shown() && vpGsGateOff.grainSeparation.Shown(),
+					SweepWide("grain_separation: minimal/full/lean must publish live grainSeparation status line (min='" +
+						legGsMin.vpModuleStatus + "', full='" + legGsFull.vpModuleStatus +
+						"', lean='" + legGsGateOff.vpModuleStatus + "')").c_str());
+				// Verify exact GrainTierPolicy::StatusLine() format ("grain separation: <tier> (<back>+<ahead>)...").
+				Assert::IsTrue(vpGsMin.grainSeparation.text.find("grain separation: minimal (6+0)") == 0,
+					SweepWide("grain_separation: minimal must publish exact minimal (6+0) tier status, got: '" +
+						vpGsMin.grainSeparation.text + "'").c_str());
+				Assert::IsTrue(vpGsFull.grainSeparation.text.find("grain separation: full (8+") == 0,
+					SweepWide("grain_separation: full must publish exact full (8+N) tier status, got: '" +
+						vpGsFull.grainSeparation.text + "'").c_str());
+				Assert::IsTrue(vpGsGateOff.grainSeparation.text.find("grain separation: lean (") == 0,
+					SweepWide("grain_separation: lean must publish exact lean tier status, got: '" +
+						vpGsGateOff.grainSeparation.text + "'").c_str());
 				Assert::AreNotEqual(vpGsMin.grainSeparation.text, vpGsFull.grainSeparation.text,
 					L"grain_separation: minimal and full must report distinct tier status lines");
 				Assert::IsTrue(legGsGateOff.fallbacksStatus.find("grain_sep_repeat_gate") != std::string::npos,
 					SweepWide("grain_sep_repeat_gate: off must surface fallback visibly, got: " + legGsGateOff.fallbacksStatus).c_str());
+				// On the live DLL path OfferGrainSeparationFrame fills P10g-only (wantPixelOutputs=false, no Option-B neighbours),
+				// so activeTier differentiates tier policy/status while L1/L2 drives kP10gGrainLevel identically across active tiers
+				// (direct Option-B CleanD/GrainD tier differentiation is tested in the TemporalEstimator::Compute test above).
 				const RectInt gsRoi{ 24, 24, W - 24, H - 24 };
 				const DiffMetrics gsMinVsOff = MeasureMaxAbsAndMeanDiff(gsImgMin, gsImgOff, gsRoi);
 				const DiffMetrics gsFullVsOff = MeasureMaxAbsAndMeanDiff(gsImgFull, gsImgOff, gsRoi);
 				const DiffMetrics gsGateOffVsOff = MeasureMaxAbsAndMeanDiff(gsImgGateOff, gsImgOff, gsRoi);
-				Assert::IsTrue(gsMinVsOff.maxAbsCode >= 1.0 && gsFullVsOff.maxAbsCode >= 1.0 &&
-					gsFullVsOff.meanAbsDelta > gsMinVsOff.meanAbsDelta &&
-					gsGateOffVsOff.maxAbsCode >= 1.0,
-					SweepWide("Live grain_separation tiers must actively modulate 2x hybrid adaptive_upscale pixels vs off "
-						"(minMeanAbs=" + std::to_string(gsMinVsOff.meanAbsDelta) +
-						", fullMeanAbs=" + std::to_string(gsFullVsOff.meanAbsDelta) +
-						", gateOffMax=" + std::to_string(gsGateOffVsOff.maxAbsCode) + ")").c_str());
+				Assert::IsTrue(gsMinVsOff.maxAbsCode >= 1.0 && gsMinVsOff.meanAbsDelta >= 0.10 &&
+					gsFullVsOff.maxAbsCode >= 1.0 && gsFullVsOff.meanAbsDelta >= 0.10 &&
+					gsGateOffVsOff.maxAbsCode >= 1.0 && gsGateOffVsOff.meanAbsDelta >= 0.10,
+					SweepWide("Live grain_separation tiers must strongly modulate 2x hybrid adaptive_upscale pixels vs off "
+						"(min max=" + std::to_string(gsMinVsOff.maxAbsCode) + " meanAbs=" + std::to_string(gsMinVsOff.meanAbsDelta) +
+						", full max=" + std::to_string(gsFullVsOff.maxAbsCode) + " meanAbs=" + std::to_string(gsFullVsOff.meanAbsDelta) +
+						", gateOff max=" + std::to_string(gsGateOffVsOff.maxAbsCode) + " meanAbs=" + std::to_string(gsGateOffVsOff.meanAbsDelta) + ")").c_str());
 				Assert::IsTrue(MeasureMeanLuma10(gsImgFull, gsRoi, false) > 100.0,
 					L"Live grain_separation: full output must stay finite and non-collapsed");
 			}

@@ -2556,8 +2556,12 @@ namespace VideoProcessorTest
 		TEST_METHOD(FindProductEntryNullIdReturnsNull)
 		{
 			Assert::IsNull(FallbackCatalog::FindProductEntry(nullptr));
+			// Negative control: an unknown non-null ID returns nullptr.
+			Assert::IsNull(FallbackCatalog::FindProductEntry("product.does_not_exist"));
 			// Positive control: a known catalog product ID resolves to a non-null entry.
-			Assert::IsNotNull(FallbackCatalog::FindProductEntry("p13_source_ring"));
+			const FallbackCatalog::ProductEntry* const known = FallbackCatalog::FindProductEntry("product.unit_version");
+			Assert::IsNotNull(known);
+			Assert::AreEqual(std::string("product.unit_version"), std::string(known->id));
 		}
 	};
 }

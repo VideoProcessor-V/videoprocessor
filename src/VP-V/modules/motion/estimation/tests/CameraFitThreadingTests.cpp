@@ -13,7 +13,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <future>
+#include <memory>
+#include <mutex>
 #include <thread>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -421,63 +424,147 @@ namespace VideoProcessorTest
 		{
 			for (int iter = 0; iter < 20; ++iter)
 			{
-				LaneRig rig;
-				rig.Configure();
-				CameraLink::FitCounters counters;
-				CameraLink::CameraFitProducer producer(CameraModel::Config(), &counters);
-				VpSkeleton::LaneLease first = rig.Source()();
-				CameraLink::CameraRecordPool pool(first.table->Find(VpSkeleton::kP7CameraFit)->Ring());
-				std::mutex gateMx;
-				std::condition_variable gateCv;
-				bool inJob1 = false;
-				bool releaseJob1 = false;
-				std::atomic<bool> waiterEntered{ false };
+				struct SharedState
+				{
+					LaneRig rig;
+					CameraLink::FitCounters counters;
+					std::unique_ptr<CameraLink::CameraFitProducer> producer;
+					std::unique_ptr<CameraLink::CameraRecordPool> pool;
+					std::mutex gateMx;
+					std::condition_variable gateCv;
+					bool inJob1 = false;
+					bool releaseJob1 = false;
+					std::atomic<bool> waiterEntered{ false };
+					// Declared last so worker destroys (and joins its thread) before gateMx/pool/producer/counters/rig.
+					std::shared_ptr<CameraLink::CameraFitWorker> worker;
+
+					void ReleaseJob1()
+					{
+						std::lock_guard<std::mutex> lk(gateMx);
+						releaseJob1 = true;
+						gateCv.notify_all();
+					}
+				};
+
+				struct ThreadGuard
+				{
+					std::shared_ptr<SharedState> state;
+					std::thread thread;
+					std::future<void> done;
+					bool timedOut = false;
+
+					bool WaitAndFinish(std::chrono::milliseconds timeout)
+					{
+						const bool ready = done.valid() && done.wait_for(timeout) == std::future_status::ready;
+						if (thread.joinable())
+						{
+							if (ready)
+								thread.join();
+							else
+							{
+								timedOut = true;
+								thread.detach();
+							}
+						}
+						return ready;
+					}
+
+					~ThreadGuard()
+					{
+						if (state)
+							state->ReleaseJob1();
+						if (thread.joinable())
+						{
+							if (!timedOut && done.valid() && done.wait_for(std::chrono::seconds(2)) == std::future_status::ready)
+								thread.join();
+							else
+								thread.detach();
+						}
+					}
+				};
+
+				std::shared_ptr<SharedState> state = std::make_shared<SharedState>();
+				state->rig.Configure();
+				state->producer.reset(new CameraLink::CameraFitProducer(CameraModel::Config(), &state->counters));
+				VpSkeleton::LaneLease first = state->rig.Source()();
+				state->pool.reset(new CameraLink::CameraRecordPool(first.table->Find(VpSkeleton::kP7CameraFit)->Ring()));
+				std::weak_ptr<SharedState> weakState = state;
 				CameraLink::CameraFitEnv env;
 				env.lease = first;
-				env.leaseSource = rig.Source();
-				env.pool = &pool;
-				env.counters = &counters;
+				env.leaseSource = state->rig.Source();
+				env.pool = state->pool.get();
+				env.counters = &state->counters;
 				env.queueCapacity = 8;
-				env.onResult = [&](const CameraLink::CameraFitJob& job, const CameraLink::CameraFitResult&, CameraLink::PublishOutcome) {
+				env.onResult = [weakState](const CameraLink::CameraFitJob& job, const CameraLink::CameraFitResult&, CameraLink::PublishOutcome) {
 					if (job.seq == 1u)
 					{
-						std::unique_lock<std::mutex> lk(gateMx);
-						inJob1 = true;
-						gateCv.notify_all();
-						gateCv.wait_for(lk, std::chrono::seconds(5), [&]() { return releaseJob1; });
+						std::shared_ptr<SharedState> s = weakState.lock();
+						if (!s)
+							return;
+						std::unique_lock<std::mutex> lk(s->gateMx);
+						s->inJob1 = true;
+						s->gateCv.notify_all();
+						s->gateCv.wait_for(lk, std::chrono::seconds(5), [&]() { return s->releaseJob1; });
 					}
 				};
 				first = VpSkeleton::LaneLease();
-				CameraLink::CameraFitWorker worker(producer, env);
+				state->worker = std::make_shared<CameraLink::CameraFitWorker>(*state->producer, env);
 				env.lease = VpSkeleton::LaneLease();
-				Assert::IsTrue(worker.Start());
+
+				ThreadGuard waiterGuard;
+				waiterGuard.state = state;
+				ThreadGuard stopperGuard;
+				stopperGuard.state = state;
+
+				Assert::IsTrue(state->worker->Start());
 				for (int i = 1; i <= 8; ++i)
-					worker.Submit(CameraLinkTest::PanJob(static_cast<uint64_t>(i), 5.0 + i * 0.1));
+					state->worker->Submit(CameraLinkTest::PanJob(static_cast<uint64_t>(i), 5.0 + i * 0.1));
 				{
-					std::unique_lock<std::mutex> lk(gateMx);
-					Assert::IsTrue(gateCv.wait_for(lk, std::chrono::seconds(5), [&]() { return inJob1; }),
+					std::unique_lock<std::mutex> lk(state->gateMx);
+					Assert::IsTrue(state->gateCv.wait_for(lk, std::chrono::seconds(5), [&]() { return state->inJob1; }),
 						L"worker must reach blocking job 1 before waiter enters WaitIdle");
 				}
-				std::promise<void> donePromise;
-				std::future<void> doneFuture = donePromise.get_future();
-				std::thread waiter([&]() {
-					waiterEntered.store(true, std::memory_order_release);
-					worker.WaitIdle();
-					donePromise.set_value();
+				std::shared_ptr<std::promise<void>> donePromise = std::make_shared<std::promise<void>>();
+				waiterGuard.done = donePromise->get_future();
+				std::shared_ptr<CameraLink::CameraFitWorker> workerForWaiter = state->worker;
+				waiterGuard.thread = std::thread([state, workerForWaiter, donePromise]() {
+					state->waiterEntered.store(true, std::memory_order_release);
+					workerForWaiter->WaitIdle();
+					donePromise->set_value();
 				});
-				while (!waiterEntered.load(std::memory_order_acquire))
+				while (!state->waiterEntered.load(std::memory_order_acquire))
 					std::this_thread::yield();
 				std::this_thread::sleep_for(std::chrono::milliseconds(5));
-				Assert::IsTrue(doneFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout,
+				Assert::IsTrue(waiterGuard.done.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout,
 					L"waiter must be parked inside WaitIdle while blocking job 1 holds the worker");
+
+				// Launch Stop() on a helper thread while job 1 is still blocked and wait until Submit()
+				// refuses after Stop() sets m_stopped, proving Stop() and WaitIdle() genuinely overlap.
+				std::shared_ptr<std::promise<void>> stopPromise = std::make_shared<std::promise<void>>();
+				stopperGuard.done = stopPromise->get_future();
+				std::shared_ptr<CameraLink::CameraFitWorker> workerForStopper = state->worker;
+				stopperGuard.thread = std::thread([state, workerForStopper, stopPromise]() {
+					workerForStopper->Stop();
+					stopPromise->set_value();
+				});
+				const CameraLink::CameraFitJob probeJob = CameraLinkTest::PanJob(9u, 5.9);
+				const auto stopDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				bool sawRefusedAfterStop = false;
+				while (std::chrono::steady_clock::now() < stopDeadline)
 				{
-					std::lock_guard<std::mutex> lk(gateMx);
-					releaseJob1 = true;
-					gateCv.notify_all();
+					if (!state->worker->Submit(probeJob) &&
+						state->counters.refusedAfterStop.load(std::memory_order_acquire) >= 1u)
+					{
+						sawRefusedAfterStop = true;
+						break;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
 				}
-				worker.Stop();
-				const bool woke = doneFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
-				waiter.join();
+				state->ReleaseJob1();
+				Assert::IsTrue(sawRefusedAfterStop, L"Stop must begin and cause Submit to return false while job 1 is blocked");
+				const bool stopped = stopperGuard.WaitAndFinish(std::chrono::seconds(5));
+				const bool woke = waiterGuard.WaitAndFinish(std::chrono::seconds(5));
+				Assert::IsTrue(stopped, L"Stop must finish once blocking job 1 is released");
 				Assert::IsTrue(woke, L"WaitIdle must wake and return when Stop clears pending work");
 			}
 		}

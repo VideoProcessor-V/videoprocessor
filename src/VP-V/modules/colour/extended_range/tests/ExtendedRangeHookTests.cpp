@@ -165,27 +165,77 @@ namespace VideoProcessorTest
 					if (!ws) stripped.push_back(ch);
 					else pushSpace();
 				}
-				const size_t hoistPos = stripped.find("const bool originalPath = m_unattachedOriginalLock.load(");
-				Assert::IsTrue(hoistPos != std::string::npos &&
-					stripped.find("impl->unattachedOriginalLock.load(", hoistPos) != std::string::npos &&
-					stripped.find("impl->pipelineSlots.OriginalPathway()", hoistPos) != std::string::npos,
-					L"StatusMethods.inl must hoist originalPath from unattachedOriginalLock and impl->pipelineSlots.OriginalPathway()");
-				const size_t gatePos = stripped.find("if (impl && !originalPath) {", hoistPos);
+				auto findMatchingBrace = [](const std::string& src, size_t openBrace) -> size_t {
+					if (openBrace == std::string::npos || openBrace >= src.size() || src[openBrace] != '{')
+						return std::string::npos;
+					int depth = 0;
+					for (size_t i = openBrace; i < src.size(); ++i)
+					{
+						const char ch = src[i];
+						if (ch == 'R' && i + 1 < src.size() && src[i + 1] == '"')
+						{
+							const size_t openParen = src.find('(', i + 2);
+							if (openParen != std::string::npos)
+							{
+								const std::string delim = ")" + src.substr(i + 2, openParen - (i + 2)) + "\"";
+								const size_t closePos = src.find(delim, openParen + 1);
+								if (closePos != std::string::npos)
+								{
+									i = closePos + delim.size() - 1;
+									continue;
+								}
+							}
+						}
+						if (ch == '"' || ch == '\'')
+						{
+							const char quote = ch;
+							for (++i; i < src.size(); ++i)
+							{
+								if (src[i] == '\\' && i + 1 < src.size())
+									++i;
+								else if (src[i] == quote)
+									break;
+							}
+							continue;
+						}
+						if (ch == '{') ++depth;
+						else if (ch == '}' && --depth == 0) return i;
+					}
+					return std::string::npos;
+				};
+				const size_t fnPos = stripped.find("RendererState::GetModuleStatus(");
+				Assert::IsTrue(fnPos != std::string::npos,
+					L"StatusMethods.inl must define RendererState::GetModuleStatus(");
+				const size_t fnOpen = stripped.find('{', fnPos);
+				const size_t fnClose = findMatchingBrace(stripped, fnOpen);
+				Assert::IsTrue(fnOpen != std::string::npos && fnClose != std::string::npos && fnClose > fnOpen,
+					L"StatusMethods.inl RendererState::GetModuleStatus body must close cleanly");
+				const std::string methodBody = stripped.substr(fnPos, fnClose - fnPos + 1);
+
+				const size_t hoistPos = methodBody.find("const bool originalPath = m_unattachedOriginalLock.load(");
+				Assert::IsTrue(hoistPos != std::string::npos,
+					L"GetModuleStatus must hoist originalPath from m_unattachedOriginalLock.load(");
+				const size_t initEnd = methodBody.find(';', hoistPos);
+				Assert::IsTrue(initEnd != std::string::npos,
+					L"GetModuleStatus originalPath declaration must terminate");
+				const std::string originalPathExpr = methodBody.substr(hoistPos, initEnd - hoistPos);
+				Assert::IsTrue(
+					originalPathExpr.find("!impl") != std::string::npos &&
+					originalPathExpr.find("impl->unattachedOriginalLock.load(") != std::string::npos &&
+					originalPathExpr.find("impl->pipelineSlots.OriginalPathway()") != std::string::npos,
+					L"GetModuleStatus must compute originalPath from m_unattachedOriginalLock, !impl, impl->unattachedOriginalLock, and impl->pipelineSlots.OriginalPathway()");
+				const size_t gatePos = methodBody.find("if (impl && !originalPath) {", hoistPos);
 				Assert::IsTrue(gatePos != std::string::npos,
-					L"StatusMethods.inl must gate VP-V module status lines on !originalPath");
-				int depth = 0;
-				size_t blockEnd = gatePos;
-				for (size_t i = stripped.find('{', gatePos); i < stripped.size(); ++i)
-				{
-					if (stripped[i] == '{') ++depth;
-					else if (stripped[i] == '}' && --depth == 0) { blockEnd = i; break; }
-				}
-				Assert::IsTrue(blockEnd > gatePos, L"StatusMethods.inl OriginalPathway guard block must close");
-				const std::string guardedBlock = stripped.substr(gatePos, blockEnd - gatePos);
+					L"GetModuleStatus must gate VP-V module status lines on if (impl && !originalPath) {");
+				const size_t blockOpen = methodBody.find('{', gatePos);
+				const size_t blockEnd = findMatchingBrace(methodBody, blockOpen);
+				Assert::IsTrue(blockEnd != std::string::npos && blockEnd > gatePos,
+					L"GetModuleStatus OriginalPathway guard block must close");
+				const std::string guardedBlock = methodBody.substr(gatePos, blockEnd - gatePos + 1);
 				Assert::IsTrue(
 					guardedBlock.find("lines.appearance.Set(") != std::string::npos &&
 					guardedBlock.find("lines.btbWtw.Set(") != std::string::npos,
-					L"StatusMethods.inl must gate lines.btbWtw on !OriginalPathway() matching lines.appearance");
+					L"GetModuleStatus must gate lines.btbWtw on !originalPath matching lines.appearance");
 
 				// Negative controls: without the !OriginalPathway() gate, a paused switch leaks stale VP-V text
 				// and a cold Original start leaks an empty btb_wtw= wire entry.
@@ -193,8 +243,21 @@ namespace VideoProcessorTest
 				Assert::IsFalse(stale.empty(), L"negative control: stage retains VP-V status when paused without a new frame");
 				VpStatusText::RendererLines<char> unguardedPaused;
 				unguardedPaused.btbWtw.Set(true, stale);
-				Assert::IsTrue(VpStatusText::ComposeRendererModule(unguardedPaused).find("btb_wtw=kept") != std::string::npos,
+				const std::string unguardedWire = VpStatusText::ComposeRendererModule(unguardedPaused);
+				Assert::IsTrue(unguardedWire.find("btb_wtw=kept") != std::string::npos,
 					L"negative control: unguarded paused switch leaks stale btb_wtw onto Original");
+				const VpStatusText::RendererLines<char> unguardedParsed = VpStatusText::ReadRendererModule(unguardedWire);
+				Assert::IsTrue(unguardedParsed.btbWtw.known,
+					L"positive control: unguarded paused wire parses btbWtw as known");
+				VpStatusText::CtrlILines<char> unguardedCtrlI;
+				unguardedCtrlI.btbWtw = unguardedParsed.btbWtw.text;
+				const VpStatusText::CtrlIRows<char> unguardedRows = VpStatusText::BuildCtrlIRows(unguardedCtrlI);
+				bool sawBtbWtwRow = false;
+				for (const auto& row : unguardedRows.afterShaders)
+					if (row.label == "BTB/WTW:")
+						sawBtbWtwRow = true;
+				Assert::IsTrue(sawBtbWtwRow,
+					L"positive control: BuildCtrlIRows emits a BTB/WTW: row when unguardedPaused leaks stale status");
 				VpStatusText::RendererLines<char> unguardedCold;
 				unguardedCold.btbWtw.Set(true, "");
 				Assert::AreEqual(std::string("btb_wtw="), VpStatusText::ComposeRendererModule(unguardedCold),

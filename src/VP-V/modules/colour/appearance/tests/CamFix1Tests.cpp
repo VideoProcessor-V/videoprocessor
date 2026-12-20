@@ -28,6 +28,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -393,34 +394,43 @@ namespace Tests
 				return out;
 			};
 
-			// Matched dark baseline (apx_veil == 0) on the exact same ramp.
-			RoomLight::Smoother darkSmoother;
-			AppearanceStage::Inputs darkIn;
-			darkIn.on = true;
-			darkIn.signalPq = false;
-			darkIn.sourceSdr = true;
-			darkIn.outputGamma = 2.4;
-			darkIn.strength = 1.0;
-			darkIn.screenWhiteNits = 48.0;
-			darkIn.toeKnee = 0.0;
-			darkIn.room.room = RoomLight::Room::Auto;
-			darkIn.room.reflectNitsPerLux = 0.2;
-			darkIn.room.maxBlackNits = 5.0;
-			darkIn.recordAvailable = true;
-			darkIn.record.valid = true;
-			darkIn.record.smoothedLux = 0.0;
-			const AppearanceStage::Decision dDark = AppearanceStage::Decide(darkIn, darkSmoother);
-			Assert::IsTrue(dDark.active);
-			Assert::AreEqual(0.0f, dDark.uniforms.veil, 1e-7f, L"matched dark baseline must have apx_veil == 0");
-			const std::vector<float> outDark = renderRamp(dDark);
-
 			// Lit case (non-zero apx_veil) on the exact same ramp.
 			RoomLight::Smoother litSmoother;
-			AppearanceStage::Inputs litIn = darkIn;
+			AppearanceStage::Inputs litIn;
+			litIn.on = true;
+			litIn.signalPq = false;
+			litIn.sourceSdr = true;
+			litIn.outputGamma = 2.4;
+			litIn.strength = 1.0;
+			litIn.screenWhiteNits = 48.0;
+			litIn.toeKnee = 0.0;
+			litIn.room.room = RoomLight::Room::Auto;
+			litIn.room.reflectNitsPerLux = 0.2;
+			litIn.room.maxBlackNits = 5.0;
+			litIn.recordAvailable = true;
+			litIn.record.valid = true;
 			litIn.record.smoothedLux = 150.0;
 			const AppearanceStage::Decision dLit = AppearanceStage::Decide(litIn, litSmoother);
 			Assert::IsTrue(dLit.active);
 			Assert::IsTrue(dLit.uniforms.veil > 0.04f, L"non-zero apx_veil required");
+
+			// Matched zero-veil baseline: clone dLit (identical aps_*/apr_* & La) and override ONLY apx_veil to 0.0
+			// so only ap_flare differs between the two GPU renders.
+			AppearanceStage::Decision dDark = dLit;
+			dDark.uniforms.veil = 0.0f;
+			bool overrodeVeil = false;
+			for (auto& kv : dDark.parameters)
+			{
+				if (std::strcmp(kv.first, "apx_veil") == 0)
+				{
+					kv.second = 0.0;
+					overrodeVeil = true;
+					break;
+				}
+			}
+			Assert::IsTrue(overrodeVeil, L"dLit parameters must include apx_veil");
+			Assert::AreEqual(0.0f, dDark.uniforms.veil, 1e-7f, L"matched zero-veil baseline must have apx_veil == 0");
+			const std::vector<float> outDark = renderRamp(dDark);
 			const std::vector<float> outLit = renderRamp(dLit);
 
 			double prev = -1.0;
@@ -888,45 +898,109 @@ namespace Tests
 			Assert::AreEqual(inv[0], Fix1Param(d, "apn_00"), 1e-12);
 			Assert::AreEqual(inv[8], Fix1Param(d, "apn_22"), 1e-12);
 			const std::string glsl = Fix1ReadUp("shaders\\vp_cam16_appearance.glsl");
-			Assert::IsFalse(Fix1Has(glsl, "inverse(toXyz)"));
-			// Behavioral 6-step gamut-compression bisection convergence check on an out-of-gamut BT.2020 color:
-			// after 6 bisections on [0, M0], residual |M_hi - M_lo| / M0 == 1/64 (~1.56%) and the compressed
-			// chroma lands inside [0, 1] RGB (while the uncompressed input leaves the gamut).
+			// Strip GLSL // and /* */ comments so comments cannot satisfy structural checks.
+			std::string code;
+			code.reserve(glsl.size());
+			for (size_t i = 0; i < glsl.size();)
+			{
+				if (i + 1 < glsl.size() && glsl[i] == '/' && glsl[i + 1] == '/')
+				{
+					while (i < glsl.size() && glsl[i] != '\n') ++i;
+				}
+				else if (i + 1 < glsl.size() && glsl[i] == '/' && glsl[i + 1] == '*')
+				{
+					i += 2;
+					while (i + 1 < glsl.size() && !(glsl[i] == '*' && glsl[i + 1] == '/')) ++i;
+					if (i + 1 < glsl.size()) i += 2;
+					code.push_back(' ');
+				}
+				else
+				{
+					code.push_back(glsl[i++]);
+				}
+			}
+			Assert::IsFalse(std::regex_search(code, std::regex(R"(\binverse\s*\(\s*toXyz\s*\))")),
+				L"vp_cam16_appearance.glsl must not invert toXyz per pixel");
+			std::smatch oorMatch;
+			const std::regex oorRx(R"(if\s*\(\s*ap_out_of_range\s*\(\s*outLin\s*\)\s*\)\s*\{)");
+			Assert::IsTrue(std::regex_search(code, oorMatch, oorRx),
+				L"vp_cam16_appearance.glsl must contain if (ap_out_of_range(outLin)) { ... }");
+			const size_t oorOpen = static_cast<size_t>(oorMatch.position() + oorMatch.length() - 1);
+			int oorDepth = 0;
+			size_t oorClose = std::string::npos;
+			for (size_t i = oorOpen; i < code.size(); ++i)
+			{
+				if (code[i] == '{') ++oorDepth;
+				else if (code[i] == '}' && --oorDepth == 0) { oorClose = i; break; }
+			}
+			Assert::IsTrue(oorClose != std::string::npos,
+				L"if (ap_out_of_range(outLin)) block must close cleanly");
+			const std::string oorBody = code.substr(oorOpen, oorClose - oorOpen + 1);
+			Assert::IsTrue(std::regex_search(oorBody,
+				std::regex(R"(for\s*\(\s*int\s+i\s*=\s*0\s*;\s*i\s*<\s*6\s*;\s*(?:\+\+i|i\+\+|i\s*\+=\s*1)\s*\))")),
+				L"gamut compression must use a bounded 6-step for loop inside if (ap_out_of_range(outLin))");
+			Assert::IsTrue(std::regex_search(oorBody,
+				std::regex(R"(0\.5\s*\*\s*\(\s*lo\s*\+\s*hi\s*\)|\(\s*lo\s*\+\s*hi\s*\)\s*\*\s*0\.5)")),
+				L"6-step bisection loop must compute midpoint of [lo, hi]");
+			Assert::IsTrue(std::regex_search(oorBody,
+				std::regex(R"(ap_out_of_range\s*\(\s*fromXyz\s*\*\s*ap_inverse\s*\(\s*jmh\.x\s*,\s*mid\s*,\s*jmh\.z\s*\))")),
+				L"6-step bisection must test ap_out_of_range(fromXyz * ap_inverse(jmh.x, mid, jmh.z) ...)");
+			Assert::IsTrue(std::regex_search(oorBody, std::regex(R"(\bhi\s*=\s*mid\s*;)")) &&
+				std::regex_search(oorBody, std::regex(R"(\blo\s*=\s*mid\s*;)")),
+				L"6-step bisection must narrow hi = mid and lo = mid");
+			Assert::IsFalse(std::regex_search(oorBody, std::regex(R"(\bwhile\s*\()")),
+				L"gamut compression must not use an unbounded while loop");
+
+			// Behavioral out-of-gamut convergence check through real Cam16::Forward / Cam16::Inverse and DvMath::Invert:
+			// map an out-of-gamut BT.2020 color into BT.709 under dim reference -> dark screen conditions.
+			const double bt709[9] = { 0.4124, 0.3576, 0.1805, 0.2126, 0.7152, 0.0722, 0.0193, 0.1192, 0.9505 };
+			double inv709[9] = {};
+			Assert::IsTrue(DvMath::Invert(bt709, inv709));
+			double white709[3] = {};
+			AppearanceStage::WhiteXyz(bt709, white709);
+			const Cam16::Prepared refPrep = Cam16::Prepare(Cam16::MakeConditions(100.0, Cam16::kSurroundDim, 0.2, 20.0, white709));
+			const Cam16::Prepared scrPrep = Cam16::Prepare(Cam16::MakeConditions(48.0, Cam16::kSurroundDark, 0.2, 20.0, white709));
 			const double oogRgb[3] = { 1.0, 0.0, 0.25 };
-			const double oogXyz[3] = {
-				bt2020[0] * oogRgb[0] + bt2020[1] * oogRgb[1] + bt2020[2] * oogRgb[2],
-				bt2020[3] * oogRgb[0] + bt2020[4] * oogRgb[1] + bt2020[5] * oogRgb[2],
-				bt2020[6] * oogRgb[0] + bt2020[7] * oogRgb[1] + bt2020[8] * oogRgb[2]
-			};
-			const double d65Rgb[3] = { 0.95047, 1.0, 1.08883 };
-			auto toLinear709 = [&](double mScale) -> std::array<double, 3> {
-				// Pure BT.2020-to-BT.709 chroma blend along constant-luminance axis at scale mScale.
-				const double xyz[3] = {
-					d65Rgb[0] * oogXyz[1] + mScale * (oogXyz[0] - d65Rgb[0] * oogXyz[1]),
-					oogXyz[1],
-					d65Rgb[2] * oogXyz[1] + mScale * (oogXyz[2] - d65Rgb[2] * oogXyz[1])
-				};
-				// XYZ -> sRGB linear (IEC 61966-2-1)
+			const Cam16::Vec3 oogXyz100 = { {
+				100.0 * (bt2020[0] * oogRgb[0] + bt2020[1] * oogRgb[1] + bt2020[2] * oogRgb[2]),
+				100.0 * (bt2020[3] * oogRgb[0] + bt2020[4] * oogRgb[1] + bt2020[5] * oogRgb[2]),
+				100.0 * (bt2020[6] * oogRgb[0] + bt2020[7] * oogRgb[1] + bt2020[8] * oogRgb[2])
+			} };
+			const Cam16::Appearance jmh = Cam16::Forward(refPrep, oogXyz100);
+			Assert::IsTrue(std::isfinite(jmh.J) && std::isfinite(jmh.M) && std::isfinite(jmh.h) && jmh.M > 0.0);
+			auto camToRgb709 = [&](double m) -> std::array<double, 3> {
+				const Cam16::Vec3 xyz = Cam16::Inverse(scrPrep, jmh.J, m, jmh.h);
 				return {
-					 3.2404542 * xyz[0] - 1.5371385 * xyz[1] - 0.4985314 * xyz[2],
-					-0.9692660 * xyz[0] + 1.8760108 * xyz[1] + 0.0415560 * xyz[2],
-					 0.0556434 * xyz[0] - 0.2040259 * xyz[1] + 1.0572252 * xyz[2]
+					0.01 * (inv709[0] * xyz[0] + inv709[1] * xyz[1] + inv709[2] * xyz[2]),
+					0.01 * (inv709[3] * xyz[0] + inv709[4] * xyz[1] + inv709[5] * xyz[2]),
+					0.01 * (inv709[6] * xyz[0] + inv709[7] * xyz[1] + inv709[8] * xyz[2])
 				};
 			};
 			auto outOfGamut = [](const std::array<double, 3>& rgb) {
-				return rgb[0] < 0.0 || rgb[1] < 0.0 || rgb[2] < 0.0 || rgb[0] > 1.0 || rgb[1] > 1.0 || rgb[2] > 1.0;
+				return !(std::isfinite(rgb[0]) && std::isfinite(rgb[1]) && std::isfinite(rgb[2]) &&
+					rgb[0] >= 0.0 && rgb[1] >= 0.0 && rgb[2] >= 0.0 &&
+					rgb[0] <= 1.0 && rgb[1] <= 1.0 && rgb[2] <= 1.0);
 			};
-			Assert::IsTrue(outOfGamut(toLinear709(1.0)), L"negative control: uncompressed BT.2020 primary leaves BT.709 gamut");
-			Assert::IsFalse(outOfGamut(toLinear709(0.0)), L"achromatic anchor must be inside gamut");
-			double lo = 0.0, hi = 1.0;
+			Assert::IsTrue(outOfGamut(camToRgb709(jmh.M)),
+				L"negative control: uncompressed Cam16::Forward/Inverse leaves BT.709 gamut");
+			Assert::IsFalse(outOfGamut(camToRgb709(0.0)),
+				L"achromatic Cam16::Inverse anchor (M = 0) must lie inside BT.709 gamut");
+			double lo = 0.0, hi = jmh.M;
 			for (int i = 0; i < 6; ++i)
 			{
 				const double mid = 0.5 * (lo + hi);
-				if (outOfGamut(toLinear709(mid))) hi = mid;
+				if (outOfGamut(camToRgb709(mid))) hi = mid;
 				else lo = mid;
 			}
-			Assert::IsFalse(outOfGamut(toLinear709(lo)), L"6-step bisection lower bound must stay inside gamut");
-			Assert::AreEqual(1.0 / 64.0, hi - lo, 1e-12, L"6-step bisection bounds residual to 1/64 (~1.56%)");
+			Assert::IsTrue(lo > 0.0 && lo < jmh.M, L"compressed M must lie strictly in (0, M0)");
+			Assert::IsFalse(outOfGamut(camToRgb709(lo)), L"6-step bisection lower bound must land inside BT.709 gamut");
+			Assert::AreEqual(jmh.M / 64.0, hi - lo, 1e-12, L"6-step bisection bounds M residual to M0 / 64");
+			const Cam16::Appearance roundTrip = Cam16::Forward(scrPrep, Cam16::Inverse(scrPrep, jmh.J, lo, jmh.h));
+			Assert::AreEqual(jmh.J, roundTrip.J, 1e-3, L"Cam16 gamut compression preserves lightness J");
+			Assert::AreEqual(lo, roundTrip.M, 1e-3, L"Cam16 round-trip reproduces compressed M");
+			double dh = std::fabs(roundTrip.h - jmh.h);
+			if (dh > 180.0) dh = 360.0 - dh;
+			Assert::IsTrue(dh <= 0.1, L"Cam16 gamut compression preserves hue h");
 		}
 
 		// S2-H2: CAM16 appearance gates unsupported output transfers visibly (fallback + status),

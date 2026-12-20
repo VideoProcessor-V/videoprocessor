@@ -2367,9 +2367,10 @@ namespace WaveP3GpuParityTestsNs
 						}
 					return r;
 				};
-				// expectRing: frame 2 (history: real gains) - the bars must reach the untouched reference (ring non-empty). Frame 1 has no
-				// history (restart: r = cur, every gain clamps to exactly 1), so the reference is the input on active rows either way and
-				// the ring is NECESSARILY empty - asserted strictly (ring == 0) together with GPU output == input below, never skipped.
+				// expectRing: frame 1 (cropA, no history) and frame 2 (cropA -> cropB shift, history reset) restart (r = cur, every gain
+				// clamps to exactly 1), so the reference is the input on active rows either way and the ring is NECESSARILY empty -
+				// asserted strictly (ring == 0). Consecutive frame 3 on cropB (fine -> coarse, non-reset) carries high-energy history
+				// with real gains > 1.0, so the bars must reach the untouched reference (ring non-empty).
 				auto assertCropParity = [&](const CropParity& r, const char* label, bool expectRing) {
 					char line[256];
 					std::snprintf(line, sizeof line, "%s: interior %zu px (worst %.6f codes, %zu over), ring %zu px (worst %.6f codes, %zu over)",
@@ -2422,14 +2423,18 @@ namespace WaveP3GpuParityTestsNs
 				const CropParity p2 = cropParity(cropDark2, cpu2, rcpu2, f2DarkShift, rep2, 18);
 				assertCropParity(p2, "cropped localSplit frame 2 (cropB shifted 2px, history reset)", false);
 
-				// Frame 3 continues on cropB (consecutive, non-reset): history carries with real gains and bars reach the reference.
+				// Consecutive cropB sequence ordered fine -> coarse: Frame 2 shifts cropA -> cropB (history reset) with fineFrame
+				// to seed high-energy IIR history on cropB; Frame 3 continues consecutively on cropB with coarseFrame so
+				// TextureRestore applies real gains > 1.0 and bars reach the untouched reference (non-zero ring).
 				{
-					const Image f3Dark = applyBars(fineFrame, 18, 64.0);
-					const Image rep3 = replicateCropBars(f3Dark, 18);
-					TexGuard t3Dark(gpu, UploadTextureRestoreImage(gpu, f3Dark));
+					const Image f2DarkFine = applyBars(fineFrame, 18, 64.0);
+					const Image& f3Dark = f2DarkShift;   // applyBars(coarseFrame, 18, 64.0)
+					const Image rep2Fine = replicateCropBars(f2DarkFine, 18);
+					const Image& rep3 = rep2;
+					TexGuard t2DarkFine(gpu, UploadTextureRestoreImage(gpu, f2DarkFine));
 					VpvTestSupport::P11MemoRig p11Rig3(gpu);
 					p11Rig3.Offer(811u, f1Dark);
-					p11Rig3.Offer(812u, f2DarkShift);
+					p11Rig3.Offer(812u, f2DarkFine);
 					p11Rig3.Offer(813u, f3Dark);
 					GrainSplit::Gpu::VariantOwner variantOwner3;
 					Assert::IsTrue(variantOwner3.Register(p11Rig3.memo, W, H) == VpSkeleton::SkeletonMemo::Registration::Registered);
@@ -2443,16 +2448,31 @@ namespace WaveP3GpuParityTestsNs
 					Assert::IsTrue(mod3.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(t1Dark.tex, 16, 10, 6), gp1, o1, false),
 						Wide(mod3.mod.LastError()).c_str());
 					(void)DownloadR16AsTenBitCodes(gpu, dev.dispatch, o1.planes[0].texture);
-					Assert::IsTrue(mod3.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(t2Dark.tex, 16, 10, 6), gp2, o2, false),
+					Assert::IsTrue(mod3.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(t2DarkFine.tex, 16, 10, 6), gp2, o2, false),
 						Wide(mod3.mod.LastError()).c_str());
-					(void)DownloadR16AsTenBitCodes(gpu, dev.dispatch, o2.planes[0].texture);
-					Assert::IsTrue(mod3.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(t3Dark.tex, 16, 10, 6), gp3, o3, false),
+					const Image cropDark2Fine = DownloadR16AsTenBitCodes(gpu, dev.dispatch, o2.planes[0].texture);
+					Assert::IsTrue(mod3.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(t2Dark.tex, 16, 10, 6), gp3, o3, false),
 						Wide(mod3.mod.LastError()).c_str());
 					const Image cropDark3 = DownloadR16AsTenBitCodes(gpu, dev.dispatch, o3.planes[0].texture);
-					const Image cpu3 = cpuCrop.Frame(f3Dark, cp3);
-					const Image rcpu3 = cpuCropReplicated.Frame(rep3, cp3);
+					const Image in3 = DownloadR16AsTenBitCodes(gpu, dev.dispatch, t2Dark.tex);
+					TextureRestoreModel::Model cpuSeq, cpuSeqReplicated;
+					(void)cpuSeq.Frame(f1Dark, cp1);
+					const Image cpu2Fine = cpuSeq.Frame(f2DarkFine, cp2);
+					const Image cpu3 = cpuSeq.Frame(f3Dark, cp3);
+					(void)cpuSeqReplicated.Frame(rep1, cp1);
+					const Image rcpu2Fine = cpuSeqReplicated.Frame(rep2Fine, cp2);
+					const Image rcpu3 = cpuSeqReplicated.Frame(rep3, cp3);
+					const CropParity p2Fine = cropParity(cropDark2Fine, cpu2Fine, rcpu2Fine, f2DarkFine, rep2Fine, 18);
+					assertCropParity(p2Fine, "cropped localSplit frame 2 (cropB shifted 2px, fine seed, history reset)", false);
 					const CropParity p3 = cropParity(cropDark3, cpu3, rcpu3, f3Dark, rep3, 18);
-					assertCropParity(p3, "cropped localSplit frame 3 (cropB consecutive)", true);
+					assertCropParity(p3, "cropped localSplit frame 3 (cropB consecutive, fine->coarse)", true);
+					const CropParity p3NoGain = cropParity(in3, cpu3, rcpu3, f3Dark, rep3, 18);
+					char line3[160];
+					std::snprintf(line3, sizeof line3, "frame 3 no-gain control (unrestored input): interior violations %zu of %zu\n",
+						p3NoGain.interiorViolations, p3NoGain.interior);
+					Logger::WriteMessage(line3);
+					Assert::IsTrue(p3NoGain.interiorViolations > 0u,
+						L"cropped localSplit frame 3 (cropB consecutive, fine->coarse): unrestored input must exceed the derived interior bound");
 				}
 
 				// Negative control: frame 2 bumped by +1 code on rows H/2 - 8 .. H/2 + 7 (interior rows, 46 rows from either bar),

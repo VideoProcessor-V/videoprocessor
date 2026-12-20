@@ -212,15 +212,15 @@ namespace VideoProcessorTest
 				rawBwd[i * 2u + 0u] = -128;
 			}
 
-			// Cell (3, 1) on frame N: forward is consistent (+4 -> cell (4, 1) where bwd = -4 -> err = 0),
-			// while backward is occluded (+4 -> cell (4, 1) where fwd = +4 -> err = 8 engine px, high bwdCost = 96).
-			const size_t bwdOccluded = static_cast<size_t>(1) * gridW + 3u;
+			// Cell (5, 1) (block (2, 0)) on frame N: forward is consistent (+4 -> cell (6, 1) where bwd = -4 -> err = 0),
+			// while backward is occluded (+4 -> cell (6, 1) where fwd = +4 -> err = 8 engine px, high bwdCost = 96).
+			const size_t bwdOccluded = static_cast<size_t>(1) * gridW + 5u;
 			rawBwd[bwdOccluded * 2u + 0u] = 128;
 			bwdCost[bwdOccluded] = 96u;
 
-			// Cell (1, 1): forward is disoccluded (+8 -> cell (3, 1) where bwd = +4 -> err = 12 engine px, high fwdCost = 96),
-			// while backward is consistent (-4 -> cell (0, 1) where fwd = +4 -> err = 0, low bwdCost = 2).
-			const size_t fwdDisoccluded = static_cast<size_t>(1) * gridW + 1u;
+			// Cell (2, 1) (block (1, 0)): forward is disoccluded (+8 -> cell (4, 1) where bwd = -4 -> err = 4 engine px, high fwdCost = 96),
+			// while backward is consistent (-4 -> cell (1, 1) in clean block (0, 0) where fwd = +4, ft = 1 -> err = 0, low bwdCost = 2).
+			const size_t fwdDisoccluded = static_cast<size_t>(1) * gridW + 2u;
 			rawFwd[fwdDisoccluded * 2u + 0u] = 256;
 			fwdCost[fwdDisoccluded] = 96u;
 
@@ -237,14 +237,14 @@ namespace VideoProcessorTest
 			Assert::IsTrue(CameraLink::AheadToSourceGrid(ahead, 4, 2, fc));
 
 			// Negative control: copying forward trust into bwdTrust gets BOTH asymmetric occlusion cells backwards!
-			Assert::IsTrue(fc.fwdTrust[bwdOccluded] > 0.9f, L"cell (3, 1) forward vector is consistent and high-trust");
+			Assert::IsTrue(fc.fwdTrust[bwdOccluded] > 0.9f, L"cell (5, 1) forward vector is consistent and high-trust");
 			Assert::AreEqual(0.0f, fc.bwdTrust[bwdOccluded], 1e-6f,
-				L"cell (3, 1) occluded backward vector must carry 0 backward trust, not frame N-1 forward trust");
+				L"cell (5, 1) occluded backward vector must carry 0 backward trust, not frame N-1 forward trust");
 
 			Assert::AreEqual(0.0f, fc.fwdTrust[fwdDisoccluded], 1e-6f,
-				L"cell (1, 1) disoccluded forward vector has 0 forward trust");
+				L"cell (2, 1) disoccluded forward vector has 0 forward trust");
 			Assert::IsTrue(fc.bwdTrust[fwdDisoccluded] > 0.9f,
-				L"cell (1, 1) consistent backward vector must retain high backward trust");
+				L"cell (2, 1) consistent backward vector must retain high backward trust");
 
 			// Cycle-consistency contract: when an older/fake memo returns nullptr for CellTrustBackward,
 			// AheadToSourceGrid derives backward trust from forward/backward cycle consistency (not copying fwdTrust).

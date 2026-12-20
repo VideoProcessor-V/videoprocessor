@@ -2626,7 +2626,8 @@ namespace VideoProcessorTest
 				}
 
 				// Same-input negative control (Rule 3): naive TryRegisterPairGlobalFills (with unbound stub GPU fill)
-				// on the EXACT SAME seq = 21 pollutes memo.Decisions() on call 1 and aborts call 2 on repeated seq!
+				// on the EXACT SAME seq = 21 pollutes memo.Decisions() and LastCause(kP7CameraFit) on BOTH calls
+				// (since 31d393b57, cached Entry::Declined preserves "pair global: gpu provider absent" so call 2 falls through).
 				SkeletonMemo naiveMemo;
 				naiveMemo.SetRenderThread(std::this_thread::get_id());
 				FakePairGlobalDemand naiveDemand(&naiveMemo);
@@ -2645,10 +2646,16 @@ namespace VideoProcessorTest
 				Assert::IsFalse(naiveMemo.LastCause(kP7CameraFit).empty());
 
 				recMock.Reset();
-				Assert::IsFalse(AcquireOrFillPairGlobalGpu(&naiveMemo, 21, nullptr, gatedIn, ctx, naiveRec, naiveOutcome, naiveFb, naiveErr),
-					L"negative control call 2: cached decline on repeated seq = 21 drops absent reason and aborts");
-				Assert::IsTrue(naiveFb.engaged && naiveFb.id == "motion.pair_global_unavailable");
-				Assert::AreEqual(size_t(0), recMock.calls.size());
+				Assert::IsTrue(AcquireOrFillPairGlobalGpu(&naiveMemo, 21, nullptr, gatedIn, ctx, naiveRec, naiveOutcome, naiveFb, naiveErr),
+					L"negative control call 2: cached decline on repeated seq = 21 preserves absent reason (31d393b57) and falls through");
+				Assert::IsFalse(naiveFb.engaged);
+				Assert::AreEqual(std::string("motion.pair_global_unavailable"), naiveFb.id);
+				Assert::AreEqual(size_t(4), recMock.calls.size());
+				Assert::IsFalse(naiveMemo.Decisions().empty(),
+					L"negative control call 2: cached decline keeps polluting naiveMemo.Decisions()");
+				Assert::IsFalse(naiveMemo.LastCause(kP7CameraFit).empty());
+				Assert::IsTrue(Has(naiveMemo.LastCause(kP7CameraFit), "pair global: gpu provider absent"),
+					L"negative control call 2: cached Entry::Declined preserves declineReason (31d393b57)");
 			}
 
 			// Part 2 (HIGH #4): Convenience overload gates LoadEngineGlobalFromP2 strictly on

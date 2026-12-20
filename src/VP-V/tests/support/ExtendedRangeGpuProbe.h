@@ -9,10 +9,17 @@
 
 #include <VP-V/modules/colour/extended_range/ExtendedRange.h>
 #include <vprenderer/LibplaceboRenderParameters.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <libplacebo/d3d11.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
 
 #include <libplacebo/renderer.h>
 
@@ -337,12 +344,8 @@ namespace ExtendedRangeGpuProbe
 		return true;
 	}
 
-	// Selects a non-software DXGI hardware adapter honoring VP_TEST_ADAPTER (case-insensitive substring match),
-	// else preferring NVIDIA (VendorId 0x10DE), else leaving *outAdapter null (Windows default hardware adapter).
-	// Caller must Release() *outAdapter if non-null.
-	inline bool SelectHardwareAdapter(IDXGIAdapter1** outAdapter, DXGI_ADAPTER_DESC1* outDesc = nullptr, std::string* outName = nullptr)
+	inline std::string ReadTestAdapterFilter()
 	{
-		if (outAdapter) *outAdapter = nullptr;
 		char* filterRaw = nullptr;
 		size_t filterLen = 0;
 		std::string filter;
@@ -353,19 +356,32 @@ namespace ExtendedRangeGpuProbe
 			for (char& ch : filter)
 				ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
 		}
-		using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
-		std::unique_ptr<std::remove_pointer<HMODULE>::type, decltype(&FreeLibrary)> dxgi(
-			LoadLibraryW(L"dxgi.dll"), &FreeLibrary);
-		const auto create = dxgi ? reinterpret_cast<CreateFactory>(GetProcAddress(dxgi.get(), "CreateDXGIFactory1")) : nullptr;
+		return filter;
+	}
+
+	// Selects a non-software DXGI hardware adapter honoring VP_TEST_ADAPTER (case-insensitive substring match),
+	// else preferring NVIDIA (VendorId 0x10DE), else leaving *outAdapter null (Windows default hardware adapter).
+	// When VP_TEST_ADAPTER is explicitly set and matches no adapter, returns false and sets *outName.
+	// Caller must Release() *outAdapter if non-null.
+	inline bool SelectHardwareAdapter(IDXGIAdapter1** outAdapter, DXGI_ADAPTER_DESC1* outDesc = nullptr, std::string* outName = nullptr)
+	{
+		if (outAdapter) *outAdapter = nullptr;
+		const std::string filter = ReadTestAdapterFilter();
 		IDXGIFactory1* factory = nullptr;
-		if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory)
+		if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory)
+		{
+			if (!filter.empty() && outName)
+				*outName = "CreateDXGIFactory1 failed while honoring VP_TEST_ADAPTER='" + filter + "'";
 			return false;
+		}
 		IDXGIAdapter1* best = nullptr;
 		DXGI_ADAPTER_DESC1 bestDesc{};
 		std::string bestName;
-		IDXGIAdapter1* adapter = nullptr;
-		for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i)
+		for (UINT i = 0; ; ++i)
 		{
+			IDXGIAdapter1* adapter = nullptr;
+			if (FAILED(factory->EnumAdapters1(i, &adapter)) || !adapter)
+				break;
 			DXGI_ADAPTER_DESC1 desc{};
 			if (FAILED(adapter->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
 			{
@@ -412,7 +428,11 @@ namespace ExtendedRangeGpuProbe
 		}
 		factory->Release();
 		if (!best)
+		{
+			if (!filter.empty() && outName)
+				*outName = "VP_TEST_ADAPTER='" + filter + "' matched no hardware adapter";
 			return false;
+		}
 		if (outDesc) *outDesc = bestDesc;
 		if (outName) *outName = bestName;
 		if (outAdapter) *outAdapter = best;
@@ -421,7 +441,7 @@ namespace ExtendedRangeGpuProbe
 	}
 
 	// Creates a raw D3D11 device honoring VP_TEST_GPU (hardware by default, WARP if warp/software) and VP_TEST_ADAPTER.
-	// Hardware runs never fall back silently to WARP.
+	// Hardware runs never fall back silently to WARP, and an unmatched explicit VP_TEST_ADAPTER fails with DXGI_ERROR_NOT_FOUND.
 	inline HRESULT CreateTestD3d11Device(
 		UINT flags,
 		const D3D_FEATURE_LEVEL* featureLevels,
@@ -443,6 +463,13 @@ namespace ExtendedRangeGpuProbe
 		std::string name;
 		if (!SelectHardwareAdapter(&adapter, nullptr, &name))
 		{
+			const std::string filter = ReadTestAdapterFilter();
+			if (!filter.empty())
+			{
+				if (outName)
+					*outName = name.empty() ? ("VP_TEST_ADAPTER='" + filter + "' matched no hardware adapter") : name;
+				return DXGI_ERROR_NOT_FOUND;
+			}
 			if (outName) *outName = "default hardware adapter";
 			return D3D11CreateDevice(
 				nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
@@ -474,6 +501,7 @@ namespace ExtendedRangeGpuProbe
 		}
 		params.force_software = false;
 		params.allow_software = false;
+		const std::string filter = ReadTestAdapterFilter();
 		if (name) *name = "default hardware adapter";
 		DXGI_ADAPTER_DESC1 desc{};
 		std::string selectedName;
@@ -482,6 +510,10 @@ namespace ExtendedRangeGpuProbe
 			params.adapter_luid = desc.AdapterLuid;
 			if (name && !selectedName.empty())
 				*name = selectedName;
+		}
+		else if (!filter.empty() && name)
+		{
+			*name = selectedName.empty() ? ("VP_TEST_ADAPTER='" + filter + "' matched no hardware adapter") : selectedName;
 		}
 		return params;
 	}
