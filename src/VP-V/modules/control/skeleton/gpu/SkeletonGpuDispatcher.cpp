@@ -521,6 +521,15 @@ namespace Vpv
 				if (oldJobsJoined)
 					DrainRetiredTextures();
 			}
+			else if (carriedSlots != nullptr)
+			{
+				for (size_t i = 0; i < carriedSlots->size(); ++i)
+				{
+					const auto pit = m_products.find((*carriedSlots)[i].first);
+					if (pit != m_products.end() && pit->second.tex && pit->second.tex->Laned() && pit->second.refusal.empty())
+						carriedOk[i] = 1;
+				}
+			}
 			if (sizeChanged)
 			{
 				for (Tap& t : m_taps)
@@ -1338,7 +1347,10 @@ namespace Vpv
 						// Fail closed if a carried GPU input was invalidated by InvalidateCarriedGpu so
 						// downstream gap jobs never read uninitialized VRAM from a failed carry blit.
 						if (m_lane != nullptr && m_lane->ReadOf(in.id, job->inputs->seqs[k]).state == VpSkeleton::AnalysisLane::ProductRead::Failed)
+						{
+							c.error = "a carried GPU input was invalidated";
 							return false;
+						}
 						in.live = job->inputs->liveIndex[k];
 						in.ringSlot = in.live >= 0 ? -1 : int(job->inputs->sets[k]->SlotOf(job->inputs->seqs[k]));
 						in.cpu = job->inputData[k];
@@ -1389,7 +1401,7 @@ namespace Vpv
 				return Fail("no kernel for the product");
 			KernelContext c;
 			if (!BuildContext(c, node, job.seq, false, &job, 0u))
-				return Fail("the product has no textures");
+				return Fail(c.error.empty() ? "the product has no textures" : c.error);
 			for (size_t t = 0; t < c.out.size(); ++t)
 				c.out[t] = c.own->Ring(size_t(job.ringSlot), t);
 			while (c.outCount < c.out.size() && c.out[c.outCount])

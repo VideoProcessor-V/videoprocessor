@@ -233,6 +233,8 @@ public:
 
     void EraseSeq(uint64_t seq);
 
+    void Snapshot(std::vector<std::pair<std::pair<ProductId, uint64_t>, CarriedCpuEntry>>& out) const;
+
     template <class KeepFn>
     void Prune(uint64_t sealedSeq, KeepFn keepOf)
     {
@@ -702,6 +704,9 @@ public:
     const Regulator& GetRegulator() const { return regulator_; }
     std::shared_ptr<const CarriedCpuCache> CarriedCpu() const { return carried_; }
     void ClearCarried() { if (carried_) carried_->Clear(); }
+    // Render thread: carries live-stamp-valid pure causal CPU products (SlotTable + carried_) from a superseded
+    // same-dims lane whose worker threads have already stopped into this newly configured lane.
+    void SeedCarriedCpuFrom(const AnalysisLane& prev, uint64_t fromSeq);
     // True iff any Backend::GpuCompute node currently has a chunked lane job in flight (Running / Completing).
     bool HasInFlightGpuJob() const;
     // Drains the published (ProductId, seq) GPU slots carried into the current state across a non-discontinuity

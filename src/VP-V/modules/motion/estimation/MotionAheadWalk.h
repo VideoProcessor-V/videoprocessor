@@ -102,6 +102,17 @@ namespace MotionAhead
 		template <class Impl> bool SourceCodingFixesOfImpl(const Impl& impl, std::true_type) { return impl.vpvSettings.sourceCodingFixes; }
 		template <class Impl> bool SourceCodingFixesOfImpl(const Impl&, std::false_type) { return false; }
 		template <class Impl> bool SourceCodingFixesOf(const Impl& impl) { return SourceCodingFixesOfImpl(impl, HasVpvSettings<Impl>()); }
+		template <class Impl, class = void> struct HasQueueAheadCapacity : std::false_type {};
+		template <class Impl> struct HasQueueAheadCapacity<Impl, typename P1DeferVoid<decltype(std::declval<const Impl&>().queueAheadCapacity.load(std::memory_order_acquire))>::type> : std::true_type {};
+		template <class Impl> int QueueAheadCapacityImpl(const Impl& impl, std::true_type)
+		{
+			return impl.queueAheadCapacity.load(std::memory_order_acquire);
+		}
+		template <class Impl> int QueueAheadCapacityImpl(const Impl&, std::false_type) { return -1; }
+		template <class Impl> int QueueAheadCapacityOf(const Impl& impl)
+		{
+			return QueueAheadCapacityImpl(impl, HasQueueAheadCapacity<Impl>());
+		}
 		template <class Impl, class = void> struct HasEffectiveLatencyMode : std::false_type {};
 		template <class Impl> struct HasEffectiveLatencyMode<Impl, typename P1DeferVoid<decltype(std::declval<Impl&>().EffectiveLatencyMode())>::type> : std::true_type {};
 		template <class Impl> VpSkeleton::Admission::LatencyMode EffectiveLatencyModeImpl(Impl& impl, std::true_type) { return impl.EffectiveLatencyMode(); }
@@ -323,14 +334,15 @@ namespace MotionAhead
 		// queue gives fewer).
 		if (!impl)
 			return;
-		// The lane-lead feed (doc 91 C tail, refs/93-td-readiness-audit.md section 3 + (a)1): the SAME count the lead below reads
-		// (queuedFutureFrames, no second measurement) goes to the R5 CollectAhead phase as QueueView::size, so the skeleton lane's
-		// QueueShape.laneLead is the frames actually queued ahead (SkeletonModule::PublishLaneLead via OnCollectAhead; the lane caps it to its
-		// ring-slot budget and shows the cap). Fed every pass, before the producer check: the lane lead does not depend on the motion
-		// producer. The phase is first-wins and the skeleton never takes it over; inert without extensions. Host = the Impl, as at Begin.
+		// The lane-lead feed (doc 91 C tail, refs/93-td-readiness-audit.md section 3 + (a)1): queuedFutureFrames, capped to the host's
+		// steady-state queueAheadCapacity when exposed (so transient burst depth above the steady target never oscillates laneLead or
+		// overflows SourceRing::capacity_), goes to the R5 CollectAhead phase as QueueView::size and bounds SourceRing::Feed identically.
+		// Minimal test hosts without queueAheadCapacity stay uncapped (SkeletonModule caps only to its ring-slot budget). Fed every pass,
+		// before the producer check: the lane lead does not depend on the motion producer. The phase is first-wins and the skeleton never
+		// takes it over; inert without extensions. Host = the Impl, as at Begin.
 		const size_t queuedAhead = impl->queuedFutureFrames.load(std::memory_order_acquire);
-		const int aheadCap = impl->queueAheadCapacity.load(std::memory_order_acquire);
-		const size_t cappedLaneAhead = (aheadCap > 0 && queuedAhead > static_cast<size_t>(aheadCap))
+		const int aheadCap = detail::QueueAheadCapacityOf(*impl);
+		const size_t cappedLaneAhead = (aheadCap >= 0 && queuedAhead > static_cast<size_t>(aheadCap))
 			? static_cast<size_t>(aheadCap)
 			: queuedAhead;
 		{
@@ -349,7 +361,7 @@ namespace MotionAhead
 			if (feed->Wanted())
 			{
 				VpSkeleton::AheadFrame frames[VpSkeleton::kMaxFeedFrames];
-				const size_t maxFeed = (!queue.empty() && queue.front().cadenceRepeat) ? queuedAhead : queuedAhead + 1;
+				const size_t maxFeed = (!queue.empty() && queue.front().cadenceRepeat) ? cappedLaneAhead : cappedLaneAhead + 1;
 				size_t n = 0;
 				for (size_t index = 0; index < queue.size() && n < VpSkeleton::kMaxFeedFrames && n < maxFeed; ++index)
 				{

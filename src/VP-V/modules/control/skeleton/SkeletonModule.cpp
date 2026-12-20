@@ -311,66 +311,6 @@ namespace Vpv
 			}
 		};
 
-		// Snapshot of live-stamp-valid CPU products (P1/P4) carried across same-dims Bundle wiring rebuilds
-		// (e.g. dispatcher attach/detach, gapAhead, p13Tap, or compactGrain change) so ahead work computed
-		// on the superseded bundle is adopted rather than recomputed (zero duplicate U3/U6/lane:1/lane:5).
-		struct WiringCarriedCpu
-		{
-			struct Entry
-			{
-				std::vector<uint8_t> bytes;
-				VpIndicator::Stamp honoured;
-				VpIndicator::CounterMask carryMask = 0;
-			};
-
-			void Put(VpSkeleton::ProductId id, uint64_t seq, std::vector<uint8_t> bytes,
-				const VpIndicator::Stamp& honoured, VpIndicator::CounterMask carryMask)
-			{
-				if (bytes.empty() || honoured.ancient)
-					return;
-				std::lock_guard<std::mutex> lk(mutex_);
-				entries_[std::make_pair(id, seq)] = Entry{ std::move(bytes), honoured, carryMask };
-			}
-
-			bool CopyTo(VpSkeleton::ProductId id, uint64_t seq, uint8_t* dst, size_t n,
-				const VpIndicator::Indicator* ind) const
-			{
-				if (dst == nullptr || n == 0)
-					return false;
-				std::lock_guard<std::mutex> lk(mutex_);
-				const auto it = entries_.find(std::make_pair(id, seq));
-				if (it == entries_.end() || it->second.bytes.size() != n || it->second.honoured.ancient)
-					return false;
-				if (it->second.honoured.era != 0u && ind == nullptr)
-					return false;
-				if (ind != nullptr)
-				{
-					const VpIndicator::Stamp cur = ind->StampOf(seq);
-					if (ind->HandedOver() || cur.ancient
-						|| !VpIndicator::SameFor(it->second.honoured, cur, it->second.carryMask))
-						return false;
-				}
-				std::copy_n(it->second.bytes.data(), n, dst);
-				return true;
-			}
-
-			bool Empty() const
-			{
-				std::lock_guard<std::mutex> lk(mutex_);
-				return entries_.empty();
-			}
-
-			void Clear()
-			{
-				std::lock_guard<std::mutex> lk(mutex_);
-				entries_.clear();
-			}
-
-		private:
-			mutable std::mutex mutex_;
-			std::map<std::pair<VpSkeleton::ProductId, uint64_t>, Entry> entries_;
-		};
-
 		// Everything that depends on the source dimensions: the producers (P4 is built for a size), the
 		// lane and its worker threads. Replaced as a whole when the source size or the GPU wiring changes.
 		struct Bundle
@@ -780,29 +720,6 @@ namespace Vpv
 				if (threads.Running())
 					threads.Stop();
 				VpSkeleton::BindLaneToMemo(lane, *memo, boundGpuHandleOf, boundLeaseOf, consumers, boundMatchesVariant);
-				if (wiringCarried && !wiringCarried->Empty())
-				{
-					VpSkeleton::SkeletonMemo* m = memo.get();
-					const std::shared_ptr<WiringCarriedCpu> wc = wiringCarried;
-					const std::shared_ptr<VpIndicator::Indicator> ind = boundIndicator;
-					lane.SetWorkerAdopt([m, wc, ind](VpSkeleton::ProductId id, uint64_t seq, uint8_t* dst, size_t n) {
-						if (m->CopyPublished(id, seq, dst, n) || wc->CopyTo(id, seq, dst, n, ind.get()))
-						{
-							m->NoteWorkerAdopted(id);
-							return true;
-						}
-						return false;
-					});
-					lane.SetPublishedLookup([m, wc, ind](VpSkeleton::ProductId id, uint64_t seq, uint8_t* dst, size_t n) {
-						if (m->CopyPublished(id, seq, dst, n) || wc->CopyTo(id, seq, dst, n, ind.get()))
-						{
-							m->NoteSealReused(id);
-							return true;
-						}
-						m->NoteSealComputed(id);
-						return false;
-					});
-				}
 				boundAheadKey = key;
 				boundWithConsumers = true;
 				return true;
@@ -890,8 +807,6 @@ namespace Vpv
 			std::vector<AheadKey> boundAheadKey;
 			bool boundWithConsumers = false;
 			uint64_t framesSinceConfigure = 0;
-			std::shared_ptr<WiringCarriedCpu> wiringCarried;
-			std::shared_ptr<VpIndicator::Indicator> boundIndicator;
 		};
 
 		// K#10: cheap enum for scene cut veto status so Refresh() does zero heap allocations when !due.
@@ -2944,11 +2859,7 @@ namespace Vpv
 						if (const std::shared_ptr<HostState> s2 = weak.lock())
 						{
 							if (const std::shared_ptr<Bundle> b = std::atomic_load(&s2->bundle))
-							{
-								if (b->wiringCarried)
-									b->wiringCarried->Clear();
 								b->lane.BindIndicator(ind);
-							}
 							// G0 S4: a new resync era (era >= 2) is a discontinuity: the renderer's memo spots are released (Clear).
 							// Era 1 is the initial startup Indicator bind (for example when P-11 demand-raises the seal on frame 1 after
 							// ResyncExtension::OnFrame already ran), not a resync discontinuity; clearing on era 1 wipes valid frame-1
@@ -5029,8 +4940,7 @@ namespace Vpv
 				VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(f.host);
 				if (const std::shared_ptr<HostState> qSt = LaneStateOf(f.host))
 					if (const std::shared_ptr<Bundle> qb = std::atomic_load(&qSt->bundle))
-						if (qb->wiringCarried)
-							qb->wiringCarried->Clear();
+						qb->lane.ClearCarried();
 			}
 			// QKP B (design s3 / amendment M5): the memo's epoch moves AT the call (any thread, coalesced per Begin interval); a Drop discards
 			// its frames' spots. BacklogFlush is a timing restart, not a generation: nothing is released. Memo-only hosts included.
@@ -5383,11 +5293,20 @@ namespace Vpv
 											if (!uncarried.empty())
 												b->lane.InvalidateCarriedGpu(uncarried);
 										}
+									const AnalysisLane::DeferredReport rep = b->lane.RunDeferredLive(static_cast<uint64_t>(c.seq));
+									const bool prevDriven = e->entranceLiveDriven.exchange(true, std::memory_order_acq_rel);
+									if (!prevDriven || rep.run > 0 || rep.failed > 0 || rep.stale > 0)
+										Refresh(*e);
 								}
-								const AnalysisLane::DeferredReport rep = b->lane.RunDeferredLive(static_cast<uint64_t>(c.seq));
-								const bool prevDriven = e->entranceLiveDriven.exchange(true, std::memory_order_acq_rel);
-								if (!prevDriven || rep.run > 0 || rep.failed > 0 || rep.stale > 0)
+								else
+								{
+									const auto uncarried = b->lane.TakePendingGpuCarry();
+									if (!uncarried.empty())
+										b->lane.InvalidateCarriedGpu(uncarried);
+									if (e->dispatcher->HoldsVideoMemory())
+										e->dispatcher->Release();
 									Refresh(*e);
+								}
 							}
 						}
 					}
@@ -5720,6 +5639,7 @@ namespace Vpv
 			wiring.p13Tap = wiring.dispatcher != nullptr && st.settings.TapRingWanted();
 			const bool rebuild = !current || !SameDims(current->dims, dims) || !current->wiring.Same(wiring);
 			std::shared_ptr<Bundle> b = current;
+			uint64_t memoEpochPreSeed = 0;
 			if (rebuild)
 			{
 				std::shared_ptr<VpSkeleton::SkeletonMemo> hostMemo = MemoHostOf(st.host, true);
@@ -5727,6 +5647,7 @@ namespace Vpv
 					hostMemo = std::make_shared<VpSkeleton::SkeletonMemo>();   // memo table full: the lane keeps a memo of its own (not reachable by MemoFor)
 				// L-CORE s5: declare render thread immediately, strictly BEFORE BindConsumers / threads.Start() / OnRenderStart.
 				hostMemo->SetRenderThread(std::this_thread::get_id());
+				memoEpochPreSeed = hostMemo->Epoch();
 				const std::weak_ptr<HostState> weakSt = LaneStateOf(st.host);
 				VpSkeleton::LaneLeaseOf leaseOf = [weakSt](VpSkeleton::ProductId id) {
 					// Any thread: the host's CURRENT bundle is held for the call (the lease then holds the lane state).
@@ -5735,82 +5656,10 @@ namespace Vpv
 							return cur->lane.Lease(id);
 					return VpSkeleton::LaneLease();
 				};
-				std::shared_ptr<WiringCarriedCpu> carriedAcrossWiring;
 				if (current)
 				{
 					st.oldBundleJobsJoined = false;
 					current->threads.Stop();   // GEM SK-LIFECYCLE: the current bundle's workers are joined before the replacement is built
-					// BUG-7: preserve live-stamp-valid ahead CPU work (P1/P4) across same-dims Bundle wiring rebuilds
-					// so switching dispatcher/gapAhead/p13Tap/compactGrain does not recompute already-computed U3/U6 frames.
-					if (SameDims(current->dims, dims))
-					{
-						const std::shared_ptr<VpIndicator::Indicator> curInd = seal->Current();
-						if (curInd && !curInd->HandedOver())
-						{
-							if (const std::shared_ptr<VpSkeleton::LaneState> oldLs = current->lane.State())
-							{
-								if (oldLs->table)
-								{
-									const auto oldCarried = current->lane.CarriedCpu();
-									auto snap = std::make_shared<WiringCarriedCpu>();
-									const VpSkeleton::ProductId kCpuIds[2] = { VpSkeleton::kP1HalfLuma, VpSkeleton::kP4SourceStats };
-									for (VpSkeleton::ProductId pid : kCpuIds)
-									{
-										const int ci = oldLs->IndexOf(pid);
-										if (ci < 0 || size_t(ci) >= oldLs->bufs.size() || !oldLs->bufs[size_t(ci)])
-											continue;
-										const VpSkeleton::Node& cn = oldLs->table->NodeAt(size_t(ci));
-										const VpIndicator::CounterMask carryMask = cn.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
-										const size_t nBytes = oldLs->bufs[size_t(ci)]->Bytes();
-										const VpSkeleton::SlotSet& cset = oldLs->table->At(size_t(ci));
-										std::vector<uint8_t> tmp;
-										for (uint16_t k = 0; k < cset.Ring(); ++k)
-										{
-											const VpAncestry::SlotView v = cset.ViewAt(k);
-											if (!v.present || !(v.lanePublished || v.valid))
-												continue;
-											const VpSkeleton::ReadInfo ri = cset.Read(v.seq, true);
-											const VpIndicator::Stamp curStamp = curInd->StampOf(v.seq);
-											const bool oldBuildMoved = oldLs->builtStamp.era != 0u && oldLs->discontinuityMask != 0u
-												&& !VpSkeleton::SameDiscontinuityStamp(oldLs->builtStamp, curStamp, cn.reads & oldLs->discontinuityMask);
-											if (ri.header == nullptr || ri.header->prov == VpAncestry::Provenance::LiveFallback
-												|| oldBuildMoved || curStamp.ancient || curInd->HandedOver()
-												|| !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask))
-												continue;
-											tmp.clear();
-											const VpSkeleton::PublishedRead pr = VpSkeleton::ReadPublishedBytes(
-												cset, *oldLs->bufs[size_t(ci)], v.seq,
-												[&tmp](const uint8_t* p, size_t n) { tmp.assign(p, p + n); },
-												curInd.get(), carryMask);
-											if (pr == VpSkeleton::PublishedRead::Copied && tmp.size() == nBytes)
-												snap->Put(pid, v.seq, std::move(tmp), curStamp, carryMask);
-										}
-										if (oldCarried)
-										{
-											const uint64_t lo = seq > uint64_t(kScenePrimeFrames) ? seq - uint64_t(kScenePrimeFrames) : uint64_t(1u);
-											const uint64_t hi = seq + uint64_t(cset.Ring()) + 4u;
-											for (uint64_t s = lo; s <= hi; ++s)
-											{
-												if (VpSkeleton::SlotBlocksCarried(cset, s))
-													continue;
-												const VpIndicator::Stamp curStamp = curInd->StampOf(s);
-												const bool oldBuildMoved = oldLs->builtStamp.era != 0u && oldLs->discontinuityMask != 0u
-													&& !VpSkeleton::SameDiscontinuityStamp(oldLs->builtStamp, curStamp, cn.reads & oldLs->discontinuityMask);
-												if (oldBuildMoved || curStamp.ancient || curInd->HandedOver())
-													continue;
-												tmp.clear();
-												if (oldCarried->Copy(pid, s, nBytes, &tmp, curInd.get()) && tmp.size() == nBytes)
-													snap->Put(pid, s, std::move(tmp), curStamp, carryMask);
-											}
-										}
-									}
-									if (!snap->Empty())
-										carriedAcrossWiring = std::move(snap);
-								}
-							}
-						}
-					}
-					current->lane.ClearCarried();
 					st.oldBundleJobsJoined = true;
 				}
 				if (current)
@@ -5843,9 +5692,7 @@ namespace Vpv
 				st.leadPeak = 0;   // a new lane: the best lead is measured again
 				st.leadPeakAtUs = now;
 				st.lastUsedLead = 0;
-				b->wiringCarried = std::move(carriedAcrossWiring);
-				b->boundIndicator = seal->Current();
-				b->lane.BindIndicator(b->boundIndicator);
+				b->lane.BindIndicator(seal->Current());
 				b->lane.OnSealed(seq, 0);   // the shared seal already passed this frame before this lane existed
 			}
 			else if (b && b->memo)
@@ -6045,6 +5892,15 @@ namespace Vpv
 				b->lane.SetExternalProducts(outside);
 				b->lane.Configure(st.settings.lane, b->registry, consumers, gs, card, tier, seq, false,
 					startWorkers_ ? (seq + 1u) : seq);
+				if (rebuild && current)
+				{
+					// Carry live-stamp-valid pure causal CPU products (P1/P4) into the replacement lane's own
+					// SlotTable + carried_ cache across same-dims wiring rebuilds (if no concurrent OnQueue
+					// reset/flush moved the memo epoch during the rebuild window).
+					if (SameDims(current->dims, dims) && b->memo->Epoch() == memoEpochPreSeed)
+						b->lane.SeedCarriedCpuFrom(current->lane, seq);
+					current->lane.ClearCarried();
+				}
 				if (!st.gpuMemoryNote.empty())
 				{
 					const auto uncarried = b->lane.TakePendingGpuCarry();
@@ -6056,6 +5912,8 @@ namespace Vpv
 					// Published after the graph is configured and BEFORE BindConsumers binds the lane to memo,
 					// so off-thread Acquire never sees LaneBound() == true with a null/unconfigured bundle.
 					std::atomic_store(&st.bundle, b);
+					if (b->memo->Epoch() != memoEpochPreSeed)
+						b->lane.ClearCarried();
 					DrainPending(st, *b);
 				}
 				{
