@@ -3447,24 +3447,24 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.totalFrames = 116;
 			opt4k.warmupFrames = 12;
 			opt4k.allowOccludedOffscreen = true;
-			opt4k.captureAtFrames = { 48 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
+			opt4k.captureAtFrames = { 58 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
 			opt4k.memorySampleStride = 4;
 			opt4k.latencySampleStride = 6; // 6 * 60 ms = 360 ms ExitLatencyMs() per-submitted-frame sampling (matches Endurance 4K)
 
 			SameSourceSeqReuseHandshakeState legAReuseState;
-			LiveTransitionProgressTracker legAProgress(/*transitionFrameIdx=*/34);
+			LiveTransitionProgressTracker legAProgress(/*transitionFrameIdx=*/44);
 			opt4k.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 				FrameAction act;
 				RunSameSourceSeqCadenceReuseAndLiveInvalidation(
-					f, /*preInjectFrame=*/14, /*mutateDeadlineFrame=*/34, h, opt4k, frame4kHdrPqP010,
+					f, /*preInjectFrame=*/18, /*mutateDeadlineFrame=*/44, h, opt4k, frame4kHdrPqP010,
 					liveToggle1Path, "WaveSeal 4K60-Lean live toggle", legAReuseState, act);
 				if (legAReuseState.completedFrame == f)
 					legAProgress.transitionFrame = f;
 				legAProgress.ObserveFrame(f, h.renderer);
-				if (h.renderer != nullptr && legAReuseState.completed && f >= 40)
+				if (h.renderer != nullptr && legAReuseState.completed && f >= 50)
 				{
 					(void)VpvCalls::NoteNextFrameHdr10Plus(
-						h.renderer, (f >= 68) ? hdr10PlusMetaB : hdr10PlusMetaA);
+						h.renderer, (f >= 78) ? hdr10PlusMetaB : hdr10PlusMetaA);
 				}
 				slotBuf.resize(frame4kHdrPqP010.size());
 				std::memcpy(slotBuf.data(), frame4kHdrPqP010.data(), frame4kHdrPqP010.size());

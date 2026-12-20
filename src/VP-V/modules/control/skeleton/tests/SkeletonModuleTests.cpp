@@ -42,6 +42,7 @@
 #include <VP-V/modules/motion/estimation/MotionAheadWalk.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
+#include <VP-V/modules/input/source_analysis/lane/P1CpuFill.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/capture/SourceRing.h>
 #include <VP-V/modules/input/capture/CaptureExtension.h>
@@ -7572,6 +7573,7 @@ namespace SkeletonModuleTestsNs
 			auto makeBypassFill = [&hostA]() {
 				VpSkeleton::OwnerFill fill;
 				fill.renderThreadOnly = false;
+				fill.keepFrames = 3u;
 				fill.aheadDepth = VpSkeleton::kAheadCeiling;
 				fill.aheadBy = "motion_ahead";
 				fill.fill = [](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
@@ -7586,6 +7588,7 @@ namespace SkeletonModuleTestsNs
 			auto makeLaneFill = [](uint16_t aheadDepth, const char* aheadBy) {
 				VpSkeleton::OwnerFill fill;
 				fill.renderThreadOnly = true;
+				fill.keepFrames = 1u;
 				fill.aheadDepth = aheadDepth;
 				fill.aheadBy = aheadBy;
 				fill.fill = [](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
@@ -7623,6 +7626,8 @@ namespace SkeletonModuleTestsNs
 			Assert::IsNotNull(demandsA[0].by, L"hostA: demand requester must be preserved");
 			Assert::AreEqual(std::string("motion_ahead"), std::string(demandsA[0].by),
 				L"hostA: demand requester must be motion_ahead");
+			Assert::IsTrue(memoA.DeclaredFillHistory() >= 3u,
+				L"hostA: DeclaredFillHistory() must preserve off-thread bypass keepFrames (3) under lane keepFrames (1)");
 
 			// Populate measuredBytes_ via render-thread Acquire so MakeAheadNeed includes (kP1HalfLuma, Cpu) non-vacuously.
 			const VpSkeleton::AcquireResult acqA = memoA.Acquire(VpSkeleton::kP1HalfLuma, 1u, VpSkeleton::AcquireForm::Cpu);
@@ -7639,18 +7644,63 @@ namespace SkeletonModuleTestsNs
 					p1DeclaredDepth = cost.declaredDepth;
 				}
 			}
-			Assert::IsTrue(p1CostCount <= 1u, L"hostA: MakeAheadNeed must not duplicate (kP1HalfLuma, Cpu)");
-			Assert::AreEqual<size_t>(1u, p1CostCount, L"hostA: measured (kP1HalfLuma, Cpu) must appear in MakeAheadNeed");
+			Assert::AreEqual<size_t>(1u, p1CostCount, L"hostA: measured (kP1HalfLuma, Cpu) must appear once in MakeAheadNeed");
 			Assert::AreEqual<uint16_t>(VpSkeleton::kAheadCeiling, p1DeclaredDepth,
 				L"hostA: MakeAheadNeed declaredDepth must equal kAheadCeiling");
 
-			// ---- 2. Negative control 1: per-host aheadActive isolation ----
+			// ---- 2. Negative control 1: per-host aheadActive isolation + DeriveWindow/WouldAdmitAhead wiring ----
 			Assert::IsFalse(memoB.HasAheadDemands(),
 				L"negative control 1: hostB (aheadActive == false) must keep HasAheadDemands() false");
-			Assert::IsTrue(memoB.ActiveAheadDemands().empty(),
+			const std::vector<VpSkeleton::SkeletonMemo::AheadDemand> demandsB = memoB.ActiveAheadDemands();
+			Assert::IsTrue(demandsB.empty(),
 				L"negative control 1: hostB (aheadActive == false) must keep ActiveAheadDemands() empty");
 
-			// ---- 3. Negative control 2: non-off-thread owner fill (canFillOffThread == nullptr) stays shadowed ----
+			const VpSkeleton::AcquireResult acqB = memoB.Acquire(VpSkeleton::kP1HalfLuma, 1u, VpSkeleton::AcquireForm::Cpu);
+			Assert::IsTrue(acqB.Ok(), L"hostB: render-thread Acquire must succeed to populate measuredBytes_");
+			Assert::AreEqual<size_t>(16u, acqB.cpuBytes, L"hostB: Acquire must return 16 bytes");
+			const VpSkeleton::AheadNeed needB = memoB.MakeAheadNeed(VpSkeleton::QueueWindow());
+			size_t p1CostCountB = 0u;
+			uint16_t p1DeclaredDepthB = 0xFFFFu;
+			for (const VpSkeleton::AheadCost& cost : needB.costs)
+			{
+				if (cost.id == kP1Id && cost.form == 0u)
+				{
+					++p1CostCountB;
+					p1DeclaredDepthB = cost.declaredDepth;
+				}
+			}
+			Assert::AreEqual<size_t>(1u, p1CostCountB,
+				L"negative control 1 (hostB): measured (kP1HalfLuma, Cpu) must appear once in MakeAheadNeed");
+			Assert::AreEqual<uint16_t>(0u, p1DeclaredDepthB,
+				L"negative control 1 (hostB): inactive bypass must report declaredDepth == 0 in MakeAheadNeed");
+
+			auto deriveWindowFromDemands = [](const std::vector<VpSkeleton::SkeletonMemo::AheadDemand>& demands, uint64_t epoch) {
+				std::vector<VpSkeleton::AheadDemand> active;
+				active.reserve(demands.size());
+				for (const VpSkeleton::SkeletonMemo::AheadDemand& d : demands)
+					active.push_back(VpSkeleton::AheadDemand{ d.depth, d.by != nullptr ? d.by : "" });
+				VpSkeleton::QueueWindowTerms terms;
+				terms.laneLead = VpSkeleton::kAheadCeiling;
+				terms.wired = VpSkeleton::QueueWindowTerms::kLaneLead;
+				VpSkeleton::SetAheadConsumers(terms, active);
+				return VpSkeleton::DeriveWindow(terms, 1u, epoch);
+			};
+			const VpSkeleton::QueueWindow wA = deriveWindowFromDemands(demandsA, memoA.Epoch());
+			const VpSkeleton::QueueWindow wB = deriveWindowFromDemands(demandsB, memoB.Epoch());
+			Assert::AreEqual<uint16_t>(VpSkeleton::kAheadCeiling, wA.aheadCompute,
+				L"hostA: DeriveWindow must propagate preserved bypass ahead demand into aheadCompute");
+			Assert::AreEqual<uint16_t>(0u, wB.aheadCompute,
+				L"hostB: DeriveWindow must keep aheadCompute == 0 when aheadActive is false");
+			memoA.SetWindow(wA);
+			memoB.SetWindow(wB);
+			memoA.OnSeal(1u);
+			memoB.OnSeal(1u);
+			Assert::IsTrue(memoA.WouldAdmitAhead(VpSkeleton::kP1HalfLuma, 2u),
+				L"hostA: WouldAdmitAhead(kP1HalfLuma, 2) must be true after wiring ActiveAheadDemands -> DeriveWindow");
+			Assert::IsFalse(memoB.WouldAdmitAhead(VpSkeleton::kP1HalfLuma, 2u),
+				L"hostB: WouldAdmitAhead(kP1HalfLuma, 2) must be false when bypass aheadActive is false");
+
+			// ---- 3. Negative control 2: non-bypass owner fills, non-qualifying lane shadows, and equal-depth class tie-break ----
 			{
 				VpSkeleton::SkeletonMemo memoNonBypass;
 				memoNonBypass.SetHost(&hostA);
@@ -7658,6 +7708,7 @@ namespace SkeletonModuleTestsNs
 
 				VpSkeleton::OwnerFill nonBypassFill;
 				nonBypassFill.renderThreadOnly = false;
+				nonBypassFill.keepFrames = 3u;
 				nonBypassFill.aheadDepth = 4u;
 				nonBypassFill.aheadBy = "non_bypass";
 				nonBypassFill.fill = [](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
@@ -7673,9 +7724,73 @@ namespace SkeletonModuleTestsNs
 					L"precondition: non-off-thread owner fill has ahead demand before lane shadow");
 				memoNonBypass.BindLane(laneSrc, zeroLaneFills);
 				Assert::IsFalse(memoNonBypass.HasAheadDemands(),
-					L"negative control 2: owner fill with canFillOffThread == nullptr must stay shadowed by lane");
+					L"negative control 2a: owner fill with canFillOffThread == nullptr must stay shadowed by lane");
 				Assert::IsTrue(memoNonBypass.ActiveAheadDemands().empty(),
-					L"negative control 2: shadowed non-off-thread owner fill must not appear in ActiveAheadDemands()");
+					L"negative control 2a: shadowed non-off-thread owner fill must not appear in ActiveAheadDemands()");
+				Assert::AreEqual<uint16_t>(1u, memoNonBypass.DeclaredFillHistory(),
+					L"negative control 2a: non-bypass owner keepFrames (3) must be shadowed by lane keepFrames (1)");
+			}
+			{
+				// NC2b: shadowing lane fill with renderThreadOnly == false does not surface the base fill's ahead demand.
+				VpSkeleton::SkeletonMemo memoRtFalseLane;
+				memoRtFalseLane.SetHost(&hostA);
+				memoRtFalseLane.SetRenderThread(std::this_thread::get_id());
+				Assert::IsTrue(
+					memoRtFalseLane.RegisterOwnerFill(VpSkeleton::kP1HalfLuma, VpSkeleton::AcquireForm::Cpu, kP1OwnerUnit, makeBypassFill())
+						== VpSkeleton::SkeletonMemo::Registration::Registered);
+				std::map<std::pair<VpSkeleton::ProductId, VpSkeleton::AcquireForm>, VpSkeleton::OwnerFill> rtFalseLaneFills;
+				VpSkeleton::OwnerFill rtFalseLane = makeLaneFill(0u, nullptr);
+				rtFalseLane.renderThreadOnly = false;
+				rtFalseLaneFills[std::make_pair(VpSkeleton::kP1HalfLuma, VpSkeleton::AcquireForm::Cpu)] = rtFalseLane;
+				memoRtFalseLane.BindLane(laneSrc, rtFalseLaneFills);
+				Assert::IsFalse(memoRtFalseLane.HasAheadDemands(),
+					L"negative control 2b: lane fill with renderThreadOnly == false must not surface base bypass ahead demand");
+				Assert::IsTrue(memoRtFalseLane.ActiveAheadDemands().empty(),
+					L"negative control 2b: lane fill with renderThreadOnly == false must keep ActiveAheadDemands() empty");
+			}
+			{
+				// NC2c: shadowing lane fill with fill == nullptr does not surface the base fill's ahead demand.
+				VpSkeleton::SkeletonMemo memoNullLane;
+				memoNullLane.SetHost(&hostA);
+				memoNullLane.SetRenderThread(std::this_thread::get_id());
+				Assert::IsTrue(
+					memoNullLane.RegisterOwnerFill(VpSkeleton::kP1HalfLuma, VpSkeleton::AcquireForm::Cpu, kP1OwnerUnit, makeBypassFill())
+						== VpSkeleton::SkeletonMemo::Registration::Registered);
+				std::map<std::pair<VpSkeleton::ProductId, VpSkeleton::AcquireForm>, VpSkeleton::OwnerFill> nullLaneFills;
+				VpSkeleton::OwnerFill nullLane = makeLaneFill(0u, nullptr);
+				nullLane.fill = nullptr;
+				nullLaneFills[std::make_pair(VpSkeleton::kP1HalfLuma, VpSkeleton::AcquireForm::Cpu)] = nullLane;
+				memoNullLane.BindLane(laneSrc, nullLaneFills);
+				Assert::IsFalse(memoNullLane.HasAheadDemands(),
+					L"negative control 2c: lane fill with fill == nullptr must not surface base bypass ahead demand");
+				Assert::IsTrue(memoNullLane.ActiveAheadDemands().empty(),
+					L"negative control 2c: lane fill with fill == nullptr must keep ActiveAheadDemands() empty");
+			}
+			{
+				// NC2d: at equal depth, JobClass::Core bypass wins over JobClass::Fill lane fill (Prod Audit LOW-1).
+				VpSkeleton::SkeletonMemo memoEqClass;
+				memoEqClass.SetHost(&hostA);
+				memoEqClass.SetRenderThread(std::this_thread::get_id());
+				VpSkeleton::OwnerFill coreBypass = makeBypassFill();
+				coreBypass.jobClass = VpSkeleton::JobClass::Core;
+				coreBypass.aheadDepth = 2u;
+				coreBypass.aheadBy = "core_bypass";
+				Assert::IsTrue(
+					memoEqClass.RegisterOwnerFill(VpSkeleton::kP1HalfLuma, VpSkeleton::AcquireForm::Cpu, kP1OwnerUnit, coreBypass)
+						== VpSkeleton::SkeletonMemo::Registration::Registered);
+				std::map<std::pair<VpSkeleton::ProductId, VpSkeleton::AcquireForm>, VpSkeleton::OwnerFill> fillLaneFills;
+				VpSkeleton::OwnerFill fillLane = makeLaneFill(2u, "fill_lane");
+				fillLane.jobClass = VpSkeleton::JobClass::Fill;
+				fillLaneFills[std::make_pair(VpSkeleton::kP1HalfLuma, VpSkeleton::AcquireForm::Cpu)] = fillLane;
+				memoEqClass.BindLane(laneSrc, fillLaneFills);
+				const std::vector<VpSkeleton::SkeletonMemo::AheadDemand> demandsEq = memoEqClass.ActiveAheadDemands();
+				Assert::AreEqual<size_t>(1u, demandsEq.size(),
+					L"negative control 2d: equal-depth bypass vs lane must emit exactly one entry");
+				Assert::IsTrue(demandsEq[0].cls == VpSkeleton::JobClass::Core,
+					L"negative control 2d: JobClass::Core bypass must win over JobClass::Fill lane fill at equal depth");
+				Assert::IsNotNull(demandsEq[0].by, L"negative control 2d: winning requester must be non-null");
+				Assert::AreEqual(std::string("core_bypass"), std::string(demandsEq[0].by),
+					L"negative control 2d: winning requester at equal depth must be core_bypass");
 			}
 
 			// ---- 4. Negative control 3: lane unconditional aheadDepth=2 not clobbered by conditional off-thread bypass ----
@@ -7692,6 +7807,9 @@ namespace SkeletonModuleTestsNs
 			Assert::AreEqual<uint8_t>(0u, demandsA2[0].form);
 			Assert::AreEqual<uint16_t>(VpSkeleton::kAheadCeiling, demandsA2[0].depth,
 				L"negative control 3 (hostA): active bypass depth kAheadCeiling must win over lane depth 2");
+			Assert::IsNotNull(demandsA2[0].by, L"negative control 3 (hostA): winning requester must be non-null");
+			Assert::AreEqual(std::string("motion_ahead"), std::string(demandsA2[0].by),
+				L"negative control 3 (hostA): winning requester must be motion_ahead");
 
 			const VpSkeleton::AheadNeed needA2 = memoA.MakeAheadNeed(VpSkeleton::QueueWindow());
 			size_t p1CostCount2 = 0u;
@@ -7718,6 +7836,141 @@ namespace SkeletonModuleTestsNs
 			Assert::AreEqual<uint8_t>(0u, demandsB2[0].form);
 			Assert::AreEqual<uint16_t>(2u, demandsB2[0].depth,
 				L"negative control 3 (hostB): lane unconditional aheadDepth=2 must not be clobbered when bypass is inactive");
+			Assert::IsNotNull(demandsB2[0].by, L"negative control 3 (hostB): winning requester must be non-null");
+			Assert::AreEqual(std::string("lane_consumer"), std::string(demandsB2[0].by),
+				L"negative control 3 (hostB): winning requester must be lane_consumer");
+
+			const VpSkeleton::AheadNeed needB2 = memoB.MakeAheadNeed(VpSkeleton::QueueWindow());
+			size_t p1CostCountB2 = 0u;
+			uint16_t p1DeclaredDepthB2 = 0u;
+			for (const VpSkeleton::AheadCost& cost : needB2.costs)
+			{
+				if (cost.id == kP1Id && cost.form == 0u)
+				{
+					++p1CostCountB2;
+					p1DeclaredDepthB2 = cost.declaredDepth;
+				}
+			}
+			Assert::AreEqual<size_t>(1u, p1CostCountB2,
+				L"negative control 3 (hostB): MakeAheadNeed must not duplicate (kP1HalfLuma, Cpu)");
+			Assert::AreEqual<uint16_t>(2u, p1DeclaredDepthB2,
+				L"negative control 3 (hostB): MakeAheadNeed declaredDepth must equal lane depth 2");
+
+			// ---- 5. Real P1CpuFill module integration (per-host demand + OriginalPathway + NoteP1CpuDemand(false)) ----
+			{
+				struct MultiMemoDemand : Vpv::Skeleton::IExternalDemand {
+					std::vector<VpSkeleton::SkeletonMemo*> memos;
+
+					void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&,
+						const std::vector<VpSkeleton::ProductId>&) override {}
+					void ClearExternalDemand(const void*, const void*) override {}
+					VpSkeleton::SkeletonMemo::Registration RegisterOwnerFill(VpSkeleton::ProductId id,
+						VpSkeleton::AcquireForm form, const std::string& unit, VpSkeleton::OwnerFill fill) override
+					{
+						VpSkeleton::SkeletonMemo::Registration last = VpSkeleton::SkeletonMemo::Registration::Registered;
+						for (VpSkeleton::SkeletonMemo* m : memos)
+							last = m->RegisterOwnerFill(id, form, unit, fill);
+						return last;
+					}
+					VpSkeleton::SkeletonMemo::Registration ReplaceOwnerFill(VpSkeleton::ProductId id,
+						VpSkeleton::AcquireForm form, const std::string& unit, VpSkeleton::OwnerFill fill) override
+					{
+						VpSkeleton::SkeletonMemo::Registration last = VpSkeleton::SkeletonMemo::Registration::Replaced;
+						for (VpSkeleton::SkeletonMemo* m : memos)
+							last = m->ReplaceOwnerFill(id, form, unit, fill);
+						return last;
+					}
+					bool UnregisterOwnerFill(VpSkeleton::ProductId id,
+						VpSkeleton::AcquireForm form, const std::string& unit) override
+					{
+						bool ok = true;
+						for (VpSkeleton::SkeletonMemo* m : memos)
+							ok = m->UnregisterOwnerFill(id, form, unit) && ok;
+						return ok;
+					}
+				};
+
+				struct FakeSkeleton : Vpv::Hub::ISkeletonModule {
+					MultiMemoDemand demand;
+					const char* Name() const override { return "test.p1_bypass_shadow.fake_skeleton"; }
+					void* Query(const char* id) override
+					{
+						return id != nullptr && std::strcmp(id, Vpv::Skeleton::kExternalDemandQueryId) == 0
+							? static_cast<Vpv::Skeleton::IExternalDemand*>(&demand) : nullptr;
+					}
+				};
+
+				struct P1CpuHubRig {
+					int p1HostA = 0;
+					int p1HostB = 0;
+					VpSkeleton::SkeletonMemo p1MemoA;
+					VpSkeleton::SkeletonMemo p1MemoB;
+					MultiMemoDemand* demand = nullptr;
+
+					P1CpuHubRig()
+					{
+						p1MemoA.SetHost(&p1HostA);
+						p1MemoB.SetHost(&p1HostB);
+						p1MemoA.SetRenderThread(std::this_thread::get_id());
+						p1MemoB.SetRenderThread(std::this_thread::get_id());
+						Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+						std::unique_ptr<FakeSkeleton> sk(new FakeSkeleton());
+						sk->demand.memos = { &p1MemoA, &p1MemoB };
+						demand = &sk->demand;
+						Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(sk));
+						Vpv::FrameAnalysis::RegisterP1CpuModule();
+					}
+					~P1CpuHubRig()
+					{
+						Vpv::FrameAnalysis::NoteP1CpuDemand(&p1HostA, false);
+						Vpv::Hub::ExtensionHub::Instance().NoteOriginalPathway(&p1HostA, false);
+						Vpv::Hub::ExtensionHub::Instance().NoteOriginalPathway(&p1HostB, false);
+						if (demand != nullptr)
+							demand->memos.clear();
+						demand = nullptr;
+						Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+					}
+					P1CpuHubRig(const P1CpuHubRig&) = delete;
+					P1CpuHubRig& operator=(const P1CpuHubRig&) = delete;
+				};
+
+				P1CpuHubRig p1Rig;
+				Vpv::FrameAnalysis::NoteP1CpuDemand(&p1Rig.p1HostA, true);
+				p1Rig.p1MemoA.BindLane(laneSrc, zeroLaneFills);
+				p1Rig.p1MemoB.BindLane(laneSrc, zeroLaneFills);
+
+				Assert::IsTrue(p1Rig.p1MemoA.HasAheadDemands(),
+					L"P1CpuFill (hostA): active P1 CPU demand must preserve HasAheadDemands() under aheadDepth=0 lane shadow");
+				const std::vector<VpSkeleton::SkeletonMemo::AheadDemand> p1DemandsA = p1Rig.p1MemoA.ActiveAheadDemands();
+				Assert::AreEqual<size_t>(1u, p1DemandsA.size(),
+					L"P1CpuFill (hostA): ActiveAheadDemands() must report exactly one entry");
+				Assert::AreEqual<uint16_t>(VpSkeleton::kAheadCeiling, p1DemandsA[0].depth,
+					L"P1CpuFill (hostA): preserved demand depth must equal kAheadCeiling");
+				Assert::IsNotNull(p1DemandsA[0].by, L"P1CpuFill (hostA): demand requester must be non-null");
+				Assert::AreEqual(std::string("motion_ahead"), std::string(p1DemandsA[0].by),
+					L"P1CpuFill (hostA): preserved demand requester must be motion_ahead");
+
+				Assert::IsFalse(p1Rig.p1MemoB.HasAheadDemands(),
+					L"P1CpuFill (hostB): host without NoteP1CpuDemand must keep HasAheadDemands() false");
+				Assert::IsTrue(p1Rig.p1MemoB.ActiveAheadDemands().empty(),
+					L"P1CpuFill (hostB): host without NoteP1CpuDemand must keep ActiveAheadDemands() empty");
+
+				Vpv::Hub::ExtensionHub::Instance().NoteOriginalPathway(&p1Rig.p1HostA, true);
+				Assert::IsFalse(p1Rig.p1MemoA.HasAheadDemands(),
+					L"P1CpuFill (hostA): NoteOriginalPathway(true) must clear HasAheadDemands()");
+				Assert::IsTrue(p1Rig.p1MemoA.ActiveAheadDemands().empty(),
+					L"P1CpuFill (hostA): NoteOriginalPathway(true) must clear ActiveAheadDemands()");
+
+				Vpv::Hub::ExtensionHub::Instance().NoteOriginalPathway(&p1Rig.p1HostA, false);
+				Assert::IsTrue(p1Rig.p1MemoA.HasAheadDemands(),
+					L"P1CpuFill (hostA): restoring NoteOriginalPathway(false) must restore active demand before NoteP1CpuDemand(false)");
+
+				Vpv::FrameAnalysis::NoteP1CpuDemand(&p1Rig.p1HostA, false);
+				Assert::IsFalse(p1Rig.p1MemoA.HasAheadDemands(),
+					L"P1CpuFill (hostA): NoteP1CpuDemand(false) must drop HasAheadDemands() to false");
+				Assert::IsTrue(p1Rig.p1MemoA.ActiveAheadDemands().empty(),
+					L"P1CpuFill (hostA): NoteP1CpuDemand(false) must clear ActiveAheadDemands()");
+			}
 		}
 	};
 }

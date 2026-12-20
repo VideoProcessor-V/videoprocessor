@@ -3459,6 +3459,11 @@ namespace VideoProcessorTest
 		//   3. costWeight veto vs fbWeight rescue under opticalFlowCostTrust = true && opticalFlowFbCheck = true:
 		//      (3a) costWeight == 0.0 at (8, 4) with high fbError must keep trust == 0.0 (RECIPROCAL_SAD never bypasses
 		//      hardware cost trust); (3b) costWeight == 1.0 at (8, 4) with high fbError (fbWeight == 0.0) must rescue trust == 1.0.
+		//   4. Consistent 16x16 vectors (fwd = (+16, 0), bwd = (-16, 0) half-res) with fbWeight == 0.0 (so f.w == 0.0
+		//      and good == false despite consistent == true) under opticalFlowCostTrust = true && opticalFlowFbCheck = true:
+		//      (4a) costWeight == 1.0 (photoGood_ == true) must rescue trust > 0.5 with full-res (+32, 0) while keeping
+		//      flat-interior block (2, 4) rejected via eZero_ > tolerance; (4b) costWeight == 0.0 (hardware cost veto)
+		//      must fail closed with trust < 0.5.
 		BEGIN_TEST_METHOD_ATTRIBUTE(ReciprocalSadRescuesFlatBandOfTrustPenaltyAndRejectsMatchedOpposingOccluder)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -3718,6 +3723,8 @@ namespace VideoProcessorTest
 							L"rescued moving edge block must retain true full-res forward vx (+32.0)");
 						Assert::AreEqual(0.0f, field.texels[idxField + 1u], 0.05f,
 							L"rescued moving edge block must retain true full-res forward vy (0.0)");
+						Assert::IsFalse(field.trusted(2, 4),
+							L"negative control: flat-interior block (2, 4) must remain untrusted on consistent && !good && photoGood_ path (eZero_ <= tolerance)");
 					}
 					else
 					{

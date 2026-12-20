@@ -2880,9 +2880,13 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.framePeriodMs = 42;
 					// Clean prewarmed steady window (well past warmup and away from the k == 31 wrap of SinusoidalPanEdgeX);
 					// 4 pairs (8 captures) cover both 2-refresh and 3-refresh cycles of 2:3 pulldown with zero wrap.
-					opt.totalFrames = 34;
-					opt.warmupFrames = 14;
-					opt.subVsyncCapturePairAtFrames = { 18, 21, 24, 27 };
+					// When camAndFastObj is true, opening the second NVOF camera session on a fresh renderer drops ~22 startup
+					// frames across {18, 21, 24, 27}; shift by one exact 32-frame pan cycle (identical coordinates, zero wrap).
+					opt.totalFrames = camAndFastObj ? 66 : 34;
+					opt.warmupFrames = camAndFastObj ? 46 : 14;
+					opt.subVsyncCapturePairAtFrames = camAndFastObj
+						? std::vector<int>{ 50, 53, 56, 59 }
+						: std::vector<int>{ 18, 21, 24, 27 };
 					const double liveMonHz = ExactMonitorHz();
 					opt.subVsyncMinRefreshSpacing = (liveMonHz > 135.0)
 						? (static_cast<int>(std::ceil(0.26 * liveMonHz / 24.0)) + 1)
@@ -2944,7 +2948,9 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						}
 					}
 					Assert::IsTrue(foundSameSeqPair,
-						SweepWide(tag + ": no {18,21,24,27} sub-vsync pair shared main-loop sourceSequence (firstMainSeq=" +
+						SweepWide(tag + ": no " +
+							std::string(camAndFastObj ? "{50,53,56,59}" : "{18,21,24,27}") +
+							" sub-vsync pair shared main-loop sourceSequence (firstMainSeq=" +
 							std::to_string(leg.firstMainLoopSeq) + pairDiag + ")").c_str());
 					if (outLiveStatus != nullptr)
 						*outLiveStatus = liveInterpStatus;
@@ -3717,9 +3723,25 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				{
 					if (legGsMin.fallbacksStatus.find(unexpectedFb) != std::string::npos)
 					{
+						std::vector<std::string> gsDiag;
+						for (const std::string& line : legGsMin.log)
+						{
+							if (line.find("Motion ahead") != std::string::npos
+								|| line.find("NVOF") != std::string::npos
+								|| line.find("OfferNativePlanar") != std::string::npos
+								|| line.find("P1") != std::string::npos
+								|| line.find("memo ahead") != std::string::npos
+								|| line.find("grain") != std::string::npos
+								|| line.find("Alpha backlog") != std::string::npos)
+							{
+								gsDiag.push_back(line);
+								if (gsDiag.size() >= 30u)
+									break;
+							}
+						}
 						Logger::WriteMessage(("[LIVEGS-MIN-DIAG] dejudderStatus=" + legGsMin.dejudderStatus +
 							"\nvpModuleStatus=" + legGsMin.vpModuleStatus +
-							"\n" + LogTail(legGsMin.log, 40) + "\n").c_str());
+							"\n" + LogTail(gsDiag, 30u) + "\n").c_str());
 					}
 					Assert::IsTrue(legGsMin.fallbacksStatus.find(unexpectedFb) == std::string::npos,
 						SweepWide(std::string("LiveGs-Min must not emit fallback '") + unexpectedFb +
