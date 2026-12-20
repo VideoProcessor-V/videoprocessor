@@ -5957,7 +5957,9 @@ namespace AnalysisLaneTestsNs
 				});
 			r.lane.SetDeferAheadOnDiscontinuity(true);
 			Assert::IsTrue(r.Configure(LaneSettings::Mode::On, false) != 0u);
-			Assert::IsTrue(r.lane.State()->graph.hasRebasedPlane,
+			const std::shared_ptr<LaneState> stInit = r.lane.State();
+			Assert::IsNotNull(stInit.get());
+			Assert::IsTrue(stInit->graph.hasRebasedPlane,
 				L"graph must have hasRebasedPlane == true so kRebaseH triggers kRebuildAxis");
 
 			for (uint64_t s = 0; s < 4u; ++s)
@@ -6004,18 +6006,26 @@ namespace AnalysisLaneTestsNs
 			Assert::AreEqual(uint32_t(VpSkeleton::kRebuildAxis), axisReasons,
 				L"isolated kRebaseH advance must trigger exact kRebuildAxis");
 			const std::shared_ptr<LaneState> stAxis = r.lane.State();
-			Assert::IsTrue(stAxis->table->At(size_t(stAxis->IndexOf(kP1HalfLuma))).StateOf(1) == SlotState::Published,
+			Assert::IsNotNull(stAxis.get());
+			const int p1AxisIdx = stAxis->IndexOf(kP1HalfLuma);
+			const int p4AxisIdx = stAxis->IndexOf(kP4SourceStats);
+			Assert::IsTrue(p1AxisIdx >= 0 && p4AxisIdx >= 0);
+			Assert::IsTrue(stAxis->table->At(size_t(p1AxisIdx)).StateOf(1) == SlotState::Published,
 				L"unaffected P1(1) must carry across kRebuildAxis");
-			Assert::IsTrue(stAxis->table->At(size_t(stAxis->IndexOf(kP4SourceStats))).StateOf(1) == SlotState::Published,
+			Assert::IsTrue(stAxis->table->At(size_t(p4AxisIdx)).StateOf(1) == SlotState::Published,
 				L"unaffected P4(1) must carry across kRebuildAxis");
 
-			// 3) Negative controls for RunAheadNowAt stale Published (AnalysisLane.cpp:651) AND stale pinned input (AnalysisLane.cpp:615):
-			//    advance kFull (not in discontinuityMask) at seq 1 -> P1(1) is Published stale (inputCount == 0, hits line 651 directly),
-			//    while P4(2) is Released (after Discard(2)) with stale Published P1(2) input (hits line 615 directly).
-			Assert::IsTrue(stAxis->table->At(size_t(stAxis->IndexOf(kP1HalfLuma))).StateOf(2) == SlotState::Published
+			// 3) Negative controls for RunAheadNowAt stale Published AND stale pinned input:
+			//    temporarily disable discontinuity deferral so kFull (which also moves kRebaseH/kRebaseV in
+			//    stAxis->discontinuityMask) does not short-circuit at the discontinuity gate; then
+			//    P1(1) is Published stale (inputCount == 0, hits stale-published check directly), while
+			//    P4(2) is Released (after Discard(2)) with stale Published P1(2) input (hits stale-input check directly).
+			Assert::IsTrue(stAxis->table->At(size_t(p1AxisIdx)).StateOf(2) == SlotState::Published
 				|| r.lane.RunAheadNow(kP1HalfLuma, 2).kind == AnalysisLane::AheadRun::Ran,
 				L"ensure P1(2) is Published before kFull advance");
-			stAxis->table->At(size_t(stAxis->IndexOf(kP4SourceStats))).Discard(2);
+			Assert::IsTrue(stAxis->table->At(size_t(p4AxisIdx)).Discard(2),
+				L"Discard(2) must transition P4(2) to Released");
+			r.lane.SetDeferAheadOnDiscontinuity(false);
 			r.ind.Advance(VpIndicator::kFull, VpResync::Cause::SettingsApply, 1);
 
 			const AnalysisLane::AheadRunResult stalePub = r.lane.RunAheadNow(kP1HalfLuma, 1);
@@ -6027,6 +6037,7 @@ namespace AnalysisLaneTestsNs
 			Assert::IsTrue(staleIn.kind == AnalysisLane::AheadRun::Declined && !staleIn.ownerMayFill
 				&& Has(staleIn.why, "an input stamp is stale"),
 				L"stale pinned P1(2) input must decline P4(2) with ownerMayFill == false and exact reason");
+			r.lane.SetDeferAheadOnDiscontinuity(true);
 
 			// 4) Negative control for kRebuildSettings rejection + p4LiveCalls liveness proof:
 			//    rebuild after kFull (cleanly seeds), publish P1(1)+P4(1), then advance kSettingsAnalysis (read by P4, NOT P1).
@@ -6040,9 +6051,13 @@ namespace AnalysisLaneTestsNs
 			Assert::AreEqual(uint32_t(VpSkeleton::kRebuildSettings), analysisReasons,
 				L"kSettingsAnalysis advance must trigger exact kRebuildSettings");
 			const std::shared_ptr<LaneState> st2 = r.lane.State();
-			Assert::IsTrue(st2->table->At(size_t(st2->IndexOf(kP1HalfLuma))).StateOf(1) == SlotState::Published,
+			Assert::IsNotNull(st2.get());
+			const int p1St2Idx = st2->IndexOf(kP1HalfLuma);
+			const int p4St2Idx = st2->IndexOf(kP4SourceStats);
+			Assert::IsTrue(p1St2Idx >= 0 && p4St2Idx >= 0);
+			Assert::IsTrue(st2->table->At(size_t(p1St2Idx)).StateOf(1) == SlotState::Published,
 				L"P1(1) does not read kSettingsAnalysis and must still carry");
-			Assert::IsTrue(st2->table->At(size_t(st2->IndexOf(kP4SourceStats))).StateOf(1) == SlotState::Empty,
+			Assert::IsTrue(st2->table->At(size_t(p4St2Idx)).StateOf(1) == SlotState::Empty,
 				L"negative control: stale P4(1) must be rejected on kRebuildSettings carry");
 			// Render frame 1: P4(1) is Empty so OnRenderStart must invoke our counting live compute (proving p4LiveCalls is live).
 			const uint32_t p4BeforeLive = p4LiveCalls.load(std::memory_order_relaxed);
@@ -6061,7 +6076,10 @@ namespace AnalysisLaneTestsNs
 			Assert::AreEqual(uint32_t(VpSkeleton::kRebuildSettings), noDeferReasons,
 				L"kSettingsMotion advance with deferral off must trigger exact kRebuildSettings");
 			const std::shared_ptr<LaneState> st3 = r.lane.State();
-			Assert::IsTrue(st3->table->At(size_t(st3->IndexOf(kP1HalfLuma))).StateOf(2) == SlotState::Empty,
+			Assert::IsNotNull(st3.get());
+			const int p1St3Idx = st3->IndexOf(kP1HalfLuma);
+			Assert::IsTrue(p1St3Idx >= 0);
+			Assert::IsTrue(st3->table->At(size_t(p1St3Idx)).StateOf(2) == SlotState::Empty,
 				L"negative control: kRebuildSettings must not carry P1(2) when deferAheadOnDiscontinuity is false");
 			const uint32_t p1BeforeLive = p1LiveCalls.load(std::memory_order_relaxed);
 			r.lane.OnRenderStart(2, 4000);
@@ -6202,10 +6220,10 @@ namespace AnalysisLaneTestsNs
 					L"off-thread Live slot bytes must match expected P1");
 				Assert::IsTrue(p1Set.Release(0, 0), L"release frame 0 Live slot before TOCTOU stress loop");
 
-				// B2) Concurrent Writing->Published TOCTOU stress over 256 frames:
+				// B2) Concurrent Writing->Published TOCTOU stress over 512 frames with phase-swept Publish delay:
 				//     while the slot transitions Writing -> Published, off-thread copyPublished must NEVER return
 				//     WrongThread (Absent) or FrameReleased — only LanePending (before publish) or Present (with exact bytes).
-				constexpr uint64_t kFrames = 256u;
+				constexpr uint64_t kFrames = 512u;
 				const VpIndicator::CounterMask p1Reads = st->graph.nodes[size_t(p1Idx)].reads;
 				std::atomic<uint64_t> activeSeq{ 0 };
 				std::atomic<bool> sawPending{ false };
@@ -6227,7 +6245,7 @@ namespace AnalysisLaneTestsNs
 							std::this_thread::yield();
 							continue;
 						}
-						for (;;) {
+						while (!stop.load(std::memory_order_acquire)) {
 							const AcquireResult res = memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu);
 							if (res.Ok()) {
 								if (res.source != AcquireSource::LaneSlot
@@ -6271,7 +6289,9 @@ namespace AnalysisLaneTestsNs
 						L"P1 slot claim must succeed in Writing->Published TOCTOU loop");
 					Assert::IsTrue(p1Set.StartWriting(t), L"P1 StartWriting must succeed");
 					expectedBuf = r.ExpectedHalf(s);
-					std::memcpy(st->bufs[size_t(p1Idx)]->Ring(size_t(t.index)), expectedBuf.data(), expectedBuf.size());
+					Assert::AreEqual(st->bufs[size_t(p1Idx)]->Bytes(), expectedBuf.size(),
+						L"P1 ring buffer size must match expected HalfLuma byte count");
+					std::memcpy(st->bufs[size_t(p1Idx)]->Ring(size_t(t.slot)), expectedBuf.data(), expectedBuf.size());
 					Header& hdr = p1Set.LaneHeader(t);
 					hdr.honoured = r.ind.StampOf(s);
 					hdr.reads = p1Reads;
@@ -6286,6 +6306,11 @@ namespace AnalysisLaneTestsNs
 							Assert::Fail(L"timed out waiting for off-thread reader to observe LanePending");
 						std::this_thread::yield();
 					}
+					// Sweep Publish timing across the Acquire loop to break phase-locking and hit ReadPublishedBytes -> WordFor.
+					volatile uint32_t phaseSink = 0;
+					const uint32_t spinIters = uint32_t((s & 63u) * 16u);
+					for (uint32_t j = 0; j < spinIters; ++j)
+						phaseSink = phaseSink + j;
 					Assert::IsTrue(p1Set.Publish(t) == PublishResult::Published,
 						L"P1 Publish must succeed concurrently with off-thread reader");
 					while (!frameDone.load(std::memory_order_acquire)) {
@@ -6307,7 +6332,7 @@ namespace AnalysisLaneTestsNs
 				Assert::AreEqual(0u, badBytesCount.load(std::memory_order_relaxed),
 					L"Writing->Published TOCTOU must always return exact P1 bytes from LaneSlot");
 				Assert::AreEqual(kFrames, presentCount.load(std::memory_order_relaxed),
-					L"all 256 Writing->Published transitions must resolve cleanly to Present");
+					L"all 512 Writing->Published transitions must resolve cleanly to Present");
 				Assert::IsTrue(pendingCount.load(std::memory_order_relaxed) >= kFrames,
 					L"off-thread reader must have observed LanePending before Publish on every frame");
 			}
