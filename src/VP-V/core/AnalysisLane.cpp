@@ -594,6 +594,10 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
     }
     if (!adopted)
         VPV_COMPUTE_ONCE_AT(("lane:" + std::to_string(int(id))).c_str(), seq, ::ComputeOnce::Variant(0));   // compute-once: the ahead live compute (recorded only when computed)
+    if (!adopted && carried_) {
+        const VpIndicator::CounterMask carryMask = n.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
+        carried_->Put(id, seq, std::make_shared<const std::vector<uint8_t>>(dst, dst + bytes), hdr.honoured, carryMask);
+    }
     if (set.LaneContinue(t))
         set.LaneHeader(t).costUs = t1 > t0 ? uint32_t(t1 - t0) : 0u;
     set.MarkRenderMade(seq);   // before the Publish: a worker that sees the slot taken finds the mark
@@ -683,6 +687,11 @@ bool AnalysisLane::ComputeCpuOwnerForm(ProductId id, uint64_t seq, uint8_t* dst,
                                /*allowPublishedInputs=*/false);
     if (ok)
         VPV_COMPUTE_ONCE_AT(("lane:" + std::to_string(int(id))).c_str(), seq, ::ComputeOnce::Variant(0));   // compute-once: the Acquire CPU owner form (recorded only when computed)
+    if (ok && carried_) {
+        const VpIndicator::Stamp liveStamp = ind_ != nullptr ? ind_->StampOf(seq) : VpIndicator::Stamp{};
+        const VpIndicator::CounterMask carryMask = node.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
+        carried_->Put(id, seq, std::make_shared<const std::vector<uint8_t>>(dst, dst + n), liveStamp, carryMask);
+    }
     return ok;
 }
 

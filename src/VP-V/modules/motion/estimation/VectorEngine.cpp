@@ -3213,13 +3213,15 @@ namespace MotionAhead
 			if (!fm.Valid())
 				return InPlaceP1Result::NoMemo;
 			Vpv::Skeleton::IExternalDemand* const demand = Vpv::Skeleton::Demand();
-			const VpSkeleton::LaneLease lease = demand ? demand->LeaseFor(host, VpSkeleton::kP1HalfLuma) : VpSkeleton::LaneLease{};
-			if (lease.Valid() && lease.indicator != nullptr && lease.indicator->HandedOver())
+			VpSkeleton::LaneLease lease = demand ? demand->LeaseFor(host, VpSkeleton::kP1HalfLuma) : VpSkeleton::LaneLease{};
+			if (lease.indicator != nullptr && lease.indicator->HandedOver())
 				return InPlaceP1Result::Failed;
 			if (source != nullptr && source->IsValid())
 				Vpv::FrameAnalysis::OfferP1CpuSource(host, seq, *source);
 			const VpSkeleton::AcquireResult r = fm.memo->Acquire(VpSkeleton::kP1HalfLuma, seq, VpSkeleton::AcquireForm::Cpu);
-			if (lease.Valid() && lease.indicator != nullptr && lease.indicator->HandedOver())
+			if (lease.indicator == nullptr && demand != nullptr)
+				lease = demand->LeaseFor(host, VpSkeleton::kP1HalfLuma);
+			if (lease.indicator != nullptr && lease.indicator->HandedOver())
 				return InPlaceP1Result::Failed;
 			return r.Ok() ? InPlaceP1Result::Decoded : InPlaceP1Result::Failed;
 		}
@@ -3327,7 +3329,9 @@ namespace MotionAhead
 			if (w2.seq > mine)
 				return false;
 			st = (w2.seq == mine) ? w2.state : VpSkeleton::SlotState::Empty;
-			if (st == VpSkeleton::SlotState::Published && set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
+			if (lease.indicator != nullptr && lease.indicator->HandedOver())
+				return false;
+			if (VpSkeleton::HasContent(st) && set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
 				return true;
 		}
 		if (st == VpSkeleton::SlotState::Claimed || st == VpSkeleton::SlotState::Writing)
@@ -3371,6 +3375,17 @@ namespace MotionAhead
 		if (!demand)
 			return P1GateAction::SubmitClean;
 		const VpSkeleton::LaneLease lease = demand->LeaseFor(host, VpSkeleton::kP1HalfLuma);
+		if (lease.indicator != nullptr && lease.indicator->HandedOver())
+		{
+			if (waitSeq && *waitSeq == seq)
+			{
+				*waitSeq = 0;
+				if (waitPasses) *waitPasses = 0;
+			}
+			if (outInPlaceAttempted)
+				*outInPlaceAttempted = true;
+			return P1GateAction::SkipBypass;
+		}
 		bool laneWillNotPublish = false;
 		bool skipInPlaceOnBypass = !epochClear;
 		if (!lease.Valid() || lease.table == nullptr)
@@ -3385,18 +3400,6 @@ namespace MotionAhead
 			const VpSkeleton::SlotSet* set = lease.table->Find(VpSkeleton::kP1HalfLuma);
 			if (!set)
 				return P1GateAction::SubmitClean;
-			const bool handedOver = lease.indicator != nullptr && lease.indicator->HandedOver();
-			if (handedOver)
-			{
-				if (waitSeq && *waitSeq == seq)
-				{
-					*waitSeq = 0;
-					if (waitPasses) *waitPasses = 0;
-				}
-				if (outInPlaceAttempted)
-					*outInPlaceAttempted = true;
-				return P1GateAction::SkipBypass;
-			}
 			if (!set->LaneGranted())
 			{
 				if (epochClear)

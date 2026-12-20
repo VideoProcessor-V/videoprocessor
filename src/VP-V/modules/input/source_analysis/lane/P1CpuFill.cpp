@@ -355,7 +355,7 @@ namespace Vpv
 								lease = demand->LeaseFor(req.host, VpSkeleton::kP1HalfLuma);
 							}
 						}
-						if (lease.Valid() && lease.indicator != nullptr && lease.indicator->HandedOver())
+						if (lease.indicator != nullptr && lease.indicator->HandedOver())
 						{
 							out.lanePending = true;
 							out.declineReason = "p1_cpu: lane discontinuity handover";
@@ -387,6 +387,13 @@ namespace Vpv
 									if (pr != VpSkeleton::PublishedRead::Recycled)
 										break;
 								}
+								if (lease.indicator != nullptr && lease.indicator->HandedOver())
+								{
+									out.bytes.clear();
+									out.lanePending = true;
+									out.declineReason = "p1_cpu: lane discontinuity handover";
+									return false;
+								}
 								if (pr == VpSkeleton::PublishedRead::Copied && out.bytes.size() == halfBytes)
 									return true;
 								out.bytes.clear();
@@ -403,6 +410,13 @@ namespace Vpv
 										[&out](const uint8_t* bytes, size_t n) {
 											out.bytes.assign(bytes, bytes + n);
 										});
+									if (lease.indicator != nullptr && lease.indicator->HandedOver())
+									{
+										out.bytes.clear();
+										out.lanePending = true;
+										out.declineReason = "p1_cpu: lane discontinuity handover";
+										return false;
+									}
 									if (pr == VpSkeleton::PublishedRead::Copied && out.bytes.size() == halfBytes)
 										return true;
 									out.bytes.clear();
@@ -475,6 +489,13 @@ namespace Vpv
 									[&out](const uint8_t* bytes, size_t n) {
 										out.bytes.assign(bytes, bytes + n);
 									});
+								if (lease.indicator != nullptr && lease.indicator->HandedOver())
+								{
+									out.bytes.clear();
+									out.lanePending = true;
+									out.declineReason = "p1_cpu: lane discontinuity handover";
+									return false;
+								}
 								if (prAfter == VpSkeleton::PublishedRead::Copied && out.bytes.size() == halfBytes)
 									return true;
 								out.bytes.clear();
@@ -495,7 +516,7 @@ namespace Vpv
 									out.declineReason = "p1_cpu: half-luma compute failed";
 									return false;
 								}
-								if (lease.Valid() && lease.indicator != nullptr && lease.indicator->HandedOver())
+								if (lease.indicator != nullptr && lease.indicator->HandedOver())
 								{
 									pins.Unpin();
 									VpSkeleton::LaneTicket a = ticket;
@@ -506,6 +527,16 @@ namespace Vpv
 									return false;
 								}
 								out.bytes.assign(ringDst, ringDst + halfBytes);
+								if (lease.indicator != nullptr && lease.indicator->HandedOver())
+								{
+									pins.Unpin();
+									VpSkeleton::LaneTicket a = ticket;
+									set->Abandon(a);
+									out.bytes.clear();
+									out.lanePending = true;
+									out.declineReason = "p1_cpu: lane discontinuity handover";
+									return false;
+								}
 								set->MarkRenderMade(req.seq);
 								const VpSkeleton::PublishResult pr = set->Publish(ticket);
 								pins.Unpin();
@@ -524,7 +555,7 @@ namespace Vpv
 							out.declineReason = "p1_cpu: half-luma compute failed";
 							return false;
 						}
-						if (lease.Valid() && lease.indicator != nullptr && lease.indicator->HandedOver())
+						if (lease.indicator != nullptr && lease.indicator->HandedOver())
 						{
 							out.bytes.clear();
 							out.lanePending = true;
