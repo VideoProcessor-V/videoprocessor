@@ -3461,9 +3461,9 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				// - Top-right corner x in [288..320), y in [0..80) (bx = 18..19, by = 0..4 => 2 * 5 = 10 blocks >= levelMinBlocks = 8):
 				//   bin-2 flat-noise anchor (baseCode - 160 -> Y~300 in [256..384), sigmaY = 4.5, zero hfTex, clamped to [64..940]).
 				//   Because I / N_u4 ~ 0.98 >> 0.25, bin 2 populates nlf_t[2] ~ 19.0 on every frame.
-				// - Bin 3 holds 240 - 10 = 230 blocks: pre-NMIN LEVEL sees quiet ~ 248..272 on all 230 bin-3 blocks (NLF_s[3] ~ 248..256),
+				// - Bin 3 holds 240 - 10 = 230 blocks: pre-NMIN LEVEL sees quiet min ~230 / p10 ~256 on all 230 bin-3 blocks (NLF_s[3] ~ 248..256),
 				//   while post-NMIN 5x5 NMIN shadow of [18..19] x [0..4] spans [16..19] x [0..6] minus [18..19] x [0..4] = 18 bin-3 blocks.
-				//   The 212 non-shadow bin-3 blocks retain high post-NMIN N_u4 ~ 187 in LiveGs-Off (g_off = 0.400, 88.7% of gsRoi),
+				//   The 212 non-shadow bin-3 blocks retain high post-NMIN N_u4 ~ 230..256 in LiveGs-Off (g_off = 0.400, 88.7% of gsRoi),
 				//   while the 18 shadow blocks have post-NMIN N_u4 ~ 21..25 (~50+ non-border 8x8 regions/frame), pass skipGuard
 				//   (I / N_u4 ~ 0.95 >> 0.25), and feed nlf_t[3] ~ 19.0 (g_active ~ 0.858, dg ~ +0.458), up from 38.5% high-N_u4 gsRoi.
 				const int gsSrcW = 320, gsSrcH = 180;
@@ -3774,8 +3774,8 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				// adaptive_upscale under production defaults (lanczos3 vs catmull_rom, antiring = 0.5, wBase = 1.0, motion = off):
 				// with the top-right corner bin-2 anchor + full-frame sub-Nyquist sigmaY = 4.5 stimulus (w = 1.50 rad/px < pi/2 = 1.5708;
 				// bw = 20, bh = 12 => 240 blocks; corner [18..19] x [0..4] = 10 blocks in bin 2 at Y~300, zero hfTex -> I/N_u4 ~ 0.98
-				// populates nlf_t[2] ~ 19.0; bin 3 holds 230 blocks with pre-NMIN LEVEL quiet ~ 248..272 (NLF_s[3] ~ 248..256), leaving
-				// post-NMIN N_u4 ~ 187 on the 212 non-shadow bin-3 blocks in LiveGs-Off (g_off = 0.400, 88.7% of gsRoi) while the 18
+				// populates nlf_t[2] ~ 19.0; bin 3 holds 230 blocks with pre-NMIN LEVEL quiet min ~230 / p10 ~256 (NLF_s[3] ~ 248..256), leaving
+				// post-NMIN N_u4 ~ 230..256 on the 212 non-shadow bin-3 blocks in LiveGs-Off (g_off = 0.400, 88.7% of gsRoi) while the 18
 				// post-NMIN shadow blocks (N_u4 ~ 21..25) feed nlf_t[3] ~ 19.0 (g_active ~ 0.858, dg ~ +0.458, Sobel e = 0.000)).
 				constexpr double kGrainSepMinMeanAbsCodes10 = 1.0 / 8.0;
 				Assert::IsTrue(gsMinVsOff.maxAbsCode >= 1.0 && gsMinVsOff.meanAbsDelta >= kGrainSepMinMeanAbsCodes10 &&

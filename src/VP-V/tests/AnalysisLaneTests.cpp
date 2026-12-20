@@ -4841,8 +4841,11 @@ namespace AnalysisLaneTestsNs
 				Assert::IsFalse(SlotBlocksCarried(set, 3), L"Empty slot 3 must allow carried lookup");
 				Assert::IsFalse(SlotBlocksCarriedWrite(set, 3), L"Empty slot 3 must allow carried write");
 
-				// Overflow boundary guard (seq > kSlotSeqMask - kRing): both helpers fail closed.
-				const uint64_t kOverflowSeq = kSlotSeqMask - uint64_t(kRing) + 1u;
+				// Overflow boundary guard (seq > kSlotSeqMask - kRing): adjacent max-valid seq allows, +1 fails closed.
+				const uint64_t kMaxValidSeq = kSlotSeqMask - uint64_t(kRing);
+				const uint64_t kOverflowSeq = kMaxValidSeq + 1u;
+				Assert::IsFalse(SlotBlocksCarried(set, kMaxValidSeq), L"max valid seq on Empty slot must allow carried lookup");
+				Assert::IsFalse(SlotBlocksCarriedWrite(set, kMaxValidSeq), L"max valid seq on Empty slot must allow carried write");
 				Assert::IsTrue(SlotBlocksCarried(set, kOverflowSeq), L"overflow seq must fail closed for carried lookup");
 				Assert::IsTrue(SlotBlocksCarriedWrite(set, kOverflowSeq), L"overflow seq must fail closed for carried write");
 
@@ -5317,38 +5320,71 @@ namespace AnalysisLaneTestsNs
 			const SlotSet& set = st->table->At(size_t(idx));
 			const CpuBuffers& bufs = *st->bufs[size_t(idx)];
 			const VpIndicator::CounterMask mask = st->graph.nodes[size_t(idx)].reads;
-			Assert::IsTrue(mask != 0u, L"kP1HalfLuma must carry non-zero reads mask");
-			Assert::IsTrue(set.StateOf(1) == SlotState::Published, L"frame 1 must be Published by worker");
+			Assert::IsTrue((mask & VpIndicator::Bit(VpIndicator::kFull)) != 0u
+				&& (mask & VpIndicator::Bit(VpIndicator::kSettingsAnalysis)) == 0u,
+				L"kP1HalfLuma must read kFull and not kSettingsAnalysis");
+			Assert::IsTrue(set.StateOf(0) == SlotState::Published && set.StateOf(1) == SlotState::Published,
+				L"frames 0 and 1 must be Published by worker");
 
 			std::vector<uint8_t> expected(bufs.Bytes(), 0);
 			Assert::IsTrue(VpLaneProducts::ComputeHalfLuma(sf, expected.data(), expected.size()));
 
-			// Positive control before HandOverTo.
+			// Positive control before HandOverTo on frame 0 and frame 1.
 			Assert::IsFalse(oldInd->HandedOver());
-			Assert::IsTrue(PublishedSlotValid(set, 1, oldInd.get(), mask),
+			Assert::IsTrue(PublishedSlotValid(set, 0, oldInd.get(), mask),
 				L"positive control: PublishedSlotValid must return true before HandOverTo");
-			Assert::IsTrue(PublishedSlotValid(set, 1, oldInd.get()),
+			Assert::IsTrue(PublishedSlotValid(set, 0, oldInd.get()),
 				L"positive control: PublishedSlotValid with default readsMask sentinel must return true before HandOverTo");
 
 			std::vector<uint8_t> dst(bufs.Bytes(), uint8_t(0xA5));
-			const PublishedRead prBefore = ReadPublishedBytes(set, bufs, 1,
+			const PublishedRead prBefore0 = ReadPublishedBytes(set, bufs, 0,
 				[&dst](const uint8_t* p, size_t n) { std::copy_n(p, n, dst.data()); }, oldInd.get(), mask);
-			Assert::IsTrue(prBefore == PublishedRead::Copied,
-				L"positive control: ReadPublishedBytes must return Copied before HandOverTo");
-			Assert::IsTrue(dst == expected, L"positive control: copied bytes must match reference");
+			Assert::IsTrue(prBefore0 == PublishedRead::Copied && dst == expected,
+				L"positive control: ReadPublishedBytes with explicit mask must copy frame 0 before HandOverTo");
 
-			// Hand over indicator -> both PublishedSlotValid and ReadPublishedBytes must fail closed without copying stale bytes.
+			// Default ~CounterMask(0) sentinel resolution vs explicit readsMask=0 on frame 1 (before HandOverTo):
+			// 1) Advance a counter NOT in P1's reads mask -> default sentinel resolves to v.reads (not all-ones) and succeeds.
+			oldInd->Advance(VpIndicator::kSettingsAnalysis, VpResync::Cause::SettingsApply, 1);
+			Assert::IsTrue(PublishedSlotValid(set, 1, oldInd.get()),
+				L"default sentinel must resolve to v.reads and ignore unrelated kSettingsAnalysis advance");
+			std::fill(dst.begin(), dst.end(), uint8_t(0xA5));
+			const PublishedRead prSentinelNonRead = ReadPublishedBytes(set, bufs, 1,
+				[&dst](const uint8_t* p, size_t n) { std::copy_n(p, n, dst.data()); }, oldInd.get());
+			Assert::IsTrue(prSentinelNonRead == PublishedRead::Copied && dst == expected,
+				L"ReadPublishedBytes default sentinel must copy when only unrelated counter advanced");
+
+			// 2) Advance a counter IN P1's reads mask (kFull) at seq 1 -> default sentinel rejects (proves v.reads checked, not 0),
+			//    while explicit readsMask=0 still succeeds before HandOverTo (proves explicit 0 is honored, not replaced by v.reads).
+			oldInd->Advance(VpIndicator::kFull, VpResync::Cause::SettingsApply, 1);
+			Assert::IsFalse(PublishedSlotValid(set, 1, oldInd.get()),
+				L"default sentinel must reject frame 1 once kFull (in v.reads) advances");
+			const PublishedRead prSentinelReadMoved = ReadPublishedBytes(set, bufs, 1,
+				[&dst](const uint8_t* p, size_t n) { std::copy_n(p, n, dst.data()); }, oldInd.get());
+			Assert::IsTrue(prSentinelReadMoved == PublishedRead::Recycled,
+				L"ReadPublishedBytes default sentinel must return Recycled when kFull advances");
+			Assert::IsTrue(PublishedSlotValid(set, 1, oldInd.get(), 0),
+				L"explicit readsMask=0 must be honored (ignoring kFull) before HandOverTo");
+			std::fill(dst.begin(), dst.end(), uint8_t(0xA5));
+			const PublishedRead prExplicitZeroBefore = ReadPublishedBytes(set, bufs, 1,
+				[&dst](const uint8_t* p, size_t n) { std::copy_n(p, n, dst.data()); }, oldInd.get(), 0);
+			Assert::IsTrue(prExplicitZeroBefore == PublishedRead::Copied && dst == expected,
+				L"ReadPublishedBytes with explicit readsMask=0 must copy before HandOverTo");
+
+			// Hand over indicator -> PublishedSlotValid and ReadPublishedBytes must fail closed for explicit mask,
+			// default sentinel (on still-clean frame 0), and explicit readsMask=0 (on frame 1) without copying stale bytes.
 			oldInd->HandOverTo(newInd);
 			Assert::IsTrue(oldInd->HandedOver());
-			Assert::IsFalse(PublishedSlotValid(set, 1, oldInd.get(), mask),
+			Assert::IsFalse(PublishedSlotValid(set, 0, oldInd.get(), mask),
 				L"PublishedSlotValid must return false after HandOverTo");
-			Assert::IsFalse(PublishedSlotValid(set, 1, oldInd.get()),
+			Assert::IsFalse(PublishedSlotValid(set, 0, oldInd.get()),
 				L"PublishedSlotValid with default readsMask sentinel must return false after HandOverTo");
+			Assert::IsFalse(PublishedSlotValid(set, 1, oldInd.get(), 0),
+				L"PublishedSlotValid with explicit readsMask=0 must return false after HandOverTo");
 
 			const uint8_t kSentinel = 0x5Au;
 			std::fill(dst.begin(), dst.end(), kSentinel);
 			bool passCalled = false;
-			const PublishedRead prAfter = ReadPublishedBytes(set, bufs, 1,
+			const PublishedRead prAfter = ReadPublishedBytes(set, bufs, 0,
 				[&dst, &passCalled](const uint8_t* p, size_t n) {
 					passCalled = true;
 					std::copy_n(p, n, dst.data());
@@ -5360,13 +5396,22 @@ namespace AnalysisLaneTestsNs
 				L"destination buffer must remain untouched after HandOverTo");
 
 			passCalled = false;
-			const PublishedRead prAfterDefaultMask = ReadPublishedBytes(set, bufs, 1,
+			const PublishedRead prAfterDefaultMask = ReadPublishedBytes(set, bufs, 0,
 				[&dst, &passCalled](const uint8_t* p, size_t n) {
 					passCalled = true;
 					std::copy_n(p, n, dst.data());
 				}, oldInd.get());
 			Assert::IsTrue(prAfterDefaultMask == PublishedRead::Recycled && !passCalled,
 				L"ReadPublishedBytes with default readsMask sentinel must fail closed after HandOverTo");
+
+			passCalled = false;
+			const PublishedRead prAfterExplicitZero = ReadPublishedBytes(set, bufs, 1,
+				[&dst, &passCalled](const uint8_t* p, size_t n) {
+					passCalled = true;
+					std::copy_n(p, n, dst.data());
+				}, oldInd.get(), 0);
+			Assert::IsTrue(prAfterExplicitZero == PublishedRead::Recycled && !passCalled,
+				L"ReadPublishedBytes with explicit readsMask=0 must fail closed after HandOverTo");
 		}
 
 		// 3. Concurrent ComputeCpuOwnerForm vs LaneRunner::PrepareJob across 240 consecutive frames
@@ -5607,7 +5652,8 @@ namespace AnalysisLaneTestsNs
 							L"Claimed phase ComputeCpuOwnerForm must succeed");
 						Assert::IsTrue(out == expected, L"Claimed phase output must be bit-exact");
 					} else if (s <= kPhasedFrames && (s % 4u) == 2u) {
-						// Writing: wait until worker enters Begin, release chunk 1 wait, then invoke ComputeCpuOwnerForm.
+						// Writing: wait until worker enters Begin, park worker after chunk 0 (holdWorker = true so SRWLOCK
+						// barging cannot finish chunk 1 before render enters BeginOwnerFormOrTakeOver), then take over.
 						{
 							std::lock_guard<std::mutex> lk(syncMtx);
 							holdWorker = false;
@@ -5617,14 +5663,21 @@ namespace AnalysisLaneTestsNs
 						const uint64_t assistedBefore = st->runner->Counters(kP1HalfLuma).renderAssisted.load(std::memory_order_relaxed);
 						{
 							std::unique_lock<std::mutex> lk(syncMtx);
-							if (syncCv.wait_for(lk, std::chrono::milliseconds(200), [&]() { return inWritingSeq == s; }))
+							if (syncCv.wait_for(lk, std::chrono::milliseconds(200), [&]() { return inWritingSeq == s; })) {
+								holdWorker = true;
 								renderSawWritingSeq = s;
+							}
 						}
 						syncCv.notify_all();
 						Assert::IsTrue(lane.ComputeCpuOwnerForm(kP1HalfLuma, s, out.data(), out.size()),
 							L"Writing phase ComputeCpuOwnerForm must succeed");
 						if (st->runner->Counters(kP1HalfLuma).renderAssisted.load(std::memory_order_relaxed) > assistedBefore)
 							++writingHits;
+						{
+							std::lock_guard<std::mutex> lk(syncMtx);
+							holdWorker = false;
+						}
+						syncCv.notify_all();
 						Assert::IsTrue(out == expected, L"Writing phase output must be bit-exact");
 					} else if (s <= kPhasedFrames && (s % 4u) == 3u) {
 						// Published: let worker publish before calling ComputeCpuOwnerForm.
@@ -5715,6 +5768,8 @@ namespace AnalysisLaneTestsNs
 						return in[0] != nullptr && VpLaneProducts::ComputeSourceStats(in[0], Dims{ kW, kH }, dst, n);
 					});
 				// Default deferAheadOnDiscontinuity_ == false exercises the unconditional RunAheadNowAt HandedOver() guard.
+				Assert::IsFalse(lane.DeferAheadOnDiscontinuity(),
+					L"default deferAheadOnDiscontinuity must be false to test unconditional HandedOver guard");
 
 				LaneSettings ls;
 				ls.mode = LaneSettings::Mode::On;
@@ -5748,6 +5803,8 @@ namespace AnalysisLaneTestsNs
 				const AnalysisLane::AheadRunResult declined = lane.RunAheadNow(kP1HalfLuma, 2);
 				Assert::IsTrue(declined.kind == AnalysisLane::AheadRun::Declined,
 					L"RunAheadNow must decline when indicator is HandedOver");
+				Assert::IsFalse(declined.ownerMayFill,
+					L"RunAheadNow HandedOver decline must forbid owner-fill fallback");
 				Assert::IsTrue(Has(declined.why, "awaiting discontinuity graph rebuild"),
 					L"RunAheadNow HandedOver decline must name discontinuity graph rebuild");
 			}
