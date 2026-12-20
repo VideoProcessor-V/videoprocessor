@@ -706,8 +706,12 @@ public:
     const Regulator& GetRegulator() const { return regulator_; }
     std::shared_ptr<const CarriedCpuCache> CarriedCpu() const { return carried_; }
     void ClearCarried() { if (carried_) carried_->Clear(); }
-    // Render thread: resets built state and carried cache cleanly before a forced clean Configure (e.g. rollback on concurrent OnQueue epoch move).
-    void ResetForRebuild() { Clear(); }
+    // Render thread: atomically rebuilds the active state cleanly without carrying any CPU/GPU slots and
+    // without storing a null state_ (preserving concurrent OnSourceFrame ring frames across rollback).
+    uint32_t RebuildCleanWithoutCarry(const LaneSettings& s, const Registry& reg,
+                                      const std::vector<ConsumerDecl>& consumers,
+                                      const GraphSettings& gs, const CardProfile& card, const TierInput& tier,
+                                      uint64_t fromSeq, bool hostDeterministic, uint64_t workerSkipBefore);
     // Render thread: carries live-stamp-valid pure causal CPU products (SlotTable + carried_) from a superseded
     // same-dims lane whose worker threads have already stopped into this newly configured lane.
     void SeedCarriedCpuFrom(const AnalysisLane& prev, uint64_t fromSeq);
@@ -934,6 +938,7 @@ private:
     std::mutex wakeMutex_;
     std::condition_variable wakeCv_;
     std::shared_ptr<CarriedCpuCache> carried_ = std::make_shared<CarriedCpuCache>();
+    bool forceCleanNoCarry_ = false;
     std::vector<ProductId> optionalFillIds_;
     std::atomic<bool> optionalFillsAllowed_{ true };
     std::atomic<bool> regulatorSheddingEnabled_{ true };

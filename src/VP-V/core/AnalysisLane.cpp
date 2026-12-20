@@ -1038,7 +1038,7 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
     //   ring's frames carried over, nothing outside the lane told (no vector-validity or resync event). Counted (PlanMovedRebuilds)
     //   and shown on the lane status lines.
     bool planMoved = false;
-    if (reasons == 0 && cur) {
+    if (!forceCleanNoCarry_ && reasons == 0 && cur) {
         VramGovernor probe = governor_;
         const TierPlan& probed = probe.Update(reg, cur->graph, card, tier);
         planMoved = !SameLaneDecisions(probed, cur->plan);
@@ -1058,7 +1058,7 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
             }
         }
     }
-    if (reasons == 0 && cur && !planMoved) {
+    if (!forceCleanNoCarry_ && reasons == 0 && cur && !planMoved) {
         cur->gap.SetChunkCapUs(ChunkCapUs());
         if (detChanged) {
             ConfigureRegulator();
@@ -1121,7 +1121,7 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
     const uint32_t kCarryReasons = deferAheadOnDiscontinuity_
         ? (kCarryReasonsBase | kRebuildSettings | kRebuildAxis)
         : kCarryReasonsBase;
-    const bool mayCarryCpu = cur && (reasons & ~kCarryReasons) == 0u;
+    const bool mayCarryCpu = !forceCleanNoCarry_ && cur && (reasons & ~kCarryReasons) == 0u;
     if (mayCarryCpu && cur->runner && cur->table) {
         for (size_t ci = 0; ci < cur->table->Count(); ++ci) {
             const Node& cn = cur->table->NodeAt(ci);
@@ -1158,6 +1158,19 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
     waitValid_ = false;
     NotifyWake();
     return reasons;
+}
+
+uint32_t AnalysisLane::RebuildCleanWithoutCarry(const LaneSettings& s, const Registry& reg,
+                                                const std::vector<ConsumerDecl>& consumers,
+                                                const GraphSettings& gs, const CardProfile& card, const TierInput& tier,
+                                                uint64_t fromSeq, bool hostDeterministic, uint64_t workerSkipBefore)
+{
+    struct FlagGuard {
+        bool& flag;
+        explicit FlagGuard(bool& f) : flag(f) { flag = true; }
+        ~FlagGuard() { flag = false; }
+    } guard(forceCleanNoCarry_);
+    return Configure(s, reg, consumers, gs, card, tier, fromSeq, hostDeterministic, workerSkipBefore);
 }
 
 const std::vector<ProductFrameResult>& AnalysisLane::OnRenderStart(uint64_t seq, uint32_t presentSlackUs)
@@ -1751,6 +1764,7 @@ LaneLease AnalysisLane::Lease(ProductId bytesProduct) const
     if (!st || !st->table)
         return l;
     l.hold = st;
+    l.carried = carried_;
     l.table = st->table.get();
     l.indicator = st->indHold ? st->indHold.get() : st->indicator;
     l.generation = st->generation;
@@ -2151,10 +2165,11 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
                             hdr.honoured = curStamp;
                             hdr.costUs = 0;
                             std::copy_n(tmp.data(), tmp.size(), newSt.bufs[size_t(ni)]->Ring(size_t(t.slot)));
-                            if (cset.RenderMade(v.seq))
+                            const bool wasRenderMade = cset.RenderMade(v.seq);
+                            if (wasRenderMade)
                                 newSet.MarkRenderMade(v.seq);
                             publishedInNew = newSet.Publish(t) == PublishResult::Published;
-                            if (!publishedInNew && cset.RenderMade(v.seq))
+                            if (!publishedInNew && wasRenderMade)
                                 newSet.ClearRenderMade(v.seq);
                         } else {
                             newSet.Unclaim(t);
@@ -2263,10 +2278,11 @@ void AnalysisLane::SeedCarriedCpuFrom(const AnalysisLane& prev, uint64_t fromSeq
                             hdr.honoured = curStamp;
                             hdr.costUs = 0;
                             std::copy_n(tmp.data(), nBytes, newSt->bufs[size_t(ni)]->Ring(size_t(t.slot)));
-                            if (cset.RenderMade(v.seq))
+                            const bool wasRenderMade = cset.RenderMade(v.seq);
+                            if (wasRenderMade)
                                 newSet.MarkRenderMade(v.seq);
                             publishedInNew = newSet.Publish(t) == PublishResult::Published;
-                            if (!publishedInNew && cset.RenderMade(v.seq))
+                            if (!publishedInNew && wasRenderMade)
                                 newSet.ClearRenderMade(v.seq);
                         } else {
                             newSet.Unclaim(t);
@@ -2292,6 +2308,9 @@ void AnalysisLane::SeedCarriedCpuFrom(const AnalysisLane& prev, uint64_t fromSeq
             if (s < fromSeq && s + keepHistory < fromSeq)
                 continue;
             if (SlotBlocksCarried(cset, s))
+                continue;
+            const ReadInfo curRi = cset.Read(s, true);
+            if (curRi.header != nullptr && curRi.header->prov == Provenance::LiveFallback)
                 continue;
             if (ce.honoured.era != 0u && ind_ == nullptr)
                 continue;
@@ -2324,10 +2343,11 @@ void AnalysisLane::SeedCarriedCpuFrom(const AnalysisLane& prev, uint64_t fromSeq
                             hdr.honoured = curStamp;
                             hdr.costUs = 0;
                             std::copy_n(ce.bytes->data(), nBytes, newSt->bufs[size_t(ni)]->Ring(size_t(t.slot)));
-                            if (cset.RenderMade(s))
+                            const bool wasRenderMade = cset.RenderMade(s);
+                            if (wasRenderMade)
                                 newSet.MarkRenderMade(s);
                             publishedInNew = newSet.Publish(t) == PublishResult::Published;
-                            if (!publishedInNew && cset.RenderMade(s))
+                            if (!publishedInNew && wasRenderMade)
                                 newSet.ClearRenderMade(s);
                         } else {
                             newSet.Unclaim(t);

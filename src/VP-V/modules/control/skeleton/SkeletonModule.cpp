@@ -4975,6 +4975,7 @@ namespace Vpv
 					mhq->resetPresentLag.store(true, std::memory_order_release);
 					if (const std::shared_ptr<HostState> hst = std::atomic_load(&rec->lane))
 					{
+						std::atomic_thread_fence(std::memory_order_seq_cst);   // Dekker ordering against Begin's atomic_store(bundle) -> Epoch()
 						if (const std::shared_ptr<Bundle> qb = std::atomic_load(&hst->bundle))
 							qb->lane.ClearCarried();
 						hst->resetSparePending.store(true, std::memory_order_release);
@@ -5901,6 +5902,16 @@ namespace Vpv
 					b->lane.SeedCarriedCpuFrom(current->lane, seq);
 					seededCpu = true;
 				}
+				// Pre-publish check: if OnQueue moved the memo epoch during SeedCarriedCpuFrom, clean `b`
+				// while it is still private so stale pre-flush seeded slots are never published.
+				if (seededCpu && b->memo->Epoch() != memoEpochPreSeed)
+				{
+					b->lane.RebuildCleanWithoutCarry(st.settings.lane, b->registry, consumers, gs, card, tier, seq, false,
+						startWorkers_ ? (seq + 1u) : seq);
+					seededCpu = false;
+				}
+				if (rebuild && current && !seededCpu)
+					current->lane.ClearCarried();
 				if (!st.gpuMemoryNote.empty())
 				{
 					const auto uncarried = b->lane.TakePendingGpuCarry();
@@ -5911,14 +5922,16 @@ namespace Vpv
 				{
 					// Published after the graph is configured and BEFORE BindConsumers binds the lane to memo,
 					// so off-thread Acquire never sees LaneBound() == true with a null/unconfigured bundle.
-					// Dekker-ordered with OnQueue (BumpEpoch then load bundle; here store bundle then load Epoch).
+					// Dekker-ordered with OnQueue (BumpEpoch + seq_cst fence -> load bundle; here store bundle + seq_cst fence -> load Epoch).
 					std::atomic_store(&st.bundle, b);
+					std::atomic_thread_fence(std::memory_order_seq_cst);
 					if (b->memo->Epoch() != memoEpochPreSeed)
 					{
+						if (current)
+							current->lane.ClearCarried();
 						if (seededCpu)
 						{
-							b->lane.ResetForRebuild();
-							b->lane.Configure(st.settings.lane, b->registry, consumers, gs, card, tier, seq, false,
+							b->lane.RebuildCleanWithoutCarry(st.settings.lane, b->registry, consumers, gs, card, tier, seq, false,
 								startWorkers_ ? (seq + 1u) : seq);
 							if (!st.gpuMemoryNote.empty())
 							{

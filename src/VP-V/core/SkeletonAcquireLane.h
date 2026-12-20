@@ -148,9 +148,12 @@ inline void BindLaneToMemo(AnalysisLane& lane, SkeletonMemo& memo, LaneGpuHandle
             return LaneSlotSource::State::Present;
         copy->clear();
         const SlotSet* set = lease.table->Find(id);
-        if (carried && set != nullptr && !SlotBlocksCarried(*set, seq)
+        const std::shared_ptr<const CarriedCpuCache> leaseCarried = lease.Owned()
+            ? std::static_pointer_cast<const CarriedCpuCache>(lease.carried)
+            : carried;
+        if (leaseCarried && set != nullptr && !SlotBlocksCarried(*set, seq)
             && (lease.indicator == nullptr || !lease.indicator->HandedOver())
-            && carried->Copy(id, seq, lease.bytes->Bytes(), copy, lease.indicator))
+            && leaseCarried->Copy(id, seq, lease.bytes->Bytes(), copy, lease.indicator))
             return LaneSlotSource::State::Present;
         if (lease.indicator != nullptr && lease.indicator->HandedOver())
             return LaneSlotSource::State::Pending;
@@ -175,8 +178,8 @@ inline void BindLaneToMemo(AnalysisLane& lane, SkeletonMemo& memo, LaneGpuHandle
                 copy->clear();
                 if (lease.indicator != nullptr && lease.indicator->HandedOver())
                     return LaneSlotSource::State::Pending;
-                if (carried && !SlotBlocksCarried(*set, seq)
-                    && carried->Copy(id, seq, lease.bytes->Bytes(), copy, lease.indicator))
+                if (leaseCarried && !SlotBlocksCarried(*set, seq)
+                    && leaseCarried->Copy(id, seq, lease.bytes->Bytes(), copy, lease.indicator))
                     return LaneSlotSource::State::Present;
                 if (lease.indicator != nullptr && lease.indicator->HandedOver())
                     return LaneSlotSource::State::Pending;

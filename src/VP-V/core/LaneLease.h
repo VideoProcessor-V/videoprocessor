@@ -27,6 +27,7 @@ namespace VpSkeleton {
 
 struct LaneLease {
     std::shared_ptr<const void> hold;       // the owning LaneState; null = a borrowed lease (tests / standalone)
+    std::shared_ptr<const void> carried;    // optional owning lane's CarriedCpuCache (switches atomically with the lease)
     SlotTable* table = nullptr;
     CpuBuffers* bytes = nullptr;            // the bytes ring of one CPU product (the caller names it); may be null
     VpIndicator::Indicator* indicator = nullptr;   // may be null (the holder then uses the stamp it was given)
