@@ -317,6 +317,7 @@ namespace CameraLink
 			m_counters.laneBlocked.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
+		hdr.honoured = lease.indicator ? lease.indicator->StampOf(seq) : VpIndicator::Stamp();
 		if (lease.indicator && lease.indicator->HandedOver())
 		{
 			pins.Unpin();
@@ -324,7 +325,6 @@ namespace CameraLink
 			m_counters.laneBlocked.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
-		hdr.honoured = lease.indicator ? lease.indicator->StampOf(seq) : VpIndicator::Stamp();
 		CameraModel::CameraMotion rec;                         // P7(seq) decoded from its slot: pose, thresholds and the block arrays
 		FieldCopy& field = m_field;                            // reused decode target (render thread)
 		bool haveRec = false;
@@ -387,7 +387,7 @@ namespace CameraLink
 		}
 		// A rebuild during the production (the device call can take a while): this slot belongs to a graph that no longer is the lane's.
 		Rebind();
-		if (m_lease.generation != lease.generation)
+		if (m_lease.generation != lease.generation || (lease.indicator && lease.indicator->HandedOver()))
 		{
 			pins.Unpin();
 			p8->Abandon(ticket);

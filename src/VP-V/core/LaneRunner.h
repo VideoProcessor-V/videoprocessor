@@ -691,7 +691,15 @@ private:
         if (adopt_ && st.node->backend == Backend::Cpu && job.out != nullptr && job.outBytes != 0
             && adopt_(st.node->id, st.seq, job.out, job.outBytes)) {
             std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
-            if (!st.laned.load(std::memory_order_acquire) || DiscontinuityMoved(st.seq)) {
+            bool adoptFresh = true;
+            if (indicator_ != nullptr) {
+                const VpIndicator::Stamp cur = indicator_->StampOf(st.seq);
+                if (DiscontinuityMoved(st.seq, &cur)
+                    || !VpIndicator::SameFor(hdr.honoured, cur, st.node->reads)
+                    || (indicator_->HasSealed() && st.seq + st.node->sealLag <= indicator_->LastSealed()))
+                    adoptFresh = false;
+            }
+            if (!st.laned.load(std::memory_order_acquire) || !adoptFresh || !st.set->LaneContinue(st.ticket)) {
                 st.phase.store(Phase::Abandoning, std::memory_order_release);
                 return true;
             }
@@ -729,6 +737,7 @@ private:
                         return true;
                     }
                     if (carriedAdopt_ && job.out != nullptr && job.outBytes != 0
+                        && (indicator_ == nullptr || VpIndicator::SameFor(hdr.honoured, done.honoured, done.mask))
                         && carriedAdopt_(st.node->id, st.seq, job.out, job.outBytes)) {
                         st.counters.workerAdopted.fetch_add(1, std::memory_order_relaxed);
                         st.activeSeq.store(st.seq, std::memory_order_release);
@@ -884,11 +893,11 @@ private:
     {
         if (indicator_ == nullptr)
             return false;
+        if (discontinuityMask_ == 0u || builtStamp_.era == 0u)
+            return indicator_->HandedOver();
+        const VpIndicator::Stamp cur = stampOpt != nullptr ? *stampOpt : indicator_->StampOf(seq);
         if (indicator_->HandedOver())
             return true;
-        if (discontinuityMask_ == 0u || builtStamp_.era == 0u)
-            return false;
-        const VpIndicator::Stamp cur = stampOpt != nullptr ? *stampOpt : indicator_->StampOf(seq);
         return !SameDiscontinuityStamp(builtStamp_, cur, discontinuityMask_);
     }
 

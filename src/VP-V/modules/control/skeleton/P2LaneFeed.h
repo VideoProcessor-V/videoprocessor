@@ -90,12 +90,13 @@ namespace Vpv
 					const VpSkeleton::LaneLease snapLease = lease_();
 					if (snapLease.indicator)
 					{
+						const VpIndicator::Stamp s = snapLease.indicator->StampOf(p.to);
 						if (snapLease.indicator->HandedOver())
 						{
 							stale_.fetch_add(1, std::memory_order_relaxed);
 							return Outcome::Stale;
 						}
-						entry.offerStamp = snapLease.indicator->StampOf(p.to);
+						entry.offerStamp = s;
 						entry.hasOfferStamp = true;
 					}
 				}
@@ -244,23 +245,24 @@ namespace Vpv
 					return Outcome::Parked;
 				}
 				// B6 M-2 / HIGH-3: reject stale pre-discontinuity pairs if the indicator moved between compute-start/Offer()
-				// and Attempt()/Drain(), and re-check generation_() AFTER reading the stamp to close the TOCTOU window.
-				if (lease.indicator && lease.indicator->HandedOver())
-				{
-					pins.Unpin();
-					if (entry.hasOfferStamp && entry.offerStamp.era != lease.indicator->Era())
-					{
-						if (!retry)
-							parked_.fetch_add(1, std::memory_order_relaxed);
-						return Outcome::Parked;
-					}
-					stale_.fetch_add(1, std::memory_order_relaxed);
-					return Outcome::Stale;
-				}
-				if (entry.hasOfferStamp && lease.indicator)
+				// and Attempt()/Drain(), reading StampOf before HandedOver() to close the HandOverTo TOCTOU window,
+				// and re-check generation_() AFTER reading the stamp.
+				if (lease.indicator)
 				{
 					const VpIndicator::Stamp nowStamp = lease.indicator->StampOf(p.to);
-					if (!VpIndicator::SameFor(entry.offerStamp, nowStamp, scratch.reads))
+					if (lease.indicator->HandedOver())
+					{
+						pins.Unpin();
+						if (entry.hasOfferStamp && entry.offerStamp.era != lease.indicator->Era())
+						{
+							if (!retry)
+								parked_.fetch_add(1, std::memory_order_relaxed);
+							return Outcome::Parked;
+						}
+						stale_.fetch_add(1, std::memory_order_relaxed);
+						return Outcome::Stale;
+					}
+					if (entry.hasOfferStamp && !VpIndicator::SameFor(entry.offerStamp, nowStamp, scratch.reads))
 					{
 						pins.Unpin();
 						stale_.fetch_add(1, std::memory_order_relaxed);

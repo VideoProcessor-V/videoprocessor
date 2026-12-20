@@ -3461,14 +3461,41 @@ namespace MotionAhead
 				const VpSkeleton::SlotWord w = set->WordFor(seq);
 				const uint64_t mine = seq + set->Ring();
 				const VpSkeleton::SlotState st = (w.seq == mine) ? w.state : VpSkeleton::SlotState::Empty;
-				laneWillNotPublish =
-					w.seq > mine ||
-					VpSkeleton::HasContent(st) ||
-					st == VpSkeleton::SlotState::Abandoned ||
-					st == VpSkeleton::SlotState::Rejected ||
-					st == VpSkeleton::SlotState::RejectedLaneOwned ||
-					st == VpSkeleton::SlotState::Released ||
-					st == VpSkeleton::SlotState::ReleasedLaneOwned;
+				if (VpSkeleton::HasContent(st))
+				{
+					const bool nowValid = VpSkeleton::PublishedSlotValid(*set, seq, lease.indicator, p1Reads);
+					if (lease.indicator != nullptr && lease.indicator->HandedOver())
+					{
+						if (waitSeq && *waitSeq == seq)
+						{
+							*waitSeq = 0;
+							if (waitPasses) *waitPasses = 0;
+						}
+						if (outInPlaceAttempted)
+							*outInPlaceAttempted = true;
+						return P1GateAction::SkipBypass;
+					}
+					if (nowValid)
+					{
+						if (waitSeq && *waitSeq == seq)
+						{
+							*waitSeq = 0;
+							if (waitPasses) *waitPasses = 0;
+						}
+						return P1GateAction::SubmitClean;
+					}
+					laneWillNotPublish = true;
+				}
+				else
+				{
+					laneWillNotPublish =
+						w.seq > mine ||
+						st == VpSkeleton::SlotState::Abandoned ||
+						st == VpSkeleton::SlotState::Rejected ||
+						st == VpSkeleton::SlotState::RejectedLaneOwned ||
+						st == VpSkeleton::SlotState::Released ||
+						st == VpSkeleton::SlotState::ReleasedLaneOwned;
+				}
 			}
 		}
 		if (laneWillNotPublish || !waitSeq || !waitPasses)

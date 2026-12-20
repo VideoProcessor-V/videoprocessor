@@ -1586,8 +1586,9 @@ void AnalysisLane::OnFrameDropped(uint64_t seq)
             if (nd.backend == Backend::RenderOnly && nd.laneVisible)
                 continue;
             const uint64_t h = uint64_t(nd.history) + K;
-            if (carried_ && seq > h)
-                carried_->EraseProductThrough(nd.id, seq - h - 1u);
+            const uint64_t keep = (std::max)(h, uint64_t(1u));
+            if (carried_ && seq > keep)
+                carried_->EraseProductThrough(nd.id, seq - keep - 1u);
             if (seq >= h && seq - h >= st->firstSeq)
                 st->table->At(i).ReleaseThrough(seq - h, st->lastReleaseFence);
         }
@@ -2025,7 +2026,7 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
                 continue;
             const ReadInfo ri = cset.Read(v.seq, true);
             const VpIndicator::Stamp curStamp = ind_ != nullptr ? ind_->StampOf(v.seq) : VpIndicator::Stamp();
-            if (ri.header == nullptr
+            if (ri.header == nullptr || ri.header->prov == Provenance::LiveFallback
                 || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient || !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask))))
                 continue;
             tmp.clear();
@@ -2173,7 +2174,7 @@ void AnalysisLane::CarryGpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
                 continue;
             const ReadInfo ri = cset.Read(v.seq, true);
             const VpIndicator::Stamp curStamp = ind_ != nullptr ? ind_->StampOf(v.seq) : VpIndicator::Stamp();
-            if (ri.header == nullptr
+            if (ri.header == nullptr || ri.header->prov == Provenance::LiveFallback
                 || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient || !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask))))
                 continue;
             Header scratch;
@@ -2602,8 +2603,8 @@ bool AnalysisLane::LiveFillOf(LaneState& st, const Node& n, uint64_t seq, int li
         const bool indValid = ind_ == nullptr || (!ind_->HandedOver() && st.indicator == ind_);
         // B1: an Acquire reader published it already (the same law, all inputs): reused, not recomputed. Only when no input is
         // missing at the seal: a missing-input form is a different result and is computed by the law itself.
-        if (mayReusePreSeal
-            && ((indValid && !rebuildPending_ && !RegulatorDropped(n.id) && CopyCarriedCpu(n.id, seq, dst, bytes))
+        if (mayReusePreSeal && indValid && !rebuildPending_
+            && ((!RegulatorDropped(n.id) && CopyCarriedCpu(n.id, seq, dst, bytes))
                 || (publishedLookup_ && publishedLookup_(n.id, seq, dst, bytes)))) {
             ++sealReusedPublished_;
             ok = true;

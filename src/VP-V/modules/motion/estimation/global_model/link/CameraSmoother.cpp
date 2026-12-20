@@ -444,7 +444,7 @@ namespace CameraLink
 			}
 			if (p7Lease.indicator)
 			{
-				const VpIndicator::CounterMask mask = (p7Node && p7Node->reads != 0) ? p7Node->reads : v0.reads;
+				const VpIndicator::CounterMask mask = p7Node != nullptr ? p7Node->reads : v0.reads;
 				const VpIndicator::Stamp cur = p7Lease.indicator->StampOf(seq);
 				if (p7Lease.indicator->HandedOver() || !v0.hasStamp
 					|| !VpIndicator::SameFor(v0.honoured, cur, mask))
@@ -464,7 +464,7 @@ namespace CameraLink
 			{
 				if (p7Lease.indicator)
 				{
-					const VpIndicator::CounterMask mask = (p7Node && p7Node->reads != 0) ? p7Node->reads : v1.reads;
+					const VpIndicator::CounterMask mask = p7Node != nullptr ? p7Node->reads : v1.reads;
 					const VpIndicator::Stamp cur = p7Lease.indicator->StampOf(seq);
 					if (p7Lease.indicator->HandedOver() || !v1.hasStamp
 						|| !VpIndicator::SameFor(v1.honoured, cur, mask))
