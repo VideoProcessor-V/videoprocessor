@@ -2084,8 +2084,7 @@ namespace ProductSlotsTestsNs
 				L"ReleaseThrough(2 * ring_) releases Sealed slot 0 and advances lagging free slots");
 			Assert::IsTrue(s2.Claim(jumpSeq + uint64_t(kRing), Provenance::AheadLane, 0u, nullptr) == ClaimResult::Claimed,
 				L"after ReleaseThrough(2 * ring_), Claim(3 * ring_) succeeds on caught-up slot 0");
-			LaneTicket tOver;
-			Assert::IsTrue(s2.Claim(jumpSeq + uint64_t(kRing) + 1u, Provenance::AheadLane, ~uint64_t(0), &tOver) == ClaimResult::TooEarly,
+			Assert::IsTrue(s2.Claim(jumpSeq + uint64_t(kRing) + 1u, Provenance::AheadLane, ~uint64_t(0), nullptr) == ClaimResult::TooEarly,
 				L"negative control: ReleaseThrough(2 * ring_) must not over-advance Empty slot 1 past frame 2 * ring_ + 1");
 			Assert::IsTrue(s2.Claim(jumpSeq + 1u, Provenance::AheadLane, 0u, nullptr) == ClaimResult::Claimed,
 				L"after ReleaseThrough(2 * ring_), Claim(2 * ring_ + 1) succeeds on caught-up Empty slot 1");
@@ -2158,7 +2157,8 @@ namespace ProductSlotsTestsNs
 				// Negative control: before ReleaseThrough catches up w.seq, Claim(2 * ring_ + 1) is TooEarly.
 				Assert::IsTrue(s5.Claim(uint64_t(kRing) * 2u + 1u, Provenance::AheadLane, kNoFence, nullptr) == ClaimResult::TooEarly,
 					L"negative control: before ReleaseThrough, pre-existing ReleasedLaneOwned slot 1 lags behind 2 * ring_ + 1");
-				s5.ReleaseThrough(uint64_t(kRing) + 1u, 0u);
+				Assert::AreEqual(0u, s5.ReleaseThrough(uint64_t(kRing) + 1u, 0u),
+					L"Case C3: catching up an already-ReleasedLaneOwned slot must not count as a fresh release");
 				Assert::IsTrue(s5.StateOf(uint64_t(kRing) + 1u) == SlotState::ReleasedLaneOwned,
 					L"pre-existing ReleasedLaneOwned slot 1 must advance w.seq to Biased(ring_ + 1)");
 				Assert::IsTrue(s5.Abandon(t1),

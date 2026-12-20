@@ -3642,7 +3642,7 @@ namespace VideoProcessorTest
 					Assert::AreEqual(8.0f, fwd.texels[idxF], 0.05f, L"precondition: f.x == +8.0");
 					Assert::AreEqual(0.0f, fwd.texels[idxF + 1u], 0.05f, L"precondition: f.y == 0.0");
 					Assert::IsTrue(fwd.texels[idxF + 2u] <= sCost.matchTolerance,
-						L"precondition: raw photometric f.z <= matchTolerance (photoGood_ holds)");
+						L"precondition: raw photometric f.z <= matchTolerance");
 					Assert::AreEqual(0.0f, fwd.texels[idxF + 3u], 1e-4f,
 						L"precondition: f.w == 0.0 (OF_TRUST penalty active)");
 					Assert::AreEqual(0.0f, bwd.texels[idxB], 0.05f, L"precondition: g.x == 0.0 at landed block (9, 4)");

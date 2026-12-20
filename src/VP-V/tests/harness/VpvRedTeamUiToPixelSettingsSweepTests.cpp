@@ -2878,12 +2878,11 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.encoding = VideoFrameEncoding::V210;
 					opt.rateNum = 24; opt.rateDen = 1;
 					opt.framePeriodMs = 42;
-					// Warm past the ~1.4 s cold !vectors / MotionWarmupJob hold (cycle 0: f=0..31) and the f=32 wrap
-					// so all three capture pairs fire inside the clean post-wrap forward pan window (slots 20, 23, 26;
-					// well away from the 31->0 wrap of SinusoidalPanEdgeX).
-					opt.totalFrames = 64;
-					opt.warmupFrames = 46;
-					opt.subVsyncCapturePairAtFrames = { 52, 55, 58 };
+					// Clean prewarmed steady window (well past warmup and away from the k == 31 wrap of SinusoidalPanEdgeX);
+					// 4 pairs (8 captures) cover both 2-refresh and 3-refresh cycles of 2:3 pulldown with zero wrap.
+					opt.totalFrames = 34;
+					opt.warmupFrames = 14;
+					opt.subVsyncCapturePairAtFrames = { 18, 21, 24, 27 };
 					const double liveMonHz = ExactMonitorHz();
 					opt.subVsyncMinRefreshSpacing = (liveMonHz > 135.0)
 						? (static_cast<int>(std::ceil(0.26 * liveMonHz / 24.0)) + 1)
@@ -2891,7 +2890,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 						const std::vector<BYTE>& src = panPoolV210[static_cast<size_t>(f) % panPoolV210.size()];
 						std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
-						if (f >= 36 && f <= 62 && liveInterpStatus.find("interpolating") == std::string::npos)
+						if (f >= 14 && f <= 32 && liveInterpStatus.find("interpolating") == std::string::npos)
 						{
 							CString st;
 							if (VpvCalls::GetDejudderStatus(h.extension, st) && !st.IsEmpty())
@@ -2902,7 +2901,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					const SoakLegResult leg = RunSoakLeg(opt, {}, env.nvMon, env.cfgPath);
 					if (liveInterpStatus.empty())
 						liveInterpStatus = leg.dejudderStatus;
-					AssertLiveSweepLegClean(tag, leg, 6u);
+					AssertLiveSweepLegClean(tag, leg, 8u);
 
 					bool foundSameSeqPair = false;
 					double measuredStepPx = 0.0;
@@ -2945,7 +2944,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						}
 					}
 					Assert::IsTrue(foundSameSeqPair,
-						SweepWide(tag + ": no {52,55,58} sub-vsync pair shared main-loop sourceSequence (firstMainSeq=" +
+						SweepWide(tag + ": no {18,21,24,27} sub-vsync pair shared main-loop sourceSequence (firstMainSeq=" +
 							std::to_string(leg.firstMainLoopSeq) + pairDiag + ")").c_str());
 					if (outLiveStatus != nullptr)
 						*outLiveStatus = liveInterpStatus;
@@ -3716,6 +3715,12 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				};
 				for (const char* unexpectedFb : kUnexpectedGsActiveNoClampFallbacks)
 				{
+					if (legGsMin.fallbacksStatus.find(unexpectedFb) != std::string::npos)
+					{
+						Logger::WriteMessage(("[LIVEGS-MIN-DIAG] dejudderStatus=" + legGsMin.dejudderStatus +
+							"\nvpModuleStatus=" + legGsMin.vpModuleStatus +
+							"\n" + LogTail(legGsMin.log, 40) + "\n").c_str());
+					}
 					Assert::IsTrue(legGsMin.fallbacksStatus.find(unexpectedFb) == std::string::npos,
 						SweepWide(std::string("LiveGs-Min must not emit fallback '") + unexpectedFb +
 							"', got: " + legGsMin.fallbacksStatus + "\n" + LogTail(legGsMin.log)).c_str());
