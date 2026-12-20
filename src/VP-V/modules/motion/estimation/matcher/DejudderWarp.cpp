@@ -1472,7 +1472,9 @@ if (b.x < blocks.x && b.y < blocks.y) {
 #ifdef OF_TRUST
     // The engine's trust weight (w: its cost, its own forward/backward consistency; 1 =
     // none): a less sure engine vector counts as a worse match - tapered, or untrusted.
-    decision_ += (1.0 - clamp(f.w, 0.0, 1.0)) * of_penalty;
+    bool fwFinite_ = (floatBitsToUint(f.w) & 0x7f800000u) != 0x7f800000u;
+    float fwSafe_ = fwFinite_ ? clamp(f.w, 0.0, 1.0) : 0.0;
+    decision_ += (1.0 - fwSafe_) * of_penalty;
 #endif
 #ifdef TAPER
     bool good = decision_ <= taper_sad + extra_;   // delta 9 H3: marginal blocks warp, tapered
@@ -1481,8 +1483,11 @@ if (b.x < blocks.x && b.y < blocks.y) {
 #endif
 #if defined(OF_TRUST) && defined(OF_FB_WAIVE)
 #ifdef OF_COST_WEIGHT
-    float costW_ = max(clamp(f.w, 0.0, 1.0),
-        clamp(texelFetch(of_weight, min(b, textureSize(of_weight, 0) - ivec2(1)), 0).g, 0.0, 1.0));
+    ivec2 wCoord_ = min(b >> of_weight_shift, textureSize(of_weight, 0) - ivec2(1));
+    float rawCw_ = texelFetch(of_weight, wCoord_, 0).g;
+    bool cwFinite_ = (floatBitsToUint(rawCw_) & 0x7f800000u) != 0x7f800000u;
+    float cwSafe_ = cwFinite_ ? clamp(rawCw_, 0.0, 1.0) : 0.0;
+    float costW_ = max(fwSafe_, cwSafe_);
     float costDecision_ = f.z + (1.0 - costW_) * of_penalty;
 #else
     float costDecision_ = f.z;
@@ -1558,7 +1563,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
         }
     }
 #endif
-    float trust = (consistent && good) ? 1.0 : 0.0;
+    float trust = (fFinite_ && consistent && good) ? 1.0 : 0.0;
 #ifdef PICTURE
     // Black bars: a block whose centre is outside the picture is untrusted.
     vec4 pa_r = texelFetch(picture, ivec2(0), 0);
@@ -4242,16 +4247,19 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			}
 		}
 		// .r keeps combined costWeight * fbWeight for OF_TO_SEARCH_BODY; .g carries costWeight alone.
+		// Expand in place in reverse order to avoid a per-frame heap allocation; fail non-finite values closed to 0.
 		const bool hasCostWeight = settings.opticalFlowCostTrust && flow.costWeight.size() == blocks;
-		std::vector<float> rgWeights(blocks * 2u);
-		for (size_t i = 0; i < blocks; ++i)
+		t.weights->resize(blocks * 2u);
+		for (size_t i = blocks; i-- > 0; )
 		{
-			rgWeights[i * 2u] = (*t.weights)[i];
-			rgWeights[i * 2u + 1u] = hasCostWeight ? flow.costWeight[i] : 1.0f;
+			const float combined = (*t.weights)[i];
+			const float cost = hasCostWeight ? flow.costWeight[i] : 1.0f;
+			(*t.weights)[i * 2u] = std::isfinite(combined) ? combined : 0.0f;
+			(*t.weights)[i * 2u + 1u] = std::isfinite(cost) ? cost : 0.0f;
 		}
 		pl_tex_transfer_params upload{};
 		upload.tex = *t.weight;
-		upload.ptr = rgWeights.data();
+		upload.ptr = t.weights->data();
 		upload.row_pitch = static_cast<size_t>(blocksX) * 2u * sizeof(float);
 		if (!pl_tex_upload(gpu, &upload))
 		{
@@ -4311,6 +4319,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 	bool MotionWarp::OpticalFlowBlocks(const MotionAhead::Flow& ahead, pl_tex outForward, pl_tex outBackward, const OfTargets& t)
 	{
 		auto fail = [this, &t](const std::string& why) {
+			*t.weighted = false;
 			if (t.shared)
 			{
 				opticalFlowFailed = true;
@@ -4646,6 +4655,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			w->seedSkipped = false;
 			w->fadeMatchApplied = false;
 			w->cameraValid = false;
+			w->ofWeighted = false;
 		}
 		grainErrorValid = false;
 		fillReady = false;
@@ -5125,7 +5135,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			const float taperSad = EffectiveTaperSad(settings.matchTolerance, settings.taperSad);
 			const bool textureTol = settings.textureTolerance > 0.0f;
 			const float textureTolValue = settings.textureTolerance;
-			pl_shader_var consistencyVars[5];
+			pl_shader_var consistencyVars[6];
 			int numConsistencyVars = 0;
 			consistencyVars[numConsistencyVars++] = variables[0];
 			consistencyVars[numConsistencyVars++] = variables[1];
@@ -5135,12 +5145,22 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				consistencyVars[numConsistencyVars++] = { pl_var_float("texture_tol"), &textureTolValue, true };
 			// The engine's trust weights (in the searches' w; 1 everywhere else): a weight of 0
 			// adds twice the pass limit to the block's error.
+			const MotionWarp* weightSrc = this;
+			int ofWeightShift = 0;
+			while (weightSrc->HalvesForSearch() && weightSrc->inner)
+			{
+				weightSrc = weightSrc->inner.get();
+				++ofWeightShift;
+			}
 			const bool ofTrust = settings.opticalFlow && (settings.opticalFlowCostTrust || settings.opticalFlowFbCheck);
 			const bool ofFbWaive = ofTrust && settings.opticalFlowFbCheck;
-			const bool ofCostWeightTex = ofFbWaive && settings.opticalFlowCostTrust && ofWeighted && ofWeight != nullptr;
+			const bool ofCostWeightTex = ofFbWaive && settings.opticalFlowCostTrust &&
+				weightSrc->ofWeighted && weightSrc->ofWeight != nullptr;
 			const float ofPenalty = 2.0f * (settings.blockTaper ? taperSad : tolerance);
 			if (ofTrust)
 				consistencyVars[numConsistencyVars++] = { pl_var_float("of_penalty"), &ofPenalty, true };
+			if (ofCostWeightTex)
+				consistencyVars[numConsistencyVars++] = { pl_var_int("of_weight_shift"), &ofWeightShift, true };
 			const bool hasHalves = halfA && halfB && halfA != halfB;
 			if (textureTol || hasHalves)
 				descriptors[numDescriptors++] = Sampled("from_half", halfA, hasHalves);
@@ -5150,7 +5170,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			if (withPicture)
 				descriptors[numDescriptors++] = Sampled("picture", picture, false);
 			if (ofCostWeightTex)
-				descriptors[numDescriptors++] = Sampled("of_weight", ofWeight, false);
+				descriptors[numDescriptors++] = Sampled("of_weight", weightSrc->ofWeight, false);
 			static ShaderHeaderCache consistencyHeaders;
 			const uint32_t cKey = (settings.blockTaper ? 1u : 0u) | (textureTol ? 2u : 0u) |
 				(withPicture ? 4u : 0u) | (ofTrust ? 8u : 0u) | (hasHalves ? 16u : 0u) |
