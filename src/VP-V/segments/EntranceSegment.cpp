@@ -2385,6 +2385,20 @@ namespace EntranceSegment
 			pl_frame nextFrame = *run.image;
 			nextFrame.planes[0].texture = next.luma;
 			nextFrame.planes[1].texture = next.chroma;
+			if (run.source && run.source->num_planes == nextFrame.num_planes && nextFrame.planes[0].texture)
+			{
+				const int lumaW = nextFrame.planes[0].texture->params.w;
+				const int lumaH = nextFrame.planes[0].texture->params.h;
+				for (int p = 1; p < nextFrame.num_planes; ++p)
+				{
+					const pl_tex tex = nextFrame.planes[p].texture;
+					if (tex && (tex->params.w < lumaW || tex->params.h < lumaH))
+					{
+						nextFrame.planes[p].shift_x = run.source->planes[p].shift_x;
+						nextFrame.planes[p].shift_y = run.source->planes[p].shift_y;
+					}
+				}
+			}
 			VpDebander::Module* lookAheadDebander = debandThreshold() > 0.0 && slots().Runs(Id::RepairDeband) ? b.debander : nullptr;
 			const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
 			VpSkeleton::SkeletonMemo* nextMemo = cf.Valid() ? Vpv::Skeleton::MemoForHost(cf.host, next.sequence).memo.get() : nullptr;

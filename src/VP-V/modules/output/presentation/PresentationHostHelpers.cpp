@@ -69,7 +69,11 @@ namespace Vpv
 		uint64_t RepeatReuseFallbacksSignature(const FallbackStatus::Registry& fallbacks)
 		{
 			RepeatRenderReuse::Signature sig;
-			const std::vector<FallbackStatus::Entry> entries = fallbacks.Entries();
+			std::vector<FallbackStatus::Entry> entries = fallbacks.Entries();
+			std::sort(entries.begin(), entries.end(),
+				[](const FallbackStatus::Entry& a, const FallbackStatus::Entry& b) {
+					return a.id < b.id;
+				});
 			for (const FallbackStatus::Entry& entry : entries)
 			{
 				if (IsNonPictureRepeatReuseFallback(entry.id))

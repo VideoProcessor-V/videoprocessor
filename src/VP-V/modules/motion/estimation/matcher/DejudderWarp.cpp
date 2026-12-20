@@ -134,6 +134,43 @@ if (b.x < blocks.x && b.y < blocks.y) {
             ivec2 p = b * 8 + ivec2(x, y);
             s += abs(from_at(p) - to_lin(vec2(p) + m));
         }
+#ifdef SPLIT_CELL_SAD
+    if (length(hi - lo) > 1.0) {
+        vec2 bestV = m;
+        float bestS = s;
+        vec2 cands[5];
+        cands[0] = m;
+        int nCands = 1;
+        for (int k = 0; k < 4; k++) {
+            vec2 vk = v[k];
+            if (!(length(vk) <= reach))
+                continue;
+            bool dup = false;
+            for (int j = 0; j < nCands; j++) {
+                // Numerical duplicate guard (<< 1/32 px S10.5 step).
+                if (length(vk - cands[j]) <= 1e-3) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup)
+                continue;
+            cands[nCands++] = vk;
+            float sk = 0.0;
+            for (int y = -2; y < 10; y++)
+                for (int x = -2; x < 10; x++) {
+                    ivec2 p = b * 8 + ivec2(x, y);
+                    sk += abs(from_at(p) - to_lin(vec2(p) + vk));
+                }
+            if (sk < bestS) {
+                bestS = sk;
+                bestV = vk;
+            }
+        }
+        m = bestV;
+        s = bestS;
+    }
+#endif
 #ifdef OF_WEIGHT
     // The engine's trust weight for this block (cost / its own consistency), carried in w.
     float w_ = clamp(texelFetch(of_weight, min(b, textureSize(of_weight, 0) - ivec2(1)), 0).r, 0.0, 1.0);
@@ -1204,7 +1241,9 @@ if (b.x < size.x && b.y < size.y) {
     float eff = st.r, count = st.g;
     vec2 last = raw > 0.5 ? f.xy : st.ba;
     // Never carry a stale StillZero vector (|v| < 1/16 px; (1/16)^2 = 0.00390625) across a trust drop.
-    bool wasStill = dot(st.ba, st.ba) < 0.00390625;
+    // Fail closed if st.ba carries NaN/Inf.
+    float stLen2 = dot(st.ba, st.ba);
+    bool wasStill = !(stLen2 >= 0.00390625) || ((floatBitsToUint(stLen2) & 0x7f800000u) == 0x7f800000u);
     if (cut) { eff = 0.0; count = 0.0; }
     else if (raw < 0.5 && eff > 0.5 && wasStill) { eff = 0.0; count = 0.0; }
     else if (raw == eff) count = 0.0;
@@ -1432,6 +1471,53 @@ if (b.x < blocks.x && b.y < blocks.y) {
     bool good = decision_ <= taper_sad + extra_;   // delta 9 H3: marginal blocks warp, tapered
 #else
     bool good = decision_ <= tolerance + extra_;
+#endif
+#ifdef RECIPROCAL_SAD
+    // Reciprocal photometric check: when bwd at bt failed to match (proving bt is not a
+    // matched occluding foreground block), accept -f.xy if the 12x12 half-res backward SAD
+    // at bt matches within tolerance, strictly beats g.z, and beats zero motion.
+    bool fFinite_ = ((floatBitsToUint(f.x) & 0x7f800000u) != 0x7f800000u) &&
+                    ((floatBitsToUint(f.y) & 0x7f800000u) != 0x7f800000u);
+    bool gzFinite_ = ((floatBitsToUint(g.z) & 0x7f800000u) != 0x7f800000u);
+    float fLen2_ = dot(f.xy, f.xy);
+    bool fLen2Finite_ = ((floatBitsToUint(fLen2_) & 0x7f800000u) != 0x7f800000u);
+    if (!consistent && good && fFinite_ && gzFinite_ && fLen2Finite_ && fLen2_ >= 4.0 && g.z > tolerance) {
+        ivec2 fhSize_ = textureSize(from_half, 0);
+        ivec2 thSize_ = textureSize(to_half, 0);
+        if (fhSize_.x > 0 && fhSize_.y > 0 && thSize_.x > 0 && thSize_.y > 0) {
+            ivec2 o_bt_ = bt * 8;
+            ivec2 fhMax_ = fhSize_ - ivec2(1);
+            ivec2 thMax_ = thSize_ - ivec2(1);
+            vec2 fhSizeF_ = vec2(fhSize_);
+            float sadBack_ = 0.0;
+            float sadZero_ = 0.0;
+            bool pxOk_ = true;
+            for (int y_ = -2; y_ < 10 && pxOk_; y_++) {
+                for (int x_ = -2; x_ < 10; x_++) {
+                    ivec2 p_ = o_bt_ + ivec2(x_, y_);
+                    float tVal_ = texelFetch(to_half, clamp(p_, ivec2(0), thMax_), 0).r;
+                    float fBack_ = texture(from_half, (vec2(p_) - f.xy + vec2(0.5)) / fhSizeF_).r;
+                    float fZero_ = texelFetch(from_half, clamp(p_, ivec2(0), fhMax_), 0).r;
+                    if (((floatBitsToUint(tVal_) & 0x7f800000u) == 0x7f800000u) ||
+                        ((floatBitsToUint(fBack_) & 0x7f800000u) == 0x7f800000u) ||
+                        ((floatBitsToUint(fZero_) & 0x7f800000u) == 0x7f800000u)) {
+                        pxOk_ = false;
+                        break;
+                    }
+                    sadBack_ += abs(tVal_ - fBack_);
+                    sadZero_ += abs(tVal_ - fZero_);
+                }
+            }
+            if (pxOk_) {
+                float eBack_ = sadBack_ / 144.0;
+                float eZero_ = sadZero_ / 144.0;
+                bool eOk_ = ((floatBitsToUint(eBack_) & 0x7f800000u) != 0x7f800000u) &&
+                            ((floatBitsToUint(eZero_) & 0x7f800000u) != 0x7f800000u);
+                if (eOk_ && eBack_ <= tolerance && eBack_ < g.z && eZero_ > tolerance)
+                    consistent = true;
+            }
+        }
+    }
 #endif
     float trust = (consistent && good) ? 1.0 : 0.0;
 #ifdef PICTURE
@@ -4240,7 +4326,13 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		UploadEngineWeights(ahead, t);   // none applied when it cannot (as without them)
 		static const std::string header = std::string(RESCORE_HEADER);
 		static const std::string weightedHeader = std::string("#define OF_WEIGHT 1\n") + RESCORE_HEADER;
+		static const std::string splitHeader = std::string("#define SPLIT_CELL_SAD 1\n") + RESCORE_HEADER;
+		static const std::string splitWeightedHeader = std::string("#define OF_WEIGHT 1\n#define SPLIT_CELL_SAD 1\n") + RESCORE_HEADER;
 		const bool weighted = *t.weighted;
+		const char* const fwHeader = t.shared
+			? (weighted ? splitWeightedHeader.c_str() : splitHeader.c_str())
+			: (weighted ? weightedHeader.c_str() : header.c_str());
+		const char* const bwHeader = t.shared ? splitHeader.c_str() : header.c_str();
 		const pl_shader_desc fw[5] = { Sampled("flow", t.flowTex[0], false), Sampled("from_half", halfA, false),
 			Sampled("to_half", halfB, true), Storage("dst", outForward), Sampled("of_weight", *t.weight, false) };
 		const pl_shader_desc bw[4] = { Sampled("flow", t.flowTex[1], false), Sampled("from_half", halfB, false),
@@ -4251,9 +4343,9 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		const float reach = DejudderPolicy::OpticalFlowReach(
 			DejudderPolicy::ScaledSearchRange(settings.coarseRange, settings.referenceHeight, height));
 		const pl_shader_var reachVar[1] = { { pl_var_float("reach"), &reach, true } };
-		if (!Dispatch("VideoProcessor de-judder: optical flow to blocks (forward)", weighted ? weightedHeader.c_str() : header.c_str(),
+		if (!Dispatch("VideoProcessor de-judder: optical flow to blocks (forward)", fwHeader,
 				OF_TO_SEARCH_BODY, fw, weighted ? 5 : 4, reachVar, 1, blocksX, blocksY, 8) ||
-			!Dispatch("VideoProcessor de-judder: optical flow to blocks (backward)", header.c_str(), OF_TO_SEARCH_BODY, bw, 4,
+			!Dispatch("VideoProcessor de-judder: optical flow to blocks (backward)", bwHeader, OF_TO_SEARCH_BODY, bw, 4,
 				reachVar, 1, blocksX, blocksY, 8))
 			return fail("its block pass failed");
 		return true;
@@ -4999,18 +5091,21 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			const float ofPenalty = 2.0f * (settings.blockTaper ? taperSad : tolerance);
 			if (ofTrust)
 				consistencyVars[numConsistencyVars++] = { pl_var_float("of_penalty"), &ofPenalty, true };
-			if (textureTol)
-				descriptors[numDescriptors++] = Sampled("from_half", halfA, false);
+			const bool hasHalves = halfA && halfB && halfA != halfB;
+			if (textureTol || hasHalves)
+				descriptors[numDescriptors++] = Sampled("from_half", halfA, hasHalves);
+			if (hasHalves)
+				descriptors[numDescriptors++] = Sampled("to_half", halfB, false);
 			const bool withPicture = settings.pictureArea && picture;
 			if (withPicture)
 				descriptors[numDescriptors++] = Sampled("picture", picture, false);
 			static ShaderHeaderCache consistencyHeaders;
 			const uint32_t cKey = (settings.blockTaper ? 1u : 0u) | (textureTol ? 2u : 0u) |
-				(withPicture ? 4u : 0u) | (ofTrust ? 8u : 0u);
+				(withPicture ? 4u : 0u) | (ofTrust ? 8u : 0u) | (hasHalves ? 16u : 0u);
 			const char* consistencyHeader = consistencyHeaders.Get(cKey, [&]() {
 				return std::string(settings.blockTaper ? "#define TAPER 1\n" : "") +
 					(textureTol ? "#define TEXTURE_TOL 1\n" : "") + (withPicture ? "#define PICTURE 1\n" : "") +
-					(ofTrust ? "#define OF_TRUST 1\n" : "");
+					(ofTrust ? "#define OF_TRUST 1\n" : "") + (hasHalves ? "#define RECIPROCAL_SAD 1\n" : "");
 			});
 			if (!Dispatch("VideoProcessor de-judder: consistency", consistencyHeader[0] ? consistencyHeader : nullptr,
 				CONSISTENCY_BODY, descriptors, numDescriptors, consistencyVars,

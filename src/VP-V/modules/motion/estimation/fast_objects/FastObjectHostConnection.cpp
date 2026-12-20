@@ -3206,6 +3206,7 @@ namespace FastObjects
 		Vpv::Skeleton::IExternalDemand* demand = f.demand != nullptr ? f.demand : Vpv::Skeleton::Demand();
 		if (demand == nullptr || f.host == nullptr)
 		{
+			fallbacksSynced_ = false;
 			PublishSnapshotAndStatus(cfg, f.seq, f.dtFromPrevSec, f.syncFallback, /*skeletonMissing=*/true);
 			return;
 		}
@@ -3214,6 +3215,7 @@ namespace FastObjects
 		if (worker && !worker->IsRunning())
 			worker->Start();
 
+		const std::string prevGpuFailure = gpuFailureReason_;
 		bool gpuOk = EnsureGpu(f.device);
 		if (gpuOk && f.context == nullptr)
 		{
@@ -3222,7 +3224,8 @@ namespace FastObjects
 			gpuOk = false;
 		}
 		// Freeze cadence repeats of an already-synced source frame before draining GPU readbacks or republishing status/fallbacks.
-		if (f.repeatOfPrevious && hasLastRenderedSeq_ && f.seq == lastRenderedSeq_ && fallbacksSynced_)
+		if (f.repeatOfPrevious && hasLastRenderedSeq_ && f.seq == lastRenderedSeq_ && fallbacksSynced_ &&
+			gpuOk && gpuFailureReason_ == prevGpuFailure)
 			return;
 		if (gpuOk)
 			DrainGpuReadbacks(cfg, f.context);

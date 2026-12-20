@@ -49,7 +49,7 @@ namespace
 	using VpvHostInternal::SaveTestShaderCacheOverride;
 	using VpvHostInternal::SteadyClock;
 
-	// Restore subsampled 4:2:0 chroma siting overwritten by Bill's unconditional PL_CHROMA_LEFT
+	// Restore subsampled (4:2:0 / 4:2:2) chroma siting overwritten by Bill's unconditional PL_CHROMA_LEFT
 	// in LibplaceboVideoRenderer.cpp:14614-14615. Reusable by OnEntrance and any path rebuilding
 	// renderImage from Bill's image.
 	void ApplySubsampledChromaLocation(
@@ -60,7 +60,9 @@ namespace
 	{
 		if (nativeRgb || frame.num_planes < 2 || !frame.planes[0].texture || !frame.planes[1].texture)
 			return;
-		if (frame.planes[1].texture->params.h >= frame.planes[0].texture->params.h)
+		const bool subX = frame.planes[1].texture->params.w < frame.planes[0].texture->params.w;
+		const bool subY = frame.planes[1].texture->params.h < frame.planes[0].texture->params.h;
+		if (!subX && !subY)
 			return;
 		if (capExt &&
 			capExt->rawChromaLocation > static_cast<int>(PL_CHROMA_UNKNOWN) &&
@@ -68,9 +70,12 @@ namespace
 		{
 			pl_frame_set_chroma_location(&frame, static_cast<enum pl_chroma_location>(capExt->rawChromaLocation));
 		}
-		else if (state.colorspace == ColorSpace::BT_2020 ||
-			frame.repr.sys == PL_COLOR_SYSTEM_BT_2020_NC ||
-			frame.repr.sys == PL_COLOR_SYSTEM_BT_2020_C)
+		else if (subY &&
+			(state.colorspace == ColorSpace::BT_2020 ||
+			 frame.repr.sys == PL_COLOR_SYSTEM_BT_2020_NC ||
+			 frame.repr.sys == PL_COLOR_SYSTEM_BT_2020_C ||
+			 frame.repr.sys == PL_COLOR_SYSTEM_BT_2100_PQ ||
+			 frame.repr.sys == PL_COLOR_SYSTEM_BT_2100_HLG))
 		{
 			pl_frame_set_chroma_location(&frame, PL_CHROMA_TOP_LEFT);
 		}
