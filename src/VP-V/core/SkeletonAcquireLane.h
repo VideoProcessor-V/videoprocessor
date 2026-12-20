@@ -156,16 +156,33 @@ inline void BindLaneToMemo(AnalysisLane& lane, SkeletonMemo& memo, LaneGpuHandle
             return LaneSlotSource::State::Pending;
         if (pr == PublishedRead::Recycled)
             return LaneSlotSource::State::Released;
-        if (set != nullptr) {
+        if (set != nullptr && seq <= kSlotSeqMask - set->Ring()) {
             const SlotWord w = set->WordFor(seq);
             const uint64_t mine = seq + set->Ring();
+            if (w.seq == mine && HasContent(w.state)) {
+                // Close concurrent-publish TOCTOU (Writing/Rejected* -> Published/Sealed/Live/LiveLaneOwned
+                // between ReadPublishedBytes above and WordFor here) by retrying ReadPublishedBytes once.
+                for (int attempt = 0; attempt < 3; ++attempt) {
+                    copy->clear();
+                    pr = ReadPublishedBytes(lease, id, seq, lease.bytes->Bytes(), [copy](const uint8_t* bytes, size_t n) {
+                        copy->assign(bytes, bytes + n);
+                    });
+                    if (pr != PublishedRead::Recycled)
+                        break;
+                }
+                if (pr == PublishedRead::Copied)
+                    return LaneSlotSource::State::Present;
+                copy->clear();
+                if (lease.indicator != nullptr && lease.indicator->HandedOver())
+                    return LaneSlotSource::State::Pending;
+                return LaneSlotSource::State::Released;
+            }
             if (w.seq == mine && (w.state == SlotState::Claimed || w.state == SlotState::Writing))
                 return LaneSlotSource::State::Pending;
             const bool gone = w.seq > mine || (w.seq == mine && (w.state == SlotState::Empty
                 || w.state == SlotState::Released || w.state == SlotState::ReleasedLaneOwned
                 || w.state == SlotState::Abandoned || w.state == SlotState::Rejected
-                || w.state == SlotState::RejectedLaneOwned
-                || w.state == SlotState::Live || w.state == SlotState::LiveLaneOwned));
+                || w.state == SlotState::RejectedLaneOwned));
             if (gone)
                 return LaneSlotSource::State::Released;
         }

@@ -5319,6 +5319,11 @@ namespace Vpv
 			// if analysis_lane became active between refreshes (activeRenderSeq == 0), let Begin(*st) run to seal the lane.
 			if (c.phase == RE::FramePhase::Begin && st && st->resetActiveRenderSeqPending.exchange(false, std::memory_order_acq_rel))
 			{
+				if (st->activeRenderSeq != 0 && st->activeRenderSeq != static_cast<uint64_t>(c.seq))
+				{
+					if (const std::shared_ptr<Bundle> prevB = std::atomic_load(&st->bundle))
+						prevB->lane.OnFrameRetired(st->activeRenderSeq, 0u);
+				}
 				st->activeRenderSeq = 0;
 				st->lastAfterRenderSeq = 0;
 			}

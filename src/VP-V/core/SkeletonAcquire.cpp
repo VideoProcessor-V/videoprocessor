@@ -518,9 +518,12 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
             Served(id);
             return r;
         }
-        if (s == LaneSlotSource::State::Pending && memo_.find(key) == memo_.end())
+        const auto curIt = memo_.find(key);
+        const bool hasCurrentMemo = curIt != memo_.end()
+            && (curIt->second->epoch == epoch_ || curIt->second->state == Entry::Filling);
+        if (s == LaneSlotSource::State::Pending && !hasCurrentMemo)
             return Fail(counters_[id], id, seq, AcquireCause::LanePending);
-        if (s == LaneSlotSource::State::Released && memo_.find(key) == memo_.end())
+        if (s == LaneSlotSource::State::Released && !hasCurrentMemo)
             return Fail(counters_[id], id, seq, AcquireCause::FrameReleased);
         ow = OwnerLocked(ownerKey, v);   // re-read after the unlock (a bind may have changed it)
     }

@@ -614,7 +614,6 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
                 || (sameFrame && !VpIndicator::SameFor(pv.honoured, runStamp, inMask))) {
                 pins.Unpin();
                 out.why = "an input stamp is stale";
-                out.ownerMayFill = true;
                 return out;
             }
         }
@@ -651,7 +650,6 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
                 }
                 if (ri.header == nullptr || !VpIndicator::SameFor(ri.header->honoured, cur, n.reads)) {
                     out.why = "published slot stamp is stale";
-                    out.ownerMayFill = true;
                     return out;
                 }
             }
@@ -1087,12 +1085,13 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
             cur->runner->QuiesceAndDisableAll();
         st->ring->CopyFrom(*cur->ring);
     }
-    // Include kRebuildFull: pure kFull is intentionally omitted from discontinuityMask so ahead
-    // workers compute post-kFull queued frames under the new kFull stamp. CarryCpuFrom,
-    // CarryGpuFrom, and CarriedCpuCache::Find all enforce VpIndicator::SameFor(honoured,
-    // StampOf(seq), cn.reads & ~Bit(kGraph)), so stale pre-kFull slots are rejected while valid
-    // post-kFull slots are carried cleanly without duplicate U3 / lane:1 live recomputation.
-    const uint32_t kCarryReasons = kRebuildQueue | kRebuildCard | kRebuildConsumers | kRebuildHistory | kRebuildFull;
+    // Include kRebuildFull | kRebuildSettings | kRebuildAxis: CarryCpuFrom, CarryGpuFrom, and
+    // CarriedCpuCache::Find all enforce per-node CanCarry*Node(...) and VpIndicator::SameFor(honoured,
+    // StampOf(seq), cn.reads & ~Bit(kGraph)), so any product that actually reads the changed settings,
+    // rebase, or kFull counter is rejected automatically while unaffected P1/P4 slots carry cleanly
+    // across settings rebuilds (e.g. kSettingsMotion) without duplicate U3/U6 recomputation.
+    const uint32_t kCarryReasons = kRebuildQueue | kRebuildCard | kRebuildConsumers
+        | kRebuildHistory | kRebuildFull | kRebuildSettings | kRebuildAxis;
     const bool mayCarryCpu = cur && (reasons & ~kCarryReasons) == 0u;
     if (mayCarryCpu) {
         CarryCpuFrom(*cur, *st, fromSeq);
