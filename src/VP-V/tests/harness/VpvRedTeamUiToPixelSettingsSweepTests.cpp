@@ -2873,9 +2873,12 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.encoding = VideoFrameEncoding::V210;
 					opt.rateNum = 24; opt.rateDen = 1;
 					opt.framePeriodMs = 42;
-					opt.totalFrames = 32;
-					opt.warmupFrames = 6;
-					opt.subVsyncCapturePairAtFrames = { 22, 25, 28 };
+					// Warm past the ~1.4 s cold !vectors / MotionWarmupJob hold (cycle 0: f=0..31) and the f=32 wrap
+					// so all three capture pairs fire inside the clean post-wrap forward pan window (slots 20, 23, 26;
+					// well away from the 31->0 wrap of SinusoidalPanEdgeX).
+					opt.totalFrames = 64;
+					opt.warmupFrames = 46;
+					opt.subVsyncCapturePairAtFrames = { 52, 55, 58 };
 					const double liveMonHz = ExactMonitorHz();
 					opt.subVsyncMinRefreshSpacing = (liveMonHz > 135.0)
 						? (static_cast<int>(std::ceil(0.26 * liveMonHz / 24.0)) + 1)
@@ -2883,7 +2886,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 						const std::vector<BYTE>& src = panPoolV210[static_cast<size_t>(f) % panPoolV210.size()];
 						std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
-						if (f >= 12 && f <= 30 && liveInterpStatus.find("interpolating") == std::string::npos)
+						if (f >= 36 && f <= 62 && liveInterpStatus.find("interpolating") == std::string::npos)
 						{
 							CString st;
 							if (VpvCalls::GetDejudderStatus(h.extension, st) && !st.IsEmpty())
@@ -2937,7 +2940,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						}
 					}
 					Assert::IsTrue(foundSameSeqPair,
-						SweepWide(tag + ": no {22,25,28} sub-vsync pair shared main-loop sourceSequence (firstMainSeq=" +
+						SweepWide(tag + ": no {52,55,58} sub-vsync pair shared main-loop sourceSequence (firstMainSeq=" +
 							std::to_string(leg.firstMainLoopSeq) + pairDiag + ")").c_str());
 					if (outLiveStatus != nullptr)
 						*outLiveStatus = liveInterpStatus;
@@ -3508,15 +3511,16 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.name = tag;
 					opt.useSections = true;
 					opt.sections = MakeProbeSec(inCfg.c_str(), "", "", "", "",
-						"low_latency_path: off\ntarget_latency_ms: 120\n");
+						"low_latency_path: off\ntarget_latency_ms: 270\n");
 					opt.width = gsSrcW; opt.height = gsSrcH;
 					opt.windowWidth = W; opt.windowHeight = H;
 					opt.encoding = VideoFrameEncoding::P010;
 					opt.queueCapacity = 14;
 					opt.queueStartupPolicy = 5;
 					opt.queueSteadyPolicy = 5;
-					opt.queueDelayBudgetMs = 120;
-					// Match 24000/1001 (41.708 ms) so steady pacing keeps DelayBudget hold infeasible across all refresh rates.
+					opt.queueDelayBudgetMs = 270;
+					// Match 24000/1001 (41.708 ms) with feasible DelayBudget (DelayBudget.h:23,69-75:
+					// fixedMs 99.75 + kDesignDepth(4) * 41.708 = 266.6 ms -> 270 ms) so HoldPlan::active stays true.
 					opt.framePeriodMs = 42;
 					opt.totalFrames = 48;
 					opt.warmupFrames = 12;
@@ -3590,14 +3594,14 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					preOpt.sections = MakeProbeSec(
 						"grain_separation: minimal\ngrain_sep_repeat_gate: auto\nadaptive_upscale: on\nadaptive_motion: off\n",
 						"", "", "", "",
-						"low_latency_path: off\ntarget_latency_ms: 120\n");
+						"low_latency_path: off\ntarget_latency_ms: 270\n");
 					preOpt.width = gsSrcW; preOpt.height = gsSrcH;
 					preOpt.windowWidth = W; preOpt.windowHeight = H;
 					preOpt.encoding = VideoFrameEncoding::P010;
 					preOpt.queueCapacity = 14;
 					preOpt.queueStartupPolicy = 5;
 					preOpt.queueSteadyPolicy = 5;
-					preOpt.queueDelayBudgetMs = 120;
+					preOpt.queueDelayBudgetMs = 270;
 					preOpt.framePeriodMs = 42;
 					preOpt.totalFrames = 18;
 					preOpt.warmupFrames = 18;
@@ -3663,11 +3667,10 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				Assert::IsTrue(vpGsFull.grainSeparation.text.find("grain separation: full (8+") == 0,
 					SweepWide("grain_separation: full must publish exact full (8+N) tier status, got: '" +
 						vpGsFull.grainSeparation.text + "'").c_str());
-				// For opt.queueCapacity = 14 / queueSteadyPolicy = 5 / queueDelayBudgetMs = 120 / framePeriodMs = 42:
-				// at steady 42.0 ms pacing (23.81 Hz), DelayBudget fixed costs fixedMs >= 8.0 + 42.0 = 50.0 ms leave
-				// <= 70.0 ms < 2 * 42.0 = 84.0 ms, so DelayBudget hold stays inactive at steady pacing across all refresh rates,
-				// yielding target = 5, queueAheadCapacity = target - 1 = 4 >= 2 (LvrHostIngressAndQueue.cpp:909-913).
-				// LiveGs-RepeatGateOff runs post-warmup at steady 42 ms pacing and ResolveWindow(Lean, 4, false) yields 6+2
+				// For opt.queueCapacity = 14 / queueSteadyPolicy = 5 / queueDelayBudgetMs = 270 / framePeriodMs = 42:
+				// DelayBudget::Compute is feasible (fixedMs 99.75 + 4 * 41.708 = 266.6 ms <= 270 ms), so HoldPlan::active
+				// holds queueTargetFrames >= 4 (queueAheadCapacity >= 3 >= 2; LvrHostIngressAndQueue.cpp:909-913).
+				// LiveGs-RepeatGateOff runs post-warmup at steady 42 ms pacing and ResolveWindow(Lean, ahead, false) yields 6+2
 				// (repeatGate does not alter back/ahead), so it strictly asserts fail-closed "lean (6+2)".
 				// LiveGs-Full retains prefix "full (8+" (paired with the bidirectional grain_separation_queue_clamp parity check
 				// below) to guard against an early arrival-rate burst / prime-drain engaging DelayBudget hold with ahead < 4

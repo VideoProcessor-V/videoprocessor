@@ -2616,6 +2616,7 @@ namespace WaveP3GpuParityTestsNs
 				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(tex4, sDepth, 10, bShift), p4, o4, false),
 					Wide(mod.mod.LastError()).c_str());
 				out4 = dlCodes(o4.planes[0].texture);
+				Assert::AreEqual(4ull, mod.mod.LocalSplitRuns(), L"all 4 frames must execute the localSplit path");
 			};
 
 			Image reuse1, reuse2, reuse3, reuse4, fused1, fused2, fused3, fused4;

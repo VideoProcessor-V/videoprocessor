@@ -1203,8 +1203,11 @@ namespace VideoProcessorTest
 			FallbackStatus::Registry regBA;
 			regBA.Engage("geometry", "picture degraded B");
 			regBA.Engage("product.temporal_detail", "picture degraded A");
+			const uint64_t sigAB = Vpv::PresentationHost::RepeatReuseFallbacksSignature(regAB);
+			Assert::AreNotEqual(baseSig, sigAB,
+				L"order-independence control must differ from empty base signature");
 			Assert::AreEqual(
-				Vpv::PresentationHost::RepeatReuseFallbacksSignature(regAB),
+				sigAB,
 				Vpv::PresentationHost::RepeatReuseFallbacksSignature(regBA),
 				L"RepeatReuseFallbacksSignature must be independent of picture fallback engagement order");
 		}

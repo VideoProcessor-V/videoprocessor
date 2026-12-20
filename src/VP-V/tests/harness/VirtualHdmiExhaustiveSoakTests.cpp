@@ -1997,9 +1997,10 @@ namespace VideoProcessorTest
 				opt40.width = 1920; opt40.height = 1080;
 				opt40.windowWidth = 1920; opt40.windowHeight = 1080;
 				opt40.encoding = VideoFrameEncoding::P010;
+				opt40.framePeriodMs = 42;
 				opt40.warmupFrames = 10;
-				opt40.totalFrames = 50;
-				opt40.captureAtFrames = { 46 };
+				opt40.totalFrames = 58;
+				opt40.captureAtFrames = { 48 };
 				const SoakLegResult leg40 = RunSoakLeg(opt40, { stairP010 }, env.nvMon, env.cfgPath);
 				AssertLegHealthy(opt40.name, leg40, 1u);
 				// CF-D A: with analysis_lane off the debander's split runs on the shared products the host's owners make (P10 / P10c and

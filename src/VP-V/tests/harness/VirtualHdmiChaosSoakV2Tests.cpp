@@ -3359,7 +3359,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				warmOpt.eotf = EOTF::PQ;
 				warmOpt.colorspace = ColorSpace::BT_2020;
 				warmOpt.rateNum = 24000; warmOpt.rateDen = 1001;
-				warmOpt.framePeriodMs = 125;
+				warmOpt.framePeriodMs = 60;
 				warmOpt.queueCapacity = 12;
 				warmOpt.queueDelayBudgetMs = 80;
 				warmOpt.totalFrames = 28;
@@ -3405,10 +3405,18 @@ namespace VirtualHdmiChaosSoakV2Test
 				Assert::AreEqual(0, warmToggle1Leg.logErrorsOrNans,
 					WideOf(warmOptToggle1.name + ": unexpected pre-warm renderer error/NaN: " + warmToggle1Leg.errorDetail).c_str());
 
-				Sleep(3500); // Drain 3.5 s 4K VpWarmupReaper motion/shader background workers before timed legA
-				const auto warmDrainDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
-				while (env.nvMon.QueryLocalVramMiB(true) > 64.0 && std::chrono::steady_clock::now() < warmDrainDeadline)
-					Sleep(150);
+				// Replace unconditional 3.5 s idle (which drops the GPU into P8 210/405 MHz) with a short
+				// bounded VRAM-settle poll (50 ms cadence, <= 400 ms cap) so legA starts with GPU awake in P0.
+				const auto warmDrainDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+				double prevWarmVramMiB = env.nvMon.QueryLocalVramMiB(true);
+				while (prevWarmVramMiB > 64.0 && std::chrono::steady_clock::now() < warmDrainDeadline)
+				{
+					Sleep(50);
+					const double curWarmVramMiB = env.nvMon.QueryLocalVramMiB(true);
+					if (std::fabs(curWarmVramMiB - prevWarmVramMiB) <= 1.0)
+						break;
+					prevWarmVramMiB = curWarmVramMiB;
+				}
 			}
 
 			SoakLegOptions opt4k;
@@ -3421,7 +3429,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.eotf = EOTF::PQ;
 			opt4k.colorspace = ColorSpace::BT_2020;
 			opt4k.rateNum = 24000; opt4k.rateDen = 1001;
-			opt4k.framePeriodMs = 125;
+			opt4k.framePeriodMs = 60;
 			opt4k.queueCapacity = 12;
 			opt4k.queueDelayBudgetMs = 80;
 			opt4k.queueStartupPolicy = 2;
@@ -3431,7 +3439,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.allowOccludedOffscreen = true;
 			opt4k.captureAtFrames = { 48 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
 			opt4k.memorySampleStride = 4;
-			opt4k.latencySampleStride = 3; // 3 * 125 ms = 375 ms > 326.7 ms worst-case 4 Hz latency gauge inter-tick spacing
+			opt4k.latencySampleStride = 6; // 6 * 60 ms = 360 ms > 326.7 ms worst-case 4 Hz latency gauge inter-tick spacing
 
 			SameSourceSeqReuseHandshakeState legAReuseState;
 			LiveTransitionProgressTracker legAProgress(/*transitionFrameIdx=*/34);
