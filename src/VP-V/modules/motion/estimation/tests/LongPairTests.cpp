@@ -18,6 +18,7 @@
 
 #include <atlbase.h>
 #include <d3d11.h>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 
 #include <atomic>
 #include <chrono>
@@ -521,7 +522,8 @@ namespace VideoProcessorTest
 		{
 			CComPtr<ID3D11Device> device;
 			CComPtr<ID3D11DeviceContext> context;
-			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)));
+			std::string devName;
+			Assert::IsTrue(SUCCEEDED(ExtendedRangeGpuProbe::CreateTestD3d11Device(0, nullptr, 0, &device, nullptr, &context, &devName)));
 			D3D11_TEXTURE2D_DESC desc{};
 			desc.Width = 8; desc.Height = 4; desc.MipLevels = 1; desc.ArraySize = 1; desc.Format = DXGI_FORMAT_R8_UNORM;
 			desc.SampleDesc.Count = 1; desc.Usage = D3D11_USAGE_DEFAULT; desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -544,7 +546,8 @@ namespace VideoProcessorTest
 		{
 			CComPtr<ID3D11Device> device;
 			CComPtr<ID3D11DeviceContext> context;
-			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)));
+			std::string devName;
+			Assert::IsTrue(SUCCEEDED(ExtendedRangeGpuProbe::CreateTestD3d11Device(0, nullptr, 0, &device, nullptr, &context, &devName)));
 			D3D11_TEXTURE2D_DESC desc{};
 			desc.Width = 6; desc.Height = 3; desc.MipLevels = 1; desc.ArraySize = 1; desc.Format = DXGI_FORMAT_R8_UNORM;
 			desc.SampleDesc.Count = 1; desc.Usage = D3D11_USAGE_DEFAULT; desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;

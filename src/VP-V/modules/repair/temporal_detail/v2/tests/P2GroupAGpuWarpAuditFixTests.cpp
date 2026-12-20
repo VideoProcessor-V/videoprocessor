@@ -74,17 +74,16 @@ namespace VideoProcessorTest
 			{
 				const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
 				D3D_FEATURE_LEVEL gotLevel = D3D_FEATURE_LEVEL_11_0;
-				HRESULT hr = D3D11CreateDevice(
-					nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
-					levels, 2, D3D11_SDK_VERSION, &device, &gotLevel, &context);
+				std::string devName;
+				HRESULT hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(
+					0, levels, 2, &device, &gotLevel, &context, &devName);
 				if (FAILED(hr))
 				{
-					hr = D3D11CreateDevice(
-						nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
-						levels + 1, 1, D3D11_SDK_VERSION, &device, &gotLevel, &context);
+					hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(
+						0, levels + 1, 1, &device, &gotLevel, &context, &devName);
 				}
 				Assert::IsTrue(SUCCEEDED(hr) && device != nullptr && context != nullptr,
-					L"D3D11CreateDevice(D3D_DRIVER_TYPE_WARP) failed");
+					L"CreateTestD3d11Device failed");
 			}
 
 			ScopedD3D11WarpDevice(const ScopedD3D11WarpDevice&) = delete;

@@ -291,6 +291,25 @@ namespace EntranceHookTest
 			Assert::IsTrue(onEntrance < collectHooks && collectHooks < render && render < drawFrame && drawFrame < afterRender,
 				L"OnEntrance, then CollectFrameHooks, then NlsHookRecovery::Render/DrawFrame, then AfterRender");
 
+			// Inside LvrHostRenderEntrance.cpp: OnEntrance invokes NotifyEntrance once directly before s.PlanEntrance,
+			// and AfterRender invokes NotifyAfterRender.
+			const std::string adapter = ReadText(RepositoryRoot() + "\\src\\VP-V\\host\\LvrHostRenderEntrance.cpp");
+			Assert::IsFalse(adapter.empty(), L"LvrHostRenderEntrance.cpp source");
+			const size_t oeDef = adapter.find("void VpvHostAccess::OnEntrance(");
+			Assert::IsTrue(oeDef != std::string::npos, L"OnEntrance seam definition");
+			const size_t oeEnd = adapter.find("\n}", oeDef);
+			Assert::IsTrue(oeEnd != std::string::npos, L"OnEntrance body end");
+			const std::string oeBody = adapter.substr(oeDef, oeEnd - oeDef);
+			const size_t site = oeBody.find("RendererExtension::NotifyEntrance(");
+			Assert::IsTrue(site != std::string::npos, L"the Entrance site inside OnEntrance");
+			Assert::IsTrue(oeBody.find("RendererExtension::NotifyEntrance(", site + 1) == std::string::npos, L"exactly one NotifyEntrance site");
+			const size_t stepA = oeBody.find("s.PlanEntrance(", site);
+			Assert::IsTrue(stepA != std::string::npos && stepA - site < 700, L"NotifyEntrance sits directly before PlanEntrance");
+			Assert::IsTrue(oeBody.find("s.PlanEntrance(", stepA + 1) == std::string::npos, L"exactly one PlanEntrance call");
+			const size_t oeGate = oeBody.find("if (originalPathway)");
+			Assert::IsTrue(oeGate != std::string::npos && oeGate < site, L"OnEntrance gates OriginalPathway before NotifyEntrance/PlanEntrance");
+			Assert::IsTrue(adapter.find("RendererExtension::NotifyAfterRender(") != std::string::npos, L"NotifyAfterRender called in LvrHostRenderEntrance.cpp");
+
 			// Inside CoreSegments.inl: CollectFrameHooks owns customHooks.Ensure(hookTemplates).
 			const std::string core = ReadText(RepositoryRoot() + "\\src\\VP-V\\segments\\CoreSegments.inl");
 			Assert::IsFalse(core.empty(), L"CoreSegments.inl source");

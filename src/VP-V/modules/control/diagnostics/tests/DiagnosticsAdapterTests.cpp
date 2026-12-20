@@ -495,6 +495,39 @@ namespace VideoProcessorTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(TheScreenshotFolderOverrideIsGone)
 		{
+			const std::string root = SettingsTestSupport::RepoRoot();
+			const char* const files[] = {
+				"src\\VP-V\\modules\\control\\diagnostics\\DiagnosticsAdapter.h",
+				"src\\VP-V\\modules\\control\\diagnostics\\DiagnosticsReportRun.h",
+				"src\\VP-V\\host\\LvrHostAccess.inl",
+				"src\\VP-V\\host\\LvrHostInternal.h",
+				"src\\VP-V\\host\\LvrHostTeardown.h",
+				"src\\VP-V\\host\\VpvHostStore.cpp",
+				"src\\VP-V\\host\\LvrHostTeardown.cpp",
+				"src\\VP-V\\host\\LvrHostSubsystemBridges.cpp",
+				"src\\VP-V\\host\\LvrHostSettingsAndPathway.cpp",
+				"src\\VP-V\\host\\LvrHostIngressAndQueue.cpp",
+				"src\\VP-V\\host\\LvrHostRenderEntrance.cpp",
+				"src\\VP-V\\host\\LvrHostStatusAndDiagnostics.cpp",
+				"src\\VP-V\\host\\VpvLvrSeam.h",
+				"src\\VideoProcessor-Lib\\vprenderer\\LibplaceboVideoRenderer.cpp",
+				"tools\\vp-scale-render\\VpScaleRenderCore.h",
+			};
+			for (const char* file : files)
+			{
+				const std::string text = SettingsTestSupport::ReadFile(root + file);
+				const std::wstring where = std::wstring(file, file + std::strlen(file));
+				Assert::IsFalse(text.empty(), (L"readable: " + where).c_str());
+				Assert::IsTrue(text.find("VP_TEST_SCREENSHOT_DIR") == std::string::npos, (L"no screenshot override in " + where).c_str());
+				Assert::IsTrue(text.find("TestFolder::Screenshots") == std::string::npos, (L"no Screenshots folder in " + where).c_str());
+				Assert::IsTrue(text.find("ResolveScreenshotDirectory") == std::string::npos, (L"no seam in " + where).c_str());
+			}
+			const std::string report = SettingsTestSupport::ReadFile(root + "src\\VP-V\\modules\\control\\diagnostics\\DiagnosticsReportRun.h");
+			Assert::IsTrue(report.find("inputs->vpRoot + L\"\\\\screenshots\"") != std::string::npos,
+				L"the report searches <VP folder>\\screenshots, where the renderer writes");
+			const std::string lvr = SettingsTestSupport::ReadFile(root + "src\\VideoProcessor-Lib\\vprenderer\\LibplaceboVideoRenderer.cpp");
+			Assert::IsTrue(lvr.find("\t\treturn path + L\"\\\\screenshots\";") != std::string::npos, L"Bill's ScreenshotDirectory line");
+
 			// Wide and narrow TestFolderOverride must reject unknown enum values without mutating out path.
 			const auto badFolder = static_cast<VpDiagnostics::TestFolder>(99);
 			std::wstring wideOut = L"sentinel";
@@ -520,6 +553,18 @@ namespace VideoProcessorTest
 			const std::wstring base = VpvTestSupport::UniqueTempPathW(L"vpv_diag_ss_");
 			const std::wstring vpScreenshots = base + L"\\screenshots";
 			const std::wstring overrideDir = base + L"\\override";
+			const std::wstring overridePng = overrideDir + L"\\from_override.png";
+			const std::wstring realPng = vpScreenshots + L"\\from_real.png";
+			struct TempCleanup {
+				std::wstring realPng, overridePng, overrideDir, vpScreenshots, base;
+				~TempCleanup() {
+					DeleteFileW(realPng.c_str());
+					DeleteFileW(overridePng.c_str());
+					RemoveDirectoryW(overrideDir.c_str());
+					RemoveDirectoryW(vpScreenshots.c_str());
+					RemoveDirectoryW(base.c_str());
+				}
+			} cleanup{ realPng, overridePng, overrideDir, vpScreenshots, base };
 			CreateDirectoryW(base.c_str(), nullptr);
 			CreateDirectoryW(vpScreenshots.c_str(), nullptr);
 			CreateDirectoryW(overrideDir.c_str(), nullptr);
@@ -527,19 +572,20 @@ namespace VideoProcessorTest
 
 			FILETIME since{};
 			GetSystemTimeAsFileTime(&since);
-			const std::wstring overridePng = overrideDir + L"\\from_override.png";
 			HANDLE f = CreateFileW(overridePng.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 			Assert::IsTrue(f != INVALID_HANDLE_VALUE);
 			CloseHandle(f);
 
-			// vpScreenshots is empty while overrideDir has a brand-new PNG: NewestScreenshotSince on vpScreenshots must find nothing.
+			// Negative control: vpScreenshots is empty while overrideDir has a brand-new PNG.
 			Assert::AreEqual(std::wstring(), VpDiagnostics::NewestScreenshotSince(vpScreenshots, since),
 				L"VP_TEST_SCREENSHOT_DIR must not redirect screenshot lookup");
 
-			DeleteFileW(overridePng.c_str());
-			RemoveDirectoryW(overrideDir.c_str());
-			RemoveDirectoryW(vpScreenshots.c_str());
-			RemoveDirectoryW(base.c_str());
+			// Positive control: a brand-new PNG inside vpScreenshots IS found by NewestScreenshotSince.
+			HANDLE fReal = CreateFileW(realPng.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+			Assert::IsTrue(fReal != INVALID_HANDLE_VALUE);
+			CloseHandle(fReal);
+			Assert::AreEqual(realPng, VpDiagnostics::NewestScreenshotSince(vpScreenshots, since),
+				L"positive control: NewestScreenshotSince must find a new PNG in <vpRoot>\\screenshots");
 		}
 
 		TEST_METHOD(D3D11DebugOnlyExactlyOne)

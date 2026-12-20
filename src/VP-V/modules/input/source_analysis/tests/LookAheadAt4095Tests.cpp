@@ -1194,6 +1194,57 @@ namespace LookAheadAt4095TestsNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(SoakDetC8dNonAutoSelectionFeedsTheWalkNothing)
 		{
+			const size_t npos = std::string::npos;
+			const std::string host = RepositoryText("\\src\\VP-V\\host\\LvrHostIngressAndQueue.cpp");
+			Assert::IsFalse(host.empty(), L"LvrHostIngressAndQueue.cpp read");
+			const size_t collect = host.find("void VpvHostAccess::CollectPreviewAhead(");
+			const size_t collectEnd = collect == npos ? npos : host.find("\nvoid VpvHostAccess::", collect + 1);
+			const size_t gate = collect == npos ? npos : host.find("if (autoActive)", collect);
+			size_t open = 0, close = 0;
+			Assert::IsTrue(host.find("const bool autoActive = s->sourceAutoActive.load(", collect) < gate &&
+				gate < collectEnd && BlockAfter(host, gate, open, close),
+				L"CollectPreviewAhead gates on sourceAutoActive");
+			int fills = 0;
+			for (const char* fill : { "m_sourceAheadFrames.push_back(", "m_sourceAheadFrames.emplace_back(", "m_sourceAheadFrames.insert(",
+				"m_sourceAheadFrames.assign(", "m_sourceAheadFrames.swap(" })
+			{
+				for (size_t at = host.find(fill); at != npos; at = host.find(fill, at + 1))
+				{
+					++fills;
+					Assert::IsTrue(at > open && at < close, Wide(std::string("the ahead queue is filled only under sourceAutoActive: ") + fill).c_str());
+				}
+			}
+			Assert::IsTrue(fills >= 1, L"the ahead queue's fill exists (else this guard checks nothing)");
+			Assert::IsTrue(host.substr(open, close - open).find("SourceResolution::ShouldCollectSourceAhead(") != npos,
+				L"CollectPreviewAhead delegates look-ahead gating to SourceResolution::ShouldCollectSourceAhead");
+			// Control on the block extraction: the motion queue, collected in the same function, lies outside the source gate.
+			const size_t motion = host.find("MotionAhead::CollectQueueAhead(", collect);
+			Assert::IsTrue(motion < collectEnd && (motion < open || motion > close), L"control: the gated block is not the whole function");
+			const size_t walks = host.find("void VpvHostAccess::RunPreviewAheadWalks(");
+			const size_t nonEmpty = walks == npos ? npos : host.find("if (!rs->m_sourceAheadFrames.empty())", walks);
+			size_t wOpen = 0, wClose = 0;
+			Assert::IsTrue(BlockAfter(host, nonEmpty, wOpen, wClose), L"RunPreviewAheadWalks walks only a non-empty queue");
+			int walkCalls = 0;
+			for (size_t at = host.find("SourceResolution::RunAheadWalk("); at != npos; at = host.find("SourceResolution::RunAheadWalk(", at + 1))
+			{
+				++walkCalls;
+				Assert::IsTrue(at > wOpen && at < wClose, L"the source walk runs only inside the non-empty-queue block");
+			}
+			Assert::IsTrue(walkCalls >= 1, L"the source walk call exists");
+			const size_t release = host.find("m_sourceAheadFrames.clear();", wOpen);
+			Assert::IsTrue(release < wClose, L"the walked queue is released each loop (a later non-auto loop walks nothing)");
+			const std::string planner = RepositoryText("\\src\\VP-V\\segments\\EntrancePlanner.inl");
+			Assert::IsFalse(planner.empty(), L"EntrancePlanner.inl read");
+			const size_t store = planner.find("sourceAutoActive.store(autoMode");
+			const size_t autoModeDef = planner.find("const bool autoMode = SourceResolution::IsAutoMode(vpvSettings.sourceResolution);");
+			const size_t autoIf = store == npos ? npos : planner.find("if (autoMode)", store);
+			size_t aOpen = 0, aClose = 0;
+			Assert::IsTrue(autoModeDef != npos && autoModeDef < store && BlockAfter(planner, autoIf, aOpen, aClose),
+				L"the render derives autoMode via IsAutoMode, stores sourceAutoActive, then branches on autoMode");
+			Assert::IsTrue(planner.substr(store, autoIf - store).find("return") == npos, L"no return between the flag and the auto branch");
+			const size_t factors = planner.find("sourceMonitor.AutoFactors(", aOpen);
+			Assert::IsTrue(factors < aClose, L"the auto render calls AutoFactors (the consumer) inside the auto branch");
+
 			// Behavioral test of SourceResolution::IsAutoMode and SourceResolution::ShouldCollectSourceAhead
 			// (shared helpers called directly by EntrancePlanner.inl and LvrHostIngressAndQueue.cpp).
 			Assert::IsTrue(SourceResolution::IsAutoMode("auto"), L"exact lowercase 'auto' enables source auto mode");

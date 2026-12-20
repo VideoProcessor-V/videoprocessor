@@ -312,6 +312,9 @@ namespace VideoProcessorTest
 			Assert::IsTrue(prod.StatusLine().find("motion:") == 0);
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(OffsetGuardsReturnZeroForNullInvalidDimsAndNonFinite)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(OffsetGuardsReturnZeroForNullInvalidDimsAndNonFinite)
 		{
 			using namespace VpUnit::FieldRefine;
@@ -335,9 +338,16 @@ namespace VideoProcessorTest
 			Offset(valid, 2, 2, 16, std::numeric_limits<float>::quiet_NaN(), 8.0f, ox, oy);
 			Assert::IsTrue(ox == 0.0f && oy == 0.0f, L"non-finite px must return zero");
 
+			// Distinct finite neighbour valid[2].vx = 6.0f while valid[1].vx = +inf:
+			// at (15.5, 15.5), u = v = 15.5/16 - 0.5 = 0.46875; valid[1] substitutes own (2.0),
+			// valid[2] still blends -> ox = (6 - 2) * (1 - 0.46875) * 0.46875 = 0.99609375, oy = 0.
 			valid[1].vx = std::numeric_limits<float>::infinity();
-			Offset(valid, 2, 2, 16, 15.5f, 8.0f, ox, oy);
-			Assert::IsTrue(ox == 0.0f && oy == 0.0f, L"non-finite neighbour must be substituted with own vector");
+			valid[2].vx = 6.0f;
+			valid[2].vy = -1.0f;
+			Offset(valid, 2, 2, 16, 15.5f, 15.5f, ox, oy);
+			Assert::AreEqual(0.99609375f, ox, 1e-6f,
+				L"non-finite valid[1] must be substituted with own while finite valid[2] still blends");
+			Assert::AreEqual(0.0f, oy, 1e-6f, L"oy must remain exact zero when all vy match");
 
 			valid[0].vy = std::numeric_limits<float>::quiet_NaN();
 			ox = oy = 1.0f;

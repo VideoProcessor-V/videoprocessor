@@ -303,43 +303,41 @@ namespace Tests
 		TEST_METHOD(ShaderUsesTheToeNotTheClip)
 		{
 #if defined(_WIN64)
+			struct PlScope {
+				pl_log log = nullptr;
+				pl_d3d11 d3d = nullptr;
+				pl_renderer renderer = nullptr;
+				const pl_hook* hook = nullptr;
+				pl_tex srcTex = nullptr;
+				pl_tex dstTex = nullptr;
+				~PlScope() {
+					if (d3d && d3d->gpu) {
+						if (dstTex) pl_tex_destroy(d3d->gpu, &dstTex);
+						if (srcTex) pl_tex_destroy(d3d->gpu, &srcTex);
+					}
+					if (hook) pl_mpv_user_shader_destroy(&hook);
+					if (renderer) pl_renderer_destroy(&renderer);
+					if (d3d) pl_d3d11_destroy(&d3d);
+					if (log) pl_log_destroy(&log);
+				}
+			} sc;
+
 			pl_log_params logParams{};
 			logParams.log_level = PL_LOG_NONE;
-			pl_log log = pl_log_create(PL_API_VER, &logParams);
+			sc.log = pl_log_create(PL_API_VER, &logParams);
 			std::string devName;
 			const pl_d3d11_params devParams = ExtendedRangeGpuProbe::TestDeviceParams(&devName);
-			pl_d3d11 d3d = pl_d3d11_create(log, &devParams);
-			Assert::IsNotNull(d3d, L"Could not create D3D11 WARP device");
-			pl_gpu gpu = d3d->gpu;
-			pl_renderer renderer = pl_renderer_create(log, gpu);
+			sc.d3d = pl_d3d11_create(sc.log, &devParams);
+			Assert::IsNotNull(sc.d3d, L"Could not create D3D11 device");
+			pl_gpu gpu = sc.d3d->gpu;
+			sc.renderer = pl_renderer_create(sc.log, gpu);
 
 			std::string glsl = Fix1ReadUp("shaders\\vp_cam16_appearance.glsl");
 			glsl.erase(std::remove(glsl.begin(), glsl.end(), '\r'), glsl.end());
 			std::string expandErr;
 			Assert::IsTrue(CustomHookChain::ExpandVpIncludes(glsl, expandErr), L"ExpandVpIncludes failed");
-			const pl_hook* hook = pl_mpv_user_shader_parse(gpu, glsl.data(), glsl.size());
-			Assert::IsNotNull(hook, L"libplacebo failed to parse vp_cam16_appearance.glsl");
-
-			RoomLight::Smoother smoother;
-			AppearanceStage::Inputs in;
-			in.on = true;
-			in.signalPq = false;
-			in.sourceSdr = true;
-			in.outputGamma = 2.4;
-			in.strength = 1.0;
-			in.screenWhiteNits = 48.0;
-			in.toeKnee = 0.0;
-			in.room.room = RoomLight::Room::Auto;
-			in.room.reflectNitsPerLux = 0.2;
-			in.room.maxBlackNits = 5.0;
-			in.recordAvailable = true;
-			in.record.valid = true;
-			in.record.smoothedLux = 150.0;
-			const AppearanceStage::Decision d = AppearanceStage::Decide(in, smoother);
-			Assert::IsTrue(d.active);
-			Assert::IsTrue(d.uniforms.veil > 0.04f, L"non-zero apx_veil required");
-			for (const auto& kv : d.parameters)
-				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, kv.first, kv.second));
+			sc.hook = pl_mpv_user_shader_parse(gpu, glsl.data(), glsl.size());
+			Assert::IsNotNull(sc.hook, L"libplacebo failed to parse vp_cam16_appearance.glsl");
 
 			const float levels[] = { 0.0f, 1.0f / 255.0f, 4.0f / 255.0f, 8.0f / 255.0f, 16.0f / 255.0f, 32.0f / 255.0f, 1.0f };
 			constexpr int kW = static_cast<int>(sizeof(levels) / sizeof(levels[0]));
@@ -357,58 +355,101 @@ namespace Tests
 			Assert::IsNotNull(fmt32);
 			pl_tex_params sp{}; sp.w = kW; sp.h = kH; sp.format = fmt32; sp.sampleable = true; sp.initial_data = srcRgba.data();
 			pl_tex_params dp{}; dp.w = kW; dp.h = kH; dp.format = fmt32; dp.renderable = true; dp.host_readable = true;
-			pl_tex srcTex = pl_tex_create(gpu, &sp);
-			pl_tex dstTex = pl_tex_create(gpu, &dp);
-			Assert::IsNotNull(srcTex);
-			Assert::IsNotNull(dstTex);
+			sc.srcTex = pl_tex_create(gpu, &sp);
+			sc.dstTex = pl_tex_create(gpu, &dp);
+			Assert::IsNotNull(sc.srcTex);
+			Assert::IsNotNull(sc.dstTex);
 
-			pl_frame image{};
-			image.num_planes = 1;
-			image.planes[0].texture = srcTex;
-			image.planes[0].components = 4;
-			for (int c = 0; c < 4; ++c) image.planes[0].component_mapping[c] = c;
-			image.repr.sys = PL_COLOR_SYSTEM_RGB;
-			image.repr.levels = PL_COLOR_LEVELS_FULL;
-			image.color.primaries = PL_COLOR_PRIM_BT_709;
-			image.color.transfer = PL_COLOR_TRC_GAMMA24;
-			pl_frame target = image;
-			target.planes[0].texture = dstTex;
-
-			pl_render_params rparams = pl_render_fast_params;
-			rparams.dither_params = nullptr;
-			rparams.error_diffusion = nullptr;
+			auto renderRamp = [&](const AppearanceStage::Decision& d) -> std::vector<float> {
+				for (const auto& kv : d.parameters)
+					Assert::IsTrue(CustomHookChain::SetHookParameter(sc.hook, kv.first, kv.second));
+				pl_frame image{};
+				image.num_planes = 1;
+				image.planes[0].texture = sc.srcTex;
+				image.planes[0].components = 4;
+				for (int c = 0; c < 4; ++c) image.planes[0].component_mapping[c] = c;
+				image.repr.sys = PL_COLOR_SYSTEM_RGB;
+				image.repr.levels = PL_COLOR_LEVELS_FULL;
+				image.color.primaries = PL_COLOR_PRIM_BT_709;
+				image.color.transfer = PL_COLOR_TRC_GAMMA24;
+				pl_frame target = image;
+				target.planes[0].texture = sc.dstTex;
+				pl_render_params rparams = pl_render_fast_params;
+				rparams.dither_params = nullptr;
+				rparams.error_diffusion = nullptr;
 #if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
-			rparams.fbo_float32 = true;
+				rparams.fbo_float32 = true;
 #endif
 #if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
-			rparams.output_fbo_float32 = true;
+				rparams.output_fbo_float32 = true;
 #endif
-			rparams.hooks = &hook;
-			rparams.num_hooks = 1;
-			Assert::IsTrue(pl_render_image(renderer, &image, &target, &rparams));
-			pl_gpu_finish(gpu);
-			std::vector<float> out(srcRgba.size(), 0.0f);
-			pl_tex_transfer_params dl{}; dl.tex = dstTex; dl.ptr = out.data();
-			Assert::IsTrue(pl_tex_download(gpu, &dl));
+				rparams.hooks = &sc.hook;
+				rparams.num_hooks = 1;
+				Assert::IsTrue(pl_render_image(sc.renderer, &image, &target, &rparams));
+				pl_gpu_finish(gpu);
+				std::vector<float> out(srcRgba.size(), 0.0f);
+				pl_tex_transfer_params dl{}; dl.tex = sc.dstTex; dl.ptr = out.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				return out;
+			};
 
-			pl_tex_destroy(gpu, &dstTex);
-			pl_tex_destroy(gpu, &srcTex);
-			pl_mpv_user_shader_destroy(&hook);
-			pl_renderer_destroy(&renderer);
-			pl_d3d11_destroy(&d3d);
-			pl_log_destroy(&log);
+			// Matched dark baseline (apx_veil == 0) on the exact same ramp.
+			RoomLight::Smoother darkSmoother;
+			AppearanceStage::Inputs darkIn;
+			darkIn.on = true;
+			darkIn.signalPq = false;
+			darkIn.sourceSdr = true;
+			darkIn.outputGamma = 2.4;
+			darkIn.strength = 1.0;
+			darkIn.screenWhiteNits = 48.0;
+			darkIn.toeKnee = 0.0;
+			darkIn.room.room = RoomLight::Room::Auto;
+			darkIn.room.reflectNitsPerLux = 0.2;
+			darkIn.room.maxBlackNits = 5.0;
+			darkIn.recordAvailable = true;
+			darkIn.record.valid = true;
+			darkIn.record.smoothedLux = 0.0;
+			const AppearanceStage::Decision dDark = AppearanceStage::Decide(darkIn, darkSmoother);
+			Assert::IsTrue(dDark.active);
+			Assert::AreEqual(0.0f, dDark.uniforms.veil, 1e-7f, L"matched dark baseline must have apx_veil == 0");
+			const std::vector<float> outDark = renderRamp(dDark);
+
+			// Lit case (non-zero apx_veil) on the exact same ramp.
+			RoomLight::Smoother litSmoother;
+			AppearanceStage::Inputs litIn = darkIn;
+			litIn.record.smoothedLux = 150.0;
+			const AppearanceStage::Decision dLit = AppearanceStage::Decide(litIn, litSmoother);
+			Assert::IsTrue(dLit.active);
+			Assert::IsTrue(dLit.uniforms.veil > 0.04f, L"non-zero apx_veil required");
+			const std::vector<float> outLit = renderRamp(dLit);
 
 			double prev = -1.0;
+			const double veil = static_cast<double>(dLit.uniforms.veil);
 			for (int x = 0; x < kW; ++x)
 			{
-				const double g = static_cast<double>(out[static_cast<size_t>(x) * 4u + 1u]);
-				Assert::IsTrue(std::isfinite(g), L"ap_flare output must be finite");
-				Assert::IsTrue(g > prev, L"shadow ramp under non-zero apx_veil must be strictly monotonic (toe, not clip)");
-				if (x > 0)
-					Assert::IsTrue(g > 0.0, L"non-zero shadow pixel below veil must not be crushed to 0");
-				prev = g;
+				const double gDark = static_cast<double>(outDark[static_cast<size_t>(x) * 4u + 1u]);
+				const double gLit = static_cast<double>(outLit[static_cast<size_t>(x) * 4u + 1u]);
+				Assert::IsTrue(std::isfinite(gDark) && std::isfinite(gLit), L"ap_flare output must be finite");
+				Assert::IsTrue(gLit > prev, L"shadow ramp under non-zero apx_veil must be strictly monotonic (toe, not clip)");
+				if (x > 0 && x < kW - 1)
+				{
+					Assert::IsTrue(gLit > 0.0 && gLit < gDark,
+						L"non-zero shadow pixel under veil must satisfy 0 < g_lit < g_dark (toe compression)");
+					const double darkLin = std::pow(gDark, 2.4);
+					const double expectLin = Cam16::FlareToDisplayed(darkLin, veil, 1.0);
+					const double litLin = std::pow(gLit, 2.4);
+					Assert::AreEqual(expectLin, litLin, 2e-4,
+						L"shader ap_flare must match Cam16::FlareToDisplayed applied to matched dark baseline");
+					// Negative control: naive linear subtraction crushes levels[1..5] straight to 0.
+					const double naiveClip = (std::max)(darkLin - veil, 0.0);
+					Assert::AreEqual(0.0, naiveClip, 0.0,
+						L"negative control: naive max(outLin_dark - veil, 0) crushes shadow levels[1..5] to zero");
+				}
+				prev = gLit;
 			}
-			Assert::AreEqual(0.0, static_cast<double>(out[1]), 1e-5, L"exact black stays at 0");
+			Assert::AreEqual(0.0, static_cast<double>(outLit[1]), 1e-5, L"exact black stays at 0");
+#else
+			Assert::Fail(L"ShaderUsesTheToeNotTheClip requires _WIN64 libplacebo");
 #endif
 		}
 
@@ -848,7 +889,44 @@ namespace Tests
 			Assert::AreEqual(inv[8], Fix1Param(d, "apn_22"), 1e-12);
 			const std::string glsl = Fix1ReadUp("shaders\\vp_cam16_appearance.glsl");
 			Assert::IsFalse(Fix1Has(glsl, "inverse(toXyz)"));
-			Assert::IsTrue(Fix1Has(glsl, "for (int i = 0; i < 6; i++)"), L"NIT 2: bounded 6-step bisection loop present");
+			// Behavioral 6-step gamut-compression bisection convergence check on an out-of-gamut BT.2020 color:
+			// after 6 bisections on [0, M0], residual |M_hi - M_lo| / M0 == 1/64 (~1.56%) and the compressed
+			// chroma lands inside [0, 1] RGB (while the uncompressed input leaves the gamut).
+			const double oogRgb[3] = { 1.0, 0.0, 0.25 };
+			const double oogXyz[3] = {
+				bt2020[0] * oogRgb[0] + bt2020[1] * oogRgb[1] + bt2020[2] * oogRgb[2],
+				bt2020[3] * oogRgb[0] + bt2020[4] * oogRgb[1] + bt2020[5] * oogRgb[2],
+				bt2020[6] * oogRgb[0] + bt2020[7] * oogRgb[1] + bt2020[8] * oogRgb[2]
+			};
+			const double d65Rgb[3] = { 0.95047, 1.0, 1.08883 };
+			auto toLinear709 = [&](double mScale) -> std::array<double, 3> {
+				// Pure BT.2020-to-BT.709 chroma blend along constant-luminance axis at scale mScale.
+				const double xyz[3] = {
+					d65Rgb[0] * oogXyz[1] + mScale * (oogXyz[0] - d65Rgb[0] * oogXyz[1]),
+					oogXyz[1],
+					d65Rgb[2] * oogXyz[1] + mScale * (oogXyz[2] - d65Rgb[2] * oogXyz[1])
+				};
+				// XYZ -> sRGB linear (IEC 61966-2-1)
+				return {
+					 3.2404542 * xyz[0] - 1.5371385 * xyz[1] - 0.4985314 * xyz[2],
+					-0.9692660 * xyz[0] + 1.8760108 * xyz[1] + 0.0415560 * xyz[2],
+					 0.0556434 * xyz[0] - 0.2040259 * xyz[1] + 1.0572252 * xyz[2]
+				};
+			};
+			auto outOfGamut = [](const std::array<double, 3>& rgb) {
+				return rgb[0] < 0.0 || rgb[1] < 0.0 || rgb[2] < 0.0 || rgb[0] > 1.0 || rgb[1] > 1.0 || rgb[2] > 1.0;
+			};
+			Assert::IsTrue(outOfGamut(toLinear709(1.0)), L"negative control: uncompressed BT.2020 primary leaves BT.709 gamut");
+			Assert::IsFalse(outOfGamut(toLinear709(0.0)), L"achromatic anchor must be inside gamut");
+			double lo = 0.0, hi = 1.0;
+			for (int i = 0; i < 6; ++i)
+			{
+				const double mid = 0.5 * (lo + hi);
+				if (outOfGamut(toLinear709(mid))) hi = mid;
+				else lo = mid;
+			}
+			Assert::IsFalse(outOfGamut(toLinear709(lo)), L"6-step bisection lower bound must stay inside gamut");
+			Assert::AreEqual(1.0 / 64.0, hi - lo, 1e-12, L"6-step bisection bounds residual to 1/64 (~1.56%)");
 		}
 
 		// S2-H2: CAM16 appearance gates unsupported output transfers visibly (fallback + status),

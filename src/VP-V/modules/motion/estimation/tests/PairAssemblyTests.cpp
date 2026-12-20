@@ -246,7 +246,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fc.bwdTrust[fwdDisoccluded] > 0.9f,
 				L"cell (1, 1) consistent backward vector must retain high backward trust");
 
-			// Fallback contract: when an older/fake memo returns nullptr for CellTrustBackward, AheadToSourceGrid falls back to fwdTrust.
+			// Cycle-consistency contract: when an older/fake memo returns nullptr for CellTrustBackward,
+			// AheadToSourceGrid derives backward trust from forward/backward cycle consistency (not copying fwdTrust).
 			MemoFixture legacyMemo(rawFwd, rawBwd, fwdCost, bwdCost, gridW, gridH, cellPx, /*exposeBackward=*/false);
 			VpMotion::FlowView legacyView = MakeView(rawFwd, rawBwd, fwdCost, bwdCost, gridW, gridH, cellPx, &legacyMemo);
 			CameraLink::AheadCopy legacyAhead;
@@ -254,7 +255,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(legacyAhead.bwdTrust.empty());
 			CameraLink::FieldCopy legacyFc;
 			Assert::IsTrue(CameraLink::AheadToSourceGrid(legacyAhead, 4, 2, legacyFc));
-			Assert::AreEqual(legacyFc.fwdTrust[bwdOccluded], legacyFc.bwdTrust[bwdOccluded], 1e-6f);
+			Assert::AreEqual(0.0f, legacyFc.bwdTrust[bwdOccluded], 1e-6f);
+			Assert::IsTrue(legacyFc.bwdTrust[fwdDisoccluded] > 0.9f);
 		}
 
 	private:

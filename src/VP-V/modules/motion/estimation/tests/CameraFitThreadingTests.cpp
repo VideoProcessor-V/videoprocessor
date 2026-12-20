@@ -414,36 +414,72 @@ namespace VideoProcessorTest
 			Assert::IsTrue(counters.staleLane.load() + counters.late.load() + counters.published.load() <= uint64_t(submitted));
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(WaitIdleWakesWhenStoppedWithQueuedWork)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(WaitIdleWakesWhenStoppedWithQueuedWork)
 		{
-			LaneRig rig;
-			rig.Configure();
-			CameraLink::FitCounters counters;
-			CameraLink::CameraFitProducer producer(CameraModel::Config(), &counters);
-			VpSkeleton::LaneLease first = rig.Source()();
-			CameraLink::CameraRecordPool pool(first.table->Find(VpSkeleton::kP7CameraFit)->Ring());
-			CameraLink::CameraFitEnv env;
-			env.lease = first;
-			env.leaseSource = rig.Source();
-			env.pool = &pool;
-			env.counters = &counters;
-			env.queueCapacity = 8;
-			first = VpSkeleton::LaneLease();
-			CameraLink::CameraFitWorker worker(producer, env);
-			env.lease = VpSkeleton::LaneLease();
-			Assert::IsTrue(worker.Start());
-			for (int i = 1; i <= 8; ++i)
-				worker.Submit(CameraLinkTest::PanJob(static_cast<uint64_t>(i), 5.0 + i * 0.1));
-			std::promise<void> donePromise;
-			std::future<void> doneFuture = donePromise.get_future();
-			std::thread waiter([&]() { worker.WaitIdle(); donePromise.set_value(); });
-			worker.Stop();
-			const bool woke = doneFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
-			if (woke)
+			for (int iter = 0; iter < 20; ++iter)
+			{
+				LaneRig rig;
+				rig.Configure();
+				CameraLink::FitCounters counters;
+				CameraLink::CameraFitProducer producer(CameraModel::Config(), &counters);
+				VpSkeleton::LaneLease first = rig.Source()();
+				CameraLink::CameraRecordPool pool(first.table->Find(VpSkeleton::kP7CameraFit)->Ring());
+				std::mutex gateMx;
+				std::condition_variable gateCv;
+				bool inJob1 = false;
+				bool releaseJob1 = false;
+				std::atomic<bool> waiterEntered{ false };
+				CameraLink::CameraFitEnv env;
+				env.lease = first;
+				env.leaseSource = rig.Source();
+				env.pool = &pool;
+				env.counters = &counters;
+				env.queueCapacity = 8;
+				env.onResult = [&](const CameraLink::CameraFitJob& job, const CameraLink::CameraFitResult&, CameraLink::PublishOutcome) {
+					if (job.seq == 1u)
+					{
+						std::unique_lock<std::mutex> lk(gateMx);
+						inJob1 = true;
+						gateCv.notify_all();
+						gateCv.wait_for(lk, std::chrono::seconds(5), [&]() { return releaseJob1; });
+					}
+				};
+				first = VpSkeleton::LaneLease();
+				CameraLink::CameraFitWorker worker(producer, env);
+				env.lease = VpSkeleton::LaneLease();
+				Assert::IsTrue(worker.Start());
+				for (int i = 1; i <= 8; ++i)
+					worker.Submit(CameraLinkTest::PanJob(static_cast<uint64_t>(i), 5.0 + i * 0.1));
+				{
+					std::unique_lock<std::mutex> lk(gateMx);
+					Assert::IsTrue(gateCv.wait_for(lk, std::chrono::seconds(5), [&]() { return inJob1; }),
+						L"worker must reach blocking job 1 before waiter enters WaitIdle");
+				}
+				std::promise<void> donePromise;
+				std::future<void> doneFuture = donePromise.get_future();
+				std::thread waiter([&]() {
+					waiterEntered.store(true, std::memory_order_release);
+					worker.WaitIdle();
+					donePromise.set_value();
+				});
+				while (!waiterEntered.load(std::memory_order_acquire))
+					std::this_thread::yield();
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				Assert::IsTrue(doneFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout,
+					L"waiter must be parked inside WaitIdle while blocking job 1 holds the worker");
+				{
+					std::lock_guard<std::mutex> lk(gateMx);
+					releaseJob1 = true;
+					gateCv.notify_all();
+				}
+				worker.Stop();
+				const bool woke = doneFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
 				waiter.join();
-			else
-				waiter.detach();
-			Assert::IsTrue(woke, L"WaitIdle must wake and return when Stop clears pending work");
+				Assert::IsTrue(woke, L"WaitIdle must wake and return when Stop clears pending work");
+			}
 		}
 	};
 }

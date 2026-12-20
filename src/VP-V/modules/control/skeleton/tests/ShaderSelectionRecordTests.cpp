@@ -232,8 +232,61 @@ namespace ShaderSelectionRecordTestsNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(BillSetConfiguredShaderSelectionCallsTheVpvSeam)
 		{
-			// Behavioral contract replacing brittle verbatim-whitespace / comment-tag source grep:
-			// exercises the exact state transition sequence driven by OnShaderSelection + CoreSegments.inl.
+			const std::string lvr = ReadSourceLf("src\\VideoProcessor-Lib\\vprenderer\\LibplaceboVideoRenderer.cpp");
+			Assert::IsFalse(lvr.empty(), L"LibplaceboVideoRenderer.cpp readable");
+
+			// Bill v2 anchors (verbatim, 246353416 / REGRAFT-1).
+			const std::string signature =
+				"\tvoid SetConfiguredShaderSelection(const std::string& selector,\n"
+				"\t\tconst std::vector<ConfiguredShaderRule>& selection,\n"
+				"\t\tuint64_t rendererGeneration)\n";
+			const std::string canonical =
+				"\t\trequestedShaderSelector =\n"
+				"\t\t\tMadVRShaderLoader::CanonicalizeRuleSelector(selector);\n"
+				"\t\tnlsRendererGeneration = rendererGeneration;\n";
+			const std::string armed =
+				"\t\tnlsRule = *nls;\n"
+				"\t\tnlsTransition.SetStableGeometryDeadbandPercent(\n"
+				"\t\t\tnlsRule.stableGeometryDeadbandPercent);\n";
+			const std::string nextFunction = "\tstatic std::map<std::string, std::string> FixedNlsParameters(";
+			const std::string callerResolve =
+				"\t\t!MadVRShaderLoader::ResolveConfiguredRuleSelection(shaderConfig,\n"
+				"\t\t\tselector, ShaderRendererBackend::LIBPLACEBO, selection, reason))\n";
+			const std::string caller =
+				"\tm_impl->SetConfiguredShaderSelection(\n"
+				"\t\tselector, selection, m_shaderRendererGeneration);\n";
+			const std::string callerEnd = "\t\t\"Alpha shaders: applied queued selector \\\"%s\\\" on render thread\",\n";
+
+			const size_t fn = lvr.find(signature);
+			Assert::IsTrue(fn != std::string::npos, L"Bill's v2 SetConfiguredShaderSelection signature verbatim");
+			Assert::IsTrue(lvr.find(signature, fn + 1) == std::string::npos, L"one definition");
+			const size_t fnEnd = lvr.find(nextFunction, fn);
+			Assert::IsTrue(fnEnd != std::string::npos, L"Bill's next function (FixedNlsParameters) follows");
+			const size_t canonicalAt = lvr.find(canonical, fn);
+			Assert::IsTrue(canonicalAt != std::string::npos && canonicalAt < fnEnd, L"Bill's selector lines verbatim");
+			const size_t armedAt = lvr.find(armed, fn);
+			Assert::IsTrue(armedAt != std::string::npos && armedAt < fnEnd, L"Bill's NLS arming lines verbatim");
+
+			const size_t resolveAt = lvr.find(callerResolve);
+			Assert::IsTrue(resolveAt != std::string::npos, L"Bill's caller resolves the selection verbatim");
+			const size_t callAt = lvr.find(caller, resolveAt);
+			Assert::IsTrue(callAt != std::string::npos, L"Bill's caller line verbatim");
+			const size_t callerEndAt = lvr.find(callerEnd, callAt);
+			Assert::IsTrue(callerEndAt != std::string::npos, L"Bill's caller log line verbatim");
+
+			std::vector<std::string> hooks = HookCallLines(lvr, fn, fnEnd);
+			const std::vector<std::string> callerHooks = HookCallLines(lvr, resolveAt, callerEndAt);
+			hooks.insert(hooks.end(), callerHooks.begin(), callerHooks.end());
+			Assert::AreEqual(size_t(1), hooks.size(),
+				L"exactly one VpvHostAccess::...ShaderSelection... call in Bill's v2 function or its caller");
+			Assert::IsTrue(hooks[0].find("// VPV-HOOK") != std::string::npos, L"the seam call is tagged // VPV-HOOK");
+			Assert::IsTrue(hooks[0].size() <= 160, L"no line packing");
+
+			// Only one such seam call in the whole file (no second, untagged route).
+			Assert::AreEqual(size_t(1), HookCallLines(lvr, 0, lvr.size()).size(),
+				L"one VpvHostAccess shader-selection seam call in LibplaceboVideoRenderer.cpp");
+
+			// Behavioral contract: state transition sequence driven by OnShaderSelection + CoreSegments.inl.
 			const ConfiguredShaderRule sharpen = UserRule("custom.sharpen", "Sharpen.glsl");
 			const ConfiguredShaderRule grain = UserRule("custom.grain", "Grain.glsl");
 			ShaderSelectionRecord rec;

@@ -5221,16 +5221,6 @@ if (g.y == 0 && g.x < DN_N) {
 			const pl_hook_res rNoGetTex = h->hook(h->priv, &hp);
 			Assert::IsTrue(rNoGetTex.failed, L"DITH-P2-03: null get_tex must fail cleanly before dispatch");
 			Assert::AreEqual(uint64_t{ 0 }, repair.Applied());
-
-			// 3. P1-1: Repair() renders a full-texture 1:1 pass into out at non-resizable PL_HOOK_OUTPUT;
-			//    src.rect must stay unset ({0}) while res.rect forwards params->rect (no double-crop/double-flip).
-			std::string ditherDir = __FILE__;
-			for (int up = 0; up < 2; ++up)
-			{
-				const size_t sep = ditherDir.find_last_of("\\/");
-				Assert::IsTrue(sep != std::string::npos);
-				ditherDir.resize(sep);
-			}
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(OutputEncodingRepairPreservesNonTrivialRectOnWarp)
@@ -5363,30 +5353,43 @@ if (g.y == 0 && g.x < DN_N) {
 			const double pinf = std::numeric_limits<double>::infinity();
 			const double ninf = -std::numeric_limits<double>::infinity();
 			fixture.CaptureLog(&log);
-			const std::vector<std::vector<int>> out = fixture.RenderSequence(hooks[0], width, height, 2,
-				[qnan, pinf, ninf](int, int x, int) -> double
+			const std::vector<std::vector<int>> out = fixture.RenderSequence(hooks[0], width, height, 3,
+				[qnan, pinf, ninf](int frame, int x, int) -> double
 				{
-					if (x < 6) return qnan;
-					if (x < 12) return pinf;
-					if (x < 18) return ninf;
-					if (x < 24) return -50.0;
-					if (x < 28) return 500.0;
+					// Frame 0 poisons x < 28; frames 1 and 2 feed finite 100.3 everywhere to prove zero
+					// RESID/PREV poison carry-over and clean recovery (100 then 101).
+					if (frame == 0)
+					{
+						if (x < 6) return qnan;
+						if (x < 12) return pinf;
+						if (x < 18) return ninf;
+						if (x < 24) return -50.0;
+						if (x < 28) return 500.0;
+					}
 					return 100.3;
 				});
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLog(log);
-			Assert::AreEqual(size_t{ 2 }, out.size());
-			for (int f = 0; f < 2; ++f)
+			Assert::AreEqual(size_t{ 3 }, out.size());
+			for (int f = 0; f < 3; ++f)
 				for (int y = 0; y < height; ++y)
 					for (int x = 0; x < width; ++x)
 					{
 						const int got = out[static_cast<size_t>(f)][static_cast<size_t>(y) * width + x];
-						if (x < 24)
-							Assert::AreEqual(0, got);
-						else if (x < 28)
-							Assert::AreEqual(255, got);
+						if (f == 0)
+						{
+							if (x < 24)
+								Assert::AreEqual(0, got);
+							else if (x < 28)
+								Assert::AreEqual(255, got);
+							else
+								Assert::AreEqual(100, got);
+						}
 						else
-							Assert::AreEqual(f == 0 ? 100 : 101, got);
+						{
+							Assert::AreEqual(f == 1 ? 100 : 101, got,
+								L"finite 100.3 on frames 1..2 must recover cleanly with zero RESID/PREV poison carry-over");
+						}
 					}
 		}
 

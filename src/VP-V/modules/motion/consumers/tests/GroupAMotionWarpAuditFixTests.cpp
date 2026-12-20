@@ -296,11 +296,12 @@ namespace VideoProcessorTest
 			CComPtr<ID3D11Device> dev;
 			CComPtr<ID3D11DeviceContext> ctx;
 			D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
-			const HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
-				nullptr, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
+			std::string devName;
+			const HRESULT hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(0,
+				nullptr, 0, &dev, &fl, &ctx, &devName);
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
 				"M101StagingDrainD3d11MapFailureReleasesRemainingSubmittedSlotsWithoutHang",
-				SUCCEEDED(hr) && dev != nullptr && ctx != nullptr, "Could not create WARP D3D11 device"))
+				SUCCEEDED(hr) && dev != nullptr && ctx != nullptr, "Could not create D3D11 device"))
 				return;
 
 			MotionAhead::Producer producer;

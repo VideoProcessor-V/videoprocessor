@@ -102,37 +102,77 @@ namespace VideoProcessorTest
 			// MUST-1: live VP-V -> Original switch while paused (no new Prepare) must be silent on Original
 			// and never emit a stale btb_wtw value or empty btb_wtw= key on the status wire.
 			{
-				// Strip C/C++ comments from StatusMethods.inl and verify the real !originalPath gate covers lines.btbWtw.Set(
-				// (RendererState::GetModuleStatus requires a full ImplState + Bill host harness not linked in VideoProcessor-Test).
+				// String-literal-safe C/C++ comment stripper: verify the real !originalPath gate covers
+				// both lines.appearance.Set( and lines.btbWtw.Set( in StatusMethods.inl.
 				const std::string rawMethods = SettingsTestSupport::ReadFile(
 					SettingsTestSupport::RepoRoot() + "src\\VP-V\\modules\\control\\diagnostics\\StatusMethods.inl");
 				Assert::IsFalse(rawMethods.empty(), L"StatusMethods.inl must be readable");
 				std::string stripped;
 				stripped.reserve(rawMethods.size());
+				auto pushSpace = [&]() {
+					if (stripped.empty() || stripped.back() != ' ')
+						stripped.push_back(' ');
+				};
 				for (size_t i = 0; i < rawMethods.size(); ++i)
 				{
-					if (i + 1 < rawMethods.size() && rawMethods[i] == '/' && rawMethods[i + 1] == '/')
+					const char ch = rawMethods[i];
+					if (ch == 'R' && i + 1 < rawMethods.size() && rawMethods[i + 1] == '"')
+					{
+						// Raw string literal R"delim(...)delim"
+						const size_t openParen = rawMethods.find('(', i + 2);
+						if (openParen != std::string::npos)
+						{
+							const std::string delim = ")" + rawMethods.substr(i + 2, openParen - (i + 2)) + "\"";
+							const size_t closePos = rawMethods.find(delim, openParen + 1);
+							if (closePos != std::string::npos)
+							{
+								const size_t endIdx = closePos + delim.size();
+								stripped.append(rawMethods, i, endIdx - i);
+								i = endIdx - 1;
+								continue;
+							}
+						}
+					}
+					if (ch == '"' || ch == '\'')
+					{
+						const char quote = ch;
+						stripped.push_back(quote);
+						for (++i; i < rawMethods.size(); ++i)
+						{
+							stripped.push_back(rawMethods[i]);
+							if (rawMethods[i] == '\\' && i + 1 < rawMethods.size())
+								stripped.push_back(rawMethods[++i]);
+							else if (rawMethods[i] == quote)
+								break;
+						}
+						continue;
+					}
+					if (i + 1 < rawMethods.size() && ch == '/' && rawMethods[i + 1] == '/')
 					{
 						while (i < rawMethods.size() && rawMethods[i] != '\n') ++i;
-						stripped.push_back(' ');
+						pushSpace();
+						continue;
 					}
-					else if (i + 1 < rawMethods.size() && rawMethods[i] == '/' && rawMethods[i + 1] == '*')
+					if (i + 1 < rawMethods.size() && ch == '/' && rawMethods[i + 1] == '*')
 					{
 						i += 2;
 						while (i + 1 < rawMethods.size() && !(rawMethods[i] == '*' && rawMethods[i + 1] == '/')) ++i;
 						++i;
-						stripped.push_back(' ');
+						pushSpace();
+						continue;
 					}
-					else
-					{
-						const char ch = rawMethods[i];
-						const bool ws = (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n');
-						if (!ws) stripped.push_back(ch);
-						else if (stripped.empty() || stripped.back() != ' ') stripped.push_back(' ');
-					}
+					const bool ws = (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n');
+					if (!ws) stripped.push_back(ch);
+					else pushSpace();
 				}
-				const size_t gatePos = stripped.find("if (impl && !originalPath) {");
-				Assert::IsTrue(gatePos != std::string::npos, L"StatusMethods.inl must gate module status on !originalPath");
+				const size_t hoistPos = stripped.find("const bool originalPath = m_unattachedOriginalLock.load(");
+				Assert::IsTrue(hoistPos != std::string::npos &&
+					stripped.find("impl->unattachedOriginalLock.load(", hoistPos) != std::string::npos &&
+					stripped.find("impl->pipelineSlots.OriginalPathway()", hoistPos) != std::string::npos,
+					L"StatusMethods.inl must hoist originalPath from unattachedOriginalLock and impl->pipelineSlots.OriginalPathway()");
+				const size_t gatePos = stripped.find("if (impl && !originalPath) {", hoistPos);
+				Assert::IsTrue(gatePos != std::string::npos,
+					L"StatusMethods.inl must gate VP-V module status lines on !originalPath");
 				int depth = 0;
 				size_t blockEnd = gatePos;
 				for (size_t i = stripped.find('{', gatePos); i < stripped.size(); ++i)
@@ -140,46 +180,37 @@ namespace VideoProcessorTest
 					if (stripped[i] == '{') ++depth;
 					else if (stripped[i] == '}' && --depth == 0) { blockEnd = i; break; }
 				}
+				Assert::IsTrue(blockEnd > gatePos, L"StatusMethods.inl OriginalPathway guard block must close");
 				const std::string guardedBlock = stripped.substr(gatePos, blockEnd - gatePos);
-				Assert::IsTrue(guardedBlock.find("lines.btbWtw.Set(") != std::string::npos,
-					L"StatusMethods.inl must emit lines.btbWtw inside the !originalPath block");
+				Assert::IsTrue(
+					guardedBlock.find("lines.appearance.Set(") != std::string::npos &&
+					guardedBlock.find("lines.btbWtw.Set(") != std::string::npos,
+					L"StatusMethods.inl must gate lines.btbWtw on !OriginalPathway() matching lines.appearance");
 
-				// Runtime verification of wire & Ctrl+I emission via VpStatusText::RendererModuleStatus
-				// for originalPath = false (VP-V) vs originalPath = true (Original).
-				auto fillForPathway = [&](bool originalPath, VpStatusText::RendererLines<char>& lines)
-				{
-					if (!originalPath)
-						lines.btbWtw.Set(true, stage.StatusShown(&timers));
-				};
+				// Negative controls: without the !OriginalPathway() gate, a paused switch leaks stale VP-V text
+				// and a cold Original start leaks an empty btb_wtw= wire entry.
+				const std::string stale = stage.StatusShown(&timers);
+				Assert::IsFalse(stale.empty(), L"negative control: stage retains VP-V status when paused without a new frame");
+				VpStatusText::RendererLines<char> unguardedPaused;
+				unguardedPaused.btbWtw.Set(true, stale);
+				Assert::IsTrue(VpStatusText::ComposeRendererModule(unguardedPaused).find("btb_wtw=kept") != std::string::npos,
+					L"negative control: unguarded paused switch leaks stale btb_wtw onto Original");
+				VpStatusText::RendererLines<char> unguardedCold;
+				unguardedCold.btbWtw.Set(true, "");
+				Assert::AreEqual(std::string("btb_wtw="), VpStatusText::ComposeRendererModule(unguardedCold),
+					L"negative control: unguarded cold Original emits empty btb_wtw= wire key");
 
-				std::string vpvWire;
-				Assert::IsTrue(VpStatusText::RendererModuleStatus<char>(
-					"renderer",
-					[&](VpStatusText::RendererLines<char>& lines) { fillForPathway(false, lines); },
-					vpvWire));
-				Assert::IsTrue(vpvWire.find("btb_wtw=kept") != std::string::npos,
-					L"VP-V pathway (originalPath=false) must emit btb_wtw on the status wire");
-				const VpStatusText::RendererLines<char> vpvParsed = VpStatusText::ReadRendererModule(vpvWire);
-				Assert::IsTrue(vpvParsed.btbWtw.known);
-				VpStatusText::CtrlILines<char> vpvCtrlI;
-				vpvCtrlI.btbWtw = vpvParsed.btbWtw.text;
-				bool foundBtbRow = false;
-				for (const auto& row : VpStatusText::BuildCtrlIRows(vpvCtrlI).afterShaders)
-					foundBtbRow = foundBtbRow || (row.label == "BTB/WTW:" && row.value.find("kept") == 0);
-				Assert::IsTrue(foundBtbRow, L"VP-V pathway must display BTB/WTW: row in Ctrl+I");
-
-				std::string origWire;
-				Assert::IsTrue(VpStatusText::RendererModuleStatus<char>(
-					"renderer",
-					[&](VpStatusText::RendererLines<char>& lines) { fillForPathway(true, lines); },
-					origWire));
-				Assert::IsTrue(origWire.find("btb_wtw") == std::string::npos,
-					L"Original pathway (originalPath=true) must omit btb_wtw completely from the status wire");
-				const VpStatusText::RendererLines<char> origParsed = VpStatusText::ReadRendererModule(origWire);
-				Assert::IsFalse(origParsed.btbWtw.known);
-				VpStatusText::CtrlILines<char> origCtrlI;
-				origCtrlI.btbWtw = origParsed.btbWtw.text;
-				for (const auto& row : VpStatusText::BuildCtrlIRows(origCtrlI).afterShaders)
+				// Guarded Original pathway (!OriginalPathway() is false): lines.btbWtw stays unknown -> absent on wire & Ctrl+I.
+				VpStatusText::RendererLines<char> guardedOriginal;
+				const std::string wire = VpStatusText::ComposeRendererModule(guardedOriginal);
+				Assert::IsTrue(wire.find("btb_wtw") == std::string::npos,
+					L"guarded Original pathway must omit btb_wtw completely from the status wire");
+				const VpStatusText::RendererLines<char> parsed = VpStatusText::ReadRendererModule(wire);
+				Assert::IsFalse(parsed.btbWtw.known);
+				VpStatusText::CtrlILines<char> ctrlI;
+				ctrlI.btbWtw = parsed.btbWtw.text;
+				const VpStatusText::CtrlIRows<char> rows = VpStatusText::BuildCtrlIRows(ctrlI);
+				for (const auto& row : rows.afterShaders)
 					Assert::IsTrue(row.label != "BTB/WTW:", L"Original pathway must not display a BTB/WTW Ctrl+I row");
 			}
 

@@ -2092,7 +2092,7 @@ public:
 		using namespace GrainSplitV3GpuTestsNs;
 
 		GpuDevice dev;
-		Assert::IsTrue(dev.Create(true), L"Could not create the libplacebo WARP test device");
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 		pl_gpu gpu = dev.Gpu();
 
 		// P6-GRAIN-TESTS item 1 (S03 N2 = audit-td-grain #7): Unit-6 engagement. Splitter::Begin silently falls back to Unit-5
@@ -2404,7 +2404,7 @@ public:
 		using namespace GrainSplitV3GpuTestsNs;
 
 		GpuDevice dev;
-		Assert::IsTrue(dev.Create(true), L"Could not create the libplacebo WARP test device");
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 		pl_gpu gpu = dev.Gpu();
 
 		auto makeCroppedPlane = [](int w, int h, int ax0, int ay0, int ax1, int ay1, bool isChroma, uint32_t seed) -> Plane {
@@ -2660,7 +2660,7 @@ public:
 		// Phase 1: dev1 — run through Step(2) (executing G1H + STATS32_G1V so m_g1H and m_g1 are live), then Release(nullptr).
 		{
 			GpuDevice dev1;
-			Assert::IsTrue(dev1.Create(true), L"Could not create first libplacebo WARP test device");
+			Assert::IsTrue(dev1.Create(), L"Could not create first libplacebo test device");
 			pl_gpu gpu1 = dev1.Gpu();
 			TexGuard tex1{ gpu1, UploadLuma(gpu1, yRel) };
 			Assert::IsNotNull(tex1.tex, L"upload yRel on dev1");
@@ -2741,7 +2741,7 @@ public:
 		// Phase 2: fresh WARP dev2 — verify survivingSplitter recovers cleanly AND verify Private <-> Arena <-> Unit-5 transitions.
 		{
 			GpuDevice dev2;
-			Assert::IsTrue(dev2.Create(true), L"Could not create second libplacebo WARP test device");
+			Assert::IsTrue(dev2.Create(), L"Could not create second libplacebo test device");
 			pl_gpu gpu2 = dev2.Gpu();
 			VpSkeleton::PlTexBackend backend(gpu2);
 			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);

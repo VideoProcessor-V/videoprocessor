@@ -482,7 +482,7 @@ namespace TextureRestoreModel
 			const T sNTotal = sNSum / whiteSum;
 			const T gDom = T(1) - smooth01(excess, excess + sigLo, (qBest * denomEff) / (std::max)(sNTotal * calD + sigFloor, T(1e-30)));
 			const T sn1Target = (std::min)(sN1, (sNTotal * calD / denomEff) * f1);
-			const T sn2Target = (std::max)(sN2, (std::max)((sNTotal * calD / denomEff) * f2, qE2 * smooth01(T(0), T(1), tSoft)));
+			const T sn2Target = (std::max)(sN2, (std::max)((sNTotal * calD / denomEff) * f2, qE2));
 			sN1 = sN1 + (sn1Target - sN1) * gDom;
 			sN2 = sN2 + (sn2Target - sN2) * gDom;
 		}

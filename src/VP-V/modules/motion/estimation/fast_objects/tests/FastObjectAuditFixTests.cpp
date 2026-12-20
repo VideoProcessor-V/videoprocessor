@@ -19,6 +19,7 @@
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.h>
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectSharedCamera.h>
 #include <VP-V/modules/motion/estimation/fast_objects/tests/FastObjectSynthScenes.h>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <VP-V/modules/motion/estimation/global_model/GlobalModelFit.h>
 
 #include <d3d11.h>
@@ -825,8 +826,9 @@ namespace VideoProcessorTest
 			Microsoft::WRL::ComPtr<ID3D11Device> device;
 			Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
 			const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
-			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1, D3D11_SDK_VERSION,
-				&device, nullptr, &context)), L"WARP device");
+			std::string devName;
+			Assert::IsTrue(SUCCEEDED(ExtendedRangeGpuProbe::CreateTestD3d11Device(0, &level, 1,
+				&device, nullptr, &context, &devName)), L"D3D11 device");
 
 			const SynthSequence seq = MakeSoccerParabolicLobScene(60.0, 11);
 			Config cfg = ActiveCfg();

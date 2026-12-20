@@ -367,6 +367,14 @@ namespace NlsRetryHooksTestsNs
 		{
 			int hostA = 0;
 			int hostB = 0;
+			struct HostGuard {
+				int* a;
+				int* b;
+				~HostGuard() {
+					Vpv::RendererHost::ForgetVpNlsHost(a);
+					Vpv::RendererHost::ForgetVpNlsHost(b);
+				}
+			} hostGuard{ &hostA, &hostB };
 			pl_hook hookA{};
 			hookA.signature = 0x1111222233334444ULL;
 

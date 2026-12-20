@@ -2550,9 +2550,14 @@ namespace VideoProcessorTest
 			Assert::IsTrue(hub.OriginalPathway(&fakeHost));
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(FindProductEntryNullIdReturnsNull)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(FindProductEntryNullIdReturnsNull)
 		{
 			Assert::IsNull(FallbackCatalog::FindProductEntry(nullptr));
+			// Positive control: a known catalog product ID resolves to a non-null entry.
+			Assert::IsNotNull(FallbackCatalog::FindProductEntry("p13_source_ring"));
 		}
 	};
 }

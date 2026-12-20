@@ -654,38 +654,43 @@ namespace VideoProcessorTest
 			Assert::AreEqual(1, cpuCalls);
 			Assert::AreEqual(1, gpuCalls);
 
-			// Negative control 1: default VariantKey{} (param0 == 0) declines visibly with "param0 must be 1" before provider runs.
+			// Negative control 1: default VariantKey{} (param0 == 0) is unregistered under variantOwners_ -> NoOwnerFill.
 			for (AcquireForm form : { AcquireForm::Cpu, AcquireForm::Gpu })
 			{
 				const AcquireResult r = memo.Acquire(kP7CameraFit, 12, form, VariantKey{});
 				Assert::IsTrue(r.status == AcquireStatus::Unavailable, L"default variant must decline");
-				Assert::IsTrue(r.cause == AcquireCause::OwnerDeclined, L"default variant is OwnerDeclined");
-				Assert::IsTrue(Has(memo.LastCause(kP7CameraFit), "param0 must be 1"), L"visible decline reason names param0 == 1");
+				Assert::IsTrue(r.cause == AcquireCause::NoOwnerFill, L"unregistered param0 == 0 returns NoOwnerFill");
 			}
 			Assert::AreEqual(1, cpuCalls, L"CPU provider must not run for param0 == 0");
 			Assert::AreEqual(1, gpuCalls, L"GPU provider must not run for param0 == 0");
 
-			// Negative control 2: param0 == 2 declines visibly with "param0 must be 1" before provider runs.
+			// Negative control 2: param0 == 2 is unregistered under variantOwners_ -> NoOwnerFill.
 			VariantKey badParam0;
 			badParam0.param0 = 2u;
 			for (AcquireForm form : { AcquireForm::Cpu, AcquireForm::Gpu })
 			{
 				const AcquireResult r = memo.Acquire(kP7CameraFit, 13, form, badParam0);
 				Assert::IsTrue(r.status == AcquireStatus::Unavailable, L"param0 == 2 must decline");
-				Assert::IsTrue(r.cause == AcquireCause::OwnerDeclined, L"param0 == 2 is OwnerDeclined");
-				Assert::IsTrue(Has(memo.LastCause(kP7CameraFit), "param0 must be 1"), L"visible decline reason names param0 == 1");
+				Assert::IsTrue(r.cause == AcquireCause::NoOwnerFill, L"unregistered param0 == 2 returns NoOwnerFill");
 			}
 			Assert::AreEqual(1, cpuCalls, L"CPU provider must not run for param0 == 2");
 			Assert::AreEqual(1, gpuCalls, L"GPU provider must not run for param0 == 2");
 
-			// Negative control 3: undeclared axes (plane = 1 alone, plane = 1 with param0 = 1, param1 = 1 with param0 = 1) -> VariantUndeclared.
+			// Negative control 3: undeclared axes. Under variantOwners_, planeOnly (param0 == 0) is unregistered -> NoOwnerFill;
+			// planeAndParam0 and param1AndParam0 (param0 == 1) match the registered owner -> VariantUndeclared.
 			VariantKey planeOnly;
 			planeOnly.plane = 1u;
 			VariantKey planeAndParam0 = key;
 			planeAndParam0.plane = 1u;
 			VariantKey param1AndParam0 = key;
 			param1AndParam0.param1 = 1u;
-			const VariantKey undeclared[] = { planeOnly, planeAndParam0, param1AndParam0 };
+			for (AcquireForm form : { AcquireForm::Cpu, AcquireForm::Gpu })
+			{
+				const AcquireResult r = memo.Acquire(kP7CameraFit, 14, form, planeOnly);
+				Assert::IsTrue(r.status == AcquireStatus::Unavailable, L"unregistered planeOnly must fail");
+				Assert::IsTrue(r.cause == AcquireCause::NoOwnerFill, L"planeOnly (param0 == 0) is unregistered -> NoOwnerFill");
+			}
+			const VariantKey undeclared[] = { planeAndParam0, param1AndParam0 };
 			for (const VariantKey& badKey : undeclared)
 			{
 				for (AcquireForm form : { AcquireForm::Cpu, AcquireForm::Gpu })
@@ -1136,8 +1141,8 @@ namespace VideoProcessorTest
 
 			FakePairGlobalDemand memoDemand(&memo);
 			Assert::IsTrue(VpMotion::TryRegisterPairGlobalFills(&memoDemand, cpuFn, gpuFn), L"first registration succeeds");
-			Assert::IsTrue(memo.HasOwnerFill(kP7CameraFit, AcquireForm::Cpu));
-			Assert::IsTrue(memo.HasOwnerFill(kP7CameraFit, AcquireForm::Gpu));
+			Assert::IsTrue(memo.HasOwnerFill(kP7CameraFit, AcquireForm::Cpu, VpMotion::PairGlobalKey()));
+			Assert::IsTrue(memo.HasOwnerFill(kP7CameraFit, AcquireForm::Gpu, VpMotion::PairGlobalKey()));
 			Assert::IsTrue(VpMotion::TryRegisterPairGlobalFills(&memoDemand, cpuFn, gpuFn), L"duplicate registration is idempotent");
 			Assert::AreEqual(4, memoDemand.registerCalls);
 
@@ -2598,8 +2603,8 @@ namespace VideoProcessorTest
 				FakePairGlobalDemand demand(&memo);
 				Assert::IsTrue(TryRegisterPairGlobalCpuFill(&demand), L"CPU-only registration succeeds");
 				Assert::IsTrue(TryRegisterPairGlobalCpuFill(&demand), L"CPU-only registration is idempotent");
-				Assert::IsTrue(memo.HasOwnerFill(kP7CameraFit, AcquireForm::Cpu), L"CPU fill registered");
-				Assert::IsFalse(memo.HasOwnerFill(kP7CameraFit, AcquireForm::Gpu), L"GPU fill NOT registered");
+				Assert::IsTrue(memo.HasOwnerFill(kP7CameraFit, AcquireForm::Cpu, PairGlobalKey()), L"CPU fill registered");
+				Assert::IsFalse(memo.HasOwnerFill(kP7CameraFit, AcquireForm::Gpu, PairGlobalKey()), L"GPU fill NOT registered");
 
 				for (int attempt = 0; attempt < 2; ++attempt)
 				{
@@ -2626,7 +2631,7 @@ namespace VideoProcessorTest
 				naiveMemo.SetRenderThread(std::this_thread::get_id());
 				FakePairGlobalDemand naiveDemand(&naiveMemo);
 				Assert::IsTrue(TryRegisterPairGlobalFills(&naiveDemand));
-				Assert::IsTrue(naiveMemo.HasOwnerFill(kP7CameraFit, AcquireForm::Gpu));
+				Assert::IsTrue(naiveMemo.HasOwnerFill(kP7CameraFit, AcquireForm::Gpu, PairGlobalKey()));
 
 				PairGlobal naiveRec;
 				PairGlobalSelectionOutcome naiveOutcome;
@@ -2950,7 +2955,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(RegisterFill(memoNoP7Gpu, rig.EngineOf()));
 				FakePairGlobalDemand noP7Demand(&memoNoP7Gpu);
 				Assert::IsTrue(TryRegisterPairGlobalCpuFill(&noP7Demand));
-				Assert::IsFalse(memoNoP7Gpu.HasOwnerFill(kP7CameraFit, AcquireForm::Gpu));
+				Assert::IsFalse(memoNoP7Gpu.HasOwnerFill(kP7CameraFit, AcquireForm::Gpu, PairGlobalKey()));
 
 				usedMemo = true;
 				recMock.Reset();

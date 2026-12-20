@@ -14,6 +14,7 @@
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectTrajectory.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
 #include <VP-V/modules/repair/grain_split/P10gCpu.h>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -43,9 +44,9 @@ namespace VideoProcessorTest
 		{
 			const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
 			D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
-			const HRESULT hr = D3D11CreateDevice(
-				nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
-				levels, 2, D3D11_SDK_VERSION, &dev, &got, &ctx);
+			std::string devName;
+			const HRESULT hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(
+				0, levels, 2, &dev, &got, &ctx, &devName);
 			return SUCCEEDED(hr) && dev && ctx;
 		}
 

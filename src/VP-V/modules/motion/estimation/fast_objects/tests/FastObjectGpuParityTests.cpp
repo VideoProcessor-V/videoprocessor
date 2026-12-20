@@ -7,6 +7,7 @@
 #define NOMINMAX
 #endif
 #include "CppUnitTest.h"
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 
 // Milestone 2 Independent Red-Team Adversarial & D3D11 CS 5.0 GPU Parity Test Suite:
 //  1. Default-OFF & OriginalPathway 0 B VRAM / 0 dispatches invariance + 16.39 KiB (<= 32 KiB) 4K VRAM budget.
@@ -114,30 +115,28 @@ namespace VideoProcessorTest
 
 			const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
 
-			// 1. Create deterministic WARP CS 5.0 device.
+			// 1. Create test D3D11 CS 5.0 device honoring VP_TEST_GPU (hardware when OnHardwareGpu() is true, else WARP).
 			if (!slot->warpInitialized)
 			{
 				D3D_FEATURE_LEVEL gotLevel = D3D_FEATURE_LEVEL_11_0;
-				HRESULT hr = D3D11CreateDevice(
-					nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
-					levels, 2, D3D11_SDK_VERSION,
-					&slot->warp.device, &gotLevel, &slot->warp.context);
+				std::string devName;
+				const bool onHw = ExtendedRangeGpuProbe::OnHardwareGpu();
+				HRESULT hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(
+					0, levels, 2, &slot->warp.device, &gotLevel, &slot->warp.context, &devName);
 				if (FAILED(hr))
 				{
-					hr = D3D11CreateDevice(
-						nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
-						levels + 1, 1, D3D11_SDK_VERSION,
-						&slot->warp.device, &gotLevel, &slot->warp.context);
+					hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(
+						0, levels + 1, 1, &slot->warp.device, &gotLevel, &slot->warp.context, &devName);
 				}
 				if (SUCCEEDED(hr) && slot->warp.device && slot->warp.context)
 				{
-					slot->warp.name = "WARP";
-					slot->warp.isHardware = false;
+					slot->warp.name = onHw ? devName : "WARP";
+					slot->warp.isHardware = onHw;
 					slot->warp.available = true;
 				}
 				else
 				{
-					slot->warp.reason = "D3D11 WARP CS 5.0 device unavailable";
+					slot->warp.reason = onHw ? ("D3D11 hardware device unavailable: " + devName) : "D3D11 WARP CS 5.0 device unavailable";
 				}
 				slot->warpInitialized = true;
 			}
@@ -214,6 +213,14 @@ namespace VideoProcessorTest
 		std::vector<const D3D11Backend*> ActiveBackends(const GpuTestRig& rig)
 		{
 			std::vector<const D3D11Backend*> list;
+			if (ExtendedRangeGpuProbe::OnHardwareGpu())
+			{
+				if (rig.hardware.available)
+					list.push_back(&rig.hardware);
+				else if (rig.warp.available)
+					list.push_back(&rig.warp);
+				return list;
+			}
 			if (rig.warp.available)
 				list.push_back(&rig.warp);
 			if (HardwareGpuOptedIn() && rig.hardware.available)
@@ -5034,9 +5041,9 @@ namespace VideoProcessorTest
 			Microsoft::WRL::ComPtr<ID3D11Device> device;
 			Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
 			const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
-			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(
-				nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1, D3D11_SDK_VERSION,
-				&device, nullptr, &context)), L"WARP device creation");
+			std::string devName;
+			Assert::IsTrue(SUCCEEDED(ExtendedRangeGpuProbe::CreateTestD3d11Device(
+				0, &level, 1, &device, nullptr, &context, &devName)), L"D3D11 device creation");
 
 			FastObjectGpu gpu;
 			FastObjectGpuUploader uploader;

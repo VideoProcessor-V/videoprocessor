@@ -18,6 +18,7 @@
 #include <VP-V/modules/motion/estimation/global_model/CameraTestSeams.h>
 #include <VP-V/modules/motion/estimation/global_model/PhotometricWiring.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraFitProducer.h>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraFitStatus.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
@@ -118,12 +119,13 @@ namespace VideoProcessorTest
 			GpuRig()
 			{
 				const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-				HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
-					dev.GetAddressOf(), nullptr, ctx.GetAddressOf());
+				std::string devName;
+				HRESULT hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(0, levels, 2,
+					dev.GetAddressOf(), nullptr, ctx.GetAddressOf(), &devName);
 				if (FAILED(hr))
-					hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels + 1, 1, D3D11_SDK_VERSION,
-						dev.GetAddressOf(), nullptr, ctx.GetAddressOf());
-				Assert::IsTrue(SUCCEEDED(hr) && dev != nullptr && ctx != nullptr, L"WARP D3D11 device required");
+					hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(0, levels + 1, 1,
+						dev.GetAddressOf(), nullptr, ctx.GetAddressOf(), &devName);
+				Assert::IsTrue(SUCCEEDED(hr) && dev != nullptr && ctx != nullptr, L"D3D11 device required");
 				const Frame uhd{ 3840, 2160 };
 				w = static_cast<int>(uhd.frameW / s);
 				h = static_cast<int>(uhd.frameH / s);
@@ -939,12 +941,13 @@ namespace VideoProcessorTest
 			const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
 			Microsoft::WRL::ComPtr<ID3D11Device> warpDev;
 			Microsoft::WRL::ComPtr<ID3D11DeviceContext> warpCtx;
-			HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
-				warpDev.GetAddressOf(), nullptr, warpCtx.GetAddressOf());
+			std::string devName;
+			HRESULT hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(0, levels, 2,
+				warpDev.GetAddressOf(), nullptr, warpCtx.GetAddressOf(), &devName);
 			if (FAILED(hr))
-				hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels + 1, 1, D3D11_SDK_VERSION,
-					warpDev.GetAddressOf(), nullptr, warpCtx.GetAddressOf());
-			Assert::IsTrue(SUCCEEDED(hr) && warpDev != nullptr && warpCtx != nullptr, L"WARP D3D11 device required");
+				hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(0, levels + 1, 1,
+					warpDev.GetAddressOf(), nullptr, warpCtx.GetAddressOf(), &devName);
+			Assert::IsTrue(SUCCEEDED(hr) && warpDev != nullptr && warpCtx != nullptr, L"D3D11 device required");
 
 			const Frame uhd{ 3840, 2160 };
 			const double s = 4.0;

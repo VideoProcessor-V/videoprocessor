@@ -16,6 +16,7 @@
 #include "CppUnitTest.h"
 #include <d3d11.h>
 #include <dxgi.h>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <wrl/client.h>
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -104,12 +105,13 @@ namespace VideoProcessorTest
 			}
 			else
 			{
-				hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2, D3D11_SDK_VERSION, &rig->device, nullptr, &rig->context);
+				std::string devName;
+				hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(0, levels, 2, &rig->device, nullptr, &rig->context, &devName);
 				if (FAILED(hr))
-					hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels + 1, 1, D3D11_SDK_VERSION, &rig->device, nullptr, &rig->context);
-				rig->adapter = "WARP";
+					hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(0, levels + 1, 1, &rig->device, nullptr, &rig->context, &devName);
+				rig->adapter = devName.empty() ? "WARP" : devName;
 				if (FAILED(hr))
-					rig->error = "no WARP device";
+					rig->error = "no D3D11 device (" + rig->adapter + ")";
 			}
 			if (SUCCEEDED(hr))
 			{

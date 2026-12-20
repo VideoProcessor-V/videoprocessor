@@ -556,7 +556,78 @@ namespace VideoProcessorTest
 			VpvHostTeardown::ReleasePostWorkerHostGpu(noDispatch);
 			Assert::AreEqual(kVpReleaseOrder.size() - 1, noDispatch.log.calls.size(), L"null rebaseDispatch skips only rebaseDispatch");
 
-			// 3. Direct behavioral contract check of the single-source-of-truth teardown stage masks & order
+			// 3. Authoritative 7-stage teardown table & CoreSegments.inl Phase 1b live Original wiring.
+			auto stripCr = [](std::string s) {
+				s.erase(std::remove(s.begin(), s.end(), '\r'), s.end());
+				return s;
+			};
+			const std::string root = SettingsTestSupport::RepoRoot();
+			const std::string teardown = stripCr(SettingsTestSupport::ReadFile(root + "src\\VP-V\\host\\LvrHostTeardown.cpp"));
+			const std::string core = stripCr(SettingsTestSupport::ReadFile(root + "src\\VP-V\\segments\\CoreSegments.inl"));
+			Assert::IsFalse(teardown.empty(), L"LvrHostTeardown.cpp readable");
+			Assert::IsFalse(core.empty(), L"CoreSegments.inl readable");
+
+			auto sliceBetween = [](const std::string& src, const char* startTok, const char* endTok) -> std::string {
+				const size_t a = src.find(startTok);
+				if (a == std::string::npos) return {};
+				const size_t b = endTok ? src.find(endTok, a + 1) : src.size();
+				if (b == std::string::npos || b <= a) return {};
+				return src.substr(a, b - a);
+			};
+
+			// Stage 0 GpuReleased withdraws both scene-seam and HDR-inference demands.
+			const std::string gpuRelBlock = sliceBetween(teardown,
+				"if (ctx.reason == TeardownReason::GpuReleased)",
+				"if (ctx.reason == TeardownReason::PathwaySwitchOriginal)");
+			Assert::IsFalse(gpuRelBlock.empty(), L"Stage 0 GpuReleased & PathwaySwitchOriginal blocks present");
+			Assert::IsTrue(gpuRelBlock.find("ClearSceneSeamDemand(") != std::string::npos &&
+				gpuRelBlock.find("HdrInference::SyncSceneDemand(s, false)") != std::string::npos,
+				L"Phase 1b: Stage 0 GpuReleased withdraws both scene-seam and HDR-inference demands");
+
+			// Stage 3 PathwaySwitchOriginalPostWorker branch releases capture GPU + VectorEngine producer before ReleasePostWorkerHostGpu.
+			const std::string stage3Fn = sliceBetween(teardown,
+				"void Stage3_PostWorkerHostGpu(TeardownContext& ctx)",
+				"void Stage4_FallbackAndStatus(TeardownContext& ctx)");
+			const std::string stage3PostWorker = sliceBetween(stage3Fn,
+				"if (ctx.reason == TeardownReason::PathwaySwitchOriginalPostWorker)",
+				"ReleasePostWorkerHostGpu(*s);");
+			Assert::IsFalse(stage3PostWorker.empty(), L"Stage 3 PathwaySwitchOriginalPostWorker branch precedes ReleasePostWorkerHostGpu");
+			Assert::IsTrue(stage3PostWorker.find("s->CaptureReleaseGpu();") != std::string::npos &&
+				stage3PostWorker.find("VpMotion::VectorEngine::ReleaseProducerFor(s);") != std::string::npos,
+				L"Phase 1b: Stage 3 PathwaySwitchOriginalPostWorker releases CaptureReleaseGpu and VectorEngine producer");
+
+			// Stage 4 preserves "pipeline settings" when ctx.keepSettingsProblem is true.
+			const std::string stage4Fn = sliceBetween(teardown,
+				"void Stage4_FallbackAndStatus(TeardownContext& ctx)",
+				"void Stage5_ShaderCacheAndHubForget(TeardownContext& ctx)");
+			Assert::IsTrue(stage4Fn.find("ctx.keepSettingsProblem") != std::string::npos &&
+				stage4Fn.find("\"pipeline settings\"") != std::string::npos,
+				L"Phase 1b: Stage 4 respects ctx.keepSettingsProblem for pipeline settings");
+
+			// Table-entry-bounded ReasonBit assertions for Stages 0, 1, 3, and 4.
+			const std::string tableBlock = sliceBetween(teardown, "kHostTeardownTable[kHostTeardownStageCount]", "static_assert(kHostTeardownTable[0]");
+			Assert::IsFalse(tableBlock.empty(), L"kHostTeardownTable present");
+			const std::string stage0Entry = sliceBetween(tableBlock, "TeardownStage::StopAsyncDemands,", "TeardownStage::PreHubHostResources,");
+			const std::string stage1Entry = sliceBetween(tableBlock, "TeardownStage::PreHubHostResources,", "TeardownStage::HubFanOut,");
+			const std::string stage3Entry = sliceBetween(tableBlock, "TeardownStage::PostWorkerHostGpu,", "TeardownStage::FallbackAndStatus,");
+			const std::string stage4Entry = sliceBetween(tableBlock, "TeardownStage::FallbackAndStatus,", "TeardownStage::ShaderCacheAndHubForget,");
+			Assert::IsTrue(stage0Entry.find("HostTeardownStageReasonMask(TeardownStage::StopAsyncDemands)") != std::string::npos,
+				L"Phase 1b: Stage 0 table entry delegates to HostTeardownStageReasonMask(StopAsyncDemands)");
+			Assert::IsTrue(stage1Entry.find("HostTeardownStageReasonMask(TeardownStage::PreHubHostResources)") != std::string::npos,
+				L"Phase 1b: Stage 1 table entry delegates to HostTeardownStageReasonMask(PreHubHostResources)");
+			Assert::IsTrue(stage3Entry.find("HostTeardownStageReasonMask(TeardownStage::PostWorkerHostGpu)") != std::string::npos,
+				L"Phase 1b: Stage 3 table entry delegates to HostTeardownStageReasonMask(PostWorkerHostGpu)");
+			Assert::IsTrue(stage4Entry.find("HostTeardownStageReasonMask(TeardownStage::FallbackAndStatus)") != std::string::npos,
+				L"Phase 1b: Stage 4 table entry delegates to HostTeardownStageReasonMask(FallbackAndStatus)");
+
+			const size_t preSwitch = core.find("TeardownReason::PathwaySwitchOriginal;");
+			const size_t notifySettings = core.find("RendererExtension::Lifecycle::SettingsApplied", preSwitch == std::string::npos ? 0 : preSwitch);
+			const size_t postSwitch = core.find("TeardownReason::PathwaySwitchOriginalPostWorker;", notifySettings == std::string::npos ? 0 : notifySettings);
+			Assert::IsTrue(preSwitch != std::string::npos && notifySettings != std::string::npos && postSwitch != std::string::npos &&
+				preSwitch < notifySettings && notifySettings < postSwitch,
+				L"Phase 1b: CoreSegments.inl runs PathwaySwitchOriginal before SettingsApplied and PathwaySwitchOriginalPostWorker after");
+
+			// 4. Direct behavioral contract check of the single-source-of-truth teardown stage masks & order
 			//    (HostTeardownStageReasonMask is consumed directly by kHostTeardownTable[] in LvrHostTeardown.cpp).
 			using VpvHostTeardown::HostTeardownStageReasonMask;
 			using VpvHostTeardown::ReasonBit;

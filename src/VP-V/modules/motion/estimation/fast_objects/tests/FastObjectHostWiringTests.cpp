@@ -18,6 +18,7 @@
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/SourceRingFeed.h>
 #include <VP-V/modules/control/skeleton/SkeletonModule.h>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <VP-V/modules/input/capture/SourceRing.h>
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
@@ -542,9 +543,9 @@ namespace FastObjectHostWiringTestsNs
 		{
 			const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
 			D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
-			const HRESULT hr = D3D11CreateDevice(
-				nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
-				levels, 2, D3D11_SDK_VERSION, &dev, &got, &ctx);
+			std::string devName;
+			const HRESULT hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(
+				0, levels, 2, &dev, &got, &ctx, &devName);
 			return SUCCEEDED(hr) && dev && ctx;
 		}
 

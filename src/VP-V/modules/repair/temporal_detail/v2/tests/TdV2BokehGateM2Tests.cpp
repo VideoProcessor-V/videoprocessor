@@ -589,11 +589,11 @@ public:
 		TdV2ReferenceEngine engNegSharpHK3(cfgUngatedK3);
 		const FrameProcessResult resNegSharpHK3 = engNegSharpHK3.ProcessFrame(liNegSharpH);
 		const double negLeakK3 = ComputeMaxAbsDiffRect(resNegSharpHK3.outputY, resNegK3.outputY, rx0, ry0, rx1, ry1);
-		// Analytical lower bound under kappa=3.0: 3 * (Delta / sqrt(12)) = 10.3923 LSB for Delta = 12.0.
-		// (Hard-coded 15.0 exceeds 3 * ~4.62 ≈ 13.86 LSB observed under kappa=1.0 scaling.)
-		const double k3UniformSigmaQ = kPixelBoundKappaMax * (sc.quantStep / std::sqrt(12.0));
-		Assert::IsTrue(negLeakK3 > k3UniformSigmaQ,
-			WMsg("Matched kappa=3.0 negative control failed: ungated leak %.4f <= %.4f", negLeakK3, k3UniformSigmaQ).c_str());
+		// Analytical H-band Parseval lower bound under kappa=3.0:
+		// 2 * sqrt((Delta^2 / 12) * ComputeBandWhiteNoiseGains().fine) = 6.0446 LSB for Delta = 12.0.
+		const double k3HBandSigmaQ = 2.0 * std::sqrt((sc.quantStep * sc.quantStep / 12.0) * ComputeBandWhiteNoiseGains().fine);
+		Assert::IsTrue(negLeakK3 > k3HBandSigmaQ,
+			WMsg("Matched kappa=3.0 negative control failed: ungated leak %.4f <= %.4f", negLeakK3, k3HBandSigmaQ).c_str());
 		Assert::IsTrue(negLeakK3 > negLeak,
 			WMsg("Matched kappa=3.0 leak %.4f must exceed kappa=1.0 leak %.4f", negLeakK3, negLeak).c_str());
 

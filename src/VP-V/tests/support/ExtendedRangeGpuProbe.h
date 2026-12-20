@@ -10,7 +10,9 @@
 #include <VP-V/modules/colour/extended_range/ExtendedRange.h>
 #include <vprenderer/LibplaceboRenderParameters.h>
 #include <libplacebo/d3d11.h>
+#include <d3d11.h>
 #include <dxgi.h>
+#pragma comment(lib, "d3d11.lib")
 
 #include <libplacebo/renderer.h>
 
@@ -335,13 +337,131 @@ namespace ExtendedRangeGpuProbe
 		return true;
 	}
 
+	// Selects a non-software DXGI hardware adapter honoring VP_TEST_ADAPTER (case-insensitive substring match),
+	// else preferring NVIDIA (VendorId 0x10DE), else leaving *outAdapter null (Windows default hardware adapter).
+	// Caller must Release() *outAdapter if non-null.
+	inline bool SelectHardwareAdapter(IDXGIAdapter1** outAdapter, DXGI_ADAPTER_DESC1* outDesc = nullptr, std::string* outName = nullptr)
+	{
+		if (outAdapter) *outAdapter = nullptr;
+		char* filterRaw = nullptr;
+		size_t filterLen = 0;
+		std::string filter;
+		if (_dupenv_s(&filterRaw, &filterLen, "VP_TEST_ADAPTER") == 0 && filterRaw)
+		{
+			filter = filterRaw;
+			std::free(filterRaw);
+			for (char& ch : filter)
+				ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+		}
+		using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
+		std::unique_ptr<std::remove_pointer<HMODULE>::type, decltype(&FreeLibrary)> dxgi(
+			LoadLibraryW(L"dxgi.dll"), &FreeLibrary);
+		const auto create = dxgi ? reinterpret_cast<CreateFactory>(GetProcAddress(dxgi.get(), "CreateDXGIFactory1")) : nullptr;
+		IDXGIFactory1* factory = nullptr;
+		if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory)
+			return false;
+		IDXGIAdapter1* best = nullptr;
+		DXGI_ADAPTER_DESC1 bestDesc{};
+		std::string bestName;
+		IDXGIAdapter1* adapter = nullptr;
+		for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i)
+		{
+			DXGI_ADAPTER_DESC1 desc{};
+			if (FAILED(adapter->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+			{
+				adapter->Release();
+				continue;
+			}
+			char text[128] = {};
+			WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, text, sizeof(text) - 1, nullptr, nullptr);
+			std::string nameStr(text);
+			std::string lowerName = nameStr;
+			for (char& ch : lowerName)
+				ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+			if (!filter.empty())
+			{
+				if (lowerName.find(filter) != std::string::npos)
+				{
+					if (best) best->Release();
+					best = adapter;
+					bestDesc = desc;
+					bestName = nameStr;
+					break;
+				}
+				adapter->Release();
+				continue;
+			}
+			if (desc.VendorId == 0x10DE)
+			{
+				if (best) best->Release();
+				best = adapter;
+				bestDesc = desc;
+				bestName = nameStr;
+				break;
+			}
+			if (!best)
+			{
+				best = adapter;
+				bestDesc = desc;
+				bestName = nameStr;
+			}
+			else
+			{
+				adapter->Release();
+			}
+		}
+		factory->Release();
+		if (!best)
+			return false;
+		if (outDesc) *outDesc = bestDesc;
+		if (outName) *outName = bestName;
+		if (outAdapter) *outAdapter = best;
+		else best->Release();
+		return true;
+	}
+
+	// Creates a raw D3D11 device honoring VP_TEST_GPU (hardware by default, WARP if warp/software) and VP_TEST_ADAPTER.
+	// Hardware runs never fall back silently to WARP.
+	inline HRESULT CreateTestD3d11Device(
+		UINT flags,
+		const D3D_FEATURE_LEVEL* featureLevels,
+		UINT numFeatureLevels,
+		ID3D11Device** outDevice,
+		D3D_FEATURE_LEVEL* outFeatureLevel,
+		ID3D11DeviceContext** outContext,
+		std::string* outName = nullptr)
+	{
+		if (!OnHardwareGpu())
+		{
+			if (outName) *outName = "WARP (software)";
+			return D3D11CreateDevice(
+				nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags,
+				featureLevels, numFeatureLevels, D3D11_SDK_VERSION,
+				outDevice, outFeatureLevel, outContext);
+		}
+		IDXGIAdapter1* adapter = nullptr;
+		std::string name;
+		if (!SelectHardwareAdapter(&adapter, nullptr, &name))
+		{
+			if (outName) *outName = "default hardware adapter";
+			return D3D11CreateDevice(
+				nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+				featureLevels, numFeatureLevels, D3D11_SDK_VERSION,
+				outDevice, outFeatureLevel, outContext);
+		}
+		if (outName) *outName = name;
+		const HRESULT hr = D3D11CreateDevice(
+			adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
+			featureLevels, numFeatureLevels, D3D11_SDK_VERSION,
+			outDevice, outFeatureLevel, outContext);
+		adapter->Release();
+		return hr;
+	}
+
 	// The device parameters for the GPU tests: by default (or with
-	// VP_TEST_GPU=hardware) the NVIDIA discrete adapter when there is one (a
-	// laptop's GeForce rather than its integrated GPU; the cinema has a
-	// GeForce), else Windows' default hardware adapter (allow_software stays
-	// false so hardware runs never silently fall back to WARP). With
-	// VP_TEST_GPU=warp or VP_TEST_GPU=software, selects WARP explicitly.
-	// `name` says which.
+	// VP_TEST_GPU=hardware) the adapter matching VP_TEST_ADAPTER or the NVIDIA discrete adapter when there is one,
+	// else Windows' default hardware adapter (allow_software stays false so hardware runs never silently fall back
+	// to WARP). With VP_TEST_GPU=warp or VP_TEST_GPU=software, selects WARP explicitly. `name` says which.
 	inline pl_d3d11_params TestDeviceParams(std::string* name = nullptr)
 	{
 		pl_d3d11_params params{};
@@ -355,33 +475,13 @@ namespace ExtendedRangeGpuProbe
 		params.force_software = false;
 		params.allow_software = false;
 		if (name) *name = "default hardware adapter";
-		using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
-		std::unique_ptr<std::remove_pointer<HMODULE>::type, decltype(&FreeLibrary)> dxgi(
-			LoadLibraryW(L"dxgi.dll"), &FreeLibrary);
-		const auto create = dxgi ? reinterpret_cast<CreateFactory>(GetProcAddress(dxgi.get(), "CreateDXGIFactory1")) : nullptr;
-		IDXGIFactory1* factory = nullptr;
-		if (create && SUCCEEDED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
+		DXGI_ADAPTER_DESC1 desc{};
+		std::string selectedName;
+		if (SelectHardwareAdapter(nullptr, &desc, &selectedName))
 		{
-			IDXGIAdapter1* adapter = nullptr;
-			for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i)
-			{
-				DXGI_ADAPTER_DESC1 desc{};
-				const bool nvidia = SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x10DE &&
-					!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
-				adapter->Release();
-				if (nvidia)
-				{
-					params.adapter_luid = desc.AdapterLuid;
-					if (name)
-					{
-						char text[128] = {};
-						WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, text, sizeof(text) - 1, nullptr, nullptr);
-						*name = text;
-					}
-					break;
-				}
-			}
-			factory->Release();
+			params.adapter_luid = desc.AdapterLuid;
+			if (name && !selectedName.empty())
+				*name = selectedName;
 		}
 		return params;
 	}

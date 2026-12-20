@@ -1709,6 +1709,9 @@ namespace NetRunnerTestsNs
 			Assert::AreEqual(size_t(0), ExtractConvLayers(sa.package).size());
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(Box3AuditRegressions)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Box3AuditRegressions)
 		{
 			// 1) //!DESC inside //!PARAM must not start a bogus pass or drop the param.

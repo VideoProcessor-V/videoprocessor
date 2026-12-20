@@ -16,6 +16,7 @@
 #include <d3dcompiler.h>
 
 #include <algorithm>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -365,15 +366,16 @@ namespace VideoProcessorTest
 			CComPtr<ID3D11Device> device;
 			CComPtr<ID3D11DeviceContext> context;
 			const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-			HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
-				&device, nullptr, &context);
+			std::string devName;
+			HRESULT hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(0, levels, 2,
+				&device, nullptr, &context, &devName);
 			if (FAILED(hr))
 			{
-				hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels + 1, 1, D3D11_SDK_VERSION,
-					&device, nullptr, &context);
+				hr = ExtendedRangeGpuProbe::CreateTestD3d11Device(0, levels + 1, 1,
+					&device, nullptr, &context, &devName);
 			}
 			Assert::IsTrue(SUCCEEDED(hr) && device && context,
-				L"D3D11 WARP device creation must succeed");
+				L"D3D11 device creation must succeed");
 
 			auto compileCs = [&](const char* source, const char* name, CComPtr<ID3D11ComputeShader>& shaderOut) {
 				CComPtr<ID3DBlob> code;

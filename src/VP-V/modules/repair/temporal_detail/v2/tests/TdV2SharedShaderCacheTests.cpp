@@ -1,4 +1,5 @@
 #include "CppUnitTest.h"
+#include "../../../../../tests/support/ExtendedRangeGpuProbe.h"
 #include "../../../../../tests/support/SharedTestPlCache.h"
 
 #include <libplacebo/dispatch.h>
@@ -79,10 +80,8 @@ bool RunFreshD3d11ComputePass(
         return false;
     }
 
-    pl_d3d11_params d3dParams;
-    std::memset(&d3dParams, 0, sizeof(d3dParams));
-    d3dParams.force_software = true;
-    d3dParams.allow_software = true;
+    std::string devName;
+    pl_d3d11_params d3dParams = ExtendedRangeGpuProbe::TestDeviceParams(&devName);
 
     pl_d3d11 d3d = useProcessSharedHelper
         ? ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &d3dParams), true)

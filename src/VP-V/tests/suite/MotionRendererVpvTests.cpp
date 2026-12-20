@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <type_traits>
 #include "RendererProfileConfig.h"
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <vector>
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -38,7 +39,8 @@ struct GpuFixture {
     pl_frame input{},output{},cleanInput{},p010Input{};TemporalRenderer temporal;
     GpuFixture()=default;
     bool Create(const char* testName){
-        pl_d3d11_params d{};d.allow_software=true;device=pl_d3d11_create(nullptr,&d);
+        std::string devName;
+        pl_d3d11_params d=ExtendedRangeGpuProbe::TestDeviceParams(&devName);device=pl_d3d11_create(nullptr,&d);
         if(!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,testName,
             device!=nullptr,"D3D11 fixture unavailable"))
             return false;
