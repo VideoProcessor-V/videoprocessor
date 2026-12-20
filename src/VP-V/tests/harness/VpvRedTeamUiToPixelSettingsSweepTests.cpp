@@ -3513,16 +3513,16 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.windowWidth = W; opt.windowHeight = H;
 					opt.encoding = VideoFrameEncoding::P010;
 					opt.queueCapacity = 14;
-					opt.queueStartupPolicy = 3;
+					opt.queueStartupPolicy = 5;
 					opt.queueSteadyPolicy = 5;
 					opt.queueDelayBudgetMs = 120;
 					// Match 24000/1001 (41.708 ms) so steady pacing keeps DelayBudget hold infeasible across all refresh rates.
 					opt.framePeriodMs = 42;
-					opt.totalFrames = 24;
-					opt.warmupFrames = 6;
-					// Capture an 8-frame steady-state window across the 8-frame grainSeq cycle so all legs
-					// compare the exact same dequeued source stimulus frame without cold-compile VSync jitter.
-					opt.captureAtFrames = { 13, 14, 15, 16, 17, 18, 19, 20 };
+					opt.totalFrames = 48;
+					opt.warmupFrames = 12;
+					// Capture an 8-frame steady-state window past kResyncWindowMs (~24 frames at 42 ms) across the 8-frame
+					// grainSeq cycle so all legs compare the exact same dequeued source stimulus frame without cold-compile VSync jitter.
+					opt.captureAtFrames = { 32, 33, 34, 35, 36, 37, 38, 39 };
 					const SoakLegResult leg = RunSoakLeg(opt, grainSeq, env.nvMon, env.cfgPath);
 					AssertLiveSweepLegClean(tag, leg, opt.captureAtFrames.size());
 					struct DecodedGsCap
@@ -3595,7 +3595,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					preOpt.windowWidth = W; preOpt.windowHeight = H;
 					preOpt.encoding = VideoFrameEncoding::P010;
 					preOpt.queueCapacity = 14;
-					preOpt.queueStartupPolicy = 3;
+					preOpt.queueStartupPolicy = 5;
 					preOpt.queueSteadyPolicy = 5;
 					preOpt.queueDelayBudgetMs = 120;
 					preOpt.framePeriodMs = 42;
@@ -3623,7 +3623,8 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 							if (VpvCalls::GetFallbacksStatus(h.extension, st))
 							{
 								const std::string fb(CStringA(st).GetString());
-								if (fb.find("warm-up") == std::string::npos)
+								if (fb.find("warm-up") == std::string::npos &&
+									fb.find("grain_level_temporal") == std::string::npos)
 									break;
 							}
 							pushOne();
@@ -3710,7 +3711,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				{
 					Assert::IsTrue(legGsMin.fallbacksStatus.find(unexpectedFb) == std::string::npos,
 						SweepWide(std::string("LiveGs-Min must not emit fallback '") + unexpectedFb +
-							"', got: " + legGsMin.fallbacksStatus).c_str());
+							"', got: " + legGsMin.fallbacksStatus + "\n" + LogTail(legGsMin.log)).c_str());
 					Assert::IsTrue(legGsFull.fallbacksStatus.find(unexpectedFb) == std::string::npos,
 						SweepWide(std::string("LiveGs-Full must not emit fallback '") + unexpectedFb +
 							"', got: " + legGsFull.fallbacksStatus).c_str());

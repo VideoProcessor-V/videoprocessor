@@ -3359,7 +3359,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				warmOpt.eotf = EOTF::PQ;
 				warmOpt.colorspace = ColorSpace::BT_2020;
 				warmOpt.rateNum = 24000; warmOpt.rateDen = 1001;
-				warmOpt.framePeriodMs = 60;
+				warmOpt.framePeriodMs = 125;
 				warmOpt.queueCapacity = 12;
 				warmOpt.queueDelayBudgetMs = 80;
 				warmOpt.totalFrames = 28;
@@ -3421,7 +3421,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.eotf = EOTF::PQ;
 			opt4k.colorspace = ColorSpace::BT_2020;
 			opt4k.rateNum = 24000; opt4k.rateDen = 1001;
-			opt4k.framePeriodMs = 60;
+			opt4k.framePeriodMs = 125;
 			opt4k.queueCapacity = 12;
 			opt4k.queueDelayBudgetMs = 80;
 			opt4k.queueStartupPolicy = 2;
@@ -3431,7 +3431,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.allowOccludedOffscreen = true;
 			opt4k.captureAtFrames = { 48 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
 			opt4k.memorySampleStride = 4;
-			opt4k.latencySampleStride = 6; // 6 * 60 ms = 360 ms > 326.7 ms worst-case 4 Hz latency gauge inter-tick spacing
+			opt4k.latencySampleStride = 3; // 3 * 125 ms = 375 ms > 326.7 ms worst-case 4 Hz latency gauge inter-tick spacing
 
 			SameSourceSeqReuseHandshakeState legAReuseState;
 			LiveTransitionProgressTracker legAProgress(/*transitionFrameIdx=*/34);

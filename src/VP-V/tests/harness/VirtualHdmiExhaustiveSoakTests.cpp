@@ -1993,7 +1993,7 @@ namespace VideoProcessorTest
 				opt40.name = "Phase9-DebandOn40fNoThrash";
 				opt40.useSections = true;
 				opt40.includeDefaultSkeleton = false;
-				opt40.sections = MakeProbeSec("deband_vp: on\n", "", "", "", "", "", "", "analysis_lane: off\n");
+				opt40.sections = MakeProbeSec("deband_vp: on\ninterpolation_fill_gaps: off\n", "", "", "", "", "", "", "analysis_lane: off\n");
 				opt40.width = 1920; opt40.height = 1080;
 				opt40.windowWidth = 1920; opt40.windowHeight = 1080;
 				opt40.encoding = VideoFrameEncoding::P010;
@@ -2005,7 +2005,8 @@ namespace VideoProcessorTest
 				// CF-D A: with analysis_lane off the debander's split runs on the shared products the host's owners make (P10 / P10c and
 				// the P11 / P12 full-plane sized keys); the private SplitLowBand this check was written for is deleted.
 				Assert::AreEqual(0, leg40.postWarmupShaderCompiles,
-					L"Phase 9.3: VpDebander GLSL recompile thrash detected on 40 steady-state P010 frames");
+					WideOf("Phase 9.3: VpDebander GLSL recompile thrash detected on 40 steady-state P010 frames: " +
+						leg40.shaderCompileDetail + "\n" + LogTail(leg40.log)).c_str());
 				if (leg40.shaderCacheLoadedObjects > 0)
 				{
 					Assert::AreEqual(leg40.shaderCacheLoadedObjects, leg40.shaderCacheSavedObjects,

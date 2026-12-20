@@ -1136,6 +1136,77 @@ namespace VideoProcessorTest
 			picOnlyReg.Engage("geometry", "NLS safe fit");
 			Assert::AreNotEqual(baseSig, Vpv::PresentationHost::RepeatReuseFallbacksSignature(picOnlyReg),
 				L"geometry alone must change RepeatReuseFallbacksSignature");
+
+			// Picture-affecting fallback reason change (A -> B) must change RepeatReuseFallbacksSignature
+			// and trigger ExtensionChanged refusal in VpRepeatReuse::Policy.
+			FallbackStatus::Registry picReasonReg;
+			picReasonReg.Engage("product.temporal_detail", "reason A");
+			const uint64_t picReasonASig = Vpv::PresentationHost::RepeatReuseFallbacksSignature(picReasonReg);
+			VpRepeatReuse::VpExtension extReasonA;
+			extReasonA.fallbacksSignature = picReasonASig;
+			RepeatRenderReuse::RepeatFrameKey reasonAKey = firstKey;
+			reasonAKey.extension = extReasonA.Signature();
+			policy.NoteFullRender(reasonAKey, true);
+
+			picReasonReg.Engage("product.temporal_detail", "reason B");
+			const uint64_t picReasonBSig = Vpv::PresentationHost::RepeatReuseFallbacksSignature(picReasonReg);
+			Assert::AreNotEqual(picReasonASig, picReasonBSig,
+				L"picture-affecting fallback reason change must change RepeatReuseFallbacksSignature");
+			RepeatRenderReuse::RepeatFrameKey reasonBRepeat = reasonAKey;
+			reasonBRepeat.cadenceRepeat = true;
+			VpRepeatReuse::VpExtension extReasonB;
+			extReasonB.fallbacksSignature = picReasonBSig;
+			reasonBRepeat.extension = extReasonB.Signature();
+			const RepeatRenderReuse::Decision dReasonB = policy.Decide(reasonBRepeat, true, 3.0);
+			Assert::IsFalse(dReasonB.reuse,
+				L"picture-affecting fallback reason change must refuse cadence repeat reuse");
+			Assert::IsTrue(dReasonB.refusal == RepeatRenderReuse::Refusal::ExtensionChanged,
+				L"picture-affecting fallback reason change must refuse repeat reuse via ExtensionChanged");
+
+			// BuildRepeatReuseContext must propagate the filtered signature when hasFallbacksSignature is true
+			// and fall back to hashing fallbacksHeading only when hasFallbacksSignature is false.
+			std::vector<const pl_hook*> frameHooks;
+			::ExtendedRange::Hooks erHooks = {};
+			::AdaptiveDownscale::Module ad;
+			::PipelineSlots::Registry slots;
+			pl_frame img = {};
+			pl_frame tgt = {};
+			const std::string nonEmptyHeading = "Fallbacks engaged: motion ahead P1 (worker look-ahead)";
+			const uint64_t headingSig = RepeatRenderReuse::Signature().Add(nonEmptyHeading).Value();
+			Vpv::PresentationHost::RepeatReuseHost hostFiltered{
+				false, false, false, false, false, false,
+				frameHooks, nullptr, nullptr, nullptr, nullptr, nullptr,
+				erHooks, ad, 1.0, 1.0, -1, 0, nonEmptyHeading, slots, nullptr,
+				nullptr, {}, 0, true, 0, true, nonPicSig
+			};
+			const VpRepeatReuse::VpContext ctxFiltered =
+				Vpv::PresentationHost::BuildRepeatReuseContext(hostFiltered, img, tgt);
+			Assert::AreEqual(nonPicSig, ctxFiltered.extension.fallbacksSignature,
+				L"BuildRepeatReuseContext must propagate filtered fallbacksSignature when hasFallbacksSignature is true");
+			Assert::AreNotEqual(headingSig, ctxFiltered.extension.fallbacksSignature,
+				L"filtered fallbacksSignature must not collapse to raw fallbacksHeading hash");
+
+			Vpv::PresentationHost::RepeatReuseHost hostLegacy = hostFiltered;
+			hostLegacy.hasFallbacksSignature = false;
+			const VpRepeatReuse::VpContext ctxLegacy =
+				Vpv::PresentationHost::BuildRepeatReuseContext(hostLegacy, img, tgt);
+			Assert::AreEqual(headingSig, ctxLegacy.extension.fallbacksSignature,
+				L"BuildRepeatReuseContext must hash fallbacksHeading when hasFallbacksSignature is false");
+			Assert::AreNotEqual(ctxFiltered.extension.fallbacksSignature, ctxLegacy.extension.fallbacksSignature,
+				L"filtered and legacy heading fallback signatures must differ for non-picture heading");
+
+			// Order independence: engaging picture-affecting fallbacks A then B vs B then A
+			// must yield the exact same RepeatReuseFallbacksSignature.
+			FallbackStatus::Registry regAB;
+			regAB.Engage("product.temporal_detail", "picture degraded A");
+			regAB.Engage("geometry", "picture degraded B");
+			FallbackStatus::Registry regBA;
+			regBA.Engage("geometry", "picture degraded B");
+			regBA.Engage("product.temporal_detail", "picture degraded A");
+			Assert::AreEqual(
+				Vpv::PresentationHost::RepeatReuseFallbacksSignature(regAB),
+				Vpv::PresentationHost::RepeatReuseFallbacksSignature(regBA),
+				L"RepeatReuseFallbacksSignature must be independent of picture fallback engagement order");
 		}
 	};
 }

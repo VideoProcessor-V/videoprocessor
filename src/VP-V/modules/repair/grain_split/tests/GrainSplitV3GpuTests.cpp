@@ -1720,9 +1720,11 @@ public:
 	//   R"GLSL(...)GLSL" of GrainSplitGpu.cpp at 4c5091603 by name, FNV-1a 64 over the 18 constants in FullShaderFingerprint()'s
 	//   order with '\r' skipped; on the unchanged text it reproduces 0xb91bc301c48fd99f (the script's control), then the one
 	//   line is replaced in STATS32_HEADER only (STATS_HEADER keeps its own s_y[AP * AP]).
-	//   -> 0xb711aaf290641f78 (bb3806055): REDUCE_BODY expanded the floatBitsToUint NaN/Inf check from s.x only to
-	//   s.x || s.y || s.z || s.w. FNV-1a 64 verified offline over the 18 GLSL constants in FullShaderFingerprint()'s order
-	//   with '\r' skipped (reproduces 0xcd4e101fb33022dc on ceb2bf2a6 and 0xb711aaf290641f78 on HEAD).
+	//   -> 0xb711aaf290641f78 (bb3806055 + deb404eda): REDUCE_BODY expanded the floatBitsToUint NaN/Inf check from s.x only
+	//   to all four channels (bb3806055), and deb404eda split the bitwise OR into separate per-component
+	//   (floatBitsToUint(s.*) & 0x7f800000u) == 0x7f800000u checks in both REDUCE_BODY and gs_reduce_part. FNV-1a 64
+	//   verified offline over the 18 GLSL constants in FullShaderFingerprint()'s order with '\r' skipped (reproduces
+	//   0xcd4e101fb33022dc on ceb2bf2a6 and 0xb711aaf290641f78 on HEAD).
 	//   Backing check (this test): the GPU product of the pinned text against GrainSplit::Compute (the untouched CPU law, doubles)
 	//   at the derived FP32 budget of CheckV3Bound, Full and Compact, block edges 16 / 17 / 32 at their lane scale and B = 32 at
 	//   scale 2.5. With the s_y sizing, B = 32 runs the Unit-5 32x32 STATS at scale 2 (the lane pairing, r1 = 6) and at scale 2.5
