@@ -296,24 +296,36 @@ struct LaneState {
 // could see new bytes under the old word. VP builds x64 only today; revisit before any ARM build.
 inline bool SlotBlocksCarried(const SlotSet& set, uint64_t seq)
 {
+    if (seq > kSlotSeqMask - set.Ring())
+        return true;
     const SlotWord w = set.WordFor(seq);
     const uint64_t mine = seq + set.Ring();
-    if (w.seq < mine)
+    if (w.seq != mine)
         return false;
-    if (w.seq > mine)
-        return w.state != SlotState::Empty;
     return w.state == SlotState::Claimed
         || w.state == SlotState::Writing
         || w.state == SlotState::Rejected
         || w.state == SlotState::RejectedLaneOwned
-        || w.state == SlotState::Abandoned
-        || w.state == SlotState::Released
-        || w.state == SlotState::ReleasedLaneOwned;
+        || w.state == SlotState::Abandoned;
+}
+
+inline bool SlotBlocksCarriedWrite(const SlotSet& set, uint64_t seq)
+{
+    if (seq > kSlotSeqMask - set.Ring())
+        return true;
+    const SlotWord w = set.WordFor(seq);
+    const uint64_t mine = seq + set.Ring();
+    if (w.seq != mine)
+        return false;
+    return w.state == SlotState::Writing
+        || w.state == SlotState::Rejected
+        || w.state == SlotState::RejectedLaneOwned
+        || w.state == SlotState::Abandoned;
 }
 
 inline bool PublishedSlotValid(const SlotSet& set, uint64_t seq,
                                const VpIndicator::Indicator* indicator = nullptr,
-                               VpIndicator::CounterMask readsMask = 0)
+                               VpIndicator::CounterMask readsMask = ~VpIndicator::CounterMask(0))
 {
     if (indicator != nullptr && indicator->HandedOver())
         return false;
@@ -321,10 +333,9 @@ inline bool PublishedSlotValid(const SlotSet& set, uint64_t seq,
     if (!v.present)
         return false;
     if (indicator != nullptr) {
-        if (indicator->HandedOver())
-            return false;
-        const VpIndicator::CounterMask mask = readsMask != 0 ? readsMask : v.reads;
-        if (!v.hasStamp || !VpIndicator::SameFor(v.honoured, indicator->StampOf(seq), mask))
+        const VpIndicator::Stamp cur = indicator->StampOf(seq);
+        const VpIndicator::CounterMask mask = readsMask != ~VpIndicator::CounterMask(0) ? readsMask : v.reads;
+        if (indicator->HandedOver() || !v.hasStamp || !VpIndicator::SameFor(v.honoured, cur, mask))
             return false;
     }
     return true;
@@ -333,7 +344,7 @@ inline bool PublishedSlotValid(const SlotSet& set, uint64_t seq,
 template <class Pass>
 inline PublishedRead ReadPublishedBytes(const SlotSet& set, const CpuBuffers& bufs, uint64_t seq, Pass&& pass,
                                         const VpIndicator::Indicator* indicator = nullptr,
-                                        VpIndicator::CounterMask readsMask = 0)
+                                        VpIndicator::CounterMask readsMask = ~VpIndicator::CounterMask(0))
 {
     if (indicator != nullptr && indicator->HandedOver())
         return PublishedRead::Recycled;
@@ -352,10 +363,9 @@ inline PublishedRead ReadPublishedBytes(const SlotSet& set, const CpuBuffers& bu
     // B6 M-1 / MED-4: verify the atomically snapshotted honoured stamp (read inside PublishedViewOf with zero
     // non-atomic header access) against Indicator::StampOf(seq) so unchanged-dims seeks never return stale bytes.
     if (indicator != nullptr) {
-        if (indicator->HandedOver())
-            return PublishedRead::Recycled;
-        const VpIndicator::CounterMask mask = readsMask != 0 ? readsMask : v0.reads;
-        if (!v0.hasStamp || !VpIndicator::SameFor(v0.honoured, indicator->StampOf(seq), mask))
+        const VpIndicator::Stamp cur = indicator->StampOf(seq);
+        const VpIndicator::CounterMask mask = readsMask != ~VpIndicator::CounterMask(0) ? readsMask : v0.reads;
+        if (indicator->HandedOver() || !v0.hasStamp || !VpIndicator::SameFor(v0.honoured, cur, mask))
             return PublishedRead::Recycled;
     }
     return PublishedRead::Copied;
@@ -374,7 +384,7 @@ inline PublishedRead ReadPublishedBytes(const LaneLease& lease, ProductId id, ui
         return PublishedRead::Absent;
     const Node* node = lease.table->NodeOf(id);
     return ReadPublishedBytes(*set, *lease.bytes, seq, std::forward<Pass>(pass),
-                              lease.indicator, node != nullptr ? node->reads : VpIndicator::CounterMask(0));
+                              lease.indicator, node != nullptr ? node->reads : ~VpIndicator::CounterMask(0));
 }
 
 // P1's engine half of frame `seq` (source `src`) from a lease of kP1HalfLuma: Engine8Half of the published half plane into

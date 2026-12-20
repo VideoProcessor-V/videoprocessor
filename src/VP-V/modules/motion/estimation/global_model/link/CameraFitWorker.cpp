@@ -883,7 +883,9 @@ namespace CameraLink
 		if (!source)
 			return count(&FitCounters::fieldNoStorage);
 		const VpSkeleton::LaneLease fl = source();
-		if (!fl.table || !fl.bytes || fl.generation != p7Lease.generation)
+		if (!fl.table || !fl.bytes || fl.generation != p7Lease.generation
+			|| (p7Lease.indicator != nullptr && p7Lease.indicator->HandedOver())
+			|| (fl.indicator != nullptr && fl.indicator->HandedOver()))
 			return count(&FitCounters::fieldNoStorage);   // no storage, or a rebuild between the two reads: the field is missing for this frame
 		VpSkeleton::SlotSet* fs = fl.table->Find(VpSkeleton::kCameraFitField);
 		if (!fs)
@@ -920,6 +922,13 @@ namespace CameraLink
 			}
 			return count(&FitCounters::fieldEncodeFailed);
 		}
+		if ((p7Lease.indicator != nullptr && p7Lease.indicator->HandedOver())
+			|| (fl.indicator != nullptr && fl.indicator->HandedOver()))
+		{
+			pins.Unpin();
+			fs->Abandon(ticket);
+			return count(&FitCounters::fieldClaimRefused);
+		}
 		hdr.honoured = honoured;   // the SAME stamp P7(seq) is published under: the pair is one record
 		fs->Publish(ticket);
 		pins.Unpin();
@@ -946,6 +955,12 @@ namespace CameraLink
 			return PublishOutcome::StaleP2;
 		}
 
+		if (lease.indicator != nullptr && lease.indicator->HandedOver())
+		{
+			if (c)
+				c->staleLane.fetch_add(1, std::memory_order_relaxed);
+			return PublishOutcome::StaleLane;
+		}
 		if (!countLate)
 		{
 			// AHEAD FIT on-time attempt (retried): the inputs are checked BEFORE the claim, because a claimed-then-abandoned slot can never
@@ -973,6 +988,14 @@ namespace CameraLink
 		}
 		// The stamp is read AFTER the pins (as the LaneRunner does): a late event is then either honoured here or seen by the seal.
 		hdr.honoured = m_env.stampOf ? m_env.stampOf(job.seq) : (lease.indicator ? lease.indicator->StampOf(job.seq) : job.stamp);
+		if (lease.indicator != nullptr && lease.indicator->HandedOver())
+		{
+			pins.Unpin();
+			set->Abandon(ticket);
+			if (c)
+				c->staleLane.fetch_add(1, std::memory_order_relaxed);
+			return PublishOutcome::StaleLane;
+		}
 		hdr.costUs = fit.record->costMicros > 0 ? static_cast<uint32_t>(fit.record->costMicros) : 0u;
 		uint8_t* bytes = m_env.slotBytes ? m_env.slotBytes(ticket.slot)
 			: (lease.bytes ? lease.bytes->Ring(static_cast<size_t>(ticket.slot)) : nullptr);
@@ -1003,11 +1026,28 @@ namespace CameraLink
 		}
 		// The pool entry is written BEFORE the publish (the seal can accept the instant it is Published) and erased if the
 		// publish turns out late, so a late record is never served.
+		if (lease.indicator != nullptr && lease.indicator->HandedOver())
+		{
+			pins.Unpin();
+			set->Abandon(ticket);
+			if (c)
+				c->staleLane.fetch_add(1, std::memory_order_relaxed);
+			return PublishOutcome::StaleLane;
+		}
 		m_env.pool->Put(job.seq, fit.record, ProvenanceOf(job.field.get()), m_env.aheadMode ? &hdr.honoured : nullptr, !countLate);
 		// CP-A1-D4-CAMLABEL-FIELDCOPY: the fit field goes into its declared product BEFORE P7 is published (P8 needs the pair and compares the
 		// two stamps). A field that could not be published leaves that product missing for the frame: P8 produces no labels (its blocked /
 		// declined counts); P7 itself stays valid for its own readers. A P7 publish that then turns out late leaves an unused field slot.
 		PublishFitField(lease, countLate, job, hdr.honoured);
+		if (lease.indicator != nullptr && lease.indicator->HandedOver())
+		{
+			pins.Unpin();
+			set->Abandon(ticket);
+			m_env.pool->Erase(job.seq);
+			if (c)
+				c->staleLane.fetch_add(1, std::memory_order_relaxed);
+			return PublishOutcome::StaleLane;
+		}
 		const VpSkeleton::PublishResult pr = set->Publish(ticket);
 		pins.Unpin();
 		if (pr != VpSkeleton::PublishResult::Published)

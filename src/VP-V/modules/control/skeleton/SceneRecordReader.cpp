@@ -73,13 +73,14 @@ namespace VpSkeleton
 									if (lease.indicator == nullptr)
 										return true;
 									const VpSkeleton::Node* node = lease.table->NodeOf(VpSkeleton::kP4SourceStats);
-									const VpIndicator::CounterMask mask = (node != nullptr && node->reads != 0)
-										? node->reads
-										: (ri.header != nullptr ? ri.header->reads : VpIndicator::CounterMask(0));
-									if (ri.header != nullptr
-										&& !lease.indicator->HandedOver()
-										&& VpIndicator::SameFor(ri.header->honoured, lease.indicator->StampOf(s), mask))
-										return true;
+									if (ri.header != nullptr)
+									{
+										const VpIndicator::CounterMask mask = node != nullptr ? node->reads : ri.header->reads;
+										const VpIndicator::Stamp cur = lease.indicator->StampOf(s);
+										if (!lease.indicator->HandedOver()
+											&& VpIndicator::SameFor(ri.header->honoured, cur, mask))
+											return true;
+									}
 								}
 							}
 						}

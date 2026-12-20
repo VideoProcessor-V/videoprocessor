@@ -3978,13 +3978,13 @@ namespace Vpv
 						if (const VpSkeleton::SlotSet* s4 = ls->table->Find(VpSkeleton::kP4SourceStats))
 						{
 							const VpSkeleton::Node* n4 = ls->table->NodeOf(VpSkeleton::kP4SourceStats);
-							if (VpSkeleton::PublishedSlotValid(*s4, targetSeq, ind, n4 ? n4->reads : VpIndicator::CounterMask(0)))
+							if (VpSkeleton::PublishedSlotValid(*s4, targetSeq, ind, n4 ? n4->reads : ~VpIndicator::CounterMask(0)))
 								return true;
 						}
 						if (const VpSkeleton::SlotSet* s1 = ls->table->Find(VpSkeleton::kP1HalfLuma))
 						{
 							const VpSkeleton::Node* n1 = ls->table->NodeOf(VpSkeleton::kP1HalfLuma);
-							if (VpSkeleton::PublishedSlotValid(*s1, targetSeq, ind, n1 ? n1->reads : VpIndicator::CounterMask(0)))
+							if (VpSkeleton::PublishedSlotValid(*s1, targetSeq, ind, n1 ? n1->reads : ~VpIndicator::CounterMask(0)))
 								return true;
 						}
 					}
@@ -4537,13 +4537,13 @@ namespace Vpv
 						if (const VpSkeleton::SlotSet* s4 = ls->table->Find(VpSkeleton::kP4SourceStats))
 						{
 							const VpSkeleton::Node* n4 = ls->table->NodeOf(VpSkeleton::kP4SourceStats);
-							if (VpSkeleton::PublishedSlotValid(*s4, seq, ind, n4 ? n4->reads : VpIndicator::CounterMask(0)))
+							if (VpSkeleton::PublishedSlotValid(*s4, seq, ind, n4 ? n4->reads : ~VpIndicator::CounterMask(0)))
 								return true;
 						}
 						if (const VpSkeleton::SlotSet* s1 = ls->table->Find(VpSkeleton::kP1HalfLuma))
 						{
 							const VpSkeleton::Node* n1 = ls->table->NodeOf(VpSkeleton::kP1HalfLuma);
-							if (VpSkeleton::PublishedSlotValid(*s1, seq, ind, n1 ? n1->reads : VpIndicator::CounterMask(0)))
+							if (VpSkeleton::PublishedSlotValid(*s1, seq, ind, n1 ? n1->reads : ~VpIndicator::CounterMask(0)))
 								return true;
 						}
 					}

@@ -495,8 +495,12 @@ namespace CameraLink
 		// Re-check at the seal: the stamp honoured at the publish against the frame's stamp now (a resync after the publish rejects it).
 		const std::shared_ptr<CameraFitWorker> worker = WorkerShared();
 		VpIndicator::Indicator* ind = l.indicator ? l.indicator : (worker ? worker->Lease().indicator : nullptr);
-		if (sealed && have && e.haveHonoured && ind && (ind->HandedOver() || !VpIndicator::SameFor(e.honoured, ind->StampOf(seq), kP7StampMask)))
-			sealed = false;
+		if (sealed && have && e.haveHonoured && ind)
+		{
+			const VpIndicator::Stamp cur = ind->StampOf(seq);
+			if (ind->HandedOver() || !VpIndicator::SameFor(e.honoured, cur, kP7StampMask))
+				sealed = false;
+		}
 		if (sealed && have && P2Stale(e))
 		{
 			sealed = false;   // G-A3 at the seal: the P2 epoch moved since FlowOf served the pair
@@ -1006,10 +1010,14 @@ namespace CameraLink
 			// AHEAD FIT re-check at consumption: the stamp honoured at the publish must still be the frame's stamp in the Indicator of the
 			// lane it was published into (a resync after the publish rejects the record here too; counted, shown in the ahead status line).
 			const VpSkeleton::LaneLease l = e.onTime && m_onTimeSource ? m_onTimeSource() : worker->Lease();
-			if (l.indicator && (l.indicator->HandedOver() || !VpIndicator::SameFor(e.honoured, l.indicator->StampOf(seq), kP7StampMask)))
+			if (l.indicator)
 			{
-				m_counters.staleAtUse.fetch_add(1, std::memory_order_relaxed);
-				return nullptr;
+				const VpIndicator::Stamp cur = l.indicator->StampOf(seq);
+				if (l.indicator->HandedOver() || !VpIndicator::SameFor(e.honoured, cur, kP7StampMask))
+				{
+					m_counters.staleAtUse.fetch_add(1, std::memory_order_relaxed);
+					return nullptr;
+				}
 			}
 		}
 		return e.record;
@@ -1096,8 +1104,13 @@ namespace CameraLink
 			return false;
 		out.present = true;
 		out.sealedAccepted = v0.state == VpSkeleton::SlotState::Sealed;
-		out.stampHonoured = !lease.indicator
-			|| (!lease.indicator->HandedOver() && VpIndicator::SameFor(v0.honoured, lease.indicator->StampOf(seq), kP7StampMask));
+		bool stampHonoured = true;
+		if (lease.indicator != nullptr)
+		{
+			const VpIndicator::Stamp cur = lease.indicator->StampOf(seq);
+			stampHonoured = !lease.indicator->HandedOver() && VpIndicator::SameFor(v0.honoured, cur, kP7StampMask);
+		}
+		out.stampHonoured = stampHonoured;
 		out.rec = std::move(rec);
 		out.id.seq = seq;
 		out.id.honoured = v0.honoured;

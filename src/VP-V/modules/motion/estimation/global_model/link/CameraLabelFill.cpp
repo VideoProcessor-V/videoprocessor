@@ -190,7 +190,10 @@ namespace CameraLink
 			plBridge.table != lease.table || flBridge.table != lease.table ||
 			!plBridge.bytes || !flBridge.bytes ||
 			!plOn.table || !flOn.table || plOn.table == lease.table ||
-			!plOn.bytes || !flOn.bytes || plOn.generation != flOn.generation)
+			!plOn.bytes || !flOn.bytes || plOn.generation != flOn.generation ||
+			(lease.indicator != nullptr && lease.indicator->HandedOver()) ||
+			(plOn.indicator != nullptr && plOn.indicator->HandedOver()) ||
+			(flOn.indicator != nullptr && flOn.indicator->HandedOver()))
 			return false;
 		VpSkeleton::SlotSet* p7On = plOn.table->Find(VpSkeleton::kP7CameraFit);
 		VpSkeleton::SlotSet* pfOn = flOn.table->Find(VpSkeleton::kCameraFitField);
@@ -210,6 +213,10 @@ namespace CameraLink
 		if (lease.indicator && lease.indicator->HandedOver())
 			return false;
 		const VpIndicator::Stamp stamp = lease.indicator ? lease.indicator->StampOf(seq) : r7.header->honoured;
+		if ((lease.indicator != nullptr && lease.indicator->HandedOver()) ||
+			(plOn.indicator != nullptr && plOn.indicator->HandedOver()) ||
+			(flOn.indicator != nullptr && flOn.indicator->HandedOver()))
+			return false;
 		auto mirrorOne = [&](VpSkeleton::SlotSet* dstSet, VpSkeleton::ProductId pid,
 			VpSkeleton::CpuBuffers* srcBuf, VpSkeleton::CpuBuffers* dstBuf,
 			const VpSkeleton::ReadInfo& rSrc, VpSkeleton::SlotSet* srcSet) -> bool
@@ -245,6 +252,14 @@ namespace CameraLink
 			std::memcpy(dstPtr, srcPtr, copyBytes);
 			const VpSkeleton::ReadInfo rCheck = srcSet->Read(seq, true);
 			if (rCheck.kind != VpSkeleton::ReadInfo::Ring || rCheck.index != rSrc.index || !FitFieldMatchesP7(plOn, seq))
+			{
+				pinsLocal.Unpin();
+				dstSet->Abandon(ticket);
+				return false;
+			}
+			if ((lease.indicator != nullptr && lease.indicator->HandedOver()) ||
+				(plOn.indicator != nullptr && plOn.indicator->HandedOver()) ||
+				(flOn.indicator != nullptr && flOn.indicator->HandedOver()))
 			{
 				pinsLocal.Unpin();
 				dstSet->Abandon(ticket);
@@ -490,10 +505,16 @@ namespace CameraLink
 		if (r.kind == VpSkeleton::ReadInfo::None && m_allowPublishedBridge)
 		{
 			const VpSkeleton::ReadInfo pub = p8->Read(seq, /*allowPublished=*/true);
-			if (pub.kind == VpSkeleton::ReadInfo::Ring && pub.header != nullptr &&
-				(!m_lease.indicator || (!m_lease.indicator->HandedOver() && VpIndicator::SameFor(pub.header->honoured, m_lease.indicator->StampOf(seq), kP7StampMask))))
+			if (pub.kind == VpSkeleton::ReadInfo::Ring && pub.header != nullptr)
 			{
-				r = pub;
+				bool stampOk = true;
+				if (m_lease.indicator != nullptr)
+				{
+					const VpIndicator::Stamp cur = m_lease.indicator->StampOf(seq);
+					stampOk = !m_lease.indicator->HandedOver() && VpIndicator::SameFor(pub.header->honoured, cur, kP7StampMask);
+				}
+				if (stampOk)
+					r = pub;
 			}
 		}
 		LabelTarget t;

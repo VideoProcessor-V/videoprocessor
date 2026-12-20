@@ -271,6 +271,8 @@ public:
     // otherwise registers `seq` in ownerFormActiveSeqs so PrepareJob defers until EndOwnerForm completes.
     OwnerFormClaim BeginOwnerFormOrTakeOver(ProductId id, uint64_t seq)
     {
+        if (indicator_ != nullptr && indicator_->HandedOver())
+            return OwnerFormClaim::InFlightFailed;
         State* sp = StateOf(id);
         if (!sp || !sp->producer || !sp->node || sp->node->backend != Backend::Cpu)
             return OwnerFormClaim::Proceed;
@@ -279,21 +281,41 @@ public:
         std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
         const Phase p = st.phase.load(std::memory_order_acquire);
         if ((p == Phase::Running || p == Phase::Completing) && st.seq == seq) {
+            bool stampFresh = true;
+            if (indicator_ != nullptr) {
+                const VpIndicator::Stamp cur = indicator_->StampOf(seq);
+                if (indicator_->HandedOver())
+                    return OwnerFormClaim::InFlightFailed;
+                stampFresh = VpIndicator::SameFor(st.set->LaneHeader(st.ticket).honoured, cur, st.node->reads);
+            }
+            if (!stampFresh) {
+                if (p == Phase::Running) {
+                    st.producer->Cancel(st.job);
+                    st.counters.cancelled.fetch_add(1, std::memory_order_relaxed);
+                }
+                st.phase.store(Phase::Abandoning, std::memory_order_release);
+                st.activeSeq.store(~uint64_t(0), std::memory_order_release);
+                AbandonJobLocked(st, &droppedSrc);
+                st.ownerFormActiveSeqs.push_back(seq);
+                return OwnerFormClaim::Proceed;
+            }
             const StepOutcome res = TakeOverLocked(st, &droppedSrc);
             if (res == StepOutcome::Published)
                 return OwnerFormClaim::TookOverPublished;
-            if (res == StepOutcome::WaitingDevice)
-                return OwnerFormClaim::InFlightFailed;
+            st.ownerFormActiveSeqs.push_back(seq);
+            return OwnerFormClaim::Proceed;
         }
         st.ownerFormActiveSeqs.push_back(seq);
         return OwnerFormClaim::Proceed;
     }
 
     // Render thread: release one active owner-form registration for `seq`, recording completion on success.
-    void EndOwnerForm(ProductId id, uint64_t seq, bool succeeded)
+    void EndOwnerForm(ProductId id, uint64_t seq, bool succeeded,
+                      const VpIndicator::Stamp& honoured = VpIndicator::Stamp(),
+                      VpIndicator::CounterMask mask = 0)
     {
         State* sp = StateOf(id);
-        if (!sp || !sp->node || sp->node->backend != Backend::Cpu)
+        if (!sp || !sp->producer || !sp->node || sp->node->backend != Backend::Cpu)
             return;
         State& st = *sp;
         std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
@@ -304,7 +326,7 @@ public:
             }
         }
         if (succeeded)
-            RecordOwnerFormDoneLocked(st, seq);
+            RecordOwnerFormDoneLocked(st, seq, honoured, mask);
     }
 
     // Called from SlotSet::Seal via SlotTable::Resolve's onCpuWriting hook when a Backend::Cpu slot
@@ -419,8 +441,15 @@ private:
         uint64_t costUs = 0;
         ChainOrder chain;         // ordered-chain products: the last published frame
         // Protected strictly by cpuChunkMutex: serialises ComputeCpuOwnerForm vs PrepareJob.
+        static constexpr size_t kOwnerFormDoneCap = SlotSet::kRenderMadeMarks;
+        struct OwnerFormDone {
+            uint64_t seq = ~uint64_t(0);
+            VpIndicator::Stamp honoured;
+            VpIndicator::CounterMask mask = 0;
+            bool valid = false;
+        };
         std::vector<uint64_t> ownerFormActiveSeqs;
-        std::array<uint64_t, 16> ownerFormDoneSeqs{};
+        std::array<OwnerFormDone, kOwnerFormDoneCap> ownerFormDoneSeqs{};
         size_t ownerFormDoneCount = 0;
         size_t ownerFormDoneHead = 0;
     };
@@ -433,19 +462,33 @@ private:
         return false;
     }
 
-    static bool HasOwnerFormDoneLocked(const State& st, uint64_t seq)
+    static bool FindOwnerFormDoneLocked(const State& st, uint64_t seq, State::OwnerFormDone* out)
     {
-        for (size_t i = 0; i < st.ownerFormDoneCount; ++i)
-            if (st.ownerFormDoneSeqs[i] == seq)
+        for (size_t i = 0; i < st.ownerFormDoneCount; ++i) {
+            if (st.ownerFormDoneSeqs[i].valid && st.ownerFormDoneSeqs[i].seq == seq) {
+                if (out)
+                    *out = st.ownerFormDoneSeqs[i];
                 return true;
+            }
+        }
         return false;
     }
 
-    static void RecordOwnerFormDoneLocked(State& st, uint64_t seq)
+    static void RecordOwnerFormDoneLocked(State& st, uint64_t seq,
+                                          const VpIndicator::Stamp& honoured, VpIndicator::CounterMask mask)
     {
-        if (HasOwnerFormDoneLocked(st, seq))
-            return;
-        st.ownerFormDoneSeqs[st.ownerFormDoneHead] = seq;
+        State::OwnerFormDone e;
+        e.seq = seq;
+        e.honoured = honoured;
+        e.mask = mask;
+        e.valid = true;
+        for (size_t i = 0; i < st.ownerFormDoneCount; ++i) {
+            if (st.ownerFormDoneSeqs[i].valid && st.ownerFormDoneSeqs[i].seq == seq) {
+                st.ownerFormDoneSeqs[i] = e;
+                return;
+            }
+        }
+        st.ownerFormDoneSeqs[st.ownerFormDoneHead] = e;
         st.ownerFormDoneHead = (st.ownerFormDoneHead + 1u) % st.ownerFormDoneSeqs.size();
         if (st.ownerFormDoneCount < st.ownerFormDoneSeqs.size())
             ++st.ownerFormDoneCount;
@@ -666,23 +709,35 @@ private:
                 *out = StepOutcome::WaitingSlot;
                 return false;
             }
-            if (st.node->backend == Backend::Cpu && HasOwnerFormDoneLocked(st, st.seq)) {
-                if (!st.laned.load(std::memory_order_acquire)
-                    || DiscontinuityMoved(st.seq)
-                    || (indicator_ && indicator_->HasSealed() && st.seq + st.node->sealLag <= indicator_->LastSealed())
-                    || !st.set->LaneContinue(st.ticket)) {
+            State::OwnerFormDone done;
+            if (st.node->backend == Backend::Cpu && FindOwnerFormDoneLocked(st, st.seq, &done)) {
+                bool doneFresh = true;
+                if (indicator_ != nullptr) {
+                    const VpIndicator::Stamp cur = indicator_->StampOf(st.seq);
+                    if (indicator_->HandedOver()) {
+                        st.phase.store(Phase::Abandoning, std::memory_order_release);
+                        return true;
+                    }
+                    doneFresh = !done.honoured.ancient && VpIndicator::SameFor(done.honoured, cur, done.mask);
+                }
+                if (doneFresh) {
+                    if (!st.laned.load(std::memory_order_acquire)
+                        || DiscontinuityMoved(st.seq)
+                        || (indicator_ && indicator_->HasSealed() && st.seq + st.node->sealLag <= indicator_->LastSealed())
+                        || !st.set->LaneContinue(st.ticket)) {
+                        st.phase.store(Phase::Abandoning, std::memory_order_release);
+                        return true;
+                    }
+                    if (carriedAdopt_ && job.out != nullptr && job.outBytes != 0
+                        && carriedAdopt_(st.node->id, st.seq, job.out, job.outBytes)) {
+                        st.counters.workerAdopted.fetch_add(1, std::memory_order_relaxed);
+                        st.activeSeq.store(st.seq, std::memory_order_release);
+                        st.phase.store(Phase::Completing, std::memory_order_release);
+                        return true;
+                    }
                     st.phase.store(Phase::Abandoning, std::memory_order_release);
                     return true;
                 }
-                if (carriedAdopt_ && job.out != nullptr && job.outBytes != 0
-                    && carriedAdopt_(st.node->id, st.seq, job.out, job.outBytes)) {
-                    st.counters.workerAdopted.fetch_add(1, std::memory_order_relaxed);
-                    st.activeSeq.store(st.seq, std::memory_order_release);
-                    st.phase.store(Phase::Completing, std::memory_order_release);
-                    return true;
-                }
-                st.phase.store(Phase::Abandoning, std::memory_order_release);
-                return true;
             }
             if (!st.laned.load(std::memory_order_acquire)
                 || DiscontinuityMoved(st.seq)
@@ -827,10 +882,12 @@ private:
 
     bool DiscontinuityMoved(uint64_t seq, const VpIndicator::Stamp* stampOpt = nullptr) const
     {
-        if (discontinuityMask_ == 0u || indicator_ == nullptr || builtStamp_.era == 0u)
+        if (indicator_ == nullptr)
             return false;
         if (indicator_->HandedOver())
             return true;
+        if (discontinuityMask_ == 0u || builtStamp_.era == 0u)
+            return false;
         const VpIndicator::Stamp cur = stampOpt != nullptr ? *stampOpt : indicator_->StampOf(seq);
         return !SameDiscontinuityStamp(builtStamp_, cur, discontinuityMask_);
     }

@@ -152,6 +152,8 @@ inline void BindLaneToMemo(AnalysisLane& lane, SkeletonMemo& memo, LaneGpuHandle
             && (lease.indicator == nullptr || !lease.indicator->HandedOver())
             && carried->Copy(id, seq, lease.bytes->Bytes(), copy, lease.indicator))
             return LaneSlotSource::State::Present;
+        if (lease.indicator != nullptr && lease.indicator->HandedOver())
+            return LaneSlotSource::State::Pending;
         if (pr == PublishedRead::Recycled)
             return LaneSlotSource::State::Released;
         if (set != nullptr) {

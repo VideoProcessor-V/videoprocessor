@@ -3250,7 +3250,7 @@ namespace MotionAhead
 		if (!set || !set->LaneGranted())
 			return false;
 		const VpSkeleton::Node* const p1Node = lease.table->NodeOf(VpSkeleton::kP1HalfLuma);
-		const VpIndicator::CounterMask p1Reads = p1Node ? p1Node->reads : VpIndicator::CounterMask(0);
+		const VpIndicator::CounterMask p1Reads = p1Node ? p1Node->reads : ~VpIndicator::CounterMask(0);
 		if (VpSkeleton::PublishedSlotValid(*set, seq, lease.indicator, p1Reads))
 			return true;
 		if (lease.indicator != nullptr && lease.indicator->HandedOver())
@@ -3292,9 +3292,11 @@ namespace MotionAhead
 		if (!set || !set->LaneGranted())
 			return false;
 		const VpSkeleton::Node* const p1Node = lease.table->NodeOf(VpSkeleton::kP1HalfLuma);
-		const VpIndicator::CounterMask p1Reads = p1Node ? p1Node->reads : VpIndicator::CounterMask(0);
+		const VpIndicator::CounterMask p1Reads = p1Node ? p1Node->reads : ~VpIndicator::CounterMask(0);
 		if (VpSkeleton::PublishedSlotValid(*set, seq, lease.indicator, p1Reads))
 			return true;
+		if (lease.indicator != nullptr && lease.indicator->HandedOver())
+			return false;
 		const VpSkeleton::SlotWord w = set->WordFor(seq);
 		const uint64_t mine = seq + set->Ring();
 		if (w.seq > mine)
@@ -3434,7 +3436,7 @@ namespace MotionAhead
 			else
 			{
 				const VpSkeleton::Node* const p1Node = lease.table->NodeOf(VpSkeleton::kP1HalfLuma);
-				const VpIndicator::CounterMask p1Reads = p1Node ? p1Node->reads : VpIndicator::CounterMask(0);
+				const VpIndicator::CounterMask p1Reads = p1Node ? p1Node->reads : ~VpIndicator::CounterMask(0);
 				const bool slotValid = VpSkeleton::PublishedSlotValid(*set, seq, lease.indicator, p1Reads);
 				if (lease.indicator != nullptr && lease.indicator->HandedOver())
 				{
@@ -3461,6 +3463,7 @@ namespace MotionAhead
 				const VpSkeleton::SlotState st = (w.seq == mine) ? w.state : VpSkeleton::SlotState::Empty;
 				laneWillNotPublish =
 					w.seq > mine ||
+					VpSkeleton::HasContent(st) ||
 					st == VpSkeleton::SlotState::Abandoned ||
 					st == VpSkeleton::SlotState::Rejected ||
 					st == VpSkeleton::SlotState::RejectedLaneOwned ||
