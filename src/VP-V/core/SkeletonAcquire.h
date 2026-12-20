@@ -617,14 +617,18 @@ public:
             return false;
         std::lock_guard<std::mutex> g(mutex_);
         bool found = false;
-        ForEachMergedOwnerLocked([this, &found](uint32_t, const OwnerFill& f) {
-            if (!found && f.aheadDepth > 0 && (!f.aheadActive || f.aheadActive(host_)))
+        auto active = [this](const OwnerFill& f) {
+            return f.aheadDepth > 0 && (!f.aheadActive || f.aheadActive(host_));
+        };
+        ForEachMergedOwnerWithBypassLocked([&found, &active](uint32_t, const OwnerFill& f, const OwnerFill* bypass) {
+            if (!found && (active(f) || (bypass != nullptr && active(*bypass))))
                 found = true;
         });
         return found;
     }
-    // The kAheadNeed term's input: every registered fill (lane fill shadowing a module's) declaring an ahead depth > 0, ordered
-    // by owner key. Empty = no consumer (aheadCompute stays 0 / NoConsumer upstream).
+    // The kAheadNeed term's input: every registered fill (lane fill shadowing a module's, except off-thread bypass fills
+    // from owners_ which remain visible) declaring an ahead depth > 0, ordered by owner key. Empty = no consumer
+    // (aheadCompute stays 0 / NoConsumer upstream).
     std::vector<AheadDemand> ActiveAheadDemands() const;
     // Read-only admission probe matching CheckAheadAdmittedLocked (mutates zero counters and zero lastCause_ entries).
     bool WouldAdmitAhead(ProductId id, uint64_t seq, const VariantKey& v = VariantKey()) const;
@@ -862,9 +866,14 @@ private:
         }
     };
     const OwnerFill* OwnerLocked(uint32_t k, const VariantKey& v = VariantKey()) const;
-    // COR-11: zero-alloc two-pointer merge over sorted owners_ and laneOwners_ in ascending key order; laneOwners_ shadows owners_. Caller holds mutex_.
+    static bool IsOffThreadBypass(const OwnerFill& f)
+    {
+        return static_cast<bool>(f.fill) && !f.renderThreadOnly && static_cast<bool>(f.canFillOffThread);
+    }
+    // COR-11: zero-alloc two-pointer merge over sorted owners_ and laneOwners_ in ascending key order;
+    // laneOwners_ shadows owners_ except off-thread bypass fills (passed as the third arg). Caller holds mutex_.
     template <class Fn>
-    void ForEachMergedOwnerLocked(Fn&& fn) const
+    void ForEachMergedOwnerWithBypassLocked(Fn&& fn) const
     {
         auto o = owners_.begin();
         auto l = laneOwners_.begin();
@@ -872,23 +881,23 @@ private:
         const auto lEnd = laneOwners_.end();
         while (o != oEnd && l != lEnd) {
             if (o->first < l->first) {
-                fn(o->first, o->second);
+                fn(o->first, o->second, static_cast<const OwnerFill*>(nullptr));
                 ++o;
             } else if (l->first < o->first) {
-                fn(l->first, l->second);
+                fn(l->first, l->second, static_cast<const OwnerFill*>(nullptr));
                 ++l;
             } else {
-                fn(l->first, l->second);
+                fn(l->first, l->second, IsOffThreadBypass(o->second) ? &o->second : static_cast<const OwnerFill*>(nullptr));
                 ++o;
                 ++l;
             }
         }
         for (; o != oEnd; ++o)
-            fn(o->first, o->second);
+            fn(o->first, o->second, static_cast<const OwnerFill*>(nullptr));
         for (; l != lEnd; ++l)
-            fn(l->first, l->second);
+            fn(l->first, l->second, static_cast<const OwnerFill*>(nullptr));
         for (const auto& vo : variantOwners_)
-            fn(vo.first.baseKey, vo.second);
+            fn(vo.first.baseKey, vo.second, static_cast<const OwnerFill*>(nullptr));
     }
     bool OnRenderThreadLocked() const
     {

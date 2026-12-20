@@ -1510,7 +1510,9 @@ if (b.x < blocks.x && b.y < blocks.y) {
     // aperture edges (motion along that axis exceeding consistency while the backward vector cancels
     // that axis within consistency) to be verified reciprocally against to_half/from_half. Require
     // eBack_ < g.z when g.z > tolerance. fLen2_ >= 4.0: |f| >= 2.0 half-res px (4.0 full-res px)
-    // minimum displacement for reciprocal edge verification.
+    // minimum displacement for reciprocal edge verification. Also run when 16x16 consistent already
+    // holds but !good (e.g. NVOF 4x4 fbWeight == 0) while photoGood_ passed, using the same
+    // reciprocal photometric proof (eBack_ <= tolerance && (!bwdBad_ || eBack_ < g.z) && eZero_ > tolerance).
     bool gFinite_ = ((floatBitsToUint(g.x) & 0x7f800000u) != 0x7f800000u) &&
                     ((floatBitsToUint(g.y) & 0x7f800000u) != 0x7f800000u) &&
                     ((floatBitsToUint(g.z) & 0x7f800000u) != 0x7f800000u);
@@ -1523,7 +1525,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
     bool bwdApertureX_ = abs(f.x) > consistency && abs(g.x + f.x) <= consistency;
     bool bwdApertureY_ = abs(f.y) > consistency && abs(g.y + f.y) <= consistency;
     bool bwdApertureOrBad_ = bwdBad_ || (gLen2Finite_ && gLen2_ < consistency * consistency) || bwdApertureX_ || bwdApertureY_;
-    if (!consistent && photoGood_ && fFinite_ && gFinite_ && fLen2Finite_ && btInBounds_ && fLen2_ >= 4.0 && bwdApertureOrBad_) {
+    if ((!consistent || !good) && photoGood_ && fFinite_ && gFinite_ && fLen2Finite_ && btInBounds_ && fLen2_ >= 4.0 && (consistent || bwdApertureOrBad_)) {
         ivec2 fhSize_ = textureSize(from_half, 0);
         ivec2 thSize_ = textureSize(to_half, 0);
         if (fhSize_.x > 0 && fhSize_.y > 0 && thSize_.x > 0 && thSize_.y > 0) {

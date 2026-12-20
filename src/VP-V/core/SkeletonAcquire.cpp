@@ -356,7 +356,7 @@ void SkeletonMemo::FillAheadNeedLocked(AheadNeed& n, const QueueWindow& w, Queue
         n.budgetFed = true;
     }
     uint16_t back = n.window.back > keepFrames_ ? n.window.back : uint16_t(keepFrames_);
-    ForEachMergedOwnerLocked([&](uint32_t ownerKey, const OwnerFill& f) {
+    ForEachMergedOwnerWithBypassLocked([&](uint32_t ownerKey, const OwnerFill& f, const OwnerFill* bypass) {
         const bool gpu = (ownerKey & 1u) != 0u;
         if (gpu && f.view && !f.hybridViewOrOwned)
             return;   // 0 bytes
@@ -379,14 +379,22 @@ void SkeletonMemo::FillAheadNeedLocked(AheadNeed& n, const QueueWindow& w, Queue
             c.measured = measured != 0;
             if (f.DeclaredHistory() > back)
                 back = f.DeclaredHistory();
+            if (bypass != nullptr && bypass->DeclaredHistory() > back)
+                back = bypass->DeclaredHistory();
         } else {
             if (gpuOnly || measured == 0)
                 return;   // a CPU fill costs no VRAM; one that never ran costs nothing known yet
             c.measured = true;
         }
-        c.cls = f.jobClass;
-        const bool activeAhead = !f.aheadActive || f.aheadActive(host_);
-        c.declaredDepth = activeAhead ? f.aheadDepth : 0;
+        const uint16_t primaryDepth = (f.aheadDepth > 0 && (!f.aheadActive || f.aheadActive(host_))) ? f.aheadDepth : uint16_t(0);
+        const uint16_t bypassDepth = (bypass != nullptr && bypass->aheadDepth > 0 && (!bypass->aheadActive || bypass->aheadActive(host_))) ? bypass->aheadDepth : uint16_t(0);
+        if (bypassDepth > primaryDepth) {
+            c.cls = bypass->jobClass;
+            c.declaredDepth = bypassDepth;
+        } else {
+            c.cls = f.jobClass;
+            c.declaredDepth = primaryDepth;
+        }
         n.costs.push_back(c);
     });
     if (gpuOnly)
@@ -397,9 +405,11 @@ uint16_t SkeletonMemo::DeclaredFillHistory() const
 {
     std::lock_guard<std::mutex> g(mutex_);
     uint16_t h = 0;
-    ForEachMergedOwnerLocked([&h](uint32_t, const OwnerFill& f) {
+    ForEachMergedOwnerWithBypassLocked([&h](uint32_t, const OwnerFill& f, const OwnerFill* bypass) {
         if (f.DeclaredHistory() > h)
             h = f.DeclaredHistory();
+        if (bypass != nullptr && bypass->DeclaredHistory() > h)
+            h = bypass->DeclaredHistory();
     });
     return h;
 }
@@ -408,17 +418,26 @@ std::vector<SkeletonMemo::AheadDemand> SkeletonMemo::ActiveAheadDemands() const
 {
     std::lock_guard<std::mutex> g(mutex_);
     std::vector<AheadDemand> out;
-    ForEachMergedOwnerLocked([this, &out](uint32_t ownerKey, const OwnerFill& f) {
+    auto effectiveDepth = [this](const OwnerFill& f) -> uint16_t {
         if (f.aheadDepth == 0)
-            return;
+            return 0;
         if (f.aheadActive && !f.aheadActive(host_))
+            return 0;
+        return f.aheadAsked > f.aheadDepth ? f.aheadAsked : f.aheadDepth;
+    };
+    ForEachMergedOwnerWithBypassLocked([&out, &effectiveDepth](uint32_t ownerKey, const OwnerFill& f, const OwnerFill* bypass) {
+        const uint16_t primaryDepth = effectiveDepth(f);
+        const uint16_t bypassDepth = bypass != nullptr ? effectiveDepth(*bypass) : uint16_t(0);
+        if (primaryDepth == 0 && bypassDepth == 0)
             return;
+        const bool useBypass = bypassDepth > primaryDepth;
+        const OwnerFill& winner = useBypass ? *bypass : f;
         AheadDemand d;
         d.id = uint16_t(ownerKey >> 1);
         d.form = (ownerKey & 1u) != 0u ? uint8_t(1) : uint8_t(0);
-        d.depth = f.aheadAsked > f.aheadDepth ? f.aheadAsked : f.aheadDepth;
-        d.cls = f.jobClass;
-        d.by = f.aheadBy;
+        d.depth = useBypass ? bypassDepth : primaryDepth;
+        d.cls = winner.jobClass;
+        d.by = winner.aheadBy;
         out.push_back(d);
     });
     return out;
@@ -1386,13 +1405,18 @@ void SkeletonMemo::RefreshHasAheadDemandsLocked()
 {
     bool uncond = false;
     bool cond = false;
-    ForEachMergedOwnerLocked([&uncond, &cond](uint32_t, const OwnerFill& f) {
+    auto note = [&uncond, &cond](const OwnerFill& f) {
         if (f.aheadDepth == 0)
             return;
         if (f.aheadActive)
             cond = true;
         else
             uncond = true;
+    };
+    ForEachMergedOwnerWithBypassLocked([&note](uint32_t, const OwnerFill& f, const OwnerFill* bypass) {
+        note(f);
+        if (bypass != nullptr)
+            note(*bypass);
     });
     hasAheadDemands_.store(uncond, std::memory_order_release);
     hasConditionalAhead_.store(cond, std::memory_order_release);

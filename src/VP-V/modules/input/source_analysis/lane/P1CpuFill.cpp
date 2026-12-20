@@ -183,6 +183,17 @@ namespace Vpv
 					SyncRegistration(demand);
 				}
 
+				bool HasActiveDemand(const void* host) const
+				{
+					if (host == nullptr || shutdown_.load(std::memory_order_acquire))
+						return false;
+					std::lock_guard<std::mutex> lock(mutex_);
+					for (const HostEntry& h : hosts_)
+						if (h.host == host)
+							return h.Active();
+					return false;
+				}
+
 				bool HasSource(const void* host, uint64_t seq) const
 				{
 					if (host == nullptr || seq == 0 || shutdown_.load(std::memory_order_acquire))
@@ -278,6 +289,17 @@ namespace Vpv
 					fill.aheadDepth = aheadDepth;
 					fill.aheadBy = aheadDepth > 0 ? "motion_ahead" : nullptr;
 					std::weak_ptr<P1CpuState> weakSelf = shared_from_this();
+					if (aheadDepth > 0)
+					{
+						fill.aheadActive = [weakSelf](const void* host) -> bool {
+							if (host == nullptr || Hub::ExtensionHub::Instance().OriginalPathway(host))
+								return false;
+							const std::shared_ptr<P1CpuState> self = weakSelf.lock();
+							if (!self)
+								return false;
+							return self->HasActiveDemand(host);
+						};
+					}
 					fill.canFillOffThread = [weakSelf](const void* host, uint64_t seq) -> bool {
 						if (host == nullptr || seq == 0 || Hub::ExtensionHub::Instance().OriginalPathway(host))
 							return false;
