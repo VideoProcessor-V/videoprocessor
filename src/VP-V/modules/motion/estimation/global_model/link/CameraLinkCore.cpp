@@ -443,6 +443,8 @@ namespace CameraLink
 			m_aheadNext = (std::max)((std::max)(m_renderSeq, latest), m_lastRequestedField) + 1;
 		}
 		const VpSkeleton::LaneLease lease = worker->Lease();
+		if (lease.indicator && lease.indicator->HandedOver())
+			return;
 		for (uint64_t k = 0; k < kMaxFieldsPerPump; ++k)
 		{
 			if (worker->Pending() >= kAheadQueue)
@@ -464,7 +466,11 @@ namespace CameraLink
 			}
 			// Audit F3: only the copy (and the epoch read) happen on the render thread; the conversion, the trust and the global run on
 			// the camera worker.
+			if (lease.indicator && lease.indicator->HandedOver())
+				break;
 			copy.stamp = lease.indicator ? lease.indicator->StampOf(seq) : VpIndicator::Stamp();
+			if (lease.indicator && lease.indicator->HandedOver())
+				break;
 			if (!SubmitAheadCopy(std::make_shared<const AheadCopy>(std::move(copy))))
 				break;   // facts refused or the queue is full (counted by the worker): the render-time path takes the frame
 			m_aheadAsked[seq % kAheadMarks].store(seq + 1, std::memory_order_release);   // d = 0: asked in time (OnTimeRecord's causes a / b)
@@ -489,7 +495,7 @@ namespace CameraLink
 		// Re-check at the seal: the stamp honoured at the publish against the frame's stamp now (a resync after the publish rejects it).
 		const std::shared_ptr<CameraFitWorker> worker = WorkerShared();
 		VpIndicator::Indicator* ind = l.indicator ? l.indicator : (worker ? worker->Lease().indicator : nullptr);
-		if (sealed && have && e.haveHonoured && ind && !VpIndicator::SameFor(e.honoured, ind->StampOf(seq), kP7StampMask))
+		if (sealed && have && e.haveHonoured && ind && (ind->HandedOver() || !VpIndicator::SameFor(e.honoured, ind->StampOf(seq), kP7StampMask)))
 			sealed = false;
 		if (sealed && have && P2Stale(e))
 		{
@@ -1000,7 +1006,7 @@ namespace CameraLink
 			// AHEAD FIT re-check at consumption: the stamp honoured at the publish must still be the frame's stamp in the Indicator of the
 			// lane it was published into (a resync after the publish rejects the record here too; counted, shown in the ahead status line).
 			const VpSkeleton::LaneLease l = e.onTime && m_onTimeSource ? m_onTimeSource() : worker->Lease();
-			if (l.indicator && !VpIndicator::SameFor(e.honoured, l.indicator->StampOf(seq), kP7StampMask))
+			if (l.indicator && (l.indicator->HandedOver() || !VpIndicator::SameFor(e.honoured, l.indicator->StampOf(seq), kP7StampMask)))
 			{
 				m_counters.staleAtUse.fetch_add(1, std::memory_order_relaxed);
 				return nullptr;
@@ -1090,7 +1096,8 @@ namespace CameraLink
 			return false;
 		out.present = true;
 		out.sealedAccepted = v0.state == VpSkeleton::SlotState::Sealed;
-		out.stampHonoured = !lease.indicator || VpIndicator::SameFor(v0.honoured, lease.indicator->StampOf(seq), kP7StampMask);
+		out.stampHonoured = !lease.indicator
+			|| (!lease.indicator->HandedOver() && VpIndicator::SameFor(v0.honoured, lease.indicator->StampOf(seq), kP7StampMask));
 		out.rec = std::move(rec);
 		out.id.seq = seq;
 		out.id.honoured = v0.honoured;

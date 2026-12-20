@@ -223,7 +223,7 @@ bool CanCachePreSealCpuNode(const LaneState& st, const Node& n, unsigned depth =
     if (depth > kMaxInputs)
         return false;
     if (n.backend != Backend::Cpu || n.orderedChain || n.heldState || n.singletonStore
-        || n.lead != 0 || n.spanMask != 0)
+        || n.lead != 0 || n.spanMask != 0 || n.sealLag != 0)
         return false;
     if (n.inputCount > kMaxInputs)
         return false;
@@ -234,20 +234,12 @@ bool CanCachePreSealCpuNode(const LaneState& st, const Node& n, unsigned depth =
         if (inIdx < 0)
             return false;
         const Node& inNode = st.graph.nodes[size_t(inIdx)];
-        if (inNode.backend == Backend::RenderOnly && inNode.laneVisible)
-            continue;
+        if ((inNode.reads & ~n.reads & ~VpIndicator::Bit(VpIndicator::kGraph)) != 0u)
+            return false;
         if (!CanCachePreSealCpuNode(st, inNode, depth + 1u))
             return false;
     }
     return true;
-}
-
-bool SlotBlocksCarried(const SlotSet& set, uint64_t seq)
-{
-    const SlotWord w = set.WordFor(seq);
-    return w.seq >= set.Ring() && w.seq - set.Ring() == seq
-        && (w.state == SlotState::Rejected || w.state == SlotState::RejectedLaneOwned
-            || w.state == SlotState::Abandoned);
 }
 
 } // namespace
@@ -259,7 +251,7 @@ bool SlotBlocksCarried(const SlotSet& set, uint64_t seq)
 void CarriedCpuCache::Put(ProductId id, uint64_t seq, std::shared_ptr<const std::vector<uint8_t>> bytes,
                           const VpIndicator::Stamp& honoured, VpIndicator::CounterMask carryMask)
 {
-    if (!bytes || bytes->empty())
+    if (!bytes || bytes->empty() || honoured.ancient)
         return;
     std::lock_guard<std::mutex> lock(mutex_);
     map_[std::make_pair(id, seq)] = CarriedCpuEntry{ std::move(bytes), honoured, carryMask };
@@ -271,6 +263,10 @@ std::shared_ptr<const std::vector<uint8_t>> CarriedCpuCache::Find(ProductId id, 
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = map_.find(std::make_pair(id, seq));
     if (it == map_.end() || !it->second.bytes || it->second.bytes->size() != expectedBytes)
+        return std::shared_ptr<const std::vector<uint8_t>>();
+    if (it->second.honoured.ancient)
+        return std::shared_ptr<const std::vector<uint8_t>>();
+    if (it->second.honoured.era != 0u && ind == nullptr)
         return std::shared_ptr<const std::vector<uint8_t>>();
     if (ind != nullptr && (ind->HandedOver() || !VpIndicator::SameFor(it->second.honoured, ind->StampOf(seq), it->second.carryMask)))
         return std::shared_ptr<const std::vector<uint8_t>>();
@@ -305,6 +301,30 @@ void CarriedCpuCache::Clear()
 {
     std::lock_guard<std::mutex> lock(mutex_);
     map_.clear();
+}
+
+void CarriedCpuCache::Erase(ProductId id, uint64_t seq)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    map_.erase(std::make_pair(id, seq));
+}
+
+void CarriedCpuCache::EraseProduct(ProductId id)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = map_.lower_bound(std::make_pair(id, uint64_t(0)));
+         it != map_.end() && it->first.first == id;) {
+        it = map_.erase(it);
+    }
+}
+
+void CarriedCpuCache::EraseProductThrough(ProductId id, uint64_t upToSeq)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = map_.lower_bound(std::make_pair(id, uint64_t(0)));
+         it != map_.end() && it->first.first == id && it->first.second <= upToSeq;) {
+        it = map_.erase(it);
+    }
 }
 
 void CarriedCpuCache::EraseSeq(uint64_t seq)
@@ -383,6 +403,8 @@ void AnalysisLane::BindIndicator(const std::shared_ptr<VpIndicator::Indicator>& 
     observedOnce_ = false;
     waitValid_ = false;
     ++indicatorRebinds_;
+    if (carried_)
+        carried_->Clear();
     // The built graph, ring slots and runner belong to the previous Indicator's era: their stamps
     // can no longer match. The next OnRenderStart rebuilds them from the last Configure inputs
     // (RebuildOnRebind); until then the status says so (never a silent in-render fallback).
@@ -468,6 +490,10 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
     }
     const Node& n = st->graph.nodes[size_t(idx)];
     out.kind = AheadRun::Declined;
+    if ((ind_ != nullptr && ind_->HandedOver()) || rebuildPending_ || st->indicator != ind_) {
+        out.why = "awaiting discontinuity graph rebuild";
+        return out;
+    }
     if (n.backend != Backend::Cpu) {
         out.why = "lane GPU ahead: not at a GPU-legal phase";
         ++aheadGpuNotLegal_;
@@ -535,24 +561,46 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
             return out;
         }
     }
-    // Slice 1 HIGH-2: reject any pinned unsealed Published input whose honoured stamp no longer matches Indicator::StampOf(aseq).
+    if (ind_ != nullptr && ind_->HandedOver()) {
+        pins.Unpin();
+        out.why = "awaiting discontinuity graph rebuild";
+        return out;
+    }
+    const VpIndicator::Stamp runStamp = ind_ ? ind_->StampOf(seq) : VpIndicator::Stamp{};
+    if (ind_ != nullptr && runStamp.ancient) {
+        pins.Unpin();
+        out.why = "frame stamp is ancient";
+        out.ownerMayFill = true;
+        return out;
+    }
+    // Slice 1 HIGH-2: verify every pinned input's honoured stamp matches runStamp (for same-frame)
+    // or Indicator::StampOf(pins.seqs[k]) (for Published / other-frame) under the input node's reads mask.
     if (ind_ != nullptr) {
-        for (size_t k = 0; k < n.inputCount; ++k) {
-            const InputRef& in = n.inputs[k];
-            uint64_t aseq = 0;
-            const int inIdx = st->IndexOf(in.product);
-            if (inIdx < 0 || !InputSeq(in, seq, &aseq))
+        for (size_t k = 0; k < pins.count; ++k) {
+            const SlotSet* inSet = pins.sets[k];
+            if (inSet == nullptr)
                 continue;
-            const SlotSet& inSet = st->table->At(size_t(inIdx));
-            if (inSet.StateOf(aseq) == SlotState::Published) {
-                const ReadInfo inRi = inSet.Read(aseq, true);
-                if (inRi.header == nullptr
-                    || !VpIndicator::SameFor(inRi.header->honoured, ind_->StampOf(aseq), st->graph.nodes[size_t(inIdx)].reads)) {
-                    pins.Unpin();
-                    out.why = "an input stamp is stale";
-                    out.ownerMayFill = true;
-                    return out;
-                }
+            const int inIdx = st->IndexOf(inSet->Product());
+            if (inIdx < 0)
+                continue;
+            const PublishedSlotView pv = inSet->PublishedViewOf(pins.seqs[k]);
+            if (!pv.present || !pv.hasStamp) {
+                pins.Unpin();
+                out.why = "an input stamp is stale";
+                out.ownerMayFill = true;
+                return out;
+            }
+            const bool sameFrame = pins.seqs[k] == seq;
+            const VpIndicator::Stamp expect = (sameFrame && pv.state != SlotState::Published)
+                ? runStamp
+                : ind_->StampOf(pins.seqs[k]);
+            const VpIndicator::CounterMask inMask = st->graph.nodes[size_t(inIdx)].reads;
+            if (!VpIndicator::SameFor(pv.honoured, expect, inMask)
+                || (sameFrame && !VpIndicator::SameFor(pv.honoured, runStamp, inMask))) {
+                pins.Unpin();
+                out.why = "an input stamp is stale";
+                out.ownerMayFill = true;
+                return out;
             }
         }
     }
@@ -567,6 +615,10 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
     }
     if (cr == ClaimResult::Stale) {
         pins.Unpin();
+        if (ind_ != nullptr && ind_->HandedOver()) {
+            out.why = "awaiting discontinuity graph rebuild";
+            return out;
+        }
         const SlotState ss = set.StateOf(seq);
         if (ss == SlotState::Claimed || ss == SlotState::Writing) {
             out.kind = AheadRun::Claimed;   // a worker owns it right now
@@ -582,6 +634,10 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
                     out.ownerMayFill = true;
                     return out;
                 }
+            }
+            if (ind_ != nullptr && ind_->HandedOver()) {
+                out.why = "awaiting discontinuity graph rebuild";
+                return out;
             }
             out.kind = AheadRun::Ran;   // already made (worker or an earlier call): reused
             out.why = "already in its slot";
@@ -611,8 +667,14 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
     hdr.ancestorCount = scratch.ancestorCount;
     hdr.chainReduced = scratch.chainReduced;
     hdr.reads = scratch.reads;
-    hdr.honoured = ind_->StampOf(seq);   // read AFTER the pins: a later event is seen by the seal (mismatch -> live)
+    hdr.honoured = runStamp;   // frozen stamp verified against pinned inputs before Claim
     hdr.costUs = 0;
+    if (ind_ != nullptr && ind_->HandedOver()) {
+        pins.Unpin();
+        set.Unclaim(t);
+        out.why = "awaiting discontinuity graph rebuild";
+        return out;
+    }
     if (!set.StartWriting(t)) {
         pins.Unpin();
         LaneTicket a = t;
@@ -645,7 +707,7 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
     VpIndicator::Stamp carriedHonoured{};
     VpIndicator::CounterMask carriedMask = 0;
     if (!adopted && carried_ && ind_ != nullptr && !ind_->HandedOver() && !rebuildPending_
-        && st->indicator == ind_ && CanCachePreSealCpuNode(*st, n) && !RegulatorDropped(id)) {
+        && st->indicator == ind_ && !hdr.honoured.ancient && CanCachePreSealCpuNode(*st, n) && !RegulatorDropped(id)) {
         carriedBytes = std::make_shared<const std::vector<uint8_t>>(dst, dst + bytes);
         carriedHonoured = hdr.honoured;
         carriedMask = n.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
@@ -660,8 +722,9 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
         out.why = "the seal took the frame first";
         return out;
     }
-    if (carriedBytes && carried_ && ind_ != nullptr && !ind_->HandedOver() && !rebuildPending_
-        && st->indicator == ind_ && !RegulatorDropped(id)) {
+    if (carriedBytes && !carriedHonoured.ancient && !SlotBlocksCarried(set, seq) && carried_
+        && !rebuildPending_ && st->indicator == ind_ && !RegulatorDropped(id)
+        && (ind_ == nullptr || (!ind_->HandedOver() && VpIndicator::SameFor(carriedHonoured, ind_->StampOf(seq), carriedMask)))) {
         carried_->Put(id, seq, std::move(carriedBytes), carriedHonoured, carriedMask);
     }
     ++aheadMadeByRender_;
@@ -716,13 +779,45 @@ bool AnalysisLane::ComputeCpuOwnerForm(ProductId id, uint64_t seq, uint8_t* dst,
     const int idx = st->IndexOf(id);
     if (idx < 0 || !st->bufs[size_t(idx)] || n != st->bufs[size_t(idx)]->Bytes())
         return false;
-    if (CopyCarriedCpu(id, seq, dst, n))
-        return true;
     const Node& node = st->graph.nodes[size_t(idx)];
-    if (node.sealLag == 0 && !node.orderedChain) {
-        SlotSet& set = st->table->At(size_t(idx));
-        if (st->runner && set.StateOf(seq) == SlotState::Writing)
-            st->runner->TakeOverCpuInFlight(id, seq);
+    SlotSet& set = st->table->At(size_t(idx));
+    if (!RegulatorDropped(id) && !SlotBlocksCarried(set, seq) && !rebuildPending_
+        && (ind_ == nullptr || (!ind_->HandedOver() && st->indicator == ind_))
+        && CopyCarriedCpu(id, seq, dst, n))
+        return true;
+
+    bool ownerFormActive = false;
+    bool ownerFormSucceeded = false;
+    struct OwnerFormGuard {
+        LaneRunner* runner;
+        ProductId id;
+        uint64_t seq;
+        bool* active;
+        bool* succeeded;
+        OwnerFormGuard(LaneRunner* r, ProductId p, uint64_t s, bool* a, bool* ok)
+            : runner(r), id(p), seq(s), active(a), succeeded(ok)
+        {
+        }
+        ~OwnerFormGuard()
+        {
+            if (runner != nullptr && active != nullptr && *active)
+                runner->EndOwnerForm(id, seq, succeeded != nullptr && *succeeded);
+        }
+    } ownerGuard(st->runner.get(), id, seq, &ownerFormActive, &ownerFormSucceeded);
+
+    bool tookOverPublished = false;
+    if (st->runner) {
+        const LaneRunner::OwnerFormClaim claim = st->runner->BeginOwnerFormOrTakeOver(id, seq);
+        if (claim == LaneRunner::OwnerFormClaim::InFlightFailed)
+            return false;
+        if (claim == LaneRunner::OwnerFormClaim::TookOverPublished)
+            tookOverPublished = true;
+        else
+            ownerFormActive = true;
+    }
+
+    const bool indOk = ind_ == nullptr || (!ind_->HandedOver() && !rebuildPending_ && st->indicator == ind_);
+    if (indOk && node.sealLag == 0 && !node.orderedChain) {
         const ReadInfo ri = set.Read(seq, /*allowPublished=*/true);
         if (ri.header != nullptr
             && (ind_ == nullptr || VpIndicator::SameFor(ri.header->honoured, ind_->StampOf(seq), node.reads))) {
@@ -733,14 +828,26 @@ bool AnalysisLane::ComputeCpuOwnerForm(ProductId id, uint64_t seq, uint8_t* dst,
                         std::copy_n(p, n, dst);
                         copied = true;
                     }
-                });
+                },
+                ind_, node.reads);
             if (pr == PublishedRead::Copied && copied)
                 return true;
         }
     }
+    if (tookOverPublished)
+        return false;
+
+    bool isExternal = false;
+    for (ProductId e : externalIds_)
+        if (e == id) {
+            isExternal = true;
+            break;
+        }
     const bool canCache = (carried_ != nullptr && ind_ != nullptr && !ind_->HandedOver() && !rebuildPending_
-                           && st->indicator == ind_ && CanCachePreSealCpuNode(*st, node) && !RegulatorDropped(id));
+                           && st->indicator == ind_ && haveRenderSeq_ && seq >= st->firstSeq && !isExternal
+                           && !SlotBlocksCarried(set, seq) && CanCachePreSealCpuNode(*st, node) && !RegulatorDropped(id));
     const VpIndicator::Stamp liveStamp = canCache ? ind_->StampOf(seq) : VpIndicator::Stamp{};
+    const bool stampCacheable = canCache && !liveStamp.ancient;
     bool anyInputMissing = false;
     const InputResolver wrappedInputOf = [&inputOf, &anyInputMissing](ProductId pid, uint64_t aseq, size_t bytes) -> const uint8_t* {
         if (!inputOf) {
@@ -757,11 +864,13 @@ bool AnalysisLane::ComputeCpuOwnerForm(ProductId id, uint64_t seq, uint8_t* dst,
                                /*allowPublishedInputs=*/false);
     if (ok)
         VPV_COMPUTE_ONCE_AT(("lane:" + std::to_string(int(id))).c_str(), seq, ::ComputeOnce::Variant(0));   // compute-once: the Acquire CPU owner form (recorded only when computed)
-    if (ok && canCache && !anyInputMissing && !ind_->HandedOver() && !rebuildPending_
-        && st->indicator == ind_ && !RegulatorDropped(id)) {
-        const VpIndicator::CounterMask carryMask = node.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
+    const VpIndicator::CounterMask carryMask = node.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
+    if (ok && stampCacheable && !anyInputMissing && !ind_->HandedOver() && !rebuildPending_
+        && st->indicator == ind_ && !RegulatorDropped(id) && !SlotBlocksCarried(set, seq)
+        && VpIndicator::SameFor(liveStamp, ind_->StampOf(seq), carryMask)) {
         carried_->Put(id, seq, std::make_shared<const std::vector<uint8_t>>(dst, dst + n), liveStamp, carryMask);
     }
+    ownerFormSucceeded = ok;
     return ok;
 }
 
@@ -775,6 +884,10 @@ void AnalysisLane::SetOptionalFillProducts(std::vector<ProductId> ids)
 void AnalysisLane::SetOptionalFillsAllowed(bool allowed)
 {
     const bool prev = optionalFillsAllowed_.exchange(allowed, std::memory_order_acq_rel);
+    if (!allowed && carried_) {
+        for (ProductId id : optionalFillIds_)
+            carried_->EraseProduct(id);
+    }
     if (prev != allowed && renderState_)
         ApplyRegulator(*renderState_);
 }
@@ -1016,8 +1129,11 @@ const std::vector<ProductFrameResult>& AnalysisLane::OnRenderStart(uint64_t seq,
     const VpIndicator::Stamp stamp = ind_->StampOf(seq);
     LaneState* sp = st.get();
     auto fill = [this, sp](const Node& n, uint64_t s, int live, Header& hdr, uint32_t missing) {
-        if (RegulatorDropped(n.id))
+        if (RegulatorDropped(n.id)) {
+            if (carried_)
+                carried_->Erase(n.id, s);
             return false;   // dropped by the regulator or FillOff: declined, visible
+        }
         return LiveFillOf(*sp, n, s, live, hdr, missing);
     };
     st->table->SetDeterministicSeal(det_);   // B3 X1: a deterministic run seals lagged-seal products at the final seal only
@@ -1027,6 +1143,8 @@ const std::vector<ProductFrameResult>& AnalysisLane::OnRenderStart(uint64_t seq,
     const std::vector<ProductFrameResult>& res = st->table->Resolve(seq, stamp, fill, onCpuWriting);
     lastAhead_ = lastInRender_ = lastDeclined_ = 0;
     for (const ProductFrameResult& r : res) {
+        if (carried_ && (r.final != SealOutcome::Sealed || (r.liveFilled && r.missingInputs != 0)))
+            carried_->Erase(r.id, r.seq);
         if (r.seal.outcome == SealOutcome::Sealed && r.seal.reason == SealReason::Accepted) {
             ++lastAhead_;
             const int ri = st->IndexOf(r.id);
@@ -1045,6 +1163,8 @@ const std::vector<ProductFrameResult>& AnalysisLane::OnRenderStart(uint64_t seq,
         // sealed). Their classes are counted on the product's set (ahead / live-filled / late / absent, StatusLines).
         const std::vector<ProductFrameResult>& lag = st->table->ResolveLagged(seq, stamp, fill, onCpuWriting);
         for (const ProductFrameResult& r : lag) {
+            if (r.sealLag != 0 && carried_ && (r.final != SealOutcome::Sealed || (r.liveFilled && r.missingInputs != 0)))
+                carried_->Erase(r.id, r.seq);
             if (r.liveFilled)
                 ++lastInRender_;
             if (r.final == SealOutcome::Unavailable && r.finalReason == SealReason::FillDeclined)
@@ -1217,17 +1337,21 @@ AnalysisLane::ProductRead AnalysisLane::ReadOf(ProductId id, uint64_t seq) const
     // QKP slice C (RunAheadNow contract: "the caller reads it through ReadOf"): a CPU product's frame AHEAD of the render frame
     // (after the last OnRenderStart) is read from its Published slot: its seal has not run yet, and RunAheadNow / the worker made
     // it with the one law the seal accepts. The render frame and older frames stay sealed-only (a lagged seal is not bypassed).
+    const bool indValid = (ind_ == nullptr || (!ind_->HandedOver() && st->indicator == ind_)) && !rebuildPending_;
     const bool ahead = haveRenderSeq_ && seq > renderSeq_ && st->graph.nodes[size_t(idx)].backend == Backend::Cpu;
-    out.info = st->table->At(size_t(idx)).Read(seq, ahead);
+    const SlotSet& set = st->table->At(size_t(idx));
+    out.info = set.Read(seq, ahead && indValid);
+    const bool indStillValid = (ind_ == nullptr || (!ind_->HandedOver() && st->indicator == ind_)) && !rebuildPending_;
     if (ahead && out.info.kind == ReadInfo::Ring && out.info.header != nullptr
-        && st->table->At(size_t(idx)).StateOf(seq) == SlotState::Published
-        && ind_ != nullptr && !VpIndicator::SameFor(out.info.header->honoured, ind_->StampOf(seq), st->graph.nodes[size_t(idx)].reads)) {
+        && set.StateOf(seq) == SlotState::Published
+        && (!indStillValid || (ind_ != nullptr && !VpIndicator::SameFor(out.info.header->honoured, ind_->StampOf(seq), st->graph.nodes[size_t(idx)].reads)))) {
         out.info = ReadInfo();
     }
     if (out.info.kind == ReadInfo::None) {
         const CpuBuffers* b = st->bufs[size_t(idx)].get();
-        if (b != nullptr && carried_ && !RegulatorDropped(id)
-            && !SlotBlocksCarried(st->table->At(size_t(idx)), seq)) {
+        if (b != nullptr && carried_ && indStillValid && !RegulatorDropped(id)
+            && !SlotBlocksCarried(set, seq)
+            && !(!ahead && set.StateOf(seq) == SlotState::Published)) {
             const std::shared_ptr<const std::vector<uint8_t>> carried =
                 carried_->Find(id, seq, b->Bytes(), ind_);
             if (carried) {
@@ -1265,13 +1389,15 @@ AnalysisLane::PinnedProductRead AnalysisLane::ReadAndPinOf(ProductId id, uint64_
             res.read.state = ProductRead::Pending;
             return res;
         }
+    const bool indValid = (ind_ == nullptr || (!ind_->HandedOver() && st->indicator == ind_)) && !rebuildPending_;
     const bool ahead = haveRenderSeq_ && seq > renderSeq_ && st->graph.nodes[size_t(idx)].backend == Backend::Cpu;
     AncestorRef ref{};
     int liveIndex = -1;
     SlotSet& set = st->table->At(size_t(idx));
-    if (!set.PinRef(seq, &ref, &liveIndex, !ahead)) {
+    if (!set.PinRef(seq, &ref, &liveIndex, !(ahead && indValid))) {
         const CpuBuffers* b = st->bufs[size_t(idx)].get();
-        if (b != nullptr && carried_ && !RegulatorDropped(id) && !SlotBlocksCarried(set, seq)) {
+        if (b != nullptr && carried_ && indValid && !RegulatorDropped(id) && !SlotBlocksCarried(set, seq)
+            && !(!ahead && set.StateOf(seq) == SlotState::Published)) {
             const std::shared_ptr<const std::vector<uint8_t>> carried =
                 carried_->Find(id, seq, b->Bytes(), ind_);
             if (carried) {
@@ -1303,11 +1429,13 @@ AnalysisLane::PinnedProductRead AnalysisLane::ReadAndPinOf(ProductId id, uint64_
 
     // Slot is now pinned: populate ReadInfo & CPU pointer strictly from the pinned slot (liveIndex vs ref.slotIndex).
     const ReadInfo ri = set.Read(seq, ahead);
+    const bool indStillValid = (ind_ == nullptr || (!ind_->HandedOver() && st->indicator == ind_)) && !rebuildPending_;
     if (ahead && liveIndex < 0 && ri.header != nullptr && set.StateOf(seq) == SlotState::Published
-        && ind_ != nullptr && !VpIndicator::SameFor(ri.header->honoured, ind_->StampOf(seq), st->graph.nodes[size_t(idx)].reads)) {
+        && (!indStillValid || (ind_ != nullptr && !VpIndicator::SameFor(ri.header->honoured, ind_->StampOf(seq), st->graph.nodes[size_t(idx)].reads)))) {
         res = PinnedProductRead();
         const CpuBuffers* b = st->bufs[size_t(idx)].get();
-        if (b != nullptr && carried_ && !RegulatorDropped(id) && !SlotBlocksCarried(set, seq)) {
+        if (b != nullptr && carried_ && indStillValid && !RegulatorDropped(id) && !SlotBlocksCarried(set, seq)
+            && !(!ahead && set.StateOf(seq) == SlotState::Published)) {
             const std::shared_ptr<const std::vector<uint8_t>> carried =
                 carried_->Find(id, seq, b->Bytes(), ind_);
             if (carried) {
@@ -1366,6 +1494,8 @@ void AnalysisLane::OnFrameRetired(uint64_t seq, uint64_t releaseFenceValue)
         if (nd.backend == Backend::RenderOnly && nd.laneVisible)
             continue;
         const uint64_t h = uint64_t(nd.history) + K;
+        if (carried_ && seq >= h)
+            carried_->EraseProductThrough(nd.id, seq - h);
         // A frame that left its history before this graph's first frame was never in this table.
         if (seq >= h && seq - h >= st->firstSeq)
             st->table->At(i).ReleaseThrough(seq - h, releaseFenceValue);
@@ -1385,6 +1515,8 @@ void AnalysisLane::OnFrameDropped(uint64_t seq)
             carried_->EraseSeq(seq);
         return;
     }
+    if (carried_)
+        carried_->EraseSeq(seq);
     // Discard before ReleaseThrough so an h == 0, K == 0 head-of-frontier drop marks exact.discardedSeq
     // before ReleaseThrough(seq, lastReleaseFence) inspects SlotOf(seq) (FIX3-D2).
     for (size_t i = 0; i < st->table->Count(); ++i) {
@@ -1393,8 +1525,6 @@ void AnalysisLane::OnFrameDropped(uint64_t seq)
             continue;
         st->table->At(i).Discard(seq);
     }
-    if (carried_)
-        carried_->EraseSeq(seq);
     if (seq == st->nextExpectedRetire) {
         st->nextExpectedRetire = seq + 1u;
         const uint64_t K = st->graph.maxSealLag;
@@ -1403,6 +1533,8 @@ void AnalysisLane::OnFrameDropped(uint64_t seq)
             if (nd.backend == Backend::RenderOnly && nd.laneVisible)
                 continue;
             const uint64_t h = uint64_t(nd.history) + K;
+            if (carried_ && seq >= h)
+                carried_->EraseProductThrough(nd.id, seq - h);
             if (seq >= h && seq - h >= st->firstSeq)
                 st->table->At(i).ReleaseThrough(seq - h, st->lastReleaseFence);
         }
@@ -1777,7 +1909,8 @@ bool AnalysisLane::CanCarryCpuNode(const Graph& oldG, const Graph& newG, Product
     if (cn->bufferBytes != nn->bufferBytes)
         return false;
     if (cn->orderedChain || nn->orderedChain || cn->heldState || nn->heldState
-        || cn->singletonStore || nn->singletonStore || cn->lead != 0 || nn->lead != 0)
+        || cn->singletonStore || nn->singletonStore || cn->lead != 0 || nn->lead != 0
+        || cn->sealLag != 0 || nn->sealLag != 0 || cn->spanMask != 0 || nn->spanMask != 0)
         return false;
     if (cpuLive_.find(id) == cpuLive_.end())
         return false;
@@ -1805,10 +1938,14 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
 {
     if (!oldSt.table || !newSt.table || !carried_)
         return;
+    if ((ind_ != nullptr && ind_->HandedOver()) || rebuildPending_) {
+        carried_->Clear();
+        return;
+    }
     std::vector<uint8_t> tmp;
     for (size_t ci = 0; ci < oldSt.table->Count(); ++ci) {
         const Node& cn = oldSt.table->NodeAt(ci);
-        if (!CanCarryCpuNode(oldSt.graph, newSt.graph, cn.id) || !oldSt.bufs[ci])
+        if (RegulatorDropped(cn.id) || !CanCarryCpuNode(oldSt.graph, newSt.graph, cn.id) || !oldSt.bufs[ci])
             continue;
         const int ni = newSt.IndexOf(cn.id);
         if (ni < 0 || !newSt.bufs[size_t(ni)] || newSt.bufs[size_t(ni)]->Bytes() != oldSt.bufs[ci]->Bytes())
@@ -1836,12 +1973,12 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
             const ReadInfo ri = cset.Read(v.seq, true);
             const VpIndicator::Stamp curStamp = ind_ != nullptr ? ind_->StampOf(v.seq) : VpIndicator::Stamp();
             if (ri.header == nullptr
-                || (ind_ != nullptr && !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask)))
+                || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient || !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask))))
                 continue;
             tmp.clear();
             const PublishedRead pr = ReadPublishedBytes(cset, *oldSt.bufs[ci], v.seq, [&tmp](const uint8_t* p, size_t n) {
                 tmp.assign(p, p + n);
-            });
+            }, ind_, carryMask);
             if (pr != PublishedRead::Copied || tmp.size() != oldSt.bufs[ci]->Bytes())
                 continue;
             bool publishedInNew = false;
@@ -1928,7 +2065,8 @@ bool AnalysisLane::CanCarryGpuNode(const Graph& oldG, const Graph& newG, Product
     if (cn->bufferBytes != nn->bufferBytes)
         return false;
     if (cn->orderedChain || nn->orderedChain || cn->heldState || nn->heldState
-        || cn->singletonStore || nn->singletonStore || cn->lead != 0 || nn->lead != 0)
+        || cn->singletonStore || nn->singletonStore || cn->lead != 0 || nn->lead != 0
+        || cn->sealLag != 0 || nn->sealLag != 0 || cn->spanMask != 0 || nn->spanMask != 0)
         return false;
     if (cn->reads != nn->reads || cn->inputCount != nn->inputCount)
         return false;
@@ -1959,8 +2097,12 @@ void AnalysisLane::CarryGpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
 {
     if (!oldSt.table || !newSt.table)
         return;
+    if ((ind_ != nullptr && ind_->HandedOver()) || rebuildPending_)
+        return;
     for (size_t ci = 0; ci < oldSt.table->Count(); ++ci) {
         const Node& cn = oldSt.table->NodeAt(ci);
+        if (RegulatorDropped(cn.id))
+            continue;
         if (!CanCarryGpuNode(oldSt.graph, newSt.graph, cn.id))
             continue;
         if (!oldSt.plan.Laned(cn.id) || !newSt.plan.Laned(cn.id))
@@ -1979,7 +2121,7 @@ void AnalysisLane::CarryGpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
             const ReadInfo ri = cset.Read(v.seq, true);
             const VpIndicator::Stamp curStamp = ind_ != nullptr ? ind_->StampOf(v.seq) : VpIndicator::Stamp();
             if (ri.header == nullptr
-                || (ind_ != nullptr && !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask)))
+                || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient || !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask))))
                 continue;
             Header scratch;
             LaneInputs pins;
@@ -2036,7 +2178,11 @@ void AnalysisLane::NotifyNewest(LaneState& st)
 bool AnalysisLane::NeedsDiscontinuityRebuild(uint64_t seq) const
 {
     const LaneState* st = renderState_.get();
-    if (st == nullptr || ind_ == nullptr || st->discontinuityMask == 0u || st->builtStamp.era == 0u)
+    if (st == nullptr || ind_ == nullptr)
+        return false;
+    if (ind_->HandedOver() || st->indicator != ind_)
+        return true;
+    if (st->discontinuityMask == 0u || st->builtStamp.era == 0u)
         return false;
     return !SameDiscontinuityStamp(st->builtStamp, ind_->StampOf(seq), st->discontinuityMask);
 }
@@ -2123,10 +2269,18 @@ std::shared_ptr<LaneState> AnalysisLane::BuildState(const Registry& reg, const s
         if (workerReusedSink_)
             workerReusedSink_(id);
     });
-    st->runner->SetAdopt([this](ProductId id, uint64_t seq, uint8_t* dst, size_t n) {
-        if (CopyCarriedCpu(id, seq, dst, n))
+    const std::shared_ptr<CarriedCpuCache> carried = carried_;
+    st->runner->SetAdopt([sp, carried, this](ProductId id, uint64_t seq, uint8_t* dst, size_t n) {
+        const VpIndicator::Indicator* ind = sp->indHold ? sp->indHold.get() : sp->indicator;
+        if (carried && (ind == nullptr || !ind->HandedOver()) && carried->CopyTo(id, seq, dst, n, ind))
             return true;
         return workerAdopt_ ? workerAdopt_(id, seq, dst, n) : false;
+    });
+    st->runner->SetCarriedAdopt([sp, carried](ProductId id, uint64_t seq, uint8_t* dst, size_t n) {
+        const VpIndicator::Indicator* ind = sp->indHold ? sp->indHold.get() : sp->indicator;
+        if (!carried || (ind != nullptr && ind->HandedOver()))
+            return false;
+        return carried->CopyTo(id, seq, dst, n, ind);
     });
     for (ILaneProducer* p : producers_)
         st->runner->Register(p);
@@ -2296,6 +2450,8 @@ void AnalysisLane::ApplyRegulator(LaneState& st)
             continue;
         const ProductState ps = regulator_.StateOf(n.id);
         const bool shedOptional = !fillsAllowed && IsOptionalFill(n.id);
+        if ((ps == ProductState::Dropped || shedOptional) && carried_)
+            carried_->EraseProduct(n.id);
         const bool laned = !shedOptional && st.plan.Laned(n.id) && st.runner->HasProducer(n.id)
                            && (ps == ProductState::Laned || ps == ProductState::ForcedLive);
         st.runner->SetLaned(n.id, laned);
@@ -2378,9 +2534,19 @@ bool AnalysisLane::LiveFillOf(LaneState& st, const Node& n, uint64_t seq, int li
             return false;
         uint8_t* dst = st.bufs[size_t(idx)]->Live(size_t(live));
         const size_t bytes = st.bufs[size_t(idx)]->Bytes();
+        const SealReason sealReason = st.table->CurrentSealReason();
+        const bool mayReusePreSeal = (missing == 0)
+            && (sealReason == SealReason::LaneMissing
+                || sealReason == SealReason::LaneLate
+                || sealReason == SealReason::InRenderOnly);
+        if (!mayReusePreSeal && carried_)
+            carried_->Erase(n.id, seq);
+        const bool indValid = ind_ == nullptr || (!ind_->HandedOver() && st.indicator == ind_);
         // B1: an Acquire reader published it already (the same law, all inputs): reused, not recomputed. Only when no input is
         // missing at the seal: a missing-input form is a different result and is computed by the law itself.
-        if (missing == 0 && (CopyCarriedCpu(n.id, seq, dst, bytes) || (publishedLookup_ && publishedLookup_(n.id, seq, dst, bytes)))) {
+        if (mayReusePreSeal
+            && ((indValid && !rebuildPending_ && !RegulatorDropped(n.id) && CopyCarriedCpu(n.id, seq, dst, bytes))
+                || (publishedLookup_ && publishedLookup_(n.id, seq, dst, bytes)))) {
             ++sealReusedPublished_;
             ok = true;
         } else {
@@ -2390,10 +2556,10 @@ bool AnalysisLane::LiveFillOf(LaneState& st, const Node& n, uint64_t seq, int li
                 // Bug 4A (A2 hidden U3 copy fix): retain live-filled CPU bytes in carried_ so off-thread readers
                 // (e.g. MotionAhead::Producer across a backlog flush after the 2-slot Live pool recycles) hit CarriedCpu
                 // instead of missing into a private U3 recompute.
-                if (missing == 0 && carried_) {
-                    const VpIndicator::Stamp liveStamp = ind_ != nullptr ? ind_->StampOf(seq) : hdr.honoured;
+                if (missing == 0 && carried_ && CanCachePreSealCpuNode(st, n) && !RegulatorDropped(n.id)
+                    && !hdr.honoured.ancient && indValid && !rebuildPending_) {
                     const VpIndicator::CounterMask carryMask = n.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
-                    carried_->Put(n.id, seq, std::make_shared<const std::vector<uint8_t>>(dst, dst + bytes), liveStamp, carryMask);
+                    carried_->Put(n.id, seq, std::make_shared<const std::vector<uint8_t>>(dst, dst + bytes), hdr.honoured, carryMask);
                 }
             }
             if (ok && missing != 0) {

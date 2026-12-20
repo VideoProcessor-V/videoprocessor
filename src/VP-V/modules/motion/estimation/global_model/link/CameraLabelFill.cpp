@@ -207,6 +207,8 @@ namespace CameraLink
 			return false;
 		if (plBridge.bytes->Bytes() < plOn.bytes->Bytes() || flBridge.bytes->Bytes() < flOn.bytes->Bytes())
 			return false;
+		if (lease.indicator && lease.indicator->HandedOver())
+			return false;
 		const VpIndicator::Stamp stamp = lease.indicator ? lease.indicator->StampOf(seq) : r7.header->honoured;
 		auto mirrorOne = [&](VpSkeleton::SlotSet* dstSet, VpSkeleton::ProductId pid,
 			VpSkeleton::CpuBuffers* srcBuf, VpSkeleton::CpuBuffers* dstBuf,
@@ -264,6 +266,11 @@ namespace CameraLink
 		if (!NextSeq(&seq))
 			return;
 		const VpSkeleton::LaneLease lease = m_lease;   // held for the whole production: a rebuild during it cannot free the table
+		if (lease.indicator && lease.indicator->HandedOver())
+		{
+			m_counters.laneBlocked.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
 		VpSkeleton::SlotSet* p8 = lease.table->Find(VpSkeleton::kP8CameraLabels);
 		m_cursor = seq + 1;
 		VpSkeleton::LaneTicket ticket;
@@ -291,6 +298,13 @@ namespace CameraLink
 		}
 		if (!laneAncOk)
 		{
+			p8->Abandon(ticket);
+			m_counters.laneBlocked.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		if (lease.indicator && lease.indicator->HandedOver())
+		{
+			pins.Unpin();
 			p8->Abandon(ticket);
 			m_counters.laneBlocked.fetch_add(1, std::memory_order_relaxed);
 			return;
@@ -477,7 +491,7 @@ namespace CameraLink
 		{
 			const VpSkeleton::ReadInfo pub = p8->Read(seq, /*allowPublished=*/true);
 			if (pub.kind == VpSkeleton::ReadInfo::Ring && pub.header != nullptr &&
-				(!m_lease.indicator || VpIndicator::SameFor(pub.header->honoured, m_lease.indicator->StampOf(seq), kP7StampMask)))
+				(!m_lease.indicator || (!m_lease.indicator->HandedOver() && VpIndicator::SameFor(pub.header->honoured, m_lease.indicator->StampOf(seq), kP7StampMask))))
 			{
 				r = pub;
 			}

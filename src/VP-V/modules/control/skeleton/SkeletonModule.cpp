@@ -1059,6 +1059,8 @@ namespace Vpv
 					const VpSkeleton::LaneLease lease = b.lane.Lease(VpSkeleton::kP4SourceStats);
 					if (!lease.Valid() || lease.bytes == nullptr || lease.bytes->Bytes() != VpLaneProducts::kStatsBytes)
 						return false;
+					if (lease.indicator != nullptr && lease.indicator->HandedOver())
+						return false;
 					// W6-CARBON MED-2: retry up to 3 times on PublishedRead::Recycled into a stack temporary so *out
 					// is never clobbered with torn bytes across concurrent ring recycle.
 					for (int attempt = 0; attempt < 3; ++attempt)
@@ -1077,6 +1079,11 @@ namespace Vpv
 						if (pr != VpSkeleton::PublishedRead::Recycled)
 							break;
 					}
+					if (lease.indicator != nullptr && lease.indicator->HandedOver())
+						return false;
+					const VpSkeleton::SlotSet* set = lease.table->Find(VpSkeleton::kP4SourceStats);
+					if (set == nullptr || VpSkeleton::SlotBlocksCarried(*set, seq))
+						return false;
 					std::array<uint8_t, VpLaneProducts::kStatsBytes> carried{};
 					const auto carriedCache = b.lane.CarriedCpu();
 					VpLaneProducts::SourceStatsRecord tmp{};
@@ -3965,29 +3972,51 @@ namespace Vpv
 				const std::shared_ptr<VpSkeleton::LaneState> ls = bundle.lane.State();
 				if (ls)
 				{
+					const VpIndicator::Indicator* ind = ls->indicator;
 					if (ls->table)
 					{
 						if (const VpSkeleton::SlotSet* s4 = ls->table->Find(VpSkeleton::kP4SourceStats))
-							if (s4->PublishedViewOf(targetSeq).present)
+						{
+							const VpSkeleton::Node* n4 = ls->table->NodeOf(VpSkeleton::kP4SourceStats);
+							if (VpSkeleton::PublishedSlotValid(*s4, targetSeq, ind, n4 ? n4->reads : VpIndicator::CounterMask(0)))
 								return true;
+						}
 						if (const VpSkeleton::SlotSet* s1 = ls->table->Find(VpSkeleton::kP1HalfLuma))
-							if (s1->PublishedViewOf(targetSeq).present)
+						{
+							const VpSkeleton::Node* n1 = ls->table->NodeOf(VpSkeleton::kP1HalfLuma);
+							if (VpSkeleton::PublishedSlotValid(*s1, targetSeq, ind, n1 ? n1->reads : VpIndicator::CounterMask(0)))
 								return true;
+						}
 					}
 					if (ls->ring && ls->ring->Find(targetSeq, nullptr))
 						return true;
 				}
 				if (bundle.memo && bundle.memo->HasReadyCpu(VpSkeleton::kP1HalfLuma, targetSeq))
 					return true;
-				if (const std::shared_ptr<const VpSkeleton::CarriedCpuCache> carried = bundle.lane.CarriedCpu())
+				if (ls && ls->table)
 				{
-					const VpIndicator::Indicator* ind = ls ? ls->indicator : nullptr;
-					const size_t p4Bytes = bundle.lane.CpuBytesOf(VpSkeleton::kP4SourceStats);
-					if (p4Bytes > 0 && carried->Find(VpSkeleton::kP4SourceStats, targetSeq, p4Bytes, ind))
-						return true;
-					const size_t p1Bytes = bundle.lane.CpuBytesOf(VpSkeleton::kP1HalfLuma);
-					if (p1Bytes > 0 && carried->Find(VpSkeleton::kP1HalfLuma, targetSeq, p1Bytes, ind))
-						return true;
+					const VpIndicator::Indicator* ind = ls->indicator;
+					const bool handedOver = (ind != nullptr && ind->HandedOver());
+					if (!handedOver)
+					{
+						if (const std::shared_ptr<const VpSkeleton::CarriedCpuCache> carried = bundle.lane.CarriedCpu())
+						{
+							const int p4Idx = ls->IndexOf(VpSkeleton::kP4SourceStats);
+							const size_t p4Bytes = (p4Idx >= 0 && static_cast<size_t>(p4Idx) < ls->bufs.size() && ls->bufs[static_cast<size_t>(p4Idx)])
+								? ls->bufs[static_cast<size_t>(p4Idx)]->Bytes() : size_t(0);
+							const VpSkeleton::SlotSet* s4 = ls->table->Find(VpSkeleton::kP4SourceStats);
+							if (p4Bytes > 0 && s4 != nullptr && !VpSkeleton::SlotBlocksCarried(*s4, targetSeq)
+								&& carried->Find(VpSkeleton::kP4SourceStats, targetSeq, p4Bytes, ind))
+								return true;
+							const int p1Idx = ls->IndexOf(VpSkeleton::kP1HalfLuma);
+							const size_t p1Bytes = (p1Idx >= 0 && static_cast<size_t>(p1Idx) < ls->bufs.size() && ls->bufs[static_cast<size_t>(p1Idx)])
+								? ls->bufs[static_cast<size_t>(p1Idx)]->Bytes() : size_t(0);
+							const VpSkeleton::SlotSet* s1 = ls->table->Find(VpSkeleton::kP1HalfLuma);
+							if (p1Bytes > 0 && s1 != nullptr && !VpSkeleton::SlotBlocksCarried(*s1, targetSeq)
+								&& carried->Find(VpSkeleton::kP1HalfLuma, targetSeq, p1Bytes, ind))
+								return true;
+						}
+					}
 				}
 				return false;
 			}
@@ -4504,12 +4533,19 @@ namespace Vpv
 						return true;
 					if (ls->table)
 					{
+						const VpIndicator::Indicator* ind = ls->indicator;
 						if (const VpSkeleton::SlotSet* s4 = ls->table->Find(VpSkeleton::kP4SourceStats))
-							if (s4->PublishedViewOf(seq).present)
+						{
+							const VpSkeleton::Node* n4 = ls->table->NodeOf(VpSkeleton::kP4SourceStats);
+							if (VpSkeleton::PublishedSlotValid(*s4, seq, ind, n4 ? n4->reads : VpIndicator::CounterMask(0)))
 								return true;
+						}
 						if (const VpSkeleton::SlotSet* s1 = ls->table->Find(VpSkeleton::kP1HalfLuma))
-							if (s1->PublishedViewOf(seq).present)
+						{
+							const VpSkeleton::Node* n1 = ls->table->NodeOf(VpSkeleton::kP1HalfLuma);
+							if (VpSkeleton::PublishedSlotValid(*s1, seq, ind, n1 ? n1->reads : VpIndicator::CounterMask(0)))
 								return true;
+						}
 					}
 				}
 			}
@@ -5605,6 +5641,7 @@ namespace Vpv
 				{
 					st.oldBundleJobsJoined = false;
 					current->threads.Stop();   // GEM SK-LIFECYCLE: the current bundle's workers are joined before the replacement is built
+					current->lane.ClearCarried();
 					st.oldBundleJobsJoined = true;
 				}
 				if (current)

@@ -544,6 +544,8 @@ namespace Vpv
 									set->ClearRenderMade(req.seq);
 								if (lease.indicator != nullptr && lease.indicator->HandedOver())
 								{
+									if (pr == VpSkeleton::PublishResult::Published)
+										set->ClearRenderMade(req.seq);
 									out.bytes.clear();
 									out.lanePending = true;
 									out.declineReason = "p1_cpu: lane discontinuity handover";

@@ -90,6 +90,11 @@ namespace Vpv
 					const VpSkeleton::LaneLease snapLease = lease_();
 					if (snapLease.indicator)
 					{
+						if (snapLease.indicator->HandedOver())
+						{
+							stale_.fetch_add(1, std::memory_order_relaxed);
+							return Outcome::Stale;
+						}
 						entry.offerStamp = snapLease.indicator->StampOf(p.to);
 						entry.hasOfferStamp = true;
 					}
@@ -219,6 +224,17 @@ namespace Vpv
 					noLease_.fetch_add(1, std::memory_order_relaxed);
 					return Outcome::NoLease;
 				}
+				if (lease.indicator && lease.indicator->HandedOver())
+				{
+					if (entry.hasOfferStamp && entry.offerStamp.era != lease.indicator->Era())
+					{
+						if (!retry)
+							parked_.fetch_add(1, std::memory_order_relaxed);
+						return Outcome::Parked;
+					}
+					stale_.fetch_add(1, std::memory_order_relaxed);
+					return Outcome::Stale;
+				}
 				VpAncestry::Header scratch;
 				VpSkeleton::LaneInputs pins;
 				if (!lease.table->LaneAncestors(VpSkeleton::kP2VectorPair, p.to, scratch, pins))
@@ -229,6 +245,18 @@ namespace Vpv
 				}
 				// B6 M-2 / HIGH-3: reject stale pre-discontinuity pairs if the indicator moved between compute-start/Offer()
 				// and Attempt()/Drain(), and re-check generation_() AFTER reading the stamp to close the TOCTOU window.
+				if (lease.indicator && lease.indicator->HandedOver())
+				{
+					pins.Unpin();
+					if (entry.hasOfferStamp && entry.offerStamp.era != lease.indicator->Era())
+					{
+						if (!retry)
+							parked_.fetch_add(1, std::memory_order_relaxed);
+						return Outcome::Parked;
+					}
+					stale_.fetch_add(1, std::memory_order_relaxed);
+					return Outcome::Stale;
+				}
 				if (entry.hasOfferStamp && lease.indicator)
 				{
 					const VpIndicator::Stamp nowStamp = lease.indicator->StampOf(p.to);
@@ -290,6 +318,19 @@ namespace Vpv
 				hdr.honoured = entry.hasOfferStamp
 					? entry.offerStamp
 					: (lease.indicator ? lease.indicator->StampOf(p.to) : VpIndicator::Stamp());
+				if (lease.indicator && lease.indicator->HandedOver())
+				{
+					pins.Unpin();
+					set->Abandon(ticket);
+					if (entry.hasOfferStamp && entry.offerStamp.era != lease.indicator->Era())
+					{
+						if (!retry)
+							parked_.fetch_add(1, std::memory_order_relaxed);
+						return Outcome::Parked;
+					}
+					stale_.fetch_add(1, std::memory_order_relaxed);
+					return Outcome::Stale;
+				}
 				if (generation_ && generation_() != p.generation)
 				{
 					pins.Unpin();

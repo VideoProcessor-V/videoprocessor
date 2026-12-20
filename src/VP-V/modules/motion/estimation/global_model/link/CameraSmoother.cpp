@@ -428,9 +428,12 @@ namespace CameraLink
 	{
 		if (!p7Lease.table || !p7Lease.bytes)
 			return false;
+		if (p7Lease.indicator && p7Lease.indicator->HandedOver())
+			return false;
 		const VpSkeleton::SlotSet* set = p7Lease.table->Find(VpSkeleton::kP7CameraFit);
 		if (!set)
 			return false;
+		const VpSkeleton::Node* p7Node = p7Lease.table->NodeOf(VpSkeleton::kP7CameraFit);
 		for (int attempt = 0; attempt < 3; ++attempt)
 		{
 			const VpSkeleton::PublishedSlotView v0 = set->PublishedViewOf(seq);
@@ -438,6 +441,15 @@ namespace CameraLink
 				v0.index < 0 || static_cast<uint16_t>(v0.index) >= set->Ring())
 			{
 				return false;
+			}
+			if (p7Lease.indicator)
+			{
+				const VpIndicator::CounterMask mask = (p7Node && p7Node->reads != 0) ? p7Node->reads : v0.reads;
+				if (p7Lease.indicator->HandedOver() || !v0.hasStamp
+					|| !VpIndicator::SameFor(v0.honoured, p7Lease.indicator->StampOf(seq), mask))
+				{
+					return false;
+				}
 			}
 			const uint8_t* raw = p7Lease.bytes->Ring(static_cast<size_t>(v0.index));
 			if (!raw)
@@ -449,6 +461,15 @@ namespace CameraLink
 			if (decoded && v1.present && v1.state == v0.state && v1.index == v0.index && v1.seq == seq &&
 				v1.gen == v0.gen && v1.cgen == v0.cgen && rec->seq == seq)
 			{
+				if (p7Lease.indicator)
+				{
+					const VpIndicator::CounterMask mask = (p7Node && p7Node->reads != 0) ? p7Node->reads : v1.reads;
+					if (p7Lease.indicator->HandedOver() || !v1.hasStamp
+						|| !VpIndicator::SameFor(v1.honoured, p7Lease.indicator->StampOf(seq), mask))
+					{
+						return false;
+					}
+				}
 				Push(rec);
 				return true;
 			}
@@ -536,6 +557,8 @@ namespace CameraLink
 		};
 		if (!p9Lease.table)
 			return refuse();
+		if (p9Lease.indicator != nullptr && p9Lease.indicator->HandedOver())
+			return refuse();
 		VpSkeleton::SlotSet* set = p9Lease.table->Find(VpSkeleton::kP9CameraSmoothed);
 		if (!set)
 			return refuse();
@@ -558,6 +581,12 @@ namespace CameraLink
 			set->Abandon(ticket);
 			return refuse();
 		}
+		if (p9Lease.indicator != nullptr && p9Lease.indicator->HandedOver())
+		{
+			pins.Unpin();
+			set->Abandon(ticket);
+			return refuse();
+		}
 		hdr.honoured = p9Lease.indicator ? p9Lease.indicator->StampOf(seq) : fallbackStamp;
 		if (p9Lease.bytes)
 		{
@@ -568,6 +597,12 @@ namespace CameraLink
 				set->Abandon(ticket);
 				return refuse();
 			}
+		}
+		if (p9Lease.indicator != nullptr && p9Lease.indicator->HandedOver())
+		{
+			pins.Unpin();
+			set->Abandon(ticket);
+			return refuse();
 		}
 		const VpSkeleton::PublishResult pr = set->Publish(ticket);
 		pins.Unpin();

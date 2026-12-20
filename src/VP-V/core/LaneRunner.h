@@ -130,6 +130,8 @@ public:
     // same reuse the seal's live fill makes (SkeletonAcquireLane.h binds both). (product, frame, dst, bytes) -> copied. Set before
     // the lane threads start (the binder runs with them joined); called on the product's lane thread.
     void SetAdopt(std::function<bool(ProductId, uint64_t, uint8_t*, size_t)> f) { adopt_ = std::move(f); }
+    // Leaf-lock-only variant invoked under cpuChunkMutex (must ONLY read CarriedCpuCache, never SkeletonMemo).
+    void SetCarriedAdopt(std::function<bool(ProductId, uint64_t, uint8_t*, size_t)> f) { carriedAdopt_ = std::move(f); }
     void SetReadsSource(ProductId id, bool reads)
     {
         if (State* st = StateOf(id))
@@ -262,6 +264,49 @@ public:
 
     // ---- render thread (pure-CPU cooperative handoff; Backend::Cpu ONLY, zero driver/GPU calls) ----
 
+    enum class OwnerFormClaim : uint8_t { Proceed, TookOverPublished, InFlightFailed };
+
+    // Render thread: serialise ComputeCpuOwnerForm against PrepareJob's StartWriting+Begin for Backend::Cpu.
+    // If a worker job for `seq` is already Running or Completing, finishes it cooperatively under cpuChunkMutex;
+    // otherwise registers `seq` in ownerFormActiveSeqs so PrepareJob defers until EndOwnerForm completes.
+    OwnerFormClaim BeginOwnerFormOrTakeOver(ProductId id, uint64_t seq)
+    {
+        State* sp = StateOf(id);
+        if (!sp || !sp->producer || !sp->node || sp->node->backend != Backend::Cpu)
+            return OwnerFormClaim::Proceed;
+        State& st = *sp;
+        SourceFrameView droppedSrc;   // declared BEFORE lock: destroyed AFTER cpuChunkMutex is unlocked
+        std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
+        const Phase p = st.phase.load(std::memory_order_acquire);
+        if ((p == Phase::Running || p == Phase::Completing) && st.seq == seq) {
+            const StepOutcome res = TakeOverLocked(st, &droppedSrc);
+            if (res == StepOutcome::Published)
+                return OwnerFormClaim::TookOverPublished;
+            if (res == StepOutcome::WaitingDevice)
+                return OwnerFormClaim::InFlightFailed;
+        }
+        st.ownerFormActiveSeqs.push_back(seq);
+        return OwnerFormClaim::Proceed;
+    }
+
+    // Render thread: release one active owner-form registration for `seq`, recording completion on success.
+    void EndOwnerForm(ProductId id, uint64_t seq, bool succeeded)
+    {
+        State* sp = StateOf(id);
+        if (!sp || !sp->node || sp->node->backend != Backend::Cpu)
+            return;
+        State& st = *sp;
+        std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
+        for (auto it = st.ownerFormActiveSeqs.begin(); it != st.ownerFormActiveSeqs.end(); ++it) {
+            if (*it == seq) {
+                st.ownerFormActiveSeqs.erase(it);
+                break;
+            }
+        }
+        if (succeeded)
+            RecordOwnerFormDoneLocked(st, seq);
+    }
+
     // Called from SlotSet::Seal via SlotTable::Resolve's onCpuWriting hook when a Backend::Cpu slot
     // is already in SlotState::Writing for frame `seq`. Finishes the remaining pure-CPU chunks under
     // the product's cpuChunkMutex and publishes the slot so Seal immediately accepts Published with
@@ -277,31 +322,7 @@ public:
         const Phase p = st.phase.load(std::memory_order_acquire);
         if ((p != Phase::Running && p != Phase::Completing) || st.seq != seq)
             return false;
-        if (p == Phase::Running) {
-            const ComputeOnce::FrameScope frameScope(static_cast<int64_t>(st.job.seq), "lane", static_cast<int64_t>(st.node->id));
-            for (;;) {
-                const uint64_t t0 = Now();
-                const ChunkResult r = st.producer->RunChunk(st.job, kTakeoverBudgetUs);
-                const uint64_t t1 = Now();
-                const uint64_t dt = t1 > t0 ? t1 - t0 : uint64_t(0);
-                st.costUs += dt;
-                st.counters.laneUs.fetch_add(dt, std::memory_order_relaxed);
-                if (r == ChunkResult::More)
-                    continue;
-                if (r == ChunkResult::Done) {
-                    st.phase.store(Phase::Completing, std::memory_order_release);
-                    break;
-                }
-                st.counters.chunkFailures.fetch_add(1, std::memory_order_relaxed);
-                st.phase.store(Phase::Abandoning, std::memory_order_release);
-                st.activeSeq.store(~uint64_t(0), std::memory_order_release);
-                AbandonJobLocked(st, &droppedSrc);
-                return true;
-            }
-        }
-        const StepOutcome res = CompleteJobLocked(st, &droppedSrc);
-        if (res == StepOutcome::Published)
-            st.counters.renderAssisted.fetch_add(1, std::memory_order_relaxed);
+        const StepOutcome res = TakeOverLocked(st, &droppedSrc);
         return res != StepOutcome::WaitingDevice;
     }
 
@@ -397,7 +418,69 @@ private:
         bool pinWaitCounted = false;   // this job already counted its wait on a pinned slot
         uint64_t costUs = 0;
         ChainOrder chain;         // ordered-chain products: the last published frame
+        // Protected strictly by cpuChunkMutex: serialises ComputeCpuOwnerForm vs PrepareJob.
+        std::vector<uint64_t> ownerFormActiveSeqs;
+        std::array<uint64_t, 16> ownerFormDoneSeqs{};
+        size_t ownerFormDoneCount = 0;
+        size_t ownerFormDoneHead = 0;
     };
+
+    static bool HasOwnerFormActiveLocked(const State& st, uint64_t seq)
+    {
+        for (uint64_t s : st.ownerFormActiveSeqs)
+            if (s == seq)
+                return true;
+        return false;
+    }
+
+    static bool HasOwnerFormDoneLocked(const State& st, uint64_t seq)
+    {
+        for (size_t i = 0; i < st.ownerFormDoneCount; ++i)
+            if (st.ownerFormDoneSeqs[i] == seq)
+                return true;
+        return false;
+    }
+
+    static void RecordOwnerFormDoneLocked(State& st, uint64_t seq)
+    {
+        if (HasOwnerFormDoneLocked(st, seq))
+            return;
+        st.ownerFormDoneSeqs[st.ownerFormDoneHead] = seq;
+        st.ownerFormDoneHead = (st.ownerFormDoneHead + 1u) % st.ownerFormDoneSeqs.size();
+        if (st.ownerFormDoneCount < st.ownerFormDoneSeqs.size())
+            ++st.ownerFormDoneCount;
+    }
+
+    // Precondition: cpuChunkMutex is held and phase is Running or Completing with st.seq matching caller.
+    StepOutcome TakeOverLocked(State& st, SourceFrameView* droppedSrc)
+    {
+        const Phase p = st.phase.load(std::memory_order_acquire);
+        if (p == Phase::Running) {
+            const ComputeOnce::FrameScope frameScope(static_cast<int64_t>(st.job.seq), "lane", static_cast<int64_t>(st.node->id));
+            for (;;) {
+                const uint64_t t0 = Now();
+                const ChunkResult r = st.producer->RunChunk(st.job, kTakeoverBudgetUs);
+                const uint64_t t1 = Now();
+                const uint64_t dt = t1 > t0 ? t1 - t0 : uint64_t(0);
+                st.costUs += dt;
+                st.counters.laneUs.fetch_add(dt, std::memory_order_relaxed);
+                if (r == ChunkResult::More)
+                    continue;
+                if (r == ChunkResult::Done) {
+                    st.phase.store(Phase::Completing, std::memory_order_release);
+                    break;
+                }
+                st.counters.chunkFailures.fetch_add(1, std::memory_order_relaxed);
+                st.phase.store(Phase::Abandoning, std::memory_order_release);
+                st.activeSeq.store(~uint64_t(0), std::memory_order_release);
+                return AbandonJobLocked(st, droppedSrc);
+            }
+        }
+        const StepOutcome res = CompleteJobLocked(st, droppedSrc);
+        if (res == StepOutcome::Published)
+            st.counters.renderAssisted.fetch_add(1, std::memory_order_relaxed);
+        return res;
+    }
 
     State* StateOf(ProductId id) { return id < states_.size() ? &states_[id] : nullptr; }
     const State* StateOf(ProductId id) const { return id < states_.size() ? &states_[id] : nullptr; }
@@ -565,7 +648,7 @@ private:
         if (adopt_ && st.node->backend == Backend::Cpu && job.out != nullptr && job.outBytes != 0
             && adopt_(st.node->id, st.seq, job.out, job.outBytes)) {
             std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
-            if (!st.laned.load(std::memory_order_acquire)) {
+            if (!st.laned.load(std::memory_order_acquire) || DiscontinuityMoved(st.seq)) {
                 st.phase.store(Phase::Abandoning, std::memory_order_release);
                 return true;
             }
@@ -575,7 +658,32 @@ private:
             return true;
         }
 
+        SourceFrameView droppedSrc;   // declared BEFORE cpuChunkMutex: destroyed AFTER unlock (lock-order invariant)
         auto enterWritingAndBegin = [&]() -> bool {
+            if (st.node->backend == Backend::Cpu && HasOwnerFormActiveLocked(st, st.seq)) {
+                st.pins.Unpin();
+                ReleaseSource(st, &droppedSrc);
+                *out = StepOutcome::WaitingSlot;
+                return false;
+            }
+            if (st.node->backend == Backend::Cpu && HasOwnerFormDoneLocked(st, st.seq)) {
+                if (!st.laned.load(std::memory_order_acquire)
+                    || DiscontinuityMoved(st.seq)
+                    || (indicator_ && indicator_->HasSealed() && st.seq + st.node->sealLag <= indicator_->LastSealed())
+                    || !st.set->LaneContinue(st.ticket)) {
+                    st.phase.store(Phase::Abandoning, std::memory_order_release);
+                    return true;
+                }
+                if (carriedAdopt_ && job.out != nullptr && job.outBytes != 0
+                    && carriedAdopt_(st.node->id, st.seq, job.out, job.outBytes)) {
+                    st.counters.workerAdopted.fetch_add(1, std::memory_order_relaxed);
+                    st.activeSeq.store(st.seq, std::memory_order_release);
+                    st.phase.store(Phase::Completing, std::memory_order_release);
+                    return true;
+                }
+                st.phase.store(Phase::Abandoning, std::memory_order_release);
+                return true;
+            }
             if (!st.laned.load(std::memory_order_acquire)
                 || DiscontinuityMoved(st.seq)
                 || (indicator_ && indicator_->HasSealed() && st.seq + st.node->sealLag <= indicator_->LastSealed())
@@ -740,6 +848,7 @@ private:
     std::function<uint64_t(ProductId)> releaseCompleted_;
     std::function<void(ProductId)> workerReusedSink_;
     std::function<bool(ProductId, uint64_t, uint8_t*, size_t)> adopt_;
+    std::function<bool(ProductId, uint64_t, uint8_t*, size_t)> carriedAdopt_;
     std::atomic<uint64_t> arrived_{ 0 };
     std::atomic<uint64_t> skipBefore_{ 0 };
     std::atomic<uint64_t> lateSkipBefore_{ 0 };   // B3 X1: SetLateSkipBefore (lowered by each node's sealLag)

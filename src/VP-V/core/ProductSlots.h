@@ -653,6 +653,7 @@ public:
     // an ancestor stays until every descendant that may record it has been sealed.
     void ReleaseAfter(uint64_t seq, uint64_t releaseValue = 0);
 
+    SealReason CurrentSealReason() const { return currentSealReason_; }
     uint64_t LiveFills() const { return liveFills_; }
     uint64_t FillDeclines() const { return fillDeclines_; }
 
@@ -895,6 +896,12 @@ private:
             out.finalReason = SealReason::InputMissing;
             return;
         }
+        struct SealReasonGuard {
+            SealReason& slot;
+            SealReason prev;
+            SealReasonGuard(SealReason& s, SealReason next) : slot(s), prev(s) { slot = next; }
+            ~SealReasonGuard() { slot = prev; }
+        } sealReasonGuard(currentSealReason_, out.seal.reason);
         if (!fill(n, seq, live, h, missing)) {
             set.CancelLive(seq);
             ++fillDeclines_;
@@ -967,6 +974,7 @@ private:
     std::vector<std::vector<uint64_t>> pendingMark_;   // per node, per slot: frame + 1 left Pending at its on-time seal
     uint64_t liveFills_ = 0;
     uint64_t fillDeclines_ = 0;
+    SealReason currentSealReason_ = SealReason::Accepted;
 };
 
 // Preallocated CPU storage for a CPU product: one buffer per ring slot and per live buffer.

@@ -21,6 +21,7 @@
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>
 #include <VP-V/modules/motion/estimation/VectorEngineFallbackSync.h>
+#include <VP-V/core/AnalysisLane.h>
 #include <VP-V/core/QueueWindow.h>
 #include <VP-V/core/ProductCatalog.h>
 #include <VP-V/core/VramUsers.h>
@@ -258,9 +259,9 @@ namespace VpMotion
 					if (stampHost) {
 						if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand()) {
 							const VpSkeleton::LaneLease lease = demand->LeaseFor(stampHost, VpSkeleton::kP2VectorPair);
-							if (lease.indicator) {
+							if (lease.indicator && !lease.indicator->HandedOver()) {
 								out = lease.indicator->StampOf(toSeq);
-								return true;
+								return !lease.indicator->HandedOver();
 							}
 						}
 					}
@@ -3248,8 +3249,12 @@ namespace MotionAhead
 		const VpSkeleton::SlotSet* const set = lease.table->Find(VpSkeleton::kP1HalfLuma);
 		if (!set || !set->LaneGranted())
 			return false;
-		if (set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
+		const VpSkeleton::Node* const p1Node = lease.table->NodeOf(VpSkeleton::kP1HalfLuma);
+		const VpIndicator::CounterMask p1Reads = p1Node ? p1Node->reads : VpIndicator::CounterMask(0);
+		if (VpSkeleton::PublishedSlotValid(*set, seq, lease.indicator, p1Reads))
 			return true;
+		if (lease.indicator != nullptr && lease.indicator->HandedOver())
+			return false;
 		const VpSkeleton::SlotWord w = set->WordFor(seq);
 		const uint64_t mine = seq + set->Ring();
 		if (w.seq > mine || (w.seq == mine && w.state != VpSkeleton::SlotState::Empty) ||
@@ -3286,7 +3291,9 @@ namespace MotionAhead
 		const VpSkeleton::SlotSet* const set = lease.table->Find(VpSkeleton::kP1HalfLuma);
 		if (!set || !set->LaneGranted())
 			return false;
-		if (set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
+		const VpSkeleton::Node* const p1Node = lease.table->NodeOf(VpSkeleton::kP1HalfLuma);
+		const VpIndicator::CounterMask p1Reads = p1Node ? p1Node->reads : VpIndicator::CounterMask(0);
+		if (VpSkeleton::PublishedSlotValid(*set, seq, lease.indicator, p1Reads))
 			return true;
 		const VpSkeleton::SlotWord w = set->WordFor(seq);
 		const uint64_t mine = seq + set->Ring();
@@ -3322,7 +3329,7 @@ namespace MotionAhead
 				const VpSkeleton::AcquireResult r = fm.memo->Acquire(VpSkeleton::kP1HalfLuma, seq, VpSkeleton::AcquireForm::Cpu);
 				if (lease.indicator != nullptr && lease.indicator->HandedOver())
 					return false;
-				if (r.Ok() && set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
+				if (r.Ok() && VpSkeleton::PublishedSlotValid(*set, seq, lease.indicator, p1Reads))
 					return true;
 			}
 			const VpSkeleton::SlotWord w2 = set->WordFor(seq);
@@ -3331,7 +3338,7 @@ namespace MotionAhead
 			st = (w2.seq == mine) ? w2.state : VpSkeleton::SlotState::Empty;
 			if (lease.indicator != nullptr && lease.indicator->HandedOver())
 				return false;
-			if (VpSkeleton::HasContent(st) && set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
+			if (VpSkeleton::HasContent(st) && VpSkeleton::PublishedSlotValid(*set, seq, lease.indicator, p1Reads))
 				return true;
 		}
 		if (st == VpSkeleton::SlotState::Claimed || st == VpSkeleton::SlotState::Writing)
@@ -3343,7 +3350,7 @@ namespace MotionAhead
 			{
 				if (lease.indicator != nullptr && lease.indicator->HandedOver())
 					return false;
-				if (set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
+				if (VpSkeleton::PublishedSlotValid(*set, seq, lease.indicator, p1Reads))
 					return true;
 				const VpSkeleton::SlotWord curW = set->WordFor(seq);
 				if (curW.seq > mine)
@@ -3355,7 +3362,7 @@ namespace MotionAhead
 			}
 			if (lease.indicator != nullptr && lease.indicator->HandedOver())
 				return false;
-			if (set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
+			if (VpSkeleton::PublishedSlotValid(*set, seq, lease.indicator, p1Reads))
 				return true;
 		}
 		return false;
@@ -3426,8 +3433,21 @@ namespace MotionAhead
 			}
 			else
 			{
-				const VpSkeleton::ReadInfo ri = set->Read(seq, true);
-				if (ri.kind != VpSkeleton::ReadInfo::None)
+				const VpSkeleton::Node* const p1Node = lease.table->NodeOf(VpSkeleton::kP1HalfLuma);
+				const VpIndicator::CounterMask p1Reads = p1Node ? p1Node->reads : VpIndicator::CounterMask(0);
+				const bool slotValid = VpSkeleton::PublishedSlotValid(*set, seq, lease.indicator, p1Reads);
+				if (lease.indicator != nullptr && lease.indicator->HandedOver())
+				{
+					if (waitSeq && *waitSeq == seq)
+					{
+						*waitSeq = 0;
+						if (waitPasses) *waitPasses = 0;
+					}
+					if (outInPlaceAttempted)
+						*outInPlaceAttempted = true;
+					return P1GateAction::SkipBypass;
+				}
+				if (slotValid)
 				{
 					if (waitSeq && *waitSeq == seq)
 					{

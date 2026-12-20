@@ -131,6 +131,8 @@ inline void BindLaneToMemo(AnalysisLane& lane, SkeletonMemo& memo, LaneGpuHandle
         const LaneLease lease = leases(id);
         if (!lease.Valid() || lease.table->Find(id) == nullptr)
             return LaneSlotSource::State::NotLaneProduct;
+        if (lease.indicator != nullptr && lease.indicator->HandedOver())
+            return LaneSlotSource::State::Pending;
         if (lease.bytes == nullptr || copy == nullptr)
             return LaneSlotSource::State::Absent;   // not a CPU product of the lane
         PublishedRead pr = PublishedRead::Absent;
@@ -145,11 +147,14 @@ inline void BindLaneToMemo(AnalysisLane& lane, SkeletonMemo& memo, LaneGpuHandle
         if (pr == PublishedRead::Copied)
             return LaneSlotSource::State::Present;
         copy->clear();
-        if (carried && carried->Copy(id, seq, lease.bytes->Bytes(), copy, lease.indicator))
+        const SlotSet* set = lease.table->Find(id);
+        if (carried && set != nullptr && !SlotBlocksCarried(*set, seq)
+            && (lease.indicator == nullptr || !lease.indicator->HandedOver())
+            && carried->Copy(id, seq, lease.bytes->Bytes(), copy, lease.indicator))
             return LaneSlotSource::State::Present;
         if (pr == PublishedRead::Recycled)
             return LaneSlotSource::State::Released;
-        if (const SlotSet* set = lease.table->Find(id)) {
+        if (set != nullptr) {
             const SlotWord w = set->WordFor(seq);
             const uint64_t mine = seq + set->Ring();
             if (w.seq == mine && (w.state == SlotState::Claimed || w.state == SlotState::Writing))

@@ -65,14 +65,28 @@ namespace VpSkeleton
 					{
 						if (onRenderThread)
 						{
-							const VpSkeleton::ReadInfo ri = set->Read(s, memo.AheadOfSeal(s));
-							if (ri.kind != VpSkeleton::ReadInfo::None && ri.index >= 0)
-								return true;
+							if (lease.indicator == nullptr || !lease.indicator->HandedOver())
+							{
+								const VpSkeleton::ReadInfo ri = set->Read(s, memo.AheadOfSeal(s));
+								if (ri.kind != VpSkeleton::ReadInfo::None && ri.index >= 0)
+								{
+									if (lease.indicator == nullptr)
+										return true;
+									const VpSkeleton::Node* node = lease.table->NodeOf(VpSkeleton::kP4SourceStats);
+									const VpIndicator::CounterMask mask = (node != nullptr && node->reads != 0)
+										? node->reads
+										: (ri.header != nullptr ? ri.header->reads : VpIndicator::CounterMask(0));
+									if (ri.header != nullptr
+										&& !lease.indicator->HandedOver()
+										&& VpIndicator::SameFor(ri.header->honoured, lease.indicator->StampOf(s), mask))
+										return true;
+								}
+							}
 						}
 						else
 						{
 							const VpSkeleton::PublishedRead pr = VpSkeleton::ReadPublishedBytes(
-								*set, *lease.bytes, s, [](const uint8_t*, size_t) {});
+								lease, VpSkeleton::kP4SourceStats, s, lease.bytes->Bytes(), [](const uint8_t*, size_t) {});
 							if (pr == VpSkeleton::PublishedRead::Copied)
 								return true;
 						}

@@ -225,6 +225,12 @@ public:
 
     void Clear();
 
+    void Erase(ProductId id, uint64_t seq);
+
+    void EraseProduct(ProductId id);
+
+    void EraseProductThrough(ProductId id, uint64_t upToSeq);
+
     void EraseSeq(uint64_t seq);
 
     template <class KeepFn>
@@ -288,11 +294,49 @@ struct LaneState {
 // plain ring writes - true on x86 (TSO: stores are not reordered with an earlier locked RMW). On a weakly ordered CPU (ARM)
 // that is not enough: the writer needs a release fence after the claim (and the reader's acquire fence stays), else a pass
 // could see new bytes under the old word. VP builds x64 only today; revisit before any ARM build.
+inline bool SlotBlocksCarried(const SlotSet& set, uint64_t seq)
+{
+    const SlotWord w = set.WordFor(seq);
+    const uint64_t mine = seq + set.Ring();
+    if (w.seq < mine)
+        return false;
+    if (w.seq > mine)
+        return w.state != SlotState::Empty;
+    return w.state == SlotState::Claimed
+        || w.state == SlotState::Writing
+        || w.state == SlotState::Rejected
+        || w.state == SlotState::RejectedLaneOwned
+        || w.state == SlotState::Abandoned
+        || w.state == SlotState::Released
+        || w.state == SlotState::ReleasedLaneOwned;
+}
+
+inline bool PublishedSlotValid(const SlotSet& set, uint64_t seq,
+                               const VpIndicator::Indicator* indicator = nullptr,
+                               VpIndicator::CounterMask readsMask = 0)
+{
+    if (indicator != nullptr && indicator->HandedOver())
+        return false;
+    const PublishedSlotView v = set.PublishedViewOf(seq);
+    if (!v.present)
+        return false;
+    if (indicator != nullptr) {
+        if (indicator->HandedOver())
+            return false;
+        const VpIndicator::CounterMask mask = readsMask != 0 ? readsMask : v.reads;
+        if (!v.hasStamp || !VpIndicator::SameFor(v.honoured, indicator->StampOf(seq), mask))
+            return false;
+    }
+    return true;
+}
+
 template <class Pass>
 inline PublishedRead ReadPublishedBytes(const SlotSet& set, const CpuBuffers& bufs, uint64_t seq, Pass&& pass,
                                         const VpIndicator::Indicator* indicator = nullptr,
                                         VpIndicator::CounterMask readsMask = 0)
 {
+    if (indicator != nullptr && indicator->HandedOver())
+        return PublishedRead::Recycled;
     const PublishedSlotView v0 = set.PublishedViewOf(seq);
     const bool isLane = v0.present && UsesLaneHeader(v0.state);
     const bool isLive = v0.present && UsesLiveHeader(v0.state);
@@ -308,6 +352,8 @@ inline PublishedRead ReadPublishedBytes(const SlotSet& set, const CpuBuffers& bu
     // B6 M-1 / MED-4: verify the atomically snapshotted honoured stamp (read inside PublishedViewOf with zero
     // non-atomic header access) against Indicator::StampOf(seq) so unchanged-dims seeks never return stale bytes.
     if (indicator != nullptr) {
+        if (indicator->HandedOver())
+            return PublishedRead::Recycled;
         const VpIndicator::CounterMask mask = readsMask != 0 ? readsMask : v0.reads;
         if (!v0.hasStamp || !VpIndicator::SameFor(v0.honoured, indicator->StampOf(seq), mask))
             return PublishedRead::Recycled;
@@ -645,6 +691,7 @@ public:
     LaneLease Lease(ProductId bytesProduct = ProductId(0xFFFFu)) const;
     const Regulator& GetRegulator() const { return regulator_; }
     std::shared_ptr<const CarriedCpuCache> CarriedCpu() const { return carried_; }
+    void ClearCarried() { if (carried_) carried_->Clear(); }
     // True iff any Backend::GpuCompute node currently has a chunked lane job in flight (Running / Completing).
     bool HasInFlightGpuJob() const;
     // Drains the published (ProductId, seq) GPU slots carried into the current state across a non-discontinuity
