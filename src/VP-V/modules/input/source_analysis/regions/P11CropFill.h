@@ -1057,6 +1057,7 @@ namespace Vpv
 								break;
 							}
 						}
+						ClearCpuProblemIfUnwantedLocked();
 					}
 					if (noteDrain)
 						Hub::ExtensionHub::Instance().NotePendingOriginalDrain(f.host);
@@ -1160,6 +1161,8 @@ namespace Vpv
 					}
 					if (cpuWanted)
 						RegisterCpuFillLocked(demand, true);
+					else
+						ClearCpuProblemIfUnwantedLocked();
 				}
 				if (c.seq >= 0 && !c.cadenceRepeat && cpuWanted && rb && c.image != nullptr
 					&& c.image->num_planes >= 1 && c.image->planes[0].texture != nullptr)

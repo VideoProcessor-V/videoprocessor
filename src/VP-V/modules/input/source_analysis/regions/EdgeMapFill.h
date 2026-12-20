@@ -396,6 +396,7 @@ namespace Vpv
 											h.readback->Release();
 									}
 								}
+								ClearCpuProblemIfUnwantedLocked();
 								break;
 							}
 						}
@@ -471,7 +472,9 @@ namespace Vpv
 						}
 						rb = h->readback;
 					}
-					if (cpuWanted && demand != nullptr && !cpuRegistered_.load(std::memory_order_acquire)
+					if (!cpuWanted)
+						ClearCpuProblemIfUnwantedLocked();
+					else if (demand != nullptr && !cpuRegistered_.load(std::memory_order_acquire)
 						&& (observedCpuDemand != demand || cpuProblem_.empty()))
 						RegisterCpuFillLocked(demand, true);
 				}
