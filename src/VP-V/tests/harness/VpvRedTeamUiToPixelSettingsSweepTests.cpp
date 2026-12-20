@@ -2894,7 +2894,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 						const std::vector<BYTE>& src = panPoolV210[static_cast<size_t>(f) % panPoolV210.size()];
 						std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
-						if (f >= 14 && f <= 32 && liveInterpStatus.find("interpolating") == std::string::npos)
+						if (f >= opt.warmupFrames && f <= opt.totalFrames - 2 && liveInterpStatus.find("interpolating") == std::string::npos)
 						{
 							CString st;
 							if (VpvCalls::GetDejudderStatus(h.extension, st) && !st.IsEmpty())
@@ -3721,28 +3721,6 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				};
 				for (const char* unexpectedFb : kUnexpectedGsActiveNoClampFallbacks)
 				{
-					if (legGsMin.fallbacksStatus.find(unexpectedFb) != std::string::npos)
-					{
-						std::vector<std::string> gsDiag;
-						for (const std::string& line : legGsMin.log)
-						{
-							if (line.find("Motion ahead") != std::string::npos
-								|| line.find("NVOF") != std::string::npos
-								|| line.find("OfferNativePlanar") != std::string::npos
-								|| line.find("P1") != std::string::npos
-								|| line.find("memo ahead") != std::string::npos
-								|| line.find("grain") != std::string::npos
-								|| line.find("Alpha backlog") != std::string::npos)
-							{
-								gsDiag.push_back(line);
-								if (gsDiag.size() >= 30u)
-									break;
-							}
-						}
-						Logger::WriteMessage(("[LIVEGS-MIN-DIAG] dejudderStatus=" + legGsMin.dejudderStatus +
-							"\nvpModuleStatus=" + legGsMin.vpModuleStatus +
-							"\n" + LogTail(gsDiag, 30u) + "\n").c_str());
-					}
 					Assert::IsTrue(legGsMin.fallbacksStatus.find(unexpectedFb) == std::string::npos,
 						SweepWide(std::string("LiveGs-Min must not emit fallback '") + unexpectedFb +
 							"', got: " + legGsMin.fallbacksStatus + "\n" + LogTail(legGsMin.log)).c_str());

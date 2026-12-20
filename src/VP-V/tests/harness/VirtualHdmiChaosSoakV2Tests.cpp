@@ -1855,6 +1855,7 @@ namespace VirtualHdmiChaosSoakV2Test
 		struct SameSourceSeqReuseHandshakeState
 		{
 			bool preInjected = false;
+			bool preDrainPauseDone = false;
 			bool completed = false;
 			int completedFrame = -1;
 			bool mutationRequiredRestart = true;
@@ -1898,25 +1899,6 @@ namespace VirtualHdmiChaosSoakV2Test
 			if (!ioState.preInjected || ioState.completed || f < preInjectFrame + 4)
 				return;
 
-			// 1. Poll GetDejudderStatus non-blockingly across frames [preInjectFrame + 4 .. mutateDeadlineFrame]
-			//    so RunSoakLeg keeps delivering frames and draining BOTH pre-mutation cadence repeats naturally!
-			std::string dejStr;
-			{
-				PumpWindowMessages();
-				CString st;
-				if (VpvCalls::GetDejudderStatus(h.extension, st))
-				{
-					dejStr = CStringA(st).GetString();
-					std::string ref;
-					(void)ParseRepeatsReusedStatus(dejStr, ioState.preReused, ioState.preTotal, ref);
-				}
-			}
-			if (ioState.preTotal < 2 && f < mutateDeadlineFrame)
-				return;
-			Assert::IsTrue(ioState.preTotal >= 2 && ioState.preReused > 0,
-				WideOf(label + ": pre-mutation RepeatRenderReuse failed to reuse cadence repeats by f=" +
-					std::to_string(f) + " (dejudderStatus='" + dejStr + "')").c_str());
-
 			auto waitQueueParked = [&]() {
 				bool avail = false;
 				uint64_t lastSub = ReadRendererSubmissionCounter(*h.renderer, avail);
@@ -1935,6 +1917,33 @@ namespace VirtualHdmiChaosSoakV2Test
 					}
 				}
 			};
+
+			// 1. Poll GetDejudderStatus non-blockingly across frames [preInjectFrame + 4 .. mutateDeadlineFrame]
+			//    so RunSoakLeg keeps delivering frames and draining BOTH pre-mutation cadence repeats naturally!
+			std::string dejStr;
+			{
+				PumpWindowMessages();
+				CString st;
+				if (VpvCalls::GetDejudderStatus(h.extension, st))
+				{
+					dejStr = CStringA(st).GetString();
+					std::string ref;
+					(void)ParseRepeatsReusedStatus(dejStr, ioState.preReused, ioState.preTotal, ref);
+				}
+			}
+			// After Repeat #1 executes, pause once so the queue drains back to <= PrefillTargetLocked()
+			// and Repeat #2 is no longer blocked behind a full queue by the 60 ms feed loop.
+			if (ioState.preTotal == 1 && !ioState.preDrainPauseDone && f < mutateDeadlineFrame)
+			{
+				ioState.preDrainPauseDone = true;
+				waitQueueParked();
+				return;
+			}
+			if (ioState.preTotal < 2 && f < mutateDeadlineFrame)
+				return;
+			Assert::IsTrue(ioState.preTotal >= 2 && ioState.preReused > 0,
+				WideOf(label + ": pre-mutation RepeatRenderReuse failed to reuse cadence repeats by f=" +
+					std::to_string(f) + " (dejudderStatus='" + dejStr + "')").c_str());
 
 			// 2. Lock-step park S_head_repeat (cadenceRepeat=true, sourceSequence == S_head) at m_frameQueue.front()
 			//    right after S_head (!cadenceRepeat) renders and writes capPre!

@@ -7626,7 +7626,7 @@ namespace SkeletonModuleTestsNs
 			Assert::IsNotNull(demandsA[0].by, L"hostA: demand requester must be preserved");
 			Assert::AreEqual(std::string("motion_ahead"), std::string(demandsA[0].by),
 				L"hostA: demand requester must be motion_ahead");
-			Assert::IsTrue(memoA.DeclaredFillHistory() >= 3u,
+			Assert::AreEqual<uint16_t>(3u, memoA.DeclaredFillHistory(),
 				L"hostA: DeclaredFillHistory() must preserve off-thread bypass keepFrames (3) under lane keepFrames (1)");
 
 			// Populate measuredBytes_ via render-thread Acquire so MakeAheadNeed includes (kP1HalfLuma, Cpu) non-vacuously.
@@ -7791,6 +7791,27 @@ namespace SkeletonModuleTestsNs
 				Assert::IsNotNull(demandsEq[0].by, L"negative control 2d: winning requester must be non-null");
 				Assert::AreEqual(std::string("core_bypass"), std::string(demandsEq[0].by),
 					L"negative control 2d: winning requester at equal depth must be core_bypass");
+				const VpSkeleton::AcquireResult acqEq = memoEqClass.Acquire(VpSkeleton::kP1HalfLuma, 1u, VpSkeleton::AcquireForm::Cpu);
+				Assert::IsTrue(acqEq.Ok(), L"negative control 2d: render-thread Acquire must succeed to populate measuredBytes_");
+				const VpSkeleton::AheadNeed needEq = memoEqClass.MakeAheadNeed(VpSkeleton::QueueWindow());
+				size_t eqCostCount = 0u;
+				VpSkeleton::JobClass eqCostCls = VpSkeleton::JobClass::Fill;
+				uint16_t eqDeclaredDepth = 0u;
+				for (const VpSkeleton::AheadCost& cost : needEq.costs)
+				{
+					if (cost.id == kP1Id && cost.form == 0u)
+					{
+						++eqCostCount;
+						eqCostCls = cost.cls;
+						eqDeclaredDepth = cost.declaredDepth;
+					}
+				}
+				Assert::AreEqual<size_t>(1u, eqCostCount,
+					L"negative control 2d: measured (kP1HalfLuma, Cpu) must appear once in MakeAheadNeed");
+				Assert::IsTrue(eqCostCls == VpSkeleton::JobClass::Core,
+					L"negative control 2d: MakeAheadNeed must report JobClass::Core for equal-depth core_bypass winner");
+				Assert::AreEqual<uint16_t>(2u, eqDeclaredDepth,
+					L"negative control 2d: MakeAheadNeed declaredDepth must equal 2");
 			}
 
 			// ---- 4. Negative control 3: lane unconditional aheadDepth=2 not clobbered by conditional off-thread bypass ----

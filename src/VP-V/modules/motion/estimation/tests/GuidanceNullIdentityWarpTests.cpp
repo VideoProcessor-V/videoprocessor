@@ -9,9 +9,12 @@
 #include <VP-V/modules/motion/estimation/global_model/link/GuidanceCountsRing.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraGuidanceGpu.h>
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
+#include <VP-V/modules/motion/consumers/DejudderPolicy.h>
 #include <VP-V/core/VramUsers.h>
 
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <memory>
 #include <thread>
 
@@ -3741,6 +3744,279 @@ namespace VideoProcessorTest
 			}
 
 			AssertCleanLibplaceboLog(log, "ReciprocalSadRescuesFlatBandOfTrustPenaltyAndRejectsMatchedOpposingOccluder");
+		}
+
+		// Red-green: when holdHysteresis == 2 and estStillZero == true, a block that starts StillZero (eff=1, v=(0,0)),
+		// fast-drops to eff=0 on an untrusted pair (raw=0), and immediately sees a moving match (raw=1, |v| >= 8 px)
+		// on the next pair must be admitted immediately (eff=1) instead of being suppressed by count=0.
+		// Negative control: a sustained untrusted block (raw=0, raw=0) resets count=0 on the second untrusted pair,
+		// so the first matching pair (raw=1) must remain held (eff=0) and only the second matching pair admits (eff=1).
+		BEGIN_TEST_METHOD_ATTRIBUTE(HoldHysteresisStillZeroFastDropAdmitsNextFrameMovingEdgeAndPreservesSustainedHold)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(HoldHysteresisStillZeroFastDropAdmitsNextFrameMovingEdgeAndPreservesSustainedHold)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			ScopedPlLogCapture logGuard(fixture, &log);
+			pl_gpu gpu = fixture.Gpu();
+
+			// Same proven textured geometry as HoldHysteresisNeedsTwoFrames: block (5, 3) matches cleanly in P
+			// with moving displacement (dx=12, dy=6, |v|=13.42 >= 8 px) and fails to match in Q (landing replaced).
+			constexpr int kWidth = 256, kHeight = 128;
+			constexpr int kDx = 12, kDy = 6, kBx = 5, kBy = 3;
+			auto chroma = [](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); };
+			const DejudderFrame a = MakeDejudderFrame(kWidth, kHeight, [](int x, int y) { return DejudderTexture(x, y); }, chroma);
+			auto landing = [](int x, int y)
+			{
+				return x >= kBx * 16 + kDx - 4 && x < kBx * 16 + kDx + 20 &&
+					y >= kBy * 16 + kDy - 4 && y < kBy * 16 + kDy + 20;
+			};
+			const DejudderFrame p = MakeDejudderFrame(kWidth, kHeight,
+				[](int x, int y) { return DejudderTexture(x - kDx, y - kDy); },
+				[](int x, int y, int c) { return DejudderTexture((x - kDx / 2) * 2, y - kDy, 7 + c); });
+			const DejudderFrame q = MakeDejudderFrame(kWidth, kHeight,
+				[&](int x, int y) { return landing(x, y) ? DejudderTexture(x, y, 33) : DejudderTexture(x - kDx, y - kDy); },
+				[](int x, int y, int c) { return DejudderTexture((x - kDx / 2) * 2, y - kDy, 7 + c); });
+
+			DejudderGpuPlanes pa, pp, pq;
+			UploadDejudderFrame(gpu, a, pa);
+			UploadDejudderFrame(gpu, p, pp);
+			UploadDejudderFrame(gpu, q, pq);
+
+			Dejudder::Settings settings = DejudderTestSettings();
+			settings.holdHysteresis = 2;
+			settings.estStillZero = true;
+			settings.opticalFlow = false;
+			settings.estSplit = false;
+			settings.pictureArea = false;
+			settings.hostReadable = true;
+
+			auto runStep = [&](Dejudder::MotionWarp& w, const Dejudder::Planes& b) -> DejudderField {
+				Assert::IsTrue(w.Estimate(pa.planes, b), ExtendedRangeGpuProbe::ToWide(w.LastError()).c_str());
+				pl_gpu_finish(gpu);
+				return DownloadField(gpu, w);
+			};
+			auto trustAt = [](const DejudderField& f, int bx, int by) -> float {
+				return f.texels[(static_cast<size_t>(by) * static_cast<size_t>(f.blocksX) + static_cast<size_t>(bx)) * 4u + 2u];
+			};
+
+			// Sequence 1: StillZero (A,A -> eff=1, v=(0,0)) -> single untrusted drop (Q -> eff=0) -> moving match (P -> eff=1 immediately).
+			{
+				Dejudder::MotionWarp warp(fixture.Log(), gpu, settings);
+				(void)runStep(warp, pa.planes);
+				const DejudderField still = runStep(warp, pa.planes);
+				Assert::IsTrue(trustAt(still, kBx, kBy) > 0.5f, L"precondition: block must enter StillZero trusted state after (A, A) x2");
+				Assert::IsTrue(std::hypot(still.vx(kBx, kBy), still.vy(kBx, kBy)) < 0.0625f,
+					L"precondition: StillZero block must carry zero vector (|v| < 1/16 px)");
+
+				const DejudderField drop1 = runStep(warp, pq.planes);
+				Assert::IsTrue(trustAt(drop1, kBx, kBy) < 0.5f,
+					L"StillZero block must fast-drop eff to 0 immediately on untrusted pair Q");
+
+				const DejudderField admit = runStep(warp, pp.planes);
+				Assert::IsTrue(trustAt(admit, kBx, kBy) > 0.5f,
+					L"after StillZero fast-drop, next-frame moving match P must be admitted immediately (eff=1, count=hysteresis-1)");
+				Assert::IsTrue(std::hypot(admit.vx(kBx, kBy), admit.vy(kBx, kBy)) >= 8.0f,
+					L"admitted moving block must carry moving vector (|v| >= 8 px)");
+			}
+
+			// Sequence 2 (negative control): StillZero -> two consecutive untrusted pairs (Q, Q) -> P (held) -> P (admitted).
+			{
+				Dejudder::MotionWarp warpNeg(fixture.Log(), gpu, settings);
+				(void)runStep(warpNeg, pa.planes);
+				const DejudderField negStill = runStep(warpNeg, pa.planes);
+				Assert::IsTrue(trustAt(negStill, kBx, kBy) > 0.5f, L"negative control precondition: StillZero trusted");
+				Assert::IsTrue(std::hypot(negStill.vx(kBx, kBy), negStill.vy(kBx, kBy)) < 0.0625f,
+					L"negative control precondition: StillZero vector");
+
+				const DejudderField negDrop1 = runStep(warpNeg, pq.planes);
+				Assert::IsTrue(trustAt(negDrop1, kBx, kBy) < 0.5f, L"negative control: first Q fast-drops eff to 0");
+				const DejudderField negDrop2 = runStep(warpNeg, pq.planes);
+				Assert::IsTrue(trustAt(negDrop2, kBx, kBy) < 0.5f,
+					L"negative control: second consecutive Q keeps eff=0 and resets count=0");
+
+				const DejudderField negMatch1 = runStep(warpNeg, pp.planes);
+				Assert::IsTrue(trustAt(negMatch1, kBx, kBy) < 0.5f,
+					L"negative control: after sustained untrusted (Q, Q), first match P must stay held (eff < 0.5)");
+				const DejudderField negMatch2 = runStep(warpNeg, pp.planes);
+				Assert::IsTrue(trustAt(negMatch2, kBx, kBy) > 0.5f,
+					L"negative control: second consecutive match P must admit (eff=1)");
+				Assert::IsTrue(std::hypot(negMatch2.vx(kBx, kBy), negMatch2.vy(kBx, kBy)) >= 8.0f,
+					L"negative control: admitted moving block must carry moving vector (|v| >= 8 px)");
+			}
+
+			AssertCleanLibplaceboLog(log, "HoldHysteresisStillZeroFastDropAdmitsNextFrameMovingEdgeAndPreservesSustainedHold");
+		}
+
+		// Red-green: CONSISTENCY_BODY under opticalFlow + opticalFlowFbCheck + opticalFlowCostTrust + textureTolerance (0.25f)
+		// must fail closed (trust < 0.5) on:
+		//   (i)  a block with +Inf luma in from_half (via R32F a.luma + out-of-reach forward vector emitting finite 1e4 SAD so
+		//        only TEXTURE_TOL's extra_ = +Inf can wrongly certify good == true), while a finite sibling block stays trusted (> 0.5);
+		//   (ii) a block with NaN flow.costWeight even when TEXTURE_TOL is active and the block matches photometrically (SAD == 0),
+		//        while a finite costWeight == 1.0 sibling block stays trusted (> 0.5).
+		BEGIN_TEST_METHOD_ATTRIBUTE(ConsistencyPassFailsClosedOnNonFiniteOfWeightCostAndTextureTol)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ConsistencyPassFailsClosedOnNonFiniteOfWeightCostAndTextureTol)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string log;
+			ScopedPlLogCapture logGuard(fixture, &log);
+			pl_gpu gpu = fixture.Gpu();
+
+			constexpr int kTestW = 256, kTestH = 128;
+			constexpr int kHalfW = kTestW / 2, kHalfH = kTestH / 2;
+			constexpr int kGridW = (kHalfW + 3) / 4, kGridH = (kHalfH + 3) / 4;
+			constexpr int kCells = kGridW * kGridH;
+			constexpr int kBadBx = 4, kBadBy = 4;
+			constexpr int kSibBx = 10, kSibBy = 4;
+
+			pl_fmt r32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsNotNull(r32f, L"No sampleable R32F format");
+			pl_fmt rg16 = pl_find_fmt(gpu, PL_FMT_UNORM, 2, 16, 16,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(rg16, L"No storable RG16 format");
+
+			const std::vector<uint16_t> neutralChroma(static_cast<size_t>(kTestW / 2) * static_cast<size_t>(kTestH) * 2u, uint16_t(32768));
+			auto uploadFloatFrame = [&](const std::vector<float>& lumaData, DejudderGpuPlanes& out) {
+				out.gpu = gpu;
+				pl_tex_params lp{};
+				lp.w = kTestW;
+				lp.h = kTestH;
+				lp.format = r32f;
+				lp.sampleable = true;
+				lp.initial_data = lumaData.data();
+				out.planes.luma = pl_tex_create(gpu, &lp);
+				pl_tex_params cp{};
+				cp.w = kTestW / 2;
+				cp.h = kTestH;
+				cp.format = rg16;
+				cp.sampleable = true;
+				cp.host_readable = true;
+				cp.initial_data = neutralChroma.data();
+				out.planes.chroma = pl_tex_create(gpu, &cp);
+				out.planes.chromaShiftX = 1;
+				out.planes.chromaShiftY = 0;
+				Assert::IsNotNull(out.planes.luma, L"failed to create R32F luma texture");
+				Assert::IsNotNull(out.planes.chroma, L"failed to create RG16 chroma texture");
+			};
+
+			Dejudder::Settings s = DejudderTestSettings();
+			s.opticalFlow = true;
+			s.opticalFlowFbCheck = true;
+			s.opticalFlowCostTrust = true;
+			s.opticalFlowGlobal = false;
+			s.estCandidates = false;
+			s.blockTaper = false;
+			s.estQpel = false;
+			s.vectorSmooth = false;
+			s.verifyPixels = false;
+			s.estStillZero = false;
+			s.estSplit = false;
+			s.holdHysteresis = 1;
+			s.textureTolerance = 0.25f;
+			s.matchTolerance = 3.0f;
+			s.consistencyPixels = 1.0f;
+			s.pictureArea = false;
+			s.globalPrior = false;
+			s.lowRes = false;
+			s.generalRates = false;
+			s.referenceHeight = 0.0f;
+			s.hostReadable = true;
+
+			auto makeZeroFlow = [kHalfW, kHalfH, kGridW, kGridH, kCells]() {
+				auto flow = std::make_shared<MotionAhead::Flow>();
+				flow->halfW = kHalfW;
+				flow->halfH = kHalfH;
+				flow->gridW = kGridW;
+				flow->gridH = kGridH;
+				flow->forward.assign(static_cast<size_t>(kCells) * 2u, 0);
+				flow->backward.assign(static_cast<size_t>(kCells) * 2u, 0);
+				flow->forwardCost.assign(static_cast<size_t>(kCells), 10u);
+				flow->backwardCost.assign(static_cast<size_t>(kCells), 10u);
+				MotionAhead::FlowExtras(*flow);
+				flow->fbError.assign(static_cast<size_t>(kCells), 0.0f);
+				flow->costWeight.assign(static_cast<size_t>(flow->blocksX) * static_cast<size_t>(flow->blocksY), 1.0f);
+				return flow;
+			};
+			auto trustAt = [](const DejudderField& f, int bx, int by) -> float {
+				return f.texels[(static_cast<size_t>(by) * static_cast<size_t>(f.blocksX) + static_cast<size_t>(bx)) * 4u + 2u];
+			};
+
+			// (i) +Inf in from_half at block (4, 4) under TEXTURE_TOL with out-of-reach fwd vector (finite 1e4 SAD sentinel).
+			{
+				std::vector<float> aLuma(static_cast<size_t>(kTestW) * static_cast<size_t>(kTestH), 0.5f);
+				const std::vector<float> bLuma(static_cast<size_t>(kTestW) * static_cast<size_t>(kTestH), 0.5f);
+				aLuma[static_cast<size_t>(kBadBy * 16 + 8) * static_cast<size_t>(kTestW) + static_cast<size_t>(kBadBx * 16 + 8)] =
+					std::numeric_limits<float>::infinity();
+				DejudderGpuPlanes a, b;
+				uploadFloatFrame(aLuma, a);
+				uploadFloatFrame(bLuma, b);
+
+				const int reachPx = static_cast<int>(std::ceil(DejudderPolicy::OpticalFlowReach(
+					DejudderPolicy::ScaledSearchRange(s.coarseRange, s.referenceHeight, kTestH)))) + 16;
+				Assert::IsTrue(reachPx > 0 && reachPx <= 1000, L"precondition: reachPx fits in S10.5 int16_t");
+				auto flow = makeZeroFlow();
+				for (int dy = 0; dy < 2; ++dy)
+					for (int dx = 0; dx < 2; ++dx)
+						flow->forward[(static_cast<size_t>(kBadBy * 2 + dy) * static_cast<size_t>(kGridW) + static_cast<size_t>(kBadBx * 2 + dx)) * 2u] =
+							static_cast<int16_t>(reachPx * 32);
+
+				Dejudder::MotionWarp warp(fixture.Log(), gpu, s);
+				warp.SetExternalFlow(flow);
+				Assert::IsTrue(warp.Estimate(a.planes, b.planes), L"+Inf from_half Estimate failed");
+				pl_gpu_finish(gpu);
+				Assert::IsTrue(warp.OpticalFlowUsed(), L"external flow must drive Forward/Backward directly");
+
+				const DejudderField field = DownloadField(gpu, warp);
+				const DejudderField fwd = DownloadField(gpu, warp, warp.Forward());
+				const size_t idxF = (static_cast<size_t>(kBadBy) * static_cast<size_t>(fwd.blocksX) + static_cast<size_t>(kBadBx)) * 4u;
+				Assert::IsTrue(std::isfinite(fwd.texels[idxF + 2u]) && fwd.texels[idxF + 2u] > 9000.0f,
+					L"precondition: out-of-reach forward vector emits finite 1e4 SAD so only TEXTURE_TOL extra_=+Inf can pass");
+				Assert::IsTrue(trustAt(field, kBadBx, kBadBy) < 0.5f,
+					L"+Inf luma in from_half under TEXTURE_TOL must fail closed (trust < 0.5)");
+				Assert::IsTrue(trustAt(field, kSibBx, kSibBy) > 0.5f,
+					L"negative control: clean finite sibling block must remain trusted (trust > 0.5)");
+			}
+
+			// (ii) NaN flow.costWeight at block (4, 4) with TEXTURE_TOL active on finite photometrically matching texture.
+			{
+				std::vector<float> aLuma(static_cast<size_t>(kTestW) * static_cast<size_t>(kTestH), 0.5f);
+				for (int y = 0; y < kTestH; ++y)
+					for (int x = 0; x < kTestW; ++x)
+						aLuma[static_cast<size_t>(y) * static_cast<size_t>(kTestW) + static_cast<size_t>(x)] =
+							((x / 2) & 1) ? 0.51f : 0.50f;
+				DejudderGpuPlanes a, b;
+				uploadFloatFrame(aLuma, a);
+				uploadFloatFrame(aLuma, b);
+
+				auto flow = makeZeroFlow();
+				flow->costWeight[static_cast<size_t>(kBadBy) * static_cast<size_t>(flow->blocksX) + static_cast<size_t>(kBadBx)] =
+					std::numeric_limits<float>::quiet_NaN();
+
+				Dejudder::MotionWarp warp(fixture.Log(), gpu, s);
+				warp.SetExternalFlow(flow);
+				Assert::IsTrue(warp.Estimate(a.planes, b.planes), L"NaN costWeight Estimate failed");
+				pl_gpu_finish(gpu);
+				Assert::IsTrue(warp.OpticalFlowUsed(), L"external flow must drive Forward/Backward directly");
+
+				const DejudderField field = DownloadField(gpu, warp);
+				const DejudderField fwd = DownloadField(gpu, warp, warp.Forward());
+				const size_t idxF = (static_cast<size_t>(kBadBy) * static_cast<size_t>(fwd.blocksX) + static_cast<size_t>(kBadBx)) * 4u;
+				Assert::IsTrue(fwd.texels[idxF + 2u] <= s.matchTolerance,
+					L"precondition: block matches photometrically (raw SAD <= matchTolerance)");
+				Assert::AreEqual(0.0f, fwd.texels[idxF + 3u], 1e-4f,
+					L"precondition: non-finite costWeight must be clamped to 0.0 on upload");
+				Assert::IsTrue(trustAt(field, kBadBx, kBadBy) < 0.5f,
+					L"NaN flow.costWeight must fail closed (trust < 0.5) even with TEXTURE_TOL active and photometric match");
+				Assert::IsTrue(trustAt(field, kSibBx, kSibBy) > 0.5f,
+					L"negative control: finite costWeight==1.0 sibling block must remain trusted (trust > 0.5)");
+			}
+
+			AssertCleanLibplaceboLog(log, "ConsistencyPassFailsClosedOnNonFiniteOfWeightCostAndTextureTol");
 		}
 	};
 }

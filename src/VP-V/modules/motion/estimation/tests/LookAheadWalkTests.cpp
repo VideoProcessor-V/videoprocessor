@@ -1252,5 +1252,233 @@ namespace LookAheadWalkTest
 			Assert::IsTrue(impl.fallbacks.Engaged("motion ahead P1"),
 				L"negative control: bypassed P1 must keep 'motion ahead P1' fallback engaged");
 		}
+
+		// Red-green: on a native planar unconverted (P010, converted == nullptr, !dolbyVisionTunnel) frame whose
+		// EvaluateP1Gate returns Defer, when breakBefore == true (non-adjacent timestamp vs motionAheadPrev) and
+		// pendingEpochBoundary == false, MotionAhead::RunQueueWalk still calls OfferNativePlanarAheadP1IfUnfed,
+		// submits with breakBefore == true, resets the P1 defer streak, and advances motionAheadPrev so the next
+		// contiguous frame submits with breakBefore == false.
+		// Negative control: when pendingEpochBoundary == true, RunQueueWalk must NOT offer P1 or submit, and must
+		// increment motionAheadP1Deferred / motionAheadP1DeferStreak (preserving the cross-epoch boundary guard).
+		BEGIN_TEST_METHOD_ATTRIBUTE(NativePlanarBreakBeforeStillOffersAheadP1AndAdvancesPrevAfterGap)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(NativePlanarBreakBeforeStillOffersAheadP1AndAdvancesPrevAfterGap)
+		{
+			struct FakeNativeState
+			{
+				std::shared_ptr<FakeMode> displayMode;
+				bool dolbyVisionTunnel = false;
+				VideoFrameEncoding videoFrameEncoding = VideoFrameEncoding::P010;
+			};
+			struct FakeNativeFrame
+			{
+				std::shared_ptr<int> addRefs = std::make_shared<int>(0);
+				long long timestamp = 0;
+				bool discontinuity = false;
+				long long GetTimingTimestamp() const { return timestamp; }
+				bool IsSourceDiscontinuity() const { return discontinuity; }
+				void SourceBufferAddRef() { ++*addRefs; }
+			};
+			struct FakeNativeQueued
+			{
+				FakeNativeFrame frame;
+				std::shared_ptr<FakeNativeState> state;
+				std::shared_ptr<const FakeConverted> converted;
+				std::shared_ptr<int> analysis;
+				FakeIdentity activePictureIdentity;
+				double filmHz = 0.0;
+				long long arrivalQpc = 0;
+				bool gapBefore = false, filmUpdate = false, cadenceRepeat = false;
+				bool pendingEpochBoundary = false;
+				unsigned long long sourceSequence = 0;
+			};
+			struct RecordingProducer
+			{
+				MotionAhead::Producer::Health health;
+				std::vector<std::pair<unsigned long long, bool>> submitted;
+				MotionAhead::Producer::Health GetHealth() const { return health; }
+				unsigned long long LastSubmitted() const { return submitted.empty() ? 0ull : submitted.back().first; }
+				void SetLead(int) {}
+				void Submit(unsigned long long seq, unsigned long long, const AnalysisLumaSource&, bool breakBefore, int = 0)
+				{
+					submitted.emplace_back(seq, breakBefore);
+				}
+			};
+			struct NativeP1WalkImpl
+			{
+				FallbackStatus::Registry fallbacks;
+				void SyncFallback(const FallbackCatalog::Decision& d) { FallbackCatalog::Sync(fallbacks, d); }
+				FallbackCatalog::LookAheadFailures motionAheadFailures = FallbackCatalog::MotionAheadWorker();
+				FakeValidity motionValidity;
+				std::atomic<size_t> queuedFutureFrames{ 2 };
+				struct { bool vectorDemand = false, timingContinuityFixes = true, motionHistoryFixes = false; } activeSettings;
+				std::atomic<int> queueAheadCapacity{ 4 };
+				VectorDemand::Decision vectorDemand;
+				struct
+				{
+					std::atomic<int> motionAheadConfigured{ 2 }, motionAheadDepth{ 2 };
+					bool motionAheadEngaged = true;
+					unsigned long long motionAheadEngagedGeneration = 1;
+					std::shared_ptr<RecordingProducer> motionProducer;
+					bool motionAheadPrevKnown = false;
+					unsigned long long motionAheadPrevGeneration = 0;
+					DejudderPolicy::MotionAheadFrame motionAheadPrev;
+					std::atomic<unsigned long long> motionAheadP1Deferred{ 0 };
+					std::atomic<uint64_t> motionAheadP1LastDeferredSeq{ 0 };
+					std::atomic<unsigned long long> motionAheadP1DeferStreak{ 0 };
+					std::atomic<unsigned long long> motionAheadP1DeferMaxStreak{ 0 };
+					uint64_t motionAheadP1WaitSeq = 0;
+					unsigned long long motionAheadP1WaitPasses = 0;
+					bool motionAheadP1BypassShown = false;
+					uint64_t motionAheadLastBypassedSeq = 0;
+				} vectorEngine;
+				template <class... A> static Prepared PrepareFrameAnalysis(A&&...) { Prepared p; p.source = ValidLuma(); return p; }
+			};
+			struct NativeLeaseMemoDemand final : public Vpv::Hub::ISkeletonModule, public Vpv::Skeleton::IExternalDemand
+			{
+				const void* host = nullptr;
+				VpSkeleton::LaneLease lease;
+				std::shared_ptr<VpSkeleton::SkeletonMemo> memo;
+				const char* Name() const override { return "test.native_planar_break_before_p1"; }
+				void* Query(const char* id) override
+				{
+					return (id && std::string(id) == Vpv::Skeleton::kExternalDemandQueryId)
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(this) : nullptr;
+				}
+				void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&, const std::vector<VpSkeleton::ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				bool HasSourceFrame(const void*, uint64_t) const override { return false; }
+				VpSkeleton::LaneLease LeaseFor(const void* h, VpSkeleton::ProductId id) override
+				{
+					return (h == host && id == VpSkeleton::kP1HalfLuma) ? lease : VpSkeleton::LaneLease();
+				}
+				Vpv::Skeleton::FrameMemo MemoFor(const void* h, uint64_t seq) override
+				{
+					if (h != host || !memo)
+						return Vpv::Skeleton::FrameMemo();
+					Vpv::Skeleton::FrameMemo fm;
+					fm.memo = memo;
+					fm.host = h;
+					fm.seq = seq;
+					return fm;
+				}
+			};
+
+			auto makeNativeFrame = [](unsigned long long seq, long long timestampMs, bool gapBefore, bool pendingEpochBoundary) {
+				FakeNativeQueued q;
+				q.state = std::make_shared<FakeNativeState>();
+				q.state->displayMode = std::make_shared<FakeMode>();
+				q.state->dolbyVisionTunnel = false;
+				q.state->videoFrameEncoding = VideoFrameEncoding::P010;
+				q.frame.timestamp = timestampMs;
+				q.frame.discontinuity = false;
+				q.gapBefore = gapBefore;
+				q.pendingEpochBoundary = pendingEpochBoundary;
+				q.sourceSequence = seq;
+				return q;
+			};
+
+			VpIndicator::Indicator ind(13, 64);
+			VpSkeleton::Graph g;
+			VpSkeleton::Node n;
+			n.id = VpSkeleton::kP1HalfLuma;
+			n.backend = VpSkeleton::Backend::Cpu;
+			n.ring = 16;
+			n.livePool = 2;
+			n.bufferBytes = 16;
+			g.nodes.push_back(n);
+			g.valid = true;
+
+			auto table = std::make_shared<VpSkeleton::SlotTable>(g);
+			auto bufs = std::make_shared<VpSkeleton::CpuBuffers>(n);
+			VpSkeleton::SlotSet* set = table->Find(VpSkeleton::kP1HalfLuma);
+			Assert::IsNotNull(set);
+			set->SeedFrom(10);
+			set->SetLaneGranted(true);
+
+			int laneToken = 0;
+			VpSkeleton::LaneSlotSource laneSrc;
+			laneSrc.token = &laneToken;
+			laneSrc.copyPublished = [](VpSkeleton::ProductId, uint64_t, std::vector<uint8_t>*) {
+				return VpSkeleton::LaneSlotSource::State::Absent;
+			};
+			auto memo = std::make_shared<VpSkeleton::SkeletonMemo>();
+			memo->SetRenderThread(std::this_thread::get_id());
+			memo->BindLane(laneSrc, {});
+			VpSkeleton::QueueWindow win;
+			win.ahead = 4;
+			win.aheadCompute = 4;
+			memo->SetWindow(win);
+			memo->OnSeal(10);
+			Assert::IsTrue(memo->LaneBound(), L"precondition: SkeletonMemo must be lane-bound");
+			Assert::IsTrue(memo->AheadOfSeal(11), L"precondition: seq 11 must be ahead of seal 10");
+
+			NativeP1WalkImpl impl;
+			impl.vectorEngine.motionProducer = std::make_shared<RecordingProducer>();
+			// Seed a prior positive timestamp (0.100 s) so seq 11 (0.500 s) trips AdjacentPairTimes -> breakBefore == true,
+			// while seq 12 (0.542 s) is adjacent to seq 11 (delta 0.042 s <= 1.5/24 s) and NOT adjacent to 0.100 s.
+			impl.vectorEngine.motionAheadPrevKnown = true;
+			impl.vectorEngine.motionAheadPrevGeneration = 1;
+			impl.vectorEngine.motionAheadPrev.time = 0.100;
+			impl.vectorEngine.motionAheadPrev.filmClock = false;
+			impl.vectorEngine.motionAheadP1DeferStreak.store(2ull, std::memory_order_relaxed);
+			const std::atomic<double> rate{ 24.0 };
+			const FakeClock clock;
+
+			NativeLeaseMemoDemand* mod = new NativeLeaseMemoDemand();
+			mod->host = &impl;
+			mod->lease.hold = table;
+			mod->lease.table = table.get();
+			mod->lease.bytes = bufs.get();
+			mod->lease.generation = 1;
+			mod->lease.indicator = &ind;
+			mod->memo = memo;
+			Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(mod));
+			struct HubResetGuard { ~HubResetGuard() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); } } hubGuard;
+
+			// Case 1: breakBefore == true with pendingEpochBoundary == false still offers ahead P1 on native planar P010,
+			// resets the defer streak, submits seq 11 (breakBefore=true), and advances motionAheadPrev so seq 12 submits
+			// contiguously (breakBefore=false).
+			std::vector<FakeNativeQueued> batch1;
+			batch1.push_back(makeNativeFrame(11ull, 500, false, false));
+			batch1.push_back(makeNativeFrame(12ull, 542, false, false));
+			MotionAhead::AheadView<NativeP1WalkImpl, FakeNativeQueued, FakeClock> view1{ impl, batch1, &clock, rate };
+			MotionAhead::RunQueueWalk(view1);
+
+			Assert::AreEqual<size_t>(2u, impl.vectorEngine.motionProducer->submitted.size(),
+				L"native planar P010 with breakBefore==true and !pendingEpochBoundary must offer ahead P1 and submit both seq 11 and seq 12");
+			Assert::AreEqual(11ull, impl.vectorEngine.motionProducer->submitted[0].first);
+			Assert::IsTrue(impl.vectorEngine.motionProducer->submitted[0].second,
+				L"seq 11 (non-adjacent timestamp 0.500 s vs 0.100 s) must submit with breakBefore == true");
+			Assert::AreEqual(12ull, impl.vectorEngine.motionProducer->submitted[1].first);
+			Assert::IsFalse(impl.vectorEngine.motionProducer->submitted[1].second,
+				L"seq 12 (0.542 s, contiguous after seq 11 at 0.500 s) must submit with breakBefore == false once motionAheadPrev advances");
+			Assert::AreEqual(0ull, impl.vectorEngine.motionAheadP1Deferred.load(),
+				L"offered native planar frames must incur 0 deferrals");
+			Assert::AreEqual(0ull, impl.vectorEngine.motionAheadP1DeferStreak.load(),
+				L"offering and submitting across breakBefore must reset the P1 defer streak to 0");
+			Assert::IsTrue(impl.vectorEngine.motionAheadPrevKnown);
+			Assert::AreEqual(0.542, impl.vectorEngine.motionAheadPrev.time, 1e-6,
+				L"motionAheadPrev.time must advance to seq 12 (0.542 s)");
+
+			// Case 2 (negative control): pendingEpochBoundary == true must NOT offer P1 or submit across the epoch boundary.
+			std::vector<FakeNativeQueued> batch2;
+			batch2.push_back(makeNativeFrame(13ull, 1000, true, true));
+			MotionAhead::AheadView<NativeP1WalkImpl, FakeNativeQueued, FakeClock> view2{ impl, batch2, &clock, rate };
+			MotionAhead::RunQueueWalk(view2);
+
+			Assert::AreEqual<size_t>(2u, impl.vectorEngine.motionProducer->submitted.size(),
+				L"negative control: pendingEpochBoundary == true must not offer P1 or submit seq 13");
+			Assert::AreEqual(1ull, impl.vectorEngine.motionAheadP1Deferred.load(),
+				L"negative control: pendingEpochBoundary == true must increment motionAheadP1Deferred");
+			Assert::AreEqual(1ull, impl.vectorEngine.motionAheadP1DeferStreak.load(),
+				L"negative control: pendingEpochBoundary == true must increment motionAheadP1DeferStreak");
+			Assert::AreEqual(13ull, impl.vectorEngine.motionAheadP1LastDeferredSeq.load(),
+				L"negative control: deferred seq must record 13");
+			Assert::AreEqual(0.542, impl.vectorEngine.motionAheadPrev.time, 1e-6,
+				L"negative control: motionAheadPrev.time must not advance past deferred pendingEpochBoundary frame");
+		}
 	};
 }
