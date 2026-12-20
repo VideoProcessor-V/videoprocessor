@@ -3768,12 +3768,15 @@ namespace VideoProcessorTest
 
 			// Same proven textured geometry as HoldHysteresisNeedsTwoFrames: block (5, 3) matches cleanly in P
 			// with moving displacement (dx=12, dy=6) and fails to match in Q (landing replaced).
-			// Frame C matches P inside block (kBx, kBy) (with 4-px margin) and its moving landing neighborhood
-			// (at most 9/128 blocks, ~7%, well below minTrustedShare = 0.25f) while setting the rest of the frame
-			// to flat 65535 luma (>= 9535 codes above DejudderTexture's [8000, 56000) range) / 32768 chroma, so
-			// block (kBx, kBy) matches with raw=1.0 while frame_trust < minTrustedShare triggers cut.
+			// Frame C matches P inside block (kBx, kBy), its landing block bt=(kBtX, kBtY) (both with 4-px margin),
+			// and its moving landing neighborhood (contained in [76, 116) x [44, 74), touching at most 12/128 blocks,
+			// ~9.4%, well below minTrustedShare = 0.25f) while setting the rest of the frame to flat 65535 luma
+			// (>= 9535 codes above DejudderTexture's [8000, 56000) range) / 32768 chroma, so block (kBx, kBy) matches
+			// with raw=1.0 while frame_trust < minTrustedShare triggers cut.
 			constexpr int kWidth = 256, kHeight = 128;
 			constexpr int kDx = 12, kDy = 6, kBx = 5, kBy = 3;
+			constexpr int kBtX = (kBx * 16 + 8 + kDx) / 16; // 6: landing block for (5, 3) + (12, 6)
+			constexpr int kBtY = (kBy * 16 + 8 + kDy) / 16; // 3
 			auto chroma = [](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); };
 			const DejudderFrame a = MakeDejudderFrame(kWidth, kHeight, [](int x, int y) { return DejudderTexture(x, y); }, chroma);
 			auto landing = [kBx, kBy, kDx, kDy](int x, int y)
@@ -3787,10 +3790,13 @@ namespace VideoProcessorTest
 			const DejudderFrame q = MakeDejudderFrame(kWidth, kHeight,
 				[&](int x, int y) { return landing(x, y) ? DejudderTexture(x, y, 33) : DejudderTexture(x - kDx, y - kDy); },
 				[kDx, kDy](int x, int y, int c) { return DejudderTexture((x - kDx / 2) * 2, y - kDy, 7 + c); });
-			auto inMatchRegion = [kBx, kBy, landing](int x, int y)
+			auto inMatchRegion = [kBx, kBy, kBtX, kBtY, landing](int x, int y)
 			{
 				return (x >= kBx * 16 - 4 && x < (kBx + 1) * 16 + 4 &&
-					y >= kBy * 16 - 4 && y < (kBy + 1) * 16 + 4) || landing(x, y);
+					y >= kBy * 16 - 4 && y < (kBy + 1) * 16 + 4) ||
+					(x >= kBtX * 16 - 4 && x < (kBtX + 1) * 16 + 4 &&
+						y >= kBtY * 16 - 4 && y < (kBtY + 1) * 16 + 4) ||
+					landing(x, y);
 			};
 			const DejudderFrame c = MakeDejudderFrame(kWidth, kHeight,
 				[kDx, kDy, inMatchRegion](int x, int y)
@@ -3876,6 +3882,16 @@ namespace VideoProcessorTest
 
 			// Sequence 3 (negative control): StillZero -> single untrusted drop (Q) -> cut (flat-different C) -> P (held) -> P (admitted).
 			{
+				// Precondition: with cut disabled (minTrustedShare = 0.0f) and hysteresis off, frame C must emit raw == 1.0 at (kBx, kBy).
+				{
+					Dejudder::Settings settingsNoCut = settings;
+					settingsNoCut.holdHysteresis = 1;
+					settingsNoCut.minTrustedShare = 0.0f;
+					Dejudder::MotionWarp warpRawC(fixture.Log(), gpu, settingsNoCut);
+					const DejudderField rawC = runStep(warpRawC, pc.planes);
+					Assert::IsTrue(trustAt(rawC, kBx, kBy) > 0.5f,
+						L"cut control precondition: frame C must produce raw == 1.0 at (kBx, kBy) when cut is disabled");
+				}
 				Dejudder::MotionWarp warpCut(fixture.Log(), gpu, settings);
 				(void)runStep(warpCut, pa.planes);
 				const DejudderField cutStill = runStep(warpCut, pa.planes);
@@ -4053,20 +4069,24 @@ namespace VideoProcessorTest
 						L"negative control: clean finite sibling block must remain trusted (trust > 0.5)");
 				}
 
-				// (ib) In-reach non-zero flow vector (fx = 4, fy = 0; bx = -4, by = 0) on the same +Inf from_half input:
+				// (ib) In-reach non-zero flow vector (fx = 4, fy = 0; bx = -4, by = 0 at bt = (5, 4)) on the same +Inf from_half input:
 				//      OF_TO_SEARCH_BODY emits non-zero f.xy and non-finite f.z (+Inf) entering CONSISTENCY_BODY,
 				//      exercising !fFinite_ sanitization (zero vector + finite high fail SAD 1e4).
 				{
 					Assert::IsTrue(flowReach > 4.0f, L"precondition: in-reach vector (4, 0) must lie strictly inside OpticalFlowReach");
 					auto flowSan = makeZeroFlow();
+					// CONSISTENCY_BODY lands at bt = floor((b*8 + 4 + f.xy) / 8) = (kBadBx + 1, kBadBy) for f = (4, 0); write backward = (-4, 0) there so consistent == true isolates !fFinite_.
+					constexpr int kBtX = kBadBx + 1, kBtY = kBadBy;
+					Assert::IsTrue(kBtX < (kTestW / 16) && kBtY < (kTestH / 16), L"precondition: landing block bt is in bounds");
 					for (int dy = 0; dy < 2; ++dy)
 						for (int dx = 0; dx < 2; ++dx)
 						{
-							const size_t fIdx = (static_cast<size_t>(kBadBy * 2 + dy) * static_cast<size_t>(kGridW) + static_cast<size_t>(kBadBx * 2 + dx)) * 2u;
-							flowSan->forward[fIdx] = static_cast<int16_t>(4 * 32);
-							flowSan->forward[fIdx + 1u] = 0;
-							flowSan->backward[fIdx] = static_cast<int16_t>(-4 * 32);
-							flowSan->backward[fIdx + 1u] = 0;
+							const size_t fwdIdx = (static_cast<size_t>(kBadBy * 2 + dy) * static_cast<size_t>(kGridW) + static_cast<size_t>(kBadBx * 2 + dx)) * 2u;
+							flowSan->forward[fwdIdx] = static_cast<int16_t>(4 * 32);
+							flowSan->forward[fwdIdx + 1u] = 0;
+							const size_t bwdIdx = (static_cast<size_t>(kBtY * 2 + dy) * static_cast<size_t>(kGridW) + static_cast<size_t>(kBtX * 2 + dx)) * 2u;
+							flowSan->backward[bwdIdx] = static_cast<int16_t>(-4 * 32);
+							flowSan->backward[bwdIdx + 1u] = 0;
 						}
 
 					Dejudder::MotionWarp warpSan(fixture.Log(), gpu, s);

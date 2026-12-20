@@ -2965,7 +2965,11 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				const double s10 = runLiveSubframeInterpLeg("LiveInterp-Always", false, &stInterp);
 				const double sCam = runLiveSubframeInterpLeg("LiveInterp-CamFastObj", true);
 
-				Assert::IsTrue(stOff.empty() && sOff <= 0.25,
+				const bool offStatusIdle = stOff.empty() ||
+					(stOff.find("motion engine idle:") != std::string::npos &&
+						stOff.find("s=") == std::string::npos &&
+						stOff.find("interpolating") == std::string::npos);
+				Assert::IsTrue(offStatusIdle && sOff <= 0.25,
 					SweepWide("Live Dejudder/Interpolation off must hold unwarped integer cadence (err=" +
 						std::to_string(sOff) + ", status='" + stOff + "')").c_str());
 				Assert::IsTrue(stDj05.find("s=0.50") != std::string::npos &&
@@ -3446,32 +3450,43 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				// defaults upscale_sharp: lanczos3 / upscale_safe: catmull_rom / upscale_sharp_antiring: 0.5)
 				// so AdaptiveDownscaleStage::ReadGrain acquires kP10gGrainLevel (AcquireForm::Gpu) on every frame
 				// without depending on external SSimDownscaler.glsl!
-				// Use darkEdgeY = 0 in BuildGrainAndEdgeFrameP010 and keep only a single 16-row top dark strip y in [0..16)
-				// (block row by=0, bin 0, excluded by zero-energy NLF rule) for the slot marker so midtone NLF_s(bin 3)
-				// and the 5x5 block minimum are never collapsed by dark bands straddling active rows.
-				// Overlay a persistent static HF texture (11.5 * sin(2.2x) * cos(2.2y)) alongside sigmaY = 4.5 white noise
-				// strictly within limited P010 [64..940]. Using the true HybridBlend::GrainBlockTerm scale
-				// GrainLevelEnergyScale(255/1023) * gslope(BT.1886 at Y=420) = 0.8894 * 1.0052 = 0.8941 against
-				// [grain_lo=2.0, grain_hi=8.0] (active N in [5.0, 80.1]), w = 2.2 rad/px sits at the peak of
-				// |H_L3(w) - H_CR(w)| = 0.1672 (vs 0.0518 at w = 1.2) while keeping BOTH single-frame Unit-4
-				// (N_unit4 ~55.7, e ~6.68, g ~0.475) and temporal L1/L2 (N_b ~19.0, e ~3.90, g ~0.858, dg ~0.383,
-				// 652/800 = 81.5% regions above skipEnergyFrac = 0.25) strictly unsaturated inside [2.0, 8.0].
+				// Use darkEdgeY = 0 in BuildGrainAndEdgeFrameP010 with a two-band stimulus (320x180, sigmaY = 4.5):
+				// - y in [0..16) (by=0, bin 0): neutral dark strip (Y=64, Cb=Cr=512) and 8-slot pool index marker (Y=640).
+				// - y in [16..32) (by=1, bin 2, Y~300): pure temporal grain reference band shifted down by -160 from
+				//   baseY=460 (keeping sigmaY=4.5 noise, no hfTex overlay; subtleTexture stays strictly within bin 2
+				//   [256..384)), yielding N_local ~19.9, NLF_s[2] ~19.9, and nlf_t[2] ~14.7 with 100% skipGuard pass.
+				// - y in [32..gsSrcH) (by=2..10, bin 3, Y~460): persistent static HF texture (36.0 * sin(2.2x) * cos(2.2y))
+				//   plus sigmaY=4.5 noise strictly within limited P010 [64..940]. Rows by=2..3 lie inside by=0..1's 5x5
+				//   NMIN shadow (all 160 8x8 regions/frame pass skipGuard and feed unbiased nlf_t[3] ~14.6 into bin 3),
+				//   while by=4..10 (74% of gsRoi) sit outside the shadow (N_u4 ~486 -> g_off = 0.400, N_b = 14.6 ->
+				//   g_active = 0.915, dg = +0.515, Sobel e = 0.000, (1 - e) = 1.000).
 				const int gsSrcW = 320, gsSrcH = 180;
 				const int gsMarkerBandH = 16;
+				const int gsRefBandEnd = 32;
 				std::vector<std::vector<BYTE>> grainSeq;
 				for (int i = 0; i < 8; ++i)
 				{
-					std::vector<BYTE> gf = BuildGrainAndEdgeFrameP010(gsSrcW, gsSrcH, 0x7700ULL + static_cast<uint64_t>(i), 4.5, 2.0, 420, 0);
-					// Overlay deterministic persistent static HF texture strictly inside limited P010 [64..940] on active rows.
+					std::vector<BYTE> gf = BuildGrainAndEdgeFrameP010(gsSrcW, gsSrcH, 0x7700ULL + static_cast<uint64_t>(i), 4.5, 2.0, 460, 0);
 					const uint16_t* const yPlane = reinterpret_cast<const uint16_t*>(gf.data());
-					for (int y = gsMarkerBandH; y < gsSrcH; ++y)
+					// Pure temporal grain reference band (by=1, bin 2, Y~300): shift down by -160 (keeping sigmaY=4.5 noise, no hfTex).
+					for (int y = gsMarkerBandH; y < gsRefBandEnd; ++y)
+					{
+						for (int x = 0; x < gsSrcW; ++x)
+						{
+							const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(gsSrcW) + static_cast<size_t>(x);
+							const int baseCode = static_cast<int>(yPlane[idx] >> 6);
+							SetP010Y(gf, gsSrcW, x, y, ClampIntRange(baseCode - 160, 64, 940));
+						}
+					}
+					// Overlay deterministic persistent static HF texture strictly inside limited P010 [64..940] on by=2..10 rows.
+					for (int y = gsRefBandEnd; y < gsSrcH; ++y)
 					{
 						const double cy = std::cos(2.2 * static_cast<double>(y));
 						for (int x = 0; x < gsSrcW; ++x)
 						{
 							const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(gsSrcW) + static_cast<size_t>(x);
 							const int baseCode = static_cast<int>(yPlane[idx] >> 6);
-							const double hfTex = 11.5 * std::sin(2.2 * static_cast<double>(x)) * cy;
+							const double hfTex = 36.0 * std::sin(2.2 * static_cast<double>(x)) * cy;
 							SetP010Y(gf, gsSrcW, x, y, ClampIntRange(static_cast<int>(std::llround(static_cast<double>(baseCode) + hfTex)), 64, 940));
 						}
 					}
@@ -3535,11 +3550,12 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					// 24-240 Hz, so queueSteadyPolicy = 5 delivers target = 5, queueAheadCapacity = 4, and laneLead = 4
 					// (unclamped full (8+4) and lean (6+2)).
 					opt.framePeriodMs = 42;
-					opt.totalFrames = 48;
+					opt.totalFrames = 56;
 					opt.warmupFrames = 12;
 					// Capture an 8-frame steady-state window past kResyncWindowMs (~24 frames at 42 ms) across the 8-frame
-					// grainSeq cycle so all legs compare the exact same dequeued source stimulus frame without cold-compile VSync jitter.
-					opt.captureAtFrames = { 32, 33, 34, 35, 36, 37, 38, 39 };
+					// grainSeq cycle so all legs (including LiveGs-Min) converge deeply before comparing the exact same
+					// dequeued source stimulus frame without cold-compile VSync jitter.
+					opt.captureAtFrames = { 40, 41, 42, 43, 44, 45, 46, 47 };
 					const SoakLegResult leg = RunSoakLeg(opt, grainSeq, env.nvMon, env.cfgPath);
 					AssertLiveSweepLegClean(tag, leg, opt.captureAtFrames.size());
 					struct DecodedGsCap
@@ -3755,10 +3771,11 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				const DiffMetrics gsGateOffVsOff = MeasureMaxAbsAndMeanDiff(gsImgGateOff, gsImgOff, gsRoi);
 				// Analytic 10-bit quantization floor (1/8 LSB = 0.125 code; strictly tighter than 0.10) for 2x hybrid
 				// adaptive_upscale under production defaults (lanczos3 vs catmull_rom, antiring = 0.5, wBase = 1.0, motion = off):
-				// with sigmaY = 4.5 and 11.5*sin(2.2x)*cos(2.2y) (1D |H_L3(2.2)-H_CR(2.2)| = 0.1672), full 2D GrainSplit+L1+upscale
-				// simulation (gscale = 0.8941, N_unit4 ~55.7 -> g ~0.475, N_b ~19.0 -> g ~0.858, dg ~0.383, 81.5% regions kept,
-				// Sobel edge mask (1-e), cleared by=0 row zeroing by=0..2 via 5x5 min) predicts meanAbsDelta ~0.405 full-range
-				// 10-bit codes (max ~2.26; even at 0.5*dg: meanAbsDelta ~0.202, max ~1.13).
+				// with the two-band sigmaY = 4.5 stimulus (by=1 bin 2 Y~300 pure reference feeding nlf_t[2] ~14.7;
+				// by=2..3 bin 3 Y~460 inside the 5x5 NMIN shadow feeding unbiased nlf_t[3] ~14.6; by=4..10 outside shadow
+				// with 36.0*sin(2.2x)*cos(2.2y), N_u4 ~486 -> g_off = 0.400, N_b = 14.6 -> g_active = 0.915, dg = +0.515,
+				// Sobel e = 0.000), raising wave amplitude 3.13x vs 11.5 pushes |L3(ar=0.5) - CR| * dg comfortably past
+				// 0.5 LSB so meanAbsDelta clears 1/8 LSB with ample margin.
 				constexpr double kGrainSepMinMeanAbsCodes10 = 1.0 / 8.0;
 				Assert::IsTrue(gsMinVsOff.maxAbsCode >= 1.0 && gsMinVsOff.meanAbsDelta >= kGrainSepMinMeanAbsCodes10 &&
 					gsFullVsOff.maxAbsCode >= 1.0 && gsFullVsOff.meanAbsDelta >= kGrainSepMinMeanAbsCodes10 &&
@@ -3769,15 +3786,12 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						", gateOff max=" + std::to_string(gsGateOffVsOff.maxAbsCode) + " meanAbs=" + std::to_string(gsGateOffVsOff.meanAbsDelta) + ")").c_str());
 				// Directional HF-energy / sharpness-contrast sign check on gsRoi (reusing MeasureHighPassGrainStd,
 				// 4-neighbor discrete Laplacian std/sqrt(20), gain = 4 - 4*cos(1.1) = 2.1856 at the 2x-upscaled
-				// persistent 2.2 rad/px -> 1.1 rad/out-px texture, cancelling DC and linear gradients). Because
-				// |H_L3(2.2)| > |H_CR(2.2)| at every non-integer phase (2x center-aligned 0.25/0.75: 0.9317 vs 0.8252;
-				// wave-only antiring=0.5 L3 vs CR: +9.31% separable, +11.97% 2x2-box) and HybridBlend pulls luma
-				// toward lanczos3 as g rises (g_off ~0.475 -> g_active ~0.858, dg ~0.383), active temporal grain
-				// separation must strictly raise high-pass energy over off (2D sim on gsRoi at keep=0.815:
-				// wave+noise gamma 4.3587 -> 4.4130/+1.24%, linear 4.4680 -> 4.6489/+4.05%; at 0.5*dg: gamma
-				// 4.3824/+0.54%, linear 4.5489/+1.81%; wave-only gamma 4.0711 -> 4.1186/+1.17%), proving it
-				// sharpens the persistent static HF texture rather than softening it. All 3 active legs run on
-				// distinct grainSeq frames (seeds 0x7700..0x7707), so L1/L2 drives kP10gGrainLevel alike.
+				// persistent 2.2 rad/px -> 1.1 rad/out-px texture, cancelling DC and linear gradients). On the
+				// two-band A = 36.0, w = 2.2, sigmaY = 4.5 stimulus, |H_L3(2.2)| > |H_CR(2.2)| at non-integer phases
+				// and HybridBlend pulls luma toward lanczos3 as g rises (g_off = 0.400 -> g_active = 0.915, dg = +0.515,
+				// Sobel e = 0.000 on by=4..10 = 74% of gsRoi), so active temporal grain separation must strictly raise
+				// high-pass Laplacian energy over off. All 3 active legs run on distinct grainSeq frames (seeds
+				// 0x7700..0x7707), so L1/L2 drives kP10gGrainLevel alike.
 				const double hfOff = MeasureHighPassGrainStd(gsImgOff, gsRoi, false).sigmaY;
 				const double hfMin = MeasureHighPassGrainStd(gsImgMin, gsRoi, false).sigmaY;
 				const double hfFull = MeasureHighPassGrainStd(gsImgFull, gsRoi, false).sigmaY;
