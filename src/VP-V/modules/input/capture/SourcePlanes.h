@@ -45,6 +45,7 @@
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/core/hub/HostSlots.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <DebugLog.h>
 
 #include <array>
 #include <atomic>
@@ -620,6 +621,7 @@ namespace Vpv
 				return false;
 			}
 			bool Registered() const { return registered_.load(std::memory_order_acquire); }
+			uint64_t MissingDemandCount() const { return missingDemandCount_.load(std::memory_order_relaxed); }
 			// Registers the P13 fill through the skeleton found by the hub (tests pass their own demand).
 			bool EnsureRegistered(Skeleton::IExternalDemand* demand = nullptr)
 			{
@@ -676,11 +678,18 @@ namespace Vpv
 							if (kv.second > target)
 								target = kv.second;
 						if (target == configuredReserve_)
+						{
+							demandMissingLogged_ = false;
+							lastMissingTarget_ = 0;
 							return;
+						}
 						syncInFlight_ = true;
 					}
 					bool replaced = false;
 					bool moreWork = false;
+					bool demandMissing = false;
+					bool shouldLogMissing = false;
+					uint64_t staleReserve = 0;
 					{
 						struct SyncInFlightGuard
 						{
@@ -688,11 +697,25 @@ namespace Vpv
 							uint64_t target;
 							bool& replaced;
 							bool& moreWork;
+							bool& demandMissing;
+							bool& shouldLogMissing;
+							uint64_t& staleReserve;
 							~SyncInFlightGuard()
 							{
 								std::lock_guard<std::mutex> lock(self.reserveMutex_);
 								if (replaced)
+								{
 									self.configuredReserve_ = target;
+									self.demandMissingLogged_ = false;
+									self.lastMissingTarget_ = 0;
+								}
+								else if (demandMissing && (!self.demandMissingLogged_ || self.lastMissingTarget_ != target))
+								{
+									self.demandMissingLogged_ = true;
+									self.lastMissingTarget_ = target;
+									staleReserve = self.configuredReserve_;
+									shouldLogMissing = true;
+								}
 								self.syncInFlight_ = false;
 								uint64_t latestTarget = 0;
 								for (const auto& kv : self.hostReserves_)
@@ -701,7 +724,7 @@ namespace Vpv
 								moreWork = replaced && (latestTarget != self.configuredReserve_);
 								self.syncCv_.notify_all();
 							}
-						} guard{ *this, target, replaced, moreWork };
+						} guard{ *this, target, replaced, moreWork, demandMissing, shouldLogMissing, staleReserve };
 						if (demand == nullptr)
 							demand = demand_ != nullptr ? demand_
 								: static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
@@ -710,6 +733,17 @@ namespace Vpv
 							demand->ReplaceOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill(target));
 							replaced = true;
 						}
+						else
+						{
+							demandMissing = true;
+							missingDemandCount_.fetch_add(1, std::memory_order_relaxed);
+						}
+					}
+					if (demandMissing && shouldLogMissing)
+					{
+						DebugLog::Log("SourcePlanes: SyncReserve deferred (external demand unavailable; target %llu B, configured %llu B)",
+							static_cast<unsigned long long>(target),
+							static_cast<unsigned long long>(staleReserve));
 					}
 					if (!moreWork)
 						return;
@@ -722,6 +756,9 @@ namespace Vpv
 			bool syncInFlight_ = false;
 			std::vector<std::pair<const void*, uint64_t>> hostReserves_;
 			uint64_t configuredReserve_ = 0;
+			std::atomic<uint64_t> missingDemandCount_{ 0 };
+			bool demandMissingLogged_ = false;
+			uint64_t lastMissingTarget_ = 0;
 		};
 
 		// Start-up only (HubBootstrap), after the skeleton module; idempotent.

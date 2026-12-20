@@ -174,12 +174,21 @@ namespace VpvLvrHelpers
 		s.CaptureApplySettings();
 		if (s.pipelineSlots.OriginalPathway())
 			s.ResetEntrancePlan();
+		const bool curBillDebandExplicit = s.billDebandExplicit.load(std::memory_order_acquire);
 		{
 			std::lock_guard<std::mutex> lock(s.publishedVpvMutex);
 			s.publishedVpvSettings = s.vpvSettings;
 			s.publishedOriginalPathway = s.pipelineSlots.OriginalPathway();
-			s.publishedBillDebandExplicit = s.billDebandExplicit.load(std::memory_order_acquire);
+			s.publishedBillDebandExplicit = curBillDebandExplicit;
 			s.publishedVpvAvailable = true;
+		}
+		{
+			std::lock_guard<std::mutex> lock(s.pendingVpvMutex);
+			if (!s.hasPendingBillDebandExplicit && !s.hasLatestBillDebandExplicit)
+			{
+				s.latestBillDebandExplicit = curBillDebandExplicit;
+				s.hasLatestBillDebandExplicit = true;
+			}
 		}
 	}
 
@@ -201,6 +210,8 @@ namespace VpvLvrHelpers
 			{
 				pendingBillDebandExplicit = s.pendingBillDebandExplicit;
 				s.hasPendingBillDebandExplicit = false;
+				s.latestBillDebandExplicit = pendingBillDebandExplicit;
+				s.hasLatestBillDebandExplicit = true;
 				havePendingBillDebandExplicit = true;
 			}
 		}
@@ -239,6 +250,167 @@ namespace VpvLvrHelpers
 			std::lock_guard<std::mutex> lock(s.publishedVpvMutex);
 			s.publishedBillDebandExplicit = s.billDebandExplicit.load(std::memory_order_acquire);
 		}
+	}
+
+	struct ExplicitBillOverrides
+	{
+		bool chromaExplicit = false;
+		bool ditheringExplicit = false;
+		bool debandExplicit = false;
+	};
+
+	// OD-2 2026-12-05: determine which Bill keys are EXPLICIT in the host VideoProcessor.cfg (base or a
+	// matched rule section). Scan the raw file at config.GetLoadedPath() so keys synthesized in memory by
+	// Bill's QualityProfileMigration::Apply (such as [vprenderer.scaling.default] dithering: blue_noise or
+	// deband_strength: default) are never mistaken for an explicit user choice.
+	ExplicitBillOverrides ScanExplicitBillOverrides(
+		const ConfigFile& config,
+		const std::vector<std::string>& matchedSections)
+	{
+		ExplicitBillOverrides result{};
+		std::set<std::string> candidateSections;
+		candidateSections.insert("vprenderer");
+		candidateSections.insert("vpvr.display");
+		candidateSections.insert("display");
+		candidateSections.insert("libplacebo");
+		for (const auto& section : matchedSections)
+		{
+			const std::string normSec = ConfigFile::NormalizeName(section);
+			if (!normSec.empty())
+			{
+				candidateSections.insert(normSec);
+				if (normSec.compare(0, 19, "vprenderer.scaling.") == 0)
+					candidateSections.insert("vprenderer." + normSec.substr(19));
+			}
+		}
+		const std::string hostPath = config.GetLoadedPath();
+		std::string rawBytes;
+		bool haveRawStream = false;
+#if defined(_WIN32)
+		if (!hostPath.empty())
+			haveRawStream = Vpv::SidecarConfig::ReadConfigRawBytesW(
+				Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(hostPath), rawBytes);
+#else
+		std::ifstream rawFileIn;
+		if (!hostPath.empty())
+			rawFileIn.open(hostPath, std::ios::binary);
+		if (rawFileIn.is_open())
+		{
+			rawBytes.assign((std::istreambuf_iterator<char>(rawFileIn)), std::istreambuf_iterator<char>());
+			haveRawStream = true;
+		}
+#endif
+		std::istringstream rawFile(rawBytes);
+		if (haveRawStream)
+		{
+			auto stripComment = [](const std::string& value) -> std::string {
+				for (size_t i = 0; i < value.size(); ++i)
+				{
+					const char c = value[i];
+					if ((c == '#' || c == ';') &&
+						(i == 0 || std::isspace(static_cast<unsigned char>(value[i - 1]))))
+					{
+						return value.substr(0, i);
+					}
+				}
+				return value;
+			};
+			// Track last-write-wins value per (section, key), clearing on blank or "auto", so
+			// duplicate keys inside one section match ConfigFile::Load while keeping cross-section
+			// overrides (e.g. [vprenderer] winning over [vprenderer.scaling.default]) explicit.
+			std::set<std::pair<std::string, std::string>> explicitDebandKeys;
+			std::string line;
+			std::string currentSection;
+			bool firstLine = true;
+			while (std::getline(rawFile, line))
+			{
+				if (firstLine)
+				{
+					firstLine = false;
+					if (line.size() >= 3 &&
+						static_cast<unsigned char>(line[0]) == 0xEF &&
+						static_cast<unsigned char>(line[1]) == 0xBB &&
+						static_cast<unsigned char>(line[2]) == 0xBF)
+					{
+						line.erase(0, 3);
+					}
+				}
+				const std::string trimmed = ConfigFile::Trim(stripComment(line));
+				if (trimmed.empty())
+					continue;
+				if (trimmed.front() == '[' && trimmed.back() == ']' && trimmed.size() > 2)
+				{
+					currentSection = ConfigFile::NormalizeName(trimmed.substr(1, trimmed.size() - 2));
+					continue;
+				}
+				if (currentSection.empty() || candidateSections.find(currentSection) == candidateSections.end())
+					continue;
+				const size_t sep = trimmed.find_first_of(":=");
+				if (sep == std::string::npos)
+					continue;
+				const std::string key = ConfigFile::NormalizeName(trimmed.substr(0, sep));
+				const std::string val = ConfigFile::Trim(trimmed.substr(sep + 1));
+				if (key == "deband_strength" || key == "deband")
+				{
+					const std::string normVal = ConfigFile::NormalizeName(val);
+					if (normVal.empty() || normVal == "auto")
+						explicitDebandKeys.erase(std::make_pair(currentSection, key));
+					else
+						explicitDebandKeys.insert(std::make_pair(currentSection, key));
+					continue;
+				}
+				if (val.empty())
+					continue;
+				if (key == "chroma_upscaler")
+					result.chromaExplicit = true;
+				else if (key == "dithering")
+					result.ditheringExplicit = true;
+			}
+			result.debandExplicit = !explicitDebandKeys.empty();
+		}
+		else
+		{
+			if (!hostPath.empty())
+			{
+				DebugLog::Log(
+					"vpv.cfg: unable to open host config '%s' to check explicit Bill overrides; falling back to in-memory config",
+					hostPath.c_str());
+			}
+			else
+			{
+				DebugLog::Log(
+					"vpv.cfg: host config has no loaded path to check explicit Bill overrides; falling back to in-memory config");
+			}
+			auto isExplicitDebandValue = [](const std::string& value) -> bool {
+				const std::string normVal = ConfigFile::NormalizeName(value);
+				return !normVal.empty() && normVal != "auto";
+			};
+			std::string raw;
+			if (RendererConfigView(config).TryGetDisplayString("chroma_upscaler", raw))
+				result.chromaExplicit = true;
+			if (RendererConfigView(config).TryGetDisplayString("dithering", raw))
+				result.ditheringExplicit = true;
+			if (RendererConfigView(config).TryGetDisplayString("deband_strength", raw) &&
+				isExplicitDebandValue(raw))
+				result.debandExplicit = true;
+			if (RendererConfigView(config).TryGetDisplayString("deband", raw) &&
+				isExplicitDebandValue(raw))
+				result.debandExplicit = true;
+			for (const auto& section : matchedSections)
+			{
+				if (config.TryGetString(section, "chroma_upscaler", raw))
+					result.chromaExplicit = true;
+				if (config.TryGetString(section, "dithering", raw))
+					result.ditheringExplicit = true;
+				if (config.TryGetString(section, "deband_strength", raw) &&
+					isExplicitDebandValue(raw))
+					result.debandExplicit = true;
+				if (config.TryGetString(section, "deband", raw) &&
+					isExplicitDebandValue(raw))
+					result.debandExplicit = true;
+			}
+		}
+		return result;
 	}
 
 }
@@ -333,155 +505,18 @@ void VpvHostAccess::OnSettingsLoaded(
 			detail.c_str());
 	}
 
-	// OD-2 2026-12-05: which Bill keys are EXPLICIT in the host VideoProcessor.cfg (base or a matched rule
-	// section). Scan the raw file at config.GetLoadedPath() so keys synthesized in memory by Bill's
-	// QualityProfileMigration::Apply (such as [vprenderer.scaling.default] dithering: blue_noise or
-	// deband_strength: default) are never mistaken for an explicit user choice.
-	bool billChromaExplicit = false;
-	bool billDitheringExplicit = false;
-	bool billDebandExplicit = false;
+	std::vector<std::string> matchedHostSections;
+	matchedHostSections.reserve(staging.matchedRules.size());
+	for (const auto& rule : staging.matchedRules)
 	{
-		std::set<std::string> candidateSections;
-		candidateSections.insert("vprenderer");
-		candidateSections.insert("vpvr.display");
-		candidateSections.insert("display");
-		candidateSections.insert("libplacebo");
-		for (const auto& rule : staging.matchedRules)
-		{
-			if (rule.config != &config)
-				continue;
-			const std::string normSec = ConfigFile::NormalizeName(rule.section);
-			if (!normSec.empty())
-			{
-				candidateSections.insert(normSec);
-				if (normSec.compare(0, 19, "vprenderer.scaling.") == 0)
-					candidateSections.insert("vprenderer." + normSec.substr(19));
-			}
-		}
-		const std::string hostPath = config.GetLoadedPath();
-		std::string rawBytes;
-		bool haveRawStream = false;
-#if defined(_WIN32)
-		if (!hostPath.empty())
-			haveRawStream = Vpv::SidecarConfig::ReadConfigRawBytesW(
-				Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(hostPath), rawBytes);
-#else
-		std::ifstream rawFileIn;
-		if (!hostPath.empty())
-			rawFileIn.open(hostPath, std::ios::binary);
-		if (rawFileIn.is_open())
-		{
-			rawBytes.assign((std::istreambuf_iterator<char>(rawFileIn)), std::istreambuf_iterator<char>());
-			haveRawStream = true;
-		}
-#endif
-		std::istringstream rawFile(rawBytes);
-		if (haveRawStream)
-		{
-			auto stripComment = [](const std::string& value) -> std::string {
-				for (size_t i = 0; i < value.size(); ++i)
-				{
-					const char c = value[i];
-					if ((c == '#' || c == ';') &&
-						(i == 0 || std::isspace(static_cast<unsigned char>(value[i - 1]))))
-					{
-						return value.substr(0, i);
-					}
-				}
-				return value;
-			};
-			// Track last non-empty value per (section, key) so duplicate keys inside one section
-			// follow ConfigFile::Load's last-write-wins semantics while keeping cross-section
-			// overrides (e.g. [vprenderer] winning over [vprenderer.scaling.default]) explicit.
-			std::set<std::pair<std::string, std::string>> explicitDebandKeys;
-			std::string line;
-			std::string currentSection;
-			bool firstLine = true;
-			while (std::getline(rawFile, line))
-			{
-				if (firstLine)
-				{
-					firstLine = false;
-					if (line.size() >= 3 &&
-						static_cast<unsigned char>(line[0]) == 0xEF &&
-						static_cast<unsigned char>(line[1]) == 0xBB &&
-						static_cast<unsigned char>(line[2]) == 0xBF)
-					{
-						line.erase(0, 3);
-					}
-				}
-				const std::string trimmed = ConfigFile::Trim(stripComment(line));
-				if (trimmed.empty())
-					continue;
-				if (trimmed.front() == '[' && trimmed.back() == ']' && trimmed.size() > 2)
-				{
-					currentSection = ConfigFile::NormalizeName(trimmed.substr(1, trimmed.size() - 2));
-					continue;
-				}
-				if (currentSection.empty() || candidateSections.find(currentSection) == candidateSections.end())
-					continue;
-				const size_t sep = trimmed.find_first_of(":=");
-				if (sep == std::string::npos)
-					continue;
-				const std::string val = ConfigFile::Trim(trimmed.substr(sep + 1));
-				if (val.empty())
-					continue;
-				const std::string key = ConfigFile::NormalizeName(trimmed.substr(0, sep));
-				if (key == "chroma_upscaler")
-					billChromaExplicit = true;
-				else if (key == "dithering")
-					billDitheringExplicit = true;
-				else if (key == "deband_strength" || key == "deband")
-				{
-					const std::string normVal = ConfigFile::NormalizeName(val);
-					if (normVal == "auto")
-						explicitDebandKeys.erase(std::make_pair(currentSection, key));
-					else if (!normVal.empty())
-						explicitDebandKeys.insert(std::make_pair(currentSection, key));
-				}
-			}
-			billDebandExplicit = !explicitDebandKeys.empty();
-		}
-		else
-		{
-			if (!hostPath.empty())
-			{
-				DebugLog::Log(
-					"vpv.cfg: unable to open host config '%s' to check explicit Bill overrides; falling back to in-memory config",
-					hostPath.c_str());
-			}
-			auto isExplicitDebandValue = [](const std::string& value) -> bool {
-				const std::string normVal = ConfigFile::NormalizeName(value);
-				return !normVal.empty() && normVal != "auto";
-			};
-			std::string raw;
-			if (RendererConfigView(config).TryGetDisplayString("chroma_upscaler", raw))
-				billChromaExplicit = true;
-			if (RendererConfigView(config).TryGetDisplayString("dithering", raw))
-				billDitheringExplicit = true;
-			if (RendererConfigView(config).TryGetDisplayString("deband_strength", raw) &&
-				isExplicitDebandValue(raw))
-				billDebandExplicit = true;
-			if (RendererConfigView(config).TryGetDisplayString("deband", raw) &&
-				isExplicitDebandValue(raw))
-				billDebandExplicit = true;
-			for (const auto& rule : staging.matchedRules)
-			{
-				if (rule.config != &config)
-					continue;
-				if (config.TryGetString(rule.section, "chroma_upscaler", raw))
-					billChromaExplicit = true;
-				if (config.TryGetString(rule.section, "dithering", raw))
-					billDitheringExplicit = true;
-				if (config.TryGetString(rule.section, "deband_strength", raw) &&
-					isExplicitDebandValue(raw))
-					billDebandExplicit = true;
-				if (config.TryGetString(rule.section, "deband", raw) &&
-					isExplicitDebandValue(raw))
-					billDebandExplicit = true;
-			}
-		}
+		if (rule.config == &config)
+			matchedHostSections.push_back(rule.section);
 	}
+	const VpvLvrHelpers::ExplicitBillOverrides explicitBill =
+		VpvLvrHelpers::ScanExplicitBillOverrides(config, matchedHostSections);
+	const bool billChromaExplicit = explicitBill.chromaExplicit;
+	const bool billDitheringExplicit = explicitBill.ditheringExplicit;
+	const bool billDebandExplicit = explicitBill.debandExplicit;
 
 	auto acceptVpvChroma = [](const std::string& raw, std::string& dst) -> bool {
 		const std::string norm = ConfigFile::NormalizeName(raw);
@@ -848,6 +883,13 @@ VpvDeviceParamsGuard VpvHostAccess::PrepareGpuDevice(void* h, pl_d3d11_params& d
 		(ownerRs && ownerRs->m_unattachedOriginalLock.load(std::memory_order_acquire)) ||
 		!Vpv::IsAttached();
 	s.unattachedOriginalLock.store(locked, std::memory_order_release);
+	auto initBillDebandExplicit = [&s](bool explicitFlag) {
+		s.billDebandExplicit.store(explicitFlag, std::memory_order_release);
+		std::lock_guard<std::mutex> lock(s.pendingVpvMutex);
+		s.hasPendingBillDebandExplicit = false;
+		s.latestBillDebandExplicit = explicitFlag;
+		s.hasLatestBillDebandExplicit = true;
+	};
 	if (locked)
 	{
 		staging.hasLastLoaded = false;
@@ -866,7 +908,7 @@ VpvDeviceParamsGuard VpvHostAccess::PrepareGpuDevice(void* h, pl_d3d11_params& d
 			s.hasLockedBillChromaUpscaler = true;
 			s.bill.PublishSettingsState();
 		}
-		s.billDebandExplicit.store(true, std::memory_order_release);
+		initBillDebandExplicit(true);
 		std::atomic_store(&s.customShaderParams,
 			std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable>());
 		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, RendererSettingsExtension{});
@@ -880,7 +922,7 @@ VpvDeviceParamsGuard VpvHostAccess::PrepareGpuDevice(void* h, pl_d3d11_params& d
 			s.vpvChromaOverrideApplied = !staging.lastLoaded.pipelineOriginalPathway &&
 				s.activeSettings.chromaUpscaler != staging.preOverrideChromaUpscaler;
 		}
-		s.billDebandExplicit.store(staging.billDebandExplicit, std::memory_order_release);
+		initBillDebandExplicit(staging.billDebandExplicit);
 		std::atomic_store(&s.customShaderParams, staging.customShaderParams);
 		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, staging.lastLoaded);
 		staging.hasLastLoaded = false;
@@ -890,7 +932,7 @@ VpvDeviceParamsGuard VpvHostAccess::PrepareGpuDevice(void* h, pl_d3d11_params& d
 	else
 	{
 		s.hasLockedBillChromaUpscaler = false;
-		s.billDebandExplicit.store(true, std::memory_order_release);
+		initBillDebandExplicit(true);
 		std::atomic_store(&s.customShaderParams,
 			std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable>());
 		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, RendererSettingsExtension{});
@@ -1534,19 +1576,28 @@ bool VpvHostAccess::OnVideoStateCheckRebuild(LibplaceboVideoRenderer& r)
 	std::atomic_store(&s->customShaderParams, stagedCustomParams);
 	const bool vpvChanged = RendererSettingsHooks::Fingerprint(published, true) !=
 		RendererSettingsHooks::Fingerprint(candidate, true);
-	const bool debandExplicitChanged = stagedBillDebandExplicit != publishedBillDebandExplicit;
 	{
 		std::lock_guard<std::mutex> lock(s->pendingVpvMutex);
+		const bool effectiveBillDebandExplicit = s->hasPendingBillDebandExplicit
+			? s->pendingBillDebandExplicit
+			: (s->hasLatestBillDebandExplicit
+				? s->latestBillDebandExplicit
+				: publishedBillDebandExplicit);
+		const bool debandExplicitChanged = stagedBillDebandExplicit != effectiveBillDebandExplicit;
 		if (vpvChanged || debandExplicitChanged)
 		{
 			s->pendingVpvSettings = candidate;
 			s->hasPendingVpvSettings = true;
 			s->pendingBillDebandExplicit = stagedBillDebandExplicit;
 			s->hasPendingBillDebandExplicit = true;
+			s->latestBillDebandExplicit = stagedBillDebandExplicit;
+			s->hasLatestBillDebandExplicit = true;
 		}
 		else if (s->hasPendingBillDebandExplicit)
 		{
 			s->pendingBillDebandExplicit = stagedBillDebandExplicit;
+			s->latestBillDebandExplicit = stagedBillDebandExplicit;
+			s->hasLatestBillDebandExplicit = true;
 		}
 	}
 	return true;
@@ -1838,6 +1889,42 @@ void VpvHostAccess::OnApplyApplicationState(
 		c.other = fallbackChroma.empty() ? nullptr : &fallbackChroma;
 		c.result = &overrides;
 		RendererExtension::SettingsLoad(c);
+		if (sourceHostConfig)
+		{
+			std::vector<std::string> hostMatchedSections;
+			const bool targetModel = RendererProfileConfig::IsTargetModel(*sourceHostConfig);
+			static const char* const kHostSelectionGroups[] = {
+				"display", "input", "scaling", "motion", "viewport", "color", "output", "zoom"
+			};
+			for (size_t gi = 0; gi < sizeof(kHostSelectionGroups) / sizeof(kHostSelectionGroups[0]); ++gi)
+			{
+				const std::string group(kHostSelectionGroups[gi]);
+				const auto selIt = snapshot.effectiveSelections.find(group);
+				if (selIt == snapshot.effectiveSelections.end())
+					continue;
+				const std::string root = (group == "display")
+					? std::string("vprenderer")
+					: ("vprenderer." + group);
+				for (const std::string& profileName : selIt->second)
+				{
+					if (profileName.empty())
+						continue;
+					if (targetModel)
+					{
+						if (group != "display" && !sourceHostConfig->HasSection(root) && profileName != "default")
+							hostMatchedSections.push_back(root + ".default");
+						hostMatchedSections.push_back(root + "." + profileName);
+					}
+					else
+					{
+						hostMatchedSections.push_back("profiles." + group + "." + profileName);
+					}
+				}
+			}
+			candidateBillDebandExplicit = VpvLvrHelpers::ScanExplicitBillOverrides(
+				*sourceHostConfig, hostMatchedSections).debandExplicit;
+			hasCandidateBillDebandExplicit = true;
+		}
 		if (candidateVpv.pipelineOriginalPathway)
 		{
 			InvalidChoice::ResetSession();
@@ -1875,9 +1962,14 @@ void VpvHostAccess::OnApplyApplicationState(
 			{
 				const bool vpvChanged = RendererSettingsHooks::Fingerprint(published, true) !=
 					RendererSettingsHooks::Fingerprint(candidateVpv, true);
-				const bool debandExplicitChanged = hasCandidateBillDebandExplicit &&
-					candidateBillDebandExplicit != publishedBillDebandExplicit;
 				std::lock_guard<std::mutex> lock(s->pendingVpvMutex);
+				const bool effectiveBillDebandExplicit = s->hasPendingBillDebandExplicit
+					? s->pendingBillDebandExplicit
+					: (s->hasLatestBillDebandExplicit
+						? s->latestBillDebandExplicit
+						: publishedBillDebandExplicit);
+				const bool debandExplicitChanged = hasCandidateBillDebandExplicit &&
+					candidateBillDebandExplicit != effectiveBillDebandExplicit;
 				if (vpvChanged || debandExplicitChanged)
 				{
 					s->pendingVpvSettings = candidateVpv;
@@ -1886,11 +1978,15 @@ void VpvHostAccess::OnApplyApplicationState(
 					{
 						s->pendingBillDebandExplicit = candidateBillDebandExplicit;
 						s->hasPendingBillDebandExplicit = true;
+						s->latestBillDebandExplicit = candidateBillDebandExplicit;
+						s->hasLatestBillDebandExplicit = true;
 					}
 				}
 				else if (hasCandidateBillDebandExplicit && s->hasPendingBillDebandExplicit)
 				{
 					s->pendingBillDebandExplicit = candidateBillDebandExplicit;
+					s->latestBillDebandExplicit = candidateBillDebandExplicit;
+					s->hasLatestBillDebandExplicit = true;
 				}
 			}
 		}

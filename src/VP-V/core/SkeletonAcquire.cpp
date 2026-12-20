@@ -666,8 +666,59 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     e->ahead = haveSealed_ && seq > lastSeal_;
     e->epoch = epoch_;
     e->reserved = reserve;
-    gpuBytes_ += reserve;
     memo_[key] = e;
+    gpuBytes_ += reserve;
+    struct FillingEntryGuard {
+        SkeletonMemo& memo;
+        std::unique_lock<std::mutex>& lk;
+        const Key& key;
+        const std::shared_ptr<Entry>& entry;
+        bool pushedFillingThread;
+        bool armed;
+
+        FillingEntryGuard(SkeletonMemo& m, std::unique_lock<std::mutex>& lock, const Key& k,
+            const std::shared_ptr<Entry>& eRef) noexcept
+            : memo(m), lk(lock), key(k), entry(eRef), pushedFillingThread(false), armed(true)
+        {
+        }
+        FillingEntryGuard(const FillingEntryGuard&) = delete;
+        FillingEntryGuard& operator=(const FillingEntryGuard&) = delete;
+
+        void Disarm() noexcept { armed = false; }
+
+        ~FillingEntryGuard() noexcept
+        {
+            if (!armed)
+                return;
+            if (pushedFillingThread) {
+                auto& stack = FillingOnThisThread();
+                if (!stack.empty() && stack.back().memo == &memo && !(stack.back().key < key) && !(key < stack.back().key))
+                    stack.pop_back();
+            }
+            const bool ownedBefore = lk.owns_lock();
+            if (!ownedBefore)
+                lk.lock();
+            if (entry->state != Entry::Ready) {
+                if (!entry->orphaned) {
+                    if (entry->gpuForm)
+                        memo.gpuBytes_ -= entry->reserved;
+                    entry->reserved = 0;
+                }
+                if (entry->state == Entry::Filling) {
+                    entry->state = Entry::Declined;
+                    entry->cause = (entry->orphaned || entry->epoch != memo.epoch_)
+                        ? AcquireCause::FrameReleased
+                        : AcquireCause::OwnerDeclined;
+                }
+                const auto self = memo.memo_.find(key);
+                if (self != memo.memo_.end() && self->second == entry)
+                    memo.memo_.erase(self);
+            }
+            memo.cv_.notify_all();
+            if (!ownedBefore)
+                lk.unlock();
+        }
+    } fillingGuard(*this, lk, key, e);
     ++c.ownerFillCalls;
     void* const acquireCaller = _ReturnAddress();
     const std::string acquireUnitName = ComputeOnce::Enabled() ? ("acquire:" + NameOfLocked(id)) : std::string();
@@ -692,6 +743,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     OwnerFillOutput out;
     bool ok = false;
     FillingOnThisThread().push_back(FillingKey{ this, key });
+    fillingGuard.pushedFillingThread = true;
     try {
         ok = fill.fill(req, *this, out);
     } catch (const std::exception& e) {
@@ -710,6 +762,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         }
     }
     FillingOnThisThread().pop_back();
+    fillingGuard.pushedFillingThread = false;
     if (gpuContext)
         gpuContext->Close();   // a kept pointer gets nothing after the fill
     if (!ok && gpuContext && gpuContext->Refused() != 0 && out.declineReason.empty())
@@ -763,6 +816,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
                 memo_.erase(self);
         }
         cv_.notify_all();
+        fillingGuard.Disarm();
         if (cause == AcquireCause::OverBudget && e->ahead && !e->orphaned) {
             // The s2.7 safety net: an AHEAD fill measured above its reserve is a plan miss. Its key is not kept declined, so the
             // frame is made at its own render; nothing already attached to a queued frame is released.
@@ -830,15 +884,16 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         cpuBytes_ += e->bytes.size();
     }
     e->state = Entry::Ready;
-    if (!acquireUnitName.empty() && NoteThisFillLocked(key, zeroWorkView, viewedResource, e->epoch))
-        NoteAcquireFill(acquireUnitName, seq, form, v, acquireCaller);   // compute-once detector 2 (B1 fold-in): recorded only when filled
     ++c2.filledAtRead;
     if (e->ahead)
         ++c2.aheadFilled;
     if (!invalidatedKeys_.empty() && invalidatedKeys_.erase(key) != 0)
         ++c2.invalidatedRecompute;   // the frame was computed before the invalidation: counted apart
     cv_.notify_all();
+    fillingGuard.Disarm();
     Served(id);
+    if (!acquireUnitName.empty() && NoteThisFillLocked(key, zeroWorkView, viewedResource, e->epoch))
+        NoteAcquireFill(acquireUnitName, seq, form, v, acquireCaller);   // compute-once detector 2 (B1 fold-in): recorded only when filled
     return ResultOf(e, AcquireStatus::FilledAtRead);
 }
 

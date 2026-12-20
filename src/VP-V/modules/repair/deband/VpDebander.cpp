@@ -5,6 +5,7 @@
 
 #include <VP-V/core/vprenderer/GrainPreserve.h>
 #include <VP-V/core/hub/CurrentFrame.h>
+#include <VP-V/core/ChromaSiting.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuProducts.h>
@@ -1165,15 +1166,7 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 				if (plane > 0 && w < lw)
 				{
 					int cLoX = 0, cHiX = w;
-					([](double lumaLo, double lumaHi, int lumaSize, int chromaSize, double shiftLumaPx, int& outLo, int& outHi) {
-						if (chromaSize <= 0 || lumaSize <= 0) { outLo = 0; outHi = (std::max)(0, chromaSize); return; }
-						const double factor = static_cast<double>(lumaSize) / static_cast<double>(chromaSize);
-						const int lo = (lumaLo <= 0.0) ? 0 : (std::max)(0, (std::min)(chromaSize - 1,
-							static_cast<int>(std::ceil((lumaLo + 0.5 - shiftLumaPx) / factor - 0.5 - 1e-9))));
-						const int hi = (lumaHi >= static_cast<double>(lumaSize)) ? chromaSize : (std::max)(lo + 1, (std::min)(chromaSize,
-							static_cast<int>(std::floor((lumaHi - 0.5 - shiftLumaPx) / factor - 0.5 + 1e-9)) + 1));
-						if (hi <= lo) { outLo = 0; outHi = chromaSize; } else { outLo = lo; outHi = hi; }
-					})(
+					ChromaSiting::SubsampledActiveSpan(
 						static_cast<double>(lumaX0), static_cast<double>(lumaX1),
 						lw, w, static_cast<double>(source.planes[plane].shift_x), cLoX, cHiX);
 					ax0 = static_cast<float>(cLoX);
@@ -1188,15 +1181,7 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 				if (plane > 0 && h < lh)
 				{
 					int cLoY = 0, cHiY = h;
-					([](double lumaLo, double lumaHi, int lumaSize, int chromaSize, double shiftLumaPx, int& outLo, int& outHi) {
-						if (chromaSize <= 0 || lumaSize <= 0) { outLo = 0; outHi = (std::max)(0, chromaSize); return; }
-						const double factor = static_cast<double>(lumaSize) / static_cast<double>(chromaSize);
-						const int lo = (lumaLo <= 0.0) ? 0 : (std::max)(0, (std::min)(chromaSize - 1,
-							static_cast<int>(std::ceil((lumaLo + 0.5 - shiftLumaPx) / factor - 0.5 - 1e-9))));
-						const int hi = (lumaHi >= static_cast<double>(lumaSize)) ? chromaSize : (std::max)(lo + 1, (std::min)(chromaSize,
-							static_cast<int>(std::floor((lumaHi - 0.5 - shiftLumaPx) / factor - 0.5 + 1e-9)) + 1));
-						if (hi <= lo) { outLo = 0; outHi = chromaSize; } else { outLo = lo; outHi = hi; }
-					})(
+					ChromaSiting::SubsampledActiveSpan(
 						static_cast<double>(lumaY0), static_cast<double>(lumaY1),
 						lh, h, static_cast<double>(source.planes[plane].shift_y), cLoY, cHiY);
 					ay0 = static_cast<float>(cLoY);

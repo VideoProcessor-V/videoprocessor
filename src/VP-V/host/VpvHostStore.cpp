@@ -832,6 +832,7 @@ void VpvHostAccess::EndTestSettingsLoad(bool previous) noexcept
 	staging.hasLastLoaded = false;
 	staging.customShaderParams.reset();
 	staging.hasPreOverrideBillSettings = false;
+	staging.billDebandExplicit = true;
 }
 
 std::string VpvHostAccess::GetStagedVpvFingerprint(bool includeLive)

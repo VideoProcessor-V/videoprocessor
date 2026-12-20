@@ -456,13 +456,16 @@ namespace DvFidelity
 	{
 		if (md.hasL9 || !payload || (length != 1 && length != 17))
 			return false;
-		if (length == 17 && ext)
+		if (length == 17)
 		{
 			RawPrimaries custom;
 			if (ParseL9CustomPrimaries(payload, length, custom))
 			{
-				ext->hasL9CustomPrimaries = true;
-				ext->l9CustomPrimaries = custom;
+				if (ext)
+				{
+					ext->hasL9CustomPrimaries = true;
+					ext->l9CustomPrimaries = custom;
+				}
 			}
 			else if (payload[0] == 255)
 				return false;

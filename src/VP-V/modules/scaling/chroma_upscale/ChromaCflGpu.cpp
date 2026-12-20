@@ -7,6 +7,7 @@
 // opened strictly after kP10GrainSplit / kP10cGrainSplitChroma memo acquires so arena scopes never nest).
 #include <pch.h>
 
+#include <VP-V/core/ChromaSiting.h>
 #include <VP-V/core/Products.h>
 #include <VP-V/core/hub/CurrentFrame.h>
 #include <VP-V/modules/scaling/chroma_upscale/ChromaCflGpu.h>
@@ -529,7 +530,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 				return true;
 			}
 			if (cw > W || ch > H || cw < 1 || ch < 1) return fail("the chroma plane is larger than the luma plane");
-			const double fx = static_cast<double>(W) / cw, fy = static_cast<double>(H) / ch;
+			const double fx = SubsamplingScale(W, cw), fy = SubsamplingScale(H, ch);
 			const double sx = cbPlane->shift_x, sy = cbPlane->shift_y;
 			const ActiveRect r = params.active.Resolve(W, H);
 			const bool whole = r.left == 0 && r.top == 0 && r.right == W && r.bottom == H;

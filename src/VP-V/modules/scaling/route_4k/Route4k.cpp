@@ -44,23 +44,13 @@ namespace Route4k
 			dst += entry;
 		}
 
-		// Exact integer subsampling factor matching libplacebo src/renderer.c:1870-1877:
-		// rx = planeDim / lumaDim; rrx = rx >= 1 ? roundf(rx) : 1 / roundf(1 / rx).
-		int SubsamplingFactor(int planeDim, int lumaDim)
-		{
-			if (planeDim <= 0 || lumaDim <= 0 || planeDim >= lumaDim)
-				return 1;
-			const float r = static_cast<float>(planeDim) / static_cast<float>(lumaDim);
-			return (std::max)(1, static_cast<int>(std::lround(1.0f / r)));
-		}
-
 		// Match libplacebo's plane-to-luma mapping (src/renderer.c:1870-1890) across even/odd luma and chroma sizes.
 		// Output chroma texel j sits at output luma (j + 0.5) * subOut + shift * (dstLumaDim / srcLumaDim);
 		// input chroma texel i sits at input luma (i + 0.5) * subIn + shift. Solving for input chroma coordinate
 		// cancels shift identically: x_cIn(j) = (j + 0.5) * (subOut / subIn) * (srcLumaDim / dstLumaDim).
 		void ComputeChromaAxis(int cInDim, int srcLumaDim, int dstLumaDim, int& outDim, float& srcSpan)
 		{
-			const int subIn = SubsamplingFactor(cInDim, srcLumaDim);
+			const int subIn = ChromaSiting::SubsamplingFactor(cInDim, srcLumaDim);
 			if (subIn <= 1)
 			{
 				const double f = static_cast<double>(dstLumaDim) / static_cast<double>(srcLumaDim);
@@ -73,7 +63,7 @@ namespace Route4k
 			outDim = (dstLumaDim == srcLumaDim)
 				? (std::max)(1, cInDim)
 				: (std::max)(1, (dstLumaDim / subIn) + ((dstLumaDim % subIn) != 0 ? 1 : 0));
-			const int subOut = SubsamplingFactor(outDim, dstLumaDim);
+			const int subOut = ChromaSiting::SubsamplingFactor(outDim, dstLumaDim);
 			const double num = (subOut == subIn)
 				? (static_cast<double>(outDim) * static_cast<double>(srcLumaDim))
 				: (static_cast<double>(outDim) * static_cast<double>(subOut) * static_cast<double>(srcLumaDim));
@@ -720,11 +710,14 @@ if (p.x < sz.x && p.y < sz.y) {
 		const double fy = static_cast<double>(dstH) / static_cast<double>(srcH);
 		const ScalerPass::Precision prec = cfg.preferFloat32 ? ScalerPass::Precision::F32 : ScalerPass::Precision::F16;
 
-		auto axisFor = [](const ScalerKernels::Spec& spec, int inW, int inH, int outW, int outH) -> ScalerPass::Axis {
+		auto axisFor = [](const ScalerKernels::Spec& spec, int inW, int inH, int outW, int outH,
+			float srcX1, float srcY1) -> ScalerPass::Axis {
 			if (ScalerKernels::IsPolar(spec.kind))
 				return ScalerPass::Axis::Both;
-			const bool sx = outW != inW;
-			const bool sy = outH != inH;
+			// Include fractional source-span mismatches so odd chroma resizes where ceil(dst/sub) == ceil(src/sub)
+			// (e.g. 1921x1080 -> 1922x2160, cSrcX1 = 960.5f) never drop the fractional span inside IntegerWindow.
+			const bool sx = (outW != inW) || (std::fabs(srcX1 - static_cast<float>(inW)) > 1e-6f);
+			const bool sy = (outH != inH) || (std::fabs(srcY1 - static_cast<float>(inH)) > 1e-6f);
 			if (sx && !sy) return ScalerPass::Axis::X;
 			if (!sx && sy) return ScalerPass::Axis::Y;
 			return ScalerPass::Axis::Both;
@@ -759,13 +752,14 @@ if (p.x < sz.x && p.y < sz.y) {
 			// and LEFT/TOP_LEFT siting never include black-bar chroma texels.
 			if (planeIdx > 0 && pw < srcW)
 			{
-				const double fxSub = static_cast<double>(SubsamplingFactor(pw, srcW));
-				const double rawShiftX = static_cast<double>(source.planes[planeIdx].shift_x);
-				const double shiftX = std::isfinite(rawShiftX) ? (std::max)(-4.0, (std::min)(4.0, rawShiftX)) : 0.0;
-				ax0 = (rawCx0 <= 0.5f) ? 0 : (std::max)(0, (std::min)(pw - 1,
-					static_cast<int>(std::ceil((static_cast<double>(rawCx0) + 0.5 - shiftX) / fxSub - 0.5 - 1e-9))));
-				ax1 = (rawCx1 >= static_cast<float>(srcW) - 0.5f) ? pw : (std::max)(ax0 + 1, (std::min)(pw,
-					static_cast<int>(std::floor((static_cast<double>(rawCx1) - 0.5 - shiftX) / fxSub - 0.5 + 1e-9)) + 1));
+				const int subInX = ChromaSiting::SubsamplingFactor(pw, srcW);
+				const double fxSub = (subInX > 1)
+					? static_cast<double>(subInX)
+					: (static_cast<double>(srcW) / static_cast<double>(pw));
+				const double loX = (rawCx0 <= 0.5f) ? 0.0 : static_cast<double>(rawCx0);
+				const double hiX = (rawCx1 >= srcWf - 0.5f) ? static_cast<double>(srcW) : static_cast<double>(rawCx1);
+				ChromaSiting::SubsampledActiveSpanForFactor(
+					loX, hiX, srcW, pw, fxSub, static_cast<double>(source.planes[planeIdx].shift_x), ax0, ax1);
 			}
 			else
 			{
@@ -774,13 +768,14 @@ if (p.x < sz.x && p.y < sz.y) {
 			}
 			if (planeIdx > 0 && ph < srcH)
 			{
-				const double fySub = static_cast<double>(SubsamplingFactor(ph, srcH));
-				const double rawShiftY = static_cast<double>(source.planes[planeIdx].shift_y);
-				const double shiftY = std::isfinite(rawShiftY) ? (std::max)(-4.0, (std::min)(4.0, rawShiftY)) : 0.0;
-				ay0 = (rawCy0 <= 0.5f) ? 0 : (std::max)(0, (std::min)(ph - 1,
-					static_cast<int>(std::ceil((static_cast<double>(rawCy0) + 0.5 - shiftY) / fySub - 0.5 - 1e-9))));
-				ay1 = (rawCy1 >= static_cast<float>(srcH) - 0.5f) ? ph : (std::max)(ay0 + 1, (std::min)(ph,
-					static_cast<int>(std::floor((static_cast<double>(rawCy1) - 0.5 - shiftY) / fySub - 0.5 + 1e-9)) + 1));
+				const int subInY = ChromaSiting::SubsamplingFactor(ph, srcH);
+				const double fySub = (subInY > 1)
+					? static_cast<double>(subInY)
+					: (static_cast<double>(srcH) / static_cast<double>(ph));
+				const double loY = (rawCy0 <= 0.5f) ? 0.0 : static_cast<double>(rawCy0);
+				const double hiY = (rawCy1 >= srcHf - 0.5f) ? static_cast<double>(srcH) : static_cast<double>(rawCy1);
+				ChromaSiting::SubsampledActiveSpanForFactor(
+					loY, hiY, srcH, ph, fySub, static_cast<double>(source.planes[planeIdx].shift_y), ay0, ay1);
 			}
 			else
 			{
@@ -933,7 +928,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		{
 			ScalerPass::Settings st;
 			st.filter = cfg.safeFilter;
-			st.axis = axisFor(st.filter, srcW, srcH, dstW, dstH);
+			st.axis = axisFor(st.filter, srcW, srcH, dstW, dstH, srcWf, srcHf);
 			st.plane = ScalerPass::Plane::Luma;
 			st.precision = prec;
 			st.order = ScalerPass::Order::AcrossFirst;
@@ -949,7 +944,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		{
 			ScalerPass::Settings st;
 			st.filter = cfg.sharpFilter;
-			st.axis = axisFor(st.filter, srcW, srcH, dstW, dstH);
+			st.axis = axisFor(st.filter, srcW, srcH, dstW, dstH, srcWf, srcHf);
 			st.plane = ScalerPass::Plane::Luma;
 			st.precision = prec;
 			st.order = ScalerPass::Order::AcrossFirst;
@@ -965,7 +960,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		{
 			ScalerPass::Settings sharpSt;
 			sharpSt.filter = cfg.sharpFilter;
-			sharpSt.axis = axisFor(sharpSt.filter, srcW, srcH, dstW, dstH);
+			sharpSt.axis = axisFor(sharpSt.filter, srcW, srcH, dstW, dstH, srcWf, srcHf);
 			sharpSt.plane = ScalerPass::Plane::Luma;
 			sharpSt.precision = prec;
 			sharpSt.order = ScalerPass::Order::AcrossFirst;
@@ -979,7 +974,7 @@ if (p.x < sz.x && p.y < sz.y) {
 
 			ScalerPass::Settings safeSt;
 			safeSt.filter = cfg.safeFilter;
-			safeSt.axis = axisFor(safeSt.filter, srcW, srcH, dstW, dstH);
+			safeSt.axis = axisFor(safeSt.filter, srcW, srcH, dstW, dstH, srcWf, srcHf);
 			safeSt.plane = ScalerPass::Plane::Luma;
 			safeSt.precision = prec;
 			safeSt.order = ScalerPass::Order::AcrossFirst;
@@ -1208,7 +1203,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			const bool useSafeChroma = plan.oneAxis || (cfg.cflDownstream && subsampledChroma);
 			ScalerPass::Settings cs;
 			cs.filter = useSafeChroma ? cfg.safeFilter : cfg.sharpFilter;
-			cs.axis = axisFor(cs.filter, cIn->params.w, cIn->params.h, cw, ch);
+			cs.axis = axisFor(cs.filter, cIn->params.w, cIn->params.h, cw, ch, cSrcX1, cSrcY1);
 			cs.plane = ScalerPass::Plane::Chroma;
 			cs.precision = prec;
 			cs.order = ScalerPass::Order::AcrossFirst;

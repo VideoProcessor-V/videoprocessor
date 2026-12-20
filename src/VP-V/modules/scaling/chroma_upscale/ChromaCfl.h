@@ -30,6 +30,7 @@
 // C++14-compatible, no Windows headers.
 #pragma once
 
+#include <VP-V/core/ChromaSiting.h>
 #include <VP-V/core/Ramp.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/motion/estimation/composed/WarpSampler.h>
@@ -104,6 +105,18 @@ namespace ChromaUpscale
 	}
 	inline double Scale(double lines) { return static_cast<double>(BlockPx(lines)) / 16.0; }
 
+	// Subsampling step matching libplacebo renderer.c:1870-1877 (integer factor via ChromaSiting::SubsamplingFactor),
+	// falling back to the exact fractional ratio only when sub == 1 && chromaDim < lumaDim.
+	inline double SubsamplingScale(int lumaDim, int chromaDim)
+	{
+		if (lumaDim <= 0 || chromaDim <= 0)
+			return 1.0;
+		const int sub = ChromaSiting::SubsamplingFactor(chromaDim, lumaDim);
+		if (sub <= 1 && chromaDim < lumaDim)
+			return static_cast<double>(lumaDim) / static_cast<double>(chromaDim);
+		return static_cast<double>(sub);
+	}
+
 	struct Rect { int x0 = 0, y0 = 0, x1 = 0, y1 = 0; int W() const { return x1 - x0; } int H() const { return y1 - y0; } };
 
 	// The active picture's rectangle on the chroma plane: siting-aware inward rounded on cropped edges so
@@ -149,7 +162,8 @@ namespace ChromaUpscale
 	// The plain (Original-kernel stand-in) upsample of a whole chroma plane to W x H with the siting shifts.
 	inline Plane PlainUpsample(const Plane& c, int W, int H, double shiftX, double shiftY)
 	{
-		const double fx = static_cast<double>(W) / c.w, fy = static_cast<double>(H) / c.h;
+		const double fx = (c.w > 0 && c.w > W) ? (static_cast<double>(W) / static_cast<double>(c.w)) : SubsamplingScale(W, c.w);
+		const double fy = (c.h > 0 && c.h > H) ? (static_cast<double>(H) / static_cast<double>(c.h)) : SubsamplingScale(H, c.h);
 		Plane o(W, H);
 		for (int y = 0; y < H; ++y)
 			for (int x = 0; x < W; ++x)
@@ -303,7 +317,7 @@ namespace ChromaUpscale
 		if (W <= 0 || H <= 0 || cw <= 0 || ch <= 0 || Cr.w != cw || Cr.h != ch) { res.status = "chroma upscale: invalid plane sizes"; return res; }
 		if (cw == W && ch == H) { res.status = "4:4:4: nothing to upsample"; return res; }
 		if (cw > W || ch > H) { res.status = "chroma upscale: chroma plane larger than luma"; return res; }
-		const double fx = static_cast<double>(W) / cw, fy = static_cast<double>(H) / ch;
+		const double fx = SubsamplingScale(W, cw), fy = SubsamplingScale(H, ch);
 		const ActiveRect rc = activeRect.Resolve(W, H);
 		const Rect lr = { rc.left, rc.top, rc.right, rc.bottom };
 		const Rect cr = ChromaRect(rc, fx, fy, cw, ch, shiftX, shiftY, W, H);

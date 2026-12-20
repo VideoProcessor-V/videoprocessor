@@ -199,6 +199,7 @@ namespace Hdr10PlusCurve
 
 	double Curve::EvaluateOotf(double x) const
 	{
+		// Non-finite NaN / -inf clamp to black 0.0; finite BTB (< 0.0) and WTW (> 1.0) headroom stay intact.
 		if (std::isnan(x) || (!std::isfinite(x) && x < 0.0))
 			return 0.0;
 		if (identity)
@@ -221,8 +222,11 @@ namespace Hdr10PlusCurve
 
 	double Curve::MapNits(double nits) const
 	{
+		// Non-finite NaN / -inf clamp to black 0.0; finite BTB (< 0.0) and WTW (> sceneMaxNits) headroom stay intact.
 		if (std::isnan(nits) || (!std::isfinite(nits) && nits < 0.0))
 			return 0.0;
+		if (!std::isfinite(nits))
+			return nits;
 		if (identity)
 			return nits;
 		// When the display black floor is 0 (infinite contrast), normalize from 0 so
@@ -255,6 +259,9 @@ namespace Hdr10PlusCurve
 
 	double Curve::MapPq(double pq) const
 	{
+		// Non-finite NaN / -inf clamp to black 0.0; finite BTB (< 0.0) and WTW (> 1.0) headroom stay intact.
+		if (std::isnan(pq) || (!std::isfinite(pq) && pq < 0.0))
+			return 0.0;
 		if (identity)
 			return pq;
 		const double nitsIn = pq < 0.0 ? -DvMath::NitsFromPq(-pq) : DvMath::NitsFromPq(pq);

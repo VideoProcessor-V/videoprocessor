@@ -594,6 +594,8 @@ struct VpvHostAccess::ImplState
 	bool publishedBillDebandExplicit = true;
 	bool pendingBillDebandExplicit = true;
 	bool hasPendingBillDebandExplicit = false;
+	bool latestBillDebandExplicit = true;
+	bool hasLatestBillDebandExplicit = false;
 	uint64_t activeSettingsGeneration = 0;
 
 	// ---- Capture / GPU unpack / early upload ----

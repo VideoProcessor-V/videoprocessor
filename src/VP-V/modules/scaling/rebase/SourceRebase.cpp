@@ -381,23 +381,13 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 			return fallbackFormat;
 		}
 
-		// Exact integer subsampling factor matching libplacebo src/renderer.c:1870-1877:
-		// rx = planeDim / lumaDim; rrx = rx >= 1 ? roundf(rx) : 1 / roundf(1 / rx).
-		int SubsamplingFactor(int planeDim, int lumaDim)
-		{
-			if (planeDim <= 0 || lumaDim <= 0 || planeDim >= lumaDim)
-				return 1;
-			const float r = static_cast<float>(planeDim) / static_cast<float>(lumaDim);
-			return (std::max)(1, static_cast<int>(std::lround(1.0f / r)));
-		}
-
 		// Match libplacebo's plane-to-luma mapping (src/renderer.c:1870-1890) across even/odd luma and chroma sizes.
 		// Output chroma texel j sits at output luma (j + 0.5) * subOut + shift * (dstLumaDim / srcLumaDim);
 		// input chroma texel i sits at input luma (i + 0.5) * subIn + shift. Solving for input chroma coordinate
 		// cancels shift identically: x_cIn(j) = (j + 0.5) * (subOut / subIn) * (srcLumaDim / dstLumaDim).
 		void ComputeChromaAxis(int cInDim, int srcLumaDim, int dstLumaDim, int& outDim, float& srcSpan)
 		{
-			const int subIn = SubsamplingFactor(cInDim, srcLumaDim);
+			const int subIn = ChromaSiting::SubsamplingFactor(cInDim, srcLumaDim);
 			if (subIn <= 1)
 			{
 				const double f = static_cast<double>(dstLumaDim) / static_cast<double>(srcLumaDim);
@@ -410,7 +400,7 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 			outDim = (dstLumaDim == srcLumaDim)
 				? (std::max)(1, cInDim)
 				: (std::max)(1, (dstLumaDim / subIn) + ((dstLumaDim % subIn) != 0 ? 1 : 0));
-			const int subOut = SubsamplingFactor(outDim, dstLumaDim);
+			const int subOut = ChromaSiting::SubsamplingFactor(outDim, dstLumaDim);
 			const double num = (subOut == subIn)
 				? (static_cast<double>(outDim) * static_cast<double>(srcLumaDim))
 				: (static_cast<double>(outDim) * static_cast<double>(subOut) * static_cast<double>(srcLumaDim));
@@ -420,33 +410,6 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 			srcSpan = (num == static_cast<double>(cInDim) * den)
 				? static_cast<float>(cInDim)
 				: static_cast<float>(num / den);
-		}
-
-		// Inward chroma active-picture half-open span [outLo, outHi) using libplacebo's integer subsampling factor.
-		void SubsampledActiveSpanForFactor(double lumaLo, double lumaHi, int lumaSize, int chromaSize,
-			int subFactor, double shiftLumaPx, int& outLo, int& outHi)
-		{
-			if (chromaSize <= 0 || lumaSize <= 0 || subFactor <= 0)
-			{
-				outLo = 0;
-				outHi = (std::max)(0, chromaSize);
-				return;
-			}
-			const double factor = static_cast<double>(subFactor);
-			const int lo = (lumaLo <= 0.0) ? 0 : (std::max)(0, (std::min)(chromaSize - 1,
-				static_cast<int>(std::ceil((lumaLo + 0.5 - shiftLumaPx) / factor - 0.5 - 1e-9))));
-			const int hi = (lumaHi >= static_cast<double>(lumaSize)) ? chromaSize : (std::max)(lo + 1, (std::min)(chromaSize,
-				static_cast<int>(std::floor((lumaHi - 0.5 - shiftLumaPx) / factor - 0.5 + 1e-9)) + 1));
-			if (hi <= lo)
-			{
-				outLo = 0;
-				outHi = chromaSize;
-			}
-			else
-			{
-				outLo = lo;
-				outHi = hi;
-			}
 		}
 
 		bool RunLanczos1DClampedPass(pl_dispatch dispatch, pl_tex src, pl_tex dst, int horizontal, int ow, int oh,
@@ -826,8 +789,8 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 			int subInX = 1, subInY = 1;
 			if (plane > 0 && srcLumaW > 0 && srcLumaH > 0 && dstLumaW > 0 && dstLumaH > 0)
 			{
-				subInX = SubsamplingFactor(in->params.w, srcLumaW);
-				subInY = SubsamplingFactor(in->params.h, srcLumaH);
+				subInX = ChromaSiting::SubsamplingFactor(in->params.w, srcLumaW);
+				subInY = ChromaSiting::SubsamplingFactor(in->params.h, srcLumaH);
 				ComputeChromaAxis(in->params.w, srcLumaW, dstLumaW, w, srcSpanX);
 				ComputeChromaAxis(in->params.h, srcLumaH, dstLumaH, h, srcSpanY);
 			}
@@ -915,9 +878,9 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 				{
 					int cLoX = 0, cHiX = in->params.w;
 					if (subInX > 1)
-						SubsampledActiveSpanForFactor(
+						ChromaSiting::SubsampledActiveSpanForFactor(
 							static_cast<double>(actX0), static_cast<double>(actX1),
-							srcLumaW, in->params.w, subInX, static_cast<double>(source.planes[plane].shift_x), cLoX, cHiX);
+							srcLumaW, in->params.w, static_cast<double>(subInX), static_cast<double>(source.planes[plane].shift_x), cLoX, cHiX);
 					else
 						ChromaSiting::SubsampledActiveSpan(
 							static_cast<double>(actX0), static_cast<double>(actX1),
@@ -934,9 +897,9 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 				{
 					int cLoY = 0, cHiY = in->params.h;
 					if (subInY > 1)
-						SubsampledActiveSpanForFactor(
+						ChromaSiting::SubsampledActiveSpanForFactor(
 							static_cast<double>(actY0), static_cast<double>(actY1),
-							srcLumaH, in->params.h, subInY, static_cast<double>(source.planes[plane].shift_y), cLoY, cHiY);
+							srcLumaH, in->params.h, static_cast<double>(subInY), static_cast<double>(source.planes[plane].shift_y), cLoY, cHiY);
 					else
 						ChromaSiting::SubsampledActiveSpan(
 							static_cast<double>(actY0), static_cast<double>(actY1),

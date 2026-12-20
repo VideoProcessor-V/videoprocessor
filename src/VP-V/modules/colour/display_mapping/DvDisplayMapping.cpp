@@ -918,6 +918,9 @@ namespace DvDolbyStyle
 
 	double Curve::Map(double x) const
 	{
+		// Non-finite NaN / -inf clamp to black 0.0; finite BTB (< 0.0) and WTW (> 1.0) headroom stay intact.
+		if (std::isnan(x) || (!std::isfinite(x) && x < 0.0))
+			return 0.0;
 		if (identity)
 			return x;
 		if (x < sMin)

@@ -14,6 +14,7 @@
 // Header-only, C++14.
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace ChromaSiting
 {
@@ -21,6 +22,73 @@ namespace ChromaSiting
 	inline float ShiftAfterResample(float shift, double factor)
 	{
 		return static_cast<float>(static_cast<double>(shift) * factor);
+	}
+
+	// Exact integer subsampling factor per libplacebo src/renderer.c:1870-1877:
+	//   rx = (float)planeDim / lumaDim; rrx = rx >= 1 ? roundf(rx) : 1.0 / roundf(1.0 / rx);
+	// Returns 1 when planeDim >= lumaDim or invalid.
+	inline int SubsamplingFactor(int planeDim, int lumaDim)
+	{
+		if (planeDim <= 0 || lumaDim <= 0 || planeDim >= lumaDim)
+			return 1;
+		const float r = static_cast<float>(planeDim) / static_cast<float>(lumaDim);
+		const float inv = std::roundf(static_cast<float>(1.0 / static_cast<double>(r)));
+		if (!std::isfinite(inv) || static_cast<double>(inv) >= static_cast<double>((std::numeric_limits<int>::max)()))
+			return lumaDim;
+		return (std::max)(1, static_cast<int>(std::lround(inv)));
+	}
+
+	// Siting-aware inward active-picture half-open span [outLo, outHi) using an explicit
+	// subsampling factor and clamping/sanitizing shiftLumaPx for finite arithmetic safety.
+	inline void SubsampledActiveSpanForFactor(
+		double lumaLo,
+		double lumaHi,
+		int lumaSize,
+		int chromaSize,
+		double factor,
+		double shiftLumaPx,
+		int& outLo,
+		int& outHi)
+	{
+		if (chromaSize <= 0 || lumaSize <= 0 || !std::isfinite(factor) || factor <= 0.0)
+		{
+			outLo = 0;
+			outHi = (std::max)(0, chromaSize);
+			return;
+		}
+		// Match Route4k.cpp siting-shift sanitization before arithmetic and integer conversion.
+		const double shift = std::isfinite(shiftLumaPx) ? (std::max)(-4.0, (std::min)(4.0, shiftLumaPx)) : 0.0;
+		const double loIn = std::isfinite(lumaLo) ? lumaLo : 0.0;
+		const double hiIn = std::isfinite(lumaHi) ? lumaHi : static_cast<double>(lumaSize);
+		int lo = 0;
+		if (loIn > 0.0)
+		{
+			const double loExpr = (loIn + 0.5 - shift) / factor - 0.5 - 1e-9;
+			if (!std::isfinite(loExpr))
+				lo = (loExpr > 0.0) ? (chromaSize - 1) : 0;
+			else
+				lo = static_cast<int>((std::max)(0.0, (std::min)(static_cast<double>(chromaSize - 1), std::ceil(loExpr))));
+		}
+		int hi = chromaSize;
+		if (hiIn < static_cast<double>(lumaSize))
+		{
+			const double hiExpr = (hiIn - 0.5 - shift) / factor - 0.5 + 1e-9;
+			if (!std::isfinite(hiExpr))
+				hi = (hiExpr > 0.0) ? chromaSize : (std::min)(chromaSize, lo + 1);
+			else
+				hi = (std::max)(lo + 1, (std::min)(chromaSize,
+					static_cast<int>((std::max)(0.0, (std::min)(static_cast<double>(chromaSize), std::floor(hiExpr) + 1.0)))));
+		}
+		if (hi <= lo)
+		{
+			outLo = 0;
+			outHi = chromaSize;
+		}
+		else
+		{
+			outLo = lo;
+			outHi = hi;
+		}
 	}
 
 	// Siting-aware inward active-picture half-open span [outLo, outHi) on one subsampled chroma axis
@@ -41,20 +109,10 @@ namespace ChromaSiting
 			outHi = (std::max)(0, chromaSize);
 			return;
 		}
-		const double factor = static_cast<double>(lumaSize) / static_cast<double>(chromaSize);
-		const int lo = (lumaLo <= 0.0) ? 0 : (std::max)(0, (std::min)(chromaSize - 1,
-			static_cast<int>(std::ceil((lumaLo + 0.5 - shiftLumaPx) / factor - 0.5 - 1e-9))));
-		const int hi = (lumaHi >= static_cast<double>(lumaSize)) ? chromaSize : (std::max)(lo + 1, (std::min)(chromaSize,
-			static_cast<int>(std::floor((lumaHi - 0.5 - shiftLumaPx) / factor - 0.5 + 1e-9)) + 1));
-		if (hi <= lo)
-		{
-			outLo = 0;
-			outHi = chromaSize;
-		}
-		else
-		{
-			outLo = lo;
-			outHi = hi;
-		}
+		const int sub = SubsamplingFactor(chromaSize, lumaSize);
+		const double factor = (sub > 1)
+			? static_cast<double>(sub)
+			: (static_cast<double>(lumaSize) / static_cast<double>(chromaSize));
+		SubsampledActiveSpanForFactor(lumaLo, lumaHi, lumaSize, chromaSize, factor, shiftLumaPx, outLo, outHi);
 	}
 }
