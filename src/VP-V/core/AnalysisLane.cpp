@@ -729,7 +729,7 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
     std::shared_ptr<const std::vector<uint8_t>> carriedBytes;
     VpIndicator::Stamp carriedHonoured{};
     VpIndicator::CounterMask carriedMask = 0;
-    const bool discMoved = deferAheadOnDiscontinuity_ && ind_ != nullptr && st->discontinuityMask != 0u && st->builtStamp.era != 0u
+    const bool discMoved = ind_ != nullptr && st->discontinuityMask != 0u && st->builtStamp.era != 0u
         && !SameDiscontinuityStamp(st->builtStamp, hdr.honoured, n.reads & st->discontinuityMask);
     if (!adopted && !discMoved && carried_ && ind_ != nullptr && !ind_->HandedOver() && !rebuildPending_
         && st->indicator == ind_ && !hdr.honoured.ancient && CanCachePreSealCpuNode(*st, n) && !RegulatorDropped(id)) {
@@ -895,6 +895,10 @@ bool AnalysisLane::ComputeCpuOwnerForm(ProductId id, uint64_t seq, uint8_t* dst,
         return false;
     ownerFormStamp = liveStamp;
     ownerFormMask = carryMask;
+    if (!isExternal && workerAdopt_ && workerAdopt_(id, seq, dst, n)) {
+        ownerFormSucceeded = true;
+        return true;
+    }
     const bool canCache = (carried_ != nullptr && ind_ != nullptr
                            && haveRenderSeq_ && seq >= st->firstSeq && !isExternal
                            && !SlotBlocksCarriedWrite(set, seq) && CanCachePreSealCpuNode(*st, node) && !RegulatorDropped(id));
@@ -1002,6 +1006,8 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
             cur->runner->CancelRemainingInFlight();
         }
         error_ = g.ErrorText();
+        if (carried_)
+            carried_->Clear();
         stateGeneration_.fetch_add(1, std::memory_order_acq_rel);
         std::atomic_store(&state_, std::shared_ptr<LaneState>());
         renderState_.reset();
@@ -1066,6 +1072,8 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
             cur->runner->CancelRemainingInFlight();
         }
         error_ = st->capsMismatch;
+        if (carried_)
+            carried_->Clear();
         stateGeneration_.fetch_add(1, std::memory_order_acq_rel);
         std::atomic_store(&state_, std::shared_ptr<LaneState>());
         renderState_.reset();
@@ -1094,39 +1102,54 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
             cur->runner->QuiesceAndDisableAll();
         st->ring->CopyFrom(*cur->ring);
     }
-    // Include kRebuildSettings | kRebuildAxis when discontinuity deferral is active: CarryCpuFrom,
-    // CarryGpuFrom, and ComputeCpuOwnerForm all enforce per-node CanCarry*Node(...) plus both
-    // SameDiscontinuityStamp(oldSt.builtStamp, curStamp, cn.reads & oldSt.discontinuityMask) and
-    // VpIndicator::SameFor(honoured, curStamp, cn.reads & ~Bit(kGraph)), so any node whose settings
-    // or axis counter moved is rejected while unaffected P1/P4 slots carry cleanly without duplicate U3/U6.
+    // Apply regulator/FillOff grants onto `st` BEFORE carrying or publishing `state_`, then keep
+    // `st->runner` paused until post-swap `cur->ring` drain completes so no worker on `st` can
+    // race regulator shedding, Pass-2 carry, or `cur->ring` frame drain.
+    ApplyRegulator(*st);
+    if (st->runner)
+        st->runner->QuiesceAndDisableAll();
+    // Include kRebuildSettings | kRebuildAxis when discontinuity deferral is active: CarryCpuFrom
+    // and ComputeCpuOwnerForm enforce CanCarryCpuNode + node.reads, while CarryGpuFrom enforces
+    // CanCarryGpuNode + TransitiveReadsMask (excluding RenderOnly views) + LaneAncestors, so any
+    // affected node is rejected while unaffected P1/P4/P10/P11/P12 slots carry cleanly.
     const uint32_t kCarryReasonsBase = kRebuildQueue | kRebuildCard | kRebuildConsumers | kRebuildHistory | kRebuildFull;
     const uint32_t kCarryReasons = deferAheadOnDiscontinuity_
         ? (kCarryReasonsBase | kRebuildSettings | kRebuildAxis)
         : kCarryReasonsBase;
     const bool mayCarryCpu = cur && (reasons & ~kCarryReasons) == 0u;
+    if (mayCarryCpu && cur->runner && cur->table) {
+        for (size_t ci = 0; ci < cur->table->Count(); ++ci) {
+            const Node& cn = cur->table->NodeAt(ci);
+            if (RegulatorDropped(cn.id) || !CanCarryCpuNode(cur->graph, st->graph, cn.id) || !cur->bufs[ci])
+                continue;
+            const SlotSet& cset = cur->table->At(ci);
+            for (uint16_t k = 0; k < cset.Ring(); ++k) {
+                const VpAncestry::SlotView v = cset.ViewAt(k);
+                const SlotState ss = v.present ? cset.StateOf(v.seq) : SlotState::Empty;
+                if (v.present && !v.lanePublished && !v.valid && (ss == SlotState::Writing || ss == SlotState::Claimed))
+                    cur->runner->TakeOverCpuInFlight(cn.id, v.seq);
+            }
+        }
+    }
+    if (cur && cur->runner)
+        cur->runner->CancelRemainingInFlight();
     if (mayCarryCpu) {
         CarryCpuFrom(*cur, *st, fromSeq);
         CarryGpuFrom(*cur, *st, fromSeq);
     } else if (carried_) {
         carried_->Clear();
     }
-    if (cur && cur->runner)
-        cur->runner->CancelRemainingInFlight();
+    st->runner->SetAsyncCpuWorkers(workersRunning_.load(std::memory_order_acquire) != 0);
     NotifyNewest(*st);
     std::atomic_store(&state_, st);
     VramUsers::Instance().SetGovernorPlan(this, CurrentGovernorPlan());
-    st->runner->SetAsyncCpuWorkers(workersRunning_.load(std::memory_order_acquire) != 0);
-    if (cur) {   // frames stored in the old ring while the swap happened
-        if (mayCarryCpu) {
-            CarryCpuFrom(*cur, *st, fromSeq);
-            CarryGpuFrom(*cur, *st, fromSeq);
-        }
+    if (cur) {   // drain frames stored in the old ring during the swap while st->runner is paused
         st->ring->CopyFrom(*cur->ring);
         NotifyNewest(*st);
         cur->ring->Clear();   // the new ring carries the frames: the host pool is not held twice
     }
     renderState_ = st;
-    ApplyRegulator(*st);
+    ApplyRegulator(*st);   // un-pause regulated-laned products on st->runner
     waitValid_ = false;
     NotifyWake();
     return reasons;
@@ -1978,6 +2001,8 @@ bool AnalysisLane::CanCarryCpuNode(const Graph& oldG, const Graph& newG, Product
         return false;
     if (cpuLive_.find(id) == cpuLive_.end())
         return false;
+    if (std::find(externalIds_.begin(), externalIds_.end(), id) != externalIds_.end())
+        return false;
     if (cn->reads != nn->reads || cn->inputCount != nn->inputCount)
         return false;
     for (size_t i = 0; i < cn->inputCount; ++i) {
@@ -2032,7 +2057,8 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
         if (oldSt.runner) {
             for (uint16_t k = 0; k < cset.Ring(); ++k) {
                 const VpAncestry::SlotView v = cset.ViewAt(k);
-                if (v.present && !v.lanePublished && !v.valid && cset.StateOf(v.seq) == SlotState::Writing)
+                const SlotState ss = v.present ? cset.StateOf(v.seq) : SlotState::Empty;
+                if (v.present && !v.lanePublished && !v.valid && (ss == SlotState::Writing || ss == SlotState::Claimed))
                     oldSt.runner->TakeOverCpuInFlight(cn.id, v.seq);
             }
         }
@@ -2077,7 +2103,11 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
                             hdr.honoured = curStamp;
                             hdr.costUs = 0;
                             std::copy_n(tmp.data(), tmp.size(), newSt.bufs[size_t(ni)]->Ring(size_t(t.slot)));
+                            if (cset.RenderMade(v.seq))
+                                newSet.MarkRenderMade(v.seq);
                             publishedInNew = newSet.Publish(t) == PublishResult::Published;
+                            if (!publishedInNew && cset.RenderMade(v.seq))
+                                newSet.ClearRenderMade(v.seq);
                         } else {
                             newSet.Unclaim(t);
                         }
@@ -2143,6 +2173,14 @@ bool AnalysisLane::CanCarryGpuNode(const Graph& oldG, const Graph& newG, Product
         return false;
     if (cn->backend != Backend::GpuCompute || nn->backend != Backend::GpuCompute)
         return false;
+    if (std::find(externalIds_.begin(), externalIds_.end(), id) != externalIds_.end())
+        return false;
+    if (id == kP11RegionBlockStats) {
+        if ((!oldG.Has(kCodingEvidence) && newG.Has(kCodingEvidence))
+            || (!(oldG.Has(kQualityPattern) || oldG.Has(kQualityPatternCausal))
+                && (newG.Has(kQualityPattern) || newG.Has(kQualityPatternCausal))))
+            return false;
+    }
     if (cn->bufferBytes != nn->bufferBytes)
         return false;
     if (cn->orderedChain || nn->orderedChain || cn->heldState || nn->heldState
@@ -2179,19 +2217,23 @@ namespace {
 VpIndicator::CounterMask TransitiveReadsMask(const Graph& g, ProductId id, unsigned depth = 0)
 {
     if (depth > kMaxInputs)
-        return 0u;
+        return VpIndicator::kAllCounters;
     const Node* n = g.Find(id);
-    if (n == nullptr)
-        return 0u;
+    if (n == nullptr || n->inputCount > kMaxInputs)
+        return VpIndicator::kAllCounters;
     VpIndicator::CounterMask mask = n->reads;
     for (size_t i = 0; i < n->inputCount; ++i) {
         const Node* in = g.Find(n->inputs[i].product);
-        if (in == nullptr)
+        if (in == nullptr) {
+            mask |= VpIndicator::kAllCounters;
             continue;
+        }
+        // Zero-copy RenderOnly && laneVisible views (kP13SourceRing, kRebasedPlanes) carry no SlotSet
+        // and are declared on P10/P11 only for stage > 0 owner fills; never pollute stage-0 lane GPU
+        // products with their kContinuity / kRebase* / kSettingsRebase counters.
         if (in->backend == Backend::RenderOnly && in->laneVisible)
-            mask |= in->reads;
-        else
-            mask |= TransitiveReadsMask(g, in->id, depth + 1u);
+            continue;
+        mask |= TransitiveReadsMask(g, in->id, depth + 1u);
     }
     return mask;
 }
@@ -2207,6 +2249,8 @@ void AnalysisLane::CarryGpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
     for (size_t ci = 0; ci < oldSt.table->Count(); ++ci) {
         const Node& cn = oldSt.table->NodeAt(ci);
         if (RegulatorDropped(cn.id))
+            continue;
+        if (dispatcher_ != nullptr && !dispatcher_->SupportsProduct(cn.id))
             continue;
         if (!CanCarryGpuNode(oldSt.graph, newSt.graph, cn.id))
             continue;
@@ -2674,7 +2718,7 @@ bool AnalysisLane::LiveFillOf(LaneState& st, const Node& n, uint64_t seq, int li
                 // Bug 4A (A2 hidden U3 copy fix): retain live-filled CPU bytes in carried_ so off-thread readers
                 // (e.g. MotionAhead::Producer across a backlog flush after the 2-slot Live pool recycles) hit CarriedCpu
                 // instead of missing into a private U3 recompute.
-                const bool discMoved = deferAheadOnDiscontinuity_ && ind_ != nullptr && st.discontinuityMask != 0u && st.builtStamp.era != 0u
+                const bool discMoved = ind_ != nullptr && st.discontinuityMask != 0u && st.builtStamp.era != 0u
                     && !SameDiscontinuityStamp(st.builtStamp, hdr.honoured, n.reads & st.discontinuityMask);
                 if (missing == 0 && !discMoved && carried_ && CanCachePreSealCpuNode(st, n) && !RegulatorDropped(n.id)
                     && !hdr.honoured.ancient && indValid && !rebuildPending_) {

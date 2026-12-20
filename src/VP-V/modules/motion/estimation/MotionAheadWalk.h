@@ -329,9 +329,13 @@ namespace MotionAhead
 		// ring-slot budget and shows the cap). Fed every pass, before the producer check: the lane lead does not depend on the motion
 		// producer. The phase is first-wins and the skeleton never takes it over; inert without extensions. Host = the Impl, as at Begin.
 		const size_t queuedAhead = impl->queuedFutureFrames.load(std::memory_order_acquire);
+		const int aheadCap = impl->queueAheadCapacity.load(std::memory_order_acquire);
+		const size_t cappedLaneAhead = (aheadCap > 0 && queuedAhead > static_cast<size_t>(aheadCap))
+			? static_cast<size_t>(aheadCap)
+			: queuedAhead;
 		{
 			RendererExtension::QueueView laneView;
-			laneView.size = queuedAhead;
+			laneView.size = cappedLaneAhead;
 			RendererExtension::FrameContext laneContext;
 			laneContext.host = impl;
 			laneContext.phase = RendererExtension::FramePhase::CollectAhead;

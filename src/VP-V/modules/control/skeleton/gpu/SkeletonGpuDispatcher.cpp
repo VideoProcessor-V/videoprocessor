@@ -178,6 +178,25 @@ namespace Vpv
 				std::lock_guard<std::mutex> lk(m_texPool->mutex);
 				dead.swap(m_texPool->retired);
 			}
+			for (const std::unique_ptr<GpuProductTextures>& texSet : dead)
+			{
+				if (!texSet)
+					continue;
+				const size_t terms = texSet->TermCount();
+				for (const auto& k : m_kernels)
+				{
+					if (!k)
+						continue;
+					for (size_t r = 0; r < texSet->RingBuffers(); ++r)
+						for (size_t t = 0; t < terms; ++t)
+							if (const pl_tex h = texSet->Ring(r, t))
+								k->OnTextureReleased(h);
+					for (size_t l = 0; l < texSet->LiveBuffers(); ++l)
+						for (size_t t = 0; t < terms; ++t)
+							if (const pl_tex h = texSet->Live(l, t))
+								k->OnTextureReleased(h);
+				}
+			}
 			// Destroy outside lock on render thread (GPU-legal phase).
 			dead.clear();
 		}
@@ -241,8 +260,19 @@ namespace Vpv
 			const std::vector<std::pair<VpSkeleton::ProductId, uint64_t>>* carriedSlots,
 			std::vector<std::pair<VpSkeleton::ProductId, uint64_t>>* uncarriedOut)
 		{
+			std::vector<uint8_t> carriedOk(carriedSlots != nullptr ? carriedSlots->size() : size_t(0), uint8_t(0));
+			auto flushUncarried = [&]() {
+				if (uncarriedOut == nullptr || carriedSlots == nullptr)
+					return;
+				for (size_t i = 0; i < carriedSlots->size(); ++i)
+					if (carriedOk[i] == 0)
+						uncarriedOut->push_back((*carriedSlots)[i]);
+			};
 			if (!Valid())
+			{
+				flushUncarried();
 				return Fail("no GPU device for the analysis products");
+			}
 			if (VpLaneProducts::IProductKernel* p11 = KernelOf(VpSkeleton::kP11RegionBlockStats))
 			{
 				const bool p16Wanted = GpuCodingEvidenceDemand(graph, plan);
@@ -285,6 +315,16 @@ namespace Vpv
 			const bool sizeChanged = dims.width != m_dims.width || dims.height != m_dims.height;
 			if (key == m_graphKey && settingsGen == m_settingsGen && !m_products.empty() && allAllocated && m_taps.size() == wantTaps)
 			{
+				if (carriedSlots != nullptr)
+				{
+					for (size_t i = 0; i < carriedSlots->size(); ++i)
+					{
+						const auto pit = m_products.find((*carriedSlots)[i].first);
+						if (pit != m_products.end() && pit->second.tex && pit->second.tex->Laned() && pit->second.refusal.empty())
+							carriedOk[i] = 1;
+					}
+					flushUncarried();
+				}
 				const uint64_t warmKey = ComputeWarmUpKey(dims);
 				if (m_warmedGpu == m_gpu && m_warmedKey == warmKey)
 					return true;
@@ -356,15 +396,21 @@ namespace Vpv
 						ps.refusal.clear();
 						ps.history = n.history;
 						oldProducts.erase(oldIt);
+						if (carriedSlots != nullptr && wantLaned)
+						{
+							for (size_t i = 0; i < carriedSlots->size(); ++i)
+								if ((*carriedSlots)[i].first == n.id)
+									carriedOk[i] = 1;
+						}
 						continue;
 					}
 
-					std::vector<uint64_t> carriedSeqs;
+					std::vector<size_t> carriedIndices;
 					if (!sizeChanged && carriedSlots != nullptr && wantLaned)
 					{
-						for (const auto& item : *carriedSlots)
-							if (item.first == n.id)
-								carriedSeqs.push_back(item.second);
+						for (size_t i = 0; i < carriedSlots->size(); ++i)
+							if ((*carriedSlots)[i].first == n.id)
+								carriedIndices.push_back(i);
 					}
 
 					ProductState& ps = m_products[n.id];
@@ -376,7 +422,7 @@ namespace Vpv
 						ps.cost = oldIt->second.cost;
 						ps.lastNs = oldIt->second.lastNs;
 					}
-					if (carriedSeqs.empty() && oldJobsJoined && oldIt != oldProducts.end())
+					if (carriedIndices.empty() && oldJobsJoined && oldIt != oldProducts.end())
 					{
 						releaseOldProduct(oldIt->second);
 						oldProducts.erase(oldIt);
@@ -392,9 +438,6 @@ namespace Vpv
 							? std::string("video memory could not be allocated: ") + (m_texPool->backend.lastError.empty() ? "unknown reason" : m_texPool->backend.lastError)
 							: ps.tex->LastRefusal();
 						ps.tex.reset();
-						if (uncarriedOut != nullptr)
-							for (uint64_t seq : carriedSeqs)
-								uncarriedOut->emplace_back(n.id, seq);
 						if (oldIt != oldProducts.end())
 						{
 							releaseOldProduct(oldIt->second);
@@ -405,7 +448,7 @@ namespace Vpv
 						ok = false;
 						continue;
 					}
-					if (!carriedSeqs.empty())
+					if (!carriedIndices.empty())
 					{
 						const bool haveOld = oldIt != oldProducts.end() && oldIt->second.tex
 							&& oldIt->second.tex->Laned() && oldIt->second.tex->RingBuffers() > 0;
@@ -414,8 +457,9 @@ namespace Vpv
 						const size_t oldTerms = haveOld ? oldIt->second.tex->TermCount() : 0u;
 						const size_t newTerms = ps.tex->TermCount();
 						bool carryFailed = false;
-						for (uint64_t seq : carriedSeqs)
+						for (size_t ci : carriedIndices)
 						{
+							const uint64_t seq = (*carriedSlots)[ci].second;
 							bool slotCopied = haveOld && oldRing > 0 && newRing > 0 && oldTerms == newTerms && newTerms > 0;
 							if (slotCopied)
 							{
@@ -439,13 +483,16 @@ namespace Vpv
 									bp.dst_rc = { 0, 0, 0, dst->params.w, dst->params.h, 1 };
 									bp.sample_mode = PL_TEX_SAMPLE_NEAREST;
 									pl_tex_blit(m_gpu, &bp);
+									k->OnSlotBlitted(t, src, dst);
 								}
 							}
-							if (!slotCopied)
+							if (slotCopied)
+							{
+								carriedOk[ci] = 1;
+							}
+							else
 							{
 								carryFailed = true;
-								if (uncarriedOut != nullptr)
-									uncarriedOut->emplace_back(n.id, seq);
 							}
 						}
 						if (carryFailed)
@@ -537,6 +584,12 @@ namespace Vpv
 					}
 					if (ps.timer && m_gpu)
 						pl_timer_destroy(m_gpu, &ps.timer);
+					if (carriedSlots != nullptr)
+					{
+						for (size_t i = 0; i < carriedSlots->size(); ++i)
+							if ((*carriedSlots)[i].first == k->Product())
+								carriedOk[i] = 0;
+					}
 					ok = false;
 				}
 			if (dims.width > 0 && dims.height > 0 && !m_products.empty())
@@ -548,6 +601,7 @@ namespace Vpv
 						ok = false;
 				}
 			}
+			flushUncarried();
 			if (!ok)
 			{
 				m_graphKey = 0;
@@ -1281,6 +1335,10 @@ namespace Vpv
 					// Lane: the pins the runner made (ring slot or live buffer of the input frame).
 					if (job->inputs != nullptr && k < job->inputs->count && job->inputs->sets[k] != nullptr)
 					{
+						// Fail closed if a carried GPU input was invalidated by InvalidateCarriedGpu so
+						// downstream gap jobs never read uninitialized VRAM from a failed carry blit.
+						if (m_lane != nullptr && m_lane->ReadOf(in.id, job->inputs->seqs[k]).state == VpSkeleton::AnalysisLane::ProductRead::Failed)
+							return false;
 						in.live = job->inputs->liveIndex[k];
 						in.ringSlot = in.live >= 0 ? -1 : int(job->inputs->sets[k]->SlotOf(job->inputs->seqs[k]));
 						in.cpu = job->inputData[k];
@@ -1294,7 +1352,9 @@ namespace Vpv
 				}
 				else if (m_lane != nullptr && ((missing >> k) & 1u) == 0)
 				{
-					const VpSkeleton::AnalysisLane::ProductRead r = m_lane->ReadOf(in.id, s);
+					const VpSkeleton::AnalysisLane::PinnedProductRead pr = m_lane->ReadAndPinOf(in.id, s);
+					const VpSkeleton::AnalysisLane::ProductRead& r = pr.read;
+					c.inputPins[k] = pr.pin;
 					if (r.state == VpSkeleton::AnalysisLane::ProductRead::Ring)
 						in.ringSlot = r.info.index;
 					else if (r.state == VpSkeleton::AnalysisLane::ProductRead::Live)

@@ -468,6 +468,37 @@ namespace VpLaneProducts
 		m_recordedS2.clear();
 	}
 
+	void RegionStatsKernel::OnSlotBlitted(size_t term, const void* oldTex, const void* newTex)
+	{
+		if (term != kP11BandEnergyTerm || oldTex == nullptr || newTex == nullptr)
+			return;
+		bool found = false;
+		bool hasBands = false;
+		{
+			std::lock_guard<std::mutex> lock(SlotBandsMutex());
+			const auto& reg = SlotBandsRegistry();
+			const auto it = reg.find(oldTex);
+			if (it != reg.end())
+			{
+				found = true;
+				hasBands = it->second;
+			}
+		}
+		if (found)
+			RecordSlotBands(newTex, hasBands, m_recordedS2);
+	}
+
+	void RegionStatsKernel::OnTextureReleased(const void* oldTex)
+	{
+		if (oldTex == nullptr)
+			return;
+		{
+			std::lock_guard<std::mutex> lock(SlotBandsMutex());
+			SlotBandsRegistry().erase(oldTex);
+		}
+		m_recordedS2.erase(std::remove(m_recordedS2.begin(), m_recordedS2.end(), oldTex), m_recordedS2.end());
+	}
+
 	VpSkeleton::ProductTexLayout RegionStatsKernel::Layout(VpSkeleton::Dims dims) const
 	{
 		const int B = RegionEvidence::BlockSizeFor(int(dims.height));

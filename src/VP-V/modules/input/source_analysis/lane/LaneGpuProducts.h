@@ -95,6 +95,7 @@ namespace VpLaneProducts
 		std::array<pl_tex, 8> out{};
 		size_t outCount = 0;
 		std::array<GpuInput, VpSkeleton::kMaxInputs> in{};
+		std::array<std::shared_ptr<const void>, VpSkeleton::kMaxInputs> inputPins{};
 		size_t inCount = 0;
 		uint32_t missing = 0;          // bit k: input k missing
 		const GpuProductTextures* own = nullptr;
@@ -182,6 +183,10 @@ namespace VpLaneProducts
 		}
 		// Record pass `step` (0..Steps()-1) of frame c.seq. Deterministic; false (c.error set) on failure.
 		virtual bool Step(KernelContext& c, uint32_t step) = 0;
+		// Called when a ring texture term is carry-blitted across a ring-depth rebuild so per-texture metadata (e.g. P11 bands registry) migrates.
+		virtual void OnSlotBlitted(size_t term, const void* oldTex, const void* newTex) { (void)term; (void)oldTex; (void)newTex; }
+		// Called right before a retired product texture handle is destroyed so per-texture registries never retain stale addresses.
+		virtual void OnTextureReleased(const void* oldTex) { (void)oldTex; }
 		virtual void Release(pl_gpu gpu) = 0;
 		// M-01: dead-device teardown (device died without GpuReleased): abandon private GPU pools without calling libplacebo.
 		virtual void Abandon() {}

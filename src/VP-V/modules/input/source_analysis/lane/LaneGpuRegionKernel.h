@@ -44,6 +44,8 @@ namespace VpLaneProducts
 		bool WarmUp(pl_gpu gpu, pl_dispatch dispatch, VpSkeleton::Dims dims,
 			const WarmUpScratch& scratch, std::string& error) override;
 		bool Step(KernelContext& c, uint32_t step) override;
+		void OnSlotBlitted(size_t term, const void* oldTex, const void* newTex) override;
+		void OnTextureReleased(const void* oldTex) override;
 		void Release(pl_gpu gpu) override;
 		void Abandon() override;
 		std::string LastError() const override { return m_error; }
