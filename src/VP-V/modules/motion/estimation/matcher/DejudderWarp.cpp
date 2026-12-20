@@ -174,7 +174,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 #endif
 #ifdef OF_WEIGHT
     // The engine's trust weight for this block (cost / its own consistency), carried in w.
-    float w_ = clamp(texelFetch(of_weight, min(b, textureSize(of_weight, 0) - ivec2(1)), 0).r, 0.0, 1.0);
+    float rawW_ = texelFetch(of_weight, min(b, textureSize(of_weight, 0) - ivec2(1)), 0).r;
+    float w_ = ((floatBitsToUint(rawW_) & 0x7f800000u) != 0x7f800000u) ? clamp(rawW_, 0.0, 1.0) : 0.0;
 #else
     float w_ = 1.0;
 #endif
@@ -1237,27 +1238,41 @@ ivec2 size = imageSize(dst);
 if (b.x < size.x && b.y < size.y) {
     vec4 f = texelFetch(src_field, b, 0);
     vec4 st = texelFetch(state_in, b, 0);
-    bool cut = texelFetch(frame_trust, ivec2(0), 0).r < min_share;
-    float raw = f.z > 0.5 ? 1.0 : 0.0;
-    float eff = st.r, count = st.g;
-    vec2 last = raw > 0.5 ? f.xy : st.ba;
+    float ft_ = texelFetch(frame_trust, ivec2(0), 0).r;
+    bool cut = !(((floatBitsToUint(ft_) & 0x7f800000u) != 0x7f800000u) && ft_ >= min_share);
+    bool fxyFinite = ((floatBitsToUint(f.x) & 0x7f800000u) != 0x7f800000u) && ((floatBitsToUint(f.y) & 0x7f800000u) != 0x7f800000u);
+    bool fzFinite = (floatBitsToUint(f.z) & 0x7f800000u) != 0x7f800000u;
+    bool fwFinite = (floatBitsToUint(f.w) & 0x7f800000u) != 0x7f800000u;
+    vec2 fxySafe = fxyFinite ? f.xy : vec2(0.0);
+    float fwSafe = fwFinite ? f.w : 0.0;
+    float raw = (fzFinite && fxyFinite && fwFinite && f.z > 0.5) ? 1.0 : 0.0;
+    bool effFinite = (floatBitsToUint(st.r) & 0x7f800000u) != 0x7f800000u;
+    float eff = (effFinite && st.r > 0.5) ? 1.0 : 0.0;
+    bool cntFinite = (floatBitsToUint(st.g) & 0x7f800000u) != 0x7f800000u;
+    float count = (cntFinite && st.g >= 0.0) ? min(st.g, 2048.0) : 0.0;
+    bool hystFinite = (floatBitsToUint(hysteresis) & 0x7f800000u) != 0x7f800000u;
+    float hystSafe = hystFinite ? clamp(hysteresis, 1.0, 2048.0) : 1.0;
     // Never carry a stale StillZero vector (|v| < 1/16 px; (1/16)^2 = 0.00390625) across a trust drop.
-    // Fail closed if st.ba carries NaN/Inf. Pre-arm count = max(0.0, hysteresis - 1.0) and clear last:
+    // Fail closed if st.ba or f.w carries NaN/Inf. Pre-arm count = max(0.0, hystSafe - 1.0) and clear last:
     // - this frame drops eff=0.0 immediately (no stale (0,0) hold);
     // - if the next frame stays untrusted (raw=0), raw==eff resets count=0.0 (full hysteresis kept);
     // - if the next frame is a cut, cut resets eff=0.0, count=0.0;
     // - if the next frame brings a trusted moving edge (raw=1), count reaches hysteresis and restores eff=1.0 at once.
     float stLen2 = dot(st.ba, st.ba);
-    bool wasStill = !(stLen2 >= 0.00390625) || ((floatBitsToUint(stLen2) & 0x7f800000u) == 0x7f800000u);
-    if (cut) { eff = 0.0; count = 0.0; }
-    else if (raw < 0.5 && eff > 0.5 && wasStill) { eff = 0.0; count = max(0.0, hysteresis - 1.0); last = vec2(0.0); }
-    else if (raw == eff) count = 0.0;
+    bool stBaFinite = ((floatBitsToUint(st.ba.x) & 0x7f800000u) != 0x7f800000u) && ((floatBitsToUint(st.ba.y) & 0x7f800000u) != 0x7f800000u) && ((floatBitsToUint(stLen2) & 0x7f800000u) != 0x7f800000u);
+    vec2 stBaSafe = stBaFinite ? st.ba : vec2(0.0);
+    bool wasStill = stBaFinite && !(stLen2 >= 0.00390625);
+    vec2 last = raw > 0.5 ? fxySafe : stBaSafe;
+    if (cut || !fwFinite) { eff = 0.0; count = 0.0; last = vec2(0.0); }
+    else if (raw < 0.5 && eff > 0.5 && !stBaFinite) { eff = 0.0; count = 0.0; last = vec2(0.0); }
+    else if (raw < 0.5 && eff > 0.5 && wasStill) { eff = 0.0; count = max(0.0, hystSafe - 1.0); last = vec2(0.0); }
+    else if (raw == eff) { count = 0.0; if (eff < 0.5) last = vec2(0.0); }
     else {
-        count += 1.0;
-        if (count >= hysteresis) { eff = raw; count = 0.0; }
+        count = min(count + 1.0, 2048.0);
+        if (count >= hystSafe) { eff = raw; count = 0.0; }
     }
     imageStore(state_out, b, vec4(eff, count, last));
-    imageStore(dst, b, vec4(eff > 0.5 && raw < 0.5 ? st.ba : f.xy, eff, f.w));
+    imageStore(dst, b, vec4((eff > 0.5 && raw < 0.5) ? stBaSafe : fxySafe, eff, fwSafe));
 }
 )GLSL";
 
@@ -1486,9 +1501,13 @@ if (b.x < blocks.x && b.y < blocks.y) {
     bool fwOk_ = true;
 #endif
 #ifdef TAPER
-    bool good = fwOk_ && extraFinite_ && (decision_ <= taper_sad + extra_);   // delta 9 H3: marginal blocks warp, tapered
+    float goodLim_ = taper_sad + extra_;
+    bool goodLimOk_ = extraFinite_ && ((floatBitsToUint(goodLim_) & 0x7f800000u) != 0x7f800000u);
+    bool good = fwOk_ && goodLimOk_ && (decision_ <= goodLim_);   // delta 9 H3: marginal blocks warp, tapered
 #else
-    bool good = fwOk_ && extraFinite_ && (decision_ <= tolerance + extra_);
+    float goodLim_ = tolerance + extra_;
+    bool goodLimOk_ = extraFinite_ && ((floatBitsToUint(goodLim_) & 0x7f800000u) != 0x7f800000u);
+    bool good = fwOk_ && goodLimOk_ && (decision_ <= goodLim_);
 #endif
 #if defined(OF_TRUST) && defined(OF_FB_WAIVE)
 #ifdef OF_COST_WEIGHT
@@ -1503,11 +1522,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
     bool cwOk_ = true;
     float costDecision_ = f.z;
 #endif
-#ifdef TAPER
-    bool photoGood_ = fwOk_ && cwOk_ && extraFinite_ && (costDecision_ <= taper_sad + extra_);
-#else
-    bool photoGood_ = fwOk_ && cwOk_ && extraFinite_ && (costDecision_ <= tolerance + extra_);
-#endif
+    bool photoGood_ = fwOk_ && cwOk_ && goodLimOk_ && (costDecision_ <= goodLim_);
 #else
     bool photoGood_ = good;
 #endif
@@ -1578,13 +1593,20 @@ if (b.x < blocks.x && b.y < blocks.y) {
 #endif
     float trust = (fFinite_ && consistent && good) ? 1.0 : 0.0;
 #ifdef PICTURE
-    // Black bars: a block whose centre is outside the picture is untrusted.
+    // Black bars: a block whose centre is outside the picture (or NaN rect) is untrusted.
     vec4 pa_r = texelFetch(picture, ivec2(0), 0);
     vec2 bc_ = vec2(b * 16) + vec2(8.0);
-    if (bc_.x < pa_r.x || bc_.y < pa_r.y || bc_.x >= pa_r.z || bc_.y >= pa_r.w)
+    if (!(bc_.x >= pa_r.x && bc_.y >= pa_r.y && bc_.x < pa_r.z && bc_.y < pa_r.w))
         trust = 0.0;
 #endif
-    imageStore(dst, b, vec4(f.xy * 2.0, trust, f.z));
+    vec2 outV_ = fFinite_ ? (f.xy * 2.0) : vec2(0.0);
+    if (((floatBitsToUint(outV_.x) & 0x7f800000u) == 0x7f800000u) ||
+        ((floatBitsToUint(outV_.y) & 0x7f800000u) == 0x7f800000u)) {
+        outV_ = vec2(0.0);
+        trust = 0.0;
+    }
+    float outSad_ = fFinite_ ? f.z : 1e4;
+    imageStore(dst, b, vec4(outV_, trust, outSad_));
 }
 )GLSL";
 
@@ -1598,21 +1620,38 @@ ivec2 b = ivec2(gl_GlobalInvocationID.xy);
 ivec2 blocks = imageSize(dst);
 if (b.x < blocks.x && b.y < blocks.y) {
     vec4 g = texelFetch(bwd, b, 0);
-    vec2 landed = vec2(b * 8) + vec2(4.0) + g.xy;
-    ivec2 ft = clamp(ivec2(floor(landed / 8.0)), ivec2(0), blocks - ivec2(1));
+    bool gFinite_ = ((floatBitsToUint(g.x) & 0x7f800000u) != 0x7f800000u) &&
+                    ((floatBitsToUint(g.y) & 0x7f800000u) != 0x7f800000u) &&
+                    ((floatBitsToUint(g.z) & 0x7f800000u) != 0x7f800000u);
+    vec2 landed = gFinite_ ? (vec2(b * 8) + vec2(4.0) + g.xy) : vec2(0.0);
+    bool landedFinite_ = gFinite_ &&
+                         ((floatBitsToUint(landed.x) & 0x7f800000u) != 0x7f800000u) &&
+                         ((floatBitsToUint(landed.y) & 0x7f800000u) != 0x7f800000u);
+    vec2 ftMax_ = vec2(blocks - ivec2(1));
+    ivec2 ft = landedFinite_
+        ? clamp(ivec2(clamp(floor(landed / 8.0), vec2(0.0), ftMax_)), ivec2(0), blocks - ivec2(1))
+        : ivec2(0);
     vec4 f = texelFetch(fwd, ft, 0);
+    bool fFinite_ = ((floatBitsToUint(f.x) & 0x7f800000u) != 0x7f800000u) &&
+                    ((floatBitsToUint(f.y) & 0x7f800000u) != 0x7f800000u);
 #ifdef SPLIT
     // 11a E2: a split block of A answers with the sub-block it landed in.
-    {
-        ivec2 st = clamp(ivec2(floor(landed / 4.0)), ivec2(0), blocks * 2 - ivec2(1));
+    if (landedFinite_) {
+        vec2 stMax_ = vec2(blocks * 2 - ivec2(1));
+        ivec2 st = clamp(ivec2(clamp(floor(landed / 4.0), vec2(0.0), stMax_)), ivec2(0), blocks * 2 - ivec2(1));
         vec4 sf = texelFetch(sub_field, st, 0);
-        if (sf.w > 0.5)
+        if ((floatBitsToUint(sf.w) & 0x7f800000u) == 0x7f800000u) {
+            fFinite_ = false;
+        } else if (sf.w > 0.5) {
             f.xy = sf.xy * 0.5;
+            fFinite_ = ((floatBitsToUint(f.x) & 0x7f800000u) != 0x7f800000u) &&
+                       ((floatBitsToUint(f.y) & 0x7f800000u) != 0x7f800000u);
+        }
     }
 #endif
     bool consistent = length(g.xy + f.xy) <= consistency;
     bool good = g.z <= tolerance;
-    imageStore(dst, b, vec4((consistent && good) ? 1.0 : 0.0, 0.0, 0.0, 1.0));
+    imageStore(dst, b, vec4((landedFinite_ && fFinite_ && consistent && good) ? 1.0 : 0.0, 0.0, 0.0, 1.0));
 }
 )GLSL";
 
@@ -2231,16 +2270,36 @@ if (sb.x < subs.x && sb.y < subs.y) {
         imageStore(dst, sb, vec4(0.0, 0.0, 1.0, 1.0));
     } else {
         vec4 s = texelFetch(sub_fwd, sb, 0);
-        if (s.w < 0.5) {
+        bool sFinite_ = ((floatBitsToUint(s.x) & 0x7f800000u) != 0x7f800000u) &&
+                        ((floatBitsToUint(s.y) & 0x7f800000u) != 0x7f800000u) &&
+                        ((floatBitsToUint(s.z) & 0x7f800000u) != 0x7f800000u) &&
+                        ((floatBitsToUint(s.w) & 0x7f800000u) != 0x7f800000u);
+        if (!sFinite_) {
+            imageStore(dst, sb, vec4(0.0, 0.0, 0.0, 1.0));
+        } else if (s.w < 0.5) {
             vec4 pf = texelFetch(field, sb / 2, 0);
-            imageStore(dst, sb, vec4(pf.xyz, 0.0));
+            bool pFinite_ = ((floatBitsToUint(pf.x) & 0x7f800000u) != 0x7f800000u) &&
+                            ((floatBitsToUint(pf.y) & 0x7f800000u) != 0x7f800000u) &&
+                            ((floatBitsToUint(pf.z) & 0x7f800000u) != 0x7f800000u);
+            imageStore(dst, sb, pFinite_ ? vec4(pf.xyz, 0.0) : vec4(0.0, 0.0, 0.0, 1.0));
         } else {
             vec2 landed = vec2(sb * 4) + vec2(2.0) + s.xy;
-            ivec2 st = clamp(ivec2(floor(landed / 4.0)), ivec2(0), subs - ivec2(1));
+            bool landedFinite_ = ((floatBitsToUint(landed.x) & 0x7f800000u) != 0x7f800000u) &&
+                                 ((floatBitsToUint(landed.y) & 0x7f800000u) != 0x7f800000u);
+            vec2 stMax_ = vec2(subs - ivec2(1));
+            ivec2 st = landedFinite_
+                ? clamp(ivec2(clamp(floor(landed / 4.0), vec2(0.0), stMax_)), ivec2(0), subs - ivec2(1))
+                : ivec2(0);
             vec2 g = texelFetch(sub_bwd, st, 0).xy;
+            bool gFinite_ = ((floatBitsToUint(g.x) & 0x7f800000u) != 0x7f800000u) &&
+                            ((floatBitsToUint(g.y) & 0x7f800000u) != 0x7f800000u);
             bool consistent = length(s.xy + g) <= consistency;
             bool good = s.z <= tolerance;
-            imageStore(dst, sb, vec4(s.xy * 2.0, (in_pic && consistent && good) ? 1.0 : 0.0, 1.0));
+            vec2 outV_ = s.xy * 2.0;
+            bool outVFinite_ = ((floatBitsToUint(outV_.x) & 0x7f800000u) != 0x7f800000u) &&
+                               ((floatBitsToUint(outV_.y) & 0x7f800000u) != 0x7f800000u);
+            bool trust_ = in_pic && landedFinite_ && gFinite_ && outVFinite_ && consistent && good;
+            imageStore(dst, sb, vec4(outVFinite_ ? outV_ : vec2(0.0), trust_ ? 1.0 : 0.0, 1.0));
         }
     }
 }
@@ -2501,12 +2560,13 @@ if (q.x < size.x && q.y < size.y) {
 			if (std::isfinite(r) && r > 0.0)
 			{
 				if (s.strengthRate > 0.0f && s.strengthRate < 1.0f) s.strengthRate = static_cast<float>(1.0 - std::pow(1.0 - s.strengthRate, r));
-				const double sh = static_cast<double>(s.holdHysteresis) / r, mh = static_cast<double>((std::numeric_limits<int>::max)());
+				const double sh = static_cast<double>(s.holdHysteresis) / r, mh = 2048.0; // max exact integer in rgba16f hold state (2^11)
 				if (s.holdHysteresis > 1)
-					s.holdHysteresis = (!std::isfinite(sh) || sh + 0.5 >= mh) ? (std::numeric_limits<int>::max)()
+					s.holdHysteresis = (!std::isfinite(sh) || sh + 0.5 >= mh) ? 2048
 						: (sh + 0.5 <= 1.0 ? 1 : static_cast<int>(std::floor(sh + 0.5)));
 			}
 		}
+		if (s.holdHysteresis > 2048) s.holdHysteresis = 2048;
 		return s;
 	}
 

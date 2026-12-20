@@ -3235,11 +3235,16 @@ namespace MotionAhead
 		const VpSkeleton::LaneLease lease = demand->LeaseFor(host, VpSkeleton::kP1HalfLuma);
 		if (!lease.Valid() || lease.table == nullptr)
 			return false;
+		if (lease.indicator != nullptr && lease.indicator->HandedOver())
+			return false;
 		const VpSkeleton::SlotSet* const set = lease.table->Find(VpSkeleton::kP1HalfLuma);
 		if (!set || !set->LaneGranted())
 			return false;
 		if (set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
 			return true;
+		const VpSkeleton::SlotWord w = set->WordFor(seq);
+		if (w.seq > seq + set->Ring())
+			return false;
 		if (set->StateOf(seq) != VpSkeleton::SlotState::Empty || demand->HasSourceFrame(host, seq))
 			return false;
 		const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host, seq);

@@ -167,6 +167,15 @@ namespace MotionAhead
 		{
 			return PendingEpochBoundaryImpl(q, HasPendingEpochBoundary<Queued>());
 		}
+		template <class Queued, class = void> struct HasSourceDiscontinuity : std::false_type {};
+		template <class Queued> struct HasSourceDiscontinuity<Queued, typename P1DeferVoid<
+			decltype(std::declval<const Queued&>().frame.IsSourceDiscontinuity())>::type> : std::true_type {};
+		template <class Queued> bool IsSourceDiscontinuityImpl(const Queued& q, std::true_type) { return q.frame.IsSourceDiscontinuity(); }
+		template <class Queued> bool IsSourceDiscontinuityImpl(const Queued&, std::false_type) { return false; }
+		template <class Queued> bool IsSourceDiscontinuityOf(const Queued& q)
+		{
+			return IsSourceDiscontinuityImpl(q, HasSourceDiscontinuity<Queued>());
+		}
 		template <class Engine> void ClearP1WaitImpl(Engine&, std::false_type) {}
 		template <class Engine, class = void> struct HasP1LastBypassed : std::false_type {};
 		template <class Engine> struct HasP1LastBypassed<Engine, typename P1DeferVoid<decltype(std::declval<Engine&>().motionAheadLastBypassedSeq)>::type> : std::true_type {};
@@ -492,6 +501,10 @@ namespace MotionAhead
 				const VpvAnalysisLumaSource p1Source(prepared.source);
 				P1GateAction p1Action = detail::RunP1Gate(&impl, impl.vectorEngine, ahead.sourceSequence,
 					VpFrameAnalysis::P1EngineViewDiffersFromProducer(p1Source), maxP1DeferPasses, p1WaitedPasses, p1InPlaceAttempted, &p1Source);
+				const bool epochClear = !ahead.gapBefore &&
+					!detail::PendingEpochBoundaryOf(ahead) &&
+					detail::SameQueueGenerationOf(impl, ahead) &&
+					!detail::IsSourceDiscontinuityOf(ahead);
 				if (p1Action == P1GateAction::Defer)
 				{
 					// Native planar P010/P210 streams bypass Bill's ConversionLoop (formatter == nullptr),
@@ -504,8 +517,7 @@ namespace MotionAhead
 					// new run has breakBefore == true (against stale pre-gap motionAheadPrev) once the boundary
 					// frame dequeues and clears pendingEpochBoundary; blocking it here would prevent it from
 					// getting P1, submitting with breakBefore=true, or advancing motionAheadPrev, deadlocking MotionAhead.
-					if (!detail::PendingEpochBoundaryOf(ahead) &&
-						detail::SameQueueGenerationOf(impl, ahead) &&
+					if (epochClear &&
 						detail::IsNativePlanarUnconvertedOf(ahead, aheadState) &&
 						OfferNativePlanarAheadP1IfUnfed(&impl, ahead.sourceSequence,
 							&p1Source, detail::SourceCodingFixesOf(impl), aheadState.dolbyVisionTunnel))
@@ -517,7 +529,8 @@ namespace MotionAhead
 					// frame period starves ServeStatistics(N+1, N+2)'s (N, N+1) fallback and latches vector_engine_global.
 					// Never run this synchronous fallback on deep queues (queueAheadCapacity > 1, e.g. 4K60-Lean), where
 					// the background lane worker produces P1 ahead of dequeue.
-					else if (impl.queueAheadCapacity.load(std::memory_order_acquire) == 1 &&
+					else if (epochClear &&
+						impl.queueAheadCapacity.load(std::memory_order_acquire) == 1 &&
 						EnsureShallowAheadP1Ready(&impl, ahead.sourceSequence, aheadRateHz,
 							&p1Source, detail::SourceCodingFixesOf(impl), aheadState.dolbyVisionTunnel))
 					{
@@ -535,7 +548,7 @@ namespace MotionAhead
 				}
 				else if (p1Action == P1GateAction::SkipBypass)
 				{
-					if (!p1InPlaceAttempted && DecodeP1InPlace(&impl, ahead.sourceSequence, &p1Source))
+					if (epochClear && !p1InPlaceAttempted && DecodeP1InPlace(&impl, ahead.sourceSequence, &p1Source))
 					{
 						p1DecodedInPlace = true;
 					}
