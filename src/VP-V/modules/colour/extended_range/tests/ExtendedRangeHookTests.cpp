@@ -152,6 +152,19 @@ namespace VideoProcessorTest
 					}
 					if (ch == '"' || ch == '\'')
 					{
+						if (ch == '\'' && i > 0)
+						{
+							const char prev = src[i - 1];
+							const bool prevIsHexDigit =
+								(prev >= '0' && prev <= '9') ||
+								(prev >= 'a' && prev <= 'f') ||
+								(prev >= 'A' && prev <= 'F');
+							const bool isU8Prefix =
+								i >= 2 && src[i - 2] == 'u' && prev == '8' &&
+								(i == 2 || !isIdentChar(src[i - 3]));
+							if (prevIsHexDigit && !isU8Prefix)
+								return std::string::npos;
+						}
 						const char quote = ch;
 						for (size_t j = i + 1; j < src.size(); ++j)
 						{
@@ -164,6 +177,9 @@ namespace VideoProcessorTest
 					}
 					return std::string::npos;
 				};
+				auto isAsciiSpace = [](char c) -> bool {
+					return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+				};
 				auto countCallOutsideLiterals = [&](const std::string& src, const char* callee) -> size_t {
 					const size_t calleeLen = std::strlen(callee);
 					size_t count = 0;
@@ -175,11 +191,41 @@ namespace VideoProcessorTest
 							i = litEnd;
 							continue;
 						}
-						if ((i == 0 || !isIdentChar(src[i - 1])) &&
-							src.compare(i, calleeLen, callee) == 0)
+						if (i > 0 && isIdentChar(src[i - 1]))
+							continue;
+						size_t pos = i;
+						size_t ci = 0;
+						bool matched = true;
+						while (ci < calleeLen)
 						{
-							size_t pos = i + calleeLen;
-							while (pos < src.size() && src[pos] == ' ')
+							if (callee[ci] == '.')
+							{
+								while (pos < src.size() && isAsciiSpace(src[pos]))
+									++pos;
+								if (pos >= src.size() || src[pos] != '.')
+								{
+									matched = false;
+									break;
+								}
+								++pos;
+								while (pos < src.size() && isAsciiSpace(src[pos]))
+									++pos;
+								++ci;
+							}
+							else
+							{
+								if (pos >= src.size() || src[pos] != callee[ci])
+								{
+									matched = false;
+									break;
+								}
+								++pos;
+								++ci;
+							}
+						}
+						if (matched)
+						{
+							while (pos < src.size() && isAsciiSpace(src[pos]))
 								++pos;
 							if (pos < src.size() && src[pos] == '(')
 							{
@@ -208,7 +254,17 @@ namespace VideoProcessorTest
 					const char ch = rawMethods[i];
 					if (i + 1 < rawMethods.size() && ch == '/' && rawMethods[i + 1] == '/')
 					{
-						while (i < rawMethods.size() && rawMethods[i] != '\n') ++i;
+						i += 2;
+						while (i < rawMethods.size())
+						{
+							if (rawMethods[i] == '\n')
+							{
+								const size_t prev = (i > 0 && rawMethods[i - 1] == '\r') ? i - 1 : i;
+								if (prev == 0 || rawMethods[prev - 1] != '\\')
+									break;
+							}
+							++i;
+						}
 						pushSpace();
 						continue;
 					}

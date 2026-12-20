@@ -3612,14 +3612,35 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						vpGsGateOff.grainSeparation.text + "'").c_str());
 				Assert::AreNotEqual(vpGsMin.grainSeparation.text, vpGsFull.grainSeparation.text,
 					L"grain_separation: minimal and full must report distinct tier status lines");
+				Assert::IsTrue(legGsOff.fallbacksStatus.find("grain_level_temporal") != std::string::npos,
+					SweepWide("LiveGs-Off must visibly surface single-frame fallback 'grain_level_temporal', got: " +
+						legGsOff.fallbacksStatus).c_str());
 				Assert::IsTrue(legGsGateOff.fallbacksStatus.find("grain_sep_repeat_gate") != std::string::npos,
 					SweepWide("grain_sep_repeat_gate: off must surface fallback visibly, got: " + legGsGateOff.fallbacksStatus).c_str());
-				// Healthy explicit minimal/full runs with grain_sep_repeat_gate: auto must not surface any temporal
-				// fallback, tier stepdown, or repeat-gate-off fallback (GrainLevelGpu.h:82/1336/1467/1471, GrainTierPolicy.h:74/76).
-				const char* const kUnexpectedGsFallbacks[] = {
-					"grain_level_temporal", "grain_separation_stepdown", "grain_sep_repeat_gate"
+				// Check all 7 grain-separation fallback IDs (GrainLevelGpu.h:82/1288-1290, GrainTierPolicy.h:74-76)
+				// across all 4 legs. On LiveGs-Off (mode == Off), ReadGrain still acquires kP10gGrainLevel so
+				// FallbackLine(fillCount, false) legitimately emits grain_level_temporal (asserted present above),
+				// while the other 6 IDs must be absent. On healthy explicit minimal/full/lean legs, all 5
+				// non-gate/non-clamp IDs (and grain_sep_repeat_gate when repeat_gate is auto) must be absent.
+				// Queue-clamp parity (GrainTierPolicy.h:227-274,482-487): Off and Minimal (6+0) never set
+				// aheadClamped; Lean (6+2) pinned above has queueAhead >= 2 so aheadClamped is false; Full
+				// asserts queue_clamp absent whenever unclamped at full (8+4), and visibly present if early
+				// arrival-rate measurement (>= 5 s prime stall at >= 120 Hz) engaged DelayBudget hold (ahead < 4).
+				const char* const kUnexpectedGsOffFallbacks[] = {
+					"grain_separation_stepdown", "grain_separation_queue_clamp", "grain_sep_repeat_gate",
+					"grain_level_declined", "grain_level_unregistered", "grain_level_temporal_error"
 				};
-				for (const char* unexpectedFb : kUnexpectedGsFallbacks)
+				for (const char* unexpectedFb : kUnexpectedGsOffFallbacks)
+				{
+					Assert::IsTrue(legGsOff.fallbacksStatus.find(unexpectedFb) == std::string::npos,
+						SweepWide(std::string("LiveGs-Off must not emit fallback '") + unexpectedFb +
+							"', got: " + legGsOff.fallbacksStatus).c_str());
+				}
+				const char* const kUnexpectedGsActiveNoClampFallbacks[] = {
+					"grain_level_temporal", "grain_separation_stepdown", "grain_level_declined",
+					"grain_level_unregistered", "grain_level_temporal_error"
+				};
+				for (const char* unexpectedFb : kUnexpectedGsActiveNoClampFallbacks)
 				{
 					Assert::IsTrue(legGsMin.fallbacksStatus.find(unexpectedFb) == std::string::npos,
 						SweepWide(std::string("LiveGs-Min must not emit fallback '") + unexpectedFb +
@@ -3627,6 +3648,33 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					Assert::IsTrue(legGsFull.fallbacksStatus.find(unexpectedFb) == std::string::npos,
 						SweepWide(std::string("LiveGs-Full must not emit fallback '") + unexpectedFb +
 							"', got: " + legGsFull.fallbacksStatus).c_str());
+					Assert::IsTrue(legGsGateOff.fallbacksStatus.find(unexpectedFb) == std::string::npos,
+						SweepWide(std::string("LiveGs-RepeatGateOff must not emit fallback '") + unexpectedFb +
+							"', got: " + legGsGateOff.fallbacksStatus).c_str());
+				}
+				Assert::IsTrue(legGsMin.fallbacksStatus.find("grain_sep_repeat_gate") == std::string::npos,
+					SweepWide("LiveGs-Min must not emit fallback 'grain_sep_repeat_gate', got: " +
+						legGsMin.fallbacksStatus).c_str());
+				Assert::IsTrue(legGsFull.fallbacksStatus.find("grain_sep_repeat_gate") == std::string::npos,
+					SweepWide("LiveGs-Full must not emit fallback 'grain_sep_repeat_gate', got: " +
+						legGsFull.fallbacksStatus).c_str());
+				Assert::IsTrue(legGsMin.fallbacksStatus.find("grain_separation_queue_clamp") == std::string::npos,
+					SweepWide("LiveGs-Min (6+0) must not emit fallback 'grain_separation_queue_clamp', got: " +
+						legGsMin.fallbacksStatus).c_str());
+				Assert::IsTrue(legGsGateOff.fallbacksStatus.find("grain_separation_queue_clamp") == std::string::npos,
+					SweepWide("LiveGs-RepeatGateOff (6+2) must not emit fallback 'grain_separation_queue_clamp', got: " +
+						legGsGateOff.fallbacksStatus).c_str());
+				if (vpGsFull.grainSeparation.text.find("grain separation: full (8+4)") == 0)
+				{
+					Assert::IsTrue(legGsFull.fallbacksStatus.find("grain_separation_queue_clamp") == std::string::npos,
+						SweepWide("LiveGs-Full (8+4) must not emit fallback 'grain_separation_queue_clamp', got: " +
+							legGsFull.fallbacksStatus).c_str());
+				}
+				else
+				{
+					Assert::IsTrue(legGsFull.fallbacksStatus.find("grain_separation_queue_clamp") != std::string::npos,
+						SweepWide("LiveGs-Full clamped below 8+4 must surface fallback 'grain_separation_queue_clamp' (status='" +
+							vpGsFull.grainSeparation.text + "', fallbacks='" + legGsFull.fallbacksStatus + "')").c_str());
 				}
 				// On the live DLL path OfferGrainSeparationFrame fills P10g-only (wantPixelOutputs=false, no Option-B neighbours),
 				// so activeTier differentiates tier policy/status while L1/L2 drives kP10gGrainLevel identically across active tiers

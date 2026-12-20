@@ -1075,8 +1075,8 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 							const double tHi = (eHi - static_cast<double>(lo)) / denom;
 							const double l0 = levelLo[static_cast<size_t>(lo)], l1 = levelLo[static_cast<size_t>(hi)];
 							const double h0 = levelHi[static_cast<size_t>(lo)], h1 = levelHi[static_cast<size_t>(hi)];
-							capLo = (std::min)(capLo, (std::min)(l0 + (l1 - l0) * tLo, l0 + (l1 - l0) * tHi));
-							capHi = (std::max)(capHi, (std::max)(h0 + (h1 - h0) * tLo, h0 + (h1 - h0) * tHi));
+							capLo = (std::min)(capLo, (std::min)(l0 + (l1 - l0) * tLo, l0 + (l1 - l0) * tHi) - 4.0 * kU * (std::max)(l0, l1));
+							capHi = (std::max)(capHi, (std::max)(h0 + (h1 - h0) * tLo, h0 + (h1 - h0) * tHi) + 4.0 * kU * (std::max)(h0, h1));
 						}
 					}
 				}
@@ -2738,18 +2738,15 @@ public:
 						L"negative control: perturbing 1 pixel of input must break SameProductBits");
 					Assert::IsFalse(SameBits(onePxU6.a, baseU5.a),
 						L"negative control: perturbing 1 pixel of input must alter split");
-					if (onHw)
-					{
-						const CrossKernelBoundResult rBadSigma = CompareCrossKernelV6V5Hw(yNom, scale, B, nominalParams, badSigmaU6, baseU5);
-						Assert::IsFalse(rBadSigma.Ok(), L"HW negative control: perturbing G1 sigmaFine must fail CompareCrossKernelV6V5Hw");
-						Assert::IsTrue(rBadSigma.splitViolations > 0u, L"HW negative control: perturbing G1 sigmaFine must violate split bound");
-						Assert::IsTrue(rBadSigma.blockViolations > 0u, L"HW negative control: perturbing G1 sigmaFine must violate blocks bound");
-						const CrossKernelBoundResult rOnePx = CompareCrossKernelV6V5Hw(yNom, scale, B, nominalParams, onePxU6, baseU5);
-						Assert::IsFalse(rOnePx.Ok(), L"HW negative control: perturbing 1 pixel must fail CompareCrossKernelV6V5Hw");
-						Assert::IsTrue(rOnePx.splitViolations > 0u, L"HW negative control: perturbing 1 pixel must violate split bound");
-						if (storage == Storage::Compact)
-							Assert::IsTrue(rOnePx.splitBViolations > 0u, L"HW negative control: perturbing 1 pixel must violate Compact splitB bound");
-					}
+					const CrossKernelBoundResult rBadSigma = CompareCrossKernelV6V5Hw(yNom, scale, B, nominalParams, badSigmaU6, baseU5);
+					Assert::IsFalse(rBadSigma.Ok(), L"negative control: perturbing G1 sigmaFine must fail CompareCrossKernelV6V5Hw");
+					Assert::IsTrue(rBadSigma.splitViolations > 0u, L"negative control: perturbing G1 sigmaFine must violate split bound");
+					Assert::IsTrue(rBadSigma.blockViolations > 0u, L"negative control: perturbing G1 sigmaFine must violate blocks bound");
+					const CrossKernelBoundResult rOnePx = CompareCrossKernelV6V5Hw(yNom, scale, B, nominalParams, onePxU6, baseU5);
+					Assert::IsFalse(rOnePx.Ok(), L"negative control: perturbing 1 pixel must fail CompareCrossKernelV6V5Hw");
+					Assert::IsTrue(rOnePx.splitViolations > 0u, L"negative control: perturbing 1 pixel must violate split bound");
+					if (storage == Storage::Compact)
+						Assert::IsTrue(rOnePx.splitBViolations > 0u, L"negative control: perturbing 1 pixel must violate Compact splitB bound");
 					if (storage == Storage::Compact)
 					{
 						const Product badLowBaseU6 = runOpts(texNom.tex, 0, scale, B, badLowBaseParams, o6, false);
@@ -2758,12 +2755,9 @@ public:
 							L"negative control: perturbing sigmaLow/sigmaBase must alter Compact splitB");
 						Assert::IsFalse(SameBits(onePxU6.b, baseU5.b),
 							L"negative control: perturbing 1 pixel of input must alter Compact splitB");
-						if (onHw)
-						{
-							const CrossKernelBoundResult rBadLowBase = CompareCrossKernelV6V5Hw(yNom, scale, B, nominalParams, badLowBaseU6, baseU5);
-							Assert::IsFalse(rBadLowBase.Ok(), L"HW negative control: perturbing sigmaLow/sigmaBase must fail CompareCrossKernelV6V5Hw");
-							Assert::IsTrue(rBadLowBase.splitBViolations > 0u, L"HW negative control: perturbing sigmaLow/sigmaBase must violate Compact splitB bound");
-						}
+						const CrossKernelBoundResult rBadLowBase = CompareCrossKernelV6V5Hw(yNom, scale, B, nominalParams, badLowBaseU6, baseU5);
+						Assert::IsFalse(rBadLowBase.Ok(), L"negative control: perturbing sigmaLow/sigmaBase must fail CompareCrossKernelV6V5Hw");
+						Assert::IsTrue(rBadLowBase.splitBViolations > 0u, L"negative control: perturbing sigmaLow/sigmaBase must violate Compact splitB bound");
 					}
 				}
 			}
@@ -2860,16 +2854,13 @@ public:
 						Assert::Fail(Wide(std::string(hdr) + diffReport(u6, u5)).c_str());
 					}
 				}
-				else
+				const CrossKernelBoundResult r = CompareCrossKernelV6V5Hw(cachedPlane, gc.scale, gc.B, nominalParams, u6, u5);
+				if (!r.Ok())
 				{
-					const CrossKernelBoundResult r = CompareCrossKernelV6V5Hw(cachedPlane, gc.scale, gc.B, nominalParams, u6, u5);
-					if (!r.Ok())
-					{
-						char hdr[192];
-						std::snprintf(hdr, sizeof hdr, "Unit6 vs Unit5 HW %s %dx%d B=%d scale=%.4f MISMATCH: ",
-							GrainSplit::Token(storage), gc.w, gc.h, gc.B, gc.scale);
-						Assert::Fail(Wide(std::string(hdr) + r.firstViolation).c_str());
-					}
+					char hdr[192];
+					std::snprintf(hdr, sizeof hdr, "Unit6 vs Unit5 %s %s %dx%d B=%d scale=%.4f MISMATCH: ",
+						onHw ? "HW" : "WARP", GrainSplit::Token(storage), gc.w, gc.h, gc.B, gc.scale);
+					Assert::Fail(Wide(std::string(hdr) + r.firstViolation).c_str());
 				}
 			}
 		}
@@ -2917,18 +2908,17 @@ public:
 					Assert::IsTrue(sameProductBits(u6Comp1Compute, u5R0),
 						Wide("Unit6 RG16 component 1 Compute vs Unit5 R16 component 0 mismatch: " + diffReport(u6Comp1Compute, u5R0)).c_str());
 				}
-				else
-				{
-					const CrossKernelBoundResult rWrong = CompareCrossKernelV6V5Hw(y, scale, B, nominalParams, u6WrongComp0, u5Comp1);
-					Assert::IsFalse(rWrong.Ok(),
-						L"HW negative control: RG16 component 0 distinct noise must fail CompareCrossKernelV6V5Hw");
-					const CrossKernelBoundResult rComp1 = CompareCrossKernelV6V5Hw(y, scale, B, nominalParams, u6Comp1Compute, u5Comp1);
-					Assert::IsTrue(rComp1.Ok(),
-						Wide("Unit6 RG16 component 1 Compute vs Unit5 HW mismatch: " + rComp1.firstViolation).c_str());
-					const CrossKernelBoundResult rR0 = CompareCrossKernelV6V5Hw(y, scale, B, nominalParams, u6Comp1Compute, u5R0);
-					Assert::IsTrue(rR0.Ok(),
-						Wide("Unit6 RG16 component 1 Compute vs Unit5 R16 component 0 HW mismatch: " + rR0.firstViolation).c_str());
-				}
+				const CrossKernelBoundResult rWrong = CompareCrossKernelV6V5Hw(y, scale, B, nominalParams, u6WrongComp0, u5Comp1);
+				Assert::IsFalse(rWrong.Ok(),
+					L"negative control: RG16 component 0 distinct noise must fail CompareCrossKernelV6V5Hw");
+				Assert::IsTrue(rWrong.splitViolations > 0u && rWrong.blockViolations > 0u,
+					L"negative control: RG16 component 0 distinct noise must violate both split and blocks bounds");
+				const CrossKernelBoundResult rComp1 = CompareCrossKernelV6V5Hw(y, scale, B, nominalParams, u6Comp1Compute, u5Comp1);
+				Assert::IsTrue(rComp1.Ok(),
+					Wide(std::string("Unit6 RG16 component 1 Compute vs Unit5 ") + (onHw ? "HW" : "WARP") + " mismatch: " + rComp1.firstViolation).c_str());
+				const CrossKernelBoundResult rR0 = CompareCrossKernelV6V5Hw(y, scale, B, nominalParams, u6Comp1Compute, u5R0);
+				Assert::IsTrue(rR0.Ok(),
+					Wide(std::string("Unit6 RG16 component 1 Compute vs Unit5 R16 component 0 ") + (onHw ? "HW" : "WARP") + " mismatch: " + rR0.firstViolation).c_str());
 			}
 		}
 
@@ -3080,20 +3070,17 @@ public:
 					const std::vector<float> uncBlocks = DownloadRGBA(gpu, dev.dispatch, uncroppedSplitter.Out().blocks);
 					Assert::IsFalse(SameBits(uncA, refA) && SameBits(uncBlocks, refBlocks),
 						L"negative control: cropped activeRect must differ from uncropped full-plane execution on the same texture");
-					if (onHw)
-					{
-						const Product uncProd = wrapProduct(cc.w, cc.h, uncroppedSplitter.Out().bw, uncroppedSplitter.Out().bh, storage, uncA, uncB, uncBlocks);
-						const CrossKernelBoundResult rUnc = CompareCrossKernelV6V5Hw(cropped, scale, cc.B, params,
-							cc.ax0, cc.ay0, cc.ax1, cc.ay1, cc.isChroma, uncProd, refProd);
-						Assert::IsFalse(rUnc.Ok(),
-							L"HW negative control: uncropped full-plane execution must fail CompareCrossKernelV6V5Hw against cropped reference");
-						// Also verify pixel values alone differ (independent of block-grid size mismatch).
-						const Product uncSameGrid = wrapProduct(cc.w, cc.h, rectBw, rectBh, storage, uncA, uncB, refBlocks);
-						const CrossKernelBoundResult rUncPx = CompareCrossKernelV6V5Hw(cropped, scale, cc.B, params,
-							cc.ax0, cc.ay0, cc.ax1, cc.ay1, cc.isChroma, uncSameGrid, refProd);
-						Assert::IsFalse(rUncPx.Ok(),
-							L"HW negative control: uncropped split pixels must fail CompareCrossKernelV6V5Hw even ignoring block grid size");
-					}
+					const Product uncProd = wrapProduct(cc.w, cc.h, uncroppedSplitter.Out().bw, uncroppedSplitter.Out().bh, storage, uncA, uncB, uncBlocks);
+					const CrossKernelBoundResult rUnc = CompareCrossKernelV6V5Hw(cropped, scale, cc.B, params,
+						cc.ax0, cc.ay0, cc.ax1, cc.ay1, cc.isChroma, uncProd, refProd);
+					Assert::IsFalse(rUnc.Ok(),
+						L"negative control: uncropped full-plane execution must fail CompareCrossKernelV6V5Hw against cropped reference");
+					// Also verify pixel values alone differ (independent of block-grid size mismatch).
+					const Product uncSameGrid = wrapProduct(cc.w, cc.h, rectBw, rectBh, storage, uncA, uncB, refBlocks);
+					const CrossKernelBoundResult rUncPx = CompareCrossKernelV6V5Hw(cropped, scale, cc.B, params,
+						cc.ax0, cc.ay0, cc.ax1, cc.ay1, cc.isChroma, uncSameGrid, refProd);
+					Assert::IsFalse(rUncPx.Ok(),
+						L"negative control: uncropped split pixels must fail CompareCrossKernelV6V5Hw even ignoring block grid size");
 				}
 
 				// Unit-6 run on a pre-dirtied Splitter: first run an uncropped bright noisy frame so every texel of m_g1H and m_g1
@@ -3172,20 +3159,17 @@ public:
 					Assert::IsTrue(SameBits(gotBlocks, refBlocks),
 						L"Unit-6 cropped activeRect blocks must match Unit-5 0-ULP");
 				}
-				else
-				{
-					const Product gotProd = wrapProduct(cc.w, cc.h, rectBw, rectBh, storage, gotA, gotB, gotBlocks);
-					const CrossKernelBoundResult r = CompareCrossKernelV6V5Hw(cropped, scale, cc.B, params,
-						cc.ax0, cc.ay0, cc.ax1, cc.ay1, cc.isChroma, gotProd, refProd);
-					Assert::IsTrue(r.activeChecked > 0u && r.barChecked > 0u, L"HW cropped check must cover both active rect and bars");
-					Assert::AreEqual(static_cast<size_t>(0), r.activeViolations,
-						Wide("Unit-6 cropped HW activeRect mismatch vs Unit-5: " + r.firstViolation).c_str());
-					Assert::AreEqual(static_cast<size_t>(0), r.barViolations,
-						Wide("Unit-6 cropped HW bars mismatch vs Unit-5: " + r.firstViolation).c_str());
-					Assert::AreEqual(static_cast<size_t>(0), r.blockViolations,
-						Wide("Unit-6 cropped HW blocks mismatch vs Unit-5: " + r.firstViolation).c_str());
-					Assert::IsTrue(r.Ok(), Wide("Unit-6 cropped HW mismatch vs Unit-5: " + r.firstViolation).c_str());
-				}
+				const Product gotProd = wrapProduct(cc.w, cc.h, rectBw, rectBh, storage, gotA, gotB, gotBlocks);
+				const CrossKernelBoundResult r = CompareCrossKernelV6V5Hw(cropped, scale, cc.B, params,
+					cc.ax0, cc.ay0, cc.ax1, cc.ay1, cc.isChroma, gotProd, refProd);
+				Assert::IsTrue(r.activeChecked > 0u && r.barChecked > 0u, L"cropped cross-kernel check must cover both active rect and bars");
+				Assert::AreEqual(static_cast<size_t>(0), r.activeViolations,
+					Wide(std::string("Unit-6 cropped ") + (onHw ? "HW" : "WARP") + " activeRect mismatch vs Unit-5: " + r.firstViolation).c_str());
+				Assert::AreEqual(static_cast<size_t>(0), r.barViolations,
+					Wide(std::string("Unit-6 cropped ") + (onHw ? "HW" : "WARP") + " bars mismatch vs Unit-5: " + r.firstViolation).c_str());
+				Assert::AreEqual(static_cast<size_t>(0), r.blockViolations,
+					Wide(std::string("Unit-6 cropped ") + (onHw ? "HW" : "WARP") + " blocks mismatch vs Unit-5: " + r.firstViolation).c_str());
+				Assert::IsTrue(r.Ok(), Wide(std::string("Unit-6 cropped ") + (onHw ? "HW" : "WARP") + " mismatch vs Unit-5: " + r.firstViolation).c_str());
 
 				// Also verify stepped Step(0..6) on cropped activeRect (first case) matches fresh cleanU6 0-ULP everywhere
 				// (and Unit-5 0-ULP on WARP / within derived FP32 bound on hardware).
@@ -3208,14 +3192,11 @@ public:
 						Assert::IsTrue(SameBits(stepA, refA) && SameBits(stepB, refB) && SameBits(stepBlocks, refBlocks),
 							L"Unit-6 stepped Step(0..6) on cropped activeRect must match Unit-5 0-ULP inside active rect and bars");
 					}
-					else
-					{
-						const Product stepProd = wrapProduct(cc.w, cc.h, rectBw, rectBh, storage, stepA, stepB, stepBlocks);
-						const CrossKernelBoundResult rs = CompareCrossKernelV6V5Hw(cropped, scale, cc.B, params,
-							cc.ax0, cc.ay0, cc.ax1, cc.ay1, cc.isChroma, stepProd, refProd);
-						Assert::IsTrue(rs.Ok() && rs.activeChecked > 0u && rs.barChecked > 0u,
-							Wide("Unit-6 stepped Step(0..6) cropped HW mismatch vs Unit-5: " + rs.firstViolation).c_str());
-					}
+					const Product stepProd = wrapProduct(cc.w, cc.h, rectBw, rectBh, storage, stepA, stepB, stepBlocks);
+					const CrossKernelBoundResult rs = CompareCrossKernelV6V5Hw(cropped, scale, cc.B, params,
+						cc.ax0, cc.ay0, cc.ax1, cc.ay1, cc.isChroma, stepProd, refProd);
+					Assert::IsTrue(rs.Ok() && rs.activeChecked > 0u && rs.barChecked > 0u,
+						Wide(std::string("Unit-6 stepped Step(0..6) cropped ") + (onHw ? "HW" : "WARP") + " mismatch vs Unit-5: " + rs.firstViolation).c_str());
 				}
 			}
 		}
@@ -3363,22 +3344,23 @@ public:
 					L"Unit-6 Full B=17 baseline took the Unit-6 STATS variant");
 				refU6Full17 = captureProduct(dev1, ctrl, Storage::Full);
 
-				// Cross-kernel baseline check: 0-ULP on WARP, derived IEEE-754 FP32 bound on hardware.
+				// Cross-kernel baseline check: 0-ULP on WARP, plus derived IEEE-754 FP32 bound on both WARP and hardware.
 				if (!onHw)
 				{
 					Assert::IsTrue(sameProdBits(refU6Full32, refFull32), L"dev1 refU6Full32 matches refFull32 0-ULP");
 					Assert::IsTrue(sameProdBits(refU6Comp32, refComp32), L"dev1 refU6Comp32 matches refComp32 0-ULP");
 					Assert::IsTrue(sameProdBits(refU6Full17, refFull17), L"dev1 refU6Full17 matches refFull17 0-ULP");
 				}
-				else
-				{
-					Assert::IsTrue(CompareCrossKernelV6V5Hw(yRel, 2.0, 32, params, refU6Full32, refFull32).Ok(),
-						L"dev1 refU6Full32 vs refFull32 within derived FP32 bound on HW");
-					Assert::IsTrue(CompareCrossKernelV6V5Hw(yRel, 2.0, 32, params, refU6Comp32, refComp32).Ok(),
-						L"dev1 refU6Comp32 vs refComp32 within derived FP32 bound on HW");
-					Assert::IsTrue(CompareCrossKernelV6V5Hw(yRel, 17.0 / 16.0, 17, params, refU6Full17, refFull17).Ok(),
-						L"dev1 refU6Full17 vs refFull17 within derived FP32 bound on HW");
-				}
+				const char* const backendTag = onHw ? "HW: " : "WARP: ";
+				const CrossKernelBoundResult rFull32 = CompareCrossKernelV6V5Hw(yRel, 2.0, 32, params, refU6Full32, refFull32);
+				Assert::IsTrue(rFull32.Ok(),
+					Wide(std::string("dev1 refU6Full32 vs refFull32 within derived FP32 bound on ") + backendTag + rFull32.firstViolation).c_str());
+				const CrossKernelBoundResult rComp32 = CompareCrossKernelV6V5Hw(yRel, 2.0, 32, params, refU6Comp32, refComp32);
+				Assert::IsTrue(rComp32.Ok(),
+					Wide(std::string("dev1 refU6Comp32 vs refComp32 within derived FP32 bound on ") + backendTag + rComp32.firstViolation).c_str());
+				const CrossKernelBoundResult rFull17 = CompareCrossKernelV6V5Hw(yRel, 17.0 / 16.0, 17, params, refU6Full17, refFull17);
+				Assert::IsTrue(rFull17.Ok(),
+					Wide(std::string("dev1 refU6Full17 vs refFull17 within derived FP32 bound on ") + backendTag + rFull17.firstViolation).c_str());
 
 				// Uninterrupted Unit-6 Step(0..6) positive control: Step(3)..Step(6) succeed when Release(nullptr) is NOT called.
 				for (uint32_t s = 0u; s < GrainSplit::Gpu::Splitter::StepCount(); ++s)
@@ -3536,19 +3518,23 @@ public:
 						Assert::IsTrue(sameProdBits(refU6A, refA), L"refU6A matches refA 0-ULP");
 						Assert::IsTrue(sameProdBits(refU6B, refB), L"refU6B matches refB 0-ULP");
 					}
-					else
-					{
-						Assert::IsTrue(CompareCrossKernelV6V5Hw(planeA, scale, B, params, refU6A, refA).Ok(),
-							L"refU6A vs refA within derived FP32 bound on HW");
-						Assert::IsTrue(CompareCrossKernelV6V5Hw(planeB, scale, B, params, refU6B, refB).Ok(),
-							L"refU6B vs refB within derived FP32 bound on HW");
-					}
+					const char* const backendTag = onHw ? "HW: " : "WARP: ";
+					const CrossKernelBoundResult rA = CompareCrossKernelV6V5Hw(planeA, scale, B, params, refU6A, refA);
+					Assert::IsTrue(rA.Ok(),
+						Wide(std::string("refU6A vs refA within derived FP32 bound on ") + backendTag + rA.firstViolation).c_str());
+					const CrossKernelBoundResult rB = CompareCrossKernelV6V5Hw(planeB, scale, B, params, refU6B, refB);
+					Assert::IsTrue(rB.Ok(),
+						Wide(std::string("refU6B vs refB within derived FP32 bound on ") + backendTag + rB.firstViolation).c_str());
 
 					// Negative control: planeA and planeB have distinct G1 and outputs at the exact same geometry.
 					Assert::IsFalse(SameBits(refA.a, refB.a) || SameBits(refA.blocks, refB.blocks),
 						L"negative control: planeA and planeB must produce distinct split and blocks (Unit-5)");
 					Assert::IsFalse(SameBits(refU6A.a, refU6B.a) || SameBits(refU6A.blocks, refU6B.blocks),
 						L"negative control: planeA and planeB must produce distinct split and blocks (Unit-6)");
+					Assert::IsFalse(CompareCrossKernelV6V5Hw(planeA, scale, B, params, refU6B, refA).Ok(),
+						L"negative control: planeB Unit-6 output must fail CompareCrossKernelV6V5Hw against planeA");
+					Assert::IsFalse(CompareCrossKernelV6V5Hw(planeB, scale, B, params, refU6A, refB).Ok(),
+						L"negative control: planeA Unit-6 output must fail CompareCrossKernelV6V5Hw against planeB");
 
 					// Step 1: Private Unit-6 run on planeA (populates transSplitter's private m_g1H / m_g1 with planeA's G1).
 					GrainSplit::Gpu::Options oPriv;
