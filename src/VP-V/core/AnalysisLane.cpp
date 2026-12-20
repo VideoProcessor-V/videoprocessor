@@ -1165,12 +1165,19 @@ uint32_t AnalysisLane::RebuildCleanWithoutCarry(const LaneSettings& s, const Reg
                                                 const GraphSettings& gs, const CardProfile& card, const TierInput& tier,
                                                 uint64_t fromSeq, bool hostDeterministic, uint64_t workerSkipBefore)
 {
+    if (carried_)
+        carried_->Clear();
+    if (const std::shared_ptr<LaneState> cur = std::atomic_load(&state_))
+        cur->leaseBlocked.store(true, std::memory_order_release);
+    const VramGovernor savedGovernor = governor_;
     struct FlagGuard {
         bool& flag;
         explicit FlagGuard(bool& f) : flag(f) { flag = true; }
         ~FlagGuard() { flag = false; }
     } guard(forceCleanNoCarry_);
-    return Configure(s, reg, consumers, gs, card, tier, fromSeq, hostDeterministic, workerSkipBefore);
+    const uint32_t reasons = Configure(s, reg, consumers, gs, card, tier, fromSeq, hostDeterministic, workerSkipBefore);
+    governor_ = savedGovernor;
+    return reasons;
 }
 
 const std::vector<ProductFrameResult>& AnalysisLane::OnRenderStart(uint64_t seq, uint32_t presentSlackUs)
@@ -1761,7 +1768,7 @@ LaneLease AnalysisLane::Lease(ProductId bytesProduct) const
     // The counter is read BEFORE the state: an empty lease carries it, so a holder orders it against the states (LaneLeaseNewer).
     l.generation = stateGeneration_.load(std::memory_order_acquire);
     const std::shared_ptr<LaneState> st = std::atomic_load(&state_);
-    if (!st || !st->table)
+    if (!st || !st->table || st->leaseBlocked.load(std::memory_order_acquire))
         return l;
     l.hold = st;
     l.carried = carried_;

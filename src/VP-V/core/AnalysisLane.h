@@ -279,6 +279,7 @@ struct LaneState {
     VpIndicator::Stamp builtStamp;                    // Indicator stamp GraphOwner::Update built this graph for
     VpIndicator::CounterMask discontinuityMask = 0;   // counters whose advance guarantees a discontinuity rebuild
     std::vector<std::pair<ProductId, uint64_t>> gpuCarried; // published GPU slots carried across a non-discontinuity rebuild
+    std::atomic<bool> leaseBlocked{ false };          // set during RebuildCleanWithoutCarry so Lease() never serves stale slots
 
     int IndexOf(ProductId id) const { return id < indexOfId.size() ? indexOfId[id] : -1; }
 };
