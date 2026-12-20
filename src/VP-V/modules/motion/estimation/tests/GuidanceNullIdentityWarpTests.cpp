@@ -3747,10 +3747,14 @@ namespace VideoProcessorTest
 		}
 
 		// Red-green: when holdHysteresis == 2 and estStillZero == true, a block that starts StillZero (eff=1, v=(0,0)),
-		// fast-drops to eff=0 on an untrusted pair (raw=0), and immediately sees a moving match (raw=1, |v| >= 8 px)
+		// fast-drops to eff=0 on an untrusted pair (raw=0), and immediately sees a moving match (raw=1, v=(12, 6))
 		// on the next pair must be admitted immediately (eff=1) instead of being suppressed by count=0.
-		// Negative control: a sustained untrusted block (raw=0, raw=0) resets count=0 on the second untrusted pair,
-		// so the first matching pair (raw=1) must remain held (eff=0) and only the second matching pair admits (eff=1).
+		// Negative controls:
+		//   Sequence 2: a sustained untrusted block (raw=0, raw=0) resets count=0 on the second untrusted pair,
+		//               so the first matching pair (raw=1) must remain held (eff=0) and only the second admits (eff=1).
+		//   Sequence 3: a scene cut (frame_trust < minTrustedShare) after the single untrusted drop clears the
+		//               pre-armed count back to 0, so the first matching pair (raw=1) must remain held (eff=0)
+		//               and only the second admits (eff=1).
 		BEGIN_TEST_METHOD_ATTRIBUTE(HoldHysteresisStillZeroFastDropAdmitsNextFrameMovingEdgeAndPreservesSustainedHold)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -3763,27 +3767,33 @@ namespace VideoProcessorTest
 			pl_gpu gpu = fixture.Gpu();
 
 			// Same proven textured geometry as HoldHysteresisNeedsTwoFrames: block (5, 3) matches cleanly in P
-			// with moving displacement (dx=12, dy=6, |v|=13.42 >= 8 px) and fails to match in Q (landing replaced).
+			// with moving displacement (dx=12, dy=6) and fails to match in Q (landing replaced).
+			// Flat-different frame C (65535 luma, >= 9535 codes above DejudderTexture's [8000, 56000) range)
+			// mismatches every block so frame_trust drops below minTrustedShare (cut).
 			constexpr int kWidth = 256, kHeight = 128;
 			constexpr int kDx = 12, kDy = 6, kBx = 5, kBy = 3;
 			auto chroma = [](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); };
 			const DejudderFrame a = MakeDejudderFrame(kWidth, kHeight, [](int x, int y) { return DejudderTexture(x, y); }, chroma);
-			auto landing = [](int x, int y)
+			auto landing = [kBx, kBy, kDx, kDy](int x, int y)
 			{
 				return x >= kBx * 16 + kDx - 4 && x < kBx * 16 + kDx + 20 &&
 					y >= kBy * 16 + kDy - 4 && y < kBy * 16 + kDy + 20;
 			};
 			const DejudderFrame p = MakeDejudderFrame(kWidth, kHeight,
-				[](int x, int y) { return DejudderTexture(x - kDx, y - kDy); },
-				[](int x, int y, int c) { return DejudderTexture((x - kDx / 2) * 2, y - kDy, 7 + c); });
+				[kDx, kDy](int x, int y) { return DejudderTexture(x - kDx, y - kDy); },
+				[kDx, kDy](int x, int y, int c) { return DejudderTexture((x - kDx / 2) * 2, y - kDy, 7 + c); });
 			const DejudderFrame q = MakeDejudderFrame(kWidth, kHeight,
 				[&](int x, int y) { return landing(x, y) ? DejudderTexture(x, y, 33) : DejudderTexture(x - kDx, y - kDy); },
-				[](int x, int y, int c) { return DejudderTexture((x - kDx / 2) * 2, y - kDy, 7 + c); });
+				[kDx, kDy](int x, int y, int c) { return DejudderTexture((x - kDx / 2) * 2, y - kDy, 7 + c); });
+			const DejudderFrame c = MakeDejudderFrame(kWidth, kHeight,
+				[](int, int) { return uint16_t(65535); },
+				[](int, int, int) { return uint16_t(32768); });
 
-			DejudderGpuPlanes pa, pp, pq;
+			DejudderGpuPlanes pa, pp, pq, pc;
 			UploadDejudderFrame(gpu, a, pa);
 			UploadDejudderFrame(gpu, p, pp);
 			UploadDejudderFrame(gpu, q, pq);
+			UploadDejudderFrame(gpu, c, pc);
 
 			Dejudder::Settings settings = DejudderTestSettings();
 			settings.holdHysteresis = 2;
@@ -3818,8 +3828,10 @@ namespace VideoProcessorTest
 				const DejudderField admit = runStep(warp, pp.planes);
 				Assert::IsTrue(trustAt(admit, kBx, kBy) > 0.5f,
 					L"after StillZero fast-drop, next-frame moving match P must be admitted immediately (eff=1, count=hysteresis-1)");
-				Assert::IsTrue(std::hypot(admit.vx(kBx, kBy), admit.vy(kBx, kBy)) >= 8.0f,
-					L"admitted moving block must carry moving vector (|v| >= 8 px)");
+				Assert::IsTrue(
+					std::fabs(admit.vx(kBx, kBy) - static_cast<float>(kDx)) <= 1.5f &&
+					std::fabs(admit.vy(kBx, kBy) - static_cast<float>(kDy)) <= 1.5f,
+					L"admitted moving block must track (12, 6) within 1.5 px");
 			}
 
 			// Sequence 2 (negative control): StillZero -> two consecutive untrusted pairs (Q, Q) -> P (held) -> P (admitted).
@@ -3843,19 +3855,51 @@ namespace VideoProcessorTest
 				const DejudderField negMatch2 = runStep(warpNeg, pp.planes);
 				Assert::IsTrue(trustAt(negMatch2, kBx, kBy) > 0.5f,
 					L"negative control: second consecutive match P must admit (eff=1)");
-				Assert::IsTrue(std::hypot(negMatch2.vx(kBx, kBy), negMatch2.vy(kBx, kBy)) >= 8.0f,
-					L"negative control: admitted moving block must carry moving vector (|v| >= 8 px)");
+				Assert::IsTrue(
+					std::fabs(negMatch2.vx(kBx, kBy) - static_cast<float>(kDx)) <= 1.5f &&
+					std::fabs(negMatch2.vy(kBx, kBy) - static_cast<float>(kDy)) <= 1.5f,
+					L"negative control: admitted moving block must track (12, 6) within 1.5 px");
+			}
+
+			// Sequence 3 (negative control): StillZero -> single untrusted drop (Q) -> cut (flat-different C) -> P (held) -> P (admitted).
+			{
+				Dejudder::MotionWarp warpCut(fixture.Log(), gpu, settings);
+				(void)runStep(warpCut, pa.planes);
+				const DejudderField cutStill = runStep(warpCut, pa.planes);
+				Assert::IsTrue(trustAt(cutStill, kBx, kBy) > 0.5f, L"cut control precondition: StillZero trusted");
+				Assert::IsTrue(std::hypot(cutStill.vx(kBx, kBy), cutStill.vy(kBx, kBy)) < 0.0625f,
+					L"cut control precondition: StillZero vector");
+
+				const DejudderField cutDrop = runStep(warpCut, pq.planes);
+				Assert::IsTrue(trustAt(cutDrop, kBx, kBy) < 0.5f, L"cut control: single Q fast-drops eff to 0");
+
+				const DejudderField cutFrame = runStep(warpCut, pc.planes);
+				Assert::IsTrue(trustAt(cutFrame, kBx, kBy) < 0.5f,
+					L"cut control: flat-different frame C must trigger cut (eff < 0.5, count = 0)");
+
+				const DejudderField cutMatch1 = runStep(warpCut, pp.planes);
+				Assert::IsTrue(trustAt(cutMatch1, kBx, kBy) < 0.5f,
+					L"cut control: cut must clear pre-armed count to 0 so first match P stays held (eff < 0.5)");
+				const DejudderField cutMatch2 = runStep(warpCut, pp.planes);
+				Assert::IsTrue(trustAt(cutMatch2, kBx, kBy) > 0.5f,
+					L"cut control: second consecutive match P after cut must admit (eff=1)");
+				Assert::IsTrue(
+					std::fabs(cutMatch2.vx(kBx, kBy) - static_cast<float>(kDx)) <= 1.5f &&
+					std::fabs(cutMatch2.vy(kBx, kBy) - static_cast<float>(kDy)) <= 1.5f,
+					L"cut control: admitted moving block must track (12, 6) within 1.5 px");
 			}
 
 			AssertCleanLibplaceboLog(log, "HoldHysteresisStillZeroFastDropAdmitsNextFrameMovingEdgeAndPreservesSustainedHold");
 		}
 
-		// Red-green: CONSISTENCY_BODY under opticalFlow + opticalFlowFbCheck + opticalFlowCostTrust + textureTolerance (0.25f)
-		// must fail closed (trust < 0.5) on:
-		//   (i)  a block with +Inf luma in from_half (via R32F a.luma + out-of-reach forward vector emitting finite 1e4 SAD so
-		//        only TEXTURE_TOL's extra_ = +Inf can wrongly certify good == true), while a finite sibling block stays trusted (> 0.5);
-		//   (ii) a block with NaN flow.costWeight even when TEXTURE_TOL is active and the block matches photometrically (SAD == 0),
-		//        while a finite costWeight == 1.0 sibling block stays trusted (> 0.5).
+		// Red-green under opticalFlow + opticalFlowFbCheck + opticalFlowCostTrust + textureTolerance (0.25f):
+		//   (i)  CONSISTENCY_BODY fails closed (trust < 0.5, sanitized vx == 0, vy == 0, finite stored SAD) on a block
+		//        with +Inf luma in from_half (via R32F a.luma + out-of-reach forward vector emitting finite 1e4 SAD so
+		//        only TEXTURE_TOL's extra_ = +Inf could wrongly certify good == true), while a finite sibling stays trusted (> 0.5);
+		//   (ii) UploadEngineWeights CPU NaN sanitization clamps NaN flow.costWeight to 0.0f (fwd.w == 0.0f, before
+		//        CONSISTENCY_BODY's fwOk_/cwOk_ shader check runs) and keeps low-texture block (4, 4) untrusted (< 0.5)
+		//        even when TEXTURE_TOL is active and the block matches photometrically (SAD <= matchTolerance), while a
+		//        finite costWeight == 1.0 sibling stays trusted (> 0.5).
 		BEGIN_TEST_METHOD_ATTRIBUTE(ConsistencyPassFailsClosedOnNonFiniteOfWeightCostAndTextureTol)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -3978,11 +4022,18 @@ namespace VideoProcessorTest
 					L"precondition: out-of-reach forward vector emits finite 1e4 SAD so only TEXTURE_TOL extra_=+Inf can pass");
 				Assert::IsTrue(trustAt(field, kBadBx, kBadBy) < 0.5f,
 					L"+Inf luma in from_half under TEXTURE_TOL must fail closed (trust < 0.5)");
+				const size_t idxOut = (static_cast<size_t>(kBadBy) * static_cast<size_t>(field.blocksX) + static_cast<size_t>(kBadBx)) * 4u;
+				Assert::IsTrue(field.vx(kBadBx, kBadBy) == 0.0f && field.vy(kBadBx, kBadBy) == 0.0f,
+					L"+Inf luma in from_half must emit sanitized zero vector (vx == 0.0, vy == 0.0)");
+				Assert::IsTrue(std::isfinite(field.texels[idxOut + 3u]),
+					L"+Inf luma in from_half must emit finite stored SAD in dst.w");
 				Assert::IsTrue(trustAt(field, kSibBx, kSibBy) > 0.5f,
 					L"negative control: clean finite sibling block must remain trusted (trust > 0.5)");
 			}
 
-			// (ii) NaN flow.costWeight at block (4, 4) with TEXTURE_TOL active on finite photometrically matching texture.
+			// (ii) UploadEngineWeights CPU NaN sanitization clamps NaN flow.costWeight to 0.0f (fwd.w == 0.0f)
+			//      before CONSISTENCY_BODY runs, keeping low-texture block (4, 4) untrusted even with TEXTURE_TOL
+			//      active and photometric match (SAD <= matchTolerance).
 			{
 				std::vector<float> aLuma(static_cast<size_t>(kTestW) * static_cast<size_t>(kTestH), 0.5f);
 				for (int y = 0; y < kTestH; ++y)
@@ -4009,9 +4060,9 @@ namespace VideoProcessorTest
 				Assert::IsTrue(fwd.texels[idxF + 2u] <= s.matchTolerance,
 					L"precondition: block matches photometrically (raw SAD <= matchTolerance)");
 				Assert::AreEqual(0.0f, fwd.texels[idxF + 3u], 1e-4f,
-					L"precondition: non-finite costWeight must be clamped to 0.0 on upload");
+					L"UploadEngineWeights must clamp NaN flow.costWeight to 0.0f (fwd.w == 0.0f) on CPU upload");
 				Assert::IsTrue(trustAt(field, kBadBx, kBadBy) < 0.5f,
-					L"NaN flow.costWeight must fail closed (trust < 0.5) even with TEXTURE_TOL active and photometric match");
+					L"clamped NaN flow.costWeight (fwd.w == 0.0f) must keep low-texture block untrusted (trust < 0.5)");
 				Assert::IsTrue(trustAt(field, kSibBx, kSibBy) > 0.5f,
 					L"negative control: finite costWeight==1.0 sibling block must remain trusted (trust > 0.5)");
 			}

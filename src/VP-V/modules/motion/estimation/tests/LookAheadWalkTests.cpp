@@ -1258,8 +1258,14 @@ namespace LookAheadWalkTest
 		// pendingEpochBoundary == false, MotionAhead::RunQueueWalk still calls OfferNativePlanarAheadP1IfUnfed,
 		// submits with breakBefore == true, resets the P1 defer streak, and advances motionAheadPrev so the next
 		// contiguous frame submits with breakBefore == false.
-		// Negative control: when pendingEpochBoundary == true, RunQueueWalk must NOT offer P1 or submit, and must
-		// increment motionAheadP1Deferred / motionAheadP1DeferStreak (preserving the cross-epoch boundary guard).
+		// Negative controls:
+		//   Case 2: pendingEpochBoundary == true must NOT offer P1 or submit, and must increment
+		//           motionAheadP1Deferred / motionAheadP1DeferStreak (preserving the cross-epoch boundary guard).
+		//   Case 3 (MED-1): ahead.gapBefore == true with pendingEpochBoundary == false must still NOT offer P1
+		//           or submit on an un-dequeued gapBefore frame (epochClear blocks OfferNativePlanarAheadP1IfUnfed
+		//           even without pendingEpochBoundary), and must not advance motionAheadPrev.
+		// Note (LOW-1): P1CpuFill.h exposes only RegisterP1CpuModule/NoteP1CpuDemand/OfferP1CpuSource (no
+		// HasP1CpuSource query), so this test verifies submission/deferral behavior without altering prod headers.
 		BEGIN_TEST_METHOD_ATTRIBUTE(NativePlanarBreakBeforeStillOffersAheadP1AndAdvancesPrevAfterGap)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -1479,6 +1485,24 @@ namespace LookAheadWalkTest
 				L"negative control: deferred seq must record 13");
 			Assert::AreEqual(0.542, impl.vectorEngine.motionAheadPrev.time, 1e-6,
 				L"negative control: motionAheadPrev.time must not advance past deferred pendingEpochBoundary frame");
+
+			// Case 3 (MED-1 negative control): ahead.gapBefore == true with pendingEpochBoundary == false must still
+			// block OfferNativePlanarAheadP1IfUnfed via epochClear on an un-dequeued gapBefore frame.
+			std::vector<FakeNativeQueued> batch3;
+			batch3.push_back(makeNativeFrame(14ull, 1500, true, false));
+			MotionAhead::AheadView<NativeP1WalkImpl, FakeNativeQueued, FakeClock> view3{ impl, batch3, &clock, rate };
+			MotionAhead::RunQueueWalk(view3);
+
+			Assert::AreEqual<size_t>(2u, impl.vectorEngine.motionProducer->submitted.size(),
+				L"MED-1 negative control: gapBefore == true with pendingEpochBoundary == false must not offer P1 or submit seq 14");
+			Assert::AreEqual(2ull, impl.vectorEngine.motionAheadP1Deferred.load(),
+				L"MED-1 negative control: gapBefore == true must increment motionAheadP1Deferred");
+			Assert::AreEqual(2ull, impl.vectorEngine.motionAheadP1DeferStreak.load(),
+				L"MED-1 negative control: gapBefore == true must increment motionAheadP1DeferStreak");
+			Assert::AreEqual(14ull, impl.vectorEngine.motionAheadP1LastDeferredSeq.load(),
+				L"MED-1 negative control: deferred seq must record 14");
+			Assert::AreEqual(0.542, impl.vectorEngine.motionAheadPrev.time, 1e-6,
+				L"MED-1 negative control: motionAheadPrev.time must not advance past deferred gapBefore frame");
 		}
 	};
 }

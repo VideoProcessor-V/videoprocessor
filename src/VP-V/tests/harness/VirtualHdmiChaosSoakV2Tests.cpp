@@ -1931,13 +1931,33 @@ namespace VirtualHdmiChaosSoakV2Test
 					(void)ParseRepeatsReusedStatus(dejStr, ioState.preReused, ioState.preTotal, ref);
 				}
 			}
-			// After Repeat #1 executes, pause once so the queue drains back to <= PrefillTargetLocked()
-			// and Repeat #2 is no longer blocked behind a full queue by the 60 ms feed loop.
+			// After Repeat #1 executes, pause once and drain deterministically until the queue
+			// reaches <= opt.queueSteadyPolicy (never relying on waitQueueParked()'s 30 ms quiet
+			// window, which can exit mid-frame on slow 4K/WARP frames) so Repeat #2 is no longer
+			// blocked behind a full queue by the 60 ms feed loop. Re-anchor RunSoakLeg's clock
+			// whenever the drain actually slept so pacing stays burst-free and latency stays uninflated.
 			if (ioState.preTotal == 1 && !ioState.preDrainPauseDone && f < mutateDeadlineFrame)
 			{
 				ioState.preDrainPauseDone = true;
-				waitQueueParked();
-				return;
+				bool drainedSlept = false;
+				for (int iter = 0; iter < 100 && h.renderer->GetFrameQueueSize() > opt.queueSteadyPolicy; ++iter)
+				{
+					drainedSlept = true;
+					PumpWindowMessages();
+					std::this_thread::sleep_for(std::chrono::milliseconds(6));
+				}
+				if (drainedSlept)
+					ioAction.reanchorClock = true;
+				PumpWindowMessages();
+				CString stAfter;
+				if (VpvCalls::GetDejudderStatus(h.extension, stAfter))
+				{
+					dejStr = CStringA(stAfter).GetString();
+					std::string refAfter;
+					(void)ParseRepeatsReusedStatus(dejStr, ioState.preReused, ioState.preTotal, refAfter);
+				}
+				if (ioState.preTotal < 2)
+					return;
 			}
 			if (ioState.preTotal < 2 && f < mutateDeadlineFrame)
 				return;
