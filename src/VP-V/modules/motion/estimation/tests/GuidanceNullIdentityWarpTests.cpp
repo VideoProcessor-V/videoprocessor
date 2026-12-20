@@ -3658,6 +3658,81 @@ namespace VideoProcessorTest
 					L"RECIPROCAL_SAD must rescue trust == 1.0 when costWeight == 1.0 and only fbWeight == 0.0");
 			}
 
+			// 4. Consistent 16x16 vectors (fwd = (+16, 0), bwd = (-16, 0) half-res) with fbWeight == 0.0 (so f.w == 0.0
+			//    and good == false despite consistent == true) under opticalFlowCostTrust = true && opticalFlowFbCheck = true.
+			//    Uses edge x=132 -> x=164 (+16.0 half-res px) so both (+16, 0) and (-16, 0) match photometrically.
+			//    (4a) costWeight == 1.0 -> photoGood_ == true: RECIPROCAL_SAD must rescue trust > 0.5 and keep (+32, 0) full-res.
+			//    (4b) costWeight == 0.0 -> photoGood_ == false (hardware cost veto): must fail closed with trust < 0.5.
+			{
+				const DejudderFrame fa = MakeDejudderFrame(kTestW, kTestH,
+					[](int x, int) -> uint16_t { return (x < 132) ? uint16_t(16384) : uint16_t(49152); },
+					[](int, int, int) -> uint16_t { return uint16_t(32768); });
+				const DejudderFrame fb = MakeDejudderFrame(kTestW, kTestH,
+					[](int x, int) -> uint16_t { return (x < 164) ? uint16_t(16384) : uint16_t(49152); },
+					[](int, int, int) -> uint16_t { return uint16_t(32768); });
+				DejudderGpuPlanes a, b;
+				UploadDejudderFrame(gpu, fa, a);
+				UploadDejudderFrame(gpu, fb, b);
+
+				Dejudder::Settings sCost = makeSettings();
+				sCost.opticalFlowCostTrust = true;
+				sCost.opticalFlowFbCheck = true;
+
+				auto runConsistentCase = [&](float costWeightAtEdge, bool expectTrusted, const wchar_t* msg) {
+					auto flow = makeFlow(static_cast<int16_t>(16 * 32), 0, static_cast<int16_t>(-16 * 32), 0);
+					// Force fbWeight == 0.0 -> f.w == 0.0 (good == false) while 16x16 fwd/bwd stay mutually consistent.
+					flow->fbError.assign(static_cast<size_t>(kCells), 8.0f);
+					Assert::AreEqual(kHalfW / MotionAhead::Flow::kBlockPx, flow->blocksX, L"precondition: blocksX == 16");
+					Assert::AreEqual(kHalfH / MotionAhead::Flow::kBlockPx, flow->blocksY, L"precondition: blocksY == 8");
+					Assert::AreEqual(static_cast<size_t>(flow->blocksX) * static_cast<size_t>(flow->blocksY),
+						flow->costWeight.size(), L"precondition: costWeight sized blocksX * blocksY");
+					const size_t costIdx = static_cast<size_t>(4) * static_cast<size_t>(flow->blocksX) + 8u;
+					flow->costWeight[costIdx] = costWeightAtEdge;
+
+					Dejudder::MotionWarp warp(fixture.Log(), gpu, sCost);
+					warp.SetExternalFlow(flow);
+					Assert::IsTrue(warp.Estimate(a.planes, b.planes), L"consistent fbWeight=0 Estimate failed");
+					pl_gpu_finish(gpu);
+					Assert::IsTrue(warp.OpticalFlowUsed(), L"external flow must drive Forward/Backward directly");
+
+					const DejudderField field = DownloadField(gpu, warp);
+					const DejudderField fwd = DownloadField(gpu, warp, warp.Forward());
+					const DejudderField bwd = DownloadField(gpu, warp, warp.Backward());
+					const size_t idxF = (static_cast<size_t>(4) * static_cast<size_t>(fwd.blocksX) + 8u) * 4u;
+					const size_t idxB = (static_cast<size_t>(4) * static_cast<size_t>(bwd.blocksX) + 10u) * 4u;
+					const size_t idxField = (static_cast<size_t>(4) * static_cast<size_t>(field.blocksX) + 8u) * 4u;
+					Assert::AreEqual(16.0f, fwd.texels[idxF], 0.05f, L"precondition: f.x == +16.0");
+					Assert::AreEqual(0.0f, fwd.texels[idxF + 1u], 0.05f, L"precondition: f.y == 0.0");
+					Assert::IsTrue(fwd.texels[idxF + 2u] <= sCost.matchTolerance,
+						L"precondition: raw photometric f.z <= matchTolerance");
+					Assert::AreEqual(0.0f, fwd.texels[idxF + 3u], 1e-4f,
+						L"precondition: f.w == 0.0 (OF_TRUST penalty active despite consistent 16x16 vectors)");
+					Assert::AreEqual(-16.0f, bwd.texels[idxB], 0.05f, L"precondition: g.x == -16.0 at landed block (10, 4)");
+					Assert::AreEqual(0.0f, bwd.texels[idxB + 1u], 0.05f, L"precondition: g.y == 0.0 at landed block (10, 4)");
+					Assert::IsTrue(bwd.texels[idxB + 2u] <= sCost.matchTolerance,
+						L"precondition: backward photometric g.z <= matchTolerance");
+					if (expectTrusted)
+					{
+						Assert::IsTrue(field.texels[idxField + 2u] > 0.5f, msg);
+						Assert::AreEqual(32.0f, field.vx(8, 4), 0.05f,
+							L"rescued moving edge block must retain true full-res forward vx (+32.0)");
+						Assert::AreEqual(0.0f, field.texels[idxField + 1u], 0.05f,
+							L"rescued moving edge block must retain true full-res forward vy (0.0)");
+					}
+					else
+					{
+						Assert::IsTrue(field.texels[idxField + 2u] < 0.5f, msg);
+					}
+				};
+
+				// 4a: positive rescue (consistent == true, costWeight == 1.0, fbWeight == 0.0).
+				runConsistentCase(1.0f, true,
+					L"RECIPROCAL_SAD must rescue trust > 0.5 when consistent == true, costWeight == 1.0, and fbWeight == 0.0");
+				// 4b: negative control (consistent == true, costWeight == 0.0, fbWeight == 0.0).
+				runConsistentCase(0.0f, false,
+					L"negative control: consistent == true with costWeight == 0.0 and fbWeight == 0.0 must fail closed (trust < 0.5)");
+			}
+
 			AssertCleanLibplaceboLog(log, "ReciprocalSadRescuesFlatBandOfTrustPenaltyAndRejectsMatchedOpposingOccluder");
 		}
 	};
