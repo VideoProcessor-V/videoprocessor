@@ -5939,10 +5939,12 @@ namespace AnalysisLaneTestsNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(SettingsRebuildCarriesUnaffectedCpuProductsAndStalePublishedForbidsOwnerFill)
 		{
-			Rig r;
-			r.Register();   // register Rig defaults FIRST so our counting lambdas below are not overwritten
 			std::atomic<uint32_t> p1LiveCalls{ 0 };
 			std::atomic<uint32_t> p4LiveCalls{ 0 };
+			Rig r;
+			// Include a rebasedPlane == true consumer (kP6EntranceAhead) so kRebaseH triggers exact kRebuildAxis.
+			r.consumers.push_back(Consumer(2, { kP6EntranceAhead }));
+			r.Register();   // register Rig defaults FIRST so our counting lambdas below are not overwritten
 			r.lane.RegisterCpuLiveCompute(kP1HalfLuma,
 				[&](const Node&, const SourceFrameView* v, const std::array<const uint8_t*, kMaxInputs>&, uint8_t* dst, size_t n) {
 					p1LiveCalls.fetch_add(1u, std::memory_order_relaxed);
@@ -5955,6 +5957,8 @@ namespace AnalysisLaneTestsNs
 				});
 			r.lane.SetDeferAheadOnDiscontinuity(true);
 			Assert::IsTrue(r.Configure(LaneSettings::Mode::On, false) != 0u);
+			Assert::IsTrue(r.lane.State()->graph.hasRebasedPlane,
+				L"graph must have hasRebasedPlane == true so kRebaseH triggers kRebuildAxis");
 
 			for (uint64_t s = 0; s < 4u; ++s)
 				r.lane.OnSourceFrame(r.View(s));
@@ -6005,25 +6009,26 @@ namespace AnalysisLaneTestsNs
 			Assert::IsTrue(stAxis->table->At(size_t(stAxis->IndexOf(kP4SourceStats))).StateOf(1) == SlotState::Published,
 				L"unaffected P4(1) must carry across kRebuildAxis");
 
-			// 3) Negative control for RunAheadNowAt stale Published (line 652) AND stale pinned input (line 616):
-			//    advance kFull (not in discontinuityMask) at seq 1 -> P4(1) is Published stale, P4(2) is Empty with stale Published P1(2).
+			// 3) Negative controls for RunAheadNowAt stale Published (AnalysisLane.cpp:651) AND stale pinned input (AnalysisLane.cpp:615):
+			//    advance kFull (not in discontinuityMask) at seq 1 -> P1(1) is Published stale (inputCount == 0, hits line 651 directly),
+			//    while P4(2) is Released (after Discard(2)) with stale Published P1(2) input (hits line 615 directly).
 			Assert::IsTrue(stAxis->table->At(size_t(stAxis->IndexOf(kP1HalfLuma))).StateOf(2) == SlotState::Published
 				|| r.lane.RunAheadNow(kP1HalfLuma, 2).kind == AnalysisLane::AheadRun::Ran,
 				L"ensure P1(2) is Published before kFull advance");
 			stAxis->table->At(size_t(stAxis->IndexOf(kP4SourceStats))).Discard(2);
 			r.ind.Advance(VpIndicator::kFull, VpResync::Cause::SettingsApply, 1);
 
-			const AnalysisLane::AheadRunResult stalePub = r.lane.RunAheadNow(kP4SourceStats, 1);
+			const AnalysisLane::AheadRunResult stalePub = r.lane.RunAheadNow(kP1HalfLuma, 1);
 			Assert::IsTrue(stalePub.kind == AnalysisLane::AheadRun::Declined && !stalePub.ownerMayFill
 				&& Has(stalePub.why, "published slot stamp is stale"),
-				L"stale Published P4(1) must decline with ownerMayFill == false and exact reason");
+				L"stale Published P1(1) must decline with ownerMayFill == false and exact reason");
 
 			const AnalysisLane::AheadRunResult staleIn = r.lane.RunAheadNow(kP4SourceStats, 2);
 			Assert::IsTrue(staleIn.kind == AnalysisLane::AheadRun::Declined && !staleIn.ownerMayFill
 				&& Has(staleIn.why, "an input stamp is stale"),
 				L"stale pinned P1(2) input must decline P4(2) with ownerMayFill == false and exact reason");
 
-			// 4) Negative control for kRebuildSettings rejection + live-counter liveness proof:
+			// 4) Negative control for kRebuildSettings rejection + p4LiveCalls liveness proof:
 			//    rebuild after kFull (cleanly seeds), publish P1(1)+P4(1), then advance kSettingsAnalysis (read by P4, NOT P1).
 			Assert::IsTrue(r.lane.Configure(
 				r.Settings(LaneSettings::Mode::On), r.reg, r.consumers, r.gs, r.card, r.tier, 1, false, 0) != 0u);
@@ -6039,50 +6044,70 @@ namespace AnalysisLaneTestsNs
 				L"P1(1) does not read kSettingsAnalysis and must still carry");
 			Assert::IsTrue(st2->table->At(size_t(st2->IndexOf(kP4SourceStats))).StateOf(1) == SlotState::Empty,
 				L"negative control: stale P4(1) must be rejected on kRebuildSettings carry");
-			// Render frame 1: P4(1) is Empty so OnRenderStart must invoke our counting live compute (proving p4LiveCalls is live, not a 0==0 tautology).
+			// Render frame 1: P4(1) is Empty so OnRenderStart must invoke our counting live compute (proving p4LiveCalls is live).
 			const uint32_t p4BeforeLive = p4LiveCalls.load(std::memory_order_relaxed);
 			r.lane.OnRenderStart(1, 4000);
 			Assert::IsTrue(p4LiveCalls.load(std::memory_order_relaxed) == p4BeforeLive + 1u,
 				L"live-counter liveness proof: uncarried P4(1) must invoke counting live compute exactly once");
+
+			// 5) Negative control for deferAheadOnDiscontinuity == false + p1LiveCalls liveness proof:
+			//    when deferral is off, kRebuildSettings must NOT carry P1(2), and OnRenderStart(2) must invoke p1LiveCalls once.
+			Assert::IsTrue(r.lane.RunAheadNow(kP1HalfLuma, 2).kind == AnalysisLane::AheadRun::Ran,
+				L"publish P1(2) before testing deferAheadOnDiscontinuity == false");
+			r.lane.SetDeferAheadOnDiscontinuity(false);
+			r.ind.Advance(VpIndicator::kSettingsMotion, VpResync::Cause::SettingsApply, 2);
+			const uint32_t noDeferReasons = r.lane.Configure(
+				r.Settings(LaneSettings::Mode::On), r.reg, r.consumers, r.gs, r.card, r.tier, 2, false, 0);
+			Assert::AreEqual(uint32_t(VpSkeleton::kRebuildSettings), noDeferReasons,
+				L"kSettingsMotion advance with deferral off must trigger exact kRebuildSettings");
+			const std::shared_ptr<LaneState> st3 = r.lane.State();
+			Assert::IsTrue(st3->table->At(size_t(st3->IndexOf(kP1HalfLuma))).StateOf(2) == SlotState::Empty,
+				L"negative control: kRebuildSettings must not carry P1(2) when deferAheadOnDiscontinuity is false");
+			const uint32_t p1BeforeLive = p1LiveCalls.load(std::memory_order_relaxed);
+			r.lane.OnRenderStart(2, 4000);
+			Assert::IsTrue(p1LiveCalls.load(std::memory_order_relaxed) == p1BeforeLive + 1u,
+				L"live-counter liveness proof: uncarried P1(2) must invoke counting P1 live compute exactly once");
 		}
 
 		// 6. Stale-epoch Entry::Filling in SkeletonMemo does not bypass off-thread LanePending/FrameReleased,
-		//    and SkeletonAcquireLane copyPublished serves SlotState::Live via ReadPublishedBytes rather than returning Released.
+		//    and SkeletonAcquireLane copyPublished serves SlotState::Live and closes the Writing->Published TOCTOU.
 		BEGIN_TEST_METHOD_ATTRIBUTE(StaleEpochFillingHonoursLanePendingAndCopyPublishedServesLiveSlot)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(StaleEpochFillingHonoursLanePendingAndCopyPublishedServesLiveSlot)
 		{
-			// Part A: Off-thread Acquire with a stale-epoch Entry::Filling in memo_ must return LanePending (not WrongThread / G3).
+			// Part A: Off-thread Acquire with a stale-epoch Entry::Filling in memo_ must return LanePending / FrameReleased (not WrongThread / G3).
 			{
-				SkeletonMemo memo;
-				memo.SetRenderThread(std::this_thread::get_id());
 				std::mutex mtx;
 				std::condition_variable cv;
 				bool entered = false;
 				bool releaseFill = false;
 				std::atomic<int> fillCalls{ 0 };
+				std::atomic<bool> fillExited{ false };
+				std::atomic<LaneSlotSource::State> laneState{ LaneSlotSource::State::Absent };
+				SkeletonMemo memo;
+				memo.SetRenderThread(std::this_thread::get_id());
 
 				LaneSlotSource src;
-				src.owner = &memo;
-				std::atomic<bool> lanePending{ false };
+				src.token = &memo;
 				src.copyPublished = [&](ProductId, uint64_t, std::vector<uint8_t>*) {
-					return lanePending.load(std::memory_order_acquire)
-						? LaneSlotSource::State::Pending
-						: LaneSlotSource::State::Absent;
+					return laneState.load(std::memory_order_acquire);
 				};
 				OwnerFill ow;
 				ow.renderThreadOnly = false;
 				ow.fill = [&](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& out) {
-					fillCalls.fetch_add(1, std::memory_order_acq_rel);
-					{
-						std::lock_guard<std::mutex> lk(mtx);
-						entered = true;
-					}
-					cv.notify_all();
-					{
-						std::unique_lock<std::mutex> lk(mtx);
-						cv.wait_for(lk, std::chrono::seconds(2), [&]() { return releaseFill; });
+					const int callNum = fillCalls.fetch_add(1, std::memory_order_acq_rel) + 1;
+					if (callNum == 1) {
+						{
+							std::lock_guard<std::mutex> lk(mtx);
+							entered = true;
+						}
+						cv.notify_all();
+						{
+							std::unique_lock<std::mutex> lk(mtx);
+							cv.wait_for(lk, std::chrono::seconds(2), [&]() { return releaseFill; });
+						}
+						fillExited.store(true, std::memory_order_release);
 					}
 					out.bytes.assign(4, uint8_t(0x42));
 					return true;
@@ -6112,49 +6137,179 @@ namespace AnalysisLaneTestsNs
 						L"epoch-0 fill must enter before BumpEpoch");
 				}
 				memo.BumpEpoch(SkeletonMemo::InvalidateCause::Gap);
-				lanePending.store(true, std::memory_order_release);
 
-				// Off-render-thread Acquire sees stale-epoch Filling in memo_ + LaneSlotSource::Pending -> must immediately return LanePending.
-				AcquireResult offRes;
-				std::thread offReader([&]() {
-					offRes = memo.Acquire(kP4SourceStats, 10, AcquireForm::Cpu);
+				// 1) LaneSlotSource::Pending -> off-thread Acquire must return LanePending while epoch-0 Entry::Filling is still active.
+				laneState.store(LaneSlotSource::State::Pending, std::memory_order_release);
+				AcquireResult pendingRes;
+				std::thread pendingReader([&]() {
+					pendingRes = memo.Acquire(kP4SourceStats, 10, AcquireForm::Cpu);
 				});
-				offReader.join();
-				Assert::IsFalse(offRes.Ok(), L"off-thread Acquire must fail closed when lane is Pending");
-				Assert::IsTrue(offRes.cause == AcquireCause::LanePending,
+				pendingReader.join();
+				Assert::IsFalse(pendingRes.Ok(), L"off-thread Acquire must fail closed when lane is Pending");
+				Assert::IsTrue(pendingRes.cause == AcquireCause::LanePending,
 					L"stale-epoch Filling must not bypass LanePending into cv_.wait / G3");
+
+				// 2) LaneSlotSource::Released -> off-thread Acquire must return FrameReleased while epoch-0 Entry::Filling is still active.
+				laneState.store(LaneSlotSource::State::Released, std::memory_order_release);
+				AcquireResult releasedRes;
+				std::thread releasedReader([&]() {
+					releasedRes = memo.Acquire(kP4SourceStats, 10, AcquireForm::Cpu);
+				});
+				releasedReader.join();
+				Assert::IsFalse(releasedRes.Ok(), L"off-thread Acquire must fail closed when lane is Released");
+				Assert::IsTrue(releasedRes.cause == AcquireCause::FrameReleased,
+					L"stale-epoch Filling must not bypass FrameReleased into cv_.wait / G3");
+
+				Assert::IsFalse(fillExited.load(std::memory_order_acquire),
+					L"epoch-0 Entry::Filling must still be blocked when both off-thread reads complete");
 				Assert::AreEqual(1, fillCalls.load(std::memory_order_acquire),
-					L"no second owner fill may run while lane is Pending");
+					L"no second owner fill may run while lane is Pending/Released");
 			}
 
-			// Part B: BindLaneToMemo copyPublished serves SlotState::Live via ReadPublishedBytes (not Released).
+			// Part B: BindLaneToMemo copyPublished serves SlotState::Live AND closes the concurrent Writing->Published TOCTOU.
 			{
 				Rig r;
 				Assert::IsTrue(r.Configure(LaneSettings::Mode::On, false) != 0u);
 				SkeletonMemo memo;
 				memo.SetRenderThread(std::this_thread::get_id());
-				BindLaneToMemo(r.lane, memo, r.consumers);
+				BindLaneToMemo(r.lane, memo, LaneGpuHandleOf(), LaneLeaseOf(), r.consumers);
+				struct UnbindGuard {
+					AnalysisLane& lane;
+					SkeletonMemo& m;
+					~UnbindGuard() { UnbindLaneFromMemo(lane, m); }
+				} unbind{ r.lane, memo };
+
+				// B1) Synchronous SlotState::Live read after ClearCarried().
 				r.lane.OnSourceFrame(r.View(0));
-				// Live-fill frame 0 (no worker pumped -> SlotState::Live).
 				r.lane.OnRenderStart(0, 4000);
 				const std::shared_ptr<LaneState> st = r.lane.State();
 				Assert::IsNotNull(st.get());
 				const int p1Idx = st->IndexOf(kP1HalfLuma);
-				Assert::IsTrue(st->table->At(size_t(p1Idx)).StateOf(0) == SlotState::Live,
+				Assert::IsTrue(p1Idx >= 0);
+				SlotSet& p1Set = st->table->At(size_t(p1Idx));
+				Assert::IsTrue(p1Set.StateOf(0) == SlotState::Live,
 					L"frame 0 P1 must be in SlotState::Live");
-				// Clear carried_ so copyPublished must read the SlotState::Live buffer via ReadPublishedBytes.
 				r.lane.ClearCarried();
-				AcquireResult offRes;
-				std::thread offReader([&]() {
-					offRes = memo.Acquire(kP1HalfLuma, 0, AcquireForm::Cpu);
+				AcquireResult liveRes;
+				std::thread liveReader([&]() {
+					liveRes = memo.Acquire(kP1HalfLuma, 0, AcquireForm::Cpu);
 				});
-				offReader.join();
-				Assert::IsTrue(offRes.Ok() && offRes.source == AcquireSource::LaneSlot,
+				liveReader.join();
+				Assert::IsTrue(liveRes.Ok() && liveRes.source == AcquireSource::LaneSlot,
 					L"off-thread Acquire must read SlotState::Live from lane slot (not FrameReleased)");
-				Assert::IsTrue(offRes.cpuBytes == r.ExpectedHalf(0).size()
-					&& std::memcmp(offRes.cpu, r.ExpectedHalf(0).data(), offRes.cpuBytes) == 0,
+				Assert::IsTrue(liveRes.cpuBytes == r.ExpectedHalf(0).size()
+					&& std::memcmp(liveRes.cpu, r.ExpectedHalf(0).data(), liveRes.cpuBytes) == 0,
 					L"off-thread Live slot bytes must match expected P1");
-				UnbindLaneFromMemo(r.lane, memo);
+				Assert::IsTrue(p1Set.Release(0, 0), L"release frame 0 Live slot before TOCTOU stress loop");
+
+				// B2) Concurrent Writing->Published TOCTOU stress over 256 frames:
+				//     while the slot transitions Writing -> Published, off-thread copyPublished must NEVER return
+				//     WrongThread (Absent) or FrameReleased — only LanePending (before publish) or Present (with exact bytes).
+				constexpr uint64_t kFrames = 256u;
+				const VpIndicator::CounterMask p1Reads = st->graph.nodes[size_t(p1Idx)].reads;
+				std::atomic<uint64_t> activeSeq{ 0 };
+				std::atomic<bool> sawPending{ false };
+				std::atomic<bool> frameDone{ false };
+				std::atomic<bool> stop{ false };
+				std::atomic<uint32_t> wrongThreadCount{ 0 };
+				std::atomic<uint32_t> frameReleasedCount{ 0 };
+				std::atomic<uint32_t> badBytesCount{ 0 };
+				std::atomic<uint32_t> otherErrCount{ 0 };
+				std::atomic<uint64_t> presentCount{ 0 };
+				std::atomic<uint64_t> pendingCount{ 0 };
+				std::vector<uint8_t> expectedBuf;
+
+				std::thread reader([&]() {
+					uint64_t lastDone = 0;
+					while (!stop.load(std::memory_order_acquire)) {
+						const uint64_t seq = activeSeq.load(std::memory_order_acquire);
+						if (seq == 0 || seq == lastDone) {
+							std::this_thread::yield();
+							continue;
+						}
+						for (;;) {
+							const AcquireResult res = memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu);
+							if (res.Ok()) {
+								if (res.source != AcquireSource::LaneSlot
+									|| res.cpuBytes != expectedBuf.size()
+									|| std::memcmp(res.cpu, expectedBuf.data(), res.cpuBytes) != 0)
+									badBytesCount.fetch_add(1u, std::memory_order_relaxed);
+								presentCount.fetch_add(1u, std::memory_order_relaxed);
+								lastDone = seq;
+								frameDone.store(true, std::memory_order_release);
+								break;
+							}
+							if (res.cause == AcquireCause::LanePending) {
+								pendingCount.fetch_add(1u, std::memory_order_relaxed);
+								sawPending.store(true, std::memory_order_release);
+								continue;
+							}
+							if (res.cause == AcquireCause::WrongThread)
+								wrongThreadCount.fetch_add(1u, std::memory_order_relaxed);
+							else if (res.cause == AcquireCause::FrameReleased)
+								frameReleasedCount.fetch_add(1u, std::memory_order_relaxed);
+							else
+								otherErrCount.fetch_add(1u, std::memory_order_relaxed);
+							lastDone = seq;
+							frameDone.store(true, std::memory_order_release);
+							break;
+						}
+					}
+				});
+				struct ReaderJoiner {
+					std::atomic<bool>& s;
+					std::thread& t;
+					~ReaderJoiner() {
+						s.store(true, std::memory_order_release);
+						if (t.joinable()) t.join();
+					}
+				} readerJoiner{ stop, reader };
+
+				for (uint64_t s = 1u; s <= kFrames; ++s) {
+					LaneTicket t;
+					Assert::IsTrue(p1Set.Claim(s, Provenance::AheadLane, ~uint64_t(0), &t) == ClaimResult::Claimed,
+						L"P1 slot claim must succeed in Writing->Published TOCTOU loop");
+					Assert::IsTrue(p1Set.StartWriting(t), L"P1 StartWriting must succeed");
+					expectedBuf = r.ExpectedHalf(s);
+					std::memcpy(st->bufs[size_t(p1Idx)]->Ring(size_t(t.index)), expectedBuf.data(), expectedBuf.size());
+					Header& hdr = p1Set.LaneHeader(t);
+					hdr.honoured = r.ind.StampOf(s);
+					hdr.reads = p1Reads;
+					sawPending.store(false, std::memory_order_release);
+					frameDone.store(false, std::memory_order_release);
+					activeSeq.store(s, std::memory_order_release);
+
+					// Wait until off-thread reader has entered copyPublished and observed LanePending on Writing.
+					const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+					while (!sawPending.load(std::memory_order_acquire) && !frameDone.load(std::memory_order_acquire)) {
+						if (std::chrono::steady_clock::now() > deadline)
+							Assert::Fail(L"timed out waiting for off-thread reader to observe LanePending");
+						std::this_thread::yield();
+					}
+					Assert::IsTrue(p1Set.Publish(t) == PublishResult::Published,
+						L"P1 Publish must succeed concurrently with off-thread reader");
+					while (!frameDone.load(std::memory_order_acquire)) {
+						if (std::chrono::steady_clock::now() > deadline)
+							Assert::Fail(L"timed out waiting for off-thread reader to observe Published");
+						std::this_thread::yield();
+					}
+					Assert::IsTrue(p1Set.Discard(s), L"discard published P1 slot before next wrap");
+				}
+				stop.store(true, std::memory_order_release);
+				reader.join();
+
+				Assert::AreEqual(0u, wrongThreadCount.load(std::memory_order_relaxed),
+					L"Writing->Published TOCTOU must never return WrongThread (Absent)");
+				Assert::AreEqual(0u, frameReleasedCount.load(std::memory_order_relaxed),
+					L"Writing->Published TOCTOU must never return FrameReleased");
+				Assert::AreEqual(0u, otherErrCount.load(std::memory_order_relaxed),
+					L"Writing->Published TOCTOU must never return unexpected error causes");
+				Assert::AreEqual(0u, badBytesCount.load(std::memory_order_relaxed),
+					L"Writing->Published TOCTOU must always return exact P1 bytes from LaneSlot");
+				Assert::AreEqual(kFrames, presentCount.load(std::memory_order_relaxed),
+					L"all 256 Writing->Published transitions must resolve cleanly to Present");
+				Assert::IsTrue(pendingCount.load(std::memory_order_relaxed) >= kFrames,
+					L"off-thread reader must have observed LanePending before Publish on every frame");
 			}
 		}
 	};
