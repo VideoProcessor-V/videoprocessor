@@ -3614,6 +3614,20 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					L"grain_separation: minimal and full must report distinct tier status lines");
 				Assert::IsTrue(legGsGateOff.fallbacksStatus.find("grain_sep_repeat_gate") != std::string::npos,
 					SweepWide("grain_sep_repeat_gate: off must surface fallback visibly, got: " + legGsGateOff.fallbacksStatus).c_str());
+				// Healthy explicit minimal/full runs with grain_sep_repeat_gate: auto must not surface any temporal
+				// fallback, tier stepdown, or repeat-gate-off fallback (GrainLevelGpu.h:82/1336/1467/1471, GrainTierPolicy.h:74/76).
+				const char* const kUnexpectedGsFallbacks[] = {
+					"grain_level_temporal", "grain_separation_stepdown", "grain_sep_repeat_gate"
+				};
+				for (const char* unexpectedFb : kUnexpectedGsFallbacks)
+				{
+					Assert::IsTrue(legGsMin.fallbacksStatus.find(unexpectedFb) == std::string::npos,
+						SweepWide(std::string("LiveGs-Min must not emit fallback '") + unexpectedFb +
+							"', got: " + legGsMin.fallbacksStatus).c_str());
+					Assert::IsTrue(legGsFull.fallbacksStatus.find(unexpectedFb) == std::string::npos,
+						SweepWide(std::string("LiveGs-Full must not emit fallback '") + unexpectedFb +
+							"', got: " + legGsFull.fallbacksStatus).c_str());
+				}
 				// On the live DLL path OfferGrainSeparationFrame fills P10g-only (wantPixelOutputs=false, no Option-B neighbours),
 				// so activeTier differentiates tier policy/status while L1/L2 drives kP10gGrainLevel identically across active tiers
 				// (direct Option-B CleanD/GrainD tier differentiation is tested in the TemporalEstimator::Compute test above).
@@ -3635,6 +3649,25 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						"(min max=" + std::to_string(gsMinVsOff.maxAbsCode) + " meanAbs=" + std::to_string(gsMinVsOff.meanAbsDelta) +
 						", full max=" + std::to_string(gsFullVsOff.maxAbsCode) + " meanAbs=" + std::to_string(gsFullVsOff.meanAbsDelta) +
 						", gateOff max=" + std::to_string(gsGateOffVsOff.maxAbsCode) + " meanAbs=" + std::to_string(gsGateOffVsOff.meanAbsDelta) + ")").c_str());
+				// Directional HF-energy / sharpness-contrast sign check on gsRoi (reusing MeasureHighPassGrainStd,
+				// 4-neighbor discrete Laplacian std/sqrt(20), gain = 4 - 4*cos(1.1) = 2.1856 at the 2x-upscaled
+				// persistent 2.2 rad/px -> 1.1 rad/out-px texture, cancelling DC and linear gradients). Because
+				// |H_L3(2.2)| > |H_CR(2.2)| at every non-integer phase (2x center-aligned 0.25/0.75: 0.9317 vs 0.8252;
+				// wave-only antiring=0.5 L3 vs CR: +9.31% separable, +11.97% 2x2-box) and HybridBlend pulls luma
+				// toward lanczos3 as g rises (g_off ~0.475 -> g_active ~0.858, dg ~0.383), active temporal grain
+				// separation must strictly raise high-pass energy over off (2D sim on gsRoi at keep=0.815:
+				// wave+noise gamma 4.3587 -> 4.4130/+1.24%, linear 4.4680 -> 4.6489/+4.05%; at 0.5*dg: gamma
+				// 4.3824/+0.54%, linear 4.5489/+1.81%; wave-only gamma 4.0711 -> 4.1186/+1.17%), proving it
+				// sharpens the persistent static HF texture rather than softening it. All 3 active legs run on
+				// distinct grainSeq frames (seeds 0x7700..0x7707), so L1/L2 drives kP10gGrainLevel alike.
+				const double hfOff = MeasureHighPassGrainStd(gsImgOff, gsRoi, false).sigmaY;
+				const double hfMin = MeasureHighPassGrainStd(gsImgMin, gsRoi, false).sigmaY;
+				const double hfFull = MeasureHighPassGrainStd(gsImgFull, gsRoi, false).sigmaY;
+				const double hfGateOff = MeasureHighPassGrainStd(gsImgGateOff, gsRoi, false).sigmaY;
+				Assert::IsTrue(hfOff > 0.0 && hfMin > hfOff && hfFull > hfOff && hfGateOff > hfOff,
+					SweepWide("Live grain_separation must strictly increase persistent HF Laplacian energy vs off on gsRoi "
+						"(off=" + std::to_string(hfOff) + ", min=" + std::to_string(hfMin) +
+						", full=" + std::to_string(hfFull) + ", gateOff=" + std::to_string(hfGateOff) + ")").c_str());
 				Assert::IsTrue(MeasureMeanLuma10(gsImgFull, gsRoi, false) > 100.0,
 					L"Live grain_separation: full output must stay finite and non-collapsed");
 			}

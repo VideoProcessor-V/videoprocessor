@@ -107,6 +107,89 @@ namespace VideoProcessorTest
 				const std::string rawMethods = SettingsTestSupport::ReadFile(
 					SettingsTestSupport::RepoRoot() + "src\\VP-V\\modules\\control\\diagnostics\\StatusMethods.inl");
 				Assert::IsFalse(rawMethods.empty(), L"StatusMethods.inl must be readable");
+				auto isIdentChar = [](char c) -> bool {
+					return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+						(c >= '0' && c <= '9') || c == '_';
+				};
+				auto isRawStringStart = [&](const std::string& src, size_t i) -> bool {
+					if (src[i] != 'R' || i + 1 >= src.size() || src[i + 1] != '"')
+						return false;
+					if (i == 0 || !isIdentChar(src[i - 1]))
+						return true;
+					if (src[i - 1] == 'L' || src[i - 1] == 'u' || src[i - 1] == 'U')
+						return i == 1 || !isIdentChar(src[i - 2]);
+					if (i >= 2 && src[i - 2] == 'u' && src[i - 1] == '8')
+						return i == 2 || !isIdentChar(src[i - 3]);
+					return false;
+				};
+				auto skipQuotedLiteral = [&](const std::string& src, size_t i) -> size_t {
+					const char ch = src[i];
+					if (isRawStringStart(src, i))
+					{
+						// Raw string literal [L|u|U|u8]R"delim(...)delim"
+						const size_t openParen = src.find('(', i + 2);
+						if (openParen != std::string::npos)
+						{
+							const std::string rawDelim = src.substr(i + 2, openParen - (i + 2));
+							bool validDelim = rawDelim.size() <= size_t(16);
+							for (char dc : rawDelim)
+							{
+								if (dc == ' ' || dc == '\t' || dc == '\r' || dc == '\n' ||
+									dc == '\v' || dc == '\f' || dc == '\\' || dc == ')')
+								{
+									validDelim = false;
+									break;
+								}
+							}
+							if (validDelim)
+							{
+								const std::string closeDelim = ")" + rawDelim + "\"";
+								const size_t closePos = src.find(closeDelim, openParen + 1);
+								if (closePos != std::string::npos)
+									return closePos + closeDelim.size() - 1;
+							}
+						}
+					}
+					if (ch == '"' || ch == '\'')
+					{
+						const char quote = ch;
+						for (size_t j = i + 1; j < src.size(); ++j)
+						{
+							if (src[j] == '\\' && j + 1 < src.size())
+								++j;
+							else if (src[j] == quote)
+								return j;
+						}
+						return src.size() - 1;
+					}
+					return std::string::npos;
+				};
+				auto countCallOutsideLiterals = [&](const std::string& src, const char* callee) -> size_t {
+					const size_t calleeLen = std::strlen(callee);
+					size_t count = 0;
+					for (size_t i = 0; i < src.size(); ++i)
+					{
+						const size_t litEnd = skipQuotedLiteral(src, i);
+						if (litEnd != std::string::npos)
+						{
+							i = litEnd;
+							continue;
+						}
+						if ((i == 0 || !isIdentChar(src[i - 1])) &&
+							src.compare(i, calleeLen, callee) == 0)
+						{
+							size_t pos = i + calleeLen;
+							while (pos < src.size() && src[pos] == ' ')
+								++pos;
+							if (pos < src.size() && src[pos] == '(')
+							{
+								++count;
+								i = pos;
+							}
+						}
+					}
+					return count;
+				};
 				std::string stripped;
 				stripped.reserve(rawMethods.size());
 				auto pushSpace = [&]() {
@@ -115,38 +198,14 @@ namespace VideoProcessorTest
 				};
 				for (size_t i = 0; i < rawMethods.size(); ++i)
 				{
-					const char ch = rawMethods[i];
-					if (ch == 'R' && i + 1 < rawMethods.size() && rawMethods[i + 1] == '"')
+					const size_t litEnd = skipQuotedLiteral(rawMethods, i);
+					if (litEnd != std::string::npos)
 					{
-						// Raw string literal R"delim(...)delim"
-						const size_t openParen = rawMethods.find('(', i + 2);
-						if (openParen != std::string::npos)
-						{
-							const std::string delim = ")" + rawMethods.substr(i + 2, openParen - (i + 2)) + "\"";
-							const size_t closePos = rawMethods.find(delim, openParen + 1);
-							if (closePos != std::string::npos)
-							{
-								const size_t endIdx = closePos + delim.size();
-								stripped.append(rawMethods, i, endIdx - i);
-								i = endIdx - 1;
-								continue;
-							}
-						}
-					}
-					if (ch == '"' || ch == '\'')
-					{
-						const char quote = ch;
-						stripped.push_back(quote);
-						for (++i; i < rawMethods.size(); ++i)
-						{
-							stripped.push_back(rawMethods[i]);
-							if (rawMethods[i] == '\\' && i + 1 < rawMethods.size())
-								stripped.push_back(rawMethods[++i]);
-							else if (rawMethods[i] == quote)
-								break;
-						}
+						stripped.append(rawMethods, i, litEnd - i + 1);
+						i = litEnd;
 						continue;
 					}
+					const char ch = rawMethods[i];
 					if (i + 1 < rawMethods.size() && ch == '/' && rawMethods[i + 1] == '/')
 					{
 						while (i < rawMethods.size() && rawMethods[i] != '\n') ++i;
@@ -165,41 +224,20 @@ namespace VideoProcessorTest
 					if (!ws) stripped.push_back(ch);
 					else pushSpace();
 				}
-				auto findMatchingBrace = [](const std::string& src, size_t openBrace) -> size_t {
+				auto findMatchingBrace = [&](const std::string& src, size_t openBrace) -> size_t {
 					if (openBrace == std::string::npos || openBrace >= src.size() || src[openBrace] != '{')
 						return std::string::npos;
 					int depth = 0;
 					for (size_t i = openBrace; i < src.size(); ++i)
 					{
-						const char ch = src[i];
-						if (ch == 'R' && i + 1 < src.size() && src[i + 1] == '"')
+						const size_t litEnd = skipQuotedLiteral(src, i);
+						if (litEnd != std::string::npos)
 						{
-							const size_t openParen = src.find('(', i + 2);
-							if (openParen != std::string::npos)
-							{
-								const std::string delim = ")" + src.substr(i + 2, openParen - (i + 2)) + "\"";
-								const size_t closePos = src.find(delim, openParen + 1);
-								if (closePos != std::string::npos)
-								{
-									i = closePos + delim.size() - 1;
-									continue;
-								}
-							}
-						}
-						if (ch == '"' || ch == '\'')
-						{
-							const char quote = ch;
-							for (++i; i < src.size(); ++i)
-							{
-								if (src[i] == '\\' && i + 1 < src.size())
-									++i;
-								else if (src[i] == quote)
-									break;
-							}
+							i = litEnd;
 							continue;
 						}
-						if (ch == '{') ++depth;
-						else if (ch == '}' && --depth == 0) return i;
+						if (src[i] == '{') ++depth;
+						else if (src[i] == '}' && --depth == 0) return i;
 					}
 					return std::string::npos;
 				};
@@ -264,10 +302,14 @@ namespace VideoProcessorTest
 				Assert::IsTrue(blockEnd != std::string::npos && blockEnd > gatePos,
 					L"GetModuleStatus OriginalPathway guard block must close");
 				const std::string guardedBlock = methodBody.substr(gatePos, blockEnd - gatePos + 1);
+				const size_t appearanceInGuarded = countCallOutsideLiterals(guardedBlock, "lines.appearance.Set");
+				const size_t btbWtwInGuarded = countCallOutsideLiterals(guardedBlock, "lines.btbWtw.Set");
+				const size_t btbWtwInMethod = countCallOutsideLiterals(methodBody, "lines.btbWtw.Set");
 				Assert::IsTrue(
-					guardedBlock.find("lines.appearance.Set(") != std::string::npos &&
-					guardedBlock.find("lines.btbWtw.Set(") != std::string::npos,
+					appearanceInGuarded > 0 && btbWtwInGuarded > 0,
 					L"GetModuleStatus must gate lines.btbWtw on !originalPath matching lines.appearance");
+				Assert::AreEqual(btbWtwInGuarded, btbWtwInMethod,
+					L"GetModuleStatus must not call lines.btbWtw.Set( outside the !originalPath guarded block");
 
 				// Negative controls: without the !OriginalPathway() gate, a paused switch leaks stale VP-V text
 				// and a cold Original start leaks an empty btb_wtw= wire entry.

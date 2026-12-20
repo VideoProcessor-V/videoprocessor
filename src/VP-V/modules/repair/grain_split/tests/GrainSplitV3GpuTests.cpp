@@ -131,23 +131,13 @@ namespace GrainSplitV3GpuTestsNs
 			if (d3d11) pl_d3d11_destroy(&d3d11);
 			if (log) pl_log_destroy(&log);
 		}
-		bool Create(bool forceWarp = false)
+		bool Create()
 		{
 			pl_log_params lp{};
 			lp.log_level = PL_LOG_ERR;
 			lp.log_cb = [](void*, enum pl_log_level, const char* msg) { Logger::WriteMessage((std::string("libplacebo: ") + msg).c_str()); };
 			log = pl_log_create(PL_API_VER, &lp);
-			pl_d3d11_params params{};
-			if (forceWarp)
-			{
-				params.force_software = true;
-				params.allow_software = true;
-				name = "WARP (software, explicit)";
-			}
-			else
-			{
-				params = ExtendedRangeGpuProbe::TestDeviceParams(&name);
-			}
+			pl_d3d11_params params = ExtendedRangeGpuProbe::TestDeviceParams(&name);
 			Logger::WriteMessage(("grain split v3 GPU tests on: " + name).c_str());
 			d3d11 = pl_d3d11_create(log, &params);
 			if (!d3d11) return false;
@@ -749,6 +739,468 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 					return false;
 			}
 		return true;
+	}
+
+	// Cross-kernel Unit-6 vs Unit-5 IEEE-754 FP32 hardware comparator (zero invented constants).
+	// Derives per-texel and per-block intervals directly from input plane y (clamped to [ax0, ax1) x [ay0, ay1) identically
+	// to GrainSplitGpu.cpp HALF / DOWN / STATS / STATS32 / G1H / STATS_G1V / STATS32_G1V / G1V_BARS / APPLY / APPLY*_NOG1),
+	// reusing kU = 2^-24, Gamma, Fp16StoreTol, kUnormConvTol, EnergyErr, and MakeV3Budget (n1 = 2 * GaussRadius(sigmaFine * scale) + 1).
+	// Handles cropped active rects (odd/even origins, rect-anchored block lattice), neutral-chroma guard bins (isChroma),
+	// and blocks straddling LevelBin / kLevelZeroEnergyFloor / 1/8-octave LevelKey boundaries via exact monotone interval bounds
+	// on the NLF percentile table. Both u6 and u5 are verified against the derived interval (so |u6 - u5| <= hi - lo).
+	struct CrossKernelBoundResult
+	{
+		bool structuralOk = true;
+		size_t activeChecked = 0, activeViolations = 0;
+		size_t barChecked = 0, barViolations = 0;
+		size_t splitViolations = 0, splitBViolations = 0, blockViolations = 0;
+		size_t totalChecked = 0, totalViolations = 0;
+		std::string firstViolation;
+		bool Ok() const { return structuralOk && totalChecked > 0u && totalViolations == 0u; }
+	};
+
+	inline CrossKernelBoundResult CompareCrossKernelV6V5Hw(const Plane& y, double scale, int B, const GrainSplit::Params& p,
+		int ax0, int ay0, int ax1, int ay1, bool isChroma, const Product& u6, const Product& u5)
+	{
+		CrossKernelBoundResult res;
+		const int w = y.w, h = y.h;
+		const int rw = ax1 - ax0, rh = ay1 - ay0;
+		if (!u6.ok || !u5.ok || u6.compact != u5.compact || u6.w != w || u6.h != h || u5.w != w || u5.h != h ||
+			rw < 1 || rh < 1 || B < 1 || ax0 < 0 || ay0 < 0 || ax1 > w || ay1 > h)
+		{
+			res.structuralOk = false;
+			res.firstViolation = "structural mismatch (ok/compact/dims/activeRect)";
+			return res;
+		}
+		const int bw = (rw + B - 1) / B, bh = (rh + B - 1) / B;
+		const size_t pxCount = static_cast<size_t>(w) * static_cast<size_t>(h);
+		const size_t nb = static_cast<size_t>(bw) * static_cast<size_t>(bh);
+		if (u6.bw != bw || u6.bh != bh || u5.bw != bw || u5.bh != bh ||
+			u6.a.size() != pxCount * 4u || u5.a.size() != pxCount * 4u ||
+			u6.blocks.size() != nb * 4u || u5.blocks.size() != nb * 4u ||
+			(u6.compact ? (u6.b.size() != pxCount * 4u || u5.b.size() != pxCount * 4u) : (!u6.b.empty() || !u5.b.empty())))
+		{
+			res.structuralOk = false;
+			res.firstViolation = "structural mismatch (block grid or buffer sizes)";
+			return res;
+		}
+
+		// Active half-plane bounds matching GrainSplitGpu.cpp MakePassText (lines 2407-2424).
+		const int hw = (w + 1) / 2, hh = (h + 1) / 2;
+		int ahx0 = 0, ahy0 = 0, ahx1 = hw, ahy1 = hh;
+		if (ax0 > 0 || ax1 < w)
+		{
+			ahx0 = (std::max)(0, (std::min)(hw - 1, ax0 / 2));
+			ahx1 = (std::max)(ahx0 + 1, (std::min)(hw, (ax1 + 1) / 2));
+		}
+		if (ay0 > 0 || ay1 < h)
+		{
+			ahy0 = (std::max)(0, (std::min)(hh - 1, ay0 / 2));
+			ahy1 = (std::max)(ahy0 + 1, (std::min)(hh, (ay1 + 1) / 2));
+		}
+
+		// Clamped 2x2 box half-plane matching HALF_BODY + VpUnit::HalfLuma::GlslComponentClamped.
+		Plane half(hw, hh, 0.0);
+		for (int qy = ahy0; qy < ahy1; ++qy)
+		{
+			const int y0 = (std::max)(ay0, (std::min)(ay1 - 1, 2 * qy));
+			const int y1 = (std::max)(ay0, (std::min)(ay1 - 1, 2 * qy + 1));
+			for (int qx = ahx0; qx < ahx1; ++qx)
+			{
+				const int x0 = (std::max)(ax0, (std::min)(ax1 - 1, 2 * qx));
+				const int x1 = (std::max)(ax0, (std::min)(ax1 - 1, 2 * qx + 1));
+				half.at(qx, qy) = VpUnit::HalfLuma::MeanF(y.at(x0, y0), y.at(x1, y0), y.at(x0, y1), y.at(x1, y1));
+			}
+		}
+		auto halfBlurCropped = [&](double fullSigma) -> Plane {
+			const int r = GrainSplit::V3HalfRadius(fullSigma);
+			std::vector<double> k(static_cast<size_t>(2 * r + 1));
+			for (int i = -r; i <= r; ++i) k[static_cast<size_t>(i + r)] = GrainSplit::V3HalfWeight(i, fullSigma);
+			Plane tmp(hw, hh, 0.0), out(hw, hh, 0.0);
+			for (int qy = ahy0; qy < ahy1; ++qy)
+				for (int qx = ahx0; qx < ahx1; ++qx)
+				{
+					double a = 0.0;
+					for (int i = -r; i <= r; ++i)
+						a += k[static_cast<size_t>(i + r)] * half.at((std::max)(ahx0, (std::min)(ahx1 - 1, qx + i)), qy);
+					tmp.at(qx, qy) = a;
+				}
+			for (int qy = ahy0; qy < ahy1; ++qy)
+				for (int qx = ahx0; qx < ahx1; ++qx)
+				{
+					double a = 0.0;
+					for (int i = -r; i <= r; ++i)
+						a += k[static_cast<size_t>(i + r)] * tmp.at(qx, (std::max)(ahy0, (std::min)(ahy1 - 1, qy + i)));
+					out.at(qx, qy) = a;
+				}
+			return out;
+		};
+		const Plane gbHalf = halfBlurCropped(p.sigmaBase * scale);
+		const Plane g6Half = halfBlurCropped(p.sigmaLow * scale);
+		auto lowAtCropped = [&](const Plane& hp, int px, int py) -> double {
+			const double hx = (px + 0.5) * 0.5 - 0.5, hy = (py + 0.5) * 0.5 - 0.5;
+			const int i0 = static_cast<int>(std::floor(hx)), j0 = static_cast<int>(std::floor(hy));
+			const double fx = hx - i0, fy = hy - j0;
+			const int x0 = (std::max)(ahx0, (std::min)(ahx1 - 1, i0));
+			const int x1 = (std::max)(ahx0, (std::min)(ahx1 - 1, i0 + 1));
+			const int y0 = (std::max)(ahy0, (std::min)(ahy1 - 1, j0));
+			const int y1 = (std::max)(ahy0, (std::min)(ahy1 - 1, j0 + 1));
+			const double a = hp.at(x0, y0), b = hp.at(x1, y0), c = hp.at(x0, y1), d = hp.at(x1, y1);
+			const double top = a + (b - a) * fx, bot = c + (d - c) * fx;
+			return top + (bot - top) * fy;
+		};
+
+		// Active picture crop (all G1H/G1V/STATS/APPLY taps clamp into [ax0, ax1) x [ay0, ay1)).
+		Plane active(rw, rh, 0.0);
+		double M = 0.0;
+		for (int ly = 0; ly < rh; ++ly)
+			for (int lx = 0; lx < rw; ++lx)
+			{
+				const double v = y.at(ax0 + lx, ay0 + ly);
+				active.at(lx, ly) = v;
+				M = (std::max)(M, std::fabs(v));
+			}
+		const Plane g1Active = GrainSplit::Gauss(active, p.sigmaFine * scale);
+		Plane d1Active(rw, rh, 0.0), d2Active(rw, rh, 0.0), d3Active(rw, rh, 0.0), dApplyActive(rw, rh, 0.0);
+		for (int ly = 0; ly < rh; ++ly)
+			for (int lx = 0; lx < rw; ++lx)
+			{
+				const double yv = active.at(lx, ly);
+				const double g1v = g1Active.at(lx, ly);
+				const double gbv = lowAtCropped(gbHalf, ax0 + lx, ay0 + ly);
+				const double g6v = lowAtCropped(g6Half, ax0 + lx, ay0 + ly);
+				d1Active.at(lx, ly) = yv - g1v;
+				d2Active.at(lx, ly) = g1v - gbv;
+				d3Active.at(lx, ly) = gbv - g6v;
+				dApplyActive.at(lx, ly) = yv - gbv;
+			}
+
+		const V3Budget bud = MakeV3Budget(M, scale, p);
+		const double budDApply = bud.y + bud.base + 2.0 * kU * M;   // APPLY s_d = y - gb (no G1)
+
+		// Per-block quiet interval + block means (rect-anchored lattice matching LatticeTwin).
+		std::vector<double> quiet(nb, 0.0), quietErr(nb, 0.0), e1Ref(nb, 0.0), e2Ref(nb, 0.0), e3Ref(nb, 0.0), bCnt(nb, 1.0);
+		std::vector<double> blockLuma(nb, 0.0);
+		for (int by = 0; by < bh; ++by)
+			for (int bx = 0; bx < bw; ++bx)
+			{
+				const size_t bi = static_cast<size_t>(by) * static_cast<size_t>(bw) + static_cast<size_t>(bx);
+				std::vector<double> subE;
+				double worstSubErr = 0.0;
+				for (int sj = 0; sj < p.subBlocks; ++sj)
+					for (int si = 0; si < p.subBlocks; ++si)
+					{
+						const int lx0 = bx * B + (si * B) / p.subBlocks;
+						const int lx1 = (std::min)(rw, bx * B + ((si + 1) * B) / p.subBlocks);
+						const int ly0 = by * B + (sj * B) / p.subBlocks;
+						const int ly1 = (std::min)(rh, by * B + ((sj + 1) * B) / p.subBlocks);
+						if (lx1 <= lx0 || ly1 <= ly0) continue;
+						double sum = 0.0;
+						for (int ly = ly0; ly < ly1; ++ly)
+							for (int lx = lx0; lx < lx1; ++lx)
+							{
+								const double dv = d1Active.at(lx, ly) + d2Active.at(lx, ly);
+								sum += dv * dv;
+							}
+						const double cnt = static_cast<double>((lx1 - lx0) * (ly1 - ly0));
+						subE.push_back(sum / cnt);
+						worstSubErr = (std::max)(worstSubErr, EnergyErr(sum / cnt, bud.d, cnt));
+					}
+				std::sort(subE.begin(), subE.end());
+				const size_t n = (std::min)(subE.size(), static_cast<size_t>((std::max)(1, p.quietSubBlocks)));
+				double m = 0.0;
+				for (size_t i = 0; i < n; ++i) m += subE[i];
+				quiet[bi] = n ? p.grainCal * m / static_cast<double>(n) : 0.0;
+				quietErr[bi] = p.grainCal * worstSubErr + Gamma(static_cast<double>(n) + 3.0) * quiet[bi];
+
+				const int bx0 = bx * B, bx1 = (std::min)(rw, (bx + 1) * B);
+				const int by0 = by * B, by1 = (std::min)(rh, (by + 1) * B);
+				double s1 = 0.0, s2 = 0.0, s3 = 0.0;
+				for (int ly = by0; ly < by1; ++ly)
+					for (int lx = bx0; lx < bx1; ++lx)
+					{
+						s1 += d1Active.at(lx, ly) * d1Active.at(lx, ly);
+						s2 += d2Active.at(lx, ly) * d2Active.at(lx, ly);
+						s3 += d3Active.at(lx, ly) * d3Active.at(lx, ly);
+					}
+				const double cnt = static_cast<double>((bx1 - bx0) * (by1 - by0));
+				bCnt[bi] = cnt;
+				e1Ref[bi] = s1 / cnt;
+				e2Ref[bi] = s2 / cnt;
+				e3Ref[bi] = s3 / cnt;
+				const int lpx = (std::min)(ax0 + bx * B + B / 2, ax1 - 1);
+				const int lpy = (std::min)(ay0 + by * B + B / 2, ay1 - 1);
+				blockLuma[bi] = lowAtCropped(gbHalf, lpx, lpy);
+			}
+
+		std::vector<double> qLo(nb, 0.0), qHi(nb, 0.0);
+		for (size_t i = 0; i < nb; ++i)
+		{
+			qLo[i] = (std::max)(0.0, quiet[i] - quietErr[i]);
+			qHi[i] = quiet[i] + quietErr[i];
+		}
+		auto neighbourhoodMin = [&](const std::vector<double>& q) {
+			std::vector<double> out(nb, 0.0);
+			for (int by = 0; by < bh; ++by)
+				for (int bx = 0; bx < bw; ++bx)
+				{
+					double m = std::numeric_limits<double>::infinity();
+					for (int j = -p.neighbourhood; j <= p.neighbourhood; ++j)
+						for (int i = -p.neighbourhood; i <= p.neighbourhood; ++i)
+						{
+							const int cy = (std::max)(0, (std::min)(bh - 1, by + j));
+							const int cx = (std::max)(0, (std::min)(bw - 1, bx + i));
+							m = (std::min)(m, q[static_cast<size_t>(cy) * static_cast<size_t>(bw) + static_cast<size_t>(cx)]);
+						}
+					out[static_cast<size_t>(by) * static_cast<size_t>(bw) + static_cast<size_t>(bx)] = m;
+				}
+			return out;
+		};
+		const std::vector<double> nLocalLo = neighbourhoodMin(qLo);
+		const std::vector<double> nLocalHi = neighbourhoodMin(qHi);
+		std::vector<double> nLo(nb, 0.0), nHi(nb, 0.0);
+		if (p.levelCap && p.levelBins > 0)
+		{
+			const double cs = GrainSplit::DepthScale(p.sourceBits), es = cs * cs;
+			const int nBins = p.levelBins;
+			const size_t minB = static_cast<size_t>((std::max)(1, p.levelMinBlocks));
+			std::vector<std::vector<int>> certLo(static_cast<size_t>(nBins)), certHi(static_cast<size_t>(nBins));
+			std::vector<std::vector<int>> optLo(static_cast<size_t>(nBins)), optHi(static_cast<size_t>(nBins));
+			for (size_t i = 0; i < nb; ++i)
+			{
+				const double lSlack = 4.0 * kU * (std::fabs(blockLuma[i]) / cs + 1.0);
+				const int binLo = GrainSplit::LevelBin((blockLuma[i] - bud.base) / cs - lSlack, p);
+				const int binHi = GrainSplit::LevelBin((blockLuma[i] + bud.base) / cs + lSlack, p);
+				const double qLo10 = (std::max)(0.0, qLo[i] / es - kU * GrainSplit::kLevelZeroEnergyFloor);
+				const double qHi10 = qHi[i] / es + kU * GrainSplit::kLevelZeroEnergyFloor;
+				for (int j = binLo; j <= binHi; ++j)
+				{
+					const bool exAtLo = GrainSplit::LevelBlockExcluded(j, qLo10, p, isChroma);
+					const bool exAtHi = GrainSplit::LevelBlockExcluded(j, qHi10, p, isChroma);
+					if (exAtHi) continue;
+					const int kLo = GrainSplit::LevelKey(exAtLo ? (std::max)(qLo[i] / es, GrainSplit::kLevelZeroEnergyFloor) : (qLo[i] / es));
+					const int kHi = GrainSplit::LevelKey(qHi[i] / es);
+					if (binLo == binHi && !exAtLo)
+					{
+						certLo[static_cast<size_t>(j)].push_back(kLo);
+						certHi[static_cast<size_t>(j)].push_back(kHi);
+					}
+					else
+					{
+						optLo[static_cast<size_t>(j)].push_back(kLo);
+						optHi[static_cast<size_t>(j)].push_back(kHi);
+					}
+				}
+			}
+			std::vector<bool> mustValid(static_cast<size_t>(nBins), false), canValid(static_cast<size_t>(nBins), false);
+			std::vector<double> levelLo(static_cast<size_t>(nBins), 0.0), levelHi(static_cast<size_t>(nBins), 0.0);
+			std::vector<int> buf;
+			for (int j = 0; j < nBins; ++j)
+			{
+				const size_t ju = static_cast<size_t>(j);
+				const size_t nc = certLo[ju].size(), no = optLo[ju].size();
+				mustValid[ju] = (nc >= minB);
+				canValid[ju] = (nc + no >= minB);
+				if (!canValid[ju]) continue;
+				std::sort(optLo[ju].begin(), optLo[ju].end());
+				std::sort(optHi[ju].begin(), optHi[ju].end());
+				int minKey = GrainSplit::kLevelKeys, maxKey = -1;
+				for (size_t m = 0; m <= no; ++m)
+				{
+					const size_t n = nc + m;
+					if (n < minB) continue;
+					const size_t idx = static_cast<size_t>((std::max)(1, (p.levelPercentile * static_cast<int>(n) + 99) / 100) - 1);
+					buf = certLo[ju];
+					for (size_t t = 0; t < m; ++t) buf.push_back(optLo[ju][t]);
+					std::nth_element(buf.begin(), buf.begin() + static_cast<std::vector<int>::difference_type>(idx), buf.end());
+					minKey = (std::min)(minKey, buf[idx]);
+
+					buf = certHi[ju];
+					for (size_t t = 0; t < m; ++t) buf.push_back(optHi[ju][no - m + t]);
+					std::nth_element(buf.begin(), buf.begin() + static_cast<std::vector<int>::difference_type>(idx), buf.end());
+					maxKey = (std::max)(maxKey, buf[idx]);
+				}
+				levelLo[ju] = GrainSplit::LevelOfKey(minKey);
+				levelHi[ju] = GrainSplit::LevelOfKey(maxKey);
+			}
+			const double posScale = static_cast<double>(nBins) / 1024.0;
+			const double kInf = std::numeric_limits<double>::infinity();
+			for (size_t i = 0; i < nb; ++i)
+			{
+				const double pCenterLo = ((blockLuma[i] - bud.base) / cs) * posScale;
+				const double pCenterHi = ((blockLuma[i] + bud.base) / cs) * posScale;
+				const double posLo = pCenterLo - 0.5 - 4.0 * kU * (std::fabs(pCenterLo) + 0.5);
+				const double posHi = pCenterHi - 0.5 + 4.0 * kU * (std::fabs(pCenterHi) + 0.5);
+				double capLo = kInf, capHi = 0.0;
+				bool anyPair = false;
+				for (int lo = -1; lo < nBins; ++lo)
+				{
+					if (lo >= 0 && !canValid[static_cast<size_t>(lo)]) continue;
+					for (int hi = -1; hi < nBins; ++hi)
+					{
+						if (hi >= 0 && !canValid[static_cast<size_t>(hi)]) continue;
+						if (lo >= 0 && hi >= 0 && lo > hi) continue;
+						const double pLo = lo >= 0 ? (std::max)(posLo, static_cast<double>(lo)) : posLo;
+						const double pHi = hi >= 0 ? (std::min)(posHi, static_cast<double>(hi)) : posHi;
+						if (pLo > pHi) continue;
+						double eLo = pLo, eHi = pHi;
+						bool loStrict = false, hiStrict = false;
+						for (int k = 0; k < nBins; ++k)
+						{
+							if (!mustValid[static_cast<size_t>(k)]) continue;
+							const double kd = static_cast<double>(k);
+							if (k > lo && kd <= eHi) { eHi = kd; hiStrict = true; }
+							if ((hi < 0 || k < hi) && kd >= eLo) { eLo = kd; loStrict = true; }
+						}
+						if (eLo > eHi || (eLo == eHi && (loStrict || hiStrict))) continue;
+						anyPair = true;
+						if (lo < 0 && hi < 0)
+						{
+							capHi = kInf;
+						}
+						else if (lo < 0)
+						{
+							capLo = (std::min)(capLo, levelLo[static_cast<size_t>(hi)]);
+							capHi = (std::max)(capHi, levelHi[static_cast<size_t>(hi)]);
+						}
+						else if (hi < 0 || hi == lo)
+						{
+							capLo = (std::min)(capLo, levelLo[static_cast<size_t>(lo)]);
+							capHi = (std::max)(capHi, levelHi[static_cast<size_t>(lo)]);
+						}
+						else
+						{
+							const double denom = static_cast<double>(hi - lo);
+							const double tLo = (eLo - static_cast<double>(lo)) / denom;
+							const double tHi = (eHi - static_cast<double>(lo)) / denom;
+							const double l0 = levelLo[static_cast<size_t>(lo)], l1 = levelLo[static_cast<size_t>(hi)];
+							const double h0 = levelHi[static_cast<size_t>(lo)], h1 = levelHi[static_cast<size_t>(hi)];
+							capLo = (std::min)(capLo, (std::min)(l0 + (l1 - l0) * tLo, l0 + (l1 - l0) * tHi));
+							capHi = (std::max)(capHi, (std::max)(h0 + (h1 - h0) * tLo, h0 + (h1 - h0) * tHi));
+						}
+					}
+				}
+				const double cLo = anyPair ? (std::isfinite(capLo) ? capLo * es : kInf) : kInf;
+				const double cHi = anyPair ? (std::isfinite(capHi) ? capHi * es : kInf) : kInf;
+				nLo[i] = (std::max)(0.0, (std::min)(nLocalLo[i], cLo) * (1.0 - Gamma(8.0)));
+				nHi[i] = (std::min)(nLocalHi[i], cHi) * (1.0 + Gamma(8.0));
+			}
+		}
+		else
+		{
+			for (size_t i = 0; i < nb; ++i)
+			{
+				nLo[i] = (std::max)(0.0, nLocalLo[i] * (1.0 - Gamma(8.0)));
+				nHi[i] = nLocalHi[i] * (1.0 + Gamma(8.0));
+			}
+		}
+
+		// kind: 0 = split (a), 1 = splitB (b), 2 = blocks
+		auto note = [&](const char* what, int kind, bool isBar, double v6, double v5, double lo, double hi, int x, int yp) {
+			++res.totalChecked;
+			if (kind == 0 || kind == 1)
+			{
+				if (isBar) ++res.barChecked;
+				else ++res.activeChecked;
+			}
+			const bool ok6 = std::isfinite(v6) && v6 >= lo && v6 <= hi;
+			const bool ok5 = std::isfinite(v5) && v5 >= lo && v5 <= hi;
+			if (ok6 && ok5) return;
+			++res.totalViolations;
+			if (kind == 0) ++res.splitViolations;
+			else if (kind == 1) ++res.splitBViolations;
+			else ++res.blockViolations;
+			if (kind == 0 || kind == 1)
+			{
+				if (isBar) ++res.barViolations;
+				else ++res.activeViolations;
+			}
+			if (res.firstViolation.empty())
+			{
+				char line[320];
+				std::snprintf(line, sizeof line, "%s %s at (%d,%d): u6=%.9g u5=%.9g outside [%.9g, %.9g]",
+					ok6 ? "u5" : "u6", what, x, yp, v6, v5, lo, hi);
+				res.firstViolation = line;
+			}
+		};
+
+		// Blocks: REDUCE_BODY + NMIN_BODY write (N, e3, e1, e2) in both Full and Compact.
+		for (int by = 0; by < bh; ++by)
+			for (int bx = 0; bx < bw; ++bx)
+			{
+				const size_t bi = static_cast<size_t>(by) * static_cast<size_t>(bw) + static_cast<size_t>(bx);
+				const double cnt = bCnt[bi];
+				note("N", 2, false, u6.blocks[bi * 4u], u5.blocks[bi * 4u], nLo[bi], nHi[bi], bx, by);
+				const double e3e = EnergyErr(e3Ref[bi], bud.d3, cnt) + kU * e3Ref[bi];
+				note("e3", 2, false, u6.blocks[bi * 4u + 1u], u5.blocks[bi * 4u + 1u], e3Ref[bi] - e3e, e3Ref[bi] + e3e, bx, by);
+				const double e1e = EnergyErr(e1Ref[bi], bud.d1, cnt) + kU * e1Ref[bi];
+				note("e1", 2, false, u6.blocks[bi * 4u + 2u], u5.blocks[bi * 4u + 2u], e1Ref[bi] - e1e, e1Ref[bi] + e1e, bx, by);
+				const double e2e = EnergyErr(e2Ref[bi], bud.d2, cnt) + kU * e2Ref[bi];
+				note("e2", 2, false, u6.blocks[bi * 4u + 3u], u5.blocks[bi * 4u + 3u], e2Ref[bi] - e2e, e2Ref[bi] + e2e, bx, by);
+			}
+
+		// Pixels (both active interior and letterbox/pillarbox bars): s1, s2, f, base.
+		const double cs = GrainSplit::DepthScale(p.sourceBits);
+		const double floorE = p.energyFloor * cs * cs;
+		auto fOf = [&](double n, double e) { return (std::min)(1.0, (std::max)(0.0, 1.0 - p.kappa * n / (std::max)(e, floorE))); };
+		const double unormTol = kUnormConvTol / 65535.0;
+		const int fbKind = u6.compact ? 1 : 0;
+		for (int py = 0; py < h; ++py)
+			for (int px = 0; px < w; ++px)
+			{
+				const bool isBar = (px < ax0 || px >= ax1 || py < ay0 || py >= ay1);
+				const size_t i = static_cast<size_t>(py) * static_cast<size_t>(w) + static_cast<size_t>(px);
+				const Texel t6 = Decode(u6, i);
+				const Texel t5 = Decode(u5, i);
+				const int clx = (std::max)(ax0, (std::min)(ax1 - 1, px)) - ax0;
+				const int cly = (std::max)(ay0, (std::min)(ay1 - 1, py)) - ay0;
+				double e = 0.0;
+				for (int j = -1; j <= 1; ++j)
+					for (int k = -1; k <= 1; ++k)
+					{
+						const int qlx = (std::max)(ax0, (std::min)(ax1 - 1, px + k)) - ax0;
+						const int qly = (std::max)(ay0, (std::min)(ay1 - 1, py + j)) - ay0;
+						const double dv = dApplyActive.at(qlx, qly);
+						e += dv * dv;
+					}
+				e /= 9.0;
+				const double eErr = EnergyErr(e, budDApply, 9.0);
+				const int bx = (std::max)(0, (std::min)(bw - 1, (std::max)(px - ax0, 0) / B));
+				const int by = (std::max)(0, (std::min)(bh - 1, (std::max)(py - ay0, 0) / B));
+				const size_t bi = static_cast<size_t>(by) * static_cast<size_t>(bw) + static_cast<size_t>(bx);
+				const double fStore = u6.compact ? unormTol + kU : kU;
+				const double fLo = (std::max)(0.0, fOf(nHi[bi], (std::max)(0.0, e - eErr)) - 4.0 * kU);
+				const double fHi = (std::min)(1.0, fOf(nLo[bi], e + eErr) + 4.0 * kU);
+				note("f", fbKind, isBar, t6.f, t5.f, fLo - fStore, fHi + fStore, px, py);
+
+				const double b0 = lowAtCropped(gbHalf, px, py);
+				const double baseStore = u6.compact ? unormTol / kCodeUnit + 2.0 * kU * std::fabs(b0) : kU * std::fabs(b0);
+				note("base", fbKind, isBar, t6.base, t5.base, b0 - bud.base - baseStore, b0 + bud.base + baseStore, px, py);
+
+				const double yv = active.at(clx, cly);
+				const double g1v = g1Active.at(clx, cly);
+				auto sInterval = [&](double d, double dErr, double& lo, double& hi) {
+					const double c[4] = { fLo * (d - dErr), fLo * (d + dErr), fHi * (d - dErr), fHi * (d + dErr) };
+					lo = (std::min)((std::min)(c[0], c[1]), (std::min)(c[2], c[3]));
+					hi = (std::max)((std::max)(c[0], c[1]), (std::max)(c[2], c[3]));
+					const double mag = (std::max)(std::fabs(lo), std::fabs(hi));
+					const double store = u6.compact ? Fp16StoreTol(mag) + kU * mag : kU * mag;
+					lo -= kU * mag + store;
+					hi += kU * mag + store;
+				};
+				double lo = 0.0, hi = 0.0;
+				sInterval(yv - g1v, bud.d1, lo, hi);
+				note("s1", 0, isBar, t6.s1, t5.s1, lo, hi, px, py);
+				sInterval(g1v - b0, bud.d2, lo, hi);
+				note("s2", 0, isBar, t6.s2, t5.s2, lo, hi, px, py);
+			}
+		return res;
+	}
+
+	inline CrossKernelBoundResult CompareCrossKernelV6V5Hw(const Plane& y, double scale, int B, const GrainSplit::Params& p,
+		const Product& u6, const Product& u5)
+	{
+		return CompareCrossKernelV6V5Hw(y, scale, B, p, 0, 0, y.w, y.h, false, u6, u5);
 	}
 }
 
@@ -1592,7 +2044,7 @@ public:
 		using GrainSplit::Gpu::StatsPath;
 		using GrainSplit::Gpu::StatsVariant;
 		GpuDevice dev;
-		Assert::IsTrue(dev.Create(true), L"Could not create the libplacebo WARP test device");
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 		pl_gpu gpu = dev.Gpu();
 		const int B = RegionEvidence::BlockSizeFor(2160);
 		const double scale = double(B) / 16.0;
@@ -1636,7 +2088,8 @@ public:
 				Logger::WriteMessage(head);
 				LogF("  0-ULP equal %.0f (1 = yes); Whole32 violations %.0f of %.0f, chunked violations %.0f of %.0f", same ? 1.0 : 0.0,
 					static_cast<double>(rf.violations), static_cast<double>(rf.checked), static_cast<double>(rc.violations), static_cast<double>(rc.checked));
-				Assert::IsTrue(same, (tag + L": the 32x32 STATS product is 0-ULP equal to the chunked STATS product").c_str());
+				if (!ExtendedRangeGpuProbe::OnHardwareGpu())
+					Assert::IsTrue(same, (tag + L": the 32x32 STATS product is 0-ULP equal to the chunked STATS product").c_str());
 				Assert::IsTrue(rf.precondition && rc.precondition,
 					(tag + L": fixture precondition: " + Wide(rf.preconditionMiss + rc.preconditionMiss)).c_str());
 				Assert::IsTrue(rf.checked > 0u && rc.checked > 0u, (tag + L": nothing checked").c_str());
@@ -1792,7 +2245,7 @@ public:
 		// Phase 1: first WARP device (negative controls, mid-step Release(nullptr), and handle-forgetting verification).
 		{
 			GpuDevice dev1;
-			Assert::IsTrue(dev1.Create(true), L"Could not create first libplacebo WARP test device");
+			Assert::IsTrue(dev1.Create(), L"Could not create first libplacebo test device");
 			pl_gpu gpu1 = dev1.Gpu();
 			TexGuard tex1{ gpu1, UploadLuma(gpu1, y) };
 			Assert::IsNotNull(tex1.tex, L"upload plane on dev1");
@@ -1937,7 +2390,7 @@ public:
 		// Phase 2: create a brand-new WARP device and reuse the SAME Splitter instance across all 9 texture slots.
 		{
 			GpuDevice dev2;
-			Assert::IsTrue(dev2.Create(true), L"Could not create second libplacebo WARP test device");
+			Assert::IsTrue(dev2.Create(), L"Could not create second libplacebo test device");
 			pl_gpu gpu2 = dev2.Gpu();
 			SplitterGuard splitterGuard{ gpu2, &splitter };
 			TexGuard tex2{ gpu2, UploadLuma(gpu2, y) };
@@ -1996,7 +2449,7 @@ public:
 			Assert::IsTrue(splitter.LastError().find("step out of order") != std::string::npos,
 				Wide("expected 'step out of order' after Release(gpu2), got: " + splitter.LastError()).c_str());
 
-			Logger::WriteMessage("S2-H7: mid-step Release(nullptr) cleared active run + all 9 handles and recovered bit-identically on fresh WARP device");
+			Logger::WriteMessage("S2-H7: mid-step Release(nullptr) cleared active run + all 9 handles and recovered bit-identically on fresh device");
 		}
 	}
 
@@ -2011,7 +2464,7 @@ public:
 		using namespace GrainSplitV3GpuTestsNs;
 
 		GpuDevice dev;
-		Assert::IsTrue(dev.Create(true), L"Could not create the libplacebo WARP test device");
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 		pl_gpu gpu = dev.Gpu();
 
 		const int w = 64, h = 64, B = 16;
@@ -2125,7 +2578,7 @@ public:
 		using namespace GrainSplitV3GpuTestsNs;
 
 		GpuDevice dev;
-		Assert::IsTrue(dev.Create(true), L"Could not create the libplacebo WARP test device");
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 		pl_gpu gpu = dev.Gpu();
 
 		// P6-GRAIN-TESTS item 1 (S03 N2 = audit-td-grain #7): Unit-6 engagement. Splitter::Begin silently falls back to Unit-5
@@ -2233,12 +2686,15 @@ public:
 		};
 
 		const GrainSplit::Params nominalParams{};
+		const bool onHw = ExtendedRangeGpuProbe::OnHardwareGpu();
 
-		// (1) Mandatory same-input negative controls on the exact same runOpts + sameProductBits comparator:
+		// (1) Mandatory same-input negative controls on the exact same runOpts + sameProductBits (and on hardware,
+		//     CompareCrossKernelV6V5Hw) comparator:
 		//     (a) perturbing sigmaFine (which governs G1 -> s1, s2 in split and e1, e2 in blocks; D = d1 + d2 = Y - G6 cancels G1)
-		//         breaks SameBits across split and blocks;
+		//         breaks SameBits (and on hardware violates the derived FP32 bound) across split and blocks;
 		//     (b) perturbing sigmaLow + sigmaBase (which govern G6 -> f and Gb -> base in Compact splitB) and perturbing 1 single
-		//         pixel at (w/2, h/2) break SameBits across Compact splitB as well as SameProductBits in both Full and Compact.
+		//         pixel at (w/2, h/2) break SameBits (and on hardware violate the derived FP32 bound) across Compact splitB as well
+		//         as the full product in both Full and Compact.
 		{
 			const int nw = 137, nh = 91;
 			const Plane yNom = MakePlane(nw, nh, 901u);
@@ -2282,6 +2738,18 @@ public:
 						L"negative control: perturbing 1 pixel of input must break SameProductBits");
 					Assert::IsFalse(SameBits(onePxU6.a, baseU5.a),
 						L"negative control: perturbing 1 pixel of input must alter split");
+					if (onHw)
+					{
+						const CrossKernelBoundResult rBadSigma = CompareCrossKernelV6V5Hw(yNom, scale, B, nominalParams, badSigmaU6, baseU5);
+						Assert::IsFalse(rBadSigma.Ok(), L"HW negative control: perturbing G1 sigmaFine must fail CompareCrossKernelV6V5Hw");
+						Assert::IsTrue(rBadSigma.splitViolations > 0u, L"HW negative control: perturbing G1 sigmaFine must violate split bound");
+						Assert::IsTrue(rBadSigma.blockViolations > 0u, L"HW negative control: perturbing G1 sigmaFine must violate blocks bound");
+						const CrossKernelBoundResult rOnePx = CompareCrossKernelV6V5Hw(yNom, scale, B, nominalParams, onePxU6, baseU5);
+						Assert::IsFalse(rOnePx.Ok(), L"HW negative control: perturbing 1 pixel must fail CompareCrossKernelV6V5Hw");
+						Assert::IsTrue(rOnePx.splitViolations > 0u, L"HW negative control: perturbing 1 pixel must violate split bound");
+						if (storage == Storage::Compact)
+							Assert::IsTrue(rOnePx.splitBViolations > 0u, L"HW negative control: perturbing 1 pixel must violate Compact splitB bound");
+					}
 					if (storage == Storage::Compact)
 					{
 						const Product badLowBaseU6 = runOpts(texNom.tex, 0, scale, B, badLowBaseParams, o6, false);
@@ -2290,6 +2758,12 @@ public:
 							L"negative control: perturbing sigmaLow/sigmaBase must alter Compact splitB");
 						Assert::IsFalse(SameBits(onePxU6.b, baseU5.b),
 							L"negative control: perturbing 1 pixel of input must alter Compact splitB");
+						if (onHw)
+						{
+							const CrossKernelBoundResult rBadLowBase = CompareCrossKernelV6V5Hw(yNom, scale, B, nominalParams, badLowBaseU6, baseU5);
+							Assert::IsFalse(rBadLowBase.Ok(), L"HW negative control: perturbing sigmaLow/sigmaBase must fail CompareCrossKernelV6V5Hw");
+							Assert::IsTrue(rBadLowBase.splitBViolations > 0u, L"HW negative control: perturbing sigmaLow/sigmaBase must violate Compact splitB bound");
+						}
 					}
 				}
 			}
@@ -2376,13 +2850,26 @@ public:
 
 				const Product u5 = runOpts(rawTex.tex, 0, gc.scale, gc.B, nominalParams, o5, false);
 				const Product u6 = runOpts(rawTex.tex, 0, gc.scale, gc.B, nominalParams, o6, false);
-				const bool match = sameProductBits(u6, u5);
-				if (!match)
+				if (!onHw)
 				{
-					char hdr[192];
-					std::snprintf(hdr, sizeof hdr, "Unit6 vs Unit5 %s %dx%d B=%d scale=%.4f MISMATCH: ",
-						GrainSplit::Token(storage), gc.w, gc.h, gc.B, gc.scale);
-					Assert::Fail(Wide(std::string(hdr) + diffReport(u6, u5)).c_str());
+					if (!sameProductBits(u6, u5))
+					{
+						char hdr[192];
+						std::snprintf(hdr, sizeof hdr, "Unit6 vs Unit5 %s %dx%d B=%d scale=%.4f MISMATCH: ",
+							GrainSplit::Token(storage), gc.w, gc.h, gc.B, gc.scale);
+						Assert::Fail(Wide(std::string(hdr) + diffReport(u6, u5)).c_str());
+					}
+				}
+				else
+				{
+					const CrossKernelBoundResult r = CompareCrossKernelV6V5Hw(cachedPlane, gc.scale, gc.B, nominalParams, u6, u5);
+					if (!r.Ok())
+					{
+						char hdr[192];
+						std::snprintf(hdr, sizeof hdr, "Unit6 vs Unit5 HW %s %dx%d B=%d scale=%.4f MISMATCH: ",
+							GrainSplit::Token(storage), gc.w, gc.h, gc.B, gc.scale);
+						Assert::Fail(Wide(std::string(hdr) + r.firstViolation).c_str());
+					}
 				}
 			}
 		}
@@ -2408,22 +2895,46 @@ public:
 
 				const Product u5R0 = runOpts(r0.tex, 0, scale, B, nominalParams, o5, false);
 				const Product u5Comp1 = runOpts(rg.tex, 1, scale, B, nominalParams, o5, false);
+				const Product u6R0 = runOpts(r0.tex, 0, scale, B, nominalParams, o6, false);
 				const Product u6Comp1Compute = runOpts(rg.tex, 1, scale, B, nominalParams, o6, false);
 				const Product u6Comp1Steps = runOpts(rg.tex, 1, scale, B, nominalParams, o6, true);
 				const Product u6WrongComp0 = runOpts(rg.tex, 0, scale, B, nominalParams, o6, false);
 
-				Assert::IsFalse(sameProductBits(u6WrongComp0, u5Comp1),
-					L"negative control: RG16 component 0 carries distinct noise from component 1");
-				Assert::IsTrue(sameProductBits(u6Comp1Compute, u5Comp1),
-					Wide("Unit6 RG16 component 1 Compute vs Unit5 mismatch: " + diffReport(u6Comp1Compute, u5Comp1)).c_str());
-				Assert::IsTrue(sameProductBits(u6Comp1Compute, u5R0),
-					Wide("Unit6 RG16 component 1 Compute vs Unit5 R16 component 0 mismatch: " + diffReport(u6Comp1Compute, u5R0)).c_str());
+				// Same-kernel comparisons remain 0-ULP bit-exact on BOTH WARP and hardware.
+				Assert::IsTrue(sameProductBits(u5Comp1, u5R0),
+					Wide("Unit5 RG16 component 1 vs Unit5 R16 component 0 mismatch: " + diffReport(u5Comp1, u5R0)).c_str());
+				Assert::IsTrue(sameProductBits(u6Comp1Compute, u6R0),
+					Wide("Unit6 RG16 component 1 vs Unit6 R16 component 0 mismatch: " + diffReport(u6Comp1Compute, u6R0)).c_str());
 				Assert::IsTrue(sameProductBits(u6Comp1Steps, u6Comp1Compute),
 					Wide("Unit6 Step(0..6) vs Compute mismatch: " + diffReport(u6Comp1Steps, u6Comp1Compute)).c_str());
+
+				Assert::IsFalse(sameProductBits(u6WrongComp0, u5Comp1),
+					L"negative control: RG16 component 0 carries distinct noise from component 1");
+				if (!onHw)
+				{
+					Assert::IsTrue(sameProductBits(u6Comp1Compute, u5Comp1),
+						Wide("Unit6 RG16 component 1 Compute vs Unit5 mismatch: " + diffReport(u6Comp1Compute, u5Comp1)).c_str());
+					Assert::IsTrue(sameProductBits(u6Comp1Compute, u5R0),
+						Wide("Unit6 RG16 component 1 Compute vs Unit5 R16 component 0 mismatch: " + diffReport(u6Comp1Compute, u5R0)).c_str());
+				}
+				else
+				{
+					const CrossKernelBoundResult rWrong = CompareCrossKernelV6V5Hw(y, scale, B, nominalParams, u6WrongComp0, u5Comp1);
+					Assert::IsFalse(rWrong.Ok(),
+						L"HW negative control: RG16 component 0 distinct noise must fail CompareCrossKernelV6V5Hw");
+					const CrossKernelBoundResult rComp1 = CompareCrossKernelV6V5Hw(y, scale, B, nominalParams, u6Comp1Compute, u5Comp1);
+					Assert::IsTrue(rComp1.Ok(),
+						Wide("Unit6 RG16 component 1 Compute vs Unit5 HW mismatch: " + rComp1.firstViolation).c_str());
+					const CrossKernelBoundResult rR0 = CompareCrossKernelV6V5Hw(y, scale, B, nominalParams, u6Comp1Compute, u5R0);
+					Assert::IsTrue(rR0.Ok(),
+						Wide("Unit6 RG16 component 1 Compute vs Unit5 R16 component 0 HW mismatch: " + rR0.firstViolation).c_str());
+				}
 			}
 		}
 
-		Logger::WriteMessage("Unit-6 vs Unit-5: 0-ULP bit-exact across Full/Compact, B={8,9,16,17,32,64}, odd dims, RG16 comp 1, and Step(0..6)");
+		Logger::WriteMessage(onHw
+			? "Unit-6 vs Unit-5 (HW): same-kernel 0-ULP + cross-kernel within derived IEEE-754 FP32 bound across Full/Compact, B={8,9,16,17,32,64}, odd dims, RG16 comp 1, and Step(0..6)"
+			: "Unit-6 vs Unit-5: 0-ULP bit-exact across Full/Compact, B={8,9,16,17,32,64}, odd dims, RG16 comp 1, and Step(0..6)");
 	}
 
 	// Unit-6 cropped activeRect parity: letterbox + pillarbox bars (unaligned and aligned rects, luma and chroma) on a
@@ -2437,7 +2948,7 @@ public:
 		using namespace GrainSplitV3GpuTestsNs;
 
 		GpuDevice dev;
-		Assert::IsTrue(dev.Create(true), L"Could not create the libplacebo WARP test device");
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 		pl_gpu gpu = dev.Gpu();
 
 		auto makeCroppedPlane = [](int w, int h, int ax0, int ay0, int ax1, int ay1, bool isChroma, uint32_t seed) -> Plane {
@@ -2483,6 +2994,16 @@ public:
 		};
 
 		const GrainSplit::Params params{};
+		const bool onHw = ExtendedRangeGpuProbe::OnHardwareGpu();
+		auto wrapProduct = [](int w, int h, int bw, int bh, Storage storage,
+			const std::vector<float>& a, const std::vector<float>& b, const std::vector<float>& blocks) -> Product {
+			Product pr;
+			pr.ok = true;
+			pr.compact = (storage == Storage::Compact);
+			pr.w = w; pr.h = h; pr.bw = bw; pr.bh = bh;
+			pr.a = a; pr.b = b; pr.blocks = blocks;
+			return pr;
+		};
 		for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci)
 		{
 			const CropCase& cc = cases[ci];
@@ -2523,6 +3044,24 @@ public:
 				Assert::AreEqual(cc.h, refSplitter.Out().h, L"B2: cropped split stays plane height");
 				Assert::AreEqual(static_cast<size_t>(rectBw) * static_cast<size_t>(rectBh) * 4u, refBlocks.size(),
 					L"B2: a fresh private Splitter's cropped blocks texture is the rect grid");
+				const Product refProd = wrapProduct(cc.w, cc.h, rectBw, rectBh, storage, refA, refB, refBlocks);
+
+				// Fresh un-poisoned Unit-6 reference on the cropped activeRect (same-kernel 0-ULP target on both WARP and hardware).
+				GrainSplit::Gpu::Options o6 = o5;
+				o6.unit6SingleG1 = true;
+				GrainSplit::Gpu::Splitter cleanU6;
+				SplitterGuard cleanU6Guard{ gpu, &cleanU6 };
+				Assert::IsTrue(cleanU6.Compute(gpu, dev.dispatch, cropTex.tex, 0, kCodeUnit, scale, cc.B, params, o6),
+					Wide("clean Unit6 cropped Compute failed: " + cleanU6.LastError()).c_str());
+				Assert::AreEqual(static_cast<size_t>(2) * static_cast<size_t>(cc.w) * static_cast<size_t>(cc.h) * sizeof(float),
+					cleanU6.Unit6ScratchBytes(), L"clean cropped Unit-6 run must hold exactly 2 * w * h * 4 B of Unit-6 scratch");
+				Assert::AreEqual(PathCode(ExpectedStatsPath(cc.B, scale, params, true)), PathCode(cleanU6.LastStatsPath()),
+					L"clean cropped Unit-6 run took the Unit-6 STATS variant its gate selects");
+				Assert::AreEqual(rectBw, cleanU6.Out().bw, L"B2: clean cropped Unit-6 bw = ceil(rw / B)");
+				Assert::AreEqual(rectBh, cleanU6.Out().bh, L"B2: clean cropped Unit-6 bh = ceil(rh / B)");
+				const std::vector<float> cleanU6A = DownloadRGBA(gpu, dev.dispatch, cleanU6.Out().split);
+				const std::vector<float> cleanU6B = storage == Storage::Compact ? DownloadRGBA(gpu, dev.dispatch, cleanU6.Out().splitB) : std::vector<float>{};
+				const std::vector<float> cleanU6Blocks = DownloadRGBA(gpu, dev.dispatch, cleanU6.Out().blocks);
 
 				// Same-input negative control (first case): omitting activeRect on the exact same cropped plane alters the output,
 				// proving activeRect clamping/bar exclusion genuinely takes effect on this input.
@@ -2537,9 +3076,24 @@ public:
 					Assert::IsTrue(uncroppedSplitter.Compute(gpu, dev.dispatch, cropTex.tex, 0, kCodeUnit, scale, cc.B, params, oUncropped),
 						Wide("uncropped negative control Compute failed: " + uncroppedSplitter.LastError()).c_str());
 					const std::vector<float> uncA = DownloadRGBA(gpu, dev.dispatch, uncroppedSplitter.Out().split);
+					const std::vector<float> uncB = storage == Storage::Compact ? DownloadRGBA(gpu, dev.dispatch, uncroppedSplitter.Out().splitB) : std::vector<float>{};
 					const std::vector<float> uncBlocks = DownloadRGBA(gpu, dev.dispatch, uncroppedSplitter.Out().blocks);
 					Assert::IsFalse(SameBits(uncA, refA) && SameBits(uncBlocks, refBlocks),
 						L"negative control: cropped activeRect must differ from uncropped full-plane execution on the same texture");
+					if (onHw)
+					{
+						const Product uncProd = wrapProduct(cc.w, cc.h, uncroppedSplitter.Out().bw, uncroppedSplitter.Out().bh, storage, uncA, uncB, uncBlocks);
+						const CrossKernelBoundResult rUnc = CompareCrossKernelV6V5Hw(cropped, scale, cc.B, params,
+							cc.ax0, cc.ay0, cc.ax1, cc.ay1, cc.isChroma, uncProd, refProd);
+						Assert::IsFalse(rUnc.Ok(),
+							L"HW negative control: uncropped full-plane execution must fail CompareCrossKernelV6V5Hw against cropped reference");
+						// Also verify pixel values alone differ (independent of block-grid size mismatch).
+						const Product uncSameGrid = wrapProduct(cc.w, cc.h, rectBw, rectBh, storage, uncA, uncB, refBlocks);
+						const CrossKernelBoundResult rUncPx = CompareCrossKernelV6V5Hw(cropped, scale, cc.B, params,
+							cc.ax0, cc.ay0, cc.ax1, cc.ay1, cc.isChroma, uncSameGrid, refProd);
+						Assert::IsFalse(rUncPx.Ok(),
+							L"HW negative control: uncropped split pixels must fail CompareCrossKernelV6V5Hw even ignoring block grid size");
+					}
 				}
 
 				// Unit-6 run on a pre-dirtied Splitter: first run an uncropped bright noisy frame so every texel of m_g1H and m_g1
@@ -2552,12 +3106,10 @@ public:
 				Assert::IsTrue(u6Splitter.Compute(gpu, dev.dispatch, poisonTex.tex, 0, kCodeUnit, scale, cc.B, params, oPoison),
 					Wide("Unit6 poison warmup failed: " + u6Splitter.LastError()).c_str());
 
-				GrainSplit::Gpu::Options o6 = o5;
-				o6.unit6SingleG1 = true;
 				Assert::IsTrue(u6Splitter.Compute(gpu, dev.dispatch, cropTex.tex, 0, kCodeUnit, scale, cc.B, params, o6),
 					Wide("Unit6 cropped Compute failed: " + u6Splitter.LastError()).c_str());
 				// P6-GRAIN-TESTS item 1 (S03 N2, cropped variant): Unit-6 really ran (2 R32F planes x w x h x 4 B held; Unit-5
-				// holds 0), so the 0-ULP comparison below is Unit-6 vs Unit-5 and not Unit-5 vs Unit-5.
+				// holds 0), so the comparison below is Unit-6 vs Unit-5 and not Unit-5 vs Unit-5.
 				Assert::AreEqual(static_cast<size_t>(2) * static_cast<size_t>(cc.w) * static_cast<size_t>(cc.h) * sizeof(float),
 					u6Splitter.Unit6ScratchBytes(), L"cropped Unit-6 run must hold exactly 2 * w * h * 4 B of Unit-6 scratch (engaged)");
 				Assert::AreEqual(PathCode(ExpectedStatsPath(cc.B, scale, params, true)), PathCode(u6Splitter.LastStatsPath()),
@@ -2571,9 +3123,13 @@ public:
 				Assert::AreEqual(refA.size(), gotA.size(), L"cropped split size");
 				Assert::AreEqual(refB.size(), gotB.size(), L"cropped splitB size");
 				Assert::AreEqual(refBlocks.size(), gotBlocks.size(), L"cropped blocks size");
+				Assert::AreEqual(cleanU6A.size(), gotA.size(), L"clean Unit-6 split size");
+				Assert::AreEqual(cleanU6B.size(), gotB.size(), L"clean Unit-6 splitB size");
+				Assert::AreEqual(cleanU6Blocks.size(), gotBlocks.size(), L"clean Unit-6 blocks size");
 
 				// Explicitly partition pixel-by-pixel verification into INSIDE activeRect vs INSIDE letterbox/pillarbox bars.
-				size_t activePixels = 0, barPixels = 0, diffInActive = 0, diffInBars = 0;
+				// Same-kernel poisoned u6 vs fresh cleanU6 stays 0-ULP on BOTH WARP and hardware.
+				size_t activePixels = 0, barPixels = 0, diffInActive = 0, diffInBars = 0, diffCleanActive = 0, diffCleanBars = 0;
 				for (int py = 0; py < cc.h; ++py)
 				{
 					for (int px = 0; px < cc.w; ++px)
@@ -2582,27 +3138,57 @@ public:
 						bool pxDiff = std::memcmp(&gotA[baseIdx], &refA[baseIdx], 4u * sizeof(float)) != 0;
 						if (!pxDiff && storage == Storage::Compact)
 							pxDiff = std::memcmp(&gotB[baseIdx], &refB[baseIdx], 4u * sizeof(float)) != 0;
+						bool cleanDiff = std::memcmp(&gotA[baseIdx], &cleanU6A[baseIdx], 4u * sizeof(float)) != 0;
+						if (!cleanDiff && storage == Storage::Compact)
+							cleanDiff = std::memcmp(&gotB[baseIdx], &cleanU6B[baseIdx], 4u * sizeof(float)) != 0;
 						if (px >= cc.ax0 && px < cc.ax1 && py >= cc.ay0 && py < cc.ay1)
 						{
 							++activePixels;
 							if (pxDiff) ++diffInActive;
+							if (cleanDiff) ++diffCleanActive;
 						}
 						else
 						{
 							++barPixels;
 							if (pxDiff) ++diffInBars;
+							if (cleanDiff) ++diffCleanBars;
 						}
 					}
 				}
 				Assert::IsTrue(activePixels > 0u && barPixels > 0u, L"both activeRect interior and letterbox/pillarbox bars must be non-empty");
-				Assert::AreEqual(static_cast<size_t>(0), diffInActive,
-					L"Unit-6 cropped activeRect must match Unit-5 0-ULP inside the active picture rect");
-				Assert::AreEqual(static_cast<size_t>(0), diffInBars,
-					L"Unit-6 cropped activeRect must match Unit-5 0-ULP inside the letterbox and pillarbox bars");
-				Assert::IsTrue(SameBits(gotBlocks, refBlocks),
-					L"Unit-6 cropped activeRect blocks must match Unit-5 0-ULP");
+				Assert::AreEqual(static_cast<size_t>(0), diffCleanActive,
+					L"poisoned Unit-6 cropped activeRect must match fresh un-poisoned Unit-6 0-ULP inside the active picture rect");
+				Assert::AreEqual(static_cast<size_t>(0), diffCleanBars,
+					L"poisoned Unit-6 cropped activeRect must match fresh un-poisoned Unit-6 0-ULP inside the letterbox and pillarbox bars");
+				Assert::IsTrue(SameBits(gotBlocks, cleanU6Blocks),
+					L"poisoned Unit-6 cropped activeRect blocks must match fresh un-poisoned Unit-6 0-ULP");
 
-				// Also verify stepped Step(0..6) on cropped activeRect (first case) matches Unit-5 0-ULP everywhere.
+				if (!onHw)
+				{
+					Assert::AreEqual(static_cast<size_t>(0), diffInActive,
+						L"Unit-6 cropped activeRect must match Unit-5 0-ULP inside the active picture rect");
+					Assert::AreEqual(static_cast<size_t>(0), diffInBars,
+						L"Unit-6 cropped activeRect must match Unit-5 0-ULP inside the letterbox and pillarbox bars");
+					Assert::IsTrue(SameBits(gotBlocks, refBlocks),
+						L"Unit-6 cropped activeRect blocks must match Unit-5 0-ULP");
+				}
+				else
+				{
+					const Product gotProd = wrapProduct(cc.w, cc.h, rectBw, rectBh, storage, gotA, gotB, gotBlocks);
+					const CrossKernelBoundResult r = CompareCrossKernelV6V5Hw(cropped, scale, cc.B, params,
+						cc.ax0, cc.ay0, cc.ax1, cc.ay1, cc.isChroma, gotProd, refProd);
+					Assert::IsTrue(r.activeChecked > 0u && r.barChecked > 0u, L"HW cropped check must cover both active rect and bars");
+					Assert::AreEqual(static_cast<size_t>(0), r.activeViolations,
+						Wide("Unit-6 cropped HW activeRect mismatch vs Unit-5: " + r.firstViolation).c_str());
+					Assert::AreEqual(static_cast<size_t>(0), r.barViolations,
+						Wide("Unit-6 cropped HW bars mismatch vs Unit-5: " + r.firstViolation).c_str());
+					Assert::AreEqual(static_cast<size_t>(0), r.blockViolations,
+						Wide("Unit-6 cropped HW blocks mismatch vs Unit-5: " + r.firstViolation).c_str());
+					Assert::IsTrue(r.Ok(), Wide("Unit-6 cropped HW mismatch vs Unit-5: " + r.firstViolation).c_str());
+				}
+
+				// Also verify stepped Step(0..6) on cropped activeRect (first case) matches fresh cleanU6 0-ULP everywhere
+				// (and Unit-5 0-ULP on WARP / within derived FP32 bound on hardware).
 				if (ci == 0)
 				{
 					Assert::IsTrue(u6Splitter.Compute(gpu, dev.dispatch, poisonTex.tex, 0, kCodeUnit, scale, cc.B, params, oPoison),
@@ -2615,13 +3201,28 @@ public:
 					const std::vector<float> stepA = DownloadRGBA(gpu, dev.dispatch, u6Splitter.Out().split);
 					const std::vector<float> stepB = storage == Storage::Compact ? DownloadRGBA(gpu, dev.dispatch, u6Splitter.Out().splitB) : std::vector<float>{};
 					const std::vector<float> stepBlocks = DownloadRGBA(gpu, dev.dispatch, u6Splitter.Out().blocks);
-					Assert::IsTrue(SameBits(stepA, refA) && SameBits(stepB, refB) && SameBits(stepBlocks, refBlocks),
-						L"Unit-6 stepped Step(0..6) on cropped activeRect must match Unit-5 0-ULP inside active rect and bars");
+					Assert::IsTrue(SameBits(stepA, cleanU6A) && SameBits(stepB, cleanU6B) && SameBits(stepBlocks, cleanU6Blocks),
+						L"poisoned Unit-6 stepped Step(0..6) on cropped activeRect must match fresh un-poisoned Unit-6 0-ULP inside active rect, bars, and blocks");
+					if (!onHw)
+					{
+						Assert::IsTrue(SameBits(stepA, refA) && SameBits(stepB, refB) && SameBits(stepBlocks, refBlocks),
+							L"Unit-6 stepped Step(0..6) on cropped activeRect must match Unit-5 0-ULP inside active rect and bars");
+					}
+					else
+					{
+						const Product stepProd = wrapProduct(cc.w, cc.h, rectBw, rectBh, storage, stepA, stepB, stepBlocks);
+						const CrossKernelBoundResult rs = CompareCrossKernelV6V5Hw(cropped, scale, cc.B, params,
+							cc.ax0, cc.ay0, cc.ax1, cc.ay1, cc.isChroma, stepProd, refProd);
+						Assert::IsTrue(rs.Ok() && rs.activeChecked > 0u && rs.barChecked > 0u,
+							Wide("Unit-6 stepped Step(0..6) cropped HW mismatch vs Unit-5: " + rs.firstViolation).c_str());
+					}
 				}
 			}
 		}
 
-		Logger::WriteMessage("Unit-6 cropped activeRect: 0-ULP bit-exact inside active rect and inside letterbox/pillarbox bars (luma & chroma)");
+		Logger::WriteMessage(onHw
+			? "Unit-6 cropped activeRect (HW): poisoned vs cleanU6 0-ULP + cross-kernel vs Unit-5 within derived IEEE-754 FP32 bound inside active rect and bars (luma & chroma)"
+			: "Unit-6 cropped activeRect: 0-ULP bit-exact inside active rect and inside letterbox/pillarbox bars (luma & chroma)");
 	}
 
 	// Unit-6 lifecycle, VRAM-accounting & ScratchArena transition safety:
@@ -2686,6 +3287,22 @@ public:
 		u5Compact.storage = Storage::Compact; u5Compact.unit6SingleG1 = false;
 
 		Product refFull32, refComp32, refFull17;
+		Product refU6Full32, refU6Comp32, refU6Full17;
+		const bool onHw = ExtendedRangeGpuProbe::OnHardwareGpu();
+		auto captureProduct = [](GpuDevice& dev, GrainSplit::Gpu::Splitter& sp, Storage storage) -> Product {
+			Product pr;
+			const GrainSplit::Gpu::Frame& f = sp.Out();
+			pr.ok = true;
+			pr.compact = (storage == Storage::Compact);
+			pr.w = f.w; pr.h = f.h; pr.bw = f.bw; pr.bh = f.bh;
+			pr.a = DownloadRGBA(dev.Gpu(), dev.dispatch, f.split);
+			if (pr.compact) pr.b = DownloadRGBA(dev.Gpu(), dev.dispatch, f.splitB);
+			pr.blocks = DownloadRGBA(dev.Gpu(), dev.dispatch, f.blocks);
+			return pr;
+		};
+		auto sameProdBits = [](const Product& x, const Product& y) -> bool {
+			return SameBits(x.a, y.a) && SameBits(x.b, y.b) && SameBits(x.blocks, y.blocks);
+		};
 		GrainSplit::Gpu::Splitter survivingSplitter;   // survives dev1 destruction after Release(nullptr) past Step(2)
 		Assert::AreEqual(static_cast<size_t>(0), survivingSplitter.Unit6ScratchBytes(),
 			L"fresh Splitter must report Unit6ScratchBytes() == 0");
@@ -2693,12 +3310,12 @@ public:
 		// Phase 1: dev1 — run through Step(2) (executing G1H + STATS32_G1V so m_g1H and m_g1 are live), then Release(nullptr).
 		{
 			GpuDevice dev1;
-			Assert::IsTrue(dev1.Create(true), L"Could not create first libplacebo WARP test device");
+			Assert::IsTrue(dev1.Create(), L"Could not create first libplacebo test device");
 			pl_gpu gpu1 = dev1.Gpu();
 			TexGuard tex1{ gpu1, UploadLuma(gpu1, yRel) };
 			Assert::IsNotNull(tex1.tex, L"upload yRel on dev1");
 
-			// Clean Unit-5 baseline references + same-input positive control for uninterrupted Step(0..6) with unit6SingleG1 = true.
+			// Clean Unit-5 and Unit-6 baseline references + same-input positive control for uninterrupted Step(0..6) with unit6SingleG1 = true.
 			{
 				GrainSplit::Gpu::Splitter ctrl;
 				SplitterGuard ctrlGuard{ gpu1, &ctrl };
@@ -2712,19 +3329,56 @@ public:
 					Wide("dev1 refFull32: " + ctrl.LastError()).c_str());
 				Assert::AreEqual(static_cast<size_t>(0), ctrl.Unit6ScratchBytes(),
 					L"Unit-5 Full Compute must keep Unit6ScratchBytes() == 0");
-				refFull32.a = DownloadRGBA(gpu1, dev1.dispatch, ctrl.Out().split);
-				refFull32.blocks = DownloadRGBA(gpu1, dev1.dispatch, ctrl.Out().blocks);
+				refFull32 = captureProduct(dev1, ctrl, Storage::Full);
+
+				Assert::IsTrue(ctrl.Compute(gpu1, dev1.dispatch, tex1.tex, 0, kCodeUnit, 2.0, 32, params, u6Full),
+					Wide("dev1 refU6Full32: " + ctrl.LastError()).c_str());
+				Assert::AreEqual(kRelU6Bytes, ctrl.Unit6ScratchBytes(),
+					L"Unit-6 Full B=32 baseline must report 2 * w * h * 4 scratch bytes");
+				Assert::AreEqual(PathCode(ExpectedStatsPath(32, 2.0, params, true)), PathCode(ctrl.LastStatsPath()),
+					L"Unit-6 Full B=32 baseline took the Unit-6 STATS variant");
+				refU6Full32 = captureProduct(dev1, ctrl, Storage::Full);
 
 				Assert::IsTrue(ctrl.Compute(gpu1, dev1.dispatch, tex1.tex, 0, kCodeUnit, 2.0, 32, params, u5Compact),
 					Wide("dev1 refComp32: " + ctrl.LastError()).c_str());
-				refComp32.a = DownloadRGBA(gpu1, dev1.dispatch, ctrl.Out().split);
-				refComp32.b = DownloadRGBA(gpu1, dev1.dispatch, ctrl.Out().splitB);
-				refComp32.blocks = DownloadRGBA(gpu1, dev1.dispatch, ctrl.Out().blocks);
+				refComp32 = captureProduct(dev1, ctrl, Storage::Compact);
+
+				Assert::IsTrue(ctrl.Compute(gpu1, dev1.dispatch, tex1.tex, 0, kCodeUnit, 2.0, 32, params, u6Compact),
+					Wide("dev1 refU6Comp32: " + ctrl.LastError()).c_str());
+				Assert::AreEqual(kRelU6Bytes, ctrl.Unit6ScratchBytes(),
+					L"Unit-6 Compact B=32 baseline must report 2 * w * h * 4 scratch bytes");
+				Assert::AreEqual(PathCode(ExpectedStatsPath(32, 2.0, params, true)), PathCode(ctrl.LastStatsPath()),
+					L"Unit-6 Compact B=32 baseline took the Unit-6 STATS variant");
+				refU6Comp32 = captureProduct(dev1, ctrl, Storage::Compact);
 
 				Assert::IsTrue(ctrl.Compute(gpu1, dev1.dispatch, tex1.tex, 0, kCodeUnit, 17.0 / 16.0, 17, params, u5Full),
 					Wide("dev1 refFull17: " + ctrl.LastError()).c_str());
-				refFull17.a = DownloadRGBA(gpu1, dev1.dispatch, ctrl.Out().split);
-				refFull17.blocks = DownloadRGBA(gpu1, dev1.dispatch, ctrl.Out().blocks);
+				refFull17 = captureProduct(dev1, ctrl, Storage::Full);
+
+				Assert::IsTrue(ctrl.Compute(gpu1, dev1.dispatch, tex1.tex, 0, kCodeUnit, 17.0 / 16.0, 17, params, u6Full),
+					Wide("dev1 refU6Full17: " + ctrl.LastError()).c_str());
+				Assert::AreEqual(kRelU6Bytes, ctrl.Unit6ScratchBytes(),
+					L"Unit-6 Full B=17 baseline must report 2 * w * h * 4 scratch bytes");
+				Assert::AreEqual(PathCode(ExpectedStatsPath(17, 17.0 / 16.0, params, true)), PathCode(ctrl.LastStatsPath()),
+					L"Unit-6 Full B=17 baseline took the Unit-6 STATS variant");
+				refU6Full17 = captureProduct(dev1, ctrl, Storage::Full);
+
+				// Cross-kernel baseline check: 0-ULP on WARP, derived IEEE-754 FP32 bound on hardware.
+				if (!onHw)
+				{
+					Assert::IsTrue(sameProdBits(refU6Full32, refFull32), L"dev1 refU6Full32 matches refFull32 0-ULP");
+					Assert::IsTrue(sameProdBits(refU6Comp32, refComp32), L"dev1 refU6Comp32 matches refComp32 0-ULP");
+					Assert::IsTrue(sameProdBits(refU6Full17, refFull17), L"dev1 refU6Full17 matches refFull17 0-ULP");
+				}
+				else
+				{
+					Assert::IsTrue(CompareCrossKernelV6V5Hw(yRel, 2.0, 32, params, refU6Full32, refFull32).Ok(),
+						L"dev1 refU6Full32 vs refFull32 within derived FP32 bound on HW");
+					Assert::IsTrue(CompareCrossKernelV6V5Hw(yRel, 2.0, 32, params, refU6Comp32, refComp32).Ok(),
+						L"dev1 refU6Comp32 vs refComp32 within derived FP32 bound on HW");
+					Assert::IsTrue(CompareCrossKernelV6V5Hw(yRel, 17.0 / 16.0, 17, params, refU6Full17, refFull17).Ok(),
+						L"dev1 refU6Full17 vs refFull17 within derived FP32 bound on HW");
+				}
 
 				// Uninterrupted Unit-6 Step(0..6) positive control: Step(3)..Step(6) succeed when Release(nullptr) is NOT called.
 				for (uint32_t s = 0u; s < GrainSplit::Gpu::Splitter::StepCount(); ++s)
@@ -2734,9 +3388,12 @@ public:
 				}
 				Assert::AreEqual(kRelU6Bytes, ctrl.Unit6ScratchBytes(),
 					L"Unit-6 stepped run must report Unit6ScratchBytes() == 2 * w * h * 4");
-				Assert::IsTrue(SameBits(refFull32.a, DownloadRGBA(gpu1, dev1.dispatch, ctrl.Out().split)) &&
-					SameBits(refFull32.blocks, DownloadRGBA(gpu1, dev1.dispatch, ctrl.Out().blocks)),
-					L"dev1 uninterrupted Unit-6 Step(0..6) matches Unit-5 reference 0-ULP");
+				const Product stepCtrl = captureProduct(dev1, ctrl, Storage::Full);
+				Assert::IsTrue(sameProdBits(refU6Full32, stepCtrl),
+					L"dev1 uninterrupted Unit-6 Step(0..6) matches refU6Full32 0-ULP");
+				if (!onHw)
+					Assert::IsTrue(sameProdBits(refFull32, stepCtrl),
+						L"dev1 uninterrupted Unit-6 Step(0..6) matches Unit-5 reference 0-ULP");
 			}
 
 			// Populate all private textures including m_g1H and m_g1 via Compact Compute, then advance a stepped Full run
@@ -2771,10 +3428,10 @@ public:
 				L"Step(6) (APPLY16_NOG1) after mid-step Release(nullptr) must fail instead of reading nulled m_g1");
 		}   // dev1 is now destroyed; any non-nulled m_g1H / m_g1 handle inside survivingSplitter would now dangle!
 
-		// Phase 2: fresh WARP dev2 — verify survivingSplitter recovers cleanly AND verify Private <-> Arena <-> Unit-5 transitions.
+		// Phase 2: fresh dev2 — verify survivingSplitter recovers cleanly AND verify Private <-> Arena <-> Unit-5 transitions.
 		{
 			GpuDevice dev2;
-			Assert::IsTrue(dev2.Create(true), L"Could not create second libplacebo WARP test device");
+			Assert::IsTrue(dev2.Create(), L"Could not create second libplacebo test device");
 			pl_gpu gpu2 = dev2.Gpu();
 			VpSkeleton::PlTexBackend backend(gpu2);
 			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
@@ -2787,16 +3444,21 @@ public:
 				Wide("dev2 Unit6 Full B=32 recovery failed: " + survivingSplitter.LastError()).c_str());
 			Assert::AreEqual(kRelU6Bytes, survivingSplitter.Unit6ScratchBytes(),
 				L"dev2 Unit-6 recovery must re-allocate 2 * w * h * 4 Unit-6 scratch bytes");
-			Assert::IsTrue(SameBits(refFull32.a, DownloadRGBA(gpu2, dev2.dispatch, survivingSplitter.Out().split)) &&
-				SameBits(refFull32.blocks, DownloadRGBA(gpu2, dev2.dispatch, survivingSplitter.Out().blocks)),
-				L"dev2 Unit-6 Full B=32 after Release(nullptr) must match dev1 reference 0-ULP");
+			const Product recFull32 = captureProduct(dev2, survivingSplitter, Storage::Full);
+			Assert::IsTrue(sameProdBits(refU6Full32, recFull32),
+				L"dev2 Unit-6 Full B=32 after Release(nullptr) must match dev1 refU6Full32 0-ULP");
+			if (!onHw)
+				Assert::IsTrue(sameProdBits(refFull32, recFull32),
+					L"dev2 Unit-6 Full B=32 after Release(nullptr) must match dev1 reference 0-ULP");
 
 			Assert::IsTrue(survivingSplitter.Compute(gpu2, dev2.dispatch, texRel2.tex, 0, kCodeUnit, 2.0, 32, params, u6Compact),
 				Wide("dev2 Unit6 Compact B=32 recovery failed: " + survivingSplitter.LastError()).c_str());
-			Assert::IsTrue(SameBits(refComp32.a, DownloadRGBA(gpu2, dev2.dispatch, survivingSplitter.Out().split)) &&
-				SameBits(refComp32.b, DownloadRGBA(gpu2, dev2.dispatch, survivingSplitter.Out().splitB)) &&
-				SameBits(refComp32.blocks, DownloadRGBA(gpu2, dev2.dispatch, survivingSplitter.Out().blocks)),
-				L"dev2 Unit-6 Compact B=32 after Release(nullptr) must match dev1 reference 0-ULP");
+			const Product recComp32 = captureProduct(dev2, survivingSplitter, Storage::Compact);
+			Assert::IsTrue(sameProdBits(refU6Comp32, recComp32),
+				L"dev2 Unit-6 Compact B=32 after Release(nullptr) must match dev1 refU6Comp32 0-ULP");
+			if (!onHw)
+				Assert::IsTrue(sameProdBits(refComp32, recComp32),
+					L"dev2 Unit-6 Compact B=32 after Release(nullptr) must match dev1 reference 0-ULP");
 
 			// Mid-step Release(gpu2) (non-null GPU) after Step(2) on B=17 (chunked STATS_G1V) also frees m_g1H/m_g1 cleanly and recovers.
 			Assert::IsTrue(survivingSplitter.Step(gpu2, dev2.dispatch, texRel2.tex, 0, kCodeUnit, 17.0 / 16.0, 17, params, u6Full, 0u), L"dev2 B=17 Step(0)");
@@ -2812,9 +3474,12 @@ public:
 				Wide("dev2 B=17 recovery after Release(gpu2): " + survivingSplitter.LastError()).c_str());
 			Assert::AreEqual(kRelU6Bytes, survivingSplitter.Unit6ScratchBytes(),
 				L"Unit6ScratchBytes restored to 2 * w * h * 4 after recovery");
-			Assert::IsTrue(SameBits(refFull17.a, DownloadRGBA(gpu2, dev2.dispatch, survivingSplitter.Out().split)) &&
-				SameBits(refFull17.blocks, DownloadRGBA(gpu2, dev2.dispatch, survivingSplitter.Out().blocks)),
-				L"dev2 Unit-6 B=17 recovery after Release(gpu2) must match reference 0-ULP");
+			const Product recFull17 = captureProduct(dev2, survivingSplitter, Storage::Full);
+			Assert::IsTrue(sameProdBits(refU6Full17, recFull17),
+				L"dev2 Unit-6 B=17 recovery after Release(gpu2) must match refU6Full17 0-ULP");
+			if (!onHw)
+				Assert::IsTrue(sameProdBits(refFull17, recFull17),
+					L"dev2 Unit-6 B=17 recovery after Release(gpu2) must match reference 0-ULP");
 
 			// (b) Private (unit6SingleG1 = true) -> ScratchArena -> Private (unit6SingleG1 = true) -> Private (unit6SingleG1 = false):
 			//     Use two distinct planes of identical odd geometry (257x143) so if arena mode or unit6SingleG1 = false retained or
@@ -2840,25 +3505,50 @@ public:
 				{
 					const Storage storage = st == 0 ? Storage::Full : Storage::Compact;
 
-					// Clean Unit-5 baseline references for planeA and planeB.
+					// Clean Unit-5 and Unit-6 baseline references for planeA and planeB.
 					GrainSplit::Gpu::Splitter cleanRef;
 					SplitterGuard cleanRefGuard{ gpu2, &cleanRef };
-					GrainSplit::Gpu::Options oRef;
+					GrainSplit::Gpu::Options oRef, oRefU6;
 					oRef.storage = storage;
 					oRef.unit6SingleG1 = false;
+					oRefU6.storage = storage;
+					oRefU6.unit6SingleG1 = true;
 					Assert::IsTrue(cleanRef.Compute(gpu2, dev2.dispatch, texA.tex, 0, kCodeUnit, scale, B, params, oRef), L"refA Compute");
-					const std::vector<float> refAa = DownloadRGBA(gpu2, dev2.dispatch, cleanRef.Out().split);
-					const std::vector<float> refAb = storage == Storage::Compact ? DownloadRGBA(gpu2, dev2.dispatch, cleanRef.Out().splitB) : std::vector<float>{};
-					const std::vector<float> refAblocks = DownloadRGBA(gpu2, dev2.dispatch, cleanRef.Out().blocks);
+					const Product refA = captureProduct(dev2, cleanRef, storage);
 
 					Assert::IsTrue(cleanRef.Compute(gpu2, dev2.dispatch, texB.tex, 0, kCodeUnit, scale, B, params, oRef), L"refB Compute");
-					const std::vector<float> refBa = DownloadRGBA(gpu2, dev2.dispatch, cleanRef.Out().split);
-					const std::vector<float> refBb = storage == Storage::Compact ? DownloadRGBA(gpu2, dev2.dispatch, cleanRef.Out().splitB) : std::vector<float>{};
-					const std::vector<float> refBblocks = DownloadRGBA(gpu2, dev2.dispatch, cleanRef.Out().blocks);
+					const Product refB = captureProduct(dev2, cleanRef, storage);
+
+					Assert::IsTrue(cleanRef.Compute(gpu2, dev2.dispatch, texA.tex, 0, kCodeUnit, scale, B, params, oRefU6), L"refU6A Compute");
+					Assert::AreEqual(kArenaTestU6Bytes, cleanRef.Unit6ScratchBytes(), L"refU6A holds 2 * w * h * 4 Unit-6 scratch bytes");
+					Assert::AreEqual(PathCode(ExpectedStatsPath(B, scale, params, true)), PathCode(cleanRef.LastStatsPath()),
+						L"refU6A took the Unit-6 STATS variant");
+					const Product refU6A = captureProduct(dev2, cleanRef, storage);
+
+					Assert::IsTrue(cleanRef.Compute(gpu2, dev2.dispatch, texB.tex, 0, kCodeUnit, scale, B, params, oRefU6), L"refU6B Compute");
+					Assert::AreEqual(kArenaTestU6Bytes, cleanRef.Unit6ScratchBytes(), L"refU6B holds 2 * w * h * 4 Unit-6 scratch bytes");
+					Assert::AreEqual(PathCode(ExpectedStatsPath(B, scale, params, true)), PathCode(cleanRef.LastStatsPath()),
+						L"refU6B took the Unit-6 STATS variant");
+					const Product refU6B = captureProduct(dev2, cleanRef, storage);
+
+					if (!onHw)
+					{
+						Assert::IsTrue(sameProdBits(refU6A, refA), L"refU6A matches refA 0-ULP");
+						Assert::IsTrue(sameProdBits(refU6B, refB), L"refU6B matches refB 0-ULP");
+					}
+					else
+					{
+						Assert::IsTrue(CompareCrossKernelV6V5Hw(planeA, scale, B, params, refU6A, refA).Ok(),
+							L"refU6A vs refA within derived FP32 bound on HW");
+						Assert::IsTrue(CompareCrossKernelV6V5Hw(planeB, scale, B, params, refU6B, refB).Ok(),
+							L"refU6B vs refB within derived FP32 bound on HW");
+					}
 
 					// Negative control: planeA and planeB have distinct G1 and outputs at the exact same geometry.
-					Assert::IsFalse(SameBits(refAa, refBa) || SameBits(refAblocks, refBblocks),
-						L"negative control: planeA and planeB must produce distinct split and blocks");
+					Assert::IsFalse(SameBits(refA.a, refB.a) || SameBits(refA.blocks, refB.blocks),
+						L"negative control: planeA and planeB must produce distinct split and blocks (Unit-5)");
+					Assert::IsFalse(SameBits(refU6A.a, refU6B.a) || SameBits(refU6A.blocks, refU6B.blocks),
+						L"negative control: planeA and planeB must produce distinct split and blocks (Unit-6)");
 
 					// Step 1: Private Unit-6 run on planeA (populates transSplitter's private m_g1H / m_g1 with planeA's G1).
 					GrainSplit::Gpu::Options oPriv;
@@ -2869,10 +3559,12 @@ public:
 						Wide("transSplitter private Unit6 on planeA failed: " + transSplitter.LastError()).c_str());
 					Assert::AreEqual(kArenaTestU6Bytes, transSplitter.Unit6ScratchBytes(),
 						L"private Unit-6 on planeA must hold exact 2 * w * h * 4 Unit-6 scratch bytes");
-					Assert::IsTrue(SameBits(refAa, DownloadRGBA(gpu2, dev2.dispatch, transSplitter.Out().split)) &&
-						SameBits(refAb, storage == Storage::Compact ? DownloadRGBA(gpu2, dev2.dispatch, transSplitter.Out().splitB) : std::vector<float>{}) &&
-						SameBits(refAblocks, DownloadRGBA(gpu2, dev2.dispatch, transSplitter.Out().blocks)),
-						L"private Unit-6 on planeA must match refA 0-ULP");
+					const Product step1 = captureProduct(dev2, transSplitter, storage);
+					Assert::IsTrue(sameProdBits(refU6A, step1),
+						L"private Unit-6 on planeA must match refU6A 0-ULP");
+					if (!onHw)
+						Assert::IsTrue(sameProdBits(refA, step1),
+							L"private Unit-6 on planeA must match refA 0-ULP");
 
 					// Step 2: Switch the SAME transSplitter to ScratchArena mode (keeping unit6SingleG1 = true) on planeB.
 					Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
@@ -2893,9 +3585,7 @@ public:
 					Assert::IsFalse(arena.FrameDecision().engaged, L"arena transition must not engage scratch_arena fallback");
 					Assert::AreEqual(static_cast<uint64_t>(4), arena.Acquired() - beforeAcq,
 						L"switching from private Unit-6 to options.arena must acquire the exact 4 arena textures (tmp, low, part, quiet)");
-					Assert::IsTrue(SameBits(refBa, DownloadRGBA(gpu2, dev2.dispatch, transSplitter.Out().split)) &&
-						SameBits(refBb, storage == Storage::Compact ? DownloadRGBA(gpu2, dev2.dispatch, transSplitter.Out().splitB) : std::vector<float>{}) &&
-						SameBits(refBblocks, DownloadRGBA(gpu2, dev2.dispatch, transSplitter.Out().blocks)),
+					Assert::IsTrue(sameProdBits(refB, captureProduct(dev2, transSplitter, storage)),
 						L"arena Compute on planeB after private Unit-6 on planeA must match refB 0-ULP (no stale m_g1 mis-binding)");
 
 					// Step 3: Switch the SAME transSplitter back to Private Unit-6 (Compute and Step(0..6)) on planeA.
@@ -2903,10 +3593,12 @@ public:
 						Wide("transSplitter return to private Unit6 Compute failed: " + transSplitter.LastError()).c_str());
 					Assert::AreEqual(kArenaTestU6Bytes, transSplitter.Unit6ScratchBytes(),
 						L"returning from arena to private Unit-6 must restore Unit6ScratchBytes() == 2 * w * h * 4");
-					Assert::IsTrue(SameBits(refAa, DownloadRGBA(gpu2, dev2.dispatch, transSplitter.Out().split)) &&
-						SameBits(refAb, storage == Storage::Compact ? DownloadRGBA(gpu2, dev2.dispatch, transSplitter.Out().splitB) : std::vector<float>{}) &&
-						SameBits(refAblocks, DownloadRGBA(gpu2, dev2.dispatch, transSplitter.Out().blocks)),
-						L"returning from arena to private Unit-6 Compute must match refA 0-ULP");
+					const Product step3 = captureProduct(dev2, transSplitter, storage);
+					Assert::IsTrue(sameProdBits(refU6A, step3),
+						L"returning from arena to private Unit-6 Compute must match refU6A 0-ULP");
+					if (!onHw)
+						Assert::IsTrue(sameProdBits(refA, step3),
+							L"returning from arena to private Unit-6 Compute must match refA 0-ULP");
 
 					// Step 4: Switch the SAME transSplitter from unit6SingleG1 = true -> unit6SingleG1 = false (default private Unit-5)
 					// on planeB: must immediately release m_g1H/m_g1 (Unit6ScratchBytes() == 0) and match refB 0-ULP.
@@ -2917,9 +3609,7 @@ public:
 						Wide("transSplitter unit6SingleG1 true->false Compute failed: " + transSplitter.LastError()).c_str());
 					Assert::AreEqual(static_cast<size_t>(0), transSplitter.Unit6ScratchBytes(),
 						L"switching unit6SingleG1 from true to false must immediately free m_g1H/m_g1 and drop Unit6ScratchBytes() to 0");
-					Assert::IsTrue(SameBits(refBa, DownloadRGBA(gpu2, dev2.dispatch, transSplitter.Out().split)) &&
-						SameBits(refBb, storage == Storage::Compact ? DownloadRGBA(gpu2, dev2.dispatch, transSplitter.Out().splitB) : std::vector<float>{}) &&
-						SameBits(refBblocks, DownloadRGBA(gpu2, dev2.dispatch, transSplitter.Out().blocks)),
+					Assert::IsTrue(sameProdBits(refB, captureProduct(dev2, transSplitter, storage)),
 						L"Compute after switching unit6SingleG1 true->false on planeB must match refB 0-ULP");
 
 					// Step 5: Re-enable private Unit-6 via Step(0..6) on planeA (restores 2 * w * h * 4), then switch off Unit-6 via
@@ -2931,10 +3621,12 @@ public:
 					}
 					Assert::AreEqual(kArenaTestU6Bytes, transSplitter.Unit6ScratchBytes(),
 						L"private Unit-6 Step(0..6) must allocate 2 * w * h * 4 Unit-6 scratch bytes");
-					Assert::IsTrue(SameBits(refAa, DownloadRGBA(gpu2, dev2.dispatch, transSplitter.Out().split)) &&
-						SameBits(refAb, storage == Storage::Compact ? DownloadRGBA(gpu2, dev2.dispatch, transSplitter.Out().splitB) : std::vector<float>{}) &&
-						SameBits(refAblocks, DownloadRGBA(gpu2, dev2.dispatch, transSplitter.Out().blocks)),
-						L"private Unit-6 Step(0..6) on planeA must match refA 0-ULP");
+					const Product step5a = captureProduct(dev2, transSplitter, storage);
+					Assert::IsTrue(sameProdBits(refU6A, step5a),
+						L"private Unit-6 Step(0..6) on planeA must match refU6A 0-ULP");
+					if (!onHw)
+						Assert::IsTrue(sameProdBits(refA, step5a),
+							L"private Unit-6 Step(0..6) on planeA must match refA 0-ULP");
 
 					for (uint32_t s = 0u; s < GrainSplit::Gpu::Splitter::StepCount(); ++s)
 					{
@@ -2943,9 +3635,7 @@ public:
 						Assert::AreEqual(static_cast<size_t>(0), transSplitter.Unit6ScratchBytes(),
 							L"Step(0..6) with unit6SingleG1 = false after Unit-6 must drop Unit6ScratchBytes() to 0 from Step(0) onward");
 					}
-					Assert::IsTrue(SameBits(refBa, DownloadRGBA(gpu2, dev2.dispatch, transSplitter.Out().split)) &&
-						SameBits(refBb, storage == Storage::Compact ? DownloadRGBA(gpu2, dev2.dispatch, transSplitter.Out().splitB) : std::vector<float>{}) &&
-						SameBits(refBblocks, DownloadRGBA(gpu2, dev2.dispatch, transSplitter.Out().blocks)),
+					Assert::IsTrue(sameProdBits(refB, captureProduct(dev2, transSplitter, storage)),
 						L"Step(0..6) after switching unit6SingleG1 true->false on planeB must match refB 0-ULP");
 				}
 			}

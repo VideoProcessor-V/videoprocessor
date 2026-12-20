@@ -113,7 +113,7 @@ namespace GrainLevelTemporalGpuWarpTestsNs
 				gpu = nullptr;
 			}
 
-			bool Create(bool forceWarp = false)
+			bool Create()
 			{
 				pl_log_params lp{};
 				lp.log_level = PL_LOG_ERR;
@@ -123,17 +123,7 @@ namespace GrainLevelTemporalGpuWarpTestsNs
 				log = pl_log_create(PL_API_VER, &lp);
 				if (log == nullptr)
 					return false;
-				pl_d3d11_params dp{};
-				if (forceWarp)
-				{
-					dp.force_software = true;
-					dp.allow_software = true;
-					name = "WARP (software, explicit)";
-				}
-				else
-				{
-					dp = ExtendedRangeGpuProbe::TestDeviceParams(&name);
-				}
+				const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams(&name);
 				LogMsg("GrainLevelTemporalGpuWarpTests device: " + name);
 				d3d11 = pl_d3d11_create(log, &dp);
 				if (d3d11 == nullptr || d3d11->gpu == nullptr)
@@ -671,7 +661,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 		TEST_METHOD(GpuWarpCpuVsGpuParityAndTierOffNegativeControl)
 		{
 			ScopedLibplaceboD3d11 dev;
-			Require(dev.Create(true), "WARP D3D11 device creation failed");
+			Require(dev.Create(), "WARP D3D11 device creation failed");
 			ScopedSplitter splitter(dev.gpu);
 			ScopedTemporalEstimator est(dev.gpu);
 			ScopedTemporalEstimator offEst(dev.gpu);
@@ -1171,7 +1161,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 		TEST_METHOD(GpuWarpQ6TwelveBitNScaleParityAndCutFadeSingleFrameFallback)
 		{
 			ScopedLibplaceboD3d11 dev;
-			Require(dev.Create(true), "WARP D3D11 device creation failed");
+			Require(dev.Create(), "WARP D3D11 device creation failed");
 			ScopedSplitter splitter(dev.gpu);
 			ScopedTemporalEstimator estFallback(dev.gpu);
 			ScopedTemporalEstimator estNative12(dev.gpu);

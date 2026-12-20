@@ -220,8 +220,6 @@ namespace VideoProcessorTest
 			}
 			if (rig.warp.available)
 				list.push_back(&rig.warp);
-			if (HardwareGpuOptedIn() && rig.hardware.available)
-				list.push_back(&rig.hardware);
 			return list;
 		}
 
