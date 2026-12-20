@@ -3312,6 +3312,8 @@ namespace MotionAhead
 					}
 				}
 				const VpSkeleton::AcquireResult r = fm.memo->Acquire(VpSkeleton::kP1HalfLuma, seq, VpSkeleton::AcquireForm::Cpu);
+				if (lease.indicator != nullptr && lease.indicator->HandedOver())
+					return false;
 				if (r.Ok() && set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
 					return true;
 			}
@@ -3327,6 +3329,8 @@ namespace MotionAhead
 				std::chrono::microseconds(MotionAhead::ShallowAheadP1WaitBudgetUs(rateHz));
 			while (std::chrono::steady_clock::now() < deadline)
 			{
+				if (lease.indicator != nullptr && lease.indicator->HandedOver())
+					return false;
 				if (set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
 					return true;
 				const VpSkeleton::SlotWord curW = set->WordFor(seq);
@@ -3337,6 +3341,8 @@ namespace MotionAhead
 					break;
 				std::this_thread::yield();
 			}
+			if (lease.indicator != nullptr && lease.indicator->HandedOver())
+				return false;
 			if (set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
 				return true;
 		}
@@ -3358,6 +3364,7 @@ namespace MotionAhead
 			return P1GateAction::SubmitClean;
 		const VpSkeleton::LaneLease lease = demand->LeaseFor(host, VpSkeleton::kP1HalfLuma);
 		bool laneWillNotPublish = false;
+		bool skipInPlaceOnBypass = false;
 		if (!lease.Valid() || lease.table == nullptr)
 		{
 			if (!demand->LaneExpected(host))
@@ -3371,46 +3378,69 @@ namespace MotionAhead
 			if (!set)
 				return P1GateAction::SubmitClean;
 			const bool handedOver = lease.indicator != nullptr && lease.indicator->HandedOver();
-			if (!set->LaneGranted())
+			if (handedOver)
 			{
-				if (!epochClear || handedOver)
+				if (waitSeq && *waitSeq == seq)
 				{
-					if (outInPlaceAttempted)
-						*outInPlaceAttempted = true;
-					return P1GateAction::SkipBypass;
+					*waitSeq = 0;
+					if (waitPasses) *waitPasses = 0;
 				}
-				// Bug 4A: when lane-bound with !LaneGranted(), decode P1 through the shared U3 owner fill on the render
-				// thread before submitting so the worker hits the memo instead of falling back to private U3.
-				// Return SubmitDecodedInPlace when the render-thread owner fill succeeds so the walk visibly records the
-				// in-place decode fallback; if a real SkeletonMemo is wired and the owner fill fails, fail closed (SkipBypass)
-				// and flag *outInPlaceAttempted so RunQueueWalk does not invoke DecodeP1InPlace a second time on the same frame.
-				const InPlaceP1Result res = DecodeP1InPlaceStatus(host, seq, source);
 				if (outInPlaceAttempted)
 					*outInPlaceAttempted = true;
-				if (res == InPlaceP1Result::Failed)
-					return P1GateAction::SkipBypass;
-				if (res == InPlaceP1Result::Decoded)
-					return P1GateAction::SubmitDecodedInPlace;
-				return P1GateAction::SubmitClean;
+				return P1GateAction::SkipBypass;
 			}
-			const VpSkeleton::ReadInfo ri = set->Read(seq, true);
-			if (ri.kind != VpSkeleton::ReadInfo::None)
-				return P1GateAction::SubmitClean;
-			const VpSkeleton::SlotWord w = set->WordFor(seq);
-			const uint64_t mine = seq + set->Ring();
-			const VpSkeleton::SlotState st = (w.seq == mine) ? w.state : VpSkeleton::SlotState::Empty;
-			laneWillNotPublish =
-				handedOver ||
-				w.seq > mine ||
-				st == VpSkeleton::SlotState::Abandoned ||
-				st == VpSkeleton::SlotState::Rejected ||
-				st == VpSkeleton::SlotState::RejectedLaneOwned ||
-				st == VpSkeleton::SlotState::Released ||
-				st == VpSkeleton::SlotState::ReleasedLaneOwned;
+			if (!set->LaneGranted())
+			{
+				if (!epochClear)
+				{
+					skipInPlaceOnBypass = true;
+				}
+				else
+				{
+					// Bug 4A: when lane-bound with !LaneGranted(), decode P1 through the shared U3 owner fill on the render
+					// thread before submitting so the worker hits the memo instead of falling back to private U3.
+					// Return SubmitDecodedInPlace when the render-thread owner fill succeeds so the walk visibly records the
+					// in-place decode fallback; if a real SkeletonMemo is wired and the owner fill fails, fail closed (SkipBypass)
+					// and flag *outInPlaceAttempted so RunQueueWalk does not invoke DecodeP1InPlace a second time on the same frame.
+					const InPlaceP1Result res = DecodeP1InPlaceStatus(host, seq, source);
+					if (outInPlaceAttempted)
+						*outInPlaceAttempted = true;
+					if (res == InPlaceP1Result::Failed)
+					{
+						if (waitSeq && *waitSeq == seq)
+						{
+							*waitSeq = 0;
+							if (waitPasses) *waitPasses = 0;
+						}
+						return P1GateAction::SkipBypass;
+					}
+					if (res == InPlaceP1Result::Decoded)
+						return P1GateAction::SubmitDecodedInPlace;
+					return P1GateAction::SubmitClean;
+				}
+			}
+			else
+			{
+				const VpSkeleton::ReadInfo ri = set->Read(seq, true);
+				if (ri.kind != VpSkeleton::ReadInfo::None)
+					return P1GateAction::SubmitClean;
+				const VpSkeleton::SlotWord w = set->WordFor(seq);
+				const uint64_t mine = seq + set->Ring();
+				const VpSkeleton::SlotState st = (w.seq == mine) ? w.state : VpSkeleton::SlotState::Empty;
+				laneWillNotPublish =
+					w.seq > mine ||
+					st == VpSkeleton::SlotState::Abandoned ||
+					st == VpSkeleton::SlotState::Rejected ||
+					st == VpSkeleton::SlotState::RejectedLaneOwned ||
+					st == VpSkeleton::SlotState::Released ||
+					st == VpSkeleton::SlotState::ReleasedLaneOwned;
+			}
 		}
 		if (laneWillNotPublish || !waitSeq || !waitPasses)
 		{
 			if (waitSeq && *waitSeq == seq) { *waitSeq = 0; if (waitPasses) *waitPasses = 0; }
+			if (skipInPlaceOnBypass && outInPlaceAttempted)
+				*outInPlaceAttempted = true;
 			return P1GateAction::SkipBypass;
 		}
 		if (*waitSeq != seq)
@@ -3427,6 +3457,8 @@ namespace MotionAhead
 		}
 		if (outWaitedPasses)
 			*outWaitedPasses = *waitPasses;
+		if (skipInPlaceOnBypass && outInPlaceAttempted)
+			*outInPlaceAttempted = true;
 		return P1GateAction::SkipBypass;
 	}
 }
