@@ -1244,7 +1244,11 @@ if (b.x < size.x && b.y < size.y) {
     bool fzFinite = (floatBitsToUint(f.z) & 0x7f800000u) != 0x7f800000u;
     bool fwFinite = (floatBitsToUint(f.w) & 0x7f800000u) != 0x7f800000u;
     vec2 fxySafe = fxyFinite ? f.xy : vec2(0.0);
+#ifdef SUB_FIELD
     float fwSafe = fwFinite ? f.w : 0.0;
+#else
+    float fwSafe = fwFinite ? f.w : 1e4;
+#endif
     float raw = (fzFinite && fxyFinite && fwFinite && f.z > 0.5) ? 1.0 : 0.0;
     bool effFinite = (floatBitsToUint(st.r) & 0x7f800000u) != 0x7f800000u;
     float eff = (effFinite && st.r > 0.5) ? 1.0 : 0.0;
@@ -1442,8 +1446,10 @@ if (b.x < blocks.x && b.y < blocks.y) {
                     ((floatBitsToUint(f.y) & 0x7f800000u) != 0x7f800000u) &&
                     ((floatBitsToUint(f.z) & 0x7f800000u) != 0x7f800000u);
     vec2 landed = vec2(b * 8) + vec2(4.0) + f.xy;
-    vec2 btF_ = floor(landed / 8.0);
-    ivec2 bt = fFinite_
+    bool landedFinite_ = fFinite_ && ((floatBitsToUint(landed.x) & 0x7f800000u) != 0x7f800000u) &&
+                         ((floatBitsToUint(landed.y) & 0x7f800000u) != 0x7f800000u);
+    vec2 btF_ = landedFinite_ ? floor(landed / 8.0) : vec2(0.0);
+    ivec2 bt = landedFinite_
         ? clamp(ivec2(clamp(btF_, vec2(0.0), vec2(blocks - ivec2(1)))), ivec2(0), blocks - ivec2(1))
         : ivec2(0);
     vec4 g = texelFetch(bwd, bt, 0);
@@ -1546,7 +1552,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
     bool fLen2Finite_ = ((floatBitsToUint(fLen2_) & 0x7f800000u) != 0x7f800000u);
     float gLen2_ = dot(g.xy, g.xy);
     bool gLen2Finite_ = ((floatBitsToUint(gLen2_) & 0x7f800000u) != 0x7f800000u);
-    bool btInBounds_ = fFinite_ && all(greaterThanEqual(btF_, vec2(0.0))) && all(lessThan(btF_, vec2(blocks)));
+    bool btInBounds_ = landedFinite_ && all(greaterThanEqual(btF_, vec2(0.0))) && all(lessThan(btF_, vec2(blocks)));
     bool bwdBad_ = g.z > tolerance;
     bool bwdApertureX_ = abs(f.x) > consistency && abs(g.x + f.x) <= consistency;
     bool bwdApertureY_ = abs(f.y) > consistency && abs(g.y + f.y) <= consistency;
@@ -1591,7 +1597,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
         }
     }
 #endif
-    float trust = (fFinite_ && consistent && good) ? 1.0 : 0.0;
+    float trust = (landedFinite_ && consistent && good) ? 1.0 : 0.0;
 #ifdef PICTURE
     // Black bars: a block whose centre is outside the picture (or NaN rect) is untrusted.
     vec4 pa_r = texelFetch(picture, ivec2(0), 0);
@@ -1600,8 +1606,11 @@ if (b.x < blocks.x && b.y < blocks.y) {
         trust = 0.0;
 #endif
     vec2 outV_ = fFinite_ ? (f.xy * 2.0) : vec2(0.0);
-    if (((floatBitsToUint(outV_.x) & 0x7f800000u) == 0x7f800000u) ||
-        ((floatBitsToUint(outV_.y) & 0x7f800000u) == 0x7f800000u)) {
+    // IEEE-754 binary16 max finite: (2 - 2^-10) * 2^15 = 65504.0 (rgba16f range; rejects NaN, +/-Inf, and overflow).
+    bool outVOk_ = ((floatBitsToUint(outV_.x) & 0x7f800000u) != 0x7f800000u) &&
+                   ((floatBitsToUint(outV_.y) & 0x7f800000u) != 0x7f800000u) &&
+                   (abs(outV_.x) <= 65504.0) && (abs(outV_.y) <= 65504.0);
+    if (!outVOk_) {
         outV_ = vec2(0.0);
         trust = 0.0;
     }
@@ -2280,7 +2289,8 @@ if (sb.x < subs.x && sb.y < subs.y) {
             vec4 pf = texelFetch(field, sb / 2, 0);
             bool pFinite_ = ((floatBitsToUint(pf.x) & 0x7f800000u) != 0x7f800000u) &&
                             ((floatBitsToUint(pf.y) & 0x7f800000u) != 0x7f800000u) &&
-                            ((floatBitsToUint(pf.z) & 0x7f800000u) != 0x7f800000u);
+                            ((floatBitsToUint(pf.z) & 0x7f800000u) != 0x7f800000u) &&
+                            (abs(pf.x) <= 65504.0) && (abs(pf.y) <= 65504.0);
             imageStore(dst, sb, pFinite_ ? vec4(pf.xyz, 0.0) : vec4(0.0, 0.0, 0.0, 1.0));
         } else {
             vec2 landed = vec2(sb * 4) + vec2(2.0) + s.xy;
@@ -2296,8 +2306,10 @@ if (sb.x < subs.x && sb.y < subs.y) {
             bool consistent = length(s.xy + g) <= consistency;
             bool good = s.z <= tolerance;
             vec2 outV_ = s.xy * 2.0;
+            // IEEE-754 binary16 max finite: (2 - 2^-10) * 2^15 = 65504.0 (rgba16f range; rejects NaN, +/-Inf, and overflow).
             bool outVFinite_ = ((floatBitsToUint(outV_.x) & 0x7f800000u) != 0x7f800000u) &&
-                               ((floatBitsToUint(outV_.y) & 0x7f800000u) != 0x7f800000u);
+                               ((floatBitsToUint(outV_.y) & 0x7f800000u) != 0x7f800000u) &&
+                               (abs(outV_.x) <= 65504.0) && (abs(outV_.y) <= 65504.0);
             bool trust_ = in_pic && landedFinite_ && gFinite_ && outVFinite_ && consistent && good;
             imageStore(dst, sb, vec4(outVFinite_ ? outV_ : vec2(0.0), trust_ ? 1.0 : 0.0, 1.0));
         }
@@ -5470,7 +5482,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				{
 					const pl_shader_desc subDesc[5] = { Sampled("src_field", subField, false), Sampled("state_in", subHoldState[holdIndex], false),
 						Sampled("frame_trust", frameTrust, false), Storage("state_out", subHoldState[next]), Storage("dst", hystSub) };
-					if (!Dispatch("VideoProcessor de-judder: sub-block hysteresis (delta 9 H2)", nullptr, HYST_BODY,
+					if (!Dispatch("VideoProcessor de-judder: sub-block hysteresis (delta 9 H2)", "#define SUB_FIELD 1\n", HYST_BODY,
 						subDesc, 5, hystVars, 2, blocksX * 2, blocksY * 2, 8))
 						return false;
 					std::swap(subField, hystSub);

@@ -3243,9 +3243,9 @@ namespace MotionAhead
 		if (set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
 			return true;
 		const VpSkeleton::SlotWord w = set->WordFor(seq);
-		if (w.seq > seq + set->Ring())
-			return false;
-		if (set->StateOf(seq) != VpSkeleton::SlotState::Empty || demand->HasSourceFrame(host, seq))
+		const uint64_t mine = seq + set->Ring();
+		if (w.seq > mine || (w.seq == mine && w.state != VpSkeleton::SlotState::Empty) ||
+			demand->HasSourceFrame(host, seq))
 			return false;
 		const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host, seq);
 		VpSkeleton::AcquireCause admitCause = VpSkeleton::AcquireCause::None;
@@ -3273,12 +3273,18 @@ namespace MotionAhead
 		const VpSkeleton::LaneLease lease = demand->LeaseFor(host, VpSkeleton::kP1HalfLuma);
 		if (!lease.Valid() || lease.table == nullptr)
 			return false;
+		if (lease.indicator != nullptr && lease.indicator->HandedOver())
+			return false;
 		const VpSkeleton::SlotSet* const set = lease.table->Find(VpSkeleton::kP1HalfLuma);
 		if (!set || !set->LaneGranted())
 			return false;
 		if (set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
 			return true;
-		VpSkeleton::SlotState st = set->StateOf(seq);
+		const VpSkeleton::SlotWord w = set->WordFor(seq);
+		const uint64_t mine = seq + set->Ring();
+		if (w.seq > mine)
+			return false;
+		VpSkeleton::SlotState st = (w.seq == mine) ? w.state : VpSkeleton::SlotState::Empty;
 		if (st == VpSkeleton::SlotState::Empty)
 		{
 			const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host, seq);
@@ -3309,7 +3315,10 @@ namespace MotionAhead
 				if (r.Ok() && set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
 					return true;
 			}
-			st = set->StateOf(seq);
+			const VpSkeleton::SlotWord w2 = set->WordFor(seq);
+			if (w2.seq > mine)
+				return false;
+			st = (w2.seq == mine) ? w2.state : VpSkeleton::SlotState::Empty;
 		}
 		if (st == VpSkeleton::SlotState::Claimed || st == VpSkeleton::SlotState::Writing)
 		{
@@ -3320,7 +3329,10 @@ namespace MotionAhead
 			{
 				if (set->Read(seq, true).kind != VpSkeleton::ReadInfo::None)
 					return true;
-				const VpSkeleton::SlotState cur = set->StateOf(seq);
+				const VpSkeleton::SlotWord curW = set->WordFor(seq);
+				if (curW.seq > mine)
+					return false;
+				const VpSkeleton::SlotState cur = (curW.seq == mine) ? curW.state : VpSkeleton::SlotState::Empty;
 				if (cur != VpSkeleton::SlotState::Claimed && cur != VpSkeleton::SlotState::Writing)
 					break;
 				std::this_thread::yield();
@@ -3333,7 +3345,7 @@ namespace MotionAhead
 
 	P1GateAction EvaluateP1Gate(const void* host, uint64_t seq, bool engineViewDiffers, size_t maxPasses,
 		uint64_t* waitSeq, unsigned long long* waitPasses, unsigned long long* outWaitedPasses,
-		bool* outInPlaceAttempted, const VpvAnalysisLumaSource* source)
+		bool* outInPlaceAttempted, const VpvAnalysisLumaSource* source, bool epochClear)
 	{
 		if (outWaitedPasses)
 			*outWaitedPasses = 0;
@@ -3358,8 +3370,15 @@ namespace MotionAhead
 			const VpSkeleton::SlotSet* set = lease.table->Find(VpSkeleton::kP1HalfLuma);
 			if (!set)
 				return P1GateAction::SubmitClean;
+			const bool handedOver = lease.indicator != nullptr && lease.indicator->HandedOver();
 			if (!set->LaneGranted())
 			{
+				if (!epochClear || handedOver)
+				{
+					if (outInPlaceAttempted)
+						*outInPlaceAttempted = true;
+					return P1GateAction::SkipBypass;
+				}
 				// Bug 4A: when lane-bound with !LaneGranted(), decode P1 through the shared U3 owner fill on the render
 				// thread before submitting so the worker hits the memo instead of falling back to private U3.
 				// Return SubmitDecodedInPlace when the render-thread owner fill succeeds so the walk visibly records the
@@ -3379,8 +3398,9 @@ namespace MotionAhead
 				return P1GateAction::SubmitClean;
 			const VpSkeleton::SlotWord w = set->WordFor(seq);
 			const uint64_t mine = seq + set->Ring();
-			const VpSkeleton::SlotState st = set->StateOf(seq);
+			const VpSkeleton::SlotState st = (w.seq == mine) ? w.state : VpSkeleton::SlotState::Empty;
 			laneWillNotPublish =
+				handedOver ||
 				w.seq > mine ||
 				st == VpSkeleton::SlotState::Abandoned ||
 				st == VpSkeleton::SlotState::Rejected ||
