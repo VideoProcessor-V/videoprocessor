@@ -535,11 +535,11 @@ namespace VpvLvrHelpers
 			// 1. Base sections in RendererConfigView::TryGetDisplayString precedence order.
 			// When literal [vprenderer] exists, QualityProfileMigration::Build:291-322 moves its
 			// processing keys to scaling sections and removes them from [vprenderer]; legacy
-			// display bases are ignored by RendererConfigView. If no scaling section matched
-			// (either with literal [vprenderer], or with a named rendering baseline
-			// [vprenderer.<first>] and no legacy display base), fold rawRenderingFirst here
-			// (deband only for [vprenderer.<first>]) so non-scaling overrides (e.g. color/output)
-			// still apply over it.
+			// display bases are ignored by RendererConfigView. Because Build:320-321 erases those
+			// keys from rawRenderingFirst (both literal [vprenderer] and [vprenderer.<first>]),
+			// if no scaling section matched (and for [vprenderer.<first>], no legacy display base
+			// exists), fold only deband from rawRenderingFirst as fail-safe for partial-snapshot
+			// reloads so non-scaling overrides (e.g. color/output) still apply over it.
 			const bool hasLegacyDisplayBase =
 				rawSectionsSeen.count("vpvr.display") != 0 ||
 				rawSectionsSeen.count("display") != 0 ||
@@ -595,16 +595,14 @@ namespace VpvLvrHelpers
 				{
 					RawSectionKeys eff{};
 					overlayMigratedRendering(eff, renderIt->second);
-					// When there is no literal [vprenderer] root and no scaling section matched,
-					// Bill's LoadRendererSettings never applies [vprenderer.<first>]'s migrated
-					// chroma/dithering keys (Build:320-321 erased them from the rendering section),
-					// so fold only deband as fail-safe for partial-snapshot reload checks and do
-					// not emit spurious billChoicesReplaced notices for untouched Bill defaults.
-					if (!rawHasVprendererRoot)
-					{
-						eff.chromaNonEmpty = false;
-						eff.ditheringNonEmpty = false;
-					}
+					// When no scaling section matched, Build:320-321 erased chroma_upscaler,
+					// dithering, deband, and deband_strength from rawRenderingFirst (both literal
+					// [vprenderer] and [vprenderer.<first>]), so Bill's LoadRendererSettings never
+					// applies its migrated chroma/dithering keys. Fold only deband as fail-safe for
+					// partial-snapshot reloads and clear chroma/dithering to avoid spurious
+					// billChoicesReplaced notices for untouched Bill defaults.
+					eff.chromaNonEmpty = false;
+					eff.ditheringNonEmpty = false;
 					applyRawSection(eff);
 				}
 			}
