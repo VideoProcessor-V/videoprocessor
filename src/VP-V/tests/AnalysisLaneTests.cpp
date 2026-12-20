@@ -6413,7 +6413,7 @@ namespace AnalysisLaneTestsNs
 
 			// 1) kContinuity slip + kRebuildQueue: P10/P11/P12 must ALL carry (RenderOnly views kP13/kRebasedPlanes must NOT pollute masks),
 			//    while unsupported GPU product kP5MonitorTiles must NOT be carried.
-			r.ind.Advance(VpIndicator::kContinuity, VpResync::Cause::DroppedFrame, 1);
+			r.ind.Advance(VpIndicator::kContinuity, VpResync::Cause::OverflowDrop, 1);
 			r.gs.queueDepth = 6;
 			const uint32_t qReasons = r.lane.Configure(
 				r.Settings(LaneSettings::Mode::On), r.reg, r.consumers, r.gs, r.card, r.tier, 1, false, 0);
