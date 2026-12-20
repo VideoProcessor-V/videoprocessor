@@ -311,6 +311,8 @@ namespace FastObjects
 		bool vramDeclared_ = false;
 		size_t declaredVramBytes_ = 0;
 		bool fallbacksSynced_ = false;
+		bool lastPublishedSkeletonMissing_ = false;
+		bool gpuInitOrContextFailed_ = false;
 
 		ID3D11Device* device_ = nullptr;
 		FastObjectGpu gpu_;

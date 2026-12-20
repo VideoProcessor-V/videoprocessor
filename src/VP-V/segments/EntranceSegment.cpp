@@ -2392,10 +2392,10 @@ namespace EntranceSegment
 				for (int p = 1; p < nextFrame.num_planes; ++p)
 				{
 					const pl_tex tex = nextFrame.planes[p].texture;
-					if (tex && (tex->params.w < lumaW || tex->params.h < lumaH))
+					if (tex)
 					{
-						nextFrame.planes[p].shift_x = run.source->planes[p].shift_x;
-						nextFrame.planes[p].shift_y = run.source->planes[p].shift_y;
+						nextFrame.planes[p].shift_x = (tex->params.w < lumaW) ? run.source->planes[p].shift_x : 0.0f;
+						nextFrame.planes[p].shift_y = (tex->params.h < lumaH) ? run.source->planes[p].shift_y : 0.0f;
 					}
 				}
 			}

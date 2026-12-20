@@ -60,8 +60,10 @@ namespace
 	{
 		if (nativeRgb || frame.num_planes < 2 || !frame.planes[0].texture || !frame.planes[1].texture)
 			return;
-		const bool subX = frame.planes[1].texture->params.w < frame.planes[0].texture->params.w;
-		const bool subY = frame.planes[1].texture->params.h < frame.planes[0].texture->params.h;
+		const int lumaW = frame.planes[0].texture->params.w;
+		const int lumaH = frame.planes[0].texture->params.h;
+		const bool subX = frame.planes[1].texture->params.w < lumaW;
+		const bool subY = frame.planes[1].texture->params.h < lumaH;
 		if (!subX && !subY)
 			return;
 		if (capExt &&
@@ -78,6 +80,18 @@ namespace
 			 frame.repr.sys == PL_COLOR_SYSTEM_BT_2100_HLG))
 		{
 			pl_frame_set_chroma_location(&frame, PL_CHROMA_TOP_LEFT);
+		}
+		// pl_frame_set_chroma_location writes both shift_x and shift_y whenever either axis is subsampled;
+		// clamp per axis so 4:2:2 (h == lumaH) and 4:4:0 (w == lumaW) never carry a bogus shift on a full-res axis.
+		for (int p = 1; p < frame.num_planes; ++p)
+		{
+			const pl_tex tex = frame.planes[p].texture;
+			if (!tex)
+				continue;
+			if (tex->params.w >= lumaW)
+				frame.planes[p].shift_x = 0.0f;
+			if (tex->params.h >= lumaH)
+				frame.planes[p].shift_y = 0.0f;
 		}
 	}
 }

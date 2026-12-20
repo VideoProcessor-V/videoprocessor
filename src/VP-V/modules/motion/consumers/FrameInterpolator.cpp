@@ -377,6 +377,7 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
     {
         vec2 bestV = vec2(0.0);
         float bestErr = 1e30;
+        // 3/4 * P: tight rational margin just above exact square half-diagonal sqrt(2)/2 * P (~0.7071 * P).
         float halfDiag = 0.75 * max(FIELD_PITCH.x, FIELD_PITCH.y);
         for (int dy = -3; dy <= 3; ++dy) {
             for (int dx = -3; dx <= 3; ++dx) {

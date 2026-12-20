@@ -1304,6 +1304,8 @@ namespace FastObjects
 		chromaReadbackCrScratch_.shrink_to_fit();
 		++submissionEpoch_;
 		gpuFailureReason_.clear();
+		lastPublishedSkeletonMissing_ = false;
+		gpuInitOrContextFailed_ = false;
 		hasSweptMaskForFrame_ = false;
 		lastSweptMaskFrameIndex_ = 0u;
 		localTrackSet_ = FastObjectTrackSet{};
@@ -1353,6 +1355,10 @@ namespace FastObjects
 		lastObservedSeq_ = 0;
 		prevObservedSeq_ = 0;
 		prev2ObservedSeq_ = 0;
+		lastPublishedSkeletonMissing_ = false;
+		if (resetSession || gpuInitOrContextFailed_)
+			gpuFailureReason_.clear();
+		gpuInitOrContextFailed_ = false;
 		ResetPublishedSnapshot();
 	}
 
@@ -1539,11 +1545,16 @@ namespace FastObjects
 		if (device == nullptr)
 		{
 			gpuFailureReason_ = "no D3D11 device available";
+			gpuInitOrContextFailed_ = true;
 			return false;
 		}
 		if (device_ == device && gpu_.Available())
 		{
-			gpuFailureReason_.clear();
+			if (gpuInitOrContextFailed_)
+			{
+				gpuFailureReason_.clear();
+				gpuInitOrContextFailed_ = false;
+			}
 			return true;
 		}
 		// SCO-S-3 device-recreate safe: abandon dead-device pl_gpu wrappers and release D3D11 resources before binding to a new device.
@@ -1575,6 +1586,7 @@ namespace FastObjects
 		if (!gpu_.Init(device, &why))
 		{
 			gpuFailureReason_ = why.empty() ? std::string(GpuFailureText(gpu_.LastFailure())) : why;
+			gpuInitOrContextFailed_ = true;
 			gpu_.Release();
 			uploader_.Release();
 			UpdateVramDeclaration();
@@ -1583,6 +1595,7 @@ namespace FastObjects
 		if (!uploader_.Init(device, &why))
 		{
 			gpuFailureReason_ = why.empty() ? "FastObjectGpuUploader init failed" : why;
+			gpuInitOrContextFailed_ = true;
 			gpu_.Release();
 			uploader_.Release();
 			UpdateVramDeclaration();
@@ -1590,6 +1603,7 @@ namespace FastObjects
 		}
 		device_ = device;
 		gpuFailureReason_.clear();
+		gpuInitOrContextFailed_ = false;
 		UpdateVramDeclaration();
 		return true;
 	}
@@ -2442,6 +2456,7 @@ namespace FastObjects
 			if (statusShown_ != status_)
 				statusShown_ = status_;
 		}
+		lastPublishedSkeletonMissing_ = skeletonMissing;
 
 		if (syncFallback)
 		{
@@ -3206,7 +3221,6 @@ namespace FastObjects
 		Vpv::Skeleton::IExternalDemand* demand = f.demand != nullptr ? f.demand : Vpv::Skeleton::Demand();
 		if (demand == nullptr || f.host == nullptr)
 		{
-			fallbacksSynced_ = false;
 			PublishSnapshotAndStatus(cfg, f.seq, f.dtFromPrevSec, f.syncFallback, /*skeletonMissing=*/true);
 			return;
 		}
@@ -3221,11 +3235,16 @@ namespace FastObjects
 		{
 			// Rule 4: surface missing D3D11 immediate context visibly (never silent abstain).
 			gpuFailureReason_ = "null D3D11 immediate context";
+			gpuInitOrContextFailed_ = true;
 			gpuOk = false;
+		}
+		else if (gpuOk)
+		{
+			gpuInitOrContextFailed_ = false;
 		}
 		// Freeze cadence repeats of an already-synced source frame before draining GPU readbacks or republishing status/fallbacks.
 		if (f.repeatOfPrevious && hasLastRenderedSeq_ && f.seq == lastRenderedSeq_ && fallbacksSynced_ &&
-			gpuOk && gpuFailureReason_ == prevGpuFailure)
+			!lastPublishedSkeletonMissing_ && gpuOk && gpuFailureReason_ == prevGpuFailure)
 			return;
 		if (gpuOk)
 			DrainGpuReadbacks(cfg, f.context);
