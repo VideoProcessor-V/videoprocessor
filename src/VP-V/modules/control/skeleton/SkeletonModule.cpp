@@ -1430,6 +1430,8 @@ namespace Vpv
 					VpSkeleton::UnbindLaneFromMemo(old->lane, *old->memo);   // L-CORE: on the render thread, after the join
 					if (preserveCpuCarry)
 					{
+						old->lane.SetGpuDispatcher(nullptr);
+						old->wiring.dispatcher = nullptr;
 						const uint64_t savedEpoch = old->memo ? old->memo->Epoch() : 0u;
 						st.pendingCarryEpoch.store(savedEpoch, std::memory_order_release);
 						std::atomic_store(&st.pendingCarryBundle, old);
@@ -5596,7 +5598,7 @@ namespace Vpv
 			VpSeal::FrameSeal* seal = resync ? &resync->seal : nullptr;
 			if (!resync || !resync->Sealing())
 			{
-				if (std::atomic_load(&st.bundle))
+				if (std::atomic_load(&st.bundle) || std::atomic_load(&st.pendingCarryBundle))
 					StopBundle(st);
 				st.waiting = "waiting: shared FrameSeal unavailable";
 				Refresh(st);
@@ -5604,7 +5606,7 @@ namespace Vpv
 			}
 			if (!st.sealHooked)
 			{
-				if (std::atomic_load(&st.bundle))
+				if (std::atomic_load(&st.bundle) || std::atomic_load(&st.pendingCarryBundle))
 					StopBundle(st);
 				st.waiting = "waiting: the shared seal was not available when the lane was switched on (switch the lane on again)";
 				Refresh(st);
@@ -5612,7 +5614,7 @@ namespace Vpv
 			}
 			if (!seal->Current())
 			{
-				if (std::atomic_load(&st.bundle))
+				if (std::atomic_load(&st.bundle) || std::atomic_load(&st.pendingCarryBundle))
 					StopBundle(st);
 				st.waiting = "waiting: no Indicator sealed yet";
 				Refresh(st);
@@ -5628,7 +5630,7 @@ namespace Vpv
 			const Dims dims{ srcW, srcH };
 			if (dims.width == 0 || dims.height == 0)
 			{
-				if (std::atomic_load(&st.bundle))
+				if (std::atomic_load(&st.bundle) || std::atomic_load(&st.pendingCarryBundle))
 					StopBundle(st);
 				const uint64_t skipped = VpFrameAnalysis::SourceFrameTap::Skipped(st.host);
 				st.waiting = skipped != 0 ?
@@ -5696,7 +5698,7 @@ namespace Vpv
 			wiring.p13Tap = wiring.dispatcher != nullptr && st.settings.TapRingWanted();
 			const std::shared_ptr<Bundle> pendingCarry = std::atomic_exchange(&st.pendingCarryBundle, std::shared_ptr<Bundle>());
 			const uint64_t pendingCarryEpoch = st.pendingCarryEpoch.exchange(0u, std::memory_order_acq_rel);
-			const std::shared_ptr<Bundle> carrySource = current ? current : pendingCarry;
+			std::shared_ptr<Bundle> carrySource = current;
 			const bool rebuild = !current || !SameDims(current->dims, dims) || !current->wiring.Same(wiring);
 			std::shared_ptr<Bundle> b = current;
 			uint64_t memoEpochPreSeed = 0;
@@ -5707,7 +5709,21 @@ namespace Vpv
 					hostMemo = std::make_shared<VpSkeleton::SkeletonMemo>();   // memo table full: the lane keeps a memo of its own (not reachable by MemoFor)
 				// L-CORE s5: declare render thread immediately, strictly BEFORE BindConsumers / threads.Start() / OnRenderStart.
 				hostMemo->SetRenderThread(std::this_thread::get_id());
-				memoEpochPreSeed = current ? hostMemo->Epoch() : pendingCarryEpoch;
+				if (current)
+				{
+					memoEpochPreSeed = hostMemo->Epoch();
+					if (pendingCarry)
+						pendingCarry->lane.ClearCarried();
+				}
+				else if (pendingCarry && pendingCarry->memo == hostMemo)
+				{
+					carrySource = pendingCarry;
+					memoEpochPreSeed = pendingCarryEpoch;
+				}
+				else if (pendingCarry)
+				{
+					pendingCarry->lane.ClearCarried();
+				}
 				const std::weak_ptr<HostState> weakSt = LaneStateOf(st.host);
 				VpSkeleton::LaneLeaseOf leaseOf = [weakSt](VpSkeleton::ProductId id) {
 					// Any thread: the host's CURRENT bundle is held for the call (the lease then holds the lane state).
@@ -5953,7 +5969,7 @@ namespace Vpv
 				b->lane.Configure(st.settings.lane, b->registry, consumers, gs, card, tier, seq, false,
 					startWorkers_ ? (seq + 1u) : seq);
 				bool seededCpu = false;
-				if (rebuild && carrySource && SameDims(carrySource->dims, dims) && b->memo->Epoch() == memoEpochPreSeed)
+				if (rebuild && carrySource && carrySource->memo == b->memo && SameDims(carrySource->dims, dims) && b->memo->Epoch() == memoEpochPreSeed)
 				{
 					// Carry live-stamp-valid pure causal CPU products (P1/P4) into the replacement lane's own
 					// SlotTable + carried_ cache across same-dims wiring/dispatcher rebuilds (if no concurrent OnQueue

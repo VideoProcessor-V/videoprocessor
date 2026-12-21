@@ -586,6 +586,13 @@ namespace Vpv
 									out.declineReason = "p1_cpu: lane discontinuity handover";
 									return false;
 								}
+								if (!stampStillValid)
+								{
+									out.bytes.clear();
+									out.lanePending = true;
+									out.declineReason = "p1_cpu: frame stamp changed before publish";
+									return false;
+								}
 								if (published && leaseCarried && lease.indicator != nullptr
 									&& !hdr.honoured.ancient && !VpSkeleton::SlotBlocksCarriedWrite(*set, req.seq)
 									&& VpIndicator::SameFor(hdr.honoured, lease.indicator->StampOf(req.seq), p1CarryMask))
@@ -619,13 +626,17 @@ namespace Vpv
 							out.declineReason = "p1_cpu: lane discontinuity handover";
 							return false;
 						}
+						const VpSkeleton::SlotSet* const postSet =
+							(lease.Owned() && lease.table != nullptr)
+							? lease.table->Find(VpSkeleton::kP1HalfLuma)
+							: nullptr;
 						const std::shared_ptr<const VpSkeleton::CarriedCpuCache> postCarried =
 							leaseCarried ? leaseCarried
 							: ((lease.Owned() && lease.carried)
 								? std::static_pointer_cast<const VpSkeleton::CarriedCpuCache>(lease.carried)
 								: std::shared_ptr<const VpSkeleton::CarriedCpuCache>());
 						if (postCarried && lease.indicator != nullptr && !beforeNoLaneStamp.ancient
-							&& (set == nullptr || !VpSkeleton::SlotBlocksCarriedWrite(*set, req.seq)))
+							&& (postSet == nullptr || !VpSkeleton::SlotBlocksCarriedWrite(*postSet, req.seq)))
 						{
 							const VpSkeleton::Node* const p1Node = lease.table ? lease.table->NodeOf(VpSkeleton::kP1HalfLuma) : nullptr;
 							const VpIndicator::CounterMask p1CarryMask = p1Node
