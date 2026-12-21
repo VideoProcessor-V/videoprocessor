@@ -558,11 +558,13 @@ namespace Vpv
 									return false;
 								}
 								set->MarkRenderMade(req.seq);
+								// Copy hdr.honoured BEFORE Publish()/pins.Unpin() releases slot ownership (prevents data race on slot reuse).
+								const VpIndicator::Stamp honouredCopy = hdr.honoured;
 								const VpIndicator::CounterMask p1CarryMask = hdr.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
 								const bool stampStillValid = lease.indicator == nullptr
 									|| (!lease.indicator->HandedOver()
-										&& !hdr.honoured.ancient
-										&& VpIndicator::SameFor(hdr.honoured, lease.indicator->StampOf(req.seq), p1CarryMask));
+										&& !honouredCopy.ancient
+										&& VpIndicator::SameFor(honouredCopy, lease.indicator->StampOf(req.seq), p1CarryMask));
 								bool published = false;
 								if (stampStillValid)
 								{
@@ -586,24 +588,39 @@ namespace Vpv
 									out.declineReason = "p1_cpu: lane discontinuity handover";
 									return false;
 								}
-								if (!stampStillValid || !published)
+								if (!stampStillValid)
 								{
 									out.bytes.clear();
 									out.lanePending = true;
-									out.declineReason = !stampStillValid
-										? "p1_cpu: frame stamp changed before publish"
-										: "p1_cpu: lane publish preempted or abandoned";
+									out.declineReason = "p1_cpu: frame stamp changed before publish";
 									return false;
+								}
+								if (!published)
+								{
+									// Live fill of a frame sealed/preempted during ComputeHalfLuma legitimately gets PublishResult::Late.
+									// Re-validate the frame stamp before returning out.bytes so stale bytes fail closed while valid
+									// live-filled bytes are returned without triggering a duplicate U3 recompute.
+									const bool postStampValid = lease.indicator == nullptr
+										|| (!lease.indicator->HandedOver()
+											&& !honouredCopy.ancient
+											&& VpIndicator::SameFor(honouredCopy, lease.indicator->StampOf(req.seq), p1CarryMask));
+									if (!postStampValid)
+									{
+										out.bytes.clear();
+										out.lanePending = true;
+										out.declineReason = "p1_cpu: frame stamp changed after late publish";
+										return false;
+									}
 								}
 								if (published && leaseCarried && lease.indicator != nullptr
 									&& !lease.indicator->HandedOver()
-									&& !hdr.honoured.ancient && !VpSkeleton::SlotBlocksCarriedWrite(*set, req.seq)
-									&& VpIndicator::SameFor(hdr.honoured, lease.indicator->StampOf(req.seq), p1CarryMask))
+									&& !honouredCopy.ancient && !VpSkeleton::SlotBlocksCarriedWrite(*set, req.seq)
+									&& VpIndicator::SameFor(honouredCopy, lease.indicator->StampOf(req.seq), p1CarryMask))
 								{
 									const_cast<VpSkeleton::CarriedCpuCache*>(leaseCarried.get())->Put(
 										VpSkeleton::kP1HalfLuma, req.seq,
 										std::make_shared<const std::vector<uint8_t>>(out.bytes),
-										hdr.honoured, p1CarryMask);
+										honouredCopy, p1CarryMask);
 								}
 								return true;
 							}
@@ -638,6 +655,7 @@ namespace Vpv
 							? std::static_pointer_cast<const VpSkeleton::CarriedCpuCache>(lease.carried)
 							: std::shared_ptr<const VpSkeleton::CarriedCpuCache>();
 						if (postCarried && lease.indicator != nullptr && !beforeNoLaneStamp.ancient
+							&& beforeNoLaneStamp.era != 0u
 							&& (postSet == nullptr || !VpSkeleton::SlotBlocksCarriedWrite(*postSet, req.seq)))
 						{
 							const VpSkeleton::Node* const p1Node = lease.table ? lease.table->NodeOf(VpSkeleton::kP1HalfLuma) : nullptr;
