@@ -912,6 +912,52 @@ namespace SkeletonCoreContextTestsNs
 			Assert::IsTrue(off.cause == AcquireCause::WrongThread, L"render thread only");
 			SourcePlanes::Forget(&host);
 		}
+
+		// Prophylactic P13 lookahead regression guard: probing a future seq before SourceRing/SourcePlanes
+		// offers it must decline visibly ("seq not offered") WITHOUT permanently latching Entry::Declined,
+		// so a subsequent offer of that same seq succeeds in the same render frame.
+		TEST_METHOD(P13SeqNotOfferedDeclineIsRetryableWhenFrameArrivesLater)
+		{
+			using Vpv::Capture::SourcePlanes;
+			int host = 0;
+			SourcePlanes::BeginFrame(&host);
+
+			pl_tex_t luma = {};
+			luma.params.w = 64;
+			luma.params.h = 36;
+			pl_frame image = {};
+			image.num_planes = 1;
+			image.planes[0].texture = &luma;
+			image.planes[0].components = 1;
+			image.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			image.repr.levels = PL_COLOR_LEVELS_LIMITED;
+
+			SkeletonMemo m;
+			m.SetHost(&host);
+			m.SetRenderThread(std::this_thread::get_id());
+			Assert::IsTrue(m.RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill())
+				== SkeletonMemo::Registration::Registered, L"P13 owner = input/capture");
+
+			// Probe seq 8 BEFORE offering it (mirrors Temporal Detail / LaneAheadSpareWork probing seq+1).
+			const AcquireResult earlyMiss = m.Acquire(kP13SourceRing, 8, AcquireForm::Gpu);
+			Assert::IsTrue(earlyMiss.cause == AcquireCause::OwnerDeclined
+				&& Has(m.LastCause(kP13SourceRing), "seq not offered"),
+				L"unoffered seq 8 must decline visibly with 'seq not offered'");
+
+			// Now offer seq 8 in the same render frame (without calling OnSeal) and re-acquire: must succeed!
+			Assert::IsTrue(SourcePlanes::OfferFrame(&host, 8, 1, image), L"seq 8 offered in same render frame");
+			const AcquireResult arrived = m.Acquire(kP13SourceRing, 8, AcquireForm::Gpu);
+			Assert::IsTrue(arrived.Ok() && arrived.gpu.resource == &luma,
+				L"retryable 'seq not offered' must NOT latch Entry::Declined once seq 8 is offered");
+
+			// Negative control: seq 9 was never offered and must remain declined with exact reason.
+			const AcquireResult stillAbsent = m.Acquire(kP13SourceRing, 9, AcquireForm::Gpu);
+			Assert::IsTrue(stillAbsent.cause == AcquireCause::OwnerDeclined
+				&& Has(m.LastCause(kP13SourceRing), "seq not offered"),
+				L"negative control: unoffered seq 9 must still decline visibly");
+
+			SourcePlanes::Forget(&host);
+		}
 	};
 
 	// A minimal real lane (FirstProducts; CPU producers P1 + P4; one consumer of P4), as in SkeletonAcquireTests.

@@ -6,6 +6,7 @@
 // (the engine's lease holds the shared pair); an unbound engine answers false (what a host without the engine sees).
 #include "pch.h"
 #include "CppUnitTest.h"
+#include <VP-V/modules/motion/estimation/FlowToField.h>
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/modules/motion/estimation/OpticalFlowTrust.h>
 #include <VP-V/modules/motion/estimation/VectorEngine.h>
@@ -694,6 +695,108 @@ namespace VideoProcessorTest
 			Assert::IsTrue(isoEngine.EngineGlobal(21, isoGv));
 			Assert::AreEqual(16.0 * 2.0, isoGv.x, 1e-9);
 			Assert::AreEqual(16.0 * -3.0, isoGv.y, 1e-9);
+		}
+
+		// Prophylactic TD FlowOf fallback unit guard: verifies per-axis anisotropic resampling from NVOF P2 FlowView
+		// (rawBackward + CellTrustBackward and rawForward + CellTrust) onto Temporal Detail's 16-px grid, plus
+		// fail-closed negative controls when trustMemo is absent or every cell has zero trust.
+		TEST_METHOD(FlowToFieldResamplesAnisotropicBackwardAndForwardWithTrustNegativeControl)
+		{
+			const int sourceW = 1920, sourceH = 802;
+			const int engineW = 480, engineH = 201;
+			auto flow = std::make_shared<MotionAhead::Flow>();
+			flow->halfW = engineW;
+			flow->halfH = engineH;
+			flow->gridW = (engineW + 3) / 4;
+			flow->gridH = (engineH + 3) / 4;
+			const size_t cells = static_cast<size_t>(flow->gridW) * static_cast<size_t>(flow->gridH);
+			flow->forward.reserve(cells * 2u);
+			flow->backward.reserve(cells * 2u);
+			flow->forwardCost.assign(cells, 4u);
+			flow->backwardCost.assign(cells, 4u);
+			// Consistent pair: forward = (+2.0, -3.0) engine px -> backward = (-2.0, +3.0) engine px (0 fbError).
+			for (size_t i = 0; i < cells; ++i)
+			{
+				flow->forward.push_back(static_cast<int16_t>(64));
+				flow->forward.push_back(static_cast<int16_t>(-96));
+				flow->backward.push_back(static_cast<int16_t>(-64));
+				flow->backward.push_back(static_cast<int16_t>(96));
+			}
+			MotionAhead::FlowGlobals(*flow, true);
+			MotionAhead::FlowExtras(*flow);
+
+			VpMotion::VectorEngine engine;
+			engine.PublishProducer(std::make_shared<MotionAhead::Producer>());
+			engine.NoteFlowSourceSize(sourceW, sourceH, engineW, engineH);
+			engine.motionValidity.NoteKept(10);
+			engine.motionValidity.NoteKept(11);
+			Assert::IsTrue(engine.p2Slot->Publish(10, 11, engine.p2Slot->Generation(), flow));
+
+			VpMotion::FlowView view;
+			Assert::IsTrue(engine.FlowOf(11, view));
+
+			const double scaleX = static_cast<double>(sourceW) / static_cast<double>(engineW);
+			const double scaleY = static_cast<double>(sourceH) / static_cast<double>(engineH);
+			const int expectedCw = (sourceW + 15) / 16;
+			const int expectedCh = (sourceH + 15) / 16;
+
+			std::vector<float> bwdRgba;
+			int cw = 0, ch = 0;
+			Assert::IsTrue(VpMotion::ResampleFlowViewToRgbaField(
+				view, /*backward=*/true, VpMotion::kDefaultFlowTrustToleranceEnginePx,
+				sourceW, sourceH, 16, bwdRgba, cw, ch),
+				L"valid NVOF FlowView with backward vectors and CellTrustBackward must resample cleanly");
+			Assert::AreEqual(expectedCw, cw);
+			Assert::AreEqual(expectedCh, ch);
+			Assert::AreEqual(static_cast<size_t>(expectedCw) * static_cast<size_t>(expectedCh) * 4u, bwdRgba.size());
+			Assert::AreEqual(static_cast<float>(-2.0 * scaleX), bwdRgba[0], 1e-4f);
+			Assert::AreEqual(static_cast<float>(3.0 * scaleY), bwdRgba[1], 1e-4f);
+			Assert::IsTrue(bwdRgba[2] > 0.5f && bwdRgba[2] <= 1.0f, L"mean cell trust must be positive and bounded");
+			Assert::AreEqual(0.0f, bwdRgba[3], 0.0f);
+			const size_t lastCellOff = (static_cast<size_t>(expectedCw) * static_cast<size_t>(expectedCh) - 1u) * 4u;
+			Assert::AreEqual(static_cast<float>(-2.0 * scaleX), bwdRgba[lastCellOff + 0u], 1e-4f);
+			Assert::AreEqual(static_cast<float>(3.0 * scaleY), bwdRgba[lastCellOff + 1u], 1e-4f);
+
+			std::vector<float> fwdRgba;
+			Assert::IsTrue(VpMotion::ResampleFlowViewToRgbaField(
+				view, /*backward=*/false, VpMotion::kDefaultFlowTrustToleranceEnginePx,
+				sourceW, sourceH, 16, fwdRgba, cw, ch),
+				L"valid NVOF FlowView with forward vectors and CellTrust must resample cleanly");
+			Assert::AreEqual(static_cast<float>(2.0 * scaleX), fwdRgba[0], 1e-4f);
+			Assert::AreEqual(static_cast<float>(-3.0 * scaleY), fwdRgba[1], 1e-4f);
+			Assert::IsTrue(fwdRgba[2] > 0.5f && fwdRgba[2] <= 1.0f, L"forward mean cell trust must be positive and bounded");
+			Assert::AreEqual(0.0f, fwdRgba[3], 0.0f);
+			Assert::AreEqual(static_cast<float>(2.0 * scaleX), fwdRgba[lastCellOff + 0u], 1e-4f);
+			Assert::AreEqual(static_cast<float>(-3.0 * scaleY), fwdRgba[lastCellOff + 1u], 1e-4f);
+			Assert::IsTrue(std::abs(fwdRgba[1] - static_cast<float>(-3.0 * scaleX)) > 0.02f,
+				L"anisotropic Y resampling must use enginePxToSourceY, not isotropic enginePxToSource");
+
+			// Negative control 1: absent trustMemo must fail closed (never fabricate trust).
+			VpMotion::FlowView noMemo = view;
+			noMemo.trustMemo = nullptr;
+			std::vector<float> badRgba;
+			Assert::IsFalse(VpMotion::ResampleFlowViewToRgbaField(
+				noMemo, /*backward=*/true, VpMotion::kDefaultFlowTrustToleranceEnginePx,
+				sourceW, sourceH, 16, badRgba, cw, ch),
+				L"negative control: absent trustMemo must fail closed");
+			Assert::IsTrue(badRgba.empty());
+
+			// Negative control 2: zero-trust memo must fail closed.
+			struct ZeroTrustMemo final : VpMotion::IFlowTrustMemo
+			{
+				std::vector<float> zeros;
+				const float* CellTrust(float) const override { return zeros.data(); }
+				const float* CellTrustBackward(float) const override { return zeros.data(); }
+			};
+			ZeroTrustMemo zeroMemo;
+			zeroMemo.zeros.assign(cells, 0.0f);
+			VpMotion::FlowView zeroTrustView = view;
+			zeroTrustView.trustMemo = &zeroMemo;
+			Assert::IsFalse(VpMotion::ResampleFlowViewToRgbaField(
+				zeroTrustView, /*backward=*/false, VpMotion::kDefaultFlowTrustToleranceEnginePx,
+				sourceW, sourceH, 16, badRgba, cw, ch),
+				L"negative control: all-zero trust must fail closed");
+			Assert::IsTrue(badRgba.empty());
 		}
 	};
 }

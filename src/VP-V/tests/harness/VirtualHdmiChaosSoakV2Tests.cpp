@@ -2014,13 +2014,18 @@ namespace VirtualHdmiChaosSoakV2Test
 				ioState.lastDrainedPreTotal = ioState.preTotal;
 				ioState.lastDrainFrame = f;
 				ioAction.send = false;
+				// Hold logicalTick steady across non-blocking drain skips so the next sent frame does not
+				// inject a 2*framePeriodMs (84-96 ms) timestamp jump exceeding the 1.5x (62.56 ms) PPM break cliff.
+				ioAction.advanceLogicalTick = false;
 				return;
 			}
 			if (ioState.preTotal < 2 && f < mutateDeadlineFrame)
 				return;
 			Assert::IsTrue(ioState.preTotal >= 2 && ioState.preReused > 0,
 				WideOf(label + ": pre-mutation RepeatRenderReuse failed to reuse cadence repeats by f=" +
-					std::to_string(f) + " (dejudderStatus='" + dejStr + "')").c_str());
+					std::to_string(f) + " (qSize=" + std::to_string(h.renderer->GetFrameQueueSize()) +
+					", preDrainSkips=" + std::to_string(ioState.skips.preDrainSkips) +
+					", dejudderStatus='" + dejStr + "')").c_str());
 
 			// 2. Lock-step park S_head_repeat (cadenceRepeat=true, sourceSequence == S_head) at m_frameQueue.front()
 			//    right after S_head (!cadenceRepeat) renders and writes capPre!
@@ -2483,7 +2488,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			std::vector<MemorySample> warpMainMemSamples;
 			size_t postRebuildNonZeroVramSamples = 0;
 			SameSourceSeqReuseHandshakeState warpReuseState;
-			LiveTransitionProgressTracker warpMainProgress(/*transitionFrameIdx=*/34);
+			LiveTransitionProgressTracker warpMainProgress(/*transitionFrameIdx=*/42);
 			LiveTransitionProgressTracker warpRebuildProgress(/*transitionFrameIdx=*/62);
 			bool switchedToHdrP210 = false;
 			const Hdr10PlusMetadata hdr10PlusMeta = MakeSyntheticHdr10PlusDynamicMeta(1200.0, 0.45, 0.50);
@@ -2523,7 +2528,7 @@ namespace VirtualHdmiChaosSoakV2Test
 					}
 				}
 				RunSameSourceSeqCadenceReuseAndLiveInvalidation(
-					f, /*preInjectFrame=*/12, /*mutateDeadlineFrame=*/34, h, optMain, sdrLetterboxP010,
+					f, /*preInjectFrame=*/12, /*mutateDeadlineFrame=*/42, h, optMain, sdrLetterboxP010,
 					liveMutatedCfgPath, "WarpSmoke live LUT/TD toggle", warpReuseState, act);
 				if (warpReuseState.completedFrame == f)
 					warpMainProgress.transitionFrame = f;
@@ -3501,21 +3506,21 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.totalFrames = 116;
 			opt4k.warmupFrames = 12;
 			opt4k.allowOccludedOffscreen = true;
-			opt4k.captureAtFrames = { 58 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
+			opt4k.captureAtFrames = { 66 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
 			opt4k.memorySampleStride = 4;
 			opt4k.latencySampleStride = 9; // 9 * 42 ms = 378 ms ExitLatencyMs() per-submitted-frame sampling (matches Endurance 4K)
 
 			SameSourceSeqReuseHandshakeState legAReuseState;
-			LiveTransitionProgressTracker legAProgress(/*transitionFrameIdx=*/44);
+			LiveTransitionProgressTracker legAProgress(/*transitionFrameIdx=*/52);
 			opt4k.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 				FrameAction act;
 				RunSameSourceSeqCadenceReuseAndLiveInvalidation(
-					f, /*preInjectFrame=*/18, /*mutateDeadlineFrame=*/44, h, opt4k, frame4kHdrPqP010,
+					f, /*preInjectFrame=*/18, /*mutateDeadlineFrame=*/52, h, opt4k, frame4kHdrPqP010,
 					liveToggle1Path, "WaveSeal 4K60-Lean live toggle", legAReuseState, act);
 				if (legAReuseState.completedFrame == f)
 					legAProgress.transitionFrame = f;
 				legAProgress.ObserveFrame(f, h.renderer);
-				if (h.renderer != nullptr && legAReuseState.completed && f >= 50)
+				if (h.renderer != nullptr && legAReuseState.completed && f >= 58)
 				{
 					(void)VpvCalls::NoteNextFrameHdr10Plus(
 						h.renderer, (f >= 78) ? hdr10PlusMetaB : hdr10PlusMetaA);
@@ -4550,7 +4555,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				opt.totalFrames = is4kRun ? 88 : 112;
 				opt.warmupFrames = 10;
 				opt.allowOccludedOffscreen = true;
-				opt.captureAtFrames = { 48 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
+				opt.captureAtFrames = { 56 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
 				opt.memorySampleStride = 4;
 				opt.latencySampleStride = is4kRun ? 9 : 20; // 9*42=378ms (4K), 20*42=840ms (+6.0ms phase shift on 1080p, matching ExhaustiveSoak)
 
@@ -4608,17 +4613,17 @@ namespace VirtualHdmiChaosSoakV2Test
 					mf << BuildWaveAChaosConfigText(mid, runCapturePath);
 				}
 				SameSourceSeqReuseHandshakeState runReuseState;
-				LiveTransitionProgressTracker runProgress(/*transitionFrameIdx=*/34);
+				LiveTransitionProgressTracker runProgress(/*transitionFrameIdx=*/44);
 				const Hdr10PlusMetadata dynMeta = MakeSyntheticHdr10PlusDynamicMeta(1600.0, 0.42, 0.50);
 				opt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 					FrameAction act;
 					RunSameSourceSeqCadenceReuseAndLiveInvalidation(
-						f, /*preInjectFrame=*/14, /*mutateDeadlineFrame=*/34, h, opt, *chosenFrame,
+						f, /*preInjectFrame=*/14, /*mutateDeadlineFrame=*/44, h, opt, *chosenFrame,
 						midTogglePath, runLabel + " live toggle", runReuseState, act);
 					if (runReuseState.completedFrame == f)
 						runProgress.transitionFrame = f;
 					runProgress.ObserveFrame(f, h.renderer);
-					if (injectHdr10Plus && h.renderer != nullptr && runReuseState.completed && f >= 40)
+					if (injectHdr10Plus && h.renderer != nullptr && runReuseState.completed && f >= 50)
 						(void)VpvCalls::NoteNextFrameHdr10Plus(h.renderer, dynMeta);
 					slotBuf.resize(chosenFrame->size());
 					std::memcpy(slotBuf.data(), chosenFrame->data(), chosenFrame->size());
@@ -4650,7 +4655,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				ChaosSoakV2::Oracle3VramTrace perRunVram;
 				perRunVram.traceName = runLabel;
 				perRunVram.hardwareRequired = true;
-				const int perRunPostMutSampleIdx = (std::max)(0, 36 - opt.warmupFrames); // ms.frameIndex = f - opt.warmupFrames
+				const int perRunPostMutSampleIdx = (std::max)(0, 46 - opt.warmupFrames); // mutateDeadlineFrame(44) + 2; ms.frameIndex = f - opt.warmupFrames
 				perRunVram.warmupEndFrame = perRunPostMutSampleIdx;
 				perRunVram.minSteadySamples = 3u;
 				perRunVram.geometry = enduranceVramTrace.geometry;
@@ -4676,7 +4681,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				std::vector<LatencySample> steadyEnduranceLat;
 				for (const auto& s : leg.latencySamples)
 				{
-					if (s.frameIndex >= 36)
+					if (s.frameIndex >= 46)
 						steadyEnduranceLat.push_back(s);
 				}
 				constexpr LatencyWindowSpec kChaosEnduranceLatencySpec{ "ChaosSoakV2 Endurance stall-free window", 3u };

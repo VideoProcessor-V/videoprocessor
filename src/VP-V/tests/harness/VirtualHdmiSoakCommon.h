@@ -1954,6 +1954,7 @@ namespace SoakCommon
 	struct FrameAction
 	{
 		bool send = true;
+		bool advanceLogicalTick = true; // false on non-blocking drain skips so next sent timestamp stays continuous (no fake PPM break)
 		bool resetBefore = false;
 		bool rebuildRendererForState = false;
 		uint64_t overrideSeq = 0;
@@ -2400,7 +2401,8 @@ namespace SoakCommon
 				handle.renderer->OnVideoFrame(vf);
 				++res.framesSent;
 			}
-			++logicalTick;
+			if (action.advanceLogicalTick)
+				++logicalTick;
 
 			// Normal single-shot captures
 			for (size_t ci = 0; ci < opt.captureAtFrames.size(); ++ci)

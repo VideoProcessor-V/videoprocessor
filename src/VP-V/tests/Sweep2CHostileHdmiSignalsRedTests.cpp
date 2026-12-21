@@ -1286,22 +1286,24 @@ namespace VpvSweep2CRedTests
 			const Dejudder::Settings tinySrc = Dejudder::MotionWarp::Scaled(given, 1080);
 			Assert::AreEqual(1, tinySrc.holdHysteresis);
 
-			// Huge sourceHz -> r = 24 / 1e20 = 2.4e-19 -> scaledHold = 1.66e19 >> INT_MAX -> clamps to INT_MAX!
+			// Huge sourceHz -> r = 24 / 1e20 = 2.4e-19 -> scaledHold = 1.66e19 >> 2048 -> clamps to 2048
+			// (the exact integer ceiling representable in rgba16f hold-state textures, matching DejudderWarp.cpp:2575-2581).
 			given.sourceHz = 1.0e20;
 			const Dejudder::Settings hugeSrc = Dejudder::MotionWarp::Scaled(given, 1080);
-			Assert::AreEqual((std::numeric_limits<int>::max)(), hugeSrc.holdHysteresis,
-				L"Extreme sourceHz/referenceRateHz ratio must clamp holdHysteresis to INT_MAX without lround overflow");
+			Assert::AreEqual(2048, hugeSrc.holdHysteresis,
+				L"Extreme sourceHz/referenceRateHz ratio must clamp holdHysteresis to rgba16f exact ceiling (2048) without lround overflow");
 
 			// Non-finite sourceHz leaves holdHysteresis untouched.
 			given.sourceHz = inf;
 			const Dejudder::Settings infSrc = Dejudder::MotionWarp::Scaled(given, 1080);
 			Assert::AreEqual(4, infSrc.holdHysteresis);
 
-			// Same-input negative control: scaledHold = 4 / (24 / 1e20) = 1.666e19 exceeds 32-bit LLP64 LONG_MAX (2.147e9).
+			// Same-input negative control: scaledHold = 4 / (24 / 1e20) = 1.666e19 exceeds both rgba16f 2048 and 32-bit LLP64 LONG_MAX (2.147e9).
 			const double rHuge = 24.0 / 1.0e20;
 			const double unfixedScaledHold = 4.0 / rHuge;
-			Assert::IsTrue(unfixedScaledHold > static_cast<double>((std::numeric_limits<int>::max)()),
-				L"Negative control: unfixed holdHysteresis / r exceeds LLP64 LONG_MAX / INT_MAX by >10^9x");
+			Assert::IsTrue(unfixedScaledHold > static_cast<double>((std::numeric_limits<int>::max)())
+				&& unfixedScaledHold > 2048.0,
+				L"Negative control: unfixed holdHysteresis / r exceeds both rgba16f 2048 and LLP64 LONG_MAX / INT_MAX");
 		}
 
 		// SW2C-23: CameraLink::ParseGuidanceCounts rejects NaN/+Inf and saturates uint32_t sums without wraparound.
