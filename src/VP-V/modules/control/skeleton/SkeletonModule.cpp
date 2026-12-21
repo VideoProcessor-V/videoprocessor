@@ -5788,7 +5788,7 @@ namespace Vpv
 					current->threads.Stop();   // GEM SK-LIFECYCLE: the current bundle's workers are joined before the replacement is built
 					st.oldBundleJobsJoined = true;
 				}
-				if (carrySource)
+				if (current || carrySource || (pendingCarry && pendingCarry->memo == hostMemo))
 				{
 					if (const std::shared_ptr<MemoHost> mhq = MemoEntryOf(st.host))
 					{
