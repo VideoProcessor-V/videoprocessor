@@ -161,7 +161,7 @@ namespace VpvHostTeardown
 						rs->m_pendingDynamicDriveAttach.store(false, std::memory_order_release);
 						rs->m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
 						{
-							std::lock_guard<std::mutex> queueGuard(ctx.renderer->m_queueMutex);
+							std::lock_guard<std::mutex> queueGuard(rs->m_queueMutex);
 							rs->m_dequeuedCadenceRepeatInFlight = false;
 							rs->m_dequeuedRenderInFlight = false;
 							rs->m_dequeuedRenderStartQpc = 0;

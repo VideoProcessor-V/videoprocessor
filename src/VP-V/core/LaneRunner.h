@@ -692,22 +692,29 @@ private:
         // Runs strictly outside cpuChunkMutex (adopt_ takes SkeletonMemo's lock).
         if (adopt_ && st.node->backend == Backend::Cpu && job.out != nullptr && job.outBytes != 0
             && adopt_(st.node->id, st.seq, job.out, job.outBytes)) {
-            std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
-            bool adoptFresh = true;
-            if (indicator_ != nullptr) {
-                const VpIndicator::Stamp cur = indicator_->StampOf(st.seq);
-                if (DiscontinuityMoved(st.seq, &cur)
-                    || !VpIndicator::SameFor(hdr.honoured, cur, st.node->reads)
-                    || (indicator_->HasSealed() && st.seq + st.node->sealLag <= indicator_->LastSealed()))
-                    adoptFresh = false;
+            bool adopted = false;
+            {
+                std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
+                bool adoptFresh = true;
+                if (indicator_ != nullptr) {
+                    const VpIndicator::Stamp cur = indicator_->StampOf(st.seq);
+                    if (DiscontinuityMoved(st.seq, &cur)
+                        || !VpIndicator::SameFor(hdr.honoured, cur, st.node->reads)
+                        || (indicator_->HasSealed() && st.seq + st.node->sealLag <= indicator_->LastSealed()))
+                        adoptFresh = false;
+                }
+                if (!st.laned.load(std::memory_order_acquire) || !adoptFresh || !st.set->LaneContinue(st.ticket)) {
+                    st.phase.store(Phase::Abandoning, std::memory_order_release);
+                    return true;
+                }
+                st.counters.workerAdopted.fetch_add(1, std::memory_order_relaxed);
+                st.activeSeq.store(st.seq, std::memory_order_release);
+                st.phase.store(Phase::Completing, std::memory_order_release);   // began stays false: nothing was submitted (the default fence values apply)
+                adopted = true;
             }
-            if (!st.laned.load(std::memory_order_acquire) || !adoptFresh || !st.set->LaneContinue(st.ticket)) {
-                st.phase.store(Phase::Abandoning, std::memory_order_release);
-                return true;
-            }
-            st.counters.workerAdopted.fetch_add(1, std::memory_order_relaxed);
-            st.activeSeq.store(st.seq, std::memory_order_release);
-            st.phase.store(Phase::Completing, std::memory_order_release);   // began stays false: nothing was submitted (the default fence values apply)
+            // Notify SkeletonMemo strictly AFTER unlocking cpuChunkMutex (preserves stepMutex -> SkeletonMemo::mutex_ -> cpuChunkMutex).
+            if (adopted && carriedAdoptedSink_)
+                carriedAdoptedSink_(st.node->id);
             return true;
         }
 

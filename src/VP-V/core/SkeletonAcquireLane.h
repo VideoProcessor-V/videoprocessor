@@ -238,12 +238,10 @@ inline void BindLaneToMemo(AnalysisLane& lane, SkeletonMemo& memo, LaneGpuHandle
     SkeletonMemo* m = &memo;
     lane.SetAheadSinks([m](ProductId id) { m->NoteSealComputedReduced(id); }, [m](ProductId id) { m->NoteWorkerReused(id); });
     // C5-SKREDS MUST-1: the lane WORKER adopts a reader's owner-fill publication of a frame (an ahead frame the lane could not hold
-    // when it was asked: the memo's spot) instead of computing it again, as the seal does below. Counted workerAdopted.
+    // when it was asked: the memo's spot) instead of computing it again, as the seal does below. Counted workerAdopted via the
+    // post-check workerAdoptedSink_ (so raced/abandoned adoptions and render-thread RunAheadNowAt never inflate memo->workerAdopted).
     lane.SetWorkerAdopt([m](ProductId id, uint64_t seq, uint8_t* dst, size_t n) {
-        if (!m->CopyPublished(id, seq, dst, n))
-            return false;
-        m->NoteWorkerAdopted(id);
-        return true;
+        return m->CopyPublished(id, seq, dst, n);
     });
     lane.SetWorkerAdoptedSink([m](ProductId id) { m->NoteWorkerAdopted(id); });
     lane.SetPublishedLookup([m](ProductId id, uint64_t seq, uint8_t* dst, size_t n) {

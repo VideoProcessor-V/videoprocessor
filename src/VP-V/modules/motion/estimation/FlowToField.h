@@ -39,6 +39,7 @@ namespace VpMotion
 		outCellsH = 0;
 
 		if (srcW <= 0 || srcH <= 0 || targetBlockPx <= 0 ||
+			!std::isfinite(trustTolEnginePx) || trustTolEnginePx <= 0.0f ||
 			fv.gridW <= 0 || fv.gridH <= 0 ||
 			!std::isfinite(fv.rawUnitsPerEnginePx) || fv.rawUnitsPerEnginePx <= 0.0 ||
 			!std::isfinite(fv.enginePxToSource) || fv.enginePxToSource <= 0.0 ||

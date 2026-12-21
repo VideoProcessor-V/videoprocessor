@@ -1727,7 +1727,21 @@ void VpvHostAccess::AfterPresent(
 										}
 									}
 									if (!sameSeqRemaining)
-										rs->m_frameMeta.erase(dropped.sourceSequence);
+									{
+										const auto dropMetaIt = rs->m_frameMeta.find(dropped.sourceSequence);
+										if (dropMetaIt != rs->m_frameMeta.end())
+										{
+											const bool hadTransition = dropMetaIt->second.stateTransitionBefore;
+											rs->m_frameMeta.erase(dropMetaIt);
+											if (hadTransition)
+											{
+												if (!s.ownerRenderer->m_frameQueue.empty())
+													rs->m_frameMeta[s.ownerRenderer->m_frameQueue.front().sourceSequence].stateTransitionBefore = true;
+												else
+													rs->m_pendingDequeuedStateTransition.store(true, std::memory_order_release);
+											}
+										}
+									}
 									s.ownerRenderer->m_activePictureTimeline.MarkDiscarded(
 										dropped.activePictureIdentity,
 										dropped.frame.GetCounter(),

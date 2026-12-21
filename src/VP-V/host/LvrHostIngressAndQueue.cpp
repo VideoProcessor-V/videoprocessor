@@ -319,6 +319,7 @@ void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFram
 	bool queueEmptyAfterDrop = false;
 	{
 		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
+		rs->m_backlogRun.Reset();
 		bool droppedTransition = false;
 		if (r.m_frameQueue.empty())
 		{
@@ -1963,7 +1964,21 @@ void VpvHostAccess::PlanOutputs(
 						}
 					}
 					if (!sameSeqRemaining)
-						rs.m_frameMeta.erase(dropped.sourceSequence);
+					{
+						const auto dropMetaIt = rs.m_frameMeta.find(dropped.sourceSequence);
+						if (dropMetaIt != rs.m_frameMeta.end())
+						{
+							const bool hadTransition = dropMetaIt->second.stateTransitionBefore;
+							rs.m_frameMeta.erase(dropMetaIt);
+							if (hadTransition)
+							{
+								if (!r.m_frameQueue.empty())
+									rs.m_frameMeta[r.m_frameQueue.front().sourceSequence].stateTransitionBefore = true;
+								else
+									rs.m_pendingDequeuedStateTransition.store(true, std::memory_order_release);
+							}
+						}
+					}
 					r.m_activePictureTimeline.MarkDiscarded(
 						dropped.activePictureIdentity,
 						dropped.frame.GetCounter(),
