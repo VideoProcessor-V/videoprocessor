@@ -2097,8 +2097,8 @@ namespace VpMotion
 		const int blockPx = MotionAhead::Flow::kBlockPx;
 		const int blocksX = (f.halfW + blockPx - 1) / blockPx, blocksY = (f.halfH + blockPx - 1) / blockPx;
 		std::vector<float> blockCostLocal, cellErrorLocal;
-		// The forward direction uses the producer's CostWeights / FbError when it worked them out; the backward direction (fields
-		// swapped: the backward costs, FbError(backward, forward)) has no producer extra and is worked out here, once.
+		// Both directions reuse the producer's precomputed CostWeights / FbError when present (costWeight/fbError for forward;
+		// costWeightBackward/fbErrorBackward for backward), falling back to a one-time local compute only when absent.
 		const std::vector<int16_t>& vec = backward ? f.backward : f.forward;
 		const std::vector<int16_t>& other = backward ? f.forward : f.backward;
 		const std::vector<uint8_t>& cost = backward ? f.backwardCost : f.forwardCost;

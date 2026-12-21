@@ -3,7 +3,7 @@
 #pragma once
 
 // Pure C++14 conversion from a native NVOF P2 FlowView (VectorEngine::FlowOf) into a
-// 16-px source-grid RGBA32F motion field (vx, vy, trust, 0.0f) in source-pixel units.
+// 16-px source-grid RGBA32F motion field (vx, vy, trust, fbError_srcPx_or_neg1) in source-pixel units.
 // Keeps zero GPU/libplacebo header dependencies so both Temporal Detail and unit tests
 // can consume and verify it directly.
 

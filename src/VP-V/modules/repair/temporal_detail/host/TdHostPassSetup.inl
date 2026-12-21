@@ -680,14 +680,21 @@
 						if (!res.ok)
 						{
 							const char* bwdWhy = res.reason;
-							res = gpu_->flowBridge.ResolveFlowSlot(
-								gpu, fmtRGBA32, TdFlowBridge::kSlotPrev, flowPrev, motionEra,
-								/*backward=*/false, /*isCameraStream=*/false,
-								VpMotion::kDefaultFlowTrustToleranceEnginePx,
-								flowSrcW, flowSrcH, kTdMotionCellPx, effHost);
-							usedFwdInvert = res.ok;
-							if (!res.ok)
-								prevMotWhy = (bwdWhy != nullptr && bwdWhy[0] != '\0') ? bwdWhy : res.reason;
+							if (bwdWhy != nullptr && std::strcmp(bwdWhy, "vram-shed") == 0)
+							{
+								prevMotWhy = bwdWhy;
+							}
+							else
+							{
+								res = gpu_->flowBridge.ResolveFlowSlot(
+									gpu, fmtRGBA32, TdFlowBridge::kSlotPrev, flowPrev, motionEra,
+									/*backward=*/false, /*isCameraStream=*/false,
+									VpMotion::kDefaultFlowTrustToleranceEnginePx,
+									flowSrcW, flowSrcH, kTdMotionCellPx, effHost);
+								usedFwdInvert = res.ok;
+								if (!res.ok)
+									prevMotWhy = (bwdWhy != nullptr && bwdWhy[0] != '\0') ? bwdWhy : res.reason;
+							}
 						}
 						if (res.ok && res.tex != nullptr)
 						{

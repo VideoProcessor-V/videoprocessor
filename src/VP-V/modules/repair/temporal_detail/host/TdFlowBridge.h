@@ -323,8 +323,18 @@ namespace TdV2
 
 			const size_t expected = static_cast<size_t>(cw) * static_cast<size_t>(ch) * 4u;
 			if (slot.rgbaScratch.size() != expected ||
-				!Gpu::Detail::EnsureTex(gpu, slot.tex, cw, ch, fmtRGBA32, true, false, true, false) ||
-				!Gpu::Detail::UploadFloats(gpu, slot.tex, slot.rgbaScratch.data()))
+				!Gpu::Detail::EnsureTex(gpu, slot.tex, cw, ch, fmtRGBA32, true, false, true, false))
+			{
+				slot.valid = false;
+				slot.hasFbError = false;
+				++stats_.uploadFailures;
+				out.reason = "upload-failed";
+				return out;
+			}
+			// Record creating device immediately after EnsureTex succeeds so a subsequent UploadFloats failure
+			// never leaves slot.tex owned by gpu with ownerGpu_ == nullptr.
+			ownerGpu_ = gpu;
+			if (!Gpu::Detail::UploadFloats(gpu, slot.tex, slot.rgbaScratch.data()))
 			{
 				slot.valid = false;
 				slot.hasFbError = false;
@@ -333,7 +343,6 @@ namespace TdV2
 				return out;
 			}
 
-			ownerGpu_ = gpu;
 			slot.key = key;
 			slot.valid = true;
 			slot.hasFbError = hasFb;
@@ -382,6 +391,7 @@ namespace TdV2
 				++stats_.uploadFailures;
 				return nullptr;
 			}
+			ownerGpu_ = gpu;
 			const size_t n = static_cast<size_t>(mf->cellsW) * static_cast<size_t>(mf->cellsH);
 			slot.rgbaScratch.assign(n * 4u, 0.0f);
 			for (size_t i = 0; i < n; ++i)
@@ -401,7 +411,6 @@ namespace TdV2
 				++stats_.uploadFailures;
 				return nullptr;
 			}
-			ownerGpu_ = gpu;
 			slot.cellsW = mf->cellsW;
 			slot.cellsH = mf->cellsH;
 			++stats_.cpuFallbackUploads;
