@@ -2816,6 +2816,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.framePeriodMs = 42;
 					if (active)
 					{
+						opt.queueCapacity = 10;        // Avoids HoldForCapacity(8) capping targetFrames under 400 ms delay budget
 						opt.queueSteadyPolicy = 5;     // >= wanted(1) + kBudgetMinQueued(3) so FitDelayBudget admits render_ahead on hybrid GPU
 						opt.queueDelayBudgetMs = 400;  // Fits 5 queued 24p frames (~208 ms) + swapchain so activeQueueTarget reaches 5 instead of capping at 2
 					}
@@ -3027,6 +3028,9 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.name = tag;
 					opt.useSections = true;
 					opt.sections = MakeProbeSec(inCfg.c_str(), scCfg.c_str());
+					// Clear legacy [vprenderer] deband: off so QualityProfileMigration does not overwrite
+					// [vprenderer.scaling.soak] deband_strength: light|default with off (matches ExhaustiveSoakTests).
+					opt.sections.base.clear();
 					opt.width = W; opt.height = H;
 					opt.windowWidth = W; opt.windowHeight = H;
 					opt.encoding = VideoFrameEncoding::P010;

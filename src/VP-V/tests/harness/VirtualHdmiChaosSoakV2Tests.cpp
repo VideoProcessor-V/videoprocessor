@@ -3381,43 +3381,24 @@ namespace VirtualHdmiChaosSoakV2Test
 
 			// Pre-warm DbgHelp PDB symbolization (VP_DEBUG_COMPUTE_ONCE=1) + 3840x2160 PQ, HDR10+ DTM, & MotionWarmupJob
 			// WarmCacheMarker into VP_TEST_SHADER_CACHE_DIR before the timed 4K60-Lean matrix leg.
+			// Run the lightweight liveToggle1 prewarm FIRST and the full 28-frame lean4k prewarm SECOND so the GPU
+			// finishes warm in P0 on lean4k's exact pipeline immediately before opt4k opens.
 			{
-				std::array<Oracle1TrackedSourceBuffer, 16> warmOptDrainBufs;
-				SoakLegOptions warmOpt;
-				warmOpt.name = "WaveSeal-4K60Lean-ShaderAndSymbolPrewarm";
-				warmOpt.plainConfig = true;
-				warmOpt.configText = BuildWaveAChaosConfigText(lean4k);
-				warmOpt.width = k4kW; warmOpt.height = k4kH;
-				warmOpt.windowWidth = 1920; warmOpt.windowHeight = 1080;
-				warmOpt.encoding = VideoFrameEncoding::P010;
-				warmOpt.eotf = EOTF::PQ;
-				warmOpt.colorspace = ColorSpace::BT_2020;
-				warmOpt.rateNum = 24000; warmOpt.rateDen = 1001;
-				warmOpt.framePeriodMs = 60;
-				warmOpt.queueCapacity = 12;
-				warmOpt.queueDelayBudgetMs = 80;
-				warmOpt.totalFrames = 28;
-				warmOpt.warmupFrames = 28;
-				warmOpt.allowOccludedOffscreen = true;
-				warmOpt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
-					FrameAction act;
-					if (h.renderer != nullptr && f >= 10)
-						(void)VpvCalls::NoteNextFrameHdr10Plus(h.renderer, (f >= 18) ? hdr10PlusMetaB : hdr10PlusMetaA);
-					slotBuf.resize(frame4kHdrPqP010.size());
-					std::memcpy(slotBuf.data(), frame4kHdrPqP010.data(), frame4kHdrPqP010.size());
-					act.customBuffer = &slotBuf;
-					return act;
-				};
-				warmOpt.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
-					drain4kMotionWarmupToCache(h, frame4kHdrPqP010, warmOptDrainBufs, warmOpt.framePeriodMs);
-				};
-				const SoakLegResult warmLeg = RunSoakLeg(warmOpt, { frame4kHdrPqP010 }, env.nvMon, env.cfgPath);
-				Assert::IsTrue(warmLeg.created, WideOf(warmOpt.name + ": pre-warm renderer failed to open: " + warmLeg.errorDetail).c_str());
-				Assert::AreEqual(0, warmLeg.logErrorsOrNans,
-					WideOf(warmOpt.name + ": unexpected pre-warm renderer error/NaN: " + warmLeg.errorDetail).c_str());
+				SoakLegOptions warmBase;
+				warmBase.plainConfig = true;
+				warmBase.width = k4kW; warmBase.height = k4kH;
+				warmBase.windowWidth = 1920; warmBase.windowHeight = 1080;
+				warmBase.encoding = VideoFrameEncoding::P010;
+				warmBase.eotf = EOTF::PQ;
+				warmBase.colorspace = ColorSpace::BT_2020;
+				warmBase.rateNum = 24000; warmBase.rateDen = 1001;
+				warmBase.framePeriodMs = 60;
+				warmBase.queueCapacity = 12;
+				warmBase.queueDelayBudgetMs = 80;
+				warmBase.allowOccludedOffscreen = true;
 
 				std::array<Oracle1TrackedSourceBuffer, 16> warmToggle1DrainBufs;
-				SoakLegOptions warmOptToggle1 = warmOpt;
+				SoakLegOptions warmOptToggle1 = warmBase;
 				warmOptToggle1.name = "WaveSeal-4K60Lean-LiveToggle1ShaderPrewarm";
 				warmOptToggle1.configText = liveToggle1CfgText;
 				warmOptToggle1.totalFrames = 8;
@@ -3438,6 +3419,29 @@ namespace VirtualHdmiChaosSoakV2Test
 				Assert::IsTrue(warmToggle1Leg.created, WideOf(warmOptToggle1.name + ": pre-warm renderer failed to open: " + warmToggle1Leg.errorDetail).c_str());
 				Assert::AreEqual(0, warmToggle1Leg.logErrorsOrNans,
 					WideOf(warmOptToggle1.name + ": unexpected pre-warm renderer error/NaN: " + warmToggle1Leg.errorDetail).c_str());
+
+				std::array<Oracle1TrackedSourceBuffer, 16> warmOptDrainBufs;
+				SoakLegOptions warmOpt = warmBase;
+				warmOpt.name = "WaveSeal-4K60Lean-ShaderAndSymbolPrewarm";
+				warmOpt.configText = BuildWaveAChaosConfigText(lean4k);
+				warmOpt.totalFrames = 28;
+				warmOpt.warmupFrames = 28;
+				warmOpt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+					FrameAction act;
+					if (h.renderer != nullptr && f >= 10)
+						(void)VpvCalls::NoteNextFrameHdr10Plus(h.renderer, (f >= 18) ? hdr10PlusMetaB : hdr10PlusMetaA);
+					slotBuf.resize(frame4kHdrPqP010.size());
+					std::memcpy(slotBuf.data(), frame4kHdrPqP010.data(), frame4kHdrPqP010.size());
+					act.customBuffer = &slotBuf;
+					return act;
+				};
+				warmOpt.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+					drain4kMotionWarmupToCache(h, frame4kHdrPqP010, warmOptDrainBufs, warmOpt.framePeriodMs);
+				};
+				const SoakLegResult warmLeg = RunSoakLeg(warmOpt, { frame4kHdrPqP010 }, env.nvMon, env.cfgPath);
+				Assert::IsTrue(warmLeg.created, WideOf(warmOpt.name + ": pre-warm renderer failed to open: " + warmLeg.errorDetail).c_str());
+				Assert::AreEqual(0, warmLeg.logErrorsOrNans,
+					WideOf(warmOpt.name + ": unexpected pre-warm renderer error/NaN: " + warmLeg.errorDetail).c_str());
 
 				// Replace unconditional 3.5 s idle (which drops the GPU into P8 210/405 MHz) with a short
 				// bounded VRAM-settle poll (50 ms cadence, <= 400 ms cap) so legA starts with GPU awake in P0.
@@ -3479,7 +3483,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.framePeriodMs = 60;
 			opt4k.queueCapacity = 12;
 			opt4k.queueDelayBudgetMs = 80;
-			opt4k.queueStartupPolicy = 2;
+			opt4k.queueStartupPolicy = 1; // Start source=1 immediately instead of idling 60 ms for seq=2 during cold NVOF/TD init
 			opt4k.queueSteadyPolicy = 5;
 			opt4k.totalFrames = 116;
 			opt4k.warmupFrames = 12;
