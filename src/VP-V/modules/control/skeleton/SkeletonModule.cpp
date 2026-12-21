@@ -4044,7 +4044,7 @@ namespace Vpv
 			// the AHEAD ring (sceneRunsAhead, C1), never in sceneRuns: an ahead frame 8+ out would overwrite the render frames' entries, and
 			// their runs would then be rebuilt with reduced evidence (sceneRunReduced). With the store on the walk front is usually the only
 			// fill of a frame (the seal finds its confirmed group), so the ahead ring is what keeps that chain exact.
-			bool SceneFactsFor(HostState& st, Bundle& bundle, uint64_t seq, SceneFacts& out, std::vector<uint64_t>* done, bool ahead = false)
+			bool SceneFactsFor(HostState& st, Bundle& bundle, uint64_t seq, SceneFacts& out, std::vector<uint64_t>* done, bool ahead)
 			{
 				out = SceneFacts();
 				if (seq < 2)
@@ -4200,10 +4200,9 @@ namespace Vpv
 			}
 
 			// The same, ahead-ness read from the renderer's memo now (SceneFactsOf).
-			bool SceneFactsFor(HostState& st, Bundle& bundle, uint64_t seq, SceneFacts& out, std::vector<uint64_t>* done,
-				const MemoHost* mhq = nullptr)
+			bool SceneFactsFor(HostState& st, Bundle& bundle, uint64_t seq, SceneFacts& out, std::vector<uint64_t>* done)
 			{
-				return SceneFactsFor(st, bundle, seq, out, done, bundle.memo->AheadOfSeal(seq), mhq);
+				return SceneFactsFor(st, bundle, seq, out, done, bundle.memo->AheadOfSeal(seq));
 			}
 		}
 
