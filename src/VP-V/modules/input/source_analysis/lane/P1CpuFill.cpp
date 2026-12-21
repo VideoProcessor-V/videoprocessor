@@ -563,10 +563,10 @@ namespace Vpv
 									|| (!lease.indicator->HandedOver()
 										&& !hdr.honoured.ancient
 										&& VpIndicator::SameFor(hdr.honoured, lease.indicator->StampOf(req.seq), p1CarryMask));
-								VpSkeleton::PublishResult pr = VpSkeleton::PublishResult::Stale;
+								bool published = false;
 								if (stampStillValid)
 								{
-									pr = set->Publish(ticket);
+									published = (set->Publish(ticket) == VpSkeleton::PublishResult::Published);
 								}
 								else
 								{
@@ -575,18 +575,18 @@ namespace Vpv
 									set->Abandon(a);
 								}
 								pins.Unpin();
-								if (pr != VpSkeleton::PublishResult::Published)
+								if (!published)
 									set->ClearRenderMade(req.seq);
 								if (lease.indicator != nullptr && lease.indicator->HandedOver())
 								{
-									if (pr == VpSkeleton::PublishResult::Published)
+									if (published)
 										set->ClearRenderMade(req.seq);
 									out.bytes.clear();
 									out.lanePending = true;
 									out.declineReason = "p1_cpu: lane discontinuity handover";
 									return false;
 								}
-								if (pr == VpSkeleton::PublishResult::Published && leaseCarried && lease.indicator != nullptr
+								if (published && leaseCarried && lease.indicator != nullptr
 									&& !hdr.honoured.ancient && !VpSkeleton::SlotBlocksCarriedWrite(*set, req.seq)
 									&& VpIndicator::SameFor(hdr.honoured, lease.indicator->StampOf(req.seq), p1CarryMask))
 								{
