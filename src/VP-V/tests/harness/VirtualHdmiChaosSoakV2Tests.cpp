@@ -1996,18 +1996,17 @@ namespace VirtualHdmiChaosSoakV2Test
 					(void)ParseRepeatsReusedStatus(dejStr, ioState.preReused, ioState.preTotal, ref);
 				}
 			}
-			// Drain non-blockingly below opt.queueSteadyPolicy whenever a pre-mutation cadence repeat is stalled
-			// behind startup slack (size >= opt.queueSteadyPolicy vs PrefillTargetLocked() == opt.queueSteadyPolicy,
-			// both for Repeat #1 and Repeat #2), so WaitForDequeueLocked's size() <= PrefillTargetLocked() guard
-			// admits both cadence repeats deterministically without blocking onFrame or creating artificial multi-frame
-			// timestamp gaps via reanchorClock.
+			// Drain non-blockingly ONLY when queue depth strictly exceeds opt.queueSteadyPolicy (WaitForDequeueLocked
+			// admits inject_cadence_repeats at size() <= PrefillTargetLocked() == opt.queueSteadyPolicy, while
+			// skipping at size == opt.queueSteadyPolicy would starve CanDequeueLocked() and inject 84 ms gaps).
 			if (ioState.preTotal < 2 && f >= preInjectFrame + 6 && f < mutateDeadlineFrame
-				&& opt.queueSteadyPolicy > 0 && h.renderer->GetFrameQueueSize() >= opt.queueSteadyPolicy
+				&& opt.queueSteadyPolicy > 0 && h.renderer->GetFrameQueueSize() > opt.queueSteadyPolicy
 				&& (ioState.lastDrainedPreTotal != ioState.preTotal
 					|| (ioState.lastDrainFrame >= 0 && f >= ioState.lastDrainFrame + 4)))
 			{
+				// Derived exact upper bound: 1 initial skip + 1 skip on preTotal 0->1 transition + floor((preWindow-1)/4) stride-4 re-arms.
 				const int preWindow = (std::max)(0, mutateDeadlineFrame - (preInjectFrame + 6));
-				ioState.skips.maxPreDrainSkips = (preWindow > 0) ? (preWindow / 4 + 2) : 0;
+				ioState.skips.maxPreDrainSkips = (preWindow > 0) ? ((preWindow - 1) / 4 + 2) : 0;
 				++ioState.skips.preDrainSkips;
 				Assert::IsTrue(ioState.skips.preDrainSkips <= ioState.skips.maxPreDrainSkips,
 					WideOf(label + ": pre-mutation drain skips exceeded derived bound").c_str());

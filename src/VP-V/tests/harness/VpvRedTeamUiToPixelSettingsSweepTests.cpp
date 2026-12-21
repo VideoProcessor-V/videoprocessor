@@ -3083,16 +3083,45 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						valleyDamaged.at(x, y) = ClampRange(valleyDamaged.at(x, y) + step, 96.0, 904.0);
 					}
 				}
+				TdV2::TdV2Plane peakA = peakMaster;
+				TdV2::TdV2Plane peakB = peakMaster;
+				// Give alternating GOP anchor peaks independent zero-mean {-2,-1,0,+1,+2} code sensor/encoder
+				// realizations (variance 2.0 LSB^2; E[(peakA-peakB)^2] = 4.0 LSB^2 >> td_refs_collinear duplicate floor)
+				// so prevPeak and nextPeak are genuinely independent clean references rather than bit-identical duplicates.
+				auto independentRealization = [](int x, int y, uint32_t seed) -> double {
+					uint32_t h = (static_cast<uint32_t>(x) * 73856093u) ^
+						(static_cast<uint32_t>(y) * 19349663u) ^
+						(seed * 83492791u);
+					h ^= (h >> 13);
+					h *= 1274126177u;
+					h ^= (h >> 16);
+					return static_cast<double>(static_cast<int>(h % 5u) - 2);
+				};
+				for (int y = 0; y < H; ++y)
+				{
+					for (int x = 0; x < W; ++x)
+					{
+						peakA.at(x, y) = ClampRange(peakA.at(x, y) + independentRealization(x, y, 1u), 96.0, 904.0);
+						peakB.at(x, y) = ClampRange(peakB.at(x, y) + independentRealization(x, y, 2u), 96.0, 904.0);
+					}
+				}
 				// Stamp top-left corner marker {4..20}x{4..12} (strictly outside interior {48,36,W-48,H-36})
 				// so valley selection never flips parity when startup prime drops D is odd:
 				for (int my = 4; my < 12; ++my)
 					for (int mx = 4; mx < 20; ++mx)
 					{
-						peakMaster.at(mx, my) = 180.0;
+						peakA.at(mx, my) = 180.0;
+						peakB.at(mx, my) = 180.0;
 						valleyDamaged.at(mx, my) = 860.0;
 					}
-				const std::vector<BYTE> peakP010 = Plane10ToP010(peakMaster);
+				const std::vector<BYTE> peakAP010 = Plane10ToP010(peakA);
+				const std::vector<BYTE> peakBP010 = Plane10ToP010(peakB);
 				const std::vector<BYTE> valleyP010 = Plane10ToP010(valleyDamaged);
+				auto tdFrameFor = [&](int idx) -> const std::vector<BYTE>& {
+					if ((idx % 2) != 0)
+						return valleyP010;
+					return ((idx % 4) == 0) ? peakAP010 : peakBP010;
+				};
 
 				auto runLiveTd = [&](const std::string& tag, const char* tdMode, const char* kappa,
 					CapturedImage10& outValleyImg, std::string& outTdStatus)
@@ -3120,8 +3149,8 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					// Capture window across frames 14..19 at matched 60 Hz pacing so we match a dequeued valley frame (odd mainIdx):
 					opt.captureAtFrames = { 14, 15, 16, 17, 18, 19 };
 					opt.onFrame = [&](int f, SoakRendererHandle&, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
-						// Alternating GOP anchor peak (even) and damaged valley (odd):
-						const std::vector<BYTE>& src = ((f % 2) == 0) ? peakP010 : valleyP010;
+						// Alternating independent GOP anchor peaks (peakA / peakB on even frames) and damaged valley (odd):
+						const std::vector<BYTE>& src = tdFrameFor(f);
 						std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
 						return FrameAction{};
 					};
@@ -3178,7 +3207,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					warmTd.totalFrames = 16;
 					warmTd.warmupFrames = 16;
 					warmTd.onFrame = [&](int f, SoakRendererHandle&, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
-						const std::vector<BYTE>& src = ((f % 2) == 0) ? peakP010 : valleyP010;
+						const std::vector<BYTE>& src = tdFrameFor(f);
 						std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
 						return FrameAction{};
 					};
@@ -3198,7 +3227,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 								break;
 							PumpWindowMessages();
 							const size_t slot = (cursor++) % warmTdDrainBufs.size();
-							const std::vector<BYTE>& src = ((cursor % 2u) == 0u) ? peakP010 : valleyP010;
+							const std::vector<BYTE>& src = tdFrameFor(static_cast<int>(cursor));
 							const timingclocktime_t stamp = h.clock.TimingClockNow();
 							VideoFrame vf(const_cast<BYTE*>(src.data()), seq++, stamp, &warmTdDrainBufs[slot], stamp);
 							h.renderer->OnVideoFrame(vf);
