@@ -1079,6 +1079,10 @@
     <ClCompile Include="..\VP-V\tests\SoakPreflightTests.cpp" />
     <ClCompile Include="..\VP-V\tests\BillSceneU7HostTests.cpp" />
     <ClCompile Include="..\VP-V\tests\RendererStateLifetimeTests.cpp" />
+    <ClCompile Include="..\VP-V\tests\QueueFlightStateTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="..\VP-V\tests\Sweep2DDeadlocksHardwareDiskIoRedTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
