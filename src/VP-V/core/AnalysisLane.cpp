@@ -720,7 +720,7 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
     uint8_t* dst = st->bufs[size_t(idx)]->Ring(size_t(t.slot));
     const size_t bytes = st->bufs[size_t(idx)]->Bytes();
     const uint64_t t0 = nowUs_ ? nowUs_() : 0u;
-    const bool adopted = CopyCarriedCpu(id, seq, dst, bytes) || (workerAdopt_ && workerAdopt_(id, seq, dst, bytes));
+    const bool adopted = (workerAdopt_ && workerAdopt_(id, seq, dst, bytes)) || CopyCarriedCpu(id, seq, dst, bytes);
     bool ok = adopted;
     if (!adopted) {
         const ::ComputeOnce::FrameScope frameScope(static_cast<int64_t>(seq), "lane", static_cast<int64_t>(id));   // compute-once: the ahead job's frame
@@ -2691,15 +2691,17 @@ std::shared_ptr<LaneState> AnalysisLane::BuildState(const Registry& reg, const s
         const VpIndicator::Indicator* ind = sp->indHold ? sp->indHold.get() : sp->indicator;
         if (ind != nullptr && ind->HandedOver())
             return false;
-        if (carried && carried->CopyTo(id, seq, dst, n, ind))
+        if (workerAdopt_ && workerAdopt_(id, seq, dst, n))
             return true;
-        return workerAdopt_ ? workerAdopt_(id, seq, dst, n) : false;
+        return carried && carried->CopyTo(id, seq, dst, n, ind);
     });
-    st->runner->SetCarriedAdopt([sp, carried](ProductId id, uint64_t seq, uint8_t* dst, size_t n) {
+    st->runner->SetCarriedAdopt([sp, carried, this](ProductId id, uint64_t seq, uint8_t* dst, size_t n) {
         const VpIndicator::Indicator* ind = sp->indHold ? sp->indHold.get() : sp->indicator;
-        if (!carried || (ind != nullptr && ind->HandedOver()))
+        if (ind != nullptr && ind->HandedOver())
             return false;
-        return carried->CopyTo(id, seq, dst, n, ind);
+        if (workerAdopt_ && workerAdopt_(id, seq, dst, n))
+            return true;
+        return carried && carried->CopyTo(id, seq, dst, n, ind);
     });
     for (ILaneProducer* p : producers_)
         st->runner->Register(p);
@@ -2964,11 +2966,13 @@ bool AnalysisLane::LiveFillOf(LaneState& st, const Node& n, uint64_t seq, int li
         // B1: an Acquire reader published it already (the same law, all inputs): reused, not recomputed. Only when no input is
         // missing at the seal: a missing-input form is a different result and is computed by the law itself.
         if (mayReusePreSeal && indValid && !rebuildPending_
-            && ((!RegulatorDropped(n.id) && CopyCarriedCpu(n.id, seq, dst, bytes))
-                || (publishedLookup_ && publishedLookup_(n.id, seq, dst, bytes)))) {
+            && ((publishedLookup_ && publishedLookup_(n.id, seq, dst, bytes))
+                || (!RegulatorDropped(n.id) && CopyCarriedCpu(n.id, seq, dst, bytes)))) {
             ++sealReusedPublished_;
             ok = true;
         } else {
+            if (mayReusePreSeal && indValid && !rebuildPending_ && sealComputedSink_)
+                sealComputedSink_(n.id);
             const ::ComputeOnce::FrameScope frameScope(static_cast<int64_t>(seq), "lane", static_cast<int64_t>(n.id));
             ok = RunCpuLive(st, n, seq, missing, dst, bytes, InputResolver());
             if (ok) {

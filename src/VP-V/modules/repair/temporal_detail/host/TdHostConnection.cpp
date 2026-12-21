@@ -23,6 +23,7 @@
 #include <VP-V/modules/input/capture/SourceRing.h>
 #include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternView.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
+#include <VP-V/modules/motion/estimation/FlowToField.h>
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectOverlay.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
@@ -1194,6 +1195,64 @@ namespace TdV2
 					}
 				}
 			}
+			// Fallback to native P2 NVOF FlowOf when matcher FieldOf is absent (e.g. optical_flow: on
+			// with dejudder/interpolation/CameraFit off: VectorDemand sets d.producer=true, d.estimate=false).
+			// FlowView lease is valid only until the next FlowOf call, so prev is resampled before querying next.
+			constexpr int kTdMotionCellPx = 16;
+			if (!hasPrevMotion)
+			{
+				VpMotion::FlowView flowPrev;
+				if (gpu_->vectorEngine->FlowOf(seq, flowPrev) &&
+					flowPrev.from + 1u == seq && flowPrev.to == seq)
+				{
+					std::vector<float> rgba;
+					int cw = 0, ch = 0;
+					bool usedFwdInvert = false;
+					bool okFlow = VpMotion::ResampleFlowViewToRgbaField(
+						flowPrev, /*backward=*/true, VpMotion::kDefaultFlowTrustToleranceEnginePx,
+						w, h, kTdMotionCellPx, rgba, cw, ch);
+					if (!okFlow)
+					{
+						okFlow = VpMotion::ResampleFlowViewToRgbaField(
+							flowPrev, /*backward=*/false, VpMotion::kDefaultFlowTrustToleranceEnginePx,
+							w, h, kTdMotionCellPx, rgba, cw, ch);
+						usedFwdInvert = okFlow;
+					}
+					if (okFlow)
+					{
+						pl_tex flowPrevTex = gpu_->UploadFlowRgbaField(gpu, fmtRGBA32, gpu_->prevCpuVecTex, cw, ch, rgba);
+						if (flowPrevTex != nullptr)
+						{
+							prevFieldTex = flowPrevTex;
+							prevSign = usedFwdInvert ? -1.0f : 1.0f;
+							prevIsFwd = usedFwdInvert;
+							hasPrevMotion = true;
+						}
+					}
+				}
+			}
+			if (!hasNextMotion && !horizonDecision_.backwardOnly && horizonDecision_.activeLeadE > 0)
+			{
+				VpMotion::FlowView flowNext;
+				if (gpu_->vectorEngine->FlowOf(seq + 1u, flowNext) &&
+					flowNext.from == seq && flowNext.to == seq + 1u)
+				{
+					std::vector<float> rgba;
+					int cw = 0, ch = 0;
+					if (VpMotion::ResampleFlowViewToRgbaField(
+						flowNext, /*backward=*/false, VpMotion::kDefaultFlowTrustToleranceEnginePx,
+						w, h, kTdMotionCellPx, rgba, cw, ch))
+					{
+						pl_tex flowNextTex = gpu_->UploadFlowRgbaField(gpu, fmtRGBA32, gpu_->nextCpuVecTex, cw, ch, rgba);
+						if (flowNextTex != nullptr)
+						{
+							nextFieldTex = flowNextTex;
+							nextSign = 1.0f;
+							hasNextMotion = true;
+						}
+					}
+				}
+			}
 		}
 		if (!perPictureOnly && seq == input_.seq)
 		{
@@ -1509,6 +1568,7 @@ namespace TdV2
 		pl_tex nextCleanTex = nullptr;
 		uint64_t nextCleanSeq = Gpu::kInvalidBandRingSeq;
 		const char* nextDiag = "disabled";
+		std::string nextDiagOwned;
 		if (!horizonDecision_.backwardOnly && horizonDecision_.activeLeadE > 0 && !perPictureOnly)
 		{
 			nextDiag = "code-ring";
@@ -1555,7 +1615,10 @@ namespace TdV2
 							: ActiveRect::Full(w, h);
 						double nextCu = 0.0;
 						if (!p13Next.Ok())
-							nextDiag = VpSkeleton::Token(p13Next.cause);
+						{
+							nextDiagOwned = nextFm.memo->LastCause(VpSkeleton::kP13SourceRing);
+							nextDiag = nextDiagOwned.empty() ? VpSkeleton::Token(p13Next.cause) : nextDiagOwned.c_str();
+						}
 						else if (nTex == nullptr)
 							nextDiag = "null-p13-tex";
 						else if (nTex->params.w != w || nTex->params.h != h)
@@ -2207,8 +2270,10 @@ namespace TdV2
 		gpu_->lastActiveRefs = go.activeRefCount;
 		gpu_->lastLateCarryApplied = false;
 
-		char sumBuf[256] = {};
-		if (p10Frame == nullptr || nextCleanTex == nullptr)
+		char sumBuf[320] = {};
+		const bool missingExpectedMotion = !perPictureOnly && seq >= 1u &&
+			(!hasPrevMotion || (!horizonDecision_.backwardOnly && horizonDecision_.activeLeadE > 0 && !hasNextMotion));
+		if (p10Frame == nullptr || nextCleanTex == nullptr || missingExpectedMotion)
 		{
 			std::snprintf(sumBuf, sizeof(sumBuf),
 				"%s, refs=%zu, chroma=%s, carry=%s, bandRing=%llu/%llu, p10=%s, next=%s, mot=%d/%d",

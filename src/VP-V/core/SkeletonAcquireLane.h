@@ -250,15 +250,16 @@ inline void BindLaneToMemo(AnalysisLane& lane, SkeletonMemo& memo, LaneGpuHandle
             m->NoteSealReused(id);
             return true;
         }
-        m->NoteSealComputed(id);
         return false;
     });
+    lane.SetSealComputedSink([m](ProductId id) { m->NoteSealComputed(id); });
 }
 
 // The lane's end (the bundle that owns it goes): drops exactly this lane's binding (a newer bound lane is kept).
 inline bool UnbindLaneFromMemo(AnalysisLane& lane, SkeletonMemo& memo)
 {
     lane.SetPublishedLookup(AnalysisLane::PublishedLookup());
+    lane.SetSealComputedSink(AnalysisLane::SealComputedSink());
     lane.SetAheadSinks(nullptr, nullptr);
     lane.SetWorkerAdopt(AnalysisLane::WorkerAdopt());
     const bool unbound = memo.UnbindLane(&lane);

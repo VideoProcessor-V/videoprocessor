@@ -801,6 +801,26 @@ namespace TdV2
 			return ioTex;
 		}
 
+		pl_tex UploadFlowRgbaField(
+			pl_gpu gpu,
+			pl_fmt fmtRGBA32,
+			pl_tex& ioTex,
+			int cellsW,
+			int cellsH,
+			const std::vector<float>& rgba)
+		{
+			if (gpu == nullptr || fmtRGBA32 == nullptr || cellsW <= 0 || cellsH <= 0)
+				return nullptr;
+			const size_t expected = static_cast<size_t>(cellsW) * static_cast<size_t>(cellsH) * 4u;
+			if (rgba.size() != expected)
+				return nullptr;
+			if (!Gpu::Detail::EnsureTex(gpu, ioTex, cellsW, cellsH, fmtRGBA32, true, false, true, false))
+				return nullptr;
+			if (!Gpu::Detail::UploadFloats(gpu, ioTex, rgba.data()))
+				return nullptr;
+			return ioTex;
+		}
+
 		void ReleaseAll(pl_gpu gpu, const void* vramOwner)
 		{
 			ReleaseGpuTextures(gpu, vramOwner);

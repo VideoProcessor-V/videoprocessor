@@ -1652,6 +1652,112 @@ void VpvHostAccess::AfterPresent(
 				s.temporalRenderer.outputPts == s.temporalRenderer.outputs.back();
 			if (rendered && submitted && finalMotionDraw)
 			{
+				// Wire VpFixedBudgetPolicy::EvaluateBacklog for non-timing-restarting HeldBacklog sheds
+				// (delay-budget held backlog/excess and R30 sustained low-latency excess) strictly on VP-V.
+				// Explicit Games/Competitive immediate drop stays single-owner in OnFrameDequeued (LowLatencyScheduler)
+				// so normal 1-frame vsync overlap never drops a healthy frame, and RenderStall/StaleAge stays on
+				// RenderLoop's ResetTimingAfterBacklogRecovery path.
+				const bool explicitLowLatencyMode = VpQueueTiming::IsLowLatencyMode(s.EffectiveLatencyMode());
+				if (!OriginalPathwayOf(*s.ownerRenderer) &&
+					!explicitLowLatencyMode &&
+					rs->QueuePolicy().GetKind() == QueueTimingPolicy::Kind::External)
+				{
+					// Snapshot hold plan BEFORE acquiring m_queueMutex (strict leaf-lock ordering).
+					const QueueTimingPolicy::HoldPlan hold = rs->CurrentQueueHold();
+					LARGE_INTEGER qpcFreq{};
+					const int64_t nowQpc = VpvHostInternal::PerformanceCounterNow();
+					const bool qpcAvail = (nowQpc > 0 && QueryPerformanceFrequency(&qpcFreq) && qpcFreq.QuadPart > 0);
+					const double ticksToMs = qpcAvail ? (1000.0 / static_cast<double>(qpcFreq.QuadPart)) : 0.0;
+					size_t shedCount = 0;
+					size_t shedTarget = 0;
+					size_t shedQueueBefore = 0;
+					{
+						std::lock_guard<std::mutex> queueGuard(s.ownerRenderer->m_queueMutex);
+						if (s.ownerRenderer->m_queueGeneration == frameGeneration && !s.ownerRenderer->m_frameQueue.empty())
+						{
+							QueueTimingPolicy::BacklogContext bctx;
+							bctx.queueBefore = s.ownerRenderer->m_frameQueue.size();
+							bctx.target = s.ownerRenderer->PrefillTargetLocked();
+							const auto& front = s.ownerRenderer->m_frameQueue.front();
+							const auto metaIt = rs->m_frameMeta.find(front.sourceSequence);
+							const VpvQueuedFrameMeta* frontMeta = (metaIt != rs->m_frameMeta.end()) ? &metaIt->second : nullptr;
+							bctx.fileSource = rs->m_currentFrameMeta.fileFrame || (frontMeta != nullptr && frontMeta->fileFrame);
+							bctx.captureRateHz = (front.state && front.state->displayMode)
+								? front.state->displayMode->RefreshRateHz()
+								: 0.0;
+							bctx.measuredSignalRateHz = (rs->m_dequeuedMeasuredRateHz > 0.0)
+								? rs->m_dequeuedMeasuredRateHz
+								: s.ownerRenderer->m_measuredFrameRate.load(std::memory_order_relaxed);
+							bctx.frontFilmHz = (frontMeta != nullptr) ? frontMeta->filmHz : 0.0;
+							bctx.qpcAvailable = qpcAvail;
+							bctx.hold = hold;
+							if (qpcAvail)
+							{
+								bctx.oldestQueuedAgeMs = (front.enqueueQpc > 0 && nowQpc > front.enqueueQpc)
+									? static_cast<double>(nowQpc - front.enqueueQpc) * ticksToMs
+									: 0.0;
+								if (frontMeta != nullptr && frontMeta->arrivalQpc > 0)
+								{
+									bctx.headArrivalAgeMs = (nowQpc > frontMeta->arrivalQpc)
+										? static_cast<double>(nowQpc - frontMeta->arrivalQpc) * ticksToMs
+										: 0.0;
+									bctx.headArrivalIsFrameStart = frontMeta->arrivalIsFrameStart;
+								}
+								bctx.renderCycleMs = (rs->m_dequeuedRenderStartQpc > 0 && nowQpc > rs->m_dequeuedRenderStartQpc)
+									? static_cast<double>(nowQpc - rs->m_dequeuedRenderStartQpc) * ticksToMs
+									: 0.0;
+							}
+							const QueueTimingPolicy::BacklogDecision bdec =
+								rs->QueuePolicy().EvaluateBacklog(bctx, rs->m_backlogRun);
+							if (bdec.recover && !bdec.restartsTiming && bdec.maxDrop > 0)
+							{
+								shedTarget = bctx.target;
+								shedQueueBefore = bctx.queueBefore;
+								while (shedCount < bdec.maxDrop && s.ownerRenderer->m_frameQueue.size() > bctx.target)
+								{
+									auto dropped = std::move(s.ownerRenderer->m_frameQueue.front());
+									s.ownerRenderer->m_frameQueue.pop_front();
+									bool sameSeqRemaining = false;
+									for (const auto& qf : s.ownerRenderer->m_frameQueue)
+									{
+										if (qf.sourceSequence == dropped.sourceSequence)
+										{
+											sameSeqRemaining = true;
+											break;
+										}
+									}
+									if (!sameSeqRemaining)
+										rs->m_frameMeta.erase(dropped.sourceSequence);
+									s.ownerRenderer->m_activePictureTimeline.MarkDiscarded(
+										dropped.activePictureIdentity,
+										dropped.frame.GetCounter(),
+										ActivePictureDiscardReason::BacklogRecovery);
+									dropped.frame.SourceBufferRelease();
+									s.ownerRenderer->m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
+									++shedCount;
+								}
+							}
+						}
+						else
+						{
+							rs->m_backlogRun.Reset();
+						}
+					}
+					if (shedCount > 0)
+					{
+						rs->m_fileSlotGate.Notify();
+						s.ownerRenderer->m_queueChanged.notify_all();
+						DebugLog::Log(
+							"VP held backlog shed: dropped=%zu queueBefore=%zu target=%zu",
+							shedCount, shedQueueBefore, shedTarget);
+					}
+				}
+				else
+				{
+					std::lock_guard<std::mutex> queueGuard(s.ownerRenderer->m_queueMutex);
+					rs->m_backlogRun.Reset();
+				}
+
 				const bool lowLatency =
 					rs->m_lowLatencyQueue.load(std::memory_order_acquire) || s.EffectiveLowLatency();
 				rs->m_postRenderBacklogLowLatency.store(lowLatency, std::memory_order_relaxed);

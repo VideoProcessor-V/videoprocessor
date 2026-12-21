@@ -259,6 +259,7 @@ void VpvHostAccess::OnQueueFlush(
 	rs.m_dequeuedMeasuredRateHz = 0.0;
 	rs.m_startupSlackOverrideCount.store(0u, std::memory_order_relaxed);
 	rs.m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
+	rs.m_backlogRun.Reset();
 	const uint32_t clearedTestRepeats = rs.m_testInjectCadenceRepeats.exchange(0u, std::memory_order_acq_rel);
 	if (clearedTestRepeats > 0u)
 	{
@@ -417,6 +418,12 @@ void VpvHostAccess::OnStateAccepted(
 		{
 			std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
 			queueEmpty = r.m_frameQueue.empty();
+			rs.m_dequeuedCadenceRepeatInFlight = false;
+			rs.m_dequeuedRenderInFlight = false;
+			rs.m_dequeuedRenderStartQpc = 0;
+			rs.m_dequeuedMeasuredRateHz = 0.0;
+			rs.m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
+			rs.m_backlogRun.Reset();
 		}
 		if (queueEmpty)
 			ArmRenderSourceTransitionReset(*s);
@@ -2330,6 +2337,7 @@ void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 		rs.m_dequeuedMeasuredRateHz = 0.0;
 		rs.m_startupSlackOverrideCount.store(0u, std::memory_order_relaxed);
 		rs.m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
+		rs.m_backlogRun.Reset();
 	}
 	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
 	{
@@ -2370,6 +2378,7 @@ void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 		rs.m_dequeuedMeasuredRateHz = 0.0;
 		rs.m_startupSlackOverrideCount.store(0u, std::memory_order_relaxed);
 		rs.m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
+		rs.m_backlogRun.Reset();
 	}
 	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
 	{

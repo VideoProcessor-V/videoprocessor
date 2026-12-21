@@ -312,6 +312,7 @@ namespace Vpv
 			}
 			if (!ring)
 			{
+				out.retryableDecline = true;
 				out.declineReason = "p13: seq not offered this frame";
 				return false;
 			}
@@ -321,6 +322,9 @@ namespace Vpv
 			std::shared_ptr<void> slotHandle = ring->PeekAttached(seq, epoch, entry, &observed, &found);
 			if (!found)
 			{
+				// Lookahead callers (Temporal Detail, LaneAheadSpareWork, SkeletonModule) may probe a future seq
+				// before SourceRing::Update / Feed offers it; never permanently latch Entry::Declined for that seq.
+				out.retryableDecline = true;
 				out.declineReason = "p13: seq not offered this frame";
 				return false;
 			}
