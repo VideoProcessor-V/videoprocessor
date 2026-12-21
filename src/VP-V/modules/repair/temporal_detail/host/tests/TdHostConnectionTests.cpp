@@ -33,6 +33,7 @@
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/core/SlotRegistry.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
+#include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
 #include <VP-V/modules/motion/estimation/VectorDemand.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
@@ -4427,7 +4428,7 @@ namespace TdHostConnectionTestsNs
 				demand.memo = std::make_shared<VpSkeleton::SkeletonMemo>();
 				demand.memo->SetHost(HostKey());
 				demand.memo->SetRenderThread(std::this_thread::get_id());
-				const double p10Scale = static_cast<double>(GrainSplit::Gpu::BlockFor(static_cast<double>(h) / 1080.0)) / 16.0;
+				const double p10Scale = static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0;
 				const int p10B = GrainSplit::Gpu::BlockFor(p10Scale);
 				const int gsBW = (w + p10B - 1) / p10B;
 				const int gsBH = (h + p10B - 1) / p10B;
