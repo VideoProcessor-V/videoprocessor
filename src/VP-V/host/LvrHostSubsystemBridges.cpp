@@ -592,7 +592,7 @@ void VpvHostAccess::ImplState::ResetLowLatencyState(bool releaseFallbacks)
 	}
 	if (ownerRenderer)
 		if (RendererState* rs = VpvHostStore::FindRenderer(ownerRenderer))
-			rs->m_pendingLowLatencyDrop.store(false, std::memory_order_release);
+			rs->m_queueFlight.pendingLowLatencyDrop.store(false, std::memory_order_release);
 	{
 		std::lock_guard<std::mutex> guard(lowLatencyStatusMutex);
 		lowLatencyStatus.clear();

@@ -1,0 +1,286 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+// Consolidated per-generation queue/flight state and single-source pop/prune helpers
+// shared between VpvHostAccess::RendererState (renderer DLLs) and pure-CPU unit tests.
+// Pure C++14, zero GPU / D3D11 / libplacebo / Windows.h dependencies.
+//
+// Canonical Lock Order (strictly enforced across all src/VP-V/ callers):
+//   m_stateMutex -> m_queueMutex -> m_queueHoldMutex (strict leaf lock)
+//   1. NEVER acquire blocking m_stateMutex while holding m_queueMutex.
+//      (Bill's LibplaceboVideoRenderer::OnVideoState holds m_stateMutex across OnStateAccepted.)
+//   2. NEVER acquire m_queueMutex or any other lock while holding m_queueHoldMutex.
+//   3. QueueFlightStateT::ResetLocked, PopFrontQueueWithMetaAndTransitionLocked, and
+//      BacklogDropPruneAndCountLocked NEVER call Notify(), notify_all(), or DebugLog::Log().
+
+#include <VP-V/core/vprenderer/QueueTimingPolicy.h>
+
+#include <atomic>
+#include <cstdint>
+#include <unordered_map>
+#include <utility>
+
+namespace Vpv
+{
+namespace QueueFlight
+{
+
+template <typename MetaT>
+struct QueueFlightStateT
+{
+    enum class ResetMode : uint8_t
+    {
+        // OnQueueFlush, BeforeReset, BeforeResetLiveQueue.
+        // Clears: pendingLowLatencyDrop, pendingDequeuedStateTransition, 4 in-flight fields,
+        //         startupSlackOverrideCount, all 4 postRenderBacklog* fields, backlogRun.
+        // Preserves: frameMeta inside struct (caller clears frameMeta only in OnQueueFlush).
+        GenerationReset,
+
+        // OnStateAccepted(materialSourceTransition == true).
+        // Clears: pendingLowLatencyDrop, 4 in-flight fields, all 4 postRenderBacklog* fields, backlogRun.
+        // SETS:   pendingDequeuedStateTransition = true (NEVER clears it!).
+        // Preserves: startupSlackOverrideCount, frameMeta.
+        MaterialSourceTransition,
+
+        // BeforeStop / Stage0_StopAsyncDemands.
+        // Clears: all 4 postRenderBacklog* fields, 4 in-flight fields, backlogRun.
+        // Preserves: frameMeta, pendingLowLatencyDrop, pendingDequeuedStateTransition, startupSlackOverrideCount
+        //            (teardown does not bump generation or drop queued frames).
+        StopTeardown,
+
+        // WaitForDequeueLocked (top of wait before CanDequeueLocked).
+        // Clears: 4 in-flight fields, all 4 postRenderBacklog* fields.
+        // Preserves: frameMeta, backlogRun (sustained excess-depth counter survives frame-to-frame waits),
+        //            pendingLowLatencyDrop, pendingDequeuedStateTransition, startupSlackOverrideCount.
+        WaitForDequeue,
+
+        // OnBacklogDrop (under r.m_queueMutex, after Bill popped/cleared m_frameQueue).
+        // Clears: all 4 postRenderBacklog* fields, backlogRun.
+        // Preserves: frameMeta (caller performs range prune < nextSeq / clear), 4 in-flight fields,
+        //            pendingLowLatencyDrop, pendingDequeuedStateTransition (caller may SET true if empty & dropped),
+        //            startupSlackOverrideCount.
+        BacklogDrop
+    };
+
+    struct ConsumedPostRenderArm
+    {
+        bool matched = false;
+        bool lowLatency = false;
+    };
+
+    // ---- Mutex-guarded fields (ALL reads/writes strictly under r.m_queueMutex) ----
+
+    // Bounded map of per-sequence metadata (under m_queueMutex; pruned on dequeue/flush/drop).
+    std::unordered_map<uint64_t, MetaT> frameMeta;
+    QueueTimingPolicy::BacklogRunState backlogRun;
+    // Half-2 cadence-repeat excursion guard (guarded by r.m_queueMutex).
+    bool dequeuedCadenceRepeatInFlight = false;
+    // Pre-5s nominal-rate / render-cycle excursion guard (guarded by r.m_queueMutex).
+    bool dequeuedRenderInFlight = false;
+    int64_t dequeuedRenderStartQpc = 0;
+    double dequeuedMeasuredRateHz = 0.0;
+
+    // ---- Atomic fields (exact memory orderings preserved) ----
+    // Plain load() callers MUST use std::memory_order_acquire on both bool atomics.
+
+    // Wave B (T-A3): pending immediate frame drop when Competitive 0-frame queue was momentarily empty at PlanOutputs.
+    std::atomic<bool> pendingLowLatencyDrop{ false };
+    // Sweep 2C (SW2C-03): marks the first frame enqueued after an in-place OnStateAccepted source transition
+    // so render-thread HDR10+/low-latency/grain/scene resets fire at the exact dequeued transition boundary.
+    std::atomic<bool> pendingDequeuedStateTransition{ false };
+
+    // mutable ONLY because TryResolveQueueTarget accesses via `const RendererState* const rs`.
+    mutable std::atomic<uint64_t> startupSlackOverrideCount{ 0 };
+
+    // ---- 4 postRenderBacklog* fields (ALL read/write/clear coherently under r.m_queueMutex) ----
+    // No direct reads or writes permitted outside QueueFlightStateT helpers.
+    mutable bool postRenderBacklogCheckArmed = false;
+    mutable uint64_t postRenderBacklogGeneration = 0;
+    mutable uint32_t postRenderBacklogThreadId = 0;
+    mutable bool postRenderBacklogLowLatency = false;
+
+    // ---- Helpers (ALL require r.m_queueMutex held) ----
+
+    void DisarmPostRenderBacklogCheckLocked() const noexcept
+    {
+        postRenderBacklogCheckArmed = false;
+        postRenderBacklogGeneration = 0;
+        postRenderBacklogThreadId = 0;
+        postRenderBacklogLowLatency = false;
+    }
+
+    void ArmPostRenderBacklogCheckLocked(bool lowLatency, uint64_t generation, uint32_t threadId) noexcept
+    {
+        postRenderBacklogLowLatency = lowLatency;
+        postRenderBacklogGeneration = generation;
+        postRenderBacklogThreadId = threadId;
+        postRenderBacklogCheckArmed = true;
+    }
+
+    // Coherently reads (armed, threadId, generation, lowLatency) under r.m_queueMutex and
+    // clears all 4 fields iff armed on currentThreadId (preventing TOCTOU & stale metadata).
+    ConsumedPostRenderArm TryConsumePostRenderBacklogCheckLocked(
+        uint32_t currentThreadId,
+        uint64_t currentGeneration) const noexcept
+    {
+        ConsumedPostRenderArm out;
+        if (!postRenderBacklogCheckArmed || postRenderBacklogThreadId != currentThreadId)
+            return out;
+        out.matched = (postRenderBacklogGeneration == currentGeneration);
+        out.lowLatency = postRenderBacklogLowLatency;
+        DisarmPostRenderBacklogCheckLocked();
+        return out;
+    }
+
+    void ClearInFlightLocked() noexcept
+    {
+        dequeuedCadenceRepeatInFlight = false;
+        dequeuedRenderInFlight = false;
+        dequeuedRenderStartQpc = 0;
+        dequeuedMeasuredRateHz = 0.0;
+    }
+
+    // Precondition: caller holds r.m_queueMutex. NEVER notifies or logs.
+    void ResetLocked(ResetMode mode) noexcept
+    {
+        switch (mode)
+        {
+        case ResetMode::GenerationReset:
+            pendingLowLatencyDrop.store(false, std::memory_order_release);
+            pendingDequeuedStateTransition.store(false, std::memory_order_release);
+            ClearInFlightLocked();
+            startupSlackOverrideCount.store(0u, std::memory_order_relaxed);
+            DisarmPostRenderBacklogCheckLocked();
+            backlogRun.Reset();
+            return;
+
+        case ResetMode::MaterialSourceTransition:
+            pendingLowLatencyDrop.store(false, std::memory_order_release);
+            pendingDequeuedStateTransition.store(true, std::memory_order_release);
+            ClearInFlightLocked();
+            DisarmPostRenderBacklogCheckLocked();
+            backlogRun.Reset();
+            return;
+
+        case ResetMode::StopTeardown:
+            DisarmPostRenderBacklogCheckLocked();
+            ClearInFlightLocked();
+            backlogRun.Reset();
+            return;
+
+        case ResetMode::WaitForDequeue:
+            ClearInFlightLocked();
+            DisarmPostRenderBacklogCheckLocked();
+            return;
+
+        case ResetMode::BacklogDrop:
+            DisarmPostRenderBacklogCheckLocked();
+            backlogRun.Reset();
+            return;
+        }
+    }
+};
+
+// Precondition: caller holds r.m_queueMutex and has verified !fileSource / !m_currentFrameMeta.fileFrame
+// where policy exempts file frames. NEVER notifies or logs.
+// Pops front() from `queue`, preserves frameMeta if another queued entry shares dropped.sourceSequence
+// (e.g. a cadence repeat), otherwise erases frameMeta[dropped.sourceSequence] and propagates
+// stateTransitionBefore onto the surviving front entry (default-inserting MetaT if absent) or onto
+// flight.pendingDequeuedStateTransition when the queue becomes empty. Invokes `onDiscard(dropped)`.
+template <typename QueueT, typename MetaT, typename OnDiscardFn>
+bool PopFrontQueueWithMetaAndTransitionLocked(
+    QueueT& queue,
+    QueueFlightStateT<MetaT>& flight,
+    OnDiscardFn&& onDiscard)
+{
+    if (queue.empty())
+        return false;
+    auto dropped = std::move(queue.front());
+    queue.pop_front();
+    bool sameSeqRemaining = false;
+    for (const auto& qf : queue)
+    {
+        if (qf.sourceSequence == dropped.sourceSequence)
+        {
+            sameSeqRemaining = true;
+            break;
+        }
+    }
+    if (!sameSeqRemaining)
+    {
+        const auto dropMetaIt = flight.frameMeta.find(dropped.sourceSequence);
+        if (dropMetaIt != flight.frameMeta.end())
+        {
+            const bool hadTransition = dropMetaIt->second.stateTransitionBefore;
+            flight.frameMeta.erase(dropMetaIt);
+            if (hadTransition)
+            {
+                if (!queue.empty())
+                    flight.frameMeta[queue.front().sourceSequence].stateTransitionBefore = true;
+                else
+                    flight.pendingDequeuedStateTransition.store(true, std::memory_order_release);
+            }
+        }
+    }
+    onDiscard(dropped);
+    return true;
+}
+
+struct BacklogDropPruneResult
+{
+    uint64_t nextSeq = 0;
+    uint64_t realDroppedFrames = 0;
+    bool queueEmptyAfterDrop = false;
+    bool droppedTransition = false;
+};
+
+// Precondition: caller holds r.m_queueMutex after Bill popped/cleared `queue`. NEVER notifies or logs.
+// Counts real never-dequeued dropped frames (!dequeuedOnce), prunes stale frameMeta (< nextSeq or all if empty),
+// and propagates any dropped stateTransitionBefore onto frameMeta[nextSeq] (default-inserting if absent) or
+// onto flight.pendingDequeuedStateTransition when the queue became empty.
+template <typename QueueT, typename MetaT>
+BacklogDropPruneResult BacklogDropPruneAndCountLocked(
+    const QueueT& queue,
+    QueueFlightStateT<MetaT>& flight)
+{
+    BacklogDropPruneResult out;
+    if (queue.empty())
+    {
+        out.queueEmptyAfterDrop = true;
+        for (const auto& kv : flight.frameMeta)
+        {
+            if (kv.second.stateTransitionBefore)
+                out.droppedTransition = true;
+            if (!kv.second.dequeuedOnce)
+                ++out.realDroppedFrames;
+        }
+        flight.frameMeta.clear();
+        if (out.droppedTransition)
+            flight.pendingDequeuedStateTransition.store(true, std::memory_order_release);
+        return out;
+    }
+
+    out.nextSeq = queue.front().sourceSequence;
+    for (auto it = flight.frameMeta.begin(); it != flight.frameMeta.end(); )
+    {
+        if (it->first < out.nextSeq)
+        {
+            if (it->second.stateTransitionBefore)
+                out.droppedTransition = true;
+            if (!it->second.dequeuedOnce)
+                ++out.realDroppedFrames;
+            it = flight.frameMeta.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    if (out.droppedTransition)
+        flight.frameMeta[out.nextSeq].stateTransitionBefore = true;
+    return out;
+}
+
+}  // namespace QueueFlight
+}  // namespace Vpv

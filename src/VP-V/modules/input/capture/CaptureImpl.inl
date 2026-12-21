@@ -268,8 +268,8 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 				{
 					if (item.conversionInProgress)
 					{
-						const auto it = rs->m_frameMeta.find(item.sourceSequence);
-						if (it != rs->m_frameMeta.end())
+						const auto it = rs->m_queueFlight.frameMeta.find(item.sourceSequence);
+						if (it != rs->m_queueFlight.frameMeta.end())
 							fileNominalRange = it->second.fileNominalRange;
 						break;
 					}

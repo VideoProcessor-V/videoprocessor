@@ -186,7 +186,7 @@ namespace MotionAhead
 	}
 
 	// The existing call sites' entries (CollectQueueAhead; Impl::ResolveMotionEngine): a no-op for a host without the engine
-	// or a raw Bill queue whose per-frame VP-V metadata lives off-struct in RendererState::m_frameMeta.
+	// or a raw Bill queue whose per-frame VP-V metadata lives off-struct in RendererState::m_queueFlight.frameMeta.
 	template <class Impl, class Queue>
 	void StageOnDemandIfHosted(Impl* impl, const Queue& queue)
 	{

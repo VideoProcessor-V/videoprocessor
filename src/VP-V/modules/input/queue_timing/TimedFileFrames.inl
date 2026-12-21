@@ -142,16 +142,16 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 				return;
 			}
 
-			const auto dropMetaIt = m_frameMeta.find(dropCandidate->sourceSequence);
+			const auto dropMetaIt = m_queueFlight.frameMeta.find(dropCandidate->sourceSequence);
 			const bool droppedHadGap =
-				dropMetaIt != m_frameMeta.end() && dropMetaIt->second.gapBefore;
+				dropMetaIt != m_queueFlight.frameMeta.end() && dropMetaIt->second.gapBefore;
 			const char* const droppedGapCause =
 				droppedHadGap ? dropMetaIt->second.gapCause : nullptr;
 			const auto nextIt = std::next(dropCandidate);
 			if (nextIt != m_frameQueue.end())
 			{
 				resyncOverflowSeq = nextIt->sourceSequence;
-				VpvQueuedFrameMeta& nextMeta = m_frameMeta[nextIt->sourceSequence];
+				VpvQueuedFrameMeta& nextMeta = m_queueFlight.frameMeta[nextIt->sourceSequence];
 				if (!nextMeta.gapBefore)
 				{
 					nextMeta.gapBefore = true;
@@ -171,8 +171,8 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 					droppedBeforeNewCause = droppedGapCause;
 				}
 			}
-			if (dropMetaIt != m_frameMeta.end())
-				m_frameMeta.erase(dropMetaIt);
+			if (dropMetaIt != m_queueFlight.frameMeta.end())
+				m_queueFlight.frameMeta.erase(dropMetaIt);
 
 			const uint64_t capacityDrops =
 				bill.m_queueCapacityDrops.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -328,11 +328,11 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 			meta.hasHdr10Plus = sampleHasHdr10Plus;
 			meta.hdr10Plus = sampleHdr10Plus;
 			meta.fileNominalRange = timing.fileNominalRange;
-			meta.stateTransitionBefore = m_pendingDequeuedStateTransition.exchange(false, std::memory_order_acq_rel);
+			meta.stateTransitionBefore = m_queueFlight.pendingDequeuedStateTransition.exchange(false, std::memory_order_acq_rel);
 
 			// Insert metadata before push_back; track `pushed` so any subsequent throw pops the
 			// dangling queue entry before SourceBufferRelease() runs in catch.
-			m_frameMeta[sourceSequence] = meta;
+			m_queueFlight.frameMeta[sourceSequence] = meta;
 			insertedMetaSequence = sourceSequence;
 			m_frameQueue.push_back(std::move(queuedFrame));
 			pushed = true;
@@ -371,7 +371,7 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 			if (pushed && !m_frameQueue.empty())
 				m_frameQueue.pop_back();
 			if (insertedMetaSequence != 0)
-				m_frameMeta.erase(insertedMetaSequence);
+				m_queueFlight.frameMeta.erase(insertedMetaSequence);
 			videoFrame.SourceBufferRelease();
 			m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
 			DebugLog::Log("libplacebo file frame enqueue failed: %s", e.what());
@@ -413,8 +413,8 @@ int64_t VpvHostAccess::RendererState::FileHeadTicksUntilDueLocked() const
 	if (m_frameQueue.empty())
 		return 0;
 	const QueuedFrame& head = m_frameQueue.front();
-	const auto metaIt = m_frameMeta.find(head.sourceSequence);
-	if (metaIt == m_frameMeta.end() || !metaIt->second.fileFrame)
+	const auto metaIt = m_queueFlight.frameMeta.find(head.sourceSequence);
+	if (metaIt == m_queueFlight.frameMeta.end() || !metaIt->second.fileFrame)
 		return 0;
 	const VpvQueuedFrameMeta& meta = metaIt->second;
 	LARGE_INTEGER frequency{};

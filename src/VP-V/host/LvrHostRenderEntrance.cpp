@@ -583,7 +583,10 @@ bool VpvHostAccess::IsExtraTunnelRgbFallback(
 	if (s.ownerRenderer)
 	{
 		if (RendererState* rs = VpvHostStore::FindRenderer(s.ownerRenderer))
-			rs->m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> queueGuard(s.ownerRenderer->m_queueMutex);
+			rs->m_queueFlight.DisarmPostRenderBacklogCheckLocked();
+		}
 	}
 	return state.dolbyVisionTunnel &&
 		convertedPayload &&
@@ -1281,7 +1284,10 @@ void VpvHostAccess::OnEntrance(
 	if (s.ownerRenderer)
 	{
 		if (RendererState* rs = VpvHostStore::FindRenderer(s.ownerRenderer))
-			rs->m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> queueGuard(s.ownerRenderer->m_queueMutex);
+			rs->m_queueFlight.DisarmPostRenderBacklogCheckLocked();
+		}
 	}
 	VpvLvrHelpers::ConsumePendingVpvSettingsLocked(s);
 	if (s.pipelineSlots.OriginalPathway())
@@ -1523,8 +1529,8 @@ void VpvHostAccess::AfterPresent(
 			RendererState* rs = VpvHostStore::FindRenderer(owner);
 			if (rs && !owner->m_frameQueue.empty())
 			{
-				const auto it = rs->m_frameMeta.find(owner->m_frameQueue.front().sourceSequence);
-				if (it != rs->m_frameMeta.end() && it->second.fileFrame)
+				const auto it = rs->m_queueFlight.frameMeta.find(owner->m_frameQueue.front().sourceSequence);
+				if (it != rs->m_queueFlight.frameMeta.end() && it->second.fileFrame)
 				{
 					return owner->m_stopRequested ||
 						owner->m_frameQueue.front().generation != frameGeneration ||
@@ -1641,7 +1647,7 @@ void VpvHostAccess::AfterPresent(
 	// Arm one-shot render-thread post-render backlog check ONLY after all in-present PrefillTargetLocked()
 	// helpers (including dejudder extras' nextFrameArrived) have finished, so strictly the post-render
 	// ShouldRecoverBacklog callsite (LibplaceboVideoRenderer.cpp:27385) observes the VP-V slack guard.
-	if (s.ownerRenderer)
+	if (s.ownerRenderer && !OriginalPathwayOf(*s.ownerRenderer))
 	{
 		if (RendererState* rs = VpvHostStore::FindRenderer(s.ownerRenderer))
 		{
@@ -1654,39 +1660,50 @@ void VpvHostAccess::AfterPresent(
 			{
 				// Wire VpFixedBudgetPolicy::EvaluateBacklog for non-timing-restarting HeldBacklog sheds
 				// (delay-budget held backlog/excess and R30 sustained low-latency excess) strictly on VP-V.
-				// Explicit Games/Competitive immediate drop stays single-owner in OnFrameDequeued (LowLatencyScheduler)
+				// Explicit Games/Competitive immediate drop stays single-owner in PlanOutputs (LowLatencyScheduler)
 				// so normal 1-frame vsync overlap never drops a healthy frame, and RenderStall/StaleAge stays on
 				// RenderLoop's ResetTimingAfterBacklogRecovery path.
 				const bool explicitLowLatencyMode = VpQueueTiming::IsLowLatencyMode(s.EffectiveLatencyMode());
-				if (!OriginalPathwayOf(*s.ownerRenderer) &&
-					!explicitLowLatencyMode &&
-					rs->QueuePolicy().GetKind() == QueueTimingPolicy::Kind::External)
+				const bool externalPolicy = !explicitLowLatencyMode &&
+					rs->QueuePolicy().GetKind() == QueueTimingPolicy::Kind::External;
+				const bool lowLatency =
+					rs->m_lowLatencyQueue.load(std::memory_order_acquire) || s.EffectiveLowLatency();
+				const uint32_t currentThreadId = ::GetCurrentThreadId();
+				QueueTimingPolicy::HoldPlan hold{};
+				LARGE_INTEGER qpcFreq{};
+				int64_t nowQpc = 0;
+				bool qpcAvail = false;
+				double ticksToMs = 0.0;
+				if (externalPolicy)
 				{
 					// Snapshot hold plan BEFORE acquiring m_queueMutex (strict leaf-lock ordering).
-					const QueueTimingPolicy::HoldPlan hold = rs->CurrentQueueHold();
-					LARGE_INTEGER qpcFreq{};
-					const int64_t nowQpc = VpvHostInternal::PerformanceCounterNow();
-					const bool qpcAvail = (nowQpc > 0 && QueryPerformanceFrequency(&qpcFreq) && qpcFreq.QuadPart > 0);
-					const double ticksToMs = qpcAvail ? (1000.0 / static_cast<double>(qpcFreq.QuadPart)) : 0.0;
-					size_t shedCount = 0;
-					size_t shedTarget = 0;
-					size_t shedQueueBefore = 0;
+					hold = rs->CurrentQueueHold();
+					nowQpc = VpvHostInternal::PerformanceCounterNow();
+					qpcAvail = (nowQpc > 0 && QueryPerformanceFrequency(&qpcFreq) && qpcFreq.QuadPart > 0);
+					ticksToMs = qpcAvail ? (1000.0 / static_cast<double>(qpcFreq.QuadPart)) : 0.0;
+				}
+				size_t shedCount = 0;
+				size_t shedTarget = 0;
+				size_t shedQueueBefore = 0;
+				{
+					std::lock_guard<std::mutex> queueGuard(s.ownerRenderer->m_queueMutex);
+					if (externalPolicy)
 					{
-						std::lock_guard<std::mutex> queueGuard(s.ownerRenderer->m_queueMutex);
 						if (s.ownerRenderer->m_queueGeneration == frameGeneration && !s.ownerRenderer->m_frameQueue.empty())
 						{
 							QueueTimingPolicy::BacklogContext bctx;
 							bctx.queueBefore = s.ownerRenderer->m_frameQueue.size();
 							bctx.target = s.ownerRenderer->PrefillTargetLocked();
 							const auto& front = s.ownerRenderer->m_frameQueue.front();
-							const auto metaIt = rs->m_frameMeta.find(front.sourceSequence);
-							const VpvQueuedFrameMeta* frontMeta = (metaIt != rs->m_frameMeta.end()) ? &metaIt->second : nullptr;
+							const auto metaIt = rs->m_queueFlight.frameMeta.find(front.sourceSequence);
+							const VpvQueuedFrameMeta* frontMeta =
+								(metaIt != rs->m_queueFlight.frameMeta.end()) ? &metaIt->second : nullptr;
 							bctx.fileSource = rs->m_currentFrameMeta.fileFrame || (frontMeta != nullptr && frontMeta->fileFrame);
 							bctx.captureRateHz = (front.state && front.state->displayMode)
 								? front.state->displayMode->RefreshRateHz()
 								: 0.0;
-							bctx.measuredSignalRateHz = (rs->m_dequeuedMeasuredRateHz > 0.0)
-								? rs->m_dequeuedMeasuredRateHz
+							bctx.measuredSignalRateHz = (rs->m_queueFlight.dequeuedMeasuredRateHz > 0.0)
+								? rs->m_queueFlight.dequeuedMeasuredRateHz
 								: s.ownerRenderer->m_measuredFrameRate.load(std::memory_order_relaxed);
 							bctx.frontFilmHz = (frontMeta != nullptr) ? frontMeta->filmHz : 0.0;
 							bctx.qpcAvailable = qpcAvail;
@@ -1703,85 +1720,50 @@ void VpvHostAccess::AfterPresent(
 										: 0.0;
 									bctx.headArrivalIsFrameStart = frontMeta->arrivalIsFrameStart;
 								}
-								bctx.renderCycleMs = (rs->m_dequeuedRenderStartQpc > 0 && nowQpc > rs->m_dequeuedRenderStartQpc)
-									? static_cast<double>(nowQpc - rs->m_dequeuedRenderStartQpc) * ticksToMs
+								bctx.renderCycleMs = (rs->m_queueFlight.dequeuedRenderStartQpc > 0 &&
+									nowQpc > rs->m_queueFlight.dequeuedRenderStartQpc)
+									? static_cast<double>(nowQpc - rs->m_queueFlight.dequeuedRenderStartQpc) * ticksToMs
 									: 0.0;
 							}
 							const QueueTimingPolicy::BacklogDecision bdec =
-								rs->QueuePolicy().EvaluateBacklog(bctx, rs->m_backlogRun);
+								rs->QueuePolicy().EvaluateBacklog(bctx, rs->m_queueFlight.backlogRun);
 							if (bdec.recover && !bdec.restartsTiming && bdec.maxDrop > 0)
 							{
 								shedTarget = bctx.target;
 								shedQueueBefore = bctx.queueBefore;
 								while (shedCount < bdec.maxDrop && s.ownerRenderer->m_frameQueue.size() > bctx.target)
 								{
-									auto dropped = std::move(s.ownerRenderer->m_frameQueue.front());
-									s.ownerRenderer->m_frameQueue.pop_front();
-									bool sameSeqRemaining = false;
-									for (const auto& qf : s.ownerRenderer->m_frameQueue)
-									{
-										if (qf.sourceSequence == dropped.sourceSequence)
-										{
-											sameSeqRemaining = true;
-											break;
-										}
-									}
-									if (!sameSeqRemaining)
-									{
-										const auto dropMetaIt = rs->m_frameMeta.find(dropped.sourceSequence);
-										if (dropMetaIt != rs->m_frameMeta.end())
-										{
-											const bool hadTransition = dropMetaIt->second.stateTransitionBefore;
-											rs->m_frameMeta.erase(dropMetaIt);
-											if (hadTransition)
-											{
-												if (!s.ownerRenderer->m_frameQueue.empty())
-													rs->m_frameMeta[s.ownerRenderer->m_frameQueue.front().sourceSequence].stateTransitionBefore = true;
-												else
-													rs->m_pendingDequeuedStateTransition.store(true, std::memory_order_release);
-											}
-										}
-									}
-									s.ownerRenderer->m_activePictureTimeline.MarkDiscarded(
-										dropped.activePictureIdentity,
-										dropped.frame.GetCounter(),
-										ActivePictureDiscardReason::BacklogRecovery);
-									dropped.frame.SourceBufferRelease();
-									s.ownerRenderer->m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
+									if (!rs->PopFrontWithMetaAndTransitionLocked())
+										break;
 									++shedCount;
 								}
 							}
 						}
 						else
 						{
-							rs->m_backlogRun.Reset();
+							rs->m_queueFlight.backlogRun.Reset();
 						}
 					}
-					if (shedCount > 0)
+					else
 					{
-						rs->m_fileSlotGate.Notify();
-						s.ownerRenderer->m_queueChanged.notify_all();
-						DebugLog::Log(
-							"VP held backlog shed: dropped=%zu queueBefore=%zu target=%zu",
-							shedCount, shedQueueBefore, shedTarget);
+						rs->m_queueFlight.backlogRun.Reset();
 					}
+					// Arm atomically under r.m_queueMutex across BOTH Branch A and Branch B.
+					rs->m_queueFlight.ArmPostRenderBacklogCheckLocked(lowLatency, frameGeneration, currentThreadId);
 				}
-				else
+				if (shedCount > 0)
 				{
-					std::lock_guard<std::mutex> queueGuard(s.ownerRenderer->m_queueMutex);
-					rs->m_backlogRun.Reset();
+					rs->m_fileSlotGate.Notify();
+					s.ownerRenderer->m_queueChanged.notify_all();
+					DebugLog::Log(
+						"VP held backlog shed: dropped=%zu queueBefore=%zu target=%zu",
+						shedCount, shedQueueBefore, shedTarget);
 				}
-
-				const bool lowLatency =
-					rs->m_lowLatencyQueue.load(std::memory_order_acquire) || s.EffectiveLowLatency();
-				rs->m_postRenderBacklogLowLatency.store(lowLatency, std::memory_order_relaxed);
-				rs->m_postRenderBacklogGeneration.store(frameGeneration, std::memory_order_relaxed);
-				rs->m_postRenderBacklogThreadId.store(::GetCurrentThreadId(), std::memory_order_relaxed);
-				rs->m_postRenderBacklogCheckArmed.store(true, std::memory_order_release);
 			}
 			else
 			{
-				rs->m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
+				std::lock_guard<std::mutex> queueGuard(s.ownerRenderer->m_queueMutex);
+				rs->m_queueFlight.DisarmPostRenderBacklogCheckLocked();
 			}
 		}
 	}

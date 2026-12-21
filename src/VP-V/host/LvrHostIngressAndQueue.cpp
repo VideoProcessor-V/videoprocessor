@@ -24,10 +24,13 @@
 // =========================================================================
 #include <pch.h>
 
+#include <IRenderer.h>
 #include <VP-V/host/LvrHostInternal.h>
+#include <VP-V/modules/control/renderer/VpvRenderer.h>
 #include <atomic>
 #include <cstdint>
 #include <exception>
+#include <new>
 #include <VP-V/modules/input/capture/EarlyUploadWorkerQueue.h>
 #include <VP-V/core/RateBounds.h>
 #include <VP-V/core/WarmupWorkerReaper.h>
@@ -237,6 +240,21 @@ namespace
 }
 
 
+bool VpvHostAccess::RendererState::PopFrontWithMetaAndTransitionLocked()
+{
+	return Vpv::QueueFlight::PopFrontQueueWithMetaAndTransitionLocked(
+		bill.m_frameQueue,
+		m_queueFlight,
+		[this](QueuedFrame& dropped) {
+			bill.m_activePictureTimeline.MarkDiscarded(
+				dropped.activePictureIdentity,
+				dropped.frame.GetCounter(),
+				ActivePictureDiscardReason::BacklogRecovery);
+			dropped.frame.SourceBufferRelease();
+			bill.m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
+		});
+}
+
 // VPV-GATED: runs under Bill's m_queueMutex; the early return takes no lock and changes no locking.
 void VpvHostAccess::OnQueueFlush(
 	LibplaceboVideoRenderer& r,
@@ -248,18 +266,10 @@ void VpvHostAccess::OnQueueFlush(
 		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
-	rs.m_frameMeta.clear();
+	rs.m_queueFlight.frameMeta.clear();
 	rs.m_hasPendingIngressMeta = false;
 	rs.ClearPendingHdr10Plus();
-	rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
-	rs.m_pendingDequeuedStateTransition.store(false, std::memory_order_release);
-	rs.m_dequeuedCadenceRepeatInFlight = false;
-	rs.m_dequeuedRenderInFlight = false;
-	rs.m_dequeuedRenderStartQpc = 0;
-	rs.m_dequeuedMeasuredRateHz = 0.0;
-	rs.m_startupSlackOverrideCount.store(0u, std::memory_order_relaxed);
-	rs.m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
-	rs.m_backlogRun.Reset();
+	rs.m_queueFlight.ResetLocked(RendererState::QueueFlightState::ResetMode::GenerationReset);
 	const uint32_t clearedTestRepeats = rs.m_testInjectCadenceRepeats.exchange(0u, std::memory_order_acq_rel);
 	if (clearedTestRepeats > 0u)
 	{
@@ -308,62 +318,29 @@ void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFram
 	if (originalPathway)
 		return;
 	RendererState* rs = VpvHostStore::FindRenderer(&r);
-	if (rs)
-		rs->m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
 	const std::shared_ptr<ImplState> sHold = rs ? rs->FindImplShared() : std::shared_ptr<ImplState>();
 	ImplState* const s = sHold.get();
-	if (!s)
-		return;
-	uint64_t nextSeq = 0;
-	uint64_t realDroppedFrames = 0;
-	bool queueEmptyAfterDrop = false;
+	Vpv::QueueFlight::BacklogDropPruneResult prune;
 	{
 		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
-		rs->m_backlogRun.Reset();
-		bool droppedTransition = false;
-		if (r.m_frameQueue.empty())
-		{
-			queueEmptyAfterDrop = true;
-			for (const auto& kv : rs->m_frameMeta)
-			{
-				if (kv.second.stateTransitionBefore)
-					droppedTransition = true;
-				if (!kv.second.dequeuedOnce)
-					++realDroppedFrames;
-			}
-			rs->m_frameMeta.clear();
-			if (droppedTransition)
-				rs->m_pendingDequeuedStateTransition.store(true, std::memory_order_release);
-		}
-		else
-		{
-			nextSeq = r.m_frameQueue.front().sourceSequence;
-			for (const auto& kv : rs->m_frameMeta)
-			{
-				if (kv.first < nextSeq)
-				{
-					if (kv.second.stateTransitionBefore)
-						droppedTransition = true;
-					if (!kv.second.dequeuedOnce)
-						++realDroppedFrames;
-				}
-			}
-			VpvLvrHelpers::PruneFrameMetaBeforeLocked(rs->m_frameMeta, nextSeq);
-			if (droppedTransition)
-				rs->m_frameMeta[nextSeq].stateTransitionBefore = true;
-		}
+		if (rs)
+			rs->m_queueFlight.DisarmPostRenderBacklogCheckLocked();
+		if (!s)
+			return;
+		rs->m_queueFlight.ResetLocked(RendererState::QueueFlightState::ResetMode::BacklogDrop);
+		prune = Vpv::QueueFlight::BacklogDropPruneAndCountLocked(r.m_frameQueue, rs->m_queueFlight);
 	}
 	// Count only real never-dequeued source frames (excluding cadenceRepeat pops) so OnQueue(Drop) never
 	// undershoots [survivor - n, survivor) into already-dequeued live frames, and skip emitting Drop when nextSeq == 0.
 	(void)droppedFrames;
-	if (!queueEmptyAfterDrop && nextSeq > 0 && realDroppedFrames > 0)
+	if (!prune.queueEmptyAfterDrop && prune.nextSeq > 0 && prune.realDroppedFrames > 0)
 	{
 		RendererExtension::NotifyQueue(
 			RendererExtension::QueueEvent::Drop,
 			s,
-			static_cast<int64_t>(nextSeq),
+			static_cast<int64_t>(prune.nextSeq),
 			0,
-			static_cast<uint32_t>((std::min<uint64_t>)(realDroppedFrames, (std::numeric_limits<uint32_t>::max)())),
+			static_cast<uint32_t>((std::min<uint64_t>)(prune.realDroppedFrames, (std::numeric_limits<uint32_t>::max)())),
 			1);
 	}
 	RendererExtension::NotifyQueue(RendererExtension::QueueEvent::BacklogFlush, s);
@@ -413,26 +390,18 @@ void VpvHostAccess::OnStateAccepted(
 	{
 		rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
 		rs.ClearPendingHdr10Plus();
-		rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
-		rs.m_pendingDequeuedStateTransition.store(true, std::memory_order_release);
 		bool queueEmpty = false;
 		{
+			// Canonical lock order: caller (LibplaceboVideoRenderer::OnVideoState) ALREADY holds
+			// non-recursive r.m_stateMutex on entry; acquire r.m_queueMutex strictly beneath it.
 			std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
 			queueEmpty = r.m_frameQueue.empty();
-			rs.m_dequeuedCadenceRepeatInFlight = false;
-			rs.m_dequeuedRenderInFlight = false;
-			rs.m_dequeuedRenderStartQpc = 0;
-			rs.m_dequeuedMeasuredRateHz = 0.0;
-			rs.m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
-			rs.m_backlogRun.Reset();
+			rs.m_queueFlight.ResetLocked(RendererState::QueueFlightState::ResetMode::MaterialSourceTransition);
 		}
 		if (queueEmpty)
 			ArmRenderSourceTransitionReset(*s);
-		VideoStateComPtr stateRef;
-		{
-			std::lock_guard<std::mutex> stateGuard(r.m_stateMutex);
-			stateRef = r.m_videoState;
-		}
+		// Read r.m_videoState directly under caller-held r.m_stateMutex (never re-lock r.m_stateMutex).
+		const VideoStateComPtr stateRef = r.m_videoState;
 		RendererExtension::NotifyLifecycle(
 			RendererExtension::Lifecycle::StateAccepted,
 			s,
@@ -540,7 +509,7 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	// Wave B (T-A3): if a Competitive 0-frame immediate drop slip fired while the queue was momentarily empty,
 	// drop this newly arrived frame cleanly before it enters rendering (zero tearing, no Present(0)).
-	if (rs.m_pendingLowLatencyDrop.exchange(false, std::memory_order_acq_rel))
+	if (rs.m_queueFlight.pendingLowLatencyDrop.exchange(false, std::memory_order_acq_rel))
 	{
 		const std::shared_ptr<ImplState> sDrop = rs.FindImplShared();
 		if (sDrop && !sDrop->pipelineSlots.OriginalPathway() &&
@@ -571,7 +540,7 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 	}
 	meta.callbackQpc = queued.callbackQpc;
 	meta.hasHdr10Plus = rs.ConsumePendingHdr10Plus(meta.hdr10Plus);
-	meta.stateTransitionBefore = rs.m_pendingDequeuedStateTransition.exchange(false, std::memory_order_acq_rel);
+	meta.stateTransitionBefore = rs.m_queueFlight.pendingDequeuedStateTransition.exchange(false, std::memory_order_acq_rel);
 
 	// D2 #2: detect any frames Bill's overflow loop evicted from r.m_frameQueue under m_queueMutex
 	// between DecideIngress and OnFrameEnqueued, merge each evicted frame's gap metadata into its
@@ -583,7 +552,7 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 		rs.m_lastObservedCapacityDrops = capDrops;
 		const bool mergeDroppedGap = rs.m_queueTimingFixes.load(std::memory_order_relaxed);
 		std::vector<std::pair<uint64_t, VpvQueuedFrameMeta>> evicted;
-		for (auto it = rs.m_frameMeta.begin(); it != rs.m_frameMeta.end(); )
+		for (auto it = rs.m_queueFlight.frameMeta.begin(); it != rs.m_queueFlight.frameMeta.end(); )
 		{
 			const uint64_t seq = it->first;
 			if (it->second.dequeuedOnce)
@@ -600,7 +569,7 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 				if (repeatStillQueued || (rs.m_currentFrameMeta.arrivalQpc != 0 && rs.m_currentFrameMeta.arrivalQpc == it->second.arrivalQpc))
 					++it;
 				else
-					it = rs.m_frameMeta.erase(it);
+					it = rs.m_queueFlight.frameMeta.erase(it);
 				continue;
 			}
 			bool stillQueued = false;
@@ -617,7 +586,7 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 			if (!stillQueued)
 			{
 				evicted.emplace_back(seq, it->second);
-				it = rs.m_frameMeta.erase(it);
+				it = rs.m_queueFlight.frameMeta.erase(it);
 			}
 			else
 			{
@@ -644,7 +613,7 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 			const bool droppedNoFill = droppedMeta.gapBefore && droppedMeta.gapFrames == 0;
 			if (succSeq != queued.sourceSequence)
 			{
-				VpvQueuedFrameMeta& succMeta = rs.m_frameMeta[succSeq];
+				VpvQueuedFrameMeta& succMeta = rs.m_queueFlight.frameMeta[succSeq];
 				const VpQueueRules::GapState succGap{ succMeta.gapBefore, succMeta.gapFrames };
 				const bool succNoFill = succMeta.gapBefore && succMeta.gapFrames == 0;
 				const VpQueueRules::GapState merged =
@@ -679,7 +648,7 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 		}
 	}
 
-	rs.m_frameMeta[queued.sourceSequence] = meta;
+	rs.m_queueFlight.frameMeta[queued.sourceSequence] = meta;
 	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
 	ImplState* const s = sHold.get();
 	if (!s)
@@ -834,8 +803,8 @@ void VpvHostAccess::OnConvertedPublished(
 			{
 				analysed = entry;
 				analysed.frame.SourceBufferAddRef();
-				const auto it = rs->m_frameMeta.find(sequence);
-				if (it != rs->m_frameMeta.end())
+				const auto it = rs->m_queueFlight.frameMeta.find(sequence);
+				if (it != rs->m_queueFlight.frameMeta.end())
 					analysedMeta = it->second;
 				VpvTrackAnalysisCache(sHold, entry.analysis,
 					analysedMeta.fileFrame ? analysedMeta.fileNominalRange : FileFrameTiming::kNominalRangeUnknown);
@@ -949,9 +918,9 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 	{
 		if (qf.cadenceRepeat || !qf.analysis)
 			continue;
-		const auto mIt = rs.m_frameMeta.find(qf.sourceSequence);
+		const auto mIt = rs.m_queueFlight.frameMeta.find(qf.sourceSequence);
 		VpvTrackAnalysisCache(sHold, qf.analysis,
-			(mIt != rs.m_frameMeta.end() && mIt->second.fileFrame)
+			(mIt != rs.m_queueFlight.frameMeta.end() && mIt->second.fileFrame)
 				? mIt->second.fileNominalRange
 				: FileFrameTiming::kNominalRangeUnknown);
 	}
@@ -998,8 +967,8 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 				slot.sourceSequence = q.sourceSequence;
 				slot.activePictureIdentity.sourceFormatGeneration = q.activePictureIdentity.sourceFormatGeneration;
 				slot.analysis = q.analysis;
-				const auto metaIt = rs.m_frameMeta.find(q.sourceSequence);
-				if (metaIt != rs.m_frameMeta.end())
+				const auto metaIt = rs.m_queueFlight.frameMeta.find(q.sourceSequence);
+				if (metaIt != rs.m_queueFlight.frameMeta.end())
 				{
 					slot.fileMotionOff = metaIt->second.fileMotionOff;
 					slot.filmUpdate = metaIt->second.filmUpdate;
@@ -1019,8 +988,8 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 			const auto& q = r.m_frameQueue[index];
 			if (q.cadenceRepeat || !q.state)
 				continue;
-			const auto metaIt = rs.m_frameMeta.find(q.sourceSequence);
-			const bool qGapBefore = metaIt != rs.m_frameMeta.end() && metaIt->second.gapBefore;
+			const auto metaIt = rs.m_queueFlight.frameMeta.find(q.sourceSequence);
+			const bool qGapBefore = metaIt != rs.m_queueFlight.frameMeta.end() && metaIt->second.gapBefore;
 			const bool qFormatChange = prevState && prevState->valid && q.state->valid &&
 				!VpvLvrUtil::SameDejudderVideoState(prevState, q.state);
 			const bool qGenMismatch = s->currentFrameGeneration != 0 && q.generation != s->currentFrameGeneration;
@@ -1034,8 +1003,8 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 	}
 	for (auto& ahead : rs.m_motionAheadFrames)
 	{
-		const auto metaIt = rs.m_frameMeta.find(ahead.sourceSequence);
-		if (metaIt != rs.m_frameMeta.end())
+		const auto metaIt = rs.m_queueFlight.frameMeta.find(ahead.sourceSequence);
+		if (metaIt != rs.m_queueFlight.frameMeta.end())
 		{
 			ahead.filmHz = metaIt->second.filmHz;
 			ahead.arrivalQpc = metaIt->second.arrivalQpc;
@@ -1196,8 +1165,8 @@ void VpvHostAccess::OnFrameDequeued(
 	VpvQueuedFrameMeta dequeuedMeta;
 	{
 		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
-		const auto it = rs.m_frameMeta.find(sourceSequence);
-		if (it != rs.m_frameMeta.end())
+		const auto it = rs.m_queueFlight.frameMeta.find(sourceSequence);
+		if (it != rs.m_queueFlight.frameMeta.end())
 		{
 			dequeuedMeta = it->second;
 			// Preserve steady per-frame metadata (HDR10+, filmHz, arrivalQpc, fileFrame) across cadenceRepeat
@@ -1218,7 +1187,7 @@ void VpvHostAccess::OnFrameDequeued(
 			s->drawFileNominalRange = FileFrameTiming::kNominalRangeUnknown;
 		}
 		s->publishedDrawFileNominalRange.store(s->drawFileNominalRange, std::memory_order_release);
-		VpvLvrHelpers::PruneFrameMetaBeforeLocked(rs.m_frameMeta, sourceSequence);
+		VpvLvrHelpers::PruneFrameMetaBeforeLocked(rs.m_queueFlight.frameMeta, sourceSequence);
 		// Inspect next/ahead queued frames for de-judder B and C pairs.
 		s->repeatNextQueued = !r.m_frameQueue.empty() &&
 			r.m_frameQueue.front().cadenceRepeat &&
@@ -1233,8 +1202,8 @@ void VpvHostAccess::OnFrameDequeued(
 		s->vpGapFillStandalone = false;
 
 		auto metaOf = [&rs](uint64_t seq) -> const VpvQueuedFrameMeta* {
-			const auto found = rs.m_frameMeta.find(seq);
-			return found != rs.m_frameMeta.end() ? &found->second : nullptr;
+			const auto found = rs.m_queueFlight.frameMeta.find(seq);
+			return found != rs.m_queueFlight.frameMeta.end() ? &found->second : nullptr;
 		};
 		if (!r.m_frameQueue.empty() && !dequeuedMeta.fileMotionOff)
 		{
@@ -1634,8 +1603,8 @@ void VpvHostAccess::OnFrameDequeued(
 							const auto& q = r.m_frameQueue[index];
 							if (q.cadenceRepeat || !q.state)
 								continue;
-							const auto metaIt = rs.m_frameMeta.find(q.sourceSequence);
-							const bool qGapBefore = metaIt != rs.m_frameMeta.end() && metaIt->second.gapBefore;
+							const auto metaIt = rs.m_queueFlight.frameMeta.find(q.sourceSequence);
+							const bool qGapBefore = metaIt != rs.m_queueFlight.frameMeta.end() && metaIt->second.gapBefore;
 							const bool qFormatChange = prevState && prevState->valid && q.state->valid &&
 								!VpvLvrUtil::SameDejudderVideoState(prevState, q.state);
 							const bool qGenMismatch = s->currentFrameGeneration != 0 && q.generation != s->currentFrameGeneration;
@@ -1659,8 +1628,8 @@ void VpvHostAccess::OnFrameDequeued(
 						retryFrames.emplace_back(q);
 						auto& ahead = retryFrames.back();
 						ahead.frame.SourceBufferAddRef();
-						const auto metaIt = rs.m_frameMeta.find(ahead.sourceSequence);
-						if (metaIt != rs.m_frameMeta.end())
+						const auto metaIt = rs.m_queueFlight.frameMeta.find(ahead.sourceSequence);
+						if (metaIt != rs.m_queueFlight.frameMeta.end())
 						{
 							ahead.filmHz = metaIt->second.filmHz;
 							ahead.arrivalQpc = metaIt->second.arrivalQpc;
@@ -1706,11 +1675,11 @@ void VpvHostAccess::OnFrameDequeued(
 	// TryResolveQueueTarget. WaitForDequeueLocked's initial stamp remains the fallback when s == nullptr.
 	{
 		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
-		rs.m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
-		if (rs.m_dequeuedRenderInFlight)
+		rs.m_queueFlight.DisarmPostRenderBacklogCheckLocked();
+		if (rs.m_queueFlight.dequeuedRenderInFlight)
 		{
-			rs.m_dequeuedRenderStartQpc = PerformanceCounterNow();
-			rs.m_dequeuedMeasuredRateHz = r.m_measuredFrameRate.load(std::memory_order_relaxed);
+			rs.m_queueFlight.dequeuedRenderStartQpc = PerformanceCounterNow();
+			rs.m_queueFlight.dequeuedMeasuredRateHz = r.m_measuredFrameRate.load(std::memory_order_relaxed);
 		}
 	}
 }
@@ -1886,7 +1855,7 @@ void VpvHostAccess::PlanOutputs(
 			s->lowLatencyScheduler.OnDiscontinuity();
 			s->llHasPtsToQpcOffset = false;
 			s->llPtsToQpcOffsetSec = 0.0;
-			rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
+			rs.m_queueFlight.pendingLowLatencyDrop.store(false, std::memory_order_release);
 		}
 		VpQueueTiming::LowLatency::FrameInput llin;
 		LARGE_INTEGER llFreq{};
@@ -1950,48 +1919,12 @@ void VpvHostAccess::PlanOutputs(
 			bool droppedNow = false;
 			{
 				std::lock_guard<std::mutex> queueLock(r.m_queueMutex);
-				if (!r.m_frameQueue.empty())
-				{
-					auto dropped = std::move(r.m_frameQueue.front());
-					r.m_frameQueue.pop_front();
-					bool sameSeqRemaining = false;
-					for (const auto& qf : r.m_frameQueue)
-					{
-						if (qf.sourceSequence == dropped.sourceSequence)
-						{
-							sameSeqRemaining = true;
-							break;
-						}
-					}
-					if (!sameSeqRemaining)
-					{
-						const auto dropMetaIt = rs.m_frameMeta.find(dropped.sourceSequence);
-						if (dropMetaIt != rs.m_frameMeta.end())
-						{
-							const bool hadTransition = dropMetaIt->second.stateTransitionBefore;
-							rs.m_frameMeta.erase(dropMetaIt);
-							if (hadTransition)
-							{
-								if (!r.m_frameQueue.empty())
-									rs.m_frameMeta[r.m_frameQueue.front().sourceSequence].stateTransitionBefore = true;
-								else
-									rs.m_pendingDequeuedStateTransition.store(true, std::memory_order_release);
-							}
-						}
-					}
-					r.m_activePictureTimeline.MarkDiscarded(
-						dropped.activePictureIdentity,
-						dropped.frame.GetCounter(),
-						ActivePictureDiscardReason::BacklogRecovery);
-					dropped.frame.SourceBufferRelease();
-					r.m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
-					droppedNow = true;
-				}
+				droppedNow = rs.PopFrontWithMetaAndTransitionLocked();
 			}
 			if (droppedNow)
 				rs.m_fileSlotGate.Notify();
 			else
-				rs.m_pendingLowLatencyDrop.store(true, std::memory_order_release);
+				rs.m_queueFlight.pendingLowLatencyDrop.store(true, std::memory_order_release);
 		}
 		const bool hiccupDisabled = s->vpvSettings.interpolationFillGaps;
 		const bool tdDisabled = (latencyMode == VpSkeleton::Admission::LatencyMode::Competitive) ||
@@ -2052,7 +1985,10 @@ bool VpvHostAccess::TryPresentCalibrationPattern(LibplaceboVideoRenderer& r)
 		return false;
 	RendererState* rs = VpvHostStore::FindRenderer(&r);
 	if (rs)
-		rs->m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
+		rs->m_queueFlight.DisarmPostRenderBacklogCheckLocked();
+	}
 	ImplState* s = rs ? rs->FindImpl() : nullptr;
 	if (!s || !CalibrationLutHost::IsTakingOver(rs->m_calibrationPatternActive))
 		return false;
@@ -2079,11 +2015,7 @@ bool VpvHostAccess::WaitForDequeueLocked(
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	// Clear in-flight render / Half-2 cadence-repeat guards before waiting / CanDequeueLocked() so
 	// the next dequeue sees the unbumped queue target and drains any single-frame excursion naturally.
-	rs.m_dequeuedCadenceRepeatInFlight = false;
-	rs.m_dequeuedRenderInFlight = false;
-	rs.m_dequeuedRenderStartQpc = 0;
-	rs.m_dequeuedMeasuredRateHz = 0.0;
-	rs.m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
+	rs.m_queueFlight.ResetLocked(RendererState::QueueFlightState::ResetMode::WaitForDequeue);
 	static_cast<void>(alreadyReady);
 	// RC4: honour HoldTicksUntilDueLocked() / FileHeadTicksUntilDueLocked() on both the preview
 	// site (even when alreadyReady == true) and the dequeue site so delay-budget holds apply cleanly.
@@ -2186,11 +2118,11 @@ bool VpvHostAccess::WaitForDequeueLocked(
 	}
 	// Record Half-2 cadence-repeat & in-flight render guards while r.m_queueMutex is still held and
 	// CanDequeueLocked() is true, right before Bill pops front() (cleared on next WaitForDequeueLocked / flush / reset).
-	rs.m_dequeuedCadenceRepeatInFlight = !r.m_frameQueue.empty() && r.m_frameQueue.front().cadenceRepeat;
-	rs.m_dequeuedRenderInFlight = true;
-	rs.m_dequeuedRenderStartQpc = PerformanceCounterNow();
-	rs.m_dequeuedMeasuredRateHz = r.m_measuredFrameRate.load(std::memory_order_relaxed);
-	rs.m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
+	rs.m_queueFlight.dequeuedCadenceRepeatInFlight = !r.m_frameQueue.empty() && r.m_frameQueue.front().cadenceRepeat;
+	rs.m_queueFlight.dequeuedRenderInFlight = true;
+	rs.m_queueFlight.dequeuedRenderStartQpc = PerformanceCounterNow();
+	rs.m_queueFlight.dequeuedMeasuredRateHz = r.m_measuredFrameRate.load(std::memory_order_relaxed);
+	rs.m_queueFlight.DisarmPostRenderBacklogCheckLocked();
 	return false;
 }
 
@@ -2218,23 +2150,18 @@ bool VpvHostAccess::TryResolveQueueTarget(
 	const RendererState* const rs = VpvHostStore::FindRenderer(&r);
 	// Consume the one-shot RenderLoop post-render arm unconditionally on the RenderLoop thread
 	// (regardless of which branch executes) so it can never leak into CanRetireBefore on the next iteration.
-	bool isPostRenderBacklogCheck = false;
-	if (rs && rs->m_postRenderBacklogCheckArmed.load(std::memory_order_acquire) &&
-		rs->m_postRenderBacklogThreadId.load(std::memory_order_relaxed) == ::GetCurrentThreadId())
-	{
-		rs->m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
-		isPostRenderBacklogCheck =
-			(rs->m_postRenderBacklogGeneration.load(std::memory_order_relaxed) == r.m_queueGeneration);
-	}
+	const RendererState::QueueFlightState::ConsumedPostRenderArm postRenderArm = rs
+		? rs->m_queueFlight.TryConsumePostRenderBacklogCheckLocked(::GetCurrentThreadId(), r.m_queueGeneration)
+		: RendererState::QueueFlightState::ConsumedPostRenderArm{};
 	if (((!r.m_frameQueue.empty() && r.m_frameQueue.front().cadenceRepeat) ||
-		 (rs && rs->m_dequeuedCadenceRepeatInFlight)) &&
+		 (rs && rs->m_queueFlight.dequeuedCadenceRepeatInFlight)) &&
 		r.m_frameQueue.size() == out + 1)
 	{
 		++out;
 	}
-	else if (isPostRenderBacklogCheck && rs && rs->m_dequeuedRenderInFlight &&
+	else if (postRenderArm.matched && rs && rs->m_queueFlight.dequeuedRenderInFlight &&
 		!rs->m_lowLatencyQueue.load(std::memory_order_acquire) &&
-		!rs->m_postRenderBacklogLowLatency.load(std::memory_order_relaxed) &&
+		!postRenderArm.lowLatency &&
 		!r.m_frameQueue.empty() && r.m_frameQueue.size() > out)
 	{
 		// Derive max allowed phase-excursion slack from AlphaQueuePolicy's healthy band plus the
@@ -2247,11 +2174,11 @@ bool VpvHostAccess::TryResolveQueueTarget(
 			(healthyHigh > healthyLow ? (healthyHigh - healthyLow) : 0u) + kArrivalPhaseSlack;
 		const size_t qSize = r.m_frameQueue.size();
 		const bool queueFixes = rs->m_queueTimingFixes.load(std::memory_order_relaxed);
-		const double measuredHz = (rs->m_dequeuedMeasuredRateHz > 0.0)
-			? rs->m_dequeuedMeasuredRateHz
+		const double measuredHz = (rs->m_queueFlight.dequeuedMeasuredRateHz > 0.0)
+			? rs->m_queueFlight.dequeuedMeasuredRateHz
 			: r.m_measuredFrameRate.load(std::memory_order_relaxed);
 		const bool preMeasured = (r.m_measuredFrameRate.load(std::memory_order_relaxed) <= 0.0 ||
-			rs->m_dequeuedMeasuredRateHz <= 0.0);
+			rs->m_queueFlight.dequeuedMeasuredRateHz <= 0.0);
 		if ((qSize - out) <= maxStartupSlack && (queueFixes || preMeasured))
 		{
 			// On VP-V (non-low-latency) with queue_timing_fixes enabled, evaluate VP-V's own
@@ -2273,15 +2200,15 @@ bool VpvHostAccess::TryResolveQueueTarget(
 			{
 				LARGE_INTEGER qpcFreq{};
 				const int64_t nowQpc = PerformanceCounterNow();
-				if (nowQpc > 0 && rs->m_dequeuedRenderStartQpc > 0 && front.enqueueQpc > 0 &&
+				if (nowQpc > 0 && rs->m_queueFlight.dequeuedRenderStartQpc > 0 && front.enqueueQpc > 0 &&
 					QueryPerformanceFrequency(&qpcFreq) && qpcFreq.QuadPart > 0)
 				{
 					const double ticksToMs = 1000.0 / static_cast<double>(qpcFreq.QuadPart);
 					const double oldestMs = nowQpc > front.enqueueQpc
 						? static_cast<double>(nowQpc - front.enqueueQpc) * ticksToMs
 						: 0.0;
-					const double elapsedRenderMs = nowQpc > rs->m_dequeuedRenderStartQpc
-						? static_cast<double>(nowQpc - rs->m_dequeuedRenderStartQpc) * ticksToMs
+					const double elapsedRenderMs = nowQpc > rs->m_queueFlight.dequeuedRenderStartQpc
+						? static_cast<double>(nowQpc - rs->m_queueFlight.dequeuedRenderStartQpc) * ticksToMs
 						: 0.0;
 					const bool shouldRecover = queueFixes
 						? VpQueueRules::ShouldRecoverBacklog(qSize, out, oldestMs, elapsedRenderMs, evalHz, /*staleBeyondTarget=*/true)
@@ -2289,7 +2216,7 @@ bool VpvHostAccess::TryResolveQueueTarget(
 					if (!shouldRecover)
 					{
 						const uint64_t overrides =
-							rs->m_startupSlackOverrideCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+							rs->m_queueFlight.startupSlackOverrideCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
 						if (overrides == 1u || (overrides % 60u) == 0u)
 						{
 							DebugLog::Log(
@@ -2342,17 +2269,9 @@ void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
 	rs.ClearPendingHdr10Plus();
-	rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
-	rs.m_pendingDequeuedStateTransition.store(false, std::memory_order_release);
 	{
 		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
-		rs.m_dequeuedCadenceRepeatInFlight = false;
-		rs.m_dequeuedRenderInFlight = false;
-		rs.m_dequeuedRenderStartQpc = 0;
-		rs.m_dequeuedMeasuredRateHz = 0.0;
-		rs.m_startupSlackOverrideCount.store(0u, std::memory_order_relaxed);
-		rs.m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
-		rs.m_backlogRun.Reset();
+		rs.m_queueFlight.ResetLocked(RendererState::QueueFlightState::ResetMode::GenerationReset);
 	}
 	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
 	{
@@ -2383,17 +2302,9 @@ void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
 	rs.ClearPendingHdr10Plus();
-	rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
-	rs.m_pendingDequeuedStateTransition.store(false, std::memory_order_release);
 	{
 		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
-		rs.m_dequeuedCadenceRepeatInFlight = false;
-		rs.m_dequeuedRenderInFlight = false;
-		rs.m_dequeuedRenderStartQpc = 0;
-		rs.m_dequeuedMeasuredRateHz = 0.0;
-		rs.m_startupSlackOverrideCount.store(0u, std::memory_order_relaxed);
-		rs.m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
-		rs.m_backlogRun.Reset();
+		rs.m_queueFlight.ResetLocked(RendererState::QueueFlightState::ResetMode::GenerationReset);
 	}
 	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
 	{
@@ -2420,3 +2331,265 @@ void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 #include <VP-V/modules/input/queue_timing/TimedFileFrames.inl>
 #include <VP-V/modules/input/queue_timing/QueueDelayHold.inl>
 #include <VP-V/modules/input/queue_timing/QueueTarget.inl>
+
+namespace
+{
+	struct VpvQueueFlightCycleOut
+	{
+		int32_t onStateAcceptedCompletedUnderStateLock = 0;
+		int32_t onStateAcceptedSetPendingTransition = 0;
+		int32_t onStateAcceptedClearedAllPostRender = 0;
+		int32_t onStateAcceptedFalsePreservedAll = 0;
+		int32_t onBacklogDropNullImplClearedAllPostRender = 0;
+		int32_t onQueueFlushClearedAll = 0;
+		int32_t beforeResetClearedAll = 0;
+		int32_t beforeResetLiveQueueClearedAll = 0;
+		int32_t beforeStopVpvClearedTeardownFields = 0;
+		int32_t beforeStopPlainNoRendererState = 0;
+		int32_t originalPathwayPreservedAllFiveHooks = 0;
+	};
+
+	struct QueueFlightNoopCallback final : IRendererCallback
+	{
+		void OnRendererState(RendererState, uint32_t) override {}
+		void OnRendererDetailString(const CString&, uint32_t) override {}
+	};
+}
+
+int VpvHostAccess::RendererState::RunQueueFlightCycleForTest(void* outVoid) noexcept
+{
+	VpvQueueFlightCycleOut* out = static_cast<VpvQueueFlightCycleOut*>(outVoid);
+	if (!out)
+		return -1;
+	*out = VpvQueueFlightCycleOut{};
+	try
+	{
+		QueueFlightNoopCallback callback;
+		auto seedAll = [](RendererState& rs) {
+			std::lock_guard<std::mutex> qg(rs.m_queueMutex);
+			rs.m_queueFlight.frameMeta.clear();
+			VpvQueuedFrameMeta m;
+			m.stateTransitionBefore = true;
+			m.filmHz = 25.5;
+			rs.m_queueFlight.frameMeta[101u] = m;
+			rs.m_queueFlight.backlogRun.heldExcessRun = 7u;
+			rs.m_queueFlight.dequeuedCadenceRepeatInFlight = true;
+			rs.m_queueFlight.dequeuedRenderInFlight = true;
+			rs.m_queueFlight.dequeuedRenderStartQpc = 123456;
+			rs.m_queueFlight.dequeuedMeasuredRateHz = 48.5;
+			rs.m_queueFlight.pendingLowLatencyDrop.store(true, std::memory_order_release);
+			rs.m_queueFlight.pendingDequeuedStateTransition.store(true, std::memory_order_release);
+			rs.m_queueFlight.startupSlackOverrideCount.store(42u, std::memory_order_relaxed);
+			rs.m_queueFlight.ArmPostRenderBacklogCheckLocked(true, 77u, 999u);
+		};
+		auto allPostRenderCleared = [](const RendererState& rs) -> bool {
+			return !rs.m_queueFlight.postRenderBacklogCheckArmed &&
+				rs.m_queueFlight.postRenderBacklogGeneration == 0u &&
+				rs.m_queueFlight.postRenderBacklogThreadId == 0u &&
+				!rs.m_queueFlight.postRenderBacklogLowLatency;
+		};
+		auto allSeededIntact = [](const RendererState& rs) -> bool {
+			return rs.m_queueFlight.frameMeta.count(101u) == 1u &&
+				rs.m_queueFlight.backlogRun.heldExcessRun == 7u &&
+				rs.m_queueFlight.dequeuedCadenceRepeatInFlight &&
+				rs.m_queueFlight.dequeuedRenderInFlight &&
+				rs.m_queueFlight.dequeuedRenderStartQpc == 123456 &&
+				rs.m_queueFlight.dequeuedMeasuredRateHz == 48.5 &&
+				rs.m_queueFlight.pendingLowLatencyDrop.load(std::memory_order_acquire) &&
+				rs.m_queueFlight.pendingDequeuedStateTransition.load(std::memory_order_acquire) &&
+				rs.m_queueFlight.startupSlackOverrideCount.load(std::memory_order_relaxed) == 42u &&
+				rs.m_queueFlight.postRenderBacklogCheckArmed &&
+				rs.m_queueFlight.postRenderBacklogGeneration == 77u &&
+				rs.m_queueFlight.postRenderBacklogThreadId == 999u &&
+				rs.m_queueFlight.postRenderBacklogLowLatency;
+		};
+
+		// 1. Plain LibplaceboVideoRenderer BeforeStop creates no RendererState.
+		{
+			alignas(LibplaceboVideoRenderer) static unsigned char storage[sizeof(LibplaceboVideoRenderer)];
+			LibplaceboVideoRenderer* plain = new (storage) LibplaceboVideoRenderer(
+				callback, 10, nullptr, nullptr, false, 0, VideoConversionOverride());
+			VpvHostAccess::BeforeStop(*plain);
+			out->beforeStopPlainNoRendererState = VpvHostAccess::HasRendererStateForTest(*plain) ? 0 : 1;
+			plain->~LibplaceboVideoRenderer();
+		}
+
+		// 2. Vpv::Renderer hooks (without Impl -> OnBacklogDrop null-impl disarm, plus with scene test Impl).
+		struct ImplTag { int x = 0; } implHost;
+		if (!VpvHostAccess::RegisterSceneTestHost(&implHost, 31.25))
+			return -1;
+		struct ScopedHost { const void* h; ~ScopedHost() { VpvHostAccess::UnregisterSceneTestHost(h); } } hostGuard{ &implHost };
+
+		std::unique_ptr<Vpv::Renderer> vpv(new Vpv::Renderer(
+			callback, 11, nullptr, nullptr, false, 0, VideoConversionOverride(), false));
+		VpvHostAccess::SetUnattachedOriginalLock(*vpv, false);
+		RendererState& rs = VpvHostStore::RendererOf(*vpv);
+
+		// Temporarily bind m_testImplKey so FindImplShared() and OriginalPathwayOf() resolve the registered scene test ImplState.
+		struct ScopedBindImpl
+		{
+			RendererState& rsRef;
+			ScopedBindImpl(RendererState& rsr, const void* p) : rsRef(rsr)
+			{
+				rsRef.m_testImplKey = p;
+			}
+			~ScopedBindImpl()
+			{
+				rsRef.m_testImplKey = nullptr;
+			}
+		};
+
+		// 2a..2h with bound ImplState.
+		{
+			ScopedBindImpl bindGuard(rs, &implHost);
+
+			// 2a. OnBacklogDrop clears all 4 postRenderBacklog* fields + backlogRun while preserving in-flight fields.
+			seedAll(rs);
+			VpvHostAccess::OnBacklogDrop(*vpv, 1u);
+			{
+				std::lock_guard<std::mutex> qg(rs.m_queueMutex);
+				out->onBacklogDropNullImplClearedAllPostRender = (allPostRenderCleared(rs) &&
+					rs.m_queueFlight.backlogRun.heldExcessRun == 0u &&
+					rs.m_queueFlight.dequeuedRenderInFlight &&
+					rs.m_queueFlight.startupSlackOverrideCount.load(std::memory_order_relaxed) == 42u) ? 1 : 0;
+			}
+
+			// 2b. OnQueueFlush (called under r.m_queueMutex as Bill does).
+			seedAll(rs);
+			{
+				std::lock_guard<std::mutex> qg(rs.m_queueMutex);
+				VpvHostAccess::OnQueueFlush(*vpv, 2u, "test");
+				out->onQueueFlushClearedAll = (rs.m_queueFlight.frameMeta.empty() &&
+					rs.m_queueFlight.backlogRun.heldExcessRun == 0u &&
+					!rs.m_queueFlight.dequeuedCadenceRepeatInFlight &&
+					!rs.m_queueFlight.dequeuedRenderInFlight &&
+					rs.m_queueFlight.dequeuedRenderStartQpc == 0 &&
+					rs.m_queueFlight.dequeuedMeasuredRateHz == 0.0 &&
+					!rs.m_queueFlight.pendingLowLatencyDrop.load(std::memory_order_acquire) &&
+					!rs.m_queueFlight.pendingDequeuedStateTransition.load(std::memory_order_acquire) &&
+					rs.m_queueFlight.startupSlackOverrideCount.load(std::memory_order_relaxed) == 0u &&
+					allPostRenderCleared(rs)) ? 1 : 0;
+			}
+
+			// 2c. BeforeReset.
+			seedAll(rs);
+			VpvHostAccess::BeforeReset(*vpv);
+			{
+				std::lock_guard<std::mutex> qg(rs.m_queueMutex);
+				out->beforeResetClearedAll = (rs.m_queueFlight.frameMeta.count(101u) == 1u &&
+					rs.m_queueFlight.backlogRun.heldExcessRun == 0u &&
+					!rs.m_queueFlight.dequeuedCadenceRepeatInFlight &&
+					!rs.m_queueFlight.dequeuedRenderInFlight &&
+					rs.m_queueFlight.dequeuedRenderStartQpc == 0 &&
+					rs.m_queueFlight.dequeuedMeasuredRateHz == 0.0 &&
+					!rs.m_queueFlight.pendingLowLatencyDrop.load(std::memory_order_acquire) &&
+					!rs.m_queueFlight.pendingDequeuedStateTransition.load(std::memory_order_acquire) &&
+					rs.m_queueFlight.startupSlackOverrideCount.load(std::memory_order_relaxed) == 0u &&
+					allPostRenderCleared(rs)) ? 1 : 0;
+			}
+
+			// 2d. BeforeResetLiveQueue.
+			seedAll(rs);
+			VpvHostAccess::BeforeResetLiveQueue(*vpv);
+			{
+				std::lock_guard<std::mutex> qg(rs.m_queueMutex);
+				out->beforeResetLiveQueueClearedAll = (rs.m_queueFlight.frameMeta.count(101u) == 1u &&
+					rs.m_queueFlight.backlogRun.heldExcessRun == 0u &&
+					!rs.m_queueFlight.dequeuedCadenceRepeatInFlight &&
+					!rs.m_queueFlight.dequeuedRenderInFlight &&
+					rs.m_queueFlight.dequeuedRenderStartQpc == 0 &&
+					rs.m_queueFlight.dequeuedMeasuredRateHz == 0.0 &&
+					!rs.m_queueFlight.pendingLowLatencyDrop.load(std::memory_order_acquire) &&
+					!rs.m_queueFlight.pendingDequeuedStateTransition.load(std::memory_order_acquire) &&
+					rs.m_queueFlight.startupSlackOverrideCount.load(std::memory_order_relaxed) == 0u &&
+					allPostRenderCleared(rs)) ? 1 : 0;
+			}
+
+			// 2e. BeforeStop on Vpv::Renderer runs StopTeardown.
+			seedAll(rs);
+			VpvHostAccess::BeforeStop(*vpv);
+			{
+				std::lock_guard<std::mutex> qg(rs.m_queueMutex);
+				out->beforeStopVpvClearedTeardownFields = (rs.m_queueFlight.frameMeta.count(101u) == 1u &&
+					rs.m_queueFlight.backlogRun.heldExcessRun == 0u &&
+					!rs.m_queueFlight.dequeuedCadenceRepeatInFlight &&
+					!rs.m_queueFlight.dequeuedRenderInFlight &&
+					rs.m_queueFlight.dequeuedRenderStartQpc == 0 &&
+					rs.m_queueFlight.dequeuedMeasuredRateHz == 0.0 &&
+					rs.m_queueFlight.pendingLowLatencyDrop.load(std::memory_order_acquire) &&
+					rs.m_queueFlight.pendingDequeuedStateTransition.load(std::memory_order_acquire) &&
+					rs.m_queueFlight.startupSlackOverrideCount.load(std::memory_order_relaxed) == 42u &&
+					allPostRenderCleared(rs)) ? 1 : 0;
+			}
+
+			// 2f. OnStateAccepted(false) preserves all 13 fields under caller-held r.m_stateMutex.
+			seedAll(rs);
+			{
+				std::lock_guard<std::mutex> sg(rs.m_stateMutex);
+				VpvHostAccess::OnStateAccepted(*vpv, false);
+			}
+			{
+				std::lock_guard<std::mutex> qg(rs.m_queueMutex);
+				out->onStateAcceptedFalsePreservedAll = allSeededIntact(rs) ? 1 : 0;
+			}
+
+			// 2h. OnStateAccepted(true) under caller-held r.m_stateMutex (matching Bill's OnVideoState:22278).
+			// Must NOT self-deadlock, must SET pendingDequeuedStateTransition = true, and clear all 4 postRenderBacklog*.
+			seedAll(rs);
+			rs.m_queueFlight.pendingDequeuedStateTransition.store(false, std::memory_order_release);
+			{
+				std::lock_guard<std::mutex> sg(rs.m_stateMutex);
+				VpvHostAccess::OnStateAccepted(*vpv, true);
+			}
+			out->onStateAcceptedCompletedUnderStateLock = 1;
+			{
+				std::lock_guard<std::mutex> qg(rs.m_queueMutex);
+				out->onStateAcceptedSetPendingTransition =
+					rs.m_queueFlight.pendingDequeuedStateTransition.load(std::memory_order_acquire) ? 1 : 0;
+				out->onStateAcceptedClearedAllPostRender = (allPostRenderCleared(rs) &&
+					!rs.m_queueFlight.pendingLowLatencyDrop.load(std::memory_order_acquire) &&
+					rs.m_queueFlight.backlogRun.heldExcessRun == 0u &&
+					!rs.m_queueFlight.dequeuedCadenceRepeatInFlight &&
+					!rs.m_queueFlight.dequeuedRenderInFlight &&
+					rs.m_queueFlight.dequeuedRenderStartQpc == 0 &&
+					rs.m_queueFlight.dequeuedMeasuredRateHz == 0.0 &&
+					rs.m_queueFlight.startupSlackOverrideCount.load(std::memory_order_relaxed) == 42u &&
+					rs.m_queueFlight.frameMeta.count(101u) == 1u) ? 1 : 0;
+			}
+		}
+
+		// 2g. OriginalPathway preserves all 13 fields across all 5 VPV-GATED hooks even with bound ImplState.
+		{
+			ScopedBindImpl bindGuard(rs, &implHost);
+			VpvHostAccess::SetUnattachedOriginalLock(*vpv, true);
+			seedAll(rs);
+			{
+				std::lock_guard<std::mutex> qg(rs.m_queueMutex);
+				VpvHostAccess::OnQueueFlush(*vpv, 3u, "orig");
+			}
+			VpvHostAccess::OnBacklogDrop(*vpv, 1u);
+			{
+				std::lock_guard<std::mutex> sg(rs.m_stateMutex);
+				VpvHostAccess::OnStateAccepted(*vpv, true);
+			}
+			VpvHostAccess::BeforeReset(*vpv);
+			VpvHostAccess::BeforeResetLiveQueue(*vpv);
+			{
+				std::lock_guard<std::mutex> qg(rs.m_queueMutex);
+				out->originalPathwayPreservedAllFiveHooks = allSeededIntact(rs) ? 1 : 0;
+			}
+			VpvHostAccess::SetUnattachedOriginalLock(*vpv, false);
+		}
+		return 1;
+	}
+	catch (...)
+	{
+		return -1;
+	}
+}
+
+extern "C" __declspec(dllexport) int __cdecl
+VideoProcessorLibplaceboQueueFlightCycleForTest(VpvQueueFlightCycleOut* out)
+{
+	return VpvHostAccess::RendererState::RunQueueFlightCycleForTest(out);
+}

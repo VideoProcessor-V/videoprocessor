@@ -789,7 +789,8 @@ namespace VpvHostInternal
 			return true;
 		if (rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
 			return true;
-		const std::shared_ptr<VpvHostAccess::ImplState> s = VpvHostStore::FindImplShared(implKey);
+		const void* const resolvedKey = implKey ? implKey : rs->m_testImplKey;
+		const std::shared_ptr<VpvHostAccess::ImplState> s = VpvHostStore::FindImplShared(resolvedKey);
 		return !s || s->unattachedOriginalLock.load(std::memory_order_acquire) || s->pipelineSlots.OriginalPathway();
 	}
 }

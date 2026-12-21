@@ -80,6 +80,7 @@
 #include <VP-V/core/vprenderer/GrainPreserve.h>
 #include <VP-V/core/vprenderer/PassTimerHook.h>
 #include <VP-V/core/vprenderer/QueueLookaheadWalk.h>
+#include <VP-V/core/vprenderer/QueueFlightState.h>
 #include <VP-V/core/vprenderer/QueueTimingPolicy.h>
 #include <VP-V/core/vprenderer/StartupCropHold.h>
 #include <VP-V/host/RendererExtension.h>
@@ -1485,7 +1486,6 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	std::string m_queueHoldLogged;
 	VpQueueTiming::VpFixedBudgetPolicy m_vpQueuePolicy;
 	QueueTimingPolicy::BillQueuePolicy m_upstreamQueuePolicy;
-	QueueTimingPolicy::BacklogRunState m_backlogRun;
 	std::atomic<bool> m_activePictureLookaheadAutomatic{ false };
 	std::atomic<uint64_t> m_captureMissedFrames{ 0 };
 	std::atomic<bool> m_motionHistoryFixes{ true };
@@ -1534,12 +1534,12 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	bool m_hasPendingIngressMeta = false;
 	uint64_t m_lastObservedCapacityDrops = 0;
 	bool m_ingressSourceDiscontinuity = false;
-	// Bounded map of per-sequence metadata (under m_queueMutex; pruned on dequeue/flush).
-	std::unordered_map<uint64_t, VpvQueuedFrameMeta> m_frameMeta;
 	// Last-dequeued frame metadata (writes guarded by m_queueMutex; read under m_queueMutex on capture thread or on render thread).
 	VpvQueuedFrameMeta m_currentFrameMeta;
 	// Pointer to the Impl currently paired with this renderer (for clean teardown).
 	LibplaceboVideoRenderer::Impl* m_boundImpl = nullptr;
+	// Narrow test-only key used exclusively by RunQueueFlightCycleForTest when bill.m_impl is null.
+	const void* m_testImplKey = nullptr;
 	// Unique ConfigFile* cloned for an unattached renderer's build so m_renderThread
 	// OnSettingsLoaded enforces Original pathway before PublishSettingsState / ConfigureRenderParams.
 	const ConfigFile* m_unattachedBuildConfig = nullptr;
@@ -1552,34 +1552,13 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	mutable std::mutex m_pendingHdr10PlusMutex;
 	bool m_hasPendingHdr10Plus = false;
 	Hdr10PlusMetadata m_pendingHdr10Plus;
-	// Wave B (T-A3): pending immediate frame drop when Competitive 0-frame queue was momentarily empty at PlanOutputs.
-	std::atomic<bool> m_pendingLowLatencyDrop{ false };
-	// Sweep 2C (SW2C-03): marks the first frame enqueued after an in-place OnStateAccepted source transition
-	// so render-thread HDR10+/low-latency/grain/scene resets fire at the exact dequeued transition boundary.
-	std::atomic<bool> m_pendingDequeuedStateTransition{ false };
 	// Narrow test-only cadence-repeat injection counter (default 0; reset on flush/teardown).
 	std::atomic<uint32_t> m_testInjectCadenceRepeats{ 0 };
-	// Half-2 cadence-repeat excursion guard (guarded by r.m_queueMutex): true while the frame
-	// just popped by RenderLoop is a cadenceRepeat so post-render ShouldRecoverBacklog does not
-	// drop a real source frame at size == out + 1; cleared at top of next WaitForDequeueLocked,
-	// OnQueueFlush, BeforeReset, and BeforeResetLiveQueue.
-	bool m_dequeuedCadenceRepeatInFlight = false;
-	// Pre-5s nominal-rate 1-frame phase-excursion guard (guarded by r.m_queueMutex): tracks the
-	// dequeued frame currently rendering (and the pre-render m_measuredFrameRate snapshot matching
-	// Bill's captureRateHz) so TryResolveQueueTarget evaluates Bill's exact ShouldRecoverBacklog
-	// at nominal RefreshRateHz() whenever Bill runs 60 Hz recovery.
-	bool m_dequeuedRenderInFlight = false;
-	int64_t m_dequeuedRenderStartQpc = 0;
-	double m_dequeuedMeasuredRateHz = 0.0;
-	mutable std::atomic<uint64_t> m_startupSlackOverrideCount{ 0 };
-	// One-shot render-thread-scoped arm for Bill's post-render ShouldRecoverBacklog PrefillTargetLocked()
-	// call (LibplaceboVideoRenderer.cpp:27385). Armed exclusively at the end of AfterPresent on the final
-	// motion draw when rendered && submitted and consumed strictly once on the same RenderLoop thread inside
-	// TryResolveQueueTarget, keeping TimelineQueueSteering, CanRetireBefore, ConversionLoop, and previewBacklog untouched.
-	mutable std::atomic<bool> m_postRenderBacklogCheckArmed{ false };
-	std::atomic<uint64_t> m_postRenderBacklogGeneration{ 0 };
-	std::atomic<uint32_t> m_postRenderBacklogThreadId{ 0 };
-	std::atomic<bool> m_postRenderBacklogLowLatency{ false };
+	// Consolidated per-generation queue/flight state (13 fields: frameMeta, backlogRun, 4 in-flight guards,
+	// pendingLowLatencyDrop, pendingDequeuedStateTransition, startupSlackOverrideCount, and 4 postRenderBacklog*
+	// fields coherently locked under r.m_queueMutex). Declared strictly before m_ingressBinding.
+	using QueueFlightState = Vpv::QueueFlight::QueueFlightStateT<VpvQueuedFrameMeta>;
+	QueueFlightState m_queueFlight;
 	// Deferred restart-path state captured by OnApplyApplicationState when (rendererRestartRequired && implReady)
 	// and consumed on the subsequent AfterBuild so in-instance Stop()->Build()->Start() applies the new pathway cleanly.
 	struct DeferredRestartState
@@ -1608,9 +1587,14 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	std::shared_ptr<ImplState> FindImplShared() const;
 	ImplState& EnsureImpl() const;
 
-	// ---- Friend-access teardown helpers (defined in LvrHostTeardown.cpp) ----
+	// ---- Friend-access teardown & queue-flight helpers ----
 	static void* BillImplPtr(const LibplaceboVideoRenderer& billRenderer) noexcept;
 	static void JoinWorkerThreadsForDestroy(LibplaceboVideoRenderer& billRenderer);
+	// Caller must hold r.m_queueMutex (and have checked !fileSource where policy exempts file frames).
+	// Pops front() from bill.m_frameQueue, preserves/erases frameMeta & propagates stateTransitionBefore,
+	// marks ActivePictureTimeline discarded, releases source buffer, increments m_droppedFrames. Never notifies/logs.
+	bool PopFrontWithMetaAndTransitionLocked();
+	static int RunQueueFlightCycleForTest(void* outVoid) noexcept;
 
 	// ---- Methods implemented in Queue/Ingress/TimedFile/Status .inl files ----
 	LedDrive::HostContext DynamicDriveContext() const;
@@ -1866,7 +1850,8 @@ inline VpvHostAccess::ImplState* VpvHostAccess::RendererState::FindImpl() const
 
 inline std::shared_ptr<VpvHostAccess::ImplState> VpvHostAccess::RendererState::FindImplShared() const
 {
-	return VpvHostStore::FindImplShared(bill.m_impl.get());
+	const void* const key = bill.m_impl.get() ? static_cast<const void*>(bill.m_impl.get()) : m_testImplKey;
+	return VpvHostStore::FindImplShared(key);
 }
 
 inline VpvHostAccess::ImplState& VpvHostAccess::RendererState::EnsureImpl() const

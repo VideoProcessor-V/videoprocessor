@@ -199,9 +199,9 @@ int64_t VpvHostAccess::RendererState::HoldTicksUntilDueLocked() const
 	QueueTimingPolicy::DueContext context;
 	context.hold = CurrentQueueHold();
 	const QueuedFrame& head = m_frameQueue.front();
-	const auto metaIt = m_frameMeta.find(head.sourceSequence);
+	const auto metaIt = m_queueFlight.frameMeta.find(head.sourceSequence);
 	const VpvQueuedFrameMeta* const meta =
-		metaIt != m_frameMeta.end() ? &metaIt->second : nullptr;
+		metaIt != m_queueFlight.frameMeta.end() ? &metaIt->second : nullptr;
 	if (!context.hold.active)
 	{
 		// Wave B (T-A3): bounded low-latency pacing in Games / Competitive derived directly from
