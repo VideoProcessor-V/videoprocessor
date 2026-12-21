@@ -3472,11 +3472,11 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.encoding = VideoFrameEncoding::P010;
 			opt4k.eotf = EOTF::PQ;
 			opt4k.colorspace = ColorSpace::BT_2020;
-			// Valid HDMI 24000/1001 rate with 60 ms instrumented (VP_DEBUG_COMPUTE_ONCE=1) 4K pacing (stays above the
-			// 49.5 ms 3-refresh pulldown cycle under compute-once instrumentation, matching Endurance 4K); un-instrumented
-			// 4K 24000/1001 @ 42 ms real-time budget is proven strictly by opt4kRealtime below.
+			// Match declared valid HDMI 24000/1001 cadence (41.708 ms -> 42 ms) so 5 * 42 = 210 ms stays strictly
+			// below StaleBacklogAgeThresholdMs(23.976, 5) = 250.25 ms during pre-5s/post-reset startup windows and
+			// avoids the 1.5x (62.56 ms) PPM break cliff (measured GPU med ~5.3 ms, CPU med ~0.9 ms).
 			opt4k.rateNum = 24000; opt4k.rateDen = 1001;
-			opt4k.framePeriodMs = 60;
+			opt4k.framePeriodMs = 42;
 			opt4k.queueCapacity = 12;
 			opt4k.queueDelayBudgetMs = 80;
 			opt4k.queueStartupPolicy = 2;
@@ -3486,7 +3486,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.allowOccludedOffscreen = true;
 			opt4k.captureAtFrames = { 58 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
 			opt4k.memorySampleStride = 4;
-			opt4k.latencySampleStride = 6; // 6 * 60 ms = 360 ms ExitLatencyMs() per-submitted-frame sampling (matches Endurance 4K)
+			opt4k.latencySampleStride = 9; // 9 * 42 ms = 378 ms ExitLatencyMs() per-submitted-frame sampling (matches Endurance 4K)
 
 			SameSourceSeqReuseHandshakeState legAReuseState;
 			LiveTransitionProgressTracker legAProgress(/*transitionFrameIdx=*/44);
@@ -4520,11 +4520,11 @@ namespace VirtualHdmiChaosSoakV2Test
 				opt.height = is4kRun ? 2160 : 1080;
 				opt.windowWidth = 1920;
 				opt.windowHeight = 1080;
-				// Valid HDMI 24000/1001 rate with 60 ms instrumented 4K pacing (matches WaveSeal opt4k) and 42 ms on 1080p legs;
-				// un-instrumented 4K 23.976p is proven strictly at 42 ms by opt4kRealtime.
+				// Match declared valid HDMI 24000/1001 cadence (41.708 ms -> 42 ms) on both 4K and 1080p legs so
+				// 5 * 42 = 210 ms stays strictly below StaleBacklogAgeThresholdMs(23.976, 5) = 250.25 ms.
 				opt.rateNum = 24000;
 				opt.rateDen = 1001;
-				opt.framePeriodMs = is4kRun ? 60 : 42;
+				opt.framePeriodMs = 42;
 				opt.queueCapacity = 12;
 				opt.queueDelayBudgetMs = 80;
 				opt.queueStartupPolicy = 2;
@@ -4534,7 +4534,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				opt.allowOccludedOffscreen = true;
 				opt.captureAtFrames = { 48 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
 				opt.memorySampleStride = 4;
-				opt.latencySampleStride = is4kRun ? 6 : 20; // 6*60=360ms (4K), 20*42=840ms (+6.0ms phase shift on 1080p, matching ExhaustiveSoak)
+				opt.latencySampleStride = is4kRun ? 9 : 20; // 9*42=378ms (4K), 20*42=840ms (+6.0ms phase shift on 1080p, matching ExhaustiveSoak)
 
 				ChaosSoakV2::SignalTransferDomain domain = ChaosSoakV2::SignalTransferDomain::Hdr10Pq;
 				const std::vector<BYTE>* chosenFrame = &frame4kPq;

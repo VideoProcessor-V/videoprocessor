@@ -3169,10 +3169,35 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
 						return FrameAction{};
 					};
+					std::array<SoakSourceBuffer, 16> warmTdDrainBufs;
+					warmTd.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+						if (h.renderer == nullptr)
+							return;
+						// Wait for queued odd valley (K>=1) TD v2 shaders (including cold HLSL->DXBC compile)
+						// to actually execute on the render thread before Close() saves VideoProcessorShaderCache.bin.
+						uint64_t seq = 1000ULL;
+						size_t cursor = 0u;
+						const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+						while (std::chrono::steady_clock::now() < deadline)
+						{
+							RendererRenderLoad load{};
+							if (h.renderer->GetRenderLoad(load) && load.gpuValid && load.latestGpuSourceSequence >= 12u)
+								break;
+							PumpWindowMessages();
+							const size_t slot = (cursor++) % warmTdDrainBufs.size();
+							const std::vector<BYTE>& src = ((cursor % 2u) == 0u) ? peakP010 : valleyP010;
+							const timingclocktime_t stamp = h.clock.TimingClockNow();
+							VideoFrame vf(const_cast<BYTE*>(src.data()), seq++, stamp, &warmTdDrainBufs[slot], stamp);
+							h.renderer->OnVideoFrame(vf);
+							std::this_thread::sleep_for(std::chrono::milliseconds(50));
+						}
+					};
 					const SoakLegResult warmTdLeg = RunSoakLeg(warmTd, {}, env.nvMon, env.cfgPath);
 					Assert::IsTrue(warmTdLeg.created, SweepWide("LiveTd-Prewarm failed to open: " + warmTdLeg.errorDetail).c_str());
 					Assert::AreEqual(0, warmTdLeg.logErrorsOrNans,
 						SweepWide("LiveTd-Prewarm unexpected renderer error/NaN: " + warmTdLeg.errorDetail).c_str());
+					Assert::AreEqual(0, warmTdLeg.exactTokens.configIgnoredOrWarned,
+						SweepWide("LiveTd-Prewarm unexpected config warning: " + warmTdLeg.errorDetail).c_str());
 				}
 
 				CapturedImage10 vOff, vShadow, vK1, vK3;
