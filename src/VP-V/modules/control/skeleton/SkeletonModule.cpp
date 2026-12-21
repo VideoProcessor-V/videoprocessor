@@ -61,6 +61,7 @@
 #include <DebugLog.h>
 
 #include <VP-V/core/AdmissionTable.h>
+#include <VP-V/core/AnalysisLaneInternal.h>
 #include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/GpuAllocator.h>

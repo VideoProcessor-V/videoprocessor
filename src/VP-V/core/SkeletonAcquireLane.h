@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
-#include "AnalysisLane.h"
+#include "AnalysisLaneInternal.h"
 #include "SkeletonAcquire.h"
 
 #include <functional>

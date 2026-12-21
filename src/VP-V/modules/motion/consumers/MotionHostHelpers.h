@@ -13,6 +13,7 @@
 #include <VP-V/modules/motion/consumers/DejudderAhead.h>
 #include <VP-V/modules/motion/consumers/DejudderCameraBindings.h>
 #include <VP-V/modules/motion/consumers/DejudderExtrasPresent.h>
+#include <VP-V/modules/motion/consumers/InterpolationPolicy.h>
 #include <VP-V/modules/motion/consumers/IntentMotionState.h>
 #include <VP-V/modules/motion/consumers/RenderedWarp.h>
 #include <VP-V/modules/motion/estimation/MotionValidity.h>

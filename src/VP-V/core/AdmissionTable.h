@@ -46,6 +46,7 @@
 #include <VP-V/core/AheadCeiling.h>
 #include <VP-V/core/DelayBudget.h>
 #include <VP-V/core/LaneSpareWork.h>
+#include <VP-V/core/LatencyMode.h>
 #include <VP-V/core/Products.h>
 #include <VP-V/core/QueueWindow.h>
 #include <VP-V/core/SchedulerContract.h>
@@ -66,19 +67,6 @@ constexpr size_t kProductCount = size_t(kSkeletonProductEnd);
 // The ahead consumers (TD, motion vectors, ...; each one's declared need, usually 4, TD 4 at full strength, up to 6 if required) and the
 // frames queued ahead reach the admission as THE window's feed, QueueWindow.h PlanAheadFeed (built at wiring by PlanAheadFeedOf(window,
 // active consumers)): one feed, no parallel consumer list here (C4 s3a MUST 1, 102b LCORE-QW-AHEAD-FEED-CALLER).
-
-enum class LatencyMode : uint8_t { Standard = 0, AvrSafe, Games, Competitive };
-
-inline const char* LatencyModeName(LatencyMode m)
-{
-    switch (m) {
-    case LatencyMode::Standard: return "standard";
-    case LatencyMode::AvrSafe: return "AVR-safe";
-    case LatencyMode::Games: return "games";
-    case LatencyMode::Competitive: return "competitive";
-    }
-    return "?";
-}
 
 struct AdmissionFacts {
     double periodMs = 0.0;                 // the MEASURED source period (1000 / captureRateHz; nominal only while unmeasured)

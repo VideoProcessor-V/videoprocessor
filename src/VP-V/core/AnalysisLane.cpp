@@ -3,7 +3,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include "AnalysisLane.h"
+#include "AnalysisLaneInternal.h"
 #include "VramUsers.h"
 
 #include <DebugLog.h>
@@ -24,7 +24,11 @@
 #include <utility>
 #include <vector>
 
+#include "LaneRunnerImpl.inl"
+
 namespace VpSkeleton {
+
+LaneState::~LaneState() = default;
 
 // ---------------------------------------------------------------------------------------------
 // LaneSettings
@@ -384,19 +388,32 @@ constexpr unsigned AnalysisLane::kAheadInputDepth;
 constexpr size_t AnalysisLane::kFailedKept;
 
 AnalysisLane::AnalysisLane(VpIndicator::Indicator* indicator, std::function<uint64_t()> nowUs)
-    : ind_(indicator), indEra_(indicator != nullptr ? indicator->Era() : 0u), nowUs_(std::move(nowUs))
+    : ind_(indicator), indEra_(indicator != nullptr ? indicator->Era() : 0u), nowUs_(std::move(nowUs)),
+      carried_(std::make_shared<CarriedCpuCache>())
 {
 }
 
 AnalysisLane::AnalysisLane(std::shared_ptr<VpIndicator::Indicator> indicator, std::function<uint64_t()> nowUs)
     : ind_(indicator.get()), indEra_(indicator ? indicator->Era() : 0u), indHandle_(std::move(indicator)),
-      nowUs_(std::move(nowUs))
+      nowUs_(std::move(nowUs)), carried_(std::make_shared<CarriedCpuCache>())
 {
 }
 
 AnalysisLane::~AnalysisLane()
 {
     VramUsers::Instance().ClearGovernorPlan(this);
+}
+
+uint64_t AnalysisLane::Generation() const
+{
+    const std::shared_ptr<LaneState> st = std::atomic_load(&state_);
+    return st ? st->generation : 0;
+}
+
+void AnalysisLane::ClearCarried()
+{
+    if (carried_)
+        carried_->Clear();
 }
 
 void AnalysisLane::BindIndicator(const std::shared_ptr<VpIndicator::Indicator>& indicator)

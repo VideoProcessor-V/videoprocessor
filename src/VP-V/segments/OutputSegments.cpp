@@ -15,6 +15,7 @@
 #include <VP-V/modules/output/dither/SigmaDeltaDomain.h>
 #include <VP-V/core/GpuAttributionPl.h>
 #include <VP-V/core/VramUsers.h>
+#include <VP-V/modules/control/skeleton/SkeletonAccess.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/motion/estimation/P3FieldFill.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraAccessor.h>

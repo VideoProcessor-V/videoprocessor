@@ -10,6 +10,7 @@
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/repair/grain_split/GrainLevelGpu.h>
+#include <VP-V/modules/repair/grain_split/GrainTierPolicy.h>
 
 #include <DebugLog.h>
 #include <libplacebo/renderer.h>

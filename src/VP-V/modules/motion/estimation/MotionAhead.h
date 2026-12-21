@@ -14,6 +14,7 @@
 #include <VP-V/core/AheadCeiling.h>
 #include <VP-V/core/DelayBudget.h>
 #include <VP-V/core/RateBounds.h>
+#include <VP-V/modules/motion/estimation/MotionAheadDefaults.h>
 
 // How far ahead the optical-flow engine works (docs/VP-nvof-ahead.md; owner
 // 2026-10-16: "by default accumulate the optical flow vectors to 4 frame max
@@ -32,15 +33,7 @@ namespace MotionAhead
 {
 	// Single canonical definition of the P1 look-ahead gate outcome (B4 L1).
 	enum class P1GateAction : unsigned char { SubmitClean, Defer, SkipBypass, SubmitDecodedInPlace };
-	constexpr int kMaxDepth = 4;
-	constexpr int kDefaultDepth = 4;
-	// HISTORY (superseded by r6 fix 3 below; kept for kMaxGeneralDepth):
-	// Fixed-constant batch B3 (2026-10-18, sweep #7, general_rate_fixes): the depth is a time with
-	// a frame floor. motion_ahead_frames (0..4) is the depth at and below 60 Hz, unchanged (4 frames:
-	// 167 ms at 24p, 67 ms at 60p); above 60 Hz the depth keeps the 60 Hz time (4 frames at 60 Hz =
-	// 66.7 ms: 8 at 120 Hz, 16 at 240 Hz) instead of shrinking to 33 / 17 ms. kMaxGeneralDepth bounds
-	// it (the 60 Hz time at 240 Hz); the queue still bounds what is really used (ShallowQueue).
-	constexpr int kMaxGeneralDepth = 16;
+	// kMaxDepth / kDefaultDepth / kMaxGeneralDepth live in MotionAheadDefaults.h.
 	// r6 fix 3 (2026-10-24, look-ahead inventory item 41): the depth is a TIME at every rate. The
 	// configured depth is frames at the 60 Hz reference (4 = 66.7 ms); a source rate turns it into
 	// whole frames covering at least that time, at least one: 23.976/24/25/30p 2, 50p 4, 59.94/60p 4,

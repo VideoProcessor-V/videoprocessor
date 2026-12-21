@@ -31,6 +31,7 @@
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/OverloadOrder.h>
 #include <VP-V/modules/repair/grain_split/GrainLevel.h>
+#include <VP-V/modules/repair/grain_split/GrainSeparationMode.h>
 
 #include <algorithm>
 #include <cmath>
@@ -41,15 +42,7 @@
 
 namespace GrainLevel
 {
-	// User-selectable grain-separation mode (OD:735, SR:1).
-	enum class GrainSeparationMode : uint8_t
-	{
-		Auto = 0,
-		Full = 1,
-		Lean = 2,
-		Minimal = 3,
-		Off = 4
-	};
+	// GrainSeparationMode and Token(GrainSeparationMode) live in GrainSeparationMode.h.
 
 	// Active runtime neighbour tier (enumerator value = nominal neighbour budget K; OD:737).
 	enum class ActiveGrainTier : uint8_t
@@ -74,19 +67,6 @@ namespace GrainLevel
 	constexpr const char* kStepdownFallbackId = "grain_separation_stepdown";
 	constexpr const char* kQueueClampFallbackId = "grain_separation_queue_clamp";
 	constexpr const char* kRepeatGateOffFallbackId = "grain_sep_repeat_gate";
-
-	inline const char* Token(GrainSeparationMode m)
-	{
-		switch (m)
-		{
-		case GrainSeparationMode::Auto: return "auto";
-		case GrainSeparationMode::Full: return "full";
-		case GrainSeparationMode::Lean: return "lean";
-		case GrainSeparationMode::Minimal: return "minimal";
-		case GrainSeparationMode::Off: return "off";
-		}
-		return "off";
-	}
 
 	inline const char* Token(ActiveGrainTier t)
 	{

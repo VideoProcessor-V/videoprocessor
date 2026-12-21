@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
-#include <VP-V/core/AdmissionTable.h>
+#include <VP-V/core/LatencyMode.h>
 
 #include <cstddef>
 #include <cstdint>

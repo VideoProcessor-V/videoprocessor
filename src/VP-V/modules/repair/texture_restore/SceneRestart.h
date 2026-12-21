@@ -12,6 +12,7 @@
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/source_analysis/events/shared/CutFadeJudge.h>
+#include <VP-V/modules/repair/texture_restore/DetailRestoreDefaults.h>
 
 #include <atomic>
 #include <cstdint>
@@ -70,8 +71,7 @@ namespace VpDetailRestore
 		return VpFrameAnalysis::SourceFrameTap::SingleStore() ? "scene group not sealed for the frame" : "no frame analysis store (frame_analysis_store off)";
 	}
 
-	// cut_soft_reset's built-in default (owner U7 Q4 / settings register row 9: on, at a high bar).
-	constexpr bool kDefaultCutSoftReset = true;
+	// kDefaultCutSoftReset lives in DetailRestoreDefaults.h.
 
 	struct SceneRestartAnswer
 	{

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <VP-V/core/Ramp.h>   // ND07
 #include <VP-V/core/FallbackCatalog.h>   // GEM-004: StateFallback
+#include <VP-V/modules/colour/sdr_tone_shape/SdrToneShapeSettings.h>
 
 // Delta 13 (owner 2026-10-13, docs/VP-delta-11-shadow-boost.md): SDR tone
 // shape and headroom. Tone-mapped HDR looks better than native SDR because
@@ -35,14 +36,7 @@
 // sources and HDR outputs never get it.
 namespace SdrToneShape
 {
-	struct Settings
-	{
-		bool knee = false;          // sdr_tone_shape: knee
-		double headroom = 0.0;      // sdr_white_headroom, 0-0.5
-		double kneeStart = 0.80;    // sdr_knee_start, 0.5-0.99
-		double kneeStrength = 0.5;  // sdr_knee_strength, 0-1
-		double recovery = -1.0;     // sdr_contrast_recovery: -1 auto, 0 off, else 0-2
-	};
+	// Settings lives in SdrToneShapeSettings.h.
 
 	inline bool Active(const Settings& settings)
 	{

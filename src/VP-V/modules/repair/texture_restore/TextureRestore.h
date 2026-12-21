@@ -7,6 +7,7 @@
 #include <VP-V/modules/control/skeleton/PlTexBackend.h>
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 #include <VP-V/modules/repair/grain_split/shared/BandFromBase.h>
+#include <VP-V/modules/repair/texture_restore/DetailRestoreDefaults.h>
 #include <VP-V/modules/repair/texture_restore/SceneRestart.h>
 
 #include <libplacebo/renderer.h>
@@ -26,8 +27,7 @@ namespace VpSkeleton { class SkeletonMemo; }
 // Runs after detail_pulse_stabilise; chroma untouched; never starts the matcher.
 namespace TextureRestore
 {
-	constexpr double kDefaultCap = 1.5;
-	constexpr double kCapMin = 1.0, kCapMax = 2.0;
+	// kDefaultCap, kCapMin, kCapMax live in DetailRestoreDefaults.h.
 
 	// --- Shared constants (shader and CPU model) ---
 	constexpr double kReferenceHz = 23.976;    // the content rate when it is unknown

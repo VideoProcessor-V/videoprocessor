@@ -25,6 +25,7 @@
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
 #include <VP-V/modules/output/dither/OutputDepthPolicy.h>
 #include <VP-V/modules/output/presentation/PresentationOwner.h>
+#include <VP-V/modules/repair/grain_split/GrainTierPolicy.h>
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
 #include <VP-V/core/vprenderer/EdgeBlanking.h>
 #include <VP-V/modules/motion/consumers/InterpolationPolicy.h>

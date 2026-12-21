@@ -14,17 +14,16 @@
 #include <string>
 #include <vector>
 
-#include <VP-V/core/AdmissionTable.h>
+#include <VP-V/core/LatencyMode.h>
 #include <VP-V/core/DelayBudget.h>
 #include <VP-V/core/lib/IntentDescriptor.h>
-#include <VP-V/modules/motion/estimation/MotionAhead.h>
-#include <VP-V/modules/motion/consumers/InterpolationPolicy.h>
-#include <VP-V/modules/colour/sdr_tone_shape/SdrToneShape.h>
-#include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
-#include <VP-V/modules/repair/grain_split/GrainTierPolicy.h>
-#include <VP-V/modules/repair/texture_restore/DetailPulse.h>
-#include <VP-V/core/vprenderer/EdgeBlanking.h>
-#include <VP-V/modules/repair/texture_restore/TextureRestore.h>
+#include <VP-V/modules/motion/estimation/MotionAheadDefaults.h>
+#include <VP-V/modules/motion/consumers/InterpolationPolicyTypes.h>
+#include <VP-V/modules/colour/sdr_tone_shape/SdrToneShapeSettings.h>
+#include <VP-V/modules/scaling/output/AdaptiveDownscaleSettings.h>
+#include <VP-V/modules/repair/grain_split/GrainSeparationMode.h>
+#include <VP-V/modules/repair/texture_restore/DetailRestoreDefaults.h>
+#include <VP-V/core/vprenderer/EdgeBlankingInsets.h>
 #include "../../input/signal/DvFidelitySwitches.h"
 
 namespace VpvRenderer

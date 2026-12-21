@@ -11,6 +11,7 @@
 #include <VP-V/core/vprenderer/GrainPreserve.h>
 #include <VP-V/modules/repair/deband/VpDebander.h>
 #include <VP-V/modules/repair/grain_split/shared/BandFromBase.h>
+#include <VP-V/modules/repair/texture_restore/DetailRestoreDefaults.h>
 #include <VP-V/modules/repair/texture_restore/SceneRestart.h>
 
 #include <algorithm>
@@ -27,14 +28,12 @@ namespace VpSkeleton { class SkeletonMemo; }
 // energy, GPU ring + U7-gated look-ahead, dead-zone capped gain, vector/change veto, U7 restart/partial keep, Y' = Y + w((g1-1)D1 + (g2-1)D2).
 namespace DetailPulse
 {
-	constexpr double kDefaultCap = 1.35;
-	constexpr double kCapMin = 1.0, kCapMax = 1.5;
+	// kDefaultCap, kCapMin, kCapMax, kDefaultFast live in DetailRestoreDefaults.h.
 
 	// Band sigmas in plane px at 2160 lines and below (x Scale() above), imported from shared unit U2.
 	using VpUnit::BandFromBase::kSigmaFine;
 	// The tile: the measure and apply passes' 32 x 32 work block (16 x 16 threads, 2 x 2 px each).
 	constexpr int kTilePx = 32;
-	constexpr bool kDefaultFast = true;   // detail_pulse_fast
 	// History (research-gate tuning on D:\hfr\breathing, 2026-10-17): a window of 0.17 s (4
 	// frames at 23.976) keeps the I-frame gain at 1.00 on CRF 32, where a P-frame five frames
 	// before the I-frame was coded better than the I-frame itself (a 0.5 s window lifted that
