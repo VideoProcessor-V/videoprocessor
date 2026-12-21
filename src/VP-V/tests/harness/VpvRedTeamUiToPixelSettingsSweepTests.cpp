@@ -3219,7 +3219,8 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				const double hfK3 = MeasureHighPassGrainStd(vK3, interior, false).sigmaY;
 				Assert::IsTrue(TdKappaMonotonicityLawHolds(hfOff, hfK1, hfK3),
 					SweepWide("Live TD on must restore valley high-frequency detail energy above off (off=" +
-						std::to_string(hfOff) + ", k1=" + std::to_string(hfK1) + ", k3=" + std::to_string(hfK3) + ")").c_str());
+						std::to_string(hfOff) + ", k1=" + std::to_string(hfK1) + ", k3=" + std::to_string(hfK3) +
+						", stK1='" + stK1 + "', stK3='" + stK3 + "')").c_str());
 			}
 
 			// -----------------------------------------------------------------

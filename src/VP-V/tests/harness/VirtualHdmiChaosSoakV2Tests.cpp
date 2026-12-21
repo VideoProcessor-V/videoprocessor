@@ -1974,11 +1974,11 @@ namespace VirtualHdmiChaosSoakV2Test
 					(void)ParseRepeatsReusedStatus(dejStr, ioState.preReused, ioState.preTotal, ref);
 				}
 			}
-			// Drain below opt.queueSteadyPolicy whenever a pre-mutation cadence repeat is stalled behind startup
-			// slack (size >= opt.queueSteadyPolicy vs PrefillTargetLocked() == opt.queueSteadyPolicy, both for Repeat #1
-			// and Repeat #2), so WaitForDequeueLocked's size() <= PrefillTargetLocked() guard admits both cadence repeats
-			// deterministically even with zero startup backlog drops. Only consume the drain latch when the queue is
-			// actually >= opt.queueSteadyPolicy, and re-arm after 4 frames if preTotal has not yet advanced.
+			// Drain non-blockingly below opt.queueSteadyPolicy whenever a pre-mutation cadence repeat is stalled
+			// behind startup slack (size >= opt.queueSteadyPolicy vs PrefillTargetLocked() == opt.queueSteadyPolicy,
+			// both for Repeat #1 and Repeat #2), so WaitForDequeueLocked's size() <= PrefillTargetLocked() guard
+			// admits both cadence repeats deterministically without blocking onFrame or creating artificial multi-frame
+			// timestamp gaps via reanchorClock.
 			if (ioState.preTotal < 2 && f >= preInjectFrame + 6 && f < mutateDeadlineFrame
 				&& opt.queueSteadyPolicy > 0 && h.renderer->GetFrameQueueSize() >= opt.queueSteadyPolicy
 				&& (ioState.lastDrainedPreTotal != ioState.preTotal
@@ -1986,25 +1986,8 @@ namespace VirtualHdmiChaosSoakV2Test
 			{
 				ioState.lastDrainedPreTotal = ioState.preTotal;
 				ioState.lastDrainFrame = f;
-				bool drainedSlept = false;
-				for (int iter = 0; iter < 100 && h.renderer->GetFrameQueueSize() >= opt.queueSteadyPolicy; ++iter)
-				{
-					drainedSlept = true;
-					PumpWindowMessages();
-					std::this_thread::sleep_for(std::chrono::milliseconds(6));
-				}
-				if (drainedSlept)
-					ioAction.reanchorClock = true;
-				PumpWindowMessages();
-				CString stAfter;
-				if (VpvCalls::GetDejudderStatus(h.extension, stAfter))
-				{
-					dejStr = CStringA(stAfter).GetString();
-					std::string refAfter;
-					(void)ParseRepeatsReusedStatus(dejStr, ioState.preReused, ioState.preTotal, refAfter);
-				}
-				if (ioState.preTotal < 2)
-					return;
+				ioAction.send = false;
+				return;
 			}
 			if (ioState.preTotal < 2 && f < mutateDeadlineFrame)
 				return;
@@ -3558,7 +3541,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				opt4kRealtime.queueCapacity = 10;
 				opt4kRealtime.queueDelayBudgetMs = 80;
 				opt4kRealtime.queueStartupPolicy = 2;
-				opt4kRealtime.queueSteadyPolicy = 3; // Caps desired=3 (ResolveQueueTarget never exceeds desired), keeping 126 ms headroom below 252 ms stale_age
+				opt4kRealtime.queueSteadyPolicy = 3; // Caps desired=3 (stale_age scales to 168 ms, leaving ~36 ms headroom at ~5.3 ms un-instrumented render)
 				opt4kRealtime.totalFrames = 32;
 				opt4kRealtime.warmupFrames = 8;
 				opt4kRealtime.allowOccludedOffscreen = true;
