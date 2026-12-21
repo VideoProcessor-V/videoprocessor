@@ -4636,7 +4636,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		const pl_shader_var v[4] = { { pl_var_vec4("given"), given, true }, { pl_var_vec2("frame_size"), frameSize, true },
 			{ pl_var_float("black"), &black, true }, { pl_var_float("bar_codes"), &barCodes, true } };
 		const pl_shader_desc d[2] = { Sampled("l1", l1A, false), Storage("dst", picture) };
-		VPV_COMPUTE_ONCE("U8", ::ComputeOnce::Variant(width, height, pictureFullRange ? 1 : 0));   // compute-once detector 2: the one PICTURE pass
+		if (!warmUpEstimate)
+			VPV_COMPUTE_ONCE("U8", ::ComputeOnce::Variant(width, height, pictureFullRange ? 1 : 0));   // compute-once detector 2: the one PICTURE pass
 		if (!Dispatch("VideoProcessor de-judder: picture area (black bars)", VpUnit::PictureRect::KernelHeader(), VpUnit::PictureRect::KernelBody(), d, 2, v, 4, 16, 16, 16))
 			return false;
 		pictureDirty = false;
@@ -4865,8 +4866,17 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		keptLevels = levelsB;
 		keptFullRange = b.fullRange;
 		pictureFullRange = a.fullRange;
-		if (settings.pictureArea && !PictureArea())
-			return false;
+		if (settings.pictureArea)
+		{
+			if (!warmUpEstimate && a.sequence != 0)
+			{
+				const ::ComputeOnce::FrameScope u8Scope(static_cast<int64_t>(a.sequence), "dejudder_u8", 0);
+				if (!PictureArea())
+					return false;
+			}
+			else if (!PictureArea())
+				return false;
+		}
 		bool u7Known = false;
 		bool u7Cut = false;
 		bool u7Fade = false;

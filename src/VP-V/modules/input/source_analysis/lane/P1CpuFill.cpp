@@ -362,6 +362,26 @@ namespace Vpv
 							return false;
 						}
 						VpSkeleton::SlotSet* const set = lease.Valid() ? lease.table->Find(VpSkeleton::kP1HalfLuma) : nullptr;
+						const std::shared_ptr<const VpSkeleton::CarriedCpuCache> leaseCarried =
+							(lease.Owned() && lease.carried)
+								? std::static_pointer_cast<const VpSkeleton::CarriedCpuCache>(lease.carried)
+								: std::shared_ptr<const VpSkeleton::CarriedCpuCache>();
+						// Reuse valid carried P1 bytes before claiming/computing so same-dims rebuilds or !LaneGranted
+						// fills never duplicate U3 work.
+						if (leaseCarried && (set == nullptr || !VpSkeleton::SlotBlocksCarried(*set, req.seq))
+							&& leaseCarried->Copy(VpSkeleton::kP1HalfLuma, req.seq, halfBytes, &out.bytes, lease.indicator))
+						{
+							if (lease.indicator != nullptr && lease.indicator->HandedOver())
+							{
+								out.bytes.clear();
+								out.lanePending = true;
+								out.declineReason = "p1_cpu: lane discontinuity handover";
+								return false;
+							}
+							if (out.bytes.size() == halfBytes)
+								return true;
+							out.bytes.clear();
+						}
 						if (set != nullptr && set->LaneGranted())
 						{
 							if (lease.bytes == nullptr || lease.bytes->Bytes() != halfBytes)
@@ -538,7 +558,22 @@ namespace Vpv
 									return false;
 								}
 								set->MarkRenderMade(req.seq);
-								const VpSkeleton::PublishResult pr = set->Publish(ticket);
+								const VpIndicator::CounterMask p1CarryMask = hdr.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
+								const bool stampStillValid = lease.indicator == nullptr
+									|| (!lease.indicator->HandedOver()
+										&& !hdr.honoured.ancient
+										&& VpIndicator::SameFor(hdr.honoured, lease.indicator->StampOf(req.seq), p1CarryMask));
+								VpSkeleton::PublishResult pr = VpSkeleton::PublishResult::Stale;
+								if (stampStillValid)
+								{
+									pr = set->Publish(ticket);
+								}
+								else
+								{
+									set->ClearRenderMade(req.seq);
+									VpSkeleton::LaneTicket a = ticket;
+									set->Abandon(a);
+								}
 								pins.Unpin();
 								if (pr != VpSkeleton::PublishResult::Published)
 									set->ClearRenderMade(req.seq);
@@ -551,10 +586,21 @@ namespace Vpv
 									out.declineReason = "p1_cpu: lane discontinuity handover";
 									return false;
 								}
+								if (pr == VpSkeleton::PublishResult::Published && leaseCarried && lease.indicator != nullptr
+									&& !hdr.honoured.ancient && !VpSkeleton::SlotBlocksCarriedWrite(*set, req.seq)
+									&& VpIndicator::SameFor(hdr.honoured, lease.indicator->StampOf(req.seq), p1CarryMask))
+								{
+									const_cast<VpSkeleton::CarriedCpuCache*>(leaseCarried.get())->Put(
+										VpSkeleton::kP1HalfLuma, req.seq,
+										std::make_shared<const std::vector<uint8_t>>(out.bytes),
+										hdr.honoured, p1CarryMask);
+								}
 								return true;
 							}
 							}
 						}
+						const VpIndicator::Stamp beforeNoLaneStamp =
+							lease.indicator != nullptr ? lease.indicator->StampOf(req.seq) : VpIndicator::Stamp();
 						const ::ComputeOnce::FrameScope frameScope(
 							static_cast<int64_t>(req.seq), "p1-cpu-fill", static_cast<int64_t>(req.id));
 						out.bytes.resize(halfBytes);
@@ -572,6 +618,28 @@ namespace Vpv
 							out.lanePending = true;
 							out.declineReason = "p1_cpu: lane discontinuity handover";
 							return false;
+						}
+						const std::shared_ptr<const VpSkeleton::CarriedCpuCache> postCarried =
+							leaseCarried ? leaseCarried
+							: ((lease.Owned() && lease.carried)
+								? std::static_pointer_cast<const VpSkeleton::CarriedCpuCache>(lease.carried)
+								: std::shared_ptr<const VpSkeleton::CarriedCpuCache>());
+						if (postCarried && lease.indicator != nullptr && !beforeNoLaneStamp.ancient
+							&& (set == nullptr || !VpSkeleton::SlotBlocksCarriedWrite(*set, req.seq)))
+						{
+							const VpSkeleton::Node* const p1Node = lease.table ? lease.table->NodeOf(VpSkeleton::kP1HalfLuma) : nullptr;
+							const VpIndicator::CounterMask p1CarryMask = p1Node
+								? (p1Node->reads & ~VpIndicator::Bit(VpIndicator::kGraph))
+								: VpIndicator::Bit(VpIndicator::kFull);
+							const VpIndicator::Stamp afterNoLaneStamp = lease.indicator->StampOf(req.seq);
+							if (!lease.indicator->HandedOver()
+								&& VpIndicator::SameFor(beforeNoLaneStamp, afterNoLaneStamp, p1CarryMask))
+							{
+								const_cast<VpSkeleton::CarriedCpuCache*>(postCarried.get())->Put(
+									VpSkeleton::kP1HalfLuma, req.seq,
+									std::make_shared<const std::vector<uint8_t>>(out.bytes),
+									beforeNoLaneStamp, p1CarryMask);
+							}
 						}
 						return true;
 					};

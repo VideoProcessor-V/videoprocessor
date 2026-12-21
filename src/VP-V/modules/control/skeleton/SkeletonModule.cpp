@@ -857,6 +857,10 @@ namespace Vpv
 			// is unconditionally destroyed before this atomic flag.
 			std::atomic<bool> entranceLiveDriven{ false };
 			std::shared_ptr<Bundle> bundle;   // std::atomic_load / atomic_store
+			// Retained stopped bundle across live UpdateDispatcher/ReleaseDispatcher(gpuAlive=true) so the next Begin()
+			// still runs SeedCarriedCpuFrom for pure causal CPU products (P1/P4). Cleared on teardown / OnQueue discontinuity.
+			std::shared_ptr<Bundle> pendingCarryBundle;
+			std::atomic<uint64_t> pendingCarryEpoch{ 0 };
 			// face.mask (brief C; [vpv.skeleton] face_detect, default off): the unit's producer (own worker thread; atomic_load/store
 			// so OnQueue / resync era callbacks can call Reset() safely from any thread), its tap sink "face", and its owner fill in
 			// the renderer's memo. All null / false while off: nothing decoded, no thread, no product (no cost).
@@ -1408,7 +1412,9 @@ namespace Vpv
 			std::string Dimensions(Dims d) { return std::to_string(d.width) + "x" + std::to_string(d.height); }
 
 			// Stops and drops the lane bundle (joins its threads first). Lifecycle / render thread.
-			void StopBundle(HostState& st)
+			// When preserveCpuCarry is true (live dispatcher mode/storage rebuild with gpuAlive), retains `old` in
+			// st.pendingCarryBundle (threads stopped, GPU pointers cleared) so the next Begin() seeds pure CPU carry.
+			void StopBundle(HostState& st, bool preserveCpuCarry = false)
 			{
 				std::shared_ptr<Bundle> old = std::atomic_exchange(&st.bundle, std::shared_ptr<Bundle>());
 				if (old)
@@ -1422,15 +1428,40 @@ namespace Vpv
 						st.dispatcher->SetP13Lookup(nullptr);
 					}
 					VpSkeleton::UnbindLaneFromMemo(old->lane, *old->memo);   // L-CORE: on the render thread, after the join
+					if (preserveCpuCarry)
+					{
+						const uint64_t savedEpoch = old->memo ? old->memo->Epoch() : 0u;
+						st.pendingCarryEpoch.store(savedEpoch, std::memory_order_release);
+						std::atomic_store(&st.pendingCarryBundle, old);
+						std::atomic_thread_fence(std::memory_order_seq_cst);
+						if (old->memo && old->memo->Epoch() != savedEpoch)
+						{
+							st.pendingCarryEpoch.store(0u, std::memory_order_release);
+							if (const std::shared_ptr<Bundle> stale = std::atomic_exchange(&st.pendingCarryBundle, std::shared_ptr<Bundle>()))
+								stale->lane.ClearCarried();
+						}
+					}
+				}
+				if (!preserveCpuCarry)
+				{
+					st.pendingCarryEpoch.store(0u, std::memory_order_release);
+					std::atomic_store(&st.pendingCarryBundle, std::shared_ptr<Bundle>());
 				}
 			}
 
 			// Destroys the GPU dispatcher (and everything it allocated). The bundle (whose lane and jobs point at it) goes first.
-			void ReleaseDispatcher(HostState& st, bool gpuAlive = true)
+			void ReleaseDispatcher(HostState& st, bool gpuAlive = true, bool preserveCpuCarry = false)
 			{
 				if (!st.dispatcher)
+				{
+					if (!preserveCpuCarry || !gpuAlive)
+					{
+						st.pendingCarryEpoch.store(0u, std::memory_order_release);
+						std::atomic_store(&st.pendingCarryBundle, std::shared_ptr<Bundle>());
+					}
 					return;
-				StopBundle(st);
+				}
+				StopBundle(st, preserveCpuCarry && gpuAlive);
 				if (gpuAlive)
 					st.dispatcher->Release();
 				else
@@ -1453,12 +1484,13 @@ namespace Vpv
 				const GrainSplit::Storage storage = RequestedStorage(st.settings);
 				if (!want)
 				{
-					ReleaseDispatcher(st);
+					ReleaseDispatcher(st, /*gpuAlive=*/true, /*preserveCpuCarry=*/true);
 					return;
 				}
 				if (st.dispatcher && st.dispatcherGpu == st.gpu && st.dispatcherStorage == storage)
 					return;
-				ReleaseDispatcher(st, st.dispatcherGpu == st.gpu);   // another pl_gpu: the old device is gone
+				const bool sameDevice = (st.dispatcherGpu == st.gpu);
+				ReleaseDispatcher(st, sameDevice, /*preserveCpuCarry=*/sameDevice);   // another pl_gpu: the old device is gone
 				std::unique_ptr<SkeletonGpuDispatcher> d(new SkeletonGpuDispatcher(st.gpu));
 				DispatchersCreated().fetch_add(1, std::memory_order_relaxed);
 				if (!d->Valid())
@@ -2871,6 +2903,9 @@ namespace Vpv
 							const std::shared_ptr<Resync::HostResync> curHr = Resync::ResyncExtension::LookupFor(host);
 							if (!curHr || curHr->seal.Eras() > 1u)
 							{
+								s2->pendingCarryEpoch.store(0u, std::memory_order_release);
+								if (const std::shared_ptr<Bundle> pb = std::atomic_exchange(&s2->pendingCarryBundle, std::shared_ptr<Bundle>()))
+									pb->lane.ClearCarried();
 								s2->resetSparePending.store(true, std::memory_order_release);
 								s2->resetActiveRenderSeqPending.store(true, std::memory_order_release);
 								if (const std::shared_ptr<FaceMask::Producer> fp = std::atomic_load(&s2->face))
@@ -4996,6 +5031,9 @@ namespace Vpv
 						std::atomic_thread_fence(std::memory_order_seq_cst);   // Dekker ordering against Begin's atomic_store(bundle) -> Epoch()
 						if (const std::shared_ptr<Bundle> qb = std::atomic_load(&hst->bundle))
 							qb->lane.ClearCarried();
+						hst->pendingCarryEpoch.store(0u, std::memory_order_release);
+						if (const std::shared_ptr<Bundle> pb = std::atomic_exchange(&hst->pendingCarryBundle, std::shared_ptr<Bundle>()))
+							pb->lane.ClearCarried();
 						hst->resetSparePending.store(true, std::memory_order_release);
 						hst->resetActiveRenderSeqPending.store(true, std::memory_order_release);
 						if (f.kind == RE::QueueEvent::Flush)
@@ -5656,6 +5694,9 @@ namespace Vpv
 			wiring.gapAhead = wiring.dispatcher != nullptr && wantGapAhead;
 			wiring.compactGrain = wiring.dispatcher != nullptr && st.dispatcherCompact;
 			wiring.p13Tap = wiring.dispatcher != nullptr && st.settings.TapRingWanted();
+			const std::shared_ptr<Bundle> pendingCarry = std::atomic_exchange(&st.pendingCarryBundle, std::shared_ptr<Bundle>());
+			const uint64_t pendingCarryEpoch = st.pendingCarryEpoch.exchange(0u, std::memory_order_acq_rel);
+			const std::shared_ptr<Bundle> carrySource = current ? current : pendingCarry;
 			const bool rebuild = !current || !SameDims(current->dims, dims) || !current->wiring.Same(wiring);
 			std::shared_ptr<Bundle> b = current;
 			uint64_t memoEpochPreSeed = 0;
@@ -5666,7 +5707,7 @@ namespace Vpv
 					hostMemo = std::make_shared<VpSkeleton::SkeletonMemo>();   // memo table full: the lane keeps a memo of its own (not reachable by MemoFor)
 				// L-CORE s5: declare render thread immediately, strictly BEFORE BindConsumers / threads.Start() / OnRenderStart.
 				hostMemo->SetRenderThread(std::this_thread::get_id());
-				memoEpochPreSeed = hostMemo->Epoch();
+				memoEpochPreSeed = current ? hostMemo->Epoch() : pendingCarryEpoch;
 				const std::weak_ptr<HostState> weakSt = LaneStateOf(st.host);
 				VpSkeleton::LaneLeaseOf leaseOf = [weakSt](VpSkeleton::ProductId id) {
 					// Any thread: the host's CURRENT bundle is held for the call (the lease then holds the lane state).
@@ -5681,7 +5722,7 @@ namespace Vpv
 					current->threads.Stop();   // GEM SK-LIFECYCLE: the current bundle's workers are joined before the replacement is built
 					st.oldBundleJobsJoined = true;
 				}
-				if (current)
+				if (carrySource)
 				{
 					if (const std::shared_ptr<MemoHost> mhq = MemoEntryOf(st.host))
 					{
@@ -5912,12 +5953,12 @@ namespace Vpv
 				b->lane.Configure(st.settings.lane, b->registry, consumers, gs, card, tier, seq, false,
 					startWorkers_ ? (seq + 1u) : seq);
 				bool seededCpu = false;
-				if (rebuild && current && SameDims(current->dims, dims) && b->memo->Epoch() == memoEpochPreSeed)
+				if (rebuild && carrySource && SameDims(carrySource->dims, dims) && b->memo->Epoch() == memoEpochPreSeed)
 				{
 					// Carry live-stamp-valid pure causal CPU products (P1/P4) into the replacement lane's own
-					// SlotTable + carried_ cache across same-dims wiring rebuilds (if no concurrent OnQueue
+					// SlotTable + carried_ cache across same-dims wiring/dispatcher rebuilds (if no concurrent OnQueue
 					// reset/flush moved the memo epoch during the rebuild window).
-					b->lane.SeedCarriedCpuFrom(current->lane, seq);
+					b->lane.SeedCarriedCpuFrom(carrySource->lane, seq);
 					seededCpu = true;
 				}
 				// Pre-publish check: if OnQueue moved the memo epoch during SeedCarriedCpuFrom, clean `b`
@@ -5928,8 +5969,8 @@ namespace Vpv
 						startWorkers_ ? (seq + 1u) : seq);
 					seededCpu = false;
 				}
-				if (rebuild && current && !seededCpu)
-					current->lane.ClearCarried();
+				if (rebuild && carrySource && !seededCpu)
+					carrySource->lane.ClearCarried();
 				if (!st.gpuMemoryNote.empty())
 				{
 					const auto uncarried = b->lane.TakePendingGpuCarry();
@@ -5945,8 +5986,8 @@ namespace Vpv
 					std::atomic_thread_fence(std::memory_order_seq_cst);
 					if (b->memo->Epoch() != memoEpochPreSeed)
 					{
-						if (current)
-							current->lane.ClearCarried();
+						if (carrySource)
+							carrySource->lane.ClearCarried();
 						if (seededCpu)
 						{
 							b->lane.RebuildCleanWithoutCarry(st.settings.lane, b->registry, consumers, gs, card, tier, seq, false,

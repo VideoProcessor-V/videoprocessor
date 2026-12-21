@@ -463,10 +463,23 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 	dejudder->SetWarmUp(vectorEstimate.motionEngineWarming);
 	VpMotion::MatcherSkeletonMemoScope<Dejudder::MotionWarp> memoScope(*dejudder,
 		vectorEstimate.motionEngineWarming ? std::shared_ptr<VpSkeleton::SkeletonMemo>() : vectorEngine.SkeletonMemoFor(bSequence), bSequence);
-	const bool motionEstimated = vectorEngine.Estimate(aSequence, bSequence, ahead, dejudderSourceHz, motionShadowEpoch,
-		!vectorEstimate.motionEngineWarming, *dejudder,
-		[&]() { return dejudder->Estimate(sa, sb, maskSlot, adaptiveGrainMapWanted && vpvSettings.vectorDemand); },
-		[this](const FallbackCatalog::Decision& decision) { SyncFallback(decision); });
+	auto runEstimate = [&]() {
+		return vectorEngine.Estimate(aSequence, bSequence, ahead, dejudderSourceHz, motionShadowEpoch,
+			!vectorEstimate.motionEngineWarming, *dejudder,
+			[&]() { return dejudder->Estimate(sa, sb, maskSlot, adaptiveGrainMapWanted && vpvSettings.vectorDemand); },
+			[this](const FallbackCatalog::Decision& decision) { SyncFallback(decision); });
+	};
+	bool motionEstimated = false;
+	if (!vectorEstimate.motionEngineWarming && aSequence != 0)
+	{
+		const ::ComputeOnce::FrameScope estScope(
+			static_cast<int64_t>(aSequence), ahead ? "estimate_ahead" : "estimate", 0);
+		motionEstimated = runEstimate();
+	}
+	else
+	{
+		motionEstimated = runEstimate();
+	}
 	memoScope.Release();
 	if (!vectorEstimate.motionEngineWarming) Vpv::MotionHost::SyncEstimatorFallbacks(*dejudder, [this](const FallbackCatalog::Decision& decision) { SyncFallback(decision); });
 	dejudder->SetWarmUp(false);
