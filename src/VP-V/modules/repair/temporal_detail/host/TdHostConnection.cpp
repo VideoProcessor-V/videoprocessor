@@ -1023,6 +1023,7 @@ namespace TdV2
 
 		VpSkeleton::AcquireResult p10Res;
 		const GrainSplit::Gpu::Frame* p10Frame = nullptr;
+		const char* p10Diag = "ok";
 		if (!perPictureOnly && curMemo.Valid() && seq != 0u)
 		{
 			const VpSkeleton::VariantKey gKey = GrainSplit::Gpu::VariantFor(
@@ -1035,7 +1036,17 @@ namespace TdV2
 					srcY->params.format != nullptr && srcY->params.format->type == PL_FMT_FLOAT);
 				if (!floatCompact && GrainSplit::Gpu::Fits(cand, w, h, expectedB, splitScale, cuY, 0, seq, gsRect))
 					p10Frame = cand;
+				else
+					p10Diag = floatCompact ? "float-compact" : "fit-mismatch";
 			}
+			else
+			{
+				p10Diag = p10Res.Ok() ? "null-gpu-res" : VpSkeleton::Token(p10Res.cause);
+			}
+		}
+		else if (!perPictureOnly)
+		{
+			p10Diag = !curMemo.Valid() ? "no-memo" : "seq0";
 		}
 
 		// Ensure required stage formats; F2 native R16/RG16 bridge eliminates outYCodeTex, tdDeltaTex, and eager LateCarry on normal frames!
@@ -1497,8 +1508,10 @@ namespace TdV2
 
 		pl_tex nextCleanTex = nullptr;
 		uint64_t nextCleanSeq = Gpu::kInvalidBandRingSeq;
+		const char* nextDiag = "disabled";
 		if (!horizonDecision_.backwardOnly && horizonDecision_.activeLeadE > 0 && !perPictureOnly)
 		{
+			nextDiag = "code-ring";
 			const uint64_t fSeq = seq + 1u;
 			for (const LiveGpuRuntime::CodeRingSlot& s : gpu_->codeRing)
 			{
@@ -1511,36 +1524,62 @@ namespace TdV2
 					break;
 				}
 			}
-			if (nextCleanTex == nullptr && !rebased && demand != nullptr && declaredHost_ != nullptr)
+			if (nextCleanTex == nullptr)
 			{
-				const Vpv::Skeleton::FrameMemo nextFm = demand->MemoFor(declaredHost_, fSeq);
-				if (nextFm.Valid())
+				if (rebased)
+					nextDiag = "rebased";
+				else if (demand == nullptr || declaredHost_ == nullptr)
+					nextDiag = "no-demand";
+				else
 				{
-					VpSkeleton::VariantKey vk;
-					vk.plane = 1;
-					const VpSkeleton::AcquireResult p13Next = nextFm.memo->Acquire(
-						VpSkeleton::kP13SourceRing, fSeq, VpSkeleton::AcquireForm::Gpu, vk);
-					pl_tex nTex = (p13Next.Ok() && p13Next.gpu.Valid())
-						? static_cast<pl_tex>(p13Next.gpu.resource != nullptr ? p13Next.gpu.resource : p13Next.gpu.view)
-						: nullptr;
-					const Vpv::Capture::SourcePlaneSet* nextFacts = Vpv::Capture::SourcePlanes::FactsOf(p13Next);
-					pl_frame nextCropFrame{};
-					if (nextFacts != nullptr)
-						nextCropFrame.crop = nextFacts->crop;
-					const ActiveRect nextAr = (nextFacts != nullptr)
-						? ActiveRectFromFrame(nextCropFrame, w, h)
-						: ActiveRect::Full(w, h);
-					double nextCu = 0.0;
-					if (nTex != nullptr && nTex->params.w == w && nTex->params.h == h &&
-						nextAr == effActiveAr &&
-						ResolveP13CodeUnitForTargetBits(nTex, p13Next, source.repr.bits, cfg.sourceBits, nextCu))
+					const Vpv::Skeleton::FrameMemo nextFm = demand->MemoFor(declaredHost_, fSeq);
+					if (!nextFm.Valid())
 					{
-						bool dummyClean = false;
-						nextCleanTex = gpu_->EnsureCodeRingLuma(
-							gpu, dispatch, fSeq, nTex, cfg.sourceBits, nextCu, nullptr, nullptr, dummyClean, totalDispatches,
-							true, useNative16Y, nativeCuY, nextAr);
-						if (nextCleanTex != nullptr)
-							nextCleanSeq = fSeq;
+						nextDiag = "no-memo";
+					}
+					else
+					{
+						VpSkeleton::VariantKey vk;
+						vk.plane = 1;
+						const VpSkeleton::AcquireResult p13Next = nextFm.memo->Acquire(
+							VpSkeleton::kP13SourceRing, fSeq, VpSkeleton::AcquireForm::Gpu, vk);
+						pl_tex nTex = (p13Next.Ok() && p13Next.gpu.Valid())
+							? static_cast<pl_tex>(p13Next.gpu.resource != nullptr ? p13Next.gpu.resource : p13Next.gpu.view)
+							: nullptr;
+						const Vpv::Capture::SourcePlaneSet* nextFacts = Vpv::Capture::SourcePlanes::FactsOf(p13Next);
+						pl_frame nextCropFrame{};
+						if (nextFacts != nullptr)
+							nextCropFrame.crop = nextFacts->crop;
+						const ActiveRect nextAr = (nextFacts != nullptr)
+							? ActiveRectFromFrame(nextCropFrame, w, h)
+							: ActiveRect::Full(w, h);
+						double nextCu = 0.0;
+						if (!p13Next.Ok())
+							nextDiag = VpSkeleton::Token(p13Next.cause);
+						else if (nTex == nullptr)
+							nextDiag = "null-p13-tex";
+						else if (nTex->params.w != w || nTex->params.h != h)
+							nextDiag = "dim-mismatch";
+						else if (!(nextAr == effActiveAr))
+							nextDiag = "crop-mismatch";
+						else if (!ResolveP13CodeUnitForTargetBits(nTex, p13Next, source.repr.bits, cfg.sourceBits, nextCu))
+							nextDiag = "cu-mismatch";
+						else
+						{
+							bool dummyClean = false;
+							nextCleanTex = gpu_->EnsureCodeRingLuma(
+								gpu, dispatch, fSeq, nTex, cfg.sourceBits, nextCu, nullptr, nullptr, dummyClean, totalDispatches,
+								true, useNative16Y, nativeCuY, nextAr);
+							if (nextCleanTex != nullptr)
+							{
+								nextCleanSeq = fSeq;
+								nextDiag = "p13-ok";
+							}
+							else
+							{
+								nextDiag = "code-ring-fail";
+							}
+						}
 					}
 				}
 			}
@@ -1553,6 +1592,7 @@ namespace TdV2
 				{
 					nextCleanTex = nullptr;
 					nextCleanSeq = Gpu::kInvalidBandRingSeq;
+					nextDiag = "band-ring-cold";
 				}
 			}
 		}
@@ -2167,14 +2207,32 @@ namespace TdV2
 		gpu_->lastActiveRefs = go.activeRefCount;
 		gpu_->lastLateCarryApplied = false;
 
-		char sumBuf[192] = {};
-		std::snprintf(sumBuf, sizeof(sumBuf), "%s, refs=%zu, chroma=%s, carry=%s, bandRing=%llu/%llu",
-			HorizonShortTag(horizonDecision_.level),
-			go.activeRefCount,
-			chromaApplied ? "active" : (hasChromaPlanes ? (gpu_->chromaFallbackEngaged ? "failed" : "shed") : "luma-only"),
-			gpu_->lumaEngine.HasCarry() ? "warm" : "cold",
-			static_cast<unsigned long long>(go.bandRingHits),
-			static_cast<unsigned long long>(go.bandRingMisses));
+		char sumBuf[256] = {};
+		if (p10Frame == nullptr || nextCleanTex == nullptr)
+		{
+			std::snprintf(sumBuf, sizeof(sumBuf),
+				"%s, refs=%zu, chroma=%s, carry=%s, bandRing=%llu/%llu, p10=%s, next=%s, mot=%d/%d",
+				HorizonShortTag(horizonDecision_.level),
+				go.activeRefCount,
+				chromaApplied ? "active" : (hasChromaPlanes ? (gpu_->chromaFallbackEngaged ? "failed" : "shed") : "luma-only"),
+				gpu_->lumaEngine.HasCarry() ? "warm" : "cold",
+				static_cast<unsigned long long>(go.bandRingHits),
+				static_cast<unsigned long long>(go.bandRingMisses),
+				p10Diag,
+				nextDiag,
+				hasPrevMotion ? 1 : 0,
+				hasNextMotion ? 1 : 0);
+		}
+		else
+		{
+			std::snprintf(sumBuf, sizeof(sumBuf), "%s, refs=%zu, chroma=%s, carry=%s, bandRing=%llu/%llu",
+				HorizonShortTag(horizonDecision_.level),
+				go.activeRefCount,
+				chromaApplied ? "active" : (hasChromaPlanes ? (gpu_->chromaFallbackEngaged ? "failed" : "shed") : "luma-only"),
+				gpu_->lumaEngine.HasCarry() ? "warm" : "cold",
+				static_cast<unsigned long long>(go.bandRingHits),
+				static_cast<unsigned long long>(go.bandRingMisses));
+		}
 		if (slotIdx == 0)
 		{
 			livePictureSummary_ = sumBuf;

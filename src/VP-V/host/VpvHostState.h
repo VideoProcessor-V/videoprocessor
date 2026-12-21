@@ -1573,9 +1573,9 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	double m_dequeuedMeasuredRateHz = 0.0;
 	mutable std::atomic<uint64_t> m_startupSlackOverrideCount{ 0 };
 	// One-shot render-thread-scoped arm for Bill's post-render ShouldRecoverBacklog PrefillTargetLocked()
-	// call (LibplaceboVideoRenderer.cpp:27385). Armed exclusively at the end of AfterPresent when
-	// rendered==true and consumed strictly once on the same RenderLoop thread inside TryResolveQueueTarget,
-	// keeping TimelineQueueSteering, CanRetireBefore, ConversionLoop, and previewBacklog completely untouched.
+	// call (LibplaceboVideoRenderer.cpp:27385). Armed exclusively at the end of AfterPresent on the final
+	// motion draw when rendered && submitted and consumed strictly once on the same RenderLoop thread inside
+	// TryResolveQueueTarget, keeping TimelineQueueSteering, CanRetireBefore, ConversionLoop, and previewBacklog untouched.
 	mutable std::atomic<bool> m_postRenderBacklogCheckArmed{ false };
 	std::atomic<uint64_t> m_postRenderBacklogGeneration{ 0 };
 	std::atomic<uint32_t> m_postRenderBacklogThreadId{ 0 };

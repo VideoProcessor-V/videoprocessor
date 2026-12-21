@@ -1645,7 +1645,12 @@ void VpvHostAccess::AfterPresent(
 	{
 		if (RendererState* rs = VpvHostStore::FindRenderer(s.ownerRenderer))
 		{
-			if (rendered && submitted)
+			// Only arm on the final draw of a motionDraws batch so an intermediate motionDraw==0
+			// cannot leave the arm set if a subsequent draw exits RenderLocked early before OnEntrance.
+			const bool finalMotionDraw = !s.temporalRenderer.Active() ||
+				s.temporalRenderer.outputs.empty() ||
+				s.temporalRenderer.outputPts == s.temporalRenderer.outputs.back();
+			if (rendered && submitted && finalMotionDraw)
 			{
 				const bool lowLatency =
 					rs->m_lowLatencyQueue.load(std::memory_order_acquire) || s.EffectiveLowLatency();

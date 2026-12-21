@@ -579,9 +579,10 @@ namespace TdV2
 		VpSkeleton::AddConsume(d, VpSkeleton::kQualityPattern, 0);
 		VpSkeleton::AddConsume(d, VpSkeleton::kCodingEvidence, 0);
 		VpSkeleton::AddConsume(d, VpSkeleton::kFocusMap, 0);
-		// P1: Declare lag=0 GPU consumes for P10/P10c/P10g in Mode::On (lookahead is carried by d.aheadDepth).
+		// P1: Declare lag=0 GPU consumes for P13/P10/P10c/P10g in Mode::On (lookahead is carried by d.aheadDepth).
 		if (mode_ == Mode::On)
 		{
+			VpSkeleton::AddConsume(d, VpSkeleton::kP13SourceRing, 0);
 			VpSkeleton::AddConsume(d, VpSkeleton::kP10GrainSplit, 0);
 			VpSkeleton::AddConsume(d, VpSkeleton::kP10gGrainLevel, 0);
 			if (!omitChromaArenaForTest_)

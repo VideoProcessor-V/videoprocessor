@@ -2329,6 +2329,7 @@ void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 		rs.m_dequeuedRenderStartQpc = 0;
 		rs.m_dequeuedMeasuredRateHz = 0.0;
 		rs.m_startupSlackOverrideCount.store(0u, std::memory_order_relaxed);
+		rs.m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
 	}
 	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
 	{
@@ -2368,6 +2369,7 @@ void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 		rs.m_dequeuedRenderStartQpc = 0;
 		rs.m_dequeuedMeasuredRateHz = 0.0;
 		rs.m_startupSlackOverrideCount.store(0u, std::memory_order_relaxed);
+		rs.m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
 	}
 	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
 	{
