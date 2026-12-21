@@ -289,6 +289,7 @@ void SkeletonMemo::ResetPresented()
     presentKnown_ = false;
     presentNoted_ = false;
     stalledAcrossBump_ = false;
+    droppedSeqs_.clear();
 }
 
 void SkeletonMemo::Discard(uint64_t seq)
@@ -306,6 +307,39 @@ void SkeletonMemo::Discard(uint64_t seq)
         RetireCompletedLocked(drop);
     }
     drop.clear();
+}
+
+void SkeletonMemo::DiscardDropped(uint64_t seq)
+{
+    std::vector<std::shared_ptr<Entry>> drop;
+    {
+        std::lock_guard<std::mutex> g(mutex_);
+        if (seq != 0)
+            droppedSeqs_.insert(seq);
+        for (auto& kv : memo_) {
+            if (kv.second->seq == seq && kv.second->state == Entry::Ready)
+                ++counters_[kv.second->id].discarded;
+            else if (kv.second->seq == seq && kv.second->state == Entry::Filling)
+                discardedInFlightKeys_.insert(kv.first);
+        }
+        ReleaseIfLocked([seq](const Entry& e) { return e.seq == seq; }, drop);
+        RetireCompletedLocked(drop);
+    }
+    drop.clear();
+}
+
+bool SkeletonMemo::IsDropped(uint64_t seq) const
+{
+    if (seq == 0)
+        return false;
+    std::lock_guard<std::mutex> g(mutex_);
+    return droppedSeqs_.count(seq) != 0;
+}
+
+void SkeletonMemo::ClearDropped()
+{
+    std::lock_guard<std::mutex> g(mutex_);
+    droppedSeqs_.clear();
 }
 
 const char* SkeletonMemo::InvalidateToken(InvalidateCause c)
@@ -337,6 +371,7 @@ void SkeletonMemo::BumpEpoch(InvalidateCause cause)
             invalidatedKeys_.insert(kv.first);
     ++epoch_;
     discardedInFlightKeys_.clear();
+    droppedSeqs_.clear();
     fillsPerFrame_.clear();         // the new epoch measures its own occupancy (r2 MUST-1)
     haveReleased_ = false;          // the numbering may restart after a discontinuity: nothing older is refused
     releasedThrough_ = 0;
@@ -500,6 +535,9 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     if (form == AcquireForm::Gpu && !declaredRenderThread)
         return Fail(counters_[id], id, seq, AcquireCause::WrongThread);
 
+    if (seq != 0 && droppedSeqs_.count(seq) != 0)
+        return Fail(counters_[id], id, seq, AcquireCause::FrameReleased);
+
     // G2 (a'): off the render thread, a lane CPU product's PUBLISHED bytes (copied out through its lease).
     if (v.IsDefault() && !renderThread && form == AcquireForm::Cpu && lane_.copyPublished) {
         std::shared_ptr<std::vector<uint8_t>> copy = std::make_shared<std::vector<uint8_t>>();
@@ -507,6 +545,8 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         lk.unlock();   // the copy runs outside the lock (a lease read: any thread)
         const LaneSlotSource::State s = fn(id, seq, copy.get());
         lk.lock();
+        if (seq != 0 && droppedSeqs_.count(seq) != 0)
+            return Fail(counters_[id], id, seq, AcquireCause::FrameReleased);
         if (s == LaneSlotSource::State::Present && !copy->empty()) {
             ++counters_[id].reusedLaneCopy;
             AcquireResult r;
@@ -561,8 +601,8 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
             EvictStaleLocked(it);
             it = memo_.end();
         }
-        if (it == memo_.end() && (ReleasedForOwnerLocked(seq, ow) || discardedInFlightKeys_.count(key) != 0))
-            return Fail(c, id, seq, AcquireCause::FrameReleased);   // a released or in-flight-discarded frame is never recomputed (lane slots above stay readable)
+        if (it == memo_.end() && (ReleasedForOwnerLocked(seq, ow) || discardedInFlightKeys_.count(key) != 0 || (seq != 0 && droppedSeqs_.count(seq) != 0)))
+            return Fail(c, id, seq, AcquireCause::FrameReleased);   // a released, dropped, or in-flight-discarded frame is never recomputed (lane slots above stay readable)
         if (it != memo_.end()) {
             const std::shared_ptr<Entry> e = it->second;
             if (e->state == Entry::Filling) {
@@ -1148,6 +1188,13 @@ void SkeletonMemo::OnSeal(uint64_t seq)
                 else
                     ++dk;
             }
+            for (auto ds = droppedSeqs_.begin(); ds != droppedSeqs_.end();)
+            {
+                if (*ds <= releasedThrough_)
+                    ds = droppedSeqs_.erase(ds);
+                else
+                    ++ds;
+            }
         }
         RetireCompletedLocked(drop);
     }
@@ -1172,6 +1219,7 @@ void SkeletonMemo::Clear()
             stale_.clear();
         }
         discardedInFlightKeys_.clear();
+        droppedSeqs_.clear();
         RetireCompletedLocked(drop);
         fillsPerFrame_.clear();   // a new graph measures its own occupancy (r2 MUST-1)
         haveReleased_ = false;

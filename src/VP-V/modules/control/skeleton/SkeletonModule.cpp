@@ -1650,38 +1650,6 @@ namespace Vpv
 			// OnQueue Drop (any thread): dropped frames past kMaxDropsPerEvent in one event are not discarded from the memo; counted and
 			// shown on the Fallbacks status (audit S4, the memo-only twin of HostState::dropsLost), never silent.
 			std::atomic<uint64_t> dropsLost{ 0 };
-			// Recently dropped frames in the current memo epoch (OnQueue Drop, any thread; cleared on epoch bump / bundle rebuild).
-			// Prevents off-thread MemoFor / render-thread HasP4OrSource from recomputing dropped frames whose slots were discarded.
-			mutable std::mutex droppedSeqMutex;
-			std::deque<uint64_t> droppedSeqs;
-
-			void NoteDroppedSeq(uint64_t s)
-			{
-				if (s == 0)
-					return;
-				std::lock_guard<std::mutex> lk(droppedSeqMutex);
-				for (uint64_t existing : droppedSeqs)
-					if (existing == s)
-						return;
-				if (droppedSeqs.size() >= kDropQueue)
-					droppedSeqs.pop_front();
-				droppedSeqs.push_back(s);
-			}
-			bool IsDroppedSeq(uint64_t s) const
-			{
-				if (s == 0)
-					return false;
-				std::lock_guard<std::mutex> lk(droppedSeqMutex);
-				for (uint64_t existing : droppedSeqs)
-					if (existing == s)
-						return true;
-				return false;
-			}
-			void ClearDroppedSeqs()
-			{
-				std::lock_guard<std::mutex> lk(droppedSeqMutex);
-				droppedSeqs.clear();
-			}
 		};
 
 		// SK-HOSTRECORD (P-02..P-04): ONE per-renderer record replacing separate hosts_ / gpuSlots_ / memoHosts_ / hostQueues_.
@@ -2203,7 +2171,7 @@ namespace Vpv
 		{
 			const std::shared_ptr<HostRecord> rec = records_.Find(host);
 			if (const std::shared_ptr<MemoHost> mhq = rec ? std::atomic_load(&rec->memo) : nullptr)
-				if (mhq->IsDroppedSeq(seq))
+				if (mhq->memo && mhq->memo->IsDropped(seq))
 					return FrameMemo();
 			FrameMemo fm;
 			fm.memo = MemoHostOf(host, true);
@@ -3999,11 +3967,11 @@ namespace Vpv
 			// or an available P1/source frame from which P4 can be computed, so SceneFactsFor never invokes
 			// memo->Acquire(kP4SourceStats, droppedSeq, Cpu) across a backlog-flush gap and poisons kP1HalfLuma / kP4SourceStats
 			// with OwnerDeclined.
-			bool HasP4OrSource(const Bundle& bundle, uint64_t targetSeq, const MemoHost* mhq = nullptr)
+			bool HasP4OrSource(const Bundle& bundle, uint64_t targetSeq)
 			{
 				if (targetSeq == 0)
 					return false;
-				if (mhq != nullptr && mhq->IsDroppedSeq(targetSeq))
+				if (bundle.memo && bundle.memo->IsDropped(targetSeq))
 					return false;
 				if (bundle.memo && bundle.memo->HasReadyCpu(VpSkeleton::kP4SourceStats, targetSeq))
 					return true;
@@ -4019,7 +3987,7 @@ namespace Vpv
 							const VpSkeleton::Node* n4 = ls->table->NodeOf(VpSkeleton::kP4SourceStats);
 							if (VpSkeleton::PublishedSlotValid(*s4, targetSeq, ind, n4 ? n4->reads : ~VpIndicator::CounterMask(0)))
 								return true;
-							if (targetSeq >= ls->firstSeq)
+							if (targetSeq >= ls->firstSeq && targetSeq <= VpSkeleton::kSlotSeqMask - s4->Ring())
 							{
 								const VpSkeleton::SlotState s4s = s4->StateOf(targetSeq);
 								p4Released = (s4s == VpSkeleton::SlotState::Released || s4s == VpSkeleton::SlotState::ReleasedLaneOwned);
@@ -4076,8 +4044,7 @@ namespace Vpv
 			// the AHEAD ring (sceneRunsAhead, C1), never in sceneRuns: an ahead frame 8+ out would overwrite the render frames' entries, and
 			// their runs would then be rebuilt with reduced evidence (sceneRunReduced). With the store on the walk front is usually the only
 			// fill of a frame (the seal finds its confirmed group), so the ahead ring is what keeps that chain exact.
-			bool SceneFactsFor(HostState& st, Bundle& bundle, uint64_t seq, SceneFacts& out, std::vector<uint64_t>* done, bool ahead,
-				const MemoHost* mhq = nullptr)
+			bool SceneFactsFor(HostState& st, Bundle& bundle, uint64_t seq, SceneFacts& out, std::vector<uint64_t>* done, bool ahead = false)
 			{
 				out = SceneFacts();
 				if (seq < 2)
@@ -4099,12 +4066,12 @@ namespace Vpv
 					while (first > 1 && seq - first < kScenePrimeFrames && bundle.memo->AheadOfSeal(first - 1))
 						--first;
 					for (uint64_t s = first; s + 1 < seq; ++s)
-						if (HasP4OrSource(bundle, s, mhq))
+						if (HasP4OrSource(bundle, s))
 							(void)bundle.memo->Acquire(VpSkeleton::kP4SourceStats, s, VpSkeleton::AcquireForm::Cpu);   // the record stays in its slot / spot
 				}
 				// HIGH-3c: verify both `seq` and `seq - 1` have source/P1/P4 before Acquire so a dropped frame across a
 				// backlog-flush gap returns cleanly (counted as sceneNotReady by Begin) instead of latching OwnerDeclined.
-				if (!HasP4OrSource(bundle, seq, mhq))
+				if (!HasP4OrSource(bundle, seq))
 				{
 					VpSkeleton::AcquireCause admitCause = VpSkeleton::AcquireCause::None;
 					out.why = !bundle.memo->CheckAheadAdmitted(VpSkeleton::kP4SourceStats, seq, admitCause)
@@ -4112,7 +4079,7 @@ namespace Vpv
 						: "source frame dropped or unavailable";
 					return false;
 				}
-				if (!HasP4OrSource(bundle, seq - 1, mhq))
+				if (!HasP4OrSource(bundle, seq - 1))
 				{
 					VpSkeleton::AcquireCause admitCause = VpSkeleton::AcquireCause::None;
 					out.why = !bundle.memo->CheckAheadAdmitted(VpSkeleton::kP4SourceStats, seq - 1, admitCause)
@@ -4255,8 +4222,7 @@ namespace Vpv
 				out.why = "no analysis lane";
 				return false;
 			}
-			const std::shared_ptr<MemoHost> mhq = MemoEntryOf(host);
-			return SceneFactsFor(*st, *b, seq, out, nullptr, mhq.get());   // 15c-code's memo Acquire of the P4 pair lives in SceneFactsFor (U7 v2 body)
+			return SceneFactsFor(*st, *b, seq, out, nullptr);   // 15c-code's memo Acquire of the P4 pair lives in SceneFactsFor (U7 v2 body)
 		}
 
 		// The scene product's one fill: judge the frame (SceneFactsFor), decide the delivered cut, write the store's scene group when the store
@@ -4304,8 +4270,7 @@ namespace Vpv
 				SceneFacts f;
 				if (!b || !b->memo)
 					f.why = "no analysis lane";
-				const std::shared_ptr<MemoHost> mhq = MemoEntryOf(st.host);
-				if (!b || !b->memo || !SceneFactsFor(st, *b, seq, f, &done, ahead, mhq.get()) || !f.valid)
+				if (!b || !b->memo || !SceneFactsFor(st, *b, seq, f, &done, ahead) || !f.valid)
 				{
 					if (answer)
 						answer->why = f.why;
@@ -5015,11 +4980,7 @@ namespace Vpv
 						if (n > kMaxDropsPerEvent)
 							mhq->dropsLost.fetch_add(n - kMaxDropsPerEvent, std::memory_order_relaxed);
 						for (uint64_t i = 0; i < n && i < kMaxDropsPerEvent; ++i)
-						{
-							const uint64_t dropped = survivor - n + i;
-							mhq->NoteDroppedSeq(dropped);
-							mhq->memo->Discard(dropped);
-						}
+							mhq->memo->DiscardDropped(survivor - n + i);
 					}
 					break;
 				case RE::QueueEvent::BacklogFlush: break;
@@ -5029,7 +4990,6 @@ namespace Vpv
 				if (f.kind != RE::QueueEvent::Drop && f.kind != RE::QueueEvent::BacklogFlush)
 				{
 					// POD1-H3: clear monotonic presented tracking on discontinuity/epoch bump so restarts never collapse QueueWindow.
-					mhq->ClearDroppedSeqs();
 					mhq->lastPresentedSeq.store(0, std::memory_order_release);
 					mhq->resetPresentLag.store(true, std::memory_order_release);
 					if (const std::shared_ptr<HostState> hst = std::atomic_load(&rec->lane))
@@ -5726,7 +5686,6 @@ namespace Vpv
 				{
 					if (const std::shared_ptr<MemoHost> mhq = MemoEntryOf(st.host))
 					{
-						mhq->ClearDroppedSeqs();
 						mhq->lastPresentedSeq.store(0, std::memory_order_release);
 						mhq->resetPresentLag.store(true, std::memory_order_release);
 						mhq->lastBeginSeq = 0;
@@ -6180,11 +6139,10 @@ namespace Vpv
 				{
 					FrameAnalysis::Scene already;
 					// U7 v2: a provisional group of this module's own (written by an early reader before frame seq + 1 existed) is judged again.
-					const std::shared_ptr<MemoHost> sceneMhq = MemoEntryOf(st.host);
 					if (sceneStore->PeekScene(seq, already) && !(already.origin == FrameAnalysis::SceneOrigin::Vp && !already.confirmed))
 						st.sceneAlready.fetch_add(1, std::memory_order_relaxed);
 					else if (!sceneStore->HasRecord(seq) || !HasSourceFrame(st.host, seq) ||
-							 (seq >= 2 && !HasP4OrSource(*b, seq - 1, sceneMhq.get())) || !FillScene(st, seq, nullptr))
+							 (seq >= 2 && !HasP4OrSource(*b, seq - 1)) || !FillScene(st, seq, nullptr))
 						st.sceneNotReady.fetch_add(1, std::memory_order_relaxed);   // no record to write into, source/previous frame dropped or not tapped yet, or no pair of P4 records: counted, not declined prematurely
 				}
 			}

@@ -559,6 +559,12 @@ public:
     void ResetPresented();
     // A DROPPED frame (never rendered): its spots are released, every other frame is untouched (design s2.5).
     void Discard(uint64_t seq);
+    // Same as Discard(seq), plus atomically records `seq` as dropped in the current epoch so subsequent Acquire
+    // calls on any thread refuse to recompute the dropped frame (AcquireCause::FrameReleased) until cleared by
+    // OnSeal release-edge advance, ResetPresented, BumpEpoch, or Clear.
+    void DiscardDropped(uint64_t seq);
+    bool IsDropped(uint64_t seq) const;
+    void ClearDropped();
     // A DISCONTINUITY (flush, reset, live-queue reset, discontinuity, gap, format change): every spot of every frame is released
     // (ahead frames, the presenter queue, the history), the epoch moves, and the next fill of a released key is counted as
     // invalidatedRecompute. The vector-validity rule: one valid state, invalidated at discontinuities (design s2.5, owner Q1 a).
@@ -1045,6 +1051,7 @@ private:
     bool stalledAcrossBump_ = false;     // audit MUST 4: PresentsStalled latched across BumpEpoch until next seal/window/present
     bool optionalFillsAllowed_ = true;   // B6 H-1 / M-3: false when OverloadArbiter enters FillOff
     std::set<Key> discardedInFlightKeys_; // B6 L-1: keys evicted while Entry::Filling stay refused as FrameReleased
+    std::set<uint64_t> droppedSeqs_;      // Queue-dropped frames in this epoch refused atomically under mutex_
 };
 
 }  // namespace VpSkeleton

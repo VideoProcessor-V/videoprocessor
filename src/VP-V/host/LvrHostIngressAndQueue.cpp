@@ -311,14 +311,21 @@ void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFram
 	if (!s)
 		return;
 	uint64_t nextSeq = 0;
+	uint64_t realDroppedFrames = 0;
+	bool queueEmptyAfterDrop = false;
 	{
 		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
 		bool droppedTransition = false;
 		if (r.m_frameQueue.empty())
 		{
+			queueEmptyAfterDrop = true;
 			for (const auto& kv : rs->m_frameMeta)
+			{
 				if (kv.second.stateTransitionBefore)
 					droppedTransition = true;
+				if (!kv.second.dequeuedOnce)
+					++realDroppedFrames;
+			}
 			rs->m_frameMeta.clear();
 			if (droppedTransition)
 				rs->m_pendingDequeuedStateTransition.store(true, std::memory_order_release);
@@ -327,20 +334,35 @@ void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFram
 		{
 			nextSeq = r.m_frameQueue.front().sourceSequence;
 			for (const auto& kv : rs->m_frameMeta)
-				if (kv.first < nextSeq && kv.second.stateTransitionBefore)
-					droppedTransition = true;
+			{
+				if (kv.first < nextSeq)
+				{
+					if (kv.second.stateTransitionBefore)
+						droppedTransition = true;
+					if (!kv.second.dequeuedOnce)
+						++realDroppedFrames;
+				}
+			}
 			VpvLvrHelpers::PruneFrameMetaBeforeLocked(rs->m_frameMeta, nextSeq);
 			if (droppedTransition)
 				rs->m_frameMeta[nextSeq].stateTransitionBefore = true;
 		}
 	}
-	RendererExtension::NotifyQueue(
-		RendererExtension::QueueEvent::Drop,
-		s,
-		static_cast<int64_t>(nextSeq),
-		0,
-		static_cast<uint32_t>(droppedFrames),
-		1);
+	// Count only real never-dequeued source frames (excluding cadenceRepeat pops) so OnQueue(Drop) never
+	// undershoots [survivor - n, survivor) into already-dequeued live frames.
+	const uint64_t notifyDropped = queueEmptyAfterDrop
+		? (realDroppedFrames > 0 ? realDroppedFrames : static_cast<uint64_t>(droppedFrames))
+		: realDroppedFrames;
+	if (notifyDropped > 0)
+	{
+		RendererExtension::NotifyQueue(
+			RendererExtension::QueueEvent::Drop,
+			s,
+			static_cast<int64_t>(nextSeq),
+			0,
+			static_cast<uint32_t>((std::min<uint64_t>)(notifyDropped, (std::numeric_limits<uint32_t>::max)())),
+			1);
+	}
 	RendererExtension::NotifyQueue(RendererExtension::QueueEvent::BacklogFlush, s);
 	if (s->RenderAheadActive())
 		s->dejudderExtras.renderAheadFlushReanchor.store(true, std::memory_order_release);
