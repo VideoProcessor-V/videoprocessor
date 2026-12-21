@@ -3472,11 +3472,10 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.encoding = VideoFrameEncoding::P010;
 			opt4k.eotf = EOTF::PQ;
 			opt4k.colorspace = ColorSpace::BT_2020;
-			// Match declared rate (50/3 = 16.667 Hz -> 60.0 ms) to instrumented (VP_DEBUG_COMPUTE_ONCE=1) 4K 60 ms
-			// pacing (38.6..45.9 ms GPU cycle) so 5 * 60 = 300 ms < 360 ms stale-age threshold and 60 ms has 30 ms
-			// headroom below the 1.5x (90 ms) PPM discontinuity cliff; un-instrumented 4K 24000/1001 @ 42 ms is
-			// proven strictly by opt4kRealtime below.
-			opt4k.rateNum = 50; opt4k.rateDen = 3;
+			// Valid HDMI 24000/1001 rate with 60 ms instrumented (VP_DEBUG_COMPUTE_ONCE=1) 4K pacing (stays above the
+			// 49.5 ms 3-refresh pulldown cycle under compute-once instrumentation, matching Endurance 4K); un-instrumented
+			// 4K 24000/1001 @ 42 ms real-time budget is proven strictly by opt4kRealtime below.
+			opt4k.rateNum = 24000; opt4k.rateDen = 1001;
 			opt4k.framePeriodMs = 60;
 			opt4k.queueCapacity = 12;
 			opt4k.queueDelayBudgetMs = 80;
@@ -4521,11 +4520,10 @@ namespace VirtualHdmiChaosSoakV2Test
 				opt.height = is4kRun ? 2160 : 1080;
 				opt.windowWidth = 1920;
 				opt.windowHeight = 1080;
-				// Match declared rate to pacing: instrumented (VP_DEBUG_COMPUTE_ONCE=1) 4K runs at 50/3 Hz (60 ms) so
-				// 5 * 60 = 300 ms < 360 ms stale-age and 60 ms has 30 ms headroom below the 1.5x (90 ms) PPM cliff,
-				// while 1080p legs run at 24000/1001 (42 ms) and un-instrumented 4K 23.976p is proven at 42 ms by opt4kRealtime.
-				opt.rateNum = is4kRun ? 50 : 24000;
-				opt.rateDen = is4kRun ? 3 : 1001;
+				// Valid HDMI 24000/1001 rate with 60 ms instrumented 4K pacing (matches WaveSeal opt4k) and 42 ms on 1080p legs;
+				// un-instrumented 4K 23.976p is proven strictly at 42 ms by opt4kRealtime.
+				opt.rateNum = 24000;
+				opt.rateDen = 1001;
 				opt.framePeriodMs = is4kRun ? 60 : 42;
 				opt.queueCapacity = 12;
 				opt.queueDelayBudgetMs = 80;

@@ -2815,7 +2815,10 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.rateNum = 24; opt.rateDen = 1;
 					opt.framePeriodMs = 42;
 					if (active)
-						opt.queueSteadyPolicy = 5; // >= wanted(1) + kBudgetMinQueued(3) so FitDelayBudget admits render_ahead on hybrid GPU
+					{
+						opt.queueSteadyPolicy = 5;     // >= wanted(1) + kBudgetMinQueued(3) so FitDelayBudget admits render_ahead on hybrid GPU
+						opt.queueDelayBudgetMs = 400;  // Fits 5 queued 24p frames (~208 ms) + swapchain so activeQueueTarget reaches 5 instead of capping at 2
+					}
 					opt.totalFrames = 26;
 					opt.warmupFrames = 6;
 					opt.captureAtFrames = { 17, 20 };
@@ -2963,7 +2966,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				double sOff = 0.0, sDj05Anchor = 0.0, sDj10Anchor = 0.0;
 				std::string stOff, stDj05, stDj10, stInterp;
 				(void)runLiveMainAnchorLeg("LiveDj-Off", "0.0", sOff, stOff);
-				(void)runLiveMainAnchorLeg("LiveDj-05", "0.5", sDj05Anchor, stDj05);
+				const SoakLegResult legDj05 = runLiveMainAnchorLeg("LiveDj-05", "0.5", sDj05Anchor, stDj05);
 				(void)runLiveMainAnchorLeg("LiveDj-10", "1.0", sDj10Anchor, stDj10);
 				const double s10 = runLiveSubframeInterpLeg("LiveInterp-Always", false, &stInterp);
 				const double sCam = runLiveSubframeInterpLeg("LiveInterp-CamFastObj", true);
@@ -2976,6 +2979,24 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				Assert::IsTrue(offStatusIdle && sOff <= 0.25,
 					SweepWide("Live Dejudder/Interpolation off must hold unwarped integer cadence (err=" +
 						std::to_string(sOff) + ", status='" + stOff + "')").c_str());
+				std::string dj05HoldDiag;
+				if (stDj05.find("+0 extras") != std::string::npos)
+				{
+					int kept = 0;
+					for (const std::string& line : legDj05.log)
+					{
+						if (line.find("De-judder: hold") != std::string::npos ||
+							line.find("Render-ahead:") != std::string::npos ||
+							line.find("De-judder: active") != std::string::npos ||
+							line.find("De-judder: ") == 0)
+						{
+							if (kept++ < 12)
+								dj05HoldDiag += " | " + line;
+						}
+					}
+					if (dj05HoldDiag.empty())
+						dj05HoldDiag = " | (no De-judder:/Render-ahead: lines in " + std::to_string(legDj05.log.size()) + " log lines)";
+				}
 				Assert::IsTrue(stDj05.find("s=0.50") != std::string::npos &&
 					stDj10.find("s=1.00") != std::string::npos &&
 					stDj05.find("+0 extras") == std::string::npos &&
@@ -2983,7 +3004,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					sDj05Anchor <= 0.35 && sDj10Anchor <= 0.35,
 					SweepWide("Live Dejudder 0.50 -> 1.00 must engage active strength and present non-zero warped extras (dj05='" +
 						stDj05 + "' err=" + std::to_string(sDj05Anchor) +
-						", dj10='" + stDj10 + "' err=" + std::to_string(sDj10Anchor) + ")").c_str());
+						", dj10='" + stDj10 + "' err=" + std::to_string(sDj10Anchor) + dj05HoldDiag + ")").c_str());
 				Assert::IsTrue(s10 > 1.5 && sCam > 1.5 &&
 					stInterp.find("interpolating") != std::string::npos,
 					SweepWide("Live subframe interpolation must shift same-sourceSequence bar centroid > 1.5 px (interp=" +

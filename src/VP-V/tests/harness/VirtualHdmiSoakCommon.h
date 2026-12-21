@@ -2172,6 +2172,16 @@ namespace SoakCommon
 			};
 			while (!isReady() && std::chrono::steady_clock::now() < syncDeadline)
 			{
+				// Do not blindly flood past queueSteadyPolicy while cold source=1->2 init is still running;
+				// stamp is derived from logicalTick * activePeriodMs, so pacing the prime fill keeps timestamps contiguous.
+				if (opt.queueSteadyPolicy > 0 &&
+					handle.renderer->GetFrameQueueSize() >= static_cast<size_t>(opt.queueSteadyPolicy))
+				{
+					PumpWindowMessages();
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					nextSync = std::chrono::steady_clock::now();
+					continue;
+				}
 				const size_t slot = static_cast<size_t>(slotCursor++) % ringCount;
 				std::memcpy(ring[slot].data(), primeBuf.data(), expectedBytes);
 				++seq;
