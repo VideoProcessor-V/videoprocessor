@@ -4681,7 +4681,8 @@ namespace VirtualHdmiChaosSoakV2Test
 				std::vector<LatencySample> steadyEnduranceLat;
 				for (const auto& s : leg.latencySamples)
 				{
-					if (s.frameIndex >= 46)
+					// s.frameIndex is f - opt.warmupFrames (matching perRunPostMutSampleIdx = mutateDeadlineFrame + 2 - warmupFrames).
+					if (s.frameIndex >= perRunPostMutSampleIdx)
 						steadyEnduranceLat.push_back(s);
 				}
 				constexpr LatencyWindowSpec kChaosEnduranceLatencySpec{ "ChaosSoakV2 Endurance stall-free window", 3u };

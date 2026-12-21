@@ -756,6 +756,8 @@ namespace VideoProcessorTest
 			const size_t lastCellOff = (static_cast<size_t>(expectedCw) * static_cast<size_t>(expectedCh) - 1u) * 4u;
 			Assert::AreEqual(static_cast<float>(-2.0 * scaleX), bwdRgba[lastCellOff + 0u], 1e-4f);
 			Assert::AreEqual(static_cast<float>(3.0 * scaleY), bwdRgba[lastCellOff + 1u], 1e-4f);
+			Assert::IsTrue(bwdRgba[lastCellOff + 2u] > 0.5f && bwdRgba[lastCellOff + 2u] <= 1.0f);
+			Assert::AreEqual(0.0f, bwdRgba[lastCellOff + 3u], 0.0f);
 
 			std::vector<float> fwdRgba;
 			Assert::IsTrue(VpMotion::ResampleFlowViewToRgbaField(
@@ -768,6 +770,8 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0.0f, fwdRgba[3], 0.0f);
 			Assert::AreEqual(static_cast<float>(2.0 * scaleX), fwdRgba[lastCellOff + 0u], 1e-4f);
 			Assert::AreEqual(static_cast<float>(-3.0 * scaleY), fwdRgba[lastCellOff + 1u], 1e-4f);
+			Assert::IsTrue(fwdRgba[lastCellOff + 2u] > 0.5f && fwdRgba[lastCellOff + 2u] <= 1.0f);
+			Assert::AreEqual(0.0f, fwdRgba[lastCellOff + 3u], 0.0f);
 			Assert::IsTrue(std::abs(fwdRgba[1] - static_cast<float>(-3.0 * scaleX)) > 0.02f,
 				L"anisotropic Y resampling must use enginePxToSourceY, not isotropic enginePxToSource");
 

@@ -31,11 +31,13 @@
 #include <VP-V/tests/support/UniqueTempPath.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/SkeletonAcquireLane.h>
+#include <VP-V/core/SourceRingFeed.h>
 #include <VP-V/core/VariantShape.h>
 #include <VP-V/core/hub/CurrentFrame.h>
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/modules/control/skeleton/SkeletonModule.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/input/capture/SourceRing.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
 
 #include <array>
@@ -915,11 +917,21 @@ namespace SkeletonCoreContextTestsNs
 
 		// Prophylactic P13 lookahead regression guard: probing a future seq before SourceRing/SourcePlanes
 		// offers it must decline visibly ("seq not offered") WITHOUT permanently latching Entry::Declined,
-		// so a subsequent offer of that same seq succeeds in the same render frame.
+		// covering BOTH !ring (CaptureExtension.cpp:315) and registered-ring !found (CaptureExtension.cpp:322-330).
 		TEST_METHOD(P13SeqNotOfferedDeclineIsRetryableWhenFrameArrivesLater)
 		{
 			using Vpv::Capture::SourcePlanes;
 			int host = 0;
+			struct ScopedCleanup {
+				const void* h;
+				std::shared_ptr<Vpv::Capture::SourceRing> ring;
+				~ScopedCleanup() {
+					VpSkeleton::SourceRingFeeds::Unregister(h);
+					if (ring) { ring->SetWanted(false); ring->ReleaseGraveyard(); }
+					SourcePlanes::Forget(h);
+				}
+			} cleanup{ &host, nullptr };
+
 			SourcePlanes::BeginFrame(&host);
 
 			pl_tex_t luma = {};
@@ -938,25 +950,37 @@ namespace SkeletonCoreContextTestsNs
 			Assert::IsTrue(m.RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill())
 				== SkeletonMemo::Registration::Registered, L"P13 owner = input/capture");
 
-			// Probe seq 8 BEFORE offering it (mirrors Temporal Detail / LaneAheadSpareWork probing seq+1).
-			const AcquireResult earlyMiss = m.Acquire(kP13SourceRing, 8, AcquireForm::Gpu);
-			Assert::IsTrue(earlyMiss.cause == AcquireCause::OwnerDeclined
+			// Path 1 (!ring): probe seq 8 BEFORE offering it.
+			const AcquireResult earlyMissNoRing = m.Acquire(kP13SourceRing, 8, AcquireForm::Gpu);
+			Assert::IsTrue(earlyMissNoRing.cause == AcquireCause::OwnerDeclined
 				&& Has(m.LastCause(kP13SourceRing), "seq not offered"),
-				L"unoffered seq 8 must decline visibly with 'seq not offered'");
+				L"unoffered seq 8 (!ring) must decline visibly with 'seq not offered'");
 
-			// Now offer seq 8 in the same render frame (without calling OnSeal) and re-acquire: must succeed!
 			Assert::IsTrue(SourcePlanes::OfferFrame(&host, 8, 1, image), L"seq 8 offered in same render frame");
-			const AcquireResult arrived = m.Acquire(kP13SourceRing, 8, AcquireForm::Gpu);
-			Assert::IsTrue(arrived.Ok() && arrived.gpu.resource == &luma,
-				L"retryable 'seq not offered' must NOT latch Entry::Declined once seq 8 is offered");
+			const AcquireResult arrivedNoRing = m.Acquire(kP13SourceRing, 8, AcquireForm::Gpu);
+			Assert::IsTrue(arrivedNoRing.Ok() && arrivedNoRing.gpu.resource == &luma,
+				L"retryable 'seq not offered' (!ring) must NOT latch Entry::Declined once seq 8 is offered");
 
-			// Negative control: seq 9 was never offered and must remain declined with exact reason.
-			const AcquireResult stillAbsent = m.Acquire(kP13SourceRing, 9, AcquireForm::Gpu);
+			// Path 2 (registered SourceRing, !found in PeekAttached — CaptureExtension.cpp:322-330):
+			cleanup.ring = std::make_shared<Vpv::Capture::SourceRing>();
+			cleanup.ring->SetWanted(true);
+			VpSkeleton::SourceRingFeeds::Register(&host, cleanup.ring);
+
+			const AcquireResult earlyMissRing = m.Acquire(kP13SourceRing, 10, AcquireForm::Gpu);
+			Assert::IsTrue(earlyMissRing.cause == AcquireCause::OwnerDeclined
+				&& Has(m.LastCause(kP13SourceRing), "seq not offered"),
+				L"unoffered seq 10 (registered ring, !found) must decline visibly with 'seq not offered'");
+
+			Assert::IsTrue(SourcePlanes::OfferFrame(&host, 10, 1, image), L"seq 10 offered in same render frame");
+			const AcquireResult arrivedRing = m.Acquire(kP13SourceRing, 10, AcquireForm::Gpu);
+			Assert::IsTrue(arrivedRing.Ok() && arrivedRing.gpu.resource == &luma,
+				L"retryable 'seq not offered' (ring !found) must NOT latch Entry::Declined once seq 10 is offered");
+
+			// Negative control: seq 11 was never offered and must remain declined with exact reason.
+			const AcquireResult stillAbsent = m.Acquire(kP13SourceRing, 11, AcquireForm::Gpu);
 			Assert::IsTrue(stillAbsent.cause == AcquireCause::OwnerDeclined
 				&& Has(m.LastCause(kP13SourceRing), "seq not offered"),
-				L"negative control: unoffered seq 9 must still decline visibly");
-
-			SourcePlanes::Forget(&host);
+				L"negative control: unoffered seq 11 must still decline visibly");
 		}
 	};
 
