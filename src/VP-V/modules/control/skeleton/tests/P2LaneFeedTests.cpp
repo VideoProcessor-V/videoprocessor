@@ -16,7 +16,7 @@
 #endif
 #include "CppUnitTest.h"
 
-#include <VP-V/core/AnalysisLane.h>
+#include <VP-V/core/AnalysisLaneInternal.h>
 #include <VP-V/core/Indicator.h>
 #include <VP-V/core/LaneRunner.h>
 #include <VP-V/core/ProductGraph.h>

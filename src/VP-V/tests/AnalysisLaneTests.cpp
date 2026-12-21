@@ -13,7 +13,7 @@
 // graph rebuild under running worker threads; worker start/stop; the gap work adapter. CPU only, every
 // test bounded.
 
-#include <VP-V/core/AnalysisLane.h>
+#include <VP-V/core/AnalysisLaneInternal.h>
 #include <VP-V/core/SkeletonAcquireLane.h>
 #include <VP-V/core/FrameSeal.h>
 #include <VP-V/core/FramesInFlight.h>

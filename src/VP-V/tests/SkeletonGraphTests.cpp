@@ -13,7 +13,7 @@
 //   4. budget-governed history: the VRAM governor sheds history in steps, visibly; the graph is built with the grant
 // CPU only.
 
-#include <VP-V/core/AnalysisLane.h>
+#include <VP-V/core/AnalysisLaneInternal.h>
 #include <VP-V/core/LaneRunner.h>
 #include <VP-V/core/OrderedChain.h>
 #include <VP-V/core/ProductSlots.h>

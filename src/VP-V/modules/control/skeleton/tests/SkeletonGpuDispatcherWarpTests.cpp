@@ -18,6 +18,7 @@
 #include <VP-V/modules/control/skeleton/gpu/GpuProductCost.h>
 #include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
+#include <VP-V/core/AnalysisLaneInternal.h>
 #include <VP-V/modules/control/skeleton/SkeletonModule.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/capture/SourceRing.h>

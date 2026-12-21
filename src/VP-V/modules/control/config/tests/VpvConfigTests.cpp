@@ -20,6 +20,7 @@
 
 #include <ConfigFile.h>
 #include <MainConfigSchema.h>
+#include <VP-V/core/AdmissionTable.h>
 #include <VP-V/core/DelayBudgetLadder.h>
 #include <VP-V/host/ProfileSchemaHooks.h>
 #include <VP-V/modules/colour/appearance/AppearanceStatus.h>

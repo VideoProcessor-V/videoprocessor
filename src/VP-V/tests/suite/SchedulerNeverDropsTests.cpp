@@ -32,7 +32,7 @@
 #include <windows.h>
 #include "CppUnitTest.h"
 
-#include <VP-V/core/AnalysisLane.h>
+#include <VP-V/core/AnalysisLaneInternal.h>
 #include <VP-V/core/OverloadOrder.h>
 #include <VP-V/core/PostPresentSpare.h>
 #include <VP-V/core/hub/ExtensionHub.h>

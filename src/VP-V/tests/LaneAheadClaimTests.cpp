@@ -16,7 +16,7 @@
 // this file): RunAheadNow declines every GPU product with that text; the Entrance-phase dispatch is a deferred row (102b).
 // CPU only, single thread except the one claim race, bounded.
 
-#include <VP-V/core/AnalysisLane.h>
+#include <VP-V/core/AnalysisLaneInternal.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
 
 #include <atomic>

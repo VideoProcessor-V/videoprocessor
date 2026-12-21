@@ -25,6 +25,7 @@
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/control/config/VpvTdV2Settings.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <VP-V/core/AnalysisLaneInternal.h>
 #include <VP-V/modules/control/skeleton/SkeletonModule.h>
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>

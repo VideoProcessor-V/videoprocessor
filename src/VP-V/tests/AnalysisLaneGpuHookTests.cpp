@@ -10,7 +10,7 @@
 // ReadOf / SourceOf, the fixed-step lane jobs (StepsFor) and the P12 begin gate, on the real SlotTable, Indicator,
 // LaneRunner and the real CPU producers P1 + P4, with a recording fake dispatcher. CPU only, every test bounded.
 
-#include <VP-V/core/AnalysisLane.h>
+#include <VP-V/core/AnalysisLaneInternal.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuJobs.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuLightKernel.h>
 

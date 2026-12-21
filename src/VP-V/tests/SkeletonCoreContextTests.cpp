@@ -22,7 +22,7 @@
 //   8. the memo's VRAM ledger grant without a lane: granted / refused visibly (lead 8 on 102b P13-NO-LANE-GPU-ALLOC).
 // CPU only (no GPU object is touched: textures are plain structs), single process, every test bounded.
 
-#include <VP-V/core/AnalysisLane.h>
+#include <VP-V/core/AnalysisLaneInternal.h>
 #include <VP-V/core/GpuAllocator.h>
 #include <VP-V/core/MemoGpuGrant.h>
 #include <VP-V/core/VramUsers.h>

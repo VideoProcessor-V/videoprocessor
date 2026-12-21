@@ -29,6 +29,7 @@
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
+#include <VP-V/core/AnalysisLaneInternal.h>
 #include <VP-V/modules/control/skeleton/SkeletonModule.h>
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
 #include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternProducer.h>

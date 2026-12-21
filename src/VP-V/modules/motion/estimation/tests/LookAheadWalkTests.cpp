@@ -10,7 +10,7 @@
 #endif
 #include "CppUnitTest.h"
 
-#include <VP-V/core/AnalysisLane.h>
+#include <VP-V/core/AnalysisLaneInternal.h>
 #include <VP-V/core/SkeletonAcquireLane.h>
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/FallbackStatus.h>
