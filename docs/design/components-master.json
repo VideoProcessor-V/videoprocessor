@@ -821,7 +821,10 @@
         "src/VP-V/modules/repair/temporal_detail/v2/TdV2Settings.h",
         "src/VP-V/modules/repair/temporal_detail/v2/TdV2SharedProducts.h",
         "src/VP-V/modules/repair/temporal_detail/host/TdHostConnection.h",
-        "src/VP-V/modules/repair/temporal_detail/host/TdHostConnection.cpp"
+        "src/VP-V/modules/repair/temporal_detail/host/TdHostConnection.cpp",
+        "src/VP-V/modules/repair/temporal_detail/host/TdHostPassSetup.inl",
+        "src/VP-V/modules/repair/temporal_detail/host/TdHostPassLuma.inl",
+        "src/VP-V/modules/repair/temporal_detail/host/TdHostPassChroma.inl"
       ],
       "components": {
         "files": {
