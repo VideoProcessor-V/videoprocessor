@@ -2196,6 +2196,7 @@ namespace SoakCommon
 		int loopFrameOrigin = 0;
 		uint64_t lastGpuSeq = 0;
 		size_t capturesRequested = 0;
+		std::string lastCaptureFailStatus;
 		const size_t completedCapturesBaseline = CountCompletedCapturesInLog();
 		size_t warmupLogMark = 0;
 		res.firstMainLoopSeq = seq + 1;
@@ -2413,6 +2414,7 @@ namespace SoakCommon
 						++capturesRequested;
 					else
 					{
+						bool accepted = false;
 						for (int retry = 0; retry < 15; ++retry)
 						{
 							PumpWindowMessages();
@@ -2420,9 +2422,12 @@ namespace SoakCommon
 							if (handle.renderer->RequestRenderedOutputCapture(capStatus))
 							{
 								++capturesRequested;
+								accepted = true;
 								break;
 							}
 						}
+						if (!accepted)
+							lastCaptureFailStatus = CStringA(capStatus).GetString();
 					}
 					const auto capWaitWall = std::chrono::steady_clock::now() - waitWallStart;
 					if (capWaitWall > std::chrono::milliseconds(4))
@@ -2565,8 +2570,20 @@ namespace SoakCommon
 		const size_t wantedCaptures = opt.captureAtFrames.size() + opt.subVsyncCapturePairAtFrames.size() * 2u;
 		if (wantedCaptures > 0)
 		{
-			Assert::AreEqual(wantedCaptures, capturesRequested,
-				WideOf(opt.name + ": failed to accept all requested rendered-output captures").c_str());
+			if (wantedCaptures != capturesRequested)
+			{
+				std::string tail;
+				{
+					std::lock_guard<std::mutex> lg(LogMutex());
+					tail = LogTail(LogLines(), 20);
+				}
+				Assert::AreEqual(wantedCaptures, capturesRequested,
+					WideOf(opt.name + ": failed to accept all requested rendered-output captures (lastStatus='" +
+						lastCaptureFailStatus + "', state=" +
+						std::to_string(handle.callback.state.load(std::memory_order_acquire)) +
+						", dropped=" + std::to_string(handle.renderer ? handle.renderer->DroppedFrameCount() : 0ULL) +
+						")\n" + tail).c_str());
+			}
 			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 			int extraNudge = 0;
 			while ((CountCompletedCapturesInLog() - completedCapturesBaseline) < wantedCaptures && std::chrono::steady_clock::now() < deadline)

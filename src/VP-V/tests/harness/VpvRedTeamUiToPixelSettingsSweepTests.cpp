@@ -3142,6 +3142,39 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 							std::to_string(leg.firstMainLoopSeq) + ", seqs:" + seqDiag + ")").c_str());
 				};
 
+				// Pre-warm TD v2 Mode::On (K=0, K>=1, motion atlas, reuse_luma chroma) shaders into
+				// VP_TEST_SHADER_CACHE_DIR before the timed 6-capture TD legs (matching Section 1 LiveDj-Prewarm
+				// and Section 5 LiveGs-Prewarm so a cold shader cache cannot stall capture acceptance on LiveTd-OnK1).
+				{
+					SoakLegOptions warmTd;
+					warmTd.name = "LiveTd-Prewarm";
+					warmTd.useSections = true;
+					warmTd.sections = MakeProbeSec(
+						"temporal_detail: on\ntd_limit_kappa: 1.0\ntd_lookahead_frames: 4\ntd_chroma_weights: reuse_luma\n",
+						"", "", "", "", "low_latency_path: off\ntarget_latency_ms: 150\n",
+						"frame_analysis_store: on\nresync_event: on\n", "analysis_lane: on\n");
+					warmTd.width = W; warmTd.height = H;
+					warmTd.windowWidth = W; warmTd.windowHeight = H;
+					warmTd.encoding = VideoFrameEncoding::P010;
+					warmTd.rateNum = 60; warmTd.rateDen = 1;
+					warmTd.framePeriodMs = 17;
+					warmTd.queueCapacity = 16;
+					warmTd.queueStartupPolicy = 3;
+					warmTd.queueSteadyPolicy = 5;
+					warmTd.queueDelayBudgetMs = 120;
+					warmTd.totalFrames = 16;
+					warmTd.warmupFrames = 16;
+					warmTd.onFrame = [&](int f, SoakRendererHandle&, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+						const std::vector<BYTE>& src = ((f % 2) == 0) ? peakP010 : valleyP010;
+						std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
+						return FrameAction{};
+					};
+					const SoakLegResult warmTdLeg = RunSoakLeg(warmTd, {}, env.nvMon, env.cfgPath);
+					Assert::IsTrue(warmTdLeg.created, SweepWide("LiveTd-Prewarm failed to open: " + warmTdLeg.errorDetail).c_str());
+					Assert::AreEqual(0, warmTdLeg.logErrorsOrNans,
+						SweepWide("LiveTd-Prewarm unexpected renderer error/NaN: " + warmTdLeg.errorDetail).c_str());
+				}
+
 				CapturedImage10 vOff, vShadow, vK1, vK3;
 				std::string stOff, stShadow, stK1, stK3;
 				runLiveTd("LiveTd-Off", "off", "1.0", vOff, stOff);
