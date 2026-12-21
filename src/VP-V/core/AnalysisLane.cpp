@@ -551,6 +551,7 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
     if (!st->table->LaneAncestors(id, seq, scratch, pins, /*countWaits*/ false)) {
         // C5-SKREDS: the missing ahead CPU lane inputs are made first (their own claims), then the pins are tried once more.
         bool madeInput = false;
+        bool anyInputForbidsOwner = false;
         if (depth < kAheadInputDepth) {
             for (size_t k = 0; k < n.inputCount; ++k) {
                 const InputRef& in = n.inputs[k];
@@ -566,12 +567,14 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
                     out.why = "a lane worker is making an input";
                     return out;
                 }
+                if (ir.kind == AheadRun::Declined && !ir.ownerMayFill)
+                    anyInputForbidsOwner = true;
                 madeInput = madeInput || ir.kind == AheadRun::Ran;
             }
         }
         if (!madeInput || !st->table->LaneAncestors(id, seq, scratch, pins, /*countWaits*/ false)) {
             out.why = "an input is not published yet";
-            out.ownerMayFill = true;
+            out.ownerMayFill = !anyInputForbidsOwner;
             return out;
         }
     }
@@ -928,14 +931,16 @@ bool AnalysisLane::ComputeCpuOwnerForm(ProductId id, uint64_t seq, uint8_t* dst,
         VPV_COMPUTE_ONCE_AT(("lane:" + std::to_string(int(id))).c_str(), seq, ::ComputeOnce::Variant(0));   // compute-once: the Acquire CPU owner form (recorded only when computed)
     if (!isIndOk())
         return false;
+    bool storedInCarried = false;
     if (ok && stampCacheable && !anyInputMissing) {
         const VpIndicator::Stamp afterStamp = ind_->StampOf(seq);
         if (isIndOk() && !RegulatorDropped(id) && !SlotBlocksCarriedWrite(set, seq)
             && VpIndicator::SameFor(liveStamp, afterStamp, carryMask)) {
             carried_->Put(id, seq, std::make_shared<const std::vector<uint8_t>>(dst, dst + n), liveStamp, carryMask);
+            storedInCarried = true;
         }
     }
-    ownerFormSucceeded = ok;
+    ownerFormSucceeded = storedInCarried;
     return ok;
 }
 
@@ -2214,6 +2219,11 @@ void AnalysisLane::SeedCarriedCpuFrom(const AnalysisLane& prev, uint64_t fromSeq
         return;
     if (oldSt->indicator != ind_)
         return;
+
+    if (oldSt->ring && newSt->ring) {
+        newSt->ring->CopyFrom(*oldSt->ring);
+        NotifyNewest(*newSt);
+    }
 
     std::vector<std::pair<std::pair<ProductId, uint64_t>, CarriedCpuEntry>> entries;
     if (prev.carried_)
