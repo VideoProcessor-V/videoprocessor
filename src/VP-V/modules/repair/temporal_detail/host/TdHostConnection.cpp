@@ -967,7 +967,7 @@ namespace TdV2
 			VpRebase::OwnerFills::HasPublishedRebasedPlane(seq, 0, srcY, w, h, effHost))
 			? VpRebase::OwnerFills::RebasedStage()
 			: uint8_t(0);
-		// Use RegionEvidence::BlockSizeFor(h) / 16.0 (matching SkeletonModule / VpDebander: {0.5, 1.0, 2.0, 4.0})
+		// Use RegionEvidence::BlockSizeFor(h) / 16.0 (matching SkeletonModule / LaneGpuGrainKernel: {0.5, 1.0, 2.0, 4.0})
 		// so splitScale is always GrainSplit::Gpu::ScaleRepresentable across 360p/480p/576p/720p/1080p/1440p/2160p.
 		const double splitScale = static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0;
 		const int expectedB = GrainSplit::Gpu::BlockFor(splitScale);

@@ -258,6 +258,7 @@ void VpvHostAccess::OnQueueFlush(
 	rs.m_dequeuedRenderStartQpc = 0;
 	rs.m_dequeuedMeasuredRateHz = 0.0;
 	rs.m_startupSlackOverrideCount.store(0u, std::memory_order_relaxed);
+	rs.m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
 	const uint32_t clearedTestRepeats = rs.m_testInjectCadenceRepeats.exchange(0u, std::memory_order_acq_rel);
 	if (clearedTestRepeats > 0u)
 	{
@@ -306,6 +307,8 @@ void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFram
 	if (originalPathway)
 		return;
 	RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (rs)
+		rs->m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
 	const std::shared_ptr<ImplState> sHold = rs ? rs->FindImplShared() : std::shared_ptr<ImplState>();
 	ImplState* const s = sHold.get();
 	if (!s)
@@ -801,6 +804,8 @@ void VpvHostAccess::OnConvertedPublished(
 	if (originalPathway)
 		return;
 	RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (rs)
+		rs->m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
 	const std::shared_ptr<ImplState> sHold = rs ? rs->FindImplShared() : std::shared_ptr<ImplState>();
 	ImplState* const s = sHold.get();
 	if (!s)
@@ -1695,6 +1700,7 @@ void VpvHostAccess::OnFrameDequeued(
 	// TryResolveQueueTarget. WaitForDequeueLocked's initial stamp remains the fallback when s == nullptr.
 	{
 		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
+		rs.m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
 		if (rs.m_dequeuedRenderInFlight)
 		{
 			rs.m_dequeuedRenderStartQpc = PerformanceCounterNow();
@@ -2055,6 +2061,7 @@ bool VpvHostAccess::WaitForDequeueLocked(
 	rs.m_dequeuedRenderInFlight = false;
 	rs.m_dequeuedRenderStartQpc = 0;
 	rs.m_dequeuedMeasuredRateHz = 0.0;
+	rs.m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
 	static_cast<void>(alreadyReady);
 	// RC4: honour HoldTicksUntilDueLocked() / FileHeadTicksUntilDueLocked() on both the preview
 	// site (even when alreadyReady == true) and the dequeue site so delay-budget holds apply cleanly.
@@ -2161,6 +2168,7 @@ bool VpvHostAccess::WaitForDequeueLocked(
 	rs.m_dequeuedRenderInFlight = true;
 	rs.m_dequeuedRenderStartQpc = PerformanceCounterNow();
 	rs.m_dequeuedMeasuredRateHz = r.m_measuredFrameRate.load(std::memory_order_relaxed);
+	rs.m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
 	return false;
 }
 
@@ -2186,13 +2194,25 @@ bool VpvHostAccess::TryResolveQueueTarget(
 	// 1 real arriving frame leaves size == out + 1 with non-repeat front()). Genuine multi-frame
 	// backlogs (size > out + 1) still trim normally.
 	const RendererState* const rs = VpvHostStore::FindRenderer(&r);
+	// Consume the one-shot RenderLoop post-render arm unconditionally on the RenderLoop thread
+	// (regardless of which branch executes) so it can never leak into CanRetireBefore on the next iteration.
+	bool isPostRenderBacklogCheck = false;
+	if (rs && rs->m_postRenderBacklogCheckArmed.load(std::memory_order_acquire) &&
+		rs->m_postRenderBacklogThreadId.load(std::memory_order_relaxed) == ::GetCurrentThreadId())
+	{
+		rs->m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
+		isPostRenderBacklogCheck =
+			(rs->m_postRenderBacklogGeneration.load(std::memory_order_relaxed) == r.m_queueGeneration);
+	}
 	if (((!r.m_frameQueue.empty() && r.m_frameQueue.front().cadenceRepeat) ||
 		 (rs && rs->m_dequeuedCadenceRepeatInFlight)) &&
 		r.m_frameQueue.size() == out + 1)
 	{
 		++out;
 	}
-	else if (rs && rs->m_dequeuedRenderInFlight &&
+	else if (isPostRenderBacklogCheck && rs && rs->m_dequeuedRenderInFlight &&
+		!rs->m_lowLatencyQueue.load(std::memory_order_acquire) &&
+		!rs->m_postRenderBacklogLowLatency.load(std::memory_order_relaxed) &&
 		!r.m_frameQueue.empty() && r.m_frameQueue.size() > out)
 	{
 		// Derive max allowed phase-excursion slack from AlphaQueuePolicy's healthy band plus the
@@ -2212,17 +2232,19 @@ bool VpvHostAccess::TryResolveQueueTarget(
 			rs->m_dequeuedMeasuredRateHz <= 0.0);
 		if ((qSize - out) <= maxStartupSlack && (queueFixes || preMeasured))
 		{
-			// On VP-V with queue_timing_fixes enabled, evaluate VP-V's own VpQueueRules::ShouldRecoverBacklog
-			// (staleBeyondTarget=true: age measured beyond the intentional target*T wait, keeping render-stall
-			// >= 2*T and >maxStartupSlack overflow drops fully armed) using measured rate or nominal displayMode
-			// rate before 5s publish. With queue_timing_fixes off, preserve the pre-5s nominal-rate guard only.
+			// On VP-V (non-low-latency) with queue_timing_fixes enabled, evaluate VP-V's own
+			// VpQueueRules::ShouldRecoverBacklog (staleBeyondTarget=true: age measured beyond the
+			// intentional target*T wait, keeping render-stall >= 2*T and >maxStartupSlack overflow drops
+			// fully armed) using measured rate or nominal displayMode rate before 5s publish.
+			// With queue_timing_fixes off, preserve the pre-5s nominal-rate guard only.
 			const auto& front = r.m_frameQueue.front();
 			const double nominalHz = (front.state && front.state->displayMode)
 				? front.state->displayMode->RefreshRateHz()
 				: 0.0;
 			const double evalHz = (measuredHz > 0.0) ? measuredHz : nominalHz;
 			const bool rateEligible = queueFixes
-				? (evalHz >= DisplayRefreshBounds::kMinimumHz)
+				? (evalHz >= DisplayRefreshBounds::kMinimumHz &&
+					evalHz <= DisplayRefreshBounds::kMaximumHz)
 				: (preMeasured && nominalHz >= DisplayRefreshBounds::kMinimumHz &&
 					nominalHz < AlphaQueuePolicy::DEFAULT_FRAME_RATE_HZ);
 			if (rateEligible)

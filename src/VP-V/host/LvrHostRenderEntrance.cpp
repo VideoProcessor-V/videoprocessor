@@ -1273,6 +1273,11 @@ void VpvHostAccess::OnEntrance(
 		*static_cast<const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>*>(
 			convertedPayloadPtr);
 	ImplState& s = VpvHostStore::ImplOf(h);
+	if (s.ownerRenderer)
+	{
+		if (RendererState* rs = VpvHostStore::FindRenderer(s.ownerRenderer))
+			rs->m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
+	}
 	VpvLvrHelpers::ConsumePendingVpvSettingsLocked(s);
 	if (s.pipelineSlots.OriginalPathway())
 		return DrainOriginalPathwayRenderThreadIfPending(h);
@@ -1628,5 +1633,27 @@ void VpvHostAccess::AfterPresent(
 	// Reload display calibration LUT strictly after RenderLocked and dejudder extras have finished
 	// using baseTarget.lut, target.lut, and calibrationHost.Stage().Lut() (prevents mid-frame UAF).
 	s.MaybeReloadDisplayLut();
+	// Arm one-shot render-thread post-render backlog check ONLY after all in-present PrefillTargetLocked()
+	// helpers (including dejudder extras' nextFrameArrived) have finished, so strictly the post-render
+	// ShouldRecoverBacklog callsite (LibplaceboVideoRenderer.cpp:27385) observes the VP-V slack guard.
+	if (s.ownerRenderer)
+	{
+		if (RendererState* rs = VpvHostStore::FindRenderer(s.ownerRenderer))
+		{
+			if (rendered)
+			{
+				const bool lowLatency =
+					rs->m_lowLatencyQueue.load(std::memory_order_acquire) || s.EffectiveLowLatency();
+				rs->m_postRenderBacklogLowLatency.store(lowLatency, std::memory_order_relaxed);
+				rs->m_postRenderBacklogGeneration.store(frameGeneration, std::memory_order_relaxed);
+				rs->m_postRenderBacklogThreadId.store(::GetCurrentThreadId(), std::memory_order_relaxed);
+				rs->m_postRenderBacklogCheckArmed.store(true, std::memory_order_release);
+			}
+			else
+			{
+				rs->m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
+			}
+		}
+	}
 }
 

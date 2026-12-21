@@ -16,6 +16,7 @@
 #include <VP-V/modules/drive/led_measure/NativeCopyReadback.h>
 #include <VP-V/modules/input/source_analysis/events/shared/CutFadeJudge.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
+#include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectFallbacks.h>
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectSettings.h>
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectSharedCamera.h>
@@ -2998,7 +2999,9 @@ namespace FastObjects
 				bool p10cOk = true;
 				const int expCw = cpuIn.width;
 				const int expCh = cpuIn.height;
-				const double splitScale = (expCh > 0) ? (static_cast<double>(expCh) / 1080.0) : 1.0;
+				const double splitScale = (expCh > 0)
+					? (static_cast<double>(RegionEvidence::BlockSizeFor(expCh)) / 16.0)
+					: 1.0;
 				const VpSkeleton::VariantKey cbKey = GrainSplit::Gpu::ChromaVariantFor(1, expCw, expCh, splitScale, cfg.lumaBitDepth);
 				const VpSkeleton::VariantKey crKey = GrainSplit::Gpu::ChromaVariantFor(2, expCw, expCh, splitScale, cfg.lumaBitDepth);
 				for (int k = 0; k < 3; ++k)

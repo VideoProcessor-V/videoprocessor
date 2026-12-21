@@ -1572,6 +1572,14 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	int64_t m_dequeuedRenderStartQpc = 0;
 	double m_dequeuedMeasuredRateHz = 0.0;
 	mutable std::atomic<uint64_t> m_startupSlackOverrideCount{ 0 };
+	// One-shot render-thread-scoped arm for Bill's post-render ShouldRecoverBacklog PrefillTargetLocked()
+	// call (LibplaceboVideoRenderer.cpp:27385). Armed exclusively at the end of AfterPresent when
+	// rendered==true and consumed strictly once on the same RenderLoop thread inside TryResolveQueueTarget,
+	// keeping TimelineQueueSteering, CanRetireBefore, ConversionLoop, and previewBacklog completely untouched.
+	mutable std::atomic<bool> m_postRenderBacklogCheckArmed{ false };
+	std::atomic<uint64_t> m_postRenderBacklogGeneration{ 0 };
+	std::atomic<uint32_t> m_postRenderBacklogThreadId{ 0 };
+	std::atomic<bool> m_postRenderBacklogLowLatency{ false };
 	// Deferred restart-path state captured by OnApplyApplicationState when (rendererRestartRequired && implReady)
 	// and consumed on the subsequent AfterBuild so in-instance Stop()->Build()->Start() applies the new pathway cleanly.
 	struct DeferredRestartState
