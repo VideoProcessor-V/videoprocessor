@@ -488,9 +488,11 @@ public:
     // Render thread.
     using PublishedLookup = std::function<bool(ProductId, uint64_t, uint8_t*, size_t)>;
     using SealComputedSink = std::function<void(ProductId)>;
+    using WorkerAdoptedSink = std::function<void(ProductId)>;
     using InputResolver = std::function<const uint8_t*(ProductId, uint64_t, size_t)>;
     void SetPublishedLookup(PublishedLookup f) { publishedLookup_ = std::move(f); }
     void SetSealComputedSink(SealComputedSink f) { sealComputedSink_ = std::move(f); }
+    void SetWorkerAdoptedSink(WorkerAdoptedSink f) { workerAdoptedSink_ = std::move(f); }
     uint64_t SealReusedPublished() const { return sealReusedPublished_; }
     std::vector<ProductId> CpuLiveProducts() const;
     bool HasGpuDispatcher() const { return dispatcher_ != nullptr; }
@@ -897,6 +899,7 @@ private:
     std::map<ProductId, CpuLiveCompute> cpuLive_;
     PublishedLookup publishedLookup_;      // B1: the seal copies an Acquire-published default-variant CPU form (render thread)
     SealComputedSink sealComputedSink_;    // B1: notifies the memo ONLY when the seal actually computes via RunCpuLive
+    WorkerAdoptedSink workerAdoptedSink_;  // C5-SKREDS: notifies the memo AFTER cpuChunkMutex unlock when carriedAdopt_ hits
     uint64_t aheadMadeByRender_ = 0;
     uint64_t aheadClaimedByWorker_ = 0;
     uint64_t aheadAlreadyMade_ = 0;

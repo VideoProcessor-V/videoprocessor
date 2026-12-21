@@ -245,6 +245,7 @@ inline void BindLaneToMemo(AnalysisLane& lane, SkeletonMemo& memo, LaneGpuHandle
         m->NoteWorkerAdopted(id);
         return true;
     });
+    lane.SetWorkerAdoptedSink([m](ProductId id) { m->NoteWorkerAdopted(id); });
     lane.SetPublishedLookup([m](ProductId id, uint64_t seq, uint8_t* dst, size_t n) {
         if (m->CopyPublished(id, seq, dst, n)) {
             m->NoteSealReused(id);
@@ -262,6 +263,7 @@ inline bool UnbindLaneFromMemo(AnalysisLane& lane, SkeletonMemo& memo)
     lane.SetSealComputedSink(AnalysisLane::SealComputedSink());
     lane.SetAheadSinks(nullptr, nullptr);
     lane.SetWorkerAdopt(AnalysisLane::WorkerAdopt());
+    lane.SetWorkerAdoptedSink(AnalysisLane::WorkerAdoptedSink());
     const bool unbound = memo.UnbindLane(&lane);
     if (unbound)
         memo.SetGpuDispatcherPresent(memo.HasGpuDevice());

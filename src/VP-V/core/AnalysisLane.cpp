@@ -2695,13 +2695,15 @@ std::shared_ptr<LaneState> AnalysisLane::BuildState(const Registry& reg, const s
             return true;
         return carried && carried->CopyTo(id, seq, dst, n, ind);
     });
-    st->runner->SetCarriedAdopt([sp, carried, this](ProductId id, uint64_t seq, uint8_t* dst, size_t n) {
+    st->runner->SetCarriedAdopt([sp, carried](ProductId id, uint64_t seq, uint8_t* dst, size_t n) {
         const VpIndicator::Indicator* ind = sp->indHold ? sp->indHold.get() : sp->indicator;
-        if (ind != nullptr && ind->HandedOver())
+        if (!carried || (ind != nullptr && ind->HandedOver()))
             return false;
-        if (workerAdopt_ && workerAdopt_(id, seq, dst, n))
-            return true;
-        return carried && carried->CopyTo(id, seq, dst, n, ind);
+        return carried->CopyTo(id, seq, dst, n, ind);
+    });
+    st->runner->SetCarriedAdoptedSink([this](ProductId id) {
+        if (workerAdoptedSink_)
+            workerAdoptedSink_(id);
     });
     for (ILaneProducer* p : producers_)
         st->runner->Register(p);
@@ -2971,11 +2973,11 @@ bool AnalysisLane::LiveFillOf(LaneState& st, const Node& n, uint64_t seq, int li
             ++sealReusedPublished_;
             ok = true;
         } else {
-            if (mayReusePreSeal && indValid && !rebuildPending_ && sealComputedSink_)
-                sealComputedSink_(n.id);
             const ::ComputeOnce::FrameScope frameScope(static_cast<int64_t>(seq), "lane", static_cast<int64_t>(n.id));
             ok = RunCpuLive(st, n, seq, missing, dst, bytes, InputResolver());
             if (ok) {
+                if (mayReusePreSeal && indValid && !rebuildPending_ && sealComputedSink_)
+                    sealComputedSink_(n.id);
                 VPV_COMPUTE_ONCE_AT(("lane:" + std::to_string(int(n.id))).c_str(), seq, ::ComputeOnce::Variant(0));   // compute-once: the seal live compute (recorded only when computed)
                 // Bug 4A (A2 hidden U3 copy fix): retain live-filled CPU bytes in carried_ so off-thread readers
                 // (e.g. MotionAhead::Producer across a backlog flush after the 2-slot Live pool recycles) hit CarriedCpu

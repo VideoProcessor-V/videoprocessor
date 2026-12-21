@@ -1197,8 +1197,11 @@ namespace TdV2
 			}
 			// Fallback to native P2 NVOF FlowOf when matcher FieldOf is absent (e.g. optical_flow: on
 			// with dejudder/interpolation/CameraFit off: VectorDemand sets d.producer=true, d.estimate=false).
-			// FlowView lease is valid only until the next FlowOf call, so prev is resampled before querying next.
+			// FlowView metrics are in native source pixels (not rebased w x h), and the lease is valid only
+			// until the next FlowOf call, so prev is resampled before querying next.
 			constexpr int kTdMotionCellPx = 16;
+			const int flowSrcW = (rebased && lastSourceW_ > 0) ? lastSourceW_ : w;
+			const int flowSrcH = (rebased && lastSourceH_ > 0) ? lastSourceH_ : h;
 			if (!hasPrevMotion)
 			{
 				VpMotion::FlowView flowPrev;
@@ -1210,12 +1213,12 @@ namespace TdV2
 					bool usedFwdInvert = false;
 					bool okFlow = VpMotion::ResampleFlowViewToRgbaField(
 						flowPrev, /*backward=*/true, VpMotion::kDefaultFlowTrustToleranceEnginePx,
-						w, h, kTdMotionCellPx, rgba, cw, ch);
+						flowSrcW, flowSrcH, kTdMotionCellPx, rgba, cw, ch);
 					if (!okFlow)
 					{
 						okFlow = VpMotion::ResampleFlowViewToRgbaField(
 							flowPrev, /*backward=*/false, VpMotion::kDefaultFlowTrustToleranceEnginePx,
-							w, h, kTdMotionCellPx, rgba, cw, ch);
+							flowSrcW, flowSrcH, kTdMotionCellPx, rgba, cw, ch);
 						usedFwdInvert = okFlow;
 					}
 					if (okFlow)
@@ -1241,7 +1244,7 @@ namespace TdV2
 					int cw = 0, ch = 0;
 					if (VpMotion::ResampleFlowViewToRgbaField(
 						flowNext, /*backward=*/false, VpMotion::kDefaultFlowTrustToleranceEnginePx,
-						w, h, kTdMotionCellPx, rgba, cw, ch))
+						flowSrcW, flowSrcH, kTdMotionCellPx, rgba, cw, ch))
 					{
 						pl_tex flowNextTex = gpu_->UploadFlowRgbaField(gpu, fmtRGBA32, gpu_->nextCpuVecTex, cw, ch, rgba);
 						if (flowNextTex != nullptr)

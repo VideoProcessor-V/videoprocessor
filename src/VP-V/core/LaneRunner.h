@@ -132,6 +132,8 @@ public:
     void SetAdopt(std::function<bool(ProductId, uint64_t, uint8_t*, size_t)> f) { adopt_ = std::move(f); }
     // Leaf-lock-only variant invoked under cpuChunkMutex (must ONLY read CarriedCpuCache, never SkeletonMemo).
     void SetCarriedAdopt(std::function<bool(ProductId, uint64_t, uint8_t*, size_t)> f) { carriedAdopt_ = std::move(f); }
+    // Invoked on the worker thread STRICTLY AFTER unlocking cpuChunkMutex when carriedAdopt_ succeeded.
+    void SetCarriedAdoptedSink(std::function<void(ProductId)> f) { carriedAdoptedSink_ = std::move(f); }
     void SetReadsSource(ProductId id, bool reads)
     {
         if (State* st = StateOf(id))
@@ -710,6 +712,7 @@ private:
         }
 
         SourceFrameView droppedSrc;   // declared BEFORE cpuChunkMutex: destroyed AFTER unlock (lock-order invariant)
+        bool adoptedCarriedOwnerForm = false;
         auto enterWritingAndBegin = [&]() -> bool {
             if (st.node->backend == Backend::Cpu && HasOwnerFormActiveLocked(st, st.seq)) {
                 st.pins.Unpin();
@@ -742,6 +745,7 @@ private:
                         st.counters.workerAdopted.fetch_add(1, std::memory_order_relaxed);
                         st.activeSeq.store(st.seq, std::memory_order_release);
                         st.phase.store(Phase::Completing, std::memory_order_release);
+                        adoptedCarriedOwnerForm = true;
                         return true;
                     }
                     st.phase.store(Phase::Abandoning, std::memory_order_release);
@@ -770,11 +774,17 @@ private:
             return true;
         };
 
+        bool entered = false;
         if (st.node->backend == Backend::Cpu || st.node->backend == Backend::Ofa) {
             std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
-            return enterWritingAndBegin();
+            entered = enterWritingAndBegin();
+        } else {
+            entered = enterWritingAndBegin();
         }
-        return enterWritingAndBegin();
+        // Notify SkeletonMemo strictly AFTER unlocking cpuChunkMutex (preserves stepMutex -> SkeletonMemo::mutex_ -> cpuChunkMutex).
+        if (adoptedCarriedOwnerForm && carriedAdoptedSink_)
+            carriedAdoptedSink_(st.node->id);
+        return entered;
     }
 
     StepOutcome RunJobLocked(State& st, uint32_t budgetUs, bool completeOnDone, SourceFrameView* droppedOut)
@@ -915,6 +925,7 @@ private:
     std::function<void(ProductId)> workerReusedSink_;
     std::function<bool(ProductId, uint64_t, uint8_t*, size_t)> adopt_;
     std::function<bool(ProductId, uint64_t, uint8_t*, size_t)> carriedAdopt_;
+    std::function<void(ProductId)> carriedAdoptedSink_;
     std::atomic<uint64_t> arrived_{ 0 };
     std::atomic<uint64_t> skipBefore_{ 0 };
     std::atomic<uint64_t> lateSkipBefore_{ 0 };   // B3 X1: SetLateSkipBefore (lowered by each node's sealLag)
