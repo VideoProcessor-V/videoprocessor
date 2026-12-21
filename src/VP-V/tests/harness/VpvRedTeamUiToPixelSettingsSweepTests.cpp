@@ -3148,16 +3148,27 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.warmupFrames = 6;
 					// Capture window across frames 14..19 at matched 60 Hz pacing so we match a dequeued valley frame (odd mainIdx):
 					opt.captureAtFrames = { 14, 15, 16, 17, 18, 19 };
-					opt.onFrame = [&](int f, SoakRendererHandle&, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+					std::string liveMidTdStatus;
+					opt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 						// Alternating independent GOP anchor peaks (peakA / peakB on even frames) and damaged valley (odd):
 						const std::vector<BYTE>& src = tdFrameFor(f);
 						std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
+						if (f >= 15 && f <= 20 && h.extension != nullptr)
+						{
+							CString st;
+							if (VpvCalls::GetModuleStatus(h.extension, "vp", st) && !st.IsEmpty())
+							{
+								const auto vpMid = VpStatusText::ReadRendererModule<char>(std::string(CStringA(st).GetString()));
+								if (vpMid.temporalDetail.text.find("chroma=") != std::string::npos)
+									liveMidTdStatus = vpMid.temporalDetail.text;
+							}
+						}
 						return FrameAction{};
 					};
 					const SoakLegResult leg = RunSoakLeg(opt, {}, env.nvMon, env.cfgPath);
 					AssertLiveSweepLegClean(tag, leg, opt.captureAtFrames.size());
 					const auto vp = VpStatusText::ReadRendererModule<char>(leg.vpModuleStatus);
-					outTdStatus = vp.temporalDetail.text;
+					outTdStatus = !liveMidTdStatus.empty() ? liveMidTdStatus : vp.temporalDetail.text;
 
 					bool foundValley = false;
 					std::string seqDiag;

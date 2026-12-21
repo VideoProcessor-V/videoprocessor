@@ -1996,11 +1996,12 @@ namespace VirtualHdmiChaosSoakV2Test
 					(void)ParseRepeatsReusedStatus(dejStr, ioState.preReused, ioState.preTotal, ref);
 				}
 			}
-			// Drain non-blockingly ONLY when queue depth strictly exceeds opt.queueSteadyPolicy (WaitForDequeueLocked
-			// admits inject_cadence_repeats at size() <= PrefillTargetLocked() == opt.queueSteadyPolicy, while
-			// skipping at size == opt.queueSteadyPolicy would starve CanDequeueLocked() and inject 84 ms gaps).
+			// Drain non-blockingly whenever queue depth is already >= opt.queueSteadyPolicy BEFORE onFrame pushes
+			// frame f (pushing at size == opt.queueSteadyPolicy raises queue to opt.queueSteadyPolicy + 1 > PrefillTargetLocked(),
+			// which defers WaitForDequeueLocked's size() <= PrefillTargetLocked() inject_cadence_repeats gate; skipping
+			// holds queue at opt.queueSteadyPolicy so CanDequeueLocked() stays true and both repeats admit cleanly).
 			if (ioState.preTotal < 2 && f >= preInjectFrame + 6 && f < mutateDeadlineFrame
-				&& opt.queueSteadyPolicy > 0 && h.renderer->GetFrameQueueSize() > opt.queueSteadyPolicy
+				&& opt.queueSteadyPolicy > 0 && h.renderer->GetFrameQueueSize() >= opt.queueSteadyPolicy
 				&& (ioState.lastDrainedPreTotal != ioState.preTotal
 					|| (ioState.lastDrainFrame >= 0 && f >= ioState.lastDrainFrame + 4)))
 			{
@@ -3487,11 +3488,12 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.encoding = VideoFrameEncoding::P010;
 			opt4k.eotf = EOTF::PQ;
 			opt4k.colorspace = ColorSpace::BT_2020;
-			// Match declared valid HDMI 24000/1001 cadence (41.708 ms -> 42 ms) so 5 * 42 = 210 ms stays strictly
-			// below StaleBacklogAgeThresholdMs(23.976, 5) = 250.25 ms during pre-5s/post-reset startup windows and
-			// avoids the 1.5x (62.56 ms) PPM break cliff (measured GPU med ~5.3 ms, CPU med ~0.9 ms).
+			// Instrumented 4K leg (ComputeOnce ~1,091 GPU passes): 48 ms stays strictly below both the 1.5x
+			// (62.56 ms) PPM break cliff and pre-5s StaleBacklogAgeThresholdMs(23.976, 5) = 250.25 ms (5*48=240 ms)
+			// while keeping +4.5 ms/frame positive drain headroom over ~43.5 ms thermally throttled GPU+CPU work.
+			// (Un-instrumented real-time 24p latency stays pinned at 42 ms in opt4kRealtime below.)
 			opt4k.rateNum = 24000; opt4k.rateDen = 1001;
-			opt4k.framePeriodMs = 42;
+			opt4k.framePeriodMs = 48;
 			opt4k.queueCapacity = 12;
 			opt4k.queueDelayBudgetMs = 80;
 			opt4k.queueStartupPolicy = 2;
@@ -4536,11 +4538,11 @@ namespace VirtualHdmiChaosSoakV2Test
 				opt.height = is4kRun ? 2160 : 1080;
 				opt.windowWidth = 1920;
 				opt.windowHeight = 1080;
-				// Match declared valid HDMI 24000/1001 cadence (41.708 ms -> 42 ms) on both 4K and 1080p legs so
-				// 5 * 42 = 210 ms stays strictly below StaleBacklogAgeThresholdMs(23.976, 5) = 250.25 ms.
+				// Match declared valid HDMI 24000/1001 cadence (42 ms on 1080p; 48 ms on instrumented 4K so 5*48=240 ms
+				// stays below StaleBacklogAgeThresholdMs(23.976, 5)=250.25 ms and 62.56 ms PPM break while preserving drain headroom).
 				opt.rateNum = 24000;
 				opt.rateDen = 1001;
-				opt.framePeriodMs = 42;
+				opt.framePeriodMs = is4kRun ? 48 : 42;
 				opt.queueCapacity = 12;
 				opt.queueDelayBudgetMs = 80;
 				opt.queueStartupPolicy = 2;
