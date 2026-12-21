@@ -5033,6 +5033,12 @@ namespace Vpv
 			const std::shared_ptr<HostRecord> rec = records_.Find(f.host);
 			if (const std::shared_ptr<MemoHost> mhq = rec ? std::atomic_load(&rec->memo) : nullptr)
 			{
+				const bool isDiscontinuity = (f.kind != RE::QueueEvent::Drop && f.kind != RE::QueueEvent::BacklogFlush);
+				const std::shared_ptr<HostState> hst = isDiscontinuity ? std::atomic_load(&rec->lane) : std::shared_ptr<HostState>();
+				// Bracket BumpEpoch + bundle/pendingCarryBundle clears inside [queueDiscontinuityGen++, queueDiscontinuityDone++]
+				// so neither StopBundle nor Begin can ever observe the bumped memo Epoch() while gen == done.
+				if (hst)
+					hst->queueDiscontinuityGen.fetch_add(1u, std::memory_order_acq_rel);
 				using IC = VpSkeleton::SkeletonMemo::InvalidateCause;
 				switch (f.kind)
 				{
@@ -5057,14 +5063,13 @@ namespace Vpv
 				}
 				// P13 source ring: the epoch AT the fact (any thread), so the next Feed flushes the ring even before the next Begin's
 				// window publish. Not the board: it has one writer (Begin).
-				if (f.kind != RE::QueueEvent::Drop && f.kind != RE::QueueEvent::BacklogFlush)
+				if (isDiscontinuity)
 				{
 					// POD1-H3: clear monotonic presented tracking on discontinuity/epoch bump so restarts never collapse QueueWindow.
 					mhq->lastPresentedSeq.store(0, std::memory_order_release);
 					mhq->resetPresentLag.store(true, std::memory_order_release);
-					if (const std::shared_ptr<HostState> hst = std::atomic_load(&rec->lane))
+					if (hst)
 					{
-						hst->queueDiscontinuityGen.fetch_add(1u, std::memory_order_acq_rel);
 						std::atomic_thread_fence(std::memory_order_seq_cst);   // Dekker ordering against Begin's atomic_store(bundle) -> Epoch() and StopBundle -> queueDiscontinuityGen
 						if (const std::shared_ptr<Bundle> qb = std::atomic_load(&hst->bundle))
 							qb->lane.ClearCarried();
