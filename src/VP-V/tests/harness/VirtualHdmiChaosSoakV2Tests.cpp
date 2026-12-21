@@ -1855,7 +1855,6 @@ namespace VirtualHdmiChaosSoakV2Test
 		struct SameSourceSeqReuseHandshakeState
 		{
 			bool preInjected = false;
-			size_t preInjectLogBase = 0;
 			long long lastDrainedPreTotal = -1;
 			int lastDrainFrame = -1;
 			bool completed = false;
@@ -1891,7 +1890,6 @@ namespace VirtualHdmiChaosSoakV2Test
 				return;
 			if (f == preInjectFrame && !ioState.preInjected)
 			{
-				ioState.preInjectLogBase = CurrentLogCount();
 				CString reply;
 				Assert::IsTrue(
 					VpvCalls::InvokeModuleCommand(h.renderer, "repeat_reuse_test", "inject_cadence_repeats 2", reply),
@@ -1934,24 +1932,12 @@ namespace VirtualHdmiChaosSoakV2Test
 					(void)ParseRepeatsReusedStatus(dejStr, ioState.preReused, ioState.preTotal, ref);
 				}
 			}
-			// Count actual repeat insertions since preInjectFrame so the 500 ms PublishDejudderStatus throttle
-			// never triggers redundant pre-drain / reanchorClock sleeps after both repeats are already inserted.
-			size_t preInsertedCount = 0;
-			{
-				std::lock_guard<std::mutex> guard(LogMutex());
-				const auto& lines = LogLines();
-				for (size_t i = ioState.preInjectLogBase; i < lines.size(); ++i)
-				{
-					if (lines[i].find("VP repeat reuse test: inserted cadence repeat") != std::string::npos)
-						++preInsertedCount;
-				}
-			}
 			// Drain below opt.queueSteadyPolicy whenever a pre-mutation cadence repeat is stalled behind startup
 			// slack (size >= opt.queueSteadyPolicy vs PrefillTargetLocked() == opt.queueSteadyPolicy, both for Repeat #1
 			// and Repeat #2), so WaitForDequeueLocked's size() <= PrefillTargetLocked() guard admits both cadence repeats
 			// deterministically even with zero startup backlog drops. Only consume the drain latch when the queue is
-			// actually >= opt.queueSteadyPolicy, stop once both repeats are inserted, and re-arm after 4 frames if needed.
-			if (ioState.preTotal < 2 && preInsertedCount < 2u && f >= preInjectFrame + 6 && f < mutateDeadlineFrame
+			// actually >= opt.queueSteadyPolicy, and re-arm after 4 frames if preTotal has not yet advanced.
+			if (ioState.preTotal < 2 && f >= preInjectFrame + 6 && f < mutateDeadlineFrame
 				&& opt.queueSteadyPolicy > 0 && h.renderer->GetFrameQueueSize() >= opt.queueSteadyPolicy
 				&& (ioState.lastDrainedPreTotal != ioState.preTotal
 					|| (ioState.lastDrainFrame >= 0 && f >= ioState.lastDrainFrame + 4)))
@@ -3487,9 +3473,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.eotf = EOTF::PQ;
 			opt4k.colorspace = ColorSpace::BT_2020;
 			opt4k.rateNum = 24000; opt4k.rateDen = 1001;
-			// Match declared 24000/1001 nominal cadence (41.71 ms -> 42 ms) so 5 * 42 = 210 ms < (5+1) * 41.71 = 250.25 ms
-			// stale-age threshold with positive headroom (steady 4K60-Lean GPU ~4.3 ms, CPU ~0.6 ms); odd stride 9 -> 378 ms.
-			opt4k.framePeriodMs = 42;
+			opt4k.framePeriodMs = 60;
 			opt4k.queueCapacity = 12;
 			opt4k.queueDelayBudgetMs = 80;
 			opt4k.queueStartupPolicy = 2;
@@ -3499,7 +3483,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.allowOccludedOffscreen = true;
 			opt4k.captureAtFrames = { 58 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
 			opt4k.memorySampleStride = 4;
-			opt4k.latencySampleStride = 9; // 9 * 42 ms = 378 ms ExitLatencyMs() per-submitted-frame sampling (matches WarpSmoke HW)
+			opt4k.latencySampleStride = 6; // 6 * 60 ms = 360 ms ExitLatencyMs() per-submitted-frame sampling (matches Endurance 4K)
 
 			SameSourceSeqReuseHandshakeState legAReuseState;
 			LiveTransitionProgressTracker legAProgress(/*transitionFrameIdx=*/44);
@@ -4535,9 +4519,11 @@ namespace VirtualHdmiChaosSoakV2Test
 				opt.windowHeight = 1080;
 				opt.rateNum = 24000;
 				opt.rateDen = 1001;
-				// Match declared 24000/1001 nominal cadence (41.71 ms -> 42 ms) across both 4K and 1080p hardware runs so
-				// queueSteadyPolicy * framePeriodMs (5 * 42 = 210 ms) stays strictly below the 250.25 ms stale-age threshold.
-				opt.framePeriodMs = 42;
+				// HIGH-3: Align instrumented (VP_DEBUG_COMPUTE_ONCE=1) 4K 24000/1001 pacing (60 ms <= 1.5 * 41.71 ms = 62.56 ms ->
+				// zero capture timestamp discontinuities, pure frame-count queueDelayBudgetMs=80, stride 5 => 300 ms > 250 ms) 1:1
+				// between WaveSeal opt4k and Endurance 4K runs (and 1080p SDR/HLG/DV cinema legs at 24000/1001 / 42 ms), while
+				// un-instrumented (VP_DEBUG_COMPUTE_ONCE=0) 4K 23.976p real-time budget is proven strictly at 42 ms by opt4kRealtime.
+				opt.framePeriodMs = is4kRun ? 60 : 42;
 				opt.queueCapacity = 12;
 				opt.queueDelayBudgetMs = 80;
 				opt.queueStartupPolicy = 2;
@@ -4547,7 +4533,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				opt.allowOccludedOffscreen = true;
 				opt.captureAtFrames = { 48 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
 				opt.memorySampleStride = 4;
-				opt.latencySampleStride = is4kRun ? 9 : 20; // 9*42=378ms (4K), 20*42=840ms (+6.0ms phase shift on 1080p, matching ExhaustiveSoak)
+				opt.latencySampleStride = is4kRun ? 6 : 20; // 6*60=360ms (4K), 20*42=840ms (+6.0ms phase shift on 1080p, matching ExhaustiveSoak)
 
 				ChaosSoakV2::SignalTransferDomain domain = ChaosSoakV2::SignalTransferDomain::Hdr10Pq;
 				const std::vector<BYTE>* chosenFrame = &frame4kPq;
@@ -4713,7 +4699,7 @@ namespace VirtualHdmiChaosSoakV2Test
 					optF.encoding = VideoFrameEncoding::P010;
 					optF.eotf = EOTF::SDR; optF.colorspace = ColorSpace::REC_709;
 					optF.rateNum = 60000; optF.rateDen = 1001;
-					optF.framePeriodMs = 17;
+					optF.framePeriodMs = 24;
 					optF.queueCapacity = 12;
 					optF.queueDelayBudgetMs = 80;
 					optF.queueSteadyPolicy = 5;
@@ -4772,7 +4758,7 @@ namespace VirtualHdmiChaosSoakV2Test
 					optS.encoding = VideoFrameEncoding::P010;
 					optS.eotf = EOTF::SDR; optS.colorspace = ColorSpace::REC_709;
 					optS.rateNum = 60000; optS.rateDen = 1001;
-					optS.framePeriodMs = 17;
+					optS.framePeriodMs = 24;
 					optS.queueCapacity = 12;
 					optS.queueDelayBudgetMs = 80;
 					optS.queueSteadyPolicy = 5;

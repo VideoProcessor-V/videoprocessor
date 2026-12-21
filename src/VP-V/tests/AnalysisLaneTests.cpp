@@ -5876,59 +5876,60 @@ namespace AnalysisLaneTestsNs
 					L"LiveFillOf must erase stale pre-seal carried_ entry when missing != 0 (even with unchanged Indicator stamp)");
 				r.lane.OnFrameRetired(1, 0);
 
-				// Frame 2: StampMismatch (Invalid) with live fill failing must neither resurrect nor leave stale carried_ entry.
+				// Frame 2: AncestorReplaced with missing == 0 and unchanged Indicator stamp must recompute P4 from new live P1 bytes.
+				failP4Live = false;
 				Assert::IsTrue(r.lane.RunAheadNow(kP4SourceStats, 2).kind == AnalysisLane::AheadRun::Ran,
 					L"positive control: RunAheadNow populated P4(2)");
 				const std::shared_ptr<const std::vector<uint8_t>> pre2 = r.lane.CarriedCpu()->Find(kP4SourceStats, 2, p4Bytes, &r.ind);
 				Assert::IsTrue(pre2 && (*pre2)[0] == kFullTag,
 					L"positive control: pre-seal carried cache holds kFullTag for P4(2)");
-				r.ind.Advance(VpIndicator::kSettingsAnalysis, VpResync::Cause::SettingsApply, 2);
-				failP4Live = true;
+				const VpIndicator::Stamp stampBefore2 = r.ind.StampOf(2);
+				Assert::IsTrue(p1Set.Seal(2, [](const Header&) { return SealReason::StampMismatch; }).outcome == SealOutcome::NeedsLive,
+					L"reject published P1(2) so it can be replaced by live-filled bytes");
+				const int p1Live2 = p1Set.BeginLive(2);
+				Assert::IsTrue(p1Live2 >= 0, L"acquire live buffer for P1(2)");
+				std::fill_n(st->bufs[size_t(p1Idx)]->Live(size_t(p1Live2)), p1Bytes, kLiveP1Tag);
+				Header p1LiveHdr2;
+				p1LiveHdr2.reads = st->graph.nodes[size_t(p1Idx)].reads;
+				p1LiveHdr2.honoured = stampBefore2;
+				p1LiveHdr2.prov = Provenance::LiveRender;
+				Assert::IsTrue(p1Set.CommitLive(2, p1LiveHdr2), L"commit live-filled P1(2) with kLiveP1Tag");
+				Assert::IsTrue(VpIndicator::SameFor(stampBefore2, r.ind.StampOf(2), st->graph.nodes[size_t(p4Idx)].reads),
+					L"Indicator stamp must remain unchanged for AncestorReplaced subcase");
 
 				const std::vector<ProductFrameResult> res2 = r.lane.OnRenderStart(2, 4000);
 				const ProductFrameResult& p4r2 = Rig::Res(res2, kP4SourceStats);
-				Assert::IsTrue(p4r2.seal.reason == SealReason::StampMismatch,
-					L"settings advance must reject P4(2) seal with StampMismatch");
-				Assert::IsFalse(p4r2.liveFilled);
-				Assert::IsNull(r.lane.CarriedCpu()->Find(kP4SourceStats, 2, p4Bytes, &r.ind).get(),
-					L"stale carried_ entry must not survive StampMismatch");
-				Assert::IsTrue(r.lane.ReadOf(kP4SourceStats, 2).state == AnalysisLane::ProductRead::None,
-					L"ReadOf must return None rather than resurrecting stale carried_ entry on StampMismatch");
+				Assert::IsTrue(p4r2.seal.reason == SealReason::AncestorReplaced,
+					L"replaced P1(2) cgen must reject P4(2) seal with AncestorReplaced");
+				Assert::IsTrue(p4r2.missingInputs == 0u && p4r2.liveFilled,
+					L"P4(2) must live-fill with missing == 0 from replaced P1(2)");
+				const AnalysisLane::ProductRead read2 = r.lane.ReadOf(kP4SourceStats, 2);
+				Assert::IsTrue(read2.cpu != nullptr && read2.cpu[0] == kReplacedP4Tag,
+					L"LiveFillOf must recompute P4(2) from kLiveP1Tag rather than resurrecting carried kFullTag");
+				const std::shared_ptr<const std::vector<uint8_t>> post2 = r.lane.CarriedCpu()->Find(kP4SourceStats, 2, p4Bytes, &r.ind);
+				Assert::IsTrue(post2 && (*post2)[0] == kReplacedP4Tag,
+					L"carried cache must hold recomputed kReplacedP4Tag rather than stale kFullTag after AncestorReplaced");
 				r.lane.OnFrameRetired(2, 0);
 
-				// Frame 3: AncestorReplaced with missing == 0 and unchanged Indicator stamp must recompute P4 from new live P1 bytes.
-				failP4Live = false;
+				// Frame 3: StampMismatch (Invalid) with live fill failing must neither resurrect nor leave stale carried_ entry.
 				Assert::IsTrue(r.lane.RunAheadNow(kP4SourceStats, 3).kind == AnalysisLane::AheadRun::Ran,
 					L"positive control: RunAheadNow populated P4(3)");
 				const std::shared_ptr<const std::vector<uint8_t>> pre3 = r.lane.CarriedCpu()->Find(kP4SourceStats, 3, p4Bytes, &r.ind);
 				Assert::IsTrue(pre3 && (*pre3)[0] == kFullTag,
 					L"positive control: pre-seal carried cache holds kFullTag for P4(3)");
-				const VpIndicator::Stamp stampBefore3 = r.ind.StampOf(3);
-				Assert::IsTrue(p1Set.Seal(3, [](const Header&) { return SealReason::StampMismatch; }).outcome == SealOutcome::NeedsLive,
-					L"reject published P1(3) so it can be replaced by live-filled bytes");
-				const int p1Live3 = p1Set.BeginLive(3);
-				Assert::IsTrue(p1Live3 >= 0, L"acquire live buffer for P1(3)");
-				std::fill_n(st->bufs[size_t(p1Idx)]->Live(size_t(p1Live3)), p1Bytes, kLiveP1Tag);
-				Header p1LiveHdr3;
-				p1LiveHdr3.reads = st->graph.nodes[size_t(p1Idx)].reads;
-				p1LiveHdr3.honoured = stampBefore3;
-				p1LiveHdr3.prov = Provenance::LiveRender;
-				Assert::IsTrue(p1Set.CommitLive(3, p1LiveHdr3), L"commit live-filled P1(3) with kLiveP1Tag");
-				Assert::IsTrue(VpIndicator::SameFor(stampBefore3, r.ind.StampOf(3), st->graph.nodes[size_t(p4Idx)].reads),
-					L"Indicator stamp must remain unchanged for AncestorReplaced subcase");
+				r.ind.Advance(VpIndicator::kSettingsAnalysis, VpResync::Cause::SettingsApply, 3);
+				failP4Live = true;
 
 				const std::vector<ProductFrameResult> res3 = r.lane.OnRenderStart(3, 4000);
 				const ProductFrameResult& p4r3 = Rig::Res(res3, kP4SourceStats);
-				Assert::IsTrue(p4r3.seal.reason == SealReason::AncestorReplaced,
-					L"replaced P1(3) cgen must reject P4(3) seal with AncestorReplaced");
-				Assert::IsTrue(p4r3.missingInputs == 0u && p4r3.liveFilled,
-					L"P4(3) must live-fill with missing == 0 from replaced P1(3)");
-				const AnalysisLane::ProductRead read3 = r.lane.ReadOf(kP4SourceStats, 3);
-				Assert::IsTrue(read3.cpu != nullptr && read3.cpu[0] == kReplacedP4Tag,
-					L"LiveFillOf must recompute P4(3) from kLiveP1Tag rather than resurrecting carried kFullTag");
-				const std::shared_ptr<const std::vector<uint8_t>> post3 = r.lane.CarriedCpu()->Find(kP4SourceStats, 3, p4Bytes, &r.ind);
-				Assert::IsTrue(post3 && (*post3)[0] == kReplacedP4Tag,
-					L"carried cache must hold recomputed kReplacedP4Tag rather than stale kFullTag after AncestorReplaced");
+				Assert::IsTrue(p4r3.seal.reason == SealReason::StampMismatch,
+					L"settings advance must reject P4(3) seal with StampMismatch");
+				Assert::IsFalse(p4r3.liveFilled);
+				Assert::IsNull(r.lane.CarriedCpu()->Find(kP4SourceStats, 3, p4Bytes, &r.ind).get(),
+					L"stale carried_ entry must not survive StampMismatch");
+				Assert::IsTrue(r.lane.ReadOf(kP4SourceStats, 3).state == AnalysisLane::ProductRead::None,
+					L"ReadOf must return None rather than resurrecting stale carried_ entry on StampMismatch");
+				r.lane.OnFrameRetired(3, 0);
 			}
 		}
 
@@ -6371,6 +6372,8 @@ namespace AnalysisLaneTestsNs
 
 			for (uint64_t s = 0; s < 4u; ++s)
 				r.lane.OnSourceFrame(r.View(s));
+			r.lane.OnRenderStart(0, 4000);
+			r.lane.OnFrameRetired(0, 0);
 			Assert::IsTrue(r.lane.RunAheadNow(kP4SourceStats, 1).kind == AnalysisLane::AheadRun::Ran,
 				L"publish P1(1)+P4(1) before GPU carry");
 
