@@ -323,10 +323,12 @@ void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFram
 	Vpv::QueueFlight::BacklogDropPruneResult prune;
 	{
 		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
-		if (rs)
-			rs->m_queueFlight.DisarmPostRenderBacklogCheckLocked();
 		if (!s)
+		{
+			if (rs)
+				rs->m_queueFlight.DisarmPostRenderBacklogCheckLocked();
 			return;
+		}
 		rs->m_queueFlight.ResetLocked(RendererState::QueueFlightState::ResetMode::BacklogDrop);
 		prune = Vpv::QueueFlight::BacklogDropPruneAndCountLocked(r.m_frameQueue, rs->m_queueFlight);
 	}
@@ -2340,7 +2342,7 @@ namespace
 		int32_t onStateAcceptedSetPendingTransition = 0;
 		int32_t onStateAcceptedClearedAllPostRender = 0;
 		int32_t onStateAcceptedFalsePreservedAll = 0;
-		int32_t onBacklogDropNullImplClearedAllPostRender = 0;
+		int32_t onBacklogDropClearedAllPostRender = 0;
 		int32_t onQueueFlushClearedAll = 0;
 		int32_t beforeResetClearedAll = 0;
 		int32_t beforeResetLiveQueueClearedAll = 0;
@@ -2406,15 +2408,19 @@ int VpvHostAccess::RendererState::RunQueueFlightCycleForTest(void* outVoid) noex
 
 		// 1. Plain LibplaceboVideoRenderer BeforeStop creates no RendererState.
 		{
-			alignas(LibplaceboVideoRenderer) static unsigned char storage[sizeof(LibplaceboVideoRenderer)];
-			LibplaceboVideoRenderer* plain = new (storage) LibplaceboVideoRenderer(
+			struct AlignedPlainStorage
+			{
+				alignas(LibplaceboVideoRenderer) unsigned char bytes[sizeof(LibplaceboVideoRenderer)];
+			};
+			std::unique_ptr<AlignedPlainStorage> storage(new AlignedPlainStorage());
+			LibplaceboVideoRenderer* plain = new (storage->bytes) LibplaceboVideoRenderer(
 				callback, 10, nullptr, nullptr, false, 0, VideoConversionOverride());
 			VpvHostAccess::BeforeStop(*plain);
 			out->beforeStopPlainNoRendererState = VpvHostAccess::HasRendererStateForTest(*plain) ? 0 : 1;
 			plain->~LibplaceboVideoRenderer();
 		}
 
-		// 2. Vpv::Renderer hooks (without Impl -> OnBacklogDrop null-impl disarm, plus with scene test Impl).
+		// 2. Vpv::Renderer hooks with bound scene test ImplState.
 		struct ImplTag { int x = 0; } implHost;
 		if (!VpvHostAccess::RegisterSceneTestHost(&implHost, 31.25))
 			return -1;
@@ -2448,7 +2454,7 @@ int VpvHostAccess::RendererState::RunQueueFlightCycleForTest(void* outVoid) noex
 			VpvHostAccess::OnBacklogDrop(*vpv, 1u);
 			{
 				std::lock_guard<std::mutex> qg(rs.m_queueMutex);
-				out->onBacklogDropNullImplClearedAllPostRender = (allPostRenderCleared(rs) &&
+				out->onBacklogDropClearedAllPostRender = (allPostRenderCleared(rs) &&
 					rs.m_queueFlight.backlogRun.heldExcessRun == 0u &&
 					rs.m_queueFlight.dequeuedRenderInFlight &&
 					rs.m_queueFlight.startupSlackOverrideCount.load(std::memory_order_relaxed) == 42u) ? 1 : 0;
