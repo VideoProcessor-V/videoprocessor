@@ -349,18 +349,16 @@ void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFram
 		}
 	}
 	// Count only real never-dequeued source frames (excluding cadenceRepeat pops) so OnQueue(Drop) never
-	// undershoots [survivor - n, survivor) into already-dequeued live frames.
-	const uint64_t notifyDropped = queueEmptyAfterDrop
-		? (realDroppedFrames > 0 ? realDroppedFrames : static_cast<uint64_t>(droppedFrames))
-		: realDroppedFrames;
-	if (notifyDropped > 0)
+	// undershoots [survivor - n, survivor) into already-dequeued live frames, and skip emitting Drop when nextSeq == 0.
+	(void)droppedFrames;
+	if (!queueEmptyAfterDrop && nextSeq > 0 && realDroppedFrames > 0)
 	{
 		RendererExtension::NotifyQueue(
 			RendererExtension::QueueEvent::Drop,
 			s,
 			static_cast<int64_t>(nextSeq),
 			0,
-			static_cast<uint32_t>((std::min<uint64_t>)(notifyDropped, (std::numeric_limits<uint32_t>::max)())),
+			static_cast<uint32_t>((std::min<uint64_t>)(realDroppedFrames, (std::numeric_limits<uint32_t>::max)())),
 			1);
 	}
 	RendererExtension::NotifyQueue(RendererExtension::QueueEvent::BacklogFlush, s);

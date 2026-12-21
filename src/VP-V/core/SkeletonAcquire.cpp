@@ -314,8 +314,11 @@ void SkeletonMemo::DiscardDropped(uint64_t seq)
     std::vector<std::shared_ptr<Entry>> drop;
     {
         std::lock_guard<std::mutex> g(mutex_);
-        if (seq != 0)
+        if (seq != 0) {
             droppedSeqs_.insert(seq);
+            while (droppedSeqs_.size() > kMaxViewRecords)
+                droppedSeqs_.erase(droppedSeqs_.begin());   // ordered by seq: bounded like viewRecords_, never unbounded growth
+        }
         for (auto& kv : memo_) {
             if (kv.second->seq == seq && kv.second->state == Entry::Ready)
                 ++counters_[kv.second->id].discarded;
@@ -655,6 +658,8 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         lk.unlock();   // the lane runs its compute outside the memo lock (the lane's inputs may Acquire)
         const LaneSlotSource::AheadNowResult ar = ahead(id, seq);
         lk.lock();
+        if (seq != 0 && droppedSeqs_.count(seq) != 0)
+            return Fail(c, id, seq, AcquireCause::FrameReleased);
         if (ar.kind == LaneSlotSource::AheadNow::Claimed)
             return Fail(c, id, seq, AcquireCause::LanePending);
         if (ar.kind == LaneSlotSource::AheadNow::Declined && ar.ownerMayFill) {
@@ -1144,6 +1149,7 @@ void SkeletonMemo::OnSeal(uint64_t seq)
                 releasedThrough_ = 0;
             }
             viewRecords_.clear();   // the old numbering: no view record can match a new frame
+            droppedSeqs_.clear();   // the old numbering: no dropped tombstone can match a new frame
             presented_ = 0;   // POD1-H3: backward sequence restart invalidates monotonic presented_
             presentKnown_ = false;
             presentNoted_ = false;
