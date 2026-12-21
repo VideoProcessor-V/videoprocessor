@@ -22,6 +22,7 @@
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/capture/SourceRing.h>
 #include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternView.h>
+#include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectOverlay.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
@@ -966,7 +967,9 @@ namespace TdV2
 			VpRebase::OwnerFills::HasPublishedRebasedPlane(seq, 0, srcY, w, h, effHost))
 			? VpRebase::OwnerFills::RebasedStage()
 			: uint8_t(0);
-		const double splitScale = static_cast<double>(GrainSplit::Gpu::BlockFor(static_cast<double>(h) / 1080.0)) / 16.0;
+		// Use RegionEvidence::BlockSizeFor(h) / 16.0 (matching SkeletonModule / VpDebander: {0.5, 1.0, 2.0, 4.0})
+		// so splitScale is always GrainSplit::Gpu::ScaleRepresentable across 360p/480p/576p/720p/1080p/1440p/2160p.
+		const double splitScale = static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0;
 		const int expectedB = GrainSplit::Gpu::BlockFor(splitScale);
 		GrainSplit::Gpu::ActiveRect gsRect;
 		if (!activeAr.Empty() && (activeAr.x0 > 0 || activeAr.y0 > 0 || activeAr.x1 < w || activeAr.y1 < h))

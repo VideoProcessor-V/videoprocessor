@@ -2193,32 +2193,39 @@ bool VpvHostAccess::TryResolveQueueTarget(
 		++out;
 	}
 	else if (rs && rs->m_dequeuedRenderInFlight &&
-		!r.m_frameQueue.empty() && r.m_frameQueue.size() > out &&
-		(r.m_measuredFrameRate.load(std::memory_order_relaxed) <= 0.0 ||
-		 rs->m_dequeuedMeasuredRateHz <= 0.0))
+		!r.m_frameQueue.empty() && r.m_frameQueue.size() > out)
 	{
-		// Pre-5s startup guard: derive max allowed startup excursion from AlphaQueuePolicy's
-		// healthy band plus the single arriving-frame phase-excursion margin (matches
-		// StaleBacklogAgeThresholdMs's `desiredDepth + 1.0` contract). Overflow-safe delta check.
+		// Derive max allowed phase-excursion slack from AlphaQueuePolicy's healthy band plus the
+		// single arriving-frame margin (matches StaleBacklogAgeThresholdMs's `desiredDepth + 1.0`
+		// contract). Overflow-safe delta check.
 		constexpr size_t kArrivalPhaseSlack = 1u;
 		const size_t healthyHigh = AlphaQueuePolicy::HealthyHighWater(out);
 		const size_t healthyLow = AlphaQueuePolicy::HealthyLowWater(out);
 		const size_t maxStartupSlack =
 			(healthyHigh > healthyLow ? (healthyHigh - healthyLow) : 0u) + kArrivalPhaseSlack;
 		const size_t qSize = r.m_frameQueue.size();
-		if ((qSize - out) <= maxStartupSlack)
+		const bool queueFixes = rs->m_queueTimingFixes.load(std::memory_order_relaxed);
+		const double measuredHz = (rs->m_dequeuedMeasuredRateHz > 0.0)
+			? rs->m_dequeuedMeasuredRateHz
+			: r.m_measuredFrameRate.load(std::memory_order_relaxed);
+		const bool preMeasured = (r.m_measuredFrameRate.load(std::memory_order_relaxed) <= 0.0 ||
+			rs->m_dequeuedMeasuredRateHz <= 0.0);
+		if ((qSize - out) <= maxStartupSlack && (queueFixes || preMeasured))
 		{
-			// Before m_measuredFrameRate publishes (> 0), Bill's ShouldRecoverBacklog substitutes
-			// 60 Hz (50 ms stall / 100 ms stale-age) even on a 23.976/24/25/30 Hz signal, falsely
-			// dropping real frames on healthy startup phase excursions.
-			// Evaluate Bill's exact AlphaQueuePolicy::ShouldRecoverBacklog at the queued frame's nominal
-			// displayMode rate (under r.m_queueMutex, zero m_stateMutex lock); genuine stalls, stale ages,
-			// larger backlogs, measured streams (> 0 Hz), and Original Pathway stay untouched.
+			// On VP-V with queue_timing_fixes enabled, evaluate VP-V's own VpQueueRules::ShouldRecoverBacklog
+			// (staleBeyondTarget=true: age measured beyond the intentional target*T wait, keeping render-stall
+			// >= 2*T and >maxStartupSlack overflow drops fully armed) using measured rate or nominal displayMode
+			// rate before 5s publish. With queue_timing_fixes off, preserve the pre-5s nominal-rate guard only.
 			const auto& front = r.m_frameQueue.front();
 			const double nominalHz = (front.state && front.state->displayMode)
 				? front.state->displayMode->RefreshRateHz()
 				: 0.0;
-			if (nominalHz >= DisplayRefreshBounds::kMinimumHz && nominalHz < AlphaQueuePolicy::DEFAULT_FRAME_RATE_HZ)
+			const double evalHz = (measuredHz > 0.0) ? measuredHz : nominalHz;
+			const bool rateEligible = queueFixes
+				? (evalHz >= DisplayRefreshBounds::kMinimumHz)
+				: (preMeasured && nominalHz >= DisplayRefreshBounds::kMinimumHz &&
+					nominalHz < AlphaQueuePolicy::DEFAULT_FRAME_RATE_HZ);
+			if (rateEligible)
 			{
 				LARGE_INTEGER qpcFreq{};
 				const int64_t nowQpc = PerformanceCounterNow();
@@ -2232,16 +2239,19 @@ bool VpvHostAccess::TryResolveQueueTarget(
 					const double elapsedRenderMs = nowQpc > rs->m_dequeuedRenderStartQpc
 						? static_cast<double>(nowQpc - rs->m_dequeuedRenderStartQpc) * ticksToMs
 						: 0.0;
-					if (!AlphaQueuePolicy::ShouldRecoverBacklog(qSize, out, oldestMs, elapsedRenderMs, nominalHz))
+					const bool shouldRecover = queueFixes
+						? VpQueueRules::ShouldRecoverBacklog(qSize, out, oldestMs, elapsedRenderMs, evalHz, /*staleBeyondTarget=*/true)
+						: AlphaQueuePolicy::ShouldRecoverBacklog(qSize, out, oldestMs, elapsedRenderMs, nominalHz);
+					if (!shouldRecover)
 					{
 						const uint64_t overrides =
 							rs->m_startupSlackOverrideCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
 						if (overrides == 1u || (overrides % 60u) == 0u)
 						{
 							DebugLog::Log(
-								"VP startup slack override: count=%llu qSize=%zu target=%zu slack=%zu nominalHz=%.3f oldestMs=%.2f renderMs=%.2f",
+								"VP queue slack override: count=%llu qSize=%zu target=%zu slack=%zu evalHz=%.3f queueFixes=%d oldestMs=%.2f renderMs=%.2f",
 								static_cast<unsigned long long>(overrides), qSize, out, maxStartupSlack,
-								nominalHz, oldestMs, elapsedRenderMs);
+								evalHz, queueFixes ? 1 : 0, oldestMs, elapsedRenderMs);
 						}
 						out = qSize;
 					}
