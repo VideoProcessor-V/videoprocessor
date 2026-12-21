@@ -46,6 +46,7 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\host\LvrHostSubsystemBridges.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\host\LvrHostSettingsAndPathway.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\host\LvrHostIngressAndQueue.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\host\LvrHostQueueDispatch.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\host\LvrHostRenderEntrance.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\host\LvrHostStatusAndDiagnostics.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\control\renderer\VpvRenderer.cpp" />
@@ -111,6 +112,10 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\capture\CaptureExtension.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\queue_timing\IngressPolicy.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\control\skeleton\SkeletonModule.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\control\skeleton\SkeletonModuleAccessors.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\control\skeleton\SkeletonModuleLifecycle.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\control\skeleton\SkeletonModulePhases.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\control\skeleton\SkeletonModuleStatus.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\source_analysis\identity\quality_pattern\FrameRoleDetector.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>

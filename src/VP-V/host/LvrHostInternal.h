@@ -225,6 +225,25 @@ namespace VpvHostInternal
 		const pl_render_params& original);
 	void RestoreS3RenderParams(VpvHostAccess::ImplState* host) noexcept;
 	void EraseS3RenderParams(VpvHostAccess::ImplState* host) noexcept;
+
+	// =====================================================================
+	// 6. Ingress / Queue-Dispatch Shared Helpers (Wave C.3)
+	// =====================================================================
+
+	void ArmRenderSourceTransitionReset(VpvHostAccess::ImplState& s);
+	void DrainPendingDynamicDriveAttach(VpvHostAccess::RendererState& rs);
+	bool IsResolvingQueueTarget() noexcept;
+	void SetResolvingQueueTarget(bool active) noexcept;
+	struct QueueTargetResolvingScope
+	{
+		QueueTargetResolvingScope() noexcept { SetResolvingQueueTarget(true); }
+		~QueueTargetResolvingScope() noexcept { SetResolvingQueueTarget(false); }
+	};
+	size_t ResolveSteadyQueueTarget(
+		const LibplaceboVideoRenderer* r,
+		size_t billTarget,
+		size_t desired,
+		size_t capacity);
 }
 
 namespace VpvLvrHelpers
