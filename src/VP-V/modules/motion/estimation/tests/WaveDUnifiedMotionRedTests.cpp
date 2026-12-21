@@ -16,10 +16,11 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+// Include pure C++14 MotionSampleMeta.h FIRST before CppUnitTest / libplacebo / Windows headers to prove header purity.
+#include <VP-V/modules/motion/estimation/MotionSampleMeta.h>
+
 #include "CppUnitTest.h"
 
-// Include pure C++14 MotionSampleMeta.h FIRST before any libplacebo / Windows header to prove header purity.
-#include <VP-V/modules/motion/estimation/MotionSampleMeta.h>
 #include <VP-V/modules/motion/estimation/FlowToField.h>
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/modules/motion/estimation/OpticalFlowTrust.h>
@@ -135,6 +136,34 @@ namespace WaveDUnifiedMotionRedNs
 		ScopedGovernorClear& operator=(const ScopedGovernorClear&) = delete;
 	};
 
+	struct ScopedBridgeRelease
+	{
+		TdV2::TdFlowBridge* bridge = nullptr;
+		pl_gpu gpu = nullptr;
+		ScopedBridgeRelease(TdV2::TdFlowBridge* b, pl_gpu g) : bridge(b), gpu(g) {}
+		~ScopedBridgeRelease()
+		{
+			if (bridge != nullptr)
+				bridge->Release(gpu);
+		}
+		ScopedBridgeRelease(const ScopedBridgeRelease&) = delete;
+		ScopedBridgeRelease& operator=(const ScopedBridgeRelease&) = delete;
+	};
+
+	struct ScopedSsboPool
+	{
+		pl_gpu gpu = nullptr;
+		VpvGpu::ParamSsboPool pool;
+		explicit ScopedSsboPool(pl_gpu g) : gpu(g) {}
+		~ScopedSsboPool()
+		{
+			if (gpu != nullptr)
+				pool.Destroy(gpu);
+		}
+		ScopedSsboPool(const ScopedSsboPool&) = delete;
+		ScopedSsboPool& operator=(const ScopedSsboPool&) = delete;
+	};
+
 	static pl_tex CreateRgba32Tex(pl_gpu gpu, int w, int h, const std::vector<float>* initData, bool storable)
 	{
 		const pl_fmt fmt = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RGBA32F);
@@ -241,6 +270,34 @@ namespace WaveDUnifiedMotionRedNs
 				L"FlowToField .w must scale engine-px FbError by max(scaleX, scaleY) into source px");
 			Assert::IsTrue(rgba[3] > 3.5f,
 				L"Negative check: must NOT divide engine-px FbError by extrasUnitsPerEnginePx (32.0)");
+
+			// Asymmetric Y-dominant case (scaleY > scaleX): 640x400 on 160x96 engine ->
+			// scaleX = 4.0, scaleY = 400/96 = 4.16667 > scaleX -> proves max(scaleX, scaleY) picks scaleY, not hardcoded scaleX!
+			{
+				const int ySrcW = 640, ySrcH = 400, yEngW = 160, yEngH = 96;
+				auto yFlow = BuildFlowGrid(yEngW, yEngH, 64, -32, -32, 32);
+				MotionAhead::FlowExtras(*yFlow, /*computeBackward=*/true);
+				VpMotion::VectorEngine yEng;
+				yEng.PublishProducer(std::make_shared<MotionAhead::Producer>());
+				yEng.NoteFlowSourceSize(ySrcW, ySrcH, yEngW, yEngH);
+				yEng.motionValidity.NoteKept(10);
+				yEng.motionValidity.NoteKept(11);
+				Assert::IsTrue(yEng.p2Slot->Publish(10, 11, yEng.p2Slot->Generation(), yFlow));
+				VpMotion::FlowView yView;
+				Assert::IsTrue(yEng.FlowOf(11, yView));
+				std::vector<float> yRgba;
+				int yCw = 0, yCh = 0;
+				bool yHasFb = false;
+				Assert::IsTrue(VpMotion::ResampleFlowViewToRgbaField(
+					yView, /*backward=*/true, VpMotion::kDefaultFlowTrustToleranceEnginePx,
+					ySrcW, ySrcH, 16, yRgba, yCw, yCh, &yHasFb, &why));
+				Assert::IsTrue(yHasFb);
+				const double yScaleX = static_cast<double>(ySrcW) / static_cast<double>(yEngW);
+				const double yScaleY = static_cast<double>(ySrcH) / static_cast<double>(yEngH);
+				Assert::IsTrue(yScaleY > yScaleX + 0.1);
+				Assert::AreEqual(static_cast<float>(1.0 * yScaleY), yRgba[3], 1e-4f,
+					L"When scaleY > scaleX, .w FB scaling must pick max(scaleX, scaleY) == scaleY");
+			}
 
 			// Negative control 1: missing fbErrorBackward writes explicit -1.0f sentinel and outHasFbError == false.
 			VpMotion::FlowView noFbView = view;
@@ -468,6 +525,7 @@ namespace WaveDUnifiedMotionRedNs
 			Assert::AreEqual(std::string("invalid engine scale y"), std::string(keyWhy));
 
 			TdV2::TdFlowBridge bridge;
+			ScopedBridgeRelease bridgeGuard(&bridge, wf.gpu);
 			const int hostKey = 777;
 
 			// 1. First resolve = MISS, second identical resolve = HIT (same pl_tex).
@@ -549,14 +607,33 @@ namespace WaveDUnifiedMotionRedNs
 				Assert::AreEqual(1ull, bridge.GetStats().vramSheds);
 			}
 
-			// 7. Mismatched pl_gpu teardown safety: Release(wrongGpu) must not crash or touch wrong device, and bumps generation.
+			// 7. Mismatched pl_gpu teardown safety (HIGH-1): allocate on wf.gpu, then call Release(wf2.gpu)
+			// on a distinct pl_gpu device — must NOT destroy wf.gpu's texture via wf2.gpu, must zero AllocatedBytes(),
+			// and must bump DeviceGeneration(); leakGuard cleans up the dropped wf.gpu texture cleanly afterward.
 			VpSkeleton::VramUsers::Instance().ClearGovernorPlan(&planOwner);
 			auto rRestored = bridge.ResolveFlowSlot(wf.gpu, fmtRGBA32, TdV2::TdFlowBridge::kSlotPrev, view, 2u, true, false, 2.0f, 256, 128, 16, &hostKey);
-			Assert::IsTrue(rRestored.ok);
-			const uint64_t genBefore = bridge.DeviceGeneration();
+			Assert::IsTrue(rRestored.ok && rRestored.tex != nullptr);
+			Assert::IsTrue(bridge.OwnerGpu() == wf.gpu);
+			const uint64_t genBeforeMismatch = bridge.DeviceGeneration();
+			{
+				WarpCtx wf2;
+				wf2.AssertReady();
+				Assert::IsTrue(wf2.gpu != wf.gpu);
+				ScopedTex droppedTexCleanup(wf.gpu);
+				droppedTexCleanup.tex = rRestored.tex;
+				bridge.Release(wf2.gpu); // ownerGpu_ == wf.gpu != wf2.gpu -> drops handle safely without cross-device destroy!
+				Assert::AreEqual(uint64_t(0), bridge.AllocatedBytes());
+				Assert::IsNull(bridge.OwnerGpu());
+				Assert::AreEqual(genBeforeMismatch + 1u, bridge.DeviceGeneration());
+				wf2.AssertCleanLog(L"T4_TdFlowBridge_SecondDevice");
+			}
+			// Also verify matching-device Release(wf.gpu) cleanly destroys and bumps generation.
+			auto rRebuilt = bridge.ResolveFlowSlot(wf.gpu, fmtRGBA32, TdV2::TdFlowBridge::kSlotPrev, view, 2u, true, false, 2.0f, 256, 128, 16, &hostKey);
+			Assert::IsTrue(rRebuilt.ok && rRebuilt.tex != nullptr);
+			const uint64_t genBeforeMatch = bridge.DeviceGeneration();
 			bridge.Release(wf.gpu);
 			Assert::AreEqual(uint64_t(0), bridge.AllocatedBytes());
-			Assert::AreEqual(genBefore + 1u, bridge.DeviceGeneration());
+			Assert::AreEqual(genBeforeMatch + 1u, bridge.DeviceGeneration());
 			wf.AssertCleanLog(L"T4_TdFlowBridge");
 		}
 
@@ -665,12 +742,11 @@ namespace WaveDUnifiedMotionRedNs
 					VpvGpu::Var("u_enable_evidence_motion_gate", &uEv),
 					VpvGpu::Var("u_band_ring_ref_mask", &uRing)
 				};
-				VpvGpu::ParamSsboPool pool;
-				pool.BeginRenderFrame(1u);
+				ScopedSsboPool ssboGuard(wf.gpu);
+				ssboGuard.pool.BeginRenderFrame(1u);
 				Assert::IsTrue(VpvGpu::PassWithParamSsboOverflow(
-					wf.gpu, wf.dispatch, pool, "wave_d_t5_pass1a", hdr, TdV2::Gpu::Shaders::kPass1MotionGate,
+					wf.gpu, wf.dispatch, ssboGuard.pool, "wave_d_t5_pass1a", hdr, TdV2::Gpu::Shaders::kPass1MotionGate,
 					d, 4, v, 14, 1, 1, 0, 16, 16));
-				pool.Destroy(wf.gpu);
 				return DownloadRgba32(wf.gpu, gateOut.tex, 3 * cw, ch);
 			};
 
@@ -765,12 +841,11 @@ namespace WaveDUnifiedMotionRedNs
 					VpvGpu::Var("u_vec_scale_x", &uSx),
 					VpvGpu::Var("u_vec_scale_y", &uSy)
 				};
-				VpvGpu::ParamSsboPool pool;
-				pool.BeginRenderFrame(1u);
+				ScopedSsboPool ssboGuard(wf.gpu);
+				ssboGuard.pool.BeginRenderFrame(1u);
 				Assert::IsTrue(VpvGpu::PassWithParamSsboOverflow(
-					wf.gpu, wf.dispatch, pool, "wave_d_t6_atlas", mvHdr, TdV2::kShaderPackMotionAtlasBody,
+					wf.gpu, wf.dispatch, ssboGuard.pool, "wave_d_t6_atlas", mvHdr, TdV2::kShaderPackMotionAtlasBody,
 					descs, 4, vars, 8, 1, 1, 0, 16, 16));
-				pool.Destroy(wf.gpu);
 				outMv = DownloadRgba32(wf.gpu, mvAtlas.tex, 3 * cw, ch);
 				outMm = DownloadRgba32(wf.gpu, mmAtlas.tex, 3 * cw, ch);
 			};
@@ -797,11 +872,12 @@ namespace WaveDUnifiedMotionRedNs
 				Assert::AreEqual(-1.0f, mm[3], 1e-6f, L"BLKR-2: P3 .w (outSad_) must NEVER be interpreted as fbPx");
 			}
 
-			// Scenario B (BLKR-2 + Rebase): At vScale=0.5, output p=(0,0) samples srcP=(1,1) and p=(1,0) samples srcP=(3,1).
-			// Set srcP=(1,1) .w=1.6 and srcP=(3,1) .w=-1.0 -> cell (0,0) mm.w == 0.8f, cell (1,0) mm.w == -1.0f!
+			// Scenario B (BLKR-2 + Asymmetric Rebase): At vScale=(0.5, 0.75), max(vScale.x, vScale.y) == 0.75 (distinct from 0.5!).
+			// Output p=(0,0) samples srcP=(floor(0.5/0.5), floor(0.5/0.75)) = (1, 0) and p=(1,0) samples srcP=(3, 0).
+			// Set srcP=(1,0) .w=1.6 and srcP=(3,0) .w=-1.0 -> cell (0,0) mm.w == 1.6 * 0.75 == 1.2f, cell (1,0) mm.w == -1.0f!
 			{
 				std::vector<float> p2Data(static_cast<size_t>(cw * ch * 4), 0.0f);
-				const int srcMeasuredIdx = 1 * cw + 1;
+				const int srcMeasuredIdx = 0 * cw + 1;
 				for (int i = 0; i < cw * ch; ++i)
 				{
 					p2Data[static_cast<size_t>(i * 4 + 0)] = -2.0f;
@@ -812,14 +888,15 @@ namespace WaveDUnifiedMotionRedNs
 				ScopedTex p2Tex(wf.gpu);
 				p2Tex.tex = CreateRgba32Tex(wf.gpu, cw, ch, &p2Data, false);
 				std::vector<float> mv, mm;
-				runAtlas(p2Tex.tex, dummyNext.tex, /*prevHasOpp=*/false, /*prevWIsFb=*/true, false, 1.0f, 0.5f, 0.5f, mv, mm);
-				Assert::AreEqual(0.8f, mm[3], 1e-4f, L"P2 .w FB must propagate and scale by max(vScale.x, vScale.y)");
+				runAtlas(p2Tex.tex, dummyNext.tex, /*prevHasOpp=*/false, /*prevWIsFb=*/true, false, 1.0f, 0.5f, 0.75f, mv, mm);
+				Assert::AreEqual(1.2f, mm[3], 1e-4f, L"P2 .w FB must propagate and scale by max(vScale.x, vScale.y) == 0.75");
 				Assert::AreEqual(-1.0f, mm[4 + 3], 1e-6f, L"P2 .w == -1.0 sentinel must stay -1.0");
 			}
 
 			// Scenario C (BLKR-2 !found fail-closed + Asymmetric Occluder True-Backward Proof):
-			// Moving foreground block at x in [0..3] moves right by +48 px (+3 cells), leaving cell (1,1) disoccluded!
-			// On u_prev_is_fwd=1.0: NO forward vector lands within 1.5 cells of (1,1) -> MUST output ok=0.0, fb=-1.0 (NOT fallback to wrong-grid sp!).
+			// Uniform +64 px (+4 cells) forward shift leaves x in [0..2] disoccluded on frame t, while x=5 receives landing from x=1!
+			// On u_prev_is_fwd=1.0: cell (1,1) has NO forward vector landing within 1.5 cells -> MUST output ok=0.0, fb=-1.0 (NOT wrong-grid sp!);
+			// meanwhile landed cell (5,1) MUST succeed (ok=1.0, mv.x=-64.0, fb=-1.0).
 			// On true backward (u_prev_is_fwd=0.0): cell (1,1) on t's grid directly reports valid background vector (0, 0), ok=1.0!
 			{
 				std::vector<float> fwdField(static_cast<size_t>(cw * ch * 4), 0.0f);
@@ -829,7 +906,7 @@ namespace WaveDUnifiedMotionRedNs
 					for (int x = 0; x < cw; ++x)
 					{
 						const size_t off = static_cast<size_t>((y * cw + x) * 4);
-						// All cells in frame t-1 jump +64 px (+4 cells) right -> nothing lands on x=0..2 in frame t!
+						// All cells in frame t-1 jump +64 px (+4 cells) right -> nothing lands on x=0..2 in frame t; x=1 lands on x=5!
 						fwdField[off + 0] = 64.0f;
 						fwdField[off + 1] = 0.0f;
 						fwdField[off + 2] = 0.95f;
@@ -851,10 +928,17 @@ namespace WaveDUnifiedMotionRedNs
 				runAtlas(bwdTex.tex, dummyNext.tex, false, true,  /*prevIsFwd=*/false, 1.0f, 1.0f, 1.0f, mvBwd, mmBwd);
 
 				const size_t disoccCell = static_cast<size_t>((1 * (3 * cw) + 1) * 4);
+				const size_t landedCell = static_cast<size_t>((1 * (3 * cw) + 5) * 4);
 				Assert::AreEqual(0.0f, mmFwd[disoccCell + 1], 1e-6f,
 					L"BLKR-2: u_prev_is_fwd !found must set ok=false instead of silently using wrong-grid sp vector");
 				Assert::AreEqual(-1.0f, mmFwd[disoccCell + 3], 1e-6f,
 					L"BLKR-2: u_prev_is_fwd !found must set fb=-1.0");
+				Assert::AreEqual(1.0f, mmFwd[landedCell + 1], 1e-6f,
+					L"u_prev_is_fwd landed cell (5,1) must report ok=1.0");
+				Assert::AreEqual(-64.0f, mvFwd[landedCell + 0], 1e-4f,
+					L"u_prev_is_fwd landed cell (5,1) must invert +64 px forward vector to -64 px backward");
+				Assert::AreEqual(-1.0f, mmFwd[landedCell + 3], 1e-6f,
+					L"u_prev_is_fwd landed cell must keep unmeasured fb=-1.0");
 				Assert::AreEqual(1.0f, mmBwd[disoccCell + 1], 1e-6f,
 					L"True backward field must deliver valid t->t-1 vector on cell (1,1)");
 				Assert::AreEqual(0.0f, mvBwd[disoccCell + 0], 1e-5f);
