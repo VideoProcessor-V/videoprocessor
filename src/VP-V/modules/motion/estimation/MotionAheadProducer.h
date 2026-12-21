@@ -101,6 +101,11 @@ namespace MotionAhead
 		int blocksX = 0, blocksY = 0;
 		std::vector<float> costWeight;
 		std::vector<float> fbError;
+		// Wave D (Pack #1B): backward direction trust extras precomputed off the render thread alongside
+		// forward extras (CostWeights(backwardCost) + FbError(backward, forward)) so CellTrustBackward
+		// performs 0 render-thread recomputations on both shared and camera streams.
+		std::vector<float> costWeightBackward;
+		std::vector<float> fbErrorBackward;
 		// R3 (direct photometric refinement of the camera fit): the pair's engine-size 8-bit luma (halfW x halfH, tightly packed), frame
 		// N-1 and N, shared with the neighbouring pairs (one copy per frame). Filled only while the camera fit consumes the stream
 		// (Producer::CameraConsumes), and then on the CAMERA stream's Flow (Flow::camera, the camera fit reads only that); null otherwise,
@@ -143,11 +148,11 @@ namespace MotionAhead
 	// readers (the FlowOf view: the camera ahead fit) take it instead of voting again.
 	void FlowGlobals(Flow& flow, bool general);
 
-	// The trust extras of one pair (Flow::costWeight, Flow::fbError) from its fields: the
-	// de-judder's blocks over the flow's half size, the forward cost normalised per block,
-	// the engine's own forward/backward error per cell. Either stays empty when its inputs
-	// are missing (no costs: an older driver, a field without them).
-	void FlowExtras(Flow& flow);
+	// The trust extras of one pair (Flow::costWeight, Flow::fbError, and when computeBackward is true,
+	// Flow::costWeightBackward, Flow::fbErrorBackward) from its fields: the de-judder's blocks over
+	// the flow's half size, the cost normalised per block, and the engine's own forward/backward error
+	// per cell. Any vector stays empty when its inputs are missing.
+	void FlowExtras(Flow& flow, bool computeBackward = true);
 
 	// 15b A6: persistent row pool and 8-bit engine half-luma live in the P1 lane owner (lane/P1EngineHalf.h).
 	using HalfLumaPool = VpLaneProducts::HalfLumaPool;

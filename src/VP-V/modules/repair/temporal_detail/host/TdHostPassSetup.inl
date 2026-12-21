@@ -588,109 +588,149 @@
 		bool hasPrevMotion = false;
 		bool hasNextMotion = false;
 		bool prevIsFwd = false;
-		bool hasPrevFb = false;
-		bool hasNextFb = false;
+		bool hasPrevOppTex = false;
+		bool hasNextOppTex = false;
+		bool hasPrevWIsFb = false;
+		bool hasNextWIsFb = false;
+		const char* prevMotSrc = "none";
+		const char* nextMotSrc = "none";
+		const char* prevMotWhy = "";
+		const char* nextMotWhy = "";
 		pl_tex prevFieldTex = gpu_->dummyFieldTex;
 		pl_tex prevOppTex = gpu_->dummyFieldTex;
 		pl_tex nextFieldTex = gpu_->dummyFieldTexNext;
 		pl_tex nextOppTex = gpu_->dummyFieldTexNext;
 		float prevSign = 1.0f;
 		float nextSign = 1.0f;
-		if (!perPictureOnly && gpu_->vectorEngine != nullptr && seq >= 1u)
+		const bool wantNextMotion = !perPictureOnly && !horizonDecision_.backwardOnly && horizonDecision_.activeLeadE > 0;
+		if (!perPictureOnly && seq >= 1u)
 		{
-			if (gpu_->vectorEngine->FieldOf(seq, vfPrev) && vfPrev.pairFrom + 1u == seq && vfPrev.pairTo == seq)
+			if (gpu_->vectorEngine == nullptr)
 			{
-				if (vfPrev.bwd != nullptr)
-				{
-					prevFieldTex = vfPrev.bwd; // B -> A = t -> t-1 directly on t's grid!
-					prevSign = vfPrev.scaleToSourcePx;
-					hasPrevMotion = true;
-					if (vfPrev.fwd != nullptr)
-					{
-						prevOppTex = vfPrev.fwd;
-						hasPrevFb = true;
-					}
-				}
-				else if (vfPrev.fwd != nullptr)
-				{
-					prevFieldTex = vfPrev.fwd; // A -> B = t-1 -> t on (t-1)'s grid; invert via forward-landing search!
-					prevSign = -vfPrev.scaleToSourcePx;
-					prevIsFwd = true;
-					hasPrevMotion = true;
-				}
+				prevMotWhy = "no-vec-eng";
+				if (wantNextMotion)
+					nextMotWhy = "no-vec-eng";
 			}
-			if (!horizonDecision_.backwardOnly && horizonDecision_.activeLeadE > 0)
+			else
 			{
-				if (gpu_->vectorEngine->FieldOf(seq + 1u, vfNext) &&
-					vfNext.pairFrom == seq && vfNext.pairTo == seq + 1u && vfNext.fwd != nullptr)
+				const uint64_t motionEra = gpu_->vectorEngine->FieldEra();
+				if (gpu_->vectorEngine->FieldOf(seq, vfPrev) && vfPrev.pairFrom + 1u == seq && vfPrev.pairTo == seq)
 				{
-					nextFieldTex = vfNext.fwd; // A -> B = t -> t+1 on t's grid!
-					nextSign = vfNext.scaleToSourcePx;
-					hasNextMotion = true;
-					if (vfNext.bwd != nullptr)
+					if (vfPrev.bwd != nullptr)
 					{
-						nextOppTex = vfNext.bwd;
-						hasNextFb = true;
-					}
-				}
-			}
-			// Fallback to native P2 NVOF FlowOf when matcher FieldOf is absent (e.g. optical_flow: on
-			// with dejudder/interpolation/CameraFit off: VectorDemand sets d.producer=true, d.estimate=false).
-			// FlowView metrics are in native source pixels (not rebased w x h), and the lease is valid only
-			// until the next FlowOf call, so prev is resampled before querying next.
-			constexpr int kTdMotionCellPx = 16;
-			const int flowSrcW = (rebased && lastSourceW_ > 0) ? lastSourceW_ : w;
-			const int flowSrcH = (rebased && lastSourceH_ > 0) ? lastSourceH_ : h;
-			if (!hasPrevMotion)
-			{
-				VpMotion::FlowView flowPrev;
-				if (gpu_->vectorEngine->FlowOf(seq, flowPrev) &&
-					flowPrev.from + 1u == seq && flowPrev.to == seq)
-				{
-					std::vector<float> rgba;
-					int cw = 0, ch = 0;
-					bool usedFwdInvert = false;
-					bool okFlow = VpMotion::ResampleFlowViewToRgbaField(
-						flowPrev, /*backward=*/true, VpMotion::kDefaultFlowTrustToleranceEnginePx,
-						flowSrcW, flowSrcH, kTdMotionCellPx, rgba, cw, ch);
-					if (!okFlow)
-					{
-						okFlow = VpMotion::ResampleFlowViewToRgbaField(
-							flowPrev, /*backward=*/false, VpMotion::kDefaultFlowTrustToleranceEnginePx,
-							flowSrcW, flowSrcH, kTdMotionCellPx, rgba, cw, ch);
-						usedFwdInvert = okFlow;
-					}
-					if (okFlow)
-					{
-						pl_tex flowPrevTex = gpu_->UploadFlowRgbaField(gpu, fmtRGBA32, gpu_->prevCpuVecTex, cw, ch, rgba);
-						if (flowPrevTex != nullptr)
+						prevFieldTex = vfPrev.bwd; // B -> A = t -> t-1 directly on t's grid!
+						prevSign = vfPrev.scaleToSourcePx;
+						hasPrevMotion = true;
+						prevMotSrc = "p3";
+						if (vfPrev.fwd != nullptr)
 						{
-							prevFieldTex = flowPrevTex;
-							prevSign = usedFwdInvert ? -1.0f : 1.0f;
-							prevIsFwd = usedFwdInvert;
-							hasPrevMotion = true;
+							prevOppTex = vfPrev.fwd;
+							hasPrevOppTex = true;
+						}
+					}
+					else if (vfPrev.fwd != nullptr)
+					{
+						prevFieldTex = vfPrev.fwd; // A -> B = t-1 -> t on (t-1)'s grid; invert via forward-landing search!
+						prevSign = -vfPrev.scaleToSourcePx;
+						prevIsFwd = true;
+						hasPrevMotion = true;
+						prevMotSrc = "p3f";
+					}
+				}
+				if (wantNextMotion)
+				{
+					if (gpu_->vectorEngine->FieldOf(seq + 1u, vfNext) &&
+						vfNext.pairFrom == seq && vfNext.pairTo == seq + 1u && vfNext.fwd != nullptr)
+					{
+						nextFieldTex = vfNext.fwd; // A -> B = t -> t+1 on t's grid!
+						nextSign = vfNext.scaleToSourcePx;
+						hasNextMotion = true;
+						nextMotSrc = "p3";
+						if (vfNext.bwd != nullptr)
+						{
+							nextOppTex = vfNext.bwd;
+							hasNextOppTex = true;
 						}
 					}
 				}
-			}
-			if (!hasNextMotion && !horizonDecision_.backwardOnly && horizonDecision_.activeLeadE > 0)
-			{
-				VpMotion::FlowView flowNext;
-				if (gpu_->vectorEngine->FlowOf(seq + 1u, flowNext) &&
-					flowNext.from == seq && flowNext.to == seq + 1u)
+				// Wave D (Pack #1 + #1B): 2-slot identity-keyed P2 NVOF FlowBridge fallback when matcher FieldOf is absent.
+				// Strict dual-miss lease ordering: prev scope resolves and drops its FlowOf lease BEFORE next calls FlowOf!
+				constexpr int kTdMotionCellPx = 16;
+				const int flowSrcW = (rebased && lastSourceW_ > 0) ? lastSourceW_ : w;
+				const int flowSrcH = (rebased && lastSourceH_ > 0) ? lastSourceH_ : h;
+				if (!hasPrevMotion)
 				{
-					std::vector<float> rgba;
-					int cw = 0, ch = 0;
-					if (VpMotion::ResampleFlowViewToRgbaField(
-						flowNext, /*backward=*/false, VpMotion::kDefaultFlowTrustToleranceEnginePx,
-						flowSrcW, flowSrcH, kTdMotionCellPx, rgba, cw, ch))
+					VpMotion::FlowView flowPrev;
+					if (!gpu_->vectorEngine->FlowOf(seq, flowPrev))
 					{
-						pl_tex flowNextTex = gpu_->UploadFlowRgbaField(gpu, fmtRGBA32, gpu_->nextCpuVecTex, cw, ch, rgba);
-						if (flowNextTex != nullptr)
+						prevMotWhy = "no-flow";
+					}
+					else if (flowPrev.from + 1u != seq || flowPrev.to != seq)
+					{
+						prevMotWhy = "pair-mismatch";
+					}
+					else
+					{
+						TdFlowBridge::ResolvedSlot res = gpu_->flowBridge.ResolveFlowSlot(
+							gpu, fmtRGBA32, TdFlowBridge::kSlotPrev, flowPrev, motionEra,
+							/*backward=*/true, /*isCameraStream=*/false,
+							VpMotion::kDefaultFlowTrustToleranceEnginePx,
+							flowSrcW, flowSrcH, kTdMotionCellPx, effHost);
+						bool usedFwdInvert = false;
+						if (!res.ok)
 						{
-							nextFieldTex = flowNextTex;
+							const char* bwdWhy = res.reason;
+							res = gpu_->flowBridge.ResolveFlowSlot(
+								gpu, fmtRGBA32, TdFlowBridge::kSlotPrev, flowPrev, motionEra,
+								/*backward=*/false, /*isCameraStream=*/false,
+								VpMotion::kDefaultFlowTrustToleranceEnginePx,
+								flowSrcW, flowSrcH, kTdMotionCellPx, effHost);
+							usedFwdInvert = res.ok;
+							if (!res.ok)
+								prevMotWhy = (bwdWhy != nullptr && bwdWhy[0] != '\0') ? bwdWhy : res.reason;
+						}
+						if (res.ok && res.tex != nullptr)
+						{
+							prevFieldTex = res.tex;
+							prevSign = usedFwdInvert ? -1.0f : 1.0f;
+							prevIsFwd = usedFwdInvert;
+							hasPrevWIsFb = !usedFwdInvert && res.hasFbError;
+							hasPrevMotion = true;
+							prevMotSrc = usedFwdInvert ? "p2f" : "p2b";
+							prevMotWhy = "";
+						}
+					}
+				}
+				if (!hasNextMotion && wantNextMotion)
+				{
+					VpMotion::FlowView flowNext;
+					if (!gpu_->vectorEngine->FlowOf(seq + 1u, flowNext))
+					{
+						nextMotWhy = "no-flow";
+					}
+					else if (flowNext.from != seq || flowNext.to != seq + 1u)
+					{
+						nextMotWhy = "pair-mismatch";
+					}
+					else
+					{
+						const TdFlowBridge::ResolvedSlot res = gpu_->flowBridge.ResolveFlowSlot(
+							gpu, fmtRGBA32, TdFlowBridge::kSlotNext, flowNext, motionEra,
+							/*backward=*/false, /*isCameraStream=*/false,
+							VpMotion::kDefaultFlowTrustToleranceEnginePx,
+							flowSrcW, flowSrcH, kTdMotionCellPx, effHost);
+						if (res.ok && res.tex != nullptr)
+						{
+							nextFieldTex = res.tex;
 							nextSign = 1.0f;
+							hasNextWIsFb = res.hasFbError;
 							hasNextMotion = true;
+							nextMotSrc = "p2f";
+							nextMotWhy = "";
+						}
+						else
+						{
+							nextMotWhy = (res.reason != nullptr && res.reason[0] != '\0') ? res.reason : "flow-fail";
 						}
 					}
 				}
@@ -700,26 +740,38 @@
 		{
 			if (!hasPrevMotion && lastPrevCpuMotion_ != nullptr)
 			{
-				pl_tex cpuPrev = gpu_->UploadCpuMotionField(gpu, fmtRGBA32, gpu_->prevCpuVecTex, lastPrevCpuMotion_);
+				pl_tex cpuPrev = gpu_->flowBridge.UploadCpuFallback(
+					gpu, fmtRGBA32, TdFlowBridge::kSlotPrev, lastPrevCpuMotion_, effHost);
 				if (cpuPrev != nullptr)
 				{
 					prevFieldTex = cpuPrev;
 					prevSign = 1.0f;
 					prevIsFwd = false;
+					hasPrevOppTex = false;
+					hasPrevWIsFb = false;
 					hasPrevMotion = true;
+					prevMotSrc = "cpu";
+					prevMotWhy = "";
 				}
 			}
-			if (!hasNextMotion && !horizonDecision_.backwardOnly && horizonDecision_.activeLeadE > 0 && lastNextCpuMotion_ != nullptr)
+			if (!hasNextMotion && wantNextMotion && lastNextCpuMotion_ != nullptr)
 			{
-				pl_tex cpuNext = gpu_->UploadCpuMotionField(gpu, fmtRGBA32, gpu_->nextCpuVecTex, lastNextCpuMotion_);
+				pl_tex cpuNext = gpu_->flowBridge.UploadCpuFallback(
+					gpu, fmtRGBA32, TdFlowBridge::kSlotNext, lastNextCpuMotion_, effHost);
 				if (cpuNext != nullptr)
 				{
 					nextFieldTex = cpuNext;
 					nextSign = 1.0f;
+					hasNextOppTex = false;
+					hasNextWIsFb = false;
 					hasNextMotion = true;
+					nextMotSrc = "cpu";
+					nextMotWhy = "";
 				}
 			}
 		}
+		const bool hasPrevFb = hasPrevOppTex || hasPrevWIsFb;
+		const bool hasNextFb = hasNextOppTex || hasNextWIsFb;
 
 		const double effScaleX = actualFx;
 		const double effScaleY = actualFy;
@@ -771,8 +823,10 @@
 			std::string mvHdr = VpvGpu::DefineInt("TD_BR_MCW", cellsW) +
 				VpvGpu::DefineInt("TD_BR_MCH", cellsH) +
 				VpvGpu::DefineInt("TD_BR_CELL_PX", effCellPx) +
-				VpvGpu::DefineInt("TD_BR_PREV_HAS_FB", hasPrevFb ? 1 : 0) +
-				VpvGpu::DefineInt("TD_BR_NEXT_HAS_FB", hasNextFb ? 1 : 0) +
+				VpvGpu::DefineInt("TD_BR_PREV_HAS_OPP", hasPrevOppTex ? 1 : 0) +
+				VpvGpu::DefineInt("TD_BR_NEXT_HAS_OPP", hasNextOppTex ? 1 : 0) +
+				VpvGpu::DefineInt("TD_BR_PREV_W_IS_FB", hasPrevWIsFb ? 1 : 0) +
+				VpvGpu::DefineInt("TD_BR_NEXT_W_IS_FB", hasNextWIsFb ? 1 : 0) +
 				VpvGpu::DefineInt("TD_BR_HAS_PREV_CAM", prevCamH.valid ? 1 : 0) +
 				VpvGpu::DefineInt("TD_BR_HAS_NEXT_CAM", nextCamH.valid ? 1 : 0) +
 				VpvGpu::DefineInt("TD_BR_HAS_CARRY_CAM", hasMultiHopCarryH ? 1 : 0) +
@@ -784,10 +838,10 @@
 			std::vector<pl_shader_desc> mDescs;
 			mDescs.reserve(6);
 			mDescs.push_back(VpvGpu::Sampled("prev_field_tex", prevFieldTex));
-			if (hasPrevFb)
+			if (hasPrevOppTex)
 				mDescs.push_back(VpvGpu::Sampled("prev_opp_tex", prevOppTex));
 			mDescs.push_back(VpvGpu::Sampled("next_field_tex", nextFieldTex));
-			if (hasNextFb)
+			if (hasNextOppTex)
 				mDescs.push_back(VpvGpu::Sampled("next_opp_tex", nextOppTex));
 			mDescs.push_back(VpvGpu::Storage("out_mv", gpu_->motionVecAtlasTex));
 			mDescs.push_back(VpvGpu::Storage("out_mm", gpu_->motionMetaAtlasTex));

@@ -95,6 +95,8 @@
     "src/VP-V/modules/motion/estimation/MotionResyncReaders.h",
     "src/VP-V/modules/motion/estimation/tests/MotionValidityResyncTests.cpp",
     "src/VP-V/core/FrameAnalysisValidity.h",
+    "src/VP-V/modules/motion/estimation/MotionSampleMeta.h",
+    "src/VP-V/modules/motion/estimation/MotionSampleGpu.h",
     "src/VP-V/modules/motion/estimation/VectorEngineInterface.h",
     "src/VP-V/modules/motion/estimation/ProducerPlan.h",
     "src/VP-V/modules/motion/estimation/DejudderExtrasGate.h",

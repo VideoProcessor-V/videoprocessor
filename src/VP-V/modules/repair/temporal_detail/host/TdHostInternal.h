@@ -27,6 +27,7 @@
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraSmoother.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
+#include <VP-V/modules/repair/temporal_detail/host/TdFlowBridge.h>
 #include <VP-V/modules/repair/temporal_detail/products/TdProductReads.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2CameraStep.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ChromaGpu.h>
@@ -234,8 +235,7 @@ namespace TdV2
 
 		pl_tex motionVecAtlasTex = nullptr;   // 3*cw x ch RGBA32F
 		pl_tex motionMetaAtlasTex = nullptr;  // 3*cw x ch RGBA32F
-		pl_tex prevCpuVecTex = nullptr;       // cw x ch RGBA32F (CPU CellMotionField upload fallback)
-		pl_tex nextCpuVecTex = nullptr;       // cw x ch RGBA32F (CPU CellMotionField upload fallback)
+		TdFlowBridge flowBridge;              // 2-slot identity-keyed P2/CPU motion texture bridge (0 net VRAM growth)
 		pl_tex dummyFieldTex = nullptr;       // 1x1 RGBA32F (prev fallback)
 		pl_tex dummyFieldTexNext = nullptr;   // 1x1 RGBA32F (distinct next fallback to prevent libplacebo duplicate-binding validation!)
 		pl_tex recYScratchTex = nullptr;      // w x h R32F (used when P10 clean split separates recY from cleanY)
@@ -340,11 +340,13 @@ namespace TdV2
 				lateCarry.Reset(gpu);
 				if (wrappedFoMaskTex != nullptr)
 					pl_tex_destroy(gpu, &wrappedFoMaskTex);
+				flowBridge.Invalidate();
 			}
 			else
 			{
 				lateCarry.ForgetGpuHandles();
 				wrappedFoMaskTex = nullptr;
+				flowBridge.Release(nullptr);
 			}
 			wrappedFoMaskSrc = nullptr;
 			ClearLazyLcSeed();
@@ -463,8 +465,7 @@ namespace TdV2
 				total += VpSkeleton::TexBytesOf(cs.uvTex);
 			total += VpSkeleton::TexBytesOf(motionVecAtlasTex);
 			total += VpSkeleton::TexBytesOf(motionMetaAtlasTex);
-			total += VpSkeleton::TexBytesOf(prevCpuVecTex);
-			total += VpSkeleton::TexBytesOf(nextCpuVecTex);
+			total += flowBridge.AllocatedBytes();
 			total += VpSkeleton::TexBytesOf(dummyFieldTex);
 			total += VpSkeleton::TexBytesOf(dummyFieldTexNext);
 			total += VpSkeleton::TexBytesOf(recYScratchTex);
@@ -644,8 +645,7 @@ namespace TdV2
 				}
 				if (motionVecAtlasTex != nullptr) pl_tex_destroy(gpu, &motionVecAtlasTex);
 				if (motionMetaAtlasTex != nullptr) pl_tex_destroy(gpu, &motionMetaAtlasTex);
-				if (prevCpuVecTex != nullptr) pl_tex_destroy(gpu, &prevCpuVecTex);
-				if (nextCpuVecTex != nullptr) pl_tex_destroy(gpu, &nextCpuVecTex);
+				flowBridge.Release(gpu);
 				if (dummyFieldTex != nullptr) pl_tex_destroy(gpu, &dummyFieldTex);
 				if (dummyFieldTexNext != nullptr) pl_tex_destroy(gpu, &dummyFieldTexNext);
 				if (recYScratchTex != nullptr) pl_tex_destroy(gpu, &recYScratchTex);
@@ -680,8 +680,7 @@ namespace TdV2
 					cs = ChromaHistSlot{};
 				motionVecAtlasTex = nullptr;
 				motionMetaAtlasTex = nullptr;
-				prevCpuVecTex = nullptr;
-				nextCpuVecTex = nullptr;
+				flowBridge.Release(nullptr);
 				dummyFieldTex = nullptr;
 				dummyFieldTexNext = nullptr;
 				recYScratchTex = nullptr;
@@ -771,54 +770,6 @@ namespace TdV2
 			(void)gpu; (void)d3dTex; (void)expectedCw; (void)expectedCh;
 			return nullptr;
 #endif
-		}
-
-		pl_tex UploadCpuMotionField(pl_gpu gpu, pl_fmt fmtRGBA32, pl_tex& ioTex, const CellMotionField* mf)
-		{
-			if (gpu == nullptr || fmtRGBA32 == nullptr || mf == nullptr || mf->cellsW <= 0 || mf->cellsH <= 0 ||
-				!mf->IsWellFormed(mf->cellsW, mf->cellsH))
-			{
-				return nullptr;
-			}
-			if (!Gpu::Detail::EnsureTex(gpu, ioTex, mf->cellsW, mf->cellsH, fmtRGBA32, true, false, true, false))
-				return nullptr;
-			const size_t n = static_cast<size_t>(mf->cellsW) * static_cast<size_t>(mf->cellsH);
-			std::vector<float> buf(n * 4u, 0.0f);
-			for (size_t i = 0; i < n; ++i)
-			{
-				if (mf->valid[i] == 0u || !std::isfinite(mf->vx[i]) || !std::isfinite(mf->vy[i]))
-					continue;
-				const double conf = (mf->confidence.size() == n && std::isfinite(mf->confidence[i]))
-					? (std::max)(0.06, (std::min)(1.0, mf->confidence[i]))
-					: 1.0;
-				buf[i * 4u + 0u] = static_cast<float>(mf->vx[i]);
-				buf[i * 4u + 1u] = static_cast<float>(mf->vy[i]);
-				buf[i * 4u + 2u] = static_cast<float>(conf);
-				buf[i * 4u + 3u] = 0.0f;
-			}
-			if (!Gpu::Detail::UploadFloats(gpu, ioTex, buf.data()))
-				return nullptr;
-			return ioTex;
-		}
-
-		pl_tex UploadFlowRgbaField(
-			pl_gpu gpu,
-			pl_fmt fmtRGBA32,
-			pl_tex& ioTex,
-			int cellsW,
-			int cellsH,
-			const std::vector<float>& rgba)
-		{
-			if (gpu == nullptr || fmtRGBA32 == nullptr || cellsW <= 0 || cellsH <= 0)
-				return nullptr;
-			const size_t expected = static_cast<size_t>(cellsW) * static_cast<size_t>(cellsH) * 4u;
-			if (rgba.size() != expected)
-				return nullptr;
-			if (!Gpu::Detail::EnsureTex(gpu, ioTex, cellsW, cellsH, fmtRGBA32, true, false, true, false))
-				return nullptr;
-			if (!Gpu::Detail::UploadFloats(gpu, ioTex, rgba.data()))
-				return nullptr;
-			return ioTex;
 		}
 
 		void ReleaseAll(pl_gpu gpu, const void* vramOwner)

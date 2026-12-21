@@ -159,6 +159,24 @@ namespace VpMotion
 				? s.to
 				: 0;
 		}
+		pl_tex SnapSubFieldAt(int slot) const override
+		{
+			if (slot != 0 || !dejudder)
+				return nullptr;
+			Dejudder::IFieldSource::Set s;
+			return SnapshotFieldSet(dejudder->SnapshotGeneration(), s) == Dejudder::IFieldSource::SnapshotState::Valid
+				? s.subField
+				: nullptr;
+		}
+		pl_tex SnapCameraAt(int slot) const override
+		{
+			if (slot != 0 || !dejudder)
+				return nullptr;
+			Dejudder::IFieldSource::Set s;
+			return SnapshotFieldSet(dejudder->SnapshotGeneration(), s) == Dejudder::IFieldSource::SnapshotState::Valid
+				? dejudder->SnapCamera()
+				: nullptr;
+		}
 
 		// ---- SK-MV pass-through (TEMPORARY until P5c): Dejudder::IFieldSource ----------------------------------
 		// ONE source for the renderer's motion reads when the matcher is bound (RunDejudderEstimate binds it). Live: the motion segment's

@@ -49,6 +49,7 @@ namespace VpMotion
 		int gridW = 0, gridH = 0, blockSize = 0;   // blockSize in source px
 		float scaleToSourcePx = 1.0f;              // multiply a field vector by this to get source px
 		VpIndicator::Stamp stamp;                  // the stamp the field was computed under
+		int matcherSlot = -1;                      // -1 = live slot (fields_[0]), >= 0 = matcher snapshot slot
 	};
 
 	// F2 (camera fit input): the optical-flow engine's SEED of one source pair (the searching matcher's ofSearch pair, the
@@ -150,9 +151,11 @@ namespace VpMotion
 		bool globalGeneral = true;
 		float global[2][4] = {}, second[2][4] = {};
 		const float* costWeight = nullptr;
+		const float* costWeightBackward = nullptr;
 		int blocksX = 0, blocksY = 0;
 		int extrasBlockPx = 0;
 		const float* fbError = nullptr;
+		const float* fbErrorBackward = nullptr;
 		int extrasCellPx = 0;
 		double extrasUnitsPerEnginePx = 0;
 		// The engine's per-cell trust (OpticalFlowTrust::CellTrust), computed by the lease once per direction and tolerance, for as long as the pair is the engine's current lease (another pair's FlowOf drops the memo); null when

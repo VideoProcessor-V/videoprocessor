@@ -1605,6 +1605,7 @@ namespace VpMotion
 		// a valid snapshot/ahead slot, then evaluate PairServes ONCE on the matched candidate (GF-P4 MUST-11:
 		// never double-count ConfirmedCutRefusals across duplicate live/snapshot slots).
 		const FieldRecord* matched = nullptr;
+		int matchedSlot = -1;
 		pl_tex fwd = nullptr;
 		pl_tex trust = nullptr;
 		pl_tex bwd = nullptr;
@@ -1644,6 +1645,7 @@ namespace VpMotion
 			if (candidate != nullptr)
 			{
 				matched = &rec;
+				matchedSlot = (i == 0) ? -1 : rec.matcherSlot;
 				fwd = candidate;
 				break;
 			}
@@ -1663,6 +1665,7 @@ namespace VpMotion
 		out.scaleToSourcePx = 1.0f;  // the field's vectors are in source px
 		// The stamp of the pair's later frame from the bound Indicator (resync on); unbound: the default Stamp.
 		motionValidity.StampAt(matched->to, out.stamp);
+		out.matcherSlot = matchedSlot;
 		return true;
 	}
 
@@ -2036,14 +2039,28 @@ namespace VpMotion
 				out.global[d][k] = flow->global[d][k];
 				out.second[d][k] = flow->second[d][k];
 			}
-		if (flow->blocksX > 0 && flow->blocksY > 0 &&
-			flow->costWeight.size() == static_cast<size_t>(flow->blocksX) * static_cast<size_t>(flow->blocksY))
+		const int expectedBlocksX = (flow->halfW + MotionAhead::Flow::kBlockPx - 1) / MotionAhead::Flow::kBlockPx;
+		const int expectedBlocksY = (flow->halfH + MotionAhead::Flow::kBlockPx - 1) / MotionAhead::Flow::kBlockPx;
+		const size_t expectedBlocks = (expectedBlocksX > 0 && expectedBlocksY > 0)
+			? static_cast<size_t>(expectedBlocksX) * static_cast<size_t>(expectedBlocksY)
+			: size_t(0);
+		if (expectedBlocks > 0 && flow->blocksX == expectedBlocksX && flow->blocksY == expectedBlocksY)
 		{
-			out.costWeight = flow->costWeight.data();
-			out.blocksX = flow->blocksX;
-			out.blocksY = flow->blocksY;
+			if (flow->costWeight.size() == expectedBlocks)
+			{
+				out.costWeight = flow->costWeight.data();
+				out.blocksX = flow->blocksX;
+				out.blocksY = flow->blocksY;
+			}
+			if (flow->costWeightBackward.size() == expectedBlocks)
+			{
+				out.costWeightBackward = flow->costWeightBackward.data();
+				out.blocksX = flow->blocksX;
+				out.blocksY = flow->blocksY;
+			}
 		}
-		out.fbError = flow->fbError.size() == flowCells ? flow->fbError.data() : nullptr;
+		out.fbError = (flowCells > 0 && flow->fbError.size() == flowCells) ? flow->fbError.data() : nullptr;
+		out.fbErrorBackward = (flowCells > 0 && flow->fbErrorBackward.size() == flowCells) ? flow->fbErrorBackward.data() : nullptr;
 		out.extrasBlockPx = MotionAhead::Flow::kBlockPx;
 		out.extrasCellPx = NvOpticalFlow::Engine::Grid;
 		out.extrasUnitsPerEnginePx = 32.0;   // FbError reads S10.5
@@ -2087,8 +2104,12 @@ namespace VpMotion
 		const std::vector<uint8_t>& cost = backward ? f.backwardCost : f.forwardCost;
 		if (cells == 0 || vec.size() < cells * 2 || other.size() < cells * 2 || cost.size() < cells)
 			return nullptr;
-		const std::vector<float>* blockCost = &f.costWeight;
-		if (backward || !(f.blocksX == blocksX && f.blocksY == blocksY && f.costWeight.size() == static_cast<size_t>(blocksX) * static_cast<size_t>(blocksY)))
+		const size_t expectedBlocks = (blocksX > 0 && blocksY > 0)
+			? static_cast<size_t>(blocksX) * static_cast<size_t>(blocksY)
+			: size_t(0);
+		const std::vector<float>& preCost = backward ? f.costWeightBackward : f.costWeight;
+		const std::vector<float>* blockCost = &preCost;
+		if (expectedBlocks == 0 || f.blocksX != blocksX || f.blocksY != blocksY || preCost.size() != expectedBlocks)
 		{
 			if (costWeightRecomputes)
 				costWeightRecomputes->fetch_add(1, std::memory_order_relaxed);
@@ -2096,8 +2117,9 @@ namespace VpMotion
 				return nullptr;
 			blockCost = &blockCostLocal;
 		}
-		const std::vector<float>* cellError = &f.fbError;
-		if (backward || f.fbError.size() != cells)
+		const std::vector<float>& preErr = backward ? f.fbErrorBackward : f.fbError;
+		const std::vector<float>* cellError = &preErr;
+		if (cells == 0 || preErr.size() != cells)
 		{
 			if (fbErrorRecomputes)
 				fbErrorRecomputes->fetch_add(1, std::memory_order_relaxed);

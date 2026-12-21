@@ -234,8 +234,14 @@ namespace Vpv
 					const bool fromSnapshot = facts.engineField && field.fwd != nullptr && field.fwd != h.dejudder->Field();
 					pl_tex warpField = (facts.engineField && field.fwd != nullptr) ? field.fwd : h.dejudder->Field();
 					pl_tex warpTrust = (facts.engineField && field.trust != nullptr) ? field.trust : h.dejudder->FrameTrust();
-					pl_tex warpSub = fromSnapshot ? h.dejudder->SnapSubField() : h.dejudder->SubField();
-					pl_tex warpCamera = fromSnapshot ? h.dejudder->SnapCamera() : h.dejudder->Camera();
+					// Wave D (Pack #1 + BLKR-3): use indexed snapshot accessors via field.matcherSlot when serving
+					// a snapshot slot (never alias slot 0 for other slots; sub/camera are legally optional nullptr).
+					pl_tex warpSub = fromSnapshot
+						? (field.matcherSlot >= 0 ? h.vectorEngine.SnapSubFieldAt(field.matcherSlot) : nullptr)
+						: h.dejudder->SubField();
+					pl_tex warpCamera = fromSnapshot
+						? (field.matcherSlot >= 0 ? h.vectorEngine.SnapCameraAt(field.matcherSlot) : nullptr)
+						: h.dejudder->Camera();
 					float camHomography[9] = {};
 					bool hasCamHomography = false;
 					VpSkeleton::AcquireResult camLabelsPin;

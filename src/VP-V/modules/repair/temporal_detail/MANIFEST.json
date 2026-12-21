@@ -28,6 +28,7 @@
     "src/VP-V/modules/repair/temporal_detail/v2/TdV2GpuLateCarry.h",
     "src/VP-V/modules/repair/temporal_detail/v2/TdV2Settings.h",
     "src/VP-V/modules/repair/temporal_detail/v2/TdV2SharedProducts.h",
+    "src/VP-V/modules/repair/temporal_detail/host/TdFlowBridge.h",
     "src/VP-V/modules/repair/temporal_detail/host/TdHostConnection.h",
     "src/VP-V/modules/repair/temporal_detail/host/TdHostConnection.cpp",
     "src/VP-V/modules/repair/temporal_detail/host/TdHostPassSetup.inl",

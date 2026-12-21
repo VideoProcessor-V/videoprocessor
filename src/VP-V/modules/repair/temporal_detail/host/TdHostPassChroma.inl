@@ -509,33 +509,61 @@
 		gpu_->lastActiveRefs = go.activeRefCount;
 		gpu_->lastLateCarryApplied = false;
 
-		char sumBuf[320] = {};
+		char sumBuf[448] = {};
 		const bool missingExpectedMotion = !perPictureOnly && seq >= 1u &&
 			(!hasPrevMotion || (!horizonDecision_.backwardOnly && horizonDecision_.activeLeadE > 0 && !hasNextMotion));
 		if (p10Frame == nullptr || nextCleanTex == nullptr || missingExpectedMotion)
 		{
-			std::snprintf(sumBuf, sizeof(sumBuf),
-				"%s, refs=%zu, chroma=%s, carry=%s, bandRing=%llu/%llu, p10=%s, next=%s, mot=%d/%d",
+			if (missingExpectedMotion)
+			{
+				const char* pWhy = (prevMotWhy != nullptr && prevMotWhy[0] != '\0') ? prevMotWhy : "-";
+				const char* nWhy = (nextMotWhy != nullptr && nextMotWhy[0] != '\0') ? nextMotWhy : "-";
+				std::snprintf(sumBuf, sizeof(sumBuf),
+					"%s, refs=%zu, chroma=%s, carry=%s, bandRing=%llu/%llu, p10=%s, next=%s, mot=%d/%d, motSrc=%s/%s, motWhy=%s/%s",
+					HorizonShortTag(horizonDecision_.level),
+					go.activeRefCount,
+					chromaApplied ? "active" : (hasChromaPlanes ? (gpu_->chromaFallbackEngaged ? "failed" : "shed") : "luma-only"),
+					gpu_->lumaEngine.HasCarry() ? "warm" : "cold",
+					static_cast<unsigned long long>(go.bandRingHits),
+					static_cast<unsigned long long>(go.bandRingMisses),
+					p10Diag,
+					nextDiag,
+					hasPrevMotion ? 1 : 0,
+					hasNextMotion ? 1 : 0,
+					prevMotSrc,
+					nextMotSrc,
+					pWhy,
+					nWhy);
+			}
+			else
+			{
+				std::snprintf(sumBuf, sizeof(sumBuf),
+					"%s, refs=%zu, chroma=%s, carry=%s, bandRing=%llu/%llu, p10=%s, next=%s, mot=%d/%d, motSrc=%s/%s",
+					HorizonShortTag(horizonDecision_.level),
+					go.activeRefCount,
+					chromaApplied ? "active" : (hasChromaPlanes ? (gpu_->chromaFallbackEngaged ? "failed" : "shed") : "luma-only"),
+					gpu_->lumaEngine.HasCarry() ? "warm" : "cold",
+					static_cast<unsigned long long>(go.bandRingHits),
+					static_cast<unsigned long long>(go.bandRingMisses),
+					p10Diag,
+					nextDiag,
+					hasPrevMotion ? 1 : 0,
+					hasNextMotion ? 1 : 0,
+					prevMotSrc,
+					nextMotSrc);
+			}
+		}
+		else
+		{
+			std::snprintf(sumBuf, sizeof(sumBuf), "%s, refs=%zu, chroma=%s, carry=%s, bandRing=%llu/%llu, motSrc=%s/%s",
 				HorizonShortTag(horizonDecision_.level),
 				go.activeRefCount,
 				chromaApplied ? "active" : (hasChromaPlanes ? (gpu_->chromaFallbackEngaged ? "failed" : "shed") : "luma-only"),
 				gpu_->lumaEngine.HasCarry() ? "warm" : "cold",
 				static_cast<unsigned long long>(go.bandRingHits),
 				static_cast<unsigned long long>(go.bandRingMisses),
-				p10Diag,
-				nextDiag,
-				hasPrevMotion ? 1 : 0,
-				hasNextMotion ? 1 : 0);
-		}
-		else
-		{
-			std::snprintf(sumBuf, sizeof(sumBuf), "%s, refs=%zu, chroma=%s, carry=%s, bandRing=%llu/%llu",
-				HorizonShortTag(horizonDecision_.level),
-				go.activeRefCount,
-				chromaApplied ? "active" : (hasChromaPlanes ? (gpu_->chromaFallbackEngaged ? "failed" : "shed") : "luma-only"),
-				gpu_->lumaEngine.HasCarry() ? "warm" : "cold",
-				static_cast<unsigned long long>(go.bandRingHits),
-				static_cast<unsigned long long>(go.bandRingMisses));
+				prevMotSrc,
+				nextMotSrc);
 		}
 		if (slotIdx == 0)
 		{

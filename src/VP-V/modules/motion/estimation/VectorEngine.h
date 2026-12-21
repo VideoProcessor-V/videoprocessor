@@ -112,6 +112,9 @@ namespace VpMotion
 		virtual pl_tex LiveBwd() const { return nullptr; }
 		virtual pl_tex SnapTrustAt(int) const { return nullptr; }
 		virtual pl_tex SnapBwdAt(int) const { return nullptr; }
+		// Wave D (Pack #1): indexed snapshot sub-field & camera accessors (never silently alias slot 0 for other slots).
+		virtual pl_tex SnapSubFieldAt(int) const { return nullptr; }
+		virtual pl_tex SnapCameraAt(int) const { return nullptr; }
 	};
 
 	// K4: the guidance sink handed to the pre-estimate hook, 1:1 onto the matcher's SetCameraGuidance.
@@ -311,6 +314,10 @@ namespace VpMotion
 
 		// ---- P5a-5: the matcher estimate and its K4 pre-estimate hook (render thread) ---------------------------
 		// The estimate state binds itself as the engine's view of the matcher (null = unbound).
+		// Render thread: look up indexed snapshot sub-field / camera textures through the bound IMatcherView.
+		pl_tex SnapSubFieldAt(int slot) const { return (matcher_ != nullptr && slot >= 0) ? matcher_->SnapSubFieldAt(slot) : nullptr; }
+		pl_tex SnapCameraAt(int slot) const { return (matcher_ != nullptr && slot >= 0) ? matcher_->SnapCameraAt(slot) : nullptr; }
+
 		void BindMatcher(const IMatcherView* matcher);
 		// Runs the matcher's estimate of the pair (aSequence, bSequence). With a pre-estimate hook registered and
 		// `hookable` (not the warm-up's dummy estimate): BeforeEstimate(ctx, sink) right before, AfterEstimate(pairSeq,

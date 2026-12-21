@@ -172,7 +172,7 @@ namespace MotionAhead
 		flow.globalGeneral = general;
 	}
 
-	void FlowExtras(Flow& flow)
+	void FlowExtras(Flow& flow, bool computeBackward)
 	{
 		flow.blocksX = (flow.halfW + Flow::kBlockPx - 1) / Flow::kBlockPx;
 		flow.blocksY = (flow.halfH + Flow::kBlockPx - 1) / Flow::kBlockPx;
@@ -181,6 +181,19 @@ namespace MotionAhead
 			flow.costWeight.clear();
 		if (!OpticalFlowTrust::FbError(flow.forward, flow.backward, flow.gridW, flow.gridH, NvOpticalFlow::Engine::Grid, flow.fbError))
 			flow.fbError.clear();
+		if (computeBackward)
+		{
+			if (!OpticalFlowTrust::CostWeights(flow.backwardCost, flow.gridW, flow.gridH, NvOpticalFlow::Engine::Grid,
+					Flow::kBlockPx, flow.blocksX, flow.blocksY, flow.costWeightBackward))
+				flow.costWeightBackward.clear();
+			if (!OpticalFlowTrust::FbError(flow.backward, flow.forward, flow.gridW, flow.gridH, NvOpticalFlow::Engine::Grid, flow.fbErrorBackward))
+				flow.fbErrorBackward.clear();
+		}
+		else
+		{
+			flow.costWeightBackward.clear();
+			flow.fbErrorBackward.clear();
+		}
 	}
 
 	namespace Pipeline

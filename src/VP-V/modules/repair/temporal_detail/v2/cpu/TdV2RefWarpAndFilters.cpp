@@ -484,6 +484,7 @@ namespace TdV2
 		std::vector<double> cellConf(n, 1.0);
 		std::vector<double> cellFbGate(n, 1.0);
 		std::vector<double> cellFbErr(n, 0.0);
+		std::vector<uint8_t> cellHasFb(n, 0u);
 		std::vector<uint8_t> fastObjHit(n, 0u);
 		std::vector<uint8_t> finiteCell(n, 0u);
 		const bool hasConf = !mf.confidence.empty();
@@ -519,17 +520,21 @@ namespace TdV2
 			if (hasFbErr)
 			{
 				const double rawFb = mf.fbErrorPx[i];
-				if (!std::isfinite(rawFb) || rawFb < 0.0)
+				if (!std::isfinite(rawFb))
 				{
 					out.nonFiniteCellMask[i] = 1u;
 					++out.nonFiniteCells;
 					continue;
 				}
-				cellFbErr[i] = rawFb;
-				if (enableHardFbOcclusionGate)
+				if (rawFb >= 0.0)
 				{
-					// Pass 4 C1 continuous forward/backward occlusion ramp: 1.0 at <= 0.25 px, exact 0.0 at >= 1.0 px.
-					cellFbGate[i] = 1.0 - RampMath::Smoothstep(kStillObjectSpeedPx, kHardFbOcclusionPx, rawFb);
+					cellHasFb[i] = 1u;
+					cellFbErr[i] = rawFb;
+					if (enableHardFbOcclusionGate)
+					{
+						// Pass 4 C1 continuous forward/backward occlusion ramp: 1.0 at <= 0.25 px, exact 0.0 at >= 1.0 px.
+						cellFbGate[i] = 1.0 - RampMath::Smoothstep(kStillObjectSpeedPx, kHardFbOcclusionPx, rawFb);
+					}
 				}
 			}
 			finiteCell[i] = 1u;
@@ -603,7 +608,8 @@ namespace TdV2
 				if (enableEvidenceMotionGate)
 				{
 					const double selfShear = cellShear[idx];
-					const bool lockedInterior = hasFbErr && enableHardFbOcclusionGate &&
+					const bool selfHasFb = (cellHasFb[idx] != 0u);
+					const bool lockedInterior = selfHasFb && enableHardFbOcclusionGate &&
 					                            (cellFbErr[idx] <= kStillObjectSpeedPx) &&
 					                            (selfShear <= kStillObjectSpeedPx);
 					double fbDilatedSpd = 0.0;
@@ -627,7 +633,7 @@ namespace TdV2
 								const double nShear = cellShear[nIdx];
 								const double nFbStr = (fastObjHit[nIdx] != 0u)
 									? 1.0
-									: (enableHardFbOcclusionGate
+									: ((cellHasFb[nIdx] != 0u && enableHardFbOcclusionGate)
 										? SmoothstepC1(kStillObjectSpeedPx, kHardFbOcclusionPx, cellFbErr[nIdx])
 										: 0.0);
 								const double nShearStr = SmoothstepC1(kStillObjectSpeedPx, kFastObjectCutoffPx, nShear);
@@ -635,7 +641,7 @@ namespace TdV2
 								if (emitStr <= 0.0)
 									continue;
 
-								if (!hasFbErr && nFbStr <= 0.0 && selfShear <= kStillObjectSpeedPx)
+								if (!selfHasFb && nFbStr <= 0.0 && selfShear <= kStillObjectSpeedPx)
 								{
 									const double vDiff = std::hypot(relVx[nIdx] - relVx[idx], relVy[nIdx] - relVy[idx]) * invSpan;
 									if (vDiff <= kStillObjectSpeedPx)
@@ -716,7 +722,7 @@ namespace TdV2
 						const double nSpd = relSpeed[nIdx];
 						const double nFbStr = (fastObjHit[nIdx] != 0u)
 							? 1.0
-							: (enableHardFbOcclusionGate
+							: ((cellHasFb[nIdx] != 0u && enableHardFbOcclusionGate)
 								? RampMath::Smoothstep(kStillObjectSpeedPx, kHardFbOcclusionPx, cellFbErr[nIdx])
 								: 0.0);
 						const double nSpdStr = RampMath::Smoothstep(kStillObjectSpeedPx, kFastObjectCutoffPx, nSpd);

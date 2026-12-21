@@ -37,7 +37,7 @@ bool td_cell_rel_motion(
     int rk, int cx, int cy,
     out vec2 relVec, out float spanDist, out float spdPerFrame,
     out int clsOut, out float confOut, out float fbErrOut, out float fbGateOut,
-    out bool fastMaskHit, out bool wasNonFinite)
+    out bool hasFbOut, out bool fastMaskHit, out bool wasNonFinite)
 {
     relVec = vec2(0.0);
     spanDist = 0.0;
@@ -45,6 +45,7 @@ bool td_cell_rel_motion(
     confOut = 1.0;
     fbErrOut = 0.0;
     fbGateOut = 1.0;
+    hasFbOut = false;
     fastMaskHit = (u_has_fast_obj_mask > 0.5) && (texelFetch(fast_object_mask, ivec2(cx, cy), 0).x > 0.5);
     wasNonFinite = false;
     int slot = clamp(td_motion_slot(rk), 0, 2);
@@ -80,7 +81,7 @@ bool td_cell_rel_motion(
     }
     if ((int(round(u_motion_meta_has_fb)) & (1 << slot)) != 0)
     {
-        if (td_is_bad(mm.w) || mm.w < 0.0)
+        if (td_is_bad(mm.w))
         {
             spdPerFrame = TD_FAST_CUTOFF * 2.0;
             confOut = 0.0;
@@ -88,9 +89,13 @@ bool td_cell_rel_motion(
             wasNonFinite = true;
             return false;
         }
-        fbErrOut = mm.w;
-        if (u_enable_hard_fb_gate > 0.5)
-            fbGateOut = 1.0 - td_hermite_ramp(TD_STILL_SPEED, TD_HARD_FB_OCCLUSION_PX, mm.w);
+        if (mm.w >= 0.0)
+        {
+            hasFbOut = true;
+            fbErrOut = mm.w;
+            if (u_enable_hard_fb_gate > 0.5)
+                fbGateOut = 1.0 - td_hermite_ramp(TD_STILL_SPEED, TD_HARD_FB_OCCLUSION_PX, mm.w);
+        }
     }
     relVec = mv.xy - mv.zw;
     spanDist = sqrt(dot(relVec, relVec));
@@ -112,7 +117,7 @@ float td_cell_shear(int rk, int cx, int cy, vec2 selfRelVec)
         vec4 nmm = texelFetch(motion_meta, ivec2(slot * TD_CW + nx, ny), 0);
         if (td_is_bad(nmm.x) || td_is_bad(nmm.y)) continue;
         if (u_motion_meta_has_conf > 0.5 && td_is_bad(nmm.z)) continue;
-        if (((int(round(u_motion_meta_has_fb)) & (1 << slot)) != 0) && (td_is_bad(nmm.w) || nmm.w < 0.0)) continue;
+        if (((int(round(u_motion_meta_has_fb)) & (1 << slot)) != 0) && td_is_bad(nmm.w)) continue;
         int nCls = int(round(nmm.x));
         if (nmm.y < 0.5 || nCls == TD_CLS_OVERLAY) continue;
         if (td_is_bad(nmv.x) || td_is_bad(nmv.y) || td_is_bad(nmv.z) || td_is_bad(nmv.w)) continue;
@@ -205,11 +210,12 @@ int selfCls = 0;
 float selfConf = 1.0;
 float selfFbErr = 0.0;
 float selfFbGate = 1.0;
+bool selfHasFb = false;
 bool selfFastMask = false;
 bool selfBad = false;
 bool selfOk = td_cell_rel_motion(
     rk, cx, cy, selfRelVec, selfSpanDist, selfSpd,
-    selfCls, selfConf, selfFbErr, selfFbGate, selfFastMask, selfBad);
+    selfCls, selfConf, selfFbErr, selfFbGate, selfHasFb, selfFastMask, selfBad);
 if (!selfOk)
 {
     float zFlag = selfBad ? 1.0 : ((selfCls == TD_CLS_OVERLAY) ? -1.0 : 0.0);
@@ -230,8 +236,7 @@ float invCellPx = 1.0 / max(1.0, float(TD_CELL_PX));
 if (u_enable_evidence_motion_gate > 0.5)
 {
     float selfShear = td_cell_shear(rk, cx, cy, selfRelVec);
-    bool hasFbMeta = ((int(round(u_motion_meta_has_fb)) & (1 << clamp(td_motion_slot(rk), 0, 2))) != 0);
-    bool lockedInterior = hasFbMeta && (u_enable_hard_fb_gate > 0.5) && (selfFbErr <= TD_STILL_SPEED) && (selfShear <= TD_STILL_SPEED);
+    bool lockedInterior = selfHasFb && (u_enable_hard_fb_gate > 0.5) && (selfFbErr <= TD_STILL_SPEED) && (selfShear <= TD_STILL_SPEED);
     float fbDilatedSpd = 0.0;
     if (!lockedInterior)
     {
@@ -252,17 +257,18 @@ if (u_enable_evidence_motion_gate > 0.5)
                 float nConf = 1.0;
                 float nFbErr = 0.0;
                 float nFbGate = 1.0;
+                bool nHasFb = false;
                 bool nFastMask = false;
                 bool nBad = false;
                 if (!td_cell_rel_motion(
                         rk, nx, ny, nRelVec, nSpanDist, nSpd,
-                        nCls, nConf, nFbErr, nFbGate, nFastMask, nBad) || nCls == TD_CLS_OVERLAY)
+                        nCls, nConf, nFbErr, nFbGate, nHasFb, nFastMask, nBad) || nCls == TD_CLS_OVERLAY)
                     continue;
 
                 float nShear = td_cell_shear(rk, nx, ny, nRelVec);
                 float nFbStr = nFastMask
                     ? 1.0
-                    : ((u_enable_hard_fb_gate > 0.5)
+                    : ((nHasFb && u_enable_hard_fb_gate > 0.5)
                         ? td_hermite_ramp(TD_STILL_SPEED, TD_HARD_FB_OCCLUSION_PX, nFbErr)
                         : 0.0);
                 float nShearStr = td_hermite_ramp(TD_STILL_SPEED, TD_FAST_CUTOFF, nShear);
@@ -270,7 +276,7 @@ if (u_enable_evidence_motion_gate > 0.5)
                 if (emitStr <= 0.0)
                     continue;
 
-                if (!hasFbMeta && nFbStr <= 0.0 && selfShear <= TD_STILL_SPEED)
+                if (!selfHasFb && nFbStr <= 0.0 && selfShear <= TD_STILL_SPEED)
                 {
                     float vDiff = length(nRelVec - selfRelVec) * invSpanEv;
                     if (vDiff <= TD_STILL_SPEED)
@@ -347,16 +353,17 @@ for (int dy = -maxRad; dy <= maxRad; ++dy)
         float nConf = 1.0;
         float nFbErr = 0.0;
         float nFbGate = 1.0;
+        bool nHasFb = false;
         bool nFastMask = false;
         bool nBad = false;
         if (!td_cell_rel_motion(
                 rk, nx, ny, nRelVec, nSpanDist, nSpd,
-                nCls, nConf, nFbErr, nFbGate, nFastMask, nBad) || nCls == TD_CLS_OVERLAY)
+                nCls, nConf, nFbErr, nFbGate, nHasFb, nFastMask, nBad) || nCls == TD_CLS_OVERLAY)
             continue;
 
         float nFbStr = nFastMask
             ? 1.0
-            : ((u_enable_hard_fb_gate > 0.5)
+            : ((nHasFb && u_enable_hard_fb_gate > 0.5)
                 ? td_hermite_ramp(TD_STILL_SPEED, TD_HARD_FB_OCCLUSION_PX, nFbErr)
                 : 0.0);
         float nSpdStr = td_hermite_ramp(TD_STILL_SPEED, TD_FAST_CUTOFF, nSpd);
