@@ -861,6 +861,9 @@ namespace Vpv
 			// still runs SeedCarriedCpuFrom for pure causal CPU products (P1/P4). Cleared on teardown / OnQueue discontinuity.
 			std::shared_ptr<Bundle> pendingCarryBundle;
 			std::atomic<uint64_t> pendingCarryEpoch{ 0 };
+			// Monotonic discontinuity counter bumped on OnQueue discontinuities and resync-era swaps (Dekker-ordered with
+			// StopBundle's bundle removal -> pendingCarryBundle install so no concurrent discontinuity slips across the gap).
+			std::atomic<uint64_t> queueDiscontinuityGen{ 0 };
 			// face.mask (brief C; [vpv.skeleton] face_detect, default off): the unit's producer (own worker thread; atomic_load/store
 			// so OnQueue / resync era callbacks can call Reset() safely from any thread), its tap sink "face", and its owner fill in
 			// the renderer's memo. All null / false while off: nothing decoded, no thread, no product (no cost).
@@ -1416,6 +1419,12 @@ namespace Vpv
 			// st.pendingCarryBundle (threads stopped, GPU pointers cleared) so the next Begin() seeds pure CPU carry.
 			void StopBundle(HostState& st, bool preserveCpuCarry = false)
 			{
+				// Snapshot discontinuity generation and memo epoch BEFORE removing st.bundle so any concurrent
+				// OnQueue / resync-era callback that misses both st.bundle and st.pendingCarryBundle during the
+				// StopBundle teardown window is detected after the seq_cst fence below.
+				const std::shared_ptr<Bundle> curBefore = std::atomic_load(&st.bundle);
+				const uint64_t savedEpoch = (curBefore && curBefore->memo) ? curBefore->memo->Epoch() : 0u;
+				const uint64_t savedDiscGen = st.queueDiscontinuityGen.load(std::memory_order_acquire);
 				std::shared_ptr<Bundle> old = std::atomic_exchange(&st.bundle, std::shared_ptr<Bundle>());
 				if (old)
 				{
@@ -1428,15 +1437,18 @@ namespace Vpv
 						st.dispatcher->SetP13Lookup(nullptr);
 					}
 					VpSkeleton::UnbindLaneFromMemo(old->lane, *old->memo);   // L-CORE: on the render thread, after the join
-					if (preserveCpuCarry)
+					if (preserveCpuCarry && old == curBefore)
 					{
 						old->lane.SetGpuDispatcher(nullptr);
 						old->wiring.dispatcher = nullptr;
-						const uint64_t savedEpoch = old->memo ? old->memo->Epoch() : 0u;
+						old->boundGpuHandleOf = {};
+						if (old->job12)
+							old->job12->SetBeginGate({});
 						st.pendingCarryEpoch.store(savedEpoch, std::memory_order_release);
 						std::atomic_store(&st.pendingCarryBundle, old);
 						std::atomic_thread_fence(std::memory_order_seq_cst);
-						if (old->memo && old->memo->Epoch() != savedEpoch)
+						if (st.queueDiscontinuityGen.load(std::memory_order_acquire) != savedDiscGen
+							|| (old->memo && old->memo->Epoch() != savedEpoch))
 						{
 							st.pendingCarryEpoch.store(0u, std::memory_order_release);
 							if (const std::shared_ptr<Bundle> stale = std::atomic_exchange(&st.pendingCarryBundle, std::shared_ptr<Bundle>()))
@@ -1444,7 +1456,7 @@ namespace Vpv
 						}
 					}
 				}
-				if (!preserveCpuCarry)
+				if (!preserveCpuCarry || old != curBefore)
 				{
 					st.pendingCarryEpoch.store(0u, std::memory_order_release);
 					std::atomic_store(&st.pendingCarryBundle, std::shared_ptr<Bundle>());
@@ -2905,6 +2917,8 @@ namespace Vpv
 							const std::shared_ptr<Resync::HostResync> curHr = Resync::ResyncExtension::LookupFor(host);
 							if (!curHr || curHr->seal.Eras() > 1u)
 							{
+								s2->queueDiscontinuityGen.fetch_add(1u, std::memory_order_acq_rel);
+								std::atomic_thread_fence(std::memory_order_seq_cst);
 								s2->pendingCarryEpoch.store(0u, std::memory_order_release);
 								if (const std::shared_ptr<Bundle> pb = std::atomic_exchange(&s2->pendingCarryBundle, std::shared_ptr<Bundle>()))
 									pb->lane.ClearCarried();
@@ -5030,7 +5044,8 @@ namespace Vpv
 					mhq->resetPresentLag.store(true, std::memory_order_release);
 					if (const std::shared_ptr<HostState> hst = std::atomic_load(&rec->lane))
 					{
-						std::atomic_thread_fence(std::memory_order_seq_cst);   // Dekker ordering against Begin's atomic_store(bundle) -> Epoch()
+						hst->queueDiscontinuityGen.fetch_add(1u, std::memory_order_acq_rel);
+						std::atomic_thread_fence(std::memory_order_seq_cst);   // Dekker ordering against Begin's atomic_store(bundle) -> Epoch() and StopBundle -> queueDiscontinuityGen
 						if (const std::shared_ptr<Bundle> qb = std::atomic_load(&hst->bundle))
 							qb->lane.ClearCarried();
 						hst->pendingCarryEpoch.store(0u, std::memory_order_release);
