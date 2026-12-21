@@ -3070,6 +3070,19 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 			{
 				TdV2::TdV2Plane peakMaster = BuildTdCleanMasterPlane(W, H, 0.0, 0.0);
 				TdV2::TdV2Plane valleyDamaged = BuildTdDamagedValleyPlane(peakMaster, 0.82, 0.45, 4.0);
+				// Add persistent sharp structural step edges (16 px period -> step on every 8x8 FocusMap block
+				// boundary, identical on both peak and valley) modeling real GOP compression where structural
+				// edges remain in-focus (FocusMap defocus == 0.0 -> 0 false rack-focus vetoes) while fine
+				// texture attenuates on valley frames. Peak-minus-valley difference is unchanged at every pixel.
+				for (int y = 0; y < H; ++y)
+				{
+					for (int x = 0; x < W; ++x)
+					{
+						const double step = ((x % 16) < 8) ? 60.0 : -60.0;
+						peakMaster.at(x, y) = ClampRange(peakMaster.at(x, y) + step, 96.0, 904.0);
+						valleyDamaged.at(x, y) = ClampRange(valleyDamaged.at(x, y) + step, 96.0, 904.0);
+					}
+				}
 				// Stamp top-left corner marker {4..20}x{4..12} (strictly outside interior {48,36,W-48,H-36})
 				// so valley selection never flips parity when startup prime drops D is odd:
 				for (int my = 4; my < 12; ++my)

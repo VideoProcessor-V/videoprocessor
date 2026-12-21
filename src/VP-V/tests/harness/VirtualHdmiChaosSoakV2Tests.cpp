@@ -1124,19 +1124,29 @@ namespace VirtualHdmiChaosSoakV2Test
 		// =====================================================================
 		// RunSoakLeg -> ChaosSoakV2 Oracles 1..6 Extraction Helpers
 		// =====================================================================
+		struct IntentionalSkipAccounting
+		{
+			int preDrainSkips = 0;
+			int maxPreDrainSkips = 0;
+			int postCapSkips = 0;
+			static constexpr int kMaxPostCapSkips = 1;
+		};
+
 		SoakLegResult ExecuteSoakLegUnderOracle1(
 			const SoakLegOptions& origOpt,
 			const std::vector<std::vector<BYTE>>& framePool,
 			const NvidiaAdapterMonitor& nvMon,
 			const std::string& cfgPath,
 			ChaosSoakV2::Oracle1LegTrace& outO1,
-			bool allowExpectedLutParseError = false)
+			bool allowExpectedLutParseError = false,
+			const IntentionalSkipAccounting* skipAccounting = nullptr)
 		{
 			SoakLegOptions opt = origOpt;
 			SoakLegResult leg;
 			outO1 = ChaosSoakV2::Oracle1LegTrace{};
 			outO1.legName = opt.name;
 			outO1.expectedFramesSubmitted = opt.totalFrames;
+			int observedSkippedSends = 0;
 
 			// HIGH-4: Record memory telemetry from frame 0 (including warmup frames 0 .. warmupFrames-1)
 			// so Oracle 3 enforces the hard 4 GB RTX 3050 Ti ceiling across ALL frames without blind spots.
@@ -1191,6 +1201,8 @@ namespace VirtualHdmiChaosSoakV2Test
 				if (userOnFrame)
 				{
 					const FrameAction act = userOnFrame(f, h, state, slotBuf);
+					if (!act.send)
+						++observedSkippedSends;
 					if (act.rebuildRendererForState && h.renderer != nullptr)
 					{
 						const uint64_t preTotal = h.renderer->DroppedFrameCount();
@@ -1278,8 +1290,17 @@ namespace VirtualHdmiChaosSoakV2Test
 				if (!leg.presented && !opt.allowOccludedOffscreen)
 					return;
 				guard.AdvanceStage(ChaosSoakV2::LegLifecycleStage::Started);
+				if (skipAccounting != nullptr &&
+					skipAccounting->preDrainSkips >= 0 &&
+					skipAccounting->preDrainSkips <= skipAccounting->maxPreDrainSkips &&
+					skipAccounting->postCapSkips >= 0 &&
+					skipAccounting->postCapSkips <= IntentionalSkipAccounting::kMaxPostCapSkips &&
+					observedSkippedSends == (skipAccounting->preDrainSkips + skipAccounting->postCapSkips))
+				{
+					outO1.expectedFramesSubmitted = (std::max)(0, opt.totalFrames - observedSkippedSends);
+				}
 				outO1.actualFramesSubmitted = leg.framesSent;
-				if (leg.framesSent >= opt.totalFrames)
+				if (leg.framesSent >= outO1.expectedFramesSubmitted)
 					guard.AdvanceStage(ChaosSoakV2::LegLifecycleStage::MainLoopCompleted);
 				guard.AdvanceStage(ChaosSoakV2::LegLifecycleStage::StoppedAndDestroyed);
 
@@ -1857,6 +1878,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			bool preInjected = false;
 			long long lastDrainedPreTotal = -1;
 			int lastDrainFrame = -1;
+			IntentionalSkipAccounting skips;
 			bool postCapDone = false;
 			int postCapFrame = -1;
 			bool completed = false;
@@ -1984,6 +2006,11 @@ namespace VirtualHdmiChaosSoakV2Test
 				&& (ioState.lastDrainedPreTotal != ioState.preTotal
 					|| (ioState.lastDrainFrame >= 0 && f >= ioState.lastDrainFrame + 4)))
 			{
+				const int preWindow = (std::max)(0, mutateDeadlineFrame - (preInjectFrame + 6));
+				ioState.skips.maxPreDrainSkips = (preWindow > 0) ? (preWindow / 4 + 2) : 0;
+				++ioState.skips.preDrainSkips;
+				Assert::IsTrue(ioState.skips.preDrainSkips <= ioState.skips.maxPreDrainSkips,
+					WideOf(label + ": pre-mutation drain skips exceeded derived bound").c_str());
 				ioState.lastDrainedPreTotal = ioState.preTotal;
 				ioState.lastDrainFrame = f;
 				ioAction.send = false;
@@ -2155,7 +2182,12 @@ namespace VirtualHdmiChaosSoakV2Test
 			ioState.postCapFrame = f;
 			ioAction.reanchorClock = true;
 			if (tSteady > 0 && h.renderer->GetFrameQueueSize() >= tSteady)
+			{
+				++ioState.skips.postCapSkips;
+				Assert::IsTrue(ioState.skips.postCapSkips <= IntentionalSkipAccounting::kMaxPostCapSkips,
+					WideOf(label + ": post-capPost drain skips exceeded bound 1").c_str());
 				ioAction.send = false;
+			}
 		}
 
 		ChaosSoakV2::RepeatReuseInvalidationCheck BuildVerifiedRepeatReuseCheck(
@@ -2605,7 +2637,8 @@ namespace VirtualHdmiChaosSoakV2Test
 			}
 
 			ChaosSoakV2::Oracle1LegTrace o1Main;
-			const SoakLegResult legMain = ExecuteSoakLegUnderOracle1(optMain, { sdrLetterboxP010 }, env.nvMon, env.cfgPath, o1Main);
+			const SoakLegResult legMain = ExecuteSoakLegUnderOracle1(
+				optMain, { sdrLetterboxP010 }, env.nvMon, env.cfgPath, o1Main, false, &warpReuseState.skips);
 			if (env.hardwareMode)
 			{
 				Assert::IsTrue(postRebuildNonZeroVramSamples >= 2u,
@@ -3497,7 +3530,8 @@ namespace VirtualHdmiChaosSoakV2Test
 
 			ChaosSoakV2::Oracle1LegTrace o1LegA;
 			vramAfterWarmPreLegAMiB = logVramCheckpoint("after-warmOpt-before-legA");
-			const SoakLegResult legA = ExecuteSoakLegUnderOracle1(opt4k, { frame4kHdrPqP010 }, env.nvMon, env.cfgPath, o1LegA);
+			const SoakLegResult legA = ExecuteSoakLegUnderOracle1(
+				opt4k, { frame4kHdrPqP010 }, env.nvMon, env.cfgPath, o1LegA, false, &legAReuseState.skips);
 			logLegMemSamples("legA-4K60Lean", legA.memorySamples);
 			logVramCheckpoint("after-legA-closed");
 			const ChaosSoakV2::Oracle2ScratchSnapshot o2LegA = ExtractOracle2FromLeg(opt4k.name, legA);
@@ -3541,7 +3575,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				opt4kRealtime.queueCapacity = 10;
 				opt4kRealtime.queueDelayBudgetMs = 80;
 				opt4kRealtime.queueStartupPolicy = 2;
-				opt4kRealtime.queueSteadyPolicy = 3; // Caps desired=3 (stale_age scales to 168 ms, leaving ~36 ms headroom at ~5.3 ms un-instrumented render)
+				opt4kRealtime.queueSteadyPolicy = 3; // Caps desired=3 (exact 24000/1001 stale_age = (3+1)*41.7083 = 166.83 ms, ~36.4 ms headroom at ~5.3 ms render)
 				opt4kRealtime.totalFrames = 32;
 				opt4kRealtime.warmupFrames = 8;
 				opt4kRealtime.allowOccludedOffscreen = true;
@@ -4595,7 +4629,8 @@ namespace VirtualHdmiChaosSoakV2Test
 				};
 
 				ChaosSoakV2::Oracle1LegTrace o1;
-				const SoakLegResult leg = ExecuteSoakLegUnderOracle1(opt, { *chosenFrame }, env.nvMon, env.cfgPath, o1);
+				const SoakLegResult leg = ExecuteSoakLegUnderOracle1(
+					opt, { *chosenFrame }, env.nvMon, env.cfgPath, o1, false, &runReuseState.skips);
 				const ChaosSoakV2::Oracle2ScratchSnapshot o2 = ExtractOracle2FromLeg(opt.name, leg);
 				AssertOracleVerdict(ChaosSoakV2::EvaluateOracle2ScratchShortageAndBalance(o2), opt.name);
 
