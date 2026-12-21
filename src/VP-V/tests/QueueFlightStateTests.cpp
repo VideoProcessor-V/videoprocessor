@@ -92,7 +92,7 @@ namespace QueueFlightStateTestsNs
 			int32_t onStateAcceptedSetPendingTransition = -1;
 			int32_t onStateAcceptedClearedAllPostRender = -1;
 			int32_t onStateAcceptedFalsePreservedAll = -1;
-			int32_t onBacklogDropNullImplClearedAllPostRender = -1;
+			int32_t onBacklogDropClearedAllPostRender = -1;
 			int32_t onQueueFlushClearedAll = -1;
 			int32_t beforeResetClearedAll = -1;
 			int32_t beforeResetLiveQueueClearedAll = -1;
@@ -139,19 +139,239 @@ namespace QueueFlightStateTestsNs
 			return out;
 		}
 
-		std::string ReadRepoFile(const char* relPath)
+		std::string RepoRootPath()
 		{
 			std::string filePath(__FILE__);
 			const size_t pos = filePath.find("src\\VP-V\\");
 			const size_t posSlash = filePath.find("src/VP-V/");
 			const size_t rootEnd = (pos != std::string::npos) ? pos : posSlash;
 			Assert::IsTrue(rootEnd != std::string::npos, L"could not locate repo root from __FILE__");
-			const std::string full = filePath.substr(0, rootEnd) + relPath;
+			return filePath.substr(0, rootEnd);
+		}
+
+		std::string ReadRepoFile(const char* relPath)
+		{
+			const std::string full = RepoRootPath() + relPath;
 			std::ifstream in(full, std::ios::binary);
 			Assert::IsTrue(in.is_open(), L"source file must be readable");
 			std::ostringstream ss;
 			ss << in.rdbuf();
 			return ss.str();
+		}
+
+		// Strip // and /* */ comments and string/char literal bodies so static lock-order scans
+		// inspect executable tokens and balanced braces rather than comments or log strings.
+		std::string StripCommentsAndStrings(const std::string& src)
+		{
+			std::string out;
+			out.reserve(src.size());
+			const size_t n = src.size();
+			for (size_t i = 0; i < n; )
+			{
+				if (i + 1 < n && src[i] == '/' && src[i + 1] == '/')
+				{
+					i += 2;
+					while (i < n && src[i] != '\n')
+						++i;
+					continue;
+				}
+				if (i + 1 < n && src[i] == '/' && src[i + 1] == '*')
+				{
+					i += 2;
+					while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/'))
+					{
+						if (src[i] == '\n')
+							out.push_back('\n');
+						++i;
+					}
+					if (i + 1 < n)
+						i += 2;
+					continue;
+				}
+				if (src[i] == '"' || src[i] == '\'')
+				{
+					const char quote = src[i++];
+					out.push_back(quote);
+					while (i < n && src[i] != quote)
+					{
+						if (src[i] == '\\' && i + 1 < n)
+							i += 2;
+						else
+							++i;
+					}
+					if (i < n)
+						out.push_back(src[i++]);
+					continue;
+				}
+				out.push_back(src[i++]);
+			}
+			return out;
+		}
+
+		// Returns index of the matching '}' closing the block that encloses `pos`, respecting nested `{ ... }`.
+		size_t FindEnclosingBlockEnd(const std::string& code, size_t pos)
+		{
+			int depth = 0;
+			for (size_t i = pos; i < code.size(); ++i)
+			{
+				if (code[i] == '{')
+				{
+					++depth;
+				}
+				else if (code[i] == '}')
+				{
+					if (depth == 0)
+						return i;
+					--depth;
+				}
+			}
+			return std::string::npos;
+		}
+
+		bool IsIdentChar(char c)
+		{
+			return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				(c >= '0' && c <= '9') || c == '_';
+		}
+
+		size_t FindIdentifier(const std::string& code, const std::string& ident, size_t startPos)
+		{
+			size_t p = startPos;
+			while ((p = code.find(ident, p)) != std::string::npos)
+			{
+				const bool leftOk = (p == 0) || !IsIdentChar(code[p - 1]);
+				const bool rightOk = (p + ident.size() >= code.size()) || !IsIdentChar(code[p + ident.size()]);
+				if (leftOk && rightOk)
+					return p;
+				p += ident.size();
+			}
+			return std::string::npos;
+		}
+
+		// Returns true iff `pos` is a lock acquisition of the named mutex (not a member declaration).
+		bool IsMutexAcquisitionAt(const std::string& code, size_t pos, size_t identLen)
+		{
+			// Check for `.lock()` right after identifier.
+			size_t after = pos + identLen;
+			while (after < code.size() && (code[after] == ' ' || code[after] == '\t'))
+				++after;
+			if (code.compare(after, 5, ".lock") == 0)
+				return true;
+			// Otherwise inspect backward on the same statement for lock_guard/unique_lock/scoped_lock
+			// (supports both `(mutex)` and `{ mutex }` and `std::adopt_lock`/extra args).
+			const size_t stmtStart = code.find_last_of(";\n", pos);
+			const size_t from = (stmtStart == std::string::npos) ? 0 : stmtStart + 1;
+			const std::string prefix = code.substr(from, pos - from);
+			return prefix.find("lock_guard") != std::string::npos ||
+				prefix.find("unique_lock") != std::string::npos ||
+				prefix.find("scoped_lock") != std::string::npos;
+		}
+
+		// Verifies every m_queueHoldMutex lock acquisition is a strict leaf (no m_queueMutex or m_stateMutex
+		// appears anywhere before the enclosing scope's balanced closing '}').
+		bool VerifyQueueHoldLeafScopes(const std::string& rawSrc, int& outLocksChecked)
+		{
+			const std::string code = StripCommentsAndStrings(rawSrc);
+			const std::string needle = "m_queueHoldMutex";
+			size_t pos = 0;
+			outLocksChecked = 0;
+			while ((pos = FindIdentifier(code, needle, pos)) != std::string::npos)
+			{
+				if (!IsMutexAcquisitionAt(code, pos, needle.size()))
+				{
+					pos += needle.size();
+					continue;
+				}
+				// Advance past the lock statement's `;` so brace-init `{ m_queueHoldMutex }` doesn't confuse depth.
+				const size_t semi = code.find(';', pos + needle.size());
+				if (semi == std::string::npos)
+					return false;
+				const size_t endBlock = FindEnclosingBlockEnd(code, semi + 1);
+				if (endBlock == std::string::npos)
+					return false;
+				const std::string scope = code.substr(semi + 1, endBlock - (semi + 1));
+				if (FindIdentifier(scope, "m_queueMutex", 0) != std::string::npos ||
+					FindIdentifier(scope, "m_stateMutex", 0) != std::string::npos)
+				{
+					return false;
+				}
+				++outLocksChecked;
+				pos = semi + 1;
+			}
+			return true;
+		}
+
+		// Verifies OnStateAccepted never locks m_stateMutex in any form (r., rs., lock_guard, unique_lock, .lock()).
+		bool VerifyOnStateAcceptedNoStateRelock(const std::string& rawSrc)
+		{
+			const std::string code = StripCommentsAndStrings(rawSrc);
+			const size_t fnPos = code.find("VpvHostAccess::OnStateAccepted(");
+			if (fnPos == std::string::npos)
+				return false;
+			const size_t openBrace = code.find('{', fnPos);
+			if (openBrace == std::string::npos)
+				return false;
+			const size_t closeBrace = FindEnclosingBlockEnd(code, openBrace + 1);
+			if (closeBrace == std::string::npos)
+				return false;
+			const std::string body = code.substr(openBrace + 1, closeBrace - (openBrace + 1));
+			return FindIdentifier(body, "m_stateMutex", 0) == std::string::npos;
+		}
+
+		// Verifies every CurrentQueueHold call in AfterPresent executes outside any m_queueMutex lock scope.
+		bool VerifyAfterPresentHoldOutsideQueueMutex(const std::string& rawSrc, int& outHoldCallsFound)
+		{
+			const std::string code = StripCommentsAndStrings(rawSrc);
+			const size_t fnPos = code.find("VpvHostAccess::AfterPresent(");
+			if (fnPos == std::string::npos)
+				return false;
+			const size_t openBrace = code.find('{', fnPos);
+			if (openBrace == std::string::npos)
+				return false;
+			const size_t closeBrace = FindEnclosingBlockEnd(code, openBrace + 1);
+			if (closeBrace == std::string::npos)
+				return false;
+			const std::string body = code.substr(openBrace + 1, closeBrace - (openBrace + 1));
+
+			// Collect all [lockSemi, enclosingBlockEnd] intervals where m_queueMutex is held.
+			std::vector<std::pair<size_t, size_t>> heldRanges;
+			const std::string qNeedle = "m_queueMutex";
+			size_t qPos = 0;
+			while ((qPos = FindIdentifier(body, qNeedle, qPos)) != std::string::npos)
+			{
+				if (IsMutexAcquisitionAt(body, qPos, qNeedle.size()))
+				{
+					const size_t semi = body.find(';', qPos + qNeedle.size());
+					if (semi == std::string::npos)
+						return false;
+					const size_t endBlock = FindEnclosingBlockEnd(body, semi + 1);
+					if (endBlock == std::string::npos)
+						return false;
+					heldRanges.push_back(std::make_pair(qPos, endBlock));
+					qPos = semi + 1;
+				}
+				else
+				{
+					qPos += qNeedle.size();
+				}
+			}
+			if (heldRanges.empty())
+				return false;
+
+			outHoldCallsFound = 0;
+			size_t hPos = 0;
+			const std::string hNeedle = "CurrentQueueHold";
+			while ((hPos = body.find(hNeedle, hPos)) != std::string::npos)
+			{
+				++outHoldCallsFound;
+				for (const auto& rng : heldRanges)
+				{
+					if (hPos >= rng.first && hPos <= rng.second)
+						return false;
+				}
+				hPos += hNeedle.size();
+			}
+			return outHoldCallsFound > 0;
 		}
 	}
 
@@ -246,7 +466,7 @@ namespace QueueFlightStateTestsNs
 				Assert::AreEqual(1, live.onStateAcceptedSetPendingTransition, L"OnStateAccepted(true) must set pendingDequeuedStateTransition");
 				Assert::AreEqual(1, live.onStateAcceptedClearedAllPostRender, L"OnStateAccepted(true) must clear all 4 postRenderBacklog* + in-flight + backlogRun");
 				Assert::AreEqual(1, live.onStateAcceptedFalsePreservedAll, L"OnStateAccepted(false) must leave all 13 fields untouched");
-				Assert::AreEqual(1, live.onBacklogDropNullImplClearedAllPostRender, L"OnBacklogDrop(null Impl) must still disarm all 4 postRenderBacklog* fields");
+				Assert::AreEqual(1, live.onBacklogDropClearedAllPostRender, L"OnBacklogDrop on VP-V must clear all 4 postRenderBacklog* + backlogRun while preserving in-flight fields");
 				Assert::AreEqual(1, live.onQueueFlushClearedAll, L"OnQueueFlush must clear all GenerationReset fields + frameMeta");
 				Assert::AreEqual(1, live.beforeResetClearedAll, L"BeforeReset must clear all GenerationReset fields");
 				Assert::AreEqual(1, live.beforeResetLiveQueueClearedAll, L"BeforeResetLiveQueue must clear all GenerationReset fields");
@@ -278,6 +498,7 @@ namespace QueueFlightStateTestsNs
 			Assert::IsTrue(PopFrontQueueWithMetaAndTransitionLocked(q, st, [&](const TestQueuedFrame&) { ++discards; }));
 			Assert::AreEqual(1, discards);
 			Assert::AreEqual(size_t(1), st.frameMeta.count(10u), L"sameSeqRemaining must preserve frameMeta[10] on pop #1");
+			Assert::AreEqual(23.976, st.frameMeta.at(10u).filmHz, 1e-9, L"pop #1 must preserve frameMeta[10].filmHz intact");
 			Assert::IsTrue(st.frameMeta[10u].stateTransitionBefore);
 			Assert::AreEqual(size_t(0), st.frameMeta.count(11u));
 
@@ -354,7 +575,7 @@ namespace QueueFlightStateTestsNs
 			Assert::IsFalse(wrongGenHigh.matched);
 			Assert::IsTrue(AllPostRenderCleared(st));
 
-			// Re-arm and test exact match: returns matched=true, lowLatency=true, disarms all 4, second read returns false.
+			// Re-arm and test exact match (both lowLatency=true and lowLatency=false): disarms all 4, second read returns false.
 			st.ArmPostRenderBacklogCheckLocked(true, 7u, 1001u);
 			const auto hit = st.TryConsumePostRenderBacklogCheckLocked(1001u, 7u);
 			Assert::IsTrue(hit.matched);
@@ -362,6 +583,12 @@ namespace QueueFlightStateTestsNs
 			Assert::IsTrue(AllPostRenderCleared(st));
 			const auto second = st.TryConsumePostRenderBacklogCheckLocked(1001u, 7u);
 			Assert::IsFalse(second.matched);
+
+			st.ArmPostRenderBacklogCheckLocked(false, 9u, 1001u);
+			const auto hitNonLl = st.TryConsumePostRenderBacklogCheckLocked(1001u, 9u);
+			Assert::IsTrue(hitNonLl.matched);
+			Assert::IsFalse(hitNonLl.lowLatency);
+			Assert::IsTrue(AllPostRenderCleared(st));
 
 			// Negative control: naive unscoped consumer steals thread A's arm on thread B.
 			st.ArmPostRenderBacklogCheckLocked(true, 7u, 1001u);
@@ -375,7 +602,8 @@ namespace QueueFlightStateTestsNs
 				L"negative control: unscoped consumer steals another thread's arm");
 		}
 
-		// T5: Deterministic multi-threaded concurrency stress (driven 10x quiet + 10x oversubscribed).
+		// T5: Deterministic multi-threaded concurrency stress across Arm/TryConsume/Disarm/all 5 ResetModes
+		//     (also executed 10x quiet + 10x CPU-oversubscribed in separate processes at the verification gate).
 		BEGIN_TEST_METHOD_ATTRIBUTE(ConcurrencyRepeatStress)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -384,21 +612,25 @@ namespace QueueFlightStateTestsNs
 			std::mutex queueMutex;
 			TestFlightState st;
 			std::atomic<uint64_t> gen{ 1u };
+			std::atomic<int> ready{ 0 };
 			std::atomic<bool> stop{ false };
 			std::atomic<uint64_t> tornReads{ 0u };
 			std::atomic<uint64_t> matchedConsumes{ 0u };
 			std::atomic<uint64_t> resets{ 0u };
 
-			// Render thread: arm (lowLatency == (g % 2 == 1), gen = g, tid = 5000 + (g % 2 == 1 ? 1 : 0))
-			// and immediately try-consume on tid = 5001 (must see coherent lowLatency == true whenever matched!).
+			// Render thread: arms under queueMutex with (lowLatency == odd(g), gen = g, tid = odd ? 5001 : 5002)
+			// and consumes on tid = 5001 (must see coherent lowLatency == true and odd gen whenever matched!).
 			std::thread renderThread([&]() {
-				for (uint64_t i = 0; i < 20000u; ++i)
+				ready.fetch_add(1, std::memory_order_acq_rel);
+				while (ready.load(std::memory_order_acquire) < 2)
+					std::this_thread::yield();
+				for (uint64_t i = 0; i < 20000u || resets.load(std::memory_order_relaxed) < 20u; ++i)
 				{
-					const uint64_t g = gen.load(std::memory_order_acquire);
-					const bool ll = (g & 1u) != 0u;
-					const uint32_t tid = ll ? 5001u : 5002u;
 					{
 						std::lock_guard<std::mutex> lk(queueMutex);
+						const uint64_t g = gen.load(std::memory_order_acquire);
+						const bool ll = (g & 1u) != 0u;
+						const uint32_t tid = ll ? 5001u : 5002u;
 						st.ArmPostRenderBacklogCheckLocked(ll, g, tid);
 					}
 					{
@@ -407,48 +639,118 @@ namespace QueueFlightStateTestsNs
 						const auto c = st.TryConsumePostRenderBacklogCheckLocked(5001u, curGen);
 						if (c.matched)
 						{
-							++matchedConsumes;
-							// Every arm with tid == 5001 had ll == true and odd gen.
+							matchedConsumes.fetch_add(1u, std::memory_order_relaxed);
 							if (!c.lowLatency || (curGen & 1u) == 0u)
 								tornReads.fetch_add(1u, std::memory_order_relaxed);
 						}
 					}
+					if ((i & 63u) == 0u)
+						std::this_thread::yield();
 				}
 				stop.store(true, std::memory_order_release);
 			});
 
-			// Reset/flush thread: bumps generation and resets under queueMutex.
+			// Reset/flush thread: cycles through Disarm and all 5 ResetModes while bumping generation under queueMutex.
 			std::thread resetThread([&]() {
+				const ResetMode modes[5] = {
+					ResetMode::GenerationReset,
+					ResetMode::MaterialSourceTransition,
+					ResetMode::StopTeardown,
+					ResetMode::WaitForDequeue,
+					ResetMode::BacklogDrop
+				};
+				ready.fetch_add(1, std::memory_order_acq_rel);
+				while (ready.load(std::memory_order_acquire) < 2)
+					std::this_thread::yield();
+				uint64_t step = 0;
 				while (!stop.load(std::memory_order_acquire))
 				{
-					std::lock_guard<std::mutex> lk(queueMutex);
-					gen.fetch_add(1u, std::memory_order_acq_rel);
-					st.ResetLocked(ResetMode::GenerationReset);
-					if (st.postRenderBacklogCheckArmed || st.postRenderBacklogGeneration != 0u ||
-						st.postRenderBacklogThreadId != 0u || st.postRenderBacklogLowLatency)
 					{
-						tornReads.fetch_add(1u, std::memory_order_relaxed);
+						std::lock_guard<std::mutex> lk(queueMutex);
+						gen.fetch_add(1u, std::memory_order_acq_rel);
+						if ((step % 6u) == 0u)
+							st.DisarmPostRenderBacklogCheckLocked();
+						else
+							st.ResetLocked(modes[(step - 1u) % 5u]);
+						if (st.postRenderBacklogCheckArmed || st.postRenderBacklogGeneration != 0u ||
+							st.postRenderBacklogThreadId != 0u || st.postRenderBacklogLowLatency)
+						{
+							tornReads.fetch_add(1u, std::memory_order_relaxed);
+						}
+						resets.fetch_add(1u, std::memory_order_relaxed);
+						++step;
 					}
-					resets.fetch_add(1u, std::memory_order_relaxed);
+					if ((step & 63u) == 0u)
+						std::this_thread::yield();
 				}
 			});
 
 			renderThread.join();
 			resetThread.join();
-			Assert::AreEqual(uint64_t(0), tornReads.load(), L"locked arm/consume/reset must have 0 torn reads and 0 zombie re-arms");
-			Assert::IsTrue(resets.load() > 0u, L"reset thread must have executed concurrently");
+			Assert::AreEqual(uint64_t(0), tornReads.load(), L"locked arm/consume/disarm/reset must have 0 torn reads and 0 stale post-reset metadata");
+			Assert::IsTrue(resets.load() >= 20u, L"reset thread must have executed concurrently");
+			Assert::IsTrue(matchedConsumes.load() > 0u, L"render thread must have recorded non-zero coherent TryConsume matches");
 
-			// Negative control: pre-fix unlocked arm after releasing queueMutex produces a zombie re-arm
-			// when a GenerationReset runs between unlock and arm!
+			// Negative control on the exact same 2-thread concurrent workload: pre-fix partial disarm
+			// (clearing only postRenderBacklogCheckArmed = false) leaves dirty gen/tid/ll observed by the checker.
 			{
-				TestFlightState zombieSt;
-				const uint64_t preResetGen = 5u;
-				// Simulate AfterPresent releasing m_queueMutex, then OnQueueFlush resetting under m_queueMutex,
-				// then unlocked AfterPresent blindly arming with stale preResetGen:
-				zombieSt.ResetLocked(ResetMode::GenerationReset);
-				zombieSt.ArmPostRenderBacklogCheckLocked(false, preResetGen, 5001u);
-				Assert::IsTrue(zombieSt.postRenderBacklogCheckArmed && zombieSt.postRenderBacklogGeneration == preResetGen,
-					L"negative control: unlocked arm after reset creates a zombie post-reset arm");
+				std::mutex naiveMutex;
+				TestFlightState naiveSt;
+				std::atomic<uint64_t> naiveGen{ 1u };
+				std::atomic<int> naiveReady{ 0 };
+				std::atomic<bool> naiveStop{ false };
+				std::atomic<uint64_t> naiveResetsAfterArm{ 0u };
+				std::atomic<bool> naiveArmedOnce{ false };
+				std::atomic<uint64_t> naiveStaleResidue{ 0u };
+
+				std::thread naiveRender([&]() {
+					naiveReady.fetch_add(1, std::memory_order_acq_rel);
+					while (naiveReady.load(std::memory_order_acquire) < 2)
+						std::this_thread::yield();
+					for (uint64_t i = 0; i < 4000u || naiveResetsAfterArm.load(std::memory_order_relaxed) < 10u; ++i)
+					{
+						{
+							std::lock_guard<std::mutex> lk(naiveMutex);
+							const uint64_t g = naiveGen.load(std::memory_order_acquire);
+							naiveSt.ArmPostRenderBacklogCheckLocked(true, g, 5001u);
+							naiveArmedOnce.store(true, std::memory_order_release);
+						}
+						if ((i & 63u) == 0u)
+							std::this_thread::yield();
+					}
+					naiveStop.store(true, std::memory_order_release);
+				});
+				std::thread naiveReset([&]() {
+					naiveReady.fetch_add(1, std::memory_order_acq_rel);
+					while (naiveReady.load(std::memory_order_acquire) < 2)
+						std::this_thread::yield();
+					uint64_t step = 0;
+					while (!naiveStop.load(std::memory_order_acquire))
+					{
+						{
+							std::lock_guard<std::mutex> lk(naiveMutex);
+							naiveGen.fetch_add(1u, std::memory_order_acq_rel);
+							// Pre-fix bug: clears armed flag only, leaving generation/tid/lowLatency dirty.
+							naiveSt.postRenderBacklogCheckArmed = false;
+							if (!naiveSt.postRenderBacklogCheckArmed &&
+								(naiveSt.postRenderBacklogGeneration != 0u ||
+									naiveSt.postRenderBacklogThreadId != 0u ||
+									naiveSt.postRenderBacklogLowLatency))
+							{
+								naiveStaleResidue.fetch_add(1u, std::memory_order_relaxed);
+							}
+							if (naiveArmedOnce.load(std::memory_order_acquire))
+								naiveResetsAfterArm.fetch_add(1u, std::memory_order_relaxed);
+							++step;
+						}
+						if ((step & 63u) == 0u)
+							std::this_thread::yield();
+					}
+				});
+				naiveRender.join();
+				naiveReset.join();
+				Assert::IsTrue(naiveStaleResidue.load() > 0u,
+					L"negative control: pre-fix partial disarm on the same concurrent workload must leak dirty gen/tid/ll");
 			}
 		}
 
@@ -458,11 +760,13 @@ namespace QueueFlightStateTestsNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(OnBacklogDropCountsRealDropsAndPropagatesTransition)
 		{
-			// Non-empty survivor queue [seq=13].
+			// Non-empty survivor queue [seq=13] with pre-existing survivor metadata at seq=13 and seq=14.
 			TestFlightState st;
 			st.frameMeta[10u] = TestMeta{ /*dequeuedOnce=*/true, /*stateTransitionBefore=*/false, 24.0 };
 			st.frameMeta[11u] = TestMeta{ /*dequeuedOnce=*/false, /*stateTransitionBefore=*/true, 24.0 };
 			st.frameMeta[12u] = TestMeta{ /*dequeuedOnce=*/false, /*stateTransitionBefore=*/false, 24.0 };
+			st.frameMeta[13u] = TestMeta{ /*dequeuedOnce=*/false, /*stateTransitionBefore=*/false, 25.0 };
+			st.frameMeta[14u] = TestMeta{ /*dequeuedOnce=*/false, /*stateTransitionBefore=*/false, 30.0 };
 			std::deque<TestQueuedFrame> q;
 			q.push_back(TestQueuedFrame{ 13u, false });
 
@@ -475,7 +779,22 @@ namespace QueueFlightStateTestsNs
 			Assert::AreEqual(size_t(0), st.frameMeta.count(11u));
 			Assert::AreEqual(size_t(0), st.frameMeta.count(12u));
 			Assert::AreEqual(size_t(1), st.frameMeta.count(13u));
+			Assert::AreEqual(size_t(1), st.frameMeta.count(14u), L"must preserve metadata for seq >= nextSeq");
 			Assert::IsTrue(st.frameMeta[13u].stateTransitionBefore);
+			Assert::AreEqual(25.0, st.frameMeta[13u].filmHz, 1e-9, L"must preserve existing survivor fields on seq=13");
+			Assert::AreEqual(30.0, st.frameMeta[14u].filmHz, 1e-9);
+
+			// Only dequeuedOnce entries < nextSeq -> realDroppedFrames == 0.
+			{
+				TestFlightState stOnlyDeq;
+				stOnlyDeq.frameMeta[5u] = TestMeta{ /*dequeuedOnce=*/true, /*stateTransitionBefore=*/false, 24.0 };
+				std::deque<TestQueuedFrame> q2;
+				q2.push_back(TestQueuedFrame{ 6u, false });
+				const BacklogDropPruneResult resOnlyDeq = BacklogDropPruneAndCountLocked(q2, stOnlyDeq);
+				Assert::AreEqual(uint64_t(0), resOnlyDeq.realDroppedFrames, L"already-dequeued entries must not count as real drops");
+				Assert::IsFalse(resOnlyDeq.droppedTransition);
+				Assert::AreEqual(size_t(0), stOnlyDeq.frameMeta.count(5u));
+			}
 
 			// Empty queue case propagates transition to atomic.
 			TestFlightState stEmpty;
@@ -556,9 +875,17 @@ namespace QueueFlightStateTestsNs
 					L"all 5 VPV-GATED hooks must leave all 13 QueueFlightState fields untouched on Original pathway");
 				Assert::AreEqual(1, live.beforeStopPlainNoRendererState,
 					L"plain LibplaceboVideoRenderer BeforeStop must create no RendererState");
-				// Negative control: VP-V pathway mutates expected fields on the exact same hooks.
+				// Negative control: all 5 VP-V pathway hooks mutate expected fields on the exact same hooks.
 				Assert::AreEqual(1, live.onQueueFlushClearedAll,
 					L"negative control: VP-V pathway OnQueueFlush mutates QueueFlightState");
+				Assert::AreEqual(1, live.onBacklogDropClearedAllPostRender,
+					L"negative control: VP-V pathway OnBacklogDrop mutates QueueFlightState");
+				Assert::AreEqual(1, live.onStateAcceptedClearedAllPostRender,
+					L"negative control: VP-V pathway OnStateAccepted(true) mutates QueueFlightState");
+				Assert::AreEqual(1, live.beforeResetClearedAll,
+					L"negative control: VP-V pathway BeforeReset mutates QueueFlightState");
+				Assert::AreEqual(1, live.beforeResetLiveQueueClearedAll,
+					L"negative control: VP-V pathway BeforeResetLiveQueue mutates QueueFlightState");
 				Assert::AreEqual(1, live.beforeStopVpvClearedTeardownFields,
 					L"Vpv::Renderer BeforeStop must run StopTeardown");
 			}
@@ -584,71 +911,97 @@ namespace QueueFlightStateTestsNs
 				Assert::AreEqual(size_t(1), st.frameMeta.count(55u));
 				Assert::AreEqual(initPending, st.pendingDequeuedStateTransition.load(std::memory_order_acquire));
 			}
-			// Negative control: naive helper that unconditionally clears pendingDequeuedStateTransition mutates state on empty queue.
+			// Negative control on the exact same empty queue input: a naive helper that resets
+			// pendingDequeuedStateTransition before checking queue.empty() corrupts state on an empty queue.
+			auto naivePopFrontForgetsEmptyGuard = [](std::deque<TestQueuedFrame>& q, TestFlightState& st) -> bool {
+				st.pendingDequeuedStateTransition.store(false, std::memory_order_release);
+				if (q.empty())
+					return false;
+				q.pop_front();
+				return true;
+			};
+			std::deque<TestQueuedFrame> emptyQ;
 			TestFlightState naiveSt;
+			naiveSt.frameMeta[55u].stateTransitionBefore = true;
 			naiveSt.pendingDequeuedStateTransition.store(true, std::memory_order_release);
-			naiveSt.pendingDequeuedStateTransition.store(false, std::memory_order_release);
+			Assert::IsFalse(naivePopFrontForgetsEmptyGuard(emptyQ, naiveSt));
 			Assert::IsFalse(naiveSt.pendingDequeuedStateTransition.load(std::memory_order_acquire),
-				L"negative control: naive unconditional clear mutates empty-queue state");
+				L"negative control: naive helper without early empty guard mutates pendingDequeuedStateTransition");
 		}
 
 		// T10: Verify canonical lock order m_stateMutex -> m_queueMutex -> m_queueHoldMutex (strict leaf),
-		//      no re-lock of m_stateMutex in OnStateAccepted, and AfterPresent snapshots CurrentQueueHold() before m_queueMutex.
+		//      no re-lock of m_stateMutex in OnStateAccepted, and AfterPresent snapshots CurrentQueueHold()
+		//      strictly outside every m_queueMutex scope (with balanced-brace negative-control proofs).
 		BEGIN_TEST_METHOD_ATTRIBUTE(QueueHoldMutexLeafLockOrderVerified)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(QueueHoldMutexLeafLockOrderVerified)
 		{
-			// 1. Static source verification of production lock-order invariants.
+			// 1. Production source verification across all files that acquire m_queueHoldMutex / OnStateAccepted / AfterPresent.
 			const std::string ingressSrc = ReadRepoFile("src\\VP-V\\host\\LvrHostIngressAndQueue.cpp");
-			const size_t onStatePos = ingressSrc.find("void VpvHostAccess::OnStateAccepted(");
-			Assert::IsTrue(onStatePos != std::string::npos, L"OnStateAccepted must exist");
-			const size_t onStateEnd = ingressSrc.find("bool VpvHostAccess::DecideIngress(", onStatePos);
-			Assert::IsTrue(onStateEnd != std::string::npos);
-			const std::string onStateBody = ingressSrc.substr(onStatePos, onStateEnd - onStatePos);
-			Assert::IsTrue(onStateBody.find("lock_guard<std::mutex> stateGuard") == std::string::npos &&
-				onStateBody.find("(r.m_stateMutex)") == std::string::npos,
-				L"BLKR-1: OnStateAccepted must NEVER re-lock caller-held r.m_stateMutex");
+			Assert::IsTrue(VerifyOnStateAcceptedNoStateRelock(ingressSrc),
+				L"BLKR-1: OnStateAccepted must NEVER lock m_stateMutex in any form (caller holds it)");
 
 			const std::string entranceSrc = ReadRepoFile("src\\VP-V\\host\\LvrHostRenderEntrance.cpp");
-			const size_t afterPos = entranceSrc.find("void VpvHostAccess::AfterPresent(");
-			Assert::IsTrue(afterPos != std::string::npos);
-			const std::string afterBody = entranceSrc.substr(afterPos);
-			const size_t holdPos = afterBody.find("rs->CurrentQueueHold()");
-			const size_t qGuardPos = afterBody.find("queueGuard(s.ownerRenderer->m_queueMutex)");
-			Assert::IsTrue(holdPos != std::string::npos && qGuardPos != std::string::npos && holdPos < qGuardPos,
-				L"AfterPresent must snapshot CurrentQueueHold() before acquiring m_queueMutex");
+			int afterPresentHoldCalls = 0;
+			Assert::IsTrue(VerifyAfterPresentHoldOutsideQueueMutex(entranceSrc, afterPresentHoldCalls),
+				L"AfterPresent must call CurrentQueueHold() strictly outside every m_queueMutex scope");
+			Assert::IsTrue(afterPresentHoldCalls >= 1, L"AfterPresent must inspect at least 1 CurrentQueueHold call");
 
+			int holdLocksDelay = 0;
 			const std::string holdSrc = ReadRepoFile("src\\VP-V\\modules\\input\\queue_timing\\QueueDelayHold.inl");
-			// Every m_queueHoldMutex lock scope must be a strict leaf (no m_queueMutex acquisition inside it).
-			size_t search = 0;
-			int holdLocksChecked = 0;
-			while ((search = holdSrc.find("(m_queueHoldMutex)", search)) != std::string::npos)
-			{
-				const size_t closeBrace = holdSrc.find('}', search);
-				Assert::IsTrue(closeBrace != std::string::npos);
-				const std::string scope = holdSrc.substr(search, closeBrace - search);
-				Assert::IsTrue(scope.find("m_queueMutex") == std::string::npos,
-					L"m_queueHoldMutex must be a strict leaf lock (never acquire m_queueMutex inside it)");
-				++holdLocksChecked;
-				search = closeBrace + 1;
-			}
-			Assert::IsTrue(holdLocksChecked >= 2, L"must inspect at least 2 m_queueHoldMutex scopes");
+			Assert::IsTrue(VerifyQueueHoldLeafScopes(holdSrc, holdLocksDelay),
+				L"QueueDelayHold.inl: every m_queueHoldMutex scope must be a strict leaf lock");
+			Assert::IsTrue(holdLocksDelay >= 2, L"QueueDelayHold.inl must contain at least 2 m_queueHoldMutex scopes");
 
-			// 2. Runtime lock-order verifier with negative control probing forbidden m_queueHoldMutex -> m_queueMutex inversion.
-			enum class LockRank : int { State = 1, Queue = 2, QueueHoldLeaf = 3 };
-			auto checkOrder = [](const std::vector<LockRank>& seq) -> bool {
-				for (size_t i = 1; i < seq.size(); ++i)
-					if (static_cast<int>(seq[i]) <= static_cast<int>(seq[i - 1]))
-						return false;
-				return true;
-			};
-			Assert::IsTrue(checkOrder({ LockRank::State, LockRank::Queue, LockRank::QueueHoldLeaf }),
-				L"canonical order State -> Queue -> QueueHoldLeaf must pass");
-			Assert::IsFalse(checkOrder({ LockRank::QueueHoldLeaf, LockRank::Queue }),
-				L"negative control: QueueHoldLeaf -> Queue inversion must fail");
-			Assert::IsFalse(checkOrder({ LockRank::State, LockRank::State }),
-				L"negative control: State -> State self-deadlock must fail");
+			int holdLocksTimeline = 0;
+			const std::string timelineSrc = ReadRepoFile("src\\VP-V\\modules\\motion\\consumers\\PhaseTimeline.inl");
+			Assert::IsTrue(VerifyQueueHoldLeafScopes(timelineSrc, holdLocksTimeline),
+				L"PhaseTimeline.inl: every m_queueHoldMutex scope must be a strict leaf lock");
+			Assert::IsTrue(holdLocksTimeline >= 1, L"PhaseTimeline.inl must contain at least 1 m_queueHoldMutex scope");
+
+			// 2. Real negative controls fed directly into the exact same static verifiers above,
+			//    proving each catches real inversions (including past nested inner `{ ... }` blocks and aliases).
+			{
+				const std::string badLeafNestedBlock =
+					"void Bad() {\n"
+					"  std::unique_lock<std::mutex> h{ m_queueHoldMutex };\n"
+					"  { int inner = 1; (void)inner; }\n"
+					"  std::lock_guard<std::mutex> q(m_queueMutex);\n"
+					"}\n";
+				int checked = 0;
+				Assert::IsFalse(VerifyQueueHoldLeafScopes(badLeafNestedBlock, checked),
+					L"negative control: leaf verifier must catch m_queueMutex after a nested inner block inside m_queueHoldMutex");
+			}
+			{
+				const std::string badLeafStateLock =
+					"void Bad2() {\n"
+					"  std::lock_guard<std::mutex> h(m_queueHoldMutex);\n"
+					"  r.m_stateMutex.lock();\n"
+					"}\n";
+				int checked = 0;
+				Assert::IsFalse(VerifyQueueHoldLeafScopes(badLeafStateLock, checked),
+					L"negative control: leaf verifier must catch m_stateMutex.lock() inside m_queueHoldMutex");
+			}
+			{
+				const std::string badOnStateRelock =
+					"void VpvHostAccess::OnStateAccepted(LibplaceboVideoRenderer& r, bool m) {\n"
+					"  std::unique_lock<std::mutex> sg(rs.m_stateMutex);\n"
+					"}\n";
+				Assert::IsFalse(VerifyOnStateAcceptedNoStateRelock(badOnStateRelock),
+					L"negative control: OnStateAccepted verifier must catch rs.m_stateMutex re-lock");
+			}
+			{
+				const std::string badAfterPresentHoldInsideQueue =
+					"void VpvHostAccess::AfterPresent(ImplState& s) {\n"
+					"  std::unique_lock<std::mutex> anyName(s.ownerRenderer->m_queueMutex);\n"
+					"  { int inner = 0; (void)inner; }\n"
+					"  auto h = rs->CurrentQueueHold();\n"
+					"}\n";
+				int calls = 0;
+				Assert::IsFalse(VerifyAfterPresentHoldOutsideQueueMutex(badAfterPresentHoldInsideQueue, calls),
+					L"negative control: AfterPresent verifier must catch CurrentQueueHold inside a renamed m_queueMutex scope");
+			}
 		}
 	};
 }
