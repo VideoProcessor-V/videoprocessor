@@ -275,6 +275,54 @@ namespace QueueKeyedMemoTestsNs
 			Assert::IsTrue(m.CountersOf(kP10GrainSplit).discarded == k, L"counted");
 		}
 
+		// Queue-dropped frames tombstoned via DiscardDropped must refuse recompute atomically (FrameReleased, zero fill
+		// calls) until ResetPresented / BumpEpoch / Clear, while plain Discard stays recomputable as a negative control.
+		TEST_METHOD(DiscardDroppedRefusesRecomputeUntilResetOrEpochBump)
+		{
+			SkeletonMemo m;
+			std::atomic<int> calls{ 0 };
+			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, FrameFill(&calls));
+			Render(m, 10, Terms(0, 0, 0, 6, 0));
+			Assert::IsTrue(m.Acquire(kP10GrainSplit, 12, AcquireForm::Cpu).status == AcquireStatus::FilledAtRead);
+			Assert::IsTrue(m.Acquire(kP10GrainSplit, 13, AcquireForm::Cpu).status == AcquireStatus::FilledAtRead);
+			Assert::IsTrue(m.Acquire(kP10GrainSplit, 14, AcquireForm::Cpu).status == AcquireStatus::FilledAtRead);
+			const int callsBefore = calls.load();
+
+			// Negative control: plain Discard evicts frame 12 without tombstoning it.
+			m.Discard(12);
+			Assert::IsFalse(m.IsDropped(12), L"plain Discard must not tombstone");
+			Assert::IsTrue(m.Acquire(kP10GrainSplit, 12, AcquireForm::Cpu).status == AcquireStatus::FilledAtRead,
+				L"plain Discard remains recomputable");
+			Assert::AreEqual(callsBefore + 1, calls.load());
+
+			// Protected path: DiscardDropped evicts frame 13 and refuses recompute with zero owner-fill calls.
+			m.DiscardDropped(13);
+			Assert::IsTrue(m.IsDropped(13), L"DiscardDropped records tombstone");
+			const AcquireResult refused = m.Acquire(kP10GrainSplit, 13, AcquireForm::Cpu);
+			Assert::IsTrue(refused.status == AcquireStatus::Unavailable && refused.cause == AcquireCause::FrameReleased,
+				L"tombstoned frame must fail closed as FrameReleased");
+			Assert::AreEqual(callsBefore + 1, calls.load(), L"no owner fill may run for tombstoned seq");
+			// Untouched live sibling frame 14 still reuses cleanly.
+			Assert::IsTrue(m.Acquire(kP10GrainSplit, 14, AcquireForm::Cpu).status == AcquireStatus::Reused,
+				L"sibling live frame unaffected");
+
+			// ResetPresented (backward seqRestart) clears tombstones so reused seqs fill cleanly.
+			m.ResetPresented();
+			Assert::IsFalse(m.IsDropped(13), L"ResetPresented clears dropped tombstones");
+			Assert::IsTrue(m.Acquire(kP10GrainSplit, 13, AcquireForm::Cpu).status == AcquireStatus::FilledAtRead);
+
+			// BumpEpoch (discontinuity) and Clear (resync era / rebuild) also clear tombstones.
+			m.DiscardDropped(13);
+			Assert::IsTrue(m.IsDropped(13));
+			m.BumpEpoch(SkeletonMemo::InvalidateCause::Discontinuity);
+			Assert::IsFalse(m.IsDropped(13), L"BumpEpoch clears dropped tombstones");
+
+			m.DiscardDropped(14);
+			Assert::IsTrue(m.IsDropped(14));
+			m.Clear();
+			Assert::IsFalse(m.IsDropped(14), L"Clear clears dropped tombstones");
+		}
+
 		// MEMO-T8: an AHEAD fill measured above its declaration that does not fit is a plan miss: refused OverBudget, counted; every spot
 		// already attached stays (never evict); the frame is made at its own render.
 		TEST_METHOD(PlanMissRefusedVisiblyNothingEvicted)

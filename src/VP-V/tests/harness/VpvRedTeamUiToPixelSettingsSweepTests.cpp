@@ -2803,7 +2803,8 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					const std::string inSec = std::string("interpolation: off\ndejudder_strength: ") + strengthStr +
 						"\ndejudder_strength_even: " + strengthStr +
 						"\ndejudder_even_rates: whole_and_1001\noptical_flow: " + (active ? "on\n" : "off\n") +
-						"optical_flow_global: on\n";
+						"optical_flow_global: on\n" +
+						(active ? "render_ahead: on\nrender_ahead_queue_credit: on\n" : "");
 					SoakLegOptions opt;
 					opt.name = tag;
 					opt.useSections = true;
