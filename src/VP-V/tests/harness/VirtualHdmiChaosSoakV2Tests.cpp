@@ -3472,10 +3472,12 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.encoding = VideoFrameEncoding::P010;
 			opt4k.eotf = EOTF::PQ;
 			opt4k.colorspace = ColorSpace::BT_2020;
-			opt4k.rateNum = 24000; opt4k.rateDen = 1001;
-			// Match declared 24000/1001 nominal cadence (41.71 ms -> 42 ms) so 5 * 42 = 210 ms stays strictly below
-			// the 250.25 ms stale-age threshold and 42 ms stays well below the 1.5x (62.56 ms) PPM discontinuity cliff.
-			opt4k.framePeriodMs = 42;
+			// Match declared rate (50/3 = 16.667 Hz -> 60.0 ms) to instrumented (VP_DEBUG_COMPUTE_ONCE=1) 4K 60 ms
+			// pacing (38.6..45.9 ms GPU cycle) so 5 * 60 = 300 ms < 360 ms stale-age threshold and 60 ms has 30 ms
+			// headroom below the 1.5x (90 ms) PPM discontinuity cliff; un-instrumented 4K 24000/1001 @ 42 ms is
+			// proven strictly by opt4kRealtime below.
+			opt4k.rateNum = 50; opt4k.rateDen = 3;
+			opt4k.framePeriodMs = 60;
 			opt4k.queueCapacity = 12;
 			opt4k.queueDelayBudgetMs = 80;
 			opt4k.queueStartupPolicy = 2;
@@ -3485,14 +3487,14 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.allowOccludedOffscreen = true;
 			opt4k.captureAtFrames = { 58 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
 			opt4k.memorySampleStride = 4;
-			opt4k.latencySampleStride = 9; // 9 * 42 ms = 378 ms ExitLatencyMs() per-submitted-frame sampling
+			opt4k.latencySampleStride = 6; // 6 * 60 ms = 360 ms ExitLatencyMs() per-submitted-frame sampling (matches Endurance 4K)
 
 			SameSourceSeqReuseHandshakeState legAReuseState;
 			LiveTransitionProgressTracker legAProgress(/*transitionFrameIdx=*/44);
 			opt4k.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 				FrameAction act;
 				RunSameSourceSeqCadenceReuseAndLiveInvalidation(
-					f, /*preInjectFrame=*/14, /*mutateDeadlineFrame=*/44, h, opt4k, frame4kHdrPqP010,
+					f, /*preInjectFrame=*/18, /*mutateDeadlineFrame=*/44, h, opt4k, frame4kHdrPqP010,
 					liveToggle1Path, "WaveSeal 4K60-Lean live toggle", legAReuseState, act);
 				if (legAReuseState.completedFrame == f)
 					legAProgress.transitionFrame = f;
@@ -4519,12 +4521,12 @@ namespace VirtualHdmiChaosSoakV2Test
 				opt.height = is4kRun ? 2160 : 1080;
 				opt.windowWidth = 1920;
 				opt.windowHeight = 1080;
-				opt.rateNum = 24000;
-				opt.rateDen = 1001;
-				// Match declared 24000/1001 nominal cadence (41.71 ms -> 42 ms) across both 4K and 1080p hardware runs so
-				// queueSteadyPolicy * framePeriodMs (5 * 42 = 210 ms) stays strictly below the 250.25 ms stale-age threshold
-				// and 42 ms avoids tripping the 1.5x (62.56 ms) capture PPM discontinuity reset.
-				opt.framePeriodMs = 42;
+				// Match declared rate to pacing: instrumented (VP_DEBUG_COMPUTE_ONCE=1) 4K runs at 50/3 Hz (60 ms) so
+				// 5 * 60 = 300 ms < 360 ms stale-age and 60 ms has 30 ms headroom below the 1.5x (90 ms) PPM cliff,
+				// while 1080p legs run at 24000/1001 (42 ms) and un-instrumented 4K 23.976p is proven at 42 ms by opt4kRealtime.
+				opt.rateNum = is4kRun ? 50 : 24000;
+				opt.rateDen = is4kRun ? 3 : 1001;
+				opt.framePeriodMs = is4kRun ? 60 : 42;
 				opt.queueCapacity = 12;
 				opt.queueDelayBudgetMs = 80;
 				opt.queueStartupPolicy = 2;
@@ -4534,7 +4536,7 @@ namespace VirtualHdmiChaosSoakV2Test
 				opt.allowOccludedOffscreen = true;
 				opt.captureAtFrames = { 48 }; // Pre/post same-sourceSequence reuse captures are requested lock-step upon preTotal >= 2
 				opt.memorySampleStride = 4;
-				opt.latencySampleStride = is4kRun ? 9 : 20; // 9*42=378ms (4K), 20*42=840ms (+6.0ms phase shift on 1080p, matching ExhaustiveSoak)
+				opt.latencySampleStride = is4kRun ? 6 : 20; // 6*60=360ms (4K), 20*42=840ms (+6.0ms phase shift on 1080p, matching ExhaustiveSoak)
 
 				ChaosSoakV2::SignalTransferDomain domain = ChaosSoakV2::SignalTransferDomain::Hdr10Pq;
 				const std::vector<BYTE>* chosenFrame = &frame4kPq;

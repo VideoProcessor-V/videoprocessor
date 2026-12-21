@@ -2814,6 +2814,8 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.encoding = VideoFrameEncoding::V210;
 					opt.rateNum = 24; opt.rateDen = 1;
 					opt.framePeriodMs = 42;
+					if (active)
+						opt.queueSteadyPolicy = 5; // >= wanted(1) + kBudgetMinQueued(3) so FitDelayBudget admits render_ahead on hybrid GPU
 					opt.totalFrames = 26;
 					opt.warmupFrames = 6;
 					opt.captureAtFrames = { 17, 20 };
