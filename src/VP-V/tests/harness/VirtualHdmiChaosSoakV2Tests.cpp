@@ -1857,6 +1857,8 @@ namespace VirtualHdmiChaosSoakV2Test
 			bool preInjected = false;
 			long long lastDrainedPreTotal = -1;
 			int lastDrainFrame = -1;
+			bool postCapDone = false;
+			int postCapFrame = -1;
 			bool completed = false;
 			int completedFrame = -1;
 			bool mutationRequiredRestart = true;
@@ -1899,6 +1901,46 @@ namespace VirtualHdmiChaosSoakV2Test
 			}
 			if (!ioState.preInjected || ioState.completed || f < preInjectFrame + 4)
 				return;
+
+			// 5. Non-blocking post-mutation status poll: PublishDejudderStatus throttles updates to once every 500 ms
+			//    on incoming frames. Polling across normal RunSoakLeg frames avoids an artificial 530 ms capture stall
+			//    (which would age queued frames past stale_age and trigger ResetFrameRateAndPPM).
+			if (ioState.postCapDone)
+			{
+				PumpWindowMessages();
+				std::string postDej;
+				bool havePostStatus = false;
+				CString stPost;
+				if (VpvCalls::GetDejudderStatus(h.extension, stPost))
+				{
+					postDej = CStringA(stPost).GetString();
+					if (ParseRepeatsReusedStatus(postDej, ioState.postReused, ioState.postTotal, ioState.postRefusal))
+						havePostStatus = true;
+				}
+				const int postDeadlineFrame = (std::min)(opt.totalFrames - 4, ioState.postCapFrame + 24);
+				if (havePostStatus && ioState.postTotal >= ioState.baseTotal + 1)
+				{
+					Assert::IsTrue(ioState.postReused == ioState.baseReused,
+						WideOf(label + ": post-mutation cadence repeat was NOT refused (base=" +
+							std::to_string(ioState.baseReused) + "/" + std::to_string(ioState.baseTotal) +
+							", post=" + std::to_string(ioState.postReused) + "/" + std::to_string(ioState.postTotal) +
+							", refusal='" + ioState.postRefusal + "')").c_str());
+					ioState.completed = true;
+					ioState.completedFrame = f;
+					return;
+				}
+				if (f >= postDeadlineFrame)
+				{
+					Assert::IsTrue(havePostStatus,
+						WideOf(label + ": post-mutation Repeats reused line missing: " + postDej).c_str());
+					Assert::IsTrue(ioState.postTotal >= ioState.baseTotal + 1 && ioState.postReused == ioState.baseReused,
+						WideOf(label + ": post-mutation cadence repeat was NOT refused (base=" +
+							std::to_string(ioState.baseReused) + "/" + std::to_string(ioState.baseTotal) +
+							", post=" + std::to_string(ioState.postReused) + "/" + std::to_string(ioState.postTotal) +
+							", refusal='" + ioState.postRefusal + "')").c_str());
+				}
+				return;
+			}
 
 			auto waitQueueParked = [&]() {
 				bool avail = false;
@@ -2123,60 +2165,14 @@ namespace VirtualHdmiChaosSoakV2Test
 			Assert::IsTrue(CountCompletedCapturesInLog() >= capBeforePost + 1u,
 				WideOf(label + ": post-mutation cadence-repeat capture did not complete").c_str());
 
-			// PublishDejudderStatus throttles dejudderStatus updates to once every 500 ms and runs during
-			// DejudderPolicyRunner on incoming frames (PhaseTimeline.inl:191). Poll up to 1300 ms and push
-			// a refresh frame past 530 ms (and backup at 880 ms) if needed so the updated post-mutation
-			// Repeats reused / refusal line is published before reading GetDejudderStatus.
-			std::string postDej;
-			bool havePostStatus = false;
-			bool sentRefresh0 = false;
-			bool sentRefresh1 = false;
-			const auto statusPollStart = std::chrono::steady_clock::now();
-			const auto statusPollDeadline = statusPollStart + std::chrono::milliseconds(1300);
-			while (std::chrono::steady_clock::now() < statusPollDeadline)
-			{
-				PumpWindowMessages();
-				CString stPost;
-				if (VpvCalls::GetDejudderStatus(h.extension, stPost))
-				{
-					postDej = CStringA(stPost).GetString();
-					if (ParseRepeatsReusedStatus(postDej, ioState.postReused, ioState.postTotal, ioState.postRefusal))
-					{
-						havePostStatus = true;
-						if (ioState.postTotal >= ioState.baseTotal + 1)
-							break;
-					}
-				}
-				const auto elapsed = std::chrono::steady_clock::now() - statusPollStart;
-				if (!sentRefresh0 && elapsed >= std::chrono::milliseconds(530))
-				{
-					const timingclocktime_t refStamp0 = h.clock.TimingClockNow();
-					VideoFrame refVf0(const_cast<BYTE*>(framePayload.data()),
-						320000ULL, refStamp0, &ioState.refreshSourceBufs[0], refStamp0);
-					h.renderer->OnVideoFrame(refVf0);
-					sentRefresh0 = true;
-				}
-				else if (!sentRefresh1 && elapsed >= std::chrono::milliseconds(880))
-				{
-					const timingclocktime_t refStamp1 = h.clock.TimingClockNow();
-					VideoFrame refVf1(const_cast<BYTE*>(framePayload.data()),
-						320001ULL, refStamp1, &ioState.refreshSourceBufs[1], refStamp1);
-					h.renderer->OnVideoFrame(refVf1);
-					sentRefresh1 = true;
-				}
-				std::this_thread::sleep_for(std::chrono::milliseconds(10));
-			}
-			Assert::IsTrue(havePostStatus,
-				WideOf(label + ": post-mutation Repeats reused line missing: " + postDej).c_str());
-			Assert::IsTrue(ioState.postTotal >= ioState.baseTotal + 1 && ioState.postReused == ioState.baseReused,
-				WideOf(label + ": post-mutation cadence repeat was NOT refused (base=" +
-					std::to_string(ioState.baseReused) + "/" + std::to_string(ioState.baseTotal) +
-					", post=" + std::to_string(ioState.postReused) + "/" + std::to_string(ioState.postTotal) +
-					", refusal='" + ioState.postRefusal + "')").c_str());
-
-			ioState.completed = true;
-			ioState.completedFrame = f;
+			// Hand off post-mutation Repeats reused polling to subsequent normal RunSoakLeg frames (step 5 above)
+			// instead of blocking 530 ms inside onFrame. If the queue is already at tSteady after capPost, skip
+			// pushing an extra frame on this post-handshake tick so queue depth does not immediately spike to tSteady+1.
+			ioState.postCapDone = true;
+			ioState.postCapFrame = f;
 			ioAction.reanchorClock = true;
+			if (tSteady > 0 && h.renderer->GetFrameQueueSize() >= tSteady)
+				ioAction.send = false;
 		}
 
 		ChaosSoakV2::RepeatReuseInvalidationCheck BuildVerifiedRepeatReuseCheck(
@@ -3483,7 +3479,7 @@ namespace VirtualHdmiChaosSoakV2Test
 			opt4k.framePeriodMs = 60;
 			opt4k.queueCapacity = 12;
 			opt4k.queueDelayBudgetMs = 80;
-			opt4k.queueStartupPolicy = 1; // Start source=1 immediately instead of idling 60 ms for seq=2 during cold NVOF/TD init
+			opt4k.queueStartupPolicy = 2;
 			opt4k.queueSteadyPolicy = 5;
 			opt4k.totalFrames = 116;
 			opt4k.warmupFrames = 12;

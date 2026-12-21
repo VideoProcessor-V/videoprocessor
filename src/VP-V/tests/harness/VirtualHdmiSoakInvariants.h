@@ -942,10 +942,15 @@ namespace SoakInvariants
 		return buf;
 	}
 
-	// Phase 9 Assertion 2: 2-code staircase banding gradient (width = 24 px) simultaneously on Y, Cb, Cr
-	// in upper half + crisp 40-code sharp edge in lower half.
-	inline std::vector<uint8_t> BuildStaircaseDebandProbeP010(int width, int height, int bandWidthPx = 24)
+	// Phase 9 Assertion 2: staircase banding gradient (width = 24 px, default 2-code 10-bit step; pass
+	// stepCodes10 = 4 for an 8-bit-in-10-bit 4-code step) simultaneously on Y, Cb, Cr in upper half
+	// + crisp 40-code sharp edge in lower half.
+	inline std::vector<uint8_t> BuildStaircaseDebandProbeP010(int width, int height, int bandWidthPx = 24, int stepCodes10 = 2)
 	{
+		const int step = (stepCodes10 > 0) ? stepCodes10 : 2;
+		// Keep Y in [240..492], Cb in [460..712], Cr in [564..312] (well inside 10-bit studio limited range [64..940]):
+		const int maxSteps = (std::max)(1, 126 / step);
+		const int periodSteps = maxSteps * 2;
 		std::vector<uint8_t> buf(P010FrameBytes(width, height), 0);
 		const int splitY = (height * 2) / 3;
 		const int sharpX = width / 2;
@@ -957,9 +962,9 @@ namespace SoakInvariants
 				if (y < splitY)
 				{
 					const int raw = x / bandWidthPx;
-					const int cycle = raw % 126;
-					const int stepIdx = (cycle <= 63) ? cycle : (126 - cycle);
-					yCode = 240 + stepIdx * 2;
+					const int cycle = raw % periodSteps;
+					const int stepIdx = (cycle <= maxSteps) ? cycle : (periodSteps - cycle);
+					yCode = 240 + stepIdx * step;
 				}
 				else
 				{
@@ -978,10 +983,10 @@ namespace SoakInvariants
 				if (py < splitY)
 				{
 					const int raw = px / bandWidthPx;
-					const int cycle = raw % 126;
-					const int stepIdx = (cycle <= 63) ? cycle : (126 - cycle);
-					cb = 460 + stepIdx * 2;
-					cr = 564 - stepIdx * 2;
+					const int cycle = raw % periodSteps;
+					const int stepIdx = (cycle <= maxSteps) ? cycle : (periodSteps - cycle);
+					cb = 460 + stepIdx * step;
+					cr = 564 - stepIdx * step;
 				}
 				SetP010Uv(buf, width, height, cx, cy, cb, cr);
 			}

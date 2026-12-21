@@ -2816,9 +2816,9 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.framePeriodMs = 42;
 					if (active)
 					{
-						opt.queueCapacity = 10;        // Avoids HoldForCapacity(8) capping targetFrames under 400 ms delay budget
+						opt.queueCapacity = 10;        // DelayBudget::QueueCapacityFor(300.33, 41.67) = 10 avoids HoldForCapacity(8) clamping hold to 250 ms (6 frames)
 						opt.queueSteadyPolicy = 5;     // >= wanted(1) + kBudgetMinQueued(3) so FitDelayBudget admits render_ahead on hybrid GPU
-						opt.queueDelayBudgetMs = 400;  // Fits 5 queued 24p frames (~208 ms) + swapchain so activeQueueTarget reaches 5 instead of capping at 2
+						opt.queueDelayBudgetMs = 400;  // Fits 5 queued 24p frames (~208 ms) + swapchain so activeQueueTarget reaches 5 instead of default-budget 2
 					}
 					opt.totalFrames = 26;
 					opt.warmupFrames = 6;
@@ -3017,7 +3017,10 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 			// 2. Live Deband Sweep: off -> light -> default -> deband_vp: on
 			// -----------------------------------------------------------------
 			{
-				const std::vector<BYTE> stairProbe = BuildStaircaseDebandProbeP010(W, H, 16);
+				// Standard 8-bit-in-10-bit 4-code staircase (1 << 2 = 4 codes, matching unit Deband sweep above):
+				// boundary neighbor diff (~2.0 codes) sits between libplacebo light (threshold=1.5 -> ~1.53 codes) and
+				// default (threshold=3.0 -> ~3.07 codes), while staying below deband_vp strength (6.0 codes).
+				const std::vector<BYTE> stairProbe = BuildStaircaseDebandProbeP010(W, H, 16, 4);
 				auto runLiveDeband = [&](const std::string& tag, const char* billStrength, const char* vpMode,
 					const char* grainGuard) -> DebandStepResult
 				{
