@@ -580,6 +580,11 @@ bool VpvHostAccess::IsExtraTunnelRgbFallback(
 		*static_cast<const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>*>(
 			convertedPayloadPtr);
 	const ImplState& s = VpvHostStore::ImplOf(h);
+	if (s.ownerRenderer)
+	{
+		if (RendererState* rs = VpvHostStore::FindRenderer(s.ownerRenderer))
+			rs->m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
+	}
 	return state.dolbyVisionTunnel &&
 		convertedPayload &&
 		s.vpvSettings.dvTunnelFixes &&
@@ -1640,7 +1645,7 @@ void VpvHostAccess::AfterPresent(
 	{
 		if (RendererState* rs = VpvHostStore::FindRenderer(s.ownerRenderer))
 		{
-			if (rendered)
+			if (rendered && submitted)
 			{
 				const bool lowLatency =
 					rs->m_lowLatencyQueue.load(std::memory_order_acquire) || s.EffectiveLowLatency();

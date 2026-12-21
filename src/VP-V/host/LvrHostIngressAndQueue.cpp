@@ -804,8 +804,6 @@ void VpvHostAccess::OnConvertedPublished(
 	if (originalPathway)
 		return;
 	RendererState* rs = VpvHostStore::FindRenderer(&r);
-	if (rs)
-		rs->m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
 	const std::shared_ptr<ImplState> sHold = rs ? rs->FindImplShared() : std::shared_ptr<ImplState>();
 	ImplState* const s = sHold.get();
 	if (!s)
@@ -2031,6 +2029,8 @@ bool VpvHostAccess::TryPresentCalibrationPattern(LibplaceboVideoRenderer& r)
 	if (originalPathway)
 		return false;
 	RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (rs)
+		rs->m_postRenderBacklogCheckArmed.store(false, std::memory_order_release);
 	ImplState* s = rs ? rs->FindImpl() : nullptr;
 	if (!s || !CalibrationLutHost::IsTakingOver(rs->m_calibrationPatternActive))
 		return false;
@@ -2243,9 +2243,9 @@ bool VpvHostAccess::TryResolveQueueTarget(
 				: 0.0;
 			const double evalHz = (measuredHz > 0.0) ? measuredHz : nominalHz;
 			const bool rateEligible = queueFixes
-				? (evalHz >= DisplayRefreshBounds::kMinimumHz &&
-					evalHz <= DisplayRefreshBounds::kMaximumHz)
-				: (preMeasured && nominalHz >= DisplayRefreshBounds::kMinimumHz &&
+				? (evalHz >= CaptureRateBounds::kMinimumHz &&
+					evalHz <= CaptureRateBounds::kMaximumHz)
+				: (preMeasured && nominalHz >= CaptureRateBounds::kMinimumHz &&
 					nominalHz < AlphaQueuePolicy::DEFAULT_FRAME_RATE_HZ);
 			if (rateEligible)
 			{
