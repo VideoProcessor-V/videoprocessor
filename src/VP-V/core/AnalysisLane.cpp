@@ -725,6 +725,8 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
     if (!adopted) {
         const ::ComputeOnce::FrameScope frameScope(static_cast<int64_t>(seq), "lane", static_cast<int64_t>(id));   // compute-once: the ahead job's frame
         ok = RunCpuLive(*st, n, seq, 0u, dst, bytes, InputResolver(), /*allowPublishedInputs=*/true);
+        if (ok)
+            VPV_COMPUTE_ONCE_AT(("lane:" + std::to_string(int(id))).c_str(), seq, ::ComputeOnce::Variant(0));   // compute-once: the ahead live compute (recorded only when computed)
     }
     const uint64_t t1 = nowUs_ ? nowUs_() : t0;
     if (!ok) {
@@ -736,8 +738,6 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
         out.ownerMayFill = !held;
         return out;
     }
-    if (!adopted)
-        VPV_COMPUTE_ONCE_AT(("lane:" + std::to_string(int(id))).c_str(), seq, ::ComputeOnce::Variant(0));   // compute-once: the ahead live compute (recorded only when computed)
     std::shared_ptr<const std::vector<uint8_t>> carriedBytes;
     VpIndicator::Stamp carriedHonoured{};
     VpIndicator::CounterMask carriedMask = 0;
@@ -1646,6 +1646,8 @@ void AnalysisLane::OnFrameDropped(uint64_t seq)
     if (!st || seq < st->firstSeq) {
         if (carried_)
             carried_->EraseSeq(seq);
+        if (st && st->ring)
+            st->ring->Drop(seq);
         return;
     }
     if (carried_)
@@ -2967,6 +2969,7 @@ bool AnalysisLane::LiveFillOf(LaneState& st, const Node& n, uint64_t seq, int li
             ++sealReusedPublished_;
             ok = true;
         } else {
+            const ::ComputeOnce::FrameScope frameScope(static_cast<int64_t>(seq), "lane", static_cast<int64_t>(n.id));
             ok = RunCpuLive(st, n, seq, missing, dst, bytes, InputResolver());
             if (ok) {
                 VPV_COMPUTE_ONCE_AT(("lane:" + std::to_string(int(n.id))).c_str(), seq, ::ComputeOnce::Variant(0));   // compute-once: the seal live compute (recorded only when computed)
