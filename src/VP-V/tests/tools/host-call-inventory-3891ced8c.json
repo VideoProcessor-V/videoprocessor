@@ -1,0 +1,308 @@
+{
+  "base_commit": "3891ced8c",
+  "bridge_writes": {
+    "activeDebandIsAuto": 1,
+    "activeSettings.calibrationLutEnabled": 1,
+    "activeSettings.chromaUpscaler": 1,
+    "activeSettings.contrastRecovery": 1,
+    "activeSettings.debandStrength": 1,
+    "activeSettings.displayBitDepth": 1,
+    "activeSettings.dithering": 1,
+    "activeSettings.downscaler": 1,
+    "activeSettings.hasContrastRecovery": 1,
+    "activeSettings.hdrToneMapTargetGamma": 1,
+    "activeSettings.motion": 1,
+    "activeSettings.outputGamma": 1,
+    "activeSettings.presentEveryVsync": 1,
+    "activeSettings.quality": 1,
+    "activeSettings.scaleOsd": 1,
+    "activeSettings.sdrBlackNits": 1,
+    "activeSettings.sdrInputTransfer": 1,
+    "activeSettings.sdrTargetNits": 1,
+    "activeSettings.subtitleBoxPadding": 1,
+    "activeSettings.subtitleHoldMs": 1,
+    "activeSettings.subtitleNearBarDistance": 1,
+    "activeSettings.toneMapping": 1,
+    "activeSettings.toneTuning": 1,
+    "actualOutput": 1,
+    "anamorphicScale": 1,
+    "appliedPresentationDepth": 1,
+    "automaticSourceCrop": 1,
+    "cache": 1,
+    "calibrationLutAttached": 1,
+    "captureRenderedOutputIfRequested": 1,
+    "colorMapParams": 1,
+    "configuredScreenAspect": 1,
+    "configuredScreenTarget": 1,
+    "d3d11": 1,
+    "debandParams": 1,
+    "displayLut": 1,
+    "displayLutCache": 1,
+    "displayLutParsed": 1,
+    "displayLutPath": 1,
+    "displayLutStatus": 1,
+    "ensureAutoLimitedFallback": 1,
+    "fixedCropAspectConfigured": 1,
+    "formatter": 1,
+    "formatterMutex": 1,
+    "formatterState": 1,
+    "gpuFrameTimer": 1,
+    "impl": 1,
+    "ingressStatusMutex": 1,
+    "libplaceboRenderStartedTick": 1,
+    "loadDisplayLutFromActive": 1,
+    "log": 1,
+    "negotiatedSwapchainFormat": 1,
+    "nlsDecision": 1,
+    "nlsPreparationFailed": 1,
+    "nlsPreparationNoCompute": 1,
+    "nlsPreparationRevision": 1,
+    "nlsRule": 1,
+    "nlsShaderSource": 1,
+    "outputResourcesRetired": 1,
+    "pictureProcessingEpoch": 1,
+    "presentationTelemetry": 1,
+    "publishActiveSettingsState": 1,
+    "readR10Texture": 1,
+    "recreateSwapchain": 1,
+    "renderLoadDisplayRefreshHz": 1,
+    "renderMutex": 1,
+    "renderParams": 1,
+    "renderTimingContext": 1,
+    "renderer": 1,
+    "sceneDetector": 1,
+    "screenEdgePadding": 1,
+    "sdrBlackNits": 1,
+    "sdrTargetNits": 1,
+    "shaderCacheEnabled": 1,
+    "shaderStatusMutex": 1,
+    "subtitleBoxResult": 1,
+    "subtitleSourcePreparation.generation": 1,
+    "subtitleSourcePreparation.padding": 1,
+    "subtitleSourcePreparation.sequence": 1,
+    "subtitleSourcePreparation.valid": 1,
+    "suppressLimitedNegotiation": 1,
+    "swapchain": 1,
+    "swapchainBlit": 1,
+    "targetIsBt2020": 1,
+    "temporalRenderer": 1,
+    "textures": 1,
+    "verticalAlignment": 1,
+    "videoHwnd": 1,
+    "vpOwnedSwapchain": 1
+  },
+  "build_imports": {
+    "Directory.Build.targets": {
+      "src/VP-V/build/Vpv.Directory.Build.targets": 1
+    }
+  },
+  "calls": {
+    "src/VideoProcessor-Config/ConfigEditorWindow.cpp": {
+      "VpvConfigEditorAccess::MountVpvEntry": 1,
+      "VpvConfigEditorAccess::OnBillField": 1
+    },
+    "src/VideoProcessor-GUI/VideoProcessorApp.cpp": {
+      "CrashState::ScopedSession": 1
+    },
+    "src/VideoProcessor-GUI/VideoProcessorDlg.cpp": {
+      "VpvGuiHost::EnterCaptureFrame": 1,
+      "VpvGuiHost::OnClose": 1,
+      "VpvGuiHost::OnInitDialog": 1
+    },
+    "src/VideoProcessor-Lib/DebugLog.h": {
+      "Vpv::CrashLogObserver::Load": 1,
+      "Vpv::CrashLogObserver::Notify": 1
+    },
+    "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": {
+      "SetPostStallResetTelemetrySuppressedUntil": 2,
+      "Vpv::PluginGuard::BindProxy": 1,
+      "Vpv::PluginGuard::CheckAndAttachModule": 1,
+      "Vpv::PluginGuard::UnbindProxy": 1
+    },
+    "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.h": {
+      "SetPostStallResetTelemetrySuppressedUntil": 1
+    },
+    "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": {
+      "VpvHostAccess::AdjustPresentSample": 1,
+      "VpvHostAccess::AfterPresent": 1,
+      "VpvHostAccess::AfterRender": 1,
+      "VpvHostAccess::AnalyzeScene": 1,
+      "VpvHostAccess::AppendProfileDeltaText": 1,
+      "VpvHostAccess::ApplyRenderParameters": 1,
+      "VpvHostAccess::BeginResolvedMotion": 1,
+      "VpvHostAccess::CollectFrameHooks": 1,
+      "VpvHostAccess::CollectPreviewAhead": 1,
+      "VpvHostAccess::ConvertFrame": 1,
+      "VpvHostAccess::DecideIngress": 1,
+      "VpvHostAccess::DrawFrame": 1,
+      "VpvHostAccess::FillNativeAnalysisBytes": 1,
+      "VpvHostAccess::FinishUploadedImageRepr": 1,
+      "VpvHostAccess::IsExtraTunnelRgbFallback": 1,
+      "VpvHostAccess::IsOriginalPathway": 2,
+      "VpvHostAccess::IsRawRgbUpload": 2,
+      "VpvHostAccess::KeepsDisplayRepeat": 1,
+      "VpvHostAccess::OnBacklogDrop": 1,
+      "VpvHostAccess::OnConvertedPublished": 1,
+      "VpvHostAccess::OnEntrance": 1,
+      "VpvHostAccess::OnFrameDequeued": 1,
+      "VpvHostAccess::OnFrameEnqueued": 1,
+      "VpvHostAccess::OnGpuCreated": 1,
+      "VpvHostAccess::OnGpuReleased": 1,
+      "VpvHostAccess::OnProfileRuleApplied": 1,
+      "VpvHostAccess::OnQueueFlush": 1,
+      "VpvHostAccess::OnRefreshSwitchDone": 1,
+      "VpvHostAccess::OnSettingsLoaded": 1,
+      "VpvHostAccess::OnShaderSelection": 1,
+      "VpvHostAccess::OnStateAccepted": 1,
+      "VpvHostAccess::OnSubtitleWorkerWindow": 1,
+      "VpvHostAccess::PlanOutputs": 1,
+      "VpvHostAccess::PlanPresentInterval": 2,
+      "VpvHostAccess::PrepareGpuDevice": 1,
+      "VpvHostAccess::PrepareRawPayload": 1,
+      "VpvHostAccess::ResolveMotionEngine": 1,
+      "VpvHostAccess::RunPreviewAheadWalks": 1,
+      "VpvHostAccess::StageVpPhaseFrame": 1,
+      "VpvHostAccess::TakeDisplayLut": 1,
+      "VpvHostAccess::TryCreateAlphaFormatter": 1,
+      "VpvHostAccess::TryPresentCalibrationPattern": 1,
+      "VpvHostAccess::TryResolveQueueTarget": 1,
+      "VpvHostAccess::TryUploadRawOrDv": 1,
+      "VpvHostAccess::WaitForDequeueLocked": 2
+    },
+    "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h": {
+      "Vpv::TemporalHistoryColor::Apply": 1,
+      "Vpv::TemporalHistoryColor::CacheEntry": 1,
+      "vpColor.Matches": 2,
+      "vpColor.Record": 1
+    },
+    "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": {
+      "Vpv::CreateRenderer": 1
+    },
+    "src/VideoProcessor-VPRendererFilter/VPRendererFilter.cpp": {
+      "Vpv::FileEncoding::ToString": 1,
+      "Vpv::PluginGuard::BindProxy": 1,
+      "Vpv::PluginGuard::UnbindProxy": 1,
+      "Vpv::ProfileQueueAdvice::ForSnapshot": 1,
+      "Vpv::ProfileQueueAdvice::SnapshotAdvice": 1,
+      "VpvCalls::CancelFileFrameWait": 2,
+      "VpvCalls::ClearPendingHdr10Plus": 1,
+      "VpvCalls::NoteNextFrameHdr10Plus": 1,
+      "VpvCalls::OnTimedVideoFrame": 1,
+      "VpvCalls::SetActivePictureLookaheadAutomatic": 2,
+      "VpvCalls::SetQueueDelayBudget": 1,
+      "VpvCalls::SupportsTimedFileFrames": 1,
+      "VpvCalls::WaitForFileFrameSlot": 1
+    },
+    "src/VideoProcessor-VPRendererFilter/VPRendererFilterMediaTypes.cpp": {
+      "Vpv::FileEncoding::IsTwoPlane420": 4,
+      "Vpv::FileEncoding::kNv12": 4,
+      "Vpv::FileEncoding::kP016": 4
+    },
+    "src/VideoProcessor-VPRendererFilter/VPRendererFilterRepack.cpp": {
+      "Vpv::FileEncoding::IsTwoPlane420": 1
+    },
+    "src/VideoProcessor-VPRendererFilter/VPRendererPlugin.cpp": {
+      "Vpv::PluginGuard::Attach": 1,
+      "Vpv::PluginGuard::Check": 1
+    }
+  },
+  "includes": {
+    "src/VideoProcessor-Config/ConfigEditorWindow.cpp": {
+      "VP-V/modules/control/config/editor/VpvConfigEditorAccess.h": 1
+    },
+    "src/VideoProcessor-GUI/VideoProcessorApp.cpp": {
+      "VP-V/modules/control/diagnostics/CrashState.h": 1
+    },
+    "src/VideoProcessor-GUI/VideoProcessorDlg.cpp": {
+      "VP-V/gui/VpvGuiHost.h": 1
+    },
+    "src/VideoProcessor-Lib/DebugLog.h": {
+      "VP-V/modules/control/diagnostics/CrashLogObserver.h": 1
+    },
+    "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": {
+      "VP-V/abi/VpvPluginGuard.h": 1
+    },
+    "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": {
+      "VP-V/host/LvrHostThunk.inl": 1,
+      "VP-V/host/VpvLvrSeam.h": 1
+    },
+    "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h": {
+      "VP-V/host/VpvTemporalHistoryColor.h": 1
+    },
+    "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": {
+      "VP-V/modules/control/renderer/VpvRendererFactory.h": 1
+    },
+    "src/VideoProcessor-VPRendererFilter/FilterTimingGlue.cpp": {
+      "VP-V/modules/input/capture/filesource/FileMediaTypeAdapter.h": 1
+    },
+    "src/VideoProcessor-VPRendererFilter/FilterTimingGlue.h": {
+      "VP-V/core/lib/FileFrameTiming.h": 1,
+      "VP-V/modules/input/capture/filesource/FileClockMapper.h": 1,
+      "VP-V/modules/input/capture/filesource/FileMediaTypeAdapter.h": 1,
+      "VP-V/modules/input/capture/filesource/FilePlaybackState.h": 1,
+      "VP-V/modules/input/capture/filesource/FileSideData.h": 1,
+      "VP-V/modules/input/capture/filesource/RationalRate.h": 1
+    },
+    "src/VideoProcessor-VPRendererFilter/VPRendererFilter.cpp": {
+      "VP-V/abi/VpvHdr10PlusInterface.h": 1,
+      "VP-V/abi/VpvHostCalls.h": 1,
+      "VP-V/abi/VpvPluginGuard.h": 1,
+      "VP-V/modules/control/config/VpvProfileQueueAdvice.h": 1,
+      "VP-V/modules/input/capture/VpvTwoPlaneEncoding.h": 1,
+      "VP-V/modules/input/queue_timing/QueueLookahead.h": 1,
+      "VP-V/third_party/lavfilters/IMediaSideData.h": 1
+    },
+    "src/VideoProcessor-VPRendererFilter/VPRendererFilter.h": {
+      "VP-V/core/lib/FileFrameTiming.h": 1,
+      "VP-V/modules/input/capture/filesource/FileHost.h": 1
+    },
+    "src/VideoProcessor-VPRendererFilter/VPRendererFilterMediaTypes.cpp": {
+      "VP-V/modules/input/capture/VpvTwoPlaneEncoding.h": 1
+    },
+    "src/VideoProcessor-VPRendererFilter/VPRendererFilterMediaTypes.h": {
+      "VP-V/modules/input/capture/filesource/RationalRate.h": 1
+    },
+    "src/VideoProcessor-VPRendererFilter/VPRendererFilterPluginCheck.cpp": {
+      "VP-V/abi/VpBuildIdentity.h": 1
+    },
+    "src/VideoProcessor-VPRendererFilter/VPRendererFilterRepack.cpp": {
+      "VP-V/modules/input/capture/VpvTwoPlaneEncoding.h": 1
+    },
+    "src/VideoProcessor-VPRendererFilter/VPRendererPlugin.cpp": {
+      "VP-V/abi/VpBuildIdentity.h": 1,
+      "VP-V/abi/VpvPluginApi.h": 1,
+      "VP-V/abi/VpvPluginGuard.h": 1
+    }
+  },
+  "schema": 2,
+  "static_hooks": {
+    "alphaSourceFormatKey": 1,
+    "buildHostBridge": 1,
+    "encodingLevels": 1,
+    "fixedNlsParameters": 1,
+    "monitorDisplayConfigHz": 1,
+    "readUserShader": 1
+  },
+  "structural_hooks": {
+    "src/VideoProcessor-Config/ConfigEditorWindow.h": {
+      "friend_VpvConfigEditorAccess": 1
+    },
+    "src/VideoProcessor-GUI/VideoProcessorDlg.h": {
+      "friend_VpvGuiHost": 1
+    },
+    "src/VideoProcessor-Lib/VideoState.h": {
+      "videostate_m_refCount": 1
+    },
+    "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": {
+      "friend_VpvHostAccess_cpp": 1
+    },
+    "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.h": {
+      "friend_VpvHostAccess_h": 1,
+      "lvr_not_final": 1,
+      "lvr_payload_extension": 1
+    },
+    "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h": {
+      "temporal_historyColorOverride": 1
+    }
+  }
+}

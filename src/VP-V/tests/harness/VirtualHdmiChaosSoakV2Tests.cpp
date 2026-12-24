@@ -3889,6 +3889,11 @@ namespace VirtualHdmiChaosSoakV2Test
 			multiFmt.blankBottom = 12;
 			multiFmt.fboFloat32 = "off";
 
+			// F69 (Claude waiver ruling 2026-12-24): hoist matching-settings 1080p return baseline
+			// out of the pre-warm block so the cross-leg <= 8.0 MiB comparison uses identical settings.
+			double matchingReturnBaselineMiB = 0.0;
+			bool hasMatchingReturnBaseline = false;
+
 			// Pre-warm 1920x1080 motion/HLG + SDR shader caches (draining MotionWarmupJob to pl_cache and retiring
 			// VpWarmupReaper workers) before the timed mid-leg rebuild legB so neither post-recreate frame recovery
 			// (<= 6 frames) nor Stop()+Destroy() incurs cold shader compilation or reaper background pressure.
@@ -3950,15 +3955,25 @@ namespace VirtualHdmiChaosSoakV2Test
 				SoakLegOptions warmHdReturn = warmHdSdr;
 				warmHdReturn.name = "WaveSeal-1080p-ReturnF32ShaderPrewarm";
 				warmHdReturn.configText = BuildWaveAChaosConfigText(returnWarmSpec);
+				warmHdReturn.reuseHwnd = sharedHdHwnd.hwnd;
+				warmHdReturn.rateNum = 24000;
+				warmHdReturn.rateDen = 1001;
+				warmHdReturn.framePeriodMs = 42;
+				warmHdReturn.queueDelayBudgetMs = 80;
 				warmHdReturn.queueCapacity = 10;
 				warmHdReturn.queueStartupPolicy = 2;
 				warmHdReturn.queueSteadyPolicy = 5;
-				warmHdReturn.totalFrames = 36;
-				warmHdReturn.warmupFrames = 36;
+				warmHdReturn.totalFrames = 96;
+				warmHdReturn.warmupFrames = 6;
+				warmHdReturn.memorySampleStride = 4;
 				warmHdReturn.afterLastFrame = nullptr;
 				const SoakLegResult warmHdReturnLeg = RunSoakLeg(warmHdReturn, { frameHdSdrPillarP010 }, env.nvMon, env.cfgPath);
 				Assert::IsTrue(warmHdReturnLeg.created, WideOf(warmHdReturn.name + ": 1080p return pre-warm failed to open").c_str());
 				Assert::AreEqual(0, warmHdReturnLeg.logErrorsOrNans, WideOf(warmHdReturn.name + ": 1080p return pre-warm error/NaN").c_str());
+				Assert::IsFalse(warmHdReturnLeg.memorySamples.empty(), WideOf(warmHdReturn.name + ": missing baseline memory samples").c_str());
+				matchingReturnBaselineMiB = warmHdReturnLeg.memorySamples.back().vramMiB;
+				Assert::IsTrue(matchingReturnBaselineMiB > 0.0, WideOf(warmHdReturn.name + ": invalid baseline VRAM sample").c_str());
+				hasMatchingReturnBaseline = true;
 
 				WaveAChaosConfigSpec dvWarmSpec = multiFmt;
 				dvWarmSpec.analysisLane = "on";
@@ -4251,24 +4266,12 @@ namespace VirtualHdmiChaosSoakV2Test
 			}
 
 			// Same-process VP-V -> Original -> VP-V round-trip (HIGH-1: query VramUsers LIVE during Original leg!)
+			// F69: do NOT discard the first VP-V -> Original switch in an unchecked warmOrig run;
+			// optOrig must exercise and check the very first transition under Oracle 1.
 			WaveAChaosConfigSpec origSpec = lean4k;
 			origSpec.pipelineOriginalPathway = "on";
 			origSpec.customSigmaDeltaShader = false;
 			origSpec.enableBarcoLoopback = false;
-			{
-				// Pre-warm Bill's Original-pathway + LUT shader cache (matching warmHdFault above)
-				// without resetting the same-process VP-V -> Original -> VP-V latch.
-				SoakLegOptions warmOrig = optFault;
-				warmOrig.name = "WaveSeal-OriginalPathway-ShaderPrewarm";
-				warmOrig.expectShaderCounter = false;
-				warmOrig.applySnapshotBeforeBuild = true;
-				warmOrig.resetLatchAroundRun = false;
-				warmOrig.configText = BuildWaveAChaosConfigText(origSpec);
-				warmOrig.totalFrames = 4;
-				warmOrig.warmupFrames = 4;
-				warmOrig.captureAtFrames.clear();
-				(void)RunSoakLeg(warmOrig, { frameHdSdrPillarP010 }, env.nvMon, env.cfgPath);
-			}
 			SoakLegOptions optOrig = optFault;
 			optOrig.name = "WaveSeal-OriginalPathwayZeroVpvPass";
 			optOrig.expectShaderCounter = false;
@@ -4378,76 +4381,27 @@ namespace VirtualHdmiChaosSoakV2Test
 					WideOf("WaveSeal post-close quiescent VRAM grew by +" + std::to_string(postCloseDriftMiB) +
 						" MiB (" + std::to_string(vramAfterLegBClosedMiB) + " -> " +
 						std::to_string(vramAfterLegRetClosedMiB) + " MiB), exceeding 8.0 MiB bound").c_str());
-				if (!legB.memorySamples.empty() && !legRet.memorySamples.empty())
+				// F69 (Claude waiver ruling 2026-12-24): restore strict <= 8.0 MiB comparison between
+				// matching-settings legs (fbo_float32=on, queueSteadyPolicy=5, same HWND).
+				Assert::IsTrue(hasMatchingReturnBaseline, L"F69: matching-settings 1080p return baseline must be recorded");
+				if (hasMatchingReturnBaseline && !legRet.memorySamples.empty())
 				{
-					// Rule 1 derived working-set delta between legRet (fbo_float32=on, queueSteadyPolicy=5)
-					// and legB (fbo_float32=off, queueSteadyPolicy=2) at 1920x1080 P010:
-					//   - Main FBO chain (3 FBOs, ChaosSoakV2Oracles.h:706): RGBA32F (16 B/px) vs RGBA16F (8 B/px) = 47.46 MiB
-					//   - Extra steady ahead P010 EarlyUpload slots (5 - 2 = 3): 3 B/px each = 17.80 MiB
-					//   - TdV2 bandRing_ is FIXED at 6 slots (TdV2Gpu.h:945, kBandRingSlots = kDesignDepth + 2) -> 0 B delta!
-					//   - SkeletonGpuDispatcher tap ring (m_taps, SkeletonGpuDispatcher.h:40-62, .cpp:1665):
-					//     each extra slot allocates 2 x R16 (tap + extended) = 4 B/px = 7.91 MiB at 1080p (5->7 = 15.82 MiB).
-					//   - ProductGraph small GPU block-stats rings at shift=4 (16 px blocks = 120 x 68 = 8,160 blocks):
-					//     P10 blocks (16 B, Products.h:881) + P11 (96 B, :928) + P12 (16 B, :938) = 128 B/block = 0.996 MiB/slot (3 slots = 2.99 MiB).
-					//   - Total config delta = 84.07 MiB (+ 8.00 MiB DXGI quantum = 92.07 MiB ceiling vs live +89.31 MiB).
-					const uint64_t hdPixels = static_cast<uint64_t>(kHdW) * static_cast<uint64_t>(kHdH);
-					const uint64_t hdBlocks16 =
-						static_cast<uint64_t>((kHdW + 15) / 16) * static_cast<uint64_t>((kHdH + 15) / 16);
-					const uint64_t fboFloat32DeltaBytes =
-						3ULL * hdPixels * (ChaosSoakV2::kBytesPerPixelRgba32f - ChaosSoakV2::kBytesPerPixelRgba16f);
-					const uint64_t extraAheadSlots = (optReturn.queueSteadyPolicy > optFmt.queueSteadyPolicy)
-						? static_cast<uint64_t>(optReturn.queueSteadyPolicy - optFmt.queueSteadyPolicy)
-						: 0ULL;
-					constexpr uint64_t kP010BytesPerPixel = 3ULL;
-					constexpr uint64_t kTapSlotBytesPerPixel = 2ULL * 2ULL; // R16 tap + R16 extended (SkeletonGpuDispatcher.cpp:1665)
-					constexpr uint64_t kBlockStatsBytesPerBlock = 16ULL + 96ULL + 16ULL; // P10 blocks + P11 + P12 (Products.h:881,928,938)
-					constexpr uint64_t kMinGpuHistory = 1ULL;
-					constexpr uint64_t kMinGpuLaneQ = 1ULL;
-					// Match SkeletonModulePhases.cpp:1213-1220: laneLead is queueAheadCapacity = queueSteadyPolicy - 1.
-					const uint64_t legBLaneLead = (optFmt.queueSteadyPolicy > 0)
-						? static_cast<uint64_t>(optFmt.queueSteadyPolicy - 1)
-						: 0ULL;
-					const uint64_t legRetLaneLead = (optReturn.queueSteadyPolicy > 0)
-						? static_cast<uint64_t>(optReturn.queueSteadyPolicy - 1)
-						: 0ULL;
-					const size_t legBTapSlots = Vpv::Skeleton::SkeletonGpuDispatcher::ComputeRequiredTapSlots(
-						/*gapAhead=*/true,
-						static_cast<size_t>(kMinGpuHistory + Vpv::Skeleton::SkeletonGpuDispatcher::kLiveTapMargin
-							+ legBLaneLead + kMinGpuLaneQ)).slots;
-					const size_t legRetTapSlots = Vpv::Skeleton::SkeletonGpuDispatcher::ComputeRequiredTapSlots(
-						/*gapAhead=*/true,
-						static_cast<size_t>(kMinGpuHistory + Vpv::Skeleton::SkeletonGpuDispatcher::kLiveTapMargin
-							+ legRetLaneLead + kMinGpuLaneQ)).slots;
-					const uint64_t extraTapSlots = (legRetTapSlots > legBTapSlots)
-						? static_cast<uint64_t>(legRetTapSlots - legBTapSlots)
-						: 0ULL;
-					const uint64_t blockStatsDeltaBytes = extraAheadSlots * hdBlocks16 * kBlockStatsBytesPerBlock;
-					const uint64_t aheadRingDeltaBytes =
-						extraAheadSlots * hdPixels * kP010BytesPerPixel +
-						extraTapSlots * hdPixels * kTapSlotBytesPerPixel +
-						blockStatsDeltaBytes;
-					const double derivedConfigDeltaMiB =
-						static_cast<double>(fboFloat32DeltaBytes + aheadRingDeltaBytes) /
-						static_cast<double>(ChaosSoakV2::kBytesPerMiB);
-					const double steadyHdLegBMiB = legB.memorySamples.back().vramMiB;
 					const double postCycleHdMiB = legRet.memorySamples.back().vramMiB;
+					const double crossLegDeltaMiB = postCycleHdMiB - matchingReturnBaselineMiB;
 					{
 						std::ostringstream os;
 						os << std::fixed << std::setprecision(2)
-						   << "[CHAOS-V2-VRAM] legRet-delta actual=" << (postCycleHdMiB - steadyHdLegBMiB)
-						   << " MiB, fbo=" << (static_cast<double>(fboFloat32DeltaBytes) / ChaosSoakV2::kBytesPerMiB)
-						   << " MiB, earlyUpload=" << (static_cast<double>(extraAheadSlots * hdPixels * kP010BytesPerPixel) / ChaosSoakV2::kBytesPerMiB)
-						   << " MiB, tapSlots=" << legBTapSlots << "->" << legRetTapSlots
-						   << " (" << (static_cast<double>(extraTapSlots * hdPixels * kTapSlotBytesPerPixel) / ChaosSoakV2::kBytesPerMiB)
-						   << " MiB), blockStats=" << (static_cast<double>(blockStatsDeltaBytes) / ChaosSoakV2::kBytesPerMiB)
-						   << " MiB, quantum=" << maxQuiescentDriftMiB << " MiB\n";
+						   << "[CHAOS-V2-VRAM] legRet-vs-matchingBaseline delta=" << crossLegDeltaMiB
+						   << " MiB (baseline=" << matchingReturnBaselineMiB
+						   << " MiB, legRet=" << postCycleHdMiB
+						   << " MiB, limit=" << maxQuiescentDriftMiB << " MiB)\n";
 						Logger::WriteMessage(os.str().c_str());
 					}
-					Assert::IsTrue(postCycleHdMiB <= steadyHdLegBMiB + derivedConfigDeltaMiB + maxQuiescentDriftMiB,
+					Assert::IsTrue(crossLegDeltaMiB <= maxQuiescentDriftMiB,
 						WideOf("Cross-leg check: post-Original 1080p TD v2 steady VRAM (" +
-							std::to_string(postCycleHdMiB) + " MiB) exceeded earlier 1080p TD v2 steady VRAM (" +
-							std::to_string(steadyHdLegBMiB) + " MiB + derived config delta " +
-							std::to_string(derivedConfigDeltaMiB) + " MiB + 8.0 MiB quantum)").c_str());
+							std::to_string(postCycleHdMiB) + " MiB) exceeded matching-settings baseline (" +
+							std::to_string(matchingReturnBaselineMiB) + " MiB + " +
+							std::to_string(maxQuiescentDriftMiB) + " MiB bound)").c_str());
 				}
 			}
 

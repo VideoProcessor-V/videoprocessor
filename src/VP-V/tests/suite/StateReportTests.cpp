@@ -886,5 +886,41 @@ namespace VideoProcessorTest
 			Assert::IsFalse(StateReportSettings::ResolveShortcut(&bad, accel, error));
 			Assert::IsFalse(error.empty());
 		}
+
+		// F75: redact filenames containing spaces and relative paths without eating trailing prose or multi-token logs.
+		TEST_METHOD(P1_F75_RedactSpacesInPathsAndRelativePathsPreservesProseAndMultiTokenLines)
+		{
+			// 1. Absolute path with spaces inside filename preserves trailing prose and punctuation.
+			const std::string r1 = Redact("lut=D:\\Films\\Some Film Title.mkv opened");
+			Assert::IsFalse(Contains(r1, "Some"), Widen(r1).c_str());
+			Assert::IsFalse(Contains(r1, "Film"), Widen(r1).c_str());
+			Assert::IsFalse(Contains(r1, ".mkv"), Widen(r1).c_str());
+			Assert::IsTrue(Contains(r1, "<path> opened"), Widen(r1).c_str());
+
+			// 2. Relative paths (..\ and ./) with spaces in filename.
+			const std::string r2 = Redact("lut=..\\Films\\Living Room LUT.cube");
+			Assert::IsFalse(Contains(r2, "Living"), Widen(r2).c_str());
+			Assert::IsFalse(Contains(r2, ".cube"), Widen(r2).c_str());
+			Assert::AreEqual("lut=<path>", r2.c_str());
+
+			const std::string r3 = Redact("loaded ./my clips/Test Clip.mp4.");
+			Assert::IsFalse(Contains(r3, "Test Clip"), Widen(r3).c_str());
+			Assert::IsFalse(Contains(r3, ".mp4"), Widen(r3).c_str());
+			Assert::AreEqual("loaded <path>.", r3.c_str());
+
+			// 3. UNC path with spaces in filename.
+			const std::string r4 = Redact("\\\\nas\\share\\My Luts\\Living room.cube; ok=1");
+			Assert::IsFalse(Contains(r4, "Living room"), Widen(r4).c_str());
+			Assert::AreEqual("<path>; ok=1", r4.c_str());
+
+			// 4. Negative control: path-like token WITHOUT a file extension must NOT eat subsequent log tokens.
+			const std::string r5 = Redact("dir=D:\\Temp\\folder status=ok frames=120");
+			Assert::IsTrue(Contains(r5, "<path>"), Widen(r5).c_str());
+			Assert::IsTrue(Contains(r5, "status=ok"), Widen(r5).c_str());
+			Assert::IsTrue(Contains(r5, "frames=120"), Widen(r5).c_str());
+
+			// 5. Negative control: ordinary prose with no path is untouched.
+			Assert::AreEqual("frames=120 dropped=0 mode=standard", Redact("frames=120 dropped=0 mode=standard").c_str());
+		}
 	};
 }

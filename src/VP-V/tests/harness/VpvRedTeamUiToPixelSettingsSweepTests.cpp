@@ -3507,6 +3507,131 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					SweepWide("Live TD on must restore valley high-frequency detail energy above off (off=" +
 						std::to_string(hfOff) + ", k1=" + std::to_string(hfK1) + ", k3=" + std::to_string(hfK3) +
 						", stK1='" + stK1 + "', stK3='" + stK3 + "')").c_str());
+
+				// F1 (Claude waiver ruling 2026-12-24): keep the quantStep=0.0 sweep above AND restore
+				// the quantised input (quantStep=4.0, anchor noise +/-2) as a companion leg that explicitly
+				// records what live Temporal Detail does on quantised compression damage (may record "no change";
+				// may not be missing).
+				{
+					TdV2::TdV2Plane q4Master = BuildTdCleanMasterPlane(W, H, 0.0, 0.0);
+					TdV2::TdV2Plane q4Valley = BuildTdDamagedValleyPlane(q4Master, 0.82, 0.45, 4.0);
+					for (int y = 0; y < H; ++y)
+					{
+						for (int x = 0; x < W; ++x)
+						{
+							const bool inSubject = (x >= 32 && x < W - 32 && y >= 24 && y < H - 24);
+							if (inSubject)
+							{
+								const double carrier = kTdCarrierAmp * std::sin(2.0 * kPi * static_cast<double>(x) / 16.0) *
+									std::sin(2.0 * kPi * static_cast<double>(y) / 16.0);
+								q4Master.at(x, y) = ClampRange(q4Master.at(x, y) + carrier, 96.0, 904.0);
+								q4Valley.at(x, y) = ClampRange(q4Valley.at(x, y) + carrier, 96.0, 904.0);
+							}
+							else
+							{
+								const double lowBg = ClampRange(
+									460.0 + 75.0 * std::sin(2.0 * kPi * x / 56.0 + 0.25) * std::cos(2.0 * kPi * y / 48.0 - 0.15),
+									100.0, 900.0);
+								q4Master.at(x, y) = lowBg;
+								q4Valley.at(x, y) = lowBg;
+							}
+						}
+					}
+					auto noisePm2 = [](int x, int y, uint32_t seed) -> double {
+						uint32_t h = (static_cast<uint32_t>(x) * 73856093u) ^
+							(static_cast<uint32_t>(y) * 19349663u) ^
+							(seed * 83492791u);
+						h ^= (h >> 13);
+						h *= 1274126177u;
+						h ^= (h >> 16);
+						return static_cast<double>(static_cast<int>(h % 5u) - 2);
+					};
+					TdV2::TdV2Plane q4PeakA = q4Master;
+					TdV2::TdV2Plane q4PeakB = q4Master;
+					for (int y = 0; y < H; ++y)
+					{
+						for (int x = 0; x < W; ++x)
+						{
+							q4PeakA.at(x, y) = ClampRange(q4PeakA.at(x, y) + noisePm2(x, y, 11u), 96.0, 904.0);
+							q4PeakB.at(x, y) = ClampRange(q4PeakB.at(x, y) + noisePm2(x, y, 22u), 96.0, 904.0);
+						}
+					}
+					for (int my = 4; my < 12; ++my)
+						for (int mx = 4; mx < 20; ++mx)
+						{
+							q4PeakA.at(mx, my) = 180.0;
+							q4PeakB.at(mx, my) = 180.0;
+							q4Valley.at(mx, my) = 860.0;
+						}
+					const std::vector<BYTE> q4PeakAP010 = Plane10ToP010(q4PeakA);
+					const std::vector<BYTE> q4PeakBP010 = Plane10ToP010(q4PeakB);
+					const std::vector<BYTE> q4ValleyP010 = Plane10ToP010(q4Valley);
+
+					auto runQ4Leg = [&](const std::string& tag, const char* tdMode,
+						CapturedImage10& outImg, std::string& outStatus)
+					{
+						const std::string inCfg = std::string("temporal_detail: ") + tdMode +
+							"\ntd_limit_kappa: 1.0\ntd_lookahead_frames: 4\ntd_chroma_weights: reuse_luma\n";
+						SoakLegOptions opt;
+						opt.name = tag;
+						opt.useSections = true;
+						opt.sections = MakeProbeSec(inCfg.c_str(), "", "", "", "",
+							"low_latency_path: off\ntarget_latency_ms: 150\n",
+							"frame_analysis_store: on\nresync_event: on\n", "analysis_lane: on\n");
+						opt.width = W; opt.height = H;
+						opt.windowWidth = W; opt.windowHeight = H;
+						opt.encoding = VideoFrameEncoding::P010;
+						opt.rateNum = 60; opt.rateDen = 1;
+						opt.framePeriodMs = 17;
+						opt.queueCapacity = 16;
+						opt.queueStartupPolicy = 3;
+						opt.queueSteadyPolicy = 5;
+						opt.queueDelayBudgetMs = 120;
+						opt.warmupFrames = 6;
+						opt.captureAtFrames = { 22, 33, 44, 53 };
+						opt.totalFrames = 56;
+						opt.onFrame = [&](int f, SoakRendererHandle&, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+							const std::vector<BYTE>& src = ((f % 2) != 0) ? q4ValleyP010 : (((f % 4) == 0) ? q4PeakAP010 : q4PeakBP010);
+							std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
+							return FrameAction{};
+						};
+						const SoakLegResult leg = RunSoakLeg(opt, {}, env.nvMon, env.cfgPath);
+						AssertLiveSweepLegClean(tag, leg, opt.captureAtFrames.size());
+						const auto vp = VpStatusText::ReadRendererModule<char>(leg.vpModuleStatus);
+						outStatus = vp.temporalDetail.text;
+						bool found = false;
+						for (size_t ci = leg.captureJsons.size(); ci-- > 0; )
+						{
+							CapturedImage10 cand;
+							const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[ci], W, H, &cand);
+							Assert::IsTrue(cv.valid);
+							if (cv.sourceSequence >= leg.firstMainLoopSeq &&
+								MeasureMeanLuma10(cand, { 6, 5, 18, 11 }, false) > 520.0 &&
+								(cv.sourceSequence - leg.firstMainLoopSeq) >= 10u)
+							{
+								outImg = std::move(cand);
+								found = true;
+								break;
+							}
+						}
+						Assert::IsTrue(found, SweepWide(tag + ": missing valley capture").c_str());
+					};
+
+					CapturedImage10 q4OffImg, q4OnImg;
+					std::string q4OffStatus, q4OnStatus;
+					runQ4Leg("LiveTd-Quant4-Off", "off", q4OffImg, q4OffStatus);
+					runQ4Leg("LiveTd-Quant4-OnK1", "on", q4OnImg, q4OnStatus);
+					const DiffMetrics q4Diff = MeasureMaxAbsAndMeanDiff(q4OffImg, q4OnImg, { 48, 36, W - 48, H - 36 });
+					const char* verdict = (q4Diff.meanAbsDelta > 1e-3 || q4Diff.maxAbsCode > 0.0) ? "changed" : "no change";
+					std::ostringstream os;
+					os << "[F1-QUANT4-RECORD] maxAbsCode=" << q4Diff.maxAbsCode
+					   << " meanAbsDelta=" << q4Diff.meanAbsDelta
+					   << " meanSignedDelta=" << q4Diff.meanSignedDelta
+					   << " verdict=" << verdict
+					   << " offStatus=[" << q4OffStatus << "]"
+					   << " onStatus=[" << q4OnStatus << "]\n";
+					Logger::WriteMessage(os.str().c_str());
+				}
 			}
 
 			// -----------------------------------------------------------------
@@ -4073,24 +4198,24 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					SweepWide("grain_separation: minimal/full/lean must publish live grainSeparation status line (min='" +
 						legGsMin.vpModuleStatus + "', full='" + legGsFull.vpModuleStatus +
 						"', lean='" + legGsGateOff.vpModuleStatus + "')").c_str());
-				// Verify exact GrainTierPolicy::StatusLine() format ("grain separation: <tier> (<back>+<ahead>)...").
-				Assert::IsTrue(vpGsMin.grainSeparation.text.find("grain separation: minimal (6+0)") == 0,
-					SweepWide("grain_separation: minimal must publish exact minimal (6+0) tier status, got: '" +
-						vpGsMin.grainSeparation.text + "'").c_str());
-				Assert::IsTrue(vpGsFull.grainSeparation.text.find("grain separation: full (8+4)") == 0,
-					SweepWide("grain_separation: full must publish exact full (8+4) tier status, got: '" +
-						vpGsFull.grainSeparation.text + "'").c_str());
-				// For opt.queueCapacity = 14 / queueSteadyPolicy = 5 / queueDelayBudgetMs = 1 / target_latency_ms: 1:
-				// > 0 bypasses EffectiveBudgetMsForMode's 0 -> 250 ms (kStandardDelayMs) substitution and 1 ms < fixedMs
-				// keeps DelayBudget::Compute().feasible == false and HoldPlan::active == false unconditionally across 24-240 Hz,
-				// so queueSteadyPolicy = 5 delivers target = 5, queueAheadCapacity = 4, and laneLead = 4 (LvrHostIngressAndQueue.cpp).
-				// Both LiveGs-Full (8+4) and LiveGs-RepeatGateOff (6+2; repeatGate does not alter back/ahead) therefore strictly
-				// assert exact unclamped tier windows and absent grain_separation_queue_clamp.
-				Assert::IsTrue(vpGsGateOff.grainSeparation.text.find("grain separation: lean (6+2)") == 0,
-					SweepWide("grain_separation: lean must publish exact lean (6+2) tier status, got: '" +
-						vpGsGateOff.grainSeparation.text + "'").c_str());
-				Assert::AreNotEqual(vpGsMin.grainSeparation.text, vpGsFull.grainSeparation.text,
-					L"grain_separation: minimal and full must report distinct tier status lines");
+				// F34 (Owner 2026-12-24): hide unimplemented multi-frame "(8+4)" / "(6+2)" / "(6+0)" tier
+				// claims until real neighbours are supplied; active status must report truthful single-frame wording.
+				auto assertSingleFrameGrainStatus = [](const std::string& text, const char* legName) {
+					Assert::IsTrue(text.find("grain separation:") == 0,
+						SweepWide(std::string("grain_separation (") + legName +
+							"): expected 'grain separation:' prefix, got: '" + text + "'").c_str());
+					Assert::IsTrue(text.find("8+4") == std::string::npos &&
+						text.find("6+2") == std::string::npos &&
+						text.find("6+0") == std::string::npos,
+						SweepWide(std::string("grain_separation (") + legName +
+							"): F34 forbids false multi-frame tier label (8+4/6+2/6+0), got: '" + text + "'").c_str());
+					Assert::IsTrue(text.find("single-frame") != std::string::npos,
+						SweepWide(std::string("grain_separation (") + legName +
+							"): F34 expects truthful single-frame label, got: '" + text + "'").c_str());
+				};
+				assertSingleFrameGrainStatus(vpGsMin.grainSeparation.text, "minimal");
+				assertSingleFrameGrainStatus(vpGsFull.grainSeparation.text, "full");
+				assertSingleFrameGrainStatus(vpGsGateOff.grainSeparation.text, "lean");
 				Assert::IsTrue(legGsOff.fallbacksStatus.find("grain_level_temporal") != std::string::npos,
 					SweepWide("LiveGs-Off must visibly surface single-frame fallback 'grain_level_temporal', got: " +
 						legGsOff.fallbacksStatus).c_str());

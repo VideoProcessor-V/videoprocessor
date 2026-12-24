@@ -930,7 +930,8 @@ namespace VideoProcessorTest
 			narrow.moreCases = false;
 			hdr.Prepare(narrow, source, target, hooks);
 			const std::string notNeeded = hdr.StatusShown(&timers);
-			Assert::IsTrue(notNeeded.rfind("not needed: ", 0) == 0, std::wstring(notNeeded.begin(), notNeeded.end()).c_str());
+			// F53: HDR/DV -> SDR is explicitly labelled "not kept in this build (HDR/DV to SDR): ".
+			Assert::IsTrue(notNeeded.rfind("not kept in this build (HDR/DV to SDR): ", 0) == 0, std::wstring(notNeeded.begin(), notNeeded.end()).c_str());
 
 			ExtendedRangeStage::Stage original;
 			original.StatusShown(&timers);
@@ -3359,6 +3360,78 @@ namespace VideoProcessorTest
 			Assert::AreEqual(zeroAlphaBase, zeroAlphaEr, 2e-3f);
 			for (float v : run(P2, AP, P7, AP, nullptr, 16, 24, 0.5f, 0.5f, 0.5f, 0.5f, 2)) Assert::IsTrue(std::isfinite(v));
 			hk.Release();
+		}
+
+		// F53: ExtendedRangeStage distinguishes HDR/DV->SDR (HdrSource && !outputHdr) as "not kept in this build (HDR/DV to SDR): "
+		// from SDR->HDR (HdrOutput) which stays "not needed: ".
+		// F60: PassTimerHook::DueReadout fires once per 30 s and separates CPU recording vs GPU pass totals.
+		TEST_METHOD(P1_F53_HdrToSdrLabelDistinctFromSdrToHdr_And_F60_PassTimerReadout30s)
+		{
+			auto space = [](enum pl_color_primaries p, enum pl_color_transfer t)
+			{
+				pl_color_space c{};
+				c.primaries = p;
+				c.transfer = t;
+				return c;
+			};
+			ExtendedRangeStage::Frame f;
+			f.preserve = true;
+			f.moreCases = true;
+			f.slotRuns = true;
+
+			// HDR source -> SDR target (F53 target case).
+			ExtendedRangeStage::Stage hdrToSdr;
+			pl_color_space hdrSrc = space(PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+			const pl_color_space sdrDst = space(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22);
+			std::vector<const pl_hook*> hooks;
+			Assert::IsFalse(hdrToSdr.Prepare(f, hdrSrc, sdrDst, hooks), L"F53: HDR->SDR is not relabelled in Batch 1");
+			const std::string hdrToSdrStatus = hdrToSdr.StatusShown(nullptr);
+			Assert::IsTrue(hdrToSdrStatus.rfind("not kept in this build (HDR/DV to SDR): ", 0) == 0,
+				std::wstring(hdrToSdrStatus.begin(), hdrToSdrStatus.end()).c_str());
+
+			// Negative control 1: SDR source -> HDR target (HdrOutput) must NOT be mislabelled as HDR/DV to SDR.
+			ExtendedRangeStage::Stage sdrToHdr;
+			pl_color_space sdrSrc = space(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24);
+			const pl_color_space hdrDst = space(PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+			hooks.clear();
+			Assert::IsFalse(sdrToHdr.Prepare(f, sdrSrc, hdrDst, hooks));
+			const std::string sdrToHdrStatus = sdrToHdr.StatusShown(nullptr);
+			Assert::IsTrue(sdrToHdrStatus.find("HDR/DV to SDR") == std::string::npos,
+				L"F53 negative control: SDR->HDR (HdrOutput) must not be labelled HDR/DV to SDR");
+			Assert::IsTrue(sdrToHdrStatus.rfind("not needed: ", 0) == 0,
+				std::wstring(sdrToHdrStatus.begin(), sdrToHdrStatus.end()).c_str());
+
+			// Negative control 2: HDR passthrough (HdrSource && outputHdr) must NOT be mislabelled as HDR/DV to SDR.
+			ExtendedRangeStage::Stage hdrToHdr;
+			pl_color_space hdrSrc2 = space(PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+			hooks.clear();
+			// f.moreCases=true enables settings.hdrPassthrough, so HDR->HDR actively preserves BTB/WTW.
+			Assert::IsTrue(hdrToHdr.Prepare(f, hdrSrc2, hdrDst, hooks));
+			const std::string hdrToHdrStatus = hdrToHdr.StatusShown(nullptr);
+			Assert::IsTrue(hdrToHdrStatus.find("HDR/DV to SDR") == std::string::npos,
+				L"F53 negative control: HDR->HDR must not be labelled HDR/DV to SDR");
+
+			// F60: 30 s readout separates CPU recording from GPU pass time and clears acc after emitting.
+			PassTimerHook::Hook timer;
+			Assert::AreEqual(30.0, timer.intervalSeconds, 1e-9, L"F60: default readout cadence is 30 s");
+			Assert::IsTrue(timer.BeginFrame(), L"frame 0 is sampled");
+			timer.AddCpu("render_cpu_recording", PassTimers::Kind::CpuWork, 1.25);
+			timer.acc.AddGpuPassNs("VP test shader pass", 2500000); // 2.5 ms
+			// First call arms lastReadout; no readout yet.
+			Assert::IsTrue(timer.DueReadout(100.0).empty(), L"F60: first DueReadout arms interval");
+			// Negative control: 29.9 s later must NOT emit readout.
+			Assert::IsTrue(timer.DueReadout(129.9).empty(), L"F60 negative control: before 30 s must not emit");
+			// At 30.0 s: emits one readout containing both CPU work and GPU pass total separately.
+			const std::string readout = timer.DueReadout(130.0);
+			Assert::IsFalse(readout.empty(), L"F60: DueReadout must emit at 30 s");
+			Assert::IsTrue(readout.find("render_cpu_recording") != std::string::npos,
+				L"F60: readout must include CPU recording label");
+			Assert::IsTrue(readout.find("GPU pass total") != std::string::npos,
+				L"F60: readout must include separate GPU pass total section");
+			Assert::IsTrue(readout.find("VP test shader pass") != std::string::npos,
+				L"F60: readout must include GPU pass entry");
+			// After emission acc is cleared, so another call immediately returns empty.
+			Assert::IsTrue(timer.DueReadout(200.0).empty(), L"F60: acc cleared after readout");
 		}
 	};
 }

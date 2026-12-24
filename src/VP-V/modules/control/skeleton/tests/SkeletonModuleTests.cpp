@@ -19,6 +19,7 @@
 
 #include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/FallbackPlainText.h>
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/core/hub/HostSlots.h>
 #include <VP-V/core/hub/HostState.h>
@@ -3079,7 +3080,9 @@ namespace SkeletonModuleTestsNs
 				rig.Frame(s);
 			const std::vector<std::string> fb = rig.Lines(RE::StatusKind::Fallbacks);
 			Assert::IsTrue(HasId(fb, "skeleton_vram_known"), L"MV7 is never invisible: the gaps are named");
-			Assert::IsTrue(Has(fb, "temporal detail") && Has(fb, "texture restore"));
+			// F165: temporal detail declared its own VRAM and was removed from KnownUndeclaredVramUsers().
+			Assert::IsFalse(Has(fb, "temporal detail"), L"F165: temporal detail removed from KnownUndeclaredVramUsers()");
+			Assert::IsTrue(Has(fb, "texture restore"), L"negative control: remaining undeclared users are still listed");
 		}
 
 		TEST_METHOD(AShedUserThatStillHoldsItsTextureIsPlannedAsTransient)
@@ -8169,6 +8172,47 @@ namespace SkeletonModuleTestsNs
 			drainJob.rendered = true;
 			drainJob.backlogDrain = true;
 			Assert::IsTrue(drainJob.backlogDrain);
+		}
+
+		// F165: honest plain-text descriptions for skeleton_regulator, skeleton_vram_known, skeleton_gpu_gap, and host hook fault.
+		TEST_METHOD(F165_HonestFallbackPlainTextStringsAndKnownUndeclaredUsers)
+		{
+			const char* regText = FallbackPlainText::Sentence("skeleton_regulator");
+			Assert::IsNotNull(regText);
+			Assert::IsTrue(std::string(regText).find("observe-only") != std::string::npos,
+				L"F165: skeleton_regulator must say observe-only");
+			Assert::IsTrue(std::string(regText).find("reduced optional processing") == std::string::npos,
+				L"F165: skeleton_regulator must not falsely claim it reduced processing");
+
+			const char* vramText = FallbackPlainText::Sentence("skeleton_vram_known");
+			Assert::IsNotNull(vramText);
+			Assert::IsTrue(std::string(vramText).find("have not yet reported") != std::string::npos,
+				L"F165: skeleton_vram_known must explain undeclared feature VRAM");
+			Assert::IsTrue(std::string(vramText).find("could not be queried") == std::string::npos,
+				L"F165: skeleton_vram_known must not falsely say budget query failed");
+
+			const char* gapText = FallbackPlainText::Sentence("skeleton_gpu_gap");
+			Assert::IsNotNull(gapText);
+			Assert::IsTrue(std::string(gapText).find("idle gaps ahead of display") != std::string::npos,
+				L"F165: skeleton_gpu_gap must honestly describe active idle-gap execution");
+			Assert::IsTrue(std::string(gapText).find("is paused") == std::string::npos,
+				L"F165: skeleton_gpu_gap must not falsely say idle-gap scheduling is paused");
+
+			const char* hookFaultText = FallbackPlainText::Sentence("host hook fault");
+			Assert::IsNotNull(hookFaultText);
+			Assert::IsTrue(hookFaultText[0] != '\0',
+				L"F63/F165: host hook fault must have plain-text description");
+
+			// Negative controls: unrelated ID keeps its own message and unknown ID returns "".
+			Assert::AreEqual(std::string(""), std::string(FallbackPlainText::Sentence("nonexistent_fallback_id_xyz")));
+			const char* gapOff = FallbackPlainText::Sentence("skeleton_gpu_gap_off");
+			Assert::IsNotNull(gapOff);
+			Assert::IsTrue(std::string(gapOff).find("switched off") != std::string::npos);
+
+			// KnownUndeclaredVramUsers() drops temporal detail while retaining texture restore.
+			const std::string undeclared = VpSkeleton::KnownUndeclaredVramUsers();
+			Assert::IsTrue(undeclared.find("temporal detail") == std::string::npos);
+			Assert::IsTrue(undeclared.find("texture restore") != std::string::npos);
 		}
 	};
 }

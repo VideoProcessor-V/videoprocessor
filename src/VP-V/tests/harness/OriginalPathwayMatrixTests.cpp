@@ -55,6 +55,7 @@
 #include <VP-V/abi/VpvPluginApi.h>
 #include <VP-V/abi/VpvPluginGuard.h>
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/modules/control/skeleton/RendererHostHelpers.h>
 #include <VP-V/tests/SlotOverrideLayout.h>
 #include <VP-V/tests/support/BaselineRenderer.h>
 #include <VP-V/tests/support/DolbyVisionTunnelSender.h>
@@ -1095,6 +1096,38 @@ namespace
 		}
 	}
 
+	// F77 limited-range BTB/WTW probe: 10-bit 4:2:0 P010 with explicit below-black code 40 (< 64)
+	// and above-white code 980 (> 940), alongside legal limited-range reference bars (64, 502, 940).
+	void FillP010BtbWtwFrame(std::vector<BYTE>& frame, int width, int height)
+	{
+		P010FrameLayout layout{};
+		Assert::IsTrue(GetP010FrameLayout(static_cast<uint32_t>(width), static_cast<uint32_t>(height), layout),
+			L"GetP010FrameLayout must succeed for F77 BTB/WTW geometry");
+		Assert::IsTrue(frame.size() >= layout.frameBytes, L"P010 frame buffer sized for F77 BTB/WTW layout");
+		uint16_t* yPlane = reinterpret_cast<uint16_t*>(frame.data());
+		uint16_t* uvPlane = reinterpret_cast<uint16_t*>(frame.data() + layout.planeBytes);
+		const size_t strideSamples = layout.rowBytes / sizeof(uint16_t);
+		constexpr uint32_t kBars[5] = { 40u, 64u, 502u, 940u, 980u };
+		for (int y = 0; y < height; ++y)
+		{
+			uint16_t* yRow = yPlane + static_cast<size_t>(y) * strideSamples;
+			for (int x = 0; x < width; ++x)
+			{
+				const int band = (std::min)(4, (x * 5) / (std::max)(1, width));
+				yRow[x] = static_cast<uint16_t>(kBars[band] << 6);
+			}
+		}
+		for (int cy = 0; cy < height / 2; ++cy)
+		{
+			uint16_t* uvRow = uvPlane + static_cast<size_t>(cy) * strideSamples;
+			for (int cx = 0; cx < width / 2; ++cx)
+			{
+				uvRow[cx * 2 + 0] = static_cast<uint16_t>(512u << 6);
+				uvRow[cx * 2 + 1] = static_cast<uint16_t>(512u << 6);
+			}
+		}
+	}
+
 	// Native 10-bit 4:2:2 semi-planar P210 packed strictly via GetP210FrameLayout (P210FrameLayout.h).
 	void FillP210Frame(std::vector<BYTE>& frame, int width, int height, bool hdrPq, int contentStep)
 	{
@@ -1284,6 +1317,7 @@ namespace
 		bool applySnapshot = false;
 		bool plainConfig = true;
 		bool attachVpv = true;
+		bool includeBtbWtw = false;
 		int sourceWidth = kMatrixWidth;
 		int sourceHeight = kMatrixHeight;
 		int windowWidth = kMatrixWindowWidth;
@@ -1609,7 +1643,10 @@ namespace
 			}
 			else if (opt.encoding == VideoFrameEncoding::P010)
 			{
-				FillP010Frame(buffer, srcWidth, srcHeight, opt.pqSourceNits > 0.0, contentStep);
+				if (opt.includeBtbWtw)
+					FillP010BtbWtwFrame(buffer, srcWidth, srcHeight);
+				else
+					FillP010Frame(buffer, srcWidth, srcHeight, opt.pqSourceNits > 0.0, contentStep);
 			}
 			else if (opt.encoding == VideoFrameEncoding::P210)
 			{
@@ -3141,6 +3178,139 @@ namespace Tests
 			if (identityCases == 0)
 				failures += "no after-vs-baseline case was compared; ";
 			Assert::IsTrue(failures.empty(), WideOf(failures).c_str());
+		}
+
+		// F9 (Owner 2026-12-24): Prove VP-V pathway substitutes Bill's restored NLS.glsl / NLSPlus.glsl
+		// with vp_NLS.glsl / vp_NLSPlus.glsl (carrying the radius_pow guard), while Original pathway
+		// leaves Bill's unmodified shaders untouched (no radius_pow patch in Bill's files).
+		TEST_METHOD(F9_NlsShaderRoutingAndBillRestore)
+		{
+			Assert::AreEqual(std::string("vp_NLS.glsl"),
+				Vpv::RendererHost::VpNlsSubstituteFilename("NLS.glsl"));
+			Assert::AreEqual(std::string("vp_NLSPlus.glsl"),
+				Vpv::RendererHost::VpNlsSubstituteFilename("NLSPlus.glsl"));
+			Assert::AreEqual(std::string("vp_NLS.glsl"),
+				Vpv::RendererHost::VpNlsSubstituteFilename("nls.glsl"));
+			Assert::AreEqual(std::string("sub\\vp_NLS.glsl"),
+				Vpv::RendererHost::VpNlsSubstituteFilename("sub\\NLS.glsl"));
+			Assert::AreEqual(std::string("shaders/vp_NLSPlus.glsl"),
+				Vpv::RendererHost::VpNlsSubstituteFilename("shaders/NLSPlus.glsl"));
+			// Negative control: non-NLS shaders must never be substituted.
+			Assert::AreEqual(std::string(""),
+				Vpv::RendererHost::VpNlsSubstituteFilename("Adaptive sharpen.hlsl"));
+			Assert::AreEqual(std::string(""),
+				Vpv::RendererHost::VpNlsSubstituteFilename("vp_NLS.glsl"));
+
+			const std::string repoRoot = SettingsTestSupport::RepoRoot();
+			auto readText = [](const std::string& path) -> std::string {
+				std::ifstream in(path, std::ios::binary);
+				Assert::IsTrue(in.is_open(), (L"F9: could not open " + WideOf(path)).c_str());
+				return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+			};
+
+			const std::string billNls = readText(repoRoot + "\\shaders\\NLS.glsl");
+			const std::string billNlsPlus = readText(repoRoot + "\\shaders\\NLSPlus.glsl");
+			const std::string vpNls = readText(repoRoot + "\\shaders\\vp_NLS.glsl");
+			const std::string vpNlsPlus = readText(repoRoot + "\\shaders\\vp_NLSPlus.glsl");
+
+			const std::string kGuard = "radius_pow = radius > 0.0 ? pow(radius, curve) : 0.0;";
+			Assert::IsTrue(vpNls.find(kGuard) != std::string::npos,
+				L"F9: shaders/vp_NLS.glsl must carry the radius_pow zero-radius guard");
+			Assert::IsTrue(vpNlsPlus.find(kGuard) != std::string::npos,
+				L"F9: shaders/vp_NLSPlus.glsl must carry the radius_pow zero-radius guard");
+
+			Assert::IsTrue(billNls.find("radius_pow") == std::string::npos &&
+				billNls.find("pow(radius, curve)") != std::string::npos,
+				L"F9: Bill's restored shaders/NLS.glsl must not carry VP-V's radius_pow edit");
+			Assert::IsTrue(billNlsPlus.find("radius_pow") == std::string::npos &&
+				billNlsPlus.find("pow(radius, curve)") != std::string::npos,
+				L"F9: Bill's restored shaders/NLSPlus.glsl must not carry VP-V's radius_pow edit");
+
+			// Confirm CoreSegments.inl calls ResolveVpNlsHook only on the VP-V pathway (after Original early-return).
+			const std::string coreSeg = readText(repoRoot + "\\src\\VP-V\\segments\\CoreSegments.inl");
+			const size_t resolvePos = coreSeg.find("Vpv::RendererHost::ResolveVpNlsHook");
+			Assert::IsTrue(resolvePos != std::string::npos,
+				L"F9: CoreSegments.inl must route NLS through Vpv::RendererHost::ResolveVpNlsHook");
+			const size_t commentPos = coreSeg.rfind("Original pathway returns early above", resolvePos);
+			Assert::IsTrue(commentPos != std::string::npos && commentPos < resolvePos && (resolvePos - commentPos) < 400,
+				L"F9: ResolveVpNlsHook must remain gated strictly to the VP-V pathway");
+
+			const std::string entranceCpp = readText(repoRoot + "\\src\\VP-V\\host\\LvrHostRenderEntrance.cpp");
+			Assert::IsTrue(entranceCpp.find("Vpv::RendererHost::StageVpNlsShaderSourceForWarmup") != std::string::npos,
+				L"F9: LvrHostRenderEntrance.cpp must stage vp_NLS*.glsl for VP-V warmup");
+		}
+
+		// F77 (Claude Fix Answers 1 §2): Limited-range matrix probe with 10-bit BTB/WTW codes
+		// 40 (below limited black 64) and 980 (above limited white 940). Records clearly what the
+		// build does today across Bill, Original, and VP-V without modifying libplacebo (switch deferred to Batch 2).
+		BEGIN_TEST_METHOD_ATTRIBUTE(F77_LimitedRangeBtbWtw40And980Record)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F77_LimitedRangeBtbWtw40And980Record)
+		{
+			const MatrixEnvScope envScope;
+			if (!RequireHardwareOrSkip("F77_LimitedRangeBtbWtw40And980Record"))
+				return;
+
+			std::string billDll;
+			if (!HardwarePrerequisites::BaselineRendererOrSkip(
+				"F77_LimitedRangeBtbWtw40And980Record",
+				"VP_TEST_BILL_RENDERER_DLL",
+				VP_LIBPLACEBO_PLUGIN_API_VERSION,
+				billDll))
+				return;
+			const std::string billHash = RequireBillRendererIdentity("F77_LimitedRangeBtbWtw40And980Record", billDll);
+
+			const std::string origOnceEnv = MatrixEnvText("VP_TEST_ENTRANCE_ONCE");
+			SetBothEnvA("VP_TEST_ADAPTER", nullptr);
+
+			const std::string oursOrigConfig = std::string(kDeterministicProfileBase) + "[vpv]\npipeline_original_pathway: on\n";
+			const std::string billConfig = StripVpOnlyConfig(oursOrigConfig);
+			const std::string vpvActiveConfig = std::string(kDeterministicProfileBase) + "[vpv]\npipeline_original_pathway: off\n";
+
+			MatrixRunOptions billOpt;
+			billOpt.encoding = VideoFrameEncoding::P010;
+			billOpt.includeBtbWtw = true;
+			billOpt.plainConfig = true;
+			billOpt.rendererDll = billDll;
+			billOpt.extraConfig = billConfig;
+
+			SetBothEnvA("VP_TEST_ENTRANCE_ONCE", nullptr);
+			const MatrixRunResult billRes = ExecuteWithSingleRetry(billOpt);
+			std::string failures;
+			CheckBillRunIdentity(billRes, billHash, "F77 limited-range BTB/WTW 40/980", failures);
+
+			SetBothEnvA("VP_TEST_ENTRANCE_ONCE", origOnceEnv.empty() ? nullptr : &origOnceEnv);
+			MatrixRunOptions origOpt = billOpt;
+			origOpt.rendererDll.clear();
+			origOpt.extraConfig = oursOrigConfig;
+			const MatrixRunResult origRes = ExecuteWithSingleRetry(origOpt);
+
+			MatrixRunOptions vpvOpt = origOpt;
+			vpvOpt.extraConfig = vpvActiveConfig;
+			const MatrixRunResult vpvRes = ExecuteWithSingleRetry(vpvOpt);
+
+			Assert::IsTrue(billRes.presented && origRes.presented && vpvRes.presented,
+				L"F77: all three limited-range BTB/WTW (40/980) runs must present frames");
+			Assert::IsFalse(billRes.captureHash.empty() || origRes.captureHash.empty() || vpvRes.captureHash.empty(),
+				L"F77: all three limited-range BTB/WTW (40/980) runs must capture raw_r10_sha256");
+
+			VerifyAdapterPair(
+				"F77 limited-range BTB/WTW 40/980",
+				"ours-original", origRes.adapterName, origRes.adapterParsed,
+				"bill", billRes.adapterName, billRes.adapterParsed,
+				std::string(),
+				failures);
+			Assert::IsTrue(failures.empty(), WideOf(failures).c_str());
+
+			const char* origVsBill = (origRes.captureHash == billRes.captureHash) ? "MATCHES_BILL" : "DIVERGES_FROM_BILL";
+			const char* vpvVsBill = (vpvRes.captureHash == billRes.captureHash) ? "MATCHES_BILL" : "DIVERGES_FROM_BILL";
+			std::ostringstream os;
+			os << "[F77-LIMITED-BTB-WTW-40-980] codes={40,64,502,940,980}"
+			   << " bill=" << billRes.captureHash << " (std=" << billRes.stdDev << ")"
+			   << " orig=" << origRes.captureHash << " (std=" << origRes.stdDev << ", " << origVsBill << ")"
+			   << " vpv=" << vpvRes.captureHash << " (std=" << vpvRes.stdDev << ", " << vpvVsBill << ")\n";
+			Logger::WriteMessage(os.str().c_str());
 		}
 	};
 }

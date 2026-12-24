@@ -10,14 +10,18 @@
 
 #include <VP-V/modules/colour/appearance/AmbientState.h>
 #include <ConfigFile.h>
+#include <MainConfigSchema.h>
 #include <VP-V/modules/input/signal/DolbyVisionTunnelGate.h>
 #include <VP-V/modules/input/queue_timing/QueueLatency.h>
 #include <VP-V/modules/input/queue_timing/QueueLookahead.h>
 #include <VP-V/abi/VpvAbi.h>
 #include <VP-V/abi/VpvHostCalls.h>
 #include <VP-V/core/FallbackPlainText.h>
+#include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/core/lib/SessionEndShutdown.h>
 #include <VP-V/gui/VpShortcuts.h>
 #include <VP-V/gui/VpStatusAdapter.h>
+#include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticHistory.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsReportRun.h>
 #include <VP-V/modules/control/diagnostics/RawCaptureRecorder.h>
@@ -29,6 +33,7 @@
 #include <vprenderer/OptionalRendererLayout.h>
 #include <VP-V/tests/SettingsTestSupport.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -71,6 +76,55 @@ namespace VpvGuiDecisionTestsNs
 	}
 
 	void ModuleAnchor() {}
+
+	struct RunningPathwayScope
+	{
+		int prev;
+		RunningPathwayScope()
+			: prev(Vpv::RunningPathway::Value().load(std::memory_order_acquire))
+		{
+		}
+		~RunningPathwayScope()
+		{
+			Vpv::RunningPathway::SetForTesting(prev);
+		}
+		RunningPathwayScope(const RunningPathwayScope&) = delete;
+		RunningPathwayScope& operator=(const RunningPathwayScope&) = delete;
+	};
+
+	struct PathwaySinkScope
+	{
+		PathwaySinkScope() = default;
+		~PathwaySinkScope() { Vpv::RunningPathway::SetHostPathwaySink(nullptr); }
+		PathwaySinkScope(const PathwaySinkScope&) = delete;
+		PathwaySinkScope& operator=(const PathwaySinkScope&) = delete;
+	};
+
+	std::string ReadRepoNormalized(const char* relPath)
+	{
+		std::string s = SettingsTestSupport::ReadFile(SettingsTestSupport::RepoRoot() + relPath);
+		s.erase(std::remove(s.begin(), s.end(), '\r'), s.end());
+		return s;
+	}
+
+	std::string SliceFunction(const std::string& src, const char* startMarker, const char* endMarker)
+	{
+		const size_t a = src.find(startMarker);
+		if (a == std::string::npos)
+			return std::string();
+		const size_t b = endMarker ? src.find(endMarker, a + std::strlen(startMarker)) : std::string::npos;
+		return b == std::string::npos ? src.substr(a) : src.substr(a, b - a);
+	}
+
+	int g_pathwaySinkCalls = 0;
+	const void* g_pathwaySinkHost = nullptr;
+	bool g_pathwaySinkOriginal = false;
+	void RecordPathwaySink(const void* host, bool original)
+	{
+		++g_pathwaySinkCalls;
+		g_pathwaySinkHost = host;
+		g_pathwaySinkOriginal = original;
+	}
 
 	TEST_CLASS(VpvGuiDecisionTests)
 	{
@@ -460,6 +514,351 @@ namespace VpvGuiDecisionTestsNs
 			Vpv::Ingress::BindImplHost(&fakeHost, &fakeImpl);
 			Assert::IsTrue(Vpv::Ingress::OriginalPathwayOf(&fakeHost),
 				L"MED-6 positive control: explicit same-DLL BindImplHost syncs OriginalPathwayOf from ExtensionHub");
+		}
+
+		// P2a F6 & F71 (Owner 2026-12-24): Damaged vpv.cfg STAYS IN VP-V (never drops to Original),
+		// names the exact bad line number & text ([text: ...]), retains last good settings on live reload,
+		// and matches PostLoad restart-fingerprint fields (zero restart loop).
+		// Note: VpvGuiHost.cpp / LvrHostSettingsAndPathway.cpp are EXE/plugin TUs, so we exercise
+		// SidecarConfig::LoadEffective + real VideoProcessorVPRenderer.dll EvaluateExplicit directly
+		// and verify the EXE/host wiring sites alongside them.
+		TEST_METHOD(P2a_DamagedVpvCfgStaysInVpvWithExactLineAndZeroRestartLoop)
+		{
+			const VpvTestSupport::ScopedTempDir tempDir("vpv_f6_sidecar");
+			const std::string billPath = tempDir.path + "\\VideoProcessor.cfg";
+			const std::string vpvPath = tempDir.path + "\\vpv.cfg";
+			const std::string billText =
+				"[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
+			{
+				std::ofstream out(billPath, std::ios::binary | std::ios::trunc);
+				Assert::IsTrue(out.is_open());
+				out << billText;
+			}
+			ConfigFile billCfg;
+			Assert::IsTrue(billCfg.Load(billPath, ConfigFile::ReadPolicy::Fresh));
+
+			// Missing vpv.cfg: non-destructive legacy fallback.
+			{
+				DeleteFileA(vpvPath.c_str());
+				ConfigFile outCfg;
+				bool usedLegacy = false;
+				std::string err;
+				Assert::IsTrue(Vpv::SidecarConfig::LoadEffective(billCfg, outCfg, &usedLegacy, &err));
+				Assert::IsTrue(usedLegacy, L"missing vpv.cfg must report usedLegacy=true");
+				Assert::IsTrue(err.empty());
+			}
+
+			// Positive control: valid vpv.cfg loads cleanly.
+			{
+				std::ofstream out(vpvPath, std::ios::binary | std::ios::trunc);
+				Assert::IsTrue(out.is_open());
+				out << "[vpv]\npipeline_original_pathway: off\n";
+			}
+			{
+				ConfigFile outCfg;
+				bool usedLegacy = true;
+				std::string err;
+				Assert::IsTrue(Vpv::SidecarConfig::LoadEffective(billCfg, outCfg, &usedLegacy, &err));
+				Assert::IsFalse(usedLegacy);
+				Assert::IsTrue(err.empty());
+			}
+
+			// Negative control / F6 malformed line: must reject, NOT use legacy fallback,
+			// and name the exact line number AND [text: ...].
+			const std::string badLine = "broken_garbage_line_no_sep";
+			const std::string malformedVpv = "[vpv]\n" + badLine + "\n";
+			{
+				std::ofstream out(vpvPath, std::ios::binary | std::ios::trunc);
+				Assert::IsTrue(out.is_open());
+				out << malformedVpv;
+			}
+			{
+				ConfigFile outCfg;
+				bool usedLegacy = true;
+				std::string err;
+				Assert::IsFalse(Vpv::SidecarConfig::LoadEffective(billCfg, outCfg, &usedLegacy, &err),
+					L"malformed vpv.cfg must be rejected");
+				Assert::IsFalse(usedLegacy, L"malformed vpv.cfg must never silently fall back to VideoProcessor.cfg");
+				Assert::IsTrue(err.find("Line 2:") != std::string::npos, L"error must name Line 2:");
+				Assert::IsTrue(err.find("[text: " + badLine + "]") != std::string::npos,
+					L"F6: error must include exact bad line text");
+			}
+
+			// Duplicate key on line 3: must name Line 3 and the exact duplicate line text.
+			const std::string dupVpv =
+				"[vpv]\npipeline_original_pathway: off\npipeline_original_pathway: on\n";
+			{
+				std::ofstream out(vpvPath, std::ios::binary | std::ios::trunc);
+				Assert::IsTrue(out.is_open());
+				out << dupVpv;
+			}
+			{
+				ConfigFile outCfg;
+				bool usedLegacy = true;
+				std::string err;
+				Assert::IsFalse(Vpv::SidecarConfig::LoadEffective(billCfg, outCfg, &usedLegacy, &err),
+					L"duplicate-key vpv.cfg must be rejected");
+				Assert::IsTrue(err.find("Line 3:") != std::string::npos, L"error must name Line 3:");
+				Assert::IsTrue(err.find("[text: pipeline_original_pathway: on]") != std::string::npos,
+					L"F6: error must include exact duplicate line text");
+			}
+
+			// Real VideoProcessorVPRenderer.dll evaluation: damaged vpv.cfg STAYS IN VP-V,
+			// records exact bad line in pipelineSettingsProblems, matches VP-V default
+			// pipelineEntranceOnce, and yields an identical fingerprint across repeated reads.
+			SettingsTestSupport::Renderer renderer;
+			Assert::IsTrue(renderer.Ready(), L"Build VideoProcessorVPRenderer.dll before this test");
+
+			const std::string dllPath = SettingsTestSupport::ResolveBesideOrParent(
+				SettingsTestSupport::Here(), "vprenderer\\VideoProcessorVPRenderer.dll");
+			HMODULE dllMod = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+			Assert::IsNotNull(dllMod, L"LoadLibraryExA VideoProcessorVPRenderer.dll");
+			struct DllGuard { HMODULE m; ~DllGuard() { if (m) FreeLibrary(m); } } dllGuard{ dllMod };
+			using DumpExportFn = int(__cdecl*)(const char*, char*, int);
+			auto dumpFn = reinterpret_cast<DumpExportFn>(GetProcAddress(dllMod, "VideoProcessorLibplaceboSettingsDumpForTest"));
+			Assert::IsNotNull(dumpFn, L"VideoProcessorLibplaceboSettingsDumpForTest export must exist");
+			auto evalDump = [&](const std::string& hostCfgText, const std::string& vpvCfgText) -> std::string {
+				SettingsTestSupport::ScopedSplitConfigDir pair("vpv_f6_dump", hostCfgText, vpvCfgText);
+				std::vector<char> buf(1u << 20, '\0');
+				const int n = dumpFn(pair.hostPath.c_str(), buf.data(), static_cast<int>(buf.size()));
+				Assert::IsTrue(n > 0, L"VideoProcessorLibplaceboSettingsDumpForTest must succeed");
+				std::string dump(buf.data());
+				dump.erase(std::remove(dump.begin(), dump.end(), '\r'), dump.end());
+				return dump;
+			};
+
+			const std::string cleanDump = evalDump(billText, "[vpv]\npipeline_original_pathway: off\n");
+			Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(cleanDump, "pipelineOriginalPathway"));
+			Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(cleanDump, "pipelineEntranceOnce"));
+			Assert::IsTrue(SettingsTestSupport::DescribeValue(cleanDump, "pipelineSettingsProblems").empty());
+
+			// Negative control: explicit Original pathway yields pipelineOriginalPathway=1 and pipelineEntranceOnce=0.
+			const std::string explicitOrigDump = evalDump(billText, "[vpv]\npipeline_original_pathway: on\n");
+			Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(explicitOrigDump, "pipelineOriginalPathway"),
+				L"negative control: explicit pipeline_original_pathway: on must yield 1");
+			Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(explicitOrigDump, "pipelineEntranceOnce"),
+				L"negative control: Original pathway must clear pipelineEntranceOnce=0");
+
+			const std::string damagedDump = evalDump(billText, malformedVpv);
+			Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(damagedDump, "pipelineOriginalPathway"),
+				L"F6: damaged vpv.cfg MUST stay in VP-V (never drop to Original)");
+			Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(damagedDump, "pipelineEntranceOnce"),
+				L"F6: damaged vpv.cfg must match VP-V default pipelineEntranceOnce=1");
+			const std::string problems = SettingsTestSupport::DescribeValue(damagedDump, "pipelineSettingsProblems");
+			Assert::IsTrue(problems.find("Line 2:") != std::string::npos, L"F6: problems must report Line 2:");
+			Assert::IsTrue(problems.find("[text: " + badLine + "]") != std::string::npos,
+				L"F6: problems must include exact bad line text");
+			auto fpFn = reinterpret_cast<DumpExportFn>(GetProcAddress(dllMod, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
+			Assert::IsNotNull(fpFn, L"VideoProcessorLibplaceboSettingsFingerprintForTest export must exist");
+			{
+				SettingsTestSupport::ScopedSplitConfigDir samePair("vpv_f6_fp", billText, malformedVpv);
+				std::vector<char> fp1(1u << 16, '\0'), fp2(1u << 16, '\0');
+				const int n1 = fpFn(samePair.hostPath.c_str(), fp1.data(), static_cast<int>(fp1.size()));
+				const int n2 = fpFn(samePair.hostPath.c_str(), fp2.data(), static_cast<int>(fp2.size()));
+				Assert::IsTrue(n1 > 0 && n2 > 0, L"fingerprint export must succeed on damaged vpv.cfg");
+				Assert::AreEqual(std::string(fp1.data()), std::string(fp2.data()),
+					L"F6: repeated evaluations of the same damaged vpv.cfg must produce identical fingerprints (zero restart loop)");
+			}
+
+			const std::string dupDump = evalDump(billText, dupVpv);
+			Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(dupDump, "pipelineOriginalPathway"),
+				L"F6: duplicate-key vpv.cfg MUST stay in VP-V");
+			Assert::IsTrue(SettingsTestSupport::DescribeValue(dupDump, "pipelineSettingsProblems")
+				.find("Line 3:") != std::string::npos);
+
+			// Structural wiring verification for EXE/host F6 & F71 sites (RED on 3891ced8c).
+			const std::string hostSrc = ReadRepoNormalized("src/VP-V/host/LvrHostSettingsAndPathway.cpp");
+			Assert::IsFalse(hostSrc.empty());
+			const std::string onLoaded = SliceFunction(hostSrc, "void VpvHostAccess::OnSettingsLoaded(", "\nvoid VpvHostAccess::");
+			const size_t sidecarPos = onLoaded.find("Vpv::SidecarConfig::LoadEffective(");
+			Assert::IsTrue(sidecarPos != std::string::npos, L"OnSettingsLoaded must call SidecarConfig::LoadEffective");
+			const std::string onLoadedSidecar = onLoaded.substr(sidecarPos);
+			Assert::IsTrue(onLoadedSidecar.find("ext.pipelineOriginalPathway = false;") != std::string::npos,
+				L"F6: OnSettingsLoaded must stay in VP-V on damaged vpv.cfg");
+			Assert::IsTrue(onLoadedSidecar.find("ext.pipelineOriginalPathway = true;") == std::string::npos,
+				L"F6: OnSettingsLoaded must never flip to Original on damaged vpv.cfg");
+			const std::string afterBuild = SliceFunction(hostSrc, "void VpvHostAccess::AfterBuild(", "\nvoid VpvHostAccess::");
+			Assert::IsTrue(afterBuild.find("buildOriginal = buildSidecarOk && OriginalPathwayForConfig(") != std::string::npos,
+				L"F6: AfterBuild must keep corrupt vpv.cfg in VP-V");
+			const std::string onApply = SliceFunction(hostSrc, "void VpvHostAccess::OnApplyApplicationState(", "\nvoid VpvHostAccess::");
+			Assert::IsTrue(onApply.find("StoreLastAcceptedVpvConfig(") != std::string::npos,
+				L"F71: OnApplyApplicationState must snapshot last accepted vpv.cfg");
+			Assert::IsTrue(onApply.find("LoadLastAcceptedVpvConfig(") != std::string::npos,
+				L"F71: OnApplyApplicationState must reuse last accepted vpv.cfg when reload is rejected");
+			Assert::IsTrue(onApply.find("candidateVpv = s->publishedVpvSettings;") != std::string::npos,
+				L"F6/F71: rejected apply must keep last accepted publishedVpvSettings");
+			Assert::IsTrue(onApply.find("RendererExtension::SettingsPhase::PostLoad") != std::string::npos,
+				L"F6: fail-closed candidate must run PostLoad to match restart fingerprint");
+			const size_t applySidecarFailPos = onApply.find("candidateVpv = s->publishedVpvSettings;");
+			Assert::IsTrue(onApply.substr(applySidecarFailPos).find("candidateVpv.pipelineOriginalPathway = true;") == std::string::npos,
+				L"F6: rejected apply must never drop to Original");
+
+			const std::string guiSrc = ReadRepoNormalized("src/VP-V/gui/VpvGuiHost.cpp");
+			Assert::IsFalse(guiSrc.empty());
+			const std::string syncDelay = SliceFunction(guiSrc, "static void SyncQueueDelayBudget(", "\n\tstatic ");
+			Assert::IsTrue(syncDelay.find("dvTunnelOriginalPathway.store(true") == std::string::npos,
+				L"F6: SyncQueueDelayBudget must not flip to Original on corrupt vpv.cfg");
+			Assert::IsTrue(syncDelay.find("state.liveReload.Engaged() && state.hasLastAcceptedVpvConfig") != std::string::npos,
+				L"F6/F71: SyncQueueDelayBudget must retain last accepted vpv.cfg when live reload is engaged");
+			const std::string onInit = SliceFunction(guiSrc, "void VpvGuiHost::OnInitDialog(", "\nVpvGuiHost::CaptureFrameScope ");
+			Assert::IsTrue(onInit.find("Vpv::RunningPathway::Store(false);") != std::string::npos,
+				L"F6: startup corrupt vpv.cfg must stay in VP-V");
+			Assert::IsTrue(onInit.find("hc.originalPathway = false;") != std::string::npos,
+				L"F6: startup corrupt vpv.cfg must keep hc.originalPathway=false");
+		}
+
+		// P2a F2 & F5: OnOneSecondTimer waits for RENDERSTATE_RENDERING before syncing rule vars /
+		// snapshots (no extra startup restart), and arms HandleRendererFailureFullscreen on transition
+		// into RENDERSTATE_FAILED while preserving fullscreen intent.
+		// Note: VpvGuiHost.cpp is EXE-only (not compiled into VideoProcessor-Test.dll).
+		TEST_METHOD(P2a_StartupTimerWaitsForRenderingAndFailureTransitionArmsRetry)
+		{
+			const std::string guiSrc = ReadRepoNormalized("src/VP-V/gui/VpvGuiHost.cpp");
+			Assert::IsFalse(guiSrc.empty());
+			const std::string timerBody = SliceFunction(guiSrc, "static void OnOneSecondTimer(", "\n\tstatic void OnWindowDestroy(");
+			Assert::IsFalse(timerBody.empty(), L"OnOneSecondTimer must exist in VpvGuiHost.cpp");
+
+			// F2: startup must not sync rule vars or apply snapshot before RENDERSTATE_RENDERING.
+			Assert::IsTrue(timerBody.find("dlg.m_rendererState == RendererState::RENDERSTATE_RENDERING") != std::string::npos,
+				L"F2: OnOneSecondTimer must check RENDERSTATE_RENDERING");
+			Assert::IsTrue(timerBody.find("if (!originalPath && rendererReady)") != std::string::npos,
+				L"F2: SyncRuleVariablesToRenderer must be gated on rendererReady");
+			Assert::IsTrue(timerBody.find("if (ruleVarsSynced && rendererReady && !dlg.m_wantToTerminate)") != std::string::npos,
+				L"F2: ApplySnapshotToRenderer must be gated on rendererReady");
+
+			// F5: transition into RENDERSTATE_FAILED captures fullscreen intent before Bill clears checkbox
+			// and calls HandleRendererFailureFullscreen before PollRendererFailureRetry.
+			const size_t saveIntent = timerBody.find("state->lastFullscreenIntentBeforeFailure = currentFullscreenCheck;");
+			const size_t handleFail = timerBody.find("VpvGui::HandleRendererFailureFullscreen(*state, \"timer-failed-transition\", failureHost);");
+			const size_t pollRetry = timerBody.find("VpvGui::PollRendererFailureRetry(*state, now, retryCtx);");
+			Assert::IsTrue(saveIntent != std::string::npos,
+				L"F5: must record fullscreen intent while renderer is not FAILED");
+			Assert::IsTrue(handleFail != std::string::npos,
+				L"F5: must call HandleRendererFailureFullscreen on transition into RENDERSTATE_FAILED");
+			Assert::IsTrue(pollRetry != std::string::npos && handleFail < pollRetry,
+				L"F5: HandleRendererFailureFullscreen must run before PollRendererFailureRetry");
+			Assert::IsTrue(timerBody.find("retryCtx.fullscreenIntent = (dlg.m_rendererState == RendererState::RENDERSTATE_FAILED)") != std::string::npos,
+				L"F5: PollRendererFailureRetry must use saved fullscreen intent while FAILED");
+		}
+
+		// P3 F62, F78, F79 (Owner 2026-12-24 / Claude Fix Answers 1):
+		//  - F62: RoutesCancelThroughClose is true on VP-V, suppressed on Original; crash safety,
+		//    session-end, and forced exit stay active on BOTH.
+		//  - F78: Absent key in vpv.cfg NEVER overrides Bill's VideoProcessor.cfg value on BOTH pathways.
+		//  - F79: On Original, Bill's VideoProcessor.cfg values are used whether or not vpv.cfg exists;
+		//    live switching works in BOTH directions (VP-V -> Original restores Bill; Original -> VP-V re-applies VP-V).
+		TEST_METHOD(P3_F62_F78_F79_OriginalPathwayAndBidirectionalLiveSwitch)
+		{
+			// F62 runtime policy check (pure helper) + EXE wiring check.
+			Assert::IsTrue(ApplicationShutdownPolicy::RoutesCancelThroughClose(IDCANCEL));
+			Assert::IsFalse(ApplicationShutdownPolicy::RoutesCancelThroughClose(IDOK));
+
+			const std::string guiSrc = ReadRepoNormalized("src/VP-V/gui/VpvGuiHost.cpp");
+			const std::string dlgCfgSrc = ReadRepoNormalized("src/VP-V/gui/VpvDialogConfig.cpp");
+			Assert::IsFalse(guiSrc.empty() || dlgCfgSrc.empty());
+
+			const std::string subclassBody = SliceFunction(guiSrc, "static LRESULT CALLBACK SubclassProc(", "\n};");
+			Assert::IsTrue(subclassBody.find("!Vpv::RunningPathway::Original() &&") != std::string::npos &&
+				subclassBody.find("ApplicationShutdownPolicy::RoutesCancelThroughClose(cmd)") != std::string::npos,
+				L"F62: SubclassProc must route IDCANCEL through close on VP-V only (not Original)");
+			Assert::IsTrue(subclassBody.find("case WM_QUERYENDSESSION:") != std::string::npos &&
+				subclassBody.find("case WM_ENDSESSION:") != std::string::npos,
+				L"F62: session-end handlers must remain active on both pathways");
+
+			// F78 real runtime hazard proof: Bill sets bounded_invalid_capture_recovery: false;
+			// a vpv.cfg omitting that key defaults to true via BoundedInvalidCaptureRecoveryEnabled,
+			// proving why VpvGuiHost must guard overrides with TryGetString.
+			auto loadTempCfg = [](const char* name, const char* body) {
+				VpvTestSupport::ScopedTempFile f(VpvTestSupport::UniqueTempPath(name, ".cfg"));
+				{
+					std::ofstream out(f.path, std::ios::binary | std::ios::trunc);
+					Assert::IsTrue(out.is_open());
+					out << body;
+				}
+				ConfigFile cfg;
+				Assert::IsTrue(cfg.Load(f.path, ConfigFile::ReadPolicy::Fresh));
+				return cfg;
+			};
+			const ConfigFile billCfg = loadTempCfg("f78_bill", "[general]\nbounded_invalid_capture_recovery: false\n");
+			const ConfigFile vpvAbsent = loadTempCfg("f78_vpv_absent", "[vpv]\npipeline_original_pathway: off\n");
+			const ConfigFile vpvExplicitFalse = loadTempCfg("f78_vpv_false", "[general]\nbounded_invalid_capture_recovery: false\n");
+			Assert::IsFalse(MainConfigSchema::BoundedInvalidCaptureRecoveryEnabled(billCfg),
+				L"Bill's VideoProcessor.cfg has bounded_invalid_capture_recovery=false");
+			Assert::IsTrue(MainConfigSchema::BoundedInvalidCaptureRecoveryEnabled(vpvAbsent),
+				L"negative control: absent key defaults true and would clobber Bill without TryGetString guard");
+			std::string rawKey;
+			Assert::IsFalse(vpvAbsent.TryGetString("general", "bounded_invalid_capture_recovery", rawKey));
+			Assert::IsTrue(vpvExplicitFalse.TryGetString("general", "bounded_invalid_capture_recovery", rawKey));
+			Assert::IsFalse(MainConfigSchema::BoundedInvalidCaptureRecoveryEnabled(vpvExplicitFalse));
+
+			// F79 real runtime pathway resolution & bidirectional live switch (VP-V -> Original -> VP-V).
+			{
+				RunningPathwayScope rpScope;
+				PathwaySinkScope sinkScope;
+				g_pathwaySinkCalls = 0;
+				g_pathwaySinkHost = nullptr;
+				g_pathwaySinkOriginal = false;
+				Vpv::RunningPathway::SetHostPathwaySink(&RecordPathwaySink);
+
+				const ConfigFile cfgVpv = loadTempCfg("f79_vpv", "[vpv]\npipeline_original_pathway: off\n");
+				const ConfigFile cfgOrig = loadTempCfg("f79_orig", "[vpv]\npipeline_original_pathway: on\n");
+				Assert::IsFalse(HdrInferenceChoice::FromConfig(cfgVpv).originalPathway);
+				Assert::IsTrue(HdrInferenceChoice::FromConfig(cfgOrig).originalPathway);
+
+				int fakeHost = 0;
+				bool recognized = false;
+				bool isOriginal = false;
+				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kVpv);
+				Assert::IsFalse(Vpv::RunningPathway::Original());
+
+				Assert::IsTrue(Vpv::RunningPathway::HandleSyncModuleCommand(
+					"vp", "sync_running_pathway:original", false, &fakeHost, recognized, isOriginal));
+				Assert::IsTrue(recognized && isOriginal && Vpv::RunningPathway::Original());
+				Assert::AreEqual(1, g_pathwaySinkCalls);
+				Assert::IsTrue(g_pathwaySinkHost == &fakeHost && g_pathwaySinkOriginal);
+
+				Assert::IsTrue(Vpv::RunningPathway::HandleSyncModuleCommand(
+					"vp", "sync_running_pathway:vpv", false, &fakeHost, recognized, isOriginal));
+				Assert::IsTrue(recognized && !isOriginal && !Vpv::RunningPathway::Original());
+				Assert::AreEqual(2, g_pathwaySinkCalls);
+				Assert::IsTrue(g_pathwaySinkHost == &fakeHost && !g_pathwaySinkOriginal);
+			}
+
+			// F78/F79 EXE wiring verification: baseline capture, absent-key guards, Original ignores vpv.cfg,
+			// and live bidirectional switching restores Bill (VP-V -> Original) & re-applies VP-V (Original -> VP-V).
+			const std::string onInit = SliceFunction(guiSrc, "void VpvGuiHost::OnInitDialog(", "\nVpvGuiHost::CaptureFrameScope ");
+			Assert::IsTrue(onInit.find("state->hasBillDialogDefaults = true;") != std::string::npos);
+			Assert::IsTrue(onInit.find("state->billBoundedInvalidCaptureRecovery =") != std::string::npos);
+			Assert::IsTrue(onInit.find("startupConfig.TryGetString(\"general\", \"bounded_invalid_capture_recovery\", rawBoundedRecovery)") != std::string::npos,
+				L"F78: startup must only override Bill's bounded_invalid_capture_recovery when explicitly set in vpv.cfg");
+			Assert::IsTrue(onInit.find("if (!hc.originalPathway && dlg.m_statsOverlayRequestedVisible)") != std::string::npos,
+				L"F79: Original must not apply VP-V stats_overlay timer at startup");
+			Assert::IsTrue(onInit.find("if (!hc.originalPathway)") != std::string::npos &&
+				onInit.find("startupConfig.TryGetString(\"general\", \"use_frame_queue\", rawUseQueue)") != std::string::npos &&
+				onInit.find("startupConfig.TryGetString(\"general\", \"queue_auto_reset\", rawAutoReset)") != std::string::npos,
+				L"F78/F79: queue checkboxes must be gated on VP-V and explicit key presence");
+			Assert::IsTrue(guiSrc.find("if (!prevOriginalPath && nextOriginalPath)") != std::string::npos &&
+				guiSrc.find("else if (prevOriginalPath && !nextOriginalPath)") != std::string::npos &&
+				guiSrc.find("Original pathway restored Bill DeckLink capture preferences") != std::string::npos,
+				L"F79: live bidirectional switch must restore Bill's bounded recovery & DeckLink prefs and re-apply VP-V");
+
+			const std::string loadStartup = SliceFunction(dlgCfgSrc, "void LoadStartupDialogSettings(", "\nbool StageDelta6RuntimeSettings(");
+			Assert::IsTrue(loadStartup.find("if (!originalPathway)") != std::string::npos &&
+				loadStartup.find("profileConfig.TryGetString(\"general\", \"stats_overlay\", rawStats)") != std::string::npos,
+				L"F78/F79: LoadStartupDialogSettings must not overwrite Bill's stats_overlay on Original or when absent");
+
+			const std::string publishBody = SliceFunction(dlgCfgSrc, "void PublishDelta6RuntimeSettings(", nullptr);
+			Assert::IsTrue(publishBody.find("const bool switchedToOriginal = !prevOriginalPath && originalPath;") != std::string::npos &&
+				publishBody.find("const bool switchedToVpv = prevOriginalPath && !originalPath;") != std::string::npos,
+				L"F79: PublishDelta6RuntimeSettings must handle live switching in BOTH directions");
+			Assert::IsTrue(publishBody.find("s.billStatsOverlayRequested") != std::string::npos &&
+				publishBody.find("s.billUseFrameQueue") != std::string::npos &&
+				publishBody.find("s.billQueueAutoReset") != std::string::npos,
+				L"F79: switching VP-V -> Original must restore Bill's saved dialog baseline");
+			Assert::IsTrue(publishBody.find("isKeyExplicit(\"stats_overlay\")") != std::string::npos &&
+				publishBody.find("isKeyExplicit(\"use_frame_queue\")") != std::string::npos &&
+				publishBody.find("isKeyExplicit(\"queue_auto_reset\")") != std::string::npos,
+				L"F78: absent keys in vpv.cfg must never override Bill during live publish");
 		}
 	};
 }

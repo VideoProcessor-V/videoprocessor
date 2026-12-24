@@ -25,6 +25,8 @@
 #include <VP-V/host/ProfileSchemaHooks.h>
 #include <VP-V/modules/colour/appearance/AppearanceStatus.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
+#include <VP-V/modules/control/config/VpvLiveFallbacksShm.h>
+#include <VP-V/core/lib/RetiredSettings.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
 #include <VP-V/modules/output/dither/TemporalDitherDefault.h>
 #include <VP-V/modules/control/skeleton/SkeletonSettings.h>
@@ -700,9 +702,8 @@ namespace
 			auto* ditherNeed = control<QComboBox>(dlg, Vpv::ObjectName("expert.dither_need"));
 			require(ditherNeed->currentIndex() == 0, "dither_need is off by default");
 			ditherNeed->setCurrentIndex(1);
-			auto* analysis = control<QCheckBox>(dlg, Vpv::ObjectName("expert.frame_analysis_store"));
-			require(!analysis->isChecked(), "the frame analysis store is off by default");
-			analysis->setChecked(true);
+			require(dlg.findChild<QCheckBox*>(Vpv::ObjectName("expert.frame_analysis_store")) == nullptr,
+				"F171: retired frame_analysis_store checkbox must be removed from Developer page");
 			auto* resync = control<QComboBox>(dlg, Vpv::ObjectName("expert.resync_event"));
 			require(resync->currentIndex() == 0, "the resync event is off by default");
 			require(resync->count() == 3 && resync->itemData(2).toString() == QStringLiteral("on"), "the resync event offers off, shadow and on");
@@ -722,7 +723,7 @@ namespace
 		require(config.TryGetString("vpv", "output_segments_merged", v) && v == "on", "the merged output chain is stored in [vpv]");
 		require(config.TryGetString("vpv", "entrance_gpu_drain", v) && v == "finish", "the entrance GPU drain is stored in [vpv]");
 		require(config.TryGetString("vpv", "dither_need", v) && v == "auto", "dither_need is stored in [vpv]");
-		require(config.TryGetString("vpv", "frame_analysis_store", v) && v == "on", "the frame analysis store is stored in [vpv]");
+		require(!config.TryGetString("vpv", "frame_analysis_store", v), "F171: retired frame_analysis_store is not written by the UI");
 		require(config.TryGetString("vpv", "resync_event", v) && v == "shadow", "the resync event shadow is stored in [vpv]");
 		require(config.TryGetString("vpv", "hdr_inference", v) && v == "original", "the HDR inference choice is stored in [vpv]");
 		requireVpReads(path);
@@ -1696,18 +1697,17 @@ namespace
 		require(dlg.findChild<QWidget*>(Vpv::ObjectName("overview.card.budget")) != nullptr &&
 			dlg.findChild<QLabel*>(Vpv::ObjectName("overview.migration_note")) != nullptr,
 			"Blueprint 5: Overview must show overview.card.budget and overview.migration_note");
-		// A control the Original pathway greys says why (the frame analysis store).
+		// F171: retired frame_analysis_store checkbox is gone; verify Original pathway greying on resync_event.
 		control<QComboBox>(window, Vpv::ObjectName("pathway"))->setCurrentIndex(1);
 		QCoreApplication::processEvents();
-		auto* analysis = control<QCheckBox>(window, Vpv::ObjectName("expert.frame_analysis_store"));
-		require(!analysis->isEnabled() && analysis->toolTip().contains(QStringLiteral("Greyed: the Original pathway is on")),
-			"the frame analysis store is greyed in the Original pathway and says why");
+		require(window.findChild<QCheckBox*>(Vpv::ObjectName("expert.frame_analysis_store")) == nullptr,
+			"F171: retired frame_analysis_store checkbox must stay absent");
 		auto* resyncShadow = control<QComboBox>(window, Vpv::ObjectName("expert.resync_event"));
 		require(!resyncShadow->isEnabled() && resyncShadow->toolTip().contains(QStringLiteral("Greyed: the Original pathway is on")),
 			"the resync event shadow is greyed in the Original pathway and says why");
 		control<QComboBox>(window, Vpv::ObjectName("pathway"))->setCurrentIndex(0);
 		QCoreApplication::processEvents();
-		require(analysis->isEnabled() && !analysis->toolTip().contains(QStringLiteral("Greyed")), "back on the VP-V pathway the reason is gone");
+		require(resyncShadow->isEnabled() && !resyncShadow->toolTip().contains(QStringLiteral("Greyed")), "back on the VP-V pathway the reason is gone");
 		save(window);
 		requireVpReads(path);
 	}
@@ -4035,12 +4035,36 @@ namespace
 				QMetaObject::invokeMethod(rootTimer, "timeout", Qt::DirectConnection);
 				require(fallbacks->text() != QStringLiteral("D3-sentinel-before-tick"),
 					"D3: rootTimer timeout did not execute mirror() after re-attach");
+				// F4: unconditional callback proof (no silent `if` skip).
+				// When no in-process config.live.fallbacks label exists, mirror() MUST read Vpv::LiveFallbacksShm.
+				// Restore empty SHM text via RAII guard so later tests are never polluted.
+				struct ScopedShmReset
+				{
+					~ScopedShmReset() { Vpv::LiveFallbacksShm::Write(std::string()); }
+				} shmReset;
 				if (auto* liveFallbacks = window.findChild<QLabel*>(QStringLiteral("config.live.fallbacks")))
 				{
 					liveFallbacks->setText(QStringLiteral("Fallbacks engaged: D3 live probe"));
 					QMetaObject::invokeMethod(rootTimer, "timeout", Qt::DirectConnection);
 					require(fallbacks->text() == QStringLiteral("Fallbacks engaged: D3 live probe"),
 						"D3: vpv.fallbacks timer callback did not mirror config.live.fallbacks after re-attach");
+				}
+				else
+				{
+					// Negative control: empty SHM + no in-process label shows graceful no-player message.
+					require(Vpv::LiveFallbacksShm::Write(std::string()), "F4: LiveFallbacksShm::Write(empty) must succeed");
+					QMetaObject::invokeMethod(rootTimer, "timeout", Qt::DirectConnection);
+					require(fallbacks->text() == QStringLiteral("Fallbacks engaged: (no status from a running VP)"),
+						"F4 negative control: empty SHM without in-process label must show no-status message");
+					// Positive proof: LiveFallbacksShm round-trip feeds mirror() without an in-process label.
+					const std::string probe = "Fallbacks engaged: F4 shm probe";
+					require(Vpv::LiveFallbacksShm::Write(probe), "F4: LiveFallbacksShm::Write must succeed");
+					std::string readBack;
+					require(Vpv::LiveFallbacksShm::Read(readBack) && readBack == probe,
+						"F4: LiveFallbacksShm::Read must return exact written heading");
+					QMetaObject::invokeMethod(rootTimer, "timeout", Qt::DirectConnection);
+					require(fallbacks->text() == QString::fromStdString(probe),
+						"F4: vpv.fallbacks timer callback must mirror LiveFallbacksShm when config.live.fallbacks is absent");
 				}
 				require(rootTimer->isActive(),
 					"D3: vpv.fallbacks timer stopped on timeout while visible and attached");
@@ -8467,6 +8491,129 @@ void testDejudderBoxPresetsAndMask()
         "A reopened Config does not show the saved Natural");
 }
 
+// F53, F67, F34 (incl. saved "8+4" compatibility per Claude Q6), F171 retired key & F108 reload safety, F4 SHM mirror.
+void testP1VisibilityTextsRetiredKeyAndSaved8Plus4()
+{
+	const auto& cards = Vpv::Organisation();
+	auto findCard = [&](const char* unit, const char* id) -> const Vpv::Card*
+	{
+		for (const auto& c : cards)
+			if (std::string(c.unit) == unit && std::string(c.id) == id)
+				return &c;
+		return nullptr;
+	};
+
+	// F53: colour.range note must NOT claim HDR/DV BTB/WTW is "always kept".
+	const auto* rangeCard = findCard("colour", "range");
+	require(rangeCard != nullptr, "F53: colour.range card must exist");
+	std::string rangeNotes;
+	for (const auto& item : rangeCard->items)
+		if (item.kind == Vpv::ItemKind::Note && item.id)
+			rangeNotes += item.id;
+	require(rangeNotes.find("always kept") == std::string::npos,
+		"F53: colour.range note must not claim BTB/WTW is always kept on HDR/DV");
+	require(rangeNotes.find("HDR and Dolby Vision to SDR") != std::string::npos,
+		"F53: colour.range note must honestly state HDR and Dolby Vision to SDR are currently clipped");
+
+	// F67: temporal_detail card help & tier table toggle label must reflect connected picture pass.
+	const auto* tdCard = findCard("repair", "temporal_detail");
+	require(tdCard != nullptr && tdCard->help != nullptr, "F67: repair.temporal_detail card must exist");
+	const std::string tdHelp(tdCard->help);
+	require(tdHelp.find("not connected") == std::string::npos,
+		"F67: repair.temporal_detail help must not say picture pass not connected");
+	require(tdHelp.find("picture pass connected") != std::string::npos,
+		"F67: repair.temporal_detail help must state read path and picture pass connected");
+
+	// F34: grain_separation card help & tier table labels must not advertise unimplemented 8+4.
+	const auto* grainCard = findCard("repair", "grain_separation");
+	require(grainCard != nullptr && grainCard->help != nullptr, "F34: repair.grain_separation card must exist");
+	const std::string grainHelp(grainCard->help);
+	require(grainHelp.find("8+4") == std::string::npos && grainHelp.find("8 back") == std::string::npos,
+		"F34: repair.grain_separation help must not advertise unimplemented 8+4 tiers");
+	require(grainHelp.find("single-frame law") != std::string::npos,
+		"F34: repair.grain_separation help must state single-frame law");
+
+	const auto& table = Vpv::TierTable();
+	bool foundTdToggle = false;
+	bool foundGrainToggle = false;
+	for (const auto& u : table.units)
+		for (const auto& t : u.toggles)
+		{
+			if (std::string(t.key) == "temporal_detail")
+			{
+				foundTdToggle = true;
+				require(std::string(t.label).find("not connected") == std::string::npos &&
+					std::string(t.label).find("picture pass connected") != std::string::npos,
+					"F67: TierTable temporal_detail toggle label must state picture pass connected");
+			}
+			if (std::string(t.key) == "grain_separation")
+			{
+				foundGrainToggle = true;
+				require(std::string(t.label).find("8+4") == std::string::npos &&
+					std::string(t.label).find("single-frame law") != std::string::npos,
+					"F34: TierTable grain_separation toggle label must state single-frame law");
+			}
+		}
+	require(foundTdToggle && foundGrainToggle, "F67/F34: TierTable must contain temporal_detail and grain_separation toggles");
+	for (const auto& fc : table.featureCosts)
+		if (fc.key && std::string(fc.key) == "grain_separation")
+			require(fc.label && std::string(fc.label).find("8+4") == std::string::npos &&
+				std::string(fc.label).find("single-frame law") != std::string::npos,
+				"F34: TierTable grain_separation featureCost label must state single-frame law");
+
+	// F34 / Claude Q6: saved config containing "8+4" MUST still validate as Valid (with negative control).
+	using Verdict = RendererProfileConfig::ProfileSchemaHooks::Verdict;
+	require(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "grain_separation", "8+4") == Verdict::Valid,
+		"F34 Q6: saved grain_separation=8+4 must remain valid");
+	require(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "grain_separation", "invalid_tier_xyz") == Verdict::Invalid,
+		"F34 Q6 negative control: invalid grain_separation value must still be rejected");
+
+	// F171 / F108: frame_analysis_store is a retired key that accepts any value without blocking reload.
+	require(RetiredSettings::FindVpvKey("frame_analysis_store") != nullptr,
+		"F171: frame_analysis_store must be registered in RetiredSettings::FindVpvKey");
+	require(RetiredSettings::FindVpvKey("definitely_not_a_retired_key_xyz") == nullptr,
+		"F171 negative control: unknown key must not match RetiredSettings::FindVpvKey");
+	for (const char* val : { "on", "off", "legacy_anything" })
+	{
+		require(RendererProfileConfig::ProfileSchemaHooks::Validate("base", "frame_analysis_store", val) == Verdict::Valid,
+			"F171/F108: retired frame_analysis_store must validate cleanly for any stored value");
+	}
+
+	// UI check: combo labels for grain_separation must not advertise "8 back + 4 ahead" or "8+4",
+	// retired checkbox must be absent, and saved vpv.cfg with frame_analysis_store=on loads cleanly.
+	QTemporaryDir dir;
+	const QString path = WriteFixture(dir, "[general]\nfullscreen: false\n[vprenderer]\ngrain_separation: 8+4\n");
+	const QString vpv = VpvPath(path);
+	QFile vf(vpv);
+	require(vf.open(QIODevice::WriteOnly | QIODevice::Truncate), "F171: create vpv.cfg");
+	vf.write("[vpv]\nframe_analysis_store: on\n");
+	vf.close();
+	ConfigEditorWindow window(path, 0, true);
+	QDialog& dlg = openVpv(window);
+	QCoreApplication::processEvents();
+	auto* grainCombo = control<QComboBox>(dlg, Vpv::ObjectName("repair.grain_separation"));
+	for (int i = 0; i < grainCombo->count(); ++i)
+	{
+		const QString itemText = grainCombo->itemText(i);
+		require(!itemText.contains(QStringLiteral("8+4")) && !itemText.contains(QStringLiteral("8 back")),
+			("F34: grain_separation item must not advertise 8+4, got: " + S(itemText)).c_str());
+	}
+	require(dlg.findChild<QCheckBox*>(Vpv::ObjectName("expert.frame_analysis_store")) == nullptr,
+		"F171: expert.frame_analysis_store checkbox must be removed");
+	require(dlg.findChild<QComboBox*>(Vpv::ObjectName("expert.resync_event")) != nullptr,
+		"F171 negative control: sibling control expert.resync_event must remain present");
+
+	// F4 direct LiveFallbacksShm round-trip with empty reset.
+	struct ScopedShmReset
+	{
+		~ScopedShmReset() { Vpv::LiveFallbacksShm::Write(std::string()); }
+	} shmReset;
+	const std::string heading = "Fallbacks engaged: F4 unit round-trip";
+	require(Vpv::LiveFallbacksShm::Write(heading), "F4: Write must succeed");
+	std::string got;
+	require(Vpv::LiveFallbacksShm::Read(got) && got == heading, "F4: Read must return written heading");
+}
+
 int RunVpvConfigTests(const std::function<int(const char*, const std::function<void()>&)>& run,
 	const std::function<void(bool, const char*)>& requireHelper, const std::function<void(ConfigEditorWindow&)>& saveHelper)
 {
@@ -8546,5 +8693,6 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: Stage C H3 detached dialog never mutates host window or Bill document", testStageCDetachedDialogNeverMutatesHostWindowOrBillDocument);
 	failures += run("VP-V: Carbon HIGH-1 QualityProfileMigration cannot mask invalid scaling keys", testCarbonHigh1QualityMigrationCannotMaskInvalidScalingKey);
 	failures += run("VP-V: FACE-C expert.face_detect developer control round-trip and Original greying", testFaceDetectDeveloperControl);
+	failures += run("VP-V: P1 visibility texts (F53/F67/F34), saved 8+4, retired frame_analysis_store (F171), and F4 SHM", testP1VisibilityTextsRetiredKeyAndSaved8Plus4);
 	return failures;
 }

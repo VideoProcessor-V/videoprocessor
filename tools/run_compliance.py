@@ -92,6 +92,9 @@ TOOLS = [
     # N8 checks README header metadata against MANIFEST.json and live-file existence only: its P-id credit is A8 (README metadata) alone.
     ("N8_readme_vs_code", "check_readme_vs_code.py", ["--strict"], False),
     ("ctlscan", "ctlscan.py", [], True),
+    ("host_call_inventory", "../src/VP-V/tests/tools/check_host_call_inventory.py", ["--check"], False),
+    ("unused_feature_callers", "../src/VP-V/tests/tools/check_unused_feature_callers.py", ["--check"], False),
+    ("unbraced_vpv_hook_if", "../src/VP-V/tests/tools/check_unbraced_vpv_hook_if.py", ["--check"], False),
 ]
 
 

@@ -5,6 +5,7 @@
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
+#include <VP-V/modules/input/source_analysis/VpFrameAnalysisHost.h>
 
 #include <algorithm>
 #include <cmath>
@@ -1268,6 +1269,93 @@ namespace VideoProcessorTest
 			Assert::AreNotEqual(r210FullAware[2], r210Legacy[2]);
 
 			AssertCleanLibplaceboLog(log);
+		}
+
+		// F105: early GPU capture unpack failure reports a real Error() and engages visible "capture GPU unpack" fallback.
+		BEGIN_TEST_METHOD_ATTRIBUTE(P1_F105_CaptureUnpackFailureEngagesVisibleFallbackWithRealError)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P1_F105_CaptureUnpackFailureEngagesVisibleFallbackWithRealError)
+		{
+			{
+				Ina2EnvGuard failOn("VP_TEST_CAPTURE_UNPACK_FAIL");
+				failOn.Set("1");
+				std::string log;
+				TargetLutGpuFixture fixture;
+				Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+				fixture.CaptureLog(&log);
+				pl_gpu gpu = fixture.Gpu();
+				GpuCaptureUnpack unpack(fixture.Log(), gpu);
+				const std::vector<uint8_t> raw(256u * 4u, 0x80u);
+				pl_tex planes[2] = { nullptr, nullptr };
+				const bool ok = unpack.Unpack(VideoFrameEncoding::UYVY, raw.data(), 256u * 2u, 256, 2, planes);
+				Assert::IsFalse(ok, L"F105: forced unpack failure must return false");
+				Assert::IsFalse(unpack.Error().empty(), L"F105: Error() must explain the failure");
+				std::string engagedId;
+				std::string engagedReason;
+				bool logged = false;
+				std::atomic<bool> failed{ false };
+				unpack.FinishSession(ok, VideoFrameEncoding::UYVY, 256, 2, true, logged, failed,
+					[&](const char* id, const std::string& reason) {
+						engagedId = id ? id : "";
+						engagedReason = reason;
+					});
+				Assert::IsTrue(failed.load(std::memory_order_acquire), L"F105: failed latch must be set");
+				Assert::AreEqual(std::string("capture GPU unpack"), engagedId,
+					L"F105: failure must engage visible capture GPU unpack fallback");
+				Assert::IsFalse(engagedReason.empty());
+				pl_tex_destroy(gpu, &planes[0]);
+				pl_tex_destroy(gpu, &planes[1]);
+			}
+
+			// Negative control: without forced failure, FinishSession(true, ...) leaves failed latch false and engages nothing.
+			{
+				Ina2EnvGuard failOff("VP_TEST_CAPTURE_UNPACK_FAIL");
+				failOff.Set(nullptr);
+				std::string log;
+				TargetLutGpuFixture fixture;
+				Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+				fixture.CaptureLog(&log);
+				GpuCaptureUnpack unpack(fixture.Log(), fixture.Gpu());
+				bool logged = false;
+				bool engaged = false;
+				std::atomic<bool> failed{ false };
+				unpack.FinishSession(true, VideoFrameEncoding::UYVY, 256, 2, false, logged, failed,
+					[&](const char*, const std::string&) { engaged = true; });
+				Assert::IsFalse(failed.load(std::memory_order_acquire));
+				Assert::IsFalse(engaged, L"F105 negative control: successful unpack must not engage fallback");
+			}
+		}
+
+		// F171: prove frame_analysis_store on vs off has zero effect when consumer demand is active
+		// (as every VP-V renderer raises via EnsureSceneSeamDemand on capture and look-ahead routes).
+		TEST_METHOD(P1_F171_FrameAnalysisStoreOnVsOffNoEffectWhenDemanded)
+		{
+			VpFrameAnalysis::Host host;
+			int ownerTag = 0;
+			host.Owner(&ownerTag);
+
+			// Negative control: with NO demand, Configure(false) vs Configure(true) genuinely differs.
+			host.ApplyDemand(false);
+			host.Configure(false, true);
+			Assert::IsFalse(host.Enabled(), L"F171 negative control: no demand + configured off => disabled");
+			host.Configure(true, true);
+			Assert::IsTrue(host.Enabled(), L"F171 negative control: no demand + configured on => enabled");
+
+			// With active VP-V demand (EnsureSceneSeamDemand): off and on produce identical running state.
+			host.ApplyDemand(true);
+			host.Configure(false, true);
+			const bool enabledWhenOff = host.Enabled();
+			const bool raisedByDemandWhenOff = host.RaisedByDemand();
+			host.Configure(true, true);
+			const bool enabledWhenOn = host.Enabled();
+
+			Assert::IsTrue(enabledWhenOff, L"F171: with active demand, frame_analysis_store=off still runs");
+			Assert::IsTrue(raisedByDemandWhenOff, L"F171: store reports RaisedByDemand() when configured off");
+			Assert::AreEqual(enabledWhenOff, enabledWhenOn,
+				L"F171: frame_analysis_store on vs off must have zero effect on enabled state under VP-V demand");
+			host.ApplyDemand(false);
+			host.Configure(false, false);
 		}
 	};
 }

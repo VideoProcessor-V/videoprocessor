@@ -1059,9 +1059,7 @@
     <ClCompile Include="..\VP-V\tests\MotionSegmentTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
-    <ClCompile Include="..\VP-V\tests\StatusTextTests.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-    </ClCompile>
+    <ClCompile Include="..\VP-V\tests\StatusTextTests.cpp" />
     <ClCompile Include="..\VP-V\tests\VpStatusAdapterTests.cpp" />
     <ClCompile Include="..\VP-V\tests\ShortcutObserverStatusTests.cpp" />
     <ClCompile Include="..\VP-V\tests\VpvRpcSidecarPolicyTests.cpp" />
@@ -2638,6 +2636,12 @@
   <!-- Red-Team Track 3 (Part 2 Suite): Live Renderer UI-to-Pixel Settings Monotonicity Sweep -->
   <ItemGroup>
     <ClCompile Include="..\VP-V\tests\harness\VpvRedTeamUiToPixelSettingsSweepTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+  </ItemGroup>
+  <!-- Batch 1 F63: Host Hook Exception Guard Contract & Fault-State Tests -->
+  <ItemGroup>
+    <ClCompile Include="..\VP-V\tests\HostHookExceptionGuardTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
   </ItemGroup>

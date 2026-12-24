@@ -1,7 +1,4 @@
-// Built without the test project's precompiled header: keep windows.h from defining min/max.
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
+#include "pch.h"
 #include "CppUnitTest.h"
 
 // WP-11: VP's status text builders (src/VP-V/core/StatusText.h) and VP's shortcut table
@@ -11,9 +8,17 @@
 
 #include <VP-V/core/StatusText.h>
 #include <VP-V/gui/VpShortcuts.h>
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/modules/colour/display_mapping/DvHostStage.h>
+#include <VP-V/modules/control/diagnostics/DiagnosticHistory.h>
+#include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
+#include <VP-V/modules/output/dither/CustomHookChain.h>
 
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -318,6 +323,215 @@ namespace StatusTextTest
 			Assert::IsFalse(VpvShortcuts::IsVpCommand(33300), L"ID_COMMAND_UNIFIED_PROFILE_FIRST");
 			for (const auto& def : VpvShortcuts::kDefinitions)
 				Assert::IsTrue(VpvShortcuts::IsVpCommand(def.command));
+		}
+
+		// F33: product.camera stays live in FallbackCatalog and engages cleanly when TD camera homography is absent/invalid.
+		TEST_METHOD(P1_F33_ProductCameraFallbackEntryIsLive)
+		{
+			Assert::IsNotNull(FallbackCatalog::FindProductEntry("product.camera"),
+				L"F33/F165: product.camera must remain registered in FallbackCatalog");
+			const FallbackCatalog::Decision d = FallbackCatalog::Engaged(
+				"product.camera",
+				"TD speed protection inactive: camera homography absent/invalid");
+			Assert::IsTrue(d.engaged);
+			Assert::AreEqual(std::string("product.camera"), d.id);
+			// Negative control: released decision is not engaged.
+			const FallbackCatalog::Decision rel = FallbackCatalog::Released("product.camera");
+			Assert::IsFalse(rel.engaged);
+		}
+
+		// F58: CustomHookChain::Chain::MarkRuntimeFailures detects disabled hooks belonging to the chain
+		// (used in CoreSegments.inl for sdrToneShape, dvTrims, and appearance chains) and ignores unrelated signatures.
+		TEST_METHOD(P1_F58_CustomHookChainReportsDisabledHookSignaturesOnly)
+		{
+			static pl_hook kOwnedHook{};
+			kOwnedHook.signature = 0x58A1B2C3D4E5F601ull;
+			kOwnedHook.stages = PL_HOOK_OUTPUT;
+			bool destroyed = false;
+			CustomHookChain::Loader loader;
+			loader.read = [](const std::string&, std::string& src, std::string&) {
+				src = "//!HOOK OUTPUT\n//!BIND HOOKED\nvec4 hook() { return HOOKED_texOff(0); }\n";
+				return true;
+			};
+			loader.parse = [](const std::string&) -> const pl_hook* { return &kOwnedHook; };
+			loader.destroy = [&destroyed](const pl_hook*& h) { h = nullptr; destroyed = true; };
+
+			CustomHookChain::Chain chain(loader);
+			ConfiguredShaderRule rule;
+			rule.name = "f58_probe_hook";
+			rule.filename = "f58_probe_hook.glsl";
+			chain.Configure(std::vector<ConfiguredShaderRule>{ rule });
+			CustomHookChain::TemplateValues tv;
+			tv.outputWidth = 1920;
+			tv.outputHeight = 1080;
+			tv.sourceWidth = 1920;
+			tv.sourceHeight = 1080;
+			chain.Ensure(tv);
+
+			// Negative control: an unrelated disabled signature must NOT fail this chain.
+			const uint64_t unrelatedSig = 0x1111222233334444ull;
+			Assert::IsFalse(chain.MarkRuntimeFailures(&unrelatedSig, 1),
+				L"F58 negative control: unrelated disabled hook must not trigger failure");
+			Assert::IsTrue(chain.LoadFailures().empty());
+
+			// Positive proof: disabling this chain's hook signature triggers failure and records the rule name.
+			const uint64_t ownedSig = kOwnedHook.signature;
+			Assert::IsTrue(chain.MarkRuntimeFailures(&ownedSig, 1),
+				L"F58: disabled hook belonging to chain must return true");
+			const std::vector<std::string> failures = chain.LoadFailures();
+			Assert::IsFalse(failures.empty(), L"F58: LoadFailures() must name the disabled hook");
+			Assert::AreEqual(std::string("f58_probe_hook"), failures.front());
+
+			// Second report for the same already-latched signature returns false (no repeat spam).
+			Assert::IsFalse(chain.MarkRuntimeFailures(&ownedSig, 1));
+			(void)destroyed;
+		}
+
+		// F61: DiagnosticsAdapter RecordRendererFrame and RecordPresented populate DiagnosticHistory records accurately.
+		TEST_METHOD(P1_F61_DiagnosticsAdapterRecordsDroppedAndPresentedFrames)
+		{
+			auto recorder = std::make_unique<DiagnosticHistory::Recorder>();
+			// Negative control: fresh recorder starts empty.
+			Assert::IsTrue(recorder->frames.Snapshot().empty());
+
+			VpDiagnostics::RecordRendererFrame(
+				DiagnosticHistory::StageDropped,
+				42u,
+				123456,
+				3u,
+				2u,
+				7u,
+				9u,
+				0u,
+				999000,
+				*recorder);
+
+			VpDiagnostics::PresentedFacts pf;
+			pf.swapEndQpc = 1005000;
+			pf.callbackQpc = 1000000;
+			pf.qpcFrequency = 1000000; // 1 tick = 1 us -> latency = 5 ms
+			pf.counter = 43u;
+			pf.sourceTimestamp = 223456;
+			pf.queueDepth = 2u;
+			pf.renderMs = 3.5;
+			pf.width = 3840;
+			pf.height = 2160;
+			pf.vectorsValid = true;
+			pf.hdr = true;
+			pf.rendererGeneration = 9u;
+			VpDiagnostics::RecordPresented(pf, *recorder);
+
+			const auto snap = recorder->frames.Snapshot();
+			Assert::AreEqual(size_t(2), snap.size());
+			const auto& drop = snap[0].record;
+			Assert::AreEqual(uint32_t(DiagnosticHistory::StageDropped), drop.stage);
+			Assert::AreEqual(uint64_t(42u), drop.counter);
+			Assert::AreEqual(uint32_t(3u), drop.queueDepth);
+			Assert::AreEqual(uint32_t(2u), drop.holdReason);
+			Assert::AreEqual(uint64_t(7u), drop.droppedTotal);
+
+			const auto& pres = snap[1].record;
+			Assert::AreEqual(uint32_t(DiagnosticHistory::StagePresented), pres.stage);
+			Assert::AreEqual(uint64_t(43u), pres.counter);
+			Assert::AreEqual(uint32_t(3840u), pres.width);
+			Assert::AreEqual(uint32_t(2160u), pres.height);
+			Assert::IsTrue((pres.flags & DiagnosticHistory::FlagVectorsValid) != 0u);
+			Assert::IsTrue((pres.flags & DiagnosticHistory::FlagHdr) != 0u);
+			Assert::AreEqual(5.0f, pres.latencyMs, 1e-3f);
+		}
+
+		// F164: DvHostStage::OnTunnelState raises "Dolby Vision source range" for invalid range and
+		// "Dolby Vision scene metadata" for missing L1, does NOT raise on valid limited-range DM,
+		// does NOT double up with "DV metadata" or black-frame notice, clears on recovery and tunnel end;
+		// plus CalibrationLutDropped raises "calibration LUT".
+		TEST_METHOD(P1_F164_DvSourceRangeAndSceneMetadataNonDoublingAndLutDropped)
+		{
+			std::map<std::string, std::string> engaged;
+			CustomHookChain::Loader loader;
+			loader.read = [](const std::string&, std::string&, std::string&) { return false; };
+			loader.parse = [](const std::string&) -> const pl_hook* { return nullptr; };
+			loader.destroy = [](const pl_hook*&) {};
+			DvHostStage stage(
+				loader,
+				[&](const char* id, const std::string& reason) { engaged[id] = reason; },
+				[&](const char* id) { engaged.erase(id); });
+
+			auto makeValidDm = []() {
+				VpvDolbyVisionMetadata dm;
+				dm.valid = true;
+				dm.sourceMinPq = 64;
+				dm.sourceMaxPq = 3079; // valid limited-range PQ metadata
+				dm.hasSceneMetadata = true;
+				dm.sceneMinPq = 100;
+				dm.sceneAvgPq = 1500;
+				dm.sceneMaxPq = 2800;
+				return dm;
+			};
+
+			// 1. Valid limited-range DM + L1: neither F164 notice engaged.
+			VpvDolbyVisionMetadata validDm = makeValidDm();
+			stage.OnTunnelState(true, &validDm, false);
+			Assert::IsTrue(engaged.find("Dolby Vision source range") == engaged.end(),
+				L"F164: valid limited DM must NOT raise source range fallback");
+			Assert::IsTrue(engaged.find("Dolby Vision scene metadata") == engaged.end(),
+				L"F164: valid L1 DM must NOT raise scene metadata fallback");
+
+			// 2. Invalid source range (max <= min) + missing L1: both raised.
+			VpvDolbyVisionMetadata badDm = makeValidDm();
+			badDm.sourceMinPq = 2000;
+			badDm.sourceMaxPq = 1000;
+			badDm.hasSceneMetadata = false;
+			stage.OnTunnelState(true, &badDm, false);
+			Assert::IsTrue(engaged.find("Dolby Vision source range") != engaged.end(),
+				L"F164: invalid source range must raise Dolby Vision source range");
+			Assert::IsTrue(engaged.find("Dolby Vision scene metadata") != engaged.end(),
+				L"F164: missing L1 must raise Dolby Vision scene metadata");
+
+			// 3. Non-doubling with "DV metadata" (held/reused DM): both F164 notices cleared.
+			VpvDolbyVisionMetadata heldDm = badDm;
+			heldDm.reusedPreviousDm = true;
+			heldDm.dmHoldPhase = static_cast<uint8_t>(DvMetadataHold::Phase::Held);
+			stage.OnTunnelState(true, &heldDm, false);
+			Assert::IsTrue(engaged.find("DV metadata") != engaged.end(),
+				L"F164 fixture: reused DM engages DV metadata");
+			Assert::IsTrue(engaged.find("Dolby Vision source range") == engaged.end(),
+				L"F164: must NOT double up source range with DV metadata");
+			Assert::IsTrue(engaged.find("Dolby Vision scene metadata") == engaged.end(),
+				L"F164: must NOT double up scene metadata with DV metadata");
+
+			// 4. Non-doubling with black frame ("Dolby Vision metadata").
+			VpvDolbyVisionMetadata blackDm = badDm;
+			blackDm.requiresBlackFrame = true;
+			stage.OnTunnelState(true, &blackDm, false);
+			Assert::IsTrue(engaged.find("Dolby Vision source range") == engaged.end(),
+				L"F164: must NOT double up source range with black-frame fallback");
+			Assert::IsTrue(engaged.find("Dolby Vision scene metadata") == engaged.end(),
+				L"F164: must NOT double up scene metadata with black-frame fallback");
+
+			// 5. Recovery clears both.
+			stage.OnTunnelState(true, &badDm, false);
+			Assert::IsTrue(engaged.find("Dolby Vision source range") != engaged.end());
+			stage.OnTunnelState(true, &validDm, false);
+			Assert::IsTrue(engaged.find("Dolby Vision source range") == engaged.end(),
+				L"F164: valid recovery must clear source range fallback");
+			Assert::IsTrue(engaged.find("Dolby Vision scene metadata") == engaged.end(),
+				L"F164: valid recovery must clear scene metadata fallback");
+
+			// 6. Tunnel end clears both.
+			stage.OnTunnelState(true, &badDm, false);
+			Assert::IsTrue(engaged.find("Dolby Vision scene metadata") != engaged.end());
+			stage.OnTunnelState(false, nullptr, false);
+			Assert::IsTrue(engaged.find("Dolby Vision source range") == engaged.end(),
+				L"F164: tunnel end must clear source range fallback");
+			Assert::IsTrue(engaged.find("Dolby Vision scene metadata") == engaged.end(),
+				L"F164: tunnel end must clear scene metadata fallback");
+
+			// 7. Calibration LUT dropped raises "calibration LUT" with filename.
+			const FallbackCatalog::Decision lutDrop = FallbackCatalog::CalibrationLutDropped(true, "living_room.cube");
+			Assert::IsTrue(lutDrop.engaged);
+			Assert::AreEqual(std::string("calibration LUT"), lutDrop.id);
+			Assert::IsTrue(lutDrop.reason.find("living_room.cube") != std::string::npos);
+			Assert::IsFalse(FallbackCatalog::CalibrationLutDropped(false, "living_room.cube").engaged);
 		}
 	};
 }

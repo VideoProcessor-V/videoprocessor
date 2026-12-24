@@ -46,11 +46,20 @@ namespace VpvLiveReloadStatusTest
 			Assert::IsTrue(status.Engaged(), L"taking the notice does not clear the line");
 			Assert::IsTrue(status.Line().find(parse) != std::string::npos, L"the line stays");
 
-			// The same episode (no accepted load in between): still listed, no second notice.
-			status.NoteRejected("sidecar validation: video.motion_ahead_frames out of range");
+			// F49: repeating the exact same rejection reason stays quiet (no repeat notice).
+			status.NoteRejected(parse);
 			Assert::IsTrue(status.Engaged());
-			Assert::IsFalse(status.Line().empty());
-			Assert::IsFalse(status.TakeNotice(&notice), L"one notice per rejection episode");
+			Assert::IsTrue(status.Line().find(parse) != std::string::npos);
+			Assert::IsFalse(status.TakeNotice(&notice), L"repeating the exact same reason must stay quiet");
+
+			// F49: a different rejection reason while already engaged MUST raise a new notice.
+			const std::string validation = "sidecar validation: video.motion_ahead_frames out of range";
+			status.NoteRejected(validation);
+			Assert::IsTrue(status.Engaged());
+			Assert::IsTrue(status.Line().find(validation) != std::string::npos, L"the status line updates to the new reason");
+			Assert::IsTrue(status.TakeNotice(&notice), L"F49: a changed rejection reason must raise a new notice");
+			Assert::IsTrue(notice.find(validation) != std::string::npos, L"the new notice must name the new reason");
+			Assert::IsFalse(status.TakeNotice(&notice), L"repeating the notice pull stays quiet");
 
 			// An accepted load ends the episode.
 			status.NoteAccepted();
@@ -65,6 +74,60 @@ namespace VpvLiveReloadStatusTest
 			Assert::IsTrue(status.Line().find(staging) != std::string::npos, L"the new reason is named");
 			Assert::IsTrue(status.TakeNotice(&notice), L"a new episode is announced");
 			Assert::IsFalse(notice.empty());
+		}
+
+		// F49: re-notifies when failure reason changes while already engaged, stays quiet on repeat.
+		TEST_METHOD(P2a_NoteRejectedRaisesNewNoticeWhenReasonChanges)
+		{
+			// Same-input negative control: pre-F49 rule (`if (!engaged_) noticePending_ = true;`)
+			// suppresses the notice when the rejection reason changes during an active episode.
+			{
+				bool negEngaged = false;
+				bool negPending = false;
+				auto negNote = [&](const std::string&) {
+					if (!negEngaged)
+						negPending = true;
+					negEngaged = true;
+				};
+				auto negTake = [&]() {
+					const bool due = negPending;
+					negPending = false;
+					return due;
+				};
+				negNote("duplicate key foo");
+				Assert::IsTrue(negTake());
+				negNote("invalid value bar");
+				Assert::IsFalse(negTake(), L"negative control: pre-F49 logic drops the changed-reason notice");
+			}
+
+			Vpv::Gui::LiveReloadStatus s;
+			std::string text;
+			s.NoteRejected("duplicate key foo");
+			Assert::IsTrue(s.Engaged());
+			Assert::IsTrue(s.TakeNotice(&text));
+			Assert::IsTrue(text.find("duplicate key foo") != std::string::npos);
+
+			// Identical reason repeated: MUST stay quiet.
+			s.NoteRejected("duplicate key foo");
+			Assert::IsFalse(s.TakeNotice(&text), L"identical repeated reason must stay quiet");
+
+			// Changed reason while already engaged: MUST raise a new notice.
+			s.NoteRejected("invalid value bar");
+			Assert::IsTrue(s.Engaged());
+			Assert::IsTrue(s.TakeNotice(&text), L"changed reason while engaged must re-notify");
+			Assert::IsTrue(text.find("invalid value bar") != std::string::npos);
+			Assert::IsTrue(s.Line().find("invalid value bar") != std::string::npos);
+			Assert::IsTrue(s.Line().find("duplicate key foo") == std::string::npos);
+
+			// Identical new reason repeated: stays quiet again.
+			s.NoteRejected("invalid value bar");
+			Assert::IsFalse(s.TakeNotice(&text));
+
+			// Accepted load clears everything.
+			s.NoteAccepted();
+			Assert::IsFalse(s.Engaged());
+			Assert::IsTrue(s.Line().empty());
+			Assert::IsFalse(s.TakeNotice(&text));
 		}
 
 		// Negative control: accepted loads alone never show anything.

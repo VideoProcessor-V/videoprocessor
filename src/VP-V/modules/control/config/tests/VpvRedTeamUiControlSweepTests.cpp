@@ -1742,7 +1742,9 @@ namespace
 			auto* entOnce = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.expert.pipeline_entrance_once"));
 			auto* outMerged = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.expert.output_segments_merged"));
 			auto* gpuDrain = requireControl<QComboBox>(dlg, QStringLiteral("vpv.expert.entrance_gpu_drain"));
-			auto* faStore = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.expert.frame_analysis_store"));
+			// F171: retired frame_analysis_store checkbox must stay absent.
+			require(dlg.findChild<QCheckBox*>(QStringLiteral("vpv.expert.frame_analysis_store")) == nullptr,
+				"F171: retired vpv.expert.frame_analysis_store checkbox must be removed");
 			auto* resyncEv = requireControl<QComboBox>(dlg, QStringLiteral("vpv.expert.resync_event"));
 			auto* pipeSlotsOff = requireControl<QLineEdit>(dlg, QStringLiteral("vpv.expert.pipeline_slots_off"));
 			auto* anLane = requireControl<QComboBox>(dlg, QStringLiteral("vpv.expert.analysis_lane"));
@@ -1756,7 +1758,6 @@ namespace
 			rtRecordSwept(swept, entOnce->objectName());
 			rtRecordSwept(swept, outMerged->objectName());
 			rtRecordSwept(swept, gpuDrain->objectName());
-			rtRecordSwept(swept, faStore->objectName());
 			rtRecordSwept(swept, resyncEv->objectName());
 			rtRecordSwept(swept, pipeSlotsOff->objectName());
 			rtRecordSwept(swept, anLane->objectName());
@@ -1770,7 +1771,6 @@ namespace
 			rtDriveCheck(entOnce, false);
 			rtDriveCheck(outMerged, true);
 			rtSelectComboChoice(gpuDrain, QStringLiteral("flush"));
-			rtDriveCheck(faStore, true);
 			rtSelectComboChoice(resyncEv, QStringLiteral("shadow"));
 			rtDriveLineEdit(pipeSlotsOff, QStringLiteral("repair.deband"));
 			rtSelectComboChoice(anLane, QStringLiteral("on"));
@@ -1807,7 +1807,7 @@ namespace
 				"CalibrationSettings round-trip parse mismatch");
 			require(snap.fields.hdrInference == "original" && !snap.fields.pipelineEntranceOnce &&
 				snap.fields.outputSegmentsMerged && snap.fields.entranceGpuDrain == "flush" &&
-				snap.fields.frameAnalysisStore && snap.fields.resyncEvent == "shadow" &&
+				!snap.fields.frameAnalysisStore && snap.fields.resyncEvent == "shadow" &&
 				snap.fields.pipelineSlotsOff == "repair.deband" &&
 				snap.fields.activePictureStartupHold &&
 				snap.fields.repeatRenderReuse && snap.fields.intentBlack == BlackIntentMode::LedProtect &&
@@ -1860,10 +1860,9 @@ namespace
 			assertRebuildBanner("entrance_gpu_drain", [&]() {
 				rtSelectComboChoice(requireControl<QComboBox>(dlg, QStringLiteral("vpv.expert.entrance_gpu_drain")), QStringLiteral("flush"));
 			});
-			assertRebuildBanner("frame_analysis_store", [&]() {
-				auto* cb = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.expert.frame_analysis_store"));
-				rtDriveCheck(cb, !cb->isChecked());
-			});
+			// F171: frame_analysis_store checkbox is retired and must not be rendered as a restart key control.
+			require(dlg.findChild<QCheckBox*>(QStringLiteral("vpv.expert.frame_analysis_store")) == nullptr,
+				"F171: retired frame_analysis_store must have no restart checkbox");
 			assertRebuildBanner("resync_event", [&]() {
 				rtSelectComboChoice(requireControl<QComboBox>(dlg, QStringLiteral("vpv.expert.resync_event")), QStringLiteral("shadow"));
 			});

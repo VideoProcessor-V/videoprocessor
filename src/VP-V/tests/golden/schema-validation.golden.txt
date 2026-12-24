@@ -868,9 +868,9 @@ fixed_crop_aspect=2.5 | base=0 | input=0:an input-owned setting | scaling=0:a sc
 fixed_crop_aspect=10 | base=0 | input=0:an input-owned setting | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
 fixed_crop_aspect=100 | base=0 | input=0:an input-owned setting | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
 fixed_crop_aspect=zzz_invalid | base=0 | input=0:an input-owned setting | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
-frame_analysis_store=on | base=1 | input=0:an input-owned setting | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
-frame_analysis_store=off | base=1 | input=0:an input-owned setting | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
-frame_analysis_store=zzz_invalid | base=0 | input=0:an input-owned setting | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+frame_analysis_store=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+frame_analysis_store=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+frame_analysis_store=zzz_invalid | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
 gamut_mapping=auto | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
 gamut_mapping=perceptual | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
 gamut_mapping=softclip | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
@@ -3688,7 +3688,7 @@ source_geometry_detect=bad=value | base=0 | input=0: | scaling=0:a scaling-owned
 [vpv] output_segments_merged=zzz_invalid -> [vpv] invalid output_segments_merged 'zzz_invalid'
 [vpv] frame_analysis_store=on -> ok
 [vpv] frame_analysis_store=off -> ok
-[vpv] frame_analysis_store=zzz_invalid -> [vpv] invalid frame_analysis_store 'zzz_invalid'
+[vpv] frame_analysis_store=zzz_invalid -> ok
 [vpv] resync_event=off -> ok
 [vpv] resync_event=shadow -> ok
 [vpv] resync_event=on -> ok

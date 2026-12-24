@@ -316,6 +316,70 @@ namespace VideoProcessorTest
 				L"negative control: unguarded (0, 0) letterbox bar blocks must drag refined Camera().x toward 0");
 			Assert::IsTrue(camExplicit[0] - negCam[0] > 0.8f && camAuto[0] - negCam[0] > 0.8f,
 				L"pictureArea guard must eliminate the bar-induced drag on refined Camera().x");
+
+			// G1 (Claude waiver ruling 2026-12-24): keep the dithered-bar test above AND restore
+			// coverage for FLAT black bars (0 luma, 32768 chroma). Guarded runs (explicit
+			// SetPictureArea and auto-detected pictureArea) must leave every flat black bar block
+			// unmarked; the unguarded run (pictureArea=false) is the same-input negative control
+			// proving pictureArea is what protects flat black bars from StillZero.
+			{
+				const DejudderFrame faFlat = MakeDejudderFrame(kW, kH,
+					[kBarH](int x, int y) -> uint16_t { return (y < kBarH || y >= kH - kBarH) ? uint16_t(0) : DejudderTexture(x, y); },
+					[kBarH](int x, int y, int c) -> uint16_t { return (y < kBarH || y >= kH - kBarH) ? uint16_t(32768) : DejudderTexture(x * 2, y, 7 + c); });
+				const DejudderFrame fbFlat = MakeDejudderFrame(kW, kH,
+					[kBarH, kPanX](int x, int y) -> uint16_t { return (y < kBarH || y >= kH - kBarH) ? uint16_t(0) : DejudderTexture(x - kPanX, y); },
+					[kBarH, kPanX](int x, int y, int c) -> uint16_t { return (y < kBarH || y >= kH - kBarH) ? uint16_t(32768) : DejudderTexture((x - kPanX / 2) * 2, y, 7 + c); });
+				DejudderGpuPlanes af, bf;
+				UploadDejudderFrame(gpu, faFlat, af);
+				UploadDejudderFrame(gpu, fbFlat, bf);
+
+				auto countTrustedFlatBarBlocks = [&](bool usePictureArea, bool explicitRect, const wchar_t* label, int& barBlocksOut) -> int
+				{
+					Dejudder::Settings s = DejudderTestSettings();
+					s.estStillZero = true;
+					s.pictureArea = usePictureArea;
+					s.globalPrior = true;
+					s.objectStrength = 0.5f;
+					Dejudder::MotionWarp warp(fixture.Log(), gpu, s);
+					if (explicitRect)
+						warp.SetPictureArea(0, kBarH, kW, kH - kBarH);
+					Assert::IsTrue(warp.Estimate(af.planes, bf.planes), label);
+					pl_gpu_finish(gpu);
+					const DejudderField field = DownloadField(gpu, warp);
+					int barBlocks = 0;
+					int barTrusted = 0;
+					for (int by = 0; by < field.blocksY; ++by)
+					{
+						const int cy = by * 16 + 8;
+						if (cy >= kBarH && cy < kH - kBarH)
+							continue;
+						for (int bx = 0; bx < field.blocksX; ++bx)
+						{
+							++barBlocks;
+							if (field.trusted(bx, by))
+								++barTrusted;
+						}
+					}
+					Assert::AreEqual((kW / 16) * (2 * kBarH / 16), barBlocks, L"expected 192 flat letterbox bar blocks");
+					barBlocksOut = barBlocks;
+					return barTrusted;
+				};
+
+				int explicitBlocks = 0, autoBlocks = 0, negBlocks = 0;
+				const int explicitTrusted = countTrustedFlatBarBlocks(true, true, L"flat bars: explicit SetPictureArea", explicitBlocks);
+				Assert::AreEqual(0, explicitTrusted,
+					L"flat bars: explicit SetPictureArea: flat black bar block was marked trusted by StillZero");
+				const int autoTrusted = countTrustedFlatBarBlocks(true, false, L"flat bars: auto-detected pictureArea", autoBlocks);
+				Assert::AreEqual(0, autoTrusted,
+					L"flat bars: auto-detected pictureArea: flat black bar block was marked trusted by StillZero");
+				const int negTrusted = countTrustedFlatBarBlocks(false, false, L"flat bars: unguarded negative control (pictureArea=false)", negBlocks);
+				Assert::IsTrue(negTrusted > 0,
+					L"negative control: unguarded pictureArea=false must allow StillZero to mark flat black bar blocks trusted");
+				Logger::WriteMessage((std::string("[G1-FLAT-BARS] explicit=") + std::to_string(explicitTrusted) +
+					"/" + std::to_string(explicitBlocks) + " auto=" + std::to_string(autoTrusted) +
+					"/" + std::to_string(autoBlocks) + " unguarded=" + std::to_string(negTrusted) +
+					"/" + std::to_string(negBlocks) + "\n").c_str());
+			}
 			AssertCleanLibplaceboLog(log, "StillZeroAndCameraOutIgnoreLetterboxBarsOutsidePictureRect");
 		}
 

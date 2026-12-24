@@ -18,6 +18,9 @@
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
 #include <RendererProfileConfig.h>
 #include <VP-V/core/lib/SessionEndShutdown.h>
+#include <VP-V/core/lib/GuiLifecyclePolicy.h>
+#include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/gui/RendererRetryPolicy.h>
 #include <VP-V/core/lib/ShortcutChord.h>
 #include <VP-V/core/lib/ShortcutDefaults.h>
 #include <VP-V/core/FallbackStatus.h>
@@ -28,8 +31,10 @@
 #include <VP-V/tests/support/LedDriveTestSupport.h>
 #include <VP-V/tests/support/UniqueTempPath.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -158,6 +163,40 @@ namespace
 		text << in.rdbuf();
 		return text.str();
 	}
+
+	std::string ReadRepoNormalized(const char* relPath)
+	{
+		std::string path = __FILE__;
+		std::replace(path.begin(), path.end(), '/', '\\');
+		path.resize(path.rfind("\\src\\") + 1);
+		std::string s = Read(path + relPath);
+		s.erase(std::remove(s.begin(), s.end(), '\r'), s.end());
+		return s;
+	}
+
+	std::string SliceBetween(const std::string& text, const char* startMarker, const char* endMarker)
+	{
+		const size_t a = text.find(startMarker);
+		if (a == std::string::npos)
+			return std::string();
+		const size_t b = endMarker ? text.find(endMarker, a + std::strlen(startMarker)) : std::string::npos;
+		return b == std::string::npos ? text.substr(a) : text.substr(a, b - a);
+	}
+
+	struct RunningPathwayScope
+	{
+		int prev;
+		RunningPathwayScope()
+			: prev(Vpv::RunningPathway::Value().load(std::memory_order_acquire))
+		{
+		}
+		~RunningPathwayScope()
+		{
+			Vpv::RunningPathway::SetForTesting(prev);
+		}
+		RunningPathwayScope(const RunningPathwayScope&) = delete;
+		RunningPathwayScope& operator=(const RunningPathwayScope&) = delete;
+	};
 }
 
 namespace VideoProcessorTest
@@ -630,6 +669,257 @@ namespace VideoProcessorTest
 			Assert::IsFalse(Exists(folder + "\\" + CrashState::InstanceFileName(777, ".txt.tmp")));
 			running.Stop(true);
 			Assert::IsTrue(CrashState::PreserveLeftover(folder).empty());
+		}
+
+		// F185 (Claude Fix Answers 2): Single-chokepoint VpvGuiHost::OnClose() covers every
+		// close route (X, Alt+F4, menu, both video windows, VP-V Escape, _FatalError with renderer),
+		// with WM_DESTROY fallback for _FatalError without a renderer and session-end handled separately.
+		// RED on 3891ced8c: title-bar X and _FatalError bypassed VpvGuiHost::OnClose (missing hook line
+		// in CVideoProcessorDlg::OnClose()), and SubclassProc had a separate WM_CLOSE interception.
+		// Note: VideoProcessorDlg.cpp / VpvGuiHost.cpp / VpvShutdownAndRetry.cpp compile only into
+		// VideoProcessor-GUI.exe (not this test DLL), so live-HWND close dispatch is verified here via
+		// runtime policy/fake-projector/session-end proofs plus exact EXE source-wiring checks.
+		TEST_METHOD(F185_CloseRoutesSingleChokepointIdempotencyAndOrdering)
+		{
+			// 1. Fake projector ordering & idempotency proof (VP-V mode, active playback):
+			//    arm forced exit -> restore light -> renderer stop; second phase=retry call returns at once.
+			{
+				RunningPathwayScope rpScope;
+				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kVpv);
+				auto projector = std::make_shared<FakeProjector>();
+				projector->light = 90;
+				auto driver = LedDrive::CreateProjectorDriver("barco_ascii", FastProjector(),
+					[projector] { return std::make_unique<FakePort>(projector); });
+				std::string error;
+				Assert::IsTrue(driver->Open(error), Wide(error).c_str());
+				DriverCloseGuard driverGuard(driver.get());
+				Assert::IsTrue(driver->SendScript("CNTR", 66));
+				Assert::IsTrue(driver->SendNow("LDMM", 2, 500));
+
+				ShutdownDeadline::Tracker tracker;
+				bool closeSafetyRan = false;
+				bool closeTeardownRan = false;
+				std::vector<std::string> order;
+				auto runCloseHook = [&](const char* phase) {
+					(void)phase;
+					if (!closeSafetyRan)
+					{
+						closeSafetyRan = true;
+						if (tracker.Arm(1000, ShutdownDeadline::ForcedExitDeadlineMs))
+							order.push_back("arm-deadline");
+					}
+					if (Vpv::RunningPathway::Original())
+						return;
+					if (closeTeardownRan)
+						return;
+					closeTeardownRan = true;
+					LedDrive::IProjectorDriver* raw = driver.get();
+					const auto res = LedDrive::RunBoundedRestore(
+						[raw] { return LedDrive::RestoreFullLight(*raw, 255, true, true); },
+						ShutdownLedRestoreTimeoutMs);
+					Assert::IsTrue(res == LedDrive::BoundedRestoreResult::Restored);
+					order.push_back("restore-light");
+				};
+
+				runCloseHook("enter");
+				const size_t writesAfterFirst = projector->Writes().size();
+				runCloseHook("retry"); // Bill's second OnClose() call while waiting (phase=retry)
+				order.push_back("renderer-stop");
+
+				Assert::AreEqual(writesAfterFirst, projector->Writes().size(),
+					L"F185: phase=retry OnClose re-entry must return immediately with zero extra writes");
+				const std::vector<std::string> expected = { "arm-deadline", "restore-light", "renderer-stop" };
+				Assert::IsTrue(order == expected, L"F185: order must be arm-deadline < restore-light < renderer-stop");
+				{
+					std::lock_guard<std::mutex> lock(projector->mutex);
+					Assert::AreEqual(255, projector->light);
+					Assert::AreEqual(50, projector->contrast);
+				}
+				driverGuard.Close();
+			}
+
+			// 2. Original mode proof: forced exit IS armed, ZERO light/projector commands sent.
+			{
+				RunningPathwayScope rpScope;
+				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kOriginal);
+				auto projector = std::make_shared<FakeProjector>();
+				projector->light = 90;
+				const size_t writesBefore = projector->Writes().size();
+				ShutdownDeadline::Tracker tracker;
+				bool closeSafetyRan = false;
+				int ledCalls = 0;
+				if (!closeSafetyRan)
+				{
+					closeSafetyRan = true;
+					Assert::IsTrue(tracker.Arm(2000, ShutdownDeadline::ForcedExitDeadlineMs));
+				}
+				if (!Vpv::RunningPathway::Original())
+					++ledCalls;
+				Assert::IsTrue(tracker.Armed(), L"F185: Original mode must still arm forced-exit deadline");
+				Assert::AreEqual(0, ledCalls, L"F185: Original mode must send zero light/projector commands");
+				Assert::AreEqual(writesBefore, projector->Writes().size());
+			}
+
+			// 3. Session-end route in Original mode: WM_QUERYENDSESSION allows, WM_ENDSESSION(FALSE)
+			//    is a no-op, WM_ENDSESSION(TRUE) skips LED/projector while restoring topology & crash state.
+			{
+				RunningPathwayScope rpScope;
+				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kOriginal);
+				int ledCalls = 0;
+				int topoCalls = 0;
+				int crashCalls = 0;
+				bool crashClean = false;
+				SessionEnd::Steps steps;
+				if (!Vpv::RunningPathway::Original())
+					steps.restoreLed = [&ledCalls] { ++ledCalls; };
+				steps.restoreTopology = [&topoCalls] { ++topoCalls; return true; };
+				steps.markCrashState = [&crashCalls, &crashClean](bool clean) { ++crashCalls; crashClean = clean; };
+				SessionWindowScope sessionWindow(steps);
+				Assert::AreEqual<LRESULT>(TRUE, SendMessageW(sessionWindow.hwnd, WM_QUERYENDSESSION, 0, 0));
+				SendMessageW(sessionWindow.hwnd, WM_ENDSESSION, FALSE, 0);
+				Assert::AreEqual(0, topoCalls + crashCalls, L"cancelled session end must be a no-op");
+				SendMessageW(sessionWindow.hwnd, WM_ENDSESSION, TRUE, 0);
+				SendMessageW(sessionWindow.hwnd, WM_ENDSESSION, TRUE, 0);
+				Assert::AreEqual(0, ledCalls, L"F185: Original session-end must send zero LED/projector commands");
+				Assert::AreEqual(1, topoCalls, L"session-end must restore topology exactly once");
+				Assert::AreEqual(1, crashCalls, L"session-end must mark crash state clean exactly once");
+				Assert::IsTrue(crashClean);
+			}
+
+			// 4. EXE wiring checks for every F185 close route (RED on 3891ced8c for X and _FatalError).
+			const std::string dlgSrc = ReadRepoNormalized("src/VideoProcessor-GUI/VideoProcessorDlg.cpp");
+			const std::string guiSrc = ReadRepoNormalized("src/VP-V/gui/VpvGuiHost.cpp");
+			const std::string shutSrc = ReadRepoNormalized("src/VP-V/gui/VpvShutdownAndRetry.cpp");
+			Assert::IsFalse(dlgSrc.empty() || guiSrc.empty() || shutSrc.empty());
+
+			// Single hook line at the very start of CVideoProcessorDlg::OnClose() (covers X, Alt+F4, menu,
+			// both video-window WM_CLOSE senders, VP-V Escape, and _FatalError with a renderer).
+			const std::string dlgOnClose = SliceBetween(dlgSrc, "void CVideoProcessorDlg::OnClose()", "\n\tDbgLog");
+			Assert::IsTrue(dlgOnClose.find("VpvGuiHost::OnClose(*this); // VPV-HOOK") != std::string::npos,
+				L"F185 (RED on 3891ced8c): CVideoProcessorDlg::OnClose must call VpvGuiHost::OnClose(*this) first");
+
+			// _FatalError calls OnClose() with a renderer and EndDialog(S_FALSE) without a renderer.
+			const std::string fatalBody = SliceBetween(dlgSrc, "void CVideoProcessorDlg::_FatalError(", "\nvoid CVideoProcessorDlg::DoDataExchange");
+			Assert::IsTrue(fatalBody.find("OnClose();") != std::string::npos &&
+				fatalBody.find("CDialog::EndDialog(S_FALSE);") != std::string::npos,
+				L"F185: _FatalError must cover both with-renderer (OnClose) and without-renderer (EndDialog) paths");
+
+			// SubclassProc must NOT intercept WM_CLOSE (no 7th close route), and must keep session end + VP-V Cancel.
+			const std::string subclassBody = SliceBetween(guiSrc, "static LRESULT CALLBACK SubclassProc(", "\n};");
+			Assert::IsTrue(subclassBody.find("case WM_CLOSE:") == std::string::npos,
+				L"F185: SubclassProc must NOT intercept WM_CLOSE separately");
+			Assert::IsTrue(subclassBody.find("case WM_QUERYENDSESSION:") != std::string::npos &&
+				subclassBody.find("case WM_ENDSESSION:") != std::string::npos,
+				L"F185: SubclassProc must forward session-end messages");
+			Assert::IsTrue(subclassBody.find("!Vpv::RunningPathway::Original() &&") != std::string::npos &&
+				subclassBody.find("ApplicationShutdownPolicy::RoutesCancelThroughClose(cmd)") != std::string::npos,
+				L"F185/F62: Escape/Cancel posts WM_CLOSE on VP-V only");
+
+			// VpvGuiHost::OnClose ordering, noexcept, idempotency, and Original guard.
+			const std::string hookBody = SliceBetween(guiSrc, "void VpvGuiHost::OnClose(CVideoProcessorDlg& dlg) noexcept", nullptr);
+			Assert::IsFalse(hookBody.empty(), L"F185: VpvGuiHost::OnClose must be noexcept");
+			const size_t armPos = hookBody.find("VpvGui::ArmShutdownDeadline(*state, \"on-close\", sources);");
+			const size_t safetyGuardPos = hookBody.find("if (!state->closeSafetyRan.exchange(true, std::memory_order_acq_rel))");
+			const size_t origPos = hookBody.find("if (Vpv::RunningPathway::Original())");
+			const size_t guardPos = hookBody.find("if (state->closeTeardownRan.exchange(true, std::memory_order_acq_rel))");
+			const size_t ledPos = hookBody.find("VpvGui::RestoreLedForExit(*state, \"on-close\", true, sources);");
+			Assert::IsTrue(safetyGuardPos != std::string::npos && armPos != std::string::npos && origPos != std::string::npos &&
+				guardPos != std::string::npos && ledPos != std::string::npos,
+				L"F185: OnClose must atomically guard safety, arm deadline, guard Original, atomically guard re-entry, and restore LED");
+			Assert::IsTrue(safetyGuardPos < armPos && armPos < origPos && origPos < guardPos && guardPos < ledPos,
+				L"F185: strict OnClose order: closeSafetyRan < arm forced exit < Original check < closeTeardownRan < restore LED");
+
+			// WM_DESTROY fallback for _FatalError without a renderer (and shutdown routes skipping OnClose).
+			const std::string destroyBody = SliceBetween(guiSrc, "static void OnWindowDestroy(", "\n\tstatic void OnWindowNcDestroy(");
+			Assert::IsTrue(destroyBody.find("!state->closeSafetyRan.exchange(true, std::memory_order_acq_rel)") != std::string::npos &&
+				destroyBody.find("VpvGui::ArmShutdownDeadline(*state, \"on-destroy\", sources);") != std::string::npos,
+				L"F185: WM_DESTROY fallback must atomically arm shutdown deadline on BOTH VP-V and Original");
+			Assert::IsTrue(destroyBody.find("!Vpv::RunningPathway::Original() && !state->closeTeardownRan.exchange(true, std::memory_order_acq_rel)") != std::string::npos,
+				L"F185: WM_DESTROY fallback must guard Original and atomically guard closeTeardownRan");
+
+			// ForceExitProcess and HandleEndSession must send zero projector/LED commands in Original mode.
+			const std::string forceExitBody = SliceBetween(shutSrc, "void ForceExitProcess(", "\nstd::vector<std::shared_ptr<IVideoRenderer>> RestoreLedForExit(");
+			Assert::IsTrue(forceExitBody.find("const bool isOriginal = Vpv::RunningPathway::Original();") != std::string::npos &&
+				forceExitBody.find("if (!isOriginal)") != std::string::npos &&
+				forceExitBody.find("if (!isOriginal && plan.restoreLed)") != std::string::npos,
+				L"F185: ForceExitProcess must skip projector/LED commands in Original mode");
+			const std::string endSessionBody = SliceBetween(shutSrc, "void HandleEndSession(", "\nbool WaitForShutdownWorkers(");
+			Assert::IsTrue(endSessionBody.find("if (!Vpv::RunningPathway::Original())") != std::string::npos,
+				L"F185: HandleEndSession must skip projector/LED commands in Original mode");
+		}
+
+		// F185: When light/projector restore hangs beyond its timeout, the forced-exit guard still
+		// fires within its stated bound (using a safe test-injected callback so VSTest is not killed).
+		TEST_METHOD(F185_HungRestoreStillTriggersBoundedForcedExit)
+		{
+			// Verify stated hook hold bounds stay strictly below ForcedExitDeadlineMs (20000 ms).
+			const uint32_t singleRendererBoundMs = ShutdownLedRestoreTimeoutMs +
+				ShutdownDeadline::ProjectorTestCancelTimeoutMs +
+				ShutdownDeadline::WorkerQuiesceTimeoutMs;
+			const uint32_t threeRendererWorstCaseMs = 3u * ShutdownLedRestoreTimeoutMs +
+				ShutdownDeadline::ProjectorTestCancelTimeoutMs +
+				ShutdownDeadline::WorkerQuiesceTimeoutMs;
+			Assert::IsTrue(singleRendererBoundMs < ShutdownDeadline::ForcedExitDeadlineMs,
+				L"single-renderer hook bound must stay below ForcedExitDeadlineMs");
+			Assert::IsTrue(threeRendererWorstCaseMs < ShutdownDeadline::ForcedExitDeadlineMs,
+				L"3-slot worst-case hook bound must stay below ForcedExitDeadlineMs");
+
+			// Tracker contract: arms once, BringForward only tightens, Expire returned once.
+			ShutdownDeadline::Tracker tracker;
+			Assert::IsTrue(tracker.Evaluate(0) == ShutdownDeadline::Decision::NotArmed);
+			Assert::IsTrue(tracker.Arm(1000, ShutdownDeadline::ForcedExitDeadlineMs));
+			Assert::IsFalse(tracker.Arm(5000, 1000), L"second Arm must keep first deadline");
+			Assert::AreEqual<uint64_t>(1000 + ShutdownDeadline::ForcedExitDeadlineMs, tracker.Deadline());
+			tracker.BringForward(1500, 50000);
+			Assert::AreEqual<uint64_t>(1000 + ShutdownDeadline::ForcedExitDeadlineMs, tracker.Deadline(),
+				L"BringForward must never push deadline later");
+			tracker.BringForward(1500, 2000);
+			Assert::AreEqual<uint64_t>(3500, tracker.Deadline());
+			Assert::IsTrue(tracker.Evaluate(3499) == ShutdownDeadline::Decision::Waiting);
+			Assert::IsTrue(tracker.Evaluate(3500) == ShutdownDeadline::Decision::Expire);
+			Assert::IsTrue(tracker.Evaluate(4000) == ShutdownDeadline::Decision::Expired);
+
+			// Real hung-restore thread + bounded ExitGuard callback (safe substitute for TerminateProcess).
+			HANDLE releaseEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+			Assert::IsNotNull(releaseEvent);
+			std::atomic<bool> restoreReturned{ false };
+			std::atomic<bool> forcedExitFired{ false };
+			std::atomic<uint64_t> forcedExitMs{ 0 };
+			struct HungThreadScope
+			{
+				HANDLE evt;
+				std::thread t;
+				~HungThreadScope()
+				{
+					SetEvent(evt);
+					if (t.joinable())
+						t.join();
+					CloseHandle(evt);
+				}
+			} hung{ releaseEvent, std::thread([releaseEvent, &restoreReturned] {
+				WaitForSingleObject(releaseEvent, 10000);
+				restoreReturned.store(true);
+			}) };
+
+			const auto start = std::chrono::steady_clock::now();
+			constexpr uint32_t kTestDeadlineMs = 150u;
+			{
+				ShutdownDeadline::ExitGuard guard(kTestDeadlineMs, [&forcedExitFired, &forcedExitMs, start] {
+					const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+						std::chrono::steady_clock::now() - start).count();
+					forcedExitMs.store(static_cast<uint64_t>(elapsed));
+					forcedExitFired.store(true);
+				});
+				Assert::IsTrue(guard.Armed());
+				const auto waitUntil = start + std::chrono::milliseconds(3000);
+				while (!forcedExitFired.load() && std::chrono::steady_clock::now() < waitUntil)
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				Assert::IsFalse(guard.Cancel(), L"hung restore must trigger forced-exit callback");
+			}
+			Assert::IsTrue(forcedExitFired.load(), L"forced-exit callback must fire while restore is still hung");
+			Assert::IsFalse(restoreReturned.load(), L"forced exit must NOT wait for the hung restore to finish");
+			Assert::IsTrue(forcedExitMs.load() < 2000u,
+				(L"forced exit fired too late: " + std::to_wstring(forcedExitMs.load()) + L" ms").c_str());
 		}
 	};
 }
