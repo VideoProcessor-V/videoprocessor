@@ -70,43 +70,6 @@ namespace
 			static_cast<VpvHostAccess::RendererState*>(ptr)->m_ingressClassifiedBeforeRate = false;
 	}
 
-	struct HookFaultState
-	{
-		std::atomic<uint64_t> count{ 0 };
-		std::atomic<bool> fallbackRaised{ false };
-	};
-
-	void RecordHookFaultNoAlloc(
-		HookFaultState& st,
-		const char* hookName,
-		const char* fallbackId,
-		const char* fallbackReason,
-		const char* what,
-		VpvHostAccess::ImplState* impl) noexcept
-	{
-		const uint64_t n = st.count.fetch_add(1u, std::memory_order_relaxed) + 1u;
-		if (n == 1u)
-		{
-			try
-			{
-				DebugLog::Log("VP-V hook %s caught exception (count=1; further faults counted): %s",
-					hookName, what ? what : "unknown");
-			}
-			catch (...) {}
-		}
-		if (n >= 2u && impl && !st.fallbackRaised.exchange(true, std::memory_order_acq_rel))
-		{
-			try
-			{
-				impl->EngageFallback(fallbackId, fallbackReason);
-			}
-			catch (...)
-			{
-				st.fallbackRaised.store(false, std::memory_order_release);
-			}
-		}
-	}
-
 
 	struct NativeRgbEarlyUploadJob
 	{
@@ -1091,7 +1054,6 @@ void VpvHostAccess::OnConvertedPublished(
 	const void* statePtr,
 	uint64_t sequence)
 {
-	static HookFaultState s_onConvertedPublishedFault;
 	std::shared_ptr<ImplState> sHold;
 	ImplState* s = nullptr;
 	LibplaceboVideoRenderer::QueuedFrame analysed;
@@ -1217,13 +1179,25 @@ void VpvHostAccess::OnConvertedPublished(
 	}
 	catch (const std::exception& e)
 	{
-		RecordHookFaultNoAlloc(s_onConvertedPublishedFault, "OnConvertedPublished",
-			"host hook fault", "OnConvertedPublished repeated exception; frame stays queued", e.what(), s);
+		VpvHostInternal::RecordRendererHookFaultNoAlloc(
+			&r,
+			RendererState::HookFaultSlot::OnConvertedPublished,
+			"OnConvertedPublished",
+			"host hook fault",
+			"OnConvertedPublished repeated exception; frame stays queued",
+			e.what(),
+			s);
 	}
 	catch (...)
 	{
-		RecordHookFaultNoAlloc(s_onConvertedPublishedFault, "OnConvertedPublished",
-			"host hook fault", "OnConvertedPublished repeated exception; frame stays queued", "unknown", s);
+		VpvHostInternal::RecordRendererHookFaultNoAlloc(
+			&r,
+			RendererState::HookFaultSlot::OnConvertedPublished,
+			"OnConvertedPublished",
+			"host hook fault",
+			"OnConvertedPublished repeated exception; frame stays queued",
+			"unknown",
+			s);
 	}
 }
 
@@ -1234,7 +1208,6 @@ void VpvHostAccess::OnConvertedPublished(
 // VPV-GATED
 void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 {
-	static HookFaultState s_collectPreviewFault;
 	RendererState* rsPtr = nullptr;
 	ImplState* s = nullptr;
 	bool committed = false;
@@ -1453,13 +1426,25 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 	}
 	catch (const std::exception& e)
 	{
-		RecordHookFaultNoAlloc(s_collectPreviewFault, "CollectPreviewAhead",
-			"host hook fault", "CollectPreviewAhead repeated exception; skipping preview ahead", e.what(), s);
+		VpvHostInternal::RecordRendererHookFaultNoAlloc(
+			&r,
+			RendererState::HookFaultSlot::CollectPreviewAhead,
+			"CollectPreviewAhead",
+			"host hook fault",
+			"CollectPreviewAhead repeated exception; skipping preview ahead",
+			e.what(),
+			s);
 	}
 	catch (...)
 	{
-		RecordHookFaultNoAlloc(s_collectPreviewFault, "CollectPreviewAhead",
-			"host hook fault", "CollectPreviewAhead repeated exception; skipping preview ahead", "unknown", s);
+		VpvHostInternal::RecordRendererHookFaultNoAlloc(
+			&r,
+			RendererState::HookFaultSlot::CollectPreviewAhead,
+			"CollectPreviewAhead",
+			"host hook fault",
+			"CollectPreviewAhead repeated exception; skipping preview ahead",
+			"unknown",
+			s);
 	}
 }
 
@@ -1481,7 +1466,6 @@ namespace VpvHostInternal
 // VPV-GATED
 void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 {
-	static HookFaultState s_runPreviewWalksFault;
 	ImplState* s = nullptr;
 	try
 	{
@@ -1579,13 +1563,25 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 	}
 	catch (const std::exception& e)
 	{
-		RecordHookFaultNoAlloc(s_runPreviewWalksFault, "RunPreviewAheadWalks",
-			"host hook fault", "RunPreviewAheadWalks repeated exception; skipping preview walks", e.what(), s);
+		VpvHostInternal::RecordRendererHookFaultNoAlloc(
+			&r,
+			RendererState::HookFaultSlot::RunPreviewAheadWalks,
+			"RunPreviewAheadWalks",
+			"host hook fault",
+			"RunPreviewAheadWalks repeated exception; skipping preview walks",
+			e.what(),
+			s);
 	}
 	catch (...)
 	{
-		RecordHookFaultNoAlloc(s_runPreviewWalksFault, "RunPreviewAheadWalks",
-			"host hook fault", "RunPreviewAheadWalks repeated exception; skipping preview walks", "unknown", s);
+		VpvHostInternal::RecordRendererHookFaultNoAlloc(
+			&r,
+			RendererState::HookFaultSlot::RunPreviewAheadWalks,
+			"RunPreviewAheadWalks",
+			"host hook fault",
+			"RunPreviewAheadWalks repeated exception; skipping preview walks",
+			"unknown",
+			s);
 	}
 }
 

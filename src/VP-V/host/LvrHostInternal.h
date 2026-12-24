@@ -117,6 +117,79 @@
 namespace VpvHostInternal
 {
 	// =====================================================================
+	// 0. Per-Renderer Host Hook Fault Recording (F63, Any Thread, No-Throw)
+	// =====================================================================
+
+	inline void RecordHookFaultNoAlloc(
+		VpvHostAccess::RendererState::HookFaultState& st,
+		const char* hookName,
+		const char* fallbackId,
+		const char* fallbackReason,
+		const char* what,
+		VpvHostAccess::ImplState* impl) noexcept
+	{
+		const uint64_t n = st.count.fetch_add(1u, std::memory_order_relaxed) + 1u;
+		if (n == 1u)
+		{
+			try
+			{
+				DebugLog::Log("VP-V hook %s caught exception (count=1; further faults counted): %s",
+					hookName, what ? what : "unknown");
+			}
+			catch (...) {}
+		}
+		if (n >= 2u && impl && !st.fallbackRaised.exchange(true, std::memory_order_acq_rel))
+		{
+			try
+			{
+				impl->EngageFallback(fallbackId, fallbackReason);
+			}
+			catch (...)
+			{
+				// Keep fallbackRaised latched to prevent unbounded OOM retry allocations.
+			}
+		}
+	}
+
+	inline void RecordRendererHookFaultNoAlloc(
+		const LibplaceboVideoRenderer* r,
+		VpvHostAccess::RendererState::HookFaultSlot slot,
+		const char* hookName,
+		const char* fallbackId,
+		const char* fallbackReason,
+		const char* what,
+		VpvHostAccess::ImplState* implOverride = nullptr) noexcept
+	{
+		VpvHostAccess::RendererState* rs = nullptr;
+		if (r)
+		{
+			try { rs = VpvHostStore::FindRenderer(r); } catch (...) { rs = nullptr; }
+		}
+		if (!rs)
+		{
+			try
+			{
+				DebugLog::Log("VP-V hook %s caught exception (no renderer state): %s",
+					hookName, what ? what : "unknown");
+			}
+			catch (...) {}
+			return;
+		}
+		VpvHostAccess::ImplState* impl = implOverride;
+		if (!impl)
+		{
+			try { impl = rs->FindImpl(); } catch (...) { impl = nullptr; }
+		}
+		RecordHookFaultNoAlloc(
+			rs->m_hookFaults[static_cast<size_t>(slot)],
+			hookName,
+			fallbackId,
+			fallbackReason,
+			what,
+			impl);
+	}
+
+	// =====================================================================
 	// 1. Clock, Format & Alignment Helpers (Any Thread, Lock-Free)
 	// =====================================================================
 

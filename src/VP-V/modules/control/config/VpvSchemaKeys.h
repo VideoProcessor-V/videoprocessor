@@ -446,7 +446,7 @@ namespace ProfileSchemaHooks
 	{
 		if (section != "vpv") return false;
 		static const char* const vpvKeys[] = { "pipeline_original_pathway", "pipeline_order",
-			"pipeline_slots_off", "calibration_lut_stage", "pipeline_entrance_once", "output_segments_merged", "frame_analysis_store", "resync_event", "entrance_gpu_drain",
+			"pipeline_slots_off", "calibration_lut_stage", "pipeline_entrance_once", "output_segments_merged", "resync_event", "entrance_gpu_drain",
 				"dither_need", "hdr_inference" };
 		bool known = false;
 		for (const char* candidate : vpvKeys) known = known || key == candidate;
@@ -466,7 +466,7 @@ namespace ProfileSchemaHooks
 		if (const auto* vpvValues = config.GetSectionValues("vpv"))
 			for (const auto& value : *vpvValues)
 			{
-				if (!IsKnownGlobalKey("vpv", value.first))
+				if (!IsKnownGlobalKey("vpv", value.first) && !RetiredSettings::FindVpvKey(value.first))
 				{
 					error = "[vpv] unknown key '" + value.first + "'";
 					return false;

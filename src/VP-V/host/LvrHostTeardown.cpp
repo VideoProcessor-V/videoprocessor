@@ -74,26 +74,6 @@ namespace
 		}
 		catch (...) {}
 	}
-
-	void RecordGpuReleasedFaultNoAlloc(const char* what, VpvHostAccess::ImplState* impl) noexcept
-	{
-		static std::atomic<uint64_t> s_count{ 0 };
-		static std::atomic<bool> s_fallbackRaised{ false };
-		const uint64_t n = s_count.fetch_add(1u, std::memory_order_relaxed) + 1u;
-		if (n == 1u)
-			LogTeardownException("OnGpuReleased", what);
-		if (n >= 2u && impl && !s_fallbackRaised.exchange(true, std::memory_order_acq_rel))
-		{
-			try
-			{
-				impl->EngageFallback("host hook fault", "OnGpuReleased repeated exception during teardown");
-			}
-			catch (...)
-			{
-				s_fallbackRaised.store(false, std::memory_order_release);
-			}
-		}
-	}
 }
 
 void VpvDrainEarlyUploadWorker(const VpvHostAccess::ImplState* target) noexcept;
@@ -503,6 +483,8 @@ namespace VpvHostTeardown
 					VpvHostStore::DestroyImpl(rs->m_boundImpl);
 					rs->m_boundImpl = nullptr;
 				}
+				if (rs)
+					rs->ResetHookFaults();
 				return;
 			}
 
@@ -535,6 +517,8 @@ namespace VpvHostTeardown
 				}
 				if (void* const remainingImpl = RendererState::BillImplPtr(*ctx.renderer))
 					VpvHostAccess::OnGpuReleased(remainingImpl);
+				if (rs)
+					rs->ResetHookFaults();
 				VpvHostStore::DestroyRenderer(ctx.renderer);
 			}
 		}
@@ -661,11 +645,25 @@ void VpvHostAccess::OnGpuReleased(void* h)
 	}
 	catch (const std::exception& e)
 	{
-		RecordGpuReleasedFaultNoAlloc(e.what(), s);
+		VpvHostInternal::RecordRendererHookFaultNoAlloc(
+			s ? s->ownerRenderer : nullptr,
+			RendererState::HookFaultSlot::OnGpuReleased,
+			"OnGpuReleased",
+			"host hook fault",
+			"OnGpuReleased repeated exception during teardown",
+			e.what(),
+			s);
 	}
 	catch (...)
 	{
-		RecordGpuReleasedFaultNoAlloc("unknown", s);
+		VpvHostInternal::RecordRendererHookFaultNoAlloc(
+			s ? s->ownerRenderer : nullptr,
+			RendererState::HookFaultSlot::OnGpuReleased,
+			"OnGpuReleased",
+			"host hook fault",
+			"OnGpuReleased repeated exception during teardown",
+			"unknown",
+			s);
 	}
 }
 

@@ -1611,6 +1611,34 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	Hdr10PlusMetadata m_pendingHdr10Plus;
 	// Narrow test-only cadence-repeat injection counter (default 0; reset on flush/teardown).
 	std::atomic<uint32_t> m_testInjectCadenceRepeats{ 0 };
+	// Per-renderer hook fault counters & latched fallback flags (F63; reset on teardown/destroy).
+	enum class HookFaultSlot : size_t
+	{
+		OnFrameDequeued = 0,
+		TryPresentCalibrationPattern,
+		WaitForDequeueLocked,
+		OnConvertedPublished,
+		CollectPreviewAhead,
+		RunPreviewAheadWalks,
+		OnGpuReleased,
+		Count
+	};
+	struct HookFaultState
+	{
+		std::atomic<uint64_t> count{ 0 };
+		std::atomic<bool> fallbackRaised{ false };
+		void Reset() noexcept
+		{
+			count.store(0u, std::memory_order_relaxed);
+			fallbackRaised.store(false, std::memory_order_relaxed);
+		}
+	};
+	HookFaultState m_hookFaults[static_cast<size_t>(HookFaultSlot::Count)];
+	void ResetHookFaults() noexcept
+	{
+		for (HookFaultState& st : m_hookFaults)
+			st.Reset();
+	}
 	// Consolidated per-generation queue/flight state (13 fields: frameMeta, backlogRun, 4 in-flight guards,
 	// pendingLowLatencyDrop, pendingDequeuedStateTransition, startupSlackOverrideCount, and 4 postRenderBacklog*
 	// fields coherently locked under r.m_queueMutex). Declared strictly before m_ingressBinding.
