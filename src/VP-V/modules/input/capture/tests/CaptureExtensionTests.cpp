@@ -673,5 +673,46 @@ namespace VideoProcessorTest
 			Assert::AreEqual<uint32_t>(0u, HostTeardownStageReasonMask(static_cast<TeardownStage>(99)),
 				L"unknown TeardownStage must return zero reason mask");
 		}
+
+		// Team 6 L1-1: GpuReleased must reach both the primary HostSlots entry AND a distinct OverflowTable host
+		// (pre-fix early return skipped overflow->ReleaseGpu()), while SettingsApplied still returns early.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DeviceReleaseReachesBothViewAndDistinctOverflow)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DeviceReleaseReachesBothViewAndDistinctOverflow)
+		{
+			LifecycleHubScope hub;
+			int fillerKeys[16]{};
+			Counts fillerCounts[16]{};
+			std::vector<std::unique_ptr<Vpv::Capture::HostBinding>> fillers;
+			fillers.reserve(16);
+			for (int i = 0; i < 16; ++i)
+				fillers.emplace_back(new Vpv::Capture::HostBinding(&fillerKeys[i],
+					std::unique_ptr<Vpv::Capture::ICaptureHost>(new FakeHost(fillerCounts[i], false))));
+
+			int target = 0;
+			Counts overflowCounts;
+			std::unique_ptr<Vpv::Capture::HostBinding> overflowBind(new Vpv::Capture::HostBinding(&target,
+				std::unique_ptr<Vpv::Capture::ICaptureHost>(new FakeHost(overflowCounts, false))));
+			Assert::IsFalse(overflowBind->Registered(), L"precondition: 17th host goes to OverflowTable");
+
+			// Free one primary slot and register a distinct primary view for the same host key so BOTH tables hold distinct views.
+			fillers[0].reset();
+			Counts viewCounts;
+			std::unique_ptr<Vpv::Capture::HostBinding> viewBind(new Vpv::Capture::HostBinding(&target,
+				std::unique_ptr<Vpv::Capture::ICaptureHost>(new FakeHost(viewCounts, false))));
+			Assert::IsTrue(viewBind->Registered(), L"precondition: primary view registered in HostSlots");
+
+			RE::NotifyLifecycle(RE::Lifecycle::GpuReleased, &target);
+			Assert::AreEqual(1, viewCounts.release, L"primary HostSlots view must receive GpuReleased");
+			Assert::AreEqual(1, overflowCounts.release, L"distinct OverflowTable host must also receive GpuReleased");
+
+			// Negative control: SettingsApplied still returns early after primary view and does not touch overflow.
+			RE::NotifyLifecycle(RE::Lifecycle::SettingsApplied, &target);
+			Assert::AreEqual(1, viewCounts.settings, L"primary view receives SettingsApplied");
+			Assert::AreEqual(0, overflowCounts.settings, L"negative control: SettingsApplied must not fan out to overflow");
+			Assert::AreEqual(1, viewCounts.release);
+			Assert::AreEqual(1, overflowCounts.release);
+		}
 	};
 }

@@ -11919,6 +11919,10 @@ namespace Tests
 			const double windowStart = 2.5, windowEnd = 3.5;
 			// One tick per source frame; each asks again for 0.6 of a source period, so any draw in the window may take one.
 			const auto pollFor = std::chrono::microseconds(static_cast<int64_t>(0.6e6 / sourceHz));
+			struct ScopedA1EnhancedLoggingReset
+			{
+				~ScopedA1EnhancedLoggingReset() { A1SetRendererEnhancedLogging(false); }
+			} enhancedLoggingResetGuard;
 			bool enhancedSet = false;
 			plan.tick = [&](IVideoRenderer& renderer, double t)
 			{
@@ -11943,7 +11947,6 @@ namespace Tests
 			// Run at least 8.0 s so Bill's 5.0 s Monitoring telemetry interval flushes Alpha source upload
 			// diagnostic even after ~1.1 s cold GPU unpack shader compilation on r210 ingest on.
 			run.r = Run(e, "standard", (std::max)(windowEnd + 1.0, 8.0), true, extra, false, &plan);
-			A1SetRendererEnhancedLogging(false);
 			std::set<unsigned long long> seen;
 			const std::string reusedKey = "reused_outputs=";
 			for (const std::string& line : run.r.log)

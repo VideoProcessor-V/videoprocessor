@@ -499,6 +499,12 @@ namespace VideoProcessorTest
 			Assert::IsTrue(text.find("upload pending 2") != std::string::npos);
 			Assert::IsTrue(text.find("full range 1") != std::string::npos);
 			Assert::IsTrue(text.find("last: full range") != std::string::npos);
+			Ring::Stats okRing;
+			Assert::IsFalse(Vpv::TapSource::Status(c, okRing).empty(), L"engaged while current frame fell back");
+			c.Count(Tap::None);
+			Assert::IsTrue(c.Current() == Tap::None);
+			Assert::IsTrue(Vpv::TapSource::Status(c, okRing).empty(), L"released once GPU tap recovers");
+			Assert::IsTrue(Vpv::TapSource::Describe(c).find("gpu 2, cpu 3") != std::string::npos, L"cumulative dump counts preserved");
 		}
 	};
 

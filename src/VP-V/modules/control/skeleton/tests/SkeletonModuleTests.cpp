@@ -31,6 +31,7 @@
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/core/AnalysisLaneInternal.h>
 #include <VP-V/modules/control/skeleton/SkeletonModule.h>
+#include <VP-V/modules/control/skeleton/SlotBudgetFeed.h>
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
 #include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternProducer.h>
 #include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
@@ -3892,6 +3893,117 @@ namespace SkeletonModuleTestsNs
 				line2.find(", max ") != std::string::npos &&
 				line2.find(", last ") != std::string::npos,
 				L"status line after gap 2 must retain mean/max/last rebuild timing fields");
+		}
+
+		// U7 DriftDrop + Ahead/Render Interleaving Regression + Anti-Masking Negative Control:
+		// 1) Interleaved ahead + render SceneFactsOf across a 2-frame DriftDrop gap (19, 20 dropped -> 18 -> 21)
+		//    must produce ZERO ComputeOnce "U7" duplicates.
+		// 2) Anti-masking negative control: calling ClassifyEvents twice for the same (frame, variant) MUST
+		//    still be caught by ComputeOnce as a U7 duplicate (both contiguous span=0 and non-contiguous span=3).
+		BEGIN_TEST_METHOD_ATTRIBUTE(U7DriftDropAheadAndRender_ZeroComputeOnceDuplicatesAndAntiMaskingControl)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(U7DriftDropAheadAndRender_ZeroComputeOnceDuplicatesAndAntiMaskingControl)
+		{
+			struct ComputeOnceGuard {
+				bool prev = false;
+				ComputeOnceGuard() : prev(::ComputeOnce::Enabled()) {
+					::ComputeOnce::SetEnabled(true);
+					::ComputeOnce::Global().Reset();
+				}
+				~ComputeOnceGuard() {
+					::ComputeOnce::Global().Reset();
+					::ComputeOnce::SetEnabled(prev);
+				}
+			} coGuard;
+
+			auto CountU7Dups = []() -> uint64_t {
+				uint64_t dups = 0;
+				for (const auto& r : ::ComputeOnce::Global().Rows())
+					if (r.unit == "U7")
+						dups += r.dupFrames;
+				return dups;
+			};
+
+			Rig rig(Lane("on"), 40);
+			ShapeASlowFade(rig);
+			FeedAheadWindow(rig, 4u);
+			rig.ResyncApply("on");
+			rig.Life(RE::Lifecycle::GpuCreated);
+
+			int64_t nextIngress = 1;
+			auto EnsureDeliveredThrough = [&](int64_t upTo) {
+				while (nextIngress <= upTo)
+				{
+					rig.Ingress(nextIngress);
+					rig.Deliver(static_cast<uint64_t>(nextIngress));
+					++nextIngress;
+				}
+			};
+
+			for (int64_t s = 1; s <= 18; ++s)
+			{
+				EnsureDeliveredThrough(s + 4);
+				rig.Begin(s);
+				PresentFacts(rig, s);
+				Vpv::Skeleton::SceneFacts f;
+				if (s >= 2)
+					Assert::IsTrue(rig.sk.SceneFactsOf(rig.Host(), static_cast<uint64_t>(s), f));
+				if (s >= 12)
+				{
+					Vpv::Skeleton::SceneFacts fa;
+					(void)rig.sk.SceneFactsOf(rig.Host(), static_cast<uint64_t>(s + 3), fa);
+				}
+				rig.After(s);
+			}
+			// DriftDrop: frames 19 & 20 dropped before render reaches them; render jumps straight from 18 to 21..25.
+			{
+				RE::QueueFacts d;
+				d.host = rig.Host();
+				d.kind = RE::QueueEvent::Drop;
+				d.seq = 20;
+				d.frames = 2;
+				d.cause = 1;
+				rig.sk.OnQueue(d);
+			}
+			for (int64_t s = 21; s <= 25; ++s)
+			{
+				EnsureDeliveredThrough(s + 4);
+				rig.Begin(s);
+				PresentFacts(rig, s);
+				Vpv::Skeleton::SceneFacts f;
+				Assert::IsTrue(rig.sk.SceneFactsOf(rig.Host(), static_cast<uint64_t>(s), f));
+				Vpv::Skeleton::SceneFacts fAgain;
+				Assert::IsTrue(rig.sk.SceneFactsOf(rig.Host(), static_cast<uint64_t>(s), fAgain));
+				rig.After(s);
+			}
+
+			Assert::AreEqual(uint64_t(0), CountU7Dups(),
+				L"U7 DriftDrop + ahead/render interleaving must produce ZERO ComputeOnce U7 duplicates");
+
+			// Anti-masking negative control 1: contiguous duplicate on same FrameScope MUST be caught.
+			VpUnit::SourceStats::Record ra{}, rb{};
+			ra.gridFound = 0; ra.mean = 4000; ra.p01 = 1000; ra.p99 = 8000; ra.pixelCount = 1024;
+			rb.gridFound = 0; rb.mean = 4200; rb.p01 = 1100; rb.p99 = 8200; rb.pixelCount = 1024;
+			{
+				const ::ComputeOnce::FrameScope sc(999, "scene", 0);
+				(void)VpUnit::CutFadeJudge::ClassifyEvents(ra, rb, false, false);
+				Assert::AreEqual(uint64_t(0), CountU7Dups(), L"single U7 call on frame 999 has 0 dups");
+				(void)VpUnit::CutFadeJudge::ClassifyEvents(ra, rb, false, false);
+				Assert::AreEqual(uint64_t(1), CountU7Dups(), L"anti-masking control: duplicate contiguous U7 call MUST register dup");
+			}
+
+			// Anti-masking negative control 2: distinct non-contiguous span (3) does not collide with contiguous (0),
+			// but repeating the SAME non-contiguous span (3) on the same frame STILL registers a duplicate.
+			::ComputeOnce::Global().Reset();
+			{
+				const ::ComputeOnce::FrameScope sc(998, "scene", 3);
+				(void)VpUnit::CutFadeJudge::ClassifyEvents(ra, rb, false, false, nullptr, 0);
+				(void)VpUnit::CutFadeJudge::ClassifyEvents(ra, rb, false, false, nullptr, 3);
+				Assert::AreEqual(uint64_t(0), CountU7Dups(), L"distinct contiguous (span=0) and non-contiguous (span=3) pairs do not collide");
+				(void)VpUnit::CutFadeJudge::ClassifyEvents(ra, rb, false, false, nullptr, 3);
+				Assert::AreEqual(uint64_t(1), CountU7Dups(), L"anti-masking control: duplicate non-contiguous span=3 U7 call MUST register dup");
+			}
 		}
 
 		// W23-Phase4 D6: A provisional cut verdict withdrawn on confirmation by the fade-in-from-black veto
@@ -7993,6 +8105,70 @@ namespace SkeletonModuleTestsNs
 				Assert::IsTrue(p1Rig.p1MemoA.ActiveAheadDemands().empty(),
 					L"P1CpuFill (hostA): NoteP1CpuDemand(false) must clear ActiveAheadDemands()");
 			}
+		}
+
+		// Conservation-of-Time + SchedulerContract R8:
+		// 1) SlotBudgetFeed::OnAfterPresent deducts same-frame preSpentMs (e.g. OnPostSubmitGap) from the spare slot
+		//    budget while keeping RenderBudget EWMA purely render-only (negative control: preSpentMs == 0.0 yields full budget).
+		// 2) RenderAhead::Presenter::spareBacklogDrain and RE::DrawJob::backlogDrain default false and accept explicit assignment.
+		BEGIN_TEST_METHOD_ATTRIBUTE(SlotBudgetFeedDeductsPreSpentMsAndPreservesPureRenderEwma)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SlotBudgetFeedDeductsPreSpentMsAndPreservesPureRenderEwma)
+		{
+			constexpr double kRateHz = 24.0;
+			constexpr double kPeriodMs = 1000.0 / kRateHz;
+			constexpr double kRenderMs = 10.0;
+			constexpr double kPreSpentMs = 8.0;
+			const double expectedFullBudget = kPeriodMs - kRenderMs - (kPeriodMs * 0.1);
+			const double expectedDeductedBudget = expectedFullBudget - kPreSpentMs;
+
+			// Protected path: preSpentMs = 8.0 deducted from spare budget, RenderBudget EWMA stays purely 10.0 ms.
+			Vpv::Skeleton::SlotBudgetFeed feed;
+			VpSkeleton::SpareHost host;
+			RenderAhead::Presenter presenter;
+			Vpv::Skeleton::SlotPresentFacts facts;
+			facts.sourceSequence = 1;
+			facts.trigger = VpSkeleton::SpareTrigger::PostPresentNoExtras;
+			facts.rendered = true;
+			facts.renderMs = kRenderMs;
+			facts.captureRateHz = kRateHz;
+			facts.preSpentMs = kPreSpentMs;
+			feed.OnAfterPresent(host, facts, &presenter);
+			Assert::AreEqual(expectedDeductedBudget, feed.Budget().budgetMs, 1e-6,
+				L"SlotBudgetFeed must deduct same-frame preSpentMs from spare budget");
+			Assert::AreEqual(kRenderMs, feed.RenderBudgetUnit().RenderMs(), 1e-9,
+				L"RenderBudget EWMA must remain purely render-only (uninflated by preSpentMs)");
+
+			// Clamp floor check: preSpentMs exceeding available budget clamps cleanly to 0.0 (never negative).
+			facts.sourceSequence = 2;
+			facts.preSpentMs = kPeriodMs;
+			feed.OnAfterPresent(host, facts, &presenter);
+			Assert::AreEqual(0.0, feed.Budget().budgetMs, 1e-9, L"excess preSpentMs clamps spare budget to 0.0");
+
+			// Same-input negative control: preSpentMs == 0.0 yields the exact un-deducted RenderBudget::BudgetMs.
+			Vpv::Skeleton::SlotBudgetFeed negFeed;
+			VpSkeleton::SpareHost negHost;
+			RenderAhead::Presenter negPresenter;
+			Vpv::Skeleton::SlotPresentFacts negFacts = facts;
+			negFacts.sourceSequence = 1;
+			negFacts.preSpentMs = 0.0;
+			negFeed.OnAfterPresent(negHost, negFacts, &negPresenter);
+			Assert::AreEqual(expectedFullBudget, negFeed.Budget().budgetMs, 1e-6,
+				L"negative control: preSpentMs == 0.0 grants full RenderBudget::BudgetMs");
+			Assert::AreEqual(kPreSpentMs, negFeed.Budget().budgetMs - expectedDeductedBudget, 1e-6);
+
+			// Presenter/DrawJob R8 backlogDrain field default and explicit assignment contract.
+			Assert::IsFalse(presenter.spareBacklogDrain,
+				L"spareBacklogDrain defaults false");
+			presenter.spareBacklogDrain = true;
+			Assert::IsTrue(presenter.spareBacklogDrain);
+			RE::DrawJob defaultJob;
+			Assert::IsFalse(defaultJob.backlogDrain, L"DrawJob::backlogDrain defaults false");
+			RE::DrawJob drainJob;
+			drainJob.rendered = true;
+			drainJob.backlogDrain = true;
+			Assert::IsTrue(drainJob.backlogDrain);
 		}
 	};
 }

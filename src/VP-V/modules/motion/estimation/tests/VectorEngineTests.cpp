@@ -1214,5 +1214,40 @@ namespace VectorEngineTest
 			Assert::IsTrue(engine.FieldOf(11, vf) && vf.pairFrom == 10 && vf.pairTo == 11,
 				L"refreshed post-invalidation epoch records (10, 11) cleanly for downstream consumers");
 		}
+
+		// Diagnostic visibility (Rule 4): VectorEngine::LastFlowMissReason() reports the exact cause of a FlowOf miss
+		// ("no-prod", "ll-no-vec") instead of collapsing every miss to an opaque boolean, while IVectorEngine's base
+		// default returns "no-flow" for test mocks.
+		TEST_METHOD(FlowOfReportsExactDiagnosticMissReasons)
+		{
+			VpMotion::VectorEngine engine;
+			VpMotion::FlowView view{};
+
+			// 1. No producer running -> FlowOf returns false and LastFlowMissReason() == "no-prod".
+			Assert::IsFalse(engine.FlowOf(5, view));
+			Assert::AreEqual(std::string("no-prod"), engine.LastFlowMissReason());
+
+			// 2. Low-latency no-vectors gate -> FlowOf returns false and LastFlowMissReason() == "ll-no-vec".
+			engine.motionLowLatencyNoVectors = true;
+			Assert::IsFalse(engine.FlowOf(5, view));
+			Assert::AreEqual(std::string("ll-no-vec"), engine.LastFlowMissReason());
+
+			// 3. Same-input negative control: minimal IVectorEngine mock without override returns default "no-flow".
+			struct MinimalEngine final : VpMotion::IVectorEngine
+			{
+				uint64_t LatestVerifiedFieldSeq() const override { return 0; }
+				uint64_t FieldEra() const override { return 0; }
+				bool FieldOf(uint64_t, VpMotion::VerifiedField&) const override { return false; }
+				float FieldScale() const override { return 1.0f; }
+				bool GlobalFromEngine() const override { return false; }
+				bool EngineGlobal(uint64_t, VpMotion::GlobalVec&) const override { return false; }
+				bool PairSpansSlip(uint64_t, uint64_t) const override { return false; }
+				bool FlowIsCpuResident() const override { return false; }
+				bool FlowOf(uint64_t, VpMotion::FlowView&) const override { return false; }
+				void SetPreEstimateHook(VpMotion::IPreEstimateHook*) override {}
+			} mock;
+			Assert::IsFalse(mock.FlowOf(5, view));
+			Assert::AreEqual(std::string("no-flow"), mock.LastFlowMissReason());
+		}
 	};
 }

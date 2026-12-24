@@ -1200,6 +1200,7 @@ namespace VideoProcessorTest
 			// render adapter is known no device is made (visible "unavailable": the CPU reference refines); then the device is made on
 			// THAT adapter (matched by LUID; here the WARP one). D7: the production path reads no test environment variable, so
 			// VP_TEST_ADAPTER naming another adapter changes nothing.
+			GpuRig g;
 			struct TestAdapterEnv
 			{
 				std::string saved;
@@ -1219,7 +1220,6 @@ namespace VideoProcessorTest
 				~TestAdapterEnv() { _putenv_s("VP_TEST_ADAPTER", had ? saved.c_str() : ""); }
 			} testAdapterEnv;
 
-			GpuRig g;
 			CameraLinkTest::Rig rig;
 			CameraLink::CameraRecordPool pool(32);
 			CameraLink::FitCounters c;

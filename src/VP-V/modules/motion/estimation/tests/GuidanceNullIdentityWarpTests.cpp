@@ -197,11 +197,17 @@ namespace VideoProcessorTest
 			pl_gpu gpu = fixture.Gpu();
 			constexpr int kBarH = 48;   // 2.39:1-style bars: [0, 48) and [208, 256), 6 of 16 block rows (37.5%)
 			constexpr int kPanX = 4;    // exact 2-px half-res pan, within camera_window (6 px) of (0, 0)
+			// Owner Option A (2026-12-23): letterbox bars carry realistic 1-LSB static 2D dither ({0, 256, 512} in 16-bit =
+			// <= 2.0 8-bit codes, strictly below PictureRect::barCodes = 4.0 for auto-detection) so unguarded STILL_ZERO
+			// (which now requires 2D contrast to reject flat panning picture interiors) genuinely requires pictureArea clipping.
+			auto barCode = [](int x, int y) -> uint16_t {
+				return static_cast<uint16_t>(((x & 1) ? 256u : 0u) + ((y & 1) ? 256u : 0u));
+			};
 			const DejudderFrame fa = MakeDejudderFrame(kW, kH,
-				[kBarH](int x, int y) -> uint16_t { return (y < kBarH || y >= kH - kBarH) ? uint16_t(0) : DejudderTexture(x, y); },
+				[kBarH, barCode](int x, int y) -> uint16_t { return (y < kBarH || y >= kH - kBarH) ? barCode(x, y) : DejudderTexture(x, y); },
 				[kBarH](int x, int y, int c) -> uint16_t { return (y < kBarH || y >= kH - kBarH) ? uint16_t(32768) : DejudderTexture(x * 2, y, 7 + c); });
 			const DejudderFrame fb = MakeDejudderFrame(kW, kH,
-				[kBarH, kPanX](int x, int y) -> uint16_t { return (y < kBarH || y >= kH - kBarH) ? uint16_t(0) : DejudderTexture(x - kPanX, y); },
+				[kBarH, kPanX, barCode](int x, int y) -> uint16_t { return (y < kBarH || y >= kH - kBarH) ? barCode(x, y) : DejudderTexture(x - kPanX, y); },
 				[kBarH, kPanX](int x, int y, int c) -> uint16_t { return (y < kBarH || y >= kH - kBarH) ? uint16_t(32768) : DejudderTexture((x - kPanX / 2) * 2, y, 7 + c); });
 			DejudderGpuPlanes a, b;
 			UploadDejudderFrame(gpu, fa, a);

@@ -27,6 +27,7 @@
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/input/signal/ResyncShadow.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuJobs.h>
+#include <VP-V/core/FallbackStatus.h>
 #include <DebugLog.h>
 
 #include <algorithm>
@@ -5742,6 +5743,270 @@ namespace AnalysisLaneTestsNs
 				L"every frame must be computed exactly once");
 		}
 
+		// Regression for worker-vs-live duplicate race (Windows B, C, E):
+		// - Window B: worker ran Begin(seq), then a read stamp bumps before ComputeCpuOwnerForm -> must not re-run RunCpuLive.
+		// - Window C: worker ran Begin(seq), then RunJob abandons on !LaneContinue -> ComputeCpuOwnerForm must not re-run RunCpuLive.
+		// - Window E: ComputeCpuOwnerForm succeeds when !storedInCarried (e.g. before first render seq) -> PrepareJob must not re-run Begin(seq).
+		BEGIN_TEST_METHOD_ATTRIBUTE(BeginOwnerFormOrTakeOverNeverDuplicatesAfterWorkerBeginOrUncachedOwnerForm)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BeginOwnerFormOrTakeOverNeverDuplicatesAfterWorkerBeginOrUncachedOwnerForm)
+		{
+			struct TwoChunkP1Producer : public ILaneProducer {
+				std::atomic<uint32_t>& beginCount;
+				bool firstChunkDone = false;
+				explicit TwoChunkP1Producer(std::atomic<uint32_t>& c) : beginCount(c) {}
+				ProductId Product() const override { return kP1HalfLuma; }
+				bool Begin(const LaneJobContext&) override
+				{
+					beginCount.fetch_add(1u, std::memory_order_relaxed);
+					firstChunkDone = false;
+					return true;
+				}
+				ChunkResult RunChunk(const LaneJobContext& job, uint32_t) override
+				{
+					if (!firstChunkDone) {
+						firstChunkDone = true;
+						return ChunkResult::More;
+					}
+					if (job.source && job.out && job.outBytes > 0)
+						(void)VpLaneProducts::ComputeHalfLuma(*job.source, job.out, job.outBytes);
+					return ChunkResult::Done;
+				}
+				void Cancel(const LaneJobContext&) override { firstChunkDone = false; }
+			};
+
+			auto makeSource = [](uint64_t s, std::vector<uint16_t>& buf) {
+				buf.assign(size_t(kW) * size_t(kH), uint16_t((s * 257u + 31u) & 0xFFFFu));
+				SourceFrameView v;
+				v.seq = s;
+				v.luma = buf.data();
+				v.width = kW;
+				v.height = kH;
+				v.strideSamples = kW;
+				return v;
+			};
+
+			// Subcase 1 (Window A + negative control): worker runs Begin(1) and is Phase::Running when slot 1 is sealed,
+			// so TakeOverLocked finishes RunChunk -> CompleteJobLocked gets PublishResult::Late -> must decline (0 duplicates);
+			// then advancing kFull on seq 1 MUST allow fresh live recomputation (negative control).
+			{
+				const std::shared_ptr<Indicator> ind = std::make_shared<Indicator>(VpIndicator::NextEra(), 64);
+				std::atomic<uint64_t> clk{ 0 };
+				std::atomic<uint32_t> runCount{ 0 };
+				TwoChunkP1Producer prod(runCount);
+				AnalysisLane lane(ind, [&clk]() { return clk.fetch_add(3) + 3; });
+				lane.RegisterProducer(&prod);
+				lane.RegisterCpuLiveCompute(kP1HalfLuma,
+					[&runCount](const Node&, const SourceFrameView* v, const std::array<const uint8_t*, kMaxInputs>&, uint8_t* dst, size_t n) {
+						runCount.fetch_add(1u, std::memory_order_relaxed);
+						return v != nullptr && VpLaneProducts::ComputeHalfLuma(*v, dst, n);
+					});
+				LaneSettings ls;
+				ls.mode = LaneSettings::Mode::On;
+				GraphSettings gs;
+				gs.dims = Dims{ kW, kH };
+				gs.queueDepth = 4;
+				gs.laneLead = 1;
+				CardProfile card;
+				card.vramBudgetBytes = 1ull << 30;
+				card.systemRamFreeBytes = 1ull << 30;
+				TierInput tier;
+				tier.framePeriodMs = 40.0;
+				Assert::IsTrue(lane.Configure(ls, FirstProducts(), { Consumer(1, { kP1HalfLuma }) }, gs, card, tier, 0, false) != 0u);
+				const std::shared_ptr<LaneState> st = lane.State();
+				const int p1Idx = st->IndexOf(kP1HalfLuma);
+				const size_t halfBytes = st->bufs[size_t(p1Idx)]->Bytes();
+				std::vector<uint16_t> src0, src1;
+				std::vector<uint8_t> out(halfBytes, 0);
+				lane.OnSourceFrame(makeSource(0, src0));
+				lane.OnRenderStart(0, 4000);
+				lane.OnFrameRetired(0, 0);
+				runCount.store(0u, std::memory_order_relaxed);
+
+				lane.OnSourceFrame(makeSource(1, src1));
+				// Step 1: Claim + PrepareJob (runs Begin) + chunk 0 (returns More -> Phase::Running).
+				Assert::IsTrue(lane.StepWorker(Backend::Cpu, 1000));
+				Assert::AreEqual(uint32_t(1), runCount.load(std::memory_order_relaxed),
+					L"Window A precondition: worker must have executed Begin(1) exactly once");
+				// Seal slot 1 while worker is still Phase::Running so TakeOverLocked's Publish returns PublishResult::Late.
+				(void)st->table->At(size_t(p1Idx)).Seal(1, [](const Header&) { return SealReason::StampMismatch; });
+				const bool ok = lane.ComputeCpuOwnerForm(kP1HalfLuma, 1, out.data(), out.size());
+				Assert::IsFalse(ok, L"Window A: ComputeCpuOwnerForm must decline rather than re-running after TakeOverLocked returned Late");
+				Assert::AreEqual(uint32_t(1), runCount.load(std::memory_order_relaxed),
+					L"Window A: total Begin + RunCpuLive executions for seq 1 under same stamp must remain 1 (0 duplicates)");
+				// Negative control: advancing kFull invalidates the old stamp so ComputeCpuOwnerForm MUST recompute fresh bytes.
+				ind->Advance(VpIndicator::kFull, VpResync::Cause::SettingsApply, 1u);
+				const bool freshOk = lane.ComputeCpuOwnerForm(kP1HalfLuma, 1, out.data(), out.size());
+				Assert::IsTrue(freshOk, L"Negative control: post-kFull ComputeCpuOwnerForm must recompute fresh bytes");
+				Assert::AreEqual(uint32_t(2), runCount.load(std::memory_order_relaxed),
+					L"Negative control: post-kFull recompute must run RunCpuLive once for the new stamp");
+			}
+
+			// Subcase 2 (Window C): worker runs Begin(1), slot is sealed so RunJob abandons to Idle, then ComputeCpuOwnerForm(1) arrives.
+			{
+				const std::shared_ptr<Indicator> ind = std::make_shared<Indicator>(VpIndicator::NextEra(), 64);
+				std::atomic<uint64_t> clk{ 0 };
+				std::atomic<uint32_t> runCount{ 0 };
+				TwoChunkP1Producer prod(runCount);
+				AnalysisLane lane(ind, [&clk]() { return clk.fetch_add(3) + 3; });
+				lane.RegisterProducer(&prod);
+				lane.RegisterCpuLiveCompute(kP1HalfLuma,
+					[&runCount](const Node&, const SourceFrameView* v, const std::array<const uint8_t*, kMaxInputs>&, uint8_t* dst, size_t n) {
+						runCount.fetch_add(1u, std::memory_order_relaxed);
+						return v != nullptr && VpLaneProducts::ComputeHalfLuma(*v, dst, n);
+					});
+				LaneSettings ls;
+				ls.mode = LaneSettings::Mode::On;
+				GraphSettings gs;
+				gs.dims = Dims{ kW, kH };
+				gs.queueDepth = 4;
+				gs.laneLead = 1;
+				CardProfile card;
+				card.vramBudgetBytes = 1ull << 30;
+				card.systemRamFreeBytes = 1ull << 30;
+				TierInput tier;
+				tier.framePeriodMs = 40.0;
+				Assert::IsTrue(lane.Configure(ls, FirstProducts(), { Consumer(1, { kP1HalfLuma }) }, gs, card, tier, 0, false) != 0u);
+				const std::shared_ptr<LaneState> st = lane.State();
+				const int p1Idx = st->IndexOf(kP1HalfLuma);
+				const size_t halfBytes = st->bufs[size_t(p1Idx)]->Bytes();
+				std::vector<uint16_t> src0, src1;
+				std::vector<uint8_t> out(halfBytes, 0);
+				lane.OnSourceFrame(makeSource(0, src0));
+				lane.OnRenderStart(0, 4000);
+				lane.OnFrameRetired(0, 0);
+				runCount.store(0u, std::memory_order_relaxed);
+
+				lane.OnSourceFrame(makeSource(1, src1));
+				// Worker enters Begin(1) + chunk 0 -> Phase::Running.
+				Assert::IsTrue(lane.StepWorker(Backend::Cpu, 1000));
+				Assert::AreEqual(uint32_t(1), runCount.load(std::memory_order_relaxed),
+					L"Window C precondition: worker must have executed Begin(1) exactly once");
+				// Seal slot 1 directly so LaneContinue returns false and worker abandons to Idle without publishing.
+				(void)st->table->At(size_t(p1Idx)).Seal(1, [](const Header&) { return SealReason::StampMismatch; });
+				Assert::IsTrue(lane.StepWorker(Backend::Cpu, 1000));
+				const bool ok = lane.ComputeCpuOwnerForm(kP1HalfLuma, 1, out.data(), out.size());
+				Assert::IsFalse(ok, L"Window C: ComputeCpuOwnerForm must not duplicate RunCpuLive after worker abandoned Begin(1)");
+				Assert::AreEqual(uint32_t(1), runCount.load(std::memory_order_relaxed),
+					L"Window C: total Begin + RunCpuLive executions for seq 1 must remain 1 (0 duplicates)");
+			}
+
+			// Subcase 3 (Window E): ComputeCpuOwnerForm(1) succeeds while uncached (!storedInCarried), then worker runs PrepareJob(1).
+			{
+				const std::shared_ptr<Indicator> ind = std::make_shared<Indicator>(VpIndicator::NextEra(), 64);
+				std::atomic<uint64_t> clk{ 0 };
+				std::atomic<uint32_t> runCount{ 0 };
+				TwoChunkP1Producer prod(runCount);
+				AnalysisLane lane(ind, [&clk]() { return clk.fetch_add(3) + 3; });
+				lane.RegisterProducer(&prod);
+				lane.RegisterCpuLiveCompute(kP1HalfLuma,
+					[&runCount](const Node&, const SourceFrameView* v, const std::array<const uint8_t*, kMaxInputs>&, uint8_t* dst, size_t n) {
+						runCount.fetch_add(1u, std::memory_order_relaxed);
+						return v != nullptr && VpLaneProducts::ComputeHalfLuma(*v, dst, n);
+					});
+				LaneSettings ls;
+				ls.mode = LaneSettings::Mode::On;
+				GraphSettings gs;
+				gs.dims = Dims{ kW, kH };
+				gs.queueDepth = 4;
+				gs.laneLead = 1;
+				CardProfile card;
+				card.vramBudgetBytes = 1ull << 30;
+				card.systemRamFreeBytes = 1ull << 30;
+				TierInput tier;
+				tier.framePeriodMs = 40.0;
+				Assert::IsTrue(lane.Configure(ls, FirstProducts(), { Consumer(1, { kP1HalfLuma }) }, gs, card, tier, 0, false) != 0u);
+				const std::shared_ptr<LaneState> st = lane.State();
+				const size_t halfBytes = st->bufs[size_t(st->IndexOf(kP1HalfLuma))]->Bytes();
+				std::vector<uint16_t> src1;
+				std::vector<uint8_t> out(halfBytes, 0);
+				// Note: OnRenderStart not yet called -> haveRenderSeq_ == false -> canCache == false -> storedInCarried == false!
+				lane.OnSourceFrame(makeSource(1, src1));
+				Assert::IsTrue(lane.ComputeCpuOwnerForm(kP1HalfLuma, 1, out.data(), out.size()),
+					L"Window E: ComputeCpuOwnerForm(1) must succeed even when uncacheable");
+				Assert::AreEqual(uint32_t(1), runCount.load(std::memory_order_relaxed),
+					L"Window E precondition: ComputeCpuOwnerForm must have run once");
+				// Advance worker over seq 1: must see ownerFormDoneSeqs and abandon without calling Begin(1).
+				for (int step = 0; step < 6; ++step)
+					(void)lane.StepWorker(Backend::Cpu, 1000);
+				Assert::AreEqual(uint32_t(1), runCount.load(std::memory_order_relaxed),
+					L"Window E: PrepareJob must not re-run Begin(1) after uncached ComputeCpuOwnerForm(1) succeeded");
+			}
+
+			// Subcase 4 (Track 2 mid-compute indicator handover + negative control):
+			// If indicator hands over AFTER RunCpuLive succeeds (firing U*/lane:*), ComputeCpuOwnerForm must return false
+			// (no stale bytes leaked) AND still record ownerFormDoneSeqs so PrepareJob abandons cleanly (0 duplicates).
+			// Negative control: if RunCpuLive returns false (did not compute), PrepareJob is NOT blocked.
+			{
+				const std::shared_ptr<Indicator> ind = std::make_shared<Indicator>(VpIndicator::NextEra(), 64);
+				const std::shared_ptr<Indicator> nextInd = std::make_shared<Indicator>(VpIndicator::NextEra(), 64);
+				std::atomic<uint64_t> clk{ 0 };
+				std::atomic<uint32_t> runCount{ 0 };
+				TwoChunkP1Producer prod(runCount);
+				AnalysisLane lane(ind, [&clk]() { return clk.fetch_add(3) + 3; });
+				lane.RegisterProducer(&prod);
+				bool triggerHandover = false;
+				bool failLive = false;
+				lane.RegisterCpuLiveCompute(kP1HalfLuma,
+					[&](const Node&, const SourceFrameView* v, const std::array<const uint8_t*, kMaxInputs>&, uint8_t* dst, size_t n) {
+						if (failLive)
+							return false;
+						runCount.fetch_add(1u, std::memory_order_relaxed);
+						const bool computed = (v != nullptr && VpLaneProducts::ComputeHalfLuma(*v, dst, n));
+						if (computed && triggerHandover)
+							(void)ind->HandOverTo(nextInd);
+						return computed;
+					});
+				LaneSettings ls;
+				ls.mode = LaneSettings::Mode::On;
+				GraphSettings gs;
+				gs.dims = Dims{ kW, kH };
+				gs.queueDepth = 4;
+				gs.laneLead = 1;
+				CardProfile card;
+				card.vramBudgetBytes = 1ull << 30;
+				card.systemRamFreeBytes = 1ull << 30;
+				TierInput tier;
+				tier.framePeriodMs = 40.0;
+				Assert::IsTrue(lane.Configure(ls, FirstProducts(), { Consumer(1, { kP1HalfLuma }) }, gs, card, tier, 0, false) != 0u);
+				const std::shared_ptr<LaneState> st = lane.State();
+				const size_t halfBytes = st->bufs[size_t(st->IndexOf(kP1HalfLuma))]->Bytes();
+				std::vector<uint16_t> src0, src1, src2;
+				std::vector<uint8_t> out(halfBytes, 0);
+				lane.OnSourceFrame(makeSource(0, src0));
+				lane.OnRenderStart(0, 4000);
+				lane.OnFrameRetired(0, 0);
+				runCount.store(0u, std::memory_order_relaxed);
+
+				// Negative control: RunCpuLive returns false on seq 1 -> ownerFormDoneSeqs NOT recorded -> worker CAN run Begin(1).
+				failLive = true;
+				lane.OnSourceFrame(makeSource(1, src1));
+				Assert::IsFalse(lane.ComputeCpuOwnerForm(kP1HalfLuma, 1, out.data(), out.size()),
+					L"Negative control: failed RunCpuLive returns false");
+				Assert::AreEqual(uint32_t(0), runCount.load(std::memory_order_relaxed));
+				Assert::IsTrue(lane.StepWorker(Backend::Cpu, 1000));
+				Assert::AreEqual(uint32_t(1), runCount.load(std::memory_order_relaxed),
+					L"Negative control: worker must still run Begin(1) when RunCpuLive failed without computing");
+				while (lane.StepWorker(Backend::Cpu, 1000)) {}
+
+				// Track 2 fix proof: RunCpuLive succeeds on seq 2, then ind hands over mid-compute -> ComputeCpuOwnerForm
+				// returns false (no stale bytes) AND records ownerFormDoneSeqs so PrepareJob never re-runs Begin(2).
+				failLive = false;
+				triggerHandover = true;
+				runCount.store(0u, std::memory_order_relaxed);
+				lane.OnSourceFrame(makeSource(2, src2));
+				Assert::IsFalse(lane.ComputeCpuOwnerForm(kP1HalfLuma, 2, out.data(), out.size()),
+					L"Track 2: ComputeCpuOwnerForm must return false when indicator hands over mid-compute");
+				Assert::AreEqual(uint32_t(1), runCount.load(std::memory_order_relaxed),
+					L"Track 2 precondition: RunCpuLive executed once on seq 2 before handover");
+				for (int step = 0; step < 6; ++step)
+					(void)lane.StepWorker(Backend::Cpu, 1000);
+				Assert::AreEqual(uint32_t(1), runCount.load(std::memory_order_relaxed),
+					L"Track 2: PrepareJob must not re-run Begin(2) after mid-compute handover");
+			}
+		}
+
 		// 4. RunAheadNow declines on HandedOver indicator; LiveFillOf rejects & erases stale carried_ entry
 		//    on AncestorGone / missing != 0 / StampMismatch.
 		BEGIN_TEST_METHOD_ATTRIBUTE(RunAheadNowGuardsHandedOverAndLiveFillInvalidatesPreSealCacheOnMissingInput)
@@ -6487,6 +6752,239 @@ namespace AnalysisLaneTestsNs
 				&& !hasCarry(carriedP16, kP11RegionBlockStats, 1), L"negative control: P11(1) must NOT carry when kCodingEvidence is newly added");
 			Assert::IsTrue(stP16->table->At(size_t(stP16->IndexOf(kP12LightLevel))).StateOf(1) == SlotState::Empty
 				&& !hasCarry(carriedP16, kP12LightLevel, 1), L"negative control: P12(1) must NOT carry when P11(1) was rejected");
+		}
+
+		// Team 4 Item 8: resync_seal releases explicitly on the next sealed frame with zero orphan IDs
+		// and without shifting Fallbacks()[1] == analysis_lane_determinism, while preserving cumulative count/status.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ResyncSealReleasesOnNextSealedFrameWithoutOrphanIdOrIndexShift)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ResyncSealReleasesOnNextSealedFrameWithoutOrphanIdOrIndexShift)
+		{
+			Rig r;
+			r.Configure(LaneSettings::Mode::On, false, 1);
+			r.lane.SetExternalSeal(true);
+
+			FallbackStatus::Registry reg;
+			auto syncAll = [&]() {
+				const std::vector<FallbackCatalog::Decision> fbs = r.lane.Fallbacks();
+				for (const FallbackCatalog::Decision& d : fbs)
+					FallbackCatalog::Sync(reg, d);
+				return fbs;
+			};
+
+			// Negative control: a properly sealed frame 1 never engages resync_seal.
+			r.lane.OnSourceFrame(r.View(1));
+			r.Pump();
+			r.lane.OnSealed(1, 0);
+			r.lane.OnRenderStart(1, 4000);
+			syncAll();
+			Assert::IsFalse(reg.Engaged("resync_seal"), L"negative control: sealed frame must not engage resync_seal");
+			Assert::AreEqual(uint64_t(0), r.lane.ExternalSealMisses());
+
+			// Unsealed frame 2: engages resync_seal while preserving [1] == analysis_lane_determinism.
+			r.lane.OnSourceFrame(r.View(2));
+			r.Pump();
+			r.lane.OnRenderStart(2, 4000);
+			const auto fbUnsealed = syncAll();
+			Assert::IsTrue(fbUnsealed.size() >= 2 && fbUnsealed[1].id == "analysis_lane_determinism",
+				L"Fallbacks()[1] must remain analysis_lane_determinism");
+			Assert::IsTrue(reg.Engaged("resync_seal"), L"unsealed frame must engage resync_seal");
+			Assert::AreEqual(uint64_t(1), r.lane.ExternalSealMisses());
+
+			// Restore external seal on frame 3: emits explicit Released("resync_seal") with cumulative history kept.
+			r.lane.OnSourceFrame(r.View(3));
+			r.Pump();
+			r.lane.OnSealed(3, 0);
+			r.lane.OnRenderStart(3, 4000);
+			const auto fbSealed = syncAll();
+			bool sawReleased = false;
+			for (const FallbackCatalog::Decision& d : fbSealed)
+				if (d.id == "resync_seal" && !d.engaged)
+					sawReleased = true;
+			Assert::IsTrue(sawReleased, L"resync_seal must emit explicit Released decision after recovery");
+			Assert::IsTrue(fbSealed.size() >= 2 && fbSealed[1].id == "analysis_lane_determinism",
+				L"Fallbacks()[1] index must stay analysis_lane_determinism after recovery");
+			Assert::IsFalse(reg.Engaged("resync_seal"), L"FallbackStatus::Registry must release resync_seal (zero orphan ID)");
+			Assert::AreEqual(uint64_t(1), r.lane.ExternalSealMisses(), L"cumulative ExternalSealMisses must be preserved");
+			Assert::IsTrue(AnyLine(r.lane.StatusLines(), "without the shared seal"),
+				L"cumulative resync_seal history must remain visible in StatusLines()");
+		}
+
+		// Team 8 SW3-01: when TakeOverGpuDeferred hits WaitingDevice on AbandonJobLocked, the runner keeps the
+		// job in Abandoning (HasActiveJobFor becomes false once Abandoning starts, slot stays Writing until
+		// Abandon completes, and polls return WaitingDevice). Passed-fence negative control abandons immediately.
+		BEGIN_TEST_METHOD_ATTRIBUTE(TakeOverGpuDeferred_WaitingDevice_KeepsActiveSeqUntilAbandonCompletes)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TakeOverGpuDeferred_WaitingDevice_KeepsActiveSeqUntilAbandonCompletes)
+		{
+			struct FenceProd : public ILaneProducer {
+				uint64_t sig = 0, done = 0;
+				int chunks = 0, cancels = 0;
+				ProductId Product() const override { return kP10GrainSplit; }
+				bool Begin(const LaneJobContext&) override { chunks = 0; ++sig; return true; }
+				ChunkResult RunChunk(const LaneJobContext&, uint32_t) override { return (++chunks == 1) ? ChunkResult::More : ChunkResult::Failed; }
+				uint64_t ProducerSignal() const override { return sig; }
+				uint64_t ProducerCompleted() const override { return done; }
+				void Cancel(const LaneJobContext&) override { ++cancels; }
+			};
+			struct BlitDisp : public IGpuDispatcher {
+				bool Dispatch(const LaneJobContext&, uint32_t, uint32_t) override { return true; }
+				bool DispatchLive(const Node&, uint64_t, int, const Header&, uint32_t) override { return true; }
+				bool SupportsBlitRingToLive() const override { return true; }
+				bool BlitRingToLive(ProductId, int, int) override { return false; }
+			};
+
+			std::vector<ProductDecl> decls = VpLaneProducts::TapFormProducts(SkeletonProducts()).All();
+			decls[kP10GrainSplit].inputCount = 0;
+			for (uint8_t k = 0; k < kMaxInputs; ++k)
+				decls[kP10GrainSplit].inputs[k] = InputRef();
+			Registry reg(std::move(decls));
+			ConsumerDecl c;
+			c.id = 1;
+			AddConsume(c, kP10GrainSplit);
+			GraphSettings gs;
+			gs.dims = Dims{ kW, kH };
+			gs.renderAhead = 0;
+			gs.laneLead = 1;
+			gs.queueDepth = 4;
+			Graph g = BuildGraph(reg, { c }, gs);
+			SlotTable table(g);
+			table.SeedFrom(7);
+			Indicator ind(VpIndicator::NextEra(), 64);
+			LaneRunner runner(table, &ind, []() { return uint64_t(100); });
+			FenceProd prod;
+			BlitDisp disp;
+			runner.Register(&prod);
+			runner.SetSources([](uint64_t, SourceFrameView*) { return true; });
+			runner.SetSkipBefore(7);
+			runner.OnSourceFrame(7);
+			Assert::IsTrue(runner.Step(kP10GrainSplit, 0) == StepOutcome::Ran);
+			Assert::IsTrue(runner.HasActiveJobFor(kP10GrainSplit, 7),
+				L"job 7 must report active while Phase::Running");
+			prod.done = 0;   // fence incomplete -> AbandonJobLocked returns WaitingDevice
+
+			Assert::IsTrue(runner.TakeOverGpuDeferred(kP10GrainSplit, 7, &disp, 0) == LaneRunner::GpuTakeOver::Failed);
+			Assert::IsFalse(runner.HasActiveJobFor(kP10GrainSplit, 7),
+				L"once Abandoning starts, HasActiveJobFor(7) must be false");
+			Assert::IsTrue(table.Find(kP10GrainSplit)->StateOf(7) == SlotState::Writing,
+				L"slot must remain held until Abandon succeeds");
+			Assert::AreEqual(uint64_t(0), runner.Counters(kP10GrainSplit).abandoned.load());
+			// Poll while incomplete: still WaitingDevice (Abandoning has not completed).
+			Assert::IsTrue(runner.Step(kP10GrainSplit, 0) == StepOutcome::WaitingDevice);
+			Assert::AreEqual(uint64_t(0), runner.Counters(kP10GrainSplit).abandoned.load());
+			Assert::IsFalse(runner.HasActiveJobFor(kP10GrainSplit, 7));
+
+			// Complete fence -> AbandonJobLocked finishes teardown, clears slot, transitions to Idle.
+			prod.done = prod.sig;
+			Assert::IsTrue(runner.Step(kP10GrainSplit, 0) == StepOutcome::Abandoned);
+			Assert::AreEqual(uint64_t(1), runner.Counters(kP10GrainSplit).abandoned.load());
+			Assert::IsTrue(table.Find(kP10GrainSplit)->StateOf(7) == SlotState::Abandoned);
+			Assert::IsFalse(runner.HasActiveJobFor(kP10GrainSplit, 7));
+			Assert::IsTrue(runner.Step(kP10GrainSplit, 0) == StepOutcome::WaitingSource,
+				L"after Abandon completes, runner is Idle");
+
+			// Negative control (passed fence): TakeOverGpuDeferred finishes Abandon immediately without WaitingDevice.
+			runner.OnSourceFrame(8);
+			Assert::IsTrue(runner.Step(kP10GrainSplit, 0) == StepOutcome::Ran);
+			Assert::IsTrue(runner.HasActiveJobFor(kP10GrainSplit, 8),
+				L"job 8 must report active while Phase::Running");
+			prod.done = prod.sig;
+			Assert::IsTrue(runner.TakeOverGpuDeferred(kP10GrainSplit, 8, &disp, 0) == LaneRunner::GpuTakeOver::Failed);
+			Assert::IsFalse(runner.HasActiveJobFor(kP10GrainSplit, 8));
+			Assert::IsTrue(table.Find(kP10GrainSplit)->StateOf(8) == SlotState::Abandoned);
+			Assert::AreEqual(uint64_t(2), runner.Counters(kP10GrainSplit).abandoned.load());
+			Assert::IsTrue(runner.Step(kP10GrainSplit, 0) == StepOutcome::WaitingSource,
+				L"passed fence abandons immediately with no WaitingDevice poll");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ConfigureCarryHistoryAndStartupCauseStartPreventDuplicateCpuCompute)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ConfigureCarryHistoryAndStartupCauseStartPreventDuplicateCpuCompute)
+		{
+			// Proves both fixes for LiveTd-Off's 1-frame U6 + lane:5 duplicate:
+			//  1. Startup Cause::Start kFull (0 -> 1) occurring after PrepareJob(1) computed frame 1 under kFull=0
+			//     carries across Configure() (oldBuildMoved + SameOrStartupFullOnly + CarryHistoryFrom) and serves
+			//     frame 1 via Acquire(kP4SourceStats, 1) with ZERO duplicate live compute.
+			//  2. Negative control on the same lane/inputs: a mid-stream non-Start kFull (Cause::LiveQueueReset)
+			//     at seq=2 with distinct pixels MUST invalidate and recompute, reflecting the new pixels.
+			Rig r;
+			r.consumers.clear();
+			r.consumers.push_back(Consumer(1, { kP1HalfLuma, kP4SourceStats }));
+			r.Register();
+			std::atomic<uint64_t> p4LiveCalls{ 0 };
+			r.lane.RegisterCpuLiveCompute(kP1HalfLuma,
+				[](const Node&, const SourceFrameView* v, const std::array<const uint8_t*, kMaxInputs>&, uint8_t* dst, size_t n) {
+					return v != nullptr && VpLaneProducts::ComputeHalfLuma(*v, dst, n);
+				});
+			r.lane.RegisterCpuLiveCompute(kP4SourceStats,
+				[&](const Node&, const SourceFrameView*, const std::array<const uint8_t*, kMaxInputs>& in, uint8_t* dst, size_t n) {
+					p4LiveCalls.fetch_add(1u, std::memory_order_relaxed);
+					return in[0] != nullptr && VpLaneProducts::ComputeSourceStats(in[0], Dims{ kW, kH }, dst, n);
+				});
+			r.lane.SetDeferAheadOnDiscontinuity(true);
+			Assert::AreEqual(uint32_t(kRebuildFirst), r.Configure(LaneSettings::Mode::On, false, 1));
+
+			SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());
+			BindLaneToMemo(r.lane, memo, LaneGpuHandleOf(),
+				[&r](ProductId id) { return r.lane.Lease(id); }, r.consumers);
+
+			// Worker publishes frame 1 (P1 + P4) under startup kFull == 0 BEFORE Cause::Start arrives.
+			r.lane.OnSourceFrame(r.View(1));
+			r.Pump();
+			const std::shared_ptr<LaneState> stBefore = r.lane.State();
+			Assert::IsNotNull(stBefore.get());
+			const int p4IdxBefore = stBefore->IndexOf(kP4SourceStats);
+			Assert::IsTrue(p4IdxBefore >= 0);
+			Assert::IsTrue(stBefore->table->At(size_t(p4IdxBefore)).StateOf(1) == SlotState::Published,
+				L"premise: worker published P4(1) under kFull == 0 before Cause::Start");
+			Assert::AreEqual(uint64_t(0), p4LiveCalls.load(),
+				L"premise: worker compute must not have called RunCpuLive");
+
+			// Startup Cause::Start advances kFull 0 -> 1 at seq=1, triggering a carrying Configure() rebuild.
+			r.ind.Advance(VpIndicator::kFull, Cause::Start, 1);
+			const uint32_t reasons = r.Configure(LaneSettings::Mode::On, false, 1);
+			Assert::IsTrue((reasons & kRebuildFull) != 0u,
+				L"premise: Cause::Start kFull bump triggers kRebuildFull Configure()");
+
+			const AcquireResult p4At1 = memo.Acquire(kP4SourceStats, 1, AcquireForm::Cpu);
+			Assert::IsTrue(p4At1.Ok() && p4At1.cpu != nullptr && p4At1.cpuBytes == r.lane.CpuBytesOf(kP4SourceStats),
+				L"Cause::Start-only kFull (0 -> 1) across Configure() must serve carried P4(1)");
+			Assert::AreEqual(uint64_t(0), p4LiveCalls.load(),
+				L"Cause::Start-only kFull (0 -> 1) across Configure() must NOT re-run RunCpuLive (0 duplicate U6/lane:5)");
+
+			// Negative control: worker publishes frame 2 under kFull == 1, then a genuine mid-stream
+			// Cause::LiveQueueReset advances kFull 1 -> 2 with distinct bright pixels -> MUST recompute!
+			r.lane.OnSourceFrame(r.View(2));
+			r.Pump();
+			std::vector<uint8_t> oldP4At2;
+			{
+				const LaneLease lease = r.lane.Lease(kP4SourceStats);
+				Assert::IsTrue(lease.Valid() && lease.bytes != nullptr);
+				Assert::IsTrue(ReadPublishedBytes(lease, kP4SourceStats, 2, lease.bytes->Bytes(),
+					[&oldP4At2](const uint8_t* p, size_t n) { oldP4At2.assign(p, p + n); }) == PublishedRead::Copied);
+			}
+			r.ind.Advance(VpIndicator::kFull, Cause::LiveQueueReset, 2);
+			std::vector<uint16_t> brightLuma(size_t(kW) * size_t(kH), uint16_t(920u << 6));
+			SourceFrameView brightView;
+			brightView.seq = 2;
+			brightView.luma = brightLuma.data();
+			brightView.width = kW;
+			brightView.height = kH;
+			brightView.strideSamples = kW;
+			brightView.msbShift = 6;
+			r.lane.OnSourceFrame(brightView);
+
+			const AcquireResult freshP4At2 = memo.Acquire(kP4SourceStats, 2, AcquireForm::Cpu);
+			Assert::IsTrue(freshP4At2.Ok() && freshP4At2.cpu != nullptr && freshP4At2.cpuBytes == oldP4At2.size(),
+				L"negative control: non-Start mid-stream kFull must still produce fresh P4(2)");
+			Assert::AreEqual(uint64_t(1), p4LiveCalls.load(),
+				L"negative control: non-Start mid-stream kFull MUST recompute via RunCpuLive");
+			Assert::IsTrue(std::memcmp(freshP4At2.cpu, oldP4At2.data(), oldP4At2.size()) != 0,
+				L"negative control: recomputed P4(2) must reflect the new bright pixels");
 		}
 	};
 }

@@ -261,6 +261,72 @@ namespace LookAheadWalkTest
 			} vectorEngine;
 			template <class... A> static Prepared PrepareFrameAnalysis(A&&...) { Prepared p; p.source = ValidLuma(); return p; }
 		};
+		// Minimal native-planar host WITHOUT queueAheadCapacity (QueueAheadCapacityOf returns sentinel -1).
+		struct NoCapNativeWalkImpl
+		{
+			FallbackStatus::Registry fallbacks;
+			void SyncFallback(const FallbackCatalog::Decision& d) { FallbackCatalog::Sync(fallbacks, d); }
+			FallbackCatalog::LookAheadFailures motionAheadFailures = FallbackCatalog::MotionAheadWorker();
+			FakeValidity motionValidity;
+			std::atomic<size_t> queuedFutureFrames{ 2 };
+			struct { bool vectorDemand = false, timingContinuityFixes = true, motionHistoryFixes = false; } activeSettings;
+			VectorDemand::Decision vectorDemand;
+			struct
+			{
+				std::atomic<int> motionAheadConfigured{ 2 }, motionAheadDepth{ 2 };
+				bool motionAheadEngaged = true;
+				unsigned long long motionAheadEngagedGeneration = 1;
+				std::shared_ptr<RecordingProducer> motionProducer;
+				bool motionAheadPrevKnown = false;
+				unsigned long long motionAheadPrevGeneration = 0;
+				DejudderPolicy::MotionAheadFrame motionAheadPrev;
+				std::atomic<unsigned long long> motionAheadP1Deferred{ 0 };
+				std::atomic<uint64_t> motionAheadP1LastDeferredSeq{ 0 };
+				std::atomic<unsigned long long> motionAheadP1DeferStreak{ 0 };
+				std::atomic<unsigned long long> motionAheadP1DeferMaxStreak{ 0 };
+				uint64_t motionAheadP1WaitSeq = 0;
+				unsigned long long motionAheadP1WaitPasses = 0;
+				bool motionAheadP1BypassShown = false;
+				uint64_t motionAheadLastBypassedSeq = 0;
+			} vectorEngine;
+			template <class... A> static Prepared PrepareFrameAnalysis(A&&...) { Prepared p; p.source = ValidLuma(); return p; }
+		};
+		struct SubRateNativeQueued : FakeNativeQueued
+		{
+			bool steadySubRateGap = false;
+		};
+		struct CauseWalkImpl
+		{
+			FallbackStatus::Registry fallbacks;
+			void SyncFallback(const FallbackCatalog::Decision& d) { FallbackCatalog::Sync(fallbacks, d); }
+			FallbackCatalog::LookAheadFailures motionAheadFailures = FallbackCatalog::MotionAheadWorker();
+			FakeValidity motionValidity;
+			std::atomic<size_t> queuedFutureFrames{ 4 };
+			std::atomic<int> queueAheadCapacity{ 2 };
+			struct { bool vectorDemand = false, timingContinuityFixes = true, motionHistoryFixes = false; } activeSettings;
+			VectorDemand::Decision vectorDemand;
+			struct
+			{
+				std::atomic<int> motionAheadConfigured{ 2 }, motionAheadDepth{ 2 };
+				bool motionAheadEngaged = true;
+				unsigned long long motionAheadEngagedGeneration = 1;
+				std::shared_ptr<RecordingProducer> motionProducer;
+				bool motionAheadPrevKnown = false;
+				unsigned long long motionAheadPrevGeneration = 0;
+				DejudderPolicy::MotionAheadFrame motionAheadPrev;
+				std::atomic<unsigned long long> motionAheadP1Deferred{ 0 };
+				std::atomic<unsigned long long> motionAheadP1DeferredEpoch{ 0 };
+				std::atomic<unsigned long long> motionAheadP1DeferredLaneWait{ 0 };
+				std::atomic<uint64_t> motionAheadP1LastDeferredSeq{ 0 };
+				std::atomic<unsigned long long> motionAheadP1DeferStreak{ 0 };
+				std::atomic<unsigned long long> motionAheadP1DeferMaxStreak{ 0 };
+				uint64_t motionAheadP1WaitSeq = 0;
+				unsigned long long motionAheadP1WaitPasses = 0;
+				bool motionAheadP1BypassShown = false;
+				uint64_t motionAheadLastBypassedSeq = 0;
+			} vectorEngine;
+			template <class... A> static Prepared PrepareFrameAnalysis(A&&...) { Prepared p; p.source = ValidLuma(); return p; }
+		};
 	}
 
 	// P5a-rest item h: the look-ahead copy (render loop, queue lock), moved verbatim into CollectQueueAhead. The rule:
@@ -1506,6 +1572,370 @@ namespace LookAheadWalkTest
 				L"MED-1 negative control: deferred seq must record 14");
 			Assert::AreEqual(0.542, impl.vectorEngine.motionAheadPrev.time, 1e-6,
 				L"MED-1 negative control: motionAheadPrev.time must not advance past deferred gapBefore frame");
+		}
+
+		// Team 5 #4 (supersedes Team 2 Hunk 2.3): QueueAheadCapacityOf sentinel handling on NativePlanarEarly.
+		// Verifies exact mutual exclusion between deep offer (aheadCap > 1 or sentinel -1 / omitted member)
+		// and shallow ready (aheadCap == 1), with aheadCap == 0 invoking neither.
+		BEGIN_TEST_METHOD_ATTRIBUTE(QueueAheadCapacityOf_NativePlanarEarly_HandlesSentinels)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(QueueAheadCapacityOf_NativePlanarEarly_HandlesSentinels)
+		{
+			struct SpyDemand final : public Vpv::Hub::ISkeletonModule, public Vpv::Skeleton::IExternalDemand
+			{
+				const void* host = nullptr;
+				VpSkeleton::LaneLease lease;
+				std::shared_ptr<VpSkeleton::SkeletonMemo> memo;
+				int hasSourceCalls = 0;
+				const char* Name() const override { return "test.queue_ahead_cap_sentinels"; }
+				void* Query(const char* id) override
+				{
+					return (id && std::string(id) == Vpv::Skeleton::kExternalDemandQueryId)
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(this) : nullptr;
+				}
+				void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&, const std::vector<VpSkeleton::ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				bool HasSourceFrame(const void*, uint64_t) const override
+				{
+					const_cast<SpyDemand*>(this)->hasSourceCalls += 1;
+					return false;
+				}
+				VpSkeleton::LaneLease LeaseFor(const void* h, VpSkeleton::ProductId id) override
+				{
+					return (h == host && id == VpSkeleton::kP1HalfLuma) ? lease : VpSkeleton::LaneLease();
+				}
+				Vpv::Skeleton::FrameMemo MemoFor(const void* h, uint64_t seq) override
+				{
+					if (h != host || !memo)
+						return Vpv::Skeleton::FrameMemo();
+					Vpv::Skeleton::FrameMemo fm;
+					fm.memo = memo;
+					fm.host = h;
+					fm.seq = seq;
+					return fm;
+				}
+			};
+
+			auto runWith = [&](auto& impl, int& offerCalls, int& shallowOwnerCalls,
+				size_t& submittedCount, unsigned long long& deferredCount) {
+				VpIndicator::Indicator ind(17, 64);
+				VpSkeleton::Graph g;
+				VpSkeleton::Node n;
+				n.id = VpSkeleton::kP1HalfLuma;
+				n.backend = VpSkeleton::Backend::Cpu;
+				n.ring = 16;
+				n.livePool = 2;
+				n.bufferBytes = 16;
+				g.nodes.push_back(n);
+				g.valid = true;
+
+				auto table = std::make_shared<VpSkeleton::SlotTable>(g);
+				auto bufs = std::make_shared<VpSkeleton::CpuBuffers>(n);
+				VpSkeleton::SlotSet* set = table->Find(VpSkeleton::kP1HalfLuma);
+				Assert::IsNotNull(set);
+				set->SeedFrom(10);
+				set->SetLaneGranted(true);
+
+				int laneToken = 0;
+				VpSkeleton::LaneSlotSource laneSrc;
+				laneSrc.token = &laneToken;
+				laneSrc.copyPublished = [](VpSkeleton::ProductId, uint64_t, std::vector<uint8_t>*) {
+					return VpSkeleton::LaneSlotSource::State::Absent;
+				};
+				auto memo = std::make_shared<VpSkeleton::SkeletonMemo>();
+				memo->SetRenderThread(std::this_thread::get_id());
+				memo->BindLane(laneSrc, {});
+				VpSkeleton::QueueWindow win;
+				win.ahead = 4;
+				win.aheadCompute = 4;
+				memo->SetWindow(win);
+				memo->OnSeal(10);
+				shallowOwnerCalls = 0;
+				VpSkeleton::OwnerFill p1Owner;
+				p1Owner.fill = [&shallowOwnerCalls](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput&) {
+					++shallowOwnerCalls;
+					return false;
+				};
+				const std::string ownerUnit = VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP1HalfLuma);
+				Assert::IsFalse(ownerUnit.empty(), L"premise: kP1HalfLuma has a catalog owner unit");
+				Assert::IsTrue(memo->RegisterOwnerFill(VpSkeleton::kP1HalfLuma, VpSkeleton::AcquireForm::Cpu, ownerUnit, p1Owner)
+					== VpSkeleton::SkeletonMemo::Registration::Registered);
+
+				impl.vectorEngine.motionProducer = std::make_shared<RecordingProducer>();
+				const std::atomic<double> rate{ 24.0 };
+				const FakeClock clock;
+
+				SpyDemand* mod = new SpyDemand();
+				mod->host = &impl;
+				mod->lease.hold = table;
+				mod->lease.table = table.get();
+				mod->lease.bytes = bufs.get();
+				mod->lease.generation = 1;
+				mod->lease.indicator = &ind;
+				mod->memo = memo;
+				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(mod));
+				struct HubResetGuard { ~HubResetGuard() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); } } hubGuard;
+
+				FakeNativeQueued q;
+				q.state = std::make_shared<FakeNativeState>();
+				q.state->displayMode = std::make_shared<FakeMode>();
+				q.state->dolbyVisionTunnel = false;
+				q.state->videoFrameEncoding = VideoFrameEncoding::P010;
+				q.frame.timestamp = 500;
+				q.sourceSequence = 11ull;
+				std::vector<FakeNativeQueued> batch{ q };
+				MotionAhead::AheadView<std::decay_t<decltype(impl)>, FakeNativeQueued, FakeClock> view{ impl, batch, &clock, rate };
+				MotionAhead::RunQueueWalk(view);
+
+				offerCalls = mod->hasSourceCalls;
+				submittedCount = impl.vectorEngine.motionProducer->submitted.size();
+				deferredCount = impl.vectorEngine.motionAheadP1Deferred.load();
+			};
+
+			// Explicit queueAheadCapacity cases: 0, 1, 2, -1.
+			for (const int cap : { 0, 1, 2, -1 })
+			{
+				NativeP1WalkImpl impl;
+				impl.queueAheadCapacity.store(cap, std::memory_order_release);
+				int offer = 0, shallow = 0;
+				size_t submitted = 0;
+				unsigned long long deferred = 0;
+				runWith(impl, offer, shallow, submitted, deferred);
+				if (cap == 0) {
+					Assert::AreEqual(0, offer, L"aheadCap == 0 must not call OfferNativePlanarAheadP1IfUnfed");
+					Assert::AreEqual(0, shallow, L"aheadCap == 0 must not call EnsureShallowAheadP1Ready");
+					Assert::AreEqual<size_t>(0u, submitted);
+					Assert::AreEqual(1ull, deferred);
+				} else if (cap == 1) {
+					Assert::AreEqual(0, offer, L"aheadCap == 1 must not call OfferNativePlanarAheadP1IfUnfed");
+					Assert::AreEqual(1, shallow, L"aheadCap == 1 must call EnsureShallowAheadP1Ready");
+					Assert::AreEqual<size_t>(0u, submitted);
+					Assert::AreEqual(1ull, deferred);
+				} else {
+					Assert::AreEqual(1, offer, L"aheadCap == 2 or -1 must call OfferNativePlanarAheadP1IfUnfed");
+					Assert::AreEqual(0, shallow, L"aheadCap == 2 or -1 must not call EnsureShallowAheadP1Ready");
+					Assert::AreEqual<size_t>(1u, submitted);
+					Assert::AreEqual(0ull, deferred);
+				}
+			}
+
+			// Omitted queueAheadCapacity member (minimal test host sentinel -1).
+			{
+				NoCapNativeWalkImpl impl;
+				int offer = 0, shallow = 0;
+				size_t submitted = 0;
+				unsigned long long deferred = 0;
+				runWith(impl, offer, shallow, submitted, deferred);
+				Assert::AreEqual(1, offer, L"omitted queueAheadCapacity (sentinel -1) must call OfferNativePlanarAheadP1IfUnfed");
+				Assert::AreEqual(0, shallow);
+				Assert::AreEqual<size_t>(1u, submitted);
+				Assert::AreEqual(0ull, deferred);
+			}
+		}
+
+		// Team 5 #6: aheadCap == 0 && allowZeroCap == true && queue[0].cadenceRepeat must call Feed(frames, 0)
+		// (never leaking queue[1] past aheadCap == 0). Negative control: aheadCap == 1 feeds exactly [11].
+		BEGIN_TEST_METHOD_ATTRIBUTE(CollectQueueAhead_ZeroCapAllowZeroCadenceRepeat_FeedsZeroAndNoLeak)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CollectQueueAhead_ZeroCapAllowZeroCadenceRepeat_FeedsZeroAndNoLeak)
+		{
+			struct ZeroCapImpl : FakeImpl
+			{
+				VpSkeleton::Admission::LatencyMode EffectiveLatencyMode() const
+				{
+					return VpSkeleton::Admission::LatencyMode::Competitive;
+				}
+			};
+			struct CountingFeed : VpSkeleton::ISourceRingFeed
+			{
+				int callCount = 0;
+				size_t lastCount = 999;
+				std::vector<uint64_t> fed;
+				bool Wanted() const override { return true; }
+				void Feed(const VpSkeleton::AheadFrame* frames, size_t count) override
+				{
+					++callCount;
+					lastCount = count;
+					fed.clear();
+					for (size_t i = 0; i < count; ++i)
+						fed.push_back(frames[i].seq);
+				}
+			};
+
+			ZeroCapImpl impl;
+			impl.motionProducer = std::make_shared<FakeProducer>();
+			impl.motionAheadDepth.store(0);
+			impl.queuedFutureFrames.store(2);
+			impl.queueAheadCapacity.store(0);
+			std::shared_ptr<CountingFeed> feed = std::make_shared<CountingFeed>();
+			Assert::IsTrue(VpSkeleton::SourceRingFeeds::Register(&impl, feed));
+			struct FeedGuard { const void* h; ~FeedGuard() { VpSkeleton::SourceRingFeeds::Unregister(h); } } feedGuard{ &impl };
+
+			std::vector<FakeQueued> queue;
+			FakeQueued q10 = OneFrame();
+			q10.sourceSequence = 10;
+			q10.cadenceRepeat = true;
+			FakeQueued q11 = OneFrame();
+			q11.sourceSequence = 11;
+			queue.push_back(q10);
+			queue.push_back(q11);
+
+			// Primary: aheadCap == 0 with cadenceRepeat at head feeds 0 items and never leaks seq 11.
+			std::vector<FakeQueued> out0;
+			MotionAhead::CollectQueueAhead(&impl, queue, out0);
+			Assert::AreEqual(1, feed->callCount);
+			Assert::AreEqual<size_t>(0u, feed->lastCount);
+			Assert::IsTrue(feed->fed.empty(), L"seq 11 must not leak past aheadCap == 0");
+
+			// Negative control: same queue with aheadCap == 1 feeds exactly [11].
+			impl.queueAheadCapacity.store(1);
+			feed->callCount = 0;
+			feed->lastCount = 999;
+			std::vector<FakeQueued> out1;
+			MotionAhead::CollectQueueAhead(&impl, queue, out1);
+			Assert::AreEqual(1, feed->callCount);
+			Assert::AreEqual<size_t>(1u, feed->lastCount);
+			Assert::AreEqual(uint64_t(11), feed->fed[0]);
+		}
+
+		// Sub-cause deferral counters (epoch vs lane) and steady sub-rate gap anchor:
+		// 1) Isolated gapBefore (steadySubRateGap == false) defers with EpochBoundary (epoch++, lane unchanged).
+		// 2) Steady sub-rate gapBefore (steadySubRateGap == true) clears blockingGap and submits cleanly.
+		// 3) LaneWait deferral (epochClear == true, aheadCap == 0) increments LaneWait (lane++, epoch unchanged).
+		BEGIN_TEST_METHOD_ATTRIBUTE(P1DeferSubCauseAndSteadySubRateGap_SplitEpochVsLaneAndUnblockSubRate)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P1DeferSubCauseAndSteadySubRateGap_SplitEpochVsLaneAndUnblockSubRate)
+		{
+			struct StubDemand final : public Vpv::Hub::ISkeletonModule, public Vpv::Skeleton::IExternalDemand
+			{
+				const void* host = nullptr;
+				VpSkeleton::LaneLease lease;
+				std::shared_ptr<VpSkeleton::SkeletonMemo> memo;
+				const char* Name() const override { return "test.p1_defer_subcause_steady_subrate"; }
+				void* Query(const char* id) override
+				{
+					return (id && std::string(id) == Vpv::Skeleton::kExternalDemandQueryId)
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(this) : nullptr;
+				}
+				void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&, const std::vector<VpSkeleton::ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				bool HasSourceFrame(const void*, uint64_t) const override { return false; }
+				VpSkeleton::LaneLease LeaseFor(const void* h, VpSkeleton::ProductId id) override
+				{
+					return (h == host && id == VpSkeleton::kP1HalfLuma) ? lease : VpSkeleton::LaneLease();
+				}
+				Vpv::Skeleton::FrameMemo MemoFor(const void* h, uint64_t seq) override
+				{
+					if (h != host || !memo)
+						return Vpv::Skeleton::FrameMemo();
+					Vpv::Skeleton::FrameMemo fm;
+					fm.memo = memo;
+					fm.host = h;
+					fm.seq = seq;
+					return fm;
+				}
+			};
+
+			VpIndicator::Indicator ind(13, 64);
+			VpSkeleton::Graph g;
+			VpSkeleton::Node n;
+			n.id = VpSkeleton::kP1HalfLuma;
+			n.backend = VpSkeleton::Backend::Cpu;
+			n.ring = 16;
+			n.livePool = 2;
+			n.bufferBytes = 16;
+			g.nodes.push_back(n);
+			g.valid = true;
+			auto table = std::make_shared<VpSkeleton::SlotTable>(g);
+			auto bufs = std::make_shared<VpSkeleton::CpuBuffers>(n);
+			VpSkeleton::SlotSet* set = table->Find(VpSkeleton::kP1HalfLuma);
+			Assert::IsNotNull(set);
+			set->SeedFrom(20);
+			set->SetLaneGranted(true);
+
+			int laneToken = 0;
+			VpSkeleton::LaneSlotSource laneSrc;
+			laneSrc.token = &laneToken;
+			laneSrc.copyPublished = [](VpSkeleton::ProductId, uint64_t, std::vector<uint8_t>*) {
+				return VpSkeleton::LaneSlotSource::State::Absent;
+			};
+			auto memo = std::make_shared<VpSkeleton::SkeletonMemo>();
+			memo->SetRenderThread(std::this_thread::get_id());
+			memo->BindLane(laneSrc, {});
+			VpSkeleton::QueueWindow win;
+			win.ahead = 4;
+			win.aheadCompute = 4;
+			memo->SetWindow(win);
+			memo->OnSeal(20);
+
+			CauseWalkImpl impl;
+			impl.vectorEngine.motionProducer = std::make_shared<RecordingProducer>();
+			const std::atomic<double> rate{ 24.0 };
+			const FakeClock clock;
+
+			StubDemand* mod = new StubDemand();
+			mod->host = &impl;
+			mod->lease.hold = table;
+			mod->lease.table = table.get();
+			mod->lease.bytes = bufs.get();
+			mod->lease.generation = 1;
+			mod->lease.indicator = &ind;
+			mod->memo = memo;
+			Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(mod));
+			struct HubResetGuard { ~HubResetGuard() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); } } hubGuard;
+
+			auto makeFrame = [](uint64_t seq, long long tsMs, bool gapBefore, bool steadySubRate) {
+				SubRateNativeQueued q;
+				q.state = std::make_shared<FakeNativeState>();
+				q.state->displayMode = std::make_shared<FakeMode>();
+				q.state->dolbyVisionTunnel = false;
+				q.state->videoFrameEncoding = VideoFrameEncoding::P010;
+				q.frame.timestamp = tsMs;
+				q.frame.discontinuity = false;
+				q.gapBefore = gapBefore;
+				q.steadySubRateGap = steadySubRate;
+				q.pendingEpochBoundary = false;
+				q.sourceSequence = seq;
+				return q;
+			};
+
+			// 1. Negative control: isolated gapBefore (steadySubRateGap == false) defers with EpochBoundary.
+			{
+				std::vector<SubRateNativeQueued> batch{ makeFrame(21u, 1000, true, false) };
+				MotionAhead::AheadView<CauseWalkImpl, SubRateNativeQueued, FakeClock> view{ impl, batch, &clock, rate };
+				MotionAhead::RunQueueWalk(view);
+				Assert::AreEqual<size_t>(0u, impl.vectorEngine.motionProducer->submitted.size(), L"isolated gapBefore must defer, not submit");
+				Assert::AreEqual(1ull, impl.vectorEngine.motionAheadP1Deferred.load());
+				Assert::AreEqual(1ull, impl.vectorEngine.motionAheadP1DeferredEpoch.load(), L"isolated gap must increment Epoch counter");
+				Assert::AreEqual(0ull, impl.vectorEngine.motionAheadP1DeferredLaneWait.load(), L"isolated gap must not increment LaneWait counter");
+			}
+
+			// 2. Positive control: steady sub-rate gapBefore (steadySubRateGap == true) clears blockingGap and submits cleanly.
+			{
+				std::vector<SubRateNativeQueued> batch{ makeFrame(22u, 1083, true, true) };
+				MotionAhead::AheadView<CauseWalkImpl, SubRateNativeQueued, FakeClock> view{ impl, batch, &clock, rate };
+				MotionAhead::RunQueueWalk(view);
+				Assert::AreEqual<size_t>(1u, impl.vectorEngine.motionProducer->submitted.size(), L"steady sub-rate gap must unblock and submit");
+				Assert::AreEqual(22ull, impl.vectorEngine.motionProducer->submitted[0].first);
+				Assert::AreEqual(1ull, impl.vectorEngine.motionAheadP1DeferredEpoch.load(), L"steady sub-rate submit must not add Epoch deferrals");
+			}
+
+			// 3. LaneWait deferral (epochClear == true, aheadCap == 0 -> cannot offer early P1) increments LaneWait only.
+			{
+				impl.queueAheadCapacity.store(0, std::memory_order_release);
+				std::vector<SubRateNativeQueued> batch{ makeFrame(23u, 1125, false, false) };
+				MotionAhead::AheadView<CauseWalkImpl, SubRateNativeQueued, FakeClock> view{ impl, batch, &clock, rate };
+				MotionAhead::RunQueueWalk(view);
+				Assert::AreEqual<size_t>(1u, impl.vectorEngine.motionProducer->submitted.size(), L"aheadCap == 0 lane wait must defer seq 23");
+				Assert::AreEqual(2ull, impl.vectorEngine.motionAheadP1Deferred.load());
+				Assert::AreEqual(1ull, impl.vectorEngine.motionAheadP1DeferredEpoch.load(), L"LaneWait must not increment Epoch counter");
+				Assert::AreEqual(1ull, impl.vectorEngine.motionAheadP1DeferredLaneWait.load(), L"LaneWait must increment LaneWait counter");
+			}
 		}
 	};
 }

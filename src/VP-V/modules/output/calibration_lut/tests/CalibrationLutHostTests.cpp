@@ -549,8 +549,9 @@ namespace CalibrationLutHostTests
 				struct ScopedHookRelease
 				{
 					CalibrationLutStage::Hook& h;
-					~ScopedHookRelease() { h.Release(); }
-				} hookGuard{ hook };
+					pl_gpu g;
+					~ScopedHookRelease() { h.Release(g); }
+				} hookGuard{ hook, gpu };
 				OutputEncodingRepair::Hook repair;
 				pl_color_repr target{};
 				target.sys = PL_COLOR_SYSTEM_RGB;
@@ -640,7 +641,7 @@ namespace CalibrationLutHostTests
 				hook.SetLut(&uncarryLut);
 				(void)ExtendedRangeGpuProbe::Render(gpu, renderer, planes, c);
 				Assert::IsTrue(hook.SlopeFallbackActive());
-				hook.Release();
+				hook.Release(gpu);
 				Assert::IsFalse(hook.SlopeFallbackActive(), L"Release() must clear SlopeFallbackActive()");
 			}
 			pl_renderer_destroy(&renderer);

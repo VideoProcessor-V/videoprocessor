@@ -389,7 +389,6 @@ namespace CalibrationLutPatchOwnerTest
 		{
 			CalibrationLutStage::Hook hook;
 			hook.Release(nullptr);
-			hook.Release();
 
 			CalibrationLutHost::Adapter adapter;
 			adapter.ReleaseGpu(nullptr);

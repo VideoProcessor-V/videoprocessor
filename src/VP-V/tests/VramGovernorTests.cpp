@@ -1122,5 +1122,106 @@ namespace VramGovernorTestsNs
 			Assert::IsFalse(vr.IsShed(kUserTemporalDetail, nullptr),
 				L"WithdrawAll(&ownerA) must clear ownerA's shed plan so unscoped query sees fullPlan");
 		}
+
+		// EarlyUpload Tier::T2 lossless shed ordering + VramUsers quiet lazy growth (zero version thrash)
+		// + WithdrawAll stale adapter-budget invalidation (prevents a closed renderer's usage poisoning the next).
+		TEST_METHOD(EarlyUploadTierT2ShedsBeforeTdAndQuietLazyGrowthAvoidsVersionThrash)
+		{
+			struct ResetGuard
+			{
+				ResetGuard() { VramUsers::Instance().ResetForTesting(); }
+				~ResetGuard() { VramUsers::Instance().ResetForTesting(); }
+			} resetGuard;
+
+			auto& vr = VramUsers::Instance();
+			const int euOwner = 1, tdOwner = 2;
+
+			// 1. Declare EarlyUpload (Tier::T2 lossless, [256 MiB, 0], held=0) + TD (Tier::T1 lossy, [400 MiB, 0], held=400 MiB).
+			VramUser eu = User(kUserEarlyUpload, "early-upload pool", Tier::T2, 1, { 256, 0 },
+				{ nullptr, "early upload shed by VRAM governor" }, true);
+			VramUser td = User(kUserTemporalDetail, "temporal detail", Tier::T1, 0, { 400, 0 },
+				{ nullptr, "off" }, false);
+			vr.MarkActive(&euOwner, kUserEarlyUpload, true);
+			vr.Declare(&euOwner, eu, 0u);
+			vr.MarkActive(&tdOwner, kUserTemporalDetail, true);
+			vr.Declare(&tdOwner, td, 400 * kMB);
+
+			// Quiet lazy growth inside granted levels[0] (0 -> 24 -> 48 -> 256 MiB) updates Take().heldBytes
+			// accurately WITHOUT bumping VramUsers::Version() (avoids 11x startup Configure() storms).
+			const uint64_t verAfterOpen = vr.Version();
+			for (uint64_t mb : { uint64_t(24), uint64_t(48), uint64_t(256) })
+			{
+				vr.Declare(&euOwner, eu, mb * kMB);
+				Assert::AreEqual(verAfterOpen, vr.Version(),
+					L"lazy slot fill inside declared levels[0] must not bump VramUsers::Version()");
+				Assert::AreEqual((400 + mb) * kMB, vr.Take().heldBytes,
+					L"Take().heldBytes must still reflect live allocated bytes accurately");
+			}
+
+			// Negative control 1: decreasing heldBytes (shed release 256 -> 0 MiB) MUST bump Version() so shortfall clears.
+			vr.Declare(&euOwner, eu, 0u);
+			Assert::IsTrue(vr.Version() > verAfterOpen,
+				L"negative control: releasing heldBytes on shed must bump VramUsers::Version()");
+			const uint64_t verAfterDrop = vr.Version();
+
+			// Under tight budget (500 MiB effective = 625 MiB * 0.80): EarlyUpload (T2 lossless) sheds BEFORE TD (T1).
+			GovernorInput gin;
+			gin.card = Card4GB();
+			gin.card.vramUsageBytes = 400 * kMB;
+			gin.card.vramBudgetBytes = 625 * kMB; // 625 * 0.80 = 500 MiB >= 400 MiB TD, < 656 MiB TD+EU
+			gin.ownUsageBytes = 400 * kMB;
+			gin.users = vr.Take().users;
+			const GovernorPlan tightPlan = PlanVram(gin);
+			Assert::IsTrue(tightPlan.fits);
+			Assert::IsTrue(tightPlan.Find(kUserEarlyUpload)->shed, L"Tier::T2 EarlyUpload must shed first");
+			Assert::IsFalse(tightPlan.Find(kUserTemporalDetail)->shed, L"Tier::T1 Temporal Detail must survive when shedding EarlyUpload suffices");
+			Assert::AreEqual(size_t(0), tightPlan.Find(kUserTemporalDetail)->level);
+
+			// 2. WithdrawAll invalidates stale shared DXGI budget reading (negative control: without WithdrawAll, LastBudget succeeds).
+			constexpr uint64_t kLuid = 0x55AAu;
+			vr.NoteBudget(kLuid, 1200 * kMB, 3584 * kMB, 10.0);
+			uint64_t u = 0, b = 0;
+			Assert::IsTrue(vr.LastBudget(kLuid, u, b, 10.1), L"negative control: fresh budget readable before WithdrawAll");
+			Assert::AreEqual(1200 * kMB, u);
+			vr.WithdrawAll(&euOwner);
+			Assert::IsTrue(vr.Version() > verAfterDrop);
+			Assert::IsFalse(vr.LastBudget(kLuid, u, b, 10.1),
+				L"WithdrawAll releasing a closing renderer's VRAM must invalidate stale LastBudget()");
+		}
+
+		// Team 3: SetGovernorAttached / IsGovernorAttached / HasGovernorPlan lifecycle and WithdrawAll cleanup.
+		BEGIN_TEST_METHOD_ATTRIBUTE(VramUsersGovernorAttachedAndHasPlanLifecycle)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(VramUsersGovernorAttachedAndHasPlanLifecycle)
+		{
+			struct ResetGuard
+			{
+				ResetGuard() { VramUsers::Instance().ResetForTesting(); }
+				~ResetGuard() { VramUsers::Instance().ResetForTesting(); }
+			} resetGuard;
+
+			auto& vr = VramUsers::Instance();
+			const int owner = 1, host = 10, otherHost = 20;
+
+			// Negative control: clean registry reports neither attached governor nor plan.
+			Assert::IsFalse(vr.IsGovernorAttached(), L"clean registry: no governor attached");
+			Assert::IsFalse(vr.HasGovernorPlan(), L"clean registry: no plan published");
+
+			vr.SetGovernorAttached(&owner, true, &host);
+			Assert::IsTrue(vr.IsGovernorAttached(&host), L"attached governor visible on its host");
+			Assert::IsTrue(vr.IsGovernorAttached(nullptr), L"attached governor visible unscoped");
+			Assert::IsFalse(vr.IsGovernorAttached(&otherHost), L"other host unaffected");
+			Assert::IsFalse(vr.HasGovernorPlan(&host), L"attached != plan published yet");
+
+			auto plan = std::make_shared<GovernorPlan>();
+			vr.SetGovernorPlan(&owner, plan, &host);
+			Assert::IsTrue(vr.HasGovernorPlan(&host), L"published plan visible on its host");
+			Assert::IsFalse(vr.HasGovernorPlan(&otherHost), L"other host sees no plan");
+
+			vr.WithdrawAll(&owner);
+			Assert::IsFalse(vr.IsGovernorAttached(), L"WithdrawAll clears attached governor");
+			Assert::IsFalse(vr.HasGovernorPlan(), L"WithdrawAll clears published plan");
+		}
 	};
 }

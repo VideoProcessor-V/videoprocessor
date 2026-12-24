@@ -68,12 +68,22 @@ namespace VideoProcessorTest
 			using type = std::atomic<bool> Producer::*;
 			friend type CamStreamMemberOf(CamCpuFlagTag);
 		};
+		struct CamEnsureTag
+		{
+			using type = bool (Producer::*)(int, int);
+			friend type CamStreamMemberOf(CamEnsureTag);
+		};
 		template struct ExposeCamStreamMember<CamCloseTag, &Producer::CloseCameraSession>;
 		template struct ExposeCamStreamMember<CamCpuFlagTag, &Producer::cpuOnlyForTest>;
+		template struct ExposeCamStreamMember<CamEnsureTag, &Producer::EnsureCameraSession>;
 		inline void InvokeCloseCameraSessionForTest(Producer& p, bool cpuOnlyMode)
 		{
 			(p.*CamStreamMemberOf(CamCpuFlagTag{})).store(cpuOnlyMode, std::memory_order_release);
 			(p.*CamStreamMemberOf(CamCloseTag{}))(false);
+		}
+		inline bool InvokeEnsureCameraSessionForTest(Producer& p, int halfW, int halfH)
+		{
+			return (p.*CamStreamMemberOf(CamEnsureTag{}))(halfW, halfH);
 		}
 
 		struct VramUsersResetGuard
@@ -103,7 +113,7 @@ namespace VideoProcessorTest
 
 		inline const char* StateName(CameraState s)
 		{
-			return s == CameraState::Open ? "Open" : s == CameraState::Failed ? "Failed" : s == CameraState::Opening ? "Opening" : "NotWanted";
+			return s == CameraState::Open ? "Open" : s == CameraState::Failed ? "Failed" : s == CameraState::Opening ? "Opening" : s == CameraState::Shed ? "Shed" : "NotWanted";
 		}
 
 		// R7 (owner rulings R4): a missing-hardware exit FAILS CLOSED on a machine that must have the hardware: VP_TEST_REQUIRE_HARDWARE=1
@@ -1660,6 +1670,135 @@ namespace VideoProcessorTest
 					L"RestartCameraSessionState during device-lost recovery keeps wanted camera session re-armed (never Failed/NotWanted)");
 				producer.SetCameraConsumes(false);
 				Assert::IsTrue(producer.CameraSession() == CameraState::NotWanted);
+			}
+		}
+
+		// Team 3: cold-start open-then-shed guard. With a governor attached and no plan published yet,
+		// EnsureCameraSession declares 0-held demand and stays Opening (never attempts device/NVOF open).
+		// Once a plan sheds kUserNvofCamera, it transitions straight to Shed with FallbackCatalog engaged.
+		BEGIN_TEST_METHOD_ATTRIBUTE(CameraSessionWaitsForGovernorPlanBeforeOpening_ZeroChurnOnShed)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CameraSessionWaitsForGovernorPlanBeforeOpening_ZeroChurnOnShed)
+		{
+			using namespace NvofCameraStream;
+			VramUsersResetGuard vramGuard;
+			auto& vr = VpSkeleton::VramUsers::Instance();
+			const int govOwner = 1;
+
+			Producer producer;
+			struct StopGuard { Producer& p; ~StopGuard() { p.Stop(); } } stopGuard{ producer };
+			vr.SetGovernorAttached(&govOwner, true);
+			producer.SetCameraConsumes(true);
+
+			// 1. Before any GovernorPlan exists: must hold in Opening with 0 held bytes (zero NVOF/texture churn).
+			Assert::IsFalse(InvokeEnsureCameraSessionForTest(producer, 960, 540),
+				L"awaiting governor plan must return false non-blockingly");
+			Assert::AreEqual(StateName(CameraState::Opening), StateName(producer.CameraSession()),
+				L"must remain Opening while awaiting initial governor plan");
+			const VpSkeleton::VramUsers::Snapshot snapOpen = vr.Take();
+			bool foundDemand = false;
+			for (const VpSkeleton::VramUser& u : snapOpen.users)
+			{
+				if (u.id == VpSkeleton::kUserNvofCamera)
+				{
+					foundDemand = true;
+					Assert::IsTrue(!u.levels.empty() && u.levels[0] > 0,
+						L"governor must see real non-zero byte demand on frame 1");
+				}
+			}
+			bool foundHeldOpen = false;
+			for (const auto& h : snapOpen.heldById)
+			{
+				if (h.first == VpSkeleton::kUserNvofCamera)
+				{
+					foundHeldOpen = true;
+					Assert::AreEqual(uint64_t(0), h.second,
+						L"awaiting-plan demand entry must hold 0 bytes");
+				}
+			}
+			Assert::IsTrue(foundDemand && foundHeldOpen, L"kUserNvofCamera must be declared to VramUsers before first plan");
+
+			// 2. Publish a shed plan for kUserNvofCamera: transitions directly to Shed with Rule 4 fallback engaged.
+			auto shedPlan = std::make_shared<VpSkeleton::GovernorPlan>();
+			VpSkeleton::UserGrant g;
+			g.id = VpSkeleton::kUserNvofCamera;
+			g.tier = VpSkeleton::Tier::T1;
+			g.shed = true;
+			g.bytes = 0;
+			shedPlan->grants.push_back(g);
+			vr.SetGovernorPlan(&govOwner, shedPlan);
+
+			Assert::IsFalse(InvokeEnsureCameraSessionForTest(producer, 960, 540));
+			Assert::AreEqual(StateName(CameraState::Shed), StateName(producer.CameraSession()),
+				L"shed plan must transition directly to Shed");
+			Assert::AreEqual(std::string("shed by VRAM governor"), producer.CameraSessionError());
+			const FallbackCatalog::Decision fb = FallbackCatalog::NvofCameraSession(true, false, producer.CameraSessionError());
+			Assert::IsTrue(fb.engaged, L"Rule 4: NvofCameraSession fallback must stay visibly engaged when shed");
+			const VpSkeleton::VramUsers::Snapshot snapShed = vr.Take();
+			for (const auto& h : snapShed.heldById)
+				if (h.first == VpSkeleton::kUserNvofCamera)
+					Assert::AreEqual(uint64_t(0), h.second, L"shed entry must hold 0 bytes");
+		}
+
+		// Team 3 negative control: (A) clearing the shed grant lets EnsureCameraSession advance past both
+		// IsShed and awaiting-plan gates; (B) standalone producer (no governor attached, no plan) does NOT wait in Opening.
+		BEGIN_TEST_METHOD_ATTRIBUTE(CameraSessionNegativeControl_StandaloneWithoutGovernorOrAfterGrant)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CameraSessionNegativeControl_StandaloneWithoutGovernorOrAfterGrant)
+		{
+			using namespace NvofCameraStream;
+			// Part A: same-input un-shed transition clears Shed and passes both governor gates.
+			{
+				VramUsersResetGuard vramGuard;
+				auto& vr = VpSkeleton::VramUsers::Instance();
+				const int govOwner = 1;
+				Producer producer;
+				struct StopGuard { Producer& p; ~StopGuard() { p.Stop(); } } stopGuard{ producer };
+				vr.SetGovernorAttached(&govOwner, true);
+				producer.SetCameraConsumes(true);
+				producer.ForceCameraVramShortForTest(true);
+
+				auto shedPlan = std::make_shared<VpSkeleton::GovernorPlan>();
+				VpSkeleton::UserGrant gShed;
+				gShed.id = VpSkeleton::kUserNvofCamera;
+				gShed.tier = VpSkeleton::Tier::T1;
+				gShed.shed = true;
+				gShed.bytes = 0;
+				shedPlan->grants.push_back(gShed);
+				vr.SetGovernorPlan(&govOwner, shedPlan);
+				Assert::IsFalse(InvokeEnsureCameraSessionForTest(producer, 960, 540));
+				Assert::AreEqual(StateName(CameraState::Shed), StateName(producer.CameraSession()));
+
+				// Replace with an active grant: must advance past IsShed and awaiting-plan gates into try-open (Forced VramShort -> Failed).
+				auto grantPlan = std::make_shared<VpSkeleton::GovernorPlan>();
+				VpSkeleton::UserGrant gAllow;
+				gAllow.id = VpSkeleton::kUserNvofCamera;
+				gAllow.tier = VpSkeleton::Tier::T1;
+				gAllow.shed = false;
+				gAllow.reduced = false;
+				gAllow.bytes = 128ull * 1024ull * 1024ull;
+				grantPlan->grants.push_back(gAllow);
+				vr.SetGovernorPlan(&govOwner, grantPlan);
+				Assert::IsFalse(InvokeEnsureCameraSessionForTest(producer, 960, 540));
+				Assert::AreEqual(StateName(CameraState::Failed), StateName(producer.CameraSession()),
+					L"grant must pass both governor gates and reach try-open (forced VRAM short -> Failed, not Shed/Opening)");
+			}
+
+			// Part B: standalone producer (no governor attached, no plan) opens immediately without waiting in Opening.
+			{
+				VramUsersResetGuard vramGuard;
+				auto& vr = VpSkeleton::VramUsers::Instance();
+				Assert::IsFalse(vr.IsGovernorAttached());
+				Assert::IsFalse(vr.HasGovernorPlan());
+				Producer producer;
+				struct StopGuard { Producer& p; ~StopGuard() { p.Stop(); } } stopGuard{ producer };
+				producer.SetCameraConsumes(true);
+				producer.ForceCameraVramShortForTest(true);
+				Assert::IsFalse(InvokeEnsureCameraSessionForTest(producer, 960, 540));
+				Assert::AreEqual(StateName(CameraState::Failed), StateName(producer.CameraSession()),
+					L"standalone producer with no governor must bypass awaiting-plan wait and reach try-open immediately");
 			}
 		}
 

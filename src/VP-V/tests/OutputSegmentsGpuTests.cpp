@@ -199,8 +199,9 @@ namespace OutputSegmentsGpuTestsNs
 	struct ScopedCalLutRelease
 	{
 		CalibrationLutStage::Hook& lut;
-		explicit ScopedCalLutRelease(CalibrationLutStage::Hook& h) noexcept : lut(h) {}
-		~ScopedCalLutRelease() { lut.Release(); }
+		pl_gpu gpu = nullptr;
+		ScopedCalLutRelease(CalibrationLutStage::Hook& h, pl_gpu g) noexcept : lut(h), gpu(g) {}
+		~ScopedCalLutRelease() { lut.Release(gpu); }
 		ScopedCalLutRelease(const ScopedCalLutRelease&) = delete;
 		ScopedCalLutRelease& operator=(const ScopedCalLutRelease&) = delete;
 	};
@@ -255,7 +256,7 @@ namespace OutputSegmentsGpuTestsNs
 				LedDrive::MeasurementHook measure;
 				ScopedMeasureRelease measureGuard(measure);
 				CalibrationLutStage::Hook lut;
-				ScopedCalLutRelease lutGuard(lut);
+				ScopedCalLutRelease lutGuard(lut, gpu);
 				const std::vector<float> lutData = AffineLut(17);
 				pl_custom_lut customLut{};
 				customLut.signature = 0x5347;
@@ -366,7 +367,7 @@ namespace OutputSegmentsGpuTestsNs
 
 				// Texture-input PL_HOOK_PRE_OUTPUT hook so OutputFinishSegment::Repair actively triggers (TD-17).
 				CalibrationLutStage::Hook lut;
-				ScopedCalLutRelease lutGuard(lut);
+				ScopedCalLutRelease lutGuard(lut, gpu);
 				const std::vector<float> lutData = AffineLut(17);
 				pl_custom_lut customLut{};
 				customLut.signature = 0x5349;
@@ -589,8 +590,8 @@ namespace OutputSegmentsGpuTestsNs
 				pl_d3d11* d = nullptr;
 				~ScopedLutCleanup()
 				{
-					if (l && d && *d)
-						l->Release();
+					if (l)
+						l->Release((d && *d) ? (*d)->gpu : nullptr);
 				}
 			};
 
@@ -646,7 +647,7 @@ namespace OutputSegmentsGpuTestsNs
 				c.extraHooks = m2Hooks;
 				const ExtendedRangeGpuProbe::Result r2 = ExtendedRangeGpuProbe::Render(gpuA, rendA.r, planes, c);
 				Assert::IsTrue(r2.ok, ToWide(r2.error).c_str());
-				lutA.Release();
+				lutA.Release(gpuA);
 			}
 
 			// Step 2: Create device B BEFORE destroying d3dA so Windows LFH cannot reuse gpuA's address for gpuB.
@@ -700,7 +701,7 @@ namespace OutputSegmentsGpuTestsNs
 				cB.extraHooks = m2HooksB;
 				const ExtendedRangeGpuProbe::Result rB = ExtendedRangeGpuProbe::Render(gpuB, rendB.r, planes, cB);
 				Assert::IsTrue(rB.ok, ToWide(rB.error).c_str());
-				lutB.Release();
+				lutB.Release(gpuB);
 				measureB.Release();
 			}
 			pl_d3d11_destroy(&d3dB.d);
@@ -1015,7 +1016,7 @@ namespace OutputSegmentsGpuTestsNs
 			pl_renderer renderer = rig.renderer;
 			{
 				CalibrationLutStage::Hook lut;
-				ScopedCalLutRelease lutGuard(lut);
+				ScopedCalLutRelease lutGuard(lut, gpu);
 				const std::vector<float> lutData = AffineLut(17);
 				pl_custom_lut customLut{};
 				customLut.signature = 0x5348;

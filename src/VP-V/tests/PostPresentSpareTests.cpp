@@ -457,5 +457,83 @@ namespace PostPresentSpareTest
 			Assert::IsTrue(totalSliceSkipped > 0u, L"slice-skip branch exercised");
 			Assert::IsTrue(a.order.size() >= 10u, L"multiple works executed across all 4 slots");
 		}
+
+		// S4 active-share Slice promotion: an unmeasured Slice work with sliceMs > 0 behind a continuously active
+		// measured Core work is promoted once on the next slot so it gets measured (not permanently starved),
+		// while Core retains promotion priority over Slice and sliceMs == 0 (negative control) never promotes Slice.
+		TEST_METHOD(UnmeasuredActiveShareSlicePromotesWhileZeroShareDoesNot)
+		{
+			// 1. Protected path: active slice share (sliceMs = 3.0 > 0.0) promotes unmeasured Slice once on slot 2.
+			{
+				PostPresentSpare slot;
+				std::vector<uint16_t> order;
+				Scripted core(1, SpareClass::Core, 1);
+				core.pending = 1; core.msWhole = 1.0; core.work.Run(0); core.pending = 5; core.order = &order;
+				Scripted slice(2, SpareClass::Slice, 1);
+				slice.pending = 5; slice.msWhole = 1.0; slice.order = &order;   // deliberately unmeasured
+				slot.Register(&core.work);
+				slot.Register(&slice.work);
+
+				const SpareReport r1 = slot.Run(Slot(1, 8.0, 3.0));
+				Assert::AreEqual(1u, r1.ran, L"slot 1: measured Core runs; unmeasured Slice deferred for promotion");
+				Assert::AreEqual(1u, r1.sliceSkipped, L"slot 1: unmeasured Slice skipped after usedMs > 0");
+				Assert::AreEqual(size_t(0), slice.runs.size());
+
+				const SpareReport r2 = slot.Run(Slot(2, 8.0, 3.0));
+				Assert::AreEqual(2u, r2.ran, L"slot 2: promoted Slice runs first, then measured Core");
+				Assert::AreEqual(1ull, slot.Promoted(), L"unmeasured active-share Slice promoted once");
+				Assert::AreEqual(1u, slice.work.Cost().Samples(), L"Slice measured by promoted run");
+
+				const SpareReport r3 = slot.Run(Slot(3, 8.0, 3.0));
+				Assert::AreEqual(2u, r3.ran, L"slot 3: both measured, canonical Core -> Slice order resumes");
+				Assert::AreEqual(1ull, slot.Promoted());
+				const std::vector<uint16_t> want = { 1, 2, 1, 1, 2 };
+				Assert::IsTrue(order == want, L"order: slot1[Core], slot2[Slice, Core], slot3[Core, Slice]");
+			}
+
+			// 2. Same-input negative control: sliceMs == 0.0 (no active slice share) must never promote or run Slice.
+			{
+				PostPresentSpare negSlot;
+				Scripted core(1, SpareClass::Core, 1);
+				core.pending = 1; core.msWhole = 1.0; core.work.Run(0); core.pending = 5;
+				Scripted slice(2, SpareClass::Slice, 1);
+				slice.pending = 5; slice.msWhole = 1.0;
+				negSlot.Register(&core.work);
+				negSlot.Register(&slice.work);
+
+				for (uint64_t k = 1; k <= 3; ++k)
+				{
+					const SpareReport r = negSlot.Run(Slot(k, 8.0, 0.0));
+					Assert::AreEqual(1u, r.ran, L"zero-share control: only Core runs");
+					Assert::AreEqual(1u, r.sliceSkipped, L"zero-share control: Slice stays skipped");
+				}
+				Assert::AreEqual(0ull, negSlot.Promoted(), L"zero-share control: Slice never promoted");
+				Assert::IsTrue(slice.runs.empty(), L"zero-share control: Slice never runs");
+			}
+
+			// 3. Priority check: when both unmeasured Core and unmeasured Slice are deferred on slot 1, Core wins promotion on slot 2.
+			{
+				PostPresentSpare prioSlot;
+				std::vector<uint16_t> order;
+				Scripted measuredCore(1, SpareClass::Core, 1);
+				measuredCore.pending = 1; measuredCore.msWhole = 1.0; measuredCore.work.Run(0);
+				measuredCore.pending = 5; measuredCore.order = &order;
+				Scripted unmeasuredCore(2, SpareClass::Core, 2);
+				unmeasuredCore.pending = 5; unmeasuredCore.msWhole = 1.0; unmeasuredCore.order = &order;
+				Scripted unmeasuredSlice(3, SpareClass::Slice, 1);
+				unmeasuredSlice.pending = 5; unmeasuredSlice.msWhole = 1.0; unmeasuredSlice.order = &order;
+				prioSlot.Register(&measuredCore.work);
+				prioSlot.Register(&unmeasuredCore.work);
+				prioSlot.Register(&unmeasuredSlice.work);
+
+				prioSlot.Run(Slot(1, 10.0, 3.0));   // measuredCore runs; unmeasuredCore + unmeasuredSlice deferred
+				prioSlot.Run(Slot(2, 10.0, 3.0));   // unmeasuredCore MUST win promotion over unmeasuredSlice
+				prioSlot.Run(Slot(3, 10.0, 3.0));   // unmeasuredSlice promoted on slot 3
+				Assert::IsTrue(order.size() >= 3u);
+				Assert::AreEqual<uint16_t>(1u, order[0], L"slot 1: measured Core");
+				Assert::AreEqual<uint16_t>(2u, order[1], L"slot 2: unmeasured Core takes promotion priority over Slice");
+				Assert::IsTrue(unmeasuredSlice.work.Cost().Samples() == 1u, L"slot 3: unmeasured Slice measured after Core");
+			}
+		}
 	};
 }

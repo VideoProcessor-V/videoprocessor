@@ -827,12 +827,24 @@ namespace TextureRestoreModel
 					else { r.x = (std::max)(sN1, old.x); r.y = (std::max)(T1, old.y); r.z = (std::max)(T2, old.z); r.w = (std::max)(F, old.w); }
 					newRef.at(tx, ty) = r;
 					const double bandRatio = (sN1 > 1e-6 * fg) ? (sN2 / sN1) : whiteR21;
-					const double gG = Clamp(std::sqrt((r.x + fg) / ((sN1 + fg) * (1.0 + kGrainMargin))), 1.0, (std::min)(cap, 1.0 + kGrainGainBound));
-					// P-TD E4 (mirrors the REF shader): C1-smooth Parseval spillover subtraction over [EXCESS, EXCESS + SIG_LO].
-					const double r1SpillW = RampMath::Smoothstep<double>(kGrainExcess, kGrainExcess + kTextureSigLo, r.x / (std::max)(r.y, 1e-30), RampMath::SmoothRule::Unguarded);
-					const double r1Sig = (std::max)(r.y - r1SpillW * (std::max)(r.x - sN1, 0.0), T1);
-					double gT1 = Clamp(std::sqrt((r1Sig + ft) / (T1 + kTextureMargin * sN1 + ft)), 1.0, cap);
-					double gT2 = Clamp(std::sqrt((r.z + ft) / (T2 + kTextureMargin * sN2 + ft)), 1.0, cap);
+					// P-TD E4 (mirrors the REF shader): Parseval mid-band spillover consistency * D1 grain-jump gate.
+					const double dGrain = (std::max)(r.x - sN1, 0.0);
+					const double midUnattenuated = RampMath::Smoothstep<double>(1.0 / kGrainExcess, 1.0,
+						(dGrain * whiteR21 + ft) / (std::max)((std::max)(r.z - T2, 0.0) + ft, 1e-30), RampMath::SmoothRule::Unguarded);
+					const double jumpW = midUnattenuated * RampMath::Smoothstep<double>(kGrainExcess, kGrainExcess + kTextureSigLo,
+						r.x / (std::max)(sN1, fg), RampMath::SmoothRule::Unguarded);
+					const double r1Sig = (std::max)(r.y - jumpW * dGrain, T1);
+					const double r2Sig = (std::max)(r.z - jumpW * dGrain * whiteR21, T2);
+					const double r1SpillW = RampMath::Smoothstep<double>(kGrainExcess, kGrainExcess + kTextureSigLo,
+						r.x / (std::max)(r.y, 1e-30), RampMath::SmoothRule::Unguarded);
+					const double r2SpillW = r1SpillW * RampMath::Smoothstep<double>(kGrainExcess, kGrainExcess + kTextureSigLo,
+						(r.x * whiteR21) / (std::max)(r.z, 1e-30), RampMath::SmoothRule::Unguarded);
+					const double grainCap = (std::min)(cap, 1.0 + kGrainGainBound);
+					const double gT1Cap = cap + (grainCap - cap) * (jumpW * r1SpillW);
+					const double gT2Cap = cap + (grainCap - cap) * (jumpW * r2SpillW);
+					const double gG = Clamp(std::sqrt((r.x + fg) / ((sN1 + fg) * (1.0 + kGrainMargin))), 1.0, grainCap);
+					double gT1 = Clamp(std::sqrt((r1Sig + ft) / (T1 + kTextureMargin * sN1 + ft)), 1.0, gT1Cap);
+					double gT2 = Clamp(std::sqrt((r2Sig + ft) / (T2 + kTextureMargin * sN2 + ft)), 1.0, gT2Cap);
 					const double w = RampMath::Smoothstep<double>(kFocusLo, kFocusHi, F, RampMath::SmoothRule::Unguarded) * RampMath::Smoothstep<double>(kFocusLo, kFocusHi, r.w, RampMath::SmoothRule::Unguarded) *
 						RampMath::Smoothstep<double>(kPullLo, kPullHi, F / (std::max)(r.w, 1e-30), RampMath::SmoothRule::Unguarded) *
 						RampMath::Smoothstep<double>(kMidLossLo, kMidLossHi, (T2 + ft) / (r.z + ft), RampMath::SmoothRule::Unguarded) *
@@ -1264,12 +1276,23 @@ namespace TextureRestoreModel
 						FVec4{ (std::max)(sN1, old.x), (std::max)(T1, old.y), (std::max)(T2, old.z), (std::max)(F, old.w) };
 					newRef.at(tx, ty) = r;
 					const float bandRatioG = (sN1 > 1e-6f * fg) ? (sN2 / sN1) : whiteR21;
-					const float gG = (std::max)(1.0f, (std::min)((std::min)(capF, 1.0f + static_cast<float>(kGrainGainBound)), std::sqrt((r.x + fg) / ((sN1 + fg) * (1.0f + static_cast<float>(kGrainMargin))))));
-					// P-TD E4 (mirrors the REF shader): C1-smooth Parseval spillover subtraction over [EXCESS, EXCESS + SIG_LO].
-					const float r1SpillW = ssF(static_cast<float>(kGrainExcess), static_cast<float>(kGrainExcess + kTextureSigLo), r.x / (std::max)(r.y, 1e-30f));
-					const float r1Sig = (std::max)(r.y - r1SpillW * (std::max)(r.x - sN1, 0.0f), T1);
-					const float gT1 = (std::max)(1.0f, (std::min)(capF, std::sqrt((r1Sig + ft) / (T1 + static_cast<float>(kTextureMargin) * sN1 + ft))));
-					const float gT2 = (std::max)(1.0f, (std::min)(capF, std::sqrt((r.z + ft) / (T2 + static_cast<float>(kTextureMargin) * sN2 + ft))));
+					// P-TD E4 (mirrors the REF shader): Parseval mid-band spillover consistency * D1 grain-jump gate.
+					const float excessF = static_cast<float>(kGrainExcess);
+					const float sigHiF = static_cast<float>(kGrainExcess + kTextureSigLo);
+					const float dGrain = (std::max)(r.x - sN1, 0.0f);
+					const float midUnattenuated = ssF(1.0f / excessF, 1.0f,
+						(dGrain * whiteR21 + ft) / (std::max)((std::max)(r.z - T2, 0.0f) + ft, 1e-30f));
+					const float jumpW = midUnattenuated * ssF(excessF, sigHiF, r.x / (std::max)(sN1, fg));
+					const float r1Sig = (std::max)(r.y - jumpW * dGrain, T1);
+					const float r2Sig = (std::max)(r.z - jumpW * dGrain * whiteR21, T2);
+					const float r1SpillW = ssF(excessF, sigHiF, r.x / (std::max)(r.y, 1e-30f));
+					const float r2SpillW = r1SpillW * ssF(excessF, sigHiF, (r.x * whiteR21) / (std::max)(r.z, 1e-30f));
+					const float grainCap = (std::min)(capF, 1.0f + static_cast<float>(kGrainGainBound));
+					const float gT1Cap = capF + (grainCap - capF) * (jumpW * r1SpillW);
+					const float gT2Cap = capF + (grainCap - capF) * (jumpW * r2SpillW);
+					const float gG = (std::max)(1.0f, (std::min)(grainCap, std::sqrt((r.x + fg) / ((sN1 + fg) * (1.0f + static_cast<float>(kGrainMargin))))));
+					const float gT1 = (std::max)(1.0f, (std::min)(gT1Cap, std::sqrt((r1Sig + ft) / (T1 + static_cast<float>(kTextureMargin) * sN1 + ft))));
+					const float gT2 = (std::max)(1.0f, (std::min)(gT2Cap, std::sqrt((r2Sig + ft) / (T2 + static_cast<float>(kTextureMargin) * sN2 + ft))));
 					const float w = ssF(static_cast<float>(kFocusLo), static_cast<float>(kFocusHi), F) *
 						ssF(static_cast<float>(kFocusLo), static_cast<float>(kFocusHi), r.w) *
 						ssF(static_cast<float>(kPullLo), static_cast<float>(kPullHi), F / (std::max)(r.w, 1e-30f)) *

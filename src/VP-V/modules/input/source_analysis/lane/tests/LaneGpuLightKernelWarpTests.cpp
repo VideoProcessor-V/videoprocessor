@@ -821,5 +821,105 @@ namespace VideoProcessorTest
 			Assert::IsTrue(d.reason.find("light level: pending (G6 not wired)") == 0, L"the text names G6");
 			Assert::IsTrue(d.reason.find("2 time(s)") != std::string::npos, L"the count is shown");
 		}
+
+		// Team 1 Hunk 4: Release() and Abandon() must both clear all 6 diagnostic/last-step fields
+		// (m_lastFull, m_lastUsedPrev, m_resetUnexpected, m_lastFrameJ, m_lastFrameV, m_frameWhy).
+		// Re-dirties ALL 6 fields before Release() and again in a fresh sequence before Abandon().
+		BEGIN_TEST_METHOD_ATTRIBUTE(ReleaseAndAbandonClearDiagnosticState)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ReleaseAndAbandonClearDiagnosticState)
+		{
+			auto dirtyAllSix = [](Rig& r, uint64_t baseSeq) {
+				r.FillP11(0);
+				// 1. Establish valid history and force LastUsedPrev() == true.
+				r.RunKernel(baseSeq, false, 0, -1, true, true);
+				r.FillP11(1);
+				r.RunKernel(baseSeq + 1, false, 1, 0, true, true);
+				Assert::IsTrue(r.kernel->LastUsedPrev(), L"precondition: LastUsedPrev must be dirty (true)");
+
+				// 2. Full step with missing prev forces light_level_smoothing engaged (m_resetUnexpected == true).
+				r.RunKernel(baseSeq + 2, false, 0, -1, true, true);
+				const FallbackCatalog::Decision smoothDirty = Find(r.kernel->Fallbacks(), "light_level_smoothing");
+				Assert::IsTrue(!smoothDirty.id.empty() && smoothDirty.engaged,
+					L"precondition: light_level_smoothing must be engaged before reset");
+
+				// 3. Frame-level step (missing P11, with P4 APL) forces m_lastFull == false, non-zero J/V, and m_frameWhy.
+				r.RunKernel(baseSeq + 3, false, 1, -1, false, true);
+				Assert::IsFalse(r.kernel->LastFull(), L"precondition: LastFull must be dirty (false)");
+				Assert::IsTrue(r.kernel->LastFrameJ() > 0.0f && r.kernel->LastFrameV() > 0.0f,
+					L"precondition: LastFrameJ and LastFrameV must be non-zero");
+				const FallbackCatalog::Decision frameDirty = Find(r.kernel->Fallbacks(), "light_level_frame");
+				Assert::IsTrue(!frameDirty.id.empty() && frameDirty.engaged && !frameDirty.reason.empty(),
+					L"precondition: light_level_frame must be engaged with non-empty m_frameWhy");
+			};
+
+			auto assertAllSixCleared = [](const Rig& r, const wchar_t* tag) {
+				Assert::IsTrue(r.kernel->LastFull(), tag);
+				Assert::IsFalse(r.kernel->LastUsedPrev(), tag);
+				Assert::AreEqual(0.0f, r.kernel->LastFrameJ(), 0.0f, tag);
+				Assert::AreEqual(0.0f, r.kernel->LastFrameV(), 0.0f, tag);
+				const FallbackCatalog::Decision smoothClean = Find(r.kernel->Fallbacks(), "light_level_smoothing");
+				Assert::IsFalse(smoothClean.engaged, tag);
+				const FallbackCatalog::Decision frameClean = Find(r.kernel->Fallbacks(), "light_level_frame");
+				Assert::IsFalse(frameClean.engaged, tag);
+			};
+
+			// Check Release(): also test LastUsedPrev == true -> false directly.
+			{
+				Rig r;
+				r.Init();
+				r.FillP11(0);
+				r.RunKernel(r.Seq0(), false, 0, -1, true, true);
+				r.FillP11(1);
+				r.RunKernel(r.Seq0() + 1, false, 1, 0, true, true);
+				Assert::IsTrue(r.kernel->LastUsedPrev(), L"precondition: LastUsedPrev true before Release");
+				r.kernel->Release(r.fixture.Gpu());
+				Assert::IsFalse(r.kernel->LastUsedPrev(), L"Release must clear LastUsedPrev");
+
+				dirtyAllSix(r, r.Seq0() + 10);
+				r.kernel->Release(r.fixture.Gpu());
+				assertAllSixCleared(r, L"Release must clear all 6 diagnostic fields");
+			}
+
+			// Check Abandon(): fresh Rig, re-dirty ALL 6 fields (never call Abandon immediately after Release).
+			{
+				Rig r;
+				r.Init();
+				r.FillP11(0);
+				r.RunKernel(r.Seq0(), false, 0, -1, true, true);
+				r.FillP11(1);
+				r.RunKernel(r.Seq0() + 1, false, 1, 0, true, true);
+				Assert::IsTrue(r.kernel->LastUsedPrev(), L"precondition: LastUsedPrev true before Abandon");
+				r.kernel->Abandon();
+				Assert::IsFalse(r.kernel->LastUsedPrev(), L"Abandon must clear LastUsedPrev");
+
+				Rig r2;
+				r2.Init();
+				dirtyAllSix(r2, r2.Seq0());
+				r2.kernel->Abandon();
+				assertAllSixCleared(r2, L"Abandon must clear all 6 diagnostic fields");
+			}
+		}
+
+		// Wave 2 Deep Sweep B3-2: LightLevelKernel::Abandon() must clear m_store so a subsequent Prepare()
+		// fails cleanly ("no texture store") instead of dereferencing a dangling/old IStaticTextures store.
+		BEGIN_TEST_METHOD_ATTRIBUTE(AbandonClearsStaticTextureStore)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AbandonClearsStaticTextureStore)
+		{
+			Rig r;
+			r.Init();
+			Assert::IsTrue(r.kernel->Prepare(r.fixture.Gpu(), r.disp->Dispatcher(), r.dims),
+				L"negative control: Prepare succeeds while m_store is bound");
+
+			// Abandon must clear m_store (matching sibling RegionStatsKernel::Abandon()).
+			r.kernel->Abandon();
+			Assert::IsFalse(r.kernel->Prepare(r.fixture.Gpu(), r.disp->Dispatcher(), r.dims),
+				L"B3-2: Prepare after Abandon must fail cleanly instead of reusing old m_store");
+			Assert::IsTrue(r.kernel->LastError().find("no texture store") != std::string::npos,
+				L"B3-2: failure must report missing texture store visibly");
+		}
 	};
 }

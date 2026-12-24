@@ -1609,7 +1609,9 @@ namespace VideoProcessorTest
 				o.bytes = (r.seq == 4u) ? softLeftBytes : crispBytes;
 				return true;
 			};
-			Assert::IsTrue(memo.RegisterOwnerFill(kEdgeMap, AcquireForm::Cpu, kEdgeMapUnit, fe)
+			const std::string edgeUnit = SkeletonMemo::OwnerUnitOf(kEdgeMap);
+			Assert::IsFalse(edgeUnit.empty());
+			Assert::IsTrue(memo.RegisterOwnerFill(kEdgeMap, AcquireForm::Cpu, edgeUnit, fe)
 				== SkeletonMemo::Registration::Registered);
 
 			FillConfig cfg;
@@ -1672,6 +1674,119 @@ namespace VideoProcessorTest
 			p11Mod.reset();
 			Assert::IsFalse(memo.HasOwnerFill(kP11RegionBlockStats, AcquireForm::Cpu),
 				L"~P11CropModule() unregisters CPU owner fill cleanly");
+		}
+
+		// Team 2 Hunk 2.1: FocusMapFill skips kP2VectorPair Acquire when sampleSeq is Released or AheadOfSeal,
+		// preventing spurious lastCause_[kP2VectorPair] latches, while still acquiring active missing frames.
+		// Tracks p11Calls so both skip assertions prove FocusMapFill actually passed kEdgeMap and reached line 194.
+		BEGIN_TEST_METHOD_ATTRIBUTE(FocusMapFillSkipsP2AcquireWhenReleasedOrAheadAndStillAcquiresActive)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FocusMapFillSkipsP2AcquireWhenReleasedOrAheadAndStillAcquiresActive)
+		{
+			using namespace VpSkeleton;
+
+			const Geometry g = Geometry::Make(kW, kH);
+			const std::vector<uint8_t> edgeBytes = EdgeScene(g, [](int, int) { return true; });
+			const std::vector<uint8_t> p11Bytes = FloatBytes(ConfidentP11Scene(g));
+
+			SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());
+			int hostKey = 0;
+			memo.SetHost(&hostKey);
+			// Permit ahead-of-seal CPU fills for kEdgeMap / kP11RegionBlockStats so FocusMapFill(12) reaches kP2VectorPair.
+			QueueWindow win;
+			win.back = 1;
+			win.ahead = 4;
+			win.aheadCompute = 4;
+			memo.SetWindow(win);
+
+			OwnerFill fe;
+			fe.keepFrames = 10;
+			fe.fill = [&](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& o) {
+				o.bytes = edgeBytes;
+				return true;
+			};
+			const std::string edgeUnit = SkeletonMemo::OwnerUnitOf(kEdgeMap);
+			Assert::IsFalse(edgeUnit.empty());
+			Assert::IsTrue(memo.RegisterOwnerFill(kEdgeMap, AcquireForm::Cpu, edgeUnit, fe)
+				== SkeletonMemo::Registration::Registered);
+
+			int p11Calls = 0;
+			OwnerFill f11;
+			f11.keepFrames = 10;
+			f11.fill = [&](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& o) {
+				++p11Calls;
+				o.bytes = p11Bytes;
+				return true;
+			};
+			const std::string p11Unit = SkeletonMemo::OwnerUnitOf(kP11RegionBlockStats);
+			Assert::IsFalse(p11Unit.empty());
+			Assert::IsTrue(memo.RegisterOwnerFill(kP11RegionBlockStats, AcquireForm::Cpu, p11Unit, f11)
+				== SkeletonMemo::Registration::Registered);
+
+			int p2Calls = 0;
+			bool serveP2 = false;
+			const std::vector<uint8_t> p2Grid = Field(g, 0.0, 0.0);
+			OwnerFill f2;
+			f2.keepFrames = 0;
+			f2.fill = [&](const OwnerFillRequest& r, SkeletonMemo&, OwnerFillOutput& o) {
+				++p2Calls;
+				if (!serveP2) {
+					o.declineReason = "p2 cpu form: no pair ahead for frame " + std::to_string(r.seq);
+					return false;
+				}
+				o.bytes = p2Grid;
+				return true;
+			};
+			const std::string p2Unit = SkeletonMemo::OwnerUnitOf(kP2VectorPair);
+			Assert::IsFalse(p2Unit.empty());
+			Assert::IsTrue(memo.RegisterOwnerFill(kP2VectorPair, AcquireForm::Cpu, p2Unit, f2)
+				== SkeletonMemo::Registration::Registered);
+
+			FillConfig cfg;
+			cfg.geometry = [](uint64_t, int& w, int& h) { w = kW; h = kH; return true; };
+			cfg.p2Expected = []() { return true; };
+			OwnerFill fFocus = MakeOwnerFill(cfg);
+			fFocus.keepFrames = 10;
+			Assert::IsTrue(memo.RegisterOwnerFill(kFocusMap, AcquireForm::Cpu, kUnitPath, fFocus)
+				== SkeletonMemo::Registration::Registered);
+
+			// 1. AheadOfSeal(11) == true (lastSeal == 10): FocusMapFill(12) MUST reach P11 (proving non-vacuous) and skip P2 Acquire.
+			memo.OnSeal(10u);
+			Assert::IsTrue(memo.AheadOfSeal(11u), L"precondition: sampleSeq 11 is ahead of seal 10");
+			const int p11BeforeAhead = p11Calls;
+			(void)memo.Acquire(kFocusMap, 12u, AcquireForm::Cpu);
+			Assert::IsTrue(p11Calls > p11BeforeAhead, L"non-vacuous guard: FocusMapFill(12) must have passed kEdgeMap and reached P11");
+			Assert::AreEqual(0, p2Calls, L"AheadOfSeal sampleSeq must skip kP2VectorPair owner fill");
+			Assert::IsTrue(memo.CountersOf(kP2VectorPair).Unavailable() == 0u, L"AheadOfSeal must not record unavailable");
+			Assert::IsTrue(memo.LastCause(kP2VectorPair).empty(), L"no spurious lastCause_ on ahead-of-seal sampleSeq");
+
+			// 2. Released(9) == true after advancing seals (keepFrames = 10 retains kEdgeMap/kP11 at 9 so FocusMapFill(10) reaches line 194).
+			Assert::IsTrue(memo.Acquire(kEdgeMap, 8u, AcquireForm::Cpu).Ok());
+			Assert::IsTrue(memo.Acquire(kEdgeMap, 9u, AcquireForm::Cpu).Ok());
+			Assert::IsTrue(memo.Acquire(kP11RegionBlockStats, 9u, AcquireForm::Cpu).Ok());
+			memo.OnSeal(16u);
+			Assert::IsTrue(memo.Released(9u), L"precondition: sampleSeq 9 is released after sealing 16");
+			Assert::IsTrue(memo.Acquire(kFocusMap, 10u, AcquireForm::Cpu).Ok(),
+				L"non-vacuous guard: FocusMapFill(10) must pass retained kEdgeMap/kP11 and skip P2");
+			Assert::AreEqual(0, p2Calls, L"Released sampleSeq must skip kP2VectorPair owner fill");
+			Assert::IsTrue(memo.CountersOf(kP2VectorPair).Unavailable() == 0u, L"Released sampleSeq must not record unavailable");
+			Assert::IsTrue(memo.LastCause(kP2VectorPair).empty(), L"no spurious lastCause_ on released sampleSeq");
+
+			// 3. Same-input negative control: active, unreleased, non-ahead sampleSeq (15 <= lastSeal 16) MUST invoke P2 Acquire.
+			Assert::IsFalse(memo.Released(15u));
+			Assert::IsFalse(memo.AheadOfSeal(15u));
+			(void)memo.Acquire(kFocusMap, 16u, AcquireForm::Cpu);
+			Assert::AreEqual(1, p2Calls, L"negative control: active missing sampleSeq 15 must invoke kP2VectorPair Acquire");
+			Assert::IsTrue(Contains(memo.LastCause(kP2VectorPair), "p2 cpu form: no pair ahead for frame 15"),
+				L"negative control: real current-frame miss must stay visibly latched");
+
+			// 4. Positive serve: once P2 serves, Acquire(kFocusMap, 17) (sampleSeq 16) serves P2 cleanly.
+			serveP2 = true;
+			const AcquireResult rServed = memo.Acquire(kFocusMap, 17u, AcquireForm::Cpu);
+			Assert::IsTrue(rServed.Ok(), L"FocusMap succeeds once P2 serves active frame");
+			Assert::AreEqual(2, p2Calls);
 		}
 
 		// SEAM-05 + SEAM-19: EdgeMapModule auto-enables CPU readback when LaneGraphOf(host) admits kFocusMap (or kEdgeMap),

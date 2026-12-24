@@ -19,6 +19,8 @@
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/FallbackStatus.h>
 #include <VP-V/core/lib/GeneralRate.h>
+#include <VP-V/modules/input/capture/CapturePayload.h>
+#include <VP-V/modules/input/source_analysis/VpvAnalysisLuma.h>
 
 #include <cmath>
 #include <limits>
@@ -109,6 +111,144 @@ namespace CfcSmallTest
 			const FallbackCatalog::Decision window = share.Note(1000ull, false, true, false, 1000ull);   // the window closes
 			Assert::AreEqual(std::string("early upload frames"), window.id);
 			Assert::AreNotEqual(window.id, FallbackCatalog::EarlyUploadPoolFull(1ull).id);
+		}
+
+		// Team 4 Item 11a / F4-M2: exercises the production IN-C3 idle-release latch helper
+		// Vpv::Capture::UpdateEarlyPoolFullLatch directly (64-bit, restart, lastIncMs==0).
+		BEGIN_TEST_METHOD_ATTRIBUTE(EarlyUploadPoolFullIdleReleaseWindowHandles64BitAndRestart)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EarlyUploadPoolFullIdleReleaseWindowHandles64BitAndRestart)
+		{
+			static constexpr uint64_t kWindow = 10000ull;
+			uint64_t lastSeen = 0;
+			uint64_t lastIncMs = 0;
+			uint64_t shown = 0;
+			uint64_t shownAtMs = 0;
+			FallbackCatalog::Decision last = FallbackCatalog::EarlyUploadPoolFull(0ull);
+			auto step = [&](uint64_t noSlot, uint64_t nowMs) {
+				const Vpv::Capture::EarlyPoolFullLatchResult r =
+					Vpv::Capture::UpdateEarlyPoolFullLatch(noSlot, nowMs, kWindow, lastSeen, lastIncMs, shown, shownAtMs);
+				if (r.emit)
+					last = FallbackCatalog::EarlyUploadPoolFull(r.publishedCount);
+			};
+
+			// Negative control: noSlot == 0 stays released.
+			step(0ull, 1000ull);
+			Assert::IsFalse(last.engaged);
+
+			// 64-bit increment engages immediately and holds below kWindow.
+			constexpr uint64_t kBig = 5000000000ull;
+			step(kBig, 2000ull);
+			Assert::IsTrue(last.engaged);
+			Assert::IsTrue(Contains(last.reason, std::to_string(kBig)));
+			step(kBig, 11999ull);
+			Assert::IsTrue(last.engaged, L"must remain engaged strictly below 10000 ms");
+
+			// Idle past kWindow releases while caller's cumulative count remains kBig.
+			step(kBig, 12000ull);
+			Assert::IsFalse(last.engaged, L"must release at >= 10000 ms idle");
+			Assert::AreEqual(kBig, lastSeen, L"cumulative count preserved");
+
+			// External pool restart (noSlot < lastSeen): resets safely and guards lastIncMs == 0.
+			step(0ull, 13000ull);
+			Assert::AreEqual(0ull, lastIncMs);
+			Assert::AreEqual(0ull, shown);
+			Assert::IsFalse(last.engaged);
+			step(2ull, 14000ull);
+			Assert::IsTrue(last.engaged, L"new increment after restart must re-engage");
+			Assert::IsTrue(Contains(last.reason, "2 frame(s)"));
+		}
+
+		// Team 7 L4-1: NativePlanarEarly derives rawFullRange and contract.sampleRange together for P010 & P210.
+		BEGIN_TEST_METHOD_ATTRIBUTE(NativePlanarEarlyContract_FullAndLimitedRange)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(NativePlanarEarlyContract_FullAndLimitedRange)
+		{
+			struct Contract {
+				VideoFrameSampleRange sampleRange = VideoFrameSampleRange::UNKNOWN;
+				uint8_t colorDepth = 0;
+				uint8_t bitShift = 0;
+			};
+			const struct Case { int nominal; int overrideMode; bool expectFull; } cases[] = {
+				{ 0, 0, false },
+				{ 1, 0, true },
+				{ 2, 0, false },
+				{ 2, 2, true },
+				{ 1, 1, false },   // negative control: override=1 forces LIMITED over kNominalRangeFull
+				{ 0, 2, true },
+			};
+			for (VideoFrameEncoding enc : { VideoFrameEncoding::P010, VideoFrameEncoding::P210 })
+			{
+				for (const Case& tc : cases)
+				{
+					bool rawFull = !tc.expectFull;
+					Contract c;
+					Assert::IsTrue(Vpv::Capture::ApplyNativePlanarEarlyContract(
+						enc, tc.nominal, tc.overrideMode,
+						VideoFrameSampleRange::FULL, VideoFrameSampleRange::LIMITED,
+						rawFull, c));
+					Assert::AreEqual(tc.expectFull, rawFull);
+					Assert::AreEqual(
+						static_cast<int>(tc.expectFull ? VideoFrameSampleRange::FULL : VideoFrameSampleRange::LIMITED),
+						static_cast<int>(c.sampleRange));
+				}
+			}
+		}
+
+		// Team 7 L4-2: NativePlanarEarly encoding bit-layout table rejects unknown encodings without mutating contract.
+		BEGIN_TEST_METHOD_ATTRIBUTE(NativePlanarEarlyContract_EncodingBitLayoutTable)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(NativePlanarEarlyContract_EncodingBitLayoutTable)
+		{
+			const auto p010 = Vpv::Capture::DeriveNativePlanarBitLayout(VideoFrameEncoding::P010);
+			Assert::IsTrue(p010.valid && p010.colorDepth == 10u && p010.bitShift == 6u);
+			const auto p210 = Vpv::Capture::DeriveNativePlanarBitLayout(VideoFrameEncoding::P210);
+			Assert::IsTrue(p210.valid && p210.colorDepth == 10u && p210.bitShift == 6u);
+			const auto nv12 = Vpv::Capture::DeriveNativePlanarBitLayout(Vpv::FileEncoding::kNv12);
+			Assert::IsTrue(nv12.valid && nv12.colorDepth == 8u && nv12.bitShift == 0u);
+			const auto p016 = Vpv::Capture::DeriveNativePlanarBitLayout(Vpv::FileEncoding::kP016);
+			Assert::IsTrue(p016.valid && p016.colorDepth == 16u && p016.bitShift == 0u);
+
+			// Negative control: unknown encoding returns valid == false and leaves outContract untouched.
+			struct Contract {
+				VideoFrameSampleRange sampleRange = VideoFrameSampleRange::FULL;
+				uint8_t colorDepth = 12u;
+				uint8_t bitShift = 4u;
+			} sentinel;
+			bool rawFull = true;
+			const auto unknownEnc = static_cast<VideoFrameEncoding>(999);
+			Assert::IsFalse(Vpv::Capture::DeriveNativePlanarBitLayout(unknownEnc).valid);
+			Assert::IsFalse(Vpv::Capture::ApplyNativePlanarEarlyContract(
+				unknownEnc, 1, 0,
+				VideoFrameSampleRange::FULL, VideoFrameSampleRange::LIMITED,
+				rawFull, sentinel));
+			Assert::AreEqual(static_cast<int>(VideoFrameSampleRange::FULL), static_cast<int>(sentinel.sampleRange));
+			Assert::AreEqual(uint8_t(12u), sentinel.colorDepth);
+			Assert::AreEqual(uint8_t(4u), sentinel.bitShift);
+		}
+
+		// Team 7 L4-4: VpvResolveNonDvSampleRangeOverride forwards NativePlanarEarly contract sample range.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ResolveNonDvSampleRange_ForwardsNativePlanarEarly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ResolveNonDvSampleRange_ForwardsNativePlanarEarly)
+		{
+			Assert::AreEqual(
+				static_cast<int>(VideoFrameSampleRange::FULL),
+				static_cast<int>(VpvResolveNonDvSampleRangeOverride(false, std::string(), 0u, 0u, false, false, false, true, VideoFrameSampleRange::FULL)));
+			Assert::AreEqual(
+				static_cast<int>(VideoFrameSampleRange::LIMITED),
+				static_cast<int>(VpvResolveNonDvSampleRangeOverride(false, std::string(), 0u, 0u, false, false, false, true, VideoFrameSampleRange::LIMITED)));
+			// Negative controls: UNKNOWN range or Original pathway returns UNKNOWN.
+			Assert::AreEqual(
+				static_cast<int>(VideoFrameSampleRange::UNKNOWN),
+				static_cast<int>(VpvResolveNonDvSampleRangeOverride(false, std::string(), 0u, 0u, false, false, false, true, VideoFrameSampleRange::UNKNOWN)));
+			Assert::AreEqual(
+				static_cast<int>(VideoFrameSampleRange::UNKNOWN),
+				static_cast<int>(VpvResolveNonDvSampleRangeOverride(true, std::string(), 0u, 0u, false, false, false, true, VideoFrameSampleRange::FULL)));
 		}
 	};
 

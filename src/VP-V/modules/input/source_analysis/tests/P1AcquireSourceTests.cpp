@@ -29,8 +29,11 @@
 #include <VP-V/tests/SyntheticAnalysisFrames.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1071,6 +1074,275 @@ namespace P1AcquireSourceTestsNs
 				Assert::IsTrue(afterDropOk && afterDropHow == P1ReadKind::LiveFill,
 					L"unlatched LanePending entry remains acquirable once lane grant drops");
 			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(P1CpuFillLaneWaitBreaksWorkerAdoptAbBaDeadlockAndPreservesNonWaitingDedupe)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P1CpuFillLaneWaitBreaksWorkerAdoptAbBaDeadlockAndPreservesNonWaitingDedupe)
+		{
+			struct ComputeOnceScope {
+				bool prevEnabled = false;
+				ComputeOnce::ThreadFrame prevFrame;
+				ComputeOnceScope()
+					: prevEnabled(ComputeOnce::Enabled())
+					, prevFrame(ComputeOnce::Current())
+				{
+					ComputeOnce::SetEnabled(true);
+					ComputeOnce::Global().Reset();
+					ComputeOnce::Current() = ComputeOnce::ThreadFrame();
+				}
+				~ComputeOnceScope()
+				{
+					ComputeOnce::Global().Reset();
+					ComputeOnce::Current() = prevFrame;
+					ComputeOnce::SetEnabled(prevEnabled);
+				}
+			} co;
+
+			struct LaneBackedDemand : Vpv::Skeleton::IExternalDemand {
+				SkeletonMemo* memo = nullptr;
+				LaneLease lease;
+				void SetExternalDemand(const void*, const void*, const std::vector<ConsumerDecl>&,
+					const std::vector<ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				LaneLease LeaseFor(const void*, ProductId id) override
+				{
+					return id == kP1HalfLuma ? lease : LaneLease();
+				}
+				SkeletonMemo::Registration RegisterOwnerFill(ProductId id, AcquireForm form,
+					const std::string& unit, OwnerFill fill) override
+				{
+					return memo ? memo->RegisterOwnerFill(id, form, unit, std::move(fill))
+						: SkeletonMemo::Registration::Registered;
+				}
+				bool UnregisterOwnerFill(ProductId id, AcquireForm form, const std::string& unit) override
+				{
+					return memo ? memo->UnregisterOwnerFill(id, form, unit) : true;
+				}
+			};
+
+			struct FakeLaneSkeleton : Vpv::Hub::ISkeletonModule {
+				LaneBackedDemand demand;
+				const char* Name() const override { return "test.p1_cpu_fill.abba_deadlock_skeleton"; }
+				void* Query(const char* id) override
+				{
+					return id != nullptr && std::strcmp(id, Vpv::Skeleton::kExternalDemandQueryId) == 0
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(&demand) : nullptr;
+				}
+			};
+
+			struct HubResetGuard {
+				~HubResetGuard() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); }
+			} hubGuard;
+			Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+
+			const Frame f = Make(Kind::P010, 5);
+			SourceFrameView view;
+			Assert::IsTrue(VpFrameAnalysis::SourceViewOf(f.source, view));
+			std::vector<uint8_t> refEngine8;
+			int refW = 0, refH = 0;
+			{
+				ComputeOnce::SetEnabled(false);
+				Assert::IsTrue(MotionAhead::HalfLuma8(f.source, refEngine8, refW, refH));
+				ComputeOnce::SetEnabled(true);
+			}
+
+			ConsumerDecl c;
+			c.id = 9992;
+			c.name = "test_p1_abba";
+			c.hasReducedMode = true;
+			c.consumes[0].product = kP1HalfLuma;
+			c.count = 1;
+			GraphSettings gs;
+			gs.dims = Dims{ view.width, view.height };
+			gs.laneLead = 1;
+			gs.queueDepth = 4;
+			const Graph graph = BuildGraph(SkeletonProducts(), std::vector<ConsumerDecl>{ c }, gs);
+			Assert::IsTrue(graph.valid && graph.Find(kP1HalfLuma) != nullptr);
+
+			VpIndicator::Indicator indicator(1u, 64u);
+			SlotTable table(graph);
+			table.SetStampSource([&indicator](uint64_t s) { return indicator.StampOf(s); });
+			table.SetIndicator(&indicator);
+			CpuBuffers bufs(*graph.Find(kP1HalfLuma));
+			SlotSet* set = table.Find(kP1HalfLuma);
+			Assert::IsNotNull(set);
+			set->SetLaneGranted(true);
+			const size_t halfBytes = VpLaneProducts::HalfLumaBytes(Dims{ view.width, view.height });
+			Assert::AreEqual(halfBytes, bufs.Bytes());
+
+			int host = 0;
+			SkeletonMemo memo;
+			memo.SetHost(&host);
+			memo.SetRenderThread(std::this_thread::get_id());   // main thread is render thread; worker threads are off-render
+			std::unique_ptr<FakeLaneSkeleton> sk(new FakeLaneSkeleton());
+			sk->demand.memo = &memo;
+			sk->demand.lease = LaneLease::Borrow(&table, &bufs, &indicator);
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(sk));
+			Vpv::FrameAnalysis::RegisterP1CpuModule();
+			Vpv::FrameAnalysis::NoteP1CpuDemand(&host, true);
+			Vpv::FrameAnalysis::OfferP1CpuSource(&host, 3, f.source);
+
+			// Part 1: Proven AB-BA deadlock scenario from QuickWaveSeal (legRet).
+			// Thread B holds SlotState::Claimed on frame 3; Thread A enters Acquire(kP1HalfLuma, 3) -> P1CpuFill ->
+			// ClaimResult::Stale -> EnterLaneWait(); Thread B calls memo.CopyPublished(kP1HalfLuma, 3, ...) (adopt_).
+			// With EnterLaneWait, CopyPublished returns false immediately instead of blocking on cv_, Thread B computes
+			// U3 once and publishes the slot, and Thread A adopts the published bytes with 0 timeouts and 0 duplicates.
+			struct AbbaState {
+				std::mutex m;
+				std::condition_variable cv;
+				bool claimed = false;
+				bool sawLaneWaiter = false;
+				bool threadADone = false;
+				bool threadBDone = false;
+				bool threadAOk = false;
+				bool threadBAdopted = false;
+				bool threadBPublished = false;
+				P1ReadKind how = P1ReadKind::None;
+				std::vector<uint8_t> got;
+				int gw = 0;
+				int gh = 0;
+			};
+			const auto st = std::make_shared<AbbaState>();
+			ComputeOnce::Global().Reset();
+
+			std::thread threadB([&, st]() {
+				LaneTicket t;
+				const bool didClaim = (set->Claim(3, Provenance::AheadLane, ~uint64_t(0), &t) == ClaimResult::Claimed);
+				{
+					std::lock_guard<std::mutex> lk(st->m);
+					st->claimed = didClaim;
+				}
+				st->cv.notify_all();
+				if (didClaim) {
+					// Wait deterministically until Thread A has entered Entry::Filling AND EnterLaneWait()
+					// inside P1CpuFill's Stale wait loop before Thread B calls CopyPublished (adopt_).
+					const auto syncDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+					while (!memo.HasLaneWaiter(kP1HalfLuma, 3, AcquireForm::Cpu)
+						&& std::chrono::steady_clock::now() < syncDeadline) {
+						std::this_thread::yield();
+					}
+					st->sawLaneWaiter = memo.HasLaneWaiter(kP1HalfLuma, 3, AcquireForm::Cpu);
+					st->threadBAdopted = memo.CopyPublished(kP1HalfLuma, 3, bufs.Ring(t.slot), halfBytes);
+					if (!st->threadBAdopted && set->StartWriting(t)) {
+						const ComputeOnce::FrameScope fs(3, "lane", int64_t(kP1HalfLuma));
+						const bool computed = VpLaneProducts::ComputeHalfLuma(view, bufs.Ring(t.slot), halfBytes);
+						set->LaneHeader(t).reads = graph.Find(kP1HalfLuma)->reads;
+						set->LaneHeader(t).honoured = indicator.StampOf(3);
+						st->threadBPublished = computed && (set->Publish(t) == PublishResult::Published);
+					}
+				}
+				{
+					std::lock_guard<std::mutex> lk(st->m);
+					st->threadBDone = true;
+				}
+				st->cv.notify_all();
+			});
+
+			std::thread threadA([&, st]() {
+				{
+					std::unique_lock<std::mutex> lk(st->m);
+					st->cv.wait_for(lk, std::chrono::seconds(3), [&st]() { return st->claimed; });
+				}
+				VpFrameAnalysis::P1AcquireSource reader(
+					[&memo](uint64_t seq) { return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu); });
+				st->threadAOk = reader.ReadEngine8(3, f.source, st->got, st->gw, st->gh, st->how);
+				{
+					std::lock_guard<std::mutex> lk(st->m);
+					st->threadADone = true;
+				}
+				st->cv.notify_all();
+			});
+
+			bool bothDone = false;
+			{
+				std::unique_lock<std::mutex> lk(st->m);
+				bothDone = st->cv.wait_for(lk, std::chrono::seconds(3), [&st]() {
+					return st->threadADone && st->threadBDone;
+				});
+			}
+			threadA.join();
+			threadB.join();
+
+			Assert::IsTrue(bothDone, L"AB-BA deadlock check must complete well within safety timeout");
+			Assert::IsTrue(st->claimed, L"Thread B claimed frame 3 slot");
+			Assert::IsTrue(st->sawLaneWaiter, L"Thread A must have entered EnterLaneWait before Thread B called CopyPublished");
+			Assert::IsFalse(st->threadBAdopted, L"CopyPublished must return false immediately when filler is waiting on lane slot");
+			Assert::IsTrue(st->threadBPublished, L"Thread B must finish and publish frame 3");
+			Assert::IsTrue(st->threadAOk && st->how == P1ReadKind::LiveFill && st->gw == refW && st->gh == refH && st->got == refEngine8,
+				L"Thread A must read exact published P1 bytes without timing out or skipping");
+			Assert::AreEqual<uint64_t>(0u, memo.CountersOf(kP1HalfLuma).unavailable[size_t(AcquireCause::LanePending)],
+				L"zero LanePending timeouts on broken AB-BA cycle");
+			uint64_t u3Calls = 0;
+			uint64_t u3Dups = 0;
+			for (const ComputeOnce::UnitRow& row : ComputeOnce::Global().Rows()) {
+				if (row.unit == "U3") {
+					u3Calls += row.calls;
+					u3Dups += row.dupFrames;
+				}
+			}
+			Assert::AreEqual<uint64_t>(1u, u3Calls, L"U3 must execute exactly once across Thread A and Thread B");
+			Assert::AreEqual<uint64_t>(0u, u3Dups, L"zero duplicate U3 executions across Thread A and Thread B");
+
+			// Part 2 (Negative control on same SkeletonMemo): when a filler is actively computing (NOT calling EnterLaneWait),
+			// CopyPublished MUST still wait for Entry::Ready and adopt the bytes (preserving TooEarly U3 deduplication).
+			struct NonWaitState {
+				std::mutex m;
+				std::condition_variable cv;
+				bool inFill = false;
+				bool releaseFill = false;
+				bool copyOk = false;
+				std::vector<uint8_t> copied;
+			};
+			const auto nw = std::make_shared<NonWaitState>();
+			SkeletonMemo dedupeMemo;
+			OwnerFill slowFill;
+			slowFill.renderThreadOnly = false;
+			slowFill.fill = [nw](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& out) {
+				{
+					std::lock_guard<std::mutex> lk(nw->m);
+					nw->inFill = true;
+				}
+				nw->cv.notify_all();
+				{
+					std::unique_lock<std::mutex> lk(nw->m);
+					nw->cv.wait_for(lk, std::chrono::seconds(3), [&nw]() { return nw->releaseFill; });
+				}
+				out.bytes = { 0x11, 0x22, 0x33, 0x44 };
+				return true;
+			};
+			Assert::IsTrue(dedupeMemo.RegisterOwnerFill(kP1HalfLuma, AcquireForm::Cpu, "input/source_analysis/lane", std::move(slowFill))
+				== SkeletonMemo::Registration::Registered);
+
+			bool acqOk = false;
+			std::thread filler([&dedupeMemo, &acqOk]() {
+				acqOk = dedupeMemo.Acquire(kP1HalfLuma, 7, AcquireForm::Cpu).Ok();
+			});
+			{
+				std::unique_lock<std::mutex> lk(nw->m);
+				Assert::IsTrue(nw->cv.wait_for(lk, std::chrono::seconds(3), [&nw]() { return nw->inFill; }));
+			}
+			std::thread adopter([&dedupeMemo, nw]() {
+				nw->copied.assign(4, 0);
+				nw->copyOk = dedupeMemo.CopyPublished(kP1HalfLuma, 7, nw->copied.data(), nw->copied.size());
+			});
+			const auto waitStart = std::chrono::steady_clock::now();
+			while (dedupeMemo.ActiveWaiterCount() == 0
+				&& std::chrono::steady_clock::now() - waitStart < std::chrono::seconds(2)) {
+				std::this_thread::yield();
+			}
+			Assert::IsTrue(dedupeMemo.ActiveWaiterCount() == 1u,
+				L"negative control: CopyPublished must wait when filler is actively computing (not waiting on lane)");
+			{
+				std::lock_guard<std::mutex> lk(nw->m);
+				nw->releaseFill = true;
+			}
+			nw->cv.notify_all();
+			filler.join();
+			adopter.join();
+			Assert::IsTrue(acqOk && nw->copyOk && nw->copied == std::vector<uint8_t>({ 0x11, 0x22, 0x33, 0x44 }),
+				L"negative control: CopyPublished must adopt exact bytes once active filler publishes Entry::Ready");
 		}
 	};
 }

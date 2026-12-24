@@ -1597,6 +1597,8 @@ namespace SoakCommon
 		bool started = false;
 		SoakCallback callback;
 		SoakClock clock;
+		uint64_t lastFrameCounter = 0;
+		timingclocktime_t lastSentStamp = 0;
 		std::unique_ptr<ScopedDefaultNvidiaAdapter> defaultNvidiaAdapterScope;
 		std::unique_ptr<HermeticCustomDllScope> customScope;
 
@@ -1604,6 +1606,8 @@ namespace SoakCommon
 
 		void Close()
 		{
+			lastFrameCounter = 0;
+			lastSentStamp = 0;
 			if (renderer)
 			{
 				if (started)
@@ -2004,6 +2008,12 @@ namespace SoakCommon
 		std::string customDllPath;
 		HWND reuseHwnd = nullptr;
 		bool keepHwndOnClose = false;
+		// When true, arm one rendered-output capture on the live renderer immediately AFTER all totalFrames
+		// live metrics/status/fallbacks are recorded (before handle.Close()), so Bill's synchronous ~250 ms
+		// 16-bit PNG disk write never injects an end-of-leg stall/resync into FallbackCatalog while still
+		// performing full Oracle 4 rendered-pixel verification on the exact live renderer instance.
+		bool captureAfterLoop = false;
+		bool captureAnchorOnly = false;
 		std::vector<int> captureAtFrames;
 		// SHOULD-2: frames where two consecutive subframes are captured via 2 ms sub-vsync polling
 		std::vector<int> subVsyncCapturePairAtFrames;
@@ -2179,6 +2189,8 @@ namespace SoakCommon
 				const timingclocktime_t stamp = startTicks +
 					static_cast<timingclocktime_t>(static_cast<double>(logicalTick * static_cast<int64_t>(activePeriodMs) * 1000LL) * ticksPerUs);
 				lastSentStamp = stamp;
+				handle.lastFrameCounter = seq;
+				handle.lastSentStamp = stamp;
 				VideoFrame vf(ring[slot].data(), seq, stamp, &buffers[slot], stamp);
 				handle.renderer->OnVideoFrame(vf);
 				++logicalTick;
@@ -2245,6 +2257,9 @@ namespace SoakCommon
 				const std::vector<BYTE>& src = framePool[static_cast<size_t>(f) % framePool.size()];
 				std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
 			}
+
+			if (handle.lastSentStamp > lastSentStamp)
+				lastSentStamp = handle.lastSentStamp;
 
 			// M3: Mid-leg cadence switching & clock re-anchoring (guarantees monotonic timestamps + zero catch-up burst).
 			if (action.newFramePeriodMs > 0 || action.reanchorClock)
@@ -2351,6 +2366,8 @@ namespace SoakCommon
 						const timingclocktime_t primeStamp = startTicks +
 							static_cast<timingclocktime_t>(static_cast<double>(logicalTick * static_cast<int64_t>(activePeriodMs) * 1000LL) * ticksPerUs);
 						lastSentStamp = primeStamp;
+						handle.lastFrameCounter = seq;
+						handle.lastSentStamp = primeStamp;
 						VideoFrame primeVf(ring[primeSlot].data(), seq, primeStamp, &buffers[primeSlot], primeStamp);
 						handle.renderer->OnVideoFrame(primeVf);
 						++logicalTick;
@@ -2377,6 +2394,8 @@ namespace SoakCommon
 
 			if (action.send)
 			{
+				if (handle.lastFrameCounter > seq)
+					seq = handle.lastFrameCounter;
 				if (action.overrideSeq > 0)
 					seq = action.overrideSeq;
 				else
@@ -2397,6 +2416,8 @@ namespace SoakCommon
 				const timingclocktime_t stamp = startTicks +
 					static_cast<timingclocktime_t>(static_cast<double>(logicalTick * static_cast<int64_t>(activePeriodMs) * 1000LL) * ticksPerUs);
 				lastSentStamp = stamp;
+				handle.lastFrameCounter = seq;
+				handle.lastSentStamp = stamp;
 				VideoFrame vf(const_cast<BYTE*>(payload), seq, stamp, &buffers[slot], stamp);
 				handle.renderer->OnVideoFrame(vf);
 				++res.framesSent;
@@ -2409,8 +2430,19 @@ namespace SoakCommon
 			{
 				if (opt.captureAtFrames[ci] == f)
 				{
+					if (opt.captureAnchorOnly)
+					{
+						CString scopeReply;
+						if (!VpvCalls::InvokeModuleCommand(handle.renderer, "capture_scope_test", "anchor_only", scopeReply))
+						{
+							const std::string warnMsg = "[SoakCommon] capture_scope_test anchor_only failed on " + opt.name +
+								" frame " + std::to_string(f) + ": " + std::string(CStringA(scopeReply).GetString());
+							Logger::WriteMessage(warnMsg.c_str());
+							if (res.errorDetail.empty())
+								res.errorDetail = warnMsg;
+						}
+					}
 					CString capStatus;
-					const timingclocktime_t waitTicksStart = handle.clock.TimingClockNow();
 					const auto waitWallStart = std::chrono::steady_clock::now();
 					if (handle.renderer->RequestRenderedOutputCapture(capStatus))
 						++capturesRequested;
@@ -2434,9 +2466,8 @@ namespace SoakCommon
 					const auto capWaitWall = std::chrono::steady_clock::now() - waitWallStart;
 					if (capWaitWall > std::chrono::milliseconds(4))
 					{
-						const timingclocktime_t waitTicksDelta = handle.clock.TimingClockNow() - waitTicksStart;
-						if (waitTicksDelta > 0)
-							startTicks += waitTicksDelta;
+						// Shift wall-clock pacer only (never startTicks), so a capture-retry pause does not
+						// inject a synthetic > 1.5*T hardware timestamp jump (meta.gapBefore) into steady streams.
 						loopStart += capWaitWall;
 					}
 				}
@@ -2450,7 +2481,6 @@ namespace SoakCommon
 				if (opt.subVsyncCapturePairAtFrames[si] == f)
 				{
 					CString capStatus;
-					const timingclocktime_t waitTicksStart = handle.clock.TimingClockNow();
 					const auto waitWallStart = std::chrono::steady_clock::now();
 					bool queuedFirst = handle.renderer->RequestRenderedOutputCapture(capStatus);
 					for (int firstRetry = 0; !queuedFirst && firstRetry < 300; ++firstRetry)
@@ -2462,9 +2492,7 @@ namespace SoakCommon
 					const auto firstWaitWall = std::chrono::steady_clock::now() - waitWallStart;
 					if (firstWaitWall > std::chrono::milliseconds(4))
 					{
-						const timingclocktime_t waitTicksDelta = handle.clock.TimingClockNow() - waitTicksStart;
-						if (waitTicksDelta > 0)
-							startTicks += waitTicksDelta;
+						// Shift wall-clock pacer only (never startTicks), matching captureAtFrames above.
 						loopStart += firstWaitWall;
 					}
 					if (queuedFirst)
@@ -2587,12 +2615,18 @@ namespace SoakCommon
 						")\n" + tail).c_str());
 			}
 			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+			const size_t nudgeQueueTarget = (opt.queueSteadyPolicy > 0) ? opt.queueSteadyPolicy : size_t(3);
 			int extraNudge = 0;
 			while ((CountCompletedCapturesInLog() - completedCapturesBaseline) < wantedCaptures && std::chrono::steady_clock::now() < deadline)
 			{
 				PumpWindowMessages();
-				if ((!framePool.empty() || hasLastSentBuf) && extraNudge < 30)
+				const bool needsWakeFrame = handle.renderer->GetFrameQueueSize() < nudgeQueueTarget;
+				if (needsWakeFrame && (!framePool.empty() || hasLastSentBuf) && extraNudge < 30)
 				{
+					if (handle.lastFrameCounter > seq)
+						seq = handle.lastFrameCounter;
+					if (handle.lastSentStamp > lastSentStamp)
+						lastSentStamp = handle.lastSentStamp;
 					++seq;
 					const size_t slot = static_cast<size_t>(slotCursor++) % ringCount;
 					const std::vector<BYTE>& src = !framePool.empty()
@@ -2601,12 +2635,19 @@ namespace SoakCommon
 					if (ring[slot].size() < src.size())
 						ring[slot].resize(src.size(), 0);
 					std::memcpy(ring[slot].data(), src.data(), src.size());
-					const timingclocktime_t stamp = handle.clock.TimingClockNow();
+					const timingclocktime_t nudgeStep = static_cast<timingclocktime_t>(
+						static_cast<double>(static_cast<int64_t>((std::max)(1, activePeriodMs)) * 1000LL) * ticksPerUs);
+					const timingclocktime_t stamp = (lastSentStamp > 0)
+						? (lastSentStamp + nudgeStep)
+						: handle.clock.TimingClockNow();
+					lastSentStamp = stamp;
+					handle.lastFrameCounter = seq;
+					handle.lastSentStamp = stamp;
 					VideoFrame vf(ring[slot].data(), seq, stamp, &buffers[slot], stamp);
 					handle.renderer->OnVideoFrame(vf);
 					++extraNudge;
 				}
-				std::this_thread::sleep_for(std::chrono::milliseconds(30));
+				std::this_thread::sleep_for(std::chrono::milliseconds((std::max)(30, activePeriodMs)));
 			}
 		}
 
@@ -2675,6 +2716,62 @@ namespace SoakCommon
 			const long long attempts = RenderAttempts(handle.renderer);
 			if (attempts >= 0)
 				res.renderAttempts = (res.renderAttempts < 0 ? 0 : res.renderAttempts) + attempts;
+		}
+		if (opt.captureAfterLoop)
+		{
+			const size_t beforePostCap = CountCompletedCapturesInLog();
+			CString postCapStatus;
+			bool postQueued = handle.renderer->RequestRenderedOutputCapture(postCapStatus);
+			for (int retry = 0; !postQueued && retry < 300; ++retry)
+			{
+				PumpWindowMessages();
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				postQueued = handle.renderer->RequestRenderedOutputCapture(postCapStatus);
+			}
+			Assert::IsTrue(postQueued,
+				WideOf(opt.name + ": post-loop Oracle 4 rendered-output capture request was not accepted (status='" +
+					CStringA(postCapStatus).GetString() + "')").c_str());
+			const auto postDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+			const size_t postNudgeTarget = (opt.queueSteadyPolicy > 0) ? opt.queueSteadyPolicy : size_t(3);
+			const int maxPostNudges = static_cast<int>((std::max)(postNudgeTarget + 2u, size_t(6)));
+			int postNudge = 0;
+			while ((CountCompletedCapturesInLog() - beforePostCap) < 1u && std::chrono::steady_clock::now() < postDeadline)
+			{
+				PumpWindowMessages();
+				if (handle.renderer->GetFrameQueueSize() < postNudgeTarget && (!framePool.empty() || hasLastSentBuf) && postNudge < maxPostNudges)
+				{
+					if (handle.lastFrameCounter > seq)
+						seq = handle.lastFrameCounter;
+					if (handle.lastSentStamp > lastSentStamp)
+						lastSentStamp = handle.lastSentStamp;
+					++seq;
+					const size_t slot = static_cast<size_t>(slotCursor++) % ringCount;
+					const std::vector<BYTE>& src = !framePool.empty()
+						? framePool[static_cast<size_t>(postNudge) % framePool.size()]
+						: lastSentBuf;
+					if (ring[slot].size() < src.size())
+						ring[slot].resize(src.size(), 0);
+					std::memcpy(ring[slot].data(), src.data(), src.size());
+					const timingclocktime_t nudgeStep = static_cast<timingclocktime_t>(
+						static_cast<double>(static_cast<int64_t>((std::max)(1, activePeriodMs)) * 1000LL) * ticksPerUs);
+					const timingclocktime_t stamp = (lastSentStamp > 0)
+						? (lastSentStamp + nudgeStep)
+						: handle.clock.TimingClockNow();
+					lastSentStamp = stamp;
+					handle.lastFrameCounter = seq;
+					handle.lastSentStamp = stamp;
+					VideoFrame vf(ring[slot].data(), seq, stamp, &buffers[slot], stamp);
+					handle.renderer->OnVideoFrame(vf);
+					++postNudge;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds((std::max)(30, activePeriodMs)));
+			}
+			const size_t postCapDelta = CountCompletedCapturesInLog() - beforePostCap;
+			Logger::WriteMessage(WideOf(opt.name + ": captureAfterLoop completed=" + std::to_string(postCapDelta) +
+				" postNudge=" + std::to_string(postNudge) + "/" + std::to_string(maxPostNudges) + "\n").c_str());
+			Assert::IsTrue(postCapDelta >= 1u,
+				WideOf(opt.name + ": captureAfterLoop timed out with 0 completed captures (postNudge=" +
+					std::to_string(postNudge) + "/" + std::to_string(maxPostNudges) + ")").c_str());
 		}
 		const auto closeStart = std::chrono::steady_clock::now();
 		handle.Close();

@@ -2537,7 +2537,7 @@ if (g.y == 0 && g.x < ap_px_count) {
 			Assert::IsTrue(boostTwiceDiff > kBarCodes10,
 				(L"negative control: headroom applied twice must violate the bar; got " + std::to_wstring(boostTwiceDiff)).c_str());
 
-			lutStage.Release();
+			lutStage.Release(fixture.Gpu());
 			fixture.CaptureLog(nullptr);
 			Assert::IsTrue(cleanLog.find("error") == std::string::npos && cleanLog.find("ERROR") == std::string::npos,
 				L"4-stage WARP pipeline must run error-free");
@@ -3194,6 +3194,182 @@ if (g.x < ap_px_count) {
 						Assert::AreEqual(nonFiniteIn[i * 4 + 3], nfOut[i * 4 + 3], 1e-6f, L"alpha channel must remain untouched");
 					}
 				}
+			}
+
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
+		}
+
+		// Deep Sweep A-#4 (WARP GPU): vp_cam16_appearance.glsl with apx_use_lut = 1.0 and an unbound
+		// 1x1x1 AP_LUT3D placeholder must fall back to the exact analytic path (apx_use_lut = 0.0)
+		// instead of reading out-of-bounds texels.
+		BEGIN_TEST_METHOD_ATTRIBUTE(A4_Unbound1x1x1LutFallsBackToAnalyticPath)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(A4_Unbound1x1x1LutFallsBackToAnalyticPath)
+		{
+			std::string cleanLog;
+			TargetLutGpuFixture fixture;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
+				"A4_Unbound1x1x1LutFallsBackToAnalyticPath",
+				fixture.Create(), "WARP D3D11 libplacebo device unavailable"))
+				return;
+			struct ScopedLogCapture
+			{
+				TargetLutGpuFixture* fx = nullptr;
+				~ScopedLogCapture() { if (fx) fx->CaptureLog(nullptr); }
+			} logGuard{ &fixture };
+			fixture.CaptureLog(&cleanLog);
+
+			pl_gpu gpu = fixture.Gpu();
+			Assert::IsTrue(gpu->limits.max_tex_3d_dim >= 1, L"GPU must support 3D textures for AP_LUT3D");
+
+			struct ScopedPlDispatch
+			{
+				pl_dispatch dp = nullptr;
+				~ScopedPlDispatch() { if (dp) pl_dispatch_destroy(&dp); }
+			} dispatchGuard{ pl_dispatch_create(fixture.Log(), gpu) };
+			pl_dispatch dispatch = dispatchGuard.dp;
+			Assert::IsNotNull(dispatch);
+
+			struct ScopedPlTex
+			{
+				pl_gpu g = nullptr;
+				pl_tex t = nullptr;
+				~ScopedPlTex() { if (g && t) pl_tex_destroy(g, &t); }
+			};
+
+			const pl_fmt fmt32 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(fmt32);
+
+			const std::string fullShaderSrc = LoadBundledShader("vp_cam16_appearance.glsl");
+			const size_t glslStart = fullShaderSrc.find("#define AP_PQ_M1");
+			Assert::IsTrue(glslStart != std::string::npos);
+			const std::string coreGlslHeader =
+				"#define HOOKED_texOff(off) texelFetch(ap_in_px, ivec2(gl_GlobalInvocationID.x, 0), 0)\n" +
+				fullShaderSrc.substr(glslStart);
+			const char* const coreGlslBody = R"GLSL(
+ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+if (g.x < ap_px_count && g.y == 0)
+    imageStore(ap_out_px, g, hook());
+)GLSL";
+
+			AppearanceStage::Inputs in;
+			in.on = true;
+			in.strength = 1.0;
+			in.signalPq = true;
+			in.sourceSdr = false;
+			in.sdrTargetNits = 100.0;
+			in.screenWhiteNits = 48.0;
+			in.room.room = RoomLight::Room::Cinema;
+			Assert::IsTrue(AppearanceStage::RgbToXyz(kBt2020Red, kBt2020Green, kBt2020Blue, DvMath::kD65, in.rgbToXyz));
+			RoomLight::Smoother sm;
+			const AppearanceStage::Decision dec = AppearanceStage::Decide(in, sm);
+			Assert::IsTrue(dec.active);
+
+			const float zeroTexel[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			pl_tex_params stubParams{};
+			stubParams.w = 1;
+			stubParams.h = 1;
+			stubParams.d = 1;
+			stubParams.format = fmt32;
+			stubParams.sampleable = true;
+			stubParams.initial_data = zeroTexel;
+			ScopedPlTex stubLutGuard{ gpu, pl_tex_create(gpu, &stubParams) };
+			Assert::IsNotNull(stubLutGuard.t, L"1x1x1 placeholder AP_LUT3D creation must succeed");
+
+			static constexpr int kCount = 3;
+			const float inRgba[kCount * 4] = {
+				0.50f, 0.35f, 0.20f, 1.00f,
+				0.70f, 0.70f, 0.70f, 0.65f,
+				0.25f, 0.55f, 0.85f, 0.40f
+			};
+			pl_tex_params ip{};
+			ip.w = kCount; ip.h = 1; ip.format = fmt32; ip.sampleable = true; ip.initial_data = inRgba;
+			pl_tex_params op{};
+			op.w = kCount; op.h = 1; op.format = fmt32; op.storable = true; op.host_readable = true;
+			ScopedPlTex inTexGuard{ gpu, pl_tex_create(gpu, &ip) };
+			ScopedPlTex outTexGuard{ gpu, pl_tex_create(gpu, &op) };
+			Assert::IsTrue(inTexGuard.t != nullptr && outTexGuard.t != nullptr);
+
+			std::vector<float> fvals(dec.parameters.size());
+			for (size_t i = 0; i < dec.parameters.size(); ++i)
+				fvals[i] = static_cast<float>(dec.parameters[i].second);
+
+			auto runPass = [&](float useLutFlag) -> std::array<float, kCount * 4>
+			{
+				int count = kCount;
+				float useLut = useLutFlag;
+				std::vector<pl_shader_var> vars;
+				vars.reserve(dec.parameters.size() + 2);
+				for (size_t i = 0; i < dec.parameters.size(); ++i)
+					vars.push_back({ pl_var_float(dec.parameters[i].first), &fvals[i], true });
+				vars.push_back({ pl_var_float("apx_use_lut"), &useLut, true });
+				vars.push_back({ pl_var_int("ap_px_count"), &count, true });
+
+				pl_shader_desc descs[3]{};
+				descs[0].desc.name = "AP_LUT3D";
+				descs[0].desc.type = PL_DESC_SAMPLED_TEX;
+				descs[0].binding.object = stubLutGuard.t;
+				descs[0].binding.address_mode = PL_TEX_ADDRESS_CLAMP;
+				descs[0].binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
+				descs[1].desc.name = "ap_in_px";
+				descs[1].desc.type = PL_DESC_SAMPLED_TEX;
+				descs[1].binding.object = inTexGuard.t;
+				descs[1].binding.address_mode = PL_TEX_ADDRESS_CLAMP;
+				descs[1].binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
+				descs[2].desc.name = "ap_out_px";
+				descs[2].desc.type = PL_DESC_STORAGE_IMG;
+				descs[2].desc.access = PL_DESC_ACCESS_WRITEONLY;
+				descs[2].binding.object = outTexGuard.t;
+
+				pl_custom_shader cs{};
+				cs.description = "A-#4 unbound 1x1x1 AP_LUT3D fallback parity";
+				cs.header = coreGlslHeader.c_str();
+				cs.body = coreGlslBody;
+				cs.descriptors = descs;
+				cs.num_descriptors = 3;
+				cs.variables = vars.data();
+				cs.num_variables = static_cast<int>(vars.size());
+				cs.compute = true;
+				cs.compute_group_size[0] = 32;
+				cs.compute_group_size[1] = 1;
+
+				pl_shader sh = pl_dispatch_begin(dispatch);
+				Assert::IsTrue(pl_shader_custom(sh, &cs));
+				pl_dispatch_compute_params cp{};
+				cp.shader = &sh;
+				cp.dispatch_size[0] = 1; cp.dispatch_size[1] = 1; cp.dispatch_size[2] = 1;
+				Assert::IsTrue(pl_dispatch_compute(dispatch, &cp));
+
+				std::array<float, kCount * 4> out{};
+				pl_tex_transfer_params dl{};
+				dl.tex = outTexGuard.t;
+				dl.ptr = out.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				return out;
+			};
+
+			const auto analyticOut = runPass(0.0f);
+			const auto unboundLutOut = runPass(1.0f);
+			for (int i = 0; i < kCount; ++i)
+			{
+				// Negative control: prove analytic output is clearly non-zero so a 0-filled 1x1x1 read fails loudly.
+				const float maxAnalytic = (std::max)(analyticOut[i * 4 + 0],
+					(std::max)(analyticOut[i * 4 + 1], analyticOut[i * 4 + 2]));
+				Assert::IsTrue(std::isfinite(maxAnalytic) && maxAnalytic > 0.05f,
+					L"premise: analytic output for non-zero input must be finite and > 0.05");
+				for (int c = 0; c < 3; ++c)
+				{
+					const float ref = analyticOut[i * 4 + c];
+					const float got = unboundLutOut[i * 4 + c];
+					Assert::IsTrue(std::isfinite(got), L"unbound 1x1x1 AP_LUT3D output must stay finite");
+					Assert::AreEqual(ref, got, 1e-5f,
+						L"A-#4: apx_use_lut=1.0 with 1x1x1 AP_LUT3D must match analytic apx_use_lut=0.0");
+				}
+				Assert::AreEqual(inRgba[i * 4 + 3], unboundLutOut[i * 4 + 3], 1e-6f,
+					L"alpha channel must remain untouched");
 			}
 
 			fixture.CaptureLog(nullptr);

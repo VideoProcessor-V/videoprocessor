@@ -367,5 +367,429 @@ namespace AnalysisLaneGpuHookTestsNs
 				Assert::IsTrue(LightPrevStateOf(PR::None, driven) == LightPrevState::None);
 			}
 		}
+
+		// Team 1: IsPublishedAwaitingSeal exposes unsealed Published GPU lane slots without changing
+		// ReadOf (ahead=true remains CPU-only). Separate sub-assertions verify Failed and None return false.
+		BEGIN_TEST_METHOD_ATTRIBUTE(IsPublishedAwaitingSealTracksPublishedOnlyUntilSealed)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(IsPublishedAwaitingSealTracksPublishedOnlyUntilSealed)
+		{
+			Rig r;
+			VpLaneProducts::GpuComputeLaneJob job10(VpLaneProducts::GpuComputeLaneJob::FixedStepsTag(), kP10GrainSplit, &r.disp,
+				[]() { return 0.1; }, 1u);
+			VpLaneProducts::GpuComputeLaneJob job11(VpLaneProducts::GpuComputeLaneJob::FixedStepsTag(), kP11RegionBlockStats, &r.disp,
+				[]() { return 0.1; }, 1u);
+			VpLaneProducts::GpuComputeLaneJob job12(VpLaneProducts::GpuComputeLaneJob::FixedStepsTag(), kP12LightLevel, &r.disp,
+				[]() { return 0.1; }, 1u);
+			r.lane.RegisterProducer(&job10);
+			r.lane.RegisterProducer(&job11);
+			r.lane.RegisterProducer(&job12);
+			r.lane.SetGpuLiveDeferred(true);
+			r.Configure();
+			struct OffGuard { AnalysisLane* l; const Registry* reg; const std::vector<ConsumerDecl>* c; const GraphSettings* gs; const CardProfile* card; const TierInput* tier;
+				~OffGuard() { l->Configure(LaneSettings{}, *reg, *c, *gs, *card, *tier, 0, false); }
+			} offGuard{ &r.lane, &r.reg, &r.consumers, &r.gs, &r.card, &r.tier };
+
+			// 1. Seal frame 0 and run its deferred live fill so P12(0) is readable.
+			r.Begin(0);
+			r.lane.RunDeferredLive(0);
+			Assert::IsFalse(r.lane.IsPublishedAwaitingSeal(kP12LightLevel, 1),
+				L"negative control: frame 1 is not Published before OnPostSubmitGap runs P12(1)");
+
+			// 2. Run P12(1) ahead during OnPostSubmitGap so slot 1 holds SlotState::Published (awaiting seal).
+			r.lane.OnSourceFrame(r.View(1));
+			r.Pump();
+			r.lane.OnPostSubmitGap(r.clock.load() + 500000u);
+			const int idx12 = r.lane.State()->IndexOf(kP12LightLevel);
+			Assert::IsTrue(idx12 >= 0);
+			Assert::IsTrue(r.lane.State()->table->At(size_t(idx12)).StateOf(1) == SlotState::Published,
+				L"precondition: P12(1) must be in SlotState::Published awaiting seal");
+			Assert::IsTrue(r.lane.ReadOf(kP12LightLevel, 1).state == AnalysisLane::ProductRead::None,
+				L"underlying hazard: ReadOf keeps ahead=false for GPU products and returns None for Published");
+			Assert::IsTrue(r.lane.IsPublishedAwaitingSeal(kP12LightLevel, 1),
+				L"IsPublishedAwaitingSeal must return true while slot 1 is Published awaiting seal");
+
+			// 3. Seal frame 1: slot transitions Published -> Sealed; IsPublishedAwaitingSeal clears and ReadOf returns Ring.
+			r.lane.OnRenderStart(1, 4000);
+			Assert::IsFalse(r.lane.IsPublishedAwaitingSeal(kP12LightLevel, 1),
+				L"once frame 1 is sealed, IsPublishedAwaitingSeal must return false");
+			Assert::IsTrue(r.lane.ReadOf(kP12LightLevel, 1).state == AnalysisLane::ProductRead::Ring,
+				L"sealed frame 1 must be readable as ProductRead::Ring");
+
+			// 4. Separate genuine-reset sub-assertions: Failed and never-published None must NOT report awaiting seal.
+			r.disp.failLive.push_back(kP12LightLevel);
+			r.lane.OnFrameRetired(0, 0);
+			r.lane.OnSourceFrame(r.View(2));
+			r.Pump();
+			r.lane.OnRenderStart(2, 4000);
+			r.lane.RunDeferredLive(2);
+			Assert::IsTrue(r.lane.ReadOf(kP12LightLevel, 2).state == AnalysisLane::ProductRead::Failed);
+			Assert::IsFalse(r.lane.IsPublishedAwaitingSeal(kP12LightLevel, 2),
+				L"Failed frame 2 must not report awaiting seal");
+
+			Assert::IsTrue(r.lane.ReadOf(kP12LightLevel, 3).state == AnalysisLane::ProductRead::None);
+			Assert::IsFalse(r.lane.IsPublishedAwaitingSeal(kP12LightLevel, 3),
+				L"never-published frame 3 must not report awaiting seal");
+		}
+
+		// Team 5 #1a: TakeOverGpuDeferred when Abandon returns false (WaitingDevice) must stay in Abandoning,
+		// keep the slot un-reclaimed, and complete the abandon once the producer fence catches up.
+		BEGIN_TEST_METHOD_ATTRIBUTE(TakeOverGpuDeferred_WaitingDevice_KeepsAbandoningPhase)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TakeOverGpuDeferred_WaitingDevice_KeepsAbandoningPhase)
+		{
+			struct FakeGpuProd : public ILaneProducer {
+				ProductId id;
+				uint64_t sig = 0;
+				uint64_t done = 0;
+				int chunks = 0;
+				int cancels = 0;
+				ChunkResult second = ChunkResult::Failed;
+				explicit FakeGpuProd(ProductId p) : id(p) {}
+				ProductId Product() const override { return id; }
+				bool Begin(const LaneJobContext&) override { chunks = 0; ++sig; return true; }
+				ChunkResult RunChunk(const LaneJobContext&, uint32_t) override { return (++chunks == 1) ? ChunkResult::More : second; }
+				uint64_t ProducerSignal() const override { return sig; }
+				uint64_t ProducerCompleted() const override { return done; }
+				void Cancel(const LaneJobContext&) override { ++cancels; }
+			};
+			struct BlitDisp : public IGpuDispatcher {
+				bool blitOk = false;
+				int blitCalls = 0;
+				bool Dispatch(const LaneJobContext&, uint32_t, uint32_t) override { return true; }
+				bool DispatchLive(const Node&, uint64_t, int, const Header&, uint32_t) override { return true; }
+				bool SupportsBlitRingToLive() const override { return true; }
+				bool BlitRingToLive(ProductId, int, int) override { ++blitCalls; return blitOk; }
+			};
+
+			auto makeGraph = []() {
+				std::vector<ProductDecl> decls = VpLaneProducts::TapFormProducts(SkeletonProducts()).All();
+				decls[kP10GrainSplit].inputCount = 0;
+				for (uint8_t k = 0; k < kMaxInputs; ++k)
+					decls[kP10GrainSplit].inputs[k] = InputRef();
+				Registry reg(std::move(decls));
+				ConsumerDecl c;
+				c.id = 1;
+				AddConsume(c, kP10GrainSplit);
+				GraphSettings gs;
+				gs.dims = Dims{ kW, kH };
+				gs.renderAhead = 0;
+				gs.laneLead = 1;
+				gs.queueDepth = 4;
+				return BuildGraph(reg, { c }, gs);
+			};
+
+			// Primary case: fence pending (done < sig) keeps Abandoning until fence passes.
+			{
+				Graph g = makeGraph();
+				SlotTable table(g);
+				table.SeedFrom(1);
+				Indicator ind(VpIndicator::NextEra(), 64);
+				LaneRunner runner(table, &ind, []() { return uint64_t(100); });
+				FakeGpuProd prod(kP10GrainSplit);
+				BlitDisp disp;
+				runner.Register(&prod);
+				runner.SetSources([](uint64_t, SourceFrameView*) { return true; });
+				runner.SetSkipBefore(1);
+				runner.OnSourceFrame(1);
+				Assert::IsTrue(runner.Step(kP10GrainSplit, 0) == StepOutcome::Ran, L"first chunk enters Running");
+				Assert::AreEqual(1, prod.chunks);
+
+				prod.second = ChunkResult::Failed;
+				prod.done = 0;   // fence NOT passed yet -> SlotSet::Abandon returns false (WaitingDevice)
+				const LaneRunner::GpuTakeOver to = runner.TakeOverGpuDeferred(kP10GrainSplit, 1, &disp, 0);
+				Assert::IsTrue(to == LaneRunner::GpuTakeOver::Failed);
+				Assert::AreEqual(uint64_t(0), runner.Counters(kP10GrainSplit).abandoned.load(),
+					L"WaitingDevice must not count abandoned before Abandon succeeds");
+				Assert::IsTrue(table.Find(kP10GrainSplit)->StateOf(1) == SlotState::Writing,
+					L"WaitingDevice must keep slot un-reclaimed");
+				const int chunksBeforePoll = prod.chunks;
+				Assert::IsTrue(runner.Step(kP10GrainSplit, 0) == StepOutcome::WaitingDevice,
+					L"phase must stay Abandoning while fence is incomplete");
+				Assert::AreEqual(chunksBeforePoll, prod.chunks, L"no extra chunk run while Abandoning");
+
+				prod.done = prod.sig;
+				Assert::IsTrue(runner.Step(kP10GrainSplit, 0) == StepOutcome::Abandoned,
+					L"once fence completes, Abandoning transitions to Idle");
+				Assert::AreEqual(uint64_t(1), runner.Counters(kP10GrainSplit).abandoned.load());
+				Assert::IsTrue(table.Find(kP10GrainSplit)->StateOf(1) == SlotState::Abandoned);
+			}
+
+			// Negative control: same input with fence already passed (done == sig) completes abandon immediately.
+			{
+				Graph g = makeGraph();
+				SlotTable table(g);
+				table.SeedFrom(1);
+				Indicator ind(VpIndicator::NextEra(), 64);
+				LaneRunner runner(table, &ind, []() { return uint64_t(100); });
+				FakeGpuProd prod(kP10GrainSplit);
+				BlitDisp disp;
+				runner.Register(&prod);
+				runner.SetSources([](uint64_t, SourceFrameView*) { return true; });
+				runner.SetSkipBefore(1);
+				runner.OnSourceFrame(1);
+				Assert::IsTrue(runner.Step(kP10GrainSplit, 0) == StepOutcome::Ran);
+				prod.second = ChunkResult::Failed;
+				prod.done = prod.sig;
+				Assert::IsTrue(runner.TakeOverGpuDeferred(kP10GrainSplit, 1, &disp, 0) == LaneRunner::GpuTakeOver::Failed);
+				Assert::AreEqual(uint64_t(1), runner.Counters(kP10GrainSplit).abandoned.load(),
+					L"negative control: passed fence abandons immediately");
+				Assert::IsTrue(table.Find(kP10GrainSplit)->StateOf(1) == SlotState::Abandoned);
+				Assert::IsTrue(runner.Step(kP10GrainSplit, 0) == StepOutcome::WaitingSource,
+					L"negative control: already back in Idle");
+			}
+		}
+
+		// Team 5 #1b/#1d: Blitted TakeOverGpuDeferred counts latePublishes once (idempotent), keeps
+		// suppressAbandonedCount sticky across WaitingDevice retries, and leaves finished=false uncounted.
+		BEGIN_TEST_METHOD_ATTRIBUTE(TakeOverGpuDeferred_Blitted_AdvancesOrderedChainAndCountsLatePublishOnce)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TakeOverGpuDeferred_Blitted_AdvancesOrderedChainAndCountsLatePublishOnce)
+		{
+			struct FakeGpuProd : public ILaneProducer {
+				ProductId id;
+				uint64_t sig = 0;
+				uint64_t done = 0;
+				int chunks = 0;
+				int cancels = 0;
+				ChunkResult second = ChunkResult::Done;
+				explicit FakeGpuProd(ProductId p) : id(p) {}
+				ProductId Product() const override { return id; }
+				bool Begin(const LaneJobContext&) override { chunks = 0; ++sig; return true; }
+				ChunkResult RunChunk(const LaneJobContext&, uint32_t) override { return (++chunks == 1) ? ChunkResult::More : second; }
+				uint64_t ProducerSignal() const override { return sig; }
+				uint64_t ProducerCompleted() const override { return done; }
+				void Cancel(const LaneJobContext&) override { ++cancels; }
+			};
+			struct BlitDisp : public IGpuDispatcher {
+				bool blitOk = true;
+				int blitCalls = 0;
+				bool Dispatch(const LaneJobContext&, uint32_t, uint32_t) override { return true; }
+				bool DispatchLive(const Node&, uint64_t, int, const Header&, uint32_t) override { return true; }
+				bool SupportsBlitRingToLive() const override { return true; }
+				bool BlitRingToLive(ProductId, int, int) override { ++blitCalls; return blitOk; }
+			};
+
+			auto makeOrderedGraph = [](bool ordered) {
+				std::vector<ProductDecl> decls = VpLaneProducts::TapFormProducts(SkeletonProducts()).All();
+				ProductDecl d = decls[kP10GrainSplit];
+				d.backend = Backend::GpuCompute;
+				d.orderedChain = ordered;
+				d.inputCount = 0;
+				for (uint8_t k = 0; k < kMaxInputs; ++k)
+					d.inputs[k] = InputRef();
+				if (ordered) {
+					// Registry::Validate requires orderedChain nodes to declare a self lag >= 1 input and missingInputForm.
+					d.inputs[0] = InputRef{ kP10GrainSplit, 1, 0 };
+					d.inputCount = 1;
+					d.missingInputForm = true;
+					if (d.history < 1)
+						d.history = 1;
+				}
+				decls[kP10GrainSplit] = d;
+				Registry reg(std::move(decls));
+				ConsumerDecl c;
+				c.id = 1;
+				AddConsume(c, kP10GrainSplit);
+				GraphSettings gs;
+				gs.dims = Dims{ kW, kH };
+				gs.renderAhead = 0;
+				gs.laneLead = 1;
+				gs.queueDepth = 4;
+				return BuildGraph(reg, { c }, gs);
+			};
+
+			// Primary: orderedChain=true/false, blitted=true while fence pending (WaitingDevice retry must NOT count abandoned).
+			for (const bool ordered : { true, false })
+			{
+				Graph g = makeOrderedGraph(ordered);
+				Assert::IsTrue(g.error == nullptr || g.error[0] == '\0', L"makeOrderedGraph must build a valid graph");
+				SlotTable table(g);
+				table.SeedFrom(1);
+				Indicator ind(VpIndicator::NextEra(), 64);
+				LaneRunner runner(table, &ind, []() { return uint64_t(100); });
+				FakeGpuProd prod(kP10GrainSplit);
+				BlitDisp disp;
+				disp.blitOk = true;
+				runner.Register(&prod);
+				runner.SetSources([](uint64_t, SourceFrameView*) { return true; });
+				runner.SetSkipBefore(1);
+				runner.OnSourceFrame(1);
+				Assert::IsTrue(runner.Step(kP10GrainSplit, 0) == StepOutcome::Ran);
+				prod.second = ChunkResult::Done;
+				prod.done = 0;   // WaitingDevice on AbandonJobLocked after blit succeeds
+
+				Assert::IsTrue(runner.TakeOverGpuDeferred(kP10GrainSplit, 1, &disp, 0) == LaneRunner::GpuTakeOver::Completed);
+				Assert::AreEqual(uint64_t(1), runner.Counters(kP10GrainSplit).latePublishes.load());
+				Assert::AreEqual(uint64_t(0), runner.Counters(kP10GrainSplit).abandoned.load());
+				Assert::AreEqual(0, prod.cancels);
+				// Idempotent repeat call must not double-count latePublishes.
+				Assert::IsTrue(runner.TakeOverGpuDeferred(kP10GrainSplit, 1, &disp, 0) == LaneRunner::GpuTakeOver::NotInFlight);
+				Assert::AreEqual(uint64_t(1), runner.Counters(kP10GrainSplit).latePublishes.load());
+
+				// Retry AbandonJobLocked after fence completes: sticky suppressAbandonedCount keeps abandoned == 0.
+				prod.done = prod.sig;
+				Assert::IsTrue(runner.Step(kP10GrainSplit, 0) == StepOutcome::Abandoned);
+				Assert::AreEqual(uint64_t(0), runner.Counters(kP10GrainSplit).abandoned.load(),
+					L"sticky suppressAbandonedCount must keep abandoned == 0 across WaitingDevice retry");
+				Assert::AreEqual(uint64_t(1), runner.Counters(kP10GrainSplit).latePublishes.load());
+
+				// Frame 2: verify clean admission and publication after blitted takeover of frame 1.
+				// Note: LaneRunner's private ChainOrder::last_ has no public getter; because AbandonJobLocked advances
+				// nextSeq = 2 and ChainOrder::Admit(2) only gates on Refused (seq <= last_), frame 2's chainCarryForward
+				// is driven by SlotTable::LaneAncestors seeing seq 1 in SlotState::Abandoned (2 for ordered, 0 otherwise).
+				runner.OnSourceFrame(2);
+				Assert::IsTrue(runner.Step(kP10GrainSplit, 0) == StepOutcome::Ran);
+				prod.done = prod.sig;
+				Assert::IsTrue(runner.Step(kP10GrainSplit, 0, true) == StepOutcome::Published);
+				Assert::AreEqual(uint64_t(0), runner.Counters(kP10GrainSplit).chainRefused.load());
+				Assert::AreEqual(uint64_t(ordered ? 2u : 0u), runner.Counters(kP10GrainSplit).chainCarryForward.load());
+				Assert::AreEqual(uint64_t(1), runner.Counters(kP10GrainSplit).latePublishes.load());
+				Assert::AreEqual(uint64_t(0), runner.Counters(kP10GrainSplit).abandoned.load());
+			}
+
+			// Negative control: finished=false, blitted=false leaves latePublishes == 0 and increments abandoned once.
+			{
+				Graph g = makeOrderedGraph(true);
+				SlotTable table(g);
+				table.SeedFrom(1);
+				Indicator ind(VpIndicator::NextEra(), 64);
+				LaneRunner runner(table, &ind, []() { return uint64_t(100); });
+				FakeGpuProd prod(kP10GrainSplit);
+				BlitDisp disp;
+				disp.blitOk = false;
+				runner.Register(&prod);
+				runner.SetSources([](uint64_t, SourceFrameView*) { return true; });
+				runner.SetSkipBefore(1);
+				runner.OnSourceFrame(1);
+				Assert::IsTrue(runner.Step(kP10GrainSplit, 0) == StepOutcome::Ran);
+				prod.second = ChunkResult::Failed;
+				prod.done = prod.sig;
+				Assert::IsTrue(runner.TakeOverGpuDeferred(kP10GrainSplit, 1, &disp, 0) == LaneRunner::GpuTakeOver::Failed);
+				Assert::AreEqual(uint64_t(0), runner.Counters(kP10GrainSplit).latePublishes.load());
+				Assert::AreEqual(uint64_t(1), runner.Counters(kP10GrainSplit).abandoned.load());
+				Assert::AreEqual(1, prod.cancels);
+			}
+		}
+
+		// Team 1 Hunk 5 (merged into LaneRunnerImpl.inl): finished=true && blitted=false must call Cancel(job).
+		BEGIN_TEST_METHOD_ATTRIBUTE(TakeOverGpuDeferred_FinishedNotBlitted_CallsCancel)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TakeOverGpuDeferred_FinishedNotBlitted_CallsCancel)
+		{
+			struct FakeGpuProd : public ILaneProducer {
+				ProductId id;
+				uint64_t sig = 0;
+				uint64_t done = 0;
+				int chunks = 0;
+				int cancels = 0;
+				explicit FakeGpuProd(ProductId p) : id(p) {}
+				ProductId Product() const override { return id; }
+				bool Begin(const LaneJobContext&) override { chunks = 0; ++sig; done = sig; return true; }
+				ChunkResult RunChunk(const LaneJobContext&, uint32_t) override { return (++chunks == 1) ? ChunkResult::More : ChunkResult::Done; }
+				uint64_t ProducerSignal() const override { return sig; }
+				uint64_t ProducerCompleted() const override { return done; }
+				void Cancel(const LaneJobContext&) override { ++cancels; }
+			};
+			struct BlitDisp : public IGpuDispatcher {
+				bool blitOk = false;
+				bool Dispatch(const LaneJobContext&, uint32_t, uint32_t) override { return true; }
+				bool DispatchLive(const Node&, uint64_t, int, const Header&, uint32_t) override { return true; }
+				bool SupportsBlitRingToLive() const override { return true; }
+				bool BlitRingToLive(ProductId, int, int) override { return blitOk; }
+			};
+
+			auto runCase = [](bool blitOk, int& cancelsOut, uint64_t& lateOut, uint64_t& abanOut) {
+				std::vector<ProductDecl> decls = VpLaneProducts::TapFormProducts(SkeletonProducts()).All();
+				decls[kP10GrainSplit].inputCount = 0;
+				for (uint8_t k = 0; k < kMaxInputs; ++k)
+					decls[kP10GrainSplit].inputs[k] = InputRef();
+				Registry reg(std::move(decls));
+				ConsumerDecl c;
+				c.id = 1;
+				AddConsume(c, kP10GrainSplit);
+				GraphSettings gs;
+				gs.dims = Dims{ kW, kH };
+				gs.renderAhead = 0;
+				gs.laneLead = 1;
+				gs.queueDepth = 4;
+				Graph g = BuildGraph(reg, { c }, gs);
+				SlotTable table(g);
+				table.SeedFrom(1);
+				Indicator ind(VpIndicator::NextEra(), 64);
+				LaneRunner runner(table, &ind, []() { return uint64_t(100); });
+				FakeGpuProd prod(kP10GrainSplit);
+				BlitDisp disp;
+				disp.blitOk = blitOk;
+				runner.Register(&prod);
+				runner.SetSources([](uint64_t, SourceFrameView*) { return true; });
+				runner.SetSkipBefore(1);
+				runner.OnSourceFrame(1);
+				Assert::IsTrue(runner.Step(kP10GrainSplit, 0) == StepOutcome::Ran);
+				const LaneRunner::GpuTakeOver res = runner.TakeOverGpuDeferred(kP10GrainSplit, 1, &disp, 0);
+				cancelsOut = prod.cancels;
+				lateOut = runner.Counters(kP10GrainSplit).latePublishes.load();
+				abanOut = runner.Counters(kP10GrainSplit).abandoned.load();
+				return res;
+			};
+
+			int cancels = 0;
+			uint64_t late = 0, aban = 0;
+			Assert::IsTrue(runCase(false, cancels, late, aban) == LaneRunner::GpuTakeOver::Failed);
+			Assert::AreEqual(1, cancels, L"finished && !blitted must call Cancel(job)");
+			Assert::AreEqual(uint64_t(0), late);
+			Assert::AreEqual(uint64_t(1), aban);
+
+			// Negative control: same input with blitOk == true does not cancel and counts latePublishes once.
+			Assert::IsTrue(runCase(true, cancels, late, aban) == LaneRunner::GpuTakeOver::Completed);
+			Assert::AreEqual(0, cancels, L"negative control: blitted takeover must not call Cancel(job)");
+			Assert::AreEqual(uint64_t(1), late);
+			Assert::AreEqual(uint64_t(0), aban);
+		}
+
+		// Team 5 #3b: Full 2x2 (ahead, indValid) truth table for ReadAndPinOf matches ReadOf.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ReadAndPinOf_AheadIndValidTruthTable_MatchesReadOfAndPinRef)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ReadAndPinOf_AheadIndValidTruthTable_MatchesReadOfAndPinRef)
+		{
+			auto runCell = [](bool ahead, bool indValid) {
+				Rig r;
+				r.Configure();
+				if (ahead) {
+					r.Begin(0);
+					r.lane.OnSourceFrame(r.View(1));
+					r.Pump();
+				} else {
+					r.lane.OnSourceFrame(r.View(0));
+					r.Pump();
+				}
+				const uint64_t seq = ahead ? 1u : 0u;
+				std::shared_ptr<Indicator> nextInd;
+				if (!indValid) {
+					nextInd = std::make_shared<Indicator>(VpIndicator::NextEra(), 256);
+					r.ind.HandOverTo(nextInd);
+				}
+				const AnalysisLane::ProductRead plain = r.lane.ReadOf(kP1HalfLuma, seq);
+				const AnalysisLane::PinnedProductRead pinned = r.lane.ReadAndPinOf(kP1HalfLuma, seq);
+				Assert::IsTrue(pinned.read.state == plain.state, L"ReadAndPinOf state must match ReadOf");
+				const bool expectReadable = ahead && indValid;
+				Assert::AreEqual(expectReadable, pinned.read.state == AnalysisLane::ProductRead::Ring,
+					L"Published unsealed CPU slot readable iff ahead && indValid");
+				Assert::AreEqual(expectReadable, pinned.pin != nullptr,
+					L"pin populated iff slot is readable");
+				Assert::AreEqual(expectReadable, pinned.read.cpu != nullptr,
+					L"cpu pointer populated iff slot is readable");
+			};
+
+			runCell(/*ahead=*/false, /*indValid=*/false);
+			runCell(/*ahead=*/false, /*indValid=*/true);
+			runCell(/*ahead=*/true,  /*indValid=*/false);
+			runCell(/*ahead=*/true,  /*indValid=*/true);
+		}
 	};
 }

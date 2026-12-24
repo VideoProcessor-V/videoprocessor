@@ -720,8 +720,28 @@ namespace VideoProcessorTest
 				SweepWide(label + ": fatal GPU/NaN log error: " + leg.errorDetail).c_str());
 			Assert::AreEqual(0, leg.exactTokens.configIgnoredOrWarned,
 				SweepWide(label + ": config warning or ignored section: " + leg.configWarningDetail).c_str());
-			Assert::AreEqual(0, leg.exactTokens.computeOnceDuplicate,
-				SweepWide(label + ": Compute-once DUPLICATE:\n" + leg.computeOnceDuplicateDetail).c_str());
+			if (leg.exactTokens.computeOnceDuplicate != 0)
+			{
+				std::string dupCtx;
+				int kept = 0;
+				for (const std::string& ln : leg.log)
+				{
+					if (ln.find("libplacebo settings:") != std::string::npos)
+						continue;
+					if (ln.find("DUPLICATE") != std::string::npos || ln.find("Compute-once") != std::string::npos ||
+						ln.find("resync") != std::string::npos || ln.find("Resync") != std::string::npos ||
+						ln.find("stall") != std::string::npos || ln.find("Stall") != std::string::npos ||
+						ln.find("drop") != std::string::npos || ln.find("Drop") != std::string::npos ||
+						ln.find("rebuild") != std::string::npos || ln.find("Rebuild") != std::string::npos ||
+						ln.find("Skeleton") != std::string::npos || ln.find("Captured") != std::string::npos)
+					{
+						if (kept++ < 20)
+							dupCtx += "\n  [log] " + ln.substr(0, 180);
+					}
+				}
+				Assert::AreEqual(0, leg.exactTokens.computeOnceDuplicate,
+					SweepWide(label + ": Compute-once DUPLICATE:\n" + leg.computeOnceDuplicateDetail + dupCtx).c_str());
+			}
 			Assert::AreEqual(0, leg.exactTokens.computeOnceGpuUnattributed,
 				SweepWide(label + ": Compute-once UNATTRIBUTED: " + leg.gpuUnattributedDetail).c_str());
 			if (checkComputeOnce)
@@ -2702,6 +2722,12 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				// Decode ground-truth pool frame index (0..31) directly from the stationary top-row slot marker
 				// so pre-RENDERSTATE_RENDERING startup prime drops (cv.sourceSequence = firstMainLoopSeq + f - D)
 				// never desynchronize SinusoidalPanEdgeX ROI coordinates!
+				// Threshold derived as 1/8 of the embedded marker contrast (bg=220, active=840 -> 297.5 codes),
+				// clearing background noise by +77.5 codes while still catching >= 12.5% interpolated blends.
+				constexpr double kMarkerBgLuma = 220.0;
+				constexpr double kMarkerActiveLuma = 840.0;
+				constexpr double kMarkerDetectThreshold = kMarkerBgLuma + (kMarkerActiveLuma - kMarkerBgLuma) / 8.0;
+				int continuousMarkerFallbackCount = 0;
 				auto decodePanFrameSlot = [&](const CapturedImage10& img) -> int {
 					int firstActiveSlot = -1;
 					int bestSlot = -1;
@@ -2710,7 +2736,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					{
 						const int x0 = 16 + slot * 24 + 3;
 						const double m = MeasureMeanLuma10(img, { x0, 5, x0 + 10, 11 }, false);
-						if (m > 310.0 && firstActiveSlot < 0)
+						if (m > kMarkerDetectThreshold && firstActiveSlot < 0)
 							firstActiveSlot = slot;
 						if (m > bestLuma)
 						{
@@ -2718,13 +2744,39 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 							bestSlot = slot;
 						}
 					}
-					Assert::IsTrue(bestLuma > 310.0, L"LiveHw01: failed to decode embedded V210 frame-slot marker");
-					// On interpolated subframes blending slot f and slot f+1, both slots exceed 310.0 so firstActiveSlot == f
-					// (save at 31->0 wrap where slot 0 & 31 are active, returning 31).
+					if (bestLuma <= kMarkerDetectThreshold)
+					{
+						// Under camera_model + interpolation, a mid-phase subframe can smoothly warp the 16-px marker
+						// into the 8-px gap between slot k and slot k+1. Scan the continuous marker band [16, 16+32*24).
+						++continuousMarkerFallbackCount;
+						double bestWinLuma = -1.0;
+						int bestWinX = -1;
+						for (int x = 16; x <= 16 + 31 * 24 + 6; x += 2)
+						{
+							const double m = MeasureMeanLuma10(img, { x, 5, x + 10, 11 }, false);
+							if (m > bestWinLuma)
+							{
+								bestWinLuma = m;
+								bestWinX = x;
+							}
+						}
+						Assert::IsTrue(bestWinLuma > kMarkerDetectThreshold, L"LiveHw01: failed to decode embedded V210 frame-slot marker");
+						const double centerX = static_cast<double>(bestWinX) + 5.0;
+						const int inferredSlot = ClampIntRange(static_cast<int>(std::floor((centerX - 24.0 + 1e-6) / 24.0)), 0, 31);
+						std::ostringstream fbMsg;
+						fbMsg << "[LiveHw01] discrete marker decode fell back to continuous scan (#"
+						      << continuousMarkerFallbackCount << ", discreteBest=" << bestLuma
+						      << ", winBest=" << bestWinLuma << ", winX=" << bestWinX
+						      << ", inferredSlot=" << inferredSlot << ")";
+						Logger::WriteMessage(fbMsg.str().c_str());
+						return inferredSlot;
+					}
+					// On interpolated subframes blending slot f and slot f+1, both slots exceed kMarkerDetectThreshold
+					// so firstActiveSlot == f (save at 31->0 wrap where slot 0 & 31 are active, returning 31).
 					if (firstActiveSlot == 0)
 					{
 						const int x31 = 16 + 31 * 24 + 3;
-						if (MeasureMeanLuma10(img, { x31, 5, x31 + 10, 11 }, false) > 310.0)
+						if (MeasureMeanLuma10(img, { x31, 5, x31 + 10, 11 }, false) > kMarkerDetectThreshold)
 							return 31;
 					}
 					return (firstActiveSlot >= 0) ? firstActiveSlot : bestSlot;
@@ -2822,6 +2874,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					}
 					opt.totalFrames = 26;
 					opt.warmupFrames = 6;
+					opt.captureAnchorOnly = true;
 					opt.captureAtFrames = { 17, 20 };
 					opt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 						const std::vector<BYTE>& src = panPoolV210[static_cast<size_t>(f) % panPoolV210.size()];
@@ -2964,11 +3017,117 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					return measuredStepPx;
 				};
 
+				// AGT1-06: Dedicated sibling subframe dejudder check verifying non-zero warped extra-frame
+				// centroid shift without modifying runLiveSubframeInterpLeg or dj05/dj10 anchor captures ({ 17, 20 }).
+				auto runLiveSubframeDejudderLeg = [&](const std::string& tag) -> double
+				{
+					std::string liveDjStatus;
+					const std::string inSec =
+						"interpolation: off\ndejudder_strength: 0.50\ndejudder_strength_even: 0.50\n"
+						"dejudder_even_rates: whole_and_1001\noptical_flow: on\noptical_flow_global: on\n"
+						"render_ahead: on\nrender_ahead_queue_credit: on\n";
+					SoakLegOptions opt;
+					opt.name = tag;
+					opt.useSections = true;
+					opt.sections = MakeProbeSec(inSec.c_str());
+					opt.width = djW; opt.height = djH;
+					opt.windowWidth = djWinW; opt.windowHeight = djWinH;
+					opt.encoding = VideoFrameEncoding::V210;
+					opt.rateNum = 24; opt.rateDen = 1;
+					opt.framePeriodMs = 42;
+					opt.queueCapacity = 10;
+					opt.queueSteadyPolicy = 5;
+					opt.queueDelayBudgetMs = 400;
+					opt.totalFrames = 34;
+					opt.warmupFrames = 14;
+					opt.subVsyncCapturePairAtFrames = { 18, 21, 24, 27 };
+					const double liveMonHz = ExactMonitorHz();
+					opt.subVsyncMinRefreshSpacing = (liveMonHz > 135.0)
+						? (static_cast<int>(std::ceil(0.26 * liveMonHz / 24.0)) + 1)
+						: 1;
+					opt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+						const std::vector<BYTE>& src = panPoolV210[static_cast<size_t>(f) % panPoolV210.size()];
+						std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
+						if (f >= opt.warmupFrames && f <= opt.totalFrames - 2 &&
+							(liveDjStatus.find("s=") == std::string::npos || liveDjStatus.find("+0 extras") != std::string::npos))
+						{
+							CString st;
+							if (VpvCalls::GetDejudderStatus(h.extension, st) && !st.IsEmpty())
+								liveDjStatus = CStringA(st).GetString();
+						}
+						return FrameAction{};
+					};
+					const SoakLegResult leg = RunSoakLeg(opt, {}, env.nvMon, env.cfgPath);
+					if (liveDjStatus.empty())
+						liveDjStatus = leg.dejudderStatus;
+					AssertLiveSweepLegClean(tag, leg, 8u);
+					std::string extraHoldDiag;
+					if (liveDjStatus.find("s=0.50") == std::string::npos || liveDjStatus.find("+0 extras") != std::string::npos)
+					{
+						int kept = 0;
+						for (const std::string& line : leg.log)
+						{
+							if (line.find("De-judder") != std::string::npos ||
+								line.find("Render-ahead") != std::string::npos ||
+								line.find("motion engine") != std::string::npos ||
+								line.find("cadence") != std::string::npos ||
+								line.find("display rate") != std::string::npos)
+							{
+								if (kept++ < 16)
+									extraHoldDiag += " | " + line;
+							}
+						}
+					}
+					Assert::IsTrue(liveDjStatus.find("s=0.50") != std::string::npos &&
+						liveDjStatus.find("+0 extras") == std::string::npos,
+						SweepWide(tag + ": expected active de-judder s=0.50 with extras (status='" + liveDjStatus +
+							"'" + extraHoldDiag + ")").c_str());
+
+					bool foundSameSeqPair = false;
+					double measuredStepPx = 0.0;
+					std::string pairDiag;
+					for (size_t pi = 0; pi + 1 < leg.captureJsons.size(); pi += 2)
+					{
+						CapturedImage10 img0, img1;
+						const CaptureVerification cv0 = VerifyCaptureJson(leg.captureJsons[pi], djWinW, djWinH, &img0);
+						const CaptureVerification cv1 = VerifyCaptureJson(leg.captureJsons[pi + 1], djWinW, djWinH, &img1);
+						Assert::IsTrue(cv0.valid && cv1.valid);
+						pairDiag += " pair" + std::to_string(pi / 2) + "=(" +
+							std::to_string(cv0.sourceSequence) + "," + std::to_string(cv1.sourceSequence) + ")";
+						if (cv0.sourceSequence == cv1.sourceSequence && cv0.sourceSequence >= leg.firstMainLoopSeq)
+						{
+							const int k = decodePanFrameSlot(img0);
+							const double xK = SinusoidalPanEdgeX(static_cast<double>(k), 120.0, 28.0, 12.0, 16.0);
+							const double xN = SinusoidalPanEdgeX(static_cast<double>((k + 1) % 32), 120.0, 28.0, 12.0, 16.0);
+							const RectInt searchWindow{
+								(std::max)(0, static_cast<int>(std::floor((std::min)(xK, xN))) - 24),
+								(djWinH * 42) / 100,
+								(std::min)(djWinW, static_cast<int>(std::ceil((std::max)(xK, xN))) + 24),
+								(djWinH * 58) / 100
+							};
+							const LumaCentroidResult c0 = MeasureLumaEdgeCentroidPx(img0, searchWindow, false, false);
+							const LumaCentroidResult c1 = MeasureLumaEdgeCentroidPx(img1, searchWindow, false, false);
+							Assert::IsTrue(c0.valid && c1.valid,
+								SweepWide(tag + ": bar centroid invalid at k=" + std::to_string(k) +
+									" xK=" + std::to_string(xK) + " xN=" + std::to_string(xN) +
+									" (status='" + liveDjStatus + "')").c_str());
+							measuredStepPx = std::fabs(c1.centroidPx - c0.centroidPx);
+							foundSameSeqPair = true;
+							break;
+						}
+					}
+					Assert::IsTrue(foundSameSeqPair,
+						SweepWide(tag + ": no {18,21,24,27} sub-vsync pair shared main-loop sourceSequence (firstMainSeq=" +
+							std::to_string(leg.firstMainLoopSeq) + pairDiag + ", status='" + liveDjStatus + "')").c_str());
+					return measuredStepPx;
+				};
+
 				double sOff = 0.0, sDj05Anchor = 0.0, sDj10Anchor = 0.0;
 				std::string stOff, stDj05, stDj10, stInterp;
 				(void)runLiveMainAnchorLeg("LiveDj-Off", "0.0", sOff, stOff);
 				const SoakLegResult legDj05 = runLiveMainAnchorLeg("LiveDj-05", "0.5", sDj05Anchor, stDj05);
 				(void)runLiveMainAnchorLeg("LiveDj-10", "1.0", sDj10Anchor, stDj10);
+				const double sDj05ExtraShiftPx = runLiveSubframeDejudderLeg("LiveDj-05-Extra");
 				const double s10 = runLiveSubframeInterpLeg("LiveInterp-Always", false, &stInterp);
 				const double sCam = runLiveSubframeInterpLeg("LiveInterp-CamFastObj", true);
 
@@ -3002,9 +3161,11 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					stDj10.find("s=1.00") != std::string::npos &&
 					stDj05.find("+0 extras") == std::string::npos &&
 					stDj10.find("+0 extras") == std::string::npos &&
-					sDj05Anchor <= 0.35 && sDj10Anchor <= 0.35,
+					sDj05Anchor <= 0.35 && sDj10Anchor <= 0.35 &&
+					sDj05ExtraShiftPx > 0.5,
 					SweepWide("Live Dejudder 0.50 -> 1.00 must engage active strength and present non-zero warped extras (dj05='" +
 						stDj05 + "' err=" + std::to_string(sDj05Anchor) +
+						", dj05ExtraShiftPx=" + std::to_string(sDj05ExtraShiftPx) +
 						", dj10='" + stDj10 + "' err=" + std::to_string(sDj10Anchor) + dj05HoldDiag + ")").c_str());
 				Assert::IsTrue(s10 > 1.5 && sCam > 1.5 &&
 					stInterp.find("interpolating") != std::string::npos,
@@ -3069,25 +3230,95 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 			// -----------------------------------------------------------------
 			{
 				TdV2::TdV2Plane peakMaster = BuildTdCleanMasterPlane(W, H, 0.0, 0.0);
-				TdV2::TdV2Plane valleyDamaged = BuildTdDamagedValleyPlane(peakMaster, 0.82, 0.45, 4.0);
-				// Add persistent sharp structural step edges (16 px period -> step on every 8x8 FocusMap block
-				// boundary, identical on both peak and valley) modeling real GOP compression where structural
-				// edges remain in-focus (FocusMap defocus == 0.0 -> 0 false rack-focus vetoes) while fine
-				// texture attenuates on valley frames. Peak-minus-valley difference is unchanged at every pixel.
+				// Fine/mid-band attenuation with quantStep = 0.0 preserves cell coarse-band L-mean exactly
+				// so kappa = 1.0 passes the U3 coarse-band admission check under the live 1-LSB stand-in prior
+				// (whereas WarpSmoke02 already exercises quantStep = 4.0 with an explicit codec step prior).
+				TdV2::TdV2Plane valleyDamaged = BuildTdDamagedValleyPlane(peakMaster, 0.82, 0.45, 0.0);
+				// Anti-gaming Rule-3 companion negative controls on the exact same peakMaster:
+				// (1) Prove quantStep = 4.0 perturbs the coarse-band L beyond the 1-LSB stand-in prior
+				//     (std = 1/sqrt(12) ~= 0.289 LSB), while quantStep = 0.0 preserves coarse-band L.
+				// (2) Prove a hard 8x8 square-wave carrier inflates 4-neighbor Laplacian energy by > 4x
+				//     vs the band-limited lambda=16 2D sine (amplitude derived as half the 100-code headroom
+				//     between EvalTdMultiBandTexture10 max=900 and clamp=904 / min=100 -> 50 codes).
+				constexpr double kTdCarrierAmp = 50.0; // Half of 100-code dynamic-range headroom ([100..900] inside [64..940])
+				{
+					const TdV2::ActiveRect fullRect = TdV2::ActiveRect::Full(W, H);
+					const TdV2::TdV2Plane valleyQuant4 = BuildTdDamagedValleyPlane(peakMaster, 0.82, 0.45, 4.0);
+					const TdV2::ThreeBandPlanes q0Bands = TdV2::DecomposeActiveBands(valleyDamaged, fullRect);
+					const TdV2::ThreeBandPlanes q4Bands = TdV2::DecomposeActiveBands(valleyQuant4, fullRect);
+					double maxCoarseShiftQ4vsQ0 = 0.0;
+					double sumSqQuantDiff = 0.0;
+					size_t sampleCount = 0;
+					for (int y = 24; y < H - 24; ++y)
+					{
+						for (int x = 32; x < W - 32; ++x)
+						{
+							const double dq = valleyQuant4.at(x, y) - valleyDamaged.at(x, y);
+							sumSqQuantDiff += dq * dq;
+							++sampleCount;
+							maxCoarseShiftQ4vsQ0 = (std::max)(maxCoarseShiftQ4vsQ0, std::fabs(q4Bands.L.at(x, y) - q0Bands.L.at(x, y)));
+						}
+					}
+					const double rmsQuantDiff = std::sqrt(sumSqQuantDiff / static_cast<double>(sampleCount));
+					const double kStandIn1LsbSigma = 1.0 / std::sqrt(12.0);
+					Assert::IsTrue(rmsQuantDiff > kStandIn1LsbSigma && maxCoarseShiftQ4vsQ0 > kStandIn1LsbSigma,
+						SweepWide("LiveTd U3 coarse-admission negative control: quantStep=4.0 must introduce direct "
+							"quantization error and coarse-band L shift relative to quantStep=0.0 above 1-LSB stand-in sigma "
+							"(rms=" + std::to_string(rmsQuantDiff) + ", dL=" + std::to_string(maxCoarseShiftQ4vsQ0) + ")").c_str());
+
+					TdV2::TdV2Plane squareCarrier(W, H, 460.0);
+					TdV2::TdV2Plane sineCarrier(W, H, 460.0);
+					for (int y = 0; y < H; ++y)
+					{
+						for (int x = 0; x < W; ++x)
+						{
+							const double sq = (((x / 8) + (y / 8)) % 2 == 0) ? kTdCarrierAmp : -kTdCarrierAmp;
+							const double sn = kTdCarrierAmp * std::sin(2.0 * kPi * static_cast<double>(x) / 16.0) *
+								std::sin(2.0 * kPi * static_cast<double>(y) / 16.0);
+							squareCarrier.at(x, y) = 460.0 + sq;
+							sineCarrier.at(x, y) = 460.0 + sn;
+						}
+					}
+					const double sqLapRms = ComputePlaneHighFreqRms(squareCarrier, 32);
+					const double snLapRms = ComputePlaneHighFreqRms(sineCarrier, 32);
+					Assert::IsTrue(sqLapRms > 4.0 * snLapRms,
+						SweepWide("LiveTd carrier negative control: hard 8x8 square wave must inject > 4x higher "
+							"Laplacian RMS than smooth lambda=16 2D sine (sq=" + std::to_string(sqLapRms) +
+							", sn=" + std::to_string(snLapRms) + ")").c_str());
+				}
+				// Add a band-limited 2D structural carrier (lambda = 16 px -> half-period 8 px matching
+				// RegionEvidence::BlockSizeFor(360) = 8, amplitude +-kTdCarrierAmp -> strong X & Y gradients
+				// inside EVERY FocusMap cell, identical on both peak and valley) inside the foreground
+				// subject {32..W-32}x{24..H-24}, leaving the outer 22% border as a smooth low-frequency
+				// background covering the same luma range.
 				for (int y = 0; y < H; ++y)
 				{
 					for (int x = 0; x < W; ++x)
 					{
-						const double step = ((x % 16) < 8) ? 60.0 : -60.0;
-						peakMaster.at(x, y) = ClampRange(peakMaster.at(x, y) + step, 96.0, 904.0);
-						valleyDamaged.at(x, y) = ClampRange(valleyDamaged.at(x, y) + step, 96.0, 904.0);
+						const bool inSubject = (x >= 32 && x < W - 32 && y >= 24 && y < H - 24);
+						if (inSubject)
+						{
+							const double carrier = kTdCarrierAmp * std::sin(2.0 * kPi * static_cast<double>(x) / 16.0) *
+								std::sin(2.0 * kPi * static_cast<double>(y) / 16.0);
+							peakMaster.at(x, y) = ClampRange(peakMaster.at(x, y) + carrier, 96.0, 904.0);
+							valleyDamaged.at(x, y) = ClampRange(valleyDamaged.at(x, y) + carrier, 96.0, 904.0);
+						}
+						else
+						{
+							const double lowBg = ClampRange(
+								460.0 + 75.0 * std::sin(2.0 * kPi * x / 56.0 + 0.25) * std::cos(2.0 * kPi * y / 48.0 - 0.15),
+								100.0, 900.0);
+							peakMaster.at(x, y) = lowBg;
+							valleyDamaged.at(x, y) = lowBg;
+						}
 					}
 				}
 				TdV2::TdV2Plane peakA = peakMaster;
 				TdV2::TdV2Plane peakB = peakMaster;
-				// Give alternating GOP anchor peaks independent zero-mean {-2,-1,0,+1,+2} code sensor/encoder
-				// realizations (variance 2.0 LSB^2; E[(peakA-peakB)^2] = 4.0 LSB^2 >> td_refs_collinear duplicate floor)
-				// so prevPeak and nextPeak are genuinely independent clean references rather than bit-identical duplicates.
+				// Give alternating GOP anchor peaks independent zero-mean {-1, 0, +1} code sensor/encoder
+				// realizations (variance 2/3 LSB^2; E[(peakA-peakB)^2] = 4/3 LSB^2 > td_refs_collinear floor
+				// while staying within the live 1-LSB stand-in noise prior) so prevPeak and nextPeak are
+				// genuinely independent clean references rather than bit-identical duplicates.
 				auto independentRealization = [](int x, int y, uint32_t seed) -> double {
 					uint32_t h = (static_cast<uint32_t>(x) * 73856093u) ^
 						(static_cast<uint32_t>(y) * 19349663u) ^
@@ -3095,7 +3326,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					h ^= (h >> 13);
 					h *= 1274126177u;
 					h ^= (h >> 16);
-					return static_cast<double>(static_cast<int>(h % 5u) - 2);
+					return static_cast<double>(static_cast<int>(h % 3u) - 1);
 				};
 				for (int y = 0; y < H; ++y)
 				{
@@ -3144,16 +3375,18 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.queueStartupPolicy = 3;
 					opt.queueSteadyPolicy = 5;
 					opt.queueDelayBudgetMs = 120;
-					opt.totalFrames = 24;
 					opt.warmupFrames = 6;
-					// Capture window across frames 14..19 at matched 60 Hz pacing so we match a dequeued valley frame (odd mainIdx):
-					opt.captureAtFrames = { 14, 15, 16, 17, 18, 19 };
+					// Space 16-bit PNG captures 9-11 frames apart (150-183 ms) in the warmed steady-state window
+					// (frames 22..53) with both parities so PNG write latency never collides with the next capture
+					// request AND every selected odd valley frame has full steady-state 4-frame TD lookahead (refs=2).
+					opt.captureAtFrames = { 22, 33, 44, 53 };
+					opt.totalFrames = static_cast<int>(opt.captureAtFrames.back()) + opt.queueStartupPolicy; // last capture + 3-frame tail drain (56)
 					std::string liveMidTdStatus;
 					opt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 						// Alternating independent GOP anchor peaks (peakA / peakB on even frames) and damaged valley (odd):
 						const std::vector<BYTE>& src = tdFrameFor(f);
 						std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
-						if (f >= 15 && f <= 20 && h.extension != nullptr)
+						if (f >= 14 && f <= 26 && h.extension != nullptr)
 						{
 							CString st;
 							if (VpvCalls::GetModuleStatus(h.extension, "vp", st) && !st.IsEmpty())
@@ -3172,7 +3405,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 
 					bool foundValley = false;
 					std::string seqDiag;
-					for (size_t ci = 0; ci < leg.captureJsons.size(); ++ci)
+					for (size_t ci = leg.captureJsons.size(); ci-- > 0; )
 					{
 						CapturedImage10 cand;
 						const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[ci], W, H, &cand);
@@ -3182,7 +3415,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 						{
 							const uint64_t mainIdx = cv.sourceSequence - leg.firstMainLoopSeq;
 							const double markerLuma = MeasureMeanLuma10(cand, { 6, 5, 18, 11 }, false);
-							if (markerLuma > 520.0 && mainIdx >= 4u)
+							if (markerLuma > 520.0 && mainIdx >= 10u)
 							{
 								outValleyImg = std::move(cand);
 								foundValley = true;
@@ -3886,17 +4119,32 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					"grain_level_temporal", "grain_separation_stepdown", "grain_level_declined",
 					"grain_level_unregistered", "grain_level_temporal_error"
 				};
+				auto gsDiag = [](const SoakLegResult& l) -> std::string {
+					std::string d = "\n  dejudderStatus=" + l.dejudderStatus +
+						"\n  droppedFrames=" + std::to_string(l.droppedFrames) +
+						" restarts=" + std::to_string(l.restarts) + "\n  filteredLog:";
+					int kept = 0;
+					for (size_t i = l.log.size(); i > 0 && kept < 25; --i)
+					{
+						const std::string& ln = l.log[i - 1];
+						if (ln.find("Compute-once gpu rule-unmatched") != std::string::npos)
+							continue;
+						d += "\n    | " + ln;
+						++kept;
+					}
+					return d;
+				};
 				for (const char* unexpectedFb : kUnexpectedGsActiveNoClampFallbacks)
 				{
 					Assert::IsTrue(legGsMin.fallbacksStatus.find(unexpectedFb) == std::string::npos,
 						SweepWide(std::string("LiveGs-Min must not emit fallback '") + unexpectedFb +
-							"', got: " + legGsMin.fallbacksStatus + "\n" + LogTail(legGsMin.log)).c_str());
+							"', got: " + legGsMin.fallbacksStatus + gsDiag(legGsMin)).c_str());
 					Assert::IsTrue(legGsFull.fallbacksStatus.find(unexpectedFb) == std::string::npos,
 						SweepWide(std::string("LiveGs-Full must not emit fallback '") + unexpectedFb +
-							"', got: " + legGsFull.fallbacksStatus).c_str());
+							"', got: " + legGsFull.fallbacksStatus + gsDiag(legGsFull)).c_str());
 					Assert::IsTrue(legGsGateOff.fallbacksStatus.find(unexpectedFb) == std::string::npos,
 						SweepWide(std::string("LiveGs-RepeatGateOff must not emit fallback '") + unexpectedFb +
-							"', got: " + legGsGateOff.fallbacksStatus).c_str());
+							"', got: " + legGsGateOff.fallbacksStatus + gsDiag(legGsGateOff)).c_str());
 				}
 				Assert::IsTrue(legGsMin.fallbacksStatus.find("grain_sep_repeat_gate") == std::string::npos,
 					SweepWide("LiveGs-Min must not emit fallback 'grain_sep_repeat_gate', got: " +

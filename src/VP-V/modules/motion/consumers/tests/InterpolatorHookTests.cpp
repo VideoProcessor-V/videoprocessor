@@ -2446,5 +2446,206 @@ if (q.x < size.x && q.y < size.y)
 			logGuard.Stop();
 			AssertCleanLibplaceboLog(log);
 		}
+
+		// M7 verification: FrameInterpolator::sample_trusted_motion must keep trusted static overlays (0,0)
+		// un-smeared right up to a moving textured boundary (+16,0) and keep the moving side moving cleanly.
+		BEGIN_TEST_METHOD_ATTRIBUTE(M7_MovingBackgroundNextToStaticOverlay_NoSmearAcrossStillBoundary)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M7_MovingBackgroundNextToStaticOverlay_NoSmearAcrossStillBoundary)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+			struct ScopedLog
+			{
+				TargetLutGpuFixture& f;
+				bool active = true;
+				ScopedLog(TargetLutGpuFixture& fx, std::string& l) : f(fx) { f.CaptureLog(&l); }
+				void Stop() { if (active) { f.CaptureLog(nullptr); active = false; } }
+				~ScopedLog() { Stop(); }
+			} logGuard(fixture, log);
+
+			const int w = 256, h = 128;
+			const int splitX = 128;
+			const int dx = 16;
+			auto makeImg = [&](int shiftX) -> DejudderFrame {
+				return MakeDejudderFrame(w, h,
+					[&](int x, int y) -> uint16_t {
+						if (x < splitX)
+						{
+							// Static left half: sharp vertical bright stripe at x = 116..124 (right next to moving boundary).
+							const uint16_t code = (x >= splitX - 12 && x < splitX - 4) ? 860u : 180u;
+							return static_cast<uint16_t>(code << 6);
+						}
+						// Moving right half (moving right +dx away from static overlay): bright stripe moving cleanly.
+						const int sx = x - shiftX;
+						const uint16_t code = (sx >= splitX + 12 && sx < splitX + 36) ? 820u : 220u;
+						return static_cast<uint16_t>(code << 6);
+					},
+					[](int, int, int) -> uint16_t { return 32768u; });
+			};
+
+			DejudderGpuPlanes pa, pb;
+			UploadDejudderFrame(gpu, makeImg(0), pa);
+			UploadDejudderFrame(gpu, makeImg(dx), pb);
+
+			InterpolatorField field;
+			MakeInterpolatorField(gpu, w, h, 1.0f, [&](int bx, int) {
+				if (bx * 16 < splitX)
+					return std::array<float, 4>{ 0.0f, 0.0f, 1.0f, 1.0f };
+				return std::array<float, 4>{ static_cast<float>(dx), 0.0f, 1.0f, 1.0f };
+			}, field);
+
+			Interpolator::FrameInterpolator interp(fixture.Log(), gpu, true);
+			Dejudder::Planes pout{};
+			Interpolator::Motion mot = InterpolatorMotion(field);
+			Assert::IsTrue(interp.Run(pa.planes, pb.planes, mot, 0.5f, InterpolationPolicy::Fallback::Hold, pout),
+				InterpolatorError(interp, log).c_str());
+
+			const std::vector<uint16_t> outLuma = DownloadPlane(gpu, pout.luma);
+			// Static stripe at x=116..123 (y=64) must remain bright (un-smeared by right moving blocks).
+			double staticStripeSum = 0.0;
+			for (int x = splitX - 11; x < splitX - 5; ++x)
+				staticStripeSum += static_cast<double>(outLuma[static_cast<size_t>(64) * w + x]) / 64.0;
+			const double staticStripeMean = staticStripeSum / 6.0;
+			Assert::IsTrue(staticStripeMean >= 780.0,
+				(L"M7: static stripe adjacent to moving boundary was smeared, mean10=" + std::to_wstring(staticStripeMean)).c_str());
+
+			// Moving stripe (A: 140..163, B: 156..179 -> midpoint at phase=0.5: 148..171) must land cleanly at 148..171.
+			double movingMidSum = 0.0;
+			for (int x = splitX + 24; x < splitX + 40; ++x)
+				movingMidSum += static_cast<double>(outLuma[static_cast<size_t>(64) * w + x]) / 64.0;
+			const double movingMidMean = movingMidSum / 16.0;
+			Assert::IsTrue(movingMidMean >= 760.0,
+				(L"M7: moving stripe failed to land cleanly at midpoint, mean10=" + std::to_wstring(movingMidMean)).c_str());
+
+			logGuard.Stop();
+			AssertCleanLibplaceboLog(log);
+		}
+
+		// M7b regression (HIGH-1 + 8 fps moving-bar pullback):
+		// 1) Moving background traveling TOWARD (-16, 0) a static overlay must never smear into ownStillZero cells.
+		// 2) An untrusted cell on a fast moving vertical bar whose pullback lands on a StillZero border cell
+		//    must retain the trusted moving neighbor's velocity (negative control: without moving neighbors it breaks).
+		BEGIN_TEST_METHOD_ATTRIBUTE(M7b_MovingTowardStaticOverlayNoSmear_AndUntrustedBarPullbackRetainsMotion)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M7b_MovingTowardStaticOverlayNoSmear_AndUntrustedBarPullbackRetainsMotion)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+			struct ScopedLog
+			{
+				TargetLutGpuFixture& f;
+				bool active = true;
+				ScopedLog(TargetLutGpuFixture& fx, std::string& l) : f(fx) { f.CaptureLog(&l); }
+				void Stop() { if (active) { f.CaptureLog(nullptr); active = false; } }
+				~ScopedLog() { Stop(); }
+			} logGuard(fixture, log);
+
+			const int w = 256, h = 128;
+			const int splitX = 128;
+			const int dxToward = -16;
+			auto makeTowardImg = [&](int shiftX) -> DejudderFrame {
+				return MakeDejudderFrame(w, h,
+					[&](int x, int) -> uint16_t {
+						if (x < splitX)
+						{
+							const uint16_t code = (x >= splitX - 12 && x < splitX - 4) ? 860u : 180u;
+							return static_cast<uint16_t>(code << 6);
+						}
+						const int sx = x - shiftX;
+						const uint16_t code = (sx >= splitX + 20 && sx < splitX + 44) ? 820u : 220u;
+						return static_cast<uint16_t>(code << 6);
+					},
+					[](int, int, int) -> uint16_t { return 32768u; });
+			};
+
+			DejudderGpuPlanes pa1, pb1;
+			UploadDejudderFrame(gpu, makeTowardImg(0), pa1);
+			UploadDejudderFrame(gpu, makeTowardImg(dxToward), pb1);
+
+			InterpolatorField field1;
+			MakeInterpolatorField(gpu, w, h, 1.0f, [&](int bx, int) {
+				if (bx * 16 < splitX)
+					return std::array<float, 4>{ 0.0f, 0.0f, 1.0f, 1.0f };
+				return std::array<float, 4>{ static_cast<float>(dxToward), 0.0f, 1.0f, 1.0f };
+			}, field1);
+
+			Interpolator::FrameInterpolator interp(fixture.Log(), gpu, true);
+			Dejudder::Planes pout1{};
+			Assert::IsTrue(interp.Run(pa1.planes, pb1.planes, InterpolatorMotion(field1), 0.5f, InterpolationPolicy::Fallback::Hold, pout1),
+				InterpolatorError(interp, log).c_str());
+
+			const std::vector<uint16_t> outToward = DownloadPlane(gpu, pout1.luma);
+			double staticTowardSum = 0.0;
+			for (int x = splitX - 11; x < splitX - 5; ++x)
+				staticTowardSum += static_cast<double>(outToward[static_cast<size_t>(64) * w + x]) / 64.0;
+			const double staticTowardMean = staticTowardSum / 6.0;
+			Assert::IsTrue(staticTowardMean >= 780.0,
+				(L"M7b: moving-toward background smeared static overlay, mean10=" + std::to_wstring(staticTowardMean)).c_str());
+
+			// Part 2: Untrusted cell on swept moving vertical bar (dx = +32; phase 0.5 -> +16 px) whose
+			// pullback lands on a StillZero cell (bx == 5, x=80..95) while trusted moving neighbor sits at bx == 6 (x=96..111).
+			const int barDx = 32;
+			auto makeBarImg = [&](int shiftX) -> DejudderFrame {
+				return MakeDejudderFrame(w, h,
+					[&](int x, int) -> uint16_t {
+						const int sx = x - shiftX;
+						const uint16_t code = (sx >= 96 && sx < 112) ? 840u : 160u;
+						return static_cast<uint16_t>(code << 6);
+					},
+					[](int, int, int) -> uint16_t { return 32768u; });
+			};
+			DejudderGpuPlanes pa2, pb2;
+			UploadDejudderFrame(gpu, makeBarImg(0), pa2);
+			UploadDejudderFrame(gpu, makeBarImg(barDx), pb2);
+
+			// Subject: bx == 6 trusted moving (+32, 0), bx == 7 untrusted (where swept midpoint x=112..127 lands),
+			// pullback from bx == 7 by -16 lands at bx == 6 / border bx == 5 StillZero (0, 0, 1, 1).
+			InterpolatorField fieldSubject;
+			MakeInterpolatorField(gpu, w, h, 1.0f, [&](int bx, int) {
+				if (bx == 6)
+					return std::array<float, 4>{ static_cast<float>(barDx), 0.0f, 1.0f, 1.0f };
+				if (bx == 7)
+					return std::array<float, 4>{ 0.0f, 0.0f, 0.0f, 0.0f };
+				return std::array<float, 4>{ 0.0f, 0.0f, 1.0f, 1.0f };
+			}, fieldSubject);
+
+			// Negative control (same images): no trusted moving neighbor at bx == 6 (all untrusted at bx == 6, 7) -> breaks to dark hold.
+			InterpolatorField fieldNeg;
+			MakeInterpolatorField(gpu, w, h, 1.0f, [&](int bx, int) {
+				if (bx == 6 || bx == 7)
+					return std::array<float, 4>{ 0.0f, 0.0f, 0.0f, 0.0f };
+				return std::array<float, 4>{ 0.0f, 0.0f, 1.0f, 1.0f };
+			}, fieldNeg);
+
+			Dejudder::Planes poutSub{}, poutNeg{};
+			Assert::IsTrue(interp.Run(pa2.planes, pb2.planes, InterpolatorMotion(fieldSubject), 0.5f, InterpolationPolicy::Fallback::Hold, poutSub),
+				InterpolatorError(interp, log).c_str());
+			const std::vector<uint16_t> subLuma = DownloadPlane(gpu, poutSub.luma);
+			Assert::IsTrue(interp.Run(pa2.planes, pb2.planes, InterpolatorMotion(fieldNeg), 0.5f, InterpolationPolicy::Fallback::Hold, poutNeg),
+				InterpolatorError(interp, log).c_str());
+			const std::vector<uint16_t> negLuma = DownloadPlane(gpu, poutNeg.luma);
+			double subBarSum = 0.0, negBarSum = 0.0;
+			for (int x = 114; x < 126; ++x)
+			{
+				subBarSum += static_cast<double>(subLuma[static_cast<size_t>(64) * w + x]) / 64.0;
+				negBarSum += static_cast<double>(negLuma[static_cast<size_t>(64) * w + x]) / 64.0;
+			}
+			const double subBarMean = subBarSum / 12.0;
+			const double negBarMean = negBarSum / 12.0;
+			Assert::IsTrue(subBarMean >= 740.0,
+				(L"M7b: untrusted swept bar cell failed to retain trusted moving neighbor, mean10=" + std::to_wstring(subBarMean)).c_str());
+			Assert::IsTrue(negBarMean <= 260.0,
+				(L"M7b negative control: unguided untrusted cell should fall back to dark background, mean10=" + std::to_wstring(negBarMean)).c_str());
+
+			logGuard.Stop();
+			AssertCleanLibplaceboLog(log);
+		}
 	};
 }

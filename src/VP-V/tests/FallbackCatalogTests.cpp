@@ -636,6 +636,24 @@ namespace FallbackCatalogTest
 			Assert::AreEqual(7.0, StrictNumber("nan", 7.0, 0.0, 10.0), L"the fallback");
 			Assert::AreEqual(10.0, StrictNumber("1e30", 7.0, 0.0, 10.0), L"clamped, never an undefined cast");
 			Assert::AreEqual(0.0, StrictNumber("-5", 7.0, 0.0, 10.0));
+
+			// AG-01..AG-05: every production env override & dump switch is visible outside a test harness.
+			// Negative control: an unrelated/unset var and a *_TRACE switch must NOT be flagged.
+			const wchar_t agBlock[] =
+				L"VP_UNRELATED_VAR=1\0VP_CAMERA_FIT_TRACE=1\0"
+				L"VP_SOURCE_ID_CONSENSUS=shadow\0VP_SOURCE_ID_EVIDENCE=log\0"
+				L"VP_NVOF_TEMPORAL_HINTS=1\0VP_R6_ASYNC_EXTRAS=1\0"
+				L"VP_CAMERA_DUMP=1\0VP_MOTION_BENCH=D:\\m.csv\0"
+				L"VP_SID_DUMP_V4_DIR=D:\\sid\0VP_SID_R4_DUMP_PATH=D:\\r4.txt\0\0";
+			const std::vector<std::string> agNames = ScanEnvironmentBlock(agBlock);
+			const std::vector<std::string> agWant = {
+				"VP_CAMERA_DUMP", "VP_MOTION_BENCH", "VP_NVOF_TEMPORAL_HINTS", "VP_R6_ASYNC_EXTRAS",
+				"VP_SID_DUMP_V4_DIR", "VP_SID_R4_DUMP_PATH", "VP_SOURCE_ID_CONSENSUS", "VP_SOURCE_ID_EVIDENCE"
+			};
+			Assert::IsTrue(agNames == agWant, L"AG-01..AG-05: all 8 env switches detected; unrelated/TRACE excluded");
+			Assert::IsTrue(OverridesToShow(agNames, true).empty(), L"inside the harness: nothing shown");
+			Assert::IsTrue(DiagnosticOverrides(OverridesToShow(agNames, false)).engaged,
+				L"outside the harness: DiagnosticOverrides engages for all 8 switches");
 		}
 
 		TEST_METHOD(MotionConsumerDeviceFailuresAreVisibleWhileRecent)

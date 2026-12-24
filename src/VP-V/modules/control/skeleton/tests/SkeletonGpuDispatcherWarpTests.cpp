@@ -40,6 +40,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -2999,6 +3000,76 @@ namespace VideoProcessorTest
 				Assert::AreEqual(std::string("no kernel for the product"), bareDisp.LastError());
 			}
 		}
+
+		// Deferred GPU takeover (kP10GrainSplit U1 zero-duplicate fix): finishing remaining chunks of an in-flight
+		// chunked GPU lane job and blitting Ring(ringSlot) -> Live(liveIndex) produces bit-identical Live output
+		// while running the 7 kernel steps ONCE total (vs DispatchLive negative control running all 7 steps a 2nd time).
+		BEGIN_TEST_METHOD_ATTRIBUTE(DeferredGpuTakeOverBlitsRingToLiveWithoutReRunningStep0)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DeferredGpuTakeOverBlitsRingToLiveWithoutReRunningStep0)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+
+			SkeletonGpuDispatcher disp(gpu, true);
+			struct DispGuard { SkeletonGpuDispatcher& d; ~DispGuard() { d.Release(); } } dg{ disp };
+			CopyKernel* kernel = new CopyKernel();
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(kernel));
+			Assert::IsTrue(disp.SupportsBlitRingToLive(), L"SkeletonGpuDispatcher must support BlitRingToLive");
+
+			const Dims d{ 64, 48 };
+			Setup s(d);
+			Assert::IsTrue(disp.Configure(s.graph, s.reg, s.plan, d), L"configure P10");
+			const std::vector<uint16_t> codes = Codes(int(d.width), int(d.height), 777u);
+			const SourceFrameView view = ViewOf(codes, int(d.width), int(d.height), 42u);
+			const Node& n = s.P10();
+			disp.SetLiveSourceForTesting([&codes, d](uint64_t seq, SourceFrameView* out) {
+				*out = ViewOf(codes, int(d.width), int(d.height), seq);
+				return true;
+			});
+
+			const uint32_t steps = VpLaneProducts::StepsFor(kP10GrainSplit, d);
+			const uint32_t tapAndExtend = VpLaneProducts::TapBands(d) + 1u;
+			Assert::AreEqual(tapAndExtend + 7u, steps);
+
+			// 1. Run lane chunks through kernel step 0 (partial in-flight job), then finish remaining chunks + BlitRingToLive.
+			LaneJobContext job;
+			job.node = &n;
+			job.seq = 42u;
+			job.ringSlot = 0;
+			job.source = &view;
+			for (uint32_t i = 0; i <= tapAndExtend; ++i)
+				Assert::IsTrue(disp.Dispatch(job, i, steps), L"in-flight lane chunk up to kernel step 0");
+			Assert::AreEqual(1, kernel->steps, L"precondition: step 0 executed once on lane");
+
+			for (uint32_t i = tapAndExtend + 1u; i < steps; ++i)
+				Assert::IsTrue(disp.Dispatch(job, i, steps), L"deferred takeover remaining lane chunks");
+			Assert::AreEqual(7, kernel->steps, L"deferred takeover ran all 7 kernel steps exactly ONCE (zero step-0 replay)");
+			Assert::IsTrue(disp.BlitRingToLive(kP10GrainSplit, 0, 0), L"BlitRingToLive must succeed");
+
+			const VpLaneProducts::GpuProductTextures* tex = disp.TexturesOf(kP10GrainSplit);
+			Assert::IsNotNull(tex);
+			const std::vector<float> ringOut = Download<float>(gpu, tex->Ring(0, 0), 4);
+			const std::vector<float> liveTakeoverOut = Download<float>(gpu, tex->Live(0, 0), 4);
+			Assert::IsTrue(ringOut.size() == liveTakeoverOut.size() &&
+				std::memcmp(ringOut.data(), liveTakeoverOut.data(), ringOut.size() * sizeof(float)) == 0,
+				L"BlitRingToLive must copy Ring -> Live bit-for-bit identically");
+
+			// 2. Same-input negative control: naive DispatchLive on the same frame re-runs all 7 steps (14 total = duplicate U1).
+			Assert::IsTrue(disp.DispatchLive(n, 42u, 0, Header(), 0u), L"negative control: naive DispatchLive succeeds");
+			Assert::AreEqual(14, kernel->steps, L"negative control: naive DispatchLive duplicates all 7 kernel steps");
+
+			// 3. Cancellation unpin safety: partial job cancelled via OnJobCancelled leaves dispatcher healthy.
+			LaneJobContext cancelJob = job;
+			cancelJob.seq = 43u;
+			const SourceFrameView view43 = ViewOf(codes, int(d.width), int(d.height), 43u);
+			cancelJob.source = &view43;
+			Assert::IsTrue(disp.Dispatch(cancelJob, 0u, steps));
+			disp.OnJobCancelled(kP10GrainSplit, 43u);
+			Assert::IsTrue(disp.DispatchLive(n, 44u, 0, Header(), 0u), L"dispatcher remains healthy after OnJobCancelled");
+		}
 	};
 
 	TEST_CLASS(SkeletonDispatcherCostTests)
@@ -3026,6 +3097,309 @@ namespace VideoProcessorTest
 			Assert::IsTrue(std::fabs(cost.MaxPassMs() - 2.0) < 1.0e-9, L"worst pass ms");
 			const std::string line = Vpv::Skeleton::FormatCostLine("P10 grain split", cost);
 			Assert::IsTrue(line.find("P10 grain split") != std::string::npos && line.find("3.25 ms/frame") != std::string::npos, L"status text");
+		}
+
+		// Team 5 #2: ComputeRequiredTapSlots matches formula, flags exceedsMax > kMaxTapRing, guards SIZE_MAX overflow,
+		// and returns kTapRing when gapAhead == false.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ComputeRequiredTapSlots_Grid_MatchesFormulaAndFlagsExceedsMax)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ComputeRequiredTapSlots_Grid_MatchesFormulaAndFlagsExceedsMax)
+		{
+			using SD = Vpv::Skeleton::SkeletonGpuDispatcher;
+			constexpr size_t kTap = SD::kTapRing;         // 3
+			constexpr size_t kMax = SD::kMaxTapRing;      // 7
+			constexpr size_t kMargin = SD::kLiveTapMargin; // 1
+
+			// Grid over (R, L), q, history matching ProductGraph.cpp:389 lower bound.
+			for (size_t R : { size_t(0), size_t(1) })
+			{
+				for (size_t L : { size_t(0), size_t(1), size_t(2) })
+				{
+					for (size_t q : { size_t(0), size_t(1) })
+					{
+						for (size_t hist : { size_t(0), size_t(1), size_t(2) })
+						{
+							const size_t maxGpuRing = hist + kMargin + R + L + q;
+							const size_t expectRaw = (std::max<size_t>)(kTap, kMargin + maxGpuRing);
+							const bool expectExceeds = expectRaw > kMax;
+							const SD::TapSlotRequirement req = SD::ComputeRequiredTapSlots(true, maxGpuRing);
+							Assert::AreEqual(expectRaw, req.raw);
+							Assert::AreEqual(expectExceeds ? kMax : expectRaw, req.slots);
+							Assert::AreEqual(expectExceeds, req.exceedsMax);
+						}
+					}
+				}
+			}
+
+			// Exact boundary rows.
+			{
+				const auto r5 = SD::ComputeRequiredTapSlots(true, 5u);
+				Assert::IsTrue(r5.raw == 6u && r5.slots == 6u && !r5.exceedsMax);
+				const auto r6 = SD::ComputeRequiredTapSlots(true, 6u);
+				Assert::IsTrue(r6.raw == 7u && r6.slots == 7u && !r6.exceedsMax);
+				const auto r7 = SD::ComputeRequiredTapSlots(true, 7u);
+				Assert::IsTrue(r7.raw == 8u && r7.slots == 7u && r7.exceedsMax);
+			}
+
+			// Overflow guard.
+			{
+				const auto rMax = SD::ComputeRequiredTapSlots(true, (std::numeric_limits<size_t>::max)());
+				Assert::IsTrue(rMax.exceedsMax && rMax.slots == kMax);
+			}
+
+			// Negative control: gapAhead == false ignores large maxGpuRing and stays at kTapRing.
+			{
+				const auto rNoGap = SD::ComputeRequiredTapSlots(false, 10u);
+				Assert::IsTrue(rNoGap.raw == kTap && rNoGap.slots == kTap && !rNoGap.exceedsMax);
+			}
+		}
+	};
+
+	TEST_CLASS(SkeletonDispatcherWaveRegressionWarpTests)
+	{
+	public:
+		// Team 1 (primary runtime Red-Green proof): with queue depth >= 2 ahead of renderSeq_,
+		// P12(1) runs ahead into SlotState::Published (awaiting seal). P12(2) MUST wait at the real
+		// SkeletonModule begin-gate law (ReadOf + IsPublishedAwaitingSeal) instead of resetting unsmoothed,
+		// and once OnRenderStart(1) seals P12(1) to Ring, P12(2) dispatches with LastUsedPrev() == true.
+		BEGIN_TEST_METHOD_ATTRIBUTE(AheadP12WaitsForUnsealedPredecessorAndSmoothesOnceSealed)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AheadP12WaitsForUnsealedPredecessorAndSmoothesOnceSealed)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP device");
+			pl_gpu gpu = fixture.Gpu();
+
+			const Dims dims{ 320, 768 };
+			const Registry reg = VpLaneProducts::TapFormProducts(SkeletonProducts(true));
+			ConsumerDecl consumer;
+			consumer.id = 1;
+			AddConsume(consumer, kP12LightLevel);
+			GraphSettings gs;
+			gs.dims = dims;
+			gs.queueDepth = 6;
+			gs.laneLead = 2;
+			CardProfile card;
+			card.vramBudgetBytes = 4ull << 30;
+			card.vramUsageBytes = 0;
+			card.systemRamFreeBytes = 8ull << 30;
+			card.measured = true;
+			TierInput tier;
+			tier.framePeriodMs = 20.0;
+			LaneSettings laneSettings;
+			laneSettings.mode = LaneSettings::Mode::On;
+
+			SkeletonGpuDispatcher disp(gpu, true);
+			Assert::IsTrue(disp.Valid());
+			auto* p10Kernel = new VpLaneProducts::GrainSplitKernel(GrainSplit::Storage::Compact);
+			auto* p11Kernel = new VpLaneProducts::RegionStatsKernel();
+			auto* p12Kernel = new VpLaneProducts::LightLevelKernel();
+			p12Kernel->SetFrameRate(50.0);
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(p10Kernel));
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(p11Kernel));
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(p12Kernel));
+
+			VpIndicator::Indicator ind(1u, 64u);
+			std::atomic<uint64_t> clockUs{ 100000u };
+			AnalysisLane lane(&ind, [&clockUs]() { return clockUs.fetch_add(100u) + 100u; });
+			VpLaneProducts::HalfLumaProducer p1([&clockUs]() { return clockUs.fetch_add(10u) + 10u; });
+			VpLaneProducts::SourceStatsProducer p4(dims, [&clockUs]() { return clockUs.fetch_add(10u) + 10u; });
+			lane.RegisterProducer(&p1);
+			lane.RegisterProducer(&p4);
+			lane.RegisterCpuLiveCompute(kP1HalfLuma,
+				[](const Node&, const SourceFrameView* v, const std::array<const uint8_t*, kMaxInputs>&, uint8_t* dst, size_t n) {
+					return v != nullptr && VpLaneProducts::ComputeHalfLuma(*v, dst, n);
+				});
+			lane.RegisterCpuLiveCompute(kP4SourceStats,
+				[dims](const Node&, const SourceFrameView*, const std::array<const uint8_t*, kMaxInputs>& in, uint8_t* dst, size_t n) {
+					return in[0] != nullptr && VpLaneProducts::ComputeSourceStats(in[0], dims, dst, n);
+				});
+
+			std::atomic<uint64_t> pendingAsNone{ 0 };
+			auto makeJob = [&](ProductId pid) {
+				auto job = std::make_unique<VpLaneProducts::GpuComputeLaneJob>(
+					VpLaneProducts::GpuComputeLaneJob::FixedStepsTag(), pid, &disp,
+					[]() { return 0.05; }, VpLaneProducts::StepsFor(pid, dims));
+				return job;
+			};
+			auto job10 = makeJob(kP10GrainSplit);
+			auto job11 = makeJob(kP11RegionBlockStats);
+			auto job12 = makeJob(kP12LightLevel);
+			std::atomic<bool> entranceDriven{ true };
+			VpLaneProducts::WireLightLevelGates(*job12, &lane,
+				[&disp]() { return disp.Available(kP12LightLevel); },
+				&pendingAsNone, &entranceDriven);
+			lane.RegisterProducer(job10.get());
+			lane.RegisterProducer(job11.get());
+			lane.RegisterProducer(job12.get());
+			lane.SetGpuDispatcher(&disp);
+			lane.SetGpuLiveDeferred(true);
+			disp.SetLane(&lane);
+			const std::vector<ConsumerDecl> consumers{ consumer };
+			struct UnwireGuard {
+				AnalysisLane* l; SkeletonGpuDispatcher* d; pl_gpu g;
+				const Registry* reg; const std::vector<ConsumerDecl>* c; const GraphSettings* gs; const CardProfile* card; const TierInput* tier;
+				~UnwireGuard() {
+					l->Configure(LaneSettings{}, *reg, *c, *gs, *card, *tier, 0, false);
+					l->SetGpuDispatcher(nullptr);
+					d->SetLane(nullptr);
+					d->Release();
+					pl_gpu_finish(g);
+				}
+			} guard{ &lane, &disp, gpu, &reg, &consumers, &gs, &card, &tier };
+
+			lane.Configure(laneSettings, reg, consumers, gs, card, tier, 0u, false);
+			const std::shared_ptr<LaneState> st = lane.State();
+			Assert::IsNotNull(st.get());
+			Assert::IsTrue(disp.Configure(st->graph, reg, st->plan, dims), L"disp.Configure");
+
+			const std::vector<uint16_t> codes = Codes(int(dims.width), int(dims.height), 123u);
+			auto viewAt = [&](uint64_t seq) { return ViewOf(codes, int(dims.width), int(dims.height), seq); };
+			auto pump = [&]() {
+				for (int i = 0; i < 20000; ++i)
+					if (!lane.StepWorker(Backend::Ofa, 1000) && !lane.StepWorker(Backend::Cpu, 1000))
+						return;
+				Assert::Fail(L"pump did not settle");
+			};
+
+			// 1. Seal frame 0 and run deferred live fills so P12(0) is readable.
+			lane.OnSourceFrame(viewAt(0));
+			lane.OnSourceFrame(viewAt(1));
+			lane.OnSourceFrame(viewAt(2));
+			pump();
+			lane.OnRenderStart(0, 4000);
+			lane.RunDeferredLive(0);
+
+			// 2. First gap runs P12(1) ahead (zero live-fill regression at renderSeq_ + 1).
+			const uint64_t chunksBeforeGap1 = disp.Stats().laneChunks;
+			lane.OnPostSubmitGap(clockUs.load() + 500000u);
+			Assert::IsTrue(disp.Stats().laneChunks > chunksBeforeGap1, L"gap 1 must advance ahead lane work");
+			const int idx12 = st->IndexOf(kP12LightLevel);
+			Assert::IsTrue(idx12 >= 0);
+			Assert::IsTrue(st->table->At(size_t(idx12)).StateOf(1) == SlotState::Published,
+				L"guard: P12(1) must be Published awaiting seal");
+			Assert::IsTrue(lane.ReadOf(kP12LightLevel, 1).state == AnalysisLane::ProductRead::None,
+				L"guard: ReadOf(P12, 1) returns None while unsealed");
+			Assert::IsTrue(lane.IsPublishedAwaitingSeal(kP12LightLevel, 1),
+				L"guard: IsPublishedAwaitingSeal(P12, 1) is true");
+
+			// 3. Second gap with P12(1) still unsealed MUST hold P12(2) at the begin gate (zero smoothing reset).
+			const uint64_t chunksAfterP12_1 = disp.Stats().laneChunks;
+			lane.OnPostSubmitGap(clockUs.load() + 500000u);
+			Assert::AreEqual(chunksAfterP12_1, disp.Stats().laneChunks,
+				L"P12(2) must not dispatch while P12(1) is Published awaiting seal");
+			Assert::IsTrue(st->table->At(size_t(idx12)).StateOf(2) == SlotState::Empty);
+			Assert::AreEqual(uint64_t(0), pendingAsNone.load(),
+				L"awaiting-seal wait must not increment skeleton_gpu_light_pending");
+
+			// 4. Seal frame 1 -> P12(1) becomes Ring -> P12(2) runs and smooths with LastUsedPrev() == true.
+			lane.OnRenderStart(1, 4000);
+			Assert::IsTrue(lane.ReadOf(kP12LightLevel, 1).state == AnalysisLane::ProductRead::Ring);
+			lane.OnPostSubmitGap(clockUs.load() + 500000u);
+			Assert::IsTrue(disp.Stats().laneChunks > chunksAfterP12_1,
+				L"P12(2) must dispatch once P12(1) is sealed");
+			Assert::IsTrue(st->table->At(size_t(idx12)).StateOf(2) == SlotState::Published,
+				L"P12(2) published after P12(1) seal");
+			Assert::IsTrue(p12Kernel->LastUsedPrev(),
+				L"P12(2) must smooth against sealed P12(1)");
+			bool foundSmoothing = false;
+			for (const FallbackCatalog::Decision& d : p12Kernel->Fallbacks())
+				if (d.id == "light_level_smoothing")
+				{
+					foundSmoothing = true;
+					Assert::IsFalse(d.engaged, L"light_level_smoothing must stay released");
+				}
+			Assert::IsTrue(foundSmoothing, L"light_level_smoothing decision must be present");
+		}
+
+		// Wave 2 Deep Sweep C-#3: BlitRingToLive must validate ALL terms before blitting ANY term.
+		// With valid term 0 and non-blittable term 1, 0 pl_tex_blit and 0 OnSlotBlitted calls must occur,
+		// and Live(0, 0) must keep its sentinel value untouched.
+		BEGIN_TEST_METHOD_ATTRIBUTE(BlitRingToLive_TwoTermInvalidSecondTerm_ZeroBlitsAndAtomic)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BlitRingToLive_TwoTermInvalidSecondTerm_ZeroBlitsAndAtomic)
+		{
+			struct TrackingTwoTermKernel : public VpLaneProducts::IProductKernel
+			{
+				int blitted = 0;
+				ProductId Product() const override { return kP10GrainSplit; }
+				ProductTexLayout Layout(Dims) const override
+				{
+					ProductTexLayout l;
+					TexTerm a; a.shift = 0; a.fmt = TexFormat::RGBA32F;
+					TexTerm b; b.shift = 4; b.fmt = TexFormat::RGBA32F;
+					l.terms.push_back(a);
+					l.terms.push_back(b);
+					return l;
+				}
+				uint32_t Steps(Dims) const override { return 1; }
+				bool NeedsTap() const override { return false; }
+				bool Step(VpLaneProducts::KernelContext&, uint32_t) override { return true; }
+				void OnSlotBlitted(size_t, const void*, const void*) override { ++blitted; }
+				void Release(pl_gpu) override {}
+			};
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP device");
+			pl_gpu gpu = fixture.Gpu();
+			SkeletonGpuDispatcher disp(gpu, true);
+			auto* kernel = new TrackingTwoTermKernel();
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(kernel));
+			const Dims d{ 32, 32 };
+			Setup s(d);
+			Assert::IsTrue(disp.Configure(s.graph, s.reg, s.plan, d));
+
+			const VpLaneProducts::GpuProductTextures* tex = disp.TexturesOf(kP10GrainSplit);
+			Assert::IsNotNull(tex);
+			Assert::AreEqual(size_t(2), tex->TermCount());
+
+			// Seed Ring(0, 0) with 7.0f and Live(0, 0) with sentinel 1.0f via blit staging
+			// (product textures from GpuTexBackend are created with host_writable = false).
+			auto uploadFill = [&](pl_tex t, float val) {
+				std::vector<float> buf(size_t(t->params.w) * size_t(t->params.h) * 4u, val);
+				pl_tex_params stp{};
+				stp.w = t->params.w;
+				stp.h = t->params.h;
+				stp.format = t->params.format;
+				stp.blit_src = true;
+				stp.initial_data = buf.data();
+				ScopedPlTex staging(gpu, pl_tex_create(gpu, &stp));
+				Assert::IsNotNull(staging.tex, L"staging texture creation failed");
+				Assert::IsTrue(t->params.blit_dst, L"target product texture must support blit_dst");
+				pl_tex_blit_params bp{};
+				bp.src = staging.tex;
+				bp.dst = t;
+				bp.src_rc = { 0, 0, 0, stp.w, stp.h, 1 };
+				bp.dst_rc = { 0, 0, 0, t->params.w, t->params.h, 1 };
+				bp.sample_mode = PL_TEX_SAMPLE_NEAREST;
+				pl_tex_blit(gpu, &bp);
+			};
+			uploadFill(tex->Ring(0, 0), 7.0f);
+			uploadFill(tex->Live(0, 0), 1.0f);
+
+			// Corrupt term 1's blit_src flag so term 0 is valid and term 1 fails validation.
+			const pl_tex term1Src = tex->Ring(0, 1);
+			const bool savedBlitSrc = term1Src->params.blit_src;
+			const_cast<pl_tex_params&>(term1Src->params).blit_src = false;
+			struct RestoreFlag { pl_tex t; bool v; ~RestoreFlag() { const_cast<pl_tex_params&>(t->params).blit_src = v; } } restore{ term1Src, savedBlitSrc };
+
+			Assert::IsFalse(disp.BlitRingToLive(kP10GrainSplit, 0, 0),
+				L"BlitRingToLive must fail when term 1 is non-blittable");
+			Assert::AreEqual(0, kernel->blitted,
+				L"C-#3: term 0 must NOT trigger OnSlotBlitted when term 1 fails validation");
+			const std::vector<float> liveAfter = Download<float>(gpu, tex->Live(0, 0), 4);
+			Assert::AreEqual(1.0f, liveAfter[0], 0.0f,
+				L"C-#3: Live(0, 0) must remain untouched (1.0f) when term 1 fails validation");
+
+			// Negative control: restoring term 1's blit_src lets both terms blit atomically.
+			const_cast<pl_tex_params&>(term1Src->params).blit_src = savedBlitSrc;
+			Assert::IsTrue(disp.BlitRingToLive(kP10GrainSplit, 0, 0));
+			Assert::AreEqual(2, kernel->blitted, L"negative control: valid 2-term blit notifies both terms");
+			const std::vector<float> liveValid = Download<float>(gpu, tex->Live(0, 0), 4);
+			Assert::AreEqual(7.0f, liveValid[0], 0.0f);
 		}
 	};
 }

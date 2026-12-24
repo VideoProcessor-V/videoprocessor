@@ -6,9 +6,12 @@
 #include <DebugLog.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdlib>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
 
@@ -63,6 +66,28 @@ namespace
 		LogRingScope(const LogRingScope&) = delete;
 		LogRingScope& operator=(const LogRingScope&) = delete;
 	};
+
+	std::atomic<unsigned long long> g_testTickMs{ 0 };
+
+	unsigned long long TestTickSource() noexcept
+	{
+		return g_testTickMs.load(std::memory_order_acquire);
+	}
+
+	struct ScopedTickSource
+	{
+		explicit ScopedTickSource(unsigned long long initialTickMs)
+		{
+			g_testTickMs.store(initialTickMs, std::memory_order_release);
+			CrashState::SetTickSourceForTesting(&TestTickSource);
+		}
+		~ScopedTickSource()
+		{
+			CrashState::SetTickSourceForTesting(nullptr);
+		}
+		ScopedTickSource(const ScopedTickSource&) = delete;
+		ScopedTickSource& operator=(const ScopedTickSource&) = delete;
+	};
 }
 
 namespace VideoProcessorTest
@@ -105,18 +130,26 @@ namespace VideoProcessorTest
 			LogRingScope logRing;
 			DebugLog::Log("crash state test marker %d", 42);
 			{
-				std::atomic<int> ticks{ 0 };
+				std::mutex tickMutex;
+				std::condition_variable tickCv;
+				int ticks = 0;
 				CrashState::Recorder recorder;
 				recorder.SetValue("build", "test build");
-				Assert::IsTrue(recorder.Start(folder, [&ticks]
+				Assert::IsTrue(recorder.Start(folder, [&tickMutex, &tickCv, &ticks]
 				{
-					ticks.fetch_add(1, std::memory_order_release);
+					{
+						std::lock_guard<std::mutex> lock(tickMutex);
+						++ticks;
+					}
+					tickCv.notify_all();
 					return CrashState::RecentLines(5000, 300);
 				}, 100));
-				const ULONGLONG tickStart = GetTickCount64();
-				while (ticks.load(std::memory_order_acquire) < 2 && GetTickCount64() - tickStart < 3000)
-					Sleep(10);
-				Assert::IsTrue(ticks.load(std::memory_order_acquire) >= 2, L"at least two periodic writes completed");
+				bool gotTwoTicks = false;
+				{
+					std::unique_lock<std::mutex> lock(tickMutex);
+					gotTwoTicks = tickCv.wait_for(lock, std::chrono::milliseconds(3000), [&ticks] { return ticks >= 2; });
+				}
+				Assert::IsTrue(gotTwoTicks, L"at least two periodic writes completed");
 				const std::string text = Read(recorder.LivePath());
 				Assert::IsTrue(text.find("build: test build") != std::string::npos, L"the state values are written");
 				Assert::IsTrue(text.find("crash state test marker 42") != std::string::npos,
@@ -173,31 +206,55 @@ namespace VideoProcessorTest
 			LogRingScope logRing;
 			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("handler");
 			const std::string& folder = tempDir.path;
-			std::atomic<bool> block{ false };
-			std::atomic<bool> entered{ false };
+			std::mutex syncMutex;
+			std::condition_variable syncCv;
+			bool block = false;
+			bool entered = false;
 			CrashState::Recorder recorder;
 			struct UnblockGuard
 			{
-				std::atomic<bool>& b;
-				~UnblockGuard() { b.store(false); }
-			} unblock{ block };
+				std::mutex& m;
+				std::condition_variable& cv;
+				bool& b;
+				~UnblockGuard()
+				{
+					{
+						std::lock_guard<std::mutex> lock(m);
+						b = false;
+					}
+					cv.notify_all();
+				}
+			} unblock{ syncMutex, syncCv, block };
 			Assert::IsTrue(recorder.Start(folder, [&]
 			{
-				if (block.load())
+				std::unique_lock<std::mutex> lock(syncMutex);
+				if (block)
 				{
 					entered = true;
-					while (block.load()) Sleep(1);
+					syncCv.notify_all();
+					syncCv.wait_for(lock, std::chrono::seconds(5), [&] { return !block; });
 				}
 				return std::vector<std::string>{ "handler test recent line" };
 			}, 100));
-			block = true;
-			const ULONGLONG waitStart = GetTickCount64();
-			while (!entered.load() && GetTickCount64() - waitStart < 5000) Sleep(1);
-			Assert::IsTrue(entered.load(), L"the periodic write is inside the log source, holding the writer lock");
+			{
+				std::lock_guard<std::mutex> lock(syncMutex);
+				block = true;
+			}
+			syncCv.notify_all();
+			bool didEnter = false;
+			{
+				std::unique_lock<std::mutex> lock(syncMutex);
+				didEnter = syncCv.wait_for(lock, std::chrono::seconds(5), [&] { return entered; });
+			}
+			Assert::IsTrue(didEnter, L"the periodic write is inside the log source, holding the writer lock");
 			const ULONGLONG start = GetTickCount64();
 			const bool blockedWrite = recorder.WriteFromHandler("held lock");
 			const ULONGLONG elapsed = GetTickCount64() - start;
-			block = false;
+			{
+				std::lock_guard<std::mutex> lock(syncMutex);
+				block = false;
+			}
+			syncCv.notify_all();
 			Assert::IsFalse(blockedWrite, L"a held writer lock skips the handler's write");
 			Assert::IsTrue(elapsed < 3000, L"the handler gives up after a bounded wait");
 			// The released periodic write finishes on its own thread: poll until the lock is free
@@ -221,6 +278,8 @@ namespace VideoProcessorTest
 		// C15 (P14): the ONE recent-lines ring.
 		TEST_METHOD(OneRingKeepsSixHundredLinesStampedAndTrimmed)
 		{
+			const unsigned long long t0 = GetTickCount64() + 1000ULL;
+			ScopedTickSource clockGuard(t0);
 			for (int i = 0; i < 700; ++i)
 			{
 				char line[64];
@@ -240,8 +299,12 @@ namespace VideoProcessorTest
 			Assert::AreEqual(size_t(5), last5.size(), L"maxLines keeps the newest");
 			Assert::IsTrue(last5.back().find("ringtest 699") != std::string::npos);
 			Assert::IsTrue(last5.front().find("ringtest 695") != std::string::npos);
-			Sleep(80);
-			Assert::AreEqual(size_t(0), CrashState::RecentLines(5, 1000).size(), L"maxAgeMs drops older lines");
+			g_testTickMs.store(t0 + 4ULL, std::memory_order_release);
+			Assert::AreEqual(size_t(600), CrashState::RecentLines(5, 1000).size(), L"t0+4 within maxAgeMs=5 keeps all 600 lines");
+			g_testTickMs.store(t0 + 5ULL, std::memory_order_release);
+			Assert::AreEqual(size_t(600), CrashState::RecentLines(5, 1000).size(), L"t0+5 at inclusive maxAgeMs=5 boundary keeps all 600 lines");
+			g_testTickMs.store(t0 + 6ULL, std::memory_order_release);
+			Assert::AreEqual(size_t(0), CrashState::RecentLines(5, 1000).size(), L"t0+6 past maxAgeMs=5 drops older lines");
 			Assert::IsTrue(!CrashState::RecentLines(60000, 1000).empty());
 		}
 

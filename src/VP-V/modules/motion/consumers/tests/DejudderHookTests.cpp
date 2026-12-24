@@ -7,6 +7,9 @@
 #include <VP-V/modules/motion/estimation/global_model/CameraGuidanceGpu.h>
 #include <VP-V/modules/scaling/geometry/NlsRetryHooks.h>
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectTypes.h>
+#include <VP-V/modules/control/config/VpvRendererFields.h>
+#include <VP-V/modules/motion/estimation/MatcherSettings.h>
+#include <fstream>
 
 namespace VideoProcessorTest
 {
@@ -4656,6 +4659,688 @@ namespace VideoProcessorTest
 
 			pl_tex_destroy(gpu, &cachedTex);
 			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(log);
+		}
+
+		// Red-green regression + Step-0 diagnostic for scrolling vertical bar deflection, mid-band bulge,
+		// and detached Frame-A white slivers in both DejudderRendered::Warp::Run and Dejudder::MotionWarp::Warp.
+		BEGIN_TEST_METHOD_ATTRIBUTE(CompactPanBar_RenderedAndMotionWarp_StraightEdgeNoBulgeNoSliver)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CompactPanBar_RenderedAndMotionWarp_StraightEdgeNoBulgeNoSliver)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+			DejudderHookTestDetail::ScopedLogCapture logGuard(fixture, log);
+
+			const int W = 640, H = 360;
+			const double edgeX0 = 180.0;
+			const double dx = 28.0;
+			const double barW = 44.0;
+			const int cleanY0 = (H * 35) / 100;
+			const int cleanY1 = (H * 65) / 100;
+
+			auto smoothEdge = [](double x, double center, double lo, double hi) -> double {
+				const double t = (std::max)(0.0, (std::min)(1.0, (x - center + 1.5) / 3.0));
+				const double s = t * t * (3.0 - 2.0 * t);
+				return lo + (hi - lo) * s;
+			};
+
+			auto buildCompactPanBar = [&](double edgeX) -> DejudderFrame {
+				auto luma = [&](int x, int y) -> uint16_t {
+					const bool clean = (y >= cleanY0 && y < cleanY1);
+					const int bgBase = clean ? 220 : (220 + ((y / 12) % 4) * 18);
+					const double shifted = static_cast<double>(x) - edgeX;
+					double yVal = clean
+						? static_cast<double>(bgBase)
+						: (static_cast<double>(bgBase) + 36.0 * std::sin(shifted * 0.08) * std::cos(static_cast<double>(y) * 0.11));
+					if (shifted >= -2.5 && shifted <= barW + 2.5)
+					{
+						const double lead = smoothEdge(shifted, 0.0, 0.0, 1.0);
+						const double trail = smoothEdge(shifted, barW, 1.0, 0.0);
+						const double mask = (std::min)(lead, trail);
+						yVal = yVal * (1.0 - mask) + 840.0 * mask;
+					}
+					const int code10 = (std::max)(64, (std::min)(940, static_cast<int>(std::llround(yVal))));
+					return static_cast<uint16_t>(code10 << 6);
+				};
+				auto chroma = [](int, int, int) -> uint16_t { return 32768u; };
+				return MakeDejudderFrame(W, H, luma, chroma);
+			};
+
+			struct BarMetrics
+			{
+				double meanLeft = 0.0;
+				double meanRight = 0.0;
+				double maxLeftDev = 0.0;
+				double maxRightDev = 0.0;
+				double maxLeftJump = 0.0;
+				double maxRightJump = 0.0;
+				double midBulgeLeft = 0.0;
+				double midBulgeRight = 0.0;
+				int sliverPixels = 0;
+				int maxSliverRun = 0;
+				int validRows = 0;
+			};
+
+			auto measureBar = [&](const std::vector<float>& img16) -> BarMetrics {
+				BarMetrics m{};
+				// Midpoint threshold between flat background (220) and bar (840): 530 (10-bit) -> 530*64 in 16-bit.
+				const double thresh = 530.0 * 64.0;
+				// Detached sliver threshold: background max is 220 + 54 + 36 = 310; +155 codes = 465 (10-bit).
+				const double sliverThresh = 465.0 * 64.0;
+				std::vector<double> xL(H, -1.0), xR(H, -1.0);
+				// Exclude top/bottom 16 px border margin where boundary clamping occurs.
+				const int yStart = 16, yEnd = H - 16;
+				double sumL = 0.0, sumR = 0.0;
+				double sumMidL = 0.0, sumMidR = 0.0;
+				double sumOutL = 0.0, sumOutR = 0.0;
+				int nMid = 0, nOut = 0;
+
+				for (int y = yStart; y < yEnd; ++y)
+				{
+					// Find longest contiguous bright run (the main bar) in [edgeX0 - 32, edgeX0 + barW + dx + 32].
+					const int xMin = (std::max)(16, static_cast<int>(edgeX0) - 32);
+					const int xMax = (std::min)(W - 16, static_cast<int>(edgeX0 + barW + dx) + 32);
+					int bestStart = -1, bestEnd = -1, curStart = -1;
+					for (int x = xMin; x < xMax; ++x)
+					{
+						const bool hi = img16[static_cast<size_t>(y) * W + x] >= thresh;
+						if (hi && curStart < 0) curStart = x;
+						if ((!hi || x + 1 == xMax) && curStart >= 0)
+						{
+							const int curEnd = hi ? (x + 1) : x;
+							if (curEnd - curStart > bestEnd - bestStart)
+							{
+								bestStart = curStart;
+								bestEnd = curEnd;
+							}
+							curStart = -1;
+						}
+					}
+					if (bestStart > xMin && bestEnd < xMax && (bestEnd - bestStart) >= 16)
+					{
+						auto subEdge = [&](int xEdge) -> double {
+							const double v0 = img16[static_cast<size_t>(y) * W + (xEdge - 1)];
+							const double v1 = img16[static_cast<size_t>(y) * W + xEdge];
+							const double denom = v1 - v0;
+							if (std::fabs(denom) < 1.0) return static_cast<double>(xEdge);
+							const double frac = (std::max)(0.0, (std::min)(1.0, (thresh - v0) / denom));
+							return static_cast<double>(xEdge - 1) + frac;
+						};
+						xL[y] = subEdge(bestStart);
+						xR[y] = subEdge(bestEnd);
+						sumL += xL[y];
+						sumR += xR[y];
+						++m.validRows;
+						if (y >= cleanY0 + 4 && y < cleanY1 - 4)
+						{
+							sumMidL += xL[y];
+							sumMidR += xR[y];
+							++nMid;
+						}
+						else if (y < cleanY0 - 4 || y >= cleanY1 + 4)
+						{
+							sumOutL += xL[y];
+							sumOutR += xR[y];
+							++nOut;
+						}
+					}
+				}
+				if (m.validRows > 0)
+				{
+					m.meanLeft = sumL / m.validRows;
+					m.meanRight = sumR / m.validRows;
+					if (nMid > 0 && nOut > 0)
+					{
+						m.midBulgeLeft = std::fabs((sumMidL / nMid) - (sumOutL / nOut));
+						m.midBulgeRight = std::fabs((sumMidR / nMid) - (sumOutR / nOut));
+					}
+					for (int y = yStart; y < yEnd; ++y)
+					{
+						if (xL[y] >= 0.0)
+						{
+							m.maxLeftDev = (std::max)(m.maxLeftDev, std::fabs(xL[y] - m.meanLeft));
+							m.maxRightDev = (std::max)(m.maxRightDev, std::fabs(xR[y] - m.meanRight));
+							if (y > yStart && xL[y - 1] >= 0.0)
+							{
+								m.maxLeftJump = (std::max)(m.maxLeftJump, std::fabs(xL[y] - xL[y - 1]));
+								m.maxRightJump = (std::max)(m.maxRightJump, std::fabs(xR[y] - xR[y - 1]));
+							}
+						}
+					}
+					// Scan outside [meanLeft - 4, meanRight + 4] for detached bright vertical slivers.
+					const int xScan0 = (std::max)(16, static_cast<int>(edgeX0) - 40);
+					const int xScan1 = (std::min)(W - 16, static_cast<int>(edgeX0 + barW + dx) + 40);
+					const int barExcl0 = static_cast<int>(std::floor(m.meanLeft)) - 4;
+					const int barExcl1 = static_cast<int>(std::ceil(m.meanRight)) + 4;
+					for (int x = xScan0; x < xScan1; ++x)
+					{
+						if (x >= barExcl0 && x <= barExcl1)
+							continue;
+						int run = 0;
+						for (int y = yStart; y < yEnd; ++y)
+						{
+							if (img16[static_cast<size_t>(y) * W + x] >= sliverThresh)
+							{
+								++m.sliverPixels;
+								++run;
+								if (run > m.maxSliverRun) m.maxSliverRun = run;
+							}
+							else
+							{
+								run = 0;
+							}
+						}
+					}
+				}
+				return m;
+			};
+
+			const DejudderFrame a = buildCompactPanBar(edgeX0);
+			const DejudderFrame b = buildCompactPanBar(edgeX0 + dx);
+			DejudderGpuPlanes planesA, planesB;
+			UploadDejudderFrame(gpu, a, planesA);
+			UploadDejudderFrame(gpu, b, planesB);
+
+			// Production-matched matcher settings (MatcherSettingsFromProfile defaults).
+			Dejudder::Settings settings = DejudderTestSettings();
+			settings.globalPrior = true;
+			settings.globalTwo = true;
+			settings.regionalHold = true;
+			settings.textureTolerance = 0.25f;
+			settings.verifyPixels = true;
+			settings.vectorSmooth = true;
+			settings.estQpel = true;
+			settings.estStillZero = true;
+			settings.pixelTrust = true;
+			settings.pixelTrustedVectors = true;
+			settings.pixelTrustMotion = true;
+			settings.pixelTrustLo = 3.0f;
+			settings.pixelTrustHi = 8.0f;
+			settings.landingCheck = 1.5f;
+			settings.hostReadable = true;
+
+			Dejudder::MotionWarp warp(fixture.Log(), gpu, settings);
+			Assert::IsTrue(warp.Estimate(planesA.planes, planesB.planes) && warp.Estimate(planesA.planes, planesB.planes),
+				ExtendedRangeGpuProbe::ToWide(warp.LastError()).c_str());
+
+			const DejudderField field = DownloadField(gpu, warp);
+			const BothPaths warped = WarpBothPaths(fixture, warp, a, planesA.planes, 0.5f);
+
+			// Step-0 diagnostic dump of field vectors across top (by=4), middle (by=11), bottom (by=18) rows.
+			auto dumpFieldRow = [&](const char* label, int by) {
+				std::string line = std::string("[STEP0 FIELD ") + label + " by=" + std::to_string(by) + "]:";
+				for (int bx = 8; bx <= 18 && bx < field.blocksX; ++bx)
+				{
+					char buf[64];
+					snprintf(buf, sizeof(buf), " b%d=(%.1f,%.1f,z=%.0f)", bx, field.vx(bx, by), field.vy(bx, by),
+						field.trusted(bx, by) ? 1.0f : 0.0f);
+					line += buf;
+				}
+				line += "\n";
+				Logger::WriteMessage(line.c_str());
+			};
+			dumpFieldRow("TOP", 4);
+			dumpFieldRow("MID", 11);
+			dumpFieldRow("BOT", 18);
+
+			// Also dump pix_mask slice across bar at top (hy=32) and mid (hy=90).
+			if (warp.PixelMask())
+			{
+				pl_tex pm = warp.PixelMask();
+				pl_gpu_finish(gpu);
+				const int pmW = pm->params.w, pmH = pm->params.h;
+				std::vector<uint16_t> pmRaw(static_cast<size_t>(pmW) * pmH, 0u);
+				pl_tex_transfer_params dl{};
+				dl.tex = pm;
+				dl.ptr = pmRaw.data();
+				if (pl_tex_download(gpu, &dl))
+				{
+					auto dumpMaskRow = [&](const char* label, int hy) {
+						std::string line = std::string("[STEP0 PIXMASK ") + label + " hy=" + std::to_string(hy) + "]:";
+						for (int hx = 84; hx <= 122 && hx < pmW; hx += 2)
+						{
+							const float v = pmRaw[static_cast<size_t>(hy) * pmW + hx] / 65535.0f;
+							char buf[32];
+							snprintf(buf, sizeof(buf), " %d:%.2f", hx * 2, v);
+							line += buf;
+						}
+						line += "\n";
+						Logger::WriteMessage(line.c_str());
+					};
+					dumpMaskRow("TOP", 32);
+					dumpMaskRow("MID", 90);
+				}
+			}
+
+			const BarMetrics rm = measureBar(warped.rendered);
+			const BarMetrics sm = measureBar(warped.source);
+			char summary[512];
+			snprintf(summary, sizeof(summary),
+				"[STEP0 METRICS] Rendered: L=%.2f(dev=%.2f,jump=%.2f,bulge=%.2f) R=%.2f(dev=%.2f,jump=%.2f,bulge=%.2f) slivers=%d(run=%d) | "
+				"Source: L=%.2f(dev=%.2f,jump=%.2f,bulge=%.2f) R=%.2f(dev=%.2f,jump=%.2f,bulge=%.2f) slivers=%d(run=%d)\n",
+				rm.meanLeft, rm.maxLeftDev, rm.maxLeftJump, rm.midBulgeLeft,
+				rm.meanRight, rm.maxRightDev, rm.maxRightJump, rm.midBulgeRight, rm.sliverPixels, rm.maxSliverRun,
+				sm.meanLeft, sm.maxLeftDev, sm.maxLeftJump, sm.midBulgeLeft,
+				sm.meanRight, sm.maxRightDev, sm.maxRightJump, sm.midBulgeRight, sm.sliverPixels, sm.maxSliverRun);
+			Logger::WriteMessage(summary);
+
+			// Synthetic negative controls proving the detector catches deflection, mid-band bulge, and detached slivers.
+			{
+				std::vector<float> cleanRef(static_cast<size_t>(W) * H);
+				const DejudderFrame expected = buildCompactPanBar(edgeX0 + 0.5 * dx);
+				for (size_t i = 0; i < cleanRef.size(); ++i) cleanRef[i] = static_cast<float>(expected.luma[i]);
+				const BarMetrics cm = measureBar(cleanRef);
+				Assert::IsTrue(cm.maxLeftDev <= 0.25 && cm.maxRightDev <= 0.25 && cm.sliverPixels == 0,
+					L"Clean reference bar must pass straightness & zero-sliver detector");
+
+				// Inject a 2 px mid-band bulge + 1x6 detached sliver -> detector MUST flag it.
+				std::vector<float> bad = cleanRef;
+				for (int y = cleanY0 + 8; y < cleanY1 - 8; ++y)
+					for (int x = static_cast<int>(edgeX0 + 0.5 * dx) - 3; x < static_cast<int>(edgeX0 + 0.5 * dx) + 2; ++x)
+						bad[static_cast<size_t>(y) * W + x] = static_cast<float>(840 << 6);
+				for (int y = 60; y < 66; ++y)
+					bad[static_cast<size_t>(y) * W + static_cast<int>(edgeX0 + 0.5 * dx + barW) + 10] = static_cast<float>(840 << 6);
+				const BarMetrics bm = measureBar(bad);
+				Assert::IsTrue(bm.midBulgeLeft >= 1.5 && bm.maxSliverRun >= 6,
+					L"Negative control: detector must catch synthetic mid-band bulge and detached white sliver");
+			}
+
+			// Geometry-derived straightness, mid-band bulge, zero-sliver, and Rendered-vs-Source parity assertions.
+			Assert::IsTrue(rm.validRows >= H - 40 && sm.validRows >= H - 40, L"Bar must remain intact across all active rows");
+			Assert::IsTrue(rm.maxLeftDev <= 0.75 && rm.maxRightDev <= 0.75,
+				ExtendedRangeGpuProbe::ToWide(std::string("RenderedWarp bar edge deflection exceeds 0.75 px: ") + summary).c_str());
+			Assert::IsTrue(rm.midBulgeLeft <= 0.50 && rm.midBulgeRight <= 0.50,
+				ExtendedRangeGpuProbe::ToWide(std::string("RenderedWarp mid-band bulge exceeds 0.50 px: ") + summary).c_str());
+			Assert::IsTrue(rm.maxLeftJump <= 1.00 && rm.maxRightJump <= 1.00,
+				ExtendedRangeGpuProbe::ToWide(std::string("RenderedWarp inter-row edge jump exceeds 1.00 px: ") + summary).c_str());
+			Assert::IsTrue(rm.maxSliverRun < 3 && rm.sliverPixels < 2,
+				ExtendedRangeGpuProbe::ToWide(std::string("RenderedWarp produced detached white sliver: ") + summary).c_str());
+			Assert::IsTrue(sm.maxLeftDev <= 0.75 && sm.maxRightDev <= 0.75 &&
+				sm.midBulgeLeft <= 0.50 && sm.midBulgeRight <= 0.50 &&
+				sm.maxSliverRun < 3 && sm.sliverPixels < 2,
+				ExtendedRangeGpuProbe::ToWide(std::string("MotionWarp source bar deflection/sliver detected: ") + summary).c_str());
+			Assert::IsTrue(std::fabs(rm.meanLeft - sm.meanLeft) <= 0.50 && std::fabs(rm.meanRight - sm.meanRight) <= 0.50,
+				ExtendedRangeGpuProbe::ToWide(std::string("RenderedWarp vs MotionWarp parity exceeded 0.50 px: ") + summary).c_str());
+			Assert::IsTrue(std::fabs(rm.meanLeft - (edgeX0 + 0.5 * dx)) <= 1.0 &&
+				std::fabs(rm.meanRight - (edgeX0 + barW + 0.5 * dx)) <= 1.0,
+				ExtendedRangeGpuProbe::ToWide(std::string("Warped bar must land at exact midpoint shift: ") + summary).c_str());
+
+			logGuard.Stop();
+			AssertCleanLibplaceboLog(log);
+		}
+
+		// Exact 1280x720 LiveDj-05-Extra reproduction using full MatcherSettingsFromProfile production defaults.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LivePanBar720p_ProductionSettings_StraightEdgeNoBulgeNoSliver)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LivePanBar720p_ProductionSettings_StraightEdgeNoBulgeNoSliver)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+			DejudderHookTestDetail::ScopedLogCapture logGuard(fixture, log);
+
+			const int W = 1280, H = 720;
+			const double edgeX0 = 394.0;
+			const double dx = 32.0;
+			const double barW = 160.0;
+			const int cleanY0 = (H * 860) / 2160;
+			const int cleanY1 = (H * 1300) / 2160;
+
+			auto smoothEdge = [](double x, double center, double lo, double hi) -> double {
+				const double t = (std::max)(0.0, (std::min)(1.0, (x - center + 1.5) / 3.0));
+				const double s = t * t * (3.0 - 2.0 * t);
+				return lo + (hi - lo) * s;
+			};
+
+			auto build720PanBar = [&](double edgeX, int markerSlot) -> DejudderFrame {
+				const int markerX0 = 16 + markerSlot * 24;
+				const int markerX1 = markerX0 + 16;
+				auto luma = [&](int x, int y) -> uint16_t {
+					const bool inMarker = (y >= 4 && y < 12);
+					const bool clean = (y >= cleanY0 && y < cleanY1);
+					const int bgBase = (clean || y < 20) ? 220 : (220 + ((y / 32) % 4) * 16);
+					double yVal = static_cast<double>(bgBase);
+					if (y < 20)
+					{
+						if (inMarker && x >= markerX0 && x < markerX1)
+							yVal = 840.0;
+					}
+					else
+					{
+						const double shifted = static_cast<double>(x) - edgeX;
+						yVal = clean ? static_cast<double>(bgBase)
+							: (static_cast<double>(bgBase) + 32.0 * std::sin(shifted * 0.025));
+						if (shifted >= -2.0 && shifted <= barW + 2.0)
+						{
+							const double lead = smoothEdge(shifted, 0.0, 0.0, 1.0);
+							const double trail = smoothEdge(shifted, barW, 1.0, 0.0);
+							const double mask = (std::min)(lead, trail);
+							yVal = yVal * (1.0 - mask) + 840.0 * mask;
+						}
+					}
+					const int code10 = (std::max)(64, (std::min)(940, static_cast<int>(std::llround(yVal))));
+					return static_cast<uint16_t>(code10 << 6);
+				};
+				auto chroma = [](int, int, int) -> uint16_t { return 32768u; };
+				return MakeDejudderFrame(W, H, luma, chroma);
+			};
+
+			const DejudderFrame a = build720PanBar(edgeX0, 10);
+			const DejudderFrame b = build720PanBar(edgeX0 + dx, 11);
+			DejudderGpuPlanes planesA, planesB;
+			UploadDejudderFrame(gpu, a, planesA);
+			UploadDejudderFrame(gpu, b, planesB);
+
+			VpvRenderer::Fields prof{};
+			prof.dejudderStrength = 0.5;
+			prof.dejudderStrengthEven = 0.5;
+			prof.opticalFlow = false;
+			Dejudder::Settings settings = MatcherSettingsFromProfile::MatcherSettings(prof, Dejudder::Settings{});
+			settings.sourceHz = 24.0;
+			settings.hostReadable = true;
+
+			Dejudder::MotionWarp warp(fixture.Log(), gpu, settings);
+			Assert::IsTrue(warp.Estimate(planesA.planes, planesB.planes) && warp.Estimate(planesA.planes, planesB.planes),
+				ExtendedRangeGpuProbe::ToWide(warp.LastError()).c_str());
+
+			const DejudderField gv = DownloadField(gpu, warp, warp.GlobalVector());
+			if (!gv.texels.empty())
+			{
+				char gbuf[128];
+				snprintf(gbuf, sizeof(gbuf), "[720P GV] vx=%.2f vy=%.2f ambig=%.3f valid=%.1f (srcPx=%.1f,%.1f)\n",
+					gv.texels[0], gv.texels[1], gv.texels[2], gv.texels[3], gv.texels[0] * 8.0f, gv.texels[1] * 8.0f);
+				Logger::WriteMessage(gbuf);
+			}
+			const DejudderField field = DownloadField(gpu, warp);
+			for (int by : { 3, 12, 22, 32, 42 })
+			{
+				if (by >= field.blocksY) continue;
+				std::string line = "[720P FIELD by=" + std::to_string(by) + "]:";
+				for (int bx = 22; bx <= 38 && bx < field.blocksX; ++bx)
+				{
+					char buf[64];
+					snprintf(buf, sizeof(buf), " b%d=(%.1f,%.1f,z=%.0f)", bx, field.vx(bx, by), field.vy(bx, by),
+						field.trusted(bx, by) ? 1.0f : 0.0f);
+					line += buf;
+				}
+				line += "\n";
+				Logger::WriteMessage(line.c_str());
+			}
+
+			const BothPaths warped = WarpBothPaths(fixture, warp, a, planesA.planes, 0.25f);
+			const double thresh = 530.0 * 64.0;
+			double minL = 1e9, maxL = -1e9, minR = 1e9, maxR = -1e9;
+			for (int y = 32; y < H - 32; ++y)
+			{
+				int xL = -1, xR = -1;
+				for (int x = 350; x < 620; ++x)
+				{
+					const bool hi = warped.rendered[static_cast<size_t>(y) * W + x] >= thresh;
+					if (hi && xL < 0) xL = x;
+					if (hi) xR = x;
+				}
+				if (xL > 350 && xR < 619)
+				{
+					minL = (std::min)(minL, static_cast<double>(xL));
+					maxL = (std::max)(maxL, static_cast<double>(xL));
+					minR = (std::min)(minR, static_cast<double>(xR));
+					maxR = (std::max)(maxR, static_cast<double>(xR));
+				}
+			}
+			char mbuf[256];
+			snprintf(mbuf, sizeof(mbuf), "[720P METRICS shift=0.25] L=[%.1f..%.1f] (span=%.1f) R=[%.1f..%.1f] (span=%.1f) expectedL=%.1f expectedR=%.1f\n",
+				minL, maxL, maxL - minL, minR, maxR, maxR - minR, edgeX0 + 0.25 * dx, edgeX0 + barW + 0.25 * dx);
+			Logger::WriteMessage(mbuf);
+			Assert::IsTrue((maxL - minL) <= 2.0 && (maxR - minR) <= 2.0,
+				ExtendedRangeGpuProbe::ToWide(std::string("720p production-settings bar edge bent/stepped: ") + mbuf).c_str());
+			Assert::IsTrue(std::fabs(0.5 * (minL + maxL) - (edgeX0 + 0.25 * dx)) <= 1.5,
+				ExtendedRangeGpuProbe::ToWide(std::string("720p bar failed to shift by 0.25*dx: ") + mbuf).c_str());
+
+			// NVOF-seeded subcase: Turing/Ampere NVOF outputs (0, 0) inside flat white bar interior and flat grey
+			// middle band while outputting (+16, 0) half-res on the textured top/bottom bands. REFINE_BODY must
+			// resolve those 0D aperture-ambiguous flat blocks to the confident global pan (+32, 0) instead of
+			// letting (0, 0) poison RenderedWarp / FrameInterpolator.
+			{
+				auto flow = SyntheticAheadFlow(W, H, static_cast<int>(dx / 2.0), 10, 0, 0, 0, 0, 0);
+				for (int cy = 0; cy < flow->gridH; ++cy)
+				{
+					const int fy = cy * 8 + 4;
+					const bool inCleanBand = (fy >= cleanY0 && fy < cleanY1);
+					for (int cx = 0; cx < flow->gridW; ++cx)
+					{
+						const int fx = cx * 8 + 4;
+						const bool inBarInterior = (fx >= static_cast<int>(edgeX0) + 16 && fx < static_cast<int>(edgeX0 + barW) - 16);
+						if (inCleanBand || inBarInterior)
+						{
+							const size_t idx = (static_cast<size_t>(cy) * flow->gridW + cx) * 2u;
+							flow->forward[idx] = 0;
+							flow->forward[idx + 1] = 0;
+							flow->backward[idx] = 0;
+							flow->backward[idx + 1] = 0;
+						}
+					}
+				}
+				MotionAhead::FlowGlobal(flow->forward, flow->forwardCost, flow->gridW, flow->gridH, flow->global[0], flow->second[0]);
+				MotionAhead::FlowGlobal(flow->backward, flow->backwardCost, flow->gridW, flow->gridH, flow->global[1], flow->second[1]);
+				MotionAhead::FlowExtras(*flow);
+
+				VpvRenderer::Fields ofProf = prof;
+				ofProf.opticalFlow = true;
+				ofProf.opticalFlowGlobal = true;
+				Dejudder::Settings ofSettings = MatcherSettingsFromProfile::MatcherSettings(ofProf, Dejudder::Settings{});
+				ofSettings.sourceHz = 24.0;
+				ofSettings.hostReadable = true;
+				Dejudder::MotionWarp ofWarp(fixture.Log(), gpu, ofSettings);
+				ofWarp.SetExternalFlow(flow);
+				Assert::IsTrue(ofWarp.Estimate(planesA.planes, planesB.planes) && ofWarp.Estimate(planesA.planes, planesB.planes),
+					ExtendedRangeGpuProbe::ToWide(ofWarp.LastError()).c_str());
+
+				const BothPaths ofWarped = WarpBothPaths(fixture, ofWarp, a, planesA.planes, 0.25f);
+				double ofMinL = 1e9, ofMaxL = -1e9, ofMinR = 1e9, ofMaxR = -1e9;
+				for (int y = 32; y < H - 32; ++y)
+				{
+					int xL = -1, xR = -1;
+					for (int x = 350; x < 620; ++x)
+					{
+						const bool hi = ofWarped.rendered[static_cast<size_t>(y) * W + x] >= thresh;
+						if (hi && xL < 0) xL = x;
+						if (hi) xR = x;
+					}
+					if (xL > 350 && xR < 619)
+					{
+						ofMinL = (std::min)(ofMinL, static_cast<double>(xL));
+						ofMaxL = (std::max)(ofMaxL, static_cast<double>(xL));
+						ofMinR = (std::min)(ofMinR, static_cast<double>(xR));
+						ofMaxR = (std::max)(ofMaxR, static_cast<double>(xR));
+					}
+				}
+				char ofBuf[256];
+				snprintf(ofBuf, sizeof(ofBuf), "[720P NVOF-FLAT-ZERO shift=0.25] L=[%.1f..%.1f] (span=%.1f) R=[%.1f..%.1f] (span=%.1f)\n",
+					ofMinL, ofMaxL, ofMaxL - ofMinL, ofMinR, ofMaxR, ofMaxR - ofMinR);
+				Logger::WriteMessage(ofBuf);
+				Assert::IsTrue((ofMaxL - ofMinL) <= 2.0 && (ofMaxR - ofMinR) <= 2.0,
+					ExtendedRangeGpuProbe::ToWide(std::string("NVOF flat-zero bar bent/stepped: ") + ofBuf).c_str());
+				Assert::IsTrue(std::fabs(0.5 * (ofMinL + ofMaxL) - (edgeX0 + 0.25 * dx)) <= 1.5,
+					ExtendedRangeGpuProbe::ToWide(std::string("NVOF flat-zero bar failed to shift: ") + ofBuf).c_str());
+			}
+
+			logGuard.Stop();
+			AssertCleanLibplaceboLog(log);
+		}
+
+		// Motion aperture sibling sweep regressions (M1 seam gvDom rescue + static-subtitle negative control,
+		// M3 VERIFY_BODY moving-edge next to still neighbor, M4 OF_TO_SEARCH_BODY divergent-cell tie-break).
+		BEGIN_TEST_METHOD_ATTRIBUTE(MotionApertureSweep_RefineSeamRescueVerifyAndSplitCellGuard)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MotionApertureSweep_RefineSeamRescueVerifyAndSplitCellGuard)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+			DejudderHookTestDetail::ScopedLogCapture logGuard(fixture, log);
+
+			// Subtest A (M1): Panning textured/flat seam with flat-zero NVOF neighbors + static textured overlay negative control.
+			{
+				const int W = 512, H = 256;
+				const int dx = 16;
+				const int cleanY0 = 112, cleanY1 = 176;
+				// End static overlay 4 px inside bx=26 (subX1=428) so bx=27's 12x12 half-res matching apron [428..450]
+				// stays purely on moving background while its left neighbor bx=26 is a trusted still (0,0) block.
+				const int subX0 = 336, subX1 = 428, subY0 = 32, subY1 = 96;
+
+				auto makeFrame = [&](int shiftX) -> DejudderFrame {
+					auto luma = [&](int x, int y) -> uint16_t {
+						if (x >= subX0 && x < subX1 && y >= subY0 && y < subY1)
+						{
+							const bool chk = (((x - subX0) / 4 + (y - subY0) / 4) & 1) != 0;
+							return static_cast<uint16_t>((chk ? 860 : 120) << 6);
+						}
+						if (y >= cleanY0 && y < cleanY1)
+							return static_cast<uint16_t>(220 << 6);
+						const int sx = x - shiftX;
+						const double v = 420.0 + 180.0 * std::sin(sx * 0.14) * std::cos(y * 0.17) + 60.0 * std::sin(sx * 0.31 + y * 0.23);
+						const int c10 = (std::max)(64, (std::min)(940, static_cast<int>(std::llround(v))));
+						return static_cast<uint16_t>(c10 << 6);
+					};
+					return MakeDejudderFrame(W, H, luma, [](int, int, int) -> uint16_t { return 32768u; });
+				};
+
+				DejudderGpuPlanes pa, pb;
+				UploadDejudderFrame(gpu, makeFrame(0), pa);
+				UploadDejudderFrame(gpu, makeFrame(dx), pb);
+
+				auto flow = SyntheticAheadFlow(W, H, dx / 2, 10, 0, 0, 0, 0, 0);
+				for (int cy = 0; cy < flow->gridH; ++cy)
+				{
+					const int fy = cy * 8 + 4;
+					for (int cx = 0; cx < flow->gridW; ++cx)
+					{
+						const int fx = cx * 8 + 4;
+						const bool inClean = (fy >= cleanY0 - 8 && fy < cleanY1);
+						const bool inSub = (fx >= subX0 && fx < subX1 && fy >= subY0 && fy < subY1);
+						if (inClean || inSub)
+						{
+							const size_t idx = (static_cast<size_t>(cy) * flow->gridW + cx) * 2u;
+							flow->forward[idx] = 0;
+							flow->forward[idx + 1] = 0;
+							flow->backward[idx] = 0;
+							flow->backward[idx + 1] = 0;
+						}
+					}
+				}
+				MotionAhead::FlowGlobal(flow->forward, flow->forwardCost, flow->gridW, flow->gridH, flow->global[0], flow->second[0]);
+				MotionAhead::FlowGlobal(flow->backward, flow->backwardCost, flow->gridW, flow->gridH, flow->global[1], flow->second[1]);
+				MotionAhead::FlowExtras(*flow);
+
+				VpvRenderer::Fields prof{};
+				prof.dejudderStrength = 0.5;
+				prof.dejudderStrengthEven = 0.5;
+				prof.opticalFlow = true;
+				prof.opticalFlowGlobal = true;
+				Dejudder::Settings st = MatcherSettingsFromProfile::MatcherSettings(prof, Dejudder::Settings{});
+				st.sourceHz = 24.0;
+				st.hostReadable = true;
+				Dejudder::MotionWarp warp(fixture.Log(), gpu, st);
+				warp.SetExternalFlow(flow);
+				Assert::IsTrue(warp.Estimate(pa.planes, pb.planes) && warp.Estimate(pa.planes, pb.planes),
+					ExtendedRangeGpuProbe::ToWide(warp.LastError()).c_str());
+
+				const DejudderField f = DownloadField(gpu, warp);
+				// Seam row at cleanY0 (by = 112 / 16 - 1 = 6): textured half-block bordering flat-zero NVOF neighbors must resolve to (+16, 0).
+				int seamRescued = 0;
+				for (int bx = 4; bx <= 16; ++bx)
+				{
+					if (std::fabs(f.vx(bx, 6) - static_cast<float>(dx)) <= 1.5f && std::fabs(f.vy(bx, 6)) <= 1.5f)
+						++seamRescued;
+				}
+				Assert::IsTrue(seamRescued >= 10,
+					(L"M1 seam rescue: textured-to-flat seam blocks must resolve to confident global pan (+16,0), rescued=" +
+						std::to_wstring(seamRescued)).c_str());
+
+				// Negative control: static textured subtitle interior MUST stay locked at (0, 0), never dragged by gvDom.
+				for (int by = 3; by <= 4; ++by)
+					for (int bx = 22; bx <= 25; ++bx)
+					{
+						Assert::IsTrue(std::fabs(f.vx(bx, by)) <= 1.0f && std::fabs(f.vy(bx, by)) <= 1.0f,
+							(L"M1 negative control: static textured overlay must remain locked at (0,0), got (" +
+								std::to_wstring(f.vx(bx, by)) + L"," + std::to_wstring(f.vy(bx, by)) + L")").c_str());
+					}
+
+				// Subtest B (M3): Moving textured blocks immediately right of the static overlay (subX1 = 432 -> bx=27,
+				// non-occluded during rightward +16 pan and bordering trusted still block bx=26) must stay trusted in VERIFY_BODY.
+				int adjMovingTrusted = 0;
+				for (int by = 2; by <= 5; ++by)
+				{
+					const int bx = 27;
+					if (f.trusted(bx, by) && std::fabs(f.vx(bx, by) - static_cast<float>(dx)) <= 2.0f)
+						++adjMovingTrusted;
+				}
+				Assert::IsTrue(adjMovingTrusted >= 3,
+					(L"M3 verify: moving blocks bordering static overlay must stay trusted, got " +
+						std::to_wstring(adjMovingTrusted)).c_str());
+			}
+
+			// Subtest C (M4): Divergent 2x2 optical-flow cell [(0,0),(0,0),(14,0),(14,0)] over flat tie region must NOT emit phantom midpoint (7,0).
+			{
+				const int W = 256, H = 128;
+				const DejudderFrame flat = MakeDejudderFrame(W, H,
+					[](int, int) -> uint16_t { return static_cast<uint16_t>(300 << 6); },
+					[](int, int, int) -> uint16_t { return 32768u; });
+				DejudderGpuPlanes pa, pb;
+				UploadDejudderFrame(gpu, flat, pa);
+				UploadDejudderFrame(gpu, flat, pb);
+
+				auto flow = SyntheticAheadFlow(W, H, 0, 10, 0, 0, 0, 0, 0);
+				for (int cy = 0; cy < flow->gridH; ++cy)
+					for (int cx = 0; cx < flow->gridW; ++cx)
+					{
+						// Top row of each 2x2 block = (0,0), bottom row = (+14 half-res px = +28 src px) -> midpoint = (7,0).
+						const int16_t vxQ5 = ((cy & 1) == 1) ? static_cast<int16_t>(14 * 32) : static_cast<int16_t>(0);
+						const size_t idx = (static_cast<size_t>(cy) * flow->gridW + cx) * 2u;
+						flow->forward[idx] = vxQ5;
+						flow->forward[idx + 1] = 0;
+						flow->backward[idx] = static_cast<int16_t>(-vxQ5);
+						flow->backward[idx + 1] = 0;
+					}
+				std::memset(flow->global, 0, sizeof(flow->global));
+				MotionAhead::FlowExtras(*flow);
+
+				VpvRenderer::Fields prof{};
+				prof.dejudderStrength = 0.5;
+				prof.dejudderStrengthEven = 0.5;
+				prof.opticalFlow = true;
+				prof.opticalFlowGlobal = false;
+				Dejudder::Settings st = MatcherSettingsFromProfile::MatcherSettings(prof, Dejudder::Settings{});
+				st.sourceHz = 24.0;
+				st.hostReadable = true;
+				Dejudder::MotionWarp warp(fixture.Log(), gpu, st);
+				warp.SetExternalFlow(flow);
+				Assert::IsTrue(warp.Estimate(pa.planes, pb.planes) && warp.Estimate(pa.planes, pb.planes),
+					ExtendedRangeGpuProbe::ToWide(warp.LastError()).c_str());
+
+				const DejudderField f = DownloadField(gpu, warp);
+				for (int by = 2; by < f.blocksY - 2; ++by)
+					for (int bx = 2; bx < f.blocksX - 2; ++bx)
+					{
+						const float vx = f.vx(bx, by);
+						Assert::IsTrue(std::fabs(vx - 14.0f) > 2.0f,
+							(L"M4 split-cell tie-break: must NOT emit phantom midpoint (14 src px / 7 half-res), got vx=" +
+								std::to_wstring(vx)).c_str());
+						Assert::IsTrue(std::fabs(vx) <= 1.0f,
+							(L"M4 split-cell tie-break: smallest-norm actual cell (0,0) must win exact flat tie, got vx=" +
+								std::to_wstring(vx)).c_str());
+					}
+			}
+
+			logGuard.Stop();
 			AssertCleanLibplaceboLog(log);
 		}
 
