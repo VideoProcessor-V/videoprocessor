@@ -1714,13 +1714,30 @@ struct VpvGuiHost::Detail
 				::KillTimer(hwnd, kVpvOneSecondTimerId);
 			state->vpvTimerActive = false;
 			UninstallThreadShortcutHook(state.get());
-			if (!Vpv::RunningPathway::Original() && !state->closeTeardownRan)
+			VpvGui::ShutdownRendererSources sources;
+			bool haveSources = false;
+			try
 			{
-				state->closeTeardownRan = true;
+				sources = BuildShutdownRendererSources(dlg);
+				haveSources = true;
+			}
+			catch (...) {}
+			// F185: arm forced-exit deadline on destroy as well (covers _FatalError without renderer
+			// and VideoProcessorApp shutdown routes that skip OnClose), on BOTH VP-V and Original.
+			if (!state->closeSafetyRan.exchange(true, std::memory_order_acq_rel))
+			{
 				try
 				{
-					const auto sources = BuildShutdownRendererSources(dlg);
-					VpvGui::RestoreLedForExit(*state, "on-destroy", true, sources);
+					VpvGui::ArmShutdownDeadline(*state, "on-destroy", sources);
+				}
+				catch (...) {}
+			}
+			if (!Vpv::RunningPathway::Original() && !state->closeTeardownRan.exchange(true, std::memory_order_acq_rel))
+			{
+				try
+				{
+					if (haveSources)
+						VpvGui::RestoreLedForExit(*state, "on-destroy", true, sources);
 				}
 				catch (...) {}
 				try
@@ -2414,9 +2431,9 @@ void VpvGuiHost::OnClose(CVideoProcessorDlg& dlg) noexcept
 	catch (...) {}
 
 	// 1. Crash safety & forced-exit deadline FIRST (once, on BOTH VP-V and Original).
-	if (!state->closeSafetyRan)
+	// Even if BuildShutdownRendererSources threw, still arm with empty sources so forced exit is never skipped.
+	if (!state->closeSafetyRan.exchange(true, std::memory_order_acq_rel))
 	{
-		state->closeSafetyRan = true;
 		try
 		{
 			Vpv::Diagnostics::GlobalLogSizeGuard().SetEnabled(false);
@@ -2424,8 +2441,7 @@ void VpvGuiHost::OnClose(CVideoProcessorDlg& dlg) noexcept
 		catch (...) {}
 		try
 		{
-			if (haveSources)
-				VpvGui::ArmShutdownDeadline(*state, "on-close", sources);
+			VpvGui::ArmShutdownDeadline(*state, "on-close", sources);
 		}
 		catch (...) {}
 	}
@@ -2435,9 +2451,8 @@ void VpvGuiHost::OnClose(CVideoProcessorDlg& dlg) noexcept
 		return;
 
 	// 2. VP-V close teardown (once, on VP-V ONLY; re-entry on phase=retry returns at once).
-	if (state->closeTeardownRan)
+	if (state->closeTeardownRan.exchange(true, std::memory_order_acq_rel))
 		return;
-	state->closeTeardownRan = true;
 
 	try
 	{

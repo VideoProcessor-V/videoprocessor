@@ -483,8 +483,7 @@ namespace GrainLevel
 					return FormatStepdownText();
 				return "grain separation: off (single-frame unit-4 law)";
 			}
-			std::string line = std::string("grain separation: ") + Token(m_tier) +
-				" (" + std::to_string(m_window.back) + "+" + std::to_string(m_window.ahead) + ")";
+			std::string line = std::string("grain separation: ") + Token(m_tier) + " (single-frame)";
 			if (m_mode == GrainSeparationMode::Auto)
 				line += " [auto]";
 			if (m_hasMeasured && m_lastPeriodMs > 0.0)
