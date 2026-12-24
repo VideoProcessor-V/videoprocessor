@@ -14851,6 +14851,7 @@ void CVideoProcessorDlg::OnDisplayChange(UINT bitsPerPixel, int width, int heigh
 
 void CVideoProcessorDlg::OnClose()
 {
+	VpvGuiHost::OnClose(*this); // VPV-HOOK
 	DbgLog((LOG_TRACE, 1, TEXT("CVideoProcessorDlg::OnClose()")));
 	DebugLog::Log(
 		"Keyboard close handler: phase=enter want_terminate=%d renderer_state=%d generation=%u retirement_pending=%d reset_active=%d foreground=%p focus=%p",

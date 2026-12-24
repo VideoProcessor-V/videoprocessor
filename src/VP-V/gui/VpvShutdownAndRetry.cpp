@@ -10,6 +10,7 @@
 
 #include <VP-V/abi/VpvHostCalls.h>
 #include <VP-V/abi/VpvPluginGuard.h>
+#include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/gui/RendererRetryPolicy.h>
 #include <VP-V/core/lib/GuiLifecyclePolicy.h>
 #include <VP-V/core/lib/SessionEndShutdown.h>
@@ -290,12 +291,17 @@ void ForceExitProcess(VpvGuiInternal::DialogState& s,
 	}
 	catch (...) {}
 
-	// 0. Cancel running RS-232 test so it restores the projector light.
-	CancelProjectorTestForExit(s,
-		ShutdownDeadline::ProjectorTestCancelTimeoutMs, "forced-shutdown");
+	const bool isOriginal = Vpv::RunningPathway::Original();
 
-	// 1. LED (Dynamic Drive) restore on every reachable renderer.
-	if (plan.restoreLed)
+	// 0. Cancel running RS-232 test so it restores the projector light (VP-V only).
+	if (!isOriginal)
+	{
+		CancelProjectorTestForExit(s,
+			ShutdownDeadline::ProjectorTestCancelTimeoutMs, "forced-shutdown");
+	}
+
+	// 1. LED (Dynamic Drive) restore on every reachable renderer (VP-V only).
+	if (!isOriginal && plan.restoreLed)
 	{
 		std::vector<std::shared_ptr<IVideoRenderer>> renderers =
 			RestoreLedForExit(s, "Forced shutdown", uiThread, rendererSources);
@@ -413,19 +419,22 @@ void HandleEndSession(VpvGuiInternal::DialogState& s,
 	SessionEnd::Steps steps;
 	steps.log = [](const char* phase) { DebugLog::Log("Windows %s", phase); };
 	const bool uiThread = ::GetCurrentThreadId() == s.uiThreadId;
-	steps.cancelProjectorTest = [&s]()
+	if (!Vpv::RunningPathway::Original())
 	{
-		CancelProjectorTestForExit(s,
-			ShutdownDeadline::ProjectorTestCancelTimeoutMs, "session-end");
-	};
-	steps.restoreLed = [&s, uiThread, &rendererSources]()
-	{
-		for (std::shared_ptr<IVideoRenderer>& renderer :
-			RestoreLedForExit(s, "Session end", uiThread, rendererSources))
+		steps.cancelProjectorTest = [&s]()
 		{
-			new std::shared_ptr<IVideoRenderer>(std::move(renderer));
-		}
-	};
+			CancelProjectorTestForExit(s,
+				ShutdownDeadline::ProjectorTestCancelTimeoutMs, "session-end");
+		};
+		steps.restoreLed = [&s, uiThread, &rendererSources]()
+		{
+			for (std::shared_ptr<IVideoRenderer>& renderer :
+				RestoreLedForExit(s, "Session end", uiThread, rendererSources))
+			{
+				new std::shared_ptr<IVideoRenderer>(std::move(renderer));
+			}
+		};
+	}
 	steps.restoreTopology = [&s]()
 	{
 		return RestoreDisplayTopologyBounded(s, "session-end",

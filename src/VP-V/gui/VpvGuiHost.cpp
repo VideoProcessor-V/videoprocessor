@@ -1549,27 +1549,6 @@ struct VpvGuiHost::Detail
 		ReloadAndApplyVpvConfig(dlg, state, targetPath, usingSidecar, "watched-config");
 	}
 
-	static void OnClose(CVideoProcessorDlg& dlg)
-	{
-		Vpv::Diagnostics::GlobalLogSizeGuard().SetEnabled(false);
-		const auto state = VpvGuiInternal::FindState(&dlg);
-		if (!state)
-			return;
-		state->closeTeardownRan = true;
-		const auto sources = BuildShutdownRendererSources(dlg);
-		VpvGui::ArmShutdownDeadline(*state, "on-close", sources);
-		VpvGui::RestoreLedForExit(*state, "on-close", true, sources);
-		VpvGui::CancelProjectorTestForExit(*state,
-			ShutdownDeadline::ProjectorTestCancelTimeoutMs, "on-close");
-		state->sidecarRpcServer.Stop();
-		state->ambientSensor.Stop();
-		VpvGui::ShutdownCalibrationController(*state);
-		state->reportRun.WaitForExit(
-			GetTickCount64() + ShutdownDeadline::WorkerQuiesceTimeoutMs,
-			ShutdownDeadline::WorkerQuiesceTimeoutMs);
-		state->activityToast.DetachRenderer();
-	}
-
 	static void OnOneSecondTimer(CVideoProcessorDlg& dlg)
 	{
 		DialogExtension::OnTimer();
@@ -1735,13 +1714,21 @@ struct VpvGuiHost::Detail
 				::KillTimer(hwnd, kVpvOneSecondTimerId);
 			state->vpvTimerActive = false;
 			UninstallThreadShortcutHook(state.get());
-			if (!state->closeTeardownRan)
+			if (!Vpv::RunningPathway::Original() && !state->closeTeardownRan)
 			{
 				state->closeTeardownRan = true;
-				const auto sources = BuildShutdownRendererSources(dlg);
-				VpvGui::RestoreLedForExit(*state, "on-destroy", true, sources);
-				VpvGui::CancelProjectorTestForExit(*state,
-					ShutdownDeadline::ProjectorTestCancelTimeoutMs, "on-destroy");
+				try
+				{
+					const auto sources = BuildShutdownRendererSources(dlg);
+					VpvGui::RestoreLedForExit(*state, "on-destroy", true, sources);
+				}
+				catch (...) {}
+				try
+				{
+					VpvGui::CancelProjectorTestForExit(*state,
+						ShutdownDeadline::ProjectorTestCancelTimeoutMs, "on-destroy");
+				}
+				catch (...) {}
 			}
 			state->sidecarRpcServer.Stop();
 			state->ambientSensor.Stop();
@@ -1899,9 +1886,6 @@ struct VpvGuiHost::Detail
 					BuildShutdownRendererSources(*dlg));
 				return 0;
 			}
-			break;
-		case WM_CLOSE:
-			OnClose(*dlg);
 			break;
 		case WM_TIMER:
 			if (wParam == kVpvOneSecondTimerId)
@@ -2379,4 +2363,108 @@ VpvGuiHost::CaptureFrameScope VpvGuiHost::EnterCaptureFrame(CVideoProcessorDlg& 
 	scope.measureVeto = measureVeto;
 	scope.vetoBeforeOut = vetoBeforeOut;
 	return scope;
+}
+
+// F185 single-chokepoint close hook called as the first statement of
+// CVideoProcessorDlg::OnClose() (covers WM_CLOSE, X/Alt+F4 via OnSysCommand,
+// menu exit, video-window WM_CLOSE, VP-V Cancel/Escape, and _FatalError with
+// a renderer). Never throws; every step is isolated in catch (...).
+//
+// Strict ordering:
+//   1. Forced-exit deadline & crash safety FIRST (closeSafetyRan, both pathways)
+//   2. Light restore (closeTeardownRan, VP-V ONLY)
+//   3. Projector test cancel, Soak V3 feeder slot, and remaining VP-V teardown
+//
+// Longest explicit bounded hold time in this hook (derived from existing
+// named constants; zero invented magic numbers):
+//   - Original mode: 0 ms (arms ShutdownDeadline only; no light/projector/VP-V waits).
+//   - VP-V mode (1 reachable renderer):
+//       ShutdownLedRestoreTimeoutMs (3000) +
+//       ShutdownDeadline::ProjectorTestCancelTimeoutMs (4000) +
+//       ShutdownDeadline::WorkerQuiesceTimeoutMs (5000) = 12000 ms.
+//   - VP-V mode (worst case, all 3 renderer slots distinct: current, retiring, failed):
+//       3 * ShutdownLedRestoreTimeoutMs (9000) +
+//       ShutdownDeadline::ProjectorTestCancelTimeoutMs (4000) +
+//       ShutdownDeadline::WorkerQuiesceTimeoutMs (5000) = 18000 ms.
+//   Both remain under ShutdownDeadline::ForcedExitDeadlineMs (20000 ms).
+//   If any helper wait (e.g. RPC/sensor/calibration join) stalls past expiry,
+//   the watchdog armed in step 1 force-exits the process at
+//   ForcedExitDeadlineMs + WatchdogGraceMs (35000 ms).
+void VpvGuiHost::OnClose(CVideoProcessorDlg& dlg) noexcept
+{
+	std::shared_ptr<VpvGuiInternal::DialogState> state;
+	try
+	{
+		state = VpvGuiInternal::FindState(&dlg);
+	}
+	catch (...)
+	{
+		return;
+	}
+	if (!state)
+		return;
+
+	VpvGui::ShutdownRendererSources sources;
+	bool haveSources = false;
+	try
+	{
+		sources = Detail::BuildShutdownRendererSources(dlg);
+		haveSources = true;
+	}
+	catch (...) {}
+
+	// 1. Crash safety & forced-exit deadline FIRST (once, on BOTH VP-V and Original).
+	if (!state->closeSafetyRan)
+	{
+		state->closeSafetyRan = true;
+		try
+		{
+			Vpv::Diagnostics::GlobalLogSizeGuard().SetEnabled(false);
+		}
+		catch (...) {}
+		try
+		{
+			if (haveSources)
+				VpvGui::ArmShutdownDeadline(*state, "on-close", sources);
+		}
+		catch (...) {}
+	}
+
+	// Original mode stops here: no light, projector, or VP-V teardown commands.
+	if (Vpv::RunningPathway::Original())
+		return;
+
+	// 2. VP-V close teardown (once, on VP-V ONLY; re-entry on phase=retry returns at once).
+	if (state->closeTeardownRan)
+		return;
+	state->closeTeardownRan = true;
+
+	try
+	{
+		if (haveSources)
+			VpvGui::RestoreLedForExit(*state, "on-close", true, sources);
+	}
+	catch (...) {}
+
+	try
+	{
+		VpvGui::CancelProjectorTestForExit(*state,
+			ShutdownDeadline::ProjectorTestCancelTimeoutMs, "on-close");
+	}
+	catch (...) {}
+
+	// Soak V3 slot: stop the virtual capture feeder here before tearing down
+	// sidecar/ambient/calibration/report/toast workers.
+
+	try { state->sidecarRpcServer.Stop(); } catch (...) {}
+	try { state->ambientSensor.Stop(); } catch (...) {}
+	try { VpvGui::ShutdownCalibrationController(*state); } catch (...) {}
+	try
+	{
+		state->reportRun.WaitForExit(
+			GetTickCount64() + ShutdownDeadline::WorkerQuiesceTimeoutMs,
+			ShutdownDeadline::WorkerQuiesceTimeoutMs);
+	}
+	catch (...) {}
+	try { state->activityToast.DetachRenderer(); } catch (...) {}
 }

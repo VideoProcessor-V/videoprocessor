@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
-// Minimal host bridge called from Bill's VideoProcessorDlg.cpp (2 call sites:
-// OnInitDialog + EnterCaptureFrame) so all VP-V GUI orchestration (window
+// Minimal host bridge called from Bill's VideoProcessorDlg.cpp (3 call sites:
+// OnInitDialog, EnterCaptureFrame, and OnClose) so all VP-V GUI orchestration (window
 // subclass + COR-05 WM_NCDESTROY cleanup, sidecar RPC server, 1-second timer,
 // vpv.cfg live reload, Live Activity Corner Toast, State Report, Calibration
 // & Projector Test RPCs, Ambient/Content Intent, HDR inference / DV tunnel
@@ -47,6 +47,7 @@ struct VpvGuiHost
 	};
 
 	static void OnInitDialog(CVideoProcessorDlg& dlg);
+	static void OnClose(CVideoProcessorDlg& dlg) noexcept;
 	static CaptureFrameScope EnterCaptureFrame(CVideoProcessorDlg& dlg,
 		IVideoRenderer* renderer,
 		VideoFrame& videoFrame);

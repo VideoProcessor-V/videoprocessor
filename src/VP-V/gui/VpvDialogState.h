@@ -175,6 +175,9 @@ struct DialogState
 	// Display topology session state (VP-V bounded restore)
 	bool targetOnlyDisplaySessionActive = false;
 	std::string displayRecoveryStatePath;
+	// F185: separate idempotency guards for OnClose() (Bill re-enters on phase=retry).
+	// closeSafetyRan runs once on BOTH VP-V and Original; closeTeardownRan runs once on VP-V ONLY.
+	bool closeSafetyRan = false;
 	bool closeTeardownRan = false;
 
 	// Shutdown deadline / watchdog / Windows session end
