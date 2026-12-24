@@ -206,7 +206,7 @@ struct ConsumerRow {
     PathwayUnit unit;
     uint16_t order;           // render order within the unit; unique per (unit, order)
     FallbackKind kind;
-    const char* fallbackId;   // an entry of FallbackCatalog::ProductEntries, or "" when no reduced fallback exists today
+    const char* fallbackId;   // an entry of FallbackCatalog::ProductEntries
     const char* family;       // the component this row belongs to: several rows (module row, vector demand, camera) of
                               // one component are ONE reader for ownership and the document
     // More reads were named than kMaxConsumes holds: the extra reads were NOT recorded. Release builds have no assert, so this is a
@@ -309,21 +309,21 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
         const FallbackKind lower = FallbackKind::LowerTier;
         // Input
         r.push_back(MakeRow(7, "source resolution monitor", "VP-V/modules/input/source_analysis/SourceResolutionMonitor",
-                            PathwayUnit::Input, 10, { kP5MonitorTiles, kP4SourceStats }, own, ""));
+                            PathwayUnit::Input, 10, { kP5MonitorTiles, kP4SourceStats }, own, "product.source_resolution"));
         r.push_back(MakeRow(8, "source identification", "VP-V/modules/input/source_analysis/identity", PathwayUnit::Input,
-                            20, { kP5MonitorTiles, kP4SourceStats }, own, ""));
+                            20, { kP5MonitorTiles, kP4SourceStats }, own, "product.source_id"));
         r.push_back(MakeRow(6, "HDR inference", "VP-V/modules/input/signal", PathwayUnit::Input, 30, { kP4SourceStats }, own,
-                            ""));
+                            "product.hdr_inference"));
         r.push_back(MakeRow(12, "entrance stages", "VP-V/segments/EntranceSegment", PathwayUnit::Input, 40,
-                            { kP0RebaseDecision, kP6EntranceAhead }, FallbackKind::Off, ""));
+                            { kP0RebaseDecision, kP6EntranceAhead }, FallbackKind::Off, "product.entrance"));
         r.push_back(MakeRow(15, "region evidence (derived maps)", "VP-V/modules/input/source_analysis/regions",
                             PathwayUnit::Input, 50, { kP10GrainSplit, kP11RegionBlockStats, kP12LightLevel }, own,
-                            ""));
+                            "product.region_evidence"));
         // The optical-flow producer's module is motion/estimation, but it runs AHEAD in the lane (before any render-side reader),
         // so it ranks first in the pathway (input, order 5): it is the live-fill owner of P1 and P2.
         // Motion
         r.push_back(MakeRow(14, "optical-flow producer", "VP-V/modules/motion/estimation/MotionAheadProducer",
-                            PathwayUnit::Input, 5, { kP1HalfLuma, kP2VectorPair }, own, ""));
+                            PathwayUnit::Input, 5, { kP1HalfLuma, kP2VectorPair }, own, "product.nvof_producer"));
         // U10 C1: P7 pair-global owner fill ahead of matcher (motion 20) so camera measurement is P7's LiveFillOwner.
         r.push_back(MakeRow(29, "camera pair global (P7 owner fill)", "VP-V/modules/motion/estimation/global_model", PathwayUnit::Motion, 15, { kP7CameraFit,
         	kP2VectorPair }, own, "product.camera"));
@@ -349,9 +349,9 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
                             "product.debander", true, { kSourceIdentity }));
         // Contrast recovery gates itself off on a clean high-bitrate source (get out of the way): it reads only the held record.
         r.push_back(MakeRow(18, "contrast recovery need", "VP-V/modules/repair", PathwayUnit::Repair, 55,
-                            {}, own, "", false, { kSourceIdentity }));
+                            {}, own, "product.contrast_recovery", false, { kSourceIdentity }));
         r.push_back(MakeRow(16, "light-level users", "VP-V/modules/repair", PathwayUnit::Repair, 50,
-                            { kP12LightLevel, kP11RegionBlockStats }, own, ""));
+                            { kP12LightLevel, kP11RegionBlockStats }, own, "product.light_level"));
         // Scaling
         // The P13 read (render-time source pl_frame, CflModule::Apply) is re-declared with its flag when the module gets a renderer
         // call site: CflModule has no production caller today (P6-CATALOG, SCO-S-1; the row is in UnwiredConsumers()).
@@ -367,7 +367,7 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
                             "product.adaptive_downscale", false, { kSourceIdentity, kSourceGeometry }));
         // Drive and output
         r.push_back(MakeRow(5, "LED look-ahead", "VP-V/modules/drive/led_measure", PathwayUnit::Drive, 10, { kP4SourceStats },
-                            own, ""));
+                            own, "product.led_lookahead"));
         r.push_back(MakeRow(17, "dither need (source quality)", "VP-V/modules/output/dither", PathwayUnit::Output, 15,
                             {}, own, "product.dither_need", false, { kSourceIdentity }));
         // W2-C8: this P3 read is TRUE (no NotRead / NotYetConsumed flag): the sigma-delta takes its block vectors from the shared pair /
@@ -423,9 +423,9 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
         r.push_back(MakeRow(27, "source geometry status", "VP-V/core/StatusText", PathwayUnit::Output, 95, {}, own,
                             "product.source_geometry", false, { kSourceGeometry }));
         // CF-1 FIX1 SHOULD 6: the appearance stage reads room_light (HELD STATE) at lag 1, the latest sealed record; absent or lost = a dark
-        // room assumed, visibly (RoomLight::Resolve status "room: sensor (no reading; dark assumed)").
+        // room assumed, visibly (RoomLight::Resolve status "room: sensor (no reading; dark assumed)", "product.room_light").
         r.push_back(MakeRow(28, "appearance (room light)", "VP-V/modules/colour/appearance/AppearanceStage", PathwayUnit::Colour, 10, {}, own,
-                            "", false, { kRoomLight }));
+                            "product.room_light", false, { kRoomLight }));
         // P17 focus_map (L-FOCUS, owner 2026-11-12 22:16 / 22:18): the screen pass reads the shared units only (kEdgeMap Sobel |G|, its
         // sharpness input since FOCUS-EDGEMAP-SWITCH; P11 block stats and band energies; P2 pair; P7 camera fit). Placed at repair 23,
         // after TD camera/engine rows (repair 12-14) and DetailPulse camera read (repair 20-22). The TD row below (row 31, repair 24)
@@ -460,7 +460,7 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
             row.order = pl.order;
             row.family = pl.family;
             row.kind = own;
-            row.fallbackId = "";
+            row.fallbackId = "product.vector_demand";
             r.push_back(row);
         }
         // Camera consumers: ids and reads from CameraProducts.h
