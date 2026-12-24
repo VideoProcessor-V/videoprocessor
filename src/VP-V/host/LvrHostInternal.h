@@ -138,6 +138,18 @@ namespace VpvHostInternal
 			AlphaCanUseNativeRgbUpload(encoding, dolbyVisionTunnel);
 	}
 
+	// Thread affinity: Any thread (pure predicate; matches LibplaceboVideoRenderer.cpp IsNativePlanarUpload).
+	inline bool IsNativePlanarUpload(
+		VideoFrameEncoding encoding,
+		VideoConversionOverride videoConversionOverride,
+		bool dolbyVisionTunnel) noexcept
+	{
+		return (encoding == VideoFrameEncoding::P210 ||
+			encoding == VideoFrameEncoding::P010) &&
+			!dolbyVisionTunnel &&
+			videoConversionOverride == VideoConversionOverride::VIDEOCONVERSION_NONE;
+	}
+
 	// Thread affinity: Any thread (pure mapping).
 	inline AlphaSourceCrop::VerticalPictureAlignment ResolveVerticalPictureAlignment(
 		const std::string& alignment)

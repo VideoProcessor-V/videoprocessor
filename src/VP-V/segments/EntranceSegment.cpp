@@ -1394,7 +1394,9 @@ namespace EntranceSegment
 		const DetailPulse::Params savedPulse = detailPulseParams;
 		const TextureRestore::Params savedRestore = textureRestoreParams;
 		Host::Field bField = host.FieldOf(bSequence);
-		// H-02: acquire optional kP3AnalysisField ONLY here (stateful entrance, after FieldAhead succeeded).
+		// H-02: acquire optional kP3AnalysisField on the frame's memo (unkeyed Gpu form).
+		// Shares the same memo slot with CoreSegments.inl:1192 (sourceSequence, when FieldOf misses)
+		// and EntranceSegment.cpp:2220 (ScalingRoute4k, termSeq when run.path != Path::Extra && motionEnabled).
 		if (!bField.field && acquireP3 && *acquireP3)
 		{
 			if (pl_tex p3Tex = static_cast<pl_tex>((*acquireP3)(bSequence)))

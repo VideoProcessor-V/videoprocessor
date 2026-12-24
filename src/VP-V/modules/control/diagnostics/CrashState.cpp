@@ -635,6 +635,18 @@ namespace CrashState
 		}
 
 		constexpr size_t kRingCapacity = 600;
+		std::atomic<TickSourceFn> g_tickSource{ nullptr };
+
+		unsigned long long CurrentTickMs() noexcept
+		{
+			const TickSourceFn fn = g_tickSource.load(std::memory_order_acquire);
+			return fn ? fn() : GetTickCount64();
+		}
+	}
+
+	void SetTickSourceForTesting(TickSourceFn fn)
+	{
+		g_tickSource.store(fn, std::memory_order_release);
 	}
 
 	void RememberLine(const char* text)
@@ -645,7 +657,7 @@ namespace CrashState
 		snprintf(stamp, sizeof(stamp), "%02u:%02u:%02u.%03u ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
 		std::lock_guard<std::mutex> lock(RingMutex());
 		auto& lines = Ring();
-		lines.push_back({ GetTickCount64(), std::string(stamp) + (text ? text : "") });
+		lines.push_back({ CurrentTickMs(), std::string(stamp) + (text ? text : "") });
 		while (lines.size() > kRingCapacity)
 			lines.pop_front();
 	}
@@ -653,7 +665,7 @@ namespace CrashState
 	std::vector<std::string> RecentLines(unsigned long long maxAgeMs, size_t maxLines)
 	{
 		std::vector<std::string> lines;
-		const unsigned long long now = GetTickCount64();
+		const unsigned long long now = CurrentTickMs();
 		std::lock_guard<std::mutex> lock(RingMutex());
 		for (const RingLine& line : Ring())
 			if (now - line.tick <= maxAgeMs)

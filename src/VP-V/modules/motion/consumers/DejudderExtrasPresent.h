@@ -277,6 +277,12 @@ namespace Vpv
 			virtual void RefreshSnapshotFields(pl_tex& warpField, pl_tex& warpTrust, pl_tex& warpSub,
 				pl_tex& warpCamera, pl_tex& warpMask, pl_tex& warpVectorOk) const = 0;
 			virtual pl_tex Occlusion(int slot) const = 0;
+			virtual void CaptureRenderedOutputIfRequested(
+				ID3D11Texture2D* /*authoritativeBackbuffer*/,
+				const char* /*presentOwner*/,
+				uint64_t /*frameGeneration*/,
+				uint64_t /*sourceSequence*/,
+				const pl_frame& /*sourceImage*/) {}
 		};
 
 		// Host view built once per call by the forwarding adapter in LvrHostAccess.inl.

@@ -335,6 +335,25 @@ Vpv::HostBridge VpvHostAccess::BuildHostBridge(void* rawImpl)
 	b.activeDebandIsAuto = [](const void* ptr) {
 		return static_cast<const Impl*>(ptr)->activeSettings.deband == AutoToggle::AUTO;
 	};
+	b.captureRenderedOutputIfRequested = [](
+		void* ptr,
+		ID3D11Texture2D* authoritativeBackbuffer,
+		const char* presentOwner,
+		uint64_t frameGeneration,
+		uint64_t sourceSequence,
+		const struct pl_frame& sourceImage) {
+		Impl* self = static_cast<Impl*>(ptr);
+		if (self->renderedOutputCaptureRequested.exchange(false, std::memory_order_acq_rel))
+		{
+			self->CaptureRenderedOutput(
+				authoritativeBackbuffer,
+				presentOwner,
+				frameGeneration,
+				sourceSequence,
+				sourceImage,
+				DolbyVisionLuminanceStatus{});
+		}
+	};
 	return b;
 }
 

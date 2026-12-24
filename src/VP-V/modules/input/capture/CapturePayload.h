@@ -26,6 +26,7 @@
 #include <VP-V/modules/input/signal/VpvDolbyVisionMetadata.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -68,6 +69,9 @@ namespace Vpv
 			bool rawFullRange = false;
 			bool rawBt2020 = false;
 			bool rawBt601 = false;
+			// Native planar P010/P210 early-upload-only payload extension (rawFrame remains null so
+			// IsRaw/RawOf stay false and Bill's native planar upload path stays unchanged).
+			bool nativePlanarEarly = false;
 			// Tier 1 DV fidelity metadata extension (scene_refresh_flag, L9 custom primaries, separate L8 trims, L3 offsets).
 			bool hasDvFidelity = false;
 			DvFidelity::FrameExtension dvFidelity;
@@ -84,6 +88,56 @@ namespace Vpv
 		{
 			return rangeOverride == 2 ? true : rangeOverride == 1 ? false : contractFull;
 		}
+
+		struct NativePlanarBitLayout
+		{
+			uint8_t colorDepth = 0;
+			uint8_t bitShift = 0;
+			bool valid = false;
+		};
+
+		// Pure mapping from VideoFrameEncoding to (colorDepth, bitShift) for native planar early-upload shells.
+		// Returns valid = false for any unsupported/unknown encoding so callers explicitly log and skip rather
+		// than emitting silent zeros.
+		inline NativePlanarBitLayout DeriveNativePlanarBitLayout(VideoFrameEncoding encoding) noexcept
+		{
+			switch (encoding)
+			{
+			case VideoFrameEncoding::P010:
+			case VideoFrameEncoding::P210:
+				return { 10u, 6u, true };
+			default:
+				if (encoding == Vpv::FileEncoding::kNv12)
+					return { 8u, 0u, true };
+				if (encoding == Vpv::FileEncoding::kP016)
+					return { 16u, 0u, true };
+				return { 0u, 0u, false };
+			}
+		}
+
+		// Derives rawFullRange and contract metadata (sampleRange, colorDepth, bitShift) BEFORE queue handoff.
+		// fileNominalRange uses FileFrameTiming::kNominalRange* (0 = Unknown, 1 = Full, 2 = Limited).
+		// Returns false (leaving outContract untouched) if encoding is unsupported.
+		template <typename ContractT, typename SampleRangeT>
+		inline bool ApplyNativePlanarEarlyContract(
+			VideoFrameEncoding encoding,
+			int fileNominalRange,
+			int rangeOverride,
+			SampleRangeT fullValue,
+			SampleRangeT limitedValue,
+			bool& outRawFullRange,
+			ContractT& outContract) noexcept
+		{
+			const NativePlanarBitLayout layout = DeriveNativePlanarBitLayout(encoding);
+			if (!layout.valid)
+				return false;
+			const bool defaultFullRange = (fileNominalRange == 1);
+			outRawFullRange = ResolveRawFullRange(defaultFullRange, rangeOverride);
+			outContract.sampleRange = outRawFullRange ? fullValue : limitedValue;
+			outContract.colorDepth = layout.colorDepth;
+			outContract.bitShift = layout.bitShift;
+			return true;
+		}
 		inline int EarlyUploadRowsFor(VideoFrameEncoding encoding, int height) noexcept
 		{
 			if (height <= 0)
@@ -97,6 +151,62 @@ namespace Vpv
 			if (encoding == VideoFrameEncoding::P210)
 				return height * 2;
 			return height;
+		}
+		inline int EarlyUploadRowsBounded(
+			VideoFrameEncoding encoding, int height, size_t rowBytes, size_t frameBytes) noexcept
+		{
+			if (height <= 0)
+				return 0;
+			const int wanted = EarlyUploadRowsFor(encoding, height);
+			if (wanted > height && rowBytes > 0 &&
+				frameBytes >= rowBytes * static_cast<size_t>(wanted))
+			{
+				return wanted;
+			}
+			return height;
+		}
+		struct EarlyPoolFullLatchResult
+		{
+			bool emit = false;
+			uint64_t publishedCount = 0;
+		};
+		inline EarlyPoolFullLatchResult UpdateEarlyPoolFullLatch(
+			uint64_t noSlot,
+			uint64_t nowMs,
+			uint64_t windowMs,
+			uint64_t& lastSeen,
+			uint64_t& lastIncMs,
+			uint64_t& shown,
+			uint64_t& shownAtMs) noexcept
+		{
+			EarlyPoolFullLatchResult result;
+			if (noSlot < lastSeen)
+			{
+				// Pool restarted externally: reset baseline safely without swallowing new faults.
+				lastSeen = noSlot;
+				lastIncMs = (noSlot > 0u) ? nowMs : 0u;
+				shown = 0u;
+			}
+			if (noSlot > lastSeen)
+			{
+				lastSeen = noSlot;
+				lastIncMs = nowMs;
+				if (shown == 0u || (nowMs - shownAtMs) >= windowMs)
+				{
+					shown = noSlot;
+					shownAtMs = nowMs;
+					result.emit = true;
+					result.publishedCount = noSlot;
+				}
+			}
+			else if (shown != 0u && lastIncMs != 0u && (nowMs - lastIncMs) >= windowMs)
+			{
+				shown = 0u;
+				shownAtMs = nowMs;
+				result.emit = true;
+				result.publishedCount = 0u;
+			}
+			return result;
 		}
 
 		// The slot's content (null: none).
@@ -122,6 +232,15 @@ namespace Vpv
 
 		template <typename Payload>
 		inline bool IsRaw(const Payload& p) { return RawOf(p) != nullptr; }
+
+		// True when the payload carries an early-upload handoff for a native planar P010/P210 frame
+		// (rawFrame is null, pixels are empty, Bill's native planar upload still owns render upload).
+		template <typename Payload>
+		inline bool IsNativePlanarEarly(const Payload& p)
+		{
+			const PayloadExtension* e = ExtensionOf(p.extension);
+			return e && e->nativePlanarEarly;
+		}
 
 		// The former Bytes(): the raw frame's size for a raw payload, else the formatted pixels'.
 		template <typename Payload>

@@ -88,6 +88,43 @@ namespace VpLaneProducts
 		return false;
 	}
 
+	// Shared P12 predecessor gate wiring used by both SkeletonModule and dispatcher tests (zero duplicated gate logic).
+	// Lives here (not LaneGpuJobs.h) so LaneGpuJobs.h stays pure C++14 without circularly including AnalysisLane.h.
+	template <class LaneT, class IsAvailableFn>
+	inline void WireLightLevelGates(
+		GpuComputeLaneJob& job12,
+		const LaneT* lane,
+		IsAvailableFn isAvailable,
+		std::atomic<uint64_t>* pendingAsNone,
+		const std::atomic<bool>* entranceDriven)
+	{
+		job12.SetDeferGate([lane, isAvailable, entranceDriven](uint64_t seq) {
+			if (seq == 0 || !isAvailable())
+				return false;
+			const typename LaneT::ProductRead pr = lane->ReadOf(VpSkeleton::kP12LightLevel, seq - 1u);
+			if (pr.state == LaneT::ProductRead::None && lane->IsPublishedAwaitingSeal(VpSkeleton::kP12LightLevel, seq - 1u))
+				return true;
+			const bool g6Driven = entranceDriven != nullptr && entranceDriven->load(std::memory_order_acquire);
+			return g6Driven && pr.state == LaneT::ProductRead::Pending;
+		});
+		job12.SetBeginGate([lane, isAvailable, pendingAsNone, entranceDriven](const VpSkeleton::LaneJobContext& job) {
+			if (!isAvailable())
+				return false;   // refused / not allocated yet: declined, shown by the dispatcher's own entry
+			const bool g6Driven = entranceDriven != nullptr && entranceDriven->load(std::memory_order_acquire);
+			return LightLevelBeginGate(job.seq, [lane, pendingAsNone, g6Driven](uint64_t s) {
+				const typename LaneT::ProductRead pr = lane->ReadOf(VpSkeleton::kP12LightLevel, s);
+				// A GPU product's Published (awaiting-seal) slot reads as None from ReadOf (ahead=true is CPU-only).
+				// Unlike a deferred live fill, FrameSeal always seals it at the next OnRenderStart regardless of g6Driven;
+				// return Pending directly so we wait for the seal without falsely incrementing skeleton_gpu_light_pending.
+				if (pr.state == LaneT::ProductRead::None && lane->IsPublishedAwaitingSeal(VpSkeleton::kP12LightLevel, s))
+					return LightPrevState::Pending;
+				// LightPrevStateOf: Pending reads as Pending once G6 Entrance drives RunDeferredLive;
+				// before Entrance runs, reads as None and counts into skeleton_gpu_light_pending.
+				return LightPrevStateOf(pr.state, *pendingAsNone, g6Driven);
+			});
+		});
+	}
+
 	class LightLevelKernel : public IProductKernel
 	{
 	public:

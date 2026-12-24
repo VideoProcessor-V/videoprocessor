@@ -77,6 +77,8 @@ namespace
 					sdrFallbackRenders);
 			};
 			return next && current &&
+				(Vpv::Capture::IsRaw(*next) || !next->pixels.empty()) &&
+				(Vpv::Capture::IsRaw(*current) || !current->pixels.empty()) &&
 				Vpv::Capture::BytesOf(*next) == Vpv::Capture::BytesOf(*current) &&
 				Vpv::Capture::IsRaw(*next) == Vpv::Capture::IsRaw(*current) &&
 				(!Vpv::Capture::IsRaw(*next) ||
@@ -273,10 +275,12 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 		serve.pictureHeight = dejudderPicture.available && dejudderPicture.rasterHeight == height &&
 			dejudderPicture.bottom > dejudderPicture.top ? dejudderPicture.bottom - dejudderPicture.top : height;
 		vectorEngine.ServeStatistics(sourceSequence, nextSourceSequence, width, height, serve, vectorHost);
-		if (vectorDemand.mode == VectorDemand::Mode::Forward && !vectorDemand.estimate && !serve.legacyConsumer &&
-		    vectorEngine.motionProducer && vectorEngine.motionProducer->Running() && width > 0 && height > 0 &&
-		    !vectorDemand.Serves(VectorDemand::Consumer::SourceMonitorPan) &&
-		    !vectorDemand.Serves(VectorDemand::Consumer::MotionIntent))
+		// Always publish source dimensions and producer target size whenever the forward NVOF producer is running,
+		// even when vectorDemand.estimate is true (e.g. CameraFit / TemporalDetail on native planar P010/P210 where
+		// RunDejudderDecision takes NoEstimate without reaching RunDejudderEstimate). Without this, SetTargetSize
+		// stays 0x0 and FlowOf rejects every pair as unscaled.
+		if (vectorDemand.mode == VectorDemand::Mode::Forward &&
+		    vectorEngine.motionProducer && vectorEngine.motionProducer->Running() && width > 0 && height > 0)
 		{
 			int engineW = 0, engineH = 0, halvings = 0;
 			VpMotion::VectorEngine::SizeFor(serve.lowResSearch, width, height, engineW, engineH, halvings);
@@ -342,7 +346,14 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 			dejudderAheadPayloadSequence = 0;
 		}
 		if (outcome != VpMotion::DecisionOutcome::PairCheck)
+		{
+			if (vectorDemand.mode == VectorDemand::Mode::Forward && vectorDemand.estimate && !cadenceRepeat &&
+			    vectorEngine.motionProducer && vectorEngine.motionProducer->Running() && sourceSequence > 0)
+			{
+				vectorEngine.PruneBehindRender(sourceSequence);
+			}
 			return;
+		}
 	}
 	// MotionValidity step 1 D: (A, B) only as adjacent frames of the current epoch
 	// (the dequeue already drops B after a gap, a repeat, a film update or a
@@ -395,12 +406,30 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	// pair (synthesis and the occlusion fill read those textures). Peek first so a held/upload-failed draw never discards the ring entry or bumps
 	// m_renderSaved; render-side dejudderAhead still owns entries not made by the slot.
 	const bool laneAheadPending = vectorEngine.HasLaneAheadAtRender(sourceSequence, nextSourceSequence);
-	if (!laneAheadPending && dejudderAhead.Consume(sourceSequence, nextSourceSequence, motionValidity.Epoch()))
+	if (laneAheadPending && MotionEstimateHeld())
+	{
+		VpvImpl::LogDejudderAhead(*this);
+		return;
+	}
+	const bool haveAheadUpload = dejudderAhead.Consume(sourceSequence, nextSourceSequence, motionValidity.Epoch());
+	if (haveAheadUpload)
 	{
 		std::swap(dejudderNextTextures[0], dejudderAheadTextures[0]);
 		std::swap(dejudderNextTextures[1], dejudderAheadTextures[1]);
 		std::swap(dejudderNextUpload, dejudderAheadUpload);   // efficiency_fixes: the records follow
 		dejudderNextUploadedSequence = nextSourceSequence;
+		// Re-offer the swapped ahead texture (exact same pl_tex pointer as @estimate_ahead:0 on frame N-1)
+		// into frame N's SourcePlanes + slotSets so post-present @lane:11 reuses it as a zero-work P13 view
+		// instead of falling through to a duplicate Case (ii) SourceRing GPU unpack.
+		if (!dejudderLayout.rgb && !dejudderLayout.dvTunnelRaw && dejudderNextTextures[0])
+		{
+			vectorEngine.OfferMatcherPlanes(
+				nextSourceSequence, dejudderNextTextures[0], dejudderNextTextures[1],
+				dejudderLayout.fullRange, true);
+		}
+	}
+	if (!laneAheadPending && haveAheadUpload)
+	{
 		dejudderEstimatedSequence = sourceSequence;
 		dejudderEstimatedEpoch = dejudderAhead.ConsumedEpoch();
 		dejudderAhead.NoteEpoch(dejudderEstimatedEpoch);   // E12: the next entry is made in this field's epoch
@@ -414,17 +443,20 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	// compiled its shaders into the shared cache; the vectors' users fall back until a fresh pair, as at any other gap.
 	if (MotionEstimateHeld())   // VPV-HOOK
 		return;
-	// B: the same plane layout as A's upload above.
-	dejudderNextUploadedSequence = 0;
-	if (!VpvImpl::UploadDejudderPlanes(*this, next, dejudderNextTextures, &dejudderNextUpload, nextSourceSequence))
+	// B: the same plane layout as A's upload above (reuse dejudderAheadTextures when already uploaded for this pair).
+	if (!haveAheadUpload)
 	{
-		vectorEstimate.motionLifecycle.NoteAllocationFailure(static_cast<double>(GetTickCount64()) / 1000.0);   // Bug hunt 3 F4
-		if (++dejudderFailures == 1 || dejudderFailures % 2400 == 0)
-			DebugLog::Log("De-judder: uploading the next frame failed; off for this frame (%llu failures)",
-				dejudderFailures);
-		return;
+		dejudderNextUploadedSequence = 0;
+		if (!VpvImpl::UploadDejudderPlanes(*this, next, dejudderNextTextures, &dejudderNextUpload, nextSourceSequence))
+		{
+			vectorEstimate.motionLifecycle.NoteAllocationFailure(static_cast<double>(GetTickCount64()) / 1000.0);   // Bug hunt 3 F4
+			if (++dejudderFailures == 1 || dejudderFailures % 2400 == 0)
+				DebugLog::Log("De-judder: uploading the next frame failed; off for this frame (%llu failures)",
+					dejudderFailures);
+			return;
+		}
+		dejudderNextUploadedSequence = nextSourceSequence;
 	}
-	dejudderNextUploadedSequence = nextSourceSequence;
 	(void)flipped;   // A and B share the orientation; the warp keeps it.
 	Dejudder::Planes a, b;
 	a.luma = dejudderRgbLuma ? dejudderRgbLuma : textures[0];

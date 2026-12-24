@@ -3,6 +3,7 @@
 #include <pch.h>
 #include "CalibrationLutStage.h"
 
+#include <DebugLog.h>
 #include <VP-V/modules/colour/extended_range/ExtendedRange.h>
 #include <VP-V/core/GpuAttribution.h>
 
@@ -68,11 +69,6 @@ namespace CalibrationLutStage
 		return clampedBoundarySlopes;
 	}
 
-	void Hook::Release()
-	{
-		Release(gpu);
-	}
-
 	void Hook::Release(pl_gpu liveGpu)
 	{
 		failures = 0;
@@ -84,6 +80,11 @@ namespace CalibrationLutStage
 		}
 		else
 		{
+			if (state || slopeTex)
+				DebugLog::Log("CalibrationLutStage: dropping live GPU handles on %s (liveGpu=%p, ownerGpu=%p)",
+					liveGpu ? "owner mismatch" : "teardown with null liveGpu",
+					static_cast<const void*>(liveGpu),
+					static_cast<const void*>(gpu));
 			state = nullptr;
 			slopeTex = nullptr;
 		}

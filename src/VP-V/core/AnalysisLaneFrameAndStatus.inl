@@ -27,9 +27,12 @@ const std::vector<ProductFrameResult>& AnalysisLane::OnRenderStart(uint64_t seq,
 
     if (externalSeal_) {
         // One seal owner: FrameSeal sealed this frame and reported it through OnSealed.
-        if (!haveSealedSeq_ || sealedSeq_ != seq)
-            ++externalSealMisses_;
+        const bool missed = !haveSealedSeq_ || sealedSeq_ != seq;
+        lastFrameUnsealed_.store(missed, std::memory_order_release);
+        if (missed)
+            externalSealMisses_.fetch_add(1, std::memory_order_relaxed);
     } else {
+        lastFrameUnsealed_.store(false, std::memory_order_release);
         const VpIndicator::CounterMask changed = ind_->SealAndObserve(seq);
         const VpIndicator::CounterMask hardResyncMask =
             VpIndicator::Bit(VpIndicator::kFull) | VpIndicator::Bit(VpIndicator::kGraph);
@@ -231,8 +234,20 @@ AnalysisLane::DeferredReport AnalysisLane::RunDeferredLive(uint64_t seq)
             if (InputSeq(n.inputs[k], seq, &aseq) && IsFailed(n.inputs[k].product, aseq))
                 missing |= 1u << k;
         }
-        const bool ok = (missing == e.missing || n.missingInputForm)
-                        && dispatcher_->DispatchLive(n, seq, e.live, e.hdr, missing);
+        bool ok = false;
+        if (missing == 0u && st->runner) {
+            const LaneRunner::GpuTakeOver to = st->runner->TakeOverGpuDeferred(e.id, seq, dispatcher_, e.live);
+            if (to == LaneRunner::GpuTakeOver::Completed) {
+                ok = true;
+            } else if (to == LaneRunner::GpuTakeOver::NotInFlight) {
+                const ComputeOnce::FrameScope frameScope(static_cast<int64_t>(seq), "lane", static_cast<int64_t>(n.id));
+                ok = (missing == e.missing || n.missingInputForm)
+                     && dispatcher_->DispatchLive(n, seq, e.live, e.hdr, missing);
+            }
+        } else if (missing == e.missing || n.missingInputForm) {
+            const ComputeOnce::FrameScope frameScope(static_cast<int64_t>(seq), "lane", static_cast<int64_t>(n.id));
+            ok = dispatcher_->DispatchLive(n, seq, e.live, e.hdr, missing);
+        }
         if (ok) {
             ++r.run;
         } else {
@@ -321,6 +336,17 @@ AnalysisLane::ProductRead AnalysisLane::ReadOf(ProductId id, uint64_t seq) const
     return out;
 }
 
+bool AnalysisLane::IsPublishedAwaitingSeal(ProductId id, uint64_t seq) const
+{
+    const LaneState* st = renderState_.get();
+    if (st == nullptr || !st->table || rebuildPending_)
+        return false;
+    const int idx = st->IndexOf(id);
+    if (idx < 0)
+        return false;
+    return st->table->At(size_t(idx)).PublishedAwaitingSeal(seq);
+}
+
 AnalysisLane::PinnedProductRead AnalysisLane::ReadAndPinOf(ProductId id, uint64_t seq) const
 {
     PinnedProductRead res;
@@ -378,9 +404,9 @@ AnalysisLane::PinnedProductRead AnalysisLane::ReadAndPinOf(ProductId id, uint64_
     res.pin = std::shared_ptr<const void>(std::move(guard));
 
     // Slot is now pinned: populate ReadInfo & CPU pointer strictly from the pinned slot (liveIndex vs ref.slotIndex).
-    const ReadInfo ri = set.Read(seq, ahead);
+    const ReadInfo ri = set.Read(seq, ahead && indValid);
     bool indStillValid = (ind_ == nullptr || (!ind_->HandedOver() && st->indicator == ind_)) && !rebuildPending_;
-    if (ahead && liveIndex < 0 && ri.header != nullptr && set.StateOf(seq) == SlotState::Published) {
+    if (ahead && indValid && liveIndex < 0 && ri.header != nullptr && set.StateOf(seq) == SlotState::Published) {
         const VpIndicator::Stamp cur = ind_ != nullptr ? ind_->StampOf(seq) : VpIndicator::Stamp{};
         indStillValid = (ind_ == nullptr || (!ind_->HandedOver() && st->indicator == ind_)) && !rebuildPending_;
         if (!indStillValid || (ind_ != nullptr && !VpIndicator::SameFor(ri.header->honoured, cur, st->graph.nodes[size_t(idx)].reads))) {
@@ -557,7 +583,7 @@ void AnalysisLane::OnSourceFrame(const SourceFrameView& v)
     NotifyWake();
 }
 
-bool AnalysisLane::StepWorker(Backend b, uint32_t budgetUs)
+bool AnalysisLane::StepWorker(Backend b, uint32_t budgetUs, const std::atomic<bool>* stop)
 {
     if (IsOff())
         return false;
@@ -566,8 +592,11 @@ bool AnalysisLane::StepWorker(Backend b, uint32_t budgetUs)
         return false;
     const uint32_t budget = budgetUs != 0 ? budgetUs : chunkCapUs_.load(std::memory_order_relaxed);
     bool progress = false;
-    for (ProductId id : st->workerOrder[size_t(b)])
+    for (ProductId id : st->workerOrder[size_t(b)]) {
+        if (stop && stop->load(std::memory_order_acquire))
+            break;
         progress = LaneStepProgressed(st->runner->Step(id, budget, true)) || progress;
+    }
     return progress;
 }
 
@@ -684,8 +713,9 @@ std::vector<std::string> AnalysisLane::StatusLines() const
     if (indicatorRebinds_ > 0)
         out.push_back("Analysis: Indicator rebound x" + std::to_string(indicatorRebinds_) + ", graph rebuilt x" +
                       std::to_string(rebindRebuilds_));
-    if (externalSealMisses_ > 0)
-        out.push_back("Analysis: " + std::to_string(externalSealMisses_) +
+    const uint64_t extSealMisses = externalSealMisses_.load(std::memory_order_relaxed);
+    if (extSealMisses > 0)
+        out.push_back("Analysis: " + std::to_string(extSealMisses) +
                       " frames reached the lane without the shared seal (not sealed twice)");
     if (stormHold_)
         out.push_back("Analysis: held at T0 by the resync storm (" + std::to_string(stormHoldEngagements_) + " engagements)");
@@ -796,8 +826,14 @@ std::vector<FallbackCatalog::Decision> AnalysisLane::Fallbacks() const
     out.push_back(FallbackCatalog::AnalysisLaneDeterminism(st && det_ ? missedBounds_ : 0u));
     out.push_back(FallbackCatalog::SourceStatsWalk(settings_.walk == VpLaneProducts::WalkSource::Lane,
                                                     !P4Available()));
-    if (externalSealMisses_ != 0)   // appended only when engaged: the list keeps its shape otherwise
-        out.push_back(FallbackCatalog::ResyncSeal(externalSealMisses_, 0u));
+    const uint64_t extSealMisses = externalSealMisses_.load(std::memory_order_relaxed);
+    if (extSealMisses != 0u)
+    {
+        const uint64_t curMiss = lastFrameUnsealed_.load(std::memory_order_acquire)
+            ? extSealMisses
+            : 0u;
+        out.push_back(FallbackCatalog::ResyncSeal(curMiss, 0u));   // explicit Engaged OR Released: zero orphan IDs
+    }
     return out;
 }
 
@@ -827,6 +863,7 @@ void AnalysisLane::Clear()
     stateGeneration_.fetch_add(1, std::memory_order_acq_rel);
     std::atomic_store(&state_, std::shared_ptr<LaneState>());
     renderState_.reset();
+    VramUsers::Instance().SetGovernorAttached(this, false);
     VramUsers::Instance().ClearGovernorPlan(this);
     haveRenderSeq_ = false;   // the next render frame sets the ahead edge again (ReadOf, RunAheadNow)
     renderSeq_ = 0;
@@ -839,6 +876,7 @@ void AnalysisLane::Clear()
     det_ = false;
     observedOnce_ = false;
     waitValid_ = false;
+    lastFrameUnsealed_.store(false, std::memory_order_release);
     missedBounds_ = 0;
     lastAhead_ = lastInRender_ = lastDeclined_ = 0;
     totalAhead_ = totalInRender_ = totalDeclined_ = 0;
@@ -849,5 +887,6 @@ void AnalysisLane::Clear()
     lead_ = LeadState::Ok;
     if (carried_)
         carried_->Clear();
+    ClearSameSeqCpu();
 }
 

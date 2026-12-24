@@ -78,6 +78,7 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
         return;
     if ((ind_ != nullptr && ind_->HandedOver()) || rebuildPending_) {
         carried_->Clear();
+        ClearSameSeqCpu();
         return;
     }
     std::vector<uint8_t> tmp;
@@ -85,11 +86,13 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
         const Node& cn = oldSt.table->NodeAt(ci);
         if (RegulatorDropped(cn.id) || !CanCarryCpuNode(oldSt.graph, newSt.graph, cn.id) || !oldSt.bufs[ci]) {
             carried_->EraseProduct(cn.id);
+            EraseSameSeqCpu(cn.id);
             continue;
         }
         const int ni = newSt.IndexOf(cn.id);
         if (ni < 0 || !newSt.bufs[size_t(ni)] || newSt.bufs[size_t(ni)]->Bytes() != oldSt.bufs[ci]->Bytes()) {
             carried_->EraseProduct(cn.id);
+            EraseSameSeqCpu(cn.id);
             continue;
         }
         const Node& nn = newSt.table->NodeAt(size_t(ni));
@@ -116,10 +119,12 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
             const ReadInfo ri = cset.Read(v.seq, true);
             const VpIndicator::Stamp curStamp = ind_ != nullptr ? ind_->StampOf(v.seq) : VpIndicator::Stamp();
             const bool oldBuildMoved = ind_ != nullptr && oldSt.builtStamp.era != 0u && oldSt.discontinuityMask != 0u
-                && !SameDiscontinuityStamp(oldSt.builtStamp, curStamp, cn.reads & oldSt.discontinuityMask);
+                && !SameDiscontinuityStamp(oldSt.builtStamp, curStamp, cn.reads & oldSt.discontinuityMask)
+                && !VpIndicator::SameOrStartupFullOnly(ind_, v.seq, oldSt.builtStamp, curStamp, cn.reads & oldSt.discontinuityMask);
             if (ri.header == nullptr || ri.header->prov == Provenance::LiveFallback || oldBuildMoved
                 || (ri.header->honoured.era != 0u && ind_ == nullptr)
-                || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient || !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask)))) {
+                || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient
+                    || !VpIndicator::SameOrStartupFullOnly(ind_, v.seq, ri.header->honoured, curStamp, carryMask)))) {
                 carried_->Erase(cn.id, v.seq);
                 continue;
             }
@@ -184,6 +189,7 @@ void AnalysisLane::SeedCarriedCpuFrom(const AnalysisLane& prev, uint64_t fromSeq
         return;
     if ((ind_ != nullptr && ind_->HandedOver()) || rebuildPending_) {
         carried_->Clear();
+        ClearSameSeqCpu();
         return;
     }
     if (oldSt->graph.settings.dims.width != newSt->graph.settings.dims.width
@@ -196,6 +202,8 @@ void AnalysisLane::SeedCarriedCpuFrom(const AnalysisLane& prev, uint64_t fromSeq
         newSt->ring->CopyFrom(*oldSt->ring);
         NotifyNewest(*newSt);
     }
+    if (oldSt->runner && newSt->runner)
+        newSt->runner->CarryHistoryFrom(*oldSt->runner);
 
     std::vector<std::pair<std::pair<ProductId, uint64_t>, CarriedCpuEntry>> entries;
     if (prev.carried_)
@@ -236,10 +244,12 @@ void AnalysisLane::SeedCarriedCpuFrom(const AnalysisLane& prev, uint64_t fromSeq
             const ReadInfo ri = cset.Read(v.seq, true);
             const VpIndicator::Stamp curStamp = ind_ != nullptr ? ind_->StampOf(v.seq) : VpIndicator::Stamp();
             const bool oldBuildMoved = ind_ != nullptr && oldSt->builtStamp.era != 0u && oldSt->discontinuityMask != 0u
-                && !SameDiscontinuityStamp(oldSt->builtStamp, curStamp, cn.reads & oldSt->discontinuityMask);
+                && !SameDiscontinuityStamp(oldSt->builtStamp, curStamp, cn.reads & oldSt->discontinuityMask)
+                && !VpIndicator::SameOrStartupFullOnly(ind_, v.seq, oldSt->builtStamp, curStamp, cn.reads & oldSt->discontinuityMask);
             if (ri.header == nullptr || ri.header->prov == Provenance::LiveFallback || oldBuildMoved
                 || (ri.header->honoured.era != 0u && ind_ == nullptr)
-                || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient || !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask))))
+                || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient
+                    || !VpIndicator::SameOrStartupFullOnly(ind_, v.seq, ri.header->honoured, curStamp, carryMask))))
                 continue;
             tmp.clear();
             const PublishedRead pr = ReadPublishedBytes(cset, *oldSt->bufs[ci], v.seq, [&tmp](const uint8_t* p, size_t n) {
@@ -305,10 +315,12 @@ void AnalysisLane::SeedCarriedCpuFrom(const AnalysisLane& prev, uint64_t fromSeq
                 continue;
             const VpIndicator::Stamp curStamp = ind_ != nullptr ? ind_->StampOf(s) : ce.honoured;
             const bool oldBuildMoved = ind_ != nullptr && oldSt->builtStamp.era != 0u && oldSt->discontinuityMask != 0u
-                && !SameDiscontinuityStamp(oldSt->builtStamp, curStamp, cn.reads & oldSt->discontinuityMask);
+                && !SameDiscontinuityStamp(oldSt->builtStamp, curStamp, cn.reads & oldSt->discontinuityMask)
+                && !VpIndicator::SameOrStartupFullOnly(ind_, s, oldSt->builtStamp, curStamp, cn.reads & oldSt->discontinuityMask);
             const VpIndicator::CounterMask effMask = carryMask | ce.carryMask;
             if (oldBuildMoved
-                || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient || !VpIndicator::SameFor(ce.honoured, curStamp, effMask))))
+                || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient
+                    || !VpIndicator::SameOrStartupFullOnly(ind_, s, ce.honoured, curStamp, effMask))))
                 continue;
             if (HasContent(newSet.StateOf(s)))
                 continue;
@@ -503,9 +515,11 @@ void AnalysisLane::CarryGpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
             const ReadInfo ri = cset.Read(v.seq, true);
             const VpIndicator::Stamp curStamp = ind_ != nullptr ? ind_->StampOf(v.seq) : VpIndicator::Stamp();
             const bool oldBuildMoved = ind_ != nullptr && oldSt.builtStamp.era != 0u && oldSt.discontinuityMask != 0u
-                && !SameDiscontinuityStamp(oldSt.builtStamp, curStamp, effectiveReads & oldSt.discontinuityMask);
+                && !SameDiscontinuityStamp(oldSt.builtStamp, curStamp, effectiveReads & oldSt.discontinuityMask)
+                && !VpIndicator::SameOrStartupFullOnly(ind_, v.seq, oldSt.builtStamp, curStamp, effectiveReads & oldSt.discontinuityMask);
             if (ri.kind != ReadInfo::Ring || ri.header == nullptr || ri.header->prov == Provenance::LiveFallback || oldBuildMoved
-                || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient || !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask))))
+                || (ind_ != nullptr && (ind_->HandedOver() || curStamp.ancient
+                    || !VpIndicator::SameOrStartupFullOnly(ind_, v.seq, ri.header->honoured, curStamp, carryMask))))
                 continue;
             Header scratch;
             LaneInputs pins;
@@ -602,6 +616,7 @@ std::shared_ptr<LaneState> AnalysisLane::BuildState(const Registry& reg, const s
     {
         const VpIndicator::Indicator* ind = ind_;   // the K1 seal of lead ancestors needs the stamp of frame N+k
         st->table->SetStampSource([ind](uint64_t q) { return ind->StampOf(q); });
+        st->table->SetIndicator(ind);
     }
     ProductId maxId = 0;
     for (const Node& n : st->graph.nodes)
@@ -843,8 +858,11 @@ void AnalysisLane::ApplyRegulator(LaneState& st)
             continue;
         const ProductState ps = regulator_.StateOf(n.id);
         const bool shedOptional = !fillsAllowed && IsOptionalFill(n.id);
-        if ((ps == ProductState::Dropped || shedOptional) && carried_)
-            carried_->EraseProduct(n.id);
+        if (ps == ProductState::Dropped || shedOptional) {
+            if (carried_)
+                carried_->EraseProduct(n.id);
+            EraseSameSeqCpu(n.id);
+        }
         const bool laned = !shedOptional && st.plan.Laned(n.id) && st.runner->HasProducer(n.id)
                            && (ps == ProductState::Laned || ps == ProductState::ForcedLive);
         st.runner->SetLaned(n.id, laned);
@@ -935,12 +953,20 @@ bool AnalysisLane::LiveFillOf(LaneState& st, const Node& n, uint64_t seq, int li
         if (!mayReusePreSeal && carried_)
             carried_->Erase(n.id, seq);
         const bool indValid = ind_ == nullptr || (!ind_->HandedOver() && st.indicator == ind_);
-        // B1: an Acquire reader published it already (the same law, all inputs): reused, not recomputed. Only when no input is
-        // missing at the seal: a missing-input form is a different result and is computed by the law itself.
+        const VpIndicator::CounterMask carryMask = n.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
+        const bool shedOptional = !optionalFillsAllowed_.load(std::memory_order_acquire) && IsOptionalFill(n.id);
+        // B1: an Acquire reader published it already (the same law, all inputs): check publishedLookup_ / carried_
+        // FIRST so published-table reuse is always attributed to sealReusedPublished_. Fall back to the leaf-locked
+        // same-(id, seq, stateGen, stamp) cache only when pre-seal reuse is unavailable (e.g., across discMoved /
+        // rebuildPending_ on the same LaneState generation), counted separately in sealReusedSameSeq_.
         if (mayReusePreSeal && indValid && !rebuildPending_
             && ((publishedLookup_ && publishedLookup_(n.id, seq, dst, bytes))
                 || (!RegulatorDropped(n.id) && CopyCarriedCpu(n.id, seq, dst, bytes)))) {
             ++sealReusedPublished_;
+            ok = true;
+        } else if (missing == 0 && indValid && !hdr.honoured.ancient && !RegulatorDropped(n.id) && !shedOptional
+            && FindSameSeqCpu(n.id, seq, st.generation, hdr.honoured, dst, bytes)) {
+            ++sealReusedSameSeq_;
             ok = true;
         } else {
             const ::ComputeOnce::FrameScope frameScope(static_cast<int64_t>(seq), "lane", static_cast<int64_t>(n.id));
@@ -949,15 +975,24 @@ bool AnalysisLane::LiveFillOf(LaneState& st, const Node& n, uint64_t seq, int li
                 if (mayReusePreSeal && indValid && !rebuildPending_ && sealComputedSink_)
                     sealComputedSink_(n.id);
                 VPV_COMPUTE_ONCE_AT(("lane:" + std::to_string(int(n.id))).c_str(), seq, ::ComputeOnce::Variant(0));   // compute-once: the seal live compute (recorded only when computed)
+                const bool afterIndValid = ind_ == nullptr
+                    || (!ind_->HandedOver() && st.indicator == ind_
+                        && VpIndicator::SameFor(hdr.honoured, ind_->StampOf(seq), carryMask));
+                const bool shedOptionalAfter = !optionalFillsAllowed_.load(std::memory_order_acquire) && IsOptionalFill(n.id);
+                std::shared_ptr<const std::vector<uint8_t>> liveBytes;
+                if (missing == 0 && indValid && afterIndValid && !hdr.honoured.ancient && !RegulatorDropped(n.id) && !shedOptionalAfter) {
+                    liveBytes = std::make_shared<const std::vector<uint8_t>>(dst, dst + bytes);
+                    PutSameSeqCpu(n.id, seq, st.generation, hdr.honoured, carryMask, liveBytes);
+                }
                 // Bug 4A (A2 hidden U3 copy fix): retain live-filled CPU bytes in carried_ so off-thread readers
                 // (e.g. MotionAhead::Producer across a backlog flush after the 2-slot Live pool recycles) hit CarriedCpu
                 // instead of missing into a private U3 recompute.
                 const bool discMoved = ind_ != nullptr && st.discontinuityMask != 0u && st.builtStamp.era != 0u
                     && !SameDiscontinuityStamp(st.builtStamp, hdr.honoured, n.reads & st.discontinuityMask);
                 if (missing == 0 && !discMoved && carried_ && CanCachePreSealCpuNode(st, n) && !RegulatorDropped(n.id)
-                    && !hdr.honoured.ancient && indValid && !rebuildPending_) {
-                    const VpIndicator::CounterMask carryMask = n.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
-                    carried_->Put(n.id, seq, std::make_shared<const std::vector<uint8_t>>(dst, dst + bytes), hdr.honoured, carryMask);
+                    && !hdr.honoured.ancient && indValid && afterIndValid && !rebuildPending_) {
+                    carried_->Put(n.id, seq, liveBytes ? liveBytes : std::make_shared<const std::vector<uint8_t>>(dst, dst + bytes),
+                                  hdr.honoured, carryMask);
                 }
             }
             if (ok && missing != 0) {

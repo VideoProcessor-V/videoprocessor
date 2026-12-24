@@ -509,7 +509,19 @@
 		gpu_->lastActiveRefs = go.activeRefCount;
 		gpu_->lastLateCarryApplied = false;
 
-		char sumBuf[448] = {};
+		char sumBuf[576] = {};
+		std::string sliceInfo;
+		if (go.bandRingMisses > 0u || (nextDiag != nullptr && std::strcmp(nextDiag, "code-ring") != 0 && std::strcmp(nextDiag, "disabled") != 0))
+		{
+			sliceInfo = ", slice=" + (gpu_->lastSliceDiag.empty() ? std::string("none") : gpu_->lastSliceDiag);
+			if (gpu_->registeredSpare != nullptr)
+			{
+				const VpSkeleton::SpareReport& sr = gpu_->registeredSpare->LastReport();
+				sliceInfo += "/spare=" + std::string(VpSkeleton::SpareOutcomeName(sr.outcome));
+				if (sr.sliceSkipped > 0u)
+					sliceInfo += "(sk=" + std::to_string(sr.sliceSkipped) + ")";
+			}
+		}
 		const bool missingExpectedMotion = !perPictureOnly && seq >= 1u &&
 			(!hasPrevMotion || (!horizonDecision_.backwardOnly && horizonDecision_.activeLeadE > 0 && !hasNextMotion));
 		if (p10Frame == nullptr || nextCleanTex == nullptr || missingExpectedMotion)
@@ -519,7 +531,7 @@
 				const char* pWhy = (prevMotWhy != nullptr && prevMotWhy[0] != '\0') ? prevMotWhy : "-";
 				const char* nWhy = (nextMotWhy != nullptr && nextMotWhy[0] != '\0') ? nextMotWhy : "-";
 				std::snprintf(sumBuf, sizeof(sumBuf),
-					"%s, refs=%zu, chroma=%s, carry=%s, bandRing=%llu/%llu, p10=%s, next=%s, mot=%d/%d, motSrc=%s/%s, motWhy=%s/%s",
+					"%s, refs=%zu, chroma=%s, carry=%s, bandRing=%llu/%llu, p10=%s, next=%s, mot=%d/%d, motSrc=%s/%s, motWhy=%s/%s%s",
 					HorizonShortTag(horizonDecision_.level),
 					go.activeRefCount,
 					chromaApplied ? "active" : (hasChromaPlanes ? (gpu_->chromaFallbackEngaged ? "failed" : "shed") : "luma-only"),
@@ -533,12 +545,13 @@
 					prevMotSrc,
 					nextMotSrc,
 					pWhy,
-					nWhy);
+					nWhy,
+					sliceInfo.c_str());
 			}
 			else
 			{
 				std::snprintf(sumBuf, sizeof(sumBuf),
-					"%s, refs=%zu, chroma=%s, carry=%s, bandRing=%llu/%llu, p10=%s, next=%s, mot=%d/%d, motSrc=%s/%s",
+					"%s, refs=%zu, chroma=%s, carry=%s, bandRing=%llu/%llu, p10=%s, next=%s, mot=%d/%d, motSrc=%s/%s%s",
 					HorizonShortTag(horizonDecision_.level),
 					go.activeRefCount,
 					chromaApplied ? "active" : (hasChromaPlanes ? (gpu_->chromaFallbackEngaged ? "failed" : "shed") : "luma-only"),
@@ -550,12 +563,13 @@
 					hasPrevMotion ? 1 : 0,
 					hasNextMotion ? 1 : 0,
 					prevMotSrc,
-					nextMotSrc);
+					nextMotSrc,
+					sliceInfo.c_str());
 			}
 		}
 		else
 		{
-			std::snprintf(sumBuf, sizeof(sumBuf), "%s, refs=%zu, chroma=%s, carry=%s, bandRing=%llu/%llu, motSrc=%s/%s",
+			std::snprintf(sumBuf, sizeof(sumBuf), "%s, refs=%zu, chroma=%s, carry=%s, bandRing=%llu/%llu, motSrc=%s/%s%s",
 				HorizonShortTag(horizonDecision_.level),
 				go.activeRefCount,
 				chromaApplied ? "active" : (hasChromaPlanes ? (gpu_->chromaFallbackEngaged ? "failed" : "shed") : "luma-only"),
@@ -563,7 +577,8 @@
 				static_cast<unsigned long long>(go.bandRingHits),
 				static_cast<unsigned long long>(go.bandRingMisses),
 				prevMotSrc,
-				nextMotSrc);
+				nextMotSrc,
+				sliceInfo.c_str());
 		}
 		if (slotIdx == 0)
 		{

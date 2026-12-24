@@ -435,6 +435,7 @@ namespace VpMotion
 		// (The earlier text said "until the NEXT FlowOf call": that was the single lease.)
 		bool FlowOf(uint64_t seq, FlowView& out) const override;
 		bool CameraFlowOf(uint64_t seq, FlowView& out) const override;   // P-NVOF-SPLIT: the same lease path over the pair's camera stream (Flow::camera)
+		std::string LastFlowMissReason() const override;
 		// The source raster size (and optionally the expected engine luma size from SizeFor) the producer was sized for, recorded
 		// atomically under flowMutex_ so a resolution switch (e.g. 1080p -> 4K) never exposes a torn (width, height) or (source, target)
 		// snapshot. Until a positive width is noted, FlowOf answers "size unknown" (unscaled) rather than guess a scale; when a positive
@@ -656,7 +657,7 @@ namespace VpMotion
 		// is NEVER offered (its P13 stays the Entrance image, as at base): A's levels are the product made when it was the last
 		// pair's B (keepFrames 1), recognised through the log of these offers. Render thread. `luma` / `chroma` are pl_tex (chroma
 		// may be null). The generation is below every render frame's. False = not offered (Original pathway, no host, table full).
-		bool OfferMatcherPlanes(uint64_t seq, const void* luma, const void* chroma, bool fullRange) const;
+		bool OfferMatcherPlanes(uint64_t seq, const void* luma, const void* chroma, bool fullRange, bool keepForSlot = false) const;
 		static constexpr int64_t kMatcherOfferGeneration = -1;
 		// The last matcher offers (seq, range), shared with the read seam.
 		struct MatcherOfferLog
@@ -741,6 +742,7 @@ namespace VpMotion
 		std::atomic<const VpSkeleton::QueueWindowBoard*> queueBoard_{ nullptr };
 		mutable LeaseCounters leaseCounters_;
 		mutable FlowReadCounters flowReads_;
+		mutable std::string lastFlowMissReason_ = "no-flow";
 		mutable std::atomic<unsigned long long> flowFbErrorRecomputes_{ 0 };
 		mutable std::atomic<unsigned long long> flowCostWeightRecomputes_{ 0 };
 		mutable std::atomic<unsigned long long> flowTrustComputes_{ 0 };   // W1-C3: FlowLease::CellTrust computations (FlowReads().trustComputes)
@@ -755,6 +757,9 @@ namespace VpMotion
 		const IMatcherView* matcher_ = nullptr;
 		std::atomic<IPreEstimateHook*> preEstimateHook_{ nullptr };
 		void DetachLongPairExecutor();
+		static uint64_t NextGenerationToken() noexcept;
+		const uint64_t engineGeneration_ = NextGenerationToken();   // process-wide monotonic token (>= 1); guards post-unlock re-entry
+		uint64_t motionProducerGeneration_ = 0;                     // bumped under EngineDirectory::mutex_ / render thread on producer publish/detach
 		mutable std::mutex longPairMutex_;                         // CFA-4: guards the pointer only (never held across a service call)
 		std::shared_ptr<VpLongPair::Service> longPairService_;      // CFA-4: made by the first SubmitLongPairPlanes; after the base state's members
 		std::atomic<bool> cameraFitWanted_{ false };   // SK-W stage D: the external CameraFit want, merged into the next decision

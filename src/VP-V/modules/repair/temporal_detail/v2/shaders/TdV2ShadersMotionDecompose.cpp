@@ -1793,33 +1793,28 @@ if (!validRect || p.x < ax0 || p.x >= ax1 || p.y < ay0 || p.y >= ay1)
 }
 
 int center = lx + TD_RAD_LOW;
-#if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
-float accTop = 0.0;
-#else
-float srcVal = td_sh_h[ly][center];
-#endif
-float accFine = 0.0;
-float accBase = 0.0;
-float accLow = 0.0;
+// Shift-invariant DC-centered accumulation (sum(taps) == 1): storing (F_H - B_H, B_H, L_H - B_H, T_H - F_H)
+// preserves full 24-bit FP32 mantissa in M/H/D3 across high-DC baselines (~480-1000 codes) without changing math.
+float dc = td_sh_h[ly][center];
+float dTop = 0.0;
+float dFine = 0.0;
+float dBase = 0.0;
+float dLow = 0.0;
 for (int k = -TD_RAD_LOW; k <= TD_RAD_LOW; ++k)
 {
-    float v = td_sh_h[ly][center + k];
-    accLow += TD_TAP_LOW[k + TD_RAD_LOW] * v;
+    float dv = td_sh_h[ly][center + k] - dc;
+    dLow += TD_TAP_LOW[k + TD_RAD_LOW] * dv;
     if (abs(k) <= TD_RAD_BASE)
-        accBase += TD_TAP_BASE[k + TD_RAD_BASE] * v;
+        dBase += TD_TAP_BASE[k + TD_RAD_BASE] * dv;
     if (abs(k) <= TD_RAD_FINE)
-        accFine += TD_TAP_FINE[k + TD_RAD_FINE] * v;
+        dFine += TD_TAP_FINE[k + TD_RAD_FINE] * dv;
 #if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
     if (abs(k) <= TD_RAD_TOP)
-        accTop += TD_TAP_TOP[k + TD_RAD_TOP] * v;
+        dTop += TD_TAP_TOP[k + TD_RAD_TOP] * dv;
 #endif
 }
 
-#if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
-imageStore(band_tmp_h, p, vec4(accFine, accBase, accLow, accTop));
-#else
-imageStore(band_tmp_h, p, vec4(accFine, accBase, accLow, srcVal));
-#endif
+imageStore(band_tmp_h, p, vec4(dFine - dBase, dc + dBase, dLow - dBase, dTop - dFine));
 )GLSL";
 
 	extern const char* const kPass1BandVHeader = R"GLSL(
@@ -1862,32 +1857,34 @@ if (!validRect || p.x < ax0 || p.x >= ax1 || p.y < ay0 || p.y >= ay1)
 }
 
 int center = ly + TD_RAD_LOW;
+float dcV = td_sh_v[center][lx].y;
 #if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
-float topSrc = 0.0;
+float gTopD = 0.0;
 #else
-float topSrc = td_sh_v[center][lx].w;
+float gTopD = td_sh_v[center][lx].w + td_sh_v[center][lx].x;
 #endif
-float gFine = 0.0;
-float gBase = 0.0;
-float gLow = 0.0;
+float gFineD = 0.0;
+float gBaseD = 0.0;
+float gLowD = 0.0;
 for (int k = -TD_RAD_LOW; k <= TD_RAD_LOW; ++k)
 {
     vec4 v = td_sh_v[center + k][lx];
-    gLow += TD_TAP_LOW[k + TD_RAD_LOW] * v.z;
+    float dy = v.y - dcV;
+    gLowD += TD_TAP_LOW[k + TD_RAD_LOW] * (v.z + dy);
     if (abs(k) <= TD_RAD_BASE)
-        gBase += TD_TAP_BASE[k + TD_RAD_BASE] * v.y;
+        gBaseD += TD_TAP_BASE[k + TD_RAD_BASE] * dy;
     if (abs(k) <= TD_RAD_FINE)
-        gFine += TD_TAP_FINE[k + TD_RAD_FINE] * v.x;
+        gFineD += TD_TAP_FINE[k + TD_RAD_FINE] * (v.x + dy);
 #if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
     if (abs(k) <= TD_RAD_TOP)
-        topSrc += TD_TAP_TOP[k + TD_RAD_TOP] * v.w;
+        gTopD += TD_TAP_TOP[k + TD_RAD_TOP] * (v.w + v.x + dy);
 #endif
 }
 
-float bL  = gBase;
-float bM  = gFine - bL;
-float bH  = topSrc - gFine;
-float bD3 = bL - gLow;
+float bL  = dcV + gBaseD;
+float bM  = gFineD - gBaseD;
+float bH  = gTopD - gFineD;
+float bD3 = gBaseD - gLowD;
 imageStore(bands_out, p, vec4(bL, bM, bH, bD3));
 )GLSL";
 

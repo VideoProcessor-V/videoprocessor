@@ -182,13 +182,15 @@ if (b.x < blocks.x && b.y < blocks.y) {
         mf = cg_from_mean(o);
 #endif
         ivec2 c = ivec2(floor(cg_sign * gd.xy * cg_scale + vec2(0.5)));
-        vec2 best = vec2(c - ivec2(cg_radius));
+        vec2 best = vec2(c);
         float best_s = 3.0e38;
+        int best_d2 = 0x7fffffff;
         for (int dy = -cg_radius; dy <= cg_radius; dy++)
             for (int dx = -cg_radius; dx <= cg_radius; dx++) {
                 vec2 v = vec2(c + ivec2(dx, dy));
                 float s = cg_cost(o, v, mf);
-                if (s < best_s) { best_s = s; best = v; }
+                int d2 = dx * dx + dy * dy;
+                if (s < best_s || (s == best_s && d2 < best_d2)) { best_s = s; best_d2 = d2; best = v; }
             }
         vec2 base = best;
         for (int dy = -1; dy <= 1; dy++)

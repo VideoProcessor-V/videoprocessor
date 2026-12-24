@@ -81,6 +81,9 @@ namespace RendererExtension
 		double value = 0;
 		int64_t detail = 0;
 		const void* appliedSections = nullptr; // SettingsApplied only: an AppliedVpvSections (null = none delivered)
+		bool hasPathwayState = false;          // true when hub populated wasOriginal/isOriginal before fan-out
+		bool wasOriginal = false;              // pathway state BEFORE this SettingsApplied
+		bool isOriginal = false;               // pathway state AFTER this SettingsApplied (f.code != 0)
 	};
 
 	// ---- Settings load ---------------------------------------------------------------------
@@ -165,7 +168,7 @@ namespace RendererExtension
 	enum class DrawResult { Continue, Drawn };
 	struct DrawJob
 	{
-		int errors = 0; int retried = 0; bool rendered = false;
+		int errors = 0; int retried = 0; bool rendered = false; bool backlogDrain = false;
 		const pl_render_errors* renderErrors = nullptr;   // AfterRender: libplacebo's error report of this render (read-only)
 		const pl_frame* source = nullptr;                 // Draw: the picture the host is about to render
 		pl_frame* frame = nullptr;                        // Draw: in/out, a handler may replace the picture
@@ -600,13 +603,14 @@ namespace RendererExtension
 		Frame(c);
 	}
 	inline void NotifyAfterRender(const void* host, int64_t seq, int64_t generation, int errors, int retried, bool rendered,
-		const pl_render_errors* renderErrors = nullptr) noexcept
+		const pl_render_errors* renderErrors = nullptr, bool backlogDrain = false) noexcept
 	{
 		if (!Any()) return;
 		DrawJob job;
 		job.errors = errors;
 		job.retried = retried;
 		job.rendered = rendered;
+		job.backlogDrain = backlogDrain;
 		job.renderErrors = renderErrors;
 		FrameContext c;
 		c.host = host;

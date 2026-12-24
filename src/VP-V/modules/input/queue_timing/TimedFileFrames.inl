@@ -305,6 +305,80 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 				raw->extension = std::move(capture);
 				queuedFrame.converted = std::move(raw);
 			}
+			else if (!queuedFrame.converted && impl && !impl->pipelineSlots.OriginalPathway() &&
+				queuedFrame.state && !queuedFrame.state->dolbyVisionTunnel &&
+				queuedFrame.state->displayMode && queuedFrame.frame.GetData() &&
+				IsNativePlanarUpload(queuedFrame.state->videoFrameEncoding, bill.m_videoConversionOverride, queuedFrame.state->dolbyVisionTunnel) &&
+				impl->EarlyActive() && impl->earlyUpload && impl->earlyUpload->IsOpen())
+			{
+				const int frameH = static_cast<int>(queuedFrame.state->displayMode->FrameHeight());
+				const size_t rowBytes = static_cast<size_t>(Vpv::FileEncoding::BytesPerRow(*queuedFrame.state));
+				const size_t frameBytes = static_cast<size_t>(Vpv::FileEncoding::BytesPerFrame(*queuedFrame.state));
+				const int uploadRows = Vpv::Capture::EarlyUploadRowsBounded(
+					queuedFrame.state->videoFrameEncoding, frameH, rowBytes, frameBytes);
+				if (frameH > 0 && rowBytes > 0 && (rowBytes % 4u) == 0u && uploadRows > 0 &&
+					frameBytes >= rowBytes * static_cast<size_t>(uploadRows))
+				{
+					auto raw = std::make_shared<LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>();
+					auto capture = std::make_shared<Vpv::Capture::PayloadExtension>();
+					std::shared_ptr<std::atomic<int>> heldCounter = impl->rawBuffersHeld;
+					std::unique_ptr<VideoFrame> frameCopy(new VideoFrame(queuedFrame.frame));
+					queuedFrame.frame.SourceBufferAddRef();
+					const int held = ++*heldCounter;
+					int peak = impl->rawBuffersPeak.load(std::memory_order_relaxed);
+					while (held > peak && !impl->rawBuffersPeak.compare_exchange_weak(peak, held))
+					{
+					}
+					std::shared_ptr<VideoFrame> heldFrame(
+						frameCopy.release(),
+						[heldCounter](VideoFrame* f)
+						{
+							f->SourceBufferRelease();
+							delete f;
+							--*heldCounter;
+						});
+					const int rangeOverride =
+						impl->vpv.capture.sourceRangeOverride.load(std::memory_order_acquire);
+					bool resolvedFullRange = false;
+					if (!Vpv::Capture::ApplyNativePlanarEarlyContract(
+						queuedFrame.state->videoFrameEncoding,
+						timing.fileNominalRange,
+						rangeOverride,
+						VideoFrameSampleRange::FULL,
+						VideoFrameSampleRange::LIMITED,
+						resolvedFullRange,
+						raw->contract))
+					{
+						DebugLog::Log(
+							"NativePlanarEarly (file): rejected unsupported encoding %d (skipping early-upload shell)",
+							static_cast<int>(queuedFrame.state->videoFrameEncoding));
+					}
+					else
+					{
+						capture->nativePlanarEarly = true;
+						capture->rawRowBytes = rowBytes;
+						capture->rawBytes = frameBytes;
+						capture->rawEncoding = queuedFrame.state->videoFrameEncoding;
+						capture->captureEncoding = queuedFrame.state->videoFrameEncoding;
+						capture->rawFullRange = resolvedFullRange;
+						raw->completedQpc = queuedFrame.enqueueQpc;
+						capture->rawBt2020 = queuedFrame.state->colorspace == ColorSpace::BT_2020;
+						capture->rawBt601 = (queuedFrame.state->colorspace == ColorSpace::REC_601_525 ||
+							queuedFrame.state->colorspace == ColorSpace::REC_601_576 ||
+							queuedFrame.state->colorspace == ColorSpace::REC_601_625);
+						capture->earlyHandoff = std::make_shared<EarlyUploadHandoff>();
+						capture->earlyHeight = frameH;
+						capture->earlyUploadRows = uploadRows;
+						uploadJob.impl = implHold;
+						uploadJob.handoff = capture->earlyHandoff;
+						uploadJob.frame = std::move(heldFrame);
+						uploadJob.rowBytes = rowBytes;
+						uploadJob.height = uploadRows;
+						raw->extension = std::move(capture);
+						queuedFrame.converted = std::move(raw);
+					}
+				}
+			}
 
 			VpvQueuedFrameMeta meta;
 			meta.callbackQpc = callbackQpc;
@@ -362,6 +436,7 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 				ic.measuredRateHz = 0.0;
 				ic.overflowSuccessor = static_cast<int64_t>(resyncOverflowSeq);
 				RendererExtension::Ingress(ic);
+				SubmitBypassedIngressFrameAnalysis(impl, queued, meta, bill.m_videoConversionOverride);
 			}
 
 			bill.ObservePreviewEligibilityLocked("enqueue");

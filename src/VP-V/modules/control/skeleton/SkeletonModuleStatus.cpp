@@ -24,6 +24,8 @@ namespace Vpv
 			const bool noGrid = st.sceneNoGrid.load(std::memory_order_relaxed) != 0;   // the no-grid decision engages at once too
 			const uint64_t sceneRunMisses = st.sceneRunRebuilt.load(std::memory_order_relaxed) + st.sceneRunReduced.load(std::memory_order_relaxed);
 			const uint64_t provisionalCutWithdrawn = st.sceneProvisionalCutWithdrawn.load(std::memory_order_relaxed);
+			const uint64_t extSealMisses = b ? b->lane.ExternalSealMisses() : 0u;
+			const bool bundleChanged = b && b->epoch != st.shownBundleEpoch;
 			const bool liveDriven = st.entranceLiveDriven.load(std::memory_order_acquire);
 			const VpSkeleton::OverloadStep overloadStep = st.overload.State().step;
 			const bool overloadFillMoved = st.overload.FillLine() != st.shownOverloadFillLine;
@@ -34,10 +36,18 @@ namespace Vpv
 			const bool due = st.frames <= kEarlyRefreshFrames || st.frames % kRefreshEvery == 1 || st.waiting != st.shownWaiting ||
 				hasBundle != st.shownBundle || queueWired != st.shownQueueWired || queueKey != st.shownQueueKey || vetoCode != st.shownVetoOff ||
 				noGrid != st.shownNoGrid || sceneRunMisses != st.shownSceneRunMisses ||
-				provisionalCutWithdrawn != st.shownProvisionalCutWithdrawn || liveDriven != st.shownEntranceLiveDriven ||
+				provisionalCutWithdrawn != st.shownProvisionalCutWithdrawn || extSealMisses != st.shownExternalSealMisses ||
+				bundleChanged || liveDriven != st.shownEntranceLiveDriven ||
 				overloadStep != st.shownOverloadStep || overloadFillMoved || warmupRetireKey != st.shownWarmupRetireKey;
 			if (!due)
 				return;
+			st.shownExternalSealMisses = extSealMisses;
+			if (bundleChanged)
+			{
+				st.shownBundleEpoch = b->epoch;
+				st.shownDefStale = 0;
+				st.shownLightPending = 0;
+			}
 			st.shownWarmupRetireKey = warmupRetireKey;
 			st.shownVetoOff = vetoCode;
 			const std::string vetoOff(SceneVetoOffText(vetoCode));
@@ -54,6 +64,11 @@ namespace Vpv
 
 			std::vector<std::string> fb;
 			std::vector<std::string> full;
+			auto deltaSince = [](uint64_t cur, uint64_t& prev) {
+				const uint64_t d = (cur >= prev) ? (cur - prev) : cur;
+				prev = cur;
+				return d;
+			};
 			auto addDecision = [&fb](const FallbackCatalog::Decision& d) {
 				if (d.engaged)
 					fb.push_back(d.id + ": " + d.reason);
@@ -95,18 +110,31 @@ namespace Vpv
 				{
 					// Z3 (N#5): visible fallback whenever ahead P3 or P2 entries were overwritten or abandoned before publish.
 					const std::shared_ptr<P2LaneFeed> p2f = std::atomic_load(&st.p2Feed);
+					const uint64_t p2Epoch = p2f ? p2f->epoch : 0u;
+					if (p2Epoch != st.shownP2FeedEpoch)
+					{
+						st.shownP2FeedEpoch = p2Epoch;
+						st.shownP2Overwritten = 0;
+					}
 					const P2LaneFeed::Counters p2c = p2f ? p2f->Read() : P2LaneFeed::Counters();
+					const uint64_t dFeedOv = deltaSince(st.feed.overwritten, st.shownFeedOverwritten);
+					const uint64_t dFeedAb = deltaSince(st.feed.abandoned, st.shownFeedAbandoned);
+					const uint64_t dP2Ov = deltaSince(p2c.overwritten, st.shownP2Overwritten);
 					std::string aheadWhy;
-					if (st.feed.overwritten > 0)
-						aheadWhy += (aheadWhy.empty() ? "" : "; ") + std::to_string(st.feed.overwritten) + " ahead P3 field(s) overwritten before publish";
-					if (st.feed.abandoned > 0)
-						aheadWhy += (aheadWhy.empty() ? "" : "; ") + std::to_string(st.feed.abandoned) + " ahead P3 field(s) abandoned";
-					if (p2c.overwritten > 0)
-						aheadWhy += (aheadWhy.empty() ? "" : "; ") + std::to_string(p2c.overwritten) + " ahead P2 pair(s) overwritten before publish";
+					if (dFeedOv > 0)
+						aheadWhy += (aheadWhy.empty() ? "" : "; ") + std::to_string(dFeedOv) + " ahead P3 field(s) overwritten before publish (since last refresh)";
+					if (dFeedAb > 0)
+						aheadWhy += (aheadWhy.empty() ? "" : "; ") + std::to_string(dFeedAb) + " ahead P3 field(s) abandoned (since last refresh)";
+					if (dP2Ov > 0)
+						aheadWhy += (aheadWhy.empty() ? "" : "; ") + std::to_string(dP2Ov) + " ahead P2 pair(s) overwritten before publish (since last refresh)";
 					addDecision(FallbackCatalog::MotionFieldAhead(!aheadWhy.empty(), aheadWhy));
 				}
 				addDecision(FallbackCatalog::SkeletonSceneVeto(vetoOff));   // U7-accuracy Q5: the cut veto's reach, never silent
-				addDecision(FallbackCatalog::SkeletonSceneNoGrid(st.sceneNoGrid.load(std::memory_order_relaxed)));   // U7 v2 no-grid fallback
+				{
+					const uint64_t curNoGrid = st.sceneNoGrid.load(std::memory_order_relaxed);
+					const uint64_t dNoGrid = deltaSince(curNoGrid, st.shownSceneNoGridCount);
+					addDecision(FallbackCatalog::SkeletonSceneNoGrid(dNoGrid));   // U7 v2 no-grid fallback (cumulative in "Skeleton scene:")
+				}
 				// MV7 guard: a module that holds video memory is active but declared none of it: visible, never silent.
 				addDecision(FallbackCatalog::SkeletonVramUsers(VpSkeleton::UnpopulatedUserNames(VpSkeleton::VramUsers::Instance().Take().unpopulated)));
 			}
@@ -121,22 +149,28 @@ namespace Vpv
 				fb.push_back("skeleton_lane: " + st.cardNote + "; the tier plan assumes none");
 			// W21-1: a valid DV frame whose 12-bit plane could not be allocated used the 10-bit tap (the one reachable refusal; IsValid()
 			// implies the 12-bit law, DvTunnelTapLaw.h). Never silent.
-			const uint64_t dvRefused = VpFrameAnalysis::DvTapRefusals();
+			const uint64_t dvRefused = VpFrameAnalysis::DvTapRefusals();   // KEEP STICKY: exact contract tested by SkeletonDvTapLineTests
 			if (dvRefused != 0)
 				fb.push_back("skeleton_lane: analysis tap: 10-bit (DV 12-bit tap refused: " + std::to_string(dvRefused) +
 					" frame(s), no memory for the 12-bit plane)");
 			const uint64_t evicted = st.pendingEvicted.load(std::memory_order_relaxed);
-			const uint64_t lost = st.dropsLost.load(std::memory_order_relaxed);
-			if (evicted != 0)
-				fb.push_back("skeleton_lane: " + std::to_string(evicted) + " source frame(s) arrived before the lane graph or in another size and were not analysed");
+			const uint64_t dEvicted = deltaSince(evicted, st.shownPendingEvicted);
+			const uint64_t lost = st.dropsLost.load(std::memory_order_relaxed);   // KEEP STICKY: permanent data loss
+			if (dEvicted != 0)
+				fb.push_back("skeleton_lane: " + std::to_string(dEvicted) + " source frame(s) since last refresh (" +
+					std::to_string(evicted) + " total) arrived before the lane graph or in another size and were not analysed");
 			const uint64_t inferred = st.dropsInferred.load(std::memory_order_relaxed);
-			if (inferred != 0)
-				fb.push_back("skeleton_lane: " + std::to_string(inferred) + " dropped frame(s) were taken as consecutive sequences before the surviving frame (backlog flush)");
+			const uint64_t dInferred = deltaSince(inferred, st.shownDropsInferred);
+			if (dInferred != 0)
+				fb.push_back("skeleton_lane: " + std::to_string(dInferred) + " dropped frame(s) since last refresh (" +
+					std::to_string(inferred) + " total) were taken as consecutive sequences before the surviving frame (backlog flush)");
 			if (lost != 0)
 				fb.push_back("skeleton_lane: " + std::to_string(lost) + " queue drop(s) could not be reported to the lane");
-			const unsigned long long faults = Faults().load(std::memory_order_relaxed);
+			const unsigned long long faults = Faults().load(std::memory_order_relaxed);   // KEEP STICKY: callback exception
 			if (faults != 0)
 				fb.push_back("skeleton_fault: " + std::to_string(faults) + " skeleton callback exception(s) contained; analysis may be incomplete");
+			uint64_t curDefStale = 0;
+			uint64_t curLightPending = 0;
 
 			std::string line;
 			// 15c-c8: a raised lane says by whom on Ctrl+I ("analysis lane on (demand: LED drive) ..."), and the store raised with it too.
@@ -164,16 +198,22 @@ namespace Vpv
 					const bool gap = st.settings.gpuGap == GpuGapMode::AfterRender;
 					addDecision(FallbackCatalog::SkeletonGpuLive(!liveDriven));   // W23-4p (G6): released once Entrance drives RunDeferredLive
 					const AnalysisLane::DeferredReport defTotals = lane.DeferredTotals();
-					if (defTotals.failed > 0 || defTotals.stale > 0)
+					curDefStale = defTotals.stale;
+					const uint64_t dDefStale = deltaSince(curDefStale, st.shownDefStale);
+					if (defTotals.failed > 0 || dDefStale > 0)   // failed stays STICKY; stale releases once recovered
 						fb.push_back("skeleton_gpu_live: Entrance deferred live fill had " + std::to_string(defTotals.failed) +
-							" failure(s) and " + std::to_string(defTotals.stale) + " stale drop(s)");
+							" failure(s) and " + std::to_string(dDefStale) + " stale drop(s) since last refresh (" +
+							std::to_string(curDefStale) + " total stale)");
 					addDecision(FallbackCatalog::SkeletonGpuGapAhead(gap));
 					addDecision(FallbackCatalog::SkeletonGpuGapOff(!gap));
 					addDecision(FallbackCatalog::SkeletonTapSource(Vpv::TapSource::Status(st.tapCounters, TapRingStats(st.host))));
 					const bool chromaRingActive = st.settings.TapRingWanted() &&
 						st.chromaAheadActive.load(std::memory_order_acquire);
 					addDecision(FallbackCatalog::SkeletonGpuChroma(!chromaRingActive));   // SEAM-18: released when P13 chroma ahead is active
-					addDecision(FallbackCatalog::SkeletonGpuLightPending(b->lightPendingAsNone.load(std::memory_order_relaxed)));   // A2: visible until G6
+					curLightPending = b->lightPendingAsNone.load(std::memory_order_relaxed);
+					const uint64_t dLightPending = deltaSince(curLightPending, st.shownLightPending);
+					addDecision(FallbackCatalog::SkeletonGpuLightPending(dLightPending));   // A2: cumulative printed in `full` below
+					// Item 6: skeleton_gpu_failed stays STICKY until dispatcher recreate/release:
 					addDecision(FallbackCatalog::SkeletonGpuFailed(gd->Stats().failures, gd->LastError()));
 					// The governor's tier decision: a GPU product whose lane ring did not fit is made in the render only.
 					std::string shed;
@@ -365,6 +405,22 @@ namespace Vpv
 				" source frames tapped, " + std::to_string(st.dropsApplied) + " drops applied, " + std::to_string(st.gapsRun) +
 				" idle gaps run, " + std::to_string(st.gapsSkipped) + " skipped (frame period unknown), " + std::to_string(st.configures) +
 				" graph configure(s)");
+			if (evicted != 0 || inferred != 0 || curDefStale != 0 || curLightPending != 0)
+			{
+				std::string totalsLine = "Skeleton cumulative transient counts:";
+				bool first = true;
+				auto appendTotal = [&](const char* label, uint64_t value) {
+					if (value == 0)
+						return;
+					totalsLine += (first ? " " : ", ") + std::string(label) + " " + std::to_string(value);
+					first = false;
+				};
+				appendTotal("pending evicted", evicted);
+				appendTotal("drops inferred", inferred);
+				appendTotal("deferred live stale", curDefStale);
+				appendTotal("P12 light pending", curLightPending);
+				full.push_back(std::move(totalsLine));
+			}
 			for (const std::string& l : fb)
 				full.push_back(l);
 			std::string text;

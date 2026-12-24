@@ -293,12 +293,15 @@ namespace TdV2
 			{
 				if (retiredGpu_ && retiredGpu_->ownerGpu != gpu_->ownerGpu)
 				{
-					// Retain retiredGpu_ rather than dropping live handles without its owner pl_gpu;
-					// do not partially tear down gpu_ before returning.
-					vramShedFallbackEngaged_ = false;
-					hasMainHistorySeq_ = false;
-					lastMainHistorySeq_ = 0;
-					lastMainOutPlanes_ = 0;
+					// L1-2 (reconciled with Deep Sweep C-#2): Unmatched ownerGpu while retiredGpu_
+					// holds a different pl_gpu. Unbind host-side spare work and scratch extra (no
+					// pl_gpu call needed) so no dangling host callback survives, but DO NOT clear
+					// live metadata (vramShedFallbackEngaged_, hasMainHistorySeq_, lastMainHistorySeq_,
+					// lastMainOutPlanes_) or drop handles while gpu_ remains live; Release() (lines
+					// 394-396) and ForgetHistory() (lines 337-339) clear history tracking once the
+					// host actually releases or resets history.
+					gpu_->UnbindSpare();
+					gpu_->WithdrawScratchArenaExtra(this);
 					return;
 				}
 				gpu_->UnbindSpare();
@@ -348,7 +351,14 @@ namespace TdV2
 		ClearPublishedLiveSnapshots();
 		snapshotHostKey_ = nullptr;
 		if (!active_.load() && declaredHost_ == nullptr)
+		{
+			if (HasUnretiredGpu())
+			{
+				status_ = "temporal detail: GPU handles retained awaiting owner pl_gpu release";
+				PublishStatus();
+			}
 			return;
+		}
 		Withdraw();
 		const bool wasActive = active_.exchange(false);
 		mode_ = Mode::Off;
@@ -390,7 +400,10 @@ namespace TdV2
 		lastMainOutPlanes_ = 0;
 		snapshot_ = LiveTdProductSnapshot();
 		standIns_.Reset();
-		status_.clear();
+		if (HasUnretiredGpu())
+			status_ = "temporal detail: GPU handles retained awaiting owner pl_gpu release";
+		else
+			status_.clear();
 		PublishStatus();
 		if (wasActive)
 			TdProducts::RemoveRequestingHost();
@@ -411,6 +424,11 @@ namespace TdV2
 	bool TdHostConnection::HoldsGpuResources() const
 	{
 		return gpu_ && gpu_->HoldsAnyGpu();
+	}
+
+	bool TdHostConnection::HasUnretiredGpu() const noexcept
+	{
+		return (retiredGpu_ && retiredGpu_->HoldsAnyGpu()) || (gpu_ && gpu_->HoldsAnyGpu());
 	}
 
 	uint64_t TdHostConnection::AllocatedGpuBytes() const

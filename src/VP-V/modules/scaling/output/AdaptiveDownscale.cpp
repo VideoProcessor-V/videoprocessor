@@ -1444,7 +1444,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		const pl_hook_res unchanged = Unchanged(p);
 		struct FG { Module& m; ~FG() { m.ClearFreshExternal(); } } fg{ *this };
 		if (!p) return unchanged;
-		if (p->gpu && gpu && gpu != p->gpu) { ForgetGpuHandles(false); gpu = p->gpu; return unchanged; }
+		if (p->gpu && gpu && gpu != p->gpu) { ForgetGpuHandles(true); gpu = p->gpu; return unchanged; }
 		// The image is the destination rectangle's size; libplacebo may hand a
 		// larger pooled texture, and POST_KERNEL may not be resized.
 		const int w = std::abs(p->dst_rect.x1 - p->dst_rect.x0), h = std::abs(p->dst_rect.y1 - p->dst_rect.y0);

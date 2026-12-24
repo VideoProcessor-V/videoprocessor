@@ -792,8 +792,15 @@ namespace Vpv
 				const bool secondaryDraw = c.seq > 0 && st->lastAfterRenderSeq == static_cast<uint64_t>(c.seq);
 				if (c.seq > 0)
 					st->lastAfterRenderSeq = static_cast<uint64_t>(c.seq);
-				const bool runPostSubmitGap = !job || (job->rendered && !secondaryDraw);
+				const bool backlogDrain = job && job->backlogDrain;
+				const bool runPostSubmitGap = !job || (job->rendered && !secondaryDraw && !backlogDrain);
 				AfterRender(*st, c.seq, retireSourceFrame, false, 0u, runPostSubmitGap, secondaryDraw);
+				if (backlogDrain && job->rendered && !secondaryDraw)
+				{
+					st->lastPostSubmitGapSeq = static_cast<uint64_t>(c.seq);
+					st->lastPostSubmitGapMs = 0.0;
+					++st->gapsSkipped;
+				}
 			}
 			return false;   // observation only: never a take-over
 		}
@@ -905,10 +912,21 @@ namespace Vpv
 				const QueueShape preQueue = CurrentQueue(st.host);
 				const unsigned preRenderAhead = CappedRenderAhead(preQueue.renderAhead);
 				const unsigned preLaneLead = (std::min<unsigned>)(preQueue.laneLead, LaneLeadCap(preQueue.renderAhead));
-				const size_t targetTapSlots = wantGapAhead
-					? (std::min<size_t>)(Vpv::Skeleton::SkeletonGpuDispatcher::kMaxTapRing,
-						(std::max<size_t>)(Vpv::Skeleton::SkeletonGpuDispatcher::kTapRing, 3u + size_t(preRenderAhead) + size_t(preLaneLead)))
-					: Vpv::Skeleton::SkeletonGpuDispatcher::kTapRing;
+				// ProductGraph.cpp:389 lower bound for a non-singleton laned GpuCompute node (history >= 1, q = 1):
+				// ring = history + 1 + R + L + q (+ spanExtra + leadRead + K). Use shared ComputeRequiredTapSlots helper.
+				constexpr size_t kMinGpuHistory = 1;
+				constexpr size_t kMinGpuLaneQ = 1;
+				const size_t preMaxGpuRing = kMinGpuHistory + Vpv::Skeleton::SkeletonGpuDispatcher::kLiveTapMargin
+					+ size_t(preRenderAhead) + size_t(preLaneLead) + kMinGpuLaneQ;
+				const Vpv::Skeleton::SkeletonGpuDispatcher::TapSlotRequirement preTapReq =
+					Vpv::Skeleton::SkeletonGpuDispatcher::ComputeRequiredTapSlots(wantGapAhead, preMaxGpuRing);
+				if (preTapReq.exceedsMax)
+				{
+					// VPV-FALLBACK none: non-fatal tap-ring cap log; keeps GPU products active on valid queueSteadyPolicy=4/5/8 legs until owner raises kMaxTapRing
+					DebugLog::Log("Skeleton: pre-check required tap ring (%zu) exceeds kMaxTapRing (%zu); clamping to %zu (%s)",
+						preTapReq.raw, Vpv::Skeleton::SkeletonGpuDispatcher::kMaxTapRing, preTapReq.slots, Dimensions(dims).c_str());
+				}
+				const size_t targetTapSlots = preTapReq.slots;
 				const uint64_t needPriv = st.dispatcher->PrivateBytes(dims, wantGapAhead, targetTapSlots);
 				const uint64_t heldPriv = st.dispatcher->ActualPrivateBytes(dims);
 				const uint64_t privDelta = needPriv > heldPriv ? needPriv - heldPriv : 0u;
@@ -1052,7 +1070,8 @@ namespace Vpv
 			// MV7: the declared VRAM users (optical-flow engines, interpolator, camera model, BasicChroma's output, ...) moved: re-plan, but not
 			// more often than a moved period (a producer re-sizing its textures must not rebuild the graph every frame).
 			const uint64_t vramVersion = VpSkeleton::VramUsers::Instance().Version();
-			const bool vramMoved = b->configuredVramVersion != vramVersion && b->framesSinceConfigure >= kReconfigureMinFrames;
+			const bool vramMoved = b->configuredVramVersion != vramVersion
+				&& b->framesSinceConfigure >= kReconfigureMinFrames;
 			const uint64_t extVersion = externalVersion_.load(std::memory_order_acquire);
 			// external demand changed: re-plan at once (rare); the shortfall moved: re-plan, but at most once per kVramReplanMinGapFrames (CB-B-4)
 			const bool extMoved = b->configuredExtVersion != extVersion
@@ -1111,20 +1130,39 @@ namespace Vpv
 				tier.ownUsageBytes = ownHeld;
 				// CB-B-4: a user the last plan stepped down that still holds more than its grant is HELD at that level (VramUser::holdLevel):
 				// its held bytes count once inside the plan, not again as transient pressure that sheds it (or others) a second time.
+				// Recompute shortfall strictly from current declared.heldById (never stale st.vramShortfall) so a user that already
+				// obeyed a shed and freed its memory (h.second <= g->bytes) never injects phantom transient bytes that cascade-shed
+				// higher-priority Tier::T1 users (Temporal Detail, camera NVOF) on the replan.
 				uint64_t heldUsed = 0;
+				uint64_t liveUnheldShortfall = 0;
 				if (const std::shared_ptr<const VpSkeleton::GovernorPlan> prevPlan = b->lane.CurrentGovernorPlan())
-					for (VpSkeleton::VramUser& u : tier.otherUsers)
-						for (const std::pair<uint16_t, uint64_t>& h : declared.heldById)
-							if (h.first == u.id)
-								if (const VpSkeleton::UserGrant* g = prevPlan->Find(u.id))
-									if (g->reduced && g->bytes < h.second)
-									{
-										u.holdLevel = g->level;
-										u.heldBytes = h.second;
-										heldUsed += h.second - g->bytes;
-									}
-				tier.transientBytes = st.vramShortfall > heldUsed ? st.vramShortfall - heldUsed : 0u;
-				st.vramShortfallUsed = st.vramShortfall;
+				{
+					for (const std::pair<uint16_t, uint64_t>& h : declared.heldById)
+					{
+						const VpSkeleton::UserGrant* g = prevPlan->Find(h.first);
+						if (!g || g->bytes >= h.second)
+							continue;
+						bool heldInUser = false;
+						if (g->reduced)
+						{
+							for (VpSkeleton::VramUser& u : tier.otherUsers)
+							{
+								if (u.id == h.first)
+								{
+									u.holdLevel = g->level;
+									u.heldBytes = h.second;
+									heldUsed += h.second - g->bytes;
+									heldInUser = true;
+									break;
+								}
+							}
+						}
+						if (!heldInUser)
+							liveUnheldShortfall += h.second - g->bytes;
+					}
+				}
+				tier.transientBytes = liveUnheldShortfall;
+				st.vramShortfallUsed = heldUsed + liveUnheldShortfall;
 				st.vramReplan = false;
 				GraphSettings gs;
 				gs.dims = dims;
@@ -1172,10 +1210,21 @@ namespace Vpv
 					// W23-SK-H1 / W23-REG-M1: charge only the unallocated delta of private working memory at `dims`
 					// (budgeted for the upcoming tap ring depth `3 + R + L`), so upshifts, tap ring growth, and
 					// lazily allocated splitters are budgeted without double-counting held taps.
-					const size_t targetTapSlots = wiring.gapAhead
-						? (std::min<size_t>)(Vpv::Skeleton::SkeletonGpuDispatcher::kMaxTapRing,
-							(std::max<size_t>)(Vpv::Skeleton::SkeletonGpuDispatcher::kTapRing, 3u + size_t(queue.renderAhead) + size_t(queue.laneLead)))
-						: Vpv::Skeleton::SkeletonGpuDispatcher::kTapRing;
+					constexpr size_t kMinGpuHistory = 1;
+					constexpr size_t kMinGpuLaneQ = 1;
+					const unsigned cappedR = CappedRenderAhead(queue.renderAhead);
+					const unsigned cappedL = (std::min<unsigned>)(queue.laneLead, LaneLeadCap(queue.renderAhead));
+					const size_t cfgMaxGpuRing = kMinGpuHistory + Vpv::Skeleton::SkeletonGpuDispatcher::kLiveTapMargin
+						+ size_t(cappedR) + size_t(cappedL) + kMinGpuLaneQ;
+					const Vpv::Skeleton::SkeletonGpuDispatcher::TapSlotRequirement cfgTapReq =
+						Vpv::Skeleton::SkeletonGpuDispatcher::ComputeRequiredTapSlots(wiring.gapAhead, cfgMaxGpuRing);
+					if (cfgTapReq.exceedsMax)
+					{
+						// VPV-FALLBACK none: non-fatal tap-ring cap log; keeps GPU products active on valid queueSteadyPolicy=4/5/8 legs until owner raises kMaxTapRing
+						DebugLog::Log("Skeleton: configure required tap ring (%zu) exceeds kMaxTapRing (%zu); clamping to %zu (%s)",
+							cfgTapReq.raw, Vpv::Skeleton::SkeletonGpuDispatcher::kMaxTapRing, cfgTapReq.slots, Dimensions(dims).c_str());
+					}
+					const size_t targetTapSlots = cfgTapReq.slots;
 					const uint64_t needPriv = wiring.dispatcher->PrivateBytes(dims, wiring.gapAhead, targetTapSlots);
 					const uint64_t heldPriv = wiring.dispatcher->ActualPrivateBytes(dims);
 					const uint64_t privDelta = needPriv > heldPriv ? needPriv - heldPriv : 0u;
@@ -1195,6 +1244,7 @@ namespace Vpv
 				// while CarryCpuFrom snapshots published slots (restarted below if startWorkers_).
 				if (b->threads.Running())
 					b->threads.Stop();
+				b->lane.SetHost(st.host);
 				b->lane.SetExternalProducts(outside);
 				b->lane.Configure(st.settings.lane, b->registry, consumers, gs, card, tier, seq, false,
 					startWorkers_ ? (seq + 1u) : seq);
@@ -1299,13 +1349,31 @@ namespace Vpv
 					// No grant = GPU memo fills decline visibly (NoLedgerGrant), nothing is allocated outside the ledger.
 					bool memoGranted = false;
 					uint64_t memoBudget = 0;
+					const char* noGrantWhy = "no_governor_plan";
 					// GF-P2b MUST-4 (2): the CURRENT users plan (a kept lane state's users re-plan when the memo's need moved, else the state's).
 					if (const std::shared_ptr<const VpSkeleton::GovernorPlan> gp = b->lane.CurrentGovernorPlan())
+					{
 						if (const VpSkeleton::UserGrant* g = gp->Find(uint16_t(VpSkeleton::kUserSkeletonMemo)))
 						{
 							memoGranted = g->bytes > 0;
 							memoBudget = g->bytes;
+							if (!memoGranted)
+								noGrantWhy = g->shed ? "shed_zero_bytes" : "zero_bytes_grant";
 						}
+						else
+						{
+							noGrantWhy = "user_absent_from_plan";
+						}
+					}
+					if (!memoGranted)
+					{
+						// VPV-FALLBACK none: diagnostic detail for AcquireCause::NoLedgerGrant (already surfaced via FallbackCatalog)
+						DebugLog::Log("Skeleton: kUserSkeletonMemo ungranted (%s; dims=%s free=%lluMiB usage=%lluMiB)",
+							noGrantWhy,
+							Dimensions(dims).c_str(),
+							static_cast<unsigned long long>(card.FreeVram() >> 20),
+							static_cast<unsigned long long>(card.vramUsageBytes >> 20));
+					}
 					b->memo->SetGpuBudget(memoGranted, memoBudget);
 					// GF-P2b MUST-4 (3) / S10b: the ahead plan follows the grant, exactly as the no-lane path (PlanNoLaneGpu), so a memo that was
 					// planned without a lane never keeps that stale plan (NotPlannedAhead limits) once a lane binds and grants it.
@@ -1438,6 +1506,7 @@ namespace Vpv
 				}
 			}
 			st.renderBeginSeq = seqIn;   // the render-only clock starts here (after the deterministic wait and the seal, which are not render work)
+			st.lastRenderBeginSeq = seqIn;
 			st.renderBeginUs = nowUs_();
 			Refresh(st);
 		}
@@ -1510,8 +1579,32 @@ namespace Vpv
 			{
 				if (st.periodMs > 0.0)
 				{
-					b->lane.OnPostSubmitGap(nowUs_() + static_cast<uint64_t>(st.periodMs * 500.0));   // half the measured period
-					++st.gapsRun;
+					// Cap post-submit GPU gap against remaining frame-cycle slack after render + RenderBudget
+					// 1/10 reserve (SchedulerContract.h), and record actual wall-clock ms spent so
+					// OnAfterPresent's PostPresentSpare deducts it and never double-spends the same period.
+					const double renderUsedMs = (std::isfinite(st.timing.lastRenderOnlyMs) && st.timing.lastRenderOnlyMs > 0.0)
+						? st.timing.lastRenderOnlyMs
+						: 0.0;
+					const double marginMs = st.periodMs * 0.1;   // matches VpSkeleton::RenderBudget::BudgetMs (period / 10)
+					const double availSlackMs = (std::max)(0.0, st.periodMs - renderUsedMs - marginMs);
+					const double gapBudgetMs = (std::min)(st.periodMs * 0.5, availSlackMs);   // half-period cap matches RenderBudget unmeasured cap (SchedulerContract.h:56)
+					if (gapBudgetMs > 0.0)
+					{
+						const uint64_t beforeGapUs = nowUs_();
+						b->lane.OnPostSubmitGap(beforeGapUs + static_cast<uint64_t>(gapBudgetMs * 1000.0));
+						const uint64_t afterGapUs = nowUs_();
+						st.lastPostSubmitGapSeq = seq;
+						st.lastPostSubmitGapMs = (afterGapUs > beforeGapUs)
+							? static_cast<double>(afterGapUs - beforeGapUs) / 1000.0
+							: 0.0;
+						++st.gapsRun;
+					}
+					else
+					{
+						st.lastPostSubmitGapSeq = seq;
+						st.lastPostSubmitGapMs = 0.0;
+						++st.gapsSkipped;
+					}
 				}
 				else
 					++st.gapsSkipped;   // the frame period is not measured yet: no gap is promised

@@ -16,6 +16,7 @@
 #include <VP-V/core/SchedulerContract.h>
 #include <VP-V/modules/output/presentation/RenderAheadPolicy.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -37,6 +38,7 @@ namespace Vpv
 			double renderMs = 0.0;                          // the frame render ms (0 = not measured); option B: module clock, biased high
 			double captureRateHz = 0.0;                     // measured source rate (0 = use the Entrance-cached value, then nominal)
 			double nominalRateHz = 0.0;                     // the lane configured rate
+			double preSpentMs = 0.0;                        // same-frame render-thread gap ms already spent before AfterPresent (e.g. OnPostSubmitGap)
 		};
 
 		class SlotBudgetFeed
@@ -88,7 +90,10 @@ namespace Vpv
 				if (newSource || !budgetFed_)
 				{
 					// Until a render sample exists the budget is 0 (the slot reports NoBudget; the status says why) - never half a period of a guess.
-					budgetMs_ = budget_.Measured() ? budget_.BudgetMs(hz) : 0.0;
+					// Deduct any same-frame render-thread gap work (OnPostSubmitGap) already spent before AfterPresent so the two runners
+					// never promise the same milliseconds twice, while keeping RenderBudget EWMA purely render-only for OverloadArbiter.
+					const double preSpent = (std::isfinite(f.preSpentMs) && f.preSpentMs > 0.0) ? f.preSpentMs : 0.0;
+					budgetMs_ = budget_.Measured() ? (std::max)(0.0, budget_.BudgetMs(hz) - preSpent) : 0.0;
 					// Until a render sample exists the host keeps the budget it has (0 when nothing set one: the slot reports NoBudget as
 					// before); the feed writes only a measured budget, so it never zeroes one another owner of the host set.
 					// Condition (gate ruling 4): if RenderBudget::Reset is ever called on this feed it must also zero the host budget (SetBudget(0, 0)).
@@ -128,6 +133,8 @@ namespace Vpv
 				usedSeen_ = false;
 				usedEwmaMs_ = 0.0;
 				sharedMs_ = 0.0;
+				budgetMs_ = 0.0;
+				periodMs_ = 0.0;
 				lastFrameRenderMs_.store(0.0, std::memory_order_release);
 				if (presenter != nullptr)
 					presenter->spareSlotMs.store(0.0, std::memory_order_release);

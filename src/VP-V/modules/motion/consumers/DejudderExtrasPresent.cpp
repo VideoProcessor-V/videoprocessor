@@ -711,7 +711,7 @@ namespace Vpv
 					renderedParams.num_hooks = static_cast<int>(outputHooks.size());
 				}
 			}
-			if (cached && !dejudderExtras.dejudderRenderedWarp)
+			if (cached && !dejudderExtras.dejudderRenderedWarp && d3d11 && d3d11->gpu)
 				dejudderExtras.dejudderRenderedWarp = std::make_unique<DejudderRendered::Warp>(log, d3d11->gpu);
 			const float strength = dejudderEffectiveStrength;
 			const float black[] = { 0.0f, 0.0f, 0.0f };
@@ -995,7 +995,14 @@ namespace Vpv
 						}
 						Vpv::MotionHost::PopulateInterpolatorFastObjects(f.fastObjects, shift, motion, f.sourceSequence, foCropX, foCropY);
 						if (!frameInterpolator)
+						{
+							if (!d3d11 || !d3d11->gpu)
+							{
+								failure = "no GPU device";
+								break;
+							}
 							frameInterpolator = std::make_unique<Interpolator::FrameInterpolator>(log, d3d11->gpu);
+						}
 						frameInterpolator->SetGrain(activeSettings.interpolationGrain);
 						bool interpOk = false;
 						if (processedFrame)
@@ -1098,9 +1105,9 @@ namespace Vpv
 							static_cast<int>(std::lround(std::fabs(dejudderExtras.dejudderGeometry.targetCrop.x1 - dejudderExtras.dejudderGeometry.targetCrop.x0)));
 						const int h = cached ? cached->params.h :
 							static_cast<int>(std::lround(std::fabs(dejudderExtras.dejudderGeometry.targetCrop.y1 - dejudderExtras.dejudderGeometry.targetCrop.y0)));
-						if (!dejudderExtras.dejudderVectorField)
+						if (!dejudderExtras.dejudderVectorField && d3d11 && d3d11->gpu)
 							dejudderExtras.dejudderVectorField = std::make_unique<DejudderRendered::VectorField>(log, d3d11->gpu);
-						if (!dejudderExtras.dejudderVectorField->Run(warpField, warpTrust,
+						if (!dejudderExtras.dejudderVectorField || !dejudderExtras.dejudderVectorField->Run(warpField, warpTrust,
 							dejudder->GetSettings().minTrustedShare, shift - previousShift, *useGeo, w, h, vectors,
 							warpSub, &renderedWarpSettings, warpCamera, false, renderedWarpHomography, renderedWarpLabels, extraCameraWeight))
 							vectors = nullptr;
@@ -1179,6 +1186,11 @@ namespace Vpv
 						failure = "no backbuffer";
 						break;
 					}
+					if (!d3d11 || !d3d11->gpu)
+					{
+						failure = "no GPU device";
+						break;
+					}
 					struct pl_d3d11_wrap_params wrapParams{};
 					wrapParams.tex = static_cast<ID3D11Resource*>(backbuffer.p);
 					pl_tex fbo = pl_d3d11_wrap(d3d11->gpu, &wrapParams);
@@ -1193,13 +1205,17 @@ namespace Vpv
 					rendered = renderExtraLeaf(image, target);
 					if (rendered && startupHoldBlack) pl_frame_clear(d3d11->gpu, &target, black);   // h3-latch K3
 					pl_gpu_flush(d3d11->gpu);
+					if (rendered)
+					{
+						// X ends before capture/present so screenshot readback and FIFO back-pressure
+						// do not pollute the extra's GPU interval.
+						extraTiming.EndRender();
+						calls.CaptureRenderedOutputIfRequested(backbuffer.p, "VP-owned-DXGI", f.frameGeneration, f.sourceSequence, image);
+					}
 					pl_tex_destroy(d3d11->gpu, &fbo);
 					backbuffer.Release();
 					if (rendered)
 					{
-						// X ends before the present: a Present blocked by FIFO back-pressure
-						// would put the wait into the extra's GPU interval.
-						extraTiming.EndRender();
 						const int64_t presentStart = PerformanceCounterNow();
 						// Render-ahead: the holds before this extra are its interval.
 						submitted = SUCCEEDED(vpOwnedSwapchain->Present(syncInterval, 0));
@@ -1218,6 +1234,13 @@ namespace Vpv
 					pl_frame_clear(d3d11->gpu, &target, black);
 					rendered = renderExtraLeaf(image, target);
 					if (rendered && startupHoldBlack) pl_frame_clear(d3d11->gpu, &target, black);   // h3-latch K3
+					if (rendered)
+					{
+						// X ends before capture/present so screenshot readback and FIFO back-pressure
+						// do not pollute the extra's GPU interval.
+						extraTiming.EndRender();
+						calls.CaptureRenderedOutputIfRequested(nullptr, "libplacebo-owned", f.frameGeneration, f.sourceSequence, image);
+					}
 					// An acquired frame must be submitted: on a failed extra show A
 					// itself again, never a black or partial picture - with the
 					// sigma-delta's own search (A did not move: no extra's vectors).
@@ -1230,9 +1253,8 @@ namespace Vpv
 						fallbackTarget.planes[0].texture = frame.fbo;
 						pl_frame_clear(d3d11->gpu, &fallbackTarget, black);
 						pl_render_image(renderer, f.image, &fallbackTarget, &params);
+						extraTiming.EndRender();
 					}
-					// X ends before the present (FIFO back-pressure blocks in it, not GPU work).
-					extraTiming.EndRender();
 					const int64_t presentStart = PerformanceCounterNow();
 					submitted = pl_swapchain_submit_frame(swapchain);
 					if (submitted)
@@ -1371,7 +1393,7 @@ namespace Vpv
 					static_cast<int>(std::lround(std::fabs(dejudderExtras.dejudderGeometry.targetCrop.x1 - dejudderExtras.dejudderGeometry.targetCrop.x0)));
 				const int h = cached ? cached->params.h :
 					static_cast<int>(std::lround(std::fabs(dejudderExtras.dejudderGeometry.targetCrop.y1 - dejudderExtras.dejudderGeometry.targetCrop.y0)));
-				if (!dejudderExtras.dejudderNextVectorField)
+				if (!dejudderExtras.dejudderNextVectorField && d3d11 && d3d11->gpu)
 					dejudderExtras.dejudderNextVectorField = std::make_unique<DejudderRendered::VectorField>(log, d3d11->gpu);
 				pl_tex next = nullptr;
 				{
@@ -1387,7 +1409,8 @@ namespace Vpv
 				const float* const nextWarpHomography = (hasExtraCameraHomography && extraCameraWeight > 0.0f && extraCameraLabels)
 					? extraCameraHomography : nullptr;
 				const pl_tex nextWarpLabels = nextWarpHomography ? extraCameraLabels : nullptr;
-				if (dejudderExtras.dejudderNextVectorField->Run(warpField, warpTrust, dejudder->GetSettings().minTrustedShare, previousShift,
+				if (dejudderExtras.dejudderNextVectorField &&
+					dejudderExtras.dejudderNextVectorField->Run(warpField, warpTrust, dejudder->GetSettings().minTrustedShare, previousShift,
 						dejudderExtras.dejudderGeometry, w, h, next, warpSub, &renderedWarpSettings, warpCamera, true,
 						nextWarpHomography, nextWarpLabels, extraCameraWeight) && next)
 				{

@@ -211,6 +211,7 @@ namespace P1Gpu
 				// render frame and refuse the later Entrance offer of that seq to every P13 reader of the frame.
 				if (!Vpv::Capture::SourcePlanes::Find(req.host, req.seq))
 				{
+					out.retryableDecline = true;
 					out.declineReason = "p1_gpu: source luma not offered this frame";
 					return false;
 				}

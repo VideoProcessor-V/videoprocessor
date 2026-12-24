@@ -327,8 +327,41 @@ bool VpvHostAccess::RendererState::InvokeModuleCommand(
 			return true;
 		}
 	}
+	if (module && command && std::string(module) == "capture_scope_test")
+	{
+		if (!VpDiagnostics::IsTestHarnessProcess())
+		{
+			reply = TEXT("status=unavailable");
+			return false;
+		}
+		if (!counted)
+		{
+			reply = TEXT("status=no_impl");
+			return false;
+		}
+		const std::string cmd(command);
+		if (cmd == "anchor_only")
+		{
+			counted->captureAnchorOnly.store(true, std::memory_order_release);
+			reply = TEXT("status=ok");
+			return true;
+		}
+		if (cmd == "any_present")
+		{
+			counted->captureAnchorOnly.store(false, std::memory_order_release);
+			reply = TEXT("status=ok");
+			return true;
+		}
+		reply = TEXT("status=invalid");
+		return false;
+	}
 	if (module && command && std::string(module) == "repeat_reuse_test")
 	{
+		if (!VpDiagnostics::IsTestHarnessProcess())
+		{
+			reply = TEXT("status=unavailable");
+			return false;
+		}
 		const std::string cmd(command);
 		const std::string prefix = "inject_cadence_repeats ";
 		if (cmd.compare(0, prefix.size(), prefix) == 0)
@@ -441,8 +474,10 @@ bool VpvHostAccess::RendererState::GetLedDriveStatus(CString& status) const
 	status.Empty();
 	if (m_unattachedOriginalLock.load(std::memory_order_acquire))
 		return false;
+	// Intentionally allow attached OriginalPathway() to report m_dynamicDrive.StatusText() ("off" when detached,
+	// matching DynamicDriveHost.h:165 and GAP-04 in-instance round-trip contract); only unattachedOriginalLock returns false.
 	const std::shared_ptr<ImplState> impl = FindImplShared();
-	if (impl && (impl->unattachedOriginalLock.load(std::memory_order_acquire) || impl->pipelineSlots.OriginalPathway()))
+	if (impl && impl->unattachedOriginalLock.load(std::memory_order_acquire))
 		return false;
 	status = CString(m_dynamicDrive.StatusText().c_str());
 	return true;

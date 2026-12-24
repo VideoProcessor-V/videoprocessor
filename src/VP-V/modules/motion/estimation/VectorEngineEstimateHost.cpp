@@ -15,6 +15,8 @@
 #include <VP-V/modules/motion/consumers/DejudderHistory.h>
 #include <VP-V/modules/motion/estimation/global_model/link/GuidanceTimers.h>
 
+#include <limits>
+
 //
 // M2 P5a-5 (doc 52 section 3.1 item f): the vector engine's estimate - the plane uploads for estimation
 // (UploadDejudderPlanes, TakeNextPlanes), the matcher run (RunDejudderEstimate, the engine's Estimate) and the
@@ -73,7 +75,7 @@ bool VpvHostAccess::ImplFn::UploadDejudderPlanes(
 	const Vpv::Capture::PayloadExtension* const cap = Vpv::Capture::RawOf(payload);   // the raw capture frame's slot
 	if (cap && !cap->dvTunnelRaw && GpuRgbUnpack::Supports(cap->rawEncoding))
 	{
-		if (!l.raw || !l.rgb || cap->rawEncoding != l.rawEncoding || !self.d3d11)
+		if (!l.raw || !l.rgb || cap->rawEncoding != l.rawEncoding || !self.d3d11 || !self.d3d11->gpu)
 			return false;
 		if (!self.rgbUnpack)
 			self.rgbUnpack = std::make_unique<GpuRgbUnpack>(self.log, self.d3d11->gpu);
@@ -106,6 +108,14 @@ bool VpvHostAccess::ImplFn::UploadDejudderPlanes(
 		record(true, nullptr);
 		return true;
 	}
+	if (l.height <= 0 || l.chromaHeight <= 0 || l.rowBytes == 0)
+		return false;
+	const size_t totalRows = static_cast<size_t>(l.height) + static_cast<size_t>(l.chromaHeight);
+	if (totalRows > (std::numeric_limits<size_t>::max)() / l.rowBytes)
+		return false;
+	const size_t needBytes = l.rowBytes * totalRows;
+	if (payload.pixels.size() < needBytes)
+		return false;
 	struct pl_plane_data planes[2]{};
 	const BYTE* yPixels = payload.pixels.data();
 	const BYTE* uvPixels = yPixels + l.rowBytes * static_cast<size_t>(l.height);
@@ -125,6 +135,8 @@ bool VpvHostAccess::ImplFn::UploadDejudderPlanes(
 	planes[1].component_map[1] = PL_CHANNEL_CR;
 	planes[1].pixel_stride = sizeof(uint16_t) * 2;
 	planes[1].pixels = uvPixels;
+	if (!self.d3d11 || !self.d3d11->gpu)
+		return false;
 	pl_plane uploaded[2]{};
 	for (int plane = 0; plane < 2; ++plane)
 		if (!pl_upload_plane(self.d3d11->gpu, &uploaded[plane], &dst[plane], &planes[plane]))
@@ -240,6 +252,8 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 	const int estH = a.luma ? a.luma->params.h : 0;
 	if (!dejudder)
 	{
+		if (!d3d11 || !d3d11->gpu)
+			return false;
 		dejudder = std::make_unique<Dejudder::MotionWarp>(log, d3d11->gpu, wanted(Dejudder::Settings()));
 		++vectorEngine.WorkCounters().matcherCreates;
 		vectorEngine.NoteVramRelease(false);
@@ -449,8 +463,8 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 	if (pyramidException == nullptr)
 	{
 		if (ahead)
-			vectorEngine.OfferMatcherPlanes(aSequence, a.luma, a.chroma, a.fullRange);
-		vectorEngine.OfferMatcherPlanes(bSequence, b.luma, b.chroma, b.fullRange);
+			vectorEngine.OfferMatcherPlanes(aSequence, a.luma, a.chroma, a.fullRange, true);
+		vectorEngine.OfferMatcherPlanes(bSequence, b.luma, b.chroma, b.fullRange, ahead);
 	}
 	dejudder->SetPyramidSource(vectorEngine.MatcherPyramidSource(pyramidException));
 	dejudder->SetFieldSource(&vectorEstimate);   // SK-MV pass-through (TEMPORARY until P5c): Field/FrameTrust/SubField read the shared view

@@ -249,7 +249,8 @@ std::shared_ptr<const std::vector<uint8_t>> CarriedCpuCache::Find(ProductId id, 
         return std::shared_ptr<const std::vector<uint8_t>>();
     if (ind != nullptr) {
         const VpIndicator::Stamp cur = ind->StampOf(seq);
-        if (ind->HandedOver() || !VpIndicator::SameFor(it->second.honoured, cur, it->second.carryMask))
+        if (ind->HandedOver()
+            || !VpIndicator::SameOrStartupFullOnly(ind, seq, it->second.honoured, cur, it->second.carryMask))
             return std::shared_ptr<const std::vector<uint8_t>>();
     }
     return it->second.bytes;

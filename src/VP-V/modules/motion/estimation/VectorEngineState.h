@@ -249,6 +249,8 @@ namespace VpMotion
 		MotionAhead::ProducerRecovery motionProducerStartRetry;
 		unsigned long long motionAheadHits = 0, motionAheadMisses = 0;
 		std::atomic<unsigned long long> motionAheadP1Deferred{ 0 };
+		std::atomic<unsigned long long> motionAheadP1DeferredEpoch{ 0 };
+		std::atomic<unsigned long long> motionAheadP1DeferredLaneWait{ 0 };
 		std::atomic<uint64_t> motionAheadP1LastDeferredSeq{ 0 };
 		std::atomic<unsigned long long> motionAheadP1DeferStreak{ 0 };
 		std::atomic<unsigned long long> motionAheadP1DeferMaxStreak{ 0 };

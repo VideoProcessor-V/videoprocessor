@@ -640,7 +640,7 @@ vec4 hook()
     vec3 lin;
     vec3 outLin;
     bool usedLut = false;
-    if (apx_use_lut > 0.5) {
+    if (apx_use_lut > 0.5 && all(greaterThanEqual(textureSize(AP_LUT3D, 0), ivec3(33)))) {
         vec3 scaled = inRange * 32.0;
         ivec3 i0 = clamp(ivec3(floor(scaled)), ivec3(0), ivec3(31));
         vec4 c000 = texelFetch(AP_LUT3D, i0, 0);

@@ -176,10 +176,10 @@ if (q.x < size.x && q.y < size.y) {
 #ifdef OCCLUSION
                 occ_soft = bilerp_occ(lb);
 #endif
-                // M2: photometric confidence scaled by local reference contrast above 1/16 floor (2^-4; BTB/WTW unclamped),
+                // M2: photometric confidence scaled by symmetric local reference contrast above 1/16 floor (2^-4; BTB/WTW unclamped),
                 // matching PRESERVE_BODY's local HF energy scaling so sharp unoccluded edges stay smooth while flat occluders reject ghosting.
                 float d_photo = length(sa.rgb - sb.rgb);
-                float local_c = (phase >= 0.5) ? local_contrast_b(lb / plane_scale) : local_contrast_a(la / plane_scale);
+                float local_c = max(local_contrast_a(la / plane_scale), local_contrast_b(lb / plane_scale));
                 float sigma_p = max(0.0625, local_c);
                 float c_photo = exp(-(d_photo * d_photo) / (2.0 * sigma_p * sigma_p));
                 float wb_occ = phase * occ_soft;
@@ -272,7 +272,7 @@ bool sample_trusted_motion(vec2 lp, vec2 v_ref, out vec2 v)
     bool ownStill = dot(fOwn.xy, fOwn.xy) < 0.00390625;
     bool refMoving = dot(v_ref, v_ref) >= 4.0;
     if (ownStill && refMoving)
-        return true;
+        return false;
     vec2 g = lp / FIELD_PITCH - vec2(0.5);
     ivec2 g0 = ivec2(floor(g));
     vec2 t = g - vec2(g0);
@@ -314,7 +314,7 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
             vec2 v1;
             if (field_vector(lp - phase * v, v1)) {
                 float vl2 = dot(v, v);
-                if (!(vl2 >= 4.0 && dot(v1, v1) < 0.5 * vl2 && phase * length(v - v1) > 2.0))
+                if (!(vl2 >= 4.0 && (dot(v1, v1) < 0.00390625 || (dot(v1, v1) < 0.5 * vl2 && phase * length(v - v1) > 2.0))))
                     v = v1;
             }
             return true;
@@ -331,7 +331,7 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
         vec2 v1;
         if (sample_trusted_motion(lp - phase * v, v, v1)) {
             float vl2 = dot(v, v);
-            if (!(vl2 >= 4.0 && dot(v1, v1) < 0.5 * vl2 && phase * length(v - v1) > 2.0))
+            if (!(vl2 >= 4.0 && (dot(v1, v1) < 0.00390625 || (dot(v1, v1) < 0.5 * vl2 && phase * length(v - v1) > 2.0))))
                 v = v1;
         }
         return true;
@@ -377,8 +377,9 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
     {
         vec2 bestV = vec2(0.0);
         float bestErr = 1e30;
-        // 3/4 * P: tight rational margin just above exact square half-diagonal sqrt(2)/2 * P (~0.7071 * P).
-        float halfDiag = 0.75 * max(FIELD_PITCH.x, FIELD_PITCH.y);
+        // Pitch-normalized 3/4 cell radius: just above exact square half-diagonal sqrt(2)/2 (~0.7071),
+        // invariant to anisotropic field pitch (e.g. 32x16).
+        float halfDiagNorm = 0.75;
         for (int dy = -3; dy <= 3; ++dy) {
             for (int dx = -3; dx <= 3; ++dx) {
                 if (dx == 0 && dy == 0)
@@ -414,19 +415,38 @@ bool resolve_phase_vector(vec2 lp, out vec2 v)
                 if (dot(lp - srcCenter, fn.xy) <= 0.0)
                     continue;
                 vec2 sweptCenter = srcCenter + phase * fn.xy;
-                float err = length(sweptCenter - lp);
-                if (err <= halfDiag && err < bestErr) {
+                float err = length((sweptCenter - lp) / FIELD_PITCH);
+                if (err <= halfDiagNorm && err < bestErr) {
                     vec2 vCheck;
                     bool hasCheck = sample_trusted_motion(lp - phase * fn.xy, fn.xy, vCheck);
                     if (hasCheck && dot(vCheck, vCheck) >= 4.0) {
                         if (length(vCheck - fn.xy) <= max(2.0, 0.25 * sqrt(nLen2))) {
-                            bestErr = err;
-                            bestV = vCheck;
+                            bool dstOk = true;
+                            if (ownStillZero) {
+                                // A moving background traveling behind a static overlay arrives at a still/occluded
+                                // destination at t = 1; require a consistent moving destination before overwriting
+                                // an ownStillZero cell so static overlays never smear when motion travels toward them.
+                                vec2 vDst;
+                                bool hasDst = sample_trusted_motion(lp + (1.0 - phase) * fn.xy, fn.xy, vDst);
+                                dstOk = hasDst && dot(vDst, vDst) >= 4.0 &&
+                                        length(vDst - fn.xy) <= max(2.0, 0.25 * sqrt(nLen2));
+                            }
+                            if (dstOk) {
+                                bestErr = err;
+                                bestV = vCheck;
+                            }
                         }
-                    } else {
-                        // Pullback landed on StillZero or untrusted border: retain trusted moving neighbour.
-                        bestErr = err;
-                        bestV = fn.xy;
+                    } else if (!ownStillZero && !hasCheck) {
+                        // Untrusted cell whose pullback returned false: check whether the pullback cell is a
+                        // trusted StillZero cell (sample_trusted_motion returns false for both untrusted and
+                        // StillZero cells when refMoving is true) so we never overwrite a trusted still pullback.
+                        ivec2 backCell = clamp(ivec2(floor((lp - phase * fn.xy) / FIELD_PITCH)), ivec2(0), fsize - ivec2(1));
+                        vec4 fBack = texelFetch(field, backCell, 0);
+                        bool backTrustedStill = fBack.z >= 0.5 && dot(fBack.xy, fBack.xy) < 0.00390625;
+                        if (!backTrustedStill) {
+                            bestErr = err;
+                            bestV = fn.xy;
+                        }
                     }
                 }
             }
@@ -954,9 +974,9 @@ if (inside) {
 #ifdef OCCLUSION
                 occ_soft = bilerp_occ(lb);
 #endif
-                // Grain-invariant photometric soft occlusion on low bands (la vs lbv), scaled by local HF energy.
+                // Grain-invariant photometric soft occlusion on low bands (la vs lbv), scaled symmetrically by local HF energy.
                 float d_photo = length(la.rgb - lbv.rgb);
-                vec4 tg_ref = (phase >= 0.5) ? HF2_AT(src_b, LOW_B, pb) : HF2_AT(src_a, LOW_A, pa);
+                vec4 tg_ref = max(HF2_AT(src_a, LOW_A, pa), HF2_AT(src_b, LOW_B, pb));
                 float sigma_p = max(0.0625, sqrt(max(dot(tg_ref.rgb, vec3(1.0)), 0.0)));
                 float c_photo = exp(-(d_photo * d_photo) / (2.0 * sigma_p * sigma_p));
                 float wb_occ = phase * occ_soft;

@@ -1231,7 +1231,7 @@ namespace Gpu
 			    bandRing_[i].active.x1 == ar.x1 && bandRing_[i].active.y1 == ar.y1 &&
 			    bandRing_[i].compact == compactBands && bandRing_[i].norm16 == useNorm16Bands &&
 			    std::fabs(bandRing_[i].topSigma - effTop) <= 1e-6 &&
-			    std::fabs(bandRing_[i].inCodeScale - effRingInScale) <= 1e-6 &&
+			    std::fabs(bandRing_[i].inCodeScale - effRingInScale) <= 1e-4 &&
 			    bandRing_[i].inCodeAffine == effRingInAffine)
 			{
 				bandRing_[i].lruTick = ++bandRingTick_;
@@ -1263,7 +1263,7 @@ namespace Gpu
 			    s.active.x0 != ar.x0 || s.active.y0 != ar.y0 || s.active.x1 != ar.x1 || s.active.y1 != ar.y1 ||
 			    s.compact != compactBands || s.norm16 != useNorm16Bands ||
 			    std::fabs(s.topSigma - effTop) > 1e-6 ||
-			    std::fabs(s.inCodeScale - effRingInScale) > 1e-6 ||
+			    std::fabs(s.inCodeScale - effRingInScale) > 1e-4 ||
 			    s.inCodeAffine != effRingInAffine);
 			const bool recycledTex = (s.srcTex == srcTex && s.seq != seq);
 			if (shapeMismatch || recycledTex)

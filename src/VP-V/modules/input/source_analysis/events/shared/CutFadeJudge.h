@@ -224,8 +224,10 @@ struct EventSignals {
 uint32_t HistDistance(const SourceStats::Record& a, const SourceStats::Record& b);
 
 // Out-of-line in CutFadeJudge.cpp (VideoProcessor-Lib).
+// nonContiguousSpan: 0 for contiguous (seq-1, seq) pairs; > 0 (curSeq - prevSeq) when comparing across a frame drop
+// so ComputeOnce distinguishes genuinely different input pairs without suppressing duplicate detection.
 EventSignals ClassifyEvents(const SourceStats::Record& prev, const SourceStats::Record& cur, bool fullBetween,
-                            bool continuityBetween, AlignedPairCache* outCache = nullptr);
+                            bool continuityBetween, AlignedPairCache* outCache = nullptr, uint64_t nonContiguousSpan = 0);
 
 enum class Strength { None, Minor, Full };
 
@@ -290,6 +292,7 @@ private:
         PairScore score;
         bool scored = false;
         mutable bool hasPairEvents = false;
+        mutable uint64_t pairEventsPrevSeq = 0;
         mutable EventSignals pairEvents;
         CutVerdict verdict;
     };

@@ -11,6 +11,7 @@
 #include <VP-V/core/hub/CurrentFrame.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
+#include <DebugLog.h>
 
 #include <algorithm>
 #include <cmath>
@@ -311,7 +312,14 @@ namespace Vpv
 					}
 			// W23-SK-H2: size the tap ring from the backing lane-lead depth (at least kTapRing, capped at kMaxTapRing)
 			// so chunked P10 taps never evict an in-flight frame prematurely.
-			const size_t wantTaps = (std::min<size_t>)(kMaxTapRing, (std::max<size_t>)(kTapRing, 1u + maxGpuRing));
+			const TapSlotRequirement tapReq = ComputeRequiredTapSlots(/*gapAhead=*/true, maxGpuRing);
+			if (tapReq.exceedsMax)
+			{
+				// VPV-FALLBACK none: non-fatal tap-ring cap log; keeps GPU products active on valid queueSteadyPolicy=4/5/8 legs until owner raises kMaxTapRing
+				DebugLog::Log("SkeletonGpuDispatcher: required tap ring (%zu) exceeds kMaxTapRing (%zu); clamping to %zu",
+					tapReq.raw, kMaxTapRing, tapReq.slots);
+			}
+			const size_t wantTaps = tapReq.slots;
 			const bool sizeChanged = dims.width != m_dims.width || dims.height != m_dims.height;
 			if (!sizeChanged && key == m_graphKey && settingsGen == m_settingsGen && !m_products.empty() && allAllocated && m_taps.size() == wantTaps)
 			{
@@ -1579,6 +1587,58 @@ namespace Vpv
 			++m_counters.liveFills;
 			ps.cost.NoteFrameDone();
 			return true;
+		}
+
+		bool SkeletonGpuDispatcher::BlitRingToLive(VpSkeleton::ProductId id, int ringSlot, int liveIndex)
+		{
+			if (!Valid() || ringSlot < 0 || liveIndex < 0)
+				return Fail("invalid GPU ring-to-live blit arguments");
+			const auto it = m_products.find(id);
+			if (it == m_products.end() || !it->second.tex)
+				return Fail("the product has no textures for ring-to-live blit");
+			const VpLaneProducts::GpuProductTextures& tex = *it->second.tex;
+			const size_t terms = tex.TermCount();
+			if (terms == 0u || size_t(ringSlot) >= tex.RingBuffers() || size_t(liveIndex) >= tex.LiveBuffers())
+				return Fail("ring-to-live slot index out of range");
+			VpLaneProducts::IProductKernel* k = KernelOf(id);
+			for (size_t t = 0; t < terms; ++t)
+			{
+				const pl_tex src = tex.Ring(size_t(ringSlot), t);
+				const pl_tex dst = tex.Live(size_t(liveIndex), t);
+				if (!src || !dst || !src->params.blit_src || !dst->params.blit_dst ||
+					src->params.w != dst->params.w || src->params.h != dst->params.h ||
+					src->params.format != dst->params.format)
+				{
+					return Fail("ring-to-live slot could not be blitted (non-blittable or incompatible texture)");
+				}
+			}
+			for (size_t t = 0; t < terms; ++t)
+			{
+				const pl_tex src = tex.Ring(size_t(ringSlot), t);
+				const pl_tex dst = tex.Live(size_t(liveIndex), t);
+				pl_tex_blit_params bp{};
+				bp.src = src;
+				bp.dst = dst;
+				bp.src_rc = { 0, 0, 0, src->params.w, src->params.h, 1 };
+				bp.dst_rc = { 0, 0, 0, dst->params.w, dst->params.h, 1 };
+				bp.sample_mode = PL_TEX_SAMPLE_NEAREST;
+				pl_tex_blit(m_gpu, &bp);
+				if (k)
+					k->OnSlotBlitted(t, src, dst);
+			}
+			++m_counters.liveFills;
+			return true;
+		}
+
+		void SkeletonGpuDispatcher::OnJobCancelled(VpSkeleton::ProductId id, uint64_t seq)
+		{
+			if (id != VpSkeleton::kP10GrainSplit)
+				return;
+			for (Tap& t : m_taps)
+			{
+				if (t.used && t.seq == seq)
+					t.pinned = false;
+			}
 		}
 
 		GpuProductCost SkeletonGpuDispatcher::CostOf(VpSkeleton::ProductId id) const

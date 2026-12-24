@@ -74,6 +74,10 @@ class ILaneProducer {
 public:
     virtual ~ILaneProducer() {}
     virtual ProductId Product() const = 0;
+    // Optional pre-claim deferral check (before Claim / StartWriting): true = transient wait
+    // (e.g. P12 waiting for P12(N-1) to seal), so the runner returns WaitingInputs without
+    // claiming/abandoning the slot or advancing nextSeq.
+    virtual bool DeferBegin(uint64_t seq) const { (void)seq; return false; }
     // Once per job, after the claim, Writable and the input pins. False: cannot run this frame (the
     // runner abandons the job and counts it). Begin may follow an UNFINISHED job of the same producer
     // (a graph swap hands the producer to the next graph's runner, and the old runner's job is simply
@@ -133,6 +137,14 @@ public:
     // The in-render (live) form: the same shader, parameters and inputs, whole product at once.
     virtual bool DispatchLive(const Node& node, uint64_t seq, int liveIndex, const Header& hdr,
                               uint32_t missingInputs) = 0;
+    // Deferred GPU takeover (render thread, GPU-legal Entrance phase): true when this dispatcher
+    // implements BlitRingToLive so a partially-run chunked GPU lane job can finish its remaining
+    // chunks in-place and blit Ring(ringSlot) -> Live(liveIndex) instead of restarting from chunk 0.
+    virtual bool SupportsBlitRingToLive() const { return false; }
+    virtual bool BlitRingToLive(ProductId /*product*/, int /*ringSlot*/, int /*liveIndex*/) { return false; }
+    // Render thread notification when a chunked GPU lane job for (product, seq) is cancelled so
+    // any per-frame tap pin held across chunks is released cleanly.
+    virtual void OnJobCancelled(ProductId /*product*/, uint64_t /*seq*/) {}
 };
 
 // Asynchronous readback of a GPU product into system memory (host hook, render thread only): copy

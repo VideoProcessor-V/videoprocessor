@@ -332,6 +332,8 @@ namespace CalibrationLutHost
 		slopeFallbackLogged = false;
 		stageFailed = false;
 		stageLogged = false;
+		boundaryLoggedLut = nullptr;
+		boundaryLoggedSig = 0;
 	}
 
 	// ---- automatic calibration: patterns (docs/calibration/AUTO-CALIBRATION.md) -------------------

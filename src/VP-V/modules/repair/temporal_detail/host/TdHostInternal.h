@@ -217,6 +217,7 @@ namespace TdV2
 		Vpv::Skeleton::IExternalDemand* spareDemand = nullptr;
 		const void* spareHostKey = nullptr;
 		uint64_t sparePrecomputeRuns = 0;
+		std::string lastSliceDiag;
 
 		static constexpr size_t kCodeRingSlots = static_cast<size_t>(Gpu::TdV2GpuEngine::kBandRingSlots);
 		std::array<CodeRingSlot, kCodeRingSlots> codeRing{};
@@ -305,17 +306,53 @@ namespace TdV2
 		VpMotion::IVectorEngine* vectorEngine = nullptr;
 		uint64_t lastMotionEra = 0;
 		bool hasMotionEra = false;
+		std::array<uint64_t, kCodeRingSlots> lastScheduledColdSeqs{};
+		uint32_t lastScheduledColdCount = 0u;
+		std::array<uint64_t, kCodeRingSlots> prevScheduledColdSeqs{};
+		uint32_t prevScheduledColdCount = 0u;
+
+		void ClearScheduledColdSeqs()
+		{
+			lastScheduledColdSeqs.fill(Gpu::kInvalidBandRingSeq);
+			lastScheduledColdCount = 0u;
+			prevScheduledColdSeqs.fill(Gpu::kInvalidBandRingSeq);
+			prevScheduledColdCount = 0u;
+		}
+
+		void RotateScheduledColdSeqs()
+		{
+			prevScheduledColdSeqs = lastScheduledColdSeqs;
+			prevScheduledColdCount = lastScheduledColdCount;
+			lastScheduledColdSeqs.fill(Gpu::kInvalidBandRingSeq);
+			lastScheduledColdCount = 0u;
+		}
+
+		bool WasScheduledColdSeq(uint64_t seq) const
+		{
+			if (seq == Gpu::kInvalidBandRingSeq)
+				return false;
+			for (uint32_t i = 0; i < prevScheduledColdCount && i < static_cast<uint32_t>(prevScheduledColdSeqs.size()); ++i)
+			{
+				if (prevScheduledColdSeqs[i] == seq)
+					return true;
+			}
+			return false;
+		}
 
 		LiveGpuRuntime()
 			: arenaBackend(nullptr)
 			, arena(arenaBackend)
 			, sliceWork(VpSkeleton::kTdBlocks, 10u)
 		{
+			ClearScheduledColdSeqs();
 		}
 
 		void UnbindSpare()
 		{
 			sliceWork.ClearPendingWork();
+			ClearScheduledColdSeqs();
+			sparePrecomputeRuns = 0u;
+			lastSliceDiag.clear();
 			if (registeredSpare != nullptr)
 			{
 				registeredSpare->Slot().Unregister(&sliceWork);
@@ -350,6 +387,9 @@ namespace TdV2
 			}
 			wrappedFoMaskSrc = nullptr;
 			ClearLazyLcSeed();
+			ClearScheduledColdSeqs();
+			sparePrecomputeRuns = 0u;
+			lastSliceDiag.clear();
 			protectedCodeSeqs = { Gpu::kInvalidBandRingSeq, Gpu::kInvalidBandRingSeq, Gpu::kInvalidBandRingSeq };
 			for (CodeRingSlot& s : codeRing)
 			{
@@ -364,6 +404,8 @@ namespace TdV2
 				cs.seq = Gpu::kInvalidBandRingSeq;
 			}
 			sliceWork.ClearPendingWork();
+			ClearScheduledColdSeqs();
+			sparePrecomputeRuns = 0u;
 		}
 
 		static uint64_t EstimatedLumaBridgePersistentBytes(
@@ -724,6 +766,9 @@ namespace TdV2
 			lastYOutBpp = 0;
 			lastCOutBpp = 0;
 			ClearLazyLcSeed();
+			ClearScheduledColdSeqs();
+			sparePrecomputeRuns = 0u;
+			lastSliceDiag.clear();
 			protectedCodeSeqs = { Gpu::kInvalidBandRingSeq, Gpu::kInvalidBandRingSeq, Gpu::kInvalidBandRingSeq };
 			WithdrawScratchArenaExtra(vramOwner);
 		}

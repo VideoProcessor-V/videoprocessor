@@ -64,7 +64,9 @@ namespace VpDiagnostics
 			if (name.compare(0, std::char_traits<char>::length(prefix), prefix) == 0)
 				return true;
 		static const char* const kNames[] = { "VP_DISABLE_AVX2", "VP_D3D11_DEBUG", "VP_SPARSE_BOUNDARY_CROP",
-			"VP_REMEMBERED_EDGE_RETURN" };
+			"VP_REMEMBERED_EDGE_RETURN", "VP_SOURCE_ID_CONSENSUS", "VP_SOURCE_ID_EVIDENCE",
+			"VP_NVOF_TEMPORAL_HINTS", "VP_R6_ASYNC_EXTRAS", "VP_CAMERA_DUMP", "VP_MOTION_BENCH",
+			"VP_SID_DUMP_V4_DIR", "VP_SID_R4_DUMP_PATH" };
 		for (const char* exact : kNames)
 			if (name == exact)
 				return true;

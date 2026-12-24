@@ -12,6 +12,7 @@
 #include <VP-V/core/AheadCeiling.h>
 #include <VP-V/core/AnalysisLaneInternal.h>
 #include <VP-V/core/ComputeOnce.h>
+#include <VP-V/core/DelayBudget.h>
 #include <VP-V/core/Products.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/hub/ExtensionHub.h>
@@ -20,13 +21,20 @@
 #include <VP-V/modules/input/source_analysis/VpFrameAnalysis.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -304,17 +312,14 @@ namespace Vpv
 						if (host == nullptr || seq == 0 || Hub::ExtensionHub::Instance().OriginalPathway(host))
 							return false;
 						const std::shared_ptr<P1CpuState> self = weakSelf.lock();
-						if (!self || !self->HasSource(host, seq))
-							return false;
-						if (Skeleton::IExternalDemand* demand = static_cast<Skeleton::IExternalDemand*>(
-							Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId)))
-						{
-							if (demand->HasSourceFrame(host, seq))
-								return false;
-						}
-						return true;
+						// Only frames explicitly offered via OfferP1CpuSource may fill off-thread;
+						// once entered, fill.fill coordinates atomically with AnalysisLane via
+						// SlotSet::Claim / ReadPublishedBytes (and waits for in-flight Claimed/Writing
+						// slots), so a concurrent SourceFrameTap arrival never causes a false WrongThread
+						// P1 miss or duplicate U3 compute.
+						return self && self->HasSource(host, seq);
 					};
-					fill.fill = [weakSelf](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&,
+					fill.fill = [weakSelf](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo,
 						VpSkeleton::OwnerFillOutput& out) -> bool {
 						if (req.host != nullptr && Hub::ExtensionHub::Instance().OriginalPathway(req.host))
 						{
@@ -441,6 +446,68 @@ namespace Vpv
 										return true;
 									out.bytes.clear();
 								}
+								bool waitTimedOut = false;
+								if (slotSeq == req.seq &&
+									(w.state == VpSkeleton::SlotState::Claimed ||
+									 w.state == VpSkeleton::SlotState::Writing) &&
+									!memo.OnRenderThread())
+								{
+									// Off-render-thread caller (e.g. MotionAhead::Producer) raced with an AnalysisLane
+									// CPU worker that already claimed this frame's P1 slot: wait up to the contract
+									// processing allowance for the active writer to publish, then adopt its bytes
+									// with zero duplicate U3 compute and zero P1 miss.
+									// Announce the lane-slot wait on our Entry::Filling under SkeletonMemo::mutex_ so
+									// a worker holding SlotState::Claimed in LaneRunner::PrepareJob::adopt_ (CopyPublished)
+									// immediately breaks the AB-BA cycle and publishes the slot.
+									const auto laneWait = memo.EnterLaneWait(
+										VpSkeleton::kP1HalfLuma, req.seq, VpSkeleton::AcquireForm::Cpu);
+									const auto waitDeadline = std::chrono::steady_clock::now() +
+										std::chrono::microseconds(static_cast<int64_t>(DelayBudget::kProcessingAllowanceMs * 1000.0));
+									while (std::chrono::steady_clock::now() < waitDeadline)
+									{
+										if (lease.indicator != nullptr && lease.indicator->HandedOver())
+										{
+											out.bytes.clear();
+											out.lanePending = true;
+											out.declineReason = "p1_cpu: lane discontinuity handover";
+											return false;
+										}
+										const VpSkeleton::SlotWord wWait = set->WordFor(req.seq);
+										const uint64_t waitSeq = set->FrameOf(wWait);
+										if (waitSeq != req.seq)
+											break;
+										if (wWait.state == VpSkeleton::SlotState::Published ||
+											wWait.state == VpSkeleton::SlotState::Sealed ||
+											wWait.state == VpSkeleton::SlotState::Live ||
+											wWait.state == VpSkeleton::SlotState::LiveLaneOwned)
+										{
+											out.bytes.clear();
+											pr = VpSkeleton::ReadPublishedBytes(lease, VpSkeleton::kP1HalfLuma, req.seq, halfBytes,
+												[&out](const uint8_t* bytes, size_t n) {
+													out.bytes.assign(bytes, bytes + n);
+												});
+											if (lease.indicator != nullptr && lease.indicator->HandedOver())
+											{
+												out.bytes.clear();
+												out.lanePending = true;
+												out.declineReason = "p1_cpu: lane discontinuity handover";
+												return false;
+											}
+											if (pr == VpSkeleton::PublishedRead::Copied && out.bytes.size() == halfBytes)
+												return true;
+											out.bytes.clear();
+											break;
+										}
+										if (wWait.state != VpSkeleton::SlotState::Claimed &&
+											wWait.state != VpSkeleton::SlotState::Writing)
+										{
+											break;
+										}
+										SwitchToThread();
+									}
+									if (std::chrono::steady_clock::now() >= waitDeadline)
+										waitTimedOut = true;
+								}
 								if (slotSeq == req.seq &&
 									(w.state == VpSkeleton::SlotState::Claimed ||
 									 w.state == VpSkeleton::SlotState::Writing ||
@@ -448,12 +515,24 @@ namespace Vpv
 									 w.state == VpSkeleton::SlotState::RejectedLaneOwned))
 								{
 									out.lanePending = true;
-									out.declineReason = "p1_cpu: lane writing slot";
+									out.declineReason = waitTimedOut
+										? "p1_cpu: lane wait timed out"
+										: "p1_cpu: lane writing slot";
 									return false;
 								}
 								out.lanePending = true;
 								out.declineReason = "p1_cpu: lane slot recycled past frame";
 								return false;
+							}
+							else if (cr == VpSkeleton::ClaimResult::TooEarly || cr == VpSkeleton::ClaimResult::ReleasePending)
+							{
+								// C5-SKREDS MUST-1 / design s9.4 a (matching AnalysisLane::RunAheadNow): the frame is
+								// admitted by SkeletonMemo's ahead window but beyond the lane's current ring slots (no
+								// lane worker can claim it yet either). Fall through to fill SkeletonMemo's own spot
+								// (below) so MotionAhead::Producer receives P1 without skipping pairs, and both the lane
+								// worker (SetWorkerAdopt -> CopyPublished) and the render seal (SetPublishedLookup ->
+								// CopyPublished) adopt it later with zero duplicate U3 compute.
+								publishIntoSlot = false;
 							}
 							else if (cr != VpSkeleton::ClaimResult::Claimed)
 							{

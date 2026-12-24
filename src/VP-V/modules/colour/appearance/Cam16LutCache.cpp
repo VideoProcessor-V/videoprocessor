@@ -119,7 +119,7 @@ float ap_uncompress(float fl, float ra)
 {
     float d = ra - 0.1;
     float ad = min(abs(d), 400.0);
-    float p = ap_pow_pos(27.13 * ad / max(400.0 - ad, 1.0 / 32768.0), 1.0 / 0.42);
+    float p = ap_pow_pos(27.13 * ad / max(400.0 - ad, AP_UNCOMPRESS_DENOM_FLOOR), 1.0 / 0.42);
     float v = min(100.0 / max(fl, 1e-12) * p, 1e30);
     return d < 0.0 ? -v : v;
 }
@@ -509,7 +509,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		{
 			const double d = ra - 0.1;
 			const double ad = (std::min)(std::fabs(d), 400.0);
-			const double p = std::pow(27.13 * ad / (std::max)(400.0 - ad, 1.0 / 32768.0), 1.0 / 0.42);
+			const double p = std::pow(27.13 * ad / (std::max)(400.0 - ad, Cam16::kUncompressDenomFloor), 1.0 / 0.42);
 			const double v = (std::min)(100.0 / (std::max)(fl, 1e-12) * p, 1e30);
 			return d < 0.0 ? -v : v;
 		}
@@ -1721,8 +1721,12 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		d1.desc.access = PL_DESC_ACCESS_WRITEONLY;
 		d1.binding.object = m_bake;
 
-		static const std::string kPass1Header(kBakeHeaderGlsl);
-		static const std::string kPass2Header = std::string(kBakeHeaderGlsl) + std::string(kCertTetraHelperGlsl);
+		static const std::string kPass1Header = [] {
+			char buf[64]{};
+			std::snprintf(buf, sizeof(buf), "#define AP_UNCOMPRESS_DENOM_FLOOR (%.17g)\n", Cam16::kUncompressDenomFloor);
+			return std::string(buf) + std::string(kBakeHeaderGlsl);
+		}();
+		static const std::string kPass2Header = kPass1Header + std::string(kCertTetraHelperGlsl);
 
 		if (!DispatchBakePass(m_dispatch, "VideoProcessor CAM16 3D LUT bake", kPass1Header, kBakePass1Body, &d1, 1, vars, nvars))
 		{

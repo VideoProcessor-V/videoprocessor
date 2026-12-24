@@ -24,6 +24,7 @@ AnalysisLane::AnalysisLane(std::shared_ptr<VpIndicator::Indicator> indicator, st
 
 AnalysisLane::~AnalysisLane()
 {
+    VramUsers::Instance().SetGovernorAttached(this, false);
     VramUsers::Instance().ClearGovernorPlan(this);
 }
 
@@ -37,6 +38,7 @@ void AnalysisLane::ClearCarried()
 {
     if (carried_)
         carried_->Clear();
+    ClearSameSeqCpu();
 }
 
 void AnalysisLane::BindIndicator(const std::shared_ptr<VpIndicator::Indicator>& indicator)
@@ -57,6 +59,7 @@ void AnalysisLane::BindIndicator(const std::shared_ptr<VpIndicator::Indicator>& 
     ++indicatorRebinds_;
     if (carried_)
         carried_->Clear();
+    ClearSameSeqCpu();
     // The built graph, ring slots and runner belong to the previous Indicator's era: their stamps
     // can no longer match. The next OnRenderStart rebuilds them from the last Configure inputs
     // (RebuildOnRebind); until then the status says so (never a silent in-render fallback).
@@ -267,8 +270,8 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
                 return out;
             }
             const VpIndicator::CounterMask inMask = st->graph.nodes[size_t(inIdx)].reads;
-            if (!VpIndicator::SameFor(pv.honoured, expect, inMask)
-                || (sameFrame && !VpIndicator::SameFor(pv.honoured, runStamp, inMask))) {
+            if (!VpIndicator::SameOrStartupFullOnly(ind_, pins.seqs[k], pv.honoured, expect, inMask)
+                || (sameFrame && !VpIndicator::SameOrStartupFullOnly(ind_, seq, pv.honoured, runStamp, inMask))) {
                 pins.Unpin();
                 out.why = "an input stamp is stale";
                 return out;
@@ -564,24 +567,106 @@ bool AnalysisLane::ComputeCpuOwnerForm(ProductId id, uint64_t seq, uint8_t* dst,
             anyInputMissing = true;
         return p;
     };
+    const bool shedOptional = !optionalFillsAllowed_.load(std::memory_order_acquire) && IsOptionalFill(id);
     const ::ComputeOnce::FrameScope frameScope(static_cast<int64_t>(seq), "lane", static_cast<int64_t>(id));   // compute-once: the owner form's frame (req.seq)
+    if (!RegulatorDropped(id) && !shedOptional && FindSameSeqCpu(id, seq, st->generation, liveStamp, dst, n)) {
+        ownerFormSucceeded = true;
+        return true;
+    }
     const bool ok = RunCpuLive(*st, st->graph.nodes[size_t(idx)], seq, 0u, dst, n, wrappedInputOf,
                                /*allowPublishedInputs=*/false);
     if (ok)
         VPV_COMPUTE_ONCE_AT(("lane:" + std::to_string(int(id))).c_str(), seq, ::ComputeOnce::Variant(0));   // compute-once: the Acquire CPU owner form (recorded only when computed)
+    // Record ownerFormSucceeded BEFORE checking !isIndOk() so ~OwnerFormGuard() always records
+    // ownerFormDoneSeqs for a RunCpuLive that already executed (and fired U*/lane:*). PrepareJob
+    // abandons safely even when doneFresh is false, preventing duplicate U6 + lane:5 on handover/rebind.
+    ownerFormSucceeded = ok;
     if (!isIndOk())
         return false;
+    const VpIndicator::Stamp afterStamp = ind_ != nullptr ? ind_->StampOf(seq) : liveStamp;
+    const bool afterStampOk = (ind_ == nullptr)
+        || (isIndOk() && VpIndicator::SameFor(liveStamp, afterStamp, carryMask));
+    const bool shedOptionalAfter = !optionalFillsAllowed_.load(std::memory_order_acquire) && IsOptionalFill(id);
+    std::shared_ptr<const std::vector<uint8_t>> computedBytes;
+    if (ok && !anyInputMissing && !liveStamp.ancient && afterStampOk && !RegulatorDropped(id) && !shedOptionalAfter) {
+        computedBytes = std::make_shared<const std::vector<uint8_t>>(dst, dst + n);
+        PutSameSeqCpu(id, seq, st->generation, liveStamp, carryMask, computedBytes);
+    }
     bool storedInCarried = false;
-    if (ok && stampCacheable && !anyInputMissing) {
-        const VpIndicator::Stamp afterStamp = ind_->StampOf(seq);
-        if (isIndOk() && !RegulatorDropped(id) && !SlotBlocksCarriedWrite(set, seq)
-            && VpIndicator::SameFor(liveStamp, afterStamp, carryMask)) {
-            carried_->Put(id, seq, std::make_shared<const std::vector<uint8_t>>(dst, dst + n), liveStamp, carryMask);
-            storedInCarried = true;
+    if (ok && stampCacheable && !anyInputMissing && afterStampOk
+        && !RegulatorDropped(id) && !SlotBlocksCarriedWrite(set, seq)) {
+        carried_->Put(id, seq, computedBytes ? computedBytes : std::make_shared<const std::vector<uint8_t>>(dst, dst + n), liveStamp, carryMask);
+        storedInCarried = true;
+    }
+    return ok;
+}
+
+bool AnalysisLane::FindSameSeqCpu(ProductId id, uint64_t seq, uint64_t stateGen,
+                                  const VpIndicator::Stamp& curStamp, uint8_t* dst, size_t n) const
+{
+    if (dst == nullptr || n == 0u || stateGen == 0u)
+        return false;
+    std::shared_ptr<const std::vector<uint8_t>> hit;
+    {
+        std::lock_guard<std::mutex> lock(sameSeqCacheMutex_);
+        for (size_t i = 0; i < kSameSeqCacheCap; ++i) {
+            const SameSeqCpuEntry& e = sameSeqCache_[i];
+            if (e.bytes && e.id == id && e.seq == seq && e.stateGen == stateGen
+                && e.bytes->size() == n
+                && VpIndicator::SameFor(e.stamp, curStamp, e.mask)) {
+                hit = e.bytes;
+                break;
+            }
         }
     }
-    ownerFormSucceeded = storedInCarried;
-    return ok;
+    if (!hit)
+        return false;
+    std::copy_n(hit->data(), n, dst);
+    return true;
+}
+
+void AnalysisLane::PutSameSeqCpu(ProductId id, uint64_t seq, uint64_t stateGen,
+                                 const VpIndicator::Stamp& stamp, VpIndicator::CounterMask mask,
+                                 std::shared_ptr<const std::vector<uint8_t>> bytes)
+{
+    if (!bytes || stateGen == 0u)
+        return;
+    std::lock_guard<std::mutex> lock(sameSeqCacheMutex_);
+    for (size_t i = 0; i < kSameSeqCacheCap; ++i) {
+        SameSeqCpuEntry& e = sameSeqCache_[i];
+        if (e.bytes && e.id == id && e.seq == seq && e.stateGen == stateGen) {
+            e.stamp = stamp;
+            e.mask = mask;
+            e.bytes = std::move(bytes);
+            return;
+        }
+    }
+    SameSeqCpuEntry& slot = sameSeqCache_[sameSeqCacheHead_ % kSameSeqCacheCap];
+    sameSeqCacheHead_ = (sameSeqCacheHead_ + 1u) % kSameSeqCacheCap;
+    slot.id = id;
+    slot.seq = seq;
+    slot.stateGen = stateGen;
+    slot.stamp = stamp;
+    slot.mask = mask;
+    slot.bytes = std::move(bytes);
+}
+
+void AnalysisLane::EraseSameSeqCpu(ProductId id)
+{
+    std::lock_guard<std::mutex> lock(sameSeqCacheMutex_);
+    for (SameSeqCpuEntry& e : sameSeqCache_) {
+        if (e.bytes && e.id == id)
+            e = SameSeqCpuEntry{};
+    }
+}
+
+void AnalysisLane::ClearSameSeqCpu()
+{
+    std::lock_guard<std::mutex> lock(sameSeqCacheMutex_);
+    for (SameSeqCpuEntry& e : sameSeqCache_) {
+        e = SameSeqCpuEntry{};
+    }
+    sameSeqCacheHead_ = 0;
 }
 
 void AnalysisLane::SetOptionalFillProducts(std::vector<ProductId> ids)
@@ -594,9 +679,12 @@ void AnalysisLane::SetOptionalFillProducts(std::vector<ProductId> ids)
 void AnalysisLane::SetOptionalFillsAllowed(bool allowed)
 {
     const bool prev = optionalFillsAllowed_.exchange(allowed, std::memory_order_acq_rel);
-    if (!allowed && carried_) {
-        for (ProductId id : optionalFillIds_)
-            carried_->EraseProduct(id);
+    if (!allowed) {
+        for (ProductId id : optionalFillIds_) {
+            if (carried_)
+                carried_->EraseProduct(id);
+            EraseSameSeqCpu(id);
+        }
     }
     if (prev != allowed && renderState_)
         ApplyRegulator(*renderState_);
@@ -658,9 +746,11 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
         error_ = g.ErrorText();
         if (carried_)
             carried_->Clear();
+        ClearSameSeqCpu();
         stateGeneration_.fetch_add(1, std::memory_order_acq_rel);
         std::atomic_store(&state_, std::shared_ptr<LaneState>());
         renderState_.reset();
+        VramUsers::Instance().SetGovernorAttached(this, false);
         VramUsers::Instance().ClearGovernorPlan(this);
         return reasons;
     }
@@ -682,6 +772,7 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
     //   OnRenderStart, ahead claims and render-made marks of the old tables gone (the next ask makes the frame once again), the
     //   ring's frames carried over, nothing outside the lane told (no vector-validity or resync event). Counted (PlanMovedRebuilds)
     //   and shown on the lane status lines.
+    VramUsers::Instance().SetGovernorAttached(this, true, host_);
     bool planMoved = false;
     if (!forceCleanNoCarry_ && reasons == 0 && cur) {
         VramGovernor probe = governor_;
@@ -699,7 +790,7 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
                 up->plan = probed.governor;
                 std::atomic_store(&usersPlan_, std::shared_ptr<const UsersPlan>(up));
                 usersReplans_.fetch_add(1, std::memory_order_relaxed);
-                VramUsers::Instance().SetGovernorPlan(this, CurrentGovernorPlan());
+                VramUsers::Instance().SetGovernorPlan(this, CurrentGovernorPlan(), host_);
             }
         }
     }
@@ -724,9 +815,11 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
         error_ = st->capsMismatch;
         if (carried_)
             carried_->Clear();
+        ClearSameSeqCpu();
         stateGeneration_.fetch_add(1, std::memory_order_acq_rel);
         std::atomic_store(&state_, std::shared_ptr<LaneState>());
         renderState_.reset();
+        VramUsers::Instance().SetGovernorAttached(this, false);
         VramUsers::Instance().ClearGovernorPlan(this);
         return reasons;
     }
@@ -789,10 +882,20 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
     } else if (carried_) {
         carried_->Clear();
     }
+    ClearSameSeqCpu();
+    // Preserve stamped (seq, honoured) workerBegan / ownerFormDone history across any same-dims,
+    // same-era rebuild (not forced clean): real content/settings/kFull invalidations still trigger
+    // recomputation via the preserved honoured stamp, while non-content graph rebuilds never duplicate.
+    if (!forceCleanNoCarry_ && cur && cur->runner && st->runner
+        && cur->indicator == st->indicator
+        && cur->graph.settings.dims.width == st->graph.settings.dims.width
+        && cur->graph.settings.dims.height == st->graph.settings.dims.height) {
+        st->runner->CarryHistoryFrom(*cur->runner);
+    }
     st->runner->SetAsyncCpuWorkers(workersRunning_.load(std::memory_order_acquire) != 0);
     NotifyNewest(*st);
     std::atomic_store(&state_, st);
-    VramUsers::Instance().SetGovernorPlan(this, CurrentGovernorPlan());
+    VramUsers::Instance().SetGovernorPlan(this, CurrentGovernorPlan(), host_);
     if (cur) {   // drain frames stored in the old ring during the swap while st->runner is paused
         st->ring->CopyFrom(*cur->ring);
         NotifyNewest(*st);
@@ -812,6 +915,7 @@ uint32_t AnalysisLane::RebuildCleanWithoutCarry(const LaneSettings& s, const Reg
 {
     if (carried_)
         carried_->Clear();
+    ClearSameSeqCpu();
     if (const std::shared_ptr<LaneState> cur = std::atomic_load(&state_))
         cur->leaseBlocked.store(true, std::memory_order_release);
     const VramGovernor savedGovernor = governor_;

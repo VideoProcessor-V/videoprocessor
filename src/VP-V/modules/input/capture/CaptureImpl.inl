@@ -13,6 +13,13 @@
 #include <VP-V/modules/input/capture/CaptureRouteFacts.h>
 #include <VP-V/modules/input/capture/CaptureRoutes.h>
 
+void VpvDrainEarlyUploadWorker(const VpvHostAccess::ImplState* target) noexcept;
+bool VpvEnqueueEarlyUploadOpen(
+	VpvHostAccess::ImplState& self,
+	ID3D11Device* device,
+	pl_gpu gpu,
+	int slots) noexcept;
+
 // Item f (P10-2): the live capture switches, from the applied VP-V settings.
 // Settings thread (Initialize / live apply); release stores read by conversion & render threads.
 void VpvHostAccess::ImplState::CaptureApplySettings()
@@ -84,9 +91,16 @@ void VpvHostAccess::ImplState::CaptureReleaseGpu()
 	rebaseWarmup.Stop();
 	motionWarmup.Stop();   // fix soak-shader: cancel + non-blocking retire to bounded reaper (job uses private device + private cache)
 	contrastRecoveryWarmup.Stop();   // L2 Stage B: cancel + non-blocking retire to bounded reaper
+	// Drain any in-flight async EarlyUpload::Open / Upload jobs BEFORE closing earlyUpload
+	// or destroying d3d11 so the worker never touches a released device or re-opens after Close.
+	earlyOpenAllowed.store(false, std::memory_order_release);
+	VpvDrainEarlyUploadWorker(this);
+	earlyOpenPending.store(false, std::memory_order_release);
+	earlyOpenFailedAsync.store(false, std::memory_order_release);
+	earlyOpenSyncFallbackNeeded.store(false, std::memory_order_release);
 	if (!d3d11)
 	{
-		if (earlyUpload && earlyUpload->IsOpen())
+		if (earlyUpload)
 			earlyUpload->Close();
 		VpvCloseEarlyUploadVram(*this);
 		return;
@@ -462,10 +476,25 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 	VpvHostAccess::ImplState& self,
 	size_t frameBytes)
 {
+	// Existing IN-C3 throttle / idle-release window (derived from CaptureImpl.inl:546, Rule 1).
+	static constexpr unsigned long long kEarlyPoolFullWindowMs = 10000ull;
+	auto resetPoolFull = [&self]() {
+		self.earlyPoolFullShown = 0;
+		self.earlyPoolFullAtMs = 0;
+		self.earlyPoolFullLastSeen = 0;
+		self.earlyPoolFullLastIncMs = 0;
+		self.SyncFallback(FallbackCatalog::EarlyUploadPoolFull(0));
+	};
+
 	const bool requested =
 		!self.pipelineSlots.OriginalPathway() && self.EarlyRequested() && self.d3d11;
 	if (!requested)
 	{
+		self.earlyOpenAllowed.store(false, std::memory_order_release);
+		VpvDrainEarlyUploadWorker(&self);
+		self.earlyOpenPending.store(false, std::memory_order_release);
+		self.earlyOpenFailedAsync.store(false, std::memory_order_release);
+		self.earlyOpenSyncFallbackNeeded.store(false, std::memory_order_release);
 		if (self.earlyUpload->IsOpen())
 		{
 			self.earlyUpload->Close();
@@ -477,6 +506,10 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 				static_cast<unsigned long long>(self.earlyLate),
 				static_cast<unsigned long long>(self.earlyWaited));
 		}
+		else
+		{
+			self.earlyUpload->Close();
+		}
 		VpvCloseEarlyUploadVram(self);
 		self.earlyUpload->ResetEmergencyLatch();
 		self.earlyOpenFailed = false;
@@ -486,10 +519,25 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 		self.SyncFallback(FallbackCatalog::EarlyUploadReaderDetach(0));
 		self.earlyRenderUploads = FallbackCatalog::EarlyUploadRenderUploads();
 		self.SyncFallback(self.earlyRenderUploads.last);
-		self.earlyPoolFullShown = 0;
-		self.earlyPoolFullAtMs = 0;
-		self.SyncFallback(FallbackCatalog::EarlyUploadPoolFull(0));
+		resetPoolFull();
 		return;
+	}
+
+	if (self.earlyOpenSyncFallbackNeeded.exchange(false, std::memory_order_acq_rel))
+	{
+		if (self.earlyOpenFailedAsync.load(std::memory_order_acquire))
+			self.earlyOpenFailed = true;
+		if (self.earlyUpload->IsOpen())
+		{
+			resetPoolFull();
+			self.SyncFallback(FallbackCatalog::EarlyUpload(true, true, std::string()));
+		}
+		else if (self.earlyOpenFailed)
+			self.SyncFallback(FallbackCatalog::EarlyUpload(true, false, self.earlyUpload->LastError()));
+	}
+	else if (self.earlyOpenFailedAsync.load(std::memory_order_acquire))
+	{
+		self.earlyOpenFailed = true;
 	}
 
 	self.SyncFallback(self.earlyRenderUploads.Current(GetTickCount64()));
@@ -497,25 +545,22 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 	{
 		VpSkeleton::VramUsers::Instance().Release(&self, VpSkeleton::kUserEarlyUpload);
 		self.earlyGuardBlocked.store(true, std::memory_order_release);
-		self.earlyPoolFullShown = 0;
-		self.earlyPoolFullAtMs = 0;
-		self.SyncFallback(FallbackCatalog::EarlyUploadPoolFull(0));
+		resetPoolFull();
 		self.SyncFallback(FallbackCatalog::EarlyUploadReaderDetach(0));
 		self.SyncFallback(FallbackCatalog::EarlyUpload(true, false, self.earlyUpload->EmergencyLatchReason()));
 		return;
 	}
 	// IN-C3: Stats::noFreeSlot is cumulative since the early upload opened (EarlyUpload::Open resets it).
-	// The reason text carries the count: published at once on the first engage, then when the count changed and
-	// at least 10 s passed since the last publish (the heading is not re-logged on every frame).
-	const unsigned long long noSlot = self.earlyUpload->IsOpen() ? self.earlyUpload->GetStats().noFreeSlot : 0;
+	// Published at once on the first engage, throttled to kEarlyPoolFullWindowMs while incrementing, and
+	// released after kEarlyPoolFullWindowMs of zero new increments (64-bit safe, restart-safe).
+	const unsigned long long noSlot = self.earlyUpload->IsOpen() ? self.earlyUpload->GetStats().noFreeSlot : 0ull;
 	const unsigned long long nowMs = GetTickCount64();
-	if (noSlot == 0 || self.earlyPoolFullShown == 0 ||
-		(noSlot != self.earlyPoolFullShown && nowMs - self.earlyPoolFullAtMs >= 10000))
-	{
-		self.earlyPoolFullShown = noSlot;
-		self.earlyPoolFullAtMs = nowMs;
-		self.SyncFallback(FallbackCatalog::EarlyUploadPoolFull(noSlot));
-	}
+	const Vpv::Capture::EarlyPoolFullLatchResult poolLatch = Vpv::Capture::UpdateEarlyPoolFullLatch(
+		noSlot, nowMs, kEarlyPoolFullWindowMs,
+		self.earlyPoolFullLastSeen, self.earlyPoolFullLastIncMs,
+		self.earlyPoolFullShown, self.earlyPoolFullAtMs);
+	if (poolLatch.emit)
+		self.SyncFallback(FallbackCatalog::EarlyUploadPoolFull(poolLatch.publishedCount));
 	// IN-A-09: reader-detach timeouts of the open pool (the counter restarts with the pool, so a closed pool releases).
 	self.SyncFallback(FallbackCatalog::EarlyUploadReaderDetach(
 		self.earlyUpload->IsOpen() ? self.earlyUpload->GetStats().readerDetachTimeouts : 0));
@@ -537,9 +582,7 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 				self.earlyUpload->TripEmergencyShutdown(why);
 				VpvCloseEarlyUploadVram(self);
 				self.earlyGuardBlocked.store(true, std::memory_order_release);
-				self.earlyPoolFullShown = 0;
-				self.earlyPoolFullAtMs = 0;
-				self.SyncFallback(FallbackCatalog::EarlyUploadPoolFull(0));
+				resetPoolFull();
 				self.SyncFallback(FallbackCatalog::EarlyUploadReaderDetach(0));
 				DebugLog::Log("Early upload: %s; switching to the render upload for the rest of this session", why.c_str());
 				self.SyncFallback(FallbackCatalog::EarlyUpload(true, false, why));
@@ -587,13 +630,25 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 	self.earlyGuardBlocked.store(!decision.early, std::memory_order_release);
 	if (!decision.early)
 	{
+		self.earlyOpenAllowed.store(false, std::memory_order_release);
+		VpvDrainEarlyUploadWorker(&self);
+		self.earlyOpenPending.store(false, std::memory_order_release);
+		self.earlyUpload->Close();
 		const std::string why = decision.FallbackReason();
 		if (!why.empty())
 			self.SyncFallback(FallbackCatalog::EarlyUpload(true, false, why));
 		return;
 	}
+	if (self.earlyOpenPending.load(std::memory_order_acquire))
+		return;
+	self.earlyOpenAllowed.store(true, std::memory_order_release);
+	// Run D3D11CreateDevice (~70-100 ms) off the render thread on the persistent early-upload worker
+	// so neither Frame 1 nor Frame 2 suffers a cold render-thread stall on any capture format.
+	if (VpvEnqueueEarlyUploadOpen(self, self.d3d11->device, self.d3d11->gpu, slots))
+		return;
 	if (self.earlyUpload->Open(self.d3d11->device, self.d3d11->gpu, slots))
 	{
+		resetPoolFull();
 		VpvSyncEarlyUploadVram(self);
 		DebugLog::Log(
 			"Early upload: on (%d slots, up to %zu MB; frames uploaded as they arrive on a second device)",

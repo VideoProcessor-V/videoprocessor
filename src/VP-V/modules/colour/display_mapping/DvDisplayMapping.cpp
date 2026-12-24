@@ -647,6 +647,23 @@ namespace DvTrimSelection
 						mix(s.params.saturation[k], e8.params.saturation[k], e2.params.saturation[k]);
 						mix(s.params.hueDegrees[k], e8.params.hueDegrees[k], e2.params.hueDegrees[k]);
 					}
+					// Clamp blended fields back to exact decoded 12-bit / 8-bit protocol bounds.
+					s.params.base.slope = DolbyVisionTrims::Clamp(s.params.base.slope, 0.5, 1.5);
+					s.params.base.offset = DolbyVisionTrims::Clamp(s.params.base.offset, -0.5, 0.5);
+					s.params.base.power = DolbyVisionTrims::Clamp(s.params.base.power, 0.5, 1.5);
+					s.params.base.chromaWeight = DolbyVisionTrims::Clamp(s.params.base.chromaWeight, -0.5, 0.5);
+					s.params.base.saturationGain = DolbyVisionTrims::Clamp(s.params.base.saturationGain, 0.5, 1.5);
+					s.params.midContrast = DolbyVisionTrims::Clamp(s.params.midContrast, -0.5, 0.5);
+					s.params.clipTrim = DolbyVisionTrims::Clamp(s.params.clipTrim, -0.5, 0.5);
+					constexpr double kSatMin = 1.0 - kSatVectorRange;
+					constexpr double kSatMax = 1.0 + (127.0 / 128.0) * kSatVectorRange;
+					constexpr double kHueMin = -kHueVectorDegrees;
+					constexpr double kHueMax = (127.0 / 128.0) * kHueVectorDegrees;
+					for (int k = 0; k < kHues; ++k)
+					{
+						s.params.saturation[k] = DolbyVisionTrims::Clamp(s.params.saturation[k], kSatMin, kSatMax);
+						s.params.hueDegrees[k] = DolbyVisionTrims::Clamp(s.params.hueDegrees[k], kHueMin, kHueMax);
+					}
 					if (s.targetMaxNits > 0.0 && e8.targetMaxNits > 0.0 && e2.targetMaxNits > 0.0)
 					{
 						const double sPq = DolbyVisionTrims::PqFromNits(s.targetMaxNits);

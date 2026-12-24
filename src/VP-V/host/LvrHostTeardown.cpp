@@ -122,6 +122,7 @@ void VpvHostAccess::RendererState::ReleasePreviewAheadFrames() noexcept
 	for (auto& qf : m_sourceAheadFrames)
 		qf.frame.SourceBufferRelease();
 	m_sourceAheadFrames.clear();
+	m_pendingBypassedAnalysis.Release();
 }
 
 VpvHostAccess::RendererState::~RendererState()

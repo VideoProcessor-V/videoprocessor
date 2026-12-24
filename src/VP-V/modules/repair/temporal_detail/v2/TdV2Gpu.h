@@ -946,7 +946,8 @@ namespace Gpu
 
 		// Owner 2026-12-09 TD Pre-Compute Contract (Step 2 / Stage 4): read-only check whether a decoded frame's
 		// (seq, srcTex, sourceBits, w, h, active, compact, norm16) band split is already warm in bandRing_.
-		bool HasWarmBandRingFrame(uint64_t seq, pl_tex srcTex, int sourceBits = 0, const ActiveRect& active = ActiveRect{}) const
+		bool HasWarmBandRingFrame(uint64_t seq, pl_tex srcTex, int sourceBits = 0, const ActiveRect& active = ActiveRect{},
+			double inCodeScale = 1.0, bool inCodeAffine = true) const
 		{
 			if (!cfg_.IsEnabled() || srcTex == nullptr || seq == kInvalidBandRingSeq)
 				return false;
@@ -967,12 +968,15 @@ namespace Gpu
 			const bool compact = Detail::UseCompactHalfLow(cfg_);
 			const bool wantNorm16 = compact && ShouldUseNorm16BandsForBits(cfg_, effBits);
 			const double effTopSigma = ClampHBandTopSigma(cfg_.hBandTopSigma);
+			const double effScale = (std::isfinite(inCodeScale) && inCodeScale > 1e-6) ? inCodeScale : 1.0;
 			for (int i = 0; i < kBandRingSlots; ++i)
 			{
 				const BandRingSlot& s = bandRing_[i];
 				if (s.valid && s.srcTex == srcTex && s.seq == seq &&
 				    s.w == w && s.h == h && s.sourceBits == effBits &&
 				    s.compact == compact && s.norm16 == wantNorm16 &&
+				    std::fabs(s.inCodeScale - effScale) <= 1e-4 &&
+				    s.inCodeAffine == inCodeAffine &&
 				    std::fabs(s.topSigma - effTopSigma) <= 1e-6 &&
 				    (active.Empty() || (s.active.x0 == ar.x0 && s.active.y0 == ar.y0 &&
 				                        s.active.x1 == ar.x1 && s.active.y1 == ar.y1)))

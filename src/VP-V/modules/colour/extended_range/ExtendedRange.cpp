@@ -275,7 +275,7 @@ vec3 er_remainder_at(vec2 q)
 bvec4 er_f = notEqual(floatBitsToUint(color) & 0x7f800000u, uvec4(0x7f800000u));
 color = vec4(er_f.x ? color.r : 0.0, er_f.y ? color.g : 0.0, er_f.z ? color.b : 0.0, er_f.w ? color.a : 0.0);
 vec3 er_rem = er_remainder_at(gl_FragCoord.xy);
-if (er_premul > 0.5 && color.a > 1e-6) er_rem *= color.a;
+if (er_premul > 0.5) er_rem *= max(color.a, 0.0);
 else if (er_premul < -0.5 && color.a > 1e-6) er_rem /= color.a;
 color.rgb += er_rem;
 )GLSL";
@@ -319,7 +319,8 @@ vec3 er_lut_pick3(int i, vec3 v0, vec3 v1, vec3 v2)
 }
 vec3 er_lut_at(vec3 i)
 {
-    return texelFetch(er_lut, ivec3(i + 0.5), 0).rgb;
+    ivec3 lutMax = max(ivec3(0), textureSize(er_lut, 0) - ivec3(1));
+    return texelFetch(er_lut, clamp(ivec3(i + 0.5), ivec3(0), lutMax), 0).rgb;
 }
 vec3 er_lut_mix(vec3 a, vec3 b, float t)
 {
@@ -522,7 +523,7 @@ er_vs = vec4(er_sanitize_finite(er_vs.rgb), er_sanitize_finite1(er_vs.a));
 vec3 er_v = (er_scaled_premul > 0.5 && er_vs.a > 1e-6) ? (er_vs.rgb / er_vs.a) : er_vs.rgb;
 vec3 er_c = clamp(er_v, 0.0, 1.0);
 vec3 er_d = er_lut_extrapolate_delta(er_c, er_v - er_c);
-color.rgb += (er_out_premul > 0.5 && color.a > 1e-6) ? (er_d * color.a) : er_d;
+color.rgb += (er_out_premul > 0.5) ? (er_d * max(color.a, 0.0)) : er_d;
 )GLSL";
 
 		// Audit 2026-10-16: the late restore after libplacebo's gamut
@@ -534,10 +535,11 @@ color = vec4(er_sanitize_finite(color.rgb), er_sanitize_finite1(color.a));
 vec3 er_r = er_remainder_at(gl_FragCoord.xy);
 if (any(notEqual(er_r, vec3(0.0)))) {
     if (er_scaled_premul > 0.5 && color.a > 1e-6) er_r /= color.a;
-    float er_a = (er_out_premul > 0.5 && color.a > 1e-6) ? color.a : 1.0;
-    vec3 er_base_l = er_to_linear(color.rgb / er_a, er_out_kind, er_out_param);
+    float er_div_a = (er_out_premul > 0.5 && color.a > 1e-6) ? color.a : 1.0;
+    float er_out_a = (er_out_premul > 0.5) ? max(color.a, 0.0) : 1.0;
+    vec3 er_base_l = er_to_linear(color.rgb / er_div_a, er_out_kind, er_out_param);
     vec3 er_l = max(er_base_l + er_matrix * max(er_r, vec3(0.0)), vec3(0.0)) + min(er_matrix * min(er_r, vec3(0.0)), vec3(0.0));
-    color.rgb = er_from_linear(er_l, er_out_kind, er_out_param) * er_a;
+    color.rgb = er_from_linear(er_l, er_out_kind, er_out_param) * er_out_a;
 }
 )GLSL";
 

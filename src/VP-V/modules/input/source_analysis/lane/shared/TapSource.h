@@ -90,6 +90,7 @@ namespace Vpv
 			{
 				for (auto& c : counts) c.store(0, std::memory_order_relaxed);
 				last.store(0, std::memory_order_relaxed);
+				current.store(0, std::memory_order_relaxed);
 			}
 			void Count(Cause cause)
 			{
@@ -97,6 +98,7 @@ namespace Vpv
 				if (i >= static_cast<uint32_t>(Cause::Count))
 					return;
 				counts[i].fetch_add(1, std::memory_order_relaxed);
+				current.store(i, std::memory_order_relaxed);
 				if (cause != Cause::None)
 					last.store(i, std::memory_order_relaxed);
 			}
@@ -113,10 +115,12 @@ namespace Vpv
 				return n;
 			}
 			Cause Last() const { return static_cast<Cause>(last.load(std::memory_order_relaxed)); }
+			Cause Current() const { return static_cast<Cause>(current.load(std::memory_order_relaxed)); }
 
 		private:
 			std::atomic<uint64_t> counts[static_cast<uint32_t>(Cause::Count)];
 			std::atomic<uint32_t> last;
+			std::atomic<uint32_t> current;
 		};
 
 		// The one-line text for the dump / status: "gpu 12, cpu 3 (last: upload pending)" plus every non-zero cause.
@@ -146,11 +150,13 @@ namespace Vpv
 			return s;
 		}
 
-		// The status text of the tap source: the per-cause line plus the ring's refusals (empty: nothing to show).
+		// The FallbackCatalog status text of the tap source: engaged while the latest frame is falling back to CPU or the
+		// ring has refusals; released (empty) once the GPU tap source recovers cleanly (cumulative counts remain visible in
+		// Describe(c) in SkeletonModuleStatus / Ctrl+Alt+D).
 		inline std::string Status(const Counters& c, const Capture::SourceRing::Stats& r)
 		{
 			const std::string ring = DescribeRing(r);
-			if (c.Fallbacks() == 0 && ring.empty())
+			if (c.Current() == Cause::None && ring.empty())
 				return std::string();
 			return Describe(c) + (ring.empty() ? std::string() : "; " + ring);
 		}

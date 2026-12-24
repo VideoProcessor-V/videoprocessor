@@ -81,8 +81,46 @@ void LaneRunner::CancelRemainingInFlight()
             st.counters.cancelled.fetch_add(1, std::memory_order_relaxed);
         }
         st.phase.store(Phase::Abandoning, std::memory_order_release);
-        st.activeSeq.store(~uint64_t(0), std::memory_order_release);
         AbandonJobLocked(st, &droppedSrc);
+    }
+}
+
+void LaneRunner::CarryHistoryFrom(const LaneRunner& prev)
+{
+    if (this == &prev)
+        return;
+    for (State& dst : states_) {
+        if (!dst.node || dst.node->backend != Backend::Cpu)
+            continue;
+        const State* srcPtr = prev.StateOf(dst.node->id);
+        if (!srcPtr || !srcPtr->node || srcPtr->node->backend != Backend::Cpu)
+            continue;
+        std::vector<State::OwnerFormDone> doneSnap;
+        std::vector<State::WorkerBegan> beganSnap;
+        {
+            std::lock_guard<std::mutex> prevLock(const_cast<std::mutex&>(srcPtr->cpuChunkMutex));
+            doneSnap.reserve(srcPtr->ownerFormDoneCount);
+            for (size_t i = 0; i < srcPtr->ownerFormDoneCount; ++i) {
+                const size_t idx = (srcPtr->ownerFormDoneHead + State::kOwnerFormDoneCap - srcPtr->ownerFormDoneCount + i)
+                                   % State::kOwnerFormDoneCap;
+                if (srcPtr->ownerFormDoneSeqs[idx].valid)
+                    doneSnap.push_back(srcPtr->ownerFormDoneSeqs[idx]);
+            }
+            beganSnap.reserve(srcPtr->workerBeganCount);
+            for (size_t i = 0; i < srcPtr->workerBeganCount; ++i) {
+                const size_t idx = (srcPtr->workerBeganHead + State::kOwnerFormDoneCap - srcPtr->workerBeganCount + i)
+                                   % State::kOwnerFormDoneCap;
+                if (srcPtr->workerBeganSeqs[idx].valid)
+                    beganSnap.push_back(srcPtr->workerBeganSeqs[idx]);
+            }
+        }
+        if (doneSnap.empty() && beganSnap.empty())
+            continue;
+        std::lock_guard<std::mutex> dstLock(dst.cpuChunkMutex);
+        for (const State::OwnerFormDone& d : doneSnap)
+            RecordOwnerFormDoneLocked(dst, d.seq, d.honoured, d.mask);
+        for (const State::WorkerBegan& b : beganSnap)
+            RecordWorkerBeganLocked(dst, b.seq, b.honoured);
     }
 }
 
@@ -96,6 +134,7 @@ LaneRunner::OwnerFormClaim LaneRunner::BeginOwnerFormOrTakeOver(ProductId id, ui
     State& st = *sp;
     SourceFrameView droppedSrc;   // declared BEFORE lock: destroyed AFTER cpuChunkMutex is unlocked
     std::lock_guard<std::mutex> lock(st.cpuChunkMutex);
+    const VpIndicator::CounterMask contentReads = st.node->reads & ~VpIndicator::Bit(VpIndicator::kGraph);
     const Phase p = st.phase.load(std::memory_order_acquire);
     if ((p == Phase::Running || p == Phase::Completing) && st.seq == seq) {
         bool stampFresh = true;
@@ -103,7 +142,8 @@ LaneRunner::OwnerFormClaim LaneRunner::BeginOwnerFormOrTakeOver(ProductId id, ui
             const VpIndicator::Stamp cur = indicator_->StampOf(seq);
             if (indicator_->HandedOver())
                 return OwnerFormClaim::InFlightFailed;
-            stampFresh = VpIndicator::SameFor(st.set->LaneHeader(st.ticket).honoured, cur, st.node->reads);
+            stampFresh = VpIndicator::SameOrStartupFullOnly(
+                indicator_, seq, st.set->LaneHeader(st.ticket).honoured, cur, contentReads);
         }
         if (!stampFresh) {
             if (p == Phase::Running) {
@@ -111,16 +151,31 @@ LaneRunner::OwnerFormClaim LaneRunner::BeginOwnerFormOrTakeOver(ProductId id, ui
                 st.counters.cancelled.fetch_add(1, std::memory_order_relaxed);
             }
             st.phase.store(Phase::Abandoning, std::memory_order_release);
-            st.activeSeq.store(~uint64_t(0), std::memory_order_release);
             AbandonJobLocked(st, &droppedSrc);
             st.ownerFormActiveSeqs.push_back(seq);
             return OwnerFormClaim::Proceed;
         }
+        const bool alreadyBegan = st.began;
         const StepOutcome res = TakeOverLocked(st, &droppedSrc);
         if (res == StepOutcome::Published)
             return OwnerFormClaim::TookOverPublished;
+        if (alreadyBegan)
+            return OwnerFormClaim::InFlightFailed;       // TakeOver ended non-Published after Begin() already ran on seq (same stamp)
         st.ownerFormActiveSeqs.push_back(seq);
         return OwnerFormClaim::Proceed;
+    }
+    VpIndicator::Stamp beganStamp;
+    if (FindWorkerBeganLocked(st, seq, &beganStamp)) {
+        bool sameStamp = true;
+        if (indicator_ != nullptr) {
+            const VpIndicator::Stamp cur = indicator_->StampOf(seq);
+            if (indicator_->HandedOver())
+                return OwnerFormClaim::InFlightFailed;
+            sameStamp = !beganStamp.ancient
+                && VpIndicator::SameOrStartupFullOnly(indicator_, seq, beganStamp, cur, contentReads);
+        }
+        if (sameStamp)
+            return OwnerFormClaim::TookOverPublished;    // Worker already ran Begin() on seq for this stamp: read published slot if present, else decline without duplicate RunCpuLive
     }
     st.ownerFormActiveSeqs.push_back(seq);
     return OwnerFormClaim::Proceed;
@@ -160,6 +215,59 @@ bool LaneRunner::TakeOverCpuInFlight(ProductId id, uint64_t seq)
     return res != StepOutcome::WaitingDevice;
 }
 
+LaneRunner::GpuTakeOver LaneRunner::TakeOverGpuDeferred(ProductId id, uint64_t seq, IGpuDispatcher* dispatcher, int liveIndex)
+{
+    State* sp = StateOf(id);
+    if (!sp || !sp->producer || !sp->node || sp->node->backend != Backend::GpuCompute ||
+        dispatcher == nullptr || !dispatcher->SupportsBlitRingToLive() || liveIndex < 0)
+    {
+        return GpuTakeOver::NotInFlight;
+    }
+    State& st = *sp;
+    const Phase p = st.phase.load(std::memory_order_acquire);
+    if ((p != Phase::Running && p != Phase::Completing) || st.seq != seq)
+        return GpuTakeOver::NotInFlight;
+    bool finished = (p == Phase::Completing);
+    if (p == Phase::Running)
+    {
+        const uint64_t t0 = Now();
+        const ComputeOnce::FrameScope frameScope(static_cast<int64_t>(st.job.seq), "lane", static_cast<int64_t>(st.node->id));
+        ChunkResult r = ChunkResult::More;
+        while (r == ChunkResult::More)
+            r = st.producer->RunChunk(st.job, 0u);
+        const uint64_t t1 = Now();
+        const uint64_t dt = t1 > t0 ? t1 - t0 : uint64_t(0);
+        st.costUs += dt;
+        st.counters.laneUs.fetch_add(dt, std::memory_order_relaxed);
+        if (r == ChunkResult::Done)
+        {
+            finished = true;
+        }
+        else
+        {
+            st.counters.chunkFailures.fetch_add(1, std::memory_order_relaxed);
+            st.producer->Cancel(st.job);
+        }
+    }
+    const bool blitted = finished && dispatcher->BlitRingToLive(id, st.job.ringSlot, liveIndex);
+    if (finished && !blitted)
+        st.producer->Cancel(st.job);   // T1 Hunk 5: close generic Cancel asymmetry if BlitRingToLive fails
+    st.suppressAbandonedCount = blitted;   // T5 #1d: sticky across WaitingDevice retries
+    st.phase.store(Phase::Abandoning, std::memory_order_release);
+    // T8 SW3-01: keep AbandonJobLocked (:677) as the single owner of clearing st.activeSeq,
+    // strictly after st.set->Abandon confirms completion (never clear activeSeq on WaitingDevice).
+    const StepOutcome abandonOutcome = AbandonJobLocked(st, nullptr);
+    if (blitted)
+    {
+        if (st.node->orderedChain)   // T5 #1b: advance orderedChain immediately after successful blit
+            st.chain.Published(st.seq);
+        st.counters.latePublishes.fetch_add(1, std::memory_order_relaxed);
+        return GpuTakeOver::Completed;
+    }
+    (void)abandonOutcome;   // T5 #1a/#1c: WaitingDevice stays in Phase::Abandoning with activeSeq intact
+    return GpuTakeOver::Failed;
+}
+
 StepOutcome LaneRunner::Step(ProductId id, uint32_t budgetUs, bool completeOnDone)
 {
     State* sp = StateOf(id);
@@ -179,7 +287,6 @@ StepOutcome LaneRunner::Step(ProductId id, uint32_t budgetUs, bool completeOnDon
                 st.producer->Cancel(st.job);
                 st.counters.cancelled.fetch_add(1, std::memory_order_relaxed);
                 st.phase.store(Phase::Abandoning, std::memory_order_release);
-                st.activeSeq.store(~uint64_t(0), std::memory_order_release);
             } else if (p == Phase::Claimed) {
                 st.phase.store(Phase::Abandoning, std::memory_order_release);
             }
@@ -193,7 +300,6 @@ StepOutcome LaneRunner::Step(ProductId id, uint32_t budgetUs, bool completeOnDon
                 st.producer->Cancel(st.job);
                 st.counters.cancelled.fetch_add(1, std::memory_order_relaxed);
                 st.phase.store(Phase::Abandoning, std::memory_order_release);
-                st.activeSeq.store(~uint64_t(0), std::memory_order_release);
             } else if (p == Phase::Claimed) {
                 st.phase.store(Phase::Abandoning, std::memory_order_release);
             }
@@ -260,6 +366,36 @@ void LaneRunner::RecordOwnerFormDoneLocked(State& st, uint64_t seq,
         ++st.ownerFormDoneCount;
 }
 
+bool LaneRunner::FindWorkerBeganLocked(const State& st, uint64_t seq, VpIndicator::Stamp* outHonoured)
+{
+    for (size_t i = 0; i < st.workerBeganCount; ++i) {
+        if (st.workerBeganSeqs[i].valid && st.workerBeganSeqs[i].seq == seq) {
+            if (outHonoured)
+                *outHonoured = st.workerBeganSeqs[i].honoured;
+            return true;
+        }
+    }
+    return false;
+}
+
+void LaneRunner::RecordWorkerBeganLocked(State& st, uint64_t seq, const VpIndicator::Stamp& honoured)
+{
+    State::WorkerBegan e;
+    e.seq = seq;
+    e.honoured = honoured;
+    e.valid = true;
+    for (size_t i = 0; i < st.workerBeganCount; ++i) {
+        if (st.workerBeganSeqs[i].valid && st.workerBeganSeqs[i].seq == seq) {
+            st.workerBeganSeqs[i] = e;
+            return;
+        }
+    }
+    st.workerBeganSeqs[st.workerBeganHead] = e;
+    st.workerBeganHead = (st.workerBeganHead + 1u) % st.workerBeganSeqs.size();
+    if (st.workerBeganCount < st.workerBeganSeqs.size())
+        ++st.workerBeganCount;
+}
+
 StepOutcome LaneRunner::TakeOverLocked(State& st, SourceFrameView* droppedSrc)
 {
     const Phase p = st.phase.load(std::memory_order_acquire);
@@ -280,7 +416,6 @@ StepOutcome LaneRunner::TakeOverLocked(State& st, SourceFrameView* droppedSrc)
             }
             st.counters.chunkFailures.fetch_add(1, std::memory_order_relaxed);
             st.phase.store(Phase::Abandoning, std::memory_order_release);
-            st.activeSeq.store(~uint64_t(0), std::memory_order_release);
             return AbandonJobLocked(st, droppedSrc);
         }
     }
@@ -333,6 +468,10 @@ bool LaneRunner::StartJob(State& st, StepOutcome* out)
     if (DiscontinuityMoved(seq)) {
         RecordDiscontinuityDeferred(st, seq);
         *out = StepOutcome::WaitingDiscontinuity;
+        return false;
+    }
+    if (st.producer != nullptr && st.producer->DeferBegin(seq)) {
+        *out = StepOutcome::WaitingInputs;
         return false;
     }
     const Provenance prov = st.node->backend == Backend::Ofa ? Provenance::AheadOfa : Provenance::AheadLane;
@@ -444,7 +583,7 @@ bool LaneRunner::PrepareJob(State& st, StepOutcome* out)
             if (indicator_ != nullptr) {
                 const VpIndicator::Stamp cur = indicator_->StampOf(st.seq);
                 if (DiscontinuityMoved(st.seq, &cur)
-                    || !VpIndicator::SameFor(hdr.honoured, cur, st.node->reads)
+                    || !VpIndicator::SameOrStartupFullOnly(indicator_, st.seq, hdr.honoured, cur, st.node->reads)
                     || (indicator_->HasSealed() && st.seq + st.node->sealLag <= indicator_->LastSealed()))
                     adoptFresh = false;
             }
@@ -503,6 +642,10 @@ bool LaneRunner::PrepareJob(State& st, StepOutcome* out)
                 st.phase.store(Phase::Abandoning, std::memory_order_release);
                 return true;
             }
+            // ComputeCpuOwnerForm already executed RunCpuLive (and fired U*/lane:*) on st.seq:
+            // never fall through to Begin(job) a second time even when doneFresh is false (e.g. ancient/changed stamp).
+            st.phase.store(Phase::Abandoning, std::memory_order_release);
+            return true;
         }
         if (!st.laned.load(std::memory_order_acquire)
             || DiscontinuityMoved(st.seq)
@@ -518,6 +661,8 @@ bool LaneRunner::PrepareJob(State& st, StepOutcome* out)
             return true;
         }
         st.began = true;
+        if (st.node->backend == Backend::Cpu)
+            RecordWorkerBeganLocked(st, st.seq, hdr.honoured);
         VPV_COMPUTE_ONCE_AT(("lane:" + std::to_string(int(st.node->id))).c_str(), job.seq, ::ComputeOnce::Variant(0));   // compute-once: the lane worker compute (one per product, frame)
         if (hdr.chainReduced)   // counted once the job really started (not on a failed Begin)
             st.counters.chainCarryForward.fetch_add(1, std::memory_order_relaxed);
@@ -547,7 +692,6 @@ StepOutcome LaneRunner::RunJobLocked(State& st, uint32_t budgetUs, bool complete
         st.producer->Cancel(st.job);
         st.counters.cancelled.fetch_add(1, std::memory_order_relaxed);
         st.phase.store(Phase::Abandoning, std::memory_order_release);
-        st.activeSeq.store(~uint64_t(0), std::memory_order_release);
         return AbandonJobLocked(st, droppedOut);
     }
     const uint64_t t0 = Now();
@@ -565,7 +709,6 @@ StepOutcome LaneRunner::RunJobLocked(State& st, uint32_t budgetUs, bool complete
     }
     st.counters.chunkFailures.fetch_add(1, std::memory_order_relaxed);
     st.phase.store(Phase::Abandoning, std::memory_order_release);
-    st.activeSeq.store(~uint64_t(0), std::memory_order_release);
     return AbandonJobLocked(st, droppedOut);
 }
 
@@ -624,12 +767,15 @@ StepOutcome LaneRunner::AbandonJobLocked(State& st, SourceFrameView* droppedOut)
     const uint64_t completed = st.began ? st.producer->ProducerCompleted() : ~uint64_t(0);
     if (!st.set->Abandon(st.ticket, signal, completed))
         return StepOutcome::WaitingDevice;
+    const bool countAbandoned = !st.suppressAbandonedCount;
+    st.suppressAbandonedCount = false;
     st.pins.Unpin();
     ReleaseSource(st, droppedOut);
     st.nextSeq = st.seq + 1u;
     st.phase.store(Phase::Idle, std::memory_order_release);
     st.activeSeq.store(~uint64_t(0), std::memory_order_release);
-    st.counters.abandoned.fetch_add(1, std::memory_order_relaxed);
+    if (countAbandoned)
+        st.counters.abandoned.fetch_add(1, std::memory_order_relaxed);
     return StepOutcome::Abandoned;
 }
 

@@ -16,6 +16,7 @@
 #include <VP-V/modules/motion/estimation/global_model/PhotometricWiring.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
@@ -100,12 +101,19 @@ namespace CameraLink
 		// R3 (photometric refinement of the chosen model). One counter per outcome: nothing is skipped silently.
 		std::atomic<uint64_t> photoRefined{ 0 }, photoFellBack{ 0 }, photoSkippedNoLuma{ 0 }, photoSkippedResolution{ 0 }, photoSkippedOther{ 0 };
 		std::atomic<uint64_t> photoSkippedLate{ 0 };   // H2: the GPU refine had not answered within the pair period (or was still busy)
+		std::atomic<uint64_t> photoLastSkippedLateMs{ 0 };   // monotonic ms of most recent SkippedLate (non-destructive hold)
 		// size-choice splits whose exclusive object set was too small: the object layer kept its unfloored refine
 		std::atomic<uint64_t> sizeObjFloorRefineSkipped{ 0 };
 		std::atomic<uint64_t> photoGpuBusy{ 0 };       // R-H2: of those, pairs skipped with no submission: the previous GPU job was still running
 		// CE-R3-GPU-FORM: PhotometricRefinerGpu execution, visible CPU fallback, and failure counters (Unavailable / Limit / Ensure / Readback).
 		std::atomic<uint64_t> photoGpuRuns{ 0 }, photoGpuCpuFallbacks{ 0 };
 		std::atomic<uint64_t> photoGpuUnavailable{ 0 }, photoGpuLimit{ 0 }, photoGpuEnsure{ 0 }, photoGpuReadback{ 0 };
+		static uint64_t SteadyNowMs() noexcept
+		{
+			return static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::milliseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+		}
 		void NotePhotometric(CameraModel::PhotometricOutcome o)
 		{
 			using O = CameraModel::PhotometricOutcome;
@@ -118,6 +126,7 @@ namespace CameraLink
 			case O::SkippedOther: photoSkippedOther.fetch_add(1, std::memory_order_relaxed); break;
 			case O::SkippedLate:
 				photoSkippedLate.fetch_add(1, std::memory_order_relaxed);
+				photoLastSkippedLateMs.store(SteadyNowMs(), std::memory_order_release);
 				break;
 			default: break;
 			}

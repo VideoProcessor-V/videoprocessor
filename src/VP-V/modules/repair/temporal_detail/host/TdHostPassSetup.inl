@@ -67,6 +67,7 @@
 			}
 			const int slotIdx = (std::max)(0, (std::min)(2, outSlot));
 			gpu_->bridgeSsboPool.BeginRenderFrame(ResolveActiveRenderKey());
+			pl_tex copiedPlanes[3] = { nullptr, nullptr, nullptr };
 			bool anyPlaneCopied = false;
 			for (int p = 0; p < copyPlanes; ++p)
 			{
@@ -91,11 +92,18 @@
 				{
 					return false;
 				}
-				result.planes[p].texture = gpu_->outPlanes[slotIdx][p];
+				copiedPlanes[p] = gpu_->outPlanes[slotIdx][p];
 				anyPlaneCopied = true;
 			}
 			if (anyPlaneCopied)
+			{
+				for (int p = 0; p < copyPlanes; ++p)
+				{
+					if (copiedPlanes[p] != nullptr)
+						result.planes[p].texture = copiedPlanes[p];
+				}
 				AnchorOutputFrameBitEncoding(source.planes[0].texture, result.repr.bits);
+			}
 			if (slotIdx == 0)
 			{
 				hasMainHistorySeq_ = false;
@@ -596,6 +604,8 @@
 		const char* nextMotSrc = "none";
 		const char* prevMotWhy = "";
 		const char* nextMotWhy = "";
+		std::string prevMotWhyOwned;
+		std::string nextMotWhyOwned;
 		pl_tex prevFieldTex = gpu_->dummyFieldTex;
 		pl_tex prevOppTex = gpu_->dummyFieldTex;
 		pl_tex nextFieldTex = gpu_->dummyFieldTexNext;
@@ -663,7 +673,8 @@
 					VpMotion::FlowView flowPrev;
 					if (!gpu_->vectorEngine->FlowOf(seq, flowPrev))
 					{
-						prevMotWhy = "no-flow";
+						prevMotWhyOwned = gpu_->vectorEngine->LastFlowMissReason();
+						prevMotWhy = prevMotWhyOwned.empty() ? "no-flow" : prevMotWhyOwned.c_str();
 					}
 					else if (flowPrev.from + 1u != seq || flowPrev.to != seq)
 					{
@@ -713,7 +724,8 @@
 					VpMotion::FlowView flowNext;
 					if (!gpu_->vectorEngine->FlowOf(seq + 1u, flowNext))
 					{
-						nextMotWhy = "no-flow";
+						nextMotWhyOwned = gpu_->vectorEngine->LastFlowMissReason();
+						nextMotWhy = nextMotWhyOwned.empty() ? "no-flow" : nextMotWhyOwned.c_str();
 					}
 					else if (flowNext.from != seq || flowNext.to != seq + 1u)
 					{
@@ -889,6 +901,12 @@
 				mDescs.data(), static_cast<int>(mDescs.size()), mVars.data(), static_cast<int>(mVars.size()),
 				Gpu::Detail::GroupsFor(cellsW, 16), Gpu::Detail::GroupsFor(cellsH, 16), 0, 16, 16))
 			{
+				if (outSlot == 0 && !perPictureOnly)
+				{
+					gpu_->lastLateCarryApplied = false;
+					gpu_->lastDispatches = 0;
+					gpu_->lastActiveRefs = 0;
+				}
 				return false;
 			}
 			++totalDispatches;

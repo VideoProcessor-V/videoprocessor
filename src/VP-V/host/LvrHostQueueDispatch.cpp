@@ -211,11 +211,15 @@ void VpvHostAccess::OnFrameDequeued(
 						timeA, timeAFromQpc, timeB, timeBFromQpc, pairRateHz);
 
 				// Native planar P010/P210 streams bypass Bill's ConversionLoop (formatter == nullptr),
-				// so next.converted is null even when a contiguous next queued frame is ready in host RAM.
+				// so next.converted is null (or a pixels-empty NativePlanarEarly handoff when early upload
+				// is active) even when a contiguous next queued frame is ready in host RAM.
 				// Publish dejudderNextSourceSequence / dejudderNextPts for such contiguous native planar
 				// frames so VectorEngine::ServeStatistics(seq, seq+1) looks up ahead pairs normally,
-				// while keeping dejudderNextConvertedPayload and gap-fill synthesis gated on next.converted.
-				const bool nextNativePlanar = !next.converted && next.state &&
+				// while keeping dejudderNextConvertedPayload and gap-fill synthesis gated on a real
+				// formatted or raw-unpack payload.
+				const bool nextHasFormattedOrRaw = next.converted &&
+					!Vpv::Capture::IsNativePlanarEarly(*next.converted);
+				const bool nextNativePlanar = !nextHasFormattedOrRaw && next.state &&
 					!next.state->dolbyVisionTunnel && next.frame.GetData() != nullptr &&
 					r.m_videoConversionOverride == VideoConversionOverride::VIDEOCONVERSION_NONE &&
 					(next.state->videoFrameEncoding == VideoFrameEncoding::P010 ||
@@ -225,12 +229,12 @@ void VpvHostAccess::OnFrameDequeued(
 					(!nextGapBefore || fillGap) && !nextFilmUpdate &&
 					(!skipUpdate || spanOk) && adjacentOk &&
 					next.sourceSequence != sourceSequence &&
-					(next.converted || (nextNativePlanar && !nextGapBefore)) &&
+					(nextHasFormattedOrRaw || (nextNativePlanar && !nextGapBefore)) &&
 					VpvLvrUtil::SameDejudderVideoState(state, next.state))
 				{
 					s->dejudderNextSourceSequence = next.sourceSequence;
 					s->dejudderNextPts = timeB;
-					if (next.converted)
+					if (nextHasFormattedOrRaw)
 					{
 						s->dejudderNextConvertedPayload = next.converted;
 						s->vpFillNextSequence = (fillGap || skipUpdate) ? next.sourceSequence : 0;
@@ -250,10 +254,11 @@ void VpvHostAccess::OnFrameDequeued(
 				{
 					DebugLog::Log(
 						"Interpolation: gap not paired (%u missed, span ok %d (%.1f ms at %.3f Hz), fill %d, "
-						"generation %d, repeat %d, update %d, adjacent %d, converted %d, same state %d, low latency %d)",
+						"generation %d, repeat %d, update %d, adjacent %d, converted %d, planarEarly %d, same state %d, low latency %d)",
 						static_cast<unsigned>(nextGapFrames), spanOk ? 1 : 0, (timeB - timeA) * 1000.0, pairRateHz,
 						fillGap ? 1 : 0, next.generation == frameGeneration ? 1 : 0, next.cadenceRepeat ? 1 : 0,
-						nextFilmUpdate ? 1 : 0, adjacentOk ? 1 : 0, next.converted ? 1 : 0,
+						nextFilmUpdate ? 1 : 0, adjacentOk ? 1 : 0, nextHasFormattedOrRaw ? 1 : 0,
+						nextNativePlanar ? 1 : 0,
 						VpvLvrUtil::SameDejudderVideoState(state, next.state) ? 1 : 0,
 						s->lowLatencyQueueActive.load(std::memory_order_acquire) ? 1 : 0);
 				}
@@ -268,8 +273,10 @@ void VpvHostAccess::OnFrameDequeued(
 			const bool afterFilmUpdate = afterMeta && afterMeta->filmUpdate;
 			const bool afterFileMotionOff = afterMeta && afterMeta->fileMotionOff;
 			const bool historyFixes = s->vpvSettings.motionHistoryFixes;
+			const bool afterHasFormattedOrRaw = after.converted &&
+				!Vpv::Capture::IsNativePlanarEarly(*after.converted);
 			bool afterAdjacent = true;
-			if (historyFixes && after.converted && s->dejudderNextConvertedPayload)
+			if (historyFixes && afterHasFormattedOrRaw && s->dejudderNextConvertedPayload)
 			{
 				LARGE_INTEGER qpcFrequencyAfter{};
 				const bool qpcKnownAfter =
@@ -350,7 +357,7 @@ void VpvHostAccess::OnFrameDequeued(
 				!afterGapBefore && !afterFilmUpdate &&
 				after.sourceSequence != s->dejudderNextSourceSequence &&
 				after.sourceSequence != sourceSequence &&
-				after.converted && VpvLvrUtil::SameDejudderVideoState(state, after.state) &&
+				afterHasFormattedOrRaw && VpvLvrUtil::SameDejudderVideoState(state, after.state) &&
 				afterAdjacent)
 			{
 				s->dejudderAheadPayload = after.converted;
@@ -409,6 +416,16 @@ void VpvHostAccess::OnFrameDequeued(
 		Vpv::Skeleton::IExternalDemand* const tapDemand = Vpv::Skeleton::Demand();
 		if (tapDemand && tapDemand->LaneExpected(s) && !tapDemand->HasSourceFrame(s, sourceSequence))
 		{
+			const unsigned long long fallbackN =
+				s->dequeueAnalysisFallbackCount.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (fallbackN == 1 || (fallbackN % 300) == 0)   // log-throttle cadence (first hit + every 300 occurrences; non-algorithmic)
+			{
+				// VPV-FALLBACK none: synchronous dequeue SourceFrameView recovery (tracked by dequeueAnalysisFallbackCount; failures call SourceFrameTap::NoteSkipped)
+				DebugLog::Log(
+					"SourceFrameTap: synchronous dequeue PrepareFrameAnalysis fallback fired (%llu total, seq %llu)",
+					fallbackN,
+					static_cast<unsigned long long>(sourceSequence));
+			}
 			try
 			{
 				const auto tmpCache = std::make_shared<LibplaceboVideoRenderer::QueuedFrame::AnalysisPayload>();
@@ -435,6 +452,7 @@ void VpvHostAccess::OnFrameDequeued(
 						prepared.source.range == AnalysisLumaRange::Full &&
 						prepared.source.format != AnalysisLumaFormat::NativeRgb &&
 						prepared.source.format != AnalysisLumaFormat::SdrTunnelRgb;
+					VpFrameAnalysis::DecodeSharedLuma(prepared.source);
 					VpSkeleton::SourceFrameView view;
 					if (VpFrameAnalysis::SourceViewOf(prepared.source, view))
 					{
@@ -533,7 +551,21 @@ void VpvHostAccess::OnFrameDequeued(
 					const size_t retryLead = static_cast<size_t>(
 						MotionAhead::LeadFor(retryDepth, r.m_frameQueue.size()));
 					uint64_t retryBoundarySeq = 0;
+					bool retrySteadySubRate = false;
 					{
+						size_t nonRepeatValidCount = 0;
+						size_t nonRepeatGapCount = 0;
+						for (size_t index = 0; index < r.m_frameQueue.size(); ++index)
+						{
+							const auto& q = r.m_frameQueue[index];
+							if (q.cadenceRepeat || !q.state)
+								continue;
+							++nonRepeatValidCount;
+							const auto metaIt = rs.m_queueFlight.frameMeta.find(q.sourceSequence);
+							if (metaIt != rs.m_queueFlight.frameMeta.end() && metaIt->second.gapBefore)
+								++nonRepeatGapCount;
+						}
+						retrySteadySubRate = (nonRepeatValidCount >= 2u && nonRepeatGapCount == nonRepeatValidCount);
 						VideoStateComPtr prevState = state;
 						for (size_t index = 0; index < r.m_frameQueue.size(); ++index)
 						{
@@ -541,7 +573,8 @@ void VpvHostAccess::OnFrameDequeued(
 							if (q.cadenceRepeat || !q.state)
 								continue;
 							const auto metaIt = rs.m_queueFlight.frameMeta.find(q.sourceSequence);
-							const bool qGapBefore = metaIt != rs.m_queueFlight.frameMeta.end() && metaIt->second.gapBefore;
+							const bool qGapBefore = !retrySteadySubRate &&
+								metaIt != rs.m_queueFlight.frameMeta.end() && metaIt->second.gapBefore;
 							const bool qFormatChange = prevState && prevState->valid && q.state->valid &&
 								!VpvLvrUtil::SameDejudderVideoState(prevState, q.state);
 							const bool qGenMismatch = s->currentFrameGeneration != 0 && q.generation != s->currentFrameGeneration;
@@ -573,6 +606,7 @@ void VpvHostAccess::OnFrameDequeued(
 							ahead.gapBefore = metaIt->second.gapBefore;
 							ahead.filmUpdate = metaIt->second.filmUpdate;
 						}
+						ahead.steadySubRateGap = retrySteadySubRate && ahead.gapBefore;
 						ahead.pendingEpochBoundary = (retryBoundarySeq != 0 &&
 							ahead.sourceSequence >= retryBoundarySeq);
 						VideoFrameEncoding enc = ahead.converted
@@ -973,10 +1007,10 @@ bool VpvHostAccess::WaitForDequeueLocked(
 	// Runs right before dequeue while r.m_queueMutex is held and CanDequeueLocked() is true,
 	// eliminating any race with ConversionLoop or RenderLoop wakeup.
 	// Fast-path atomic load keeps production default (0) completely lock-free.
-	// Defer consuming/injecting while size() > PrefillTargetLocked(): CanDequeueLocked() guarantees
-	// size() >= target (so '<' would never fire); '<=' keeps post-insert size <= target + 1 (not
-	// previewBacklog) and post-pop size <= target (so 1 arriving frame stays inside TryResolveQueueTarget's
-	// +1 repeat excursion guard instead of triggering Alpha backlog recovery).
+	// Allow +1 arrival phase slack (matching kArrivalPhaseSlack = 1u and TryResolveQueueTarget's
+	// +1 repeat excursion guard) so a steady 24p stream with 1 arriving frame queued at dequeue
+	// still admits test-injected cadence repeats (repeat_reuse_test / GAP-07) while never injecting
+	// into an actual backlog.
 	if (rs.m_testInjectCadenceRepeats.load(std::memory_order_acquire) > 0u && !r.m_frameQueue.empty())
 	{
 		const auto& front = r.m_frameQueue.front();
@@ -985,8 +1019,10 @@ bool VpvHostAccess::WaitForDequeueLocked(
 			r.m_frameQueue[1].sourceSequence == front.sourceSequence;
 		const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
 		const bool formatterActive = sHold && sHold->formatter != nullptr;
+		const size_t prefillTarget = r.PrefillTargetLocked();
+		const size_t injectMaxQueueSize = prefillTarget + 1u;
 		if (!front.cadenceRepeat && (!formatterActive || front.converted != nullptr) && !alreadyRepeated &&
-			r.m_frameQueue.size() <= r.PrefillTargetLocked())
+			r.m_frameQueue.size() <= injectMaxQueueSize)
 		{
 			uint32_t remaining = rs.m_testInjectCadenceRepeats.load(std::memory_order_acquire);
 			while (remaining > 0 &&
@@ -1050,6 +1086,25 @@ bool VpvHostAccess::WaitForDequeueLocked(
 						r.m_frameQueue.size(),
 						static_cast<unsigned int>(remaining - 1u));
 				}
+			}
+		}
+		else
+		{
+			static std::atomic<uint64_t> s_repeatDeferLogCount{ 0 };
+			const uint64_t n = s_repeatDeferLogCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+			if (n == 1u || (n % 30u) == 0u)
+			{
+				// VPV-FALLBACK none: test-only cadence-repeat injection deferral diagnostic
+				DebugLog::Log(
+					"VP repeat reuse test: deferred injection (n=%llu queue_size=%zu target=%zu max=%zu front_repeat=%d formatter=%d converted=%d already=%d)",
+					static_cast<unsigned long long>(n),
+					r.m_frameQueue.size(),
+					prefillTarget,
+					injectMaxQueueSize,
+					front.cadenceRepeat ? 1 : 0,
+					formatterActive ? 1 : 0,
+					front.converted != nullptr ? 1 : 0,
+					alreadyRepeated ? 1 : 0);
 			}
 		}
 	}
@@ -1116,11 +1171,17 @@ bool VpvHostAccess::TryResolveQueueTarget(
 			: r.m_measuredFrameRate.load(std::memory_order_relaxed);
 		const bool preMeasured = (r.m_measuredFrameRate.load(std::memory_order_relaxed) <= 0.0 ||
 			rs->m_queueFlight.dequeuedMeasuredRateHz <= 0.0);
-		if ((qSize - out) <= maxStartupSlack && (queueFixes || preMeasured))
+		// With queue_timing_fixes enabled, align the slack window with VpQueueRules' staleBeyondTarget
+		// contract (target + 3 frames of healthy age) so a transient arrival burst while rendering is
+		// healthy (e.g. 7 vs target 4 at 23.976 Hz) is evaluated by VpQueueRules rather than cliff-flushed
+		// by Bill's (target + 1)*T stale_age threshold; real render stalls (>= 2*T) and >= 4-frame
+		// overflows still flush immediately.
+		const size_t allowedSlack = queueFixes ? (maxStartupSlack + 1u) : maxStartupSlack;
+		if ((qSize - out) <= allowedSlack && (queueFixes || preMeasured))
 		{
 			// On VP-V (non-low-latency) with queue_timing_fixes enabled, evaluate VP-V's own
 			// VpQueueRules::ShouldRecoverBacklog (staleBeyondTarget=true: age measured beyond the
-			// intentional target*T wait, keeping render-stall >= 2*T and >maxStartupSlack overflow drops
+			// intentional target*T wait, keeping render-stall >= 2*T and >allowedSlack overflow drops
 			// fully armed) using measured rate or nominal displayMode rate before 5s publish.
 			// With queue_timing_fixes off, preserve the pre-5s nominal-rate guard only.
 			const auto& front = r.m_frameQueue.front();
@@ -1158,7 +1219,7 @@ bool VpvHostAccess::TryResolveQueueTarget(
 						{
 							DebugLog::Log(
 								"VP queue slack override: count=%llu qSize=%zu target=%zu slack=%zu evalHz=%.3f queueFixes=%d oldestMs=%.2f renderMs=%.2f",
-								static_cast<unsigned long long>(overrides), qSize, out, maxStartupSlack,
+								static_cast<unsigned long long>(overrides), qSize, out, allowedSlack,
 								evalHz, queueFixes ? 1 : 0, oldestMs, elapsedRenderMs);
 						}
 						out = qSize;

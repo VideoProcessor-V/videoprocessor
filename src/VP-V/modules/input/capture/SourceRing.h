@@ -266,7 +266,8 @@ namespace Vpv
 			// under m_, releases m_ (leaf lock order), calls EarlyUploadHandoff::PeekAttached (NEVER Take()!), and drops
 			// the handoff copy immediately.
 			std::shared_ptr<void> PeekAttached(uint64_t seq, uint64_t epoch, Entry& outEntry,
-				EarlyUploadHandoff::State* observedState = nullptr, bool* found = nullptr) const;
+				EarlyUploadHandoff::State* observedState = nullptr, bool* found = nullptr,
+				bool* hasHandoff = nullptr) const;
 
 			Stats GetStats() const
 			{

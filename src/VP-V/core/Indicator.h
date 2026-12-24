@@ -281,4 +281,32 @@ CounterMask ChangedSinceLatch(const Indicator& ind, uint64_t baseline, uint64_t 
 // Ancient seqs are valid for single-frame use only: never temporal.
 bool TemporalValid(const Indicator& ind, uint64_t seqA, uint64_t seqB, CounterMask m);
 
+// Same as SameFor(honoured, cur, reads), except also accepts the sole start-of-stream
+// Cause::Start kFull (0 -> 1) transition on the same era (which implies kContinuity/kRebaseH/kRebaseV
+// also moving 0 -> 1 via MovedBy(kFull)). Proved lock-free via Indicator::AnyCauseOtherThanIn.
+// Any non-Start kFull (LiveQueueReset, SourceFormatChanged, StartAfterSourceChange, etc.), any
+// subsequent kFull (1 -> 2), any additional counter event, or any ring wrap (where
+// AnyCauseOtherThanIn conservatively returns true) still returns false and forces recomputation.
+inline bool SameOrStartupFullOnly(const Indicator* indicator, uint64_t seq,
+                                  const Stamp& honoured, const Stamp& cur, CounterMask reads)
+{
+    if (SameFor(honoured, cur, reads))
+        return true;
+    const CounterMask fullMoved = MovedBy(kFull);
+    if (indicator == nullptr || (reads & fullMoved) == 0u)
+        return false;
+    if (honoured.ancient || cur.ancient || honoured.era != cur.era)
+        return false;
+    if (honoured.v[kFull] != 0u || cur.v[kFull] != 1u)
+        return false;
+    for (Counter c : { kFull, kContinuity, kRebaseH, kRebaseV }) {
+        if ((reads & Bit(c)) != 0u && (honoured.v[c] != 0u || cur.v[c] != 1u))
+            return false;
+    }
+    const CounterMask otherMask = reads & ~fullMoved;
+    if (otherMask != 0u && !SameFor(honoured, cur, otherMask))
+        return false;
+    return !indicator->AnyCauseOtherThanIn(kFull, VpResync::Cause::Start, 0u, seq);
+}
+
 } // namespace VpIndicator

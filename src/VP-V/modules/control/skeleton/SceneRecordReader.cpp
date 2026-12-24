@@ -23,9 +23,6 @@ namespace VpSkeleton
 	{
 		namespace
 		{
-			// Matches SkeletonModule::SceneFactsFor's ahead prime span (ref 4 + context 3 + 1; SkeletonModule.cpp:599).
-			constexpr uint64_t kScenePrimeFrames = 8;
-
 			// Fixed-size per-owner capture-counter -> renderer sourceSequence ring (zero per-frame heap alloc).
 			constexpr size_t kCaptureSeqRingSize = 64;
 			struct CaptureSeqEntry

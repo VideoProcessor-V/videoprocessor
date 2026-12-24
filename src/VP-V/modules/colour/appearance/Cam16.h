@@ -22,6 +22,10 @@ namespace Cam16
 	using Vec3 = std::array<double, 3>;
 
 	constexpr double kPi = 3.14159265358979323846;
+	// Rule 1 derivation: half-step denominator floor (2^-15 = 1/32768) for CAM16 hyperbolic
+	// post-adaptation inversion (400 - |ra - 0.1|). Keeps the pole finite for float32/double
+	// CPU-GPU parity at near-saturation values (ra -> 400.1) before the 1e30 clamp.
+	constexpr double kUncompressDenomFloor = 1.0 / 32768.0;
 
 	// CIE 2016 surround constants (dark / dim / average).
 	struct Surround

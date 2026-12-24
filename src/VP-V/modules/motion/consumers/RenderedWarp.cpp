@@ -305,8 +305,20 @@ if (q.x < size.x && q.y < size.y) {
                 va = vc;
             } else {
                 vec2 vm = field_vector_all(sp);
-                vm = field_vector_all(sp - sc * vm);
-                vm = field_vector_all(sp - sc * vm);
+                {
+                    vec2 vm1 = field_vector_all(sp - sc * vm);
+                    float vl2 = dot(vm, vm);
+                    if (((floatBitsToUint(vm1.x) & 0x7f800000u) != 0x7f800000u) &&
+                        ((floatBitsToUint(vm1.y) & 0x7f800000u) != 0x7f800000u) &&
+                        !(vl2 >= 4.0 && (dot(vm1, vm1) < 0.00390625 || (dot(vm1, vm1) < 0.5 * vl2 && abs(sc) * length(vm - vm1) > 2.0))))
+                        vm = vm1;
+                    vm1 = field_vector_all(sp - sc * vm);
+                    vl2 = dot(vm, vm);
+                    if (((floatBitsToUint(vm1.x) & 0x7f800000u) != 0x7f800000u) &&
+                        ((floatBitsToUint(vm1.y) & 0x7f800000u) != 0x7f800000u) &&
+                        !(vl2 >= 4.0 && (dot(vm1, vm1) < 0.00390625 || (dot(vm1, vm1) < 0.5 * vl2 && abs(sc) * length(vm - vm1) > 2.0))))
+                        vm = vm1;
+                }
 #ifdef OBJECT
                 vm = rw_object_scale(sp, vm);
 #endif
@@ -314,16 +326,40 @@ if (q.x < size.x && q.y < size.y) {
             }
         } else {
             va = field_vector_all(sp);
-            va = field_vector_all(sp - sc * va);
-            va = field_vector_all(sp - sc * va);
+            {
+                vec2 va1 = field_vector_all(sp - sc * va);
+                float vl2 = dot(va, va);
+                if (((floatBitsToUint(va1.x) & 0x7f800000u) != 0x7f800000u) &&
+                    ((floatBitsToUint(va1.y) & 0x7f800000u) != 0x7f800000u) &&
+                    !(vl2 >= 4.0 && (dot(va1, va1) < 0.00390625 || (dot(va1, va1) < 0.5 * vl2 && abs(sc) * length(va - va1) > 2.0))))
+                    va = va1;
+                va1 = field_vector_all(sp - sc * va);
+                vl2 = dot(va, va);
+                if (((floatBitsToUint(va1.x) & 0x7f800000u) != 0x7f800000u) &&
+                    ((floatBitsToUint(va1.y) & 0x7f800000u) != 0x7f800000u) &&
+                    !(vl2 >= 4.0 && (dot(va1, va1) < 0.00390625 || (dot(va1, va1) < 0.5 * vl2 && abs(sc) * length(va - va1) > 2.0))))
+                    va = va1;
+            }
 #ifdef OBJECT
             va = rw_object_scale(sp, va);
 #endif
         }
 #else
         va = field_vector_all(sp);
-        va = field_vector_all(sp - sc * va);
-        va = field_vector_all(sp - sc * va);
+        {
+            vec2 va1 = field_vector_all(sp - sc * va);
+            float vl2 = dot(va, va);
+            if (((floatBitsToUint(va1.x) & 0x7f800000u) != 0x7f800000u) &&
+                ((floatBitsToUint(va1.y) & 0x7f800000u) != 0x7f800000u) &&
+                !(vl2 >= 4.0 && (dot(va1, va1) < 0.00390625 || (dot(va1, va1) < 0.5 * vl2 && abs(sc) * length(va - va1) > 2.0))))
+                va = va1;
+            va1 = field_vector_all(sp - sc * va);
+            vl2 = dot(va, va);
+            if (((floatBitsToUint(va1.x) & 0x7f800000u) != 0x7f800000u) &&
+                ((floatBitsToUint(va1.y) & 0x7f800000u) != 0x7f800000u) &&
+                !(vl2 >= 4.0 && (dot(va1, va1) < 0.00390625 || (dot(va1, va1) < 0.5 * vl2 && abs(sc) * length(va - va1) > 2.0))))
+                va = va1;
+        }
 #ifdef OBJECT
         va = object_scale(va);   // delta 14 R-B (audit 2026-10-14)
 #endif
@@ -379,7 +415,7 @@ if (q.x < size.x && q.y < size.y) {
                 vl = object_scale(vl);
 #endif
 #endif
-                if (length(sc * vl - d) > land_a) m = 0.0;
+                if (land_a > 0.0 && length(sc * vl - d) > land_a) m = 0.0;
             }
 #endif
 #ifdef PIXEL_MOTION

@@ -275,14 +275,15 @@ namespace FallbackCatalog
 
 	struct EarlyUploadRenderUploads
 	{
+		static constexpr unsigned long long kDefaultWindowMs = 2000;
 		static constexpr double kShare = 0.05;
 		static constexpr unsigned long long kMinFrames = 2;
 		unsigned long long windowStartMs = 0, lastNoteMs = 0;
 		unsigned long long frames = 0, late = 0, noSlot = 0, waited = 0;   // the current window
 		bool started = false;
 		Decision last = Released("early upload frames");
-		Decision Note(unsigned long long nowMs, bool isLate, bool isNoSlot, bool isWaited, unsigned long long windowMs = 2000);
-		Decision Current(unsigned long long nowMs, unsigned long long windowMs = 2000);
+		Decision Note(unsigned long long nowMs, bool isLate, bool isNoSlot, bool isWaited, unsigned long long windowMs = kDefaultWindowMs);
+		Decision Current(unsigned long long nowMs, unsigned long long windowMs = kDefaultWindowMs);
 	};
 
 	// ---- motion.estimation: Vector engine on demand ---------------------------------------------

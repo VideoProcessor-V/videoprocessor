@@ -249,6 +249,15 @@ namespace Vpv
 				if (const std::shared_ptr<HostOffers> h = HostOf(host))
 				{
 					std::lock_guard<std::mutex> lock(h->m);
+					if (h->lastGeneration != 0 && h->lastGeneration != generation)
+					{
+						// Evict generation-less matcher offers (kMatcherOfferGeneration == -1) whenever
+						// the active source generation advances so stale frames cannot be reused across resets.
+						h->slotSets.erase(
+							std::remove_if(h->slotSets.begin(), h->slotSets.end(),
+								[](const std::shared_ptr<const SourcePlaneSet>& e) { return !e || e->generation < 0; }),
+							h->slotSets.end());
+					}
 					h->lastGeneration = generation;
 					if (!s.rgb && s.tex[0] != nullptr)
 					{
@@ -401,6 +410,34 @@ namespace Vpv
 					++h->slotKept;
 				}
 				return h->slotSets.size();
+			}
+			// Copies a single (seq, generation) offer from h->offers into h->slotSets (used by post-AfterRender
+			// EstimateAhead offers so @lane:11 reuses the matcher plane instead of duplicating Case (ii) unpack).
+			static bool KeepOfferedForSlot(const void* host, uint64_t seq, int64_t generation)
+			{
+				const std::shared_ptr<HostOffers> h = Table().Find(host);
+				if (!h)
+					return false;
+				std::lock_guard<std::mutex> lock(h->m);
+				for (const std::shared_ptr<const SourcePlaneSet>& o : h->offers)
+				{
+					if (!o || o->seq != seq || o->generation != generation)
+						continue;
+					for (std::shared_ptr<const SourcePlaneSet>& k : h->slotSets)
+					{
+						if (k && k->seq == o->seq && k->generation == o->generation)
+						{
+							k = o;
+							return true;
+						}
+					}
+					if (h->slotSets.size() >= kMaxOffers)
+						h->slotSets.erase(h->slotSets.begin());
+					h->slotSets.push_back(o);
+					++h->slotKept;
+					return true;
+				}
+				return false;
 			}
 			// The slot of the last rendered frame is over: its slot-scoped sets are dropped (render thread; idempotent).
 			static void EndSlot(const void* host)

@@ -768,9 +768,9 @@ GridFadeFit FitGridFadeGrid(const double ref[kGridH][kGridW], const double cur[k
 }
 
 EventSignals ClassifyEvents(const SourceStats::Record& prev, const SourceStats::Record& cur, bool fullBetween,
-                            bool continuityBetween, AlignedPairCache* outCache)
+                            bool continuityBetween, AlignedPairCache* outCache, uint64_t nonContiguousSpan)
 {
-    VPV_COMPUTE_ONCE("U7", ::ComputeOnce::Variant(fullBetween ? 1 : 0, continuityBetween ? 1 : 0));
+    VPV_COMPUTE_ONCE("U7", ::ComputeOnce::Variant(fullBetween ? 1 : 0, continuityBetween ? 1 : 0, static_cast<int64_t>(nonContiguousSpan)));
     if (outCache) {
         outCache->valid = false;
         outCache->adjFitValid = false;
@@ -1710,10 +1710,16 @@ bool ReadMemoVectorTrust(VpSkeleton::SkeletonMemo* memo, uint64_t seq, double* t
     }
 
     // 2. Fallback when P7 is absent: P2 vector-engine pair CPU form (kP2VectorPair, P2PairRecord).
-    const VpSkeleton::AcquireResult p2 =
-        (memo->HasOwnerFill(VpSkeleton::kP2VectorPair, VpSkeleton::AcquireForm::Cpu) || memo->HasLaneSource())
-            ? memo->Acquire(VpSkeleton::kP2VectorPair, seq, VpSkeleton::AcquireForm::Cpu)
-            : memo->TryReadPublishedCpu(VpSkeleton::kP2VectorPair, seq);
+    // Fast-path published CPU read (epoch-checked, non-mutating); only invoke Acquire for an
+    // active, unreleased, non-ahead frame when an owner fill or lane source exists.
+    VpSkeleton::AcquireResult p2 = memo->TryReadPublishedCpu(VpSkeleton::kP2VectorPair, seq);
+    if (!p2.Ok() &&
+        !memo->Released(seq) &&
+        !memo->AheadOfSeal(seq) &&
+        (memo->HasOwnerFill(VpSkeleton::kP2VectorPair, VpSkeleton::AcquireForm::Cpu) || memo->HasLaneSource()))
+    {
+        p2 = memo->Acquire(VpSkeleton::kP2VectorPair, seq, VpSkeleton::AcquireForm::Cpu);
+    }
     if (p2.Ok() && p2.cpu != nullptr && p2.cpuBytes == VpMotion::kP2PairRecordBytes)
     {
         VpMotion::P2PairRecord rec;
@@ -1974,18 +1980,16 @@ bool CutTracker::IsBlankOrFlat(const Entry& e)
 EventSignals CutTracker::PairEventsOf(const Entry& prev, const Entry& cur,
     PairEventsResolver resolver, void* resolverCtx)
 {
-    if (cur.seq == prev.seq + 1u) {
-        if (cur.hasPairEvents)
-            return cur.pairEvents;
-        cur.pairEvents = resolver != nullptr
-            ? resolver(resolverCtx, prev.seq, prev.rec, cur.seq, cur.rec)
-            : ClassifyEvents(prev.rec, cur.rec, false, false);
-        cur.hasPairEvents = true;
+    if (cur.hasPairEvents && cur.pairEventsPrevSeq == prev.seq)
         return cur.pairEvents;
-    }
-    return resolver != nullptr
+    const uint64_t span = (cur.seq > prev.seq && cur.seq != prev.seq + 1u) ? (cur.seq - prev.seq) : 0u;
+    const EventSignals e = resolver != nullptr
         ? resolver(resolverCtx, prev.seq, prev.rec, cur.seq, cur.rec)
-        : ClassifyEvents(prev.rec, cur.rec, false, false);
+        : ClassifyEvents(prev.rec, cur.rec, false, false, nullptr, span);
+    cur.pairEvents = e;
+    cur.pairEventsPrevSeq = prev.seq;
+    cur.hasPairEvents = true;
+    return e;
 }
 
 bool CutTracker::IsCollapsingFadeStep(const Entry& prev, const Entry& cur,
@@ -2067,6 +2071,7 @@ CutVerdict CutTracker::Push(uint64_t seq, const SourceStats::Record& rec,
             ScoreAgainst(pending_, &next);
             if (precomputedPairEvents != nullptr) {
                 next.pairEvents = *precomputedPairEvents;
+                next.pairEventsPrevSeq = pending_.seq;
                 next.hasPairEvents = true;
             }
         }
@@ -2095,8 +2100,9 @@ CutVerdict CutTracker::Provisional(PairEventsResolver pairResolver, void* pairRe
         return CutVerdict();
     Entry copy = pending_;
     const CutVerdict out = Judge(&copy, nullptr, pairResolver, pairResolverCtx);
-    if (copy.hasPairEvents && !pending_.hasPairEvents) {
+    if (copy.hasPairEvents && (!pending_.hasPairEvents || pending_.pairEventsPrevSeq != copy.pairEventsPrevSeq)) {
         pending_.pairEvents = copy.pairEvents;
+        pending_.pairEventsPrevSeq = copy.pairEventsPrevSeq;
         pending_.hasPairEvents = true;
     }
     return out;

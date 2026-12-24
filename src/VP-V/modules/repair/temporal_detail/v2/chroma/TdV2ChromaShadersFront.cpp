@@ -3719,7 +3719,7 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                                     if (blurrierEb != bestBlurPerRef[rs])
                                         betterRs = !blurrierEb;
                                     else if (abs(vSample - outRecPerRef[rs].z) <= 1e-6 * outRecPerRef[rs].z)
-                                        betterRs = (C[k][k] < bestCkkPerRef[rs]);
+                                        betterRs = (C[k][k] < bestCkkPerRef[rs] * (1.0 - 3.45266983e-4)); // sqrt(FLT_EPSILON): FP32 variance tie floor
                                     else
                                         betterRs = (vSample < outRecPerRef[rs].z);
                                 }
@@ -3738,7 +3738,7 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                                     if (blurrierEb != bestBlurrier)
                                         better = !blurrierEb;
                                     else if (abs(vSample - outRec.z) <= 1e-6 * outRec.z)
-                                        better = (C[k][k] < bestCkk);
+                                        better = (C[k][k] < bestCkk * (1.0 - 3.45266983e-4)); // sqrt(FLT_EPSILON): FP32 variance tie floor
                                     else
                                         better = (vSample < outRec.z);
                                 }

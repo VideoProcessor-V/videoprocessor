@@ -2683,7 +2683,7 @@ for (int bOrd = 0; bOrd < 3; ++bOrd)
                                 if (blurrierEb != bestBlurrier)
                                     better = !blurrierEb;
                                 else if (abs(seSq - outRec.z) <= 1e-6 * outRec.z)
-                                    better = (C[k][k] < bestCkk);
+                                    better = (C[k][k] < bestCkk * (1.0 - 3.45266983e-4)); // sqrt(FLT_EPSILON): FP32 variance tie floor
                                 else
                                     better = (seSq < outRec.z);
                             }

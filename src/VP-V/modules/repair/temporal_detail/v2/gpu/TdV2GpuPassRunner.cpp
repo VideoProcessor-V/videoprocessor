@@ -867,7 +867,7 @@ namespace Gpu
 				if (s.valid && (s.w != w || s.h != h || s.sourceBits != cfg_.sourceBits ||
 				                s.compact != compactBands || s.norm16 != useNorm16Bands ||
 				                std::fabs(s.topSigma - effTopSigma) > 1e-6 ||
-				                std::fabs(s.inCodeScale - effInScaleSlot) > 1e-6 ||
+				                std::fabs(s.inCodeScale - effInScaleSlot) > 1e-4 ||
 				                s.inCodeAffine != effInAffineSlot ||
 				                s.active.x0 != ar.x0 || s.active.y0 != ar.y0 || s.active.x1 != ar.x1 || s.active.y1 != ar.y1))
 				{
@@ -1223,12 +1223,16 @@ namespace Gpu
 				if (boundRingSlotForRef[j] == slotIdx) return true;
 			return false;
 		};
+		const double effInScaleSlot = useInCodeScale ? static_cast<double>(uInCodeScale) : 1.0;
+		const bool effInAffineSlot = useInCodeScale ? useInCodeAffine : true;
 		auto matchesBandRingSlot = [&](const BandRingSlot& s, pl_tex srcTex, uint64_t seqKey) -> bool
 		{
 			if (!s.valid || s.srcTex != srcTex || s.seq != seqKey ||
 			    s.w != w || s.h != h || s.sourceBits != cfg_.sourceBits ||
 			    s.compact != compactBands || s.norm16 != useNorm16Bands ||
 			    std::fabs(s.topSigma - effTopSigma) > 1e-6 ||
+			    std::fabs(s.inCodeScale - effInScaleSlot) > 1e-4 ||
+			    s.inCodeAffine != effInAffineSlot ||
 			    s.active.x0 != ar.x0 || s.active.y0 != ar.y0 ||
 			    s.active.x1 != ar.x1 || s.active.y1 != ar.y1)
 			{

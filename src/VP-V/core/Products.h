@@ -801,6 +801,7 @@ inline void AppendCameraProducts(std::vector<ProductDecl>& decls)
     const CounterMask content = Bit(kFull) | Bit(kContinuity);
 
     // P7: the per-frame global camera fit; its own previous frame seeds the temporal fit (history 1).
+    // W3 contract: no self-lag input edge is declared; history = 1 is the authoritative retention requirement for ring sizing and consumers (P9 shortQueueSubstitute, kFocusMap lag 1, kGuideDefaultLag).
     // VariantKey{ param0 = 1 } (kAxisParam0): the pair-global sub-record (motion/estimation/global_model/PairGlobalFill.h;
     // CPU PairGlobal POD and GPU 1x1 RGBA16F globalVector/globalSecond view).
     ProductDecl p7 = Make(kP7CameraFit, "p7_camera_fit", "camera fit", Backend::Cpu, 1, Tier::T0, content,

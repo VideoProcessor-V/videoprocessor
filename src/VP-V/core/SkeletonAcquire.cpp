@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Out-of-line non-template bodies of VpSkeleton::OwnerGpuContext and VpSkeleton::SkeletonMemo (see SkeletonAcquire.h).
 #include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/DelayBudget.h>
 
+#include <chrono>
 #include <exception>
 #include <new>
+#include <thread>
 
 #ifdef _MSC_VER
 #include <intrin.h>
@@ -373,6 +376,7 @@ void SkeletonMemo::BumpEpoch(InvalidateCause cause)
         if (kv.second->state == Entry::Ready && kv.second->epoch == epoch_)
             invalidatedKeys_.insert(kv.first);
     ++epoch_;
+    epochAtomic_.fetch_add(1, std::memory_order_release);
     discardedInFlightKeys_.clear();
     droppedSeqs_.clear();
     fillsPerFrame_.clear();         // the new epoch measures its own occupancy (r2 MUST-1)
@@ -384,6 +388,7 @@ void SkeletonMemo::BumpEpoch(InvalidateCause cause)
     presentKnown_ = false;
     presentNoted_ = false;
     lastCause_.clear();
+    lastCauseSeq_.clear();
     lastCauseEmpty_.store(true, std::memory_order_release);
 }
 
@@ -545,8 +550,24 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     if (v.IsDefault() && !renderThread && form == AcquireForm::Cpu && lane_.copyPublished) {
         std::shared_ptr<std::vector<uint8_t>> copy = std::make_shared<std::vector<uint8_t>>();
         const auto fn = lane_.copyPublished;
+        const uint64_t waitEpoch = epochAtomic_.load(std::memory_order_acquire);
         lk.unlock();   // the copy runs outside the lock (a lease read: any thread)
-        const LaneSlotSource::State s = fn(id, seq, copy.get());
+        LaneSlotSource::State s = fn(id, seq, copy.get());
+        if (s == LaneSlotSource::State::Pending) {
+            // Off-render-thread CPU read raced with an active AnalysisLane worker writing this slot
+            // (Claimed/Writing): wait briefly unlocked (up to DelayBudget::kProcessingAllowanceMs = 8 ms,
+            // matching P1CpuFill.cpp) so the caller adopts the published bytes with zero duplicate compute
+            // and zero spurious LanePending skips. Exit immediately if epoch/Clear advances mid-wait.
+            const auto deadline = std::chrono::steady_clock::now() +
+                std::chrono::microseconds(static_cast<int64_t>(DelayBudget::kProcessingAllowanceMs * 1000.0));
+            while (s == LaneSlotSource::State::Pending
+                && epochAtomic_.load(std::memory_order_acquire) == waitEpoch
+                && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::yield();
+                copy->clear();
+                s = fn(id, seq, copy.get());
+            }
+        }
         lk.lock();
         if (seq != 0 && droppedSeqs_.count(seq) != 0)
             return Fail(counters_[id], id, seq, AcquireCause::FrameReleased);
@@ -972,7 +993,8 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     ++c2.filledAtRead;
     if (e->ahead)
         ++c2.aheadFilled;
-    if (!invalidatedKeys_.empty() && invalidatedKeys_.erase(key) != 0)
+    const bool invalidatedRecompute = !invalidatedKeys_.empty() && invalidatedKeys_.erase(key) != 0;
+    if (invalidatedRecompute)
         ++c2.invalidatedRecompute;   // the frame was computed before the invalidation: counted apart
     cv_.notify_all();
     fillingGuard.Disarm();
@@ -1003,12 +1025,18 @@ bool SkeletonMemo::CopyPublished(ProductId id, uint64_t seq, uint8_t* dst, size_
             return false;
         const std::shared_ptr<Entry> e = it->second;
         if (e->state == Entry::Filling) {
-            if (WaitWouldCycleLocked(e))
+            if (e->waitingOnLane || WaitWouldCycleLocked(e, /*breakOnLaneWait=*/true))
                 return false;
             const std::thread::id self = std::this_thread::get_id();
             waitingOn_[self] = e;
-            cv_.wait(lk, [&e]() { return e->state != Entry::Filling; });
+            cv_.wait(lk, [this, &e]() {
+                return e->state != Entry::Filling || e->waitingOnLane
+                    || WaitWouldCycleLocked(e, /*breakOnLaneWait=*/true);
+            });
             waitingOn_.erase(self);
+            if (e->state == Entry::Filling
+                && (e->waitingOnLane || WaitWouldCycleLocked(e, /*breakOnLaneWait=*/true)))
+                return false;
             continue;
         }
         if (e->state != Entry::Ready || e->epoch != epoch_
@@ -1017,6 +1045,62 @@ bool SkeletonMemo::CopyPublished(ProductId id, uint64_t seq, uint8_t* dst, size_
         std::memcpy(dst, e->bytes.data(), n);
         return true;
     }
+}
+
+bool SkeletonMemo::TryCopyPublished(ProductId id, uint64_t seq, uint8_t* dst, size_t n, VariantKey v) const
+{
+    std::lock_guard<std::mutex> g(mutex_);
+    const OwnerFill* ow = OwnerLocked(OwnerKey(id, AcquireForm::Cpu), v);
+    const VariantKey cv = v.Canonical(ow != nullptr ? ow->defaults : VariantKey());
+    const auto it = memo_.find(Key{ id, seq, uint8_t(AcquireForm::Cpu), cv });
+    if (it == memo_.end())
+        return false;
+    const std::shared_ptr<Entry> e = it->second;
+    if (e->state != Entry::Ready || e->epoch != epoch_
+        || e->bytes.size() != n || dst == nullptr)
+        return false;
+    std::memcpy(dst, e->bytes.data(), n);
+    return true;
+}
+
+void SkeletonMemo::LaneWaitGuard::Release()
+{
+    if (memo_ == nullptr || !entryPin_)
+        return;
+    {
+        std::lock_guard<std::mutex> g(memo_->mutex_);
+        Entry* e = static_cast<Entry*>(entryPin_.get());
+        e->waitingOnLane = false;
+    }
+    entryPin_.reset();
+    memo_ = nullptr;
+}
+
+SkeletonMemo::LaneWaitGuard SkeletonMemo::EnterLaneWait(ProductId id, uint64_t seq, AcquireForm form, VariantKey v)
+{
+    std::shared_ptr<Entry> found;
+    {
+        std::lock_guard<std::mutex> g(mutex_);
+        const OwnerFill* ow = OwnerLocked(OwnerKey(id, form), v);
+        const VariantKey cv = v.Canonical(ow != nullptr ? ow->defaults : VariantKey());
+        const auto it = memo_.find(Key{ id, seq, uint8_t(form), cv });
+        if (it != memo_.end() && it->second->state == Entry::Filling
+            && it->second->filler == std::this_thread::get_id()) {
+            found = it->second;
+            found->waitingOnLane = true;
+            cv_.notify_all();
+        }
+    }
+    return found ? LaneWaitGuard(this, std::static_pointer_cast<void>(found)) : LaneWaitGuard();
+}
+
+bool SkeletonMemo::HasLaneWaiter(ProductId id, uint64_t seq, AcquireForm form, VariantKey v) const
+{
+    std::lock_guard<std::mutex> g(mutex_);
+    const OwnerFill* ow = OwnerLocked(OwnerKey(id, form), v);
+    const VariantKey cv = v.Canonical(ow != nullptr ? ow->defaults : VariantKey());
+    const auto it = memo_.find(Key{ id, seq, uint8_t(form), cv });
+    return it != memo_.end() && it->second->state == Entry::Filling && it->second->waitingOnLane;
 }
 
 size_t SkeletonMemo::CopyPublishedPrefix(
@@ -1047,8 +1131,10 @@ AcquireResult SkeletonMemo::TryReadPublishedCpu(ProductId id, uint64_t seq, Vari
     const Key key{ id, seq, uint8_t(AcquireForm::Cpu), v };
 
     const auto it = memo_.find(key);
-    if (it != memo_.end() && it->second->state == Entry::Ready && it->second->epoch == epoch_)
+    if (it != memo_.end() && it->second->state == Entry::Ready && it->second->epoch == epoch_) {
+        const_cast<SkeletonMemo*>(this)->ServedIfAtOrAfter(id, seq);   // clear stale lastCause_ only when seq >= failed seq
         return ResultOf(it->second, AcquireStatus::Reused);
+    }
 
     const bool renderThread = OnRenderThreadLocked();
     if (renderThread && (v.IsDefault() || (lane_.matchesVariant && lane_.matchesVariant(id, v))) && lane_.read) {
@@ -1060,6 +1146,7 @@ AcquireResult SkeletonMemo::TryReadPublishedCpu(ProductId id, uint64_t seq, Vari
             r.cpu = rd.cpu;
             r.cpuBytes = rd.cpuBytes;
             r.pin = rd.pin;
+            const_cast<SkeletonMemo*>(this)->ServedIfAtOrAfter(id, seq);   // clear stale lastCause_ only when seq >= failed seq
             return r;
         }
     } else if (!renderThread && v.IsDefault() && lane_.copyPublished) {
@@ -1074,6 +1161,8 @@ AcquireResult SkeletonMemo::TryReadPublishedCpu(ProductId id, uint64_t seq, Vari
             r.cpu = copy->data();
             r.cpuBytes = copy->size();
             r.pin = copy;
+            lk.lock();
+            const_cast<SkeletonMemo*>(this)->ServedIfAtOrAfter(id, seq);   // clear stale lastCause_ only when seq >= failed seq
             return r;
         }
     }
@@ -1226,6 +1315,7 @@ void SkeletonMemo::Clear()
         }
         discardedInFlightKeys_.clear();
         droppedSeqs_.clear();
+        epochAtomic_.fetch_add(1, std::memory_order_release);
         RetireCompletedLocked(drop);
         fillsPerFrame_.clear();   // a new graph measures its own occupancy (r2 MUST-1)
         haveReleased_ = false;
@@ -1236,6 +1326,7 @@ void SkeletonMemo::Clear()
         presentNoted_ = false;
         stalledAcrossBump_ = false;
         lastCause_.clear();
+        lastCauseSeq_.clear();
         lastCauseEmpty_.store(true, std::memory_order_release);
     }
     drop.clear();
@@ -1420,12 +1511,12 @@ std::string SkeletonMemo::LastFallbackCause(ProductId id) const
     return StripPerFrameSeqTokens(LastCause(id));
 }
 
-bool SkeletonMemo::WaitWouldCycleLocked(const std::shared_ptr<Entry>& e) const
+bool SkeletonMemo::WaitWouldCycleLocked(const std::shared_ptr<Entry>& e, bool breakOnLaneWait) const
 {
     const std::thread::id self = std::this_thread::get_id();
     const Entry* cur = e.get();
     for (size_t hops = 0; cur != nullptr && cur->state == Entry::Filling && hops <= waitingOn_.size(); ++hops) {
-        if (cur->filler == self)
+        if (cur->filler == self || (breakOnLaneWait && cur->waitingOnLane))
             return true;
         const auto w = waitingOn_.find(cur->filler);
         if (w == waitingOn_.end())
@@ -1567,6 +1658,7 @@ AcquireResult SkeletonMemo::Fail(AcquireCounters& c, ProductId id, uint64_t seq,
 {
     ++c.unavailable[size_t(cause)];
     lastCause_[id] = std::string(Token(cause)) + ", frame " + std::to_string(seq);
+    lastCauseSeq_[id] = seq;
     lastCauseEmpty_.store(false, std::memory_order_release);
     AcquireResult r;
     r.status = AcquireStatus::Unavailable;

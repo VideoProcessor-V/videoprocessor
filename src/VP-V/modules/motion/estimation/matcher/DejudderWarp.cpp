@@ -136,36 +136,40 @@ if (b.x < blocks.x && b.y < blocks.y) {
         }
 #ifdef SPLIT_CELL_SAD
     // Split only when sub-block vectors diverge by > 1 half-res texel (2 full-res px), matching consistencyPixels = 1.0f.
+    // On exact SAD ties, prefer an actual sub-cell vector over a synthetic midpoint `m` (smallest norm breaks cell ties,
+    // keeping static textured (0,0) locked). Avoids dynamic-indexed local array writes (D3D11 FXC safety).
     if (length(hi - lo) > 1.0) {
         vec2 bestV = m;
         float bestS = s;
-        vec2 cands[5];
-        cands[0] = m;
-        int nCands = 1;
+        bool bestIsCell = (length(v[0] - m) <= 1e-3) || (length(v[1] - m) <= 1e-3)
+                       || (length(v[2] - m) <= 1e-3) || (length(v[3] - m) <= 1e-3);
+        float bestNorm2 = dot(m, m);
         for (int k = 0; k < 4; k++) {
             vec2 vk = v[k];
             if (!(length(vk) <= reach))
                 continue;
-            bool dup = false;
-            for (int j = 0; j < nCands; j++) {
-                // Numerical duplicate guard (<< 1/32 px S10.5 step).
-                if (length(vk - cands[j]) <= 1e-3) {
+            // Numerical duplicate guard (<< 1/32 px S10.5 step).
+            bool dup = length(vk - m) <= 1e-3;
+            for (int j = 0; j < k; j++) {
+                if (length(vk - v[j]) <= 1e-3) {
                     dup = true;
                     break;
                 }
             }
             if (dup)
                 continue;
-            cands[nCands++] = vk;
             float sk = 0.0;
             for (int y = -2; y < 10; y++)
                 for (int x = -2; x < 10; x++) {
                     ivec2 p = b * 8 + ivec2(x, y);
                     sk += abs(from_at(p) - to_lin(vec2(p) + vk));
                 }
-            if (sk < bestS) {
+            float nk = dot(vk, vk);
+            if (sk < bestS || (sk == bestS && (!bestIsCell || nk < bestNorm2))) {
                 bestS = sk;
                 bestV = vk;
+                bestIsCell = true;
+                bestNorm2 = nk;
             }
         }
         m = bestV;
@@ -290,12 +294,15 @@ if (b.x < blocks.x && b.y < blocks.y) {
     // Hierarchical: each level refines the one above with a margin that
     // covers its quantisation (one texel above is 4 texels here).
     // Level 2 (1/32 source): every vector within +-range texels.
+    // Equal-SAD ties prefer minimum displacement from center (normal flow on 1D edges, no scan-order drift).
     ivec2 v2 = ivec2(0);
     float best2 = sad_l2(b / 2, v2);
+    int best2_d2 = 0;
     for (int dy = -coarse_range; dy <= coarse_range; dy++)
         for (int dx = -coarse_range; dx <= coarse_range; dx++) {
             float s = sad_l2(b / 2, ivec2(dx, dy));
-            if (s < best2) { best2 = s; v2 = ivec2(dx, dy); }
+            int d2 = dx * dx + dy * dy;
+            if (s < best2 || (s == best2 && d2 < best2_d2)) { best2 = s; best2_d2 = d2; v2 = ivec2(dx, dy); }
         }
     // Level 1 (1/8 source), in half-texel steps: the best within +-3 of
     // zero, and the best within +-3 of the level-2 result. Both go down to
@@ -304,19 +311,23 @@ if (b.x < blocks.x && b.y < blocks.y) {
     // the next level's +-3.
     vec2 v1z = vec2(0.0);
     float best1z = sad_l1(b * 2, v1z);
+    int best1z_d2 = 0;
     for (int dy = -6; dy <= 6; dy++)
         for (int dx = -6; dx <= 6; dx++) {
             vec2 v = 0.5 * vec2(dx, dy);
             float s = sad_l1(b * 2, v);
-            if (s < best1z) { best1z = s; v1z = v; }
+            int d2 = dx * dx + dy * dy;
+            if (s < best1z || (s == best1z && d2 < best1z_d2)) { best1z = s; best1z_d2 = d2; v1z = v; }
         }
     vec2 v1c = vec2(v2 * 4);
     float best1c = sad_l1(b * 2, v1c);
+    int best1c_d2 = 0;
     for (int dy = -6; dy <= 6; dy++)
         for (int dx = -6; dx <= 6; dx++) {
             vec2 v = vec2(v2 * 4) + 0.5 * vec2(dx, dy);
             float s = sad_l1(b * 2, v);
-            if (s < best1c) { best1c = s; v1c = v; }
+            int d2 = dx * dx + dy * dy;
+            if (s < best1c || (s == best1c && d2 < best1c_d2)) { best1c = s; best1c_d2 = d2; v1c = v; }
         }
     // D1: the best within +-3 of the frame's global vector, when it is
     // confident (a pan beyond the coarse range still starts near the truth).
@@ -329,11 +340,13 @@ if (b.x < blocks.x && b.y < blocks.y) {
             vgf = gv.xy;
             v1g = gv.xy;
             float best1g = sad_l1(b * 2, v1g);
+            int best1g_d2 = 0;
             for (int dy = -6; dy <= 6; dy++)
                 for (int dx = -6; dx <= 6; dx++) {
                     vec2 v = gv.xy + 0.5 * vec2(dx, dy);
                     float s = sad_l1(b * 2, v);
-                    if (s < best1g) { best1g = s; v1g = v; }
+                    int d2 = dx * dx + dy * dy;
+                    if (s < best1g || (s == best1g && d2 < best1g_d2)) { best1g = s; best1g_d2 = d2; v1g = v; }
                 }
         }
     }
@@ -342,8 +355,12 @@ if (b.x < blocks.x && b.y < blocks.y) {
     // around zero; the exact match decides. D1 adds the block's refinement of
     // the global vector and the global vector itself (the 1/8 level can drift
     // most of a texel on fine texture; the global vector is exact on a pan).
+    // Equal-SAD ties prefer proximity to confident global pan (else zero / normal flow).
+    ivec2 tie_anchor = have_g ? ivec2(round(vgf * 4.0)) : ivec2(0);
     ivec2 best = ivec2(0);
     float best_sad = sad(o, best);
+    ivec2 best_dv = abs(best - tie_anchor);
+    uint best_d2 = min(uint(best_dv.x) * uint(best_dv.x) + uint(best_dv.y) * uint(best_dv.y), 0x1ffffeu);
     // 11a E1: the previous frame's vector of this block (half-resolution
     // pixels) as one more start.
     vec2 vpt = use_temporal != 0 ? texelFetch(previous, b, 0).xy * 0.25 : vec2(0.0);
@@ -361,14 +378,18 @@ if (b.x < blocks.x && b.y < blocks.y) {
             for (int dx = -3; dx <= 3; dx++) {
                 ivec2 v = centre + ivec2(dx, dy);
                 float s = sad(o, v);
-                if (s < best_sad) { best_sad = s; best = v; }
+                ivec2 dv = abs(v - tie_anchor);
+                uint d2 = min(uint(dv.x) * uint(dv.x) + uint(dv.y) * uint(dv.y), 0x1ffffeu);
+                if (s < best_sad || (s == best_sad && d2 < best_d2)) { best_sad = s; best_d2 = d2; best = v; }
             }
     }
     for (int dy = -2; dy <= 2; dy++)
         for (int dx = -2; dx <= 2; dx++) {
             ivec2 v = ivec2(dx, dy);
             float s = sad(o, v);
-            if (s < best_sad) { best_sad = s; best = v; }
+            ivec2 dv = abs(v - tie_anchor);
+            uint d2 = min(uint(dv.x) * uint(dv.x) + uint(dv.y) * uint(dv.y), 0x1ffffeu);
+            if (s < best_sad || (s == best_sad && d2 < best_d2)) { best_sad = s; best_d2 = d2; best = v; }
         }
 
     // Half-pixel refinement (bilinear samples of `to`).
@@ -569,8 +590,7 @@ if (run && l2_cached) {
 }
 sync_group();
 {
-    // The serial pick starts from the zero vector (rank -1).
-    int centre = coarse_range * side + coarse_range;
+    // Equal-SAD ties prefer minimum displacement from zero (matches SEARCH_BODY_SERIAL bit-for-bit).
     float bs = 0.0;
     int br = PK_EMPTY;
     if (run)
@@ -586,7 +606,8 @@ sync_group();
             } else {
                 s = sad_l2(b / 2, ivec2(dx, dy));
             }
-            int r = i == centre ? -1 : i;
+            int d2 = dx * dx + dy * dy;
+            int r = (d2 << 12) | i;
             if (pk_better(s, r, bs, br)) { bs = s; br = r; }
         }
     pk_s[li] = bs;
@@ -598,7 +619,8 @@ sync_group();
 if (run && lead) {
     float best2;
     int r = pk_final(best2);
-    s_v2 = r < 0 ? ivec2(0) : ivec2(r % side - coarse_range, r / side - coarse_range);
+    int idx2 = r & 4095;
+    s_v2 = r == PK_EMPTY ? ivec2(0) : ivec2(idx2 % side - coarse_range, idx2 / side - coarse_range);
 }
 sync_group();
 ivec2 v2 = s_v2;
@@ -607,13 +629,15 @@ ivec2 v2 = s_v2;
 // result and (D1) around a confident global vector; thread-local reduction
 // across each start's 169 candidates (zero per-candidate SAD arrays).
 bool have_g = false;
+bool gv_conf = false;
 vec2 vgf = vec2(0.0);
 if (use_global != 0) {
     vec4 gv = texelFetch(global_vec, ivec2(0), 0);
+    gv_conf = (gv.w > 0.5 && gv.z < 0.9);
 #ifdef GLOBAL_TWO
     if (gv.w > 0.5) {   // M2: a start whether or not D1 is confident
 #else
-    if (gv.w > 0.5 && gv.z < 0.9) {
+    if (gv_conf) {
 #endif
         have_g = true;
         vgf = gv.xy;
@@ -664,7 +688,8 @@ sync_group();
     if (run)
         for (int i = li; i < 169; i += NT) {
             int dx = i % 13 - 6, dy = i / 13 - 6;
-            int r = i == 84 ? -1 : i;
+            int d2 = dx * dx + dy * dy;
+            int r = (d2 << 9) | i;
             float sz = sad_l1_tab(0, dx, dy);
             if (pk_better(sz, r, bz, rz)) { bz = sz; rz = r; }
             float sc = sad_l1_tab(1, dx, dy);
@@ -713,9 +738,8 @@ if (run && lead) {
         }
         rr[j] = br;
     }
-    // Rank -1 (the centre) and an empty list (no global start) keep the
-    // serial pick's first candidate: the start itself.
-#define L1_STEP(r) ((r) < 0 || (r) == PK_EMPTY ? vec2(0.0) : 0.5 * vec2((r) % 13 - 6, (r) / 13 - 6))
+    // Decode minimum-distance packed rank ((d2 << 9) | idx): PK_EMPTY keeps the start itself.
+#define L1_STEP(r) ((r) == PK_EMPTY ? vec2(0.0) : 0.5 * vec2(((r) & 511) % 13 - 6, ((r) & 511) / 13 - 6))
     vec2 v1z = L1_STEP(rr[0]);
     vec2 v1c = vec2(v2 * 4) + L1_STEP(rr[1]);
     vec2 v1g = vgf + (have_g ? L1_STEP(rr[2]) : vec2(0.0));
@@ -758,11 +782,13 @@ if (run) {
 }
 sync_group();
 int ns = run ? s_centres[0].x : 0;
+ivec2 tie_anchor = gv_conf ? ivec2(round(vgf * 4.0)) : ivec2(0);
 {
     float bs = 0.0;
     int br = PK_EMPTY;
     // Candidate 0 (zero vector, rank 0) and the 5x5 around zero (ranks 1 + 49*ns + li, li != 12),
-    // scored from the zero-centred to_win[324] already loaded above.
+    // scored from the zero-centred to_win[324] already loaded above. Equal-SAD ties prefer
+    // proximity to confident global pan (else zero / normal flow), packed above the 10-bit rank.
     if (run && li < 25) {
         int dx = li % 5 - 2;
         int dy = li / 5 - 2;
@@ -775,7 +801,10 @@ int ns = run ? s_centres[0].x : 0;
         }
         if (!repeat) {
             float s = sad_win_cached(dx, dy);
-            if (pk_better(s, rank, bs, br)) { bs = s; br = rank; }
+            ivec2 dv = abs(v - tie_anchor);
+            uint d2 = min(uint(dv.x) * uint(dv.x) + uint(dv.y) * uint(dv.y), 0x1ffffeu);
+            int pr = int((d2 << 10u) | uint(rank));
+            if (pk_better(s, pr, bs, br)) { bs = s; br = pr; }
         }
     }
     // Each start k = 1..ns: load its 18x18 to_win[324] cooperatively across all NT threads,
@@ -799,7 +828,10 @@ int ns = run ? s_centres[0].x : 0;
             if (!repeat) {
                 int rank = 1 + (k - 1) * 49 + li;
                 float s = sad_win_cached(dx, dy);
-                if (pk_better(s, rank, bs, br)) { bs = s; br = rank; }
+                ivec2 dv = abs(v - tie_anchor);
+                uint d2 = min(uint(dv.x) * uint(dv.x) + uint(dv.y) * uint(dv.y), 0x1ffffeu);
+                int pr = int((d2 << 10u) | uint(rank));
+                if (pk_better(s, pr, bs, br)) { bs = s; br = pr; }
             }
         }
     }
@@ -814,7 +846,7 @@ ivec2 best = ivec2(0);
 if (run && lead) {
     int r = pk_final(best_sad);
     int start;
-    half_cand(r, best, start);
+    half_cand(r & 1023, best, start);
     s_best = best;
 }
 sync_group();
@@ -935,19 +967,47 @@ if (b.x < blocks.x && b.y < blocks.y) {
     if (use_temporal != 0)
         cand[nc++] = texelFetch(previous, b, 0).xy;
     vec4 gv = texelFetch(global_vec, ivec2(0), 0);
-    if (use_global != 0 && gv.w > 0.5 && gv.z < 0.9)
+    int gvIdx = -1;
+    if (use_global != 0 && gv.w > 0.5 && gv.z < 0.9) {
+        gvIdx = nc;
         cand[nc++] = gv.xy * 4.0;
+    }
     if (use_of != 0)
         cand[nc++] = texelFetch(of_vec, b, 0).xy;
     vec2 med = nn > 0 ? vec2(vpu_median_upper(xs, nn), vpu_median_upper(ys, nn)) : cand[0];
     vec2 best = cand[0];
     float best_sad = sad_sub(o, best);
     float best_score = best_sad / 144.0 + lambda * 2.0 * length(best - med);
+    float gv_sad = best_sad;
     for (int k = 1; k < 12; k++) {
         if (k >= nc) break;
         float s = sad_sub(o, cand[k]);
+        if (k == gvIdx) gv_sad = s;
         float score = s / 144.0 + lambda * 2.0 * length(cand[k] - med);
         if (score < best_score) { best_score = score; best_sad = s; best = cand[k]; }
+    }
+    if (gvIdx >= 0 && gv_sad <= best_sad) {
+        vec2 gvc = cand[gvIdx];
+        bool has_dx = false;
+        bool has_dy = false;
+        for (int ry = -2; ry < 10 && !(has_dx && has_dy); ry++) {
+            float rref = from_at(o + ivec2(-2, ry));
+            for (int rx = -2; rx < 10; rx++) {
+                float rv = from_at(o + ivec2(rx, ry));
+                if (rv != rref) has_dx = true;
+                if (ry > -2 && rv != from_at(o + ivec2(rx, -2))) has_dy = true;
+            }
+        }
+        bool flat0d = !has_dx && !has_dy;
+        bool edge1dX = has_dx && !has_dy && abs(gvc.x - best.x) <= 1.0 && abs(best.x) >= 1.0;
+        bool edge1dY = !has_dx && has_dy && abs(gvc.y - best.y) <= 1.0 && abs(best.y) >= 1.0;
+        // Mixed seam rescue: when flat/zero neighbors pulled `med` away from confident global pan, allow gv to win
+        // only under strict photometric dominance (<= 0.5 8-bit LSB/px quantization floor = 72/144 and <= 1/4 best_sad).
+        bool gvDom = (gv_sad < best_sad) && (gv_sad <= 0.25 * best_sad) && (gv_sad <= 72.0);
+        if (flat0d || edge1dX || edge1dY || gvDom) {
+            best = gvc;
+            best_sad = gv_sad;
+        }
     }
     vec2 fbest = best;
     for (int dy = -1; dy <= 1; dy++)
@@ -1041,6 +1101,7 @@ shared vec2 rf_cand[2][12];
 shared vec2 rf_med[2];
 shared int rf_nc[2];
 shared int rf_dup[2][16];
+shared int rf_gv_idx[2];
 
 float rf_sad_sub(int sub, ivec2 o, vec2 v)
 {
@@ -1100,8 +1161,12 @@ if (run && lead) {
     if (use_temporal != 0)
         rf_cand[sub][nc++] = texelFetch(previous, b, 0).xy;
     vec4 gv = texelFetch(global_vec, ivec2(0), 0);
-    if (use_global != 0 && gv.w > 0.5 && gv.z < 0.9)
+    int gvIdx = -1;
+    if (use_global != 0 && gv.w > 0.5 && gv.z < 0.9) {
+        gvIdx = nc;
         rf_cand[sub][nc++] = gv.xy * 4.0;
+    }
+    rf_gv_idx[sub] = gvIdx;
     if (use_of != 0)
         rf_cand[sub][nc++] = texelFetch(of_vec, b, 0).xy;
     rf_med[sub] = nn > 0 ? vec2(vpu_median_upper(xs, nn), vpu_median_upper(ys, nn)) : rf_cand[sub][0];
@@ -1136,6 +1201,34 @@ if (run && lead) {
         float s = dup >= 0 ? rf_sads[sub * 16 + dup] : rf_sads[sub * 16 + k];
         float score = s / 144.0 + lambda * 2.0 * length(rf_cand[sub][k] - med);
         if (score < best_score) { best_score = score; best_sad = s; best = rf_cand[sub][k]; }
+    }
+    int gvIdx = rf_gv_idx[sub];
+    if (gvIdx >= 0) {
+        int gdup = rf_dup[sub][gvIdx];
+        float gs = gdup >= 0 ? rf_sads[sub * 16 + gdup] : rf_sads[sub * 16 + gvIdx];
+        if (gs <= best_sad) {
+            vec2 gvc = rf_cand[sub][gvIdx];
+            bool has_dx = false;
+            bool has_dy = false;
+            int base = sub * 144;
+            for (int ry = 0; ry < 12 && !(has_dx && has_dy); ry++) {
+                float rref = rf_from[base + ry * 12];
+                for (int rx = 0; rx < 12; rx++) {
+                    float rv = rf_from[base + ry * 12 + rx];
+                    if (rv != rref) has_dx = true;
+                    if (ry > 0 && rv != rf_from[base + rx]) has_dy = true;
+                }
+            }
+            bool flat0d = !has_dx && !has_dy;
+            bool edge1dX = has_dx && !has_dy && abs(gvc.x - best.x) <= 1.0 && abs(best.x) >= 1.0;
+            bool edge1dY = !has_dx && has_dy && abs(gvc.y - best.y) <= 1.0 && abs(best.y) >= 1.0;
+            // Mixed seam rescue: mirror REFINE_BODY_SERIAL bit-identically (<= 0.5 LSB/px = 72/144 and <= 1/4 best_sad).
+            bool gvDom = (gs < best_sad) && (gs <= 0.25 * best_sad) && (gs <= 72.0);
+            if (flat0d || edge1dX || edge1dY || gvDom) {
+                best = gvc;
+                best_sad = gs;
+            }
+        }
     }
     rf_best[sub] = best;
     rf_best_sad[sub] = best_sad;
@@ -1308,15 +1401,60 @@ if (b.x < size.x && b.y < size.y) {
         ivec2 psz = textureSize(luma_a, 0);
         bool same = true;
         bool any_px = false;
-        for (int y = 0; y < bs.y && same; y++)
+#ifndef SAME_TEX
+        bool has_dx = false;
+        bool has_dy = false;
+#endif
+        for (int y = 0; y < bs.y && same; y++) {
+#ifndef SAME_TEX
+            bool row_set = false;
+            float row_ref = 0.0;
+#endif
             for (int x = 0; x < bs.x; x++) {
                 ivec2 p = o + ivec2(x, y);
                 if (p.x >= psz.x || p.y >= psz.y)
                     continue;
                 any_px = true;
-                if (texelFetch(luma_a, p, 0).r != texelFetch(luma_b, p, 0).r) { same = false; break; }
+#ifdef SAME_TEX
+                break;
+#else
+                float va = texelFetch(luma_a, p, 0).r;
+                if (va != texelFetch(luma_b, p, 0).r) { same = false; break; }
+                if (!row_set) { row_ref = va; row_set = true; }
+                else if (va != row_ref) { has_dx = true; }
+                if (!has_dy && y + 1 < bs.y && p.y + 1 < psz.y) {
+                    if (va != texelFetch(luma_a, ivec2(p.x, p.y + 1), 0).r) has_dy = true;
+                }
+#endif
             }
+#ifdef SAME_TEX
+            if (any_px) break;
+#endif
+        }
+#ifndef SAME_TEX
+        if (same && any_px && !(has_dx && has_dy) && (o.x + bs.x > psz.x || o.y + bs.y > psz.y)) {
+            ivec2 to = clamp(o, ivec2(0), max(ivec2(0), psz - bs));
+            for (int y = 0; y < bs.y && !(has_dx && has_dy); y++) {
+                ivec2 p0 = to + ivec2(0, y);
+                if (p0.x >= psz.x || p0.y >= psz.y) continue;
+                float rref = texelFetch(luma_a, p0, 0).r;
+                for (int x = 0; x < bs.x; x++) {
+                    ivec2 p = to + ivec2(x, y);
+                    if (p.x >= psz.x || p.y >= psz.y) continue;
+                    float va = texelFetch(luma_a, p, 0).r;
+                    if (va != rref) has_dx = true;
+                    if (!has_dy && y + 1 < bs.y && p.y + 1 < psz.y) {
+                        if (va != texelFetch(luma_a, ivec2(p.x, p.y + 1), 0).r) has_dy = true;
+                    }
+                }
+            }
+        }
+#endif
+#ifdef SAME_TEX
         if (same && any_px) {
+#else
+        if (same && any_px && has_dx && has_dy) {
+#endif
 #ifdef SUB_FIELD
             imageStore(field_io, b, vec4(0.0, 0.0, 1.0, 1.0));
 #else
@@ -1338,18 +1476,64 @@ if (b.x < size.x && b.y < size.y) {
         ivec2 psz = textureSize(luma_a, 0);
         bool same = true;
         bool any_px = false;
-        for (int y = 0; y < bs.y && same; y++)
+#ifndef SAME_TEX
+        bool has_dx = false;
+        bool has_dy = false;
+#endif
+        for (int y = 0; y < bs.y && same; y++) {
+#ifndef SAME_TEX
+            bool row_set = false;
+            float row_ref = 0.0;
+#endif
             for (int x = 0; x < bs.x; x++) {
                 ivec2 p = o + ivec2(x, y);
                 if (p.x >= psz.x || p.y >= psz.y)
                     continue;
                 any_px = true;
-                if (texelFetch(luma_a, p, 0).r != texelFetch(luma_b, p, 0).r) { same = false; break; }
-            }
-#ifdef SUB_FIELD
-        imageStore(dst, b, (same && any_px) ? vec4(0.0, 0.0, 1.0, 1.0) : f);
+#ifdef SAME_TEX
+                break;
 #else
-        imageStore(dst, b, (same && any_px) ? vec4(0.0, 0.0, 1.0, 0.0) : f);
+                float va = texelFetch(luma_a, p, 0).r;
+                if (va != texelFetch(luma_b, p, 0).r) { same = false; break; }
+                if (!row_set) { row_ref = va; row_set = true; }
+                else if (va != row_ref) { has_dx = true; }
+                if (!has_dy && y + 1 < bs.y && p.y + 1 < psz.y) {
+                    if (va != texelFetch(luma_a, ivec2(p.x, p.y + 1), 0).r) has_dy = true;
+                }
+#endif
+            }
+#ifdef SAME_TEX
+            if (any_px) break;
+#endif
+        }
+#ifndef SAME_TEX
+        if (same && any_px && !(has_dx && has_dy) && (o.x + bs.x > psz.x || o.y + bs.y > psz.y)) {
+            ivec2 to = clamp(o, ivec2(0), max(ivec2(0), psz - bs));
+            for (int y = 0; y < bs.y && !(has_dx && has_dy); y++) {
+                ivec2 p0 = to + ivec2(0, y);
+                if (p0.x >= psz.x || p0.y >= psz.y) continue;
+                float rref = texelFetch(luma_a, p0, 0).r;
+                for (int x = 0; x < bs.x; x++) {
+                    ivec2 p = to + ivec2(x, y);
+                    if (p.x >= psz.x || p.y >= psz.y) continue;
+                    float va = texelFetch(luma_a, p, 0).r;
+                    if (va != rref) has_dx = true;
+                    if (!has_dy && y + 1 < bs.y && p.y + 1 < psz.y) {
+                        if (va != texelFetch(luma_a, ivec2(p.x, p.y + 1), 0).r) has_dy = true;
+                    }
+                }
+            }
+        }
+#endif
+#ifdef SAME_TEX
+        bool is_still = same && any_px;
+#else
+        bool is_still = same && any_px && has_dx && has_dy;
+#endif
+#ifdef SUB_FIELD
+        imageStore(dst, b, is_still ? vec4(0.0, 0.0, 1.0, 1.0) : f);
+#else
+        imageStore(dst, b, is_still ? vec4(0.0, 0.0, 1.0, 0.0) : f);
 #endif
     }
 }
@@ -2264,15 +2448,60 @@ if (sb.x < subs.x && sb.y < subs.y) {
         ivec2 psz = textureSize(luma_a, 0);
         bool same = true;
         bool any_px = false;
-        for (int y = 0; y < 8 && same; y++)
+#ifndef SAME_TEX
+        bool has_dx = false;
+        bool has_dy = false;
+#endif
+        for (int y = 0; y < 8 && same; y++) {
+#ifndef SAME_TEX
+            bool row_set = false;
+            float row_ref = 0.0;
+#endif
             for (int x = 0; x < 8; x++) {
                 ivec2 p = o + ivec2(x, y);
                 if (p.x >= psz.x || p.y >= psz.y)
                     continue;
                 any_px = true;
-                if (texelFetch(luma_a, p, 0).r != texelFetch(luma_b, p, 0).r) { same = false; break; }
+#ifdef SAME_TEX
+                break;
+#else
+                float va = texelFetch(luma_a, p, 0).r;
+                if (va != texelFetch(luma_b, p, 0).r) { same = false; break; }
+                if (!row_set) { row_ref = va; row_set = true; }
+                else if (va != row_ref) { has_dx = true; }
+                if (!has_dy && y + 1 < 8 && p.y + 1 < psz.y) {
+                    if (va != texelFetch(luma_a, ivec2(p.x, p.y + 1), 0).r) has_dy = true;
+                }
+#endif
             }
+#ifdef SAME_TEX
+            if (any_px) break;
+#endif
+        }
+#ifndef SAME_TEX
+        if (same && any_px && !(has_dx && has_dy) && (o.x + 8 > psz.x || o.y + 8 > psz.y)) {
+            ivec2 to = clamp(o, ivec2(0), max(ivec2(0), psz - ivec2(8)));
+            for (int y = 0; y < 8 && !(has_dx && has_dy); y++) {
+                ivec2 p0 = to + ivec2(0, y);
+                if (p0.x >= psz.x || p0.y >= psz.y) continue;
+                float rref = texelFetch(luma_a, p0, 0).r;
+                for (int x = 0; x < 8; x++) {
+                    ivec2 p = to + ivec2(x, y);
+                    if (p.x >= psz.x || p.y >= psz.y) continue;
+                    float va = texelFetch(luma_a, p, 0).r;
+                    if (va != rref) has_dx = true;
+                    if (!has_dy && y + 1 < 8 && p.y + 1 < psz.y) {
+                        if (va != texelFetch(luma_a, ivec2(p.x, p.y + 1), 0).r) has_dy = true;
+                    }
+                }
+            }
+        }
+#endif
+#ifdef SAME_TEX
         sub_still = same && any_px;
+#else
+        sub_still = same && any_px && has_dx && has_dy;
+#endif
     }
 #endif
     if (sub_still) {
@@ -2375,8 +2604,20 @@ if (q.x < size.x && q.y < size.y) {
         // moving edge the output position's own vector is the wrong one).
         float sc = shift * strength_scale();
         vec2 va = field_vector_all(lc);
-        va = field_vector_all(lc - sc * va);
-        va = field_vector_all(lc - sc * va);
+        {
+            vec2 va1 = field_vector_all(lc - sc * va);
+            float vl2 = dot(va, va);
+            if (((floatBitsToUint(va1.x) & 0x7f800000u) != 0x7f800000u) &&
+                ((floatBitsToUint(va1.y) & 0x7f800000u) != 0x7f800000u) &&
+                !(vl2 >= 4.0 && (dot(va1, va1) < 0.00390625 || (dot(va1, va1) < 0.5 * vl2 && abs(sc) * length(va - va1) > 2.0))))
+                va = va1;
+            va1 = field_vector_all(lc - sc * va);
+            vl2 = dot(va, va);
+            if (((floatBitsToUint(va1.x) & 0x7f800000u) != 0x7f800000u) &&
+                ((floatBitsToUint(va1.y) & 0x7f800000u) != 0x7f800000u) &&
+                !(vl2 >= 4.0 && (dot(va1, va1) < 0.00390625 || (dot(va1, va1) < 0.5 * vl2 && abs(sc) * length(va - va1) > 2.0))))
+                va = va1;
+        }
 #ifdef OBJECT
         va = object_scale(va);
 #endif
@@ -2391,7 +2632,7 @@ if (q.x < size.x && q.y < size.y) {
 #ifdef OBJECT
             vl = object_scale(vl);
 #endif
-            if (length(from * luma_scale + sc * vl - lc) > land_a) m = 0.0;
+            if (land_a > 0.0 && length(from * luma_scale + sc * vl - lc) > land_a) m = 0.0;
         }
 #endif
 #ifdef PIXEL_MOTION
@@ -2439,9 +2680,22 @@ if (q.x < size.x && q.y < size.y) {
 #ifdef PIXEL_TRUST
     if (texelFetch(frame_trust, ivec2(0), 0).r >= min_trusted_share) {
         float sc = shift * strength_scale();
-        vec2 va = field_vector_all(c * chroma_scale);
-        va = field_vector_all(c * chroma_scale - sc * va);
-        va = field_vector_all(c * chroma_scale - sc * va);
+        vec2 cc = c * chroma_scale;
+        vec2 va = field_vector_all(cc);
+        {
+            vec2 va1 = field_vector_all(cc - sc * va);
+            float vl2 = dot(va, va);
+            if (((floatBitsToUint(va1.x) & 0x7f800000u) != 0x7f800000u) &&
+                ((floatBitsToUint(va1.y) & 0x7f800000u) != 0x7f800000u) &&
+                !(vl2 >= 4.0 && (dot(va1, va1) < 0.00390625 || (dot(va1, va1) < 0.5 * vl2 && abs(sc) * length(va - va1) > 2.0))))
+                va = va1;
+            va1 = field_vector_all(cc - sc * va);
+            vl2 = dot(va, va);
+            if (((floatBitsToUint(va1.x) & 0x7f800000u) != 0x7f800000u) &&
+                ((floatBitsToUint(va1.y) & 0x7f800000u) != 0x7f800000u) &&
+                !(vl2 >= 4.0 && (dot(va1, va1) < 0.00390625 || (dot(va1, va1) < 0.5 * vl2 && abs(sc) * length(va - va1) > 2.0))))
+                va = va1;
+        }
 #ifdef OBJECT
         va = object_scale(va);
 #endif
@@ -2453,7 +2707,7 @@ if (q.x < size.x && q.y < size.y) {
 #ifdef OBJECT
             vl = object_scale(vl);
 #endif
-            if (length(from * chroma_scale + sc * vl - c * chroma_scale) > land_a) m = 0.0;
+            if (land_a > 0.0 && length(from * chroma_scale + sc * vl - cc) > land_a) m = 0.0;
         }
 #endif
 #ifdef PIXEL_MOTION
@@ -2803,7 +3057,7 @@ if (q.x < size.x && q.y < size.y) {
 		const char* header = headerCache.Get(headerKey, [&]() {
 			return std::string(inPlace ? "#define IN_PLACE 1\n" : "") +
 				(subField ? "#define SUB_FIELD 1\n" : "") +
-				(same ? "#define luma_b luma_a\n" : "") + (usePicture ? "#define PICTURE 1\n" : "") + STILL_ZERO_HEADER;
+				(same ? "#define SAME_TEX 1\n#define luma_b luma_a\n" : "") + (usePicture ? "#define PICTURE 1\n" : "") + STILL_ZERO_HEADER;
 		});
 		if (inPlace)
 		{
@@ -3809,6 +4063,9 @@ if (b.x < blocks.x && b.y < blocks.y) {
     vec4 f = vf_tile[loc.y + 1][loc.x + 1];
     if (f.z > 0.5) {
         ivec2 hs = textureSize(from_half, 0);
+        // Match FrameInterpolator::sample_trusted_motion: a moving block (>= 2 px) must not be diluted by adjacent
+        // trusted still neighbors (< 1/16 px) during verification, or rigid moving edges next to static overlays fail verify.
+        bool ownMoving = dot(f.xy, f.xy) >= 4.0;
         float bad = 0.0;
         for (int y = 0; y < 8; y++)
             for (int x = 0; x < 8; x++) {
@@ -3824,7 +4081,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
                         ivec2 ti = g0 + ivec2(xx, yy) - wg0;
                         vec4 n = vf_tile[ti.y][ti.x];
                         float w = (xx == 1 ? t.x : 1.0 - t.x) * (yy == 1 ? t.y : 1.0 - t.y);
-                        if (n.z > 0.5) { v += w * n.xy; ws += w; }
+                        if (n.z > 0.5 && !(ownMoving && dot(n.xy, n.xy) < 0.00390625)) { v += w * n.xy; ws += w; }
                     }
                 v = ws > 0.0 ? v / ws : f.xy;
                 float e = abs(texelFetch(from_half, p, 0).r - texture(to_half, (vec2(p) + v * 0.5 + vec2(0.5)) / vec2(hs)).r);
@@ -5364,7 +5621,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 					(subStillPicture ? 4u : 0u);
 				const char* subTrustHeader = subTrustHeaders.Get(stKey, [&]() {
 					return std::string(fuseSubStillZero ? "#define WITH_STILL_ZERO 1\n" : "") +
-						((fuseSubStillZero && subStillSame) ? "#define luma_b luma_a\n" : "") +
+						((fuseSubStillZero && subStillSame) ? "#define SAME_TEX 1\n#define luma_b luma_a\n" : "") +
 						(subStillPicture ? "#define PICTURE 1\n" : "") + STILL_ZERO_HEADER;
 				});
 				if (!Dispatch("VideoProcessor de-judder: sub-block trust (11a E2)", subTrustHeader, SUB_TRUST_BODY,

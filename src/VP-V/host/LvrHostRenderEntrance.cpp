@@ -41,6 +41,7 @@ namespace
 	using VpvHostInternal::AlphaSourceFormatKey;
 	using VpvHostInternal::ClearSceneSeamDemand;
 	using VpvHostInternal::IsNativeRgbUpload;
+	using VpvHostInternal::IsNativePlanarUpload;
 	using VpvHostInternal::LoadTestShaderCacheOverrideOnce;
 	using VpvHostInternal::OriginalPathwayOf;
 	using VpvHostInternal::PerformanceCounterNow;
@@ -849,6 +850,72 @@ int VpvHostAccess::TryUploadRawOrDv(
 
 	if (!payloadRaw)
 	{
+		// Single-upload EarlyUpload consume path for native planar P010 / P210: when the frame
+		// already landed on the GPU via EarlyUpload, unpack it directly on the GPU into
+		// s.textures[0..1] (R16 / RG16) and return 1 so Bill's render-thread pl_upload_plane is
+		// skipped completely (one upload total, zero duplicate upload at every resolution).
+		// If the early slot is absent/late or unpack declines, fall through (return 0) to Bill's
+		// render-thread pl_upload_plane cleanly (still a single upload).
+		if (!nativeRgbUpload && !state.dolbyVisionTunnel && s.d3d11 &&
+			convertedPayload && Vpv::Capture::IsNativePlanarEarly(*convertedPayload))
+		{
+			const Vpv::Capture::PayloadExtension* const planarCap =
+				Vpv::Capture::CaptureOf(*convertedPayload);
+			if (planarCap && GpuCaptureUnpack::SupportsTwoPlane(planarCap->rawEncoding))
+			{
+				EarlyUpload::Slot* slot = nullptr;
+				const double uploadCpuStart = PassTimerHook::Hook::NowMs();
+				ImplState::EarlyTake take;
+				const pl_tex early = VpvImpl::EarlyTexture(s, *convertedPayload, slot, &take);
+				if (early)
+				{
+					if (!s.captureUnpack)
+						s.captureUnpack = std::make_unique<GpuCaptureUnpack>(s.log, s.d3d11->gpu);
+					pl_tex planes[2] = { s.textures[0], s.textures[1] };
+					const bool unpacked = s.captureUnpack->Unpack(
+						planarCap->rawEncoding,
+						nullptr,
+						planarCap->rawRowBytes,
+						width,
+						height,
+						planes,
+						early);
+					// Always write back recreated plane handles even if PassDetailed failed so
+					// s.textures[0..1] never dangle after pl_tex_recreate freed the old textures.
+					s.textures[0] = planes[0];
+					s.textures[1] = planes[1];
+					if (slot)
+						s.earlyUpload->Used(*slot);
+					VpvImpl::BookUploadTimers(s, early, take, uploadCpuStart);
+					if (unpacked)
+					{
+						image.planes[0] = pl_plane{};
+						image.planes[0].texture = planes[0];
+						image.planes[0].components = 1;
+						image.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+						image.planes[0].shift_x = 0.0f;
+						image.planes[0].shift_y = 0.0f;
+						image.planes[0].flipped = state.invertedVertical;
+						image.planes[1] = pl_plane{};
+						image.planes[1].texture = planes[1];
+						image.planes[1].components = 2;
+						image.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+						image.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+						image.planes[1].shift_x = 0.0f;
+						image.planes[1].shift_y = 0.0f;
+						image.planes[1].flipped = state.invertedVertical;
+						image.num_planes = 2;
+						s.dejudderRgbLuma = nullptr;
+						reportYcbcrIngress();
+						return 1;
+					}
+				}
+				else
+				{
+					VpvImpl::BookUploadTimers(s, nullptr, take, uploadCpuStart);
+				}
+			}
+		}
 		// R10b / R10l with native_rgb_ingest off (or after GPU unpack failure): Bill's native RGB
 		// path skips the conversion thread and D3D11 cannot upload packed 10-bit R10b/R10l directly
 		// via pl_upload_plane; convert to 2-plane P010 on the CPU instead.
@@ -1192,8 +1259,10 @@ void VpvHostAccess::FinishUploadedImageRepr(
 	else
 	{
 		s->dejudderRgbLuma = nullptr;
+		const bool hasNonPlanarEarlyConverted = convertedPayload &&
+			!Vpv::Capture::IsNativePlanarEarly(*convertedPayload);
 		VideoFrameFormatterOutputContract contract{};
-		if (convertedPayload)
+		if (hasNonPlanarEarlyConverted)
 		{
 			contract = convertedPayload->contract;
 		}
@@ -1209,8 +1278,10 @@ void VpvHostAccess::FinishUploadedImageRepr(
 		const int chromaHeight = s->lastLossless422Upload
 			? s->drawHeight
 			: (s->drawHeight + 1) / 2;
+		const std::shared_ptr<const VpvHostAccess::ImplState::ConvertedPayload> estimateCurrentPayload =
+			hasNonPlanarEarlyConverted ? convertedPayload : nullptr;
 		s->UpdateDejudderEstimate(
-			s->dejudderNextConvertedPayload, convertedPayload, contract,
+			s->dejudderNextConvertedPayload, estimateCurrentPayload, contract,
 			s->drawWidth, s->drawHeight, s->drawRowBytes, chromaHeight,
 			s->lastLossless422Upload, state.invertedVertical,
 			s->drawSourceSequence, s->drawCadenceRepeat, false,
@@ -1394,6 +1465,16 @@ void VpvHostAccess::OnEntrance(
 		captureRateHz,
 		nominalSourceRateHz,
 		state);
+	// Sync EarlyUpload for native planar P010/P210 AFTER NotifyEntrance + PlanEntrance so any
+	// active Tier::T1 consumers declare VRAM first and EarlyUploadPolicy observes real DXGI usage
+	// across all formats/resolutions (independent of which processing modules are enabled).
+	// EarlyUpload::Open runs asynchronously on the early-upload worker so Frame 1 incurs zero
+	// D3D11CreateDevice render-thread stall and Frame 2+ already has the upload device open.
+	if (!s.pipelineSlots.OriginalPathway() && s.d3d11 && state.displayMode &&
+		IsNativePlanarUpload(state.videoFrameEncoding, videoConversionOverride, state.dolbyVisionTunnel))
+	{
+		VpvImpl::SyncEarlyUpload(s, static_cast<size_t>(Vpv::FileEncoding::BytesPerFrame(state)));
+	}
 	s.shaderCompile.Mark(s.cache, "entrance planner (analysis lane, source analysis, entrance params)");   // L2 stage A mark
 }
 
@@ -1451,6 +1532,15 @@ void VpvHostAccess::AfterRender(
 	s.repeatReuse.NoteRendered(s.repeatReuse.Key(), rendered && !retried);
 	s.ReportRenderErrors();
 	s.dynamicDrive.CollectMeasurements();
+	// SchedulerContract R8: withhold optional post-submit GPU gap work while draining a queue backlog
+	// (qSize > target), matching AfterPresent's spareBacklogDrain guard.
+	bool renderBacklogDrain = false;
+	if (s.ownerRenderer)
+	{
+		std::lock_guard<std::mutex> queueGuard(s.ownerRenderer->m_queueMutex);
+		const size_t qTarget = s.ownerRenderer->PrefillTargetLocked();
+		renderBacklogDrain = (qTarget > 0u && s.ownerRenderer->m_frameQueue.size() > qTarget);
+	}
 	// Fix soak-shader / L2: AfterPresent always runs (even when !rendered) and is the single authoritative FrameEnd site,
 	// so Frame 1's deferred FrameQuiet work is billed to Frame 1 and failed !rendered frames never double-close the window.
 	RendererExtension::NotifyAfterRender(
@@ -1459,7 +1549,9 @@ void VpvHostAccess::AfterRender(
 		static_cast<int64_t>(frameGeneration),
 		static_cast<int>(errors),
 		retried ? 1 : 0,
-		rendered);
+		rendered,
+		nullptr,
+		renderBacklogDrain);
 }
 
 unsigned int VpvHostAccess::PlanPresentInterval(void* h)
@@ -1591,6 +1683,17 @@ void VpvHostAccess::AfterPresent(
 	if (kind == RendererExtension::AfterPresentKind::NoExtras)
 		s.UpdateRenderAheadBudget(effectiveCaptureHz);
 
+	// SchedulerContract R8 ("no slot or overload action may skip, repeat or delay a presentation"):
+	// when the frame queue is already above its steady target (backlog drain active), signal
+	// PostPresentSpare to withhold optional spare work until the queue drains back to <= target.
+	bool spareBacklogDrain = false;
+	if (s.ownerRenderer)
+	{
+		std::lock_guard<std::mutex> queueGuard(s.ownerRenderer->m_queueMutex);
+		const size_t qTarget = s.ownerRenderer->PrefillTargetLocked();
+		spareBacklogDrain = (qTarget > 0u && s.ownerRenderer->m_frameQueue.size() > qTarget);
+	}
+	s.renderAheadPresenter.spareBacklogDrain = spareBacklogDrain;
 	presentationTargetLeadMs = Vpv::PresentationHost::DispatchAfterPresentWithSwapchain(
 		&s,
 		false,
@@ -1612,6 +1715,7 @@ void VpvHostAccess::AfterPresent(
 		presentationTargetLeadMs,
 		s.lastRenderMs,
 		effectiveCaptureHz);
+	s.renderAheadPresenter.spareBacklogDrain = false;
 	s.shaderCompile.Mark(s.cache, "after_present presenter");   // L2 stage A gap mark
 	const ShaderCompileCounter::FrameResult compiled = s.shaderCompile.FrameEnd(s.cache, sourceSequence, rendered);
 	if (compiled.logLine)

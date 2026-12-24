@@ -157,6 +157,13 @@ namespace Vpv
 		void (*publishActiveSettingsState)(void* impl) = nullptr;
 		bool (*targetIsBt2020)(const void* impl) = nullptr;
 		bool (*activeDebandIsAuto)(const void* impl) = nullptr;
+		void (*captureRenderedOutputIfRequested)(
+			void* impl,
+			ID3D11Texture2D* authoritativeBackbuffer,
+			const char* presentOwner,
+			uint64_t frameGeneration,
+			uint64_t sourceSequence,
+			const struct pl_frame& sourceImage) = nullptr;
 	};
 
 	// One-time static hook table registered at module load by LvrHostThunk.inl

@@ -277,6 +277,37 @@ namespace Vpv
 					state.gpuLive = true;
 				}
 			}
+			bool deferredNoteOriginal = false;
+			bool deferredOriginalValue = false;
+			if (f.kind == RE::Lifecycle::SettingsApplied && f.host)
+			{
+				f.wasOriginal = OriginalPathway(f.host);
+				f.isOriginal = (f.code != 0);
+				f.hasPathwayState = true;
+				deferredNoteOriginal = true;
+				deferredOriginalValue = f.isOriginal;
+			}
+			struct PathwayGuard {
+				ExtensionHub* hub;
+				const void* host;
+				bool active;
+				bool isOrig;
+				const RE::LifecycleFacts* facts;
+				~PathwayGuard() {
+					if (!active) return;
+					if (isOrig) ForgetCurrentFrame(host);
+					if (!hub->NoteOriginalPathway(host, isOrig)) {
+						// T-AR3-N4: an unrecorded fact reads as "VP-V" for every gated call (the safe direction for a missed
+						// Original switch is NOT this one), so it is counted and surfaced, never silent.
+						hub->pathwayRefusals_.fetch_add(1, std::memory_order_relaxed);
+						try {
+							std::vector<std::string> none;
+							hub->OnStatus(*facts, RE::StatusKind::WorkerFault, none, "hub",
+								"pathway table full: the Original-pathway gate was not recorded for this renderer");
+						} catch (...) {}
+					}
+				}
+			} pathwayGuard{ this, f.host, deferredNoteOriginal, deferredOriginalValue, &f };
 			const bool deferTeardown =
 				f.kind == RE::Lifecycle::GpuReleased
 				|| f.kind == RE::Lifecycle::Shutdown
@@ -344,25 +375,6 @@ namespace Vpv
 					{
 						Contain(f, m->Name());
 					}
-				}
-			}
-			// PHASE 1: the pathway fact, after the fan-out (a module's SettingsApplied handler compares the old fact
-			// with the new f.code).
-			if (f.kind == RE::Lifecycle::SettingsApplied && f.host)
-			{
-				if (f.code != 0)
-					ForgetCurrentFrame(f.host);
-				if (!NoteOriginalPathway(f.host, f.code != 0))
-				{
-					// T-AR3-N4: an unrecorded fact reads as "VP-V" for every gated call (the safe direction for a missed
-					// Original switch is NOT this one), so it is counted and surfaced, never silent.
-					pathwayRefusals_.fetch_add(1, std::memory_order_relaxed);
-					try
-					{
-						std::vector<std::string> none;
-						OnStatus(f, RE::StatusKind::WorkerFault, none, "hub", "pathway table full: the Original-pathway gate was not recorded for this renderer");
-					}
-					catch (...) {}
 				}
 			}
 			// Released only for this host: a replacement renderer's state is untouched.

@@ -123,25 +123,64 @@ if (p.x < d.x && p.y < d.y) {
 
 	bool NativeCopyReadback::Create(pl_log log, pl_gpu gpu, int slots, int w, int h, int planes, CopyFormat fmt)
 	{
-		Release();
+		const bool sameLiveGpu = (gpu != nullptr && m_gpu == gpu);
+		if (sameLiveGpu)
+		{
+			// Live resize on the same GPU (e.g. automatic crop / anamorphic-lens aspect-ratio change):
+			// never stall the render thread with pl_gpu_finish(m_gpu). Flush any pending batch non-blockingly,
+			// release the old NativeTexReadback (D3D11 COM Release + pl_tex_destroy keep in-flight GPU work
+			// alive safely, and alive.reset() disarms un-issued deferred thunks), and reuse m_dispatch.
+			if (m_pendingFlush)
+			{
+				pl_gpu_flush(m_gpu);
+				m_pendingFlush = false;
+			}
+			if (m_native)
+			{
+				m_native->Release(m_gpu);
+				m_native.reset();
+			}
+			m_w = m_h = 0;
+			m_planes = 1;
+			m_format = CopyFormat::Rgba32F;
+		}
+		else
+		{
+			Release();
+		}
 		if (!gpu || w <= 0 || h <= 0 || (planes != 1 && planes != 2))
+		{
+			if (sameLiveGpu)
+				Release();
 			return false;
+		}
 		DXGI_FORMAT dxgiFmt = DXGI_FORMAT_R32G32B32A32_FLOAT;
 		switch (fmt)
 		{
 		case CopyFormat::Rgba32F: dxgiFmt = DXGI_FORMAT_R32G32B32A32_FLOAT; break;
 		case CopyFormat::Rgba16F: dxgiFmt = DXGI_FORMAT_R16G16B16A16_FLOAT; break;
 		case CopyFormat::R32F:    dxgiFmt = DXGI_FORMAT_R32_FLOAT; break;
-		default: return false;
+		default:
+			if (sameLiveGpu)
+				Release();
+			return false;
 		}
 		std::unique_ptr<NativeTexReadback> n(new NativeTexReadback());
 		if (!n->Create(gpu, slots, w, h * planes, dxgiFmt))
+		{
+			if (sameLiveGpu)
+				Release();
 			return false;
-		m_dispatch = pl_dispatch_create(log, gpu);
-		GpuAttribution::Watch(m_dispatch, "native_copy_readback");
+		}
+		if (!m_dispatch)
+		{
+			m_dispatch = pl_dispatch_create(log, gpu);
+			GpuAttribution::Watch(m_dispatch, "native_copy_readback");
+		}
 		if (!m_dispatch)
 		{
 			n->Release(gpu);
+			m_gpu = nullptr;
 			return false;
 		}
 		m_native = std::move(n);

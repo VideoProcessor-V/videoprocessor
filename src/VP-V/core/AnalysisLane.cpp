@@ -82,8 +82,9 @@ void LaneWorkerThreads::Loop(Backend b)
 {
     while (!stop_.load(std::memory_order_acquire)) {
         const uint64_t seen = lane_.WakeCount();
-        if (!lane_.StepWorker(b, 0))
-            lane_.WaitWake(seen, 500u);
+        if (!lane_.StepWorker(b, 0, &stop_))
+            if (!stop_.load(std::memory_order_acquire))
+                lane_.WaitWake(seen, 500u);
     }
 }
 

@@ -31,6 +31,7 @@
 #include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
+#include <VP-V/modules/scaling/output/PicturePrecision.h>
 #include <ProfileSectionIdentity.h>
 #include <atomic>
 #include <exception>
@@ -66,13 +67,30 @@ namespace VpvLvrHelpers
 			s.renderParams.deband_params == &s.debandParams)
 		{
 			s.debandParams.grain = s.billDebandGrain;
+			s.hasBillDebandGrain = false;
 		}
 		if (s.vpvChromaOverrideApplied)
 		{
 			std::string err;
-			Vpv::RenderParameters::ApplyBillChromaUpscaler(
-				s.preOverrideBillChromaUpscaler, s.renderParams, err);
-			s.vpvChromaOverrideApplied = false;
+			if (Vpv::RenderParameters::ApplyBillChromaUpscaler(
+				s.preOverrideBillChromaUpscaler, s.renderParams, err))
+			{
+				s.vpvChromaOverrideApplied = false;
+				s.lastFailedChromaRestoreValue.clear();
+				s.lastFailedChromaRestoreErr.clear();
+			}
+			else
+			{
+				++s.vpvChromaRestoreFailures;
+				if (s.lastFailedChromaRestoreValue != s.preOverrideBillChromaUpscaler ||
+					s.lastFailedChromaRestoreErr != err)
+				{
+					s.lastFailedChromaRestoreValue = s.preOverrideBillChromaUpscaler;
+					s.lastFailedChromaRestoreErr = err;
+					DebugLog::Log("VP-V: failed to restore Bill chroma upscaler '%s' (%s)",
+						s.preOverrideBillChromaUpscaler.c_str(), err.c_str());
+				}
+			}
 		}
 		FrameQuiet::Deferred::ForThisThread().OriginalFrame(s.d3d11 ? s.d3d11->gpu : nullptr);
 		s.SyncFallback(FallbackCatalog::NativeReadback(0, 0));
@@ -89,6 +107,11 @@ namespace VpvLvrHelpers
 		{
 			effectiveVpv = RendererSettingsExtension{};
 			effectiveVpv.pipelineOriginalPathway = true;
+		}
+		else
+		{
+			s.configuredVpvSettings = nextVpv;
+			s.hasConfiguredVpvSettings = true;
 		}
 		if (effectiveVpv.renderAhead && !s.vpvSettings.renderAhead)
 			s.renderAheadEpoch.Invalidate();
@@ -131,7 +154,7 @@ namespace VpvLvrHelpers
 			if (wasOriginal)
 			{
 #if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
-				s.renderParams.output_fbo_float32 = true;
+				s.renderParams.output_fbo_float32 = PicturePrecision::FboFloat32(s.vpvSettings.fboFloat32);
 #endif
 				if (!s.preOverrideBillChromaUpscaler.empty() &&
 					s.activeSettings.chromaUpscaler != s.preOverrideBillChromaUpscaler)
@@ -139,7 +162,11 @@ namespace VpvLvrHelpers
 					std::string err;
 					if (Vpv::RenderParameters::ApplyBillChromaUpscaler(
 						s.activeSettings.chromaUpscaler, s.renderParams, err))
+					{
 						s.vpvChromaOverrideApplied = true;
+						s.lastFailedChromaRestoreValue.clear();
+						s.lastFailedChromaRestoreErr.clear();
+					}
 				}
 			}
 			Vpv::RenderParameters::ApplySaturation(
@@ -152,11 +179,19 @@ namespace VpvLvrHelpers
 					s.debandParams = *s.renderParams.deband_params;
 				if (s.vpvSettings.debandGrain)
 				{
-					if (s.hasBillDebandGrain)
+					if (s.hasBillDebandGrain && !s.debandYieldedToVp)
+					{
 						s.debandParams.grain = s.billDebandGrain;
+						s.hasBillDebandGrain = false;
+					}
 				}
 				else
 				{
+					if (!s.hasBillDebandGrain && !s.debandYieldedToVp)
+					{
+						s.billDebandGrain = s.debandParams.grain;
+						s.hasBillDebandGrain = true;
+					}
 					s.debandParams.grain = 0.0f;
 				}
 				s.renderParams.deband_params = &s.debandParams;
@@ -1420,9 +1455,13 @@ Vpv::Ingress::CallbackGate& VpvHostAccess::IngressGate(LibplaceboVideoRenderer& 
 void VpvHostAccess::SetUnattachedOriginalLock(LibplaceboVideoRenderer& r, bool locked)
 {
 	RendererState& rs = VpvHostStore::RendererOf(r);
-	rs.m_unattachedOriginalLock.store(locked, std::memory_order_release);
+	const bool wasLocked = rs.m_unattachedOriginalLock.exchange(locked, std::memory_order_acq_rel);
 	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
+	{
 		s->unattachedOriginalLock.store(locked, std::memory_order_release);
+		if (wasLocked && !locked && s->hasConfiguredVpvSettings)
+			VpvLvrHelpers::ApplyVpvSettingsToImpl(*s, s->configuredVpvSettings);
+	}
 }
 
 void VpvHostAccess::BeginThreadUnattachedLock(const LibplaceboVideoRenderer& r) noexcept

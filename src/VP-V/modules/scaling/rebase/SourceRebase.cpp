@@ -829,7 +829,6 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 			}
 			params.sampleable = true;
 			params.renderable = true;
-			params.blit_src = true;   // the smooth-motion history copies source planes
 			params.storable = plane == 0 && kernel >= 0 && (params.format->caps & PL_FMT_CAP_STORABLE);   // the inverse passes write it
 			if (!(params.format->caps & PL_FMT_CAP_RENDERABLE))
 			{
@@ -852,6 +851,9 @@ if (p.x < dstSize.x && p.y < dstSize.y) {
 					" not renderable, " + (params.format->name ? params.format->name : "float") +
 					(half ? " (half float: 32-bit float not renderable)" : ""));
 			}
+			params.blit_src = params.format && (params.format->caps & PL_FMT_CAP_BLITTABLE) != 0;   // the smooth-motion history copies source planes
+			if (params.format && !params.blit_src)
+				AppendNote(note, "plane " + std::to_string(plane) + ": format lacks PL_FMT_CAP_BLITTABLE; blit_src disabled");
 			// F-09: Per-plane active-picture bounds scaled by actual integer output/input ratio
 			// (inward chroma bounds on subsampled planes so bar texels never contaminate active chroma).
 			int inCropLo[2] = { 0, 0 };

@@ -274,6 +274,7 @@ namespace TdV2
 		TdTier EffectiveTier() const noexcept { return effectiveTier_; }
 		bool PicturePassConnected() const { return picturePassConnected_; }
 		bool HoldsGpuResources() const;
+		bool HasUnretiredGpu() const noexcept;
 		uint64_t AllocatedGpuBytes() const;
 		uint64_t LastDispatches() const;
 		uint64_t SparePrecomputeRuns() const;

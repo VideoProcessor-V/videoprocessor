@@ -541,22 +541,37 @@ namespace MotionAhead
 			CloseCameraSession(true);
 			return false;
 		}
+		// Camera session VRAM bytes at the producer's actual NVOF session dimensions (RingBytes minus shared inputs).
+		const int camHwW = (halfW == sizeW && hwSizeW > halfW) ? hwSizeW : halfW;
+		const int camHwH = (halfH == sizeH && hwSizeH > halfH) ? hwSizeH : halfH;
+		const uint64_t ringBytes = NvOpticalFlow::RingBytes(camHwW, camHwH, false, false);
+		const uint64_t inputBytes = 2ull * static_cast<uint64_t>(camHwW) * static_cast<uint64_t>(camHwH);
+		const uint64_t bytes = ringBytes > inputBytes ? ringBytes - inputBytes : 0;
+		auto& vram = VpSkeleton::VramUsers::Instance();
 		// D6 #8: honour live VRAM governor shed grants for kUserNvofCamera by releasing the camera NVOF
 		// session and textures while keeping a 0-held demand entry so the governor can restore it later.
-		if (VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserNvofCamera))
+		if (vram.IsShed(VpSkeleton::kUserNvofCamera))
 		{
 			if (cameraEngine || camFlowTex[0])
 				CloseCameraSession(true);
 			cameraTriedW = cameraTriedH = 0;   // allow reopen once the VRAM governor clears the shed grant
-			const uint64_t ringBytes = NvOpticalFlow::RingBytes(halfW, halfH, false, false);
-			const uint64_t inputBytes = 2ull * static_cast<uint64_t>(halfW) * static_cast<uint64_t>(halfH);
-			const uint64_t shedBytes = ringBytes > inputBytes ? ringBytes - inputBytes : 0;
-			VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofCamera, true);
-			VpSkeleton::VramUsers::Instance().DeclareSheddableHeld(this, VpSkeleton::kUserNvofCamera, shedBytes, VpSkeleton::Tier::T1, 0);
+			vram.MarkActive(this, VpSkeleton::kUserNvofCamera, true);
+			vram.DeclareSheddableHeld(this, VpSkeleton::kUserNvofCamera, bytes, VpSkeleton::Tier::T1, 0);
 			SetCameraSessionState(CameraSessionState::Shed, "shed by VRAM governor");
 			return false;
 		}
 		const bool open = cameraEngine && cameraEngine->IsOpen();
+		// Cold-start open-then-shed guard: when a VRAM governor is attached (or has already published a plan)
+		// but has NOT yet issued a grant for kUserNvofCamera, declare demand with 0 held bytes and stay in
+		// Opening (non-blocking) until the governor evaluates it. Standalone producers with no governor open immediately.
+		VpSkeleton::UserGrant camGrant{};
+		if (!open && (vram.IsGovernorAttached() || vram.HasGovernorPlan()) && !vram.FindGrant(VpSkeleton::kUserNvofCamera, camGrant))
+		{
+			vram.MarkActive(this, VpSkeleton::kUserNvofCamera, true);
+			vram.DeclareSheddableHeld(this, VpSkeleton::kUserNvofCamera, bytes, VpSkeleton::Tier::T1, 0);
+			SetCameraSessionState(CameraSessionState::Opening, std::string());
+			return false;
+		}
 		if (open && CameraSession() != CameraSessionState::Failed && CameraSession() != CameraSessionState::Shed &&
 			cameraTriedW == halfW && cameraTriedH == halfH)
 			return true;
@@ -574,12 +589,6 @@ namespace MotionAhead
 			FailCameraSession(forcedWhy, true);
 			return false;
 		}
-		// Camera session VRAM bytes: forward/backward flow+cost textures at the producer's NVOF session dimensions (RingBytes minus shared inputs).
-		const int camHwW = (halfW == sizeW && hwSizeW > halfW) ? hwSizeW : halfW;
-		const int camHwH = (halfH == sizeH && hwSizeH > halfH) ? hwSizeH : halfH;
-		const uint64_t ringBytes = NvOpticalFlow::RingBytes(camHwW, camHwH, false, false);
-		const uint64_t inputBytes = 2ull * static_cast<uint64_t>(camHwW) * static_cast<uint64_t>(camHwH);
-		const uint64_t bytes = ringBytes > inputBytes ? ringBytes - inputBytes : 0;
 		std::string why;
 		if (CameraVramRefused(bytes, why))
 		{
@@ -3025,9 +3034,15 @@ namespace MotionAhead
 				why = "the long pair's completion query failed or device lost";
 				return false;
 			}
-			if (stoppingAtomic.load(std::memory_order_acquire) || std::chrono::steady_clock::now() - waitStart > std::chrono::seconds(10))
+			const bool stopping = stoppingAtomic.load(std::memory_order_acquire);
+			if (stopping || std::chrono::steady_clock::now() - waitStart > std::chrono::seconds(10))
 			{
-				why = stoppingAtomic.load(std::memory_order_acquire) ? "the producer is stopping" : "the long pair did not finish within 10 s";
+				why = stopping ? "the producer is stopping" : "the long pair did not finish within 10 s";
+				if (!stopping)
+				{
+					ReleaseEngine();
+					stagingRing.BindEngineThread();
+				}
 				return false;
 			}
 			std::this_thread::yield();

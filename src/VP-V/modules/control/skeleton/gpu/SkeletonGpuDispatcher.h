@@ -20,8 +20,10 @@
 #include <libplacebo/dispatch.h>
 #include <libplacebo/gpu.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -35,8 +37,29 @@ namespace Vpv
 		class SkeletonGpuDispatcher : public VpSkeleton::IGpuDispatcher
 		{
 		public:
-			static constexpr size_t kTapRing = 3;      // minimum: live + up to two lane frames in flight
-			static constexpr size_t kMaxTapRing = 7;   // W23-SK-H2: live + up to 6 lane-lead frames in flight
+			static constexpr size_t kTapRing = 3;         // minimum: live + up to two lane frames in flight
+			static constexpr size_t kMaxTapRing = 7;      // W23-SK-H2: live + up to 6 lane-lead frames in flight
+			static constexpr size_t kLiveTapMargin = 1;   // 1 live slot alongside maxGpuRing (ProductGraph.cpp:389)
+
+			struct TapSlotRequirement
+			{
+				size_t raw = kTapRing;      // unclamped tap-slot count (>= kTapRing)
+				size_t slots = kTapRing;    // bounded allocation count (<= kMaxTapRing)
+				bool exceedsMax = false;    // true when raw > kMaxTapRing or addition overflows (no silent clamp)
+			};
+
+			// Single source of truth shared by SkeletonGpuDispatcher::Configure and SkeletonModulePhases VRAM pre-checks.
+			static inline TapSlotRequirement ComputeRequiredTapSlots(bool gapAhead, size_t maxGpuRing) noexcept
+			{
+				if (!gapAhead)
+					return { kTapRing, kTapRing, false };
+				constexpr size_t kMaxSafeGpuRing = (std::numeric_limits<size_t>::max)() - kLiveTapMargin;
+				const bool addOverflow = (maxGpuRing > kMaxSafeGpuRing);
+				const size_t candidate = addOverflow ? (std::numeric_limits<size_t>::max)() : (kLiveTapMargin + maxGpuRing);
+				const size_t raw = (std::max<size_t>)(kTapRing, candidate);
+				const bool exceedsMax = addOverflow || (raw > kMaxTapRing);
+				return { raw, exceedsMax ? kMaxTapRing : raw, exceedsMax };
+			}
 
 			struct Counters
 			{
@@ -128,6 +151,9 @@ namespace Vpv
 			bool Dispatch(const VpSkeleton::LaneJobContext& job, uint32_t chunk, uint32_t chunkCount) override;
 			bool DispatchLive(const VpSkeleton::Node& node, uint64_t seq, int liveIndex, const VpSkeleton::Header& hdr,
 				uint32_t missingInputs) override;
+			bool SupportsBlitRingToLive() const override { return true; }
+			bool BlitRingToLive(VpSkeleton::ProductId id, int ringSlot, int liveIndex) override;
+			void OnJobCancelled(VpSkeleton::ProductId id, uint64_t seq) override;
 
 			// Diagnostics and tests.
 			const VpLaneProducts::GpuProductTextures* TexturesOf(VpSkeleton::ProductId id) const;

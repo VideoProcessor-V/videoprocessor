@@ -1461,7 +1461,7 @@ SealReason SlotTable::LeadStampReason(ProductId product, uint64_t aseq)
     const VpIndicator::Stamp want = stampOf_(aseq);
     if (want.ancient || honoured.ancient)
         return SealReason::AncientStamp;
-    if (!VpIndicator::SameFor(honoured, want, an->reads))
+    if (!VpIndicator::SameOrStartupFullOnly(indicator_, aseq, honoured, want, an->reads))
         return SealReason::StampMismatch;
     return SealReason::Accepted;
 }
@@ -1474,7 +1474,7 @@ SealReason SlotTable::Check(const Node& n, uint64_t seq, const VpIndicator::Stam
         return SealReason::AncientStamp;
     if (h.seq != seq || h.cgen == 0)
         return SealReason::OrderError;
-    if (!VpIndicator::SameFor(h.honoured, stampN, n.reads))
+    if (!VpIndicator::SameOrStartupFullOnly(indicator_, seq, h.honoured, stampN, n.reads))
         return SealReason::StampMismatch;
     if (h.ancestorCount != n.inputCount)
         return SealReason::AncestryIncomplete;

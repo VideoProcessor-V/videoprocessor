@@ -49,6 +49,34 @@ namespace VpMotion
 		std::mutex g_sustainRateMutex;
 		int g_unmeasuredSustainEngines = 0;
 
+		std::mutex g_p1MissDiagMutex;
+		std::map<const void*, std::string> g_p1MissDiagByHost;
+		void NoteLastP1AcquireMiss(const void* host, uint64_t seq, VpSkeleton::AcquireCause cause, const std::string& detail)
+		{
+			if (!host)
+				return;
+			std::string msg = std::string(VpSkeleton::Token(cause)) + "@" + std::to_string(seq);
+			if (!detail.empty())
+				msg += "(" + detail + ")";
+			std::lock_guard<std::mutex> lock(g_p1MissDiagMutex);
+			g_p1MissDiagByHost[host] = std::move(msg);
+		}
+		std::string ReadLastP1AcquireMiss(const void* host)
+		{
+			if (!host)
+				return std::string();
+			std::lock_guard<std::mutex> lock(g_p1MissDiagMutex);
+			const auto it = g_p1MissDiagByHost.find(host);
+			return it != g_p1MissDiagByHost.end() ? it->second : std::string();
+		}
+		void EraseLastP1AcquireMiss(const void* host)
+		{
+			if (!host)
+				return;
+			std::lock_guard<std::mutex> lock(g_p1MissDiagMutex);
+			g_p1MissDiagByHost.erase(host);
+		}
+
 		// GEM-112 (VE-LIFECYCLE): race-free snapshot of a producer's liveness against HandleEngineFailureLocked (which
 		// mutates `running` and `recovery` under the producer's mutex): reading Running() -> GetHealth() (locks mutex) ->
 		// re-reading Running() guarantees neither running->recovering nor recovering->running tears into (!running && !recovering).
@@ -280,7 +308,12 @@ namespace VpMotion
 					[memoHost](uint64_t seq) {
 						const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(memoHost, seq);
 						if (fm.Valid())
-							return fm.memo->Acquire(VpSkeleton::kP1HalfLuma, seq, VpSkeleton::AcquireForm::Cpu);
+						{
+							const VpSkeleton::AcquireResult r = fm.memo->Acquire(VpSkeleton::kP1HalfLuma, seq, VpSkeleton::AcquireForm::Cpu);
+							if (!r.Ok())
+								NoteLastP1AcquireMiss(memoHost, seq, r.cause, fm.memo->LastCause(VpSkeleton::kP1HalfLuma));
+							return r;
+						}
 						VpSkeleton::AcquireResult r;
 						r.cause = VpSkeleton::AcquireCause::FrameReleased;
 						return r;
@@ -300,6 +333,7 @@ namespace VpMotion
 				++motionEngineWork.producerStarts;
 				if (motionProducer)
 					DetachLongPairExecutor();
+				motionProducerGeneration_ = NextGenerationToken();
 				PublishProducer(std::shared_ptr<MotionAhead::Producer>(std::move(producer)));   // hardening: atomic publish (HOOKS.md section 2)
 			}
 			else
@@ -327,11 +361,12 @@ namespace VpMotion
 			const std::string deadError = act.latchStartFailed
 				? (motionProducer->Error().empty() ? std::string("producer stopped before running") : motionProducer->Error())
 				: std::string();
-			motionEnginePairsBase += motionProducer->GetStats().pairs;   // W2-C1: Work().producerPairs keeps them
+			DetachLongPairExecutor();
 			motionProducer->SetComputeEpochSource(nullptr);
 			motionProducer->SetComputeStampSource(nullptr);   // B6 M-2: detach raw `this` before Stop / release
 			motionProducer->Stop();
-			DetachLongPairExecutor();
+			motionEnginePairsBase += motionProducer->GetStats().pairs;   // L1-6: read post-Stop() once all workers are joined
+			motionProducerGeneration_ = NextGenerationToken();
 			PublishProducer(nullptr);   // hardening: a loop copy keeps the stopped producer alive until its use ends
 			NoteFlowSourceSize(0, 0, 0, 0);   // GEM-110 (VE-SCALE): never carry a stopped session's raster / target size into a new stream
 			Vpv::FrameAnalysis::NoteP1CpuDemand(host_, false);
@@ -685,7 +720,15 @@ namespace VpMotion
 			}
 			if (p1Stats.p1MissSkipped != producerP1MissLogged)   // MOA-1: a bound P1 missed; the pair was skipped (never silent)
 			{
+				const unsigned long long prevMiss = producerP1MissLogged;
 				producerP1MissLogged = p1Stats.p1MissSkipped;
+				if (prevMiss == 0 || (p1Stats.p1MissSkipped >= 10 && prevMiss < 10))
+				{
+					const std::string p1Why = ReadLastP1AcquireMiss(host_);
+					DebugLog::Log("Vector engine: P1 miss #%llu (%s)",
+						static_cast<unsigned long long>(p1Stats.p1MissSkipped),
+						p1Why.empty() ? "unknown" : p1Why.c_str());
+				}
 				DiagnosticHistory::Global().RecordDecision("vector-engine", "P1 miss: pair skipped, no private decode",
 					static_cast<int64_t>(p1Stats.p1MissSkipped), static_cast<int64_t>(p1Stats.p1Reads), 0.0, 0.0);
 				host.PublishStatus(true);
@@ -771,8 +814,11 @@ namespace VpMotion
 				motionAheadP1DeferredRecorded_ = p1Deferred;
 				const uint64_t lastSeq = motionAheadP1LastDeferredSeq.load(std::memory_order_relaxed);
 				const unsigned long long maxStreak = motionAheadP1DeferMaxStreak.load(std::memory_order_relaxed);
+				const unsigned long long epochDef = motionAheadP1DeferredEpoch.load(std::memory_order_relaxed);
+				const unsigned long long laneDef = motionAheadP1DeferredLaneWait.load(std::memory_order_relaxed);
 				const std::string detail = "NVOF ahead deferred (waiting for P1) " + std::to_string(p1Deferred) +
-					" (last seq " + std::to_string(lastSeq) + ", max streak " + std::to_string(maxStreak) + ")";
+					" (last seq " + std::to_string(lastSeq) + ", max streak " + std::to_string(maxStreak) +
+					", epoch " + std::to_string(epochDef) + ", lane " + std::to_string(laneDef) + ")";
 				DiagnosticHistory::Global().RecordDecision("motion-p1-defer", detail.c_str(),
 					static_cast<int64_t>(p1Deferred), static_cast<int64_t>(maxStreak), static_cast<double>(lastSeq), 0.0);
 			}
@@ -975,7 +1021,7 @@ namespace VpMotion
 				if (engine == nullptr)
 					return false;
 				const P2View pairs = engine->P2Pairs();
-				return pairs.Bound() && pairs.Generation() > 0;
+				return pairs.Bound() && pairs.Generation() > 0 && engine->LoopProducer() != nullptr;
 			}
 			// f(engine) for the newest engine of `host`, under the lock (the engine cannot be removed meanwhile).
 			template<class F>
@@ -1023,6 +1069,12 @@ namespace VpMotion
 			static EngineDirectory* directory = new EngineDirectory();   // never destroyed (see VectorEngine::Directory)
 			return *directory;
 		}
+	}
+
+	uint64_t VectorEngine::NextGenerationToken() noexcept
+	{
+		static std::atomic<uint64_t> next{ 1 };
+		return next.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	VectorEngine::VectorEngine(const void* host) : host_(host)
@@ -1111,7 +1163,10 @@ namespace VpMotion
 		if (preEstimateHook_.load(std::memory_order_acquire) != nullptr)
 			DebugLog::Log("Vector engine: destroyed with the pre-estimate hook still registered (the consumer must clear it first)");
 		if (host_)
+		{
 			Engines().Remove(host_, this);
+			EraseLastP1AcquireMiss(host_);
+		}
 		{
 			std::shared_ptr<VpLongPair::Service> lpSvc;
 			{
@@ -1287,40 +1342,52 @@ namespace VpMotion
 	{
 		std::shared_ptr<MotionAhead::Producer> producer;
 		std::shared_ptr<VpLongPair::Service> lpSvc;
+		uint64_t engineToken = 0;
+		uint64_t detachedProducerGen = 0;
 		if (host)
 			Engines().WithEngine(host, [&](VectorEngine& engine) {
+				engineToken = engine.engineGeneration_;
 				producer = std::atomic_exchange(&engine.motionProducer, std::shared_ptr<MotionAhead::Producer>());
+				detachedProducerGen = NextGenerationToken();
+				engine.motionProducerGeneration_ = detachedProducerGen;
 				{
 					std::lock_guard<std::mutex> lpLock(engine.longPairMutex_);
 					lpSvc = engine.longPairService_;
 				}
-				// W2-C1: a GPU release is a recovery event: both latches and the start back-off are cleared, so the producer starts
-				// again on the new device once wanted (the old single latch could block it until a settings change).
+				// W2-C1: a GPU release is a recovery event: both latches and the start back-off are cleared.
 				engine.motionProducerStartFailed = false;
 				engine.motionProducerStopLogged = false;
 				engine.motionProducerStartRetry = MotionAhead::ProducerRecovery();
 				engine.NoteFlowSourceSize(0, 0, 0, 0);
 				engine.activeEstimatePixels_ = 0;
 				engine.lastMatcherGpuPassMs_ = 0.0;
-				engine.ReleaseAheadRingVram();
-				engine.ReleaseSustainRateFallback();   // D3 #2: release sustain fallback on producer teardown / GPU release
-				if (producer)
-					engine.motionEnginePairsBase += producer->GetStats().pairs;
 			});
 		if (host)
 			Vpv::FrameAnalysis::NoteP1CpuDemand(host, false);
-		if (!producer)
-		{
-			if (lpSvc)
-				lpSvc->SetNvofExecutor(nullptr);
-			return false;
-		}
-		producer->SetComputeEpochSource(nullptr);   // RA1-M3: barrier and detach raw `this` before Stop / external drop
-		producer->SetComputeStampSource(nullptr);   // B6 M-2: barrier and detach raw `this` before Stop / external drop
-		producer->Stop();   // joins its worker; a render-loop copy still held only sees a stopped producer
+		// L1-3: drain long-pair executor strictly BEFORE clearing compute sources and calling producer->Stop().
 		if (lpSvc)
 			lpSvc->SetNvofExecutor(nullptr);
-		return true;
+		uint64_t stoppedPairs = 0;
+		if (producer)
+		{
+			producer->SetComputeEpochSource(nullptr);   // RA1-M3: barrier and detach raw `this` before Stop / external drop
+			producer->SetComputeStampSource(nullptr);   // B6 M-2: barrier and detach raw `this` before Stop / external drop
+			producer->Stop();   // joins its worker; a render-loop copy still held only sees a stopped producer
+			stoppedPairs = producer->GetStats().pairs;   // L1-6: post-Stop() read
+		}
+		// Pass 2: lifetime-safe generation-checked re-entry (never dereferences stale/ABA-reused host pointer).
+		if (host && engineToken != 0)
+			Engines().WithEngine(host, [&](VectorEngine& engine) {
+				if (engine.engineGeneration_ != engineToken)
+					return;
+				engine.motionEnginePairsBase += stoppedPairs;
+				if (!engine.motionProducer && engine.motionProducerGeneration_ == detachedProducerGen)
+				{
+					engine.ReleaseAheadRingVram();
+					engine.ReleaseSustainRateFallback();   // D3 #2: release sustain fallback only after Stop()
+				}
+			});
+		return producer != nullptr;
 	}
 
 	// ---- P5a-5: records for IVectorEngine (render thread; CPU only, nothing logged) ----------------------------------
@@ -1839,6 +1906,12 @@ namespace VpMotion
 		return FlowOfImpl(seq, out, true);
 	}
 
+	std::string VectorEngine::LastFlowMissReason() const
+	{
+		std::lock_guard<std::mutex> lock(flowMutex_);
+		return lastFlowMissReason_;
+	}
+
 	bool VectorEngine::FlowOfImpl(uint64_t seq, FlowView& out, bool camera) const
 	{
 		out = FlowView();
@@ -1897,36 +1970,84 @@ namespace VpMotion
 			return false;
 		};
 		if (!LoopProducer() || motionLowLatencyNoVectors)
+		{
+			lastFlowMissReason_ = motionLowLatencyNoVectors ? "ll-no-vec" : "no-prod";
 			return absent(flowReads_.noProducer);
+		}
 		if (seq < 2)
+		{
+			lastFlowMissReason_ = "seq<2";
 			return absent(flowReads_.noPair);
+		}
 		const uint64_t from = seq - 1, to = seq;
 		// The one vectors-valid state decides first: a pair across a resync / gap / format change is never served.
-		if (!motionValidity.PairServes(from, to, motionValidity.EpochOfLastKept(), motionValidity.Epoch()))   // W1-C2a S2
+		const uint64_t eKept = motionValidity.EpochOfLastKept();
+		const uint64_t eNow = motionValidity.Epoch();
+		if (!motionValidity.PairServes(from, to, eKept, eNow))   // W1-C2a S2
+		{
+			if (!motionValidity.PairValid(from, to, eKept, eNow))
+				lastFlowMissReason_ = "invalid-epoch";
+			else if (motionValidity.SpanStatus(from, to) == MotionValidity::State::SpanState::Invalid)
+				lastFlowMissReason_ = "invalid-stamp";
+			else
+				lastFlowMissReason_ = "invalid-cut";
 			return absent(flowReads_.invalidated);
+		}
 		// The shared pointer is copied out of the slot before anything can Prune it: from here the pair cannot be freed under us.
 		// C2a-F 2: a pair of another stream generation is refused (FindCurrent, VectorEngineState.h).
 		bool stalePair = false;
 		MotionAhead::FlowPtr flow = FindCurrent(from, to, &stalePair);
 		if (stalePair)
+		{
+			lastFlowMissReason_ = "stale";
 			return absent(flowReads_.invalidated);
+		}
 		// P-NVOF-SPLIT: the camera fit reads ONLY its own stream's pair; a pair made without it is "no pair" for the camera.
 		if (camera && flow)
 			flow = flow->camera;
 		if (!flow || flow->gridW <= 0 || flow->gridH <= 0 || flow->halfW <= 0 ||
 			flow->forward.size() < static_cast<size_t>(flow->gridW) * static_cast<size_t>(flow->gridH) * 2)
+		{
+			const auto prod = LoopProducer();
+			if (prod)
+			{
+				const auto ps = prod->GetStats();
+				const auto rs = prod->GetRequestStats();
+				const std::string p1Why = ReadLastP1AcquireMiss(host_);
+				char buf[256] = {};
+				std::snprintf(buf, sizeof(buf), "no-pair(e=%d,sub=%llu,p=%llu,d=%llu,m=%llu,p1=%s)",
+					motionAheadEngaged ? 1 : 0,
+					static_cast<unsigned long long>(prod->LastSubmitted()),
+					static_cast<unsigned long long>(ps.pairs),
+					static_cast<unsigned long long>(motionAheadP1Deferred.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(rs.p1MissSkipped),
+					p1Why.empty() ? "-" : p1Why.c_str());
+				lastFlowMissReason_ = buf;
+			}
+			else
+			{
+				lastFlowMissReason_ = "no-pair";
+			}
 			return absent(flowReads_.noPair);
+		}
 		const int sourceWidth = flowSize_.sourceW;
 		const int sourceHeight = flowSize_.sourceH;
 		const int targetEngineW = flowSize_.targetEngineW;
 		const int targetEngineH = flowSize_.targetEngineH;
 		if (sourceWidth <= 0)
+		{
+			lastFlowMissReason_ = "unscaled";
 			return absent(flowReads_.unscaled);
+		}
 		// GEM-110 (VE-SCALE): when an explicit target engine size was recorded (ServeStatistics / RunDejudderEstimate),
 		// never serve a stored pair whose engine dimensions do not match it (e.g. a stale 1080p pair across a 1080p -> 4K switch).
 		if (targetEngineW > 0 && targetEngineH > 0 &&
 			(flow->halfW != targetEngineW || flow->halfH != targetEngineH))
+		{
+			lastFlowMissReason_ = "dim-mismatch";
 			return absent(flowReads_.unscaled);
+		}
+		lastFlowMissReason_ = "ok";
 		const double scaleX = static_cast<double>(sourceWidth) / flow->halfW;   // horizontal source px per engine px (a ratio, never a constant)
 		const double scaleY = (sourceHeight > 0 && flow->halfH > 0)
 			? static_cast<double>(sourceHeight) / flow->halfH
@@ -2462,7 +2583,7 @@ namespace VpMotion
 			" (last: " + P2CpuFormLastDecline() + ")";
 	}
 
-	bool VectorEngine::OfferMatcherPlanes(uint64_t seq, const void* luma, const void* chroma, bool fullRange) const
+	bool VectorEngine::OfferMatcherPlanes(uint64_t seq, const void* luma, const void* chroma, bool fullRange, bool keepForSlot) const
 	{
 		if (seq == 0 || luma == nullptr || host_ == nullptr || Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host_))
 			return false;
@@ -2481,6 +2602,8 @@ namespace VpMotion
 		Vpv::Capture::SourcePlanes::PopulateMatcherDefaults(host_, s);
 		if (!Vpv::Capture::SourcePlanes::Offer(host_, s))
 			return false;
+		if (keepForSlot)
+			Vpv::Capture::SourcePlanes::KeepOfferedForSlot(host_, seq, kMatcherOfferGeneration);
 		{
 			// Remembered for the next render frame, where this frame is A and its product (keepFrames 1) is read without a new offer.
 			std::lock_guard<std::mutex> lock(matcherOffers_->m);
@@ -2641,8 +2764,11 @@ namespace VpMotion
 		{
 			const uint64_t lastSeq = motionAheadP1LastDeferredSeq.load(std::memory_order_relaxed);
 			const unsigned long long maxStreak = motionAheadP1DeferMaxStreak.load(std::memory_order_relaxed);
+			const unsigned long long epochDef = motionAheadP1DeferredEpoch.load(std::memory_order_relaxed);
+			const unsigned long long laneDef = motionAheadP1DeferredLaneWait.load(std::memory_order_relaxed);
 			append("NVOF ahead deferred (waiting for P1) " + std::to_string(deferred) +
-				" (last seq " + std::to_string(lastSeq) + ", max streak " + std::to_string(maxStreak) + ")");
+				" (last seq " + std::to_string(lastSeq) + ", max streak " + std::to_string(maxStreak) +
+				", epoch " + std::to_string(epochDef) + ", lane " + std::to_string(laneDef) + ")");
 		}
 		const unsigned long long shallowBack = vectorShallowBackwardPairs.load(std::memory_order_relaxed);
 		if (shallowBack > 0)
@@ -3347,6 +3473,7 @@ namespace MotionAhead
 						tapSrc.range == AnalysisLumaRange::Full &&
 						tapSrc.format != AnalysisLumaFormat::NativeRgb &&
 						tapSrc.format != AnalysisLumaFormat::SdrTunnelRgb;
+					VpFrameAnalysis::DecodeSharedLuma(tapSrc);
 					VpSkeleton::SourceFrameView tapView;
 					if (VpFrameAnalysis::SourceViewOf(tapSrc, tapView))
 					{

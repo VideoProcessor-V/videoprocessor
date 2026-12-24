@@ -48,6 +48,12 @@ namespace Vpv
 			// Rule 1 derivation: bounded by the P2 slot ring capacity (LaneAhead::kP2RingPairs == MotionAhead::kP2RingPairs == 16),
 			// since at most one ring of P2 pairs can be live in the slot at once.
 			static constexpr size_t kPendingCap = static_cast<size_t>(VpMotion::LaneAhead::kP2RingPairs);
+			static uint64_t NextEpoch() noexcept
+			{
+				static std::atomic<uint64_t> next{ 1 };
+				return next.fetch_add(1, std::memory_order_relaxed);
+			}
+			const uint64_t epoch = NextEpoch();   // monotonic ABA-safe token for Team 4 delta baselines
 			using LeaseFn = std::function<VpSkeleton::LaneLease()>;
 			using GenerationFn = std::function<uint64_t()>;   // P2Slot::Generation (empty: no guard)
 

@@ -808,6 +808,7 @@ namespace RenderAhead
 		bool overloadArbiterConnected = false;
 		bool overloadExtrasAllowed = true;          // VpSkeleton::ExtrasAllowed(arbiter.State())
 		bool extrasConfiguredForArbiter = false;    // source cadence wants extras (frame.maxExtras > 0); prevents ExtrasStepDown oscillation
+		bool spareBacklogDrain = false;             // R8: render thread queue > target; withhold PostPresentSpare until backlog drains
 		void SyncOverloadState(bool connected, bool extrasAllowed);
 		// The vector mode each extra's GPU timer ran with (timer serial -> de-judder vectors).
 		std::deque<std::pair<unsigned long long, bool>> extraTimerModes;

@@ -2770,7 +2770,7 @@ namespace TdV2
 										if (isBlur != bestBlurrier)
 											better = !isBlur;
 										else if (std::fabs(seSq - bestSeSq) <= 1e-6 * bestSeSq)
-											better = (ckk < bestCkk);
+											better = (ckk < bestCkk * (1.0 - 3.45266983e-4)); // sqrt(FLT_EPSILON): FP32 variance tie floor
 										else
 											better = (seSq < bestSeSq);
 									}
@@ -2945,7 +2945,7 @@ namespace TdV2
 									if (isBlur != bestBlurTau)
 										better = !isBlur;
 									else if (std::fabs(seSq - bestSeTau) <= 1e-6 * bestSeTau)
-										better = (ckk < bestCkkTau);
+										better = (ckk < bestCkkTau * (1.0 - 3.45266983e-4)); // sqrt(FLT_EPSILON): FP32 variance tie floor
 									else
 										better = (seSq < bestSeTau);
 								}

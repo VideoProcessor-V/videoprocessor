@@ -114,11 +114,28 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         for (Entry& e : entries_) {
             if (e.owner == owner && e.user.id == user.id) {
-                const bool same = e.held == heldBytes && e.user.levels == user.levels && e.user.tier == user.tier;
+                const bool sameShape = e.user.levels == user.levels && e.user.tier == user.tier;
+                const bool sameHeld = e.held == heldBytes;
+                const bool heldDecreased = heldBytes < e.held;
+                bool anyReduced = false;
+                if (sameShape && !sameHeld && !heldDecreased) {
+                    for (const PlanEntry& p : plans_) {
+                        if (!p.plan)
+                            continue;
+                        if (const UserGrant* g = p.plan->Find(user.id)) {
+                            if (g->bytes == 0 || g->reduced || g->shed) {
+                                anyReduced = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                const bool quietLazyGrowth = sameShape && !heldDecreased && !anyReduced
+                    && !user.levels.empty() && heldBytes <= user.levels[0];
                 e.user = user;
                 e.user.heldBytes = heldBytes;
                 e.held = heldBytes;
-                if (!same)
+                if (!sameShape || (!sameHeld && !quietLazyGrowth))
                     version_.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
@@ -228,8 +245,15 @@ public:
                 plans_.erase(plans_.begin() + static_cast<std::ptrdiff_t>(i));
                 changed = true;
             }
-        if (changed)
+        for (size_t i = attachedGovernors_.size(); i-- > 0;)
+            if (attachedGovernors_[i].owner == owner || attachedGovernors_[i].host == owner) {
+                attachedGovernors_.erase(attachedGovernors_.begin() + static_cast<std::ptrdiff_t>(i));
+                changed = true;
+            }
+        if (changed) {
+            budgetValid_ = false;
             version_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     // The module is active (it will hold video memory) / not. An active module without a declaration is `unpopulated`.
@@ -284,6 +308,48 @@ public:
     void ClearGovernorPlan(const void* owner)
     {
         SetGovernorPlan(owner, std::shared_ptr<const GovernorPlan>());
+    }
+
+    // Registers/unregisters a live governor host (e.g., AnalysisLane) so sheddable producers
+    // wait for the first plan instead of opening-then-shedding before frame 1's Configure().
+    // Standalone producers with no attached governor and no published plan open immediately.
+    void SetGovernorAttached(const void* owner, bool attached, const void* host = nullptr)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (size_t i = 0; i < attachedGovernors_.size(); ++i) {
+            if (attachedGovernors_[i].owner == owner) {
+                if (!attached)
+                    attachedGovernors_.erase(attachedGovernors_.begin() + static_cast<std::ptrdiff_t>(i));
+                else
+                    attachedGovernors_[i].host = host;
+                return;
+            }
+        }
+        if (attached)
+            attachedGovernors_.push_back(GovernorRef{ owner, host });
+    }
+
+    bool IsGovernorAttached(const void* host = nullptr) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const GovernorRef& g : attachedGovernors_) {
+            if (host == nullptr || g.host == nullptr || g.host == host)
+                return true;
+        }
+        return false;
+    }
+
+    bool HasGovernorPlan(const void* host = nullptr) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const PlanEntry& p : plans_) {
+            if (!p.plan)
+                continue;
+            if (host != nullptr && p.host != nullptr && p.host != host)
+                continue;
+            return true;
+        }
+        return false;
     }
 
     bool FindGrant(uint16_t id, UserGrant& out, const void* host = nullptr) const
@@ -449,6 +515,7 @@ public:
         entries_.clear();
         active_.clear();
         plans_.clear();
+        attachedGovernors_.clear();
         budgetValid_ = false;
         version_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -468,11 +535,16 @@ private:
         const void* host = nullptr;
         std::shared_ptr<const GovernorPlan> plan;
     };
+    struct GovernorRef {
+        const void* owner = nullptr;
+        const void* host = nullptr;
+    };
 
     mutable std::mutex mutex_;
     std::vector<Entry> entries_;
     std::vector<Mark> active_;
     std::vector<PlanEntry> plans_;
+    std::vector<GovernorRef> attachedGovernors_;
     std::atomic<uint64_t> version_{ 0 };
     uint64_t budgetLuid_ = 0;      // W2-C1: the shared budget reading (NoteBudget / LastBudget)
     uint64_t budgetUsage_ = 0;

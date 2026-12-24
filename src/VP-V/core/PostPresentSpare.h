@@ -17,8 +17,8 @@
 //  - a slice work runs inside its Configure-time slice and the remaining budget; fill only in what is left;
 //  - no fixed cost: each work predicts from its own measurement (SpareMeasuredCost); an unmeasured work runs only as
 //    the first work of a slot (so it is measured once without stacking on other work); an unmeasured unpack /
-//    core work deferred behind other work goes FIRST in the next slot that runs (once; then it is measured), so
-//    it is never starved by an earlier work that always has work (audit S4);
+//    core / active-share slice work deferred behind other work goes FIRST in the next slot that runs (once; then it is
+//    measured; unpack / core takes priority over slice), so it is never starved by an earlier work that always has work (audit S4);
 //  - the key is consumed by whichever outcome the first trigger of a frame gets (Ran, NoBudget, NothingToDo):
 //    later triggers of the same source frame count AlreadyRan and never retry it (audit S6: one decision per
 //    source frame; the budget a later trigger sees belongs to the same frame);
@@ -179,16 +179,18 @@ public:
         m_order.clear();
         for (ISpareWork* w : m_works) if (w->HasWork()) m_order.push_back(w);
         if (m_order.empty()) return Finish(r, SpareOutcome::NothingToDo);
-        if (m_promote) {   // S4: a starved unmeasured unpack / core work goes first this slot
+        double sliceLeft = in.sliceMs > 0.0 && std::isfinite(in.sliceMs) ? (std::min)(in.sliceMs, in.budgetMs) : 0.0;
+        if (m_promote) {   // S4: a starved unmeasured unpack / core / active-share slice work goes first this slot
             auto it = std::find(m_order.begin(), m_order.end(), m_promote);
-            if (it != m_order.end() && !(m_promote->PredictMs() > 0.0)) {
+            const bool promoteEligible = (it != m_order.end()) && !(m_promote->PredictMs() > 0.0) &&
+                (m_promote->Class() != SpareClass::Slice || sliceLeft > 0.0);
+            if (promoteEligible) {
                 std::rotate(m_order.begin(), it, it + 1);
                 ++m_promoted;
             }
             m_promote = nullptr;
         }
 
-        double sliceLeft = in.sliceMs > 0.0 && std::isfinite(in.sliceMs) ? (std::min)(in.sliceMs, in.budgetMs) : 0.0;
         for (ISpareWork* w : m_order) {
             const SpareClass cls = w->Class();
             const bool core = cls == SpareClass::Unpack || cls == SpareClass::Core;
@@ -210,7 +212,8 @@ public:
                 }
             }
             if (!run) {
-                if (core && !(pred > 0.0) && !m_promote) m_promote = w;   // S4: first next slot
+                const bool promotable = core || (cls == SpareClass::Slice && limit > 0.0);
+                if (promotable && !(pred > 0.0) && !m_promote) m_promote = w;   // S4: first next slot
                 if (core) ++r.coreDeferred;
                 else if (cls == SpareClass::Slice) ++r.sliceSkipped;
                 else ++r.fillSkipped;

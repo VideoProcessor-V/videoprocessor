@@ -212,7 +212,8 @@ inline bool PublishedSlotValid(const SlotSet& set, uint64_t seq,
     if (indicator != nullptr) {
         const VpIndicator::Stamp cur = indicator->StampOf(seq);
         const VpIndicator::CounterMask mask = readsMask != ~VpIndicator::CounterMask(0) ? readsMask : v.reads;
-        if (indicator->HandedOver() || !v.hasStamp || !VpIndicator::SameFor(v.honoured, cur, mask))
+        if (indicator->HandedOver() || !v.hasStamp
+            || !VpIndicator::SameOrStartupFullOnly(indicator, seq, v.honoured, cur, mask))
             return false;
     }
     return true;
@@ -242,7 +243,8 @@ inline PublishedRead ReadPublishedBytes(const SlotSet& set, const CpuBuffers& bu
     if (indicator != nullptr) {
         const VpIndicator::Stamp cur = indicator->StampOf(seq);
         const VpIndicator::CounterMask mask = readsMask != ~VpIndicator::CounterMask(0) ? readsMask : v0.reads;
-        if (indicator->HandedOver() || !v0.hasStamp || !VpIndicator::SameFor(v0.honoured, cur, mask))
+        if (indicator->HandedOver() || !v0.hasStamp
+            || !VpIndicator::SameOrStartupFullOnly(indicator, seq, v0.honoured, cur, mask))
             return PublishedRead::Recycled;
     }
     return PublishedRead::Copied;
@@ -302,6 +304,7 @@ public:
         readyProbe_ = std::move(ready);
         readyMissed_ = std::move(onMissed);
     }
+    void SetHost(const void* host) { host_ = host; }
     uint64_t ReadyProbeMisses() const { return readyProbeMisses_; }
 
     // ---- FrameSeal integration (render thread) ----
@@ -334,7 +337,7 @@ public:
     uint64_t IndicatorRebinds() const { return indicatorRebinds_; }
     // OnRenderStart calls in external-seal mode whose frame was not sealed by FrameSeal first (a wiring bug:
     // counted, never silently sealed twice).
-    uint64_t ExternalSealMisses() const { return externalSealMisses_; }
+    uint64_t ExternalSealMisses() const { return externalSealMisses_.load(std::memory_order_relaxed); }
 
     // ---- setup (before the lane threads start) ----
 
@@ -368,6 +371,7 @@ public:
     void SetSealComputedSink(SealComputedSink f) { sealComputedSink_ = std::move(f); }
     void SetWorkerAdoptedSink(WorkerAdoptedSink f) { workerAdoptedSink_ = std::move(f); }
     uint64_t SealReusedPublished() const { return sealReusedPublished_; }
+    uint64_t SealReusedSameSeq() const { return sealReusedSameSeq_; }
     std::vector<ProductId> CpuLiveProducts() const;
     bool HasGpuDispatcher() const { return dispatcher_ != nullptr; }
 
@@ -529,6 +533,9 @@ public:
         size_t cpuBytes = 0;
     };
     ProductRead ReadOf(ProductId id, uint64_t seq) const;
+    // Render thread: true when product `id` frame `seq` currently holds a Published (awaiting-seal) lane slot.
+    // Separate from ReadOf so GPU products keep ahead=false for all downstream reads.
+    bool IsPublishedAwaitingSeal(ProductId id, uint64_t seq) const;
 
     // W23-SK-B1 + W23-REG-H6: atomically pin the lane ring/live slot FIRST via SlotSet::PinRef, then derive
     // Ring/Live pointers & waitValue from the pinned slot — zero TOCTOU window and zero silent unpinned fallback.
@@ -562,7 +569,7 @@ public:
 
     // Step every laned product of backend `b` once, in tier then topological order. True when any made
     // progress. budgetUs 0 = the chunk cap.
-    bool StepWorker(Backend b, uint32_t budgetUs);
+    bool StepWorker(Backend b, uint32_t budgetUs, const std::atomic<bool>* stop = nullptr);
 
     uint64_t WakeCount() const { return wake_.load(std::memory_order_acquire); }
     // Wait until the wake count differs from `seen` or the timeout passes (a lost notify is covered by it).
@@ -737,7 +744,8 @@ private:
     uint64_t rebindRebuilds_ = 0;
     uint64_t stormHoldEngagements_ = 0;
     uint64_t indicatorRebinds_ = 0;
-    uint64_t externalSealMisses_ = 0;
+    std::atomic<uint64_t> externalSealMisses_{ 0 };   // atomic: read from Fallbacks() / status thread
+    std::atomic<bool> lastFrameUnsealed_{ false };    // atomic: current-frame seal miss state
     std::function<uint64_t()> nowUs_;
     LaneSettings settings_;
     std::shared_ptr<LaneState> state_;         // swapped with std::atomic_store / atomic_load
@@ -782,6 +790,7 @@ private:
     uint64_t aheadSealReused_ = 0;
     uint64_t sealComputedReduced_ = 0;
     uint64_t sealReusedPublished_ = 0;     // seal live fills served from that publication, plus seals accepting a RunAheadNow frame (never computed twice)
+    uint64_t sealReusedSameSeq_ = 0;       // seal live fills served from same-seq intra-frame CPU cache (separate from published-table reuse)
     std::vector<ProductId> externalIds_;   // products published outside the lane (SetExternalProducts)
     uint64_t externalDeclined_ = 0;        // seal-time live fills of those products that were declined (nothing published in time)
     std::function<uint64_t(ProductId)> releaseCompleted_;
@@ -819,7 +828,29 @@ private:
     std::mutex wakeMutex_;
     std::condition_variable wakeCv_;
     std::shared_ptr<CarriedCpuCache> carried_;
+    // Pure leaf-mutex-protected same-(id, seq, stateGen, stamp) cache bridging LiveFillOf and ComputeCpuOwnerForm
+    // across discMoved / rebuildPending_ so U3/U6/lane:* never re-execute on the same frame and stamp.
+    struct SameSeqCpuEntry {
+        ProductId id = kNoProduct;
+        uint64_t seq = 0;
+        uint64_t stateGen = 0;
+        VpIndicator::Stamp stamp;
+        VpIndicator::CounterMask mask = 0;
+        std::shared_ptr<const std::vector<uint8_t>> bytes;
+    };
+    static constexpr size_t kSameSeqCacheCap = 16;
+    mutable std::mutex sameSeqCacheMutex_;
+    std::array<SameSeqCpuEntry, kSameSeqCacheCap> sameSeqCache_{};
+    size_t sameSeqCacheHead_ = 0;
+    bool FindSameSeqCpu(ProductId id, uint64_t seq, uint64_t stateGen,
+                        const VpIndicator::Stamp& curStamp, uint8_t* dst, size_t n) const;
+    void PutSameSeqCpu(ProductId id, uint64_t seq, uint64_t stateGen,
+                       const VpIndicator::Stamp& stamp, VpIndicator::CounterMask mask,
+                       std::shared_ptr<const std::vector<uint8_t>> bytes);
+    void EraseSameSeqCpu(ProductId id);
+    void ClearSameSeqCpu();
     bool forceCleanNoCarry_ = false;
+    const void* host_ = nullptr;
     std::vector<ProductId> optionalFillIds_;
     std::atomic<bool> optionalFillsAllowed_{ true };
     std::atomic<bool> regulatorSheddingEnabled_{ true };

@@ -534,18 +534,25 @@ if (t.x < ts.x && t.y < ts.y) {
         vec4 cur = vec4(sN.x, T1, T2, F);
         vec4 r = restart ? cur : max(cur, old);
         imageStore(ref_out, t, r);
-        // P-TD E4: Parseval spillover subtraction on the held D1 texture reference (sibling of DetailPulse.cpp r2_sig).
-        // A grain-only reference spike raises the held D1 grain level r.x above the current sN.x; that surplus
-        // max(r.x - sN.x, 0) is D1 grain energy that the held D1 excess r.y may have absorbed. Both r.x and the
-        // grain part of sE.x are nv * n1_share (the P11 ingest's Parseval D1 share), so the same-band spillover
-        // weight is lambda = n1_share / n1_share = 1 (DetailPulse's cross-band D1 -> D2 weight is GrainBandEnergyRatio).
-        // The subtraction floors at the current T1 and ramps C1-smoothly in on r.x / r.y over
-        // [EXCESS, EXCESS + SIG_LO] (matching gDom above; scale-invariant 1e-30 floor for [0,1]^2 parity).
+        // P-TD E4 (symmetric parity with DetailPulse): under a pure grain spike over static texture, the
+        // held mid-band excess max(r.z - T2, 0) cannot exceed the physical white-grain D1->D2 spillover
+        // d_grain * WHITE_R21, whereas real coded B-frame texture loss has (r.z - T2) >> d_grain * WHITE_R21.
+        // Gate spillover subtraction on BOTH this Parseval mid-band consistency ratio over
+        // [1/EXCESS, 1.0] and the D1 grain-jump ratio r.x / max(sN.x, fg) over [EXCESS, EXCESS + SIG_LO].
+        float d_grain = max(r.x - sN.x, 0.0);
+        float mid_unattenuated = smoothstep(1.0 / EXCESS, 1.0,
+            (d_grain * WHITE_R21 + ft) / max(max(r.z - T2, 0.0) + ft, 1e-30));
+        float jump_w = mid_unattenuated * smoothstep(EXCESS, EXCESS + SIG_LO, r.x / max(sN.x, fg));
+        float r1_sig = max(r.y - jump_w * d_grain, T1);
+        float r2_sig = max(r.z - jump_w * d_grain * WHITE_R21, T2);
         float r1_spill_w = smoothstep(EXCESS, EXCESS + SIG_LO, r.x / max(r.y, 1e-30));
-        float r1_sig = max(r.y - r1_spill_w * max(r.x - sN.x, 0.0), T1);
-        float gG = clamp(sqrt((r.x + fg) / ((sN.x + fg) * (1.0 + GRAIN_MARGIN))), 1.0, min(cap, 1.0 + GRAIN_GAIN_BOUND));
-        float gT1 = clamp(sqrt((r1_sig + ft) / (T1 + TEX_MARGIN * sN.x + ft)), 1.0, cap);
-        float gT2 = clamp(sqrt((r.z + ft) / (T2 + TEX_MARGIN * sN.y + ft)), 1.0, cap);
+        float r2_spill_w = r1_spill_w * smoothstep(EXCESS, EXCESS + SIG_LO, (r.x * WHITE_R21) / max(r.z, 1e-30));
+        float grain_cap = min(cap, 1.0 + GRAIN_GAIN_BOUND);
+        float gT1_cap = mix(cap, grain_cap, jump_w * r1_spill_w);
+        float gT2_cap = mix(cap, grain_cap, jump_w * r2_spill_w);
+        float gG = clamp(sqrt((r.x + fg) / ((sN.x + fg) * (1.0 + GRAIN_MARGIN))), 1.0, grain_cap);
+        float gT1 = clamp(sqrt((r1_sig + ft) / (T1 + TEX_MARGIN * sN.x + ft)), 1.0, gT1_cap);
+        float gT2 = clamp(sqrt((r2_sig + ft) / (T2 + TEX_MARGIN * sN.y + ft)), 1.0, gT2_cap);
         float w = smoothstep(FOCUS_LO, FOCUS_HI, F) * smoothstep(FOCUS_LO, FOCUS_HI, r.w) *
                   smoothstep(PULL_LO, PULL_HI, F / max(r.w, 1e-30)) *
                   smoothstep(MID_LO, MID_HI, (T2 + ft) / (r.z + ft)) *

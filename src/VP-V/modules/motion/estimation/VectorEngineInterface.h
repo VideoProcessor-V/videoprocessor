@@ -240,6 +240,8 @@ namespace VpMotion
 		// rules as FlowOf (render thread, valid until the next FlowOf / CameraFlowOf of another pair). False = no camera pair: the camera
 		// session is not open, or the pair was made without it (never the shared, hinted pair). Default: FlowOf (fakes with one stream).
 		virtual bool CameraFlowOf(uint64_t seq, FlowView& out) const { return FlowOf(seq, out); }
+		// Diagnostic reason for the last FlowOf / CameraFlowOf miss (render thread; default "no-flow" for test mocks).
+		virtual std::string LastFlowMissReason() const { return "no-flow"; }
 		// The camera link registers its hook here (null = none). One hook per engine.
 		virtual void SetPreEstimateHook(IPreEstimateHook* hook) = 0;
 

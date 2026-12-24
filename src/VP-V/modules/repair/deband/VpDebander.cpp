@@ -1224,7 +1224,9 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 			tp.format = StorableLike(gpu, in->params.format);
 			tp.sampleable = true;
 			tp.storable = true;
-			tp.blit_src = true;
+			tp.blit_src = tp.format && (tp.format->caps & PL_FMT_CAP_BLITTABLE) != 0;
+			if (tp.format && !tp.blit_src)
+				error = "plane " + std::to_string(plane) + " format lacks PL_FMT_CAP_BLITTABLE; blit_src disabled";
 			if (!tp.format || !pl_tex_recreate(gpu, &out[slot][plane], &tp))
 			{
 				error = "no storable texture for plane " + std::to_string(plane);

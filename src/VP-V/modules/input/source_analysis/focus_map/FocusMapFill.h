@@ -188,8 +188,14 @@ namespace FocusMap
 			}
 
 			// Frame-aligned P2 and P11 at sampleSeq (lag 1).
+			// Mirror the sibling kP7CameraFit guard below: do not invoke the owner fill for released
+			// or ahead-of-seal frames (which cannot hold a published pair yet and would spuriously
+			// latch lastCause_[kP2VectorPair]). Real current-frame misses still invoke Acquire.
 			AcquireResult r2 = memo.TryReadPublishedCpu(kP2VectorPair, sampleSeq);
-			if (!r2.Ok() && (!cfg.p2Expected || cfg.p2Expected()))
+			if (!r2.Ok() &&
+				!memo.Released(sampleSeq) &&
+				!memo.AheadOfSeal(sampleSeq) &&
+				(!cfg.p2Expected || cfg.p2Expected()))
 				r2 = memo.Acquire(kP2VectorPair, sampleSeq, AcquireForm::Cpu);
 			uint32_t r2Magic = 0;
 			if (r2.Ok() && r2.cpu && r2.cpuBytes >= sizeof(uint32_t))

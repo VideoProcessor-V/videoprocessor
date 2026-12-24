@@ -47,6 +47,7 @@ namespace
 	using VpvHostInternal::AlphaSourceFormatKey;
 	using VpvHostInternal::ClearSceneSeamDemand;
 	using VpvHostInternal::IsNativeRgbUpload;
+	using VpvHostInternal::IsNativePlanarUpload;
 	using VpvHostInternal::LoadTestShaderCacheOverrideOnce;
 	using VpvHostInternal::OriginalPathwayOf;
 	using VpvHostInternal::PerformanceCounterNow;
@@ -76,6 +77,10 @@ namespace
 		std::shared_ptr<VideoFrame> frame;
 		size_t rowBytes = 0;
 		int height = 0;
+		bool openPool = false;
+		int openSlots = 0;
+		CComPtr<ID3D11Device> openDevice;
+		pl_gpu openGpu = nullptr;
 	};
 
 	using NativeRgbEarlyUploadWorker = VpEarlyUpload::PersistentJobWorker<NativeRgbEarlyUploadJob>;
@@ -92,12 +97,55 @@ namespace
 
 	void CancelNativeRgbUploadJob(const NativeRgbEarlyUploadJob& job) noexcept
 	{
+		if (job.openPool)
+		{
+			if (job.impl)
+				job.impl->earlyOpenPending.store(false, std::memory_order_release);
+			return;
+		}
 		if (job.handoff)
 			job.handoff->RunUpload([]() { return std::shared_ptr<void>(); });
 	}
 
 	void RunNativeRgbUploadJob(const NativeRgbEarlyUploadJob& job) noexcept
 	{
+		if (job.openPool)
+		{
+			if (!job.impl)
+				return;
+			struct PendingGuard
+			{
+				VpvHostAccess::ImplState* impl;
+				~PendingGuard() noexcept { impl->earlyOpenPending.store(false, std::memory_order_release); }
+			} pendingGuard{ job.impl.get() };
+			if (!job.impl->earlyOpenAllowed.load(std::memory_order_acquire) ||
+				job.impl->pipelineSlots.OriginalPathway() ||
+				!job.impl->EarlyActive() ||
+				!job.openDevice || !job.openGpu ||
+				!job.impl->earlyUpload || job.impl->earlyUpload->IsOpen())
+			{
+				return;
+			}
+			if (job.impl->earlyUpload->Open(job.openDevice, job.openGpu, job.openSlots))
+			{
+				VpvSyncEarlyUploadVram(*job.impl);
+				job.impl->earlyOpenSyncFallbackNeeded.store(true, std::memory_order_release);
+				DebugLog::Log(
+					"Early upload: on (%d slots, up to %zu MB; frames uploaded as they arrive on a second device)",
+					job.openSlots,
+					job.impl->earlyUpload->CapBytes() >> 20);
+			}
+			else
+			{
+				job.impl->earlyOpenFailedAsync.store(true, std::memory_order_release);
+				job.impl->earlyGuardBlocked.store(true, std::memory_order_release);
+				job.impl->earlyOpenSyncFallbackNeeded.store(true, std::memory_order_release);
+				DebugLog::Log(
+					"Early upload: not available (%s); the render upload",
+					job.impl->earlyUpload->LastError().c_str());
+			}
+			return;
+		}
 		if (!job.handoff)
 			return;
 		job.handoff->RunUpload([&job]() -> std::shared_ptr<void>
@@ -136,6 +184,38 @@ namespace
 		}
 		NativeRgbUploadWorker()->Enqueue(std::move(job));
 	}
+}
+
+bool VpvEnqueueEarlyUploadOpen(
+	VpvHostAccess::ImplState& self,
+	ID3D11Device* device,
+	pl_gpu gpu,
+	int slots) noexcept
+{
+	if (!device || !gpu || slots <= 0 || !self.ownerRenderer)
+		return false;
+	VpvHostAccess::RendererState* const rs = VpvHostStore::FindRenderer(self.ownerRenderer);
+	std::shared_ptr<VpvHostAccess::ImplState> sHold =
+		rs ? rs->FindImplShared() : std::shared_ptr<VpvHostAccess::ImplState>();
+	if (!sHold)
+		return false;
+	if (self.earlyOpenPending.exchange(true, std::memory_order_acq_rel))
+		return true;
+	NativeRgbEarlyUploadJob job;
+	job.impl = std::move(sHold);
+	job.openPool = true;
+	job.openSlots = slots;
+	job.openDevice = device;
+	job.openGpu = gpu;
+	if (!NativeRgbUploadWorker()->Enqueue(std::move(job)))
+	{
+		self.earlyOpenPending.store(false, std::memory_order_release);
+		static std::atomic<bool> s_logged{ false };
+		if (!s_logged.exchange(true, std::memory_order_relaxed))
+			DebugLog::Log("Early upload: async open enqueue failed");
+		return !self.earlyOpenAllowed.load(std::memory_order_acquire);
+	}
+	return true;
 }
 
 void VpvDrainEarlyUploadWorker(const VpvHostAccess::ImplState* target) noexcept
@@ -220,6 +300,99 @@ namespace
 		}
 		return FrameAnalysis::Rect{};
 	}
+
+	// Formats that bypass Bill's ConversionLoop (native planar P010/P210 and native RGB
+	// R10b/R10l/ARGB_8BIT/BGRA_8BIT, where formatter == nullptr) never reach OnConvertedPublished.
+	// Submit them to the off-thread FrameAnalysis::Producer right after RendererExtension::Ingress
+	// so SourceFrameTap::Deliver feeds the AnalysisLane workers ahead of dequeue instead of
+	// forcing synchronous 4K CPU live-fills on the render thread inside OnFrameDequeued / Begin.
+	template <typename QueuedFrameT>
+	void SubmitBypassedIngressFrameAnalysis(
+		VpvHostAccess::ImplState* s,
+		const QueuedFrameT& queued,
+		const VpvQueuedFrameMeta& meta,
+		VideoConversionOverride conversionOverride) noexcept
+	{
+		if (!s || s->pipelineSlots.OriginalPathway() || queued.cadenceRepeat ||
+			!queued.state || !queued.state->displayMode || queued.state->dolbyVisionTunnel ||
+			!queued.frame.GetData() || !s->frameAnalysis.Enabled())
+		{
+			return;
+		}
+		const bool bypassesConversionLoop =
+			IsNativePlanarUpload(queued.state->videoFrameEncoding, conversionOverride, queued.state->dolbyVisionTunnel) ||
+			IsNativeRgbUpload(queued.state->videoFrameEncoding, conversionOverride, queued.state->dolbyVisionTunnel);
+		if (!bypassesConversionLoop)
+			return;
+
+		std::string prepareErr;
+		try
+		{
+			const VideoState& analysedState = *queued.state;
+			const int rawRangeOvr = s->vpv.capture.sourceRangeOverride.load(std::memory_order_acquire);
+			const AnalysisLumaRange analysisRangeOvr =
+				rawRangeOvr == 2 ? AnalysisLumaRange::Full :
+				rawRangeOvr == 1 ? AnalysisLumaRange::Limited : AnalysisLumaRange::Unknown;
+			const auto prepared = VpvHostAccess::ImplState::PrepareFrameAnalysis(
+				queued.frame,
+				analysedState,
+				queued.converted,
+				queued.analysis,
+				AnalysisSourceProfile::QueuedCapture,
+				queued.activePictureIdentity.sourceFormatGeneration,
+				false,
+				analysedState.dolbyVisionTunnel,
+				nullptr,
+				analysisRangeOvr);
+			if (prepared.source.IsValid())
+			{
+				const FrameAnalysis::Cadence cadenceRecord = Vpv::Ingress::ToRecord(meta.cadenceFacts);
+				const FrameAnalysis::Rect arrivalPicture = ResolveArrivalPictureRect(
+					s, queued, prepared.source.width, prepared.source.height);
+				s->frameAnalysis.OnArrival(
+					queued.sourceSequence,
+					prepared.source,
+					arrivalPicture,
+					meta.arrivalQpc,
+					queued.cadenceRepeat,
+					meta.cadenceFacts.valid ? &cadenceRecord : nullptr);
+			}
+		}
+		catch (const std::exception& e)
+		{
+			prepareErr = std::string("frame skipped: ") + e.what();
+			// VPV-FALLBACK frame_analysis: reported via s->EngageFallback(FrameAnalysis::kFallbackId, prepareErr) below
+			DebugLog::Log(
+				"Frame analysis: frame %llu skipped at ingress: %s",
+				static_cast<unsigned long long>(queued.sourceSequence),
+				e.what());
+		}
+		catch (...)
+		{
+			prepareErr = "frame skipped: unknown ingress error";
+			DebugLog::Log(
+				"Frame analysis: frame %llu skipped at ingress: unknown error",
+				static_cast<unsigned long long>(queued.sourceSequence));
+		}
+		try
+		{
+			std::string behind;
+			if (!prepareErr.empty())
+				s->EngageFallback(FrameAnalysis::kFallbackId, prepareErr);
+			else if (s->frameAnalysis.FallbackReason(behind))
+				s->EngageFallback(FrameAnalysis::kFallbackId, behind);
+			else
+				s->ReleaseFallback(FrameAnalysis::kFallbackId);
+		}
+		catch (const std::exception& e)
+		{
+			DebugLog::Log("Frame analysis: fallback state update failed at ingress: %s", e.what());
+		}
+		catch (...)
+		{
+			DebugLog::Log("Frame analysis: fallback state update failed at ingress: unknown error");
+		}
+	}
 }
 
 
@@ -267,6 +440,7 @@ void VpvHostAccess::OnQueueFlush(
 	ImplState* const s = sHold.get();
 	if (!s)
 		return;
+	s->lastBackfilledBypassedAnalysisSeq = 0;
 	s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
 	s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
 	s->hasDequeuedTimingTimestamp.store(false, std::memory_order_release);
@@ -707,6 +881,85 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 		if (uploadJob.handoff)
 			EnqueueNativeRgbEarlyUpload(std::move(uploadJob));
 	}
+	else if (!queued.converted && !s->pipelineSlots.OriginalPathway() &&
+		queued.state && !queued.state->dolbyVisionTunnel &&
+		queued.state->displayMode && queued.frame.GetData() &&
+		IsNativePlanarUpload(queued.state->videoFrameEncoding, r.m_videoConversionOverride, queued.state->dolbyVisionTunnel) &&
+		s->EarlyActive() && s->earlyUpload && s->earlyUpload->IsOpen())
+	{
+		const int frameH = static_cast<int>(queued.state->displayMode->FrameHeight());
+		const size_t rowBytes = static_cast<size_t>(Vpv::FileEncoding::BytesPerRow(*queued.state));
+		const size_t frameBytes = static_cast<size_t>(Vpv::FileEncoding::BytesPerFrame(*queued.state));
+		const int uploadRows = Vpv::Capture::EarlyUploadRowsBounded(
+			queued.state->videoFrameEncoding, frameH, rowBytes, frameBytes);
+		if (frameH > 0 && rowBytes > 0 && (rowBytes % 4u) == 0u && uploadRows > 0 &&
+			frameBytes >= rowBytes * static_cast<size_t>(uploadRows))
+		{
+			auto raw = std::make_shared<LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>();
+			auto capture = std::make_shared<Vpv::Capture::PayloadExtension>();
+			std::shared_ptr<std::atomic<int>> heldCounter = s->rawBuffersHeld;
+			std::unique_ptr<VideoFrame> frameCopy(new VideoFrame(queued.frame));
+			queued.frame.SourceBufferAddRef();
+			const int held = ++*heldCounter;
+			int peak = s->rawBuffersPeak.load(std::memory_order_relaxed);
+			while (held > peak && !s->rawBuffersPeak.compare_exchange_weak(peak, held))
+			{
+			}
+			std::shared_ptr<VideoFrame> heldFrame(
+				frameCopy.release(),
+				[heldCounter](VideoFrame* f)
+				{
+					f->SourceBufferRelease();
+					delete f;
+					--*heldCounter;
+				});
+			const int rangeOverride =
+				s->vpv.capture.sourceRangeOverride.load(std::memory_order_acquire);
+			const int fileNominal = meta.fileFrame
+				? meta.fileNominalRange
+				: FileFrameTiming::kNominalRangeUnknown;
+			bool resolvedFullRange = false;
+			if (!Vpv::Capture::ApplyNativePlanarEarlyContract(
+				queued.state->videoFrameEncoding,
+				fileNominal,
+				rangeOverride,
+				VideoFrameSampleRange::FULL,
+				VideoFrameSampleRange::LIMITED,
+				resolvedFullRange,
+				raw->contract))
+			{
+				DebugLog::Log(
+					"NativePlanarEarly: rejected unsupported encoding %d (skipping early-upload shell)",
+					static_cast<int>(queued.state->videoFrameEncoding));
+			}
+			else
+			{
+				capture->nativePlanarEarly = true;
+				capture->rawRowBytes = rowBytes;
+				capture->rawBytes = frameBytes;
+				capture->rawEncoding = queued.state->videoFrameEncoding;
+				capture->captureEncoding = queued.state->videoFrameEncoding;
+				capture->rawFullRange = resolvedFullRange;
+				raw->completedQpc = queued.enqueueQpc;
+				capture->rawBt2020 = queued.state->colorspace == ColorSpace::BT_2020;
+				capture->rawBt601 = (queued.state->colorspace == ColorSpace::REC_601_525 ||
+					queued.state->colorspace == ColorSpace::REC_601_576 ||
+					queued.state->colorspace == ColorSpace::REC_601_625);
+				capture->earlyHandoff = std::make_shared<EarlyUploadHandoff>();
+				capture->earlyHeight = frameH;
+				capture->earlyUploadRows = uploadRows;
+				NativeRgbEarlyUploadJob uploadJob;
+				uploadJob.impl = sHold;
+				uploadJob.handoff = capture->earlyHandoff;
+				uploadJob.frame = std::move(heldFrame);
+				uploadJob.rowBytes = rowBytes;
+				uploadJob.height = uploadRows;
+				raw->extension = std::move(capture);
+				queued.converted = std::move(raw);
+				EnqueueNativeRgbEarlyUpload(std::move(uploadJob));
+			}
+		}
+	}
 
 	RendererExtension::IngressContext ic;
 	ic.host = s;
@@ -726,6 +979,7 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 	ic.measuredRateHz = r.m_measuredFrameRate.load(std::memory_order_relaxed);
 	ic.overflowSuccessor = static_cast<int64_t>(overflowSuccessorSeq);
 	RendererExtension::Ingress(ic);
+	SubmitBypassedIngressFrameAnalysis(s, queued, meta, r.m_videoConversionOverride);
 }
 
 // VPV-GATED
@@ -881,6 +1135,7 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	rs.ReleasePreviewAheadFrames();
+	rs.m_pendingBypassedAnalysis.Release();
 	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
 	ImplState* s = sHold.get();
 	if (!s)
@@ -900,16 +1155,38 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 	s->queuedAheadCounts[(std::min)(futureCount, size_t{ 9 })].fetch_add(
 		1,
 		std::memory_order_relaxed);
+	const bool frameAnalysisEnabled = !s->pipelineSlots.OriginalPathway() && s->frameAnalysis.Enabled();
+	const VpvQueuedFrameMeta emptyMeta;
+	uint64_t nextBackfilledBypassedSeq = s->lastBackfilledBypassedAnalysisSeq;
 	for (const auto& qf : r.m_frameQueue)
 	{
 		if (qf.cadenceRepeat || !qf.analysis)
 			continue;
 		const auto mIt = rs.m_queueFlight.frameMeta.find(qf.sourceSequence);
+		const bool hasMeta = (mIt != rs.m_queueFlight.frameMeta.end());
 		VpvTrackAnalysisCache(sHold, qf.analysis,
-			(mIt != rs.m_queueFlight.frameMeta.end() && mIt->second.fileFrame)
+			(hasMeta && mIt->second.fileFrame)
 				? mIt->second.fileNominalRange
 				: FileFrameTiming::kNominalRangeUnknown);
+		// Backfill cold-startup frames that arrived before SkeletonModule raised frameAnalysis demand
+		// on Frame 1 so native planar / native RGB frames 2..3 compute off-thread before dequeue too.
+		// Stage under m_queueMutex and submit in RunPreviewAheadWalks after releasing m_queueMutex.
+		if (frameAnalysisEnabled && qf.sourceSequence > s->lastBackfilledBypassedAnalysisSeq &&
+			qf.state && qf.state->displayMode && !qf.state->dolbyVisionTunnel && qf.frame.GetData() &&
+			(IsNativePlanarUpload(qf.state->videoFrameEncoding, r.m_videoConversionOverride, qf.state->dolbyVisionTunnel) ||
+				IsNativeRgbUpload(qf.state->videoFrameEncoding, r.m_videoConversionOverride, qf.state->dolbyVisionTunnel)) &&
+			!s->frameAnalysis.Store().HasRecord(qf.sourceSequence))
+		{
+			RendererState::VpvPendingBypassedAnalysisFrame pending;
+			pending.queued = qf;
+			pending.meta = hasMeta ? mIt->second : emptyMeta;
+			pending.conversionOverride = r.m_videoConversionOverride;
+			rs.m_pendingBypassedAnalysis.items.push_back(std::move(pending));
+			rs.m_pendingBypassedAnalysis.items.back().queued.frame.SourceBufferAddRef();
+			nextBackfilledBypassedSeq = (std::max)(nextBackfilledBypassedSeq, qf.sourceSequence);
+		}
 	}
+	s->lastBackfilledBypassedAnalysisSeq = nextBackfilledBypassedSeq;
 
 	MotionAhead::CollectQueueAhead(s, r.m_frameQueue, rs.m_motionAheadFrames);
 	if (r.m_frameQueue.size() >= 2)
@@ -967,7 +1244,24 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 		}
 	}
 	uint64_t firstPendingEpochBoundarySeq = 0;
+	bool steadySubRateStream = false;
 	{
+		size_t nonRepeatValidCount = 0;
+		size_t nonRepeatGapCount = 0;
+		for (size_t index = 0; index < r.m_frameQueue.size(); ++index)
+		{
+			const auto& q = r.m_frameQueue[index];
+			if (q.cadenceRepeat || !q.state)
+				continue;
+			++nonRepeatValidCount;
+			const auto metaIt = rs.m_queueFlight.frameMeta.find(q.sourceSequence);
+			if (metaIt != rs.m_queueFlight.frameMeta.end() && metaIt->second.gapBefore)
+				++nonRepeatGapCount;
+		}
+		// Steady sub-rate capture (e.g. 6/12 fps delivered inside a 24p signal mode) stamps gapBefore on
+		// every consecutive queued frame; treat that steady cadence as a new-run anchor rather than an
+		// un-bumped epoch boundary, while keeping isolated transient gaps and real discontinuities strict.
+		steadySubRateStream = (nonRepeatValidCount >= 2u && nonRepeatGapCount == nonRepeatValidCount);
 		VideoStateComPtr prevState = rs.m_motionLastState;
 		for (size_t index = 0; index < r.m_frameQueue.size(); ++index)
 		{
@@ -975,7 +1269,8 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 			if (q.cadenceRepeat || !q.state)
 				continue;
 			const auto metaIt = rs.m_queueFlight.frameMeta.find(q.sourceSequence);
-			const bool qGapBefore = metaIt != rs.m_queueFlight.frameMeta.end() && metaIt->second.gapBefore;
+			const bool qGapBefore = !steadySubRateStream &&
+				metaIt != rs.m_queueFlight.frameMeta.end() && metaIt->second.gapBefore;
 			const bool qFormatChange = prevState && prevState->valid && q.state->valid &&
 				!VpvLvrUtil::SameDejudderVideoState(prevState, q.state);
 			const bool qGenMismatch = s->currentFrameGeneration != 0 && q.generation != s->currentFrameGeneration;
@@ -997,6 +1292,7 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 			ahead.gapBefore = metaIt->second.gapBefore;
 			ahead.filmUpdate = metaIt->second.filmUpdate;
 		}
+		ahead.steadySubRateGap = steadySubRateStream && ahead.gapBefore;
 		ahead.pendingEpochBoundary = (firstPendingEpochBoundarySeq != 0 &&
 			ahead.sourceSequence >= firstPendingEpochBoundarySeq);
 		VideoFrameEncoding enc = ahead.converted
@@ -1013,6 +1309,11 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 			index < r.m_frameQueue.size() && rs.m_sourceAheadFrames.size() < SourceResolution::kSourceAheadCap;
 			++index)
 		{
+			// Do not pre-acquire P1/P4 ahead of a queued Discontinuity / Gap / FormatChange / generation boundary
+			// before OnFrameDequeued bumps the memo epoch (matching m_motionAheadFrames above).
+			if (firstPendingEpochBoundarySeq != 0 &&
+				r.m_frameQueue[index].sourceSequence >= firstPendingEpochBoundarySeq)
+				break;
 			if (!SourceResolution::ShouldCollectSourceAhead(
 				autoActive,
 				r.m_frameQueue[index].cadenceRepeat,
@@ -1054,11 +1355,39 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 	struct PreviewAheadGuard
 	{
 		RendererState* rs;
-		~PreviewAheadGuard() noexcept { if (rs) rs->ReleasePreviewAheadFrames(); }
+		~PreviewAheadGuard() noexcept
+		{
+			if (rs)
+			{
+				rs->m_pendingBypassedAnalysis.Release();
+				rs->ReleasePreviewAheadFrames();
+			}
+		}
 	} previewAheadGuard{ rs };
 	ImplState* s = rs->FindImpl();
 	if (!s)
 		return;
+
+	if (!rs->m_pendingBypassedAnalysis.items.empty())
+	{
+		std::vector<RendererState::VpvPendingBypassedAnalysisFrame> pendingBypassed;
+		pendingBypassed.swap(rs->m_pendingBypassedAnalysis.items);
+		struct PendingBypassedGuard
+		{
+			std::vector<RendererState::VpvPendingBypassedAnalysisFrame>* items;
+			~PendingBypassedGuard() noexcept
+			{
+				for (auto& pending : *items)
+					pending.queued.frame.SourceBufferRelease();
+				items->clear();
+			}
+		} pendingBypassedGuard{ &pendingBypassed };
+		for (const auto& pending : pendingBypassed)
+		{
+			SubmitBypassedIngressFrameAnalysis(
+				s, pending.queued, pending.meta, pending.conversionOverride);
+		}
+	}
 
 	if (!rs->m_motionAheadFrames.empty())
 	{

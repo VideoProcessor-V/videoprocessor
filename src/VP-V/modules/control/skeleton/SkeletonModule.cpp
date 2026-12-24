@@ -146,6 +146,12 @@ namespace Vpv
 				return true;
 			}
 
+		uint64_t Bundle::NextBundleEpoch() noexcept
+		{
+			static std::atomic<uint64_t> next{ 1 };
+			return next.fetch_add(1, std::memory_order_relaxed);
+		}
+
 		Bundle::Bundle(Dims d, uint64_t seq, const std::function<uint64_t()>& clock, const GpuWiring& gpuWiring,
 				std::shared_ptr<VpSkeleton::SkeletonMemo> hostMemo, VpSkeleton::LaneLeaseOf leaseOf,
 				const std::shared_ptr<const SkeletonModule::QualityPatternProducerFactory>& qualityFactory,
@@ -189,19 +195,10 @@ namespace Vpv
 						if (job12)
 						{
 							// P12(N) needs P12(N-1) (the one-pole state): readable in the ring or live, else Begin says no.
-							const AnalysisLane* l = &lane;
 							SkeletonGpuDispatcher* disp = wiring.dispatcher;
-							std::atomic<uint64_t>* pendingAsNone = &lightPendingAsNone;   // a Bundle member: it outlives the job
-							job12->SetBeginGate([l, disp, pendingAsNone, entranceDriven](const VpSkeleton::LaneJobContext& job) {
-								if (!disp->Available(VpSkeleton::kP12LightLevel))
-									return false;   // refused / not allocated yet: declined, shown by the dispatcher's own entry
-								const bool g6Driven = entranceDriven != nullptr && entranceDriven->load(std::memory_order_acquire);
-								return VpLaneProducts::LightLevelBeginGate(job.seq, [l, pendingAsNone, g6Driven](uint64_t s) {
-									// LightPrevStateOf: Pending reads as Pending once G6 Entrance drives RunDeferredLive;
-									// before Entrance runs, reads as None and counts into skeleton_gpu_light_pending.
-									return VpLaneProducts::LightPrevStateOf(l->ReadOf(VpSkeleton::kP12LightLevel, s).state, *pendingAsNone, g6Driven);
-								});
-							});
+							VpLaneProducts::WireLightLevelGates(*job12, &lane,
+								[disp]() { return disp->Available(VpSkeleton::kP12LightLevel); },
+								&lightPendingAsNone, entranceDriven);
 						}
 					}
 					// The dispatcher serves the GPU products; their live (in-render) form is only RECORDED here and runs at
@@ -250,6 +247,8 @@ namespace Vpv
 									const std::string why = m->LastCause(VpSkeleton::kP13SourceRing);
 									if (why.find("not attached") != std::string::npos)
 										cause = Vpv::TapSource::Cause::UploadPending;
+									else if (why.find("no early upload handoff") != std::string::npos)
+										cause = Vpv::TapSource::Cause::NoRawPayload;
 									else if (why.find("slot unavailable") != std::string::npos)
 										cause = Vpv::TapSource::Cause::NoEarlySlot;
 									else if (why.find("not offered") != std::string::npos)
@@ -591,7 +590,7 @@ namespace Vpv
 			// never a compute). Off the render thread (15c-code: the LED look-ahead walk asks SceneOf there) ReadOf would race the lane's
 			// render-thread state, so the record comes from the memo, which off the render thread serves the lane's PUBLISHED bytes (Acquire
 			// G2 a') and never runs the lane's render-thread compute.
-			constexpr uint64_t kScenePrimeFrames = 8;   // frames pushed before `seq` when the tracker starts over (ref 4 + context 3 + 1)
+			// (kScenePrimeFrames = 8 is imported from SceneRecordReader.h via SkeletonModuleInternal.h.)
 			using SceneSlot = HostState::SceneVerdictSlot;
 
 			bool ReadP4(Bundle& b, uint64_t seq, VpLaneProducts::SourceStatsRecord* out)
@@ -711,28 +710,33 @@ namespace Vpv
 				const VpUnit::SourceStats::Record& curRec)
 			{
 				const ScenePairResolverCtx* const ctx = static_cast<const ScenePairResolverCtx*>(ctxPtr);
-				if (ctx != nullptr && ctx->seqPairEvents != nullptr && curSeq == ctx->seq && prevSeq + 1u == curSeq)
+				const bool contiguous = (prevSeq + 1u == curSeq);
+				const uint64_t nonContiguousSpan = contiguous ? 0u : (curSeq > prevSeq ? (curSeq - prevSeq) : 1u);
+				if (contiguous && ctx != nullptr && ctx->seqPairEvents != nullptr && curSeq == ctx->seq)
 					return *ctx->seqPairEvents;
 				if (ctx == nullptr || ctx->st == nullptr)
 				{
 					const ::ComputeOnce::FrameScope pairScope(static_cast<int64_t>(curSeq), "scene", 3);
-					return VpUnit::CutFadeJudge::ClassifyEvents(prevRec, curRec, false, false);
+					return VpUnit::CutFadeJudge::ClassifyEvents(prevRec, curRec, false, false, nullptr, nonContiguousSpan);
 				}
 				std::lock_guard<std::mutex> runLock(ctx->st->sceneRunMutex);
 				const uint64_t prevPrint = PairRecordPrint(prevRec);
 				const uint64_t curPrint = PairRecordPrint(curRec);
-				const HostState::SceneRunEntry* const rings[2] = { ctx->st->sceneRuns, ctx->st->sceneRunsAhead };
-				for (const HostState::SceneRunEntry* ring : rings)
+				if (contiguous)
 				{
-					const HostState::SceneRunEntry& en = ring[static_cast<size_t>(curSeq % kSceneRunRing)];
-					if (en.seq == curSeq && en.hasPair && en.prevPrint == prevPrint && en.curPrint == curPrint)
-						return en.rawPairEvents;
+					const HostState::SceneRunEntry* const rings[2] = { ctx->st->sceneRuns, ctx->st->sceneRunsAhead };
+					for (const HostState::SceneRunEntry* ring : rings)
+					{
+						const HostState::SceneRunEntry& en = ring[static_cast<size_t>(curSeq % kSceneRunRing)];
+						if (en.seq == curSeq && en.hasPair && en.prevPrint == prevPrint && en.curPrint == curPrint)
+							return en.rawPairEvents;
+					}
 				}
 				const ::ComputeOnce::FrameScope pairScope(static_cast<int64_t>(curSeq), "scene", 3);
 				VpUnit::CutFadeJudge::AlignedPairCache cache;
 				const VpLaneProducts::EventSignals rawE =
-					VpUnit::CutFadeJudge::ClassifyEvents(prevRec, curRec, false, false, &cache);
-				if (prevSeq + 1u == curSeq && ctx->bundle != nullptr)
+					VpUnit::CutFadeJudge::ClassifyEvents(prevRec, curRec, false, false, &cache, nonContiguousSpan);
+				if (contiguous && ctx->bundle != nullptr)
 				{
 					const bool storeAhead = ctx->ahead || curSeq > ctx->seq;
 					VpUnit::CutFadeJudge::FadeRun run = SceneRunBefore(*ctx->st, *ctx->bundle, curSeq, prevRec, storeAhead);
@@ -743,7 +747,7 @@ namespace Vpv
 					foldedE.fade = runFade || rawE.fade;
 					HostState::SceneRunEntry& kept =
 						(storeAhead ? ctx->st->sceneRunsAhead : ctx->st->sceneRuns)[static_cast<size_t>(curSeq % kSceneRunRing)];
-					if (storeAhead || kept.seq <= curSeq)
+					if (kept.seq <= curSeq)
 					{
 						kept.seq = curSeq;
 						kept.hasPair = true;
@@ -987,7 +991,10 @@ namespace Vpv
 						old->boundGpuHandleOf = {};
 						old->boundMatchesVariant = {};
 						if (old->job12)
+						{
 							old->job12->SetBeginGate({});
+							old->job12->SetDeferGate({});
+						}
 						st.pendingCarryEpoch.store(savedEpoch, std::memory_order_release);
 						st.pendingCarryDiscGen.store(savedDiscGen, std::memory_order_release);
 						std::atomic_store(&st.pendingCarryBundle, old);
@@ -1386,7 +1393,7 @@ namespace Vpv
 				uint64_t oldest = seq - 1;
 				FadeRun start;
 				bool joined = false;
-				while (recs.size() < kSceneRunRing && oldest > 1)
+				while (recs.size() < kScenePrimeFrames && oldest > 1)
 				{
 					VpLaneProducts::SourceStatsRecord older;
 					if (!ReadP4(b, oldest - 1, &older))
@@ -1404,24 +1411,52 @@ namespace Vpv
 				for (size_t i = recs.size() - 1; i > 0; --i)
 				{
 					const uint64_t pairSeq = seq - static_cast<uint64_t>(i);
-					// Attribute each rebuilt pair's U7 call to its own sequence (pairSeq) and retain the folded entry in the
-					// ring so a subsequent SceneFactsFor(pairSeq) reuses it instead of recomputing ClassifyEvents.
-					const ::ComputeOnce::FrameScope pairScope(static_cast<int64_t>(pairSeq), "scene", 2);
-					VpLaneProducts::EventSignals e = VpUnit::CutFadeJudge::ClassifyEvents(recs[i], recs[i - 1], false, false, &cache);
-					const VpLaneProducts::EventSignals rawE = e;
+					const uint64_t prevPrint = PairRecordPrint(recs[i]);
+					const uint64_t curPrint = PairRecordPrint(recs[i - 1]);
+					const HostState::SceneRunEntry* pairHit = nullptr;
+					const HostState::SceneRunEntry* const rings[2] = { st.sceneRuns, st.sceneRunsAhead };
+					for (const HostState::SceneRunEntry* ring : rings)
+					{
+						const HostState::SceneRunEntry& en = ring[static_cast<size_t>(pairSeq % kSceneRunRing)];
+						if (en.seq == pairSeq && en.hasPair && en.prevPrint == prevPrint && en.curPrint == curPrint)
+						{
+							pairHit = &en;
+							break;
+						}
+					}
+					VpLaneProducts::EventSignals rawE;
+					VpUnit::CutFadeJudge::AlignedPairCache* foldCache = nullptr;
+					if (pairHit != nullptr)
+					{
+						rawE = pairHit->rawPairEvents;
+						cache.valid = false;
+						cache.adjFitValid = false;
+					}
+					else
+					{
+						// Attribute each rebuilt pair's U7 call to its own sequence (pairSeq) and retain the folded entry in the
+						// ring so a subsequent SceneFactsFor(pairSeq) reuses it instead of recomputing ClassifyEvents.
+						const ::ComputeOnce::FrameScope pairScope(static_cast<int64_t>(pairSeq), "scene", 2);
+						rawE = VpUnit::CutFadeJudge::ClassifyEvents(recs[i], recs[i - 1], false, false, &cache);
+						foldCache = &cache;
+					}
+					VpLaneProducts::EventSignals e = rawE;
 					double stepKeep = 1.0;
-					const bool stepFade = VpUnit::CutFadeJudge::FoldFadeRun(recs[i], recs[i - 1], e, run, &stepKeep, &cache);
+					const bool stepFade = VpUnit::CutFadeJudge::FoldFadeRun(recs[i], recs[i - 1], e, run, &stepKeep, foldCache);
 					const double pairFadeKeep = VpUnit::CutFadeJudge::FrameFadeKeep(recs[i], recs[i - 1], e.fade, stepFade, stepKeep);
 					e.fade = stepFade || e.fade;
 					HostState::SceneRunEntry& stepEntry = (ahead ? st.sceneRunsAhead : st.sceneRuns)[static_cast<size_t>(pairSeq % kSceneRunRing)];
-					stepEntry.seq = pairSeq;
-					stepEntry.hasPair = true;
-					stepEntry.prevPrint = PairRecordPrint(recs[i]);
-					stepEntry.curPrint = PairRecordPrint(recs[i - 1]);
-					stepEntry.events = e;
-					stepEntry.rawPairEvents = rawE;
-					stepEntry.fadeKeep = pairFadeKeep;
-					stepEntry.run = run;
+					if (stepEntry.seq <= pairSeq)
+					{
+						stepEntry.seq = pairSeq;
+						stepEntry.hasPair = true;
+						stepEntry.prevPrint = prevPrint;
+						stepEntry.curPrint = curPrint;
+						stepEntry.events = e;
+						stepEntry.rawPairEvents = rawE;
+						stepEntry.fadeKeep = pairFadeKeep;
+						stepEntry.run = run;
+					}
 				}
 				const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
 					std::chrono::steady_clock::now() - rebuildT0).count();
@@ -1599,15 +1634,20 @@ namespace Vpv
 					const uint64_t prevPrint = PairRecordPrint(a);
 					const uint64_t curPrint = PairRecordPrint(c);
 					const HostState::SceneRunEntry* hit = nullptr;
+					const HostState::SceneRunEntry* pairHit = nullptr;
 					const HostState::SceneRunEntry* const rings[2] = { st.sceneRuns, st.sceneRunsAhead };
 					for (const HostState::SceneRunEntry* ring : rings)
 					{
 						const HostState::SceneRunEntry& en = ring[static_cast<size_t>(seq % kSceneRunRing)];
-						if (en.seq == seq && en.hasPair && en.prevPrint == prevPrint && en.curPrint == curPrint
-							&& VpUnit::CutFadeJudge::FadeRunEndsAt(en.run, c))
+						if (en.seq == seq && en.hasPair && en.prevPrint == prevPrint && en.curPrint == curPrint)
 						{
-							hit = &en;
-							break;
+							if (pairHit == nullptr)
+								pairHit = &en;
+							if (VpUnit::CutFadeJudge::FadeRunEndsAt(en.run, c))
+							{
+								hit = &en;
+								break;
+							}
 						}
 					}
 					if (hit != nullptr)
@@ -1615,19 +1655,28 @@ namespace Vpv
 						e = hit->events;
 						rawPairEvents = hit->rawPairEvents;
 						fadeKeep = hit->fadeKeep;
-						if (!ahead && hit != &st.sceneRuns[static_cast<size_t>(seq % kSceneRunRing)])
-							st.sceneRuns[static_cast<size_t>(seq % kSceneRunRing)] = *hit;
+						HostState::SceneRunEntry& dst = st.sceneRuns[static_cast<size_t>(seq % kSceneRunRing)];
+						if (!ahead && hit != &dst && dst.seq <= seq)
+							dst = *hit;
 					}
 					else
 					{
-						// Attribute U7 ClassifyEvents to `seq` even when SceneOf/SceneFactsOf is called ahead of seal
-						// (e.g. SourceAheadWalk after AfterPresent of an earlier frame) or off the render thread.
-						const ::ComputeOnce::ThreadFrame tf = ::ComputeOnce::Current();
-						const bool sameFrame = tf.seq == static_cast<int64_t>(seq) && tf.context != nullptr;
-						const ::ComputeOnce::FrameScope u7Scope(static_cast<int64_t>(seq),
-							sameFrame ? tf.context : "scene", sameFrame ? tf.contextId : (ahead ? 1 : 0));
-						e = VpLaneProducts::ClassifyEvents(a, c, false, false);
-						rawPairEvents = e;
+						if (pairHit != nullptr)
+						{
+							rawPairEvents = pairHit->rawPairEvents;
+							e = rawPairEvents;
+						}
+						else
+						{
+							// Attribute U7 ClassifyEvents to `seq` even when SceneOf/SceneFactsOf is called ahead of seal
+							// (e.g. SourceAheadWalk after AfterPresent of an earlier frame) or off the render thread.
+							const ::ComputeOnce::ThreadFrame tf = ::ComputeOnce::Current();
+							const bool sameFrame = tf.seq == static_cast<int64_t>(seq) && tf.context != nullptr;
+							const ::ComputeOnce::FrameScope u7Scope(static_cast<int64_t>(seq),
+								sameFrame ? tf.context : "scene", sameFrame ? tf.contextId : (ahead ? 1 : 0));
+							e = VpLaneProducts::ClassifyEvents(a, c, false, false);
+							rawPairEvents = e;
+						}
 						VpUnit::CutFadeJudge::FadeRun run = SceneRunBefore(st, bundle, seq, a, ahead);
 						double runKeep = 1.0;
 						const bool runFade = VpUnit::CutFadeJudge::FoldFadeRun(a, c, e, run, &runKeep);
@@ -1635,14 +1684,17 @@ namespace Vpv
 						e.fade = runFade || e.fade;
 						// S2b C1: an ahead frame keeps its run in the ahead ring (the walk front chains exactly; render entries are never clobbered).
 						HostState::SceneRunEntry& kept = (ahead ? st.sceneRunsAhead : st.sceneRuns)[static_cast<size_t>(seq % kSceneRunRing)];
-						kept.seq = seq;
-						kept.hasPair = true;
-						kept.prevPrint = prevPrint;
-						kept.curPrint = curPrint;
-						kept.events = e;
-						kept.rawPairEvents = rawPairEvents;
-						kept.fadeKeep = fadeKeep;
-						kept.run = run;
+						if (kept.seq <= seq)
+						{
+							kept.seq = seq;
+							kept.hasPair = true;
+							kept.prevPrint = prevPrint;
+							kept.curPrint = curPrint;
+							kept.events = e;
+							kept.rawPairEvents = rawPairEvents;
+							kept.fadeKeep = fadeKeep;
+							kept.run = run;
+						}
 					}
 				}
 				// U7 v2: cut / flash / cutPossible / strength from the sequence law (the renderer's tracker).
@@ -2185,13 +2237,41 @@ namespace Vpv
 				st->overload.Reset();
 				st->lastOverloadSeq = 0;
 				st->lastOverloadFillNotice.clear();
+				st->lastRenderBeginSeq = 0;
+				st->lastPostSubmitGapSeq = 0;
+				st->lastPostSubmitGapMs = 0.0;
 				if (p.presenter != nullptr)
 					p.presenter->SyncOverloadState(false, true);
 			}
 			const VpSkeleton::SpareTrigger trigger = p.kind == RE::AfterPresentKind::AfterLastExtra ? VpSkeleton::SpareTrigger::AfterLastExtra :
 				p.kind == RE::AfterPresentKind::NoExtras ? VpSkeleton::SpareTrigger::PostPresentNoExtras : VpSkeleton::SpareTrigger::BeforeDequeueWait;
-			const VpSkeleton::SpareReport r = st->budgetFeed.OnAfterPresent(st->spare,
-				Vpv::Skeleton::FactsOf(c, p, trigger, st->timing.lastRenderOnlyMs, st->periodMs), p.presenter);   // S0
+			Vpv::Skeleton::SlotPresentFacts spareFacts = Vpv::Skeleton::FactsOf(c, p, trigger, st->timing.lastRenderOnlyMs, st->periodMs);
+			double preSpentMs = 0.0;
+			if (c.seq > 0 && st->lastPostSubmitGapSeq == static_cast<uint64_t>(c.seq) &&
+				std::isfinite(st->lastPostSubmitGapMs) && st->lastPostSubmitGapMs > 0.0)
+			{
+				preSpentMs = st->lastPostSubmitGapMs;
+			}
+			if (c.seq > 0 && st->lastRenderBeginSeq == c.seq)
+			{
+				const uint64_t nowPresentUs = nowUs_();
+				if (nowPresentUs > st->renderBeginUs)
+				{
+					const double cycleElapsedMs = static_cast<double>(nowPresentUs - st->renderBeginUs) / 1000.0;
+					const double renderPartMs = (std::isfinite(spareFacts.renderMs) && spareFacts.renderMs > 0.0)
+						? spareFacts.renderMs
+						: 0.0;
+					if (cycleElapsedMs > renderPartMs)
+						preSpentMs = (std::max)(preSpentMs, cycleElapsedMs - renderPartMs);
+				}
+			}
+			if (p.presenter != nullptr && p.presenter->spareBacklogDrain)
+			{
+				const double drainHoldMs = (st->periodMs > 0.0 && std::isfinite(st->periodMs)) ? st->periodMs : 1.0e6;
+				preSpentMs = (std::max)(preSpentMs, drainHoldMs);
+			}
+			spareFacts.preSpentMs = preSpentMs;
+			const VpSkeleton::SpareReport r = st->budgetFeed.OnAfterPresent(st->spare, spareFacts, p.presenter);   // S0
 			Vpv::Capture::SourcePlanes::EndSlot(c.host);   // CFA-3A R8-M3: the slot has fired; the kept P13 plane views end with it
 			if (r.coreDeferred > 0)
 				st->overload.NoteCoreDeferred(r.coreDeferred);

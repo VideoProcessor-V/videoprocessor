@@ -316,10 +316,34 @@ namespace TdV2
 			(void)demand->SlotBudgetSnapshotOf(declaredHost_, snapPeriodMs, snapRenderMs, snapBudgetMs, snapMeasured);
 
 		// Check if incomplete TdV2SliceWork from previous post-present slot indicates spare budget shortfall.
+		// Only count a shortfall once a real post-present slot budget has been measured (snapMeasured && snapBudgetMs > 0),
+		// sliceWork has been measured at least once (so an unmeasured Slice deferred behind earlier work on startup is not
+		// misread as a budget overrun), AND either zero frames fit in the slot or the nearest scheduled future frame stayed cold.
 		if (gpu_->sliceWork.HasWork())
 		{
-			if (!snapMeasured || snapBudgetMs > 0.0)
-				liveSpareShortfall_ = true;
+			if (snapMeasured && snapBudgetMs > 0.0 && gpu_->sliceWork.Cost().PredictMs() > 0.0)
+			{
+				bool nearestCold = (gpu_->sliceWork.RowsDone() == 0u);
+				if (!nearestCold && gpu_->lastScheduledColdCount > 0u)
+				{
+					const uint64_t nearSeq = gpu_->lastScheduledColdSeqs[0];
+					const bool bandRingActiveNow = BandRingActiveForDims(cfg, w, h);
+					bool nearWarm = false;
+					for (const LiveGpuRuntime::CodeRingSlot& s : gpu_->codeRing)
+					{
+						if (s.valid && s.seq == nearSeq && s.w == w && s.h == h &&
+							s.sourceBits == cfg.sourceBits && s.codeTex != nullptr)
+						{
+							nearWarm = !bandRingActiveNow ||
+								gpu_->lumaEngine.HasWarmBandRingFrame(nearSeq, s.codeTex, cfg.sourceBits, s.active, s.codeScale, true);
+							break;
+						}
+					}
+					nearestCold = !nearWarm;
+				}
+				if (nearestCold)
+					liveSpareShortfall_ = true;
+			}
 			gpu_->sliceWork.ClearPendingWork();
 		}
 
@@ -362,69 +386,122 @@ namespace TdV2
 				LiveGpuRuntime* rt = gpu_.get();
 
 				// PROD-13: Protect {baseSeq, baseSeq - 1} in both 6-slot codeRing and 6-slot bandRing_,
-				// leaving kBandRingSlots - 2 == 4 free slots for {baseSeq + 1 .. baseSeq + 4} with zero self-eviction!
+				// leaving kBandRingSlots - 2 == 4 free slots for future precompute with zero self-eviction!
 				const uint64_t prevProt = baseSeq >= 1u ? (baseSeq - 1u) : Gpu::kInvalidBandRingSeq;
 				rt->SetProtectedCodeSeqs(baseSeq, prevProt);
 				const uint64_t prot[2] = { baseSeq, prevProt };
 				rt->lumaEngine.SetProtectedBandRingSeqs(prot, prevProt != Gpu::kInvalidBandRingSeq ? 2u : 1u);
 				const pl_bit_encoding stage0BitsEnc = renderImage.repr.bits;
+				const pl_fmt fmtR16 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R16);
+				const pl_fmt stage0YFmt = (renderImage.planes[0].texture != nullptr)
+					? renderImage.planes[0].texture->params.format
+					: nullptr;
+				const bool stage0OutFloat = rt->hasObservedEntranceFmt
+					? rt->lastYIsFloat
+					: (stage0YFmt != nullptr && stage0YFmt->type == PL_FMT_FLOAT);
+				const bool wantNorm16Slice = ShouldUseNorm16Bands(cfg) && (fmtR16 != nullptr) && !stage0OutFloat;
+				const double wantSliceCodeScale = wantNorm16Slice ? TdV2::Native16BridgeCodeScale(cfg.sourceBits) : 1.0;
 
+				// AfterPresent(baseSeq) runs AFTER baseSeq has rendered and presented. The next render frame is
+				// baseSeq + 1, whose cur is unpacked at Entrance (with P10 clean when active) and whose nextPeak is
+				// baseSeq + 2. Warm future nextPeak frames baseSeq + 2 .. baseSeq + maxFuture (never wasting a slot
+				// on baseSeq + 1 which Entrance immediately overwrites as cur).
 				const int maxFuture = (std::min)(activeLead, (std::max)(0, Gpu::TdV2GpuEngine::kBandRingSlots - 2));
 				const bool bandRingActive = BandRingActiveForDims(cfg, w, h);
 				std::array<uint64_t, LiveGpuRuntime::kCodeRingSlots> coldSeqs{};
 				uint32_t coldCount = 0u;
-				for (int fi = 0; fi < maxFuture; ++fi)
+				std::string admitSkipWhy;
+				for (int fi = 1; fi < maxFuture; ++fi)
 				{
 					const uint64_t fSeq = baseSeq + 1u + static_cast<uint64_t>(fi);
 					const Vpv::Skeleton::FrameMemo fmCheck = demand->MemoFor(hostKey, fSeq);
 					if (!fmCheck.Valid())
+					{
+						if (fi == 1)
+							admitSkipWhy = "no-memo";
 						break;
+					}
+					VpSkeleton::AcquireCause admitCause = VpSkeleton::AcquireCause::None;
+					if (!fmCheck.memo->CheckAheadAdmitted(VpSkeleton::kP13SourceRing, fSeq, admitCause))
+					{
+						if (fi == 1)
+							admitSkipWhy = std::string("admit:") + VpSkeleton::Token(admitCause);
+						break;
+					}
 					bool alreadyWarm = false;
 					for (const LiveGpuRuntime::CodeRingSlot& s : rt->codeRing)
 					{
 						if (s.valid && s.seq == fSeq && s.w == w && s.h == h &&
-							s.sourceBits == cfg.sourceBits && s.active == fullAr && s.codeTex != nullptr)
+							s.sourceBits == cfg.sourceBits && s.active == fullAr &&
+							s.isNorm16 == wantNorm16Slice &&
+							std::fabs(s.codeScale - wantSliceCodeScale) <= 1e-4 &&
+							s.codeTex != nullptr)
 						{
 							alreadyWarm = !bandRingActive ||
-								rt->lumaEngine.HasWarmBandRingFrame(fSeq, s.codeTex, cfg.sourceBits, fullAr);
+								rt->lumaEngine.HasWarmBandRingFrame(fSeq, s.codeTex, cfg.sourceBits, fullAr, s.codeScale, true);
 							break;
 						}
 					}
 					if (!alreadyWarm && coldCount < static_cast<uint32_t>(coldSeqs.size()))
 						coldSeqs[coldCount++] = fSeq;
 				}
+				rt->RotateScheduledColdSeqs();
+				for (uint32_t ci = 0u; ci < coldCount; ++ci)
+					rt->lastScheduledColdSeqs[ci] = coldSeqs[ci];
+				rt->lastScheduledColdCount = coldCount;
 				if (coldCount > 0u)
 				{
+					if (rt->lastSliceDiag.empty())
+						rt->lastSliceDiag = "armed:" + std::to_string(coldCount);
 					rt->sliceWork.BeginFrameWork(coldCount,
-						[rt, gpu, dispatch, demand, hostKey, coldSeqs, w, h, fullAr, cfg, renderKey, stage0BitsEnc](uint32_t startRow, uint32_t rowCount) -> double
+						[rt, gpu, dispatch, demand, hostKey, coldSeqs, w, h, fullAr, cfg, renderKey, stage0BitsEnc, wantNorm16Slice](uint32_t startRow, uint32_t rowCount) -> double
 						{
 							const auto t0 = std::chrono::steady_clock::now();
 							rt->arena.BeginFrame();
 							rt->bridgeSsboPool.BeginRenderFrame(renderKey);
 							rt->lumaEngine.BeginRenderFrame(renderKey);
+							uint32_t warmed = 0u;
+							std::string firstSkip;
 							for (uint32_t idx = 0; idx < rowCount; ++idx)
 							{
 								const uint64_t fSeq = coldSeqs[startRow + idx];
 								const Vpv::Skeleton::FrameMemo fm = demand->MemoFor(hostKey, fSeq);
 								if (!fm.Valid())
-									break;
-								VpSkeleton::VariantKey vk;
-								vk.plane = 1; // plane 1 = first plane (luma of YUV source)
+								{
+									if (firstSkip.empty()) firstSkip = "no-memo";
+									continue;
+								}
+								VpSkeleton::VariantKey vk; // default plane 0 = first plane (luma of YUV source), matching SkeletonModule/EdgeMapFill/VectorEngine
 								const VpSkeleton::AcquireResult p13 = fm.memo->Acquire(
 									VpSkeleton::kP13SourceRing, fSeq, VpSkeleton::AcquireForm::Gpu, vk);
 								pl_tex p13Tex = (p13.Ok() && p13.gpu.Valid())
 									? static_cast<pl_tex>(p13.gpu.resource != nullptr ? p13.gpu.resource : p13.gpu.view)
 									: nullptr;
 								if (p13Tex == nullptr || p13Tex->params.w != w || p13Tex->params.h != h)
-									break;
+								{
+									if (firstSkip.empty())
+									{
+										if (!p13.Ok())
+										{
+											const std::string lc = fm.memo->LastCause(VpSkeleton::kP13SourceRing);
+											firstSkip = "p13:" + (lc.empty() ? std::string(VpSkeleton::Token(p13.cause)) : lc);
+										}
+										else
+											firstSkip = (p13Tex == nullptr) ? "p13:null" : "p13:dim";
+									}
+									continue;
+								}
 								const int fBits = cfg.sourceBits;
 								double cu = 0.0;
 								if (!ResolveP13CodeUnitForTargetBits(p13Tex, p13, stage0BitsEnc, fBits, cu))
-									break;
+								{
+									if (firstSkip.empty()) firstSkip = "cu";
+									continue;
+								}
 
 								bool hasClean = false;
 								int unpackDisp = 0;
-								const bool fNorm16 = ShouldUseNorm16Bands(cfg) &&
+								const bool fNorm16 = wantNorm16Slice &&
 									(p13Tex->params.format != nullptr && p13Tex->params.format->type != PL_FMT_FLOAT);
 								const double fNativeCu = fNorm16 ? ResolveNativeBridgeCodeUnit(cu, fBits) : 1.0;
 								const double fInCodeScale = fNorm16 ? TdV2::Native16BridgeCodeScale(fBits) : 1.0;
@@ -434,28 +511,53 @@ namespace TdV2
 									fCropFrame.crop = fFacts->crop;
 								const ActiveRect fAr = (fFacts != nullptr) ? ActiveRectFromFrame(fCropFrame, w, h) : fullAr;
 								if (!(fAr == fullAr))
-									break;
+								{
+									if (firstSkip.empty()) firstSkip = "crop";
+									continue;
+								}
 								pl_tex codeTex = rt->EnsureCodeRingLuma(
 									gpu, dispatch, fSeq, p13Tex, fBits, cu, nullptr, nullptr, hasClean, unpackDisp,
 									true, fNorm16, fNativeCu, fAr);
 								if (codeTex == nullptr)
-									break;
-								if (BandRingActiveForDims(cfg, w, h) &&
-									!rt->lumaEngine.HasWarmBandRingFrame(fSeq, codeTex, fBits, fullAr))
 								{
-									if (rt->lumaEngine.PrecomputeBandRingFrame(
+									if (firstSkip.empty()) firstSkip = "code-ring";
+									continue;
+								}
+								if (BandRingActiveForDims(cfg, w, h))
+								{
+									if (rt->lumaEngine.HasWarmBandRingFrame(fSeq, codeTex, fBits, fullAr, fInCodeScale, true))
+									{
+										++warmed;
+									}
+									else if (rt->lumaEngine.PrecomputeBandRingFrame(
 										gpu, dispatch, fSeq, codeTex, fullAr, fBits, &rt->arena, fInCodeScale))
 									{
 										++rt->sparePrecomputeRuns;
+										++warmed;
+									}
+									else if (firstSkip.empty())
+									{
+										firstSkip = "precompute-fail";
 									}
 								}
+								else
+								{
+									++warmed;
+								}
 							}
+							if (warmed == 0u && rowCount > 0u)
+							{
+								rt->lastSliceDiag = firstSkip.empty() ? "skip" : firstSkip;
+								return -1.0;
+							}
+							rt->lastSliceDiag = "warmed:" + std::to_string(warmed);
 							const auto t1 = std::chrono::steady_clock::now();
 							return std::chrono::duration<double, std::milli>(t1 - t0).count();
 						});
 				}
 				else
 				{
+					rt->lastSliceDiag = !admitSkipWhy.empty() ? admitSkipWhy : (maxFuture <= 1 ? "lead<=1" : "already-warm");
 					rt->sliceWork.ClearPendingWork();
 				}
 			}

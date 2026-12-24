@@ -172,7 +172,8 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 	input.tunnelSdrRgbRange = state.tunnelSdrRgbRange;
 	input.vpLimitedDomain = VpFrameAnalysis::Host::LimitedDomain();
 	input.sourceRangeOverride = sourceRangeOverride;
-	if (converted)
+	const bool hasNonPlanarEarlyConverted = converted && !Vpv::Capture::IsNativePlanarEarly(*converted);
+	if (hasNonPlanarEarlyConverted)
 	{
 		input.convertedData = converted->pixels.data();
 		input.convertedBytes = converted->pixels.size();
@@ -233,7 +234,7 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 		const bool isOriginalPath = (matched && matched->havePublished)
 			? matched->originalPathway
 			: (!input.vpLimitedDomain && Vpv::RunningPathway::Original());
-		const auto* rawExt = converted ? Vpv::Capture::RawOf(*converted) : nullptr;
+		const auto* rawExt = hasNonPlanarEarlyConverted ? Vpv::Capture::RawOf(*converted) : nullptr;
 		input.sourceSampleRangeOverride = VpvResolveNonDvSampleRangeOverride(
 			isOriginalPath,
 			matched ? matched->sourceRange : std::string(),
@@ -1564,6 +1565,22 @@ namespace VpvLvrHelpers
 					warpVectorOk = snapSet.VectorOk();
 			}
 			pl_tex Occlusion(int slot) const override { return i.vectorEstimate.Occlusion(slot); }
+			void CaptureRenderedOutputIfRequested(
+				ID3D11Texture2D* authoritativeBackbuffer,
+				const char* presentOwner,
+				uint64_t frameGeneration,
+				uint64_t sourceSequence,
+				const pl_frame& sourceImage) override
+			{
+				if (i.captureAnchorOnly.load(std::memory_order_acquire))
+					return;
+				i.bill.CaptureRenderedOutputIfRequested(
+					authoritativeBackbuffer,
+					presentOwner,
+					frameGeneration,
+					sourceSequence,
+					sourceImage);
+			}
 		} calls(i);
 
 		Vpv::Dejudder::ExtrasHost host{

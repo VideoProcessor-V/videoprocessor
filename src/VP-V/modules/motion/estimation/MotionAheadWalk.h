@@ -63,10 +63,28 @@ namespace MotionAhead
 			decltype(std::declval<Engine&>().motionAheadP1DeferStreak),
 			decltype(std::declval<Engine&>().motionAheadP1DeferMaxStreak)>::type> : std::true_type {};
 
+		enum class P1DeferCause { EpochBoundary, LaneWait };
+		template <class Engine, class = void> struct HasP1DeferCauseCounters : std::false_type {};
+		template <class Engine> struct HasP1DeferCauseCounters<Engine, typename P1DeferVoid<
+			decltype(std::declval<Engine&>().motionAheadP1DeferredEpoch),
+			decltype(std::declval<Engine&>().motionAheadP1DeferredLaneWait)>::type> : std::true_type {};
+
 		template <class Engine>
-		void NoteP1DeferredImpl(Engine& engine, uint64_t seq, std::true_type)
+		void NoteP1DeferCauseImpl(Engine& engine, P1DeferCause cause, std::true_type)
+		{
+			if (cause == P1DeferCause::EpochBoundary)
+				engine.motionAheadP1DeferredEpoch.fetch_add(1, std::memory_order_relaxed);
+			else
+				engine.motionAheadP1DeferredLaneWait.fetch_add(1, std::memory_order_relaxed);
+		}
+		template <class Engine>
+		void NoteP1DeferCauseImpl(Engine&, P1DeferCause, std::false_type) {}
+
+		template <class Engine>
+		void NoteP1DeferredImpl(Engine& engine, uint64_t seq, P1DeferCause cause, std::true_type)
 		{
 			engine.motionAheadP1Deferred.fetch_add(1, std::memory_order_relaxed);
+			NoteP1DeferCauseImpl(engine, cause, HasP1DeferCauseCounters<Engine>());
 			engine.motionAheadP1LastDeferredSeq.store(seq, std::memory_order_relaxed);
 			const unsigned long long streak = engine.motionAheadP1DeferStreak.fetch_add(1, std::memory_order_relaxed) + 1;
 			unsigned long long curMax = engine.motionAheadP1DeferMaxStreak.load(std::memory_order_relaxed);
@@ -76,7 +94,7 @@ namespace MotionAhead
 			}
 		}
 		template <class Engine>
-		void NoteP1DeferredImpl(Engine&, uint64_t, std::false_type) {}
+		void NoteP1DeferredImpl(Engine&, uint64_t, P1DeferCause, std::false_type) {}
 
 		template <class Engine> void ResetP1DeferStreakImpl(Engine& engine, std::true_type) { engine.motionAheadP1DeferStreak.store(0, std::memory_order_relaxed); }
 		template <class Engine> void ResetP1DeferStreakImpl(Engine&, std::false_type) {}
@@ -141,10 +159,25 @@ namespace MotionAhead
 			decltype(std::declval<const Queued&>().frame.IsSourceDiscontinuity()),
 			decltype(std::declval<const State&>().videoFrameEncoding),
 			decltype(std::declval<const State&>().dolbyVisionTunnel)>::type> : std::true_type {};
+		template <class Payload, class = void> struct HasEmptyPixelsMethod : std::false_type {};
+		template <class Payload> struct HasEmptyPixelsMethod<Payload, typename P1DeferVoid<
+			decltype(std::declval<const Payload&>().pixels.empty())>::type> : std::true_type {};
+		template <class PayloadPtr>
+		bool ConvertedPixelsEmptyImpl(const PayloadPtr& p, std::true_type)
+		{
+			return !p || p->pixels.empty();
+		}
+		template <class PayloadPtr>
+		bool ConvertedPixelsEmptyImpl(const PayloadPtr& p, std::false_type)
+		{
+			return !p;
+		}
 		template <class Queued, class State>
 		bool IsNativePlanarUnconvertedImpl(const Queued& q, const State& st, std::true_type)
 		{
-			return !q.converted && !st.dolbyVisionTunnel && !q.frame.IsSourceDiscontinuity() &&
+			using PayloadT = typename std::remove_cv<typename std::remove_reference<decltype(*q.converted)>::type>::type;
+			const bool noFormattedPixels = ConvertedPixelsEmptyImpl(q.converted, HasEmptyPixelsMethod<PayloadT>());
+			return noFormattedPixels && !st.dolbyVisionTunnel && !q.frame.IsSourceDiscontinuity() &&
 				(st.videoFrameEncoding == VideoFrameEncoding::P010 || st.videoFrameEncoding == VideoFrameEncoding::P210);
 		}
 		template <class Queued, class State>
@@ -169,6 +202,15 @@ namespace MotionAhead
 		bool SameQueueGenerationOf(const Impl& impl, const Queued& q)
 		{
 			return SameQueueGenerationImpl(impl, q, HasQueueGenerationMatch<Impl, Queued>());
+		}
+		template <class Queued, class = void> struct HasSteadySubRateGap : std::false_type {};
+		template <class Queued> struct HasSteadySubRateGap<Queued, typename P1DeferVoid<
+			decltype(std::declval<const Queued&>().steadySubRateGap)>::type> : std::true_type {};
+		template <class Queued> bool SteadySubRateGapImpl(const Queued& q, std::true_type) { return q.steadySubRateGap; }
+		template <class Queued> bool SteadySubRateGapImpl(const Queued&, std::false_type) { return false; }
+		template <class Queued> bool SteadySubRateGapOf(const Queued& q)
+		{
+			return SteadySubRateGapImpl(q, HasSteadySubRateGap<Queued>());
 		}
 		template <class Queued, class = void> struct HasPendingEpochBoundary : std::false_type {};
 		template <class Queued> struct HasPendingEpochBoundary<Queued, typename P1DeferVoid<
@@ -225,7 +267,9 @@ namespace MotionAhead
 		template <class Impl> void SyncP1BypassImpl(Impl& impl, bool bypassed, uint64_t seq, unsigned long long passes, std::false_type) {
 			if (bypassed) impl.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(true, seq, passes));
 		}
-		template <class Engine> void NoteP1Deferred(Engine& e, uint64_t seq) { NoteP1DeferredImpl(e, seq, HasP1DeferCounters<Engine>()); }
+		template <class Engine> void NoteP1Deferred(Engine& e, uint64_t seq, P1DeferCause cause = P1DeferCause::LaneWait) {
+			NoteP1DeferredImpl(e, seq, cause, HasP1DeferCounters<Engine>());
+		}
 		template <class Engine> void ResetP1DeferStreak(Engine& e) {
 			ResetP1DeferStreakImpl(e, HasP1DeferCounters<Engine>());
 			ClearP1WaitImpl(e, HasP1DeferCap<Engine>());
@@ -363,6 +407,7 @@ namespace MotionAhead
 			if (feed->Wanted())
 			{
 				VpSkeleton::AheadFrame frames[VpSkeleton::kMaxFeedFrames];
+				// On a cadenceRepeat head, queue[0] is skipped below; omit +1 so we never leak queue[1] past aheadCap (0 -> empty Feed sweeps queue).
 				const size_t maxFeed = (!queue.empty() && queue.front().cadenceRepeat) ? cappedLaneAhead : cappedLaneAhead + 1;
 				size_t n = 0;
 				for (size_t index = 0; index < queue.size() && n < VpSkeleton::kMaxFeedFrames && n < maxFeed; ++index)
@@ -422,7 +467,7 @@ namespace MotionAhead
 			const size_t queuedAhead = impl.queuedFutureFrames.load(std::memory_order_acquire);
 			const size_t engageAhead = detail::VpvSettingsOf(impl).vectorDemand ?
 				static_cast<size_t>(VectorDemand::EngageAhead(impl.vectorEngine.motionAheadConfigured.load(std::memory_order_acquire),
-					impl.queueAheadCapacity.load(std::memory_order_acquire),
+					detail::QueueAheadCapacityOf(impl),
 					detail::EffectiveLatencyModeOf(impl))) :
 				static_cast<size_t>((std::max)(1, impl.vectorEngine.motionAheadConfigured.load(std::memory_order_acquire)));
 			// Batch B fold: the backward pairs (engaged while they ran, without the engage wait) are retired; only the engagement below
@@ -518,25 +563,33 @@ namespace MotionAhead
 				unsigned long long p1WaitedPasses = 0;
 				bool p1InPlaceAttempted = false;
 				const VpvAnalysisLumaSource p1Source(prepared.source);
-				const bool epochClear = !ahead.gapBefore &&
+				const bool blockingGap = ahead.gapBefore && !detail::SteadySubRateGapOf(ahead);
+				const bool epochClear = !blockingGap &&
 					!detail::PendingEpochBoundaryOf(ahead) &&
 					detail::SameQueueGenerationOf(impl, ahead) &&
 					!detail::IsSourceDiscontinuityOf(ahead);
+				if (!epochClear)
+				{
+					// Wait until the queued Gap / Discontinuity / Generation boundary dequeues and bumps the memo epoch
+					// so we never submit pre-gap P1 slots (which BumpEpoch invalidates in flight) or permanently bypass
+					// post-gap frames via NoteP1BypassedSeq while !epochClear.
+					detail::NoteP1Deferred(impl.vectorEngine, ahead.sourceSequence, detail::P1DeferCause::EpochBoundary);
+					break;
+				}
 				P1GateAction p1Action = detail::RunP1Gate(&impl, impl.vectorEngine, ahead.sourceSequence,
 					VpFrameAnalysis::P1EngineViewDiffersFromProducer(p1Source), maxP1DeferPasses, p1WaitedPasses, p1InPlaceAttempted, &p1Source, epochClear);
 				if (p1Action == P1GateAction::Defer)
 				{
-					// Native planar P010/P210 streams bypass Bill's ConversionLoop (formatter == nullptr),
-					// so OnConvertedPublished / SourceFrameTap::Deliver never feed ahead frames to AnalysisLane
-					// before dequeue. Offer only the lightweight P1 CPU source to P1CpuFill (zero render-thread
-					// decode, zero ahead SourceFrameTap::Deliver / GPU-gap dispatch) strictly within the
-					// current queue generation and admitted ahead window so MotionAhead::Producer computes P1
-					// once off-thread and AnalysisLane adopts it via SkeletonMemo::CopyPublished at Begin.
-					// Do not gate on !breakBefore: after a backlog drop, the first surviving ahead frame of the
-					// new run has breakBefore == true (against stale pre-gap motionAheadPrev) once the boundary
-					// frame dequeues and clears pendingEpochBoundary; blocking it here would prevent it from
-					// getting P1, submitting with breakBefore=true, or advancing motionAheadPrev, deadlocking MotionAhead.
+					constexpr int kUncappedQueueAheadSentinel = -1;   // QueueAheadCapacityImpl(..., std::false_type) at :110
+					const int aheadCap = detail::QueueAheadCapacityOf(impl);
+					// On deep queues (queueAheadCapacity > 1 or sentinel -1), native planar P010/P210 streams bypass Bill's
+					// ConversionLoop (formatter == nullptr): offer only the lightweight P1 CPU source to P1CpuFill
+					// (zero render-thread decode) so MotionAhead::Producer computes P1 once off-thread while the
+					// ahead frame stays ahead of lastSeal_. On a 1-frame-ahead shallow queue (queueAheadCapacity == 1),
+					// fall through to EnsureShallowAheadP1Ready below so P1(N+1) is published in the lane SlotSet
+					// before Begin(N+1) advances lastSeal_ and blocks off-thread P1CpuFill with WrongThread.
 					if (epochClear &&
+						(aheadCap > 1 || aheadCap == kUncappedQueueAheadSentinel) &&
 						detail::IsNativePlanarUnconvertedOf(ahead, aheadState) &&
 						OfferNativePlanarAheadP1IfUnfed(&impl, ahead.sourceSequence,
 							&p1Source, detail::SourceCodingFixesOf(impl), aheadState.dolbyVisionTunnel))
@@ -549,7 +602,7 @@ namespace MotionAhead
 					// Never run this synchronous fallback on deep queues (queueAheadCapacity > 1, e.g. 4K60-Lean), where
 					// the background lane worker produces P1 ahead of dequeue.
 					else if (epochClear &&
-						impl.queueAheadCapacity.load(std::memory_order_acquire) == 1 &&
+						aheadCap == 1 &&
 						EnsureShallowAheadP1Ready(&impl, ahead.sourceSequence, aheadRateHz,
 							&p1Source, detail::SourceCodingFixesOf(impl), aheadState.dolbyVisionTunnel))
 					{
@@ -557,7 +610,7 @@ namespace MotionAhead
 					}
 					else
 					{
-						detail::NoteP1Deferred(impl.vectorEngine, ahead.sourceSequence);
+						detail::NoteP1Deferred(impl.vectorEngine, ahead.sourceSequence, detail::P1DeferCause::LaneWait);
 						break;
 					}
 				}

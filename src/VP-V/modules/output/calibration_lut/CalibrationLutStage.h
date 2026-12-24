@@ -52,7 +52,6 @@ namespace CalibrationLutStage
 		bool SlopeFallbackActive() const;
 		size_t ClampedBoundarySlopes() const;
 		// Frees the LUT texture (with the renderer's other GPU resources, before the GPU goes).
-		void Release();
 		void Release(pl_gpu liveGpu);
 
 	private:

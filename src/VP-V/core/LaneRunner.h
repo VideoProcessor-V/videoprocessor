@@ -213,11 +213,22 @@ public:
                       const VpIndicator::Stamp& honoured = VpIndicator::Stamp(),
                       VpIndicator::CounterMask mask = 0);
 
+    // Render thread: copy valid (seq, honoured) workerBeganSeqs and ownerFormDoneSeqs history rings from
+    // a predecessor runner across a carrying Configure() / SeedCarriedCpuFrom() so a rebuilt runner never
+    // forgets CPU work already begun or completed on carried frames.
+    void CarryHistoryFrom(const LaneRunner& prev);
+
     // Called from SlotSet::Seal via SlotTable::Resolve's onCpuWriting hook when a Backend::Cpu slot
     // is already in SlotState::Writing for frame `seq`. Finishes the remaining pure-CPU chunks under
     // the product's cpuChunkMutex and publishes the slot so Seal immediately accepts Published with
     // zero duplicate Begin/ComputeOnce work. Never touches Backend::Ofa or Backend::GpuCompute.
     bool TakeOverCpuInFlight(ProductId id, uint64_t seq);
+
+    // Render thread (GPU-legal Entrance phase, AnalysisLane::RunDeferredLive): finish an in-flight
+    // chunked Backend::GpuCompute lane job for `seq` from its next chunk and blit Ring -> Live so
+    // step 0 (and ComputeOnce U1) is never re-executed from scratch on the live path.
+    enum class GpuTakeOver : uint8_t { NotInFlight, Completed, Failed };
+    GpuTakeOver TakeOverGpuDeferred(ProductId id, uint64_t seq, IGpuDispatcher* dispatcher, int liveIndex);
 
     // ---- the product's lane thread only ----
 
@@ -242,6 +253,7 @@ private:
         // lane-thread private (for Backend::Cpu, synchronized by cpuChunkMutex across Running/Completing/Abandoning)
         std::atomic<Phase> phase{ Phase::Idle };
         std::atomic<uint64_t> activeSeq{ ~uint64_t(0) };   // X1 SHOULD (102b:255): seq of the Running/Completing job (~0 = none)
+        bool suppressAbandonedCount = false;               // sticky across WaitingDevice retries when BlitRingToLive already counted latePublishes
         uint64_t nextSeq = 0;
         uint64_t lastDeferredSeq = ~uint64_t(0);   // dedupe discontinuityDeferred to distinct frames
         uint64_t seq = 0;
@@ -265,12 +277,25 @@ private:
         std::array<OwnerFormDone, kOwnerFormDoneCap> ownerFormDoneSeqs{};
         size_t ownerFormDoneCount = 0;
         size_t ownerFormDoneHead = 0;
+        // Ring of Backend::Cpu (seq, honoured) pairs where PrepareJob already executed Begin(job) (and fired U*/lane:*).
+        // Prevents ComputeCpuOwnerForm from re-running RunCpuLive under the SAME stamp if the worker later abandons/publishes late,
+        // while still allowing legitimate recomputation if a kFull/settings stamp bump invalidates the worker's honoured stamp.
+        struct WorkerBegan {
+            uint64_t seq = ~uint64_t(0);
+            VpIndicator::Stamp honoured;
+            bool valid = false;
+        };
+        std::array<WorkerBegan, kOwnerFormDoneCap> workerBeganSeqs{};
+        size_t workerBeganCount = 0;
+        size_t workerBeganHead = 0;
     };
 
     static bool HasOwnerFormActiveLocked(const State& st, uint64_t seq);
     static bool FindOwnerFormDoneLocked(const State& st, uint64_t seq, State::OwnerFormDone* out);
     static void RecordOwnerFormDoneLocked(State& st, uint64_t seq,
                                           const VpIndicator::Stamp& honoured, VpIndicator::CounterMask mask);
+    static bool FindWorkerBeganLocked(const State& st, uint64_t seq, VpIndicator::Stamp* outHonoured);
+    static void RecordWorkerBeganLocked(State& st, uint64_t seq, const VpIndicator::Stamp& honoured);
 
     // Precondition: cpuChunkMutex is held and phase is Running or Completing with st.seq matching caller.
     StepOutcome TakeOverLocked(State& st, SourceFrameView* droppedSrc);

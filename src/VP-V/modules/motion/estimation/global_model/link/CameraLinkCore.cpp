@@ -931,8 +931,17 @@ namespace CameraLink
 			usable = m_onTimeUsable;
 		}
 		std::vector<FallbackCatalog::Decision> d = BuildDecisions(f);
-		for (const FallbackCatalog::Decision& p : PhotometricDecisions(m_counters, f.graphHasP7))
+		// Non-destructive hold window reusing EarlyUploadRenderUploads default windowMs = 2000 ms (Rule 1).
+		// Safe under concurrent callers (GUI / status / render threads) — zero delta stealing!
+		const uint64_t lateMs = m_counters.photoLastSkippedLateMs.load(std::memory_order_acquire);
+		const uint64_t nowMs = FitCounters::SteadyNowMs();
+		const bool lateRecent = lateMs != 0 && (nowMs >= lateMs) && (nowMs - lateMs) < FallbackCatalog::EarlyUploadRenderUploads::kDefaultWindowMs;
+		for (FallbackCatalog::Decision p : PhotometricDecisions(m_counters, f.graphHasP7))
+		{
+			if (p.id == kIdPhotometricGpuLate && !lateRecent)
+				p = FallbackCatalog::Released(kIdPhotometricGpuLate);
 			d.push_back(p);
+		}
 		if (m_settings.aheadFit && !m_settings.deterministic && f.graphHasP7)
 		{
 			// AHEAD FIT (only when it is on): no usable on-time target = every frame bridged, a visible downgrade. A late frame with a target

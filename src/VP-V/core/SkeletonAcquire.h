@@ -739,6 +739,39 @@ public:
     }
     // The seal's question (SkeletonAcquireLane.h): did a reader publish the default CPU form of (id, seq)? Copies it.
     bool CopyPublished(ProductId id, uint64_t seq, uint8_t* dst, size_t n, VariantKey v = VariantKey()) const;
+    // Non-blocking sibling of CopyPublished: returns false immediately if the entry is Entry::Filling.
+    bool TryCopyPublished(ProductId id, uint64_t seq, uint8_t* dst, size_t n, VariantKey v = VariantKey()) const;
+    // Scoped guard held by an OwnerFill while waiting on a lane SlotSet slot (Claimed/Writing):
+    // marks its Entry::Filling with waitingOnLane = true under mutex_ and calls cv_.notify_all() so any
+    // CopyPublished caller (e.g. LaneRunner::PrepareJob adopt_ holding SlotState::Claimed) immediately
+    // wakes and breaks the AB-BA cycle, while non-waiting fills (e.g. TooEarly active U3 compute) still
+    // deduplicate cleanly via CopyPublished.
+    class LaneWaitGuard {
+    public:
+        LaneWaitGuard() = default;
+        LaneWaitGuard(SkeletonMemo* memo, std::shared_ptr<void> entryPin)
+            : memo_(memo), entryPin_(std::move(entryPin)) {}
+        ~LaneWaitGuard() { Release(); }
+        LaneWaitGuard(const LaneWaitGuard&) = delete;
+        LaneWaitGuard& operator=(const LaneWaitGuard&) = delete;
+        LaneWaitGuard(LaneWaitGuard&& o) noexcept
+            : memo_(o.memo_), entryPin_(std::move(o.entryPin_)) { o.memo_ = nullptr; }
+        LaneWaitGuard& operator=(LaneWaitGuard&& o) noexcept
+        {
+            if (this != &o) {
+                Release();
+                memo_ = o.memo_;
+                entryPin_ = std::move(o.entryPin_);
+                o.memo_ = nullptr;
+            }
+            return *this;
+        }
+        void Release();
+    private:
+        SkeletonMemo* memo_ = nullptr;
+        std::shared_ptr<void> entryPin_;
+    };
+    LaneWaitGuard EnterLaneWait(ProductId id, uint64_t seq, AcquireForm form, VariantKey v = VariantKey());
     // AUD03-P2-14: copies up to maxBytes of a Ready CPU memo entry (current epoch) and reports total byte length.
     size_t CopyPublishedPrefix(ProductId id, uint64_t seq, uint8_t* dst, size_t maxBytes,
                                VariantKey v = VariantKey(), size_t* outTotalBytes = nullptr) const;
@@ -808,6 +841,8 @@ public:
     	std::lock_guard<std::mutex> g(mutex_);
     	return waitingOn_.size();
     }
+    // True when an active Entry::Filling for (id, seq, form, v) currently holds an EnterLaneWait guard.
+    bool HasLaneWaiter(ProductId id, uint64_t seq, AcquireForm form, VariantKey v = VariantKey()) const;
 
 private:
     struct Key {
@@ -836,6 +871,7 @@ private:
         uint8_t keep = 0;          // OwnerFill::DeclaredHistory()
         bool ahead = false;        // filled while its frame was ahead of the render frame
         bool aheadReuseCounted = false;
+        bool waitingOnLane = false;   // filler thread is currently waiting on a lane SlotSet slot (breaks AB-BA with CopyPublished)
         uint64_t reserved = 0;     // GPU bytes counted in gpuBytes_
         uint64_t readFence = 0;    // NoteGpuRead
         std::thread::id filler;    // the thread running the fill (cycle detection while Filling)
@@ -845,8 +881,9 @@ private:
 
     static uint32_t OwnerKey(ProductId id, AcquireForm f) { return (uint32_t(id) << 1) | (f == AcquireForm::Gpu ? 1u : 0u); }
 
-    // Waiting for `e` (Filling) would close a cycle: following "the filler of e waits for the fill of ..." reaches this thread.
-    bool WaitWouldCycleLocked(const std::shared_ptr<Entry>& e) const;
+    // Waiting for `e` (Filling) would close a cycle: following "the filler of e waits for the fill of ..." reaches this thread
+    // (or, when breakOnLaneWait is true, reaches a filler waiting on a lane SlotSet slot).
+    bool WaitWouldCycleLocked(const std::shared_ptr<Entry>& e, bool breakOnLaneWait = false) const;
 
     struct FillingKey {
         const SkeletonMemo* memo;
@@ -932,8 +969,15 @@ private:
     void Served(ProductId id)
     {
         lastCause_.erase(id);
+        lastCauseSeq_.erase(id);
         if (lastCause_.empty())
             lastCauseEmpty_.store(true, std::memory_order_release);
+    }
+    void ServedIfAtOrAfter(ProductId id, uint64_t seq)
+    {
+        const auto it = lastCauseSeq_.find(id);
+        if (it == lastCauseSeq_.end() || seq >= it->second)
+            Served(id);
     }
 
     bool IsPresentsStalledLocked() const;
@@ -1012,6 +1056,7 @@ private:
     uint64_t presented_ = 0;
     QueueWindow window_;
     uint64_t epoch_ = 0;
+    std::atomic<uint64_t> epochAtomic_{ 0 };
     uint64_t discontinuities_ = 0;
     bool bumpedThisInterval_ = false;
     std::vector<std::shared_ptr<Entry>> stale_;   // old-epoch spots taken out by an Acquire: destroyed at the next seal
@@ -1030,6 +1075,7 @@ private:
     std::map<ProductId, AcquireCounters> counters_;
     std::map<ProductId, std::string> names_;
     std::map<ProductId, std::string> lastCause_;
+    std::map<ProductId, uint64_t> lastCauseSeq_;
     std::atomic<bool> lastCauseEmpty_{ true };
     LaneSlotSource lane_;
     std::function<uint64_t()> fenceCompleted_;

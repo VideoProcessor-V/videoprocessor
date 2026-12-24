@@ -572,6 +572,7 @@ namespace OutputSegments
 			c.id = kConsumerId;
 			c.name = "output.dither (dither need)";
 			VpSkeleton::AddConsume(c, VpSkeleton::kP10GrainSplit, 0);
+			VpSkeleton::AddConsume(c, VpSkeleton::kP10cGrainSplitChroma, 0);
 			VpSkeleton::AddConsume(c, VpSkeleton::kP11RegionBlockStats, 0);
 			VpSkeleton::AddConsume(c, VpSkeleton::kP12LightLevel, 0);
 			const uint64_t before = demand->ExternalErasures(host);

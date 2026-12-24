@@ -151,14 +151,16 @@ namespace Vpv
 			if (entry && entry->view)
 			{
 				if (f.kind == RE::Lifecycle::SettingsApplied)
+				{
 					entry->view->ApplySettings();
-				else
-					entry->view->ReleaseGpu();
-				return;
+					return;
+				}
+				entry->view->ReleaseGpu();
 			}
 			if (f.kind == RE::Lifecycle::GpuReleased)
 			{
-				if (const std::shared_ptr<ICaptureHost> overflow = FindOverflow(f.host))
+				const std::shared_ptr<ICaptureHost> overflow = FindOverflow(f.host);
+				if (overflow && (!entry || overflow.get() != entry->view.get()))
 					overflow->ReleaseGpu();
 			}
 		}
@@ -170,10 +172,12 @@ namespace Vpv
 		}
 
 		std::shared_ptr<void> SourceRing::PeekAttached(uint64_t seq, uint64_t epoch, Entry& outEntry,
-			EarlyUploadHandoff::State* observedState, bool* found) const
+			EarlyUploadHandoff::State* observedState, bool* found, bool* hasHandoff) const
 		{
 			if (observedState)
 				*observedState = EarlyUploadHandoff::State::None;
+			if (hasHandoff)
+				*hasHandoff = false;
 			Entry snap;
 			const bool ok = Find(seq, epoch, snap);
 			if (found)
@@ -189,6 +193,8 @@ namespace Vpv
 			outEntry.earlyHandoff.reset();
 			if (!handoff)
 				return std::shared_ptr<void>();
+			if (hasHandoff)
+				*hasHandoff = true;
 			return handoff->PeekAttached(observedState);
 		}
 
@@ -256,6 +262,10 @@ namespace Vpv
 			std::shared_ptr<const SourcePlaneSet> set = SourcePlanes::Find(host, seq);
 			if (!set)
 				set = SourcePlanes::FindSlotKept(host, seq, SourcePlanes::CurrentGeneration(host));
+			// Reuse a slot-kept matcher offer (VectorEngine::kMatcherOfferGeneration == -1) rather than
+			// falling through to Case (ii) SourceRing GPU unpack and creating a duplicate texture for the same seq.
+			if (!set)
+				set = SourcePlanes::FindSlotKept(host, seq, int64_t(-1));
 			if (set)
 			{
 				if (plane == 0 && set->rgb)
@@ -303,23 +313,25 @@ namespace Vpv
 				feedHold = VpSkeleton::SourceRingFeeds::Find(host);
 				ring = dynamic_cast<SourceRing*>(feedHold.get());
 			}
-			if (plane == 1 && (!ring || !ring->ChromaAheadWanted()))
+			if (!ring)
+			{
+				// Transient startup/before-registration probe: do NOT permanently latch Entry::Declined on either plane 0 or 1.
+				out.retryableDecline = true;
+				out.declineReason = "p13: seq not offered this frame (no ring)";
+				return false;
+			}
+			if (plane == 1 && !ring->ChromaAheadWanted())
 			{
 				// Strictly demand-gated (CFA-3A): when no chroma-ahead consumer declared demand on SourceRing, 0 RG16 bytes
 				// are allocated and 0 chroma passes run, preserving the pinned decline reason.
 				out.declineReason = "p13: chroma ahead not built";
 				return false;
 			}
-			if (!ring)
-			{
-				out.retryableDecline = true;
-				out.declineReason = "p13: seq not offered this frame";
-				return false;
-			}
 			SourceRing::Entry entry;
 			EarlyUploadHandoff::State observed = EarlyUploadHandoff::State::Pending;
 			bool found = false;
-			std::shared_ptr<void> slotHandle = ring->PeekAttached(seq, epoch, entry, &observed, &found);
+			bool hasHandoff = false;
+			std::shared_ptr<void> slotHandle = ring->PeekAttached(seq, epoch, entry, &observed, &found, &hasHandoff);
 			if (!found)
 			{
 				// Lookahead callers (Temporal Detail, LaneAheadSpareWork, SkeletonModule) may probe a future seq
@@ -330,6 +342,12 @@ namespace Vpv
 			}
 			if (!slotHandle)
 			{
+				if (!hasHandoff)
+				{
+					out.retryableDecline = false;
+					out.declineReason = "p13: no early upload handoff";
+					return false;
+				}
 				const bool retryable = (observed == EarlyUploadHandoff::State::Pending || observed == EarlyUploadHandoff::State::Uploading);
 				out.retryableDecline = retryable;
 				out.declineReason = retryable

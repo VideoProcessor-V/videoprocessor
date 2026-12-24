@@ -360,6 +360,12 @@ namespace VpLaneProducts
 		m_lutTex = nullptr;
 		m_builtGeneration = 0;
 		m_history.clear();
+		m_lastFull = true;
+		m_lastUsedPrev = false;
+		m_resetUnexpected = false;
+		m_lastFrameJ = 0.0f;
+		m_lastFrameV = 0.0f;
+		m_frameWhy.clear();
 	}
 
 	void LightLevelKernel::Abandon()
@@ -369,6 +375,13 @@ namespace VpLaneProducts
 		m_lutTex = nullptr;
 		m_builtGeneration = 0;
 		m_history.clear();
+		m_lastFull = true;
+		m_lastUsedPrev = false;
+		m_resetUnexpected = false;
+		m_lastFrameJ = 0.0f;
+		m_lastFrameV = 0.0f;
+		m_frameWhy.clear();
+		m_store = nullptr;
 	}
 
 	std::vector<FallbackCatalog::Decision> LightLevelKernel::Fallbacks() const

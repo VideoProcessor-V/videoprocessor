@@ -56,7 +56,12 @@ namespace VpMotion
 		// PHASE 1: the settings leave the Original pathway (f.code 0 = VP-V; the hub still answers the PREVIOUS fact during
 		// this call): the queue events of the Original stretch were ignored, so one Resync invalidation retires every pair
 		// and history from before it. Entering Original needs nothing (Bill's pathway reads no motion state).
-		if (f.kind == RE::Lifecycle::SettingsApplied && f.code == 0 && Vpv::Hub::ExtensionHub::Instance().OriginalPathway(f.host))
+		// L2-1: fire Resync strictly on Original -> VP-V transition (never redundantly on Original -> Original,
+		// never inverted by hub ordering).
+		const bool leaveOriginalToVpv = f.hasPathwayState
+			? (f.wasOriginal && !f.isOriginal)
+			: (f.code == 0 && Vpv::Hub::ExtensionHub::Instance().OriginalPathway(f.host));
+		if (f.kind == RE::Lifecycle::SettingsApplied && leaveOriginalToVpv)
 			VectorEngine::RequestInvalidationFor(f.host, MotionValidity::Cause::Resync, nullptr);
 	}
 

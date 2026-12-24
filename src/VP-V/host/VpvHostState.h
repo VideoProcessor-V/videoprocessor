@@ -94,6 +94,7 @@
 #include <VP-V/modules/control/config/VpvProfilePolicy.h>
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
 #include <VP-V/modules/repair/deband/DebandYield.h>
+#include <VP-V/modules/control/diagnostics/DiagnosticOverrides.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
 #include <VP-V/modules/control/skeleton/RendererHostHelpers.h>
 #include <VP-V/modules/control/skeleton/ShaderSelectionRecord.h>
@@ -486,6 +487,24 @@ struct VpvHostAccess::ImplState
 		{
 			return bridge.readR10Texture(bridge.impl, backbuffer, pixels, desc, err);
 		}
+		void CaptureRenderedOutputIfRequested(
+			ID3D11Texture2D* authoritativeBackbuffer,
+			const char* presentOwner,
+			uint64_t frameGeneration,
+			uint64_t sourceSequence,
+			const struct pl_frame& sourceImage)
+		{
+			if (bridge.captureRenderedOutputIfRequested)
+			{
+				bridge.captureRenderedOutputIfRequested(
+					bridge.impl,
+					authoritativeBackbuffer,
+					presentOwner,
+					frameGeneration,
+					sourceSequence,
+					sourceImage);
+			}
+		}
 		void PublishSettingsState()
 		{
 			bridge.publishActiveSettingsState(bridge.impl);
@@ -578,11 +597,19 @@ struct VpvHostAccess::ImplState
 
 	// ---- VP-V settings (separate from Bill's RendererSettings) ----
 	RendererSettingsExtension vpvSettings;
+	RendererSettingsExtension configuredVpvSettings;       // L2-6: preserved across unattachedOriginalLock
+	bool hasConfiguredVpvSettings = false;
 	std::atomic<bool> unattachedOriginalLock{ false };
+	// Test-harness capture scope gate (default false = normal user captures take any presented frame,
+	// including de-judder extras; true = skip extra subframes so main-loop anchor captures stay deterministic).
+	std::atomic<bool> captureAnchorOnly{ false };
 	bool hasLockedBillChromaUpscaler = false;
 	std::string lockedBillChromaUpscaler;
 	std::string preOverrideBillChromaUpscaler;
 	bool vpvChromaOverrideApplied = false;
+	std::string lastFailedChromaRestoreValue;              // L2-2: retry log-suppression key
+	std::string lastFailedChromaRestoreErr;
+	uint64_t vpvChromaRestoreFailures = 0;                 // L2-2: visible counter (Rule 4)
 	uint64_t hostInstanceId = VpvHostStore::NextHostInstanceId();
 	uint64_t warmupReaperOwnerId = VpWarmupReaper::BindHostOwner(this);
 	mutable std::mutex publishedVpvMutex;
@@ -614,6 +641,10 @@ struct VpvHostAccess::ImplState
 	SteadyClock::time_point earlyGuardCheckedAt{};
 	const std::unique_ptr<EarlyUpload> earlyUpload = std::make_unique<EarlyUpload>();
 	bool earlyOpenFailed = false;
+	std::atomic<bool> earlyOpenPending{ false };
+	std::atomic<bool> earlyOpenAllowed{ true };
+	std::atomic<bool> earlyOpenFailedAsync{ false };
+	std::atomic<bool> earlyOpenSyncFallbackNeeded{ false };
 	std::atomic<size_t> earlyUploadQueueTarget{ AlphaQueuePolicy::DEFAULT_DESIRED_DEPTH + 1 };
 	uint64_t rawAnalysisLoggedGeneration = 0;
 	bool drawAnalysisValid = false;
@@ -625,6 +656,8 @@ struct VpvHostAccess::ImplState
 	FallbackCatalog::EarlyUploadRenderUploads earlyRenderUploads;
 	unsigned long long earlyPoolFullAtMs = 0;   // IN-C3: when it was last published (GetTickCount64)
 	unsigned long long earlyPoolFullShown = 0;   // IN-C3: the no-free-slot count last published to the fallback list
+	unsigned long long earlyPoolFullLastSeen = 0;    // 64-bit cumulative noFreeSlot last observed
+	unsigned long long earlyPoolFullLastIncMs = 0;   // monotonic ms when noFreeSlot last incremented (0 = none)
 	std::atomic<int> rawBuffersPeak{ 0 };
 	std::atomic<bool> rgbGpuFailed{ false };
 	std::unique_ptr<GpuRgbUnpack> rgbUnpack;
@@ -659,12 +692,13 @@ struct VpvHostAccess::ImplState
 		const size_t colon = text.find(':');
 		const std::string kind = text.substr(0, colon);
 		const std::string count = colon == std::string::npos ? std::string() : text.substr(colon + 1);
+		const double parsedCount = VpDiagnostics::StrictNumber(count, 0.0, 0.0, 999999.0);
 		if ((kind != "throw" && kind != "false") || count.empty() || count.size() > 6 ||
-			count.find_first_not_of("0123456789") != std::string::npos || std::stoi(count) < 1)
+			count.find_first_not_of("0123456789") != std::string::npos || parsedCount < 1.0)
 		{
 			return;
 		}
-		rgbCpuTestFailLeft = std::stoi(count);
+		rgbCpuTestFailLeft = static_cast<int>(parsedCount);
 		rgbCpuTestFailMode = kind == "throw" ? 1 : 2;
 	}
 	std::vector<BYTE> dvFallbackPixels;
@@ -851,6 +885,7 @@ struct VpvHostAccess::ImplState
 	unsigned long long vpHeldPictures = 0;
 	unsigned long long vpGapPairs = 0;
 	unsigned long long vpGapPairsRefused = 0;
+	std::atomic<unsigned long long> dequeueAnalysisFallbackCount{ 0 };
 	bool dejudderMaskParamSet = false;
 	bool grainToleranceParamSet = false;
 	bool dejudderFillIgnoredLogged = false;
@@ -1027,6 +1062,8 @@ struct VpvHostAccess::ImplState
 	bool sourceAheadLogged = false;
 	std::string motionSourceLogged;
 	VpFrameAnalysis::Host frameAnalysis;
+	// Guarded by Bill's m_queueMutex; tracks highest bypassed-ingress seq staged for off-thread backfill.
+	uint64_t lastBackfilledBypassedAnalysisSeq = 0;
 	VpResync::Shadow resync;
 	VpResync::Drive resyncDrive;
 	Vpv::Resync::HostBinding resyncBinding{ this, resync, resyncDrive };
@@ -1513,6 +1550,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 		double filmHz = 0.0;
 		int64_t arrivalQpc = 0;
 		bool gapBefore = false;
+		bool steadySubRateGap = false;
 		bool filmUpdate = false;
 		bool pendingEpochBoundary = false;
 		VideoFrameEncoding payloadCaptureEncoding = VideoFrameEncoding::UNKNOWN;
@@ -1527,6 +1565,24 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	VideoStateComPtr m_motionLastState;
 	std::vector<VpvMotionAheadFrame> m_motionAheadFrames;
 	std::vector<QueuedFrame> m_sourceAheadFrames;
+	struct VpvPendingBypassedAnalysisFrame
+	{
+		QueuedFrame queued;
+		VpvQueuedFrameMeta meta;
+		VideoConversionOverride conversionOverride = VideoConversionOverride::VIDEOCONVERSION_NONE;
+	};
+	struct PendingBypassedAnalysisQueue
+	{
+		std::vector<VpvPendingBypassedAnalysisFrame> items;
+		void Release() noexcept
+		{
+			for (auto& pending : items)
+				pending.queued.frame.SourceBufferRelease();
+			items.clear();
+		}
+		~PendingBypassedAnalysisQueue() noexcept { Release(); }
+	};
+	PendingBypassedAnalysisQueue m_pendingBypassedAnalysis;
 	void ReleasePreviewAheadFrames() noexcept;
 	// Pending ingress decision captured by DecideIngress and attached in OnFrameEnqueued (capture thread).
 	VpvQueuedFrameMeta m_pendingIngressMeta;

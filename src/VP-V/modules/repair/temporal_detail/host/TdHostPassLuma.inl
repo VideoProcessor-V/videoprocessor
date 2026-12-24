@@ -132,8 +132,7 @@
 				const Vpv::Skeleton::FrameMemo prevFm = demand->MemoFor(declaredHost_, seq - 1u);
 				if (prevFm.Valid())
 				{
-					VpSkeleton::VariantKey vk;
-					vk.plane = 1;
+					VpSkeleton::VariantKey vk; // default plane 0 = luma, unified with SkeletonModule/EdgeMapFill/VectorEngine
 					const VpSkeleton::AcquireResult p13Prev = prevFm.memo->Acquire(
 						VpSkeleton::kP13SourceRing, seq - 1u, VpSkeleton::AcquireForm::Gpu, vk);
 					pl_tex pTex = (p13Prev.Ok() && p13Prev.gpu.Valid())
@@ -196,8 +195,7 @@
 					}
 					else
 					{
-						VpSkeleton::VariantKey vk;
-						vk.plane = 1;
+						VpSkeleton::VariantKey vk; // default plane 0 = luma, unified with SkeletonModule/EdgeMapFill/VectorEngine
 						const VpSkeleton::AcquireResult p13Next = nextFm.memo->Acquire(
 							VpSkeleton::kP13SourceRing, fSeq, VpSkeleton::AcquireForm::Gpu, vk);
 						pl_tex nTex = (p13Next.Ok() && p13Next.gpu.Valid())
@@ -244,9 +242,9 @@
 				}
 			}
 			if (nextCleanTex != nullptr && BandRingActiveForDims(cfg, w, h) &&
-				!gpu_->lumaEngine.HasWarmBandRingFrame(fSeq, nextCleanTex, cfg.sourceBits, effActiveAr))
+				!gpu_->lumaEngine.HasWarmBandRingFrame(fSeq, nextCleanTex, cfg.sourceBits, effActiveAr, curInCodeScaleY, true))
 			{
-				if (gpu_->sparePrecomputeRuns > 0u)
+				if (gpu_->sparePrecomputeRuns > 0u && gpu_->WasScheduledColdSeq(fSeq))
 					liveFarthestMissing_ = true;
 				if (!horizonDecision_.allowRenderAssist && horizonDecision_.level != HorizonLevel::FullH0)
 				{

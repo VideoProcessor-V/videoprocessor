@@ -25,6 +25,9 @@ namespace VpSkeleton
 {
 	namespace SceneRecordReader
 	{
+		// Single source of truth for the scene prime span (ref 4 + context 3 + 1), shared by SceneRecordReader and SkeletonModule.
+		constexpr uint64_t kScenePrimeFrames = 8;
+
 		struct SceneVerdict
 		{
 			bool cut = false;

@@ -134,6 +134,9 @@ namespace CrashState
 	void RememberLine(const char* text);
 	// The newest lines (newest last) no older than maxAgeMs, at most maxLines.
 	std::vector<std::string> RecentLines(unsigned long long maxAgeMs = 5000, size_t maxLines = 300);
+	// Test-only clock seam for deterministic RecentLines expiry boundary tests; nullptr restores GetTickCount64().
+	using TickSourceFn = unsigned long long(*)();
+	void SetTickSourceForTesting(TickSourceFn fn);
 	// DebugLog::LogObserver signature (level is not used).
 	void LogLineObserver(int level, const char* text);
 	// Installs LogLineObserver as DebugLog's observer (idempotent). Called by the

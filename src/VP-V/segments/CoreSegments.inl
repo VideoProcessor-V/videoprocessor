@@ -1259,19 +1259,6 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         // Silent-fallbacks batch: the sigma-delta asked for but not running is visible (ADR-0001).
         h.SyncFallback(OutputSegments::OutputFinishSegment::DitherFallback(ditherPrep, ditherDomain, h.customHooks.QuantizerProblem()));
     }
-    // The dither is the last processing of every picture: if a configured
-    // shader would run after the sigma-delta at the OUTPUT stage, the
-    // sigma-delta is moved to the end (logged once). The occlusion mask
-    // and the encoding repair are placed relative to it below.
-    {
-        // S3 step 2.
-        if (h.outputFinish.KeepDitherLast(h.frameHooks, pl_color_levels_guess(&target.repr) == PL_COLOR_LEVELS_FULL))
-        {
-            if (!h.sigmaDeltaReorderLogged)
-                DebugLog::Log("Sigma-delta: another OUTPUT-stage shader was configured after it; the sigma-delta now runs last");
-            h.sigmaDeltaReorderLogged = true;
-        }
-    }
     const pl_hook* effectiveNls = submittedNls;
     if (submittedNls)
     {
@@ -1325,12 +1312,35 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             nlsActiveLoCross, nlsActiveHiCross);
         Vpv::RendererHost::SetNlsActiveRange(effectiveNls, nlsActiveLo, nlsActiveHi, nlsActiveLoCross, nlsActiveHiCross);
         Vpv::RendererHost::SetNlsSampling(effectiveNls, h.vpvSettings.nlsSamplingCatmull);
-        h.frameHooks.push_back(effectiveNls);
+        // Keep NLS before the output quantiser in h.frameHooks (pinned order: [..., nls, quantiser, ...]);
+        // KeepDitherLast only reorders PL_HOOK_OUTPUT hooks, while NLS runs at an earlier stage.
+        auto nlsInsertIt = h.frameHooks.end();
+        for (auto it = h.frameHooks.begin(); it != h.frameHooks.end(); ++it)
+        {
+            if (h.customHooks.IsQuantizerHook(*it))
+            {
+                nlsInsertIt = it;
+                break;
+            }
+        }
+        h.frameHooks.insert(nlsInsertIt, effectiveNls);
         submittedNls = effectiveNls;
     }
     else
     {
         h.ReleaseFallback("vp_nls_shader");
+    }
+    // The dither is the last processing of every picture: run KeepDitherLast AFTER effectiveNls is
+    // appended so NLS stays before the output quantiser (pinned order: [..., nls, quantiser, ...]).
+    // The occlusion mask and the encoding repair are placed relative to it below.
+    {
+        // S3 step 2.
+        if (h.outputFinish.KeepDitherLast(h.frameHooks, pl_color_levels_guess(&target.repr) == PL_COLOR_LEVELS_FULL))
+        {
+            if (!h.sigmaDeltaReorderLogged)
+                DebugLog::Log("Sigma-delta: another OUTPUT-stage shader was configured after it; the sigma-delta now runs last");
+            h.sigmaDeltaReorderLogged = true;
+        }
     }
     h.SyncFallback(FallbackCatalog::GeometrySafeFit(Vpv::RendererHost::IsVpNlsSafeFitLatched(&h)));
     // Stage 6c: the occlusion mask for this source frame's first refresh,

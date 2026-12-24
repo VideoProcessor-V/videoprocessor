@@ -621,6 +621,8 @@ public:
     using StampSource = std::function<VpIndicator::Stamp(uint64_t)>;
     // The Indicator StampOf, for the seal of lead ancestors (render thread; set before the first Resolve).
     void SetStampSource(StampSource f) { stampOf_ = std::move(f); }
+    // Optional Indicator pointer for startup-only Cause::Start kFull (0 -> 1) stamp equivalence.
+    void SetIndicator(const VpIndicator::Indicator* ind) { indicator_ = ind; }
     // Seed every SlotSet so frames starting at `fromSeq` (1 on initial live build, N on mid-stream rebuild) are claimable immediately.
     void SeedFrom(uint64_t fromSeq);
     // B3 X1: a deterministic run seals lagged-seal products at the FINAL seal only (no on-time accept: whether the lane was early
@@ -954,6 +956,7 @@ private:
     bool valid_ = true;
     const char* error_ = "";
     StampSource stampOf_;
+    const VpIndicator::Indicator* indicator_ = nullptr;
     // Render thread only (see Check): the single caller contract for the three members below.
     std::vector<ProductId> pendingLead_;   // lead ancestors seen by the Check in flight (counted on Accepted)
     bool pendingChain_ = false;            // the Check in flight accepted a chain carry-forward

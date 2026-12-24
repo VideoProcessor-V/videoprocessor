@@ -89,9 +89,12 @@ namespace Vpv
 		constexpr uint64_t kRefreshEvery = 16;
 		extern const uint64_t kReconfigureMinFrames;
 		extern const uint64_t kVramReplanMinGapFrames;
+		using VpSkeleton::SceneRecordReader::kScenePrimeFrames;
 		constexpr size_t kFactsRing = 64;
 		constexpr size_t kFeedPendingRing = 1u + static_cast<size_t>(VpMotion::LaneAhead::kAheadCeilingLead);
-		constexpr size_t kSceneRunRing = 8;
+		// Power-of-two ring >= kScenePrimeFrames (8) + kFeedPendingRing (7) = 15, matching HostState::kSceneVerdicts (16),
+		// so ahead prime + DriftDrop replay never aliases or evicts live render entries.
+		constexpr size_t kSceneRunRing = 16;
 		constexpr unsigned kFeedRetries = 8;
 		constexpr size_t kMaxExternalErasures = 64;
 		constexpr double kGpuPredictSafety = 2.0;
@@ -136,6 +139,9 @@ namespace Vpv
 
 			Dims dims;
 			uint64_t createdSeq;
+			// Monotonic ABA-safe token for Team 4 delta baselines (defined in SkeletonModule.cpp to honor header hygiene).
+			static uint64_t NextBundleEpoch() noexcept;
+			const uint64_t epoch = NextBundleEpoch();
 			GpuWiring wiring;
 			VpSkeleton::Registry registry;   // what the lane (and the dispatcher's Configure) are built on
 			// Declared before the lane: they outlive its state (the runner points at them).
@@ -260,6 +266,19 @@ namespace Vpv
 			bool shownNoGrid = false;   // the no-grid fallback state the cached status text was built for
 			uint64_t shownSceneRunMisses = 0;   // sceneRunRebuilt + sceneRunReduced the cached status text was built for
 			uint64_t shownProvisionalCutWithdrawn = 0;   // sceneProvisionalCutWithdrawn the cached status text was built for
+			uint64_t shownExternalSealMisses = 0;   // forces Refresh on any new unsealed frame (avoids kRefreshEvery aliasing)
+			// Rule 2 prophylactic sweep: delta-since-last-refresh baselines for transient fallback counters.
+			// Per-object baselines track a monotonic epoch/token to prevent stale baseline swallowing across recreate (ABA-safe).
+			uint64_t shownFeedOverwritten = 0;
+			uint64_t shownFeedAbandoned = 0;
+			uint64_t shownP2FeedEpoch = 0;
+			uint64_t shownP2Overwritten = 0;
+			uint64_t shownSceneNoGridCount = 0;
+			uint64_t shownPendingEvicted = 0;
+			uint64_t shownDropsInferred = 0;
+			uint64_t shownBundleEpoch = 0;
+			uint64_t shownDefStale = 0;
+			uint64_t shownLightPending = 0;
 			uint8_t shownQueueWired = 0xFF;   // the queue-delivery state the cached status text was built for
 			Vpv::Skeleton::SlotBudgetFeed budgetFeed;   // S0: feeds spare.SetBudget once per source frame + Presenter::spareSlotMs (SlotBudgetFeed.h)
 			VpSkeleton::SpareHost spare;       // B3-Z Z2: the post-present spare slot, driven by R12 AfterPresent (OnAfterPresent)
@@ -275,6 +294,9 @@ namespace Vpv
 			// S5 regulator feed (render thread): the module's own clock between its Begin and AfterRender of one frame.
 			uint64_t renderBeginUs = 0;
 			int64_t renderBeginSeq = 0;
+			int64_t lastRenderBeginSeq = 0;         // retained past AfterRender so OnAfterPresent can measure Begin -> AfterPresent wall time
+			uint64_t lastPostSubmitGapSeq = 0;      // source seq that ran OnPostSubmitGap in AfterRender
+			double lastPostSubmitGapMs = 0.0;       // wall-clock ms consumed by OnPostSubmitGap on lastPostSubmitGapSeq
 			SkeletonModule::TimingFeed timing;
 
 			// The queue in use (render thread; Begin): the snapshot after the ring-slot caps, the best lane lead and the falls.

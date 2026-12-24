@@ -203,6 +203,9 @@ namespace VpLongPair
 
 	void Service::SetNvofExecutor(std::shared_ptr<INvofExecutor> executor)
 	{
+		// Funnel 1 fix: never bypass executorMutex when clearing (executor == nullptr),
+		// so SetNvofExecutor(nullptr) is a strict drain barrier for any in-flight RunNvofLongPair.
+		if (executor != nullptr)
 		{
 			std::lock_guard<std::mutex> lock(impl->mutex);
 			if (impl->executor == executor)

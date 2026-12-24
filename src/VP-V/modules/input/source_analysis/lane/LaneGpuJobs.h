@@ -183,11 +183,16 @@ public:
     }
     uint32_t FixedStepCount() const { return fixedSteps_; }
 
-    // 70b: an optional gate consulted by Begin (render thread): false = cannot run this frame (e.g. P12 waits for
-    // P12(N-1) to be published). The runner abandons and counts the job.
+    // 70b: an optional gate consulted by Begin (render thread): false = cannot run this frame (e.g. unavailable
+    // dispatcher). The runner abandons and counts the job.
     void SetBeginGate(std::function<bool(const LaneJobContext&)> gate) { gate_ = std::move(gate); }
+    // Optional pre-claim deferral gate (render thread): true = transient predecessor wait (e.g. P12 waiting
+    // for P12(N-1) to seal); runner returns WaitingInputs without claiming, abandoning, or advancing nextSeq.
+    void SetDeferGate(std::function<bool(uint64_t)> defer) { defer_ = std::move(defer); }
 
     ProductId Product() const override { return id_; }
+
+    bool DeferBegin(uint64_t seq) const override { return defer_ && defer_(seq); }
 
     bool Begin(const LaneJobContext& job) override
     {
@@ -231,8 +236,13 @@ public:
         return ChunkResult::More;
     }
 
-    // The seal (or a plan change) took the job: stop recording; no job is in progress any more.
-    void Cancel(const LaneJobContext&) override { active_ = false; }
+    // The seal (or a plan change) took the job: stop recording; release any per-frame tap pin held across chunks.
+    void Cancel(const LaneJobContext& job) override
+    {
+        active_ = false;
+        if (dispatcher_ != nullptr)
+            dispatcher_->OnJobCancelled(id_, job.seq);
+    }
 
     const ChunkPlan& Plan() const { return plan_; }
     uint32_t NextChunk() const { return next_; }
@@ -267,6 +277,7 @@ private:
     uint32_t rows_;
     uint32_t fixedSteps_ = 0;   // 70b: one chunk per pass (StepsFor); 0 = rows split by the budget
     std::function<bool(const LaneJobContext&)> gate_;
+    std::function<bool(uint64_t)> defer_;
     ChunkPlan plan_;
     uint32_t next_ = 0;
     bool active_ = false;       // a job is in progress: plan_ and predictedUs_ are its own
