@@ -284,6 +284,23 @@
 		gi.nextPeak.cleanSeq = nextCleanSeq;
 		gi.nextPeak.cameraHomography = nextCamH;
 		gi.stepCameraHomography = prevCamH;
+		if (isMainFrameA)
+		{
+			const bool wantNextCam = (!horizonDecision_.backwardOnly && horizonDecision_.activeLeadE > 0);
+			const bool camStateChanged = !lastPassRanWithCamCheck_ ||
+				lastPassPrevCamValid_ != prevCamH.valid ||
+				lastPassNextCamValid_ != nextCamH.valid ||
+				lastPassWantedNextCam_ != wantNextCam;
+			lastPassRanWithCamCheck_ = true;
+			lastPassPrevCamValid_ = prevCamH.valid;
+			lastPassNextCamValid_ = nextCamH.valid;
+			lastPassWantedNextCam_ = wantNextCam;
+			if (camStateChanged)
+			{
+				RebuildStatusString();
+				SyncProductFallback(syncFallback);
+			}
+		}
 		gi.anchorFrameSpan = (carrySpan > 1) ? carrySpan : 1;
 		gi.motionVecTex = gpu_->motionVecAtlasTex;
 		gi.motionMetaTex = gpu_->motionMetaAtlasTex;

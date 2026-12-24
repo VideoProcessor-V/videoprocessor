@@ -110,6 +110,7 @@ void VpvHostAccess::ImplState::CaptureReleaseGpu()
 	dvUnpack.Reset();
 	dvUnpack.Tunnel().Reset(formatterMutex);
 	captureGpuFailed.store(false, std::memory_order_release);
+	nativePlanarEarlyUnpackDisabled.store(false, std::memory_order_release);
 	captureGpuLogged = false;
 	ReleaseFallback("capture GPU unpack");
 	rgbGpuFailed.store(false, std::memory_order_release);

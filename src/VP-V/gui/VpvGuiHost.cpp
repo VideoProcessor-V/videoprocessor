@@ -99,6 +99,19 @@ namespace
 		return states;
 	}
 
+	struct BillDeckLinkBaseline
+	{
+		bool hasPrefs = false;
+		bool vpvOverrideActive = false;
+		DeckLinkCaptureFormatPreferences prefs;
+	};
+
+	std::map<const VpvGuiInternal::DialogState*, BillDeckLinkBaseline>& DeckLinkBaselines()
+	{
+		static std::map<const VpvGuiInternal::DialogState*, BillDeckLinkBaseline> baselines;
+		return baselines;
+	}
+
 	bool ParseLookaheadValue(const std::string& raw, bool& configuredOut, size_t& valueOut)
 	{
 		const std::string trimmed = ConfigFile::Trim(raw);
@@ -264,6 +277,27 @@ namespace
 // CVideoProcessorDlg's protected members under MSVC /permissive-.
 struct VpvGuiHost::Detail
 {
+	static void RestartDeckLinkDiscoverer(CVideoProcessorDlg& dlg,
+		const DeckLinkCaptureFormatPreferences& prefs,
+		const char* logLabel)
+	{
+		if (dlg.m_blackMagicDeviceDiscoverer)
+		{
+			try { dlg.m_blackMagicDeviceDiscoverer->Stop(); }
+			catch (const std::exception& ex) { DebugLog::Log("DeckLink discoverer stop failed: %s", ex.what()); }
+			dlg.m_blackMagicDeviceDiscoverer.Release();
+		}
+		dlg.m_blackMagicDeviceDiscoverer = new BlackMagicDeckLinkCaptureDeviceDiscoverer(dlg, prefs);
+		try { dlg.m_blackMagicDeviceDiscoverer->Start(); }
+		// VPV-FALLBACK none: DeckLink runtime absent or discoverer start failed; other capture devices continue
+		catch (const std::exception& ex) { DebugLog::Log("DeckLink discovery unavailable: %s", ex.what()); }
+		DebugLog::Log("%s: rgb8=%s rgb10=%s rgb12=%s",
+			logLabel,
+			DeckLinkPixelFormatName(prefs.rgb8),
+			DeckLinkPixelFormatName(prefs.rgb10),
+			DeckLinkPixelFormatName(prefs.rgb12));
+	}
+
 	static HWND FindVisibleConfigEditorWindow()
 	{
 		HWND found = nullptr;
@@ -662,29 +696,12 @@ struct VpvGuiHost::Detail
 			}
 			else if (usingSidecar)
 			{
-				// VPV-FALLBACK vpv-sidecar-load: corrupt/unreadable vpv.cfg fails closed onto Original pathway in GUI queue sync
+				// F6 (Owner 2026-12-24): damaged vpv.cfg stays on VP-V with last good settings
+				// (never drops silently onto Original or zeroes the delay budget).
+				// VPV-FALLBACK vpv-sidecar-load: corrupt/unreadable vpv.cfg keeps last good VP-V settings
 				DebugLog::Log(
-					"vpv.cfg: SyncQueueDelayBudget rejected corrupt sidecar '%s'; falling back to Original pathway",
+					"vpv.cfg: SyncQueueDelayBudget rejected corrupt sidecar '%s'; keeping last good VP-V settings",
 					effectivePath.c_str());
-				Vpv::RunningPathway::Store(true);
-				if (renderer)
-					VpvCalls::SyncRunningPathway(renderer, true);
-				state.dvTunnelOriginalPathway.store(true, std::memory_order_release);
-				if (state.lastSyncedQueueDelayRenderer != renderer ||
-					state.lastSyncedQueueDelayBudgetMs != 0)
-				{
-					VpvCalls::SetQueueDelayBudget(renderer, 0);
-					state.lastSyncedQueueDelayRenderer = renderer;
-					state.lastSyncedQueueDelayBudgetMs = 0;
-				}
-				if (lookSync.renderer == renderer && lookSync.synced && lookSync.automatic)
-					VpvCalls::SetActivePictureLookaheadAutomatic(renderer, false);
-				state.activePictureLookaheadConfigured = false;
-				state.activePictureLookaheadAutomatic = false;
-				lookSync.renderer = renderer;
-				lookSync.synced = false;
-				lookSync.automatic = false;
-				lookSync.frames = 0;
 				return;
 			}
 		}
@@ -1290,7 +1307,54 @@ struct VpvGuiHost::Detail
 		{
 			RefreshProfilesForRuleVariables(dlg, state, refreshReason);
 		};
+		const bool prevOriginalPath = state.dvTunnelOriginalPathway.load(std::memory_order_acquire);
 		VpvGui::PublishDelta6RuntimeSettings(state, host);
+		const bool nextOriginalPath = state.dvTunnelOriginalPathway.load(std::memory_order_acquire);
+		// F78/F79: keep bounded_invalid_capture_recovery and DeckLink packing synced on live pathway switches.
+		if (!prevOriginalPath && nextOriginalPath)
+		{
+			if (state.hasBillBoundedRecovery)
+				dlg.EnableBoundedInvalidCaptureRecovery(state.billBoundedInvalidCaptureRecovery);
+			auto& dlBase = DeckLinkBaselines()[&state];
+			if (dlBase.vpvOverrideActive && dlBase.hasPrefs)
+			{
+				RestartDeckLinkDiscoverer(dlg, dlBase.prefs,
+					"Original pathway restored Bill DeckLink capture preferences");
+				dlBase.vpvOverrideActive = false;
+			}
+		}
+		else if (prevOriginalPath && !nextOriginalPath)
+		{
+			std::string rawBoundedRecovery;
+			if (!state.watchedConfig.usingSidecar ||
+				config.TryGetString("general", "bounded_invalid_capture_recovery", rawBoundedRecovery))
+			{
+				dlg.EnableBoundedInvalidCaptureRecovery(
+					MainConfigSchema::BoundedInvalidCaptureRecoveryEnabled(config));
+			}
+			if (config.HasSection("decklink"))
+			{
+				DeckLinkCaptureFormatPreferences vpvPrefs;
+				std::string deckLinkErr;
+				if (ReadDeckLinkCaptureFormatPreferences(config, vpvPrefs, deckLinkErr))
+				{
+					std::string rawRgb8, rawRgb10, rawRgb12;
+					const bool hasRgb8 = config.TryGetString("decklink", "rgb_8bit_packing", rawRgb8);
+					const bool hasRgb10 = config.TryGetString("decklink", "rgb_10bit_packing", rawRgb10);
+					const bool hasRgb12 = config.TryGetString("decklink", "rgb_12bit_packing", rawRgb12);
+					if (state.watchedConfig.usingSidecar && (hasRgb8 || hasRgb10 || hasRgb12))
+					{
+						DeckLinkCaptureFormatPreferences effectivePrefs = DeckLinkBaselines()[&state].prefs;
+						if (hasRgb8) effectivePrefs.rgb8 = vpvPrefs.rgb8;
+						if (hasRgb10) effectivePrefs.rgb10 = vpvPrefs.rgb10;
+						if (hasRgb12) effectivePrefs.rgb12 = vpvPrefs.rgb12;
+						Detail::RestartDeckLinkDiscoverer(dlg, effectivePrefs,
+							"VP-V DeckLink capture preferences applied");
+						DeckLinkBaselines()[&state].vpvOverrideActive = true;
+					}
+				}
+			}
+		}
 		VpvGui::UpdateHdrVetoMeasurement(state, BuildHdrContext(dlg, state));
 		bool stateAdjusted = false;
 		ReconcileHdrInferenceAndTunnel(dlg, state, false, false, &stateAdjusted);
@@ -1526,18 +1590,22 @@ struct VpvGuiHost::Detail
 
 		PollWatchedVpvConfig(dlg, *state);
 		const bool originalPath = state->dvTunnelOriginalPathway.load(std::memory_order_acquire);
+		// F2: wait until the renderer reaches RENDERSTATE_RENDERING before syncing rule vars
+		// or applying a snapshot, eliminating the extra startup restart during Initialize().
+		const bool rendererReady = liveRenderer &&
+			dlg.m_rendererState == RendererState::RENDERSTATE_RENDERING;
 		bool ruleVarsSynced = false;
-		if (!originalPath)
+		if (!originalPath && rendererReady)
 		{
 			ruleVarsSynced = SyncRuleVariablesToRenderer(*state, liveRenderer.get());
 		}
-		else
+		else if (originalPath)
 		{
 			state->lastSyncedRuleVarsRenderer = nullptr;
 			state->lastSyncedRuleVarsSerialized.clear();
 		}
 		SyncQueueDelayBudget(dlg, *state, liveRenderer.get());
-		if (ruleVarsSynced && liveRenderer && !dlg.m_wantToTerminate)
+		if (ruleVarsSynced && rendererReady && !dlg.m_wantToTerminate)
 		{
 			if (const auto snapshot = dlg.m_profileRuntime.GetSnapshot())
 				ApplySnapshotToRenderer(dlg, liveRenderer.get(), *snapshot, "vpv-rule-vars-sync", false);
@@ -1597,6 +1665,29 @@ struct VpvGuiHost::Detail
 		statusCtx.fallbackHost = BuildFallbackHost(dlg);
 		VpvGui::PollDialogStatusAndRecordCrashState(*state, statusCtx);
 
+		const bool currentFullscreenCheck = ::IsWindow(dlg.m_rendererFullscreenCheck.GetSafeHwnd()) &&
+			dlg.m_rendererFullscreenCheck.GetCheck() == BST_CHECKED;
+		// F5: capture fullscreen intent before Bill clears the checkbox on FAILED, and arm
+		// HandleRendererFailureFullscreen on transition into RENDERSTATE_FAILED.
+		if (dlg.m_rendererState != RendererState::RENDERSTATE_FAILED)
+		{
+			state->lastFullscreenIntentBeforeFailure = currentFullscreenCheck;
+		}
+		else if (state->lastObservedRendererState != RendererState::RENDERSTATE_FAILED)
+		{
+			VpvGui::RendererFailureHost failureHost;
+			failureHost.fullscreenIntent = state->lastFullscreenIntentBeforeFailure;
+			failureHost.fullscreenHostHwnd = dlg.GetSafeHwnd();
+			failureHost.queueLaunchContractTerminalFailure = dlg.m_queueLaunchContractTerminalFailure;
+			failureHost.clearFullscreenCheck = [&dlg]()
+			{
+				if (::IsWindow(dlg.m_rendererFullscreenCheck.GetSafeHwnd()))
+					dlg.m_rendererFullscreenCheck.SetCheck(BST_UNCHECKED);
+			};
+			VpvGui::HandleRendererFailureFullscreen(*state, "timer-failed-transition", failureHost);
+		}
+		state->lastObservedRendererState = dlg.m_rendererState;
+
 		VpvGui::RetryPollContext retryCtx;
 		retryCtx.renderer = liveRenderer.get();
 		retryCtx.rendererState = dlg.m_rendererState;
@@ -1608,8 +1699,9 @@ struct VpvGuiHost::Detail
 		retryCtx.hasCaptureDevice = dlg.m_captureDevice != nullptr;
 		retryCtx.captureDeviceState = dlg.m_captureDeviceState;
 		retryCtx.captureVideoState = dlg.m_captureDeviceVideoState.p;
-		retryCtx.fullscreenIntent = ::IsWindow(dlg.m_rendererFullscreenCheck.GetSafeHwnd()) &&
-			dlg.m_rendererFullscreenCheck.GetCheck() == BST_CHECKED;
+		retryCtx.fullscreenIntent = (dlg.m_rendererState == RendererState::RENDERSTATE_FAILED)
+			? state->lastFullscreenIntentBeforeFailure
+			: currentFullscreenCheck;
 		retryCtx.restartRenderer = [&dlg]() { dlg.OnCommandRendererRestart(); };
 		VpvGui::PollRendererFailureRetry(*state, now, retryCtx);
 
@@ -1672,6 +1764,7 @@ struct VpvGuiHost::Detail
 		if (const auto state = VpvGuiInternal::FindState(&dlg))
 		{
 			LookaheadSyncStates().erase(state.get());
+			DeckLinkBaselines().erase(state.get());
 			state->subclassedHwnd = nullptr;
 		}
 		VpvGuiInternal::EraseState(&dlg);
@@ -1698,7 +1791,10 @@ struct VpvGuiHost::Detail
 		case WM_COMMAND:
 		{
 			const UINT cmd = LOWORD(wParam);
-			if (ApplicationShutdownPolicy::RoutesCancelThroughClose(cmd))
+			// F62 (Owner 2026-12-24): Original mode is Bill's; only route Cancel/Escape through
+			// close on the VP-V pathway. Session-end, crash reports, and forced exit remain on both.
+			if (!Vpv::RunningPathway::Original() &&
+				ApplicationShutdownPolicy::RoutesCancelThroughClose(cmd))
 			{
 				VpvGui::HandleDialogCancel([hwnd]()
 				{
@@ -1916,110 +2012,156 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 	state->observedLiveRenderer = liveRenderer.get();
 	state->observedRendererGeneration = dlg.m_rendererGeneration.load(std::memory_order_acquire);
 
+	// F78/F79: capture Bill's VideoProcessor.cfg baseline BEFORE VP-V applies startup settings.
+	state->hasBillDialogDefaults = true;
+	state->billStatsOverlayRequested = dlg.m_statsOverlayRequestedVisible;
+	state->billUseFrameQueue = ::IsWindow(dlg.m_rendererVideoFrameUseQeueueCheck.GetSafeHwnd()) &&
+		dlg.m_rendererVideoFrameUseQeueueCheck.GetCheck() == BST_CHECKED;
+	state->billQueueAutoReset = ::IsWindow(dlg.m_rendererResetAutoCheck.GetSafeHwnd()) &&
+		dlg.m_rendererResetAutoCheck.GetCheck() == BST_CHECKED;
+	{
+		auto& dlBase = DeckLinkBaselines()[state.get()];
+		dlBase.hasPrefs = false;
+		dlBase.vpvOverrideActive = false;
+		if (!billPath.empty())
+		{
+			ConfigFile baseCfg;
+			std::string baseErr;
+			if (baseCfg.Load(billPath, ConfigFile::ReadPolicy::Fresh))
+			{
+				state->billBoundedInvalidCaptureRecovery =
+					MainConfigSchema::BoundedInvalidCaptureRecoveryEnabled(baseCfg);
+				state->hasBillBoundedRecovery = true;
+				(void)ReadDeckLinkCaptureFormatPreferences(baseCfg, dlBase.prefs, baseErr);
+				dlBase.hasPrefs = true;
+			}
+		}
+	}
+
+	HdrInferenceChoice::Resolved hc = HdrInferenceChoice::FromConfig(startupConfig);
+	if (!startupConfigLoaded && usingSidecar)
+	{
+		// F6 (Owner 2026-12-24): corrupt/unreadable vpv.cfg at startup STAYS IN VP-V with
+		// VP-V defaults (never drops silently to Original) and names the exact bad line.
+		std::string exactErr;
+		if (!billPath.empty())
+		{
+			ConfigFile billCfg;
+			if (billCfg.Load(billPath, ConfigFile::ReadPolicy::Fresh))
+			{
+				ConfigFile unusedOut;
+				(void)Vpv::SidecarConfig::LoadEffective(billCfg, unusedOut, nullptr, &exactErr);
+			}
+		}
+		if (exactErr.empty())
+			exactErr = "vpv.cfg load/parse failed at '" + effectivePath + "'";
+		DebugLog::Log(
+			"vpv.cfg: OnInitDialog rejected corrupt sidecar '%s'; staying in VP-V with defaults: %s",
+			effectivePath.c_str(), exactErr.c_str());
+		Vpv::RunningPathway::Store(false);
+		hc.originalPathway = false;
+		hc.effective = HdrInferenceChoice::Mode::Vp;
+		Detail::NoteLiveReloadRejected(dlg, *state, exactErr + " (staying in VP-V with defaults)");
+	}
+
 	VpvGui::LoadStartupDialogSettings(*state, startupConfig,
 		dlg.m_statsOverlayRequestedVisible, liveRenderer);
-	if (dlg.m_statsOverlayRequestedVisible)
+	// F79 (Owner 2026-12-24): Original mode is Bill's; do not start VP-V stats overlay timer on Original.
+	if (!hc.originalPathway && dlg.m_statsOverlayRequestedVisible)
 	{
 		dlg.SetTimer(ASPECT_OSD_TIMER_ID, 150, nullptr);
 		dlg.ApplyStatsOverlayForActiveRenderer();
 	}
-	HdrInferenceChoice::Resolved hc = HdrInferenceChoice::FromConfig(startupConfig);
-	if (!startupConfigLoaded && usingSidecar)
-	{
-		// VPV-FALLBACK vpv-sidecar-load: corrupt/unreadable vpv.cfg fails closed onto Original pathway in GUI startup
-		DebugLog::Log(
-			"vpv.cfg: OnInitDialog rejected corrupt sidecar '%s'; falling back to Original pathway",
-			effectivePath.c_str());
-		Vpv::RunningPathway::Store(true);
-		hc.originalPathway = true;
-		hc.effective = HdrInferenceChoice::Mode::Original;
-		Detail::NoteLiveReloadRejected(dlg, *state,
-			"vpv.cfg load/parse failed (failing closed onto Original pathway)");
-	}
-	// [RT-06] Both-Pathways startup settings (VP-V > System) apply on BOTH VP-V and Original pathways.
 	if (startupConfigLoaded)
 	{
-		dlg.EnableBoundedInvalidCaptureRecovery(
-			MainConfigSchema::BoundedInvalidCaptureRecoveryEnabled(startupConfig));
-		if (::IsWindow(dlg.m_rendererVideoFrameUseQeueueCheck.GetSafeHwnd()))
+		// F78: On Original pathway, always use Bill's VideoProcessor.cfg value.
+		// On VP-V pathway, only override Bill's value when vpv.cfg explicitly sets the key.
+		if (!hc.originalPathway)
 		{
-			dlg.m_rendererVideoFrameUseQeueueCheck.SetCheck(
-				state->useFrameQueueConfigured ? BST_CHECKED : BST_UNCHECKED);
-		}
-		if (::IsWindow(dlg.m_rendererResetAutoCheck.GetSafeHwnd()))
-		{
-			dlg.m_rendererResetAutoCheck.SetCheck(
-				state->queueAutoResetConfigured ? BST_CHECKED : BST_UNCHECKED);
-		}
-		if (startupConfig.HasSection("decklink"))
-		{
-			DeckLinkCaptureFormatPreferences vpvDeckLinkPrefs;
-			const char* ycbcr12Name = "v210";
-			std::string deckLinkErr;
-			std::string rawYcbcr12;
-			bool ycbcr12Ok = true;
-			if (startupConfig.TryGetString("decklink", "ycbcr_12bit_capture", rawYcbcr12))
+			std::string rawBoundedRecovery;
+			if (!usingSidecar ||
+				startupConfig.TryGetString("general", "bounded_invalid_capture_recovery", rawBoundedRecovery))
 			{
-				const std::string normYcc = ConfigFile::NormalizeName(rawYcbcr12);
-				if (normYcc == "auto" || normYcc == "v210")
-					ycbcr12Name = "v210";
-				else if (normYcc == "rgb12")
-					ycbcr12Name = "rgb12";
-				else if (normYcc == "off")
-					ycbcr12Name = "off";
-				else
-				{
-					ycbcr12Ok = false;
-					deckLinkErr = "Invalid [decklink] ycbcr_12bit_capture='" + rawYcbcr12 + "'";
-				}
+				dlg.EnableBoundedInvalidCaptureRecovery(
+					MainConfigSchema::BoundedInvalidCaptureRecoveryEnabled(startupConfig));
 			}
-			if (ycbcr12Ok && ReadDeckLinkCaptureFormatPreferences(startupConfig, vpvDeckLinkPrefs, deckLinkErr))
+		}
+		else if (state->hasBillBoundedRecovery)
+		{
+			dlg.EnableBoundedInvalidCaptureRecovery(state->billBoundedInvalidCaptureRecovery);
+		}
+		// F79 (Owner 2026-12-24): do not override Bill's queue checkboxes or DeckLink packing on Original.
+		if (!hc.originalPathway)
+		{
+			std::string rawUseQueue;
+			if ((!usingSidecar ||
+				 startupConfig.TryGetString("general", "use_frame_queue", rawUseQueue) ||
+				 startupConfig.TryGetString("command_line", "use_frame_queue", rawUseQueue)) &&
+				::IsWindow(dlg.m_rendererVideoFrameUseQeueueCheck.GetSafeHwnd()))
 			{
-				std::string rawRgb8, rawRgb10, rawRgb12;
-				const bool hasRgb8 = startupConfig.TryGetString("decklink", "rgb_8bit_packing", rawRgb8);
-				const bool hasRgb10 = startupConfig.TryGetString("decklink", "rgb_10bit_packing", rawRgb10);
-				const bool hasRgb12 = startupConfig.TryGetString("decklink", "rgb_12bit_packing", rawRgb12);
-				// [RT-06]: override VideoProcessor.cfg whenever a packing key is explicitly present in vpv.cfg
-				// (including explicit "auto"), preserving unspecified keys from VideoProcessor.cfg.
-				if (usingSidecar && (hasRgb8 || hasRgb10 || hasRgb12))
-				{
-					DeckLinkCaptureFormatPreferences effectivePrefs;
-					if (!billPath.empty())
-					{
-						ConfigFile baseCfg;
-						std::string baseErr;
-						if (baseCfg.Load(billPath, ConfigFile::ReadPolicy::Fresh))
-							(void)ReadDeckLinkCaptureFormatPreferences(baseCfg, effectivePrefs, baseErr);
-					}
-					if (hasRgb8) effectivePrefs.rgb8 = vpvDeckLinkPrefs.rgb8;
-					if (hasRgb10) effectivePrefs.rgb10 = vpvDeckLinkPrefs.rgb10;
-					if (hasRgb12) effectivePrefs.rgb12 = vpvDeckLinkPrefs.rgb12;
-					if (dlg.m_blackMagicDeviceDiscoverer)
-					{
-						try { dlg.m_blackMagicDeviceDiscoverer->Stop(); } catch (const std::exception& ex) { DebugLog::Log("DeckLink discoverer stop failed: %s", ex.what()); }
-						dlg.m_blackMagicDeviceDiscoverer.Release();
-					}
-					dlg.m_blackMagicDeviceDiscoverer = new BlackMagicDeckLinkCaptureDeviceDiscoverer(
-						dlg, effectivePrefs);
-					try { dlg.m_blackMagicDeviceDiscoverer->Start(); }
-					catch (const std::exception& ex) { DebugLog::Log("DeckLink discovery unavailable: %s", ex.what()); }
-					DebugLog::Log(
-						"VP-V DeckLink capture preferences applied: rgb8=%s rgb10=%s rgb12=%s ycbcr12=%s",
-						DeckLinkPixelFormatName(effectivePrefs.rgb8),
-						DeckLinkPixelFormatName(effectivePrefs.rgb10),
-						DeckLinkPixelFormatName(effectivePrefs.rgb12),
-						ycbcr12Name);
-				}
-				else
-				{
-					DebugLog::Log(
-						"VP-V DeckLink 12-bit YCbCr preference applied: ycbcr12=%s",
-						ycbcr12Name);
-				}
+				dlg.m_rendererVideoFrameUseQeueueCheck.SetCheck(
+					state->useFrameQueueConfigured ? BST_CHECKED : BST_UNCHECKED);
 			}
-			else if (!deckLinkErr.empty())
+			std::string rawAutoReset;
+			if ((!usingSidecar ||
+				 startupConfig.TryGetString("general", "queue_auto_reset", rawAutoReset) ||
+				 startupConfig.TryGetString("command_line", "queue_auto_reset", rawAutoReset)) &&
+				::IsWindow(dlg.m_rendererResetAutoCheck.GetSafeHwnd()))
 			{
-				DebugLog::Log("DeckLink capture packing preferences retained defaults: %s", deckLinkErr.c_str());
+				dlg.m_rendererResetAutoCheck.SetCheck(
+					state->queueAutoResetConfigured ? BST_CHECKED : BST_UNCHECKED);
+			}
+			if (startupConfig.HasSection("decklink"))
+			{
+				DeckLinkCaptureFormatPreferences vpvDeckLinkPrefs;
+				const char* ycbcr12Name = "v210";
+				std::string deckLinkErr;
+				std::string rawYcbcr12;
+				bool ycbcr12Ok = true;
+				if (startupConfig.TryGetString("decklink", "ycbcr_12bit_capture", rawYcbcr12))
+				{
+					const std::string normYcc = ConfigFile::NormalizeName(rawYcbcr12);
+					if (normYcc == "auto" || normYcc == "v210")
+						ycbcr12Name = "v210";
+					else if (normYcc == "rgb12")
+						ycbcr12Name = "rgb12";
+					else if (normYcc == "off")
+						ycbcr12Name = "off";
+					else
+					{
+						ycbcr12Ok = false;
+						deckLinkErr = "Invalid [decklink] ycbcr_12bit_capture='" + rawYcbcr12 + "'";
+					}
+				}
+				if (ycbcr12Ok && ReadDeckLinkCaptureFormatPreferences(startupConfig, vpvDeckLinkPrefs, deckLinkErr))
+				{
+					std::string rawRgb8, rawRgb10, rawRgb12;
+					const bool hasRgb8 = startupConfig.TryGetString("decklink", "rgb_8bit_packing", rawRgb8);
+					const bool hasRgb10 = startupConfig.TryGetString("decklink", "rgb_10bit_packing", rawRgb10);
+					const bool hasRgb12 = startupConfig.TryGetString("decklink", "rgb_12bit_packing", rawRgb12);
+					// F78/F79: override VideoProcessor.cfg only on VP-V and only when explicitly set in vpv.cfg.
+					if (usingSidecar && (hasRgb8 || hasRgb10 || hasRgb12))
+					{
+						DeckLinkCaptureFormatPreferences effectivePrefs = DeckLinkBaselines()[state.get()].prefs;
+						if (hasRgb8) effectivePrefs.rgb8 = vpvDeckLinkPrefs.rgb8;
+						if (hasRgb10) effectivePrefs.rgb10 = vpvDeckLinkPrefs.rgb10;
+						if (hasRgb12) effectivePrefs.rgb12 = vpvDeckLinkPrefs.rgb12;
+						Detail::RestartDeckLinkDiscoverer(dlg, effectivePrefs,
+							"VP-V DeckLink capture preferences applied");
+						DeckLinkBaselines()[state.get()].vpvOverrideActive = true;
+						DebugLog::Log("VP-V DeckLink 12-bit YCbCr preference: ycbcr12=%s", ycbcr12Name);
+					}
+					else
+					{
+						DebugLog::Log(
+							"VP-V DeckLink 12-bit YCbCr preference applied: ycbcr12=%s",
+							ycbcr12Name);
+					}
+				}
+				else if (!deckLinkErr.empty())
+				{
+					DebugLog::Log("DeckLink capture packing preferences retained defaults: %s", deckLinkErr.c_str());
+				}
 			}
 		}
 	}

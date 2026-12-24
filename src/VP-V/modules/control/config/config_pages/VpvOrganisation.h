@@ -156,12 +156,12 @@ namespace Vpv
 			// ---- Repair ----
 			{ "repair", "temporal_detail", "Temporal detail",
 				"Peak-frame blending that cleans compression banding and softens keyframe pulsing while leaving film grain untouched. "
-				"Off by default (read path wired (shadow); picture pass not connected yet).", false, false, {
+				"Off by default (read path and picture pass connected).", false, false, {
 				{ K::Toggle, "temporal_detail" }, { K::Toggle, "td_lookahead_frames" }, { K::Toggle, "td_limit_kappa" }, { K::Toggle, "td_mode" }, { K::Toggle, "td_overlay" } },
 				{ L::Feature, "Temporal detail", "temporal_detail", nullptr, "off", "off",
 					{ "td_lookahead_frames", "td_limit_kappa", "td_mode", "td_overlay" } } },
 			{ "repair", "grain_separation", "Grain separation",
-				"Multi-frame grain and fine-texture separation that keeps real film grain intact while repair stages work cleanly on underlying detail. Off by default.", false, false, {
+				"Grain and fine-texture separation (currently single-frame law; multi-frame neighbours are not yet supplied in this build). Off by default.", false, false, {
 				{ K::Toggle, "grain_separation" } } },
 			{ "repair", "deband", "Deband",
 				"VP's debander: removes banding from compressed sources and leaves film grain alone.", false, false, {
@@ -248,8 +248,9 @@ namespace Vpv
 			{ "colour", "dv_metadata", "Dolby Vision metadata (under test)", "Each switch turns on one way VP reads the Dolby Vision metadata. All off by default: the picture is then VP's mapping as before. Judge one at a time against the LLDV picture of the same title.", true, true, {
 				{ K::Toggle, "dv_l1_authority" }, { K::Toggle, "dv_l1_cie_y" }, { K::Toggle, "dv_l3_scene_min" }, { K::Toggle, "dv_l9_primaries" }, { K::Toggle, "dv_scene_refresh_reset" }, { K::Toggle, "dv_l5_bounds" }, { K::Toggle, "dv_ms_weight" }, { K::Toggle, "dv_l8_targets" }, { K::Toggle, "dv_l8_gamut_match" }, { K::Toggle, "dv_l254_trim_level" }, { K::Toggle, "dv_trims_ictcp_hue" }, { K::Toggle, "dv_trims_tone_chroma" }, { K::Toggle, "dv_l11_whitepoint" }, { K::Toggle, "dv_resync_relatch" } } },
 			{ "colour", "range", "Range and precision", "Keeps every value the source carries.", false, false, {
-				{ K::Note, "Below-black and above-white (BTB/WTW) are always kept on the VP-V pathway (no off switch; cost +, under "
-					"0.5 ms at the 4K30 reference). A clipped frame is listed under Fallbacks engaged." }, { K::Elsewhere, "fbo_float32" },
+				{ K::Note, "Below-black and above-white (BTB/WTW) are kept for SDR on the VP-V pathway (no off switch; cost +, under "
+					"0.5 ms at the 4K30 reference). HDR and Dolby Vision to SDR are currently clipped in this build; "
+					"preserving them is planned for a later update. Other clipped frames are listed under Fallbacks engaged." }, { K::Elsewhere, "fbo_float32" },
 				{ K::Note, "Full precision (32-bit float intermediates) is chosen once for the profile on the Overview tab." } } },
 			{ "colour", "sdr", "SDR tone shape", "A gentle highlight knee for SDR sources.", false, false, {
 				{ K::Toggle, "sdr_tone_shape" } } },

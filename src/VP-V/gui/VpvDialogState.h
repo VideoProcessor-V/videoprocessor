@@ -145,11 +145,22 @@ struct DialogState
 	bool statsOverlayConfigured = false;
 	bool useFrameQueueConfigured = true;
 	bool queueAutoResetConfigured = true;
+	// F78/F79: Bill's VideoProcessor.cfg baseline captured at startup so absent
+	// vpv.cfg keys never override Bill and live VP-V -> Original restores Bill.
+	bool hasBillDialogDefaults = false;
+	bool billStatsOverlayRequested = false;
+	bool billUseFrameQueue = true;
+	bool billQueueAutoReset = true;
+	bool hasBillBoundedRecovery = false;
+	bool billBoundedInvalidCaptureRecovery = false;
 	bool rendererFailureKeepFullscreen = true;
 	bool fullscreenSuspendedByRendererFailure = false;
 	uint32_t rendererFailureRetryAttempt = 0;
 	ULONGLONG rendererFailureNextRetryTick = 0;
 	ULONGLONG rendererRenderingSinceTick = 0;
+	// F5: track last renderer state and fullscreen intent before Bill clears checkbox on FAILED.
+	RendererState lastObservedRendererState = RendererState::RENDERSTATE_UNKNOWN;
+	bool lastFullscreenIntentBeforeFailure = false;
 	StagedDelta6Settings stagedDelta6;
 	std::map<std::string, CString> keyOverrides;
 

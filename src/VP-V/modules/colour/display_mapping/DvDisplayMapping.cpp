@@ -9,6 +9,7 @@
 #include <VP-V/core/LumaWeights.h>
 #include <VP-V/modules/colour/display_mapping/DvHostStage.h>
 #include <VP-V/modules/input/signal/DvFallbacks.h>
+#include <vprenderer/DolbyVisionLuminancePolicy.h>
 
 #include <algorithm>
 #include <cmath>
@@ -1899,12 +1900,32 @@ void DvHostStage::OnTunnelState(bool tunnelActive, const VpvDolbyVisionMetadata*
 		m_engage("DV metadata", dvMetadataReason);
 	else
 		m_release("DV metadata");
-	if (!tunnelActive)
+	// F164 (matching pre-regraft ce6710738): do not double up with "Dolby Vision metadata" (black) or "DV metadata" (held/static).
+	if (!tunnelActive || blackReason || !dvMetadataReason.empty())
 	{
 		m_release("Dolby Vision source range");
 		m_release("Dolby Vision scene metadata");
-		m_release("Dolby Vision trims");
 	}
+	else if (dm && dm->valid)
+	{
+		pl_hdr_metadata hdr{};
+		const DolbyVisionLuminanceStatus luminance = DolbyVisionLuminancePolicy::Apply(*dm, hdr);
+		if (luminance.sourceRangeFromMetadata)
+			m_release("Dolby Vision source range");
+		else
+			m_engage("Dolby Vision source range", "the DM's source range is invalid: the static range is used");
+		if (luminance.sceneAvailable)
+			m_release("Dolby Vision scene metadata");
+		else
+			m_engage("Dolby Vision scene metadata", "no L1: tone mapping from the source range, not per scene");
+	}
+	else
+	{
+		m_release("Dolby Vision source range");
+		m_release("Dolby Vision scene metadata");
+	}
+	if (!tunnelActive)
+		m_release("Dolby Vision trims");
 }
 
 bool DvHostStage::SyncContainer(bool dolbyVisionTunnel, const std::string& containerName, const std::string& dvDisplayMapping)

@@ -256,8 +256,17 @@ void LoadStartupDialogSettings(VpvGuiInternal::DialogState& s,
 		DebugLog::Log("Startup setting retained default: %s", delta6Error.c_str());
 	EnableDolbyVisionTunnelHandoff(s, dvTunnelHandoff);
 
-	statsOverlayRequestedVisibleOut = s.statsOverlayConfigured;
 	const bool originalPathway = HdrInferenceChoice::FromConfig(profileConfig).originalPathway;
+	// F79 (Owner 2026-12-24): Original mode is Bill's; do not override Bill's stats overlay request.
+	if (!originalPathway)
+	{
+		std::string rawStats;
+		if (profileConfig.TryGetString("general", "stats_overlay", rawStats) ||
+			profileConfig.TryGetString("command_line", "stats_overlay", rawStats))
+		{
+			statsOverlayRequestedVisibleOut = s.statsOverlayConfigured;
+		}
+	}
 	s.dvTunnelOriginalPathway.store(originalPathway, std::memory_order_release);
 	{
 		std::string ambientError;
@@ -351,27 +360,10 @@ void PublishDelta6RuntimeSettings(VpvGuiInternal::DialogState& s,
 
 	// Delta 6: a saved value that changed takes effect now and ends any key
 	// override of it; an unchanged one leaves a live key override alone.
-	if (s.stagedDelta6.statsOverlay != s.statsOverlayConfigured)
-	{
-		s.statsOverlayConfigured = s.stagedDelta6.statsOverlay;
-		if (host.statsOverlayActive &&
-			host.statsOverlayRequestedVisible != s.statsOverlayConfigured &&
-			host.toggleStatsOverlay)
-		{
-			host.toggleStatsOverlay();
-		}
-		s.keyOverrides.erase("stats overlay");
-	}
-	if (s.stagedDelta6.useFrameQueue != s.useFrameQueueConfigured)
-	{
-		s.useFrameQueueConfigured = s.stagedDelta6.useFrameQueue;
-		if (host.syncUseFrameQueueCheck &&
-			host.syncUseFrameQueueCheck(s.useFrameQueueConfigured) &&
-			host.requestRendererRestart)
-		{
-			host.requestRendererRestart();
-		}
-	}
+	// F78/F79 (Owner 2026-12-24): resolve the staged pathway FIRST (never use stale
+	// RunningPathway::Load()), never push vpv.cfg keys on Original, never let an absent
+	// vpv.cfg key override Bill's value, and restore Bill's saved values on VP-V -> Original.
+	const bool prevOriginalPath = s.dvTunnelOriginalPathway.load(std::memory_order_acquire);
 	if (host.stagedConfiguration)
 	{
 		const auto hc = HdrInferenceChoice::FromConfig(*host.stagedConfiguration);
@@ -386,6 +378,63 @@ void PublishDelta6RuntimeSettings(VpvGuiInternal::DialogState& s,
 	if (s.stagedDelta6.dvTunnelHandoff != s.dvTunnelHandoffEnabled)
 		EnableDolbyVisionTunnelHandoff(s, s.stagedDelta6.dvTunnelHandoff);
 	const bool originalPath = s.dvTunnelOriginalPathway.load(std::memory_order_acquire);
+	const bool switchedToOriginal = !prevOriginalPath && originalPath;
+	const bool switchedToVpv = prevOriginalPath && !originalPath;
+	const auto isKeyExplicit = [&host](const char* key) -> bool
+	{
+		if (!host.stagedConfiguration)
+			return true;
+		std::string raw;
+		return host.stagedConfiguration->TryGetString("general", key, raw) ||
+			host.stagedConfiguration->TryGetString("command_line", key, raw);
+	};
+	if (switchedToOriginal)
+	{
+		if (s.hasBillDialogDefaults)
+		{
+			if (host.statsOverlayActive &&
+				host.statsOverlayRequestedVisible != s.billStatsOverlayRequested &&
+				host.toggleStatsOverlay)
+			{
+				host.toggleStatsOverlay();
+			}
+			if (host.syncUseFrameQueueCheck &&
+				host.syncUseFrameQueueCheck(s.billUseFrameQueue) &&
+				host.requestRendererRestart)
+			{
+				host.requestRendererRestart();
+			}
+			if (host.syncQueueAutoResetCheck)
+				host.syncQueueAutoResetCheck(s.billQueueAutoReset);
+		}
+		s.keyOverrides.erase("stats overlay");
+	}
+	else if (!originalPath)
+	{
+		if (isKeyExplicit("stats_overlay") &&
+			(s.stagedDelta6.statsOverlay != s.statsOverlayConfigured || switchedToVpv))
+		{
+			s.statsOverlayConfigured = s.stagedDelta6.statsOverlay;
+			if (host.statsOverlayActive &&
+				host.statsOverlayRequestedVisible != s.statsOverlayConfigured &&
+				host.toggleStatsOverlay)
+			{
+				host.toggleStatsOverlay();
+			}
+			s.keyOverrides.erase("stats overlay");
+		}
+		if (isKeyExplicit("use_frame_queue") &&
+			(s.stagedDelta6.useFrameQueue != s.useFrameQueueConfigured || switchedToVpv))
+		{
+			s.useFrameQueueConfigured = s.stagedDelta6.useFrameQueue;
+			if (host.syncUseFrameQueueCheck &&
+				host.syncUseFrameQueueCheck(s.useFrameQueueConfigured) &&
+				host.requestRendererRestart)
+			{
+				host.requestRendererRestart();
+			}
+		}
+	}
 	// Stage 9: a changed [ambient] takes effect now and ends the room_lights
 	// key override (after pathway update so Original never starts the sensor).
 	if (!(s.stagedAmbient == s.ambientConfigured))
@@ -408,7 +457,8 @@ void PublishDelta6RuntimeSettings(VpvGuiInternal::DialogState& s,
 		else if (s.ambientValue.empty() && s.ambientConfigured.mode != Ambient::Mode::Off)
 			UpdateAmbient(s, "ambient-settings", host.refreshProfiles);
 	}
-	if (s.stagedDelta6.queueAutoReset != s.queueAutoResetConfigured)
+	if (!originalPath && isKeyExplicit("queue_auto_reset") &&
+		(s.stagedDelta6.queueAutoReset != s.queueAutoResetConfigured || switchedToVpv))
 	{
 		s.queueAutoResetConfigured = s.stagedDelta6.queueAutoReset;
 		if (host.syncQueueAutoResetCheck)

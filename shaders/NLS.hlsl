@@ -89,9 +89,8 @@ float4 main(float2 tex : TEXCOORD0) : COLOR
 		// default 16:9-to-scope ratio and curve=2, making the sides appear
 		// crushed. This normalized power curve gives 0.678 instead: plainly
 		// nonlinear while retaining believable edge geometry.
-		const float radiusPow = radius > 0.0 ? pow(radius, curve) : 0.0;
 		mappedRadius = effectiveRatio * radius -
-			(effectiveRatio - 1.0) * radiusPow;
+			(effectiveRatio - 1.0) * pow(radius, curve);
 	}
 	else if (radius <= centerProtection)
 	{

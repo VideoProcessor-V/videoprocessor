@@ -73,31 +73,31 @@ inline const std::vector<ReserveRow>& ReserveRows()
     //   Reduced-budget tier: RingWindowFrames(0, kAheadCeiling / 2) = current + half-ceiling ahead (3) = 4 frames + kMaxRingPins (3), luma only.
     constexpr uint8_t kFullRingFrames = static_cast<uint8_t>(RingWindowFrames(1u, kAheadCeiling));
     constexpr uint8_t kReducedRingFrames = static_cast<uint8_t>(RingWindowFrames(0u, kAheadCeiling / 2u));
-    // TD roles: the plan 99 s4 :282 inventory mapped onto the six A3 roles / kTd* ids (the per-id assignment is a mapping); the sum is
-    // 439.1 MB, inside the 450 MB reserve (99c A3 item 9).
+    // Legacy TD planning ceilings (declared, not allocated — not live TD reservations).
+    // Mapped from plan 99 s4 :282 onto the six A3 roles / kTd* ids; the sum is 439.1 MB, inside the 450 MB ceiling.
     static const std::vector<ReserveRow> rows = {
         { ReserveTier::FullBudget, kP13SourceRing, "keyed source ring", kFullRingFrames, kMaxRingPins,
           (uint64_t(kFullRingFrames) + kMaxRingPins) * (kReserveLumaBytesPerFrame4K + kReserveChromaBytesPerFrame4K), Catalog::FlagKind::DeclaredNotAllocated,
-          "A3 item 2: RingWindowFrames(1, kAheadCeiling) + kMaxRingPins, luma 19.7 MB + chroma 8.3 MB per frame at 4K" },
+          "legacy planning ceiling (not allocated): RingWindowFrames(1, kAheadCeiling) + kMaxRingPins, luma 19.7 MB + chroma 8.3 MB per frame at 4K" },
         { ReserveTier::ReducedBudget, kP13SourceRing, "keyed source ring", kReducedRingFrames, kMaxRingPins,
           (uint64_t(kReducedRingFrames) + kMaxRingPins) * kReserveLumaBytesPerFrame4K, Catalog::FlagKind::DeclaredNotAllocated,
-          "reduced tier: RingWindowFrames(0, kAheadCeiling / 2) + kMaxRingPins, luma only" },
+          "legacy planning ceiling (not allocated): RingWindowFrames(0, kAheadCeiling / 2) + kMaxRingPins, luma only" },
 
         { ReserveTier::FullBudget, kTdMemory, "recent ring", 0, 0, 5u * (kReserveLumaBytesPerFrame4K + kReserveChromaBytesPerFrame4K),
-          Catalog::FlagKind::DeclaredNotAllocated, "plan 99 s4: RECENT ring 5 x (19.7 + 8.3) MB" },
+          Catalog::FlagKind::DeclaredNotAllocated, "legacy planning ceiling (not allocated): RECENT ring 5 x (19.7 + 8.3) MB" },
         { ReserveTier::FullBudget, kTdAnchorRefs, "peak pins", 0, 0, 145000000, Catalog::FlagKind::DeclaredNotAllocated,
-          "plan 99 s4: CAND 2 x 28.0 + LT-A 56.0 + 4:4:4 accumulation canvas 33.0 MB" },
+          "legacy planning ceiling (not allocated): CAND 2 x 28.0 + LT-A 56.0 + 4:4:4 accumulation canvas 33.0 MB" },
         { ReserveTier::FullBudget, kTdDelta, "anchor delta", 0, 0, 94200000, Catalog::FlagKind::DeclaredNotAllocated,
-          "plan 99 s4: td.delta ring 6 x 11.5 + chroma atlas 6 x 4.2 MB" },
+          "legacy planning ceiling (not allocated): td.delta ring 6 x 11.5 + chroma atlas 6 x 4.2 MB" },
         { ReserveTier::FullBudget, kTdAnchorPass, "prediction plane", 0, 0, 34100000, Catalog::FlagKind::DeclaredNotAllocated,
-          "plan 99 s4: LT-P 6.2 + 0.5 + ST 2 x 11.2 + tiles 2 x 2.5 MB" },
+          "legacy planning ceiling (not allocated): LT-P 6.2 + 0.5 + ST 2 x 11.2 + tiles 2 x 2.5 MB" },
         { ReserveTier::FullBudget, kTdBlocks, "records", 0, 0, 6000000, Catalog::FlagKind::DeclaredNotAllocated,
-          "plan 99 s4: td.blocks 2.4 + NA 3.6 MB" },
+          "legacy planning ceiling (not allocated): td.blocks 2.4 + NA 3.6 MB" },
         { ReserveTier::FullBudget, kTdMaps, "maps", 0, 0, 19800000, Catalog::FlagKind::DeclaredNotAllocated,
-          "plan 99 s4: td.maps 4.7 + P3b 1.6 + P3r 6.2 + P16 3.1 + CfL (a, b) 4.2 MB" },
+          "legacy planning ceiling (not allocated): td.maps 4.7 + P3b 1.6 + P3r 6.2 + P16 3.1 + CfL (a, b) 4.2 MB" },
 
         { ReserveTier::ReducedBudget, kTdMemory, "all roles (coarse / one-reference)", 0, 0, 85000000, Catalog::FlagKind::DeclaredNotAllocated,
-          "plan 99 s4 laptop line: about 85 MB at native 4K, chroma on the coarse grid" },
+          "legacy planning ceiling (not allocated): laptop line, about 85 MB at native 4K, chroma on the coarse grid" },
     };
     return rows;
 }

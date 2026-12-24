@@ -156,10 +156,10 @@ inline const std::vector<ProductRow>& ProductRows()
         { kQualityPatternCausal, "input/source_analysis/identity/quality_pattern", kExpectedQualityPatternUnit,
           "lane CPU job (quality_pattern/QualityPatternProducer)" },
         { kRefinedField, "motion/estimation/refine", kExpectedFieldRefineUnit, "reserved (field refine pass after P3)" },
-        { kTdAnchorRefs, "repair/temporal_detail", kExpectedTemporalDetailUnit, "reserved (engine: reset 2)" },
-        { kTdDelta, "repair/temporal_detail", kExpectedTemporalDetailUnit, "reserved (engine: reset 2)" },
-        { kTdMaps, "repair/temporal_detail", kExpectedTdMapsViewUnit, "reserved (engine: reset 2)" },
-        { kTdTrailSummary, "repair/temporal_detail", kExpectedTemporalDetailUnit, "reserved (engine: reset 2)" },
+        { kTdAnchorRefs, "repair/temporal_detail", kExpectedTemporalDetailUnit, "temporal detail engine (TdHostLifecycle)" },
+        { kTdDelta, "repair/temporal_detail", kExpectedTemporalDetailUnit, "temporal detail engine (TdHostLifecycle)" },
+        { kTdMaps, "repair/temporal_detail", kExpectedTdMapsViewUnit, "temporal detail engine (TdHostLifecycle)" },
+        { kTdTrailSummary, "repair/temporal_detail", kExpectedTemporalDetailUnit, "temporal detail engine (TdHostLifecycle)" },
         // Wave S2: P14g source_geometry is HELD STATE like P14: the source-resolution side (single writer) publishes it on each evaluation, no lane
         // producer, no live fill; its readers take the latest sealed record (lag 1) and fall back visibly when it is absent or stale.
         { kSourceGeometry, "input/source_analysis/identity", kExpectedSourceGeometryUnit, "" },

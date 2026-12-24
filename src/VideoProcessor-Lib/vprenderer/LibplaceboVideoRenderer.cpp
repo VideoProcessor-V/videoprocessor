@@ -27207,12 +27207,14 @@ void LibplaceboVideoRenderer::RenderLoop()
                     static_cast<uint64_t>(sourceSubtitleMode)+1ULL;
                 if (!VpvHostAccess::BeginResolvedMotion(*this, captureRateHz, state, temporalCaptureEpoch, // VPV-HOOK
                     sourceSequence, sourcePts, frame.IsSourceDiscontinuity(), sourceSubtitleComposition, cadenceRepeat)) // VPV-HOOK
+                { // VPV-HOOK
                 m_impl->temporalRenderer.Begin(m_impl->activeSettings.motion,captureRateHz,
                     m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
                     state&&state->displayMode&&state->displayMode->IsInterlaced(),
                     state&&state->displayMode?static_cast<int>(state->displayMode->FirstFieldOrder()):0,
                     temporalCaptureEpoch,sourceSequence,sourcePts,frame.IsSourceDiscontinuity(),
                     sourceSubtitleComposition,cadenceRepeat);
+                } // VPV-HOOK
                 VpvHostAccess::PlanOutputs(*this, sourceSequence, frameGeneration, // VPV-HOOK
                     captureRateHz, state, frame, convertedPayload, queueDepthAfterDequeue, desiredQueueDepth); // VPV-HOOK
                 const bool effectiveRepeatCadence=!m_impl->displayCadenceRecovery.Fallback() &&

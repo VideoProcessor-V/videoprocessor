@@ -17,6 +17,7 @@ namespace RetiredSettings
 	{
 		static const Key keys[] = {
 			{ "preserve_extended_range", "BTB/WTW are always kept on the VP-V pathway (owner 2026-11-15 12:20: no off switch)" },
+			{ "frame_analysis_store", "Retired: frame analysis demand is managed automatically by active consumers." },
 			{ "ambient_adapt", "retired (owner 2026-11-12): room light now feeds colour appearance and the LED shadow cap" },
 			{ "ambient_adapt_strength", "retired (owner 2026-11-12): room light now feeds colour appearance and the LED shadow cap" },
 		};

@@ -43,11 +43,9 @@ float4 main(float2 tex : TEXCOORD0) : COLOR
 
 	float4 cAccum = tex2D(s0, tex) * val0;
 
-	const float invW = 1.0f / max(width, 1.0f);
-	const float invH = 1.0f / max(height, 1.0f);
 	for (int iDx = 0; iDx < 16; ++iDx) {
-		dx = fTap * invW;
-		dy = fTap * invH;
+		dx = fTap / width;
+		dy = fTap / height;
 
 		cAccum += tex2D(s0, tex + float2(-dx, -dy)) * val1;
 		cAccum += tex2D(s0, tex + float2(  0, -dy)) * val1;
@@ -61,5 +59,5 @@ float4 main(float2 tex : TEXCOORD0) : COLOR
 		fTap  += 0.1f;
 	}
 
-	return (cAccum / (val0 + 16.0f * 8.0f * val1));
+	return (cAccum / 16.0f);
 }

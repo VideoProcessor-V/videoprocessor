@@ -10,6 +10,7 @@
 #include <VP-V/modules/input/signal/DolbyVisionTunnelHandoff.h>
 #include <VP-V/modules/control/diagnostics/RawCaptureRecorder.h>
 #include <VP-V/core/FallbackPlainText.h>
+#include <VP-V/modules/control/config/VpvLiveFallbacksShm.h>
 
 #include <algorithm>
 #include <atomic>
@@ -226,6 +227,7 @@ void UpdateFallbacksStatus(VpvGuiInternal::DialogState& s,
 	if (heading == s.lastFallbacksHeading)
 		return;
 	s.lastFallbacksHeading = heading;
+	Vpv::LiveFallbacksShm::Write(heading);
 	DiagnosticHistory::Global().RecordDecision(
 		"fallbacks", heading.empty() ? "-" : heading.c_str());
 	for (const std::string& id : s.fallbackNotices.Take(heading))

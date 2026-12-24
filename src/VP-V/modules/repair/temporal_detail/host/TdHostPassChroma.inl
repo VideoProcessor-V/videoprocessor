@@ -337,6 +337,16 @@
 						ci.nextPeak.cameraHomography = nextCamH;
 						ci.nextPeak.hasCameraHomography = true;
 					}
+					if (isMainFrameA)
+					{
+						const bool chromaCamChanged =
+							(lastChromaPrevCamValid_ != prevCamH.valid) ||
+							(lastChromaNextCamValid_ != nextCamH.valid);
+						lastChromaPrevCamValid_ = prevCamH.valid;
+						lastChromaNextCamValid_ = nextCamH.valid;
+						if (chromaCamChanged)
+							RebuildStatusString();
+					}
 					ci.motionVecTex = gpu_->motionVecAtlasTex;
 					ci.motionMetaTex = gpu_->motionMetaAtlasTex;
 					ci.motionMetaFbSlotMask = fbSlotMask;

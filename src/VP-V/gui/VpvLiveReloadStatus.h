@@ -20,7 +20,7 @@ namespace Vpv
 
 			void NoteRejected(const std::string& reason)
 			{
-				if (!engaged_)
+				if (!engaged_ || reason != reason_)
 					noticePending_ = true;
 				engaged_ = true;
 				reason_ = reason;

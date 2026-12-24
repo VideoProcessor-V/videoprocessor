@@ -857,6 +857,7 @@ int VpvHostAccess::TryUploadRawOrDv(
 		// If the early slot is absent/late or unpack declines, fall through (return 0) to Bill's
 		// render-thread pl_upload_plane cleanly (still a single upload).
 		if (!nativeRgbUpload && !state.dolbyVisionTunnel && s.d3d11 &&
+			!s.nativePlanarEarlyUnpackDisabled.load(std::memory_order_acquire) &&
 			convertedPayload && Vpv::Capture::IsNativePlanarEarly(*convertedPayload))
 		{
 			const Vpv::Capture::PayloadExtension* const planarCap =
@@ -909,6 +910,14 @@ int VpvHostAccess::TryUploadRawOrDv(
 						reportYcbcrIngress();
 						return 1;
 					}
+					s.nativePlanarEarlyUnpackDisabled.store(true, std::memory_order_release);
+					const std::string unpackErr = s.captureUnpack->Error();
+					const std::string reason = unpackErr.empty()
+						? std::string("native planar early unpack disabled for session: unknown error")
+						: std::string("native planar early unpack disabled for session: ") + unpackErr;
+					// VPV-FALLBACK capture GPU unpack: reported via s.EngageFallback on next line
+					DebugLog::Log("Capture path gpu: %s", reason.c_str());
+					s.EngageFallback("capture GPU unpack", reason);
 				}
 				else
 				{
@@ -1535,12 +1544,24 @@ void VpvHostAccess::AfterRender(
 	// SchedulerContract R8: withhold optional post-submit GPU gap work while draining a queue backlog
 	// (qSize > target), matching AfterPresent's spareBacklogDrain guard.
 	bool renderBacklogDrain = false;
+	size_t renderQueueDepth = 0;
 	if (s.ownerRenderer)
 	{
 		std::lock_guard<std::mutex> queueGuard(s.ownerRenderer->m_queueMutex);
 		const size_t qTarget = s.ownerRenderer->PrefillTargetLocked();
-		renderBacklogDrain = (qTarget > 0u && s.ownerRenderer->m_frameQueue.size() > qTarget);
+		renderQueueDepth = s.ownerRenderer->m_frameQueue.size();
+		renderBacklogDrain = (qTarget > 0u && renderQueueDepth > qTarget);
 	}
+	VpDiagnostics::RecordRendererFrame(
+		DiagnosticHistory::StageRendered,
+		s.currentFrameCounter,
+		0,
+		renderQueueDepth,
+		retried ? 1u : 0u,
+		s.ownerRenderer ? s.ownerRenderer->m_droppedFrames.load(std::memory_order_relaxed) : 0u,
+		s.diagRendererGeneration,
+		0u,
+		PerformanceCounterNow());
 	// Fix soak-shader / L2: AfterPresent always runs (even when !rendered) and is the single authoritative FrameEnd site,
 	// so Frame 1's deferred FrameQuiet work is billed to Frame 1 and failed !rendered frames never double-close the window.
 	RendererExtension::NotifyAfterRender(
@@ -1596,6 +1617,8 @@ void VpvHostAccess::AfterPresent(
 	// (target.lut stays empty), so Ctrl+I, ActiveProfileStatus and Config read the LUT as not attached. Add the VP stage.
 	if (bool* attached = s.bill.bridge.calibrationLutAttached)
 		*attached = *attached || s.calibrationHost.LutAttached(rendered, false);
+	if (!rendered && !s.displayLutParsed && s.displayLutStatus == "Rejected: render error")
+		s.SyncFallback(s.calibrationHost.LutDropped(s.displayLutPath));
 	s.dejudderExtrasSpentTime = false;
 	s.shaderCompile.Mark(s.cache, "post-render before after_present");   // L2 stage A gap mark
 
@@ -1687,11 +1710,13 @@ void VpvHostAccess::AfterPresent(
 	// when the frame queue is already above its steady target (backlog drain active), signal
 	// PostPresentSpare to withhold optional spare work until the queue drains back to <= target.
 	bool spareBacklogDrain = false;
+	size_t presentQueueDepth = 0;
 	if (s.ownerRenderer)
 	{
 		std::lock_guard<std::mutex> queueGuard(s.ownerRenderer->m_queueMutex);
 		const size_t qTarget = s.ownerRenderer->PrefillTargetLocked();
-		spareBacklogDrain = (qTarget > 0u && s.ownerRenderer->m_frameQueue.size() > qTarget);
+		presentQueueDepth = s.ownerRenderer->m_frameQueue.size();
+		spareBacklogDrain = (qTarget > 0u && presentQueueDepth > qTarget);
 	}
 	s.renderAheadPresenter.spareBacklogDrain = spareBacklogDrain;
 	presentationTargetLeadMs = Vpv::PresentationHost::DispatchAfterPresentWithSwapchain(
@@ -1716,6 +1741,33 @@ void VpvHostAccess::AfterPresent(
 		s.lastRenderMs,
 		effectiveCaptureHz);
 	s.renderAheadPresenter.spareBacklogDrain = false;
+	if (rendered && submitted)
+	{
+		VpDiagnostics::PresentedFacts pf;
+		pf.swapEndQpc = swapEndQpc;
+		pf.counter = s.currentFrameCounter;
+		pf.sourceTimestamp = s.hasDequeuedTimingTimestamp.load(std::memory_order_acquire)
+			? s.dequeuedTimingTimestamp.load(std::memory_order_acquire)
+			: 0;
+		pf.qpcFrequency = kPresentQpcFreq.QuadPart;
+		pf.targetTimingKnown = targetTimingKnown;
+		pf.targetLeadMs = presentationTargetLeadMs;
+		pf.queueDepth = presentQueueDepth;
+		pf.renderMs = s.lastRenderMs;
+		pf.callbackQpc = s.dejudderArrivalQpc > 0 ? s.dejudderArrivalQpc : s.currentCallbackQpc;
+		pf.interpolated = (s.dejudderReason == DejudderPolicy::Reason::Active && s.dejudderExtrasAllowed);
+		pf.renderAhead = s.RenderAheadActive();
+		pf.openLoop = s.renderAheadPresenter.displayRate.openLoop;
+		pf.mainInterval = s.renderAheadPresenter.mainInterval;
+		pf.vectorsValid = s.vpPhaseVectors;
+		pf.hdr = pl_color_transfer_is_hdr(renderImage.color.transfer);
+		pf.cadenceRepeat = cadenceRepeat;
+		pf.width = s.drawWidth;
+		pf.height = s.drawHeight;
+		pf.holds = s.dejudderExtras.dejudderExtraStats.holds;
+		pf.rendererGeneration = s.diagRendererGeneration;
+		VpDiagnostics::RecordPresented(pf);
+	}
 	s.shaderCompile.Mark(s.cache, "after_present presenter");   // L2 stage A gap mark
 	const ShaderCompileCounter::FrameResult compiled = s.shaderCompile.FrameEnd(s.cache, sourceSequence, rendered);
 	if (compiled.logLine)
@@ -1857,6 +1909,16 @@ void VpvHostAccess::AfterPresent(
 				}
 				if (shedCount > 0)
 				{
+					VpDiagnostics::RecordRendererFrame(
+						DiagnosticHistory::StageDropped,
+						s.currentFrameCounter,
+						0,
+						shedQueueBefore > shedCount ? shedQueueBefore - shedCount : 0,
+						0u,
+						s.ownerRenderer->m_droppedFrames.load(std::memory_order_relaxed),
+						s.diagRendererGeneration,
+						0u,
+						nowQpc);
 					rs->m_fileSlotGate.Notify();
 					s.ownerRenderer->m_queueChanged.notify_all();
 					DebugLog::Log(

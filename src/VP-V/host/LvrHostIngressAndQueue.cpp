@@ -34,6 +34,7 @@
 #include <VP-V/modules/input/capture/EarlyUploadWorkerQueue.h>
 #include <VP-V/core/RateBounds.h>
 #include <VP-V/core/WarmupWorkerReaper.h>
+#include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
 
 void VpvSyncEarlyUploadVram(VpvHostAccess::ImplState& s) noexcept;
 void VpvTrackAnalysisCache(
@@ -67,6 +68,43 @@ namespace
 	{
 		if (ptr)
 			static_cast<VpvHostAccess::RendererState*>(ptr)->m_ingressClassifiedBeforeRate = false;
+	}
+
+	struct HookFaultState
+	{
+		std::atomic<uint64_t> count{ 0 };
+		std::atomic<bool> fallbackRaised{ false };
+	};
+
+	void RecordHookFaultNoAlloc(
+		HookFaultState& st,
+		const char* hookName,
+		const char* fallbackId,
+		const char* fallbackReason,
+		const char* what,
+		VpvHostAccess::ImplState* impl) noexcept
+	{
+		const uint64_t n = st.count.fetch_add(1u, std::memory_order_relaxed) + 1u;
+		if (n == 1u)
+		{
+			try
+			{
+				DebugLog::Log("VP-V hook %s caught exception (count=1; further faults counted): %s",
+					hookName, what ? what : "unknown");
+			}
+			catch (...) {}
+		}
+		if (n >= 2u && impl && !st.fallbackRaised.exchange(true, std::memory_order_acq_rel))
+		{
+			try
+			{
+				impl->EngageFallback(fallbackId, fallbackReason);
+			}
+			catch (...)
+			{
+				st.fallbackRaised.store(false, std::memory_order_release);
+			}
+		}
 	}
 
 
@@ -501,6 +539,20 @@ void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFram
 			0,
 			static_cast<uint32_t>((std::min<uint64_t>)(prune.realDroppedFrames, (std::numeric_limits<uint32_t>::max)())),
 			1);
+		// F61: record real backlog drops (zero allocation).
+		size_t qDepthAfter = 0;
+		{
+			std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
+			qDepthAfter = r.m_frameQueue.size();
+		}
+		VpDiagnostics::RecordRendererFrame(
+			DiagnosticHistory::StageDropped,
+			prune.nextSeq,
+			0,
+			qDepthAfter,
+			1u,
+			r.m_droppedFrames.load(std::memory_order_relaxed),
+			0u);
 	}
 	RendererExtension::NotifyQueue(RendererExtension::QueueEvent::BacklogFlush, s);
 	if (s->RenderAheadActive())
@@ -684,7 +736,16 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 				dropped.frame.GetCounter(),
 				ActivePictureDiscardReason::BacklogRecovery);
 			dropped.frame.SourceBufferRelease();
-			r.m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
+			const uint64_t totalDropped = r.m_droppedFrames.fetch_add(1, std::memory_order_relaxed) + 1u;
+			// F61: record real low-latency slip drop (zero allocation).
+			VpDiagnostics::RecordRendererFrame(
+				DiagnosticHistory::StageDropped,
+				dropped.frame.GetCounter(),
+				static_cast<int64_t>(dropped.frame.GetTimingTimestamp()),
+				r.m_frameQueue.size(),
+				2u,
+				totalDropped,
+				0u);
 			rs.m_hasPendingIngressMeta = false;
 			Hdr10PlusMetadata discardedHdr;
 			(void)rs.ConsumePendingHdr10Plus(discardedHdr);
@@ -805,6 +866,15 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 				meta.gapBefore = merged.gapBefore;
 				meta.gapFrames = merged.gapFrames;
 			}
+			// F61: record real queue overflow drop (zero allocation).
+			VpDiagnostics::RecordRendererFrame(
+				DiagnosticHistory::StageDropped,
+				droppedSeq,
+				0,
+				r.m_frameQueue.size(),
+				3u,
+				r.m_droppedFrames.load(std::memory_order_relaxed),
+				0u);
 		}
 	}
 
@@ -1010,6 +1080,10 @@ bool VpvHostAccess::ConvertFrame(
 }
 
 // VPV-GATED
+// F63 contract: Bill already published the converted payload and called
+// m_queueChanged.notify_all() before invoking OnConvertedPublished. On exception,
+// the frame stays queued intact for render; only optional post-publish early-upload
+// or frame-analysis work is skipped.
 void VpvHostAccess::OnConvertedPublished(
 	LibplaceboVideoRenderer& r,
 	bool ok,
@@ -1017,19 +1091,37 @@ void VpvHostAccess::OnConvertedPublished(
 	const void* statePtr,
 	uint64_t sequence)
 {
+	static HookFaultState s_onConvertedPublishedFault;
+	std::shared_ptr<ImplState> sHold;
+	ImplState* s = nullptr;
+	LibplaceboVideoRenderer::QueuedFrame analysed;
+	bool analyse = false;
+	struct AnalysedFrameGuard
+	{
+		LibplaceboVideoRenderer::QueuedFrame* qf;
+		bool* active;
+		~AnalysedFrameGuard() noexcept
+		{
+			if (active && *active && qf)
+			{
+				qf->frame.SourceBufferRelease();
+				*active = false;
+			}
+		}
+	} analysedGuard{ &analysed, &analyse };
+	try
+	{
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
 		return;
 	RendererState* rs = VpvHostStore::FindRenderer(&r);
-	const std::shared_ptr<ImplState> sHold = rs ? rs->FindImplShared() : std::shared_ptr<ImplState>();
-	ImplState* const s = sHold.get();
+	sHold = rs ? rs->FindImplShared() : std::shared_ptr<ImplState>();
+	s = sHold.get();
 	if (!s)
 		return;
 
 	std::shared_ptr<void> publishedExtension;
-	LibplaceboVideoRenderer::QueuedFrame analysed;
 	VpvQueuedFrameMeta analysedMeta;
-	bool analyse = false;
 	if (ok)
 	{
 		std::lock_guard<std::mutex> guard(r.m_queueMutex);
@@ -1114,6 +1206,7 @@ void VpvHostAccess::OnConvertedPublished(
 			e.what());
 	}
 	analysed.frame.SourceBufferRelease();
+	analyse = false;
 	std::string behind;
 	if (!prepareErr.empty())
 		s->EngageFallback(FrameAnalysis::kFallbackId, prepareErr);
@@ -1121,6 +1214,17 @@ void VpvHostAccess::OnConvertedPublished(
 		s->EngageFallback(FrameAnalysis::kFallbackId, behind);
 	else
 		s->ReleaseFallback(FrameAnalysis::kFallbackId);
+	}
+	catch (const std::exception& e)
+	{
+		RecordHookFaultNoAlloc(s_onConvertedPublishedFault, "OnConvertedPublished",
+			"host hook fault", "OnConvertedPublished repeated exception; frame stays queued", e.what(), s);
+	}
+	catch (...)
+	{
+		RecordHookFaultNoAlloc(s_onConvertedPublishedFault, "OnConvertedPublished",
+			"host hook fault", "OnConvertedPublished repeated exception; frame stays queued", "unknown", s);
+	}
 }
 
 // =========================================================================
@@ -1130,14 +1234,34 @@ void VpvHostAccess::OnConvertedPublished(
 // VPV-GATED
 void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 {
+	static HookFaultState s_collectPreviewFault;
+	RendererState* rsPtr = nullptr;
+	ImplState* s = nullptr;
+	bool committed = false;
+	struct CollectPreviewGuard
+	{
+		RendererState** rs;
+		bool* committed;
+		~CollectPreviewGuard() noexcept
+		{
+			if (rs && *rs && committed && !*committed)
+			{
+				(*rs)->m_pendingBypassedAnalysis.Release();
+				(*rs)->ReleasePreviewAheadFrames();
+			}
+		}
+	} collectGuard{ &rsPtr, &committed };
+	try
+	{
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
 		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
+	rsPtr = &rs;
 	rs.ReleasePreviewAheadFrames();
 	rs.m_pendingBypassedAnalysis.Release();
 	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
-	ImplState* s = sHold.get();
+	s = sHold.get();
 	if (!s)
 		return;
 	const size_t futureCount = r.m_frameQueue.size() > 1 ? r.m_frameQueue.size() - 1 : 0;
@@ -1325,6 +1449,18 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 			rs.m_sourceAheadFrames.back().frame.SourceBufferAddRef();
 		}
 	}
+	committed = true;
+	}
+	catch (const std::exception& e)
+	{
+		RecordHookFaultNoAlloc(s_collectPreviewFault, "CollectPreviewAhead",
+			"host hook fault", "CollectPreviewAhead repeated exception; skipping preview ahead", e.what(), s);
+	}
+	catch (...)
+	{
+		RecordHookFaultNoAlloc(s_collectPreviewFault, "CollectPreviewAhead",
+			"host hook fault", "CollectPreviewAhead repeated exception; skipping preview ahead", "unknown", s);
+	}
 }
 
 
@@ -1345,6 +1481,10 @@ namespace VpvHostInternal
 // VPV-GATED
 void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 {
+	static HookFaultState s_runPreviewWalksFault;
+	ImplState* s = nullptr;
+	try
+	{
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
 		return;
@@ -1364,7 +1504,7 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 			}
 		}
 	} previewAheadGuard{ rs };
-	ImplState* s = rs->FindImpl();
+	s = rs->FindImpl();
 	if (!s)
 		return;
 
@@ -1436,6 +1576,17 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 		rs->m_sourceAheadFrames.clear();
 	}
 	s->shaderCompile.Mark(s->cache, "preview ahead walks");   // L2 stage A gap mark
+	}
+	catch (const std::exception& e)
+	{
+		RecordHookFaultNoAlloc(s_runPreviewWalksFault, "RunPreviewAheadWalks",
+			"host hook fault", "RunPreviewAheadWalks repeated exception; skipping preview walks", e.what(), s);
+	}
+	catch (...)
+	{
+		RecordHookFaultNoAlloc(s_runPreviewWalksFault, "RunPreviewAheadWalks",
+			"host hook fault", "RunPreviewAheadWalks repeated exception; skipping preview walks", "unknown", s);
+	}
 }
 
 

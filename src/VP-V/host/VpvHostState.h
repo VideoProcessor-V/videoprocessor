@@ -629,6 +629,7 @@ struct VpvHostAccess::ImplState
 	// ---- Capture / GPU unpack / early upload ----
 	std::atomic<bool> captureGpuWanted{ true };
 	std::atomic<bool> captureGpuFailed{ false };
+	std::atomic<bool> nativePlanarEarlyUnpackDisabled{ false };
 	std::unique_ptr<GpuCaptureUnpack> captureUnpack;
 	bool captureGpuLogged = false;
 	std::atomic<bool> rgbGpuWanted{ true };

@@ -18,6 +18,7 @@
 #include <VP-V/modules/colour/appearance/AppearanceStatus.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
 #include "VpvRenderingProfileSections.h"
+#include <VP-V/modules/control/config/VpvLiveFallbacksShm.h>
 
 #include <QAbstractButton>
 #include <QAbstractItemModel>
@@ -1304,10 +1305,10 @@ namespace Vpv
 				{
 					const std::string sv(v);
 					shown = sv == "off" ? QStringLiteral("Off (single-frame)")
-						: sv == "auto" ? QStringLiteral("Auto (8+4 with overload step-down)")
-						: sv == "full" ? QStringLiteral("Full (8 back + 4 ahead)")
-						: sv == "lean" ? QStringLiteral("Lean (8 neighbours)")
-						: sv == "minimal" ? QStringLiteral("Minimal (6 backward)") : Q(v);
+						: sv == "auto" ? QStringLiteral("Auto (single-frame law; multi-frame neighbours not supplied yet)")
+						: sv == "full" ? QStringLiteral("Full (single-frame law; multi-frame neighbours not supplied yet)")
+						: sv == "lean" ? QStringLiteral("Lean (single-frame law; multi-frame neighbours not supplied yet)")
+						: sv == "minimal" ? QStringLiteral("Minimal (single-frame law; multi-frame neighbours not supplied yet)") : Q(v);
 				}
 				else if (std::string(toggle.key) == "grain_sep_repeat_gate")
 				{
@@ -1361,11 +1362,10 @@ namespace Vpv
 						"living room. Auto (Light Sensor): follow the room light sensor (with no reading the room is taken as dark and "
 						"Fallbacks engaged says so).\n\n");
 				if (k == "temporal_detail")
-					return QStringLiteral("Default off. Temporal detail v2: read path wired (shadow); picture pass not connected yet. "
+					return QStringLiteral("Default off. Temporal Detail v2: read path and picture pass connected. "
 						"Peak-frame blending that cleans compression banding and softens keyframe pulsing while leaving film grain untouched. "
-						"Shadow and on demand the analysis lane and read the shared products and show their status; "
-						"the picture pass is not connected, so the picture never changes. "
-						"Original pathway forces off.\n\n");
+						"Shadow demands the analysis lane and reads shared products for status without changing the picture; "
+						"on runs the connected picture pass. Original pathway forces off.\n\n");
 				if (k == "td_limit_kappa")
 					return QStringLiteral("Default 1.0 (strict). Sets the output-change limit multiplier kappa in [1.0, 3.0] when the codec transform is unknown "
 						"(HEVC, AV1, or rescaled HDMI: status shows \"limit: statistical (transform unknown)\" vs \"limit: cell (AVC 8x8)\"). "
@@ -1413,7 +1413,9 @@ namespace Vpv
 				if (k == "fast_objects")
 					return QStringLiteral("Default off. Detects small, fast-moving objects such as sports balls and protects them from motion-smoothing blur or tearing. Uses 0 B of GPU memory and 0 GPU passes when off. Original pathway forces off.\n\n");
 				if (k == "grain_separation")
-					return QStringLiteral("Default off. Multi-frame temporal grain separation (up to 8 backward + 4 ahead neighbours) that separates real film grain from fine picture structure before repair passes run. Auto starts at Full and steps down visibly (Full -> Lean -> Minimal -> Off) if GPU time exceeds the step-down share in Advanced, then climbs back once load calms down. Off uses the single-frame grain path with zero extra GPU passes. Original pathway forces off.\n\n");
+					return QStringLiteral("Default off. Temporal grain separation currently runs the single-frame law "
+						"(multi-frame neighbours are not yet supplied in this build). Saved tier values remain accepted "
+						"for forward compatibility. Original pathway forces off.\n\n");
 				if (k == "grain_sep_repeat_gate")
 					return QStringLiteral("Default auto. Filters repeated frames out of the multi-frame grain separation window so repeated cadence frames do not double-count the same grain pattern. Turning it off disables that filter and shows a visible notice under Fallbacks engaged.\n\n");
 				if (k == "td_lookahead_frames")
@@ -3000,18 +3002,11 @@ namespace Vpv
 				state->host.setValue(section, QStringLiteral("entrance_gpu_drain"), drain->itemData(i).toString());
 			});
 
-			// frame_analysis_store (WP-23): VP's per-source-frame analysis record and the one shared luma
-			// decode its readers use; off until the big test; disabled in the Original pathway.
-			auto* analysis = new QCheckBox(QStringLiteral("On (one luma decode per frame for every analyser)"));
-			analysis->setObjectName(ObjectName(QStringLiteral("expert.frame_analysis_store")));
-			analysis->setToolTip(QStringLiteral("Key frame_analysis_store. Decodes each captured frame's luma once and shares it "
-				"with every analyser (same results, less CPU); off until the full test round has checked it."));
-			form->addRow(QStringLiteral("Frame analysis store"), analysis);
-			QObject::connect(analysis, &QCheckBox::toggled, analysis, [state, section](bool on)
-			{
-				if (state->refreshing || !state->host.setValue) return;
-				state->host.setValue(section, QStringLiteral("frame_analysis_store"), on ? QStringLiteral("on") : QStringLiteral("off"));
-			});
+			// F171: frame_analysis_store is retired — demand is managed automatically by active consumers.
+			// Dead checkbox removed; saved vpv.cfg values remain accepted cleanly without blocking reload.
+			auto* analysisNote = new QLabel(QStringLiteral("Automatic (managed by active consumers; retired key frame_analysis_store ignored)"));
+			analysisNote->setWordWrap(true);
+			form->addRow(QStringLiteral("Frame analysis store"), analysisNote);
 
 			// resync_event (R1 shadow; R3/L1/R4a on): the central resync Indicator. Shadow only detects and
 			// shows; on lets it drive the resets of the timing family, libplacebo's cache and the re-base fade.
@@ -3146,7 +3141,7 @@ namespace Vpv
 				state->RefreshAll();
 			});
 
-			state->refreshers.push_back([entranceOnce, merged, drain, analysis, resync, hdrInference, order, slotsOff,
+			state->refreshers.push_back([entranceOnce, merged, drain, resync, hdrInference, order, slotsOff,
 				analysisLane, cameraLink, cameraAheadFit, faceDetect, section, skelSection, camSection](const std::shared_ptr<State>& state)
 			{
 				const auto get = [&](const char* key) { return state->host.value ? state->host.value(section, QString::fromLatin1(key)).trimmed() : QString(); };
@@ -3180,12 +3175,6 @@ namespace Vpv
 					resync->setCurrentIndex(value == QStringLiteral("on") ? 2 : value == QStringLiteral("shadow") ? 1 : 0);
 					resync->setEnabled(!original);
 					SetGreyReason(resync, origTip);
-				}
-				{
-					const QSignalBlocker blocker(analysis);
-					analysis->setChecked(get("frame_analysis_store").compare(QStringLiteral("on"), Qt::CaseInsensitive) == 0);
-					analysis->setEnabled(!original);
-					SetGreyReason(analysis, origTip);
 				}
 				{
 					const QSignalBlocker blocker(hdrInference);
@@ -5153,7 +5142,13 @@ namespace Vpv
 						*liveFallbacks = hostTop->findChild<QLabel*>(QStringLiteral("config.live.fallbacks"));
 			}
 			const QLabel* live = *liveFallbacks;
-			const QString text = live ? live->text().trimmed() : QString();
+			QString text = live ? live->text().trimmed() : QString();
+			if (text.isEmpty())
+			{
+				std::string shmText;
+				if (Vpv::LiveFallbacksShm::Read(shmText))
+					text = QString::fromUtf8(shmText.c_str()).trimmed();
+			}
 			fallbacks->setText(text.isEmpty() ? QStringLiteral("Fallbacks engaged: (no status from a running VP)") : text);
 		};
 		BindFallbacksTimer(root, fallbacks, mirror, shell);

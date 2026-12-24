@@ -51,6 +51,53 @@ namespace
 	using VpvHostInternal::ResolveVerticalPictureAlignment;
 	using VpvHostInternal::SaveTestShaderCacheOverride;
 	using VpvHostInternal::SteadyClock;
+
+	// F71: Per-renderer thread-safe snapshot of the last accepted vpv.cfg so a
+	// damaged live reload keeps the last good VP-V settings instead of dropping to
+	// Original or leaking a half-read file. Reset on teardown / pathway switch.
+	struct LastAcceptedVpvConfigStore
+	{
+		std::mutex mutex;
+		std::map<const void*, std::shared_ptr<const ConfigFile>> configs;
+	};
+
+	LastAcceptedVpvConfigStore& GetLastAcceptedVpvConfigs()
+	{
+		static LastAcceptedVpvConfigStore store;
+		return store;
+	}
+
+	std::shared_ptr<const ConfigFile> LoadLastAcceptedVpvConfig(const void* key)
+	{
+		if (!key)
+			return std::shared_ptr<const ConfigFile>();
+		auto& store = GetLastAcceptedVpvConfigs();
+		std::lock_guard<std::mutex> guard(store.mutex);
+		const auto it = store.configs.find(key);
+		return it != store.configs.end() ? it->second : std::shared_ptr<const ConfigFile>();
+	}
+
+	void StoreLastAcceptedVpvConfig(const void* key, const std::shared_ptr<const ConfigFile>& cfg)
+	{
+		if (!key || !cfg)
+			return;
+		auto& store = GetLastAcceptedVpvConfigs();
+		std::lock_guard<std::mutex> guard(store.mutex);
+		store.configs[key] = cfg;
+	}
+}
+
+void VpvResetLastAcceptedVpvConfig(const void* rendererKey) noexcept
+{
+	if (!rendererKey)
+		return;
+	try
+	{
+		auto& store = GetLastAcceptedVpvConfigs();
+		std::lock_guard<std::mutex> guard(store.mutex);
+		store.configs.erase(rendererKey);
+	}
+	catch (...) {}
 }
 
 namespace VpvLvrHelpers
@@ -834,11 +881,12 @@ void VpvHostAccess::OnSettingsLoaded(
 		const std::string detail = sidecarErr.empty()
 			? std::string("vpv.cfg: failed to load sidecar configuration")
 			: sidecarErr;
-		ext.pipelineOriginalPathway = true;
+		// F6 (Owner 2026-12-24): damaged vpv.cfg stays in VP-V with VP-V defaults (never drops to Original).
+		ext.pipelineOriginalPathway = false;
 		ext.pipelineSettingsProblems += detail + "; ";
-		// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error fails closed onto Original pathway
+		// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error keeps VP-V defaults and surfaces exact error
 		DebugLog::Log(
-			"vpv.cfg: OnSettingsLoaded rejected sidecar config; failing closed onto Original pathway: %s",
+			"vpv.cfg: OnSettingsLoaded rejected sidecar config; staying in VP-V with defaults: %s",
 			detail.c_str());
 	}
 
@@ -1722,9 +1770,9 @@ void VpvHostAccess::AfterBuild(LibplaceboVideoRenderer& r)
 	{
 		// Pre-seed Original pathway on pipelineSlots before RenderLoop runs PrepareGpuDevice
 		// so immediate post-Build calls (e.g. SetPostStallResetTelemetrySuppressedUntil) honour
-		// [vpv] pipeline_original_pathway: on and fail closed on corrupt vpv.cfg.
+		// [vpv] pipeline_original_pathway: on. F6: corrupt vpv.cfg stays in VP-V with defaults.
 		buildSidecarOk = Vpv::SidecarConfig::LoadEffective(*r.m_buildConfiguration, buildVpvCfg);
-		buildOriginal = !buildSidecarOk || OriginalPathwayForConfig(
+		buildOriginal = buildSidecarOk && OriginalPathwayForConfig(
 			[&buildVpvCfg](const char* section, const char* key, std::string& out) {
 				return buildVpvCfg.TryGetString(section, key, out);
 			});
@@ -2027,12 +2075,15 @@ void VpvHostAccess::OnApplyApplicationState(
 			if (Vpv::SidecarConfig::LoadEffective(*sourceHostConfig, *vpvCfg, &sourceUsedLegacy, &sourceSidecarErr))
 			{
 				effectiveSourceConfig = std::move(vpvCfg);
+				StoreLastAcceptedVpvConfig(&r, effectiveSourceConfig);
 			}
 			else
 			{
 				sourceSidecarFailed = true;
-				// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error fails closed (no VideoProcessor.cfg fallback)
-				DebugLog::Log("vpv.cfg: OnApplyApplicationState rejected sidecar config (fail-closed): %s",
+				// F71/F6: retain last accepted VP-V config (never drop to Original or leak refused file).
+				effectiveSourceConfig = LoadLastAcceptedVpvConfig(&r);
+				// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error retains last good VP-V config (or VP-V defaults)
+				DebugLog::Log("vpv.cfg: OnApplyApplicationState rejected sidecar config (staying in VP-V): %s",
 					sourceSidecarErr.empty() ? "failed to load vpv.cfg" : sourceSidecarErr.c_str());
 			}
 		}
@@ -2051,12 +2102,15 @@ void VpvHostAccess::OnApplyApplicationState(
 				if (Vpv::SidecarConfig::LoadEffective(*candidateConfig, *vpvCfg, &usedLegacy, &candidateSidecarErr))
 				{
 					effectiveCandidateConfig = std::move(vpvCfg);
+					StoreLastAcceptedVpvConfig(&r, effectiveCandidateConfig);
 				}
 				else
 				{
 					candidateSidecarFailed = true;
-					// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error fails closed (no VideoProcessor.cfg fallback)
-					DebugLog::Log("vpv.cfg: OnApplyApplicationState rejected candidate sidecar config (fail-closed): %s",
+					// F71/F6: retain last accepted VP-V config (never drop to Original or leak refused file).
+					effectiveCandidateConfig = LoadLastAcceptedVpvConfig(&r);
+					// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error retains last good VP-V config (or VP-V defaults)
+					DebugLog::Log("vpv.cfg: OnApplyApplicationState rejected candidate sidecar config (staying in VP-V): %s",
 						candidateSidecarErr.empty() ? "failed to load vpv.cfg" : candidateSidecarErr.c_str());
 				}
 			}
@@ -2110,14 +2164,50 @@ void VpvHostAccess::OnApplyApplicationState(
 	{
 		InvalidChoice::ResetSession();
 		RetiredChoice::ResetSession();
-		candidateVpv = RendererSettingsExtension{};
-		candidateVpv.pipelineOriginalPathway = true;
-		candidateBillDebandExplicit = true;
-		hasCandidateBillDebandExplicit = true;
+		// F6/F71 (Owner 2026-12-24): damaged vpv.cfg STAYS IN VP-V. Keep last accepted VP-V
+		// settings if we have them, else VP-V defaults, and run PostLoad so every
+		// restart-fingerprint field matches identically (zero restart loop).
+		bool haveLastGood = false;
+		if (s)
+		{
+			std::lock_guard<std::mutex> lock(s->publishedVpvMutex);
+			if (s->publishedVpvAvailable)
+			{
+				candidateVpv = s->publishedVpvSettings;
+				candidateBillDebandExplicit = s->publishedBillDebandExplicit;
+				haveLastGood = true;
+			}
+		}
+		if (!haveLastGood)
+		{
+			candidateVpv = RendererSettingsExtension{};
+			candidateVpv.pipelineOriginalPathway = false;
+			candidateBillDebandExplicit = true;
+		}
+		candidateVpv.pipelineSettingsProblems.clear();
 		if (!sourceSidecarErr.empty())
 			candidateVpv.pipelineSettingsProblems += sourceSidecarErr + "; ";
 		if (!candidateSidecarErr.empty() && candidateSidecarErr != sourceSidecarErr)
 			candidateVpv.pipelineSettingsProblems += candidateSidecarErr + "; ";
+		{
+			std::string fallbackChroma;
+			bool fallbackPresentEveryVsync = false;
+			if (sourceHostConfig)
+			{
+				RendererConfigView(*sourceHostConfig).TryGetDisplayString("chroma_upscaler", fallbackChroma);
+				RendererConfigView(*sourceHostConfig).TryGetDisplayBool("present_every_vsync", fallbackPresentEveryVsync);
+			}
+			RendererExtension::SettingsLoadContext c;
+			RendererExtension::SettingsOverrides overrides;
+			c.phase = RendererExtension::SettingsPhase::PostLoad;
+			c.config = effectiveSourceConfig ? effectiveSourceConfig.get() : sourceHostConfig.get();
+			c.settings = &candidateVpv;
+			c.flag = fallbackPresentEveryVsync;
+			c.other = fallbackChroma.empty() ? nullptr : &fallbackChroma;
+			c.result = &overrides;
+			RendererExtension::SettingsLoad(c);
+		}
+		hasCandidateBillDebandExplicit = true;
 		hasExplicitPathway = true;
 	}
 	else if (hasVideoState && hadStaging)
@@ -2406,21 +2496,20 @@ void VpvHostAccess::OnApplyApplicationState(
 		sourceKind.clear();
 	if (sourceKind.empty())
 		sourceKind = activeRuleVars.source;
-	const bool projectorRuns = !unattachedLocked && !sourceSidecarFailed && (!hasExplicitPathway ||
+	const bool projectorRuns = !unattachedLocked && (!hasExplicitPathway ||
 		OutputSegments::BuildPipelineSlotsPlan(candidateVpv).next.Runs(
 			PipelineSlots::Id::DriveProjectorControl));
 	const std::shared_ptr<const ConfigFile> effectiveDriveSnapshot =
 		(!unattachedLocked && snapshot.configuration)
-			? (sourceSidecarFailed ? snapshot.configuration : effectiveSourceConfig)
+			? effectiveSourceConfig
 			: std::shared_ptr<const ConfigFile>();
 	const std::shared_ptr<const ConfigFile> effectiveDriveCandidate =
 		unattachedLocked
 			? std::shared_ptr<const ConfigFile>()
 			: (candidateConfig
-				? (candidateSidecarFailed ? candidateConfig : effectiveCandidateConfig)
-				: (sourceSidecarFailed ? sourceHostConfig : effectiveSourceConfig));
+				? effectiveCandidateConfig
+				: effectiveSourceConfig);
 	const bool nextLowLatencyQueue = !unattachedLocked &&
-		!sourceSidecarFailed &&
 		!candidateVpv.pipelineOriginalPathway &&
 		Vpv::ProfileQueueAdvice::ForSnapshot(snapshot, &activeRuleVars, nullptr, false, effectiveRuleLookup).queue.lowLatencyPath;
 
@@ -2432,13 +2521,12 @@ void VpvHostAccess::OnApplyApplicationState(
 		}
 		if (!unattachedLocked && (hasExplicitPathway || sourceSidecarFailed || candidateSidecarFailed))
 		{
-			Vpv::RunningPathway::Store(
-				sourceSidecarFailed || candidateSidecarFailed || candidateVpv.pipelineOriginalPathway);
+			Vpv::RunningPathway::Store(candidateVpv.pipelineOriginalPathway);
 		}
 		// Retires A3-R4 cleanly: Dynamic Drive learns every accepted snapshot (including Original
 		// to close the port, and build-in-progress / no-renderer cases). Pass effective sidecar
-		// vpv.cfg (never stale VideoProcessor.cfg once vpv.cfg exists; fail-closed on sidecar error).
-		const bool acceptedVpvDrive = !unattachedLocked && !sourceSidecarFailed && !candidateSidecarFailed && !candidateVpv.pipelineOriginalPathway;
+		// vpv.cfg (never stale VideoProcessor.cfg once vpv.cfg exists; F6/F71 keeps last accepted on error).
+		const bool acceptedVpvDrive = !unattachedLocked && !candidateVpv.pipelineOriginalPathway && (effectiveDriveCandidate || effectiveDriveSnapshot);
 		{
 			std::lock_guard<std::mutex> stateGuard(r.m_stateMutex);
 			const bool implReadyNow = s != nullptr && r.m_implInitialized.load(std::memory_order_acquire);
@@ -2470,8 +2558,7 @@ void VpvHostAccess::OnApplyApplicationState(
 		std::lock_guard<std::mutex> lock(rs.m_deferredRestartMutex);
 		rs.m_deferredRestart.valid = true;
 		rs.m_deferredRestart.hasExplicitPathway = hasExplicitPathway || sourceSidecarFailed || candidateSidecarFailed;
-		rs.m_deferredRestart.candidateOriginalPathway =
-			sourceSidecarFailed || candidateSidecarFailed || candidateVpv.pipelineOriginalPathway;
+		rs.m_deferredRestart.candidateOriginalPathway = candidateVpv.pipelineOriginalPathway;
 		rs.m_deferredRestart.projectorRuns = projectorRuns;
 		rs.m_deferredRestart.lowLatencyQueue = nextLowLatencyQueue;
 		rs.m_deferredRestart.effectiveDriveCandidate = effectiveDriveCandidate;

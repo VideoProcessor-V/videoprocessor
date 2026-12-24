@@ -314,6 +314,19 @@ void VpvHostAccess::ImplState::ReportRenderErrors()
     if (customHooks.MarkRuntimeFailures(hookErrors.disabled_hooks,
         hookErrors.num_disabled_hooks))
         PublishCustomShaderStatus();
+    auto markChainRuntimeFailure = [&](CustomHookChain::Chain& chain, const char* fallbackId, const char* label)
+    {
+        if (!chain.MarkRuntimeFailures(hookErrors.disabled_hooks, hookErrors.num_disabled_hooks))
+            return;
+        const std::vector<std::string> failed = chain.LoadFailures();
+        std::string reason = std::string(label) + " disabled by libplacebo at runtime";
+        if (!failed.empty())
+            reason += ": " + failed.front();
+        EngageFallback(fallbackId, reason);
+    };
+    markChainRuntimeFailure(sdrToneShape, "SDR tone shape", "SDR tone shape hook");
+    markChainRuntimeFailure(dvStage.TrimsHook(), "Dolby Vision trims", "Dolby Vision trims hook");
+    markChainRuntimeFailure(dvStage.AppearanceHook(), "Colour appearance", "Colour appearance hook");
     dynamicDrive.OnHookErrors(hookErrors.disabled_hooks, hookErrors.num_disabled_hooks);
     extendedRange.NoteDisabledHooks(hookErrors.disabled_hooks, hookErrors.num_disabled_hooks);
     // GEM-025(a): the occlusion mask hook disabled by libplacebo is latched (OutputFinishSegment) and reported visibly.
@@ -337,6 +350,13 @@ void VpvHostAccess::ImplState::ReportRenderErrors()
         SyncFallback(calibrationHost.SlopeFallbackDecision());
     }
     PassTimers::Inbox::Motion().DrainInto(passTimerHook.acc);
+    passTimerHook.CpuMark("render_cpu_recording", PassTimers::Kind::CpuWork);
+    passTimerHook.CpuEnd();
+    {
+        const std::string readout = passTimerHook.DueReadout(PassTimerHook::Hook::NowMs() * 0.001);
+        if (!readout.empty())
+            DebugLog::Log("Pass timers (CPU recording vs GPU; log-only, not overload input):\n%s", readout.c_str());
+    }
 }
 
 static void TraceFrameHookList(const void* renderer, const pl_render_params& frameParams,
@@ -784,6 +804,11 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             target.lut_type = curLutType;
         }
     }
+    else if (!h.pipelineSlots.OriginalPathway() && !h.displayLutParsed &&
+             h.displayLutStatus == "Rejected: render error")
+    {
+        h.SyncFallback(h.calibrationHost.LutDropped(h.displayLutPath));
+    }
     // S2 (output colour + drive): the blocks below decide; outputColour.Collect adds the hooks.
     OutputSegments::ColourFrame colourFrame;
     int sdrToneShapeState = 0;
@@ -856,7 +881,10 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     }
     auto logSdrToneShape = [&](int state, const std::string& grainFb = std::string())
     {
-        h.SyncFallback(SdrToneShape::StateFallback(state, grainFb));
+        const bool keepRuntimeFailure = (state == 3) && !h.sdrToneShape.LoadFailures().empty() &&
+            h.fallbacks.Engaged("SDR tone shape");
+        if (!keepRuntimeFailure)
+            h.SyncFallback(SdrToneShape::StateFallback(state, grainFb));
         if (state != h.sdrToneShapeLogged)
         {
             h.sdrToneShapeLogged = state;

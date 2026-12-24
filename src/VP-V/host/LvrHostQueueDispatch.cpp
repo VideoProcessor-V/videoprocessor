@@ -39,6 +39,43 @@ namespace
 	using VpvHostInternal::SteadyClock;
 
 	thread_local bool g_resolvingQueueTarget = false;
+
+	struct HookFaultState
+	{
+		std::atomic<uint64_t> count{ 0 };
+		std::atomic<bool> fallbackRaised{ false };
+	};
+
+	void RecordHookFaultNoAlloc(
+		HookFaultState& st,
+		const char* hookName,
+		const char* fallbackId,
+		const char* fallbackReason,
+		const char* what,
+		VpvHostAccess::ImplState* impl) noexcept
+	{
+		const uint64_t n = st.count.fetch_add(1u, std::memory_order_relaxed) + 1u;
+		if (n == 1u)
+		{
+			try
+			{
+				DebugLog::Log("VP-V hook %s caught exception (count=1; further faults counted): %s",
+					hookName, what ? what : "unknown");
+			}
+			catch (...) {}
+		}
+		if (n >= 2u && impl && !st.fallbackRaised.exchange(true, std::memory_order_acq_rel))
+		{
+			try
+			{
+				impl->EngageFallback(fallbackId, fallbackReason);
+			}
+			catch (...)
+			{
+				st.fallbackRaised.store(false, std::memory_order_release);
+			}
+		}
+	}
 }
 
 namespace VpvHostInternal
@@ -67,6 +104,9 @@ void VpvHostAccess::OnFrameDequeued(
 	uint64_t sourceSequence,
 	uint64_t frameGeneration)
 {
+	static HookFaultState s_onFrameDequeuedFault;
+	try
+	{
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
 		return;
@@ -653,6 +693,23 @@ void VpvHostAccess::OnFrameDequeued(
 			rs.m_queueFlight.dequeuedMeasuredRateHz = r.m_measuredFrameRate.load(std::memory_order_relaxed);
 		}
 	}
+	}
+	catch (const std::exception& e)
+	{
+		ImplState* impl = nullptr;
+		if (RendererState* rsErr = VpvHostStore::FindRenderer(&r))
+			impl = rsErr->FindImpl();
+		RecordHookFaultNoAlloc(s_onFrameDequeuedFault, "OnFrameDequeued",
+			"host hook fault", "OnFrameDequeued repeated exception; skipping hook work", e.what(), impl);
+	}
+	catch (...)
+	{
+		ImplState* impl = nullptr;
+		if (RendererState* rsErr = VpvHostStore::FindRenderer(&r))
+			impl = rsErr->FindImpl();
+		RecordHookFaultNoAlloc(s_onFrameDequeuedFault, "OnFrameDequeued",
+			"host hook fault", "OnFrameDequeued repeated exception; skipping hook work", "unknown", impl);
+	}
 }
 
 // VPV-GATED
@@ -951,6 +1008,9 @@ bool VpvHostAccess::VpSchedulesRefreshes(LibplaceboVideoRenderer& r)
 // VPV-GATED
 bool VpvHostAccess::TryPresentCalibrationPattern(LibplaceboVideoRenderer& r)
 {
+	static HookFaultState s_tryPresentCalFault;
+	try
+	{
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
 		return false;
@@ -968,6 +1028,25 @@ bool VpvHostAccess::TryPresentCalibrationPattern(LibplaceboVideoRenderer& r)
 		{ r.m_queueMutex, r.m_stopRequested, r.m_queueChanged, s->renderMutex,
 		  [s]() { return s->PresentCalibrationPattern(); } });
 	return takeOver != CalibrationLutHost::TakeOver::NotTaking;
+	}
+	catch (const std::exception& e)
+	{
+		ImplState* impl = nullptr;
+		if (RendererState* rsErr = VpvHostStore::FindRenderer(&r))
+			impl = rsErr->FindImpl();
+		RecordHookFaultNoAlloc(s_tryPresentCalFault, "TryPresentCalibrationPattern",
+			"host hook fault", "TryPresentCalibrationPattern repeated exception; skipping pattern", e.what(), impl);
+		return false;
+	}
+	catch (...)
+	{
+		ImplState* impl = nullptr;
+		if (RendererState* rsErr = VpvHostStore::FindRenderer(&r))
+			impl = rsErr->FindImpl();
+		RecordHookFaultNoAlloc(s_tryPresentCalFault, "TryPresentCalibrationPattern",
+			"host hook fault", "TryPresentCalibrationPattern repeated exception; skipping pattern", "unknown", impl);
+		return false;
+	}
 }
 
 // VPV-GATED
@@ -977,6 +1056,9 @@ bool VpvHostAccess::WaitForDequeueLocked(
 	bool alreadyReady,
 	bool wakeOnCalibrationPattern)
 {
+	static HookFaultState s_waitDequeueFault;
+	try
+	{
 	const bool originalPathway = OriginalPathwayOf(r);
 	// Bill's own wait statements follow this call at both sites (the Original pathway runs exactly those).
 	// A false return on the VP-V pathway leaves m_stopRequested || CanDequeueLocked() true under the same lock
@@ -1116,6 +1198,35 @@ bool VpvHostAccess::WaitForDequeueLocked(
 	rs.m_queueFlight.dequeuedMeasuredRateHz = r.m_measuredFrameRate.load(std::memory_order_relaxed);
 	rs.m_queueFlight.DisarmPostRenderBacklogCheckLocked();
 	return false;
+	}
+	catch (const std::exception& e)
+	{
+		// F63 contract: caller expects m_queueMutex held on return and false so Bill executes
+		// m_queueChanged.wait(lock, ...) instead of spinning in a busy loop.
+		if (!lock.owns_lock())
+		{
+			try { lock.lock(); } catch (...) {}
+		}
+		ImplState* impl = nullptr;
+		if (RendererState* rsErr = VpvHostStore::FindRenderer(&r))
+			impl = rsErr->FindImpl();
+		RecordHookFaultNoAlloc(s_waitDequeueFault, "WaitForDequeueLocked",
+			"host hook fault", "WaitForDequeueLocked repeated exception; falling back to Bill wait", e.what(), impl);
+		return false;
+	}
+	catch (...)
+	{
+		if (!lock.owns_lock())
+		{
+			try { lock.lock(); } catch (...) {}
+		}
+		ImplState* impl = nullptr;
+		if (RendererState* rsErr = VpvHostStore::FindRenderer(&r))
+			impl = rsErr->FindImpl();
+		RecordHookFaultNoAlloc(s_waitDequeueFault, "WaitForDequeueLocked",
+			"host hook fault", "WaitForDequeueLocked repeated exception; falling back to Bill wait", "unknown", impl);
+		return false;
+	}
 }
 
 // VPV-GATED

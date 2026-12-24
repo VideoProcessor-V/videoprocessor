@@ -58,6 +58,8 @@
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/host/LvrHostInternal.h>
 
+#include <atomic>
+#include <cstdint>
 #include <exception>
 
 namespace
@@ -72,10 +74,31 @@ namespace
 		}
 		catch (...) {}
 	}
+
+	void RecordGpuReleasedFaultNoAlloc(const char* what, VpvHostAccess::ImplState* impl) noexcept
+	{
+		static std::atomic<uint64_t> s_count{ 0 };
+		static std::atomic<bool> s_fallbackRaised{ false };
+		const uint64_t n = s_count.fetch_add(1u, std::memory_order_relaxed) + 1u;
+		if (n == 1u)
+			LogTeardownException("OnGpuReleased", what);
+		if (n >= 2u && impl && !s_fallbackRaised.exchange(true, std::memory_order_acq_rel))
+		{
+			try
+			{
+				impl->EngageFallback("host hook fault", "OnGpuReleased repeated exception during teardown");
+			}
+			catch (...)
+			{
+				s_fallbackRaised.store(false, std::memory_order_release);
+			}
+		}
+	}
 }
 
 void VpvDrainEarlyUploadWorker(const VpvHostAccess::ImplState* target) noexcept;
 void VpvClearAnalysisCaches(const VpvHostAccess::ImplState* host) noexcept;
+void VpvResetLastAcceptedVpvConfig(const void* rendererKey) noexcept;
 #include <VP-V/modules/control/diagnostics/ActivityToastGpu.h>
 #include <VP-V/modules/motion/consumers/TimelinePlanner.h>
 #include <VP-V/modules/motion/estimation/DitherVectorSource.h>
@@ -238,6 +261,8 @@ namespace VpvHostTeardown
 				ImplState* const s = ctx.impl;
 				if (!s)
 					return;
+				if (s->ownerRenderer)
+					VpvResetLastAcceptedVpvConfig(s->ownerRenderer);
 				s->hasDequeuedTimingTimestamp.store(false, std::memory_order_release);
 				s->vpvExitLatencyMs.store(-1.0, std::memory_order_release);
 				if (s->ownerRenderer)
@@ -619,16 +644,29 @@ namespace VpvHostTeardown
 // or Destructor thread (after BeforeRendererDestroying joins all worker threads).
 void VpvHostAccess::OnGpuReleased(void* h)
 {
-	const std::shared_ptr<ImplState> sHold = VpvHostStore::FindImplShared(h);
-	ImplState* const s = sHold.get();
-	if (!s)
-		return;
-	VpvHostTeardown::TeardownContext ctx;
-	ctx.reason = VpvHostTeardown::TeardownReason::GpuReleased;
-	ctx.billImpl = h;
-	ctx.impl = s;
-	ctx.renderer = s->ownerRenderer;
-	VpvHostTeardown::TeardownAll(ctx);
+	std::shared_ptr<ImplState> sHold;
+	ImplState* s = nullptr;
+	try
+	{
+		sHold = VpvHostStore::FindImplShared(h);
+		s = sHold.get();
+		if (!s)
+			return;
+		VpvHostTeardown::TeardownContext ctx;
+		ctx.reason = VpvHostTeardown::TeardownReason::GpuReleased;
+		ctx.billImpl = h;
+		ctx.impl = s;
+		ctx.renderer = s->ownerRenderer;
+		VpvHostTeardown::TeardownAll(ctx);
+	}
+	catch (const std::exception& e)
+	{
+		RecordGpuReleasedFaultNoAlloc(e.what(), s);
+	}
+	catch (...)
+	{
+		RecordGpuReleasedFaultNoAlloc("unknown", s);
+	}
 }
 
 // Thread affinity: UI / Config / Stop thread (non-blocking WithImplLocked).
@@ -678,6 +716,7 @@ void VpvHostAccess::BeforeRendererDestroying(LibplaceboVideoRenderer& r) noexcep
 {
 	try
 	{
+		VpvResetLastAcceptedVpvConfig(&r);
 		VpvHostTeardown::TeardownContext ctx;
 		ctx.reason = VpvHostTeardown::TeardownReason::RendererDestroying;
 		ctx.billImpl = RendererState::BillImplPtr(r);

@@ -104,12 +104,61 @@ namespace StateReport
 				c == '}' || c == '=' || c == '*' || c == '?';
 		}
 
-		// The end of an absolute path starting at `start`: directories may
-		// contain spaces; the last component ends at the first space.
+		bool IsRelativePathStart(const std::string& text, size_t index)
+		{
+			if (index > 0)
+			{
+				const char prev = text[index - 1];
+				if (std::isalnum(static_cast<unsigned char>(prev)) || prev == '_' || prev == '.' ||
+					prev == '\\' || prev == '/')
+					return false;
+			}
+			if (index + 2 < text.size() && text[index] == '.' &&
+				(text[index + 1] == '\\' || text[index + 1] == '/'))
+				return true;
+			if (index + 3 < text.size() && text[index] == '.' && text[index + 1] == '.' &&
+				(text[index + 2] == '\\' || text[index + 2] == '/'))
+				return true;
+			return false;
+		}
+
+		// End offset of a `.ext` (1..5 alnum chars with at least one letter) ending at a word/path boundary, or 0.
+		size_t ExtensionBoundaryEnd(const std::string& text, size_t dotPos, size_t limit)
+		{
+			if (dotPos >= limit || text[dotPos] != '.')
+				return 0;
+			size_t p = dotPos + 1;
+			while (p < limit && std::isalnum(static_cast<unsigned char>(text[p])) && (p - dotPos - 1) <= 5)
+				++p;
+			const size_t extLen = p - dotPos - 1;
+			if (extLen == 0 || extLen > 5)
+				return 0;
+			bool hasAlpha = false;
+			for (size_t i = dotPos + 1; i < p; ++i)
+				if (std::isalpha(static_cast<unsigned char>(text[i]))) { hasAlpha = true; break; }
+			if (!hasAlpha)
+				return 0;
+			if (p == limit)
+				return p;
+			const char next = text[p];
+			if (next == ' ' || IsPathDelimiter(next))
+				return p;
+			if ((next == '.' || next == ':') && (p + 1 == limit || text[p + 1] == ' ' || IsPathDelimiter(text[p + 1])))
+				return p;
+			return 0;
+		}
+
+		// The end of an absolute or relative path starting at `start`: directories and
+		// filenames may contain spaces; when the final component ends with a file extension,
+		// stop right after that extension so following prose is preserved. Otherwise stop at
+		// the first space in the final component so multi-token log lines are not eaten.
 		size_t PathEnd(const std::string& text, size_t start)
 		{
 			const size_t uncPrefix = UncPrefixLength(text, start);
-			const size_t bodyStart = uncPrefix > 0 ? start + uncPrefix : start + 2;
+			const size_t bodyStart = uncPrefix > 0 ? start + uncPrefix
+				: (start + 2 < text.size() && text[start + 1] == ':') ? start + 2
+				: (text[start] == '.' && start + 1 < text.size() && text[start + 1] == '.') ? start + 2
+				: start + 1;
 			size_t lastSeparator = bodyStart;
 			size_t index = bodyStart;
 			for (; index < text.size(); ++index)
@@ -118,10 +167,19 @@ namespace StateReport
 				if (IsPathDelimiter(c) && !(c == '?' && index == bodyStart))
 					break;
 				if (index > bodyStart && text[index - 1] == ' ' &&
-					(IsDriveStart(text, index) || IsUncStart(text, index)))
+					(IsDriveStart(text, index) || IsUncStart(text, index) || IsRelativePathStart(text, index)))
 					break;
 				if (c == '\\' || c == '/')
 					lastSeparator = index;
+			}
+			for (size_t pos = lastSeparator + 1; pos < index; ++pos)
+			{
+				if (text[pos] == '.' && pos > lastSeparator + 1)
+				{
+					const size_t extEnd = ExtensionBoundaryEnd(text, pos, index);
+					if (extEnd > 0)
+						return extEnd;
+				}
 			}
 			size_t end = lastSeparator + 1;
 			while (end < text.size() && end < index && text[end] != ' ')
@@ -139,7 +197,7 @@ namespace StateReport
 			size_t index = 0;
 			while (index < text.size())
 			{
-				if (IsDriveStart(text, index) || IsUncStart(text, index))
+				if (IsDriveStart(text, index) || IsUncStart(text, index) || IsRelativePathStart(text, index))
 				{
 					const size_t end = PathEnd(text, index);
 					const std::string path = text.substr(index, end - index);

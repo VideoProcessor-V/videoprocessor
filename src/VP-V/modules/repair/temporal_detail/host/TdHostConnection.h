@@ -395,6 +395,12 @@ namespace TdV2
 		int lastMainOutPlanes_ = 0;
 		bool omitChromaArenaForTest_ = false;
 		bool vramShedFallbackEngaged_ = false;
+		bool lastPassRanWithCamCheck_ = false;
+		bool lastPassPrevCamValid_ = false;
+		bool lastPassNextCamValid_ = false;
+		bool lastPassWantedNextCam_ = false;
+		bool lastChromaPrevCamValid_ = false;
+		bool lastChromaNextCamValid_ = false;
 		std::unique_ptr<LiveGpuRuntime> gpu_;
 		std::unique_ptr<LiveGpuRuntime> retiredGpu_;
 		void PublishStatus();

@@ -117,7 +117,7 @@ namespace FallbackPlainText
 			{ "skeleton_gpu_device", "Graphics device sharing for background analysis is unavailable" },
 			{ "skeleton_gpu_shadow", "Background analysis comparison mode was paused" },
 			{ "skeleton_gpu_live", "Live background graphics analysis fell back to on-demand work" },
-			{ "skeleton_gpu_gap", "Graphics idle-gap scheduling is paused; work runs on demand" },
+			{ "skeleton_gpu_gap", "Background graphics analysis is running in idle gaps ahead of display" },
 			{ "skeleton_gpu_gap_off", "Graphics idle-gap scheduling is switched off" },
 			{ "skeleton_gpu_shed", "Optional background graphics work was shed to prevent frame drops" },
 			{ "skeleton_gpu_memory", "Graphics memory is tight; optional background analysis was paused" },
@@ -128,9 +128,9 @@ namespace FallbackPlainText
 			{ "skeleton_history", "Shared frame history is temporarily unavailable after a reset" },
 			{ "skeleton_queue", "Analysis queue tracking fell back to single-frame mode" },
 			{ "skeleton_queue_starve", "Playback queue ran low; optional look-ahead analysis was paused" },
-			{ "skeleton_regulator", "Load regulator reduced optional processing to keep playback smooth" },
+			{ "skeleton_regulator", "Load regulator is in observe-only mode (frame timing logged, nothing reduced)" },
 			{ "skeleton_settings", "An invalid pipeline analysis setting was ignored; using safe default" },
-			{ "skeleton_vram_known", "Graphics memory budget could not be queried; using conservative limits" },
+			{ "skeleton_vram_known", "Some features have not yet reported their graphics memory use to the budget" },
 			{ "skeleton_vram_users", "Shared graphics memory accounting fell back to per-step limits" },
 			{ "motion.pair_global_unavailable", "Whole-frame motion could not be measured for this frame, so motion estimation was skipped" },
 			{ "motion.u7_scene", "Scene-change guidance is temporarily unavailable, so motion estimation uses its own continuity checks" },
@@ -294,6 +294,7 @@ namespace FallbackPlainText
 			{ "camera.ahead.no_target", "Ahead camera-motion fitting has no active shared lane target to publish into" },
 			{ "camera.smoothed.causal", "Camera-motion smoothing fell back to causal past-only frames" },
 			{ "skeleton_fault", "A shared analysis module callback hit an error and was contained" },
+			{ "host hook fault", "A background processing hook hit an error and was skipped safely" },
 			{ "hub", "An extension module callback hit an error and was contained by the hub" },
 		};
 		for (const Entry& e : table)

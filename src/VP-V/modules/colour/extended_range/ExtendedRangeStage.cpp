@@ -140,7 +140,30 @@ namespace ExtendedRangeStage
 			scannedLutSignature = 0;
 		}
 		decision = extended;
-		PublishStatus(frame.preserve);
+		// F53: only HDR/DV to SDR (HdrSource && !outputHdr) should be labelled as "not kept in this build (HDR/DV to SDR)".
+		// Handle it before PublishStatus so SDR->HDR (HdrOutput) and HDR passthrough-off never get mislabelled and shown is written once.
+		if (frame.preserve && slotRuns && decision.reason == ExtendedRange::Reason::HdrSource &&
+			!pl_color_transfer_is_hdr(targetColor.transfer))
+		{
+			const FallbackCatalog::BtbWtwClip clipKind = BtbWtwClipKind(decision, mixClipsBtb);
+			std::string line = std::string("not kept in this build (HDR/DV to SDR): ") +
+				(hasDescribedDecision ? cachedDescription : ExtendedRange::Describe(decision));
+			statusPublishedValid = true;
+			publishedPreserve = frame.preserve;
+			publishedSlotRuns = slotRuns;
+			publishedClip = clipKind;
+			publishedReason = decision.reason;
+			if (line != published)
+			{
+				published = std::move(line);
+				std::lock_guard<std::mutex> guard(shownMutex);
+				shown = published;
+			}
+		}
+		else
+		{
+			PublishStatus(frame.preserve);
+		}
 		return relabelled;
 	}
 

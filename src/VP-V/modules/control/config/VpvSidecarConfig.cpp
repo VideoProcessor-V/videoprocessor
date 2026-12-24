@@ -543,8 +543,43 @@ namespace Vpv
 				}
 				if (!loaded.GetWarnings().empty())
 				{
-					const std::string msg = "vpv.cfg: parse warning in '" + vpvPath + "': " +
-						loaded.GetWarnings().front();
+					std::string detail = loaded.GetWarnings().front();
+					// F6: include the exact bad line text when ConfigFile reported "Line N: ...".
+					if (detail.compare(0, 5, "Line ") == 0)
+					{
+						size_t colon = detail.find(':');
+						if (colon != std::string::npos && colon > 5)
+						{
+							size_t badLineNo = 0;
+							bool okNum = true;
+							for (size_t i = 5; i < colon; ++i)
+							{
+								const unsigned char ch = static_cast<unsigned char>(detail[i]);
+								if (ch < '0' || ch > '9') { okNum = false; break; }
+								badLineNo = badLineNo * 10u + static_cast<size_t>(ch - '0');
+							}
+							if (okNum && badLineNo > 0)
+							{
+								std::string rawBytes;
+								if (ReadConfigRawBytesW(existsNarrow ? DecodeUtf8OrAcpPathToWide(vpvPath) : vpvPathW, rawBytes))
+								{
+									std::istringstream iss(rawBytes);
+									std::string fileLine;
+									for (size_t ln = 1; ln <= badLineNo && std::getline(iss, fileLine); ++ln)
+									{
+										if (ln == badLineNo)
+										{
+											while (!fileLine.empty() && (fileLine.back() == '\r' || fileLine.back() == '\n'))
+												fileLine.pop_back();
+											if (!fileLine.empty())
+												detail += " [text: " + fileLine + "]";
+										}
+									}
+								}
+							}
+						}
+					}
+					const std::string msg = "vpv.cfg: parse warning in '" + vpvPath + "': " + detail;
 					LogSidecarNotice(msg);
 					if (errorOut)
 						*errorOut = msg;

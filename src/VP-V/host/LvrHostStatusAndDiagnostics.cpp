@@ -197,9 +197,38 @@ void VpvHostAccess::AppendActiveCustomShaders(
 	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get());
 	if (!s)
 		return;
-	std::lock_guard<std::mutex> guard(s->shaderStatusMutex);
-	for (const std::string& custom : s->activeCustomShaders)
-		shaders.push_back(CString(custom.c_str()));
+	{
+		std::lock_guard<std::mutex> guard(s->shaderStatusMutex);
+		for (const std::string& custom : s->activeCustomShaders)
+			shaders.push_back(CString(custom.c_str()));
+	}
+	std::string rebaseLine;
+	if (s->rebaseP0Status.Text(rebaseLine) && !rebaseLine.empty())
+		shaders.push_back(CString(("Re-base: " + rebaseLine).c_str()));
+	{
+		std::lock_guard<std::mutex> guard(s->dejudderStatusMutex);
+		if (!s->dejudderStatus.empty())
+			shaders.push_back(CString(("Motion: " + s->dejudderStatus).c_str()));
+	}
+	const std::string tdStatus = s->tdHost.StatusShown();
+	if (!tdStatus.empty())
+		shaders.push_back(CString(("TD: " + tdStatus).c_str()));
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	const int delayBudgetMs = rs ? rs->m_queueDelayBudgetMs.load(std::memory_order_relaxed) : 0;
+	if (delayBudgetMs > 0)
+	{
+		CStringA delayLine;
+		delayLine.Format("Delay: %d ms", delayBudgetMs);
+		shaders.push_back(CString(delayLine));
+	}
+	const std::vector<FallbackStatus::Entry> activeFallbacks = s->fallbacks.Entries();
+	for (const FallbackStatus::Entry& entry : activeFallbacks)
+	{
+		std::string line = "FB: " + entry.id;
+		if (!entry.reason.empty())
+			line += " (" + entry.reason + ")";
+		shaders.push_back(CString(line.c_str()));
+	}
 }
 
 void VpvHostAccess::AppendPresentationTimingStatus(

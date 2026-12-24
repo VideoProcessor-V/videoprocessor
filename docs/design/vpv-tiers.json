@@ -412,7 +412,7 @@
         },
         {
           "key": "temporal_detail",
-          "label": "Temporal detail (read path wired (shadow); picture pass not connected yet)",
+          "label": "Temporal detail (read path and picture pass connected)",
           "values": [
             "off",
             "shadow",
@@ -431,7 +431,7 @@
         },
         {
           "key": "grain_separation",
-          "label": "Temporal grain separation (8+4)",
+          "label": "Temporal grain separation (single-frame law)",
           "values": [
             "off",
             "auto",
@@ -1217,7 +1217,7 @@
     },
     {
       "key": "grain_separation",
-      "label": "Temporal grain separation (8+4)",
+      "label": "Temporal grain separation (single-frame law)",
       "unit": "repair",
       "cost_ms": null,
       "measured": false,

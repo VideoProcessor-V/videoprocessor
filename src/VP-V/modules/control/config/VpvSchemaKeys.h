@@ -378,9 +378,9 @@ namespace ProfileSchemaHooks
 			// Pipeline skeleton (design freeze 2026-10-24): the Original pathway baseline (ADR-0019),
 			// the module order (ADR-0021; slot names, validated by the renderer's registry, an invalid
 			// order never runs), slot-level switches and where the calibration LUT runs (R1).
+			if (RetiredSettings::FindVpvKey(key)) return Verdict::Valid;                       // retired keys accept any value without blocking reload (F108/F171)
 			if (key == "pipeline_original_pathway") return V(IsChoice(value, { "on", "off" }));
 			if (key == "pipeline_entrance_once") return V(IsChoice(value, { "on", "off" }));   // B3 (ADR-0024)
-			if (key == "frame_analysis_store") return V(IsChoice(value, { "on", "off" }));     // WP-23
 			if (key == "resync_event") return V(IsChoice(value, { "off", "shadow", "on" }));   // R1 shadow; R3/L1/R4a on
 			if (key == "entrance_gpu_drain") return V(IsChoice(value, { "off", "flush", "finish" }));   // expert workaround
 			if (key == "dither_need") return V(IsChoice(value, { "off", "auto" }));   // output.dither per-block extra amplitude

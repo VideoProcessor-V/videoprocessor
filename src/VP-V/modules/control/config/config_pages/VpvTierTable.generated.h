@@ -203,9 +203,9 @@ namespace Vpv
                 u.toggles.push_back({ "detail_pulse_fast", "Detail pulse: fast path", { "on", "off" }, "repair.texture_restore" });
                 u.toggles.push_back({ "low_bitrate_handling", "Deband reacts to compression", { "auto", "off", "on" }, "repair.deband" });
                 u.toggles.push_back({ "cut_soft_reset", "Soft reset on a near-cut (high bar)", { "on", "off" }, "repair.texture_restore" });
-                u.toggles.push_back({ "temporal_detail", "Temporal detail (read path wired (shadow); picture pass not connected yet)", { "off", "shadow", "on" }, "repair.temporal_detail" });
+                u.toggles.push_back({ "temporal_detail", "Temporal detail (read path and picture pass connected)", { "off", "shadow", "on" }, "repair.temporal_detail" });
                 u.toggles.push_back({ "td_lookahead_frames", "Temporal detail: look-ahead depth", { "4", "6" }, "repair.temporal_detail" });
-                u.toggles.push_back({ "grain_separation", "Temporal grain separation (8+4)", { "off", "auto", "full", "lean", "minimal" }, "repair.texture_restore" });
+                u.toggles.push_back({ "grain_separation", "Temporal grain separation (single-frame law)", { "off", "auto", "full", "lean", "minimal" }, "repair.texture_restore" });
                 u.toggles.push_back({ "grain_sep_repeat_gate", "Grain separation: repeat-frame filter", { "auto", "off" }, "repair.texture_restore" });
                 u.toggles.push_back({ "td_limit_kappa", "Temporal detail: output limit strictness (kappa)", { "1.0", "1.5", "2.0", "2.5", "3.0" }, "repair.temporal_detail" });
                 u.toggles.push_back({ "td_mode", "Temporal detail: 8x8 residual mode (inactive when transform unknown)", { "cell", "strict" }, "repair.temporal_detail" });
@@ -330,7 +330,7 @@ namespace Vpv
             t.featureCosts.push_back({ "texture_restore", "Texture restore", "repair", 1.88, true, "off", "docs/design/core-pathways.md:95 (CL2 4K30 A texture_restore 1.88 ms)" });
             t.featureCosts.push_back({ "detail_pulse_stabilise", "Detail pulse stabilise", "repair", -1.0, false, "off", nullptr });
             t.featureCosts.push_back({ "temporal_detail", "Temporal detail", "repair", -1.0, false, "off", nullptr });
-            t.featureCosts.push_back({ "grain_separation", "Temporal grain separation (8+4)", "repair", -1.0, false, "off", nullptr });
+            t.featureCosts.push_back({ "grain_separation", "Temporal grain separation (single-frame law)", "repair", -1.0, false, "off", nullptr });
             t.featureCosts.push_back({ "source_resolution", "Source-resolution re-base", "scaling", 3.50, true, "native", "docs/audit/laptop-4k30-budget-2026-10-17.md:26 (Re-base 2:1 3.5 ms at 4K)" });
             t.featureCosts.push_back({ "adaptive_downscale", "Grain-aware downscale", "scaling", 2.40, true, "off", "docs/audit/laptop-4k30-budget-2026-10-17.md:29 (Adaptive downscale polar vs separable +2.4 ms at 4K)" });
             t.featureCosts.push_back({ "adaptive_upscale", "Grain-aware upscale", "scaling", -1.0, false, "off", nullptr });

@@ -123,6 +123,17 @@ namespace TdV2
 		st.lateStreak = horizonDecision_.lateStreak;
 		st.standIns = &standIns_;
 		status_ = FormatTdCtrlIStatus(st) + productStatusTail_;
+		if (lastPassRanWithCamCheck_)
+		{
+			if (!lastPassPrevCamValid_)
+				status_ += " | TD speed protection: inactive (camera homography absent/invalid)";
+			else if (lastPassWantedNextCam_ && !lastPassNextCamValid_)
+				status_ += " | TD speed protection: backward-only camera (next camera homography absent/invalid)";
+			else if (!lastChromaPrevCamValid_)
+				status_ += " | TD chroma camera: unavailable";
+			else if (lastPassWantedNextCam_ && !lastChromaNextCamValid_)
+				status_ += " | TD chroma camera: prev-only";
+		}
 		PublishStatus();
 	}
 
@@ -216,6 +227,12 @@ namespace TdV2
 	{
 		if (!syncFallback)
 			return;
+		if (mode_ == Mode::On && lastPassRanWithCamCheck_ && !lastPassPrevCamValid_)
+			syncFallback(FallbackCatalog::Engaged(
+				"product.camera",
+				"TD speed protection inactive: camera homography absent/invalid"));
+		else
+			syncFallback(FallbackCatalog::Released("product.camera"));
 		if (vramShedFallbackEngaged_)
 		{
 			syncFallback(FallbackCatalog::Engaged(
@@ -398,6 +415,12 @@ namespace TdV2
 		hasMainHistorySeq_ = false;
 		lastMainHistorySeq_ = 0;
 		lastMainOutPlanes_ = 0;
+		lastPassRanWithCamCheck_ = false;
+		lastPassPrevCamValid_ = false;
+		lastPassNextCamValid_ = false;
+		lastPassWantedNextCam_ = false;
+		lastChromaPrevCamValid_ = false;
+		lastChromaNextCamValid_ = false;
 		snapshot_ = LiveTdProductSnapshot();
 		standIns_.Reset();
 		if (HasUnretiredGpu())
@@ -709,6 +732,15 @@ namespace TdV2
 
 		productStatusTail_ = std::string(" | products: ") + QualityPattern::StatusText(view) + ", coding evidence: " +
 			(in.codingEvidenceValid ? "available" : "absent") + ", " + focusNote + ", " + faceNote;
+		if (lastPassRanWithCamCheck_)
+		{
+			if (!lastPassPrevCamValid_)
+				productStatusTail_ += ", camera: absent/invalid";
+			else if (lastPassWantedNextCam_ && !lastPassNextCamValid_)
+				productStatusTail_ += ", camera: prev-only (next absent/invalid)";
+			else
+				productStatusTail_ += ", camera: valid";
+		}
 		if (fastObjProtectedCells > 0u)
 			productStatusTail_ += ", fast objects: " + std::to_string(fastObjProtectedCells) + " cells protected";
 		if (demand == nullptr)
@@ -757,6 +789,7 @@ namespace TdV2
 				{
 					f.syncFallback(FallbackCatalog::Released("product.temporal_detail"));
 				}
+				f.syncFallback(FallbackCatalog::Released("product.camera"));
 				f.syncFallback(FallbackCatalog::Released("scratch_arena"));
 			}
 			return;

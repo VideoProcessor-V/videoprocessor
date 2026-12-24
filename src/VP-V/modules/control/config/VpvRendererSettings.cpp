@@ -33,6 +33,7 @@
 #include <VP-V/modules/repair/texture_restore/TextureRestore.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -1525,13 +1526,14 @@ namespace VpvRendererSettings
 			else
 				settings.pipelineSettingsProblems += "pipeline_entrance_once '" + raw + "' (on|off); ";
 		}
+		// F171: frame_analysis_store is retired - frame analysis demand is managed automatically by active consumers.
+		// A stored value in [vpv] or a profile section loads, does nothing, never blocks reload, and logs once.
 		if (TryGetPipelineString(config, "frame_analysis_store", raw))
 		{
-			const std::string value = ConfigFile::NormalizeName(raw);
-			if (value == "on" || value == "off")
-				settings.frameAnalysisStore = value == "on";
-			else
-				settings.pipelineSettingsProblems += "frame_analysis_store '" + raw + "' (on|off); ";
+			static std::atomic<bool> sLoggedRetiredFrameAnalysis{ false };
+			if (!sLoggedRetiredFrameAnalysis.exchange(true, std::memory_order_relaxed))
+				DebugLog::Log("profile settings: frame_analysis_store is retired (frame analysis demand is managed automatically by active consumers); value '%s' ignored",
+					raw.c_str());
 		}
 		if (TryGetPipelineString(config, "resync_event", raw))
 		{
