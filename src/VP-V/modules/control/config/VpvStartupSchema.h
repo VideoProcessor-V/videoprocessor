@@ -56,6 +56,10 @@ namespace Vpv
 			const std::wstring& rawDiskWidePath,
 			const std::wstring& logicalTargetWidePath,
 			std::string& error);
+		bool ValidateVpvConfigForRuntime(
+			const ConfigFile& config,
+			std::string& error,
+			std::vector<std::string>& unknownKeyWarnings);
 	}
 	namespace ApplyPolicy
 	{

@@ -874,7 +874,7 @@ namespace Vpv
 				const uint64_t skipped = VpFrameAnalysis::SourceFrameTap::Skipped(st.host);
 				st.waiting = skipped != 0 ?
 					"waiting: source frames arrive but their luma could not be decoded (" + std::to_string(skipped) + " frame(s))" :
-					"no source frames: needs frame_analysis_store=on";
+					"no source frames arrived yet (frame analysis starts automatically on demand)";
 				Refresh(st);
 				return;
 			}

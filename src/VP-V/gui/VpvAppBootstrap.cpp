@@ -205,14 +205,19 @@ namespace AppBootstrap
 		std::vector<std::wstring>& arguments)
 	{
 		ConfigFile effectiveCfg;
-		const bool effectiveOk = Vpv::SidecarConfig::LoadEffective(config, effectiveCfg);
-		const ConfigFile& latencyCfg = effectiveOk ? effectiveCfg : config;
+		std::string sidecarErr;
+		const bool effectiveOk = Vpv::SidecarConfig::LoadEffective(config, effectiveCfg, nullptr, &sidecarErr);
 		const std::string queueSection = !defaultQueueSection.empty()
 			? defaultQueueSection
 			: std::string("queue");
 		std::string targetLatencyMs;
-		if ((hasDefaultQueue || latencyCfg.HasSection(queueSection)) &&
-			latencyCfg.TryGetString(queueSection, "target_latency_ms", targetLatencyMs))
+		if (!effectiveOk)
+		{
+			DebugLog::Log("Startup vpv.cfg rejected (%s); keeping VP-V default queue delay",
+				sidecarErr.empty() ? "failed to load vpv.cfg" : sidecarErr.c_str());
+		}
+		else if ((hasDefaultQueue || effectiveCfg.HasSection(queueSection)) &&
+			effectiveCfg.TryGetString(queueSection, "target_latency_ms", targetLatencyMs))
 		{
 			try
 			{
@@ -261,17 +266,25 @@ namespace AppBootstrap
 		bool hasGeneralOrCommandLine, std::vector<std::wstring>& arguments)
 	{
 		ConfigFile effectiveCfg;
-		const bool effectiveOk = Vpv::SidecarConfig::LoadEffective(config, effectiveCfg);
-		const ConfigFile& activeCfg = effectiveOk ? effectiveCfg : config;
-		if (hasGeneralOrCommandLine || activeCfg.HasSection("general") || activeCfg.HasSection("command_line"))
+		std::string sidecarErr;
+		const bool effectiveOk = Vpv::SidecarConfig::LoadEffective(config, effectiveCfg, nullptr, &sidecarErr);
+		if (effectiveOk)
 		{
-			AppendConfigBoolOption(arguments, activeCfg, "newlldv_sdr_veto", nullptr);
-			AppendConfigBoolOption(arguments, activeCfg, "dv_tunnel_handoff", nullptr);
+			if (hasGeneralOrCommandLine || effectiveCfg.HasSection("general") || effectiveCfg.HasSection("command_line"))
+			{
+				AppendConfigBoolOption(arguments, effectiveCfg, "newlldv_sdr_veto", nullptr);
+				AppendConfigBoolOption(arguments, effectiveCfg, "dv_tunnel_handoff", nullptr);
+			}
+		}
+		else
+		{
+			DebugLog::Log("Startup vpv.cfg rejected (%s); staying on VP-V defaults for HDR inference and tunnel options",
+				sidecarErr.empty() ? "failed to load vpv.cfg" : sidecarErr.c_str());
 		}
 		const HdrInferenceChoice::Resolved hc = effectiveOk
 			? HdrInferenceChoice::FromConfig(effectiveCfg)
-			: HdrInferenceChoice::Resolved{ HdrInferenceChoice::Mode::Original,
-				HdrInferenceChoice::Mode::Vp, true, std::string() };
+			: HdrInferenceChoice::Resolved{ HdrInferenceChoice::Mode::Vp,
+				HdrInferenceChoice::Mode::Vp, false, sidecarErr };
 		arguments.emplace_back(L"/hdr_inference");
 		arguments.emplace_back(
 			hc.effective == HdrInferenceChoice::Mode::Original

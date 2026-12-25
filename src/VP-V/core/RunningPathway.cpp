@@ -40,7 +40,7 @@ namespace Vpv
 		namespace
 		{
 			bool Latched() { return Value().load(std::memory_order_acquire) == kOriginal; }
-			bool LatchFromConfigurationFileImpl(const std::string& path, bool latchOriginalOnSidecarError);
+			bool LatchFromConfigurationFileImpl(const std::string& path, bool latchVpvOnSidecarError);
 		}
 
 		// SHOULD-W4-1 (no silent fallback): nothing latched yet (before the profile runtime's first snapshot, or when it
@@ -107,7 +107,7 @@ namespace Vpv
 
 		namespace
 		{
-			bool LatchFromConfigurationFileImpl(const std::string& path, bool latchOriginalOnSidecarError)
+			bool LatchFromConfigurationFileImpl(const std::string& path, bool latchVpvOnSidecarError)
 			{
 				if (Value().load(std::memory_order_acquire) != kUnknown)
 					return Latched();
@@ -118,11 +118,11 @@ namespace Vpv
 					std::string sidecarErr;
 					if (!Vpv::SidecarConfig::LoadEffective(hostConfig, effectiveConfig, nullptr, &sidecarErr))
 					{
-						// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error fails closed (no VideoProcessor.cfg fallback)
-						DebugLog::Log("VP-V running pathway sidecar config rejected (fail-closed): %s",
+						// M1/F6 (Owner 2026-12-24): existing vpv.cfg load/parse error stays on VP-V pathway with defaults (no VideoProcessor.cfg fallback)
+						DebugLog::Log("VP-V running pathway sidecar config rejected; staying on VP-V pathway with defaults: %s",
 							sidecarErr.empty() ? "failed to load vpv.cfg" : sidecarErr.c_str());
-						if (latchOriginalOnSidecarError && Value().load(std::memory_order_acquire) == kUnknown)
-							return Latch(true);
+						if (latchVpvOnSidecarError && Value().load(std::memory_order_acquire) == kUnknown)
+							return Latch(false);
 						return Latched();
 					}
 				}
@@ -140,11 +140,11 @@ namespace Vpv
 						const std::string detail = !effectiveConfig.GetWarnings().empty()
 							? effectiveConfig.GetWarnings().front()
 							: std::string("failed to read file");
-						// VPV-FALLBACK vpv-sidecar-load: standalone vpv.cfg load/parse error fails closed
-						DebugLog::Log("VP-V running pathway standalone vpv.cfg rejected (%s, fail-closed): %s",
+						// M1/F6 (Owner 2026-12-24): standalone vpv.cfg load/parse error stays on VP-V pathway with defaults
+						DebugLog::Log("VP-V running pathway standalone vpv.cfg rejected (%s); staying on VP-V pathway with defaults: %s",
 							vpvPath.c_str(), detail.c_str());
-						if (latchOriginalOnSidecarError && Value().load(std::memory_order_acquire) == kUnknown)
-							return Latch(true);
+						if (latchVpvOnSidecarError && Value().load(std::memory_order_acquire) == kUnknown)
+							return Latch(false);
 						return Latched();
 					}
 				}

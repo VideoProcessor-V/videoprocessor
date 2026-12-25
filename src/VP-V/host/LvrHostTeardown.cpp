@@ -241,8 +241,8 @@ namespace VpvHostTeardown
 				ImplState* const s = ctx.impl;
 				if (!s)
 					return;
-				if (s->ownerRenderer)
-					VpvResetLastAcceptedVpvConfig(s->ownerRenderer);
+				// M3/F6/F71: last accepted vpv.cfg is process-wide keyed by file path and must
+				// survive pathway switches / renderer rebuilds during play.
 				s->hasDequeuedTimingTimestamp.store(false, std::memory_order_release);
 				s->vpvExitLatencyMs.store(-1.0, std::memory_order_release);
 				if (s->ownerRenderer)
@@ -714,7 +714,8 @@ void VpvHostAccess::BeforeRendererDestroying(LibplaceboVideoRenderer& r) noexcep
 {
 	try
 	{
-		VpvResetLastAcceptedVpvConfig(&r);
+		// M3/F6/F71: do NOT wipe the process-wide last accepted vpv.cfg cache on renderer
+		// destroy so a source change / renderer rebuild during play keeps last good settings.
 		VpvHostTeardown::TeardownContext ctx;
 		ctx.reason = VpvHostTeardown::TeardownReason::RendererDestroying;
 		ctx.billImpl = RendererState::BillImplPtr(r);

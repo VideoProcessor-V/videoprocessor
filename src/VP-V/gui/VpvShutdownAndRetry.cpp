@@ -12,6 +12,7 @@
 #include <VP-V/abi/VpvPluginGuard.h>
 #include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/gui/RendererRetryPolicy.h>
+#include <VP-V/gui/VpvShutdownAndRetry.h>
 #include <VP-V/core/lib/GuiLifecyclePolicy.h>
 #include <VP-V/core/lib/SessionEndShutdown.h>
 #include <VP-V/modules/control/diagnostics/CrashState.h>
@@ -33,54 +34,87 @@ void HandleRendererFailureFullscreen(VpvGuiInternal::DialogState& s,
 	const char* site,
 	const RendererFailureHost& host)
 {
-	if (!s.rendererFailureKeepFullscreen)
+	const bool isOriginal = host.originalPathway || Vpv::RunningPathway::Original();
+	if (isOriginal)
 	{
+		ResetRendererFailureRetry(s, "original-pathway");
+		s.lastFullscreenIntentBeforeFailure = false;
+		return;
+	}
+	VpvGuiRetry::RetryDecisionState ds;
+	ds.keepFullscreenAndAutoRetry = s.rendererFailureKeepFullscreen;
+	ds.fullscreenSuspendedByFailure = s.fullscreenSuspendedByRendererFailure;
+	ds.lastFullscreenIntentBeforeFailure = s.lastFullscreenIntentBeforeFailure;
+	ds.lastObservedState = s.lastObservedRendererState == RendererState::RENDERSTATE_FAILED
+		? VpvGuiRetry::ObservedRendererState::Failed
+		: VpvGuiRetry::ObservedRendererState::NonFailed;
+	ds.attemptsMade = s.rendererFailureRetryAttempt;
+	ds.nextRetryTick = s.rendererFailureNextRetryTick;
+
+	VpvGuiRetry::FailureEventInput in;
+	in.originalPathway = false;
+	in.fullscreenIntent = host.fullscreenIntent;
+	in.terminalFailure = host.queueLaunchContractTerminalFailure;
+	in.nowTick = GetTickCount64();
+
+	const bool wasSuspended = s.fullscreenSuspendedByRendererFailure;
+	const VpvGuiRetry::FailureEventDecision decision =
+		VpvGuiRetry::DecideRendererFailureEvent(ds, in);
+
+	s.fullscreenSuspendedByRendererFailure = ds.fullscreenSuspendedByFailure;
+	s.rendererFailureRetryAttempt = ds.attemptsMade;
+	s.rendererFailureNextRetryTick = ds.nextRetryTick;
+
+	switch (decision.action)
+	{
+	case VpvGuiRetry::FailureEventAction::IgnoreOriginalPathway:
+		return;
+	case VpvGuiRetry::FailureEventAction::ClearFullscreenManualOnly:
 		if (host.clearFullscreenCheck)
 			host.clearFullscreenCheck();
 		return;
-	}
-	if (host.fullscreenIntent && !s.fullscreenSuspendedByRendererFailure)
-	{
-		s.fullscreenSuspendedByRendererFailure = true;
-		DebugLog::Log(
-			"Renderer failure fullscreen suspended: site=%s intent=kept "
-			"topology=retained host=%p",
-			site, host.fullscreenHostHwnd);
-	}
-	s.rendererRenderingSinceTick = 0;
-	if (host.queueLaunchContractTerminalFailure)
-	{
-		s.rendererFailureNextRetryTick = 0;
-		return;
-	}
-	if (!RendererFailureRetryShouldSchedule(s.rendererFailureNextRetryTick))
-	{
-		DebugLog::Log(
-			"Renderer failure retry already scheduled: site=%s attempt=%u",
-			site, s.rendererFailureRetryAttempt + 1);
-		return;
-	}
-	if (!RendererFailureRetryAllowed(s.rendererFailureRetryAttempt))
-	{
-		if (s.rendererFailureRetryAttempt == RendererFailureRetryMaxAttempts)
+	case VpvGuiRetry::FailureEventAction::TerminalStop:
+		if (host.fullscreenIntent && !wasSuspended)
 		{
 			DebugLog::Log(
-				"Renderer failure retry stopped: site=%s after %u automatic attempt(s); "
-				"use Restart Renderer",
-				site, s.rendererFailureRetryAttempt);
-			++s.rendererFailureRetryAttempt;
+				"Renderer failure fullscreen suspended: site=%s intent=kept "
+				"topology=retained host=%p",
+				site, host.fullscreenHostHwnd);
 		}
-		s.rendererFailureNextRetryTick = 0;
+		s.rendererRenderingSinceTick = 0;
+		return;
+	case VpvGuiRetry::FailureEventAction::AlreadyScheduled:
+		s.rendererRenderingSinceTick = 0;
+		DebugLog::Log(
+			"Renderer failure retry already scheduled: site=%s attempt=%u",
+			site, decision.attemptNumber);
+		return;
+	case VpvGuiRetry::FailureEventAction::RetryCapReachedLogOnce:
+		s.rendererRenderingSinceTick = 0;
+		DebugLog::Log(
+			"Renderer failure retry stopped: site=%s after %u automatic attempt(s); "
+			"use Restart Renderer",
+			site, decision.attemptNumber);
+		return;
+	case VpvGuiRetry::FailureEventAction::RetryCapExhausted:
+		s.rendererRenderingSinceTick = 0;
+		return;
+	case VpvGuiRetry::FailureEventAction::ScheduleRetry:
+		if (host.fullscreenIntent && !wasSuspended)
+		{
+			DebugLog::Log(
+				"Renderer failure fullscreen suspended: site=%s intent=kept "
+				"topology=retained host=%p",
+				site, host.fullscreenHostHwnd);
+		}
+		s.rendererRenderingSinceTick = 0;
+		DebugLog::Log(
+			"Renderer failure retry scheduled: site=%s attempt=%u delay_ms=%u "
+			"fullscreen_intent=%d",
+			site, decision.attemptNumber, decision.delayMs,
+			host.fullscreenIntent ? 1 : 0);
 		return;
 	}
-	const uint32_t delayMs =
-		RendererFailureRetryDelayMs(s.rendererFailureRetryAttempt);
-	s.rendererFailureNextRetryTick = GetTickCount64() + delayMs;
-	DebugLog::Log(
-		"Renderer failure retry scheduled: site=%s attempt=%u delay_ms=%u "
-		"fullscreen_intent=%d",
-		site, s.rendererFailureRetryAttempt + 1, delayMs,
-		host.fullscreenIntent ? 1 : 0);
 }
 
 void ResetRendererFailureRetry(VpvGuiInternal::DialogState& s,
@@ -104,41 +138,64 @@ void PollRendererFailureRetry(VpvGuiInternal::DialogState& s,
 	ULONGLONG now,
 	const RetryPollContext& ctx)
 {
-	const bool rendering = ctx.renderer != nullptr &&
-		ctx.rendererState == RendererState::RENDERSTATE_RENDERING;
-	if (!rendering)
+	const bool isOriginal = ctx.originalPathway || Vpv::RunningPathway::Original();
+	if (isOriginal)
+	{
+		ResetRendererFailureRetry(s, "original-pathway");
+		s.lastFullscreenIntentBeforeFailure = false;
 		s.rendererRenderingSinceTick = 0;
-	else if (RendererFailureRetryShouldClear(
-		rendering, s.rendererRenderingSinceTick, now))
+		return;
+	}
+	VpvGuiRetry::RetryDecisionState ds;
+	ds.keepFullscreenAndAutoRetry = s.rendererFailureKeepFullscreen;
+	ds.fullscreenSuspendedByFailure = s.fullscreenSuspendedByRendererFailure;
+	ds.lastFullscreenIntentBeforeFailure = s.lastFullscreenIntentBeforeFailure;
+	ds.lastObservedState = s.lastObservedRendererState == RendererState::RENDERSTATE_FAILED
+		? VpvGuiRetry::ObservedRendererState::Failed
+		: VpvGuiRetry::ObservedRendererState::NonFailed;
+	ds.attemptsMade = s.rendererFailureRetryAttempt;
+	ds.nextRetryTick = s.rendererFailureNextRetryTick;
+
+	VpvGuiRetry::RetryPollInput in;
+	in.originalPathway = false;
+	in.rendererPresent = ctx.renderer != nullptr;
+	in.rendererRendering = ctx.rendererState == RendererState::RENDERSTATE_RENDERING;
+	in.rendererFailed = ctx.rendererState == RendererState::RENDERSTATE_FAILED;
+	in.wantToTerminate = ctx.wantToTerminate;
+	in.terminalFailure = ctx.queueLaunchContractTerminalFailure;
+	in.constructionActive = ctx.rendererConstructionActive;
+	in.retirementPending = ctx.rendererRetirementPending;
+	in.failedRetirement = ctx.hasFailedRendererRetirement;
+	in.captureReady = ctx.hasCaptureDevice &&
+		ctx.captureDeviceState == CaptureDeviceState::CAPTUREDEVICESTATE_CAPTURING &&
+		ctx.captureVideoState != nullptr && ctx.captureVideoState->valid;
+	in.fullscreenIntent = ctx.fullscreenIntent;
+	in.nowTick = now;
+	in.renderingSinceTick = s.rendererRenderingSinceTick;
+
+	const VpvGuiRetry::RetryPollDecision decision =
+		VpvGuiRetry::DecideRendererFailureRetryPoll(ds, in);
+
+	s.rendererRenderingSinceTick = decision.nextRenderingSinceTick;
+	if (decision.clearRetryForSustainedRendering)
 		ResetRendererFailureRetry(s, "renderer-rendering-sustained");
-	if (s.rendererFailureNextRetryTick == 0 || now < s.rendererFailureNextRetryTick)
-		return;
-	if (!s.rendererFailureKeepFullscreen || ctx.wantToTerminate ||
-		ctx.queueLaunchContractTerminalFailure)
-	{
-		s.rendererFailureNextRetryTick = 0;
-		return;
-	}
-	if (ctx.rendererState != RendererState::RENDERSTATE_FAILED)
-	{
-		s.rendererFailureNextRetryTick = 0;
-		return;
-	}
-	if (ctx.renderer || ctx.rendererConstructionActive ||
-		ctx.rendererRetirementPending || ctx.hasFailedRendererRetirement ||
-		!ctx.hasCaptureDevice ||
-		ctx.captureDeviceState != CaptureDeviceState::CAPTUREDEVICESTATE_CAPTURING ||
-		!ctx.captureVideoState || !ctx.captureVideoState->valid)
+	s.fullscreenSuspendedByRendererFailure = ds.fullscreenSuspendedByFailure;
+	s.rendererFailureRetryAttempt = ds.attemptsMade;
+	s.rendererFailureNextRetryTick = ds.nextRetryTick;
+	if (decision.resetObservedStateToUnknown)
+		s.lastObservedRendererState = RendererState::RENDERSTATE_UNKNOWN;
+	if (!decision.triggerRestart)
 		return;
 
-	s.rendererFailureNextRetryTick = 0;
-	++s.rendererFailureRetryAttempt;
 	DebugLog::Log(
 		"Renderer failure automatic retry: attempt=%u fullscreen_intent=%d "
-		"fullscreen_suspended=%d",
-		s.rendererFailureRetryAttempt,
+		"fullscreen_suspended=%d fullscreen_restored=%d",
+		decision.attemptNumber,
 		ctx.fullscreenIntent ? 1 : 0,
-		s.fullscreenSuspendedByRendererFailure ? 1 : 0);
+		s.fullscreenSuspendedByRendererFailure ? 1 : 0,
+		decision.restoreFullscreenCheck ? 1 : 0);
+	if (decision.restoreFullscreenCheck && ctx.restoreFullscreenCheck)
+		ctx.restoreFullscreenCheck();
 	if (ctx.restartRenderer)
 		ctx.restartRenderer();
 }

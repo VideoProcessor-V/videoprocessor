@@ -1313,6 +1313,8 @@ struct VpvGuiHost::Detail
 		// F78/F79: keep bounded_invalid_capture_recovery and DeckLink packing synced on live pathway switches.
 		if (!prevOriginalPath && nextOriginalPath)
 		{
+			VpvGui::ResetRendererFailureRetry(state, "switched-to-original");
+			state.lastFullscreenIntentBeforeFailure = false;
 			if (state.hasBillBoundedRecovery)
 				dlg.EnableBoundedInvalidCaptureRecovery(state.billBoundedInvalidCaptureRecovery);
 			auto& dlBase = DeckLinkBaselines()[&state];
@@ -1450,12 +1452,18 @@ struct VpvGuiHost::Detail
 		if (usingSidecar)
 		{
 			std::string validationErr;
-			if (!Vpv::SidecarConfig::ValidateVpvConfig(fresh, validationErr))
+			std::vector<std::string> unknownKeyWarnings;
+			if (!Vpv::SidecarConfig::ValidateVpvConfigForRuntime(fresh, validationErr, unknownKeyWarnings))
 			{
 				DebugLog::Log("VP-V live configuration reload rejected (%s): %s",
 					targetPath.c_str(), validationErr.c_str());
 				NoteLiveReloadRejected(dlg, state, validationErr);
 				return false;
+			}
+			for (const auto& warn : unknownKeyWarnings)
+			{
+				DebugLog::Log("VP-V live configuration reload warning (%s): %s",
+					targetPath.c_str(), warn.c_str());
 			}
 		}
 		std::string error;
@@ -1646,43 +1654,61 @@ struct VpvGuiHost::Detail
 
 		const bool currentFullscreenCheck = ::IsWindow(dlg.m_rendererFullscreenCheck.GetSafeHwnd()) &&
 			dlg.m_rendererFullscreenCheck.GetCheck() == BST_CHECKED;
-		// F5: capture fullscreen intent before Bill clears the checkbox on FAILED, and arm
-		// HandleRendererFailureFullscreen on transition into RENDERSTATE_FAILED.
-		if (dlg.m_rendererState != RendererState::RENDERSTATE_FAILED)
+		// F5 (M4/M5/S1): VP-V-only renderer-failure auto-retry & fullscreen restore.
+		// Original mode keeps Bill's behavior unchanged and clears any pending retry.
+		if (originalPath)
 		{
-			state->lastFullscreenIntentBeforeFailure = currentFullscreenCheck;
+			VpvGui::ResetRendererFailureRetry(*state, "original-pathway");
+			state->lastFullscreenIntentBeforeFailure = false;
+			state->lastObservedRendererState = dlg.m_rendererState;
 		}
-		else if (state->lastObservedRendererState != RendererState::RENDERSTATE_FAILED)
+		else
 		{
-			VpvGui::RendererFailureHost failureHost;
-			failureHost.fullscreenIntent = state->lastFullscreenIntentBeforeFailure;
-			failureHost.fullscreenHostHwnd = dlg.GetSafeHwnd();
-			failureHost.queueLaunchContractTerminalFailure = dlg.m_queueLaunchContractTerminalFailure;
-			failureHost.clearFullscreenCheck = [&dlg]()
+			// F5: capture fullscreen intent before Bill clears the checkbox on FAILED, and arm
+			// HandleRendererFailureFullscreen on transition into RENDERSTATE_FAILED.
+			if (dlg.m_rendererState != RendererState::RENDERSTATE_FAILED)
+			{
+				state->lastFullscreenIntentBeforeFailure = currentFullscreenCheck;
+			}
+			else if (state->lastObservedRendererState != RendererState::RENDERSTATE_FAILED)
+			{
+				VpvGui::RendererFailureHost failureHost;
+				failureHost.originalPathway = originalPath;
+				failureHost.fullscreenIntent = state->lastFullscreenIntentBeforeFailure;
+				failureHost.fullscreenHostHwnd = dlg.GetSafeHwnd();
+				failureHost.queueLaunchContractTerminalFailure = dlg.m_queueLaunchContractTerminalFailure;
+				failureHost.clearFullscreenCheck = [&dlg]()
+				{
+					if (::IsWindow(dlg.m_rendererFullscreenCheck.GetSafeHwnd()))
+						dlg.m_rendererFullscreenCheck.SetCheck(BST_UNCHECKED);
+				};
+				VpvGui::HandleRendererFailureFullscreen(*state, "timer-failed-transition", failureHost);
+			}
+			state->lastObservedRendererState = dlg.m_rendererState;
+
+			VpvGui::RetryPollContext retryCtx;
+			retryCtx.originalPathway = originalPath;
+			retryCtx.renderer = liveRenderer.get();
+			retryCtx.rendererState = dlg.m_rendererState;
+			retryCtx.wantToTerminate = dlg.m_wantToTerminate;
+			retryCtx.queueLaunchContractTerminalFailure = dlg.m_queueLaunchContractTerminalFailure;
+			retryCtx.rendererConstructionActive = dlg.m_rendererConstructionActive;
+			retryCtx.rendererRetirementPending = dlg.m_rendererRetirementPending;
+			retryCtx.hasFailedRendererRetirement = dlg.m_failedRendererRetirement != nullptr;
+			retryCtx.hasCaptureDevice = dlg.m_captureDevice != nullptr;
+			retryCtx.captureDeviceState = dlg.m_captureDeviceState;
+			retryCtx.captureVideoState = dlg.m_captureDeviceVideoState.p;
+			retryCtx.fullscreenIntent = (dlg.m_rendererState == RendererState::RENDERSTATE_FAILED)
+				? state->lastFullscreenIntentBeforeFailure
+				: currentFullscreenCheck;
+			retryCtx.restoreFullscreenCheck = [&dlg]()
 			{
 				if (::IsWindow(dlg.m_rendererFullscreenCheck.GetSafeHwnd()))
-					dlg.m_rendererFullscreenCheck.SetCheck(BST_UNCHECKED);
+					dlg.m_rendererFullscreenCheck.SetCheck(BST_CHECKED);
 			};
-			VpvGui::HandleRendererFailureFullscreen(*state, "timer-failed-transition", failureHost);
+			retryCtx.restartRenderer = [&dlg]() { dlg.OnCommandRendererRestart(); };
+			VpvGui::PollRendererFailureRetry(*state, now, retryCtx);
 		}
-		state->lastObservedRendererState = dlg.m_rendererState;
-
-		VpvGui::RetryPollContext retryCtx;
-		retryCtx.renderer = liveRenderer.get();
-		retryCtx.rendererState = dlg.m_rendererState;
-		retryCtx.wantToTerminate = dlg.m_wantToTerminate;
-		retryCtx.queueLaunchContractTerminalFailure = dlg.m_queueLaunchContractTerminalFailure;
-		retryCtx.rendererConstructionActive = dlg.m_rendererConstructionActive;
-		retryCtx.rendererRetirementPending = dlg.m_rendererRetirementPending;
-		retryCtx.hasFailedRendererRetirement = dlg.m_failedRendererRetirement != nullptr;
-		retryCtx.hasCaptureDevice = dlg.m_captureDevice != nullptr;
-		retryCtx.captureDeviceState = dlg.m_captureDeviceState;
-		retryCtx.captureVideoState = dlg.m_captureDeviceVideoState.p;
-		retryCtx.fullscreenIntent = (dlg.m_rendererState == RendererState::RENDERSTATE_FAILED)
-			? state->lastFullscreenIntentBeforeFailure
-			: currentFullscreenCheck;
-		retryCtx.restartRenderer = [&dlg]() { dlg.OnCommandRendererRestart(); };
-		VpvGui::PollRendererFailureRetry(*state, now, retryCtx);
 
 		if (dlg.m_wantToTerminate)
 		{
@@ -1749,12 +1775,13 @@ struct VpvGuiHost::Detail
 			}
 			state->sidecarRpcServer.Stop();
 			state->ambientSensor.Stop();
-			VpvGui::CancelShutdownWatchdog(*state);
 			VpvGui::ShutdownCalibrationController(*state);
 			state->reportRun.WaitForExit(
 				GetTickCount64() + ShutdownDeadline::WorkerQuiesceTimeoutMs,
 				ShutdownDeadline::WorkerQuiesceTimeoutMs);
 			state->activityToast.Shutdown();
+			// S4 (F185): cancel forced-exit watchdog last, after unbounded calibration join.
+			VpvGui::CancelShutdownWatchdog(*state);
 		}
 		else
 		{

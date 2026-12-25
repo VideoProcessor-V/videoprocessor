@@ -628,6 +628,14 @@ namespace Vpv
 				config, rawDiskWidePath, logicalTargetWidePath, error);
 		}
 
+		bool ValidateVpvConfigForRuntime(
+			const ConfigFile& config,
+			std::string& error,
+			std::vector<std::string>& unknownKeyWarnings)
+		{
+			return Vpv::Schema::ValidateVpvConfigForRuntime(config, error, unknownKeyWarnings);
+		}
+
 		bool IsVpvOwnedSection(const std::string& normalizedSection)
 		{
 			const std::string sec = ConfigFile::NormalizeName(normalizedSection);

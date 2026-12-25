@@ -403,6 +403,7 @@ namespace VpvGui
 
 	struct RendererFailureHost
 	{
+		bool originalPathway = false;
 		bool fullscreenIntent = false;
 		HWND fullscreenHostHwnd = nullptr;
 		bool queueLaunchContractTerminalFailure = false;
@@ -411,6 +412,7 @@ namespace VpvGui
 
 	struct RetryPollContext
 	{
+		bool originalPathway = false;
 		IVideoRenderer* renderer = nullptr;
 		RendererState rendererState = RendererState::RENDERSTATE_UNKNOWN;
 		bool wantToTerminate = false;
@@ -423,6 +425,7 @@ namespace VpvGui
 			CaptureDeviceState::CAPTUREDEVICESTATE_UNKNOWN;
 		const VideoState* captureVideoState = nullptr;
 		bool fullscreenIntent = false;
+		std::function<void()> restoreFullscreenCheck;
 		std::function<void()> restartRenderer;
 	};
 

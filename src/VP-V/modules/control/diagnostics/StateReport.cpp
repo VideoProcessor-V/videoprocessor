@@ -172,15 +172,18 @@ namespace StateReport
 				if (c == '\\' || c == '/')
 					lastSeparator = index;
 			}
+			size_t lastExtEnd = 0;
 			for (size_t pos = lastSeparator + 1; pos < index; ++pos)
 			{
 				if (text[pos] == '.' && pos > lastSeparator + 1)
 				{
 					const size_t extEnd = ExtensionBoundaryEnd(text, pos, index);
 					if (extEnd > 0)
-						return extEnd;
+						lastExtEnd = extEnd;
 				}
 			}
+			if (lastExtEnd > 0)
+				return lastExtEnd;
 			size_t end = lastSeparator + 1;
 			while (end < text.size() && end < index && text[end] != ' ')
 				++end;

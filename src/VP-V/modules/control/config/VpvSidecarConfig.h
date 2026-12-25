@@ -11,6 +11,7 @@
 // in VpvSidecarConfigDoc.cpp (compiled into Config, ConfigTests, GUI, Test).
 
 #include <string>
+#include <vector>
 
 class ConfigFile;
 
@@ -69,6 +70,12 @@ namespace Vpv
 			const std::wstring& rawDiskWidePath,
 			const std::wstring& logicalTargetWidePath,
 			std::string& error);
+		// Runtime validation per Owner rule (2026-12-24): unknown keys are ignored and
+		// appended to unknownKeyWarnings; bad values and invalid sections are refused.
+		bool ValidateVpvConfigForRuntime(
+			const ConfigFile& config,
+			std::string& error,
+			std::vector<std::string>& unknownKeyWarnings);
 
 		// Ownership classification helpers (normalized lowercase section / key names).
 		bool IsVpvOwnedSection(const std::string& normalizedSection);

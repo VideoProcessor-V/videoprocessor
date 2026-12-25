@@ -419,11 +419,12 @@ namespace Vpv
 				}
 				else
 				{
-					// VPV-FALLBACK vpv-sidecar-load: corrupt/unreadable vpv.cfg fails closed onto Original pathway (matching renderer)
+					// M1/F6 (Owner 2026-12-24): damaged/unreadable vpv.cfg stays on the VP-V pathway with defaults,
+					// never dropping to Original.
 					DebugLog::Log(
-						"vpv.cfg: BillQueueOnOriginal rejected sidecar config; falling back to Original pathway: %s",
+						"vpv.cfg: BillQueueOnOriginal rejected sidecar config; staying on VP-V pathway with defaults: %s",
 						sidecarErr.empty() ? "failed to load vpv.cfg" : sidecarErr.c_str());
-					original = Vpv::RunningPathway::Store(true);
+					original = Vpv::RunningPathway::Store(false);
 				}
 			}
 			if (!original)
@@ -507,12 +508,16 @@ namespace Vpv
 			RendererProfileConfig::ResolvedQueue queueCopy = snapshot.queue;
 			if (config && !hasEffective)
 			{
-				// VPV-FALLBACK vpv-sidecar-load: corrupt/unreadable vpv.cfg fails closed onto Original pathway (matching renderer)
+				// M1/F6 (Owner 2026-12-24): damaged/unreadable vpv.cfg stays on the VP-V pathway with VP-V defaults
+				// (standard delay budget via QueueDefaults::ApplyStandardIfUnset), never dropping to Original.
 				DebugLog::Log(
-					"vpv.cfg: ProfileQueueAdvice::ForSnapshot rejected sidecar config; falling back to Original pathway: %s",
+					"vpv.cfg: ProfileQueueAdvice::ForSnapshot rejected sidecar config; staying on VP-V pathway with defaults: %s",
 					sidecarErr.empty() ? "failed to load vpv.cfg" : sidecarErr.c_str());
-				out.originalPathway = Vpv::RunningPathway::Store(true);
-				ApplyOriginalPathwayToQueue(queueCopy, &out.queue);
+				out.originalPathway = Vpv::RunningPathway::Store(false);
+				out.queue = QueueExtras();
+				out.queue.latencyIsStandardDefault = Vpv::QueueDefaults::ApplyStandardIfUnset(
+					out.queue.latencyDecided, out.queue.hasLowLatencyPath && out.queue.lowLatencyPath,
+					out.queue.hasTargetLatencyMs, out.queue.targetLatencyMs);
 				out.hasActivePictureLookaheadFrames = queueCopy.hasActivePictureLookaheadFrames;
 				out.activePictureLookaheadFrames = queueCopy.activePictureLookaheadFrames;
 			}

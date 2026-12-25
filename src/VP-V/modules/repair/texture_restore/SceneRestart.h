@@ -68,7 +68,7 @@ namespace VpDetailRestore
 	{
 		if (DefaultSceneReader() == &ReadSceneFromSkeleton)
 			return LastSceneMissingWhy().load(std::memory_order_relaxed);
-		return VpFrameAnalysis::SourceFrameTap::SingleStore() ? "scene group not sealed for the frame" : "no frame analysis store (frame_analysis_store off)";
+		return VpFrameAnalysis::SourceFrameTap::SingleStore() ? "scene group not sealed for the frame" : "no frame analysis store active (starts automatically on demand)";
 	}
 
 	// kDefaultCutSoftReset lives in DetailRestoreDefaults.h.

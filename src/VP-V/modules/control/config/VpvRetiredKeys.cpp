@@ -16,7 +16,7 @@ namespace RetiredSettings
 	const Key* FindVpvKey(const std::string& key)
 	{
 		static const Key keys[] = {
-			{ "preserve_extended_range", "BTB/WTW are always kept on the VP-V pathway (owner 2026-11-15 12:20: no off switch)" },
+			{ "preserve_extended_range", "BTB/WTW are kept for SDR on the VP-V pathway (no off switch); HDR and Dolby Vision to SDR are currently clipped in this build" },
 			{ "frame_analysis_store", "Retired: frame analysis demand is managed automatically by active consumers." },
 			{ "ambient_adapt", "retired (owner 2026-11-12): room light now feeds colour appearance and the LED shadow cap" },
 			{ "ambient_adapt_strength", "retired (owner 2026-11-12): room light now feeds colour appearance and the LED shadow cap" },

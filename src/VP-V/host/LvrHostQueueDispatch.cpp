@@ -131,6 +131,15 @@ void VpvHostAccess::OnFrameDequeued(
 		s->repeatNextQueued = !r.m_frameQueue.empty() &&
 			r.m_frameQueue.front().cadenceRepeat &&
 			r.m_frameQueue.front().sourceSequence == sourceSequence;
+		if (isRepeatDequeueOfSameFrame)
+		{
+			VpDiagnostics::RecordCadenceRepeat(
+				frame.GetCounter(),
+				static_cast<int64_t>(dequeuedTimingTs),
+				r.m_frameQueue.size(),
+				r.m_sceneCorrectionRepeatCount.load(std::memory_order_relaxed),
+				s->diagRendererGeneration);
+		}
 		s->dejudderNextConvertedPayload.reset();
 		s->dejudderNextSourceSequence = 0;
 		s->dejudderNextPts = 0.0;

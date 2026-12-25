@@ -15,6 +15,7 @@
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
 #include <VP-V/modules/output/calibration_lut/calibration/CalibrationConfig.h>
 #include <VP-V/core/lib/ShortcutDefaults.h>
+#include <VP-V/core/lib/RetiredSettings.h>
 #include <VP-V/core/ActivityToastModel.h>
 #include <VP-V/gui/VpExtendedShortcuts.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
@@ -99,7 +100,10 @@ namespace Vpv
 			return false;
 		}
 
-		bool ValidateExtraSections(const ConfigFile& config, std::string& error)
+		static bool ValidateExtraSectionsImpl(
+			const ConfigFile& config,
+			std::string& error,
+			std::vector<std::string>* unknownKeyWarnings)
 		{
 			const std::vector<std::string> sections = config.GetSectionNames();
 			for (const std::string& rawSection : sections)
@@ -154,6 +158,11 @@ namespace Vpv
 						isBoolKey = isBoolKey || value.first == k;
 					if (!isBoolKey)
 					{
+						if (unknownKeyWarnings)
+						{
+							unknownKeyWarnings->push_back("[vpv.camera] unknown key '" + value.first + "' (ignored)");
+							continue;
+						}
 						error = "[vpv.camera] unknown key '" + value.first + "'";
 						return false;
 					}
@@ -252,12 +261,22 @@ namespace Vpv
 					}
 					else
 					{
+						if (unknownKeyWarnings)
+						{
+							unknownKeyWarnings->push_back("[vpv.skeleton] unknown key '" + k + "' (ignored)");
+							continue;
+						}
 						error = "[vpv.skeleton] unknown key '" + k + "'";
 						return false;
 					}
 				}
 			}
 			return true;
+		}
+
+		bool ValidateExtraSections(const ConfigFile& config, std::string& error)
+		{
+			return ValidateExtraSectionsImpl(config, error, nullptr);
 		}
 
 		bool ValidateStartupSections(const ConfigFile& config, std::string& error, bool validateVpv)
@@ -470,8 +489,40 @@ namespace Vpv
 				return false;
 			}
 
+			bool ValidateSectionAllowUnknownKeys(
+				const ConfigFile& config,
+				const std::string& section,
+				const std::vector<ConfigSchema::KeyRule>& rules,
+				std::vector<std::string>* unknownKeyWarnings,
+				std::string& error)
+			{
+				if (!unknownKeyWarnings)
+					return ConfigSchema::ValidateSection(config, section, rules, error);
+				const auto* values = config.GetSectionValues(section);
+				if (!values)
+					return true;
+				for (const auto& value : *values)
+				{
+					const auto rule = std::find_if(rules.begin(), rules.end(),
+						[&value](const ConfigSchema::KeyRule& candidate) { return candidate.key == value.first; });
+					if (rule == rules.end())
+					{
+						unknownKeyWarnings->push_back("[" + section + "] unknown key '" + value.first + "' (ignored)");
+						continue;
+					}
+					if (rule->validator && !rule->validator(value.second))
+					{
+						error = "[" + section + "] key '" + value.first +
+							"' must be " + rule->expected + "; got '" + value.second + "'";
+						return false;
+					}
+				}
+				return true;
+			}
+
 			bool ValidateVpvRendererKey(const std::string& sec, const std::string& specificGroup,
-				bool allowChromaDither, const std::string& k, const std::string& v, std::string& error)
+				bool allowChromaDither, const std::string& k, const std::string& v,
+				std::vector<std::string>* unknownKeyWarnings, std::string& error)
 			{
 				using Verdict = RendererProfileConfig::ProfileSchemaHooks::Verdict;
 				if (k == "when")
@@ -526,6 +577,11 @@ namespace Vpv
 				{
 					error = "[" + sec + "] invalid " + k + " '" + v + "'";
 					return false;
+				}
+				if (unknownKeyWarnings)
+				{
+					unknownKeyWarnings->push_back("[" + sec + "] unknown VP-V key '" + k + "' (ignored)");
+					return true;
 				}
 				error = "[" + sec + "] unknown VP-V key '" + k + "'";
 				return false;
@@ -644,7 +700,8 @@ namespace Vpv
 			}
 
 			bool ValidateVpvRendererSection(const ConfigFile& config, const std::string& sec,
-				const std::string& specificGroup, const RawDiskInventory* rawDisk, std::string& error)
+				const std::string& specificGroup, const RawDiskInventory* rawDisk,
+				std::vector<std::string>* unknownKeyWarnings, std::string& error)
 			{
 				const bool allowChromaDither = specificGroup.empty() || specificGroup == "scaling";
 				const bool filterSynthetic = rawDisk && rawDisk->available &&
@@ -659,7 +716,7 @@ namespace Vpv
 					{
 						for (const auto& rawKv : rawSecIt->second)
 						{
-							if (!ValidateVpvRendererKey(sec, specificGroup, allowChromaDither, rawKv.first, rawKv.second, error))
+							if (!ValidateVpvRendererKey(sec, specificGroup, allowChromaDither, rawKv.first, rawKv.second, unknownKeyWarnings, error))
 								return false;
 						}
 					}
@@ -670,10 +727,74 @@ namespace Vpv
 					return true;
 				for (const auto& kv : *values)
 				{
-					if (!ValidateVpvRendererKey(sec, specificGroup, allowChromaDither, kv.first, kv.second, error))
+					if (!ValidateVpvRendererKey(sec, specificGroup, allowChromaDither, kv.first, kv.second, unknownKeyWarnings, error))
 						return false;
 				}
 				return true;
+			}
+
+			bool ValidateVpvBaseSectionAllowUnknown(
+				const ConfigFile& config,
+				std::string& error,
+				std::vector<std::string>& unknownKeyWarnings)
+			{
+				namespace Hooks = RendererProfileConfig::ProfileSchemaHooks;
+				if (const auto* vpvValues = config.GetSectionValues("vpv"))
+				{
+					for (const auto& value : *vpvValues)
+					{
+						if (!Hooks::IsKnownGlobalKey("vpv", value.first) && !RetiredSettings::FindVpvKey(value.first))
+						{
+							unknownKeyWarnings.push_back("[vpv] unknown key '" + value.first + "' (ignored)");
+							continue;
+						}
+						if (value.first == "rpc_sidecar_allow_lan")
+						{
+							if (!RendererProfileConfig::IsBoolean(value.second))
+							{
+								error = "[vpv] invalid " + value.first + " '" + value.second + "'";
+								return false;
+							}
+							continue;
+						}
+						if (value.first == "activity_toast")
+						{
+							VpvActivityToast::Mode mode = VpvActivityToast::Mode::Off;
+							if (!VpvActivityToast::ParseMode(value.second, mode))
+							{
+								error = "[vpv] invalid " + value.first + " '" + value.second + "'";
+								return false;
+							}
+							continue;
+						}
+						if (value.first == "activity_toast_corner")
+						{
+							VpvActivityToast::Corner corner = VpvActivityToast::Corner::BottomLeft;
+							if (!VpvActivityToast::ParseCorner(value.second, corner))
+							{
+								error = "[vpv] invalid " + value.first + " '" + value.second + "'";
+								return false;
+							}
+							continue;
+						}
+						if (value.first == "activity_toast_seconds")
+						{
+							int seconds = 0;
+							if (!VpvActivityToast::ParseSeconds(value.second, seconds))
+							{
+								error = "[vpv] invalid " + value.first + " '" + value.second + "'";
+								return false;
+							}
+							continue;
+						}
+						if (Hooks::Validate("base", value.first, value.second) != Hooks::Verdict::Valid)
+						{
+							error = "[vpv] invalid " + value.first + " '" + value.second + "'";
+							return false;
+						}
+					}
+				}
+				return ValidateExtraSectionsImpl(config, error, &unknownKeyWarnings);
 			}
 		}
 
@@ -682,11 +803,12 @@ namespace Vpv
 			return ValidateVpvConfigForPaths(config, std::wstring(), std::wstring(), error);
 		}
 
-		bool ValidateVpvConfigForPaths(
+		static bool ValidateVpvConfigForPathsImpl(
 			const ConfigFile& config,
 			const std::wstring& rawDiskWidePath,
 			const std::wstring& logicalTargetWidePath,
-			std::string& error)
+			std::string& error,
+			std::vector<std::string>* unknownKeyWarnings)
 		{
 			error.clear();
 			if (!config.GetWarnings().empty())
@@ -752,6 +874,11 @@ namespace Vpv
 						}
 						else
 						{
+							if (unknownKeyWarnings)
+							{
+								unknownKeyWarnings->push_back("[shortcuts] unknown VP-V key '" + kv.first + "' (ignored)");
+								continue;
+							}
 							error = "[shortcuts] unknown VP-V key '" + kv.first + "'";
 							return false;
 						}
@@ -768,7 +895,7 @@ namespace Vpv
 					};
 					recoveryRule.expected = "true or false";
 					rules.push_back(std::move(recoveryRule));
-					if (!ConfigSchema::ValidateSection(config, sec, rules, error))
+					if (!ValidateSectionAllowUnknownKeys(config, sec, rules, unknownKeyWarnings, error))
 						return false;
 					continue;
 				}
@@ -788,7 +915,7 @@ namespace Vpv
 					rules.push_back(ConfigSchema::Choice("rgb_8bit_packing", { "AUTO", "ARGB", "BGRA" }));
 					rules.push_back(ConfigSchema::Choice("rgb_10bit_packing", { "AUTO", "R210", "R10B", "R10L" }));
 					rules.push_back(ConfigSchema::Choice("rgb_12bit_packing", { "AUTO", "R12B", "R12L" }));
-					if (!ConfigSchema::ValidateSection(config, sec, rules, error))
+					if (!ValidateSectionAllowUnknownKeys(config, sec, rules, unknownKeyWarnings, error))
 						return false;
 					continue;
 				}
@@ -800,7 +927,7 @@ namespace Vpv
 						ConfigSchema::Integer("max_core_count", 1, INT_MAX),
 						ConfigSchema::Choice("chroma_downsampling", { "AVERAGE", "LEGACY", "ADVANCED" })
 					};
-					if (!ConfigSchema::ValidateSection(config, sec, rules, error))
+					if (!ValidateSectionAllowUnknownKeys(config, sec, rules, unknownKeyWarnings, error))
 						return false;
 					continue;
 				}
@@ -826,7 +953,7 @@ namespace Vpv
 							"AUTO or an integer from -1000000 to 1000000"
 						}
 					};
-					if (!ConfigSchema::ValidateSection(config, sec, rules, error))
+					if (!ValidateSectionAllowUnknownKeys(config, sec, rules, unknownKeyWarnings, error))
 						return false;
 					continue;
 				}
@@ -860,7 +987,7 @@ namespace Vpv
 				}
 				if (sec == "logging")
 				{
-					if (!ConfigSchema::ValidateSection(config, sec, MainConfigSchema::SchemaHooks::VpRules("logging"), error))
+					if (!ValidateSectionAllowUnknownKeys(config, sec, MainConfigSchema::SchemaHooks::VpRules("logging"), unknownKeyWarnings, error))
 						return false;
 					continue;
 				}
@@ -896,6 +1023,11 @@ namespace Vpv
 								[&kv](const ConfigSchema::KeyRule& candidate) { return candidate.key == kv.first; });
 							if (rule == rules.end())
 							{
+								if (unknownKeyWarnings)
+								{
+									unknownKeyWarnings->push_back("[" + sec + "] unknown key '" + kv.first + "' (ignored)");
+									continue;
+								}
 								error = "[" + sec + "] unknown key '" + kv.first + "'";
 								return false;
 							}
@@ -918,14 +1050,14 @@ namespace Vpv
 					{
 						continue;
 					}
-					if (!ValidateVpvRendererSection(config, sec, group, &rawDisk, error))
+					if (!ValidateVpvRendererSection(config, sec, group, &rawDisk, unknownKeyWarnings, error))
 						return false;
 					continue;
 				}
 				error = "unknown VP-V section [" + sec + "]";
 				return false;
 			}
-			if (!ConfigSchema::ValidateSection(config, "ambient", Ambient::SchemaRules(), error) ||
+			if (!ValidateSectionAllowUnknownKeys(config, "ambient", Ambient::SchemaRules(), unknownKeyWarnings, error) ||
 				Ambient::PortClashesWithProjector(config, error))
 				return false;
 			if (!LedDrive::Validate(config, error))
@@ -1071,9 +1203,34 @@ namespace Vpv
 				if (!ShaderConfigValidation::Validate(fullOnlyConfig, error))
 					return false;
 			}
-			if (!RendererProfileConfig::ProfileSchemaHooks::ValidateSections(config, error))
+			if (unknownKeyWarnings)
+			{
+				if (!ValidateVpvBaseSectionAllowUnknown(config, error, *unknownKeyWarnings))
+					return false;
+			}
+			else if (!RendererProfileConfig::ProfileSchemaHooks::ValidateSections(config, error))
+			{
 				return false;
+			}
 			return true;
+		}
+
+		bool ValidateVpvConfigForPaths(
+			const ConfigFile& config,
+			const std::wstring& rawDiskWidePath,
+			const std::wstring& logicalTargetWidePath,
+			std::string& error)
+		{
+			return ValidateVpvConfigForPathsImpl(config, rawDiskWidePath, logicalTargetWidePath, error, nullptr);
+		}
+
+		bool ValidateVpvConfigForRuntime(
+			const ConfigFile& config,
+			std::string& error,
+			std::vector<std::string>& unknownKeyWarnings)
+		{
+			unknownKeyWarnings.clear();
+			return ValidateVpvConfigForPathsImpl(config, std::wstring(), std::wstring(), error, &unknownKeyWarnings);
 		}
 	}
 
