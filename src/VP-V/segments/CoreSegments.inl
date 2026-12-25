@@ -145,6 +145,7 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	if (!pipelineSlots.Runs(PipelineSlots::Id::RepairDeband))
 	{
 		debandThreshold = 0.0;
+		debandThresholdMeasured = false;
 		vpDebandParams = VpDebander::Params();
 		if (activeGpu && debander.HoldsTextures())
 			debander.Release(activeGpu);

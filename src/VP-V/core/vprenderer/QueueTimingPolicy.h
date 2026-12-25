@@ -57,6 +57,8 @@ namespace QueueTimingPolicy
 		// T-A7 (OD:1125): maximum queue depth for the delay budget ladder (0 = default kDesignDepth = 4;
 		// 6 when Temporal Detail 6-ahead is active on VP-V Standard/AvrSafe).
 		int maxQueueDepth = 0;
+		// F100: true when the host explicitly configured budgetMs (separating explicit 0 ms "Off" / "By frames" from unset).
+		bool hasExplicitBudget = false;
 	};
 
 	struct HoldPlan

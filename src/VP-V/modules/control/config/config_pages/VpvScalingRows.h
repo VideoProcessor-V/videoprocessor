@@ -91,8 +91,8 @@ namespace Vpv
 			auto* upscaleLight = addChoice(QStringLiteral("Upscale light"),
 				QStringLiteral("upscale_light"), { QStringLiteral("linear"), QStringLiteral("gamma") });
 			upscaleLight->setToolTip(QStringLiteral(
-				"Light domain for frames that are upscaled. Linear is libplacebo's "
-				"default; gamma reduces dark-edge haloing on sharp sources."));
+				"Light domain for frames that are upscaled. Currently inactive; enabled with adaptive upscale / hybrid scalers (Batch 8.3)."));
+			upscaleLight->setEnabled(false);
 			auto* note = new QLabel(scalingNote);
 			note->setWordWrap(true);
 			form->addRow(note);

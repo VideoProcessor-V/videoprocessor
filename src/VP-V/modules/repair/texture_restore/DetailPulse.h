@@ -30,7 +30,7 @@ namespace DetailPulse
 {
 	// kDefaultCap, kCapMin, kCapMax, kDefaultFast live in DetailRestoreDefaults.h.
 
-	// Band sigmas in plane px at 2160 lines and below (x Scale() above), imported from shared unit U2.
+	// Band sigmas in plane px at 1080 lines and below (x Scale() above, 2.0 at 2160 lines, capped at kMaxScale), imported from shared unit U2.
 	using VpUnit::BandFromBase::kSigmaFine;
 	// The tile: the measure and apply passes' 32 x 32 work block (16 x 16 threads, 2 x 2 px each).
 	constexpr int kTilePx = 32;
@@ -63,7 +63,13 @@ namespace DetailPulse
 	// scale (5400 lines); taller planes keep these sigmas.
 	constexpr double kMaxScale = 2.5;
 
-	inline double Scale(double planeLines) { return (std::min)(GrainPreserve::GrainScale(planeLines), kMaxScale); }
+	// F120: keep DetailPulse band scale consistent with ScaleForHeight at 4K (2.0 at 2160 lines).
+	inline double Scale(double planeLines)
+	{
+		if (!std::isfinite(planeLines) || planeLines <= 0.0)
+			return 1.0;
+		return (std::min)(kMaxScale, (std::max)(1.0, planeLines / 1080.0));
+	}
 	// The fine band's Gaussian is the U2 unit's one band Gaussian (ND03: VpUnit::BandFromBase::BandRadius, ceil(3 sigma), at
 	// least one tap; FIX-B2-ND03: the same radius as the old ceil(3 sigma - 1e-9), no minimum, at every scale this module runs).
 	inline int FineRadius(double scale) { return VpUnit::BandFromBase::BandRadius(VpUnit::BandFromBase::kSigmaFine * scale); }

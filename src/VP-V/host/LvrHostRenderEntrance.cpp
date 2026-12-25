@@ -460,9 +460,13 @@ void VpvHostAccess::ImplState::RefreshDebandYield(bool originalPathway)
 	// Original restores Bill's deband only to undo a VP-V yield; the snapshot is fresh then (last VP-V frame).
 	if (originalPathway && !debandYieldedToVp)
 		return;
+	// F115: pass the live measured VP deband threshold once EntrancePlanner has evaluated the frame;
+	// before any frame is measured (or while temporal / disabled), pass -1.0 to preserve projection-time behavior.
+	const double activeVpThreshold = debandThresholdMeasured ? debandThreshold : -1.0;
 	const bool yield = Vpv::DebandYield::Decide(
 		billDeband, vpvSettings.debandVpExclusive, vpvSettings.debandVp,
-		vpvSettings.debandVpGrainGuard, originalPathway, lastSourceTransferIsHdr);
+		vpvSettings.debandVpGrainGuard, originalPathway, lastSourceTransferIsHdr,
+		activeVpThreshold);
 	const bool wasYielded = debandYieldedToVp;
 	Vpv::DebandYield::Apply(
 		yield, billDeband, renderParams, debandParams,
@@ -1388,6 +1392,7 @@ void VpvHostAccess::OnEntrance(
 			rs->m_queueFlight.DisarmPostRenderBacklogCheckLocked();
 		}
 	}
+	s.entranceStartQpc = PerformanceCounterNow();
 	VpvLvrHelpers::ConsumePendingVpvSettingsLocked(s);
 	if (s.pipelineSlots.OriginalPathway())
 		return DrainOriginalPathwayRenderThreadIfPending(h);
@@ -1400,7 +1405,6 @@ void VpvHostAccess::OnEntrance(
 
 	// L2 stage A mark: everything since the dequeue (scene analysis, the raw / DV upload, the settings) is charged here.
 	s.shaderCompile.Mark(s.cache, "before entrance (dequeue, upload, scene analysis)");
-	s.entranceStartQpc = PerformanceCounterNow();
 	s.currentFrameCounter = videoFrame.GetCounter();
 	s.passTimerHook.BeginFrame();
 	s.passTimerHook.CpuBegin();

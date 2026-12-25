@@ -64,15 +64,22 @@ namespace VpQueueTiming
 	inline int EffectiveBudgetMsForMode(
 		VpSkeleton::Admission::LatencyMode mode,
 		int configuredBudgetMs,
-		bool originalPathway)
+		bool originalPathway,
+		bool hasExplicitBudget = false)
 	{
 		if (originalPathway)
 			return 0;
 		switch (mode)
 		{
 		case VpSkeleton::Admission::LatencyMode::Standard:
+			// F100: separate explicit "off" (0 ms) from "not set" so "By frames" / "Off" disables the hold.
+			if (hasExplicitBudget && configuredBudgetMs <= 0)
+				return 0;
 			return configuredBudgetMs > 0 ? configuredBudgetMs : Vpv::QueueDefaults::kStandardDelayMs;
 		case VpSkeleton::Admission::LatencyMode::AvrSafe:
+			// F8: AVR-safe ceiling is strictly <= kAvrSafeDelayMs (200 ms), never a floor.
+			if (hasExplicitBudget && configuredBudgetMs <= 0)
+				return 0;
 			return configuredBudgetMs > 0
 				? (std::min)(configuredBudgetMs, Vpv::QueueDefaults::kAvrSafeDelayMs)
 				: Vpv::QueueDefaults::kAvrSafeDelayMs;

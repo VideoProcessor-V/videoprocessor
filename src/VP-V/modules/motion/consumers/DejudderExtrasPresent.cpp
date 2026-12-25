@@ -867,6 +867,8 @@ namespace Vpv
 				// extra is at exactly k/N.
 				// Interpolation: the picture at the refresh's true phase (strength 1).
 				// Render-ahead: the planner's shift (the same rules, from the planned phase).
+				// F102 (MASTER-WORK-ORDER Rev 6): preserve full requested strength; do NOT silently clamp > 0.75 to 0.75.
+				// Shifting A's first refresh on uneven cadences requires the post-Move scheduling hook.
 				const float shift = queuedMode ? plannedShift : strength * static_cast<float>(dejudderEvenCycle > 0 ?
 					static_cast<double>(extras + 1) / dejudderEvenCycle : decision.delta);
 				// Render-ahead gate: X, an extra's GPU time (warp, vectors and render), on every

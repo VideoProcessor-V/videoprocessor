@@ -738,6 +738,7 @@ struct VpvHostAccess::ImplState
 	VpDebander::Module debander;
 	VpDebander::Params vpDebandParams;
 	double debandThreshold = 0.0;
+	bool debandThresholdMeasured = false;   // F115: true once EntrancePlanner evaluates debandThreshold on a non-temporal frame
 	std::string debandLogged;
 	DetailPulse::Module detailPulse;
 	DetailPulse::Params detailPulseParams;
@@ -1163,6 +1164,9 @@ struct VpvHostAccess::ImplState
 	std::atomic<uint64_t> publishedFrameGeneration{ 0 };
 	std::atomic<uint64_t> publishedFormatKey{ 0 };
 	std::atomic<uint8_t> publishedDrawFileNominalRange{ 0 };
+	// F45: lock-free cached scene-cut flag sampled in PlanOutputs outside r.m_queueMutex so
+	// TryResolveQueueTarget never invokes SkeletonModule::SceneOf / st.sceneMutex under m_queueMutex.
+	std::atomic<bool> lastPlannedSceneCut{ false };
 	std::string unknownSourceRangeLogged;
 	bool drawNativeRgbUpload = false;
 	bool lastLossless422Upload = false;
@@ -1539,6 +1543,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	FileFrameSlotGate m_fileSlotGate;
 	Vpv::QueueTiming::TimedFileState m_timedFile;
 	std::atomic<int> m_queueDelayBudgetMs{ 0 };
+	std::atomic<bool> m_queueDelayBudgetConfigured{ false };
 	mutable std::mutex m_queueHoldMutex;
 	QueueHold m_queueHold;
 	std::string m_queueHoldLogged;

@@ -1004,18 +1004,30 @@ if (b.x < blocks.x && b.y < blocks.y) {
         // Mixed seam rescue: when flat/zero neighbors pulled `med` away from confident global pan, allow gv to win
         // only under strict photometric dominance (<= 0.5 8-bit LSB/px quantization floor = 72/144 and <= 1/4 best_sad).
         bool gvDom = (gv_sad < best_sad) && (gv_sad <= 0.25 * best_sad) && (gv_sad <= 72.0);
-        if (flat0d || edge1dX || edge1dY || gvDom) {
+        // F84: keep an indistinguishable flat block still when its local candidate is already stationary.
+        bool flatStillHold = flat0d && length(best) <= 0.25 && gv_sad >= best_sad;
+        if (!flatStillHold && (flat0d || edge1dX || edge1dY || gvDom)) {
             best = gvc;
             best_sad = gv_sad;
         }
     }
     vec2 fbest = best;
+    float int_sad = best_sad;
+    bool moved_half = false;
     for (int dy = -1; dy <= 1; dy++)
         for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0) continue;
             vec2 v = best + 0.5 * vec2(dx, dy);
             float s = sad_sub(o, v);
-            if (s < best_sad) { best_sad = s; fbest = v; }
+            // F85: bilinear half-sample interpolation lowers uncorrelated grain std by
+            // sqrt((1 + 0.5) / 2) = sqrt(0.75) on cardinal steps and sqrt((1 + 0.25) / 2) = sqrt(0.625)
+            // on diagonal steps; gate against int_sad (no scan-order compounding across candidates).
+            float half_gain = (dx != 0 && dy != 0) ? 0.7905694 : 0.8660254;
+            if (s < int_sad * half_gain && (!moved_half || s < best_sad)) {
+                best_sad = s;
+                fbest = v;
+                moved_half = true;
+            }
         }
 #ifdef COST_W
     // The engine's trust weight stays with its own vector (within a half-size pixel).
@@ -1224,7 +1236,9 @@ if (run && lead) {
             bool edge1dY = !has_dx && has_dy && abs(gvc.y - best.y) <= 1.0 && abs(best.y) >= 1.0;
             // Mixed seam rescue: mirror REFINE_BODY_SERIAL bit-identically (<= 0.5 LSB/px = 72/144 and <= 1/4 best_sad).
             bool gvDom = (gs < best_sad) && (gs <= 0.25 * best_sad) && (gs <= 72.0);
-            if (flat0d || edge1dX || edge1dY || gvDom) {
+            // F84: mirror REFINE_BODY_SERIAL bit-identically (keep an indistinguishable flat block still when stationary).
+            bool flatStillHold = flat0d && length(best) <= 0.25 && gs >= best_sad;
+            if (!flatStillHold && (flat0d || edge1dX || edge1dY || gvDom)) {
                 best = gvc;
                 best_sad = gs;
             }
@@ -1240,12 +1254,20 @@ if (run && li < 9 && li != 4)
 pb_sync();
 if (run && lead) {
     float best_sad = rf_best_sad[sub];
+    float int_sad = best_sad;
+    bool moved_half = false;
     vec2 fbest = best;
     for (int dy = -1; dy <= 1; dy++)
         for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0) continue;
             float s = rf_sads[sub * 16 + (dy + 1) * 3 + dx + 1];
-            if (s < best_sad) { best_sad = s; fbest = best + 0.5 * vec2(dx, dy); }
+            // F85: mirror REFINE_BODY_SERIAL bit-identically (cardinal sqrt(0.75), diagonal sqrt(0.625), no compounding).
+            float half_gain = (dx != 0 && dy != 0) ? 0.7905694 : 0.8660254;
+            if (s < int_sad * half_gain && (!moved_half || s < best_sad)) {
+                best_sad = s;
+                fbest = best + 0.5 * vec2(dx, dy);
+                moved_half = true;
+            }
         }
 #ifdef COST_W
     // The engine's trust weight stays with its own vector (within a half-size pixel).
@@ -1600,8 +1622,15 @@ if (b.x < blocks.x && b.y < blocks.y) {
     if (n >= 5) {
         vec2 med = vec2(vpu_median_upper(xs, n), vpu_median_upper(ys, n));
         if (f.z > 0.5) {
-            if (length(f.xy - med) > 1.0)
-                o.xy = med;   // an outlier: the neighbours' motion, still trusted
+            if (length(f.xy - med) > 1.0) {
+                // F83: replace only when the neighbour median matches at least as well photometrically.
+                float e_cur = sad_sub(b * 8, f.xy * 0.5) / 144.0;
+                float e_med = sad_sub(b * 8, med * 0.5) / 144.0;
+                if (e_med <= e_cur) {
+                    o.xy = med;
+                    o.w = e_med;
+                }
+            }
         } else if (neighbours >= 7) {
             float spread = 0.0;
             for (int k = 0; k < 9; k++)
@@ -4429,6 +4458,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		innerSettings.rollLo *= 0.5f;   // delta 14 R-A, in the inner's pixels
 		innerSettings.rollHi *= 0.5f;
 		innerSettings.holdFeatherPx *= 0.5f;
+		innerSettings.consistencyPixels *= 0.5f;   // F86: keep agreement tolerance constant in source pixels at 4K
 		innerSettings.occlusionFill = false;
 		innerSettings.pixelTrust = false;    // the outer makes M6's mask (audit 2026-10-14: wasted work)
 		if (!all)

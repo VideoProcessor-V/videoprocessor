@@ -89,7 +89,8 @@
 			lcPub.anchorPassValid = false;
 			lcPub.anchorRefsValid = false;
 			lcPub.trailValid = false;
-			lcPub.refinedFieldValid = true;
+			// F175: publish actual refined-field availability instead of unconditionally true.
+			lcPub.refinedFieldValid = false;
 			lastProductInputs_ = lcPub;
 			snapshot_ = BuildLiveTdProductSnapshot(lcPub);
 			if (snapshot_.engineRequested && slotIdx == 0)
@@ -220,6 +221,8 @@
 							nextDiag = "dim-mismatch";
 						else if (!(nextAr == effActiveAr))
 							nextDiag = "crop-mismatch";
+						else if (nextFacts != nullptr && nextFacts->fullRange != (source.repr.levels == PL_COLOR_LEVELS_FULL))
+							nextDiag = "range-mismatch";
 						else if (!ResolveP13CodeUnitForTargetBits(nTex, p13Next, source.repr.bits, cfg.sourceBits, nextCu))
 							nextDiag = "cu-mismatch";
 						else

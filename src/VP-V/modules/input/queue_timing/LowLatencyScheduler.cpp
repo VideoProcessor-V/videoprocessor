@@ -320,14 +320,26 @@ namespace LowLatency
 					phaseResidualRefreshes_ = residualSeconds / tDisp;
 				}
 
+				// F180: derive the nominal vsync cadence step for slower-than-display sources so normal
+				// multi-refresh holds (e.g. 30->60 N=2, 24->120 N=5, 24->60 3:2 pulldown) never count as
+				// slips while genuine clock drift above nominal cadence (e.g. 29.97->60) STILL counts and
+				// emits repeatPriorVsyncs for DXGI Present(1 + repeatPriorVsyncs).
+				const double rateRatio = tSrc / tDisp;
+				const int64_t nearestCadenceStep = (rateRatio >= (1.0 + kHalfRefreshBoundary))
+					? (std::max)(int64_t{ 1 }, static_cast<int64_t>(std::llround(rateRatio)))
+					: int64_t{ 1 };
+				const bool nearIntegerCadence = (nearestCadenceStep >= 2) &&
+					(std::fabs(rateRatio - static_cast<double>(nearestCadenceStep)) < kSlipHysteresisRefreshes);
+				const int64_t nominalStep = nearIntegerCadence ? nearestCadenceStep : int64_t{ 1 };
+
 				// Continuous O(1) phase evaluation against the active slip-rebased segment:
-				//   phi1to1 = (segmentResidualSeconds + (t_src(k) - segmentSourceTime)) / T_disp - expectedSegSteps
+				//   phi = (segmentResidualSeconds + (t_src(k) - segmentSourceTime)) / T_disp - expectedSegSteps
 				// Arrival time t_arr(k) is NEVER read here (jitter-immune).
-				// A slip fires ONLY when |phi1to1| >= kSlipTriggerRefreshes (0.55 T_disp), genuinely rebasing
+				// A slip fires ONLY when |phi| >= kSlipTriggerRefreshes (0.55 T_disp), genuinely rebasing
 				// anchorVsyncTimeSeconds_ and the active segment by +/- T_disp so post-slip phase lands at
 				// -/+0.45 T_disp (0.10 * T_disp hysteresis away from the opposite slip boundary).
 				const double segDtSrc = in.sourceTimeSeconds - segmentSourceTimeSeconds_;
-				const int64_t expectedSegSteps = (lastVsyncIndex_ - segmentVsyncIndex_) + 1;
+				const int64_t expectedSegSteps = (lastVsyncIndex_ - segmentVsyncIndex_) + nominalStep;
 				const double rawSegRefreshes = (segmentResidualSeconds_ + segDtSrc) / tDisp;
 				const double phi1to1 = rawSegRefreshes - static_cast<double>(expectedSegSteps);
 
@@ -340,11 +352,14 @@ namespace LowLatency
 				}
 				else if (phi1to1 <= -kSlipTriggerRefreshes)
 				{
-					// Source faster than display: immediate 1-frame drop; genuinely rebase anchor & segment by -T_disp.
+					// Source faster than nominal cadence: immediate 1-refresh slip; genuinely rebase anchor & segment by -T_disp.
 					const double phiAfter = phi1to1 + 1.0;
-					const int64_t nextIndex = lastVsyncIndex_;
-					const double nextTarget = lastTargetVsyncTimeSeconds_;
+					const int64_t vsyncDelta = nominalStep - 1;
+					const int64_t nextIndex = lastVsyncIndex_ + vsyncDelta;
+					const double nextTarget = segmentVsyncTimeSeconds_ +
+						static_cast<double>(nextIndex - segmentVsyncIndex_) * tDisp;
 					const double nextIdeal = nextTarget + phiAfter * tDisp;
+					const bool dropsSourceFrame = (vsyncDelta == 0);
 
 					anchorVsyncTimeSeconds_ -= tDisp;
 					segmentSourceTimeSeconds_ = in.sourceTimeSeconds;
@@ -361,13 +376,13 @@ namespace LowLatency
 
 					out.anchored = false;
 					out.targetVsyncIndex = nextIndex;
-					out.vsyncDelta = 0;
+					out.vsyncDelta = vsyncDelta;
 					out.idealDisplayTimeSeconds = nextIdeal;
 					out.targetVsyncTimeSeconds = nextTarget;
 					out.phaseResidualRefreshes = phiAfter;
 					out.schedulingHoldSeconds = nextTarget - in.sourceTimeSeconds;
-					out.dropFrame = true;
-					out.presentCount = 0;
+					out.dropFrame = dropsSourceFrame;
+					out.presentCount = dropsSourceFrame ? 0 : 1;
 					out.repeatPriorVsyncs = 0;
 					out.slip = slipPolicy_.Record(
 						SlipAction::Drop,
@@ -378,11 +393,10 @@ namespace LowLatency
 				}
 				else if (phi1to1 >= kSlipTriggerRefreshes)
 				{
-					// Source slower than display: immediate repeat; genuinely rebase anchor & segment by +repeatCount * T_disp.
 					const int64_t extraRepeats64 = (std::max)(int64_t{ 1 },
 						static_cast<int64_t>(std::floor(phi1to1 + kHalfRefreshBoundary)));
 					const uint32_t repeatCount = SaturateToUint32(extraRepeats64);
-					const int64_t vsyncDelta = 1 + static_cast<int64_t>(repeatCount);
+					const int64_t vsyncDelta = nominalStep + static_cast<int64_t>(repeatCount);
 					const int64_t nextIndex = lastVsyncIndex_ + vsyncDelta;
 					const double nextTarget = segmentVsyncTimeSeconds_ +
 						static_cast<double>(nextIndex - segmentVsyncIndex_) * tDisp;
@@ -411,18 +425,34 @@ namespace LowLatency
 					out.schedulingHoldSeconds = nextTarget - in.sourceTimeSeconds;
 					out.dropFrame = false;
 					out.presentCount = 1;
-					out.repeatPriorVsyncs = repeatCount;
-					out.slip = slipPolicy_.Record(
-						SlipAction::Repeat,
-						SlipReason::SourceSlowerThanDisplay,
-						repeatCount,
-						phi1to1);
-					out.diagnosticNote = FormatSlipReason(slipPolicy_.Counters());
+					// F180: for fractional pulldown slower than display (e.g. 24->60 ratio=2.5, nominalStep=1),
+					// steps up to ceil(rateRatio) (3 refreshes on 3:2) are normal cadence holds, not slips;
+					// any excess beyond that ceiling, or any slip above an integer cadence step (e.g. 29.97->60
+					// vsyncDelta=3 > nominalStep=2), IS recorded as a real repeat slip with repeatPriorVsyncs > 0.
+					const int64_t maxNominalStep = (!nearIntegerCadence && rateRatio >= (1.0 + kHalfRefreshBoundary))
+						? static_cast<int64_t>(std::ceil(rateRatio - 1e-9))
+						: nominalStep;
+					if (vsyncDelta <= maxNominalStep)
+					{
+						out.repeatPriorVsyncs = 0;
+						slipPolicy_.NoteFrameEvaluated();
+					}
+					else
+					{
+						const uint32_t slipRepeatCount = SaturateToUint32(vsyncDelta - maxNominalStep);
+						out.repeatPriorVsyncs = slipRepeatCount;
+						out.slip = slipPolicy_.Record(
+							SlipAction::Repeat,
+							SlipReason::SourceSlowerThanDisplay,
+							slipRepeatCount,
+							phi1to1);
+						out.diagnosticNote = FormatSlipReason(slipPolicy_.Counters());
+					}
 				}
 				else
 				{
-					// Steady 1:1 vsync cadence strictly inside (-kSlipTriggerRefreshes, +kSlipTriggerRefreshes).
-					const int64_t nextIndex = lastVsyncIndex_ + 1;
+					// Steady nominal cadence strictly inside (-kSlipTriggerRefreshes, +kSlipTriggerRefreshes).
+					const int64_t nextIndex = lastVsyncIndex_ + nominalStep;
 					const double nextTarget = segmentVsyncTimeSeconds_ +
 						static_cast<double>(nextIndex - segmentVsyncIndex_) * tDisp;
 					const double nextIdeal = nextTarget + phi1to1 * tDisp;
@@ -435,7 +465,7 @@ namespace LowLatency
 
 					out.anchored = false;
 					out.targetVsyncIndex = nextIndex;
-					out.vsyncDelta = 1;
+					out.vsyncDelta = nominalStep;
 					out.idealDisplayTimeSeconds = nextIdeal;
 					out.targetVsyncTimeSeconds = nextTarget;
 					out.phaseResidualRefreshes = phi1to1;

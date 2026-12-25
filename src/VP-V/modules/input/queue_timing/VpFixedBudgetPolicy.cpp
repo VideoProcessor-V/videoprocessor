@@ -58,7 +58,9 @@ namespace VpQueueTiming
 				next.note = "low latency (games): 1-frame queue, delay hold off";
 				return next;
 			}
-			budgetMs = EffectiveBudgetMsForMode(mode, c.budgetMs, false);
+			budgetMs = EffectiveBudgetMsForMode(mode, c.budgetMs, false, c.hasExplicitBudget || c.budgetMs > 0);
+			if (mode == VpSkeleton::Admission::LatencyMode::AvrSafe && budgetMs > Vpv::QueueDefaults::kAvrSafeDelayMs)
+				budgetMs = Vpv::QueueDefaults::kAvrSafeDelayMs;
 		}
 		DelayBudget::Plan plan;
 		double transferMs = 0.0;   // the plan's capture transfer (timestamps mark a frame's start)

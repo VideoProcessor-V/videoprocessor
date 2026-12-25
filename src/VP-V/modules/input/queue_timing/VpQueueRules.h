@@ -22,8 +22,26 @@
 #include <cstddef>
 #include <cstdint>
 
+// Single tested queue-target convention constant (verified against Bill's AlphaQueuePolicy.h:96-118
+// and LibplaceboVideoRenderer.cpp:28004-28041): CanDequeue checks queueDepth >= desired (startup)
+// and queueDepth > HealthyLowWater(desired) = desired - 1 (steady state), which compares
+// m_frameQueue.size() BEFORE a frame leaves (depth_before_leave).
+namespace VpQueueTiming
+{
+	constexpr bool kBillCountsTargetBeforeLeave = true;
+	constexpr int kBillTargetToVpvPreLeaveOffset = kBillCountsTargetBeforeLeave ? 0 : 1;
+}
+
 namespace VpQueueRules
 {
+	inline constexpr int ToVpvQueueTarget(int billTargetFrames)
+	{
+		return billTargetFrames > 0 ? (billTargetFrames + VpQueueTiming::kBillTargetToVpvPreLeaveOffset) : 0;
+	}
+	inline constexpr int RemainingAfterLeave(int vpvQueueTarget)
+	{
+		return vpvQueueTarget > 0 ? (vpvQueueTarget - 1) : 0;
+	}
 	using AlphaQueuePolicy::NormalizeDesiredDepth;
 	using AlphaQueuePolicy::ValidFrameRateOrDefault;
 	using AlphaQueuePolicy::ActivePicturePreviewWindow;
@@ -169,6 +187,16 @@ namespace VpQueueRules
 	// the stale-age rule above (100 ms beyond the frame-count target) left up to ~100 ms of backlog
 	// in place after a start-up or render stall - the total delay stayed above the budget. With a
 	// hold, a backlog is a head older than the hold by more than two frames; it is shed to target.
+	// F45: When a drift drop is pending outside a scene cut, wait a bounded window (at most 1.0 s)
+	// for a scene cut to hide the drop before falling back visibly to an immediate drop.
+	constexpr double kMaxCutHideWaitSeconds = 1.0;
+	inline bool ShouldDeferDropForSceneCut(bool sceneCutDetected, double waitSeconds, double maxWaitSeconds = kMaxCutHideWaitSeconds)
+	{
+		if (sceneCutDetected)
+			return false;
+		return waitSeconds >= 0.0 && maxWaitSeconds > 0.0 && waitSeconds < maxWaitSeconds;
+	}
+
 	inline bool ShouldShedHeldBacklog(size_t queueDepth, size_t desiredDepth, double headAgeMs, double holdMs,
 		double frameRateHz)
 	{
@@ -348,4 +376,10 @@ namespace VpQueueRules
 		return static_cast<size_t>((std::max)(1.0, std::ceil(seconds * frameRateHz)));
 	}
 
+}
+
+namespace VpQueueTiming
+{
+	using VpQueueRules::kMaxCutHideWaitSeconds;
+	using VpQueueRules::ShouldDeferDropForSceneCut;
 }

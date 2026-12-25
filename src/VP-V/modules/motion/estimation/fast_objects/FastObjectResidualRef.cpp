@@ -2151,8 +2151,10 @@ namespace FastObjects
 					{
 						const double meanCb = sumCb / static_cast<double>(area);
 						const double meanCr = sumCr / static_cast<double>(area);
-						const double cbSnr = std::fabs(meanCb) * std::sqrt(static_cast<double>(area)) / std::sqrt(std::fmax(baseDiffVarCb, 1e-24));
-						const double crSnr = std::fabs(meanCr) * std::sqrt(static_cast<double>(area)) / std::sqrt(std::fmax(baseDiffVarCr, 1e-24));
+						// F150: include local luma noise variance floor so pure grain cannot trigger false chroma protection.
+						const double localNoiseVarFloor = rmsSigmaY * rmsSigmaY;
+						const double cbSnr = std::fabs(meanCb) * std::sqrt(static_cast<double>(area)) / std::sqrt(std::fmax(std::fmax(baseDiffVarCb, localNoiseVarFloor), 1e-24));
+						const double crSnr = std::fabs(meanCr) * std::sqrt(static_cast<double>(area)) / std::sqrt(std::fmax(std::fmax(baseDiffVarCr, localNoiseVarFloor), 1e-24));
 						intSnr = std::sqrt(lumaIntSnr * lumaIntSnr + cbSnr * cbSnr + crSnr * crSnr);
 					}
 

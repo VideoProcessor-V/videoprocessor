@@ -11,8 +11,9 @@
 void VpvHostAccess::RendererState::SetQueueDelayBudget(int totalMs)
 {
 	const int clamped = totalMs > 0 ? totalMs : 0;
+	const bool wasConfigured = m_queueDelayBudgetConfigured.exchange(true, std::memory_order_acq_rel);
 	const int previous = m_queueDelayBudgetMs.exchange(clamped, std::memory_order_acq_rel);
-	if (previous != totalMs)
+	if (!wasConfigured || previous != totalMs)
 		// VPV-FALLBACK info-only: user delay-budget setting change log (0 = frame-count mode), not a runtime fallback
 		DebugLog::Log("Delay budget: %d ms total (0 = frame-count queue)", clamped);
 	m_queueChanged.notify_all();
@@ -62,12 +63,14 @@ void VpvHostAccess::RendererState::UpdateQueueDelayHold(
 	ImplState* const impl = implHold.get();
 	const bool original = impl && impl->pipelineSlots.OriginalPathway();
 	const int budgetMs = m_queueDelayBudgetMs.load(std::memory_order_acquire);
+	const bool budgetConfigured = m_queueDelayBudgetConfigured.load(std::memory_order_acquire);
 	const int effectiveBudgetMs = (impl && !original)
-		? VpQueueTiming::EffectiveBudgetMsForMode(impl->EffectiveLatencyMode(), budgetMs, false)
+		? VpQueueTiming::EffectiveBudgetMsForMode(impl->EffectiveLatencyMode(), budgetMs, false, budgetConfigured)
 		: 0;
 	const bool lowLatency = impl && impl->EffectiveLowLatency();
 	QueueTimingPolicy::HoldContext context;
 	context.budgetMs = (impl && !original) ? budgetMs : 0;
+	context.hasExplicitBudget = (impl && !original) && budgetConfigured;
 	context.sourceRateHz = sourceRateHz;
 	context.signalRateHz = signalRateHz;
 	context.lowLatency = lowLatency;

@@ -146,12 +146,14 @@ namespace MotionAhead
 	// hands the producer no frame), else the queued frames ahead, never below the depth, and never above kMaxLead
 	// (also when the depth is larger: 120p's time-based depth 8 and 240p's 16 are held to the ceiling). Where the queue held exactly the
 	// depth (60p with 4 queued ahead) the lead is the depth: the old behaviour.
-	inline int LeadFor(int depth, size_t queuedAhead)
+	// IN-07: optional declaredNeed caps look-ahead strictly to what active consumers declared (0 = legacy full lead).
+	inline int LeadFor(int depth, size_t queuedAhead, int declaredNeed = 0)
 	{
 		if (depth <= 0)
 			return 0;
-		const int queued = static_cast<int>((std::min)(queuedAhead, static_cast<size_t>(kMaxLead)));
-		return (std::min)(kMaxLead, (std::max)(depth, queued));
+		const int ceiling = (declaredNeed > 0) ? (std::min)(kMaxLead, declaredNeed) : kMaxLead;
+		const int queued = static_cast<int>((std::min)(queuedAhead, static_cast<size_t>(ceiling)));
+		return (std::min)(ceiling, (std::max)(depth, queued));
 	}
 	// refs/109 F1 (AUDIT-R, owner accepted 2026-11-11): the cap BINDS when the look-ahead runs and either the queue holds more frames
 	// ahead than kMaxLead (60p with the standard 250 ms queue: 14-15 ahead, lead 6) or the depth itself is above it (120p's 8, 240p's 16).

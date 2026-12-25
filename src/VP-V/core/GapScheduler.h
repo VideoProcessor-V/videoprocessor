@@ -5,6 +5,7 @@
 #include "LaneInterfaces.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <vector>
@@ -46,6 +47,16 @@ public:
     uint32_t ChunkCapUs() const { return m_capUs; }
 
     // settingUs > 0 wins; otherwise about period/8 clamped to [100, 1000] us (no fixed rate assumed).
+    // F155: split >3 MP analysis-ahead work into bounded tile sub-steps sized to fit DerivedChunkCapUs
+    // rather than raising the 3 MP cap (which would only shift stalls to 4K60).
+    static uint32_t RecommendedSplitSteps(double estimatedWorkUs, uint32_t chunkCapUs)
+    {
+        if (!(estimatedWorkUs > 0.0) || chunkCapUs == 0u)
+            return 1u;
+        const double steps = std::ceil(estimatedWorkUs / static_cast<double>(chunkCapUs));
+        return steps >= 1.0 ? (steps > 64.0 ? 64u : static_cast<uint32_t>(steps)) : 1u;
+    }
+
     static uint32_t DerivedChunkCapUs(double framePeriodMs, uint32_t settingUs)
     {
         if (settingUs > 0) return settingUs;

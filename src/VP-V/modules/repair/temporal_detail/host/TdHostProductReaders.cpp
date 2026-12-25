@@ -367,7 +367,8 @@ imageStore(out_rec_y, p, vec4(recCode, 0.0, 0.0, 0.0));
 #endif
 #if defined(TD_BR_HAS_P10) && TD_BR_HAS_P10
 vec4 gs = gs_fetch(p);
-float cleanCode = storeZero + (gs.w + gs.x + gs.y) * u_store_scale;
+// F26: u_p10_code_scale converts P10 split codes into TD's native sourceBits code domain (1.0 exact, DepthScale(sourceBits) on Q6 rescale).
+float cleanCode = storeZero + (gs.w + gs.x + gs.y) * u_p10_code_scale * u_store_scale;
 imageStore(out_clean_y, p, vec4(cleanCode, 0.0, 0.0, 0.0));
 #endif
 )GLSL";
@@ -935,11 +936,12 @@ imageStore(out_mm, ivec2(p.x + 2 * TD_BR_MCW, p.y), mm2);
 			outInput.forensicStep10 = forensicStep10;
 			outInput.p16SourceBits = (haveCur && cur.sourceBits > 0) ? static_cast<int>(cur.sourceBits) : 0;
 			const double baseLsbStep = DepthScale(effP16Bits) * (std::max)(1.0, forensicStep10);
-			if ((outInput.codingGrid.valid && outInput.codingGrid.stepMean > DepthScale(effP16Bits)) || forensicStep10 > 1.05)
+			// F92: blockiness ratio (codingGrid.stepMean) is NOT a quantization step in code units.
+			// Use only the measured forensic step prior until F158 supplies calibrated coding evidence ahead.
+			if (forensicStep10 > 1.05)
 			{
 				outInput.hasStepPrior = true;
-				outInput.estimatedStepDelta = (outInput.codingGrid.valid && outInput.codingGrid.stepMean > baseLsbStep)
-					? outInput.codingGrid.stepMean : baseLsbStep;
+				outInput.estimatedStepDelta = baseLsbStep;
 				if (standIns != nullptr)
 					standIns->Clear(StandInKind::StepPriorDefault);
 			}

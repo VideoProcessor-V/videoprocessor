@@ -2550,10 +2550,9 @@ namespace Vpv
             QStringLiteral("linear (downscale after a doubler)"));
         upscaleLight->setItemText(upscaleLight->findData(QStringLiteral("gamma")), QStringLiteral("gamma (all)"));
         upscaleLight->setToolTip(QStringLiteral(
-            "The light domain while the blend is on (both branches always share it). Linear: after a CNN doubler "
-            "the picture is scaled down from 2x in linear light; without a CNN the plain upscale is in gamma light "
-            "(libplacebo upscales in linear light only through sigmoid, which is kept off because it clips "
-            "above-white). Gamma: gamma light everywhere, like madVR."));
+            "Light domain for frames that are upscaled. Currently inactive; enabled with adaptive upscale / hybrid scalers (Batch 8.3)."));
+        upscaleLight->setProperty("greyedOff", true);
+        upscaleLight->setEnabled(false);
         auto* upscaleRoute = addChoice(QStringLiteral("4K route pre-render upscale"),
             QStringLiteral("upscale_route"), { QStringLiteral("off"), QStringLiteral("rebased_only"), QStringLiteral("always_4k") });
         upscaleRoute->setItemText(upscaleRoute->findData(QStringLiteral("off")), QStringLiteral("Off"));
@@ -2589,12 +2588,14 @@ namespace Vpv
                 upscaleRoute, upscaleSharp, upscaleSafe]()
             {
                 const bool on = effectiveChoiceValue(upscaleOn) == QStringLiteral("on");
-                for (QWidget* row : { static_cast<QWidget*>(upscaleWBase), static_cast<QWidget*>(upscaleSuperres),
-                        static_cast<QWidget*>(upscaleLight) })
+                for (QWidget* row : { static_cast<QWidget*>(upscaleWBase), static_cast<QWidget*>(upscaleSuperres) })
                 {
                     row->setProperty("greyedOff", !on);
                     row->setEnabled(on);
                 }
+                // F168: keep Upscale light greyed out until Batch 8.3 hybrid scalers connect it.
+                upscaleLight->setProperty("greyedOff", true);
+                upscaleLight->setEnabled(false);
                 const QString routeVal = effectiveChoiceValue(upscaleRoute);
                 const bool routeOn = !routeVal.isEmpty() && routeVal != QStringLiteral("off");
                 const bool branchesOn = on || routeOn;

@@ -914,7 +914,8 @@ namespace TdV2
 			bool allowRingCache = true,
 			bool useNorm16 = false,
 			double nativeCodeUnit = 1.0,
-			const ActiveRect& active = ActiveRect{})
+			const ActiveRect& active = ActiveRect{},
+			double p10CodeScale = 1.0)
 		{
 			outHasClean = false;
 			if (!gpu || !dispatch || !srcYTex || srcYTex->params.w <= 0 || srcYTex->params.h <= 0 || !(codeUnit > 0.0))
@@ -1080,13 +1081,16 @@ namespace TdV2
 				descs.push_back(VpvGpu::Storage("out_clean_y", slot.codeTex));
 			}
 			float uCu = static_cast<float>(codeUnit);
-			pl_shader_var vars[2] = {
+			float uP10CodeScale = static_cast<float>((p10CodeScale > 0.0 && std::isfinite(p10CodeScale)) ? p10CodeScale : 1.0);
+			pl_shader_var vars[3] = {
 				VpvGpu::Var("u_code_unit", &uCu),
-				VpvGpu::Var("u_store_scale", &uStoreScale)
+				VpvGpu::Var("u_store_scale", &uStoreScale),
+				VpvGpu::Var("u_p10_code_scale", &uP10CodeScale)
 			};
+			const int nVars = (p10Frame != nullptr) ? 3 : 2;
 			if (!VpvGpu::PassWithParamSsboOverflow(
 				gpu, dispatch, bridgeSsboPool, "td_stage4_unpack_luma_codes", hdr, kShaderUnpackLumaCodesBody,
-				descs.data(), static_cast<int>(descs.size()), vars, 2,
+				descs.data(), static_cast<int>(descs.size()), vars, nVars,
 				Gpu::Detail::GroupsFor(w, 16), Gpu::Detail::GroupsFor(h, 16), 0, 16, 16))
 			{
 				slot.valid = false;

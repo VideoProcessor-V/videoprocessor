@@ -705,6 +705,11 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 				ActivePictureDiscardReason::BacklogRecovery);
 			dropped.frame.SourceBufferRelease();
 			const uint64_t totalDropped = r.m_droppedFrames.fetch_add(1, std::memory_order_relaxed) + 1u;
+			// F13: dropping newly arrived frame K+1 already consumed one source frame period; signal
+			// lowLatencyDiscontinuityPending atomically (cross-thread safe Capture -> Render thread
+			// PlanOutputs calls lowLatencyScheduler.OnDiscontinuity() before scheduling K+2) so
+			// Competitive drops are never paired with a spurious repeat on K+2.
+			sDrop->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
 			// F61: record real low-latency slip drop (zero allocation).
 			VpDiagnostics::RecordRendererFrame(
 				DiagnosticHistory::StageDropped,

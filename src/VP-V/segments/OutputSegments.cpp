@@ -756,7 +756,9 @@ namespace OutputSegments
 		}
 		req.sourceCrop = sourceFrame.crop;
 		req.targetCrop = targetFrame.crop;
-		req.lightContext.fullRange = pl_color_levels_guess(&sourceFrame.repr) == PL_COLOR_LEVELS_FULL;
+		// F93: the light-level table feeds studio-limited luma codes (P11/P4), so build for limited range
+		// regardless of full-range source signalling (e.g. full-range Dolby Vision tunnel).
+		req.lightContext.fullRange = false;
 		req.lightContext.sourcePeakNits = sourceFrame.color.hdr.max_luma > 0.0f ? static_cast<double>(sourceFrame.color.hdr.max_luma) : 0.0;
 		req.lightContext.sourceMinNits = sourceFrame.color.hdr.min_luma > 0.0f ? static_cast<double>(sourceFrame.color.hdr.min_luma) : 0.0;
 		req.lightContext.displayPeakNits = targetFrame.color.hdr.max_luma > 0.0f ? static_cast<double>(targetFrame.color.hdr.max_luma) : 0.0;

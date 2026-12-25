@@ -92,6 +92,9 @@ struct QueueFlightStateT
 
     // mutable ONLY because TryResolveQueueTarget accesses via `const RendererState* const rs`.
     mutable std::atomic<uint64_t> startupSlackOverrideCount{ 0 };
+    // F45: bounded cut-hide wait state for non-stall drift drops (guarded by r.m_queueMutex; survives WaitForDequeue).
+    mutable int64_t driftDropCutWaitStartQpc = 0;
+    mutable std::atomic<uint64_t> driftDropCutTimeoutCount{ 0 };
 
     // ---- 4 postRenderBacklog* fields (ALL read/write/clear coherently under r.m_queueMutex) ----
     // No direct reads or writes permitted outside QueueFlightStateT helpers.
@@ -151,6 +154,8 @@ struct QueueFlightStateT
             pendingDequeuedStateTransition.store(false, std::memory_order_release);
             ClearInFlightLocked();
             startupSlackOverrideCount.store(0u, std::memory_order_relaxed);
+            driftDropCutWaitStartQpc = 0;
+            driftDropCutTimeoutCount.store(0u, std::memory_order_relaxed);
             DisarmPostRenderBacklogCheckLocked();
             backlogRun.Reset();
             return;
@@ -159,6 +164,7 @@ struct QueueFlightStateT
             pendingLowLatencyDrop.store(false, std::memory_order_release);
             pendingDequeuedStateTransition.store(true, std::memory_order_release);
             ClearInFlightLocked();
+            driftDropCutWaitStartQpc = 0;
             DisarmPostRenderBacklogCheckLocked();
             backlogRun.Reset();
             return;
@@ -166,6 +172,7 @@ struct QueueFlightStateT
         case ResetMode::StopTeardown:
             DisarmPostRenderBacklogCheckLocked();
             ClearInFlightLocked();
+            driftDropCutWaitStartQpc = 0;
             backlogRun.Reset();
             return;
 
@@ -176,6 +183,7 @@ struct QueueFlightStateT
 
         case ResetMode::BacklogDrop:
             DisarmPostRenderBacklogCheckLocked();
+            driftDropCutWaitStartQpc = 0;
             backlogRun.Reset();
             return;
         }

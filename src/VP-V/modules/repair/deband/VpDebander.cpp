@@ -79,14 +79,16 @@ if (p.x < sz.x && p.y < sz.y) {
         float jnd_scale = 1.0;
 #ifdef P12_JND
         // P12 channel layout (LightLevelBlocks.h): (J_surround, J_local, V, conf).
-        // Derived from Barten/Weber contrast visibility V (JNDs per 10-bit code): scale inversely
-        // with V, blended by conf so uncalibrated/low-confidence blocks remain light-neutral (1.0).
+        // Derived from Barten/Weber contrast visibility V (JNDs per 10-bit code): scale directly
+        // with V (stronger in dark scenes where V is high, gentler in bright scenes, F16 / Owner 2026-11-01),
+        // blended by conf so uncalibrated/low-confidence blocks remain light-neutral (1.0).
 #ifdef P12_CROP
         vec4 ll = texture(p12_light, pos * p12_scale - p12_org);
 #else
         vec4 ll = texture(p12_light, pos * p12_scale);
 #endif
-        jnd_scale = mix(1.0, clamp(1.0 / max(ll.z, 1e-3), 0.5, 1.5), clamp(ll.w, 0.0, 1.0));
+        // F16: stronger debanding in dark scenes where V (ll.z) is high, gentler in bright scenes (Owner 2026-11-01).
+        jnd_scale = mix(1.0, clamp(ll.z, 0.5, 1.5), clamp(ll.w, 0.0, 1.0));
 #endif
         float tex_damp = 1.0;
 #if defined(P11_TENSOR) && !defined(SPLIT)
@@ -1332,8 +1334,9 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 			const double planeLines = 1080.0 * params.radiusScale * h / (std::max)(1, luma->params.h);
 			const double baseSplitScale = GrainPreserve::GrainScale(planeLines);
 			const double laneSplitScale = static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0;
+			// F17: floor the deband low-band scale at 1.0 on YCbCr luma so soft grain is preserved at 720p and below.
 			const double splitScale = (plane == 0 && ycbcr)
-				? (planeLines < 1080.0 ? laneSplitScale : (std::max)(baseSplitScale, laneSplitScale))
+				? (std::max)(1.0, (std::max)(baseSplitScale, laneSplitScale))
 				: baseSplitScale;
 			const float alongStep = static_cast<float>(GrainPreserve::kSplitAlongStep * splitScale);
 			const float cohEps = static_cast<float>(GrainPreserve::kSplitTensorEps);

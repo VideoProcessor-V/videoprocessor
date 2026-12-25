@@ -58,7 +58,8 @@ namespace VpMotion
 				s.why = "the shared pair does not end at the gap's first frame";
 				return s;
 			}
-			if (!lastCauseIsGap || currentEpoch != pairEpoch + 1) {
+			// F166: allow the gap seed when the gap cause is already active on the current epoch or stepped exactly once.
+			if (!lastCauseIsGap || (currentEpoch != pairEpoch && currentEpoch != pairEpoch + 1)) {
 				s.why = "the vectors-valid state moved for more than the gap";
 				return s;
 			}

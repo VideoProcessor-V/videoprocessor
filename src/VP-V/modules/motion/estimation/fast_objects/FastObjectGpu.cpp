@@ -5422,8 +5422,10 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 					double intSnr = lumaIntSnr;
 					if (hasChroma)
 					{
-						const double cbSnr = std::fabs(sumCb) / (std::sqrt(std::fmax(baseDiffVarCb, 1e-24)) * std::sqrt(static_cast<double>(area)));
-						const double crSnr = std::fabs(sumCr) / (std::sqrt(std::fmax(baseDiffVarCr, 1e-24)) * std::sqrt(static_cast<double>(area)));
+						// F150: mirror FastObjectResidualRef.cpp CPU parity (include local luma noise variance floor).
+						const double localNoiseVarFloor = rmsSigmaY * rmsSigmaY;
+						const double cbSnr = std::fabs(sumCb) / (std::sqrt(std::fmax(std::fmax(baseDiffVarCb, localNoiseVarFloor), 1e-24)) * std::sqrt(static_cast<double>(area)));
+						const double crSnr = std::fabs(sumCr) / (std::sqrt(std::fmax(std::fmax(baseDiffVarCr, localNoiseVarFloor), 1e-24)) * std::sqrt(static_cast<double>(area)));
 						intSnr = std::sqrt(lumaIntSnr * lumaIntSnr + cbSnr * cbSnr + crSnr * crSnr);
 					}
 					if (peakSnr < seedSigma && intSnr < seedSigma) continue;

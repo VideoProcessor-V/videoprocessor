@@ -371,6 +371,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 	// the readings (the content's level step; the bitrate quality),
 	// held along the de-judder's vectors when they exist for it.
 	debandThreshold = 0.0;
+	debandThresholdMeasured = false;
 	vpDebandParams = VpDebander::Params();
 	std::string debandState;
 	const bool debandSlotRuns = pipelineSlots.Runs(PipelineSlots::Id::RepairDeband);
@@ -395,6 +396,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 			debandThreshold = (std::max)(debandThreshold, 1.5 * std::pow(2.0, (std::max)(0, depth - 8)));
 		if (temporal)
 			debandThreshold = 0.0;
+		debandThresholdMeasured = !temporal;
 		vpDebandParams.thresholdCodes = debandThreshold;
 		vpDebandParams.colorDepth = depth;
 		vpDebandParams.radiusScale = nativeHeight * rebaseFactor / 1080.0;
@@ -426,6 +428,14 @@ void VpvHostAccess::ImplState::PlanEntrance(
 	}
 	else if (!dvVpDebandSkipped && !debandLogged.empty())
 		debandState = "VP deband: off";
+	// F115: refresh libplacebo deband yield from this frame's measured VP deband threshold (e.g., 0.0 on clean 8-bit).
+	RefreshDebandYield(pipelineSlots.OriginalPathway());
+	if (!pipelineSlots.OriginalPathway())
+	{
+		if (!debandYieldedToVp && renderParams.deband_params == &debandParams && !vpvSettings.debandGrain)
+			debandParams.grain = 0.0f;
+		ApplyYieldedDebandGrainPolicy();
+	}
 	if (!debandState.empty() && debandState != debandLogged)
 	{
 		debandLogged = debandState;
@@ -638,6 +648,7 @@ void VpvHostAccess::ImplState::ResetEntrancePlan()
 	rebaseKernelLastMoments = 0;
 	rebaseFade = 1.0;
 	debandThreshold = 0.0;
+	debandThresholdMeasured = false;
 	vpDebandParams = VpDebander::Params();
 	detailPulseRuns = textureRestoreRuns = false;
 	ResetDetailRestoreParams();

@@ -471,6 +471,7 @@
 
 		VpSkeleton::AcquireResult p10Res;
 		const GrainSplit::Gpu::Frame* p10Frame = nullptr;
+		double p10CodeScale = 1.0;
 		const char* p10Diag = "ok";
 		if (!perPictureOnly && curMemo.Valid() && seq != 0u)
 		{
@@ -482,8 +483,39 @@
 				const GrainSplit::Gpu::Frame* cand = GrainSplit::Gpu::FrameOf(p10Res);
 				const bool floatCompact = (cand != nullptr && cand->storage == GrainSplit::Storage::Compact &&
 					srcY->params.format != nullptr && srcY->params.format->type == PL_FMT_FLOAT);
-				if (!floatCompact && GrainSplit::Gpu::Fits(cand, w, h, expectedB, splitScale, cuY, 0, seq, gsRect))
+				const bool exactFit = GrainSplit::Gpu::Fits(cand, w, h, expectedB, splitScale, cuY, 0, seq, gsRect);
+				// F26: validate Q6 LaneSlot bit-layout (mirroring VpDebander.cpp:1846-1884) and resolve
+				// the explicit code-domain multiplier passed to kShaderUnpackLumaCodesBody.
+				const bool unorm1 = (srcY->params.format != nullptr &&
+					srcY->params.format->type == PL_FMT_UNORM && srcY->params.format->num_components == 1);
+				const int compDepth = unorm1 ? srcY->params.format->component_depth[0] : 0;
+				const int sampleDepth = (source.repr.bits.sample_depth > 0) ? source.repr.bits.sample_depth : compDepth;
+				const int bitShift = source.repr.bits.bit_shift;
+				const bool hasActiveCrop = (gsRect.x0 > 0 || gsRect.y0 > 0 ||
+					(gsRect.x1 > 0 && gsRect.x1 < w) || (gsRect.y1 > 0 && gsRect.y1 < h));
+				constexpr double kLaneQ6CodeUnit = 64.0 / 65535.0;
+				const bool q6FrameFits = !exactFit && cand != nullptr &&
+					GrainSplit::Gpu::CheckFit(cand, w, h, expectedB, splitScale, kLaneQ6CodeUnit, 0, seq) ==
+						GrainSplit::Gpu::FitResult::Fits;
+				const P10LumaReuseDecision p10Reuse = ResolveP10CodeScale(
+					exactFit,
+					p10Res.source == VpSkeleton::AcquireSource::LaneSlot,
+					floatCompact,
+					cfg.sourceBits,
+					cuY,
+					cand != nullptr ? cand->codeUnit : 0.0,
+					unorm1,
+					compDepth,
+					sampleDepth,
+					bitShift,
+					source.repr.levels == PL_COLOR_LEVELS_FULL,
+					hasActiveCrop,
+					q6FrameFits);
+				if (p10Reuse.accepted)
+				{
 					p10Frame = cand;
+					p10CodeScale = p10Reuse.p10CodeScale;
+				}
 				else
 					p10Diag = floatCompact ? "float-compact" : "fit-mismatch";
 			}
@@ -576,7 +608,7 @@
 		pl_tex curCleanOrCodeTex = gpu_->EnsureCodeRingLuma(
 			gpu, dispatch, seq, srcY, cfg.sourceBits, cuY,
 			p10Frame, needRecYScratch ? gpu_->recYScratchTex : nullptr, hasCleanY, totalDispatches, !perPictureOnly,
-			useNative16Y, nativeCuY, effActiveAr);
+			useNative16Y, nativeCuY, effActiveAr, p10CodeScale);
 		if (curCleanOrCodeTex == nullptr)
 			return false;
 		pl_tex recYCodeTex = needRecYScratch ? gpu_->recYScratchTex : curCleanOrCodeTex;

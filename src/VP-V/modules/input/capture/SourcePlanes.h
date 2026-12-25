@@ -85,6 +85,7 @@ namespace Vpv
 			pl_color_repr repr{};
 			pl_color_space color{};
 			pl_rect2df crop{ 0.0f, 0.0f, 0.0f, 0.0f };   // active picture rect in luma-plane pixels (empty = full plane)
+			bool hasCropRecord = false;                   // TG X-03: true only when crop belongs specifically to this queued frame seq
 			int sourceBits = 0;       // G8: canonical source bit depth (repr.bits / SourceUnpack::SourceBits; never output link bits)
 			bool rgb = false;         // repr.sys == RGB: no luma plane
 			bool fullRange = false;   // repr.levels == FULL
@@ -242,6 +243,7 @@ namespace Vpv
 				s.repr = image.repr;
 				s.color = image.color;
 				s.crop = image.crop;
+				s.hasCropRecord = true;
 				s.sourceBits = image.repr.bits.color_depth > 0 ? image.repr.bits.color_depth : image.repr.bits.sample_depth;
 				s.rgb = image.repr.sys == PL_COLOR_SYSTEM_RGB;
 				s.fullRange = image.repr.levels == PL_COLOR_LEVELS_FULL;

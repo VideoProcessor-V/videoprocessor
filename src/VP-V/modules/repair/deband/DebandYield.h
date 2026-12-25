@@ -41,9 +41,11 @@ namespace DebandYield
 
 	// The single yield law. Never under the Original pathway, and never on HDR PQ/HLG sources (F54).
 	inline bool Decide(const BillDebandSnapshot& bill, bool exclusive, const std::string& debandVp, bool grainGuard,
-		bool originalPathway, bool hdrSource = false)
+		bool originalPathway, bool hdrSource = false, double vpThreshold = -1.0)
 	{
 		if (originalPathway || hdrSource)
+			return false;
+		if (vpThreshold >= 0.0 && !(vpThreshold > 0.0))
 			return false;
 		return exclusive && debandVp != "off" && grainGuard && bill.eligible;
 	}

@@ -278,6 +278,12 @@ void VpvHostAccess::OnFrameDequeued(
 						}
 					}
 				}
+				else if (nextNativePlanar && fillGap && ++s->vpGapPairsRefused <= 20)
+				{
+					DebugLog::Log(
+						"Interpolation: native planar P010/P210 gap across %u missed frame(s) awaiting raw unpack payload (F42)",
+						static_cast<unsigned>(nextGapFrames));
+				}
 				else if (nextGapBefore && s->vpvSettings.interpolationFillGaps &&
 					++s->vpGapPairsRefused <= 20)
 				{
@@ -918,6 +924,22 @@ void VpvHostAccess::PlanOutputs(
 	// Wave B (T-A3): low-latency vsync scheduler & immediate counted slip strictly in Games / Competitive on VP-V
 	// (Standard, AvrSafe, and Original pathways stay 100% untouched).
 	const VpSkeleton::Admission::LatencyMode latencyMode = s->EffectiveLatencyMode();
+	if (!VpQueueTiming::IsLowLatencyMode(latencyMode))
+	{
+		// F45: sample U7 scene-cut verdict outside r.m_queueMutex into a lock-free atomic so
+		// TryResolveQueueTarget never calls SkeletonModule::SceneOf / FillScene while holding m_queueMutex.
+		bool plannedSceneCut = false;
+		if (Vpv::Skeleton::IExternalDemand* const sceneDemand = Vpv::Skeleton::Demand())
+		{
+			const Vpv::Skeleton::SceneAnswer sa = sceneDemand->SceneOf(s, sourceSequence);
+			plannedSceneCut = sa.known && sa.cut;
+		}
+		s->lastPlannedSceneCut.store(plannedSceneCut, std::memory_order_release);
+	}
+	else
+	{
+		s->lastPlannedSceneCut.store(false, std::memory_order_release);
+	}
 	if (VpQueueTiming::IsLowLatencyMode(latencyMode))
 	{
 		const bool disc = s->lowLatencyDiscontinuityPending.exchange(false, std::memory_order_acq_rel) ||
@@ -994,9 +1016,16 @@ void VpvHostAccess::PlanOutputs(
 				droppedNow = rs.PopFrontWithMetaAndTransitionLocked();
 			}
 			if (droppedNow)
+			{
 				rs.m_fileSlotGate.Notify();
+				// F13: dropping queued frame K+1 already consumed one source frame period; advance
+				// the scheduler cleanly so K+2 does not pair this drop with a spurious repeat.
+				s->lowLatencyScheduler.OnDiscontinuity();
+			}
 			else
+			{
 				rs.m_queueFlight.pendingLowLatencyDrop.store(true, std::memory_order_release);
+			}
 		}
 		const bool hiccupDisabled = s->vpvSettings.interpolationFillGaps;
 		const bool tdDisabled = (latencyMode == VpSkeleton::Admission::LatencyMode::Competitive) ||
@@ -1374,6 +1403,7 @@ bool VpvHostAccess::TryResolveQueueTarget(
 						: AlphaQueuePolicy::ShouldRecoverBacklog(qSize, out, oldestMs, elapsedRenderMs, nominalHz);
 					if (!shouldRecover)
 					{
+						rs->m_queueFlight.driftDropCutWaitStartQpc = 0;
 						const uint64_t overrides =
 							rs->m_queueFlight.startupSlackOverrideCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
 						if (overrides == 1u || (overrides % 60u) == 0u)
@@ -1385,9 +1415,57 @@ bool VpvHostAccess::TryResolveQueueTarget(
 						}
 						out = qSize;
 					}
+					else if (queueFixes && elapsedRenderMs < VpQueueRules::RenderStallThresholdMs(evalHz))
+					{
+						// F45: bounded cut-hide wait on non-stall stale/drift backlog drops (Standard / AvrSafe only;
+						// Original returned above and LowLatency is excluded by !m_lowLatencyQueue && !postRenderArm.lowLatency).
+						// Reads the lock-free lastPlannedSceneCut sampled outside m_queueMutex in PlanOutputs so
+						// m_queueMutex NEVER calls SkeletonModule::SceneOf / FillScene or acquires st.sceneMutex.
+						// Defers up to kMaxCutHideWaitSeconds (1.0 s) without stalling rendering, then proceeds visibly.
+						bool sceneCutDetected = false;
+						if (const std::shared_ptr<ImplState> sCut = rs->FindImplShared())
+							sceneCutDetected = sCut->lastPlannedSceneCut.load(std::memory_order_acquire);
+						if (rs->m_queueFlight.driftDropCutWaitStartQpc <= 0)
+							rs->m_queueFlight.driftDropCutWaitStartQpc = nowQpc;
+						const double waitSeconds = (nowQpc > rs->m_queueFlight.driftDropCutWaitStartQpc)
+							? (static_cast<double>(nowQpc - rs->m_queueFlight.driftDropCutWaitStartQpc) / static_cast<double>(qpcFreq.QuadPart))
+							: 0.0;
+						if (VpQueueTiming::ShouldDeferDropForSceneCut(sceneCutDetected, waitSeconds))
+						{
+							out = qSize;
+						}
+						else
+						{
+							rs->m_queueFlight.driftDropCutWaitStartQpc = 0;
+							if (!sceneCutDetected)
+							{
+								const uint64_t timeouts =
+									rs->m_queueFlight.driftDropCutTimeoutCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+								if (timeouts == 1u || (timeouts % 30u) == 0u)
+								{
+									// VPV-FALLBACK none: bounded cut-hide drop wait expired; proceeding visibly with immediate drop (F45)
+									DebugLog::Log(
+										"VP drift drop cut-hide timeout (F45): count=%llu waited=%.3fs qSize=%zu target=%zu; proceeding with drop",
+										static_cast<unsigned long long>(timeouts), waitSeconds, qSize, out);
+								}
+							}
+						}
+					}
+					else
+					{
+						rs->m_queueFlight.driftDropCutWaitStartQpc = 0;
+					}
 				}
 			}
 		}
+		else
+		{
+			rs->m_queueFlight.driftDropCutWaitStartQpc = 0;
+		}
+	}
+	else if (postRenderArm.matched && rs)
+	{
+		rs->m_queueFlight.driftDropCutWaitStartQpc = 0;
 	}
 	return true;
 }

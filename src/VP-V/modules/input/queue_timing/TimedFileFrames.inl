@@ -498,10 +498,13 @@ int64_t VpvHostAccess::RendererState::FileHeadTicksUntilDueLocked() const
 	// The measured lead from submission to the display's target refresh: the frame is
 	// submitted that much before it is due on screen.
 	int64_t leadQpc = 0;
+	// F98: keep the existing 1000.0 ms sanity bound unchanged until Bill's timing hook in
+	// BILL-FILE-REQUESTS-BATCH6.md lands at the Move (1.5-refresh filtering is not active yet).
 	if (m_presentationTargetTimingKnown.load(std::memory_order_acquire))
 	{
 		const double leadMs = m_presentationTargetLeadMs.load(std::memory_order_relaxed);
-		if (std::isfinite(leadMs) && leadMs > 0.0 && leadMs < 1000.0)
+		const double maxHealthyLeadMs = 1000.0;
+		if (std::isfinite(leadMs) && leadMs > 0.0 && leadMs < maxHealthyLeadMs)
 		{
 			leadQpc = static_cast<int64_t>(
 				leadMs * static_cast<double>(frequency.QuadPart) / 1000.0);

@@ -38,6 +38,7 @@
 #include <libplacebo/renderer.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -51,6 +52,73 @@ struct ID3D11Texture2D;
 
 namespace TdV2
 {
+	// F26: P10 shared grain-split bit-depth rescale policy (mirrors VpDebander.cpp:1846-1884).
+	// Returns the exact multiplier converting a matched P10 split's code domain into TD's native
+	// sourceBits code domain (1.0 on exact codeUnit match; std::ldexp(1.0, sourceBits - 10) ==
+	// GrainSplit::DepthScale(sourceBits) on Q6 LaneSlot 8/12-bit limited-range UNORM luma reuse;
+	// 0.0 when ineligible).
+	struct P10LumaReuseDecision
+	{
+		bool accepted = false;
+		bool depthRescaled = false;
+		double p10CodeScale = 1.0;
+	};
+
+	inline bool IsQ6DepthRescaleLayoutEligible(
+		int sourceBits,
+		bool isUnorm1,
+		int compDepth,
+		int sampleDepth,
+		int bitShift,
+		bool isFullRange,
+		bool hasActiveCrop) noexcept
+	{
+		if (!isUnorm1 || isFullRange || hasActiveCrop)
+			return false;
+		return (sourceBits == 12 && compDepth == 16 && sampleDepth == 16 && bitShift == 4) ||
+			(sourceBits == 8 && ((compDepth == 16 && sampleDepth == 16 && bitShift == 8) ||
+				(compDepth == 8 && sampleDepth == 8 && bitShift == 0)));
+	}
+
+	inline P10LumaReuseDecision ResolveP10CodeScale(
+		bool exactFit,
+		bool isLaneSlot,
+		bool floatCompact,
+		int sourceBits,
+		double tdCodeUnit,
+		double p10CodeUnit,
+		bool isUnorm1,
+		int compDepth,
+		int sampleDepth,
+		int bitShift,
+		bool isFullRange,
+		bool hasActiveCrop,
+		bool q6FrameFits) noexcept
+	{
+		P10LumaReuseDecision d;
+		if (floatCompact || !(tdCodeUnit > 0.0) || !(p10CodeUnit > 0.0))
+			return d;
+		if (exactFit)
+		{
+			d.accepted = true;
+			d.depthRescaled = false;
+			d.p10CodeScale = 1.0;
+			return d;
+		}
+		constexpr double kLaneQ6CodeUnit = 64.0 / 65535.0;
+		const bool layoutOk = IsQ6DepthRescaleLayoutEligible(
+			sourceBits, isUnorm1, compDepth, sampleDepth, bitShift, isFullRange, hasActiveCrop);
+		if (isLaneSlot && layoutOk && q6FrameFits &&
+			std::fabs(p10CodeUnit - kLaneQ6CodeUnit) <= 1e-12)
+		{
+			d.accepted = true;
+			d.depthRescaled = true;
+			d.p10CodeScale = std::ldexp(1.0, sourceBits - 10);
+			return d;
+		}
+		return d;
+	}
+
 	// What one picture of the read path hands to the picture pass: the CPU fields of GpuFrameInput, never pixels.
 	struct TdHostFrameInput
 	{
