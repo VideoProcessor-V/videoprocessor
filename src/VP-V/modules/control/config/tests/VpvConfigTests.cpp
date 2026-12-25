@@ -9453,6 +9453,7 @@ namespace
 			QualityProfileMigration::Sections baseSections;
 			baseSections["vprenderer"]["sdr_target_nits"] = "100";
 			baseSections["vprenderer.cinema"]["quality"] = "high";
+			baseSections["vprenderer.cinema"]["upscaler"] = "bicubic";
 			baseSections["vprenderer.cinema"]["dithering"] = "auto";
 			baseSections["vprenderer.scaling.default"]["dithering"] = "auto";
 			baseSections["vprenderer.scaling.default"]["upscaler"] = "ewa_lanczos";
@@ -10008,7 +10009,7 @@ namespace
 		// --- F48 host failed pre-overwrite backup aborts VideoProcessor.cfg save without overwriting disk. ---
 		{
 			QTemporaryDir dir;
-			const QString path = WriteRawFixture(dir,
+			const QString path = WriteFixture(dir,
 				"[general]\nfullscreen: false\n"
 				"[vprenderer]\nsdr_target_nits: 100\n");
 			ConfigEditorWindow window(path, 0, true);

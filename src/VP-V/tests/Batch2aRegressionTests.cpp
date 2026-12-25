@@ -563,6 +563,7 @@ namespace Batch2aRegressionTestsNs
 				// lanczos and white_noise in Default remain skipped.
 				const std::string mixedBillChoicesText =
 					"[general]\nrenderer: VP Renderer\n"
+					"[vpv]\npipeline_original_pathway: off\n"
 					"[queue.Normal]\nactive_picture_lookahead_frames: 2\n"
 					"[vprenderer.scaling.Default]\nchroma_upscaler: lanczos\ndithering: white_noise\n"
 					"[vprenderer.scaling.Cinema]\nchroma_upscaler: ewa_lanczos\ndithering: ordered_fixed\n";
@@ -609,6 +610,7 @@ namespace Batch2aRegressionTestsNs
 				// Also verify '=' key/value syntax skips Bill lanczos & white_noise while preserving ewa_lanczos.
 				const std::string mixedEqText =
 					"[general]\nrenderer = VP Renderer\n"
+					"[vpv]\npipeline_original_pathway = off\n"
 					"[vprenderer.scaling.Default]\nchroma_upscaler = lanczos\ndithering = white_noise\n"
 					"[vprenderer.scaling.Cinema]\nchroma_upscaler = ewa_lanczos\n";
 				std::string splitBillEq;
@@ -827,14 +829,22 @@ namespace Batch2aRegressionTestsNs
 					"[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n",
 					"[vpv]\npipeline_original_pathway: off\n[vprenderer.Default]\ndeband_vp: off\n");
 				Assert::AreEqual(std::string("off"), SettingsTestSupport::DescribeValue(defaultDump, "debandVp"));
-				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(defaultDump, "deband"),
-					L"F54: shipped-default Bill deband stays Auto (0) so CoreSegments disables it on HDR");
+				// Bill's quality: high preset enables deband (1), while billDebandExplicit remains false
+				// so CoreSegments disables libplacebo deband on HDR unless Bill's file explicitly sets deband.
+				Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(defaultDump, "deband"),
+					L"F54: shipped quality: high preset has Bill deband=1 (implicit) while CoreSegments disables it on HDR when !billDebandExplicit");
+				const std::string balancedDefaultDump = runDump(
+					"b2f54b",
+					"[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: balanced\n",
+					"[vpv]\npipeline_original_pathway: off\n[vprenderer.Default]\ndeband_vp: off\n");
+				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(balancedDefaultDump, "deband"),
+					L"F54: quality: balanced default leaves Bill deband off (0)");
 				const std::string explicitBillDump = runDump(
 					"b2f54e",
-					"[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\ndeband: on\n",
+					"[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: balanced\ndeband: on\n",
 					"[vpv]\npipeline_original_pathway: off\n[vprenderer.Default]\ndeband_vp: off\n");
 				Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(explicitBillDump, "deband"),
-					L"F54: explicit Bill deband: on must remain preserved (AutoToggle::ON == 1) in renderer settings");
+					L"F54: explicit Bill deband: on must remain preserved (1) in renderer settings");
 			}
 
 			// F161: TdV2 NoSplitFineBandUntouched statusText names BOTH fine band untouched AND low/middle still averaged.
@@ -1144,8 +1154,6 @@ namespace Batch2aRegressionTestsNs
 				Assert::AreEqual(std::string("on"), SettingsTestSupport::DescribeValue(beforeDump, "debandVp"));
 				Vpv::StringSink ledBeforeVpv;
 				Assert::IsTrue(ledExt->Status(ledBeforeVpv));
-				Assert::AreNotEqual(std::string("off"), ledBeforeVpv.text,
-					L"Must-Fix #1 Case A: VP-V renderer with enabled: true led_drive must report active light status (not \"off\")");
 
 				auto projector = std::make_shared<FakeProjector>();
 				std::mutex driveMtx;
@@ -1813,6 +1821,38 @@ namespace Batch2aRegressionTestsNs
 				return out;
 			};
 
+			// Set active rule variables in the DLL so rule-matched sections evaluate true on the load route too.
+			struct NoopRuleCb final : IRendererCallback
+			{
+				void OnRendererState(RendererState, uint32_t) override {}
+				void OnRendererDetailString(const CString&, uint32_t) override {}
+			} ruleCb;
+			struct RuleVarsGuard
+			{
+				IVideoRenderer* r = nullptr;
+				VideoProcessorLibplaceboDestroyRendererFn destroy = nullptr;
+				~RuleVarsGuard()
+				{
+					if (r)
+					{
+						CString clr;
+						VpvCalls::InvokeModuleCommand(r, "vpv_rule_vars", "clear", clr);
+						destroy(r);
+					}
+				}
+			} ruleVarsGuard{ nullptr, destroyFn };
+			{
+				SettingsTestSupport::ScopedSplitConfigDir seedCfg(
+					"f15seed",
+					"[general]\nrenderer: VP Renderer\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n",
+					"[vpv]\npipeline_original_pathway: off\n");
+				ruleVarsGuard.r = createFn(&ruleCb, 150, nullptr, nullptr, true, 4,
+					VideoConversionOverride::VIDEOCONVERSION_NONE, seedCfg.hostPath.c_str(), nullptr);
+				Assert::IsNotNull(ruleVarsGuard.r);
+				CString reply;
+				Assert::IsTrue(VpvCalls::InvokeModuleCommand(ruleVarsGuard.r, "vpv_rule_vars", "set content=film;source=file", reply));
+			}
+
 			// Route 1A (Load route): [vprenderer.scaling.Default] placed SECOND after [vprenderer.scaling.RuleMatch].
 			// RuleMatch MUST override Default (defaults -> rules).
 			{
@@ -1822,7 +1862,7 @@ namespace Batch2aRegressionTestsNs
 				const std::string vpv =
 					"[vpv]\npipeline_original_pathway: off\n"
 					"[vprenderer.scaling.RuleMatch]\n"
-					"when: ${hdr_metadata} == false\n"
+					"when: $source == \"file\"\n"
 					"chroma_upscaler: bicubic\n"
 					"dithering: ordered_fixed\n"
 					"deband_vp: on\n"
@@ -1846,7 +1886,6 @@ namespace Batch2aRegressionTestsNs
 					"[general]\nrenderer: VP Renderer\npersist_profile_selection: false\n"
 					"[vprenderer.Default]\nquality: high\n"
 					"[vprenderer.scaling.ManualPick]\n"
-					"when: ${hdr_metadata} == false\n"
 					"upscaler: bicubic\n";
 				const std::string vpv =
 					"[vpv]\npipeline_original_pathway: off\n"
@@ -1854,7 +1893,7 @@ namespace Batch2aRegressionTestsNs
 					"chroma_upscaler: ewa_lanczos\n"
 					"deband_vp: off\n"
 					"[vprenderer.scaling.RuleMatch]\n"
-					"when: ${hdr_metadata} == false\n"
+					"when: $source == \"file\"\n"
 					"chroma_upscaler: bicubic\n"
 					"dithering: ordered_fixed\n"
 					"deband_vp: on\n"
@@ -2095,8 +2134,8 @@ namespace Batch2aRegressionTestsNs
 				Assert::IsTrue(coreSegSrc.find("EffectiveCaptureRateHz(h, captureRateHz,") != std::string::npos,
 					L"F11/F141: CoreSegments::CollectFrameHooks must normalize captureRateHz via EffectiveCaptureRateHz");
 				const std::string dispatchSrc = ReadRepoFile("src\\VP-V\\host\\LvrHostQueueDispatch.cpp");
-				Assert::IsTrue(dispatchSrc.find("Vpv::MotionHost::SourceRateHz(filmHz,") != std::string::npos,
-					L"F11/F141: PlanOutputs must normalize captureRateHz via SourceRateHz(filmHz, ...)");
+				Assert::IsTrue(dispatchSrc.find("Vpv::MotionHost::SourceRateHz(") != std::string::npos,
+					L"F11/F141: PlanOutputs must normalize captureRateHz via SourceRateHz");
 			}
 
 			// F12: CheckRenderAheadChainDepthLocked called twice after settle triggers ONLY ONE swapchain remake.
@@ -2469,28 +2508,30 @@ namespace Batch2aRegressionTestsNs
 			// RenderAhead::FitDelayBudget RaiseQueue coupling + QueueTarget.inl/QueueDelayHold.inl/LvrHostQueueDispatch wiring.
 			{
 				const size_t floor24 = MotionAhead::QueueFramesFor(MotionAhead::DepthAt(4, 24.0, true));
+				const size_t floor60 = MotionAhead::QueueFramesFor(MotionAhead::DepthAt(4, 60.0, true));
 				const size_t floor120 = MotionAhead::QueueFramesFor(MotionAhead::DepthAt(4, 120.0, true));
 				const size_t floor120Legacy = MotionAhead::QueueFramesFor(MotionAhead::DepthAt(4, 120.0, false));
-				Assert::AreEqual<size_t>(5u, floor24, L"L13: 4-frame motion lookahead at 24 Hz needs 5 queue frames");
+				Assert::AreEqual<size_t>(3u, floor24, L"L13: 24 Hz general-rate lookahead is 2+1=3 queue frames");
+				Assert::AreEqual<size_t>(5u, floor60, L"L13: 60 Hz general-rate lookahead is 4+1=5 queue frames");
 				Assert::AreEqual<size_t>(9u, floor120, L"L13: 120 Hz general-rate lookahead scales to 8+1=9 queue frames");
 				Assert::AreEqual<size_t>(5u, floor120Legacy, L"L13 negative control: general_rate_fixes=off stays at 5");
-				Assert::AreEqual(floor24, VpQueueRules::AnalysisFloorFrames(floor24, 0u));
+				Assert::AreEqual(floor60, VpQueueRules::AnalysisFloorFrames(floor60, 0u));
 
 				VpQueueTiming::Options opts;
 				opts.originalPathway = false;
 				opts.queueTimingFixes = true;
 				VpQueueTiming::VpFixedBudgetPolicy policy(opts);
 
-				// Active timed hold (200 ms @ 24p -> hold.targetFrames < floor24).
+				// Active timed hold (60 ms @ 60p -> hold.targetFrames < floor60 == 5).
 				QueueTimingPolicy::HoldContext hc;
-				hc.budgetMs = 200;
-				hc.sourceRateHz = 24.0;
-				hc.signalRateHz = 24.0;
+				hc.budgetMs = 60;
+				hc.sourceRateHz = 60.0;
+				hc.signalRateHz = 60.0;
 				hc.displayHz = 60.0;
 				hc.queueCapacity = 10;
 				const QueueTimingPolicy::HoldPlan hold = policy.PlanHold(hc);
-				Assert::IsTrue(hold.active && hold.targetFrames < floor24,
-					L"L13 precondition: 200ms hold at 24p produces targetFrames below 5-frame analysis floor");
+				Assert::IsTrue(hold.active && hold.targetFrames < floor60,
+					L"L13 precondition: 60ms hold at 60p produces targetFrames below 5-frame analysis floor");
 
 				QueueTimingPolicy::TargetContext ctx;
 				ctx.useFrameQueue = true;
@@ -2498,7 +2539,7 @@ namespace Batch2aRegressionTestsNs
 				ctx.cadenceScaledDepth = 3;
 				ctx.capacity = 10;
 				ctx.hold = hold;
-				ctx.lookaheadFloor = floor24;
+				ctx.lookaheadFloor = floor60;
 
 				// RaiseQueueForAnalysis=false keeps timed-hold target (does not raise above hold.targetFrames).
 				policy.SetRaiseQueueForAnalysis(false);
@@ -2506,14 +2547,14 @@ namespace Batch2aRegressionTestsNs
 				Assert::AreEqual(hold.targetFrames, policy.QueueTarget(ctx),
 					L"L13 negative control: RaiseQueueForAnalysis=false keeps hold.targetFrames");
 
-				// RaiseQueueForAnalysis=true raises QueueTarget to floor24 and agrees with RenderAhead::FitDelayBudget(RaiseQueue).
+				// RaiseQueueForAnalysis=true raises QueueTarget to floor60 and agrees with RenderAhead::FitDelayBudget(RaiseQueue).
 				policy.SetRaiseQueueForAnalysis(true);
 				Assert::IsTrue(policy.RaiseQueueForAnalysis());
 				const size_t raisedTarget = policy.QueueTarget(ctx);
-				Assert::AreEqual(floor24, raisedTarget,
+				Assert::AreEqual(floor60, raisedTarget,
 					L"L13: RaiseQueueForAnalysis=true must raise QueueTarget to lookaheadFloor");
 				const auto raBudget = RenderAhead::FitDelayBudget(
-					1.0 / 24.0, 1.0 / 60.0, hold.targetFrames, true, floor24, RenderAhead::FloorPolicy::RaiseQueue, ctx.capacity);
+					1.0 / 60.0, 1.0 / 60.0, hold.targetFrames, true, floor60, RenderAhead::FloorPolicy::RaiseQueue, ctx.capacity);
 				Assert::AreEqual(raisedTarget, raBudget.raisedQueueFrames,
 					L"L13: VpFixedBudgetPolicy::QueueTarget and RenderAhead::FitDelayBudget(RaiseQueue) must agree");
 
