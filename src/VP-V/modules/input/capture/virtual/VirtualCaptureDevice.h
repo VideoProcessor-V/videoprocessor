@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -44,6 +45,10 @@ public:
     ULONG Release() override;
 
     // ACaptureDevice — all 13 pure-virtual methods (verified verbatim against ACaptureDevice.h)
+    // Locking contract: m_callbackMutex serializes all ICaptureDeviceCallback invocations and
+    // SetCallbackHandler, guaranteeing strict state ordering (READY/CAPTURING/VideoState/Frame/Error)
+    // and zero callbacks after SetCallbackHandler(nullptr) returns. Callbacks must not synchronously
+    // re-enter StartCapture/StopCapture/SetCallbackHandler (matching VideoProcessorDlg PostMessage handlers).
     void SetCallbackHandler(ICaptureDeviceCallback* handler) override;
     CString GetName() override;
     bool CanCapture() override;
@@ -62,6 +67,33 @@ public:
     void SetRawRgbTunnelCapture(bool enabled) override;
     void SetNativeP210Capture(bool enabled) override;
     bool GetCaptureDeliveryStats(CaptureDeliveryStats& stats) const override;
+
+    // Distinct diagnostic counters for soak harness & tests (S9 / S10).
+    uint64_t InjectedMissedCount() const noexcept {
+        return m_missedCount.load(std::memory_order_acquire);
+    }
+    uint64_t InjectedDropCount() const noexcept {
+        return m_droppedCount.load(std::memory_order_acquire);
+    }
+    uint64_t PoolExhaustedDropCount() const noexcept {
+        return m_poolExhaustedCount.load(std::memory_order_acquire);
+    }
+    uint64_t LateDeliveryCount() const noexcept {
+        return m_lateCount.load(std::memory_order_acquire);
+    }
+    uint64_t BehindScheduleCount() const noexcept {
+        return m_behindCount.load(std::memory_order_acquire);
+    }
+    bool IsUsingPreparedSequence() const noexcept {
+        return !m_sequenceFrames.empty() && m_seqMappedBase != nullptr;
+    }
+    size_t PreparedSequenceFrameCount() const noexcept {
+        return m_sequenceFrames.size();
+    }
+    std::string LastFailureError() const {
+        std::lock_guard<std::mutex> lock(m_statsMutex);
+        return m_lastFailureError;
+    }
 
 private:
     class SlotBuffer final : public IUnknown {
@@ -112,12 +144,22 @@ private:
     };
     using PoolSlotPtr = std::unique_ptr<SlotBuffer, PoolSlotDeleter>;
 
+    bool LoadPreparedSequence(size_t& outMaxSlotBytes, std::string& outError);
+    void ClosePreparedSequence() noexcept;
+    void CopySequenceFrameToSlot(const uint8_t* src,
+                                 uint8_t* dst,
+                                 const VirtualSequenceFrameRecord& rec) const noexcept;
+    void ReportDeliveryFault(const std::string& reason);
+
     void DeliveryThreadMain(CaptureRunToken runToken);
     void EmitVideoStateChange(ICaptureDeviceCallback* cb,
                               CaptureRunToken runToken,
                               uint32_t width,
                               uint32_t height,
-                              const filesource::RationalRate& fps);
+                              const filesource::RationalRate& fps,
+                              VirtualPixelFormat format,
+                              uint32_t eotfRaw,
+                              uint32_t colorSpaceRaw);
     void FillPattern(uint8_t* dst,
                      uint32_t width,
                      uint32_t height,
@@ -128,8 +170,9 @@ private:
     static size_t ComputeFrameByteSize(uint32_t width,
                                        uint32_t height,
                                        VirtualPixelFormat format) noexcept;
+    static VideoFrameEncoding ToVideoFrameEncoding(VirtualPixelFormat format) noexcept;
 
-    const VirtualCaptureConfig m_config;
+    VirtualCaptureConfig m_config;
     std::atomic<ULONG> m_refCount{ 1 };
     QpcTimingClock m_timingClock;
 
@@ -152,9 +195,22 @@ private:
     std::atomic<uint64_t> m_droppedCount{ 0 };
     std::atomic<uint64_t> m_lateCount{ 0 };
     std::atomic<uint64_t> m_poolExhaustedCount{ 0 };
+    std::atomic<uint64_t> m_behindCount{ 0 };
+
+    mutable std::mutex m_statsMutex;
+    CaptureDeliveryStats m_deliveryStats{};
+    std::string m_lastFailureError;
 
     std::vector<PoolSlotPtr> m_ringPool;
     size_t m_maxSlotBytes = 0;
+
+    // Memory-mapped prepared sequence state (M5). Closed in ~VirtualCaptureDevice after join.
+    bool m_sequenceLoadFailed = false;
+    HANDLE m_seqFileHandle = INVALID_HANDLE_VALUE;
+    HANDLE m_seqMappingHandle = nullptr;
+    const uint8_t* m_seqMappedBase = nullptr;
+    uint64_t m_seqFileSize = 0;
+    std::vector<VirtualSequenceFrameRecord> m_sequenceFrames;
 };
 
 } } } // namespace Vpv::SoakV3::VirtualCapture

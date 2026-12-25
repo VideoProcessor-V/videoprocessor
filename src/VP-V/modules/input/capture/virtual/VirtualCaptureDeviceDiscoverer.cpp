@@ -1,12 +1,23 @@
 #include "pch.h"
 #include <VP-V/modules/input/capture/virtual/VirtualCaptureDeviceDiscoverer.h>
 
+#include <string>
+
+#include <DebugLog.h>
+
 namespace Vpv { namespace SoakV3 { namespace VirtualCapture {
 
 VirtualCaptureDeviceDiscoverer* VirtualCaptureDeviceDiscoverer::CreateIfArmed(
     ICaptureDeviceDiscovererCallback& callback) {
     VirtualCaptureConfig cfg;
-    if (!LoadVirtualCaptureConfigFromEnv(cfg)) {
+    std::string diagnostic;
+    if (!LoadVirtualCaptureConfigFromEnv(cfg, &diagnostic)) {
+        if (!diagnostic.empty()) {
+            DebugLog::Log(
+                "VirtualCaptureDeviceDiscoverer: VP_VIRTUAL_CAPTURE_CONFIG set but invalid/unusable (%s); "
+                "virtual capture feeder NOT armed",
+                diagnostic.c_str());
+        }
         return nullptr;
     }
     return new VirtualCaptureDeviceDiscoverer(callback, cfg);
@@ -58,7 +69,13 @@ void VirtualCaptureDeviceDiscoverer::Start() {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_started) return;
     ACaptureDeviceComPtr created;
-    created.Attach(new VirtualCaptureDevice(m_config));
+    VirtualCaptureDevice* rawDevice = new VirtualCaptureDevice(m_config);
+    created.Attach(rawDevice);
+    if (!rawDevice->CanCapture()) {
+        DebugLog::Log(
+            "VirtualCaptureDeviceDiscoverer::Start: created device cannot capture (error=%s)",
+            rawDevice->LastFailureError().c_str());
+    }
     m_device = created;
     m_started = true;
     // Announced synchronously on caller's thread (UI thread when started in VpvGuiHost::OnInitDialog).
