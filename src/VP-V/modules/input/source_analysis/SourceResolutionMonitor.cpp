@@ -3615,12 +3615,14 @@ if (tile < int(tiles) && g.y < ts) {
 		const bool newFrame = s.frames != pendingFrames;
 		// A cut found across a lost tile copy happened somewhere in a longer span: switching on it could
 		// land mid-shot, so it waits for the next moment.
+		// F35 routes 3 & 5: while look-ahead is live, do not hard-switch on delayed tracker moments
+		// (black/low-detail or stale unused cuts from a brief queue dip). Fall back to crossfade instead.
 		if (cutAllowed && !aheadLive && s.moments != pendingCuts && s.moments != cutsNotUsable)
 		{
 			if (s.momentSpan <= 1.5 * intervalSeconds + 1e-6) { why = "engaged at a cut"; return 1; }
 			cutsNotUsable = s.moments;
 		}
-		if (s.frameBlack && newFrame) { why = "engaged during a real black"; return 1; }
+		if (!aheadLive && s.frameBlack && newFrame) { why = "engaged during a real black"; return 1; }
 		// A fast pan: motion blur hides the change (MotionValidity's pair, at most two frames old).
 		if (panSequence != 0 && renderSequence != 0 && renderSequence - (std::min)(renderSequence, panSequence) <= 2 &&
 			secondsPerFrame > 0.0 && s.nativeHeight > 0)
@@ -3629,7 +3631,7 @@ if (tile < int(tiles) && g.y < ts) {
 			if (heightsPerSecond >= kPanHeightsPerSecond) { why = "engaged during a fast pan"; return 1; }
 		}
 		// A moment of very low detail: no tile above the floor (nothing the change could show on).
-		if (s.frameBlank && newFrame) { why = "engaged during a low-detail moment"; return 1; }
+		if (!aheadLive && s.frameBlank && newFrame) { why = "engaged during a low-detail moment"; return 1; }
 		if (now - pendingSince >= EngageMaxWait()) { why = "engaged by a crossfade (no cut within the wait)"; return 2; }
 		return 0;
 	}

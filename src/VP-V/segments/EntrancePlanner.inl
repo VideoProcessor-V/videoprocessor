@@ -144,9 +144,12 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		wantedX = SourceRebase::FactorX(vpvSettings.sourceResolution, luma ? luma->params.w : 0, nativeHeight);
 	}
 	// The identified player kernel for an exact 2:1 luma re-base (logged on change).
+	// F96: while a re-base is already active (< 1.0), keep the current polar/kernel mode until native
+	// so kernel discovery/loss never triggers a mid-shot re-base drop.
 	{
+		const bool rebaseActiveNow = rebaseFactor < 1.0 || rebaseFactorX < 1.0;
 		const int identified = vpvSettings.rebaseKernelMatch ? vpv.sourceAnalysis.sourceMonitor.Read().kernel : -1;
-		if (identified != sourceRebase.Kernel())
+		if (!rebaseActiveNow && identified != sourceRebase.Kernel())
 		{
 			sourceRebase.SetKernel(identified);
 			std::string kernelMsg;

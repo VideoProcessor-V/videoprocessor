@@ -712,6 +712,9 @@ namespace SourceResolution
 		double streakStart = 0.0;
 		bool renditionMode = false, declaredByRendition = false;
 		unsigned long long renditionChanges = 0;
+		// F36: require 2 agreeing higher readings before raising declared to a non-native ratio (< nativeAbove).
+		int raiseAgreeCount = 0;
+		double raisePendingRatio = 0.0;
 		std::string lastReason;
 	};
 

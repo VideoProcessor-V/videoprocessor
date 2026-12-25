@@ -25,7 +25,7 @@
 namespace MotionAhead
 {
 	void FlowGlobal(const std::vector<int16_t>& vectors, const std::vector<uint8_t>& costs, int gridW, int gridH,
-		float global[4], float second[4], bool general)
+		float global[4], float second[4], bool general, const int activeRect[4])
 	{
 		// Units: one engine cell (4 half-size px) = one 1/8-size texel; votes in half texels.
 		const int kRange = FlowVoteRange(gridH, general);   // +-40 texels up to 2160 lines (D1 searches +-32)
@@ -34,13 +34,25 @@ namespace MotionAhead
 		global[2] = 1.0f;
 		global[3] = 1.0f;
 		second[0] = second[1] = second[2] = second[3] = 0.0f;
-		const size_t cells = static_cast<size_t>(gridW) * gridH;
-		if (gridW <= 0 || gridH <= 0 || vectors.size() < cells * 2 || costs.size() < cells)
+		const size_t totalCells = static_cast<size_t>(gridW) * gridH;
+		if (gridW <= 0 || gridH <= 0 || vectors.size() < totalCells * 2 || costs.size() < totalCells)
 			return;
-		// Confident cells: cost at or below the field's median (exact 0-based rank cells / 2 via 256-bin stack histogram, zero heap copy).
+		// F89: skip black-bar cells outside the shared P4 active-picture rectangle when provided.
+		int rx0 = 0, ry0 = 0, rx1 = gridW, ry1 = gridH;
+		if (activeRect != nullptr && activeRect[0] >= 0 && activeRect[1] >= 0 && activeRect[2] <= gridW && activeRect[3] <= gridH &&
+			activeRect[2] > activeRect[0] && activeRect[3] > activeRect[1])
+		{
+			rx0 = activeRect[0];
+			ry0 = activeRect[1];
+			rx1 = activeRect[2];
+			ry1 = activeRect[3];
+		}
+		const size_t cells = static_cast<size_t>(rx1 - rx0) * static_cast<size_t>(ry1 - ry0);
+		// Confident cells: cost at or below the active region's median (exact 0-based rank cells / 2 via 256-bin stack histogram, zero heap copy).
 		uint32_t hist[256] = {};
-		for (size_t i = 0; i < cells; ++i)
-			++hist[costs[i]];
+		for (int y = ry0; y < ry1; ++y)
+			for (int x = rx0; x < rx1; ++x)
+				++hist[costs[static_cast<size_t>(y) * gridW + x]];
 		uint8_t costLimit = 255;
 		for (size_t c = 0, acc = 0, target = cells / 2; c < 256; ++c)
 		{
@@ -73,19 +85,21 @@ namespace MotionAhead
 		} zeroGuard(scratch);
 		long confident = 0;
 		const int binOffset = 2 * kRange;
-		for (size_t i = 0; i < cells; ++i)
-		{
-			if (costs[i] > costLimit)
-				continue;
-			const int bx = FlowGlobalBinOf(vectors[i * 2]) + binOffset;
-			const int by = FlowGlobalBinOf(vectors[i * 2 + 1]) + binOffset;
-			if (bx < 0 || by < 0 || bx >= kBins || by >= kBins)
-				continue;
-			const uint32_t idx = static_cast<uint32_t>(static_cast<size_t>(by) * kBins + bx);
-			if (scratch.votes[idx]++ == 0)
-				scratch.touched.push_back(idx);
-			++confident;
-		}
+		for (int y = ry0; y < ry1; ++y)
+			for (int x = rx0; x < rx1; ++x)
+			{
+				const size_t i = static_cast<size_t>(y) * gridW + x;
+				if (costs[i] > costLimit)
+					continue;
+				const int bx = FlowGlobalBinOf(vectors[i * 2]) + binOffset;
+				const int by = FlowGlobalBinOf(vectors[i * 2 + 1]) + binOffset;
+				if (bx < 0 || by < 0 || bx >= kBins || by >= kBins)
+					continue;
+				const uint32_t idx = static_cast<uint32_t>(static_cast<size_t>(by) * kBins + bx);
+				if (scratch.votes[idx]++ == 0)
+					scratch.touched.push_back(idx);
+				++confident;
+			}
 		if (confident == 0 || confident < static_cast<long>(cells / 10))
 			return;   // too few to judge: ambiguous (none: no 0/0, audit 2026-10-16)
 		std::sort(scratch.touched.begin(), scratch.touched.end());
@@ -120,17 +134,21 @@ namespace MotionAhead
 		const double py = (bestY - binOffset) / 2.0;
 		double sx = 0.0, sy = 0.0;
 		long close = 0;
-		for (size_t i = 0; i < cells; ++i)
+		for (int y = ry0; y < ry1; ++y)
 		{
-			if (costs[i] > costLimit)
-				continue;
-			const double vx = vectors[i * 2] / 32.0 / 4.0;
-			const double vy = vectors[i * 2 + 1] / 32.0 / 4.0;
-			if (std::fabs(vx - px) <= 1.0 && std::fabs(vy - py) <= 1.0)
+			for (int x = rx0; x < rx1; ++x)
 			{
-				sx += vx;
-				sy += vy;
-				++close;
+				const size_t i = static_cast<size_t>(y) * static_cast<size_t>(gridW) + static_cast<size_t>(x);
+				if (costs[i] > costLimit)
+					continue;
+				const double vx = vectors[i * 2] / 32.0 / 4.0;
+				const double vy = vectors[i * 2 + 1] / 32.0 / 4.0;
+				if (std::fabs(vx - px) <= 1.0 && std::fabs(vy - py) <= 1.0)
+				{
+					sx += vx;
+					sy += vy;
+					++close;
+				}
 			}
 		}
 		const double share = static_cast<double>(close) / confident;

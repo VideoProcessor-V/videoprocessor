@@ -373,11 +373,13 @@ bool VpvHostAccess::RendererState::IngressPulldown(RendererExtension::IngressCon
 			liveResetReq,
 			static_cast<uint64_t>(ic.queueGeneration > 0 ? ic.queueGeneration : 0));
 		m_pulldown.SetTimingRelatch(pulldownResync.driving);
-		if (pulldownResync.reset)
+		const bool keepFilmLockOnLiveReset =
+			!pulldownResync.driving && liveResetReq && !resetReq && m_pulldown.Locked();
+		if (pulldownResync.reset && !keepFilmLockOnLiveReset)
 		{
 			ResetPulldown();
 		}
-		else if (pulldownResync.absorb)
+		else if (pulldownResync.absorb || keepFilmLockOnLiveReset)
 		{
 			if (!m_pulldown.Locked())
 			{

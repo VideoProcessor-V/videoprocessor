@@ -104,8 +104,11 @@ namespace VpDetailRestore
 		FrameAnalysis::Scene scene;
 		const bool found = sequence != 0 && (reader ? reader : DefaultSceneReader())(sequence, scene);
 		a.fromRecord = found;
-		const bool cutDecision = (vectorVeto && found && scene.cut) ? VpUnit::CutFadeJudge::ResolveSceneVectorVeto(sequence, true, trustReader, memo,
-			&a.vectorVetoed) : (found && scene.cut);
+		// RP-19: the matcher may NOT overrule the shared U7 cut judge in texture restore / detail pulse.
+		(void)vectorVeto;
+		(void)trustReader;
+		(void)memo;
+		const bool cutDecision = found && scene.cut;
 		const bool keepGiven = scene.fadeKeep >= 0.0f;
 		a.fadeWithoutKeep = found && !cutDecision && scene.fade && !keepGiven;
 		a.restart = !found || cutDecision || a.fadeWithoutKeep;

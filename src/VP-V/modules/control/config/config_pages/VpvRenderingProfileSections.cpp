@@ -813,7 +813,7 @@ namespace Vpv
         pictureReset->setToolTip(QStringLiteral("Puts the fields below back to the slider position's values."));
         auto* pictureDefault = new QPushButton(QStringLiteral("Default"));
         pictureDefault->setObjectName(controlName(sectionPrefix, QStringLiteral("picture_preset_default")));
-        pictureDefault->setToolTip(QStringLiteral("Back to the default, Standard (Auto: 3 shots and 10 s agreeing, upscale clarity 0.8)."));
+        pictureDefault->setToolTip(QStringLiteral("Back to the default, Standard (Auto: 10 s, or 3 shots with at least 5 s agreeing, upscale clarity 0.8)."));
         pictureRow->addWidget(new QLabel(QStringLiteral("Off")));
         pictureRow->addWidget(pictureSlider, 1);
         pictureRow->addWidget(new QLabel(QStringLiteral("Fast")));
@@ -844,7 +844,7 @@ namespace Vpv
             "back to that size, then upscales it with its own path, as for a real 1080p source - fewer halos, cleaner "
             "edges. Native = as captured. A size = always that size (a profile for such a source). "
             "Auto (the default) = VP detects the size the stream was upscaled from: it changes only after several shots agree "
-            "(the evidence below; standard 3 shots and 10 s), and only at a cut; any real detail above that size, a "
+            "(the evidence below; standard 10 s, or 3 shots with at least 5 s), and only at a cut; menus return to native at once and require the same evidence to re-engage; any real detail above that size, a "
             "seek or a source change returns it to native at once. The stats line shows what it reads. A film finished at "
             "1080p or 2K and encoded as a 4K stream reads native (the 4K encoding removes the upscale's trace)."));
         MarkGpuCostForKey(form, sourceResolution, "source_resolution");
@@ -892,10 +892,10 @@ namespace Vpv
             static const std::array<const char*, 4> kDefaults = { "auto", "0.8", "10", "3" };
             static const std::array<PicturePosition, 4> kPositions = { {
                 { "Off", "The picture as captured: no detection acts on it.", { "native", "0.8", "10", "3" } },
-                { "Cautious", "Acts only on clear evidence: 4 shots and 20 s agreeing, upscale clarity 0.9. Slowest to act, "
+                { "Cautious", "Acts only on clear evidence: 20 s, or 4 shots with at least 10 s agreeing, upscale clarity 0.9. Slowest to act, "
                     "never on a doubtful source.", { "auto", "0.9", "20", "4" } },
-                { "Standard (default)", "3 shots and 10 s agreeing, upscale clarity 0.8.", { "auto", "0.8", "10", "3" } },
-                { "Fast", "2 shots and 5 s agreeing, upscale clarity 0.7: quickest to act, more likely to act on a soft "
+                { "Standard (default)", "10 s, or 3 shots with at least 5 s agreeing, upscale clarity 0.8.", { "auto", "0.8", "10", "3" } },
+                { "Fast", "5 s, or 2 shots with at least 2.5 s agreeing, upscale clarity 0.7: quickest to act, more likely to act on a soft "
                     "native film for a while.", { "auto", "0.7", "5", "2" } } } };
             const std::array<QLineEdit*, 4> texts = { nullptr, autoConfidence, evidenceSeconds, evidenceShots };
             const std::array<QComboBox*, 4> choices = { sourceResolution, nullptr, nullptr, nullptr };

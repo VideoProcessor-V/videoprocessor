@@ -91,7 +91,10 @@ namespace Vpv
 						const int ay0 = static_cast<int>(std::floor(static_cast<double>(sp->crop.y0) + 1e-6));
 						const int ax1 = static_cast<int>(std::ceil(static_cast<double>(sp->crop.x1) - 1e-6));
 						const int ay1 = static_cast<int>(std::ceil(static_cast<double>(sp->crop.y1) - 1e-6));
-						if (ax0 >= 0 && ay0 >= 0 && ax1 <= w && ay1 <= h && ax1 > ax0 && ay1 > ay0)
+						// F88: a whole-frame crop means "unknown" (uncropped raster) so P4 black-bar detection
+						// is consulted instead of treating encoded letterbox/pillarbox bars as active picture.
+						const bool isWholeFrame = (ax0 == 0 && ay0 == 0 && ax1 == w && ay1 == h);
+						if (!isWholeFrame && ax0 >= 0 && ay0 >= 0 && ax1 <= w && ay1 <= h && ax1 > ax0 && ay1 > ay0)
 						{
 							RegionEvidence::Rect r;
 							r.left = ax0;

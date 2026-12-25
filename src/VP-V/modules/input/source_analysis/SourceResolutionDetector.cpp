@@ -1489,6 +1489,8 @@ namespace SourceResolution
 		streakDetail.clear();
 		renditionMode = false;
 		declaredByRendition = false;
+		raiseAgreeCount = 0;
+		raisePendingRatio = 0.0;
 		lastMean = -1.0;
 		lastSignature = 0.0;
 		lastSeconds = -1.0;
@@ -1835,6 +1837,8 @@ namespace SourceResolution
 				window.clear();
 				evidence = 0.0;
 				renditionMode = false;
+				raiseAgreeCount = 0;
+				raisePendingRatio = 0.0;
 				if (declared < 1.0)
 				{
 					declared = 1.0;
@@ -1877,14 +1881,34 @@ namespace SourceResolution
 		}
 		window.push_back({ seconds, ratio, shot, step, ratio < 1.0 ? DetailAbove(frame, ratio) : std::numeric_limits<double>::infinity() });
 		evidence += step;
-		// Detail above the declared cutoff: up at once (bias to native).
+		// Detail above the declared cutoff: raise to native at once (bias to native).
+		// F36: for a non-native raise (< nativeAbove), require 2 agreeing higher readings before holding it.
 		if (ratio > declared + settings.tolerance)
 		{
-			declared = ratio;
-			renditionMode = false;
-			declaredByRendition = false;
+			if (ratio >= settings.nativeAbove)
+			{
+				declared = ratio;
+				renditionMode = false;
+				declaredByRendition = false;
+				raiseAgreeCount = 0;
+				raisePendingRatio = 0.0;
+				return;
+			}
+			if (raiseAgreeCount > 0 && std::fabs(ratio - raisePendingRatio) <= settings.tolerance)
+			{
+				declared = (std::max)(declared, (std::min)(ratio, raisePendingRatio));
+				renditionMode = false;
+				declaredByRendition = false;
+				raiseAgreeCount = 0;
+				raisePendingRatio = 0.0;
+				return;
+			}
+			raisePendingRatio = ratio;
+			raiseAgreeCount = 1;
 			return;
 		}
+		raiseAgreeCount = 0;
+		raisePendingRatio = 0.0;
 		// F12: after a rendition change, time only (a mid-shot switch has no shots).
 		if (renditionMode)
 		{
@@ -1904,7 +1928,8 @@ namespace SourceResolution
 		// independent readings, so one long shot can confirm on its own.
 		// Cut fixes (R3-2): the shots also need part of the time, so a burst of fast cuts on a few
 		// stray readings of native footage does not declare.
-		const double shotSeconds = CutFixesActive() ? settings.shotEvidenceShare * settings.minimumSeconds : 0.0;
+		// F170 (Owner rule: 10 s, or 3 shots with at least 5 s): keep one authoritative rule matching UI text.
+		const double shotSeconds = settings.shotEvidenceShare * settings.minimumSeconds;
 		const bool enough = settings.latchFixes
 			? (Shots() >= settings.minimumShots && EvidenceSeconds() >= shotSeconds - 1e-9) || EvidenceSeconds() >= settings.minimumSeconds
 			: Shots() >= settings.minimumShots && EvidenceSeconds() >= settings.minimumSeconds;

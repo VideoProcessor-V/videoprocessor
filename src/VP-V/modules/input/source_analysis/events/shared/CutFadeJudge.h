@@ -88,10 +88,22 @@ constexpr double kReturnFraction = 3.0;        // flash: the k-1 -> k+1 return u
 constexpr int kBackFrames = 3;
 constexpr int kRefFrames = 4;
 
+struct ActiveCellRect {
+    int x0 = 0;
+    int y0 = 0;
+    int x1 = kGridW;
+    int y1 = kGridH;
+};
+
 struct Grid {
     double g[kGridH][kGridW];
     double hn[SourceStats::kHistBins];
     bool valid = false;
+    bool rectFound = false;
+    int cellX0 = 0;
+    int cellY0 = 0;
+    int cellX1 = kGridW;
+    int cellY1 = kGridH;
 };
 
 void GridOf(const SourceStats::Record& r, Grid* out);

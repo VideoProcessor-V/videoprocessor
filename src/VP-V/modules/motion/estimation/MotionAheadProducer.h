@@ -142,7 +142,7 @@ namespace MotionAhead
 
 	// Out-of-line in MotionAheadProducer.cpp (keeps LVR.cpp TU free of the voting scratch body).
 	void FlowGlobal(const std::vector<int16_t>& vectors, const std::vector<uint8_t>& costs, int gridW, int gridH,
-		float global[4], float second[4], bool general = true);
+		float global[4], float second[4], bool general = true, const int activeRect[4] = nullptr);
 
 	// W1-C3: the pair's whole-frame motion both ways (Flow::global / second), worked out once on the producer's worker and flagged so
 	// readers (the FlowOf view: the camera ahead fit) take it instead of voting again.

@@ -1766,9 +1766,49 @@ bool ResolveSceneVectorVeto(uint64_t seq, bool cut, bool (*trustReader)(uint64_t
     return ApplyVectorVeto(cut, vv, vetoedOut);
 }
 
+static ActiveCellRect UnionActiveCells(const Grid& a, const Grid& b)
+{
+    ActiveCellRect r;
+    if (!a.rectFound && !b.rectFound)
+        return r;
+    const int x0 = (a.rectFound && b.rectFound) ? (std::min)(a.cellX0, b.cellX0) : (a.rectFound ? a.cellX0 : b.cellX0);
+    const int y0 = (a.rectFound && b.rectFound) ? (std::min)(a.cellY0, b.cellY0) : (a.rectFound ? a.cellY0 : b.cellY0);
+    const int x1 = (a.rectFound && b.rectFound) ? (std::max)(a.cellX1, b.cellX1) : (a.rectFound ? a.cellX1 : b.cellX1);
+    const int y1 = (a.rectFound && b.rectFound) ? (std::max)(a.cellY1, b.cellY1) : (a.rectFound ? a.cellY1 : b.cellY1);
+    if (x0 >= 0 && y0 >= 0 && x1 <= kGridW && y1 <= kGridH && (x1 - x0) >= (2 * kLocalRadius + 2) && (y1 - y0) >= (2 * kLocalRadius + 2))
+    {
+        r.x0 = x0;
+        r.y0 = y0;
+        r.x1 = x1;
+        r.y1 = y1;
+    }
+    return r;
+}
+
 void GridOf(const SourceStats::Record& r, Grid* out)
 {
     out->valid = r.gridFound != 0;
+    out->rectFound = false;
+    out->cellX0 = 0;
+    out->cellY0 = 0;
+    out->cellX1 = kGridW;
+    out->cellY1 = kGridH;
+    if (r.rectFound != 0 && r.halfWidth > 0 && r.halfHeight > 0 && r.rectX1 > r.rectX0 && r.rectY1 > r.rectY0)
+    {
+        // F1: map P4 active-picture rectangle onto the 32x18 grid, excluding any cell wholly or partially inside a bar.
+        const int cx0 = int((uint64_t(r.rectX0) * uint64_t(kGridW) + r.halfWidth - 1u) / r.halfWidth);
+        const int cy0 = int((uint64_t(r.rectY0) * uint64_t(kGridH) + r.halfHeight - 1u) / r.halfHeight);
+        const int cx1 = int((uint64_t(r.rectX1) * uint64_t(kGridW)) / r.halfWidth);
+        const int cy1 = int((uint64_t(r.rectY1) * uint64_t(kGridH)) / r.halfHeight);
+        if (cx0 >= 0 && cy0 >= 0 && cx1 <= kGridW && cy1 <= kGridH && (cx1 - cx0) >= (2 * kLocalRadius + 2) && (cy1 - cy0) >= (2 * kLocalRadius + 2))
+        {
+            out->rectFound = true;
+            out->cellX0 = cx0;
+            out->cellY0 = cy0;
+            out->cellX1 = cx1;
+            out->cellY1 = cy1;
+        }
+    }
     for (int y = 0; y < kGridH; ++y)
         for (int x = 0; x < kGridW; ++x)
             out->g[y][x] = double(r.cells[y * kGridW + x]) * kGridScale;
@@ -1782,11 +1822,15 @@ void GridOf(const SourceStats::Record& r, Grid* out)
 
 double MeanCellDifference(const Grid& a, const Grid& b)
 {
+    const ActiveCellRect r = UnionActiveCells(a, b);
     double s = 0.0;
-    for (int y = 0; y < kGridH; ++y)
-        for (int x = 0; x < kGridW; ++x)
+    int n = 0;
+    for (int y = r.y0; y < r.y1; ++y)
+        for (int x = r.x0; x < r.x1; ++x) {
             s += std::fabs(a.g[y][x] - b.g[y][x]);
-    return s / double(kGridH * kGridW);
+            ++n;
+        }
+    return n > 0 ? s / double(n) : 0.0;
 }
 
 double HistHalfL1(const Grid& a, const Grid& b)
@@ -1799,17 +1843,18 @@ double HistHalfL1(const Grid& a, const Grid& b)
 
 void LocalResidual(const Grid& prev, const Grid& cur, double* residual, double* gain)
 {
-    const double n = double(kGridH * kGridW);
+    const ActiveCellRect r = UnionActiveCells(prev, cur);
+    const double n = double((r.y1 - r.y0) * (r.x1 - r.x0));
     double sx = 0.0, sy = 0.0;
-    for (int y = 0; y < kGridH; ++y)
-        for (int x = 0; x < kGridW; ++x) {
+    for (int y = r.y0; y < r.y1; ++y)
+        for (int x = r.x0; x < r.x1; ++x) {
             sx += prev.g[y][x];
             sy += cur.g[y][x];
         }
-    const double mx = sx / n, my = sy / n;
+    const double mx = n > 0.0 ? sx / n : 0.0, my = n > 0.0 ? sy / n : 0.0;
     double sxx = 0.0, sxy = 0.0;
-    for (int y = 0; y < kGridH; ++y)
-        for (int x = 0; x < kGridW; ++x) {
+    for (int y = r.y0; y < r.y1; ++y)
+        for (int x = r.x0; x < r.x1; ++x) {
             const double dx = prev.g[y][x] - mx;
             sxx += dx * dx;
             sxy += dx * (cur.g[y][x] - my);
@@ -1817,8 +1862,9 @@ void LocalResidual(const Grid& prev, const Grid& cur, double* residual, double* 
     const double a = sxx > 1e-12 ? sxy / sxx : 0.0;
     const double c = my - a * mx;
     double s = 0.0;
-    for (int y = kLocalRadius; y < kGridH - kLocalRadius; ++y)
-        for (int x = kLocalRadius; x < kGridW - kLocalRadius; ++x) {
+    int innerCount = 0;
+    for (int y = r.y0 + kLocalRadius; y < r.y1 - kLocalRadius; ++y)
+        for (int x = r.x0 + kLocalRadius; x < r.x1 - kLocalRadius; ++x) {
             double best = 1e9;
             for (int dy = -kLocalRadius; dy <= kLocalRadius; ++dy)
                 for (int dx = -kLocalRadius; dx <= kLocalRadius; ++dx) {
@@ -1827,8 +1873,9 @@ void LocalResidual(const Grid& prev, const Grid& cur, double* residual, double* 
                         best = d;
                 }
             s += best;
+            ++innerCount;
         }
-    *residual = s / double((kGridH - 2 * kLocalRadius) * (kGridW - 2 * kLocalRadius));
+    *residual = innerCount > 0 ? s / double(innerCount) : 0.0;
     *gain = sxx > 1e-12 ? a : 1.0;
 }
 
@@ -1900,7 +1947,7 @@ uint32_t HistDistance(const SourceStats::Record& a, const SourceStats::Record& b
     return v >= 65535.0 ? 65535u : uint32_t(v);
 }
 
-double ShiftedCorrelation(const Gradients& p, const Gradients& c, int sy, int sx)
+double ShiftedCorrelation(const Gradients& p, const Gradients& c, int sy, int sx, const ActiveCellRect& rect)
 {
     struct Sums {
         double sa = 0.0, sb = 0.0, saa = 0.0, sbb = 0.0, sab = 0.0, n = 0.0;
@@ -1918,12 +1965,28 @@ double ShiftedCorrelation(const Gradients& p, const Gradients& c, int sy, int sx
     const int py0 = sy > 0 ? sy : 0, cy0 = sy < 0 ? -sy : 0;
     const int px0 = sx > 0 ? sx : 0, cx0 = sx < 0 ? -sx : 0;
     const int ay = sy < 0 ? -sy : sy, ax = sx < 0 ? -sx : sx;
-    for (int y = 0; y < kGridH - ay; ++y)
-        for (int x = 0; x < kGridW - 1 - ax; ++x)
-            hs.Add(p.h[py0 + y][px0 + x], c.h[cy0 + y][cx0 + x]);
-    for (int y = 0; y < kGridH - 1 - ay; ++y)
-        for (int x = 0; x < kGridW - ax; ++x)
-            vs.Add(p.v[py0 + y][px0 + x], c.v[cy0 + y][cx0 + x]);
+    for (int y = 0; y < kGridH - ay; ++y) {
+        const int py = py0 + y, cy = cy0 + y;
+        if (py < rect.y0 || py >= rect.y1 || cy < rect.y0 || cy >= rect.y1)
+            continue;
+        for (int x = 0; x < kGridW - 1 - ax; ++x) {
+            const int px = px0 + x, cx = cx0 + x;
+            if (px < rect.x0 || px + 1 >= rect.x1 || cx < rect.x0 || cx + 1 >= rect.x1)
+                continue;
+            hs.Add(p.h[py][px], c.h[cy][cx]);
+        }
+    }
+    for (int y = 0; y < kGridH - 1 - ay; ++y) {
+        const int py = py0 + y, cy = cy0 + y;
+        if (py < rect.y0 || py + 1 >= rect.y1 || cy < rect.y0 || cy + 1 >= rect.y1)
+            continue;
+        for (int x = 0; x < kGridW - ax; ++x) {
+            const int px = px0 + x, cx = cx0 + x;
+            if (px < rect.x0 || px >= rect.x1 || cx < rect.x0 || cx >= rect.x1)
+                continue;
+            vs.Add(p.v[py][px], c.v[cy][cx]);
+        }
+    }
     double va = 0.0, vb = 0.0, cov = 0.0;
     const Sums* parts[2] = { &hs, &vs };
     for (const Sums* s : parts) {
@@ -1942,10 +2005,11 @@ double StructureCorrelation(const Grid& prev, const Grid& cur)
     Gradients p, c;
     GradientsOf(prev, &p);
     GradientsOf(cur, &c);
+    const ActiveCellRect rect = UnionActiveCells(prev, cur);
     double best = -1.0;
     for (int sy = -kShiftRadius; sy <= kShiftRadius; ++sy)
         for (int sx = -kShiftRadius; sx <= kShiftRadius; ++sx) {
-            const double r = ShiftedCorrelation(p, c, sy, sx);
+            const double r = ShiftedCorrelation(p, c, sy, sx, rect);
             if (r > best)
                 best = r;
         }
@@ -2001,8 +2065,19 @@ bool CutTracker::IsCollapsingFadeStep(const Entry& prev, const Entry& cur,
     const uint32_t spreadCur = cur.rec.p99 > cur.rec.p01 ? cur.rec.p99 - cur.rec.p01 : 0u;
     if (!(spreadCur < spreadPrev))
         return false;
-    if (cur.scored && cur.score.S >= kSameStructure && cur.score.A < 1.0 - double(kFadeScaleEps))
-        return true;
+    // F39: require the strict 576-cell affine fade law rather than accepting any contrast-losing pan
+    // with matching structure correlation and gain < 1 - kFadeScaleEps.
+    if (prev.grid.valid && cur.grid.valid)
+    {
+        double prevA[kGridH][kGridW], curA[kGridH][kGridW];
+        double vx = 0.0, vy = 0.0;
+        AlignGridGuarded(prev.grid.g, cur.grid.g, kShiftRadius, prevA, curA, &vx, &vy);
+        GridFadeFit fit = FitGridFadeAligned(prevA, curA, vx, vy);
+        if (!fit.valid && (vx != 0.0 || vy != 0.0))
+            fit = FitGridFadeAligned(prev.grid.g, cur.grid.g, 0.0, 0.0);
+        if (fit.valid && fit.dir < 0 && fit.gain < 1.0 - double(kFadeScaleEps))
+            return true;
+    }
     return PairEventsOf(prev, cur, resolver, resolverCtx).fade;
 }
 
@@ -2382,7 +2457,13 @@ CutVerdict CutTracker::Judge(Entry* k, const Entry* ahead,
                && MeanCellDifference(prev->grid, ahead->grid) * kReturnFraction < k->score.G
                && HistHalfL1(prev->grid, ahead->grid) * kReturnFraction < k->score.H) {
         v.flash = true;
-    } else if (!(prevFlash && !prev->flat)) {
+    } else if (!prevFlash || prev->flat) {
+        v.cut = true;
+    } else if (ahead != nullptr && ahead->grid.valid && !ahead->flat && !k->flat
+               && StructureCorrelation(k->grid, ahead->grid) >= kSameStructure
+               && (!ref->grid.valid || ref->flat || StructureCorrelation(ref->grid, ahead->grid) < kSameStructure)) {
+        // F38: after a non-flat flash, still emit a cut when the picture settles into a new
+        // persistent shot instead of returning to the pre-flash reference within the window.
         v.cut = true;
     }
     if (v.cut)

@@ -52,17 +52,17 @@ namespace VpRebaseWarmup
 	public:
 		// A warm-up that has not finished after this long counts as one failure (the worker keeps going;
 		// a later completion is still honoured because Ready always wins).
-		static constexpr double kTimeoutSeconds = 45.0;
+		// SID-23 (Owner approved ~2 s visible pre-warm hold): bound the per-attempt timeout and total hold
+		// budget so a slow or stalled warm-up never holds a re-base for 135 s.
+		static constexpr double kTimeoutSeconds = 2.0;
 		static constexpr double kRetryFirstSeconds = 5.0;
 		static constexpr double kRetryMaxSeconds = 60.0;
 		static constexpr size_t kMaxReadyKeys = 16;
 		// After this many failed (or timed-out) warm-ups of one key the re-base is let through (compiling
 		// on demand, the old behaviour), visibly: a worker that can never succeed must not disable it.
 		static constexpr int kMaxFailures = 3;
-		// The hold budget of one wanted re-base, from its first held frame until it is allowed. It does not
-		// restart when the candidate key changes (churn must not hold forever) and covers a worker that
-		// never answers (a refused submission leaves the key Missing).
-		static constexpr double kHoldBudgetSeconds = 3.0 * kTimeoutSeconds;
+		// Total visible pre-warm hold budget across retries/key churn for one wanted re-base (SID-23: ~2 s).
+		static constexpr double kHoldBudgetSeconds = kTimeoutSeconds;
 		// A wanted re-base that is not evaluated for this long ends its epoch (a new wanted period starts
 		// a new budget); shorter gaps (a one-frame flicker of `wanted`) do not.
 		static constexpr double kEpochGraceSeconds = 10.0;
