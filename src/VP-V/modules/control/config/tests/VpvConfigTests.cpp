@@ -9556,15 +9556,13 @@ namespace
 					"B10 VP-V load: sibling [vprenderer.scaling.Concrete] dithering=blue_noise must remain uncorrupted");
 				applyBtn->click();
 				QCoreApplication::processEvents();
-				ConfigFile savedVpvHost;
-				std::string savedDefDither;
-				std::string savedConDither;
-				require(savedVpvHost.Load(path.toStdString(), ConfigFile::ReadPolicy::Fresh) &&
-					savedVpvHost.TryGetString("vprenderer.scaling.default", "dithering", savedDefDither) &&
-					QString::fromStdString(savedDefDither).trimmed().compare(QStringLiteral("AUTO"), Qt::CaseInsensitive) == 0,
-					("B10 VP-V load: direct [vprenderer.scaling.Default] dithering=auto must be preserved as AUTO (not rewritten to blue_noise), got: " + savedDefDither).c_str());
-				require(savedVpvHost.TryGetString("vprenderer.scaling.concrete", "dithering", savedConDither) &&
-					savedConDither == "blue_noise",
+				ConfigEditorCore::ConfigDocument savedVpvHostDoc;
+				savedVpvHostDoc.LoadBytes(path.toStdWString(), FileText(path));
+				const std::string savedDefDither = savedVpvHostDoc.Get("vprenderer.scaling.Default", "dithering");
+				const std::string savedConDither = savedVpvHostDoc.Get("vprenderer.scaling.Concrete", "dithering");
+				require(QString::fromStdString(savedDefDither).trimmed().compare(QStringLiteral("AUTO"), Qt::CaseInsensitive) == 0,
+					("B10 VP-V load: direct [vprenderer.scaling.Default] dithering=auto must be preserved as AUTO on disk (not rewritten to blue_noise), got: " + savedDefDither).c_str());
+				require(savedConDither == "blue_noise",
 					"B10 VP-V load: sibling [vprenderer.scaling.Concrete] dithering must stay blue_noise on disk");
 			}
 
@@ -9586,11 +9584,10 @@ namespace
 					"B10 Original negative control: Original pathway must allow Bill's QualityProfileMigration to rewrite auto -> blue_noise");
 				applyBtn->click();
 				QCoreApplication::processEvents();
-				ConfigFile savedOrigHost;
-				std::string savedOrigDither;
-				require(savedOrigHost.Load(path.toStdString(), ConfigFile::ReadPolicy::Fresh) &&
-					savedOrigHost.TryGetString("vprenderer.scaling.default", "dithering", savedOrigDither) &&
-					savedOrigDither == "blue_noise",
+				ConfigEditorCore::ConfigDocument savedOrigHostDoc;
+				savedOrigHostDoc.LoadBytes(path.toStdWString(), FileText(path));
+				const std::string savedOrigDither = savedOrigHostDoc.Get("vprenderer.scaling.Default", "dithering");
+				require(savedOrigDither == "blue_noise",
 					("B10 Original negative control: saved [vprenderer.scaling.Default] dithering must be rewritten to blue_noise on Original, got: " + savedOrigDither).c_str());
 			}
 		}

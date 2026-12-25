@@ -2530,16 +2530,16 @@ namespace Batch2aRegressionTestsNs
 				opts.queueTimingFixes = true;
 				VpQueueTiming::VpFixedBudgetPolicy policy(opts);
 
-				// Active timed hold (110 ms @ 60p -> hold.targetFrames < floor60 == 5).
+				// Active timed hold (130 ms @ 60p -> hold.targetFrames >= 3 (kBudgetMinQueued+1) and < floor60 == 5).
 				QueueTimingPolicy::HoldContext hc;
-				hc.budgetMs = 110;
+				hc.budgetMs = 130;
 				hc.sourceRateHz = 60.0;
 				hc.signalRateHz = 60.0;
 				hc.displayHz = 60.0;
 				hc.queueCapacity = 10;
 				const QueueTimingPolicy::HoldPlan hold = policy.PlanHold(hc);
-				Assert::IsTrue(hold.active && hold.targetFrames < floor60,
-					L"L13 precondition: 110ms hold at 60p produces targetFrames below 5-frame analysis floor");
+				Assert::IsTrue(hold.active && hold.targetFrames >= 3u && hold.targetFrames < floor60,
+					L"L13 precondition: 130ms hold at 60p produces 3 <= targetFrames < 5-frame analysis floor");
 
 				QueueTimingPolicy::TargetContext ctx;
 				ctx.useFrameQueue = true;
