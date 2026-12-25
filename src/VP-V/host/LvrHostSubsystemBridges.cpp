@@ -975,14 +975,64 @@ void VpvHostAccess::ImplState::UpdateRenderAheadBudget(double captureRateHz)
 
 void VpvHostAccess::ImplState::CheckRenderAheadChainDepthLocked()
 {
+	auto queryLiveChainDepth = [this](RenderAhead::ChainDepth& out) -> bool {
+		if (!vpOwnedSwapchain)
+			return false;
+		DXGI_SWAP_CHAIN_DESC1 desc{};
+		if (FAILED(vpOwnedSwapchain->GetDesc1(&desc)) || desc.BufferCount == 0)
+			return false;
+		UINT latency = bill.appliedPresentationDepth;
+		if (d3d11 && d3d11->device)
+		{
+			CComPtr<IDXGIDevice1> dxgiDevice;
+			if (SUCCEEDED(d3d11->device->QueryInterface(IID_PPV_ARGS(&dxgiDevice))) && dxgiDevice)
+			{
+				UINT queriedLatency = 0;
+				if (SUCCEEDED(dxgiDevice->GetMaximumFrameLatency(&queriedLatency)) && queriedLatency > 0)
+					latency = queriedLatency;
+			}
+		}
+		out.buffers = static_cast<int>(desc.BufferCount);
+		out.latency = latency;
+		return true;
+	};
+	const bool renderAheadActive = RenderAheadActive();
+	const bool lowLatency = lowLatencyQueueActive.load(std::memory_order_acquire);
+	const double ratio = RenderAheadChainRatio();
+	// F12: Bill's RecreateSwapchain always builds PresentationConfig::BufferCount(appliedPresentationDepth, blit)
+	// and latency appliedPresentationDepth; when the live swapchain already matches that configured depth and differs
+	// from wanted, avoid destroying/recreating an identical chain in a flicker loop and report the mismatch visibly.
+	if (vpvSettings.renderAhead && vpOwnedSwapchain != nullptr && !swapchainBlit && swapchain != nullptr)
+	{
+		RenderAhead::ChainDepth liveDepth;
+		if (queryLiveChainDepth(liveDepth))
+		{
+			renderAheadPresenter.chainDepth = liveDepth;
+			const RenderAhead::ChainDepth wanted = RenderAhead::ChainDepthFor(renderAheadActive, lowLatency, ratio);
+			const int billBuffers = static_cast<int>(
+				PresentationConfig::BufferCount(bill.appliedPresentationDepth, swapchainBlit));
+			if (!(liveDepth == wanted) &&
+				liveDepth.buffers == billBuffers &&
+				liveDepth.latency == bill.appliedPresentationDepth)
+			{
+				renderAheadChainWantedSince = -1.0;
+				const std::string why = "swapchain kept configured depth " + std::to_string(liveDepth.buffers) +
+					" / latency " + std::to_string(liveDepth.latency) + " (requested " +
+					std::to_string(wanted.buffers) + " / " + std::to_string(wanted.latency) +
+					"; RecreateSwapchain uses appliedPresentationDepth)";
+				EngageFallback("render-ahead", why);
+				return;
+			}
+		}
+	}
 	Vpv::PresentationHost::ChainDepthHost h{
 		vpvSettings.renderAhead,
-		RenderAheadActive(),
+		renderAheadActive,
 		vpOwnedSwapchain != nullptr,
 		swapchainBlit,
 		swapchain != nullptr,
-		lowLatencyQueueActive.load(std::memory_order_acquire),
-		RenderAheadChainRatio(),
+		lowLatency,
+		ratio,
 		renderAheadChainWantedSince,
 		renderAheadPresenter,
 		[this]() {
@@ -991,7 +1041,9 @@ void VpvHostAccess::ImplState::CheckRenderAheadChainDepthLocked()
 				suppressLimitedNegotiation,
 				"render-ahead chain depth");
 		},
-		[this]() { EnsureAutoLimitedFallback("render-ahead chain depth"); }
+		[this]() { EnsureAutoLimitedFallback("render-ahead chain depth"); },
+		[this](const char* id, const std::string& reason) { EngageFallback(id, reason); },
+		queryLiveChainDepth
 	};
 	Vpv::PresentationHost::CheckRenderAheadChainDepthLocked(h);
 }

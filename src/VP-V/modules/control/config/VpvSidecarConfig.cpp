@@ -612,9 +612,13 @@ namespace Vpv
 						for (const auto& kv : *vals)
 						{
 							const std::string normKey = ConfigFile::NormalizeName(kv.first);
-							if (IsVpvSharedKey(normSec, normKey))
+							const bool owned = wholeSection || IsVpvOwnedKey(normSec, normKey, kv.second);
+							if (!owned && IsVpvSharedKey(normSec, normKey))
 								continue;
-							if (!wholeSection && !IsVpvOwnedKey(normSec, normKey, kv.second))
+							if (!owned)
+								continue;
+							std::string existingVpvVal;
+							if (loaded.TryGetString(sec, kv.first, existingVpvVal))
 								continue;
 							if (uncopiedCount < 8)
 							{
@@ -686,6 +690,36 @@ namespace Vpv
 		{
 			return Vpv::Schema::ValidateVpvConfigForPaths(
 				config, rawDiskWidePath, logicalTargetWidePath, error);
+		}
+
+		bool ValidateAndCleanVpvConfigForRuntime(
+			const ConfigFile& config,
+			ConfigFile& cleanedOut,
+			std::vector<Vpv::Schema::RuntimeConfigIssue>& issuesOut)
+		{
+			return Vpv::Schema::ValidateAndCleanVpvConfigForRuntime(config, cleanedOut, issuesOut);
+		}
+
+		std::string FormatRuntimeConfigIssues(
+			const std::vector<Vpv::Schema::RuntimeConfigIssue>& issues)
+		{
+			std::string out;
+			for (size_t i = 0; i < issues.size(); ++i)
+			{
+				const Vpv::Schema::RuntimeConfigIssue& issue = issues[i];
+				if (!out.empty())
+					out += "; ";
+				if (!issue.section.empty())
+					out += "[" + issue.section + "]";
+				if (!issue.key.empty())
+					out += (issue.section.empty() ? "" : " ") + issue.key;
+				if (!issue.section.empty() || !issue.key.empty())
+					out += ": ";
+				if (issue.isWarningOnly)
+					out += "(warning) ";
+				out += issue.reason;
+			}
+			return out;
 		}
 
 		bool ValidateVpvConfigForRuntime(

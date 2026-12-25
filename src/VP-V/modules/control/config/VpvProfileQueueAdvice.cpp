@@ -4,6 +4,7 @@
 #include "VpvProfileQueueAdvice.h"
 #include "VpvProfilePolicy.h"
 #include "VpvSidecarConfig.h"
+#include "VpvStartupSchema.h"
 #include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/core/vprenderer/EdgeBlanking.h>
 #include <RendererConfigView.h>
@@ -298,6 +299,19 @@ namespace Vpv
 				checkSection("vpvr.display");
 				checkSection("display");
 				checkSection("vpv");
+				// F15: apply unmatched [vprenderer.Default] / [vprenderer.<group>.Default] base BEFORE matched profiles.
+				for (const char* defSec : {
+					"vprenderer.default",
+					"vprenderer.display.default",
+					"vprenderer.scaling.default",
+					"vprenderer.motion.default",
+					"vprenderer.output.default",
+					"vprenderer.viewport.default",
+					"vprenderer.input.default" })
+				{
+					if (config.HasSection(defSec) && !SectionHasWhenGate(config, defSec))
+						checkSection(defSec);
+				}
 				static const char* const kGroupOrder[] = {
 					"display", "scaling", "motion", "output", "viewport", "input"
 				};
@@ -319,8 +333,13 @@ namespace Vpv
 						}
 					}
 				}
+				// F15: sidecar default bases first, matched non-default profiles second.
 				for (const Vpv::ProfileRules::MatchedSection& matched : sidecarMatched)
-					checkSection(matched.section);
+					if (matched.name == "default")
+						checkSection(matched.section);
+				for (const Vpv::ProfileRules::MatchedSection& matched : sidecarMatched)
+					if (matched.name != "default")
+						checkSection(matched.section);
 				return hasValue ? found : fallback;
 			}
 			void ApplyOriginalPathwayToQueue(RendererProfileConfig::ResolvedQueue& queue,
@@ -399,6 +418,46 @@ namespace Vpv
 			}
 		}
 
+		namespace
+		{
+			bool LoadAndCleanSidecar(
+				const ConfigFile& hostConfig,
+				ConfigFile& outVpvCfg,
+				bool* usedLegacyOut,
+				std::string* sidecarErrOut,
+				const char* callerTag)
+			{
+				bool usedLegacy = false;
+				std::string err;
+				ConfigFile rawCfg;
+				if (!Vpv::SidecarConfig::LoadEffective(hostConfig, rawCfg, &usedLegacy, &err))
+				{
+					if (usedLegacyOut) *usedLegacyOut = usedLegacy;
+					if (sidecarErrOut) *sidecarErrOut = err;
+					return false;
+				}
+				if (!usedLegacy)
+				{
+					ConfigFile cleaned;
+					std::vector<Vpv::Schema::RuntimeConfigIssue> issues;
+					Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(rawCfg, cleaned, issues);
+					if (!issues.empty())
+					{
+						const std::string summary = Vpv::SidecarConfig::FormatRuntimeConfigIssues(issues);
+						DebugLog::Log("vpv.cfg: %s cleaned runtime issues: %s", callerTag, summary.c_str());
+					}
+					outVpvCfg = std::move(cleaned);
+				}
+				else
+				{
+					outVpvCfg = std::move(rawCfg);
+				}
+				if (usedLegacyOut) *usedLegacyOut = usedLegacy;
+				if (sidecarErrOut) sidecarErrOut->clear();
+				return true;
+			}
+		}
+
 		bool BillQueueOnOriginal(const ConfigFile* config, RendererProfileConfig::ResolvedQueue& queue,
 			QueueExtras* extras)
 		{
@@ -407,7 +466,7 @@ namespace Vpv
 			{
 				ConfigFile vpvCfg;
 				std::string sidecarErr;
-				if (Vpv::SidecarConfig::LoadEffective(*config, vpvCfg, nullptr, &sidecarErr))
+				if (LoadAndCleanSidecar(*config, vpvCfg, nullptr, &sidecarErr, "BillQueueOnOriginal"))
 				{
 					original = Vpv::RunningPathway::Store(OriginalPathwayForConfig(
 						[&vpvCfg](const char* section, const char* key, std::string& out) { return vpvCfg.TryGetString(section, key, out); }));
@@ -458,7 +517,7 @@ namespace Vpv
 		{
 			QueueExtras out;
 			ConfigFile vpvCfg;
-			if (!Vpv::SidecarConfig::LoadEffective(hostConfig, vpvCfg))
+			if (!LoadAndCleanSidecar(hostConfig, vpvCfg, nullptr, nullptr, "ResolveQueueExtras"))
 				return out;
 			return ResolveQueueExtrasFromLoaded(vpvCfg, hostConfig, profileName);
 		}
@@ -486,8 +545,8 @@ namespace Vpv
 			}
 			else if (config)
 			{
-				hasEffective = Vpv::SidecarConfig::LoadEffective(
-					*config, vpvCfg, &usedLegacyFallback, &sidecarErr);
+				hasEffective = LoadAndCleanSidecar(
+					*config, vpvCfg, &usedLegacyFallback, &sidecarErr, "ForSnapshot");
 			}
 			const Vpv::ProfileRules::RuleVariables activeVars =
 				ruleVars ? *ruleVars : Vpv::ProfileRules::ActiveRuleVariables();
@@ -607,7 +666,7 @@ namespace Vpv
 		{
 			ViewportBlanking out;
 			ConfigFile config;
-			if (!Vpv::SidecarConfig::LoadEffective(hostConfig, config))
+			if (!LoadAndCleanSidecar(hostConfig, config, nullptr, nullptr, "ReadViewportBlanking"))
 				return out;
 			std::string pathway;
 			if ((config.TryGetString("vpv", "pipeline_original_pathway", pathway) ||

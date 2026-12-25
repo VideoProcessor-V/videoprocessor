@@ -521,6 +521,7 @@ bool VpvHostAccess::BeginResolvedMotion(LibplaceboVideoRenderer& r, double captu
 	const int order = state && state->displayMode ? static_cast<int>(state->displayMode->FirstFieldOrder()) : 0;
 	if (captureRateHz <= 0.0 && state && state->displayMode)
 		captureRateHz = state->displayMode->RefreshRateHz();
+	captureRateHz = EffectiveCaptureRateHz(r.m_impl.get(), captureRateHz, captureRateHz);
 	r.m_impl->temporalRenderer.Begin(resolved, captureRateHz,
 		r.m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
 		interlaced, order, epoch, sequence, pts, discontinuity, subtitleComposition, cadenceRepeat);

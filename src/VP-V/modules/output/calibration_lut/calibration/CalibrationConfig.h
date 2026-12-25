@@ -143,6 +143,8 @@ namespace Calibration
 	const std::vector<ConfigSchema::KeyRule>& ConfigRules();
 	bool OwnsSection(const std::string& section);
 	bool ValidateConfig(const ConfigFile& config, std::string& error);
+	// Runtime validation per Owner rule (2026-12-24): unknown keys emit a warning and continue.
+	bool ValidateConfigForRuntime(const ConfigFile& config, std::vector<std::string>& warnings, std::string& error);
 	// Defaults for absent keys. Values are validated by ConfigRules first (an
 	// invalid file never reaches here); an unparsable value keeps its default.
 	CalibrationSettings ReadSettings(const ConfigFile& config);

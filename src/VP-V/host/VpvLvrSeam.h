@@ -286,6 +286,7 @@ struct VpvHostAccess
 	static MotionConfig::Settings ResolveMotionEngine(LibplaceboVideoRenderer& r, const MotionConfig::Settings& billMotion);
 	static bool TryResolvedMotionSettings(const LibplaceboVideoRenderer& r, MotionConfig::Settings& out);
 	// Begins the temporal renderer with VP-V's resolved motion settings; false (nothing done) means Bill's own Begin runs.
+	static double EffectiveCaptureRateHz(void* h, double captureRateHz, double fallbackHz);
 	template<class VideoStatePtrT>
 	static bool BeginResolvedMotion(LibplaceboVideoRenderer& r, double captureRateHz, const VideoStatePtrT& state,
 		uint64_t epoch, uint64_t sequence, double pts, bool discontinuity, bool subtitleComposition, bool cadenceRepeat);

@@ -33,6 +33,7 @@ struct VpvConfigEditorAccess
 	};
 	using HostOverwritePromptFn = std::function<HostOverwriteChoice(
 		ConfigEditorWindow& win, const QString& path, bool fileExists)>;
+	using RefreshKeyMigrationPromptFn = std::function<bool(ConfigEditorWindow& win)>;
 
 	// Minimal ConfigEditorWindow.cpp seams (called via // VPV-HOOK lines).
 	static void MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* navLayout, QButtonGroup* navGroup);
@@ -42,6 +43,8 @@ struct VpvConfigEditorAccess
 	// F48 (GRANT-F48-OVERWRITE): detects external changes to VideoProcessor.cfg before SaveSafely.
 	static bool ConfirmOverwriteHostConfigIfChanged(ConfigEditorWindow& win, ConfigEditorCore::ConfigDocument& doc);
 	static void SetHostOverwritePromptForTesting(HostOverwritePromptFn fn);
+	// B10: injectable prompt hook for legacy refresh-key migration confirmation.
+	static void SetRefreshKeyMigrationPromptForTesting(RefreshKeyMigrationPromptFn fn);
 
 	// Detached VP-V Config dialog lifecycle and navigation helpers.
 	static QDialog* OpenVpvDialog(ConfigEditorWindow& win);

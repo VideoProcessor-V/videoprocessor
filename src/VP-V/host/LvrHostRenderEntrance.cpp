@@ -462,7 +462,7 @@ void VpvHostAccess::ImplState::RefreshDebandYield(bool originalPathway)
 		return;
 	const bool yield = Vpv::DebandYield::Decide(
 		billDeband, vpvSettings.debandVpExclusive, vpvSettings.debandVp,
-		vpvSettings.debandVpGrainGuard, originalPathway);
+		vpvSettings.debandVpGrainGuard, originalPathway, lastSourceTransferIsHdr);
 	const bool wasYielded = debandYieldedToVp;
 	Vpv::DebandYield::Apply(
 		yield, billDeband, renderParams, debandParams,
@@ -485,8 +485,21 @@ void VpvHostAccess::ImplState::ApplyYieldedDebandGrainPolicy()
 		yieldedDebandParams.grain = vpvSettings.debandGrain ? billDebandGrain : 0.0f;
 }
 
+double VpvHostAccess::EffectiveCaptureRateHz(void* h, double captureRateHz, double fallbackHz)
+{
+	if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(h))
+		return ImplState::EffectiveCaptureRateHz(*s, captureRateHz, fallbackHz);
+	return captureRateHz > 0.0 ? captureRateHz : fallbackHz;
+}
+
 void VpvHostAccess::DrainOriginalPathwayRenderThreadIfPending(void* h)
 {
+#if defined(PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH)
+	pl_vpv_set_limited_range_btb_wtw(false);
+#endif
+#if defined(PL_VPV_DARK_SCENE_PEAK_CLAMP_SWITCH)
+	pl_vpv_set_dark_scene_peak_clamp(false);
+#endif
 	Vpv::Hub::ExtensionHub& hub = Vpv::Hub::ExtensionHub::Instance();
 	if (!hub.AnyPendingOriginalDrain())
 		return;
@@ -1354,9 +1367,14 @@ void VpvHostAccess::OnEntrance(
 	const VideoFrame& videoFrame,
 	VideoConversionOverride videoConversionOverride)
 {
-	const bool originalPathway = OriginalPathwayOf(h);
-	if (originalPathway)
+	if (OriginalPathwayOf(h))
 		return DrainOriginalPathwayRenderThreadIfPending(h);
+#if defined(PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH)
+	pl_vpv_set_limited_range_btb_wtw(true);
+#endif
+#if defined(PL_VPV_DARK_SCENE_PEAK_CLAMP_SWITCH)
+	pl_vpv_set_dark_scene_peak_clamp(true);
+#endif
 	const auto& convertedPayload =
 		*static_cast<const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>*>(
 			convertedPayloadPtr);
@@ -1429,6 +1447,8 @@ void VpvHostAccess::OnEntrance(
 	const int width = RampMath::ClampFiniteFloorToInt(cropSpanX, 0, (std::numeric_limits<int>::max)() / 2);
 	const int height = RampMath::ClampFiniteFloorToInt(cropSpanY, 0, (std::numeric_limits<int>::max)() / 2);
 	const double nominalSourceRateHz = s.SourceRateHz(state);
+	// F11/F141: normalize captureRateHz to locked pulldownFilmHz across all OnEntrance consumers.
+	captureRateHz = ImplState::EffectiveCaptureRateHz(s, captureRateHz, nominalSourceRateHz);
 	// F-03: stage template-expanded vp_NLS*.glsl into bridged nlsShaderSource before PrepareNlsPipeline runs
 	// so background warm-up compiles the exact VP-V shader (restored on Original / OnShaderSelection).
 	{
@@ -1502,9 +1522,14 @@ void VpvHostAccess::AfterRender(
 	bool retried,
 	uint32_t errors)
 {
-	const bool originalPathway = OriginalPathwayOf(h);
-	if (originalPathway)
+	if (OriginalPathwayOf(h))
 		return DrainOriginalPathwayRenderThreadIfPending(h);
+#if defined(PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH)
+	pl_vpv_set_limited_range_btb_wtw(true);
+#endif
+#if defined(PL_VPV_DARK_SCENE_PEAK_CLAMP_SWITCH)
+	pl_vpv_set_dark_scene_peak_clamp(true);
+#endif
 	ImplState& s = VpvHostStore::ImplOf(h);
 	static const LARGE_INTEGER kRenderQpcFreq = []() {
 		LARGE_INTEGER f{};
@@ -1613,6 +1638,19 @@ void VpvHostAccess::AfterPresent(
 	if (originalPathway)
 		return;
 	ImplState& s = VpvHostStore::ImplOf(h);
+	// F11/F141: normalize captureRateHz to locked pulldownFilmHz across all AfterPresent consumers.
+	captureRateHz = ImplState::EffectiveCaptureRateHz(s, captureRateHz, s.dejudderSourceHz);
+	// 2A.9: surface de-judder unavailable status on native RGB / incompatible plane formats.
+	const bool dejudderSourceUnavailable =
+		s.dejudderReason == DejudderPolicy::Reason::NativeRgb ||
+		s.dejudderReason == DejudderPolicy::Reason::PlaneFormat;
+	s.SyncFallback(FallbackCatalog::DejudderUnavailable(
+		dejudderSourceUnavailable,
+		s.dejudderReason == DejudderPolicy::Reason::NativeRgb
+			? "cannot show in-between pictures from this native RGB capture source yet"
+			: (s.dejudderReason == DejudderPolicy::Reason::PlaneFormat
+				? "cannot show in-between pictures from this plane format yet"
+				: std::string())));
 	// CF-C LUT: Bill's flag (set just before this seam from target.lut) is false while the VP stage applies the LUT
 	// (target.lut stays empty), so Ctrl+I, ActiveProfileStatus and Config read the LUT as not attached. Add the VP stage.
 	if (bool* attached = s.bill.bridge.calibrationLutAttached)

@@ -775,6 +775,8 @@ struct VpvHostAccess::ImplState
 	bool debandYieldedToVp = false;
 	bool yieldedDebandOn = false;
 	bool yieldedDebandLogged = false;
+	// F54: pre-relabel source transfer HDR state (captured before extendedRange.Prepare).
+	bool lastSourceTransferIsHdr = false;
 	// Recomputes billDeband.eligible from (lastRawDebandStrength, lastRawDebandIsAuto, billDebandExplicit).
 	void RecomputeBillDebandEligibility();
 	// deband_vp_exclusive: decide (DebandYield::Decide) and apply on renderParams from the captured Bill snapshot.
@@ -1006,7 +1008,9 @@ struct VpvHostAccess::ImplState
 	std::string vpNlsMissingReason;
 	// B13: debug-only output frame stamp (VP_DEBUG_OUTPUT_STAMP=1); nullptr when off (byte-identical).
 	const pl_hook* debugOutputStampHook = nullptr;
+	pl_gpu debugOutputStampGpu = nullptr;
 	uint64_t debugOutputStampWord = 0;
+	uint32_t debugOutputStampIndex = 0;
 	bool debugOutputStampWordValid = false;
 	std::vector<std::pair<const pl_hook*, PipelineSlots::Id>> frameSlotHooks;
 	struct S3FrameState
@@ -1445,6 +1449,12 @@ struct VpvHostAccess::ImplState
 	float AdaptiveFallbackFramePeriod() const;
 	Dejudder::Settings RenderedWarpSettings(int outputHeight) const;
 	double SourceRateHz(const VideoState& state) const;
+	// F11/F141: normalize captureRateHz to locked pulldownFilmHz when present across all host hooks.
+	static double EffectiveCaptureRateHz(const ImplState& s, double captureRateHz, double fallbackHz) noexcept
+	{
+		const double baseHz = captureRateHz > 0.0 ? captureRateHz : fallbackHz;
+		return Vpv::MotionHost::SourceRateHz(s.pulldownFilmHz, baseHz);
+	}
 	void RequestMotionInvalidate(MotionValidity::Cause cause);
 	void ApplyResyncLibplaceboFlush(uint64_t sourceSequence);
 	VectorDemand::Input VectorDemandInput(bool interlaced) const;

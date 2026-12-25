@@ -140,23 +140,19 @@ VpvConfigEditorAccess::HostOverwritePromptFn& hostOverwritePromptHook()
     return hook;
 }
 
-void coalesceHostRename(PendingRenameList& list, const std::string& oldSec, const std::string& newSec)
+VpvConfigEditorAccess::RefreshKeyMigrationPromptFn& refreshKeyMigrationPromptHook()
+{
+    static VpvConfigEditorAccess::RefreshKeyMigrationPromptFn hook;
+    return hook;
+}
+
+void appendHostRename(PendingRenameList& list, const std::string& oldSec, const std::string& newSec)
 {
     const std::string normOld = ConfigFile::NormalizeName(oldSec);
     const std::string normNew = ConfigFile::NormalizeName(newSec);
     if (normOld.empty() || normNew.empty() || normOld == normNew)
         return;
-    for (auto it = list.begin(); it != list.end(); ++it)
-    {
-        if (ConfigFile::NormalizeName(it->second) == normOld)
-        {
-            if (ConfigFile::NormalizeName(it->first) == normNew)
-                list.erase(it);
-            else
-                it->second = newSec;
-            return;
-        }
-    }
+    // F46: preserve exact sequential order so swaps (A->tmp, B->A, tmp->B) and chains replay accurately.
     list.emplace_back(oldSec, newSec);
 }
 
@@ -662,6 +658,7 @@ public:
     bool saveChanges(QString* statusOut = nullptr);
     void discardEdits();
     bool stageHostRename(const std::string& oldSection, const std::string& newSection);
+    void applyPendingHostRenames();
     void undoStagedHostRenames();
     void syncAfterHostRenameCommit(const std::string& committedBytes, const PendingRenameList& applied);
     void rebuildPages();
@@ -1078,7 +1075,9 @@ bool VpvConfigDialog::resolveUnsavedEdits(const QString& action)
     prompt.setInformativeText(QStringLiteral("Save them before %1, discard them, or keep editing?").arg(action));
     prompt.setStandardButtons(QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
     prompt.button(QMessageBox::Cancel)->setText(QStringLiteral("Keep editing"));
-    prompt.setDefaultButton(QMessageBox::Save);
+    // F14/N5: do not default to Save when pending migrations are present.
+    const bool hasPendingMig = (vpvDoc_ && vpvDoc_->requiresMigrationBackup);
+    prompt.setDefaultButton(hasPendingMig ? QMessageBox::Cancel : QMessageBox::Save);
     const int answer = prompt.exec();
     if (answer == QMessageBox::Save)
         return saveChanges() && !dirty_;
@@ -2607,12 +2606,24 @@ void VpvConfigDialog::buildStagedQueueCard(QWidget* stagingParent, int fixedUnit
                 return self->readSidecarValue(s, k);
             });
             if (original) return;
-            // F173 / F72: presets never zero target_latency_ms on non-low-latency queues.
-            const std::string targetSection = state->section.toStdString();
+            // F173 / F72: target Bill's currently selected queue section (not VP-V dialog's state->section)
+            // and never zero target_latency_ms on non-low-latency queues.
+            QString hostSelectedQueue;
+            if (self->hostWin_)
+            {
+                if (QListWidget* hostQueueList = VpvConfigEditorAccess::FindHostProfileList(
+                        *self->hostWin_, QStringLiteral("queue")))
+                {
+                    if (QListWidgetItem* cur = hostQueueList->currentItem())
+                        hostSelectedQueue = cur->data(Qt::UserRole).toString();
+                }
+            }
+            const QString targetSectionQ = !hostSelectedQueue.isEmpty() ? hostSelectedQueue : state->section;
+            const std::string targetSection = targetSectionQ.toStdString();
             const bool isLowLatency = (presetId == QStringLiteral("low_latency")) ||
                 (ConfigFile::NormalizeName(targetSection) == "queue.low_latency");
             Vpv::QueuePresetWrites(original, *self->vpvDoc_, targetSection);
-            if (isLowLatency)
+            if (isLowLatency && targetSectionQ.compare(state->section, Qt::CaseInsensitive) == 0)
             {
                 if (auto* latSpin = qobject_cast<QSpinBox*>(Vpv::QueueRowsDetail::FieldWidget(*fields,
                     QStringLiteral("config.queue.target_latency_ms"))))
@@ -2621,7 +2632,7 @@ void VpvConfigDialog::buildStagedQueueCard(QWidget* stagingParent, int fixedUnit
                     latSpin->setValue(0);
                 }
             }
-            Vpv::QueuePresetApplied(original, *fields, state->section, presetId);
+            Vpv::QueuePresetApplied(original, *fields, targetSectionQ, presetId);
             self->markDirty(policyPreset);
             if (self->hostWin_)
                 VpvConfigEditorAccess::RefreshPathway(*self->hostWin_);
@@ -3001,6 +3012,8 @@ void VpvConfigDialog::buildStagedMotionCard(QWidget* stagingParent)
     }
     engineLayout->addStretch(1);
     auto syncEngineRadios = [combo, engineRadios]() {
+        if (!engineRadios.empty() && combo->count() > 0)
+            engineRadios[0]->setText(combo->itemText(0));
         const int cur = combo->currentIndex();
         for (int i = 0; i < static_cast<int>(engineRadios.size()); ++i)
         {
@@ -3605,7 +3618,9 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
             }
             if (answer != QMessageBox::Save)
             {
-                if (statusOut) *statusOut = QStringLiteral("Save cancelled: vpv.cfg changed on disk.");
+                const QString msg = QStringLiteral("Save cancelled: vpv.cfg changed on disk; your edits were kept.");
+                setStatus(msg, true);
+                if (statusOut) *statusOut = msg;
                 return false;
             }
         }
@@ -3633,7 +3648,8 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
             }
     }
     QString backupWarning;
-    if (needsOverwriteBackup)
+    // F47: guard copy with QFile::exists(source) so an externally deleted vpv.cfg does not deadlock save.
+    if (needsOverwriteBackup && QFile::exists(QString::fromStdWString(vpvDoc_->path)))
     {
         const QString source = QString::fromStdWString(vpvDoc_->path);
         const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
@@ -3664,23 +3680,53 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
         }
     }
     const bool existedBefore = vpvDoc_->existedAtLoad;
+    bool deferredHostRename = false;
+    bool sidecarSavedToDisk = false;
     if (sidecarNeedsSave)
     {
         ConfigPageHost::BeforeSave(formApi_);
         std::string error;
-        if (!Vpv::SidecarConfig::SaveDocument(*vpvDoc_, error))
-        {
-            const QString errText = QString::fromUtf8(error.c_str());
-            setStatus(errText, true);
-            if (statusOut) *statusOut = errText;
-            return false;
-        }
-        savedSnapshot_ = captureLifecycleSnapshot(*vpvDoc_);
         if (!stagedHostRenames_.empty())
         {
-            stagedHostRenames_.clear();
-            if (hostWin_)
-                pendingHostRenamesRegistry().erase(hostWin_.data());
+            // F46: never commit staged host profile renames prematurely from the VP-V dialog.
+            // Save unrelated VP-V edits using a copy with staged host renames undone; the rename
+            // itself is written only when the main Config window saves.
+            ConfigEditorCore::ConfigDocument saveDoc = *vpvDoc_;
+            for (auto it = stagedHostRenames_.rbegin(); it != stagedHostRenames_.rend(); ++it)
+                saveDoc.RenameSection(it->second, it->first);
+            const std::string saveBytes = saveDoc.Serialize();
+            if (saveDoc.existedAtLoad && saveBytes == saveDoc.loadedBytes && !saveDoc.requiresMigrationBackup)
+            {
+                deferredHostRename = true;
+            }
+            else
+            {
+                if (!Vpv::SidecarConfig::SaveDocument(saveDoc, error))
+                {
+                    const QString errText = QString::fromUtf8(error.c_str());
+                    setStatus(errText, true);
+                    if (statusOut) *statusOut = errText;
+                    return false;
+                }
+                vpvDoc_->loadedBytes = saveDoc.loadedBytes;
+                vpvDoc_->existedAtLoad = saveDoc.existedAtLoad;
+                vpvDoc_->requiresMigrationBackup = false;
+                savedSnapshot_ = captureLifecycleSnapshot(saveDoc);
+                deferredHostRename = true;
+                sidecarSavedToDisk = true;
+            }
+        }
+        else
+        {
+            if (!Vpv::SidecarConfig::SaveDocument(*vpvDoc_, error))
+            {
+                const QString errText = QString::fromUtf8(error.c_str());
+                setStatus(errText, true);
+                if (statusOut) *statusOut = errText;
+                return false;
+            }
+            savedSnapshot_ = captureLifecycleSnapshot(*vpvDoc_);
+            sidecarSavedToDisk = true;
         }
     }
     if (hostNeedsSave)
@@ -3697,10 +3743,14 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
         savedHostDirectShowSnapshot_ = stagedHostDirectShow_;
         hostDirectShowDirty_ = false;
     }
-    dirty_ = false;
+    dirty_ = deferredHostRename || hostDirectShowDirty_;
     updateDirtyUi();
     QString okMsg;
-    if (sidecarNeedsSave && hostNeedsSave)
+    if (deferredHostRename && !sidecarSavedToDisk && !hostNeedsSave)
+    {
+        okMsg = QStringLiteral("Pending profile rename waits for Save/Apply in the main Config window.");
+    }
+    else if (sidecarNeedsSave && hostNeedsSave)
     {
         okMsg = (existedBefore
             ? QStringLiteral("Changes saved safely to vpv.cfg and VideoProcessor.cfg.")
@@ -3716,9 +3766,11 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
             ? QStringLiteral("Changes saved safely to vpv.cfg.")
             : QStringLiteral("Configuration created safely in vpv.cfg.")) + backupWarning;
     }
+    if (deferredHostRename && (sidecarSavedToDisk || hostNeedsSave))
+        okMsg += QStringLiteral(" (Pending profile rename waits for main Config Save/Apply.)");
     setStatus(okMsg, !backupWarning.isEmpty());
     if (statusOut) *statusOut = okMsg;
-    if (sidecarNeedsSave)
+    if (sidecarSavedToDisk)
         ConfigPageHost::AfterApply(formApi_);
     if (hostWin_)
     {
@@ -3840,12 +3892,38 @@ bool VpvConfigDialog::stageHostRename(const std::string& oldSection, const std::
         return false;
     if (!vpvDoc_->RenameSection(oldSection, newSection))
         return false;
-    coalesceHostRename(stagedHostRenames_, oldSection, newSection);
+    appendHostRename(stagedHostRenames_, oldSection, newSection);
     ++vpvDocRevision_;
     dirty_ = true;
     rebuildPages();
     updateDirtyUi();
     return true;
+}
+
+void VpvConfigDialog::applyPendingHostRenames()
+{
+    if (!vpvDoc_ || !loaded_ || isRemoteTarget() || !hostWin_)
+        return;
+    const auto& registry = pendingHostRenamesRegistry();
+    const auto found = registry.find(hostWin_.data());
+    if (found == registry.end() || found->second.empty())
+        return;
+    bool anyApplied = false;
+    for (const auto& pair : found->second)
+    {
+        if (vpvDoc_->RenameSection(pair.first, pair.second))
+        {
+            appendHostRename(stagedHostRenames_, pair.first, pair.second);
+            anyApplied = true;
+        }
+    }
+    if (anyApplied)
+    {
+        ++vpvDocRevision_;
+        dirty_ = true;
+        rebuildPages();
+        updateDirtyUi();
+    }
 }
 
 void VpvConfigDialog::undoStagedHostRenames()
@@ -4234,6 +4312,8 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
           currentSerialized == win.document_->loadedBytes));
     if (freshDocumentLoad)
     {
+        // F46: Bill Cancel, Discard, or target-switch reload drops any uncommitted host profile renames.
+        undoPendingHostRenames(win);
         ConfigEditorCore::ConfigDocument baselineDoc;
         baselineDoc.LoadBytes(win.document_->path, win.document_->loadedBytes);
         if (!baselineDoc.lines.empty() && baselineDoc.lines[0].size() >= 3 &&
@@ -4349,16 +4429,25 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
                     break;
                 }
             }
-            if (hasLegacyRefreshKeys && !win.testMode_)
+            if (hasLegacyRefreshKeys && !VpvConfigEditorAccess::OriginalPathwayOn(win))
             {
-                const QMessageBox::StandardButton answer = QMessageBox::question(
-                    &win,
-                    QStringLiteral("Legacy refresh-rate keys"),
-                    QStringLiteral("This configuration uses legacy refresh-rate key names.\n\n"
-                        "Migrate them to the current key names now? (A backup will be saved before writing.)"),
-                    QMessageBox::Yes | QMessageBox::No,
-                    QMessageBox::No);
-                if (answer == QMessageBox::Yes)
+                bool approved = false;
+                if (auto& hook = refreshKeyMigrationPromptHook())
+                {
+                    approved = hook(win);
+                }
+                else if (!win.testMode_)
+                {
+                    const QMessageBox::StandardButton answer = QMessageBox::question(
+                        &win,
+                        QStringLiteral("Legacy refresh-rate keys"),
+                        QStringLiteral("This configuration uses legacy refresh-rate key names.\n\n"
+                            "Migrate them to the current key names now? (A backup will be saved before writing.)"),
+                        QMessageBox::Yes | QMessageBox::No,
+                        QMessageBox::No);
+                    approved = (answer == QMessageBox::Yes);
+                }
+                if (approved)
                     VpvConfigEditorAccess::MigrateRefreshKeys(win);
             }
         }
@@ -4464,6 +4553,28 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
             syncPreSaveBaseline(self->document_.get(), self->configPath_, remoteNow, *st);
             QObject::connect(self->saveButton_, &QPushButton::clicked, self->saveButton_, onAfterSave);
         }
+        // F46: wire Bill's footer Cancel button so pending host renames are cleared immediately on Cancel.
+        QWidget* footerParent = self->saveButton_
+            ? self->saveButton_->parentWidget()
+            : (self->applyButton_ ? self->applyButton_->parentWidget() : nullptr);
+        if (footerParent)
+        {
+            for (QPushButton* btn : footerParent->findChildren<QPushButton*>(QString(), Qt::FindDirectChildrenOnly))
+            {
+                if (!btn || btn == self->saveButton_ || btn == self->applyButton_)
+                    continue;
+                if (btn->text().compare(QStringLiteral("Cancel"), Qt::CaseInsensitive) == 0 &&
+                    !btn->property("vpvCancelRenameWired").toBool())
+                {
+                    btn->setProperty("vpvCancelRenameWired", true);
+                    QObject::connect(btn, &QPushButton::clicked, btn, [self]()
+                    {
+                        if (self)
+                            undoPendingHostRenames(*self);
+                    });
+                }
+            }
+        }
         Vpv::QueueGreyDetail::SyncBillQueuePolicy(self.data());
     };
     auto wireLiveToggles = [self]()
@@ -4474,8 +4585,15 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
         // B11: attach AddLiveToggle to each profile list widget in the host Config window.
         for (const ConfigEditorWindow::ProfileListBinding& binding : self->activeProfileLists_)
         {
-            if (!binding.list || st->liveToggles.find(binding.list) != st->liveToggles.end())
+            if (!binding.list)
                 continue;
+            const auto found = st->liveToggles.find(binding.list);
+            if (found != st->liveToggles.end())
+            {
+                if (found->second)
+                    continue;
+                st->liveToggles.erase(found);
+            }
             QPushButton* toggle = VpvConfigEditorAccess::AddLiveToggle(
                 *self, binding.list, binding.sectionPrefix);
             if (QWidget* parent = binding.list->parentWidget())
@@ -4715,6 +4833,8 @@ QDialog* VpvConfigEditorAccess::OpenVpvDialog(ConfigEditorWindow& win)
             if (host) host->notifyVideoProcessor();
         };
         state.vpvDialog = new VpvConfigDialog(win, std::move(bridge));
+        if (auto* vpv = dynamic_cast<VpvConfigDialog*>(state.vpvDialog.data()))
+            vpv->applyPendingHostRenames();
     }
     else if (auto* vpv = dynamic_cast<VpvConfigDialog*>(state.vpvDialog.data()))
     {
@@ -4726,6 +4846,7 @@ QDialog* VpvConfigEditorAccess::OpenVpvDialog(ConfigEditorWindow& win)
             vpv->discardEdits();
         else
             vpv->reloadIfChangedOnDisk();
+        vpv->applyPendingHostRenames();
     }
     return state.vpvDialog;
 }
@@ -4896,7 +5017,8 @@ bool VpvConfigEditorAccess::ResolveUnsavedEdits(ConfigEditorWindow& win,
     prompt.setInformativeText(QStringLiteral("Save them before %1, discard them, or keep editing?").arg(action));
     prompt.setStandardButtons(QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
     prompt.button(QMessageBox::Cancel)->setText(QStringLiteral("Keep editing"));
-    prompt.setDefaultButton(QMessageBox::Save);
+    // F14/N5: do not default to Save when pending migrations are present.
+    prompt.setDefaultButton(win.hasPendingMigrations_ ? QMessageBox::Cancel : QMessageBox::Save);
     const int answer = prompt.exec();
     if (answer == QMessageBox::Save)
     {
@@ -4956,7 +5078,7 @@ void VpvConfigEditorAccess::OnHostProfileRenamed(ConfigEditorWindow& win,
         const ConfigEditorWindow* key = &win;
         QObject::connect(&win, &QObject::destroyed, [key]() { pendingHostRenamesRegistry().erase(key); });
     }
-    coalesceHostRename(list, oldStd, newStd);
+    appendHostRename(list, oldStd, newStd);
     if (list.empty())
         registry.erase(&win);
 
@@ -4968,6 +5090,11 @@ void VpvConfigEditorAccess::OnHostProfileRenamed(ConfigEditorWindow& win,
 void VpvConfigEditorAccess::SetHostOverwritePromptForTesting(HostOverwritePromptFn fn)
 {
     hostOverwritePromptHook() = std::move(fn);
+}
+
+void VpvConfigEditorAccess::SetRefreshKeyMigrationPromptForTesting(RefreshKeyMigrationPromptFn fn)
+{
+    refreshKeyMigrationPromptHook() = std::move(fn);
 }
 
 bool VpvConfigEditorAccess::ConfirmOverwriteHostConfigIfChanged(
@@ -4990,7 +5117,15 @@ bool VpvConfigEditorAccess::ConfirmOverwriteHostConfigIfChanged(
     else
     {
         if (!file.open(QIODevice::ReadOnly))
-            return true;
+        {
+            const QString errMsg = QStringLiteral("Save aborted: could not read ") + path +
+                QStringLiteral(" to check for external edits (") + file.errorString() +
+                QStringLiteral("); your edits were kept.");
+            qWarning("VideoProcessor.cfg external-edit check read failed (%s): %s",
+                path.toUtf8().constData(), file.errorString().toUtf8().constData());
+            win.setStatus(errMsg, true);
+            return false;
+        }
         const QByteArray current = file.readAll();
         if (!doc.existedAtLoad)
             changed = true;
@@ -5066,8 +5201,12 @@ bool VpvConfigEditorAccess::ConfirmOverwriteHostConfigIfChanged(
         unsigned long flushErr = 0;
         if (!TryFlushAtomicTempFileW(backupPath.toStdWString(), &flushErr))
         {
+            const QString abortMsg = QStringLiteral("Save aborted: pre-overwrite backup flush failed (Win32 ") +
+                QString::number(flushErr) + QStringLiteral("); your edits were kept.");
             qWarning("VideoProcessor.cfg pre-overwrite backup flush failed (%s): Win32 %lu",
                 backupPath.toUtf8().constData(), flushErr);
+            win.setStatus(abortMsg, true);
+            return false;
         }
     }
     return true;

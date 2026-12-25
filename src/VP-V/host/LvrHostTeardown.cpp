@@ -78,7 +78,6 @@ namespace
 
 void VpvDrainEarlyUploadWorker(const VpvHostAccess::ImplState* target) noexcept;
 void VpvClearAnalysisCaches(const VpvHostAccess::ImplState* host) noexcept;
-void VpvResetLastAcceptedVpvConfig(const void* rendererKey) noexcept;
 #include <VP-V/modules/control/diagnostics/ActivityToastGpu.h>
 #include <VP-V/modules/motion/consumers/TimelinePlanner.h>
 #include <VP-V/modules/motion/estimation/DitherVectorSource.h>
@@ -232,11 +231,12 @@ namespace VpvHostTeardown
 				s->contrastRecoveryWarmup.Cancel();
 				s->shaderCompile.Disarm();
 				s->tdHost.Release(s->d3d11 ? s->d3d11->gpu : nullptr);   // Stage 4: withdraws demand, spare work, VramUsers & live GPU state
-				// B14: avoid calling D3D11 Release() on a lost/removed device.
-				if (s->d3d11 && s->d3d11->device && FAILED(s->d3d11->device->GetDeviceRemovedReason()))
+				// B14: only pointer-null AbandonGpuResources() when pl_gpu is already gone;
+				// when d3d11->gpu is live (even on device-removed), always run Release() so
+				// asyncWorker_ stops, demand/fallbacks clear, and libplacebo objects release cleanly.
+				if (!s->d3d11 || !s->d3d11->gpu)
 					s->fastObjectsHost.AbandonGpuResources();
-				else
-					s->fastObjectsHost.Release([s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });
+				s->fastObjectsHost.Release([s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });
 				return;
 			}
 
@@ -304,7 +304,13 @@ namespace VpvHostTeardown
 			Vpv::RendererHost::ReleaseVpNlsHook(s->vpNlsHook, s->vpNlsHookKey, s->vpNlsMissingReason);
 			Vpv::RendererHost::ForgetVpNlsHost(s);
 			OutputSegments::DestroyDebugOutputStampHook(
-				s->debugOutputStampHook, s->debugOutputStampWord, s->debugOutputStampWordValid);
+				s->debugOutputStampHook, s->debugOutputStampGpu, s->debugOutputStampWord, s->debugOutputStampWordValid);
+#if defined(PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH)
+			pl_vpv_set_limited_range_btb_wtw(false);
+#endif
+#if defined(PL_VPV_DARK_SCENE_PEAK_CLAMP_SWITCH)
+			pl_vpv_set_dark_scene_peak_clamp(false);
+#endif
 			s->ReleaseFallback("vp_nls_shader");
 			s->ResetLowLatencyState(true);
 			s->grainSeparationHost.Release(s, [s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });
@@ -432,7 +438,7 @@ namespace VpvHostTeardown
 				"grain_separation_stepdown", "grain_separation_queue_clamp", "grain_sep_repeat_gate",
 				"output_depth_mismatch", "output_depth_query",
 				"HDR10+ metadata", "HDR10+ DTM fallback", "HDR10+ tone LUT",
-				"product.temporal_detail", "scratch_arena" })
+				"product.temporal_detail", "scratch_arena", "hiccup repair", "de-judder" })
 				s->ReleaseFallback(id);
 			// Clear any remaining latched VP-V fallbacks on live VP-V -> Original (keeping "pipeline settings"
 			// only if a broken/rejected vpv.cfg forced fail-closed onto Original).
@@ -544,6 +550,8 @@ namespace VpvHostTeardown
 			Vpv::Diagnostics::ActivityToastGpu::ForgetHostOnDestroy(s);
 			s->FlushDejudderHolds();
 			Vpv::RendererHost::ForgetVpNlsHostState(s);
+			OutputSegments::DestroyDebugOutputStampHook(
+				s->debugOutputStampHook, s->debugOutputStampGpu, s->debugOutputStampWord, s->debugOutputStampWordValid);
 			Vpv::MotionHost::ResetCameraBlend(s);
 			VpMotion::DitherVectors::Registry::Forget(s);
 			VpvHostInternal::EraseS3RenderParams(s);

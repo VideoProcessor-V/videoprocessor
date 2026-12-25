@@ -273,6 +273,10 @@ void VpvHostAccess::OnFrameDequeued(
 						VpvLvrUtil::SameDejudderVideoState(state, next.state) ? 1 : 0,
 						s->lowLatencyQueueActive.load(std::memory_order_acquire) ? 1 : 0);
 				}
+				// 2A.9: surface hiccup repair unavailable when a gap lands on native planar P010/P210.
+				s->SyncFallback(FallbackCatalog::HiccupRepairUnavailable(
+					nextGapBefore && s->vpvSettings.interpolationFillGaps &&
+					nextNativePlanar && !nextHasFormattedOrRaw));
 			}
 		}
 
@@ -767,12 +771,15 @@ void VpvHostAccess::PlanOutputs(
 	s->drawHasHdr10Plus = rs.m_currentFrameMeta.hasHdr10Plus;
 	s->drawHdr10Plus = rs.m_currentFrameMeta.hasHdr10Plus ? rs.m_currentFrameMeta.hdr10Plus : Hdr10PlusMetadata{};
 	const double signalHz = state && state->displayMode ? state->displayMode->RefreshRateHz() : 0.0;
-	const double effectiveCaptureHz = captureRateHz > 0.0 ? captureRateHz : signalHz;
-	// F11 / F141: reuse the single SourceRateHz helper so locked 24-in-60 runs TD/overload/spare budgeting at film rate.
+	// F11 / F141: normalize captureRateHz to locked filmHz via the single SourceRateHz helper
+	// so PlanOutputs, TD, overload, and spare budgeting all run at film rate.
 	const double filmHz = rs.m_currentFrameMeta.filmHz > 0.0
 		? rs.m_currentFrameMeta.filmHz
 		: s->pulldownFilmHz;
-	const double contentHz = Vpv::MotionHost::SourceRateHz(filmHz, effectiveCaptureHz);
+	const double effectiveCaptureHz = Vpv::MotionHost::SourceRateHz(
+		filmHz, captureRateHz > 0.0 ? captureRateHz : signalHz);
+	captureRateHz = effectiveCaptureHz;
+	const double contentHz = effectiveCaptureHz;
 	rs.UpdateQueueDelayHold(contentHz, signalHz > 0.0 ? signalHz : contentHz);
 	s->ApplyResyncLibplaceboFlush(sourceSequence);
 	s->currentFrameCounter = frame.GetCounter();

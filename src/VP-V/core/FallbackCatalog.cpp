@@ -525,14 +525,14 @@ namespace FallbackCatalog
 	Decision HiccupRepairUnavailable(bool unavailable, const std::string& reason)
 	{
 		return unavailable
-			? Engaged("hiccup repair", reason.empty() ? "cannot act on this native P010/P210 format yet" : reason)
+			? Engaged("hiccup repair", reason.empty() ? "cannot act on 10-bit P010 or P210 video playback yet" : reason)
 			: Released("hiccup repair");
 	}
 
 	Decision DejudderUnavailable(bool unavailable, const std::string& reason)
 	{
 		return unavailable
-			? Engaged("de-judder", reason.empty() ? "cannot show in-between pictures from this capture source yet" : reason)
+			? Engaged("de-judder", reason.empty() ? "cannot show in-between pictures for this capture source or 10-bit P010 video playback yet" : reason)
 			: Released("de-judder");
 	}
 

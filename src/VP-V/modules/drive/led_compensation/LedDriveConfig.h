@@ -517,6 +517,9 @@ namespace LedDrive
 	std::string RateOrderError(const LedDriveConfig& config);
 
 	bool Validate(const ConfigFile& config, std::string& error);
+	// Runtime validation per Owner rule (2026-12-24): unknown or retired keys
+	// (led_response_ms, lead_ms) emit a warning and continue instead of refusing the file.
+	bool ValidateForRuntime(const ConfigFile& config, std::vector<std::string>& warnings, std::string& error);
 
 	// The LED profile file on its own (audit round 2): a missing or invalid
 	// profile never invalidates the configuration - VP still starts and the

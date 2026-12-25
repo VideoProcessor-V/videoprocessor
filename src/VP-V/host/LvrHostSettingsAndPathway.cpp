@@ -31,6 +31,7 @@
 #include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
+#include <VP-V/modules/control/config/VpvStartupSchema.h>
 #include <VP-V/modules/scaling/output/PicturePrecision.h>
 #include <ProfileSectionIdentity.h>
 #include <atomic>
@@ -118,60 +119,83 @@ namespace
 		store.configs[pathKey] = AcceptedVpvConfigEntry{ cfg, usedLegacyFallback };
 	}
 
-	// M2/F71: Validate vpv.cfg values before accepting or storing as "last accepted".
-	// Per Owner rule (2026-12-24): unknown keys are ignored with a logged warning and the
-	// rest is used; bad values, parse warnings, and invalid sections are refused.
+	// M2/F71: Validate vpv.cfg via ValidateAndCleanVpvConfigForRuntime.
+	// - Startup (no prior accepted entry for this path): if syntax parses, keep cleanedVpvCfg
+	//   (bad keys removed, rest active), store it as last accepted, and surface every dropped/unknown
+	//   issue on screen. Unreadable syntax uses VP-V defaults.
+	// - Live reload (prior accepted entry exists): any non-warning error refuses the whole
+	//   changed file, retains the last accepted copy with its OWN pathway, and surfaces the reason.
 	bool LoadAndValidateSidecar(
 		const ConfigFile& hostConfig,
 		ConfigFile& outVpvCfg,
 		bool* usedLegacyOut,
-		std::string* errOut)
+		std::string* errOut,
+		std::string* issueTextOut = nullptr,
+		bool* retainedOnErrorOut = nullptr)
 	{
+		if (retainedOnErrorOut) *retainedOnErrorOut = false;
+		if (issueTextOut) issueTextOut->clear();
+		const std::string cfgKey = NormalizeVpvConfigStoreKey(hostConfig);
+		const AcceptedVpvConfigEntry existing = LoadLastAcceptedVpvConfigEntry(cfgKey);
+		const bool isLiveReload = existing.config != nullptr;
+
+		ConfigFile rawVpvCfg;
 		bool usedLegacy = false;
 		std::string err;
-		if (!Vpv::SidecarConfig::LoadEffective(hostConfig, outVpvCfg, &usedLegacy, &err))
+		if (!Vpv::SidecarConfig::LoadEffective(hostConfig, rawVpvCfg, &usedLegacy, &err))
 		{
+			if (isLiveReload)
+			{
+				outVpvCfg = *existing.config;
+				if (usedLegacyOut) *usedLegacyOut = existing.usedLegacyFallback;
+				if (errOut) *errOut = err.empty() ? std::string("vpv.cfg: failed to load sidecar configuration") : err;
+				if (retainedOnErrorOut) *retainedOnErrorOut = true;
+				return false;
+			}
 			if (usedLegacyOut) *usedLegacyOut = usedLegacy;
 			if (errOut) *errOut = err.empty() ? std::string("vpv.cfg: failed to load sidecar configuration") : err;
 			return false;
 		}
-		if (!usedLegacy)
+		if (usedLegacy)
 		{
-			std::vector<std::string> unknownKeyWarnings;
-			std::string valErr;
-			if (!Vpv::SidecarConfig::ValidateVpvConfigForRuntime(outVpvCfg, valErr, unknownKeyWarnings))
-			{
-				const std::string detail = valErr.empty()
-					? std::string("vpv.cfg: invalid configuration value")
-					: ("vpv.cfg: " + valErr);
-				DebugLog::Log("vpv.cfg: rejected invalid sidecar config: %s", detail.c_str());
-				if (usedLegacyOut) *usedLegacyOut = false;
-				if (errOut) *errOut = detail;
-				return false;
-			}
-			for (const std::string& warning : unknownKeyWarnings)
-			{
-				DebugLog::Log("vpv.cfg warning: %s", warning.c_str());
-			}
+			outVpvCfg = std::move(rawVpvCfg);
+			if (usedLegacyOut) *usedLegacyOut = true;
+			if (errOut) errOut->clear();
+			return true;
 		}
-		if (usedLegacyOut) *usedLegacyOut = usedLegacy;
+		ConfigFile cleanedVpvCfg;
+		std::vector<Vpv::Schema::RuntimeConfigIssue> issues;
+		const bool valid = Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(
+			rawVpvCfg, cleanedVpvCfg, issues);
+		const std::string formatted = issues.empty()
+			? std::string()
+			: Vpv::SidecarConfig::FormatRuntimeConfigIssues(issues);
+		if (!valid && isLiveReload)
+		{
+			const std::string detail = formatted.empty()
+				? std::string("vpv.cfg: invalid configuration value")
+				: ("vpv.cfg: " + formatted);
+			// VPV-FALLBACK vpv-sidecar-load: live reload validation error refuses whole file and retains last accepted config & pathway
+			DebugLog::Log("vpv.cfg: live reload rejected; retaining last accepted config: %s", detail.c_str());
+			outVpvCfg = *existing.config;
+			if (usedLegacyOut) *usedLegacyOut = existing.usedLegacyFallback;
+			if (errOut) *errOut = detail;
+			if (issueTextOut) *issueTextOut = detail;
+			if (retainedOnErrorOut) *retainedOnErrorOut = true;
+			return false;
+		}
+		outVpvCfg = std::move(cleanedVpvCfg);
+		if (!formatted.empty())
+		{
+			const std::string detail = "vpv.cfg: " + formatted;
+			if (issueTextOut) *issueTextOut = detail;
+			// VPV-FALLBACK vpv-sidecar-load: startup bad keys dropped individually (rest kept) or unknown-key warning surfaced
+			DebugLog::Log(valid ? "vpv.cfg warning: %s" : "vpv.cfg startup cleaned invalid entries: %s", detail.c_str());
+		}
+		if (usedLegacyOut) *usedLegacyOut = false;
 		if (errOut) errOut->clear();
 		return true;
 	}
-}
-
-void VpvResetLastAcceptedVpvConfig(const void* /*rendererKey*/) noexcept
-{
-	// Process-wide cache is keyed by normalized config path and intentionally survives
-	// renderer teardown / source changes during play (M3/F6/F71). Only explicit full
-	// test resets clear it.
-	try
-	{
-		auto& store = GetLastAcceptedVpvConfigs();
-		std::lock_guard<std::mutex> guard(store.mutex);
-		store.configs.clear();
-	}
-	catch (...) {}
 }
 
 namespace VpvLvrHelpers
@@ -183,6 +207,12 @@ namespace VpvLvrHelpers
 #endif
 #if defined(PL_COLOR_MAP_PARAMS_VPV_IDENTITY_PQ_PASSTHROUGH)
 		s.bill.colorMapParams.vpv_identity_pq_passthrough = false;
+#endif
+#if defined(PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH)
+		pl_vpv_set_limited_range_btb_wtw(false);
+#endif
+#if defined(PL_VPV_DARK_SCENE_PEAK_CLAMP_SWITCH)
+		pl_vpv_set_dark_scene_peak_clamp(false);
 #endif
 		if (!s.debandYieldedToVp && s.billDebandCaptured && s.hasBillDebandGrain &&
 			s.renderParams.deband_params == &s.debandParams)
@@ -934,42 +964,40 @@ void VpvHostAccess::OnSettingsLoaded(
 	ConfigFile vpvConfig;
 	bool usedLegacyFallback = false;
 	std::string sidecarErr;
+	std::string sidecarIssueText;
+	bool usedRetainedOnError = false;
 	const std::string settingsCfgKey = NormalizeVpvConfigStoreKey(config);
 	bool sidecarOk = LoadAndValidateSidecar(
-		config, vpvConfig, &usedLegacyFallback, &sidecarErr);
-	bool usedRetainedOnError = false;
+		config, vpvConfig, &usedLegacyFallback, &sidecarErr, &sidecarIssueText, &usedRetainedOnError);
 	if (sidecarOk)
 	{
 		StoreLastAcceptedVpvConfig(
 			settingsCfgKey, std::make_shared<const ConfigFile>(vpvConfig), usedLegacyFallback);
 	}
-	else
+	else if (usedRetainedOnError)
 	{
-		const AcceptedVpvConfigEntry retained = LoadLastAcceptedVpvConfigEntry(settingsCfgKey);
-		if (retained.config)
-		{
-			vpvConfig = *retained.config;
-			usedLegacyFallback = retained.usedLegacyFallback;
-			sidecarOk = true;
-			usedRetainedOnError = true;
-		}
+		// Preserve the last-accepted copy (and its OWN pathway).
+		sidecarOk = true;
 	}
 
 	RendererSettingsExtension ext{};
 	if (!sidecarErr.empty())
 	{
 		ext.pipelineSettingsProblems += sidecarErr + "; ";
-		// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse/value error keeps last accepted VP-V config (or VP-V defaults)
+		// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse/value error keeps last accepted config & pathway (or VP-V defaults)
 		DebugLog::Log(
-			"vpv.cfg: OnSettingsLoaded rejected sidecar config; staying in VP-V with %s: %s",
-			usedRetainedOnError ? "last accepted config" : "defaults",
+			"vpv.cfg: OnSettingsLoaded rejected sidecar config; %s: %s",
+			usedRetainedOnError ? "retaining last accepted config and its pathway" : "staying in VP-V with defaults",
 			sidecarErr.c_str());
+	}
+	else if (!sidecarIssueText.empty())
+	{
+		ext.pipelineSettingsProblems += sidecarIssueText + "; ";
 	}
 	if (sidecarOk)
 	{
 		RendererSettingsHooks::ReadBase(vpvConfig, ext);
-		if (usedRetainedOnError)
-			ext.pipelineOriginalPathway = false;
+		// MUST-FIX #1: when retaining a last-accepted copy on live-reload error, keep THAT copy's own pathway.
 		const size_t problemsBeforeEarlyGlobal = ext.pipelineSettingsProblems.size();
 		RendererExtension::SettingsLoadContext earlyGlobalCtx;
 		earlyGlobalCtx.settings = &ext;
@@ -1100,6 +1128,7 @@ void VpvHostAccess::OnSettingsLoaded(
 		}
 	};
 
+	bool hasVpvChroma = false;
 	bool hasVpvDithering = false;
 	int vpvSubtitleHoldMs = 0;
 	bool hasVpvSubtitleHoldMs = false;
@@ -1110,7 +1139,9 @@ void VpvHostAccess::OnSettingsLoaded(
 		std::string rawChroma;
 		if (RendererConfigView(vpvConfig).TryGetDisplayString("chroma_upscaler", rawChroma))
 		{
-			if (!acceptVpvChroma(rawChroma, vpvChroma) && !usedLegacyFallback)
+			if (acceptVpvChroma(rawChroma, vpvChroma))
+				hasVpvChroma = true;
+			else if (!usedLegacyFallback)
 			{
 				DebugLog::Log("vpv.cfg: invalid chroma_upscaler value '%s'; retaining %s",
 					rawChroma.c_str(), vpvChroma.c_str());
@@ -1169,7 +1200,9 @@ void VpvHostAccess::OnSettingsLoaded(
 		std::string rawChroma;
 		if (vpvConfig.TryGetString(section, "chroma_upscaler", rawChroma))
 		{
-			if (!acceptVpvChroma(rawChroma, vpvChroma) && !usedLegacyFallback)
+			if (acceptVpvChroma(rawChroma, vpvChroma))
+				hasVpvChroma = true;
+			else if (!usedLegacyFallback)
 			{
 				DebugLog::Log("vpv.cfg [%s]: invalid chroma_upscaler value '%s'; retaining %s",
 					section.c_str(), rawChroma.c_str(), vpvChroma.c_str());
@@ -1226,10 +1259,29 @@ void VpvHostAccess::OnSettingsLoaded(
 	};
 
 	std::set<std::string> appliedSidecarSections;
+	std::set<std::string> appliedHostSections;
 	// F15: apply unmatched base/default sections FIRST and matched sidecar sections in specificity
 	// order BEFORE any legacy host staging rule can overwrite a more-specific profile.
 	if (sidecarOk && !usedLegacyFallback && !ext.pipelineOriginalPathway)
 	{
+		// Explicitly apply unmatched [vprenderer.Default] / [vprenderer.<group>.Default] base first.
+		for (const char* defSec : {
+			"vprenderer.default",
+			"vprenderer.display.default",
+			"vprenderer.input.default",
+			"vprenderer.scaling.default",
+			"vprenderer.motion.default",
+			"vprenderer.viewport.default" })
+		{
+			std::string rawWhen;
+			const bool hasWhen = vpvConfig.TryGetString(defSec, "when", rawWhen);
+			if (vpvConfig.HasSection(defSec) && (!hasWhen || ConfigFile::Trim(rawWhen).empty()) &&
+				appliedSidecarSections.count(defSec) == 0)
+			{
+				applySidecarSection(defSec, "default", false);
+				appliedSidecarSections.insert(defSec);
+			}
+		}
 		std::vector<Vpv::ProfileRules::MatchedSection> sidecarMatched;
 		std::string sidecarRuleErr;
 		if (Vpv::ProfileRules::SelectSidecarRendererSections(
@@ -1254,6 +1306,8 @@ void VpvHostAccess::OnSettingsLoaded(
 		}
 		else if (!sidecarRuleErr.empty())
 		{
+			ext.pipelineSettingsProblems += "vpv.cfg: sidecar profile rule evaluation failed: " + sidecarRuleErr + "; ";
+			// VPV-FALLBACK vpv-sidecar-load: sidecar rule error surfaced in pipelineSettingsProblems and logged
 			DebugLog::Log("vpv.cfg: sidecar profile rule evaluation failed: %s", sidecarRuleErr.c_str());
 		}
 	}
@@ -1261,9 +1315,10 @@ void VpvHostAccess::OnSettingsLoaded(
 	{
 		if (rule.config != &config)
 			continue;
+		const std::string normSection = ConfigFile::NormalizeName(rule.section);
+		appliedHostSections.insert(normSection);
 		if (sidecarOk)
 		{
-			const std::string normSection = ConfigFile::NormalizeName(rule.section);
 			if (appliedSidecarSections.count(normSection) != 0)
 				continue;
 			// F15: never let an unmatched "default" section from host order overwrite an already-applied profile.
@@ -1291,13 +1346,13 @@ void VpvHostAccess::OnSettingsLoaded(
 			appliedSidecarSections.insert(normSection);
 		}
 	}
-	// CT-32: surface visible warning when a Default section existed but was not applied.
-	if (sidecarOk && !usedLegacyFallback && !ext.pipelineOriginalPathway)
+	// CT-32: check Bill's host config (including legacy fallback) for an unapplied [vprenderer.Default].
+	if (!ext.pipelineOriginalPathway)
 	{
 		const std::string defWarn =
-			::RendererProfileConfig::DefaultSectionNotAppliedWarning(vpvConfig, appliedSidecarSections);
+			::RendererProfileConfig::DefaultSectionNotAppliedWarning(config, appliedHostSections);
 		if (!defWarn.empty())
-			DebugLog::Log("vpv.cfg: %s", defWarn.c_str());
+			DebugLog::Log("VideoProcessor.cfg: %s", defWarn.c_str());
 	}
 	staging.matchedRules.clear();
 
@@ -1333,10 +1388,13 @@ void VpvHostAccess::OnSettingsLoaded(
 		chromaUpscaler = overrides.chromaUpscaler
 			? std::string(overrides.chromaUpscaler)
 			: vpvChroma;
-		// F106 (Owner 12-05): on VP-V, override explicit Bill lanczos -> auto with or without vpv.cfg.
-		if (ConfigFile::NormalizeName(chromaUpscaler) == "lanczos")
+		// F106 (Owner 12-05): on VP-V, override Bill-inherited lanczos -> auto,
+		// while preserving an explicit user choice in vpv.cfg.
+		const bool explicitVpvChroma = hasVpvChroma && !usedLegacyFallback;
+		if (!explicitVpvChroma && ConfigFile::NormalizeName(chromaUpscaler) == "lanczos")
 		{
-			DebugLog::Log("VP-V override (F106): chroma_upscale 'lanczos' -> 'auto'");
+			// VPV-FALLBACK bill-choices-replaced: inherited lanczos overridden to auto on VP-V; recorded in billChoicesReplaced
+			DebugLog::Log("VP-V override (F106): inherited chroma_upscale 'lanczos' -> 'auto'");
 			chromaUpscaler = "auto";
 		}
 		const bool outputDitherOff = CalibrationLutHost::ContainsSlotToken(ext.pipelineSlotsOff, "output.dither");
@@ -1347,10 +1405,14 @@ void VpvHostAccess::OnSettingsLoaded(
 			else if (hasVpvDithering)
 				dithering = vpvDithering;
 		}
-		// F106 (Owner 12-05): on VP-V, override explicit Bill white_noise -> blue_noise with or without vpv.cfg.
-		if (!outputDitherOff && ConfigFile::NormalizeName(dithering) == "white_noise")
+		// F106 (Owner 12-05): on VP-V, override Bill-inherited white_noise -> blue_noise,
+		// while preserving an explicit user choice in vpv.cfg.
+		const bool explicitVpvDithering = hasVpvDithering && !usedLegacyFallback;
+		if (!outputDitherOff && !explicitVpvDithering &&
+			ConfigFile::NormalizeName(dithering) == "white_noise")
 		{
-			DebugLog::Log("VP-V override (F106): dithering 'white_noise' -> 'blue_noise'");
+			// VPV-FALLBACK bill-choices-replaced: inherited white_noise overridden to blue_noise on VP-V; recorded in billChoicesReplaced
+			DebugLog::Log("VP-V override (F106): inherited dithering 'white_noise' -> 'blue_noise'");
 			dithering = "blue_noise";
 		}
 		if (hasVpvSubtitleHoldMs)
@@ -1650,6 +1712,15 @@ void VpvHostAccess::SetUnattachedOriginalLock(LibplaceboVideoRenderer& r, bool l
 	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
 	{
 		s->unattachedOriginalLock.store(locked, std::memory_order_release);
+		if (locked)
+		{
+#if defined(PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH)
+			pl_vpv_set_limited_range_btb_wtw(false);
+#endif
+#if defined(PL_VPV_DARK_SCENE_PEAK_CLAMP_SWITCH)
+			pl_vpv_set_dark_scene_peak_clamp(false);
+#endif
+		}
 		if (wasLocked && !locked && s->hasConfiguredVpvSettings)
 			VpvLvrHelpers::ApplyVpvSettingsToImpl(*s, s->configuredVpvSettings);
 	}
@@ -1918,35 +1989,32 @@ void VpvHostAccess::AfterBuild(LibplaceboVideoRenderer& r)
 		const std::string buildCfgKey = NormalizeVpvConfigStoreKey(*r.m_buildConfiguration);
 		bool buildUsedLegacy = false;
 		std::string buildSidecarErr;
-		buildSidecarOk = LoadAndValidateSidecar(
-			*r.m_buildConfiguration, buildVpvCfg, &buildUsedLegacy, &buildSidecarErr);
+		std::string buildIssueText;
 		bool buildUsedRetainedOnError = false;
+		buildSidecarOk = LoadAndValidateSidecar(
+			*r.m_buildConfiguration, buildVpvCfg, &buildUsedLegacy, &buildSidecarErr, &buildIssueText, &buildUsedRetainedOnError);
 		if (buildSidecarOk)
 		{
 			StoreLastAcceptedVpvConfig(
 				buildCfgKey, std::make_shared<const ConfigFile>(buildVpvCfg), buildUsedLegacy);
 		}
+		else if (buildUsedRetainedOnError)
+		{
+			buildSidecarOk = true;
+			// VPV-FALLBACK vpv-sidecar-load: rejected live reload retains last accepted config and its own pathway
+			DebugLog::Log(
+				"vpv.cfg: AfterBuild rejected sidecar config; retaining last accepted config and its pathway: %s",
+				buildSidecarErr.c_str());
+		}
 		else
 		{
-			const AcceptedVpvConfigEntry retained = LoadLastAcceptedVpvConfigEntry(buildCfgKey);
-			if (retained.config)
-			{
-				buildVpvCfg = *retained.config;
-				buildUsedLegacy = retained.usedLegacyFallback;
-				buildSidecarOk = true;
-				buildUsedRetainedOnError = true;
-				DebugLog::Log(
-					"vpv.cfg: AfterBuild rejected sidecar config; retaining last accepted VP-V config: %s",
-					buildSidecarErr.c_str());
-			}
-			else
-			{
-				DebugLog::Log(
-					"vpv.cfg: AfterBuild rejected sidecar config; staying in VP-V with defaults: %s",
-					buildSidecarErr.c_str());
-			}
+			// VPV-FALLBACK vpv-sidecar-load: no last accepted config; staying in VP-V with defaults
+			DebugLog::Log(
+				"vpv.cfg: AfterBuild rejected sidecar config; staying in VP-V with defaults: %s",
+				buildSidecarErr.c_str());
 		}
-		buildOriginal = buildSidecarOk && !buildUsedRetainedOnError && OriginalPathwayForConfig(
+		// MUST-FIX #1: when retaining a last-accepted copy, honour THAT copy's own pathway.
+		buildOriginal = buildSidecarOk && OriginalPathwayForConfig(
 			[&buildVpvCfg](const char* section, const char* key, std::string& out) {
 				return buildVpvCfg.TryGetString(section, key, out);
 			});
@@ -2238,16 +2306,20 @@ void VpvHostAccess::OnApplyApplicationState(
 	bool sourceSidecarFailed = false;
 	bool sourceUsedLegacy = false;
 	std::string sourceSidecarErr;
+	std::string sourceIssueText;
+	bool sourceRetainedOnError = false;
 	std::shared_ptr<const ConfigFile> effectiveCandidateConfig;
 	bool candidateSidecarFailed = false;
 	std::string candidateSidecarErr;
+	std::string candidateIssueText;
+	bool candidateRetainedOnError = false;
 	if (!unattachedLocked)
 	{
 		if (sourceHostConfig)
 		{
 			const std::string sourceCfgKey = NormalizeVpvConfigStoreKey(*sourceHostConfig);
 			auto vpvCfg = std::make_shared<ConfigFile>();
-			if (LoadAndValidateSidecar(*sourceHostConfig, *vpvCfg, &sourceUsedLegacy, &sourceSidecarErr))
+			if (LoadAndValidateSidecar(*sourceHostConfig, *vpvCfg, &sourceUsedLegacy, &sourceSidecarErr, &sourceIssueText, &sourceRetainedOnError))
 			{
 				effectiveSourceConfig = std::move(vpvCfg);
 				StoreLastAcceptedVpvConfig(sourceCfgKey, effectiveSourceConfig, sourceUsedLegacy);
@@ -2255,12 +2327,11 @@ void VpvHostAccess::OnApplyApplicationState(
 			else
 			{
 				sourceSidecarFailed = true;
-				// M2/M3/F71/F6: retain process-wide last accepted VP-V config (never drop to Original or leak refused file).
-				const AcceptedVpvConfigEntry retained = LoadLastAcceptedVpvConfigEntry(sourceCfgKey);
-				effectiveSourceConfig = retained.config;
-				sourceUsedLegacy = retained.usedLegacyFallback;
-				// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse/value error retains last good VP-V config (or VP-V defaults)
-				DebugLog::Log("vpv.cfg: OnApplyApplicationState rejected sidecar config (staying in VP-V): %s",
+				if (sourceRetainedOnError)
+					effectiveSourceConfig = std::move(vpvCfg);
+				// VPV-FALLBACK vpv-sidecar-load: rejected live reload retains last accepted config & pathway (or VP-V defaults if none)
+				DebugLog::Log("vpv.cfg: OnApplyApplicationState rejected sidecar config (%s): %s",
+					effectiveSourceConfig ? "retaining last accepted config and its pathway" : "no last accepted config; staying in VP-V with defaults",
 					sourceSidecarErr.empty() ? "failed to load vpv.cfg" : sourceSidecarErr.c_str());
 			}
 		}
@@ -2271,13 +2342,15 @@ void VpvHostAccess::OnApplyApplicationState(
 				effectiveCandidateConfig = effectiveSourceConfig;
 				candidateSidecarFailed = sourceSidecarFailed;
 				candidateSidecarErr = sourceSidecarErr;
+				candidateIssueText = sourceIssueText;
+				candidateRetainedOnError = sourceRetainedOnError;
 			}
 			else
 			{
 				const std::string candidateCfgKey = NormalizeVpvConfigStoreKey(*candidateConfig);
 				auto vpvCfg = std::make_shared<ConfigFile>();
 				bool usedLegacy = false;
-				if (LoadAndValidateSidecar(*candidateConfig, *vpvCfg, &usedLegacy, &candidateSidecarErr))
+				if (LoadAndValidateSidecar(*candidateConfig, *vpvCfg, &usedLegacy, &candidateSidecarErr, &candidateIssueText, &candidateRetainedOnError))
 				{
 					effectiveCandidateConfig = std::move(vpvCfg);
 					StoreLastAcceptedVpvConfig(candidateCfgKey, effectiveCandidateConfig, usedLegacy);
@@ -2285,11 +2358,11 @@ void VpvHostAccess::OnApplyApplicationState(
 				else
 				{
 					candidateSidecarFailed = true;
-					// M2/M3/F71/F6: retain process-wide last accepted VP-V config (never drop to Original or leak refused file).
-					const AcceptedVpvConfigEntry retained = LoadLastAcceptedVpvConfigEntry(candidateCfgKey);
-					effectiveCandidateConfig = retained.config;
-					// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse/value error retains last good VP-V config (or VP-V defaults)
-					DebugLog::Log("vpv.cfg: OnApplyApplicationState rejected candidate sidecar config (staying in VP-V): %s",
+					if (candidateRetainedOnError)
+						effectiveCandidateConfig = std::move(vpvCfg);
+					// VPV-FALLBACK vpv-sidecar-load: rejected candidate reload retains last accepted config & pathway (or VP-V defaults if none)
+					DebugLog::Log("vpv.cfg: OnApplyApplicationState rejected candidate sidecar config (%s): %s",
+						effectiveCandidateConfig ? "retaining last accepted config and its pathway" : "no last accepted config; staying in VP-V with defaults",
 						candidateSidecarErr.empty() ? "failed to load vpv.cfg" : candidateSidecarErr.c_str());
 				}
 			}
@@ -2345,6 +2418,24 @@ void VpvHostAccess::OnApplyApplicationState(
 		if (!candidateVpv.pipelineOriginalPathway)
 		{
 			std::set<std::string> appliedSidecarSections;
+			// F15: apply unmatched [vprenderer.Default] / [vprenderer.<group>.Default] base first.
+			for (const char* defSec : {
+				"vprenderer.default",
+				"vprenderer.display.default",
+				"vprenderer.input.default",
+				"vprenderer.scaling.default",
+				"vprenderer.motion.default",
+				"vprenderer.viewport.default" })
+			{
+				std::string rawWhen;
+				const bool hasWhen = cfg.TryGetString(defSec, "when", rawWhen);
+				if (cfg.HasSection(defSec) && (!hasWhen || ConfigFile::Trim(rawWhen).empty()) &&
+					appliedSidecarSections.count(defSec) == 0)
+				{
+					RendererSettingsHooks::ReadProfile(cfg, defSec, "default", false, candidateVpv);
+					appliedSidecarSections.insert(defSec);
+				}
+			}
 			static const char* const kSelectionGroups[] = { "display", "input", "scaling", "motion", "viewport" };
 			for (size_t gi = 0; gi < 5; ++gi)
 			{
@@ -2453,17 +2544,27 @@ void VpvHostAccess::OnApplyApplicationState(
 		if (!haveLastGood)
 		{
 			candidateVpv = RendererSettingsExtension{};
-			candidateVpv.pipelineOriginalPathway = false;
 			if (effectiveSourceConfig)
-				readCandidateFromSidecar(*effectiveSourceConfig, sourceUsedLegacy, /*forceStayVpv=*/true);
+			{
+				// MUST-FIX #1: retain the last-accepted copy's OWN pathway.
+				readCandidateFromSidecar(*effectiveSourceConfig, sourceUsedLegacy, /*forceStayVpv=*/false);
+			}
+			else
+			{
+				// No last-accepted copy exists: force VP-V with defaults.
+				candidateVpv.pipelineOriginalPathway = false;
+			}
 			candidateBillDebandExplicit = true;
 		}
-		candidateVpv.pipelineOriginalPathway = false;
 		candidateVpv.pipelineSettingsProblems.clear();
 		if (!sourceSidecarErr.empty())
 			candidateVpv.pipelineSettingsProblems += sourceSidecarErr + "; ";
+		else if (!sourceIssueText.empty())
+			candidateVpv.pipelineSettingsProblems += sourceIssueText + "; ";
 		if (!candidateSidecarErr.empty() && candidateSidecarErr != sourceSidecarErr)
 			candidateVpv.pipelineSettingsProblems += candidateSidecarErr + "; ";
+		else if (!candidateIssueText.empty() && candidateIssueText != sourceIssueText)
+			candidateVpv.pipelineSettingsProblems += candidateIssueText + "; ";
 		{
 			std::string fallbackChroma;
 			bool fallbackPresentEveryVsync = false;
@@ -2497,6 +2598,8 @@ void VpvHostAccess::OnApplyApplicationState(
 		InvalidChoice::ResetSession();
 		RetiredChoice::ResetSession();
 		readCandidateFromSidecar(*effectiveSourceConfig, sourceUsedLegacy, /*forceStayVpv=*/false);
+		if (!sourceIssueText.empty())
+			candidateVpv.pipelineSettingsProblems += sourceIssueText + "; ";
 		std::string fallbackChroma;
 		bool fallbackPresentEveryVsync = false;
 		if (sourceHostConfig)

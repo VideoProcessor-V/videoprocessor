@@ -380,8 +380,9 @@ namespace LedDrive
 		return {};
 	}
 
-	bool Validate(const ConfigFile& config, std::string& error)
+	static bool ValidateImpl(const ConfigFile& config, std::vector<std::string>* warnings, std::string& error)
 	{
+		error.clear();
 		const auto projectorRules = ProjectorRules();
 		const auto ledRules = LedDriveRules();
 		for (const std::string& section : config.GetSectionNames())
@@ -392,16 +393,52 @@ namespace LedDrive
 			std::string moved;
 			if (led && config.TryGetString(section, "led_response_ms", moved))
 			{
-				error = "[" + section + "] led_response_ms has moved: use led_latency_ms in [projector.Default]";
-				return false;
+				const std::string msg = "[" + section + "] led_response_ms has moved: use led_latency_ms in [projector.Default]";
+				if (warnings)
+					warnings->push_back(msg + " (ignored)");
+				else
+				{
+					error = msg;
+					return false;
+				}
 			}
 			if (led && config.TryGetString(section, "lead_ms", moved))
 			{
-				error = "[" + section + "] lead_ms was removed: the lead is derived from the lookahead and led_latency_ms";
-				return false;
+				const std::string msg = "[" + section + "] lead_ms was removed: the lead is derived from the lookahead and led_latency_ms";
+				if (warnings)
+					warnings->push_back(msg + " (ignored)");
+				else
+				{
+					error = msg;
+					return false;
+				}
 			}
-			if (!ConfigSchema::ValidateSection(config, section,
-				projector ? projectorRules : ledRules, error))
+			const auto& rules = projector ? projectorRules : ledRules;
+			if (warnings)
+			{
+				if (const auto* values = config.GetSectionValues(section))
+				{
+					for (const auto& kv : *values)
+					{
+						if (led && (kv.first == "led_response_ms" || kv.first == "lead_ms"))
+							continue;
+						const auto rule = std::find_if(rules.begin(), rules.end(),
+							[&kv](const ConfigSchema::KeyRule& candidate) { return candidate.key == kv.first; });
+						if (rule == rules.end())
+						{
+							warnings->push_back("[" + section + "] unknown key '" + kv.first + "' (ignored)");
+							continue;
+						}
+						if (rule->validator && !rule->validator(kv.second))
+						{
+							error = "[" + section + "] key '" + kv.first +
+								"' must be " + rule->expected + "; got '" + kv.second + "'";
+							return false;
+						}
+					}
+				}
+			}
+			else if (!ConfigSchema::ValidateSection(config, section, rules, error))
 				return false;
 			if (led)
 			{
@@ -475,6 +512,16 @@ namespace LedDrive
 			}
 		}
 		return true;
+	}
+
+	bool Validate(const ConfigFile& config, std::string& error)
+	{
+		return ValidateImpl(config, nullptr, error);
+	}
+
+	bool ValidateForRuntime(const ConfigFile& config, std::vector<std::string>& warnings, std::string& error)
+	{
+		return ValidateImpl(config, &warnings, error);
 	}
 
 	bool ValidateLedProfileFile(const std::string& profilePath, std::string& error)

@@ -302,7 +302,7 @@ namespace Vpv
             "VP's de-judder or libplacebo's smooth motion - one or the other, never both."));
         auto* motionReset = new QPushButton(QStringLiteral("Reset"))   /* one word for every slider's reset (organisation audit 2026-10-24) */;
         motionReset->setObjectName(controlName(sectionPrefix, QStringLiteral("motion_preset_reset")));
-        motionReset->setToolTip(QStringLiteral("Puts the fields below back to the slider position's values."));
+        motionReset->setToolTip(QStringLiteral("Clears the 8 motion fields so this profile inherits from the default profile (or the built-in default)."));
         motionRow->addWidget(new QLabel(QStringLiteral("As shot")));
         motionRow->addWidget(motionSlider, 1);
         motionRow->addWidget(new QLabel(QStringLiteral("Max")));
@@ -463,7 +463,7 @@ namespace Vpv
                         return;
                     }
                 motionName->setText(QStringLiteral("Custom"));
-                motionDescription->setText(QStringLiteral("The fields below differ from %1. Reset puts them back.")
+                motionDescription->setText(QStringLiteral("The fields below differ from %1. Reset clears them to inherit from the default profile.")
                     .arg(QString::fromLatin1(kPositions[motionSlider->value()].name)));
             };
             auto apply = [=](int p) {
@@ -2092,14 +2092,32 @@ namespace Vpv
             // sections only with a strength set. Unset = the renderer default.
             auto isOn = [](QComboBox* combo, bool byDefault)
             {
-                const QString chosen = combo->currentData().toString().trimmed().toLower();
+                QString chosen = combo->currentData().toString().trimmed().toLower();
+                if (chosen.isEmpty())
+                    chosen = effectiveChoiceValue(combo);
                 return chosen == QStringLiteral("on") ? true : chosen == QStringLiteral("off") ? false : byDefault;
             };
             auto number = [](QLineEdit* edit)
             {
-                bool ok = false;
-                const double parsed = QLocale::c().toDouble(edit->text().trimmed(), &ok);
-                return ok ? parsed : 0.0;
+                const QString raw = edit->text().trimmed();
+                if (!raw.isEmpty())
+                {
+                    bool ok = false;
+                    const double parsed = QLocale::c().toDouble(raw, &ok);
+                    if (ok) return parsed;
+                }
+                // F111: when a named profile field is empty/inherited, fall back to its inherited/effective value.
+                for (const char* prop : { "inheritedValue", "effectiveValue" })
+                {
+                    const QString fallback = edit->property(prop).toString().trimmed();
+                    if (!fallback.isEmpty())
+                    {
+                        bool ok = false;
+                        const double parsed = QLocale::c().toDouble(fallback, &ok);
+                        if (ok) return parsed;
+                    }
+                }
+                return 0.0;
             };
             QWidget* estimationSection = dejudderEstimationForm->parentWidget();
             QWidget* experimentsSection = dejudderExperimentsForm->parentWidget();

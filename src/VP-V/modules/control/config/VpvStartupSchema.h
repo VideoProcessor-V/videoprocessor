@@ -56,6 +56,24 @@ namespace Vpv
 			const std::wstring& rawDiskWidePath,
 			const std::wstring& logicalTargetWidePath,
 			std::string& error);
+		struct RuntimeConfigIssue
+		{
+			std::string section;
+			std::string key;           // empty for whole-section/profile/group issues
+			std::string reason;
+			bool isWarningOnly = false; // true = unknown/retired key or unknown section; false = bad value/bad when/group violation
+		};
+
+		// Validates `config` in ONE pass (never stops at first error), writes a cleaned copy
+		// into `cleanedOut` (bad keys actually REMOVED; paired/group violations like floor>ceiling
+		// or two devices on one port drop the whole group to defaults and name it; bad `when`
+		// skips that profile; unknown sections removed with warning; unknown/retired keys warned
+		// and skipped). Returns true if zero non-warning errors occurred (warnings alone -> true).
+		bool ValidateAndCleanVpvConfigForRuntime(
+			const ConfigFile& config,
+			ConfigFile& cleanedOut,
+			std::vector<RuntimeConfigIssue>& issuesOut);
+
 		bool ValidateVpvConfigForRuntime(
 			const ConfigFile& config,
 			std::string& error,

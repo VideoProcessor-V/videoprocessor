@@ -8,6 +8,7 @@
 #include <VP-V/gui/VpvGuiHost.h>
 #include <VP-V/gui/VpvDialogState.h>
 #include <VP-V/gui/VpvGuiController.h>
+#include <VP-V/gui/VpvShutdownAndRetry.h>
 #include <VP-V/gui/HostFallbacks.h>
 #include <VP-V/gui/VpExtendedShortcuts.h>
 #include <VP-V/gui/VpvShortcutPolicy.h>
@@ -20,6 +21,7 @@
 #include <VP-V/modules/control/config/VpvProfilePolicy.h>
 #include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
+#include <VP-V/modules/control/config/VpvStartupSchema.h>
 #include <VP-V/modules/control/config/VpvSidecarRpcWire.h>
 #include <VP-V/modules/control/diagnostics/LogSizeGuard.h>
 #include <blackmagic_decklink/BlackMagicDeckLinkTranslate.h>
@@ -1090,14 +1092,21 @@ struct VpvGuiHost::Detail
 
 		VpvGui::UpdateHdrInferredTransitionState(
 			state, dlg.m_builtVideoState.p, effectiveInferredPq, rawEotf, rawColorspace, showOverlay);
-		// B16: record LLDV decision diagnostics on capture/reconcile updates.
-		const bool hasRawHdr = capture != nullptr && capture->valid && capture->hdrData != nullptr;
+		// B16: record LLDV decision diagnostics with Bill's exact Vertex2 custom HDR signature.
+		const HDRData* const rawHdrData = (capture != nullptr && capture->valid) ? capture->hdrData.get() : nullptr;
+		const bool hasRawHdr = rawHdrData != nullptr;
+		const bool hasVertex2Hdr = rawHdrData != nullptr &&
+			rawHdrData->maxCll == 1000.0 &&
+			rawHdrData->maxFall == 1000.0 &&
+			rawHdrData->masteringDisplayMinLuminance == 0.0 &&
+			rawHdrData->masteringDisplayMaxLuminance == 1000.0;
 		const bool isLegacyLldv = !hdrCtx.useNewLldvHeuristic && capture != nullptr && capture->valid &&
-			capture->colorspace == ColorSpace::BT_2020 && capture->eotf == EOTF::PQ && !hasRawHdr;
+			capture->colorspace == ColorSpace::BT_2020 && capture->eotf == EOTF::PQ &&
+			(!hasRawHdr || hasVertex2Hdr);
 		const bool isLldv = effectiveInferredPq || isLegacyLldv ||
 			(dlg.m_builtVideoState != nullptr && dlg.m_builtVideoState->dolbyVisionTunnel);
 		VpvGui::LogLldvDecisionAndRecordNote(
-			state, hdrCtx, isLldv, isLegacyLldv, false, hasRawHdr,
+			state, hdrCtx, isLldv, isLegacyLldv, hasVertex2Hdr, hasRawHdr,
 			tunnelSwitchOn, rawEotf, rawColorspace);
 
 		if (allowLldvRestart && effectiveInferredPq)
@@ -1460,19 +1469,27 @@ struct VpvGuiHost::Detail
 		}
 		if (usingSidecar)
 		{
-			std::string validationErr;
-			std::vector<std::string> unknownKeyWarnings;
-			if (!Vpv::SidecarConfig::ValidateVpvConfigForRuntime(fresh, validationErr, unknownKeyWarnings))
+			ConfigFile cleaned;
+			std::vector<Vpv::Schema::RuntimeConfigIssue> issues;
+			const bool valid = Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(fresh, cleaned, issues);
+			const std::string formatted = issues.empty()
+				? std::string()
+				: Vpv::SidecarConfig::FormatRuntimeConfigIssues(issues);
+			if (!valid)
 			{
 				DebugLog::Log("VP-V live configuration reload rejected (%s): %s",
-					targetPath.c_str(), validationErr.c_str());
-				NoteLiveReloadRejected(dlg, state, validationErr);
+					targetPath.c_str(), formatted.c_str());
+				NoteLiveReloadRejected(dlg, state, formatted.empty() ? std::string("invalid configuration") : formatted);
 				return false;
 			}
-			for (const auto& warn : unknownKeyWarnings)
+			fresh = std::move(cleaned);
+			if (!formatted.empty())
 			{
 				DebugLog::Log("VP-V live configuration reload warning (%s): %s",
-					targetPath.c_str(), warn.c_str());
+					targetPath.c_str(), formatted.c_str());
+				const VpvGui::FallbackNoticeHost host = BuildFallbackHost(dlg);
+				if (host.showDetail)
+					host.showDetail(CString(CStringA(("vpv.cfg warning: " + formatted).c_str())), host.rendererGeneration);
 			}
 		}
 		std::string error;
@@ -1660,71 +1677,112 @@ struct VpvGuiHost::Detail
 		statusCtx.profileSnapshot = dlg.m_profileRuntime.GetSnapshot();
 		statusCtx.fallbackHost = BuildFallbackHost(dlg);
 		VpvGui::PollDialogStatusAndRecordCrashState(*state, statusCtx);
-		// F110: automatically save a bounded problem report when autoReport is enabled and renderer generation advances.
-		if (state->stateReportSettings.autoReport &&
-			state->observedRendererGeneration != 0 &&
-			state->observedRendererGeneration != state->lastAutoReportRendererGeneration)
+		// F110: never fire on Original pathway or normal startup/format changes; record baseline
+		// and trigger auto-report strictly on actual failure transitions (RENDERSTATE_FAILED).
+		if (originalPath)
 		{
-			state->lastAutoReportRendererGeneration = state->observedRendererGeneration;
-			VpvGui::MaybeAutoReport(*state, "renderer-generation", BuildStateReportContext(dlg));
+			state->lastAutoReportRendererGeneration = currentGen;
+		}
+		else if (state->stateReportSettings.autoReport)
+		{
+			if (state->lastAutoReportRendererGeneration == 0 && currentGen != 0)
+			{
+				state->lastAutoReportRendererGeneration = currentGen;
+			}
+			else if (dlg.m_rendererState == RendererState::RENDERSTATE_FAILED &&
+				state->lastObservedRendererState != RendererState::RENDERSTATE_FAILED)
+			{
+				state->lastAutoReportRendererGeneration = currentGen;
+				VpvGui::MaybeAutoReport(*state, "renderer-failed", BuildStateReportContext(dlg));
+			}
 		}
 
 		const bool currentFullscreenCheck = ::IsWindow(dlg.m_rendererFullscreenCheck.GetSafeHwnd()) &&
 			dlg.m_rendererFullscreenCheck.GetCheck() == BST_CHECKED;
-		// F5 (M4/M5/S1): VP-V-only renderer-failure auto-retry & fullscreen restore.
-		// Original mode keeps Bill's behavior unchanged and clears any pending retry.
-		if (originalPath)
+		// F5 (M4/M5/S1): VP-V-only renderer-failure auto-retry & fullscreen restore driven
+		// through the single pure helper StepRendererFailureRetryTick.
+		VpvGuiRetry::RetryDecisionState ds;
+		ds.keepFullscreenAndAutoRetry = state->rendererFailureKeepFullscreen;
+		ds.fullscreenSuspendedByFailure = state->fullscreenSuspendedByRendererFailure;
+		ds.lastFullscreenIntentBeforeFailure = state->lastFullscreenIntentBeforeFailure;
+		ds.lastObservedState = state->lastObservedRendererState == RendererState::RENDERSTATE_FAILED
+			? VpvGuiRetry::ObservedRendererState::Failed
+			: VpvGuiRetry::ObservedRendererState::NonFailed;
+		ds.attemptsMade = state->rendererFailureRetryAttempt;
+		ds.nextRetryTick = state->rendererFailureNextRetryTick;
+
+		VpvGuiRetry::RetryTickInput tickIn;
+		tickIn.originalPathway = originalPath;
+		tickIn.currentFullscreenChecked = currentFullscreenCheck;
+		tickIn.rendererPresent = liveRenderer != nullptr;
+		tickIn.rendererRendering = dlg.m_rendererState == RendererState::RENDERSTATE_RENDERING;
+		tickIn.rendererFailed = dlg.m_rendererState == RendererState::RENDERSTATE_FAILED;
+		tickIn.wantToTerminate = dlg.m_wantToTerminate;
+		tickIn.terminalFailure = dlg.m_queueLaunchContractTerminalFailure;
+		tickIn.constructionActive = dlg.m_rendererConstructionActive;
+		tickIn.retirementPending = dlg.m_rendererRetirementPending;
+		tickIn.failedRetirement = dlg.m_failedRendererRetirement != nullptr;
+		tickIn.captureReady = dlg.m_captureDevice != nullptr &&
+			dlg.m_captureDeviceState == CaptureDeviceState::CAPTUREDEVICESTATE_CAPTURING &&
+			dlg.m_captureDeviceVideoState.p != nullptr && dlg.m_captureDeviceVideoState.p->valid;
+		tickIn.nowTick = now;
+		tickIn.renderingSinceTick = state->rendererRenderingSinceTick;
+
+		const VpvGuiRetry::RetryTickDecision tickDec =
+			VpvGuiRetry::StepRendererFailureRetryTick(ds, tickIn);
+		if (tickDec.poll.clearRetryForOriginal)
 		{
 			VpvGui::ResetRendererFailureRetry(*state, "original-pathway");
 			state->lastFullscreenIntentBeforeFailure = false;
+			state->rendererRenderingSinceTick = 0;
 			state->lastObservedRendererState = dlg.m_rendererState;
 		}
 		else
 		{
-			// F5: capture fullscreen intent before Bill clears the checkbox on FAILED, and arm
-			// HandleRendererFailureFullscreen on transition into RENDERSTATE_FAILED.
-			if (dlg.m_rendererState != RendererState::RENDERSTATE_FAILED)
+			if (tickDec.failureHandled)
 			{
-				state->lastFullscreenIntentBeforeFailure = currentFullscreenCheck;
-			}
-			else if (state->lastObservedRendererState != RendererState::RENDERSTATE_FAILED)
-			{
-				VpvGui::RendererFailureHost failureHost;
-				failureHost.originalPathway = originalPath;
-				failureHost.fullscreenIntent = state->lastFullscreenIntentBeforeFailure;
-				failureHost.fullscreenHostHwnd = dlg.GetSafeHwnd();
-				failureHost.queueLaunchContractTerminalFailure = dlg.m_queueLaunchContractTerminalFailure;
-				failureHost.clearFullscreenCheck = [&dlg]()
+				if (tickDec.failure.action == VpvGuiRetry::FailureEventAction::ClearFullscreenManualOnly)
 				{
 					if (::IsWindow(dlg.m_rendererFullscreenCheck.GetSafeHwnd()))
 						dlg.m_rendererFullscreenCheck.SetCheck(BST_UNCHECKED);
-				};
-				VpvGui::HandleRendererFailureFullscreen(*state, "timer-failed-transition", failureHost);
+				}
+				else if (tickDec.failure.action == VpvGuiRetry::FailureEventAction::TerminalStop ||
+					tickDec.failure.action == VpvGuiRetry::FailureEventAction::AlreadyScheduled ||
+					tickDec.failure.action == VpvGuiRetry::FailureEventAction::RetryCapReachedLogOnce ||
+					tickDec.failure.action == VpvGuiRetry::FailureEventAction::ScheduleRetry)
+				{
+					DebugLog::Log("Renderer failure event: action=%u attempt=%u delay_ms=%u",
+						static_cast<unsigned>(tickDec.failure.action),
+						tickDec.failure.attemptNumber,
+						tickDec.failure.delayMs);
+				}
 			}
-			state->lastObservedRendererState = dlg.m_rendererState;
-
-			VpvGui::RetryPollContext retryCtx;
-			retryCtx.originalPathway = originalPath;
-			retryCtx.renderer = liveRenderer.get();
-			retryCtx.rendererState = dlg.m_rendererState;
-			retryCtx.wantToTerminate = dlg.m_wantToTerminate;
-			retryCtx.queueLaunchContractTerminalFailure = dlg.m_queueLaunchContractTerminalFailure;
-			retryCtx.rendererConstructionActive = dlg.m_rendererConstructionActive;
-			retryCtx.rendererRetirementPending = dlg.m_rendererRetirementPending;
-			retryCtx.hasFailedRendererRetirement = dlg.m_failedRendererRetirement != nullptr;
-			retryCtx.hasCaptureDevice = dlg.m_captureDevice != nullptr;
-			retryCtx.captureDeviceState = dlg.m_captureDeviceState;
-			retryCtx.captureVideoState = dlg.m_captureDeviceVideoState.p;
-			retryCtx.fullscreenIntent = (dlg.m_rendererState == RendererState::RENDERSTATE_FAILED)
-				? state->lastFullscreenIntentBeforeFailure
-				: currentFullscreenCheck;
-			retryCtx.restoreFullscreenCheck = [&dlg]()
+			state->lastFullscreenIntentBeforeFailure = ds.lastFullscreenIntentBeforeFailure;
+			state->fullscreenSuspendedByRendererFailure = ds.fullscreenSuspendedByFailure;
+			state->rendererFailureRetryAttempt = ds.attemptsMade;
+			state->rendererFailureNextRetryTick = ds.nextRetryTick;
+			state->rendererRenderingSinceTick = tickDec.poll.nextRenderingSinceTick;
+			if (tickDec.poll.clearRetryForSustainedRendering)
+				VpvGui::ResetRendererFailureRetry(*state, "renderer-rendering-sustained");
+			state->lastObservedRendererState = tickDec.poll.resetObservedStateToUnknown
+				? RendererState::RENDERSTATE_UNKNOWN
+				: dlg.m_rendererState;
+			if (tickDec.poll.triggerRestart)
 			{
-				if (::IsWindow(dlg.m_rendererFullscreenCheck.GetSafeHwnd()))
+				DebugLog::Log(
+					"Renderer failure automatic retry: attempt=%u fullscreen_intent=%d "
+					"fullscreen_suspended=%d fullscreen_restored=%d",
+					tickDec.poll.attemptNumber,
+					tickIn.currentFullscreenChecked ? 1 : 0,
+					state->fullscreenSuspendedByRendererFailure ? 1 : 0,
+					tickDec.poll.restoreFullscreenCheck ? 1 : 0);
+				if (tickDec.poll.restoreFullscreenCheck &&
+					::IsWindow(dlg.m_rendererFullscreenCheck.GetSafeHwnd()))
+				{
 					dlg.m_rendererFullscreenCheck.SetCheck(BST_CHECKED);
-			};
-			retryCtx.restartRenderer = [&dlg]() { dlg.OnCommandRendererRestart(); };
-			VpvGui::PollRendererFailureRetry(*state, now, retryCtx);
+				}
+				dlg.OnCommandRendererRestart();
+			}
 		}
 
 		if (dlg.m_wantToTerminate)
@@ -2058,6 +2116,23 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 	state->watchedConfig.watchedPath = effectivePath;
 	state->watchedConfig.usingSidecar = usingSidecar;
 	StatFileStamp(effectivePath, state->watchedConfig.writeTime, state->watchedConfig.fileSize);
+	std::string startupIssueText;
+	if (startupConfigLoaded && usingSidecar)
+	{
+		// MUST-FIX #2: at startup, drop individual bad keys while keeping the rest of vpv.cfg active,
+		// store the cleaned config as last-accepted, and surface every dropped/unknown key on screen.
+		ConfigFile cleanedStartup;
+		std::vector<Vpv::Schema::RuntimeConfigIssue> startupIssues;
+		const bool valid = Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(
+			startupConfig, cleanedStartup, startupIssues);
+		startupConfig = std::move(cleanedStartup);
+		if (!startupIssues.empty())
+		{
+			startupIssueText = Vpv::SidecarConfig::FormatRuntimeConfigIssues(startupIssues);
+			DebugLog::Log(valid ? "vpv.cfg startup warning (%s): %s" : "vpv.cfg startup cleaned invalid entries (%s): %s",
+				effectivePath.c_str(), startupIssueText.c_str());
+		}
+	}
 	if (startupConfigLoaded)
 	{
 		state->lastAcceptedVpvConfig = startupConfig;
@@ -2070,6 +2145,7 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 	const auto liveRenderer = Detail::LoadLiveRenderer(dlg);
 	state->observedLiveRenderer = liveRenderer.get();
 	state->observedRendererGeneration = dlg.m_rendererGeneration.load(std::memory_order_acquire);
+	state->lastAutoReportRendererGeneration = state->observedRendererGeneration;
 
 	// F78/F79: capture Bill's VideoProcessor.cfg baseline BEFORE VP-V applies startup settings.
 	state->hasBillDialogDefaults = true;
@@ -2121,6 +2197,10 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 		hc.originalPathway = false;
 		hc.effective = HdrInferenceChoice::Mode::Vp;
 		Detail::NoteLiveReloadRejected(dlg, *state, exactErr + " (staying in VP-V with defaults)");
+	}
+	else if (!startupIssueText.empty())
+	{
+		Detail::NoteLiveReloadRejected(dlg, *state, startupIssueText);
 	}
 
 	VpvGui::LoadStartupDialogSettings(*state, startupConfig,

@@ -922,7 +922,7 @@ namespace Vpv
 					Vpv::Skeleton::SkeletonGpuDispatcher::ComputeRequiredTapSlots(wantGapAhead, preMaxGpuRing);
 				if (preTapReq.exceedsMax)
 				{
-					// VPV-FALLBACK none: non-fatal tap-ring cap log; keeps GPU products active on valid queueSteadyPolicy=4/5/8 legs until owner raises kMaxTapRing
+					// VPV-FALLBACK skeleton tap ring: reported visibly via SkeletonGpuDispatcher::Fallbacks() (CT-28)
 					DebugLog::Log("Skeleton: pre-check required tap ring (%zu) exceeds kMaxTapRing (%zu); clamping to %zu (%s)",
 						preTapReq.raw, Vpv::Skeleton::SkeletonGpuDispatcher::kMaxTapRing, preTapReq.slots, Dimensions(dims).c_str());
 				}
@@ -1220,7 +1220,7 @@ namespace Vpv
 						Vpv::Skeleton::SkeletonGpuDispatcher::ComputeRequiredTapSlots(wiring.gapAhead, cfgMaxGpuRing);
 					if (cfgTapReq.exceedsMax)
 					{
-						// VPV-FALLBACK none: non-fatal tap-ring cap log; keeps GPU products active on valid queueSteadyPolicy=4/5/8 legs until owner raises kMaxTapRing
+						// VPV-FALLBACK skeleton tap ring: reported visibly via SkeletonGpuDispatcher::Fallbacks() (CT-28)
 						DebugLog::Log("Skeleton: configure required tap ring (%zu) exceeds kMaxTapRing (%zu); clamping to %zu (%s)",
 							cfgTapReq.raw, Vpv::Skeleton::SkeletonGpuDispatcher::kMaxTapRing, cfgTapReq.slots, Dimensions(dims).c_str());
 					}

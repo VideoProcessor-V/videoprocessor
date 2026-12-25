@@ -95,7 +95,7 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		Vpv::RendererHost::ForgetVpNlsHostState(this);
 		Vpv::RendererHost::ReleaseVpNlsHook(vpNlsHook, vpNlsHookKey, vpNlsMissingReason);
 		OutputSegments::DestroyDebugOutputStampHook(
-			debugOutputStampHook, debugOutputStampWord, debugOutputStampWordValid);
+			debugOutputStampHook, debugOutputStampGpu, debugOutputStampWord, debugOutputStampWordValid);
 		ReleaseFallback("vp_nls_shader");
 		SyncFallback(FallbackCatalog::GeometrySafeFit(false));
 		ReleaseOutputDepthState();
@@ -413,10 +413,18 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     VpvHostAccess::ImplState& h = VpvHostStore::ImplOf(hostImpl);
     if (OriginalPathwayOf(hostImpl))
     {
+#if defined(PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH)
+        pl_vpv_set_limited_range_btb_wtw(false);
+#endif
+#if defined(PL_VPV_DARK_SCENE_PEAK_CLAMP_SWITCH)
+        pl_vpv_set_dark_scene_peak_clamp(false);
+#endif
         if (!h.unattachedOriginalLock.load(std::memory_order_acquire))
             Vpv::Diagnostics::ActivityToastGpu::UpdateFrameAndOverlay(&h, true, { &h });
         return VpvS3FrameGuard{};
     }
+    // F11/F141: normalize captureRateHz to locked pulldownFilmHz across all CollectFrameHooks consumers.
+    captureRateHz = VpvHostAccess::ImplState::EffectiveCaptureRateHz(h, captureRateHz, h.SourceRateHz(state));
 
     const auto& convertedPayload =
         *static_cast<const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>*>(
@@ -1500,6 +1508,9 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     // Hunt 2 (08 #1): true when Prepare relabelled renderImage.color; the
     // temporal renderer's retained frames then get the same label, so no
     // frame is converted twice (TemporalRenderer::Render historyColor).
+    // F54: capture pre-relabel source transfer BEFORE extendedRange.Prepare can relabel SDR -> HDR.
+    const bool preRelabelHdrSource = Vpv::DebandYield::IsHdrTransfer(renderImage.color.transfer);
+    h.lastSourceTransferIsHdr = preRelabelHdrSource;
     h.s3Frame.extendedRangeRelabelled = false;
     {
         ExtendedRangeStage::Frame extendedFrame;
@@ -1580,23 +1591,29 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             1.0f + static_cast<float>(h.vpvSettings.saturationConfigured) / 100.0f;
         frameParams.color_adjustment = &h.frameColorAdjustment;
     }
+    const bool debandHdrSource = preRelabelHdrSource;
     const FallbackCatalog::DebandPlan debandPlan = FallbackCatalog::PlanDeband(
-        h.debandYieldedToVp,
+        h.debandYieldedToVp && !debandHdrSource,
         h.pipelineSlots.Runs(PipelineSlots::Id::RepairDeband),
-        h.debander.LastApplyFailed(),
+        h.debander.LastApplyFailed() && !debandHdrSource,
         renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION,
         h.debander.LastFailureError());
     h.SyncFallback(debandPlan.fallback);
-    const bool debandHdrSource = Vpv::DebandYield::IsHdrTransfer(renderImage.color.transfer);
     h.SyncFallback(FallbackCatalog::VpDeband(
         h.vpvSettings.debandVp != "off",
         h.debandYieldedToVp,
         h.pipelineSlots.Runs(PipelineSlots::Id::RepairDeband),
-        h.debander.LastApplyFailed(),
+        h.debander.LastApplyFailed() && !debandHdrSource,
         renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION,
         h.debander.LastFailureError(),
         debandHdrSource));
-    if (h.debandYieldedToVp && h.yieldedDebandOn && (h.temporalRenderer.Active() || !debandPlan.libplaceboYields))
+    if (debandHdrSource)
+    {
+        // F54: never run libplacebo debanding on PQ/HLG when VP-V owns HDR deband gating.
+        frameParams.deband_params = nullptr;
+        h.yieldedDebandLogged = false;
+    }
+    else if (h.debandYieldedToVp && h.yieldedDebandOn && (h.temporalRenderer.Active() || !debandPlan.libplaceboYields))
     {
         frameParams.deband_params = &h.yieldedDebandParams;
         if (!h.yieldedDebandLogged)
@@ -1699,10 +1716,11 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             h.frameHooks,
             h.d3d11->gpu,
             h.debugOutputStampHook,
+            h.debugOutputStampGpu,
             h.debugOutputStampWord,
             h.debugOutputStampWordValid,
             sourceSequence,
-            0u);
+            h.debugOutputStampIndex++);
     }
     // SEAM-24 (WP-24 repeat reuse, call 1 of 3): run strictly after peak_detect_params, color_adjustment,
     // deband_params, ColourDmPre, adaptiveStage.ApplyLight, and OrderFrameSlotHooks() are finalized.

@@ -1224,13 +1224,922 @@ namespace Vpv
 			return ValidateVpvConfigForPathsImpl(config, rawDiskWidePath, logicalTargetWidePath, error, nullptr);
 		}
 
+		namespace
+		{
+			bool ParseCleanStrictInt(const std::string& raw, int lo, int hi, int& out)
+			{
+				const std::string trimmed = ConfigFile::Trim(raw);
+				if (trimmed.empty())
+					return false;
+				char* end = nullptr;
+				const long v = std::strtol(trimmed.c_str(), &end, 10);
+				if (end == trimmed.c_str() || *end != '\0' || v < lo || v > hi)
+					return false;
+				out = static_cast<int>(v);
+				return true;
+			}
+
+			bool ParseCleanStrictDouble(const std::string& raw, double& out)
+			{
+				return DisplayRuleExpression::ParseNumber(ConfigFile::Trim(raw), out) && std::isfinite(out);
+			}
+
+			bool StageConfigFromBytes(
+				const std::string& stagedBytes,
+				const std::string& logicalHint,
+				ConfigFile& outConfig,
+				std::string& error)
+			{
+				static std::atomic<uint64_t> sCleanTempSeq{ 0 };
+				const uint64_t seq = sCleanTempSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+#ifdef _WIN32
+				auto tryNarrowAcp = [](const std::wstring& src) -> std::string {
+					BOOL usedDefault = FALSE;
+					const int req = WideCharToMultiByte(
+						CP_ACP, WC_NO_BEST_FIT_CHARS, src.c_str(), static_cast<int>(src.size()),
+						nullptr, 0, nullptr, &usedDefault);
+					if (req <= 0 || usedDefault)
+						return std::string();
+					std::string out(static_cast<size_t>(req), '\0');
+					WideCharToMultiByte(
+						CP_ACP, WC_NO_BEST_FIT_CHARS, src.c_str(), static_cast<int>(src.size()),
+						&out[0], req, nullptr, &usedDefault);
+					return usedDefault ? std::string() : out;
+				};
+				std::vector<std::wstring> candidateDirs;
+				wchar_t tempBuf[MAX_PATH * 4] = {};
+				const DWORD tempLen = GetTempPathW(ARRAYSIZE(tempBuf), tempBuf);
+				if (tempLen > 0 && tempLen < ARRAYSIZE(tempBuf))
+				{
+					candidateDirs.emplace_back(tempBuf, tempLen);
+					wchar_t shortBuf[MAX_PATH * 4] = {};
+					const DWORD stLen = GetShortPathNameW(tempBuf, shortBuf, ARRAYSIZE(shortBuf));
+					if (stLen > 0 && stLen < ARRAYSIZE(shortBuf))
+						candidateDirs.emplace_back(shortBuf, stLen);
+				}
+				wchar_t winBuf[MAX_PATH * 2] = {};
+				const DWORD winLen = GetWindowsDirectoryW(winBuf, ARRAYSIZE(winBuf));
+				if (winLen > 0 && winLen < ARRAYSIZE(winBuf))
+					candidateDirs.push_back(std::wstring(winBuf, winLen) + L"\\Temp\\");
+
+				std::wstring dirW;
+				std::string dirA;
+				for (size_t i = 0; i < candidateDirs.size(); ++i)
+				{
+					std::wstring d = candidateDirs[i];
+					if (!d.empty() && d.back() != L'\\' && d.back() != L'/')
+						d.push_back(L'\\');
+					const DWORD attrs = GetFileAttributesW(d.c_str());
+					if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
+						continue;
+					const std::string na = tryNarrowAcp(d);
+					if (!na.empty())
+					{
+						dirW = d;
+						dirA = na;
+						break;
+					}
+				}
+				if (dirW.empty())
+				{
+					error = "vpv.cfg: unable to resolve temporary directory for runtime config cleaning";
+					return false;
+				}
+				const std::string leaf = "vpv_clean_" +
+					std::to_string(static_cast<unsigned long long>(GetCurrentProcessId())) + "_" +
+					std::to_string(static_cast<unsigned long long>(GetCurrentThreadId())) + "_" +
+					std::to_string(static_cast<unsigned long long>(seq)) + ".cfg";
+				const std::wstring tempPathW = dirW + std::wstring(leaf.begin(), leaf.end());
+				const std::string tempPath = dirA + leaf;
+				struct TempFileCleanupW
+				{
+					std::wstring path;
+					~TempFileCleanupW() noexcept
+					{
+						if (!path.empty())
+							DeleteFileW(path.c_str());
+					}
+				} cleanup{ tempPathW };
+				const HANDLE hFile = CreateFileW(
+					tempPathW.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+				if (hFile == INVALID_HANDLE_VALUE)
+				{
+					error = "vpv.cfg: unable to create temporary file for runtime config cleaning";
+					return false;
+				}
+				DWORD written = 0;
+				const bool writeOk = stagedBytes.empty() ||
+					(WriteFile(hFile, stagedBytes.data(), static_cast<DWORD>(stagedBytes.size()), &written, nullptr) != FALSE &&
+					 written == static_cast<DWORD>(stagedBytes.size()));
+				CloseHandle(hFile);
+				if (!writeOk)
+				{
+					error = "vpv.cfg: failed writing temporary file for runtime config cleaning";
+					return false;
+				}
+#else
+				std::string tempDir;
+				if (const char* t = std::getenv("TMPDIR"))
+					tempDir.assign(t);
+				if (!tempDir.empty() && tempDir.back() != '/')
+					tempDir.push_back('/');
+				const std::string tempPath = tempDir + "vpv_clean_" +
+					std::to_string(static_cast<unsigned long long>(seq)) + ".cfg";
+				struct TempFileCleanup
+				{
+					std::string path;
+					~TempFileCleanup() noexcept { if (!path.empty()) std::remove(path.c_str()); }
+				} cleanup{ tempPath };
+				std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
+				if (!out.is_open() || !(out << stagedBytes) || !(out.flush(), out.good()))
+				{
+					error = "vpv.cfg: unable to create temporary file for runtime config cleaning";
+					return false;
+				}
+				out.close();
+#endif
+				const std::string logicalPath = logicalHint.empty() ? tempPath : logicalHint;
+				if (!outConfig.LoadStagedCandidate(tempPath, logicalPath, ConfigFile::ReadPolicy::Fresh))
+				{
+					error = "vpv.cfg: failed to parse cleaned runtime config";
+					return false;
+				}
+				return true;
+			}
+
+			std::string SerializeKeptSections(
+				const std::vector<std::string>& order,
+				const std::map<std::string, std::map<std::string, std::string>>& sections)
+			{
+				std::ostringstream buf;
+				for (const std::string& sec : order)
+				{
+					const auto it = sections.find(sec);
+					if (it == sections.end() || it->second.empty())
+						continue;
+					buf << "[" << sec << "]\n";
+					for (const auto& kv : it->second)
+						buf << kv.first << ": " << kv.second << "\n";
+					buf << "\n";
+				}
+				return buf.str();
+			}
+		}
+
+		bool ValidateAndCleanVpvConfigForRuntime(
+			const ConfigFile& config,
+			ConfigFile& cleanedOut,
+			std::vector<RuntimeConfigIssue>& issuesOut)
+		{
+			issuesOut.clear();
+			cleanedOut = ConfigFile();
+
+			if (!config.GetWarnings().empty())
+			{
+				issuesOut.push_back(RuntimeConfigIssue{ "", "", config.GetWarnings().front(), false });
+				return false;
+			}
+
+			std::vector<std::string> keptOrder;
+			std::map<std::string, std::map<std::string, std::string>> keptSections;
+			std::set<std::string> keptSeen;
+
+			auto addIssue = [&](const std::string& sec, const std::string& key,
+				const std::string& reason, bool isWarningOnly) {
+				issuesOut.push_back(RuntimeConfigIssue{ sec, key, reason, isWarningOnly });
+			};
+			auto keepKey = [&](const std::string& sec, const std::string& key, const std::string& val) {
+				if (keptSeen.insert(sec).second)
+					keptOrder.push_back(sec);
+				keptSections[sec][key] = val;
+			};
+			auto dropSection = [&](const std::string& sec) {
+				keptSections.erase(sec);
+			};
+			auto cleanWithRules = [&](const std::string& sec, const std::vector<ConfigSchema::KeyRule>& rules) {
+				const auto* values = config.GetSectionValues(sec);
+				if (!values)
+					return;
+				for (const auto& kv : *values)
+				{
+					const auto rule = std::find_if(rules.begin(), rules.end(),
+						[&kv](const ConfigSchema::KeyRule& candidate) { return candidate.key == kv.first; });
+					if (rule == rules.end())
+					{
+						addIssue(sec, kv.first, "unknown key '" + kv.first + "' (ignored)", true);
+						continue;
+					}
+					if (rule->validator && !rule->validator(kv.second))
+					{
+						addIssue(sec, kv.first, "must be " + rule->expected + "; got '" + kv.second + "'", false);
+						continue;
+					}
+					keepKey(sec, kv.first, kv.second);
+				}
+			};
+
+			const RawDiskInventory rawDisk = ParseRawDiskInventory(config, std::wstring());
+			ConfigFile siblingBillConfig;
+			bool siblingBillLoaded = false;
+			bool siblingBillChecked = false;
+			const std::vector<std::string> sections = config.GetSectionNames();
+
+			static const char* const kCamBools[] = {
+				"camera_model", "camera_labels_gpu",
+				"camera_meas_model_global", "camera_meas_guided_candidate", "camera_meas_narrow_window",
+				"camera_meas_e1_skip", "camera_meas_static_gate", "camera_meas_cut_skip",
+				"camera_meas_fade_normalised", "camera_meas_flash_bridge", "camera_meas_temporal_seed",
+				"camera_meas_tiny_mover_roi",
+				"camera_use_grain", "camera_use_detail", "camera_use_dither",
+				"camera_use_deband", "camera_use_filler", "camera_use_dejudder", "camera_use_drive",
+				"camera_ahead_fit",
+				"camera_fit_water_exclude", "camera_fit_dyn_texture", "camera_fit_static_camera"
+			};
+			const std::vector<ConfigSchema::KeyRule> projectorRules = LedDrive::ProjectorRules();
+			const std::vector<ConfigSchema::KeyRule> ledRules = LedDrive::LedDriveRules();
+			const std::vector<ConfigSchema::KeyRule>& calibrationRules = Calibration::ConfigRules();
+
+			for (const std::string& rawSection : sections)
+			{
+				const std::string sec = ConfigFile::NormalizeName(rawSection);
+				if (sec == "vpv")
+				{
+					namespace Hooks = RendererProfileConfig::ProfileSchemaHooks;
+					if (const auto* values = config.GetSectionValues(sec))
+					{
+						for (const auto& kv : *values)
+						{
+							if (!Hooks::IsKnownGlobalKey("vpv", kv.first) && !RetiredSettings::FindVpvKey(kv.first))
+							{
+								addIssue(sec, kv.first, "unknown key '" + kv.first + "' (ignored)", true);
+								continue;
+							}
+							bool ok = true;
+							if (kv.first == "rpc_sidecar_allow_lan")
+								ok = RendererProfileConfig::IsBoolean(kv.second);
+							else if (kv.first == "activity_toast")
+							{
+								VpvActivityToast::Mode mode = VpvActivityToast::Mode::Off;
+								ok = VpvActivityToast::ParseMode(kv.second, mode);
+							}
+							else if (kv.first == "activity_toast_corner")
+							{
+								VpvActivityToast::Corner corner = VpvActivityToast::Corner::BottomLeft;
+								ok = VpvActivityToast::ParseCorner(kv.second, corner);
+							}
+							else if (kv.first == "activity_toast_seconds")
+							{
+								int seconds = 0;
+								ok = VpvActivityToast::ParseSeconds(kv.second, seconds);
+							}
+							else
+								ok = (Hooks::Validate("base", kv.first, kv.second) == Hooks::Verdict::Valid);
+							if (!ok)
+							{
+								addIssue(sec, kv.first, "invalid value '" + kv.second + "'", false);
+								continue;
+							}
+							keepKey(sec, kv.first, kv.second);
+						}
+					}
+					continue;
+				}
+				if (sec == "vpv.camera")
+				{
+					if (const auto* values = config.GetSectionValues(sec))
+					{
+						for (const auto& kv : *values)
+						{
+							const std::string norm = ConfigFile::NormalizeName(kv.second);
+							if (kv.first == "camera_model_overlay")
+							{
+								if (norm != "off" && norm != "labels" && norm != "residual" && norm != "vectors")
+								{
+									addIssue(sec, kv.first, "invalid camera_model_overlay '" + kv.second + "'", false);
+									continue;
+								}
+								keepKey(sec, kv.first, kv.second);
+								continue;
+							}
+							bool isBoolKey = false;
+							for (const char* k : kCamBools)
+								isBoolKey = isBoolKey || kv.first == k;
+							if (!isBoolKey)
+							{
+								addIssue(sec, kv.first, "unknown key '" + kv.first + "' (ignored)", true);
+								continue;
+							}
+							if (norm != "on" && norm != "off")
+							{
+								addIssue(sec, kv.first, "invalid value '" + kv.second + "'", false);
+								continue;
+							}
+							keepKey(sec, kv.first, kv.second);
+						}
+					}
+					continue;
+				}
+				if (sec == "vpv.skeleton")
+				{
+					if (const auto* values = config.GetSectionValues(sec))
+					{
+						for (const auto& kv : *values)
+						{
+							const std::string& k = kv.first;
+							const std::string norm = ConfigFile::NormalizeName(kv.second);
+							bool ok = false;
+							bool known = true;
+							int parsedInt = 0;
+							if (k == "analysis_lane")
+								ok = (norm == "off" || norm == "shadow" || norm == "on");
+							else if (k == "analysis_lane_chunk_us" || k == "analysis_lane_test_wait_ms")
+								ok = ParseCleanStrictInt(kv.second, 0, 4000000, parsedInt);
+							else if (k == "analysis_lane_deterministic")
+								ok = (norm == "auto" || norm == "on" || norm == "off");
+							else if (k == "skeleton_gpu_gap")
+								ok = (norm == "off" || norm == "after_render");
+							else if (k == "grain_split_storage")
+								ok = (norm == "full" || norm == "compact");
+							else if (k == "lane_tap_source")
+								ok = (norm == "auto" || norm == "cpu");
+							else if (k == "camera_link")
+								ok = (norm == "off" || norm == "report");
+							else if (k == "source_stats_walk")
+								ok = (norm == "original" || norm == "lane");
+							else if (k == "face_detect")
+								ok = (norm == "off" || norm == "on");
+							else
+								known = false;
+							if (!known)
+							{
+								addIssue(sec, k, "unknown key '" + k + "' (ignored)", true);
+								continue;
+							}
+							if (!ok)
+							{
+								addIssue(sec, k, "invalid value '" + kv.second + "'", false);
+								continue;
+							}
+							keepKey(sec, k, kv.second);
+						}
+					}
+					continue;
+				}
+				if (sec.rfind("vpv.", 0) == 0)
+				{
+					addIssue(sec, "", "unknown VP-V section [" + sec + "] (ignored)", true);
+					continue;
+				}
+				if (sec == "ambient")
+				{
+					cleanWithRules(sec, Ambient::SchemaRules());
+					continue;
+				}
+				if (LedDrive::OwnsSection(sec))
+				{
+					const bool projector = LedDrive::IsProjectorSection(sec);
+					const bool led = LedDrive::IsLedDriveSection(sec);
+					const auto& rules = projector ? projectorRules : ledRules;
+					if (const auto* values = config.GetSectionValues(sec))
+					{
+						for (const auto& kv : *values)
+						{
+							if (led && kv.first == "led_response_ms")
+							{
+								addIssue(sec, kv.first, "has moved: use led_latency_ms in [projector.Default] (ignored)", true);
+								continue;
+							}
+							if (led && kv.first == "lead_ms")
+							{
+								addIssue(sec, kv.first, "was removed: lead is derived from lookahead and led_latency_ms (ignored)", true);
+								continue;
+							}
+							const auto rule = std::find_if(rules.begin(), rules.end(),
+								[&kv](const ConfigSchema::KeyRule& candidate) { return candidate.key == kv.first; });
+							if (rule == rules.end())
+							{
+								addIssue(sec, kv.first, "unknown key '" + kv.first + "' (ignored)", true);
+								continue;
+							}
+							if (rule->validator && !rule->validator(kv.second))
+							{
+								addIssue(sec, kv.first, "must be " + rule->expected + "; got '" + kv.second + "'", false);
+								continue;
+							}
+							keepKey(sec, kv.first, kv.second);
+						}
+					}
+					continue;
+				}
+				if (Calibration::OwnsSection(sec))
+				{
+					cleanWithRules(sec, calibrationRules);
+					continue;
+				}
+				if (sec == "shortcuts")
+				{
+					if (const auto* values = config.GetSectionValues(sec))
+					{
+						for (const auto& kv : *values)
+						{
+							if (kv.first == "global_hotkeys")
+							{
+								if (!RendererProfileConfig::IsBoolean(kv.second))
+								{
+									addIssue(sec, kv.first, "must be true or false; got '" + kv.second + "'", false);
+									continue;
+								}
+								keepKey(sec, kv.first, kv.second);
+							}
+							else if (kv.first == "global_actions")
+							{
+								std::string unknown;
+								if (!ShortcutGlobalActionsValid(kv.second, unknown))
+								{
+									addIssue(sec, kv.first, "'" + unknown + "' is not a shortcut action", false);
+									continue;
+								}
+								keepKey(sec, kv.first, kv.second);
+							}
+							else if (IsVpvShortcutChordKey(kv.first))
+							{
+								const std::string trimmed = ConfigFile::Trim(kv.second);
+								std::string canonical;
+								if (!trimmed.empty() && !RendererProfileConfig::CanonicalizeKeyChord(trimmed, canonical))
+								{
+									addIssue(sec, kv.first, "invalid shortcut '" + kv.second + "'", false);
+									continue;
+								}
+								keepKey(sec, kv.first, kv.second);
+							}
+							else
+							{
+								addIssue(sec, kv.first, "unknown VP-V key '" + kv.first + "' (ignored)", true);
+							}
+						}
+					}
+					continue;
+				}
+				if (sec == "general" || sec == "command_line")
+				{
+					std::vector<ConfigSchema::KeyRule> rules = MainConfigSchema::SchemaHooks::VpRules("general");
+					ConfigSchema::KeyRule recoveryRule;
+					recoveryRule.key = "bounded_invalid_capture_recovery";
+					recoveryRule.validator = [](const std::string& value) {
+						return RendererProfileConfig::IsBoolean(value);
+					};
+					recoveryRule.expected = "true or false";
+					rules.push_back(std::move(recoveryRule));
+					cleanWithRules(sec, rules);
+					continue;
+				}
+				if (sec == "decklink")
+				{
+					std::vector<ConfigSchema::KeyRule> rules = {
+						{
+							"ycbcr_12bit_capture",
+							[](const std::string& value)
+							{
+								const std::string norm = ConfigFile::NormalizeName(value);
+								return norm == "auto" || norm == "v210" || norm == "rgb12" || norm == "off";
+							},
+							"one of: auto, rgb12, v210, off"
+						}
+					};
+					rules.push_back(ConfigSchema::Choice("rgb_8bit_packing", { "AUTO", "ARGB", "BGRA" }));
+					rules.push_back(ConfigSchema::Choice("rgb_10bit_packing", { "AUTO", "R210", "R10B", "R10L" }));
+					rules.push_back(ConfigSchema::Choice("rgb_12bit_packing", { "AUTO", "R12B", "R12L" }));
+					cleanWithRules(sec, rules);
+					continue;
+				}
+				if (sec == "directshow.conversion")
+				{
+					const std::vector<ConfigSchema::KeyRule> rules = {
+						ConfigSchema::Choice("conversion_method", { "auto", "simd", "optimized", "standard" }),
+						ConfigSchema::Integer("min_core_count", 1, INT_MAX),
+						ConfigSchema::Integer("max_core_count", 1, INT_MAX),
+						ConfigSchema::Choice("chroma_downsampling", { "AVERAGE", "LEGACY", "ADVANCED" })
+					};
+					cleanWithRules(sec, rules);
+					continue;
+				}
+				if (sec == "directshow.ppm")
+				{
+					const std::vector<ConfigSchema::KeyRule> rules = {
+						{
+							"ppm",
+							[](const std::string& value)
+							{
+								const std::string normalized = ConfigFile::NormalizeName(value);
+								if (normalized == "auto") return true;
+								try
+								{
+									const std::string trimmed = ConfigFile::Trim(value);
+									size_t consumed = 0;
+									const long long parsed = std::stoll(trimmed, &consumed);
+									return consumed == trimmed.size() &&
+										parsed >= -1000000 && parsed <= 1000000;
+								}
+								catch (const std::exception&) { return false; }
+							},
+							"AUTO or an integer from -1000000 to 1000000"
+						}
+					};
+					cleanWithRules(sec, rules);
+					continue;
+				}
+				if (sec == "shader.standard" || sec.rfind("shader.standard.", 0) == 0)
+				{
+					const auto* values = config.GetSectionValues(sec);
+					const bool hasBillShaderKeys = values &&
+						(values->find("shader_type") != values->end() ||
+						 values->find("glsl_file") != values->end() ||
+						 values->find("hlsl_file") != values->end() ||
+						 values->find("type") != values->end());
+					if (hasBillShaderKeys)
+					{
+						std::ostringstream secBuf;
+						secBuf << "[" << sec << "]\n";
+						if (values)
+						{
+							for (const auto& kv : *values)
+								secBuf << kv.first << ": " << kv.second << "\n";
+						}
+						ConfigFile oneShader;
+						std::string shaderErr;
+						if (StageConfigFromBytes(secBuf.str(), config.GetLoadedPath(), oneShader, shaderErr) &&
+							ShaderConfigValidation::Validate(oneShader, shaderErr))
+						{
+							if (values)
+								for (const auto& kv : *values)
+									keepKey(sec, kv.first, kv.second);
+						}
+						else
+						{
+							addIssue(sec, "", shaderErr.empty() ? "invalid shader section (skipped)" : shaderErr, false);
+						}
+					}
+					else
+					{
+						if (!siblingBillChecked)
+						{
+							siblingBillChecked = true;
+							siblingBillLoaded = LoadSiblingBillConfig(config, std::wstring(), siblingBillConfig);
+						}
+						bool shaderTypeBad = false;
+						if (siblingBillLoaded && siblingBillConfig.HasSection(sec))
+						{
+							std::string billType;
+							if (siblingBillConfig.TryGetString(sec, "shader_type", billType) &&
+								ConfigFile::NormalizeName(billType) != "custom")
+							{
+								addIssue(sec, "", "sidecar param_* overrides require shader_type=custom in VideoProcessor.cfg (section skipped)", false);
+								shaderTypeBad = true;
+							}
+						}
+						if (!shaderTypeBad && values)
+						{
+							for (const auto& kv : *values)
+							{
+								if (kv.first.compare(0, 6, "param_") != 0)
+								{
+									addIssue(sec, kv.first, "sidecar shader override allows only param_* keys (ignored)", true);
+									continue;
+								}
+								const std::string paramName = kv.first.substr(6);
+								if (!IsShaderParamIdentValid(paramName))
+								{
+									addIssue(sec, kv.first, "invalid shader parameter name '" + paramName + "'", false);
+									continue;
+								}
+								if (!IsShaderParamValueValid(paramName, kv.second))
+								{
+									addIssue(sec, kv.first, "parameter '" + paramName + "' must be a finite number, got '" + kv.second + "'", false);
+									continue;
+								}
+								keepKey(sec, kv.first, kv.second);
+							}
+						}
+					}
+					continue;
+				}
+				if (sec == "logging")
+				{
+					cleanWithRules(sec, MainConfigSchema::SchemaHooks::VpRules("logging"));
+					continue;
+				}
+				if (sec == "queue" || sec.rfind("queue.", 0) == 0 || sec.rfind("profiles.queue.", 0) == 0)
+				{
+					const bool allowWhen = sec.rfind("queue.", 0) == 0 || sec.rfind("profiles.queue.", 0) == 0;
+					std::vector<ConfigSchema::KeyRule> rules = MainConfigSchema::SchemaHooks::VpRules("queue");
+					ConfigSchema::KeyRule lookaheadRule;
+					lookaheadRule.key = "active_picture_lookahead_frames";
+					lookaheadRule.validator = [](const std::string& value) {
+						if (TrimAndAsciiLower(value) == "auto")
+							return true;
+						int parsed = 0;
+						return RendererProfileConfig::ParseInteger(value, -1, 8, parsed);
+					};
+					lookaheadRule.expected = "auto, -1, or an integer from 0 to 8";
+					rules.push_back(std::move(lookaheadRule));
+					bool badWhen = false;
+					if (const auto* values = config.GetSectionValues(sec))
+					{
+						for (const auto& kv : *values)
+						{
+							if (allowWhen && kv.first == "when")
+							{
+								std::string exprError;
+								if (!Vpv::RuleExpression::Validate(kv.second, exprError, true))
+								{
+									addIssue(sec, "when", "invalid when: " + exprError + " (profile skipped)", false);
+									badWhen = true;
+									break;
+								}
+								keepKey(sec, kv.first, kv.second);
+								continue;
+							}
+							const auto rule = std::find_if(rules.begin(), rules.end(),
+								[&kv](const ConfigSchema::KeyRule& candidate) { return candidate.key == kv.first; });
+							if (rule == rules.end())
+							{
+								addIssue(sec, kv.first, "unknown key '" + kv.first + "' (ignored)", true);
+								continue;
+							}
+							if (rule->validator && !rule->validator(kv.second))
+							{
+								addIssue(sec, kv.first, "must be " + rule->expected + "; got '" + kv.second + "'", false);
+								continue;
+							}
+							keepKey(sec, kv.first, kv.second);
+						}
+					}
+					if (badWhen)
+						dropSection(sec);
+					continue;
+				}
+				std::string group;
+				if (IsVpvRendererProfileSection(sec, group))
+				{
+					if (rawDisk.available &&
+						(sec == "vprenderer" || sec.rfind("vprenderer.", 0) == 0) &&
+						rawDisk.sections.count(sec) == 0)
+					{
+						continue;
+					}
+					const bool allowChromaDither = group.empty() || group == "scaling";
+					const bool filterSynthetic = rawDisk.available &&
+						(sec == "vprenderer" || sec.rfind("vprenderer.", 0) == 0);
+					bool badWhen = false;
+					std::set<std::string> badKeysInSec;
+
+					auto checkRendererEntry = [&](const std::string& k, const std::string& v) {
+						if (badWhen)
+							return;
+						if (k == "when")
+						{
+							std::string exprError;
+							if (!Vpv::RuleExpression::Validate(v, exprError, true))
+							{
+								addIssue(sec, k, "invalid when: " + exprError + " (profile skipped)", false);
+								badWhen = true;
+								return;
+							}
+							keepKey(sec, k, v);
+							return;
+						}
+						std::string keyErr;
+						std::vector<std::string> keyWarn;
+						if (!ValidateVpvRendererKey(sec, group, allowChromaDither, k, v, &keyWarn, keyErr))
+						{
+							addIssue(sec, k, keyErr, false);
+							badKeysInSec.insert(k);
+							return;
+						}
+						if (!keyWarn.empty())
+						{
+							addIssue(sec, k, "unknown VP-V key '" + k + "' (ignored)", true);
+							badKeysInSec.insert(k);
+							return;
+						}
+						if (badKeysInSec.count(k) == 0)
+							keepKey(sec, k, v);
+					};
+
+					if (filterSynthetic)
+					{
+						const auto rawSecIt = rawDisk.entries.find(sec);
+						if (rawSecIt != rawDisk.entries.end())
+						{
+							for (const auto& rawKv : rawSecIt->second)
+								checkRendererEntry(rawKv.first, rawKv.second);
+						}
+					}
+					else if (const auto* values = config.GetSectionValues(sec))
+					{
+						for (const auto& kv : *values)
+							checkRendererEntry(kv.first, kv.second);
+					}
+					if (badWhen)
+					{
+						dropSection(sec);
+					}
+					else if (!badKeysInSec.empty())
+					{
+						const auto keptIt = keptSections.find(sec);
+						if (keptIt != keptSections.end())
+						{
+							for (const std::string& badKey : badKeysInSec)
+								keptIt->second.erase(badKey);
+						}
+					}
+					continue;
+				}
+				addIssue(sec, "", "unknown VP-V section [" + sec + "] (ignored)", true);
+			}
+
+			// Paired / cross-key group checks: drop the WHOLE violating group to defaults and name it.
+			{
+				const auto ambIt = keptSections.find("ambient");
+				if (ambIt != keptSections.end())
+				{
+					const auto modeIt = ambIt->second.find("mode");
+					const auto ambPortIt = ambIt->second.find("port");
+					if (modeIt != ambIt->second.end() && ConfigFile::NormalizeName(modeIt->second) == "sensor" &&
+						ambPortIt != ambIt->second.end())
+					{
+						const std::string projSec = LedDrive::ResolveProjectorSection(config);
+						const auto projIt = keptSections.find(projSec);
+						if (projIt != keptSections.end())
+						{
+							const auto projPortIt = projIt->second.find("port");
+							if (projPortIt != projIt->second.end() &&
+								ConfigFile::NormalizeName(ambPortIt->second) == ConfigFile::NormalizeName(projPortIt->second))
+							{
+								addIssue("ambient", "",
+									"ambient.port " + ConfigFile::Trim(ambPortIt->second) +
+									" is the projector's RS-232 port; dropped ambient sensor port group to defaults",
+									false);
+								ambIt->second.erase("mode");
+								ambIt->second.erase("port");
+								ambIt->second.erase("baud");
+							}
+						}
+					}
+				}
+			}
+
+			for (const std::string& sec : keptOrder)
+			{
+				if (!LedDrive::IsLedDriveSection(sec))
+					continue;
+				auto it = keptSections.find(sec);
+				if (it == keptSections.end())
+					continue;
+				auto& kv = it->second;
+				auto getInt = [&](const char* key, int lo, int hi, int& dst) -> bool {
+					const auto found = kv.find(key);
+					return found != kv.end() && ParseCleanStrictInt(found->second, lo, hi, dst);
+				};
+				auto getNum = [&](const char* key, double& dst) -> bool {
+					const auto found = kv.find(key);
+					return found != kv.end() && ParseCleanStrictDouble(found->second, dst);
+				};
+
+				int ceiling = 255, floor = 100, floorBlack = 60, floorReactive = 100;
+				getInt("led_ceiling", 1, 255, ceiling);
+				getInt("led_floor", 0, 255, floor);
+				getInt("led_floor_black", 0, 255, floorBlack);
+				const bool hasReactive = getInt("led_floor_reactive", 0, 255, floorReactive);
+				if (floor > ceiling || floorBlack > floor)
+				{
+					addIssue(sec, "", "needs led_floor_black <= led_floor <= led_ceiling (dropped floor/ceiling group to defaults)", false);
+					kv.erase("led_ceiling");
+					kv.erase("led_floor");
+					kv.erase("led_floor_black");
+					kv.erase("led_floor_reactive");
+				}
+				else if (hasReactive && floorReactive > ceiling)
+				{
+					addIssue(sec, "", "needs led_floor_reactive <= led_ceiling (dropped led_floor_reactive and led_ceiling to defaults)", false);
+					kv.erase("led_ceiling");
+					kv.erase("led_floor_reactive");
+				}
+
+				double recMin = 20.0, recMax = 400.0;
+				const bool hasRecMin = getNum("recovery_rate_min", recMin);
+				const bool hasRecMax = getNum("recovery_rate_max", recMax);
+				if ((hasRecMin || hasRecMax) && recMin > recMax)
+				{
+					addIssue(sec, "", "needs recovery_rate_min <= recovery_rate_max (dropped recovery_rate group to defaults)", false);
+					kv.erase("recovery_rate_min");
+					kv.erase("recovery_rate_max");
+				}
+
+				double ansiLo = 0.01, ansiHi = 0.10;
+				const bool hasAnsiLo = getNum("shadow_lift_ansi_ramp_lo", ansiLo);
+				const bool hasAnsiHi = getNum("shadow_lift_ansi_ramp_hi", ansiHi);
+				if ((hasAnsiLo || hasAnsiHi) && ansiLo >= ansiHi)
+				{
+					addIssue(sec, "", "needs shadow_lift_ansi_ramp_lo < shadow_lift_ansi_ramp_hi (dropped shadow_lift_ansi_ramp group to defaults)", false);
+					kv.erase("shadow_lift_ansi_ramp_lo");
+					kv.erase("shadow_lift_ansi_ramp_hi");
+				}
+
+				double areaSmall = 0.005, areaLarge = 0.05;
+				getNum("highlight_area_small", areaSmall);
+				getNum("highlight_area_large", areaLarge);
+				if (areaSmall >= areaLarge)
+				{
+					addIssue(sec, "", "needs highlight_area_small < highlight_area_large (dropped highlight_area group to defaults)", false);
+					kv.erase("highlight_area_small");
+					kv.erase("highlight_area_large");
+				}
+
+				int customStart = 40, customFloor = 0;
+				getInt("ftb_custom_start", 1, 40, customStart);
+				getInt("ftb_custom_floor", 0, 39, customFloor);
+				if (customFloor >= customStart)
+				{
+					addIssue(sec, "", "needs ftb_custom_floor < ftb_custom_start (dropped ftb_custom group to defaults)", false);
+					kv.erase("ftb_custom_floor");
+					kv.erase("ftb_custom_start");
+				}
+			}
+
+			std::string stageErr;
+			if (!StageConfigFromBytes(SerializeKeptSections(keptOrder, keptSections), config.GetLoadedPath(), cleanedOut, stageErr))
+			{
+				addIssue("", "", stageErr, false);
+				return false;
+			}
+
+			bool droppedRates = false;
+			for (const std::string& sec : keptOrder)
+			{
+				if (!LedDrive::IsLedDriveSection(sec))
+					continue;
+				auto it = keptSections.find(sec);
+				if (it == keptSections.end())
+					continue;
+				auto& kv = it->second;
+				bool namesRates = false;
+				for (const char* key : { "rate_preset", "rate_min_up", "rate_max_up", "rate_min_down", "rate_max_down" })
+					namesRates = namesRates || kv.count(key) != 0;
+				if (!namesRates)
+					continue;
+				LedDrive::LedDriveConfig speeds;
+				LedDrive::ApplyLedDriveSection(cleanedOut, sec, speeds);
+				const std::string rateErr = LedDrive::RateOrderError(speeds);
+				if (!rateErr.empty())
+				{
+					addIssue(sec, "", rateErr + " (dropped rate group to defaults)", false);
+					for (const char* key : { "rate_preset", "rate_min_up", "rate_max_up", "rate_min_down", "rate_max_down", "rate_up", "rate_down" })
+						kv.erase(key);
+					droppedRates = true;
+				}
+			}
+			if (droppedRates)
+			{
+				if (!StageConfigFromBytes(SerializeKeptSections(keptOrder, keptSections), config.GetLoadedPath(), cleanedOut, stageErr))
+				{
+					addIssue("", "", stageErr, false);
+					return false;
+				}
+			}
+
+			for (const RuntimeConfigIssue& issue : issuesOut)
+			{
+				if (!issue.isWarningOnly)
+					return false;
+			}
+			return true;
+		}
+
 		bool ValidateVpvConfigForRuntime(
 			const ConfigFile& config,
 			std::string& error,
 			std::vector<std::string>& unknownKeyWarnings)
 		{
+			error.clear();
 			unknownKeyWarnings.clear();
-			return ValidateVpvConfigForPathsImpl(config, std::wstring(), std::wstring(), error, &unknownKeyWarnings);
+			ConfigFile cleaned;
+			std::vector<RuntimeConfigIssue> issues;
+			const bool ok = ValidateAndCleanVpvConfigForRuntime(config, cleaned, issues);
+			for (const RuntimeConfigIssue& issue : issues)
+			{
+				std::string msg;
+				if (!issue.section.empty())
+					msg += "[" + issue.section + "] ";
+				if (!issue.key.empty())
+					msg += issue.key + ": ";
+				msg += issue.reason;
+				if (issue.isWarningOnly)
+					unknownKeyWarnings.push_back(msg);
+				else if (error.empty())
+					error = msg;
+			}
+			return ok;
 		}
 	}
 
@@ -2188,6 +3097,9 @@ namespace Vpv
 				int specificity = -1;
 				MatchedSection section;
 			};
+			// F15: preserve unmatched base ("default") sections separately so a more-specific
+			// matched profile never drops [vprenderer.Default] / [vprenderer.<group>.Default].
+			std::map<std::string, BestMatch> baseByGroup;
 			std::map<std::string, BestMatch> bestByGroup;
 
 			const std::vector<std::string> sections = vpvConfig.GetSectionNames();
@@ -2206,7 +3118,14 @@ namespace Vpv
 				{
 					if (name != "default" || hasWhen)
 						continue;
-					specificity = -1;
+					BestMatch& base = baseByGroup[group];
+					base.matched = true;
+					base.specificity = -1;
+					base.section.group = group;
+					base.section.name = name;
+					base.section.section = ConfigFile::NormalizeName(sections[i]);
+					base.section.contentGated = false;
+					continue;
 				}
 				else
 				{
@@ -2241,9 +3160,16 @@ namespace Vpv
 			static const char* const kGroupOrder[] = { "display", "input", "scaling", "motion", "viewport" };
 			for (size_t i = 0; i < 5; ++i)
 			{
+				const auto baseIt = baseByGroup.find(kGroupOrder[i]);
+				if (baseIt != baseByGroup.end() && baseIt->second.matched)
+					outMatched.push_back(baseIt->second.section);
 				const auto it = bestByGroup.find(kGroupOrder[i]);
-				if (it != bestByGroup.end() && it->second.matched)
+				if (it != bestByGroup.end() && it->second.matched &&
+					(baseIt == baseByGroup.end() || !baseIt->second.matched ||
+					 it->second.section.section != baseIt->second.section.section))
+				{
 					outMatched.push_back(it->second.section);
+				}
 			}
 			return !outMatched.empty();
 		}

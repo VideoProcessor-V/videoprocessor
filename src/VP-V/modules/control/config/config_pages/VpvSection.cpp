@@ -2461,6 +2461,8 @@ namespace Vpv
 		}
 
 		void SetGreyReason(QWidget* w, const QString& reason);   // defined below
+		void ApplyF106OverrideNotices(const std::shared_ptr<State>& state, bool vpvOn,
+			const WidgetNameIndex* upstreamIdx, const WidgetNameIndex* rootIdx);   // defined below
 
 		// Camera K3 (docs 61 section 3.1): everyday preview toggle on Motion > Main (default off).
 		// All 18 developer diagnostic switches live in Developer > Pipeline & Diagnostics (MakeCameraDebugCard)
@@ -2833,6 +2835,7 @@ namespace Vpv
 						lutStage->setEnabled(!original);
 						SetGreyReason(lutStage, origReason);
 					}
+					ApplyF106OverrideNotices(state, !original, &state->upstreamIndex, nullptr);
 				});
 			}
 			// Global Camera Model preview card on Motion > Main (18 debug switches live in Developer > Pipeline & Diagnostics).
@@ -3016,13 +3019,20 @@ namespace Vpv
 				state->host.setValue(section, QStringLiteral("resync_event"), resync->itemData(i).toString());
 			});
 
-			// CT-30: Zone-locked reorderable module order list backed by PipelineSlots::Registry::SetOrderByNames.
+			// CT-30: Zone-locked reorderable module order list backed by PipelineSlots::Registry::SetOrderByNames,
+			// with a hidden bound QLineEdit synced bidirectionally (same pattern as CT-17 motion_engine) so schema
+			// scanners and programmatic QLineEdit callers see exactly one value control named expert.pipeline_order.
 			auto* orderContainer = new QWidget;
 			auto* orderRow = new QHBoxLayout(orderContainer);
 			orderRow->setContentsMargins(0, 0, 0, 0);
 			orderRow->setSpacing(6);
+			auto* order = new QLineEdit(orderContainer);
+			order->setObjectName(ObjectName(QStringLiteral("expert.pipeline_order")));
+			order->setVisible(false);
+			order->setToolTip(QStringLiteral("Key pipeline_order: the slots to move, in their new order (comma separated). "
+				"Each slot stays in its zone; the check below uses the renderer's own rules."));
 			auto* orderList = new QListWidget;
-			orderList->setObjectName(ObjectName(QStringLiteral("expert.pipeline_order")));
+			orderList->setObjectName(ObjectName(QStringLiteral("expert.pipeline_order.list")));
 			orderList->setSelectionMode(QAbstractItemView::SingleSelection);
 			orderList->setMaximumHeight(200);
 			orderList->setToolTip(QStringLiteral("Key pipeline_order: reorder movable slots within their zone. "
@@ -3141,7 +3151,7 @@ namespace Vpv
 				}
 				orderReset->setEnabled(!original && !buildOrderSetting(full).isEmpty());
 			};
-			const auto moveOrderItem = [state, orderList, orderStatus, section, readOrderIds, buildOrderSetting,
+			const auto moveOrderItem = [state, order, orderList, orderStatus, section, readOrderIds, buildOrderSetting,
 				populateOrderList, updateOrderButtons](int delta)
 			{
 				if (!state->host.setValue || state->refreshing) return;
@@ -3178,11 +3188,36 @@ namespace Vpv
 					orderStatus->setText(QStringLiteral("Not saved: ") + QString::fromStdString(reason) + QLatin1Char('.'));
 					return;
 				}
+				{
+					const QSignalBlocker blocker(order);
+					order->setText(setting);
+				}
 				populateOrderList(check.CurrentOrder(), static_cast<int>(idA));
 				orderStatus->setText(setting.isEmpty() ? QStringLiteral("The designed order.") : QStringLiteral("Accepted."));
 				state->host.setValue(section, QStringLiteral("pipeline_order"), setting);
 				updateOrderButtons(!state->vpvOn);
 			};
+			QObject::connect(order, &QLineEdit::editingFinished, order,
+				[state, order, orderList, orderStatus, section, populateOrderList, updateOrderButtons]()
+			{
+				if (!state->host.setValue || state->refreshing) return;
+				const QString normalized = order->text().trimmed().toLower();
+				const std::string text = normalized.toStdString();
+				PipelineSlots::Registry check;
+				std::string reason;
+				if (!check.SetOrderByNames(text, &reason))
+				{
+					orderStatus->setText(QStringLiteral("Not saved: ") + QString::fromStdString(reason) + QLatin1Char('.'));
+					return;
+				}
+				int selectedId = -1;
+				if (auto* cur = orderList->currentItem())
+					selectedId = cur->data(Qt::UserRole).toInt();
+				populateOrderList(check.CurrentOrder(), selectedId);
+				orderStatus->setText(text.empty() ? QStringLiteral("The designed order.") : QStringLiteral("Accepted."));
+				state->host.setValue(section, QStringLiteral("pipeline_order"), normalized);
+				updateOrderButtons(!state->vpvOn);
+			});
 			QObject::connect(orderList, &QListWidget::currentRowChanged, orderList, [state, updateOrderButtons](int)
 			{
 				updateOrderButtons(!state->vpvOn);
@@ -3190,9 +3225,13 @@ namespace Vpv
 			QObject::connect(orderUp, &QPushButton::clicked, orderUp, [moveOrderItem]() { moveOrderItem(-1); });
 			QObject::connect(orderDown, &QPushButton::clicked, orderDown, [moveOrderItem]() { moveOrderItem(1); });
 			QObject::connect(orderReset, &QPushButton::clicked, orderReset,
-				[state, orderStatus, section, populateOrderList, updateOrderButtons]()
+				[state, order, orderStatus, section, populateOrderList, updateOrderButtons]()
 			{
 				if (!state->host.setValue || state->refreshing) return;
+				{
+					const QSignalBlocker blocker(order);
+					order->clear();
+				}
 				populateOrderList(PipelineSlots::DefaultOrder());
 				orderStatus->setText(QStringLiteral("The designed order."));
 				state->host.setValue(section, QStringLiteral("pipeline_order"), QString());
@@ -3287,7 +3326,7 @@ namespace Vpv
 				state->RefreshAll();
 			});
 
-			state->refreshers.push_back([entranceOnce, merged, drain, resync, hdrInference, orderList, orderUp, orderDown, orderReset, orderStatus,
+			state->refreshers.push_back([entranceOnce, merged, drain, resync, hdrInference, order, orderList, orderUp, orderDown, orderReset, orderStatus,
 				populateOrderList, readOrderIds, updateOrderButtons, slotsOff,
 				analysisLane, cameraLink, cameraAheadFit, faceDetect, section, skelSection, camSection](const std::shared_ptr<State>& state)
 			{
@@ -3357,6 +3396,11 @@ namespace Vpv
 				}
 				{
 					const QString orderText = get("pipeline_order").trimmed().toLower();
+					if (!order->hasFocus())
+					{
+						const QSignalBlocker blocker(order);
+						order->setText(orderText);
+					}
 					PipelineSlots::Registry reg;
 					std::string reason;
 					const bool ok = reg.SetOrderByNames(orderText.toStdString(), &reason);
@@ -3378,7 +3422,9 @@ namespace Vpv
 						orderStatus->setText(QStringLiteral("The designed order."));
 					else
 						orderStatus->setText(QStringLiteral("Accepted."));
+					order->setEnabled(!original);
 					orderList->setEnabled(!original);
+					SetGreyReason(order, origTip);
 					SetGreyReason(orderList, origTip);
 					SetGreyReason(orderUp, origTip);
 					SetGreyReason(orderDown, origTip);
@@ -3773,14 +3819,124 @@ namespace Vpv
 					}
 				group->setVisible(any);
 			}
-			// Batch B (c): Bill's motion_engine row is the choice of motion source (VP's vectors or libplacebo smooth motion), so its
-			// label says so; label text only, no Bill line changes (his "Motion handling" label stays in his file).
+			// Batch B (c) / CT-17: Bill's motion_engine combo is wrapped inside motion_engine.buttons (QHBoxLayout),
+			// so walk up to the row widget held directly by the QFormLayout before looking up its label.
 			for (const auto& [root, idx] : targets)
 				for (QWidget* field : RowFields(root, QStringLiteral("motion_engine"), idx))
-					if (field->parentWidget())
-						if (auto* form = qobject_cast<QFormLayout*>(field->parentWidget()->layout()))
-							if (auto* label = qobject_cast<QLabel*>(form->labelForField(field)))
+				{
+					QWidget* rowWidget = field;
+					while (rowWidget && rowWidget->parentWidget())
+					{
+						if (auto* form = qobject_cast<QFormLayout*>(rowWidget->parentWidget()->layout()))
+						{
+							if (auto* label = qobject_cast<QLabel*>(form->labelForField(rowWidget)))
 								label->setText(QStringLiteral("Motion source (VP or smooth motion)"));
+							break;
+						}
+						rowWidget = rowWidget->parentWidget();
+					}
+				}
+		}
+
+		// F106 (Owner 12-05): reflect VP-V's runtime override of Bill's explicit lanczos -> auto and
+		// white_noise -> blue_noise in tooltips and card notices, both when vpv.cfg exists and when it
+		// does not yet exist. Never mutates Bill's combo selection/items/placeholder or clobbers an
+		// explicit vpv.cfg choice; never alters vpv.output.dither.note ("legacy method" text preserved).
+		void ApplyF106OverrideNotices(const std::shared_ptr<State>& state, bool vpvOn,
+			const WidgetNameIndex* upstreamIdx, const WidgetNameIndex* rootIdx)
+		{
+			if (!state) return;
+			auto findCombo = [&](QWidget* root, const WidgetNameIndex* idx, const QString& name) -> QComboBox*
+			{
+				if (!root) return nullptr;
+				if (idx && !idx->Empty())
+					if (auto* c = idx->FindFirst<QComboBox>(root, name)) return c;
+				return root->findChild<QComboBox*>(name);
+			};
+			auto setTipNote = [](QWidget* w, bool active, const QString& note)
+			{
+				if (!w) return;
+				const bool wasActive = w->property("vpvF106Active").toBool();
+				if (!wasActive)
+				{
+					w->setProperty("vpvF106BaseTip", w->toolTip());
+				}
+				else if (!w->toolTip().contains(note))
+				{
+					w->setProperty("vpvF106BaseTip", w->toolTip());
+				}
+				if (active)
+				{
+					const QString base = w->property("vpvF106BaseTip").toString();
+					w->setToolTip(base.isEmpty() ? note : base + QStringLiteral("\n\n") + note);
+					w->setProperty("vpvF106Active", true);
+				}
+				else if (wasActive)
+				{
+					w->setToolTip(w->property("vpvF106BaseTip").toString());
+					w->setProperty("vpvF106Active", false);
+				}
+			};
+			auto setNoticeLabel = [](QComboBox* vpvCombo, const QString& objName, bool active, const QString& text)
+			{
+				if (!vpvCombo) return;
+				QWidget* host = vpvCombo->parentWidget();
+				QFormLayout* form = host ? qobject_cast<QFormLayout*>(host->layout()) : nullptr;
+				if (!form && host && host->parentWidget())
+				{
+					host = host->parentWidget();
+					form = qobject_cast<QFormLayout*>(host->layout());
+				}
+				if (!host || !form) return;
+				QLabel* notice = host->findChild<QLabel*>(objName);
+				if (!notice)
+				{
+					if (!active) return;
+					notice = new QLabel(text, host);
+					notice->setObjectName(objName);
+					notice->setWordWrap(true);
+					form->addRow(notice);
+				}
+				notice->setText(text);
+				notice->setVisible(active);
+			};
+			const struct {
+				const char* billName;
+				const char* vpvName;
+				const char* billVal;
+				const char* noticeName;
+				const char* note;
+			} kRules[] = {
+				{
+					"config.vprenderer.scaling.chroma_upscaler",
+					"config.vprenderer.scaling.chroma_upscaler.vpv",
+					"lanczos",
+					"vpv.scaling.chroma.f106_notice",
+					"VP-V override (F106): on the VP-V pathway, Bill's 'lanczos' chroma upscaler is overridden to 'auto' unless set explicitly in vpv.cfg (applies with or without vpv.cfg)."
+				},
+				{
+					"config.vprenderer.scaling.dithering",
+					"config.vprenderer.scaling.dithering.vpv",
+					"white_noise",
+					"vpv.output.dither.f106_notice",
+					"VP-V override (F106): on the VP-V pathway, Bill's 'white_noise' dithering is overridden to 'blue_noise' unless set explicitly in vpv.cfg (applies with or without vpv.cfg)."
+				}
+			};
+			for (const auto& rule : kRules)
+			{
+				const QString billName = QString::fromLatin1(rule.billName);
+				const QString vpvName = QString::fromLatin1(rule.vpvName);
+				QComboBox* billCombo = findCombo(state->host.upstreamRoot, upstreamIdx, billName);
+				QComboBox* vpvCombo = findCombo(state->root, rootIdx, vpvName);
+				if (!vpvCombo)
+					vpvCombo = findCombo(state->host.upstreamRoot, upstreamIdx, vpvName);
+				const QString billCurrent = billCombo ? billCombo->currentData().toString().trimmed().toLower() : QString();
+				const bool vpvExplicit = vpvCombo && !vpvCombo->currentData().toString().trimmed().isEmpty();
+				const bool active = vpvOn && billCurrent == QString::fromLatin1(rule.billVal) && !vpvExplicit;
+				const QString note = QString::fromLatin1(rule.note);
+				setTipNote(billCombo, active, note);
+				setNoticeLabel(vpvCombo, QString::fromLatin1(rule.noticeName), active, note);
+			}
 		}
 
 		// The Rendering page after the moves: Bill's sections stay as his themed cards; every other
@@ -4910,6 +5066,7 @@ namespace Vpv
 						if (tab) tab->setEnabled(true);
 					if (contentPtr) contentPtr->setEnabled(true);
 					ApplyManagedRows(state, true, upIdx, rtIdx);
+					ApplyF106OverrideNotices(state, true, upIdx, rtIdx);
 					state->RefreshAll();
 				}
 				else
@@ -4924,6 +5081,7 @@ namespace Vpv
 						if (tab) tab->setEnabled(false);
 					if (contentPtr) contentPtr->setEnabled(false);
 					ApplyManagedRows(state, false, upIdx, rtIdx);
+					ApplyF106OverrideNotices(state, false, upIdx, rtIdx);
 				}
 			};
 		}

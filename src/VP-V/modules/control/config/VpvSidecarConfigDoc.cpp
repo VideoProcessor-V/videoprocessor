@@ -284,6 +284,8 @@ namespace Vpv
 				if (!values)
 					continue;
 				const bool sectionHasContent = sectionsWithVpvContent.find(normSection) != sectionsWithVpvContent.end();
+				if (!sectionHasContent)
+					continue;
 				for (std::map<std::string, std::string>::const_iterator it = values->begin();
 					it != values->end(); ++it)
 				{
@@ -327,7 +329,8 @@ namespace Vpv
 				{
 					const std::string normExistingKey = ConfigFile::NormalizeName(existing[j].first);
 					preExisting.insert(std::make_pair(normOutSec, normExistingKey));
-					if (normExistingKey != "when")
+					if (IsVpvOwnedKey(normOutSec, normExistingKey, existing[j].second) ||
+						(IsVpvSharedKey(normOutSec, normExistingKey) && normExistingKey != "when"))
 						sectionsWithVpvContent.insert(normOutSec);
 				}
 			}
@@ -364,6 +367,8 @@ namespace Vpv
 				const std::string& section = sections[s];
 				const std::string normSection = ConfigFile::NormalizeName(section);
 				const bool sectionHasContent = sectionsWithVpvContent.find(normSection) != sectionsWithVpvContent.end();
+				if (!sectionHasContent)
+					continue;
 				const std::vector<std::pair<std::string, std::string>> settings = SectionSettingsAllowingEquals(hostDoc, section);
 				for (size_t k = 0; k < settings.size(); ++k)
 				{

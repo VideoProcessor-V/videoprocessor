@@ -119,6 +119,7 @@ namespace Vpv
 			std::function<bool()> recreateSwapchain;
 			std::function<void()> ensureAutoLimitedFallback;
 			std::function<void(const char*, const std::string&)> engageFallback;
+			std::function<bool(RenderAhead::ChainDepth&)> queryLiveChainDepth;
 		};
 
 		void CheckRenderAheadChainDepthLocked(ChainDepthHost& h);

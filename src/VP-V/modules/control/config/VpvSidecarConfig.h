@@ -22,6 +22,7 @@ namespace ConfigEditorCore
 
 namespace Vpv
 {
+	namespace Schema { struct RuntimeConfigIssue; }
 	namespace SidecarConfig
 	{
 		static const char* const kFilename = "vpv.cfg";
@@ -70,8 +71,16 @@ namespace Vpv
 			const std::wstring& rawDiskWidePath,
 			const std::wstring& logicalTargetWidePath,
 			std::string& error);
-		// Runtime validation per Owner rule (2026-12-24): unknown keys are ignored and
-		// appended to unknownKeyWarnings; bad values and invalid sections are refused.
+		// Runtime validation per Owner rule (2026-12-24): validates in ONE pass, removes
+		// bad keys / violating groups / bad-`when` profiles / unknown sections from cleanedOut,
+		// warns on unknown/retired keys and unknown sections, and returns true iff zero
+		// non-warning errors occurred.
+		bool ValidateAndCleanVpvConfigForRuntime(
+			const ConfigFile& config,
+			ConfigFile& cleanedOut,
+			std::vector<Vpv::Schema::RuntimeConfigIssue>& issuesOut);
+		std::string FormatRuntimeConfigIssues(
+			const std::vector<Vpv::Schema::RuntimeConfigIssue>& issues);
 		bool ValidateVpvConfigForRuntime(
 			const ConfigFile& config,
 			std::string& error,

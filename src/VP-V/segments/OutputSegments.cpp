@@ -1494,19 +1494,27 @@ namespace OutputSegments
 		std::vector<const pl_hook*>& frameHooks,
 		pl_gpu gpu,
 		const pl_hook*& cachedHook,
+		pl_gpu& cachedGpu,
 		uint64_t& cachedWord,
 		bool& cachedValid,
 		uint64_t sourceSequence,
 		uint32_t outputIndex)
 	{
 		if (!VpFrameStamp::OutputStampEnabled() || !gpu)
+		{
+			if (cachedHook)
+				DestroyDebugOutputStampHook(cachedHook, cachedGpu, cachedWord, cachedValid);
 			return;
+		}
+		if (cachedHook && cachedGpu != gpu)
+			DestroyDebugOutputStampHook(cachedHook, cachedGpu, cachedWord, cachedValid);
 		const uint64_t word = VpFrameStamp::Word(
 			VpFrameStamp::kKindOutput, static_cast<int>(sourceSequence & 63u), outputIndex);
 		if (!cachedHook)
 		{
 			const std::string src = VpFrameStamp::BuildShaderText();
 			cachedHook = pl_mpv_user_shader_parse(gpu, src.data(), src.size());
+			cachedGpu = cachedHook ? gpu : nullptr;
 			cachedValid = false;
 			if (!cachedHook)
 			{
@@ -1523,7 +1531,7 @@ namespace OutputSegments
 				for (int i = 0; i < cachedHook->num_parameters; ++i)
 				{
 					const pl_hook_par& par = cachedHook->parameters[i];
-					if (!par.name || !par.data)
+					if (!par.name || !par.data || par.type != PL_VAR_UINT)
 						continue;
 					if (std::strcmp(par.name, "stamp_hi") == 0)
 					{
@@ -1541,7 +1549,7 @@ namespace OutputSegments
 			cachedValid = updatedHi && updatedLo;
 			if (!cachedValid)
 			{
-				DebugLog::Log("B13: debug output stamp shader missing dynamic stamp_hi/stamp_lo parameter");
+				DebugLog::Log("B13: debug output stamp shader missing dynamic PL_VAR_UINT stamp_hi/stamp_lo parameter");
 				return;
 			}
 		}
@@ -1566,6 +1574,7 @@ namespace OutputSegments
 
 	void DestroyDebugOutputStampHook(
 		const pl_hook*& cachedHook,
+		pl_gpu& cachedGpu,
 		uint64_t& cachedWord,
 		bool& cachedValid)
 	{
@@ -1574,6 +1583,7 @@ namespace OutputSegments
 			pl_mpv_user_shader_destroy(&cachedHook);
 			cachedHook = nullptr;
 		}
+		cachedGpu = nullptr;
 		cachedWord = 0;
 		cachedValid = false;
 	}

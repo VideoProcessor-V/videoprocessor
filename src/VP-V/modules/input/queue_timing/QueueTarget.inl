@@ -9,7 +9,15 @@
 size_t VpvHostAccess::RendererState::QueueTargetVp() const
 {
 	if (!m_useFrameQueue)
+	{
+		// F179: clear cached targets when the frame queue is disabled so stale values cannot linger.
+		if (const std::shared_ptr<ImplState> implHold = FindImplShared())
+		{
+			implHold->renderAheadPresenter.preCreditQueueTarget.store(0, std::memory_order_release);
+			implHold->renderAheadPresenter.activeQueueTarget.store(0, std::memory_order_release);
+		}
 		return 1;
+	}
 	const std::shared_ptr<ImplState> implHold = FindImplShared();
 	ImplState* const impl = implHold.get();
 	if (impl && impl->pipelineSlots.OriginalPathway())
@@ -31,12 +39,15 @@ size_t VpvHostAccess::RendererState::QueueTargetVp() const
 	context.cadenceScaledDepth =
 		context.hold.active ? 0 : LockedFilmQueueTarget(clampedConfigured);
 	// render_ahead_queue_credit and look-ahead floor (AlphaQueuePolicy::CombineQueueTarget).
+	// F179: compute and publish uncredited target before applying renderAheadCreditFrames so credit never oscillates 4->3->4.
+	context.lookaheadFloor = m_queueTargetFloor.load(std::memory_order_relaxed);
+	context.renderAheadCreditFrames = 0;
+	const size_t preCreditTarget = QueuePolicy().QueueTarget(context);
 	context.renderAheadCreditFrames = impl
 		? impl->renderAheadPresenter.creditFrames.load(std::memory_order_acquire)
 		: 0;
-	context.lookaheadFloor = m_queueTargetFloor.load(std::memory_order_relaxed);
 	const size_t activeTarget = QueuePolicy().QueueTarget(context);
-	// Publish analysis floor, capacity, and active target to RenderAhead::Presenter.
+	// Publish analysis floor, capacity, and pre-credit/active targets to RenderAhead::Presenter.
 	if (impl)
 	{
 		impl->renderAheadPresenter.analysisFloor.store(
@@ -44,6 +55,8 @@ size_t VpvHostAccess::RendererState::QueueTargetVp() const
 			std::memory_order_release);
 		impl->renderAheadPresenter.queueCapacity.store(
 			m_frameQueueMaxSize, std::memory_order_release);
+		impl->renderAheadPresenter.preCreditQueueTarget.store(
+			preCreditTarget, std::memory_order_release);
 		impl->renderAheadPresenter.activeQueueTarget.store(
 			activeTarget, std::memory_order_release);
 	}

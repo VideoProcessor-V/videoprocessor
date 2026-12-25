@@ -62,13 +62,20 @@ QPushButton* VpvConfigEditorAccess::AddLiveToggle(ConfigEditorWindow& win,
     auto& state = VpvEditorInternal::GetOrCreateState(win);
     state.liveToggles[list] = toggle;
     QPointer<ConfigEditorWindow> self(&win);
-    QObject::connect(toggle, &QPushButton::clicked, &win, [self, list, sectionPrefix]
+    QPointer<QListWidget> listPtr(list);
+    QObject::connect(list, &QObject::destroyed, &win, [self, list]()
     {
-        if (!self || !list) return;
+        if (self)
+            if (auto* st = VpvEditorInternal::FindState(*self))
+                st->liveToggles.erase(list);
+    });
+    QObject::connect(toggle, &QPushButton::clicked, &win, [self, listPtr, sectionPrefix]
+    {
+        if (!self || !listPtr) return;
         QString group, name, label;
         bool enabled = true;
         if (VpvConfigEditorAccess::LiveProfileCommand(*self, sectionPrefix,
-                list->currentItem(), group, name, enabled, label))
+                listPtr->currentItem(), group, name, enabled, label))
             self->runTargetCommand(group, name, enabled, false);
     });
     QObject::connect(list, &QListWidget::currentItemChanged, &win, [self]

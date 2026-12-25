@@ -140,6 +140,32 @@ namespace Calibration
 		return ConfigSchema::ValidateSection(config, CALIBRATION_SECTION, ConfigRules(), error);
 	}
 
+	bool ValidateConfigForRuntime(const ConfigFile& config, std::vector<std::string>& warnings, std::string& error)
+	{
+		error.clear();
+		const auto& rules = ConfigRules();
+		const auto* values = config.GetSectionValues(CALIBRATION_SECTION);
+		if (!values)
+			return true;
+		for (const auto& kv : *values)
+		{
+			const auto rule = std::find_if(rules.begin(), rules.end(),
+				[&kv](const ConfigSchema::KeyRule& candidate) { return candidate.key == kv.first; });
+			if (rule == rules.end())
+			{
+				warnings.push_back(std::string("[") + CALIBRATION_SECTION + "] unknown key '" + kv.first + "' (ignored)");
+				continue;
+			}
+			if (rule->validator && !rule->validator(kv.second))
+			{
+				error = std::string("[") + CALIBRATION_SECTION + "] key '" + kv.first +
+					"' must be " + rule->expected + "; got '" + kv.second + "'";
+				return false;
+			}
+		}
+		return true;
+	}
+
 	CalibrationSettings ReadSettings(const ConfigFile& config)
 	{
 		CalibrationSettings s;

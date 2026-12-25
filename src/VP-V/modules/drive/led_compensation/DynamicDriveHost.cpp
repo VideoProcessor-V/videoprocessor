@@ -7,6 +7,7 @@
 #include <VP-V/core/RunningPathway.h>
 #include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
+#include <VP-V/modules/control/config/VpvStartupSchema.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveHoldover.h>
@@ -68,6 +69,40 @@ namespace LedDrive
 					token += ch;
 			}
 			return !tokenDisables();
+		}
+
+		bool LoadAndCleanSidecarForDrive(
+			const ConfigFile& hostConfig,
+			ConfigFile& outVpvCfg,
+			std::string* errOut,
+			const char* callerTag)
+		{
+			bool usedLegacy = false;
+			std::string err;
+			ConfigFile rawCfg;
+			if (!Vpv::SidecarConfig::LoadEffective(hostConfig, rawCfg, &usedLegacy, &err))
+			{
+				if (errOut) *errOut = err;
+				return false;
+			}
+			if (!usedLegacy)
+			{
+				ConfigFile cleaned;
+				std::vector<Vpv::Schema::RuntimeConfigIssue> issues;
+				Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(rawCfg, cleaned, issues);
+				if (!issues.empty())
+				{
+					const std::string summary = Vpv::SidecarConfig::FormatRuntimeConfigIssues(issues);
+					DebugLog::Log("Dynamic Drive: vpv.cfg %s cleaned runtime issues: %s", callerTag, summary.c_str());
+				}
+				outVpvCfg = std::move(cleaned);
+			}
+			else
+			{
+				outVpvCfg = std::move(rawCfg);
+			}
+			if (errOut) errOut->clear();
+			return true;
 		}
 	}
 
@@ -437,8 +472,8 @@ namespace LedDrive
 			return;
 		ConfigFile effectiveCfg;
 		std::string sidecarErr;
-		const bool sidecarOk = Vpv::SidecarConfig::LoadEffective(
-			*snapshotConfiguration, effectiveCfg, nullptr, &sidecarErr);
+		const bool sidecarOk = LoadAndCleanSidecarForDrive(
+			*snapshotConfiguration, effectiveCfg, &sidecarErr, "ApplySnapshot");
 		// VP Renderer filter (2026-10-17): the LED hold-over is for file playback only.
 		holdoverMs = (sidecarOk && sourceKind == "file") ?
 			FileSource::ReadFileHostSettings(effectiveCfg).ledHoldoverMs : 0;
@@ -468,7 +503,7 @@ namespace LedDrive
 			if (pathwayCfg != nullptr)
 			{
 				ConfigFile effectivePathway;
-				if (Vpv::SidecarConfig::LoadEffective(*pathwayCfg, effectivePathway, nullptr, &pathwaySidecarErr))
+				if (LoadAndCleanSidecarForDrive(*pathwayCfg, effectivePathway, &pathwaySidecarErr, "ApplyAcceptedSnapshot"))
 				{
 					nextOriginal = OriginalPathwayForConfig(
 						[&effectivePathway](const char* section, const char* key, std::string& out)
@@ -682,8 +717,8 @@ namespace LedDrive
 	{
 		ConfigFile effectiveConfig;
 		std::string sidecarErr;
-		const bool sidecarOk = Vpv::SidecarConfig::LoadEffective(
-			hostConfig, effectiveConfig, nullptr, &sidecarErr);
+		const bool sidecarOk = LoadAndCleanSidecarForDrive(
+			hostConfig, effectiveConfig, &sidecarErr, "Update");
 
 		// Original == Bill: inert on pipeline_original_pathway: on — no [led_drive.*] parsing,
 		// no validation rejections/fallbacks, no gamma boost/shadow lift, stop any active LED module.

@@ -32,6 +32,8 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cwchar>
+#include <shellapi.h>
 
 // Defined in src/VP-V/core/AtomicFileFlush.cpp.
 bool TryFlushAtomicTempFileW(const std::wstring& path, unsigned long* win32ErrorOut = nullptr);
@@ -292,33 +294,135 @@ namespace Vpv
 			}
 		}
 
+	bool MatchCliConfigOptionW(const wchar_t* arg, const wchar_t* switchName, std::wstring& outInlineValue)
+	{
+		outInlineValue.clear();
+		if (!arg || !switchName)
+			return false;
+		const size_t nameLen = wcslen(switchName);
+		// Accept --<name>, /<name>, and inline =<val> or :<val> (for /<name>).
+		if (arg[0] == L'-' && arg[1] == L'-')
+		{
+			if (_wcsnicmp(arg + 2, switchName, nameLen) != 0)
+				return false;
+			const wchar_t next = arg[2 + nameLen];
+			if (next == L'\0')
+				return true;
+			if (next == L'=')
+			{
+				outInlineValue = arg + 2 + nameLen + 1;
+				return true;
+			}
+			return false;
+		}
+		if (arg[0] == L'/')
+		{
+			if (_wcsnicmp(arg + 1, switchName, nameLen) != 0)
+				return false;
+			const wchar_t next = arg[1 + nameLen];
+			if (next == L'\0')
+				return true;
+			if (next == L'=' || next == L':')
+			{
+				outInlineValue = arg + 1 + nameLen + 1;
+				return true;
+			}
+			return false;
+		}
+		return false;
+	}
+
+	std::wstring ResolveAbsolutePathW(const std::wstring& rawPath)
+	{
+		if (rawPath.empty())
+			return std::wstring();
+		const DWORD needed = GetFullPathNameW(rawPath.c_str(), 0, nullptr, nullptr);
+		if (needed == 0)
+			return rawPath;
+		std::wstring buf(static_cast<size_t>(needed), L'\0');
+		const DWORD written = GetFullPathNameW(rawPath.c_str(), needed, &buf[0], nullptr);
+		if (written == 0 || written >= needed)
+			return rawPath;
+		buf.resize(static_cast<size_t>(written));
+		return buf;
+	}
+
+	void CollectCliConfigPathsW(std::wstring& outMainPathW, std::wstring& outRendererPathW)
+	{
+		outMainPathW.clear();
+		outRendererPathW.clear();
+		int argc = 0;
+		LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+		if (!argv)
+			return;
+		for (int i = 1; i < argc; ++i)
+		{
+			std::wstring inlineVal;
+			if (MatchCliConfigOptionW(argv[i], L"config", inlineVal))
+			{
+				if (!inlineVal.empty())
+					outMainPathW = ResolveAbsolutePathW(inlineVal);
+				else if (i + 1 < argc)
+					outMainPathW = ResolveAbsolutePathW(argv[++i]);
+			}
+			else if (MatchCliConfigOptionW(argv[i], L"vr_config", inlineVal))
+			{
+				if (!inlineVal.empty())
+					outRendererPathW = ResolveAbsolutePathW(inlineVal);
+				else if (i + 1 < argc)
+					outRendererPathW = ResolveAbsolutePathW(argv[++i]);
+			}
+		}
+		LocalFree(argv);
+	}
+
 		// Host entry point called from VideoProcessorApp::InitInstance() right before
 		// ValidateRendererConfigRules(). Never throws.
 		bool OfferSplitBeforeValidation() noexcept
 		{
 			try
 			{
-				ConfigFile mainConfig;
-				if (mainConfig.Load())
+				// F7: honor /config <path>, /config=<path>, /config:<path>, --config, and /vr_config/--vr_config overrides.
+				std::wstring cliMainW;
+				std::wstring cliRendererW;
+				CollectCliConfigPathsW(cliMainW, cliRendererW);
+				if (!cliMainW.empty())
 				{
-					const std::string mainPath = mainConfig.GetLoadedPath();
-					if (!mainPath.empty())
+					if (OfferSplitForConfigPath(cliMainW) == SplitOutcome::Completed)
+						return true;
+				}
+				else
+				{
+					ConfigFile mainConfig;
+					if (mainConfig.Load())
 					{
-						const std::wstring mainPathW = Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(mainPath);
-						if (OfferSplitForConfigPath(mainPathW) == SplitOutcome::Completed)
-							return true;
+						const std::string mainPath = mainConfig.GetLoadedPath();
+						if (!mainPath.empty())
+						{
+							const std::wstring mainPathW = Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(mainPath);
+							if (OfferSplitForConfigPath(mainPathW) == SplitOutcome::Completed)
+								return true;
+						}
 					}
 				}
 
-				ConfigFile rendererConfig;
-				if (rendererConfig.Load(ConfigFile::RENDERER_FILENAME))
+				if (!cliRendererW.empty())
 				{
-					const std::string rendererPath = rendererConfig.GetLoadedPath();
-					if (!rendererPath.empty())
+					if (OfferSplitForConfigPath(cliRendererW) == SplitOutcome::Completed)
+						return true;
+				}
+				else
+				{
+					ConfigFile rendererConfig;
+					if (rendererConfig.Load(ConfigFile::RENDERER_FILENAME))
 					{
-						const std::wstring rendererPathW = Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(rendererPath);
-						if (OfferSplitForConfigPath(rendererPathW) == SplitOutcome::Completed)
-							return true;
+						const std::string rendererPath = rendererConfig.GetLoadedPath();
+						if (!rendererPath.empty())
+						{
+							const std::wstring rendererPathW = Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(rendererPath);
+							if (OfferSplitForConfigPath(rendererPathW) == SplitOutcome::Completed)
+								return true;
+						}
 					}
 				}
 			}

@@ -365,6 +365,10 @@ namespace Vpv
 				return;
 			}
 			const double now = RenderAheadNow();
+			RenderAhead::ChainDepth actual;
+			const bool haveActualBefore = h.queryLiveChainDepth && h.queryLiveChainDepth(actual);
+			if (haveActualBefore)
+				h.renderAheadPresenter.chainDepth = actual;
 			const RenderAhead::ChainDepth wanted = RenderAhead::ChainDepthFor(h.renderAheadActive, h.lowLatency, h.ratio);
 			if (!RenderAhead::HostSteps::ChainDepthSettled(h.renderAheadChainWantedSince, h.renderAheadPresenter.chainDepth, wanted, now, h.ratio, h.lowLatency))
 				return;
@@ -384,9 +388,32 @@ namespace Vpv
 					h.engageFallback("render-ahead", why);
 				return;
 			}
-			// F12: record the new live chain depth on success so ChainDepthSettled() stops recreating every frame.
-			h.renderAheadPresenter.chainDepth = wanted;
-			h.renderAheadChainWantedSince = -1.0;
+			// F12: never claim wanted when the live swapchain still holds another depth (e.g. Bill's appliedPresentationDepth).
+			RenderAhead::ChainDepth liveAfter;
+			if (h.queryLiveChainDepth && h.queryLiveChainDepth(liveAfter))
+			{
+				h.renderAheadPresenter.chainDepth = liveAfter;
+				if (liveAfter == wanted)
+				{
+					h.renderAheadChainWantedSince = -1.0;
+				}
+				else
+				{
+					h.renderAheadChainWantedSince = now;
+					const std::string why = "swapchain recreation applied depth " + std::to_string(liveAfter.buffers) +
+						" / latency " + std::to_string(liveAfter.latency) + " instead of requested " +
+						std::to_string(wanted.buffers) + " / " + std::to_string(wanted.latency) +
+						"; keeping actual live depth";
+					DebugLog::Log("Render-ahead swapchain: %s", why.c_str()); // VPV-FALLBACK render-ahead: reported via engageFallback
+					if (h.engageFallback)
+						h.engageFallback("render-ahead", why);
+				}
+			}
+			else
+			{
+				// Without a live depth query, keep the existing chainDepth untouched and restart cooldown to avoid storms.
+				h.renderAheadChainWantedSince = now;
+			}
 			h.renderAheadPresenter.ClearPresentIds();
 			if (h.ensureAutoLimitedFallback)
 				h.ensureAutoLimitedFallback();

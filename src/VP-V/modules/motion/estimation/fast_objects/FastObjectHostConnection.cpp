@@ -1017,6 +1017,18 @@ namespace FastObjects
 
 	void FastObjectHostConnection::AbandonGpuResources()
 	{
+		// B14: stop/join asyncWorker_ FIRST so no worker thread races while pointers are abandoned.
+		std::shared_ptr<FastObjectAsyncWorker> workerToStop;
+		{
+			std::lock_guard<std::mutex> lock(snapshotMutex_);
+			active_.store(false, std::memory_order_release);
+			workerToStop.swap(asyncWorker_);
+			publishedTrackSet_ = FastObjectTrackSet{};
+			hasPublishedTrackSet_ = false;
+			resolvedHistory_.clear();
+		}
+		if (workerToStop)
+			workerToStop->Stop();
 		if (p13ChromaBridge_)
 		{
 			p13ChromaBridge_->AbandonDevice();
@@ -1052,6 +1064,9 @@ namespace FastObjects
 		uploader_.AbandonDevice();
 		device_ = nullptr;
 		UpdateVramDeclaration();
+		WithdrawDemand();
+		ClearRuntimeBuffers();
+		ResetPublishedSnapshot();
 	}
 
 	bool FastObjectHostConnection::LatestTrackSet(FastObjectTrackSet& out) const
