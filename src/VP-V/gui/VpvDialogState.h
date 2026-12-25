@@ -223,6 +223,7 @@ struct DialogState
 	const IVideoRenderer* observedLiveRenderer = nullptr;
 	uint32_t observedRendererGeneration = 0;
 	uint32_t lastAutoReportRendererGeneration = 0;
+	bool lastAutoReportWasFailed = false;
 	struct WatchedConfigStamp
 	{
 		bool initialized = false;

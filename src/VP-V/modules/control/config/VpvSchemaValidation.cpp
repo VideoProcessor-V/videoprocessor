@@ -1396,7 +1396,8 @@ namespace Vpv
 
 			if (!config.GetWarnings().empty())
 			{
-				issuesOut.push_back(RuntimeConfigIssue{ "", "", config.GetWarnings().front(), false });
+				for (const std::string& warning : config.GetWarnings())
+					issuesOut.push_back(RuntimeConfigIssue{ "", "", warning, false });
 				return false;
 			}
 
@@ -3097,9 +3098,9 @@ namespace Vpv
 				int specificity = -1;
 				MatchedSection section;
 			};
-			// F15: preserve unmatched base ("default") sections separately so a more-specific
-			// matched profile never drops [vprenderer.Default] / [vprenderer.<group>.Default].
-			std::map<std::string, BestMatch> baseByGroup;
+			// F15: emit strictly one winning section per group (a matching conditional rule
+			// outranks unconditional .default; callers that layer .default beneath overrides
+			// apply unmatched .default sections explicitly first).
 			std::map<std::string, BestMatch> bestByGroup;
 
 			const std::vector<std::string> sections = vpvConfig.GetSectionNames();
@@ -3118,14 +3119,7 @@ namespace Vpv
 				{
 					if (name != "default" || hasWhen)
 						continue;
-					BestMatch& base = baseByGroup[group];
-					base.matched = true;
-					base.specificity = -1;
-					base.section.group = group;
-					base.section.name = name;
-					base.section.section = ConfigFile::NormalizeName(sections[i]);
-					base.section.contentGated = false;
-					continue;
+					specificity = -1;
 				}
 				else
 				{
@@ -3160,16 +3154,9 @@ namespace Vpv
 			static const char* const kGroupOrder[] = { "display", "input", "scaling", "motion", "viewport" };
 			for (size_t i = 0; i < 5; ++i)
 			{
-				const auto baseIt = baseByGroup.find(kGroupOrder[i]);
-				if (baseIt != baseByGroup.end() && baseIt->second.matched)
-					outMatched.push_back(baseIt->second.section);
 				const auto it = bestByGroup.find(kGroupOrder[i]);
-				if (it != bestByGroup.end() && it->second.matched &&
-					(baseIt == baseByGroup.end() || !baseIt->second.matched ||
-					 it->second.section.section != baseIt->second.section.section))
-				{
+				if (it != bestByGroup.end() && it->second.matched)
 					outMatched.push_back(it->second.section);
-				}
 			}
 			return !outMatched.empty();
 		}

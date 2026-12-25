@@ -1607,7 +1607,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION,
         h.debander.LastFailureError(),
         debandHdrSource));
-    if (debandHdrSource)
+    if (debandHdrSource && h.vpvSettings.debandVp != "off")
     {
         // F54: never run libplacebo debanding on PQ/HLG when VP-V owns HDR deband gating.
         frameParams.deband_params = nullptr;

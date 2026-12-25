@@ -221,14 +221,8 @@ void VpvHostAccess::AppendActiveCustomShaders(
 		delayLine.Format("Delay: %d ms", delayBudgetMs);
 		shaders.push_back(CString(delayLine));
 	}
-	const std::vector<FallbackStatus::Entry> activeFallbacks = s->fallbacks.Entries();
-	for (const FallbackStatus::Entry& entry : activeFallbacks)
-	{
-		std::string line = "FB: " + entry.id;
-		if (!entry.reason.empty())
-			line += " (" + entry.reason + ")";
+	for (const std::string& line : FallbackStatus::FormatActiveShaderLines(s->fallbacks.Entries()))
 		shaders.push_back(CString(line.c_str()));
-	}
 }
 
 void VpvHostAccess::AppendPresentationTimingStatus(

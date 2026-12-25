@@ -482,14 +482,8 @@ namespace VpvGui
 		std::function<bool(ULONGLONG)> waitUnifiedActions;
 	};
 
-	void HandleRendererFailureFullscreen(VpvGuiInternal::DialogState& state,
-		const char* site,
-		const RendererFailureHost& host);
 	void ResetRendererFailureRetry(VpvGuiInternal::DialogState& state,
 		const char* reason);
-	void PollRendererFailureRetry(VpvGuiInternal::DialogState& state,
-		ULONGLONG now,
-		const RetryPollContext& ctx);
 	void TeardownUnwantedFullscreenHost(const char* site,
 		const FullscreenTeardownContext& ctx);
 	void BringShutdownDeadlineForwardForBlockedRetirement(

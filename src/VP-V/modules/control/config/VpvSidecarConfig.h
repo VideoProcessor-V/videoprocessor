@@ -86,6 +86,17 @@ namespace Vpv
 			std::string& error,
 			std::vector<std::string>& unknownKeyWarnings);
 
+		// Shared process-wide cache of the last accepted runtime vpv.cfg, keyed by
+		// normalized lowercase ResolveVpvConfigPath(hostConfigPath) ('/' -> '\').
+		bool TryLoadAcceptedRuntimeConfig(
+			const std::string& hostConfigPath,
+			ConfigFile& outConfig,
+			bool* usedLegacyOut = nullptr);
+		void StoreAcceptedRuntimeConfig(
+			const std::string& hostConfigPath,
+			const ConfigFile& config,
+			bool usedLegacy);
+
 		// Ownership classification helpers (normalized lowercase section / key names).
 		bool IsVpvOwnedSection(const std::string& normalizedSection);
 		bool IsVpvOwnedKey(const std::string& normalizedSection,

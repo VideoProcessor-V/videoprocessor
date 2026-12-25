@@ -427,11 +427,22 @@ namespace Vpv
 				std::string* sidecarErrOut,
 				const char* callerTag)
 			{
+				const std::string hostPath = hostConfig.GetLoadedPath();
 				bool usedLegacy = false;
 				std::string err;
 				ConfigFile rawCfg;
 				if (!Vpv::SidecarConfig::LoadEffective(hostConfig, rawCfg, &usedLegacy, &err))
 				{
+					bool acceptedLegacy = false;
+					if (Vpv::SidecarConfig::TryLoadAcceptedRuntimeConfig(hostPath, outVpvCfg, &acceptedLegacy))
+					{
+						// VPV-FALLBACK vpv-sidecar-load: unreadable/parse-damaged live vpv.cfg retains last-accepted config
+						DebugLog::Log("vpv.cfg: %s unreadable (%s); retaining last-accepted runtime config",
+							callerTag, err.empty() ? "failed to load vpv.cfg" : err.c_str());
+						if (usedLegacyOut) *usedLegacyOut = acceptedLegacy;
+						if (sidecarErrOut) sidecarErrOut->clear();
+						return true;
+					}
 					if (usedLegacyOut) *usedLegacyOut = usedLegacy;
 					if (sidecarErrOut) *sidecarErrOut = err;
 					return false;
@@ -440,7 +451,21 @@ namespace Vpv
 				{
 					ConfigFile cleaned;
 					std::vector<Vpv::Schema::RuntimeConfigIssue> issues;
-					Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(rawCfg, cleaned, issues);
+					const bool valid = Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(rawCfg, cleaned, issues);
+					if (!valid)
+					{
+						bool acceptedLegacy = false;
+						if (Vpv::SidecarConfig::TryLoadAcceptedRuntimeConfig(hostPath, outVpvCfg, &acceptedLegacy))
+						{
+							const std::string summary = Vpv::SidecarConfig::FormatRuntimeConfigIssues(issues);
+							// VPV-FALLBACK vpv-sidecar-load: bad value on live reload refuses whole file and keeps last-accepted
+							DebugLog::Log("vpv.cfg: %s refused invalid live reload (%s); retaining last-accepted runtime config",
+								callerTag, summary.c_str());
+							if (usedLegacyOut) *usedLegacyOut = acceptedLegacy;
+							if (sidecarErrOut) sidecarErrOut->clear();
+							return true;
+						}
+					}
 					if (!issues.empty())
 					{
 						const std::string summary = Vpv::SidecarConfig::FormatRuntimeConfigIssues(issues);
@@ -452,6 +477,7 @@ namespace Vpv
 				{
 					outVpvCfg = std::move(rawCfg);
 				}
+				Vpv::SidecarConfig::StoreAcceptedRuntimeConfig(hostPath, outVpvCfg, usedLegacy);
 				if (usedLegacyOut) *usedLegacyOut = usedLegacy;
 				if (sidecarErrOut) sidecarErrOut->clear();
 				return true;

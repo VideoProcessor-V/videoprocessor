@@ -1504,6 +1504,8 @@ struct VpvGuiHost::Detail
 		state.lastAcceptedVpvConfig = fresh;
 		state.hasLastAcceptedVpvConfig = true;
 		state.lastAcceptedUsingSidecar = usingSidecar;
+		if (!state.watchedConfig.billPath.empty())
+			Vpv::SidecarConfig::StoreAcceptedRuntimeConfig(state.watchedConfig.billPath, fresh, !usingSidecar);
 		PublishLiveVpvConfig(dlg, state, fresh, reason);
 		NoteLiveReloadAccepted(dlg, state);
 		return true;
@@ -1677,11 +1679,13 @@ struct VpvGuiHost::Detail
 		statusCtx.profileSnapshot = dlg.m_profileRuntime.GetSnapshot();
 		statusCtx.fallbackHost = BuildFallbackHost(dlg);
 		VpvGui::PollDialogStatusAndRecordCrashState(*state, statusCtx);
-		// F110: never fire on Original pathway or normal startup/format changes; record baseline
-		// and trigger auto-report strictly on actual failure transitions (RENDERSTATE_FAILED).
+		// F110: never fire on Original pathway or normal startup/format changes; track failure
+		// edge separately from lastObservedRendererState (reset during retry cycles).
+		const bool isFailed = dlg.m_rendererState == RendererState::RENDERSTATE_FAILED;
 		if (originalPath)
 		{
 			state->lastAutoReportRendererGeneration = currentGen;
+			state->lastAutoReportWasFailed = false;
 		}
 		else if (state->stateReportSettings.autoReport)
 		{
@@ -1689,12 +1693,16 @@ struct VpvGuiHost::Detail
 			{
 				state->lastAutoReportRendererGeneration = currentGen;
 			}
-			else if (dlg.m_rendererState == RendererState::RENDERSTATE_FAILED &&
-				state->lastObservedRendererState != RendererState::RENDERSTATE_FAILED)
+			else if (isFailed && !state->lastAutoReportWasFailed)
 			{
 				state->lastAutoReportRendererGeneration = currentGen;
 				VpvGui::MaybeAutoReport(*state, "renderer-failed", BuildStateReportContext(dlg));
 			}
+			state->lastAutoReportWasFailed = isFailed;
+		}
+		else
+		{
+			state->lastAutoReportWasFailed = isFailed;
 		}
 
 		const bool currentFullscreenCheck = ::IsWindow(dlg.m_rendererFullscreenCheck.GetSafeHwnd()) &&
@@ -2138,6 +2146,8 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 		state->lastAcceptedVpvConfig = startupConfig;
 		state->hasLastAcceptedVpvConfig = true;
 		state->lastAcceptedUsingSidecar = usingSidecar;
+		if (!billPath.empty())
+			Vpv::SidecarConfig::StoreAcceptedRuntimeConfig(billPath, startupConfig, !usingSidecar);
 	}
 	state->startupHideUi = dlg.m_hideUI;
 	state->startupHideUiLatched = true;
@@ -2572,56 +2582,28 @@ void VpvGuiHost::OnClose(CVideoProcessorDlg& dlg) noexcept
 	}
 	catch (...) {}
 
-	// 1. Crash safety & forced-exit deadline FIRST (once, on BOTH VP-V and Original).
-	// Even if BuildShutdownRendererSources threw, still arm with empty sources so forced exit is never skipped.
-	if (!state->closeSafetyRan.exchange(true, std::memory_order_acq_rel))
-	{
-		try
-		{
-			Vpv::Diagnostics::GlobalLogSizeGuard().SetEnabled(false);
-		}
-		catch (...) {}
-		try
-		{
-			VpvGui::ArmShutdownDeadline(*state, "on-close", sources);
-		}
-		catch (...) {}
-	}
-
-	// Original mode stops here: no light, projector, or VP-V teardown commands.
-	if (Vpv::RunningPathway::Original())
-		return;
-
-	// 2. VP-V close teardown (once, on VP-V ONLY; re-entry on phase=retry returns at once).
-	if (state->closeTeardownRan.exchange(true, std::memory_order_acq_rel))
-		return;
-
-	try
-	{
-		if (haveSources)
-			VpvGui::RestoreLedForExit(*state, "on-close", true, sources);
-	}
-	catch (...) {}
-
-	try
-	{
-		VpvGui::CancelProjectorTestForExit(*state,
-			ShutdownDeadline::ProjectorTestCancelTimeoutMs, "on-close");
-	}
-	catch (...) {}
-
-	// Soak V3 slot: stop the virtual capture feeder here before tearing down
+	VpvGuiRetry::CloseSequenceHooks hooks;
+	hooks.disableLogSizeGuard = []() { Vpv::Diagnostics::GlobalLogSizeGuard().SetEnabled(false); };
+	hooks.armShutdownDeadline = [&]() { VpvGui::ArmShutdownDeadline(*state, "on-close", sources); };
+	if (haveSources)
+		hooks.restoreLedForExit = [&]() { VpvGui::RestoreLedForExit(*state, "on-close", true, sources); };
+	hooks.cancelProjectorTestForExit = [&]() {
+		VpvGui::CancelProjectorTestForExit(*state, ShutdownDeadline::ProjectorTestCancelTimeoutMs, "on-close");
+	};
+	// Soak V3 slot: stopVirtualCaptureFeeder hook runs here before tearing down
 	// sidecar/ambient/calibration/report/toast workers.
-
-	try { state->sidecarRpcServer.Stop(); } catch (...) {}
-	try { state->ambientSensor.Stop(); } catch (...) {}
-	try { VpvGui::ShutdownCalibrationController(*state); } catch (...) {}
-	try
-	{
+	hooks.stopSidecarRpc = [&]() { state->sidecarRpcServer.Stop(); };
+	hooks.stopAmbientSensor = [&]() { state->ambientSensor.Stop(); };
+	hooks.shutdownCalibration = [&]() { VpvGui::ShutdownCalibrationController(*state); };
+	hooks.waitReportRun = [&]() {
 		state->reportRun.WaitForExit(
 			GetTickCount64() + ShutdownDeadline::WorkerQuiesceTimeoutMs,
 			ShutdownDeadline::WorkerQuiesceTimeoutMs);
-	}
-	catch (...) {}
+	};
+	VpvGuiRetry::RunCloseSequence(
+		state->closeSafetyRan,
+		state->closeTeardownRan,
+		Vpv::RunningPathway::Original(),
+		hooks);
 	try { state->activityToast.DetachRenderer(); } catch (...) {}
 }

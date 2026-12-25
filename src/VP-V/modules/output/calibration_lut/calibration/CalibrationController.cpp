@@ -387,12 +387,15 @@ namespace Calibration
 			error = sidecarErr.empty() ? "VideoProcessor could not read vpv.cfg." : sidecarErr;
 			return std::string();
 		}
+		std::vector<std::string> validationWarnings;
 		std::string validation;
-		if (!ValidateConfig(config, validation))
+		if (!ValidateConfigForRuntime(config, validationWarnings, validation))
 		{
 			error = "The [calibration] settings are invalid: " + validation;
 			return std::string();
 		}
+		for (const std::string& w : validationWarnings)
+			DebugLog::Log("Calibration: %s", w.c_str());
 		PendingStart pending;
 		pending.kind = kind;
 		pending.settings = ReadSettings(config);

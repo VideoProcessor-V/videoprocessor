@@ -55,68 +55,39 @@ namespace
 	using VpvHostInternal::SaveTestShaderCacheOverride;
 	using VpvHostInternal::SteadyClock;
 
-	// M3/F6/F71: Process-wide thread-safe snapshot of the last accepted vpv.cfg keyed by
-	// normalized config file path so a damaged live reload — even across a renderer rebuild /
-	// source change during play — keeps the last good VP-V picture and light-drive settings
-	// instead of dropping to Original or defaults or leaking a refused file.
+	// M3/F6/F71: Delegate accepted-config retention directly to the single shared
+	// Vpv::SidecarConfig store so host, VpvProfileQueueAdvice, and DynamicDriveHost
+	// never diverge across renderer rebuilds or live reloads.
 	struct AcceptedVpvConfigEntry
 	{
 		std::shared_ptr<const ConfigFile> config;
 		bool usedLegacyFallback = false;
 	};
 
-	struct LastAcceptedVpvConfigStore
-	{
-		std::mutex mutex;
-		std::map<std::string, AcceptedVpvConfigEntry> configs;
-	};
-
-	LastAcceptedVpvConfigStore& GetLastAcceptedVpvConfigs()
-	{
-		static LastAcceptedVpvConfigStore store;
-		return store;
-	}
-
 	std::string NormalizeVpvConfigStoreKey(const ConfigFile& hostConfig)
 	{
-		const std::string hostPath = hostConfig.GetLoadedPath();
-		if (hostPath.empty())
-			return std::string();
-		const std::string vpvPath = Vpv::SidecarConfig::ResolveVpvConfigPath(hostPath);
-		if (vpvPath.empty())
-			return std::string();
-		std::vector<char> buf(32768, '\0');
-		const DWORD len = GetFullPathNameA(vpvPath.c_str(), static_cast<DWORD>(buf.size()), buf.data(), nullptr);
-		std::string full = (len > 0 && len < buf.size()) ? std::string(buf.data(), len) : vpvPath;
-		for (char& ch : full)
-		{
-			if (ch == '/')
-				ch = '\\';
-			ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-		}
-		return full;
+		return hostConfig.GetLoadedPath();
 	}
 
-	AcceptedVpvConfigEntry LoadLastAcceptedVpvConfigEntry(const std::string& pathKey)
+	AcceptedVpvConfigEntry LoadLastAcceptedVpvConfigEntry(const std::string& hostConfigPath)
 	{
-		if (pathKey.empty())
+		if (hostConfigPath.empty())
 			return AcceptedVpvConfigEntry{};
-		auto& store = GetLastAcceptedVpvConfigs();
-		std::lock_guard<std::mutex> guard(store.mutex);
-		const auto it = store.configs.find(pathKey);
-		return it != store.configs.end() ? it->second : AcceptedVpvConfigEntry{};
+		ConfigFile loaded;
+		bool usedLegacy = false;
+		if (!Vpv::SidecarConfig::TryLoadAcceptedRuntimeConfig(hostConfigPath, loaded, &usedLegacy))
+			return AcceptedVpvConfigEntry{};
+		return AcceptedVpvConfigEntry{ std::make_shared<const ConfigFile>(std::move(loaded)), usedLegacy };
 	}
 
 	void StoreLastAcceptedVpvConfig(
-		const std::string& pathKey,
+		const std::string& hostConfigPath,
 		const std::shared_ptr<const ConfigFile>& cfg,
 		bool usedLegacyFallback)
 	{
-		if (pathKey.empty() || !cfg)
+		if (hostConfigPath.empty() || !cfg)
 			return;
-		auto& store = GetLastAcceptedVpvConfigs();
-		std::lock_guard<std::mutex> guard(store.mutex);
-		store.configs[pathKey] = AcceptedVpvConfigEntry{ cfg, usedLegacyFallback };
+		Vpv::SidecarConfig::StoreAcceptedRuntimeConfig(hostConfigPath, *cfg, usedLegacyFallback);
 	}
 
 	// M2/F71: Validate vpv.cfg via ValidateAndCleanVpvConfigForRuntime.

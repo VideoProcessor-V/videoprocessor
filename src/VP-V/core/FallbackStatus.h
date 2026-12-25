@@ -114,6 +114,24 @@ namespace FallbackStatus
 		}
 	}
 
+	// F3: formats active fallback entries as "FB: <id>" / "FB: <id> (<reason>)" lines
+	// for the renderer's ActiveShaders() list (Ctrl+I / status overlay).
+	inline std::vector<std::string> FormatActiveShaderLines(const std::vector<Entry>& entries)
+	{
+		std::vector<std::string> lines;
+		lines.reserve(entries.size());
+		for (const Entry& entry : entries)
+		{
+			if (entry.id.empty())
+				continue;
+			std::string line = "FB: " + entry.id;
+			if (!entry.reason.empty())
+				line += " (" + entry.reason + ")";
+			lines.push_back(std::move(line));
+		}
+		return lines;
+	}
+
 	// The engaged fallbacks of one component (thread-safe). Engage/Release return true when the
 	// heading changed, so the caller can log once.
 	class Registry

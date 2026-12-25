@@ -8,7 +8,9 @@
 
 #include <VP-V/gui/RendererRetryPolicy.h>
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 
 namespace VpvGuiRetry
 {
@@ -280,5 +282,50 @@ namespace VpvGuiRetry
 		pollIn.renderingSinceTick = in.renderingSinceTick;
 		out.poll = DecideRendererFailureRetryPoll(s, pollIn);
 		return out;
+	}
+
+	// F185: Production close-sequence chokepoint called directly by VpvGuiHost::OnClose
+	// (and exercisable directly in BugHunt3ShutdownTests without hand-copied close logic).
+	struct CloseSequenceHooks
+	{
+		std::function<void()> disableLogSizeGuard;
+		std::function<void()> armShutdownDeadline;
+		std::function<void()> restoreLedForExit;
+		std::function<void()> cancelProjectorTestForExit;
+		std::function<void()> stopVirtualCaptureFeeder;
+		std::function<void()> stopSidecarRpc;
+		std::function<void()> stopAmbientSensor;
+		std::function<void()> shutdownCalibration;
+		std::function<void()> waitReportRun;
+	};
+
+	inline void RunCloseSequence(
+		std::atomic<bool>& closeSafetyRan,
+		std::atomic<bool>& closeTeardownRan,
+		bool originalPathway,
+		const CloseSequenceHooks& hooks) noexcept
+	{
+		// 1. Crash safety & forced-exit deadline FIRST (once, on BOTH VP-V and Original).
+		if (!closeSafetyRan.exchange(true, std::memory_order_acq_rel))
+		{
+			if (hooks.disableLogSizeGuard) { try { hooks.disableLogSizeGuard(); } catch (...) {} }
+			if (hooks.armShutdownDeadline) { try { hooks.armShutdownDeadline(); } catch (...) {} }
+		}
+
+		// Original mode stops here: no light, projector, or VP-V teardown commands.
+		if (originalPathway)
+			return;
+
+		// 2. VP-V close teardown (once, on VP-V ONLY; re-entry returns at once).
+		if (closeTeardownRan.exchange(true, std::memory_order_acq_rel))
+			return;
+
+		if (hooks.restoreLedForExit) { try { hooks.restoreLedForExit(); } catch (...) {} }
+		if (hooks.cancelProjectorTestForExit) { try { hooks.cancelProjectorTestForExit(); } catch (...) {} }
+		if (hooks.stopVirtualCaptureFeeder) { try { hooks.stopVirtualCaptureFeeder(); } catch (...) {} }
+		if (hooks.stopSidecarRpc) { try { hooks.stopSidecarRpc(); } catch (...) {} }
+		if (hooks.stopAmbientSensor) { try { hooks.stopAmbientSensor(); } catch (...) {} }
+		if (hooks.shutdownCalibration) { try { hooks.shutdownCalibration(); } catch (...) {} }
+		if (hooks.waitReportRun) { try { hooks.waitReportRun(); } catch (...) {} }
 	}
 } // namespace VpvGuiRetry

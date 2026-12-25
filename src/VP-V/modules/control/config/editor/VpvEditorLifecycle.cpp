@@ -3914,6 +3914,9 @@ void VpvConfigDialog::applyPendingHostRenames()
     const auto found = registry.find(hostWin_.data());
     if (found == registry.end() || found->second.empty())
         return;
+    if (stagedHostRenames_ == found->second)
+        return;
+    undoStagedHostRenames();
     bool anyApplied = false;
     for (const auto& pair : found->second)
     {
@@ -4579,8 +4582,10 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
             {
                 if (!btn || btn == self->saveButton_ || btn == self->applyButton_)
                     continue;
-                if (btn->text().compare(QStringLiteral("Cancel"), Qt::CaseInsensitive) == 0 &&
-                    !btn->property("vpvCancelRenameWired").toBool())
+                const bool isCancelButton =
+                    btn->objectName() == QStringLiteral("cancelConfiguration") ||
+                    btn->text().remove(QLatin1Char('&')).compare(QStringLiteral("Cancel"), Qt::CaseInsensitive) == 0;
+                if (isCancelButton && !btn->property("vpvCancelRenameWired").toBool())
                 {
                     btn->setProperty("vpvCancelRenameWired", true);
                     QObject::connect(btn, &QPushButton::clicked, btn, [self]()

@@ -306,13 +306,9 @@ void VpvHostAccess::ImplState::PlanEntrance(
 	vpDebandParams = VpDebander::Params();
 	std::string debandState;
 	const bool debandSlotRuns = pipelineSlots.Runs(PipelineSlots::Id::RepairDeband);
-	// F54: gate VP debanding off on HDR10 (PQ) / HLG sources via the single DebandYield law.
+	// F54: gate VP debanding off on HDR10 (PQ) / HLG sources via the single DebandYield helper.
 	const bool debandHdrSource = Vpv::DebandYield::IsHdrTransfer(renderImage.color.transfer);
 	lastSourceTransferIsHdr = debandHdrSource;
-	const bool debandYieldAllowed = Vpv::DebandYield::Decide(
-		billDeband, vpvSettings.debandVpExclusive, vpvSettings.debandVp,
-		vpvSettings.debandVpGrainGuard, pipelineSlots.OriginalPathway(), debandHdrSource);
-	(void)debandYieldAllowed;
 	const bool dvVpDebandSkipped = dvStage.SkipVpDeband(renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION,
 		vpvSettings.debandVp != "off" && debandSlotRuns, debandState);
 	if (vpvSettings.debandVp != "off" && debandSlotRuns && luma && !dvVpDebandSkipped && !debandHdrSource)

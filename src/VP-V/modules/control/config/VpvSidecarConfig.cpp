@@ -31,6 +31,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -728,6 +729,73 @@ namespace Vpv
 			std::vector<std::string>& unknownKeyWarnings)
 		{
 			return Vpv::Schema::ValidateVpvConfigForRuntime(config, error, unknownKeyWarnings);
+		}
+
+		namespace
+		{
+			struct AcceptedRuntimeEntry
+			{
+				ConfigFile config;
+				bool usedLegacy = false;
+			};
+
+			struct AcceptedRuntimeStore
+			{
+				std::mutex mutex;
+				std::unordered_map<std::string, AcceptedRuntimeEntry> entries;
+			};
+
+			AcceptedRuntimeStore& GetAcceptedRuntimeStore()
+			{
+				static AcceptedRuntimeStore store;
+				return store;
+			}
+
+			std::string NormalizeAcceptedRuntimeKey(const std::string& hostConfigPath)
+			{
+				const std::string resolved = ResolveVpvConfigPath(hostConfigPath);
+				if (resolved.empty())
+					return std::string();
+				std::string key = FullPathLowerA(resolved);
+				for (size_t i = 0; i < key.size(); ++i)
+				{
+					if (key[i] == '/')
+						key[i] = '\\';
+				}
+				return key;
+			}
+		}
+
+		bool TryLoadAcceptedRuntimeConfig(
+			const std::string& hostConfigPath,
+			ConfigFile& outConfig,
+			bool* usedLegacyOut)
+		{
+			const std::string key = NormalizeAcceptedRuntimeKey(hostConfigPath);
+			if (key.empty())
+				return false;
+			AcceptedRuntimeStore& store = GetAcceptedRuntimeStore();
+			std::lock_guard<std::mutex> lock(store.mutex);
+			const auto it = store.entries.find(key);
+			if (it == store.entries.end())
+				return false;
+			outConfig = it->second.config;
+			if (usedLegacyOut)
+				*usedLegacyOut = it->second.usedLegacy;
+			return true;
+		}
+
+		void StoreAcceptedRuntimeConfig(
+			const std::string& hostConfigPath,
+			const ConfigFile& config,
+			bool usedLegacy)
+		{
+			const std::string key = NormalizeAcceptedRuntimeKey(hostConfigPath);
+			if (key.empty())
+				return;
+			AcceptedRuntimeStore& store = GetAcceptedRuntimeStore();
+			std::lock_guard<std::mutex> lock(store.mutex);
+			store.entries[key] = AcceptedRuntimeEntry{ config, usedLegacy };
 		}
 
 		bool IsVpvOwnedSection(const std::string& normalizedSection)
