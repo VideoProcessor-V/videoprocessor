@@ -2709,4 +2709,16 @@
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
   </ItemGroup>
+  <!-- Batch 6 + 7 + 8: Self-Contained Pure-VP-V Queue/Timing/TD Inputs, Motion, Deband & Repair Tests -->
+  <ItemGroup>
+    <ClCompile Include="..\VP-V\modules\input\queue_timing\tests\Batch6QueueTimingAndInputTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\tests\Batch7MotionRegressionTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\tests\Batch8RepairRegressionTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+  </ItemGroup>
 </Project>
