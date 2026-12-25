@@ -133,7 +133,7 @@ namespace FallbackCatalog
 	DebandPlan PlanDeband(bool vpRequested, bool slotRuns, bool vpFailed, bool dvTunnelPicture,
 		const std::string& error = std::string());
 	Decision VpDeband(bool vpActive, bool libplaceboYieldsToVp, bool slotRuns, bool vpFailed,
-		bool dvTunnelPicture, const std::string& error = std::string());
+		bool dvTunnelPicture, const std::string& error = std::string(), bool hdrSource = false);
 
 	// ---- motion.estimation ----------------------------------------------------------------------
 	enum class NoPairCause : unsigned char
@@ -236,6 +236,8 @@ namespace FallbackCatalog
 	Decision CalibrationLutDropped(bool dropped, const std::string& error);
 	Decision CalibrationPatchFullField(bool fullField, const std::string& why);
 	Decision OcclusionMaskDisabled(bool disabled);
+	Decision HiccupRepairUnavailable(bool unavailable, const std::string& reason = std::string());
+	Decision DejudderUnavailable(bool unavailable, const std::string& reason = std::string());
 	Decision OutputRangeComposed(bool composed, const std::string& reason);
 	Decision OutputRequestRejected(bool rejected, const std::string& requested, const std::string& reason);
 	Decision GeometrySafeFit(bool safeFit);

@@ -37,7 +37,7 @@ namespace Vpv
             t.defaults.push_back({ "source_resolution", "auto" });
             t.defaults.push_back({ "rebase_kernel_match", "off" });
             t.defaults.push_back({ "adaptive_downscale", "off" });
-            t.defaults.push_back({ "adaptive_w_base", "1.0" });
+            t.defaults.push_back({ "adaptive_w_base", "0.2" });
             t.defaults.push_back({ "adaptive_faithful", "auto" });
             t.defaults.push_back({ "temporal_dither", "auto" });
             t.defaults.push_back({ "capture_path", "gpu" });

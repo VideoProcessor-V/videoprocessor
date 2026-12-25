@@ -1,4 +1,33 @@
 {
  "_note": "Coordinator-approved NEW hook sites in Bill-owned files (INTEGRATOR-RULES rule 32; refs/107-host-seams-plan.md s5.2 rule 2). All legacy A3 and P5c temporary approvals retired at v2.0.11-beta re-graft.",
- "approvals": []
+ "approvals": [
+  {
+   "id": "GRANT-F7-STARTUP-SPLIT-INC",
+   "file": "src/VideoProcessor-GUI/VideoProcessorApp.cpp",
+   "text_contains": "StartupConfigSplit.h",
+   "max_sites": 1,
+   "reason": "Batch 2A F7 startup config split include (GRANT-F7-STARTUP-SPLIT, 2026-12-24_claude-fix-answers-3.md)"
+  },
+  {
+   "id": "GRANT-F7-STARTUP-SPLIT",
+   "file": "src/VideoProcessor-GUI/VideoProcessorApp.cpp",
+   "text_contains": "OfferSplitBeforeValidation",
+   "max_sites": 1,
+   "reason": "Batch 2A F7 startup config split hook before ValidateRendererConfigRules (GRANT-F7-STARTUP-SPLIT, 2026-12-24_claude-fix-answers-3.md)"
+  },
+  {
+   "id": "GRANT-F46-RENAME",
+   "file": "src/VideoProcessor-Config/ConfigEditorWindow.cpp",
+   "text_contains": "OnHostProfileRenamed",
+   "max_sites": 1,
+   "reason": "Batch 2A F46 unconditional profile rename notification (GRANT-F46-RENAME, 2026-12-24_claude-fix-answers-3.md)"
+  },
+  {
+   "id": "GRANT-F48-OVERWRITE",
+   "file": "src/VideoProcessor-Config/ConfigEditorWindow.cpp",
+   "text_contains": "ConfirmOverwriteHostConfigIfChanged",
+   "max_sites": 1,
+   "reason": "Batch 2A F48 host config external-change overwrite confirmation (GRANT-F48-OVERWRITE, 2026-12-24_claude-fix-answers-3.md)"
+  }
+ ]
 }

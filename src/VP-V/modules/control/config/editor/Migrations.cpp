@@ -118,8 +118,71 @@ namespace Vpv
 		}
 		// Removing an empty header is a visible migration (hunt 2, L9): the
 		// presence of [vprenderer] alone selects the [general] validation.
+		// F14: parse '=' as well as ':' and preserve sections that still contain comments.
+		auto sectionHasComments = [](const ConfigEditorCore::ConfigDocument& doc, const std::string& wantedSection) -> bool
+		{
+			const std::string normalizedWanted = ConfigFile::NormalizeName(wantedSection);
+			bool inside = false;
+			for (size_t i = 0; i < doc.lines.size(); ++i)
+			{
+				std::string raw = doc.lines[i];
+				if (i == 0 && raw.size() >= 3 &&
+					static_cast<unsigned char>(raw[0]) == 0xEF &&
+					static_cast<unsigned char>(raw[1]) == 0xBB &&
+					static_cast<unsigned char>(raw[2]) == 0xBF)
+				{
+					raw.erase(0, 3);
+				}
+				const std::string stripped = ConfigFile::Trim(ConfigEditorCore::ConfigDocument::StripComment(raw));
+				if (stripped.size() >= 2 && stripped.front() == '[' && stripped.back() == ']')
+				{
+					inside = ConfigFile::NormalizeName(stripped.substr(1, stripped.size() - 2)) == normalizedWanted;
+					continue;
+				}
+				if (!inside)
+					continue;
+				const std::string trimmedRaw = ConfigFile::Trim(raw);
+				if (!trimmedRaw.empty() && (trimmedRaw.front() == '#' || trimmedRaw.front() == ';'))
+					return true;
+				if (trimmedRaw.size() > stripped.size() && !stripped.empty())
+					return true;
+			}
+			return false;
+		};
+		auto sectionHasSettings = [](const ConfigEditorCore::ConfigDocument& doc, const std::string& wantedSection) -> bool
+		{
+			const std::string normalizedWanted = ConfigFile::NormalizeName(wantedSection);
+			bool inside = false;
+			for (size_t i = 0; i < doc.lines.size(); ++i)
+			{
+				std::string raw = doc.lines[i];
+				if (i == 0 && raw.size() >= 3 &&
+					static_cast<unsigned char>(raw[0]) == 0xEF &&
+					static_cast<unsigned char>(raw[1]) == 0xBB &&
+					static_cast<unsigned char>(raw[2]) == 0xBF)
+				{
+					raw.erase(0, 3);
+				}
+				const std::string text = ConfigFile::Trim(ConfigEditorCore::ConfigDocument::StripComment(raw));
+				if (text.size() >= 2 && text.front() == '[' && text.back() == ']')
+				{
+					inside = ConfigFile::NormalizeName(text.substr(1, text.size() - 2)) == normalizedWanted;
+					continue;
+				}
+				if (!inside || text.empty())
+					continue;
+				const size_t colon = text.find(':');
+				const size_t equal = text.find('=');
+				const size_t sep = colon == std::string::npos ? equal :
+					(equal == std::string::npos ? colon : (colon < equal ? colon : equal));
+				if (sep != std::string::npos && !ConfigFile::Trim(text.substr(0, sep)).empty())
+					return true;
+			}
+			return false;
+		};
 		for (const char* emptied : { "vprenderer.input", "vprenderer" })
-			if (document.SectionSettings(emptied).empty() &&
+			if (!sectionHasSettings(document, emptied) &&
+				!sectionHasComments(document, emptied) &&
 				document.RemoveSection(emptied))
 				migratedLegacyInputPolicy = true;
 		return migratedLegacyInputPolicy;

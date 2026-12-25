@@ -222,6 +222,7 @@ struct DialogState
 	HHOOK threadKeyHook = nullptr;
 	const IVideoRenderer* observedLiveRenderer = nullptr;
 	uint32_t observedRendererGeneration = 0;
+	uint32_t lastAutoReportRendererGeneration = 0;
 	struct WatchedConfigStamp
 	{
 		bool initialized = false;

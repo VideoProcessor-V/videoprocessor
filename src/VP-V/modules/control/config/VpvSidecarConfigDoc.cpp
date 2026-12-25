@@ -270,7 +270,9 @@ namespace Vpv
 					}
 				}
 			}
-			if (!hasVpvOwned)
+			// F106: also copy shared keys (chroma_upscaler, dithering, active_picture_lookahead_frames)
+			// on first save from a plain Bill file even when no VP-V-owned key is present yet.
+			if (!hasVpvOwned && sectionsWithVpvContent.empty())
 				return false;
 
 			bool migrated = false;
@@ -351,7 +353,9 @@ namespace Vpv
 					}
 				}
 			}
-			if (!hasVpvOwned)
+			// F106: also copy shared keys (chroma_upscaler, dithering, active_picture_lookahead_frames)
+			// on first save from a plain Bill file even when no VP-V-owned key is present yet.
+			if (!hasVpvOwned && sectionsWithVpvContent.empty())
 				return false;
 
 			bool migrated = false;

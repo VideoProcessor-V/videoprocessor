@@ -61,3 +61,21 @@ toolchain/options (ninja incremental: colorspace.c, renderer.c and dependents).
 Exports unchanged (540); lib/libplacebo-388.lib unchanged.
 DLL SHA256: 57c0eb5e6e6daa6c61292cb62e4ac05b7ef849c2a8c2f6fc0378e7366c9725d5
 (supersedes the 2208732b... DLL above).
+
+
+Batch 2A.3 combined F77 + F125 gated rebuild (2026-12-24):
+Rebuilt from clean base archive libplacebo-7.388.0-vp-source.zip (a89f8241, SHA256
+66a63ad2a2dbcc7fc17ce2483f5b03db4b07b55163f70291a48fa74340b3dbc9) with patches
+0003, 0004, 0005 (opt-in identity PQ), 0006 (F77 Option B: default-OFF atomic
+switch pl_vpv_set/get_limited_range_btb_wtw; false = exact Bill 16..235/240,
+true = BT.709/BT.2100 footroom/headroom 1..254 / 4..1019 preserving 40 & 980),
+and 0007 (F125: default-OFF atomic switch pl_vpv_set/get_dark_scene_peak_clamp;
+false = exact Bill measure_peak, true = clamp refined peak <= frame_max).
+Build: MSYS2 mingw64 GCC 16.2.0; Meson 1.12.1; Ninja 1.13.2; x64 Release -O3.
+Native meson test: 17 Ok / 0 Fail (including colorspace.c F77/F125 toggle checks
+and real D3D11 GPU dark-scene peak clamp on PQ 0.25 ~5.154 nits:
+off=92.274 nits, on=5.035 nits, restored=92.274 nits across all 3 DXGI adapters).
+Exports: 544 (540 prior + 4 pl_vpv_* switch symbols; lib/libplacebo-388.def and
+lib/libplacebo-388.lib regenerated; include/libplacebo/colorspace.h added).
+DLL SHA256: 46B8D018EF951ABCBAFFD536C553D5C609EDA48E690A7D26AB60DC944D9181CC
+(supersedes 57c0eb5e... above).

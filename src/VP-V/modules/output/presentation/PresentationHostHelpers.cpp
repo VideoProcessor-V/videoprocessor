@@ -304,8 +304,11 @@ namespace Vpv
 			const double measuredHz = h.presentationTelemetry.Snapshot().measuredDisplayHz;
 			const double nominalHz = h.renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
 			const double displayHz = DisplayRefreshBounds::Accepts(measuredHz) ? measuredHz : nominalHz;
+			const size_t preCreditTarget = h.renderAheadPresenter.preCreditQueueTarget.load(std::memory_order_acquire);
 			const size_t activeTarget = h.renderAheadPresenter.activeQueueTarget.load(std::memory_order_acquire);
-			const size_t queueFrames = activeTarget > 0 ? activeTarget : h.earlyUploadQueueTarget.load(std::memory_order_acquire);
+			const size_t queueFrames = preCreditTarget > 0
+				? preCreditTarget
+				: (activeTarget > 0 ? activeTarget : h.earlyUploadQueueTarget.load(std::memory_order_acquire));
 			const RenderAhead::HostSteps::BudgetStep step = RenderAhead::HostSteps::StepDelayBudget(
 				h.renderAheadPresenter, h.renderAheadBudgetVeto, captureRateHz, displayHz, queueFrames, h.renderAheadQueueCredit);
 			if (!step.decided)
@@ -381,6 +384,9 @@ namespace Vpv
 					h.engageFallback("render-ahead", why);
 				return;
 			}
+			// F12: record the new live chain depth on success so ChainDepthSettled() stops recreating every frame.
+			h.renderAheadPresenter.chainDepth = wanted;
+			h.renderAheadChainWantedSince = -1.0;
 			h.renderAheadPresenter.ClearPresentIds();
 			if (h.ensureAutoLimitedFallback)
 				h.ensureAutoLimitedFallback();

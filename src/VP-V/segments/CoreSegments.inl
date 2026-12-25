@@ -94,6 +94,8 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		Vpv::RendererHost::RestoreBillNlsShaderSource(this, nlsShaderSource);
 		Vpv::RendererHost::ForgetVpNlsHostState(this);
 		Vpv::RendererHost::ReleaseVpNlsHook(vpNlsHook, vpNlsHookKey, vpNlsMissingReason);
+		OutputSegments::DestroyDebugOutputStampHook(
+			debugOutputStampHook, debugOutputStampWord, debugOutputStampWordValid);
 		ReleaseFallback("vp_nls_shader");
 		SyncFallback(FallbackCatalog::GeometrySafeFit(false));
 		ReleaseOutputDepthState();
@@ -109,6 +111,12 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		drawHdr10Plus = Hdr10PlusMetadata{};
 	}
 	// Settings seam (refs/107 s2.4): release VP-V state, GPU pools, demand, and fallbacks before NotifyLifecycle(SettingsApplied).
+#if defined(PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH)
+	pl_vpv_set_limited_range_btb_wtw(!settings.pipelineOriginalPathway);
+#endif
+#if defined(PL_VPV_DARK_SCENE_PEAK_CLAMP_SWITCH)
+	pl_vpv_set_dark_scene_peak_clamp(!settings.pipelineOriginalPathway);
+#endif
 	renderAheadPresenter.SetOriginalPathway(settings.pipelineOriginalPathway, RenderAheadNow());
 	vpv.sourceAnalysis.sourceMonitor.SetOriginalPathway(settings.pipelineOriginalPathway);
 	pl_gpu activeGpu = d3d11 ? d3d11->gpu : nullptr;
@@ -966,6 +974,16 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     // (docs/design/upstream-divergence-register.md). Re-asserted every frame on the live colour-map parameters.
     h.bill.colorMapParams.vpv_identity_pq_passthrough = !h.pipelineSlots.OriginalPathway();
 #endif
+#if defined(PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH)
+    // Batch 2A.3 (F77 Option B): limited-range footroom/headroom (40/980 preserved) is default-off so Original
+    // matches Bill's libplacebo-388 bit-for-bit; VP-V turns it on live.
+    pl_vpv_set_limited_range_btb_wtw(!h.pipelineSlots.OriginalPathway());
+#endif
+#if defined(PL_VPV_DARK_SCENE_PEAK_CLAMP_SWITCH)
+    // Batch 2A.3 (F125): dark-scene refined peak clamped <= frame_max is default-off so Original matches Bill's
+    // libplacebo-388 bit-for-bit; VP-V turns it on live.
+    pl_vpv_set_dark_scene_peak_clamp(!h.pipelineSlots.OriginalPathway());
+#endif
     h.dvStage.PrepareToneAndTrims(
         {
             dvVpMapping ? h.vpvSettings.dvToneMapping : dvOriginalTone,
@@ -1569,13 +1587,15 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION,
         h.debander.LastFailureError());
     h.SyncFallback(debandPlan.fallback);
+    const bool debandHdrSource = Vpv::DebandYield::IsHdrTransfer(renderImage.color.transfer);
     h.SyncFallback(FallbackCatalog::VpDeband(
         h.vpvSettings.debandVp != "off",
         h.debandYieldedToVp,
         h.pipelineSlots.Runs(PipelineSlots::Id::RepairDeband),
         h.debander.LastApplyFailed(),
         renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION,
-        h.debander.LastFailureError()));
+        h.debander.LastFailureError(),
+        debandHdrSource));
     if (h.debandYieldedToVp && h.yieldedDebandOn && (h.temporalRenderer.Active() || !debandPlan.libplaceboYields))
     {
         frameParams.deband_params = &h.yieldedDebandParams;
@@ -1671,6 +1691,19 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                 h.activeSettings.quality)
         });
     h.OrderFrameSlotHooks();
+    // B13: attach debug output stamp at OutputHookOrder::Kind::DebugStamp (rank 500, after kQuantiser = 400).
+    // Off by default (VP_DEBUG_OUTPUT_STAMP unset / != "1"): zero hooks, byte-identical output.
+    if (!h.pipelineSlots.OriginalPathway() && h.d3d11 && h.d3d11->gpu)
+    {
+        OutputSegments::AppendDebugOutputStampHook(
+            h.frameHooks,
+            h.d3d11->gpu,
+            h.debugOutputStampHook,
+            h.debugOutputStampWord,
+            h.debugOutputStampWordValid,
+            sourceSequence,
+            0u);
+    }
     // SEAM-24 (WP-24 repeat reuse, call 1 of 3): run strictly after peak_detect_params, color_adjustment,
     // deband_params, ColourDmPre, adaptiveStage.ApplyLight, and OrderFrameSlotHooks() are finalized.
     h.repeatReuse.SetOptions({

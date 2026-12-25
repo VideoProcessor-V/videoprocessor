@@ -139,6 +139,9 @@ namespace FallbackPlainText
 			// Host, module, and segment runtime fallback IDs engaged directly outside FallbackCatalog::AllIds().
 			{ "global shortcuts", "Global keyboard shortcuts could not be registered" },
 			{ "de-judder pair unpack", "Some frames used for smooth motion could not be unpacked on the graphics card, so they are shown without that pair" },
+			{ "hiccup repair", "Hiccup repair cannot act on this native P010/P210 format yet; lost frames are not filled" },
+			{ "de-judder", "De-judder cannot show in-between pictures from this capture source yet" },
+			{ "skeleton tap ring", "Shared frame analysis needed more tap slots than the current cap, so the tap ring was clamped" },
 			{ "S2 placeholder stage", "A processing step is switched on but has no stage to run yet, so it is not applied" },
 			{ "entrance GPU drain", "The entrance processing waits on the graphics card in a slower, safer way" },
 			{ "grain split fill", "The film-grain split could not be computed for this frame" },

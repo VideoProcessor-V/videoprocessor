@@ -1226,6 +1226,37 @@ void VpvHostAccess::OnSettingsLoaded(
 	};
 
 	std::set<std::string> appliedSidecarSections;
+	// F15: apply unmatched base/default sections FIRST and matched sidecar sections in specificity
+	// order BEFORE any legacy host staging rule can overwrite a more-specific profile.
+	if (sidecarOk && !usedLegacyFallback && !ext.pipelineOriginalPathway)
+	{
+		std::vector<Vpv::ProfileRules::MatchedSection> sidecarMatched;
+		std::string sidecarRuleErr;
+		if (Vpv::ProfileRules::SelectSidecarRendererSections(
+				vpvConfig, effectiveRuleLookup, sidecarMatched, &sidecarRuleErr))
+		{
+			// Pass 1: base ("default") sections first.
+			for (const auto& m : sidecarMatched)
+			{
+				if (m.name != "default" || appliedSidecarSections.count(m.section) != 0)
+					continue;
+				applySidecarSection(m.section, m.name, m.contentGated);
+				appliedSidecarSections.insert(m.section);
+			}
+			// Pass 2: matched non-default profile sections override base.
+			for (const auto& m : sidecarMatched)
+			{
+				if (m.name == "default" || appliedSidecarSections.count(m.section) != 0)
+					continue;
+				applySidecarSection(m.section, m.name, m.contentGated);
+				appliedSidecarSections.insert(m.section);
+			}
+		}
+		else if (!sidecarRuleErr.empty())
+		{
+			DebugLog::Log("vpv.cfg: sidecar profile rule evaluation failed: %s", sidecarRuleErr.c_str());
+		}
+	}
 	for (const auto& rule : staging.matchedRules)
 	{
 		if (rule.config != &config)
@@ -1233,6 +1264,14 @@ void VpvHostAccess::OnSettingsLoaded(
 		if (sidecarOk)
 		{
 			const std::string normSection = ConfigFile::NormalizeName(rule.section);
+			if (appliedSidecarSections.count(normSection) != 0)
+				continue;
+			// F15: never let an unmatched "default" section from host order overwrite an already-applied profile.
+			if (!usedLegacyFallback && !ext.pipelineOriginalPathway &&
+				ConfigFile::NormalizeName(rule.name) == "default" && !appliedSidecarSections.empty())
+			{
+				continue;
+			}
 			if (!usedLegacyFallback && !ext.pipelineOriginalPathway)
 			{
 				std::string sidecarWhen;
@@ -1252,25 +1291,13 @@ void VpvHostAccess::OnSettingsLoaded(
 			appliedSidecarSections.insert(normSection);
 		}
 	}
+	// CT-32: surface visible warning when a Default section existed but was not applied.
 	if (sidecarOk && !usedLegacyFallback && !ext.pipelineOriginalPathway)
 	{
-		std::vector<Vpv::ProfileRules::MatchedSection> sidecarMatched;
-		std::string sidecarRuleErr;
-		if (Vpv::ProfileRules::SelectSidecarRendererSections(
-				vpvConfig, effectiveRuleLookup, sidecarMatched, &sidecarRuleErr))
-		{
-			for (const auto& m : sidecarMatched)
-			{
-				if (appliedSidecarSections.count(m.section) != 0)
-					continue;
-				applySidecarSection(m.section, m.name, m.contentGated);
-				appliedSidecarSections.insert(m.section);
-			}
-		}
-		else if (!sidecarRuleErr.empty())
-		{
-			DebugLog::Log("vpv.cfg: sidecar profile rule evaluation failed: %s", sidecarRuleErr.c_str());
-		}
+		const std::string defWarn =
+			::RendererProfileConfig::DefaultSectionNotAppliedWarning(vpvConfig, appliedSidecarSections);
+		if (!defWarn.empty())
+			DebugLog::Log("vpv.cfg: %s", defWarn.c_str());
 	}
 	staging.matchedRules.clear();
 
@@ -1306,6 +1333,12 @@ void VpvHostAccess::OnSettingsLoaded(
 		chromaUpscaler = overrides.chromaUpscaler
 			? std::string(overrides.chromaUpscaler)
 			: vpvChroma;
+		// F106 (Owner 12-05): on VP-V, override explicit Bill lanczos -> auto with or without vpv.cfg.
+		if (ConfigFile::NormalizeName(chromaUpscaler) == "lanczos")
+		{
+			DebugLog::Log("VP-V override (F106): chroma_upscale 'lanczos' -> 'auto'");
+			chromaUpscaler = "auto";
+		}
 		const bool outputDitherOff = CalibrationLutHost::ContainsSlotToken(ext.pipelineSlotsOff, "output.dither");
 		if (!outputDitherOff)
 		{
@@ -1313,6 +1346,12 @@ void VpvHostAccess::OnSettingsLoaded(
 				dithering = vpvDithering;
 			else if (hasVpvDithering)
 				dithering = vpvDithering;
+		}
+		// F106 (Owner 12-05): on VP-V, override explicit Bill white_noise -> blue_noise with or without vpv.cfg.
+		if (!outputDitherOff && ConfigFile::NormalizeName(dithering) == "white_noise")
+		{
+			DebugLog::Log("VP-V override (F106): dithering 'white_noise' -> 'blue_noise'");
+			dithering = "blue_noise";
 		}
 		if (hasVpvSubtitleHoldMs)
 			subtitleHoldMs = vpvSubtitleHoldMs;

@@ -1,0 +1,197 @@
+From 65e1f05c8c0096b924384f1057c6d14cfe9f8b94 Mon Sep 17 00:00:00 2001
+From: VP-V <vp-v@local>
+Date: Thu, 24 Dec 2026 20:52:03 -0500
+Subject: [PATCH 6/7] colorspace: opt-in atomic switch to keep BTB/WTW in
+ limited-range limits
+
+---
+ src/colorspace.c                    | 33 ++++++++--
+ src/include/libplacebo/colorspace.h |  9 +++
+ src/tests/colorspace.c              | 93 +++++++++++++++++++++++++++++
+ 3 files changed, 131 insertions(+), 4 deletions(-)
+
+diff --git a/src/colorspace.c b/src/colorspace.c
+index f938c23..3531566 100644
+--- a/src/colorspace.c
++++ b/src/colorspace.c
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include <math.h>
++#include <stdatomic.h>
+ 
+ #include "common.h"
+ #include "colorspace.h"
+@@ -244,6 +245,18 @@ float pl_color_repr_code_scale(struct pl_color_repr *repr, int *out_depth)
+     return scale;
+ }
+ 
++static atomic_bool pl_vpv_btb_wtw_enabled = ATOMIC_VAR_INIT(false);
++
++void pl_vpv_set_limited_range_btb_wtw(bool enable)
++{
++    atomic_store_explicit(&pl_vpv_btb_wtw_enabled, enable, memory_order_release);
++}
++
++bool pl_vpv_get_limited_range_btb_wtw(void)
++{
++    return atomic_load_explicit(&pl_vpv_btb_wtw_enabled, memory_order_acquire);
++}
++
+ void pl_color_repr_limits(const struct pl_color_repr *repr,
+                           float out_min[4], float out_max[4])
+ {
+@@ -256,10 +269,22 @@ void pl_color_repr_limits(const struct pl_color_repr *repr,
+     const float max_value = ((1LL << col_bits) - 1) << bits->bit_shift;
+     float ymin, ymax, cmin, cmax;
+     if (pl_color_levels_guess(repr) == PL_COLOR_LEVELS_LIMITED) {
+-        const int shift = col_bits + bits->bit_shift - 8;
+-        ymin = cmin = 16 << shift;
+-        ymax = 235 << shift;
+-        cmax = 240 << shift;
++        if (pl_vpv_get_limited_range_btb_wtw()) {
++            // The permissible range of a limited range signal is every code
++            // except the reserved timing references (8-bit 0 and 255, 10-bit
++            // 0-3 and 1020-1023; ITU-R BT.709, BT.2100). Footroom and headroom
++            // are legal and carry real below-black/above-white content, so they
++            // are kept identically on all three channels.
++            const int cshift = PL_MAX(col_bits - 8, 0);
++            const long long top = PL_MIN((255LL << cshift) - 1, (1LL << col_bits) - 1);
++            ymin = cmin = (1LL << cshift) << bits->bit_shift;
++            ymax = cmax = top << bits->bit_shift;
++        } else {
++            const int shift = col_bits + bits->bit_shift - 8;
++            ymin = cmin = 16 << shift;
++            ymax = 235 << shift;
++            cmax = 240 << shift;
++        }
+     } else {
+         ymin = cmin = 0;
+         ymax = cmax = max_value;
+diff --git a/src/include/libplacebo/colorspace.h b/src/include/libplacebo/colorspace.h
+index 3a801b3..c5c70fe 100644
+--- a/src/include/libplacebo/colorspace.h
++++ b/src/include/libplacebo/colorspace.h
+@@ -217,6 +217,15 @@ PL_API float pl_color_repr_normalize(struct pl_color_repr *repr);
+ PL_API void pl_color_repr_limits(const struct pl_color_repr *repr,
+                                  float out_min[4], float out_max[4]);
+ 
++// VP-V fork (patch 0006, F77 Option B): opt-in switch to keep legal
++// footroom/headroom (BTB/WTW) in `pl_color_repr_limits()` for limited-range
++// signals, reserving only timing reference codes (8-bit 0/255, 10-bit
++// 0-3/1020-1023; ITU-R BT.709, BT.2100). Default false: upstream nominal
++// 16-235/240 limits are returned unchanged unless enabled.
++#define PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH 1
++PL_API void pl_vpv_set_limited_range_btb_wtw(bool enable);
++PL_API bool pl_vpv_get_limited_range_btb_wtw(void);
++
+ // Guesses the best color levels based on the specified color levels and
+ // falling back to using the color system instead. YCbCr-like systems are
+ // assumed to be TV range, otherwise this defaults to PC range.
+diff --git a/src/tests/colorspace.c b/src/tests/colorspace.c
+index 497068d..de42ae4 100644
+--- a/src/tests/colorspace.c
++++ b/src/tests/colorspace.c
+@@ -375,6 +375,99 @@ int main()
+ 
+ #undef BITVALUES
+ 
++    // Default MUST be false (upstream Bill/Original nominal limits)
++    REQUIRE(!pl_vpv_get_limited_range_btb_wtw());
++
++    for (int i = 0; i < PL_ARRAY_SIZE(limit_tests); i++) {
++        float min[4], max[4];
++        pl_color_repr_limits(&limit_tests[i].repr, min, max);
++        for (int c = 0; c < 4; c++) {
++            REQUIRE_FEQ(min[c], limit_tests[i].min[c], 1e-6);
++            REQUIRE_FEQ(max[c], limit_tests[i].max[c], 1e-6);
++        }
++    }
++
++    // VP-V F77 Option B: when enabled, limited range keeps legal BTB/WTW
++    // footroom/headroom identically on all three color channels.
++#define BITVALUES(N, a, b, c, d) {                              \
++    (a) / ((1LL << (N)) - 1.0f), (b) / ((1LL << (N)) - 1.0f),   \
++    (c) / ((1LL << (N)) - 1.0f), (d) / ((1LL << (N)) - 1.0f),   \
++}
++    static const struct {
++        struct pl_color_repr repr;
++        float min[4], max[4];
++    } limit_tests_vpv[] = {
++        {
++            .repr.levels = PL_COLOR_LEVELS_LIMITED,
++            .min  = BITVALUES(8,   1,   1,   1,   0),
++            .max  = BITVALUES(8, 254, 254, 254, 255),
++        }, {
++            .repr.levels = PL_COLOR_LEVELS_LIMITED,
++            .repr.bits = { .color_depth = 10, .sample_depth = 16 },
++            .min  = BITVALUES(16,    4,    4,    4,    0),
++            .max  = BITVALUES(16, 1019, 1019, 1019, 1023),
++        }, {
++            .repr.levels = PL_COLOR_LEVELS_LIMITED,
++            .repr.bits = { .color_depth = 10, .sample_depth = 16, .bit_shift = 6 },
++            .min  = BITVALUES(16,   256,   256,   256,     0),
++            .max  = BITVALUES(16, 65216, 65216, 65216, 65472),
++        }, {
++            .repr.levels = PL_COLOR_LEVELS_LIMITED,
++            .repr.bits = { .color_depth = 16 },
++            .min  = BITVALUES(16,   256,   256,   256,     0),
++            .max  = BITVALUES(16, 65279, 65279, 65279, 65535),
++        }, {
++            .repr.sys    = PL_COLOR_SYSTEM_RGB,
++            .repr.levels = PL_COLOR_LEVELS_LIMITED,
++            .repr.bits = { .color_depth = 10, .sample_depth = 10 },
++            .min  = BITVALUES(10,    4,    4,    4,    0),
++            .max  = BITVALUES(10, 1019, 1019, 1019, 1023),
++        }, {
++            // 8-bit precision in a 10-bit sample (MSB-aligned)
++            .repr.sys    = PL_COLOR_SYSTEM_RGB,
++            .repr.levels = PL_COLOR_LEVELS_LIMITED,
++            .repr.bits = { .color_depth = 8, .sample_depth = 10, .bit_shift = 2 },
++            .min  = BITVALUES(10,    4,    4,    4,    0),
++            .max  = BITVALUES(10, 1016, 1016, 1016, 1020),
++        }, {
++            .repr.levels = PL_COLOR_LEVELS_FULL,
++            .repr.bits = { .color_depth = 10, .sample_depth = 16 },
++            .min  = BITVALUES(16,    0,    0,    0,    0),
++            .max  = BITVALUES(16, 1023, 1023, 1023, 1023),
++        },
++    };
++#undef BITVALUES
++
++    pl_vpv_set_limited_range_btb_wtw(true);
++    REQUIRE(pl_vpv_get_limited_range_btb_wtw());
++    for (int i = 0; i < PL_ARRAY_SIZE(limit_tests_vpv); i++) {
++        float min[4], max[4];
++        pl_color_repr_limits(&limit_tests_vpv[i].repr, min, max);
++        for (int c = 0; c < 4; c++) {
++            REQUIRE_FEQ(min[c], limit_tests_vpv[i].min[c], 1e-6);
++            REQUIRE_FEQ(max[c], limit_tests_vpv[i].max[c], 1e-6);
++        }
++    }
++
++    // Explicitly verify 10-bit BTB code 40 and WTW code 980 are preserved
++    {
++        struct pl_color_repr r10 = {
++            .levels = PL_COLOR_LEVELS_LIMITED,
++            .bits = { .color_depth = 10, .sample_depth = 16 },
++        };
++        float min[4], max[4];
++        pl_color_repr_limits(&r10, min, max);
++        const float code40  =  40.0f / 65535.0f;
++        const float code980 = 980.0f / 65535.0f;
++        for (int c = 0; c < 3; c++) {
++            REQUIRE_CMP(code40,  >=, min[c], "f");
++            REQUIRE_CMP(code980, <=, max[c], "f");
++        }
++    }
++
++    // Resetting back to false must restore upstream nominal 16..235/240 limits
++    pl_vpv_set_limited_range_btb_wtw(false);
++    REQUIRE(!pl_vpv_get_limited_range_btb_wtw());
+     for (int i = 0; i < PL_ARRAY_SIZE(limit_tests); i++) {
+         float min[4], max[4];
+         pl_color_repr_limits(&limit_tests[i].repr, min, max);
+-- 
+2.56.0.windows.2
+

@@ -12,7 +12,7 @@ namespace AdaptiveDownscale
 {
 	struct Settings
 	{
-		float wBase = 1.0f;
+		float wBase = 0.2f;
 		float edgeLo = 8.0f, edgeHi = 40.0f;       // 8-bit codes (gradient)
 		float grainLo = 2.0f, grainHi = 8.0f;      // 8-bit codes (Laplacian energy)
 		float grainFloor = 0.4f;

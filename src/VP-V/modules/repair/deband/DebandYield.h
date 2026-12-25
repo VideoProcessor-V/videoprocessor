@@ -33,11 +33,17 @@ namespace DebandYield
 		return snap;
 	}
 
-	// The single yield law. Never under the Original pathway.
-	inline bool Decide(const BillDebandSnapshot& bill, bool exclusive, const std::string& debandVp, bool grainGuard,
-		bool originalPathway)
+	// F54: true when source transfer is HDR (PQ or HLG).
+	inline bool IsHdrTransfer(pl_color_transfer trc)
 	{
-		if (originalPathway)
+		return trc == PL_COLOR_TRC_PQ || trc == PL_COLOR_TRC_HLG;
+	}
+
+	// The single yield law. Never under the Original pathway, and never on HDR PQ/HLG sources (F54).
+	inline bool Decide(const BillDebandSnapshot& bill, bool exclusive, const std::string& debandVp, bool grainGuard,
+		bool originalPathway, bool hdrSource = false)
+	{
+		if (originalPathway || hdrSource)
 			return false;
 		return exclusive && debandVp != "off" && grainGuard && bill.eligible;
 	}

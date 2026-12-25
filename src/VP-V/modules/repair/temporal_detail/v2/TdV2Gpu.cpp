@@ -526,7 +526,7 @@ namespace Gpu
 			}
 			if (standIns != nullptr)
 			{
-				standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2GpuEngine::ProcessFrameGpu no split: fine band untouched");
+				standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2GpuEngine::ProcessFrameGpu no split: fine band untouched; low and middle bands are still averaged");
 				standIns->Engage(StandInKind::NoSplitCarryAndBankSkipped, "TdV2GpuEngine::ProcessFrameGpu no split: carry/bank skipped");
 			}
 		}

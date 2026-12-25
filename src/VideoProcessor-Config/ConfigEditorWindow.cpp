@@ -4117,6 +4117,8 @@ bool ConfigEditorWindow::saveChanges()
 			QString::fromUtf8(applied.action)));
 		return true;
 	}
+    if (!VpvConfigEditorAccess::ConfirmOverwriteHostConfigIfChanged(*this, *document_)) // VPV-HOOK
+        return false; // VPV-HOOK
     // Config is the interactive authority for this file. Save the user's
     // validated editor state instead of refusing a stale-file conflict.
     if (!ConfigEditorCore::SaveSafely(*document_, result, error, true))
@@ -9092,6 +9094,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         }
         const QString old = state->section;
         if (!document_->RenameSection(old.toStdString(), renamed.toStdString())) return;
+        VpvConfigEditorAccess::OnHostProfileRenamed(*this, old, renamed); // VPV-HOOK
         if (sectionPrefix == QStringLiteral("vprenderer.viewport") ||
             sectionPrefix == QStringLiteral("vprenderer.zoom") || sectionPrefix == QStringLiteral("vprenderer.subtitles"))
             document_->SetKnown(renamed.toStdString(), "label", requested.toLocal8Bit().constData());

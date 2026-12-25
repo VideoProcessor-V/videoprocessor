@@ -287,6 +287,19 @@ namespace OutputSegments
 	void OrderSlotHooksInPlace(std::vector<const pl_hook*>& frameHooks,
 		const std::vector<std::pair<const pl_hook*, PipelineSlots::Id>>& frameSlotHooks,
 		const PipelineSlots::Registry& pipelineSlots);
+	// B13: debug-only output frame stamp (VP_DEBUG_OUTPUT_STAMP=1); rank 500 after kQuantiser (400).
+	void AppendDebugOutputStampHook(
+		std::vector<const pl_hook*>& frameHooks,
+		pl_gpu gpu,
+		const pl_hook*& cachedHook,
+		uint64_t& cachedWord,
+		bool& cachedValid,
+		uint64_t sourceSequence,
+		uint32_t outputIndex);
+	void DestroyDebugOutputStampHook(
+		const pl_hook*& cachedHook,
+		uint64_t& cachedWord,
+		bool& cachedValid);
 	void TraceFrameHookListIfEnabled(const void* renderer, const pl_render_params& frameParams,
 		const std::vector<std::pair<const pl_hook*, PipelineSlots::Id>>& frameSlotHooks,
 		const CustomHookChain::Chain& customHooks, const pl_hook* submittedNls, bool (*readEnv)());

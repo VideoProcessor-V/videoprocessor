@@ -2551,9 +2551,9 @@ namespace Vpv
 				{ "camera_use_dejudder", "Use in the de-judder", "Key camera_use_dejudder.", false },
 				{ "camera_use_drive", "Use in Dynamic Drive (pan damping)", "Key camera_use_drive. Enables P7 camera pan-energy damping in LED Dynamic Drive (default off).", false },
 				{ "camera_fit_water_exclude", "Fit: leave out water blocks",
-					"Key camera_fit_water_exclude. Water-like blocks are left out of the camera fit. Default off.", false },
+					"Key camera_fit_water_exclude. Water-like blocks are left out of the camera fit. Default on when Camera model is on (set off explicitly to disable).", false },
 				{ "camera_fit_dyn_texture", "Fit: dynamic-texture veto",
-					"Key camera_fit_dyn_texture. A water-like whole-frame field is never a usable camera. Default off.", false },
+					"Key camera_fit_dyn_texture. A water-like whole-frame field is never a usable camera. Default on when Camera model is on (set off explicitly to disable).", false },
 				{ "camera_fit_static_camera", "Fit: static-camera hypothesis",
 					"Key camera_fit_static_camera. A static background that explains the picture border better demotes the fit. Default off.", false },
 			};
@@ -2573,14 +2573,6 @@ namespace Vpv
 				"request is shown under Fallbacks engaged."));
 			card.Form()->addRow(QStringLiteral("Diagnostic overlay"), overlay);
 
-			// OD-02: expose [vpv.camera] camera_ahead_fit directly inside Developer > Camera diagnostics
-			// (stays synced with expert.camera_ahead_fit via RefreshAll, matches its VP-V/Original enablement).
-			auto* cameraAheadFit = new QCheckBox(QStringLiteral("Ahead camera fit (experimental, default off)"));
-			cameraAheadFit->setObjectName(ObjectName(QStringLiteral("camera.camera_ahead_fit")));
-			cameraAheadFit->setToolTip(QStringLiteral(
-				"Key camera_ahead_fit ([vpv.camera]). Experimental, off by default; applies live and feeds the camera fit from ahead NVOF pairs."));
-			card.Form()->addRow(QStringLiteral("Camera ahead fit"), cameraAheadFit);
-
 			std::vector<QCheckBox*> boxes;
 			for (const Box& b : kBoxes)
 			{
@@ -2596,7 +2588,8 @@ namespace Vpv
 			status->setObjectName(ObjectName(QStringLiteral("camera.status")));
 			card.Add(status);
 
-			// An off box removes the key (empty value): off is the default.
+			// F143 / F176: write explicit "off" (matching expert.camera_ahead_fit) so unticking always disables,
+			// including profile-defaulted fit switches (camera_fit_water_exclude, camera_fit_dyn_texture).
 			const auto write = [state, camSection](const QString& key, const QString& value)
 			{
 				if (state->refreshing || !state->host.setValue) return;
@@ -2606,22 +2599,16 @@ namespace Vpv
 			{
 				if (i >= 0) write(QStringLiteral("camera_model_overlay"), overlay->itemData(i).toString());
 			});
-			QObject::connect(cameraAheadFit, &QCheckBox::toggled, cameraAheadFit, [state, camSection](bool on)
-			{
-				if (state->refreshing || !state->host.setValue) return;
-				state->host.setValue(camSection, QStringLiteral("camera_ahead_fit"), on ? QStringLiteral("on") : QStringLiteral("off"));
-				state->RefreshAll();
-			});
 			for (size_t i = 0; i < boxes.size(); ++i)
 			{
 				const QString key = QString::fromLatin1(kBoxes[i].key);
 				QObject::connect(boxes[i], &QCheckBox::toggled, boxes[i], [write, key](bool on)
 				{
-					write(key, on ? QStringLiteral("on") : QString());
+					write(key, on ? QStringLiteral("on") : QStringLiteral("off"));
 				});
 			}
 
-			state->refreshers.push_back([overlay, cameraAheadFit, boxes, camSection](const std::shared_ptr<State>& state)
+			state->refreshers.push_back([overlay, boxes, camSection](const std::shared_ptr<State>& state)
 			{
 				const auto get = [&](const QString& section, const QString& key)
 				{
@@ -2648,19 +2635,21 @@ namespace Vpv
 					overlay->setEnabled(enabled);
 					SetGreyReason(overlay, reason);
 				}
-				{
-					const QSignalBlocker blocker(cameraAheadFit);
-					cameraAheadFit->setChecked(isOn(get(camSection, QStringLiteral("camera_ahead_fit"))));
-					cameraAheadFit->setEnabled(!original);
-					SetGreyReason(cameraAheadFit, original ? originalReason : QString());
-				}
 				const int prefix = ObjectName(QStringLiteral("camera.")).size();
 				const QString unwiredReason = QStringLiteral("Greyed: not yet wired in downstream modules.");
 				for (size_t i = 0; i < boxes.size(); ++i)
 				{
 					QCheckBox* box = boxes[i];
 					const QSignalBlocker blocker(box);
-					box->setChecked(isOn(get(camSection, box->objectName().mid(prefix))));
+					// F143 / F176: show the running value; camera_fit_water_exclude and camera_fit_dyn_texture
+					// default ON via CameraSettings::ActiveProfileFit() when not explicitly set to "off".
+					const QString key = box->objectName().mid(prefix);
+					const QString val = get(camSection, key);
+					const bool defaultOn =
+						key == QStringLiteral("camera_fit_water_exclude") ||
+						key == QStringLiteral("camera_fit_dyn_texture");
+					const bool isOff = val.compare(QStringLiteral("off"), Qt::CaseInsensitive) == 0;
+					box->setChecked(isOn(val) ? true : isOff ? false : defaultOn);
 					if (kBoxes[i].unwired)
 					{
 						box->setEnabled(false);
@@ -3027,30 +3016,187 @@ namespace Vpv
 				state->host.setValue(section, QStringLiteral("resync_event"), resync->itemData(i).toString());
 			});
 
-			// The module order: slot names moved within their zone.
-			auto* order = new QLineEdit;
-			order->setObjectName(ObjectName(QStringLiteral("expert.pipeline_order")));
-			order->setPlaceholderText(QStringLiteral("the designed order, e.g. repair.encoding, scaling.rebase"));
-			order->setToolTip(QStringLiteral("Key pipeline_order: the slots to move, in their new order (comma separated). "
+			// CT-30: Zone-locked reorderable module order list backed by PipelineSlots::Registry::SetOrderByNames.
+			auto* orderContainer = new QWidget;
+			auto* orderRow = new QHBoxLayout(orderContainer);
+			orderRow->setContentsMargins(0, 0, 0, 0);
+			orderRow->setSpacing(6);
+			auto* orderList = new QListWidget;
+			orderList->setObjectName(ObjectName(QStringLiteral("expert.pipeline_order")));
+			orderList->setSelectionMode(QAbstractItemView::SingleSelection);
+			orderList->setMaximumHeight(200);
+			orderList->setToolTip(QStringLiteral("Key pipeline_order: reorder movable slots within their zone. "
 				"Each slot stays in its zone; the check below uses the renderer's own rules."));
+			auto* orderBtns = new QVBoxLayout;
+			orderBtns->setContentsMargins(0, 0, 0, 0);
+			orderBtns->setSpacing(4);
+			auto* orderUp = new QPushButton(QStringLiteral("Move up"));
+			orderUp->setObjectName(ObjectName(QStringLiteral("expert.pipeline_order.up")));
+			auto* orderDown = new QPushButton(QStringLiteral("Move down"));
+			orderDown->setObjectName(ObjectName(QStringLiteral("expert.pipeline_order.down")));
+			auto* orderReset = new QPushButton(QStringLiteral("Reset"));
+			orderReset->setObjectName(ObjectName(QStringLiteral("expert.pipeline_order.reset")));
+			orderBtns->addWidget(orderUp);
+			orderBtns->addWidget(orderDown);
+			orderBtns->addWidget(orderReset);
+			orderBtns->addStretch(1);
+			orderRow->addWidget(orderList, 1);
+			orderRow->addLayout(orderBtns);
 			auto* orderStatus = Help(QString());
 			orderStatus->setObjectName(ObjectName(QStringLiteral("expert.pipeline_order.status")));
-			form->addRow(QStringLiteral("Module order"), order);
+			form->addRow(QStringLiteral("Module order"), orderContainer);
 			form->addRow(QString(), orderStatus);
-			QObject::connect(order, &QLineEdit::editingFinished, order, [state, order, orderStatus, section]()
+			const auto zoneLabel = [](PipelineSlots::Zone z) -> QString
 			{
-				if (!state->host.setValue) return;
-				const QString normalized = order->text().trimmed().toLower();
-				const std::string text = normalized.toStdString();
+				switch (z)
+				{
+				case PipelineSlots::Zone::FrontEnd: return QStringLiteral("Front-end");
+				case PipelineSlots::Zone::Libplacebo: return QStringLiteral("Libplacebo");
+				case PipelineSlots::Zone::OutputHooks: return QStringLiteral("Output hooks");
+				case PipelineSlots::Zone::Quantise: return QStringLiteral("Quantise");
+				case PipelineSlots::Zone::Present: return QStringLiteral("Present");
+				default: return QStringLiteral("Host");
+				}
+			};
+			const auto buildOrderSetting = [](const std::vector<PipelineSlots::Id>& current) -> QString
+			{
+				const std::vector<PipelineSlots::Id> def = PipelineSlots::DefaultOrder();
+				QStringList changed;
+				const size_t n = (std::min)(current.size(), def.size());
+				for (size_t i = 0; i < n; ++i)
+				{
+					if (current[i] != def[i])
+						changed << QString::fromLatin1(PipelineSlots::Get(current[i]).name);
+				}
+				return changed.join(QStringLiteral(", "));
+			};
+			const auto readOrderIds = [orderList]() -> std::vector<PipelineSlots::Id>
+			{
+				std::vector<PipelineSlots::Id> out;
+				out.reserve(static_cast<size_t>(orderList->count()));
+				for (int i = 0; i < orderList->count(); ++i)
+					out.push_back(static_cast<PipelineSlots::Id>(orderList->item(i)->data(Qt::UserRole).toInt()));
+				return out;
+			};
+			const auto populateOrderList = [orderList, zoneLabel](const std::vector<PipelineSlots::Id>& fullOrder,
+				int selectId = -1)
+			{
+				const QSignalBlocker blocker(orderList);
+				orderList->clear();
+				int selectedRow = -1;
+				for (PipelineSlots::Id id : fullOrder)
+				{
+					const PipelineSlots::Zone z = PipelineSlots::ZoneOf(id);
+					if (z == PipelineSlots::Zone::Host)
+						continue;
+					const bool movable = PipelineSlots::ContractOf(id).movable;
+					const QString label = movable
+						? QStringLiteral("[%1] %2").arg(zoneLabel(z), QString::fromLatin1(PipelineSlots::Get(id).name))
+						: QStringLiteral("[%1] %2 (fixed)").arg(zoneLabel(z), QString::fromLatin1(PipelineSlots::Get(id).name));
+					auto* item = new QListWidgetItem(label, orderList);
+					item->setData(Qt::UserRole, static_cast<int>(id));
+					if (!movable)
+						item->setFlags(item->flags() & ~Qt::ItemIsEnabled);
+					if (selectId >= 0 && static_cast<int>(id) == selectId)
+						selectedRow = orderList->count() - 1;
+				}
+				if (selectedRow >= 0)
+					orderList->setCurrentRow(selectedRow);
+			};
+			const auto updateOrderButtons = [orderList, orderUp, orderDown, orderReset, buildOrderSetting, readOrderIds](bool original)
+			{
+				bool canUp = false;
+				bool canDown = false;
+				if (!original)
+				{
+					const int row = orderList->currentRow();
+					if (row >= 0 && row < orderList->count())
+					{
+						const auto id = static_cast<PipelineSlots::Id>(orderList->item(row)->data(Qt::UserRole).toInt());
+						const auto zone = PipelineSlots::ZoneOf(id);
+						if (PipelineSlots::ContractOf(id).movable)
+						{
+							if (row > 0)
+							{
+								const auto prevId = static_cast<PipelineSlots::Id>(orderList->item(row - 1)->data(Qt::UserRole).toInt());
+								canUp = PipelineSlots::ZoneOf(prevId) == zone && PipelineSlots::ContractOf(prevId).movable;
+							}
+							if (row + 1 < orderList->count())
+							{
+								const auto nextId = static_cast<PipelineSlots::Id>(orderList->item(row + 1)->data(Qt::UserRole).toInt());
+								canDown = PipelineSlots::ZoneOf(nextId) == zone && PipelineSlots::ContractOf(nextId).movable;
+							}
+						}
+					}
+				}
+				orderUp->setEnabled(canUp);
+				orderDown->setEnabled(canDown);
+				std::vector<PipelineSlots::Id> full = PipelineSlots::DefaultOrder();
+				const std::vector<PipelineSlots::Id> displayed = readOrderIds();
+				size_t dispIdx = 0;
+				for (PipelineSlots::Id& slotId : full)
+				{
+					if (PipelineSlots::ZoneOf(slotId) != PipelineSlots::Zone::Host && dispIdx < displayed.size())
+						slotId = displayed[dispIdx++];
+				}
+				orderReset->setEnabled(!original && !buildOrderSetting(full).isEmpty());
+			};
+			const auto moveOrderItem = [state, orderList, orderStatus, section, readOrderIds, buildOrderSetting,
+				populateOrderList, updateOrderButtons](int delta)
+			{
+				if (!state->host.setValue || state->refreshing) return;
+				const int row = orderList->currentRow();
+				const int target = row + delta;
+				if (row < 0 || target < 0 || target >= orderList->count()) return;
+				const std::vector<PipelineSlots::Id> displayed = readOrderIds();
+				const PipelineSlots::Id idA = displayed[static_cast<size_t>(row)];
+				const PipelineSlots::Id idB = displayed[static_cast<size_t>(target)];
+				if (PipelineSlots::ZoneOf(idA) != PipelineSlots::ZoneOf(idB))
+				{
+					orderStatus->setText(QStringLiteral("Not saved: a slot cannot move out of its zone."));
+					return;
+				}
+				if (!PipelineSlots::ContractOf(idA).movable || !PipelineSlots::ContractOf(idB).movable)
+				{
+					orderStatus->setText(QStringLiteral("Not saved: a fixed slot cannot move."));
+					return;
+				}
+				std::vector<PipelineSlots::Id> nonHost = displayed;
+				std::swap(nonHost[static_cast<size_t>(row)], nonHost[static_cast<size_t>(target)]);
+				std::vector<PipelineSlots::Id> candidate = PipelineSlots::DefaultOrder();
+				size_t dispIdx = 0;
+				for (PipelineSlots::Id& slotId : candidate)
+				{
+					if (PipelineSlots::ZoneOf(slotId) != PipelineSlots::Zone::Host && dispIdx < nonHost.size())
+						slotId = nonHost[dispIdx++];
+				}
+				const QString setting = buildOrderSetting(candidate);
 				PipelineSlots::Registry check;
 				std::string reason;
-				if (!check.SetOrderByNames(text, &reason))
+				if (!check.SetOrderByNames(setting.toStdString(), &reason))
 				{
 					orderStatus->setText(QStringLiteral("Not saved: ") + QString::fromStdString(reason) + QLatin1Char('.'));
 					return;
 				}
-				orderStatus->setText(text.empty() ? QStringLiteral("The designed order.") : QStringLiteral("Accepted."));
-				state->host.setValue(section, QStringLiteral("pipeline_order"), normalized);
+				populateOrderList(check.CurrentOrder(), static_cast<int>(idA));
+				orderStatus->setText(setting.isEmpty() ? QStringLiteral("The designed order.") : QStringLiteral("Accepted."));
+				state->host.setValue(section, QStringLiteral("pipeline_order"), setting);
+				updateOrderButtons(!state->vpvOn);
+			};
+			QObject::connect(orderList, &QListWidget::currentRowChanged, orderList, [state, updateOrderButtons](int)
+			{
+				updateOrderButtons(!state->vpvOn);
+			});
+			QObject::connect(orderUp, &QPushButton::clicked, orderUp, [moveOrderItem]() { moveOrderItem(-1); });
+			QObject::connect(orderDown, &QPushButton::clicked, orderDown, [moveOrderItem]() { moveOrderItem(1); });
+			QObject::connect(orderReset, &QPushButton::clicked, orderReset,
+				[state, orderStatus, section, populateOrderList, updateOrderButtons]()
+			{
+				if (!state->host.setValue || state->refreshing) return;
+				populateOrderList(PipelineSlots::DefaultOrder());
+				orderStatus->setText(QStringLiteral("The designed order."));
+				state->host.setValue(section, QStringLiteral("pipeline_order"), QString());
+				updateOrderButtons(!state->vpvOn);
 			});
 
 			// Slots switched off at slot level (zero cost: no pass, no hook).
@@ -3141,7 +3287,8 @@ namespace Vpv
 				state->RefreshAll();
 			});
 
-			state->refreshers.push_back([entranceOnce, merged, drain, resync, hdrInference, order, slotsOff,
+			state->refreshers.push_back([entranceOnce, merged, drain, resync, hdrInference, orderList, orderUp, orderDown, orderReset, orderStatus,
+				populateOrderList, readOrderIds, updateOrderButtons, slotsOff,
 				analysisLane, cameraLink, cameraAheadFit, faceDetect, section, skelSection, camSection](const std::shared_ptr<State>& state)
 			{
 				const auto get = [&](const char* key) { return state->host.value ? state->host.value(section, QString::fromLatin1(key)).trimmed() : QString(); };
@@ -3208,9 +3355,36 @@ namespace Vpv
 					faceDetect->setEnabled(!original);
 					SetGreyReason(faceDetect, origTip);
 				}
-				if (!order->hasFocus()) order->setText(get("pipeline_order"));
-				order->setEnabled(!original);
-				SetGreyReason(order, origTip);
+				{
+					const QString orderText = get("pipeline_order").trimmed().toLower();
+					PipelineSlots::Registry reg;
+					std::string reason;
+					const bool ok = reg.SetOrderByNames(orderText.toStdString(), &reason);
+					const std::vector<PipelineSlots::Id> desiredFull = ok ? reg.CurrentOrder() : PipelineSlots::DefaultOrder();
+					std::vector<PipelineSlots::Id> desiredNonHost;
+					for (PipelineSlots::Id id : desiredFull)
+						if (PipelineSlots::ZoneOf(id) != PipelineSlots::Zone::Host)
+							desiredNonHost.push_back(id);
+					if (readOrderIds() != desiredNonHost)
+					{
+						int selectedId = -1;
+						if (auto* cur = orderList->currentItem())
+							selectedId = cur->data(Qt::UserRole).toInt();
+						populateOrderList(desiredFull, selectedId);
+					}
+					if (!ok)
+						orderStatus->setText(QStringLiteral("Not saved: ") + QString::fromStdString(reason) + QLatin1Char('.'));
+					else if (orderText.isEmpty())
+						orderStatus->setText(QStringLiteral("The designed order."));
+					else
+						orderStatus->setText(QStringLiteral("Accepted."));
+					orderList->setEnabled(!original);
+					SetGreyReason(orderList, origTip);
+					SetGreyReason(orderUp, origTip);
+					SetGreyReason(orderDown, origTip);
+					SetGreyReason(orderReset, origTip);
+					updateOrderButtons(original);
+				}
 				if (!slotsOff->hasFocus()) slotsOff->setText(get("pipeline_slots_off"));
 				slotsOff->setEnabled(!original);
 				SetGreyReason(slotsOff, origTip);
@@ -4879,8 +5053,10 @@ namespace Vpv
 				if (st->upstreamList)
 					for (int i = 0; i < st->upstreamList->count(); ++i)
 					{
-						sections << st->upstreamList->item(i)->data(Qt::UserRole).toString();
-						names << st->upstreamList->item(i)->data(Qt::UserRole + 1).toString();
+						QListWidgetItem* item = st->upstreamList->item(i);
+						sections << item->data(Qt::UserRole).toString();
+						const QString roleLabel = item->data(Qt::UserRole + 1).toString();
+						names << (roleLabel.isEmpty() ? item->text() : roleLabel);
 					}
 				if (sections.isEmpty())
 				{

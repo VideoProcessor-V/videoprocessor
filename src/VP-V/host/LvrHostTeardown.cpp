@@ -232,7 +232,11 @@ namespace VpvHostTeardown
 				s->contrastRecoveryWarmup.Cancel();
 				s->shaderCompile.Disarm();
 				s->tdHost.Release(s->d3d11 ? s->d3d11->gpu : nullptr);   // Stage 4: withdraws demand, spare work, VramUsers & live GPU state
-				s->fastObjectsHost.Release([s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });
+				// B14: avoid calling D3D11 Release() on a lost/removed device.
+				if (s->d3d11 && s->d3d11->device && FAILED(s->d3d11->device->GetDeviceRemovedReason()))
+					s->fastObjectsHost.AbandonGpuResources();
+				else
+					s->fastObjectsHost.Release([s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });
 				return;
 			}
 
@@ -299,6 +303,8 @@ namespace VpvHostTeardown
 			Vpv::RendererHost::RestoreBillNlsShaderSource(s, s->nlsShaderSource);
 			Vpv::RendererHost::ReleaseVpNlsHook(s->vpNlsHook, s->vpNlsHookKey, s->vpNlsMissingReason);
 			Vpv::RendererHost::ForgetVpNlsHost(s);
+			OutputSegments::DestroyDebugOutputStampHook(
+				s->debugOutputStampHook, s->debugOutputStampWord, s->debugOutputStampWordValid);
 			s->ReleaseFallback("vp_nls_shader");
 			s->ResetLowLatencyState(true);
 			s->grainSeparationHost.Release(s, [s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });

@@ -488,7 +488,17 @@ namespace Vpv
                     if (!raw(i).isEmpty()) return;
                 apply(motionSlider->value());
             });
-            QObject::connect(motionReset, &QPushButton::clicked, receiver, [apply, motionSlider]() { apply(motionSlider->value()); });
+            // F111: resetting inside a named profile clears the 8 keys so inheritance from Default works cleanly.
+            QObject::connect(motionReset, &QPushButton::clicked, receiver, [applying, texts, choices, refresh]() {
+                *applying = true;
+                for (int i = 0; i < 8; ++i)
+                {
+                    if (texts[i]) texts[i]->clear();
+                    if (choices[i]) choices[i]->setCurrentIndex(0);
+                }
+                *applying = false;
+                refresh();
+            });
             // The default level (Cinema, position 2): one click back.
             QObject::connect(motionDefault, &QPushButton::clicked, receiver, [apply, motionSlider]() {
                 const QSignalBlocker blocker(motionSlider);
@@ -2212,7 +2222,7 @@ namespace Vpv
             "acts only when the picture is downscaled. Off keeps plain SSIM."));
         struct AdaptiveField { const char* label; const char* key; double lo, hi; const char* placeholder; const char* tip; };
         const AdaptiveField adaptiveFields[] = {
-            { "SSIM weight (0 to 1)", "adaptive_w_base", 0.0, 1.0, "1", "How much SSIM where nothing argues against it. The hybrid scaler's design value is 0.2; 1 = plain SSIM." },
+            { "SSIM weight (0 to 1)", "adaptive_w_base", 0.0, 1.0, "0.2", "How much SSIM where nothing argues against it. The hybrid scaler's design value is 0.2; 1 = plain SSIM." },
             { "Edge start (codes)", "adaptive_edge_lo", 0.0, 255.0, "8", "Gradient (8-bit codes) where hard edges start leaning faithful." },
             { "Edge full (codes)", "adaptive_edge_hi", 0.0, 255.0, "40", "Gradient where an edge is fully faithful (halo control)." },
             { "Grain start (codes)", "adaptive_grain_lo", 0.0, 64.0, "2", "Flat-area grain energy where the SSIM weight starts to drop." },

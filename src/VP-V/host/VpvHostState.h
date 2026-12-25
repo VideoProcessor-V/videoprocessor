@@ -1004,6 +1004,10 @@ struct VpvHostAccess::ImplState
 	const pl_hook* vpNlsHook = nullptr;
 	std::string vpNlsHookKey;
 	std::string vpNlsMissingReason;
+	// B13: debug-only output frame stamp (VP_DEBUG_OUTPUT_STAMP=1); nullptr when off (byte-identical).
+	const pl_hook* debugOutputStampHook = nullptr;
+	uint64_t debugOutputStampWord = 0;
+	bool debugOutputStampWordValid = false;
 	std::vector<std::pair<const pl_hook*, PipelineSlots::Id>> frameSlotHooks;
 	struct S3FrameState
 	{

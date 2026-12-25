@@ -370,15 +370,13 @@ namespace Vpv
 					refresh->trigger();
 	}
 
-	// Bill's buffering preset, after his own writes (he writes active_picture_lookahead_frames 0): VP-V's
-	// preset is a frame-count baseline, so it switches Target delay off (target_latency_ms 0) and keeps the
-	// look-ahead automatic (follows the queue): the explicit value is removed (Bug hunt 3 F8 / owner
-	// decision 2026-10-17). The document ends exactly as before row c.
+	// Bill's buffering preset, after his own writes (he writes active_picture_lookahead_frames 0):
+	// F72 (Owner 12-05): presets never clear the 200-250 ms target_latency_ms on non-low-latency VP-V queues;
+	// keep the look-ahead automatic (follows the queue) by removing the explicit value.
 	template <class Document>
 	void QueuePresetWrites(bool originalPathway, Document& document, const std::string& section)   // VPV-GATED
 	{
 		if (originalPathway) return;   // Original: Bill's preset writes Bill's keys only (look-ahead 0)
-		document.SetKnown(section, "target_latency_ms", "0");
 		document.RemoveKnown(section, "active_picture_lookahead_frames");
 	}
 

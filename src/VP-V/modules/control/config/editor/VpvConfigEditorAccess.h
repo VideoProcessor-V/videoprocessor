@@ -4,10 +4,13 @@
 
 // Minimal global-scope friend bridge for Bill's ConfigEditorWindow.
 // ConfigEditorWindow.h carries only `friend struct VpvConfigEditorAccess; // VPV-HOOK`.
-// ConfigEditorWindow.cpp carries only #include + MountVpvEntry + OnBillField (3 lines).
+// ConfigEditorWindow.cpp carries #include + MountVpvEntry + OnBillField + F46 OnHostProfileRenamed
+// + F48 ConfirmOverwriteHostConfigIfChanged (6 // VPV-HOOK lines total).
 // All VP-V pages live inside a detached QDialog (Vpv::ConfigDialog) backed directly by
 // sibling vpv.cfg (Vpv::SidecarConfig), leaving Bill's 23-page QStackedWidget, navGroup,
 // and VideoProcessor.cfg completely unmodified.
+
+#include <functional>
 
 class ConfigEditorWindow;
 class QButtonGroup;
@@ -18,12 +21,27 @@ class QPushButton;
 class QString;
 class QVBoxLayout;
 class QWidget;
+namespace ConfigEditorCore { struct ConfigDocument; }
 
 struct VpvConfigEditorAccess
 {
+	enum class HostOverwriteChoice
+	{
+		Reload,
+		Overwrite,
+		Cancel,
+	};
+	using HostOverwritePromptFn = std::function<HostOverwriteChoice(
+		ConfigEditorWindow& win, const QString& path, bool fileExists)>;
+
 	// Minimal ConfigEditorWindow.cpp seams (called via // VPV-HOOK lines).
 	static void MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* navLayout, QButtonGroup* navGroup);
 	static void OnBillField(ConfigEditorWindow& win, const QString& sectionPrefix, const QString& key, QWidget* widget);
+	// F46 (GRANT-F46-RENAME): tracks host profile renames; written on Save/Apply, undone on Cancel/Discard.
+	static void OnHostProfileRenamed(ConfigEditorWindow& win, const QString& oldSection, const QString& newSection);
+	// F48 (GRANT-F48-OVERWRITE): detects external changes to VideoProcessor.cfg before SaveSafely.
+	static bool ConfirmOverwriteHostConfigIfChanged(ConfigEditorWindow& win, ConfigEditorCore::ConfigDocument& doc);
+	static void SetHostOverwritePromptForTesting(HostOverwritePromptFn fn);
 
 	// Detached VP-V Config dialog lifecycle and navigation helpers.
 	static QDialog* OpenVpvDialog(ConfigEditorWindow& win);

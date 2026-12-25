@@ -586,6 +586,66 @@ namespace Vpv
 					return false;
 				}
 				outVpvConfig = loaded;
+				// F107: warn (non-blocking) when VideoProcessor.cfg still contains uncopied VP-V-owned keys while vpv.cfg exists.
+				{
+					size_t uncopiedCount = 0;
+					std::string sampleKeys;
+					for (const std::string& sec : hostConfig.GetSectionNames())
+					{
+						const std::string normSec = ConfigFile::NormalizeName(sec);
+						const bool wholeSection = IsVpvOwnedSection(normSec);
+						const auto* vals = hostConfig.GetSectionValues(sec);
+						if (!vals || vals->empty())
+						{
+							if (wholeSection)
+							{
+								if (uncopiedCount < 8)
+								{
+									if (!sampleKeys.empty())
+										sampleKeys += ", ";
+									sampleKeys += "[" + sec + "]";
+								}
+								++uncopiedCount;
+							}
+							continue;
+						}
+						for (const auto& kv : *vals)
+						{
+							const std::string normKey = ConfigFile::NormalizeName(kv.first);
+							if (IsVpvSharedKey(normSec, normKey))
+								continue;
+							if (!wholeSection && !IsVpvOwnedKey(normSec, normKey, kv.second))
+								continue;
+							if (uncopiedCount < 8)
+							{
+								if (!sampleKeys.empty())
+									sampleKeys += ", ";
+								sampleKeys += sec + "." + kv.first;
+							}
+							++uncopiedCount;
+						}
+					}
+					if (uncopiedCount > 0)
+					{
+						static std::mutex sUncopiedLogMutex;
+						static std::set<std::string> sLoggedUncopied;
+						const std::string logKey = (vpvFull.empty() ? vpvPath : vpvFull) + "|" +
+							std::to_string(uncopiedCount) + "|" + sampleKeys;
+						bool shouldLog = false;
+						{
+							std::lock_guard<std::mutex> guard(sUncopiedLogMutex);
+							shouldLog = sLoggedUncopied.insert(logKey).second;
+						}
+						if (shouldLog)
+						{
+							LogSidecarNotice(
+								"vpv.cfg: host VideoProcessor.cfg still contains " + std::to_string(uncopiedCount) +
+								" uncopied VP-V key(s) (" + sampleKeys +
+								(uncopiedCount > 8 ? ", ..." : "") +
+								"); run Config migration to review");
+						}
+					}
+				}
 				return true;
 			}
 

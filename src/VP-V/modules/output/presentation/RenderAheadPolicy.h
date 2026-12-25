@@ -799,7 +799,8 @@ namespace RenderAhead
 		// set together with VpFixedBudgetPolicy::SetRaiseQueueForAnalysis (the queue target); the coupling test
 		// TheTwoRaiseQueueSwitchesAgreeOnTheRaisedQueue pins that both give the same raised queue.
 		std::atomic<size_t> queueCapacity{ 0 };
-		std::atomic<size_t> activeQueueTarget{ 0 };   // W23-C2-S4-H2: active uncredited queue target (delay-budget or film-scaled)
+		std::atomic<size_t> activeQueueTarget{ 0 };      // W23-C2-S4-H2: active queue target (may include credit)
+		std::atomic<size_t> preCreditQueueTarget{ 0 };   // F179: target with renderAheadCreditFrames = 0 for StepDelayBudget
 		// The spare-slot GPU ms per source frame a look-ahead user declares (S1 amendment; any
 		// thread; 0 = none): GateCosts::spareSlotMs, added to the gate's average check.
 		std::atomic<double> spareSlotMs{ 0.0 };

@@ -27,6 +27,7 @@
 #include <VP-V/core/SlotSwitchSettings.h>
 #include <VP-V/modules/output/presentation/PresentationOwner.h>
 #include <VP-V/modules/scaling/rebase/EntranceGpuDrain.h>
+#include <VP-V/modules/control/diagnostics/FrameStampShader.h>
 #include <VP-V/segments/CoreSegmentCaches.h>
 #include <DebugLog.h>
 #include <atomic>
@@ -34,6 +35,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <iterator>
 
 namespace OutputSegments
@@ -1486,6 +1488,94 @@ namespace OutputSegments
 					[&pipelineSlots](PipelineSlots::Id id) { return pipelineSlots.Order(id); });
 			}
 		}
+	}
+
+	void AppendDebugOutputStampHook(
+		std::vector<const pl_hook*>& frameHooks,
+		pl_gpu gpu,
+		const pl_hook*& cachedHook,
+		uint64_t& cachedWord,
+		bool& cachedValid,
+		uint64_t sourceSequence,
+		uint32_t outputIndex)
+	{
+		if (!VpFrameStamp::OutputStampEnabled() || !gpu)
+			return;
+		const uint64_t word = VpFrameStamp::Word(
+			VpFrameStamp::kKindOutput, static_cast<int>(sourceSequence & 63u), outputIndex);
+		if (!cachedHook)
+		{
+			const std::string src = VpFrameStamp::BuildShaderText();
+			cachedHook = pl_mpv_user_shader_parse(gpu, src.data(), src.size());
+			cachedValid = false;
+			if (!cachedHook)
+			{
+				DebugLog::Log("B13: failed to parse debug output stamp shader");
+				return;
+			}
+		}
+		if (!cachedValid || cachedWord != word)
+		{
+			bool updatedHi = false;
+			bool updatedLo = false;
+			if (cachedHook->parameters)
+			{
+				for (int i = 0; i < cachedHook->num_parameters; ++i)
+				{
+					const pl_hook_par& par = cachedHook->parameters[i];
+					if (!par.name || !par.data)
+						continue;
+					if (std::strcmp(par.name, "stamp_hi") == 0)
+					{
+						par.data->u = VpFrameStamp::WordHi(word);
+						updatedHi = true;
+					}
+					else if (std::strcmp(par.name, "stamp_lo") == 0)
+					{
+						par.data->u = VpFrameStamp::WordLo(word);
+						updatedLo = true;
+					}
+				}
+			}
+			cachedWord = word;
+			cachedValid = updatedHi && updatedLo;
+			if (!cachedValid)
+			{
+				DebugLog::Log("B13: debug output stamp shader missing dynamic stamp_hi/stamp_lo parameter");
+				return;
+			}
+		}
+		if (std::find(frameHooks.begin(), frameHooks.end(), cachedHook) != frameHooks.end())
+			return;
+		// Append strictly after kQuantiser (rank 400) via OutputHookOrder::Kind::DebugStamp (rank 500).
+		std::vector<OutputHookOrder::Tagged<const pl_hook*>> tagged;
+		tagged.reserve(frameHooks.size() + 1);
+		for (const pl_hook* h : frameHooks)
+		{
+			OutputHookOrder::Tagged<const pl_hook*> t;
+			t.hook = h;
+			t.kind = OutputHookOrder::Kind::OutputStage;
+			tagged.push_back(t);
+		}
+		OutputHookOrder::Tagged<const pl_hook*> stamp;
+		stamp.hook = cachedHook;
+		stamp.kind = OutputHookOrder::Kind::DebugStamp;
+		tagged.push_back(stamp);
+		frameHooks = OutputHookOrder::Order(std::move(tagged));
+	}
+
+	void DestroyDebugOutputStampHook(
+		const pl_hook*& cachedHook,
+		uint64_t& cachedWord,
+		bool& cachedValid)
+	{
+		if (cachedHook)
+		{
+			pl_mpv_user_shader_destroy(&cachedHook);
+			cachedHook = nullptr;
+		}
+		cachedWord = 0;
+		cachedValid = false;
 	}
 
 	void TraceFrameHookListIfEnabled(const void* renderer, const pl_render_params& frameParams,

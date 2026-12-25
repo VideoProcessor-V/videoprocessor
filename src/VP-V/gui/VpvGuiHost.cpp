@@ -1090,6 +1090,15 @@ struct VpvGuiHost::Detail
 
 		VpvGui::UpdateHdrInferredTransitionState(
 			state, dlg.m_builtVideoState.p, effectiveInferredPq, rawEotf, rawColorspace, showOverlay);
+		// B16: record LLDV decision diagnostics on capture/reconcile updates.
+		const bool hasRawHdr = capture != nullptr && capture->valid && capture->hdrData != nullptr;
+		const bool isLegacyLldv = !hdrCtx.useNewLldvHeuristic && capture != nullptr && capture->valid &&
+			capture->colorspace == ColorSpace::BT_2020 && capture->eotf == EOTF::PQ && !hasRawHdr;
+		const bool isLldv = effectiveInferredPq || isLegacyLldv ||
+			(dlg.m_builtVideoState != nullptr && dlg.m_builtVideoState->dolbyVisionTunnel);
+		VpvGui::LogLldvDecisionAndRecordNote(
+			state, hdrCtx, isLldv, isLegacyLldv, false, hasRawHdr,
+			tunnelSwitchOn, rawEotf, rawColorspace);
 
 		if (allowLldvRestart && effectiveInferredPq)
 		{
@@ -1651,6 +1660,14 @@ struct VpvGuiHost::Detail
 		statusCtx.profileSnapshot = dlg.m_profileRuntime.GetSnapshot();
 		statusCtx.fallbackHost = BuildFallbackHost(dlg);
 		VpvGui::PollDialogStatusAndRecordCrashState(*state, statusCtx);
+		// F110: automatically save a bounded problem report when autoReport is enabled and renderer generation advances.
+		if (state->stateReportSettings.autoReport &&
+			state->observedRendererGeneration != 0 &&
+			state->observedRendererGeneration != state->lastAutoReportRendererGeneration)
+		{
+			state->lastAutoReportRendererGeneration = state->observedRendererGeneration;
+			VpvGui::MaybeAutoReport(*state, "renderer-generation", BuildStateReportContext(dlg));
+		}
 
 		const bool currentFullscreenCheck = ::IsWindow(dlg.m_rendererFullscreenCheck.GetSafeHwnd()) &&
 			dlg.m_rendererFullscreenCheck.GetCheck() == BST_CHECKED;
@@ -1800,6 +1817,9 @@ struct VpvGuiHost::Detail
 		}
 		VpvGuiInternal::EraseState(&dlg);
 	}
+
+	// 2A.10: app-defined WM_SYSCOMMAND ID strictly < 0xF000 (after Bill's 0x1F00 at VideoProcessorDlg.cpp:92).
+	static constexpr UINT kSaveProblemReportSysCommand = 0x1F10;
 
 	static LRESULT CALLBACK SubclassProc(
 		HWND hwnd,
@@ -1954,6 +1974,17 @@ struct VpvGuiHost::Detail
 				return res;
 			}
 			break;
+		case WM_SYSCOMMAND:
+			if ((wParam & 0xFFF0) == kSaveProblemReportSysCommand)
+			{
+				if (const auto state = VpvGuiInternal::FindState(dlg))
+				{
+					const VpvGui::StateReportContext ctx = BuildStateReportContext(*dlg);
+					VpvGui::SaveStateReport(*state, "menu", ctx);
+				}
+				return 0;
+			}
+			break;
 		case WM_MESSAGE_CAPTURE_DEVICE_VIDEO_STATE_CHANGE:
 		{
 			if (const auto state = VpvGuiInternal::FindState(dlg))
@@ -2099,6 +2130,10 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 	{
 		dlg.SetTimer(ASPECT_OSD_TIMER_ID, 150, nullptr);
 		dlg.ApplyStatsOverlayForActiveRenderer();
+	}
+	if (HMENU sysMenu = ::GetSystemMenu(dlg.GetSafeHwnd(), FALSE))
+	{
+		::AppendMenuW(sysMenu, MF_STRING, Detail::kSaveProblemReportSysCommand, L"Save problem report");
 	}
 	if (startupConfigLoaded)
 	{

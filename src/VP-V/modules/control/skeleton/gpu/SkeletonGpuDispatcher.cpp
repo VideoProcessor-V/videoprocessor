@@ -315,9 +315,14 @@ namespace Vpv
 			const TapSlotRequirement tapReq = ComputeRequiredTapSlots(/*gapAhead=*/true, maxGpuRing);
 			if (tapReq.exceedsMax)
 			{
-				// VPV-FALLBACK none: non-fatal tap-ring cap log; keeps GPU products active on valid queueSteadyPolicy=4/5/8 legs until owner raises kMaxTapRing
-				DebugLog::Log("SkeletonGpuDispatcher: required tap ring (%zu) exceeds kMaxTapRing (%zu); clamping to %zu",
-					tapReq.raw, kMaxTapRing, tapReq.slots);
+				m_tapRingClampNote = "required tap ring (" + std::to_string(tapReq.raw) +
+					") exceeds kMaxTapRing (" + std::to_string(kMaxTapRing) +
+					"); clamping to " + std::to_string(tapReq.slots);
+				DebugLog::Log("SkeletonGpuDispatcher: %s", m_tapRingClampNote.c_str()); // VPV-FALLBACK skeleton tap ring: reported via Fallbacks()
+			}
+			else
+			{
+				m_tapRingClampNote.clear();
 			}
 			const size_t wantTaps = tapReq.slots;
 			const bool sizeChanged = dims.width != m_dims.width || dims.height != m_dims.height;
@@ -1026,6 +1031,7 @@ namespace Vpv
 			m_warmedGpu = nullptr;
 			m_warmedKey = 0;
 			m_warmupError.clear();
+			m_tapRingClampNote.clear();
 		}
 
 		const GpuProductTextures* SkeletonGpuDispatcher::TexturesOf(ProductId id) const
@@ -1091,6 +1097,7 @@ namespace Vpv
 			m_warmedGpu = nullptr;
 			m_warmedKey = 0;
 			m_warmupError.clear();
+			m_tapRingClampNote.clear();
 		}
 
 		uint64_t SkeletonGpuDispatcher::AllocatedBytes() const
@@ -1699,6 +1706,9 @@ namespace Vpv
 					out.push_back(FallbackCatalog::Engaged("skeleton_gpu", kv.second.refusal + ": the product is unavailable (readers fall back)"));
 			if (!m_warmupError.empty())
 				out.push_back(FallbackCatalog::Engaged("skeleton_gpu", "shader warm-up failed: " + m_warmupError));
+			out.push_back(m_tapRingClampNote.empty()
+				? FallbackCatalog::Released("skeleton tap ring")
+				: FallbackCatalog::Engaged("skeleton tap ring", m_tapRingClampNote));
 			for (const auto& k : m_kernels)
 				for (const FallbackCatalog::Decision& d : k->Fallbacks())
 					out.push_back(d);

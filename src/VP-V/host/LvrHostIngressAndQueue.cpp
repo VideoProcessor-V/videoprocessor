@@ -1208,6 +1208,9 @@ void VpvHostAccess::OnConvertedPublished(
 // VPV-GATED
 void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 {
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
 	RendererState* rsPtr = nullptr;
 	ImplState* s = nullptr;
 	bool committed = false;
@@ -1226,9 +1229,6 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 	} collectGuard{ &rsPtr, &committed };
 	try
 	{
-	const bool originalPathway = OriginalPathwayOf(r);
-	if (originalPathway)
-		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	rsPtr = &rs;
 	rs.ReleasePreviewAheadFrames();
@@ -1466,12 +1466,12 @@ namespace VpvHostInternal
 // VPV-GATED
 void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 {
-	ImplState* s = nullptr;
-	try
-	{
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
 		return;
+	ImplState* s = nullptr;
+	try
+	{
 	RendererState* rs = VpvHostStore::FindRenderer(&r);
 	if (!rs)
 		return;

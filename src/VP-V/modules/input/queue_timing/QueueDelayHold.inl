@@ -114,8 +114,13 @@ void VpvHostAccess::RendererState::UpdateQueueDelayHold(
 		targetCtx.capacity = context.queueCapacity;
 		targetCtx.cadenceScaledDepth = LockedFilmQueueTarget(clampedConfigured);
 		targetCtx.hold = next;
-		targetCtx.renderAheadCreditFrames = context.renderAheadCreditFrames;
 		targetCtx.lookaheadFloor = m_queueTargetFloor.load(std::memory_order_relaxed);
+		// F179: compute and publish uncredited target before applying renderAheadCreditFrames so credit never oscillates 4->3->4.
+		targetCtx.renderAheadCreditFrames = 0;
+		const size_t preCreditTarget = QueuePolicy().QueueTarget(targetCtx);
+		impl->renderAheadPresenter.preCreditQueueTarget.store(
+			preCreditTarget, std::memory_order_release);
+		targetCtx.renderAheadCreditFrames = context.renderAheadCreditFrames;
 		const size_t activeTarget = QueuePolicy().QueueTarget(targetCtx);
 		impl->renderAheadPresenter.activeQueueTarget.store(
 			activeTarget, std::memory_order_release);

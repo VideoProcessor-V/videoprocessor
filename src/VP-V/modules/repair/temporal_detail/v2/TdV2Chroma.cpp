@@ -1119,7 +1119,7 @@ namespace TdV2
 		{
 			res.noSplitFineBandUntouched = true;
 			if (standIns != nullptr)
-				standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2ChromaEngine no chroma split: fine band untouched");
+				standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2ChromaEngine no chroma split: fine band untouched; low and middle bands are still averaged");
 		}
 
 		// Helper to pick grain-free anchor luma for anchor ingestion (ONLY called when splitActive == true).

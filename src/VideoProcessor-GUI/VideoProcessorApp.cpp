@@ -14,6 +14,7 @@
 #include <VideoProcessorDlg.h>
 #include <DebugLog.h>
 #include <VP-V/modules/control/diagnostics/CrashState.h> // VPV-HOOK
+#include <VP-V/modules/control/config/StartupConfigSplit.h> // VPV-HOOK
 #include <AnalysisDiagnosticTrace.h>
 #include <CpuFeatures.h>
 #include <ConfigFile.h>
@@ -1457,6 +1458,7 @@ BOOL CVideoProcessorApp::InitInstance()
 
 		// Validate alpha display rules before creating the UI or capture graph.
 		// A malformed rule must not silently select a fallback renderer profile.
+		Vpv::StartupConfigSplit::OfferSplitBeforeValidation(); // VPV-HOOK
 		ValidateRendererConfigRules();
 
 		// COINIT_MULTITHREADED was used in the Blackmagic SDK examples,

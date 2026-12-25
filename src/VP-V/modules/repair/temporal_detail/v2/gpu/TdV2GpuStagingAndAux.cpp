@@ -219,7 +219,7 @@ namespace Gpu
 			carrySeq_ = kInvalidBandRingSeq;
 			if (standIns != nullptr)
 			{
-				standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2GpuEngine::ProcessFrame no split: fine band untouched");
+				standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2GpuEngine::ProcessFrame no split: fine band untouched; low and middle bands are still averaged");
 				standIns->Engage(StandInKind::NoSplitCarryAndBankSkipped, "TdV2GpuEngine::ProcessFrame no split: carry/bank skipped");
 			}
 		}

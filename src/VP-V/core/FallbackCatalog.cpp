@@ -219,8 +219,10 @@ namespace FallbackCatalog
 	}
 
 	Decision VpDeband(bool vpActive, bool libplaceboYieldsToVp, bool slotRuns, bool vpFailed,
-		bool dvTunnelPicture, const std::string& error)
+		bool dvTunnelPicture, const std::string& error, bool hdrSource)
 	{
+		if (vpActive && hdrSource)
+			return Engaged("vp deband", "VP deband off on HDR source");
 		if (vpActive && !libplaceboYieldsToVp && slotRuns && vpFailed && !dvTunnelPicture)
 			return Engaged("vp deband", "rendered without VP deband (VP debander failed" +
 				(error.empty() ? std::string() : ": " + error) + ")");
@@ -518,6 +520,20 @@ namespace FallbackCatalog
 	{
 		return disabled ? Engaged("occlusion mask", "disabled by libplacebo; the sigma-delta runs without the mask and the grain map") :
 			Released("occlusion mask");
+	}
+
+	Decision HiccupRepairUnavailable(bool unavailable, const std::string& reason)
+	{
+		return unavailable
+			? Engaged("hiccup repair", reason.empty() ? "cannot act on this native P010/P210 format yet" : reason)
+			: Released("hiccup repair");
+	}
+
+	Decision DejudderUnavailable(bool unavailable, const std::string& reason)
+	{
+		return unavailable
+			? Engaged("de-judder", reason.empty() ? "cannot show in-between pictures from this capture source yet" : reason)
+			: Released("de-judder");
 	}
 
 	Decision OutputRangeComposed(bool composed, const std::string& reason)
@@ -1289,7 +1305,10 @@ namespace FallbackCatalog
 			"vector_engine_hook",
 			"vector_engine_producer",
 			"vp deband",
+			"de-judder",
 			"de-judder pair unpack",
+			"hiccup repair",
+			"skeleton tap ring",
 			"4K route",
 			"S2 placeholder stage",
 			"calibration LUT BTB/WTW",

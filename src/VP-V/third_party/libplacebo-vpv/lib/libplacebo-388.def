@@ -539,3 +539,7 @@ pl_vulkan_swapchain_suboptimal
 pl_vulkan_unwrap
 pl_vulkan_wrap
 pl_white_from_temp
+    pl_vpv_get_dark_scene_peak_clamp
+    pl_vpv_get_limited_range_btb_wtw
+    pl_vpv_set_dark_scene_peak_clamp
+    pl_vpv_set_limited_range_btb_wtw

@@ -152,15 +152,10 @@ namespace Vpv
 				}
 				else if (isVariant)
 				{
-					std::string tf;
-					const bool hasOwnFrames =
-						(sidecarAllowed && vpvConfig.HasSection(section) &&
-							(vpvConfig.TryGetString(section, "target_frames", tf) ||
-							 vpvConfig.TryGetString(section, "steady_reserve_frames", tf))) ||
-						(hostConfig.HasSection(section) &&
-							(hostConfig.TryGetString(section, "target_frames", tf) ||
-							 hostConfig.TryGetString(section, "steady_reserve_frames", tf)));
-					if (hasOwnFrames)
+					// F72 (Owner 12-05): only low_latency may clear the inherited 200-250 ms target_latency_ms.
+					const bool isLowLatencySection =
+						ConfigFile::NormalizeName(section) == "queue.low_latency";
+					if (isLowLatencySection)
 					{
 						out.hasTargetLatencyMs = false;
 						out.targetLatencyMs = 0;

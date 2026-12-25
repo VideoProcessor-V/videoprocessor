@@ -1,0 +1,198 @@
+From e8f2114f8f7eed95017a7ef648895978d5c698b0 Mon Sep 17 00:00:00 2001
+From: VP-V <vp-v@local>
+Date: Thu, 24 Dec 2026 20:52:04 -0500
+Subject: [PATCH 7/7] shaders/colorspace: opt-in atomic clamp of dark-scene
+ refined peak to frame_max
+
+---
+ src/colorspace.c                    | 12 ++++
+ src/include/libplacebo/colorspace.h |  8 +++
+ src/shaders/colorspace.c            |  3 +-
+ src/tests/colorspace.c              |  7 +++
+ src/tests/gpu_tests.c               | 96 +++++++++++++++++++++++++++++
+ 5 files changed, 125 insertions(+), 1 deletion(-)
+
+diff --git a/src/colorspace.c b/src/colorspace.c
+index 3531566..9edc2dd 100644
+--- a/src/colorspace.c
++++ b/src/colorspace.c
+@@ -257,6 +257,18 @@ bool pl_vpv_get_limited_range_btb_wtw(void)
+     return atomic_load_explicit(&pl_vpv_btb_wtw_enabled, memory_order_acquire);
+ }
+ 
++static atomic_bool pl_vpv_dark_scene_peak_clamp_enabled = ATOMIC_VAR_INIT(false);
++
++void pl_vpv_set_dark_scene_peak_clamp(bool enable)
++{
++    atomic_store_explicit(&pl_vpv_dark_scene_peak_clamp_enabled, enable, memory_order_release);
++}
++
++bool pl_vpv_get_dark_scene_peak_clamp(void)
++{
++    return atomic_load_explicit(&pl_vpv_dark_scene_peak_clamp_enabled, memory_order_acquire);
++}
++
+ void pl_color_repr_limits(const struct pl_color_repr *repr,
+                           float out_min[4], float out_max[4])
+ {
+diff --git a/src/include/libplacebo/colorspace.h b/src/include/libplacebo/colorspace.h
+index c5c70fe..fe4adea 100644
+--- a/src/include/libplacebo/colorspace.h
++++ b/src/include/libplacebo/colorspace.h
+@@ -226,6 +226,14 @@ PL_API void pl_color_repr_limits(const struct pl_color_repr *repr,
+ PL_API void pl_vpv_set_limited_range_btb_wtw(bool enable);
+ PL_API bool pl_vpv_get_limited_range_btb_wtw(void);
+ 
++// VP-V fork (patch 0007, F125): opt-in switch to clamp the histogram-refined
++// peak in `measure_peak()` to `frame_max` so dark HDR scenes (below the biased
++// histogram floor) never report a refined peak above the true frame maximum.
++// Default false: upstream `measure_peak()` behavior is unchanged.
++#define PL_VPV_DARK_SCENE_PEAK_CLAMP_SWITCH 1
++PL_API void pl_vpv_set_dark_scene_peak_clamp(bool enable);
++PL_API bool pl_vpv_get_dark_scene_peak_clamp(void);
++
+ // Guesses the best color levels based on the specified color levels and
+ // falling back to using the color system instead. YCbCr-like systems are
+ // assumed to be TV range, otherwise this defaults to PC range.
+diff --git a/src/shaders/colorspace.c b/src/shaders/colorspace.c
+index e162922..66b4461 100644
+--- a/src/shaders/colorspace.c
++++ b/src/shaders/colorspace.c
+@@ -1218,7 +1218,8 @@ static float measure_peak(const struct peak_buf_data *data, float percentile,
+         // equidistributed inside a histogram bin
+         const float ratio = (float) (target_pixel - count_low) /
+                                     (count_high - count_low);
+-        return PL_MIX(pq_low, pq_high, ratio);
++        const float refined = PL_MIX(pq_low, pq_high, ratio);
++        return pl_vpv_get_dark_scene_peak_clamp() ? fminf(refined, frame_max) : refined;
+     }
+ 
+     pl_unreachable();
+diff --git a/src/tests/colorspace.c b/src/tests/colorspace.c
+index de42ae4..b7a1be7 100644
+--- a/src/tests/colorspace.c
++++ b/src/tests/colorspace.c
+@@ -477,6 +477,13 @@ int main()
+         }
+     }
+ 
++    // VP-V F125: dark-scene refined-peak clamp switch defaults false and toggles cleanly
++    REQUIRE(!pl_vpv_get_dark_scene_peak_clamp());
++    pl_vpv_set_dark_scene_peak_clamp(true);
++    REQUIRE(pl_vpv_get_dark_scene_peak_clamp());
++    pl_vpv_set_dark_scene_peak_clamp(false);
++    REQUIRE(!pl_vpv_get_dark_scene_peak_clamp());
++
+     const struct pl_raw_primaries *bt709, *bt2020, *dcip3;
+     bt709 = pl_raw_primaries_get(PL_COLOR_PRIM_BT_709);
+     bt2020 = pl_raw_primaries_get(PL_COLOR_PRIM_BT_2020);
+diff --git a/src/tests/gpu_tests.c b/src/tests/gpu_tests.c
+index f9a46f5..3bf0209 100644
+--- a/src/tests/gpu_tests.c
++++ b/src/tests/gpu_tests.c
+@@ -868,6 +868,102 @@ static void pl_shader_tests(pl_gpu gpu)
+     if (getenv("PL_TEST_PEAK_ANALYSIS_CROP_ONLY"))
+         goto cleanup;
+ 
++    // VP-V F125: dark-scene refined-peak clamp (default OFF). On a uniform
++    // dark HDR frame well below the biased histogram floor (~90 nits, bin 0),
++    // upstream measure_peak() returns PL_MIX(pq_low, pq_high, ratio) > frame_max.
++    // Enabling pl_vpv_set_dark_scene_peak_clamp(true) must clamp it <= frame_max.
++    {
++        pl_fmt dark_fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
++                                      PL_FMT_CAP_SAMPLEABLE);
++        if (dark_fmt) {
++            enum { DARK_W = 32, DARK_H = 32 };
++            static float dark_pixels[DARK_W * DARK_H * 4];
++            const float dark_pq = 0.25f;
++            for (int i = 0; i < DARK_W * DARK_H; i++) {
++                dark_pixels[i * 4 + 0] = dark_pq;
++                dark_pixels[i * 4 + 1] = dark_pq;
++                dark_pixels[i * 4 + 2] = dark_pq;
++                dark_pixels[i * 4 + 3] = 1.0f;
++            }
++            pl_tex dark_tex = pl_tex_create(gpu, pl_tex_params(
++                .w = DARK_W,
++                .h = DARK_H,
++                .format = dark_fmt,
++                .sampleable = true,
++                .initial_data = dark_pixels,
++            ));
++            REQUIRE(dark_tex);
++
++            const float frame_max_nits = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, dark_pq);
++            struct pl_color_space dark_csp = {
++                .primaries = PL_COLOR_PRIM_BT_2020,
++                .transfer  = PL_COLOR_TRC_PQ,
++            };
++            struct pl_peak_detect_params dark_params = {
++                .percentile   = 99.0f,
++                .minimum_peak = 0.01f,
++            };
++
++            REQUIRE(!pl_vpv_get_dark_scene_peak_clamp());
++
++            pl_shader_obj dark_state = NULL;
++            sh = pl_dispatch_begin(dp);
++            pl_shader_sample_nearest(sh, pl_sample_src(.tex = dark_tex));
++            if (pl_shader_detect_peak(sh, dark_csp, &dark_state, &dark_params)) {
++                // 1) Default OFF (negative control): refined peak exceeds frame_max
++                REQUIRE(pl_dispatch_compute(dp, &(struct pl_dispatch_compute_params) {
++                    .shader = &sh,
++                    .width  = DARK_W,
++                    .height = DARK_H,
++                }));
++                struct pl_hdr_metadata hdr_off = {0};
++                REQUIRE(pl_get_detected_hdr_metadata(dark_state, &hdr_off));
++                REQUIRE_CMP(hdr_off.scene_max[0], >, frame_max_nits * 2.0f, "f");
++
++                // 2) Enabled ON: refined peak clamped <= frame_max
++                pl_vpv_set_dark_scene_peak_clamp(true);
++                REQUIRE(pl_vpv_get_dark_scene_peak_clamp());
++                pl_reset_detected_peak(dark_state);
++                sh = pl_dispatch_begin(dp);
++                pl_shader_sample_nearest(sh, pl_sample_src(.tex = dark_tex));
++                REQUIRE(pl_shader_detect_peak(sh, dark_csp, &dark_state, &dark_params));
++                REQUIRE(pl_dispatch_compute(dp, &(struct pl_dispatch_compute_params) {
++                    .shader = &sh,
++                    .width  = DARK_W,
++                    .height = DARK_H,
++                }));
++                struct pl_hdr_metadata hdr_on = {0};
++                REQUIRE(pl_get_detected_hdr_metadata(dark_state, &hdr_on));
++                REQUIRE_CMP(hdr_on.scene_max[0], <=, frame_max_nits + 1e-4f, "f");
++                REQUIRE_CMP(hdr_on.scene_max[0], >, 0.0f, "f");
++
++                // 3) Reset back to false and confirm default behavior restored
++                pl_vpv_set_dark_scene_peak_clamp(false);
++                REQUIRE(!pl_vpv_get_dark_scene_peak_clamp());
++                pl_reset_detected_peak(dark_state);
++                sh = pl_dispatch_begin(dp);
++                pl_shader_sample_nearest(sh, pl_sample_src(.tex = dark_tex));
++                REQUIRE(pl_shader_detect_peak(sh, dark_csp, &dark_state, &dark_params));
++                REQUIRE(pl_dispatch_compute(dp, &(struct pl_dispatch_compute_params) {
++                    .shader = &sh,
++                    .width  = DARK_W,
++                    .height = DARK_H,
++                }));
++                struct pl_hdr_metadata hdr_restored = {0};
++                REQUIRE(pl_get_detected_hdr_metadata(dark_state, &hdr_restored));
++                REQUIRE_FEQ(hdr_restored.scene_max[0], hdr_off.scene_max[0], 1e-4f);
++
++                printf("- dark-scene peak clamp (PQ %.2f, ~%.3f nits): off=%.3f, on=%.3f, restored=%.3f nits\n",
++                       dark_pq, frame_max_nits, hdr_off.scene_max[0], hdr_on.scene_max[0], hdr_restored.scene_max[0]);
++            } else {
++                pl_dispatch_abort(dp, &sh);
++            }
++
++            pl_shader_obj_destroy(&dark_state);
++            pl_tex_destroy(gpu, &dark_tex);
++        }
++    }
++
+     // Dynamic target changes compressed HDR output, and toggling back must
+     // restore the same output even when reusing the shader object/LUT cache.
+     {
+-- 
+2.56.0.windows.2
+

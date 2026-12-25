@@ -1092,7 +1092,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		out.realTimeLmOnlyActive = realTimeLmOnly;
 		out.noSplitFineBandUntouched = !chromaSplitAvailable;
 		if (!chromaSplitAvailable && standIns != nullptr)
-			standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2ChromaGpuEngine no chroma split: fine band untouched");
+			standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2ChromaGpuEngine no chroma split: fine band untouched; low and middle bands are still averaged");
 		if ((cfg_.realTimeLmOnly || auto4k60LmOnlyChGpu) && standIns != nullptr)
 			standIns->Engage(StandInKind::RealTimeLmOnlyActive,
 				auto4k60LmOnlyChGpu

@@ -281,6 +281,7 @@ namespace Vpv
 			pl_gpu m_warmedGpu = nullptr;
 			uint64_t m_warmedKey = 0;
 			std::string m_warmupError;
+			std::string m_tapRingClampNote;
 			std::vector<uint16_t> m_scratch;
 			std::string m_error;
 			uint64_t m_peakBytes = 0;

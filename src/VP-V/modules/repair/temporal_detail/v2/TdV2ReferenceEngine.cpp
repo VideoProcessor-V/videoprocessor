@@ -474,7 +474,7 @@ namespace TdV2
 			res.noSplitFineBandUntouched = true;
 			hasCarry_ = false;
 			if (standIns != nullptr)
-				standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2ReferenceEngine no upstream split: fine band untouched");
+				standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2ReferenceEngine no upstream split: fine band untouched; low and middle bands are still averaged");
 		}
 		res.outputClean = curClean;
 

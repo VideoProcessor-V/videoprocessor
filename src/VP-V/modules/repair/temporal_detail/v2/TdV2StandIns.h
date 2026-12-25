@@ -189,7 +189,7 @@ namespace TdV2
 			{ StandInKind::NoSplitCarryAndBankSkipped, "td.nosplit.carry_bank_skipped",
 			  "no upstream split: carry and bank not written", "Upstream P10g grain split (clean plane)" },
 			{ StandInKind::NoSplitFineBandUntouched, "td.nosplit.fine_band_untouched",
-			  "no upstream split: fine band untouched", "Upstream P10g grain split (clean plane)" },
+			  "no upstream split: fine band untouched; low and middle bands are still averaged", "Upstream P10g grain split (clean plane)" },
 			{ StandInKind::GuardTargetUnreachable, "td.guard.target_unreachable",
 			  "grain guard energy target unreachable by add-back (full add-back, or own-grain amplitude law under a split)",
 			  "Fine-band energy of the input" },

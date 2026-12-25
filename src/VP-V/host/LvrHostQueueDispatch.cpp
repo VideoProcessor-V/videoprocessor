@@ -67,11 +67,11 @@ void VpvHostAccess::OnFrameDequeued(
 	uint64_t sourceSequence,
 	uint64_t frameGeneration)
 {
-	try
-	{
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
 		return;
+	try
+	{
 	const auto& state = *static_cast<const VideoStateComPtr*>(statePtr);
 	const bool discontinuity = frame.IsSourceDiscontinuity();
 	RendererState& rs = VpvHostStore::RendererOf(r);
@@ -768,8 +768,11 @@ void VpvHostAccess::PlanOutputs(
 	s->drawHdr10Plus = rs.m_currentFrameMeta.hasHdr10Plus ? rs.m_currentFrameMeta.hdr10Plus : Hdr10PlusMetadata{};
 	const double signalHz = state && state->displayMode ? state->displayMode->RefreshRateHz() : 0.0;
 	const double effectiveCaptureHz = captureRateHz > 0.0 ? captureRateHz : signalHz;
-	const double contentHz = rs.m_currentFrameMeta.filmHz > 0.0 ?
-		rs.m_currentFrameMeta.filmHz : effectiveCaptureHz;
+	// F11 / F141: reuse the single SourceRateHz helper so locked 24-in-60 runs TD/overload/spare budgeting at film rate.
+	const double filmHz = rs.m_currentFrameMeta.filmHz > 0.0
+		? rs.m_currentFrameMeta.filmHz
+		: s->pulldownFilmHz;
+	const double contentHz = Vpv::MotionHost::SourceRateHz(filmHz, effectiveCaptureHz);
 	rs.UpdateQueueDelayHold(contentHz, signalHz > 0.0 ? signalHz : contentHz);
 	s->ApplyResyncLibplaceboFlush(sourceSequence);
 	s->currentFrameCounter = frame.GetCounter();
@@ -983,11 +986,11 @@ bool VpvHostAccess::VpSchedulesRefreshes(LibplaceboVideoRenderer& r)
 // VPV-GATED
 bool VpvHostAccess::TryPresentCalibrationPattern(LibplaceboVideoRenderer& r)
 {
-	try
-	{
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
 		return false;
+	try
+	{
 	RendererState* rs = VpvHostStore::FindRenderer(&r);
 	if (rs)
 	{
@@ -1034,14 +1037,14 @@ bool VpvHostAccess::WaitForDequeueLocked(
 	bool alreadyReady,
 	bool wakeOnCalibrationPattern)
 {
-	try
-	{
 	const bool originalPathway = OriginalPathwayOf(r);
 	// Bill's own wait statements follow this call at both sites (the Original pathway runs exactly those).
 	// A false return on the VP-V pathway leaves m_stopRequested || CanDequeueLocked() true under the same lock
 	// (the checks at the end of this function), so Bill's wait predicate is already satisfied and never blocks.
 	if (originalPathway)
 		return false;
+	try
+	{
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	// Clear in-flight render / Half-2 cadence-repeat guards before waiting / CanDequeueLocked() so
 	// the next dequeue sees the unbumped queue target and drains any single-frame excursion naturally.
