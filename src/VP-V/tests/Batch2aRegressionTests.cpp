@@ -2562,7 +2562,7 @@ namespace Batch2aRegressionTestsNs
 				Assert::AreEqual(floor60, raisedTarget,
 					L"L13: RaiseQueueForAnalysis=true must raise QueueTarget to lookaheadFloor");
 				const auto raBudget = RenderAhead::FitDelayBudget(
-					1.0 / 60.0, 1.0 / 60.0, hold.targetFrames, true, floor60, RenderAhead::FloorPolicy::RaiseQueue, ctx.capacity);
+					1.0 / 60.0, 1.0 / 120.0, hold.targetFrames, true, floor60, RenderAhead::FloorPolicy::RaiseQueue, ctx.capacity);
 				Assert::AreEqual(raisedTarget, raBudget.raisedQueueFrames,
 					L"L13: VpFixedBudgetPolicy::QueueTarget and RenderAhead::FitDelayBudget(RaiseQueue) must agree");
 

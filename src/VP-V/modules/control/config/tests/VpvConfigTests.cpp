@@ -9536,10 +9536,8 @@ namespace
 				ConfigEditorWindow window(path, 0, true);
 				VpvConfigEditorAccess::SelectPage(window, QStringLiteral("Scaling"));
 				QCoreApplication::processEvents();
+				auto* applyBtn = control<QPushButton>(window, QStringLiteral("applyConfiguration"));
 				auto* billsDither = control<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.dithering"));
-				require(billsDither->currentIndex() < 0 &&
-					billsDither->placeholderText().startsWith(QStringLiteral("Saved legacy method")),
-					"B10 VP-V load: direct [vprenderer.scaling.Default] dithering=auto must be restored as AUTO (not blue_noise)");
 				auto* scalingProfiles = control<QListWidget>(window, QStringLiteral("config.vprenderer.scaling.profiles"));
 				int concreteRow = -1;
 				for (int i = 0; i < scalingProfiles->count(); ++i)
@@ -9556,6 +9554,18 @@ namespace
 				QCoreApplication::processEvents();
 				require(billsDither->currentData().toString() == QStringLiteral("blue_noise"),
 					"B10 VP-V load: sibling [vprenderer.scaling.Concrete] dithering=blue_noise must remain uncorrupted");
+				applyBtn->click();
+				QCoreApplication::processEvents();
+				ConfigFile savedVpvHost;
+				std::string savedDefDither;
+				std::string savedConDither;
+				require(savedVpvHost.Load(path.toStdString(), ConfigFile::ReadPolicy::Fresh) &&
+					savedVpvHost.TryGetString("vprenderer.scaling.default", "dithering", savedDefDither) &&
+					QString::fromStdString(savedDefDither).trimmed().compare(QStringLiteral("AUTO"), Qt::CaseInsensitive) == 0,
+					("B10 VP-V load: direct [vprenderer.scaling.Default] dithering=auto must be preserved as AUTO (not rewritten to blue_noise), got: " + savedDefDither).c_str());
+				require(savedVpvHost.TryGetString("vprenderer.scaling.concrete", "dithering", savedConDither) &&
+					savedConDither == "blue_noise",
+					"B10 VP-V load: sibling [vprenderer.scaling.Concrete] dithering must stay blue_noise on disk");
 			}
 
 			// Original pathway negative control: Bill's migration rewrites dithering: auto -> blue_noise.
@@ -9570,9 +9580,18 @@ namespace
 				ConfigEditorWindow window(path, 0, true);
 				VpvConfigEditorAccess::SelectPage(window, QStringLiteral("Scaling"));
 				QCoreApplication::processEvents();
+				auto* applyBtn = control<QPushButton>(window, QStringLiteral("applyConfiguration"));
 				auto* billsDither = control<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.dithering"));
 				require(billsDither->currentData().toString() == QStringLiteral("blue_noise"),
 					"B10 Original negative control: Original pathway must allow Bill's QualityProfileMigration to rewrite auto -> blue_noise");
+				applyBtn->click();
+				QCoreApplication::processEvents();
+				ConfigFile savedOrigHost;
+				std::string savedOrigDither;
+				require(savedOrigHost.Load(path.toStdString(), ConfigFile::ReadPolicy::Fresh) &&
+					savedOrigHost.TryGetString("vprenderer.scaling.default", "dithering", savedOrigDither) &&
+					savedOrigDither == "blue_noise",
+					("B10 Original negative control: saved [vprenderer.scaling.Default] dithering must be rewritten to blue_noise on Original, got: " + savedOrigDither).c_str());
 			}
 		}
 
