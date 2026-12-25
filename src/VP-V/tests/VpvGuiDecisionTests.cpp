@@ -24,6 +24,7 @@
 #include <VP-V/gui/VpvShutdownAndRetry.h>
 #include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
+#include <VP-V/modules/control/config/VpvStartupSchema.h>
 #include <VP-V/modules/input/queue_timing/QueueDefaults.h>
 #include <UnifiedProfileRuntime.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticHistory.h>
@@ -684,12 +685,15 @@ namespace VpvGuiDecisionTestsNs
 			const std::string afterBuild = SliceFunction(hostSrc, "void VpvHostAccess::AfterBuild(", "\nvoid VpvHostAccess::");
 			Assert::IsTrue(afterBuild.find("LoadAndValidateSidecar(") != std::string::npos,
 				L"F6/M3: AfterBuild must validate sidecar via LoadAndValidateSidecar (which retains last accepted config internally)");
+			const std::string loadAndValidate = SliceFunction(hostSrc, "bool LoadAndValidateSidecar(", "\n}\n\nnamespace VpvLvrHelpers");
+			Assert::IsTrue(loadAndValidate.find("LoadLastAcceptedVpvConfigEntry(") != std::string::npos,
+				L"F71: LoadAndValidateSidecar must load last accepted vpv.cfg entry when reload is rejected");
 			const std::string onApply = SliceFunction(hostSrc, "void VpvHostAccess::OnApplyApplicationState(", "\nvoid VpvHostAccess::");
 			Assert::IsTrue(onApply.find("StoreLastAcceptedVpvConfig(") != std::string::npos,
 				L"F71: OnApplyApplicationState must snapshot last accepted vpv.cfg");
-			Assert::IsTrue(onApply.find("LoadAndValidateSidecar(") != std::string::npos ||
-				onApply.find("LoadLastAcceptedVpvConfigEntry(") != std::string::npos,
-				L"F71: OnApplyApplicationState must reuse last accepted vpv.cfg when reload is rejected");
+			Assert::IsTrue(onApply.find("LoadAndValidateSidecar(") != std::string::npos &&
+				onApply.find("sourceRetainedOnError") != std::string::npos,
+				L"F71: OnApplyApplicationState must reuse last accepted vpv.cfg via LoadAndValidateSidecar when reload is rejected");
 			Assert::IsTrue(onApply.find("candidateVpv = s->publishedVpvSettings;") != std::string::npos,
 				L"F6/F71: rejected apply must keep last accepted publishedVpvSettings");
 			Assert::IsTrue(onApply.find("RendererExtension::SettingsPhase::PostLoad") != std::string::npos,
@@ -966,27 +970,35 @@ namespace VpvGuiDecisionTestsNs
 				return cfg;
 			};
 
-			// Direct runtime validator contract: unknown key passes with warning; bad value fails.
+			// Direct runtime validator contract: unknown key passes with warning-only issue; bad value fails with non-warning error issue.
 			{
 				const ConfigFile unknownKeyCfg = loadTempCfg(
 					"m2_unknown", "[vpv]\nfuture_unknown_key_b1b: on\n");
-				std::string err;
-				std::vector<std::string> warnings;
+				ConfigFile cleaned;
+				std::vector<Vpv::Schema::RuntimeConfigIssue> issues;
 				Assert::IsTrue(
-					Vpv::SidecarConfig::ValidateVpvConfigForRuntime(unknownKeyCfg, err, warnings),
+					Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(unknownKeyCfg, cleaned, issues),
 					L"M2: unknown key must pass runtime validation (ignored with warning)");
-				Assert::IsTrue(err.empty(), L"M2: unknown key must not populate error");
-				Assert::IsFalse(warnings.empty(), L"M2: unknown key must emit a warning");
+				Assert::IsFalse(issues.empty(), L"M2: unknown key must emit a warning issue");
+				for (size_t i = 0; i < issues.size(); ++i)
+					Assert::IsTrue(issues[i].isWarningOnly, L"M2: unknown key must emit warning-only issues");
 			}
 			{
 				const ConfigFile badValueCfg = loadTempCfg(
 					"m2_badval", "[vpv]\ndither_need: totally_bad_value\n");
-				std::string err;
-				std::vector<std::string> warnings;
+				ConfigFile cleaned;
+				std::vector<Vpv::Schema::RuntimeConfigIssue> issues;
 				Assert::IsFalse(
-					Vpv::SidecarConfig::ValidateVpvConfigForRuntime(badValueCfg, err, warnings),
+					Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(badValueCfg, cleaned, issues),
 					L"M2: bad value must be refused by runtime validation");
-				Assert::IsFalse(err.empty(), L"M2: bad value must populate error message");
+				Assert::IsFalse(issues.empty(), L"M2: bad value must populate runtime issue list");
+				bool hasNonWarningError = false;
+				for (size_t i = 0; i < issues.size(); ++i)
+				{
+					if (!issues[i].isWarningOnly)
+						hasNonWarningError = true;
+				}
+				Assert::IsTrue(hasNonWarningError, L"M2: bad value must emit at least one non-warning error issue");
 			}
 
 			// Real VideoProcessorVPRenderer.dll test on the SAME config path across repeated calls

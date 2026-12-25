@@ -4,6 +4,10 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 
 #include "ConfigEditorWindow.h"
@@ -31,6 +35,8 @@
 #include <VP-V/modules/output/dither/TemporalDitherDefault.h>
 #include <VP-V/modules/control/skeleton/SkeletonSettings.h>
 #include <RendererProfileConfig.h>
+#include <QualityProfileMigration.h>
+#include <VP-V/modules/control/config/VpvProfilePolicy.h>
 // CameraMotion.h has a member named `signals`, which Qt's keyword macro would rewrite: parse the header without it.
 #pragma push_macro("signals")
 #undef signals
@@ -42,6 +48,7 @@
 #include <QCoreApplication>
 #include <QApplication>
 #include <QDialog>
+#include <QMessageBox>
 #include <QEvent>
 #include <QFrame>
 #include <QFile>
@@ -9143,6 +9150,70 @@ namespace
 				"F106: chroma notice must hide once vpv.cfg explicitly chooses a filter");
 			require(ditherNotice->isHidden(),
 				"F106: dither notice must hide once vpv.cfg explicitly chooses a dither method");
+
+			// Explicit VP-V choices must persist to vpv.cfg on save without modifying Bill's VideoProcessor.cfg.
+			const std::string hostBeforeExplicit = FileText(path);
+			saveVpv(dlg);
+			require(FileText(path) == hostBeforeExplicit,
+				"F106: saving explicit VP-V chroma/dither choices must leave VideoProcessor.cfg untouched");
+			ConfigFile savedExplicit;
+			require(savedExplicit.Load(VpvPath(path).toStdString(), ConfigFile::ReadPolicy::Fresh),
+				"F106: reload vpv.cfg after explicit save");
+			std::string savedChroma;
+			std::string savedDither;
+			require(savedExplicit.TryGetString("vprenderer.scaling.default", "chroma_upscaler", savedChroma) &&
+				savedChroma == "ewa_lanczos",
+				"F106: saving vpv.cfg must preserve explicit VP-V chroma_upscaler choice");
+			require(savedExplicit.TryGetString("vprenderer.scaling.default", "dithering", savedDither) &&
+				savedDither == "ordered_fixed",
+				"F106: saving vpv.cfg must preserve explicit VP-V dithering choice");
+			requireVpReads(path);
+		}
+
+		// --- F106 first-save check from plain Bill VideoProcessor.cfg (no pre-existing vpv.cfg):
+		// saving vpv.cfg must NOT copy Bill's lanczos or white_noise into vpv.cfg, while copying
+		// active_picture_lookahead_frames and preserving explicit VP-V edits. ---
+		{
+			QTemporaryDir dir;
+			const QString path = WriteRawFixture(dir,
+				"[general]\nrenderer: VP Renderer\n"
+				"[vprenderer]\nsdr_target_nits: 100\n"
+				"[vprenderer.scaling.Default]\nchroma_upscaler: lanczos\ndithering: white_noise\n"
+				"[queue.Normal]\nqueue_size: 16\ntarget_frames: 2\nactive_picture_lookahead_frames: 3\n");
+			const QString vpv = VpvPath(path);
+			QFile::remove(vpv);
+			require(!QFile::exists(vpv), "F106 first-save fixture: vpv.cfg starts absent");
+			const std::string hostBefore = FileText(path);
+			{
+				ConfigEditorWindow window(path, 0, true);
+				QDialog& dlg = openVpv(window);
+				QCoreApplication::processEvents();
+				auto* deband = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.deband_vp"));
+				const int onIdx = deband->findData(QStringLiteral("on"));
+				require(onIdx >= 0, "F106 first-save: deband_vp offers on");
+				deband->setCurrentIndex(onIdx);
+				QCoreApplication::processEvents();
+				saveVpv(dlg);
+			}
+			require(FileText(path) == hostBefore,
+				"F106 first-save: VideoProcessor.cfg must remain untouched");
+			ConfigFile savedVpv;
+			require(savedVpv.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh),
+				"F106 first-save: reload saved vpv.cfg");
+			std::string val;
+			require(!savedVpv.TryGetString("vprenderer.scaling.default", "chroma_upscaler", val),
+				"F106 first-save: must NOT copy Bill's lanczos chroma_upscaler into vpv.cfg");
+			require(!savedVpv.TryGetString("vprenderer.scaling.default", "dithering", val),
+				"F106 first-save: must NOT copy Bill's white_noise dithering into vpv.cfg");
+			const std::string vpvBytes = FileText(vpv);
+			require(vpvBytes.find("lanczos") == std::string::npos &&
+				vpvBytes.find("white_noise") == std::string::npos,
+				"F106 first-save: raw vpv.cfg must not contain Bill's overridden lanczos or white_noise");
+			require(savedVpv.TryGetString("queue.normal", "active_picture_lookahead_frames", val) && val == "3",
+				"F106 first-save: must copy active_picture_lookahead_frames into vpv.cfg");
+			require(savedVpv.TryGetString(DefaultProfile(path), "deband_vp", val) && val == "on",
+				"F106 first-save: explicit VP-V edit must be saved in vpv.cfg");
+			requireVpReads(path);
 		}
 
 		// --- H5 / F14 real runtime test: Vpv::FoldLegacyInputPolicy on empty, '=' separator, comment, and UTF-8 BOM. ---
@@ -9201,6 +9272,828 @@ namespace
 					bomEqualsOut.find("custom_key") != std::string::npos,
 					"F14: BOM + [vprenderer.input] with '=' separator must be preserved");
 			}
+		}
+	}
+
+	// F72 / F173 cross-queue buffering preset isolation + S1 Target delay "Off" strictly for low-latency queues.
+	void testBatch2aAuditQueuePresetAndS1()
+	{
+		// S1 unit contract: QueueDelayShowsOff returns true ONLY for low-latency queues on the VP-V pathway.
+		require(!Vpv::QueueDelayShowsOff(false, QStringLiteral("queue"), QString(), QStringLiteral("target_latency_ms"), false),
+			"S1 unit: non-low-latency queue with unset target_latency_ms must NOT show Target delay Off");
+		require(Vpv::QueueDelayShowsOff(false, QStringLiteral("queue"), QString(), QStringLiteral("target_latency_ms"), true),
+			"S1 unit: low-latency queue with unset target_latency_ms must show Target delay Off");
+		require(!Vpv::QueueDelayShowsOff(false, QStringLiteral("queue"), QStringLiteral("200"), QStringLiteral("target_latency_ms"), true),
+			"S1 unit negative control: explicit target_latency_ms must NOT show Target delay Off");
+		require(!Vpv::QueueDelayShowsOff(true, QStringLiteral("queue"), QString(), QStringLiteral("target_latency_ms"), true),
+			"S1 unit negative control: Original pathway must NOT engage VP-V QueueDelayShowsOff");
+
+		QTemporaryDir dir;
+		const QString path = WriteRawFixture(dir,
+			"[general]\nrenderer: VP Renderer\n"
+			"[queue.Normal]\nqueue_size: 32\ntarget_frames: 4\n"
+			"[queue.Gaming]\nqueue_size: 16\ntarget_frames: 2\n"
+			"[queue.CustomFrames]\nqueue_size: 32\ntarget_frames: 6\n"
+			"[queue.Low_Latency]\nqueue_size: 2\ntarget_frames: 1\n");
+		const QString vpv = VpvPath(path);
+		QFile::remove(vpv);
+
+		ConfigEditorWindow window(path, 0, true);
+		QDialog& dlg = openVpv(window);
+		QCoreApplication::processEvents();
+
+		auto* billQueues = control<QListWidget>(window, QStringLiteral("config.queue.profiles"));
+		auto* vpvQueuePicker = control<QComboBox>(dlg, QStringLiteral("vpv.both.queue_target.profile"));
+		auto* policyPreset = control<QComboBox>(window, QStringLiteral("config.queue.policy_preset"));
+		auto* latencySpin = control<QSpinBox>(dlg, QStringLiteral("config.queue.target_latency_ms"));
+		auto* lowLatencyCombo = control<QComboBox>(dlg, QStringLiteral("config.queue.low_latency_path"));
+		auto* billTargetFrames = control<QSpinBox>(window, QStringLiteral("config.queue.target_frames"));
+
+		auto findQueueRow = [](QListWidget* list, const QString& sec) -> int
+		{
+			for (int i = 0; i < list->count(); ++i)
+			{
+				if (list->item(i)->data(Qt::UserRole).toString().compare(sec, Qt::CaseInsensitive) == 0)
+					return i;
+			}
+			return -1;
+		};
+		auto findPickerIdx = [](QComboBox* combo, const QString& sec) -> int
+		{
+			for (int i = 0; i < combo->count(); ++i)
+			{
+				if (combo->itemData(i).toString().compare(sec, Qt::CaseInsensitive) == 0)
+					return i;
+			}
+			return -1;
+		};
+
+		const int normalRow = findQueueRow(billQueues, QStringLiteral("queue.Normal"));
+		const int gamingRow = findQueueRow(billQueues, QStringLiteral("queue.Gaming"));
+		const int customRow = findQueueRow(billQueues, QStringLiteral("queue.CustomFrames"));
+		const int lowLatRow = findQueueRow(billQueues, QStringLiteral("queue.Low_Latency"));
+		require(normalRow >= 0 && gamingRow >= 0 && customRow >= 0 && lowLatRow >= 0,
+			"F72/F173/S1 fixture: all 4 queue profiles must be listed in Bill's queue list");
+
+		const int normalPickerIdx = findPickerIdx(vpvQueuePicker, QStringLiteral("queue.Normal"));
+		const int gamingPickerIdx = findPickerIdx(vpvQueuePicker, QStringLiteral("queue.Gaming"));
+		const int customPickerIdx = findPickerIdx(vpvQueuePicker, QStringLiteral("queue.CustomFrames"));
+		const int lowLatPickerIdx = findPickerIdx(vpvQueuePicker, QStringLiteral("queue.Low_Latency"));
+		require(normalPickerIdx >= 0 && gamingPickerIdx >= 0 && customPickerIdx >= 0 && lowLatPickerIdx >= 0,
+			"F72/F173/S1 fixture: all 4 queue profiles must be listed in VP-V's queue picker");
+
+		// S1 UI check: queue.CustomFrames has its own target_frames=6 (NOT low latency) -> Target delay stays
+		// at standard delay (NOT "Off"), and Bill's Target frames is greyed; queue.Low_Latency shows "Off" and
+		// leaves Bill's Target frames enabled.
+		billQueues->setCurrentRow(customRow);
+		QCoreApplication::processEvents();
+		require(vpvQueuePicker->currentIndex() == customPickerIdx,
+			"S1: VP-V queue picker must follow Bill's selection to queue.CustomFrames");
+		require(latencySpin->value() == Vpv::QueueDefaults::kStandardDelayMs &&
+			latencySpin->text() != QStringLiteral("Off"),
+			"S1: queue.CustomFrames (own target_frames=6, non-low-latency) must NOT show Target delay Off");
+		require(!billTargetFrames->isEnabled(),
+			"S1: queue.CustomFrames must grey Bill's Target frames while timed delay is active");
+
+		billQueues->setCurrentRow(lowLatRow);
+		QCoreApplication::processEvents();
+		require(vpvQueuePicker->currentIndex() == lowLatPickerIdx,
+			"S1: VP-V queue picker must follow Bill's selection to queue.Low_Latency");
+		require(latencySpin->value() == 0 && latencySpin->text() == QStringLiteral("Off"),
+			"S1: queue.Low_Latency must show Target delay Off (value 0)");
+		require(billTargetFrames->isEnabled(),
+			"S1: queue.Low_Latency must keep Bill's Target frames enabled");
+
+		// F72 / F173 cross-queue preset: select queue.Gaming in Bill's list while selecting queue.Normal in VP-V!
+		billQueues->setCurrentRow(gamingRow);
+		QCoreApplication::processEvents();
+		vpvQueuePicker->setCurrentIndex(normalPickerIdx);
+		QCoreApplication::processEvents();
+
+		require(billQueues->currentItem() &&
+			billQueues->currentItem()->data(Qt::UserRole).toString().compare(QStringLiteral("queue.Gaming"), Qt::CaseInsensitive) == 0,
+			"F173 precondition: Bill's queue list must remain on queue.Gaming");
+		require(vpvQueuePicker->currentData().toString().compare(QStringLiteral("queue.Normal"), Qt::CaseInsensitive) == 0,
+			"F173 precondition: VP-V's queue picker must be on queue.Normal");
+		require(latencySpin->value() == Vpv::QueueDefaults::kStandardDelayMs,
+			"F173 precondition: queue.Normal starts at standard delay");
+
+		const int lowLatPresetIdx = policyPreset->findData(QStringLiteral("low_latency"));
+		const int balancedPresetIdx = policyPreset->findData(QStringLiteral("balanced"));
+		require(lowLatPresetIdx >= 0 && balancedPresetIdx >= 0,
+			"F72/F173: Bill's policy_preset combo must offer low_latency and balanced presets");
+
+		// Apply Bill's Low latency preset while Bill=queue.Gaming and VP-V=queue.Normal.
+		policyPreset->setCurrentIndex(lowLatPresetIdx);
+		QCoreApplication::processEvents();
+
+		require(latencySpin->value() == Vpv::QueueDefaults::kStandardDelayMs &&
+			latencySpin->text() != QStringLiteral("Off"),
+			"F173: applying Low latency to Bill's queue.Gaming must NOT zero VP-V's Target delay while viewing queue.Normal");
+		require(lowLatencyCombo->currentData().toString().isEmpty(),
+			"F173: applying Low latency to Bill's queue.Gaming must NOT flip queue.Normal's low_latency_path combo");
+
+		saveVpv(dlg);
+		{
+			ConfigFile reloaded;
+			require(reloaded.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh),
+				"F173: reload vpv.cfg after Low latency preset");
+			std::string val;
+			require(reloaded.TryGetString("queue.gaming", "low_latency_path", val) && val == "on",
+				"F173: Low latency preset must write low_latency_path: on to [queue.Gaming]");
+			require(!reloaded.TryGetString("queue.normal", "low_latency_path", val),
+				"F173: Low latency preset must NOT write low_latency_path to [queue.Normal]");
+			require(!reloaded.TryGetString("queue.normal", "target_latency_ms", val) || val != "0",
+				"F72/F173: [queue.Normal] must keep its standard delay (not zeroed)");
+		}
+
+		// Switching VP-V picker to queue.Gaming now shows low_latency_path=on and Target delay "Off" (S1).
+		vpvQueuePicker->setCurrentIndex(gamingPickerIdx);
+		QCoreApplication::processEvents();
+		require(lowLatencyCombo->currentData().toString() == QStringLiteral("on"),
+			"F173: queue.Gaming must display low_latency_path=on in VP-V UI");
+		require(latencySpin->value() == 0 && latencySpin->text() == QStringLiteral("Off"),
+			"S1: queue.Gaming with low_latency_path=on must show Target delay Off");
+
+		// Standard (Balanced) preset on a non-low-latency queue (queue.Normal) must NOT write target_latency_ms: 0.
+		billQueues->setCurrentRow(normalRow);
+		QCoreApplication::processEvents();
+		require(vpvQueuePicker->currentIndex() == normalPickerIdx,
+			"F72: VP-V queue picker follows Bill to queue.Normal");
+		policyPreset->setCurrentIndex(balancedPresetIdx);
+		QCoreApplication::processEvents();
+		require(latencySpin->value() == Vpv::QueueDefaults::kStandardDelayMs &&
+			latencySpin->text() != QStringLiteral("Off"),
+			"F72: Balanced preset on non-low-latency queue.Normal must keep standard delay in UI");
+		// Touch an unrelated VP-V setting so vpv.cfg definitely writes if not already dirty, then verify target_latency_ms != 0.
+		auto* deband = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.deband_vp"));
+		const int debandOn = deband->findData(QStringLiteral("on"));
+		require(debandOn >= 0, "F72: deband_vp offers on");
+		deband->setCurrentIndex(debandOn);
+		QCoreApplication::processEvents();
+		saveVpv(dlg);
+		{
+			ConfigFile reloaded;
+			require(reloaded.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh),
+				"F72: reload vpv.cfg after Balanced preset");
+			std::string val;
+			require(!reloaded.TryGetString("queue.normal", "target_latency_ms", val) || val != "0",
+				"F72: Balanced/Standard preset on non-low-latency queue must NOT write target_latency_ms: 0");
+			require(!reloaded.TryGetString("queue.normal", "low_latency_path", val) || val != "on",
+				"F72: Balanced/Standard preset must NOT mark queue.Normal as low_latency_path=on");
+		}
+		requireVpReads(path);
+	}
+
+	// B10 (HideDitherAutoFromPlan / RestoreDitherAuto) + 2A.1 (collectContentGateWarnings / AppendContentGateWarnings).
+	void testBatch2aAuditB10DitherAutoAndContentGateWarnings()
+	{
+		// --- B10 Part 1: Direct HideDitherAutoFromPlan / RestoreDitherAuto with QualityProfileMigration::Build ---
+		{
+			QualityProfileMigration::Sections baseSections;
+			baseSections["vprenderer"]["sdr_target_nits"] = "100";
+			baseSections["vprenderer.cinema"]["quality"] = "high";
+			baseSections["vprenderer.cinema"]["dithering"] = "auto";
+			baseSections["vprenderer.scaling.default"]["dithering"] = "auto";
+			baseSections["vprenderer.scaling.default"]["upscaler"] = "ewa_lanczos";
+			baseSections["vprenderer.scaling.concrete"]["dithering"] = "blue_noise";
+			const std::vector<std::string> order = {
+				"vprenderer", "vprenderer.cinema", "vprenderer.scaling.default", "vprenderer.scaling.concrete"
+			};
+
+			// Negative control (Original pathway): HideDitherAutoFromPlan is a no-op, so Bill's migration rewrites auto -> blue_noise.
+			QualityProfileMigration::Sections origSections = baseSections;
+			Vpv::HideDitherAutoFromPlan(origSections, /*original=*/true);
+			require(origSections["vprenderer.scaling.default"]["dithering"] == "auto" &&
+				origSections["vprenderer.cinema"]["dithering"] == "auto",
+				"B10 negative control: Original pathway must NOT hide dithering=auto");
+			const QualityProfileMigration::Plan origPlan = QualityProfileMigration::Build(origSections, order);
+			bool origRewroteDirectToBlueNoise = false;
+			for (size_t i = 0; i < origPlan.sets.size(); ++i)
+			{
+				if (std::get<0>(origPlan.sets[i]) == "vprenderer.scaling.default" &&
+					std::get<1>(origPlan.sets[i]) == "dithering" &&
+					std::get<2>(origPlan.sets[i]) == "blue_noise")
+				{
+					origRewroteDirectToBlueNoise = true;
+				}
+			}
+			require(origRewroteDirectToBlueNoise,
+				"B10 negative control: without hiding, Bill's QualityProfileMigration rewrites direct [vprenderer.scaling.default] dithering=auto to blue_noise");
+
+			// VP-V pathway: HideDitherAutoFromPlan masks dithering=auto in BOTH direct [vprenderer.scaling.*] and [vprenderer.*]
+			// without disturbing concrete values, and RestoreDitherAuto restores AUTO verbatim.
+			QualityProfileMigration::Sections vpvSections = baseSections;
+			Vpv::HideDitherAutoFromPlan(vpvSections, /*original=*/false);
+			require(vpvSections["vprenderer.scaling.default"]["dithering"] == Vpv::DitherAutoMarker(),
+				"B10: HideDitherAutoFromPlan must mask dithering=auto in direct [vprenderer.scaling.*]");
+			require(vpvSections["vprenderer.cinema"]["dithering"] == Vpv::DitherAutoMarker(),
+				"B10: HideDitherAutoFromPlan must mask dithering=auto in [vprenderer.cinema]");
+			require(vpvSections["vprenderer.scaling.concrete"]["dithering"] == "blue_noise",
+				"B10: HideDitherAutoFromPlan must leave concrete dithering=blue_noise untouched");
+
+			const QualityProfileMigration::Plan vpvPlan = QualityProfileMigration::Build(vpvSections, order);
+			bool directRewrittenToBlueNoise = false;
+			bool movedPreservedMarker = false;
+			for (size_t i = 0; i < vpvPlan.sets.size(); ++i)
+			{
+				const std::string& sec = std::get<0>(vpvPlan.sets[i]);
+				const std::string& key = std::get<1>(vpvPlan.sets[i]);
+				const std::string& val = std::get<2>(vpvPlan.sets[i]);
+				if (sec == "vprenderer.scaling.default" && key == "dithering" && val == "blue_noise")
+					directRewrittenToBlueNoise = true;
+				if (key == "dithering" && val == Vpv::DitherAutoMarker())
+					movedPreservedMarker = true;
+			}
+			require(!directRewrittenToBlueNoise,
+				"B10: hidden dithering=auto in direct [vprenderer.scaling.default] must NOT be rewritten to blue_noise");
+			require(movedPreservedMarker,
+				"B10: moved dithering=auto must carry DitherAutoMarker through QualityProfileMigration::Build");
+			require(Vpv::RestoreDitherAuto(Vpv::DitherAutoMarker()) == "AUTO",
+				"B10: RestoreDitherAuto must restore marker to AUTO");
+			require(Vpv::RestoreDitherAuto("blue_noise") == "blue_noise",
+				"B10: RestoreDitherAuto must pass concrete values through unchanged");
+		}
+
+		// --- B10 Part 2: Live ConfigEditorWindow load preserves direct [vprenderer.scaling.Default] dithering: auto on VP-V pathway ---
+		{
+			const char* rawCfg =
+				"[general]\nrenderer: VP Renderer\n"
+				"[vprenderer]\nsdr_target_nits: 100\n"
+				"[vprenderer.scaling.Default]\ndithering: auto\n"
+				"[vprenderer.scaling.Concrete]\ndithering: blue_noise\n";
+
+			// VP-V pathway: dithering: auto is restored as AUTO (not rewritten to blue_noise); Concrete stays blue_noise.
+			{
+				QTemporaryDir dir;
+				const QString path = WriteRawFixture(dir, rawCfg);
+				{
+					QFile vf(VpvPath(path));
+					require(vf.open(QIODevice::WriteOnly | QIODevice::Truncate), "B10 VP-V fixture: write vpv.cfg");
+					vf.write("[vpv]\npipeline_original_pathway: off\n");
+				}
+				ConfigEditorWindow window(path, 0, true);
+				VpvConfigEditorAccess::SelectPage(window, QStringLiteral("Scaling"));
+				QCoreApplication::processEvents();
+				auto* billsDither = control<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.dithering"));
+				require(billsDither->currentIndex() < 0 &&
+					billsDither->placeholderText().startsWith(QStringLiteral("Saved legacy method")),
+					"B10 VP-V load: direct [vprenderer.scaling.Default] dithering=auto must be restored as AUTO (not blue_noise)");
+				auto* scalingProfiles = control<QListWidget>(window, QStringLiteral("config.vprenderer.scaling.profiles"));
+				int concreteRow = -1;
+				for (int i = 0; i < scalingProfiles->count(); ++i)
+				{
+					if (scalingProfiles->item(i)->data(Qt::UserRole).toString()
+						.compare(QStringLiteral("vprenderer.scaling.Concrete"), Qt::CaseInsensitive) == 0)
+					{
+						concreteRow = i;
+						break;
+					}
+				}
+				require(concreteRow >= 0, "B10 VP-V load: Concrete scaling profile must remain intact");
+				scalingProfiles->setCurrentRow(concreteRow);
+				QCoreApplication::processEvents();
+				require(billsDither->currentData().toString() == QStringLiteral("blue_noise"),
+					"B10 VP-V load: sibling [vprenderer.scaling.Concrete] dithering=blue_noise must remain uncorrupted");
+			}
+
+			// Original pathway negative control: Bill's migration rewrites dithering: auto -> blue_noise.
+			{
+				QTemporaryDir dir;
+				const QString path = WriteRawFixture(dir, rawCfg);
+				{
+					QFile vf(VpvPath(path));
+					require(vf.open(QIODevice::WriteOnly | QIODevice::Truncate), "B10 Original fixture: write vpv.cfg");
+					vf.write("[vpv]\npipeline_original_pathway: on\n");
+				}
+				ConfigEditorWindow window(path, 0, true);
+				VpvConfigEditorAccess::SelectPage(window, QStringLiteral("Scaling"));
+				QCoreApplication::processEvents();
+				auto* billsDither = control<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.dithering"));
+				require(billsDither->currentData().toString() == QStringLiteral("blue_noise"),
+					"B10 Original negative control: Original pathway must allow Bill's QualityProfileMigration to rewrite auto -> blue_noise");
+			}
+		}
+
+		// --- 2A.1: collectContentGateWarnings (Config UI load + save) & AppendContentGateWarnings / ReadDisplayProfiles ---
+		{
+			require(RendererProfileConfig::IsContentClassifierInput("intent_content") &&
+				RendererProfileConfig::IsContentClassifierInput("source_class") &&
+				RendererProfileConfig::IsContentClassifierInput("dejudder_pulldown") &&
+				RendererProfileConfig::IsContentClassifierInput("cadence_class_fixes") &&
+				!RendererProfileConfig::IsContentClassifierInput("deband_vp"),
+				"2A.1: IsContentClassifierInput must classify exact content classifier inputs");
+
+			// Misconfigured content-gated profile in vpv.cfg -> visible warning on load AND on save.
+			{
+				QTemporaryDir dir;
+				const QString path = WriteRawFixture(dir,
+					"[general]\nrenderer: VP Renderer\n"
+					"[vprenderer]\nsdr_target_nits: 100\n"
+					"[vprenderer.Everyday]\nsdr_target_nits: 110\n"
+					"[vprenderer.Films]\nsdr_target_nits: 120\n");
+				const QString vpv = VpvPath(path);
+				{
+					QFile vf(vpv);
+					require(vf.open(QIODevice::WriteOnly | QIODevice::Truncate), "2A.1 misconfigured fixture: write vpv.cfg");
+					vf.write(
+						"[vprenderer.Everyday]\nintent_content: on\n"
+						"[vprenderer.Films]\nwhen: $content==\"film\"\nintent_content: off\n");
+				}
+
+				// Sidecar profile-rules model check.
+				ConfigFile vpvCfg;
+				require(vpvCfg.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "2A.1: load misconfigured vpv.cfg");
+				Vpv::ProfileRules::Model rulesModel;
+				std::string rulesErr;
+				require(Vpv::ProfileRules::ReadDisplayProfiles(vpvCfg, rulesModel, rulesErr),
+					("2A.1: ReadDisplayProfiles failed: " + rulesErr).c_str());
+				bool sawRulesWarning = false;
+				for (size_t i = 0; i < rulesModel.warnings.size(); ++i)
+				{
+					if (rulesModel.warnings[i].find("intent_content is ignored") != std::string::npos)
+						sawRulesWarning = true;
+				}
+				require(sawRulesWarning && rulesModel.warnings.size() == 1,
+					"2A.1: ReadDisplayProfiles must emit exactly 1 warning for content-gated [vprenderer.Films] only");
+
+				// Config UI check: collectContentGateWarnings surfaces warning on load and save.
+				ConfigEditorWindow window(path, 0, true);
+				QDialog& dlg = openVpv(window);
+				QCoreApplication::processEvents();
+				auto* vpvStatus = control<QLabel>(dlg, QStringLiteral("vpv.configurationStatus"));
+				require(vpvStatus->text().contains(QStringLiteral("Content-gate warning:")) &&
+					vpvStatus->text().contains(QStringLiteral("vprenderer.Films")) &&
+					vpvStatus->text().contains(QStringLiteral("intent_content is ignored")) &&
+					!vpvStatus->text().contains(QStringLiteral("Everyday")),
+					("2A.1: load must surface content-gate warning for Films only, got: " + S(vpvStatus->text())).c_str());
+
+				auto* deband = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.deband_vp"));
+				const int onIdx = deband->findData(QStringLiteral("on"));
+				require(onIdx >= 0, "2A.1: deband_vp offers on");
+				deband->setCurrentIndex(onIdx);
+				QCoreApplication::processEvents();
+				QString saveStatus;
+				require(VpvConfigEditorAccess::SaveVpvDialog(dlg, &saveStatus),
+					("2A.1: SaveVpvDialog failed: " + S(saveStatus)).c_str());
+				require(saveStatus.contains(QStringLiteral("Warning:")) &&
+					saveStatus.contains(QStringLiteral("intent_content is ignored")) &&
+					vpvStatus->text().contains(QStringLiteral("intent_content is ignored")) &&
+					vpvStatus->property("statusError").toBool(),
+					("2A.1: save must visibly report content-gate warning, got: " + S(saveStatus)).c_str());
+			}
+
+			// Clean config negative control: stays silent on load, save, ReadDisplayProfiles, and AppendContentGateWarnings.
+			{
+				QTemporaryDir dir;
+				const QString path = WriteRawFixture(dir,
+					"[general]\nrenderer: VP Renderer\n"
+					"[vprenderer]\nsdr_target_nits: 100\n"
+					"[vprenderer.Everyday]\nsdr_target_nits: 110\n"
+					"[vprenderer.Films]\nsdr_target_nits: 120\n");
+				const QString vpv = VpvPath(path);
+				{
+					QFile vf(vpv);
+					require(vf.open(QIODevice::WriteOnly | QIODevice::Truncate), "2A.1 clean fixture: write vpv.cfg");
+					vf.write(
+						"[vprenderer.Everyday]\nintent_content: on\n"
+						"[vprenderer.Films]\nwhen: $content==\"film\"\ndeband_vp: off\n");
+				}
+				ConfigFile vpvCfg;
+				require(vpvCfg.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "2A.1 clean: load vpv.cfg");
+				Vpv::ProfileRules::Model rulesModel;
+				std::string rulesErr;
+				require(Vpv::ProfileRules::ReadDisplayProfiles(vpvCfg, rulesModel, rulesErr) && rulesModel.warnings.empty(),
+					"2A.1 clean: ReadDisplayProfiles must stay silent for clean config");
+
+				ConfigFile hostCfg;
+				require(hostCfg.Load(path.toStdString(), ConfigFile::ReadPolicy::Fresh), "2A.1 clean: load host cfg");
+				RendererProfileConfig::Model billModel;
+				std::string billErr;
+				require(RendererProfileConfig::Read(hostCfg, billModel, billErr),
+					("2A.1 clean: RendererProfileConfig::Read failed: " + billErr).c_str());
+				const size_t beforeWarnings = billModel.warnings.size();
+				RendererProfileConfig::AppendContentGateWarnings(billModel);
+				require(billModel.warnings.size() == beforeWarnings,
+					"2A.1 clean: AppendContentGateWarnings must stay silent for clean config");
+
+				ConfigEditorWindow window(path, 0, true);
+				QDialog& dlg = openVpv(window);
+				QCoreApplication::processEvents();
+				auto* vpvStatus = control<QLabel>(dlg, QStringLiteral("vpv.configurationStatus"));
+				require(!vpvStatus->text().contains(QStringLiteral("Content-gate warning")) &&
+					!vpvStatus->text().contains(QStringLiteral("is ignored")),
+					("2A.1 clean: load must stay silent, got: " + S(vpvStatus->text())).c_str());
+
+				auto* deband = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.deband_vp"));
+				const int onIdx = deband->findData(QStringLiteral("on"));
+				require(onIdx >= 0, "2A.1 clean: deband_vp offers on");
+				deband->setCurrentIndex(onIdx);
+				QCoreApplication::processEvents();
+				QString saveStatus;
+				require(VpvConfigEditorAccess::SaveVpvDialog(dlg, &saveStatus),
+					("2A.1 clean: SaveVpvDialog failed: " + S(saveStatus)).c_str());
+				require(!saveStatus.contains(QStringLiteral("Warning:")) &&
+					!saveStatus.contains(QStringLiteral("is ignored")) &&
+					!vpvStatus->property("statusError").toBool(),
+					("2A.1 clean: save must stay silent, got: " + S(saveStatus)).c_str());
+			}
+		}
+	}
+
+	// 2A.10: CT-02 greyed Bill controls with VP-V Settings pointer (re-enabled on Original) + CT-26 5 VP-V-only shortcuts card.
+	void testBatch2aAuditGreyedBillPointerAndVpvShortcuts()
+	{
+		QTemporaryDir dir;
+		const QString path = WriteRawFixture(dir,
+			"[general]\nrenderer: VP Renderer\n"
+			"[vprenderer]\nsdr_target_nits: 100\n"
+			"[vprenderer.scaling.Default]\nchroma_upscaler: lanczos\ndithering: white_noise\n");
+		const QString vpv = VpvPath(path);
+		{
+			QFile vf(vpv);
+			require(vf.open(QIODevice::WriteOnly | QIODevice::Truncate), "2A.10 fixture: write vpv.cfg");
+			vf.write("[vpv]\npipeline_original_pathway: off\n");
+		}
+		const std::string hostBefore = FileText(path);
+
+		ConfigEditorWindow window(path, 0, true);
+		QDialog& dlg = openVpv(window);
+		QCoreApplication::processEvents();
+		VpvConfigEditorAccess::RefreshPathway(window);
+		QCoreApplication::processEvents();
+
+		// --- CT-02: Bill's lanczos chroma_upscaler and white_noise dithering are visibly disabled/styled
+		// with a clear pointer to VP-V Settings on the VP-V pathway, and re-enabled on Original pathway. ---
+		auto* billsChroma = control<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.chroma_upscaler"));
+		auto* billsDither = control<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.dithering"));
+		require(billsChroma->currentData().toString() == QStringLiteral("lanczos"),
+			"CT-02: Bill chroma_upscaler value must stay lanczos (unmutated)");
+		require(billsDither->currentData().toString() == QStringLiteral("white_noise"),
+			"CT-02: Bill dithering value must stay white_noise (unmutated)");
+		require(!billsChroma->isEnabled() &&
+			billsChroma->property("vpvF106Grey").toBool() &&
+			billsChroma->property("derivedSetting").toBool(),
+			"CT-02: Bill's overridden chroma_upscaler must be visibly disabled/styled on VP-V pathway");
+		require(billsChroma->toolTip().contains(QStringLiteral("VP-V Settings")) &&
+			billsChroma->toolTip().contains(QStringLiteral("Scaling")),
+			("CT-02: Bill's overridden chroma_upscaler tooltip must point to VP-V Settings > Scaling, got: " +
+				S(billsChroma->toolTip())).c_str());
+		require(!billsDither->isEnabled() &&
+			billsDither->property("vpvF106Grey").toBool() &&
+			billsDither->property("derivedSetting").toBool(),
+			"CT-02: Bill's overridden dithering must be visibly disabled/styled on VP-V pathway");
+		require(billsDither->toolTip().contains(QStringLiteral("VP-V Settings")) &&
+			billsDither->toolTip().contains(QStringLiteral("Output")),
+			("CT-02: Bill's overridden dithering tooltip must point to VP-V Settings > Output, got: " +
+				S(billsDither->toolTip())).c_str());
+
+		// Switching to Original pathway re-enables Bill's controls and removes the override pointer.
+		auto* pathway = control<QComboBox>(dlg, Vpv::ObjectName("pathway"));
+		pathway->setCurrentIndex(1);
+		QCoreApplication::processEvents();
+		require(billsChroma->isEnabled() &&
+			!billsChroma->property("vpvF106Grey").toBool() &&
+			!billsChroma->property("derivedSetting").toBool() &&
+			!billsChroma->toolTip().contains(QStringLiteral("VP-V override (F106)")),
+			"CT-02: switching to Original pathway must re-enable Bill's chroma_upscaler and clear F106 pointer");
+		require(billsDither->isEnabled() &&
+			!billsDither->property("vpvF106Grey").toBool() &&
+			!billsDither->property("derivedSetting").toBool() &&
+			!billsDither->toolTip().contains(QStringLiteral("VP-V override (F106)")),
+			"CT-02: switching to Original pathway must re-enable Bill's dithering and clear F106 pointer");
+
+		// Switching back to VP-V pathway re-applies greying + pointer.
+		pathway->setCurrentIndex(0);
+		QCoreApplication::processEvents();
+		require(!billsChroma->isEnabled() && billsChroma->property("vpvF106Grey").toBool() &&
+			!billsDither->isEnabled() && billsDither->property("vpvF106Grey").toBool(),
+			"CT-02: switching back to VP-V pathway must re-disable Bill's overridden chroma/dither controls");
+
+		// --- CT-26: 5 VP-V-only shortcuts card surfaced in System tab and round-tripping strictly to vpv.cfg. ---
+		auto* section = control<QWidget>(dlg, Vpv::ObjectName(QStringLiteral("section")));
+		auto* shortcutsCard = control<QWidget>(dlg, Vpv::ObjectName(QStringLiteral("system.card.vpv_shortcuts")));
+		require(section->isAncestorOf(shortcutsCard),
+			"CT-26: VP-V Keyboard Shortcuts card must live inside the VP-V section");
+		bool foundCardHeading = false;
+		const QList<QLabel*> cardLabels = shortcutsCard->findChildren<QLabel*>();
+		for (int i = 0; i < cardLabels.size(); ++i)
+		{
+			if (cardLabels[i]->text().contains(QStringLiteral("VP-V Keyboard Shortcuts")))
+			{
+				foundCardHeading = true;
+				break;
+			}
+		}
+		require(foundCardHeading, "CT-26: VP-V Keyboard Shortcuts card must display its heading");
+
+		const char* const kVpvShortcutKeys[5] = {
+			"room_lights",
+			"state_report",
+			"raw_capture",
+			"dv_compare_capture",
+			"toggle_activity_toast"
+		};
+		for (int i = 0; i < 5; ++i)
+		{
+			const QString key = QString::fromLatin1(kVpvShortcutKeys[i]);
+			auto* edit = control<QLineEdit>(dlg, QStringLiteral("config.shortcuts.") + key);
+			auto* reset = control<QToolButton>(dlg, QStringLiteral("config.shortcuts.") + key + QStringLiteral(".reset"));
+			require(shortcutsCard->isAncestorOf(edit) && shortcutsCard->isAncestorOf(reset),
+				("CT-26: shortcut control and reset button must sit inside vpv.system.card.vpv_shortcuts: " + S(key)).c_str());
+			require(edit->toolTip().contains(QStringLiteral("vpv.cfg [shortcuts] ") + key),
+				("CT-26: shortcut tooltip must name vpv.cfg [shortcuts] key: " + S(key)).c_str());
+		}
+
+		// Edit room_lights shortcut, save to vpv.cfg (Bill untouched), then reset and save cleanly.
+		auto* roomLightsEdit = control<QLineEdit>(dlg, QStringLiteral("config.shortcuts.room_lights"));
+		auto* roomLightsReset = control<QToolButton>(dlg, QStringLiteral("config.shortcuts.room_lights.reset"));
+		require(!roomLightsReset->isEnabled(), "CT-26: unset room_lights reset button starts disabled");
+		roomLightsEdit->setText(QStringLiteral("Ctrl+Alt+L"));
+		QCoreApplication::processEvents();
+		require(roomLightsReset->isEnabled(), "CT-26: editing room_lights must enable its reset button");
+		saveVpv(dlg);
+		require(FileText(path) == hostBefore,
+			"CT-26: saving VP-V shortcut must leave Bill's VideoProcessor.cfg untouched");
+		{
+			ConfigFile reloaded;
+			std::string val;
+			require(reloaded.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh) &&
+				reloaded.TryGetString("shortcuts", "room_lights", val) && val == "Ctrl+Alt+L",
+				"CT-26: room_lights shortcut must persist in vpv.cfg [shortcuts]");
+		}
+		roomLightsReset->click();
+		QCoreApplication::processEvents();
+		require(!roomLightsReset->isEnabled() && roomLightsEdit->text().isEmpty(),
+			"CT-26: clicking reset must clear room_lights override");
+		saveVpv(dlg);
+		{
+			ConfigFile reloaded;
+			std::string val;
+			require(reloaded.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh) &&
+				!reloaded.TryGetString("shortcuts", "room_lights", val),
+				"CT-26: resetting room_lights must remove it from vpv.cfg [shortcuts]");
+		}
+		requireVpReads(path);
+	}
+
+	// F47 failed pre-overwrite backup aborts save without overwriting disk + S9 (F46 vpv.cfg rename save error surfaced visibly).
+	void testBatch2aAuditFailedBackupAndRenameError()
+	{
+		struct ScopedWin32Handle
+		{
+			HANDLE h;
+			ScopedWin32Handle() : h(INVALID_HANDLE_VALUE) {}
+			~ScopedWin32Handle() { reset(); }
+			void reset()
+			{
+				if (h != INVALID_HANDLE_VALUE)
+				{
+					CloseHandle(h);
+					h = INVALID_HANDLE_VALUE;
+				}
+			}
+			bool valid() const { return h != INVALID_HANDLE_VALUE; }
+		};
+		struct OverwritePromptGuard
+		{
+			~OverwritePromptGuard() { VpvConfigEditorAccess::SetHostOverwritePromptForTesting(nullptr); }
+		} promptGuard;
+
+		// --- F47: failed pre-overwrite backup on vpv.cfg aborts save cleanly without overwriting disk. ---
+		{
+			QTemporaryDir dir;
+			const QString path = WriteRawFixture(dir,
+				"[general]\nrenderer: VP Renderer\n"
+				"[vprenderer]\nsdr_target_nits: 100\n");
+			const QString vpv = VpvPath(path);
+			{
+				QFile vf(vpv);
+				require(vf.open(QIODevice::WriteOnly | QIODevice::Truncate), "F47 abort fixture: create vpv.cfg");
+				vf.write("[vpv]\npipeline_original_pathway: off\n");
+			}
+
+			ConfigEditorWindow window(path, 0, true);
+			QDialog& dlg = openVpv(window);
+			QCoreApplication::processEvents();
+
+			auto* deband = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.deband_vp"));
+			const int onIdx = deband->findData(QStringLiteral("on"));
+			require(onIdx >= 0, "F47 abort: deband_vp offers on");
+			deband->setCurrentIndex(onIdx);
+			QCoreApplication::processEvents();
+
+			// Externally modify vpv.cfg after load so saveChanges requires a pre-overwrite backup.
+			const std::string extVpv = "[vpv]\npipeline_original_pathway: off\n# external f47 keep intact\n";
+			{
+				QFile ext(vpv);
+				require(ext.open(QIODevice::WriteOnly | QIODevice::Truncate), "F47 abort: write external vpv.cfg");
+				ext.write(extVpv.c_str(), static_cast<qint64>(extVpv.size()));
+			}
+
+			struct PromptsPropGuard
+			{
+				QPointer<QDialog> dlgPtr;
+				~PromptsPropGuard()
+				{
+					if (dlgPtr) dlgPtr->setProperty("vpvPromptsForTesting", false);
+				}
+			} promptsGuard{ QPointer<QDialog>(&dlg) };
+			dlg.setProperty("vpvPromptsForTesting", true);
+
+			// Once sidecarChangedOnDisk() returns true and the overwrite prompt opens, lock vpv.cfg exclusively
+			// (dwShareMode=0) so QFile::copy(backupPath) fails deterministically, then click Overwrite.
+			ScopedWin32Handle lockHandle;
+			bool promptAnswered = false;
+			QTimer modalTimer;
+			modalTimer.setInterval(1);
+			QObject::connect(&modalTimer, &QTimer::timeout, &dlg, [&]()
+			{
+				const QWidgetList tops = QApplication::topLevelWidgets();
+				for (int i = 0; i < tops.size(); ++i)
+				{
+					QMessageBox* box = qobject_cast<QMessageBox*>(tops[i]);
+					if (!box || !box->isVisible()) continue;
+					lockHandle.h = CreateFileW(
+						vpv.toStdWString().c_str(),
+						GENERIC_READ,
+						0,
+						nullptr,
+						OPEN_EXISTING,
+						FILE_ATTRIBUTE_NORMAL,
+						nullptr);
+					promptAnswered = true;
+					QAbstractButton* overwriteBtn = box->button(QMessageBox::Save);
+					if (overwriteBtn)
+						overwriteBtn->click();
+					else
+						box->done(QMessageBox::Save);
+					modalTimer.stop();
+					return;
+				}
+			});
+			modalTimer.start();
+
+			QString status;
+			const bool saved = VpvConfigEditorAccess::SaveVpvDialog(dlg, &status);
+			modalTimer.stop();
+			const bool lockWasAcquired = lockHandle.valid();
+			lockHandle.reset();
+			dlg.setProperty("vpvPromptsForTesting", false);
+
+			require(promptAnswered && lockWasAcquired,
+				"F47 abort: overwrite prompt must have opened and exclusive file lock acquired");
+			require(!saved,
+				"F47 abort: SaveVpvDialog must return false when pre-overwrite backup fails");
+			require(status.contains(QStringLiteral("Save aborted: pre-overwrite backup failed")),
+				("F47 abort: status must report backup failure, got: " + S(status)).c_str());
+			auto* vpvStatus = control<QLabel>(dlg, QStringLiteral("vpv.configurationStatus"));
+			require(vpvStatus->text().contains(QStringLiteral("Save aborted: pre-overwrite backup failed")) &&
+				vpvStatus->property("statusError").toBool(),
+				("F47 abort: dialog status label must visibly report backup failure, got: " + S(vpvStatus->text())).c_str());
+			require(FileText(vpv) == extVpv,
+				"F47 abort: on-disk vpv.cfg must NOT be overwritten when backup creation fails");
+
+			// Positive control: once the lock is released, saving succeeds and creates the backup.
+			QString okStatus;
+			require(VpvConfigEditorAccess::SaveVpvDialog(dlg, &okStatus),
+				("F47 abort positive control: SaveVpvDialog must succeed once backup path is unlocked: " + S(okStatus)).c_str());
+			const QStringList backups = QDir(dir.path()).entryList(
+				QStringList() << QStringLiteral("vpv.cfg.before-overwrite.*.bak"), QDir::Files);
+			require(!backups.isEmpty(),
+				"F47 abort positive control: successful save after unlock must create pre-overwrite backup");
+			ConfigFile reloaded;
+			std::string val;
+			require(reloaded.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh) &&
+				reloaded.TryGetString(DefaultProfile(path), "deband_vp", val) && val == "on",
+				"F47 abort positive control: saved vpv.cfg must contain deband_vp=on");
+		}
+
+		// --- F48 host failed pre-overwrite backup aborts VideoProcessor.cfg save without overwriting disk. ---
+		{
+			QTemporaryDir dir;
+			const QString path = WriteRawFixture(dir,
+				"[general]\nfullscreen: false\n"
+				"[vprenderer]\nsdr_target_nits: 100\n");
+			ConfigEditorWindow window(path, 0, true);
+			QCoreApplication::processEvents();
+			auto* statusLabel = control<QLabel>(window, QStringLiteral("configurationStatus"));
+			auto* applyBtn = control<QPushButton>(window, QStringLiteral("applyConfiguration"));
+			auto* debandStrength = control<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.deband_strength"));
+			const int lightIdx = debandStrength->findData(QStringLiteral("light"));
+			require(lightIdx >= 0, "F48 abort: deband_strength offers light");
+			debandStrength->setCurrentIndex(lightIdx);
+			QCoreApplication::processEvents();
+
+			const std::string extHost = FileText(path) + "\n# external f48 keep intact\n";
+			{
+				QFile f(path);
+				require(f.open(QIODevice::WriteOnly | QIODevice::Truncate), "F48 abort: write external host cfg");
+				f.write(extHost.c_str(), static_cast<qint64>(extHost.size()));
+			}
+
+			ScopedWin32Handle hostLock;
+			VpvConfigEditorAccess::SetHostOverwritePromptForTesting(
+				[&hostLock, &path](ConfigEditorWindow&, const QString&, bool exists) {
+					require(exists, "F48 abort: host fileExists must be true");
+					hostLock.h = CreateFileW(
+						path.toStdWString().c_str(),
+						GENERIC_READ,
+						0,
+						nullptr,
+						OPEN_EXISTING,
+						FILE_ATTRIBUTE_NORMAL,
+						nullptr);
+					return VpvConfigEditorAccess::HostOverwriteChoice::Overwrite;
+				});
+			applyBtn->click();
+			QCoreApplication::processEvents();
+			const bool hostLockAcquired = hostLock.valid();
+			hostLock.reset();
+			VpvConfigEditorAccess::SetHostOverwritePromptForTesting(nullptr);
+
+			require(hostLockAcquired, "F48 abort: exclusive lock on VideoProcessor.cfg must be acquired");
+			require(statusLabel->text().contains(QStringLiteral("Save aborted: pre-overwrite backup failed")),
+				("F48 abort: host status must report backup failure, got: " + S(statusLabel->text())).c_str());
+			require(FileText(path) == extHost,
+				"F48 abort: on-disk VideoProcessor.cfg must NOT be overwritten when backup fails");
+		}
+
+		// --- S9 (F46): unreadable / unwritable vpv.cfg during host Save surfaces error visibly in Config status & VP-V dialog. ---
+		const DWORD shareModes[2] = { 0u, FILE_SHARE_READ };
+		const char* const expectedFragments[2] = {
+			"vpv.cfg could not be read to apply the profile rename",
+			"vpv.cfg failed to save the profile rename"
+		};
+		const char* const newNames[2] = { "LockedReadCinema", "LockedWriteCinema" };
+		for (int modeIdx = 0; modeIdx < 2; ++modeIdx)
+		{
+			QTemporaryDir dir;
+			const QString path = WriteRawFixture(dir,
+				"[general]\nfullscreen: false\n"
+				"[vprenderer]\nsdr_target_nits: 100\n"
+				"[vprenderer.Cinema]\nsdr_target_nits: 120\n");
+			const QString vpv = VpvPath(path);
+			{
+				QFile vf(vpv);
+				require(vf.open(QIODevice::WriteOnly | QIODevice::Truncate), "S9 fixture: create vpv.cfg");
+				vf.write("[vprenderer.Cinema]\ndeband_vp: on\n");
+			}
+			const std::string vpvBefore = FileText(vpv);
+
+			ConfigEditorWindow window(path, 0, true);
+			QDialog& dlg = openVpv(window);
+			QCoreApplication::processEvents();
+
+			auto* hostProfiles = control<QListWidget>(window, QStringLiteral("config.vprenderer.profiles"));
+			int cinemaRow = -1;
+			for (int i = 0; i < hostProfiles->count(); ++i)
+			{
+				if (hostProfiles->item(i)->data(Qt::UserRole).toString()
+					.compare(QStringLiteral("vprenderer.Cinema"), Qt::CaseInsensitive) == 0)
+				{
+					cinemaRow = i;
+					break;
+				}
+			}
+			require(cinemaRow >= 0, "S9: host profile list must contain vprenderer.Cinema");
+			hostProfiles->setCurrentRow(cinemaRow);
+			QCoreApplication::processEvents();
+
+			auto* nameEdit = control<QLineEdit>(window, QStringLiteral("config.vprenderer.name"));
+			nameEdit->setText(QString::fromLatin1(newNames[modeIdx]));
+			emit nameEdit->editingFinished();
+			QCoreApplication::processEvents();
+
+			auto* applyBtn = control<QPushButton>(window, QStringLiteral("applyConfiguration"));
+			require(applyBtn->isEnabled(), "S9: renaming Bill profile must enable Apply");
+
+			ScopedWin32Handle vpvLock;
+			vpvLock.h = CreateFileW(
+				vpv.toStdWString().c_str(),
+				GENERIC_READ,
+				shareModes[modeIdx],
+				nullptr,
+				OPEN_EXISTING,
+				FILE_ATTRIBUTE_NORMAL,
+				nullptr);
+			require(vpvLock.valid(), "S9: failed to lock vpv.cfg for error injection");
+
+			applyBtn->click();
+			QCoreApplication::processEvents();
+			vpvLock.reset();
+
+			const QString expected = QString::fromLatin1(expectedFragments[modeIdx]);
+			auto* hostStatus = control<QLabel>(window, QStringLiteral("configurationStatus"));
+			auto* vpvStatus = control<QLabel>(dlg, QStringLiteral("vpv.configurationStatus"));
+			require(hostStatus->text().contains(expected),
+				("S9: host Config status line must visibly report vpv.cfg rename failure, got: " + S(hostStatus->text())).c_str());
+			require(hostStatus->styleSheet().contains(QStringLiteral("#ff8d86")),
+				"S9: host Config status line must be styled as an error");
+			require(vpvStatus->text().contains(expected) && vpvStatus->property("statusError").toBool(),
+				("S9: VP-V dialog status line must visibly report vpv.cfg rename failure, got: " + S(vpvStatus->text())).c_str());
+			require(FileText(vpv) == vpvBefore,
+				"S9: locked vpv.cfg must remain intact when rename commit fails");
 		}
 	}
 }
@@ -9286,5 +10179,9 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: FACE-C expert.face_detect developer control round-trip and Original greying", testFaceDetectDeveloperControl);
 	failures += run("VP-V: P1 visibility texts (F53/F67/F34), saved 8+4, retired frame_analysis_store (F171), and F4 SHM", testP1VisibilityTextsRetiredKeyAndSaved8Plus4);
 	failures += run("VP-V: Batch 2A UI controls (F46/F47/F48/F50/F111/F112/F143/F176/CT-09/CT-17/CT-30)", testBatch2aUiControls);
+	failures += run("VP-V: Batch 2A audit queue preset and S1", testBatch2aAuditQueuePresetAndS1);
+	failures += run("VP-V: Batch 2A audit B10 dither auto and 2A.1 content-gate warnings", testBatch2aAuditB10DitherAutoAndContentGateWarnings);
+	failures += run("VP-V: Batch 2A audit 2A.10 greyed Bill pointer and 5 VP-V shortcuts (CT-02/CT-26)", testBatch2aAuditGreyedBillPointerAndVpvShortcuts);
+	failures += run("VP-V: Batch 2A audit F47 failed backup abort and S9 F46 rename error", testBatch2aAuditFailedBackupAndRenameError);
 	return failures;
 }

@@ -19,6 +19,7 @@
 #include <ConfigFile.h>
 #include <DebugLog.h>
 #include <DisplayRuleExpression.h>
+#include <MainConfigSchema.h>
 #include <RendererProfileConfig.h>
 #include <UnifiedProfileRuntime.h>
 
@@ -29,6 +30,7 @@
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/FallbackPlainText.h>
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/gui/VpvLiveReloadStatus.h>
 #include <VP-V/gui/VpvShutdownAndRetry.h>
 #include <VP-V/modules/control/config/StartupConfigSplit.h>
 #include <VP-V/modules/control/config/VpvProfilePolicy.h>
@@ -39,9 +41,14 @@
 #include <VP-V/modules/control/diagnostics/FrameStampShader.h>
 #include <VP-V/modules/drive/led_compensation/DynamicDriveHost.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
+#include <VP-V/modules/input/queue_timing/VpFixedBudgetPolicy.h>
+#include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
 #include <VP-V/modules/motion/estimation/LaneAheadPolicy.h>
+#include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/output/calibration_lut/calibration/CalibrationConfig.h>
+#include <VP-V/modules/output/presentation/PresentationHostHelpers.h>
+#include <VP-V/modules/output/presentation/RenderAheadHostSteps.h>
 #include <VP-V/modules/output/presentation/RenderAheadPolicy.h>
 #include <VP-V/modules/repair/deband/DebandYield.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2StandIns.h>
@@ -510,22 +517,91 @@ namespace Batch2aRegressionTestsNs
 		// visibly replaces Bill lanczos->auto and white_noise->blue_noise in billChoicesReplaced.
 		TEST_METHOD(Batch2a_F106_F107_BillOverridesVisibleAndUncopiedVpvKeysWarned)
 		{
-			// Part A (F106): MigrateFromHostConfig copies shared keys from a plain Bill file.
+			// Part A (F106 audit fix 6e4a9017d): Bill's lanczos and white_noise are NEVER copied into
+			// vpv.cfg in any of the 3 copy sites (MigrateFromHostConfig, MigrateFromHostDocument,
+			// SplitMixedConfigText), while active_picture_lookahead_frames and other Bill choices ARE copied.
 			{
-				SettingsTestSupport::ScopedSplitConfigDir plainBill(
-					"b2f106a",
+				const std::string billOnlyOverriddenText =
 					"[general]\nrenderer: VP Renderer\n"
-					"[vprenderer.scaling.Default]\nchroma_upscaler: lanczos\ndithering: white_noise\n",
-					"");
+					"[vprenderer.scaling.Default]\nchroma_upscaler: lanczos\ndithering: white_noise\n";
+				SettingsTestSupport::ScopedSplitConfigDir plainBill(
+					"b2f106a", billOnlyOverriddenText, "");
 				ConfigFile hostCfg;
 				Assert::IsTrue(hostCfg.Load(plainBill.hostPath, ConfigFile::ReadPolicy::Fresh));
+
+				// Copy site 1: MigrateFromHostConfig skips Bill lanczos & white_noise.
 				ConfigEditorCore::ConfigDocument outDoc;
-				Assert::IsTrue(Vpv::SidecarConfig::MigrateFromHostConfig(hostCfg, outDoc),
-					L"F106: plain Bill file with shared keys must migrate them to vpv.cfg doc");
-				Assert::AreEqual(std::string("lanczos"),
+				Assert::IsFalse(Vpv::SidecarConfig::MigrateFromHostConfig(hostCfg, outDoc),
+					L"F106: MigrateFromHostConfig must NOT copy Bill lanczos/white_noise into vpv.cfg");
+				Assert::AreEqual(std::string(""),
 					outDoc.Get("vprenderer.scaling.Default", "chroma_upscaler"));
-				Assert::AreEqual(std::string("white_noise"),
+				Assert::AreEqual(std::string(""),
 					outDoc.Get("vprenderer.scaling.Default", "dithering"));
+
+				// Copy site 2: MigrateFromHostDocument skips Bill lanczos & white_noise.
+				ConfigEditorCore::ConfigDocument hostDoc;
+				hostDoc.LoadBytes(Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(plainBill.hostPath), billOnlyOverriddenText);
+				ConfigEditorCore::ConfigDocument outDocFromDoc;
+				Assert::IsFalse(Vpv::SidecarConfig::MigrateFromHostDocument(hostDoc, outDocFromDoc),
+					L"F106: MigrateFromHostDocument must NOT copy Bill lanczos/white_noise into vpv.cfg");
+				Assert::AreEqual(std::string(""),
+					outDocFromDoc.Get("vprenderer.scaling.Default", "chroma_upscaler"));
+				Assert::AreEqual(std::string(""),
+					outDocFromDoc.Get("vprenderer.scaling.Default", "dithering"));
+
+				// Copy site 3: SplitMixedConfigText skips Bill lanczos & white_noise.
+				std::string splitBillOnly;
+				std::string splitVpvOnly;
+				Vpv::SidecarConfig::SplitMixedConfigText(billOnlyOverriddenText, splitBillOnly, splitVpvOnly);
+				Assert::IsTrue(splitVpvOnly.find("lanczos") == std::string::npos &&
+					splitVpvOnly.find("white_noise") == std::string::npos,
+					L"F106: SplitMixedConfigText must NOT copy Bill lanczos/white_noise into vpv.cfg");
+
+				// Positive control across all 3 copy sites: active_picture_lookahead_frames and
+				// non-overridden Bill choices (ewa_lanczos, ordered_fixed) ARE copied, while
+				// lanczos and white_noise in Default remain skipped.
+				const std::string mixedBillChoicesText =
+					"[general]\nrenderer: VP Renderer\n"
+					"[queue.Normal]\nactive_picture_lookahead_frames: 2\n"
+					"[vprenderer.scaling.Default]\nchroma_upscaler: lanczos\ndithering: white_noise\n"
+					"[vprenderer.scaling.Cinema]\nchroma_upscaler: ewa_lanczos\ndithering: ordered_fixed\n";
+				SettingsTestSupport::ScopedSplitConfigDir mixedBill("b2f106m", mixedBillChoicesText, "");
+				ConfigFile mixedHostCfg;
+				Assert::IsTrue(mixedHostCfg.Load(mixedBill.hostPath, ConfigFile::ReadPolicy::Fresh));
+
+				ConfigEditorCore::ConfigDocument outMixedCfg;
+				Assert::IsTrue(Vpv::SidecarConfig::MigrateFromHostConfig(mixedHostCfg, outMixedCfg),
+					L"F106: MigrateFromHostConfig must copy active_picture_lookahead_frames and non-overridden choices");
+				Assert::AreEqual(std::string(""), outMixedCfg.Get("vprenderer.scaling.Default", "chroma_upscaler"));
+				Assert::AreEqual(std::string(""), outMixedCfg.Get("vprenderer.scaling.Default", "dithering"));
+				Assert::AreEqual(std::string("2"), outMixedCfg.Get("queue.Normal", "active_picture_lookahead_frames"));
+				Assert::AreEqual(std::string("ewa_lanczos"), outMixedCfg.Get("vprenderer.scaling.Cinema", "chroma_upscaler"));
+				Assert::AreEqual(std::string("ordered_fixed"), outMixedCfg.Get("vprenderer.scaling.Cinema", "dithering"));
+
+				ConfigEditorCore::ConfigDocument mixedHostDoc;
+				mixedHostDoc.LoadBytes(Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(mixedBill.hostPath), mixedBillChoicesText);
+				ConfigEditorCore::ConfigDocument outMixedDoc;
+				Assert::IsTrue(Vpv::SidecarConfig::MigrateFromHostDocument(mixedHostDoc, outMixedDoc),
+					L"F106: MigrateFromHostDocument must copy active_picture_lookahead_frames and non-overridden choices");
+				Assert::AreEqual(std::string(""), outMixedDoc.Get("vprenderer.scaling.Default", "chroma_upscaler"));
+				Assert::AreEqual(std::string(""), outMixedDoc.Get("vprenderer.scaling.Default", "dithering"));
+				Assert::AreEqual(std::string("2"), outMixedDoc.Get("queue.Normal", "active_picture_lookahead_frames"));
+				Assert::AreEqual(std::string("ewa_lanczos"), outMixedDoc.Get("vprenderer.scaling.Cinema", "chroma_upscaler"));
+				Assert::AreEqual(std::string("ordered_fixed"), outMixedDoc.Get("vprenderer.scaling.Cinema", "dithering"));
+
+				std::string splitBillMixed;
+				std::string splitVpvMixed;
+				Vpv::SidecarConfig::SplitMixedConfigText(mixedBillChoicesText, splitBillMixed, splitVpvMixed);
+				Assert::IsTrue(splitVpvMixed.find("lanczos\n") == std::string::npos ||
+					splitVpvMixed.find("chroma_upscaler: lanczos") == std::string::npos,
+					L"F106: SplitMixedConfigText must omit Bill lanczos");
+				Assert::IsTrue(splitVpvMixed.find("white_noise") == std::string::npos,
+					L"F106: SplitMixedConfigText must omit Bill white_noise");
+				Assert::IsTrue(splitVpvMixed.find("active_picture_lookahead_frames: 2") != std::string::npos,
+					L"F106: SplitMixedConfigText must preserve active_picture_lookahead_frames");
+				Assert::IsTrue(splitVpvMixed.find("ewa_lanczos") != std::string::npos &&
+					splitVpvMixed.find("ordered_fixed") != std::string::npos,
+					L"F106: SplitMixedConfigText must preserve non-overridden Bill choices");
 
 				// Negative control: pure Bill config with zero VP-V-owned or shared keys returns false.
 				SettingsTestSupport::ScopedSplitConfigDir emptyBill(
@@ -628,18 +704,21 @@ namespace Batch2aRegressionTestsNs
 				Assert::IsTrue(replaced.find(FallbackCatalog::BillChoiceReplacedText("white_noise", "blue_noise")) != std::string::npos,
 					L"F106: billChoicesReplaced must record white_noise -> blue_noise");
 
-				// F106 audit fix (9ffc5833f): explicit user choices in vpv.cfg must be PRESERVED (never overridden).
+				// F106 audit fix (9ffc5833f / 6e4a9017d): explicit user choices written to vpv.cfg
+				// (even lanczos or white_noise!) stay explicit and are NEVER overridden.
 				const std::string explicitVpvDump = runDump(
 					"b2f106e",
 					billHost,
 					"[vpv]\npipeline_original_pathway: off\n"
-					"[vprenderer.scaling.Default]\nchroma_upscaler: lanczos\ndithering: ordered_fixed\n");
+					"[vprenderer.scaling.Default]\nchroma_upscaler: lanczos\ndithering: white_noise\n");
 				Assert::AreEqual(std::string("lanczos"),
 					SettingsTestSupport::DescribeValue(explicitVpvDump, "chromaUpscaler"),
 					L"F106: explicit vpv.cfg chroma_upscaler: lanczos must be preserved");
-				Assert::AreEqual(std::string("ordered_fixed"),
+				Assert::AreEqual(std::string("white_noise"),
 					SettingsTestSupport::DescribeValue(explicitVpvDump, "dithering"),
-					L"F106: explicit vpv.cfg dithering: ordered_fixed must be preserved");
+					L"F106: explicit vpv.cfg dithering: white_noise must be preserved");
+				Assert::IsTrue(SettingsTestSupport::DescribeValue(explicitVpvDump, "billChoicesReplaced").empty(),
+					L"F106: explicit vpv.cfg choices must not report billChoicesReplaced");
 			}
 		}
 
@@ -671,11 +750,72 @@ namespace Batch2aRegressionTestsNs
 			Assert::IsFalse(Vpv::DebandYield::Decide(eligibleBill, true, "on", true, false, true),
 				L"F54: HDR PQ/HLG source must NOT yield to VP deband");
 
-			const auto hdrFb = FallbackCatalog::VpDeband(true, false, true, false, false, "", true);
-			Assert::IsTrue(hdrFb.engaged, L"F54: HDR source with VP deband active must engage visible fallback");
+			// F54 / S5: HDR deband gating is a rule surfaced as status text (HdrDebandStatusText),
+			// NOT a permanent fallback failure in FallbackCatalog::VpDeband.
+			const auto hdrFb = FallbackCatalog::VpDeband(true, false, true, true, false, "gpu err", true);
+			Assert::IsFalse(hdrFb.engaged, L"F54/S5: HDR source must NOT engage permanent VpDeband fallback");
 			Assert::AreEqual(std::string("vp deband"), hdrFb.id);
+			const auto sdrFailFb = FallbackCatalog::VpDeband(true, false, true, true, false, "gpu err", false);
+			Assert::IsTrue(sdrFailFb.engaged, L"F54/S5 negative control: real SDR VP deband failure still engages fallback");
 			const auto sdrFb = FallbackCatalog::VpDeband(true, false, true, false, false, "", false);
 			Assert::IsFalse(sdrFb.engaged, L"F54 negative control: SDR non-failed VP deband must stay released");
+
+			// Shipped-default HDR (deband_vp=off, non-explicit Bill deband) -> HDR deband disabled status text.
+			const std::string shippedHdrStatus = FallbackCatalog::HdrDebandStatusText(true, false, false);
+			Assert::IsFalse(shippedHdrStatus.empty(), L"F54/S5: shipped-default HDR must emit non-empty HDR deband status text");
+			Assert::IsTrue(shippedHdrStatus.find("HDR deband: off") != std::string::npos,
+				L"F54/S5: shipped-default HDR status must report HDR deband off");
+			const std::string vpHdrStatus = FallbackCatalog::HdrDebandStatusText(true, false, true);
+			Assert::IsFalse(vpHdrStatus.empty(), L"F54/S5: HDR with deband_vp requested must emit non-empty status text");
+			// Explicit Bill HDR deband preserved when deband_vp=off -> no disable status text; with deband_vp on -> notes explicit player deband kept.
+			Assert::IsTrue(FallbackCatalog::HdrDebandStatusText(true, true, false).empty(),
+				L"F54/S5: explicit Bill HDR deband with deband_vp=off stays preserved without off-gating text");
+			const std::string explicitBillVpHdrStatus = FallbackCatalog::HdrDebandStatusText(true, true, true);
+			Assert::IsTrue(explicitBillVpHdrStatus.find("explicit player deband kept") != std::string::npos,
+				L"F54/S5: explicit Bill HDR deband with deband_vp on must note explicit player deband kept");
+			Assert::IsTrue(FallbackCatalog::HdrDebandStatusText(false, false, false).empty(),
+				L"F54/S5 negative control: SDR source returns empty HDR deband status text");
+
+			// Verify CoreSegments HDR gating seam and real VideoProcessorVPRenderer.dll settings for shipped-default vs explicit Bill deband.
+			{
+				const std::string coreSegments = ReadRepoFile("src\\VP-V\\segments\\CoreSegments.inl");
+				Assert::IsTrue(coreSegments.find("if (debandHdrSource && !billDebandExplicit)") != std::string::npos,
+					L"F54: CoreSegments must disable libplacebo deband on HDR whenever !billDebandExplicit regardless of deband_vp");
+				Assert::IsTrue(coreSegments.find("if (debandHdrSource && h.vpvSettings.debandVp != \"off\")") == std::string::npos,
+					L"F54: CoreSegments must not gate HDR libplacebo deband disable behind debandVp != off");
+
+				const std::string dllPath = SettingsTestSupport::ResolveBesideOrParent(
+					SettingsTestSupport::Here(), "vprenderer\\VideoProcessorVPRenderer.dll");
+				HMODULE dll = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+				struct DllGuard { HMODULE m; ~DllGuard() { if (m) FreeLibrary(m); } } dllGuard{ dll };
+				Assert::IsNotNull(dll, L"Build VideoProcessorVPRenderer.dll before this test");
+				using DumpExport = int(__cdecl*)(const char*, char*, int);
+				const auto dumpFn = reinterpret_cast<DumpExport>(
+					GetProcAddress(dll, "VideoProcessorLibplaceboSettingsDumpForTest"));
+				Assert::IsNotNull(reinterpret_cast<void*>(dumpFn));
+				auto runDump = [&](const char* tag, const std::string& hostText, const std::string& vpvText) -> std::string {
+					SettingsTestSupport::ScopedSplitConfigDir cfg(tag, hostText, vpvText);
+					std::vector<char> buf(1u << 20, '\0');
+					const int n = dumpFn(cfg.hostPath.c_str(), buf.data(), static_cast<int>(buf.size()));
+					Assert::IsTrue(n > 0);
+					std::string out(buf.data());
+					out.erase(std::remove(out.begin(), out.end(), '\r'), out.end());
+					return out;
+				};
+				const std::string defaultDump = runDump(
+					"b2f54d",
+					"[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n",
+					"[vpv]\npipeline_original_pathway: off\n[vprenderer.Default]\ndeband_vp: off\n");
+				Assert::AreEqual(std::string("off"), SettingsTestSupport::DescribeValue(defaultDump, "debandVp"));
+				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(defaultDump, "deband"),
+					L"F54: shipped-default Bill deband stays Auto (0) so CoreSegments disables it on HDR");
+				const std::string explicitBillDump = runDump(
+					"b2f54e",
+					"[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\ndeband: on\n",
+					"[vpv]\npipeline_original_pathway: off\n[vprenderer.Default]\ndeband_vp: off\n");
+				Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(explicitBillDump, "deband"),
+					L"F54: explicit Bill deband: on must remain preserved (AutoToggle::ON == 1) in renderer settings");
+			}
 
 			// F161: TdV2 NoSplitFineBandUntouched statusText names BOTH fine band untouched AND low/middle still averaged.
 			const std::string tdNote = TdV2::MetaOf(TdV2::StandInKind::NoSplitFineBandUntouched).statusText;
@@ -982,6 +1122,10 @@ namespace Batch2aRegressionTestsNs
 				const std::string beforeDump = dumpSettings(cfg.hostPath);
 				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(beforeDump, "pipelineOriginalPathway"));
 				Assert::AreEqual(std::string("on"), SettingsTestSupport::DescribeValue(beforeDump, "debandVp"));
+				Vpv::StringSink ledBeforeVpv;
+				Assert::IsTrue(ledExt->Status(ledBeforeVpv));
+				Assert::AreNotEqual(std::string("off"), ledBeforeVpv.text,
+					L"Must-Fix #1 Case A: VP-V renderer with enabled: true led_drive must report active light status (not \"off\")");
 
 				auto projector = std::make_shared<FakeProjector>();
 				std::mutex driveMtx;
@@ -995,6 +1139,8 @@ namespace Batch2aRegressionTestsNs
 				driveHost.ApplySnapshot(loadCfg(), "file", LedDrive::HostContext());
 				Assert::AreEqual(2.3, driveHost.Params().gammaBoost, 1e-12);
 				Assert::AreEqual(0.11, driveHost.Params().knee, 1e-12);
+				Assert::AreNotEqual(std::string("off"), driveHost.StatusText(),
+					L"Must-Fix #1 Case A: DynamicDriveHost status must not be \"off\" in VP-V");
 
 				// Damage vpv.cfg and trigger live reload + in-place source change (SDR/REC_709 -> HDR10/REC_2020, same 1920x1080).
 				WriteBytesW(Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(cfg.vpvPath), damagedVpv);
@@ -1010,6 +1156,10 @@ namespace Batch2aRegressionTestsNs
 					L"S2: real picture setting debandVp must survive damaged live reload");
 				Assert::IsFalse(SettingsTestSupport::DescribeValue(afterDump, "pipelineSettingsProblems").empty(),
 					L"Must-Fix #1/S2: refused live reload must surface visible pipelineSettingsProblems");
+				Vpv::StringSink ledAfterVpv;
+				Assert::IsTrue(ledExt->Status(ledAfterVpv));
+				Assert::AreNotEqual(std::string("off"), ledAfterVpv.text,
+					L"Must-Fix #1 Case A: VP-V renderer light status must stay active (not \"off\") after refused live reload");
 				Assert::AreEqual(2.3, driveHost.Params().gammaBoost, 1e-12,
 					L"S2: light-drive gamma_boost must survive damaged live reload");
 				Assert::AreEqual(0.11, driveHost.Params().knee, 1e-12,
@@ -1044,10 +1194,52 @@ namespace Batch2aRegressionTestsNs
 				Assert::IsTrue(rend.r->OnVideoState(makeState(EOTF::PQ, ColorSpace::BT_2020)),
 					L"Must-Fix #1: in-place SDR->HDR10 source change must return true");
 
+				const std::string afterOrigDump = dumpSettings(cfg.hostPath);
+				Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(afterOrigDump, "pipelineOriginalPathway"),
+					L"Must-Fix #1: Original case must directly retain pipelineOriginalPathway=1 after live reload refusal");
 				Vpv::StringSink ledAfter;
 				Assert::IsTrue(ledExt->Status(ledAfter));
 				Assert::AreEqual(std::string("off"), ledAfter.text,
 					L"Must-Fix #1: refused live reload while in Original MUST keep Original pathway (never flip into VP-V)");
+			}
+
+			// Case C: Live reload with ONLY a bad VALUE (valid INI syntax, NO stray unreadable line!)
+			// MUST refuse the WHOLE changed file during play and keep all previous settings in force.
+			{
+				const std::string initialVpv =
+					"[vpv]\npipeline_original_pathway: off\noutput_segments_merged: on\n"
+					"[vprenderer.Default]\ndeband_vp: on\n";
+				const std::string badValueOnlyVpv =
+					"[vpv]\npipeline_original_pathway: on\noutput_segments_merged: off\ndeband_vp: NOT_A_BOOL\n";
+				SettingsTestSupport::ScopedSplitConfigDir cfg("b2mf1bv", billHost, initialVpv);
+				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+				RendGuard rend{ createFn(&callback, 103, nullptr, nullptr, true, 4,
+					VideoConversionOverride::VIDEOCONVERSION_NONE, cfg.hostPath.c_str(), nullptr), destroyFn };
+				Assert::IsNotNull(rend.r);
+
+				Assert::IsTrue(rend.r->OnVideoState(makeState(EOTF::SDR, ColorSpace::REC_709)));
+				CString activeState;
+				bool restart = false, live = false;
+				Assert::IsTrue(rend.r->ApplyApplicationState(*loadSnap(cfg.hostPath), activeState, restart, live));
+				const std::string beforeDump = dumpSettings(cfg.hostPath);
+				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(beforeDump, "pipelineOriginalPathway"));
+				Assert::AreEqual(std::string("on"), SettingsTestSupport::DescribeValue(beforeDump, "debandVp"));
+				Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(beforeDump, "outputSegmentsMerged"));
+
+				// Write syntactically valid vpv.cfg containing ONLY a bad value alongside valid changes.
+				WriteBytesW(Vpv::SidecarConfig::DecodeUtf8OrAcpPathToWide(cfg.vpvPath), badValueOnlyVpv);
+				Assert::IsTrue(rend.r->ApplyApplicationState(*loadSnap(cfg.hostPath), activeState, restart, live));
+				Assert::IsTrue(rend.r->OnVideoState(makeState(EOTF::PQ, ColorSpace::BT_2020)));
+
+				const std::string afterDump = dumpSettings(cfg.hostPath);
+				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(afterDump, "pipelineOriginalPathway"),
+					L"Must-Fix #1 Case C: bad-value-only live reload must refuse whole file (pathway stays 0)");
+				Assert::AreEqual(std::string("on"), SettingsTestSupport::DescribeValue(afterDump, "debandVp"),
+					L"Must-Fix #1 Case C: bad-value-only live reload must keep previous debandVp=on");
+				Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(afterDump, "outputSegmentsMerged"),
+					L"Must-Fix #1 Case C: bad-value-only live reload must also refuse valid keys in the bad file (outputSegmentsMerged stays 1)");
+				Assert::IsFalse(SettingsTestSupport::DescribeValue(afterDump, "pipelineSettingsProblems").empty(),
+					L"Must-Fix #1 Case C: bad-value-only live reload refusal must surface pipelineSettingsProblems");
 			}
 		}
 
@@ -1148,20 +1340,51 @@ namespace Batch2aRegressionTestsNs
 				Assert::IsTrue(formatted.find("bogus_section") != std::string::npos,
 					L"Must-Fix #2: formatted summary must name unknown section");
 
-				// Verify shared cleaned startup copy is seen identically by ProfileQueueAdvice & DynamicDriveHost.
-				Vpv::SidecarConfig::StoreAcceptedRuntimeConfig(badCfg.hostPath, cleaned, false);
+				// Verify ProfileQueueAdvice::ForSnapshot (WITHOUT handing it a pre-cleaned copy!)
+				// AND real VideoProcessorVPRenderer.dll (VideoProcessorLibplaceboSettingsDumpForTest)
+				// read the exact same bad-at-start file directly and agree on the cleaned values.
+				{
+					ScopedLatchReset latchReset;
+					const auto snap = BuildQueueSnapshot(badCfg);
+					const auto adv = Vpv::ProfileQueueAdvice::ForSnapshot(*snap);
+					Assert::IsFalse(adv.originalPathway,
+						L"Must-Fix #2: ProfileQueueAdvice reading bad-at-start file directly must drop bad pathway and stay VP-V");
+					Assert::IsTrue(adv.queue.hasTargetLatencyMs && adv.queue.targetLatencyMs == 210,
+						L"Must-Fix #2: ProfileQueueAdvice reading bad-at-start file directly must keep valid target_latency_ms=210");
+
+					const std::string dllPath = SettingsTestSupport::ResolveBesideOrParent(
+						SettingsTestSupport::Here(), "vprenderer\\VideoProcessorVPRenderer.dll");
+					HMODULE dll = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+					struct DllGuard { HMODULE m; ~DllGuard() { if (m) FreeLibrary(m); } } dllGuard{ dll };
+					Assert::IsNotNull(dll, L"Build VideoProcessorVPRenderer.dll before this test");
+					using DumpExport = int(__cdecl*)(const char*, char*, int);
+					const auto dumpFn = reinterpret_cast<DumpExport>(
+						GetProcAddress(dll, "VideoProcessorLibplaceboSettingsDumpForTest"));
+					Assert::IsNotNull(reinterpret_cast<void*>(dumpFn));
+					std::vector<char> buf(1u << 20, '\0');
+					const int n = dumpFn(badCfg.hostPath.c_str(), buf.data(), static_cast<int>(buf.size()));
+					Assert::IsTrue(n > 0, L"Must-Fix #2: real DLL dump must succeed on bad-at-start file");
+					std::string dllDump(buf.data());
+					dllDump.erase(std::remove(dllDump.begin(), dllDump.end(), '\r'), dllDump.end());
+
+					Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(dllDump, "pipelineOriginalPathway"),
+						L"Must-Fix #2: real DLL must agree with ProfileQueueAdvice on cleaned pathway (VP-V = 0)");
+					Assert::AreEqual(std::string("on"), SettingsTestSupport::DescribeValue(dllDump, "debandVp"),
+						L"Must-Fix #2: real DLL must keep valid deband_vp=on from bad-at-start file");
+					const std::string dllProblems = SettingsTestSupport::DescribeValue(dllDump, "pipelineSettingsProblems");
+					Assert::IsFalse(dllProblems.empty(),
+						L"Must-Fix #2: real DLL must surface cleaned startup issues in pipelineSettingsProblems");
+					Assert::IsTrue(dllProblems.find("pipeline_original_pathway") != std::string::npos,
+						L"Must-Fix #2: real DLL pipelineSettingsProblems must name dropped bad key");
+				}
+
+				// Verify shared accepted startup copy round-trip and DynamicDriveHost acceptance.
 				ConfigFile loadedBack;
 				bool usedLegacy = true;
 				Assert::IsTrue(Vpv::SidecarConfig::TryLoadAcceptedRuntimeConfig(badCfg.hostPath, loadedBack, &usedLegacy));
 				Assert::IsFalse(usedLegacy);
 				std::string keptBack;
 				Assert::IsTrue(loadedBack.TryGetString("vprenderer.default", "deband_vp", keptBack) && keptBack == "on");
-
-				ScopedLatchReset latchReset;
-				const auto snap = BuildQueueSnapshot(badCfg);
-				const auto adv = Vpv::ProfileQueueAdvice::ForSnapshot(*snap, nullptr, &loadedBack, false);
-				Assert::IsTrue(adv.queue.hasTargetLatencyMs && adv.queue.targetLatencyMs == 210,
-					L"Must-Fix #2: ProfileQueueAdvice must read the valid key from the cleaned startup copy");
 
 				std::mutex driveMtx;
 				LedDrive::DynamicDriveHost driveHost(driveMtx);
@@ -1317,6 +1540,873 @@ namespace Batch2aRegressionTestsNs
 			const auto renderRes = VpvGuiRetry::StepRendererFailureRetryTick(renderSt, renderIn);
 			Assert::IsTrue(renderRes.poll.clearRetryForSustainedRendering);
 			Assert::AreEqual<uint32_t>(0u, renderSt.attemptsMade);
+		}
+
+		// F7 (GRANT-F7B): unsplit October-style mixed VideoProcessor.cfg works cleanly in BOTH
+		// EXE (ConfigFile::Load + Bill strict validators + LoadEffective) AND real DLL
+		// (VideoProcessorLibplaceboSettingsDumpForTest) across all 4 unsplit cases:
+		//   1. Declined (user chose No)
+		//   2. Backup failed
+		//   3. Write failed (rollback leaves host untouched, no partial vpv.cfg)
+		//   4. Sibling vpv.cfg already exists beside mixed file
+		TEST_METHOD(F7B_UnsplitMixedConfigWorksInExeAndDllForAllFourCases)
+		{
+			const std::string mixedText =
+				"[general]\n"
+				"renderer: VP Renderer\n"
+				"persist_profile_selection: false\n"
+				"[vprenderer.Default]\n"
+				"quality: high\n"
+				"deband_vp: on\n"
+				"[vprenderer.Cinema]\n"
+				"quality: high\n"
+				"[vpv]\n"
+				"pipeline_original_pathway: off\n"
+				"output_segments_merged: on\n"
+				"[led_drive.Default]\n"
+				"enabled: true\n"
+				"command_source: compensate\n"
+				"gamma_boost: 2.2\n";
+
+			const std::string dllPath = SettingsTestSupport::ResolveBesideOrParent(
+				SettingsTestSupport::Here(), "vprenderer\\VideoProcessorVPRenderer.dll");
+			HMODULE dll = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+			struct DllGuard { HMODULE m; ~DllGuard() { if (m) FreeLibrary(m); } } dllGuard{ dll };
+			Assert::IsNotNull(dll, L"Build VideoProcessorVPRenderer.dll before this test");
+			using DumpExport = int(__cdecl*)(const char*, char*, int);
+			const auto dumpFn = reinterpret_cast<DumpExport>(
+				GetProcAddress(dll, "VideoProcessorLibplaceboSettingsDumpForTest"));
+			Assert::IsNotNull(reinterpret_cast<void*>(dumpFn));
+
+			auto verifyExeAndDll = [&](
+				const std::wstring& hostPathW,
+				bool expectExistingSidecar,
+				const wchar_t* caseLabel)
+			{
+				// 1. Disk file MUST remain byte-identical untouched.
+				Assert::AreEqual(mixedText, ReadBytesW(hostPathW),
+					(std::wstring(caseLabel) + L": disk host file must remain byte-identical").c_str());
+
+				// 2. Real ConfigFile::Load in EXE (extracts unsplit VP-V sections/keys in memory).
+				const std::string hostPathUtf8 = Vpv::SidecarConfig::WidePathToUtf8(hostPathW);
+				ConfigFile hostCfg;
+				Assert::IsTrue(hostCfg.Load(hostPathUtf8, ConfigFile::ReadPolicy::Fresh),
+					(std::wstring(caseLabel) + L": ConfigFile::Load must succeed").c_str());
+				Assert::IsTrue(hostCfg.GetWarnings().empty(),
+					(std::wstring(caseLabel) + L": ConfigFile::Load must report zero syntax warnings").c_str());
+
+				// 3. Real Bill strict validators (same sequence as ValidateRendererConfigRules).
+				std::string err;
+				Assert::IsTrue(DisplayRuleExpression::ValidateConfig(hostCfg, err),
+					(std::wstring(caseLabel) + L": DisplayRuleExpression::ValidateConfig must pass").c_str());
+				RendererProfileConfig::Model unifiedModel;
+				Assert::IsTrue(RendererProfileConfig::Read(hostCfg, unifiedModel, err),
+					(std::wstring(caseLabel) + L": RendererProfileConfig::Read must pass with 0 errors").c_str());
+				Assert::IsTrue(RendererProfileConfig::ValidateOwnedSections(hostCfg, err),
+					(std::wstring(caseLabel) + L": RendererProfileConfig::ValidateOwnedSections must pass").c_str());
+				Assert::IsTrue(MainConfigSchema::Validate(hostCfg, err),
+					(std::wstring(caseLabel) + L": MainConfigSchema::Validate must pass").c_str());
+
+				// [vprenderer.Cinema] Bill profile must be present and preserved.
+				bool foundCinema = false;
+				for (std::map<std::string, RendererProfileConfig::Profile>::const_iterator it = unifiedModel.profiles.begin();
+					it != unifiedModel.profiles.end(); ++it)
+				{
+					if (ConfigFile::NormalizeName(it->second.name) == "cinema")
+						foundCinema = true;
+				}
+				Assert::IsTrue(foundCinema,
+					(std::wstring(caseLabel) + L": [vprenderer.Cinema] profile must be present in parsed Bill model").c_str());
+
+				// 4. Vpv::SidecarConfig::LoadEffective in EXE.
+				ConfigFile effectiveVpv;
+				bool usedLegacy = false;
+				Assert::IsTrue(Vpv::SidecarConfig::LoadEffective(hostCfg, effectiveVpv, &usedLegacy, &err),
+					(std::wstring(caseLabel) + L": LoadEffective must succeed").c_str());
+				if (!expectExistingSidecar)
+				{
+					Assert::IsTrue(usedLegacy,
+						(std::wstring(caseLabel) + L": unsplit file without vpv.cfg must use legacy in-memory fallback").c_str());
+					std::string v;
+					Assert::IsTrue(effectiveVpv.TryGetString("vprenderer.default", "deband_vp", v) && v == "on",
+						(std::wstring(caseLabel) + L": LoadEffective must restore deband_vp=on from unsplit file").c_str());
+					Assert::IsTrue(effectiveVpv.TryGetString("led_drive.default", "gamma_boost", v) && v == "2.2",
+						(std::wstring(caseLabel) + L": LoadEffective must restore [led_drive.Default] gamma_boost=2.2").c_str());
+					Assert::IsTrue(effectiveVpv.TryGetString("vpv", "output_segments_merged", v) && v == "on",
+						(std::wstring(caseLabel) + L": LoadEffective must restore [vpv] output_segments_merged=on").c_str());
+				}
+				else
+				{
+					Assert::IsFalse(usedLegacy,
+						(std::wstring(caseLabel) + L": existing vpv.cfg must stay single source of truth").c_str());
+					std::string v;
+					Assert::IsTrue(effectiveVpv.TryGetString("vprenderer.default", "deband_vp", v) && v == "off",
+						(std::wstring(caseLabel) + L": existing vpv.cfg value must win over unsplit host key").c_str());
+					Assert::IsFalse(Vpv::SidecarConfig::GetLastUncopiedKeyWarning(hostPathUtf8).empty(),
+						(std::wstring(caseLabel) + L": uncopied VP-V keys in mixed host beside vpv.cfg must emit visible warning").c_str());
+				}
+
+				// 5. Real VideoProcessorVPRenderer.dll settings dump (separate DLL image!).
+				std::vector<char> buf(1u << 20, '\0');
+				const int n = dumpFn(hostPathUtf8.c_str(), buf.data(), static_cast<int>(buf.size()));
+				Assert::IsTrue(n > 0, (std::wstring(caseLabel) + L": real DLL dump must succeed").c_str());
+				std::string dump(buf.data());
+				dump.erase(std::remove(dump.begin(), dump.end(), '\r'), dump.end());
+				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(dump, "pipelineOriginalPathway"),
+					(std::wstring(caseLabel) + L": real DLL must resolve VP-V pathway").c_str());
+				if (!expectExistingSidecar)
+				{
+					Assert::AreEqual(std::string("on"), SettingsTestSupport::DescribeValue(dump, "debandVp"),
+						(std::wstring(caseLabel) + L": real DLL must activate deband_vp=on from unsplit file").c_str());
+					Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(dump, "outputSegmentsMerged"),
+						(std::wstring(caseLabel) + L": real DLL must activate output_segments_merged=1 from unsplit file").c_str());
+				}
+				else
+				{
+					Assert::AreEqual(std::string("off"), SettingsTestSupport::DescribeValue(dump, "debandVp"),
+						(std::wstring(caseLabel) + L": real DLL must use existing vpv.cfg deband_vp=off").c_str());
+				}
+			};
+
+			// Case 1: Declined (user chose No).
+			{
+				ScopedTempDirW dir(L"f7b1");
+				const std::wstring hostW = dir.Child(L"VideoProcessor.cfg");
+				WriteBytesW(hostW, mixedText);
+				const auto outcome = Vpv::StartupConfigSplit::OfferSplitForConfigPath(
+					hostW, [](const std::wstring&, const std::wstring&) { return false; });
+				Assert::IsTrue(outcome == Vpv::StartupConfigSplit::SplitOutcome::Declined);
+				Assert::IsFalse(FileExistsW(dir.Child(L"vpv.cfg")));
+				verifyExeAndDll(hostW, false, L"F7B Case 1 (Declined)");
+			}
+
+			// Case 2: Failed backup.
+			{
+				ScopedTempDirW dir(L"f7b2");
+				const std::wstring hostW = dir.Child(L"VideoProcessor.cfg");
+				WriteBytesW(hostW, mixedText);
+				const auto outcome = Vpv::StartupConfigSplit::OfferSplitForConfigPath(
+					hostW,
+					[](const std::wstring&, const std::wstring&) { return true; },
+					[](const std::wstring&, const std::wstring&, unsigned long& errOut) {
+						errOut = ERROR_ACCESS_DENIED;
+						return false;
+					});
+				Assert::IsTrue(outcome == Vpv::StartupConfigSplit::SplitOutcome::BackupFailed);
+				Assert::IsFalse(FileExistsW(dir.Child(L"vpv.cfg")));
+				verifyExeAndDll(hostW, false, L"F7B Case 2 (BackupFailed)");
+			}
+
+			// Case 3: Failed write (lock host file against delete/replace while allowing read so
+			// backup & temp-write run, then MoveFileExW onto host fails and rolls back vpv.cfg).
+			{
+				ScopedTempDirW dir(L"f7b3");
+				const std::wstring hostW = dir.Child(L"VideoProcessor.cfg");
+				WriteBytesW(hostW, mixedText);
+				HANDLE lockH = CreateFileW(
+					hostW.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+				struct HandleGuard { HANDLE h; ~HandleGuard() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); } } lockGuard{ lockH };
+				Assert::IsTrue(lockH != INVALID_HANDLE_VALUE, L"F7B Case 3: lock handle must open");
+				const auto outcome = Vpv::StartupConfigSplit::OfferSplitForConfigPath(
+					hostW,
+					[](const std::wstring&, const std::wstring&) { return true; });
+				CloseHandle(lockH);
+				lockGuard.h = INVALID_HANDLE_VALUE;
+				Assert::IsTrue(outcome == Vpv::StartupConfigSplit::SplitOutcome::WriteFailed,
+					L"F7B Case 3: locked host file must trigger WriteFailed rollback");
+				Assert::IsFalse(FileExistsW(dir.Child(L"vpv.cfg")),
+					L"F7B Case 3: WriteFailed must roll back newly created vpv.cfg");
+				verifyExeAndDll(hostW, false, L"F7B Case 3 (WriteFailed)");
+			}
+
+			// Case 4: Existing vpv.cfg beside mixed host file.
+			{
+				ScopedTempDirW dir(L"f7b4");
+				const std::wstring hostW = dir.Child(L"VideoProcessor.cfg");
+				const std::wstring vpvW = dir.Child(L"vpv.cfg");
+				WriteBytesW(hostW, mixedText);
+				WriteBytesW(vpvW, "[vpv]\npipeline_original_pathway: off\n[vprenderer.Default]\ndeband_vp: off\n");
+				const auto outcome = Vpv::StartupConfigSplit::OfferSplitForConfigPath(
+					hostW, [](const std::wstring&, const std::wstring&) { return true; });
+				Assert::IsTrue(outcome == Vpv::StartupConfigSplit::SplitOutcome::SidecarAlreadyExists);
+				verifyExeAndDll(hostW, true, L"F7B Case 4 (SidecarAlreadyExists)");
+			}
+		}
+
+		// F15 / F109: shared OrderSidecarSectionsForApply precedence (defaults -> rules -> manual choice)
+		// holds on BOTH load (VideoProcessorLibplaceboSettingsDumpForTest) and profile-apply
+		// (ApplyApplicationState) routes, even when [vprenderer.scaling.Default] is placed LAST.
+		TEST_METHOD(F15_F109_SharedOrderDefaultsRulesThenManualOnLoadAndApply)
+		{
+			ScopedLatchReset latchReset;
+			const std::string dllPath = SettingsTestSupport::ResolveBesideOrParent(
+				SettingsTestSupport::Here(), "vprenderer\\VideoProcessorVPRenderer.dll");
+			HMODULE dll = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+			struct DllGuard { HMODULE m; ~DllGuard() { if (m) FreeLibrary(m); } } dllGuard{ dll };
+			Assert::IsNotNull(dll, L"Build VideoProcessorVPRenderer.dll before this test");
+
+			std::string attachReason;
+			Assert::IsTrue(Vpv::PluginGuard::CheckAndAttach(dll, attachReason),
+				std::wstring(attachReason.begin(), attachReason.end()).c_str());
+
+			using DumpExport = int(__cdecl*)(const char*, char*, int);
+			const auto dumpFn = reinterpret_cast<DumpExport>(
+				GetProcAddress(dll, "VideoProcessorLibplaceboSettingsDumpForTest"));
+			const auto createFn = reinterpret_cast<VideoProcessorLibplaceboCreateRendererFn>(
+				GetProcAddress(dll, VP_LIBPLACEBO_CREATE_EXPORT));
+			const auto destroyFn = reinterpret_cast<VideoProcessorLibplaceboDestroyRendererFn>(
+				GetProcAddress(dll, VP_LIBPLACEBO_DESTROY_EXPORT));
+			Assert::IsTrue(dumpFn != nullptr && createFn != nullptr && destroyFn != nullptr);
+
+			auto runDump = [&](const char* tag, const std::string& hostText, const std::string& vpvText) -> std::string {
+				SettingsTestSupport::ScopedSplitConfigDir cfg(tag, hostText, vpvText);
+				std::vector<char> buf(1u << 20, '\0');
+				const int n = dumpFn(cfg.hostPath.c_str(), buf.data(), static_cast<int>(buf.size()));
+				Assert::IsTrue(n > 0);
+				std::string out(buf.data());
+				out.erase(std::remove(out.begin(), out.end(), '\r'), out.end());
+				return out;
+			};
+
+			// Route 1A (Load route): [vprenderer.scaling.Default] placed SECOND after [vprenderer.scaling.RuleMatch].
+			// RuleMatch MUST override Default (defaults -> rules).
+			{
+				const std::string host =
+					"[general]\nrenderer: VP Renderer\npersist_profile_selection: false\n"
+					"[vprenderer.Default]\nquality: high\n";
+				const std::string vpv =
+					"[vpv]\npipeline_original_pathway: off\n"
+					"[vprenderer.scaling.RuleMatch]\n"
+					"when: ${hdr_metadata} == false\n"
+					"chroma_upscaler: bicubic\n"
+					"dithering: ordered_fixed\n"
+					"deband_vp: on\n"
+					"[vprenderer.scaling.Default]\n"
+					"chroma_upscaler: bilinear\n"
+					"dithering: none\n"
+					"deband_vp: off\n";
+				const std::string dump = runDump("f15load1", host, vpv);
+				Assert::AreEqual(std::string("bicubic"), SettingsTestSupport::DescribeValue(dump, "chromaUpscaler"),
+					L"F15/F109 load route: RuleMatch must override [vprenderer.scaling.Default] placed after it");
+				Assert::AreEqual(std::string("ordered_fixed"), SettingsTestSupport::DescribeValue(dump, "dithering"),
+					L"F15/F109 load route: RuleMatch dithering must override Default placed after it");
+				Assert::AreEqual(std::string("on"), SettingsTestSupport::DescribeValue(dump, "debandVp"),
+					L"F15/F109 load route: RuleMatch deband_vp must override Default placed after it");
+			}
+
+			// Route 1B (Load route with host-selected ManualPick): ManualPick placed FIRST, RuleMatch SECOND,
+			// Default LAST. Order MUST be Default -> RuleMatch -> ManualPick (manual choice wins over rule!).
+			{
+				const std::string host =
+					"[general]\nrenderer: VP Renderer\npersist_profile_selection: false\n"
+					"[vprenderer.Default]\nquality: high\n"
+					"[vprenderer.scaling.ManualPick]\n"
+					"when: ${hdr_metadata} == false\n"
+					"upscaler: bicubic\n";
+				const std::string vpv =
+					"[vpv]\npipeline_original_pathway: off\n"
+					"[vprenderer.scaling.ManualPick]\n"
+					"chroma_upscaler: ewa_lanczos\n"
+					"[vprenderer.scaling.RuleMatch]\n"
+					"when: ${hdr_metadata} == false\n"
+					"chroma_upscaler: bicubic\n"
+					"dithering: ordered_fixed\n"
+					"deband_vp: on\n"
+					"[vprenderer.scaling.Default]\n"
+					"chroma_upscaler: bilinear\n"
+					"dithering: none\n"
+					"deband_vp: off\n";
+				const std::string dump = runDump("f15load2", host, vpv);
+				Assert::AreEqual(std::string("ewa_lanczos"), SettingsTestSupport::DescribeValue(dump, "chromaUpscaler"),
+					L"F15/F109 load route: manual/host-selected ManualPick must win over RuleMatch and Default");
+				Assert::AreEqual(std::string("ordered_fixed"), SettingsTestSupport::DescribeValue(dump, "dithering"),
+					L"F15/F109 load route: RuleMatch dithering must still win over Default when ManualPick omits it");
+				Assert::AreEqual(std::string("on"), SettingsTestSupport::DescribeValue(dump, "debandVp"),
+					L"F15/F109 load route: RuleMatch deband_vp must still win over Default when ManualPick omits it");
+			}
+
+			// Route 2 (Profile-apply route via ApplyApplicationState on real DLL + shared helper verification):
+			{
+				struct NoopCb final : IRendererCallback
+				{
+					void OnRendererState(RendererState, uint32_t) override {}
+					void OnRendererDetailString(const CString&, uint32_t) override {}
+				} cb;
+				struct RendGuard
+				{
+					IVideoRenderer* r = nullptr;
+					VideoProcessorLibplaceboDestroyRendererFn destroy = nullptr;
+					~RendGuard() { if (r && destroy) destroy(r); }
+				};
+				const std::string host =
+					"[general]\nrenderer: VP Renderer\npersist_profile_selection: false\n"
+					"[vprenderer.Default]\nquality: high\n"
+					"[vprenderer.scaling.ManualPick]\nupscaler: bicubic\n";
+				const std::string vpv =
+					"[vpv]\npipeline_original_pathway: off\n"
+					"[vprenderer.scaling.ManualPick]\nchroma_upscaler: ewa_lanczos\ndeband_vp: off\n"
+					"[vprenderer.scaling.RuleMatch]\nwhen: ${hdr_metadata} == false\nchroma_upscaler: bicubic\ndeband_vp: on\n"
+					"[vprenderer.scaling.Default]\nchroma_upscaler: bilinear\ndeband_vp: off\n";
+				SettingsTestSupport::ScopedSplitConfigDir cfg("f15apply", host, vpv);
+				RendGuard rend{ createFn(&cb, 151, nullptr, nullptr, true, 4,
+					VideoConversionOverride::VIDEOCONVERSION_NONE, cfg.hostPath.c_str(), nullptr), destroyFn };
+				Assert::IsNotNull(rend.r);
+
+				VideoStateComPtr st = new VideoState();
+				st->valid = true;
+				st->displayMode = std::make_shared<DisplayMode>(1920, 1080, false, 24000, 1001);
+				st->videoFrameEncoding = VideoFrameEncoding::BGRA_8BIT;
+				st->eotf = EOTF::SDR;
+				st->colorspace = ColorSpace::REC_709;
+				Assert::IsTrue(rend.r->OnVideoState(st));
+
+				ConfigFile hostCfg;
+				Assert::IsTrue(hostCfg.Load(cfg.hostPath, ConfigFile::ReadPolicy::Fresh));
+				UnifiedProfileRuntime::Runtime rt;
+				std::string err;
+				Assert::IsTrue(rt.Initialize(hostCfg, {}, err), std::wstring(err.begin(), err.end()).c_str());
+				UnifiedProfileRuntime::Snapshot manualSnap = *rt.GetSnapshot();
+				manualSnap.effectiveSelections["scaling"] = { "ManualPick" };
+				CString activeState;
+				bool restart = false, live = false;
+				Assert::IsTrue(rend.r->ApplyApplicationState(manualSnap, activeState, restart, live),
+					L"F15/F109 apply route: ApplyApplicationState with manual scaling profile must succeed");
+
+				// Verify BOTH OnSettingsLoaded and OnApplyApplicationState invoke the exact same shared OrderSidecarSectionsForApply helper.
+				const std::string hostSrc = ReadRepoFile("src\\VP-V\\host\\LvrHostSettingsAndPathway.cpp");
+				const size_t firstCall = hostSrc.find("VpvLvrHelpers::OrderSidecarSectionsForApply(");
+				Assert::IsTrue(firstCall != std::string::npos,
+					L"F15/F109: OnSettingsLoaded must call shared OrderSidecarSectionsForApply");
+				const size_t secondCall = hostSrc.find("VpvLvrHelpers::OrderSidecarSectionsForApply(", firstCall + 1);
+				Assert::IsTrue(secondCall != std::string::npos,
+					L"F15/F109: OnApplyApplicationState must ALSO call shared OrderSidecarSectionsForApply");
+			}
+		}
+
+		// F11 / F141 (planned rate at film cadence), F12 (CheckRenderAheadChainDepthLocked triggers ONE
+		// remake + accurate FallbackPlainText), and F179 (UpdateRenderAheadBudget steady credit on constant input).
+		TEST_METHOD(F11_F141_PlannedRateAndF12_SingleRemakeAndF179_SteadyCredit)
+		{
+			// F11 / F141: film rate 23.976 Hz wins over 59.94 Hz carrier in SourceRateHz and VpFixedBudgetPolicy::EvaluateBacklog.
+			Assert::AreEqual(23.976, Vpv::MotionHost::SourceRateHz(23.976, 59.94), 1e-6);
+			Assert::AreEqual(59.94, Vpv::MotionHost::SourceRateHz(0.0, 59.94), 1e-6);
+
+			{
+				VpQueueTiming::Options opts;
+				opts.originalPathway = false;
+				opts.queueTimingFixes = true;
+				VpQueueTiming::VpFixedBudgetPolicy policy(opts);
+				QueueTimingPolicy::BacklogContext bc;
+				bc.queueBefore = 4;
+				bc.target = 4;
+				bc.captureRateHz = 59.94;
+				bc.measuredSignalRateHz = 59.94;
+				bc.frontFilmHz = 23.976;
+				QueueTimingPolicy::BacklogRunState run;
+				const auto dec = policy.EvaluateBacklog(bc, run);
+				Assert::AreEqual(23.976, dec.queueRateHz, 1e-6,
+					L"F11/F141: locked 24-in-60 pulldown must budget queue rate at film rate 23.976 Hz");
+
+				// Negative control: without locked film rate, uses measured signal rate 59.94 Hz.
+				bc.frontFilmHz = 0.0;
+				const auto noFilmDec = policy.EvaluateBacklog(bc, run);
+				Assert::AreEqual(59.94, noFilmDec.queueRateHz, 1e-6,
+					L"F11/F141 negative control: absent film rate uses carrier rate 59.94 Hz");
+			}
+
+			// F12: CheckRenderAheadChainDepthLocked called twice after settle triggers ONLY ONE swapchain remake.
+			{
+				RenderAhead::Presenter presenter;
+				RenderAhead::ChainDepth liveDepth = RenderAhead::ChainDepthFor(false, false, 2.5);
+				const RenderAhead::ChainDepth wantedDepth = RenderAhead::ChainDepthFor(true, false, 2.5);
+				Assert::IsFalse(liveDepth == wantedDepth, L"F12 precondition: active vs inactive chain depth differs");
+				presenter.chainDepth = liveDepth;
+
+				double wantedSince = Vpv::PresentationHost::RenderAheadNow() - (RenderAhead::HostSteps::kChainSettleSeconds + 1.0);
+				int recreateCalls = 0;
+				std::string engagedId;
+				Vpv::PresentationHost::ChainDepthHost host{
+					true,  // renderAheadEnabled
+					true,  // renderAheadActive
+					true,  // hasVpOwnedSwapchain
+					false, // swapchainBlit
+					true,  // hasSwapchain
+					false, // lowLatency
+					2.5,   // ratio (24p -> 60 Hz)
+					wantedSince,
+					presenter,
+					[&]() -> bool {
+						++recreateCalls;
+						liveDepth = wantedDepth;
+						return true;
+					},
+					[]() {},
+					[&](const char* id, const std::string&) { engagedId = id ? id : ""; },
+					[&](RenderAhead::ChainDepth& out) -> bool { out = liveDepth; return true; }
+				};
+
+				Vpv::PresentationHost::CheckRenderAheadChainDepthLocked(host);
+				Assert::AreEqual(1, recreateCalls, L"F12: first settled call must recreate swapchain once");
+				Assert::IsTrue(presenter.chainDepth == wantedDepth, L"F12: presenter.chainDepth must update to new live depth");
+				Assert::AreEqual(-1.0, wantedSince, 1e-9, L"F12: wantedSince must reset after matching live depth");
+				Assert::IsTrue(engagedId.empty(), L"F12: matching live depth must not engage render-ahead fallback");
+
+				// Calling a second time immediately MUST NOT remake again (recreateCalls stays 1).
+				Vpv::PresentationHost::CheckRenderAheadChainDepthLocked(host);
+				Assert::AreEqual(1, recreateCalls, L"F12: second call after remake must NOT trigger a second remake");
+
+				// Negative control: if recreate succeeds but live chain stays at old depth, fallback engages and second call does not storm.
+				RenderAhead::Presenter clampedPresenter;
+				RenderAhead::ChainDepth stuckLive = RenderAhead::ChainDepthFor(false, false, 2.5);
+				clampedPresenter.chainDepth = stuckLive;
+				double clampedSince = Vpv::PresentationHost::RenderAheadNow() - (RenderAhead::HostSteps::kChainSettleSeconds + 1.0);
+				int clampedRecreates = 0;
+				std::string clampedFbId;
+				Vpv::PresentationHost::ChainDepthHost clampedHost{
+					true, true, true, false, true, false, 2.5,
+					clampedSince, clampedPresenter,
+					[&]() -> bool { ++clampedRecreates; return true; },
+					[]() {},
+					[&](const char* id, const std::string&) { clampedFbId = id ? id : ""; },
+					[&](RenderAhead::ChainDepth& out) -> bool { out = stuckLive; return true; }
+				};
+				Vpv::PresentationHost::CheckRenderAheadChainDepthLocked(clampedHost);
+				Vpv::PresentationHost::CheckRenderAheadChainDepthLocked(clampedHost);
+				Assert::AreEqual(1, clampedRecreates, L"F12: clamped live depth must cool down instead of recreating every frame");
+				Assert::AreEqual(std::string("render-ahead"), clampedFbId, L"F12: clamped live depth must engage render-ahead fallback");
+			}
+
+			// F12 / F179: verify FallbackPlainText sentences are accurate (not wrong delay-budget-only text).
+			{
+				const std::string raText = FallbackPlainText::Sentence("render-ahead");
+				Assert::IsFalse(raText.empty());
+				Assert::IsTrue(raText.find("depth") != std::string::npos && raText.find("delay budget") != std::string::npos,
+					L"F12/F179: render-ahead plain text must cover both requested depth and delay budget");
+				Assert::AreNotEqual(
+					std::string("Playback queue timing was adjusted to stay within the delay budget"),
+					raText,
+					L"F12/F179: render-ahead must not use the wrong delay-budget sentence");
+				for (const char* id : { "hiccup repair", "de-judder", "skeleton tap ring" })
+				{
+					const std::string s = FallbackPlainText::Sentence(id);
+					Assert::IsFalse(s.empty());
+					Assert::IsTrue(s.find("delay budget") == std::string::npos,
+						L"F12/2A.9: hiccup repair / de-judder / skeleton tap ring must not use delay-budget text");
+				}
+			}
+
+			// F179: UpdateRenderAheadBudget uses preCreditQueueTarget so steady input credit never flips 4->3->4.
+			{
+				bool veto = false;
+				size_t credit = 0;
+				std::atomic<double> displayHz{ 60.0 };
+				std::atomic<size_t> earlyQueueTarget{ 4 };
+				AlphaPresentationTelemetry telemetry;
+				RenderAhead::Presenter presenter;
+				presenter.preCreditQueueTarget.store(4u);
+				presenter.activeQueueTarget.store(3u); // post-credit queue depth (4 - 1 = 3)
+
+				Vpv::PresentationHost::BudgetHost host{
+					true, true, veto, credit, displayHz, earlyQueueTarget, telemetry, presenter,
+					[](const char*, const std::string&) {},
+					[](const char*) {}
+				};
+				for (int i = 0; i < 10; ++i)
+				{
+					Vpv::PresentationHost::UpdateRenderAheadBudget(host, 24.0);
+					Assert::IsFalse(veto, L"F179: constant preCreditQueueTarget=4 must never flip into veto");
+					Assert::AreEqual<size_t>(1u, credit, L"F179: constant preCreditQueueTarget=4 must hold steady credit=1");
+					// Simulate queue target applying the credit on the next cycle.
+					presenter.activeQueueTarget.store(4u - credit);
+				}
+
+				// Negative control (proves the 4->3->4 hazard is real): with preCreditQueueTarget=0 (legacy)
+				// and activeQueueTarget=3 (post-credit), UpdateRenderAheadBudget vetoes and flips credit to 0!
+				presenter.preCreditQueueTarget.store(0u);
+				presenter.activeQueueTarget.store(3u);
+				Vpv::PresentationHost::UpdateRenderAheadBudget(host, 24.0);
+				Assert::IsTrue(veto, L"F179 negative control: reading post-credit activeQueueTarget=3 triggers false veto");
+				Assert::AreEqual<size_t>(0u, credit, L"F179 negative control: false veto drops credit to 0");
+			}
+		}
+
+		// F110 / S7: StepAutoReportTick fires on renderer failure transition AND when recoveryResetCount
+		// increments, while staying silent on startup, steady count, auto_report=off, or Original pathway.
+		TEST_METHOD(F110_S7_AutoReportFiresOnFailureAndRecoveryResetIncrement)
+		{
+			VpvGuiRetry::AutoReportPollState st;
+
+			// 1. Initial startup tick never fires even with autoReportEnabled=true and non-zero baseline count.
+			VpvGuiRetry::AutoReportPollInput initIn;
+			initIn.autoReportEnabled = true;
+			initIn.rendererGeneration = 1;
+			initIn.rendererFailed = false;
+			initIn.recoveryResetCount = 5;
+			const auto initDec = VpvGuiRetry::StepAutoReportTick(st, initIn);
+			Assert::IsFalse(initDec.shouldTrigger, L"F110/S7: initial startup tick must not trigger auto-report");
+
+			// 2. Negative control: steady healthy tick with unchanged recoveryResetCount does not trigger.
+			const auto steadyDec = VpvGuiRetry::StepAutoReportTick(st, initIn);
+			Assert::IsFalse(steadyDec.shouldTrigger, L"F110/S7 negative control: steady count must not trigger");
+
+			// 3. Renderer failure transition (false -> true) triggers with reason "renderer-failed".
+			VpvGuiRetry::AutoReportPollInput failIn = initIn;
+			failIn.rendererFailed = true;
+			const auto failDec = VpvGuiRetry::StepAutoReportTick(st, failIn);
+			Assert::IsTrue(failDec.shouldTrigger, L"F110/S7: failure transition must trigger auto-report");
+			Assert::AreEqual(std::string("renderer-failed"), std::string(failDec.reason ? failDec.reason : ""));
+
+			// 4. Negative control: staying failed with unchanged count does not re-trigger.
+			const auto stillFailedDec = VpvGuiRetry::StepAutoReportTick(st, failIn);
+			Assert::IsFalse(stillFailedDec.shouldTrigger, L"F110/S7 negative control: staying failed must not re-trigger");
+
+			// 5. Recovery reset counter increment triggers with custom reason, then default "recovery-reset".
+			VpvGuiRetry::AutoReportPollInput recIn = initIn;
+			recIn.rendererFailed = false;
+			recIn.recoveryResetCount = 6;
+			recIn.recoveryReason = "device-lost";
+			const auto recDec1 = VpvGuiRetry::StepAutoReportTick(st, recIn);
+			Assert::IsTrue(recDec1.shouldTrigger, L"F110/S7: recoveryResetCount increment must trigger auto-report");
+			Assert::AreEqual(std::string("device-lost"), std::string(recDec1.reason ? recDec1.reason : ""));
+
+			// Negative control: steady count at 6 does not re-trigger.
+			const auto recSteady = VpvGuiRetry::StepAutoReportTick(st, recIn);
+			Assert::IsFalse(recSteady.shouldTrigger, L"F110/S7 negative control: steady recoveryResetCount must not trigger");
+
+			recIn.recoveryResetCount = 7;
+			recIn.recoveryReason = nullptr;
+			const auto recDec2 = VpvGuiRetry::StepAutoReportTick(st, recIn);
+			Assert::IsTrue(recDec2.shouldTrigger, L"F110/S7: second recoveryResetCount increment must trigger");
+			Assert::AreEqual(std::string("recovery-reset"), std::string(recDec2.reason ? recDec2.reason : ""));
+
+			// 6. Negative controls: autoReportEnabled=false and originalPathway=true never trigger.
+			VpvGuiRetry::AutoReportPollInput offIn = recIn;
+			offIn.autoReportEnabled = false;
+			offIn.recoveryResetCount = 8;
+			offIn.rendererFailed = true;
+			Assert::IsFalse(VpvGuiRetry::StepAutoReportTick(st, offIn).shouldTrigger,
+				L"F110/S7 negative control: auto_report=off must never trigger");
+
+			VpvGuiRetry::AutoReportPollInput origIn = recIn;
+			origIn.originalPathway = true;
+			origIn.autoReportEnabled = true;
+			origIn.recoveryResetCount = 9;
+			origIn.rendererFailed = true;
+			Assert::IsFalse(VpvGuiRetry::StepAutoReportTick(st, origIn).shouldTrigger,
+				L"F110/S7 negative control: Original pathway must never trigger");
+		}
+
+		// S3 (LiveReloadStatus NoteStartupIgnored vs NoteRejected), S4 (F107 uncopied host keys notice),
+		// S6 (HiccupRepairNotice 5000ms hold & reset), and S8 (in-memory zero-%TEMP% cached validation).
+		TEST_METHOD(S3_S4_S6_S8_StatusNoticesAndInMemoryValidation)
+		{
+			// S3: LiveReloadStatus distinguishes startup-ignored ("vpv.cfg: ignored ...") from live-reload rejected.
+			{
+				Vpv::Gui::LiveReloadStatus status;
+				Assert::IsFalse(status.Engaged());
+				Assert::IsTrue(status.Line().empty());
+
+				status.NoteStartupIgnored("[vpv] future_key: unknown key");
+				Assert::IsTrue(status.Engaged());
+				const std::string ignoredLine = status.Line();
+				Assert::IsTrue(ignoredLine.compare(0, 17, "vpv.cfg: ignored ") == 0,
+					L"S3: startup-ignored line must start with \"vpv.cfg: ignored \"");
+				Assert::IsTrue(ignoredLine.find("future_key") != std::string::npos);
+				std::string notice;
+				Assert::IsTrue(status.TakeNotice(&notice));
+				Assert::IsTrue(notice.compare(0, 17, "vpv.cfg: ignored ") == 0);
+				Assert::IsFalse(status.TakeNotice(&notice), L"S3: TakeNotice fires once per episode");
+
+				status.NoteRejected("Line 2: malformed");
+				Assert::IsTrue(status.Engaged());
+				const std::string rejLine = status.Line();
+				Assert::IsTrue(rejLine.find("live reload rejected") != std::string::npos,
+					L"S3: live-reload rejection line must be distinct from startup-ignored");
+				Assert::IsTrue(status.TakeNotice(&notice));
+				Assert::IsTrue(notice.find("The changed vpv.cfg was not applied") != std::string::npos);
+
+				status.NoteAccepted();
+				Assert::IsFalse(status.Engaged());
+				Assert::IsTrue(status.Line().empty());
+			}
+
+			// S4 (F107): GetLastUncopiedKeyWarning returns visible notice for uncopied host VP-V keys and clears when clean.
+			{
+				SettingsTestSupport::ScopedSplitConfigDir dirty(
+					"s4dirty",
+					"[general]\nrenderer: VP Renderer\n[vpv]\ndeband_vp: on\nhdr_inference: original\n",
+					"[vpv]\ndeband_vp: off\n");
+				ConfigFile hostCfg;
+				Assert::IsTrue(hostCfg.Load(dirty.hostPath, ConfigFile::ReadPolicy::Fresh));
+				ConfigFile eff;
+				Assert::IsTrue(Vpv::SidecarConfig::LoadEffective(hostCfg, eff));
+				const std::string warn = Vpv::SidecarConfig::GetLastUncopiedKeyWarning(dirty.hostPath);
+				Assert::IsFalse(warn.empty(), L"S4/F107: uncopied VP-V keys in host config must populate visible warning");
+				Assert::IsTrue(warn.find("uncopied VP-V key(s)") != std::string::npos);
+				Assert::IsTrue(warn.find("hdr_inference") != std::string::npos);
+
+				// Negative control: clean host config clears GetLastUncopiedKeyWarning.
+				SettingsTestSupport::ScopedSplitConfigDir clean(
+					"s4clean",
+					"[general]\nrenderer: VP Renderer\n[vprenderer.Default]\nsdr_target_nits: 100\n",
+					"[vprenderer.Default]\ndeband_vp: off\n");
+				ConfigFile cleanHost;
+				Assert::IsTrue(cleanHost.Load(clean.hostPath, ConfigFile::ReadPolicy::Fresh));
+				ConfigFile cleanEff;
+				Assert::IsTrue(Vpv::SidecarConfig::LoadEffective(cleanHost, cleanEff));
+				Assert::IsTrue(Vpv::SidecarConfig::GetLastUncopiedKeyWarning(clean.hostPath).empty(),
+					L"S4/F107 negative control: clean host config must clear uncopied warning");
+			}
+
+			// S6: HiccupRepairNotice holds visibly for 5000ms instead of clearing on the next frame (+16ms),
+			// and clears at >= 5000ms or on Reset() (flush/reset/setting off).
+			{
+				FallbackCatalog::HiccupRepairNotice notice;
+				Assert::AreEqual<unsigned long long>(5000ull, FallbackCatalog::HiccupRepairNotice::kHoldMs);
+				Assert::IsFalse(notice.Note(1000ull, false).engaged, L"S6 negative control: idle notice is released");
+				const auto trig = notice.Note(1000ull, true);
+				Assert::IsTrue(trig.engaged && trig.id == "hiccup repair", L"S6: trigger engages hiccup repair");
+				Assert::IsTrue(notice.Note(1016ull, false).engaged, L"S6: notice must NOT clear on next frame (+16ms)");
+				Assert::IsTrue(notice.Note(5999ull, false).engaged, L"S6: notice must stay held at +4999ms");
+				Assert::IsFalse(notice.Note(6000ull, false).engaged, L"S6: notice must clear at >= 5000ms");
+
+				Assert::IsTrue(notice.Note(7000ull, true).engaged);
+				notice.Reset();
+				Assert::IsFalse(notice.Note(7016ull, false).engaged, L"S6: Reset() (flush/reset/off) must clear hold immediately");
+			}
+
+			// S8: ValidateAndCleanVpvConfigForRuntime builds cleaned ConfigFile in memory with ZERO %TEMP%
+			// files created, and caches repeated calls for the same (path, contentIdentity).
+			{
+				wchar_t tempDirBuf[MAX_PATH * 2] = {};
+				Assert::IsTrue(GetTempPathW(ARRAYSIZE(tempDirBuf), tempDirBuf) != 0);
+				const std::wstring tempDir(tempDirBuf);
+				auto countVpvTempFiles = [&]() -> size_t {
+					size_t count = 0;
+					WIN32_FIND_DATAW fd{};
+					HANDLE h = FindFirstFileW((tempDir + L"vpv_clean_*").c_str(), &fd);
+					if (h != INVALID_HANDLE_VALUE)
+					{
+						do { ++count; } while (FindNextFileW(h, &fd));
+						FindClose(h);
+					}
+					return count;
+				};
+
+				ScopedTempDirW dir(L"s8mem");
+				const std::wstring vpvPathW = dir.Child(L"vpv.cfg");
+				WriteBytesW(vpvPathW,
+					"[vpv]\npipeline_original_pathway: off\nunknown_s8_key: 1\n"
+					"[vprenderer.Default]\ndeband_vp: on\n");
+				ConfigFile raw;
+				Assert::IsTrue(raw.Load(Vpv::SidecarConfig::WidePathToUtf8(vpvPathW), ConfigFile::ReadPolicy::Fresh));
+
+				const size_t tempBefore = countVpvTempFiles();
+				ConfigFile cleaned1;
+				std::vector<Vpv::Schema::RuntimeConfigIssue> issues1;
+				Assert::IsTrue(Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(raw, cleaned1, issues1),
+					L"S8: in-memory validation must succeed with warning-only unknown key");
+				Assert::AreEqual(tempBefore, countVpvTempFiles(),
+					L"S8: ValidateAndCleanVpvConfigForRuntime must create ZERO vpv_clean_* files in %TEMP%");
+				std::string v1;
+				Assert::IsTrue(cleaned1.TryGetString("vprenderer.default", "deband_vp", v1) && v1 == "on");
+				Assert::AreEqual<size_t>(1u, issues1.size());
+
+				// Delete the on-disk file and call again on the same loaded ConfigFile to prove the
+				// (canonicalPath, contentIdentity) cache serves the repeat call directly with zero I/O.
+				DeleteFileW(vpvPathW.c_str());
+				ConfigFile cleaned2;
+				std::vector<Vpv::Schema::RuntimeConfigIssue> issues2;
+				Assert::IsTrue(Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(raw, cleaned2, issues2),
+					L"S8: cached repeat call must succeed identically");
+				Assert::AreEqual(tempBefore, countVpvTempFiles(),
+					L"S8: cached repeat call must create ZERO %TEMP% files");
+				std::string v2;
+				Assert::IsTrue(cleaned2.TryGetString("vprenderer.default", "deband_vp", v2) && v2 == "on");
+				Assert::AreEqual(issues1.size(), issues2.size());
+			}
+		}
+
+		// 2A.9 (DejudderUnavailable NoNextFrame notice), L13 (SetRaiseQueueForAnalysis + queue floor),
+		// L15 (drift-drop sourceSequence != 0 guard + kDropDriftDrop), and L16 (StateRefused behavior).
+		TEST_METHOD(Batch2aAudit_2A9_NoNextFrameAndL13_L15_L16)
+		{
+			// 2A.9: DejudderUnavailable NoNextFrame capture-card notice + plain text formatting.
+			{
+				const std::string noNextReason = "in-between pictures need a future frame in the queue (increase look-ahead delay)";
+				const auto fb = FallbackCatalog::DejudderUnavailable(true, noNextReason);
+				Assert::IsTrue(fb.engaged, L"2A.9: NoNextFrame must engage de-judder unavailable fallback");
+				Assert::AreEqual(std::string("de-judder"), fb.id);
+				Assert::AreEqual(noNextReason, fb.reason);
+				const std::string plain = FallbackPlainText::FallbackNoticeText(fb.id, fb.reason);
+				Assert::IsTrue(plain.find("future frame in the queue") != std::string::npos);
+				Assert::IsFalse(FallbackCatalog::DejudderUnavailable(false).engaged,
+					L"2A.9 negative control: available de-judder releases fallback");
+			}
+
+			// L13: SetRaiseQueueForAnalysis + rate-scaled lookahead floor (MotionAhead::QueueFramesFor).
+			{
+				const size_t floor24 = MotionAhead::QueueFramesFor(MotionAhead::DepthAt(4, 24.0, true));
+				Assert::IsTrue(floor24 >= 5u, L"L13 precondition: 4-frame motion lookahead needs >= 5 queue frames");
+
+				VpQueueTiming::Options opts;
+				opts.originalPathway = false;
+				opts.queueTimingFixes = true;
+				VpQueueTiming::VpFixedBudgetPolicy policy(opts);
+
+				QueueTimingPolicy::TargetContext ctx;
+				ctx.useFrameQueue = true;
+				ctx.configuredDepth = 3;
+				ctx.cadenceScaledDepth = 3;
+				ctx.capacity = 10;
+				ctx.lookaheadFloor = floor24;
+
+				// Default off: floor does not raise queue target above desired (3).
+				policy.SetRaiseQueueForAnalysis(false);
+				Assert::IsFalse(policy.RaiseQueueForAnalysis());
+				Assert::AreEqual<size_t>(3u, policy.QueueTarget(ctx),
+					L"L13 negative control: RaiseQueueForAnalysis=false keeps desired target 3");
+
+				// Enabled (coupled with RenderAhead::FloorPolicy::RaiseQueue): raises target to floor24.
+				policy.SetRaiseQueueForAnalysis(true);
+				Assert::IsTrue(policy.RaiseQueueForAnalysis());
+				Assert::AreEqual(floor24, policy.QueueTarget(ctx),
+					L"L13: RaiseQueueForAnalysis=true must raise QueueTarget to lookaheadFloor");
+
+				// Negative control: low-latency Games mode ignores RaiseQueueForAnalysis.
+				policy.SetLatencyMode(VpSkeleton::Admission::LatencyMode::Games);
+				Assert::AreEqual<size_t>(2u, policy.QueueTarget(ctx),
+					L"L13 negative control: low-latency mode must ignore RaiseQueueForAnalysis");
+			}
+
+			// L15 (drift-drop sourceSequence != 0 guard + kDropDriftDrop) & L16 (StateRefused behavior).
+			{
+				namespace RE = RendererExtension;
+				struct FakeHost
+				{
+					VpResync::Shadow resync;
+					VpResync::Drive resyncDrive;
+					Vpv::Resync::HostBinding binding{ this, resync, resyncDrive };
+				} host;
+				Vpv::Resync::ResyncExtension ext;
+				RE::LifecycleFacts apply;
+				apply.host = &host;
+				apply.kind = RE::Lifecycle::SettingsApplied;
+				apply.subject = "shadow";
+				apply.code = 0;
+				ext.OnLifecycle(apply);
+
+				for (int64_t seq = 1; seq <= 4; ++seq)
+				{
+					RE::IngressContext c;
+					c.host = &host;
+					c.seq = seq;
+					c.queueGeneration = 1;
+					c.stateKey = 0x1000;
+					c.formatKey = 7;
+					c.frameCounter = seq;
+					c.timestamp = seq * 1000;
+					c.ticksPerSecond = 24000;
+					c.measuredRateHz = 24.0;
+					ext.OnIngress(c);
+				}
+
+				// L15 negative control: seq == 0 drift drop is ignored (sourceSequence != 0 guard).
+				std::string beforeEvents;
+				host.resync.EventLines(beforeEvents);
+				RE::QueueFacts dropZero;
+				dropZero.host = &host;
+				dropZero.kind = RE::QueueEvent::Drop;
+				dropZero.seq = 0;
+				dropZero.frames = 1;
+				dropZero.cause = Vpv::Resync::kDropDriftDrop;
+				ext.OnQueue(dropZero);
+				std::string afterZeroEvents;
+				host.resync.EventLines(afterZeroEvents);
+				Assert::AreEqual(beforeEvents, afterZeroEvents,
+					L"L15 negative control: kDropDriftDrop with seq==0 must be ignored");
+
+				// L15 positive path: seq > 0 kDropDriftDrop reaches Resync shadow.
+				RE::QueueFacts dropValid = dropZero;
+				dropValid.seq = 3;
+				ext.OnQueue(dropValid);
+				std::string afterValidEvents;
+				host.resync.EventLines(afterValidEvents);
+				Assert::AreNotEqual(beforeEvents, afterValidEvents,
+					L"L15: kDropDriftDrop with seq>0 must record slip in Resync shadow");
+
+				// L16: StateRefused forwards kRefusalInitRace, kRefusalSettingsRebuild, and kRefusalClassify cleanly.
+				(void)VpResync::RefusalNote::Take();
+				RE::LifecycleFacts refused;
+				refused.host = &host;
+				refused.kind = RE::Lifecycle::StateRefused;
+				refused.code = Vpv::Resync::kRefusalInitRace;
+				ext.OnLifecycle(refused);
+				Assert::IsTrue(VpResync::RefusalNote::Take() == VpResync::RefusalReason::InitRace,
+					L"L16: StateRefused(kRefusalInitRace) must record RefusalReason::InitRace");
+
+				refused.code = Vpv::Resync::kRefusalSettingsRebuild;
+				ext.OnLifecycle(refused);
+				Assert::IsTrue(VpResync::RefusalNote::Take() == VpResync::RefusalReason::SettingsRebuild,
+					L"L16: StateRefused(kRefusalSettingsRebuild) must record RefusalReason::SettingsRebuild");
+
+				refused.code = Vpv::Resync::kRefusalClassify;
+				ext.OnLifecycle(refused);
+				Assert::IsTrue(VpResync::RefusalNote::Take() == VpResync::RefusalReason::None,
+					L"L16 negative control: kRefusalClassify without states sets no refusal note");
+				Assert::AreEqual(0ull, Vpv::Resync::ResyncExtension::ContainedFaults(&host));
+			}
+
+			// L16 live DLL check: OnVideoState(nullptr) returns false and exercises OnStateRefused cleanly.
+			{
+				ScopedLatchReset latchReset;
+				struct NoopCb final : IRendererCallback
+				{
+					void OnRendererState(RendererState, uint32_t) override {}
+					void OnRendererDetailString(const CString&, uint32_t) override {}
+				} cb;
+				const std::string dllPath = SettingsTestSupport::ResolveBesideOrParent(
+					SettingsTestSupport::Here(), "vprenderer\\VideoProcessorVPRenderer.dll");
+				HMODULE dll = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+				struct DllGuard { HMODULE m; ~DllGuard() { if (m) FreeLibrary(m); } } dllGuard{ dll };
+				Assert::IsNotNull(dll);
+				std::string attachReason;
+				Assert::IsTrue(Vpv::PluginGuard::CheckAndAttach(dll, attachReason));
+				const auto createFn = reinterpret_cast<VideoProcessorLibplaceboCreateRendererFn>(
+					GetProcAddress(dll, VP_LIBPLACEBO_CREATE_EXPORT));
+				const auto destroyFn = reinterpret_cast<VideoProcessorLibplaceboDestroyRendererFn>(
+					GetProcAddress(dll, VP_LIBPLACEBO_DESTROY_EXPORT));
+				Assert::IsTrue(createFn != nullptr && destroyFn != nullptr);
+				SettingsTestSupport::ScopedSplitConfigDir cfg(
+					"b2l16",
+					"[general]\nrenderer: VP Renderer\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n",
+					"[vpv]\npipeline_original_pathway: off\n");
+				struct RendGuard
+				{
+					IVideoRenderer* r = nullptr;
+					VideoProcessorLibplaceboDestroyRendererFn destroy = nullptr;
+					~RendGuard() { if (r && destroy) destroy(r); }
+				} rend{ createFn(&cb, 161, nullptr, nullptr, true, 4,
+					VideoConversionOverride::VIDEOCONVERSION_NONE, cfg.hostPath.c_str(), nullptr), destroyFn };
+				Assert::IsNotNull(rend.r);
+				VideoStateComPtr st1080 = new VideoState();
+				st1080->valid = true;
+				st1080->displayMode = std::make_shared<DisplayMode>(1920, 1080, false, 24000, 1001);
+				st1080->videoFrameEncoding = VideoFrameEncoding::BGRA_8BIT;
+				st1080->eotf = EOTF::SDR;
+				st1080->colorspace = ColorSpace::REC_709;
+				Assert::IsTrue(rend.r->OnVideoState(st1080),
+					L"L16 precondition: initial 1080p VideoState must be accepted");
+
+				VideoStateComPtr st2160 = new VideoState();
+				st2160->valid = true;
+				st2160->displayMode = std::make_shared<DisplayMode>(3840, 2160, false, 24000, 1001);
+				st2160->videoFrameEncoding = VideoFrameEncoding::BGRA_8BIT;
+				st2160->eotf = EOTF::SDR;
+				st2160->colorspace = ColorSpace::REC_709;
+				Assert::IsFalse(rend.r->OnVideoState(st2160),
+					L"L16: resolution change 1080p->2160p must be refused cleanly via OnStateRefused");
+			}
 		}
 	};
 }

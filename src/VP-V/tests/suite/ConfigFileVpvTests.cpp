@@ -3270,12 +3270,13 @@ namespace VideoProcessorTest
 			}
 		}
 
-		// Opus 5.5 seal-audit item M-3 regression: when sibling vpv.cfg is corrupt/malformed
-		// (making SidecarConfig::LoadEffective return false), OnSettingsLoaded MUST fail CLOSED
-		// to pipelineOriginalPathway=1, keep Bill's chromaUpscaler & dithering untouched, and
-		// surface the error in pipelineSettingsProblems. Negative control: valid vpv.cfg with
-		// pipeline_original_pathway: off resolves to pipelineOriginalPathway=0 and VP-V settings.
-		TEST_METHOD(OpusM3CorruptVpvCfgFailsClosedToOriginalPathway)
+		// WAIVER-M1-FAILCLOSED / OpusM3 (Owner/Claude 2026-12-24): when sibling vpv.cfg is
+		// corrupt/malformed (making SidecarConfig::LoadEffective return false), OnSettingsLoaded MUST
+		// stay on the VP-V pathway (pipelineOriginalPathway=0) with VP-V defaults (chromaUpscaler=auto,
+		// dithering=blue_noise, visible billChoicesReplaced), and surface the error in
+		// pipelineSettingsProblems naming vpv.cfg. Negative control: valid vpv.cfg with
+		// pipeline_original_pathway: off resolves to pipelineOriginalPathway=0 and zero problems.
+		TEST_METHOD(OpusM3CorruptVpvCfgStaysOnVpvPathwayWithDefaultsAndNotice)
 		{
 			const std::string dllPath = SettingsTestSupport::ResolveBesideOrParent(
 				SettingsTestSupport::Here(), "vprenderer\\VideoProcessorVPRenderer.dll");
@@ -3302,18 +3303,18 @@ namespace VideoProcessorTest
 				"[vprenderer.Default]\nquality: high\n"
 				"[vprenderer.scaling.Default]\nchroma_upscaler: lanczos\ndithering: white_noise\n";
 
-			// Case 1: unclosed section header in vpv.cfg must fail closed to Original pathway.
+			// Case 1: unclosed section header in vpv.cfg (even asking for Original) stays on VP-V with defaults + notice.
 			{
 				const std::string dump = runDump(billHost, "[vpv\npipeline_original_pathway: on\nbroken_header\n");
-				Assert::AreEqual(std::string("1"),
+				Assert::AreEqual(std::string("0"),
 					SettingsTestSupport::DescribeValue(dump, "pipelineOriginalPathway"),
-					L"M-3: unclosed section in vpv.cfg must fail closed to pipelineOriginalPathway=1");
-				Assert::AreEqual(std::string("lanczos"),
+					L"WAIVER-M1-FAILCLOSED: unclosed section in vpv.cfg must stay on VP-V pathway (pipelineOriginalPathway=0)");
+				Assert::AreEqual(std::string("auto"),
 					SettingsTestSupport::DescribeValue(dump, "chromaUpscaler"),
-					L"M-3: corrupt vpv.cfg must preserve Bill's chromaUpscaler untouched");
-				Assert::AreEqual(std::string("white_noise"),
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must apply VP-V default chromaUpscaler=auto");
+				Assert::AreEqual(std::string("blue_noise"),
 					SettingsTestSupport::DescribeValue(dump, "dithering"),
-					L"M-3: corrupt vpv.cfg must preserve Bill's dithering untouched");
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must apply VP-V default dithering=blue_noise");
 				bool problemsFound = false;
 				const std::string problems =
 					SettingsTestSupport::DescribeValue(dump, "pipelineSettingsProblems", &problemsFound);
@@ -3321,24 +3322,24 @@ namespace VideoProcessorTest
 					L"M-3: corrupt vpv.cfg must record visible error in pipelineSettingsProblems");
 				Assert::IsTrue(problems.find("vpv.cfg") != std::string::npos,
 					L"M-3: pipelineSettingsProblems must identify vpv.cfg load/parse failure");
-				Assert::IsTrue(N4Visible::Replaced(dump).empty(),
-					L"P-N4-VISIBLE: failing closed onto Original keeps Bill's values, so no replaced line");
+				Assert::IsFalse(N4Visible::Replaced(dump).empty(),
+					L"WAIVER-M1-FAILCLOSED: staying on VP-V with defaults must visibly list replaced Bill lines");
 			}
 
 			// Case 2: valid [vpv] pipeline_original_pathway: on followed by one stray malformed line
-			// (exact Opus M-3 scenario) must still fail closed to Original pathway.
+			// discards the whole damaged file and stays on VP-V with defaults + notice.
 			{
 				const std::string dump = runDump(billHost,
 					"[vpv]\npipeline_original_pathway: on\nstray_broken_line_without_separator\n");
-				Assert::AreEqual(std::string("1"),
+				Assert::AreEqual(std::string("0"),
 					SettingsTestSupport::DescribeValue(dump, "pipelineOriginalPathway"),
-					L"M-3: stray malformed line in vpv.cfg must fail closed to pipelineOriginalPathway=1");
-				Assert::AreEqual(std::string("lanczos"),
+					L"WAIVER-M1-FAILCLOSED: stray malformed line in vpv.cfg must stay on VP-V pathway (pipelineOriginalPathway=0)");
+				Assert::AreEqual(std::string("auto"),
 					SettingsTestSupport::DescribeValue(dump, "chromaUpscaler"),
-					L"M-3: stray malformed line must preserve Bill's chromaUpscaler untouched");
-				Assert::AreEqual(std::string("white_noise"),
+					L"WAIVER-M1-FAILCLOSED: stray malformed line must apply VP-V default chromaUpscaler=auto");
+				Assert::AreEqual(std::string("blue_noise"),
 					SettingsTestSupport::DescribeValue(dump, "dithering"),
-					L"M-3: stray malformed line must preserve Bill's dithering untouched");
+					L"WAIVER-M1-FAILCLOSED: stray malformed line must apply VP-V default dithering=blue_noise");
 				bool problemsFound = false;
 				const std::string problems =
 					SettingsTestSupport::DescribeValue(dump, "pipelineSettingsProblems", &problemsFound);
@@ -3346,14 +3347,12 @@ namespace VideoProcessorTest
 					L"M-3: stray malformed line must record visible error in pipelineSettingsProblems");
 				Assert::IsTrue(problems.find("vpv.cfg") != std::string::npos,
 					L"M-3: pipelineSettingsProblems must identify vpv.cfg parse warning");
-				Assert::IsTrue(N4Visible::Replaced(dump).empty(),
-					L"P-N4-VISIBLE: failing closed onto Original keeps Bill's values, so no replaced line");
+				Assert::IsFalse(N4Visible::Replaced(dump).empty(),
+					L"WAIVER-M1-FAILCLOSED: staying on VP-V with defaults must visibly list replaced Bill lines");
 			}
 
-			// Cases 3 and 4 (P6 N4): the corrupt file itself asks for the VP-V pathway
-			// (pipeline_original_pathway: off). Cases 1-2 say "on", so a lenient loader that honours
-			// the readable lines of a corrupt vpv.cfg also yields 1 there; here it would yield 0.
-			// Only a loader that discards the whole corrupt file and fails closed yields 1.
+			// Cases 3 and 4: damaged file asking for pipeline_original_pathway: off also stays on VP-V
+			// with VP-V defaults, visible replaced Bill lines, and vpv.cfg error in pipelineSettingsProblems.
 			const char* const corruptOffFixtures[] = {
 				"[vpv\npipeline_original_pathway: off\nbroken_header\n",
 				"[vpv]\npipeline_original_pathway: off\nstray_broken_line_without_separator\n",
@@ -3361,22 +3360,22 @@ namespace VideoProcessorTest
 			for (const char* fixture : corruptOffFixtures)
 			{
 				const std::string dump = runDump(billHost, fixture);
-				Assert::AreEqual(std::string("1"),
+				Assert::AreEqual(std::string("0"),
 					SettingsTestSupport::DescribeValue(dump, "pipelineOriginalPathway"),
-					L"M-3/N4: a corrupt vpv.cfg that says pipeline_original_pathway: off must still fail closed to 1");
-				Assert::AreEqual(std::string("lanczos"),
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg saying off must stay on VP-V pathway (0)");
+				Assert::AreEqual(std::string("auto"),
 					SettingsTestSupport::DescribeValue(dump, "chromaUpscaler"),
-					L"M-3/N4: a corrupt vpv.cfg saying off must preserve Bill's chromaUpscaler");
-				Assert::AreEqual(std::string("white_noise"),
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg saying off must apply VP-V default chromaUpscaler=auto");
+				Assert::AreEqual(std::string("blue_noise"),
 					SettingsTestSupport::DescribeValue(dump, "dithering"),
-					L"M-3/N4: a corrupt vpv.cfg saying off must preserve Bill's dithering");
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg saying off must apply VP-V default dithering=blue_noise");
 				bool problemsFound = false;
 				const std::string problems =
 					SettingsTestSupport::DescribeValue(dump, "pipelineSettingsProblems", &problemsFound);
-				Assert::IsTrue(problemsFound && problems.find("vpv.cfg") != std::string::npos,
+				Assert::IsTrue(problemsFound && !problems.empty() && problems.find("vpv.cfg") != std::string::npos,
 					L"M-3/N4: a corrupt vpv.cfg saying off must name vpv.cfg in pipelineSettingsProblems");
-				Assert::IsTrue(N4Visible::Replaced(dump).empty(),
-					L"P-N4-VISIBLE: a corrupt vpv.cfg saying off fails closed; Bill's values kept, no replaced line");
+				Assert::IsFalse(N4Visible::Replaced(dump).empty(),
+					L"WAIVER-M1-FAILCLOSED: staying on VP-V with defaults must visibly list replaced Bill lines");
 			}
 
 			// Negative control: replacing corrupt vpv.cfg with valid pipeline_original_pathway: off
@@ -3819,6 +3818,10 @@ namespace VideoProcessorTest
 					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must match clean VP-V default targetLatencyMs");
 				Assert::IsTrue(adv.queue.hasTargetLatencyMs && adv.queue.targetLatencyMs > 0,
 					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must use VP-V standard delay budget");
+				Assert::AreEqual(cleanAdv.lookAheadQueueFrames, adv.lookAheadQueueFrames,
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must match clean VP-V default lookAheadQueueFrames");
+				Assert::IsTrue(adv.hasActivePictureLookaheadFrames && adv.activePictureLookaheadFrames == 1u,
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must keep host explicit activePictureLookaheadFrames (1), not corrupt vpv.cfg's 3");
 				Assert::IsTrue(adv.activePictureLookaheadFrames != 3,
 					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg's active_picture_lookahead_frames: 3 must not leak");
 				Assert::IsTrue(logCapture.Contains("staying on VP-V pathway with defaults"),
@@ -3846,6 +3849,10 @@ namespace VideoProcessorTest
 					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must match clean VP-V default activePictureLookaheadFrames");
 				Assert::AreEqual(cleanAdv.lookAheadQueueFrames, adv.lookAheadQueueFrames,
 					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must match clean VP-V default lookAheadQueueFrames");
+				Assert::AreEqual(cleanAdv.lookAheadQueueFrames, adv.lookAheadQueueFrames,
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must match clean VP-V default lookAheadQueueFrames");
+				Assert::IsTrue(adv.hasActivePictureLookaheadFrames && adv.activePictureLookaheadFrames == 1u,
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must keep host explicit activePictureLookaheadFrames (1), not corrupt vpv.cfg's 3");
 				Assert::IsTrue(adv.activePictureLookaheadFrames != 3,
 					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg's active_picture_lookahead_frames: 3 must not leak");
 			}

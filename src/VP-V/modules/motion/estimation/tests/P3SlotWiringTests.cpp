@@ -1069,13 +1069,13 @@ namespace P3SlotWiringTest
 				L"negative control: ring still holds non-MadeHere entry for render-side ahead");
 		}
 
-		// WAIVER-F44-AUTO-OFF (Owner 12-05): kAutoAccepted == false keeps "auto" off while explicit "on" registers.
+		// WAIVER-F44-AUTO-OFF (Owner 12-05): LaneAhead::kAutoAccepted == false keeps "auto" off while explicit "on" registers.
 		TEST_METHOD(S1AutoKeyRegistersSlotWithoutNvofAndRespectsOffAndOriginal)
 		{
 			Assert::IsFalse(VpMotion::LaneAhead::kAutoAccepted,
-				L"F44: kAutoAccepted stays false until spare-time board is connected (Batch 4)");
+				L"F44: LaneAhead::kAutoAccepted stays false until spare-time board is connected (Batch 4)");
 			Assert::IsFalse(VpMotion::LaneAhead::KeyOn(SpareKey::Auto, VpMotion::LaneAhead::kAutoAccepted),
-				L"F44: Auto with kAutoAccepted resolves off");
+				L"F44: Auto with LaneAhead::kAutoAccepted == false resolves off");
 			Assert::IsTrue(VpMotion::LaneAhead::KeyOn(SpareKey::On, VpMotion::LaneAhead::kAutoAccepted),
 				L"F44: explicit On still resolves on");
 
@@ -1108,19 +1108,24 @@ namespace P3SlotWiringTest
 			Assert::IsFalse(engine.LaneAheadRegistered(), L"negative control: key=off must not register");
 			Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount());
 
-			// S1 protected leg: "auto" registers even with no NVOF producer running (software backup pathway).
+			// Negative control 1b (F44): "auto" does not register while LaneAhead::kAutoAccepted == false.
 			step("auto", false);
-			Assert::IsTrue(engine.LaneAheadRegistered(), L"S1: key=auto must register P3 slot on VP-V");
+			Assert::IsFalse(engine.LaneAheadRegistered(), L"F44: key=auto must not register while LaneAhead::kAutoAccepted == false");
+			Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount());
+
+			// S1 protected leg: explicit "on" registers even with no NVOF producer running (software backup pathway).
+			step("on", false);
+			Assert::IsTrue(engine.LaneAheadRegistered(), L"S1: key=on must register P3 slot on VP-V");
 			Assert::AreEqual<size_t>(1u, spare.Slot().WorkCount());
 
-			// Negative control 2: Original pathway immediately withdraws the slot even with key="auto".
-			step("auto", true);
+			// Negative control 2: Original pathway immediately withdraws the slot even with key="on".
+			step("on", true);
 			Assert::IsFalse(engine.LaneAheadRegistered(), L"negative control: Original pathway must withdraw slot");
 			Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount());
 
-			// Returning to VP-V with "auto" re-registers; switching to "off" withdraws again.
-			step("auto", false);
-			Assert::IsTrue(engine.LaneAheadRegistered(), L"returning to VP-V re-registers key=auto");
+			// Returning to VP-V with "on" re-registers; switching to "off" withdraws again.
+			step("on", false);
+			Assert::IsTrue(engine.LaneAheadRegistered(), L"returning to VP-V re-registers key=on");
 			step("off", false);
 			Assert::IsFalse(engine.LaneAheadRegistered(), L"switching to key=off withdraws slot");
 			Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount());
@@ -1131,14 +1136,14 @@ namespace P3SlotWiringTest
 			pi.dejudderEstimating = false;
 			pi.dejudderCanEngage = false;
 			pi.tdNeedsForwardVectors = false;
-			step("auto", false);
+			step("on", false);
 			Assert::IsFalse(engine.LaneAheadRegistered(), L"negative control: dejudder off + TD backward-only E=0 does not register");
 			pi.tdNeedsForwardVectors = true;
-			step("auto", false);
+			step("on", false);
 			Assert::IsTrue(engine.LaneAheadRegistered(), L"TD Pre-Compute Contract: TD E>0 registers P3 slot even when dejudder is off");
 			Assert::AreEqual<size_t>(1u, spare.Slot().WorkCount());
 			pi.tdNeedsForwardVectors = false;
-			step("auto", false);
+			step("on", false);
 			Assert::IsFalse(engine.LaneAheadRegistered(), L"switching TD back to E=0 / off withdraws P3 slot");
 			Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount());
 		}
