@@ -783,7 +783,8 @@ namespace SkeletonModuleTestsNs
 				rig.After(s);
 			}
 			Assert::IsNull(rig.sk.LaneOf(rig.Host()));
-			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "no source frames: needs frame_analysis_store=on"));
+			// WAIVER-S8-TEXT (Claude 2026-12-24): updated plain-English automatic-demand text.
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "no source frames arrived yet (frame analysis starts automatically on demand)"));
 			Assert::IsFalse(rig.sk.WorkersRunning(rig.Host()));
 		}
 
@@ -7236,7 +7237,8 @@ namespace SkeletonModuleTestsNs
 					L"negative control (0x0): height stays 0");
 				Assert::IsFalse(neg.sk.WorkersRunning(neg.Host()),
 					L"negative control (0x0): no workers started");
-				Assert::IsTrue(Has(neg.Lines(RE::StatusKind::Fallbacks), "no source frames: needs frame_analysis_store=on"),
+				// WAIVER-S8-TEXT (Claude 2026-12-24): updated plain-English automatic-demand text.
+				Assert::IsTrue(Has(neg.Lines(RE::StatusKind::Fallbacks), "no source frames arrived yet (frame analysis starts automatically on demand)"),
 					L"negative control (0x0): legacy 'no source frames' deferral preserved");
 				neg.After(1);
 
@@ -7251,7 +7253,8 @@ namespace SkeletonModuleTestsNs
 				neg.base += 40000;
 				Assert::IsFalse(RE::NotifyFrame(RE::FramePhase::Begin, neg.Host(), 3, 0, -1920, 1080));
 				Assert::IsNull(neg.sk.LaneOf(neg.Host()), L"negative hint (-1920x1080) must not build bundle");
-				Assert::IsTrue(Has(neg.Lines(RE::StatusKind::Fallbacks), "no source frames: needs frame_analysis_store=on"),
+				// WAIVER-S8-TEXT (Claude 2026-12-24): updated plain-English automatic-demand text.
+				Assert::IsTrue(Has(neg.Lines(RE::StatusKind::Fallbacks), "no source frames arrived yet (frame analysis starts automatically on demand)"),
 					L"malformed hints keep visible 'no source frames' status");
 				neg.After(3);
 			}

@@ -682,13 +682,13 @@ namespace VpvGuiDecisionTestsNs
 			Assert::IsTrue(onLoadedSidecar.find("ext.pipelineOriginalPathway = true;") == std::string::npos,
 				L"F6: OnSettingsLoaded must never flip to Original on damaged vpv.cfg");
 			const std::string afterBuild = SliceFunction(hostSrc, "void VpvHostAccess::AfterBuild(", "\nvoid VpvHostAccess::");
-			Assert::IsTrue(afterBuild.find("LoadAndValidateSidecar(") != std::string::npos &&
-				afterBuild.find("LoadLastAcceptedVpvConfigEntry(") != std::string::npos,
-				L"F6/M3: AfterBuild must validate sidecar and retain last accepted config or stay in VP-V");
+			Assert::IsTrue(afterBuild.find("LoadAndValidateSidecar(") != std::string::npos,
+				L"F6/M3: AfterBuild must validate sidecar via LoadAndValidateSidecar (which retains last accepted config internally)");
 			const std::string onApply = SliceFunction(hostSrc, "void VpvHostAccess::OnApplyApplicationState(", "\nvoid VpvHostAccess::");
 			Assert::IsTrue(onApply.find("StoreLastAcceptedVpvConfig(") != std::string::npos,
 				L"F71: OnApplyApplicationState must snapshot last accepted vpv.cfg");
-			Assert::IsTrue(onApply.find("LoadLastAcceptedVpvConfigEntry(") != std::string::npos,
+			Assert::IsTrue(onApply.find("LoadAndValidateSidecar(") != std::string::npos ||
+				onApply.find("LoadLastAcceptedVpvConfigEntry(") != std::string::npos,
 				L"F71: OnApplyApplicationState must reuse last accepted vpv.cfg when reload is rejected");
 			Assert::IsTrue(onApply.find("candidateVpv = s->publishedVpvSettings;") != std::string::npos,
 				L"F6/F71: rejected apply must keep last accepted publishedVpvSettings");
@@ -731,19 +731,14 @@ namespace VpvGuiDecisionTestsNs
 			Assert::IsTrue(timerBody.find("if (ruleVarsSynced && rendererReady && !dlg.m_wantToTerminate)") != std::string::npos,
 				L"F2: ApplySnapshotToRenderer must be gated on rendererReady");
 
-			// F5: transition into RENDERSTATE_FAILED captures fullscreen intent before Bill clears checkbox
-			// and calls HandleRendererFailureFullscreen before PollRendererFailureRetry.
-			const size_t saveIntent = timerBody.find("state->lastFullscreenIntentBeforeFailure = currentFullscreenCheck;");
-			const size_t handleFail = timerBody.find("VpvGui::HandleRendererFailureFullscreen(*state, \"timer-failed-transition\", failureHost);");
-			const size_t pollRetry = timerBody.find("VpvGui::PollRendererFailureRetry(*state, now, retryCtx);");
-			Assert::IsTrue(saveIntent != std::string::npos,
-				L"F5: must record fullscreen intent while renderer is not FAILED");
-			Assert::IsTrue(handleFail != std::string::npos,
-				L"F5: must call HandleRendererFailureFullscreen on transition into RENDERSTATE_FAILED");
-			Assert::IsTrue(pollRetry != std::string::npos && handleFail < pollRetry,
-				L"F5: HandleRendererFailureFullscreen must run before PollRendererFailureRetry");
-			Assert::IsTrue(timerBody.find("retryCtx.fullscreenIntent = (dlg.m_rendererState == RendererState::RENDERSTATE_FAILED)") != std::string::npos,
-				L"F5: PollRendererFailureRetry must use saved fullscreen intent while FAILED");
+			// F5 + Batch 1b Re-Audit S1: OnOneSecondTimer drives renderer-failure retry and fullscreen
+			// intent preservation through VpvGuiRetry::StepRendererFailureRetryTick and syncs state back.
+			const size_t stepRetry = timerBody.find("VpvGuiRetry::StepRendererFailureRetryTick(ds, tickIn);");
+			const size_t syncIntent = timerBody.find("state->lastFullscreenIntentBeforeFailure = ds.lastFullscreenIntentBeforeFailure;");
+			Assert::IsTrue(stepRetry != std::string::npos,
+				L"F5/S1: player must call VpvGuiRetry::StepRendererFailureRetryTick(ds, tickIn)");
+			Assert::IsTrue(syncIntent != std::string::npos && stepRetry < syncIntent,
+				L"F5/S1: player must sync state->lastFullscreenIntentBeforeFailure from ds after StepRendererFailureRetryTick");
 		}
 
 		// P3 F62, F78, F79 (Owner 2026-12-24 / Claude Fix Answers 1):

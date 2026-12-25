@@ -8614,6 +8614,597 @@ void testP1VisibilityTextsRetiredKeyAndSaved8Plus4()
 	require(Vpv::LiveFallbacksShm::Read(got) && got == heading, "F4: Read must return written heading");
 }
 
+namespace Vpv
+{
+	bool FoldLegacyInputPolicy(ConfigEditorCore::ConfigDocument& document);
+}
+
+namespace
+{
+	void testBatch2aUiControls()
+	{
+		// RAII guard so the injectable F48 prompt never leaks into later tests.
+		struct OverwritePromptGuard
+		{
+			~OverwritePromptGuard() { VpvConfigEditorAccess::SetHostOverwritePromptForTesting(nullptr); }
+		} promptGuard;
+
+		// --- F46: rename host profile -> vpv.cfg NOT written immediately; undone on Discard; written on Save. ---
+		{
+			QTemporaryDir dir;
+			const QString path = WriteRawFixture(dir,
+				"[general]\nfullscreen: false\n"
+				"[vprenderer]\nsdr_target_nits: 100\n"
+				"[vprenderer.Cinema]\nquality: high\n");
+			const QString vpv = VpvPath(path);
+			{
+				QFile vf(vpv);
+				require(vf.open(QIODevice::WriteOnly | QIODevice::Truncate), "F46: create vpv.cfg");
+				vf.write("[vprenderer.Cinema]\ndeband_vp: on\n");
+			}
+			const std::string vpvBefore = FileText(vpv);
+
+			// Discard path
+			{
+				ConfigEditorWindow window(path, 0, true);
+				QDialog& dlg = openVpv(window);
+				QCoreApplication::processEvents();
+				VpvConfigEditorAccess::OnHostProfileRenamed(
+					window, QStringLiteral("vprenderer.Cinema"), QStringLiteral("vprenderer.RenamedCinema"));
+				QCoreApplication::processEvents();
+				require(FileText(vpv) == vpvBefore,
+					"F46: host profile rename must NOT write vpv.cfg immediately");
+				// F46 audit fix: saving the VP-V dialog must NOT commit pending host renames before host Save.
+				saveVpv(dlg);
+				QCoreApplication::processEvents();
+				require(FileText(vpv) == vpvBefore,
+					"F46: SaveVpvDialog must NOT commit pending host profile rename prematurely");
+				VpvConfigEditorAccess::DiscardEdits(window);
+				QCoreApplication::processEvents();
+				require(FileText(vpv) == vpvBefore,
+					"F46: DiscardEdits must leave vpv.cfg untouched with original section name");
+				auto* picker = control<QComboBox>(dlg, Vpv::ObjectName("profile"));
+				bool sawOriginal = false;
+				bool sawRenamed = false;
+				for (int i = 0; i < picker->count(); ++i)
+				{
+					const QString d = picker->itemData(i).toString();
+					if (d.compare(QStringLiteral("vprenderer.Cinema"), Qt::CaseInsensitive) == 0) sawOriginal = true;
+					if (d.compare(QStringLiteral("vprenderer.RenamedCinema"), Qt::CaseInsensitive) == 0) sawRenamed = true;
+				}
+				require(sawOriginal && !sawRenamed,
+					"F46: DiscardEdits must undo staged host profile rename inside VP-V dialog");
+			}
+
+			// Save path
+			{
+				ConfigEditorWindow window(path, 0, true);
+				(void)openVpv(window);
+				QCoreApplication::processEvents();
+				auto* hostProfiles = control<QListWidget>(window, QStringLiteral("config.vprenderer.profiles"));
+				int cinemaRow = -1;
+				for (int i = 0; i < hostProfiles->count(); ++i)
+				{
+					if (hostProfiles->item(i)->data(Qt::UserRole).toString()
+						.compare(QStringLiteral("vprenderer.Cinema"), Qt::CaseInsensitive) == 0)
+					{
+						cinemaRow = i;
+						break;
+					}
+				}
+				require(cinemaRow >= 0, "F46: host profile list must contain vprenderer.Cinema");
+				hostProfiles->setCurrentRow(cinemaRow);
+				QCoreApplication::processEvents();
+				auto* nameEdit = control<QLineEdit>(window, QStringLiteral("config.vprenderer.name"));
+				nameEdit->setText(QStringLiteral("SavedCinema"));
+				emit nameEdit->editingFinished();
+				QCoreApplication::processEvents();
+				require(FileText(vpv) == vpvBefore,
+					"F46: host profile rename via UI must NOT write vpv.cfg before Save/Apply");
+				saveBill(window);
+				QCoreApplication::processEvents();
+				ConfigFile reloadedVpv;
+				require(reloadedVpv.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "F46: reload vpv.cfg");
+				std::string val;
+				require(reloadedVpv.TryGetString("vprenderer.savedcinema", "deband_vp", val) && val == "on",
+					"F46: Save/Apply must commit renamed profile section into vpv.cfg");
+				require(!reloadedVpv.TryGetString("vprenderer.cinema", "deband_vp", val),
+					"F46: old profile section must be gone from vpv.cfg after Save/Apply");
+
+				// F46 L1 negative control: non-vprenderer. renames must be ignored (GRANT-F46-RENAME).
+				const std::string vpvAfterRename = FileText(vpv);
+				VpvConfigEditorAccess::OnHostProfileRenamed(
+					window, QStringLiteral("queue.Normal"), QStringLiteral("queue.Fast"));
+				auto* debandCtrl = control<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.deband_strength"));
+				const int lightIdx = debandCtrl->findData(QStringLiteral("light"));
+				if (lightIdx >= 0) debandCtrl->setCurrentIndex(lightIdx);
+				QCoreApplication::processEvents();
+				saveBill(window);
+				QCoreApplication::processEvents();
+				require(FileText(vpv) == vpvAfterRename,
+					"F46 negative control: non-vprenderer. rename must NOT modify vpv.cfg");
+			}
+
+			// F46 reopen + A<->B swap path: reopening VP-V dialog must not double-apply or corrupt swap.
+			{
+				QTemporaryDir swapDir;
+				const QString swapPath = WriteRawFixture(swapDir,
+					"[general]\nfullscreen: false\n"
+					"[vprenderer]\nsdr_target_nits: 100\n"
+					"[vprenderer.Alpha]\nquality: high\n"
+					"[vprenderer.Beta]\nsdr_target_nits: 120\n");
+				const QString swapVpv = VpvPath(swapPath);
+				{
+					QFile vf(swapVpv);
+					require(vf.open(QIODevice::WriteOnly | QIODevice::Truncate), "F46 swap: create vpv.cfg");
+					vf.write("[vprenderer.Alpha]\ndeband_vp: on\n[vprenderer.Beta]\ndeband_vp: off\n");
+				}
+				const std::string swapVpvBefore = FileText(swapVpv);
+				ConfigEditorWindow window(swapPath, 0, true);
+				(void)openVpv(window);
+				QCoreApplication::processEvents();
+				VpvConfigEditorAccess::OnHostProfileRenamed(
+					window, QStringLiteral("vprenderer.Alpha"), QStringLiteral("vprenderer.SwapTmp"));
+				VpvConfigEditorAccess::OnHostProfileRenamed(
+					window, QStringLiteral("vprenderer.Beta"), QStringLiteral("vprenderer.Alpha"));
+				VpvConfigEditorAccess::OnHostProfileRenamed(
+					window, QStringLiteral("vprenderer.SwapTmp"), QStringLiteral("vprenderer.Beta"));
+				QCoreApplication::processEvents();
+				require(FileText(swapVpv) == swapVpvBefore,
+					"F46 swap: pending swap must NOT write vpv.cfg before host Save");
+				// Reopen VP-V dialog twice: must stay idempotent without double-applying swap.
+				(void)openVpv(window);
+				QCoreApplication::processEvents();
+				(void)openVpv(window);
+				QCoreApplication::processEvents();
+				auto* debandCtrl = control<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.deband_strength"));
+				const int lightIdx = debandCtrl->findData(QStringLiteral("light"));
+				require(lightIdx >= 0, "F46 swap: deband_strength offers light");
+				debandCtrl->setCurrentIndex(lightIdx);
+				QCoreApplication::processEvents();
+				saveBill(window);
+				QCoreApplication::processEvents();
+				ConfigFile reloadedSwap;
+				require(reloadedSwap.Load(swapVpv.toStdString(), ConfigFile::ReadPolicy::Fresh),
+					"F46 swap: reload vpv.cfg");
+				std::string val;
+				require(reloadedSwap.TryGetString("vprenderer.alpha", "deband_vp", val) && val == "off",
+					"F46 swap: Alpha must hold Beta's original value after reopen + Save");
+				require(reloadedSwap.TryGetString("vprenderer.beta", "deband_vp", val) && val == "on",
+					"F46 swap: Beta must hold Alpha's original value after reopen + Save");
+				require(!reloadedSwap.TryGetString("vprenderer.swaptmp", "deband_vp", val),
+					"F46 swap: temporary swap section must not remain in vpv.cfg");
+			}
+		}
+
+		// --- F47: external creation of vpv.cfg after load when absent at load is detected and backed up. ---
+		{
+			QTemporaryDir dir;
+			const QString path = WriteFixture(dir,
+				"[general]\nfullscreen: false\n[vprenderer]\nsdr_target_nits: 100\n");
+			const QString vpv = VpvPath(path);
+			QFile::remove(vpv);
+			require(!QFile::exists(vpv), "F47 fixture: vpv.cfg starts absent");
+			ConfigEditorWindow window(path, 0, true);
+			QDialog& dlg = openVpv(window);
+			auto* deband = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.deband_vp"));
+			const int onIdx = deband->findData(QStringLiteral("on"));
+			require(onIdx >= 0, "F47: deband_vp offers on");
+			deband->setCurrentIndex(onIdx);
+			QCoreApplication::processEvents();
+			{
+				QFile ext(vpv);
+				require(ext.open(QIODevice::WriteOnly | QIODevice::Truncate), "F47: externally create vpv.cfg");
+				ext.write("[vpv]\n# external creation\n");
+			}
+			saveVpv(dlg);
+			const QStringList backups = QDir(dir.path()).entryList(
+				QStringList() << QStringLiteral("vpv.cfg.before-overwrite.*.bak"), QDir::Files);
+			require(!backups.isEmpty(),
+				"F47: externally created vpv.cfg after load must trigger pre-overwrite backup");
+		}
+
+		// --- F48: external host config change + injectable prompt (Cancel / Overwrite / Reload), NO testMode_ bypass. ---
+		{
+			QTemporaryDir dir;
+			const QString path = WriteFixture(dir,
+				"[general]\nfullscreen: false\n[vprenderer]\nsdr_target_nits: 100\n");
+			ConfigEditorWindow window(path, 0, true);
+			QCoreApplication::processEvents();
+			auto* statusLabel = control<QLabel>(window, QStringLiteral("configurationStatus"));
+			auto* applyBtn = control<QPushButton>(window, QStringLiteral("applyConfiguration"));
+			auto* debandStrength = control<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.deband_strength"));
+			const int lightIdx = debandStrength->findData(QStringLiteral("light"));
+			require(lightIdx >= 0, "F48: deband_strength offers light");
+			debandStrength->setCurrentIndex(lightIdx);
+			QCoreApplication::processEvents();
+			require(applyBtn->isEnabled(), "F48: host edit enables Apply");
+
+			// Externally modify VideoProcessor.cfg after load.
+			const std::string extText = FileText(path) + "\n# external edit f48\n";
+			{
+				QFile f(path);
+				require(f.open(QIODevice::WriteOnly | QIODevice::Truncate), "F48: write external edit");
+				f.write(extText.c_str(), static_cast<qint64>(extText.size()));
+			}
+
+			int promptCalls = 0;
+			// 1. Cancel -> keeps edits & sets status, disk file untouched.
+			VpvConfigEditorAccess::SetHostOverwritePromptForTesting(
+				[&promptCalls](ConfigEditorWindow&, const QString&, bool exists) {
+					++promptCalls;
+					require(exists, "F48 Cancel: fileExists must be true");
+					return VpvConfigEditorAccess::HostOverwriteChoice::Cancel;
+				});
+			applyBtn->click();
+			QCoreApplication::processEvents();
+			require(promptCalls == 1, "F48: testMode_ must NOT bypass overwrite prompt on Cancel");
+			require(statusLabel->text().contains(QStringLiteral("Save cancelled")),
+				("F48 Cancel: unexpected status: " + S(statusLabel->text())).c_str());
+			require(FileText(path) == extText, "F48 Cancel: disk file must stay untouched");
+			require(debandStrength->currentData().toString() == QStringLiteral("light"),
+				"F48 Cancel: unsaved edit must be kept");
+
+			// 2. Overwrite -> backs up external file & saves edits.
+			VpvConfigEditorAccess::SetHostOverwritePromptForTesting(
+				[&promptCalls](ConfigEditorWindow&, const QString&, bool) {
+					++promptCalls;
+					return VpvConfigEditorAccess::HostOverwriteChoice::Overwrite;
+				});
+			applyBtn->click();
+			QCoreApplication::processEvents();
+			require(promptCalls == 2, "F48: overwrite prompt must be called for Overwrite");
+			const QStringList hostBackups = QDir(dir.path()).entryList(
+				QStringList() << QStringLiteral("VideoProcessor.cfg.before-overwrite.*.bak"), QDir::Files);
+			require(!hostBackups.isEmpty(), "F48 Overwrite: must create VideoProcessor.cfg.before-overwrite backup");
+			ConfigFile savedHost;
+			require(savedHost.Load(path.toStdString(), ConfigFile::ReadPolicy::Fresh), "F48 Overwrite: reload saved host cfg");
+			std::string savedVal;
+			require((savedHost.TryGetString("vprenderer.scaling", "deband_strength", savedVal) && savedVal == "light") ||
+				(savedHost.TryGetString("vprenderer.scaling.default", "deband_strength", savedVal) && savedVal == "light") ||
+				FileText(path).find("deband_strength: light") != std::string::npos,
+				"F48 Overwrite: user's edit must be written after backup");
+
+			// 3. Reload -> reloads external change & reports reloaded in status.
+			debandStrength = control<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.deband_strength"));
+			const int defaultIdx = debandStrength->findData(QStringLiteral("default"));
+			require(defaultIdx >= 0, "F48: deband_strength offers default");
+			debandStrength->setCurrentIndex(defaultIdx);
+			QCoreApplication::processEvents();
+			const std::string extReloadText = FileText(path) + "\n# external reload f48\n";
+			{
+				QFile f(path);
+				require(f.open(QIODevice::WriteOnly | QIODevice::Truncate), "F48 Reload: write external edit");
+				f.write(extReloadText.c_str(), static_cast<qint64>(extReloadText.size()));
+			}
+			VpvConfigEditorAccess::SetHostOverwritePromptForTesting(
+				[&promptCalls](ConfigEditorWindow&, const QString&, bool) {
+					++promptCalls;
+					return VpvConfigEditorAccess::HostOverwriteChoice::Reload;
+				});
+			applyBtn->click();
+			QCoreApplication::processEvents();
+			require(promptCalls == 3, "F48: overwrite prompt must be called for Reload");
+			require(FileText(path) == extReloadText, "F48 Reload: disk file must stay at external version");
+			auto* reloadedDeband = control<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.deband_strength"));
+			require(reloadedDeband->currentData().toString() == QStringLiteral("light"),
+				"F48 Reload: reloaded UI control must reflect external disk value (light) rather than discarded edit");
+		}
+
+		// --- F50, F111, F112, F143/F176, CT-09, CT-17, CT-30 ---
+		{
+			QTemporaryDir dir;
+			const QString path = WriteFixture(dir,
+				"[general]\nfullscreen: false\n"
+				"[vprenderer]\nsdr_target_nits: 100\n"
+				"[vprenderer.Cinema]\nquality: high\n");
+			const QString vpv = VpvPath(path);
+			{
+				ConfigEditorWindow window(path, 0, true);
+				QDialog& dlg = openVpv(window);
+				QCoreApplication::processEvents();
+
+				// F50: fillPicker fallback uses item text when Qt::UserRole+1 is empty.
+				auto* picker = control<QComboBox>(dlg, Vpv::ObjectName("profile"));
+				require(picker->count() >= 1, "F50: profile picker must be populated");
+				for (int i = 0; i < picker->count(); ++i)
+					require(!picker->itemText(i).trimmed().isEmpty(),
+						"F50: profile picker item label must never be blank");
+
+				// F111: motionReset clears all 8 motion fields in a named profile.
+				auto* profiles = control<QListWidget>(dlg, QStringLiteral("config.vprenderer.profiles"));
+				int cinemaRow = -1;
+				for (int i = 0; i < profiles->count(); ++i)
+				{
+					if (profiles->item(i)->data(Qt::UserRole).toString()
+						.compare(QStringLiteral("vprenderer.Cinema"), Qt::CaseInsensitive) == 0)
+					{
+						cinemaRow = i;
+						break;
+					}
+				}
+				require(cinemaRow >= 0, "F111: Cinema profile row present");
+				profiles->setCurrentRow(cinemaRow);
+				QCoreApplication::processEvents();
+				auto* motionSlider = control<QSlider>(dlg, QStringLiteral("config.vprenderer.motion_preset"));
+				auto* motionReset = control<QPushButton>(dlg, QStringLiteral("config.vprenderer.motion_preset_reset"));
+				motionSlider->setValue(3); // Natural (populates all 8 fields)
+				QCoreApplication::processEvents();
+				motionReset->click();
+				QCoreApplication::processEvents();
+				for (const char* key : { "dejudder_strength", "dejudder_strength_even", "dejudder_object_strength",
+					"dejudder_roll_floor", "dejudder_roll_lo", "dejudder_roll_hi" })
+				{
+					auto* edit = control<QLineEdit>(dlg, QStringLiteral("config.vprenderer.") + QString::fromLatin1(key));
+					require(edit->text().isEmpty(),
+						(std::string("F111: motionReset must clear ") + key).c_str());
+				}
+				for (const char* key : { "dejudder_even_rates", "dejudder_motion_rolloff" })
+				{
+					auto* combo = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.") + QString::fromLatin1(key));
+					require(combo->currentIndex() == 0,
+						(std::string("F111: motionReset must reset combo to index 0: ") + key).c_str());
+				}
+
+				// F112: sdr_white_headroom stays editable when sdr_tone_shape is off.
+				auto* sdrShape = control<QComboBox>(dlg, Vpv::ObjectName("colour.sdr_tone_shape"));
+				sdrShape->setCurrentIndex(sdrShape->findData(QStringLiteral("off")));
+				QCoreApplication::processEvents();
+				auto* sdrHeadroom = control<QLineEdit>(dlg, QStringLiteral("config.vprenderer.sdr_white_headroom"));
+				require(sdrHeadroom->isEnabled(),
+					"F112: sdr_white_headroom must stay editable when sdr_tone_shape is off");
+
+				// CT-09: single vpv.expert.camera_ahead_fit, no duplicate vpv.camera.camera_ahead_fit.
+				require(dlg.findChild<QCheckBox*>(Vpv::ObjectName("expert.camera_ahead_fit")) != nullptr,
+					"CT-09: vpv.expert.camera_ahead_fit must exist");
+				require(dlg.findChild<QWidget*>(Vpv::ObjectName("camera.camera_ahead_fit")) == nullptr,
+					"CT-09: duplicate vpv.camera.camera_ahead_fit must be removed");
+
+				// CT-17: motion_engine uses mutually exclusive QRadioButtons synced with hidden combo.
+				auto* engineGroup = control<QWidget>(dlg, QStringLiteral("config.vprenderer.motion.motion_engine.buttons"));
+				auto* engineCombo = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.motion.motion_engine"));
+				auto* rDefault = control<QRadioButton>(*engineGroup, QStringLiteral("config.vprenderer.motion.motion_engine.default"));
+				auto* rAuto = control<QRadioButton>(*engineGroup, QStringLiteral("config.vprenderer.motion.motion_engine.auto"));
+				auto* rVp = control<QRadioButton>(*engineGroup, QStringLiteral("config.vprenderer.motion.motion_engine.vp"));
+				auto* rSmooth = control<QRadioButton>(*engineGroup, QStringLiteral("config.vprenderer.motion.motion_engine.smooth_motion"));
+				require(rDefault && rAuto && rVp && rSmooth, "CT-17: all 4 motion_engine radio buttons must exist");
+				rVp->click();
+				QCoreApplication::processEvents();
+				require(rVp->isChecked() && !rDefault->isChecked() && !rAuto->isChecked() && !rSmooth->isChecked(),
+					"CT-17: motion_engine radio buttons must be mutually exclusive");
+				require(engineCombo->currentData().toString() == QStringLiteral("vp"),
+					"CT-17: clicking vp radio must update hidden combo to vp");
+				rSmooth->click();
+				QCoreApplication::processEvents();
+				require(rSmooth->isChecked() && !rVp->isChecked() &&
+					engineCombo->currentData().toString() == QStringLiteral("smooth_motion"),
+					"CT-17: clicking smooth_motion radio must uncheck vp and update combo");
+
+				// CT-30: hidden bound QLineEdit vpv.expert.pipeline_order synced bidirectionally with
+				// visible QListWidget vpv.expert.pipeline_order.list + Move up / Move down / Reset buttons.
+				auto* orderEdit = control<QLineEdit>(dlg, Vpv::ObjectName("expert.pipeline_order"));
+				require(orderEdit->isHidden(),
+					"CT-30: vpv.expert.pipeline_order QLineEdit must be hidden");
+				auto* orderList = control<QListWidget>(dlg, Vpv::ObjectName("expert.pipeline_order.list"));
+				require(!orderList->isHidden() && orderList->count() > 0,
+					"CT-30: pipeline_order.list QListWidget must be visible and populated with non-host slots");
+				auto* orderUp = control<QPushButton>(dlg, Vpv::ObjectName("expert.pipeline_order.up"));
+				auto* orderDown = control<QPushButton>(dlg, Vpv::ObjectName("expert.pipeline_order.down"));
+				auto* orderReset = control<QPushButton>(dlg, Vpv::ObjectName("expert.pipeline_order.reset"));
+				require(orderUp && orderDown && orderReset,
+					"CT-30: pipeline_order Move up, Move down, and Reset buttons must exist");
+				// Verify hidden QLineEdit -> QListWidget -> Reset sync.
+				orderEdit->setText(QStringLiteral("repair.encoding, scaling.rebase"));
+				emit orderEdit->editingFinished();
+				QCoreApplication::processEvents();
+				require(orderReset->isEnabled(),
+					"CT-30: non-default order synced from hidden QLineEdit must enable Reset");
+				orderReset->click();
+				QCoreApplication::processEvents();
+				require(orderEdit->text().isEmpty(),
+					"CT-30: Reset button must clear hidden vpv.expert.pipeline_order QLineEdit");
+				// Verify Move up/down syncs back to hidden QLineEdit and is non-vacuous (L1).
+				bool moved = false;
+				for (int row = 0; row + 1 < orderList->count(); ++row)
+				{
+					orderList->setCurrentRow(row);
+					QCoreApplication::processEvents();
+					if (orderDown->isEnabled())
+					{
+						orderDown->click();
+						QCoreApplication::processEvents();
+						if (orderEdit->text().isEmpty())
+							continue; // precedence-locked pair; try next movable slot
+						moved = true;
+						require(orderUp->isEnabled(),
+							"CT-30: Move up must be enabled after Move down");
+						orderUp->click();
+						QCoreApplication::processEvents();
+						require(orderEdit->text().isEmpty(),
+							"CT-30: Move up must restore original order and clear hidden QLineEdit");
+						orderDown->click();
+						QCoreApplication::processEvents();
+						require(!orderEdit->text().isEmpty(),
+							"CT-30: second Move down must re-populate hidden QLineEdit");
+						orderReset->click();
+						QCoreApplication::processEvents();
+						require(orderEdit->text().isEmpty(),
+							"CT-30: Reset after Move down must clear hidden QLineEdit");
+						break;
+					}
+				}
+				require(moved, "CT-30: at least one movable slot must exist and move down");
+
+				// F143 / F176: camera_fit_water_exclude & camera_fit_dyn_texture default checked (F22 unchanged true),
+				// and unticking writes explicit "off" to [vpv.camera].
+				auto* camModel = control<QCheckBox>(dlg, Vpv::ObjectName("camera.camera_model"));
+				camModel->setChecked(true);
+				QCoreApplication::processEvents();
+				auto* waterBox = control<QCheckBox>(dlg, Vpv::ObjectName("camera.camera_fit_water_exclude"));
+				auto* dynTexBox = control<QCheckBox>(dlg, Vpv::ObjectName("camera.camera_fit_dyn_texture"));
+				require(waterBox->isChecked() && dynTexBox->isChecked(),
+					"F143/F176: water_exclude and dyn_texture must default checked matching unchanged F22=true");
+				waterBox->setChecked(false);
+				dynTexBox->setChecked(false);
+				QCoreApplication::processEvents();
+				saveVpv(dlg);
+			}
+			ConfigFile savedVpv;
+			require(savedVpv.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "F143/F176: reload vpv.cfg");
+			std::string val;
+			require(savedVpv.TryGetString("vpv.camera", "camera_fit_water_exclude", val) && val == "off",
+				"F143/F176: unticking camera_fit_water_exclude must write explicit 'off'");
+			require(savedVpv.TryGetString("vpv.camera", "camera_fit_dyn_texture", val) && val == "off",
+				"F143/F176: unticking camera_fit_dyn_texture must write explicit 'off'");
+		}
+
+		// --- F111 audit fix: named profile with empty/inherited de-judder strength keeps dependent controls visible. ---
+		{
+			QTemporaryDir dir;
+			const QString path = WriteFixture(dir,
+				"[general]\nfullscreen: false\n"
+				"[vprenderer]\nsdr_target_nits: 100\ndejudder_strength: 0.4\n"
+				"[vprenderer.Cinema]\nquality: high\n");
+			ConfigEditorWindow window(path, 0, true);
+			QDialog& dlg = openVpv(window);
+			QCoreApplication::processEvents();
+			auto* profiles = control<QListWidget>(dlg, QStringLiteral("config.vprenderer.profiles"));
+			int cinemaRow = -1;
+			for (int i = 0; i < profiles->count(); ++i)
+			{
+				if (profiles->item(i)->data(Qt::UserRole).toString()
+					.compare(QStringLiteral("vprenderer.Cinema"), Qt::CaseInsensitive) == 0)
+				{
+					cinemaRow = i;
+					break;
+				}
+			}
+			require(cinemaRow >= 0, "F111 inherited: Cinema profile row present");
+			profiles->setCurrentRow(cinemaRow);
+			QCoreApplication::processEvents();
+			auto* strength = control<QLineEdit>(dlg, QStringLiteral("config.vprenderer.dejudder_strength"));
+			require(strength->text().trimmed().isEmpty(),
+				"F111 inherited: Cinema dejudder_strength must be empty (inherited from Default)");
+			for (const char* depKey : { "dejudder_object_strength", "dejudder_motion_rolloff", "dejudder_fade_match" })
+			{
+				auto* dep = control<QWidget>(dlg, QStringLiteral("config.vprenderer.") + QString::fromLatin1(depKey));
+				require(!dep->isHidden(),
+					(std::string("F111 inherited: dependent control must stay visible when strength is inherited: ") + depKey).c_str());
+			}
+		}
+
+		// --- F106 audit fix: f106_notice reflects override when Bill sets lanczos/white_noise without explicit vpv.cfg choice, hides when explicit. ---
+		{
+			QTemporaryDir dir;
+			const QString path = WriteRawFixture(dir,
+				"[general]\nrenderer: VP Renderer\n"
+				"[vprenderer]\nsdr_target_nits: 100\n"
+				"[vprenderer.scaling.Default]\nchroma_upscaler: lanczos\ndithering: white_noise\n");
+			{
+				QFile vf(VpvPath(path));
+				require(vf.open(QIODevice::WriteOnly | QIODevice::Truncate), "F106 fixture: write minimal vpv.cfg");
+				vf.write("[vpv]\npipeline_original_pathway: off\n");
+			}
+			ConfigEditorWindow window(path, 0, true);
+			QDialog& dlg = openVpv(window);
+			QCoreApplication::processEvents();
+			VpvConfigEditorAccess::RefreshPathway(window);
+			QCoreApplication::processEvents();
+
+			auto* billsChroma = control<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.chroma_upscaler"));
+			auto* billsDither = control<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.dithering"));
+			auto* vpvChroma = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.scaling.chroma_upscaler.vpv"));
+			auto* vpvDither = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.scaling.dithering.vpv"));
+			require(billsChroma->currentData().toString() == QStringLiteral("lanczos"),
+				"F106 fixture: Bill chroma_upscaler must be lanczos");
+			require(billsDither->currentData().toString() == QStringLiteral("white_noise"),
+				"F106 fixture: Bill dithering must be white_noise");
+			// Minimal vpv.cfg has no explicit chroma_upscaler/dithering -> F106 notices activate.
+			VpvConfigEditorAccess::RefreshPathway(window);
+			QCoreApplication::processEvents();
+
+			auto* chromaNotice = control<QLabel>(dlg, QStringLiteral("vpv.scaling.chroma.f106_notice"));
+			auto* ditherNotice = control<QLabel>(dlg, QStringLiteral("vpv.output.dither.f106_notice"));
+			require(!chromaNotice->isHidden() && chromaNotice->text().contains(QStringLiteral("lanczos")),
+				"F106: chroma notice must show when Bill sets lanczos and vpv.cfg has no explicit choice");
+			require(!ditherNotice->isHidden() && ditherNotice->text().contains(QStringLiteral("white_noise")),
+				"F106: dither notice must show when Bill sets white_noise and vpv.cfg has no explicit choice");
+
+			// Explicit vpv.cfg choice hides each notice.
+			const int chromaExplicit = vpvChroma->findData(QStringLiteral("ewa_lanczos"));
+			require(chromaExplicit >= 0, "F106: chroma vpv combo offers ewa_lanczos");
+			vpvChroma->setCurrentIndex(chromaExplicit);
+			const int ditherExplicit = vpvDither->findData(QStringLiteral("ordered_fixed"));
+			require(ditherExplicit >= 0, "F106: dither vpv combo offers ordered_fixed");
+			vpvDither->setCurrentIndex(ditherExplicit);
+			VpvConfigEditorAccess::RefreshPathway(window);
+			QCoreApplication::processEvents();
+			require(chromaNotice->isHidden(),
+				"F106: chroma notice must hide once vpv.cfg explicitly chooses a filter");
+			require(ditherNotice->isHidden(),
+				"F106: dither notice must hide once vpv.cfg explicitly chooses a dither method");
+		}
+
+		// --- H5 / F14 real runtime test: Vpv::FoldLegacyInputPolicy on empty, '=' separator, comment, and UTF-8 BOM. ---
+		{
+			auto hasSection = [](const ConfigEditorCore::ConfigDocument& doc, const char* target) {
+				const std::string want = ConfigFile::NormalizeName(target);
+				for (const std::string& sec : doc.SectionNames())
+					if (ConfigFile::NormalizeName(sec) == want) return true;
+				return false;
+			};
+
+			// 1. Truly empty [vprenderer.input] -> removed cleanly.
+			{
+				ConfigEditorCore::ConfigDocument doc;
+				doc.LoadBytes(L"vpv.cfg", "[general]\nfullscreen: false\n[vprenderer.input]\n");
+				require(Vpv::FoldLegacyInputPolicy(doc),
+					"F14: empty [vprenderer.input] must report migration");
+				require(!hasSection(doc, "vprenderer.input"),
+					"F14: truly empty [vprenderer.input] must be deleted");
+			}
+
+			// 2. '=' separator setting inside [vprenderer.input] -> PRESERVED.
+			{
+				ConfigEditorCore::ConfigDocument doc;
+				doc.LoadBytes(L"vpv.cfg", "[general]\nfullscreen: false\n[vprenderer.input]\ncustom_key = value\n");
+				(void)Vpv::FoldLegacyInputPolicy(doc);
+				require(hasSection(doc, "vprenderer.input") &&
+					doc.Serialize().find("custom_key") != std::string::npos,
+					"F14: [vprenderer.input] with '=' separator must be preserved");
+			}
+
+			// 3. Comment inside [vprenderer.input] -> PRESERVED.
+			{
+				ConfigEditorCore::ConfigDocument doc;
+				doc.LoadBytes(L"vpv.cfg", "[general]\nfullscreen: false\n[vprenderer.input]\n# user note\n");
+				(void)Vpv::FoldLegacyInputPolicy(doc);
+				require(hasSection(doc, "vprenderer.input") &&
+					doc.Serialize().find("# user note") != std::string::npos,
+					"F14: [vprenderer.input] with comment must be preserved");
+			}
+
+			// 4. UTF-8 BOM at start of file -> handled cleanly (empty removed, '=' preserved).
+			{
+				ConfigEditorCore::ConfigDocument bomEmpty;
+				bomEmpty.LoadBytes(L"vpv.cfg", "\xEF\xBB\xBF[vprenderer.input]\n");
+				require(Vpv::FoldLegacyInputPolicy(bomEmpty),
+					"F14: BOM + empty [vprenderer.input] must report migration");
+				require(!hasSection(bomEmpty, "vprenderer.input"),
+					"F14: BOM + empty [vprenderer.input] must be deleted cleanly");
+
+				ConfigEditorCore::ConfigDocument bomEquals;
+				bomEquals.LoadBytes(L"vpv.cfg", "\xEF\xBB\xBF[vprenderer.input]\ncustom_key = value\n");
+				(void)Vpv::FoldLegacyInputPolicy(bomEquals);
+				const std::string bomEqualsOut = bomEquals.Serialize();
+				require(bomEqualsOut.find("[vprenderer.input]") != std::string::npos &&
+					bomEqualsOut.find("custom_key") != std::string::npos,
+					"F14: BOM + [vprenderer.input] with '=' separator must be preserved");
+			}
+		}
+	}
+}
+
 int RunVpvConfigTests(const std::function<int(const char*, const std::function<void()>&)>& run,
 	const std::function<void(bool, const char*)>& requireHelper, const std::function<void(ConfigEditorWindow&)>& saveHelper)
 {
@@ -8694,5 +9285,6 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: Carbon HIGH-1 QualityProfileMigration cannot mask invalid scaling keys", testCarbonHigh1QualityMigrationCannotMaskInvalidScalingKey);
 	failures += run("VP-V: FACE-C expert.face_detect developer control round-trip and Original greying", testFaceDetectDeveloperControl);
 	failures += run("VP-V: P1 visibility texts (F53/F67/F34), saved 8+4, retired frame_analysis_store (F171), and F4 SHM", testP1VisibilityTextsRetiredKeyAndSaved8Plus4);
+	failures += run("VP-V: Batch 2A UI controls (F46/F47/F48/F50/F111/F112/F143/F176/CT-09/CT-17/CT-30)", testBatch2aUiControls);
 	return failures;
 }

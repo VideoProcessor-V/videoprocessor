@@ -1,7 +1,28 @@
 {
   "schema": 1,
   "base_commit": "96ab32773",
-  "policy": "Honest unwired baseline on 96ab32773 (Claude Fix Answers 1 Q2b; Master Work Order Rev 5 batch names; AUDIT-BATCH-1-PROD S6; AUDIT-BATCH-1-TESTS Item 9). List may only shrink. Stale entries FAIL. Never add owner_decision for lost connections (F20/F44). New entries require Claude approval.",
+  "policy": "Honest unwired baseline on 9ffc5833f (Claude Fix Answers 1 Q2b; Batch 1b Re-Audit S5; Master Work Order Rev 5 batch names; AUDIT-BATCH-1-PROD S6; AUDIT-BATCH-1-TESTS Item 9). List may only shrink. Stale entries FAIL. Never add owner_decision for lost connections (F20/F44). New entries require Claude approval.",
+  "s5_batch_assignments": {
+    "source": "2026-12-24_claude-fix-audit-1b.md S5",
+    "AppendContentGateWarnings": "2A.1",
+    "HideDitherAutoFromPlan": "2A.6 with B10",
+    "RestoreDitherAuto": "2A.6 with B10",
+    "UpdateBudget": "Move, render-ahead",
+    "ApplyBudgetVeto": "Move, render-ahead",
+    "NoteExtraPresent": "Move, render-ahead",
+    "PublishEstimatedLead": "Move, render-ahead",
+    "DisplayTopologyPolicy": "Move, capture and display fixes",
+    "SetRaiseQueueForAnalysis": "2A.6",
+    "removed": [
+      "VpvResetLastAcceptedVpvConfig"
+    ],
+    "newly_wired": [
+      "HiccupRepairUnavailable",
+      "DejudderUnavailable",
+      "StepRendererFailureRetryTick",
+      "DebandYield::Decide"
+    ]
+  },
   "entries": [
     {
       "symbol": "LookaheadObserver::BeginWalk",
@@ -192,19 +213,7 @@
     {
       "symbol": "DialogExtension::OnRendererFailure",
       "f_number": "F5",
-      "reason": "Unused duplicate failure seam on 96ab32773 (HandleRendererFailureFullscreen is wired in VpvGuiHost.cpp; reconcile or confirm prune with Owner approval)",
-      "target_batch": "Batch 2A"
-    },
-    {
-      "symbol": "MaybeAutoReport",
-      "f_number": "F110",
-      "reason": "Lost connection (R1 L10): automatic problem report trigger has no player-rooted caller on 96ab32773",
-      "target_batch": "Batch 2A"
-    },
-    {
-      "symbol": "AllowAutomatic",
-      "f_number": "F110",
-      "reason": "Lost connection (R1 L10): dead-to-dead chain called only from unreachable MaybeAutoReport on 96ab32773",
+      "reason": "Unused duplicate failure seam on 96ab32773 (superseded by VpvGuiRetry::StepRendererFailureRetryTick in 9ffc5833f; reconcile or confirm prune with Owner approval)",
       "target_batch": "Batch 2A"
     },
     {
@@ -280,12 +289,6 @@
       "target_batch": "Batch 4"
     },
     {
-      "symbol": "SplitMixedConfigText",
-      "f_number": "F7",
-      "reason": "Lost connection (A-config-core H2): old single-file config splitter has no player-rooted caller on 96ab32773",
-      "target_batch": "Batch 2A"
-    },
-    {
       "symbol": "SetSourceIdSafetyRules",
       "f_number": "F97",
       "reason": "Unwired source-ID safety rules setter on 96ab32773",
@@ -328,12 +331,6 @@
       "target_batch": "Batch 2A"
     },
     {
-      "symbol": "LogLldvDecisionAndRecordNote",
-      "f_number": "B16",
-      "reason": "Unresolved lost connection (PRUNING-LIST B16, AUDIT-BATCH-1-PROD S6): LLDV decision logging helper — NOT dead/prune; reconnect or rule on evidence",
-      "target_batch": "Batch 2A"
-    },
-    {
       "symbol": "WaitForShutdownWorkers",
       "f_number": "B9",
       "reason": "Unresolved lost connection (PRUNING-LIST B9, AUDIT-BATCH-1-PROD S6): bounded shutdown worker waiter has no player-rooted caller on 96ab32773",
@@ -346,33 +343,9 @@
       "target_batch": "Batch 2A"
     },
     {
-      "symbol": "MigrateRefreshKeys",
-      "f_number": "B10",
-      "reason": "Unresolved lost connection (PRUNING-LIST B10, AUDIT-BATCH-1-PROD S6): refresh-key config migration has no player-rooted caller on 96ab32773",
-      "target_batch": "Batch 2A"
-    },
-    {
-      "symbol": "AddLiveToggle",
-      "f_number": "B11",
-      "reason": "Unresolved lost connection (PRUNING-LIST B11, AUDIT-BATCH-1-PROD S6): live profile toggle in Config has no player-rooted caller on 96ab32773",
-      "target_batch": "Batch 2A"
-    },
-    {
       "symbol": "ResolveTargetShaderKeyWithSource",
       "f_number": "B12",
       "reason": "Unresolved lost connection (PRUNING-LIST B12, AUDIT-BATCH-1-PROD S6): profile shader selection with source has no player-rooted caller on 96ab32773",
-      "target_batch": "Batch 2A"
-    },
-    {
-      "symbol": "OutputStampEnabled",
-      "f_number": "B13",
-      "reason": "Unresolved lost connection (PRUNING-LIST B13, AUDIT-BATCH-1-PROD S6): debug output stamp enable check (needed for Soak V3) has no player-rooted caller on 96ab32773",
-      "target_batch": "Batch 2A"
-    },
-    {
-      "symbol": "BuildShaderText",
-      "f_number": "B13",
-      "reason": "Unresolved lost connection (PRUNING-LIST B13, AUDIT-BATCH-1-PROD S6): debug output stamp shader builder (needed for Soak V3) has no player-rooted caller on 96ab32773",
       "target_batch": "Batch 2A"
     },
     {

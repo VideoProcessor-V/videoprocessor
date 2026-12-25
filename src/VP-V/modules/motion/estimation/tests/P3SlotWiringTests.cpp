@@ -1069,15 +1069,15 @@ namespace P3SlotWiringTest
 				L"negative control: ring still holds non-MadeHere entry for render-side ahead");
 		}
 
-		// S1 (motion_estimate_ahead_spare: auto -> on): verifies that NoteHostLaneAhead("auto", false)
-		// registers the P3 post-present slot on the non-NVOF software backup pathway (producer not running)
-		// while preserving pure KeyOn(Auto, false) == false and negative controls ("off" and Original pathway).
+		// WAIVER-F44-AUTO-OFF (Owner 12-05): kAutoAccepted == false keeps "auto" off while explicit "on" registers.
 		TEST_METHOD(S1AutoKeyRegistersSlotWithoutNvofAndRespectsOffAndOriginal)
 		{
-			Assert::IsFalse(VpMotion::LaneAhead::KeyOn(SpareKey::Auto, false),
-				L"pure policy invariant: Auto with autoAccepted=false stays off");
-			Assert::IsTrue(VpMotion::LaneAhead::KeyOn(SpareKey::Auto, VpMotion::LaneAhead::kAutoAccepted),
-				L"S1 acceptance: Auto with kAutoAccepted resolves on");
+			Assert::IsFalse(VpMotion::LaneAhead::kAutoAccepted,
+				L"F44: kAutoAccepted stays false until spare-time board is connected (Batch 4)");
+			Assert::IsFalse(VpMotion::LaneAhead::KeyOn(SpareKey::Auto, VpMotion::LaneAhead::kAutoAccepted),
+				L"F44: Auto with kAutoAccepted resolves off");
+			Assert::IsTrue(VpMotion::LaneAhead::KeyOn(SpareKey::On, VpMotion::LaneAhead::kAutoAccepted),
+				L"F44: explicit On still resolves on");
 
 			const std::atomic<bool> lowLatency{ false };
 			const std::atomic<size_t> queued{ static_cast<size_t>(1 + kQueuedAfterNext) };

@@ -137,7 +137,7 @@ TRACKED_ENTRY_POINTS = [
     {"symbol": "RendererExtension::WithStatusLines", "name": "WithStatusLines", "def_files": ("RendererExtension.h",), "owner": "RendererExtension"},
 
     # --- Retry & automatic problem report (F5 / F110) ---
-    {"symbol": "HandleRendererFailureFullscreen", "name": "HandleRendererFailureFullscreen", "def_files": ("VpvGuiController.h", "VpvShutdownAndRetry.cpp")},
+    {"symbol": "StepRendererFailureRetryTick", "name": "StepRendererFailureRetryTick", "def_files": ("VpvShutdownAndRetry.h",)},
     {"symbol": "DialogExtension::OnRendererFailure", "name": "OnRendererFailure", "def_files": ("DialogExtension.h",), "owner": "DialogExtension"},
     {"symbol": "MaybeAutoReport", "name": "MaybeAutoReport", "def_files": ("VpvGuiController.h", "VpvStateReport.cpp", "DiagnosticsReportRun.h")},
     {"symbol": "AllowAutomatic", "name": "AllowAutomatic", "def_files": ("DiagnosticsReportRun.h", "VpvStateReport.cpp")},

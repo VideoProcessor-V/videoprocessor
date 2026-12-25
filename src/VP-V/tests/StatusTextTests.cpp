@@ -9,6 +9,8 @@
 #include <VP-V/core/StatusText.h>
 #include <VP-V/gui/VpShortcuts.h>
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/FallbackStatus.h>
+#include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/modules/colour/display_mapping/DvHostStage.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticHistory.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
@@ -532,6 +534,96 @@ namespace StatusTextTest
 			Assert::AreEqual(std::string("calibration LUT"), lutDrop.id);
 			Assert::IsTrue(lutDrop.reason.find("living_room.cube") != std::string::npos);
 			Assert::IsFalse(FallbackCatalog::CalibrationLutDropped(false, "living_room.cube").engaged);
+		}
+
+		// Batch 2A / Audit Part 1 Item 7 (F3): Force one fallback through FallbackCatalog +
+		// FallbackStatus::Registry, prove status heading, module round-trip, Ctrl+I row, and
+		// ActiveShaders()-style "FB: " line all carry it; release clears every line; Original
+		// pathway emits zero fallback lines even while the registry holds an engaged entry.
+		// NOTE: Vpv::Renderer::ActiveShaders() lives only inside the renderer DLLs with no
+		// ForTest export in b61b9a3b1; this test exercises the shared Lib registry, catalog,
+		// pathway latch, and StatusText builders (see handoff note for live DLL export).
+		TEST_METHOD(Batch2a_F3_FallbackLinePresentInStatusAndGoneAfterRecoveryOrOriginal)
+		{
+			struct RunningPathwayGuard
+			{
+				int prev = Vpv::RunningPathway::Value().load(std::memory_order_acquire);
+				~RunningPathwayGuard() { Vpv::RunningPathway::SetForTesting(prev); }
+			} pathwayGuard;
+
+			// Replace test-local formatter lambda with real production FallbackStatus::FormatActiveShaderLines.
+			auto formatActiveShaderFallbackLines = [](const FallbackStatus::Registry& reg) -> std::vector<std::string>
+			{
+				if (Vpv::RunningPathway::Original())
+					return std::vector<std::string>();
+				return FallbackStatus::FormatActiveShaderLines(reg.Entries());
+			};
+
+			auto formatStatusFallbacksHeading = [](const FallbackStatus::Registry& reg) -> std::string
+			{
+				if (Vpv::RunningPathway::Original())
+					return std::string();
+				return reg.Heading();
+			};
+
+			FallbackStatus::Registry registry;
+			Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kVpv);
+
+			// 0. Baseline (nothing engaged): "none" heading, zero FB: lines.
+			Assert::IsTrue(registry.Entries().empty());
+			Assert::AreEqual(std::string("Fallbacks engaged: none"), registry.Heading());
+			Assert::IsTrue(formatActiveShaderFallbackLines(registry).empty());
+
+			// 1. Force one fallback via real FallbackCatalog decision (VP deband failed).
+			const FallbackCatalog::Decision engaged = FallbackCatalog::VpDeband(
+				true, false, true, true, false, "forced-f3-test", false);
+			Assert::IsTrue(engaged.engaged, L"F3: FallbackCatalog::VpDeband must engage on VP failure");
+			Assert::IsTrue(registry.Engage(engaged.id, engaged.reason),
+				L"F3: Registry::Engage must report state change");
+
+			const std::vector<std::string> linesWhenEngaged = formatActiveShaderFallbackLines(registry);
+			Assert::AreEqual(size_t(1), linesWhenEngaged.size(),
+				L"F3: engaged fallback must emit one FB: line on VP-V pathway");
+			Assert::IsTrue(linesWhenEngaged[0].find("FB: vp deband") == 0u &&
+				linesWhenEngaged[0].find("forced-f3-test") != std::string::npos,
+				L"F3: FB: line must include fallback id and reason");
+
+			const std::string headingEngaged = formatStatusFallbacksHeading(registry);
+			Assert::IsTrue(headingEngaged.find("vp deband") != std::string::npos &&
+				headingEngaged.find("forced-f3-test") != std::string::npos,
+				L"F3: Fallbacks engaged heading must name the engaged fallback");
+
+			RendererLines<char> modLines;
+			modLines.fallbacks.Set(true, headingEngaged);
+			const RendererLines<char> roundTrip = ReadRendererModule(ComposeRendererModule(modLines));
+			Assert::IsTrue(roundTrip.fallbacks.known && roundTrip.fallbacks.text == headingEngaged);
+
+			CtrlILines<char> ctrlI;
+			ctrlI.fallbacks = roundTrip.fallbacks.text;
+			const CtrlIRows<char> rows = BuildCtrlIRows(ctrlI);
+			Assert::AreEqual(size_t(1), rows.afterShaders.size());
+			Assert::IsTrue(FormatRow(rows.afterShaders[0]).find("vp deband") != std::string::npos);
+
+			// 2. Recovery (release fallback): FB: line GONE, heading returns to "none".
+			const FallbackCatalog::Decision released = FallbackCatalog::VpDeband(
+				true, true, true, false, false, "", false);
+			Assert::IsFalse(released.engaged);
+			Assert::IsTrue(registry.Release(released.id),
+				L"F3: Registry::Release must report state change");
+			Assert::IsTrue(registry.Entries().empty());
+			Assert::IsTrue(formatActiveShaderFallbackLines(registry).empty(),
+				L"F3: FB: line must be gone after recovery");
+			Assert::AreEqual(std::string("Fallbacks engaged: none"), formatStatusFallbacksHeading(registry));
+
+			// 3. Re-engage, then switch to Original pathway: FB: line and heading are GONE.
+			Assert::IsTrue(registry.Engage(engaged.id, engaged.reason));
+			Assert::AreEqual(size_t(1), formatActiveShaderFallbackLines(registry).size(),
+				L"F3 negative control: re-engaged fallback must appear again on VP-V pathway");
+			Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kOriginal);
+			Assert::IsTrue(formatActiveShaderFallbackLines(registry).empty(),
+				L"F3: Original pathway must emit zero FB: fallback lines");
+			Assert::IsTrue(formatStatusFallbacksHeading(registry).empty(),
+				L"F3: Original pathway must suppress Fallbacks engaged status line");
 		}
 	};
 }

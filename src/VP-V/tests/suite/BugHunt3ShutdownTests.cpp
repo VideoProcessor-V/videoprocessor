@@ -21,6 +21,7 @@
 #include <VP-V/core/lib/GuiLifecyclePolicy.h>
 #include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/gui/RendererRetryPolicy.h>
+#include <VP-V/gui/VpvShutdownAndRetry.h>
 #include <VP-V/core/lib/ShortcutChord.h>
 #include <VP-V/core/lib/ShortcutDefaults.h>
 #include <VP-V/core/FallbackStatus.h>
@@ -39,6 +40,7 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -815,19 +817,26 @@ namespace VideoProcessorTest
 				subclassBody.find("ApplicationShutdownPolicy::RoutesCancelThroughClose(cmd)") != std::string::npos,
 				L"F185/F62: Escape/Cancel posts WM_CLOSE on VP-V only");
 
-			// VpvGuiHost::OnClose ordering, noexcept, idempotency, and Original guard.
+			// VpvGuiHost::OnClose delegates to VpvGuiRetry::RunCloseSequence with exact hooks & strict order.
 			const std::string hookBody = SliceBetween(guiSrc, "void VpvGuiHost::OnClose(CVideoProcessorDlg& dlg) noexcept", nullptr);
+			const std::string retryHdr = ReadRepoNormalized("src/VP-V/gui/VpvShutdownAndRetry.h");
+			const std::string seqBody = SliceBetween(retryHdr, "inline void RunCloseSequence(", "\n} // namespace VpvGuiRetry");
 			Assert::IsFalse(hookBody.empty(), L"F185: VpvGuiHost::OnClose must be noexcept");
-			const size_t armPos = hookBody.find("VpvGui::ArmShutdownDeadline(*state, \"on-close\", sources);");
-			const size_t safetyGuardPos = hookBody.find("if (!state->closeSafetyRan.exchange(true, std::memory_order_acq_rel))");
-			const size_t origPos = hookBody.find("if (Vpv::RunningPathway::Original())");
-			const size_t guardPos = hookBody.find("if (state->closeTeardownRan.exchange(true, std::memory_order_acq_rel))");
-			const size_t ledPos = hookBody.find("VpvGui::RestoreLedForExit(*state, \"on-close\", true, sources);");
+			Assert::IsFalse(seqBody.empty(), L"F185: VpvGuiRetry::RunCloseSequence must exist");
+			Assert::IsTrue(hookBody.find("VpvGuiRetry::RunCloseSequence(") != std::string::npos &&
+				hookBody.find("VpvGui::ArmShutdownDeadline(*state, \"on-close\", sources)") != std::string::npos &&
+				hookBody.find("VpvGui::RestoreLedForExit(*state, \"on-close\", true, sources)") != std::string::npos,
+				L"F185: OnClose must wire ArmShutdownDeadline and RestoreLedForExit into VpvGuiRetry::RunCloseSequence");
+			const size_t safetyGuardPos = seqBody.find("if (!closeSafetyRan.exchange(true, std::memory_order_acq_rel))");
+			const size_t armPos = seqBody.find("hooks.armShutdownDeadline()");
+			const size_t origPos = seqBody.find("if (originalPathway)");
+			const size_t guardPos = seqBody.find("if (closeTeardownRan.exchange(true, std::memory_order_acq_rel))");
+			const size_t ledPos = seqBody.find("hooks.restoreLedForExit()");
 			Assert::IsTrue(safetyGuardPos != std::string::npos && armPos != std::string::npos && origPos != std::string::npos &&
 				guardPos != std::string::npos && ledPos != std::string::npos,
-				L"F185: OnClose must atomically guard safety, arm deadline, guard Original, atomically guard re-entry, and restore LED");
+				L"F185: RunCloseSequence must atomically guard safety, arm deadline, guard Original, atomically guard re-entry, and restore LED");
 			Assert::IsTrue(safetyGuardPos < armPos && armPos < origPos && origPos < guardPos && guardPos < ledPos,
-				L"F185: strict OnClose order: closeSafetyRan < arm forced exit < Original check < closeTeardownRan < restore LED");
+				L"F185: strict close order: closeSafetyRan < arm forced exit < Original check < closeTeardownRan < restore LED");
 
 			// WM_DESTROY fallback for _FatalError without a renderer (and shutdown routes skipping OnClose).
 			const std::string destroyBody = SliceBetween(guiSrc, "static void OnWindowDestroy(", "\n\tstatic void OnWindowNcDestroy(");
@@ -920,6 +929,265 @@ namespace VideoProcessorTest
 			Assert::IsFalse(restoreReturned.load(), L"forced exit must NOT wait for the hung restore to finish");
 			Assert::IsTrue(forcedExitMs.load() < 2000u,
 				(L"forced exit fired too late: " + std::to_wstring(forcedExitMs.load()) + L" ms").c_str());
+		}
+
+		// Batch 2A / Audit Part 1 Item 6 (F185): Real hidden Win32 HWND receiving WM_CLOSE twice,
+		// driving the real production VpvGuiRetry::RunCloseSequence chokepoint (called by VpvGuiHost::OnClose)
+		// to verify idempotency, strict ordering, throwing restore isolation, hanging restore bounded
+		// deadline, Original-pathway 0 ms crash-safety-only path, and clean HWND teardown.
+		TEST_METHOD(Batch2a_F185_HiddenWindowDoubleWmCloseThrowingAndHangingRestoreAndOriginal)
+		{
+			struct CloseHarness
+			{
+				std::atomic<bool> safetyRan{ false };
+				std::atomic<bool> teardownRan{ false };
+				int closeMsgCount = 0;
+				int safetyCount = 0;
+				int teardownCount = 0;
+				ShutdownDeadline::Tracker tracker;
+				std::function<void()> restoreLed;
+				std::function<void()> cancelProjector;
+				std::function<void()> finish;
+				std::vector<std::string> order;
+				bool restoreThrew = false;
+
+				void OnWmClose() noexcept
+				{
+					++closeMsgCount;
+					VpvGuiRetry::CloseSequenceHooks hooks;
+					hooks.armShutdownDeadline = [this] {
+						++safetyCount;
+						if (tracker.Arm(1000, ShutdownDeadline::ForcedExitDeadlineMs))
+							order.push_back("arm-deadline");
+					};
+					hooks.restoreLedForExit = [this] {
+						++teardownCount;
+						if (restoreLed)
+						{
+							try { restoreLed(); }
+							catch (...) { restoreThrew = true; throw; }
+						}
+					};
+					hooks.cancelProjectorTestForExit = [this] {
+						if (cancelProjector) cancelProjector();
+					};
+					hooks.waitReportRun = [this] {
+						if (finish) finish();
+					};
+					VpvGuiRetry::RunCloseSequence(
+						safetyRan, teardownRan, Vpv::RunningPathway::Original(), hooks);
+				}
+			};
+
+			struct WindowProcState
+			{
+				static LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+				{
+					auto* harness = reinterpret_cast<CloseHarness*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+					if (msg == WM_NCCREATE)
+					{
+						const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+						SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+						return TRUE;
+					}
+					if (msg == WM_CLOSE && harness)
+					{
+						harness->OnWmClose();
+						return 0; // handled without premature destruction so second WM_CLOSE reaches same HWND
+					}
+					return DefWindowProcW(hwnd, msg, wParam, lParam);
+				}
+			};
+
+			struct HiddenCloseWindow
+			{
+				HWND hwnd = nullptr;
+				explicit HiddenCloseWindow(CloseHarness& harness)
+				{
+					static const wchar_t* kClassName = L"VPBatch2aF185CloseTest";
+					WNDCLASSW wc = {};
+					wc.lpfnWndProc = &WindowProcState::Proc;
+					wc.hInstance = GetModuleHandleW(nullptr);
+					wc.lpszClassName = kClassName;
+					RegisterClassW(&wc);
+					hwnd = CreateWindowExW(0, kClassName, L"", 0, 0, 0, 0, 0,
+						HWND_MESSAGE, nullptr, wc.hInstance, &harness);
+				}
+				void Destroy()
+				{
+					if (hwnd)
+					{
+						DestroyWindow(hwnd);
+						hwnd = nullptr;
+					}
+				}
+				~HiddenCloseWindow() { Destroy(); }
+				HiddenCloseWindow(const HiddenCloseWindow&) = delete;
+				HiddenCloseWindow& operator=(const HiddenCloseWindow&) = delete;
+			};
+
+			// Case A: Double WM_CLOSE on VP-V pathway with real fake projector -> single execution & strict order.
+			{
+				RunningPathwayScope rpScope;
+				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kVpv);
+				auto projector = std::make_shared<FakeProjector>();
+				projector->light = 90;
+				auto driver = LedDrive::CreateProjectorDriver("barco_ascii", FastProjector(),
+					[projector] { return std::make_unique<FakePort>(projector); });
+				std::string error;
+				Assert::IsTrue(driver->Open(error), Wide(error).c_str());
+				DriverCloseGuard driverGuard(driver.get());
+				Assert::IsTrue(driver->SendScript("CNTR", 66));
+				Assert::IsTrue(driver->SendNow("LDMM", 2, 500));
+
+				CloseHarness h;
+				h.restoreLed = [&h, &driver] {
+					LedDrive::IProjectorDriver* raw = driver.get();
+					const auto res = LedDrive::RunBoundedRestore(
+						[raw] { return LedDrive::RestoreFullLight(*raw, 255, true, true); },
+						ShutdownLedRestoreTimeoutMs);
+					Assert::IsTrue(res == LedDrive::BoundedRestoreResult::Restored);
+					h.order.push_back("restore-light");
+				};
+				h.cancelProjector = [&h] { h.order.push_back("cancel-projector"); };
+				h.finish = [&h] { h.order.push_back("finish"); };
+
+				HiddenCloseWindow win(h);
+				Assert::IsNotNull(win.hwnd);
+				SendMessageW(win.hwnd, WM_CLOSE, 0, 0);
+				const size_t writesAfterFirst = projector->Writes().size();
+				SendMessageW(win.hwnd, WM_CLOSE, 0, 0);
+
+				Assert::AreEqual(2, h.closeMsgCount);
+				Assert::AreEqual(1, h.safetyCount, L"F185: safety/deadline must arm exactly once across double WM_CLOSE");
+				Assert::AreEqual(1, h.teardownCount, L"F185: teardown must run exactly once across double WM_CLOSE");
+				Assert::IsFalse(h.restoreThrew);
+				Assert::AreEqual(writesAfterFirst, projector->Writes().size(),
+					L"F185: second WM_CLOSE must send zero extra projector writes");
+				const std::vector<std::string> expected = { "arm-deadline", "restore-light", "cancel-projector", "finish" };
+				Assert::IsTrue(h.order == expected, L"F185: strict ordering arm-deadline < restore-light < cancel-projector < finish");
+				{
+					std::lock_guard<std::mutex> lock(projector->mutex);
+					Assert::AreEqual(255, projector->light);
+					Assert::AreEqual(50, projector->contrast);
+				}
+				win.Destroy();
+				Assert::IsNull(win.hwnd);
+				driverGuard.Close();
+			}
+
+			// Case B: Throwing restore step is isolated; remaining close steps still complete and HWND tears down cleanly.
+			{
+				RunningPathwayScope rpScope;
+				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kVpv);
+				CloseHarness h;
+				h.restoreLed = [] { throw std::runtime_error("simulated LED restore throw"); };
+				h.cancelProjector = [&h] { h.order.push_back("cancel-projector"); };
+				h.finish = [&h] { h.order.push_back("finish"); };
+
+				HiddenCloseWindow win(h);
+				Assert::IsNotNull(win.hwnd);
+				SendMessageW(win.hwnd, WM_CLOSE, 0, 0);
+				SendMessageW(win.hwnd, WM_CLOSE, 0, 0);
+
+				Assert::IsTrue(h.restoreThrew, L"F185: throwing restore must execute and be isolated inside RunCloseSequence");
+				Assert::AreEqual(1, h.safetyCount);
+				Assert::AreEqual(1, h.teardownCount);
+				const std::vector<std::string> expected = { "arm-deadline", "cancel-projector", "finish" };
+				Assert::IsTrue(h.order == expected,
+					L"F185: throwing restore must not prevent cancel-projector or finish from running");
+				win.Destroy();
+			}
+
+			// Case C: Hanging restore step hits bounded deadline without blocking on the hung event.
+			{
+				RunningPathwayScope rpScope;
+				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kVpv);
+				std::atomic<bool> hungExited{ false };
+				std::atomic<bool> watchdogFired{ false };
+				HANDLE releaseEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+				Assert::IsNotNull(releaseEvent);
+				struct EventGuard
+				{
+					HANDLE evt;
+					std::atomic<bool>& exited;
+					~EventGuard()
+					{
+						if (evt)
+						{
+							SetEvent(evt);
+							const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+							while (!exited.load() && std::chrono::steady_clock::now() < until)
+								std::this_thread::sleep_for(std::chrono::milliseconds(5));
+							CloseHandle(evt);
+						}
+					}
+				} evtGuard{ releaseEvent, hungExited };
+				LedDrive::BoundedRestoreResult restoreResult = LedDrive::BoundedRestoreResult::Restored;
+				constexpr uint32_t kBoundMs = 150u;
+				CloseHarness h;
+				h.restoreLed = [&h, releaseEvent, &hungExited, &restoreResult, kBoundMs] {
+					restoreResult = LedDrive::RunBoundedRestore(
+						[releaseEvent, &hungExited] {
+							WaitForSingleObject(releaseEvent, 10000);
+							hungExited.store(true);
+							return true;
+						},
+						kBoundMs);
+					h.order.push_back("restore-bounded-return");
+				};
+				h.finish = [&h] { h.order.push_back("finish"); };
+
+				HiddenCloseWindow win(h);
+				Assert::IsNotNull(win.hwnd);
+				const auto start = std::chrono::steady_clock::now();
+				{
+					ShutdownDeadline::ExitGuard guard(kBoundMs * 4u, [&watchdogFired] { watchdogFired.store(true); });
+					SendMessageW(win.hwnd, WM_CLOSE, 0, 0);
+					const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+						std::chrono::steady_clock::now() - start).count();
+					Assert::IsTrue(restoreResult == LedDrive::BoundedRestoreResult::TimedOut,
+						L"F185: hung restore must return TimedOut at bounded deadline");
+					Assert::IsFalse(hungExited.load(), L"F185: WM_CLOSE must not wait for hung restore to exit");
+					Assert::IsTrue(elapsedMs < 3000, (L"F185: bounded close took " + std::to_wstring(elapsedMs) + L" ms").c_str());
+					guard.Cancel();
+				}
+				const std::vector<std::string> expected = { "arm-deadline", "restore-bounded-return", "finish" };
+				Assert::IsTrue(h.order == expected);
+				win.Destroy();
+				SetEvent(releaseEvent);
+			}
+
+			// Case D: Original pathway — 0 ms crash-safety-only path, zero LED/projector/VP-V teardown calls.
+			{
+				RunningPathwayScope rpScope;
+				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kOriginal);
+				CloseHarness h;
+				int ledCalls = 0;
+				int cancelCalls = 0;
+				int finishCalls = 0;
+				h.restoreLed = [&ledCalls] { ++ledCalls; };
+				h.cancelProjector = [&cancelCalls] { ++cancelCalls; };
+				h.finish = [&finishCalls] { ++finishCalls; };
+
+				HiddenCloseWindow win(h);
+				Assert::IsNotNull(win.hwnd);
+				const auto start = std::chrono::steady_clock::now();
+				SendMessageW(win.hwnd, WM_CLOSE, 0, 0);
+				SendMessageW(win.hwnd, WM_CLOSE, 0, 0);
+				const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+					std::chrono::steady_clock::now() - start).count();
+
+				Assert::AreEqual(2, h.closeMsgCount);
+				Assert::AreEqual(1, h.safetyCount, L"F185: Original pathway must still arm safety deadline once");
+				Assert::IsTrue(h.tracker.Armed(), L"F185: Original pathway tracker must be armed");
+				Assert::AreEqual(0, h.teardownCount);
+				Assert::AreEqual(0, ledCalls, L"F185: Original pathway must run zero LED restores");
+				Assert::AreEqual(0, cancelCalls, L"F185: Original pathway must run zero projector cancels");
+				Assert::AreEqual(0, finishCalls, L"F185: Original pathway must run zero VP-V teardown steps");
+				Assert::IsTrue(elapsedMs < 500, L"F185: Original pathway close must be immediate (0 ms waits)");
+				win.Destroy();
+			}
 		}
 	};
 }

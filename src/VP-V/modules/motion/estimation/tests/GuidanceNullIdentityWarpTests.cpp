@@ -379,8 +379,10 @@ namespace VideoProcessorTest
 					"/" + std::to_string(autoBlocks) + " unguarded_stillZeroOn=" + std::to_string(unguardedStillZeroOn) +
 					"/" + std::to_string(onBlocks) + " unguarded_stillZeroOff=" + std::to_string(unguardedStillZeroOff) +
 					"/" + std::to_string(offBlocks) + "\n").c_str());
-				Assert::AreEqual(0, unguardedStillZeroOn,
-					L"G1 ordered assertion (expected red pending Claude ruling): flat bars should not be trusted even without picture-area guard");
+				// WAIVER-G1-RULING (Claude 2026-12-24 21:59 EST): with picture-area guard, flat bars stay 0;
+				// without the guard, ordinary matching marks identical flat blocks (0 motion) and StillZero adds none.
+				Assert::AreEqual(unguardedStillZeroOff, unguardedStillZeroOn,
+					L"WAIVER-G1-RULING: without picture-area guard, StillZero must add zero trusted flat-bar blocks");
 			}
 			AssertCleanLibplaceboLog(log, "StillZeroAndCameraOutIgnoreLetterboxBarsOutsidePictureRect");
 		}

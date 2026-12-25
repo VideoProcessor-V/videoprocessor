@@ -3799,42 +3799,58 @@ namespace VideoProcessorTest
 				"[vprenderer.Cinema]\ndejudder_strength: 0.25\n";
 			const std::string corruptVpv = validVpv + "stray_corrupt_line_without_separator\n";
 
-			// 1. Corrupt vpv.cfg alongside host with explicit lookahead=1: must fail closed to Original pathway,
-			//    flip RunningPathway from kVpv -> kOriginal, disable generalRateFixes & VP-V lookahead override,
-			//    and log the fallback visibly.
+			const std::string cleanDefaultVpv = "[vpv]\npipeline_original_pathway: off\n";
+
+			// 1. Corrupt vpv.cfg alongside host with explicit lookahead=1 (WAIVER-M1-FAILCLOSED, Owner/Claude 2026-12-24):
+			//    corrupt/unreadable vpv.cfg stays on VP-V pathway with VP-V defaults (never dropping to Original),
+			//    and MUST NOT leak corrupt vpv.cfg's settings (low_latency_path, active_picture_lookahead_frames=3, target_latency_ms=250).
 			{
+				const auto cleanAdv = evalSnapshot(hostWithLookahead, cleanDefaultVpv, Vpv::RunningPathway::kVpv);
 				const auto adv = evalSnapshot(hostWithLookahead, corruptVpv, Vpv::RunningPathway::kVpv);
-				Assert::IsTrue(adv.originalPathway,
-					L"M1: corrupt vpv.cfg must fail closed with originalPathway == true");
-				Assert::IsTrue(Vpv::RunningPathway::Original(),
-					L"M1: corrupt vpv.cfg must flip RunningPathway::Original() to true");
-				Assert::IsFalse(adv.generalRateFixes,
-					L"M1: corrupt vpv.cfg must disable VP-V generalRateFixes");
-				Assert::AreEqual<size_t>(0, adv.lookAheadQueueFrames,
-					L"M1: corrupt vpv.cfg must disable motion lookAheadQueueFrames");
-				Assert::IsTrue(adv.queue.hasTargetLatencyMs && adv.queue.targetLatencyMs == 0,
-					L"M1: corrupt vpv.cfg must neutralize VP-V target_latency_ms");
-				Assert::IsTrue(adv.queue.hasLowLatencyPath && !adv.queue.lowLatencyPath,
-					L"M1: corrupt vpv.cfg must neutralize VP-V low_latency_path");
-				Assert::IsTrue(adv.hasActivePictureLookaheadFrames && adv.activePictureLookaheadFrames == 1,
-					L"M1: corrupt vpv.cfg must yield to Bill's host lookahead (1), not corrupt vpv.cfg's 3");
-				Assert::IsTrue(logCapture.Contains("Original pathway"),
-					L"M1: corrupt vpv.cfg fail-closed must emit visible DebugLog message");
+				Assert::IsFalse(adv.originalPathway,
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must stay on VP-V pathway (originalPathway == false)");
+				Assert::IsFalse(Vpv::RunningPathway::Original(),
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must keep RunningPathway on VP-V");
+				Assert::IsTrue(adv.generalRateFixes,
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must keep VP-V generalRateFixes enabled");
+				Assert::IsFalse(adv.queue.lowLatencyPath,
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg's low_latency_path: on must not leak");
+				Assert::AreEqual(cleanAdv.queue.targetLatencyMs, adv.queue.targetLatencyMs,
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must match clean VP-V default targetLatencyMs");
+				Assert::IsTrue(adv.queue.hasTargetLatencyMs && adv.queue.targetLatencyMs > 0,
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must use VP-V standard delay budget");
+				Assert::IsTrue(adv.activePictureLookaheadFrames != 3,
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg's active_picture_lookahead_frames: 3 must not leak");
+				Assert::IsTrue(logCapture.Contains("staying on VP-V pathway with defaults"),
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must log staying on VP-V defaults");
 			}
 
-			// 2. Corrupt vpv.cfg alongside host without explicit lookahead: must match Original pathway
-			//    (Bill's 0 lookahead, not VP-V's 3 or automatic lookahead).
+			// 2. Corrupt vpv.cfg alongside host without explicit lookahead: matches clean VP-V defaults
+			//    (and MUST NOT leak corrupt vpv.cfg's active_picture_lookahead_frames: 3, low_latency_path: on, or target_latency_ms: 250).
 			{
+				const auto cleanAdv = evalSnapshot(hostWithoutLookahead, cleanDefaultVpv, Vpv::RunningPathway::kVpv);
 				const auto adv = evalSnapshot(hostWithoutLookahead, corruptVpv, Vpv::RunningPathway::kVpv);
-				Assert::IsTrue(adv.originalPathway,
-					L"M1: corrupt vpv.cfg (no host lookahead) must fail closed with originalPathway == true");
-				Assert::IsFalse(adv.generalRateFixes,
-					L"M1: corrupt vpv.cfg (no host lookahead) must disable generalRateFixes");
-				Assert::IsTrue(adv.hasActivePictureLookaheadFrames && adv.activePictureLookaheadFrames == 0,
-					L"M1: corrupt vpv.cfg without host lookahead must yield Bill's 0 lookahead");
+				Assert::IsFalse(adv.originalPathway,
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg (no host lookahead) must stay on VP-V pathway (originalPathway == false)");
+				Assert::IsFalse(Vpv::RunningPathway::Original(),
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must keep RunningPathway on VP-V");
+				Assert::IsTrue(adv.generalRateFixes,
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must keep VP-V default generalRateFixes");
+				Assert::IsFalse(adv.queue.lowLatencyPath,
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg's low_latency_path: on must not leak");
+				Assert::AreEqual(cleanAdv.queue.targetLatencyMs, adv.queue.targetLatencyMs,
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must match clean VP-V default targetLatencyMs");
+				Assert::IsTrue(adv.queue.hasTargetLatencyMs && adv.queue.targetLatencyMs > 0,
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must apply standard VP-V delay budget");
+				Assert::AreEqual(cleanAdv.activePictureLookaheadFrames, adv.activePictureLookaheadFrames,
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must match clean VP-V default activePictureLookaheadFrames");
+				Assert::AreEqual(cleanAdv.lookAheadQueueFrames, adv.lookAheadQueueFrames,
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must match clean VP-V default lookAheadQueueFrames");
+				Assert::IsTrue(adv.activePictureLookaheadFrames != 3,
+					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg's active_picture_lookahead_frames: 3 must not leak");
 			}
 
-			// 3. Direct BillQueueOnOriginal call on corrupt vpv.cfg must also fail closed & flip RunningPathway.
+			// 3. Direct BillQueueOnOriginal call on corrupt vpv.cfg must also stay on VP-V (return false, not Original).
 			{
 				ScopedSidecarDir dir;
 				dir.WriteHost(hostWithoutLookahead);
@@ -3848,13 +3864,12 @@ namespace VideoProcessorTest
 				extras.hasLowLatencyPath = true;
 				extras.lowLatencyPath = true;
 				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kVpv);
-				Assert::IsTrue(Vpv::ProfileQueueAdvice::BillQueueOnOriginal(&hostCfg, q, &extras),
-					L"M1: BillQueueOnOriginal must return true on corrupt vpv.cfg");
-				Assert::IsTrue(Vpv::RunningPathway::Original(),
-					L"M1: BillQueueOnOriginal must flip RunningPathway to Original on corrupt vpv.cfg");
-				Assert::IsTrue(extras.hasTargetLatencyMs && extras.targetLatencyMs == 0);
-				Assert::IsTrue(extras.hasLowLatencyPath && !extras.lowLatencyPath);
-				Assert::IsTrue(q.hasActivePictureLookaheadFrames && q.activePictureLookaheadFrames == 0);
+				Assert::IsFalse(Vpv::ProfileQueueAdvice::BillQueueOnOriginal(&hostCfg, q, &extras),
+					L"WAIVER-M1-FAILCLOSED: BillQueueOnOriginal must return false on corrupt vpv.cfg (stay on VP-V)");
+				Assert::IsFalse(Vpv::RunningPathway::Original(),
+					L"WAIVER-M1-FAILCLOSED: BillQueueOnOriginal must keep RunningPathway on VP-V on corrupt vpv.cfg");
+				Assert::IsTrue(extras.hasTargetLatencyMs && extras.targetLatencyMs == 250);
+				Assert::IsTrue(extras.hasLowLatencyPath && extras.lowLatencyPath);
 			}
 
 			// 4. Negative control: valid vpv.cfg (exact same settings without the stray line) yields

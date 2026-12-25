@@ -2645,4 +2645,10 @@
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
   </ItemGroup>
+  <!-- Batch 2A: Regression Suite for Config Split, Sidecar Rules, Queue Delay, Overrides, Defaults, libplacebo-388 & Debug Stamp -->
+  <ItemGroup>
+    <ClCompile Include="..\VP-V\tests\Batch2aRegressionTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+  </ItemGroup>
 </Project>
