@@ -135,7 +135,10 @@ namespace Vpv
 			auto* dithering = addChoice(QStringLiteral("Dithering (VP-V list)"), QStringLiteral("dithering"),
 				{ "blue_noise", "ordered_fixed", "white_noise", "off" });
 			// VP-V's full list (Auto, ordered_lut, the error_diffusion_* modes) on its own detached control.
-			Vpv::ApplyDitherChoiceSet(dithering, false, friendlyLabel);
+			{
+				const QSignalBlocker blocker(dithering);
+				Vpv::ApplyDitherChoiceSet(dithering, false, friendlyLabel);
+			}
 			dithering->setProperty("vpvOwnChoices", true);
 			RenameVpv(dithering);
 			addRendererAutoStatus(QStringLiteral("dithering"), dithering);
