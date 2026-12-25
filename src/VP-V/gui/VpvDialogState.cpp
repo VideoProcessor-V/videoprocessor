@@ -45,6 +45,20 @@ std::shared_ptr<DialogState> FindState(const void* owner)
 	return it != registry.states.end() ? it->second : nullptr;
 }
 
+void StopVirtualCapture(DialogState& state)
+{
+	CComPtr<ACaptureDeviceDiscoverer> discoverer;
+	{
+		std::lock_guard<std::mutex> lock(state.virtualCaptureMutex);
+		discoverer.Attach(state.virtualCaptureDiscoverer.Detach());
+	}
+	if (discoverer)
+	{
+		discoverer->Stop();
+		discoverer.Release();
+	}
+}
+
 void EraseState(const void* owner)
 {
 	std::shared_ptr<DialogState> removed;
@@ -61,6 +75,7 @@ void EraseState(const void* owner)
 	// Quiesce detached workers and destroy removed state outside the registry lock to prevent lock inversion & exit UAF.
 	if (removed)
 	{
+		StopVirtualCapture(*removed);
 		removed->sidecarRpcServer.Stop();
 		removed->ambientSensor.Stop();
 		VpvGui::CancelProjectorTestForExit(*removed,

@@ -24,6 +24,7 @@
 #include <VP-V/modules/control/diagnostics/LogSizeGuard.h>
 #include <blackmagic_decklink/BlackMagicDeckLinkTranslate.h>
 #include <VP-V/modules/input/queue_timing/QueueLookahead.h>
+#include <VP-V/modules/input/capture/virtual/VirtualCaptureDeviceDiscoverer.h>
 #include <VP-V/modules/input/signal/HdrInferenceChoice.h>
 
 #include "VideoProcessorApp.h"
@@ -1773,6 +1774,7 @@ struct VpvGuiHost::Detail
 				}
 				catch (...) {}
 			}
+			try { VpvGuiInternal::StopVirtualCapture(*state); } catch (...) {}
 			state->sidecarRpcServer.Stop();
 			state->ambientSensor.Stop();
 			VpvGui::ShutdownCalibrationController(*state);
@@ -2263,6 +2265,26 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 				static_cast<unsigned>(sidecarPort), rpcError.c_str());
 		}
 	}
+	if (auto* vdisc = Vpv::SoakV3::VirtualCapture::VirtualCaptureDeviceDiscoverer::CreateIfArmed(dlg))
+	{
+		{
+			std::lock_guard<std::mutex> lock(state->virtualCaptureMutex);
+			state->virtualCaptureDiscoverer.Attach(vdisc);
+			state->virtualCaptureDiscoverer->Start();
+		}
+		if (!state->virtualCaptureTitleMarked && ::IsWindow(dlg.GetSafeHwnd()))
+		{
+			CString title;
+			dlg.GetWindowTextW(title);
+			if (title.Find(L"[VIRTUAL CAPTURE]") < 0)
+			{
+				title += L" [VIRTUAL CAPTURE]";
+				dlg.SetWindowTextW(title);
+			}
+			state->virtualCaptureTitleMarked = true;
+		}
+		DebugLog::Log("VP-V virtual capture feeder ARMED (VP_VIRTUAL_CAPTURE_CONFIG set)");
+	}
 }
 
 VpvGuiHost::CaptureFrameScope::CaptureFrameScope(CaptureFrameScope&& other) noexcept
@@ -2473,6 +2495,10 @@ void VpvGuiHost::OnClose(CVideoProcessorDlg& dlg) noexcept
 		catch (...) {}
 	}
 
+	// Soak V3 slot: stop the virtual capture feeder unconditionally (both VP-V and Original
+	// pathways) before any Original early return so Original-mode launches never leak the feeder.
+	try { VpvGuiInternal::StopVirtualCapture(*state); } catch (...) {}
+
 	// Original mode stops here: no light, projector, or VP-V teardown commands.
 	if (Vpv::RunningPathway::Original())
 		return;
@@ -2494,9 +2520,6 @@ void VpvGuiHost::OnClose(CVideoProcessorDlg& dlg) noexcept
 			ShutdownDeadline::ProjectorTestCancelTimeoutMs, "on-close");
 	}
 	catch (...) {}
-
-	// Soak V3 slot: stop the virtual capture feeder here before tearing down
-	// sidecar/ambient/calibration/report/toast workers.
 
 	try { state->sidecarRpcServer.Stop(); } catch (...) {}
 	try { state->ambientSensor.Stop(); } catch (...) {}

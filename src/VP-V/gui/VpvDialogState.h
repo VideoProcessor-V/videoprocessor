@@ -26,6 +26,7 @@
 #include <VP-V/modules/control/diagnostics/StateReportSettings.h>
 #include <VP-V/modules/output/calibration_lut/calibration/CalibrationController.h>
 #include <VP-V/gui/VpvRpcSidecarServer.h>
+#include <ACaptureDeviceDiscoverer.h>
 #include <ConfigurationRpcProtocol.h>
 
 #include <atlstr.h>
@@ -237,12 +238,17 @@ struct DialogState
 	bool hasLastAcceptedVpvConfig = false;
 	bool lastAcceptedUsingSidecar = false;
 	ConfigFile lastAcceptedVpvConfig;
+	// Soak V3 Stage 1: zero-Bill-line env-gated virtual capture feeder (OFF by default).
+	std::mutex virtualCaptureMutex;
+	CComPtr<ACaptureDeviceDiscoverer> virtualCaptureDiscoverer;
+	bool virtualCaptureTitleMarked = false;
 };
 
 // Thread-safe sidecar store keyed by opaque owner pointer (or HWND).
 std::shared_ptr<DialogState> GetOrCreateState(const void* owner);
 std::shared_ptr<DialogState> FindState(const void* owner);
 void EraseState(const void* owner);
+void StopVirtualCapture(DialogState& state);
 
 inline std::shared_ptr<DialogState> GetOrCreateState(HWND hwnd)
 {

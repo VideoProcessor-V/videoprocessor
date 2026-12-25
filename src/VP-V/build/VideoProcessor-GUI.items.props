@@ -53,4 +53,12 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
   </ItemGroup>
+  <!-- Soak V3 Stage 1 Groundwork: env-gated virtual capture feeder (0 Bill lines) -->
+  <ItemGroup>
+    <ClInclude Include="..\VP-V\modules\input\capture\virtual\VirtualCaptureConfig.h" />
+    <ClInclude Include="..\VP-V\modules\input\capture\virtual\VirtualCaptureDevice.h" />
+    <ClInclude Include="..\VP-V\modules\input\capture\virtual\VirtualCaptureDeviceDiscoverer.h" />
+    <ClCompile Include="..\VP-V\modules\input\capture\virtual\VirtualCaptureDevice.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\capture\virtual\VirtualCaptureDeviceDiscoverer.cpp" />
+  </ItemGroup>
 </Project>
