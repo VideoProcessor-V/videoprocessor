@@ -23,10 +23,12 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstdio>
+#include <cwctype>
 #include <deque>
 #include <fstream>
 #include <iterator>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace LedDrive
@@ -71,17 +73,70 @@ namespace LedDrive
 			return !tokenDisables();
 		}
 
+		struct DriveAcceptedVpvCache
+		{
+			std::mutex mutex;
+			std::unordered_map<std::string, ConfigFile> entries;
+		};
+
+		DriveAcceptedVpvCache& GetDriveAcceptedVpvCache()
+		{
+			static DriveAcceptedVpvCache cache;
+			return cache;
+		}
+
+		std::string NormalizeDriveCachePath(const std::string& path)
+		{
+			if (path.empty()) return {};
+			std::string out = path;
+			for (char& ch : out)
+			{
+				if (ch == '/') ch = '\\';
+				else if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+			}
+			return out;
+		}
+
+		bool TryLoadDriveAcceptedVpv(const std::string& key, ConfigFile& out)
+		{
+			if (key.empty()) return false;
+			auto& cache = GetDriveAcceptedVpvCache();
+			std::lock_guard<std::mutex> lock(cache.mutex);
+			const auto it = cache.entries.find(key);
+			if (it == cache.entries.end()) return false;
+			out = it->second;
+			return true;
+		}
+
+		void StoreDriveAcceptedVpv(const std::string& key, const ConfigFile& cfg)
+		{
+			if (key.empty()) return;
+			auto& cache = GetDriveAcceptedVpvCache();
+			std::lock_guard<std::mutex> lock(cache.mutex);
+			cache.entries[key] = cfg;
+		}
+
 		bool LoadAndCleanSidecarForDrive(
 			const ConfigFile& hostConfig,
 			ConfigFile& outVpvCfg,
 			std::string* errOut,
 			const char* callerTag)
 		{
+			const std::string cacheKey = NormalizeDriveCachePath(
+				Vpv::SidecarConfig::ResolveVpvConfigPath(hostConfig.GetLoadedPath()));
 			bool usedLegacy = false;
 			std::string err;
 			ConfigFile rawCfg;
 			if (!Vpv::SidecarConfig::LoadEffective(hostConfig, rawCfg, &usedLegacy, &err))
 			{
+				if (TryLoadDriveAcceptedVpv(cacheKey, outVpvCfg))
+				{
+					// VPV-FALLBACK vpv-sidecar-load: damaged live vpv.cfg retains last-accepted light settings
+					DebugLog::Log("Dynamic Drive: vpv.cfg %s unreadable (%s); retaining last-accepted settings",
+						callerTag, err.c_str());
+					if (errOut) errOut->clear();
+					return true;
+				}
 				if (errOut) *errOut = err;
 				return false;
 			}
@@ -89,7 +144,19 @@ namespace LedDrive
 			{
 				ConfigFile cleaned;
 				std::vector<Vpv::Schema::RuntimeConfigIssue> issues;
-				Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(rawCfg, cleaned, issues);
+				const bool valid = Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(rawCfg, cleaned, issues);
+				if (!valid)
+				{
+					if (TryLoadDriveAcceptedVpv(cacheKey, outVpvCfg))
+					{
+						const std::string summary = Vpv::SidecarConfig::FormatRuntimeConfigIssues(issues);
+						// VPV-FALLBACK vpv-sidecar-load: bad value on live reload refuses whole file and keeps last-accepted
+						DebugLog::Log("Dynamic Drive: vpv.cfg %s refused invalid live reload (%s); retaining last-accepted settings",
+							callerTag, summary.c_str());
+						if (errOut) errOut->clear();
+						return true;
+					}
+				}
 				if (!issues.empty())
 				{
 					const std::string summary = Vpv::SidecarConfig::FormatRuntimeConfigIssues(issues);
@@ -101,6 +168,7 @@ namespace LedDrive
 			{
 				outVpvCfg = std::move(rawCfg);
 			}
+			StoreDriveAcceptedVpv(cacheKey, outVpvCfg);
 			if (errOut) errOut->clear();
 			return true;
 		}

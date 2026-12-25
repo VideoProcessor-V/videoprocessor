@@ -134,6 +134,12 @@ std::map<const ConfigEditorWindow*, PendingRenameList>& pendingHostRenamesRegist
     return renames;
 }
 
+std::set<const ConfigEditorWindow*>& hostSaveInProgressSet()
+{
+    static std::set<const ConfigEditorWindow*> active;
+    return active;
+}
+
 VpvConfigEditorAccess::HostOverwritePromptFn& hostOverwritePromptHook()
 {
     static VpvConfigEditorAccess::HostOverwritePromptFn hook;
@@ -4229,6 +4235,8 @@ void afterHostSaveAttempt(ConfigEditorCore::ConfigDocument* doc,
             }
         }
     }
+    if (hostWin != nullptr)
+        hostSaveInProgressSet().erase(hostWin);
     if (!stillDirty && !isRemote && hostWin != nullptr)
         commitPendingHostRenames(*hostWin, configPath);
     syncPreSaveBaseline(doc, configPath, isRemote, state);
@@ -4312,8 +4320,16 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
           currentSerialized == win.document_->loadedBytes));
     if (freshDocumentLoad)
     {
-        // F46: Bill Cancel, Discard, or target-switch reload drops any uncommitted host profile renames.
-        undoPendingHostRenames(win);
+        if (hostSaveInProgressSet().erase(&win) > 0)
+        {
+            if (!win.dirty_ && !isRemoteOrNone)
+                commitPendingHostRenames(win, win.configPath_);
+        }
+        else
+        {
+            // F46: Bill Cancel, Discard, or target-switch reload drops any uncommitted host profile renames.
+            undoPendingHostRenames(win);
+        }
         ConfigEditorCore::ConfigDocument baselineDoc;
         baselineDoc.LoadBytes(win.document_->path, win.document_->loadedBytes);
         if (!baselineDoc.lines.empty() && baselineDoc.lines[0].size() >= 3 &&
@@ -4887,6 +4903,7 @@ void VpvConfigEditorAccess::SelectDialogPage(QDialog& dialog, const QString& nam
 void VpvConfigEditorAccess::OnEditorClosing(ConfigEditorWindow& win)
 {
     pendingHostRenamesRegistry().erase(&win);
+    hostSaveInProgressSet().erase(&win);
     if (auto* state = VpvEditorInternal::FindState(win))
     {
         if (state->vpvDialog)
@@ -5103,6 +5120,7 @@ bool VpvConfigEditorAccess::ConfirmOverwriteHostConfigIfChanged(
     // F48 (GRANT-F48-OVERWRITE): never early-return true in testMode_.
     // Always detect external edits (including creation after load) and resolve via
     // injectable prompt callback (or QMessageBox when interactive; safe Cancel default otherwise).
+    hostSaveInProgressSet().erase(&win);
     if (win.remoteClient_ || win.noTarget_ || doc.remoteSource || doc.path.empty())
         return true;
 
@@ -5134,7 +5152,10 @@ bool VpvConfigEditorAccess::ConfirmOverwriteHostConfigIfChanged(
                 std::memcmp(current.constData(), doc.loadedBytes.data(), doc.loadedBytes.size()) != 0;
     }
     if (!changed)
+    {
+        hostSaveInProgressSet().insert(&win);
         return true;
+    }
 
     HostOverwriteChoice choice = HostOverwriteChoice::Cancel;
     if (auto& hook = hostOverwritePromptHook())
@@ -5209,5 +5230,6 @@ bool VpvConfigEditorAccess::ConfirmOverwriteHostConfigIfChanged(
             return false;
         }
     }
+    hostSaveInProgressSet().insert(&win);
     return true;
 }
