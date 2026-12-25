@@ -112,10 +112,10 @@ namespace CameraLink
 			return false;
 		if (pic.left < -1.0 || pic.top < -1.0 || pic.right > rasterW + 1.0 || pic.bottom > rasterH + 1.0)
 			return false;
-		const double clampedL = (std::max)(0.0, pic.left);
-		const double clampedT = (std::max)(0.0, pic.top);
-		const double clampedR = (std::min)(rasterW, pic.right);
-		const double clampedB = (std::min)(rasterH, pic.bottom);
+		const double clampedL = (std::max)(0.0, static_cast<double>(pic.left));
+		const double clampedT = (std::max)(0.0, static_cast<double>(pic.top));
+		const double clampedR = (std::min)(rasterW, static_cast<double>(pic.right));
+		const double clampedB = (std::min)(rasterH, static_cast<double>(pic.bottom));
 		const int gx0 = static_cast<int>(std::ceil(clampedL * static_cast<double>(a.gridW) / rasterW));
 		const int gy0 = static_cast<int>(std::ceil(clampedT * static_cast<double>(a.gridH) / rasterH));
 		const int gx1 = static_cast<int>(std::floor(clampedR * static_cast<double>(a.gridW) / rasterW));
