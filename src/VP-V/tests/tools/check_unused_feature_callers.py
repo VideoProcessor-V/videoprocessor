@@ -22,7 +22,8 @@ Allowlist policy (Claude Fix Answers 1, Q2b):
   - Pure stdlib, zero git CLI calls.
 
 Usage:
-  python -I -B check_unused_feature_callers.py --check [--root PATH] [--allowlist FILE] [--no-allowlist] [--json]
+  python -I -B check_unused_feature_callers.py --check [--root PATH] [--allowlist FILE] [--no-allowlist] [--unreachable-baseline FILE] [--no-unreachable-baseline] [--json]
+  python -I -B check_unused_feature_callers.py --write-unreachable-baseline [--root PATH] [--unreachable-baseline FILE] [--base-commit SHA]
   python -I -B check_unused_feature_callers.py --selftest
 """
 import argparse
@@ -37,6 +38,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_ROOT = os.path.abspath(os.path.join(HERE, "..", "..", "..", ".."))
 DEFAULT_ALLOWLIST = os.path.join(HERE, "caller-gate-allowlist.json")
+DEFAULT_UNREACHABLE_BASELINE = os.path.join(HERE, "unreachable-baseline.json")
 
 SRC_EXTS = (".h", ".hpp", ".cpp", ".inl", ".inc", ".c")
 
@@ -177,6 +179,16 @@ TRACKED_ENTRY_POINTS = [
     {"symbol": "BuildCommandLineHelp", "name": "BuildCommandLineHelp", "def_files": ("VpvAppBootstrap.cpp",)},
     {"symbol": "ApplyStartupActivePictureLookahead", "name": "ApplyStartupActivePictureLookahead", "def_files": ("VpvAmbientIntent.cpp", "VpvGuiController.h")},
     {"symbol": "LogLldvDecisionAndRecordNote", "name": "LogLldvDecisionAndRecordNote", "def_files": ("VpvGuiController.h", "VpvHdrInference.cpp")},
+
+    # --- Pruning list Group B9-B14 (AUDIT-BATCH-1-PROD S6) ---
+    {"symbol": "WaitForShutdownWorkers", "name": "WaitForShutdownWorkers", "def_files": ("VpvShutdownAndRetry.cpp", "VpvGuiController.h")},
+    {"symbol": "ShutdownAttachedPlugins", "name": "ShutdownAttachedPlugins", "def_files": ("VpvPluginGuard.cpp", "VpvPluginGuard.h")},
+    {"symbol": "MigrateRefreshKeys", "name": "MigrateRefreshKeys", "def_files": ("Migrations.cpp", "VpvConfigEditorAccess.h"), "owner": "VpvConfigEditorAccess"},
+    {"symbol": "AddLiveToggle", "name": "AddLiveToggle", "def_files": ("VpvProfileLiveToggle.cpp", "VpvConfigEditorAccess.h"), "owner": "VpvConfigEditorAccess"},
+    {"symbol": "ResolveTargetShaderKeyWithSource", "name": "ResolveTargetShaderKeyWithSource", "def_files": ("TargetShaderPolicy.cpp", "TargetShaderPolicy.h")},
+    {"symbol": "OutputStampEnabled", "name": "OutputStampEnabled", "def_files": ("FrameStampShader.h",)},
+    {"symbol": "BuildShaderText", "name": "BuildShaderText", "def_files": ("FrameStampShader.h",)},
+    {"symbol": "AbandonGpuResources", "name": "AbandonGpuResources", "def_files": ("FastObjectHostConnection.cpp", "FastObjectHostConnection.h"), "owner": "FastObjectHostConnection"},
 ]
 
 
@@ -561,10 +573,68 @@ def build_reachability(root):
 
     return {
         "reachable_funcs": reachable_funcs,
+        "reachable_idx": reachable_idx,
         "all_funcs": all_funcs,
         "host_tokens": host_tokens,
         "host_qual_calls": host_qual_calls,
     }
+
+
+def _func_key(fn):
+    qual = fn.get("qual") or ""
+    if qual:
+        return f"{fn['file']}::{qual}::{fn['name']}"
+    return f"{fn['file']}::{fn['name']}"
+
+
+def collect_unreachable_keys(reach):
+    """Return sorted unique canonical keys for every unreachable parsed VP-V function."""
+    ridx = reach["reachable_idx"]
+    return sorted({_func_key(fn) for i, fn in enumerate(reach["all_funcs"]) if i not in ridx})
+
+
+def load_unreachable_baseline(path):
+    """Load and validate whole-set unreachable VP-V function baseline JSON."""
+    if not path:
+        return None, []
+    if not os.path.isfile(path):
+        return None, [f"ERROR: unreachable baseline not found: {path}"]
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, [f"ERROR: failed to read unreachable baseline {path}: {exc}"]
+    if not isinstance(doc, dict) or doc.get("schema") != 1:
+        return None, [f"ERROR: unreachable baseline schema must be 1: {path}"]
+    items = doc.get("unreachable")
+    if not isinstance(items, list) or not all(isinstance(x, str) and x.strip() for x in items):
+        return None, [f"ERROR: unreachable baseline 'unreachable' must be a list of non-empty strings: {path}"]
+    return set(items), []
+
+
+def write_unreachable_baseline(root, out_path, base_commit="96ab32773"):
+    """Compute and write the whole-set unreachable VP-V function baseline JSON."""
+    reach = build_reachability(root)
+    keys = collect_unreachable_keys(reach)
+    doc = {
+        "schema": 1,
+        "base_commit": base_commit,
+        "policy": (
+            "Whole-set unreachable VP-V function baseline (AUDIT-BATCH-1-PROD S7 / "
+            "AUDIT-BATCH-1-TESTS Item 9). Any NEW uncalled VP-V function added after "
+            "this baseline FAILS --check. Entries may shrink as functions are wired or "
+            "removed; regenerate only via --write-unreachable-baseline with review."
+        ),
+        "total_parsed_vpv_funcs": len(reach["all_funcs"]),
+        "total_reachable_vpv_funcs": len(reach["reachable_idx"]),
+        "count": len(keys),
+        "unreachable": keys,
+    }
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(doc, fh, indent=2)
+        fh.write("\n")
+    return doc
 
 
 def _is_entry_called_by_reachable(entry, reach):
@@ -632,7 +702,7 @@ def load_allowlist(path):
     return allowed, errors
 
 
-def check_callers(root, tracked=None, allowlist=None):
+def check_callers(root, tracked=None, allowlist=None, unreachable_baseline=None):
     tracked = tracked if tracked is not None else TRACKED_ENTRY_POINTS
     allowlist = allowlist or {}
     reach = build_reachability(root)
@@ -659,16 +729,28 @@ def check_callers(root, tracked=None, allowlist=None):
         if sym not in tracked_syms:
             stale_allowlist.append(sym)
 
-    ok = (len(unwired) == 0) and (len(stale_allowlist) == 0)
+    current_unreachable = collect_unreachable_keys(reach)
+    new_unreachable = []
+    resolved_unreachable = []
+    if unreachable_baseline is not None:
+        current_set = set(current_unreachable)
+        new_unreachable = sorted(current_set - unreachable_baseline)
+        resolved_unreachable = sorted(unreachable_baseline - current_set)
+
+    ok = (len(unwired) == 0) and (len(stale_allowlist) == 0) and (len(new_unreachable) == 0)
     return {
         "ok": ok,
         "unwired": unwired,
         "allowlisted": allowlisted,
         "stale_allowlist": sorted(set(stale_allowlist)),
+        "new_unreachable": new_unreachable,
+        "resolved_unreachable": resolved_unreachable,
+        "unreachable_count": len(current_unreachable),
+        "unreachable_baseline_checked": unreachable_baseline is not None,
         "wired": wired,
         "total_tracked": len(tracked),
         "total_parsed_vpv_funcs": len(reach["all_funcs"]),
-        "total_reachable_vpv_funcs": len(reach["reachable_funcs"]) - 1,
+        "total_reachable_vpv_funcs": len(reach["reachable_idx"]),
     }
 
 
@@ -747,7 +829,27 @@ def run_selftest():
         res = check_callers(tmp, tracked, {})
         assert res["ok"] and not res["unwired"] and not res["stale_allowlist"], res
 
-        print("SELFTEST OK: 8/8 suites passed (dead-to-dead, owner collision, test-only, tool-dir, comment, allowlist, F20 policy, stale-entry red, transitive green)")
+        # 9. Whole-set unreachable baseline: write baseline, verify GREEN on unchanged tree
+        base_path = os.path.join(tmp, "unreachable-baseline.json")
+        doc = write_unreachable_baseline(tmp, base_path, base_commit="selftest")
+        assert doc["count"] == 0, doc
+        baseline, errs = load_unreachable_baseline(base_path)
+        assert not errs and baseline == set(), (errs, baseline)
+        res = check_callers(tmp, tracked, {}, unreachable_baseline=baseline)
+        assert res["ok"] and res["new_unreachable"] == [], res
+
+        # 10. Brand-new UNTRACKED uncalled VP-V function -> MUST FAIL --check!
+        _write(tmp, "src/VP-V/diag/NewFeature.cpp", "void BrandNewUncalledFeature() {}\n")
+        res = check_callers(tmp, tracked, {}, unreachable_baseline=baseline)
+        assert not res["ok"] and res["new_unreachable"] == ["src/VP-V/diag/NewFeature.cpp::BrandNewUncalledFeature"], res
+
+        # 11. Wire the new function from a player root -> GREEN again (and baseline shrink allowed)
+        _write(tmp, "src/VideoProcessor-GUI/Dlg.cpp",
+               "void OnTick() { MaybeAutoReport(); ObserverA a; a.ObserveFrame(); BrandNewUncalledFeature(); }\n")
+        res = check_callers(tmp, tracked, {}, unreachable_baseline={"src/VP-V/diag/NewFeature.cpp::BrandNewUncalledFeature"})
+        assert res["ok"] and res["new_unreachable"] == [] and res["resolved_unreachable"] == ["src/VP-V/diag/NewFeature.cpp::BrandNewUncalledFeature"], res
+
+        print("SELFTEST OK: 11/11 suites passed (dead-to-dead, owner collision, test-only, tool-dir, comment, allowlist, F20 policy, stale-entry red, transitive green, unreachable-baseline write/red/shrink)")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -757,15 +859,34 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Owner Test Rule 1: player-rooted unused-feature caller gate.")
     mode = ap.add_mutually_exclusive_group(required=False)
     mode.add_argument("--check", action="store_true", help="Check reachability from player roots (default).")
+    mode.add_argument("--write-unreachable-baseline", action="store_true",
+                      help="Generate whole-set unreachable VP-V function baseline JSON.")
     mode.add_argument("--selftest", action="store_true", help="Run built-in red-green self-test.")
     ap.add_argument("--root", default=DEFAULT_ROOT, help="Repository root path.")
     ap.add_argument("--allowlist", default=DEFAULT_ALLOWLIST, help="JSON allowlist path.")
     ap.add_argument("--no-allowlist", action="store_true", help="Ignore allowlist to report full raw unwired baseline.")
+    ap.add_argument("--unreachable-baseline", default=DEFAULT_UNREACHABLE_BASELINE,
+                    help="JSON whole-set unreachable VP-V function baseline path.")
+    ap.add_argument("--no-unreachable-baseline", action="store_true",
+                    help="Skip whole-set unreachable VP-V function baseline check.")
+    ap.add_argument("--base-commit", default="96ab32773",
+                    help="Commit label recorded when writing unreachable baseline JSON.")
     ap.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = ap.parse_args(argv)
 
     if args.selftest:
         return run_selftest()
+
+    if args.write_unreachable_baseline:
+        doc = write_unreachable_baseline(
+            os.path.abspath(args.root),
+            os.path.abspath(args.unreachable_baseline),
+            base_commit=args.base_commit,
+        )
+        print(f"unreachable baseline written: {doc['count']} unique unreachable VP-V funcs "
+              f"(parsed {doc['total_parsed_vpv_funcs']}, reachable {doc['total_reachable_vpv_funcs']}) "
+              f"-> {args.unreachable_baseline}")
+        return 0
 
     if args.no_allowlist:
         allowed, errs = {}, []
@@ -776,7 +897,16 @@ def main(argv=None):
                 print("  FAIL: " + e, file=sys.stderr)
             return 1
 
-    res = check_callers(os.path.abspath(args.root), allowlist=allowed)
+    if args.no_unreachable_baseline:
+        baseline = None
+    else:
+        baseline, b_errs = load_unreachable_baseline(args.unreachable_baseline)
+        if b_errs:
+            for e in b_errs:
+                print("  FAIL: " + e, file=sys.stderr)
+            return 1
+
+    res = check_callers(os.path.abspath(args.root), allowlist=allowed, unreachable_baseline=baseline)
     if args.json:
         print(json.dumps(res, indent=2))
     else:
@@ -784,10 +914,17 @@ def main(argv=None):
             print(f"  FAIL (no player-rooted caller): {sym}")
         for sym in res["stale_allowlist"]:
             print(f"  FAIL (stale allowlist entry - now wired or unknown): {sym}")
+        for key in res["new_unreachable"]:
+            print(f"  FAIL (new unreachable VP-V function not in baseline): {key}")
         status = "OK" if res["ok"] else "FAIL"
+        ub_summary = ""
+        if res["unreachable_baseline_checked"]:
+            ub_summary = (f", unreachable {res['unreachable_count']} "
+                          f"(+{len(res['new_unreachable'])} new, -{len(res['resolved_unreachable'])} resolved)")
         print(f"caller gate: {len(res['unwired'])} unwired, {len(res['allowlisted'])} allowlisted, "
               f"{len(res['wired'])} wired, {len(res['stale_allowlist'])} stale "
-              f"(parsed {res['total_parsed_vpv_funcs']} VP-V funcs, {res['total_reachable_vpv_funcs']} reachable); {status}")
+              f"(parsed {res['total_parsed_vpv_funcs']} VP-V funcs, {res['total_reachable_vpv_funcs']} reachable"
+              f"{ub_summary}); {status}")
     return 0 if res["ok"] else 1
 
 

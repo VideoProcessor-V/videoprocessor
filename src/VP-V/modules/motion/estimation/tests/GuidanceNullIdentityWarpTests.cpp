@@ -333,10 +333,10 @@ namespace VideoProcessorTest
 				UploadDejudderFrame(gpu, faFlat, af);
 				UploadDejudderFrame(gpu, fbFlat, bf);
 
-				auto countTrustedFlatBarBlocks = [&](bool usePictureArea, bool explicitRect, const wchar_t* label, int& barBlocksOut) -> int
+				auto countTrustedFlatBarBlocks = [&](bool usePictureArea, bool explicitRect, bool estStillZero, const wchar_t* label, int& barBlocksOut) -> int
 				{
 					Dejudder::Settings s = DejudderTestSettings();
-					s.estStillZero = true;
+					s.estStillZero = estStillZero;
 					s.pictureArea = usePictureArea;
 					s.globalPrior = true;
 					s.objectStrength = 0.5f;
@@ -365,20 +365,22 @@ namespace VideoProcessorTest
 					return barTrusted;
 				};
 
-				int explicitBlocks = 0, autoBlocks = 0, negBlocks = 0;
-				const int explicitTrusted = countTrustedFlatBarBlocks(true, true, L"flat bars: explicit SetPictureArea", explicitBlocks);
+				int explicitBlocks = 0, autoBlocks = 0, onBlocks = 0, offBlocks = 0;
+				const int explicitTrusted = countTrustedFlatBarBlocks(true, true, true, L"flat bars: explicit SetPictureArea", explicitBlocks);
 				Assert::AreEqual(0, explicitTrusted,
 					L"flat bars: explicit SetPictureArea: flat black bar block was marked trusted by StillZero");
-				const int autoTrusted = countTrustedFlatBarBlocks(true, false, L"flat bars: auto-detected pictureArea", autoBlocks);
+				const int autoTrusted = countTrustedFlatBarBlocks(true, false, true, L"flat bars: auto-detected pictureArea", autoBlocks);
 				Assert::AreEqual(0, autoTrusted,
 					L"flat bars: auto-detected pictureArea: flat black bar block was marked trusted by StillZero");
-				const int negTrusted = countTrustedFlatBarBlocks(false, false, L"flat bars: unguarded negative control (pictureArea=false)", negBlocks);
-				Assert::IsTrue(negTrusted > 0,
-					L"negative control: unguarded pictureArea=false must allow StillZero to mark flat black bar blocks trusted");
+				const int unguardedStillZeroOn = countTrustedFlatBarBlocks(false, false, true, L"flat bars: unguarded (pictureArea=false, estStillZero=true)", onBlocks);
+				const int unguardedStillZeroOff = countTrustedFlatBarBlocks(false, false, false, L"flat bars: unguarded (pictureArea=false, estStillZero=false)", offBlocks);
 				Logger::WriteMessage((std::string("[G1-FLAT-BARS] explicit=") + std::to_string(explicitTrusted) +
 					"/" + std::to_string(explicitBlocks) + " auto=" + std::to_string(autoTrusted) +
-					"/" + std::to_string(autoBlocks) + " unguarded=" + std::to_string(negTrusted) +
-					"/" + std::to_string(negBlocks) + "\n").c_str());
+					"/" + std::to_string(autoBlocks) + " unguarded_stillZeroOn=" + std::to_string(unguardedStillZeroOn) +
+					"/" + std::to_string(onBlocks) + " unguarded_stillZeroOff=" + std::to_string(unguardedStillZeroOff) +
+					"/" + std::to_string(offBlocks) + "\n").c_str());
+				Assert::AreEqual(0, unguardedStillZeroOn,
+					L"G1 ordered assertion (expected red pending Claude ruling): flat bars should not be trusted even without picture-area guard");
 			}
 			AssertCleanLibplaceboLog(log, "StillZeroAndCameraOutIgnoreLetterboxBarsOutsidePictureRect");
 		}

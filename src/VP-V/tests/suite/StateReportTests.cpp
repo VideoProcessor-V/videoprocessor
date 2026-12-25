@@ -435,6 +435,25 @@ namespace VideoProcessorTest
 				Redact("C:\\Windows\\System32\\nvapi64.dll").c_str());
 		}
 
+		// S5 / F75: dotted filenames with spaces must redact through the LAST extension
+		// instead of truncating at an internal dot like ".IV".
+		TEST_METHOD(Batch1b_S5_RedactPathUsesLastExtensionForDottedFilenames)
+		{
+			const std::string bare = Redact("C:\\Films\\Ep.IV A New Hope.mkv");
+			Assert::AreEqual("<path>", bare.c_str(), Widen(bare).c_str());
+			Assert::IsFalse(Contains(bare, "Ep.IV"), Widen(bare).c_str());
+			Assert::IsFalse(Contains(bare, "A New Hope"), Widen(bare).c_str());
+			Assert::IsFalse(Contains(bare, ".mkv"), Widen(bare).c_str());
+
+			const std::string inProse = Redact("opened C:\\Films\\Ep.IV A New Hope.mkv cleanly");
+			Assert::AreEqual("opened <path> cleanly", inProse.c_str(), Widen(inProse).c_str());
+			Assert::IsFalse(Contains(inProse, "A New Hope"), Widen(inProse).c_str());
+
+			// Negative control: ordinary dotted prose without a path is preserved verbatim.
+			const char* const prose = "refresh 23.976 Hz and build 1.4.02 ready";
+			Assert::AreEqual(prose, Redact(prose).c_str());
+		}
+
 		TEST_METHOD(RedactionRemovesSecretValues)
 		{
 			const char* const lines[] = { "password: hunter2", "api_key = abc123", "api_key\t=\ttabsecret",

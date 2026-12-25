@@ -4904,17 +4904,6 @@ fp live=g3 restart=g3
 + deband=0
 + sigmoid=0
 + placementConfigurationContract=S7:generalK25:persist_profile_selection5:falseES18:vprenderer.defaultK17:contrast_recovery3:0.3K17:fixed_crop_aspect11:zzz_invalidK14:peak_detection12:high_qualityES26:vprenderer.scaling.defaultK15:deband_strength7:defaultK17:display_bit_depth6:outputK9:dithering10:blue_noiseK10:downscaler7:hermiteK7:sigmoid2:onK8:upscaler16:ewa_lanczossharpE
-### frame_analysis_store=on
-fp live=g611 restart=g230
-+ profileValues=vprenderer.default{frame_analysis_store=on;}vprenderer.default{frame_analysis_store=on;}
-+ frameAnalysisStore=1
-### frame_analysis_store=off
-fp live=g612 restart=g0
-+ profileValues=vprenderer.default{frame_analysis_store=off;}vprenderer.default{frame_analysis_store=off;}
-### frame_analysis_store=zzz_invalid
-fp live=g613 restart=g231
-+ profileValues=vprenderer.default{frame_analysis_store=zzz_invalid;}vprenderer.default{frame_analysis_store=zzz_invalid;}
-+ pipelineSettingsProblems=frame_analysis_store 'zzz_invalid' (on|off); 
 ### gamut_mapping=auto
 fp live=g0 restart=g0
 + placementConfigurationContract=S7:generalK25:persist_profile_selection5:falseES18:vprenderer.defaultK17:contrast_recovery3:0.3K13:gamut_mapping4:autoK14:peak_detection12:high_qualityES26:vprenderer.scaling.defaultK15:deband_strength7:defaultK17:display_bit_depth6:outputK9:dithering10:blue_noiseK10:downscaler7:hermiteK7:sigmoid2:onK8:upscaler16:ewa_lanczossharpE

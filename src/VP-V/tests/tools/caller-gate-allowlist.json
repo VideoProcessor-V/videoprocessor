@@ -1,343 +1,385 @@
 {
   "schema": 1,
-  "base_commit": "3891ced8c",
-  "policy": "Honest full unwired baseline on 3891ced8c (Claude Fix Answers 1 Q2b). List may only shrink. Stale entries FAIL. Never add owner_decision for lost connections (F20/F44). New entries require Claude approval.",
+  "base_commit": "96ab32773",
+  "policy": "Honest unwired baseline on 96ab32773 (Claude Fix Answers 1 Q2b; Master Work Order Rev 5 batch names; AUDIT-BATCH-1-PROD S6; AUDIT-BATCH-1-TESTS Item 9). List may only shrink. Stale entries FAIL. Never add owner_decision for lost connections (F20/F44). New entries require Claude approval.",
   "entries": [
     {
       "symbol": "LookaheadObserver::BeginWalk",
       "f_number": "F20",
-      "reason": "Lost connection (R1 L1): LED look-ahead walk observer has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (R1 L1): LED look-ahead walk observer has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "LookaheadObserver::ObserveFrame",
       "f_number": "F20",
-      "reason": "Lost connection (R1 L1): LED look-ahead walk observer has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (R1 L1): LED look-ahead walk observer has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "LookaheadObserver::WantsFrame",
       "f_number": "F20",
-      "reason": "Lost connection (R1 L1): LED look-ahead walk observer has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (R1 L1): LED look-ahead walk observer has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "SetLookaheadDepth",
       "f_number": "F20",
-      "reason": "Lost connection (R1 L1): LED look-ahead depth setter has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (R1 L1): LED look-ahead depth setter has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "SubmitPrediction",
       "f_number": "F20",
-      "reason": "Lost connection (R1 L1): LED look-ahead prediction submission has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (R1 L1): LED look-ahead prediction submission has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "PredictionFor",
       "f_number": "F20",
-      "reason": "Lost connection (R1 L1): LED look-ahead prediction lookup has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (R1 L1): LED look-ahead prediction lookup has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "ResetLookahead",
       "f_number": "F20",
-      "reason": "Lost connection (R1 L1): LED look-ahead reset has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (R1 L1): LED look-ahead reset has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "WantedLookaheadFrames",
       "f_number": "F20",
-      "reason": "Lost connection (R1 L1): LED look-ahead frame count query has no player-rooted walk caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (R1 L1): LED look-ahead frame count query has no player-rooted walk caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "ReadP11Blocks",
       "f_number": "F20",
-      "reason": "Lost connection (R1 L1): LED look-ahead P11 block reader has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (R1 L1): LED look-ahead P11 block reader has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "MeasureRawFrame",
       "f_number": "F20",
-      "reason": "Lost connection (R1 L1): LED look-ahead raw frame measurement has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (R1 L1): LED look-ahead raw frame measurement has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "MeasureFromP11Blocks",
       "f_number": "F20",
-      "reason": "Lost connection (R1 L1): LED look-ahead P11 measurement has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (R1 L1): LED look-ahead P11 measurement has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "FullCoveragePeak",
       "f_number": "F20",
-      "reason": "Lost connection (R1 L1): LED look-ahead peak helper has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (R1 L1): LED look-ahead peak helper has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "SelectWalk",
       "f_number": "F20",
-      "reason": "Lost connection (R1 L1): queue look-ahead walk selector has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (R1 L1): queue look-ahead walk selector has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "SelectLookaheadWalk",
       "f_number": "F20",
-      "reason": "Lost connection (R1 L1): queue look-ahead walk selector has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (R1 L1): queue look-ahead walk selector has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "ContentIntentObserver::ObserveFrame",
       "f_number": "A-led-law-H1",
-      "reason": "Lost connection: content intent observer has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (B2, same walk as F20): content intent observer has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "ContentIntentObserver::BeginWalk",
       "f_number": "A-led-law-H1",
-      "reason": "Lost connection: content intent observer has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (B2, same walk as F20): content intent observer has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "ContentIntentObserver::SetFrameContext",
       "f_number": "A-led-law-H1",
-      "reason": "Lost connection: content intent observer has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (B2, same walk as F20): content intent observer has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "ContentIntentObserver::WantsFrame",
       "f_number": "A-led-law-H1",
-      "reason": "Lost connection: content intent observer has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (B2, same walk as F20): content intent observer has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "IntentInterpreterObserver::ObserveFrame",
       "f_number": "A-led-law-H1",
-      "reason": "Lost connection: shot intent interpreter observer has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (B2, same walk as F20): shot intent interpreter observer has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "IntentInterpreterObserver::BeginWalk",
       "f_number": "A-led-law-H1",
-      "reason": "Lost connection: shot intent interpreter observer has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (B2, same walk as F20): shot intent interpreter observer has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "IntentInterpreterObserver::SetFrameContext",
       "f_number": "A-led-law-H1",
-      "reason": "Lost connection: shot intent interpreter observer has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (B2, same walk as F20): shot intent interpreter observer has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "IntentInterpreterObserver::WantsFrame",
       "f_number": "A-led-law-H1",
-      "reason": "Lost connection: shot intent interpreter observer has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P13)"
+      "reason": "Lost connection (B2, same walk as F20): shot intent interpreter observer has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 5"
     },
     {
       "symbol": "FillDialogCtrlIRows",
       "f_number": "F3",
-      "reason": "Lost connection (R1 L4): VP-V Ctrl+I dialog rows builder is unwired on 3891ced8c",
-      "target_batch": "Batch 1"
+      "reason": "Unwired Ctrl+I adapter helper (Batch 1 fixed F3 via Way A; reconcile remaining F3 key-override/room-light/content/refused-settings items or confirm prune with Owner approval)",
+      "target_batch": "Batch 2A"
     },
     {
       "symbol": "FillCtrlIRows",
       "f_number": "F3",
-      "reason": "Lost connection (R1 L4): VP-V Ctrl+I status adapter rows builder is unwired on 3891ced8c",
-      "target_batch": "Batch 1"
+      "reason": "Unwired Ctrl+I status adapter helper (Batch 1 fixed F3 via Way A; reconcile remaining F3 items or confirm prune with Owner approval)",
+      "target_batch": "Batch 2A"
     },
     {
       "symbol": "BuildCtrlIRows",
       "f_number": "F3",
-      "reason": "Lost connection (R1 L4): called only from unreachable StatusExtension::CtrlIRows on 3891ced8c",
-      "target_batch": "Batch 1"
+      "reason": "Called only from unreachable StatusExtension::CtrlIRows (Batch 1 fixed F3 via Way A; reconcile remaining F3 items or confirm prune with Owner approval)",
+      "target_batch": "Batch 2A"
     },
     {
       "symbol": "StatusExtension::CtrlIRows",
       "f_number": "F3",
-      "reason": "Lost connection (R1 L4): VP-V Ctrl+I status extension method has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 1"
+      "reason": "Unwired Ctrl+I status extension method (Batch 1 fixed F3 via Way A; reconcile remaining F3 items or confirm prune with Owner approval)",
+      "target_batch": "Batch 2A"
     },
     {
       "symbol": "PopulateQueueTargetStats",
       "f_number": "F3",
-      "reason": "Lost connection (R1 L4): queue target Ctrl+I stats populator has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 1"
+      "reason": "Unwired queue target Ctrl+I stats populator (Batch 1 fixed F3 via Way A; reconcile remaining F3 items or confirm prune with Owner approval)",
+      "target_batch": "Batch 2A"
     },
     {
       "symbol": "AmbientLine",
       "f_number": "F3",
-      "reason": "Lost connection (R1 L4): ambient Ctrl+I status line builder has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 1"
+      "reason": "Unwired ambient/room-light Ctrl+I status line builder (Batch 1 fixed F3 via Way A; room-light line still missing per AUDIT-BATCH-1-PROD)",
+      "target_batch": "Batch 2A"
     },
     {
       "symbol": "AmbientOverlayLine",
       "f_number": "F3",
-      "reason": "Lost connection (R1 L4): ambient overlay Ctrl+I line builder has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 1"
+      "reason": "Unwired ambient/room-light overlay Ctrl+I line builder (Batch 1 fixed F3 via Way A; room-light line still missing per AUDIT-BATCH-1-PROD)",
+      "target_batch": "Batch 2A"
     },
     {
       "symbol": "DialogExtension::StatsRows",
       "f_number": "F3",
-      "reason": "Lost connection (R1 L4): DialogExtension stats rows hook has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 1"
+      "reason": "Unwired DialogExtension stats rows hook (Batch 1 fixed F3 via Way A; reconcile remaining F3 items or confirm prune with Owner approval)",
+      "target_batch": "Batch 2A"
     },
     {
       "symbol": "RendererExtension::WithStatusLines",
       "f_number": "F3",
-      "reason": "Lost connection (R1 L4): RendererExtension status-lines wrapper has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 1"
+      "reason": "Unwired RendererExtension status-lines wrapper (Batch 1 fixed F3 via Way A; reconcile remaining F3 items or confirm prune with Owner approval)",
+      "target_batch": "Batch 2A"
     },
     {
       "symbol": "DialogExtension::OnRendererFailure",
       "f_number": "F5",
-      "reason": "Lost connection (R1 L6): DialogExtension failure hook is test-called only on 3891ced8c",
-      "target_batch": "Batch 1"
+      "reason": "Unused duplicate failure seam on 96ab32773 (HandleRendererFailureFullscreen is wired in VpvGuiHost.cpp; reconcile or confirm prune with Owner approval)",
+      "target_batch": "Batch 2A"
     },
     {
       "symbol": "MaybeAutoReport",
       "f_number": "F110",
-      "reason": "Lost connection (R1 L10): automatic problem report trigger has no caller on 3891ced8c",
-      "target_batch": "Batch 2 (P4)"
+      "reason": "Lost connection (R1 L10): automatic problem report trigger has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 2A"
     },
     {
       "symbol": "AllowAutomatic",
       "f_number": "F110",
-      "reason": "Lost connection (R1 L10): dead-to-dead chain called only from unreachable MaybeAutoReport on 3891ced8c",
-      "target_batch": "Batch 2 (P4)"
-    },
-    {
-      "symbol": "RecordCadenceRepeat",
-      "f_number": "F61",
-      "reason": "Lost connection (R1 L9): problem-report cadence repeat recorder has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 1"
+      "reason": "Lost connection (R1 L10): dead-to-dead chain called only from unreachable MaybeAutoReport on 96ab32773",
+      "target_batch": "Batch 2A"
     },
     {
       "symbol": "RecordCaptureRejectedFrame",
       "f_number": "F61",
-      "reason": "Lost connection (R1 L9): rejected capture frame telemetry recorder has no caller on 3891ced8c",
-      "target_batch": "Batch 1"
+      "reason": "Bill-site blocked (VideoProcessorDlg.cpp in ce6710738, 1 of 7 DialogTelemetry sites: line 8250). Requires written grant before wiring.",
+      "target_batch": "The Move"
     },
     {
       "symbol": "RecordCaptureEvent",
       "f_number": "F61",
-      "reason": "Lost connection (R1 L9): capture event diagnostic recorder has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 1"
+      "reason": "Bill-site blocked (VideoProcessorDlg.cpp in ce6710738, 4 of 7 DialogTelemetry sites: lines 8041, 8057, 8164, 8332). Requires written grant before wiring.",
+      "target_batch": "The Move"
     },
     {
       "symbol": "RecordDecisionEvent",
       "f_number": "F61",
-      "reason": "Lost connection (R1 L9): decision event diagnostic recorder has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 1"
+      "reason": "Bill-site blocked (VideoProcessorDlg.cpp in ce6710738, 2 of 7 DialogTelemetry sites: lines 10185, 12128). Requires written grant before wiring.",
+      "target_batch": "The Move"
     },
     {
       "symbol": "SetQueueWindowBoard",
       "f_number": "F44",
-      "reason": "Lost connection (X-motion X16): spare-time motion estimate board setter has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P4)"
+      "reason": "Lost connection (X-motion X16): spare-time motion estimate board setter (design in Batch 2A; connect in Batch 4 after F103)",
+      "target_batch": "Batch 2A"
     },
     {
       "symbol": "NoteAheadField",
       "f_number": "F44",
-      "reason": "Lost connection (X-motion X16): spare-time motion estimate ahead-field feeder has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P4)"
+      "reason": "Lost connection (X-motion X16): spare-time motion estimate ahead-field feeder (design in Batch 2A; connect in Batch 4 after F103)",
+      "target_batch": "Batch 2A"
     },
     {
       "symbol": "SampleObjectWarp",
       "f_number": "X-camera-X8",
-      "reason": "Unwired fast-object overlay helper (T2 s3.2): no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P14)"
+      "reason": "Unwired fast-object overlay helper (T2 s3.2): no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 8"
     },
     {
       "symbol": "SampleObjectVector",
       "f_number": "X-camera-X8",
-      "reason": "Unwired fast-object overlay helper (T2 s3.2): no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P14)"
+      "reason": "Unwired fast-object overlay helper (T2 s3.2): no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 8"
     },
     {
       "symbol": "BuildTinyMoverRois",
       "f_number": "X-camera-X8",
-      "reason": "Unwired fast-object ROI builder (T2 s3.2): no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P14)"
+      "reason": "Unwired fast-object ROI builder (T2 s3.2): no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 8"
     },
     {
       "symbol": "MicroRoiDeblurHint",
       "f_number": "X-camera-X8",
-      "reason": "Unwired fast-object deblur hint (T2 s3.2): no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P14)"
+      "reason": "Unwired fast-object deblur hint (T2 s3.2): no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 8"
     },
     {
       "symbol": "TdSweptMaskSrvForFrame",
       "f_number": "X-camera-X8",
-      "reason": "Unwired fast-object TD swept mask hook (T2 s3.2): no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P14)"
+      "reason": "Unwired fast-object TD swept mask hook (T2 s3.2): no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 8"
     },
     {
       "symbol": "NoteRenderOnlyMs",
       "f_number": "R1-regulator",
-      "reason": "Never connected: skeleton render-only timing hook has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P6)"
+      "reason": "Never connected: skeleton render-only timing hook has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 4"
     },
     {
       "symbol": "SetRegulatorGate",
       "f_number": "R1-regulator",
-      "reason": "Never connected: skeleton regulator gate setter has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P6)"
+      "reason": "Never connected: skeleton regulator gate setter has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 4"
     },
     {
       "symbol": "SplitMixedConfigText",
       "f_number": "F7",
-      "reason": "Lost connection (A-config-core H2): old single-file config splitter has no player-rooted caller on 3891ced8c",
-      "target_batch": "Batch 2 (P2b)"
+      "reason": "Lost connection (A-config-core H2): old single-file config splitter has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 2A"
     },
     {
       "symbol": "SetSourceIdSafetyRules",
       "f_number": "F97",
-      "reason": "Unwired source-ID safety rules setter on 3891ced8c",
-      "target_batch": "LATER"
+      "reason": "Unwired source-ID safety rules setter on 96ab32773",
+      "target_batch": "Batch 3"
     },
     {
       "symbol": "SubmitLongPairPlanes",
-      "f_number": "dead, prune",
-      "reason": "Never connected long-pair planes submission on 3891ced8c; confirm prune or future wire",
-      "target_batch": "LATER"
+      "f_number": "Question",
+      "reason": "Never connected long-pair planes submission on 96ab32773; ask Owner/Claude before pruning (do NOT auto-prune)",
+      "target_batch": "Question: SubmitLongPairPlanes"
     },
     {
       "symbol": "DejudderCameraState::RunStages",
       "f_number": "A-camera-fit",
-      "reason": "Unwired camera de-judder stages (T2 s3.2): called only by unreachable RunFrame on 3891ced8c",
-      "target_batch": "Batch 2 (P14)"
+      "reason": "Unwired camera de-judder stages (T2 s3.2): called only by unreachable RunFrame on 96ab32773",
+      "target_batch": "Batch 8"
     },
     {
       "symbol": "ResolveUnsavedEdits",
       "f_number": "A-config-gui",
-      "reason": "Unwired unsaved-edits resolver in config editor (T2 s3.2): no caller on 3891ced8c",
-      "target_batch": "Batch 2 (P2b)"
+      "reason": "Unwired unsaved-edits resolver in config editor (F48, T2 s3.2): no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 2A"
     },
     {
       "symbol": "ApplyExtraCommandLineOption",
       "f_number": "dead, prune",
-      "reason": "Unwired CLI option handler in VpvAppBootstrap.cpp (T2 s3.2): no caller on 3891ced8c",
-      "target_batch": "LATER"
+      "reason": "Unwired CLI option handler in VpvAppBootstrap.cpp (PRUNING-LIST A4; prune only before The Move after B9/Owner approval)",
+      "target_batch": "The Move"
     },
     {
       "symbol": "BuildCommandLineHelp",
       "f_number": "dead, prune",
-      "reason": "Unwired CLI help builder in VpvAppBootstrap.cpp (T2 s3.2): no caller on 3891ced8c",
-      "target_batch": "LATER"
+      "reason": "Unwired CLI help builder in VpvAppBootstrap.cpp (PRUNING-LIST A4; prune only before The Move after B9/Owner approval)",
+      "target_batch": "The Move"
     },
     {
       "symbol": "ApplyStartupActivePictureLookahead",
-      "f_number": "dead, prune",
-      "reason": "Unwired startup active-picture look-ahead helper (T2 s3.2): no caller on 3891ced8c",
-      "target_batch": "LATER"
+      "f_number": "B16",
+      "reason": "Unresolved lost connection (PRUNING-LIST B16, AUDIT-BATCH-1-PROD S6): startup active-picture look-ahead helper — NOT dead/prune; reconnect or rule on evidence",
+      "target_batch": "Batch 2A"
     },
     {
       "symbol": "LogLldvDecisionAndRecordNote",
-      "f_number": "dead, prune",
-      "reason": "Unwired LLDV decision logging helper (T2 s3.2): no caller on 3891ced8c",
-      "target_batch": "LATER"
+      "f_number": "B16",
+      "reason": "Unresolved lost connection (PRUNING-LIST B16, AUDIT-BATCH-1-PROD S6): LLDV decision logging helper — NOT dead/prune; reconnect or rule on evidence",
+      "target_batch": "Batch 2A"
+    },
+    {
+      "symbol": "WaitForShutdownWorkers",
+      "f_number": "B9",
+      "reason": "Unresolved lost connection (PRUNING-LIST B9, AUDIT-BATCH-1-PROD S6): bounded shutdown worker waiter has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 2A"
+    },
+    {
+      "symbol": "ShutdownAttachedPlugins",
+      "f_number": "B9",
+      "reason": "Unresolved lost connection (PRUNING-LIST B9, AUDIT-BATCH-1-PROD S6): bounded plugin shutdown reachable only from unreachable WaitForShutdownWorkers on 96ab32773",
+      "target_batch": "Batch 2A"
+    },
+    {
+      "symbol": "MigrateRefreshKeys",
+      "f_number": "B10",
+      "reason": "Unresolved lost connection (PRUNING-LIST B10, AUDIT-BATCH-1-PROD S6): refresh-key config migration has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 2A"
+    },
+    {
+      "symbol": "AddLiveToggle",
+      "f_number": "B11",
+      "reason": "Unresolved lost connection (PRUNING-LIST B11, AUDIT-BATCH-1-PROD S6): live profile toggle in Config has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 2A"
+    },
+    {
+      "symbol": "ResolveTargetShaderKeyWithSource",
+      "f_number": "B12",
+      "reason": "Unresolved lost connection (PRUNING-LIST B12, AUDIT-BATCH-1-PROD S6): profile shader selection with source has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 2A"
+    },
+    {
+      "symbol": "OutputStampEnabled",
+      "f_number": "B13",
+      "reason": "Unresolved lost connection (PRUNING-LIST B13, AUDIT-BATCH-1-PROD S6): debug output stamp enable check (needed for Soak V3) has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 2A"
+    },
+    {
+      "symbol": "BuildShaderText",
+      "f_number": "B13",
+      "reason": "Unresolved lost connection (PRUNING-LIST B13, AUDIT-BATCH-1-PROD S6): debug output stamp shader builder (needed for Soak V3) has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 2A"
+    },
+    {
+      "symbol": "AbandonGpuResources",
+      "f_number": "B14",
+      "reason": "Unresolved lost connection (PRUNING-LIST B14, AUDIT-BATCH-1-PROD S6): fast-object GPU resource abandonment after device loss has no player-rooted caller on 96ab32773",
+      "target_batch": "Batch 2A"
     }
   ]
 }

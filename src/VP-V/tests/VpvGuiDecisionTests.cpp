@@ -21,7 +21,11 @@
 #include <VP-V/core/lib/SessionEndShutdown.h>
 #include <VP-V/gui/VpShortcuts.h>
 #include <VP-V/gui/VpStatusAdapter.h>
+#include <VP-V/gui/VpvShutdownAndRetry.h>
+#include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
+#include <VP-V/modules/input/queue_timing/QueueDefaults.h>
+#include <UnifiedProfileRuntime.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticHistory.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsReportRun.h>
 #include <VP-V/modules/control/diagnostics/RawCaptureRecorder.h>
@@ -670,20 +674,21 @@ namespace VpvGuiDecisionTestsNs
 			const std::string hostSrc = ReadRepoNormalized("src/VP-V/host/LvrHostSettingsAndPathway.cpp");
 			Assert::IsFalse(hostSrc.empty());
 			const std::string onLoaded = SliceFunction(hostSrc, "void VpvHostAccess::OnSettingsLoaded(", "\nvoid VpvHostAccess::");
-			const size_t sidecarPos = onLoaded.find("Vpv::SidecarConfig::LoadEffective(");
-			Assert::IsTrue(sidecarPos != std::string::npos, L"OnSettingsLoaded must call SidecarConfig::LoadEffective");
+			const size_t sidecarPos = onLoaded.find("LoadAndValidateSidecar(");
+			Assert::IsTrue(sidecarPos != std::string::npos, L"OnSettingsLoaded must call LoadAndValidateSidecar");
 			const std::string onLoadedSidecar = onLoaded.substr(sidecarPos);
 			Assert::IsTrue(onLoadedSidecar.find("ext.pipelineOriginalPathway = false;") != std::string::npos,
 				L"F6: OnSettingsLoaded must stay in VP-V on damaged vpv.cfg");
 			Assert::IsTrue(onLoadedSidecar.find("ext.pipelineOriginalPathway = true;") == std::string::npos,
 				L"F6: OnSettingsLoaded must never flip to Original on damaged vpv.cfg");
 			const std::string afterBuild = SliceFunction(hostSrc, "void VpvHostAccess::AfterBuild(", "\nvoid VpvHostAccess::");
-			Assert::IsTrue(afterBuild.find("buildOriginal = buildSidecarOk && OriginalPathwayForConfig(") != std::string::npos,
-				L"F6: AfterBuild must keep corrupt vpv.cfg in VP-V");
+			Assert::IsTrue(afterBuild.find("LoadAndValidateSidecar(") != std::string::npos &&
+				afterBuild.find("LoadLastAcceptedVpvConfigEntry(") != std::string::npos,
+				L"F6/M3: AfterBuild must validate sidecar and retain last accepted config or stay in VP-V");
 			const std::string onApply = SliceFunction(hostSrc, "void VpvHostAccess::OnApplyApplicationState(", "\nvoid VpvHostAccess::");
 			Assert::IsTrue(onApply.find("StoreLastAcceptedVpvConfig(") != std::string::npos,
 				L"F71: OnApplyApplicationState must snapshot last accepted vpv.cfg");
-			Assert::IsTrue(onApply.find("LoadLastAcceptedVpvConfig(") != std::string::npos,
+			Assert::IsTrue(onApply.find("LoadLastAcceptedVpvConfigEntry(") != std::string::npos,
 				L"F71: OnApplyApplicationState must reuse last accepted vpv.cfg when reload is rejected");
 			Assert::IsTrue(onApply.find("candidateVpv = s->publishedVpvSettings;") != std::string::npos,
 				L"F6/F71: rejected apply must keep last accepted publishedVpvSettings");
@@ -859,6 +864,353 @@ namespace VpvGuiDecisionTestsNs
 				publishBody.find("isKeyExplicit(\"use_frame_queue\")") != std::string::npos &&
 				publishBody.find("isKeyExplicit(\"queue_auto_reset\")") != std::string::npos,
 				L"F78: absent keys in vpv.cfg must never override Bill during live publish");
+		}
+
+		// M1 (F6) & S2: damaged vpv.cfg at start MUST stay in VP-V with standard delay budget
+		// (never Store(true) / drop to Original), and a retained low-latency ConfigFile MUST
+		// preserve lowLatencyPath == true instead of reverting to the standard queue.
+		TEST_METHOD(Batch1b_M1_S2_DamagedVpvAtStartStaysVpvWithStandardDelayAndPreservesLowLatency)
+		{
+			RunningPathwayScope rpScope;
+
+			const std::string billText = "[general]\nfullscreen: false\n";
+			const std::string damagedVpv = "[vpv]\nbroken_line_no_separator\n";
+			SettingsTestSupport::ScopedSplitConfigDir damagedPair("vpv_m1_damaged", billText, damagedVpv);
+
+			auto hostCfg = std::make_shared<ConfigFile>();
+			Assert::IsTrue(hostCfg->Load(damagedPair.hostPath, ConfigFile::ReadPolicy::Fresh));
+
+			// LatchFromConfigurationFile must NOT latch Original on damaged vpv.cfg.
+			Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+			Assert::IsFalse(Vpv::RunningPathway::LatchFromConfigurationFile(damagedPair.hostPath),
+				L"M1: LatchFromConfigurationFile must not pick Original on damaged vpv.cfg");
+			Assert::IsFalse(Vpv::RunningPathway::Original(),
+				L"M1: RunningPathway::Original() must stay false after damaged vpv.cfg latch");
+
+			UnifiedProfileRuntime::Snapshot snap;
+			snap.configuration = hostCfg;
+
+			// ForSnapshot with no retained config: stays in VP-V with standard 200-250 ms delay budget.
+			Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+			const Vpv::ProfileQueueAdvice::SnapshotAdvice damagedAdvice =
+				Vpv::ProfileQueueAdvice::ForSnapshot(snap);
+			Assert::IsFalse(damagedAdvice.originalPathway,
+				L"M1: ForSnapshot on damaged vpv.cfg must stay in VP-V (originalPathway == false)");
+			Assert::IsFalse(Vpv::RunningPathway::Original(),
+				L"M1: ForSnapshot on damaged vpv.cfg must never Store(true) into RunningPathway");
+			Assert::IsTrue(damagedAdvice.queue.hasTargetLatencyMs,
+				L"M1: damaged vpv.cfg must apply standard VP-V delay budget");
+			Assert::IsTrue(damagedAdvice.queue.latencyIsStandardDefault,
+				L"M1: damaged vpv.cfg delay budget must be marked as standard default");
+			Assert::AreEqual(Vpv::QueueDefaults::kStandardDelayMs, damagedAdvice.queue.targetLatencyMs,
+				L"M1: damaged vpv.cfg must restore standard delay budget (DelayBudget default)");
+			Assert::IsTrue(damagedAdvice.queue.targetLatencyMs >= 200 && damagedAdvice.queue.targetLatencyMs <= 250,
+				L"M1: standard delay budget must be in 200-250 ms range");
+
+			// BillQueueOnOriginal on damaged vpv.cfg must return false and stay in VP-V.
+			Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+			RendererProfileConfig::ResolvedQueue q;
+			Vpv::ProfileQueueAdvice::QueueExtras extras;
+			Assert::IsFalse(Vpv::ProfileQueueAdvice::BillQueueOnOriginal(hostCfg.get(), q, &extras),
+				L"M1: BillQueueOnOriginal must return false on damaged vpv.cfg");
+			Assert::IsFalse(Vpv::RunningPathway::Original(),
+				L"M1: BillQueueOnOriginal must not Store(true) on damaged vpv.cfg");
+
+			// S2: with a retained low-latency ConfigFile, damaged disk vpv.cfg preserves lowLatencyPath == true.
+			VpvTestSupport::ScopedTempFile llFile(VpvTestSupport::UniqueTempPath("vpv_s2_ll", ".cfg"));
+			{
+				std::ofstream out(llFile.path, std::ios::binary | std::ios::trunc);
+				Assert::IsTrue(out.is_open());
+				out << "[vpv]\npipeline_original_pathway: off\n[queue]\nlow_latency_path: on\n";
+			}
+			ConfigFile retainedLowLatency;
+			Assert::IsTrue(retainedLowLatency.Load(llFile.path, ConfigFile::ReadPolicy::Fresh));
+			const Vpv::ProfileQueueAdvice::SnapshotAdvice s2Advice =
+				Vpv::ProfileQueueAdvice::ForSnapshot(snap, nullptr, &retainedLowLatency, false);
+			Assert::IsFalse(s2Advice.originalPathway,
+				L"S2: retained low-latency VP-V config must stay in VP-V");
+			Assert::IsTrue(s2Advice.queue.hasLowLatencyPath && s2Advice.queue.lowLatencyPath,
+				L"S2: damaged disk vpv.cfg must preserve retained low_latency_path == true");
+			Assert::IsFalse(s2Advice.queue.latencyIsStandardDefault,
+				L"S2: retained low-latency profile must not revert to standard delay queue");
+
+			// Negative control: explicit pipeline_original_pathway: on selects Original and drops delay to 0.
+			SettingsTestSupport::ScopedSplitConfigDir origPair(
+				"vpv_m1_orig_neg", billText, "[vpv]\npipeline_original_pathway: on\n");
+			auto origHostCfg = std::make_shared<ConfigFile>();
+			Assert::IsTrue(origHostCfg->Load(origPair.hostPath, ConfigFile::ReadPolicy::Fresh));
+			UnifiedProfileRuntime::Snapshot origSnap;
+			origSnap.configuration = origHostCfg;
+			Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+			const Vpv::ProfileQueueAdvice::SnapshotAdvice origAdvice =
+				Vpv::ProfileQueueAdvice::ForSnapshot(origSnap);
+			Assert::IsTrue(origAdvice.originalPathway && Vpv::RunningPathway::Original(),
+				L"negative control: explicit pipeline_original_pathway: on must select Original");
+			Assert::AreEqual(0, origAdvice.queue.targetLatencyMs,
+				L"negative control: Original pathway must zero targetLatencyMs");
+			Assert::IsFalse(origAdvice.queue.lowLatencyPath,
+				L"negative control: Original pathway must clear lowLatencyPath");
+			Assert::IsTrue(Vpv::ProfileQueueAdvice::BillQueueOnOriginal(origHostCfg.get(), q, &extras),
+				L"negative control: BillQueueOnOriginal must return true on explicit Original");
+		}
+
+		// M2 (F71) & M3: unknown key passes runtime validation with a warning, bad value is refused
+		// before accepting/storing, and last accepted VP-V config survives repeated renderer loads/rebuilds
+		// on the same config path inside the real VideoProcessorVPRenderer.dll.
+		TEST_METHOD(Batch1b_M2_M3_BadValueRefusedUnknownKeyWarnsAndLastGoodSurvivesRendererRebuild)
+		{
+			auto loadTempCfg = [](const char* name, const char* body) {
+				VpvTestSupport::ScopedTempFile f(VpvTestSupport::UniqueTempPath(name, ".cfg"));
+				{
+					std::ofstream out(f.path, std::ios::binary | std::ios::trunc);
+					Assert::IsTrue(out.is_open());
+					out << body;
+				}
+				ConfigFile cfg;
+				Assert::IsTrue(cfg.Load(f.path, ConfigFile::ReadPolicy::Fresh));
+				return cfg;
+			};
+
+			// Direct runtime validator contract: unknown key passes with warning; bad value fails.
+			{
+				const ConfigFile unknownKeyCfg = loadTempCfg(
+					"m2_unknown", "[vpv]\nfuture_unknown_key_b1b: on\n");
+				std::string err;
+				std::vector<std::string> warnings;
+				Assert::IsTrue(
+					Vpv::SidecarConfig::ValidateVpvConfigForRuntime(unknownKeyCfg, err, warnings),
+					L"M2: unknown key must pass runtime validation (ignored with warning)");
+				Assert::IsTrue(err.empty(), L"M2: unknown key must not populate error");
+				Assert::IsFalse(warnings.empty(), L"M2: unknown key must emit a warning");
+			}
+			{
+				const ConfigFile badValueCfg = loadTempCfg(
+					"m2_badval", "[vpv]\ndither_need: totally_bad_value\n");
+				std::string err;
+				std::vector<std::string> warnings;
+				Assert::IsFalse(
+					Vpv::SidecarConfig::ValidateVpvConfigForRuntime(badValueCfg, err, warnings),
+					L"M2: bad value must be refused by runtime validation");
+				Assert::IsFalse(err.empty(), L"M2: bad value must populate error message");
+			}
+
+			// Real VideoProcessorVPRenderer.dll test on the SAME config path across repeated calls
+			// (each call builds fresh renderer staging state against the process-wide path-keyed store).
+			const std::string dllPath = SettingsTestSupport::ResolveBesideOrParent(
+				SettingsTestSupport::Here(), "vprenderer\\VideoProcessorVPRenderer.dll");
+			HMODULE dllMod = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+			Assert::IsNotNull(dllMod, L"LoadLibraryExA VideoProcessorVPRenderer.dll");
+			struct DllGuard { HMODULE m; ~DllGuard() { if (m) FreeLibrary(m); } } dllGuard{ dllMod };
+			using DumpExportFn = int(__cdecl*)(const char*, char*, int);
+			auto dumpFn = reinterpret_cast<DumpExportFn>(GetProcAddress(dllMod, "VideoProcessorLibplaceboSettingsDumpForTest"));
+			Assert::IsNotNull(dumpFn, L"VideoProcessorLibplaceboSettingsDumpForTest export must exist");
+
+			const std::string billText = "[general]\nfullscreen: false\n";
+			const std::string goodVpv =
+				"[vpv]\npipeline_original_pathway: off\noutput_segments_merged: on\ndither_need: auto\n";
+			const std::string badVpv =
+				"[vpv]\npipeline_original_pathway: on\noutput_segments_merged: off\ndither_need: bogus_bad_value\n";
+			const std::string validOrigVpv =
+				"[vpv]\npipeline_original_pathway: on\noutput_segments_merged: off\ndither_need: off\n";
+
+			SettingsTestSupport::ScopedSplitConfigDir pair("vpv_m2_m3_rebuild", billText, goodVpv);
+			auto evalSamePath = [&]() -> std::string {
+				std::vector<char> buf(1u << 20, '\0');
+				const int n = dumpFn(pair.hostPath.c_str(), buf.data(), static_cast<int>(buf.size()));
+				Assert::IsTrue(n > 0, L"VideoProcessorLibplaceboSettingsDumpForTest must succeed");
+				std::string dump(buf.data());
+				dump.erase(std::remove(dump.begin(), dump.end(), '\r'), dump.end());
+				return dump;
+			};
+			auto writeVpv = [&](const std::string& text) {
+				std::ofstream out(pair.vpvPath, std::ios::binary | std::ios::trunc);
+				Assert::IsTrue(out.is_open());
+				out << text;
+			};
+
+			// 1. Accept and store good VP-V config.
+			const std::string goodDump = evalSamePath();
+			Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(goodDump, "pipelineOriginalPathway"));
+			Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(goodDump, "outputSegmentsMerged"));
+			Assert::AreEqual(std::string("auto"), SettingsTestSupport::DescribeValue(goodDump, "ditherNeed"));
+			Assert::IsTrue(SettingsTestSupport::DescribeValue(goodDump, "pipelineSettingsProblems").empty());
+
+			// 2. Overwrite same path with bad value (and flipped pathway/merged): refused, last good retained, problem logged.
+			writeVpv(badVpv);
+			const std::string badDump1 = evalSamePath();
+			Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(badDump1, "pipelineOriginalPathway"),
+				L"M2/M3: bad-value vpv.cfg must stay in VP-V (never flip to Original)");
+			Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(badDump1, "outputSegmentsMerged"),
+				L"M2/M3: last accepted output_segments_merged=on must be retained when bad file is refused");
+			Assert::AreEqual(std::string("auto"), SettingsTestSupport::DescribeValue(badDump1, "ditherNeed"),
+				L"M2/M3: last accepted dither_need=auto must be retained when bad file is refused");
+			const std::string problems1 = SettingsTestSupport::DescribeValue(badDump1, "pipelineSettingsProblems");
+			Assert::IsFalse(problems1.empty(), L"M2: refused bad-value vpv.cfg must record pipelineSettingsProblems");
+			Assert::IsTrue(problems1.find("dither_need") != std::string::npos,
+				L"M2: pipelineSettingsProblems must identify offending key dither_need");
+
+			// 3. Second simulated renderer rebuild on same path still retains last accepted VP-V config.
+			const std::string badDump2 = evalSamePath();
+			Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(badDump2, "pipelineOriginalPathway"),
+				L"M3: last accepted VP-V pathway must survive repeated renderer rebuild");
+			Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(badDump2, "outputSegmentsMerged"),
+				L"M3: last accepted output_segments_merged=on must survive repeated renderer rebuild");
+			Assert::AreEqual(std::string("auto"), SettingsTestSupport::DescribeValue(badDump2, "ditherNeed"),
+				L"M3: last accepted dither_need=auto must survive repeated renderer rebuild");
+
+			// 4. Negative control: replacing with a VALID Original config takes effect (cache is not stuck).
+			writeVpv(validOrigVpv);
+			const std::string origDump = evalSamePath();
+			Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(origDump, "pipelineOriginalPathway"),
+				L"negative control: valid pipeline_original_pathway: on must be accepted");
+			Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(origDump, "outputSegmentsMerged"),
+				L"negative control: valid output_segments_merged=off must replace retained setting");
+			Assert::AreEqual(std::string("off"), SettingsTestSupport::DescribeValue(origDump, "ditherNeed"),
+				L"negative control: valid dither_need=off must replace retained setting");
+		}
+
+		// M4 (F5), M5 (F5), S1: pure zero-MFC retry decision state machine proofs:
+		//  - M4: fullscreen wish saved before failure sets restoreFullscreenCheck strictly on restart.
+		//  - M5: Original pathway never arms/fires retry, and switching to Original clears pending retry.
+		//  - S1: synchronous FAILED->FAILED resets observed state and steps 2, 5, 10, 30... s up to 10 attempts, then stops.
+		TEST_METHOD(Batch1b_M4_M5_S1_RetryRestoresFullscreenGatesOriginalAndStepsBackoff)
+		{
+			// M4: fullscreen restore on retry.
+			{
+				VpvGuiRetry::RetryDecisionState st;
+				VpvGuiRetry::RetryTickInput in;
+				in.originalPathway = false;
+				in.currentFullscreenChecked = true;
+				in.rendererPresent = true;
+				in.rendererRendering = true;
+				in.rendererFailed = false;
+				in.captureReady = true;
+				in.nowTick = 1000;
+				const auto warm = VpvGuiRetry::StepRendererFailureRetryTick(st, in);
+				Assert::IsFalse(warm.failureHandled || warm.poll.triggerRestart);
+				Assert::IsTrue(st.lastFullscreenIntentBeforeFailure);
+
+				in.rendererPresent = false;
+				in.rendererRendering = false;
+				in.rendererFailed = true;
+				in.currentFullscreenChecked = false; // cleared when failure occurred
+				in.nowTick = 1100;
+				const auto failed = VpvGuiRetry::StepRendererFailureRetryTick(st, in);
+				Assert::IsTrue(failed.failureHandled);
+				Assert::IsTrue(failed.failure.action == VpvGuiRetry::FailureEventAction::ScheduleRetry);
+				Assert::AreEqual(2000u, failed.failure.delayMs);
+				Assert::IsFalse(failed.poll.triggerRestart);
+
+				in.nowTick = 3100;
+				const auto restart = VpvGuiRetry::StepRendererFailureRetryTick(st, in);
+				Assert::IsTrue(restart.poll.triggerRestart, L"M4: retry must fire once backoff expires");
+				Assert::IsTrue(restart.poll.restoreFullscreenCheck,
+					L"M4: retry must restore saved fullscreen checkbox before restart");
+			}
+
+			// M5: Original pathway never retries, and switching to Original clears any pending retry.
+			{
+				VpvGuiRetry::RetryDecisionState st;
+				VpvGuiRetry::RetryTickInput in;
+				in.originalPathway = true;
+				in.currentFullscreenChecked = true;
+				in.rendererPresent = false;
+				in.rendererFailed = true;
+				in.captureReady = true;
+				in.nowTick = 5000;
+				const auto origFail = VpvGuiRetry::StepRendererFailureRetryTick(st, in);
+				Assert::IsTrue(origFail.poll.clearRetryForOriginal);
+				Assert::IsFalse(origFail.poll.triggerRestart);
+				Assert::AreEqual<uint64_t>(0, st.nextRetryTick);
+				Assert::AreEqual<uint32_t>(0, st.attemptsMade);
+
+				// Arm a pending retry on VP-V, then switch to Original past the retry deadline.
+				VpvGuiRetry::RetryDecisionState armed;
+				VpvGuiRetry::RetryTickInput vpvIn;
+				vpvIn.originalPathway = false;
+				vpvIn.currentFullscreenChecked = true;
+				vpvIn.rendererPresent = true;
+				vpvIn.rendererRendering = true;
+				vpvIn.rendererFailed = false;
+				vpvIn.captureReady = true;
+				vpvIn.nowTick = 1000;
+				VpvGuiRetry::StepRendererFailureRetryTick(armed, vpvIn);
+
+				vpvIn.rendererPresent = false;
+				vpvIn.rendererRendering = false;
+				vpvIn.rendererFailed = true;
+				vpvIn.nowTick = 1100;
+				const auto armRes = VpvGuiRetry::StepRendererFailureRetryTick(armed, vpvIn);
+				Assert::IsTrue(armRes.failureHandled && armRes.failure.action == VpvGuiRetry::FailureEventAction::ScheduleRetry);
+				Assert::IsTrue(armed.nextRetryTick > 0);
+
+				vpvIn.originalPathway = true;
+				vpvIn.nowTick = 99999;
+				const auto cleared = VpvGuiRetry::StepRendererFailureRetryTick(armed, vpvIn);
+				Assert::IsTrue(cleared.poll.clearRetryForOriginal,
+					L"M5: switching to Original must clear pending retry");
+				Assert::IsFalse(cleared.poll.triggerRestart,
+					L"M5: switching to Original must not fire pending retry");
+				Assert::AreEqual<uint64_t>(0, armed.nextRetryTick);
+				Assert::AreEqual<uint32_t>(0, armed.attemptsMade);
+				Assert::IsFalse(armed.fullscreenSuspendedByFailure);
+				Assert::IsFalse(armed.lastFullscreenIntentBeforeFailure);
+			}
+
+			// S1: synchronous FAILED -> FAILED steps through full 2, 5, 10, 30... s backoff up to max 10 attempts, then stops.
+			{
+				const uint32_t expectedDelays[] = {
+					2000u, 5000u, 10000u, 30000u, 30000u,
+					30000u, 30000u, 30000u, 30000u, 30000u
+				};
+				Assert::AreEqual<size_t>(RendererFailureRetryMaxAttempts,
+					sizeof(expectedDelays) / sizeof(expectedDelays[0]));
+
+				VpvGuiRetry::RetryDecisionState st;
+				VpvGuiRetry::RetryTickInput in;
+				in.originalPathway = false;
+				in.currentFullscreenChecked = true;
+				in.rendererPresent = false;
+				in.rendererRendering = false;
+				in.rendererFailed = true;
+				in.captureReady = true;
+
+				uint64_t now = 1000;
+				uint32_t restarts = 0;
+				for (uint32_t i = 0; i < RendererFailureRetryMaxAttempts; ++i)
+				{
+					in.nowTick = now;
+					const auto sched = VpvGuiRetry::StepRendererFailureRetryTick(st, in);
+					Assert::IsTrue(sched.failureHandled,
+						L"S1: synchronous FAILED->FAILED must re-arm failure handling on next tick");
+					Assert::IsTrue(sched.failure.action == VpvGuiRetry::FailureEventAction::ScheduleRetry);
+					Assert::AreEqual(expectedDelays[i], sched.failure.delayMs,
+						L"S1: backoff delay must follow 2, 5, 10, 30... s schedule");
+					Assert::IsFalse(sched.poll.triggerRestart);
+
+					now += sched.failure.delayMs;
+					in.nowTick = now;
+					const auto fire = VpvGuiRetry::StepRendererFailureRetryTick(st, in);
+					Assert::IsTrue(fire.poll.triggerRestart, L"S1: retry must fire after scheduled delay");
+					Assert::IsTrue(fire.poll.resetObservedStateToUnknown,
+						L"S1: firing retry must reset observed state for synchronous FAILED->FAILED");
+					Assert::IsTrue(st.lastObservedState == VpvGuiRetry::ObservedRendererState::NonFailed);
+					Assert::AreEqual(i + 1u, fire.poll.attemptNumber);
+					++restarts;
+				}
+				Assert::AreEqual(RendererFailureRetryMaxAttempts, restarts);
+
+				in.nowTick = now + 1;
+				const auto capOnce = VpvGuiRetry::StepRendererFailureRetryTick(st, in);
+				Assert::IsTrue(capOnce.failureHandled);
+				Assert::IsTrue(capOnce.failure.action == VpvGuiRetry::FailureEventAction::RetryCapReachedLogOnce);
+				Assert::IsFalse(capOnce.poll.triggerRestart);
+
+				in.nowTick = now + 60000;
+				const auto capAfter = VpvGuiRetry::StepRendererFailureRetryTick(st, in);
+				Assert::IsFalse(capAfter.poll.triggerRestart);
+				Assert::AreEqual<uint64_t>(0, st.nextRetryTick);
+			}
 		}
 	};
 }
