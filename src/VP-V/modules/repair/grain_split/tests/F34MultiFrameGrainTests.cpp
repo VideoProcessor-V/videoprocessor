@@ -19,15 +19,19 @@
 #include <VP-V/core/VramGovernor.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/control/config/VpvSchemaKeys.h>
+#include <VP-V/modules/input/capture/EarlyUpload.h>
+#include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/modules/motion/estimation/VectorDemand.h>
 #include <VP-V/modules/repair/grain_split/GrainLevel.h>
 #include <VP-V/modules/repair/grain_split/GrainLevelTemporalGpu.h>
 #include <VP-V/modules/repair/grain_split/GrainSeparationHostConnection.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
+#include <VP-V/modules/repair/grain_split/GrainTierPolicy.h>
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -600,6 +604,377 @@ namespace F34MultiFrameGrainTests
 			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "source_id_save_suspicious_clips", "off") == V::Valid);
 			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "source_id_save_suspicious_clips", "on") == V::Valid);
 			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "source_id_save_suspicious_clips", "maybe") == V::Invalid);
+		}
+
+		TEST_METHOD(DynamicLookahead_AllFiveSteps_DerivedFromDelayRateAndPrepTime)
+		{
+			// Owner 2026-12-25: target is 8 back + 4 ahead; ahead (4, 3, 2, 1, 0) is derived purely from
+			// delay budget, source/film rate, display rate, and measured upload + motion time (no fixed 8+3 for film,
+			// no hardcoded 200/250 ms assumptions).
+			GrainLevel::DynamicLookaheadInput base;
+			base.sourceHz = 24.0;
+			base.displayHz = 60.0;
+			base.signalHz = 60.0;
+			base.swapchainFrames = DelayBudget::kSwapchainFrames;
+			base.displayPhaseRefreshes = 1;
+			base.processingMs = DelayBudget::kProcessingAllowanceMs;
+			base.uploadMs = 15.0;
+			base.motionMs = 25.0;   // upload + motion = 40 ms -> 24@60 full 8+4 needs ~281.3 ms
+			base.queueAhead = 6;
+			base.targetAhead = 4;
+			base.lowLatency = false;
+
+			// Step 8+4 at 24@60 when delay allows it (350 ms) — proves NO fixed 8+3 for film.
+			GrainLevel::DynamicLookaheadInput d350 = base;
+			d350.delayBudgetMs = 350.0;
+			const GrainLevel::DynamicLookaheadResult r4 = GrainLevel::ComputeAvailableAhead(d350);
+			Assert::AreEqual(4, r4.ahead, L"24@60 at 350 ms must yield full 8+4");
+			Assert::IsTrue(r4.reason == GrainLevel::LookaheadReason::FullWindow);
+			Assert::AreEqual(std::string("grain 8+4: full window"),
+				GrainLevel::FormatCtrlIWindowLine(8, r4.ahead, r4.reason, d350.delayBudgetMs));
+
+			// Step 8+3 at 24@60 with 250 ms delay -> exact Ctrl+I string "grain 8+3: delay 250 ms".
+			GrainLevel::DynamicLookaheadInput d250 = base;
+			d250.delayBudgetMs = 250.0;
+			const GrainLevel::DynamicLookaheadResult r3 = GrainLevel::ComputeAvailableAhead(d250);
+			Assert::AreEqual(3, r3.ahead, L"24@60 at 250 ms must yield 8+3");
+			Assert::IsTrue(r3.reason == GrainLevel::LookaheadReason::DelayBudget);
+			Assert::AreEqual(std::string("grain 8+3: delay 250 ms"),
+				GrainLevel::FormatCtrlIWindowLine(8, r3.ahead, r3.reason, d250.delayBudgetMs));
+
+			// Step 8+2 at 24@60 with 200 ms delay.
+			GrainLevel::DynamicLookaheadInput d200 = base;
+			d200.delayBudgetMs = 200.0;
+			const GrainLevel::DynamicLookaheadResult r2 = GrainLevel::ComputeAvailableAhead(d200);
+			Assert::AreEqual(2, r2.ahead, L"24@60 at 200 ms must yield 8+2");
+			Assert::AreEqual(std::string("grain 8+2: delay 200 ms"),
+				GrainLevel::FormatCtrlIWindowLine(8, r2.ahead, r2.reason, d200.delayBudgetMs));
+
+			// Step 8+1 at 24@60 with 160 ms delay.
+			GrainLevel::DynamicLookaheadInput d160 = base;
+			d160.delayBudgetMs = 160.0;
+			const GrainLevel::DynamicLookaheadResult r1 = GrainLevel::ComputeAvailableAhead(d160);
+			Assert::AreEqual(1, r1.ahead, L"24@60 at 160 ms must yield 8+1");
+			Assert::AreEqual(std::string("grain 8+1: delay 160 ms"),
+				GrainLevel::FormatCtrlIWindowLine(8, r1.ahead, r1.reason, d160.delayBudgetMs));
+
+			// Step 8+0 at 24@60 with 110 ms delay.
+			GrainLevel::DynamicLookaheadInput d110 = base;
+			d110.delayBudgetMs = 110.0;
+			const GrainLevel::DynamicLookaheadResult r0 = GrainLevel::ComputeAvailableAhead(d110);
+			Assert::AreEqual(0, r0.ahead, L"24@60 at 110 ms must yield 8+0");
+			Assert::AreEqual(std::string("grain 8+0: delay 110 ms"),
+				GrainLevel::FormatCtrlIWindowLine(8, r0.ahead, r0.reason, d110.delayBudgetMs));
+
+			// 60@60 and 50@50 both fit full 8+4 inside 250 ms.
+			GrainLevel::DynamicLookaheadInput s60 = d250;
+			s60.sourceHz = 60.0;
+			s60.displayHz = 60.0;
+			s60.signalHz = 60.0;
+			Assert::AreEqual(4, GrainLevel::ComputeAvailableAhead(s60).ahead, L"60@60 at 250 ms must yield full 8+4");
+
+			GrainLevel::DynamicLookaheadInput s50 = d250;
+			s50.sourceHz = 50.0;
+			s50.displayHz = 50.0;
+			s50.signalHz = 50.0;
+			Assert::AreEqual(4, GrainLevel::ComputeAvailableAhead(s50).ahead, L"50@50 at 250 ms must yield full 8+4");
+
+			// 24@24 needs ~331 ms for 8+4: 250 ms gives 8+2, 350 ms gives 8+4.
+			GrainLevel::DynamicLookaheadInput s24on24 = base;
+			s24on24.displayHz = 24.0;
+			s24on24.signalHz = 0.0;
+			s24on24.uploadMs = 11.0;
+			s24on24.motionMs = 20.0;
+			s24on24.delayBudgetMs = 250.0;
+			Assert::AreEqual(2, GrainLevel::ComputeAvailableAhead(s24on24).ahead, L"24@24 at 250 ms must yield 8+2");
+			s24on24.delayBudgetMs = 350.0;
+			Assert::AreEqual(4, GrainLevel::ComputeAvailableAhead(s24on24).ahead, L"24@24 at 350 ms must yield full 8+4");
+
+			// Longer delay (400 ms) grows look-ahead up to reader demand (up to kAheadCeiling = 6).
+			GrainLevel::DynamicLookaheadInput d400 = base;
+			d400.delayBudgetMs = 400.0;
+			d400.targetAhead = static_cast<int>(VpSkeleton::kAheadCeiling);
+			d400.queueAhead = static_cast<int>(VpSkeleton::kAheadCeiling);
+			Assert::AreEqual(static_cast<int>(VpSkeleton::kAheadCeiling),
+				GrainLevel::ComputeAvailableAhead(d400).ahead,
+				L"400 ms delay must grow look-ahead up to reader target (kAheadCeiling)");
+
+			// Low latency forces 8+0 visibly.
+			GrainLevel::DynamicLookaheadInput ll = d350;
+			ll.lowLatency = true;
+			const GrainLevel::DynamicLookaheadResult rLL = GrainLevel::ComputeAvailableAhead(ll);
+			Assert::AreEqual(0, rLL.ahead);
+			Assert::AreEqual(std::string("grain 8+0: low latency"),
+				GrainLevel::FormatCtrlIWindowLine(8, rLL.ahead, rLL.reason, ll.delayBudgetMs));
+		}
+
+		TEST_METHOD(DynamicLookahead_SettlingHysteresis_NoOscillationAndAutoRecovery)
+		{
+			GrainLevel::GrainTierLadder ladder;
+			GrainLevel::GrainTierStepInput in;
+			in.mode = GrainLevel::GrainSeparationMode::Auto;
+			in.sourcePeriodMs = 1000.0 / 24.0;
+			in.delayBudgetMs = 250.0;
+			in.displayHz = 60.0;
+			in.signalHz = 60.0;
+			in.uploadMs = 15.0;
+			in.motionMs = 25.0;
+			in.queueAhead = 6;
+			in.hasMeasurement = true;
+			in.measuredGpuMs = 2.0;   // well below 12% of 41.67 ms (5.0 ms)
+			in.multiFrameNeighboursActive = true;
+
+			// Initial settle at 250 ms -> 8+3 with exact Ctrl+I window line.
+			in.nowMs = 0.0;
+			const GrainLevel::GrainTierStepResult r0 = ladder.Step(in);
+			Assert::AreEqual(8, r0.window.back);
+			Assert::AreEqual(3, r0.window.ahead);
+			Assert::AreEqual(std::string("grain 8+3: delay 250 ms"), r0.ctrlIWindowLine);
+			Assert::IsTrue(r0.statusLine.find("grain separation: grain 8+3: delay 250 ms") == 0u,
+				L"Ctrl+I status line must expose exact active window and delay reason");
+
+			// Explicit in-test negative control: prove raw ComputeAvailableAhead(motionMs=60) really yields 2 (not 3).
+			{
+				GrainLevel::DynamicLookaheadInput probe;
+				probe.delayBudgetMs = 250.0;
+				probe.sourceHz = 24.0;
+				probe.displayHz = 60.0;
+				probe.signalHz = 60.0;
+				probe.uploadMs = 15.0;
+				probe.motionMs = 60.0;
+				probe.queueAhead = 6;
+				probe.targetAhead = 4;
+				Assert::AreEqual(2, GrainLevel::ComputeAvailableAhead(probe).ahead,
+					L"Negative control: raw ComputeAvailableAhead(motionMs=60) must drop to 2");
+				probe.motionMs = 100.0;
+				Assert::AreEqual(1, GrainLevel::ComputeAvailableAhead(probe).ahead,
+					L"Negative control: raw ComputeAvailableAhead(motionMs=100) must drop to 1");
+			}
+
+			// Ping-pong single-frame motion jitter (alternating 25 ms <-> 60 ms every 500 ms for 6 s):
+			// MUST stay rock-steady at 8+3 with ZERO frame-to-frame oscillation.
+			for (int i = 1; i <= 12; ++i)
+			{
+				in.nowMs = i * 500.0;
+				in.motionMs = (i % 2 == 1) ? 60.0 : 25.0;
+				const GrainLevel::GrainTierStepResult rJit = ladder.Step(in);
+				Assert::AreEqual(3, rJit.window.ahead,
+					L"Alternating prep spikes must NEVER oscillate look-ahead frame-to-frame");
+			}
+
+			// Sustained elevated motion time (100 ms -> raw 1 ahead) for >= kGrainTierDownAfterMs (2000 ms) steps down to 8+1.
+			in.motionMs = 100.0;
+			in.nowMs = 7000.0;
+			Assert::AreEqual(3, ladder.Step(in).window.ahead, L"First frame of deficit starts dwell timer");
+			in.nowMs = 8500.0;
+			Assert::AreEqual(3, ladder.Step(in).window.ahead, L"Below 2000 ms dwell holds steady at 8+3");
+			in.nowMs = 9100.0;
+			const GrainLevel::GrainTierStepResult rDown = ladder.Step(in);
+			Assert::AreEqual(1, rDown.window.ahead, L"Sustained >=2000 ms deficit steps cleanly to 8+1");
+			Assert::AreEqual(std::string("grain 8+1: delay 250 ms"), rDown.ctrlIWindowLine,
+				L"Ctrl+I line must reflect stepped-down 8+1 window");
+
+			// Single calm frame must NOT immediately bounce back up (hysteresis).
+			in.motionMs = 25.0;
+			in.nowMs = 9200.0;
+			Assert::AreEqual(1, ladder.Step(in).window.ahead, L"Single calm frame must not bounce back up");
+			in.nowMs = 15000.0;
+			Assert::AreEqual(1, ladder.Step(in).window.ahead, L"Below 10000 ms calm dwell holds steady at 8+1");
+
+			// Multi-step calm recovery: steps UP one step per kGrainTierUpCalmMs (10000 ms): 8+1 -> 8+2 -> 8+3!
+			in.nowMs = 19300.0;
+			const GrainLevel::GrainTierStepResult rRec1 = ladder.Step(in);
+			Assert::AreEqual(2, rRec1.window.ahead, L"First 10 s calm window recovers one step (8+1 -> 8+2)");
+			Assert::AreEqual(std::string("grain 8+2: delay 250 ms"), rRec1.ctrlIWindowLine,
+				L"Ctrl+I line must show intermediate 8+2 recovery step");
+
+			in.nowMs = 29400.0;
+			const GrainLevel::GrainTierStepResult rRec2 = ladder.Step(in);
+			Assert::AreEqual(3, rRec2.window.ahead, L"Second 10 s calm window recovers to full available 8+3");
+			Assert::AreEqual(std::string("grain 8+3: delay 250 ms"), rRec2.ctrlIWindowLine,
+				L"Ctrl+I line must show recovered 8+3 window");
+
+			// Explicit delay setting raise (250 ms -> 350 ms) immediately re-settles to full 8+4.
+			in.delayBudgetMs = 350.0;
+			in.nowMs = 29500.0;
+			const GrainLevel::GrainTierStepResult r350 = ladder.Step(in);
+			Assert::AreEqual(4, r350.window.ahead, L"Raising delay to 350 ms must settle immediately to 8+4");
+			Assert::AreEqual(std::string("grain 8+4: full window"), r350.ctrlIWindowLine);
+		}
+
+		TEST_METHOD(DynamicLookahead_EdgeCases_FallbackReasonsAndImmediateResettle)
+		{
+			// 1. delayBudgetMs == 0 / NaN / negative / sourceHz == 0 fall back cleanly to queueAhead.
+			{
+				GrainLevel::DynamicLookaheadInput in;
+				in.delayBudgetMs = 0.0;
+				in.sourceHz = 24.0;
+				in.queueAhead = 3;
+				in.targetAhead = 4;
+				const GrainLevel::DynamicLookaheadResult rZero = GrainLevel::ComputeAvailableAhead(in);
+				Assert::AreEqual(3, rZero.ahead);
+				Assert::IsTrue(rZero.reason == GrainLevel::LookaheadReason::QueueDepth);
+				Assert::AreEqual(std::string("grain 8+3: queue depth"),
+					GrainLevel::FormatCtrlIWindowLine(8, rZero.ahead, rZero.reason, 0.0));
+
+				in.delayBudgetMs = std::numeric_limits<double>::quiet_NaN();
+				Assert::AreEqual(3, GrainLevel::ComputeAvailableAhead(in).ahead, L"NaN delay must fall back cleanly to queueAhead");
+
+				in.delayBudgetMs = -100.0;
+				Assert::AreEqual(3, GrainLevel::ComputeAvailableAhead(in).ahead, L"Negative delay must fall back cleanly to queueAhead");
+
+				in.delayBudgetMs = 250.0;
+				in.sourceHz = 0.0;
+				Assert::AreEqual(3, GrainLevel::ComputeAvailableAhead(in).ahead, L"sourceHz == 0 must fall back cleanly to queueAhead");
+			}
+
+			// 2. QueueDepth-bound reason when delay fits 4 but queue only holds 2.
+			{
+				GrainLevel::DynamicLookaheadInput in;
+				in.delayBudgetMs = 350.0;
+				in.sourceHz = 24.0;
+				in.displayHz = 60.0;
+				in.signalHz = 60.0;
+				in.uploadMs = 15.0;
+				in.motionMs = 25.0;
+				in.queueAhead = 2;
+				in.targetAhead = 4;
+				const GrainLevel::DynamicLookaheadResult rQ = GrainLevel::ComputeAvailableAhead(in);
+				Assert::AreEqual(2, rQ.ahead);
+				Assert::IsTrue(rQ.reason == GrainLevel::LookaheadReason::QueueDepth);
+				Assert::AreEqual(std::string("grain 8+2: queue depth"),
+					GrainLevel::FormatCtrlIWindowLine(8, rQ.ahead, rQ.reason, in.delayBudgetMs));
+			}
+
+			// 3. fixedCostsMsOverride (live QueueHold::fixedMs with render-ahead / pulldown cadence lead) prevents drift.
+			{
+				GrainLevel::DynamicLookaheadInput in;
+				in.delayBudgetMs = 250.0;
+				in.sourceHz = 24.0;
+				in.displayHz = 60.0;
+				in.uploadMs = 10.0;
+				in.motionMs = 20.0;
+				in.queueAhead = 6;
+				in.targetAhead = 4;
+				in.fixedCostsMsOverride = 60.0;   // hold = 190, usable = 160 -> floor(160/41.67) = 3
+				Assert::AreEqual(3, GrainLevel::ComputeAvailableAhead(in).ahead);
+				in.fixedCostsMsOverride = 120.0;  // +60 ms render-ahead/cadence lead -> hold = 130, usable = 100 -> 2
+				Assert::AreEqual(2, GrainLevel::ComputeAvailableAhead(in).ahead,
+					L"fixedCostsMsOverride must shift ahead immediately when render-ahead/cadence lead raises fixedMs");
+			}
+
+			// 4. displayHz / signalHz / swapchainFrames changes trigger immediateResettle without 2 s / 10 s dwell.
+			{
+				GrainLevel::GrainTierLadder ladder;
+				GrainLevel::GrainTierStepInput in;
+				in.mode = GrainLevel::GrainSeparationMode::Full;
+				in.sourcePeriodMs = 1000.0 / 24.0;
+				in.delayBudgetMs = 250.0;
+				in.displayHz = 60.0;
+				in.signalHz = 60.0;
+				in.swapchainFrames = 2;
+				in.uploadMs = 15.0;
+				in.motionMs = 25.0;
+				in.queueAhead = 6;
+				in.multiFrameNeighboursActive = true;
+				in.nowMs = 0.0;
+				Assert::AreEqual(3, ladder.Step(in).window.ahead);
+
+				// Switch display 60 Hz -> 24 Hz (1 frame later, 42 ms elapsed): must re-settle immediately to 8+2.
+				in.displayHz = 24.0;
+				in.signalHz = 0.0;
+				in.nowMs = 42.0;
+				Assert::AreEqual(2, ladder.Step(in).window.ahead,
+					L"displayHz/signalHz format change must immediately re-settle without waiting 2 s");
+
+				// Swapchain depth 2 -> 4 (1 frame later): must immediately re-settle downward to 8+0.
+				in.swapchainFrames = 4;
+				in.nowMs = 84.0;
+				Assert::AreEqual(0, ladder.Step(in).window.ahead,
+					L"swapchainFrames change must immediately re-settle");
+
+				// Original pathway forces Off and clears Ctrl+I line.
+				in.originalPathway = true;
+				in.nowMs = 126.0;
+				const GrainLevel::GrainTierStepResult rOrig = ladder.Step(in);
+				Assert::IsTrue(rOrig.activeTier == GrainLevel::ActiveGrainTier::Off);
+				Assert::AreEqual(0, rOrig.window.Total());
+				Assert::AreEqual(std::string("grain off"), rOrig.ctrlIWindowLine);
+			}
+
+			// 5. Lean & Minimal interaction + truthful single-frame wording when multiFrameNeighboursActive == false && delay == 0.
+			{
+				GrainLevel::GrainTierLadder ladder;
+				GrainLevel::GrainTierStepInput in;
+				in.mode = GrainLevel::GrainSeparationMode::Lean;
+				in.sourcePeriodMs = 1000.0 / 24.0;
+				in.delayBudgetMs = 0.0;
+				in.queueAhead = 4;
+				in.multiFrameNeighboursActive = false;
+				in.nowMs = 0.0;
+				const GrainLevel::GrainTierStepResult rLeanSf = ladder.Step(in);
+				Assert::AreEqual(6, rLeanSf.window.back);
+				Assert::AreEqual(2, rLeanSf.window.ahead);
+				Assert::IsTrue(rLeanSf.statusLine.find("grain separation:") == 0u);
+				Assert::IsTrue(rLeanSf.statusLine.find("single-frame") != std::string::npos,
+					L"Single-frame mode without delay budget must keep truthful (single-frame) label");
+				Assert::IsTrue(rLeanSf.statusLine.find("6+2") == std::string::npos,
+					L"Single-frame mode must not claim multi-frame 6+2");
+
+				in.mode = GrainLevel::GrainSeparationMode::Minimal;
+				in.delayBudgetMs = 250.0;
+				in.displayHz = 60.0;
+				in.nowMs = 42.0;
+				const GrainLevel::GrainTierStepResult rMin = ladder.Step(in);
+				Assert::AreEqual(6, rMin.window.back);
+				Assert::AreEqual(0, rMin.window.ahead);
+				Assert::AreEqual(std::string("grain 6+0: full window"), rMin.ctrlIWindowLine);
+			}
+		}
+
+		TEST_METHOD(Point4_QueueAheadCapacityAndArrivalTriggeredMotionWalk)
+		{
+			// Limit #1 ("target minus 1" fix): when delay hold is active, target IS the post-dequeue hold count
+			// (ahead frames), so QueueAheadCapacityForTarget must NOT subtract 1.
+			Assert::AreEqual(size_t(0), VpQueueRules::QueueAheadCapacityForTarget(0, true, 16),
+				L"Hold-active target=0 must yield 0");
+			Assert::AreEqual(size_t(4), VpQueueRules::QueueAheadCapacityForTarget(4, true, 16),
+				L"Hold-active target=4 must expose 4 ahead slots (never target - 1 = 3)");
+			Assert::AreEqual(size_t(6), VpQueueRules::QueueAheadCapacityForTarget(6, true, 16),
+				L"Longer delay target=6 must expose all 6 ahead slots within capacity");
+			Assert::AreEqual(size_t(4), VpQueueRules::QueueAheadCapacityForTarget(6, true, 5),
+				L"Hold-active ahead capacity remains bounded by capacity - 1");
+
+			// Negative controls (non-hold frame-count / low-latency pre-leave paths keep target - 1).
+			Assert::AreEqual(size_t(4), VpQueueRules::QueueAheadCapacityForTarget(5, false, 16),
+				L"Non-hold frame-count target=5 keeps target - 1 = 4");
+			Assert::AreEqual(size_t(1), VpQueueRules::QueueAheadCapacityForTarget(2, false, 16),
+				L"Low-latency Games target=2 keeps target - 1 = 1");
+			Assert::AreEqual(size_t(0), VpQueueRules::QueueAheadCapacityForTarget(1, false, 16),
+				L"Low-latency Competitive target=1 keeps target - 1 = 0");
+
+			// Limit #2b (arrival-triggered motion walk during delay hold wait):
+			Assert::IsTrue(VpQueueRules::ShouldTriggerArrivalMotionWalk(10, 9, 4, 9, 4),
+				L"Newly arrived frame (seq 10 > lastSubmitted 9) must trigger motion walk immediately");
+			Assert::IsFalse(VpQueueRules::ShouldTriggerArrivalMotionWalk(10, 9, 4, 10, 4),
+				L"Already-walked unchanged queue must NOT spin");
+			Assert::IsTrue(VpQueueRules::ShouldTriggerArrivalMotionWalk(10, 9, 5, 10, 4),
+				L"Conversion completing on a queued frame must re-trigger motion walk immediately");
+			Assert::IsFalse(VpQueueRules::ShouldTriggerArrivalMotionWalk(10, 10, 5, 9, 4),
+				L"Already-submitted newest frame needs no extra walk");
+
+			// Point 5: EarlyUpload dynamic pool slot growth stays strictly within CapBytes() memory budget.
+			const size_t frame4kBytes = size_t(3840) * size_t(2160) * 4u;   // 33,177,600 B
+			const size_t cap1GiB = size_t(1) << 30;
+			const size_t cap256MiB = size_t(256) << 20;                     // fits floor(268,435,456 / 33,177,600) = 8 slots
+			Assert::AreEqual(10, EarlyUpload::ComputeTargetSlots(6, 10, frame4kBytes, cap1GiB),
+				L"Longer delay must grow EarlyUpload slot count when within CapBytes");
+			Assert::AreEqual(8, EarlyUpload::ComputeTargetSlots(6, 12, frame4kBytes, cap256MiB),
+				L"EarlyUpload slot growth must cap strictly to floor(CapBytes / frameBytes)");
+			Assert::AreEqual(8, EarlyUpload::ComputeTargetSlots(8, 5, frame4kBytes, cap1GiB),
+				L"EnsureSlotCount must never shrink live open slots");
+			Assert::AreEqual(6, EarlyUpload::ComputeTargetSlots(6, 10, frame4kBytes, 0),
+				L"Zero byte cap must prevent unbounded slot growth");
 		}
 	};
 }
