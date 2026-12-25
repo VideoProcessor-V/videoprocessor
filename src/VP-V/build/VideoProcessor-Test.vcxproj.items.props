@@ -2651,4 +2651,16 @@
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
   </ItemGroup>
+  <!-- Batch 2B: Active-Rect Motion, Source Resolution Raise Confirmation & Regression Tests -->
+  <ItemGroup>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\tests\FlowGlobalActiveRectTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\input\source_analysis\tests\SourceResolutionRaiseConfirmTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\tests\Batch2bRegressionTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+  </ItemGroup>
 </Project>
