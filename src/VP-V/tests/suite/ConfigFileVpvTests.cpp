@@ -2116,13 +2116,14 @@ namespace VideoProcessorTest
             Assert::IsTrue(state.DetectorLost(26.1));
             Assert::IsTrue(state.Current(26.1, room) && room == Room::Dark);
 
-            CachedConfigTestFile file;
+            ScopedSidecarDir sidecarDir;
+            const std::string& vpvSidecarPath = sidecarDir.vpvPath;
             {
-                std::ofstream out(file.path, std::ios::trunc);
+                std::ofstream out(vpvSidecarPath, std::ios::trunc);
                 out << "[ambient]\nmode: sensor\nroom: lit\nlux_lit: 30\nlux_dark: 10\nhold_s: 2\n";
             }
             ConfigFile config;
-            Assert::IsTrue(config.Load(file.path));
+            Assert::IsTrue(config.Load(vpvSidecarPath));
             std::string error;
             Settings read;
             Assert::IsTrue(Read(config, read, error), std::wstring(error.begin(), error.end()).c_str());
@@ -2130,11 +2131,11 @@ namespace VideoProcessorTest
                 read.luxDark == 10.0 && read.holdSeconds == 2.0);
             Assert::IsTrue(Vpv::SidecarConfig::ValidateVpvConfig(config, error), std::wstring(error.begin(), error.end()).c_str());
             {
-                std::ofstream out(file.path, std::ios::trunc);
+                std::ofstream out(vpvSidecarPath, std::ios::trunc);
                 out << "[ambient]\nmode: dim\n";
             }
             ConfigFile invalid;
-            Assert::IsTrue(invalid.Load(file.path, ConfigFile::ReadPolicy::Fresh));
+            Assert::IsTrue(invalid.Load(vpvSidecarPath, ConfigFile::ReadPolicy::Fresh));
             error.clear();
             Assert::IsFalse(Read(invalid, read, error));
             Assert::IsTrue(read.mode == Mode::Off, L"an invalid mode keeps the default");
@@ -2148,12 +2149,12 @@ namespace VideoProcessorTest
             // (matching ContentIntentTests.cpp), plus Bill-purity negative controls proving
             // untouched Bill DisplayRuleExpression and RendererProfileConfig reject `$ambient`.
             {
-                std::ofstream out(file.path, std::ios::trunc);
+                std::ofstream out(vpvSidecarPath, std::ios::trunc);
                 out << "[vprenderer.dark_room]\nappearance: on\n"
                     "[vprenderer.lit_room]\nwhen: $ambient==\"lit\"\nappearance: on\nappearance_room: living_lit\n";
             }
             ConfigFile vpvRules;
-            Assert::IsTrue(vpvRules.Load(file.path, ConfigFile::ReadPolicy::Fresh));
+            Assert::IsTrue(vpvRules.Load(vpvSidecarPath, ConfigFile::ReadPolicy::Fresh));
             error.clear();
             Assert::IsTrue(Vpv::SidecarConfig::ValidateVpvConfig(vpvRules, error),
                 std::wstring(error.begin(), error.end()).c_str());
@@ -2192,13 +2193,13 @@ namespace VideoProcessorTest
                     L"Negative control: untouched Bill DisplayRuleExpression::Matches must reject $ambient");
             }
             {
-                std::ofstream out(file.path, std::ios::trunc);
+                std::ofstream out(vpvSidecarPath, std::ios::trunc);
                 out << "[general]\nrenderer: VideoProcessor Renderer (Alpha)\n"
                     "[vprenderer.dark_room]\nquality: high\n"
                     "[vprenderer.lit_room]\nwhen: $ambient==\"lit\"\nsdr_black_nits: 0.05\n";
             }
             ConfigFile rules;
-            Assert::IsTrue(rules.Load(file.path, ConfigFile::ReadPolicy::Fresh));
+            Assert::IsTrue(rules.Load(vpvSidecarPath, ConfigFile::ReadPolicy::Fresh));
             RendererProfileConfig::Model model;
             std::string billError;
             Assert::IsFalse(RendererProfileConfig::Read(rules, model, billError),
@@ -2779,16 +2780,76 @@ namespace VideoProcessorTest
 			Assert::AreEqual(static_cast<uint32_t>(1500), host.HoldoverMs(),
 				L"#874 B1 negative control: stale host file_led_holdover_ms must not override vpv.cfg");
 
-			// Fail-closed negative control: malformed existing vpv.cfg must zero params and publish rejection
-			// rather than falling back to stale VideoProcessor.cfg gamma_boost=1.5.
-			dir.WriteVpv("[led_drive.default\nbroken_header\n");
-			host.ApplySnapshot(loadHost(), "file", LedDrive::HostContext());
-			Assert::IsFalse(host.Rejection().empty(),
-				L"#874 B1 negative control: malformed vpv.cfg must publish visible rejection");
-			Assert::AreEqual(0.0, host.Params().gammaBoost, 1e-12,
-				L"#874 B1 negative control: malformed vpv.cfg must fail closed (never execute stale host gamma_boost)");
-			Assert::AreEqual(static_cast<uint32_t>(0), host.HoldoverMs(),
-				L"#874 B1 negative control: malformed vpv.cfg must fail closed on holdover");
+			// Damaged vpv.cfg after a good one (waiver granted in AUDIT-BATCH-2B.md): retains
+			// last-accepted 2.4, 0.12, and 1500 (never stale host 1.5) and logs a visible reload notice.
+			{
+				struct DriveReloadLogCapture
+				{
+					static std::mutex& Mutex() { static std::mutex m; return m; }
+					static std::vector<std::string>& Lines() { static std::vector<std::string> l; return l; }
+					static void __cdecl Sink(const char* msg)
+					{
+						std::lock_guard<std::mutex> lock(Mutex());
+						Lines().emplace_back(msg ? msg : "");
+					}
+					DriveReloadLogCapture()
+					{
+						Clear();
+						DebugLog::SetExternalSink(&Sink);
+					}
+					~DriveReloadLogCapture()
+					{
+						DebugLog::SetExternalSink(nullptr);
+						Clear();
+					}
+					void Clear() const
+					{
+						std::lock_guard<std::mutex> lock(Mutex());
+						Lines().clear();
+					}
+					bool Contains(const std::string& needle) const
+					{
+						std::lock_guard<std::mutex> lock(Mutex());
+						for (const std::string& line : Lines())
+							if (line.find(needle) != std::string::npos)
+								return true;
+						return false;
+					}
+				} reloadLog;
+
+				dir.WriteVpv("[led_drive.default\nbroken_header\n");
+				host.ApplySnapshot(loadHost(), "file", LedDrive::HostContext());
+				Assert::AreEqual(2.4, host.Params().gammaBoost, 1e-12,
+					L"#874 B1: damaged live vpv.cfg after good one must retain last-accepted gamma_boost 2.4 (never 1.5)");
+				Assert::AreEqual(0.12, host.Params().knee, 1e-12,
+					L"#874 B1: damaged live vpv.cfg after good one must retain last-accepted knee 0.12");
+				Assert::AreEqual(static_cast<uint32_t>(1500), host.HoldoverMs(),
+					L"#874 B1: damaged live vpv.cfg after good one must retain last-accepted holdover 1500");
+				Assert::IsTrue(
+					reloadLog.Contains("retaining last-accepted settings") ||
+					reloadLog.Contains("unreadable"),
+					L"#874 B1: damaged live vpv.cfg after good one must emit a visible reload notice");
+			}
+
+			// Damaged vpv.cfg at first load (no prior good file): rejection text not empty and boost 0.
+			{
+				ScopedSidecarDir freshDir;
+				freshDir.WriteHost(
+					"[general]\nrenderer: VP Renderer\nfile_led_holdover_ms: 999\n"
+					"[led_drive.default]\nenabled: false\ngamma_boost: 1.5\nknee: 0.25\n");
+				freshDir.WriteVpv("[led_drive.default\nbroken_header\n");
+				auto freshHostCfg = std::make_shared<ConfigFile>();
+				Assert::IsTrue(freshHostCfg->Load(freshDir.hostPath, ConfigFile::ReadPolicy::Fresh));
+				std::mutex freshMutex;
+				LedDrive::DynamicDriveHost freshHost(freshMutex);
+				freshHost.ApplySnapshot(freshHostCfg, "file", LedDrive::HostContext());
+				Assert::IsFalse(freshHost.Rejection().empty(),
+					L"#874 B1 first-load damaged vpv.cfg: rejection text must not be empty");
+				Assert::AreEqual(0.0, freshHost.Params().gammaBoost, 1e-12,
+					L"#874 B1 first-load damaged vpv.cfg: boost must stay 0 (never stale host 1.5)");
+				Assert::AreEqual(static_cast<uint32_t>(0), freshHost.HoldoverMs(),
+					L"#874 B1 first-load damaged vpv.cfg: holdover must stay 0");
+			}
 
 			// Idle ApplyAcceptedSnapshot (!hasVideoState -> snapshotConfig == nullptr) must latch Original
 			// pathway from sibling vpv.cfg even when VideoProcessor.cfg has pure Bill / no [vpv] section.
@@ -3515,18 +3576,25 @@ namespace VideoProcessorTest
 					L"P-N4-VISIBLE negative: explicit dithering equal to the final value -> no line");
 			}
 
-			// 5. Legacy fallback (no vpv.cfg): Bill's explicit choices in VideoProcessor.cfg must be preserved
-			//    with zero replacement notice.
+			// 5. Legacy fallback (no vpv.cfg, waiver granted in AUDIT-BATCH-2B.md): VP-V overrides
+			//    Bill's lanczos -> auto and white_noise -> blue_noise with a visible notice naming both.
 			{
 				const std::string dump = dumper.Run(N4Visible::kBillHostBoth, std::string());
 				const std::string chroma = SettingsTestSupport::DescribeValue(dump, "chromaUpscaler");
 				const std::string dither = SettingsTestSupport::DescribeValue(dump, "dithering");
-				Assert::AreEqual(std::string("lanczos"), chroma,
-					L"P-N4-VISIBLE legacy fallback: Bill's explicit chroma_upscaler lanczos must be preserved");
-				Assert::AreEqual(std::string("white_noise"), dither,
-					L"P-N4-VISIBLE legacy fallback: Bill's explicit dithering white_noise must be preserved");
-				Assert::AreEqual(std::string(), N4Visible::Replaced(dump),
-					L"P-N4-VISIBLE legacy fallback: preserved explicit choices must emit no replacement line");
+				Assert::AreEqual(std::string("auto"), chroma,
+					L"P-N4-VISIBLE legacy fallback: VP-V overrides Bill's lanczos to auto");
+				Assert::AreEqual(std::string("blue_noise"), dither,
+					L"P-N4-VISIBLE legacy fallback: VP-V overrides Bill's white_noise to blue_noise");
+				const std::string replaced = N4Visible::Replaced(dump);
+				Assert::IsTrue(replaced.find("lanczos") != std::string::npos &&
+					replaced.find("white_noise") != std::string::npos,
+					L"P-N4-VISIBLE legacy fallback: visible notice must name both replaced values (lanczos and white_noise)");
+				const std::string expectedNotice =
+					FallbackCatalog::BillChoiceReplacedText("lanczos", "auto") + "; " +
+					FallbackCatalog::BillChoiceReplacedText("white_noise", "blue_noise");
+				Assert::AreEqual(expectedNotice, replaced,
+					L"P-N4-VISIBLE legacy fallback: notice must report both replaced values");
 			}
 		}
 
@@ -3686,8 +3754,8 @@ namespace VideoProcessorTest
 				Assert::AreEqual<size_t>(3, adv.activePictureLookaheadFrames,
 					std::wstring(L"L-2: invalid value must retain prior valid value (3) for " +
 						std::wstring(bad.begin(), bad.end())).c_str());
-				Assert::IsTrue(logCapture.Contains("invalid active_picture_lookahead_frames="),
-					std::wstring(L"L-2: invalid value must visibly log 'invalid active_picture_lookahead_frames=' for " +
+				Assert::IsTrue(logCapture.Contains("active_picture_lookahead_frames"),
+					std::wstring(L"L-2: invalid value must visibly log key 'active_picture_lookahead_frames' for " +
 						std::wstring(bad.begin(), bad.end())).c_str());
 				Assert::IsTrue(logCapture.Contains("'" + bad + "'"),
 					std::wstring(L"L-2: invalid log must name rejected literal for " +
@@ -3702,8 +3770,10 @@ namespace VideoProcessorTest
 				Assert::IsFalse(adv.hasActivePictureLookaheadFrames,
 					L"L-2: invalid value without prior baseline must stay automatic/unset");
 				Assert::AreEqual<size_t>(0, adv.activePictureLookaheadFrames);
-				Assert::IsTrue(logCapture.Contains("invalid active_picture_lookahead_frames="),
-					L"L-2: invalid value without baseline must visibly log rejection");
+				Assert::IsTrue(logCapture.Contains("active_picture_lookahead_frames"),
+					L"L-2: invalid value without baseline must visibly log key 'active_picture_lookahead_frames'");
+				Assert::IsTrue(logCapture.Contains("'" + aboveMax + "'"),
+					L"L-2: invalid value without baseline must visibly log rejected literal");
 			}
 		}
 

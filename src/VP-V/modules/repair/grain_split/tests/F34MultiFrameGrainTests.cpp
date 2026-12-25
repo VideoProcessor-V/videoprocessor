@@ -1,0 +1,605 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Batch 3A F34 Multi-Frame Grain Separation & ComposedVectors verification tests.
+// Pure C++14, top-level TEST_CLASS (never inside an anonymous namespace).
+// Registered centrally in VideoProcessor-Test.vcxproj.items.props by the Coordinator.
+
+// Built without the test project's precompiled header: keep windows.h from defining min/max.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "CppUnitTest.h"
+
+#include <VP-V/core/ProductCatalog.h>
+#include <VP-V/core/ProductGraph.h>
+#include <VP-V/core/Products.h>
+#include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/VariantKey.h>
+#include <VP-V/core/VramGovernor.h>
+#include <VP-V/modules/control/config/VpvRendererFields.h>
+#include <VP-V/modules/control/config/VpvSchemaKeys.h>
+#include <VP-V/modules/motion/estimation/VectorDemand.h>
+#include <VP-V/modules/repair/grain_split/GrainLevel.h>
+#include <VP-V/modules/repair/grain_split/GrainLevelTemporalGpu.h>
+#include <VP-V/modules/repair/grain_split/GrainSeparationHostConnection.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
+
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace F34MultiFrameGrainTests
+{
+	TEST_CLASS(F34ContractAndTelemetryTests)
+	{
+	public:
+		TEST_METHOD(Point1_NoSelfFeeding_SingleVsMultiKeyAndTemporalGuard)
+		{
+			VpSkeleton::VariantKey singleKey;
+			singleKey.width = 1920;
+			singleKey.height = 1080;
+			singleKey.range = VpSkeleton::kRangeLimited;
+			singleKey.planeForm = VpSkeleton::kPlaneFormClean;
+			singleKey.splitLaw = VpSkeleton::kSplitLawSingle;
+
+			VpSkeleton::VariantKey multiKey = singleKey;
+			multiKey.splitLaw = VpSkeleton::kSplitLawMulti;
+
+			Assert::IsTrue(singleKey != multiKey, L"Single and Multi keys must never collide");
+			Assert::AreNotEqual(singleKey.Hash(), multiKey.Hash(), L"Single and Multi hashes must differ");
+			Assert::IsFalse(multiKey.IsDefault(), L"Multi splitLaw key must never be treated as default");
+			Assert::IsTrue(multiKey.Text().find("split_law=multi") != std::string::npos, L"Multi splitLaw must print explicitly");
+			Assert::IsTrue((multiKey.Axes() & VpSkeleton::VariantKey::kAxisSplitLaw) != 0u, L"Multi splitLaw must set kAxisSplitLaw");
+
+			// Production Point 1 guard: TemporalEstimator::ValidateSingleFrameInputs accepts Single and refuses Multi.
+			GrainSplit::Gpu::Frame singleFrame;
+			singleFrame.splitLaw = VpSkeleton::kSplitLawSingle;
+			GrainSplit::Gpu::Frame multiFrame;
+			multiFrame.splitLaw = VpSkeleton::kSplitLawMulti;
+
+			GrainSplit::LevelGpu::TemporalInput okIn;
+			okIn.curSplit = &singleFrame;
+			GrainSplit::LevelGpu::TemporalNeighbourInput okNb;
+			okNb.split = &singleFrame;
+			okIn.neighbours = &okNb;
+			okIn.neighbourCount = 1u;
+			std::string err;
+			Assert::IsTrue(GrainSplit::LevelGpu::TemporalEstimator::ValidateSingleFrameInputs(okIn, err),
+				L"Single-frame current and neighbour splits must pass Point 1 guard");
+
+			// Negative control 1: feeding a Multi current split back into the temporal pass must be refused visibly.
+			GrainSplit::LevelGpu::TemporalInput badCur = okIn;
+			badCur.curSplit = &multiFrame;
+			err.clear();
+			Assert::IsFalse(GrainSplit::LevelGpu::TemporalEstimator::ValidateSingleFrameInputs(badCur, err),
+				L"Self-feeding Multi current split must be refused");
+			Assert::IsTrue(err.find("no self-feeding") != std::string::npos, L"Refusal must name no self-feeding");
+
+			// Negative control 2: feeding a Multi neighbour split into the temporal pass must be refused visibly.
+			GrainSplit::LevelGpu::TemporalNeighbourInput badNb;
+			badNb.split = &multiFrame;
+			GrainSplit::LevelGpu::TemporalInput badNbIn = okIn;
+			badNbIn.neighbours = &badNb;
+			badNbIn.neighbourCount = 1u;
+			err.clear();
+			Assert::IsFalse(GrainSplit::LevelGpu::TemporalEstimator::ValidateSingleFrameInputs(badNbIn, err),
+				L"Self-feeding Multi neighbour split must be refused");
+			Assert::IsTrue(err.find("no self-feeding") != std::string::npos, L"Neighbour refusal must name no self-feeding");
+		}
+
+		TEST_METHOD(Point2_OneFormPerFrame_SkeletonMemoLatchImmutability)
+		{
+			VpSkeleton::SkeletonMemo memo;
+
+			bool latched = true;
+			const VpSkeleton::FrameSplitForm unlatched = memo.FrameSplitFormOf(42, &latched);
+			Assert::IsFalse(latched, L"Frame 42 starts unlatched");
+			Assert::AreEqual(uint8_t(VpSkeleton::kSplitLawSingle), unlatched.splitLaw);
+
+			// First latch decides frame 42's form once before readers run.
+			const VpSkeleton::FrameSplitForm first = memo.LatchFrameSplitForm(42, VpSkeleton::kSplitLawMulti, "");
+			Assert::AreEqual(uint64_t(42), first.seq);
+			Assert::AreEqual(uint8_t(VpSkeleton::kSplitLawMulti), first.splitLaw);
+
+			// Negative control: a second attempt to re-latch frame 42 as Single MUST NOT overwrite the latched Multi form.
+			const VpSkeleton::FrameSplitForm second = memo.LatchFrameSplitForm(42, VpSkeleton::kSplitLawSingle, "attempted_override");
+			Assert::AreEqual(uint8_t(VpSkeleton::kSplitLawMulti), second.splitLaw,
+				L"Once latched, every reader of frame 42 must observe the identical splitLaw");
+			const VpSkeleton::FrameSplitForm readBack = memo.FrameSplitFormOf(42, &latched);
+			Assert::IsTrue(latched, L"Frame 42 must remain latched");
+			Assert::AreEqual(uint8_t(VpSkeleton::kSplitLawMulti), readBack.splitLaw);
+
+			// Discontinuity clears latched forms for the new epoch.
+			memo.BumpEpoch(VpSkeleton::SkeletonMemo::InvalidateCause::Discontinuity);
+			(void)memo.FrameSplitFormOf(42, &latched);
+			Assert::IsFalse(latched, L"BumpEpoch must clear stale per-frame split latches");
+		}
+
+		TEST_METHOD(Point3_NoMixedPairs_SymmetricFallbackAndMemoCounter)
+		{
+			const char* reason = "";
+			const uint8_t symMS = VpSkeleton::ResolveSymmetricPairSplitLaw(
+				VpSkeleton::kSplitLawMulti, VpSkeleton::kSplitLawSingle, &reason);
+			Assert::AreEqual(uint8_t(VpSkeleton::kSplitLawSingle), symMS, L"Mixed (Multi, Single) pair must fall back to Single");
+			Assert::AreEqual(std::string("mixed_pair_fallback_to_single"), std::string(reason));
+
+			const uint8_t symSM = VpSkeleton::ResolveSymmetricPairSplitLaw(
+				VpSkeleton::kSplitLawSingle, VpSkeleton::kSplitLawMulti, &reason);
+			Assert::AreEqual(uint8_t(VpSkeleton::kSplitLawSingle), symSM, L"Mixed (Single, Multi) pair must fall back to Single");
+			Assert::AreEqual(std::string("mixed_pair_fallback_to_single"), std::string(reason));
+
+			const uint8_t sameMulti = VpSkeleton::ResolveSymmetricPairSplitLaw(
+				VpSkeleton::kSplitLawMulti, VpSkeleton::kSplitLawMulti, &reason);
+			Assert::AreEqual(uint8_t(VpSkeleton::kSplitLawMulti), sameMulti);
+			Assert::AreEqual(std::string(""), std::string(reason));
+
+			const uint8_t sameSingle = VpSkeleton::ResolveSymmetricPairSplitLaw(
+				VpSkeleton::kSplitLawSingle, VpSkeleton::kSplitLawSingle, &reason);
+			Assert::AreEqual(uint8_t(VpSkeleton::kSplitLawSingle), sameSingle);
+			Assert::AreEqual(std::string(""), std::string(reason));
+
+			// Verify visible SkeletonMemo counter & status line for mixed-pair fallback.
+			VpSkeleton::SkeletonMemo memo;
+			Assert::AreEqual(uint64_t(0), memo.MixedPairFallbacks());
+			memo.NoteMixedPairFallback();
+			Assert::AreEqual(uint64_t(1), memo.MixedPairFallbacks());
+			bool foundLine = false;
+			for (const std::string& line : memo.StatusLines())
+				if (line.find("mixed_pair_fallback_to_single 1") != std::string::npos)
+					foundLine = true;
+			Assert::IsTrue(foundLine, L"SkeletonMemo::StatusLines must surface mixed_pair_fallback_to_single count");
+		}
+
+		TEST_METHOD(Point4_RangeValidity_UnstampedRefusedAndLimitedFullDistinct)
+		{
+			VpSkeleton::VariantKey unstamped;
+			Assert::AreEqual(uint8_t(VpSkeleton::kRangeUnstamped), unstamped.range);
+			Assert::IsTrue(unstamped.IsDefault());
+
+			VpSkeleton::VariantKey lim;
+			lim.range = VpSkeleton::kRangeLimited;
+			VpSkeleton::VariantKey full;
+			full.range = VpSkeleton::kRangeFull;
+
+			// Verify IsDefault() delegates to Axes() == 0u so explicit range never prints "default" or hashes to 0.
+			Assert::IsFalse(lim.IsDefault(), L"Explicit kRangeLimited must not be default");
+			Assert::IsFalse(full.IsDefault(), L"Explicit kRangeFull must not be default");
+			Assert::AreNotEqual(uint64_t(0), lim.Hash(), L"Explicit kRangeLimited must not hash to 0");
+			Assert::AreNotEqual(uint64_t(0), full.Hash(), L"Explicit kRangeFull must not hash to 0");
+			Assert::AreNotEqual(lim.Hash(), full.Hash(), L"Limited and Full hashes must differ");
+			Assert::IsTrue(lim != full, L"Limited and Full must never alias");
+			Assert::AreEqual(std::string("range=limited"), lim.Text());
+			Assert::AreEqual(std::string("range=full"), full.Text());
+			Assert::AreEqual(uint8_t(VpSkeleton::kRangeLimited), lim.Canonical().range,
+				L"Canonical() must never erase explicit range stamp to kRangeUnstamped");
+
+			// Exercise real SkeletonMemo::Acquire refusal for range_unstamped + distinct fill for Limited vs Full.
+			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());
+			int fillCalls = 0;
+			VpSkeleton::OwnerFill fill;
+			fill.variantAxes = GrainSplit::Gpu::VariantOwner::ServedAxes();
+			fill.requireRangeStamp = true;
+			fill.fill = [&fillCalls](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				++fillCalls;
+				out.bytes.assign(4u, req.variant.range);
+				return true;
+			};
+			Assert::IsTrue(
+				memo.RegisterOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Cpu,
+					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP10GrainSplit), fill)
+				== VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			// Negative control: unstamped range MUST be refused visibly with "range_unstamped".
+			VpSkeleton::VariantKey badKey;
+			badKey.width = 1920;
+			badKey.height = 1080;
+			badKey.planeForm = VpSkeleton::kPlaneFormClean;
+			badKey.range = VpSkeleton::kRangeUnstamped;
+			const VpSkeleton::AcquireResult refused = memo.Acquire(VpSkeleton::kP10GrainSplit, 10, VpSkeleton::AcquireForm::Cpu, badKey);
+			Assert::IsFalse(refused.Ok(), L"Unstamped range must be refused");
+			Assert::IsTrue(refused.cause == VpSkeleton::AcquireCause::VariantUndeclared);
+			Assert::IsTrue(memo.LastCause(VpSkeleton::kP10GrainSplit).find("range_unstamped") != std::string::npos,
+				L"Refusal cause must visibly include range_unstamped");
+			Assert::AreEqual(0, fillCalls, L"Owner fill must not run for unstamped range");
+
+			// Positive control: Limited and Full succeed and never alias each other in memo_.
+			VpSkeleton::VariantKey limKey = badKey;
+			limKey.range = VpSkeleton::kRangeLimited;
+			VpSkeleton::VariantKey fullKey = badKey;
+			fullKey.range = VpSkeleton::kRangeFull;
+			const VpSkeleton::AcquireResult rLim = memo.Acquire(VpSkeleton::kP10GrainSplit, 10, VpSkeleton::AcquireForm::Cpu, limKey);
+			const VpSkeleton::AcquireResult rFull = memo.Acquire(VpSkeleton::kP10GrainSplit, 10, VpSkeleton::AcquireForm::Cpu, fullKey);
+			Assert::IsTrue(rLim.Ok() && rFull.Ok(), L"Explicit Limited and Full acquires must succeed");
+			Assert::AreEqual(2, fillCalls, L"Limited and Full must occupy distinct memo entries (zero aliasing)");
+			Assert::AreEqual(uint8_t(VpSkeleton::kRangeLimited), rLim.cpu[0]);
+			Assert::AreEqual(uint8_t(VpSkeleton::kRangeFull), rFull.cpu[0]);
+		}
+
+		TEST_METHOD(F163_MissingWeightTrust_ProductionFlowSamplerGlslEmission)
+		{
+			// Verify the live production GLSL emitted by TemporalEstimator::FlowSamplerGlslSnippet:
+			// bilinear mode must return un-rescaled tSum (missing-weight proportional trust scaling, F163 / X23)
+			// and never divide tSum / wSum; non-bilinear mode must guard !(f.z > 0.0).
+			const std::string glslBilinear = GrainSplit::LevelGpu::TemporalEstimator::FlowSamplerGlslSnippet(16, 16, 16, true, false);
+			Assert::IsTrue(glslBilinear.find("return vec3(dSum / wSum, tSum);") != std::string::npos,
+				L"Production bilinear flow sampler must return un-rescaled tSum (F163 / X-motion X23)");
+			Assert::IsTrue(glslBilinear.find("tSum / wSum") == std::string::npos,
+				L"Production bilinear flow sampler must NOT rescale trust by tSum / wSum");
+
+			const std::string glslBilinearInv = GrainSplit::LevelGpu::TemporalEstimator::FlowSamplerGlslSnippet(16, 16, 16, true, true);
+			Assert::IsTrue(glslBilinearInv.find("return vec3(dSum / wSum, tSum);") != std::string::npos,
+				L"Inverted-forward bilinear flow sampler must also return un-rescaled tSum");
+			Assert::IsTrue(glslBilinearInv.find("tSum / wSum") == std::string::npos,
+				L"Inverted-forward bilinear flow sampler must NOT rescale trust by tSum / wSum");
+
+			const std::string glslNearest = GrainSplit::LevelGpu::TemporalEstimator::FlowSamplerGlslSnippet(16, 16, 16, false, false);
+			Assert::IsTrue(glslNearest.find("if (!glt_flow_finite(f.xyz) || !(f.z > 0.0))") != std::string::npos,
+				L"Non-bilinear flow sampler branch must guard !(f.z > 0.0)");
+		}
+
+		TEST_METHOD(F153_ProductSlots_ActualBytesGuardAndVariantOwnerAxes)
+		{
+			const uint32_t served = GrainSplit::Gpu::VariantOwner::ServedAxes();
+			const uint32_t chromaServed = GrainSplit::Gpu::VariantOwner::ChromaServedAxes();
+			const uint32_t f183Mask = VpSkeleton::VariantKey::kAxisRange
+				| VpSkeleton::VariantKey::kAxisPlaneForm
+				| VpSkeleton::VariantKey::kAxisSplitLaw;
+			Assert::AreEqual(f183Mask, served & f183Mask, L"VariantOwner::ServedAxes must serve F183 axes");
+			Assert::AreEqual(f183Mask, chromaServed & f183Mask, L"VariantOwner::ChromaServedAxes must serve F183 axes");
+
+			// Exercise real VpSkeleton::PlanTiers actual-bytes override (ProductSlots.cpp F153).
+			const VpSkeleton::Registry reg = VpSkeleton::SkeletonProducts(false);
+			VpSkeleton::ConsumerDecl c;
+			c.id = 0x0501;
+			c.name = "f153 probe";
+			VpSkeleton::AddConsume(c, VpSkeleton::kP10GrainSplit, 0);
+			VpSkeleton::GraphSettings gs;
+			gs.dims = VpSkeleton::Dims{ 1920, 1080 };
+			gs.laneLead = 2;
+			const VpSkeleton::Graph g = VpSkeleton::BuildGraph(reg, std::vector<VpSkeleton::ConsumerDecl>(1, c), gs);
+			Assert::IsTrue(g.valid, L"Graph with P10 consumer must be valid");
+
+			VpSkeleton::CardProfile card;
+			card.vramBudgetBytes = 8ull << 30;
+			card.vramUsageBytes = 0;
+			card.computeScale = 1.0;
+			card.uploadGBps = 12.0;
+
+			// Baseline without actual override.
+			VpSkeleton::TierInput baseIn;
+			const VpSkeleton::TierPlan basePlan = VpSkeleton::PlanTiers(reg, g, card, baseIn);
+			uint64_t baseP10Extra = 0;
+			for (const VpSkeleton::TierEntry& e : basePlan.entries)
+				if (e.id == VpSkeleton::kP10GrainSplit)
+					baseP10Extra = e.extraBytes;
+			Assert::IsTrue(baseP10Extra > 0u, L"Baseline P10 ring bytes must be positive");
+
+			// Negative control / F153 guard: a zero-byte ActualBuffer entry MUST NOT zero out planned bytes.
+			VpSkeleton::TierInput zeroIn = baseIn;
+			zeroIn.actual.push_back(VpSkeleton::ActualBuffer{ VpSkeleton::kP10GrainSplit, 0u });
+			const VpSkeleton::TierPlan zeroPlan = VpSkeleton::PlanTiers(reg, g, card, zeroIn);
+			uint64_t zeroP10Extra = 0;
+			for (const VpSkeleton::TierEntry& e : zeroPlan.entries)
+				if (e.id == VpSkeleton::kP10GrainSplit)
+					zeroP10Extra = e.extraBytes;
+			Assert::AreEqual(baseP10Extra, zeroP10Extra, L"F153: zero-byte ActualBuffer must not clobber planned P10 bytes");
+
+			// Positive control: a positive ActualBuffer entry overrides P10 per-buffer bytes accurately.
+			const uint64_t compactPerBuf = 16600000u;
+			VpSkeleton::TierInput posIn = baseIn;
+			posIn.actual.push_back(VpSkeleton::ActualBuffer{ VpSkeleton::kP10GrainSplit, compactPerBuf });
+			const VpSkeleton::TierPlan posPlan = VpSkeleton::PlanTiers(reg, g, card, posIn);
+			uint64_t posP10Extra = 0;
+			uint8_t p10Ring = 0;
+			for (const VpSkeleton::Node& n : g.nodes)
+				if (n.id == VpSkeleton::kP10GrainSplit)
+					p10Ring = n.ring;
+			for (const VpSkeleton::TierEntry& e : posPlan.entries)
+				if (e.id == VpSkeleton::kP10GrainSplit)
+					posP10Extra = e.extraBytes;
+			Assert::AreEqual(compactPerBuf * uint64_t(p10Ring), posP10Extra,
+				L"F153: positive ActualBuffer must set P10 ring bytes to actual * ring");
+		}
+
+		TEST_METHOD(ComposedVectors_Id34_UnreservedAndCatalogRegistered)
+		{
+			const VpSkeleton::Registry reg = VpSkeleton::SkeletonProducts();
+			const char* why = "";
+			Assert::IsTrue(reg.Validate(&why), L"Registry must validate with ComposedVectors (id 34) unreserved");
+			Assert::AreEqual(size_t(0), VpSkeleton::kReservedProductCount);
+			Assert::AreEqual(size_t(0), reg.ReservedAbsent());
+			Assert::IsFalse(VpSkeleton::IsReservedProduct(VpSkeleton::kComposedVectors));
+			Assert::IsTrue(reg.Has(VpSkeleton::kComposedVectors) && VpSkeleton::kComposedVectors == 34);
+			const VpSkeleton::Catalog::ProductRow* row = VpSkeleton::Catalog::RowOf(VpSkeleton::kComposedVectors);
+			Assert::IsNotNull(row, L"kComposedVectors must have a ProductCatalog row");
+			Assert::AreEqual(std::string("motion/estimation/composed"), std::string(row->unit));
+		}
+
+		TEST_METHOD(ReservedBandGrainShareCell_DefaultInvalid)
+		{
+			GrainLevel::BandGrainShareCell cell;
+			Assert::AreEqual(0.0f, cell.grainShare);
+			Assert::AreEqual(uint8_t(0), cell.grainShareValid);
+			Assert::AreEqual(4.5, GrainLevel::kOwnerBudget4kMs);
+		}
+
+		TEST_METHOD(VectorDemand_GrainSeparationStartsEngineAndPlacement)
+		{
+			Assert::AreEqual(std::string("grain separation"),
+				std::string(VectorDemand::Name(VectorDemand::Consumer::GrainSeparation)));
+			Assert::IsTrue(VectorDemand::Starts(VectorDemand::Consumer::GrainSeparation));
+			Assert::IsFalse(VectorDemand::ReuseOnly(VectorDemand::Consumer::GrainSeparation));
+			Assert::IsTrue(VectorDemand::DomainOf(VectorDemand::Consumer::GrainSeparation) == VectorDemand::Domain::SourceField);
+
+			VectorDemand::Input in;
+			in.enabled = true;
+			in.slotsRun = true;
+			in.pairsExpected = true;
+			in.wants[static_cast<int>(VectorDemand::Consumer::GrainSeparation)] = true;
+			const VectorDemand::Decision d = VectorDemand::DecideForHost(in);
+			Assert::IsTrue(d.mode == VectorDemand::Mode::Forward, L"GrainSeparation must start forward motion engine");
+			Assert::IsTrue(d.producer, L"GrainSeparation must run motion producer");
+			Assert::IsTrue(d.Serves(VectorDemand::Consumer::GrainSeparation));
+			Assert::IsTrue(VectorDemand::StatusLine(d).find("grain separation") != std::string::npos);
+			Assert::IsTrue(VectorDemand::StatusLine(d).find("residual stabilise") == std::string::npos);
+
+			const VpSkeleton::Catalog::Placement pl = VpSkeleton::Catalog::PlacementOf(VectorDemand::Consumer::GrainSeparation);
+			Assert::IsTrue(pl.unit == VpSkeleton::Catalog::PathwayUnit::Repair);
+			Assert::AreEqual(std::string("grain separation"), std::string(pl.family));
+		}
+
+		TEST_METHOD(ConfigFields_F34SubsettingsAndSourceIdSuspiciousClipDefaults)
+		{
+			VpvRenderer::Fields f;
+			Assert::IsTrue(f.grainSeparation == GrainLevel::GrainSeparationMode::Off,
+				L"grain_separation must remain default OFF");
+			Assert::AreEqual(std::string("auto"), f.grainSepNeighbours);
+			Assert::AreEqual(4, f.grainSepDctShifts);
+			Assert::AreEqual(1.0, f.grainSepKappa);
+			Assert::IsFalse(f.sourceIdSaveSuspiciousClips,
+				L"source_id_save_suspicious_clips must default to false (off)");
+		}
+
+		TEST_METHOD(VariantOwner_FillAndFillChroma_GuardsAndCanonicalRange)
+		{
+			// Canonical(defaults) must NEVER erase explicit range even when defaults.range matches.
+			VpSkeleton::VariantKey defaults;
+			defaults.width = 1920;
+			defaults.height = 1080;
+			defaults.range = VpSkeleton::kRangeLimited;
+			defaults.planeForm = VpSkeleton::kPlaneFormClean;
+
+			VpSkeleton::VariantKey lim = defaults;
+			const VpSkeleton::VariantKey canonLim = lim.Canonical(defaults);
+			Assert::AreEqual(uint8_t(VpSkeleton::kRangeLimited), canonLim.range,
+				L"Canonical(defaults) must preserve kRangeLimited even when defaults.range == kRangeLimited");
+			Assert::IsFalse(canonLim.IsDefault(), L"Preserved range stamp keeps key non-default");
+
+			VpSkeleton::VariantKey full = defaults;
+			full.range = VpSkeleton::kRangeFull;
+			Assert::AreEqual(uint8_t(VpSkeleton::kRangeFull), full.Canonical(full).range,
+				L"Canonical(defaults) must preserve kRangeFull even when defaults.range == kRangeFull");
+
+			// Verify ReserveFor reserves 3 immutable per-frame R32F output textures for kSplitLawMulti (CRITICAL #1)
+			// and ChromaReserveFor returns 0 for unsupported kSplitLawMulti (HIGH #5).
+			VpSkeleton::VariantKey multiKey = GrainSplit::Gpu::VariantFor(1920, 1080, 1.0, 10);
+			multiKey.range = VpSkeleton::kRangeLimited;
+			multiKey.planeForm = VpSkeleton::kPlaneFormClean;
+			multiKey.splitLaw = VpSkeleton::kSplitLawMulti;
+			Assert::AreEqual(uint64_t(1920u) * uint64_t(1080u) * 4u * 3u,
+				GrainSplit::Gpu::VariantOwner::ReserveFor(multiKey),
+				L"ReserveFor(kSplitLawMulti) must reserve 3 immutable per-frame R32F textures");
+
+			VpSkeleton::VariantKey multiChroma = GrainSplit::Gpu::ChromaVariantFor(1, 960, 540, 1.0, 10);
+			multiChroma.range = VpSkeleton::kRangeLimited;
+			multiChroma.planeForm = VpSkeleton::kPlaneFormClean;
+			multiChroma.splitLaw = VpSkeleton::kSplitLawMulti;
+			Assert::AreEqual(uint64_t(0), GrainSplit::Gpu::VariantOwner::ChromaReserveFor(multiChroma),
+				L"ChromaReserveFor must return 0 for unsupported kSplitLawMulti");
+
+			// Minimal IOwnerGpuDevice stub so VariantOwner::Fill and FillChroma execute their live guard paths.
+			struct StubGpuDevice : VpSkeleton::IOwnerGpuDevice
+			{
+				int gpuDummy = 1;
+				int dispDummy = 2;
+				void* OwnerGpu() const override { return const_cast<int*>(&gpuDummy); }
+				void* OwnerDispatch() const override { return const_cast<int*>(&dispDummy); }
+				bool CreateOwnerTexture(const VpSkeleton::TexShape&, VpSkeleton::GpuMemoHandle&, std::string& why) override
+				{
+					why = "stub device";
+					return false;
+				}
+			} stubDev;
+
+			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());
+			memo.SetGpuDispatcherPresent(true);
+			memo.SetGpuDevice(&stubDev);
+			memo.SetGpuBudget(true, 512ull << 20);
+
+			GrainSplit::Gpu::VariantOwner owner;
+			Assert::IsTrue(owner.Register(memo, 1920, 1080) == VpSkeleton::SkeletonMemo::Registration::Registered);
+			Assert::IsTrue(owner.RegisterChroma(memo, 960, 540) == VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			// HIGH #3: If frame 50 already latched Single, VariantOwner::Fill MUST visibly refuse kSplitLawMulti.
+			(void)memo.LatchFrameSplitForm(50, VpSkeleton::kSplitLawSingle, "single_latched_first");
+			const VpSkeleton::AcquireResult multiAfterSingle = memo.Acquire(
+				VpSkeleton::kP10GrainSplit, 50, VpSkeleton::AcquireForm::Gpu, multiKey);
+			Assert::IsFalse(multiAfterSingle.Ok(), L"kSplitLawMulti must be refused when frame already latched Single");
+			Assert::IsTrue(owner.LastError().find("frame_split_form_latched_single") != std::string::npos,
+				L"VariantOwner::Fill must decline with frame_split_form_latched_single");
+
+			// HIGH #5: FillChroma must visibly refuse kSplitLawMulti.
+			const VpSkeleton::AcquireResult chromaMulti = memo.Acquire(
+				VpSkeleton::kP10cGrainSplitChroma, 50, VpSkeleton::AcquireForm::Gpu, multiChroma);
+			Assert::IsFalse(chromaMulti.Ok(), L"FillChroma must refuse kSplitLawMulti");
+			Assert::IsTrue(owner.LastChromaError().find("chroma_multi_split_unsupported") != std::string::npos,
+				L"FillChroma must decline with chroma_multi_split_unsupported");
+
+			// HIGH #5: FillChroma must visibly refuse unstamped range when planeForm is set.
+			VpSkeleton::VariantKey unstampedChroma = GrainSplit::Gpu::ChromaVariantFor(1, 960, 540, 1.0, 10);
+			unstampedChroma.range = VpSkeleton::kRangeUnstamped;
+			unstampedChroma.planeForm = VpSkeleton::kPlaneFormClean;
+			unstampedChroma.splitLaw = VpSkeleton::kSplitLawSingle;
+			const VpSkeleton::AcquireResult chromaUnstamped = memo.Acquire(
+				VpSkeleton::kP10cGrainSplitChroma, 50, VpSkeleton::AcquireForm::Gpu, unstampedChroma);
+			Assert::IsFalse(chromaUnstamped.Ok(), L"FillChroma must refuse unstamped range when planeForm is set");
+			Assert::IsTrue(memo.LastCause(VpSkeleton::kP10cGrainSplitChroma).find("range_unstamped") != std::string::npos,
+				L"Unstamped chroma range must visibly report range_unstamped");
+
+			// Clean up memo before stubDev leaves scope.
+			memo.ReleaseGpuSpots();
+			memo.SetGpuDevice(nullptr);
+		}
+
+		TEST_METHOD(IN49_GrainSeparationHostConnection_FadeStartEdgeAndPixelOutputs)
+		{
+			Vpv::GrainSeparationHost::Connection conn;
+
+			// Frame 1: steady non-fade, wantPixelOutputs = false.
+			const GrainSplit::LevelGpu::TemporalFrameOffer f1 = conn.BuildFrameOfferBase(
+				24.0, 100.0, 4, false, false, false, 1, true, false, false);
+			Assert::IsTrue(f1.reset == GrainLevel::Reset::None);
+			Assert::IsFalse(f1.fading);
+			Assert::IsFalse(f1.wantPixelOutputs);
+
+			// Frame 2: rising edge confirmedFade false -> true emits Reset::FadeStart + fading = true + wantPixelOutputs = true.
+			const GrainSplit::LevelGpu::TemporalFrameOffer f2 = conn.BuildFrameOfferBase(
+				24.0, 141.67, 4, false, false, false, 1, true, true, true);
+			Assert::IsTrue(f2.reset == GrainLevel::Reset::FadeStart, L"Rising fade edge must emit Reset::FadeStart");
+			Assert::IsTrue(f2.fading, L"offer.fading must be true during fade");
+			Assert::IsTrue(f2.wantPixelOutputs, L"offer.wantPixelOutputs must propagate true");
+
+			// Frame 3: sustained fade true -> true must NOT re-emit Reset::FadeStart (edge-only), while keeping fading = true.
+			const GrainSplit::LevelGpu::TemporalFrameOffer f3 = conn.BuildFrameOfferBase(
+				24.0, 183.33, 4, false, false, false, 1, true, true, true);
+			Assert::IsTrue(f3.reset == GrainLevel::Reset::None, L"Sustained fade must not re-trigger Reset::FadeStart");
+			Assert::IsTrue(f3.fading, L"offer.fading must stay true while fade continues");
+
+			// Frame 4: fade ends (true -> false).
+			const GrainSplit::LevelGpu::TemporalFrameOffer f4 = conn.BuildFrameOfferBase(
+				24.0, 225.0, 4, false, false, false, 1, true, false, false);
+			Assert::IsTrue(f4.reset == GrainLevel::Reset::None);
+			Assert::IsFalse(f4.fading);
+
+			// Frame 5: new fade start (false -> true) re-arms and emits Reset::FadeStart.
+			const GrainSplit::LevelGpu::TemporalFrameOffer f5 = conn.BuildFrameOfferBase(
+				24.0, 266.67, 4, false, false, false, 1, true, true, true);
+			Assert::IsTrue(f5.reset == GrainLevel::Reset::FadeStart, L"New fade rising edge must re-emit Reset::FadeStart");
+
+			// Precedence negative controls: discontinuity -> MotionEpoch and confirmedCut -> Cut override fade start.
+			const GrainSplit::LevelGpu::TemporalFrameOffer fDisc = conn.BuildFrameOfferBase(
+				24.0, 308.33, 4, false, true, true, 2, true, false, true);
+			Assert::IsTrue(fDisc.reset == GrainLevel::Reset::MotionEpoch);
+			const GrainSplit::LevelGpu::TemporalFrameOffer fCut = conn.BuildFrameOfferBase(
+				24.0, 350.0, 4, false, false, true, 2, true, true, true);
+			Assert::IsTrue(fCut.reset == GrainLevel::Reset::Cut);
+		}
+
+		TEST_METHOD(F87_U1ComputeOnceVariant_AxesDistinctAndPointerInvariant)
+		{
+			pl_tex_t texA{};
+			texA.params.w = 1920;
+			texA.params.h = 1080;
+			pl_tex_t texB{};
+			texB.params.w = 1920;
+			texB.params.h = 1080;
+			Assert::IsTrue(&texA != &texB, L"Distinct stack addresses required for pointer-invariance check");
+
+			const GrainSplit::Gpu::ActiveRect rect{ 0, 0, 1920, 1080 };
+			const uint64_t hA = GrainSplit::Gpu::U1ComputeOnceVariant(
+				&texA, 0, false, false, 16, 1.0, 0.0, rect,
+				VpSkeleton::kRangeLimited, VpSkeleton::kPlaneFormClean, VpSkeleton::kSplitLawSingle);
+			const uint64_t hB = GrainSplit::Gpu::U1ComputeOnceVariant(
+				&texB, 0, false, false, 16, 1.0, 0.0, rect,
+				VpSkeleton::kRangeLimited, VpSkeleton::kPlaneFormClean, VpSkeleton::kSplitLawSingle);
+			Assert::AreEqual(hA, hB, L"F87: U1ComputeOnceVariant must be invariant to raw pl_tex pointer addresses");
+
+			const uint64_t hFull = GrainSplit::Gpu::U1ComputeOnceVariant(
+				&texA, 0, false, false, 16, 1.0, 0.0, rect,
+				VpSkeleton::kRangeFull, VpSkeleton::kPlaneFormClean, VpSkeleton::kSplitLawSingle);
+			const uint64_t hUnstamped = GrainSplit::Gpu::U1ComputeOnceVariant(
+				&texA, 0, false, false, 16, 1.0, 0.0, rect,
+				VpSkeleton::kRangeUnstamped, VpSkeleton::kPlaneFormClean, VpSkeleton::kSplitLawSingle);
+			const uint64_t hRaw = GrainSplit::Gpu::U1ComputeOnceVariant(
+				&texA, 0, false, false, 16, 1.0, 0.0, rect,
+				VpSkeleton::kRangeLimited, VpSkeleton::kPlaneFormRaw, VpSkeleton::kSplitLawSingle);
+			const uint64_t hMulti = GrainSplit::Gpu::U1ComputeOnceVariant(
+				&texA, 0, false, false, 16, 1.0, 0.0, rect,
+				VpSkeleton::kRangeLimited, VpSkeleton::kPlaneFormClean, VpSkeleton::kSplitLawMulti);
+
+			Assert::AreNotEqual(hA, hFull, L"range Limited vs Full must produce distinct U1ComputeOnceVariant");
+			Assert::AreNotEqual(hA, hUnstamped, L"range Limited vs Unstamped must produce distinct U1ComputeOnceVariant");
+			Assert::AreNotEqual(hA, hRaw, L"planeForm Clean vs Raw must produce distinct U1ComputeOnceVariant");
+			Assert::AreNotEqual(hA, hMulti, L"splitLaw Single vs Multi must produce distinct U1ComputeOnceVariant");
+		}
+
+		TEST_METHOD(F34Subsettings_BuildTemporalConfigAndSchemaValidation)
+		{
+			VpvRenderer::Fields s;
+			s.grainSeparation = GrainLevel::GrainSeparationMode::Full;
+			s.grainSepNeighbours = "6";
+			s.grainSepDctShifts = 2;
+			s.grainSepKappa = 1.75;
+			const GrainSplit::LevelGpu::TemporalRuntimeConfig cfg6 =
+				Vpv::GrainSeparationHost::Connection::BuildTemporalConfig(s, false, 4, false);
+			Assert::AreEqual(6, cfg6.params.backFrames);
+			Assert::AreEqual(0, cfg6.params.aheadFrames);
+			Assert::AreEqual(2, cfg6.params.dctShifts);
+			Assert::IsTrue(std::fabs(cfg6.params.neighbourKappa - 1.75) < 1e-12);
+
+			s.grainSepNeighbours = "8";
+			s.grainSepDctShifts = 4;
+			s.grainSepKappa = 2.5;
+			const GrainSplit::LevelGpu::TemporalRuntimeConfig cfg8 =
+				Vpv::GrainSeparationHost::Connection::BuildTemporalConfig(s, false, 4, false);
+			Assert::AreEqual(6, cfg8.params.backFrames);
+			Assert::AreEqual(2, cfg8.params.aheadFrames);
+			Assert::AreEqual(4, cfg8.params.dctShifts);
+			Assert::IsTrue(std::fabs(cfg8.params.neighbourKappa - 2.5) < 1e-12);
+
+			s.grainSepNeighbours = "12";
+			const GrainSplit::LevelGpu::TemporalRuntimeConfig cfg12 =
+				Vpv::GrainSeparationHost::Connection::BuildTemporalConfig(s, false, 4, false);
+			Assert::AreEqual(8, cfg12.params.backFrames);
+			Assert::AreEqual(4, cfg12.params.aheadFrames);
+
+			// Original pathway negative control: forces GrainSeparationMode::Off.
+			const GrainSplit::LevelGpu::TemporalRuntimeConfig cfgOrig =
+				Vpv::GrainSeparationHost::Connection::BuildTemporalConfig(s, true, 4, false);
+			Assert::IsTrue(cfgOrig.mode == GrainLevel::GrainSeparationMode::Off);
+
+			// VpvSchemaKeys live validation (positive + out-of-range/malformed negative controls).
+			using V = RendererProfileConfig::ProfileSchemaHooks::Verdict;
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "grain_sep_neighbours", "auto") == V::Valid);
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "grain_sep_neighbours", "6") == V::Valid);
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "grain_sep_neighbours", "8") == V::Valid);
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "grain_sep_neighbours", "12") == V::Valid);
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "grain_sep_neighbours", "4") == V::Invalid);
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "grain_sep_neighbours", "16") == V::Invalid);
+
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "grain_sep_dct_shifts", "2") == V::Valid);
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "grain_sep_dct_shifts", "4") == V::Valid);
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "grain_sep_dct_shifts", "3") == V::Invalid);
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "grain_sep_dct_shifts", "8") == V::Invalid);
+
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "grain_sep_kappa", "0.5") == V::Valid);
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "grain_sep_kappa", "1.0") == V::Valid);
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "grain_sep_kappa", "3.0") == V::Valid);
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "grain_sep_kappa", "0.25") == V::Invalid);
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "grain_sep_kappa", "3.5") == V::Invalid);
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "grain_sep_kappa", "1/2") == V::Invalid);
+
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "source_id_save_suspicious_clips", "off") == V::Valid);
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "source_id_save_suspicious_clips", "on") == V::Valid);
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "source_id_save_suspicious_clips", "maybe") == V::Invalid);
+		}
+	};
+}

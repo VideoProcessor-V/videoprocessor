@@ -30,6 +30,7 @@
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/FallbackPlainText.h>
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/core/lib/RetiredSettings.h>
 #include <VP-V/gui/VpvLiveReloadStatus.h>
 #include <VP-V/gui/VpvShutdownAndRetry.h>
 #include <VP-V/modules/control/config/StartupConfigSplit.h>
@@ -2789,6 +2790,261 @@ namespace Batch2aRegressionTestsNs
 					settingsSrc.find("Vpv::Resync::kRefusalSettingsRebuild") != std::string::npos,
 					L"L16: LvrHostSettingsAndPathway must notify StateRefused with Classify / SettingsRebuild codes");
 			}
+		}
+
+		// Batch 2B Must-Fix #1 / S9 (GRANT-F7B): NO key or value accepted by Bill's own validator
+		// is EVER stripped from a Bill file in Original or VP-V. Exercises EVERY dithering value
+		// (including ordered_lut and all ten error_diffusion_* modes) and EVERY Bill chroma_upscaler
+		// value through ConfigFile::Load / ExtractUnsplitVpvFromHostConfig in BOTH pathways, plus
+		// SplitMixedConfigText, mixed-file negative controls, and RetiredSettings::FindKey parity.
+		TEST_METHOD(Batch2b_MustFix1_S9_PureBillDitheringAndChromaUntouchedInOriginalAndVpv)
+		{
+			ScopedLatchReset latchReset;
+
+			static const char* const kAllBillDitheringValues[] = {
+				"auto", "on", "off",
+				"blue_noise", "ordered_lut", "ordered_fixed", "white_noise",
+				"error_diffusion_simple", "error_diffusion_false_fs",
+				"error_diffusion_sierra_lite", "error_diffusion_floyd_steinberg",
+				"error_diffusion_atkinson", "error_diffusion_jarvis_judice_ninke",
+				"error_diffusion_stucki", "error_diffusion_burkes",
+				"error_diffusion_sierra2", "error_diffusion_sierra3"
+			};
+			static const char* const kAllBillChromaValues[] = {
+				"bilinear", "bicubic", "lanczos", "ewa_lanczos", "ewa_lanczossharp"
+			};
+			static const char* const kVpvOnlyChromaValues[] = {
+				"auto", "upscaler", "catmull_rom"
+			};
+
+			// 1. Direct classifier check: Bill's own validator values are NEVER Bill-incompatible.
+			for (size_t i = 0; i < sizeof(kAllBillDitheringValues) / sizeof(kAllBillDitheringValues[0]); ++i)
+			{
+				const char* val = kAllBillDitheringValues[i];
+				std::string billExpected;
+				Assert::IsTrue(
+					RendererProfileConfig::ValidateProfileSetting("scaling", "dithering", val, billExpected),
+					L"S9 fixture check: Bill RendererProfileConfig must accept every listed dithering value");
+				Assert::IsFalse(
+					Vpv::SidecarConfig::IsBillIncompatibleVpvKey("vprenderer.default", "dithering", val),
+					L"Must-Fix #1: Bill dithering value in [vprenderer.Default] must NEVER be Bill-incompatible");
+				Assert::IsFalse(
+					Vpv::SidecarConfig::IsBillIncompatibleVpvKey("vprenderer.scaling.default", "dithering", val),
+					L"Must-Fix #1: Bill dithering value in [vprenderer.scaling.Default] must NEVER be Bill-incompatible");
+			}
+			for (size_t i = 0; i < sizeof(kAllBillChromaValues) / sizeof(kAllBillChromaValues[0]); ++i)
+			{
+				const char* val = kAllBillChromaValues[i];
+				std::string billExpected;
+				Assert::IsTrue(
+					RendererProfileConfig::ValidateProfileSetting("scaling", "chroma_upscaler", val, billExpected),
+					L"S9 fixture check: Bill RendererProfileConfig must accept every listed chroma_upscaler value");
+				Assert::IsFalse(
+					Vpv::SidecarConfig::IsBillIncompatibleVpvKey("vprenderer.default", "chroma_upscaler", val),
+					L"Must-Fix #1: Bill chroma_upscaler value must NEVER be Bill-incompatible");
+				Assert::IsFalse(
+					Vpv::SidecarConfig::IsBillIncompatibleVpvKey("vprenderer.scaling.default", "chroma_upscaler", val),
+					L"Must-Fix #1: Bill chroma_upscaler value in scaling group must NEVER be Bill-incompatible");
+			}
+			// Negative controls: ONLY auto, upscaler, catmull_rom are Bill-incompatible chroma_upscaler values.
+			for (size_t i = 0; i < sizeof(kVpvOnlyChromaValues) / sizeof(kVpvOnlyChromaValues[0]); ++i)
+			{
+				const char* val = kVpvOnlyChromaValues[i];
+				std::string billExpected;
+				Assert::IsFalse(
+					RendererProfileConfig::ValidateProfileSetting("scaling", "chroma_upscaler", val, billExpected),
+					L"S9 negative control: Bill validator must reject VP-V-only chroma_upscaler value");
+				Assert::IsTrue(
+					Vpv::SidecarConfig::IsBillIncompatibleVpvKey("vprenderer.default", "chroma_upscaler", val),
+					L"S9 negative control: VP-V-only chroma_upscaler value must be Bill-incompatible");
+				Assert::IsTrue(
+					Vpv::SidecarConfig::IsBillIncompatibleVpvKey("vprenderer.scaling.default", "chroma_upscaler", val),
+					L"S9 negative control: VP-V-only chroma_upscaler value in scaling must be Bill-incompatible");
+			}
+			// Live Bill subtitle keys must never be misclassified as Bill-incompatible or retired.
+			Assert::IsFalse(Vpv::SidecarConfig::IsBillIncompatibleVpvKey("vprenderer.default", "subtitle_hold_ms", "500"));
+			Assert::IsFalse(Vpv::SidecarConfig::IsBillIncompatibleVpvKey("vprenderer.default", "subtitle_near_bar_px", "20"));
+			static const char* const kLiveBillKeys[] = {
+				"dithering", "chroma_upscaler", "deband", "upscaler", "downscaler",
+				"quality", "subtitle_hold_ms", "subtitle_near_bar_px"
+			};
+			for (size_t i = 0; i < sizeof(kLiveBillKeys) / sizeof(kLiveBillKeys[0]); ++i)
+			{
+				Assert::IsNull(RetiredSettings::FindKey(kLiveBillKeys[i]),
+					L"Must-Fix #1: RetiredSettings::FindKey must never misclassify a live Bill key");
+			}
+
+			// 2. Plain Bill file covering EVERY Bill dithering and chroma_upscaler value (specifically
+			//    including ordered_lut and error_diffusion_sierra3) loaded through ConfigFile::Load /
+			//    ExtractUnsplitVpvFromHostConfig in BOTH Original and VP-V pathways stays 100% untouched.
+			std::ostringstream billStream;
+			billStream << "[general]\nrenderer: VideoProcessor Renderer (Alpha)\npersist_profile_selection: false\n";
+			billStream << "[vprenderer.Default]\nquality: high\ndithering: ordered_lut\nchroma_upscaler: ewa_lanczossharp\nsubtitle_hold_ms: 500\nsubtitle_near_bar_px: 20\n";
+			billStream << "[vprenderer.scaling.Default]\ndithering: error_diffusion_sierra3\nchroma_upscaler: bicubic\n";
+			for (size_t i = 0; i < sizeof(kAllBillDitheringValues) / sizeof(kAllBillDitheringValues[0]); ++i)
+			{
+				billStream << "[vprenderer.scaling.dither_" << i << "]\n"
+					<< "dithering: " << kAllBillDitheringValues[i] << "\n";
+			}
+			for (size_t i = 0; i < sizeof(kAllBillChromaValues) / sizeof(kAllBillChromaValues[0]); ++i)
+			{
+				billStream << "[vprenderer.scaling.chroma_" << i << "]\n"
+					<< "chroma_upscaler: " << kAllBillChromaValues[i] << "\n";
+			}
+			const std::string plainBillText = billStream.str();
+
+			const int pathways[] = { Vpv::RunningPathway::kOriginal, Vpv::RunningPathway::kVpv };
+			for (size_t pi = 0; pi < 2; ++pi)
+			{
+				Vpv::RunningPathway::SetForTesting(pathways[pi]);
+				SettingsTestSupport::ScopedSplitConfigDir dir("b2s9bill", plainBillText, std::string());
+				ConfigFile loaded;
+				Assert::IsTrue(loaded.Load(dir.hostPath, ConfigFile::ReadPolicy::Fresh),
+					L"S9: pure Bill file must load cleanly");
+
+				std::string val;
+				Assert::IsTrue(loaded.TryGetString("vprenderer.default", "dithering", val) && val == "ordered_lut",
+					L"S9: ordered_lut in [vprenderer.Default] must NEVER be stripped in Original or VP-V");
+				Assert::IsTrue(loaded.TryGetString("vprenderer.scaling.default", "dithering", val) && val == "error_diffusion_sierra3",
+					L"S9: error_diffusion_sierra3 in [vprenderer.scaling.Default] must NEVER be stripped in Original or VP-V");
+				Assert::IsTrue(loaded.TryGetString("vprenderer.default", "subtitle_hold_ms", val) && val == "500");
+				Assert::IsTrue(loaded.TryGetString("vprenderer.default", "subtitle_near_bar_px", val) && val == "20");
+
+				for (size_t i = 0; i < sizeof(kAllBillDitheringValues) / sizeof(kAllBillDitheringValues[0]); ++i)
+				{
+					const std::string sec = "vprenderer.scaling.dither_" + std::to_string(i);
+					Assert::IsTrue(loaded.TryGetString(sec, "dithering", val),
+						L"S9: every Bill dithering value must remain present after ConfigFile::Load");
+					Assert::AreEqual(std::string(kAllBillDitheringValues[i]), val,
+						L"S9: every Bill dithering value must remain verbatim after ConfigFile::Load");
+				}
+				for (size_t i = 0; i < sizeof(kAllBillChromaValues) / sizeof(kAllBillChromaValues[0]); ++i)
+				{
+					const std::string sec = "vprenderer.scaling.chroma_" + std::to_string(i);
+					Assert::IsTrue(loaded.TryGetString(sec, "chroma_upscaler", val),
+						L"S9: every Bill chroma_upscaler value must remain present after ConfigFile::Load");
+					Assert::AreEqual(std::string(kAllBillChromaValues[i]), val,
+						L"S9: every Bill chroma_upscaler value must remain verbatim after ConfigFile::Load");
+				}
+
+				// SplitMixedConfigText must treat the pure Bill file as pure Bill (zero VP-V split).
+				std::string splitBill, splitVpv;
+				Vpv::SidecarConfig::SplitMixedConfigText(plainBillText, splitBill, splitVpv);
+				Assert::IsTrue(splitVpv.empty(),
+					L"S9: pure Bill file with ordered_lut / error_diffusion_* must produce empty splitVpv");
+				Assert::IsTrue(splitBill.find("dithering: ordered_lut") != std::string::npos &&
+					splitBill.find("dithering: error_diffusion_sierra3") != std::string::npos,
+					L"S9: SplitMixedConfigText must preserve all legal Bill dithering lines in outBillText");
+			}
+
+			// 3. Mixed-file negative control: when a host file actually mixes [vpv] + catmull_rom with
+			//    legal Bill dithering (error_diffusion_sierra3, ordered_lut) and bicubic, ONLY the
+			//    Bill-incompatible entries ([vpv], catmull_rom) are stripped from Bill's in-memory ConfigFile.
+			{
+				const std::string mixedText =
+					"[general]\nrenderer: VP Renderer\n"
+					"[vpv]\npipeline_original_pathway: off\n"
+					"[vprenderer.Default]\nquality: high\nchroma_upscaler: catmull_rom\ndithering: error_diffusion_sierra3\n"
+					"[vprenderer.scaling.Default]\nchroma_upscaler: bicubic\ndithering: ordered_lut\n";
+				SettingsTestSupport::ScopedSplitConfigDir dir("b2s9mix", mixedText, std::string());
+				ConfigFile loaded;
+				Assert::IsTrue(loaded.Load(dir.hostPath, ConfigFile::ReadPolicy::Fresh));
+
+				std::string val;
+				Assert::IsFalse(loaded.HasSection("vpv"),
+					L"S9 negative control: [vpv] section must be stripped from mixed host ConfigFile");
+				Assert::IsFalse(loaded.TryGetString("vprenderer.default", "chroma_upscaler", val),
+					L"S9 negative control: Bill-incompatible chroma_upscaler: catmull_rom must be stripped");
+				Assert::IsTrue(loaded.TryGetString("vprenderer.default", "dithering", val) && val == "error_diffusion_sierra3",
+					L"S9: legal Bill dithering error_diffusion_sierra3 must stay intact even in a mixed host file");
+				Assert::IsTrue(loaded.TryGetString("vprenderer.scaling.default", "dithering", val) && val == "ordered_lut",
+					L"S9: legal Bill dithering ordered_lut must stay intact even in a mixed host file");
+				Assert::IsTrue(loaded.TryGetString("vprenderer.scaling.default", "chroma_upscaler", val) && val == "bicubic",
+					L"S9: legal Bill chroma_upscaler bicubic must stay intact in a mixed host file");
+			}
+		}
+
+		// Batch 2B S8: OrderSidecarSectionsForApply tier 3 — if the user chose "Default" manually,
+		// apply "Default" LAST so manual choice wins over matching sidecar rules; when "Default" is
+		// only automatic, matching sidecar rules continue to win over "Default".
+		TEST_METHOD(Batch2b_S8_ManualDefaultProfileWinsOverMatchingSidecarRule)
+		{
+			const std::string vpvText =
+				"[vpv]\npipeline_original_pathway: off\n"
+				"[vprenderer.Default]\ndeband_vp: off\n"
+				"[vprenderer.RuleMatch]\nwhen: $ambient == \"lit\"\ndeband_vp: on\n"
+				"[vprenderer.Custom]\ndeband_vp: on\n";
+			SettingsTestSupport::ScopedSplitConfigDir dir(
+				"b2s8",
+				"[general]\nrenderer: VP Renderer\npersist_profile_selection: false\n"
+				"[vprenderer.Default]\nquality: high\n"
+				"[vprenderer.RuleMatch]\nquality: high\n",
+				vpvText);
+			ConfigFile vpvCfg;
+			Assert::IsTrue(vpvCfg.Load(dir.vpvPath, ConfigFile::ReadPolicy::Fresh));
+
+			Vpv::ProfileRules::RuleVariables vars;
+			vars.ambient = "lit";
+			const DisplayRuleExpression::ValueLookup lookup = Vpv::ProfileRules::WrapLookup(
+				DisplayRuleExpression::ValueLookup(), vars);
+
+			// Case 1 (negative control): automatic "Default" (manualSelection == false) applies FIRST,
+			// so matching rule [vprenderer.RuleMatch] runs LAST and wins.
+			{
+				const std::vector<Vpv::ProfileRules::SidecarSectionApplyEntry> hostAuto = {
+					{ "vprenderer.default", "Default", false, false }
+				};
+				std::string err;
+				const auto ordered = Vpv::ProfileRules::OrderSidecarSectionsForApply(
+					vpvCfg, lookup, hostAuto, true, &err);
+				Assert::IsTrue(err.empty(), std::wstring(err.begin(), err.end()).c_str());
+				Assert::AreEqual<size_t>(2u, ordered.size(),
+					L"S8 negative control: automatic Default + matching RuleMatch must yield 2 sections");
+				Assert::AreEqual(std::string("vprenderer.default"), ConfigFile::NormalizeName(ordered[0].section),
+					L"S8 negative control: automatic Default must apply first (Tier 1)");
+				Assert::AreEqual(std::string("vprenderer.rulematch"), ConfigFile::NormalizeName(ordered[1].section),
+					L"S8 negative control: matching sidecar rule must apply after automatic Default");
+			}
+
+			// Case 2 (S8 core fix): manual "Default" (manualSelection == true) is deferred to Tier 3
+			// and applies STRICTLY LAST so manual choice wins over matching [vprenderer.RuleMatch].
+			{
+				const std::vector<Vpv::ProfileRules::SidecarSectionApplyEntry> hostManual = {
+					{ "vprenderer.default", "Default", false, true }
+				};
+				std::string err;
+				const auto ordered = Vpv::ProfileRules::OrderSidecarSectionsForApply(
+					vpvCfg, lookup, hostManual, true, &err);
+				Assert::IsTrue(err.empty(), std::wstring(err.begin(), err.end()).c_str());
+				Assert::AreEqual<size_t>(2u, ordered.size(),
+					L"S8: manual Default + matching RuleMatch must yield 2 sections");
+				Assert::AreEqual(std::string("vprenderer.rulematch"), ConfigFile::NormalizeName(ordered[0].section),
+					L"S8: matching sidecar rule must apply before manually chosen Default");
+				Assert::AreEqual(std::string("vprenderer.default"), ConfigFile::NormalizeName(ordered[1].section),
+					L"S8: manually chosen Default must apply LAST (Tier 3) and beat matching rule");
+				Assert::IsTrue(ordered[1].manualSelection);
+			}
+
+			// Case 3: manual non-default ("Custom") continues to apply last after Default and RuleMatch.
+			{
+				const std::vector<Vpv::ProfileRules::SidecarSectionApplyEntry> hostCustom = {
+					{ "vprenderer.custom", "Custom", false, true }
+				};
+				std::string err;
+				const auto ordered = Vpv::ProfileRules::OrderSidecarSectionsForApply(
+					vpvCfg, lookup, hostCustom, true, &err);
+				Assert::IsTrue(err.empty());
+				Assert::AreEqual<size_t>(3u, ordered.size());
+				Assert::AreEqual(std::string("vprenderer.default"), ConfigFile::NormalizeName(ordered[0].section));
+				Assert::AreEqual(std::string("vprenderer.rulematch"), ConfigFile::NormalizeName(ordered[1].section));
+				Assert::AreEqual(std::string("vprenderer.custom"), ConfigFile::NormalizeName(ordered[2].section));
+			}
+
+			// Case 4: verify OnApplyApplicationState reads snapshot.manualSelections into manualSelection.
+			const std::string hostSrc = ReadRepoFile("src\\VP-V\\host\\LvrHostSettingsAndPathway.cpp");
+			Assert::IsTrue(hostSrc.find("snapshot.manualSelections.find(group)") != std::string::npos &&
+				hostSrc.find("hostSelectedSections.push_back({ sec, profileName, false, isManual });") != std::string::npos,
+				L"S8: OnApplyApplicationState must pass manualSelection from snapshot.manualSelections");
 		}
 	};
 }

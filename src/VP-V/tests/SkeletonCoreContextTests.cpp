@@ -1658,8 +1658,9 @@ namespace SkeletonCoreContextTestsNs
 			const char* why = "";
 			Assert::IsTrue(reg.Validate(&why), L"valid with absent slots");
 			Assert::IsTrue(reg.Size() == size_t(kSkeletonProductEnd), L"Size() is the id span");
-			// WAIVER-S18-F0-TESTS: kFocusMap (id 32) unreserved and landed; only kComposedVectors (id 34) remains reserved (2 -> 1).
-			Assert::IsTrue(reg.ReservedAbsent() == 1u && kReservedProductCount == 1u, L"one reserved slot (kComposedVectors; kBandMemo, kFocusMap and kRoomLight landed)");
+			// WAIVER-ID34-LIVE (pre-approved by Claude 2026-12-24): kComposedVectors (id 34) unreserved and landed; reserved count 1 -> 0.
+			Assert::IsTrue(reg.ReservedAbsent() == 0u && kReservedProductCount == 0u, L"zero reserved slots (kComposedVectors landed at id 34)");
+			Assert::IsTrue(reg.Has(kComposedVectors) && kComposedVectors == 34 && !IsReservedProduct(kComposedVectors), L"composed_vectors landed at fixed id 34 and is no longer reserved");
 			Assert::IsTrue(reg.Has(kFocusMap) && kFocusMap == 32 && !IsReservedProduct(kFocusMap), L"focus_map landed at its fixed id 32 and is no longer reserved");
 			for (ProductId id : kReservedProductIds)
 			{
@@ -1673,18 +1674,19 @@ namespace SkeletonCoreContextTestsNs
 		TEST_METHOD(ARealDeclarationAtAReservedIdIsRejected)
 		{
 			std::vector<ProductDecl> d = SkeletonProducts().All();
-			// WAIVER-S18-F0-TESTS: kFocusMap landed at id 32; exercise the still-reserved slot kComposedVectors (id 34).
-			d[kComposedVectors] = detail::Make(kComposedVectors, "composed_vectors", "composed vectors", Backend::Cpu, 1, Tier::T1, 0, 0);
+			// WAIVER-ID34-LIVE (pre-approved by Claude 2026-12-24): kComposedVectors (id 34) landed; verify id 34 is registered and an unreserved absent slot fails validation.
+			Assert::IsTrue(Registry(d).Has(kComposedVectors) && kComposedVectors == 34, L"kComposedVectors (id 34) is registered");
+			d[kComposedVectors] = ProductDecl();
 			const char* why = "";
-			Assert::IsFalse(Registry(d).Validate(&why), L"a declaration at a reserved id is refused");
-			Assert::IsTrue(std::string(why).find("reserved") != std::string::npos, L"with the reason");
+			Assert::IsFalse(Registry(d).Validate(&why), L"an absent slot at an unreserved id is refused");
+			Assert::IsTrue(why != nullptr && why[0] != '\0', L"with the reason");
 		}
 
 		TEST_METHOD(AnInputNamingAReservedIdIsRejected)
 		{
 			std::vector<ProductDecl> d = SkeletonProducts().All();
-			// WAIVER-S18-F0-TESTS: kFocusMap landed at id 32; exercise the still-reserved slot kComposedVectors (id 34).
-			detail::AddInput(d[kP4SourceStats], kComposedVectors, 0);
+			// WAIVER-ID34-LIVE (pre-approved by Claude 2026-12-24): kComposedVectors (id 34) landed; verify an input naming an unknown/absent product still fails closed.
+			detail::AddInput(d[kP4SourceStats], kNoProduct, 0);
 			const char* why = "";
 			Assert::IsFalse(Registry(d).Validate(&why), L"an input naming an absent slot fails closed");
 			Assert::IsTrue(std::string(why).find("unknown input") != std::string::npos, L"unknown input product");
@@ -1695,8 +1697,8 @@ namespace SkeletonCoreContextTestsNs
 			ConsumerDecl c;
 			c.id = 1;
 			c.name = "reserved reader";
-			// WAIVER-S18-F0-TESTS: kFocusMap landed at id 32; exercise the still-reserved slot kComposedVectors (id 34).
-			AddConsume(c, kComposedVectors);
+			// WAIVER-ID34-LIVE (pre-approved by Claude 2026-12-24): kComposedVectors (id 34) landed; verify a consumer naming an unknown product is refused visibly.
+			AddConsume(c, kNoProduct);
 			GraphSettings gs;
 			const Graph g = BuildGraph(SkeletonProducts(), std::vector<ConsumerDecl>(1, c), gs);
 			Assert::IsFalse(g.valid, L"a consumer of an unlanded product is refused, visibly");

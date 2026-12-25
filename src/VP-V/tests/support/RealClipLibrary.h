@@ -485,8 +485,12 @@ namespace RealClip
 			if (threads.empty())
 				threads = "3";
 			std::string cmd = Quote(m.ffmpeg) + " -v error -nostdin -threads " + threads + " -i " + Quote(m.FullPath(c));
+			// F68 (waiver granted in AUDIT-BATCH-2B.md): preserve limited-range luma codes instead
+			// of ffmpeg's full-range gray stretch (chain cleanly with any caller -vf filter).
 			if (!filter.empty())
-				cmd += " -vf " + Quote(filter);
+				cmd += " -vf " + Quote(filter + ",format=yuv420p,extractplanes=y");
+			else
+				cmd += " -vf format=yuv420p,extractplanes=y";
 			cmd += " -fps_mode passthrough -an -f rawvideo -pix_fmt gray -";
 			return m_pipe.Start(cmd, error);
 		}

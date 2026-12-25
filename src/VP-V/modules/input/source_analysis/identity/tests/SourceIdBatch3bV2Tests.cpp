@@ -1,0 +1,805 @@
+/*
+ * Copyright(C) 2026 VP-V contributors
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+// Batch 3B (F97 Source Identity, safe subset — strictly excluding H1 & H2) V2 regression tests.
+// Covers:
+//   - H3: Monotone non-increasing LLR (all 4 classes + s0 == s1 linear case + ChainEvidence positive-tail pinning + negative control)
+//   - SID-11: Chain-alone sub-harmonic roll-off disambiguation (unit + ChainEstimator wiring + negative control + kJointLatchE1cPassed == false)
+//   - SID-20: Unreadable look-ahead refusal (!informative never agrees) + black frame & readable agreeing cut immediate commit (duration == 0.0)
+//   - SID-32: Honest chroma origin status label while preserving W1 golden "; SID safety rules: off"
+//   - SID-44: Local-only suspicious-clip saver (default off, UNC/traversal rejection, real disk writes, rolling cap + real disk eviction)
+//   - L1: Preserve earlier pending nextDueMs when nativeHeld/dwell (true atomic CAS) + negative control
+//   - L2: DumpR4 includes rasterW,rasterH while EvalsHeaderV4() remains 77 columns
+//   - L3: Worker Run() try/catch counts workerExceptions, posts notice, surfaces status, and survives to process next job
+//   - L7: DoReset() clears shot-start state so post-discontinuity blank/fade shots are not suppressed
+//   - AbrStepDetector steady picture & AbrNoticePolicy drop-once
+// Pure C++14, top-level TEST_CLASS (never in anonymous namespace).
+// Registered in src/VP-V/build/VideoProcessor-Test.vcxproj.items.props by the Coordinator.
+#include "pch.h"
+#include "CppUnitTest.h"
+
+#include "ChainEstimatorFixtures.h"
+#include "SidSynthSnapshot.h"
+
+#include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
+#include <VP-V/modules/input/source_analysis/identity/AbrNoticePolicy.h>
+#include <VP-V/modules/input/source_analysis/identity/AbrStepDetector.h>
+#include <VP-V/modules/input/source_analysis/identity/SidDiagDump.h>
+#include <VP-V/modules/input/source_analysis/identity/chain/ChainCommon.h>
+#include <VP-V/modules/input/source_analysis/identity/chain/ChainEstimator.h>
+#include <VP-V/modules/input/source_analysis/identity/chain/ChainEvidence.h>
+#include <VP-V/modules/input/source_analysis/identity/chain/ChainNullTables.h>
+#include <VP-V/modules/input/source_analysis/identity/chain/ChainStatus.h>
+#include <VP-V/modules/input/source_analysis/identity/chain/SidGates.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#include <process.h>
+#else
+#include <dirent.h>
+#endif
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace Tests
+{
+	namespace SourceIdBatch3bV2
+	{
+		namespace C = SourceIdentity::Chain;
+		namespace D = SourceIdentity::Diag;
+		namespace G = SourceIdentity::Geometry;
+
+		inline std::string UniqueTempBase(const char* prefix)
+		{
+			static std::atomic<uint64_t> seq{ 0 };
+			const uint64_t id = seq.fetch_add(1, std::memory_order_relaxed) + 1;
+			std::string base = "C:\\Windows\\Temp";
+#ifdef _MSC_VER
+			char* v = nullptr;
+			size_t len = 0;
+			if (_dupenv_s(&v, &len, "TEMP") == 0 && v != nullptr && v[0] != '\0')
+				base = v;
+			if (v != nullptr)
+				std::free(v);
+			const int pid = _getpid();
+#else
+			const char* v = std::getenv("TMPDIR");
+			if (v != nullptr && v[0] != '\0')
+				base = v;
+			const int pid = 0;
+#endif
+			if (!base.empty() && base[base.size() - 1] != '\\' && base[base.size() - 1] != '/')
+				base += "\\";
+			return base + prefix + "_" + std::to_string(pid) + "_" + std::to_string(id);
+		}
+
+		inline bool FileExists(const std::string& path)
+		{
+			std::ifstream f(path.c_str(), std::ios::in | std::ios::binary);
+			return f.is_open();
+		}
+
+		inline uint64_t FileSizeBytes(const std::string& path)
+		{
+			std::ifstream f(path.c_str(), std::ios::in | std::ios::binary | std::ios::ate);
+			if (!f.is_open())
+				return 0;
+			const std::streamoff sz = f.tellg();
+			return sz > 0 ? static_cast<uint64_t>(sz) : 0;
+		}
+
+		struct ScopedEnvVar
+		{
+			std::string name;
+			bool hadOld = false;
+			std::string oldVal;
+
+			ScopedEnvVar(const char* n, const std::string& val) : name(n)
+			{
+#ifdef _MSC_VER
+				char* v = nullptr;
+				size_t len = 0;
+				if (_dupenv_s(&v, &len, n) == 0 && v != nullptr)
+				{
+					hadOld = true;
+					oldVal = v;
+					std::free(v);
+				}
+				_putenv_s(n, val.c_str());
+#else
+				const char* v = std::getenv(n);
+				if (v != nullptr)
+				{
+					hadOld = true;
+					oldVal = v;
+				}
+				setenv(n, val.c_str(), 1);
+#endif
+			}
+			~ScopedEnvVar()
+			{
+#ifdef _MSC_VER
+				_putenv_s(name.c_str(), hadOld ? oldVal.c_str() : "");
+#else
+				if (hadOld)
+					setenv(name.c_str(), oldVal.c_str(), 1);
+				else
+					unsetenv(name.c_str());
+#endif
+			}
+		};
+
+		struct ScopedTempFile
+		{
+			std::string path;
+			explicit ScopedTempFile(const std::string& p) : path(p) { std::remove(path.c_str()); }
+			~ScopedTempFile() { std::remove(path.c_str()); }
+		};
+
+		struct ScopedTempDir
+		{
+			std::string dir;
+			std::vector<std::string> files;
+			explicit ScopedTempDir(const std::string& d) : dir(d) {}
+			void Track(const std::string& f) { files.push_back(f); }
+			~ScopedTempDir()
+			{
+				for (size_t i = 0; i < files.size(); ++i)
+					std::remove(files[i].c_str());
+#ifdef _WIN32
+				const std::string pattern = dir + "\\*";
+				struct __finddata64_t fd;
+				const intptr_t h = _findfirst64(pattern.c_str(), &fd);
+				if (h != -1)
+				{
+					do
+					{
+						if ((fd.attrib & _A_SUBDIR) != 0)
+							continue;
+						const std::string nm(fd.name);
+						if (nm != "." && nm != "..")
+							std::remove((dir + "\\" + nm).c_str());
+					} while (_findnext64(h, &fd) == 0);
+					_findclose(h);
+				}
+				_rmdir(dir.c_str());
+#else
+				DIR* d = opendir(dir.c_str());
+				if (d != nullptr)
+				{
+					struct dirent* ent = nullptr;
+					while ((ent = readdir(d)) != nullptr)
+					{
+						const std::string nm(ent->d_name);
+						if (nm != "." && nm != "..")
+							std::remove((dir + "/" + nm).c_str());
+					}
+					closedir(d);
+				}
+				rmdir(dir.c_str());
+#endif
+			}
+		};
+
+		inline C::CandidateResult MakeCandidate(int n, double lineStat, double base)
+		{
+			C::CandidateResult cr;
+			cr.nProposed = n;
+			cr.n = n;
+			cr.valid = true;
+			cr.exactDone = true;
+			cr.kernel = 0;
+			cr.family = static_cast<int>(C::Family::Bilinear);
+			cr.stat = lineStat;
+			cr.lineCount = 32;
+			cr.segCount = 16;
+			cr.lineStat.assign(32, lineStat);
+			cr.lineBase.assign(32, base);
+			cr.lineRms.assign(32, 0.3);
+			cr.segSum.assign(32 * 16, 1.0);
+			cr.segRows.assign(32 * 16, C::kSegPx);
+			cr.segStat.assign(32 * 16, lineStat);
+			cr.segBase.assign(32 * 16, base);
+			return cr;
+		}
+
+		inline SourceResolutionMonitor::Snapshot MakeUpscaleSnap(
+			double declaredRatio, double confidence, unsigned long long moments, unsigned long long frames, bool black = false)
+		{
+			SourceResolutionMonitor::Snapshot s;
+			s.reading = true;
+			s.nativeWidth = 3840;
+			s.nativeHeight = 2160;
+			s.liveRatio = declaredRatio;
+			s.declaredRatio = declaredRatio;
+			s.frameRatio = declaredRatio;
+			s.confidence = confidence;
+			s.moments = moments;
+			s.cuts = moments;
+			s.frames = frames;
+			s.momentSpan = 0.5;
+			s.frameBlack = black;
+			s.frameBlank = black;
+			return s;
+		}
+
+		TEST_CLASS(SourceIdBatch3bV2Tests)
+		{
+		public:
+			// H3: monotone non-increasing LLR across -0.60..+1.00 for all 4 classes + equal-sd linear case,
+			// negative control showing raw parabolic LLR turns falsely positive on the positive tail,
+			// and ChainEvidence positive-tail pinning counter check.
+			TEST_METHOD(H3_MonotoneLogLikelihoodRatio_NeverRisesOnPositiveTail_AndHandlesEqualSd)
+			{
+				const C::NullTables t = C::NullTables::Placeholder();
+				for (int c = 0; c < C::kNullClassCount; ++c)
+				{
+					const double xMin = t.StatAtMinimum(c);
+					Assert::IsTrue(std::isfinite(xMin), L"StatAtMinimum must be finite");
+					const double fMin = t.MonotoneLogLikelihoodRatio(c, xMin);
+					Assert::IsTrue(std::isfinite(fMin) && fMin < 0.0, L"H3 minimum LLR must remain strictly negative");
+					double prev = t.MonotoneLogLikelihoodRatio(c, -0.60);
+					for (int i = 1; i <= 160; ++i)
+					{
+						const double stat = -0.60 + 0.01 * static_cast<double>(i);
+						bool pinned = false;
+						const double cur = t.MonotoneLogLikelihoodRatio(c, stat, &pinned);
+						Assert::IsTrue(std::isfinite(cur), L"MonotoneLogLikelihoodRatio must remain finite");
+						Assert::IsTrue(cur <= prev + 1e-12, L"H3 monotone LLR must never rise as stat increases");
+						if (stat > xMin)
+						{
+							Assert::IsTrue(pinned, L"stat > xMin must set positive-tail pinned flag");
+							Assert::AreEqual(fMin, cur, 1e-12, L"positive tail must stay pinned at f(xMin) < 0, never 0");
+						}
+						prev = cur;
+					}
+					// In-test negative control: raw parabolic LLR turns falsely positive on the positive tail.
+					const double rawFarPos = t.LogLikelihoodRatio(c, 0.20);
+					Assert::IsTrue(rawFarPos > 0.0, L"negative control: raw LLR turns falsely positive at stat = +0.20");
+				}
+
+				// Equal-sd linear case (s0 == s1 => denom == 0 <= 1e-12): must be finite, non-increasing, and negative on positive tail.
+				C::NullTables eq = C::NullTables::Placeholder();
+				for (int c = 0; c < C::kNullClassCount; ++c)
+				{
+					eq.nul[c].mean = -0.05;
+					eq.nul[c].sd = 0.10;
+					eq.alt[c].mean = -0.30;
+					eq.alt[c].sd = 0.10;
+				}
+				const double eqMin = eq.StatAtMinimum(C::kClassGeneric);
+				Assert::AreEqual(-0.05, eqMin, 1e-12, L"s0 == s1 StatAtMinimum must return finite nul.mean");
+				double eqPrev = eq.MonotoneLogLikelihoodRatio(C::kClassGeneric, -0.60);
+				for (int i = 1; i <= 160; ++i)
+				{
+					const double stat = -0.60 + 0.01 * static_cast<double>(i);
+					const double cur = eq.MonotoneLogLikelihoodRatio(C::kClassGeneric, stat);
+					Assert::IsTrue(std::isfinite(cur), L"equal-sd monotone LLR must be finite");
+					Assert::IsTrue(cur <= eqPrev + 1e-12, L"equal-sd monotone LLR must never rise");
+					if (stat >= eqMin)
+						Assert::IsTrue(cur < 0.0, L"equal-sd monotone LLR must stay strictly negative on positive tail");
+					eqPrev = cur;
+				}
+
+				// Non-finite input guard (NaN / +Inf): must pin safely at f(xMin) < 0 instead of propagating NaN.
+				bool nanPinned = false;
+				const double nanLlr = t.MonotoneLogLikelihoodRatio(C::kClassGeneric, std::numeric_limits<double>::quiet_NaN(), &nanPinned);
+				Assert::IsTrue(nanPinned, L"NaN stat must pin at minimum");
+				Assert::IsTrue(std::isfinite(nanLlr) && nanLlr < 0.0, L"NaN stat must return finite negative f(xMin)");
+
+				// End-to-end ChainEvidence check: positive-tail candidate stat = +0.20 gets negative increment, bumps counter, and clears on Reset().
+				C::ChainEvidence ev;
+				C::VerifyResult vr;
+				vr.candidates.push_back(MakeCandidate(1920, 0.20, 5.0));
+				C::AxisObservation obs;
+				obs.verify = &vr;
+				obs.axisLen = 3840;
+				obs.floorCodes = 0.29;
+				obs.probeRan = true;
+				obs.probeSeen = false;
+				obs.shotId = 1;
+				obs.timeUs = 0;
+				obs.rasterW = 3840;
+				obs.rasterH = 2160;
+				C::EvidenceUpdate up;
+				Assert::IsTrue(ev.Submit(0, obs, up));
+				Assert::AreEqual(1, up.candidateCount);
+				Assert::IsTrue(up.cand[0].informative);
+				Assert::IsTrue(up.cand[0].increment < 0.0, L"ChainEvidence must yield negative increment on stat = +0.20");
+				Assert::AreEqual(uint64_t(1), ev.PositiveTailPinnedCount(), L"positive-tail pin counter must increment");
+				ev.Reset();
+				Assert::AreEqual(uint64_t(0), ev.PositiveTailPinnedCount(), L"ChainEvidence::Reset() must clear positive-tail pin counter");
+			}
+
+			// SID-11: chain-alone sub-harmonic roll-off disambiguation (unit + real ChainEstimator wiring + negative control).
+			TEST_METHOD(Sid11_ChainAloneHarmonicCheck_KeepsHalfOverQuarterHarmonic)
+			{
+				Assert::IsFalse(C::Gates::kJointLatchE1cPassed, L"kJointLatchE1cPassed must remain false");
+				Assert::IsTrue(C::IsSubHarmonicRatio(540, 1080));
+				Assert::IsTrue(C::IsSubHarmonicRatio(360, 1080));
+				Assert::IsTrue(C::IsSubHarmonicRatio(720, 1080));
+				Assert::IsFalse(C::IsSubHarmonicRatio(864, 1080), L"4/5 is not a sub-harmonic target");
+
+				uint32_t reasons = 0u;
+				// True 1/2 upscale (1080 on 2160) with a strong 1/4 harmonic dip (540 on 2160): HF energy remains between f_N(1/4) and f_N(1/2).
+				const int picked = C::DisambiguateSubHarmonicRollOff(540, 1080, 0.45, 0.10, reasons);
+				Assert::AreEqual(1080, picked, L"1/2 upscale must win over 1/4 harmonic dip when HF energy remains");
+				Assert::IsTrue((reasons & C::kReasonHarmonicDisambiguated) != 0u, L"reason bit must record disambiguation");
+
+				// Negative control: genuine 1/4 upscale whose energy strictly rolls off below f_N(1/4).
+				uint32_t reasonsLow = 0u;
+				const int pickedLow = C::DisambiguateSubHarmonicRollOff(540, 1080, 0.03, 0.10, reasonsLow);
+				Assert::AreEqual(540, pickedLow, L"true 1/4 upscale with strict roll-off must keep 540");
+				Assert::AreEqual(0u, reasonsLow & C::kReasonHarmonicDisambiguated, L"no disambiguation bit when roll-off confirms nLo");
+
+				// Real ChainEstimator chain-alone integration check (jointLatch OFF, kJointLatchE1cPassed == false):
+				// On 3840x2160 with convention-driven proposals, 3 bilinear 1/4 (960x540) frames in Shot 1 saturate both
+				// 960/540 and its 2x super-grid 1920/1080 at the exact same shot cap (+7.43 nats), so ChainEvidence::Own's
+				// smaller-n tie-breaker makes 1/4 lead 1/2:
+				//   (1) Negative control on frame 3 (genuine 1/4): HF band rolls off (< 0.10), so 960x540 stays and bit is 0.
+				//   (2) Trigger on frame 4 (same shot, broadband 1/2 Lanczos3 1920x1080): 960/540 STILL leads 1920/1080 in
+				//       evidence (shotSum >= +12 capped to +7.43 == 1920's +7.43), while HF band energy in
+				//       [1.05*f_N(1/4), 0.90*f_N(1/2)] exceeds kHarmonicRollOffThreshold -> Process() genuinely fires
+				//       DisambiguateSubHarmonicRollOff, picks 1920x1080, and sets kReasonHarmonicDisambiguated on both axes.
+				{
+					constexpr int kLanczos3 = 5;
+					C::EstimatorSettings es;
+					es.evidence.minShotDwellSec = 0.0;
+					es.conventionDrivenProposals = true;
+					ChainFx::ManualClock clock;
+					C::ChainEstimator est(es, clock.Fn());
+					est.SetSynchronous(true);
+					est.SetMode(C::EstimatorMode::Shadow);
+
+					for (int i = 0; i < 3; ++i)
+					{
+						clock.Set(static_cast<double>(i) * 1000.0);
+						const C::LineSnapshot snap14 = SidSynth::MakeSynthSnapshot(
+							SidSynth::kUhdW, SidSynth::kUhdH, 960, 540, SidSynth::kBilinear, 1,
+							static_cast<uint64_t>(i + 1), static_cast<int64_t>(i) * 1000000, 101ull, i == 0);
+						Assert::IsTrue(est.SubmitLines(snap14));
+					}
+					G::Record recQuarter;
+					Assert::IsTrue(est.Held().ReadLatest(0, recQuarter));
+					Assert::IsTrue(std::abs(recQuarter.measured[0].n - 960) <= 2, L"negative control: genuine 1/4 H must keep 960");
+					Assert::IsTrue(std::abs(recQuarter.measured[1].n - 540) <= 2, L"negative control: genuine 1/4 V must keep 540");
+					Assert::AreEqual(0u, recQuarter.measured[0].reasonBits & C::kReasonHarmonicDisambiguated,
+						L"negative control: genuine 1/4 H must keep kReasonHarmonicDisambiguated == 0");
+					Assert::AreEqual(0u, recQuarter.measured[1].reasonBits & C::kReasonHarmonicDisambiguated,
+						L"negative control: genuine 1/4 V must keep kReasonHarmonicDisambiguated == 0");
+
+					clock.Set(3000.0);
+					const C::LineSnapshot snapHalf = SidSynth::MakeSynthSnapshot(
+						SidSynth::kUhdW, SidSynth::kUhdH, 1920, 1080, kLanczos3, 1,
+						4u, 3000000, 202ull, false);
+					Assert::IsTrue(est.SubmitLines(snapHalf));
+					G::Record recHalf;
+					Assert::IsTrue(est.Held().ReadLatest(0, recHalf));
+					Assert::IsTrue(std::abs(recHalf.measured[0].n - 1920) <= 2,
+						L"SID-11 integration: chain-alone must disambiguate 960 -> 1920 when HF energy remains");
+					Assert::IsTrue(std::abs(recHalf.measured[1].n - 1080) <= 2,
+						L"SID-11 integration: chain-alone must disambiguate 540 -> 1080 when HF energy remains");
+					Assert::IsTrue((recHalf.measured[0].reasonBits & C::kReasonHarmonicDisambiguated) != 0u,
+						L"SID-11 integration: H must set kReasonHarmonicDisambiguated");
+					Assert::IsTrue((recHalf.measured[1].reasonBits & C::kReasonHarmonicDisambiguated) != 0u,
+						L"SID-11 integration: V must set kReasonHarmonicDisambiguated");
+					est.Stop();
+				}
+			}
+
+			// SID-20: unreadable look-ahead (!informative) must NEVER count as agreement, while confirmed black frames
+			// and cuts with readable agreeing look-ahead still commit immediately (nextFadeSeconds == 0.0).
+			TEST_METHOD(Sid20_Monitor_RejectsUnreadableLookAhead_CommitsBlackAndAgreeingCutImmediately)
+			{
+				// 1. Protection case: unreadable look-ahead (informative == false) must be rejected even if ratio matches wanted.
+				{
+					SourceResolutionMonitor::Monitor m;
+					m.InjectResultForTest(MakeUpscaleSnap(0.5, 0.95, 3, 10), 10);
+					std::string why;
+					double fx = 1.0, fy = 1.0;
+					m.AutoFactors(3840, 2160, 0.8, why, fx, fy, 1.0, 10);
+					Assert::AreEqual(1.0, fx, 1e-12, L"arm frame waits for cut/black");
+					Assert::AreEqual(1.0, fy, 1e-12);
+
+					SourceResolutionMonitor::Monitor::AheadState unread;
+					unread.eventSequence = 11;
+					unread.targetSequence = 12;
+					unread.ready = true;
+					unread.informative = false;
+					unread.ratio = 0.5;
+					m.SetAheadForTest(unread, 12);
+
+					m.AutoFactors(3840, 2160, 0.8, why, fx, fy, 1.5, 11);
+					Assert::AreEqual(1.0, fx, 1e-12, L"SID-20: unreadable look-ahead must NOT commit re-base");
+					Assert::AreEqual(1.0, fy, 1e-12);
+					Assert::AreEqual(1ull, m.Ahead().cancelled, L"unreadable look-ahead must count as cancelled");
+					Assert::AreEqual(0ull, m.Ahead().verified, L"unreadable look-ahead must not count as verified");
+				}
+
+				// 2. Positive control: readable agreeing look-ahead commits immediately with zero fade (nextFadeSeconds == 0.0).
+				{
+					SourceResolutionMonitor::Monitor m;
+					m.InjectResultForTest(MakeUpscaleSnap(0.5, 0.95, 3, 10), 10);
+					std::string why;
+					double fx = 1.0, fy = 1.0;
+					m.AutoFactors(3840, 2160, 0.8, why, fx, fy, 1.0, 10);
+
+					SourceResolutionMonitor::Monitor::AheadState agree;
+					agree.eventSequence = 11;
+					agree.targetSequence = 12;
+					agree.ready = true;
+					agree.informative = true;
+					agree.ratio = 0.5;
+					m.SetAheadForTest(agree, 12);
+
+					m.AutoFactors(3840, 2160, 0.8, why, fx, fy, 1.5, 11);
+					Assert::AreEqual(0.5, fx, 1e-12, L"readable agreeing cut must commit immediately");
+					Assert::AreEqual(0.5, fy, 1e-12);
+					Assert::AreEqual(0.0, m.AutoTransition(1.5).duration, 1e-12, L"agreeing cut must hard-switch (nextFadeSeconds == 0.0)");
+					Assert::AreEqual(1ull, m.Ahead().verified);
+				}
+
+				// 3. Positive control: confirmed real black frame commits immediately with zero fade (nextFadeSeconds == 0.0).
+				{
+					SourceResolutionMonitor::Monitor m;
+					m.InjectResultForTest(MakeUpscaleSnap(0.5, 0.95, 3, 10, false), 10);
+					std::string why;
+					double fx = 1.0, fy = 1.0;
+					m.AutoFactors(3840, 2160, 0.8, why, fx, fy, 1.0, 10);
+					Assert::AreEqual(1.0, fx, 1e-12);
+
+					m.InjectResultForTest(MakeUpscaleSnap(0.5, 0.95, 3, 11, true), 11);
+					m.AutoFactors(3840, 2160, 0.8, why, fx, fy, 1.5, 11);
+					Assert::AreEqual(0.5, fx, 1e-12, L"confirmed black frame must commit immediately");
+					Assert::AreEqual(0.5, fy, 1e-12);
+					Assert::AreEqual(0.0, m.AutoTransition(1.5).duration, 1e-12, L"confirmed black frame must hard-switch (nextFadeSeconds == 0.0)");
+				}
+			}
+
+			// SID-32: honest chroma origin label without altering the W1 golden "; SID safety rules: off" LatchClause.
+			TEST_METHOD(Sid32_ChromaOriginStatusText_HonestPendingAndPreservesW1LatchClause)
+			{
+				Assert::AreEqual(
+					std::string("chroma origin: uncalibrated table pending"),
+					C::StatusDetail::ChromaOriginStatusText());
+
+				C::ChainStatusInput offIn;
+				offIn.safetyRules = false;
+				offIn.jointLatch = false;
+				Assert::AreEqual(
+					std::string("; SID safety rules: off"),
+					C::StatusDetail::LatchClause(offIn),
+					L"W1 golden LatchClause must stay byte-identical when safety rules and joint latch are off");
+			}
+
+			// SID-44: default-off zero writes, UNC & traversal rejection, real disk writes, rolling cap + real disk eviction.
+			TEST_METHOD(Sid44_SuspiciousClipSaver_DefaultOff_LocalOnly_RealDiskWriteAndEviction)
+			{
+				// Verify default settings match contract (enabled = false, 256 MB total / 16 MB per bundle).
+				const D::SuspiciousClipSettings defaults;
+				Assert::IsFalse(defaults.enabled, L"source_id_save_suspicious_clips must default to false");
+				Assert::AreEqual(256ULL * 1024ULL * 1024ULL, defaults.totalCapBytes);
+				Assert::AreEqual(16ULL * 1024ULL * 1024ULL, defaults.maxBundleBytes);
+
+				// Default OFF: zero writes and zero directory creation even when localDir is set.
+				const std::string offDir = UniqueTempBase("vpv_sid44_off");
+				ScopedTempDir offGuard(offDir);
+				D::SuspiciousClipSettings offCfg;
+				offCfg.localDir = offDir;
+				D::SuspiciousClipSaver offSaver(offCfg);
+				Assert::IsFalse(offSaver.Enabled());
+				Assert::IsFalse(offSaver.SaveBundle("b0.bin", "spike", 1024));
+				Assert::AreEqual(uint64_t(0), offSaver.SavedCount());
+				Assert::IsFalse(FileExists(offDir + "\\b0.bin"), L"default-off saver must write zero files");
+
+				// Network UNC / slash-slash / mixed-slash paths rejected (local-only guarantee) with visible LastError.
+				const char* uncPaths[4] = {
+					"\\\\server\\share\\sid",
+					"//server/share/sid",
+					"\\/server/share/sid",
+					"/\\server\\share\\sid"
+				};
+				for (int i = 0; i < 4; ++i)
+				{
+					D::SuspiciousClipSettings uncCfg;
+					uncCfg.enabled = true;
+					uncCfg.localDir = uncPaths[i];
+					D::SuspiciousClipSaver uncSaver(uncCfg);
+					Assert::IsFalse(uncSaver.SaveBundle("b1.bin", "spike", 1024), L"UNC / mixed-slash network path must be rejected");
+					Assert::AreEqual(uint64_t(0), uncSaver.SavedCount());
+					Assert::IsFalse(uncSaver.LastError().empty(), L"rejected network path must populate LastError");
+				}
+
+				// Enabled with empty localDir, zero bytes, and oversize bundles must populate LastError visibly.
+				{
+					D::SuspiciousClipSettings emptyCfg;
+					emptyCfg.enabled = true;
+					D::SuspiciousClipSaver emptySaver(emptyCfg);
+					Assert::IsFalse(emptySaver.SaveBundle("b.bin", "empty_dir", 1024));
+					Assert::IsFalse(emptySaver.LastError().empty(), L"empty localDir rejection must set LastError");
+				}
+
+				// Enabled with real local temp directory: writes real files, logs path + reason, enforces rolling cap & deletes evicted files.
+				const std::string tmpDir = UniqueTempBase("vpv_sid44_on");
+				ScopedTempDir dirGuard(tmpDir);
+				std::vector<std::string> logs;
+				D::SuspiciousClipSettings capCfg;
+				capCfg.enabled = true;
+				capCfg.localDir = tmpDir;
+				capCfg.totalCapBytes = 32ULL * 1024ULL;
+				capCfg.maxBundleBytes = 16ULL * 1024ULL;
+				capCfg.logSink = [&logs](const std::string& line) { logs.push_back(line); };
+				D::SuspiciousClipSaver saver(capCfg);
+
+				// Path traversal, zero-byte, and oversize bundles rejected with zero files written and visible LastError.
+				Assert::IsFalse(saver.SaveBundle("..\\escape.bin", "bad_name", 1024), L"path traversal filename must be rejected");
+				Assert::IsFalse(saver.LastError().empty());
+				Assert::IsFalse(saver.SaveBundle("zero.bin", "empty", 0), L"zero-byte bundle must be rejected");
+				Assert::IsFalse(saver.LastError().empty());
+				Assert::IsFalse(saver.SaveBundle("too_big.bin", "oversize", 20ULL * 1024ULL), L"oversize bundle must be rejected");
+				Assert::IsFalse(saver.LastError().empty());
+				Assert::IsFalse(FileExists(tmpDir + "\\too_big.bin"));
+
+				std::vector<char> payload1(16ULL * 1024ULL, 'A');
+				std::vector<char> payload2(16ULL * 1024ULL, 'B');
+				std::vector<char> payload3(16ULL * 1024ULL, 'C');
+				std::vector<char> payload4(16ULL * 1024ULL, 'D');
+				std::string p1, p2, p3, p4;
+				Assert::IsTrue(saver.SaveBundle("c1.bin", "wrong_lock", payload1.data(), payload1.size(), &p1));
+				dirGuard.Track(p1);
+				Assert::IsTrue(FileExists(p1), L"c1.bin must actually be written to disk");
+				Assert::AreEqual(uint64_t(payload1.size()), FileSizeBytes(p1), L"c1.bin size on disk must match payload");
+				Assert::AreEqual(size_t(1), logs.size());
+				Assert::IsTrue(logs[0].find(p1) != std::string::npos && logs[0].find("wrong_lock") != std::string::npos,
+					L"log entry must include saved path and reason");
+
+				Assert::IsTrue(saver.SaveBundle("c2.bin", "harmonic_conflict", payload2.data(), payload2.size(), &p2));
+				dirGuard.Track(p2);
+				Assert::IsTrue(FileExists(p2), L"c2.bin must exist on disk");
+				Assert::AreEqual(uint64_t(0), saver.EvictedCount());
+
+				// Saving c3.bin exceeds 32 KB rolling cap -> c1.bin must be evicted AND deleted from disk.
+				Assert::IsTrue(saver.SaveBundle("c3.bin", "abr_mismatch", payload3.data(), payload3.size(), &p3));
+				dirGuard.Track(p3);
+				Assert::AreEqual(uint64_t(1), saver.EvictedCount(), L"oldest bundle must be evicted when cap exceeded");
+				Assert::IsTrue(saver.TotalBytes() <= capCfg.totalCapBytes);
+				Assert::IsFalse(FileExists(p1), L"evicted oldest bundle c1.bin must be deleted from disk");
+				Assert::IsTrue(FileExists(p2), L"c2.bin must remain on disk");
+				Assert::IsTrue(FileExists(p3), L"c3.bin must exist on disk");
+				Assert::AreEqual(uint64_t(payload3.size()), FileSizeBytes(p3));
+
+				// Cross-restart rolling cap: a fresh SuspiciousClipSaver opening the populated directory must seed
+				// existing files (c2.bin + c3.bin = 32 KB) and evict oldest pre-existing c2.bin on saving c4.bin.
+				D::SuspiciousClipSaver restartedSaver(capCfg);
+				Assert::AreEqual(32ULL * 1024ULL, restartedSaver.TotalBytes(),
+					L"restarted saver must seed existing bundle bytes from localDir");
+				Assert::IsTrue(restartedSaver.SaveBundle("c4.bin", "post_restart", payload4.data(), payload4.size(), &p4));
+				dirGuard.Track(p4);
+				Assert::AreEqual(uint64_t(1), restartedSaver.EvictedCount(),
+					L"cross-restart save must evict oldest pre-existing bundle from disk");
+				Assert::IsTrue(restartedSaver.TotalBytes() <= capCfg.totalCapBytes);
+				Assert::IsFalse(FileExists(p2), L"pre-existing oldest bundle c2.bin must be deleted across restart");
+				Assert::IsTrue(FileExists(p3), L"c3.bin must remain on disk after restart eviction");
+				Assert::IsTrue(FileExists(p4), L"c4.bin must exist on disk after restart");
+				Assert::AreEqual(uint64_t(payload4.size()), FileSizeBytes(p4));
+			}
+
+			// L1: preserve an earlier pending acquiring/immediate re-test due time when nativeHeld/dwell is active,
+			// with negative control verifying normal non-held scheduling still updates nextDueMs to plannedDue.
+			TEST_METHOD(L1_ChainEstimator_PreservesEarlierNextDueMsWhenNativeHeld)
+			{
+				// Protection case: nativeHeld active during Process() with an earlier due time in (t0, plannedDue).
+				{
+					ChainFx::ManualClock clock;
+					clock.Set(10000.0);
+					C::ChainEstimator est(C::EstimatorSettings(), clock.Fn());
+					est.SetSynchronous(true);
+					est.SetEvaluationObserver([&est](const C::EvaluationDetail&) {
+						est.NoteNativeHeld(1u);
+						est.ForceNextDueForTest(10250.0);
+					});
+					est.SetMode(C::EstimatorMode::Shadow);
+					const C::LineSnapshot snap = SidSynth::MakeSynthSnapshot(
+						1920, 1080, 960, 540, SidSynth::kBilinear, 1, 1, 0, 301ull, true);
+					Assert::IsTrue(est.SubmitLines(snap));
+					clock.Set(10300.0);
+					Assert::IsTrue(est.Wants(), L"L1: earlier nextDueMs (10250 ms) must be preserved when nativeHeld is active");
+					est.Stop();
+				}
+
+				// Negative control: without nativeHeld or dwell, plannedDue (11000 ms) replaces 10250 ms.
+				{
+					ChainFx::ManualClock clock;
+					clock.Set(10000.0);
+					C::ChainEstimator est(C::EstimatorSettings(), clock.Fn());
+					est.SetSynchronous(true);
+					est.SetEvaluationObserver([&est](const C::EvaluationDetail&) {
+						est.ForceNextDueForTest(10250.0);
+					});
+					est.SetMode(C::EstimatorMode::Shadow);
+					const C::LineSnapshot snap = SidSynth::MakeSynthSnapshot(
+						1920, 1080, 960, 540, SidSynth::kBilinear, 1, 1, 0, 302ull, true);
+					Assert::IsTrue(est.SubmitLines(snap));
+					clock.Set(10300.0);
+					Assert::IsFalse(est.Wants(), L"negative control: without nativeHeld/dwell, plannedDue (11000 ms) applies");
+					clock.Set(11000.0);
+					Assert::IsTrue(est.Wants());
+					est.Stop();
+				}
+			}
+
+			// L2: DumpR4 CSV header & rows include rasterW,rasterH while EvalsHeaderV4() stays 77 columns untouched.
+			TEST_METHOD(L2_DumpR4_IncludesRasterWH_WhileEvalsHeaderV4Stays77Columns)
+			{
+				const std::string evalsHdr = D::EvalsHeaderV4();
+				size_t cols = 1;
+				for (size_t i = 0; i < evalsHdr.size(); ++i)
+					if (evalsHdr[i] == ',')
+						++cols;
+				Assert::AreEqual(size_t(77), cols, L"EvalsHeaderV4() must remain strictly 77 columns");
+
+				const std::string csvPath = UniqueTempBase("vpv_r4_dump") + ".csv";
+				ScopedTempFile fileGuard(csvPath);
+				ScopedEnvVar envGuard("VP_SID_R4_DUMP_PATH", csvPath);
+
+				ChainFx::ManualClock clock;
+				C::ChainEstimator est(C::EstimatorSettings(), clock.Fn());
+				est.SetSynchronous(true);
+				est.SetMode(C::EstimatorMode::Shadow);
+				const C::LineSnapshot snap = SidSynth::MakeSynthSnapshot(
+					1920, 1080, 960, 540, SidSynth::kBilinear, 1, 1, 1000000, 401ull, true);
+				Assert::IsTrue(est.SubmitLines(snap));
+				est.Stop();
+
+				std::ifstream in(csvPath.c_str());
+				Assert::IsTrue(in.is_open(), L"R4 dump CSV must be created when VP_SID_R4_DUMP_PATH is set");
+				std::string header;
+				Assert::IsTrue(static_cast<bool>(std::getline(in, header)));
+				Assert::AreEqual(
+					std::string("seq,timeUs,rasterW,rasterH,axis,N,n,valid,stat,kernel,lines"),
+					header,
+					L"L2: DumpR4 header must include rasterW,rasterH");
+				std::string row;
+				Assert::IsTrue(static_cast<bool>(std::getline(in, row)), L"DumpR4 must emit at least one data row");
+				Assert::IsTrue(row.find("1,1000000,1920,1080,") == 0, L"L2: DumpR4 data row must include rasterW=1920,rasterH=1080");
+			}
+
+			// L3: Worker Run() catches uncaught exceptions, counts workerExceptions, posts visible notice, and survives.
+			TEST_METHOD(L3_WorkerRun_CatchesUncaughtException_CountsAndNoticesAndSurvives)
+			{
+				ChainFx::ManualClock clock;
+				C::ChainEstimator est(C::EstimatorSettings(), clock.Fn());
+				est.SetSynchronous(false);
+				std::atomic<int> observerCalls{ 0 };
+				est.SetEvaluationObserver([&observerCalls](const C::EvaluationDetail&) {
+					const int n = observerCalls.fetch_add(1, std::memory_order_acq_rel) + 1;
+					if (n == 1)
+						throw std::runtime_error("l3_injected_boom");
+				});
+				est.SetMode(C::EstimatorMode::Shadow);
+				Assert::IsTrue(est.WaitIdle(5000));
+
+				const C::LineSnapshot snap1 = SidSynth::MakeSynthSnapshot(
+					1920, 1080, 960, 540, SidSynth::kBilinear, 1, 1, 0, 501ull, true);
+				Assert::IsTrue(est.SubmitLines(snap1));
+				Assert::IsTrue(est.WaitIdle(5000));
+
+				// Submit a second snapshot on the same async worker: completing it proves the worker survived AND
+				// establishes happens-before after the catch block of snap1 on the worker thread.
+				clock.Set(2000.0);
+				const C::LineSnapshot snap2 = SidSynth::MakeSynthSnapshot(
+					1920, 1080, 960, 540, SidSynth::kBilinear, 1, 2, 2000000, 502ull, false);
+				Assert::IsTrue(est.SubmitLines(snap2));
+				Assert::IsTrue(est.WaitIdle(5000));
+
+				Assert::AreEqual(2, observerCalls.load(std::memory_order_acquire), L"worker must survive and process subsequent snapshot");
+				const C::EstimatorCounters c = est.GetCounters();
+				Assert::AreEqual(uint64_t(1), c.workerExceptions, L"L3: workerExceptions must count the caught exception");
+				Assert::AreEqual(uint64_t(1), c.evaluations, L"second snapshot must complete normally");
+
+				bool foundNotice = false;
+				std::string notice;
+				while (est.TakeNotice(notice))
+				{
+					if (notice.find("l3_injected_boom") != std::string::npos)
+						foundNotice = true;
+				}
+				Assert::IsTrue(foundNotice, L"L3: worker exception must post a visible notice");
+				Assert::IsTrue(est.StatusLine().find("worker exceptions: 1") != std::string::npos,
+					L"L3: StatusLine must surface worker exception count");
+				est.Stop();
+			}
+
+			// L7: DoReset() clears shot-start state so a blank/fade immediately after a discontinuity starts a new shot.
+			TEST_METHOD(L7_DoReset_ClearsShotStartState_AllowsPostDiscontinuityFadeShot)
+			{
+				ChainFx::ManualClock clock;
+				C::ChainEstimator est(C::EstimatorSettings(), clock.Fn());
+				est.SetSynchronous(true);
+				est.SetSafetyRules(true);
+				est.SetMode(C::EstimatorMode::Shadow);
+
+				// Eval 1 at t = 10 s with a cut anchors shotStartUs = 10 s.
+				clock.Set(10000.0);
+				C::LineSnapshot s1 = SidSynth::MakeSynthSnapshot(
+					1920, 1080, 960, 540, SidSynth::kBilinear, 1, 1, 10000000, 601ull, true);
+				Assert::IsTrue(est.SubmitLines(s1));
+				Assert::AreEqual(uint64_t(0), est.GetCounters().fadeShots);
+
+				// Negative control (same era, no discontinuity): a blank 0.5 s later (< 3.0 s minShotDwellSec) is suppressed.
+				clock.Set(10500.0);
+				C::LineSnapshot s2 = SidSynth::MakeSynthSnapshot(
+					1920, 1080, 960, 540, SidSynth::kBilinear, 1, 2, 10500000, 602ull, false);
+				s2.flags = C::kEvBlank;
+				Assert::IsTrue(est.SubmitLines(s2));
+				Assert::AreEqual(uint64_t(0), est.GetCounters().fadeShots,
+					L"negative control: blank within minShotDwellSec of current shot must be rate-limited");
+
+				// Discontinuity -> DoReset() must clear haveShotStart / shotStartUs / shotStartedNow.
+				est.NoteDiscontinuity("l7_test_reset");
+
+				// New era at t = 10.5 s with a blank must now start a fadeShot cleanly instead of being suppressed by stale shotStartUs.
+				clock.Set(11000.0);
+				C::LineSnapshot s3 = SidSynth::MakeSynthSnapshot(
+					1920, 1080, 960, 540, SidSynth::kBilinear, 1, 3, 10500000, 603ull, false);
+				s3.flags = C::kEvBlank;
+				Assert::IsTrue(est.SubmitLines(s3));
+				Assert::AreEqual(uint64_t(1), est.GetCounters().fadeShots,
+					L"L7: DoReset() must clear shot-start state so post-discontinuity blank/fade starts a shot");
+				est.Stop();
+			}
+
+			TEST_METHOD(AbrStepDetector_SteadyPictureProducesZeroEvents)
+			{
+				SourceIdentity::AbrStepDetector det;
+				int events = 0;
+				for (int i = 0; i < 40; ++i)
+				{
+					SourceIdentity::QualitySample s;
+					s.seq = static_cast<uint64_t>(i + 1);
+					s.timeUs = static_cast<int64_t>(i) * 250000;
+					s.quality = 0.85;
+					s.deliveredRatio = 1.0;
+					s.apl = 0.45;
+					SourceIdentity::AbrEvent ev;
+					if (det.Push(s, ev))
+						++events;
+				}
+				Assert::AreEqual(0, events, L"steady picture must never fire an ABR step event");
+			}
+
+			TEST_METHOD(AbrNoticePolicy_DropFiresOnce_SameTitle)
+			{
+				SourceIdentity::NoticePolicy policy;
+				policy.NewTitle(42);
+				SourceIdentity::AbrEvent drop;
+				drop.direction = SourceIdentity::AbrDirection::Drop;
+				drop.confidence = 0.9;
+				drop.timeUs = 1000000;
+				SourceIdentity::Result after;
+				after.timeUs = 2000000;
+				after.before.qualityTier = 3;
+				after.value.qualityTier = 1;
+				after.changedMask = 1u << static_cast<unsigned>(SourceIdentity::Field::Quality);
+				std::string text;
+				Assert::IsTrue(policy.Consider(drop, after, text), L"confirmed drop must fire notice once");
+				Assert::IsFalse(policy.Consider(drop, after, text), L"repeat drop in same title must not fire twice");
+			}
+		};
+	}
+}

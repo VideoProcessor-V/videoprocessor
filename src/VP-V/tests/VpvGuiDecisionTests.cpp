@@ -16,8 +16,10 @@
 #include <VP-V/modules/input/queue_timing/QueueLookahead.h>
 #include <VP-V/abi/VpvAbi.h>
 #include <VP-V/abi/VpvHostCalls.h>
+#include <VP-V/abi/VpvPluginGuard.h>
 #include <VP-V/core/FallbackPlainText.h>
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/core/lib/GuiLifecyclePolicy.h>
 #include <VP-V/core/lib/SessionEndShutdown.h>
 #include <VP-V/gui/VpShortcuts.h>
 #include <VP-V/gui/VpStatusAdapter.h>
@@ -1218,6 +1220,60 @@ namespace VpvGuiDecisionTestsNs
 				Assert::IsFalse(capAfter.poll.triggerRestart);
 				Assert::AreEqual<uint64_t>(0, st.nextRetryTick);
 			}
+		}
+
+		// Batch 2B B9: verify live GUI shutdown chain wiring
+		// (VpvGuiHost::Detail::OnWindowPostDestroy -> AppBootstrap::EvaluateDialogModalExit ->
+		// VpvGui::WaitForShutdownWorkers -> Vpv::PluginGuard::ShutdownAttachedPlugins) AND
+		// exercise CrashStateClean + real DLL PluginGuard::CheckAndAttach / ShutdownAttachedPlugins runtime.
+		TEST_METHOD(Batch2b_B9_ShutdownWorkersAndPluginGuardTeardownContract)
+		{
+			// 1. ShutdownDeadline::CrashStateClean decision matrix used inside EvaluateDialogModalExit.
+			Assert::IsTrue(ShutdownDeadline::CrashStateClean(false, false, false, true),
+				L"B9: normal dialog exit (no fatal error, non-abort modalResult) must be clean");
+			Assert::IsFalse(ShutdownDeadline::CrashStateClean(true, false, false, true),
+				L"B9 negative control: fatalErrorRaised=true must keep crash state");
+			Assert::IsFalse(ShutdownDeadline::CrashStateClean(false, true, false, true),
+				L"B9 negative control: modalResult == -1 / IDABORT must keep crash state");
+			Assert::IsFalse(ShutdownDeadline::CrashStateClean(false, false, true, true),
+				L"B9 negative control: forced shutdown must keep crash state");
+			Assert::IsFalse(ShutdownDeadline::CrashStateClean(false, false, false, false),
+				L"B9 negative control: dialogEnded=false must keep crash state");
+
+			// 2. Real built VideoProcessorVPRenderer.dll runtime check of PluginGuard::CheckAndAttach
+			//    followed by PluginGuard::ShutdownAttachedPlugins (and idempotent second call).
+			const std::string dllPath = SettingsTestSupport::ResolveBesideOrParent(
+				SettingsTestSupport::Here(), "vprenderer\\VideoProcessorVPRenderer.dll");
+			HMODULE plugin = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+			struct DllGuard
+			{
+				HMODULE m;
+				~DllGuard() { if (m) FreeLibrary(m); }
+			} dllGuard{ plugin };
+			Assert::IsNotNull(plugin, L"B9: Build VideoProcessorVPRenderer.dll before this test");
+
+			std::string attachReason;
+			Assert::IsTrue(Vpv::PluginGuard::CheckAndAttach(plugin, attachReason),
+				std::wstring(attachReason.begin(), attachReason.end()).c_str());
+			Vpv::PluginGuard::ShutdownAttachedPlugins();
+			Vpv::PluginGuard::ShutdownAttachedPlugins(); // idempotent second call must not fault
+
+			// Re-attach cleanly so subsequent tests in the same process keep the DLL usable.
+			attachReason.clear();
+			Assert::IsTrue(Vpv::PluginGuard::CheckAndAttach(plugin, attachReason),
+				std::wstring(attachReason.begin(), attachReason.end()).c_str());
+
+			// 3. Verify the live GUI teardown chain has a real caller in VpvGuiHost.cpp (0 Bill edits).
+			const std::string guiHostSrc = ReadRepoNormalized("src\\VP-V\\gui\\VpvGuiHost.cpp");
+			const std::string bootstrapSrc = ReadRepoNormalized("src\\VP-V\\gui\\VpvAppBootstrap.cpp");
+			const std::string shutdownSrc = ReadRepoNormalized("src\\VP-V\\gui\\VpvShutdownAndRetry.cpp");
+			Assert::IsTrue(guiHostSrc.find("OnWindowPostDestroy(*dlg);") != std::string::npos &&
+				guiHostSrc.find("AppBootstrap::EvaluateDialogModalExit(") != std::string::npos,
+				L"B9: VpvGuiHost.cpp must wire OnWindowPostDestroy -> AppBootstrap::EvaluateDialogModalExit");
+			Assert::IsTrue(bootstrapSrc.find("VpvGui::WaitForShutdownWorkers(*state,") != std::string::npos,
+				L"B9: EvaluateDialogModalExit must call VpvGui::WaitForShutdownWorkers");
+			Assert::IsTrue(shutdownSrc.find("Vpv::PluginGuard::ShutdownAttachedPlugins();") != std::string::npos,
+				L"B9: WaitForShutdownWorkers must call Vpv::PluginGuard::ShutdownAttachedPlugins");
 		}
 	};
 }

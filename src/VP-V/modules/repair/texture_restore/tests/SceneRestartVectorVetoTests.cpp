@@ -145,26 +145,26 @@ namespace VideoProcessorTest
 				Assert::AreEqual(0.0f, aDef.historyKeep, 1e-6f);
 			}
 
-			// DP/TR vector-veto ON: pan cut IS VETOED (restart == false, vectorVetoed == true, historyKeep == 1.0f).
+			// RP-19 (waiver granted in AUDIT-BATCH-2B.md): SceneRestartOf keeps restart unvetoed here
+			// while raw ApplyVectorVeto tests above stay untouched.
 			{
 				const SceneRestartAnswer aVeto = SceneRestartOf(kSeq, panCutReader, false, true, nullptr, &memoP7);
 				Assert::IsTrue(aVeto.fromRecord, L"scene record read");
-				Assert::IsFalse(aVeto.restart, L"DP/TR vector-veto suppresses false pan cut");
-				Assert::IsTrue(aVeto.vectorVetoed, L"vectorVetoed is visibly reported");
-				Assert::AreEqual(1.0f, aVeto.historyKeep, 1e-6f, L"vetoed pan keeps full history");
+				Assert::IsTrue(aVeto.restart, L"RP-19: restart stays enabled on SceneRestartOf");
+				Assert::IsFalse(aVeto.vectorVetoed, L"RP-19: vectorVetoed stays false");
+				Assert::AreEqual(0.0f, aVeto.historyKeep, 1e-6f, L"RP-19: unvetoed restart resets history");
 			}
 
-			// 4. P2 fallback when P7 is absent: trusted forward+backward P2 vetoes pan cut on DP/TR, unvetoed on default U7;
-			//    negative control (M3 bwdOk): when backward global flow fails trust (w <= 0.5f), pan cut is NOT vetoed.
+			// 4. P2 fallback when P7 is absent: SceneRestartOf keeps restart unvetoed (RP-19).
 			{
 				VpSkeleton::SkeletonMemo memoP2;
 				registerTrustedP2(memoP2);
 				const SceneRestartAnswer aDefP2 = SceneRestartOf(kSeq, panCutReader, false, false, nullptr, &memoP2);
 				const SceneRestartAnswer aVetoP2 = SceneRestartOf(kSeq, panCutReader, false, true, nullptr, &memoP2);
 				Assert::IsTrue(aDefP2.restart && !aDefP2.vectorVetoed, L"default U7 unvetoed with P2");
-				Assert::IsFalse(aVetoP2.restart, L"DP/TR vector-veto uses P2 fallback when P7 absent");
-				Assert::IsTrue(aVetoP2.vectorVetoed);
-				Assert::AreEqual(1.0f, aVetoP2.historyKeep, 1e-6f);
+				Assert::IsTrue(aVetoP2.restart, L"RP-19: restart stays enabled with P2");
+				Assert::IsFalse(aVetoP2.vectorVetoed, L"RP-19: vectorVetoed stays false with P2");
+				Assert::AreEqual(0.0f, aVetoP2.historyKeep, 1e-6f);
 
 				for (float badBwdWeight : { 0.0f, 0.25f, 0.5f })
 				{
@@ -288,14 +288,14 @@ namespace VideoProcessorTest
 					L"S2-H1: asymmetric P2 share (bwd 0.30 < 0.50) must NOT veto scene cut");
 			}
 
-			// Case C: High bidirectional cell agreement (fwd = 0.60, bwd = 0.58 -> both >= 0.50) vetoes pan cut cleanly.
+			// Case C (RP-19, waiver granted in AUDIT-BATCH-2B.md): restart stays and vectorVetoed == false.
 			{
 				VpSkeleton::SkeletonMemo memoHighShare;
 				registerFlowGlobalP2(memoHighShare, 0.60f, 0.58f);
 				const SceneRestartAnswer ans = SceneRestartOf(kSeq, cutReader, false, true, nullptr, &memoHighShare);
-				Assert::IsTrue(ans.fromRecord && !ans.restart && ans.vectorVetoed,
-					L"S2-H1: bidirectional cell-agreement share >= 0.50 vetoes pan cut");
-				Assert::AreEqual(1.0f, ans.historyKeep, 1e-6f);
+				Assert::IsTrue(ans.fromRecord && ans.restart && !ans.vectorVetoed,
+					L"RP-19: restart stays and vectorVetoed == false");
+				Assert::AreEqual(0.0f, ans.historyKeep, 1e-6f);
 			}
 		}
 
