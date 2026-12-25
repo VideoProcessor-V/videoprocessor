@@ -2645,4 +2645,25 @@
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
   </ItemGroup>
+  <!-- Soak V3 Stage 1 Groundwork: standalone source stamps & deterministic scene generator -->
+  <ItemGroup>
+    <ClInclude Include="..\VP-V\tests\soak_v3\SoakV3Stamp.h" />
+    <ClCompile Include="..\VP-V\tests\soak_v3\SoakV3Stamp.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\tests\soak_v3\SoakV3StampTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClInclude Include="..\VP-V\tests\soak_v3\SoakV3SceneGenerator.h" />
+    <ClCompile Include="..\VP-V\tests\soak_v3\SoakV3SceneGenerator.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\tests\soak_v3\SoakV3SceneGeneratorTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+  </ItemGroup>
 </Project>
