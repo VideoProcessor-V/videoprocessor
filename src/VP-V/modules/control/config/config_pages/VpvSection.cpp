@@ -5142,8 +5142,8 @@ namespace Vpv
 						if (tab) tab->setEnabled(true);
 					if (contentPtr) contentPtr->setEnabled(true);
 					ApplyManagedRows(state, true, upIdx, rtIdx);
-					ApplyF106OverrideNotices(state, true, upIdx, rtIdx);
 					state->RefreshAll();
+					ApplyF106OverrideNotices(state, true, upIdx, rtIdx);
 				}
 				else
 				{

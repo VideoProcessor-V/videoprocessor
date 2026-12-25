@@ -4688,6 +4688,7 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
                 std::map<std::string, std::string> liveSectionNames;
                 for (const std::string& sec : sectionNamesAllowingBom(*win.document_))
                     liveSectionNames[ConfigFile::NormalizeName(sec)] = sec;
+                bool b10RestoredAny = false;
                 // Restore moved entries emitted by QualityProfileMigration::Build.
                 for (const auto& item : plan.sets)
                 {
@@ -4695,7 +4696,10 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
                     {
                         const auto found = liveSectionNames.find(ConfigFile::NormalizeName(std::get<0>(item)));
                         if (found != liveSectionNames.end())
+                        {
                             win.document_->SetKnown(found->second, "dithering", Vpv::RestoreDitherAuto(std::get<2>(item)));
+                            b10RestoredAny = true;
+                        }
                     }
                 }
                 // Also restore direct [vprenderer.scaling.*] / [vprenderer.*] sections where Bill's
@@ -4707,7 +4711,22 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
                         continue;
                     const auto found = liveSectionNames.find(entry.first);
                     if (found != liveSectionNames.end())
+                    {
                         win.document_->SetKnown(found->second, "dithering", Vpv::RestoreDitherAuto(dit->second));
+                        b10RestoredAny = true;
+                    }
+                }
+                if (b10RestoredAny)
+                {
+                    for (const ConfigEditorWindow::ProfileListBinding& binding : win.activeProfileLists_)
+                    {
+                        if (!binding.list) continue;
+                        if (binding.sectionPrefix == QStringLiteral("vprenderer.scaling"))
+                        {
+                            QListWidgetItem* current = binding.list->currentItem();
+                            binding.list->currentItemChanged(current, current);
+                        }
+                    }
                 }
             }
         }
@@ -5438,6 +5457,7 @@ bool VpvConfigEditorAccess::ConfirmOverwriteHostConfigIfChanged(
             return false;
         }
         const QByteArray current = file.readAll();
+        file.close();
         if (!doc.existedAtLoad)
             changed = true;
         else
