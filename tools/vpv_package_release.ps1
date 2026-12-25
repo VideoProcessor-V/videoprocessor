@@ -76,7 +76,25 @@ $packageArguments = @{ BuildRoot = $BuildRoot; StageRoot = $StageRoot; VcRedistP
 if ($DryRun) { $packageArguments['DryRun'] = $true }
 & (Join-Path $PSScriptRoot 'package_release.ps1') @packageArguments
 if (-not $?) { throw 'tools/package_release.ps1 failed; the VP-V overlay was not staged.' }
+# c. stage the VP-V libplacebo-388.dll replacement (F77/F125/VP-V exports) and the overlay files.
+$vpvLibplaceboRoot = Join-Path $repositoryRoot 'src\VP-V\third_party\libplacebo-vpv'
+$vpvLibplaceboReplacements = @(
+    [pscustomobject]@{
+        Source = [IO.Path]::GetFullPath((Join-Path $vpvLibplaceboRoot 'bin\libplacebo-388.dll'))
+        RelativeDestination = 'vprenderer-beta\libplacebo-388.dll'
+    },
+    [pscustomobject]@{
+        Source = [IO.Path]::GetFullPath((Join-Path $vpvLibplaceboRoot 'README.txt'))
+        RelativeDestination = 'vprenderer-beta\README.txt'
+    }
+)
+foreach ($rep in $vpvLibplaceboReplacements) {
+    if (-not (Test-Path -LiteralPath $rep.Source -PathType Leaf)) {
+        throw "Required VP-V libplacebo replacement source is missing: $($rep.Source)"
+    }
+}
 if ($DryRun) {
+    $vpvLibplaceboReplacements | ForEach-Object { Write-Host "DRY RUN REPLACE $($_.RelativeDestination) <- $($_.Source)" }
     $overlayPlan | ForEach-Object { Write-Host "DRY RUN OVERLAY $($_.RelativeDestination) <- $($_.Source)" }
     Write-Host "DRY RUN OVERLAY $overlayInventoryName <- $overlayPath"
     Write-Host 'DRY RUN complete: no files were written.'
@@ -84,8 +102,13 @@ if ($DryRun) {
 }
 if (-not (Test-Path -LiteralPath $StageRoot -PathType Container)) { throw "package_release did not produce $StageRoot" }
 
-# c. stage the overlay files and the overlay inventory.
 if (-not $PSCmdlet.ShouldProcess($StageRoot, 'Add the VP-V overlay to the staged release')) { return }
+foreach ($rep in $vpvLibplaceboReplacements) {
+    $dest = [IO.Path]::GetFullPath((Join-Path $StageRoot $rep.RelativeDestination))
+    $parent = Split-Path -Parent $dest
+    if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+    Copy-Item -LiteralPath $rep.Source -Destination $dest -Force
+}
 foreach ($item in $overlayPlan) {
     $parent = Split-Path -Parent $item.Destination
     if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }

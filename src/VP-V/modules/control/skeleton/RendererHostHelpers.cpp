@@ -204,6 +204,12 @@ namespace Vpv
 					+ (h.textureRestoreIdle.Releases() > 0
 						? "; textures released when idle " + std::to_string(h.textureRestoreIdle.Releases()) + "x" : std::string()));
 			std::lock_guard<std::mutex> guard(h.shaderStatusMutex);
+			// F54/S5: preserve any live "HDR deband: ..." status line published by CoreSegments.
+			for (const std::string& existing : h.activeCustomShaders)
+			{
+				if (existing.compare(0, 12, "HDR deband: ") == 0)
+					descriptions.push_back(existing);
+			}
 			h.activeCustomShaders = descriptions;
 		}
 

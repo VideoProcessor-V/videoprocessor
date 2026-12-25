@@ -872,6 +872,131 @@ namespace VpvLvrHelpers
 		return result;
 	}
 
+	// F15 / F109: ONE shared precedence order used by BOTH OnSettingsLoaded and OnApplyApplicationState:
+	//   1. Base defaults ([vprenderer.Default] / [vprenderer.<group>.Default] + any matched "default" rule),
+	//   2. Rule-matched sidecar profile sections (in rule order),
+	//   3. Host-selected / manually chosen profile sections LAST (so manual choice ALWAYS wins on both routes).
+	struct SidecarSectionApplyEntry
+	{
+		std::string section;
+		std::string name;
+		bool contentGated = false;
+	};
+
+	std::vector<SidecarSectionApplyEntry> OrderSidecarSectionsForApply(
+		const ConfigFile& vpvConfig,
+		const DisplayRuleExpression::ValueLookup& effectiveRuleLookup,
+		const std::vector<SidecarSectionApplyEntry>& hostSelectedSections,
+		bool evaluateSidecarRules,
+		std::string* sidecarRuleErrOut = nullptr)
+	{
+		if (sidecarRuleErrOut)
+			sidecarRuleErrOut->clear();
+		std::vector<SidecarSectionApplyEntry> ordered;
+		std::set<std::string> seen;
+
+		if (!evaluateSidecarRules)
+		{
+			for (const auto& entry : hostSelectedSections)
+			{
+				const std::string normSec = ConfigFile::NormalizeName(entry.section);
+				if (seen.insert(normSec).second)
+					ordered.push_back(entry);
+			}
+			return ordered;
+		}
+
+		// Tier 1: unmatched base default sections first.
+		for (const char* defSec : {
+			"vprenderer.default",
+			"vprenderer.display.default",
+			"vprenderer.input.default",
+			"vprenderer.scaling.default",
+			"vprenderer.motion.default",
+			"vprenderer.viewport.default" })
+		{
+			std::string rawWhen;
+			const bool hasWhen = vpvConfig.TryGetString(defSec, "when", rawWhen);
+			if (vpvConfig.HasSection(defSec) && (!hasWhen || ConfigFile::Trim(rawWhen).empty()) &&
+				seen.insert(defSec).second)
+			{
+				ordered.push_back({ defSec, "default", false });
+			}
+		}
+
+		// Pre-validate host-selected non-default sections so any manually chosen profile that also
+		// has a matching sidecar when-rule is deferred from Tier 2 to Tier 3 and still wins last.
+		std::vector<SidecarSectionApplyEntry> validatedHostSections;
+		validatedHostSections.reserve(hostSelectedSections.size());
+		std::set<std::string> manualNonDefaultKeys;
+		for (const auto& entry : hostSelectedSections)
+		{
+			const std::string normSec = ConfigFile::NormalizeName(entry.section);
+			const std::string normName = ConfigFile::NormalizeName(entry.name);
+			bool allowSec = true;
+			bool contentGated = entry.contentGated;
+			std::string rawWhen;
+			if (vpvConfig.TryGetString(entry.section, "when", rawWhen))
+			{
+				const std::string trimmedWhen = ConfigFile::Trim(rawWhen);
+				if (!trimmedWhen.empty())
+				{
+					int spec = 0;
+					std::string whenErr;
+					Vpv::RuleExpression::Expression expr;
+					allowSec = expr.Compile(trimmedWhen, whenErr, false)
+						&& expr.Matches(effectiveRuleLookup, spec, whenErr);
+					if (allowSec && expr.Variables().count("content") != 0)
+						contentGated = true;
+				}
+			}
+			if (!allowSec)
+				continue;
+			validatedHostSections.push_back({ entry.section, entry.name, contentGated });
+			if (normName != "default")
+				manualNonDefaultKeys.insert(normSec);
+		}
+
+		std::vector<Vpv::ProfileRules::MatchedSection> sidecarMatched;
+		if (Vpv::ProfileRules::SelectSidecarRendererSections(
+				vpvConfig, effectiveRuleLookup, sidecarMatched, sidecarRuleErrOut))
+		{
+			// Tier 1b: any rule-matched "default" sections before non-default overrides.
+			for (const auto& m : sidecarMatched)
+			{
+				if (ConfigFile::NormalizeName(m.name) != "default")
+					continue;
+				if (seen.insert(m.section).second)
+					ordered.push_back({ m.section, m.name, m.contentGated });
+			}
+			// Tier 2: rule-matched non-default sidecar profile sections (in rule order),
+			// deferring any manually chosen section to Tier 3 so manual choice always wins.
+			for (const auto& m : sidecarMatched)
+			{
+				if (ConfigFile::NormalizeName(m.name) == "default")
+					continue;
+				if (manualNonDefaultKeys.count(m.section) != 0)
+					continue;
+				if (seen.insert(m.section).second)
+					ordered.push_back({ m.section, m.name, m.contentGated });
+			}
+		}
+
+		// Tier 3: host-selected / manually chosen profile sections LAST.
+		for (const auto& entry : validatedHostSections)
+		{
+			const std::string normSec = ConfigFile::NormalizeName(entry.section);
+			if (seen.count(normSec) != 0)
+				continue;
+			// F15: never let a host-order "default" section overwrite an already-applied profile.
+			if (ConfigFile::NormalizeName(entry.name) == "default" && !ordered.empty())
+				continue;
+			seen.insert(normSec);
+			ordered.push_back(entry);
+		}
+		return ordered;
+	}
+
 }
 
 // =========================================================================
@@ -1229,93 +1354,35 @@ void VpvHostAccess::OnSettingsLoaded(
 			ext);
 	};
 
-	std::set<std::string> appliedSidecarSections;
 	std::set<std::string> appliedHostSections;
-	// F15: apply unmatched base/default sections FIRST and matched sidecar sections in specificity
-	// order BEFORE any legacy host staging rule can overwrite a more-specific profile.
-	if (sidecarOk && !usedLegacyFallback && !ext.pipelineOriginalPathway)
+	std::vector<VpvLvrHelpers::SidecarSectionApplyEntry> hostSelectedSections;
+	hostSelectedSections.reserve(staging.matchedRules.size());
+	for (const auto& rule : staging.matchedRules)
 	{
-		// Explicitly apply unmatched [vprenderer.Default] / [vprenderer.<group>.Default] base first.
-		for (const char* defSec : {
-			"vprenderer.default",
-			"vprenderer.display.default",
-			"vprenderer.input.default",
-			"vprenderer.scaling.default",
-			"vprenderer.motion.default",
-			"vprenderer.viewport.default" })
-		{
-			std::string rawWhen;
-			const bool hasWhen = vpvConfig.TryGetString(defSec, "when", rawWhen);
-			if (vpvConfig.HasSection(defSec) && (!hasWhen || ConfigFile::Trim(rawWhen).empty()) &&
-				appliedSidecarSections.count(defSec) == 0)
-			{
-				applySidecarSection(defSec, "default", false);
-				appliedSidecarSections.insert(defSec);
-			}
-		}
-		std::vector<Vpv::ProfileRules::MatchedSection> sidecarMatched;
+		if (rule.config != &config)
+			continue;
+		appliedHostSections.insert(ConfigFile::NormalizeName(rule.section));
+		hostSelectedSections.push_back({ rule.section, rule.name, rule.contentGated });
+	}
+	if (sidecarOk)
+	{
+		const bool evaluateSidecarRules = !usedLegacyFallback && !ext.pipelineOriginalPathway;
 		std::string sidecarRuleErr;
-		if (Vpv::ProfileRules::SelectSidecarRendererSections(
-				vpvConfig, effectiveRuleLookup, sidecarMatched, &sidecarRuleErr))
-		{
-			// Pass 1: base ("default") sections first.
-			for (const auto& m : sidecarMatched)
-			{
-				if (m.name != "default" || appliedSidecarSections.count(m.section) != 0)
-					continue;
-				applySidecarSection(m.section, m.name, m.contentGated);
-				appliedSidecarSections.insert(m.section);
-			}
-			// Pass 2: matched non-default profile sections override base.
-			for (const auto& m : sidecarMatched)
-			{
-				if (m.name == "default" || appliedSidecarSections.count(m.section) != 0)
-					continue;
-				applySidecarSection(m.section, m.name, m.contentGated);
-				appliedSidecarSections.insert(m.section);
-			}
-		}
-		else if (!sidecarRuleErr.empty())
+		const std::vector<VpvLvrHelpers::SidecarSectionApplyEntry> orderedSections =
+			VpvLvrHelpers::OrderSidecarSectionsForApply(
+				vpvConfig,
+				effectiveRuleLookup,
+				hostSelectedSections,
+				evaluateSidecarRules,
+				&sidecarRuleErr);
+		if (evaluateSidecarRules && !sidecarRuleErr.empty())
 		{
 			ext.pipelineSettingsProblems += "vpv.cfg: sidecar profile rule evaluation failed: " + sidecarRuleErr + "; ";
 			// VPV-FALLBACK vpv-sidecar-load: sidecar rule error surfaced in pipelineSettingsProblems and logged
 			DebugLog::Log("vpv.cfg: sidecar profile rule evaluation failed: %s", sidecarRuleErr.c_str());
 		}
-	}
-	for (const auto& rule : staging.matchedRules)
-	{
-		if (rule.config != &config)
-			continue;
-		const std::string normSection = ConfigFile::NormalizeName(rule.section);
-		appliedHostSections.insert(normSection);
-		if (sidecarOk)
-		{
-			if (appliedSidecarSections.count(normSection) != 0)
-				continue;
-			// F15: never let an unmatched "default" section from host order overwrite an already-applied profile.
-			if (!usedLegacyFallback && !ext.pipelineOriginalPathway &&
-				ConfigFile::NormalizeName(rule.name) == "default" && !appliedSidecarSections.empty())
-			{
-				continue;
-			}
-			if (!usedLegacyFallback && !ext.pipelineOriginalPathway)
-			{
-				std::string sidecarWhen;
-				if (vpvConfig.TryGetString(rule.section, "when", sidecarWhen))
-				{
-					const std::string trimmedWhen = ConfigFile::Trim(sidecarWhen);
-					if (!trimmedWhen.empty())
-					{
-						int spec = 0;
-						std::string whenErr;
-						if (!Vpv::RuleExpression::Matches(trimmedWhen, effectiveRuleLookup, spec, whenErr))
-							continue;
-					}
-				}
-			}
-			applySidecarSection(rule.section, rule.name, rule.contentGated);
-			appliedSidecarSections.insert(normSection);
-		}
+		for (const auto& sec : orderedSections)
+			applySidecarSection(sec.section, sec.name, sec.contentGated);
 	}
 	// CT-32: check Bill's host config (including legacy fallback) for an unapplied [vprenderer.Default].
 	if (!ext.pipelineOriginalPathway)
@@ -2133,6 +2200,39 @@ void VpvHostAccess::BeforeDisplayChange(LibplaceboVideoRenderer& r)
 }
 
 
+void VpvHostAccess::OnStateRefused(LibplaceboVideoRenderer& r, const VideoState* refusedState)
+{
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (!rs || rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
+		return;
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get());
+	if (!s || s->unattachedOriginalLock.load(std::memory_order_acquire))
+		return;
+	if (s->pipelineSlots.OriginalPathway())
+		return;
+	VideoStateComPtr currentState;
+	{
+		std::lock_guard<std::mutex> stateGuard(r.m_stateMutex);
+		currentState = r.m_videoState;
+	}
+	bool publishedReady = false;
+	{
+		std::lock_guard<std::mutex> lock(s->publishedVpvMutex);
+		publishedReady = s->publishedVpvAvailable;
+	}
+	const int32_t code = publishedReady
+		? Vpv::Resync::kRefusalClassify
+		: Vpv::Resync::kRefusalInitRace;
+	RendererExtension::NotifyLifecycle(
+		RendererExtension::Lifecycle::StateRefused,
+		s.get(),
+		nullptr,
+		nullptr,
+		refusedState,
+		currentState.p,
+		code);
+}
+
 bool VpvHostAccess::OnVideoStateCheckRebuild(LibplaceboVideoRenderer& r)
 {
 	auto& staging = VpvHostStore::ThreadSettings();
@@ -2173,6 +2273,14 @@ bool VpvHostAccess::OnVideoStateCheckRebuild(LibplaceboVideoRenderer& r)
 	if (RendererSettingsHooks::Fingerprint(currentTransport, false) !=
 		RendererSettingsHooks::Fingerprint(candidate, false))
 	{
+		RendererExtension::NotifyLifecycle(
+			RendererExtension::Lifecycle::StateRefused,
+			s.get(),
+			nullptr,
+			nullptr,
+			nullptr,
+			nullptr,
+			Vpv::Resync::kRefusalSettingsRebuild);
 		return false;
 	}
 	std::atomic_store(&s->customShaderParams, stagedCustomParams);
@@ -2388,25 +2496,7 @@ void VpvHostAccess::OnApplyApplicationState(
 		const size_t problemsAfterGlobal = candidateVpv.pipelineSettingsProblems.size();
 		if (!candidateVpv.pipelineOriginalPathway)
 		{
-			std::set<std::string> appliedSidecarSections;
-			// F15: apply unmatched [vprenderer.Default] / [vprenderer.<group>.Default] base first.
-			for (const char* defSec : {
-				"vprenderer.default",
-				"vprenderer.display.default",
-				"vprenderer.input.default",
-				"vprenderer.scaling.default",
-				"vprenderer.motion.default",
-				"vprenderer.viewport.default" })
-			{
-				std::string rawWhen;
-				const bool hasWhen = cfg.TryGetString(defSec, "when", rawWhen);
-				if (cfg.HasSection(defSec) && (!hasWhen || ConfigFile::Trim(rawWhen).empty()) &&
-					appliedSidecarSections.count(defSec) == 0)
-				{
-					RendererSettingsHooks::ReadProfile(cfg, defSec, "default", false, candidateVpv);
-					appliedSidecarSections.insert(defSec);
-				}
-			}
+			std::vector<VpvLvrHelpers::SidecarSectionApplyEntry> hostSelectedSections;
 			static const char* const kSelectionGroups[] = { "display", "input", "scaling", "motion", "viewport" };
 			for (size_t gi = 0; gi < 5; ++gi)
 			{
@@ -2425,43 +2515,25 @@ void VpvHostAccess::OnApplyApplicationState(
 						ProfileSectionIdentity::Resolve(cfg, root, profileName);
 					if (sec.empty() || !cfg.HasSection(sec))
 						continue;
-					std::string rawWhen;
-					bool allowSec = true;
-					bool contentGated = false;
-					if (cfg.TryGetString(sec, "when", rawWhen))
-					{
-						const std::string trimmedWhen = ConfigFile::Trim(rawWhen);
-						if (!trimmedWhen.empty())
-						{
-							int spec = 0;
-							std::string whenErr;
-							Vpv::RuleExpression::Expression expr;
-							allowSec = expr.Compile(trimmedWhen, whenErr, false)
-								&& expr.Matches(effectiveRuleLookup, spec, whenErr);
-							if (allowSec)
-								contentGated = expr.Variables().count("content") != 0;
-						}
-					}
-					if (allowSec)
-					{
-						RendererSettingsHooks::ReadProfile(cfg, sec, profileName, contentGated, candidateVpv);
-						appliedSidecarSections.insert(ConfigFile::NormalizeName(sec));
-					}
+					hostSelectedSections.push_back({ sec, profileName, false });
 				}
 			}
-			std::vector<Vpv::ProfileRules::MatchedSection> sidecarMatched;
-			if (Vpv::ProfileRules::SelectSidecarRendererSections(
-					cfg, effectiveRuleLookup, sidecarMatched))
+			std::string sidecarRuleErr;
+			const std::vector<VpvLvrHelpers::SidecarSectionApplyEntry> orderedSections =
+				VpvLvrHelpers::OrderSidecarSectionsForApply(
+					cfg,
+					effectiveRuleLookup,
+					hostSelectedSections,
+					/*evaluateSidecarRules=*/true,
+					&sidecarRuleErr);
+			if (!sidecarRuleErr.empty())
 			{
-				for (const auto& m : sidecarMatched)
-				{
-					if (appliedSidecarSections.count(m.section) != 0)
-						continue;
-					RendererSettingsHooks::ReadProfile(
-						cfg, m.section, m.name, m.contentGated, candidateVpv);
-					appliedSidecarSections.insert(m.section);
-				}
+				candidateVpv.pipelineSettingsProblems += "vpv.cfg: sidecar profile rule evaluation failed: " + sidecarRuleErr + "; ";
+				// VPV-FALLBACK vpv-sidecar-load: sidecar rule error surfaced in pipelineSettingsProblems and logged
+				DebugLog::Log("vpv.cfg: sidecar profile rule evaluation failed: %s", sidecarRuleErr.c_str());
 			}
+			for (const auto& sec : orderedSections)
+				RendererSettingsHooks::ReadProfile(cfg, sec.section, sec.name, sec.contentGated, candidateVpv);
 			// Remove problems appended by the first ReadGlobal (preserving ReadBase and ReadProfile problems)
 			// before the second ReadGlobal runs so each invalid key is reported once.
 			if (problemsAfterGlobal > problemsBeforeGlobal &&

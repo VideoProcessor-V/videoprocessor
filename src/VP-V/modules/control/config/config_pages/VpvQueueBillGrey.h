@@ -278,20 +278,15 @@ namespace Vpv
 				const bool defaultProfile = section.isEmpty() || section.compare(baseline, Qt::CaseInsensitive) == 0;
 				QString raw = section.isEmpty() ? QString()
 					: api.value(section, QStringLiteral("target_latency_ms")).trimmed();
-				auto ownFrames = [&]()
-				{
-					return !section.isEmpty() &&
-						(!api.value(section, QStringLiteral("target_frames")).trimmed().isEmpty() ||
-						 !api.value(section, QStringLiteral("steady_reserve_frames")).trimmed().isEmpty());
-				};
-				if (Vpv::QueueDelayShowsOff(original, sectionPrefix, defaultProfile, raw, QStringLiteral("target_latency_ms"), ownFrames))
+				const bool lowLatencyPath = Vpv::QueueOnLowLatencyPath(
+					original, section, api.value(section, QStringLiteral("low_latency_path")).trimmed());
+				if (Vpv::QueueDelayShowsOff(original, sectionPrefix, raw, QStringLiteral("target_latency_ms"), lowLatencyPath))
 					raw = QStringLiteral("0");
 				else if (raw.isEmpty() && !defaultProfile)
 					raw = api.value(baseline, QStringLiteral("target_latency_ms")).trimmed();
 				// CFB-LAT: nothing set the delay anywhere, so VP-V shows (and runs) the standard delay.
 				if (raw.isEmpty())
-					raw = Vpv::QueueFallback(original, QStringLiteral("target_latency_ms"),
-						Vpv::QueueOnLowLatencyPath(original, section, api.value(section, QStringLiteral("low_latency_path")).trimmed()));
+					raw = Vpv::QueueFallback(original, QStringLiteral("target_latency_ms"), lowLatencyPath);
 				const bool timed = !original && raw.toInt() > 0;
 				widget->setProperty("vpvQueueTimedTarget", timed);
 				GreyBills(widget, timed);

@@ -160,7 +160,10 @@ namespace Vpv
 			~StageReset() noexcept { VpvHostAccess::ClearThreadStagedSettings(); }
 		} stageReset;
 		if (!LibplaceboVideoRenderer::OnVideoState(videoState))
+		{
+			VpvHostAccess::OnStateRefused(*this, videoState.p);
 			return false;
+		}
 		return VpvHostAccess::OnVideoStateCheckRebuild(*this);
 	}
 

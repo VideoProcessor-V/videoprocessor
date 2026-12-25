@@ -28,6 +28,20 @@
    "text_contains": "ConfirmOverwriteHostConfigIfChanged",
    "max_sites": 1,
    "reason": "Batch 2A F48 host config external-change overwrite confirmation (GRANT-F48-OVERWRITE, 2026-12-24_claude-fix-answers-3.md)"
+  },
+  {
+   "id": "GRANT-F7B-INC",
+   "file": "src/VideoProcessor-Lib/ConfigFile.cpp",
+   "text_contains": "VpvSidecarConfig.h",
+   "max_sites": 1,
+   "reason": "Batch 2A audit F7B unsplit mixed-config in-memory extraction include (GRANT-F7B, 2026-12-25_claude-fix-audit-2a.md)"
+  },
+  {
+   "id": "GRANT-F7B-EXTRACT",
+   "file": "src/VideoProcessor-Lib/ConfigFile.cpp",
+   "text_contains": "ExtractUnsplitVpvFromHostConfig",
+   "max_sites": 1,
+   "reason": "Batch 2A audit F7B unsplit mixed-config in-memory extraction hook before m_loaded = true (GRANT-F7B, 2026-12-25_claude-fix-audit-2a.md)"
   }
  ]
 }

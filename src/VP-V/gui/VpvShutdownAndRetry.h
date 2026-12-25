@@ -328,4 +328,78 @@ namespace VpvGuiRetry
 		if (hooks.shutdownCalibration) { try { hooks.shutdownCalibration(); } catch (...) {} }
 		if (hooks.waitReportRun) { try { hooks.waitReportRun(); } catch (...) {} }
 	}
+
+	// F110 (R1 L10 / S7): pure (zero-MFC, zero-Windows) automatic problem report
+	// trigger decision. Fires on VP-V when auto_report is enabled both on a renderer
+	// failure transition AND when the recovery reset counter increments; never fires
+	// on Original pathway or initial startup.
+	struct AutoReportPollState
+	{
+		bool initialized = false;
+		uint32_t lastRendererGeneration = 0;
+		bool lastWasFailed = false;
+		uint64_t lastRecoveryResetCount = 0;
+	};
+
+	struct AutoReportPollInput
+	{
+		bool originalPathway = false;
+		bool autoReportEnabled = false;
+		uint32_t rendererGeneration = 0;
+		bool rendererFailed = false;
+		uint64_t recoveryResetCount = 0;
+		const char* recoveryReason = nullptr;
+	};
+
+	struct AutoReportPollDecision
+	{
+		bool shouldTrigger = false;
+		const char* reason = nullptr;
+	};
+
+	inline AutoReportPollDecision StepAutoReportTick(
+		AutoReportPollState& s,
+		const AutoReportPollInput& in) noexcept
+	{
+		AutoReportPollDecision out;
+		if (in.originalPathway)
+		{
+			s.initialized = true;
+			s.lastRendererGeneration = in.rendererGeneration;
+			s.lastWasFailed = false;
+			s.lastRecoveryResetCount = in.recoveryResetCount;
+			return out;
+		}
+		if (!s.initialized)
+		{
+			s.initialized = true;
+			s.lastRendererGeneration = in.rendererGeneration;
+			s.lastWasFailed = in.rendererFailed;
+			s.lastRecoveryResetCount = in.recoveryResetCount;
+			return out;
+		}
+		if (!in.autoReportEnabled)
+		{
+			s.lastRendererGeneration = in.rendererGeneration;
+			s.lastWasFailed = in.rendererFailed;
+			s.lastRecoveryResetCount = in.recoveryResetCount;
+			return out;
+		}
+		if (in.rendererFailed && !s.lastWasFailed)
+		{
+			out.shouldTrigger = true;
+			out.reason = "renderer-failed";
+		}
+		else if (in.recoveryResetCount > s.lastRecoveryResetCount)
+		{
+			out.shouldTrigger = true;
+			out.reason = (in.recoveryReason && in.recoveryReason[0] != '\0')
+				? in.recoveryReason
+				: "recovery-reset";
+		}
+		s.lastRendererGeneration = in.rendererGeneration;
+		s.lastWasFailed = in.rendererFailed;
+		s.lastRecoveryResetCount = in.recoveryResetCount;
+		return out;
+	}
 } // namespace VpvGuiRetry

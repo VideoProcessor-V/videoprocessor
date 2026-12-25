@@ -436,11 +436,14 @@ void VpvHostAccess::OnQueueFlush(
 			reason ? reason : "unknown");
 	}
 	rs.m_lastObservedCapacityDrops = r.m_queueCapacityDrops.load(std::memory_order_relaxed);
+	rs.m_lastObservedSceneCorrectionDrops = r.m_sceneCorrectionDropCount.load(std::memory_order_relaxed);
 	rs.m_fileSlotGate.Notify();
 	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
 	ImplState* const s = sHold.get();
 	if (!s)
 		return;
+	s->hiccupRepairNoticeResetPending.store(true, std::memory_order_release);
+	s->SyncFallback(FallbackCatalog::HiccupRepairUnavailable(false));
 	s->lastBackfilledBypassedAnalysisSeq = 0;
 	s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
 	s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
@@ -539,6 +542,8 @@ namespace VpvHostInternal
 			s.llPaceAnchor = VpvHostAccess::ImplState::LowLatencyPaceAnchor{};
 		}
 		s.hdr10PlusResetPending.store(true, std::memory_order_release);
+		s.hiccupRepairNoticeResetPending.store(true, std::memory_order_release);
+		s.SyncFallback(FallbackCatalog::HiccupRepairUnavailable(false));
 		s.grainSeparationHost.ForgetHistory(&s);
 	}
 }
@@ -1623,11 +1628,14 @@ void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 	rs.ClearPendingHdr10Plus();
 	{
 		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
+		rs.m_lastObservedSceneCorrectionDrops = r.m_sceneCorrectionDropCount.load(std::memory_order_relaxed);
 		rs.m_queueFlight.ResetLocked(RendererState::QueueFlightState::ResetMode::GenerationReset);
 	}
 	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
 	{
 		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Reset, s.get());
+		s->hiccupRepairNoticeResetPending.store(true, std::memory_order_release);
+		s->SyncFallback(FallbackCatalog::HiccupRepairUnavailable(false));
 		s->motionLastStateReset.store(true, std::memory_order_release);
 		s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
 		s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
@@ -1656,11 +1664,14 @@ void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 	rs.ClearPendingHdr10Plus();
 	{
 		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
+		rs.m_lastObservedSceneCorrectionDrops = r.m_sceneCorrectionDropCount.load(std::memory_order_relaxed);
 		rs.m_queueFlight.ResetLocked(RendererState::QueueFlightState::ResetMode::GenerationReset);
 	}
 	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
 	{
 		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::LiveQueueReset, s.get());
+		s->hiccupRepairNoticeResetPending.store(true, std::memory_order_release);
+		s->SyncFallback(FallbackCatalog::HiccupRepairUnavailable(false));
 		s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
 		s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
 		s->hasDequeuedTimingTimestamp.store(false, std::memory_order_release);

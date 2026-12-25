@@ -73,11 +73,6 @@ namespace Vpv
 			const ConfigFile& config,
 			ConfigFile& cleanedOut,
 			std::vector<RuntimeConfigIssue>& issuesOut);
-
-		bool ValidateVpvConfigForRuntime(
-			const ConfigFile& config,
-			std::string& error,
-			std::vector<std::string>& unknownKeyWarnings);
 	}
 	namespace ApplyPolicy
 	{

@@ -1642,17 +1642,24 @@ void VpvHostAccess::AfterPresent(
 	ImplState& s = VpvHostStore::ImplOf(h);
 	// F11/F141: normalize captureRateHz to locked pulldownFilmHz across all AfterPresent consumers.
 	captureRateHz = ImplState::EffectiveCaptureRateHz(s, captureRateHz, s.dejudderSourceHz);
-	// 2A.9: surface de-judder unavailable status on native RGB / incompatible plane formats.
+	// 2A.9: surface de-judder unavailable status on native RGB, incompatible plane formats,
+	// and the main F10 capture-card case (NoNextFrame when de-judder or interpolation is requested).
+	const bool dejudderRequested =
+		DejudderPolicy::Configured(s.vpvSettings.dejudderStrength, s.vpvSettings.dejudderStrengthEven) ||
+		s.vpvSettings.interpolation != InterpolationPolicy::Mode::Off;
 	const bool dejudderSourceUnavailable =
 		s.dejudderReason == DejudderPolicy::Reason::NativeRgb ||
-		s.dejudderReason == DejudderPolicy::Reason::PlaneFormat;
+		s.dejudderReason == DejudderPolicy::Reason::PlaneFormat ||
+		(dejudderRequested && s.dejudderReason == DejudderPolicy::Reason::NoNextFrame);
 	s.SyncFallback(FallbackCatalog::DejudderUnavailable(
 		dejudderSourceUnavailable,
 		s.dejudderReason == DejudderPolicy::Reason::NativeRgb
 			? "cannot show in-between pictures from this native RGB capture source yet"
 			: (s.dejudderReason == DejudderPolicy::Reason::PlaneFormat
 				? "cannot show in-between pictures from this plane format yet"
-				: std::string())));
+				: (dejudderRequested && s.dejudderReason == DejudderPolicy::Reason::NoNextFrame
+					? "in-between pictures need a future frame in the queue (increase look-ahead delay)"
+					: std::string()))));
 	// CF-C LUT: Bill's flag (set just before this seam from target.lut) is false while the VP stage applies the LUT
 	// (target.lut stays empty), so Ctrl+I, ActiveProfileStatus and Config read the LUT as not attached. Add the VP stage.
 	if (bool* attached = s.bill.bridge.calibrationLutAttached)

@@ -312,15 +312,15 @@ namespace Vpv
 		return sectionPrefix == QStringLiteral("queue") && key == QStringLiteral("low_latency_path");
 	}
 
-	// Stage 5, as VP reads it: a queue's own Target frames switches off a delay it would inherit, so
-	// Target delay shows Off rather than the default's. `ownFrames`: the profile sets target_frames (or its
-	// legacy alias steady_reserve_frames).
-	inline bool QueueDelayShowsOff(bool originalPathway, const QString& sectionPrefix, bool defaultProfile, const QString& raw,
-		const QString& key, const std::function<bool()>& ownFrames)   // VPV-GATED
+	// F72 (Owner 12-05, S1): Config shows Target delay "Off" when target_latency_ms is unset ONLY
+	// when the queue is on VP's low-latency path (matching runtime VpvProfileQueueAdvice, where
+	// non-low-latency named queues inherit/run 250 ms even when they set their own target_frames).
+	inline bool QueueDelayShowsOff(bool originalPathway, const QString& sectionPrefix, const QString& raw,
+		const QString& key, bool lowLatencyPath)   // VPV-GATED
 	{
 		if (originalPathway) return false;
-		return sectionPrefix == QStringLiteral("queue") && !defaultProfile && raw.isEmpty() &&
-			key == QStringLiteral("target_latency_ms") && ownFrames && ownFrames();
+		return sectionPrefix == QStringLiteral("queue") && raw.isEmpty() &&
+			key == QStringLiteral("target_latency_ms") && lowLatencyPath;
 	}
 
 	// The value an Integer field shows: Bill's toInt; VP-V's look-ahead shows absent / "auto" as Auto (-1)
@@ -380,18 +380,16 @@ namespace Vpv
 		document.RemoveKnown(section, "active_picture_lookahead_frames");
 	}
 
-	// After Bill's buffering preset wrote its values (VP-V's look-ahead set to Auto by the preset loop):
-	// Low latency also takes VP's low-latency path, whatever the profile is called (audit 2026-10-16: on
-	// another name the look-ahead minimum raised a 1-frame queue's target to 5); the others return it to
-	// Not set (the Low_Latency name rule), so a deep queue never stays on it - on a profile named
-	// Low_Latency "Not set" means on, so the other presets write off there. Then the queue target follows.
+	// Syncs the VP-V queue card's live controls after a buffering preset was written directly to
+	// `section` in the document (caller invokes this ONLY when the VP-V page is viewing `section`).
+	// Signals are blocked on both controls so UI refresh never side-effect-writes to another queue.
 	template <class Fields>
 	void QueuePresetApplied(bool originalPathway, const Fields& fields, const QString& section, const QString& presetId)   // VPV-GATED
 	{
 		if (originalPathway) return;
 		if (auto* look = qobject_cast<QSpinBox*>(QueueRowsDetail::FieldWidget(fields, QueueRowsDetail::VpvLookaheadName())))
 		{
-			QSignalBlocker blocker(look);
+			const QSignalBlocker blocker(look);
 			look->setValue(-1);
 		}
 		if (auto* path = qobject_cast<QComboBox*>(QueueRowsDetail::FieldWidget(fields, QueueRowsDetail::LowLatencyPathName())))
@@ -399,7 +397,11 @@ namespace Vpv
 			const bool namedLowLatency = section.compare(QStringLiteral("queue.low_latency"), Qt::CaseInsensitive) == 0;
 			const int index = presetId == QStringLiteral("low_latency") ? path->findData(QStringLiteral("on")) :
 				(namedLowLatency ? path->findData(QStringLiteral("off")) : 0);
-			if (index >= 0 && path->currentIndex() != index) path->setCurrentIndex(index);
+			if (index >= 0 && path->currentIndex() != index)
+			{
+				const QSignalBlocker blocker(path);
+				path->setCurrentIndex(index);
+			}
 		}
 		RefreshQueueRows(originalPathway, fields);
 	}

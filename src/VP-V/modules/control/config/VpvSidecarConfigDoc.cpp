@@ -264,14 +264,16 @@ namespace Vpv
 						hasVpvOwned = true;
 						sectionsWithVpvContent.insert(normSection);
 					}
-					else if (IsVpvSharedKey(normSection, normKey) && normKey != "when")
+					else if (IsVpvSharedKey(normSection, normKey) && normKey != "when" &&
+						!ShouldSkipCopiedBillSharedValue(normSection, normKey, it->second))
 					{
 						sectionsWithVpvContent.insert(normSection);
 					}
 				}
 			}
-			// F106: also copy shared keys (chroma_upscaler, dithering, active_picture_lookahead_frames)
-			// on first save from a plain Bill file even when no VP-V-owned key is present yet.
+			// F106: copy shared keys (active_picture_lookahead_frames and non-overridden
+			// chroma_upscaler/dithering values) on first save from a plain Bill file, while
+			// never copying Bill's lanczos or white_noise into vpv.cfg.
 			if (!hasVpvOwned && sectionsWithVpvContent.empty())
 				return false;
 
@@ -292,6 +294,7 @@ namespace Vpv
 					const std::string normKey = ConfigFile::NormalizeName(it->first);
 					const bool owned = IsVpvOwnedKey(normSection, normKey, it->second);
 					const bool shared = !owned && IsVpvSharedKey(normSection, normKey) &&
+						!ShouldSkipCopiedBillSharedValue(normSection, normKey, it->second) &&
 						(normKey != "when" || sectionHasContent);
 					if (!owned && !shared)
 						continue;
@@ -350,14 +353,16 @@ namespace Vpv
 						hasVpvOwned = true;
 						sectionsWithVpvContent.insert(normSection);
 					}
-					else if (IsVpvSharedKey(normSection, normKey) && normKey != "when")
+					else if (IsVpvSharedKey(normSection, normKey) && normKey != "when" &&
+						!ShouldSkipCopiedBillSharedValue(normSection, normKey, settings[k].second))
 					{
 						sectionsWithVpvContent.insert(normSection);
 					}
 				}
 			}
-			// F106: also copy shared keys (chroma_upscaler, dithering, active_picture_lookahead_frames)
-			// on first save from a plain Bill file even when no VP-V-owned key is present yet.
+			// F106: copy shared keys (active_picture_lookahead_frames and non-overridden
+			// chroma_upscaler/dithering values) on first save from a plain Bill file, while
+			// never copying Bill's lanczos or white_noise into vpv.cfg.
 			if (!hasVpvOwned && sectionsWithVpvContent.empty())
 				return false;
 
@@ -377,6 +382,7 @@ namespace Vpv
 					const std::string normKey = ConfigFile::NormalizeName(key);
 					const bool owned = IsVpvOwnedKey(normSection, normKey, value);
 					const bool shared = !owned && IsVpvSharedKey(normSection, normKey) &&
+						!ShouldSkipCopiedBillSharedValue(normSection, normKey, value) &&
 						(normKey != "when" || sectionHasContent);
 					if (!owned && !shared)
 						continue;

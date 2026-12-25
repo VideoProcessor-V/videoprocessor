@@ -221,12 +221,28 @@ namespace FallbackCatalog
 	Decision VpDeband(bool vpActive, bool libplaceboYieldsToVp, bool slotRuns, bool vpFailed,
 		bool dvTunnelPicture, const std::string& error, bool hdrSource)
 	{
-		if (vpActive && hdrSource)
-			return Engaged("vp deband", "VP deband off on HDR source");
+		// S5: HDR deband gating is a rule surfaced as status text (HdrDebandStatusText), not a permanent fallback failure.
+		if (hdrSource)
+			return Released("vp deband");
 		if (vpActive && !libplaceboYieldsToVp && slotRuns && vpFailed && !dvTunnelPicture)
 			return Engaged("vp deband", "rendered without VP deband (VP debander failed" +
 				(error.empty() ? std::string() : ": " + error) + ")");
 		return Released("vp deband");
+	}
+
+	std::string HdrDebandStatusText(bool hdrSource, bool billDebandExplicit, bool vpDebandRequested)
+	{
+		if (!hdrSource)
+			return std::string();
+		if (!billDebandExplicit)
+		{
+			return vpDebandRequested
+				? "HDR deband: off (VP and libplacebo automatic deband disabled on HDR)"
+				: "HDR deband: off (libplacebo automatic deband disabled on HDR)";
+		}
+		if (vpDebandRequested)
+			return "HDR deband: VP deband off on HDR (explicit player deband kept)";
+		return std::string();
 	}
 
 	const char* NoPairNote(NoPairCause cause)
@@ -527,6 +543,20 @@ namespace FallbackCatalog
 		return unavailable
 			? Engaged("hiccup repair", reason.empty() ? "cannot act on 10-bit P010 or P210 video playback yet" : reason)
 			: Released("hiccup repair");
+	}
+
+	Decision HiccupRepairNotice::Note(unsigned long long nowMs, bool unavailableNow, unsigned long long holdMs)
+	{
+		if (unavailableNow)
+		{
+			hasLastTrigger = true;
+			lastTriggerMs = nowMs;
+			return HiccupRepairUnavailable(true);
+		}
+		if (hasLastTrigger && nowMs >= lastTriggerMs && (nowMs - lastTriggerMs) < holdMs)
+			return HiccupRepairUnavailable(true);
+		hasLastTrigger = false;
+		return HiccupRepairUnavailable(false);
 	}
 
 	Decision DejudderUnavailable(bool unavailable, const std::string& reason)

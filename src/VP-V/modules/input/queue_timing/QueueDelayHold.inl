@@ -114,7 +114,7 @@ void VpvHostAccess::RendererState::UpdateQueueDelayHold(
 		targetCtx.capacity = context.queueCapacity;
 		targetCtx.cadenceScaledDepth = LockedFilmQueueTarget(clampedConfigured);
 		targetCtx.hold = next;
-		targetCtx.lookaheadFloor = m_queueTargetFloor.load(std::memory_order_relaxed);
+		targetCtx.lookaheadFloor = m_queueTargetFloor.load(std::memory_order_acquire);
 		// F179: compute and publish uncredited target before applying renderAheadCreditFrames so credit never oscillates 4->3->4.
 		targetCtx.renderAheadCreditFrames = 0;
 		const size_t preCreditTarget = QueuePolicy().QueueTarget(targetCtx);
@@ -129,7 +129,7 @@ void VpvHostAccess::RendererState::UpdateQueueDelayHold(
 		else
 			impl->EngageFallback("delay budget", budgetNote);
 		// WP-23 + W23-DV-L2: size store ring from actual reachable queue/lookahead depth.
-		const size_t lookaheadFloor = m_queueTargetFloor.load(std::memory_order_relaxed);
+		const size_t lookaheadFloor = m_queueTargetFloor.load(std::memory_order_acquire);
 		const size_t fallbackDepth = (std::min)(
 			context.queueCapacity,
 			(std::max)(

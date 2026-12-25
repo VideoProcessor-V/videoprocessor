@@ -10,6 +10,8 @@
 // VideoProcessor-Lib, Config, ConfigTests) and ConfigDocument migrate/save functions live
 // in VpvSidecarConfigDoc.cpp (compiled into Config, ConfigTests, GUI, Test).
 
+#include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -81,10 +83,6 @@ namespace Vpv
 			std::vector<Vpv::Schema::RuntimeConfigIssue>& issuesOut);
 		std::string FormatRuntimeConfigIssues(
 			const std::vector<Vpv::Schema::RuntimeConfigIssue>& issues);
-		bool ValidateVpvConfigForRuntime(
-			const ConfigFile& config,
-			std::string& error,
-			std::vector<std::string>& unknownKeyWarnings);
 
 		// Shared process-wide cache of the last accepted runtime vpv.cfg, keyed by
 		// normalized lowercase ResolveVpvConfigPath(hostConfigPath) ('/' -> '\').
@@ -104,6 +102,38 @@ namespace Vpv
 			const std::string& rawValue = std::string());
 		bool IsVpvSharedKey(const std::string& normalizedSection,
 			const std::string& normalizedKey);
+
+		// F106: true for Bill's lanczos chroma_upscaler and white_noise dithering values,
+		// which VP-V overrides with a visible notice whether or not vpv.cfg exists and must
+		// never copy into vpv.cfg during migration or startup split.
+		bool ShouldSkipCopiedBillSharedValue(
+			const std::string& normalizedSection,
+			const std::string& normalizedKey,
+			const std::string& rawValue);
+
+		// F7 (GRANT-F7B): called from ConfigFile::Load immediately before m_loaded = true.
+		// For an unsplit mixed host file (both Bill-only and VP-V-only content, not vpv.cfg),
+		// strips VP-V sections and Bill-incompatible VP-V keys out of the in-memory copy so
+		// Bill's strict validators pass without touching disk, and stashes them keyed by
+		// canonical host path + contentIdentity so LoadEffective provides them in both the
+		// host EXE and renderer DLL. Pure Bill and pure VP-V files are untouched no-ops.
+		void ExtractUnsplitVpvFromHostConfig(
+			const std::string& loadedPath,
+			uint64_t& contentIdentity,
+			std::map<std::string, std::map<std::string, std::string>>& sections,
+			std::vector<std::string>& sectionOrder);
+
+		// Builds a ConfigFile directly in memory (zero disk writes, zero %TEMP% files).
+		bool BuildConfigFileInMemory(
+			const std::map<std::string, std::map<std::string, std::string>>& sections,
+			const std::vector<std::string>& sectionOrder,
+			const std::string& logicalPath,
+			uint64_t contentIdentity,
+			ConfigFile& outConfig);
+
+		// F107 / S4: returns the latest uncopied-VP-V-keys warning recorded by LoadEffective
+		// for the sibling vpv.cfg of `configPath` (or empty if none / clean).
+		std::string GetLastUncopiedKeyWarning(const std::string& configPath);
 
 		// Splits mixed INI configuration text into pure Bill text (`outBillText`) and pure
 		// VP-V sidecar text (`outVpvText`) using Bill's ConfigFile line rules, IsVpvOwnedSection,

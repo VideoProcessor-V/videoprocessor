@@ -11,8 +11,11 @@
 #include <VP-V/modules/control/config/editor/VpvShortcutValidation.h>
 #include <VP-V/modules/control/config/editor/VpvStandardShaderSettings.h>
 #include <VP-V/modules/control/config/VpvApplyPolicy.h>
+#include <VP-V/modules/control/config/VpvProfilePolicy.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
+#include <VP-V/core/lib/ShortcutDefaults.h>
+#include <VP-V/gui/VpExtendedShortcuts.h>
 #include <VP-V/modules/control/config/config_pages/VpvBothPathwayCards.h>
 #include <VP-V/modules/control/config/config_pages/VpvConfigProviders.h>
 #include <VP-V/modules/control/config/config_pages/VpvDitherChoiceSet.h>
@@ -34,6 +37,7 @@
 #include <ConfigEditorCore.h>
 #include <ConfigFile.h>
 #include <ConfigurationApplyPolicy.h>
+#include <QualityProfileMigration.h>
 #include <RendererProfileConfig.h>
 
 #include <QAbstractButton>
@@ -667,6 +671,7 @@ public:
     void applyPendingHostRenames();
     void undoStagedHostRenames();
     void syncAfterHostRenameCommit(const std::string& committedBytes, const PendingRenameList& applied);
+    void showExternalStatus(const QString& text, bool error) { setStatus(text, error); }
     void rebuildPages();
     Vpv::UnitCard buildShaderSettingsCard();
     std::wstring loadedSidecarPath() const { return vpvDoc_ ? vpvDoc_->path : std::wstring(); }
@@ -777,6 +782,8 @@ private:
     void buildStagedViewportCard(QWidget* stagingParent);
     void buildStagedMotionCard(QWidget* stagingParent);
     void buildProfileUseCards(QWidget* stagingParent);
+    void buildStagedVpvShortcutsCard(QWidget* stagingParent);
+    QStringList collectContentGateWarnings() const;
     QPushButton* addDialogNavButton(const QString& title, int pageIdx);
     Vpv::Host buildVpvHost();
 
@@ -1882,6 +1889,13 @@ void VpvConfigDialog::loadSidecarDocument()
             dirty_ = true;
     }
     updateDirtyUi();
+    const QStringList gateWarnings = collectContentGateWarnings();
+    if (!gateWarnings.isEmpty())
+    {
+        for (const QString& w : gateWarnings)
+            qWarning("vpv.cfg content-gate warning: %s", w.toUtf8().constData());
+        setWarningStatus(QStringLiteral("Content-gate warning: ") + gateWarnings.join(QStringLiteral(" | ")));
+    }
 }
 
 QListWidget* VpvConfigDialog::createMirroredProfileList(QWidget* parent, const QString& sectionPrefix,
@@ -2544,14 +2558,10 @@ void VpvConfigDialog::buildStagedQueueCard(QWidget* stagingParent, int fixedUnit
                 if (raw.isEmpty() && field.key == Vpv::QueueRowsDetail::LookaheadKey())
                     raw = self->readHostBillFallback(QStringLiteral("queue"), field.key);
             }
-            auto ownFrames = [self, &section]() -> bool
-            {
-                if (!self->hostBridge_.value) return false;
-                return !self->hostBridge_.value(section, QStringLiteral("target_frames")).trimmed().isEmpty() ||
-                    !self->hostBridge_.value(section, QStringLiteral("steady_reserve_frames")).trimmed().isEmpty();
-            };
+            const bool lowLatencyPath = Vpv::QueueOnLowLatencyPath(
+                original, section, self->readSidecarValue(section, QStringLiteral("low_latency_path")));
             QString configured = raw;
-            if (Vpv::QueueDelayShowsOff(original, sectionPrefix, defaultProfile, raw, field.key, ownFrames))
+            if (Vpv::QueueDelayShowsOff(original, sectionPrefix, raw, field.key, lowLatencyPath))
                 configured = QStringLiteral("0");
             else if (configured.isEmpty() && !defaultProfile &&
                 !Vpv::QueueOwnOnlyField(original, sectionPrefix, field.key))
@@ -2561,8 +2571,7 @@ void VpvConfigDialog::buildStagedQueueCard(QWidget* stagingParent, int fixedUnit
                     configured = self->readHostBillFallback(defaultSec, field.key);
             }
             if (configured.isEmpty())
-                configured = Vpv::QueueFallback(original, field.key,
-                    Vpv::QueueOnLowLatencyPath(original, section, self->readSidecarValue(section, QStringLiteral("low_latency_path"))));
+                configured = Vpv::QueueFallback(original, field.key, lowLatencyPath);
 
             field.widget->setProperty("profileSection", section);
             field.widget->setProperty("effectiveValue", configured);
@@ -2604,7 +2613,7 @@ void VpvConfigDialog::buildStagedQueueCard(QWidget* stagingParent, int fixedUnit
             [self, queueList, policyPreset, state, fields, boundPolicyPreset](int idx)
         {
             if (!self || !queueList || boundPolicyPreset->data() != policyPreset || queueList->window() != self.data() ||
-                state->loading || state->section.isEmpty() || !self->vpvDoc_ || idx < 0) return;
+                state->loading || !self->vpvDoc_ || idx < 0) return;
             const QString presetId = policyPreset->itemData(idx).toString();
             if (presetId.isEmpty()) return;
             const bool original = Vpv::ConfigOriginalPathwayOn([self](const QString& s, const QString& k)
@@ -2613,7 +2622,8 @@ void VpvConfigDialog::buildStagedQueueCard(QWidget* stagingParent, int fixedUnit
             });
             if (original) return;
             // F173 / F72: target Bill's currently selected queue section (not VP-V dialog's state->section)
-            // and never zero target_latency_ms on non-low-latency queues.
+            // and never zero target_latency_ms on non-low-latency queues. Write low_latency_path directly
+            // to targetSection in vpvDoc_, and update VP-V's live controls ONLY if both sections match.
             QString hostSelectedQueue;
             if (self->hostWin_)
             {
@@ -2625,20 +2635,30 @@ void VpvConfigDialog::buildStagedQueueCard(QWidget* stagingParent, int fixedUnit
                 }
             }
             const QString targetSectionQ = !hostSelectedQueue.isEmpty() ? hostSelectedQueue : state->section;
+            if (targetSectionQ.isEmpty()) return;
             const std::string targetSection = targetSectionQ.toStdString();
-            const bool isLowLatency = (presetId == QStringLiteral("low_latency")) ||
-                (ConfigFile::NormalizeName(targetSection) == "queue.low_latency");
+            const bool namedLowLatency = ConfigFile::NormalizeName(targetSection) == "queue.low_latency";
+            const bool isLowLatencyPreset = (presetId == QStringLiteral("low_latency"));
             Vpv::QueuePresetWrites(original, *self->vpvDoc_, targetSection);
-            if (isLowLatency && targetSectionQ.compare(state->section, Qt::CaseInsensitive) == 0)
+            if (isLowLatencyPreset)
+                self->writeSidecarKnown(targetSectionQ, QStringLiteral("low_latency_path"), QStringLiteral("on"));
+            else if (namedLowLatency)
+                self->writeSidecarKnown(targetSectionQ, QStringLiteral("low_latency_path"), QStringLiteral("off"));
+            else
+                self->removeSidecarKnown(targetSectionQ, QStringLiteral("low_latency_path"));
+            if (!state->section.isEmpty() && targetSectionQ.compare(state->section, Qt::CaseInsensitive) == 0)
             {
-                if (auto* latSpin = qobject_cast<QSpinBox*>(Vpv::QueueRowsDetail::FieldWidget(*fields,
-                    QStringLiteral("config.queue.target_latency_ms"))))
+                if (isLowLatencyPreset)
                 {
-                    const QSignalBlocker blocker(latSpin);
-                    latSpin->setValue(0);
+                    if (auto* latSpin = qobject_cast<QSpinBox*>(Vpv::QueueRowsDetail::FieldWidget(*fields,
+                        QStringLiteral("config.queue.target_latency_ms"))))
+                    {
+                        const QSignalBlocker blocker(latSpin);
+                        latSpin->setValue(0);
+                    }
                 }
+                Vpv::QueuePresetApplied(original, *fields, targetSectionQ, presetId);
             }
-            Vpv::QueuePresetApplied(original, *fields, targetSectionQ, presetId);
             self->markDirty(policyPreset);
             if (self->hostWin_)
                 VpvConfigEditorAccess::RefreshPathway(*self->hostWin_);
@@ -3129,6 +3149,184 @@ void VpvConfigDialog::buildProfileUseCards(QWidget* stagingParent)
     wirePrefix(QStringLiteral("vprenderer"), QStringLiteral("VP Renderer"), QStringLiteral("vprenderer.Default"));
 }
 
+void VpvConfigDialog::buildStagedVpvShortcutsCard(QWidget* stagingParent)
+{
+    (void)stagingParent;
+    QPointer<VpvConfigDialog> self(this);
+    auto* body = new QWidget;
+    auto* form = new QFormLayout(body);
+    form->setContentsMargins(0, 0, 0, 0);
+    form->setHorizontalSpacing(14);
+    form->setVerticalSpacing(8);
+
+    struct VpvShortcutSpec
+    {
+        const char* label;
+        const char* key;
+        const char* defaultChord;
+        const char* tip;
+    };
+    const VpvShortcutSpec kSpecs[] = {
+        {
+            "Save problem report",
+            "state_report",
+            ShortcutDefaultChord("state_report"),
+            "Saves a diagnostic problem report zip to logs\\reports. Stored in vpv.cfg [shortcuts] state_report."
+        },
+        {
+            "Toggle live activity toast",
+            "toggle_activity_toast",
+            VpvShortcuts::VpDefaultChord("toggle_activity_toast"),
+            "Cycles the live activity corner toast (Off / Brief / Detailed) during playback. Stored in vpv.cfg [shortcuts] toggle_activity_toast."
+        },
+        {
+            "Room lights (dark / lit)",
+            "room_lights",
+            ShortcutDefaultChord("room_lights"),
+            "Manually toggles dark / lit room-light override for the session. Stored in vpv.cfg [shortcuts] room_lights."
+        },
+        {
+            "Raw capture recording",
+            "raw_capture",
+            ShortcutDefaultChord("raw_capture"),
+            "Toggles raw capture recording (requires VP_RAW_CAPTURE_PATH). Stored in vpv.cfg [shortcuts] raw_capture."
+        },
+        {
+            "DV comparison capture",
+            "dv_compare_capture",
+            ShortcutDefaultChord("dv_compare_capture"),
+            "Starts or stops a Dolby Vision comparison capture (requires dv_compare_capture_folder). Stored in vpv.cfg [shortcuts] dv_compare_capture."
+        }
+    };
+
+    const QString absent = QStringLiteral("\x01");
+    for (const VpvShortcutSpec& spec : kSpecs)
+    {
+        const QString key = QString::fromLatin1(spec.key);
+        const QString defaultChord = spec.defaultChord ? QString::fromLatin1(spec.defaultChord) : QString();
+        const QString rawVal = readSidecarValue(QStringLiteral("shortcuts"), key, absent);
+        const bool isExplicit = (rawVal != absent);
+        const QString storedText = isExplicit ? rawVal : QString();
+
+        auto* row = new QWidget;
+        auto* rowLayout = new QHBoxLayout(row);
+        rowLayout->setContentsMargins(0, 0, 0, 0);
+        rowLayout->setSpacing(6);
+
+        auto* edit = new QLineEdit(storedText);
+        edit->setObjectName(QStringLiteral("config.shortcuts.") + key);
+        edit->setAccessibleName(QString::fromLatin1(spec.label));
+        edit->setProperty("vpvExplicitOverride", isExplicit);
+        edit->setToolTip(QString::fromLatin1(spec.tip));
+
+        auto updatePlaceholder = [edit, defaultChord]()
+        {
+            const bool explicitSet = edit->property("vpvExplicitOverride").toBool();
+            if (explicitSet && edit->text().trimmed().isEmpty())
+            {
+                edit->setPlaceholderText(QStringLiteral("Explicitly disabled (click Reset to restore default)"));
+                return;
+            }
+            edit->setPlaceholderText(defaultChord.isEmpty()
+                ? QStringLiteral("Default: none (enter a shortcut such as Ctrl+Alt+L)")
+                : QStringLiteral("Default: %1").arg(defaultChord));
+        };
+        updatePlaceholder();
+
+        auto* resetBtn = new QToolButton;
+        resetBtn->setObjectName(edit->objectName() + QStringLiteral(".reset"));
+        resetBtn->setIcon(resetBtn->style()->standardIcon(QStyle::SP_BrowserReload));
+        resetBtn->setFixedSize(26, 26);
+        resetBtn->setToolTip(QStringLiteral("Remove explicit override and restore default shortcut"));
+        resetBtn->setAccessibleName(resetBtn->toolTip());
+        resetBtn->setEnabled(isExplicit);
+
+        QObject::connect(edit, &QLineEdit::textChanged, edit,
+            [self, key, edit, resetBtn, updatePlaceholder](const QString& text)
+        {
+            edit->setProperty("vpvExplicitOverride", true);
+            resetBtn->setEnabled(true);
+            updatePlaceholder();
+            if (!self || !self->vpvDoc_) return;
+            self->writeSidecarKnown(QStringLiteral("shortcuts"), key, text.trimmed());
+            self->markDirty(edit);
+        });
+        QObject::connect(resetBtn, &QToolButton::clicked, edit,
+            [self, key, edit, resetBtn, updatePlaceholder]()
+        {
+            {
+                const QSignalBlocker blocker(edit);
+                edit->clear();
+            }
+            edit->setProperty("vpvExplicitOverride", false);
+            resetBtn->setEnabled(false);
+            updatePlaceholder();
+            if (!self || !self->vpvDoc_) return;
+            self->removeSidecarKnown(QStringLiteral("shortcuts"), key);
+            self->markDirty(edit);
+        });
+
+        rowLayout->addWidget(edit, 1);
+        rowLayout->addWidget(resetBtn);
+        form->addRow(QString::fromLatin1(spec.label), row);
+    }
+
+    form->addRow(vpvHelpLabel(QStringLiteral(
+        "Use one key (A-Z, 0-9, F1-F24, Esc or Enter) with optional Ctrl, Alt or Shift, or leave empty after editing to disable. "
+        "Shortcut conflicts with Bill's shortcuts are checked on Save.")));
+
+    pageDir_.unitCardStash().push_back({
+        QStringLiteral("both"),
+        QStringLiteral("vpv_shortcuts"),
+        QStringLiteral("VP-V Keyboard Shortcuts"),
+        QStringLiteral("VP-V's own fixed shortcuts, stored in vpv.cfg (Bill's shortcuts stay on his Shortcuts page)."),
+        body,
+        false
+    });
+}
+
+QStringList VpvConfigDialog::collectContentGateWarnings() const
+{
+    QStringList warnings;
+    if (!loaded_ || !vpvDoc_)
+        return warnings;
+    // 2A.1 (Hunt 2, 02-dv L6): warn for every content-gated profile in vpv.cfg that sets one
+    // of the content classifier's own inputs (ignored by the renderer to prevent rule loops).
+    for (const std::string& sec : sectionNamesAllowingBom(*vpvDoc_))
+    {
+        const std::string normSec = ConfigFile::NormalizeName(sec);
+        if (normSec.rfind("vprenderer.", 0) != 0 && normSec.rfind("profiles.", 0) != 0)
+            continue;
+        std::string whenExpr;
+        std::vector<std::pair<std::string, std::string>> settings;
+        for (const auto& kv : sectionSettingsAllowingEquals(*vpvDoc_, sec))
+        {
+            const std::string normKey = ConfigFile::NormalizeName(kv.first);
+            if (normKey == "when")
+                whenExpr = ConfigFile::Trim(kv.second);
+            else
+                settings.emplace_back(normKey, kv.second);
+        }
+        if (whenExpr.empty())
+            continue;
+        Vpv::RuleExpression::Expression compiled;
+        std::string exprErr;
+        if (!compiled.Compile(whenExpr, exprErr, false))
+            continue;
+        if (compiled.Variables().count("content") == 0)
+            continue;
+        for (const auto& kv : settings)
+        {
+            if (RendererProfileConfig::IsContentClassifierInput(kv.first))
+            {
+                warnings.push_back(QStringLiteral("[%1] %2 is ignored: the profile's when= reads content, which this key changes")
+                    .arg(QString::fromStdString(sec), QString::fromStdString(kv.first)));
+            }
+        }
+    }
+    return warnings;
+}
+
 QPushButton* VpvConfigDialog::addDialogNavButton(const QString& title, int pageIdx)
 {
     auto* button = new QPushButton(title, navRail_);
@@ -3476,6 +3674,7 @@ void VpvConfigDialog::rebuildPages()
         buildStagedViewportCard(stagingRoot_);
         buildStagedMotionCard(stagingRoot_);
         buildProfileUseCards(stagingRoot_);
+        buildStagedVpvShortcutsCard(stagingRoot_);
 
         Vpv::Host vpvHost = buildVpvHost();
 
@@ -3774,7 +3973,14 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
     }
     if (deferredHostRename && (sidecarSavedToDisk || hostNeedsSave))
         okMsg += QStringLiteral(" (Pending profile rename waits for main Config Save/Apply.)");
-    setStatus(okMsg, !backupWarning.isEmpty());
+    const QStringList gateWarnings = collectContentGateWarnings();
+    if (!gateWarnings.isEmpty())
+    {
+        for (const QString& w : gateWarnings)
+            qWarning("vpv.cfg content-gate warning: %s", w.toUtf8().constData());
+        okMsg += QStringLiteral(" Warning: ") + gateWarnings.join(QStringLiteral(" | "));
+    }
+    setStatus(okMsg, !backupWarning.isEmpty() || !gateWarnings.isEmpty());
     if (statusOut) *statusOut = okMsg;
     if (sidecarSavedToDisk)
         ConfigPageHost::AfterApply(formApi_);
@@ -4135,7 +4341,8 @@ void syncPreSaveBaseline(const ConfigEditorCore::ConfigDocument* doc,
     }
 }
 
-void commitPendingHostRenames(const ConfigEditorWindow& win, const QString& configPath)
+void commitPendingHostRenames(const ConfigEditorWindow& win, const QString& configPath,
+    const std::function<void(const QString&, bool)>& setHostStatus = std::function<void(const QString&, bool)>())
 {
     auto& registry = pendingHostRenamesRegistry();
     const auto found = registry.find(&win);
@@ -4148,11 +4355,23 @@ void commitPendingHostRenames(const ConfigEditorWindow& win, const QString& conf
         registry.erase(found);
         return;
     }
+    auto surfaceError = [&](const QString& msg)
+    {
+        if (setHostStatus)
+            setHostStatus(msg, true);
+        if (auto* st = VpvEditorInternal::FindState(win))
+            if (auto* vpv = dynamic_cast<VpvConfigDialog*>(st->vpvDialog.data()))
+                vpv->showExternalStatus(msg, true);
+    };
     const std::wstring vpvPathW = Vpv::SidecarConfig::ResolveVpvConfigPathW(hostPathW);
     std::string rawBytes;
     if (!Vpv::SidecarConfig::ReadConfigRawBytesW(vpvPathW, rawBytes))
     {
         qWarning("vpv.cfg: could not read sidecar to apply pending profile rename(s).");
+        // S9 (F46): surface vpv.cfg rename failure visibly in the Config status line.
+        surfaceError(QStringLiteral(
+            "VideoProcessor.cfg saved, but vpv.cfg could not be read to apply the profile rename; "
+            "the renamed profile kept its old section in vpv.cfg."));
         return;
     }
     ConfigEditorCore::ConfigDocument diskDoc;
@@ -4171,6 +4390,13 @@ void commitPendingHostRenames(const ConfigEditorWindow& win, const QString& conf
         if (!Vpv::SidecarConfig::SaveDocument(diskDoc, saveErr))
         {
             qWarning("vpv.cfg: failed to save pending profile rename(s): %s", saveErr.c_str());
+            // S9 (F46): surface vpv.cfg save failure visibly in the Config status line.
+            const QString detail = saveErr.empty()
+                ? QStringLiteral("unknown error")
+                : QString::fromUtf8(saveErr.c_str());
+            surfaceError(QStringLiteral(
+                "VideoProcessor.cfg saved, but vpv.cfg failed to save the profile rename (%1); "
+                "the renamed profile may be missing its VP-V settings.").arg(detail));
             return;
         }
         if (auto* st = VpvEditorInternal::FindState(win))
@@ -4193,7 +4419,8 @@ void afterHostSaveAttempt(ConfigEditorCore::ConfigDocument* doc,
     bool isRemote,
     bool stillDirty,
     VpvEditorInternal::WindowState& state,
-    const ConfigEditorWindow* hostWin = nullptr)
+    const ConfigEditorWindow* hostWin = nullptr,
+    const std::function<void(const QString&, bool)>& setHostStatus = std::function<void(const QString&, bool)>())
 {
     if (!doc)
         return;
@@ -4241,7 +4468,7 @@ void afterHostSaveAttempt(ConfigEditorCore::ConfigDocument* doc,
     if (hostWin != nullptr)
         hostSaveInProgressSet().erase(hostWin);
     if (!stillDirty && !isRemote && hostWin != nullptr)
-        commitPendingHostRenames(*hostWin, configPath);
+        commitPendingHostRenames(*hostWin, configPath, setHostStatus);
     syncPreSaveBaseline(doc, configPath, isRemote, state);
 }
 
@@ -4326,7 +4553,8 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
         if (hostSaveInProgressSet().erase(&win) > 0)
         {
             if (!win.dirty_ && !isRemoteOrNone)
-                commitPendingHostRenames(win, win.configPath_);
+                commitPendingHostRenames(win, win.configPath_,
+                    [&win](const QString& msg, bool err) { win.setStatus(msg, err); });
         }
         else
         {
@@ -4429,6 +4657,60 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
         VpvConfigEditorAccess::MigrateLegacyQueueOwnership(win);
         if (hadGeneralQueueSize && win.value(QStringLiteral("general"), QStringLiteral("queue_size")).isEmpty())
             queueStructureChanged = true;
+
+        // B10: preserve explicit dithering=auto across Bill's QualityProfileMigration on the VP-V pathway
+        // using HideDitherAutoFromPlan / RestoreDitherAuto (Original pathway keeps Bill's rewrite).
+        if (win.document_ && !VpvConfigEditorAccess::OriginalPathwayOn(win))
+        {
+            bool baselineHasDitherAuto = false;
+            QualityProfileMigration::Sections sections;
+            std::vector<std::string> order;
+            for (const std::string& sec : sectionNamesAllowingBom(baselineDoc))
+            {
+                const std::string norm = ConfigFile::NormalizeName(sec);
+                order.push_back(norm);
+                auto& values = sections[norm];
+                for (const auto& setting : sectionSettingsAllowingEquals(baselineDoc, sec))
+                {
+                    const std::string normKey = ConfigFile::NormalizeName(setting.first);
+                    values[normKey] = setting.second;
+                    if (normKey == "dithering" &&
+                        QString::fromStdString(setting.second).trimmed().compare(QStringLiteral("auto"), Qt::CaseInsensitive) == 0)
+                    {
+                        baselineHasDitherAuto = true;
+                    }
+                }
+            }
+            if (baselineHasDitherAuto)
+            {
+                Vpv::HideDitherAutoFromPlan(sections, /*original=*/false);
+                const auto plan = QualityProfileMigration::Build(sections, order);
+                std::map<std::string, std::string> liveSectionNames;
+                for (const std::string& sec : sectionNamesAllowingBom(*win.document_))
+                    liveSectionNames[ConfigFile::NormalizeName(sec)] = sec;
+                // Restore moved entries emitted by QualityProfileMigration::Build.
+                for (const auto& item : plan.sets)
+                {
+                    if (std::get<1>(item) == "dithering" && std::get<2>(item) == Vpv::DitherAutoMarker())
+                    {
+                        const auto found = liveSectionNames.find(ConfigFile::NormalizeName(std::get<0>(item)));
+                        if (found != liveSectionNames.end())
+                            win.document_->SetKnown(found->second, "dithering", Vpv::RestoreDitherAuto(std::get<2>(item)));
+                    }
+                }
+                // Also restore direct [vprenderer.scaling.*] / [vprenderer.*] sections where Bill's
+                // BuildPresetDefaults rewrote dithering=auto to blue_noise without emitting a move in plan.sets.
+                for (const auto& entry : sections)
+                {
+                    const auto dit = entry.second.find("dithering");
+                    if (dit == entry.second.end() || dit->second != Vpv::DitherAutoMarker())
+                        continue;
+                    const auto found = liveSectionNames.find(entry.first);
+                    if (found != liveSectionNames.end())
+                        win.document_->SetKnown(found->second, "dithering", Vpv::RestoreDitherAuto(dit->second));
+                }
+            }
+        }
 
         // B10: offer MigrateRefreshKeys during Config load behind a default-No confirmation prompt
         // (requiresMigrationBackup is set inside MigrateRefreshKeys when accepted).
@@ -4558,7 +4840,8 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
             if (!s) return;
             const bool rem = self->remoteClient_ != nullptr ||
                 (self->document_ && self->document_->remoteSource);
-            afterHostSaveAttempt(self->document_.get(), self->configPath_, rem, self->dirty_, *s, self.data());
+            afterHostSaveAttempt(self->document_.get(), self->configPath_, rem, self->dirty_, *s, self.data(),
+                [self](const QString& msg, bool err) { if (self) self->setStatus(msg, err); });
         };
         if (self->applyButton_ && st->wiredApplyButton != self->applyButton_)
         {
@@ -5049,7 +5332,8 @@ bool VpvConfigEditorAccess::ResolveUnsavedEdits(ConfigEditorWindow& win,
             const bool rem = win.remoteClient_ != nullptr || (win.document_ && win.document_->remoteSource);
             syncPreSaveBaseline(win.document_.get(), win.configPath_, rem, *state);
             const bool saved = win.saveChanges();
-            afterHostSaveAttempt(win.document_.get(), win.configPath_, rem, win.dirty_, *state, &win);
+            afterHostSaveAttempt(win.document_.get(), win.configPath_, rem, win.dirty_, *state, &win,
+                [&win](const QString& msg, bool err) { win.setStatus(msg, err); });
             return saved && !win.dirty_;
         }
         return win.saveChanges() && !win.dirty_;

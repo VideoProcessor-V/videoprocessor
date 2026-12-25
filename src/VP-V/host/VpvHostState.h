@@ -777,6 +777,7 @@ struct VpvHostAccess::ImplState
 	bool yieldedDebandLogged = false;
 	// F54: pre-relabel source transfer HDR state (captured before extendedRange.Prepare).
 	bool lastSourceTransferIsHdr = false;
+	std::string hdrDebandStatusLogged;
 	// Recomputes billDeband.eligible from (lastRawDebandStrength, lastRawDebandIsAuto, billDebandExplicit).
 	void RecomputeBillDebandEligibility();
 	// deband_vp_exclusive: decide (DebandYield::Decide) and apply on renderParams from the captured Bill snapshot.
@@ -888,6 +889,8 @@ struct VpvHostAccess::ImplState
 	unsigned long long vpHeldPictures = 0;
 	unsigned long long vpGapPairs = 0;
 	unsigned long long vpGapPairsRefused = 0;
+	FallbackCatalog::HiccupRepairNotice hiccupRepairNotice;
+	std::atomic<bool> hiccupRepairNoticeResetPending{ false };
 	std::atomic<unsigned long long> dequeueAnalysisFallbackCount{ 0 };
 	bool dejudderMaskParamSet = false;
 	bool grainToleranceParamSet = false;
@@ -1604,6 +1607,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	uint64_t m_pendingIngressGeneration = 0;
 	bool m_hasPendingIngressMeta = false;
 	uint64_t m_lastObservedCapacityDrops = 0;
+	uint64_t m_lastObservedSceneCorrectionDrops = 0;
 	bool m_ingressSourceDiscontinuity = false;
 	// Last-dequeued frame metadata (writes guarded by m_queueMutex; read under m_queueMutex on capture thread or on render thread).
 	VpvQueuedFrameMeta m_currentFrameMeta;

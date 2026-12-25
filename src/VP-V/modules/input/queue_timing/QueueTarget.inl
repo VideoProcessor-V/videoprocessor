@@ -40,7 +40,7 @@ size_t VpvHostAccess::RendererState::QueueTargetVp() const
 		context.hold.active ? 0 : LockedFilmQueueTarget(clampedConfigured);
 	// render_ahead_queue_credit and look-ahead floor (AlphaQueuePolicy::CombineQueueTarget).
 	// F179: compute and publish uncredited target before applying renderAheadCreditFrames so credit never oscillates 4->3->4.
-	context.lookaheadFloor = m_queueTargetFloor.load(std::memory_order_relaxed);
+	context.lookaheadFloor = m_queueTargetFloor.load(std::memory_order_acquire);
 	context.renderAheadCreditFrames = 0;
 	const size_t preCreditTarget = QueuePolicy().QueueTarget(context);
 	context.renderAheadCreditFrames = impl

@@ -641,6 +641,7 @@ struct VpvHostAccess
 	// the way settings-apply does (configured off). nullptr when `h` is not registered.
 	static const void* PrepareSceneLiveHost(const void* h) noexcept;
 	static bool OnVideoStateCheckRebuild(LibplaceboVideoRenderer& r);
+	static void OnStateRefused(LibplaceboVideoRenderer& r, const VideoState* refusedState);
 	static void AppendActiveCustomShaders(
 		const LibplaceboVideoRenderer& r,
 		std::vector<CString>& shaders);

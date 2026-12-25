@@ -1592,6 +1592,8 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         frameParams.color_adjustment = &h.frameColorAdjustment;
     }
     const bool debandHdrSource = preRelabelHdrSource;
+    const bool billDebandExplicit = h.billDebandExplicit.load(std::memory_order_acquire);
+    const bool vpDebandRequested = h.vpvSettings.debandVp != "off";
     const FallbackCatalog::DebandPlan debandPlan = FallbackCatalog::PlanDeband(
         h.debandYieldedToVp && !debandHdrSource,
         h.pipelineSlots.Runs(PipelineSlots::Id::RepairDeband),
@@ -1600,16 +1602,47 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         h.debander.LastFailureError());
     h.SyncFallback(debandPlan.fallback);
     h.SyncFallback(FallbackCatalog::VpDeband(
-        h.vpvSettings.debandVp != "off",
+        vpDebandRequested,
         h.debandYieldedToVp,
         h.pipelineSlots.Runs(PipelineSlots::Id::RepairDeband),
         h.debander.LastApplyFailed() && !debandHdrSource,
         renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION,
         h.debander.LastFailureError(),
         debandHdrSource));
-    if (debandHdrSource && h.vpvSettings.debandVp != "off")
+    // F54 / S5: surface HDR deband gating as status text (never as a permanent fallback failure).
+    const std::string hdrDebandStatus = FallbackCatalog::HdrDebandStatusText(
+        debandHdrSource, billDebandExplicit, vpDebandRequested);
+    if (hdrDebandStatus != h.hdrDebandStatusLogged)
     {
-        // F54: never run libplacebo debanding on PQ/HLG when VP-V owns HDR deband gating.
+        h.hdrDebandStatusLogged = hdrDebandStatus;
+        if (!hdrDebandStatus.empty())
+            DebugLog::Log("%s", hdrDebandStatus.c_str());
+    }
+    {
+        static const std::string kHdrDebandPrefix("HDR deband: ");
+        std::lock_guard<std::mutex> guard(h.shaderStatusMutex);
+        auto& list = h.activeCustomShaders;
+        auto it = std::find_if(list.begin(), list.end(), [&](const std::string& line) {
+            return line.compare(0, kHdrDebandPrefix.size(), kHdrDebandPrefix) == 0;
+        });
+        if (hdrDebandStatus.empty())
+        {
+            if (it != list.end())
+                list.erase(it);
+        }
+        else if (it == list.end())
+        {
+            list.push_back(hdrDebandStatus);
+        }
+        else if (*it != hdrDebandStatus)
+        {
+            *it = hdrDebandStatus;
+        }
+    }
+    if (debandHdrSource && !billDebandExplicit)
+    {
+        // F54: on the VP-V pathway, disable libplacebo's automatic deband on HDR (PQ/HLG)
+        // regardless of deband_vp, while preserving any explicit Bill HDR deband setting.
         frameParams.deband_params = nullptr;
         h.yieldedDebandLogged = false;
     }

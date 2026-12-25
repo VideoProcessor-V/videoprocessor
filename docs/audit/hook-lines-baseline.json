@@ -5,19 +5,20 @@
  "tu_measure": 4,
  "base_ref": "246353416",
  "measured_at": "78941ef5f",
- "total": 123,
+ "total": 130,
  "totals": {
-  "production": 123,
+  "production": 130,
   "tests": 0,
   "project": 0,
   "renderer_information": 96
  },
  "files": {
-  "src/VideoProcessor-Config/ConfigEditorWindow.cpp": 3,
+  "src/VideoProcessor-Config/ConfigEditorWindow.cpp": 6,
   "src/VideoProcessor-Config/ConfigEditorWindow.h": 1,
-  "src/VideoProcessor-GUI/VideoProcessorApp.cpp": 2,
+  "src/VideoProcessor-GUI/VideoProcessorApp.cpp": 4,
   "src/VideoProcessor-GUI/VideoProcessorDlg.cpp": 4,
   "src/VideoProcessor-GUI/VideoProcessorDlg.h": 1,
+  "src/VideoProcessor-Lib/ConfigFile.cpp": 2,
   "src/VideoProcessor-Lib/DebugLog.h": 4,
   "src/VideoProcessor-Lib/VideoState.h": 1,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": 10,
@@ -28,9 +29,10 @@
   "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": 3
  },
  "tu": {
-  "src/VideoProcessor-Config/ConfigEditorWindow.cpp": 1,
-  "src/VideoProcessor-GUI/VideoProcessorApp.cpp": 14,
+  "src/VideoProcessor-Config/ConfigEditorWindow.cpp": 3,
+  "src/VideoProcessor-GUI/VideoProcessorApp.cpp": 19,
   "src/VideoProcessor-GUI/VideoProcessorDlg.cpp": 3,
+  "src/VideoProcessor-Lib/ConfigFile.cpp": 53,
   "src/VideoProcessor-Lib/DebugLog.h": 18,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": 60,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 1068,
@@ -38,9 +40,10 @@
   "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": 8
  },
  "combined": {
-  "src/VideoProcessor-Config/ConfigEditorWindow.cpp": 4,
-  "src/VideoProcessor-GUI/VideoProcessorApp.cpp": 16,
+  "src/VideoProcessor-Config/ConfigEditorWindow.cpp": 9,
+  "src/VideoProcessor-GUI/VideoProcessorApp.cpp": 23,
   "src/VideoProcessor-GUI/VideoProcessorDlg.cpp": 7,
+  "src/VideoProcessor-Lib/ConfigFile.cpp": 55,
   "src/VideoProcessor-Lib/DebugLog.h": 22,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": 70,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 1147,
@@ -48,6 +51,7 @@
   "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": 11
  },
  "_updates": [
+  "2026-12-25 Claude Section C.4 grant (2026-12-25_claude-fix-audit-2a.md): baseline update for granted Batch 2A hooks GRANT-F7-STARTUP-SPLIT (+2 H2), GRANT-F46-RENAME (+1 H2), GRANT-F48-OVERWRITE (+2 H2), GRANT-F7B (+2 H2) in VideoProcessorApp.cpp, ConfigEditorWindow.cpp, and ConfigFile.cpp.",
   "2026-12-03 Owner-approved Interconnect BLOCKER-1 + BLOCKER-3 minimal one-line VpvHostAccess thunks in LibplaceboVideoRenderer.cpp: H2 67 -> 79 (total 111 -> 123), LVR TU 1130 -> 1080 (-50), LVR combined 1197 -> 1159 (-38).",
   "2026-12-02 REGRAFT-BASELINES (pending Owner/Claude waiver): clean-slate re-graft onto Bill origin/v2.0.11-beta (246353416); H2 reduced 11532 -> 111 (-99.0%), 0 Bill test edits, 0 Bill .vcxproj edits, 0 A3 exceptions."
  ]

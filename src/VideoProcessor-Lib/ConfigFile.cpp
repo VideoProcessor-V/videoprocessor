@@ -16,6 +16,7 @@
 #include "ColorOutputProfileMigration.h"
 #include "CalibrationProfileMigration.h"
 #include "QualityProfileMigration.h"
+#include <VP-V/modules/control/config/VpvSidecarConfig.h> // VPV-HOOK
 
 #include <algorithm>
 #include <cctype>
@@ -401,6 +402,7 @@ bool ConfigFile::Load(const std::string& filename, ReadPolicy policy)
 	ColorOutputProfileMigration::Apply(m_sections, m_sectionOrder);
     CalibrationProfileMigration::Apply(m_sections, m_sectionOrder);
 	m_migrationWarnings = QualityProfileMigration::Apply(m_sections, m_sectionOrder);
+	Vpv::SidecarConfig::ExtractUnsplitVpvFromHostConfig(m_loadedPath, m_contentIdentity, m_sections, m_sectionOrder); // VPV-HOOK
 	m_loaded = true;
 	FileRevision after{};
 	if (revisionAvailable && ReadFileRevision(m_loadedPath, after) && before == after)

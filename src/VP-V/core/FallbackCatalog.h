@@ -134,6 +134,8 @@ namespace FallbackCatalog
 		const std::string& error = std::string());
 	Decision VpDeband(bool vpActive, bool libplaceboYieldsToVp, bool slotRuns, bool vpFailed,
 		bool dvTunnelPicture, const std::string& error = std::string(), bool hdrSource = false);
+	// F54 / S5: status text for HDR deband gating on the VP-V pathway (a rule, not a permanent fallback failure).
+	std::string HdrDebandStatusText(bool hdrSource, bool billDebandExplicit, bool vpDebandRequested);
 
 	// ---- motion.estimation ----------------------------------------------------------------------
 	enum class NoPairCause : unsigned char
@@ -237,6 +239,16 @@ namespace FallbackCatalog
 	Decision CalibrationPatchFullField(bool fullField, const std::string& why);
 	Decision OcclusionMaskDisabled(bool disabled);
 	Decision HiccupRepairUnavailable(bool unavailable, const std::string& reason = std::string());
+	// S6: holds the hiccup-repair-unavailable notice for a bounded visible window (5000 ms, matching
+	// SnapshotLeaseNotes / MotionConsumerFailures hold contract) instead of clearing on the next frame.
+	struct HiccupRepairNotice
+	{
+		static constexpr unsigned long long kHoldMs = 5000;
+		bool hasLastTrigger = false;
+		unsigned long long lastTriggerMs = 0;
+		Decision Note(unsigned long long nowMs, bool unavailableNow, unsigned long long holdMs = kHoldMs);
+		void Reset() noexcept { hasLastTrigger = false; lastTriggerMs = 0; }
+	};
 	Decision DejudderUnavailable(bool unavailable, const std::string& reason = std::string());
 	Decision OutputRangeComposed(bool composed, const std::string& reason);
 	Decision OutputRequestRejected(bool rejected, const std::string& requested, const std::string& reason);

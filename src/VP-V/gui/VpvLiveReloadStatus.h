@@ -20,26 +20,44 @@ namespace Vpv
 
 			void NoteRejected(const std::string& reason)
 			{
-				if (!engaged_ || reason != reason_)
+				if (!engaged_ || startupIgnored_ || reason != reason_)
 					noticePending_ = true;
 				engaged_ = true;
+				startupIgnored_ = false;
 				reason_ = reason;
+			}
+
+			// S3: startup cleaned/ignored unknown or invalid keys while the rest of vpv.cfg
+			// remains in use. Distinct from a live-reload refusal during playback.
+			void NoteStartupIgnored(const std::string& detail)
+			{
+				if (!engaged_ || !startupIgnored_ || detail != reason_)
+					noticePending_ = true;
+				engaged_ = true;
+				startupIgnored_ = true;
+				reason_ = detail;
 			}
 
 			void NoteAccepted()
 			{
 				engaged_ = false;
+				startupIgnored_ = false;
 				noticePending_ = false;
 				reason_.clear();
 			}
 
 			bool Engaged() const { return engaged_; }
 
-			// "" when no rejection is in force.
+			// "" when no rejection or startup-ignored notice is in force.
 			std::string Line() const
 			{
 				if (!engaged_)
 					return std::string();
+				if (startupIgnored_)
+				{
+					return "vpv.cfg: ignored " +
+						(reason_.empty() ? std::string("unknown or invalid entries") : reason_);
+				}
 				return "vpv.cfg live reload rejected: " + (reason_.empty() ? std::string("no reason given") : reason_) +
 					"; the previous settings stay in force";
 			}
@@ -51,12 +69,18 @@ namespace Vpv
 					return false;
 				noticePending_ = false;
 				if (text)
-					*text = "The changed vpv.cfg was not applied (" + reason_ + "); the previous settings stay in force";
+				{
+					if (startupIgnored_)
+						*text = "vpv.cfg: ignored " + (reason_.empty() ? std::string("unknown or invalid entries") : reason_);
+					else
+						*text = "The changed vpv.cfg was not applied (" + reason_ + "); the previous settings stay in force";
+				}
 				return true;
 			}
 
 		private:
 			bool engaged_ = false;
+			bool startupIgnored_ = false;
 			bool noticePending_ = false;
 			std::string reason_;
 		};

@@ -114,6 +114,54 @@ namespace
 		return baselines;
 	}
 
+	// S7 (F110 / R1 L10): per-dialog recovery-reset & auto-report tracker (zero Bill edits).
+	struct AutoReportTracker
+	{
+		VpvGuiRetry::AutoReportPollState pollState;
+		uint64_t lastSeenCoordinatorAcceptedCount = 0;
+		uint64_t observedRecoveryResetCount = 0;
+		bool lastDirectShowRecoveryRebuild = false;
+		const char* lastRecoveryReason = "recovery-reset";
+	};
+
+	std::map<const VpvGuiInternal::DialogState*, AutoReportTracker>& AutoReportTrackers()
+	{
+		static std::map<const VpvGuiInternal::DialogState*, AutoReportTracker> trackers;
+		return trackers;
+	}
+
+	// 2A.10 / CT-40: per-dialog remote control (sidecar RPC) status tracker for visible UI status.
+	struct RemoteStatusTracker
+	{
+		bool started = false;
+		bool allowLan = false;
+		bool invalidAllowLan = false;
+		uint16_t port = 0;
+		uint32_t lastRefusedPeers = 0;
+		std::string invalidAllowLanRaw;
+	};
+
+	std::map<const VpvGuiInternal::DialogState*, RemoteStatusTracker>& RemoteStatusTrackers()
+	{
+		static std::map<const VpvGuiInternal::DialogState*, RemoteStatusTracker> trackers;
+		return trackers;
+	}
+
+	constexpr const char* kUncopiedHostKeysFallbackId = "vpv.cfg uncopied host keys";
+	constexpr const char* kRemoteControlFallbackId = "remote control";
+
+	const char* RecoveryResetReasonText(RendererResetReason reason) noexcept
+	{
+		switch (reason)
+		{
+		case RendererResetReason::LivenessRecovery: return "liveness-recovery";
+		case RendererResetReason::SourceGapRecovery: return "source-gap-recovery";
+		case RendererResetReason::QueuePressure: return "queue-pressure";
+		case RendererResetReason::QueueCapacity: return "queue-capacity";
+		default: return nullptr;
+		}
+	}
+
 	bool ParseLookaheadValue(const std::string& raw, bool& configuredOut, size_t& valueOut)
 	{
 		const std::string trimmed = ConfigFile::Trim(raw);
@@ -279,6 +327,25 @@ namespace
 // CVideoProcessorDlg's protected members under MSVC /permissive-.
 struct VpvGuiHost::Detail
 {
+	static void ObserveRecoveryResetFromCoordinator(
+		const CVideoProcessorDlg& dlg,
+		AutoReportTracker& tracker) noexcept
+	{
+		if (!dlg.m_rendererResetCoordinator)
+			return;
+		const auto diag = dlg.m_rendererResetCoordinator->GetDiagnostics();
+		if (diag.acceptedRequestCount > tracker.lastSeenCoordinatorAcceptedCount)
+		{
+			tracker.lastSeenCoordinatorAcceptedCount = diag.acceptedRequestCount;
+			const char* reason = diag.hasPending ? RecoveryResetReasonText(diag.pendingReason) : "recovery-reset";
+			if (reason)
+			{
+				++tracker.observedRecoveryResetCount;
+				tracker.lastRecoveryReason = reason;
+			}
+		}
+	}
+
 	static void RestartDeckLinkDiscoverer(CVideoProcessorDlg& dlg,
 		const DeckLinkCaptureFormatPreferences& prefs,
 		const char* logLabel)
@@ -1438,6 +1505,100 @@ struct VpvGuiHost::Detail
 		dlg.PublishActiveProfileStatus();
 	}
 
+	static void NoteStartupConfigIgnored(CVideoProcessorDlg& dlg, VpvGuiInternal::DialogState& state, const std::string& detail)
+	{
+		// S3: startup cleaned/ignored keys while vpv.cfg remains in use -> "vpv.cfg: ignored ..."
+		// (never "vpv.cfg live reload rejected: ...").
+		state.liveReload.NoteStartupIgnored(detail);
+		state.fallbackNotices.Take(FallbackStatus::Format({ { Vpv::Gui::LiveReloadStatus::kId, std::string() } }));
+		HostFallbacks::Registry().Engage(Vpv::Gui::LiveReloadStatus::kId, state.liveReload.Line());
+		std::string notice;
+		if (state.liveReload.TakeNotice(&notice))
+		{
+			DebugLog::Log("VP-V startup configuration notice: %s", notice.c_str());
+			const VpvGui::FallbackNoticeHost host = BuildFallbackHost(dlg);
+			if (host.profileChangeDisplaySeconds == 0)
+			{
+				if (host.showDetail)
+					host.showDetail(CString(CStringA(notice.c_str())), host.rendererGeneration);
+			}
+			else if (host.showOverlay)
+			{
+				ProfileChangeOverlay::Item item;
+				item.group = "fallback";
+				item.label = "Configuration notice";
+				item.value = notice;
+				host.showOverlay({ item }, false, "fallback");
+			}
+		}
+		dlg.PublishActiveProfileStatus();
+	}
+
+	static void SyncUncopiedHostKeysFallback(CVideoProcessorDlg& dlg,
+		const std::string& billPath,
+		bool usingSidecar,
+		bool refreshFromDisk)
+	{
+		if (!usingSidecar || billPath.empty())
+		{
+			HostFallbacks::Registry().Release(kUncopiedHostKeysFallbackId);
+			return;
+		}
+		if (refreshFromDisk)
+		{
+			ConfigFile hostCfg;
+			if (hostCfg.Load(billPath, ConfigFile::ReadPolicy::Fresh))
+			{
+				ConfigFile unusedOut;
+				(void)Vpv::SidecarConfig::LoadEffective(hostCfg, unusedOut);
+			}
+		}
+		// S4 (F107): surface the uncopied-host-keys warning recorded by Vpv::SidecarConfig::LoadEffective
+		// on the same on-screen Fallbacks line.
+		const std::string warning = Vpv::SidecarConfig::GetLastUncopiedKeyWarning(billPath);
+		if (!warning.empty())
+			HostFallbacks::Registry().Engage(kUncopiedHostKeysFallbackId, warning);
+		else
+			HostFallbacks::Registry().Release(kUncopiedHostKeysFallbackId);
+		dlg.PublishActiveProfileStatus();
+	}
+
+	static void SyncRemoteControlStatusFallback(CVideoProcessorDlg& dlg,
+		VpvGuiInternal::DialogState& state,
+		RemoteStatusTracker& remote)
+	{
+		if (!remote.started)
+			return;
+		const bool allowLan = state.sidecarRpcServer.AllowLan();
+		const uint32_t refused = state.sidecarRpcServer.RefusedPeerCount();
+		if (refused == remote.lastRefusedPeers && allowLan == remote.allowLan)
+			return;
+		remote.lastRefusedPeers = refused;
+		remote.allowLan = allowLan;
+		std::string text;
+		if (remote.invalidAllowLan)
+		{
+			text = "invalid rpc_sidecar_allow_lan '" + remote.invalidAllowLanRaw +
+				"'; listening on this PC only (TCP port " + std::to_string(remote.port) + ")";
+		}
+		else if (allowLan)
+		{
+			text = "listening on LAN (private IPv4 peers), TCP port " + std::to_string(remote.port);
+		}
+		if (refused > 0)
+		{
+			if (text.empty())
+				text = "listening on this PC only (TCP port " + std::to_string(remote.port) + ")";
+			text += "; refused " + std::to_string(refused) +
+				(refused == 1u ? " non-allowed peer" : " non-allowed peers");
+		}
+		if (!text.empty())
+		{
+			HostFallbacks::Registry().Engage(kRemoteControlFallbackId, text);
+			dlg.PublishActiveProfileStatus();
+		}
+	}
+
 	static void NoteLiveReloadAccepted(CVideoProcessorDlg& dlg, VpvGuiInternal::DialogState& state)
 	{
 		if (!state.liveReload.Engaged())
@@ -1466,6 +1627,12 @@ struct VpvGuiHost::Detail
 				targetPath.c_str(), fresh.GetWarnings().front().c_str());
 			NoteLiveReloadRejected(dlg, state, "parse warning: " + fresh.GetWarnings().front());
 			return false;
+		}
+		if (!usingSidecar)
+		{
+			ConfigFile effective;
+			Vpv::SidecarConfig::LoadEffective(fresh, effective);
+			fresh = std::move(effective);
 		}
 		if (usingSidecar)
 		{
@@ -1508,6 +1675,7 @@ struct VpvGuiHost::Detail
 			Vpv::SidecarConfig::StoreAcceptedRuntimeConfig(state.watchedConfig.billPath, fresh, !usingSidecar);
 		PublishLiveVpvConfig(dlg, state, fresh, reason);
 		NoteLiveReloadAccepted(dlg, state);
+		SyncUncopiedHostKeysFallback(dlg, state.watchedConfig.billPath, usingSidecar, true);
 		return true;
 	}
 
@@ -1679,30 +1847,41 @@ struct VpvGuiHost::Detail
 		statusCtx.profileSnapshot = dlg.m_profileRuntime.GetSnapshot();
 		statusCtx.fallbackHost = BuildFallbackHost(dlg);
 		VpvGui::PollDialogStatusAndRecordCrashState(*state, statusCtx);
-		// F110: never fire on Original pathway or normal startup/format changes; track failure
-		// edge separately from lastObservedRendererState (reset during retry cycles).
+		// F110 (R1 L10 / S7): never fire on Original pathway or normal startup/format changes;
+		// trigger both on renderer failure edges AND when the recovery reset counter increments.
 		const bool isFailed = dlg.m_rendererState == RendererState::RENDERSTATE_FAILED;
-		if (originalPath)
+		auto& autoTracker = AutoReportTrackers()[state.get()];
+		ObserveRecoveryResetFromCoordinator(dlg, autoTracker);
+		const bool directShowRebuildNow = dlg.m_directShowRecoveryRebuildRequested ||
+			dlg.m_nextRendererIsRecoveryRecreation;
+		if (directShowRebuildNow && !autoTracker.lastDirectShowRecoveryRebuild)
 		{
-			state->lastAutoReportRendererGeneration = currentGen;
-			state->lastAutoReportWasFailed = false;
+			++autoTracker.observedRecoveryResetCount;
+			autoTracker.lastRecoveryReason = "directshow-recovery";
 		}
-		else if (state->stateReportSettings.autoReport)
+		autoTracker.lastDirectShowRecoveryRebuild = directShowRebuildNow;
+
+		VpvGuiRetry::AutoReportPollInput autoIn;
+		autoIn.originalPathway = originalPath;
+		autoIn.autoReportEnabled = state->stateReportSettings.autoReport;
+		autoIn.rendererGeneration = currentGen;
+		autoIn.rendererFailed = isFailed;
+		autoIn.recoveryResetCount = autoTracker.observedRecoveryResetCount;
+		autoIn.recoveryReason = autoTracker.lastRecoveryReason;
+		const VpvGuiRetry::AutoReportPollDecision autoDec =
+			VpvGuiRetry::StepAutoReportTick(autoTracker.pollState, autoIn);
+		state->lastAutoReportRendererGeneration = autoTracker.pollState.lastRendererGeneration;
+		state->lastAutoReportWasFailed = autoTracker.pollState.lastWasFailed;
+		if (autoDec.shouldTrigger)
 		{
-			if (state->lastAutoReportRendererGeneration == 0 && currentGen != 0)
-			{
-				state->lastAutoReportRendererGeneration = currentGen;
-			}
-			else if (isFailed && !state->lastAutoReportWasFailed)
-			{
-				state->lastAutoReportRendererGeneration = currentGen;
-				VpvGui::MaybeAutoReport(*state, "renderer-failed", BuildStateReportContext(dlg));
-			}
-			state->lastAutoReportWasFailed = isFailed;
+			VpvGui::MaybeAutoReport(*state, autoDec.reason, BuildStateReportContext(dlg));
 		}
-		else
+
+		// 2A.10 / CT-40: poll sidecar RPC server for refused peer count updates.
+		const auto remoteIt = RemoteStatusTrackers().find(state.get());
+		if (remoteIt != RemoteStatusTrackers().end())
 		{
-			state->lastAutoReportWasFailed = isFailed;
+			SyncRemoteControlStatusFallback(dlg, *state, remoteIt->second);
 		}
 
 		const bool currentFullscreenCheck = ::IsWindow(dlg.m_rendererFullscreenCheck.GetSafeHwnd()) &&
@@ -1879,6 +2058,10 @@ struct VpvGuiHost::Detail
 		{
 			LookaheadSyncStates().erase(state.get());
 			DeckLinkBaselines().erase(state.get());
+			AutoReportTrackers().erase(state.get());
+			RemoteStatusTrackers().erase(state.get());
+			HostFallbacks::Registry().Release(kUncopiedHostKeysFallbackId);
+			HostFallbacks::Registry().Release(kRemoteControlFallbackId);
 			state->subclassedHwnd = nullptr;
 		}
 		VpvGuiInternal::EraseState(&dlg);
@@ -1924,6 +2107,15 @@ struct VpvGuiHost::Detail
 			{
 				DispatchVpCommandOnDialog(*dlg, cmd);
 				return 0;
+			}
+			break;
+		}
+		case WM_MESSAGE_RENDERER_RESET_REQUEST:
+		{
+			if (const auto state = VpvGuiInternal::FindState(dlg))
+			{
+				auto& tracker = AutoReportTrackers()[state.get()];
+				ObserveRecoveryResetFromCoordinator(*dlg, tracker);
 			}
 			break;
 		}
@@ -2210,7 +2402,11 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 	}
 	else if (!startupIssueText.empty())
 	{
-		Detail::NoteLiveReloadRejected(dlg, *state, startupIssueText);
+		Detail::NoteStartupConfigIgnored(dlg, *state, startupIssueText);
+	}
+	if (startupConfigLoaded && usingSidecar)
+	{
+		Detail::SyncUncopiedHostKeysFallback(dlg, billPath, usingSidecar, false);
 	}
 
 	VpvGui::LoadStartupDialogSettings(*state, startupConfig,
@@ -2366,26 +2562,60 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 		// [vpv] rpc_sidecar_allow_lan (default off), read as the start-up configuration has it; an unreadable
 		// value keeps the loopback-only default and says so.
 		bool allowLan = VpvSidecarRpc::kAllowLanDefault;
+		bool invalidAllowLan = false;
 		std::string allowLanRaw;
 		if (startupConfigLoaded &&
 			startupConfig.TryGetString(VpvSidecarRpc::kAllowLanSection, VpvSidecarRpc::kAllowLanKey, allowLanRaw) &&
 			!startupConfig.TryGetBool(VpvSidecarRpc::kAllowLanSection, VpvSidecarRpc::kAllowLanKey, allowLan))
 		{
 			allowLan = VpvSidecarRpc::kAllowLanDefault;
+			invalidAllowLan = true;
 			DebugLog::Log("VP-V sidecar RPC: unsupported value for vpv.rpc_sidecar_allow_lan: %s; this PC only",
 				allowLanRaw.c_str());
 		}
+		auto& remoteTracker = RemoteStatusTrackers()[state.get()];
+		remoteTracker = RemoteStatusTracker{};
+		remoteTracker.invalidAllowLan = invalidAllowLan;
+		remoteTracker.invalidAllowLanRaw = allowLanRaw;
 		if (state->sidecarRpcServer.Start(hwnd, VpvGui::kWmSidecarRpcRequest, sidecarPort, rpcError, allowLan))
 		{
+			const uint16_t boundPort = state->sidecarRpcServer.BoundTcpPort();
+			const bool activeAllowLan = state->sidecarRpcServer.AllowLan();
+			remoteTracker.started = true;
+			remoteTracker.allowLan = activeAllowLan;
+			remoteTracker.port = boundPort;
+			remoteTracker.lastRefusedPeers = state->sidecarRpcServer.RefusedPeerCount();
 			DebugLog::Log("VP-V sidecar RPC listening on %s, TCP port %u",
-				allowLan ? "private IPv4 peers (rpc_sidecar_allow_lan on)" : "this PC only (loopback)",
-				static_cast<unsigned>(state->sidecarRpcServer.BoundTcpPort()));
+				activeAllowLan ? "private IPv4 peers (rpc_sidecar_allow_lan on)" : "this PC only (loopback)",
+				static_cast<unsigned>(boundPort));
+			// 2A.10 / CT-40: surface non-default remote control state visibly in UI/status text.
+			if (invalidAllowLan)
+			{
+				HostFallbacks::Registry().Engage(kRemoteControlFallbackId,
+					"invalid rpc_sidecar_allow_lan '" + allowLanRaw +
+					"'; listening on this PC only (TCP port " + std::to_string(boundPort) + ")");
+				dlg.PublishActiveProfileStatus();
+			}
+			else if (activeAllowLan)
+			{
+				HostFallbacks::Registry().Engage(kRemoteControlFallbackId,
+					"listening on LAN (private IPv4 peers), TCP port " + std::to_string(boundPort));
+				dlg.PublishActiveProfileStatus();
+			}
+			else
+			{
+				HostFallbacks::Registry().Release(kRemoteControlFallbackId);
+			}
 		}
 		else
 		{
-			// VPV-FALLBACK vpv-sidecar-rpc: sidecar RPC port bind failure logged; main GUI continues without remote calibration RPC
+			// VPV-FALLBACK vpv-sidecar-rpc: sidecar RPC port bind failure logged and surfaced in remote control status
 			DebugLog::Log("VP-V sidecar RPC unavailable on port %u: %s",
 				static_cast<unsigned>(sidecarPort), rpcError.c_str());
+			HostFallbacks::Registry().Engage(kRemoteControlFallbackId,
+				"unavailable on TCP port " + std::to_string(sidecarPort) +
+				(rpcError.empty() ? std::string() : ": " + rpcError));
+			dlg.PublishActiveProfileStatus();
 		}
 	}
 }

@@ -13,6 +13,7 @@
 #include "VpvProfilePolicy.h"
 
 #include <ConfigFile.h>
+#include <ConfigurationIdentity.h>
 #ifndef VP_CONFIGFILE_STANDALONE
 #include <DebugLog.h>
 #endif
@@ -76,8 +77,160 @@ namespace
 		const DWORD len = GetFullPathNameA(path.c_str(), static_cast<DWORD>(buf.size()), buf.data(), nullptr);
 		std::string result = (len > 0 && len < buf.size()) ? std::string(buf.data(), len) : path;
 		for (size_t i = 0; i < result.size(); ++i)
+		{
+			if (result[i] == '/')
+				result[i] = '\\';
 			result[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(result[i])));
+		}
 		return result;
+	}
+
+	std::string BasenameLowerA(const std::string& path)
+	{
+		const size_t slash = path.find_last_of("\\/");
+		std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+		for (size_t i = 0; i < base.size(); ++i)
+			base[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(base[i])));
+		return base;
+	}
+
+	bool IsSidecarOrStagedVpvPath(const std::string& path)
+	{
+		const std::string base = BasenameLowerA(path);
+		if (base.empty())
+			return false;
+		return base == "vpv.cfg" ||
+			base.compare(0, 8, "vpv.cfg.") == 0 ||
+			base.compare(0, 14, "vpv-wide-load-") == 0 ||
+			base.compare(0, 10, "vpv_clean_") == 0 ||
+			base.compare(0, 15, "vpv_shader_val_") == 0 ||
+			base == "vpv-validate.cfg";
+	}
+
+	// Keys that Bill's MainConfigSchema validates directly in VideoProcessor.cfg;
+	// never strip them from Bill's in-memory ConfigFile and never classify a file as
+	// "unsplit mixed" solely because of them.
+	bool IsBillIncompatibleVpvKey(
+		const std::string& normSec,
+		const std::string& normKey,
+		const std::string& rawValue)
+	{
+		if ((normSec == "general" || normSec == "command_line") &&
+			normKey == "bounded_invalid_capture_recovery")
+			return false;
+		if (normSec == "decklink" &&
+			(normKey == "rgb_8bit_packing" ||
+			 normKey == "rgb_10bit_packing" ||
+			 normKey == "rgb_12bit_packing"))
+			return false;
+		return Vpv::SidecarConfig::IsVpvOwnedKey(normSec, normKey, rawValue);
+	}
+
+	struct InMemoryConfigBuildPayload
+	{
+		const std::map<std::string, std::map<std::string, std::string>>* sections = nullptr;
+		const std::vector<std::string>* sectionOrder = nullptr;
+		uint64_t contentIdentity = ConfigurationIdentity::Seed;
+		bool applied = false;
+	};
+
+	thread_local InMemoryConfigBuildPayload* g_inMemoryConfigBuild = nullptr;
+
+	struct UnsplitVpvEntry
+	{
+		uint64_t contentIdentity = 0;
+		std::vector<std::string> sectionOrder;
+		std::map<std::string, std::map<std::string, std::string>> sections;
+	};
+
+	struct UnsplitVpvStash
+	{
+		std::mutex mutex;
+		std::unordered_map<std::string, UnsplitVpvEntry> entries;
+	};
+
+	UnsplitVpvStash& GetUnsplitVpvStash()
+	{
+		static UnsplitVpvStash stash;
+		return stash;
+	}
+
+	struct UncopiedKeyWarningStore
+	{
+		std::mutex mutex;
+		std::unordered_map<std::string, std::string> warningsByVpvPath;
+	};
+
+	UncopiedKeyWarningStore& GetUncopiedKeyWarningStore()
+	{
+		static UncopiedKeyWarningStore store;
+		return store;
+	}
+
+	std::string ResolveNulDevicePath()
+	{
+		char winDir[MAX_PATH] = {};
+		const UINT len = GetWindowsDirectoryA(winDir, ARRAYSIZE(winDir));
+		if (len >= 2 && std::isalpha(static_cast<unsigned char>(winDir[0])) && winDir[1] == ':')
+			return std::string(1, winDir[0]) + ":\\NUL";
+		return std::string("NUL");
+	}
+
+	uint64_t ComputeSectionsIdentity(
+		const std::vector<std::string>& order,
+		const std::map<std::string, std::map<std::string, std::string>>& sections)
+	{
+		uint64_t hash = ConfigurationIdentity::Seed;
+		for (size_t i = 0; i < order.size(); ++i)
+		{
+			const std::map<std::string, std::map<std::string, std::string>>::const_iterator it =
+				sections.find(order[i]);
+			if (it == sections.end())
+				continue;
+			ConfigurationIdentity::AppendLine(hash, "[" + order[i] + "]");
+			for (std::map<std::string, std::string>::const_iterator kv = it->second.begin();
+				kv != it->second.end(); ++kv)
+			{
+				ConfigurationIdentity::AppendLine(hash, kv->first + ": " + kv->second);
+			}
+		}
+		return hash;
+	}
+
+	bool TryGetUnsplitVpvStash(
+		const std::string& hostPath,
+		uint64_t contentIdentity,
+		UnsplitVpvEntry& outEntry)
+	{
+		const std::string key = FullPathLowerA(hostPath);
+		if (key.empty())
+			return false;
+		UnsplitVpvStash& stash = GetUnsplitVpvStash();
+		std::lock_guard<std::mutex> lock(stash.mutex);
+		const std::unordered_map<std::string, UnsplitVpvEntry>::const_iterator it = stash.entries.find(key);
+		if (it == stash.entries.end())
+			return false;
+		if (contentIdentity != 0 && it->second.contentIdentity != 0 &&
+			it->second.contentIdentity != contentIdentity)
+			return false;
+		outEntry = it->second;
+		return true;
+	}
+
+	void SetUncopiedKeyWarningForVpvPath(const std::string& vpvKey, const std::string& warning)
+	{
+		if (vpvKey.empty())
+			return;
+		UncopiedKeyWarningStore& store = GetUncopiedKeyWarningStore();
+		std::lock_guard<std::mutex> lock(store.mutex);
+		if (warning.empty())
+			store.warningsByVpvPath.erase(vpvKey);
+		else
+		{
+			if (store.warningsByVpvPath.size() >= 256 && store.warningsByVpvPath.find(vpvKey) == store.warningsByVpvPath.end())
+				store.warningsByVpvPath.clear();
+			store.warningsByVpvPath[vpvKey] = warning;
+		}
 	}
 
 	void LogSidecarNotice(const std::string& message)
@@ -587,54 +740,83 @@ namespace Vpv
 					return false;
 				}
 				outVpvConfig = loaded;
-				// F107: warn (non-blocking) when VideoProcessor.cfg still contains uncopied VP-V-owned keys while vpv.cfg exists.
+				// F107 / S4: warn (non-blocking, logged AND surfaced on screen) when VideoProcessor.cfg
+				// still contains uncopied VP-V-owned keys while vpv.cfg exists — including keys extracted
+				// in memory from an unsplit mixed host file by GRANT-F7B.
 				{
 					size_t uncopiedCount = 0;
 					std::string sampleKeys;
-					for (const std::string& sec : hostConfig.GetSectionNames())
-					{
-						const std::string normSec = ConfigFile::NormalizeName(sec);
-						const bool wholeSection = IsVpvOwnedSection(normSec);
-						const auto* vals = hostConfig.GetSectionValues(sec);
-						if (!vals || vals->empty())
+					std::set<std::pair<std::string, std::string>> seenUncopied;
+					auto recordUncopied = [&](const std::string& sec, const std::string& key, const std::string& display) {
+						if (!seenUncopied.insert(std::make_pair(sec, key)).second)
+							return;
+						if (uncopiedCount < 8)
 						{
-							if (wholeSection)
-							{
-								if (uncopiedCount < 8)
-								{
-									if (!sampleKeys.empty())
-										sampleKeys += ", ";
-									sampleKeys += "[" + sec + "]";
-								}
-								++uncopiedCount;
-							}
-							continue;
+							if (!sampleKeys.empty())
+								sampleKeys += ", ";
+							sampleKeys += display;
 						}
-						for (const auto& kv : *vals)
+						++uncopiedCount;
+					};
+					auto scanSectionsForUncopied = [&](
+						const std::vector<std::string>& secNames,
+						const std::map<std::string, std::map<std::string, std::string>>* mapPtr,
+						const ConfigFile* cfgPtr) {
+						for (size_t si = 0; si < secNames.size(); ++si)
 						{
-							const std::string normKey = ConfigFile::NormalizeName(kv.first);
-							const bool owned = wholeSection || IsVpvOwnedKey(normSec, normKey, kv.second);
-							if (!owned && IsVpvSharedKey(normSec, normKey))
-								continue;
-							if (!owned)
-								continue;
-							std::string existingVpvVal;
-							if (loaded.TryGetString(sec, kv.first, existingVpvVal))
-								continue;
-							if (uncopiedCount < 8)
+							const std::string& sec = secNames[si];
+							const std::string normSec = ConfigFile::NormalizeName(sec);
+							const bool wholeSection = IsVpvOwnedSection(normSec);
+							const std::map<std::string, std::string>* vals = nullptr;
+							if (mapPtr)
 							{
-								if (!sampleKeys.empty())
-									sampleKeys += ", ";
-								sampleKeys += sec + "." + kv.first;
+								const auto it = mapPtr->find(sec);
+								if (it != mapPtr->end())
+									vals = &it->second;
 							}
-							++uncopiedCount;
+							else if (cfgPtr)
+							{
+								vals = cfgPtr->GetSectionValues(sec);
+							}
+							if (!vals || vals->empty())
+							{
+								if (wholeSection && !loaded.HasSection(sec))
+									recordUncopied(normSec, std::string(), "[" + sec + "]");
+								continue;
+							}
+							for (std::map<std::string, std::string>::const_iterator kv = vals->begin();
+								kv != vals->end(); ++kv)
+							{
+								const std::string normKey = ConfigFile::NormalizeName(kv->first);
+								const bool owned = wholeSection || IsBillIncompatibleVpvKey(normSec, normKey, kv->second);
+								if (!owned && IsVpvSharedKey(normSec, normKey))
+									continue;
+								if (!owned)
+									continue;
+								std::string existingVpvVal;
+								if (loaded.TryGetString(sec, kv->first, existingVpvVal))
+									continue;
+								recordUncopied(normSec, normKey, sec + "." + kv->first);
+							}
 						}
-					}
+					};
+					scanSectionsForUncopied(hostConfig.GetSectionNames(), nullptr, &hostConfig);
+					UnsplitVpvEntry stashed;
+					if (TryGetUnsplitVpvStash(hostPath, hostConfig.GetContentIdentity(), stashed))
+						scanSectionsForUncopied(stashed.sectionOrder, &stashed.sections, nullptr);
+
+					const std::string vpvWarnKey = vpvFull.empty() ? FullPathLowerA(vpvPath) : vpvFull;
 					if (uncopiedCount > 0)
 					{
+						const std::string warningDetail =
+							"host VideoProcessor.cfg still contains " + std::to_string(uncopiedCount) +
+							" uncopied VP-V key(s) (" + sampleKeys +
+							(uncopiedCount > 8 ? ", ..." : "") +
+							"); run Config migration to review";
+						SetUncopiedKeyWarningForVpvPath(vpvWarnKey, warningDetail);
 						static std::mutex sUncopiedLogMutex;
 						static std::set<std::string> sLoggedUncopied;
-						const std::string logKey = (vpvFull.empty() ? vpvPath : vpvFull) + "|" +
+						const std::string logKey = vpvWarnKey + "|" +
 							std::to_string(uncopiedCount) + "|" + sampleKeys;
 						bool shouldLog = false;
 						{
@@ -642,20 +824,69 @@ namespace Vpv
 							shouldLog = sLoggedUncopied.insert(logKey).second;
 						}
 						if (shouldLog)
-						{
-							LogSidecarNotice(
-								"vpv.cfg: host VideoProcessor.cfg still contains " + std::to_string(uncopiedCount) +
-								" uncopied VP-V key(s) (" + sampleKeys +
-								(uncopiedCount > 8 ? ", ..." : "") +
-								"); run Config migration to review");
-						}
+							LogSidecarNotice("vpv.cfg: " + warningDetail);
+					}
+					else
+					{
+						SetUncopiedKeyWarningForVpvPath(vpvWarnKey, std::string());
 					}
 				}
 				return true;
 			}
 
 			// Non-destructive legacy fallback in memory until the user saves to vpv.cfg.
-			outVpvConfig = hostConfig;
+			SetUncopiedKeyWarningForVpvPath(vpvFull.empty() ? FullPathLowerA(vpvPath) : vpvFull, std::string());
+			UnsplitVpvEntry stashed;
+			if (TryGetUnsplitVpvStash(hostPath, hostConfig.GetContentIdentity(), stashed))
+			{
+				// F7 (GRANT-F7B): restore the in-memory VP-V sections and keys extracted from
+				// this unsplit mixed host file on top of hostConfig's Bill/shared sections.
+				std::vector<std::string> mergedOrder;
+				std::set<std::string> seenSec;
+				std::map<std::string, std::map<std::string, std::string>> mergedSections;
+				const std::vector<std::string> hostSections = hostConfig.GetSectionNames();
+				for (size_t i = 0; i < hostSections.size(); ++i)
+				{
+					const std::string normSec = ConfigFile::NormalizeName(hostSections[i]);
+					if (seenSec.insert(normSec).second)
+						mergedOrder.push_back(normSec);
+					std::map<std::string, std::string>& dst = mergedSections[normSec];
+					if (const std::map<std::string, std::string>* vals = hostConfig.GetSectionValues(hostSections[i]))
+					{
+						for (std::map<std::string, std::string>::const_iterator kv = vals->begin();
+							kv != vals->end(); ++kv)
+						{
+							dst[ConfigFile::NormalizeName(kv->first)] = kv->second;
+						}
+					}
+				}
+				for (size_t i = 0; i < stashed.sectionOrder.size(); ++i)
+				{
+					const std::string normSec = ConfigFile::NormalizeName(stashed.sectionOrder[i]);
+					if (seenSec.insert(normSec).second)
+						mergedOrder.push_back(normSec);
+					std::map<std::string, std::string>& dst = mergedSections[normSec];
+					const std::map<std::string, std::map<std::string, std::string>>::const_iterator it =
+						stashed.sections.find(stashed.sectionOrder[i]);
+					if (it != stashed.sections.end())
+					{
+						for (std::map<std::string, std::string>::const_iterator kv = it->second.begin();
+							kv != it->second.end(); ++kv)
+						{
+							dst[ConfigFile::NormalizeName(kv->first)] = kv->second;
+						}
+					}
+				}
+				if (!BuildConfigFileInMemory(
+						mergedSections, mergedOrder, hostPath, hostConfig.GetContentIdentity(), outVpvConfig))
+				{
+					outVpvConfig = hostConfig;
+				}
+			}
+			else
+			{
+				outVpvConfig = hostConfig;
+			}
 			if (usedLegacyFallback)
 				*usedLegacyFallback = true;
 
@@ -721,14 +952,6 @@ namespace Vpv
 				out += issue.reason;
 			}
 			return out;
-		}
-
-		bool ValidateVpvConfigForRuntime(
-			const ConfigFile& config,
-			std::string& error,
-			std::vector<std::string>& unknownKeyWarnings)
-		{
-			return Vpv::Schema::ValidateVpvConfigForRuntime(config, error, unknownKeyWarnings);
 		}
 
 		namespace
@@ -905,6 +1128,245 @@ namespace Vpv
 			return false;
 		}
 
+		bool ShouldSkipCopiedBillSharedValue(
+			const std::string& normalizedSection,
+			const std::string& normalizedKey,
+			const std::string& rawValue)
+		{
+			const std::string sec = ConfigFile::NormalizeName(normalizedSection);
+			const std::string key = ConfigFile::NormalizeName(normalizedKey);
+			if (!IsVpvSharedKey(sec, key))
+				return false;
+			const std::string normVal = LowerTrimmed(rawValue);
+			if (key == "chroma_upscaler" && normVal == "lanczos")
+				return true;
+			if (key == "dithering" && normVal == "white_noise")
+				return true;
+			return false;
+		}
+
+		void ExtractUnsplitVpvFromHostConfig(
+			const std::string& loadedPath,
+			uint64_t& contentIdentity,
+			std::map<std::string, std::map<std::string, std::string>>& sections,
+			std::vector<std::string>& sectionOrder)
+		{
+			if (g_inMemoryConfigBuild != nullptr)
+			{
+				sections = *g_inMemoryConfigBuild->sections;
+				sectionOrder = *g_inMemoryConfigBuild->sectionOrder;
+				contentIdentity = g_inMemoryConfigBuild->contentIdentity;
+				g_inMemoryConfigBuild->applied = true;
+				return;
+			}
+
+			if (loadedPath.empty() || IsSidecarOrStagedVpvPath(loadedPath))
+				return;
+
+			const std::string canonicalKey = FullPathLowerA(loadedPath);
+			bool hasVpvOwned = false;
+			bool hasBillOnly = false;
+			for (size_t i = 0; i < sectionOrder.size(); ++i)
+			{
+				const std::string& sec = sectionOrder[i];
+				const std::string normSec = ConfigFile::NormalizeName(sec);
+				if (IsVpvOwnedSection(normSec))
+				{
+					hasVpvOwned = true;
+					continue;
+				}
+				const std::map<std::string, std::map<std::string, std::string>>::const_iterator secIt =
+					sections.find(sec);
+				if (secIt == sections.end() || secIt->second.empty())
+				{
+					hasBillOnly = true;
+					continue;
+				}
+				for (std::map<std::string, std::string>::const_iterator kv = secIt->second.begin();
+					kv != secIt->second.end(); ++kv)
+				{
+					const std::string normKey = ConfigFile::NormalizeName(kv->first);
+					if (IsBillIncompatibleVpvKey(normSec, normKey, kv->second))
+						hasVpvOwned = true;
+					else if (!IsVpvSharedKey(normSec, normKey))
+						hasBillOnly = true;
+				}
+			}
+
+			if (!hasVpvOwned)
+			{
+				// Pure Bill file (including a previously-mixed file after a completed split):
+				// remove any stale unsplit stash entry for this path and leave Bill's data untouched.
+				if (!canonicalKey.empty())
+				{
+					UnsplitVpvStash& stash = GetUnsplitVpvStash();
+					std::lock_guard<std::mutex> lock(stash.mutex);
+					stash.entries.erase(canonicalKey);
+				}
+				return;
+			}
+
+			if (!hasBillOnly)
+				return;
+
+			UnsplitVpvEntry extracted;
+			extracted.contentIdentity = contentIdentity;
+			std::vector<std::string> remainingOrder;
+			remainingOrder.reserve(sectionOrder.size());
+
+			for (size_t i = 0; i < sectionOrder.size(); ++i)
+			{
+				const std::string sec = sectionOrder[i];
+				const std::string normSec = ConfigFile::NormalizeName(sec);
+				std::map<std::string, std::map<std::string, std::string>>::iterator secIt =
+					sections.find(sec);
+				if (secIt == sections.end())
+					continue;
+
+				if (IsVpvOwnedSection(normSec))
+				{
+					extracted.sectionOrder.push_back(sec);
+					extracted.sections[sec] = std::move(secIt->second);
+					sections.erase(secIt);
+					continue;
+				}
+
+				const size_t initialKeyCount = secIt->second.size();
+				std::map<std::string, std::string> extractedKeys;
+				for (std::map<std::string, std::string>::iterator kv = secIt->second.begin();
+					kv != secIt->second.end(); )
+				{
+					const std::string normKey = ConfigFile::NormalizeName(kv->first);
+					if (IsBillIncompatibleVpvKey(normSec, normKey, kv->second))
+					{
+						extractedKeys[kv->first] = kv->second;
+						kv = secIt->second.erase(kv);
+					}
+					else
+					{
+						++kv;
+					}
+				}
+				if (!extractedKeys.empty())
+				{
+					extracted.sectionOrder.push_back(sec);
+					extracted.sections[sec] = std::move(extractedKeys);
+				}
+
+				const bool isShaderOverrideOnly =
+					(normSec == "shader.standard" || normSec.rfind("shader.standard.", 0) == 0) &&
+					initialKeyCount > 0 && secIt->second.empty();
+				if (isShaderOverrideOnly)
+				{
+					sections.erase(secIt);
+				}
+				else
+				{
+					remainingOrder.push_back(sec);
+				}
+			}
+
+			sectionOrder.swap(remainingOrder);
+			if (!canonicalKey.empty())
+			{
+				UnsplitVpvStash& stash = GetUnsplitVpvStash();
+				std::lock_guard<std::mutex> lock(stash.mutex);
+				if (stash.entries.size() >= 256 && stash.entries.find(canonicalKey) == stash.entries.end())
+					stash.entries.clear();
+				stash.entries[canonicalKey] = std::move(extracted);
+			}
+		}
+
+		bool BuildConfigFileInMemory(
+			const std::map<std::string, std::map<std::string, std::string>>& sections,
+			const std::vector<std::string>& sectionOrder,
+			const std::string& logicalPath,
+			uint64_t contentIdentity,
+			ConfigFile& outConfig)
+		{
+			std::vector<std::string> normOrder;
+			std::set<std::string> seen;
+			std::map<std::string, std::map<std::string, std::string>> normSections;
+
+			auto addSection = [&](const std::string& rawSec, const std::map<std::string, std::string>& kvs) {
+				const std::string normSec = ConfigFile::NormalizeName(rawSec);
+				if (normSec.empty())
+					return;
+				if (seen.insert(normSec).second)
+					normOrder.push_back(normSec);
+				std::map<std::string, std::string>& dst = normSections[normSec];
+				for (std::map<std::string, std::string>::const_iterator kv = kvs.begin();
+					kv != kvs.end(); ++kv)
+				{
+					const std::string normKey = ConfigFile::NormalizeName(kv->first);
+					if (!normKey.empty())
+						dst[normKey] = kv->second;
+				}
+			};
+
+			for (size_t i = 0; i < sectionOrder.size(); ++i)
+			{
+				const std::map<std::string, std::map<std::string, std::string>>::const_iterator it =
+					sections.find(sectionOrder[i]);
+				if (it != sections.end())
+					addSection(sectionOrder[i], it->second);
+			}
+			for (std::map<std::string, std::map<std::string, std::string>>::const_iterator it = sections.begin();
+				it != sections.end(); ++it)
+			{
+				if (seen.find(ConfigFile::NormalizeName(it->first)) == seen.end())
+					addSection(it->first, it->second);
+			}
+
+			const uint64_t effectiveIdentity = (contentIdentity != 0)
+				? contentIdentity
+				: ComputeSectionsIdentity(normOrder, normSections);
+			const std::string effectiveLogicalPath = logicalPath.empty() ? std::string(kFilename) : logicalPath;
+
+			InMemoryConfigBuildPayload payload;
+			payload.sections = &normSections;
+			payload.sectionOrder = &normOrder;
+			payload.contentIdentity = effectiveIdentity;
+			payload.applied = false;
+
+			struct PayloadScope
+			{
+				InMemoryConfigBuildPayload* prev;
+				explicit PayloadScope(InMemoryConfigBuildPayload* next)
+					: prev(g_inMemoryConfigBuild)
+				{
+					g_inMemoryConfigBuild = next;
+				}
+				~PayloadScope()
+				{
+					g_inMemoryConfigBuild = prev;
+				}
+			} scope(&payload);
+
+			const std::string nulPath = ResolveNulDevicePath();
+			bool ok = outConfig.LoadStagedCandidate(nulPath, effectiveLogicalPath, ConfigFile::ReadPolicy::Fresh);
+			if (!ok && nulPath != "NUL")
+				ok = outConfig.LoadStagedCandidate("NUL", effectiveLogicalPath, ConfigFile::ReadPolicy::Fresh);
+			return ok && payload.applied;
+		}
+
+		std::string GetLastUncopiedKeyWarning(const std::string& configPath)
+		{
+			if (configPath.empty())
+				return std::string();
+			const std::string base = BasenameLowerA(configPath);
+			const std::string vpvKey = (base == "vpv.cfg")
+				? FullPathLowerA(configPath)
+				: FullPathLowerA(ResolveVpvConfigPath(configPath));
+			if (vpvKey.empty())
+				return std::string();
+			UncopiedKeyWarningStore& store = GetUncopiedKeyWarningStore();
+			std::lock_guard<std::mutex> lock(store.mutex);
+			const std::unordered_map<std::string, std::string>::const_iterator it =
+				store.warningsByVpvPath.find(vpvKey);
+			return (it == store.warningsByVpvPath.end()) ? std::string() : it->second;
+		}
+
 		void SplitMixedConfigText(
 			const std::string& mixedText,
 			std::string& outBillText,
@@ -1007,12 +1469,15 @@ namespace Vpv
 				{
 					outBillText += rawLine + "\n";
 					// When splitting a mixed single-file INI that produces a sibling vpv.cfg,
-					// preserve all shared keys (chroma_upscaler, dithering,
-					// active_picture_lookahead_frames, and conditional profile `when:` rules)
+					// preserve shared keys (active_picture_lookahead_frames, non-overridden
+					// chroma_upscaler/dithering values, and conditional profile `when:` rules)
 					// via IsVpvSharedKey so B2 single-authority and conditional profiles honour
-					// what the mixed file set. Conditional `when:` rules are emitted only for
-					// sections that actually contain at least one VP-V key in vpv.cfg.
-					if (IsVpvSharedKey(currentNormSection, normKey))
+					// what the mixed file set. F106: never copy Bill's lanczos or white_noise
+					// into vpv.cfg so they stay Bill-overridden rather than explicit VP-V choices.
+					// Conditional `when:` rules are emitted only for sections that actually
+					// contain at least one VP-V key in vpv.cfg.
+					if (IsVpvSharedKey(currentNormSection, normKey) &&
+						!ShouldSkipCopiedBillSharedValue(currentNormSection, normKey, rawVal))
 					{
 						const bool isWhenRule = (normKey == "when");
 						if (!isWhenRule)

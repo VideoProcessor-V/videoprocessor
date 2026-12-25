@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <new>
 #include <VP-V/core/RateBounds.h>
 
@@ -102,8 +103,25 @@ void VpvHostAccess::OnFrameDequeued(
 	s->publishedFormatKey.store(state ? AlphaSourceFormatKey(*state) : 0u, std::memory_order_release);
 
 	VpvQueuedFrameMeta dequeuedMeta;
+	bool hiccupUnavailableNow = false;
+	uint64_t driftDropDelta = 0;
 	{
 		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
+		// L15: observe any Bill cadence drift drops that completed before this dequeue so Resync/Skeleton
+		// receive QueueEvent::Drop (kDropDriftDrop) ahead of FramePhase::Begin.
+		const uint64_t observedSceneDrops = r.m_sceneCorrectionDropCount.load(std::memory_order_relaxed);
+		if (observedSceneDrops > rs.m_lastObservedSceneCorrectionDrops)
+		{
+			if (sourceSequence != 0)
+			{
+				driftDropDelta = observedSceneDrops - rs.m_lastObservedSceneCorrectionDrops;
+				rs.m_lastObservedSceneCorrectionDrops = observedSceneDrops;
+			}
+		}
+		else if (observedSceneDrops < rs.m_lastObservedSceneCorrectionDrops)
+		{
+			rs.m_lastObservedSceneCorrectionDrops = observedSceneDrops;
+		}
 		const auto it = rs.m_queueFlight.frameMeta.find(sourceSequence);
 		if (it != rs.m_queueFlight.frameMeta.end())
 		{
@@ -273,10 +291,11 @@ void VpvHostAccess::OnFrameDequeued(
 						VpvLvrUtil::SameDejudderVideoState(state, next.state) ? 1 : 0,
 						s->lowLatencyQueueActive.load(std::memory_order_acquire) ? 1 : 0);
 				}
-				// 2A.9: surface hiccup repair unavailable when a gap lands on native planar P010/P210.
-				s->SyncFallback(FallbackCatalog::HiccupRepairUnavailable(
+				// 2A.9 / S6: detect hiccup repair unavailable when a gap lands on native planar P010/P210;
+				// held visibly for a bounded window below instead of clearing on the very next frame.
+				hiccupUnavailableNow =
 					nextGapBefore && s->vpvSettings.interpolationFillGaps &&
-					nextNativePlanar && !nextHasFormattedOrRaw));
+					nextNativePlanar && !nextHasFormattedOrRaw;
 			}
 		}
 
@@ -380,6 +399,26 @@ void VpvHostAccess::OnFrameDequeued(
 			}
 		}
 		rs.m_currentFrameMeta = dequeuedMeta;
+	}
+	// S6: hold the hiccup-repair-unavailable notice for a bounded visible window (5 s monotonic clock)
+	// or until reset / source transition / setting disabled, instead of clearing on the next frame.
+	if (s->hiccupRepairNoticeResetPending.exchange(false, std::memory_order_acq_rel) ||
+		!s->vpvSettings.interpolationFillGaps)
+	{
+		s->hiccupRepairNotice.Reset();
+	}
+	{
+		static const LARGE_INTEGER kHiccupQpcFreq = []() {
+			LARGE_INTEGER f{};
+			QueryPerformanceFrequency(&f);
+			return f;
+		}();
+		const int64_t nowQpc = PerformanceCounterNow();
+		const int64_t qpcFreq = kHiccupQpcFreq.QuadPart;
+		const unsigned long long nowMs = (qpcFreq > 0 && nowQpc > 0)
+			? static_cast<unsigned long long>((nowQpc / qpcFreq) * 1000LL + ((nowQpc % qpcFreq) * 1000LL) / qpcFreq)
+			: static_cast<unsigned long long>(GetTickCount64());
+		s->SyncFallback(s->hiccupRepairNotice.Note(nowMs, hiccupUnavailableNow));
 	}
 	s->currentCallbackQpc = dequeuedMeta.callbackQpc;
 	s->dejudderArrivalQpc = dequeuedMeta.arrivalQpc;
@@ -492,6 +531,16 @@ void VpvHostAccess::OnFrameDequeued(
 		// SkeletonMemo::BumpEpoch and MotionValidity invalidation take effect before Begin computes products for
 		// sourceSequence; notifying after Begin bumped epoch_ between Begin and Entrance on the same frame and
 		// forced duplicate U3/U6/acquire:p1_half_luma/acquire:p4_source_stats recomputation on Entrance.
+		if (driftDropDelta > 0 && sourceSequence > 0)
+		{
+			RendererExtension::NotifyQueue(
+				RendererExtension::QueueEvent::Drop,
+				s,
+				static_cast<int64_t>(sourceSequence),
+				0,
+				static_cast<uint32_t>((std::min<uint64_t>)(driftDropDelta, (std::numeric_limits<uint32_t>::max)())),
+				Vpv::Resync::kDropDriftDrop);
+		}
 		if (dequeuedMeta.gapBefore)
 		{
 			RendererExtension::NotifyQueue(
@@ -780,6 +829,16 @@ void VpvHostAccess::PlanOutputs(
 		filmHz, captureRateHz > 0.0 ? captureRateHz : signalHz);
 	captureRateHz = effectiveCaptureHz;
 	const double contentHz = effectiveCaptureHz;
+	// L13 (hunt 2 13-timing M3 / r6 fix 3): maintain the rate-scaled look-ahead queue floor while
+	// optical-flow look-ahead is active, and keep VpFixedBudgetPolicy's RaiseQueue switch coupled
+	// to RenderAhead::Presenter::floorPolicy.
+	const size_t lookaheadFloor = (s->vpvSettings.opticalFlow && s->vpvSettings.motionAheadFrames > 0)
+		? MotionAhead::QueueFramesFor(MotionAhead::DepthAt(
+			s->vpvSettings.motionAheadFrames, contentHz, s->vpvSettings.generalRateFixes))
+		: 0u;
+	rs.m_queueTargetFloor.store(lookaheadFloor, std::memory_order_release);
+	rs.m_vpQueuePolicy.SetRaiseQueueForAnalysis(
+		s->renderAheadPresenter.floorPolicy == RenderAhead::FloorPolicy::RaiseQueue);
 	rs.UpdateQueueDelayHold(contentHz, signalHz > 0.0 ? signalHz : contentHz);
 	s->ApplyResyncLibplaceboFlush(sourceSequence);
 	s->currentFrameCounter = frame.GetCounter();

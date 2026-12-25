@@ -3920,7 +3920,7 @@ namespace Vpv
 					"auto",
 					"lanczos",
 					"vpv.scaling.chroma.f106_notice",
-					"VP-V override (F106): on the VP-V pathway, Bill's 'lanczos' chroma upscaler is overridden to 'auto' unless set explicitly in vpv.cfg (applies with or without vpv.cfg)."
+					"VP-V override (F106): on the VP-V pathway, Bill's 'lanczos' chroma upscaler is overridden to 'auto' unless set explicitly in vpv.cfg (applies with or without vpv.cfg). Set on the VP-V Settings page > Scaling."
 				},
 				{
 					"config.vprenderer.scaling.dithering",
@@ -3929,7 +3929,7 @@ namespace Vpv
 					"blue_noise",
 					"white_noise",
 					"vpv.output.dither.f106_notice",
-					"VP-V override (F106): on the VP-V pathway, Bill's 'white_noise' dithering is overridden to 'blue_noise' unless set explicitly in vpv.cfg (applies with or without vpv.cfg)."
+					"VP-V override (F106): on the VP-V pathway, Bill's 'white_noise' dithering is overridden to 'blue_noise' unless set explicitly in vpv.cfg (applies with or without vpv.cfg). Set on the VP-V Settings page > Output."
 				}
 			};
 			if (!state->billF106CombosCached)
@@ -3993,6 +3993,24 @@ namespace Vpv
 				const bool active = vpvOn && billCurrent == QString::fromLatin1(rule.billVal) && !vpvExplicit;
 				const QString note = QString::fromLatin1(rule.note);
 				setTipNote(billCombo, active, note);
+				// 2A.10 / CT-02: visibly grey Bill's overridden control with a pointer to the VP-V Settings
+				// page while the override is active, without mutating Bill's saved value; restore cleanly
+				// on Original pathway or once vpv.cfg sets an explicit choice.
+				if (billCombo)
+				{
+					if (active)
+					{
+						billCombo->setProperty("vpvF106Grey", true);
+						billCombo->setProperty("derivedSetting", true);
+						billCombo->setEnabled(false);
+					}
+					else if (billCombo->property("vpvF106Grey").toBool())
+					{
+						billCombo->setProperty("vpvF106Grey", false);
+						billCombo->setProperty("derivedSetting", false);
+						billCombo->setEnabled(true);
+					}
+				}
 				setNoticeLabel(vpvCombo, QString::fromLatin1(rule.noticeName), active, note);
 			}
 		}
@@ -5769,6 +5787,7 @@ namespace Vpv
 
 			UnitCard roomLightsUnit{};
 			UnitCard filePlaybackUnit{};
+			UnitCard vpvShortcutsUnit{};
 			std::vector<UnitCard> profileUseUnits;
 			std::vector<UnitCard> extraUnitCards;
 			if (host.unitCards)
@@ -5780,6 +5799,8 @@ namespace Vpv
 						roomLightsUnit = extra;
 					else if (extra.id == QStringLiteral("file_playback"))
 						filePlaybackUnit = extra;
+					else if (extra.id == QStringLiteral("vpv_shortcuts"))
+						vpvShortcutsUnit = extra;
 					else if (extra.id.startsWith(QStringLiteral("profile_use_")))
 						profileUseUnits.push_back(extra);
 					else
@@ -5807,6 +5828,14 @@ namespace Vpv
 			}
 			// 4. Global Shortcuts & Problem Reports
 			if (shortcutsReportsCard) bothLayout->addWidget(shortcutsReportsCard);
+			// 4b. VP-V Keyboard Shortcuts (2A.10: five fixed VP-V shortcuts stored in vpv.cfg)
+			if (vpvShortcutsUnit.body)
+			{
+				CardBox card = MakeCard(ObjectName(QStringLiteral("system.card.vpv_shortcuts")),
+					vpvShortcutsUnit.title, vpvShortcutsUnit.help, false);
+				bothLayout->addWidget(card.frame);
+				card.Add(vpvShortcutsUnit.body);
+			}
 			// 5. Quick Profile Rules (Queue + VP Renderer grouped in one card)
 			if (!profileUseUnits.empty())
 			{
