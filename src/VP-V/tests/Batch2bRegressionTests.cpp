@@ -1069,7 +1069,7 @@ namespace Batch2bTests
 		TEST_METHOD(Batch2b_F40_FrameBoundModePassesCausalSharedU7EvidenceToTracker)
 		{
 			constexpr int kW = 1920, kH = 1080, kTile = 64, kTiles = 8;
-			auto makeTiles = [](int seed) -> std::vector<float> {
+			auto makeTiles = [kTiles, kTile](int seed) -> std::vector<float> {
 				std::vector<float> buf(static_cast<size_t>(kTiles) * kTile * kTile, 0.0f);
 				for (int t = 0; t < kTiles; ++t)
 				{

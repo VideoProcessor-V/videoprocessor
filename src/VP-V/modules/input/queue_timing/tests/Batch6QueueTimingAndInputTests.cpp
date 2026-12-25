@@ -105,11 +105,11 @@ namespace VideoProcessorTest
 			// Cross-check directly against Bill's AlphaQueuePolicy pre-leave dequeue gate:
 			// startup requires depth >= target (4) and steady-state requires depth > HealthyLowWater(4) == 3.
 			Assert::AreEqual(static_cast<size_t>(postLeave), AlphaQueuePolicy::HealthyLowWater(static_cast<size_t>(target)));
-			Assert::IsTrue(AlphaQueuePolicy::CanDequeuePrepared(static_cast<size_t>(target), 4, true));
-			Assert::IsTrue(AlphaQueuePolicy::CanDequeuePrepared(static_cast<size_t>(target), 4, false));
+			Assert::IsTrue(AlphaQueuePolicy::CanDequeue(static_cast<size_t>(target), size_t(4), true));
+			Assert::IsTrue(AlphaQueuePolicy::CanDequeue(static_cast<size_t>(target), size_t(4), false));
 			// Negative control: depth equal to post-leave remaining (3) is blocked by Bill's real gate on both startup and steady state.
-			Assert::IsFalse(AlphaQueuePolicy::CanDequeuePrepared(static_cast<size_t>(postLeave), 4, true));
-			Assert::IsFalse(AlphaQueuePolicy::CanDequeuePrepared(static_cast<size_t>(postLeave), 4, false));
+			Assert::IsFalse(AlphaQueuePolicy::CanDequeue(static_cast<size_t>(postLeave), size_t(4), true));
+			Assert::IsFalse(AlphaQueuePolicy::CanDequeue(static_cast<size_t>(postLeave), size_t(4), false));
 		}
 
 		TEST_METHOD(F100_ExplicitZeroBudgetTurnsHoldOffDistinctFromUnset)
