@@ -3903,6 +3903,8 @@ namespace Vpv
 			const struct {
 				const char* billName;
 				const char* vpvName;
+				const char* vpvKey;
+				const char* vpvDefaultVal;
 				const char* billVal;
 				const char* noticeName;
 				const char* note;
@@ -3910,6 +3912,8 @@ namespace Vpv
 				{
 					"config.vprenderer.scaling.chroma_upscaler",
 					"config.vprenderer.scaling.chroma_upscaler.vpv",
+					"chroma_upscaler",
+					"auto",
 					"lanczos",
 					"vpv.scaling.chroma.f106_notice",
 					"VP-V override (F106): on the VP-V pathway, Bill's 'lanczos' chroma upscaler is overridden to 'auto' unless set explicitly in vpv.cfg (applies with or without vpv.cfg)."
@@ -3917,6 +3921,8 @@ namespace Vpv
 				{
 					"config.vprenderer.scaling.dithering",
 					"config.vprenderer.scaling.dithering.vpv",
+					"dithering",
+					"blue_noise",
 					"white_noise",
 					"vpv.output.dither.f106_notice",
 					"VP-V override (F106): on the VP-V pathway, Bill's 'white_noise' dithering is overridden to 'blue_noise' unless set explicitly in vpv.cfg (applies with or without vpv.cfg)."
@@ -3931,7 +3937,12 @@ namespace Vpv
 				if (!vpvCombo)
 					vpvCombo = findCombo(state->host.upstreamRoot, upstreamIdx, vpvName);
 				const QString billCurrent = billCombo ? billCombo->currentData().toString().trimmed().toLower() : QString();
-				const bool vpvExplicit = vpvCombo && !vpvCombo->currentData().toString().trimmed().isEmpty();
+				const QString vpvCurrent = vpvCombo ? vpvCombo->currentData().toString().trimmed().toLower() : QString();
+				const QString vpvStored = (state->host.value && !state->profile.isEmpty())
+					? state->host.value(state->profile, QString::fromLatin1(rule.vpvKey)).trimmed().toLower()
+					: QString();
+				const bool vpvExplicit = !vpvStored.isEmpty() ||
+					(!vpvCurrent.isEmpty() && vpvCurrent != QString::fromLatin1(rule.vpvDefaultVal));
 				const bool active = vpvOn && billCurrent == QString::fromLatin1(rule.billVal) && !vpvExplicit;
 				const QString note = QString::fromLatin1(rule.note);
 				setTipNote(billCombo, active, note);
