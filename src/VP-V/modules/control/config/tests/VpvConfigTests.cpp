@@ -9197,21 +9197,19 @@ namespace
 			}
 			require(FileText(path) == hostBefore,
 				"F106 first-save: VideoProcessor.cfg must remain untouched");
-			ConfigFile savedVpv;
-			require(savedVpv.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh),
-				"F106 first-save: reload saved vpv.cfg");
-			std::string val;
-			require(!savedVpv.TryGetString("vprenderer.scaling.default", "chroma_upscaler", val),
-				"F106 first-save: must NOT copy Bill's lanczos chroma_upscaler into vpv.cfg");
-			require(!savedVpv.TryGetString("vprenderer.scaling.default", "dithering", val),
-				"F106 first-save: must NOT copy Bill's white_noise dithering into vpv.cfg");
 			const std::string vpvBytes = FileText(vpv);
+			ConfigEditorCore::ConfigDocument savedVpvDoc;
+			savedVpvDoc.LoadBytes(vpv.toStdWString(), vpvBytes);
+			require(savedVpvDoc.Get("vprenderer.scaling.Default", "chroma_upscaler").empty(),
+				"F106 first-save: must NOT copy Bill's lanczos chroma_upscaler into vpv.cfg");
+			require(savedVpvDoc.Get("vprenderer.scaling.Default", "dithering").empty(),
+				"F106 first-save: must NOT copy Bill's white_noise dithering into vpv.cfg");
 			require(vpvBytes.find("lanczos") == std::string::npos &&
 				vpvBytes.find("white_noise") == std::string::npos,
 				"F106 first-save: raw vpv.cfg must not contain Bill's overridden lanczos or white_noise");
-			require(savedVpv.TryGetString("queue.normal", "active_picture_lookahead_frames", val) && val == "3",
+			require(savedVpvDoc.Get("queue.Normal", "active_picture_lookahead_frames") == "3",
 				"F106 first-save: must copy active_picture_lookahead_frames into vpv.cfg");
-			require(savedVpv.TryGetString(DefaultProfile(path), "deband_vp", val) && val == "on",
+			require(savedVpvDoc.Get(DefaultProfile(path).c_str(), "deband_vp") == "on",
 				"F106 first-save: explicit VP-V edit must be saved in vpv.cfg");
 			requireVpReads(path);
 		}
