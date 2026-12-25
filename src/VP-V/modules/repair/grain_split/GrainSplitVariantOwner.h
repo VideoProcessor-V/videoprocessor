@@ -368,7 +368,8 @@ namespace GrainSplit
 					VpSkeleton::VariantKey singleKey = v;
 					singleKey.splitLaw = VpSkeleton::kSplitLawSingle;
 					const VpSkeleton::AcquireResult singleRes = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireForm::Gpu, singleKey);
-					const Frame* baseFrame = FrameOf(singleRes);
+					const Frame* baseFrame = (singleRes.Ok() && singleRes.gpu.resource)
+						? static_cast<const Frame*>(singleRes.gpu.resource) : nullptr;
 					if (!singleRes.Ok() || baseFrame == nullptr)
 						return Decline(out, "grain split variant: single-frame base split unavailable for multi-frame publish");
 					const VpSkeleton::AcquireResult p10gRes = memo.Acquire(VpSkeleton::kP10gGrainLevel, req.seq, VpSkeleton::AcquireForm::Gpu);

@@ -525,15 +525,6 @@ namespace GrainSplit
 				return out;
 			}
 
-			void ClearLastPixelCacheLocked()
-			{
-				lastCleanD = nullptr;
-				lastGrainD = nullptr;
-				lastKeff = nullptr;
-				lastPixelW = 0;
-				lastPixelH = 0;
-			}
-
 			void SetConfig(const TemporalRuntimeConfig& cfg)
 			{
 				std::lock_guard<std::mutex> g(mutex_);
