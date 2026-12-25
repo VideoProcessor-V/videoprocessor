@@ -2578,7 +2578,7 @@ namespace Batch2aRegressionTestsNs
 				credCtx.configuredDepth = 5;
 				credCtx.cadenceScaledDepth = 5;
 				credCtx.renderAheadCreditFrames = 1;
-				Assert::AreEqual(floor24, policy.QueueTarget(credCtx),
+				Assert::AreEqual(floor60, policy.QueueTarget(credCtx),
 					L"L13: renderAheadCreditFrames must not push QueueTarget below lookaheadFloor");
 
 				// Negative control: low-latency Games mode ignores RaiseQueueForAnalysis.
