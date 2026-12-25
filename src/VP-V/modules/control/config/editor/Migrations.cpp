@@ -181,10 +181,36 @@ namespace Vpv
 			return false;
 		};
 		for (const char* emptied : { "vprenderer.input", "vprenderer" })
-			if (!sectionHasSettings(document, emptied) &&
-				!sectionHasComments(document, emptied) &&
-				document.RemoveSection(emptied))
+		{
+			if (sectionHasSettings(document, emptied) || sectionHasComments(document, emptied))
+				continue;
+			bool strippedLeadingBom = false;
+			if (!document.lines.empty() && document.lines[0].size() >= 3 &&
+				static_cast<unsigned char>(document.lines[0][0]) == 0xEF &&
+				static_cast<unsigned char>(document.lines[0][1]) == 0xBB &&
+				static_cast<unsigned char>(document.lines[0][2]) == 0xBF)
+			{
+				const std::string header = ConfigFile::Trim(
+					ConfigEditorCore::ConfigDocument::StripComment(document.lines[0].substr(3)));
+				if (header.size() >= 2 && header.front() == '[' && header.back() == ']' &&
+					ConfigFile::NormalizeName(header.substr(1, header.size() - 2)) ==
+					ConfigFile::NormalizeName(emptied))
+				{
+					document.lines[0].erase(0, 3);
+					strippedLeadingBom = true;
+				}
+			}
+			if (document.RemoveSection(emptied))
+			{
+				if (strippedLeadingBom && !document.lines.empty())
+					document.lines[0].insert(0, "\xEF\xBB\xBF");
 				migratedLegacyInputPolicy = true;
+			}
+			else if (strippedLeadingBom && !document.lines.empty())
+			{
+				document.lines[0].insert(0, "\xEF\xBB\xBF");
+			}
+		}
 		return migratedLegacyInputPolicy;
 	}
 

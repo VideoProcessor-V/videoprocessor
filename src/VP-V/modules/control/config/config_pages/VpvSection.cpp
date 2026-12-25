@@ -993,6 +993,9 @@ namespace Vpv
 			QPointer<RowFollowerManager> rowFollower;    // single event filter for all "Set by" field notes
 			QPointer<HiddenComboPopupCoalescer> popupCoalescer;   // single event filter for hidden VP-V combo popups
 			QPointer<QWidget> detachedHolder;            // single off-tree holder for detached staged duplicates
+			bool billF106CombosCached = false;           // cached once at construction; safe across host teardown
+			QPointer<QComboBox> billF106ChromaCombo;     // Bill's chroma_upscaler combo (QPointer auto-nulls on teardown)
+			QPointer<QComboBox> billF106DitherCombo;     // Bill's dithering combo (QPointer auto-nulls on teardown)
 			WidgetNameIndex upstreamIndex;               // populated during CreateSection, cleared before return
 			WidgetNameIndex rootIndex;                   // populated during CreateSection finish, cleared before return
 			std::vector<FieldNote> fieldNotes;           // the per-setting "Set by" lines
@@ -3881,11 +3884,12 @@ namespace Vpv
 			{
 				if (!vpvCombo) return;
 				QWidget* host = vpvCombo->parentWidget();
-				QFormLayout* form = host ? qobject_cast<QFormLayout*>(host->layout()) : nullptr;
-				if (!form && host && host->parentWidget())
+				QFormLayout* form = nullptr;
+				while (host)
 				{
-					host = host->parentWidget();
 					form = qobject_cast<QFormLayout*>(host->layout());
+					if (form) break;
+					host = host->parentWidget();
 				}
 				if (!host || !form) return;
 				QLabel* notice = host->findChild<QLabel*>(objName);
@@ -3928,20 +3932,46 @@ namespace Vpv
 					"VP-V override (F106): on the VP-V pathway, Bill's 'white_noise' dithering is overridden to 'blue_noise' unless set explicitly in vpv.cfg (applies with or without vpv.cfg)."
 				}
 			};
-			for (const auto& rule : kRules)
+			if (!state->billF106CombosCached)
 			{
-				const QString billName = QString::fromLatin1(rule.billName);
-				const QString vpvName = QString::fromLatin1(rule.vpvName);
-				QComboBox* billCombo = findCombo(state->host.upstreamRoot, upstreamIdx, billName);
-				if (!billCombo && state->root)
+				state->billF106CombosCached = true;
+				auto lookupBillCombo = [&](const QString& billName) -> QComboBox*
 				{
-					if (QWidget* win = state->root->window())
-						if (QWidget* hostParent = win->parentWidget())
-							billCombo = hostParent->findChild<QComboBox*>(billName);
-				}
+					if (QComboBox* c = findCombo(state->host.upstreamRoot, upstreamIdx, billName))
+						return c;
+					if (state->root)
+					{
+						if (QWidget* win = state->root->window())
+							if (QWidget* hostParent = win->parentWidget())
+								return hostParent->findChild<QComboBox*>(billName);
+					}
+					return nullptr;
+				};
+				state->billF106ChromaCombo = lookupBillCombo(QStringLiteral("config.vprenderer.scaling.chroma_upscaler"));
+				state->billF106DitherCombo = lookupBillCombo(QStringLiteral("config.vprenderer.scaling.dithering"));
+			}
+			auto watchCombo = [&](QComboBox* combo)
+			{
+				if (!combo || combo->property("vpvF106Watched").toBool()) return;
+				combo->setProperty("vpvF106Watched", true);
+				std::weak_ptr<State> weakState(state);
+				QObject::connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), combo,
+					[weakState](int)
+					{
+						if (auto st = weakState.lock())
+							ApplyF106OverrideNotices(st, st->vpvOn, nullptr, nullptr);
+					});
+			};
+			for (size_t ri = 0; ri < std::size(kRules); ++ri)
+			{
+				const auto& rule = kRules[ri];
+				const QString vpvName = QString::fromLatin1(rule.vpvName);
+				QComboBox* billCombo = (ri == 0) ? state->billF106ChromaCombo.data() : state->billF106DitherCombo.data();
 				QComboBox* vpvCombo = findCombo(state->root, rootIdx, vpvName);
 				if (!vpvCombo)
 					vpvCombo = findCombo(state->host.upstreamRoot, upstreamIdx, vpvName);
+				watchCombo(billCombo);
+				watchCombo(vpvCombo);
 				const QString billCurrent = billCombo ? billCombo->currentData().toString().trimmed().toLower() : QString();
 				const QString vpvCurrent = vpvCombo ? vpvCombo->currentData().toString().trimmed().toLower() : QString();
 				QString vpvStored;
@@ -3957,6 +3987,7 @@ namespace Vpv
 				}
 				const bool vpvExplicit = !vpvStored.isEmpty() ||
 					(!vpvCurrent.isEmpty() &&
+						vpvCurrent != QStringLiteral("auto") &&
 						vpvCurrent != QString::fromLatin1(rule.vpvDefaultVal) &&
 						vpvCurrent != billCurrent);
 				const bool active = vpvOn && billCurrent == QString::fromLatin1(rule.billVal) && !vpvExplicit;

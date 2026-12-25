@@ -1367,7 +1367,8 @@ void VpvHostAccess::OnEntrance(
 	const VideoFrame& videoFrame,
 	VideoConversionOverride videoConversionOverride)
 {
-	if (OriginalPathwayOf(h))
+	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway)
 		return DrainOriginalPathwayRenderThreadIfPending(h);
 #if defined(PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH)
 	pl_vpv_set_limited_range_btb_wtw(true);
@@ -1522,7 +1523,8 @@ void VpvHostAccess::AfterRender(
 	bool retried,
 	uint32_t errors)
 {
-	if (OriginalPathwayOf(h))
+	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway)
 		return DrainOriginalPathwayRenderThreadIfPending(h);
 #if defined(PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH)
 	pl_vpv_set_limited_range_btb_wtw(true);
