@@ -119,9 +119,9 @@ struct VirtualCaptureConfig {
     VirtualPixelFormat pixelFormat = VirtualPixelFormat::BGRA8;
 
     // Pre-allocated ring buffer pool (enforced in [2, kMaxRingBufferCount]).
-    // Default 36 = Bill's Alpha queue hard_capacity (32) + 4 in-flight capture/upload frames
-    // so steady-state 250 ms queues (e.g. 15 frames at 60 Hz) never exhaust the pool.
-    uint32_t ringBufferCount = 36;
+    // Default 48 = Bill's Alpha queue hard_capacity (32) + early upload pool (11) + 5 in-flight
+    // capture frames so 60 Hz playback never exhausts the pool even during shader compile stalls.
+    uint32_t ringBufferCount = 48;
 
     double hwLatencyMs = 4.0;
     double jitterMs = 0.0;
