@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <unordered_set>
 
 namespace Vpv::SoakV3 {
 
@@ -96,17 +97,51 @@ CopyDecodeResult ReadCopy(const uint16_t* luma, uint32_t stridePx, uint32_t fram
     res.contrast = res.measuredHi - res.measuredLow;
     if (res.contrast < minContrastAbs) return res;
 
-    const double thr = 0.5 * (res.measuredLow + res.measuredHi);
+    const double margin = StampLevels::kBitBandMarginFrac * res.contrast;
+    const double outerTol = StampLevels::kBitOuterTolFrac * res.contrast;
+    const double loMin = res.measuredLow - outerTol;
+    const double loMax = res.measuredLow + margin;
+    const double hiMin = res.measuredHi - margin;
+    const double hiMax = res.measuredHi + outerTol;
+
     std::array<uint8_t, 12> bytes{};
     for (uint32_t row = 0; row < StampLayout::kDataRows; ++row) {
         for (uint32_t col = 0; col < StampLayout::kDataCols; ++col) {
             bool ok = false;
             const double v = SampleCell(luma, stridePx, frameW, frameH, copyRect, uPx, col, row + 1u, xform, ok);
             if (!ok) return res;
+
+            uint8_t bit = 0u;
+            double dev = 0.0;
+            if (v >= loMin && v <= loMax) {
+                bit = 0u;
+                dev = std::abs(v - res.measuredLow) / res.contrast;
+            } else if (v >= hiMin && v <= hiMax) {
+                bit = 1u;
+                dev = std::abs(v - res.measuredHi) / res.contrast;
+            } else if (v > loMax && v < hiMin) {
+                // Cell sits strictly inside the inter-rail deadband -> mixed/blended frame!
+                ++res.deadbandCellCount;
+                res.mixed = true;
+                dev = std::min(std::abs(v - res.measuredLow), std::abs(v - res.measuredHi)) / res.contrast;
+                bit = (v >= 0.5 * (res.measuredLow + res.measuredHi)) ? 1u : 0u;
+            } else {
+                // Wildly outside [lo - outerTol, hi + outerTol] (clipped / corrupted).
+                ++res.outOfBandCellCount;
+                dev = std::min(std::abs(v - res.measuredLow), std::abs(v - res.measuredHi)) / res.contrast;
+                bit = (v >= 0.5 * (res.measuredLow + res.measuredHi)) ? 1u : 0u;
+            }
+            if (dev > res.maxBitDeviationFrac) {
+                res.maxBitDeviationFrac = dev;
+            }
+
             const uint32_t bitIdx = row * StampLayout::kDataCols + col;
-            const uint8_t bit = (v >= thr) ? 1u : 0u;
             bytes[bitIdx / 8u] = static_cast<uint8_t>((bytes[bitIdx / 8u] << 1) | bit);
         }
+    }
+    if (res.deadbandCellCount > 0u || res.outOfBandCellCount > 0u) {
+        res.valid = false;
+        return res;
     }
     res.valid = UnpackAndVerify(bytes, res.payload);
     return res;
@@ -450,6 +485,8 @@ DecodeOutcome DecodeDualStampLuma(const uint16_t* luma, uint32_t stridePx,
         if (IsSubstantiallyOccluded(layout.copyB, layout.uPx, manifest)) {
             out.status = DecodeStatus::OkCopyA_B_Occluded;
             out.resolved = out.copyA.payload;
+        } else if (out.copyB.mixed) {
+            out.status = DecodeStatus::Mixed;
         } else {
             out.status = DecodeStatus::FaultUnoccludedDrop;
         }
@@ -459,13 +496,225 @@ DecodeOutcome DecodeDualStampLuma(const uint16_t* luma, uint32_t stridePx,
         if (IsSubstantiallyOccluded(layout.copyA, layout.uPx, manifest)) {
             out.status = DecodeStatus::OkCopyB_A_Occluded;
             out.resolved = out.copyB.payload;
+        } else if (out.copyA.mixed) {
+            out.status = DecodeStatus::Mixed;
         } else {
             out.status = DecodeStatus::FaultUnoccludedDrop;
         }
         return out;
     }
+    if (out.copyA.mixed || out.copyB.mixed) {
+        out.status = DecodeStatus::Mixed;
+        return out;
+    }
     out.status = DecodeStatus::FaultBothUnreadable;
     return out;
+}
+
+SequenceCheckReport SoakV3SequenceChecker::Verify(const SequenceSpec& spec,
+                                                  const std::vector<ObservedFrame>& observed) noexcept {
+    SequenceCheckReport rep{};
+    const size_t expectedN = spec.expectedFrames.size();
+    const size_t observedN = observed.size();
+    if (expectedN == 0u) {
+        rep.passed = (observedN == 0u);
+        if (!rep.passed) {
+            rep.faults.push_back(SequenceFault{ SequenceFaultKind::LengthMismatch, 0u, 0u, 0u, 0.0 });
+        }
+        return rep;
+    }
+
+    const double lateLimit = (spec.maxLateSec > 0.0) ? spec.maxLateSec : spec.maxJitterSec;
+    const double t0Offset = (spec.alignStartTime && observedN > 0u)
+        ? (observed[0].presentTimeSec - spec.expectedFrames[0].nominalPresentTimeSec)
+        : 0.0;
+
+    std::unordered_set<uint32_t> expectedNonBlendIds;
+    for (size_t i = 0; i < expectedN; ++i) {
+        const ExpectedFrameSpec& e = spec.expectedFrames[i];
+        const bool isLegalBlend =
+            (spec.dejudderMode == DejudderExpectation::AllowInterpolatedBlend) &&
+            e.allowInterpolatedBlend;
+        if (!isLegalBlend) {
+            expectedNonBlendIds.insert(e.frameIndex);
+        }
+    }
+
+    std::unordered_set<uint32_t> observedCleanIds;
+    bool hasPrevClean = false;
+    uint32_t prevCleanId = 0u;
+    uint32_t consecutiveUnexpectedRepeats = 0u;
+    bool frozeRunReported = false;
+
+    for (size_t i = 0; i < observedN; ++i) {
+        const ObservedFrame& obs = observed[i];
+        const bool hasExpected = (i < expectedN);
+        const ExpectedFrameSpec exp = hasExpected
+            ? spec.expectedFrames[i]
+            : ExpectedFrameSpec{};
+        const bool legalBlendSlot =
+            (spec.dejudderMode == DejudderExpectation::AllowInterpolatedBlend) &&
+            hasExpected &&
+            exp.allowInterpolatedBlend;
+
+        // 1. Presentation time & lateness checks.
+        if (!std::isfinite(obs.presentTimeSec)) {
+            ++rep.lateCount;
+            rep.faults.push_back(SequenceFault{
+                SequenceFaultKind::LateFrame, i, exp.frameIndex, 0u, 0.0
+            });
+        } else {
+            if (i > 0u && std::isfinite(observed[i - 1u].presentTimeSec) &&
+                obs.presentTimeSec < observed[i - 1u].presentTimeSec) {
+                ++rep.lateCount;
+                rep.faults.push_back(SequenceFault{
+                    SequenceFaultKind::LateFrame, i, exp.frameIndex,
+                    obs.decode.IsCleanValid() ? obs.decode.resolved.frameIndex : 0u,
+                    obs.presentTimeSec - observed[i - 1u].presentTimeSec
+                });
+            }
+            if (hasExpected) {
+                const double lateness = (obs.presentTimeSec - t0Offset) - exp.nominalPresentTimeSec;
+                if (lateness > rep.maxObservedLatenessSec) {
+                    rep.maxObservedLatenessSec = lateness;
+                }
+                if (lateness > lateLimit + 1e-12) {
+                    ++rep.lateCount;
+                    rep.faults.push_back(SequenceFault{
+                        SequenceFaultKind::LateFrame, i, exp.frameIndex,
+                        obs.decode.IsCleanValid() ? obs.decode.resolved.frameIndex : 0u,
+                        lateness
+                    });
+                }
+            }
+        }
+
+        // 2. Decode status & de-judder blend legality checks.
+        if (obs.decode.status == DecodeStatus::Mixed) {
+            if (legalBlendSlot) {
+                ++rep.legalMixedCount;
+                consecutiveUnexpectedRepeats = 0u;
+                frozeRunReported = false;
+            } else {
+                ++rep.mixedFaultCount;
+                rep.faults.push_back(SequenceFault{
+                    SequenceFaultKind::MixedFrame, i, exp.frameIndex, 0u, 0.0
+                });
+            }
+            continue;
+        }
+
+        if (!obs.decode.IsCleanValid()) {
+            ++rep.decodeFailureCount;
+            rep.faults.push_back(SequenceFault{
+                SequenceFaultKind::DecodeFailure, i, exp.frameIndex, 0u, 0.0
+            });
+            continue;
+        }
+
+        ++rep.cleanDecodedCount;
+        const uint32_t gotId = obs.decode.resolved.frameIndex;
+        observedCleanIds.insert(gotId);
+
+        // 3. Order / Repeat / Frozen / Wrong-ID substitution checks against expected sequence.
+        const bool matchesExpectedSlot = hasExpected && (gotId == exp.frameIndex);
+        bool slotFlaggedOrderOrRepeat = false;
+        if (hasPrevClean) {
+            if (gotId == prevCleanId) {
+                if (matchesExpectedSlot && (exp.isCadenceRepeat || legalBlendSlot)) {
+                    // Legal declared cadence repeat or hold on an interpolated de-judder slot.
+                    consecutiveUnexpectedRepeats = 0u;
+                    frozeRunReported = false;
+                } else {
+                    slotFlaggedOrderOrRepeat = true;
+                    ++consecutiveUnexpectedRepeats;
+                    ++rep.unexpectedRepeatCount;
+                    rep.faults.push_back(SequenceFault{
+                        SequenceFaultKind::UnexpectedRepeat, i, exp.frameIndex, gotId, 0.0
+                    });
+                    if (consecutiveUnexpectedRepeats >= 2u && !frozeRunReported) {
+                        frozeRunReported = true;
+                        ++rep.frozenCount;
+                        rep.faults.push_back(SequenceFault{
+                            SequenceFaultKind::Frozen, i, exp.frameIndex, gotId, 0.0
+                        });
+                    }
+                }
+            } else {
+                consecutiveUnexpectedRepeats = 0u;
+                frozeRunReported = false;
+                if (gotId < prevCleanId) {
+                    // Strictly backwards frame ID -> out-of-order / swapped sequence.
+                    slotFlaggedOrderOrRepeat = true;
+                    ++rep.swappedCount;
+                    rep.faults.push_back(SequenceFault{
+                        SequenceFaultKind::SwappedOrder, i, exp.frameIndex, gotId, 0.0
+                    });
+                }
+            }
+        } else {
+            consecutiveUnexpectedRepeats = 0u;
+            frozeRunReported = false;
+        }
+
+        // Catch wrong-ID & wrong-cadence substitutions on expected slots (e.g. [0,0,0,1,1] vs
+        // [0,1,2,3,4], [0,1,1,2,3] vs [0,1,2,3,99], or out-of-window ID on a de-judder blend slot)
+        // without falsely flagging a clean monotone forward shift caused purely by a dropped frame.
+        if (hasExpected && !slotFlaggedOrderOrRepeat) {
+            if (legalBlendSlot) {
+                if (gotId != exp.frameIndex && gotId != (exp.frameIndex + 1u)) {
+                    ++rep.swappedCount;
+                    rep.faults.push_back(SequenceFault{
+                        SequenceFaultKind::SwappedOrder, i, exp.frameIndex, gotId, 0.0
+                    });
+                }
+            } else if (!matchesExpectedSlot) {
+                const bool unknownId = (expectedNonBlendIds.find(gotId) == expectedNonBlendIds.end());
+                const bool wrongCadenceOrBackwards =
+                    exp.isCadenceRepeat || (gotId < exp.frameIndex) || (observedN == expectedN);
+                if (unknownId || wrongCadenceOrBackwards) {
+                    ++rep.swappedCount;
+                    rep.faults.push_back(SequenceFault{
+                        SequenceFaultKind::SwappedOrder, i, exp.frameIndex, gotId, 0.0
+                    });
+                }
+            }
+        }
+
+        hasPrevClean = true;
+        prevCleanId = gotId;
+    }
+
+    // 4. Dropped expected frames (any non-interpolated expected ID never observed cleanly).
+    std::unordered_set<uint32_t> checkedExpectedIds;
+    for (size_t i = 0; i < expectedN; ++i) {
+        const ExpectedFrameSpec& exp = spec.expectedFrames[i];
+        if (exp.allowInterpolatedBlend &&
+            spec.dejudderMode == DejudderExpectation::AllowInterpolatedBlend) {
+            continue;
+        }
+        if (checkedExpectedIds.insert(exp.frameIndex).second) {
+            if (observedCleanIds.find(exp.frameIndex) == observedCleanIds.end()) {
+                ++rep.droppedCount;
+                rep.faults.push_back(SequenceFault{
+                    SequenceFaultKind::DroppedFrame, i, exp.frameIndex, 0u, 0.0
+                });
+            }
+        }
+    }
+
+    if (observedN != expectedN) {
+        rep.faults.push_back(SequenceFault{
+            SequenceFaultKind::LengthMismatch,
+            observedN,
+            static_cast<uint32_t>(expectedN),
+            static_cast<uint32_t>(observedN),
+            0.0
+        });
+    }
+
+    rep.passed = rep.faults.empty();
+    return rep;
 }
 
 ActivePictureMetrics ComputeActivePictureMetrics(const uint16_t* curr,

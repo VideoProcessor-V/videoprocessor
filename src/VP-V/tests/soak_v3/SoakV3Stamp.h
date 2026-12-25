@@ -60,6 +60,14 @@ struct StampLevels {
     static constexpr double kNormHi      = 0.55;
     static constexpr double kMinContrast = 0.25;
 
+    // Per-cell valid bit band margins derived from signal quantization and blend physics (M7):
+    // Worst-case 8-bit limited quantization + bilinear warp interior edge bleed is <= 6% of contrast,
+    // while the smallest linear frame-blend fault required to reject is 10% (alpha = 0.10).
+    // Valid 0 must lie in [lo - outerTol, lo + margin], valid 1 in [hi - margin, hi + outerTol],
+    // leaving a deadband (lo + margin, hi - margin) of 84% of contrast where any cell marks Mixed.
+    static constexpr double kBitBandMarginFrac   = 0.08;
+    static constexpr double kBitOuterTolFrac     = 0.15;
+
     uint16_t lowCode = 0;
     uint16_t highCode = 0;
     double   midpoint = 0.0;
@@ -173,10 +181,22 @@ enum class DecodeStatus : uint8_t {
     FaultDisagreement   = 3, // ALWAYS a hard tear/corruption fault
     FaultUnoccludedDrop = 4, // unreadable copy with no substantially covering manifest box
     FaultBothUnreadable = 5,
+    Mixed               = 6  // M7: one or more payload cells landed in the inter-rail deadband
+};
+
+using FrameDecodeStatus = DecodeStatus;
+
+enum class DejudderExpectation : uint8_t {
+    StrictPassThrough      = 0, // Every frame must decode cleanly; any Mixed frame is a fault
+    AllowInterpolatedBlend = 1  // Declared intermediate de-judder slots may legally be Mixed
 };
 
 struct CopyDecodeResult {
     bool         valid = false;
+    bool         mixed = false;
+    uint32_t     deadbandCellCount = 0;
+    uint32_t     outOfBandCellCount = 0;
+    double       maxBitDeviationFrac = 0.0;
     StampPayload payload{};
     double       measuredLow = 0.0;
     double       measuredHi = 0.0;
@@ -188,6 +208,81 @@ struct DecodeOutcome {
     CopyDecodeResult copyA{};
     CopyDecodeResult copyB{};
     StampPayload     resolved{};
+
+    bool IsCleanValid() const noexcept {
+        return status == DecodeStatus::OkBothCopies ||
+               status == DecodeStatus::OkCopyA_B_Occluded ||
+               status == DecodeStatus::OkCopyB_A_Occluded;
+    }
+};
+
+// M6: Whole-sequence order, cadence, blend-legality, and presentation-time checker.
+enum class SequenceFaultKind : uint8_t {
+    None             = 0,
+    Frozen           = 1, // Same frame ID stuck across >= 2 consecutive unexpected slots
+    UnexpectedRepeat = 2, // Duplicate frame ID outside a declared cadence repeat slot
+    DroppedFrame     = 3, // Expected non-interpolated frame ID missing from observed sequence
+    SwappedOrder     = 4, // Out-of-order / non-monotone frame ID (e.g. N+1 before N)
+    LateFrame        = 5, // Present timestamp exceeded allowed jitter/late deadline or went backwards
+    MixedFrame       = 6, // Mixed/blended frame on a slot where blend is NOT legal
+    DecodeFailure    = 7, // Tear, unoccluded drop, or unreadable stamp
+    LengthMismatch   = 8  // Observed sequence length differs from expected sequence length
+};
+
+struct ExpectedFrameSpec {
+    uint32_t frameIndex = 0;
+    double   nominalPresentTimeSec = 0.0;
+    bool     allowInterpolatedBlend = false;
+    bool     isCadenceRepeat = false;
+};
+
+struct SequenceSpec {
+    std::vector<ExpectedFrameSpec> expectedFrames;
+    double              maxJitterSec = 0.0;
+    double              maxLateSec = 0.0;
+    DejudderExpectation dejudderMode = DejudderExpectation::StrictPassThrough;
+    bool                alignStartTime = false;
+};
+
+struct ObservedFrame {
+    DecodeOutcome decode{};
+    double        presentTimeSec = 0.0;
+};
+
+struct SequenceFault {
+    SequenceFaultKind kind = SequenceFaultKind::None;
+    size_t            observedSlot = 0;
+    uint32_t          expectedFrameIndex = 0;
+    uint32_t          observedFrameIndex = 0;
+    double            latenessSec = 0.0;
+};
+
+struct SequenceCheckReport {
+    bool                       passed = false;
+    std::vector<SequenceFault> faults;
+    uint32_t                   cleanDecodedCount = 0;
+    uint32_t                   legalMixedCount = 0;
+    uint32_t                   frozenCount = 0;
+    uint32_t                   unexpectedRepeatCount = 0;
+    uint32_t                   droppedCount = 0;
+    uint32_t                   swappedCount = 0;
+    uint32_t                   lateCount = 0;
+    uint32_t                   mixedFaultCount = 0;
+    uint32_t                   decodeFailureCount = 0;
+    double                     maxObservedLatenessSec = 0.0;
+
+    bool HasFault(SequenceFaultKind kind) const noexcept {
+        for (size_t i = 0; i < faults.size(); ++i) {
+            if (faults[i].kind == kind) return true;
+        }
+        return false;
+    }
+};
+
+class SoakV3SequenceChecker {
+public:
+    static SequenceCheckReport Verify(const SequenceSpec& spec,
+                                      const std::vector<ObservedFrame>& observed) noexcept;
 };
 
 // Returns true iff `manifest` substantially occludes `copyRect`

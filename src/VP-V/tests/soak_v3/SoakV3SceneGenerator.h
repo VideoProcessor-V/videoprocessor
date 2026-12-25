@@ -2,6 +2,8 @@
 // Standalone deterministic seeded moving scene generator for Soak V3 Stage 1.
 // ZERO shared production VP-V headers or code included.
 
+#include "SoakV3Stamp.h"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -161,6 +163,8 @@ struct SoakV3SceneManifest {
     bool fromRealClip{ false };
     std::string clipPath;
     uint64_t clipFrameIndex{ 0 };
+    bool stampEmbedded{ false };
+    StampPayload stampPayload{};
 };
 
 struct GeneratedFrame {
@@ -195,6 +199,7 @@ struct SceneConfig {
     bool enableSubtitles{ false };
     bool enableOverlayBox{ false };
     bool enableMenuBox{ false };
+    bool embedStamp{ true };
 };
 
 enum class ClipLoadStatus : uint8_t {
@@ -203,8 +208,77 @@ enum class ClipLoadStatus : uint8_t {
     ClipNotFound,
     EmptyDirectory,
     UnsupportedFormat,
-    ReadError
+    ReadError,
+    NotSupported
 };
+
+const char* ClipLoadStatusToString(ClipLoadStatus status) noexcept;
+
+// M5: Prepared stamped raw sequence binary container (VPVSEQ01, little-endian),
+// aligned byte-for-byte with VirtualCapture::VirtualSequenceFileHeader (72 bytes)
+// and VirtualCapture::VirtualSequenceFrameRecord (64 bytes).
+//
+// Header layout (72 bytes, Python `<8sIIIIQQQIIIIII`):
+//   [0..7]   magic[8]         = {'V','P','V','S','E','Q','0','1'}
+//   [8..11]  version          = 1
+//   [12..15] headerSize       = 72
+//   [16..19] frameRecordSize  = 64
+//   [20..23] flags            (bit 0 = 1 loop hint)
+//   [24..31] frameCount       (uint64)
+//   [32..39] frameTableOffset (uint64, 72)
+//   [40..47] payloadOffset    (uint64, 72 + frameCount * 64)
+//   [48..51] defaultWidth     (px)
+//   [52..55] defaultHeight    (px)
+//   [56..59] defaultStride    (bytes; 0 = tight)
+//   [60..63] defaultFormat    (0=BGRA8, 1=P010, 2=P210, 3=R210, 4=R12B, 5=R12L)
+//   [64..67] defaultFpsNum    (rational FPS numerator)
+//   [68..71] defaultFpsDen    (rational FPS denominator)
+struct PreparedSequenceHeader {
+    static constexpr uint32_t kVersion             = 1u;
+    static constexpr uint32_t kHeaderSizeBytes     = 72u;
+    static constexpr uint32_t kFrameRecordSizeBytes = 64u;
+    static constexpr uint32_t kFlagLoopHint        = 1u << 0;
+
+    char     magic[8] = { 'V', 'P', 'V', 'S', 'E', 'Q', '0', '1' };
+    uint32_t version{ kVersion };
+    uint32_t headerSize{ kHeaderSizeBytes };
+    uint32_t frameRecordSize{ kFrameRecordSizeBytes };
+    uint32_t flags{ kFlagLoopHint };
+    uint64_t frameCount{ 0 };
+    uint64_t frameTableOffset{ kHeaderSizeBytes };
+    uint64_t payloadOffset{ kHeaderSizeBytes };
+    uint32_t defaultWidth{ 0 };
+    uint32_t defaultHeight{ 0 };
+    uint32_t defaultStride{ 0 };
+    uint32_t defaultFormat{ 0 };
+    uint32_t defaultFpsNum{ 24000u };
+    uint32_t defaultFpsDen{ 1001u };
+};
+static_assert(sizeof(PreparedSequenceHeader) == 72u,
+              "PreparedSequenceHeader must match 72-byte VPVSEQ01 layout");
+
+// Per-frame table record (64 bytes, little-endian, Python `<QQQIIIIIIIIII`).
+struct PreparedSequenceFrameRecord {
+    static constexpr uint32_t kFlagFormatSwitch = 1u << 0;
+    static constexpr uint32_t kFlagRepeated     = 1u << 1;
+    static constexpr uint32_t kFlagHardCut      = 1u << 2;
+
+    uint64_t payloadOffset{ 0 };
+    uint64_t payloadBytes{ 0 };
+    uint64_t sourceFrameId{ 0 };
+    uint32_t width{ 0 };
+    uint32_t height{ 0 };
+    uint32_t strideBytes{ 0 };
+    uint32_t pixelFormat{ 0 }; // 0=BGRA8, 1=P010, 2=P210, 3=R210, 4=R12B, 5=R12L
+    uint32_t fpsNum{ 24000u };
+    uint32_t fpsDen{ 1001u };
+    uint32_t segmentId{ 0 };
+    uint32_t flags{ 0 };
+    uint32_t eotf{ 1u };       // 0=UNKNOWN, 1=SDR, 2=HDR, 3=PQ, 4=HLG
+    uint32_t colorSpace{ 4u }; // 0=UNKNOWN, 4=REC_709, 8=BT_2020
+};
+static_assert(sizeof(PreparedSequenceFrameRecord) == 64u,
+              "PreparedSequenceFrameRecord must match 64-byte VPVSEQ01 layout");
 
 struct ClipInfo {
     std::string path;
@@ -238,8 +312,21 @@ public:
     static uint32_t QuantizeNormalized(double norm, int bitDepth, SignalRange range,
                                        bool isChroma, bool allowLegalExcursion) noexcept;
     static double GetNominalFps(CadenceMode mode) noexcept;
+    static void GetRationalFps(CadenceMode mode, uint32_t& outNum, uint32_t& outDen) noexcept;
     static uint32_t GetCadenceCycleLength(CadenceMode mode) noexcept;
     static bool IsHdrSignal(SignalType signal) noexcept;
+    static bool ExtractLumaPlaneForStampDecode(const GeneratedFrame& frame,
+                                               std::vector<uint16_t>& outLuma) noexcept;
+    static bool ReadPreparedSequenceHeader(const std::string& sequenceBinPath,
+                                           PreparedSequenceHeader& outHeader) noexcept;
+    static bool ReadPreparedSequenceFrameRecords(const std::string& sequenceBinPath,
+                                                 std::vector<PreparedSequenceFrameRecord>& outRecords);
+    static bool ToVirtualPixelFormatCode(PixelFormat format, uint32_t& outCode) noexcept;
+
+    bool WritePreparedSequence(const std::string& sequenceBinPath,
+                               const std::string& manifestJsonPath,
+                               uint32_t frameCount,
+                               bool loopHint = true) const;
 
 private:
     SceneConfig config_;

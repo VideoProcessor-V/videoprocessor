@@ -5,7 +5,10 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <system_error>
 
 namespace Vpv::SoakV3 {
@@ -23,6 +26,10 @@ constexpr double kMovingBgDy = 0.5;
 constexpr double kMovingFgDx = 5.0;
 constexpr double kParallaxFarDx = 1.0;
 constexpr double kParallaxNearDx = 3.5;
+constexpr double kHardCutSideADx = 2.0;
+constexpr double kHardCutSideADy = 0.0;
+constexpr double kHardCutSideBDx = -2.0;
+constexpr double kHardCutSideBDy = 2.0;
 
 inline void ComputeSinusoidalOffset(uint64_t uIdx, double& outOx, double& outOy) noexcept {
     const double t = static_cast<double>(uIdx);
@@ -118,6 +125,69 @@ void FillBackgroundTexture(RgbBuffer& buf, const SceneRect& active, double offse
                 const double bv = std::clamp(t * 1.12 + 0.04, 0.0, 1.0);
                 buf.SetPixel(static_cast<uint32_t>(x), static_cast<uint32_t>(y), rv, gv, bv);
             }
+        }
+    }
+}
+
+// S3: Unrelated post-cut scene with completely different texture (radial ripples + diagonal hatch),
+// distinct spatial layout (right-side architectural block + lower horizon band), and cool palette.
+void FillUnrelatedCutSceneB(RgbBuffer& buf, const SceneRect& active, double offsetX, double offsetY,
+                            double seedPhase) noexcept {
+    const double cx = 0.5 * static_cast<double>(active.x0 + active.x1) + offsetX;
+    const double cy = 0.5 * static_cast<double>(active.y0 + active.y1) + offsetY;
+    const int32_t aw = std::max(1, active.Width());
+    const int32_t ah = std::max(1, active.Height());
+    const int32_t splitX = active.x0 + (aw * 5) / 8;
+    const int32_t horizonY = active.y0 + (ah * 3) / 5;
+
+    for (int32_t y = active.y0; y < active.y1; ++y) {
+        for (int32_t x = active.x0; x < active.x1; ++x) {
+            const double sx = static_cast<double>(x) - offsetX;
+            const double sy = static_cast<double>(y) - offsetY;
+            const double dx = static_cast<double>(x) - cx;
+            const double dy = static_cast<double>(y) - cy;
+            const double rad = std::sqrt(dx * dx + dy * dy);
+            const double rings = 0.5 + 0.5 * std::sin(rad * 0.24 + seedPhase * 2.7);
+            const double diagHatch = (((static_cast<int>(std::floor((sx + sy) / 10.0))) & 1) != 0) ? 0.16 : -0.16;
+            const double vWave = 0.14 * std::cos(sx * 0.19 - sy * 0.14 + seedPhase * 4.3);
+            double base = std::clamp(0.32 + 0.34 * rings + diagHatch + vWave, 0.06, 0.94);
+
+            double rv = std::clamp(base * 0.58 + 0.08, 0.0, 1.0);
+            double gv = std::clamp(base * 0.88 + 0.10, 0.0, 1.0);
+            double bv = std::clamp(base * 1.15 + 0.16, 0.0, 1.0);
+
+            // Distinct right-side landmark block and lower horizon band (layout shift vs Scene A).
+            if (x >= splitX && y < horizonY) {
+                const double stripe = (((static_cast<int>(std::floor(sy / 6.0))) & 1) != 0) ? 0.80 : 0.25;
+                rv = std::clamp(stripe * 0.45 + 0.10, 0.0, 1.0);
+                gv = std::clamp(stripe * 0.78 + 0.12, 0.0, 1.0);
+                bv = std::clamp(stripe * 0.95 + 0.15, 0.0, 1.0);
+            } else if (y >= horizonY) {
+                const double grad = 0.20 + 0.50 * std::abs(std::sin((sx * 0.09) + seedPhase));
+                rv = std::clamp(grad * 0.50 + 0.06, 0.0, 1.0);
+                gv = std::clamp(grad * 0.82 + 0.14, 0.0, 1.0);
+                bv = std::clamp(grad * 1.05 + 0.20, 0.0, 1.0);
+            }
+            buf.SetPixel(static_cast<uint32_t>(x), static_cast<uint32_t>(y), rv, gv, bv);
+        }
+    }
+}
+
+void PaintLeftLandmarkColumn(RgbBuffer& buf, const SceneRect& active, double offsetX) noexcept {
+    const int32_t aw = std::max(1, active.Width());
+    const int32_t ah = std::max(1, active.Height());
+    const int32_t colW = std::max(8, aw / 7);
+    const int32_t travel = std::max(1, aw / 3);
+    const int32_t shift = static_cast<int32_t>(std::llround(offsetX)) % travel;
+    const int32_t x0 = active.x0 + ((shift >= 0) ? shift : (shift + travel));
+    const int32_t x1 = std::min(active.x1, x0 + colW);
+    const int32_t y0 = active.y0 + ah / 8;
+    const int32_t y1 = active.y1 - ah / 8;
+    for (int32_t y = y0; y < y1; ++y) {
+        for (int32_t x = x0; x < x1; ++x) {
+            const double bar = (((x - x0) / 4) & 1) ? 0.86 : 0.42;
+            buf.SetPixel(static_cast<uint32_t>(x), static_cast<uint32_t>(y),
+                         bar, bar * 0.68, bar * 0.34);
         }
     }
 }
@@ -263,33 +333,211 @@ inline void StoreU32Be(uint8_t* dst, uint32_t v) noexcept {
     dst[3] = static_cast<uint8_t>(v & 0xFFu);
 }
 
+inline void StoreU32Le(uint8_t* dst, uint32_t v) noexcept {
+    dst[0] = static_cast<uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    dst[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    dst[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+inline void StoreU64Le(uint8_t* dst, uint64_t v) noexcept {
+    for (int i = 0; i < 8; ++i) {
+        dst[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+    }
+}
+
+inline uint32_t LoadU32Le(const uint8_t* src) noexcept {
+    return static_cast<uint32_t>(src[0]) |
+           (static_cast<uint32_t>(src[1]) << 8) |
+           (static_cast<uint32_t>(src[2]) << 16) |
+           (static_cast<uint32_t>(src[3]) << 24);
+}
+
+inline uint64_t LoadU64Le(const uint8_t* src) noexcept {
+    uint64_t v = 0u;
+    for (int i = 0; i < 8; ++i) {
+        v |= (static_cast<uint64_t>(src[i]) << (i * 8));
+    }
+    return v;
+}
+
+void MapSignalToEotfAndColorSpace(SignalType signal, uint32_t& outEotf, uint32_t& outColorSpace) noexcept {
+    // Matches VirtualCaptureConfig.h: EOTF (0=UNKNOWN, 1=SDR, 2=HDR, 3=PQ, 4=HLG),
+    // ColorSpace (0=UNKNOWN, 4=REC_709, 8=BT_2020).
+    switch (signal) {
+        case SignalType::SDR:
+            outEotf = 1u;
+            outColorSpace = 4u;
+            return;
+        case SignalType::HLG:
+            outEotf = 4u;
+            outColorSpace = 8u;
+            return;
+        case SignalType::HDR10:
+        case SignalType::HDR10Plus:
+        case SignalType::LLDV:
+        case SignalType::DV_TUNNEL:
+            outEotf = 3u;
+            outColorSpace = 8u;
+            return;
+    }
+    outEotf = 1u;
+    outColorSpace = 4u;
+}
+
+inline uint16_t LoadU16LeLocal(const uint8_t* src) noexcept {
+    return static_cast<uint16_t>(static_cast<uint16_t>(src[0]) | (static_cast<uint16_t>(src[1]) << 8));
+}
+
+inline uint32_t LoadU32BeLocal(const uint8_t* src) noexcept {
+    return (static_cast<uint32_t>(src[0]) << 24) |
+           (static_cast<uint32_t>(src[1]) << 16) |
+           (static_cast<uint32_t>(src[2]) << 8) |
+           static_cast<uint32_t>(src[3]);
+}
+
+// S6: DeckLink R12L packs 8 RGB12 pixels LSB-first across 36 bytes (9 x 32-bit words).
+// DeckLink R12B matches AnalysisLumaSource::ReadR12BPixel: the exact same 9 x 32-bit
+// words with each 32-bit word byte-swapped (red0 low byte lands in byte 3 of word 0).
 void PackR12Group(const std::array<uint32_t, 8>& r,
                   const std::array<uint32_t, 8>& g,
                   const std::array<uint32_t, 8>& b,
                   bool bigEndian,
                   uint8_t out36[36]) noexcept {
     std::memset(out36, 0, 36);
-    // 8 pixels * 3 channels * 12 bits = 288 bits = 36 bytes.
     size_t bitPos = 0;
     for (size_t i = 0; i < 8; ++i) {
         const uint32_t chans[3] = { r[i] & 0xFFFu, g[i] & 0xFFFu, b[i] & 0xFFFu };
         for (int c = 0; c < 3; ++c) {
             const uint32_t v = chans[c];
-            if (bigEndian) {
-                for (int bit = 11; bit >= 0; --bit) {
-                    const uint8_t bval = static_cast<uint8_t>((v >> bit) & 1u);
-                    out36[bitPos / 8] |= static_cast<uint8_t>(bval << (7 - (bitPos % 8)));
-                    ++bitPos;
-                }
-            } else {
-                for (int bit = 0; bit < 12; ++bit) {
-                    const uint8_t bval = static_cast<uint8_t>((v >> bit) & 1u);
-                    out36[bitPos / 8] |= static_cast<uint8_t>(bval << (bitPos % 8));
-                    ++bitPos;
-                }
+            for (int bit = 0; bit < 12; ++bit) {
+                const uint8_t bval = static_cast<uint8_t>((v >> bit) & 1u);
+                out36[bitPos / 8] |= static_cast<uint8_t>(bval << (bitPos % 8));
+                ++bitPos;
             }
         }
     }
+    if (bigEndian) {
+        for (size_t word = 0; word < 9u; ++word) {
+            uint8_t* w = out36 + word * 4u;
+            std::swap(w[0], w[3]);
+            std::swap(w[1], w[2]);
+        }
+    }
+}
+
+void UnpackR12GroupLocal(const uint8_t in36[36], bool bigEndian,
+                         std::array<uint32_t, 8>& r,
+                         std::array<uint32_t, 8>& g,
+                         std::array<uint32_t, 8>& b) noexcept {
+    uint8_t le[36];
+    std::memcpy(le, in36, 36);
+    if (bigEndian) {
+        for (size_t word = 0; word < 9u; ++word) {
+            uint8_t* w = le + word * 4u;
+            std::swap(w[0], w[3]);
+            std::swap(w[1], w[2]);
+        }
+    }
+    size_t bitPos = 0;
+    for (size_t i = 0; i < 8; ++i) {
+        uint32_t chans[3] = { 0u, 0u, 0u };
+        for (int c = 0; c < 3; ++c) {
+            uint32_t v = 0u;
+            for (int bit = 0; bit < 12; ++bit) {
+                const uint32_t bval = (le[bitPos / 8] >> (bitPos % 8)) & 1u;
+                v |= (bval << bit);
+                ++bitPos;
+            }
+            chans[c] = v;
+        }
+        r[i] = chans[0];
+        g[i] = chans[1];
+        b[i] = chans[2];
+    }
+}
+
+BarGeometryTag MapBarAspectToTag(BarAspect aspect) noexcept {
+    switch (aspect) {
+        case BarAspect::Full_16x9:   return BarGeometryTag::Full16x9;
+        case BarAspect::Flat_185:    return BarGeometryTag::Flat185;
+        case BarAspect::Scope_239:   return BarGeometryTag::Scope239;
+        case BarAspect::Academy_4x3: return BarGeometryTag::Academy43;
+    }
+    return BarGeometryTag::Unknown;
+}
+
+void EmbedCopyIntoRgb(RgbBuffer& rgb, const Rect& copyRect, uint32_t uPx,
+                      const StampPayload& payload) {
+    if (copyRect.Empty()) return;
+    if (copyRect.x + copyRect.w > rgb.width || copyRect.y + copyRect.h > rgb.height) return;
+
+    const StampLevels lv = ComputeModerateLevels(BitDepth::B10, RangeMode::Full);
+    std::vector<uint16_t> patch(static_cast<size_t>(copyRect.w) * copyRect.h, lv.lowCode);
+    const Rect localRect{ 0u, 0u, copyRect.w, copyRect.h };
+    EncodeSingleCopyLuma(patch.data(), copyRect.w, localRect, uPx,
+                         BitDepth::B10, RangeMode::Full, payload);
+    for (uint32_t dy = 0; dy < copyRect.h; ++dy) {
+        for (uint32_t dx = 0; dx < copyRect.w; ++dx) {
+            const uint16_t code = patch[static_cast<size_t>(dy) * copyRect.w + dx];
+            const double norm = (code == lv.highCode) ? StampLevels::kNormHi : StampLevels::kNormLo;
+            rgb.SetPixel(copyRect.x + dx, copyRect.y + dy, norm, norm, norm);
+        }
+    }
+}
+
+const char* PixelFormatName(PixelFormat fmt) noexcept {
+    switch (fmt) {
+        case PixelFormat::NV12:  return "NV12";
+        case PixelFormat::BGRA8: return "BGRA8";
+        case PixelFormat::P010:  return "P010";
+        case PixelFormat::P210:  return "P210";
+        case PixelFormat::R210:  return "R210";
+        case PixelFormat::R12B:  return "R12B";
+        case PixelFormat::R12L:  return "R12L";
+    }
+    return "UNKNOWN";
+}
+
+const char* SignalRangeName(SignalRange r) noexcept {
+    return (r == SignalRange::Full) ? "Full" : "Limited";
+}
+
+const char* SignalTypeName(SignalType s) noexcept {
+    switch (s) {
+        case SignalType::SDR:       return "SDR";
+        case SignalType::HDR10:     return "HDR10";
+        case SignalType::HDR10Plus: return "HDR10Plus";
+        case SignalType::HLG:       return "HLG";
+        case SignalType::LLDV:      return "LLDV";
+        case SignalType::DV_TUNNEL: return "DV_TUNNEL";
+    }
+    return "SDR";
+}
+
+const char* BarAspectName(BarAspect a) noexcept {
+    switch (a) {
+        case BarAspect::Full_16x9:   return "Full_16x9";
+        case BarAspect::Flat_185:    return "Flat_185";
+        case BarAspect::Scope_239:   return "Scope_239";
+        case BarAspect::Academy_4x3: return "Academy_4x3";
+    }
+    return "Full_16x9";
+}
+
+std::string EscapeJsonString(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8u);
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char ch = s[i];
+        if (ch == '\\') out += "\\\\";
+        else if (ch == '"') out += "\\\"";
+        else if (ch == '\n') out += "\\n";
+        else if (ch == '\r') out += "\\r";
+        else if (ch == '\t') out += "\\t";
+        else out.push_back(ch);
+    }
+    return out;
 }
 
 uint64_t ResolveUniqueFrameIndex(uint64_t frameIndex, CadenceMode mode,
@@ -377,6 +625,19 @@ double Xoshiro256StarStar::NextNormal(double sigma) noexcept {
 // LocalClipLoader
 // ---------------------------------------------------------------------------
 
+const char* ClipLoadStatusToString(ClipLoadStatus status) noexcept {
+    switch (status) {
+        case ClipLoadStatus::Ok:                return "ok";
+        case ClipLoadStatus::DirectoryNotFound: return "directory not found";
+        case ClipLoadStatus::ClipNotFound:      return "clip not found";
+        case ClipLoadStatus::EmptyDirectory:    return "empty directory";
+        case ClipLoadStatus::UnsupportedFormat: return "unsupported format";
+        case ClipLoadStatus::ReadError:         return "read error";
+        case ClipLoadStatus::NotSupported:      return "not supported";
+    }
+    return "not supported";
+}
+
 LocalClipLoader::LocalClipLoader(std::string rootDir) noexcept
     : rootDir_(std::move(rootDir)) {}
 
@@ -390,14 +651,27 @@ ClipLoadStatus LocalClipLoader::ListClips(std::vector<ClipInfo>& outClips) const
     if (!std::filesystem::is_directory(root, ec) || ec) {
         return ClipLoadStatus::DirectoryNotFound;
     }
-    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
-        if (ec) return ClipLoadStatus::ReadError;
-        if (!entry.is_regular_file(ec) || ec) continue;
+    // S12: Scan recursively because D:\testclips\ stores clips inside subfolders.
+    std::filesystem::recursive_directory_iterator it(
+        root, std::filesystem::directory_options::skip_permission_denied, ec);
+    const std::filesystem::recursive_directory_iterator end;
+    if (ec) {
+        return ClipLoadStatus::ReadError;
+    }
+    for (; it != end; it.increment(ec)) {
+        if (ec) {
+            ec.clear();
+            continue;
+        }
+        std::error_code entryEc;
+        if (!it->is_regular_file(entryEc) || entryEc) continue;
         ClipInfo info{};
-        info.path = entry.path().string();
-        info.fileName = entry.path().filename().string();
-        info.sizeBytes = static_cast<uint64_t>(entry.file_size(ec));
-        if (ec) info.sizeBytes = 0;
+        info.path = it->path().string();
+        std::error_code relEc;
+        const std::filesystem::path rel = std::filesystem::relative(it->path(), root, relEc);
+        info.fileName = (!relEc && !rel.empty()) ? rel.string() : it->path().filename().string();
+        info.sizeBytes = static_cast<uint64_t>(it->file_size(entryEc));
+        if (entryEc) info.sizeBytes = 0;
         outClips.push_back(std::move(info));
     }
     std::sort(outClips.begin(), outClips.end(),
@@ -422,21 +696,19 @@ ClipLoadStatus LocalClipLoader::ResolveClipPath(const std::string& clipName,
 }
 
 ClipLoadStatus LocalClipLoader::LoadFrameStub(const std::string& clipName, uint64_t frameIndex,
-                                              const SceneConfig& config,
+                                              const SceneConfig& /*config*/,
                                               GeneratedFrame& outFrame) const noexcept {
+    outFrame = GeneratedFrame{};
     std::string fullPath;
     const ClipLoadStatus st = ResolveClipPath(clipName, fullPath);
     if (st != ClipLoadStatus::Ok) {
         return st;
     }
-    // Stage 1 synthetic placeholder until FFmpeg real-clip decode lands in Stage 2.
-    // Never claim fromRealClip = true for synthetic pixels.
-    SoakV3SceneGenerator gen(config);
-    outFrame = gen.GenerateFrame(frameIndex);
+    // S12: Real-clip decode is not implemented in Stage 1; never return Ok with fake synthetic pixels.
     outFrame.manifest.fromRealClip = false;
     outFrame.manifest.clipPath = fullPath;
     outFrame.manifest.clipFrameIndex = frameIndex;
-    return ClipLoadStatus::Ok;
+    return ClipLoadStatus::NotSupported;
 }
 
 // ---------------------------------------------------------------------------
@@ -450,20 +722,28 @@ bool SoakV3SceneGenerator::IsHdrSignal(SignalType signal) noexcept {
     return signal != SignalType::SDR;
 }
 
-double SoakV3SceneGenerator::GetNominalFps(CadenceMode mode) noexcept {
+void SoakV3SceneGenerator::GetRationalFps(CadenceMode mode, uint32_t& outNum, uint32_t& outDen) noexcept {
     switch (mode) {
-        case CadenceMode::Fps23_976:  return 24000.0 / 1001.0;
-        case CadenceMode::Fps24:      return 24.0;
-        case CadenceMode::Fps25:      return 25.0;
-        case CadenceMode::Fps29_97:   return 30000.0 / 1001.0;
-        case CadenceMode::Fps30:      return 30.0;
-        case CadenceMode::Fps50:      return 50.0;
-        case CadenceMode::Fps59_94:   return 60000.0 / 1001.0;
-        case CadenceMode::Fps60:      return 60.0;
-        case CadenceMode::Pulldown3_2:return 60000.0 / 1001.0;
-        case CadenceMode::P24In30:    return 30000.0 / 1001.0;
+        case CadenceMode::Fps23_976:   outNum = 24000u; outDen = 1001u; return;
+        case CadenceMode::Fps24:       outNum = 24u;    outDen = 1u;    return;
+        case CadenceMode::Fps25:       outNum = 25u;    outDen = 1u;    return;
+        case CadenceMode::Fps29_97:    outNum = 30000u; outDen = 1001u; return;
+        case CadenceMode::Fps30:       outNum = 30u;    outDen = 1u;    return;
+        case CadenceMode::Fps50:       outNum = 50u;    outDen = 1u;    return;
+        case CadenceMode::Fps59_94:    outNum = 60000u; outDen = 1001u; return;
+        case CadenceMode::Fps60:       outNum = 60u;    outDen = 1u;    return;
+        case CadenceMode::Pulldown3_2: outNum = 60000u; outDen = 1001u; return;
+        case CadenceMode::P24In30:     outNum = 30000u; outDen = 1001u; return;
     }
-    return 24000.0 / 1001.0;
+    outNum = 24000u;
+    outDen = 1001u;
+}
+
+double SoakV3SceneGenerator::GetNominalFps(CadenceMode mode) noexcept {
+    uint32_t num = 24000u;
+    uint32_t den = 1001u;
+    GetRationalFps(mode, num, den);
+    return static_cast<double>(num) / static_cast<double>(den);
 }
 
 uint32_t SoakV3SceneGenerator::GetCadenceCycleLength(CadenceMode mode) noexcept {
@@ -656,14 +936,32 @@ SoakV3SceneManifest SoakV3SceneGenerator::BuildManifest(uint64_t frameIndex) con
         case ScenePrimitive::HardCut:
             if (frameIndex == config_.hardCutAtFrame) {
                 m.cutFlags |= CutFlag::HardCut;
+                m.bgMotionDx = 0.0;
+                m.bgMotionDy = 0.0;
+            } else if (frameIndex < config_.hardCutAtFrame) {
+                m.bgMotionDx = kHardCutSideADx;
+                m.bgMotionDy = kHardCutSideADy;
+            } else {
+                m.bgMotionDx = kHardCutSideBDx;
+                m.bgMotionDy = kHardCutSideBDy;
             }
             break;
         case ScenePrimitive::FlashThenCut:
             if (frameIndex >= config_.flashAtFrame &&
                 frameIndex < config_.flashAtFrame + config_.flashDurationFrames) {
                 m.cutFlags |= CutFlag::FlashFrame | CutFlag::FlashThenCut;
+                m.bgMotionDx = 0.0;
+                m.bgMotionDy = 0.0;
             } else if (frameIndex == config_.flashAtFrame + config_.flashDurationFrames) {
                 m.cutFlags |= CutFlag::HardCut | CutFlag::FlashThenCut;
+                m.bgMotionDx = 0.0;
+                m.bgMotionDy = 0.0;
+            } else if (frameIndex < config_.flashAtFrame) {
+                m.bgMotionDx = kHardCutSideADx;
+                m.bgMotionDy = kHardCutSideADy;
+            } else {
+                m.bgMotionDx = kHardCutSideBDx;
+                m.bgMotionDy = kHardCutSideBDy;
             }
             break;
         case ScenePrimitive::FadeToFromBlack: {
@@ -723,6 +1021,35 @@ SoakV3SceneManifest SoakV3SceneGenerator::BuildManifest(uint64_t frameIndex) con
         });
     }
 
+    // S4: Repeated frames (e.g. 3:2 pulldown, 24-in-30) have identical pixels to the prior frame,
+    // so ground-truth frame-to-frame motion MUST be zero.
+    if (m.isRepeatedFrame) {
+        m.bgMotionDx = 0.0;
+        m.bgMotionDy = 0.0;
+        m.fgMotionDx = 0.0;
+        m.fgMotionDy = 0.0;
+        for (size_t i = 0; i < m.motionRegions.size(); ++i) {
+            m.motionRegions[i].dx = 0.0;
+            m.motionRegions[i].dy = 0.0;
+        }
+    }
+
+    StampLayout stampLayout{};
+    m.stampEmbedded = config_.embedStamp && MakeStampLayout(config_.width, config_.height, stampLayout);
+    uint8_t segId = 0u;
+    if ((config_.primitive == ScenePrimitive::HardCut && frameIndex >= config_.hardCutAtFrame) ||
+        (config_.primitive == ScenePrimitive::FlashThenCut &&
+         frameIndex >= config_.flashAtFrame + config_.flashDurationFrames)) {
+        segId = 1u;
+    }
+    m.stampPayload.frameIndex = static_cast<uint32_t>(frameIndex);
+    m.stampPayload.cadencePhase = static_cast<uint8_t>(m.cadencePhase & 0xFFu);
+    m.stampPayload.sourcePtsTick24 =
+        static_cast<uint32_t>(std::llround(m.sourceFrameTimeSec * 90000.0)) & 0xFFFFFFu;
+    m.stampPayload.sceneSegmentId = segId;
+    m.stampPayload.barGeometryTag = MapBarAspectToTag(m.barAspect);
+    m.stampPayload.reserved4 = m.isRepeatedFrame ? 1u : 0u;
+
     return m;
 }
 
@@ -777,15 +1104,29 @@ GeneratedFrame SoakV3SceneGenerator::GenerateFrame(uint64_t frameIndex) const {
             break;
         }
         case ScenePrimitive::HardCut:
-            FillBackgroundTexture(rgb, active, 0.0, 0.0, seedPhase,
-                                  (frameIndex >= config_.hardCutAtFrame) ? 1 : 0);
+            if (frameIndex < config_.hardCutAtFrame) {
+                const double ox = kHardCutSideADx * static_cast<double>(uIdx);
+                const double oy = kHardCutSideADy * static_cast<double>(uIdx);
+                FillBackgroundTexture(rgb, active, ox, oy, seedPhase, 0);
+                PaintLeftLandmarkColumn(rgb, active, ox);
+            } else {
+                const double ox = kHardCutSideBDx * static_cast<double>(uIdx);
+                const double oy = kHardCutSideBDy * static_cast<double>(uIdx);
+                FillUnrelatedCutSceneB(rgb, active, ox, oy, seedPhase + 1.9);
+            }
             break;
         case ScenePrimitive::FlashThenCut:
             if (HasCutFlag(out.manifest.cutFlags, CutFlag::FlashFrame)) {
                 PaintRect(rgb, active, 0.98, 0.98, 0.98);
+            } else if (frameIndex < config_.flashAtFrame) {
+                const double ox = kHardCutSideADx * static_cast<double>(uIdx);
+                const double oy = kHardCutSideADy * static_cast<double>(uIdx);
+                FillBackgroundTexture(rgb, active, ox, oy, seedPhase, 0);
+                PaintLeftLandmarkColumn(rgb, active, ox);
             } else {
-                const int variant = (frameIndex >= config_.flashAtFrame + config_.flashDurationFrames) ? 1 : 0;
-                FillBackgroundTexture(rgb, active, 0.0, 0.0, seedPhase, variant);
+                const double ox = kHardCutSideBDx * static_cast<double>(uIdx);
+                const double oy = kHardCutSideBDy * static_cast<double>(uIdx);
+                FillUnrelatedCutSceneB(rgb, active, ox, oy, seedPhase + 1.9);
             }
             break;
         case ScenePrimitive::FadeToFromBlack:
@@ -817,22 +1158,6 @@ GeneratedFrame SoakV3SceneGenerator::GenerateFrame(uint64_t frameIndex) const {
             break;
     }
 
-    // Apply occlusion boxes (subtitles, overlay, menu, credits)
-    for (const auto& box : out.manifest.occlusionBoxes) {
-        if (box.kind == OcclusionKind::Credits) {
-            for (int32_t y = box.bounds.y0; y < box.bounds.y1; y += 4) {
-                PaintRect(rgb, SceneRect{ box.bounds.x0, box.bounds.x1, y, std::min(y + 2, box.bounds.y1) },
-                          0.92, 0.92, 0.92);
-            }
-        } else if (box.kind == OcclusionKind::Subtitle) {
-            PaintRect(rgb, box.bounds, 0.90, 0.90, 0.85);
-        } else if (box.kind == OcclusionKind::Overlay) {
-            PaintRect(rgb, box.bounds, 0.15, 0.55, 0.85);
-        } else {
-            PaintRect(rgb, box.bounds, 0.20, 0.20, 0.25);
-        }
-    }
-
     // Apply deterministic grain inside active picture
     if (out.manifest.grainSigma > 0.0) {
         const uint64_t noiseSeed = config_.independentFrameNoise
@@ -847,6 +1172,32 @@ GeneratedFrame SoakV3SceneGenerator::GenerateFrame(uint64_t frameIndex) const {
                 rgb.g[idx] = std::clamp(rgb.g[idx] + n, 0.0, 1.0);
                 rgb.b[idx] = std::clamp(rgb.b[idx] + n, 0.0, 1.0);
             }
+        }
+    }
+
+    // S7: Pre-packing dual SoakV3Stamp embedded BEFORE packing into BGRA/NV12/P010/P210/R210/R12B/R12L.
+    if (out.manifest.stampEmbedded) {
+        StampLayout stampLayout{};
+        if (MakeStampLayout(config_.width, config_.height, stampLayout)) {
+            EmbedCopyIntoRgb(rgb, stampLayout.copyA, stampLayout.uPx, out.manifest.stampPayload);
+            EmbedCopyIntoRgb(rgb, stampLayout.copyB, stampLayout.uPx, out.manifest.stampPayload);
+        }
+    }
+
+    // Apply occlusion boxes (subtitles, overlay, menu, credits) after stamp so declared manifest
+    // occlusions genuinely cover any overlapping stamp region.
+    for (const auto& box : out.manifest.occlusionBoxes) {
+        if (box.kind == OcclusionKind::Credits) {
+            for (int32_t y = box.bounds.y0; y < box.bounds.y1; y += 4) {
+                PaintRect(rgb, SceneRect{ box.bounds.x0, box.bounds.x1, y, std::min(y + 2, box.bounds.y1) },
+                          0.92, 0.92, 0.92);
+            }
+        } else if (box.kind == OcclusionKind::Subtitle) {
+            PaintRect(rgb, box.bounds, 0.90, 0.90, 0.85);
+        } else if (box.kind == OcclusionKind::Overlay) {
+            PaintRect(rgb, box.bounds, 0.15, 0.55, 0.85);
+        } else {
+            PaintRect(rgb, box.bounds, 0.20, 0.20, 0.25);
         }
     }
 
@@ -975,6 +1326,324 @@ GeneratedFrame SoakV3SceneGenerator::GenerateFrame(uint64_t frameIndex) const {
     }
 
     return out;
+}
+
+bool SoakV3SceneGenerator::ExtractLumaPlaneForStampDecode(const GeneratedFrame& frame,
+                                                          std::vector<uint16_t>& outLuma) noexcept {
+    outLuma.clear();
+    if (frame.width == 0u || frame.height == 0u || frame.data.empty()) {
+        return false;
+    }
+    const uint32_t w = frame.width;
+    const uint32_t h = frame.height;
+    outLuma.assign(static_cast<size_t>(w) * h, 0u);
+
+    switch (frame.format) {
+        case PixelFormat::NV12:
+            for (uint32_t y = 0; y < h; ++y) {
+                const uint8_t* row = frame.data.data() + static_cast<size_t>(y) * frame.strideBytes;
+                for (uint32_t x = 0; x < w; ++x) {
+                    outLuma[static_cast<size_t>(y) * w + x] = row[x];
+                }
+            }
+            return true;
+
+        case PixelFormat::BGRA8:
+            for (uint32_t y = 0; y < h; ++y) {
+                const uint8_t* row = frame.data.data() + static_cast<size_t>(y) * frame.strideBytes;
+                for (uint32_t x = 0; x < w; ++x) {
+                    // Neutral stamp pixels have B == G == R; green channel gives exact 8-bit code.
+                    outLuma[static_cast<size_t>(y) * w + x] = row[x * 4u + 1u];
+                }
+            }
+            return true;
+
+        case PixelFormat::P010:
+        case PixelFormat::P210:
+            for (uint32_t y = 0; y < h; ++y) {
+                const uint8_t* row = frame.data.data() + static_cast<size_t>(y) * frame.strideBytes;
+                for (uint32_t x = 0; x < w; ++x) {
+                    outLuma[static_cast<size_t>(y) * w + x] =
+                        static_cast<uint16_t>(LoadU16LeLocal(row + x * 2u) >> 6);
+                }
+            }
+            return true;
+
+        case PixelFormat::R210:
+            for (uint32_t y = 0; y < h; ++y) {
+                const uint8_t* row = frame.data.data() + static_cast<size_t>(y) * frame.strideBytes;
+                for (uint32_t x = 0; x < w; ++x) {
+                    const uint32_t word = LoadU32BeLocal(row + x * 4u);
+                    outLuma[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>((word >> 10) & 0x3FFu);
+                }
+            }
+            return true;
+
+        case PixelFormat::R12B:
+        case PixelFormat::R12L: {
+            const bool be = (frame.format == PixelFormat::R12B);
+            for (uint32_t y = 0; y < h; ++y) {
+                const uint8_t* row = frame.data.data() + static_cast<size_t>(y) * frame.strideBytes;
+                for (uint32_t x0 = 0; x0 < w; x0 += 8u) {
+                    std::array<uint32_t, 8> rr{}, gg{}, bb{};
+                    UnpackR12GroupLocal(row + (x0 / 8u) * 36u, be, rr, gg, bb);
+                    for (uint32_t k = 0; k < 8u && (x0 + k) < w; ++k) {
+                        outLuma[static_cast<size_t>(y) * w + (x0 + k)] = static_cast<uint16_t>(gg[k]);
+                    }
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SoakV3SceneGenerator::ToVirtualPixelFormatCode(PixelFormat format, uint32_t& outCode) noexcept {
+    switch (format) {
+        case PixelFormat::BGRA8: outCode = 0u; return true;
+        case PixelFormat::P010:  outCode = 1u; return true;
+        case PixelFormat::P210:  outCode = 2u; return true;
+        case PixelFormat::R210:  outCode = 3u; return true;
+        case PixelFormat::R12B:  outCode = 4u; return true;
+        case PixelFormat::R12L:  outCode = 5u; return true;
+        case PixelFormat::NV12:  return false; // File-source only; unsupported by live VPVSEQ01 capture
+    }
+    return false;
+}
+
+bool SoakV3SceneGenerator::ReadPreparedSequenceHeader(const std::string& sequenceBinPath,
+                                                      PreparedSequenceHeader& outHeader) noexcept {
+    outHeader = PreparedSequenceHeader{};
+    std::ifstream in(sequenceBinPath, std::ios::binary);
+    if (!in.is_open()) return false;
+    uint8_t raw[PreparedSequenceHeader::kHeaderSizeBytes];
+    in.read(reinterpret_cast<char*>(raw), static_cast<std::streamsize>(sizeof(raw)));
+    if (in.gcount() != static_cast<std::streamsize>(sizeof(raw))) return false;
+    if (std::memcmp(raw, "VPVSEQ01", 8u) != 0) return false;
+
+    std::memcpy(outHeader.magic, raw, 8u);
+    outHeader.version = LoadU32Le(raw + 8u);
+    outHeader.headerSize = LoadU32Le(raw + 12u);
+    outHeader.frameRecordSize = LoadU32Le(raw + 16u);
+    outHeader.flags = LoadU32Le(raw + 20u);
+    outHeader.frameCount = LoadU64Le(raw + 24u);
+    outHeader.frameTableOffset = LoadU64Le(raw + 32u);
+    outHeader.payloadOffset = LoadU64Le(raw + 40u);
+    outHeader.defaultWidth = LoadU32Le(raw + 48u);
+    outHeader.defaultHeight = LoadU32Le(raw + 52u);
+    outHeader.defaultStride = LoadU32Le(raw + 56u);
+    outHeader.defaultFormat = LoadU32Le(raw + 60u);
+    outHeader.defaultFpsNum = LoadU32Le(raw + 64u);
+    outHeader.defaultFpsDen = LoadU32Le(raw + 68u);
+
+    return outHeader.version == PreparedSequenceHeader::kVersion &&
+           outHeader.headerSize == PreparedSequenceHeader::kHeaderSizeBytes &&
+           outHeader.frameRecordSize == PreparedSequenceHeader::kFrameRecordSizeBytes &&
+           outHeader.frameCount > 0u &&
+           outHeader.defaultWidth > 0u && outHeader.defaultHeight > 0u &&
+           outHeader.defaultFormat <= 5u &&
+           outHeader.defaultFpsNum > 0u && outHeader.defaultFpsDen > 0u;
+}
+
+bool SoakV3SceneGenerator::ReadPreparedSequenceFrameRecords(
+    const std::string& sequenceBinPath,
+    std::vector<PreparedSequenceFrameRecord>& outRecords) {
+    outRecords.clear();
+    PreparedSequenceHeader hdr{};
+    if (!ReadPreparedSequenceHeader(sequenceBinPath, hdr)) return false;
+
+    std::ifstream in(sequenceBinPath, std::ios::binary);
+    if (!in.is_open()) return false;
+    in.seekg(static_cast<std::streamoff>(hdr.frameTableOffset));
+    if (!in.good()) return false;
+
+    outRecords.reserve(static_cast<size_t>(hdr.frameCount));
+    uint8_t raw[PreparedSequenceHeader::kFrameRecordSizeBytes];
+    for (uint64_t i = 0; i < hdr.frameCount; ++i) {
+        in.read(reinterpret_cast<char*>(raw), static_cast<std::streamsize>(sizeof(raw)));
+        if (in.gcount() != static_cast<std::streamsize>(sizeof(raw))) {
+            outRecords.clear();
+            return false;
+        }
+        PreparedSequenceFrameRecord rec{};
+        rec.payloadOffset = LoadU64Le(raw + 0u);
+        rec.payloadBytes = LoadU64Le(raw + 8u);
+        rec.sourceFrameId = LoadU64Le(raw + 16u);
+        rec.width = LoadU32Le(raw + 24u);
+        rec.height = LoadU32Le(raw + 28u);
+        rec.strideBytes = LoadU32Le(raw + 32u);
+        rec.pixelFormat = LoadU32Le(raw + 36u);
+        rec.fpsNum = LoadU32Le(raw + 40u);
+        rec.fpsDen = LoadU32Le(raw + 44u);
+        rec.segmentId = LoadU32Le(raw + 48u);
+        rec.flags = LoadU32Le(raw + 52u);
+        rec.eotf = LoadU32Le(raw + 56u);
+        rec.colorSpace = LoadU32Le(raw + 60u);
+        outRecords.push_back(rec);
+    }
+    return true;
+}
+
+bool SoakV3SceneGenerator::WritePreparedSequence(const std::string& sequenceBinPath,
+                                                 const std::string& manifestJsonPath,
+                                                 uint32_t frameCount,
+                                                 bool loopHint) const {
+    if (config_.width == 0u || config_.height == 0u || frameCount == 0u) {
+        return false;
+    }
+
+    uint32_t vfmtCode = 0u;
+    if (!ToVirtualPixelFormatCode(config_.format, vfmtCode)) {
+        return false;
+    }
+
+    uint32_t primaryStride = 0u;
+    uint32_t uvStride = 0u;
+    const size_t frameBytes = ComputeBufferSizeBytes(
+        config_.format, config_.width, config_.height, primaryStride, uvStride);
+    if (frameBytes == 0u || primaryStride == 0u) {
+        return false;
+    }
+
+    uint32_t fpsNum = 24000u;
+    uint32_t fpsDen = 1001u;
+    GetRationalFps(config_.cadenceMode, fpsNum, fpsDen);
+
+    uint32_t eotfCode = 1u;
+    uint32_t colorSpaceCode = 4u;
+    MapSignalToEotfAndColorSpace(config_.signalType, eotfCode, colorSpaceCode);
+
+    const uint64_t frameTableOffset = PreparedSequenceHeader::kHeaderSizeBytes;
+    const uint64_t payloadBaseOffset =
+        frameTableOffset + static_cast<uint64_t>(frameCount) * PreparedSequenceHeader::kFrameRecordSizeBytes;
+
+    // Generate all frames up front so frame table records and payloads are consistent.
+    std::vector<GeneratedFrame> frames;
+    frames.reserve(frameCount);
+    for (uint32_t i = 0; i < frameCount; ++i) {
+        GeneratedFrame f = GenerateFrame(i);
+        if (f.hasInvalidFloat || f.data.size() != frameBytes) {
+            return false;
+        }
+        frames.push_back(std::move(f));
+    }
+
+    // Serialize 72-byte VPVSEQ01 header (little-endian, `<8sIIIIQQQIIIIII`).
+    uint8_t header[PreparedSequenceHeader::kHeaderSizeBytes];
+    std::memcpy(header + 0u, "VPVSEQ01", 8u);
+    StoreU32Le(header + 8u, PreparedSequenceHeader::kVersion);
+    StoreU32Le(header + 12u, PreparedSequenceHeader::kHeaderSizeBytes);
+    StoreU32Le(header + 16u, PreparedSequenceHeader::kFrameRecordSizeBytes);
+    StoreU32Le(header + 20u, loopHint ? PreparedSequenceHeader::kFlagLoopHint : 0u);
+    StoreU64Le(header + 24u, static_cast<uint64_t>(frameCount));
+    StoreU64Le(header + 32u, frameTableOffset);
+    StoreU64Le(header + 40u, payloadBaseOffset);
+    StoreU32Le(header + 48u, config_.width);
+    StoreU32Le(header + 52u, config_.height);
+    StoreU32Le(header + 56u, primaryStride);
+    StoreU32Le(header + 60u, vfmtCode);
+    StoreU32Le(header + 64u, fpsNum);
+    StoreU32Le(header + 68u, fpsDen);
+
+    std::ofstream binOut(sequenceBinPath, std::ios::binary | std::ios::trunc);
+    if (!binOut.is_open()) return false;
+    binOut.write(reinterpret_cast<const char*>(header), static_cast<std::streamsize>(sizeof(header)));
+    if (!binOut.good()) return false;
+
+    // Serialize N x 64-byte frame records (`<QQQIIIIIIIIII`).
+    uint64_t runningOffset = payloadBaseOffset;
+    for (uint32_t i = 0; i < frameCount; ++i) {
+        const SoakV3SceneManifest& m = frames[i].manifest;
+        uint32_t recFlags = 0u;
+        if (m.isRepeatedFrame) {
+            recFlags |= PreparedSequenceFrameRecord::kFlagRepeated;
+        }
+        if (HasCutFlag(m.cutFlags, CutFlag::HardCut)) {
+            recFlags |= PreparedSequenceFrameRecord::kFlagHardCut;
+        }
+
+        uint8_t recRaw[PreparedSequenceHeader::kFrameRecordSizeBytes];
+        StoreU64Le(recRaw + 0u, runningOffset);
+        StoreU64Le(recRaw + 8u, static_cast<uint64_t>(frameBytes));
+        StoreU64Le(recRaw + 16u, m.frameIndex);
+        StoreU32Le(recRaw + 24u, config_.width);
+        StoreU32Le(recRaw + 28u, config_.height);
+        StoreU32Le(recRaw + 32u, primaryStride);
+        StoreU32Le(recRaw + 36u, vfmtCode);
+        StoreU32Le(recRaw + 40u, fpsNum);
+        StoreU32Le(recRaw + 44u, fpsDen);
+        StoreU32Le(recRaw + 48u, static_cast<uint32_t>(m.stampPayload.sceneSegmentId));
+        StoreU32Le(recRaw + 52u, recFlags);
+        StoreU32Le(recRaw + 56u, eotfCode);
+        StoreU32Le(recRaw + 60u, colorSpaceCode);
+        binOut.write(reinterpret_cast<const char*>(recRaw), static_cast<std::streamsize>(sizeof(recRaw)));
+        if (!binOut.good()) return false;
+        runningOffset += static_cast<uint64_t>(frameBytes);
+    }
+
+    // Write contiguous raw frame payloads.
+    for (uint32_t i = 0; i < frameCount; ++i) {
+        binOut.write(reinterpret_cast<const char*>(frames[i].data.data()),
+                     static_cast<std::streamsize>(frames[i].data.size()));
+        if (!binOut.good()) return false;
+    }
+    binOut.flush();
+    if (!binOut.good()) return false;
+
+    // Write JSON manifest with exact VirtualCaptureConfig.h top-level scalar keys
+    // (sequence_file, width, height, stride_bytes, pixel_format, fps_num, fps_den, frame_count, loop_sequence)
+    // so VirtualCaptureDevice can mount and cross-check manifest_file directly.
+    std::ofstream jsonOut(manifestJsonPath, std::ios::binary | std::ios::trunc);
+    if (!jsonOut.is_open()) return false;
+
+    jsonOut << std::fixed << std::setprecision(6);
+    jsonOut << "{\n";
+    jsonOut << "  \"magic\": \"VPVSEQ01\",\n";
+    jsonOut << "  \"version\": " << PreparedSequenceHeader::kVersion << ",\n";
+    jsonOut << "  \"sequence_file\": \"" << EscapeJsonString(sequenceBinPath) << "\",\n";
+    jsonOut << "  \"loop_sequence\": " << (loopHint ? "true" : "false") << ",\n";
+    jsonOut << "  \"seed\": " << config_.seed << ",\n";
+    jsonOut << "  \"width\": " << config_.width << ",\n";
+    jsonOut << "  \"height\": " << config_.height << ",\n";
+    jsonOut << "  \"stride_bytes\": " << primaryStride << ",\n";
+    jsonOut << "  \"uv_stride_bytes\": " << uvStride << ",\n";
+    jsonOut << "  \"frame_size_bytes\": " << frameBytes << ",\n";
+    jsonOut << "  \"pixel_format\": \"" << PixelFormatName(config_.format) << "\",\n";
+    jsonOut << "  \"pixel_format_id\": " << vfmtCode << ",\n";
+    jsonOut << "  \"range\": \"" << SignalRangeName(config_.range) << "\",\n";
+    jsonOut << "  \"signal_type\": \"" << SignalTypeName(config_.signalType) << "\",\n";
+    jsonOut << "  \"is_hdr\": " << (IsHdrSignal(config_.signalType) ? "true" : "false") << ",\n";
+    jsonOut << "  \"eotf\": " << eotfCode << ",\n";
+    jsonOut << "  \"color_space\": " << colorSpaceCode << ",\n";
+    jsonOut << "  \"fps_num\": " << fpsNum << ",\n";
+    jsonOut << "  \"fps_den\": " << fpsDen << ",\n";
+    jsonOut << "  \"nominal_fps\": " << GetNominalFps(config_.cadenceMode) << ",\n";
+    jsonOut << "  \"frame_count\": " << frameCount << ",\n";
+    jsonOut << "  \"stamp_embedded\": " << ((!frames.empty() && frames[0].manifest.stampEmbedded) ? "true" : "false") << ",\n";
+    jsonOut << "  \"frames\": [\n";
+    for (size_t i = 0; i < frames.size(); ++i) {
+        const SoakV3SceneManifest& m = frames[i].manifest;
+        jsonOut << "    {\n";
+        jsonOut << "      \"frame_index\": " << m.frameIndex << ",\n";
+        jsonOut << "      \"cadence_phase\": " << m.cadencePhase << ",\n";
+        jsonOut << "      \"is_repeated_frame\": " << (m.isRepeatedFrame ? "true" : "false") << ",\n";
+        jsonOut << "      \"source_frame_time_sec\": " << m.sourceFrameTimeSec << ",\n";
+        jsonOut << "      \"bg_motion_dx\": " << m.bgMotionDx << ",\n";
+        jsonOut << "      \"bg_motion_dy\": " << m.bgMotionDy << ",\n";
+        jsonOut << "      \"fg_motion_dx\": " << m.fgMotionDx << ",\n";
+        jsonOut << "      \"fg_motion_dy\": " << m.fgMotionDy << ",\n";
+        jsonOut << "      \"cut_flags\": " << static_cast<uint32_t>(m.cutFlags) << ",\n";
+        jsonOut << "      \"bar_aspect\": \"" << BarAspectName(m.barAspect) << "\",\n";
+        jsonOut << "      \"stamp_embedded\": " << (m.stampEmbedded ? "true" : "false") << ",\n";
+        jsonOut << "      \"stamp_frame_index\": " << m.stampPayload.frameIndex << ",\n";
+        jsonOut << "      \"stamp_pts_tick24\": " << m.stampPayload.sourcePtsTick24 << ",\n";
+        jsonOut << "      \"stamp_segment_id\": " << static_cast<uint32_t>(m.stampPayload.sceneSegmentId) << "\n";
+        jsonOut << "    }" << ((i + 1u < frames.size()) ? ",\n" : "\n");
+    }
+    jsonOut << "  ]\n";
+    jsonOut << "}\n";
+    jsonOut.flush();
+    return jsonOut.good();
 }
 
 } // namespace Vpv::SoakV3

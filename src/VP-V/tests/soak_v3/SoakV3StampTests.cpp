@@ -4,6 +4,7 @@
 #include <VP-V/modules/input/signal/dv_loopback/DvTunnelPacker.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -73,6 +74,50 @@ uint16_t SampleBilinearClamped(const uint16_t* src, uint32_t w, uint32_t h, doub
     const double top = v00 * (1.0 - fx) + v10 * fx;
     const double bot = v01 * (1.0 - fx) + v11 * fx;
     return static_cast<uint16_t>(std::llround(top * (1.0 - fy) + bot * fy));
+}
+
+std::vector<uint16_t> BlendFramesLinear(const std::vector<uint16_t>& a,
+                                        const std::vector<uint16_t>& b,
+                                        double alpha) {
+    std::vector<uint16_t> out(a.size(), 0u);
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double v = (1.0 - alpha) * static_cast<double>(a[i]) + alpha * static_cast<double>(b[i]);
+        out[i] = static_cast<uint16_t>(std::llround(v));
+    }
+    return out;
+}
+
+// Naive midpoint decoder used ONLY as an in-test negative control to prove that
+// 10%/30%/45% linear blends genuinely fool midpoint cutting with a valid CRC.
+bool NaiveMidpointDecodeCopyA(const uint16_t* luma, uint32_t stridePx,
+                              const StampLayout& layout, uint32_t& outFrameIndex) noexcept {
+    double sumHi = 0.0;
+    double sumLo = 0.0;
+    for (uint32_t col = 0; col < StampLayout::kDataCols; ++col) {
+        const uint32_t cx = layout.copyA.x + (col + 1u) * layout.uPx + layout.uPx / 2u;
+        const uint32_t cy = layout.copyA.y + layout.uPx / 2u;
+        const double v = static_cast<double>(luma[static_cast<size_t>(cy) * stridePx + cx]);
+        if ((col & 1u) == 0u) sumHi += v;
+        else sumLo += v;
+    }
+    const double thr = 0.5 * ((sumLo / 8.0) + (sumHi / 8.0));
+    std::array<uint8_t, 12> bytes{};
+    for (uint32_t row = 0; row < StampLayout::kDataRows; ++row) {
+        for (uint32_t col = 0; col < StampLayout::kDataCols; ++col) {
+            const uint32_t cx = layout.copyA.x + (col + 1u) * layout.uPx + layout.uPx / 2u;
+            const uint32_t cy = layout.copyA.y + (row + 1u) * layout.uPx + layout.uPx / 2u;
+            const uint8_t bit = (static_cast<double>(luma[static_cast<size_t>(cy) * stridePx + cx]) >= thr) ? 1u : 0u;
+            const uint32_t bitIdx = row * StampLayout::kDataCols + col;
+            bytes[bitIdx / 8u] = static_cast<uint8_t>((bytes[bitIdx / 8u] << 1) | bit);
+        }
+    }
+    const uint16_t gotCrc = static_cast<uint16_t>((static_cast<uint16_t>(bytes[10]) << 8) | bytes[11]);
+    if (gotCrc != Crc16CcittFalse(bytes.data(), 10)) return false;
+    outFrameIndex = (static_cast<uint32_t>(bytes[0]) << 24) |
+                    (static_cast<uint32_t>(bytes[1]) << 16) |
+                    (static_cast<uint32_t>(bytes[2]) << 8) |
+                    (static_cast<uint32_t>(bytes[3]) << 0);
+    return true;
 }
 
 } // namespace
@@ -475,6 +520,373 @@ public:
             const auto directRes = DecodeDualStampLuma(
                 warped.data(), kOutW, kOutW, kOutH, srcLayout, CoordTransform{}, {}, lv.minContrastAbs);
             Assert::AreNotEqual(static_cast<int>(DecodeStatus::OkBothCopies), static_cast<int>(directRes.status));
+        }
+    }
+
+    // M7: 10%, 30%, and 45% linear blends of frame N and frame N+1 MUST be rejected as
+    // DecodeStatus::Mixed (never falsely decoded as pure N), with a naive midpoint
+    // negative control proving midpoint cutting falsely accepts all three as pure N.
+    TEST_METHOD(LinearBlendRejectedAsMixedWithNaiveMidpointNegativeControl) {
+        constexpr uint32_t kW = 1920u;
+        constexpr uint32_t kH = 1080u;
+        StampLayout layout{};
+        Assert::IsTrue(MakeStampLayout(kW, kH, layout));
+
+        const StampPayload pN{ 42u, 0u, 0x001000u, 1u, BarGeometryTag::Full16x9, 0u };
+        const StampPayload pNext{ 43u, 1u, 0x0015DCu, 1u, BarGeometryTag::Full16x9, 0u };
+        const double blendAlphas[] = { 0.10, 0.30, 0.45 };
+        const BitDepth depths[] = { BitDepth::B8, BitDepth::B10, BitDepth::B12 };
+        const RangeMode ranges[] = { RangeMode::Limited, RangeMode::Full };
+
+        for (BitDepth d : depths) {
+            for (RangeMode r : ranges) {
+                const StampLevels lv = ComputeModerateLevels(d, r);
+                auto frameN = MakeNeutralFrame(kW, kH, lv.lowCode);
+                auto frameNext = MakeNeutralFrame(kW, kH, lv.lowCode);
+                EncodeDualStampLuma(frameN.data(), kW, kW, kH, d, r, layout, pN);
+                EncodeDualStampLuma(frameNext.data(), kW, kW, kH, d, r, layout, pNext);
+
+                // Clean frame N still passes with zero deadband cells.
+                const DecodeOutcome cleanOut = DecodeDualStampLuma(
+                    frameN.data(), kW, kW, kH, layout, CoordTransform{}, {}, lv.minContrastAbs);
+                Assert::AreEqual(static_cast<int>(DecodeStatus::OkBothCopies), static_cast<int>(cleanOut.status));
+                Assert::IsFalse(cleanOut.copyA.mixed);
+                Assert::AreEqual(0u, cleanOut.copyA.deadbandCellCount);
+
+                for (double alpha : blendAlphas) {
+                    auto blended = BlendFramesLinear(frameN, frameNext, alpha);
+
+                    // Negative control: naive midpoint decoder falsely accepts the blended picture
+                    // as pure frame N with valid CRC-16.
+                    uint32_t naiveDecodedId = 0u;
+                    Assert::IsTrue(NaiveMidpointDecodeCopyA(blended.data(), kW, layout, naiveDecodedId));
+                    Assert::AreEqual(pN.frameIndex, naiveDecodedId);
+
+                    // Real M7 decoder MUST reject as Mixed (never clean frame N).
+                    const DecodeOutcome mixedOut = DecodeDualStampLuma(
+                        blended.data(), kW, kW, kH, layout, CoordTransform{}, {}, lv.minContrastAbs);
+                    Assert::AreEqual(static_cast<int>(FrameDecodeStatus::Mixed), static_cast<int>(mixedOut.status));
+                    Assert::IsFalse(mixedOut.IsCleanValid());
+                    Assert::IsTrue(mixedOut.copyA.mixed);
+                    Assert::IsTrue(mixedOut.copyB.mixed);
+                    Assert::IsTrue(mixedOut.copyA.deadbandCellCount > 0u);
+                    Assert::IsTrue(mixedOut.copyB.deadbandCellCount > 0u);
+                }
+            }
+        }
+    }
+
+    // M6 + M7: Whole-sequence order, cadence, timing, and de-judder blend checker.
+    // Explicit RED tests for Frozen, Repeated, Dropped, Swapped, Late, and Mixed (10/30/45%)
+    // plus positive controls for clean strict pass-through, 3:2 pulldown, and legal de-judder.
+    TEST_METHOD(SequenceCheckerCatchesFrozenRepeatedDroppedSwappedLateAndMixed) {
+        constexpr uint32_t kW = 1280u;
+        constexpr uint32_t kH = 720u;
+        constexpr double kFramePeriod = 1.0 / 60.0;
+        constexpr double kMaxLateSec = 0.5 * kFramePeriod;
+
+        StampLayout layout{};
+        Assert::IsTrue(MakeStampLayout(kW, kH, layout));
+        const StampLevels lv = ComputeModerateLevels(BitDepth::B10, RangeMode::Limited);
+
+        // Pre-render real stamped frames 0..5 and decode each through DecodeDualStampLuma.
+        std::vector<std::vector<uint16_t>> frames(6u);
+        std::vector<DecodeOutcome> decoded(6u);
+        for (uint32_t i = 0; i < 6u; ++i) {
+            frames[i] = MakeNeutralFrame(kW, kH, lv.lowCode);
+            StampPayload p{ i, 0u, i * 1500u, 0u, BarGeometryTag::Full16x9, 0u };
+            EncodeDualStampLuma(frames[i].data(), kW, kW, kH,
+                                BitDepth::B10, RangeMode::Limited, layout, p);
+            decoded[i] = DecodeDualStampLuma(
+                frames[i].data(), kW, kW, kH, layout, CoordTransform{}, {}, lv.minContrastAbs);
+            Assert::AreEqual(static_cast<int>(DecodeStatus::OkBothCopies), static_cast<int>(decoded[i].status));
+        }
+
+        auto makeStrictSpec = [&](uint32_t count) {
+            SequenceSpec spec{};
+            spec.maxJitterSec = kMaxLateSec;
+            spec.maxLateSec = kMaxLateSec;
+            spec.dejudderMode = DejudderExpectation::StrictPassThrough;
+            for (uint32_t i = 0; i < count; ++i) {
+                spec.expectedFrames.push_back(ExpectedFrameSpec{
+                    i, static_cast<double>(i) * kFramePeriod, false, false
+                });
+            }
+            return spec;
+        };
+
+        const SequenceSpec strict6 = makeStrictSpec(6u);
+
+        // Positive control 1: clean strict pass-through sequence PASSES.
+        {
+            std::vector<ObservedFrame> obs;
+            for (uint32_t i = 0; i < 6u; ++i) {
+                obs.push_back(ObservedFrame{ decoded[i], static_cast<double>(i) * kFramePeriod + 0.001 });
+            }
+            const SequenceCheckReport rep = SoakV3SequenceChecker::Verify(strict6, obs);
+            Assert::IsTrue(rep.passed);
+            Assert::AreEqual(6u, rep.cleanDecodedCount);
+            Assert::AreEqual(static_cast<size_t>(0u), rep.faults.size());
+        }
+
+        // Positive control 2: legal 3:2 pulldown cadence [0,0,0,1,1] PASSES.
+        {
+            SequenceSpec pdSpec{};
+            pdSpec.maxLateSec = kMaxLateSec;
+            pdSpec.dejudderMode = DejudderExpectation::StrictPassThrough;
+            const uint32_t ids[5] = { 0u, 0u, 0u, 1u, 1u };
+            const bool reps[5] = { false, true, true, false, true };
+            std::vector<ObservedFrame> obs;
+            for (uint32_t i = 0; i < 5u; ++i) {
+                pdSpec.expectedFrames.push_back(ExpectedFrameSpec{
+                    ids[i], static_cast<double>(i) * kFramePeriod, false, reps[i]
+                });
+                obs.push_back(ObservedFrame{ decoded[ids[i]], static_cast<double>(i) * kFramePeriod });
+            }
+            const SequenceCheckReport rep = SoakV3SequenceChecker::Verify(pdSpec, obs);
+            Assert::IsTrue(rep.passed);
+        }
+
+        // Positive control 3: legal de-judder cadence (anchors clean + intermediate 50% blends) PASSES,
+        // while the exact same observed sequence FAILS under StrictPassThrough.
+        {
+            auto blend01 = BlendFramesLinear(frames[0], frames[1], 0.50);
+            auto blend12 = BlendFramesLinear(frames[1], frames[2], 0.50);
+            const DecodeOutcome decBlend01 = DecodeDualStampLuma(
+                blend01.data(), kW, kW, kH, layout, CoordTransform{}, {}, lv.minContrastAbs);
+            const DecodeOutcome decBlend12 = DecodeDualStampLuma(
+                blend12.data(), kW, kW, kH, layout, CoordTransform{}, {}, lv.minContrastAbs);
+            Assert::AreEqual(static_cast<int>(DecodeStatus::Mixed), static_cast<int>(decBlend01.status));
+            Assert::AreEqual(static_cast<int>(DecodeStatus::Mixed), static_cast<int>(decBlend12.status));
+
+            SequenceSpec djSpec{};
+            djSpec.maxLateSec = kMaxLateSec;
+            djSpec.dejudderMode = DejudderExpectation::AllowInterpolatedBlend;
+            djSpec.expectedFrames = {
+                ExpectedFrameSpec{ 0u, 0.0 * kFramePeriod, false, false },
+                ExpectedFrameSpec{ 0u, 1.0 * kFramePeriod, true,  false },
+                ExpectedFrameSpec{ 1u, 2.0 * kFramePeriod, false, false },
+                ExpectedFrameSpec{ 1u, 3.0 * kFramePeriod, true,  false },
+                ExpectedFrameSpec{ 2u, 4.0 * kFramePeriod, false, false }
+            };
+            const std::vector<ObservedFrame> djObs = {
+                ObservedFrame{ decoded[0], 0.0 * kFramePeriod },
+                ObservedFrame{ decBlend01, 1.0 * kFramePeriod },
+                ObservedFrame{ decoded[1], 2.0 * kFramePeriod },
+                ObservedFrame{ decBlend12, 3.0 * kFramePeriod },
+                ObservedFrame{ decoded[2], 4.0 * kFramePeriod }
+            };
+            const SequenceCheckReport passRep = SoakV3SequenceChecker::Verify(djSpec, djObs);
+            Assert::IsTrue(passRep.passed);
+            Assert::AreEqual(3u, passRep.cleanDecodedCount);
+            Assert::AreEqual(2u, passRep.legalMixedCount);
+
+            // Same blended sequence MUST fail when StrictPassThrough is required.
+            SequenceSpec strictDj = djSpec;
+            strictDj.dejudderMode = DejudderExpectation::StrictPassThrough;
+            const SequenceCheckReport failStrict = SoakV3SequenceChecker::Verify(strictDj, djObs);
+            Assert::IsFalse(failStrict.passed);
+            Assert::IsTrue(failStrict.HasFault(SequenceFaultKind::MixedFrame));
+            Assert::AreEqual(2u, failStrict.mixedFaultCount);
+
+            // Blending an ANCHOR slot (slot 2) MUST fail even in AllowInterpolatedBlend mode.
+            std::vector<ObservedFrame> badAnchor = djObs;
+            badAnchor[2].decode = decBlend12;
+            const SequenceCheckReport failAnchor = SoakV3SequenceChecker::Verify(djSpec, badAnchor);
+            Assert::IsFalse(failAnchor.passed);
+            Assert::IsTrue(failAnchor.HasFault(SequenceFaultKind::MixedFrame));
+        }
+
+        // RED 1 — Frozen frame: [0, 1, 1, 1, 1, 1]
+        {
+            const uint32_t seq[6] = { 0u, 1u, 1u, 1u, 1u, 1u };
+            std::vector<ObservedFrame> obs;
+            for (uint32_t i = 0; i < 6u; ++i) {
+                obs.push_back(ObservedFrame{ decoded[seq[i]], static_cast<double>(i) * kFramePeriod });
+            }
+            const SequenceCheckReport rep = SoakV3SequenceChecker::Verify(strict6, obs);
+            Assert::IsFalse(rep.passed);
+            Assert::IsTrue(rep.HasFault(SequenceFaultKind::Frozen));
+            Assert::IsTrue(rep.frozenCount >= 1u);
+            Assert::IsTrue(rep.HasFault(SequenceFaultKind::DroppedFrame));
+        }
+
+        // RED 2 — Unexpected repeated frame: [0, 1, 2, 2, 3, 4]
+        {
+            const uint32_t seq[6] = { 0u, 1u, 2u, 2u, 3u, 4u };
+            std::vector<ObservedFrame> obs;
+            for (uint32_t i = 0; i < 6u; ++i) {
+                obs.push_back(ObservedFrame{ decoded[seq[i]], static_cast<double>(i) * kFramePeriod });
+            }
+            const SequenceCheckReport rep = SoakV3SequenceChecker::Verify(strict6, obs);
+            Assert::IsFalse(rep.passed);
+            Assert::IsTrue(rep.HasFault(SequenceFaultKind::UnexpectedRepeat));
+            Assert::AreEqual(1u, rep.unexpectedRepeatCount);
+            Assert::IsFalse(rep.HasFault(SequenceFaultKind::Frozen));
+        }
+
+        // RED 3 — Dropped frame: [0, 1, 2, 4, 5] (missing frame 3)
+        {
+            const uint32_t seq[5] = { 0u, 1u, 2u, 4u, 5u };
+            std::vector<ObservedFrame> obs;
+            for (uint32_t i = 0; i < 5u; ++i) {
+                obs.push_back(ObservedFrame{ decoded[seq[i]], static_cast<double>(i) * kFramePeriod });
+            }
+            const SequenceCheckReport rep = SoakV3SequenceChecker::Verify(strict6, obs);
+            Assert::IsFalse(rep.passed);
+            Assert::IsTrue(rep.HasFault(SequenceFaultKind::DroppedFrame));
+            Assert::AreEqual(1u, rep.droppedCount);
+        }
+
+        // RED 4 — Swapped frame order: [0, 1, 3, 2, 4, 5] (N+1 before N)
+        {
+            const uint32_t seq[6] = { 0u, 1u, 3u, 2u, 4u, 5u };
+            std::vector<ObservedFrame> obs;
+            for (uint32_t i = 0; i < 6u; ++i) {
+                obs.push_back(ObservedFrame{ decoded[seq[i]], static_cast<double>(i) * kFramePeriod });
+            }
+            const SequenceCheckReport rep = SoakV3SequenceChecker::Verify(strict6, obs);
+            Assert::IsFalse(rep.passed);
+            Assert::IsTrue(rep.HasFault(SequenceFaultKind::SwappedOrder));
+            Assert::AreEqual(1u, rep.swappedCount);
+            Assert::AreEqual(0u, rep.droppedCount);
+        }
+
+        // RED 5 — Late frame: frame 3 presented past nominal + maxLateSec
+        {
+            std::vector<ObservedFrame> obs;
+            for (uint32_t i = 0; i < 6u; ++i) {
+                const double extra = (i == 3u) ? (kMaxLateSec + 0.005) : 0.0;
+                obs.push_back(ObservedFrame{ decoded[i], static_cast<double>(i) * kFramePeriod + extra });
+            }
+            const SequenceCheckReport rep = SoakV3SequenceChecker::Verify(strict6, obs);
+            Assert::IsFalse(rep.passed);
+            Assert::IsTrue(rep.HasFault(SequenceFaultKind::LateFrame));
+            Assert::AreEqual(1u, rep.lateCount);
+        }
+
+        // RED 6 — Mixed frame (10%, 30%, 45% linear blends) in strict pass-through sequence
+        const double blendAlphas[] = { 0.10, 0.30, 0.45 };
+        for (double alpha : blendAlphas) {
+            auto mixed23 = BlendFramesLinear(frames[2], frames[3], alpha);
+            const DecodeOutcome decMixed = DecodeDualStampLuma(
+                mixed23.data(), kW, kW, kH, layout, CoordTransform{}, {}, lv.minContrastAbs);
+            Assert::AreEqual(static_cast<int>(DecodeStatus::Mixed), static_cast<int>(decMixed.status));
+
+            std::vector<ObservedFrame> obs;
+            for (uint32_t i = 0; i < 6u; ++i) {
+                obs.push_back(ObservedFrame{
+                    (i == 2u) ? decMixed : decoded[i],
+                    static_cast<double>(i) * kFramePeriod
+                });
+            }
+            const SequenceCheckReport rep = SoakV3SequenceChecker::Verify(strict6, obs);
+            Assert::IsFalse(rep.passed);
+            Assert::IsTrue(rep.HasFault(SequenceFaultKind::MixedFrame));
+            Assert::AreEqual(1u, rep.mixedFaultCount);
+        }
+
+        // RED 7 — Wrong-cadence and wrong-ID substitutions MUST FAIL:
+        // (a) Expected 3:2 pulldown [0,0,0,1,1] vs observed [0,1,2,3,4]
+        {
+            SequenceSpec pdSpec{};
+            pdSpec.maxLateSec = kMaxLateSec;
+            const uint32_t expIds[5] = { 0u, 0u, 0u, 1u, 1u };
+            const bool expReps[5] = { false, true, true, false, true };
+            std::vector<ObservedFrame> obs;
+            for (uint32_t i = 0; i < 5u; ++i) {
+                pdSpec.expectedFrames.push_back(ExpectedFrameSpec{
+                    expIds[i], static_cast<double>(i) * kFramePeriod, false, expReps[i]
+                });
+                obs.push_back(ObservedFrame{ decoded[i], static_cast<double>(i) * kFramePeriod });
+            }
+            const SequenceCheckReport rep = SoakV3SequenceChecker::Verify(pdSpec, obs);
+            Assert::IsFalse(rep.passed);
+            Assert::IsTrue(rep.HasFault(SequenceFaultKind::SwappedOrder));
+        }
+
+        // (b) Expected [0,1,1,2,3] vs observed [0,1,2,3,99] (unknown substituted tail ID)
+        {
+            auto frame99 = MakeNeutralFrame(kW, kH, lv.lowCode);
+            StampPayload p99{ 99u, 0u, 99u * 1500u, 0u, BarGeometryTag::Full16x9, 0u };
+            EncodeDualStampLuma(frame99.data(), kW, kW, kH,
+                                BitDepth::B10, RangeMode::Limited, layout, p99);
+            const DecodeOutcome dec99 = DecodeDualStampLuma(
+                frame99.data(), kW, kW, kH, layout, CoordTransform{}, {}, lv.minContrastAbs);
+            Assert::AreEqual(static_cast<int>(DecodeStatus::OkBothCopies), static_cast<int>(dec99.status));
+
+            SequenceSpec subSpec{};
+            subSpec.maxLateSec = kMaxLateSec;
+            const uint32_t expIds[5] = { 0u, 1u, 1u, 2u, 3u };
+            const bool expReps[5] = { false, false, true, false, false };
+            for (uint32_t i = 0; i < 5u; ++i) {
+                subSpec.expectedFrames.push_back(ExpectedFrameSpec{
+                    expIds[i], static_cast<double>(i) * kFramePeriod, false, expReps[i]
+                });
+            }
+            const std::vector<ObservedFrame> obs = {
+                ObservedFrame{ decoded[0], 0.0 * kFramePeriod },
+                ObservedFrame{ decoded[1], 1.0 * kFramePeriod },
+                ObservedFrame{ decoded[2], 2.0 * kFramePeriod },
+                ObservedFrame{ decoded[3], 3.0 * kFramePeriod },
+                ObservedFrame{ dec99,      4.0 * kFramePeriod }
+            };
+            const SequenceCheckReport rep = SoakV3SequenceChecker::Verify(subSpec, obs);
+            Assert::IsFalse(rep.passed);
+            Assert::IsTrue(rep.HasFault(SequenceFaultKind::SwappedOrder));
+        }
+
+        // (c) StrictPassThrough MUST ignore allowInterpolatedBlend on repeat slots
+        {
+            SequenceSpec strictBlendFlag{};
+            strictBlendFlag.maxLateSec = kMaxLateSec;
+            strictBlendFlag.dejudderMode = DejudderExpectation::StrictPassThrough;
+            strictBlendFlag.expectedFrames = {
+                ExpectedFrameSpec{ 0u, 0.0 * kFramePeriod, false, false },
+                ExpectedFrameSpec{ 0u, 1.0 * kFramePeriod, true,  false }, // allowInterpolatedBlend ignored in strict!
+                ExpectedFrameSpec{ 1u, 2.0 * kFramePeriod, false, false }
+            };
+            const std::vector<ObservedFrame> obs = {
+                ObservedFrame{ decoded[0], 0.0 * kFramePeriod },
+                ObservedFrame{ decoded[0], 1.0 * kFramePeriod },
+                ObservedFrame{ decoded[1], 2.0 * kFramePeriod }
+            };
+            const SequenceCheckReport rep = SoakV3SequenceChecker::Verify(strictBlendFlag, obs);
+            Assert::IsFalse(rep.passed);
+            Assert::IsTrue(rep.HasFault(SequenceFaultKind::UnexpectedRepeat));
+        }
+
+        // RED 8 — Backwards presentation timestamp (t[3] < t[2]) MUST FAIL with LateFrame
+        {
+            std::vector<ObservedFrame> obs;
+            for (uint32_t i = 0; i < 6u; ++i) {
+                const double t = (i == 3u) ? (1.5 * kFramePeriod) : (static_cast<double>(i) * kFramePeriod);
+                obs.push_back(ObservedFrame{ decoded[i], t });
+            }
+            const SequenceCheckReport rep = SoakV3SequenceChecker::Verify(strict6, obs);
+            Assert::IsFalse(rep.passed);
+            Assert::IsTrue(rep.HasFault(SequenceFaultKind::LateFrame));
+            Assert::IsTrue(rep.lateCount >= 1u);
+        }
+
+        // RED 9 — Decode failure (torn/unreadable frame inside sequence) MUST FAIL with DecodeFailure
+        {
+            auto blank = MakeNeutralFrame(kW, kH, lv.lowCode);
+            const DecodeOutcome decFail = DecodeDualStampLuma(
+                blank.data(), kW, kW, kH, layout, CoordTransform{}, {}, lv.minContrastAbs);
+            Assert::AreEqual(static_cast<int>(DecodeStatus::FaultBothUnreadable), static_cast<int>(decFail.status));
+
+            std::vector<ObservedFrame> obs;
+            for (uint32_t i = 0; i < 6u; ++i) {
+                obs.push_back(ObservedFrame{
+                    (i == 4u) ? decFail : decoded[i],
+                    static_cast<double>(i) * kFramePeriod
+                });
+            }
+            const SequenceCheckReport rep = SoakV3SequenceChecker::Verify(strict6, obs);
+            Assert::IsFalse(rep.passed);
+            Assert::IsTrue(rep.HasFault(SequenceFaultKind::DecodeFailure));
+            Assert::AreEqual(1u, rep.decodeFailureCount);
         }
     }
 };

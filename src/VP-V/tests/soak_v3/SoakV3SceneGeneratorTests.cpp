@@ -1,12 +1,20 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "CppUnitTest.h"
 #include "SoakV3SceneGenerator.h"
 #include "../support/HardwarePrerequisites.h"
+#include <VP-V/modules/input/capture/virtual/VirtualCaptureConfig.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -57,23 +65,25 @@ void UnpackR12Group(const uint8_t in36[36], bool bigEndian,
                     std::array<uint32_t, 8>& r,
                     std::array<uint32_t, 8>& g,
                     std::array<uint32_t, 8>& b) noexcept {
+    uint8_t le[36];
+    std::memcpy(le, in36, 36);
+    if (bigEndian) {
+        // S6: DeckLink R12B byte-swaps each of the nine 32-bit words relative to R12L.
+        for (size_t word = 0; word < 9u; ++word) {
+            uint8_t* w = le + word * 4u;
+            std::swap(w[0], w[3]);
+            std::swap(w[1], w[2]);
+        }
+    }
     size_t bitPos = 0;
     for (size_t i = 0; i < 8; ++i) {
         uint32_t chans[3] = { 0u, 0u, 0u };
         for (int c = 0; c < 3; ++c) {
             uint32_t v = 0u;
-            if (bigEndian) {
-                for (int bit = 11; bit >= 0; --bit) {
-                    const uint32_t bval = (in36[bitPos / 8] >> (7 - (bitPos % 8))) & 1u;
-                    v = (v << 1) | bval;
-                    ++bitPos;
-                }
-            } else {
-                for (int bit = 0; bit < 12; ++bit) {
-                    const uint32_t bval = (in36[bitPos / 8] >> (bitPos % 8)) & 1u;
-                    v |= (bval << bit);
-                    ++bitPos;
-                }
+            for (int bit = 0; bit < 12; ++bit) {
+                const uint32_t bval = (le[bitPos / 8] >> (bitPos % 8)) & 1u;
+                v |= (bval << bit);
+                ++bitPos;
             }
             chans[c] = v;
         }
@@ -82,6 +92,20 @@ void UnpackR12Group(const uint8_t in36[36], bool bigEndian,
         b[i] = chans[2];
     }
 }
+
+struct ScopedTempDir {
+    std::filesystem::path dir;
+    explicit ScopedTempDir(const std::string& leafName) {
+        std::error_code ec;
+        dir = std::filesystem::temp_directory_path(ec) / leafName;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+    }
+    ~ScopedTempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
 
 struct UnpackedCodeSummary {
     int bitDepth = 8;
@@ -532,11 +556,11 @@ public:
     // MF-2: Real pixel checks for cuts, flash, fade, dissolve, letterbox legal black bars,
     // scrolled credits, and repeated-cadence bit-exact frame pairs.
     TEST_METHOD(TransitionsBarsCreditsAndCadencePixels) {
-        // HardCut: palette flips from warm (R > B) to cool (B > R) at hardCutAtFrame.
+        // S3 HardCut: switches texture, spatial layout, palette, AND motion direction at hardCutAtFrame.
         {
             SceneConfig cfg{};
-            cfg.width = 128;
-            cfg.height = 72;
+            cfg.width = 160;
+            cfg.height = 90;
             cfg.format = PixelFormat::BGRA8;
             cfg.range = SignalRange::Full;
             cfg.primitive = ScenePrimitive::HardCut;
@@ -545,10 +569,47 @@ public:
             const auto f8 = gen.GenerateFrame(8);
             const auto f9 = gen.GenerateFrame(9);
             const auto f10 = gen.GenerateFrame(10);
-            Assert::AreEqual(static_cast<uint64_t>(0u), SumAbsByteDiff(f8, f9));
+            const auto f11 = gen.GenerateFrame(11);
+
+            // Distinct manifest motion vectors before vs after the cut.
+            Assert::IsTrue(f9.manifest.bgMotionDx > 0.0);
+            Assert::AreEqual(0.0, f9.manifest.bgMotionDy);
+            Assert::IsTrue(f11.manifest.bgMotionDx < 0.0);
+            Assert::IsTrue(f11.manifest.bgMotionDy > 0.0);
+            Assert::IsTrue(f9.manifest.bgMotionDx != f11.manifest.bgMotionDx);
+            Assert::IsTrue(f9.manifest.bgMotionDy != f11.manifest.bgMotionDy);
+
+            // Side A motion moves pixels between f8 and f9; Side B moves pixels differently between f10 and f11.
+            Assert::IsTrue(SumAbsByteDiff(f8, f9) > 1000u);
+            Assert::IsTrue(SumAbsByteDiff(f10, f11) > 1000u);
+
+            // Across the cut (f9 -> f10): large pixel jump, palette flip (warm -> cool), AND
+            // spatial layout shift (right-side region changes independently of uniform brightness).
             Assert::IsTrue(SumAbsByteDiff(f9, f10) > 10000u);
             Assert::IsTrue(ComputeBgraChannelMean(f9, 2u) > ComputeBgraChannelMean(f9, 0u));
             Assert::IsTrue(ComputeBgraChannelMean(f10, 0u) > ComputeBgraChannelMean(f10, 2u));
+
+            // Verify Side B interior texture shifts by (f11.bgMotionDx, f11.bgMotionDy), not Side A's vector.
+            double sumBAligned = 0.0;
+            double sumBAsSideA = 0.0;
+            uint64_t cntB = 0u;
+            for (int32_t y = 10; y < 44; ++y) {
+                const uint8_t* r11 = f11.data.data() + static_cast<size_t>(y) * f11.strideBytes;
+                for (int32_t x = 10; x < 84; ++x) {
+                    const double c = static_cast<double>(r11[static_cast<size_t>(x) * 4u + 1u]);
+                    const double pAligned = SampleBgraChannelBilinear(
+                        f10, static_cast<double>(x) - f11.manifest.bgMotionDx,
+                        static_cast<double>(y) - f11.manifest.bgMotionDy, 1u);
+                    const double pWrong = SampleBgraChannelBilinear(
+                        f10, static_cast<double>(x) - f9.manifest.bgMotionDx,
+                        static_cast<double>(y) - f9.manifest.bgMotionDy, 1u);
+                    sumBAligned += std::abs(c - pAligned);
+                    sumBAsSideA += std::abs(c - pWrong);
+                    ++cntB;
+                }
+            }
+            Assert::AreEqual(0.0, sumBAligned / static_cast<double>(cntB));
+            Assert::IsTrue((sumBAsSideA / static_cast<double>(cntB)) > 5.0);
         }
 
         // FlashThenCut: flash frames jump near white, followed by a cut to palette 1.
@@ -807,9 +868,386 @@ public:
         cfg.width = 128;
         cfg.height = 72;
         GeneratedFrame stubFrame{};
-        Assert::AreEqual(static_cast<int>(ClipLoadStatus::Ok),
-                         static_cast<int>(loader.LoadFrameStub(clips.front().fileName, 0, cfg, stubFrame)));
+        const ClipLoadStatus loadSt = loader.LoadFrameStub(clips.front().fileName, 0, cfg, stubFrame);
+        Assert::AreEqual(static_cast<int>(ClipLoadStatus::NotSupported), static_cast<int>(loadSt));
+        Assert::AreEqual(std::string("not supported"), std::string(ClipLoadStatusToString(loadSt)));
+        Assert::IsTrue(stubFrame.data.empty());
         Assert::IsFalse(stubFrame.manifest.fromRealClip);
         Assert::AreEqual(resolved, stubFrame.manifest.clipPath);
+    }
+
+    // S6: Verify R12B byte order directly against fixed expected bytes from DeckLink's layout
+    // (matching AnalysisLumaSource::ReadR12BPixel) — never a self-mirroring reader!
+    TEST_METHOD(R12BMatchesDeckLinkFixedBytes) {
+        SceneConfig cfg{};
+        cfg.width = 192; // divisible by 8 (24 groups/row) and by 6/7 bands cleanly
+        cfg.height = 72;
+        cfg.format = PixelFormat::R12B;
+        cfg.range = SignalRange::Full;
+        cfg.primitive = ScenePrimitive::TestPatchesBtbWtwColor;
+        cfg.embedStamp = false;
+
+        const GeneratedFrame f = SoakV3SceneGenerator(cfg).GenerateFrame(0);
+        Assert::IsFalse(f.hasInvalidFloat);
+
+        // Band 3 (y = 54..71): 6 equal-width primary bars of 32 px each (4 R12 groups per bar):
+        //   Bar 0 (x=0..31):   Pure Red   (R=0xFFF, G=0x000, B=0x000)
+        //   Bar 1 (x=32..63):  Pure Green (R=0x000, G=0xFFF, B=0x000)
+        //   Bar 2 (x=64..95):  Pure Blue  (R=0x000, G=0x000, B=0xFFF)
+        const uint8_t* band3Row = f.data.data() + static_cast<size_t>(60u) * f.strideBytes;
+
+        // Pure Red 8-px group (group 0, bytes 0..7):
+        //   Word 0 LE = {0xFF, 0x0F, 0x00, 0x00} -> R12B BE word 0 = {0x00, 0x00, 0x0F, 0xFF}
+        //   Word 1 LE = {0xF0, 0xFF, 0x00, 0x00} -> R12B BE word 1 = {0x00, 0x00, 0xFF, 0xF0}
+        const uint8_t expectedRed8[8] = { 0x00u, 0x00u, 0x0Fu, 0xFFu, 0x00u, 0x00u, 0xFFu, 0xF0u };
+        for (size_t i = 0; i < 8u; ++i) {
+            Assert::AreEqual(static_cast<uint32_t>(expectedRed8[i]),
+                             static_cast<uint32_t>(band3Row[i]));
+        }
+
+        // Pure Green 8-px group (x=32 -> group 4, byte offset 4*36 = 144):
+        //   Word 0 LE = {0x00, 0xF0, 0xFF, 0x00} -> R12B BE word 0 = {0x00, 0xFF, 0xF0, 0x00}
+        //   Word 1 LE = {0x00, 0x00, 0xFF, 0x0F} -> R12B BE word 1 = {0x0F, 0xFF, 0x00, 0x00}
+        const uint8_t* greenGroup = band3Row + 4u * 36u;
+        const uint8_t expectedGreen8[8] = { 0x00u, 0xFFu, 0xF0u, 0x00u, 0x0Fu, 0xFFu, 0x00u, 0x00u };
+        for (size_t i = 0; i < 8u; ++i) {
+            Assert::AreEqual(static_cast<uint32_t>(expectedGreen8[i]),
+                             static_cast<uint32_t>(greenGroup[i]));
+        }
+
+        // Pure Blue 8-px group (x=64 -> group 8, byte offset 8*36 = 288):
+        //   Word 0 LE = {0x00, 0x00, 0x00, 0xFF} -> R12B BE word 0 = {0xFF, 0x00, 0x00, 0x00}
+        //   Word 1 LE = {0x0F, 0x00, 0x00, 0xF0} -> R12B BE word 1 = {0xF0, 0x00, 0x00, 0x0F}
+        //   Word 2 LE = {0xFF, 0x00, 0x00, 0x00} -> R12B BE word 2 = {0x00, 0x00, 0x00, 0xFF}
+        const uint8_t* blueGroup = band3Row + 8u * 36u;
+        const uint8_t expectedBlue12[12] = {
+            0xFFu, 0x00u, 0x00u, 0x00u,
+            0xF0u, 0x00u, 0x00u, 0x0Fu,
+            0x00u, 0x00u, 0x00u, 0xFFu
+        };
+        for (size_t i = 0; i < 12u; ++i) {
+            Assert::AreEqual(static_cast<uint32_t>(expectedBlue12[i]),
+                             static_cast<uint32_t>(blueGroup[i]));
+        }
+
+        // Asymmetric non-palindromic code check — Band 2 (y = 40), Bar 1 (Yellow: R=0.75, G=0.75, B=0.0 -> 0xBFF):
+        // x=32..39 lies strictly inside Bar 1 (bar span for 7 bars on 192 px is 27.4..54.8 px).
+        //   Word 0 LE = {0xFF, 0xFB, 0xBF, 0x00} -> R12B BE word 0 = {0x00, 0xBF, 0xFB, 0xFF}
+        const uint8_t* yellowGroup = f.data.data() + static_cast<size_t>(40u) * f.strideBytes + 4u * 36u;
+        const uint8_t expectedYellow4[4] = { 0x00u, 0xBFu, 0xFBu, 0xFFu };
+        for (size_t i = 0; i < 4u; ++i) {
+            Assert::AreEqual(static_cast<uint32_t>(expectedYellow4[i]),
+                             static_cast<uint32_t>(yellowGroup[i]));
+        }
+
+        // Full 36-byte (9-word) DeckLink R12B vector across 8 DISTINCT pixels:
+        // Band 1 (y = 24), right-half linear ramp x = 128..135 (group 16, byte offset 16 * 36 = 576).
+        // Exact 12-bit Full-range RGB codes for x = 128..135 (w = 192, u = x / 191, v = (u - 0.5) / 0.5):
+        //   {0x572, 0x59C, 0x5C7, 0x5F2, 0x61D, 0x648, 0x673, 0x69E}.
+        // Expected 36 bytes independently verified against all 8 cases of AnalysisLumaSource::ReadR12BPixel:
+        const uint8_t* rampGroup = f.data.data() + static_cast<size_t>(24u) * f.strideBytes + 16u * 36u;
+        const uint8_t expectedRamp36[36] = {
+            0x72u, 0x57u, 0x25u, 0x72u, 0xC5u, 0x9Cu, 0x59u, 0xC5u,
+            0x5Cu, 0x75u, 0xC7u, 0x59u, 0xF2u, 0x5Fu, 0x25u, 0xC7u,
+            0xD6u, 0x1Du, 0x5Fu, 0x25u, 0x64u, 0x86u, 0x1Du, 0x61u,
+            0x73u, 0x64u, 0x86u, 0x48u, 0xE6u, 0x73u, 0x67u, 0x36u,
+            0x69u, 0xE6u, 0x9Eu, 0x69u
+        };
+        for (size_t i = 0; i < 36u; ++i) {
+            Assert::AreEqual(static_cast<uint32_t>(expectedRamp36[i]),
+                             static_cast<uint32_t>(rampGroup[i]));
+        }
+    }
+
+    // S7: Pre-packing dual SoakV3Stamp embedded inside SoakV3SceneGenerator survives packing
+    // across ALL 7 pixel formats (NV12/BGRA8/P010/P210/R210/R12B/R12L) and both Limited/Full ranges.
+    TEST_METHOD(PrePackingStampRoundTripsAllFormats) {
+        constexpr uint32_t kW = 640u;
+        constexpr uint32_t kH = 360u;
+        StampLayout layout{};
+        Assert::IsTrue(MakeStampLayout(kW, kH, layout));
+
+        const PixelFormat formats[] = {
+            PixelFormat::NV12, PixelFormat::BGRA8, PixelFormat::P010,
+            PixelFormat::P210, PixelFormat::R210, PixelFormat::R12B, PixelFormat::R12L
+        };
+        const SignalRange ranges[] = { SignalRange::Limited, SignalRange::Full };
+
+        for (PixelFormat fmt : formats) {
+            const BitDepth depth =
+                (fmt == PixelFormat::NV12 || fmt == PixelFormat::BGRA8) ? BitDepth::B8
+                : ((fmt == PixelFormat::R12B || fmt == PixelFormat::R12L) ? BitDepth::B12 : BitDepth::B10);
+            for (SignalRange rng : ranges) {
+                SceneConfig cfg{};
+                cfg.width = kW;
+                cfg.height = kH;
+                cfg.format = fmt;
+                cfg.range = rng;
+                cfg.primitive = ScenePrimitive::PanConstant;
+                cfg.embedStamp = true;
+
+                const GeneratedFrame frame = SoakV3SceneGenerator(cfg).GenerateFrame(17u);
+                Assert::IsTrue(frame.manifest.stampEmbedded);
+                Assert::AreEqual(17u, frame.manifest.stampPayload.frameIndex);
+
+                std::vector<uint16_t> luma;
+                Assert::IsTrue(SoakV3SceneGenerator::ExtractLumaPlaneForStampDecode(frame, luma));
+                const RangeMode rm = (rng == SignalRange::Full) ? RangeMode::Full : RangeMode::Limited;
+                const StampLevels lv = ComputeModerateLevels(depth, rm);
+
+                const DecodeOutcome dec = DecodeDualStampLuma(
+                    luma.data(), kW, kW, kH, layout, CoordTransform{}, {}, lv.minContrastAbs);
+                Assert::AreEqual(static_cast<int>(DecodeStatus::OkBothCopies), static_cast<int>(dec.status));
+                Assert::IsTrue(dec.resolved == frame.manifest.stampPayload);
+            }
+        }
+
+        // Negative control: disabling embedStamp produces a frame whose stamp MUST NOT decode.
+        SceneConfig unstampedCfg{};
+        unstampedCfg.width = kW;
+        unstampedCfg.height = kH;
+        unstampedCfg.format = PixelFormat::P010;
+        unstampedCfg.range = SignalRange::Limited;
+        unstampedCfg.embedStamp = false;
+        const GeneratedFrame unstamped = SoakV3SceneGenerator(unstampedCfg).GenerateFrame(17u);
+        Assert::IsFalse(unstamped.manifest.stampEmbedded);
+        std::vector<uint16_t> unstampedLuma;
+        Assert::IsTrue(SoakV3SceneGenerator::ExtractLumaPlaneForStampDecode(unstamped, unstampedLuma));
+        const StampLevels lv10 = ComputeModerateLevels(BitDepth::B10, RangeMode::Limited);
+        const DecodeOutcome noDec = DecodeDualStampLuma(
+            unstampedLuma.data(), kW, kW, kH, layout, CoordTransform{}, {}, lv10.minContrastAbs);
+        Assert::IsFalse(noDec.IsCleanValid());
+    }
+
+    // M5: WritePreparedSequence emits a VPVSEQ01 container (72-byte header + N*64-byte frame table
+    // + raw packed payloads) + VirtualCaptureConfig-compatible manifest.json that validates
+    // byte-for-byte with VirtualCapture::ValidateVirtualSequenceHeader / ResolveAndValidateSequenceConfig
+    // and round-trips every packed frame through DecodeDualStampLuma + SoakV3SequenceChecker.
+    TEST_METHOD(PreparedSequenceBinaryAndManifestRoundTrip) {
+        static_assert(sizeof(PreparedSequenceHeader) == sizeof(VirtualCapture::VirtualSequenceFileHeader),
+                      "PreparedSequenceHeader size must match VirtualSequenceFileHeader");
+        static_assert(sizeof(PreparedSequenceFrameRecord) == sizeof(VirtualCapture::VirtualSequenceFrameRecord),
+                      "PreparedSequenceFrameRecord size must match VirtualSequenceFrameRecord");
+
+        ScopedTempDir tmp("vpv_soak_v3_seq_roundtrip_test");
+        const std::string binPath = (tmp.dir / "sequence.vpvseq").string();
+        const std::string jsonPath = (tmp.dir / "manifest.json").string();
+
+        SceneConfig cfg{};
+        cfg.width = 640u;
+        cfg.height = 360u;
+        cfg.format = PixelFormat::P010;
+        cfg.range = SignalRange::Limited;
+        cfg.cadenceMode = CadenceMode::Fps60;
+        cfg.primitive = ScenePrimitive::PanConstant;
+        cfg.embedStamp = true;
+
+        constexpr uint32_t kFrameCount = 5u;
+        SoakV3SceneGenerator gen(cfg);
+        Assert::IsTrue(gen.WritePreparedSequence(binPath, jsonPath, kFrameCount, true));
+
+        PreparedSequenceHeader hdr{};
+        Assert::IsTrue(SoakV3SceneGenerator::ReadPreparedSequenceHeader(binPath, hdr));
+        Assert::AreEqual(0, std::memcmp(hdr.magic, "VPVSEQ01", 8u));
+        Assert::AreEqual(1u, hdr.version);
+        Assert::AreEqual(72u, hdr.headerSize);
+        Assert::AreEqual(64u, hdr.frameRecordSize);
+        Assert::AreEqual(static_cast<uint32_t>(PreparedSequenceHeader::kFlagLoopHint), hdr.flags);
+        Assert::AreEqual(static_cast<uint64_t>(kFrameCount), hdr.frameCount);
+        Assert::AreEqual(static_cast<uint64_t>(72u), hdr.frameTableOffset);
+        Assert::AreEqual(static_cast<uint64_t>(72u + kFrameCount * 64u), hdr.payloadOffset);
+        Assert::AreEqual(cfg.width, hdr.defaultWidth);
+        Assert::AreEqual(cfg.height, hdr.defaultHeight);
+        Assert::AreEqual(static_cast<uint32_t>(VirtualCapture::VirtualPixelFormat::P010), hdr.defaultFormat);
+        Assert::AreEqual(60u, hdr.defaultFpsNum);
+        Assert::AreEqual(1u, hdr.defaultFpsDen);
+
+        uint32_t expStride = 0u, expUvStride = 0u;
+        const size_t frameBytes = SoakV3SceneGenerator::ComputeBufferSizeBytes(
+            cfg.format, cfg.width, cfg.height, expStride, expUvStride);
+        Assert::AreEqual(expStride, hdr.defaultStride);
+
+        const uint64_t expectedFileBytes =
+            hdr.payloadOffset + static_cast<uint64_t>(kFrameCount) * static_cast<uint64_t>(frameBytes);
+        Assert::AreEqual(expectedFileBytes, static_cast<uint64_t>(std::filesystem::file_size(binPath)));
+
+        // Cross-check byte-for-byte with the real prod feeder validator in VirtualCaptureConfig.h.
+        VirtualCapture::VirtualSequenceFileHeader prodHdr{};
+        uint64_t prodFileSize = 0u;
+        std::string prodDiag;
+        const std::wstring wideBinPath = (tmp.dir / "sequence.vpvseq").wstring();
+        const std::wstring wideJsonPath = (tmp.dir / "manifest.json").wstring();
+        Assert::IsTrue(VirtualCapture::ValidateVirtualSequenceHeader(
+            wideBinPath, prodHdr, prodFileSize, &prodDiag));
+        Assert::AreEqual(expectedFileBytes, prodFileSize);
+        Assert::AreEqual(static_cast<uint64_t>(kFrameCount), prodHdr.frameCount);
+
+        VirtualCapture::VirtualCaptureConfig prodCfg{};
+        prodCfg.manifestFile = wideJsonPath;
+        Assert::IsTrue(VirtualCapture::ResolveAndValidateSequenceConfig(
+            prodCfg, tmp.dir.wstring(), false, &prodDiag));
+        Assert::AreEqual(cfg.width, prodCfg.width);
+        Assert::AreEqual(cfg.height, prodCfg.height);
+        Assert::AreEqual(60u, prodCfg.fps.numerator);
+        Assert::AreEqual(1u, prodCfg.fps.denominator);
+        Assert::AreEqual(static_cast<uint32_t>(VirtualCapture::VirtualPixelFormat::P010),
+                         static_cast<uint32_t>(prodCfg.pixelFormat));
+        Assert::IsTrue(VirtualCapture::IsValidVirtualCaptureConfig(prodCfg));
+
+        // Verify all 64-byte frame records and decode every packed frame's dual stamp.
+        std::vector<PreparedSequenceFrameRecord> records;
+        Assert::IsTrue(SoakV3SceneGenerator::ReadPreparedSequenceFrameRecords(binPath, records));
+        Assert::AreEqual(static_cast<size_t>(kFrameCount), records.size());
+
+        std::ifstream binIn(binPath, std::ios::binary);
+        Assert::IsTrue(binIn.is_open());
+
+        StampLayout layout{};
+        Assert::IsTrue(MakeStampLayout(cfg.width, cfg.height, layout));
+        const StampLevels lv = ComputeModerateLevels(BitDepth::B10, RangeMode::Limited);
+        SequenceSpec spec{};
+        spec.maxLateSec = 0.5 / 60.0;
+        std::vector<ObservedFrame> observed;
+
+        for (uint32_t i = 0; i < kFrameCount; ++i) {
+            const PreparedSequenceFrameRecord& rec = records[i];
+            Assert::AreEqual(hdr.payloadOffset + static_cast<uint64_t>(i) * frameBytes, rec.payloadOffset);
+            Assert::AreEqual(static_cast<uint64_t>(frameBytes), rec.payloadBytes);
+            Assert::AreEqual(static_cast<uint64_t>(i), rec.sourceFrameId);
+            Assert::AreEqual(cfg.width, rec.width);
+            Assert::AreEqual(cfg.height, rec.height);
+            Assert::AreEqual(expStride, rec.strideBytes);
+            Assert::AreEqual(static_cast<uint32_t>(VirtualCapture::VirtualPixelFormat::P010), rec.pixelFormat);
+            Assert::AreEqual(60u, rec.fpsNum);
+            Assert::AreEqual(1u, rec.fpsDen);
+            Assert::AreEqual(1u, rec.eotf);       // SDR
+            Assert::AreEqual(4u, rec.colorSpace); // REC_709
+
+            GeneratedFrame loaded{};
+            loaded.format = cfg.format;
+            loaded.width = rec.width;
+            loaded.height = rec.height;
+            loaded.strideBytes = rec.strideBytes;
+            loaded.uvStrideBytes = expUvStride;
+            loaded.data.resize(static_cast<size_t>(rec.payloadBytes));
+            binIn.seekg(static_cast<std::streamoff>(rec.payloadOffset));
+            binIn.read(reinterpret_cast<char*>(loaded.data.data()), static_cast<std::streamsize>(rec.payloadBytes));
+            Assert::AreEqual(static_cast<std::streamsize>(rec.payloadBytes), binIn.gcount());
+
+            std::vector<uint16_t> luma;
+            Assert::IsTrue(SoakV3SceneGenerator::ExtractLumaPlaneForStampDecode(loaded, luma));
+            const DecodeOutcome dec = DecodeDualStampLuma(
+                luma.data(), cfg.width, cfg.width, cfg.height, layout, CoordTransform{}, {}, lv.minContrastAbs);
+            Assert::AreEqual(static_cast<int>(DecodeStatus::OkBothCopies), static_cast<int>(dec.status));
+            Assert::AreEqual(i, dec.resolved.frameIndex);
+
+            const double t = static_cast<double>(i) / 60.0;
+            spec.expectedFrames.push_back(ExpectedFrameSpec{ i, t, false, false });
+            observed.push_back(ObservedFrame{ dec, t });
+        }
+
+        const SequenceCheckReport rep = SoakV3SequenceChecker::Verify(spec, observed);
+        Assert::IsTrue(rep.passed);
+        Assert::AreEqual(kFrameCount, rep.cleanDecodedCount);
+
+        // Verify JSON manifest contents.
+        std::ifstream jsonIn(jsonPath, std::ios::binary);
+        Assert::IsTrue(jsonIn.is_open());
+        std::ostringstream oss;
+        oss << jsonIn.rdbuf();
+        const std::string jsonText = oss.str();
+        Assert::IsTrue(jsonText.find("\"magic\": \"VPVSEQ01\"") != std::string::npos);
+        Assert::IsTrue(jsonText.find("\"frame_count\": 5") != std::string::npos);
+        Assert::IsTrue(jsonText.find("\"stamp_embedded\": true") != std::string::npos);
+        Assert::IsTrue(jsonText.find("\"stamp_frame_index\": 4") != std::string::npos);
+    }
+
+    // S4: Repeated frames in Pulldown3_2 and P24In30 MUST declare exact zero motion in manifest
+    // (bg, fg, and all motionRegions), while non-repeated frames retain real motion.
+    TEST_METHOD(RepeatedCadenceFramesDeclareZeroMotion) {
+        const CadenceMode modes[] = { CadenceMode::Pulldown3_2, CadenceMode::P24In30 };
+        const ScenePrimitive primitives[] = {
+            ScenePrimitive::PanConstant,
+            ScenePrimitive::PanSinusoidalJerk,
+            ScenePrimitive::MovingObjectOverMovingBg,
+            ScenePrimitive::ParallaxTwoDepthWithPerson,
+            ScenePrimitive::HardCut
+        };
+
+        for (CadenceMode mode : modes) {
+            for (ScenePrimitive prim : primitives) {
+                SceneConfig cfg{};
+                cfg.width = 160u;
+                cfg.height = 90u;
+                cfg.cadenceMode = mode;
+                cfg.primitive = prim;
+                cfg.hardCutAtFrame = 20u;
+                SoakV3SceneGenerator gen(cfg);
+
+                uint32_t repeatedChecked = 0u;
+                uint32_t movingChecked = 0u;
+                for (uint64_t f = 0; f < 10u; ++f) {
+                    const SoakV3SceneManifest m = gen.BuildManifest(f);
+                    if (m.isRepeatedFrame) {
+                        ++repeatedChecked;
+                        Assert::AreEqual(0.0, m.bgMotionDx);
+                        Assert::AreEqual(0.0, m.bgMotionDy);
+                        Assert::AreEqual(0.0, m.fgMotionDx);
+                        Assert::AreEqual(0.0, m.fgMotionDy);
+                        for (size_t r = 0; r < m.motionRegions.size(); ++r) {
+                            Assert::AreEqual(0.0, m.motionRegions[r].dx);
+                            Assert::AreEqual(0.0, m.motionRegions[r].dy);
+                        }
+                    } else if (f > 0u) {
+                        ++movingChecked;
+                        bool anyNonZero = (m.bgMotionDx != 0.0 || m.bgMotionDy != 0.0 ||
+                                           m.fgMotionDx != 0.0 || m.fgMotionDy != 0.0);
+                        for (size_t r = 0; r < m.motionRegions.size(); ++r) {
+                            if (m.motionRegions[r].dx != 0.0 || m.motionRegions[r].dy != 0.0) {
+                                anyNonZero = true;
+                            }
+                        }
+                        Assert::IsTrue(anyNonZero);
+                    }
+                }
+                Assert::IsTrue(repeatedChecked >= 2u);
+                Assert::IsTrue(movingChecked >= 2u);
+            }
+        }
+    }
+
+    // S12: LocalClipLoader scans subdirectories recursively and LoadFrameStub returns
+    // ClipLoadStatus::NotSupported ("not supported") rather than fake Ok synthetic pixels.
+    TEST_METHOD(LocalClipLoaderReturnsNotSupportedForExistingFile) {
+        ScopedTempDir tmp("vpv_soak_v3_clip_loader_test");
+        const std::filesystem::path nestedDir = tmp.dir / "hdr10_clips";
+        std::error_code ec;
+        std::filesystem::create_directories(nestedDir, ec);
+        const std::filesystem::path clipFile = nestedDir / "sample.mkv";
+        {
+            std::ofstream out(clipFile, std::ios::binary);
+            out << "dummy_clip_bytes";
+        }
+
+        LocalClipLoader loader(tmp.dir.string());
+        std::vector<ClipInfo> clips;
+        Assert::AreEqual(static_cast<int>(ClipLoadStatus::Ok),
+                         static_cast<int>(loader.ListClips(clips)));
+        Assert::AreEqual(static_cast<size_t>(1u), clips.size());
+
+        std::string resolved;
+        Assert::AreEqual(static_cast<int>(ClipLoadStatus::Ok),
+                         static_cast<int>(loader.ResolveClipPath(clips[0].fileName, resolved)));
+
+        SceneConfig cfg{};
+        cfg.width = 128u;
+        cfg.height = 72u;
+        GeneratedFrame frame{};
+        const ClipLoadStatus loadSt = loader.LoadFrameStub(clips[0].fileName, 0u, cfg, frame);
+        Assert::AreEqual(static_cast<int>(ClipLoadStatus::NotSupported), static_cast<int>(loadSt));
+        Assert::AreEqual(std::string("not supported"), std::string(ClipLoadStatusToString(loadSt)));
+        Assert::IsTrue(frame.data.empty());
+        Assert::IsFalse(frame.manifest.fromRealClip);
+        Assert::AreEqual(resolved, frame.manifest.clipPath);
     }
 };
