@@ -278,6 +278,8 @@ struct VpvHostAccess
 
 	// ---- S2: RenderLoop lookahead, dequeue, output planning & queue target ----
 	static void CollectPreviewAhead(LibplaceboVideoRenderer& r);
+	static void CollectPreviewAheadForArrival(LibplaceboVideoRenderer& r);
+	static void CollectPreviewAheadImpl(LibplaceboVideoRenderer& r, bool recordQueueHistogram);
 	static void RunPreviewAheadWalks(LibplaceboVideoRenderer& r);
 
 	static void OnFrameDequeued(LibplaceboVideoRenderer& r, const void* statePtr, const VideoFrame& frame, uint64_t sourceSequence, uint64_t frameGeneration);

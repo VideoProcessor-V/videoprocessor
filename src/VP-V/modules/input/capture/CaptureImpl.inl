@@ -590,6 +590,13 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 				return;
 			}
 		}
+		// Owner 2026-12-25 (F34 point 5): grow open EarlyUpload pool slots when a longer delay budget raises
+		// earlyUploadQueueTarget (lock-safe resize bounded by EarlyUpload::CapBytes memory budget).
+		const int wantSlots = VpQueueRules::EarlyUploadSlots(
+			self.earlyUploadQueueTarget.load(std::memory_order_acquire),
+			self.lowLatencyQueueActive.load(std::memory_order_acquire));
+		if (wantSlots > self.earlyUpload->SlotCount())
+			(void)self.earlyUpload->EnsureSlotCount(wantSlots, frameBytes);
 		VpvSyncEarlyUploadVram(self);
 		return;
 	}

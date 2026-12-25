@@ -1218,6 +1218,17 @@ void VpvHostAccess::OnConvertedPublished(
 // VPV-GATED
 void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 {
+	CollectPreviewAheadImpl(r, true);
+}
+
+// VPV-GATED (F34 point 4 arrival walk: skips queuedAheadCounts histogram increment)
+void VpvHostAccess::CollectPreviewAheadForArrival(LibplaceboVideoRenderer& r)
+{
+	CollectPreviewAheadImpl(r, false);
+}
+
+void VpvHostAccess::CollectPreviewAheadImpl(LibplaceboVideoRenderer& r, bool recordQueueHistogram)
+{
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
 		return;
@@ -1256,12 +1267,18 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 	}
 	const size_t target = ResolveSteadyQueueTarget(
 		&r, billTarget, r.m_frameQueueDesiredDepth, r.m_frameQueueMaxSize);
+	// Owner 2026-12-25 (F34 point 4): When the delay hold is active, target IS the whole look-ahead hold
+	// frames remaining after dequeue (never target - 1); non-hold frame-count/low-latency paths keep target - 1.
+	const bool holdActive = rs.CurrentQueueHold().active;
 	s->queueAheadCapacity.store(
-		static_cast<int>(target > 1 ? target - 1 : 0),
+		static_cast<int>(VpQueueRules::QueueAheadCapacityForTarget(target, holdActive, r.m_frameQueueMaxSize)),
 		std::memory_order_release);
-	s->queuedAheadCounts[(std::min)(futureCount, size_t{ 9 })].fetch_add(
-		1,
-		std::memory_order_relaxed);
+	if (recordQueueHistogram)
+	{
+		s->queuedAheadCounts[(std::min)(futureCount, size_t{ 9 })].fetch_add(
+			1,
+			std::memory_order_relaxed);
+	}
 	const bool frameAnalysisEnabled = !s->pipelineSlots.OriginalPathway() && s->frameAnalysis.Enabled();
 	const VpvQueuedFrameMeta emptyMeta;
 	uint64_t nextBackfilledBypassedSeq = s->lastBackfilledBypassedAnalysisSeq;

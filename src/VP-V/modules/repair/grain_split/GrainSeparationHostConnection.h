@@ -92,7 +92,14 @@ namespace Vpv
 				int motionEpoch,
 				bool motionEngineOn,
 				bool confirmedFade,
-				bool wantPixelOutputs) const
+				bool wantPixelOutputs,
+				double delayBudgetMs = 0.0,
+				double displayHz = 0.0,
+				double signalHz = 0.0,
+				int swapchainFrames = DelayBudget::kSwapchainFrames,
+				double uploadMs = 0.0,
+				double motionMs = 0.0,
+				double fixedCostsMsOverride = -1.0) const
 			{
 				const bool wasFading = prevConfirmedFade_.exchange(confirmedFade, std::memory_order_acq_rel);
 				GrainSplit::LevelGpu::TemporalFrameOffer offer;
@@ -101,6 +108,13 @@ namespace Vpv
 				offer.sourcePeriodMs = sourceRateHz > 0.0 ? (1000.0 / sourceRateHz) : 0.0;
 				offer.queueAhead = queueAhead;
 				offer.lowLatency = lowLatency;
+				offer.delayBudgetMs = delayBudgetMs;
+				offer.displayHz = displayHz;
+				offer.signalHz = signalHz;
+				offer.swapchainFrames = swapchainFrames;
+				offer.uploadMs = uploadMs;
+				offer.motionMs = motionMs;
+				offer.fixedCostsMsOverride = fixedCostsMsOverride;
 				if (discontinuity)
 					offer.reset = GrainLevel::Reset::MotionEpoch;
 				else if (confirmedCut)
@@ -164,7 +178,14 @@ namespace Vpv
 				float flowVectorScale = 1.0f,
 				bool invertForwardFlow = false,
 				bool confirmedFade = false,
-				bool wantPixelOutputs = false)
+				bool wantPixelOutputs = false,
+				double delayBudgetMs = 0.0,
+				double displayHz = 0.0,
+				double signalHz = 0.0,
+				int swapchainFrames = DelayBudget::kSwapchainFrames,
+				double uploadMs = 0.0,
+				double motionMs = 0.0,
+				double fixedCostsMsOverride = -1.0)
 			{
 				if (mode_.load(std::memory_order_acquire) == GrainLevel::GrainSeparationMode::Off)
 					return;
@@ -173,7 +194,8 @@ namespace Vpv
 					return;
 				GrainSplit::LevelGpu::TemporalFrameOffer offer = BuildFrameOfferBase(
 					sourceRateHz, nowMs, queueAhead, lowLatency, discontinuity, confirmedCut,
-					motionEpoch, motionEngineOn, confirmedFade, wantPixelOutputs);
+					motionEpoch, motionEngineOn, confirmedFade, wantPixelOutputs,
+					delayBudgetMs, displayHz, signalHz, swapchainFrames, uploadMs, motionMs, fixedCostsMsOverride);
 				offer.pairTrusted = (prevBackwardFlowTex != nullptr) && pairTrusted;
 				if (prevBackwardFlowTex != nullptr)
 				{
@@ -205,7 +227,14 @@ namespace Vpv
 				bool pairTrusted,
 				VpComposed::Plane&& prevBackwardPlane,
 				bool confirmedFade = false,
-				bool wantPixelOutputs = false)
+				bool wantPixelOutputs = false,
+				double delayBudgetMs = 0.0,
+				double displayHz = 0.0,
+				double signalHz = 0.0,
+				int swapchainFrames = DelayBudget::kSwapchainFrames,
+				double uploadMs = 0.0,
+				double motionMs = 0.0,
+				double fixedCostsMsOverride = -1.0)
 			{
 				if (mode_.load(std::memory_order_acquire) == GrainLevel::GrainSeparationMode::Off)
 					return;
@@ -214,7 +243,8 @@ namespace Vpv
 					return;
 				GrainSplit::LevelGpu::TemporalFrameOffer offer = BuildFrameOfferBase(
 					sourceRateHz, nowMs, queueAhead, lowLatency, discontinuity, confirmedCut,
-					motionEpoch, motionEngineOn, confirmedFade, wantPixelOutputs);
+					motionEpoch, motionEngineOn, confirmedFade, wantPixelOutputs,
+					delayBudgetMs, displayHz, signalHz, swapchainFrames, uploadMs, motionMs, fixedCostsMsOverride);
 				const size_t n = (prevBackwardPlane.w > 0 && prevBackwardPlane.h > 0)
 					? static_cast<size_t>(prevBackwardPlane.w) * static_cast<size_t>(prevBackwardPlane.h)
 					: 0u;

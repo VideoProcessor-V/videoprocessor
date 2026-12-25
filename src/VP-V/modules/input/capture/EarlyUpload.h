@@ -53,6 +53,23 @@ public:
 	void Close();
 	void LogClosedAndClose(uint64_t used, uint64_t fallback, uint64_t late, uint64_t waited);
 	bool IsOpen() const { return ready.load(std::memory_order_acquire); }
+	// Owner 2026-12-25 (F34 point 5): pure target-slot computation bounded by CapBytes(), plus lock-safe dynamic growth.
+	static int ComputeTargetSlots(int currentSlots, int desiredSlots, size_t frameBytes, size_t capBytesLimit)
+	{
+		const int cur = currentSlots > 0 ? currentSlots : 0;
+		if (desiredSlots <= cur)
+			return cur;
+		int bounded = desiredSlots;
+		if (frameBytes > 0)
+		{
+			const size_t byCap = capBytesLimit / frameBytes;
+			if (byCap < static_cast<size_t>(bounded))
+				bounded = static_cast<int>(byCap);
+		}
+		return bounded > cur ? bounded : cur;
+	}
+	int SlotCount() const;
+	int EnsureSlotCount(int desiredSlots, size_t frameBytes);
 
 	// Session-latched emergency VRAM shutdown valve: trips when live DXGI usage reaches >= 95%
 	// while EarlyUpload holds shared textures, releasing all pool textures and the upload device
@@ -116,7 +133,7 @@ public:
 		uint64_t capDeferred = 0;   // bug hunt 38 M3: a new texture refused because live bytes + the frame exceed the cap
 		uint64_t noFreeReader = 0;  // refs/105 5a: at each no-free-slot, slots free for the render side but held by the reader
 		uint64_t readerDetachTimeouts = 0;   // DetachReader's bounded wait ran out (the reader's GPU work had not completed)
-		double copyCpuMsTotal = 0.0, copyCpuMsMax = 0.0; };
+		double copyCpuMsTotal = 0.0, copyCpuMsMax = 0.0, copyCpuMsEma = 0.0; };
 	Stats GetStats() const;
 	std::string LastError() const;
 	size_t CapBytes() const { return budgetCap; }   // the pool's byte cap after the memory budget

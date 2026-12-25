@@ -162,6 +162,28 @@ size_t EarlyUpload::AllocatedBytes() const
 	return total;
 }
 
+int EarlyUpload::SlotCount() const
+{
+	std::lock_guard<std::mutex> guard(lock);
+	return static_cast<int>(entries.size());
+}
+
+int EarlyUpload::EnsureSlotCount(int desiredSlots, size_t frameBytes)
+{
+	if (!ready.load(std::memory_order_acquire))
+		return 0;
+	// Lock order matches Open/Close/Upload (lifecycle THEN lock) so no Upload holds an Entry& across resize.
+	std::lock_guard<std::mutex> life(lifecycle);
+	if (!ready.load(std::memory_order_acquire))
+		return 0;
+	std::lock_guard<std::mutex> guard(lock);
+	const int cur = static_cast<int>(entries.size());
+	const int target = ComputeTargetSlots(cur, desiredSlots, frameBytes, capBytes);
+	if (target > cur)
+		entries.resize(static_cast<size_t>(target));
+	return static_cast<int>(entries.size());
+}
+
 namespace
 {
 	std::mutex& EarlyUploadVramSyncMu()
@@ -447,6 +469,9 @@ EarlyUpload::SlotHandle EarlyUpload::Upload(const void* data, size_t rowBytes, i
 		stats.copyCpuMsTotal += copyMs;
 		if (copyMs > stats.copyCpuMsMax)
 			stats.copyCpuMsMax = copyMs;
+		stats.copyCpuMsEma = (stats.uploads == 1u || !(stats.copyCpuMsEma > 0.0))
+			? copyMs
+			: (0.875 * stats.copyCpuMsEma + 0.125 * copyMs);
 	}
 	std::shared_ptr<Control> c = control;
 	Slot* raw = new Slot{ this, poolId.load(std::memory_order_acquire), index, value };

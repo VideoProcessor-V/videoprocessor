@@ -2198,12 +2198,26 @@ void VpvHostAccess::OnQueueFramePolicyUpdated(LibplaceboVideoRenderer& r)
 	if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get()))
 	{
 		size_t desiredDepth = 0;
+		size_t maxSize = 0;
 		{
 			std::lock_guard<std::mutex> lock(r.m_queueMutex);
 			desiredDepth = r.m_frameQueueDesiredDepth;
+			maxSize = r.m_frameQueueMaxSize;
+		}
+		size_t effectiveTarget = desiredDepth;
+		if (RendererState* rs = VpvHostStore::FindRenderer(&r))
+		{
+			const RendererState::QueueHold hold = rs->CurrentQueueHold();
+			if (hold.active && hold.targetFrames > 0)
+			{
+				const size_t holdWant = (std::min)(
+					maxSize > 0 ? maxSize : (hold.targetFrames + 1),
+					hold.targetFrames + 1);
+				effectiveTarget = (std::max)(effectiveTarget, holdWant);
+			}
 		}
 		s->earlyUploadQueueTarget.store(
-			desiredDepth,
+			effectiveTarget,
 			std::memory_order_release);
 	}
 }
@@ -2213,12 +2227,26 @@ void VpvHostAccess::OnFrameQueueMaxSizeUpdated(LibplaceboVideoRenderer& r)
 	if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get()))
 	{
 		size_t desiredDepth = 0;
+		size_t maxSize = 0;
 		{
 			std::lock_guard<std::mutex> lock(r.m_queueMutex);
 			desiredDepth = r.m_frameQueueDesiredDepth;
+			maxSize = r.m_frameQueueMaxSize;
+		}
+		size_t effectiveTarget = desiredDepth;
+		if (RendererState* rs = VpvHostStore::FindRenderer(&r))
+		{
+			const RendererState::QueueHold hold = rs->CurrentQueueHold();
+			if (hold.active && hold.targetFrames > 0)
+			{
+				const size_t holdWant = (std::min)(
+					maxSize > 0 ? maxSize : (hold.targetFrames + 1),
+					hold.targetFrames + 1);
+				effectiveTarget = (std::max)(effectiveTarget, holdWant);
+			}
 		}
 		s->earlyUploadQueueTarget.store(
-			desiredDepth,
+			effectiveTarget,
 			std::memory_order_release);
 	}
 	if (RendererState* rs = VpvHostStore::FindRenderer(&r))

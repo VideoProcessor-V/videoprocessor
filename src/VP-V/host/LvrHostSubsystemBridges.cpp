@@ -645,6 +645,47 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 	const bool lowLatency = EffectiveLowLatency();
 	const int motionEpoch = static_cast<int>(motionValidity.Epoch());
 	const bool engineOn = MotionVectorsRun();
+	// Owner 2026-12-25 (F34 points 1-3, 5): pass live delay budget, exact QueueHold fixed costs
+	// (including render-ahead and locked-pulldown cadence lead), display/signal rates, and EMA upload + motion times.
+	double delayBudgetMs = 0.0;
+	double fixedCostsMsOverride = -1.0;
+	double signalHz = 0.0;
+	if (ownerRenderer)
+	{
+		if (RendererState* rs = VpvHostStore::FindRenderer(ownerRenderer))
+		{
+			const RendererState::QueueHold hold = rs->CurrentQueueHold();
+			if (hold.active)
+			{
+				delayBudgetMs = hold.fixedMs + hold.holdMs;
+				fixedCostsMsOverride = hold.fixedMs;
+				if (hold.transferMs > 0.0)
+					signalHz = 1000.0 / hold.transferMs;
+			}
+		}
+	}
+	const double displayHz = TimelineDisplayHz();
+	const int swapchainFrames = delaySwapchainFrames.load(std::memory_order_acquire);
+	double uploadMs = 0.0;
+	if (earlyUpload)
+	{
+		// Recent EMA of EarlyUpload CPU-copy + signal time (falls back to cumulative mean if EMA unpopulated).
+		const EarlyUpload::Stats eu = earlyUpload->GetStats();
+		if (std::isfinite(eu.copyCpuMsEma) && eu.copyCpuMsEma > 0.0)
+			uploadMs = eu.copyCpuMsEma;
+		else if (eu.uploads > 0u && std::isfinite(eu.copyCpuMsTotal) && eu.copyCpuMsTotal > 0.0)
+			uploadMs = eu.copyCpuMsTotal / static_cast<double>(eu.uploads);
+	}
+	double motionMs = 0.0;
+	if (const auto prod = std::atomic_load(&vectorEngine.motionProducer))
+	{
+		// Prefer smoothed pair service EMA (Slice 16 D1), falling back to lastPairMs only before EMA populates.
+		const auto ps = prod->GetStats();
+		if (std::isfinite(ps.serviceEmaMs) && ps.serviceEmaMs > 0.0)
+			motionMs = ps.serviceEmaMs;
+		else if (std::isfinite(ps.lastPairMs) && ps.lastPairMs > 0.0)
+			motionMs = ps.lastPairMs;
+	}
 
 	if (engineOn && !discontinuity && !confirmedCut && !confirmedFade && sourceSequence >= 2u)
 	{
@@ -713,7 +754,14 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 						true,
 						std::move(plane),
 						confirmedFade,
-						wantPixelOutputs);
+						wantPixelOutputs,
+						delayBudgetMs,
+						displayHz,
+						signalHz,
+						swapchainFrames,
+						uploadMs,
+						motionMs,
+						fixedCostsMsOverride);
 					return;
 				}
 			}
@@ -749,7 +797,14 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 					scalePx,
 					false,
 					confirmedFade,
-					wantPixelOutputs);
+					wantPixelOutputs,
+					delayBudgetMs,
+					displayHz,
+					signalHz,
+					swapchainFrames,
+					uploadMs,
+					motionMs,
+					fixedCostsMsOverride);
 				return;
 			}
 			if (vf.fwd != nullptr)
@@ -772,7 +827,14 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 					scalePx,
 					true,
 					confirmedFade,
-					wantPixelOutputs);
+					wantPixelOutputs,
+					delayBudgetMs,
+					displayHz,
+					signalHz,
+					swapchainFrames,
+					uploadMs,
+					motionMs,
+					fixedCostsMsOverride);
 				return;
 			}
 		}
@@ -796,7 +858,14 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 		1.0f,
 		false,
 		confirmedFade,
-		wantPixelOutputs);
+		wantPixelOutputs,
+		delayBudgetMs,
+		displayHz,
+		signalHz,
+		swapchainFrames,
+		uploadMs,
+		motionMs,
+		fixedCostsMsOverride);
 }
 
 void VpvHostAccess::ImplState::SyncGrainSeparationStatusAndFallbacks()

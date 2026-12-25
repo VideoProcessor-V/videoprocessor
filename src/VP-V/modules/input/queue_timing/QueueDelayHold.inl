@@ -127,6 +127,20 @@ void VpvHostAccess::RendererState::UpdateQueueDelayHold(
 		const size_t activeTarget = QueuePolicy().QueueTarget(targetCtx);
 		impl->renderAheadPresenter.activeQueueTarget.store(
 			activeTarget, std::memory_order_release);
+		// Owner 2026-12-25 (F34 point 5): Grow early-upload pool target alongside a longer delay budget
+		// (capped to queueCapacity, bounded internally by EarlyUpload::CapBytes memory budget).
+		if (next.active && activeTarget > 0)
+		{
+			const size_t wantEarly = (std::min)(
+				context.queueCapacity > 0 ? context.queueCapacity : (activeTarget + 1),
+				activeTarget + 1);
+			size_t curEarly = impl->earlyUploadQueueTarget.load(std::memory_order_acquire);
+			while (wantEarly > curEarly &&
+				!impl->earlyUploadQueueTarget.compare_exchange_weak(
+					curEarly, wantEarly, std::memory_order_acq_rel, std::memory_order_acquire))
+			{
+			}
+		}
 		if (budgetNote.empty())
 			impl->ReleaseFallback("delay budget");
 		else
@@ -271,6 +285,8 @@ void VpvHostAccess::RendererState::WaitForDequeueLocked(
 		return wakeOnCalibrationPattern &&
 			CalibrationLutHost::IsTakingOver(m_calibrationPatternActive);
 	};
+	uint64_t lastArrivalWalkedSeq = 0;
+	size_t lastArrivalWalkedReady = 0;
 	for (;;)
 	{
 		m_queueChanged.wait(lock, [this, &calibrationActive]()
@@ -283,6 +299,67 @@ void VpvHostAccess::RendererState::WaitForDequeueLocked(
 		const int64_t ticks = fileTicks > 0 ? fileTicks : HoldTicksUntilDueLocked();
 		if (ticks <= 0)
 			return;
+		// Owner 2026-12-25 (F34 point 4): While waiting for the head frame's delay hold, start motion
+		// work as soon as a newer frame arrives or finishes conversion instead of waiting until the
+		// previous frame is taken. Runs on the render thread under the same lock contract.
+		if (!m_frameQueue.empty())
+		{
+			if (const std::shared_ptr<ImplState> implHold = FindImplShared())
+			{
+				ImplState* const impl = implHold.get();
+				if (impl && !impl->pipelineSlots.OriginalPathway())
+				{
+					const auto producer = std::atomic_load(&impl->vectorEngine.motionProducer);
+					if (producer && producer->Running())
+					{
+						uint64_t newestSeq = 0;
+						size_t convertedReadyCount = 0;
+						for (const auto& qf : m_frameQueue)
+						{
+							if (qf.cadenceRepeat || !qf.state)
+								continue;
+							if (qf.sourceSequence > newestSeq)
+								newestSeq = qf.sourceSequence;
+							// Count converted payloads separately from raw GetData() so ConversionLoop completion
+							// increments convertedReadyCount and immediately triggers an arrival motion walk.
+							if (qf.converted != nullptr)
+								++convertedReadyCount;
+						}
+						if (VpQueueRules::ShouldTriggerArrivalMotionWalk(
+							newestSeq, producer->LastSubmitted(), convertedReadyCount,
+							lastArrivalWalkedSeq, lastArrivalWalkedReady))
+						{
+							lastArrivalWalkedSeq = newestSeq;
+							lastArrivalWalkedReady = convertedReadyCount;
+							VpvHostAccess::CollectPreviewAheadForArrival(bill);
+							if (!m_motionAheadFrames.empty() || !m_sourceAheadFrames.empty() ||
+								!m_pendingBypassedAnalysis.items.empty())
+							{
+								{
+									struct RelockGuard
+									{
+										std::unique_lock<std::mutex>& lk;
+										~RelockGuard() noexcept
+										{
+											if (!lk.owns_lock())
+												lk.lock();
+										}
+									} relock{ lock };
+									lock.unlock();
+									VpvHostAccess::RunPreviewAheadWalks(bill);
+								}
+								if (m_stopRequested || calibrationActive())
+									return;
+								// Re-check CanDequeueLocked() and recompute fresh ticks instead of sleeping on stale ticks.
+								continue;
+							}
+							ReleasePreviewAheadFrames();
+							m_pendingBypassedAnalysis.Release();
+						}
+					}
+				}
+			}
+		}
 		LARGE_INTEGER frequency{};
 		QueryPerformanceFrequency(&frequency);
 		const int64_t micros = frequency.QuadPart > 0

@@ -42,6 +42,33 @@ namespace VpQueueRules
 	{
 		return vpvQueueTarget > 0 ? (vpvQueueTarget - 1) : 0;
 	}
+	// Owner 2026-12-25 (F34 point 4): When the delay-budget hold is active, DelayBudget::Compute defines
+	// hold.targetFrames as the whole frames held AFTER dequeue (ahead of the frame being taken), so
+	// subtracting 1 is one frame too strict. When the hold is inactive (Bill's pre-leave frame-count queue
+	// or LowLatencyPrefillTargetFrames = ahead + 1), target - 1 remains exact.
+	inline size_t QueueAheadCapacityForTarget(size_t target, bool holdActive, size_t capacity = 0)
+	{
+		if (holdActive)
+		{
+			if (capacity > 1)
+				return (std::min)(target, capacity - 1);
+			return target;
+		}
+		return target > 1 ? (target - 1) : 0;
+	}
+	// Owner 2026-12-25 (F34 point 4): Start motion look-ahead work when a newer frame arrives or finishes
+	// conversion during the delay hold wait, rather than waiting until the previous frame is taken.
+	inline bool ShouldTriggerArrivalMotionWalk(
+		uint64_t newestQueuedSeq,
+		uint64_t lastSubmittedSeq,
+		size_t readyCount,
+		uint64_t lastWalkedSeq,
+		size_t lastWalkedReadyCount)
+	{
+		if (newestQueuedSeq == 0 || newestQueuedSeq <= lastSubmittedSeq)
+			return false;
+		return newestQueuedSeq > lastWalkedSeq || readyCount > lastWalkedReadyCount;
+	}
 	using AlphaQueuePolicy::NormalizeDesiredDepth;
 	using AlphaQueuePolicy::ValidFrameRateOrDefault;
 	using AlphaQueuePolicy::ActivePicturePreviewWindow;

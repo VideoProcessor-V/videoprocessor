@@ -246,6 +246,13 @@ namespace GrainSplit
 			double sourcePeriodMs = 0.0;
 			int queueAhead = 4;
 			bool lowLatency = false;
+			double delayBudgetMs = 0.0;
+			double displayHz = 0.0;
+			double signalHz = 0.0;
+			int swapchainFrames = DelayBudget::kSwapchainFrames;
+			double uploadMs = 0.0;
+			double motionMs = 0.0;
+			double fixedCostsMsOverride = -1.0;
 			GrainLevel::Reset reset = GrainLevel::Reset::None;
 			uint16_t epochCause = 0;
 			bool fading = false;
@@ -292,6 +299,7 @@ namespace GrainSplit
 			FallbackCatalog::Decision queueClampDecision = FallbackCatalog::Released(GrainLevel::kQueueClampFallbackId);
 			FallbackCatalog::Decision repeatGateOffDecision = FallbackCatalog::Released(GrainLevel::kRepeatGateOffFallbackId);
 			std::string tierStatusLine;
+			std::string ctrlIWindowLine;
 			std::string repeatStatusLine;
 			std::string repeatDiagLine;
 			std::string lastTemporalError;
@@ -327,6 +335,7 @@ namespace GrainSplit
 					repeatGateOffDecision = FallbackCatalog::Released(GrainLevel::kRepeatGateOffFallbackId);
 					repeatStatusLine.clear();
 					repeatDiagLine.clear();
+					ctrlIWindowLine = "grain off";
 					tierStatusLine = "grain separation: off (single-frame unit-4 law)";
 				}
 				else
@@ -1120,12 +1129,23 @@ if (gv_li == 0u)
 							stepIn.lowLatency = rt->offer.lowLatency;
 							stepIn.originalPathway = orig;
 							stepIn.repeatGateEnabled = rt->config.params.repeatGate;
+							stepIn.delayBudgetMs = rt->offer.delayBudgetMs;
+							stepIn.displayHz = rt->offer.displayHz;
+							stepIn.signalHz = rt->offer.signalHz;
+							stepIn.swapchainFrames = rt->offer.swapchainFrames;
+							stepIn.uploadMs = rt->offer.uploadMs;
+							stepIn.motionMs = rt->offer.motionMs;
+							stepIn.fixedCostsMsOverride = rt->offer.fixedCostsMsOverride;
+							// HIGH #1: gate multi-frame label strictly on actual supplied neighbours (not pairTrusted/wantPixelOutputs alone)
+							// so single-frame mode without a delay budget stays truthful "(single-frame)".
+							stepIn.multiFrameNeighboursActive = !rt->offer.neighbours.empty();
 
 							const GrainLevel::GrainTierStepResult stepRes = rt->ladder.Step(stepIn);
 							rt->activeTier = stepRes.activeTier;
 							rt->stepdownDecision = stepRes.stepdownDecision;
 							rt->queueClampDecision = stepRes.queueClampDecision;
 							rt->repeatGateOffDecision = stepRes.repeatGateDecision;
+							rt->ctrlIWindowLine = stepRes.ctrlIWindowLine;
 							rt->tierStatusLine = stepRes.statusLine;
 
 							if (stepRes.activeTier != GrainLevel::ActiveGrainTier::Off)
@@ -1197,6 +1217,9 @@ if (gv_li == 0u)
 									tin.wantPixelOutputs = rt->offer.wantPixelOutputs;
 									tin.readbackDiagnostics = false;
 									tin.params = rt->config.params;
+									// Owner 2026-12-25 (F34 point 1): apply settled dynamic window (8+4, 8+3, 8+2, 8+1, 8+0).
+									tin.params.backFrames = (std::min)(tin.params.backFrames, stepRes.window.back);
+									tin.params.aheadFrames = (std::min)(tin.params.aheadFrames, stepRes.window.ahead);
 									tin.targets = rt->offer.targets;
 									tin.targets.p10g = dst;
 
@@ -1602,6 +1625,13 @@ if (gv_li == 0u)
 				if (!rt) return std::string();
 				std::lock_guard<std::mutex> g(rt->mutex);
 				return rt->tierStatusLine;
+			}
+			std::string CtrlIWindowLine(const void* host = nullptr) const
+			{
+				const std::shared_ptr<TemporalRuntime> rt = temporalRegistry_->Find(host);
+				if (!rt) return std::string();
+				std::lock_guard<std::mutex> g(rt->mutex);
+				return rt->ctrlIWindowLine;
 			}
 			std::string LastTemporalError(const void* host = nullptr) const
 			{
