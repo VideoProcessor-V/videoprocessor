@@ -142,12 +142,30 @@ namespace LedDrive
 			<< " range="
 			<< (range.known ? std::to_string(range.minimum) + "-" + std::to_string(range.maximum) :
 				std::string("unknown"));
-		// Startup is not time-critical: no bound, so the command gap is kept.
-		const bool light = driver.SetLightNow(ledCeiling, 0);
+		// F128 (Owner 2026-12-24 20:51/20:57): always transmit starting light level and CNTR 50 once at every startup
+		// (both Script and Compensate modes, never skipped from cached state). No crash marker or restore-at-next-start.
+		// F126: bounded retry ONLY when the write itself failed (send counter did not advance),
+		// never re-transmitting an already-written command that merely lacked a read-back reply.
+		constexpr int kMaxStartupWriteAttempts = 3;
+		bool light = false;
+		for (int attempt = 0; attempt < kMaxStartupWriteAttempts && !light; ++attempt)
+		{
+			const int sendsBefore = driver.Status().lightSends;
+			light = driver.SetLightNow(ledCeiling, 0);
+			if (!light && driver.Status().lightSends != sendsBefore)
+				break;
+		}
 		summary << "; light set to " << ledCeiling << (light ? "" : " (not confirmed)");
 		if (alwaysSetContrast || !found.contrastKnown || found.contrast != 50)
 		{
-			const bool contrast = driver.SetContrast(50);
+			bool contrast = false;
+			for (int attempt = 0; attempt < kMaxStartupWriteAttempts && !contrast; ++attempt)
+			{
+				const int sendsBefore = driver.Status().contrastSends;
+				contrast = driver.SetContrast(50);
+				if (!contrast && driver.Status().contrastSends != sendsBefore)
+					break;
+			}
 			summary << "; contrast set to 50" << (contrast ? "" : " (not confirmed)");
 		}
 		DebugLog::Log("Dynamic Drive: %s", summary.str().c_str());
@@ -157,7 +175,7 @@ namespace LedDrive
 	RestoreChoice ChooseRestoreLevel(int preVpLight, int ledCeiling)
 	{
 		if (preVpLight >= 0) return { preVpLight, true, std::string() };
-		return { ledCeiling, false, "restored to led_ceiling (pre-VP level unknown)" };
+		return { ledCeiling, false, "restored to led_ceiling (earlier light level before VP is unknown with read-back off)" };
 	}
 
 	RestoreChoice ChooseIdleRestoreLevel(int preVpLight, int ledCeiling)

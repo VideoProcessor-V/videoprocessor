@@ -74,6 +74,7 @@ public:
 		const SceneDescriptor* scene = nullptr;                 // optional per-frame SceneDescriptor (HDR10+ ST 2094-40 when hdr10PlusEnabled; null = DV path unchanged)
 		bool hdr10PlusEnabled = false;                          // HDR10+ dynamic display mapping enabled (default off until Wave B hdr10_plus wires it)
 		bool peakDetectionEnabled = true;                       // CR:CO-C17: peak_detection == off keeps measured-peak DTM fallback inactive
+		bool sceneCut = false;                                  // F59: independent scene-boundary signal (fires even if new scene starts on reused/held DM)
 	};
 
 	DvHostStage(CustomHookChain::Loader loader, Engage engage, Release release);

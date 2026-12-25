@@ -574,6 +574,11 @@ bool VpvHostAccess::DrawFrame(
 		EntranceSegment::Request fromRq;
 		fromRq.path = EntranceSegment::Path::CrossfadeFrom;
 		fromRq.sequence = sourceSequence;
+		if (s.rebaseFromKernelOverride)
+		{
+			fromRq.hasKernelOverride = true;
+			fromRq.kernelOverride = s.rebaseFromKernel;
+		}
 		const bool fromReady = s.entrance.Run(fromRq, from);
 		VpvImpl::DrainEntranceBeforeRender(s);
 		if (fromReady)

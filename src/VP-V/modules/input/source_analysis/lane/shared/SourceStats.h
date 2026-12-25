@@ -127,6 +127,131 @@ inline bool ReadRecord(const uint8_t* buf, size_t bytes, Record* out)
 // Normalised frame mean in [0, 1] derived directly from the Q6 analysis axis ceiling (kAxisQ6Max = 65472; O#5 M1, out-of-line in SourceStats.cpp).
 double NormalisedMean(const Record& rec);
 
+// S1 / S2 (F1 & F88) shared black-bar validator:
+// P4's evidence rect finds rows/cols brighter than p01 + (p99 - p01)/16, which in dark scenes or
+// title cards can shrink to a small lit island. A rect is accepted as genuine black bars ONLY when:
+//   1. It crops at least one edge strictly inside the frame and leaves >= 50% of the picture area
+//      (elementary 1/2 ratio: covers 2.39:1 = 74%, 1.85:1 = 96%, 4:3 = 75%, 2.76:1 = 64%, and
+//      rejects small lit boxes / title cards).
+//   2. Cropped opposite edges are both present and symmetric within 1/2 of the wider bar (rejecting
+//      one-sided dark halves of normal scenes).
+//   3. When the 32x18 grid is present (all real Accumulator records), the frame has real contrast
+//      above its black floor (p99 - p01 > 8 eight-bit codes), the floor itself is dark (<= 48
+//      eight-bit codes, matching U7 kFadeMaxBlack), and every grid cell wholly inside the bar
+//      region is dark (<= 48 codes, <= p01 + 4 codes) and even (barMax - barMin <= 4 codes).
+constexpr uint32_t kBarMaxBlackQ6 = 48u * 256u;         // matches U7 kFadeMaxBlack (48 8-bit codes)
+constexpr uint32_t kBarMaxSpreadQ6 = 4u * 256u;         // 4 8-bit codes: codec ringing bound for uniform black bars
+constexpr uint32_t kBarMinSceneContrastQ6 = 8u * 256u;  // 8 8-bit codes: active picture must stand above black floor
+
+inline bool IsValidBarRect(const Record& rec, uint32_t fallbackHalfW = 0, uint32_t fallbackHalfH = 0)
+{
+    const uint32_t hw = rec.halfWidth > 0 ? rec.halfWidth : fallbackHalfW;
+    const uint32_t hh = rec.halfHeight > 0 ? rec.halfHeight : fallbackHalfH;
+    if (rec.rectFound == 0 || hw == 0 || hh == 0)
+        return false;
+    if (rec.rectX1 <= rec.rectX0 || rec.rectY1 <= rec.rectY0 || rec.rectX1 > hw || rec.rectY1 > hh)
+        return false;
+    const uint32_t leftBar = rec.rectX0;
+    const uint32_t rightBar = hw - rec.rectX1;
+    const uint32_t topBar = rec.rectY0;
+    const uint32_t botBar = hh - rec.rectY1;
+    if (leftBar == 0 && rightBar == 0 && topBar == 0 && botBar == 0)
+        return false;   // full frame: no bars to mask
+    // >= 50% active picture area (elementary 1/2 ratio).
+    const uint64_t activeArea = uint64_t(rec.rectX1 - rec.rectX0) * uint64_t(rec.rectY1 - rec.rectY0);
+    const uint64_t totalArea = uint64_t(hw) * uint64_t(hh);
+    if (activeArea * 2u < totalArea)
+        return false;
+    // Opposite-edge bar symmetry (letterbox has both top & bottom; pillarbox has both left & right).
+    auto symmetricPair = [](uint32_t a, uint32_t b) -> bool {
+        if (a == 0 && b == 0)
+            return true;
+        if (a == 0 || b == 0)
+            return false;
+        const uint32_t hi = (std::max)(a, b);
+        const uint32_t diff = a > b ? (a - b) : (b - a);
+        const uint32_t tol = (std::max)(uint32_t(1u), hi / 2u);
+        return diff <= tol;
+    };
+    if (!symmetricPair(topBar, botBar) || !symmetricPair(leftBar, rightBar))
+        return false;
+    if (rec.gridFound != 0)
+    {
+        if (rec.p01 > kBarMaxBlackQ6)
+            return false;
+        if (rec.p99 <= rec.p01 + kBarMinSceneContrastQ6)
+            return false;
+        const uint32_t barTopEnd = uint32_t((uint64_t(rec.rectY0) * uint64_t(kGridRows)) / hh);
+        const uint32_t barBotStart = uint32_t((uint64_t(rec.rectY1) * uint64_t(kGridRows) + hh - 1u) / hh);
+        const uint32_t barLeftEnd = uint32_t((uint64_t(rec.rectX0) * uint64_t(kGridCols)) / hw);
+        const uint32_t barRightStart = uint32_t((uint64_t(rec.rectX1) * uint64_t(kGridCols) + hw - 1u) / hw);
+        uint32_t barCount = 0;
+        uint32_t barMin = 0xFFFFu;
+        uint32_t barMax = 0;
+        for (uint32_t gy = 0; gy < kGridRows; ++gy)
+        {
+            for (uint32_t gx = 0; gx < kGridCols; ++gx)
+            {
+                const bool inBar = (gy < barTopEnd) || (gy >= barBotStart) || (gx < barLeftEnd) || (gx >= barRightStart);
+                if (!inBar)
+                    continue;
+                const uint32_t c = rec.cells[gy * kGridCols + gx];
+                if (c > kBarMaxBlackQ6 || c > rec.p01 + kBarMaxSpreadQ6)
+                    return false;
+                if (c < barMin) barMin = c;
+                if (c > barMax) barMax = c;
+                ++barCount;
+            }
+        }
+        if (barCount > 0 && (barMax - barMin) > kBarMaxSpreadQ6)
+            return false;
+    }
+    return true;
+}
+
+// S1: two frames' active cell rectangles represent the same bar geometry (within +-1 cell).
+inline bool BarCellRectsMatch(int ax0, int ay0, int ax1, int ay1, int bx0, int by0, int bx1, int by1)
+{
+    auto close = [](int u, int v) -> bool { return (u > v ? u - v : v - u) <= 1; };
+    return close(ax0, bx0) && close(ay0, by0) && close(ax1, bx1) && close(ay1, by1);
+}
+
+// F172 / B16: maps a validated P4 black-bar rectangle to full raster coordinates (left, top, right, bottom).
+struct ValidatedActivePicture {
+    bool valid = false;
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+};
+
+inline ValidatedActivePicture ActivePictureFromStats(const Record& rec, int rasterW, int rasterH)
+{
+    ValidatedActivePicture out;
+    if (rasterW <= 0 || rasterH <= 0)
+        return out;
+    const uint32_t fbW = uint32_t(rasterW / 2);
+    const uint32_t fbH = uint32_t(rasterH / 2);
+    if (!IsValidBarRect(rec, fbW, fbH))
+        return out;
+    const uint32_t hw = rec.halfWidth > 0 ? rec.halfWidth : fbW;
+    const uint32_t hh = rec.halfHeight > 0 ? rec.halfHeight : fbH;
+    const int l = int((uint64_t(rec.rectX0) * uint64_t(rasterW)) / hw);
+    const int t = int((uint64_t(rec.rectY0) * uint64_t(rasterH)) / hh);
+    const int r = int((uint64_t(rec.rectX1) * uint64_t(rasterW) + hw - 1u) / hw);
+    const int b = int((uint64_t(rec.rectY1) * uint64_t(rasterH) + hh - 1u) / hh);
+    if (l >= 0 && t >= 0 && r <= rasterW && b <= rasterH && r > l && b > t &&
+        (l > 0 || t > 0 || r < rasterW || b < rasterH))
+    {
+        out.valid = true;
+        out.left = l;
+        out.top = t;
+        out.right = r;
+        out.bottom = b;
+    }
+    return out;
+}
+
 inline uint32_t Isqrt64(uint64_t v)
 {
     uint64_t r = 0;

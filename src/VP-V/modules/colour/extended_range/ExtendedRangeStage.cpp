@@ -27,7 +27,8 @@ namespace ExtendedRangeStage
 		// Matches every field read by ExtendedRange::Describe() (ExtendedRange.cpp).
 		bool SameDescribeInputs(const ExtendedRange::Decision& a, const ExtendedRange::Decision& b)
 		{
-			if (a.reason != b.reason)
+			if (a.reason != b.reason || a.hdrToSdr != b.hdrToSdr ||
+				a.hdrRemainderSpace != b.hdrRemainderSpace || a.hdrRgbFloatOnly != b.hdrRgbFloatOnly)
 				return false;
 			if (!a.Active())
 				return true;
@@ -78,6 +79,9 @@ namespace ExtendedRangeStage
 		settings.piecewiseTransfers = settings.wideSourcePrimaries =
 			settings.calibrationLut = settings.hdrPassthrough = frame.moreCases;
 		settings.hdrDynamicToneMapping = frame.hdrDynamicToneMapping;   // audit 2026-10-16
+		settings.hdrToSdr = frame.hdrToSdr;
+		settings.hdrRemainderSpace = frame.hdrRemainderSpace;
+		settings.hdrSourceIsFloat = frame.hdrSourceIsFloat;
 		return settings;
 	}
 
@@ -96,8 +100,8 @@ namespace ExtendedRangeStage
 		if (frame.temporalActive)
 			extended = ExtendedRange::ForTemporal(extended, frame.temporalMixing);
 		// Hunt 2 (08 #1): true when Prepare relabels sourceColor; the temporal renderer's retained
-		// frames then get the same label, so no frame is converted twice.
-		const bool relabelled = extended.Active();
+		// frames then get the same label, so no frame is converted twice. (F53 HDR->SDR does not relabel.)
+		const bool relabelled = extended.Active() && !extended.hdrToSdr;
 		// A one-plane RGB source (the subtitle move's composed picture, an RGB capture) takes the
 		// carry's texture form (ExtendedRange.cpp).
 		ExtendedRange::Prepare(extended, hooks, sourceColor, targetColor, list, frame.singlePlaneRgb);
@@ -146,8 +150,10 @@ namespace ExtendedRangeStage
 			!pl_color_transfer_is_hdr(targetColor.transfer))
 		{
 			const FallbackCatalog::BtbWtwClip clipKind = BtbWtwClipKind(decision, mixClipsBtb);
-			std::string line = std::string("not kept in this build (HDR/DV to SDR): ") +
-				(hasDescribedDecision ? cachedDescription : ExtendedRange::Describe(decision));
+			std::string line = (decision.hdrToSdr && decision.hdrRgbFloatOnly && decision.hdrRgbStatusNote != nullptr)
+				? std::string(decision.hdrRgbStatusNote)
+				: (std::string("not kept in this build (HDR/DV to SDR): ") +
+					(hasDescribedDecision ? cachedDescription : ExtendedRange::Describe(decision)));
 			statusPublishedValid = true;
 			publishedPreserve = frame.preserve;
 			publishedSlotRuns = slotRuns;

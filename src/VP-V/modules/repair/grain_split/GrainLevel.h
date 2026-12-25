@@ -91,6 +91,14 @@ namespace GrainLevel
 		count = static_cast<int>(sizeof(rows) / sizeof(rows[0]));
 		return rows;
 	}
+	// Reserved per-cell/band extension field for per-shot grain model (compression-damage follow-up, 2026-12-24).
+	// No active producer math yet: grainShareValid stays 0 until a validated model populates it.
+	struct BandGrainShareCell
+	{
+		float grainShare = 0.0f;       // [0..1] share of the grain layer that is true grain
+		uint8_t grainShareValid = 0;   // 0 = not produced (default), 1 = valid estimate
+	};
+
 	constexpr double kOwnerBudget4kMs = 4.5;       // owner 11-14 (supersedes the 5.4 ms proposal of design-grain-chain-cost s2)
 	constexpr double kBudgetStepDown = 0.12;       // owner 11-14: the budget steps down 12% when it is exceeded
 	// Fraction of a budget (ms) a row's upper estimate takes at 4K; negative when no budget is set (budgetMs <= 0).

@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <vector>
 
 // Delta 5 (D5-1): the code domain the temporal sigma-delta quantises to,
 // from the frame's target representation. The shader works in 8- or 10-bit
@@ -121,5 +123,63 @@ namespace SigmaDeltaDomain
 		const float inner = 0.06711056f * px + 0.00583715f * py;
 		const float v = 52.9829189f * (inner - std::floor(inner));
 		return v - std::floor(v);
+	}
+
+	// F56: derived 6-sigma flat-patch mean-code quantization bound.
+	// Worst-case Bernoulli variance f(1-f) <= 1/4 at f = 0.5 => sigma = sqrt(0.25 / N).
+	// For N = 128 x 128 = 16384 pixels, 6 * sigma = 0.0234375 < 0.03 code.
+	constexpr int kFlatPatchMinSidePx = 128;
+	constexpr double kFlatPatchMaxMeanErrorCodes = 0.03;
+
+	inline double FlatPatchSixSigmaBoundCodes(size_t pixelCount)
+	{
+		if (pixelCount == 0u)
+			return 0.0;
+		return 6.0 * std::sqrt(0.25 / static_cast<double>(pixelCount));
+	}
+
+	// R2 (fix-answers-4.md:16): captured bar measurement spread (min/max/median/mean/stddev)
+	// so driver dither hidden inside an unchanged median is always exposed.
+	struct BarSpreadStats
+	{
+		size_t count = 0;
+		double minVal = 0.0;
+		double maxVal = 0.0;
+		double median = 0.0;
+		double mean = 0.0;
+		double stddev = 0.0;
+		double Spread() const { return maxVal - minVal; }
+	};
+
+	inline BarSpreadStats ComputeBarSpreadStats(const double* samples, size_t count)
+	{
+		BarSpreadStats s;
+		if (samples == nullptr || count == 0u)
+			return s;
+		std::vector<double> finite;
+		finite.reserve(count);
+		for (size_t i = 0; i < count; ++i)
+			if (std::isfinite(samples[i]))
+				finite.push_back(samples[i]);
+		if (finite.empty())
+			return s;
+		std::sort(finite.begin(), finite.end());
+		s.count = finite.size();
+		s.minVal = finite.front();
+		s.maxVal = finite.back();
+		const size_t mid = s.count / 2u;
+		s.median = (s.count % 2u == 1u) ? finite[mid] : 0.5 * (finite[mid - 1u] + finite[mid]);
+		double sum = 0.0;
+		for (size_t i = 0; i < s.count; ++i)
+			sum += finite[i];
+		s.mean = sum / static_cast<double>(s.count);
+		double var = 0.0;
+		for (size_t i = 0; i < s.count; ++i)
+		{
+			const double d = finite[i] - s.mean;
+			var += d * d;
+		}
+		s.stddev = std::sqrt(var / static_cast<double>(s.count));
+		return s;
 	}
 }

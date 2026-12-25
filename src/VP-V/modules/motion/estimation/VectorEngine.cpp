@@ -1141,6 +1141,8 @@ namespace VpMotion
 
 	VectorEngine::~VectorEngine()
 	{
+		// F44 / MO-03 / B4-MED-01: clear window board and release all flowLeases_ on renderer stop / engine destruction.
+		SetQueueWindowBoard(nullptr);
 		if (auto prod = LoopProducer())
 		{
 			prod->SetComputeEpochSource(nullptr);
@@ -1359,6 +1361,8 @@ namespace VpMotion
 				engine.motionProducerStopLogged = false;
 				engine.motionProducerStartRetry = MotionAhead::ProducerRecovery();
 				engine.NoteFlowSourceSize(0, 0, 0, 0);
+				// F44 / MO-03 / B4-MED-01: clear window board and drop all flowLeases_ on GPU release / device loss / teardown.
+				engine.SetQueueWindowBoard(nullptr);
 				engine.activeEstimatePixels_ = 0;
 				engine.lastMatcherGpuPassMs_ = 0.0;
 			});
@@ -2869,6 +2873,32 @@ namespace VpMotion
 	void VectorEngine::SetQueueWindowBoard(const VpSkeleton::QueueWindowBoard* board)
 	{
 		queueBoard_.store(board, std::memory_order_release);
+		if (board == nullptr)
+		{
+			// F44 / MO-03: guarantee zero leaked leases when clearing on stop, device loss, or Original pathway.
+			std::lock_guard<std::mutex> lock(flowMutex_);
+			if (!flowLeases_.empty())
+			{
+				leaseCounters_.droppedEpoch += flowLeases_.size();
+				flowLeases_.clear();
+			}
+		}
+	}
+
+	void VectorEngine::SetLaneAheadRuntimeStepDown(bool steppedDown, const std::string& reason)
+	{
+		laneAheadRuntimeSteppedDown_ = steppedDown;
+		laneAheadStepDownReason_ = steppedDown ? reason : std::string();
+	}
+
+	bool VectorEngine::LaneAheadRuntimeSteppedDown() const noexcept
+	{
+		return laneAheadRuntimeSteppedDown_;
+	}
+
+	const std::string& VectorEngine::LaneAheadStepDownReason() const noexcept
+	{
+		return laneAheadStepDownReason_;
 	}
 
 	void VectorEngine::SetPreEstimateHook(IPreEstimateHook* hook)
@@ -3050,6 +3080,15 @@ namespace VpMotion
 		const VpSkeleton::QueueWindowBoard* board = queueBoard_.load(std::memory_order_acquire);
 		const uint64_t frame = board != nullptr && board->Read(&w) ? w.current : 0u;
 		LaneAhead::Input facts = LaneAheadFactsNow(key, originalPathway);
+		if (laneAheadRuntimeSteppedDown_)
+		{
+			// F44: runtime step-down pauses optional ahead-spare immediately without touching constexpr kAutoAccepted.
+			facts.matcherActive = false;
+			s.engine.SetFacts(facts, frame);
+			WithdrawLaneAhead(s);
+			SyncLaneAheadRaise(s, false);
+			return;
+		}
 		if (liveOutputsHeldForRepeats)
 		{
 			// #1131 #1: keep the analysis-lane raise steady across refreshes of the same source frame
@@ -3331,6 +3370,11 @@ namespace VpMotion
 			line += "; source planes not served " + std::to_string(t.sourceNotServed);
 		if (s.privateHeldBack > 0)
 			line += "; render-side ahead held back " + std::to_string(s.privateHeldBack);
+		if (laneAheadRuntimeSteppedDown_)
+			line += "; runtime step-down: " + (laneAheadStepDownReason_.empty() ? std::string("paused") : laneAheadStepDownReason_);
+		const std::string leaseLine = LeaseWindowLine();
+		if (!leaseLine.empty())
+			line += "; " + leaseLine;
 		if (!s.lastRefusal.empty())
 			line += "; not registered: " + s.lastRefusal;
 		return line;

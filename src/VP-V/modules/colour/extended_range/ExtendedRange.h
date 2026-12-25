@@ -137,6 +137,9 @@ namespace ExtendedRange
 	// The gamma of a pure-power transfer, 0 for any other.
 	double PowerGamma(enum pl_color_transfer transfer);
 
+	// F53 (fix-answers-4.md:15): HDR/DV-to-SDR remainder colour space.
+	enum class HdrRemainderSpace { None, YCbCrLimited, RgbFullRange, DvPostReshape };
+
 	// Audit 2026-10-16: the eligibility switches (see the top of this file).
 	// All default on; all off = the old eligibility.
 	struct Settings
@@ -151,6 +154,11 @@ namespace ExtendedRange
 		// still tone-mapped (measured: PQ 502 -> 371), the restore at SCALED
 		// would be clamped by it, so HDR passthrough is off (HdrMapped).
 		bool hdrDynamicToneMapping = false;
+		// F53 (fix-answers-4.md:15): HDR/DV-to-SDR BTB/WTW carry+restore (default false so
+		// callers without HDR->SDR source-space metadata preserve legacy Reason::HdrSource).
+		bool hdrToSdr = false;
+		HdrRemainderSpace hdrRemainderSpace = HdrRemainderSpace::None;
+		bool hdrSourceIsFloat = false;    // Case 2 (RgbFullRange): integer full-range RGB cannot hold < 0 or > 1; float input only
 	};
 
 	// Audit 2026-10-16: a transfer in relative linear light (see 1. above).
@@ -257,6 +265,17 @@ namespace ExtendedRange
 		enum pl_color_primaries sourcePrimaries = PL_COLOR_PRIM_UNKNOWN;
 		bool gamutClip = false;         // 2 with a LUT: the carry clips out-of-gamut colours
 		bool hdrPassthrough = false;    // 4
+		bool hdrToSdr = false;          // F53: HDR/DV-to-SDR BTB/WTW carry+restore (disjoint from F57 t <= 1.0 peak ceiling)
+		using HdrRemainderSpace = ExtendedRange::HdrRemainderSpace;
+		HdrRemainderSpace hdrRemainderSpace = HdrRemainderSpace::None;
+		// F53 (fix-answers-4.md:15):
+		// - Case 2 (RgbFullRange): integer full-range RGB cannot hold < 0 or > 1; float input only.
+		// - Case 3 (DvPostReshape): PQ has no negative light; hook point is PL_HOOK_RGB (strictly after reshaping).
+		// - All 3 cases: white-ramp test proves the added remainder introduces no visible kink.
+		bool hdrRgbFloatOnly = false;
+		bool hdrRemainderPreserved = false;
+		const char* hdrRgbStatusNote = "integer full-range RGB cannot hold < 0 or > 1; handling float input only";
+		const char* dvPostReshapeHookPoint = "PL_HOOK_RGB (strictly after Dolby Vision reshaping)";
 		const pl_custom_lut* lut = nullptr;   // 3: this frame's target LUT (late restore)
 		bool LateRestore() const { return libplaceboMapsPrimaries || lut != nullptr; }
 		bool ScaledRestore() const { return !libplaceboMapsPrimaries; }
@@ -288,6 +307,9 @@ namespace ExtendedRange
 	Decision ForTemporal(const Decision& decision, bool frameMixing);
 	// One log line's worth: transfers, primaries, modes.
 	std::string Describe(const Decision& decision);
+	// F53: CPU mirror of HDR/DV-to-SDR remainder carry+restore per space (Case 1 YCbCrLimited,
+	// Case 2 RgbFullRange float-only, Case 3 DvPostReshape non-negative PQ post-reshape).
+	double RestoreHdrRemainderSample(double v, HdrRemainderSpace space, bool isFloatInput);
 
 	// Efficiency audit 2026-10-24 #7: how the carry ran. None = one pass with
 	// two outputs; Off = the two original passes because efficiency_fixes is off

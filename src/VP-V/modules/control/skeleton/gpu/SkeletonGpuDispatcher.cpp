@@ -105,6 +105,9 @@ namespace Vpv
 						}
 					}
 				}
+				// S2 (F88): PictureFromStats gates on the shared SourceStats::IsValidBarRect bar-form
+				// and >=50% area validator (same law as CutFadeJudge S1), falling back to full frame
+				// in dark scenes or title cards so block statistics never track a shrinking lit island.
 				return VpLaneProducts::PictureFromStats(p4 && !p4->missing ? p4->cpu : nullptr,
 					p4 ? p4->cpuBytes : 0u, w, h);
 			}

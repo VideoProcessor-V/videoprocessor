@@ -176,9 +176,11 @@ struct DialogState
 	bool targetOnlyDisplaySessionActive = false;
 	std::string displayRecoveryStatePath;
 	// F185: separate idempotency guards for OnClose() (Bill re-enters on phase=retry).
-	// closeSafetyRan runs once on BOTH VP-V and Original; closeTeardownRan runs once on VP-V ONLY.
+	// closeSafetyRan runs once on BOTH VP-V and Original; closeTeardownRan runs once on VP-V ONLY;
+	// closeWorkersRan runs once on window teardown to quiesce shutdown workers & attached plugins (B9).
 	std::atomic<bool> closeSafetyRan{ false };
 	std::atomic<bool> closeTeardownRan{ false };
+	std::atomic<bool> closeWorkersRan{ false };
 
 	// Shutdown deadline / watchdog / Windows session end
 	ShutdownDeadline::Tracker shutdownDeadline;

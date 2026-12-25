@@ -10,13 +10,26 @@
 // column contract is in identity/README.md "Dump v4". Without a tag the files are named live<k> (k = a process-wide instance number).
 // Writers only READ decision state (const accessors) and own their files; no decision, record, counter, log line or timing input of the
 // detectors changes with the dump on or off (tests: ChainEvalRegistrationTests "DumpV4..."). Header-only, C++14, no Windows headers.
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <string>
+#include <vector>
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#else
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
 
 namespace SourceIdentity
 {
@@ -190,5 +203,422 @@ namespace SourceIdentity
 			return "seq,t_s,shot_id,axis,N,n,geometry,parked,valid,stat,kernel,lines,credit_now,raw_now,newest_credit_s,llr_window,"
 				"shot_open,shot_open_id,shot_open_newest_s,closed_shots,closed_sum,pending,shot_key,shot_start_s,shot_met";
 		}
+
+		// SID-44: local-only suspicious-clip saver with hard rolling size cap and explicit off switch.
+		// Config key: source_id_save_suspicious_clips (default false = zero disk writes, zero allocations).
+		// Writes real bundle files into localDir, deletes evicted oldest bundles from disk, rejects UNC/network paths
+		// and path traversal, and logs the saved path + reason via logSink / LastLogLine(). Pure C++14, no Windows.h.
+		struct SuspiciousClipSettings
+		{
+			bool enabled = false;
+			uint64_t totalCapBytes = 256ULL * 1024ULL * 1024ULL;
+			uint64_t maxBundleBytes = 16ULL * 1024ULL * 1024ULL;
+			std::string localDir;
+			std::function<void(const std::string&)> logSink;
+		};
+
+		struct SuspiciousClipEntry
+		{
+			std::string path;
+			std::string reason;
+			uint64_t bytes = 0;
+		};
+
+		class SuspiciousClipSaver
+		{
+		public:
+			explicit SuspiciousClipSaver(const SuspiciousClipSettings& s = SuspiciousClipSettings()) : s_(s)
+			{
+				if (s_.enabled && !s_.localDir.empty() && !IsUncOrNetworkPath(s_.localDir))
+				{
+					const std::string cleanDir = NormalizeDir(s_.localDir);
+					SeedFromDiskIfNeeded(cleanDir);
+				}
+			}
+
+			void SetEnabled(bool on)
+			{
+				s_.enabled = on;
+				if (s_.enabled && !s_.localDir.empty() && !IsUncOrNetworkPath(s_.localDir))
+					SeedFromDiskIfNeeded(NormalizeDir(s_.localDir));
+			}
+			bool Enabled() const { return s_.enabled; }
+			void SetLogSink(std::function<void(const std::string&)> sink) { s_.logSink = std::move(sink); }
+			uint64_t TotalBytes() const { return totalBytes_; }
+			uint64_t EvictedCount() const { return evictedCount_; }
+			uint64_t SavedCount() const { return savedCount_; }
+			const std::string& LastSavedPath() const { return lastSavedPath_; }
+			const std::string& LastLogLine() const { return lastLogLine_; }
+			const std::string& LastError() const { return lastError_; }
+
+			// Writes a real bundle file of `bytes` bytes strictly under localDir on this computer (never uploaded).
+			// Rejects UNC/network paths (including mixed slashes) and filename traversal; writes to a temp file before
+			// evicting oldest bundles so a write failure never destroys prior bundles; checks std::remove return codes;
+			// seeds existing files from localDir so totalCapBytes holds across restarts.
+			bool SaveBundle(const std::string& fileName, const std::string& reason, const void* payload, uint64_t bytes, std::string* pathOut = nullptr)
+			{
+				lastError_.clear();
+				if (!s_.enabled)
+					return false;
+				if (s_.localDir.empty())
+				{
+					lastError_ = "localDir is empty";
+					return false;
+				}
+				if (IsUncOrNetworkPath(s_.localDir))
+				{
+					lastError_ = "UNC/network localDir rejected";
+					return false;
+				}
+				if (!IsSafeFileName(fileName))
+				{
+					lastError_ = "unsafe bundle filename rejected";
+					return false;
+				}
+				if (bytes == 0)
+				{
+					lastError_ = "bundle size is zero";
+					return false;
+				}
+				if (bytes > s_.maxBundleBytes)
+				{
+					lastError_ = "bundle exceeds maxBundleBytes";
+					return false;
+				}
+				if (bytes > s_.totalCapBytes)
+				{
+					lastError_ = "bundle exceeds totalCapBytes";
+					return false;
+				}
+
+				const std::string cleanDir = NormalizeDir(s_.localDir);
+				if (!EnsureLocalDir(cleanDir))
+				{
+					lastError_ = "failed to create localDir: " + cleanDir;
+					return false;
+				}
+				SeedFromDiskIfNeeded(cleanDir);
+
+				const char last = cleanDir[cleanDir.size() - 1];
+				const std::string sep = (last == '\\' || last == '/') ? "" : "\\";
+				const std::string fullPath = cleanDir + sep + fileName;
+				const std::string tempPath = fullPath + ".sidtmp";
+
+				// Write to a staging temp file FIRST so a write error never destroys previously saved bundles.
+				if (!WriteBundleFile(tempPath, reason, payload, bytes))
+				{
+					std::remove(tempPath.c_str());
+					lastError_ = "failed to write staged bundle file: " + tempPath;
+					return false;
+				}
+
+				// Compute projected total accounting for any existing entry at the exact same destination path.
+				uint64_t existingSameBytes = 0;
+				for (size_t i = 0; i < entries_.size(); ++i)
+				{
+					if (entries_[i].path == fullPath)
+					{
+						existingSameBytes = entries_[i].bytes;
+						break;
+					}
+				}
+				uint64_t projectedTotal = (totalBytes_ >= existingSameBytes ? totalBytes_ - existingSameBytes : 0ULL) + bytes;
+
+				// Evict oldest bundles (excluding fullPath itself if overwriting) and verify std::remove().
+				while (projectedTotal > s_.totalCapBytes)
+				{
+					size_t victimIdx = entries_.size();
+					for (size_t i = 0; i < entries_.size(); ++i)
+					{
+						if (entries_[i].path != fullPath)
+						{
+							victimIdx = i;
+							break;
+						}
+					}
+					if (victimIdx == entries_.size())
+						break;
+					const std::string victimPath = entries_[victimIdx].path;
+					const uint64_t victimBytes = entries_[victimIdx].bytes;
+					if (std::remove(victimPath.c_str()) != 0 && errno != ENOENT)
+					{
+						// Keep victim accounted in entries_ / totalBytes_ and abort cleanly without losing data.
+						std::remove(tempPath.c_str());
+						lastError_ = "failed to evict oldest bundle from disk: " + victimPath;
+						return false;
+					}
+					totalBytes_ = totalBytes_ >= victimBytes ? (totalBytes_ - victimBytes) : 0ULL;
+					projectedTotal = projectedTotal >= victimBytes ? (projectedTotal - victimBytes) : 0ULL;
+					entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(victimIdx));
+					++evictedCount_;
+				}
+
+				// If overwriting an existing bundle at fullPath, remove the old file before renaming staged tempPath.
+				bool hadSameEntry = false;
+				size_t sameIdx = entries_.size();
+				for (size_t i = 0; i < entries_.size(); ++i)
+				{
+					if (entries_[i].path == fullPath)
+					{
+						hadSameEntry = true;
+						sameIdx = i;
+						break;
+					}
+				}
+				if (hadSameEntry)
+				{
+					if (std::remove(fullPath.c_str()) != 0 && errno != ENOENT)
+					{
+						std::remove(tempPath.c_str());
+						lastError_ = "failed to replace existing bundle: " + fullPath;
+						return false;
+					}
+					totalBytes_ = totalBytes_ >= entries_[sameIdx].bytes ? (totalBytes_ - entries_[sameIdx].bytes) : 0ULL;
+					entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(sameIdx));
+				}
+				else
+				{
+					// Clear any untracked pre-existing file at fullPath so std::rename succeeds on Windows.
+					if (std::remove(fullPath.c_str()) != 0 && errno != ENOENT)
+					{
+						std::remove(tempPath.c_str());
+						lastError_ = "failed to clear destination bundle path: " + fullPath;
+						return false;
+					}
+				}
+
+				if (std::rename(tempPath.c_str(), fullPath.c_str()) != 0)
+				{
+					std::remove(tempPath.c_str());
+					lastError_ = "failed to commit staged bundle file: " + fullPath;
+					return false;
+				}
+
+				SuspiciousClipEntry e;
+				e.path = fullPath;
+				e.reason = reason;
+				e.bytes = bytes;
+				entries_.push_back(e);
+				totalBytes_ += bytes;
+				++savedCount_;
+				lastSavedPath_ = fullPath;
+				lastLogLine_ = "source_id_save_suspicious_clips: saved " + fullPath + " (" + std::to_string(bytes) +
+					" bytes, reason: " + reason + ")";
+				if (s_.logSink)
+					s_.logSink(lastLogLine_);
+				if (pathOut != nullptr)
+					*pathOut = fullPath;
+				return true;
+			}
+
+			// Convenience overload writing a deterministic `bytes`-byte bundle file tagged with `reason`.
+			bool SaveBundle(const std::string& fileName, const std::string& reason, uint64_t bytes, std::string* pathOut = nullptr)
+			{
+				return SaveBundle(fileName, reason, nullptr, bytes, pathOut);
+			}
+
+		private:
+			static bool IsUncOrNetworkPath(const std::string& p)
+			{
+				return p.size() >= 2 && (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/');
+			}
+
+			static std::string NormalizeDir(const std::string& raw)
+			{
+				std::string cleanDir = raw;
+				while (cleanDir.size() > 1 && (cleanDir[cleanDir.size() - 1] == '\\' || cleanDir[cleanDir.size() - 1] == '/'))
+				{
+					if (cleanDir.size() == 3 && cleanDir[1] == ':')
+						break;
+					cleanDir.erase(cleanDir.size() - 1);
+				}
+				return cleanDir;
+			}
+
+			static bool EndsWith(const std::string& s, const char* suffix)
+			{
+				const size_t n = std::strlen(suffix);
+				return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+			}
+
+			void SeedFromDiskIfNeeded(const std::string& cleanDir)
+			{
+				if (seeded_ && seededDir_ == cleanDir)
+					return;
+				seeded_ = true;
+				seededDir_ = cleanDir;
+				entries_.clear();
+				totalBytes_ = 0;
+
+				struct DiskItem
+				{
+					std::string name;
+					std::string path;
+					int64_t mtime = 0;
+					uint64_t bytes = 0;
+				};
+				std::vector<DiskItem> found;
+				const char last = cleanDir[cleanDir.size() - 1];
+				const std::string sep = (last == '\\' || last == '/') ? "" : "\\";
+#ifdef _WIN32
+				const std::string pattern = cleanDir + sep + "*";
+				struct __finddata64_t fd;
+				const intptr_t h = _findfirst64(pattern.c_str(), &fd);
+				if (h != -1)
+				{
+					do
+					{
+						if ((fd.attrib & _A_SUBDIR) != 0)
+							continue;
+						const std::string nm(fd.name);
+						if (nm == "." || nm == ".." || EndsWith(nm, ".sidtmp"))
+							continue;
+						DiskItem item;
+						item.name = nm;
+						item.path = cleanDir + sep + nm;
+						item.mtime = static_cast<int64_t>(fd.time_write);
+						item.bytes = fd.size > 0 ? static_cast<uint64_t>(fd.size) : 0ULL;
+						found.push_back(item);
+					} while (_findnext64(h, &fd) == 0);
+					_findclose(h);
+				}
+#else
+				DIR* d = opendir(cleanDir.c_str());
+				if (d != nullptr)
+				{
+					struct dirent* ent = nullptr;
+					while ((ent = readdir(d)) != nullptr)
+					{
+						const std::string nm(ent->d_name);
+						if (nm == "." || nm == ".." || EndsWith(nm, ".sidtmp"))
+							continue;
+						const std::string full = cleanDir + sep + nm;
+						struct stat st;
+						if (stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode))
+						{
+							DiskItem item;
+							item.name = nm;
+							item.path = full;
+							item.mtime = static_cast<int64_t>(st.st_mtime);
+							item.bytes = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0ULL;
+							found.push_back(item);
+						}
+					}
+					closedir(d);
+				}
+#endif
+				std::sort(found.begin(), found.end(), [](const DiskItem& a, const DiskItem& b) {
+					if (a.mtime != b.mtime)
+						return a.mtime < b.mtime;
+					return a.name < b.name;
+				});
+				for (size_t i = 0; i < found.size(); ++i)
+				{
+					SuspiciousClipEntry e;
+					e.path = found[i].path;
+					e.reason = "pre-existing";
+					e.bytes = found[i].bytes;
+					entries_.push_back(e);
+					totalBytes_ += e.bytes;
+				}
+			}
+
+			static bool IsSafeFileName(const std::string& name)
+			{
+				if (name.empty() || name == "." || name == "..")
+					return false;
+				if (name.find("..") != std::string::npos)
+					return false;
+				for (size_t i = 0; i < name.size(); ++i)
+				{
+					const char c = name[i];
+					if (c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+						return false;
+				}
+				return true;
+			}
+
+			static bool MakeOneDir(const std::string& dir)
+			{
+#ifdef _WIN32
+				if (_mkdir(dir.c_str()) == 0 || errno == EEXIST)
+					return true;
+#else
+				if (mkdir(dir.c_str(), 0755) == 0 || errno == EEXIST)
+					return true;
+#endif
+				return false;
+			}
+
+			static bool EnsureLocalDir(const std::string& dir)
+			{
+				if (dir.empty())
+					return false;
+				for (size_t i = 0; i < dir.size(); ++i)
+				{
+					if ((dir[i] == '\\' || dir[i] == '/') && i > 0)
+					{
+						if (i == 2 && dir[1] == ':')
+							continue;
+						const std::string prefix = dir.substr(0, i);
+						if (!MakeOneDir(prefix))
+							return false;
+					}
+				}
+				if (dir.size() == 3 && dir[1] == ':' && (dir[2] == '\\' || dir[2] == '/'))
+					return true;
+				return MakeOneDir(dir);
+			}
+
+			static bool WriteBundleFile(const std::string& fullPath, const std::string& reason, const void* payload, uint64_t bytes)
+			{
+				std::ofstream f(fullPath.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+				if (!f.is_open())
+					return false;
+				if (payload != nullptr)
+				{
+					const char* ptr = static_cast<const char*>(payload);
+					uint64_t rem = bytes;
+					while (rem > 0 && f.good())
+					{
+						const uint64_t chunk = rem > 65536ULL ? 65536ULL : rem;
+						f.write(ptr, static_cast<std::streamsize>(chunk));
+						ptr += chunk;
+						rem -= chunk;
+					}
+				}
+				else
+				{
+					const std::string header = "SID-CLIP-V1 reason=" + reason + "\n";
+					const uint64_t hdrBytes = header.size() < bytes ? static_cast<uint64_t>(header.size()) : bytes;
+					if (hdrBytes > 0)
+						f.write(header.data(), static_cast<std::streamsize>(hdrBytes));
+					uint64_t rem = bytes - hdrBytes;
+					char zeros[4096];
+					std::memset(zeros, 0, sizeof(zeros));
+					while (rem > 0 && f.good())
+					{
+						const uint64_t chunk = rem > sizeof(zeros) ? sizeof(zeros) : rem;
+						f.write(zeros, static_cast<std::streamsize>(chunk));
+						rem -= chunk;
+					}
+				}
+				f.flush();
+				const bool ok = f.good();
+				f.close();
+				return ok;
+			}
+
+			SuspiciousClipSettings s_;
+			std::vector<SuspiciousClipEntry> entries_;
+			uint64_t totalBytes_ = 0;
+			uint64_t evictedCount_ = 0;
+			uint64_t savedCount_ = 0;
+			bool seeded_ = false;
+			std::string seededDir_;
+			std::string lastSavedPath_;
+			std::string lastLogLine_;
+			std::string lastError_;
+		};
 	}
 }

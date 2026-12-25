@@ -23,5 +23,21 @@ namespace Vpv
 
 		// Applies pulldown_fixes / cadence_class_fixes toggles onto IngressState's detector and film clock.
 		void ApplyPulldownSettingsIfChanged(IngressState& state, bool fixes, bool classFixes);
+
+		// Must-Fix #4 (keep film lock on seek with timestamp break): when resync_event is not driving,
+		// a live seek reset (liveResetReq && !resetReq) on a locked film cadence keeps the lock AND
+		// sets absorb = true so a concurrent timestamp gap (gapBefore) does not reset m_pulldown.
+		inline bool ResolveKeepFilmLockOnLiveReset(
+			bool driving,
+			bool liveResetReq,
+			bool resetReq,
+			bool locked,
+			bool& outAbsorb)
+		{
+			const bool keep = !driving && liveResetReq && !resetReq && locked;
+			if (keep)
+				outAbsorb = true;
+			return keep;
+		}
 	}
 }

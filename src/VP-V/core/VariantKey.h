@@ -34,10 +34,67 @@ inline const char* PrecisionName(uint8_t p)
 // True when a pixel value stored at precision `p` keeps every code of a 12-bit pipeline (a 2x2 mean included).
 inline bool PrecisionTwelveBitSafe(uint8_t p) { return p == kPrecisionUnorm16 || p == kPrecisionFloat32; }
 
-// The variant axes (refs/126 s1.2; L-CORE adds STAGE, CROP, PARAM0/1 and the precision values). A zero field is "the
-// product's default"; VariantKey{} is the default variant (the lane's form). Keys are CANONICAL before use (Canonical(): a
-// field equal to the owner's declared default is 0, a size with one zero side is no size, a crop with a zero side or equal to
-// the owner's full frame is no crop), so two spellings of one variant share one spot. Contract: lead8/iface-L-CORE.md s4.
+// F183 + Review Point 4: Range validity. 0 = UNSTAMPED (NOT "unknown but equal"!).
+// Producers/readers that have not stamped kRangeLimited or kRangeFull are refused visibly ("range_unstamped").
+enum : uint8_t { kRangeUnstamped = 0, kRangeLimited = 1, kRangeFull = 2 };
+
+// F183: Plane form axis (unsplit raw frame vs split clean picture).
+enum : uint8_t { kPlaneFormDefault = 0, kPlaneFormRaw = 1, kPlaneFormClean = 2 };
+
+// Review Point 1: Split law axis (prevents multi-frame pass from feeding on its own output).
+enum : uint8_t { kSplitLawSingle = 0, kSplitLawMulti = 1 };
+
+// Review Point 2: Per-frame latched split form decided once before the first reader of frame `seq` runs.
+struct FrameSplitForm {
+    uint64_t seq = 0;
+    uint8_t splitLaw = kSplitLawSingle;
+    const char* fallbackReason = "";
+};
+
+inline const char* RangeName(uint8_t r)
+{
+    switch (r) {
+    case kRangeUnstamped: return "unstamped";
+    case kRangeLimited: return "limited";
+    case kRangeFull: return "full";
+    }
+    return "?";
+}
+
+inline const char* PlaneFormName(uint8_t pf)
+{
+    switch (pf) {
+    case kPlaneFormDefault: return "default";
+    case kPlaneFormRaw: return "raw";
+    case kPlaneFormClean: return "clean";
+    }
+    return "?";
+}
+
+inline const char* SplitLawName(uint8_t law)
+{
+    switch (law) {
+    case kSplitLawSingle: return "single";
+    case kSplitLawMulti: return "multi";
+    }
+    return "?";
+}
+
+// Review Point 3: Enforce pair symmetry on cross-frame comparisons (no mixed Multi/Single pairs).
+inline uint8_t ResolveSymmetricPairSplitLaw(uint8_t formA, uint8_t formB, const char** fallbackReason = nullptr)
+{
+    if (formA == formB) {
+        if (fallbackReason != nullptr)
+            *fallbackReason = "";
+        return formA;
+    }
+    if (fallbackReason != nullptr)
+        *fallbackReason = "mixed_pair_fallback_to_single";
+    return kSplitLawSingle;
+}
+
+// The variant axes (refs/126 s1.2; L-CORE adds STAGE, CROP, PARAM0/1 and the precision values; F183 appends RANGE, PLANE_FORM, SPLIT_LAW).
+// A zero field is "the product's default" except range where kRangeUnstamped (0) is refused visibly on range-sensitive products.
 struct VariantKey {
     uint8_t plane = 0;         // 0 = default plane (luma); 1.. = plane index + 1
     uint32_t width = 0;        // 0 = the product's own size
@@ -55,6 +112,10 @@ struct VariantKey {
     // PARAM0 / PARAM1 (lead 8 2026-11-14 05:2x for L-B5): generic owner-defined thresholds (e.g. P11 busy share lap_min / ext_min
     // in 1/16 tap code). The owner documents their meaning in its catalog row / interface.
     uint16_t param0 = 0, param1 = 0;
+    // F183 + Review Points 1 & 4 (append-only):
+    uint8_t range = kRangeUnstamped;       // kAxisRange     = 1u << 10 (0 = unstamped, refused visibly)
+    uint8_t planeForm = kPlaneFormDefault; // kAxisPlaneForm = 1u << 11
+    uint8_t splitLaw = kSplitLawSingle;    // kAxisSplitLaw  = 1u << 12
 
     enum : uint32_t {
         kAxisPlane = 1u << 0,
@@ -66,7 +127,10 @@ struct VariantKey {
         kAxisStage = 1u << 6,
         kAxisCrop = 1u << 7,
         kAxisParam0 = 1u << 8,
-        kAxisParam1 = 1u << 9
+        kAxisParam1 = 1u << 9,
+        kAxisRange = 1u << 10,
+        kAxisPlaneForm = 1u << 11,
+        kAxisSplitLaw = 1u << 12
     };
 
     static uint8_t StageAfter(uint8_t pipelineSlotId) { return uint8_t(pipelineSlotId + 1u); }
@@ -87,10 +151,14 @@ struct VariantKey {
         return (plane ? uint32_t(kAxisPlane) : 0u) | (width && height ? uint32_t(kAxisSize) : 0u) | (scale ? uint32_t(kAxisScale) : 0u)
                | (codeUnit ? uint32_t(kAxisCodeUnit) : 0u) | (sigmaMilli ? uint32_t(kAxisSigma) : 0u)
                | (precision ? uint32_t(kAxisPrecision) : 0u) | (stage ? uint32_t(kAxisStage) : 0u)
-               | (HasCrop() ? uint32_t(kAxisCrop) : 0u) | (param0 ? uint32_t(kAxisParam0) : 0u) | (param1 ? uint32_t(kAxisParam1) : 0u);
+               | (HasCrop() ? uint32_t(kAxisCrop) : 0u) | (param0 ? uint32_t(kAxisParam0) : 0u) | (param1 ? uint32_t(kAxisParam1) : 0u)
+               | (range != kRangeUnstamped ? uint32_t(kAxisRange) : 0u)
+               | (planeForm != kPlaneFormDefault ? uint32_t(kAxisPlaneForm) : 0u)
+               | (splitLaw != kSplitLawSingle ? uint32_t(kAxisSplitLaw) : 0u);
     }
     // `defaults`: the owner's own form (its plane / size / scale ...); a field equal to it means "the default". The owner's
     // full frame for the crop axis is defaults.width x defaults.height when given (a crop covering it is no crop).
+    // Point 4: Canonical() never erases an explicit range stamp (kRangeLimited / kRangeFull) to kRangeUnstamped (0).
     VariantKey Canonical(const VariantKey& defaults = VariantKey()) const
     {
         VariantKey k = *this;
@@ -104,6 +172,9 @@ struct VariantKey {
         if (k.stage == defaults.stage) k.stage = 0;
         if (k.param0 == defaults.param0) k.param0 = 0;
         if (k.param1 == defaults.param1) k.param1 = 0;
+        // Never erase k.range to kRangeUnstamped: explicit limited/full stamps stay distinct and non-default.
+        if (k.planeForm == defaults.planeForm) k.planeForm = kPlaneFormDefault;
+        if (k.splitLaw == defaults.splitLaw) k.splitLaw = kSplitLawSingle;
         const bool fullFrame = defaults.width != 0 && defaults.height != 0 && k.cropX == 0 && k.cropY == 0
                                && k.cropW == defaults.width && k.cropH == defaults.height;
         const bool sameAsDefault = k.cropX == defaults.cropX && k.cropY == defaults.cropY && k.cropW == defaults.cropW
@@ -139,6 +210,9 @@ struct VariantKey {
         mix(cropH, 4);
         mix(param0, 2);
         mix(param1, 2);
+        mix(range, 1);
+        mix(planeForm, 1);
+        mix(splitLaw, 1);
         return h == 0 ? 1u : h;
     }
     std::string Text() const
@@ -165,6 +239,9 @@ struct VariantKey {
         }
         if (param0) add("p0", param0);
         if (param1) add("p1", param1);
+        if (range != kRangeUnstamped) t += (t.empty() ? "" : ",") + std::string("range=") + RangeName(range);
+        if (planeForm != kPlaneFormDefault) t += (t.empty() ? "" : ",") + std::string("plane_form=") + PlaneFormName(planeForm);
+        if (splitLaw != kSplitLawSingle) t += (t.empty() ? "" : ",") + std::string("split_law=") + SplitLawName(splitLaw);
         return t;
     }
 };
@@ -173,15 +250,16 @@ inline bool operator==(const VariantKey& a, const VariantKey& b)
 {
     return a.plane == b.plane && a.width == b.width && a.height == b.height && a.scale == b.scale && a.codeUnit == b.codeUnit
            && a.sigmaMilli == b.sigmaMilli && a.precision == b.precision && a.stage == b.stage && a.cropX == b.cropX
-           && a.cropY == b.cropY && a.cropW == b.cropW && a.cropH == b.cropH && a.param0 == b.param0 && a.param1 == b.param1;
+           && a.cropY == b.cropY && a.cropW == b.cropW && a.cropH == b.cropH && a.param0 == b.param0 && a.param1 == b.param1
+           && a.range == b.range && a.planeForm == b.planeForm && a.splitLaw == b.splitLaw;
 }
 inline bool operator!=(const VariantKey& a, const VariantKey& b) { return !(a == b); }
 inline bool operator<(const VariantKey& a, const VariantKey& b)
 {
     return std::make_tuple(a.plane, a.width, a.height, a.scale, a.codeUnit, a.sigmaMilli, a.precision, a.stage, a.cropX, a.cropY,
-                           a.cropW, a.cropH, a.param0, a.param1)
+                           a.cropW, a.cropH, a.param0, a.param1, a.range, a.planeForm, a.splitLaw)
            < std::make_tuple(b.plane, b.width, b.height, b.scale, b.codeUnit, b.sigmaMilli, b.precision, b.stage, b.cropX, b.cropY,
-                             b.cropW, b.cropH, b.param0, b.param1);
+                             b.cropW, b.cropH, b.param0, b.param1, b.range, b.planeForm, b.splitLaw);
 }
 
 }  // namespace VpSkeleton

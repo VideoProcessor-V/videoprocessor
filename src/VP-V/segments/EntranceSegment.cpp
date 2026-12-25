@@ -498,6 +498,8 @@ namespace EntranceSegment
 			run.path = Path::CrossfadeFrom;
 			run.factorX = *b.rebaseFromFactorX;
 			run.factorY = *b.rebaseFromFactor;
+			run.hasKernelOverride = request.hasKernelOverride;
+			run.kernelOverride = request.kernelOverride;
 			RunStages(run, frame);
 			return run.ready;
 		}

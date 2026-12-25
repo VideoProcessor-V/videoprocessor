@@ -25,6 +25,16 @@ namespace DvHostFidelity
 		bool lastFrameSceneRefresh = false;
 		bool hasSceneRefreshSequence = false;
 		uint64_t lastSceneRefreshSequence = 0;
+		// CO-36: visible +/-1 frame-off dynamic metadata sequence detector.
+		bool hasLastMetadataSequence = false;
+		uint64_t lastMetadataSequence = 0;
+		int64_t lastMetadataSeqDelta = 0;
+		uint64_t metadataSeqMismatchCount = 0;
+		// F59 (B4-CRIT-01): per-scene late-table fallback latch so trims never jump mid-scene.
+		bool sceneLatchActive = false;
+		bool sceneStartedOnLateTableFallback = false;
+		bool hasSceneLatchCounter = false;
+		uint64_t lastSceneLatchCounter = 0;
 		pl_peak_detect_params peakDetectScratch = {};
 		bool haveLastReset = false;
 		std::chrono::steady_clock::time_point lastReset;
@@ -61,6 +71,9 @@ namespace DvHostFidelity
 		bool temporalActive = false;
 		uint64_t sourceSequence = 0;
 		pl_renderer processingRenderer = nullptr;
+		// CO-36: optional dynamic metadata sequence carried with frame/DM for +/-1 frame-off detection.
+		bool hasMetadataSequence = false;
+		uint64_t metadataSequence = 0;
 	};
 
 	struct PrimariesCache
@@ -100,6 +113,8 @@ namespace DvHostFidelity
 	const VpvDolbyVisionMetadata* EffectiveDvMetadataForStage(bool originalPathway, bool dvVpMapping, const VpvDolbyVisionMetadata* dm);
 	bool ApplyL5PeakDetectCrop(bool trustedAvailable, int trustedLeft, int trustedTop, int trustedRight, int trustedBottom, const VpvDolbyVisionMetadata* dm, int width, int height, pl_peak_detect_params& scratch, pl_render_params& frameParams, const pl_rect2df* imageCrop);
 	void OnDvResyncRelatch(FrameState& st, ColorMapSwitchState& sw, pl_renderer processingRenderer, pl_color_map_params* colorMapParams = nullptr);
+	bool UpdateSceneLateTableFallbackLatch(FrameState& st, bool newScene, bool onLateTableFallback);
+	void NoteDynamicMetadataSequence(FrameState& st, uint64_t frameSequence, uint64_t metadataSequence);
 	std::string StatusText(const DvFidelity::Switches& sw, const FrameState& st, const ColorMapSwitchState& cm);
 	std::string HeldSwitches(const DvFidelity::Switches& sw);   // review M-3: the switches the temporal hold holds
 	void RgbHexagonHueEval(const double pos[3], double kr, double kg, double kb, const double sat[6], const double hueDeg[6], bool evalSat, bool evalHue, double& outSat, double& outDeltaRad);

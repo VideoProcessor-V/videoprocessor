@@ -4,6 +4,7 @@
 #include "ChainEstimator.h"
 #include "SidGates.h"
 
+#include <VP-V/core/Radix2Fft.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/source_analysis/identity/SidDiagDump.h>
 
@@ -14,6 +15,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <limits>
 #include <mutex>
@@ -34,6 +36,124 @@ namespace SourceIdentity
 			}
 
 			int ClampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+			// SID-11: derived 1.0-decade (10x = 1/10) spectral roll-off threshold matching ChainResidualSpectrum.h:43
+			// double-scaling spectral collapse law. True 1/2 upscales retain >> 0.10 excess power in [1.05*f_N(1/4), 0.90*f_N(1/2)],
+			// whereas genuine 1/4 upscales collapse below 0.10 in the stopband above f_N(1/4).
+			constexpr double kHarmonicRollOffThreshold = 0.10;
+
+			// SID-11: measures excess Hann-windowed segment PSD ratio between [1.05*f_N(nLo), 0.90*f_N(nHi)] and
+			// [0.15*f_N(nLo), 0.90*f_N(nLo)] using the shared U28 Radix2Fft (same normalization as InterlacedForensics.h:668).
+			// Returns 0.0 when the HF band fails the lineGateFactor^2 noise-floor gate or baseband energy is below floorP/16.
+			double MeasureSubHarmonicHfBandRatio(
+				const LineSet& ls,
+				int nLo,
+				int nHi,
+				double floorCodes,
+				double lineGateFactor,
+				std::vector<double>& scratch)
+			{
+				if (ls.count < 1 || ls.length < 64 || ls.axisLen < 64 ||
+					nLo <= 0 || nHi <= nLo || nHi >= ls.axisLen ||
+					!std::isfinite(floorCodes) || !(floorCodes > 0.0))
+				{
+					return 0.0;
+				}
+				int fftN = kSegPx;
+				while (fftN > ls.length && fftN > 64)
+					fftN >>= 1;
+				if (fftN < 64)
+					return 0.0;
+
+				const int half = fftN / 2;
+				const double rLo = static_cast<double>(nLo) / static_cast<double>(ls.axisLen);
+				const double rHi = static_cast<double>(nHi) / static_cast<double>(ls.axisLen);
+				const double cutLo = rLo * static_cast<double>(half);
+				const double cutHi = rHi * static_cast<double>(half);
+
+				// Band boundaries derived from ChainResidualSpectrum.h:15-17 (0.15..0.90 baseband, +0.05 guard to 0.90*cutHi).
+				const int baseLo = (std::max)(2, static_cast<int>(std::ceil(0.15 * cutLo)));
+				const int baseHi = (std::min)(half - 2, static_cast<int>(std::floor(0.90 * cutLo)));
+				const int hfLo = (std::max)(baseHi + 1, static_cast<int>(std::ceil(1.05 * cutLo)));
+				const int hfHi = (std::min)(half - 1, static_cast<int>(std::floor(0.90 * cutHi)));
+				if (baseLo > baseHi || hfLo > hfHi)
+					return 0.0;
+
+				const int winLen = (std::min)(ls.length, fftN);
+				const size_t n = static_cast<size_t>(fftN);
+				const size_t psdLen = static_cast<size_t>(half + 1);
+				scratch.assign(5u * n + psdLen, 0.0);
+				double* win = scratch.data();
+				double* twRe = win + n;
+				double* twIm = twRe + n;
+				double* re = twIm + n;
+				double* im = re + n;
+				double* psd = im + n;
+
+				double winEnergy = 0.0;
+				for (int i = 0; i < winLen; ++i)
+				{
+					const double w = 0.5 - 0.5 * std::cos(2.0 * kPi * (static_cast<double>(i) + 0.5) / static_cast<double>(winLen));
+					win[static_cast<size_t>(i)] = w;
+					winEnergy += w * w;
+				}
+				if (!(winEnergy > 0.0))
+					return 0.0;
+
+				size_t bitRev[kSegPx];
+				VpCore::Radix2Fft::BuildBitReverse(n, bitRev);
+				VpCore::Radix2Fft::BuildStageTwiddles(n, twRe, twIm);
+
+				int totalSegs = 0;
+				for (int li = 0; li < ls.count; ++li)
+				{
+					const double* line = ls.Line(li);
+					int start = 0;
+					bool done = false;
+					while (!done)
+					{
+						VpCore::Radix2Fft::WindowedSegmentSpectrum(line + start, winLen, win, n, bitRev, twRe, twIm, re, im);
+						VpCore::Radix2Fft::AccumulatePower(re, im, baseLo, hfHi, half, false, psd);
+						++totalSegs;
+						if (ls.length <= fftN)
+							done = true;
+						else
+						{
+							const int nextStart = start + fftN;
+							const int tailStart = ls.length - fftN;
+							if (start == tailStart)
+								done = true;
+							else if (nextStart + fftN <= ls.length)
+								start = nextStart;
+							else
+								start = tailStart;
+						}
+					}
+				}
+				if (totalSegs <= 0)
+					return 0.0;
+
+				const double norm = winEnergy * static_cast<double>(totalSegs);
+				double baseSum = 0.0;
+				for (int k = baseLo; k <= baseHi; ++k)
+					baseSum += psd[static_cast<size_t>(k)];
+				double hfSum = 0.0;
+				for (int k = hfLo; k <= hfHi; ++k)
+					hfSum += psd[static_cast<size_t>(k)];
+
+				const double baseMean = baseSum / (static_cast<double>(baseHi - baseLo + 1) * norm);
+				const double hfMean = hfSum / (static_cast<double>(hfHi - hfLo + 1) * norm);
+				const double floorP = floorCodes * floorCodes;
+				const double gateMult = lineGateFactor * lineGateFactor;
+				if (!(hfMean > gateMult * floorP))
+					return 0.0;
+				const double excessBase = (std::max)(0.0, baseMean - floorP);
+				const double excessHf = (std::max)(0.0, hfMean - floorP);
+				// Derived from ChainEdgeStats.h:114 (floorGuardDivisor = 4.0 -> floorP / 16).
+				if (!(excessBase > floorP / 16.0))
+					return 0.0;
+				return excessHf / excessBase;
+			}
 		}
 
 		struct ChainEstimator::State : public std::enable_shared_from_this<ChainEstimator::State>
@@ -186,6 +306,8 @@ namespace SourceIdentity
 			// evaluationMask = gated features honoured because they came with the construction settings (offline evaluation only).
 			std::atomic<uint32_t> gatedRuntimeMask{ 0u };
 			std::atomic<uint64_t> cGatedRuntimeRequests{ 0 }, cLiveFloorHeldNoNull{ 0 }, cAbrMarksForJoint{ 0 };
+			std::atomic<uint64_t> cWorkerExceptions{ 0 };
+			std::string lastWorkerException;
 			std::atomic<uint32_t> evaluationMask{ 0u };
 			int64_t lastAbrMarkUs = -1;              // SID fix H2: t0 of the newest ABR step mark (joint entry pre-step guard)
 			bool lastClassicalOnlyBlocked = false;   // SID fix M8: the classical-only refusal notice is posted on its edge only
@@ -214,6 +336,16 @@ namespace SourceIdentity
 					t += " | EVALUATION ONLY (construction settings): " + Gates::Names(evalMask);
 				if (cLiveFloorHeldNoNull.load(std::memory_order_relaxed) != 0u)
 					t += " | live empirical floor held to shadow: no calibrated null";
+				const uint64_t workerEx = cWorkerExceptions.load(std::memory_order_relaxed);
+				if (workerEx != 0u)
+				{
+					std::string exMsg;
+					{
+						std::lock_guard<std::mutex> lk(statusMutex);
+						exMsg = lastWorkerException;
+					}
+					t += " | worker exceptions: " + std::to_string(workerEx) + (exMsg.empty() ? std::string() : " (" + exMsg + ")");
+				}
 				return t;
 			}
 			// SOTA #1-#3 counters (zero while switches are OFF):
@@ -261,6 +393,7 @@ namespace SourceIdentity
 			StaticPatchWorkspace staticRankWs[2];
 			EwaJincWorkspace ewaJincWs;
 			std::vector<double> ewaPatchBuf;
+			std::vector<double> harmonicScratch;      // SID-11: hoisted FFT scratch for chain-alone sub-harmonic roll-off check
 			Governor gov;
 			EvidenceLog log;
 			Geometry::HeldState held;
@@ -1316,7 +1449,48 @@ namespace SourceIdentity
 						if (stopping)
 							return;
 					}
-					Pump();
+					try
+					{
+						Pump();
+					}
+					catch (const std::exception& e)
+					{
+						cWorkerExceptions.fetch_add(1, std::memory_order_relaxed);
+						try
+						{
+							const std::string msg = e.what() ? e.what() : "std::exception";
+							{
+								std::lock_guard<std::mutex> lk(statusMutex);
+								lastWorkerException = msg;
+							}
+							log.PostNotice(std::string("Source identity worker caught exception: ") + msg);
+						}
+						catch (...)
+						{
+							try
+							{
+								log.PostNotice("Source identity worker caught exception (notice allocation failed)");
+							}
+							catch (...)
+							{
+							}
+						}
+					}
+					catch (...)
+					{
+						cWorkerExceptions.fetch_add(1, std::memory_order_relaxed);
+						try
+						{
+							{
+								std::lock_guard<std::mutex> lk(statusMutex);
+								lastWorkerException = "unknown exception";
+							}
+							log.PostNotice("Source identity worker caught unknown exception");
+						}
+						catch (...)
+						{
+						}
+					}
 				}
 			}
 
@@ -1643,6 +1817,9 @@ namespace SourceIdentity
 				interlacedWs.Reset();
 				ewaJincWs.Reset();
 				evidence.Reset();
+				haveShotStart = false;
+				shotStartUs = 0;
+				shotStartedNow = false;
 				if (stepMarkOn)
 				{
 					stepMark.Reset(StepMarkReason::ResetDiscontinuity);
@@ -1802,7 +1979,7 @@ namespace SourceIdentity
 			// ---- SID r2: R4 enabler (opt-in diagnostic dump, no decision change) ------------------------------------------
 			// VP_SID_R4_DUMP_PATH = an absolute scratch file: every Process appends, per axis, the exact-stage statistic of EVERY conventional
 			// size (scaling.geometry SourceGeometrySet.h) on all the sampled lines, by a verifier of its own (nothing the decision reads is
-			// touched). Columns: seq,timeUs,axis,N,n,valid,stat,kernel,lines. Cleared by unsetting the variable.
+			// touched). Columns: seq,timeUs,rasterW,rasterH,axis,N,n,valid,stat,kernel,lines. Cleared by unsetting the variable.
 			void ConfigureR4Dump()
 			{
 				dumpPath.clear();
@@ -1839,7 +2016,7 @@ namespace SourceIdentity
 				if (!f)
 					return;
 				if (dumpRows == 0)
-					f << "seq,timeUs,axis,N,n,valid,stat,kernel,lines\n";
+					f << "seq,timeUs,rasterW,rasterH,axis,N,n,valid,stat,kernel,lines\n";
 				std::size_t count = 0;
 				const Scaling::GeometrySet::Geometry* geoms = Scaling::GeometrySet::Geometries(count);
 				for (int a = 0; a < 2; ++a)
@@ -1875,7 +2052,7 @@ namespace SourceIdentity
 					for (size_t i = 0; i < vr.candidates.size(); ++i)
 					{
 						const CandidateResult& cr = vr.candidates[i];
-						f << seq << ',' << timeUs << ',' << a << ',' << N << ',' << cr.nProposed << ',' << (cr.valid ? 1 : 0) << ',' << cr.stat << ','
+						f << seq << ',' << timeUs << ',' << rasterW << ',' << rasterH << ',' << a << ',' << N << ',' << cr.nProposed << ',' << (cr.valid ? 1 : 0) << ',' << cr.stat << ','
 							<< cr.kernel << ',' << cr.lineCount << '\n';
 						++dumpRows;
 					}
@@ -3676,20 +3853,124 @@ namespace SourceIdentity
 				}
 				ReadingOutput out[2];
 				bool anyReset = false;
+				FieldEvidence feAxis[2];
 				for (int a = 0; a < 2; ++a)
 				{
-					FieldEvidence fe;
 					if (run[a].have)
 					{
 						const AxisSummary sum = evidence.Summary(a);
-						fe = MakeFieldEvidence(sum, run[a].up, run[a].ls.axisLen, cfg.reading, &run[a].vr);
+						feAxis[a] = MakeFieldEvidence(sum, run[a].up, run[a].ls.axisLen, cfg.reading, &run[a].vr);
 						lastAxisLen[a] = run[a].ls.axisLen;
 					}
+				}
+				// SID-11: chain-alone sub-harmonic roll-off disambiguation (runs when jointLatch is OFF; keeps kJointLatchE1cPassed = false).
+				// When the leading upscaled hypothesis nLo is a sub-harmonic (n/2, n/3, 2n/3) of a positive-evidence candidate nHi < N
+				// and the picture retains real HF energy between f_N(nLo) and f_N(nHi) above kHarmonicRollOffThreshold, keep nHi.
+				if (!jointLatchOn)
+				{
+					bool disambiguatedAxis[2] = { false, false };
+					double ownLlrAxis[2] = { 0.0, 0.0 };
+					for (int a = 0; a < 2; ++a)
+					{
+						if (!run[a].have || !feAxis[a].evaluated || !feAxis[a].informative || feAxis[a].hold)
+							continue;
+						const bool nativeLeads = feAxis[a].nativeEvals > 0 && feAxis[a].nativeLlr > 0.0 &&
+							(!feAxis[a].hasBest || feAxis[a].nativeLlr > feAxis[a].bestLlr);
+						if (nativeLeads || !feAxis[a].hasBest || !(feAxis[a].bestLlr > 0.0))
+							continue;
+						const int N = run[a].ls.axisLen;
+						const int nLo = feAxis[a].bestN;
+						if (nLo <= 0 || nLo >= N)
+							continue;
+						std::vector<int> activeNs;
+						evidence.ActiveCandidateNs(a, activeNs);
+						int bestHi = 0;
+						double bestHiLlr = 0.0;
+						for (size_t i = 0; i < activeNs.size(); ++i)
+						{
+							const int candN = activeNs[i];
+							if (candN <= nLo || candN >= N)
+								continue;
+							if (!IsSubHarmonicRatio(nLo, candN))
+								continue;
+							const double candLlr = evidence.LlrAtN(a, candN);
+							if (candLlr > 0.0 && (bestHi == 0 || candLlr > bestHiLlr || (candLlr == bestHiLlr && candN > bestHi)))
+							{
+								bestHi = candN;
+								bestHiLlr = candLlr;
+							}
+						}
+						if (bestHi > 0)
+						{
+							const double hfRatio = MeasureSubHarmonicHfBandRatio(
+								run[a].ls, nLo, bestHi, floorCodes, cfg.evidence.lineGateFactor, harmonicScratch);
+							uint32_t harmBits = 0u;
+							const int picked = DisambiguateSubHarmonicRollOff(nLo, bestHi, hfRatio, kHarmonicRollOffThreshold, harmBits);
+							if (picked == bestHi)
+							{
+								feAxis[a].bestN = bestHi;
+								feAxis[a].reason |= harmBits;
+								ownLlrAxis[a] = bestHiLlr;
+								disambiguatedAxis[a] = true;
+							}
+						}
+					}
+					if (disambiguatedAxis[0] || disambiguatedAxis[1])
+					{
+						for (int a = 0; a < 2; ++a)
+						{
+							if (!run[a].have || !feAxis[a].hasBest)
+								continue;
+							if (!disambiguatedAxis[a])
+							{
+								const double own = evidence.LlrAtN(a, feAxis[a].bestN);
+								ownLlrAxis[a] = own > -1e8 ? own : (feAxis[a].bestLlr - feAxis[a].prior);
+							}
+						}
+						for (int a = 0; a < 2; ++a)
+						{
+							if (!run[a].have || !feAxis[a].hasBest || !(ownLlrAxis[a] > 0.0))
+								continue;
+							const int o = 1 - a;
+							double prior = 0.0;
+							if (run[o].have && feAxis[o].hasBest && ownLlrAxis[o] > 0.0 && feAxis[a].axisLen > 0 && feAxis[o].axisLen > 0)
+							{
+								if (cfg.evidence.pairPrior)
+								{
+									const int nx = a == 0 ? feAxis[a].bestN : feAxis[o].bestN;
+									const int ny = a == 0 ? feAxis[o].bestN : feAxis[a].bestN;
+									prior = Scaling::GeometrySet::AgreeingPair(nx, feAxis[0].axisLen, ny, feAxis[1].axisLen, rasterW, rasterH)
+										? cfg.evidence.agreementBonus : -cfg.evidence.agreementBonus;
+								}
+								else
+								{
+									const double ra = static_cast<double>(feAxis[a].bestN) / static_cast<double>(feAxis[a].axisLen);
+									const double ro = static_cast<double>(feAxis[o].bestN) / static_cast<double>(feAxis[o].axisLen);
+									prior = (std::fabs(ra - ro) <= cfg.evidence.agreementTolerance * ra)
+										? cfg.evidence.agreementBonus : -cfg.evidence.agreementBonus;
+								}
+							}
+							feAxis[a].prior = prior;
+							feAxis[a].bestLlr = ownLlrAxis[a] + prior;
+							feAxis[a].summaryAboveC1 = feAxis[a].bestLlr >= thr.c1;
+						}
+						if (cfg.evidence.pairPrior && feAxis[0].summaryAboveC1 && feAxis[1].summaryAboveC1 &&
+							!Scaling::GeometrySet::AgreeingPair(feAxis[0].bestN, feAxis[0].axisLen, feAxis[1].bestN, feAxis[1].axisLen, rasterW, rasterH))
+						{
+							feAxis[0].summaryAboveC1 = false;
+							feAxis[1].summaryAboveC1 = false;
+							feAxis[0].reason |= kReasonNonConventional;
+							feAxis[1].reason |= kReasonNonConventional;
+						}
+					}
+				}
+				for (int a = 0; a < 2; ++a)
+				{
 					EvalContext ctx;
 					ctx.seq = s.seq;
 					ctx.timeUs = s.timeUs;
 					ctx.activeAreaChanged = (flags & kEvAreaChanged) != 0u;
-					out[a] = reader[a].Step(fe, ctx);
+					out[a] = reader[a].Step(feAxis[a], ctx);
 					if (out[a].resetEvidence)
 					{
 						evidence.ResetAxis(a);
@@ -3927,7 +4208,21 @@ namespace SourceIdentity
 				latchedPower.store(latchedWithPower, std::memory_order_release);
 				acquiringIntervalMs.store(gov.Plan(false).intervalSec * 1000.0, std::memory_order_release);
 				const GovernorPlan plan = gov.Plan(latchedWithPower);
-				nextDueMs.store(t0 + plan.intervalSec * 1000.0, std::memory_order_release);
+				const double plannedDue = t0 + plan.intervalSec * 1000.0;
+				// L1: do not overwrite an earlier pending acquiring/immediate re-test due time.
+				if (dwell || nativeHeld)
+				{
+					double curDue = nextDueMs.load(std::memory_order_acquire);
+					while (!(curDue > t0 && curDue < plannedDue))
+					{
+						if (nextDueMs.compare_exchange_weak(curDue, plannedDue, std::memory_order_acq_rel))
+							break;
+					}
+				}
+				else
+				{
+					nextDueMs.store(plannedDue, std::memory_order_release);
+				}
 				intervalMs.store(plan.intervalSec * 1000.0, std::memory_order_release);
 
 				bool havePostGovComb = calibratedDepthForensics;
@@ -4187,6 +4482,7 @@ namespace SourceIdentity
 				c.staticRankMotionAbstains = cStaticRankMotionAbstains.load(std::memory_order_relaxed);
 				c.ewaJincVerifications = cEwaJincVerifications.load(std::memory_order_relaxed);
 				c.phaseRefineFallbacks = cPhaseRefineFallbacks.load(std::memory_order_relaxed);
+				c.workerExceptions = cWorkerExceptions.load(std::memory_order_relaxed);
 				return c;
 			}
 

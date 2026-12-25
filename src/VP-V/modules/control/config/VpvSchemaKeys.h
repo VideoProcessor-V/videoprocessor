@@ -165,6 +165,10 @@ namespace ProfileSchemaHooks
 				return V(ParseInteger(value, 1, 50, n));
 			}
 			if (key == "grain_sep_repeat_gate") return V(IsChoice(value, { "auto", "off" }));
+			if (key == "grain_sep_neighbours") return V(IsChoice(value, { "auto", "6", "8", "12" }));
+			if (key == "grain_sep_dct_shifts") return V(IsChoice(value, { "2", "4" }));
+			if (key == "grain_sep_kappa") return V(value.find('/') == std::string::npos && IsNumberInRange(value, 0.5, 3.0));
+			if (key == "source_id_save_suspicious_clips") return V(IsChoice(value, { "on", "off" }));
 			// Wave B (T-A5): HDMI link-depth auto-match (auto | 8 | 10 | 12; default auto).
 			if (key == "output_depth") return V(IsChoice(value, { "auto", "8", "10", "12" }));
 			// Temporal Detail v2 (TD-S7 + TD-U1..U5 + Wave B T-A3/T-A7; off by default; Original pathway forces off).

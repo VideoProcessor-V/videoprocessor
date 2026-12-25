@@ -346,14 +346,39 @@ namespace Vpv
 			// The ahead pair's whole-frame motion, worked out exactly as the engine does for its own record (MotionAhead::FlowGlobal on the
 			// forward vectors and costs, one engine cell = cellEnginePx x enginePxToSource source px, usable at ambiguity < 0.9). Runs on the
 			// camera WORKER (audit F3), pure CPU.
-			void AheadGlobal(CameraLink::AheadCopy& out)
+			// F89: pass the validated active picture rectangle (from the identity store or shared P4 black-bar validator)
+			// into FlowGlobal so static black bars do not outvote the active picture's camera pan.
+			void AheadGlobal(CameraLink::AheadCopy& out, FrameAnalysis::Store* store, const void* host)
 			{
 				float g[4] = {}, second[4] = {};
 				if (out.haveProducerGlobal)   // W1-C3: the producer voted it once (same FlowGlobal, same inputs, general on): read, not recomputed
 					for (int k = 0; k < 4; ++k)
 						g[k] = out.producerGlobal[k];
 				else
-					MotionAhead::FlowGlobal(out.forward, out.forwardCost, out.gridW, out.gridH, g, second);
+				{
+					int activeRect[4] = {};
+					bool hasActiveRect = false;
+					CameraModel::Rect pic{};
+					if (ReadIdentityPicture(store, out.pairTo, &pic) == FrameDescribed::Present)
+						hasActiveRect = CameraLink::ComputeAheadActiveRect(out, pic, activeRect);
+					if (!hasActiveRect && host != nullptr && out.engineW > 0 && out.engineH > 0 && out.enginePxToSource > 0.0)
+					{
+						const double ey = (out.enginePxToSourceY > 0.0) ? out.enginePxToSourceY : out.enginePxToSource;
+						const int rasterW = static_cast<int>(std::lround(static_cast<double>(out.engineW) * out.enginePxToSource));
+						const int rasterH = static_cast<int>(std::lround(static_cast<double>(out.engineH) * ey));
+						VpSkeleton::SceneRecordReader::ActivePictureRect p4Pic{};
+						if (VpSkeleton::SceneRecordReader::AcquireValidatedActivePictureForOwner(host, out.pairTo, rasterW, rasterH, p4Pic))
+						{
+							pic.left = static_cast<double>(p4Pic.left);
+							pic.top = static_cast<double>(p4Pic.top);
+							pic.right = static_cast<double>(p4Pic.right);
+							pic.bottom = static_cast<double>(p4Pic.bottom);
+							hasActiveRect = CameraLink::ComputeAheadActiveRect(out, pic, activeRect);
+						}
+					}
+					MotionAhead::FlowGlobal(out.forward, out.forwardCost, out.gridW, out.gridH, g, second,
+						true, hasActiveRect ? activeRect : nullptr);
+				}
 				out.globalValid = g[3] > 0.5f && g[2] < 0.9f;
 				out.globalX = out.CellSourcePx() * static_cast<double>(g[0]);
 				out.globalY = out.CellSourcePxY() * static_cast<double>(g[1]);
@@ -805,7 +830,7 @@ namespace Vpv
 				// outputs on the seed's 16-px grid (the grid that sizes the camera graph). The on-time target is the skeleton lane (below).
 				st.core->SetAheadSource([engine](uint64_t seq, float tol, CameraLink::AheadCopy& out) { return TakeAhead(*engine, seq, tol, out); },
 					[sp, store](const CameraLink::FieldCopy& f, CameraLink::PairDescription& d) { return DescribeAhead(*sp, store, f, d); },
-					[](CameraLink::AheadCopy& c) { AheadGlobal(c); });
+					[sp, store](CameraLink::AheadCopy& c) { AheadGlobal(c, store, sp ? sp->host : nullptr); });
 				st.core->SetAheadGrid(sf.sourceGridW, sf.sourceGridH);
 				st.core->SetP2EpochSource([engine]() { return engine->FieldEra(); });   // any thread (IVectorEngine::FieldEra)
 				st.core->SetAheadConsistency(sf.consistencyPx);

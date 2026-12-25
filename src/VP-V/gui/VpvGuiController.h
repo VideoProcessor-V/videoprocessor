@@ -562,3 +562,13 @@ namespace VpvGui
 		uint32_t rendererGeneration,
 		const std::function<void(const CString&, uint32_t)>& showDetail);
 } // namespace VpvGui
+
+namespace AppBootstrap
+{
+	// B9: shared declaration for VpvAppBootstrap.cpp and VpvGuiHost.cpp live shutdown teardown.
+	bool EvaluateDialogModalExit(CVideoProcessorDlg& dlg,
+		INT_PTR modalResult,
+		bool fatalErrorRaised,
+		const VpvGui::ShutdownWorkersContext& workersCtx,
+		const VpvGui::ShutdownRendererSources& rendererSources);
+} // namespace AppBootstrap

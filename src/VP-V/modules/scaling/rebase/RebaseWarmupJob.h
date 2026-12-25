@@ -83,16 +83,17 @@ namespace VpRebaseWarmup
 			}
 		};
 
-		// F-07: Source-only contract signature for FactorsInForce::Covers/Allowed/Hold.
-		// Excludes presentation target dims/crop and float source.crop so window resizes and
-		// automatic_crop steps never drop an active re-base to 1.0 or double-flush histories.
+		// F-07 + F35 (Route 2): Source-only contract signature for FactorsInForce::Covers/Allowed/Hold.
+		// Excludes presentation target dims/crop, float source.crop, AND settings `revision` so window
+		// resizes, automatic_crop steps, and unrelated shader/LUT settings applies never drop an active
+		// re-base to 1.0 mid-shot (while keeping `kernel` so kernel switches remain distinct).
 		template <class Sink>
 		inline bool VisitSourceSignature(unsigned long long revision, const pl_frame& source, int kernel, Sink& sink)
 		{
+			(void)revision;
 			if (source.num_planes <= 0 || source.num_planes > PL_MAX_PLANES || !source.planes[0].texture)
 				return false;
 			sink.Text("rebase_src");
-			sink.Int(static_cast<long long>(revision));
 			sink.Int(kernel);
 			sink.Int(source.num_planes);
 			sink.Int(static_cast<long long>(source.repr.sys));

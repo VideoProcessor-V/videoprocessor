@@ -284,6 +284,8 @@ struct OwnerFill {
     // bypass ConversionLoop / SourceFrameTap), Acquire on a worker thread may use the base fill
     // strictly when canFillOffThread(host, seq) returns true (preserving WrongThread otherwise).
     std::function<bool(const void*, uint64_t)> canFillOffThread;
+    // F183 (Review Point 4): when true, Acquire refuses v.range == kRangeUnstamped visibly ("range_unstamped").
+    bool requireRangeStamp = false;
 };
 
 // The lane's slots as the first G2 source (SkeletonAcquireLane.h binds it). Default variant only.
@@ -844,6 +846,23 @@ public:
     // True when an active Entry::Filling for (id, seq, form, v) currently holds an EnterLaneWait guard.
     bool HasLaneWaiter(ProductId id, uint64_t seq, AcquireForm form, VariantKey v = VariantKey()) const;
 
+    // F34 Review Point 2: Per-frame latched split form decided once before the first reader of frame `seq` runs.
+    // Once latched for `seq` in the current epoch, subsequent LatchFrameSplitForm calls keep the first latched form
+    // so every reader of frame `seq` receives the exact same splitLaw.
+    FrameSplitForm LatchFrameSplitForm(uint64_t seq, uint8_t splitLaw, const char* fallbackReason = "");
+    FrameSplitForm FrameSplitFormOf(uint64_t seq, bool* latchedOut = nullptr) const;
+    // F34 Review Point 3: Count visible mixed-pair fallbacks to Single/Single on cross-frame comparisons.
+    void NoteMixedPairFallback()
+    {
+        std::lock_guard<std::mutex> g(mutex_);
+        ++mixedPairFallbacks_;
+    }
+    uint64_t MixedPairFallbacks() const
+    {
+        std::lock_guard<std::mutex> g(mutex_);
+        return mixedPairFallbacks_;
+    }
+
 private:
     struct Key {
         ProductId id;
@@ -1098,6 +1117,8 @@ private:
     bool optionalFillsAllowed_ = true;   // B6 H-1 / M-3: false when OverloadArbiter enters FillOff
     std::set<Key> discardedInFlightKeys_; // B6 L-1: keys evicted while Entry::Filling stay refused as FrameReleased
     std::set<uint64_t> droppedSeqs_;      // Queue-dropped frames in this epoch refused atomically under mutex_
+    std::map<uint64_t, FrameSplitForm> frameSplitForms_; // F34 Point 2: immutable per-frame latched splitLaw in current epoch
+    uint64_t mixedPairFallbacks_ = 0;     // F34 Point 3: visible counter of mixed Multi/Single pair fallbacks to Single
 };
 
 }  // namespace VpSkeleton

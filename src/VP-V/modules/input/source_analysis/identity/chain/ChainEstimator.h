@@ -245,6 +245,7 @@ namespace SourceIdentity
 			uint64_t staticRankMotionAbstains = 0;
 			uint64_t ewaJincVerifications = 0;
 			uint64_t phaseRefineFallbacks = 0;
+			uint64_t workerExceptions = 0;   // L3: uncaught exceptions caught in worker Run()
 		};
 
 		// What one evaluation tested, per axis and candidate (the calibration dump of the harness reads it; any other observer may).

@@ -100,6 +100,14 @@ namespace Vpv
 		bool IsVpvOwnedKey(const std::string& normalizedSection,
 			const std::string& normalizedKey,
 			const std::string& rawValue = std::string());
+		// True iff the key/value is rejected by Bill's own validators and therefore must be
+		// stripped from Bill's in-memory ConfigFile when loading an unsplit mixed host file.
+		// Any key+value accepted by Bill (including all Bill dithering modes, Bill chroma_upscaler
+		// values, subtitle_hold_ms/subtitle_near_bar_px, bounded_invalid_capture_recovery, and
+		// decklink rgb_*_packing) returns false so pure Bill files stay 100% untouched.
+		bool IsBillIncompatibleVpvKey(const std::string& normalizedSection,
+			const std::string& normalizedKey,
+			const std::string& rawValue = std::string());
 		bool IsVpvSharedKey(const std::string& normalizedSection,
 			const std::string& normalizedKey);
 

@@ -191,8 +191,8 @@ namespace LedDrive
 			++unloggedWriteFailures;
 			if (!writeFailureLogged || failedAt - lastWriteFailureLog >= seconds(10))
 			{
-				DebugLog::Log("Dynamic Drive: projector write of \"%s\" failed: %s (%d failed write(s) since the last report)",
-					Printable(command).c_str(), error.c_str(), unloggedWriteFailures);
+				DebugLog::Log("Dynamic Drive: projector write of \"%s\" failed: %s (%d failed write(s) since the last report; total consecutive=%d)",
+					Printable(command).c_str(), error.c_str(), unloggedWriteFailures, writeFailures);
 				writeFailureLogged = true;
 				lastWriteFailureLog = failedAt;
 				unloggedWriteFailures = 0;

@@ -5,6 +5,7 @@
 // Declarations for VP-V profile policy helpers compiled in VpvSchemaValidation.cpp,
 // kept outside Bill's untouched RendererProfileConfig.h / DisplayRuleExpression.h.
 
+#include <ConfigFile.h>
 #include <DisplayRuleExpression.h>
 #include <RendererProfileConfig.h>
 
@@ -157,5 +158,142 @@ namespace Vpv
 			std::string& outProfileName,
 			std::string& outSection,
 			std::string* errorOut = nullptr);
+
+		// F15 / F109 / S8: ONE shared precedence order used by BOTH OnSettingsLoaded and OnApplyApplicationState:
+		//   1. Base defaults ([vprenderer.Default] / [vprenderer.<group>.Default] + any matched "default" rule),
+		//   2. Rule-matched sidecar profile sections (in rule order),
+		//   3. Host-selected / manually chosen profile sections LAST (including a manually chosen "Default"
+		//      when manualSelection == true, so manual choice ALWAYS wins over matching rules).
+		struct SidecarSectionApplyEntry
+		{
+			std::string section;
+			std::string name;
+			bool contentGated = false;
+			bool manualSelection = false;
+		};
+
+		inline std::vector<SidecarSectionApplyEntry> OrderSidecarSectionsForApply(
+			const ConfigFile& vpvConfig,
+			const DisplayRuleExpression::ValueLookup& effectiveRuleLookup,
+			const std::vector<SidecarSectionApplyEntry>& hostSelectedSections,
+			bool evaluateSidecarRules,
+			std::string* sidecarRuleErrOut = nullptr)
+		{
+			if (sidecarRuleErrOut)
+				sidecarRuleErrOut->clear();
+			std::vector<SidecarSectionApplyEntry> ordered;
+			std::set<std::string> seen;
+
+			if (!evaluateSidecarRules)
+			{
+				for (const auto& entry : hostSelectedSections)
+				{
+					const std::string normSec = ConfigFile::NormalizeName(entry.section);
+					if (seen.insert(normSec).second)
+						ordered.push_back(entry);
+				}
+				return ordered;
+			}
+
+			// Pre-validate host-selected sections before Tier 1 so any manually chosen profile
+			// (including a manually chosen "Default" per S8) is deferred past Tier 1/1b/2 to Tier 3
+			// and always wins last over matching rules.
+			std::vector<SidecarSectionApplyEntry> validatedHostSections;
+			validatedHostSections.reserve(hostSelectedSections.size());
+			std::set<std::string> manualDeferredKeys;
+			for (const auto& entry : hostSelectedSections)
+			{
+				const std::string normSec = ConfigFile::NormalizeName(entry.section);
+				const std::string normName = ConfigFile::NormalizeName(entry.name);
+				bool allowSec = true;
+				bool contentGated = entry.contentGated;
+				std::string rawWhen;
+				if (vpvConfig.TryGetString(entry.section, "when", rawWhen))
+				{
+					const std::string trimmedWhen = ConfigFile::Trim(rawWhen);
+					if (!trimmedWhen.empty())
+					{
+						int spec = 0;
+						std::string whenErr;
+						Vpv::RuleExpression::Expression expr;
+						allowSec = expr.Compile(trimmedWhen, whenErr, false)
+							&& expr.Matches(effectiveRuleLookup, spec, whenErr);
+						if (allowSec && expr.Variables().count("content") != 0)
+							contentGated = true;
+					}
+				}
+				if (!allowSec)
+					continue;
+				validatedHostSections.push_back({ entry.section, entry.name, contentGated, entry.manualSelection });
+				if (normName != "default" || entry.manualSelection)
+					manualDeferredKeys.insert(normSec);
+			}
+
+			// Tier 1: unmatched base default sections first (deferring any manually chosen Default to Tier 3).
+			static const char* const kBaseDefaults[] = {
+				"vprenderer.default",
+				"vprenderer.display.default",
+				"vprenderer.input.default",
+				"vprenderer.scaling.default",
+				"vprenderer.motion.default",
+				"vprenderer.viewport.default"
+			};
+			for (size_t i = 0; i < sizeof(kBaseDefaults) / sizeof(kBaseDefaults[0]); ++i)
+			{
+				const char* defSec = kBaseDefaults[i];
+				if (manualDeferredKeys.count(defSec) != 0)
+					continue;
+				std::string rawWhen;
+				const bool hasWhen = vpvConfig.TryGetString(defSec, "when", rawWhen);
+				if (vpvConfig.HasSection(defSec) && (!hasWhen || ConfigFile::Trim(rawWhen).empty()) &&
+					seen.insert(defSec).second)
+				{
+					ordered.push_back({ defSec, "default", false, false });
+				}
+			}
+
+			std::vector<MatchedSection> sidecarMatched;
+			if (SelectSidecarRendererSections(
+					vpvConfig, effectiveRuleLookup, sidecarMatched, sidecarRuleErrOut))
+			{
+				// Tier 1b: any rule-matched "default" sections before non-default overrides
+				// (deferring manually chosen "Default" to Tier 3).
+				for (const auto& m : sidecarMatched)
+				{
+					if (ConfigFile::NormalizeName(m.name) != "default")
+						continue;
+					if (manualDeferredKeys.count(m.section) != 0)
+						continue;
+					if (seen.insert(m.section).second)
+						ordered.push_back({ m.section, m.name, m.contentGated, false });
+				}
+				// Tier 2: rule-matched non-default sidecar profile sections (in rule order),
+				// deferring any manually chosen section to Tier 3 so manual choice always wins.
+				for (const auto& m : sidecarMatched)
+				{
+					if (ConfigFile::NormalizeName(m.name) == "default")
+						continue;
+					if (manualDeferredKeys.count(m.section) != 0)
+						continue;
+					if (seen.insert(m.section).second)
+						ordered.push_back({ m.section, m.name, m.contentGated, false });
+				}
+			}
+
+			// Tier 3: host-selected / manually chosen profile sections LAST.
+			for (const auto& entry : validatedHostSections)
+			{
+				const std::string normSec = ConfigFile::NormalizeName(entry.section);
+				if (seen.count(normSec) != 0)
+					continue;
+				// F15 / S8: never let an automatic host-order "default" section overwrite an already-applied
+				// profile, while an explicit manual "Default" choice MUST apply last and win over matching rules.
+				if (ConfigFile::NormalizeName(entry.name) == "default" && !entry.manualSelection && !ordered.empty())
+					continue;
+				seen.insert(normSec);
+				ordered.push_back(entry);
+			}
+			return ordered;
+		}
 	}
 }

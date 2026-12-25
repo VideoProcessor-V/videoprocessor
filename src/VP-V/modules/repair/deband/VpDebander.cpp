@@ -246,6 +246,8 @@ if (p.x < sz.x && p.y < sz.y) {
         vec4 rv = vec4(texture(src, sp * inv).xyz, 0.0) - p10_base_rgb_at(sp, hi, p10_cu, p10_cu_cr, p10_cu_b);
 #elif defined(P10_GRAIN_DUAL)
         vec4 rv = vec4(texture(src, sp * inv).xy, 0.0, 0.0) - p10_base_dual_at(sp, hi, p10_cu, p10_cu_cr);
+#elif defined(P10_MULTI_SPLIT)
+        vec4 rv = vec4(p10_multi_clean_at(sp, hi, p10_cu), 0.0, 0.0, 0.0);
 #else
         vec4 rv = vec4(texture(src, sp * inv).x, 0.0, 0.0, 0.0) - p10_base_at(sp, hi, p10_cu);
 #endif
@@ -568,6 +570,20 @@ vec4 p10_base_at(vec2 sp, ivec2 hi, float cu)
     float c0 = gs_fetch(ivec2(i0.x, i1.y)).w;
     float d0 = gs_fetch(i1).w;
     return vec4(mix(mix(a, b, fr.x), mix(c0, d0, fr.x), fr.y) * cu, 0.0, 0.0, 0.0);
+}
+)GLSL";
+		const char* const P10_MULTI_CLEAN_HELPER_GLSL = R"GLSL(
+float p10_multi_clean_at(vec2 sp, ivec2 hi, float cu)
+{
+    vec2 q = clamp(sp - vec2(0.5), vec2(0.0), vec2(hi));
+    ivec2 i0 = ivec2(floor(q));
+    ivec2 i1 = min(i0 + ivec2(1), hi);
+    vec2 fr = q - vec2(i0);
+    float a = texelFetch(p10_multi_clean_d, i0, 0).x;
+    float b = texelFetch(p10_multi_clean_d, ivec2(i1.x, i0.y), 0).x;
+    float c0 = texelFetch(p10_multi_clean_d, ivec2(i0.x, i1.y), 0).x;
+    float d0 = texelFetch(p10_multi_clean_d, i1, 0).x;
+    return mix(mix(a, b, fr.x), mix(c0, d0, fr.x), fr.y) * cu;
 }
 )GLSL";
 		const char* const P10_BASE_DUAL_HELPER_GLSL = R"GLSL(
@@ -1285,7 +1301,7 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 					return false;
 				}
 			}
-			const bool useHold = weightIn != nullptr;
+			bool useHold = weightIn != nullptr;
 			const bool useGrain = haveField && params.grainError != nullptr && !useSplit;
 			// The plane's pixels in field (native luma) pixels.
 			const float toField[2] = {
@@ -1882,6 +1898,12 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 						return false;
 					};
 
+					// F183 Review Point 4 (HIGH #5): stamp explicit range from source.repr.levels; leave PL_COLOR_LEVELS_UNKNOWN
+					// unstamped (kRangeUnstamped) so unknown range is visibly refused rather than silently assumed limited.
+					const uint8_t sourceRangeStamp =
+						(source.repr.levels == PL_COLOR_LEVELS_FULL) ? VpSkeleton::kRangeFull
+						: ((source.repr.levels == PL_COLOR_LEVELS_LIMITED) ? VpSkeleton::kRangeLimited : VpSkeleton::kRangeUnstamped);
+
 					if (ycbcr && inComps == 1 && plane <= 2)
 					{
 						int logicalChromaPlane = plane;
@@ -1902,9 +1924,57 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 						else
 						{
 							const VpSkeleton::ProductId grainProd = (plane == 0) ? VpSkeleton::kP10GrainSplit : VpSkeleton::kP10cGrainSplitChroma;
-							const VpSkeleton::VariantKey gKey = (plane == 0)
+							uint8_t frameSplitLaw = VpSkeleton::kSplitLawSingle;
+							if (plane == 0)
+							{
+								// F34 Review Point 2: decide and latch one split form per frame BEFORE the first reader runs.
+								bool latched = false;
+								VpSkeleton::FrameSplitForm latchedForm = params.memo->FrameSplitFormOf(params.sequence, &latched);
+								if (!latched)
+								{
+									const GrainSplit::Gpu::MultiFrameOfferActiveFn offerActive =
+										GrainSplit::Gpu::MultiFrameOfferActiveHook().load(std::memory_order_acquire);
+									if (offerActive != nullptr && offerActive(params.memo->Host(), params.sequence)
+										&& params.memo->HasOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Gpu))
+									{
+										(void)params.memo->Acquire(VpSkeleton::kP10gGrainLevel, params.sequence, VpSkeleton::AcquireForm::Gpu);
+										latchedForm = params.memo->FrameSplitFormOf(params.sequence, &latched);
+									}
+									if (!latched)
+									{
+										latchedForm = params.memo->LatchFrameSplitForm(
+											params.sequence, VpSkeleton::kSplitLawSingle, "single_frame_default");
+									}
+								}
+								frameSplitLaw = latchedForm.splitLaw;
+								// F34 Review Point 3 (HIGH #4): enforce cross-frame pair symmetry on temporal hold (weightSequence <-> sequence).
+								if (useHold && weightSequence != 0u && weightSequence != params.sequence)
+								{
+									bool prevLatched = false;
+									const VpSkeleton::FrameSplitForm prevForm = params.memo->FrameSplitFormOf(weightSequence, &prevLatched);
+									if (prevLatched)
+									{
+										const char* pairFallback = "";
+										const uint8_t symLaw = VpSkeleton::ResolveSymmetricPairSplitLaw(frameSplitLaw, prevForm.splitLaw, &pairFallback);
+										if (pairFallback != nullptr && pairFallback[0] != '\0')
+										{
+											params.memo->NoteMixedPairFallback();
+											// Never blend Single and Multi weights across a transition frame.
+											useHold = false;
+										}
+										else
+										{
+											frameSplitLaw = symLaw;
+										}
+									}
+								}
+							}
+							VpSkeleton::VariantKey gKey = (plane == 0)
 								? GrainSplit::Gpu::VariantFor(w, h, splitScale, params.colorDepth, planeRect, planeStage)
 								: GrainSplit::Gpu::ChromaVariantFor(logicalChromaPlane, w, h, splitScale, params.colorDepth, planeRect, planeStage);
+							gKey.range = sourceRangeStamp;
+							gKey.planeForm = VpSkeleton::kPlaneFormClean;
+							gKey.splitLaw = frameSplitLaw;
 							tryAcquireP10(grainProd, gKey, splitScale, expectedB, 0, plane == 0 ? "kP10GrainSplit" : "kP10cGrainSplitChroma", memoGrain, p10Frame, p10Cu);
 						}
 					}
@@ -1926,7 +1996,10 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 							// fall back cleanly to separate Cb (plane 1) + Cr (plane 2) acquires when pair variant is declined.
 							bool pairOk = false;
 							{
-								const VpSkeleton::VariantKey pairKey = GrainSplit::Gpu::ChromaPairVariantFor(w, h, splitScale, params.colorDepth, planeRect, planeStage);
+								VpSkeleton::VariantKey pairKey = GrainSplit::Gpu::ChromaPairVariantFor(w, h, splitScale, params.colorDepth, planeRect, planeStage);
+								pairKey.range = sourceRangeStamp;
+								pairKey.planeForm = VpSkeleton::kPlaneFormClean;
+								pairKey.splitLaw = VpSkeleton::kSplitLawSingle;
 								VpSkeleton::AcquireResult pairRes = params.memo->Acquire(
 									VpSkeleton::kP10cGrainSplitChroma, params.sequence, VpSkeleton::AcquireForm::Gpu, pairKey);
 								if (pairRes.Ok() && pairRes.gpu.resource != nullptr)
@@ -1957,8 +2030,14 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 								// Fallback: map texture component 0 -> p10Frame (gs_fetch) and texture component 1 -> p10FrameCr (gs_fetch_cr).
 								const int comp0LogicalPlane = swappedVu ? 2 : 1;
 								const int comp1LogicalPlane = swappedVu ? 1 : 2;
-								const VpSkeleton::VariantKey c0Key = GrainSplit::Gpu::ChromaVariantFor(comp0LogicalPlane, w, h, splitScale, params.colorDepth, planeRect, planeStage);
-								const VpSkeleton::VariantKey c1Key = GrainSplit::Gpu::ChromaVariantFor(comp1LogicalPlane, w, h, splitScale, params.colorDepth, planeRect, planeStage);
+								VpSkeleton::VariantKey c0Key = GrainSplit::Gpu::ChromaVariantFor(comp0LogicalPlane, w, h, splitScale, params.colorDepth, planeRect, planeStage);
+								c0Key.range = sourceRangeStamp;
+								c0Key.planeForm = VpSkeleton::kPlaneFormClean;
+								c0Key.splitLaw = VpSkeleton::kSplitLawSingle;
+								VpSkeleton::VariantKey c1Key = GrainSplit::Gpu::ChromaVariantFor(comp1LogicalPlane, w, h, splitScale, params.colorDepth, planeRect, planeStage);
+								c1Key.range = sourceRangeStamp;
+								c1Key.planeForm = VpSkeleton::kPlaneFormClean;
+								c1Key.splitLaw = VpSkeleton::kSplitLawSingle;
 								const bool c0Ok = tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, c0Key, splitScale, expectedB, 0,
 									swappedVu ? "kP10cGrainSplitChroma(Cr)" : "kP10cGrainSplitChroma(Cb)", memoGrain, p10Frame, p10Cu);
 								const bool c1Ok = c0Ok && tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, c1Key, splitScale, expectedB, 1,
@@ -1993,6 +2072,9 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 							}
 							VpSkeleton::VariantKey gKey = GrainSplit::Gpu::VariantFor(w, h, splitScale, params.colorDepth, planeRect, planeStage);
 							gKey.plane = static_cast<uint8_t>(logical + 1);
+							gKey.range = sourceRangeStamp;
+							gKey.planeForm = VpSkeleton::kPlaneFormClean;
+							gKey.splitLaw = VpSkeleton::kSplitLawSingle;
 							if (!tryAcquireP10(VpSkeleton::kP10GrainSplit, gKey, splitScale, expectedB, tc,
 								kRgbNames[tc], *grainSlots[tc], *frameSlots[tc], *cuSlots[tc]))
 								allRgbP10 = false;
@@ -2218,6 +2300,7 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 			const bool useP10 = useSplit && p10Frame != nullptr;
 			const bool useP10Rgb = useP10 && p10FrameCr != nullptr && p10FrameB != nullptr;
 			const bool useP10Dual = useP10 && p10FrameCr != nullptr && !useP10Rgb;
+			const bool useP10Multi = useP10 && !useP10Dual && !useP10Rgb && p10Frame->HasMultiFrameSplit();
 			// Blur reach of one base read in full px: 2r + 1 (odd edge) + 1 (low bilinear) + 1 (base bilinear).
 			const int footHalf = useP10 ? GrainSplit::V3HalfRadius(GrainSplit::DefaultParams().sigmaBase * splitScale)
 				: GrainPreserve::LowRadius(VpUnit::BandFromBase::kSigmaLow * splitScale);
@@ -2249,6 +2332,8 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 				if (useP10)
 				{
 					GrainSplit::Gpu::BindView(*p10Frame, descScratch);
+					if (useP10Multi)
+						descScratch.push_back(Sampled("p10_multi_clean_d", p10Frame->EffectiveCleanTex(), false));
 					if (useP10Dual || useP10Rgb)
 						GrainSplit::Gpu::BindViewCr(*p10FrameCr, descScratch);
 					if (useP10Rgb)
@@ -2378,7 +2463,14 @@ vec2 split_foot_dual(vec2 sp, vec2 ref, vec2 lo, vec2 hi, float r, float cu0, fl
 							headerScratch += P10_BASE_DUAL_HELPER_GLSL;
 					}
 					else
+					{
 						headerScratch += P10_BASE_HELPER_GLSL;
+						if (useP10Multi)
+						{
+							headerScratch += "#define P10_MULTI_SPLIT 1\n";
+							headerScratch += P10_MULTI_CLEAN_HELPER_GLSL;
+						}
+					}
 				}
 				if (!useP10)
 				{

@@ -34,9 +34,11 @@ namespace VectorDemand
 		TextureRestore, ResidualStabilise, TemporalDetail,
 		// SK-W stage D: the camera fit (P7) wants the verified field of every pair (P3 and the pair it reads), so declaring it starts the
 		// engine like any source-field consumer. Appended: the indices above never move.
-		CameraFit
+		CameraFit,
+		// F34: multi-frame grain separation consumer (reports "grain separation", never "residual stabilise").
+		GrainSeparation
 	};
-	constexpr int kConsumerCount = 15;
+	constexpr int kConsumerCount = 16;
 
 	enum class Domain { Synthesis, Output, SourceField, SourceStatistics };
 
@@ -56,7 +58,8 @@ namespace VectorDemand
 		case Consumer::TextureRestore:
 		case Consumer::ResidualStabilise:
 		case Consumer::TemporalDetail:
-		case Consumer::CameraFit: return Domain::SourceField;
+		case Consumer::CameraFit:
+		case Consumer::GrainSeparation: return Domain::SourceField;
 		case Consumer::SourceMonitorPan:
 		case Consumer::MotionIntent: return Domain::SourceStatistics;
 		}
@@ -71,7 +74,7 @@ namespace VectorDemand
 	inline bool Starts(Consumer c)
 	{
 		return c == Consumer::SigmaDelta || c == Consumer::ResidualStabilise ||
-			c == Consumer::TemporalDetail || c == Consumer::CameraFit;
+			c == Consumer::TemporalDetail || c == Consumer::CameraFit || c == Consumer::GrainSeparation;
 	}
 
 	// The reuse-only consumers read vectors that a user already produces; they never start the engine (deband_vp alone starts nothing,
@@ -110,6 +113,7 @@ namespace VectorDemand
 		case Consumer::ResidualStabilise: return "residual stabilise";
 		case Consumer::TemporalDetail: return "temporal detail";
 		case Consumer::CameraFit: return "camera fit";
+		case Consumer::GrainSeparation: return "grain separation";
 		}
 		return "?";
 	}

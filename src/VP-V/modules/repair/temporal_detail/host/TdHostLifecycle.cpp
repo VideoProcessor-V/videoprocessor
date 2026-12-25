@@ -169,14 +169,13 @@ namespace TdV2
 			: nullptr;
 		if (ov != nullptr)
 		{
-			if (ov->step == VpSkeleton::OverloadStep::FeatureOff)
-			{
-				effective = TdTier::OffBudget;
-			}
-			else if (static_cast<uint8_t>(ov->step) >= static_cast<uint8_t>(VpSkeleton::OverloadStep::TdStepDown) ||
+			if (ov->step == VpSkeleton::OverloadStep::FeatureOff ||
+				static_cast<uint8_t>(ov->step) >= static_cast<uint8_t>(VpSkeleton::OverloadStep::TdStepDown) ||
 				(ov->tdTier > 0u && ov->tdTier < cappedFull))
 			{
-				const uint8_t clamped = (std::min<uint8_t>)(ov->tdTier, cappedFull);
+				// F25 (OD:1196): weaken Temporal Detail under overload, never drop to tier 0 / OffBudget while active.
+				const uint8_t minActiveTier = (cappedFull > 0u) ? 1u : 0u;
+				const uint8_t clamped = (std::max<uint8_t>)(minActiveTier, (std::min<uint8_t>)(ov->tdTier, cappedFull));
 				effective = static_cast<TdTier>(clamped);
 			}
 		}

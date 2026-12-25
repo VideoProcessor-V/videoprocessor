@@ -82,12 +82,15 @@ namespace LedDrive
 		std::string PublishedProfileProblem() const;
 		uint64_t ProfileProblemGeneration() const { return profileProblemGeneration.load(std::memory_order_acquire); }
 		std::shared_ptr<LedDriveModule> Module() const;
+		// F181: monotonic generation bumped whenever the published LedDriveModule instance changes.
+		uint64_t ModuleGeneration() const { return moduleGeneration.load(std::memory_order_acquire); }
 		// led_lookahead_ms: the LED's own walk depth (0 without a module or an observer).
 		size_t WantedLookaheadFrames() const;
 
 	protected:
 		std::shared_ptr<QueuedFrameStatistics::IObserver>& walkObserver;
 		std::shared_ptr<LedDriveModule> module;   // atomic access only
+		std::atomic<uint64_t> moduleGeneration{ 0 };
 		std::atomic<double> gammaBoost{ 0.0 };
 		std::atomic<double> compensationEotf{ 2.41 };
 		std::atomic<double> knee{ 0.08 };

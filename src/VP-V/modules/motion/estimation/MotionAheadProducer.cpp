@@ -1995,6 +1995,7 @@ namespace MotionAhead
 		flow->halfH = s.halfH;
 		flow->gridW = (s.halfW + 3) / 4;
 		flow->gridH = (s.halfH + 3) / 4;
+		ApplyActivePictureToFlow(*flow, s.toSeq);
 		// Reads one stream's staging copies (flow, cost; forward then backward) into `f`; false (error set) on a map failure.
 		auto readStream = [&](Flow& f, CComPtr<ID3D11Texture2D>* flowRead, CComPtr<ID3D11Texture2D>* costRead, bool reportSharedError) {
 			const size_t cells = static_cast<size_t>(f.gridW) * f.gridH;
@@ -2055,6 +2056,7 @@ namespace MotionAhead
 			cameraFlow->halfH = flow->halfH;
 			cameraFlow->gridW = flow->gridW;
 			cameraFlow->gridH = flow->gridH;
+			ApplyActivePictureToFlow(*cameraFlow, s.toSeq);
 			if (!readStream(*cameraFlow, s.camFlowRead, s.camCostRead, false))
 			{
 				cameraFlow.reset();
@@ -3272,6 +3274,7 @@ namespace MotionAhead
 			flow->halfH = halfH;
 			flow->gridW = (halfW + NvOpticalFlow::Engine::Grid - 1) / NvOpticalFlow::Engine::Grid;
 			flow->gridH = (halfH + NvOpticalFlow::Engine::Grid - 1) / NvOpticalFlow::Engine::Grid;
+			ApplyActivePictureToFlow(*flow, job.sequence);
 			const size_t cells = static_cast<size_t>(flow->gridW) * static_cast<size_t>(flow->gridH);
 			flow->forward.resize(cells * 2);
 			flow->backward.resize(cells * 2);

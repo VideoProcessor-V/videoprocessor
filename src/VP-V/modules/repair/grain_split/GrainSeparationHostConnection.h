@@ -45,6 +45,77 @@ namespace Vpv
 				return status_;
 			}
 
+			static GrainSplit::LevelGpu::TemporalRuntimeConfig BuildTemporalConfig(
+				const VpvRenderer::Fields& settings,
+				bool originalPathway,
+				int queueAhead,
+				bool lowLatency)
+			{
+				GrainSplit::LevelGpu::TemporalRuntimeConfig cfg;
+				cfg.mode = originalPathway
+					? GrainLevel::GrainSeparationMode::Off
+					: settings.grainSeparation;
+				const int sharePct = (std::max)(1, (std::min)(50, settings.grainSeparationStepdownShare));
+				cfg.stepdownShare = static_cast<double>(sharePct) / 100.0;
+				cfg.params.repeatGate = settings.grainSepRepeatGate;
+				// Owner-ordered F34 sub-settings: dctShifts (2 | 4), kappa (0.5..3.0), neighbours (auto | 6 | 8 | 12).
+				cfg.params.dctShifts = (settings.grainSepDctShifts == 2) ? 2 : 4;
+				if (std::isfinite(settings.grainSepKappa) && settings.grainSepKappa >= 0.5 && settings.grainSepKappa <= 3.0)
+					cfg.params.neighbourKappa = settings.grainSepKappa;
+				if (settings.grainSepNeighbours == "6")
+				{
+					cfg.params.backFrames = 6;
+					cfg.params.aheadFrames = 0;
+				}
+				else if (settings.grainSepNeighbours == "8")
+				{
+					cfg.params.backFrames = 6;
+					cfg.params.aheadFrames = 2;
+				}
+				else if (settings.grainSepNeighbours == "12")
+				{
+					cfg.params.backFrames = 8;
+					cfg.params.aheadFrames = 4;
+				}
+				cfg.queueAhead = queueAhead;
+				cfg.lowLatency = lowLatency;
+				return cfg;
+			}
+
+			GrainSplit::LevelGpu::TemporalFrameOffer BuildFrameOfferBase(
+				double sourceRateHz,
+				double nowMs,
+				int queueAhead,
+				bool lowLatency,
+				bool discontinuity,
+				bool confirmedCut,
+				int motionEpoch,
+				bool motionEngineOn,
+				bool confirmedFade,
+				bool wantPixelOutputs) const
+			{
+				const bool wasFading = prevConfirmedFade_.exchange(confirmedFade, std::memory_order_acq_rel);
+				GrainSplit::LevelGpu::TemporalFrameOffer offer;
+				offer.nowMs = nowMs;
+				offer.sourceHz = sourceRateHz > 0.0 ? sourceRateHz : 0.0;
+				offer.sourcePeriodMs = sourceRateHz > 0.0 ? (1000.0 / sourceRateHz) : 0.0;
+				offer.queueAhead = queueAhead;
+				offer.lowLatency = lowLatency;
+				if (discontinuity)
+					offer.reset = GrainLevel::Reset::MotionEpoch;
+				else if (confirmedCut)
+					offer.reset = GrainLevel::Reset::Cut;
+				else if (confirmedFade && !wasFading)
+					offer.reset = GrainLevel::Reset::FadeStart;
+				else
+					offer.reset = GrainLevel::Reset::None;
+				offer.fading = confirmedFade;
+				offer.wantPixelOutputs = wantPixelOutputs;
+				offer.curEpoch = motionEpoch;
+				offer.engineOn = motionEngineOn;
+				return offer;
+			}
+
 			void OnSettingsApplied(
 				const void* host,
 				const VpvRenderer::Fields& settings,
@@ -54,16 +125,11 @@ namespace Vpv
 				const SyncFallbackFn& syncFallback,
 				pl_gpu gpu = nullptr)
 			{
-				GrainSplit::LevelGpu::TemporalRuntimeConfig cfg;
-				cfg.mode = originalPathway
-					? GrainLevel::GrainSeparationMode::Off
-					: settings.grainSeparation;
+				const GrainSplit::LevelGpu::TemporalRuntimeConfig cfg =
+					BuildTemporalConfig(settings, originalPathway, queueAhead, lowLatency);
 				mode_.store(cfg.mode, std::memory_order_release);
-				const int sharePct = (std::max)(1, (std::min)(50, settings.grainSeparationStepdownShare));
-				cfg.stepdownShare = static_cast<double>(sharePct) / 100.0;
-				cfg.params.repeatGate = settings.grainSepRepeatGate;
-				cfg.queueAhead = queueAhead;
-				cfg.lowLatency = lowLatency;
+				if (cfg.mode == GrainLevel::GrainSeparationMode::Off)
+					prevConfirmedFade_.store(false, std::memory_order_release);
 				if (GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule())
 				{
 					gm->SetTemporalConfigForHost(host, cfg);
@@ -96,27 +162,18 @@ namespace Vpv
 				pl_tex prevBackwardFlowTex,
 				int flowStepPxOverride = 0,
 				float flowVectorScale = 1.0f,
-				bool invertForwardFlow = false)
+				bool invertForwardFlow = false,
+				bool confirmedFade = false,
+				bool wantPixelOutputs = false)
 			{
 				if (mode_.load(std::memory_order_acquire) == GrainLevel::GrainSeparationMode::Off)
 					return;
 				GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule();
 				if (!gm)
 					return;
-				GrainSplit::LevelGpu::TemporalFrameOffer offer;
-				offer.nowMs = nowMs;
-				offer.sourceHz = sourceRateHz > 0.0 ? sourceRateHz : 0.0;
-				offer.sourcePeriodMs = sourceRateHz > 0.0 ? (1000.0 / sourceRateHz) : 0.0;
-				offer.queueAhead = queueAhead;
-				offer.lowLatency = lowLatency;
-				if (discontinuity)
-					offer.reset = GrainLevel::Reset::MotionEpoch;
-				else if (confirmedCut)
-					offer.reset = GrainLevel::Reset::Cut;
-				else
-					offer.reset = GrainLevel::Reset::None;
-				offer.curEpoch = motionEpoch;
-				offer.engineOn = motionEngineOn;
+				GrainSplit::LevelGpu::TemporalFrameOffer offer = BuildFrameOfferBase(
+					sourceRateHz, nowMs, queueAhead, lowLatency, discontinuity, confirmedCut,
+					motionEpoch, motionEngineOn, confirmedFade, wantPixelOutputs);
 				offer.pairTrusted = (prevBackwardFlowTex != nullptr) && pairTrusted;
 				if (prevBackwardFlowTex != nullptr)
 				{
@@ -146,27 +203,18 @@ namespace Vpv
 				int motionEpoch,
 				bool motionEngineOn,
 				bool pairTrusted,
-				VpComposed::Plane&& prevBackwardPlane)
+				VpComposed::Plane&& prevBackwardPlane,
+				bool confirmedFade = false,
+				bool wantPixelOutputs = false)
 			{
 				if (mode_.load(std::memory_order_acquire) == GrainLevel::GrainSeparationMode::Off)
 					return;
 				GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule();
 				if (!gm)
 					return;
-				GrainSplit::LevelGpu::TemporalFrameOffer offer;
-				offer.nowMs = nowMs;
-				offer.sourceHz = sourceRateHz > 0.0 ? sourceRateHz : 0.0;
-				offer.sourcePeriodMs = sourceRateHz > 0.0 ? (1000.0 / sourceRateHz) : 0.0;
-				offer.queueAhead = queueAhead;
-				offer.lowLatency = lowLatency;
-				if (discontinuity)
-					offer.reset = GrainLevel::Reset::MotionEpoch;
-				else if (confirmedCut)
-					offer.reset = GrainLevel::Reset::Cut;
-				else
-					offer.reset = GrainLevel::Reset::None;
-				offer.curEpoch = motionEpoch;
-				offer.engineOn = motionEngineOn;
+				GrainSplit::LevelGpu::TemporalFrameOffer offer = BuildFrameOfferBase(
+					sourceRateHz, nowMs, queueAhead, lowLatency, discontinuity, confirmedCut,
+					motionEpoch, motionEngineOn, confirmedFade, wantPixelOutputs);
 				const size_t n = (prevBackwardPlane.w > 0 && prevBackwardPlane.h > 0)
 					? static_cast<size_t>(prevBackwardPlane.w) * static_cast<size_t>(prevBackwardPlane.h)
 					: 0u;
@@ -185,6 +233,7 @@ namespace Vpv
 
 			void ForgetHistory(const void* host) const
 			{
+				prevConfirmedFade_.store(false, std::memory_order_release);
 				if (mode_.load(std::memory_order_acquire) == GrainLevel::GrainSeparationMode::Off)
 					return;
 				if (GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule())
@@ -233,6 +282,7 @@ namespace Vpv
 			void Release(const void* host, const SyncFallbackFn& syncFallback)
 			{
 				mode_.store(GrainLevel::GrainSeparationMode::Off, std::memory_order_release);
+				prevConfirmedFade_.store(false, std::memory_order_release);
 				if (GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule())
 				{
 					GrainSplit::LevelGpu::TemporalRuntimeConfig offCfg;
@@ -259,6 +309,7 @@ namespace Vpv
 			}
 
 			std::atomic<GrainLevel::GrainSeparationMode> mode_{ GrainLevel::GrainSeparationMode::Off };
+			mutable std::atomic<bool> prevConfirmedFade_{ false };
 			mutable std::mutex statusMutex_;
 			std::string status_;
 			std::string lastNotice_;

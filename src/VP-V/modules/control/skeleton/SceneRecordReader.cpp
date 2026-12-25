@@ -702,5 +702,26 @@ namespace VpSkeleton
 				return false;
 			return ResolveCaptureSequenceForOwner(owners[0], captureCounter, timestampTicks, sourceSeqOut);
 		}
+
+		bool AcquireValidatedActivePictureForOwner(const void* owner, uint64_t seq, int rasterW, int rasterH, ActivePictureRect& out)
+		{
+			out = ActivePictureRect{};
+			if (!owner || seq == 0 || rasterW <= 0 || rasterH <= 0)
+				return false;
+			VpUnit::SourceStats::Record rec{};
+			const char* why = nullptr;
+			if (!AcquireSourceStatsForOwner(owner, seq, rec, &why))
+				return false;
+			const VpUnit::SourceStats::ValidatedActivePicture pic =
+				VpUnit::SourceStats::ActivePictureFromStats(rec, rasterW, rasterH);
+			if (!pic.valid)
+				return false;
+			out.valid = true;
+			out.left = pic.left;
+			out.top = pic.top;
+			out.right = pic.right;
+			out.bottom = pic.bottom;
+			return true;
+		}
 	}
 }

@@ -770,7 +770,7 @@ TierPlan PlanTiers(const Registry& reg, const Graph& g, const CardProfile& card,
         const Node& n = g.nodes[i];
         bufB[i] = n.bufferBytes;
         for (const ActualBuffer& a : in.actual)
-            if (a.id == n.id)
+            if (a.id == n.id && a.bytesPerBuffer > 0)
                 bufB[i] = a.bytesPerBuffer;
         ringB[i] = n.backend == Backend::RenderOnly ? 0 : bufB[i] * n.ring;
         liveB[i] = bufB[i] * n.livePool;

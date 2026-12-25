@@ -45,6 +45,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -137,6 +138,32 @@ namespace GrainSplit
 			return k;
 		}
 
+		// F34 Review Points 1-2: Decoupled lookup hooks between GrainLevelModule (P10g) and VariantOwner (P10 kSplitLawMulti)
+		// without introducing a circular header dependency.
+		struct MultiFrameSplitView
+		{
+			pl_tex cleanD = nullptr;
+			pl_tex grainD = nullptr;
+			pl_tex keff = nullptr;
+			int w = 0;
+			int h = 0;
+			bool valid = false;
+		};
+		using MultiFrameSplitLookupFn = MultiFrameSplitView(*)(const void* host, uint64_t seq);
+		using MultiFrameOfferActiveFn = bool(*)(const void* host, uint64_t seq);
+
+		inline std::atomic<MultiFrameSplitLookupFn>& MultiFrameSplitLookupHook()
+		{
+			static std::atomic<MultiFrameSplitLookupFn> hook{ nullptr };
+			return hook;
+		}
+
+		inline std::atomic<MultiFrameOfferActiveFn>& MultiFrameOfferActiveHook()
+		{
+			static std::atomic<MultiFrameOfferActiveFn> hook{ nullptr };
+			return hook;
+		}
+
 		// The owner of the kP10GrainSplit and kP10cGrainSplitChroma GPU variants. Its fill runs on the render thread (the memo's
 		// GPU fill contract) with the request's GPU context; the memo must outlive Register .. Unregister.
 		class VariantOwner
@@ -149,14 +176,16 @@ namespace GrainSplit
 			static uint32_t ServedAxes()
 			{
 				return VpSkeleton::VariantKey::kAxisSize | VpSkeleton::VariantKey::kAxisScale | VpSkeleton::VariantKey::kAxisCodeUnit
-					| VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisStage | VpSkeleton::VariantKey::kAxisPlane;
+					| VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisStage | VpSkeleton::VariantKey::kAxisPlane
+					| VpSkeleton::VariantKey::kAxisRange | VpSkeleton::VariantKey::kAxisPlaneForm | VpSkeleton::VariantKey::kAxisSplitLaw;
 			}
 
 			static uint32_t ChromaServedAxes()
 			{
 				return VpSkeleton::VariantKey::kAxisPlane | VpSkeleton::VariantKey::kAxisSize
 					| VpSkeleton::VariantKey::kAxisScale | VpSkeleton::VariantKey::kAxisCodeUnit
-					| VpSkeleton::VariantKey::kAxisParam0 | VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisStage;
+					| VpSkeleton::VariantKey::kAxisParam0 | VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisStage
+					| VpSkeleton::VariantKey::kAxisRange | VpSkeleton::VariantKey::kAxisPlaneForm | VpSkeleton::VariantKey::kAxisSplitLaw;
 			}
 
 			// The reserve of a variant (OwnerFill::reserveFor): every texture its fill makes, by the unit's one size law
@@ -166,6 +195,15 @@ namespace GrainSplit
 			{
 				if (v.width == 0 || v.height == 0 || v.width > static_cast<uint32_t>(INT_MAX) || v.height > static_cast<uint32_t>(INT_MAX) || v.plane > 3 || !ScaleAxisServed(v.scale))   // plane 1..3: an RGB component (D3)
 					return 0;
+				if (v.splitLaw == VpSkeleton::kSplitLawMulti)
+				{
+					// F34 CRITICAL #1: Reserve 3 per-frame immutable R32F output textures (cleanD, grainD, keff) owned by Held.
+					VpSkeleton::TexShape r32;
+					r32.w = v.width;
+					r32.h = v.height;
+					r32.fmt = VpSkeleton::TexFormat::R32F;
+					return VpSkeleton::ShapeBytes(r32) * 3u;
+				}
 				return ContextShapesOf(static_cast<int>(v.width), static_cast<int>(v.height), BlockFor(ScaleOfAxis(v.scale)), DefaultParams()).Bytes();
 			}
 
@@ -174,6 +212,8 @@ namespace GrainSplit
 			// returns 0 and is visibly declined by FillChroma.
 			static uint64_t ChromaReserveFor(const VpSkeleton::VariantKey& v)
 			{
+				if (v.splitLaw != VpSkeleton::kSplitLawSingle)
+					return 0;
 				if (v.width == 0 || v.height == 0 || v.width > static_cast<uint32_t>(INT_MAX) || v.height > static_cast<uint32_t>(INT_MAX) || !ScaleAxisServed(v.scale))
 					return 0;
 				if (v.param0 == 0)
@@ -257,6 +297,16 @@ namespace GrainSplit
 			// The last decline's reason (also the decline reason the memo shows with OwnerDeclined).
 			std::string LastError() const { std::lock_guard<std::mutex> g(m_mutex); return m_error; }
 			std::string LastChromaError() const { std::lock_guard<std::mutex> g(m_mutex); return m_chromaError; }
+			// F153: Real allocated bytes from the last published single-frame fill (`hold.bytes`), for TierInput::actual.
+			uint64_t LastActualBytes() const { return m_lastActualBytes.load(std::memory_order_acquire); }
+			uint64_t LastChromaActualBytes() const { return m_lastChromaActualBytes.load(std::memory_order_acquire); }
+			VpSkeleton::ActualBuffer ActualBufferEntry(VpSkeleton::ProductId id) const
+			{
+				VpSkeleton::ActualBuffer ab;
+				ab.id = id;
+				ab.bytesPerBuffer = (id == VpSkeleton::kP10cGrainSplitChroma) ? LastChromaActualBytes() : LastActualBytes();
+				return ab;
+			}
 
 		private:
 			// What the memo spot keeps (OwnerFillOutput::gpu.keepAlive): the published frame and the keep-alive of every texture
@@ -265,6 +315,8 @@ namespace GrainSplit
 			{
 				Frame frame;
 				ContextHold textures;
+				std::shared_ptr<const void> basePin;
+				std::shared_ptr<const void> multiPin;
 			};
 
 			struct HeldPair
@@ -295,8 +347,91 @@ namespace GrainSplit
 				const VpSkeleton::VariantKey& v = req.variant;
 				if (req.gpu == nullptr || req.gpu->Gpu() == nullptr || req.gpu->Dispatch() == nullptr)
 					return Decline(out, "grain split variant: no GPU context");
+				// F183 Review Point 4: refuse unstamped range visibly when F183 planeForm/splitLaw axes are requested.
+				if ((v.planeForm != VpSkeleton::kPlaneFormDefault || v.splitLaw != VpSkeleton::kSplitLawSingle)
+					&& v.range == VpSkeleton::kRangeUnstamped)
+					return Decline(out, "grain split variant: range_unstamped");
 				if (v.width == 0 || v.height == 0 || v.plane > 3) return Decline(out, "grain split variant: a luma size is required");
 				if (!ScaleAxisServed(v.scale)) return Decline(out, "grain split variant: Scale not a whole number of eighths (not served)");
+				// F34 Review Point 1: kSplitLawMulti is published under its own splitLaw key and NEVER overwrites kSplitLawSingle.
+				// It builds on the frame's single-frame split (base + blocks) plus immutable per-frame copies of P10g's multi-frame pixel outputs.
+				if (v.splitLaw == VpSkeleton::kSplitLawMulti)
+				{
+					// Review Point 2 (HIGH #3): If req.seq already latched kSplitLawSingle, refuse kSplitLawMulti visibly.
+					bool alreadyLatched = false;
+					const VpSkeleton::FrameSplitForm existingForm = memo.FrameSplitFormOf(req.seq, &alreadyLatched);
+					if (alreadyLatched && existingForm.splitLaw != VpSkeleton::kSplitLawMulti)
+						return Decline(out, "grain split variant: frame_split_form_latched_single");
+					const MultiFrameSplitLookupFn lookup = MultiFrameSplitLookupHook().load(std::memory_order_acquire);
+					if (lookup == nullptr)
+						return Decline(out, "grain split variant: multi-frame split owner not registered");
+					VpSkeleton::VariantKey singleKey = v;
+					singleKey.splitLaw = VpSkeleton::kSplitLawSingle;
+					const VpSkeleton::AcquireResult singleRes = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireForm::Gpu, singleKey);
+					const Frame* baseFrame = FrameOf(singleRes);
+					if (!singleRes.Ok() || baseFrame == nullptr)
+						return Decline(out, "grain split variant: single-frame base split unavailable for multi-frame publish");
+					const VpSkeleton::AcquireResult p10gRes = memo.Acquire(VpSkeleton::kP10gGrainLevel, req.seq, VpSkeleton::AcquireForm::Gpu);
+					const MultiFrameSplitView view = lookup(req.host, req.seq);
+					if (!p10gRes.Ok() || !view.valid || view.cleanD == nullptr || view.grainD == nullptr
+						|| view.w != baseFrame->w || view.h != baseFrame->h)
+						return Decline(out, "grain split variant: multi-frame split unavailable for frame");
+					// Re-check latch AFTER P10g ran (P10g may have latched Single on fallback or ahead query).
+					const VpSkeleton::FrameSplitForm latched = memo.LatchFrameSplitForm(req.seq, VpSkeleton::kSplitLawMulti, "");
+					if (latched.splitLaw != VpSkeleton::kSplitLawMulti)
+						return Decline(out, "grain split variant: frame_split_form_latched_single");
+					// CRITICAL #1: Allocate immutable per-frame R32F output textures owned by `held->textures` and copy from
+					// TemporalEstimator's reusable working outputs so cross-frame overwrites or estimator release never UAF/alias.
+					auto copyR32f = [&](pl_tex srcTex, pl_tex& dstTex, ContextHold& holdDst, const char* label) -> bool {
+						VpSkeleton::TexShape r32;
+						r32.w = static_cast<uint32_t>(baseFrame->w);
+						r32.h = static_cast<uint32_t>(baseFrame->h);
+						r32.fmt = VpSkeleton::TexFormat::R32F;
+						VpSkeleton::GpuMemoHandle made;
+						std::string why;
+						if (!req.gpu->Allocate(r32, made, why) || made.resource == nullptr)
+							return Decline(out, std::string("grain split variant: multi-frame ") + label + " allocate failed: " + why);
+						dstTex = static_cast<pl_tex>(made.resource);
+						static const char* const kCopyR32fBody =
+							"ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
+							"ivec2 sz = imageSize(mf_dst);\n"
+							"if (p.x >= sz.x || p.y >= sz.y) return;\n"
+							"imageStore(mf_dst, p, vec4(texelFetch(mf_src, p, 0).x, 0.0, 0.0, 0.0));\n";
+						const pl_shader_desc descs[2] = {
+							VpvGpu::Sampled("mf_src", srcTex, false),
+							VpvGpu::Storage("mf_dst", dstTex)
+						};
+						if (!VpvGpu::Pass(static_cast<pl_dispatch>(req.gpu->Dispatch()),
+							"VP-V grain split: multi-frame immutable copy", "", kCopyR32fBody,
+							descs, 2, nullptr, 0, (baseFrame->w + 15) / 16, (baseFrame->h + 15) / 16, 0, 16, 16))
+						{
+							dstTex = nullptr;
+							return Decline(out, std::string("grain split variant: multi-frame ") + label + " GPU copy failed");
+						}
+						holdDst.keep.push_back(std::move(made.keepAlive));
+						holdDst.bytes += made.bytes;
+						return true;
+					};
+					const std::shared_ptr<Held> held = std::make_shared<Held>();
+					held->frame = *baseFrame;
+					held->frame.splitLaw = VpSkeleton::kSplitLawMulti;
+					held->frame.multiCleanD = nullptr;
+					held->frame.multiGrainD = nullptr;
+					held->frame.multiKeff = nullptr;
+					if (!copyR32f(view.cleanD, held->frame.multiCleanD, held->textures, "cleanD")
+						|| !copyR32f(view.grainD, held->frame.multiGrainD, held->textures, "grainD"))
+						return false;
+					if (view.keff != nullptr && !copyR32f(view.keff, held->frame.multiKeff, held->textures, "keff"))
+						return false;
+					held->basePin = singleRes.pin;
+					held->multiPin = p10gRes.pin;
+					out.gpu.resource = &held->frame;
+					out.gpu.width = static_cast<uint32_t>(held->frame.w);
+					out.gpu.height = static_cast<uint32_t>(held->frame.h);
+					out.gpu.bytes = held->textures.bytes;
+					out.gpu.keepAlive = held;
+					return true;
+				}
 				// The producer chain: the frame's luma plane from P13 at stage 0, from the re-based planes (kRebasedPlanes) at their stage, or the
 				// offered one-plane RGB frame (never a private source).
 				const VpRebase::RebasedPlanes::SourceSetRef src =
@@ -328,9 +463,12 @@ namespace GrainSplit
 				const int ax0 = rect.x0, ay0 = rect.y0, ax1 = rect.x1, ay1 = rect.y1;
 				const std::shared_ptr<Held> held = std::make_shared<Held>();
 				Splitter splitter;   // holds no texture: every one is the context's (held->textures)
-				if (!splitter.Compute(*req.gpu, plane, component, cu, scale, B, law, req.seq, held->textures, ax0, ay0, ax1, ay1, false))
+				if (!splitter.Compute(*req.gpu, plane, component, cu, scale, B, law, req.seq, held->textures, ax0, ay0, ax1, ay1, false,
+					GrainSplit::Storage::Full, v.range, v.planeForm, v.splitLaw))
 					return Decline(out, "grain split variant: " + splitter.LastError());
 				held->frame = splitter.Out();
+				held->frame.splitLaw = VpSkeleton::kSplitLawSingle;
+				m_lastActualBytes.store(held->textures.bytes, std::memory_order_release);
 				out.gpu.resource = &held->frame;
 				out.gpu.width = static_cast<uint32_t>(held->frame.w);
 				out.gpu.height = static_cast<uint32_t>(held->frame.h);
@@ -348,6 +486,11 @@ namespace GrainSplit
 				const VpSkeleton::VariantKey& v = req.variant;
 				if (req.gpu == nullptr || req.gpu->Gpu() == nullptr || req.gpu->Dispatch() == nullptr)
 					return DeclineChroma(out, "grain split chroma variant: no GPU context");
+				// F34 HIGH #5: chroma does not have a multi-frame split law and must refuse unstamped range when F183 axes are set.
+				if (v.splitLaw != VpSkeleton::kSplitLawSingle)
+					return DeclineChroma(out, "grain split chroma variant: chroma_multi_split_unsupported");
+				if (v.planeForm != VpSkeleton::kPlaneFormDefault && v.range == VpSkeleton::kRangeUnstamped)
+					return DeclineChroma(out, "grain split chroma variant: range_unstamped");
 				if (v.param0 != 0 && v.param0 != kChromaPairParam)
 					return DeclineChroma(out, "grain split chroma variant: unsupported param0 (only 0 = single plane or 1 = packed CbCr pair served)");
 				const bool isPair = (v.param0 == kChromaPairParam);
@@ -402,12 +545,13 @@ namespace GrainSplit
 					Frame& dstComp0 = swappedVu ? held->pair.cr : held->pair.cb;
 					Frame& dstComp1 = swappedVu ? held->pair.cb : held->pair.cr;
 					if (!splitter.ComputePair(*req.gpu, chromaTex, cu, scale, B, law, req.seq, held->textures,
-						dstComp0, dstComp1, ax0, ay0, ax1, ay1))
+						dstComp0, dstComp1, ax0, ay0, ax1, ay1, v.range, v.planeForm, v.splitLaw))
 						return DeclineChroma(out, "grain split chroma pair variant: " + splitter.LastError());
 					out.gpu.resource = &held->pair;
 					out.gpu.width = static_cast<uint32_t>(held->pair.cb.w);
 					out.gpu.height = static_cast<uint32_t>(held->pair.cb.h);
 					out.gpu.bytes = held->textures.bytes;
+					m_lastChromaActualBytes.store(held->textures.bytes, std::memory_order_release);
 					out.gpu.keepAlive = held;
 					{
 						std::lock_guard<std::mutex> g(m_mutex);
@@ -515,9 +659,12 @@ namespace GrainSplit
 				const ActiveRect rect = RectOfKey(v, chromaTex->params.w, chromaTex->params.h);
 				const int ax0 = rect.x0, ay0 = rect.y0, ax1 = rect.x1, ay1 = rect.y1;
 				Splitter splitter;
-				if (!splitter.Compute(*req.gpu, chromaTex, component, cu, scale, B, law, req.seq, held->textures, ax0, ay0, ax1, ay1, true))
+				if (!splitter.Compute(*req.gpu, chromaTex, component, cu, scale, B, law, req.seq, held->textures, ax0, ay0, ax1, ay1, true,
+					GrainSplit::Storage::Full, v.range, v.planeForm, v.splitLaw))
 					return DeclineChroma(out, "grain split chroma variant: " + splitter.LastError());
 				held->frame = splitter.Out();
+				held->frame.splitLaw = VpSkeleton::kSplitLawSingle;
+				m_lastChromaActualBytes.store(held->textures.bytes, std::memory_order_release);
 				out.gpu.resource = &held->frame;
 				out.gpu.width = static_cast<uint32_t>(held->frame.w);
 				out.gpu.height = static_cast<uint32_t>(held->frame.h);
@@ -534,6 +681,8 @@ namespace GrainSplit
 			uint64_t m_computes = 0;
 			uint64_t m_chromaComputes = 0;
 			uint64_t m_chromaPairComputes = 0;
+			std::atomic<uint64_t> m_lastActualBytes{ 0 };
+			std::atomic<uint64_t> m_lastChromaActualBytes{ 0 };
 			std::string m_error;
 			std::string m_chromaError;
 		};
@@ -584,7 +733,23 @@ namespace GrainSplit
 		class GrainSplitOwnerModule : public Vpv::Hub::ISkeletonModule
 		{
 		public:
+			static constexpr const char* kQueryId = "vpv.grain_split_owner.v1";
+
 			const char* Name() const override { return "repair.grain_split.variant_owner"; }
+			void* Query(const char* id) override
+			{
+				return id && std::strcmp(id, kQueryId) == 0 ? this : nullptr;
+			}
+			// F153: Append live allocated buffer sizes (`hold.bytes`) for PlanTiers / TierInput::actual.
+			void AppendActualBuffers(std::vector<VpSkeleton::ActualBuffer>& out) const
+			{
+				const VpSkeleton::ActualBuffer p10 = owner_.ActualBufferEntry(VpSkeleton::kP10GrainSplit);
+				if (p10.bytesPerBuffer > 0)
+					out.push_back(p10);
+				const VpSkeleton::ActualBuffer p10c = owner_.ActualBufferEntry(VpSkeleton::kP10cGrainSplitChroma);
+				if (p10c.bytesPerBuffer > 0)
+					out.push_back(p10c);
+			}
 			void OnLifecycle(RendererExtension::LifecycleFacts& f) override
 			{
 				if (f.host && (f.kind == RendererExtension::Lifecycle::GpuReleased || f.kind == RendererExtension::Lifecycle::Shutdown

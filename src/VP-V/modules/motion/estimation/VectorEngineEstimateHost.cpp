@@ -800,6 +800,20 @@ void VpvHostAccess::ImplState::NoteLaneAheadHost()
 			return done ? (vectorEngine.LastMatcherGpuPassMs() > 0.0 ? vectorEngine.LastMatcherGpuPassMs() : cpuMs) : -1.0;
 		});
 	}
+	if (gateIn.originalPathway || !d3d11 || !d3d11->gpu)
+	{
+		// F44 / B4-MED-01: clear board and drop all MO-03 leases immediately on Original pathway, stop, or GPU device loss.
+		vectorEngine.SetQueueWindowBoard(nullptr);
+	}
+	else if (Vpv::Skeleton::IExternalDemand* const demand = Vpv::Skeleton::Demand())
+	{
+		vectorEngine.SetQueueWindowBoard(demand->WindowBoardOf(this));
+	}
+	else
+	{
+		// F44 / MO-03: clear board when Demand() is absent so no stale QueueWindowBoard pointer survives.
+		vectorEngine.SetQueueWindowBoard(nullptr);
+	}
 	if (gate.wanted || vectorEngine.LaneAheadEstimateBound())
 		vectorEngine.NoteHostLaneAhead(gate.effectiveKey, gateIn.originalPathway, gate.liveOutputsHeld);
 }

@@ -220,12 +220,14 @@ namespace SourceIdentity
 			const Thresholds& GetThresholds() const { return thr_; }
 			const NullTables& Nulls() const { return nulls_; }
 			void SetNullTables(const NullTables& t) { nulls_ = t; }
+			uint64_t PositiveTailPinnedCount() const { return positiveTailPinnedCount_; }
 
 			void Reset()
 			{
 				ResetAxis(0);
 				ResetAxis(1);
 				holdSinceCut_ = false;
+				positiveTailPinnedCount_ = 0;
 			}
 
 			// A cut was consumed (the estimator calls it for the evaluation that carries one, BEFORE its Submit). If a HOLD evaluation (an overlay /
@@ -1048,7 +1050,7 @@ namespace SourceIdentity
 
 			// Judges one verified candidate: gate, spatial agreement, statistic and increment.
 			void Judge(const CandidateResult& cr, int axisLen, double floorC, CandidateEvidence& ce,
-				bool haveCombProbes = false, double comb3 = 0.0, double comb5 = 0.0, double comb7 = 0.0) const
+				bool haveCombProbes = false, double comb3 = 0.0, double comb5 = 0.0, double comb7 = 0.0)
 			{
 				ce.n = cr.n;
 				ce.kernel = cr.kernel;
@@ -1144,7 +1146,10 @@ namespace SourceIdentity
 								ce.reason |= kReasonNullTableMismatch;
 								return;
 							}
-							ce.increment = ClampD(nulls_.LogLikelihoodRatio(ce.cls, ce.stat), s_.incrementMin, s_.incrementMax);
+							bool positiveTailPinned = false;
+							ce.increment = ClampD(nulls_.MonotoneLogLikelihoodRatio(ce.cls, ce.stat, &positiveTailPinned), s_.incrementMin, s_.incrementMax);
+							if (positiveTailPinned)
+								++positiveTailPinnedCount_;
 							ce.informative = true;
 							return;
 						}
@@ -1265,7 +1270,10 @@ namespace SourceIdentity
 					ce.reason |= kReasonNullTableMismatch;
 					return;
 				}
-				ce.increment = ClampD(nulls_.LogLikelihoodRatio(ce.cls, ce.stat), s_.incrementMin, s_.incrementMax);
+				bool positiveTailPinned = false;
+				ce.increment = ClampD(nulls_.MonotoneLogLikelihoodRatio(ce.cls, ce.stat, &positiveTailPinned), s_.incrementMin, s_.incrementMax);
+				if (positiveTailPinned)
+					++positiveTailPinnedCount_;
 				ce.informative = true;
 			}
 
@@ -1274,6 +1282,7 @@ namespace SourceIdentity
 			Thresholds thr_;
 			AxisState ax_[2];
 			bool holdSinceCut_ = false;   // a HOLD evaluation was read since the last clear: the next cut clears the window (NoteCut)
+			uint64_t positiveTailPinnedCount_ = 0;   // H3: evaluations pinned at f(x_min) on the positive tail
 		};
 	}
 }

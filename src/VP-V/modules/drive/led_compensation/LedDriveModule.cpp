@@ -174,9 +174,9 @@ namespace LedDrive
 		// The lowest whole level with at least that share of the ceiling's flux;
 		// never above led_ceiling (the peak drive is never raised).
 		intentFloorLevel = intentFloorShare > 0.0 ? flux.LevelFor(intentFloorShare, 0, led.ledCeiling) : 0;
-		// No picture compensation: compensate holds full drive (SetCompensationAvailable).
-		holdingFull = (!compensationAvailable || !measurementAvailable) && led.mode == Mode::Compensate;
-		if (holdingFull)
+		// No picture compensation / measurement / HDR output without measured curve: hold full drive.
+		holdingFull = (hdrHold || !compensationAvailable || !measurementAvailable) && led.mode == Mode::Compensate;
+		if (holdingFull || hdrHold)
 		{
 			intentFloorShare = 1.0;
 			intentFloorLevel = led.ledCeiling;
@@ -194,7 +194,7 @@ namespace LedDrive
 				DebugLog::Log("Dynamic Drive: LED held at full drive; picture compensation unavailable (%s)",
 					compensationUnavailableReason.c_str());
 		}
-		else if (holdingFull)
+		else if (holdingFull && !measurementAvailable)
 		{
 			if (fallbacks.Engage(kHoldFallbackId, "held at full: measurement off (" +
 				(measurementUnavailableReason.empty() ? std::string("unknown") : measurementUnavailableReason) + ")"))
@@ -372,7 +372,7 @@ namespace LedDrive
 		const std::string why = available ? std::string() : reason;
 		if (available == compensationAvailable && why == compensationUnavailableReason)
 			return;
-		const bool wasHolding = holdingFull;
+		const bool wasHolding = holdingFull || hdrHold;
 		compensationAvailable = available;
 		compensationUnavailableReason = why;
 		ApplyIntentLimitsLocked();
@@ -383,12 +383,30 @@ namespace LedDrive
 	{
 		// The hold starts at once: straight to full drive (a jump), not up the ramp, so the
 		// uncompensated picture is dark for no longer than the LED's latency.
-		if (holdingFull && !wasHolding && started && driver && applyGain)
+		if ((holdingFull || hdrHold) && !wasHolding && started && driver && applyGain)
 		{
 			compensator.Reset(led.ledCeiling);
+			RecordInFlightLightLocked(led.ledCeiling, nullptr, nullptr);
 			driver->SetLightJump(led.ledCeiling);
 			queuedLight = led.ledCeiling;
 		}
+	}
+
+	void LedDriveModule::SetHdrHold(bool hold)
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		if (hdrHold == hold)
+			return;
+		const bool wasHolding = holdingFull || hdrHold;
+		hdrHold = hold;
+		ApplyIntentLimitsLocked();
+		StartHoldJumpLocked(wasHolding);
+	}
+
+	bool LedDriveModule::HdrHoldActive() const
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		return hdrHold;
 	}
 
 	void LedDriveModule::SetMeasurementAvailable(bool available, const std::string& reason)
@@ -397,7 +415,7 @@ namespace LedDrive
 		const std::string why = available ? std::string() : reason;
 		if (available == measurementAvailable && why == measurementUnavailableReason)
 			return;
-		const bool wasHolding = holdingFull;
+		const bool wasHolding = holdingFull || hdrHold;
 		measurementAvailable = available;
 		measurementUnavailableReason = why;
 		ApplyIntentLimitsLocked();
@@ -475,8 +493,10 @@ namespace LedDrive
 		bool hasDriver = false;
 		bool framingDowngraded = false;
 		bool linkLost = false;
+		bool readBack = false;
 		{
 			std::lock_guard<std::mutex> guard(mutex);
+			readBack = projector.readBack;
 			if (driver)
 			{
 				hasDriver = true;
@@ -488,9 +508,15 @@ namespace LedDrive
 		if (hasDriver)
 		{
 			SyncDriverFallbacks(framingDowngraded);
+			// F129: on link loss, report "projector not following" when read-back is ON
+			// and "projector connection lost" when read-back is OFF. With read-back OFF on a
+			// healthy link, "unverified light" is reported in DynamicDriveHost::StatusText() only
+			// (no permanent on-screen fallback notice).
 			if (linkLost)
 				fallbacks.Engage(kLinkFallbackId,
-					"projector serial connection lost; picture gain neutralised while reconnecting");
+					readBack
+						? "projector not following; holding lower of confirmed and in-flight gain while reconnecting"
+						: "projector connection lost; holding lower of confirmed and in-flight gain while reconnecting");
 			else
 				fallbacks.Release(kLinkFallbackId);
 		}
@@ -711,11 +737,19 @@ namespace LedDrive
 				awaitingContrastReset = wasScript;
 				gain.active = false;
 				gain.gain = 1.0;
+				const int confirmedLight = status.lastLight >= 0 ? status.lastLight : modelledLevel;
+				lastConfirmedGain = CompensationGainForLightLevelLocked(confirmedLight);
+				if (status.lastSentLight >= 0 && status.lastSentLight != confirmedLight)
+					inFlightGain = (std::min)(lastConfirmedGain, CompensationGainForLightLevelLocked(status.lastSentLight));
+				else
+					inFlightGain = lastConfirmedGain;
 			}
 			if (!nowCompensating && wasCompensating)
 			{
 				gain.active = false;
 				gain.gain = 1.0;
+				lastConfirmedGain = 1.0;
+				inFlightGain = 1.0;
 				holding = false;
 				// A CNTR still waiting for the port is compensate's; the
 				// script thread puts CNTR back to 50 (7c-1).
@@ -857,9 +891,14 @@ namespace LedDrive
 		else if (state == 0)
 			pendingWarning = std::string("Dynamic Drive: look-ahead over ") + std::to_string(LookaheadDepthLocked()) +
 				" queued frame(s) (" + who + ")";
-		else if (state == 2 && lookaheadWarnState >= 0)
-			pendingWarning = std::string("Dynamic Drive: no frames queued ahead (Low Latency): ") + who +
+		// LE-06: fire "reactive" notice in Low Latency, depth == 0, OR when look-ahead never started (lastWalkWallMs < 0).
+		else if (state == 2)
+			pendingWarning = std::string(lastWalkWallMs < 0.0
+				? "Dynamic Drive: look-ahead never started (reactive): "
+				: "Dynamic Drive: no frames queued ahead (Low Latency, reactive): ") + who +
 				" reacts to the frame on screen";
+		if (!pendingWarning.empty())
+			lastLookaheadWarning = pendingWarning;
 		lookaheadWarnState = state;
 	}
 
@@ -1283,6 +1322,10 @@ namespace LedDrive
 				recoveryLimit = 1e9;
 				policy = ControllerOutput();
 				holding = false;
+				const double recoveredGain = CompensationGainForLightLevelLocked(
+					status.lastLight >= 0 ? status.lastLight : liveLight);
+				lastConfirmedGain = recoveredGain;
+				inFlightGain = recoveredGain;
 			}
 			// led_landing_ms (review 2026-10-17): each lands its latency after
 			// the driver wrote it, in ms; off = by frames from this frame.
@@ -1295,6 +1338,15 @@ namespace LedDrive
 				(status.lightSends != seenSends && status.lastSentLight == queuedLight)))
 				queuedLight = -1;
 			seenSends = status.lightSends;
+			// F130 (B5-CRIT-01): track confirmed projector light gain on live link; sync inFlightGain once settled.
+			if (!nowLinkLost && status.lastLight >= 0)
+			{
+				lastConfirmedGain = CompensationGainForLightLevelLocked(status.lastLight);
+				const bool lightInFlight = status.busy || queuedLight >= 0 ||
+					(status.lastSentLight >= 0 && status.lastSentLight != status.lastLight);
+				if (!lightInFlight)
+					inFlightGain = lastConfirmedGain;
+			}
 			if (status.contrastSends != seenContrastSends && status.lastSentContrast >= 0)
 				contrastCommands.push_back({ frameIndex, status.lastSentContrast, LandingMsLocked(
 					status.lastContrastSentAt, projector.cntrLatencyMs, timeMs, previousFrameMs, previousWallMs) });
@@ -1464,7 +1516,9 @@ namespace LedDrive
 		// (never ahead of the LED; policy 3.4). Not during a fade's gain hold
 		// or the custom dim.
 		int contrastCommand = -1;
-		const bool allowed = applyGain && fadeToBlack == FadeToBlack::Normal && !out.holdGain;
+		// F138: allow contrast to step DOWN during fade-to-black without pumping ("never above need").
+		const bool fadeDownAllowed = fadeToBlack != FadeToBlack::Normal && pairing.Contrast() > 50;
+		const bool allowed = applyGain && (fadeToBlack == FadeToBlack::Normal || fadeDownAllowed) && !out.holdGain;
 		// A fade's gain hold (or the custom dim) begins: a CNTR still waiting
 		// for the port must not land during it (audit stage7-step7c1).
 		if (assistAllowed && !allowed) HoldContrastLocked();
@@ -1576,6 +1630,8 @@ namespace LedDrive
 		// LED; only the LED comes one command gap later.
 		if (out.lightCommand >= 0 && applyGain && fadeToBlack != FadeToBlack::Deep)
 		{
+			// F130 (B5-CRIT-01): record in-flight gain immediately before issuing light write command.
+			RecordInFlightLightLocked(out.lightCommand, &out, frameStatus);
 			if (out.jump) driver->SetLightJump(out.lightCommand);
 			else driver->SetLight(out.lightCommand);
 			queuedLight = out.lightCommand;
@@ -1604,6 +1660,9 @@ namespace LedDrive
 			// CNTR does not rise (the port is kept for the cut); it may still
 			// descend, never staying above the need.
 			if (!newBrightCut && (out.cutLeadHold || pendingBrightCutSequence != 0))
+				limit = limit >= 50 ? std::min(limit, pairing.Contrast()) : pairing.Contrast();
+			// F138: during fade-to-black custom dim, contrast may only step DOWN (never pump upward).
+			if (fadeDownAllowed)
 				limit = limit >= 50 ? std::min(limit, pairing.Contrast()) : pairing.Contrast();
 			// cntr_pair_predict (post-merge audit 2026-10-17, owner rule): paired against
 			// the LED where it will be when this CNTR lands (cntr_latency_ms ahead), so
@@ -1714,7 +1773,10 @@ namespace LedDrive
 			{
 				fadeToBlack = FadeToBlack::Leaving;
 				// Then the LED straight to the coming scene's level.
-				driver->SetLightJump(compensator.Light());
+				const int targetLight = compensator.Light();
+				RecordInFlightLightLocked(targetLight, nullptr, frameStatus);
+				driver->SetLightJump(targetLight);
+				queuedLight = targetLight;
 				pendingLog = "Dynamic Drive: fade to black - picture returning, custom dim off";
 				pendingLogSent = true;
 			}
@@ -1724,7 +1786,10 @@ namespace LedDrive
 			{
 				fadeToBlack = FadeToBlack::Normal;
 				// The controller may have moved meanwhile: resend its level.
-				driver->SetLight(compensator.Light());
+				const int targetLight = compensator.Light();
+				RecordInFlightLightLocked(targetLight, nullptr, frameStatus);
+				driver->SetLight(targetLight);
+				queuedLight = targetLight;
 			}
 			break;
 		}
@@ -1793,6 +1858,64 @@ namespace LedDrive
 		contrastModel.Reset(1.0);
 		haveStats = false;
 		pendingCut = pendingFade = false;
+		// F131: redraw once at gain = 1.0 flagged non-video on 10 s idle pause restore.
+		gain.active = false;
+		gain.gain = 1.0;
+		lastConfirmedGain = 1.0;
+		inFlightGain = 1.0;
+		idleRestoreRedrawPending = true;
+	}
+
+	double LedDriveModule::CompensationGainForLightLevelLocked(int level, const ControllerOutput& out) const
+	{
+		const double frac = SafeLedFractionValue(LedFractionLocked(level), led);
+		const double raw = CompensationGainForLed(1.0 / frac, out, contrastModel.Value());
+		const double limited = (std::min)(recoveryLimit, raw);
+		return std::isfinite(limited) ? (std::max)(1.0, limited) : 1.0;
+	}
+
+	double LedDriveModule::CompensationGainForLightLevelLocked(int level) const
+	{
+		return CompensationGainForLightLevelLocked(level, policy);
+	}
+
+	void LedDriveModule::RecordInFlightLightLocked(int targetLevel, const ControllerOutput* out, const DriverStatus* frameStatus)
+	{
+		if (driverWasLinkLost)
+			return;
+		const double candidateGain = out
+			? CompensationGainForLightLevelLocked(targetLevel, *out)
+			: CompensationGainForLightLevelLocked(targetLevel);
+		bool lightInFlight = queuedLight >= 0;
+		if (!lightInFlight && driver)
+		{
+			const DriverStatus status = frameStatus ? *frameStatus : driver->Status();
+			lightInFlight = status.busy ||
+				(status.lastSentLight >= 0 && status.lastSentLight != status.lastLight);
+		}
+		// F130: when an earlier unconfirmed write is already in flight, never overwrite a lower
+		// in-flight gain with a higher one (prevents flash if the earlier higher-light command landed).
+		inFlightGain = lightInFlight ? (std::min)(inFlightGain, candidateGain) : candidateGain;
+	}
+
+	bool LedDriveModule::ConsumeIdleRestoreRedrawPending()
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		const bool pending = idleRestoreRedrawPending;
+		idleRestoreRedrawPending = false;
+		return pending;
+	}
+
+	std::string LedDriveModule::LookaheadWarning() const
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		return lastLookaheadWarning;
+	}
+
+	bool LedDriveModule::ReadBackEnabled() const
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		return projector.readBack;
 	}
 
 	bool LedDriveModule::CustomDimEngaged() const
@@ -1806,6 +1929,26 @@ namespace LedDrive
 		CompensationGain current = gain;
 		const bool linkLost = live && driver && ReadDriverLinkLost(driver->Status(), 0);
 		if (linkLost)
+		{
+			// F130 (fix-answers-4.md:19, reverses Prompt 25): when power/port dies mid-command,
+			// take the LOWER of gainForPrevLight and gainForInFlightLight so the picture is never
+			// flashed ~2.5x too bright if the projector light already rose. Briefly too dark is safer.
+			current.knee = led.knee;
+			current.eotf = led.compensationEotf;
+			current.domain = GainDomain::Linear;
+			current.veil = 0.0;
+			if (!compensating || !applyGain || !led.adaptiveGamma || awaitingContrastReset || hdrHold)
+			{
+				current.active = false;
+				current.gain = 1.0;
+				return current;
+			}
+			const double lowerGain = (std::max)(1.0, (std::min)(lastConfirmedGain, inFlightGain));
+			current.active = lowerGain > 1.0;
+			current.gain = lowerGain;
+			return current;
+		}
+		if (hdrHold)
 		{
 			current.active = false;
 			current.gain = 1.0;
@@ -1925,9 +2068,9 @@ namespace LedDrive
 					opened->Close();
 					return;
 				}
-				DebugLog::Log("Dynamic Drive: %s; continuing as a dry run", error.c_str());
-				// Visible, not log-only (ADR-0001): the LED is not driven and the picture not compensated.
-				fallbacks.Engage(kDryRunFallbackId, "not connected: " + error + "; LED drive off (dry run)");
+				DebugLog::Log("Dynamic Drive: %s; startup port open failed, continuing as a dry run (no auto-reopen)", error.c_str());
+				// F132 / LE-02: keep dry-run fallback visible and truthful (startup open failure falls back to NoneDriver).
+				fallbacks.Engage(kDryRunFallbackId, "not connected: " + error + "; Dynamic Drive off (dry run; port open failed at startup)");
 				opened = CreateProjectorDriver("none", startProjector, portFactory, clock);
 				opened->Open(error);
 				driving = false;
@@ -1950,8 +2093,10 @@ namespace LedDrive
 		int takeoverLight = -1;
 		{
 			OpeningDriverScope knownStateScope(mutex, openingDriver, opened.get(), stopping);
+			// F128 (Owner 2026-12-24 20:51/20:57): always send CNTR 50 and starting light level once at startup
+			// in BOTH Script and Compensate modes when Dynamic Drive is ON.
 			BringToKnownState(*opened, startLed.ledCeiling, driving || startLed.ftbCustomDim != FtbCustomDim::Off,
-				startLed.mode == Mode::Script, &takeoverLight);
+				driving || startLed.mode == Mode::Script, &takeoverLight);
 		}
 		const LightRange range = opened->QueryLightRange();
 		DebugLog::Log("Dynamic Drive: running mode=%s protocol=%s tick=%d ms gamma_boost=%.2f led_latency=%d ms",
@@ -1976,6 +2121,9 @@ namespace LedDrive
 			// Compensation is applied to the picture only while the projector
 			// is really being driven; a dry run never changes the picture.
 			applyGain = driving && led.mode != Mode::LogOnly && led.mode != Mode::PictureOnly;
+			// F130 (B5-CRIT-01): baseline startup just set ledCeiling & CNTR 50 -> neutral 1.0 gain.
+			lastConfirmedGain = 1.0;
+			inFlightGain = 1.0;
 		}
 		SyncDriverFallbacks(framingDowngraded);
 
@@ -2015,11 +2163,26 @@ namespace LedDrive
 		// Bug hunt 2: in mode: script, the start-up's full light and CNTR 50
 		// (BringToKnownState) that failed to write are sent at the first tick
 		// like a failed script write (the controller starts from them).
-		if (driving && current.mode == Mode::Script)
+		if (driving && (current.mode == Mode::Script || current.mode == Mode::Compensate))
 		{
 			const DriverStatus status = driver->Status();
-			if (status.lastSentLight < 0) resendLight = current.ledCeiling;
-			if (status.lastSentContrast != 50) resendContrast = 50;
+			if (current.mode == Mode::Script)
+			{
+				if (status.lastSentLight < 0) resendLight = current.ledCeiling;
+				if (status.lastSentContrast != 50) resendContrast = 50;
+			}
+			else
+			{
+				// F126: Compensate mode retries failed initial startup writes so baseline lands.
+				if (status.lastSentLight < 0)
+				{
+					std::lock_guard<std::mutex> guard(mutex);
+					RecordInFlightLightLocked(current.ledCeiling, nullptr, &status);
+					driver->SetLightJump(current.ledCeiling);
+					queuedLight = current.ledCeiling;
+				}
+				if (status.lastSentContrast != 50) driver->SetContrastAsync(50);
+			}
 		}
 		// Post-merge audit 2026-10-17: a script send's resend value - only when the
 		// write itself did not happen. A missing reply is not a failed write (the
@@ -2628,6 +2791,8 @@ namespace LedDrive
 			std::lock_guard<std::mutex> guard(mutex);
 			gain.active = false;
 			gain.gain = 1.0;
+			lastConfirmedGain = 1.0;
+			inFlightGain = 1.0;
 			smoothing = false;
 			compensating = false;
 			contrastDriven = contrastDriven || assistContrastDriven;

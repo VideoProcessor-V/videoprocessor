@@ -144,20 +144,31 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		wantedX = SourceRebase::FactorX(vpvSettings.sourceResolution, luma ? luma->params.w : 0, nativeHeight);
 	}
 	// The identified player kernel for an exact 2:1 luma re-base (logged on change).
-	// F96: while a re-base is already active (< 1.0), keep the current polar/kernel mode until native
-	// so kernel discovery/loss never triggers a mid-shot re-base drop.
+	// S5 (F96): while native, adopt immediately; while re-based, adopt a newly identified kernel on
+	// the next cut, and when rebase_kernel_match is turned OFF, transition out at once by crossfade
+	// from the active kernel -> polar (-1) at the current factors without snapping to native (1.0).
+	const int previousRebaseKernel = sourceRebase.Kernel();
+	bool rebaseKernelChanged = false;
+	bool rebaseKernelCrossfadeOut = false;
 	{
 		const bool rebaseActiveNow = rebaseFactor < 1.0 || rebaseFactorX < 1.0;
-		const int identified = vpvSettings.rebaseKernelMatch ? vpv.sourceAnalysis.sourceMonitor.Read().kernel : -1;
-		if (!rebaseActiveNow && identified != sourceRebase.Kernel())
+		const SourceResolutionMonitor::Snapshot kernelSnap = vpv.sourceAnalysis.sourceMonitor.Read();
+		const int identified = vpvSettings.rebaseKernelMatch ? kernelSnap.kernel : -1;
+		FrameAnalysis::Scene kernelScene{};
+		const bool u7CutNow = sourceSequence != 0 &&
+			Vpv::Skeleton::SceneGroupOf(this, sourceSequence, kernelScene) && kernelScene.cut;
+		const bool exactMonitorCut = kernelSnap.moments != rebaseKernelLastMoments &&
+			(sourceSequence == 0 || kernelSnap.analysedSequence == sourceSequence);
+		if (exactMonitorCut)
+			rebaseKernelLastMoments = kernelSnap.moments;
+		const VpRebaseWarmup::KernelSwitchDecision ks = VpRebaseWarmup::EvaluateKernelSwitch(
+			rebaseActiveNow, vpvSettings.rebaseKernelMatch, previousRebaseKernel, identified,
+			u7CutNow || exactMonitorCut);
+		if (ks.adopt)
 		{
-			sourceRebase.SetKernel(identified);
-			std::string kernelMsg;
-			if (identified >= 0)
-				kernelMsg = KernelInverse::Candidates()[static_cast<size_t>(identified)].name + " identified: its inverse for 2:1 luma";
-			else
-				kernelMsg = vpvSettings.rebaseKernelMatch ? "none identified (the polar filter)" : "off (rebase_kernel_match off)";
-			DebugLog::Log("Re-base kernel: %s", kernelMsg.c_str());
+			sourceRebase.SetKernel(ks.targetKernel);
+			rebaseKernelChanged = true;
+			rebaseKernelCrossfadeOut = ks.crossfadeOut;
 		}
 	}
 	// Owner Ruling G2 (2026-11-24): OriginalPathway() returned above before SRM GPU/CPU work.
@@ -189,14 +200,34 @@ void VpvHostAccess::ImplState::PlanEntrance(
 				!pipelineSlots.OriginalPathway() && pipelineSlots.Runs(PipelineSlots::Id::ScalingRebase), // VPV-HOOK
 				warmContext, rebaseFactorX, rebaseFactor, previousRebaseX, previousRebase); // VPV-HOOK
 			if (warm.hold) { // VPV-HOOK
-				rebaseFactorX = warm.x;
-				rebaseFactor = warm.y;
+				if (rebaseKernelChanged && (previousRebase < 1.0 || previousRebaseX < 1.0)) {
+					// S5 (F96): keep rendering the already-warmed previous kernel at the current factors
+					// while the new kernel compiles in the background instead of snapping to native (1.0).
+					sourceRebase.SetKernel(previousRebaseKernel);
+					rebaseFactorX = previousRebaseX;
+					rebaseFactor = previousRebase;
+					rebaseKernelChanged = false;
+					rebaseKernelCrossfadeOut = false;
+				} else {
+					rebaseFactorX = warm.x;
+					rebaseFactor = warm.y;
+				}
 				rebaseHeldByWarmup = true;
 			}
 			if (warm.fallbackChanged) SyncFallback(warm.fallback); // VPV-HOOK
 		} // VPV-HOOK
 		PlanMotionWarmup(renderImage, target); // VPV-HOOK
 	} // VPV-HOOK
+	if (rebaseKernelChanged)
+	{
+		const int adoptedKernel = sourceRebase.Kernel();
+		std::string kernelMsg;
+		if (adoptedKernel >= 0)
+			kernelMsg = KernelInverse::Candidates()[static_cast<size_t>(adoptedKernel)].name + " identified: its inverse for 2:1 luma";
+		else
+			kernelMsg = vpvSettings.rebaseKernelMatch ? "none identified (the polar filter)" : "off (rebase_kernel_match off)";
+		DebugLog::Log("Re-base kernel: %s", kernelMsg.c_str());
+	}
 	// Silent-fallbacks batch: with scaling.rebase switched off the planes stay native, so every
 	// downstream stage (debander, detail pulse, texture restore, adaptive upscale) uses factor 1.
 	{
@@ -205,10 +236,30 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		rebaseFactorX = effective.x;
 		rebaseFactor = effective.y;
 	}
-	// F-08: while warm-up holds the active factors, defer SourceResolutionMonitor's crossfade start clock
-	// so the 1.5 s mid-shot fade does not expire behind the hold and hard-cut on release.
-	if (rebaseHeldByWarmup && vpvSettings.sourceResolution == "auto" && vpvSettings.sourceResolutionLatchFixes)
-		vpv.sourceAnalysis.sourceMonitor.DeferTransitionWhileHeld(rebaseFactorX, rebaseFactor, frameQuiet.Seconds());
+	// F-08 + F35 (Routes 1, 6, 7, 8) + S5 (F96):
+	// - While warm-up holds the active factors, defer & upgrade any fade=0 cut-armed switch to crossfade.
+	// - Otherwise, whenever the factor in force changes off an exact event frame (warm-up release,
+	//   temporal/pause/slot exit, etc.), crossfade instead of hard-switching mid-shot.
+	// - When rebase_kernel_match was just turned OFF while re-based, crossfade out immediately.
+	if (vpvSettings.sourceResolution == "auto" && vpvSettings.sourceResolutionLatchFixes)
+	{
+		if (rebaseHeldByWarmup)
+			vpv.sourceAnalysis.sourceMonitor.DeferTransitionWhileHeld(rebaseFactorX, rebaseFactor, frameQuiet.Seconds());
+		else if (!temporal && !rebasePaused)
+		{
+			if (rebaseKernelCrossfadeOut && (previousRebase < 1.0 || previousRebaseX < 1.0))
+			{
+				rebaseFromKernelOverride = true;
+				rebaseFromKernel = previousRebaseKernel;
+			}
+			if (std::fabs(rebaseFactorX - previousRebaseX) > 1e-9 || std::fabs(rebaseFactor - previousRebase) > 1e-9)
+				vpv.sourceAnalysis.sourceMonitor.EnsureCrossfadeOnFactorChange(
+					previousRebaseX, previousRebase, rebaseFactorX, rebaseFactor, frameQuiet.Seconds(), sourceSequence);
+			else if (rebaseKernelCrossfadeOut && (rebaseFactor < 1.0 || rebaseFactorX < 1.0))
+				vpv.sourceAnalysis.sourceMonitor.StartCrossfade(
+					previousRebaseX, previousRebase, rebaseFactorX, rebaseFactor, frameQuiet.Seconds());
+		}
+	}
 	SyncFallback(FallbackCatalog::RebasePaused((wanted < 1.0 || wantedX < 1.0) && rebasePaused,
 		rebasePauseSeconds, sourceRebase.LastError()));
 	// Latch review 2026-10-17: a crossfade between the path being left and this one (auto
@@ -247,12 +298,21 @@ void VpvHostAccess::ImplState::PlanEntrance(
 			rebaseFactorX, rebaseFactor, sourceRebase.Kernel(), fadeUs, fadeUs);
 		resync.OnRebaseDecision(p0.StampH(), p0.StampV(), sourceSequence + 1);
 		const VpRebase::Decision::Blend blend = p0.TwoPicture();
+		const double monitorFadeWeight = rebaseFade;
+		const double monitorFromY = rebaseFromFactor;
+		const double monitorFromX = rebaseFromFactorX;
 		rebaseFade = 1.0;
 		if (fadeAllowed && blend.Active())
 		{
 			rebaseFade = blend.weight;
 			rebaseFromFactor = blend.fromY;
 			rebaseFromFactorX = blend.fromX;
+		}
+		else if (fadeAllowed && rebaseFromKernelOverride && monitorFadeWeight < 1.0)
+		{
+			rebaseFade = monitorFadeWeight;
+			rebaseFromFactor = monitorFromY;
+			rebaseFromFactorX = monitorFromX;
 		}
 		rebaseP0Status.Publish(p0);
 		EntranceSegment::PublishP0Decision(this, p0, fadeUs, fadeUs, p0RateHz > 0.0 ? 1.0e6 / p0RateHz : 0.0);
@@ -263,6 +323,11 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		rebaseP0Status.Clear();
 		EntranceSegment::PublishSteadyP0Decision(this, sourceSequence, rebaseFactorX, rebaseFactor, sourceRebase.Kernel());
 		entrance.BindHost(this);
+	}
+	if (!(rebaseFade < 1.0))
+	{
+		rebaseFromKernelOverride = false;
+		rebaseFromKernel = -1;
 	}
 	// MotionValidity step 1 (RebaseChange): the motion field belongs to the native
 	// frame and survives a factor change, but VP deband's hold weights are
@@ -568,6 +633,9 @@ void VpvHostAccess::ImplState::ResetEntrancePlan()
 		vpv.sourceAnalysis.sourceMonitorSequence = 0;
 	}
 	rebaseFactor = rebaseFactorX = 1.0;
+	rebaseFromKernelOverride = false;
+	rebaseFromKernel = -1;
+	rebaseKernelLastMoments = 0;
 	rebaseFade = 1.0;
 	debandThreshold = 0.0;
 	vpDebandParams = VpDebander::Params();

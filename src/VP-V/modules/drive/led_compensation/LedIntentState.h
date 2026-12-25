@@ -35,6 +35,7 @@ namespace Vpv
 		BlackIntentMode intentBlackPublished = BlackIntentMode::Off;   // intentMutex
 		bool intentDisplayPublished = false;                  // intentMutex
 		IntentInterpreter::LedIntentLimits ledIntentLimitsSent;   // render thread
+		uint64_t ledIntentModuleSeen = 0;                         // render thread: F181 module generation tracking
 		bool ledShadowCapNoRoomLight = false;                 // render thread: led_protect on but room_light has no usable record
 		int blackIntentLogged = -1;                           // render thread: steps below last logged
 		std::string displayIntentLogged;                      // render thread

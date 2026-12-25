@@ -154,6 +154,14 @@ namespace LedDrive
 		// True while the experimental custom-dim fade to black is engaged.
 		bool CustomDimEngaged() const;
 		bool DrivingProjector() const;
+		// F129: true when projector read-back is enabled; when false on a driving projector,
+		// DynamicDriveHost::StatusText() surfaces "unverified light (read-back off)".
+		bool ReadBackEnabled() const;
+		// LE-06: most recent look-ahead status/warning message (empty before first evaluation).
+		std::string LookaheadWarning() const;
+		// F131: returns true once after a 10 s idle pause restore so the render path forces a
+		// neutral gain = 1.0 non-video redraw, then clears the latch.
+		bool ConsumeIdleRestoreRedrawPending();
 		// Milliseconds since the last BeginFrame (a video frame), on the
 		// module's own clock; very large before the first. The RS-232 test is
 		// refused while video plays; led_idle_restore_s acts on it.
@@ -291,6 +299,10 @@ namespace LedDrive
 		// thread; available by default.
 		void SetMeasurementAvailable(bool available, const std::string& reason = std::string());
 		bool MeasurementAvailable() const;
+		// F137 (fix-answers-4.md:21): HDR output (PQ/HLG) without a measured projector HDR curve
+		// holds the physical projector LED at full drive (ledCeiling) via intent floor + jump.
+		void SetHdrHold(bool hold);
+		bool HdrHoldActive() const;
 		// The reason for SetCompensationAvailable(false, ...) from the renderer's facts; empty
 		// when the compensation can run.
 		static std::string CompensationUnavailableReason(bool slotOn, bool shaderLoaded, bool shaderEnabled);
@@ -327,6 +339,9 @@ namespace LedDrive
 		// current frame (the driver's next send slot + led_latency_ms - the lead).
 		double QueuedLightLandingMsLocked(const DriverStatus& status) const;
 		CompensationGain GainLocked() const;
+		double CompensationGainForLightLevelLocked(int level, const ControllerOutput& out) const;
+		double CompensationGainForLightLevelLocked(int level) const;
+		void RecordInFlightLightLocked(int targetLevel, const ControllerOutput* out, const DriverStatus* frameStatus);
 		void ConfigureModelsLocked();
 		double LedFractionLocked(double level) const;
 		int LatencyFramesForLocked(int ms) const;
@@ -389,6 +404,13 @@ namespace LedDrive
 		ControllerOutput policy;
 		bool holding = false;
 		double heldGain = 1.0;
+		// F130 (fix-answers-4.md:19): track both confirmed-written and in-flight light gains so
+		// mid-command link loss takes the LOWER of the two (never flashes ~2.5x too bright).
+		// Update lastConfirmedGain on confirmed projector ACK and inFlightGain before issuing a write.
+		mutable double lastConfirmedGain = 1.0;
+		mutable double inFlightGain = 1.0;
+		// F131: set on 10 s idle pause restore so adaptive gamma redraws once at gain=1.0 flagged non-video.
+		bool idleRestoreRedrawPending = false;
 
 		// Per-frame clock and the dead-time model: levels written to the port,
 		// by the frame during which they were written.
@@ -487,6 +509,7 @@ namespace LedDrive
 		// real fault - frames queued and walked but no statistics from them.
 		void UpdateLookaheadWarningLocked();
 		std::string pendingWarning;
+		std::string lastLookaheadWarning;
 		size_t LedLookaheadFramesLocked() const;
 		// led_landing_ms: the frame-clock time a send written at `sentAt`
 		// lands (+latencyMs), or -1 when it lands by frames.
@@ -523,6 +546,7 @@ namespace LedDrive
 		std::string compensationUnavailableReason;
 		bool measurementAvailable = true;
 		std::string measurementUnavailableReason;
+		bool hdrHold = false;
 		bool holdingFull = false;
 		bool driverWasLinkLost = false;
 		mutable FallbackStatus::Registry fallbacks;

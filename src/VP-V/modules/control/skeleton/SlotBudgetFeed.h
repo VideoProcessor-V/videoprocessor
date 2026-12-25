@@ -114,6 +114,11 @@ namespace Vpv
 					usedEwmaMs_ = usedSeen_ ? usedEwmaMs_ + (r.usedMs - usedEwmaMs_) / 8.0 : r.usedMs;
 					usedSeen_ = true;
 				}
+				else if (r.outcome == VpSkeleton::SpareOutcome::NoBudget || r.outcome == VpSkeleton::SpareOutcome::Off)
+				{
+					usedEwmaMs_ = 0.0;
+					usedSeen_ = false;
+				}
 				sharedMs_ = usedEwmaMs_ + declaredSliceMs_;
 				if (presenter != nullptr)
 					presenter->spareSlotMs.store(sharedMs_, std::memory_order_release);

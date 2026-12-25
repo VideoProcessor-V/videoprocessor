@@ -119,19 +119,16 @@ static_assert(kSourceGeometry == 29 && kBandMemo == kSourceGeometry + 1 && kP10g
 // token, no inputs, no reader row, no catalog row), so ids stay indexes and Size() == kSkeletonProductEnd. Registry::Validate accepts an
 // absent slot ONLY at a listed id and rejects a real declaration at a listed id; Has() is false for an absent slot, so any input naming one
 // fails closed ("unknown input product"). The lane that lands a product declares it under its fixed number and deletes the number here.
-constexpr ProductId kReservedProductIds[] = { kComposedVectors };
-constexpr size_t kReservedProductCount = sizeof(kReservedProductIds) / sizeof(kReservedProductIds[0]);
-constexpr bool IsReservedProduct(ProductId id)
+constexpr std::array<ProductId, 0> kReservedProductIds{};
+constexpr size_t kReservedProductCount = 0;
+constexpr bool IsReservedProduct(ProductId /*id*/)
 {
-    for (ProductId r : kReservedProductIds)
-        if (r == id)
-            return true;
     return false;
 }
 // The planned token of a reserved id (shown in the product-graph doc and the Ctrl+Alt+D status line; "" for any other id).
-constexpr const char* ReservedProductName(ProductId id)
+constexpr const char* ReservedProductName(ProductId /*id*/)
 {
-    return id == kComposedVectors ? "composed_vectors" : "";
+    return "";
 }
 
 // v1 names of ids 16-18 (kept so existing readers compile; the tokens and contracts are the v2 ones above).
@@ -1193,6 +1190,17 @@ inline void AppendEdgeMapProduct(std::vector<ProductDecl>& decls) {
     decls.push_back(p);
     AppendFocusMapProduct(decls);
     AppendRoomLightProduct(decls);
+    // ComposedVectors (id 34): unreserved shared per-block composed vector chains (depth 8+4, low-latency 10+0, bicubic warp).
+    {
+        ProductDecl cv = Make(kComposedVectors, "composed_vectors", "composed vectors (chain)", Backend::Cpu, 1, Tier::T1,
+                              Bit(kFull) | Bit(kContinuity), Bit(kSettingsMotion));
+        cv.missingInputForm = true;
+        cv.refRenderMs = 0.4f;
+        AddInput(cv, kP2VectorPair, 0);
+        AddTerm(cv, 3, 16);
+        PadReservedUntil(decls, kComposedVectors);
+        decls.push_back(cv);
+    }
     PadReservedUntil(decls, kP10gGrainLevel);
 }
 

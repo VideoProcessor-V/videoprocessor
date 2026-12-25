@@ -379,6 +379,7 @@ void SkeletonMemo::BumpEpoch(InvalidateCause cause)
     epochAtomic_.fetch_add(1, std::memory_order_release);
     discardedInFlightKeys_.clear();
     droppedSeqs_.clear();
+    frameSplitForms_.clear();
     fillsPerFrame_.clear();         // the new epoch measures its own occupancy (r2 MUST-1)
     haveReleased_ = false;          // the numbering may restart after a discontinuity: nothing older is refused
     releasedThrough_ = 0;
@@ -725,6 +726,19 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         AcquireResult r = Fail(c, id, seq, AcquireCause::NoOwnerFill);
         if (IsReservedProduct(id))   // a fixed-table id whose product has not landed: say so, not just "no owner fill"
             lastCause_[id] += std::string(": reserved product id ") + ReservedProductName(id) + " (not landed, no owner)";
+        return r;
+    }
+    // Review Point 4 (F183): range_unstamped (0) must never be treated as "unknown but equal" on range-sensitive products.
+    // Enforce visibly whenever the owner explicitly requires range stamping, for kComposedVectors (id 34), or whenever a
+    // range-sensitive product caller stamps F183 axes (planeForm / splitLaw) without stamping limited/full range.
+    const bool rangeSensitiveF183 =
+        ow->requireRangeStamp
+        || id == kComposedVectors
+        || ((id == kP10GrainSplit || id == kP10cGrainSplitChroma || id == kP13SourceRing)
+            && (v.Axes() & (VariantKey::kAxisPlaneForm | VariantKey::kAxisSplitLaw)) != 0u);
+    if (rangeSensitiveF183 && v.range == kRangeUnstamped) {
+        AcquireResult r = Fail(c, id, seq, AcquireCause::VariantUndeclared);
+        lastCause_[id] += ": range_unstamped";
         return r;
     }
     if ((v.Axes() & ~ow->variantAxes) != 0u || v.precision == kPrecisionFloat16)  // float16 is not 12-bit safe: every owner declines it, visibly (N2)
@@ -1239,6 +1253,7 @@ void SkeletonMemo::OnSeal(uint64_t seq)
             }
             viewRecords_.clear();   // the old numbering: no view record can match a new frame
             droppedSeqs_.clear();   // the old numbering: no dropped tombstone can match a new frame
+            frameSplitForms_.clear();
             presented_ = 0;   // POD1-H3: backward sequence restart invalidates monotonic presented_
             presentKnown_ = false;
             presentNoted_ = false;
@@ -1290,6 +1305,13 @@ void SkeletonMemo::OnSeal(uint64_t seq)
                 else
                     ++ds;
             }
+            for (auto sf = frameSplitForms_.begin(); sf != frameSplitForms_.end();)
+            {
+                if (sf->first <= releasedThrough_)
+                    sf = frameSplitForms_.erase(sf);
+                else
+                    ++sf;
+            }
         }
         RetireCompletedLocked(drop);
     }
@@ -1315,6 +1337,8 @@ void SkeletonMemo::Clear()
         }
         discardedInFlightKeys_.clear();
         droppedSeqs_.clear();
+        frameSplitForms_.clear();
+        mixedPairFallbacks_ = 0;
         epochAtomic_.fetch_add(1, std::memory_order_release);
         RetireCompletedLocked(drop);
         fillsPerFrame_.clear();   // a new graph measures its own occupancy (r2 MUST-1)
@@ -1392,7 +1416,43 @@ std::vector<std::string> SkeletonMemo::StatusLines() const
     }
     if (refusals_ != 0)
         lines.push_back("skeleton acquire: owner registrations refused " + std::to_string(refusals_) + " (" + refusalText_ + ")");
+    if (mixedPairFallbacks_ != 0)
+        lines.push_back("skeleton acquire: mixed_pair_fallback_to_single " + std::to_string(mixedPairFallbacks_));
     return lines;
+}
+
+FrameSplitForm SkeletonMemo::LatchFrameSplitForm(uint64_t seq, uint8_t splitLaw, const char* fallbackReason)
+{
+    std::lock_guard<std::mutex> g(mutex_);
+    const auto it = frameSplitForms_.find(seq);
+    if (it != frameSplitForms_.end())
+        return it->second;
+    FrameSplitForm f;
+    f.seq = seq;
+    f.splitLaw = (splitLaw == kSplitLawMulti) ? kSplitLawMulti : kSplitLawSingle;
+    f.fallbackReason = (fallbackReason != nullptr) ? fallbackReason : "";
+    frameSplitForms_[seq] = f;
+    while (frameSplitForms_.size() > kMaxViewRecords)
+        frameSplitForms_.erase(frameSplitForms_.begin());
+    return f;
+}
+
+FrameSplitForm SkeletonMemo::FrameSplitFormOf(uint64_t seq, bool* latchedOut) const
+{
+    std::lock_guard<std::mutex> g(mutex_);
+    const auto it = frameSplitForms_.find(seq);
+    if (it != frameSplitForms_.end()) {
+        if (latchedOut != nullptr)
+            *latchedOut = true;
+        return it->second;
+    }
+    if (latchedOut != nullptr)
+        *latchedOut = false;
+    FrameSplitForm def;
+    def.seq = seq;
+    def.splitLaw = kSplitLawSingle;
+    def.fallbackReason = "";
+    return def;
 }
 
 namespace

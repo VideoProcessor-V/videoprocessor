@@ -712,6 +712,8 @@ struct VpvHostAccess::ImplState
 	double rebaseFade = 1.0;
 	double rebaseFromFactor = 1.0;
 	double rebaseFromFactorX = 1.0;
+	bool rebaseFromKernelOverride = false;
+	int rebaseFromKernel = -1;
 	uint64_t rebaseFadeRender = 0;
 	bool rebaseFadeFailedLogged = false;
 	CrossfadeMix::Mixer crossfadeMixer;
@@ -721,6 +723,7 @@ struct VpvHostAccess::ImplState
 	SteadyClock::time_point rebasePausedUntil{};
 	int rebasePauseSeconds = 5;
 	double rebaseFactorX = 1.0;
+	unsigned long long rebaseKernelLastMoments = 0;
 	std::string rebaseLogged;
 	VpRebaseWarmup::Controller rebaseWarmup;
 	// Fix soak-shader: the motion engine's shader warm-up (a worker compiles into the shared pl_cache before the engine's first estimate)

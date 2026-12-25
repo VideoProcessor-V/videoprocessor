@@ -128,9 +128,16 @@ namespace Vpv
 				ledIntent.displayIntentStatus = mapping;
 			}
 			limits.shadowMinimumShare = share;
-			if (IntentInterpreter::LedLimitsDiffer(limits, ledIntent.ledIntentLimitsSent) &&
+			// F181: clear cached protection floor when Dynamic Drive module is recreated so led_protect re-sends on restart.
+			const bool moduleChanged = ledIntent.ledIntentModuleSeen != dynamicDrive.ModuleGeneration();
+			if (moduleChanged)
+				ledIntent.ledIntentLimitsSent = IntentInterpreter::LedIntentLimits{};
+			if ((moduleChanged || IntentInterpreter::LedLimitsDiffer(limits, ledIntent.ledIntentLimitsSent)) &&
 				dynamicDrive.SendIntentLimits(limits.shadowMinimumShare, limits.ambientBlackNits, sdrBlackNits))
+			{
 				ledIntent.ledIntentLimitsSent = limits;
+				ledIntent.ledIntentModuleSeen = dynamicDrive.ModuleGeneration();
+			}
 		}
 	}
 }

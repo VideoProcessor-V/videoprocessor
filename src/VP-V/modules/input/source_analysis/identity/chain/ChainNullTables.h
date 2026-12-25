@@ -104,6 +104,35 @@ namespace SourceIdentity
 				const double z1 = (stat - alt[c].mean) / alt[c].sd;
 				return 0.5 * z0 * z0 - 0.5 * z1 * z1 + std::log(nul[c].sd / alt[c].sd);
 			}
+
+			// H3: exact analytic vertex x_min(c) where the convex two-Gaussian LLR parabola attains its global minimum.
+			// When s0 == s1 (denom <= 1e-12), the LLR is linear rather than convex-parabolic; returning nul[c].mean keeps
+			// MonotoneLogLikelihoodRatio finite, monotone non-increasing, and strictly negative on the positive tail.
+			double StatAtMinimum(int c) const
+			{
+				if (c < 0 || c >= kNullClassCount)
+					c = kClassGeneric;
+				const double s0 = nul[c].sd > 1e-12 ? nul[c].sd : 1e-12;
+				const double s1 = alt[c].sd > 1e-12 ? alt[c].sd : 1e-12;
+				const double inv0 = 1.0 / (s0 * s0);
+				const double inv1 = 1.0 / (s1 * s1);
+				const double denom = inv0 - inv1;
+				if (denom <= 1e-12)
+					return nul[c].mean;
+				return (nul[c].mean * inv0 - alt[c].mean * inv1) / denom;
+			}
+
+			// H3: monotone non-increasing LLR. Beyond x_min(c), pins at f(x_min) < 0 instead of curving back upward or capping at 0.0.
+			// Non-finite inputs (NaN / Inf) pin safely at f(x_min) < 0 rather than propagating NaN.
+			double MonotoneLogLikelihoodRatio(int c, double stat, bool* pinnedOut = nullptr) const
+			{
+				const double xMin = StatAtMinimum(c);
+				const bool pinned = !std::isfinite(stat) || stat > xMin;
+				if (pinnedOut != nullptr)
+					*pinnedOut = pinned;
+				const double effStat = pinned ? xMin : stat;
+				return LogLikelihoodRatio(c, effStat);
+			}
 		};
 	}
 }

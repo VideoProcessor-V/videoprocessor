@@ -182,6 +182,8 @@ inline const std::vector<ProductRow>& ProductRows()
         // and unit version: colour/appearance/RoomLight.h); the single WRITER is the LED intent's ambient filter (drive/led_compensation/LedIntentState.h),
         // published from control/diagnostics/StatusMethods.inl; the reader is the appearance stage at lag 1 (CF-1 FIX1 MUST 7: checked, kept; SHOULD 6: its catalog reader row is MakeRow 28).
         { kRoomLight, "colour/appearance", kExpectedRoomLightUnit, "" },
+        // ComposedVectors (id 34): shared composed vectors (8+4 standard, 10+0 low-latency, shared bicubic WarpSampler.h).
+        { kComposedVectors, "motion/estimation/composed", kExpectedVectorUnit, "composed vectors owner fill (Acquire)" },
         // FACE-C: face.mask (id 37), owner fill backed by the unit's own YuNet worker (input/source_analysis/face/FaceMaskFill.h); default OFF.
         { kFaceMask, "input/source_analysis/face", kExpectedFaceMaskUnit, "" },
         // CF-D D1: rebased_planes (id 38), the re-base stage's output planes as views; owner fill = scaling/rebase (RebaseOwnerFills.cpp).
@@ -273,6 +275,7 @@ inline Placement PlacementOf(VectorDemand::Consumer c)
     case C::ResidualStabilise: return { PathwayUnit::Repair, 61, "residual stabilise" };
     case C::TemporalDetail: return { PathwayUnit::Repair, 11, "temporal detail" };
     case C::CameraFit: return { PathwayUnit::Motion, 26, "camera measurement" };
+    case C::GrainSeparation: return { PathwayUnit::Repair, 7, "grain separation" };
     }
     return { PathwayUnit::Motion, 99, "?" };
 }

@@ -966,7 +966,11 @@ namespace LedDrive
 		const double software = softwareFirst ? std::max(1.0, vpHeadroom) : 1.0;
 		const double needed = std::max(1.0, enabled ? compensation / software : 0.0);
 		int value = 50;
-		while (value < maxUsable && Light(value) < needed - 1e-12) ++value;
+		// F127: 0.1% (1e-3) is an explicit design choice scoped strictly to the downward return toward CNTR 50.
+		// Does NOT shift the upward anti-chatter threshold (need > Light(contrast) * 1.02) in Update().
+		constexpr double kDownwardReturnTolerance = 1e-3;
+		const double tol = (value == 50 && needed <= 1.0 + kDownwardReturnTolerance) ? kDownwardReturnTolerance : 1e-12;
+		while (value < maxUsable && Light(value) < needed - tol) ++value;
 		return value;
 	}
 

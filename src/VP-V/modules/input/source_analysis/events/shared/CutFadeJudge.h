@@ -104,6 +104,7 @@ struct Grid {
     int cellY0 = 0;
     int cellX1 = kGridW;
     int cellY1 = kGridH;
+    double activeAreaShare = 1.0;
 };
 
 void GridOf(const SourceStats::Record& r, Grid* out);
@@ -287,6 +288,15 @@ public:
         const EventSignals* precomputedPairEvents = nullptr,
         PairEventsResolver pairResolver = nullptr,
         void* pairResolverCtx = nullptr);
+    // S3 (F38): multi-frame look-ahead variant where extraAhead[0..extraAheadCount-1] hold upcoming
+    // contiguous frames (seq+1, seq+2; up to 2 extra frames covering 2-frame and 3-frame flashes).
+    // When available, suppresses BOTH flash entry and flash return; strictly causal 1-frame Push()
+    // suppresses the flash-return cut once the return frame arrives.
+    CutVerdict PushWithLookahead(uint64_t seq, const SourceStats::Record& rec,
+        const SourceStats::Record* extraAhead, int extraAheadCount,
+        const EventSignals* precomputedPairEvents = nullptr,
+        PairEventsResolver pairResolver = nullptr,
+        void* pairResolverCtx = nullptr);
     CutVerdict Provisional(PairEventsResolver pairResolver = nullptr,
         void* pairResolverCtx = nullptr);
     uint64_t FadeBoundariesCompleted() const { return fadeBoundariesCompleted_; }
@@ -324,7 +334,8 @@ private:
     void Commit(const Entry& e, PairEventsResolver resolver, void* resolverCtx);
     static bool Lit(const Entry& j, const Entry* before);
     CutVerdict Judge(Entry* k, const Entry* ahead,
-        PairEventsResolver resolver, void* resolverCtx) const;
+        PairEventsResolver resolver, void* resolverCtx,
+        const Entry* extraAhead = nullptr, int extraAheadCount = 0) const;
 
     Entry history_[kHistory];
     int head_ = 0;

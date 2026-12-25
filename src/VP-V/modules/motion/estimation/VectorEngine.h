@@ -475,8 +475,12 @@ namespace VpMotion
 		};
 		LeaseCounters Leases() const;
 		std::string LeaseWindowLine() const;
-		// The host's window board (core/QueueWindow.h); null = not fed. Set and clear on the render thread; outlives the engine's use.
+		// The host's window board (core/QueueWindow.h); null = not fed (immediately drops all MO-03 leases). Set and clear on the render thread; outlives the engine's use.
 		void SetQueueWindowBoard(const VpSkeleton::QueueWindowBoard* board);
+		// F44: mutable runtime step-down state, strictly separate from compile-time constexpr LaneAhead::kAutoAccepted.
+		void SetLaneAheadRuntimeStepDown(bool steppedDown, const std::string& reason = std::string());
+		bool LaneAheadRuntimeSteppedDown() const noexcept;
+		const std::string& LaneAheadStepDownReason() const noexcept;
 
 		// ---- CFA-3B: P3 made once per queued pair in the post-present slot (LaneAheadSpareWork.h, VectorEngineLaneAhead.h) ----------
 		// Render thread. The host notes the key (motion_estimate_ahead_spare) and the pathway once per frame from ResolveMotionEngine
@@ -740,6 +744,8 @@ namespace VpMotion
 		using LeaseKey = std::tuple<uint64_t, uint64_t, double, double, bool>;   // (from, to, scaleX, scaleY, camera stream)
 		mutable std::map<LeaseKey, std::shared_ptr<FlowLease>> flowLeases_;
 		std::atomic<const VpSkeleton::QueueWindowBoard*> queueBoard_{ nullptr };
+		bool laneAheadRuntimeSteppedDown_ = false;   // F44: mutable runtime pause flag (never mutates constexpr kAutoAccepted)
+		std::string laneAheadStepDownReason_;        // F44: visible reason shown in P3AheadStatusLine()
 		mutable LeaseCounters leaseCounters_;
 		mutable FlowReadCounters flowReads_;
 		mutable std::string lastFlowMissReason_ = "no-flow";

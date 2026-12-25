@@ -373,8 +373,8 @@ bool VpvHostAccess::RendererState::IngressPulldown(RendererExtension::IngressCon
 			liveResetReq,
 			static_cast<uint64_t>(ic.queueGeneration > 0 ? ic.queueGeneration : 0));
 		m_pulldown.SetTimingRelatch(pulldownResync.driving);
-		const bool keepFilmLockOnLiveReset =
-			!pulldownResync.driving && liveResetReq && !resetReq && m_pulldown.Locked();
+		const bool keepFilmLockOnLiveReset = Vpv::Ingress::ResolveKeepFilmLockOnLiveReset(
+			pulldownResync.driving, liveResetReq, resetReq, m_pulldown.Locked(), pulldownResync.absorb);
 		if (pulldownResync.reset && !keepFilmLockOnLiveReset)
 		{
 			ResetPulldown();
@@ -389,6 +389,8 @@ bool VpvHostAccess::RendererState::IngressPulldown(RendererExtension::IngressCon
 			else
 			{
 				// A seek-class FULL: keep the lock, re-phase in place (P6-PULLDOWN).
+				// Also absorbs a concurrent timestamp gap (detectorGap = gapBefore && !pulldownResync.absorb).
+				pulldownResync.absorb = true;
 				m_pulldownSignature = 0;
 				m_pulldownFilmQpc = 0;
 				m_pulldownFilmIsFrameStart = false;

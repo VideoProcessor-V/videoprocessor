@@ -559,11 +559,13 @@ namespace DvTrimSelection
 
 	Selection Select(const VpvDolbyVisionMetadata& dm, double displayPeakNits,
 		DvFidelity::GamutClass displayGamut,
-		const DvFidelity::FrameExtension* ext, const DvFidelity::Switches* sw)
+		const DvFidelity::FrameExtension* ext, const DvFidelity::Switches* sw,
+		bool sceneStartedOnLateTableFallback)
 	{
 		if (sw == nullptr || !sw->l8GamutMatch) displayGamut = DvFidelity::GamutClass::Unknown;   // R2-FIX-DVFID: sw null = base
 		const bool preferL2 = sw != nullptr && sw->l254Level && DvFidelity::PreferL2FromL254(ext);
 		Selection s;
+		s.sceneStartedOnLateTableFallback = sceneStartedOnLateTableFallback;
 		if (!dm.valid) {
 			s.reason = "no DM";
 			return s;
@@ -577,112 +579,43 @@ namespace DvTrimSelection
 		const bool l8Ext = sw != nullptr && sw->l8Targets && ext != nullptr && ext->l8TrimCount > 0;
 		const CandidateList l8 = Candidates(dm, Level::L8, &s.l8Present, &s.l8Unresolved, &s.firstUnresolvedIndex, ext, sw);
 		const CandidateList l2 = Candidates(dm, Level::L2);
-		// Audit 2026-10-24: L8 only when its known targets cover the display target at least as
-		// well as L2's (bracketed beats one-sided; else the nearer target in PQ).
-		if (!l8.empty() && (l2.empty() || (!preferL2 && Coverage(l8, s.displayPq) <= Coverage(l2, s.displayPq))))
+		// F59 (fix-answers-4.md:14 / B4-CRIT-01): late-table fallback latch — if a scene starts on fallback,
+		// stay on fallback for the entire scene so trims never jump in mid-scene.
+		if (s.sceneStartedOnLateTableFallback)
+		{
+			s.apply = false;
+			s.level = Level::None;
+			s.reason = "late-table fallback latched for scene (no mid-scene trim jump)";
+			return s;
+		}
+		// F59 (Dolby order, approved): always prefer L8 whenever L8 trims exist and L2 is not explicitly forced.
+		if (!l8.empty() && !preferL2)
 		{
 			s.level = Level::L8;
 			s.l8FromExtension = l8Ext;
+			s.l8CoveredWorse = false;
 			SelectAmong(dm, l8, s, displayGamut);
+			if (s.reason == nullptr || s.reason[0] == '\0')
+				s.reason = "L8 preferred (Dolby order)";
+			else if (std::strcmp(s.reason, "trim at the display peak") == 0)
+				s.reason = "L8 preferred (Dolby order): trim at the display peak";
+			else if (std::strcmp(s.reason, "interpolated between two trims") == 0)
+				s.reason = "L8 preferred (Dolby order): interpolated between two trims";
+			else if (std::strcmp(s.reason, "display below every trim target: the lowest-target trim") == 0)
+				s.reason = "L8 preferred (Dolby order): display below every trim target: the lowest-target trim";
+			else if (std::strcmp(s.reason, "above every trim target: fading to neutral at the mastering peak") == 0)
+				s.reason = "L8 preferred (Dolby order): above every trim target: fading to neutral at the mastering peak";
+			else if (std::strcmp(s.reason, "above every trim target: the highest-target trim") == 0)
+				s.reason = "L8 preferred (Dolby order): above every trim target: the highest-target trim";
+			else if (std::strcmp(s.reason, "display at or above the mastering peak (identity)") == 0)
+				s.reason = "L8 preferred (Dolby order): display at or above the mastering peak (identity)";
 			return s;
 		}
 		if (!l2.empty())
 		{
 			s.level = Level::L2;
-			s.l8CoveredWorse = !l8.empty() && !preferL2;
+			s.l8CoveredWorse = false;
 			SelectAmong(dm, l2, s, displayGamut);
-			// W23-C2-S3-M2 / T2-02: fade L8-vs-L2 delta smoothly to 0 across (switchHiPq, hiL2) above l8MaxPq
-			// and across (l2Lo, switchLoPq) below l8MinPq whenever L8 yields to L2 on target coverage.
-			if (s.l8CoveredWorse)
-			{
-				double l8MinPq = 1e9, l8MaxPq = -1.0;
-				for (const Candidate& c : l8)
-				{
-					if (c.targetPq < l8MinPq) l8MinPq = c.targetPq;
-					if (c.targetPq > l8MaxPq) l8MaxPq = c.targetPq;
-				}
-				double l2Hi = -1.0, l2Lo = -1.0;
-				bool l2HasLow = false, l2HasHigh = false;
-				for (const Candidate& c : l2)
-				{
-					if (c.targetPq <= l8MaxPq) l2HasLow = true;
-					else if (l2Hi < 0.0 || c.targetPq < l2Hi) l2Hi = c.targetPq;
-					if (c.targetPq >= l8MinPq) l2HasHigh = true;
-					else if (c.targetPq > l2Lo) l2Lo = c.targetPq;
-				}
-				double switchPq = -1.0, f = 0.0;
-				const double switchHiPq = (l2HasLow || l2Hi < 0.0) ? l8MaxPq : 0.5 * (l8MaxPq + l2Hi);
-				double hiL2 = l2Hi;
-				if (dm.sourceMaxPq > dm.sourceMinPq && dm.sourceMaxPq <= 4095 && dm.sourceMaxPq > switchHiPq &&
-					(hiL2 < 0.0 || dm.sourceMaxPq < hiL2))
-					hiL2 = static_cast<double>(dm.sourceMaxPq);
-				const double switchLoPq = (l2HasHigh || l2Lo < 0.0) ? l8MinPq : 0.5 * (l2Lo + l8MinPq);
-				if (l8MaxPq >= 0.0 && hiL2 > switchHiPq && s.displayPq > switchHiPq && s.displayPq < hiL2)
-				{
-					switchPq = switchHiPq;
-					f = (hiL2 - s.displayPq) / (hiL2 - switchHiPq);
-				}
-				else if (l8MinPq <= 4095.0 && l2Lo >= 0.0 && switchLoPq > l2Lo && s.displayPq > l2Lo && s.displayPq < switchLoPq)
-				{
-					switchPq = switchLoPq;
-					f = (s.displayPq - l2Lo) / (switchLoPq - l2Lo);
-				}
-				if (f > 0.0 && switchPq >= 0.0)
-				{
-					Selection e8, e2;
-					e8.displayPq = e2.displayPq = switchPq;
-					SelectAmong(dm, l8, e8, displayGamut);
-					SelectAmong(dm, l2, e2, displayGamut);
-					auto mix = [&](double& d, double a, double b) {
-						d += f * (a - b);
-					};
-					mix(s.params.base.slope, e8.params.base.slope, e2.params.base.slope);
-					mix(s.params.base.offset, e8.params.base.offset, e2.params.base.offset);
-					mix(s.params.base.power, e8.params.base.power, e2.params.base.power);
-					mix(s.params.base.chromaWeight, e8.params.base.chromaWeight, e2.params.base.chromaWeight);
-					mix(s.params.base.saturationGain, e8.params.base.saturationGain, e2.params.base.saturationGain);
-					mix(s.params.midContrast, e8.params.midContrast, e2.params.midContrast);
-					mix(s.params.clipTrim, e8.params.clipTrim, e2.params.clipTrim);
-					for (int k = 0; k < kHues; ++k)
-					{
-						mix(s.params.saturation[k], e8.params.saturation[k], e2.params.saturation[k]);
-						mix(s.params.hueDegrees[k], e8.params.hueDegrees[k], e2.params.hueDegrees[k]);
-					}
-					// Clamp blended fields back to exact decoded 12-bit / 8-bit protocol bounds.
-					s.params.base.slope = DolbyVisionTrims::Clamp(s.params.base.slope, 0.5, 1.5);
-					s.params.base.offset = DolbyVisionTrims::Clamp(s.params.base.offset, -0.5, 0.5);
-					s.params.base.power = DolbyVisionTrims::Clamp(s.params.base.power, 0.5, 1.5);
-					s.params.base.chromaWeight = DolbyVisionTrims::Clamp(s.params.base.chromaWeight, -0.5, 0.5);
-					s.params.base.saturationGain = DolbyVisionTrims::Clamp(s.params.base.saturationGain, 0.5, 1.5);
-					s.params.midContrast = DolbyVisionTrims::Clamp(s.params.midContrast, -0.5, 0.5);
-					s.params.clipTrim = DolbyVisionTrims::Clamp(s.params.clipTrim, -0.5, 0.5);
-					constexpr double kSatMin = 1.0 - kSatVectorRange;
-					constexpr double kSatMax = 1.0 + (127.0 / 128.0) * kSatVectorRange;
-					constexpr double kHueMin = -kHueVectorDegrees;
-					constexpr double kHueMax = (127.0 / 128.0) * kHueVectorDegrees;
-					for (int k = 0; k < kHues; ++k)
-					{
-						s.params.saturation[k] = DolbyVisionTrims::Clamp(s.params.saturation[k], kSatMin, kSatMax);
-						s.params.hueDegrees[k] = DolbyVisionTrims::Clamp(s.params.hueDegrees[k], kHueMin, kHueMax);
-					}
-					if (s.targetMaxNits > 0.0 && e8.targetMaxNits > 0.0 && e2.targetMaxNits > 0.0)
-					{
-						const double sPq = DolbyVisionTrims::PqFromNits(s.targetMaxNits);
-						const double e8Pq = DolbyVisionTrims::PqFromNits(e8.targetMaxNits);
-						const double e2Pq = DolbyVisionTrims::PqFromNits(e2.targetMaxNits);
-						s.targetMaxNits = DolbyVisionTrims::NitsFromPq(
-							DolbyVisionTrims::Clamp(sPq + f * (e8Pq - e2Pq), 0.0, 1.0));
-					}
-					if (s.msWeight >= 0 || e8.msWeight >= 0 || e2.msWeight >= 0)
-					{
-						auto msOrNeutral = [](int ms) { return ms >= 0 ? static_cast<double>(ms) : 2048.0; };
-						const double blendedMs = msOrNeutral(s.msWeight) +
-							f * (msOrNeutral(e8.msWeight) - msOrNeutral(e2.msWeight));
-						s.msWeight = static_cast<int>(std::lround(DolbyVisionTrims::Clamp(blendedMs, 0.0, 4095.0)));
-					}
-					s.apply = !Neutral(s.params);
-				}
-			}
 			return s;
 		}
 		s.reason = s.l8Unresolved ? "no L2 trim; L8 targets unknown" : "no L2/L8 trim";
@@ -1987,6 +1920,10 @@ void DvHostStage::ReleaseHooks()
 	m_appearanceConfigured = false;
 	m_appearanceLut.Release();
 	m_trimsShaderMissing = false;
+	m_fidelityFrame.sceneLatchActive = false;
+	m_fidelityFrame.sceneStartedOnLateTableFallback = false;
+	m_fidelityFrame.hasSceneLatchCounter = false;
+	m_fidelityFrame.lastSceneLatchCounter = 0;
 }
 
 void DvHostStage::ResetParameterSwitches()
@@ -2195,9 +2132,36 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 	pl_color_space_infer(&display);
 	const DvFidelity::GamutClass displayGamut = DvHostFidelity::GamutFromPlPrimaries(display.primaries);
 	DvTrimSelection::Selection preSelection;
+	bool sceneLateTableLatched = false;
+	if (dvTonePicture)
+	{
+		// F59 (fix-answers-4.md:14 / B4-CRIT-01): detect scene boundaries independently of !reusedPreviousDm
+		// so a new scene starting on reused/held DM fallback latches properly, and deduplicate repeat refreshes
+		// of the same source frame counter so scene-start signals never re-fire mid-scene.
+		const bool isFreshCounter = (f.counter == 0) || !m_fidelityFrame.hasSceneLatchCounter ||
+			(f.counter != m_fidelityFrame.lastSceneLatchCounter);
+		const bool rawSceneBoundary = f.sceneCut || m_fidelityFrame.lastFrameSceneRefresh ||
+			(f.dvFidelity != nullptr && f.dvFidelity->sceneRefreshFlag);
+		const bool newScene = isFreshCounter && rawSceneBoundary;
+		const bool onLateTableFallback = f.dm->reusedPreviousDm || f.dm->dmHoldPhase != 0;
+		if (f.counter != 0)
+		{
+			m_fidelityFrame.hasSceneLatchCounter = true;
+			m_fidelityFrame.lastSceneLatchCounter = f.counter;
+		}
+		sceneLateTableLatched = DvHostFidelity::UpdateSceneLateTableFallbackLatch(
+			m_fidelityFrame, newScene, onLateTableFallback);
+	}
+	else
+	{
+		m_fidelityFrame.sceneLatchActive = false;
+		m_fidelityFrame.sceneStartedOnLateTableFallback = false;
+		m_fidelityFrame.hasSceneLatchCounter = false;
+		m_fidelityFrame.lastSceneLatchCounter = 0;
+	}
 	const bool hasPreSelection = dvTonePicture && (m_toneDolbyRunning || trimsEffective);
 	if (hasPreSelection)
-		preSelection = DvTrimSelection::Select(*f.dm, display.hdr.max_luma, displayGamut, f.dvFidelity, &m_fidelitySwitches);
+		preSelection = DvTrimSelection::Select(*f.dm, display.hdr.max_luma, displayGamut, f.dvFidelity, &m_fidelitySwitches, sceneLateTableLatched);
 	const DvFidelity::EffectiveL1 effL1 = dvTonePicture
 		? DvSignalLevels::ComputeEffectiveL1(*f.dm, m_fidelitySwitches.l3SceneMin ? f.dvFidelity : nullptr)
 		: DvFidelity::EffectiveL1{};
@@ -2529,7 +2493,7 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 			state = "off for this output transfer (PQ, gamma, BT.1886 or sRGB outputs only)";
 		else
 		{
-			selection = hasPreSelection ? preSelection : DvTrimSelection::Select(*f.dm, display.hdr.max_luma, displayGamut, f.dvFidelity, &m_fidelitySwitches);
+			selection = hasPreSelection ? preSelection : DvTrimSelection::Select(*f.dm, display.hdr.max_luma, displayGamut, f.dvFidelity, &m_fidelitySwitches, sceneLateTableLatched);
 			const DvFidelity::ToneCurveParams toneCurveForTrims = (m_fidelitySwitches.toneChroma && m_toneDolbyRunning)
 				? m_lastToneCurve.ToToneCurveParams() : DvFidelity::ToneCurveParams();
 			// Match shaders/DV trims.glsl:989-994: when slope=1, offset=0, power=1, sat_gain=1 and L8 extras are neutral,

@@ -2185,7 +2185,9 @@ if (p.x < GS_W && p.y < GS_H) {
 
 		bool Splitter::Compute(VpSkeleton::OwnerGpuContext& ctx, pl_tex plane, int component, double codeUnit, double scale, int B,
 			const Params& params, uint64_t seq, ContextHold& hold,
-			int activeX0, int activeY0, int activeX1, int activeY1, bool isChroma)
+			int activeX0, int activeY0, int activeX1, int activeY1, bool isChroma,
+			GrainSplit::Storage requestedStorage,
+			uint8_t range, uint8_t planeForm, uint8_t splitLaw)
 		{
 			hold = ContextHold();
 			m_run = Run();
@@ -2208,13 +2210,17 @@ if (p.x < GS_W && p.y < GS_H) {
 				!CheckPassSharedMemory(ctx.MaxSharedMemory(), B, scale, params, m_error))
 				return false;
 			Options o;
-			o.storage = GrainSplit::Storage::Full;
+			const StorageChoice sc = ChooseStorage(requestedStorage, plane->params.format, codeUnit);
+			o.storage = sc.storage; // RP-30: Compact (8 B/px) on UNORM <=12-bit when requested, Full (16 B/px) fallback for float/high-depth
 			o.seq = seq;
 			o.activeX0 = activeX0;
 			o.activeY0 = activeY0;
 			o.activeX1 = activeX1;
 			o.activeY1 = activeY1;
 			o.isChroma = isChroma;
+			o.range = range;
+			o.planeForm = planeForm;
+			o.splitLaw = splitLaw;
 			const ActiveRect rect = StampRect(plane->params.w, plane->params.h, o);
 			const ContextShapes shapes = ContextShapesOf(plane->params.w, plane->params.h, B, params, VpSkeleton::TexFormat::RG32F,
 				VpSkeleton::TexFormat::RGBA32F, rect);   // rg32f / rgba32f; a crop's blocks, part and quiet are the rect's grid
@@ -2229,13 +2235,26 @@ if (p.x < GS_W && p.y < GS_H) {
 				pl_tex* tex;
 				const char* name;
 			};
-			const Want want[7] = {
+			const bool useCompact = (o.storage == GrainSplit::Storage::Compact);
+			VpSkeleton::TexShape compactA = shapes.split;
+			compactA.fmt = VpSkeleton::TexFormat::RG16F;
+			VpSkeleton::TexShape compactB = shapes.split;
+			compactB.fmt = VpSkeleton::TexFormat::RG16;
+			const Want wantFull[7] = {
 				{ &shapes.tmp, &o.scratch.tmp, "tmp" }, { &shapes.low, &o.scratch.low, "low" }, { &shapes.part, &o.scratch.part, "part" },
 				{ &shapes.quiet, &o.scratch.quiet, "quiet" }, { &shapes.level, &o.scratch.level, "level table" },
 				{ &shapes.split, &o.targets.split, "split" }, { &shapes.blocks, &o.targets.blocks, "blocks" },
 			};
-			for (const Want& item : want)
+			const Want wantCompact[8] = {
+				{ &shapes.tmp, &o.scratch.tmp, "tmp" }, { &shapes.low, &o.scratch.low, "low" }, { &shapes.part, &o.scratch.part, "part" },
+				{ &shapes.quiet, &o.scratch.quiet, "quiet" }, { &shapes.level, &o.scratch.level, "level table" },
+				{ &compactA, &o.targets.split, "splitA" }, { &compactB, &o.targets.splitB, "splitB" }, { &shapes.blocks, &o.targets.blocks, "blocks" },
+			};
+			const Want* wantPtr = useCompact ? wantCompact : wantFull;
+			const size_t wantCount = useCompact ? 8u : 7u;
+			for (size_t wi = 0; wi < wantCount; ++wi)
 			{
+				const Want& item = wantPtr[wi];
 				VpSkeleton::GpuMemoHandle made;
 				std::string why;
 				if (!ctx.Allocate(*item.shape, made, why) || made.resource == nullptr)
@@ -2256,13 +2275,16 @@ if (p.x < GS_W && p.y < GS_H) {
 					hold = ContextHold();
 					return false;
 				}
-			// GF-P1 S6 (GV AMEND): after the last pass only the two outputs are read (Frame: split, blocks). The five scratch
+			// GF-P1 S6 (GV AMEND): after the last pass only the outputs are read (Frame: split [+ splitB], blocks). The five scratch
 			// keep-alives (tmp, low, part, quiet, level table: want[0..4]) are let go here, so the memo spot pins only the outputs;
 			// the context's device retires them and destroys them at its FlushReleases, after the passes that used them. The fill's
-			// reserve (ReserveFor, ContextShapesOf(...).Bytes()) stays the seven-texture peak; `hold.bytes` is what the spot keeps.
-			static_assert(sizeof(want) / sizeof(want[0]) == 7, "five scratch textures, then split and blocks");
+			// reserve (ReserveFor, ContextShapesOf(...).Bytes()) stays the peak; `hold.bytes` is what the spot keeps.
+			static_assert(sizeof(wantFull) / sizeof(wantFull[0]) == 7, "five scratch textures, then split and blocks");
+			static_assert(sizeof(wantCompact) / sizeof(wantCompact[0]) == 8, "five scratch textures, then splitA, splitB and blocks");
 			hold.keep.erase(hold.keep.begin(), hold.keep.begin() + 5);
-			hold.bytes = VpSkeleton::ShapeBytes(shapes.split) + VpSkeleton::ShapeBytes(shapes.blocks);
+			hold.bytes = useCompact
+				? (VpSkeleton::ShapeBytes(compactA) + VpSkeleton::ShapeBytes(compactB) + VpSkeleton::ShapeBytes(shapes.blocks))
+				: (VpSkeleton::ShapeBytes(shapes.split) + VpSkeleton::ShapeBytes(shapes.blocks));
 			return true;
 		}
 
@@ -2274,26 +2296,33 @@ if (p.x < GS_W && p.y < GS_H) {
 				std::memcpy(&bits, &v, sizeof(bits));
 				return bits;
 			}
+		}
 
-			// GSP-08: Disambiguated ComputeOnce U1 variant mixing plane pointer, component, chroma/pair flags, B, scales, and active rect.
-			uint64_t U1ComputeOnceVariant(pl_tex plane, int component, bool isChroma, bool isPair, int B,
-				double scale, double scaleX, const ActiveRect& rect)
-			{
-				const int w = plane ? plane->params.w : 0;
-				const int h = plane ? plane->params.h : 0;
-				const int64_t dims = (static_cast<int64_t>(static_cast<uint32_t>(w)) << 32) |
-					static_cast<int64_t>(static_cast<uint32_t>(h));
-				const int64_t planePtr = static_cast<int64_t>(reinterpret_cast<uintptr_t>(plane));
-				const int64_t flags = (static_cast<int64_t>(static_cast<uint32_t>(B)) << 16) |
-					(static_cast<int64_t>(component & 0xff) << 4) |
-					(isChroma ? 2ll : 0ll) | (isPair ? 1ll : 0ll);
-				const uint64_t scaleMix = ::ComputeOnce::Variant(
-					static_cast<int64_t>(DoubleBits(scale)),
-					static_cast<int64_t>(DoubleBits(EffectiveScaleX(scale, scaleX))),
-					(static_cast<int64_t>(static_cast<uint32_t>(rect.x0)) << 32) | static_cast<int64_t>(static_cast<uint32_t>(rect.y0)),
-					(static_cast<int64_t>(static_cast<uint32_t>(rect.x1)) << 32) | static_cast<int64_t>(static_cast<uint32_t>(rect.y1)));
-				return ::ComputeOnce::Variant(dims, planePtr, flags, static_cast<int64_t>(scaleMix));
-			}
+		// F183 + F87 (X-grain-td X-18): key extra splits (fast objects ahead, crop beside whole frame) by
+		// dims, component, chroma/pair flags, B, scales, active rect, range, planeForm, and splitLaw (no raw pl_tex pointer).
+		uint64_t U1ComputeOnceVariant(pl_tex plane, int component, bool isChroma, bool isPair, int B,
+			double scale, double scaleX, const ActiveRect& rect,
+			uint8_t range, uint8_t planeForm, uint8_t splitLaw)
+		{
+			const int w = plane ? plane->params.w : 0;
+			const int h = plane ? plane->params.h : 0;
+			const int64_t dims = (static_cast<int64_t>(static_cast<uint32_t>(w)) << 32) |
+				static_cast<int64_t>(static_cast<uint32_t>(h));
+			const int64_t keyAxes = (static_cast<int64_t>(range) << 16) |
+				(static_cast<int64_t>(planeForm) << 8) | static_cast<int64_t>(splitLaw);
+			const int64_t flags = (static_cast<int64_t>(static_cast<uint32_t>(B)) << 16) |
+				(static_cast<int64_t>(component & 0xff) << 4) |
+				(isChroma ? 2ll : 0ll) | (isPair ? 1ll : 0ll);
+			const uint64_t scaleMix = ::ComputeOnce::Variant(
+				static_cast<int64_t>(DoubleBits(scale)),
+				static_cast<int64_t>(DoubleBits(EffectiveScaleX(scale, scaleX))),
+				(static_cast<int64_t>(static_cast<uint32_t>(rect.x0)) << 32) | static_cast<int64_t>(static_cast<uint32_t>(rect.y0)),
+				(static_cast<int64_t>(static_cast<uint32_t>(rect.x1)) << 32) | static_cast<int64_t>(static_cast<uint32_t>(rect.y1)));
+			return ::ComputeOnce::Variant(dims, keyAxes, flags, static_cast<int64_t>(scaleMix));
+		}
+
+		namespace
+		{
 
 			struct PassText
 			{
@@ -2900,16 +2929,18 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 			if (!ValidateInput(plane, component, codeUnit, scale, B, m_error))
 				return false;
-			if (!gpu && (options.storage != GrainSplit::Storage::Full || options.arena || !options.scratch.All() || !options.targets.split ||
-				!options.targets.blocks || options.targets.splitB))
+			const bool deviceFreeCompact = (options.storage == GrainSplit::Storage::Compact);
+			if (!gpu && (options.arena || !options.scratch.All() || !options.targets.split ||
+				!options.targets.blocks || (deviceFreeCompact ? !options.targets.splitB : (options.targets.splitB != nullptr))))
 			{
-				m_error = "grain split: invalid input (without a device every texture of the Full layout is supplied by the caller)";
+				m_error = "grain split: invalid input (without a device every texture of the requested layout must be supplied by the caller)";
 				return false;
 			}
 			if (!ValidateLaw(scale, params, m_error) || !ValidateScaleX(options.scaleX, params, m_error))
 				return false;
 			VPV_COMPUTE_ONCE_AT("U1", options.seq ? static_cast<int64_t>(options.seq) : ::ComputeOnce::CurrentSeq(),
-				U1ComputeOnceVariant(plane, component, options.isChroma, false, B, scale, options.scaleX, StampRect(plane->params.w, plane->params.h, options)));
+				U1ComputeOnceVariant(plane, component, options.isChroma, false, B, scale, options.scaleX,
+					StampRect(plane->params.w, plane->params.h, options), options.range, options.planeForm, options.splitLaw));
 			// The passes' shared memory against the device limit (a visible refusal, never a silent fallback).
 			if (!CheckPassSharedMemory(dev.maxShmem, B, scale, params, m_error, options.scaleX))
 				return false;
@@ -2931,7 +2962,7 @@ if (p.x < GS_W && p.y < GS_H) {
 			const int bw = grid.bw, bh = grid.bh, hw = HalfOf(w), hh = HalfOf(h);
 			const pl_fmt f4 = gpu ? FloatFormat(gpu, 4) : nullptr, f2 = gpu ? FloatFormat(gpu, 2) : nullptr;
 			pl_fmt fA = nullptr, fB = nullptr, fBlocks = f4;
-			if (compact)   // a device-free run is Full (refused above otherwise)
+			if (compact && gpu)   // device-free Compact supplies pre-allocated RG16F + RG16 targets via OwnerGpuContext
 			{
 				fA = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG16F);
 				fB = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG16);
@@ -2957,11 +2988,12 @@ if (p.x < GS_W && p.y < GS_H) {
 				return VpSkeleton::PlTexBackend::FormatOf(t->params.format, &got) && got == expected;
 			};
 			const VpSkeleton::TexFormat t2x = VpSkeleton::TexFormat::RG32F, t4x = VpSkeleton::TexFormat::RGBA32F;
+			const VpSkeleton::TexFormat tAx = VpSkeleton::TexFormat::RG16F, tBx = VpSkeleton::TexFormat::RG16;
 			auto usable = [&](pl_tex t, int tw, int th, pl_fmt fmt, VpSkeleton::TexFormat expected) {
 				return t && t->params.w == tw && t->params.h == th && formatIs(t, fmt, expected) && t->params.sampleable && t->params.storable;
 			};
-			if ((tg.split && !usable(tg.split, w, h, compact ? fA : f4, t4x)) || (tg.blocks && !usable(tg.blocks, bw, bh, fBlocks, t4x)) ||
-				(compact && tg.splitB && !usable(tg.splitB, w, h, fB, t4x)) || (tg.low && !usable(tg.low, hw, hh, f2, t2x)))
+			if ((tg.split && !usable(tg.split, w, h, compact ? fA : f4, compact ? tAx : t4x)) || (tg.blocks && !usable(tg.blocks, bw, bh, fBlocks, t4x)) ||
+				(compact && tg.splitB && !usable(tg.splitB, w, h, fB, tBx)) || (tg.low && !usable(tg.low, hw, hh, f2, t2x)))
 			{
 				m_error = "grain split: unusable target texture";
 				return false;
@@ -3374,7 +3406,8 @@ if (p.x < GS_W && p.y < GS_H) {
 				return true;
 			}
 			VPV_COMPUTE_ONCE_AT("U1", options.seq ? static_cast<int64_t>(options.seq) : ::ComputeOnce::CurrentSeq(),
-				U1ComputeOnceVariant(uvPlane, 0, true, true, B, scale, options.scaleX, StampRect(w, h, options)));
+				U1ComputeOnceVariant(uvPlane, 0, true, true, B, scale, options.scaleX, StampRect(w, h, options),
+					options.range, options.planeForm, options.splitLaw));
 			int pw = 0, ph = 0;
 			PartialSize(bw, bh, B, params.subBlocks, &pw, &ph);
 			if (!Ensure(gpu, m_tmpPair, hw, hh, f4) || !Ensure(gpu, m_lowPair, hw, hh, f4) ||
@@ -3397,7 +3430,8 @@ if (p.x < GS_W && p.y < GS_H) {
 
 		bool Splitter::ComputePair(VpSkeleton::OwnerGpuContext& ctx, pl_tex uvPlane, double codeUnit, double scale, int B,
 			const Params& params, uint64_t seq, ContextHold& hold, Frame& outCb, Frame& outCr,
-			int activeX0, int activeY0, int activeX1, int activeY1)
+			int activeX0, int activeY0, int activeX1, int activeY1,
+			uint8_t range, uint8_t planeForm, uint8_t splitLaw)
 		{
 			hold = ContextHold();
 			outCb = Frame();
@@ -3429,10 +3463,12 @@ if (p.x < GS_W && p.y < GS_H) {
 				if (!CheckPassSharedMemory(ctx.MaxSharedMemory(), B, scale, params, m_error))
 					return false;
 				ContextHold holdCb, holdCr;
-				if (!Compute(ctx, uvPlane, 0, codeUnit, scale, B, params, seq, holdCb, activeX0, activeY0, activeX1, activeY1, true))
+				if (!Compute(ctx, uvPlane, 0, codeUnit, scale, B, params, seq, holdCb, activeX0, activeY0, activeX1, activeY1, true,
+					GrainSplit::Storage::Full, range, planeForm, splitLaw))
 					return false;
 				outCb = m_out;
-				if (!Compute(ctx, uvPlane, 1, codeUnit, scale, B, params, seq, holdCr, activeX0, activeY0, activeX1, activeY1, true))
+				if (!Compute(ctx, uvPlane, 1, codeUnit, scale, B, params, seq, holdCr, activeX0, activeY0, activeX1, activeY1, true,
+					GrainSplit::Storage::Full, range, planeForm, splitLaw))
 				{
 					outCb = Frame();
 					return false;
@@ -3456,7 +3492,8 @@ if (p.x < GS_W && p.y < GS_H) {
 				return false;
 			}
 			VPV_COMPUTE_ONCE_AT("U1", seq ? static_cast<int64_t>(seq) : ::ComputeOnce::CurrentSeq(),
-				U1ComputeOnceVariant(uvPlane, 0, true, true, B, scale, 0.0, StampRect(uvPlane->params.w, uvPlane->params.h, rectOpt)));
+				U1ComputeOnceVariant(uvPlane, 0, true, true, B, scale, 0.0, StampRect(uvPlane->params.w, uvPlane->params.h, rectOpt),
+					range, planeForm, splitLaw));
 			pl_tex tmp = nullptr, low = nullptr, part0 = nullptr, part1 = nullptr, quiet0 = nullptr, quiet1 = nullptr;
 			pl_tex level0 = nullptr, level1 = nullptr, split0 = nullptr, blocks0 = nullptr, split1 = nullptr, blocks1 = nullptr;
 			struct Want

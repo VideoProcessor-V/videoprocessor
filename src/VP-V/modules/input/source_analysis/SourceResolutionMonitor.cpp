@@ -276,6 +276,99 @@ if (tile < int(tiles) && g.y < ts) {
 		return fallbackEv;
 	}
 
+	void Monitor::RecordCausalSharedScene(uint64_t seq, bool cut, bool fadeBoundaryCompleted)
+	{
+		if (seq == 0)
+			return;
+		if (!u7CausalHistory.empty() && seq <= u7CausalHistory.back().seq)
+		{
+			if (seq == u7CausalHistory.back().seq)
+			{
+				u7CausalHistory.back().cut = u7CausalHistory.back().cut || cut;
+				u7CausalHistory.back().fadeBoundaryCompleted =
+					u7CausalHistory.back().fadeBoundaryCompleted || fadeBoundaryCompleted;
+				return;
+			}
+			u7CausalHistory.clear();
+		}
+		U7CausalEntry entry;
+		entry.seq = seq;
+		entry.cut = cut;
+		entry.fadeBoundaryCompleted = fadeBoundaryCompleted;
+		u7CausalHistory.push_back(entry);
+		while (u7CausalHistory.size() > 256u)
+			u7CausalHistory.pop_front();
+	}
+
+	SourceResolution::FrameEvidence Monitor::CausalSharedEvidence(uint64_t from, uint64_t to, uint64_t maxSeq) const
+	{
+		SourceResolution::FrameEvidence e;
+		if (to <= from || to > maxSeq)
+			return e;
+		if (!u7CausalHistory.empty())
+		{
+			uint64_t expect = from + 1u;
+			bool anyCut = false;
+			bool anyFadeBoundary = false;
+			for (const U7CausalEntry& entry : u7CausalHistory)
+			{
+				if (entry.seq > maxSeq)
+					break;
+				if (entry.seq < expect)
+					continue;
+				if (entry.seq > expect)
+					break;
+				if (entry.cut)
+					anyCut = true;
+				if (entry.fadeBoundaryCompleted)
+					anyFadeBoundary = true;
+				if (expect == to)
+				{
+					e.covered = true;
+					e.cut = anyCut;
+					e.fadeBoundaryCompleted = anyFadeBoundary;
+					return e;
+				}
+				++expect;
+			}
+		}
+		std::lock_guard<std::mutex> lock(frameJudgeMutex);
+		if (!u7AheadHistory.empty())
+		{
+			uint64_t expect = from + 1u;
+			bool anyConfirmedCut = false;
+			bool anyPendingCut = false;
+			bool anyFadeBoundary = false;
+			for (const U7AheadEntry& entry : u7AheadHistory)
+			{
+				if (entry.seq > maxSeq)
+					break;
+				if (entry.seq < expect)
+					continue;
+				if (entry.seq > expect)
+					break;
+				if (entry.fromFrameJudge)
+					break;   // frame-bound causal evidence uses shared U7 only, never future frameJudge
+				if (entry.verdict == U7AheadEntry::Verdict::Confirmed)
+					anyConfirmedCut = true;
+				else if (entry.verdict == U7AheadEntry::Verdict::Pending)
+					anyPendingCut = true;
+				if (entry.fadeBoundaryCompleted)
+					anyFadeBoundary = true;
+				if (expect == to)
+				{
+					e.covered = true;
+					e.cut = anyConfirmedCut || anyPendingCut;
+					e.fadeBoundaryCompleted = anyFadeBoundary;
+					e.unresolved = !anyConfirmedCut && anyPendingCut;
+					return e;
+				}
+				++expect;
+			}
+		}
+		return e;
+	}
+
 	void Monitor::ClearAheadEventLocked()
 	{
 		ahead.eventSequence = 0;
@@ -2129,6 +2222,7 @@ if (tile < int(tiles) && g.y < ts) {
 		bitsSmoothed = 0.0;
 		lastAnalysedSeconds = -1.0;
 		lastAnalysedSequence.store(0, std::memory_order_release);
+		u7CausalHistory.clear();
 		chainWasBlank = false;   // a new era: the first blank frame is an edge again
 		chainWindowPolicy.Reset();   // and a mixed episode of the old era neither ends nor arms a cut in the new one
 		lastUpscaleRefTable.entries.clear();   // NEW-H1: discard prior-era retained upscale reference details
@@ -2264,7 +2358,7 @@ if (tile < int(tiles) && g.y < ts) {
 				NoteU7Fallback(u7Why);
 
 			const uint64_t prevSeq = lastAnalysedSequence.load(std::memory_order_acquire);
-			if (!spanFadeBoundaryCompleted && prevSeq > 0 && j.sequence > prevSeq + 1)
+			if (prevSeq > 0 && j.sequence > prevSeq + 1)
 			{
 				const uint64_t scanStart = (j.sequence - prevSeq > 64) ? (j.sequence - 64) : (prevSeq + 1);
 				for (uint64_t s = scanStart; s < j.sequence; ++s)
@@ -2273,6 +2367,7 @@ if (tile < int(tiles) && g.y < ts) {
 					const char* interWhy = "";
 					if (ReadSharedScene(s, interScene, &interWhy))
 					{
+						RecordCausalSharedScene(s, interScene.cut, interScene.fadeBoundaryCompleted);
 						if (s > highestReadU7Seq)
 							highestReadU7Seq = s;
 						if (interScene.fadeBoundaryCompleted)
@@ -2280,6 +2375,8 @@ if (tile < int(tiles) && g.y < ts) {
 					}
 				}
 			}
+			if (haveU7)
+				RecordCausalSharedScene(j.sequence, sharedScene.cut, sharedScene.fadeBoundaryCompleted);
 
 			const char* p4Why = "";
 			haveP4 = ReadSharedP4(j.sequence, sharedP4, &p4Why);
@@ -2509,10 +2606,19 @@ if (tile < int(tiles) && g.y < ts) {
 				lastAnalysedSequence.store(j.sequence, std::memory_order_release);
 		}
 		const unsigned long long trackerResets = tracker.Discontinuities();
-		// Cut fixes: what the look-ahead saw between the tracker's analysed frames.
-		const SourceResolution::EvidenceSource look = [this](uint64_t from, uint64_t to) { return LookAheadEvidence(from, to); };
-		// Frame-bound: no look-ahead evidence (it is analysis of frames after the one decided).
-		const SourceResolution::EvidenceSource* lookAhead = !bound && fixes && CutFixes() && j.sequence != 0 ? &look : nullptr;
+		// Cut fixes + F40: pass shared U7 evidence into the tracker in BOTH live and default frame-bound
+		// modes. In frame-bound mode, strictly causal shared U7 records (seq <= j.sequence) are queried so
+		// decisions never depend on frames after the one decided.
+		const SourceResolution::EvidenceSource look = [this, bound, curSeq = j.sequence](uint64_t from, uint64_t to) {
+			if (!bound)
+			{
+				const SourceResolution::FrameEvidence ev = LookAheadEvidence(from, to);
+				if (ev.covered)
+					return ev;
+			}
+			return CausalSharedEvidence(from, to, curSeq);
+		};
+		const SourceResolution::EvidenceSource* lookAhead = fixes && CutFixes() && j.sequence != 0 ? &look : nullptr;
 		// N2 (SID train r2): with the consensus On, the chain's latest usable record reads an axis CONFIDENTLY below native. The record is
 		// the latest SEALED one with evalSeq <= this frame's sequence (the P14g contract, as the pipeline's chain vote reads it; the newest
 		// of all only without sequences), fresh by its own maximum age and of this era. PER AXIS: a confident axis holds ONLY its own
@@ -2826,6 +2932,7 @@ if (tile < int(tiles) && g.y < ts) {
 		snapshot.flashes = tracker.Flashes();
 		snapshot.coveredSteps = tracker.CoveredSteps();
 		snapshot.discontinuities = tracker.Discontinuities();
+		snapshot.analysedSequence = j.sequence;
 		++snapshot.frames;
 		snapshot.analyseMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 		snapshot.tiles = j.tiles;
@@ -3148,6 +3255,7 @@ if (tile < int(tiles) && g.y < ts) {
 			if (!bound && resetFlagged) awaitEvidenceEpoch = discontinuityEpoch.load(std::memory_order_acquire);
 			awaitNoted = false;
 			nextFadeSeconds = 0.0;   // a discontinuity: the old picture is not faded from
+			lastEventSwitchSequence = renderSequence;
 			if (before < 1.0) why = "native at once (" + (s.lastDiscontinuity.empty() ? std::string("discontinuity") : s.lastDiscontinuity) + ")";
 		}
 		uniformAwaitingEvidence = !bound && s.evidenceEpoch < awaitEvidenceEpoch;
@@ -3309,15 +3417,20 @@ if (tile < int(tiles) && g.y < ts) {
 			const bool aheadDue = renderSequence != 0 && a.eventSequence != 0 && a.ready && renderSequence >= a.eventSequence;
 			if (aheadDue)
 			{
-				// The frame after the cut / black, read ahead of display: it decides.
-				const bool agrees = !a.informative || std::fabs(a.ratio - wanted) <= 0.02;
+				// The frame after the cut / black, read ahead of display: it decides (SID-20: unreadable look-ahead never counts as agreement).
+				const bool agrees = a.informative && std::fabs(a.ratio - wanted) <= 0.02;
 				std::lock_guard<std::mutex> lock(aheadMutex);
 				if (agrees)
 				{
 					autoApplied = wanted;
-					nextFadeSeconds = 0.0;
+					// F35: hard switch ONLY on the exact event frame itself; if landed later, crossfade.
+					const bool exactEventFrame = (renderSequence == a.eventSequence);
+					nextFadeSeconds = exactEventFrame ? 0.0 : (fixes ? CrossfadeSeconds() : 0.0);
+					lastEventSwitchSequence = exactEventFrame ? renderSequence : 0;
 					++ahead.verified;
-					why = "engaged at the cut / black (look-ahead verified)";
+					why = exactEventFrame
+						? "engaged at the cut / black (look-ahead verified)"
+						: "engaged by a crossfade (look-ahead cut passed)";
 				}
 				else
 				{
@@ -3343,6 +3456,7 @@ if (tile < int(tiles) && g.y < ts) {
 				{
 					autoApplied = wanted;
 					nextFadeSeconds = trigger == 2 ? CrossfadeSeconds() : 0.0;
+					lastEventSwitchSequence = (trigger == 1) ? renderSequence : 0;
 					// Frame-bound: the reactive trigger is the FALLBACK for an absent or stale look-ahead; counted and shown (Ctrl+I, Config status).
 					if (bound && !(renderSequence != 0 && aheadLastSequence > renderSequence))
 						engagedReactive.fetch_add(1, std::memory_order_relaxed);
@@ -3569,6 +3683,7 @@ if (tile < int(tiles) && g.y < ts) {
 					axisApplied[0] = wanted[0];
 					axisApplied[1] = wanted[1];
 					nextFadeSeconds = trigger == 2 ? CrossfadeSeconds() : 0.0;
+					lastEventSwitchSequence = (trigger == 1) ? renderSequence : 0;
 					axisWhy = "per axis: " + triggerWhy;
 				}
 			}
@@ -3613,25 +3728,45 @@ if (tile < int(tiles) && g.y < ts) {
 		// later) is not used then.
 		const bool aheadLive = renderSequence != 0 && aheadLastSequence > renderSequence;
 		const bool newFrame = s.frames != pendingFrames;
+		// F35 (Routes 3 & 5): ONE rule — only hard-switch (return 1) when landing on the exact event
+		// frame itself (renderSequence == 0 in unsequenced unit tests, or s.analysedSequence == renderSequence).
+		// Whenever the reactive snapshot is delayed (frame-bound lead D, async worker lag, or a short queue dip
+		// where !aheadLive momentarily), crossfade (return 2) instead of hard-switching mid-shot.
+		const bool onEventFrame = (renderSequence == 0) || (s.analysedSequence != 0 && s.analysedSequence == renderSequence);
 		// A cut found across a lost tile copy happened somewhere in a longer span: switching on it could
 		// land mid-shot, so it waits for the next moment.
-		// F35 routes 3 & 5: while look-ahead is live, do not hard-switch on delayed tracker moments
-		// (black/low-detail or stale unused cuts from a brief queue dip). Fall back to crossfade instead.
 		if (cutAllowed && !aheadLive && s.moments != pendingCuts && s.moments != cutsNotUsable)
 		{
-			if (s.momentSpan <= 1.5 * intervalSeconds + 1e-6) { why = "engaged at a cut"; return 1; }
+			if (s.momentSpan <= 1.5 * intervalSeconds + 1e-6)
+			{
+				why = onEventFrame ? "engaged at a cut" : "engaged by a crossfade (delayed cut)";
+				return onEventFrame ? 1 : 2;
+			}
 			cutsNotUsable = s.moments;
 		}
-		if (!aheadLive && s.frameBlack && newFrame) { why = "engaged during a real black"; return 1; }
+		if (!aheadLive && s.frameBlack && newFrame)
+		{
+			why = onEventFrame ? "engaged during a real black" : "engaged by a crossfade (delayed black)";
+			return onEventFrame ? 1 : 2;
+		}
 		// A fast pan: motion blur hides the change (MotionValidity's pair, at most two frames old).
 		if (panSequence != 0 && renderSequence != 0 && renderSequence - (std::min)(renderSequence, panSequence) <= 2 &&
 			secondsPerFrame > 0.0 && s.nativeHeight > 0)
 		{
 			const double heightsPerSecond = panPixelsPerFrame / secondsPerFrame / s.nativeHeight;
-			if (heightsPerSecond >= kPanHeightsPerSecond) { why = "engaged during a fast pan"; return 1; }
+			if (heightsPerSecond >= kPanHeightsPerSecond)
+			{
+				const bool onPanFrame = (panSequence == renderSequence);
+				why = onPanFrame ? "engaged during a fast pan" : "engaged by a crossfade (delayed fast pan)";
+				return onPanFrame ? 1 : 2;
+			}
 		}
 		// A moment of very low detail: no tile above the floor (nothing the change could show on).
-		if (!aheadLive && s.frameBlank && newFrame) { why = "engaged during a low-detail moment"; return 1; }
+		if (!aheadLive && s.frameBlank && newFrame)
+		{
+			why = onEventFrame ? "engaged during a low-detail moment" : "engaged by a crossfade (delayed low-detail moment)";
+			return onEventFrame ? 1 : 2;
+		}
 		if (now - pendingSince >= EngageMaxWait()) { why = "engaged by a crossfade (no cut within the wait)"; return 2; }
 		return 0;
 	}
@@ -3677,16 +3812,60 @@ if (tile < int(tiles) && g.y < ts) {
 
 	void Monitor::DeferTransitionWhileHeld(double activeX, double activeY, double now)
 	{
-		if (!(fadeDuration > 0.0))
-			return;
-		if (std::fabs(activeX - fadeFromX) > 1e-9 || std::fabs(activeY - fadeFromY) > 1e-9)
+		if (!LatchFixes())
 			return;
 		if (std::fabs(lastFactorX - activeX) <= 1e-9 && std::fabs(lastFactorY - activeY) <= 1e-9)
+			return;
+		// F35 (Route 1): warm-up held the factor change off the event frame itself. Never allow a
+		// zero-fade hard switch on later release — upgrade any cut-armed fadeDuration == 0 to a
+		// full CrossfadeSeconds() crossfade from the held active factors and refresh fadeStart.
+		lastEventSwitchSequence = 0;
+		const double resolvedNow = frameBound.load(std::memory_order_acquire)
+			? DecisionPeek(now)
+			: (now >= 0.0 ? now : std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+		if (!(fadeDuration > 0.0) || std::fabs(activeX - fadeFromX) > 1e-9 || std::fabs(activeY - fadeFromY) > 1e-9)
+		{
+			fadeFromX = activeX;
+			fadeFromY = activeY;
+			if (!(fadeDuration > 0.0))
+				fadeDuration = CrossfadeSeconds();
+		}
+		fadeStart = resolvedNow;
+	}
+
+	void Monitor::EnsureCrossfadeOnFactorChange(double previousX, double previousY, double activeX, double activeY,
+		double now, uint64_t renderSequence)
+	{
+		if (!LatchFixes())
+			return;
+		if (std::fabs(activeX - previousX) <= 1e-9 && std::fabs(activeY - previousY) <= 1e-9)
+			return;
+		const Transition tr = AutoTransition(now);
+		if (tr.Active() && std::fabs(tr.toX - activeX) <= 1e-9 && std::fabs(tr.toY - activeY) <= 1e-9)
+			return;
+		// Only a zero-fade switch landing on its exact event frame (not held by warm-up) may hard-switch.
+		if (renderSequence != 0 && lastEventSwitchSequence == renderSequence)
+			return;
+		StartCrossfade(previousX, previousY, activeX, activeY, now);
+	}
+
+	void Monitor::StartCrossfade(double fromX, double fromY, double toX, double toY, double now)
+	{
+		if (!LatchFixes())
+			return;
+		const double dur = CrossfadeSeconds();
+		if (!(dur > 0.0))
 			return;
 		const double resolvedNow = frameBound.load(std::memory_order_acquire)
 			? DecisionPeek(now)
 			: (now >= 0.0 ? now : std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+		fadeFromX = fromX;
+		fadeFromY = fromY;
+		lastFactorX = toX;
+		lastFactorY = toY;
 		fadeStart = resolvedNow;
+		fadeDuration = dur;
+		lastEventSwitchSequence = 0;
 	}
 
 	double Monitor::FadeWeight(double elapsed, double duration)
@@ -3819,6 +3998,8 @@ if (tile < int(tiles) && g.y < ts) {
 			snapshot.notRead = notRead;
 			snapshot.error = error;
 			snapshot.evidenceEpoch = evidenceEpoch;
+			if (snapshot.analysedSequence == 0)
+				snapshot.analysedSequence = sequence;
 			if (!frameBound.load(std::memory_order_acquire)) return;
 			Job j;
 			j.sequence = sequence;

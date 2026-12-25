@@ -38,7 +38,8 @@ namespace VpLaneProducts
 	using GpuProductTextures = VpSkeleton::ProductTextures<GpuTexBackend>;
 
 	// The picture rect of the full plane from product P4 (its rect is on the half plane, end exclusive); the whole frame
-	// when P4 is absent, unreadable, or found no rect. CPU reference law: the lane and live forms both use it.
+	// when P4 is absent, unreadable, or fails the shared S1/S2 black-bar form & >=50% area validator.
+	// CPU reference law: the lane and live forms both use it (shared by SkeletonGpuDispatcher::ResolveActivePictureRect).
 	inline RegionEvidence::Rect PictureFromStats(const uint8_t* p4, size_t bytes, int w, int h)
 	{
 		RegionEvidence::Rect r;
@@ -47,7 +48,11 @@ namespace VpLaneProducts
 		r.right = w;
 		r.bottom = h;
 		SourceStatsRecord rec;
-		if (p4 == nullptr || !ReadSourceStats(p4, bytes, &rec) || rec.rectFound == 0)
+		if (p4 == nullptr || !ReadSourceStats(p4, bytes, &rec))
+			return r;
+		const uint32_t fbW = w > 0 ? uint32_t(w / 2) : 0u;
+		const uint32_t fbH = h > 0 ? uint32_t(h / 2) : 0u;
+		if (!VpUnit::SourceStats::IsValidBarRect(rec, fbW, fbH))
 			return r;
 		RegionEvidence::Rect q;
 		q.left = int(rec.rectX0) * 2;

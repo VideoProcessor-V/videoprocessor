@@ -1769,13 +1769,22 @@ bool ResolveSceneVectorVeto(uint64_t seq, bool cut, bool (*trustReader)(uint64_t
 static ActiveCellRect UnionActiveCells(const Grid& a, const Grid& b)
 {
     ActiveCellRect r;
-    if (!a.rectFound && !b.rectFound)
+    // S1 (F1): only mask bars on a pair when BOTH frames carry validated black bars with matching edges
+    // (leaving >= 50% of the grid). Format changes (e.g. 2.39 -> 1.78 or 2.39 -> 4:3) and single-frame
+    // dark scenes fall back to the full grid so bars against picture still count as change.
+    if (!a.rectFound || !b.rectFound)
         return r;
-    const int x0 = (a.rectFound && b.rectFound) ? (std::min)(a.cellX0, b.cellX0) : (a.rectFound ? a.cellX0 : b.cellX0);
-    const int y0 = (a.rectFound && b.rectFound) ? (std::min)(a.cellY0, b.cellY0) : (a.rectFound ? a.cellY0 : b.cellY0);
-    const int x1 = (a.rectFound && b.rectFound) ? (std::max)(a.cellX1, b.cellX1) : (a.rectFound ? a.cellX1 : b.cellX1);
-    const int y1 = (a.rectFound && b.rectFound) ? (std::max)(a.cellY1, b.cellY1) : (a.rectFound ? a.cellY1 : b.cellY1);
-    if (x0 >= 0 && y0 >= 0 && x1 <= kGridW && y1 <= kGridH && (x1 - x0) >= (2 * kLocalRadius + 2) && (y1 - y0) >= (2 * kLocalRadius + 2))
+    if (!SourceStats::BarCellRectsMatch(a.cellX0, a.cellY0, a.cellX1, a.cellY1,
+                                        b.cellX0, b.cellY0, b.cellX1, b.cellY1))
+        return r;
+    const int x0 = (std::min)(a.cellX0, b.cellX0);
+    const int y0 = (std::min)(a.cellY0, b.cellY0);
+    const int x1 = (std::max)(a.cellX1, b.cellX1);
+    const int y1 = (std::max)(a.cellY1, b.cellY1);
+    const int unionCells = (x1 - x0) * (y1 - y0);
+    if (x0 >= 0 && y0 >= 0 && x1 <= kGridW && y1 <= kGridH &&
+        (x1 - x0) >= (2 * kLocalRadius + 2) && (y1 - y0) >= (2 * kLocalRadius + 2) &&
+        unionCells * 2 >= kGridW * kGridH)
     {
         r.x0 = x0;
         r.y0 = y0;
@@ -1793,20 +1802,28 @@ void GridOf(const SourceStats::Record& r, Grid* out)
     out->cellY0 = 0;
     out->cellX1 = kGridW;
     out->cellY1 = kGridH;
-    if (r.rectFound != 0 && r.halfWidth > 0 && r.halfHeight > 0 && r.rectX1 > r.rectX0 && r.rectY1 > r.rectY0)
+    out->activeAreaShare = 1.0;
+    if (SourceStats::IsValidBarRect(r))
     {
-        // F1: map P4 active-picture rectangle onto the 32x18 grid, excluding any cell wholly or partially inside a bar.
+        // S1 (F1): map validated P4 black-bar active rectangle onto the 32x18 grid, excluding any cell
+        // wholly or partially inside a bar, and requiring >= 50% of the 32x18 grid cells to remain active.
         const int cx0 = int((uint64_t(r.rectX0) * uint64_t(kGridW) + r.halfWidth - 1u) / r.halfWidth);
         const int cy0 = int((uint64_t(r.rectY0) * uint64_t(kGridH) + r.halfHeight - 1u) / r.halfHeight);
         const int cx1 = int((uint64_t(r.rectX1) * uint64_t(kGridW)) / r.halfWidth);
         const int cy1 = int((uint64_t(r.rectY1) * uint64_t(kGridH)) / r.halfHeight);
-        if (cx0 >= 0 && cy0 >= 0 && cx1 <= kGridW && cy1 <= kGridH && (cx1 - cx0) >= (2 * kLocalRadius + 2) && (cy1 - cy0) >= (2 * kLocalRadius + 2))
+        const int activeCells = (cx1 > cx0 && cy1 > cy0) ? ((cx1 - cx0) * (cy1 - cy0)) : 0;
+        if (cx0 >= 0 && cy0 >= 0 && cx1 <= kGridW && cy1 <= kGridH &&
+            (cx1 - cx0) >= (2 * kLocalRadius + 2) && (cy1 - cy0) >= (2 * kLocalRadius + 2) &&
+            activeCells * 2 >= kGridW * kGridH)
         {
             out->rectFound = true;
             out->cellX0 = cx0;
             out->cellY0 = cy0;
             out->cellX1 = cx1;
             out->cellY1 = cy1;
+            const double totalArea = double(uint64_t(r.halfWidth) * uint64_t(r.halfHeight));
+            const double activeArea = double(uint64_t(r.rectX1 - r.rectX0) * uint64_t(r.rectY1 - r.rectY0));
+            out->activeAreaShare = totalArea > 0.0 ? (std::max)(0.5, (std::min)(1.0, activeArea / totalArea)) : 1.0;
         }
     }
     for (int y = 0; y < kGridH; ++y)
@@ -1838,7 +1855,16 @@ double HistHalfL1(const Grid& a, const Grid& b)
     double s = 0.0;
     for (uint32_t i = 0; i < SourceStats::kHistBins; ++i)
         s += std::fabs(a.hn[i] - b.hn[i]);
-    return 0.5 * s;
+    const double raw = 0.5 * s;
+    // S1 (F1): static identical black bars cancel out in |a.hn - b.hn|, diluting full-frame HalfL1
+    // by the active picture share p (in [0.5, 1.0]). Rescale by 1/p when matching bars are validated.
+    const ActiveCellRect r = UnionActiveCells(a, b);
+    if (r.x0 > 0 || r.y0 > 0 || r.x1 < kGridW || r.y1 < kGridH)
+    {
+        const double share = (std::max)(0.5, (std::min)(1.0, (std::max)(a.activeAreaShare, b.activeAreaShare)));
+        return (std::min)(1.0, raw / share);
+    }
+    return raw;
 }
 
 void LocalResidual(const Grid& prev, const Grid& cur, double* residual, double* gain)
@@ -1897,14 +1923,23 @@ double Flatness(const Grid& a)
 {
     Gradients d;
     GradientsOf(a, &d);
+    const int x0 = a.rectFound ? a.cellX0 : 0;
+    const int y0 = a.rectFound ? a.cellY0 : 0;
+    const int x1 = a.rectFound ? a.cellX1 : kGridW;
+    const int y1 = a.rectFound ? a.cellY1 : kGridH;
     double s = 0.0;
-    for (int y = 0; y < kGridH; ++y)
-        for (int x = 0; x + 1 < kGridW; ++x)
+    int count = 0;
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x + 1 < x1; ++x) {
             s += d.h[y][x] * d.h[y][x];
-    for (int y = 0; y + 1 < kGridH; ++y)
-        for (int x = 0; x < kGridW; ++x)
+            ++count;
+        }
+    for (int y = y0; y + 1 < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
             s += d.v[y][x] * d.v[y][x];
-    return std::sqrt(s / double(kGridH * (kGridW - 1) + (kGridH - 1) * kGridW));
+            ++count;
+        }
+    return count > 0 ? std::sqrt(s / double(count)) : 0.0;
 }
 
 double BilinearGrid(const double g[kGridH][kGridW], double y, double x)
@@ -2136,6 +2171,15 @@ CutVerdict CutTracker::Push(uint64_t seq, const SourceStats::Record& rec,
     PairEventsResolver pairResolver,
     void* pairResolverCtx)
 {
+    return PushWithLookahead(seq, rec, nullptr, 0, precomputedPairEvents, pairResolver, pairResolverCtx);
+}
+
+CutVerdict CutTracker::PushWithLookahead(uint64_t seq, const SourceStats::Record& rec,
+    const SourceStats::Record* extraAhead, int extraAheadCount,
+    const EventSignals* precomputedPairEvents,
+    PairEventsResolver pairResolver,
+    void* pairResolverCtx)
+{
     Entry next;
     next.seq = seq;
     GridOf(rec, &next.grid);
@@ -2147,6 +2191,8 @@ CutVerdict CutTracker::Push(uint64_t seq, const SourceStats::Record& rec,
     CutVerdict out;
     if (hasPending_) {
         const bool contiguous = seq == pending_.seq + 1u;
+        Entry extraEntries[2];
+        int extraCount = 0;
         if (contiguous) {
             ScoreAgainst(pending_, &next);
             if (precomputedPairEvents != nullptr) {
@@ -2154,8 +2200,23 @@ CutVerdict CutTracker::Push(uint64_t seq, const SourceStats::Record& rec,
                 next.pairEventsPrevSeq = pending_.seq;
                 next.hasPairEvents = true;
             }
+            if (extraAhead != nullptr && extraAheadCount > 0) {
+                const int clamped = extraAheadCount < 2 ? extraAheadCount : 2;
+                for (int m = 0; m < clamped; ++m) {
+                    Entry& ex = extraEntries[extraCount];
+                    ex.seq = seq + uint64_t(m + 1);
+                    GridOf(extraAhead[m], &ex.grid);
+                    ex.rec = extraAhead[m];
+                    ex.blank = BlankOf(extraAhead[m]);
+                    ex.fallbackRec = extraAhead[m].gridFound == 0;
+                    ex.F = ex.grid.valid ? Flatness(ex.grid) : 1.0;
+                    ex.flat = ex.grid.valid && ex.F < kFlatF;
+                    ++extraCount;
+                }
+            }
         }
-        out = Judge(&pending_, contiguous ? &next : nullptr, pairResolver, pairResolverCtx);
+        out = Judge(&pending_, contiguous ? &next : nullptr, pairResolver, pairResolverCtx,
+            extraCount > 0 ? extraEntries : nullptr, extraCount);
         out.confirmed = true;
         pending_.verdict = out;
         Commit(pending_, pairResolver, pairResolverCtx);
@@ -2279,7 +2340,8 @@ bool CutTracker::Lit(const Entry& j, const Entry* before)
 }
 
 CutVerdict CutTracker::Judge(Entry* k, const Entry* ahead,
-    PairEventsResolver resolver, void* resolverCtx) const
+    PairEventsResolver resolver, void* resolverCtx,
+    const Entry* extraAhead, int extraAheadCount) const
 {
     if (k->partStart) {
         k->verdict = StartVerdict(k->seq);
@@ -2448,9 +2510,26 @@ CutVerdict CutTracker::Judge(Entry* k, const Entry* ahead,
     if (ref == nullptr)
         ref = prev;
     const bool prevFlash = prev->verdict.flash;
+    // S3 (F38): when 2..3 frames of look-ahead are supplied (PushWithLookahead: extraAhead[0]=k+2,
+    // extraAhead[1]=k+3), check if the shot returns to `ref` within a 2-frame or 3-frame flash so
+    // the flash-entry frame itself is suppressed (v.flash = true, v.cut = false). On strictly causal
+    // 1-frame Push() (extraAheadCount == 0), k+2/k+3 are not yet available when judging k, so entry
+    // emits cut=true and `returnedToPreFlash` below suppresses the flash-return cut on k+2/k+3.
+    const auto lookaheadReturnsToRef = [&]() -> bool {
+        if (extraAhead == nullptr || extraAheadCount <= 0 || ref == nullptr || !ref->grid.valid || ref->flat)
+            return false;
+        const int n = extraAheadCount < 2 ? extraAheadCount : 2;
+        for (int m = 0; m < n; ++m) {
+            const Entry& fut = extraAhead[m];
+            if (fut.grid.valid && !fut.flat && StructureCorrelation(ref->grid, fut.grid) >= kSameStructure)
+                return true;
+        }
+        return false;
+    };
     if (k->flat) {
-        if (ahead != nullptr && ahead->grid.valid && !ahead->flat && !ref->flat && ref->grid.valid
-            && StructureCorrelation(ref->grid, ahead->grid) >= kSameStructure) {
+        if ((ahead != nullptr && ahead->grid.valid && !ahead->flat && !ref->flat && ref->grid.valid
+             && StructureCorrelation(ref->grid, ahead->grid) >= kSameStructure)
+            || lookaheadReturnsToRef()) {
             v.flash = true;
         } else if (!prevFlash) {
             v.cut = true;
@@ -2462,14 +2541,45 @@ CutVerdict CutTracker::Judge(Entry* k, const Entry* ahead,
                && MeanCellDifference(prev->grid, ahead->grid) * kReturnFraction < k->score.G
                && HistHalfL1(prev->grid, ahead->grid) * kReturnFraction < k->score.H) {
         v.flash = true;
-    } else if (!prevFlash || prev->flat) {
-        v.cut = true;
-    } else if (ahead != nullptr && ahead->grid.valid && !ahead->flat && !k->flat
-               && StructureCorrelation(k->grid, ahead->grid) >= kSameStructure
-               && (!ref->grid.valid || ref->flat || StructureCorrelation(ref->grid, ahead->grid) < kSameStructure)) {
-        // F38: after a non-flat flash, still emit a cut when the picture settles into a new
-        // persistent shot instead of returning to the pre-flash reference within the window.
-        v.cut = true;
+    } else if (lookaheadReturnsToRef()) {
+        v.flash = true;
+    } else {
+        // S3 (F38): 2-frame and 3-frame non-flat flash return suppression.
+        // If k returns to a pre-excursion shot within Back(2..kRefFrames) (1..3 intervening frames
+        // after a flash/candidate excursion), classify the return as flash rather than a false cut.
+        bool returnedToPreFlash = false;
+        for (int i = 2; i <= kRefFrames; ++i) {
+            const Entry* r = Back(i);
+            if (r == nullptr)
+                break;
+            if (r->grid.valid && !r->flat) {
+                bool hadJumpBetween = false;
+                for (int j = 1; j < i; ++j) {
+                    const Entry* mid = Back(j);
+                    if (mid != nullptr && (mid->verdict.flash || mid->verdict.candidate || mid->verdict.cut)) {
+                        hadJumpBetween = true;
+                        break;
+                    }
+                }
+                if (hadJumpBetween && StructureCorrelation(r->grid, k->grid) >= kSameStructure) {
+                    returnedToPreFlash = true;
+                    break;
+                }
+            }
+            if (r->partStart)
+                break;
+        }
+        if (returnedToPreFlash) {
+            v.flash = true;
+        } else if (!prevFlash || prev->flat) {
+            v.cut = true;
+        } else if (ahead != nullptr && ahead->grid.valid && !ahead->flat && !k->flat
+                   && StructureCorrelation(k->grid, ahead->grid) >= kSameStructure
+                   && (!ref->grid.valid || ref->flat || StructureCorrelation(ref->grid, ahead->grid) < kSameStructure)) {
+            // F38: after a non-flat flash, still emit a cut when the picture settles into a new
+            // persistent shot instead of returning to the pre-flash reference within the window.
+            v.cut = true;
+        }
     }
     if (v.cut)
         v.strength = 1.0f;

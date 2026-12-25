@@ -137,7 +137,9 @@ namespace LedDrive
 
 	void DynamicDriveShared::PublishModule(const std::shared_ptr<LedDriveModule>& next)
 	{
-		std::atomic_store(&module, next);
+		const std::shared_ptr<LedDriveModule> prev = std::atomic_exchange(&module, next);
+		if (prev != next)
+			moduleGeneration.fetch_add(1, std::memory_order_acq_rel);
 	}
 
 	void DynamicDriveShared::PublishObserver(const std::shared_ptr<LedDriveModule>& next, bool onlyWhenWanted)
@@ -150,7 +152,9 @@ namespace LedDrive
 
 	void DynamicDriveShared::Clear()
 	{
-		std::atomic_store(&module, std::shared_ptr<LedDriveModule>());
+		const std::shared_ptr<LedDriveModule> prev = std::atomic_exchange(&module, std::shared_ptr<LedDriveModule>());
+		if (prev)
+			moduleGeneration.fetch_add(1, std::memory_order_acq_rel);
 		std::atomic_store(&walkObserver, std::shared_ptr<QueuedFrameStatistics::IObserver>());
 	}
 
@@ -815,7 +819,8 @@ namespace LedDrive
 		// matter; any other configuration change leaves a running module alone.
 		std::string next;
 		const std::string ledSection = ResolveLedDriveSection(config);
-		for (const std::string& section : { std::string(PROJECTOR_SECTION), ledSection })
+		// F136: include bare [projector] section in signature builder alongside [projector.default] and ledSection.
+		for (const std::string& section : { std::string("projector"), std::string(PROJECTOR_SECTION), ledSection })
 			if (const auto* values = config.GetSectionValues(section))
 				for (const auto& value : *values)
 					next += section + "." + value.first + "=" + value.second + "\n";
@@ -1136,6 +1141,9 @@ namespace LedDrive
 			driver.lastSentLight, driver.lastLight, driver.lastSentContrast, driver.commands, driver.timeouts,
 			gain.active ? "on" : "off", gain.gain);
 		std::string out(text);
+		// F129: read-back OFF reports "unverified light" in status only (no permanent on-screen fallback notice).
+		if (led->DrivingProjector() && !led->ReadBackEnabled())
+			out += ", unverified light (read-back off)";
 		const double panDamp = led->LastPanDamping();
 		if (panDamp < 1.0)
 		{

@@ -1942,9 +1942,35 @@ namespace SourceResolution
 
 	double Tracker::Candidate() const
 	{
+		if (window.empty())
+			return 1.0;
+		// S4 (F36): exclude unconfirmed single non-native readings from Candidate() so a stray higher
+		// reading before initial declaration cannot be declared and stick for up to windowSeconds (120 s).
+		// Native readings (>= nativeAbove) always count immediately (conservative bias to native).
+		// Any non-native reading requires at least 2 supporting samples in the window within
+		// settings.tolerance (symmetric agreement) to confirm it.
 		double ratio = 0.0;
-		for (const Sample& s : window) ratio = (std::max)(ratio, s.ratio);
-		return window.empty() ? 1.0 : ratio;
+		bool anyConfirmed = false;
+		for (const Sample& s : window)
+		{
+			if (s.ratio >= settings.nativeAbove)
+				return s.ratio;
+			int support = 0;
+			for (const Sample& other : window)
+			{
+				if (std::fabs(other.ratio - s.ratio) <= settings.tolerance)
+				{
+					if (++support >= 2)
+						break;
+				}
+			}
+			if (support >= 2)
+			{
+				ratio = (std::max)(ratio, s.ratio);
+				anyConfirmed = true;
+			}
+		}
+		return anyConfirmed ? ratio : 1.0;
 	}
 
 	double Tracker::ReferenceDetail(double ratio) const

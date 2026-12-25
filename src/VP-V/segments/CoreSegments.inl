@@ -14,6 +14,7 @@
 #include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/modules/control/diagnostics/ActivityToastGpuHooks.h>
+#include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/scaling/chroma_upscale/CflHookOffsets.h>
 #include <VP-V/modules/motion/estimation/P3FieldFill.h>
 #include <VP-V/segments/CoreSegmentCaches.h>
@@ -678,26 +679,68 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                 rL, rT, rR, rB);
         }
     }
-    h.dejudderPicture = hdrTrustedPicture;
+    // F172 / B16 / F89: resolve the active picture rectangle for VP-V consumers (matcher, re-base,
+    // NVOF FlowGlobal, and LED light level) even when Bill's Ctrl+I detector is OFF or has not yet
+    // settled at startup, using the shared P4 black-bar validator (SourceStats::IsValidBarRect).
+    HdrPeakAnalysisCrop::TrustedPicture effectiveActivePicture = hdrTrustedPicture;
     {
-        pl_rect2df rebaseActivePx{};
         const pl_tex lumaTex = (renderImage.num_planes > 0) ? renderImage.planes[0].texture : nullptr;
         const int lumaW = lumaTex ? lumaTex->params.w : 0;
         const int lumaH = lumaTex ? lumaTex->params.h : 0;
-        if (hdrTrustedPicture.available &&
-            hdrTrustedPicture.sourceGeneration == frameGeneration &&
-            hdrTrustedPicture.rasterWidth == lumaW && hdrTrustedPicture.rasterHeight == lumaH &&
-            hdrTrustedPicture.right > hdrTrustedPicture.left &&
-            hdrTrustedPicture.bottom > hdrTrustedPicture.top)
+        const bool billTrustedValid = effectiveActivePicture.available &&
+            effectiveActivePicture.sourceGeneration == frameGeneration &&
+            effectiveActivePicture.rasterWidth == lumaW && effectiveActivePicture.rasterHeight == lumaH &&
+            effectiveActivePicture.right > effectiveActivePicture.left &&
+            effectiveActivePicture.bottom > effectiveActivePicture.top;
+        if (!billTrustedValid && !h.pipelineSlots.OriginalPathway() && sourceSequence != 0 && lumaW > 0 && lumaH > 0)
         {
-            rebaseActivePx.x0 = static_cast<float>(hdrTrustedPicture.left);
-            rebaseActivePx.y0 = static_cast<float>(hdrTrustedPicture.top);
-            rebaseActivePx.x1 = static_cast<float>(hdrTrustedPicture.right);
-            rebaseActivePx.y1 = static_cast<float>(hdrTrustedPicture.bottom);
+            VpSkeleton::SceneRecordReader::ActivePictureRect p4Pic{};
+            if (VpSkeleton::SceneRecordReader::AcquireValidatedActivePictureForOwner(&h, sourceSequence, lumaW, lumaH, p4Pic))
+            {
+                effectiveActivePicture.available = true;
+                effectiveActivePicture.sourceGeneration = frameGeneration;
+                effectiveActivePicture.rasterWidth = lumaW;
+                effectiveActivePicture.rasterHeight = lumaH;
+                effectiveActivePicture.left = p4Pic.left;
+                effectiveActivePicture.top = p4Pic.top;
+                effectiveActivePicture.right = p4Pic.right;
+                effectiveActivePicture.bottom = p4Pic.bottom;
+            }
+        }
+        h.dejudderPicture = effectiveActivePicture;
+        pl_rect2df rebaseActivePx{};
+        if (effectiveActivePicture.available &&
+            effectiveActivePicture.sourceGeneration == frameGeneration &&
+            effectiveActivePicture.rasterWidth == lumaW && effectiveActivePicture.rasterHeight == lumaH &&
+            effectiveActivePicture.right > effectiveActivePicture.left &&
+            effectiveActivePicture.bottom > effectiveActivePicture.top)
+        {
+            rebaseActivePx.x0 = static_cast<float>(effectiveActivePicture.left);
+            rebaseActivePx.y0 = static_cast<float>(effectiveActivePicture.top);
+            rebaseActivePx.x1 = static_cast<float>(effectiveActivePicture.right);
+            rebaseActivePx.y1 = static_cast<float>(effectiveActivePicture.bottom);
+            if (h.vectorEngine.motionProducer)
+                h.vectorEngine.motionProducer->SetActivePicture(
+                    sourceSequence,
+                    effectiveActivePicture.left, effectiveActivePicture.top,
+                    effectiveActivePicture.right, effectiveActivePicture.bottom,
+                    lumaW, lumaH);
         }
         else if (startupRememberedCropApplied && lumaW == width && lumaH == height)
         {
             rebaseActivePx = renderImage.crop;
+            if (h.vectorEngine.motionProducer)
+                h.vectorEngine.motionProducer->SetActivePicture(
+                    sourceSequence,
+                    static_cast<int>(std::lround(renderImage.crop.x0)),
+                    static_cast<int>(std::lround(renderImage.crop.y0)),
+                    static_cast<int>(std::lround(renderImage.crop.x1)),
+                    static_cast<int>(std::lround(renderImage.crop.y1)),
+                    lumaW, lumaH);
+        }
+        else if (h.vectorEngine.motionProducer)
+        {
+            h.vectorEngine.motionProducer->SetActivePicture(sourceSequence, 0, 0, 0, 0, 0, 0);
         }
         h.entrance.SetActivePicture(rebaseActivePx);
     }
@@ -1120,7 +1163,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         led.renderAheadActive = h.RenderAheadActive() && h.renderAheadSchedule.Active();
         led.renderAheadNextVsyncSeconds = led.renderAheadActive ? h.renderAheadSchedule.NextVsync() : 0.0;
         led.sourceSequence = sourceSequence;
-        led.trustedPicture = &hdrTrustedPicture;
+        led.trustedPicture = &effectiveActivePicture;
         led.dvMetadata = DvHostFidelity::EffectiveDvMetadataForStage(
             h.pipelineSlots.OriginalPathway() || !dvSwitches.l5Bounds,
             dvVpMapping,

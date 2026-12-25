@@ -1076,11 +1076,11 @@ QWidget* LedDriveBuilder::createLedDrivePage()
     // (controls retained disabled until ConfigEditorWindowTests pure-move removes their spinbox checks).
     auto* fadeMsSpin = advancedNumber("fade_ms", 20, 5000, 0, 10, 250, QStringLiteral(" ms"),
         QStringLiteral("Fade detection window (retired)"),
-        QStringLiteral("Retired: fade detection now uses the shared U7 scene judge (accepted in config and ignored)."));
+        QStringLiteral("Retired: fade detection now uses the shared scene judge. Old config keys are still accepted and ignored."));
     fadeMsSpin->setEnabled(false);
     auto* fadeSlopeSpin = advancedNumber("fade_min_slope", 0.0, 1200.0, 1, 0.5, 12.0, QStringLiteral(" /s"),
         QStringLiteral("Fade minimum slope (retired)"),
-        QStringLiteral("Retired: fade detection now uses the shared U7 scene judge (accepted in config and ignored)."));
+        QStringLiteral("Retired: fade detection now uses the shared scene judge. Old config keys are still accepted and ignored."));
     fadeSlopeSpin->setEnabled(false);
     advancedNumber("ftb_black_ms", 100, 10000, 0, 50, 500, QStringLiteral(" ms"), QStringLiteral("Black before the custom dim"),
         QStringLiteral("Experimental fade to black: how long the picture is black before the custom LED dim starts."));

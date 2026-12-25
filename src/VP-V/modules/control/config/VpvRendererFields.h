@@ -110,7 +110,7 @@ namespace VpvRenderer
 		// VP pass after libplacebo's tone mapping (shaders\DV trims.glsl; a
 		// non-certified reimplementation, see DolbyVisionTrims.h).
 		bool dvTrims = true;             // default on (test/dv-synthetic verdict, 2026-10-24; not certified)
-		std::string dvDisplayMapping = "vp";   // CF-1 P3: vp | original (original = Bill's libplacebo DV mapping, no VP trims or curve)
+		std::string dvDisplayMapping = "original";   // CF-1 P3 (Batch 4 F59, Owner 11-29): original | vp (vp stays off by default until compared on real footage)
 		std::string dvPostDecodeDeband = "off";   // CF-DV P5: off | auto (colour.dm_pre post-decode I-only DV debander)
 		std::string dvToneMapping = "libplacebo";   // feat/dv-l8: libplacebo | dolby_style (DvDolbyStyle.h; approx.)
 		std::string hdr10Plus = "off";              // Wave B (T-A6): HDR10+ ST 2094-40 dynamic display mapping (off | auto; default off; Original forces off)
@@ -181,6 +181,11 @@ namespace VpvRenderer
 		GrainLevel::GrainSeparationMode grainSeparation = GrainLevel::GrainSeparationMode::Off;
 		int grainSeparationStepdownShare = 12;      // Wave B (T-A4): auto step-down GPU budget share percent 1..50 (default 12 = GrainLevel::kDefaultStepdownShare * 100)
 		bool grainSepRepeatGate = true;             // Wave B (T-A4): C8 repeat gate (auto = true | off = false; default auto)
+		std::string grainSepNeighbours = "auto";    // Owner-ordered F34 sub-setting: auto | 6 | 8 | 12 (default auto)
+		int grainSepDctShifts = 4;                  // Owner-ordered F34 sub-setting: 2 | 4 (default 4)
+		double grainSepKappa = 1.0;                 // Owner-ordered F34 sub-setting: 0.5..3.0 step 0.25 (default 1.0)
+		// Batch 3B (SID-44): save suspicious clips locally with size cap (default false / off).
+		bool sourceIdSaveSuspiciousClips = false;
 		// Wave B (T-A5): HDMI link-depth auto-match (auto | 8 | 10 | 12; default auto; Original pathway no-op, never overrides Bill's display_bit_depth).
 		std::string outputDepth = "auto";
 		// Temporal Detail v2 (TD-S7 + TD-U1..U5; off by default; Original pathway forces off):

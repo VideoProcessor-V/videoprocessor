@@ -147,6 +147,40 @@ namespace MotionAhead
 	void FlowGlobal(const std::vector<int16_t>& vectors, const std::vector<uint8_t>& costs, int gridW, int gridH,
 		float global[4], float second[4], bool general = true, const int activeRect[4] = nullptr);
 
+	// F89: maps a source-pixel active picture rectangle [srcLeft, srcTop, srcRight, srcBottom) in a
+	// (rasterW x rasterH) raster onto NVOF grid cells [x0, y0, x1, y1), excluding any cell partially
+	// inside a black bar and requiring >= 50% of grid cells to remain active. Returns false for full-frame
+	// or invalid/sub-50% rectangles.
+	inline bool ComputeFlowActiveRect(
+		int srcLeft, int srcTop, int srcRight, int srcBottom,
+		int rasterW, int rasterH, int gridW, int gridH, int outRect[4])
+	{
+		if (!outRect || rasterW <= 0 || rasterH <= 0 || gridW <= 0 || gridH <= 0)
+			return false;
+		if (srcLeft < 0 || srcTop < 0 || srcRight > rasterW || srcBottom > rasterH ||
+			srcRight <= srcLeft || srcBottom <= srcTop)
+			return false;
+		if (srcLeft == 0 && srcTop == 0 && srcRight == rasterW && srcBottom == rasterH)
+			return false;
+		const int gx0 = static_cast<int>(std::ceil(static_cast<double>(srcLeft) * static_cast<double>(gridW) / static_cast<double>(rasterW)));
+		const int gy0 = static_cast<int>(std::ceil(static_cast<double>(srcTop) * static_cast<double>(gridH) / static_cast<double>(rasterH)));
+		const int gx1 = static_cast<int>(std::floor(static_cast<double>(srcRight) * static_cast<double>(gridW) / static_cast<double>(rasterW)));
+		const int gy1 = static_cast<int>(std::floor(static_cast<double>(srcBottom) * static_cast<double>(gridH) / static_cast<double>(rasterH)));
+		if (gx0 < 0 || gy0 < 0 || gx1 > gridW || gy1 > gridH || gx1 <= gx0 || gy1 <= gy0)
+			return false;
+		if (gx0 == 0 && gy0 == 0 && gx1 == gridW && gy1 == gridH)
+			return false;
+		const int64_t activeCells = static_cast<int64_t>(gx1 - gx0) * static_cast<int64_t>(gy1 - gy0);
+		const int64_t totalCells = static_cast<int64_t>(gridW) * static_cast<int64_t>(gridH);
+		if (activeCells * 2 < totalCells)
+			return false;
+		outRect[0] = gx0;
+		outRect[1] = gy0;
+		outRect[2] = gx1;
+		outRect[3] = gy1;
+		return true;
+	}
+
 	// W1-C3: the pair's whole-frame motion both ways (Flow::global / second), worked out once on the producer's worker and flagged so
 	// readers (the FlowOf view: the camera ahead fit) take it instead of voting again.
 	void FlowGlobals(Flow& flow, bool general);
@@ -204,6 +238,92 @@ namespace MotionAhead
 		void SetTargetSize(int w, int h) {
 			targetW.store(w, std::memory_order_release);
 			targetH.store(h, std::memory_order_release);
+		}
+		// F89: publishes the active picture rectangle in source pixels keyed by source frame `seq`
+		// (0,0,0,0 clears that frame to full raster) so Flow::hasActiveRect / Flow::activeRect exclude
+		// static black bars from global flow voting without applying a newer frame's aspect rect across threads.
+		void SetActivePicture(uint64_t seq, int left, int top, int right, int bottom, int rasterW, int rasterH)
+		{
+			ActivePicEntry entry{};
+			entry.seq = seq;
+			if (rasterW > 0 && rasterH > 0 && right > left && bottom > top &&
+				left >= 0 && top >= 0 && right <= rasterW && bottom <= rasterH &&
+				(left > 0 || top > 0 || right < rasterW || bottom < rasterH))
+			{
+				entry.valid = true;
+				entry.left = left;
+				entry.top = top;
+				entry.right = right;
+				entry.bottom = bottom;
+				entry.rasterW = rasterW;
+				entry.rasterH = rasterH;
+			}
+			std::lock_guard<std::mutex> lock(activePicMutex);
+			activePicLatest = entry;
+			if (seq != 0)
+			{
+				for (size_t i = 0; i < activePicCount; ++i)
+				{
+					if (activePicRing[i].seq == seq)
+					{
+						activePicRing[i] = entry;
+						return;
+					}
+				}
+				activePicRing[activePicHead] = entry;
+				activePicHead = (activePicHead + 1u) % kActivePicRing;
+				if (activePicCount < kActivePicRing)
+					++activePicCount;
+			}
+		}
+		void SetActivePicture(int left, int top, int right, int bottom, int rasterW, int rasterH)
+		{
+			SetActivePicture(0, left, top, right, bottom, rasterW, rasterH);
+		}
+		void ApplyActivePictureToFlow(Flow& flow, uint64_t toSeq = 0) const
+		{
+			ActivePicEntry chosen{};
+			{
+				std::lock_guard<std::mutex> lock(activePicMutex);
+				if (toSeq != 0 && activePicCount > 0)
+				{
+					bool matched = false;
+					uint64_t bestSeq = 0;
+					for (size_t i = 0; i < activePicCount; ++i)
+					{
+						const ActivePicEntry& e = activePicRing[i];
+						if (e.seq == toSeq)
+						{
+							chosen = e;
+							matched = true;
+							break;
+						}
+						if (e.seq != 0 && e.seq < toSeq && (!matched || e.seq > bestSeq))
+						{
+							chosen = e;
+							bestSeq = e.seq;
+							matched = true;
+						}
+					}
+					if (!matched && activePicLatest.seq == 0)
+						chosen = activePicLatest;
+				}
+				else
+				{
+					chosen = activePicLatest;
+				}
+			}
+			if (chosen.valid &&
+				ComputeFlowActiveRect(chosen.left, chosen.top, chosen.right, chosen.bottom,
+					chosen.rasterW, chosen.rasterH, flow.gridW, flow.gridH, flow.activeRect))
+			{
+				flow.hasActiveRect = true;
+			}
+			else
+			{
+				flow.hasActiveRect = false;
+				flow.activeRect[0] = flow.activeRect[1] = flow.activeRect[2] = flow.activeRect[3] = 0;
+			}
 		}
 		// L-B4 (a): the frame's P1 (the skeleton's half luma) is the source of the 8-bit engine luma, read through this reader
 		// (Acquire(kP1HalfLuma, seq, Cpu) from this thread); null / a miss = HalfLuma8, which reads the same shared luma plane
@@ -680,6 +800,18 @@ namespace MotionAhead
 		std::atomic<bool> r6WorkerStarted{ false };  // fast atomic gate: avoids locking r6ExtrasWorker when default OFF
 		std::atomic<uint64_t> r6AsyncPublished{ 0 }; // monotonic count incremented on async worker thread before P2 publish
 		std::atomic<int> targetW{ 0 }, targetH{ 0 };
+		struct ActivePicEntry {
+			uint64_t seq = 0;
+			bool valid = false;
+			int left = 0, top = 0, right = 0, bottom = 0;
+			int rasterW = 0, rasterH = 0;
+		};
+		static constexpr size_t kActivePicRing = 16;
+		mutable std::mutex activePicMutex;
+		ActivePicEntry activePicRing[kActivePicRing]{};
+		size_t activePicCount = 0;
+		size_t activePicHead = 0;
+		ActivePicEntry activePicLatest{};
 		std::mutex p1Mutex;                                 // guards p1Source (set from the render thread, read by the worker)
 		std::shared_ptr<VpSkeleton::IP1Source> p1Source;
 		// B6 M-2: held across computeStampFn call so SetComputeStampSource(nullptr) barriers in-flight worker calls on teardown

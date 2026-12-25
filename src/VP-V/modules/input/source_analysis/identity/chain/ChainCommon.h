@@ -57,6 +57,7 @@ namespace SourceIdentity
 		constexpr uint32_t kReasonInterlacedBob = 1u << 23;     // SOTA #3 (default OFF): interlaced broadcast (motion-bob or weave-comb) detected
 		constexpr uint32_t kReasonStaticRankCliff = 1u << 24;   // SOTA #4 (default OFF): multi-frame static-patch covariance rank cliff detected
 		constexpr uint32_t kReasonEwaJincVerified = 1u << 25;   // SOTA #5 (default OFF): 2-D radial EWA-Jinc3 kernel family verified
+		constexpr uint32_t kReasonHarmonicDisambiguated = 1u << 26; // SID-11: sub-harmonic n/2, n/3, 2n/3 rejected via HF roll-off on chain-alone path
 
 		// One axis worth of sampled lines in 10-bit code units (8-bit planes are scaled by 4 by the caller).
 		struct LineSet
@@ -114,5 +115,33 @@ namespace SourceIdentity
 		inline double ClampD(double x, double lo, double hi) { return x < lo ? lo : (x > hi ? hi : x); }
 
 		inline int RoundToInt(double x) { return static_cast<int>(std::floor(x + 0.5)); }
+
+		// SID-11: deterministic high-frequency roll-off disambiguation between candidate size nHi and sub-harmonic nLo
+		// (n/2, n/3, or 2n/3) on the chain-alone path (keeps kJointLatchE1cPassed = false).
+		// Returns nHi and sets kReasonHarmonicDisambiguated when the picture still carries energy between f_N(nLo) and f_N(nHi)
+		// above rollOffThreshold relative to baseband energy.
+		inline bool IsSubHarmonicRatio(int nLo, int nHi, double tol = 0.03)
+		{
+			if (nLo <= 0 || nHi <= nLo)
+				return false;
+			const double r = static_cast<double>(nLo) / static_cast<double>(nHi);
+			const double targets[3] = { 0.5, 1.0 / 3.0, 2.0 / 3.0 };
+			for (int i = 0; i < 3; ++i)
+				if (std::fabs(r - targets[i]) <= tol)
+					return true;
+			return false;
+		}
+
+		inline int DisambiguateSubHarmonicRollOff(int nLo, int nHi, double hfBandEnergyRatio, double rollOffThreshold, uint32_t& reasonBitsOut)
+		{
+			if (!IsSubHarmonicRatio(nLo, nHi))
+				return nLo;
+			if (hfBandEnergyRatio > rollOffThreshold)
+			{
+				reasonBitsOut |= kReasonHarmonicDisambiguated;
+				return nHi;
+			}
+			return nLo;
+		}
 	}
 }

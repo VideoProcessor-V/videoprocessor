@@ -160,6 +160,18 @@ namespace GrainSplit
 			uint32_t version = 0;      // GrainSplit::kUnitVersion of the unit that made it (0 = not made by a Splitter)
 			ActiveRect active;         // the active rect it was computed under (zeros = full plane; every producer stamps it)
 			pl_tex low = nullptr;      // optional half-res (Gb, G6) in codes (stamped only when Options::keepLow || Options::targets.low)
+			// F34 Review Point 1: explicit split-law stamp (single vs multi) + multi-frame pixel outputs when splitLaw == kSplitLawMulti.
+			uint8_t splitLaw = VpSkeleton::kSplitLawSingle;
+			pl_tex multiCleanD = nullptr;
+			pl_tex multiGrainD = nullptr;
+			pl_tex multiKeff = nullptr;
+
+			bool HasMultiFrameSplit() const
+			{
+				return splitLaw == VpSkeleton::kSplitLawMulti && multiCleanD != nullptr && multiGrainD != nullptr;
+			}
+			pl_tex EffectiveCleanTex() const { return HasMultiFrameSplit() ? multiCleanD : split; }
+			pl_tex EffectiveGrainTex() const { return HasMultiFrameSplit() ? multiGrainD : split; }
 		};
 
 		// B2: the pixel origin of a frame's block lattice. A crop frame anchors its blocks at the rect's corner (grid ceil(rw/B) x
@@ -298,6 +310,10 @@ namespace GrainSplit
 			// GSP-04: Optional horizontal scale factor (0.0 = isotropic, uses `scale` on both axes; > 0.0 = horizontal band sigmas
 			// use `scaleX` while vertical sigmas use `scale`, e.g. 4:2:2 chroma where horizontal subsampling is 2x vertical).
 			double scaleX = 0.0;
+			// F183 + F87 (X-grain-td X-18): VariantKey range / planeForm / splitLaw axes for disambiguated ComputeOnce keying.
+			uint8_t range = VpSkeleton::kRangeUnstamped;
+			uint8_t planeForm = VpSkeleton::kPlaneFormClean;
+			uint8_t splitLaw = VpSkeleton::kSplitLawSingle;
 		};
 
 		// THE size law of a Compute made through a fill's GPU context (Full layout): every texture it makes. The four working
@@ -368,6 +384,13 @@ namespace GrainSplit
 
 		// Which STATS pass variant the last step-0 run dispatched (test/diagnostic engagement query, P6-GRAIN M-13).
 		enum class StatsPath : uint8_t { None = 0, Chunked = 1, Whole32 = 2, Unit6Chunked = 3, Unit6Whole32 = 4 };
+		// F183 + F87: ComputeOnce variant hash for U1 grain split (keyed by dims, component, flags, B, scales,
+		// active rect, range, planeForm, and splitLaw — never raw pl_tex pointers).
+		uint64_t U1ComputeOnceVariant(pl_tex plane, int component, bool isChroma, bool isPair, int B,
+			double scale, double scaleX, const ActiveRect& rect,
+			uint8_t range = VpSkeleton::kRangeUnstamped, uint8_t planeForm = VpSkeleton::kPlaneFormClean,
+			uint8_t splitLaw = VpSkeleton::kSplitLawSingle);
+
 		class Splitter
 		{
 		public:
@@ -398,7 +421,10 @@ namespace GrainSplit
 			// Options{seq}) on the same inputs (GrainUnitGpuTests::GrainUnitContextEntryEqualsCompute).
 			bool Compute(VpSkeleton::OwnerGpuContext& ctx, pl_tex plane, int component, double codeUnit, double scale, int B,
 				const Params& params, uint64_t seq, ContextHold& hold,
-				int activeX0 = 0, int activeY0 = 0, int activeX1 = 0, int activeY1 = 0, bool isChroma = false);
+				int activeX0 = 0, int activeY0 = 0, int activeX1 = 0, int activeY1 = 0, bool isChroma = false,
+				GrainSplit::Storage requestedStorage = GrainSplit::Storage::Full,
+				uint8_t range = VpSkeleton::kRangeUnstamped, uint8_t planeForm = VpSkeleton::kPlaneFormDefault,
+				uint8_t splitLaw = VpSkeleton::kSplitLawSingle);
 			// P3-OPPORTUNITY-1c: packed semi-planar vec2 CbCr split (reads uvPlane .xy once per pixel across 7 dispatches
 			// instead of 14; falls back cleanly to 2 scalar splits if packed shared-memory exceeds device maxShmem).
 			bool ComputePair(pl_gpu gpu, pl_dispatch dispatch, pl_tex uvPlane, double codeUnit, double scale, int B,
@@ -407,7 +433,9 @@ namespace GrainSplit
 			// the 4 output textures (splitCb, blocksCb, splitCr, blocksCr) after releasing the 8 scratch keep-alives.
 			bool ComputePair(VpSkeleton::OwnerGpuContext& ctx, pl_tex uvPlane, double codeUnit, double scale, int B,
 				const Params& params, uint64_t seq, ContextHold& hold, Frame& outCb, Frame& outCr,
-				int activeX0 = 0, int activeY0 = 0, int activeX1 = 0, int activeY1 = 0);
+				int activeX0 = 0, int activeY0 = 0, int activeX1 = 0, int activeY1 = 0,
+				uint8_t range = VpSkeleton::kRangeUnstamped, uint8_t planeForm = VpSkeleton::kPlaneFormDefault,
+				uint8_t splitLaw = VpSkeleton::kSplitLawSingle);
 			// The seven passes of Compute as separate calls (70b lane form: one chunk per pass): Step(0..6) with the SAME arguments
 			// and options on every call records exactly Compute's dispatches in order (half, low, grain level per chunk, per-block reduce, noise level, minimum, Wiener
 			// share), so Compute == the step loop byte for byte. sigmaBase and sigmaLow x scale must be >= GrainSplit::kV3MinLowSigma

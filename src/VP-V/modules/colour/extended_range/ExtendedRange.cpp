@@ -127,6 +127,8 @@ if (er_convert_gamma > 0.5 || er_convert_primaries > 0.5) {
     }
 }
 color.rgb = er_sanitize_finite(color.rgb);
+if (er_no_neg_btb > 0.5)
+    color.rgb = max(color.rgb, vec3(0.0));
 vec3 er_clipped = clamp(color.rgb, 0.0, 1.0);
 #ifdef ER_REMAINDER
 if (er_linear_remainder > 0.5)
@@ -1127,11 +1129,40 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 		if (!enabled) return d;
 		const bool sourceHdr = pl_color_transfer_is_hdr(sourceIn.transfer);
 		const bool outputHdr = pl_color_transfer_is_hdr(outputIn.transfer);
-		// 4: HDR only when libplacebo maps nothing (identity tone mapping).
+		// 4: HDR passthrough (equal spaces) and F53 HDR/DV-to-SDR remainder carry+restore.
 		if (sourceHdr)
 		{
+			if (!outputHdr)
+			{
+				if (!settings.hdrToSdr || settings.hdrRemainderSpace == HdrRemainderSpace::None)
+				{
+					d.reason = Reason::HdrSource;
+					return d;
+				}
+				if (lut)
+				{
+					if (!settings.calibrationLut) { d.reason = Reason::CalibrationLut; return d; }
+					if (lutType != PL_LUT_NORMALIZED || !LutCarryable(lut)) { d.reason = Reason::LutUnsupported; return d; }
+				}
+				d.hdrToSdr = true;
+				d.hdrRemainderSpace = settings.hdrRemainderSpace;
+				d.sourcePrimaries = sourceIn.primaries;
+				if (settings.hdrRemainderSpace == HdrRemainderSpace::RgbFullRange && !settings.hdrSourceIsFloat)
+				{
+					// F53 Case 2: integer full-range RGB cannot hold < 0 or > 1; report float-only status and skip carry.
+					d.hdrRgbFloatOnly = true;
+					d.hdrRemainderPreserved = false;
+					d.reason = Reason::HdrSource;
+					return d;
+				}
+				d.reason = Reason::Active;
+				d.hdrRgbFloatOnly = (settings.hdrRemainderSpace == HdrRemainderSpace::RgbFullRange);
+				d.hdrRemainderPreserved = true;
+				d.source = d.output = Transfer{ TransferKind::Identity, 0.0f };
+				d.lut = lut;
+				return d;
+			}
 			if (!settings.hdrPassthrough) { d.reason = Reason::HdrSource; return d; }
-			if (!outputHdr) { d.reason = Reason::HdrSource; return d; }
 			if (!pl_color_space_equal(&sourceIn, &outputIn) || settings.hdrDynamicToneMapping)
 			{
 				d.reason = Reason::HdrMapped;
@@ -1213,10 +1244,54 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 		return decision;
 	}
 
+	double RestoreHdrRemainderSample(double v, HdrRemainderSpace space, bool isFloatInput)
+	{
+		if (!std::isfinite(v))
+			return 0.0;
+		const double clamped = (v < 0.0) ? 0.0 : ((v > 1.0) ? 1.0 : v);
+		switch (space)
+		{
+		case HdrRemainderSpace::RgbFullRange:
+			// F53 Case 2: integer full-range RGB cannot hold < 0 or > 1; float input carries exact remainder.
+			return isFloatInput ? (clamped + (v - clamped)) : clamped;
+		case HdrRemainderSpace::DvPostReshape:
+		{
+			// F53 Case 3: PQ has no negative light (unsigned >= 0); WTW remainder above 1.0 restores cleanly.
+			const double nonNeg = (v < 0.0) ? 0.0 : v;
+			const double c = (nonNeg > 1.0) ? 1.0 : nonNeg;
+			return c + (nonNeg - c);
+		}
+		case HdrRemainderSpace::YCbCrLimited:
+			// F53 Case 1: limited-range YCbCr preserves both BTB (< 0) and WTW (> 1) remainder without white kink.
+			return clamped + (v - clamped);
+		case HdrRemainderSpace::None:
+		default:
+			return clamped;
+		}
+	}
+
 	std::string Describe(const Decision& d)
 	{
 		if (!d.Active())
+		{
+			if (d.hdrToSdr && d.hdrRgbFloatOnly && d.hdrRgbStatusNote != nullptr)
+				return std::string(ToString(d.reason)) + " (" + d.hdrRgbStatusNote + ")";
 			return ToString(d.reason);
+		}
+		if (d.hdrToSdr)
+		{
+			const char* spaceText =
+				d.hdrRemainderSpace == HdrRemainderSpace::YCbCrLimited ? "HDR->SDR YCbCr limited" :
+				d.hdrRemainderSpace == HdrRemainderSpace::RgbFullRange ? "HDR->SDR RGB full-range (float input only)" :
+				d.hdrRemainderSpace == HdrRemainderSpace::DvPostReshape ? d.dvPostReshapeHookPoint : "HDR->SDR";
+			char hdrBuf[320];
+			std::snprintf(hdrBuf, sizeof(hdrBuf),
+				"active, %s, primaries %s%s",
+				spaceText,
+				pl_color_primaries_name(d.sourcePrimaries),
+				d.lut ? ", carried around the calibration LUT" : "");
+			return hdrBuf;
+		}
 		char buffer[320];
 		std::snprintf(buffer, sizeof(buffer),
 			"active, transfer %s %.3g -> %s %.3g%s, primaries %s%s%s%s",
@@ -1332,6 +1407,8 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 		const float outputKind = TransferKindValue(self->decision.output);
 		const float linearRemainder = self->decision.libplaceboMapsPrimaries ? 1.0f : 0.0f;
 		const float premul = params->repr.alpha == PL_ALPHA_PREMULTIPLIED ? 1.0f : 0.0f;
+		const float noNegBtb = (self->decision.hdrToSdr &&
+			self->decision.hdrRemainderSpace == HdrRemainderSpace::DvPostReshape) ? 1.0f : 0.0f;
 		if (onePass)
 		{
 			if (self->RunCarryOnePass(params, convertGamma, convertPrimaries, sourceKind, outputKind, linearRemainder, premul))
@@ -1363,7 +1440,7 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 			pl_sample_src src{};
 			src.tex = params->tex;
 			src.components = 4;
-			const pl_shader_var variables[12] = {
+			const pl_shader_var variables[13] = {
 				{ pl_var_float("er_convert_gamma"), &convertGamma, true },
 				{ pl_var_float("er_convert_primaries"), &convertPrimaries, true },
 				{ pl_var_float("er_gamut_clip"), &gamutClip, true },
@@ -1375,14 +1452,15 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 				{ pl_var_float("er_premul"), &premul, true },
 				{ pl_var_mat3("er_matrix"), self->decision.matrix, true },
 				{ pl_var_vec3("er_src_bt"), srcBt, true },
-				{ pl_var_vec3("er_out_bt"), outBt, true } };
+				{ pl_var_vec3("er_out_bt"), outBt, true },
+				{ pl_var_float("er_no_neg_btb"), &noNegBtb, true } };
 			pl_custom_shader custom{};
 			custom.description = pass == 0 ? "VP extended range: remainder" : "VP extended range: clipped picture";
 			custom.header = pass == 0 ? kRemainderHeader.c_str() : TRANSFER_GLSL;
 			custom.input = PL_SHADER_SIG_COLOR;
 			custom.output = PL_SHADER_SIG_COLOR;
 			custom.variables = variables;
-			custom.num_variables = 12;
+			custom.num_variables = 13;
 			custom.body = CARRY_BODY;
 			if (!pl_shader_sample_direct(sh, &src) || !pl_shader_custom(sh, &custom))
 			{
@@ -1416,10 +1494,12 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 		src.tex = params->tex;
 		src.components = 4;
 		const float gamutClip = decision.gamutClip ? 1.0f : 0.0f;
+		const float noNegBtb = (decision.hdrToSdr &&
+			decision.hdrRemainderSpace == HdrRemainderSpace::DvPostReshape) ? 1.0f : 0.0f;
 		float srcBt[3], outBt[3];
 		Bt1886Constants(decision.source, srcBt);
 		Bt1886Constants(decision.output, outBt);
-		const pl_shader_var variables[12] = {
+		const pl_shader_var variables[13] = {
 			{ pl_var_float("er_convert_gamma"), &convertGamma, true },
 			{ pl_var_float("er_convert_primaries"), &convertPrimaries, true },
 			{ pl_var_float("er_gamut_clip"), &gamutClip, true },
@@ -1431,7 +1511,8 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 			{ pl_var_float("er_premul"), &premul, true },
 			{ pl_var_mat3("er_matrix"), decision.matrix, true },
 			{ pl_var_vec3("er_src_bt"), srcBt, true },
-			{ pl_var_vec3("er_out_bt"), outBt, true } };
+			{ pl_var_vec3("er_out_bt"), outBt, true },
+			{ pl_var_float("er_no_neg_btb"), &noNegBtb, true } };
 		pl_shader_desc out{};
 		out.desc.name = "er_remainder_out";
 		out.desc.type = PL_DESC_STORAGE_IMG;
@@ -1443,7 +1524,7 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 		custom.input = PL_SHADER_SIG_COLOR;
 		custom.output = PL_SHADER_SIG_COLOR;
 		custom.variables = variables;
-		custom.num_variables = 12;
+		custom.num_variables = 13;
 		custom.descriptors = &out;
 		custom.num_descriptors = 1;
 		custom.body = CachedCarryOnePassBody().c_str();
@@ -1853,11 +1934,16 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 		if (!decision.Active())
 			return;
 		hooks.SetFrame(decision, output);
-		sourceColor = output;
-		// Audit 2026-10-16: a wide source gamut keeps libplacebo's gamut
-		// mapping (the carry re-encoded the transfer only).
-		if (decision.libplaceboMapsPrimaries)
-			sourceColor.primaries = decision.sourcePrimaries;
+		// F53: for HDR/DV-to-SDR, keep libplacebo's sourceColor intact so tone mapping & DV reshaping
+		// still execute normally while Carry runs at PL_HOOK_RGB (post-reshape) and Restore at PL_HOOK_SCALED.
+		if (!decision.hdrToSdr)
+		{
+			sourceColor = output;
+			// Audit 2026-10-16: a wide source gamut keeps libplacebo's gamut
+			// mapping (the carry re-encoded the transfer only).
+			if (decision.libplaceboMapsPrimaries)
+				sourceColor.primaries = decision.sourcePrimaries;
+		}
 		// The restore renders its own texture: after the carry's texture output
 		// libplacebo rejects an inline hook at SCALED (measured; 10a found the
 		// same after any texture-output hook at PRE/POST_KERNEL).

@@ -716,9 +716,8 @@ namespace TdV2
 		{
 			const uint8_t fullVal = static_cast<uint8_t>(baseTier_);
 			const VpSkeleton::OverloadState st = arbiter_.Step(nowMs, budget, extrasActive, fullVal);
-			uint8_t nextVal = st.tdTier <= fullVal ? st.tdTier : fullVal;
-			if (st.step == VpSkeleton::OverloadStep::FeatureOff)
-				nextVal = static_cast<uint8_t>(TdTier::OffBudget);
+			const uint8_t minActiveTier = (fullVal > 0u) ? static_cast<uint8_t>(TdTier::LocalPeaksOnly) : 0u;
+			const uint8_t nextVal = (std::max<uint8_t>)(minActiveTier, (std::min<uint8_t>)(st.tdTier, fullVal));
 			currentTier_ = static_cast<TdTier>(nextVal);
 
 			if (standIns != nullptr)
@@ -1490,15 +1489,17 @@ namespace TdV2
 				stableCleanFrames_ = 0;
 				if (in.sceneCut)
 				{
-					lateStreak_ = kMaxLateCarryFrames + 1;
-					d.level = HorizonLevel::PassthroughOff;
+					// Scene cut resets late-carry history cleanly (lateStreak_=0, lateExpired=false)
+					// while keeping Temporal Detail visibly weakened in backward-only H3 (never off).
+					lateStreak_ = 0;
+					d.level = HorizonLevel::BackwardOnlyH3;
 					d.activeLeadE = 0;
 					d.backwardOnly = true;
-					d.passthroughZero = true;
-					d.lateStreak = lateStreak_;
-					d.statusNote = "TD horizon H4: scene cut during overload (passthrough delta=0)";
+					d.passthroughZero = false;
+					d.lateStreak = 0;
+					d.statusNote = "Temporal Detail horizon H3: scene cut during overload (reduced backward-only, E=0)";
 					d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
-					SyncHorizonStandIns(standIns, false, false, false, true, d.statusNote.c_str());
+					SyncHorizonStandIns(standIns, false, true, false, false, d.statusNote.c_str());
 					return d;
 				}
 				++lateStreak_;
@@ -1509,17 +1510,19 @@ namespace TdV2
 				{
 					d.level = HorizonLevel::LateCarryH4;
 					d.allowLateCarry = true;
-					d.statusNote = "TD horizon H4: late carry active (E=0)";
+					d.statusNote = "Temporal Detail horizon H4: late carry active (E=0)";
 					d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
 					SyncHorizonStandIns(standIns, false, false, true, false, d.statusNote.c_str());
 				}
 				else
 				{
-					d.level = HorizonLevel::PassthroughOff;
-					d.passthroughZero = true;
-					d.statusNote = "TD horizon H4: late carry expired after 2 frames (passthrough delta=0)";
+					// F25 (OD:1196): late carry expired after 2 frames; stay visibly weakened in backward-only
+					// H3 instead of passthrough delta=0 (both TierSteppedDown and LateCarryExpired visible).
+					d.level = HorizonLevel::BackwardOnlyH3;
+					d.passthroughZero = false;
+					d.statusNote = "Temporal Detail horizon H3: overload reduced strength (backward-only, E=0)";
 					d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
-					SyncHorizonStandIns(standIns, false, false, false, true, d.statusNote.c_str());
+					SyncHorizonStandIns(standIns, false, true, false, true, d.statusNote.c_str());
 				}
 				return d;
 			}

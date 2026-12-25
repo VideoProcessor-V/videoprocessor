@@ -107,7 +107,8 @@ public:
     OverloadState Step(double nowMs, const SlotBudget& budget, bool extrasActive, uint8_t tdTier)
     {
         m_tdFull = tdTier;
-        if (m_tdSteps > m_tdFull) m_tdSteps = m_tdFull;
+        const uint8_t maxTdSteps = (m_tdFull > 1u) ? static_cast<uint8_t>(m_tdFull - 1u) : 0u;
+        if (m_tdSteps > maxTdSteps) m_tdSteps = maxTdSteps;
         const double u = OverloadLoad(budget);
         const bool over = u > 1.0;
         const bool under = u < 1.0 - kOverloadUnderMargin;
@@ -202,7 +203,7 @@ private:
                 ++m_noticeRepeats;
             break;
         case OverloadStep::FillOff:
-            if (m_tdSteps < m_tdFull) {
+            if (m_tdFull > 1u && m_tdSteps < static_cast<uint8_t>(m_tdFull - 1u)) {
                 ++m_tdSteps;
                 m_state.step = OverloadStep::TdStepDown;
             }
@@ -211,26 +212,22 @@ private:
                 m_state.extrasLevel = -1;
             }
             else
-                m_state.step = OverloadStep::CoreDeferred;
+                return;   // F25/F66: never shed core or switch Temporal Detail off (OD:391, OD:1196)
             break;
         case OverloadStep::TdStepDown:
-            if (m_tdSteps < m_tdFull)
+            if (m_tdFull > 1u && m_tdSteps < static_cast<uint8_t>(m_tdFull - 1u))
                 ++m_tdSteps;
             else if (extrasActive) {
                 m_state.step = OverloadStep::ExtrasStepDown;
                 m_state.extrasLevel = -1;
             }
             else
-                m_state.step = OverloadStep::CoreDeferred;
+                return;   // F25/F66: never shed core or switch Temporal Detail off (OD:391, OD:1196)
             break;
         case OverloadStep::ExtrasStepDown:
-            m_state.step = OverloadStep::CoreDeferred;
-            break;
         case OverloadStep::CoreDeferred:
-            m_state.step = OverloadStep::FeatureOff;
-            break;
         case OverloadStep::FeatureOff:
-            return;   // deepest: nothing further (stays visible)
+            return;   // F25/F66: never shed core or switch Temporal Detail off (OD:391, OD:1196)
         }
         ++m_down;
     }

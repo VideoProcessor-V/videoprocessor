@@ -109,6 +109,7 @@ namespace SourceResolutionMonitor
 		bool aheadCodingNeutral = false;
 		double coherenceV = 0.0, coherenceH = 0.0;
 		unsigned long long frames = 0, cuts = 0, discontinuities = 0;
+		uint64_t analysedSequence = 0; // F35: exact source sequence of the last analysed frame (0 = none/unsequenced)
 		double cutSpan = 0.0;          // seconds between the frames the last cut was found between
 		// h3-latch (source_resolution_cut_fixes): the cuts a switch may use (judged at once; the same as
 		// `cuts` without the cut fixes) and the span of the last; the last confirmed cut's first frame
@@ -597,9 +598,17 @@ namespace SourceResolutionMonitor
 		};
 		// Render thread, after AutoFactors (the same clock; < 0 = the steady clock).
 		Transition AutoTransition(double seconds = -1.0) const;
-		// F-08: while warm-up holds the active factors at fadeFrom, refresh fadeStart so the
-		// mid-shot crossfade does not expire behind the hold and hard-cut on release.
+		// F-08 + F35 (Route 1): while warm-up holds the active factors away from lastFactor,
+		// upgrade any fade=0 cut-armed switch to CrossfadeSeconds() and refresh fadeStart so
+		// release never hard-cuts mid-shot.
 		void DeferTransitionWhileHeld(double activeX, double activeY, double now = -1.0);
+		// F35 (Routes 1, 6, 7, 8): ONE rule where the factor in force changes — unless this
+		// exact frame is a zero-fade event switch (cut/black/discontinuity) that was not held,
+		// crossfade from (previousX, previousY) to (activeX, activeY).
+		void EnsureCrossfadeOnFactorChange(double previousX, double previousY, double activeX, double activeY,
+			double now = -1.0, uint64_t renderSequence = 0);
+		// S5 (F96): explicitly start a crossfade (e.g. turning rebase_kernel_match off while re-based).
+		void StartCrossfade(double fromX, double fromY, double toX, double toY, double now = -1.0);
 		void SetEngageTiming(double maxWaitSeconds, double crossfadeSeconds, double releaseFadeSeconds)
 		{
 			engageMaxWait = (std::max)(0.0, maxWaitSeconds);
@@ -1068,6 +1077,15 @@ namespace SourceResolutionMonitor
 		};
 		std::deque<U7AheadEntry> u7AheadHistory;   // guarded by `frameJudgeMutex` (MED-3: consecutive U7 verdicts for LookAheadEvidence)
 		mutable std::mutex frameJudgeMutex;
+		struct U7CausalEntry
+		{
+			uint64_t seq = 0;
+			bool cut = false;
+			bool fadeBoundaryCompleted = false;
+		};
+		std::deque<U7CausalEntry> u7CausalHistory; // F40: worker-owned causal U7 history (seq <= j.sequence) for frame-bound tracker evidence
+		void RecordCausalSharedScene(uint64_t seq, bool cut, bool fadeBoundaryCompleted);
+		SourceResolution::FrameEvidence CausalSharedEvidence(uint64_t from, uint64_t to, uint64_t maxSeq) const;
 		double blackLevelSeen = 64.0 / 1023.0;  // the source's black (Frame), for the look-ahead
 		uint64_t lastDecisionSequence = 0;   // render thread: the previous AutoFactor call's render sequence in this era (SR-3 window start)
 		bool aheadAwaitTarget = false;   // the event frame was black: analyse the next frame with picture
@@ -1135,6 +1153,7 @@ namespace SourceResolutionMonitor
 			latchCeilingGateClear = false;
 		}
 		double fadeFromX = 1.0, fadeFromY = 1.0, lastFactorX = 1.0, lastFactorY = 1.0, fadeStart = 0.0, fadeDuration = 0.0;
+		uint64_t lastEventSwitchSequence = 0; // F35: sequence of an unheld exact-event-frame zero-fade switch (0 = none)
 		uint64_t clockSequence = 0, panSequence = 0;
 		double clockSeconds = 0.0, secondsPerFrame = 0.0, panPixelsPerFrame = 0.0;
 		double disengageSince = 0.0;

@@ -281,6 +281,8 @@ namespace GrainSplit
 			pl_tex lastCleanD = nullptr;
 			pl_tex lastGrainD = nullptr;
 			pl_tex lastKeff = nullptr;
+			int lastPixelW = 0;
+			int lastPixelH = 0;
 			std::atomic<uint64_t> hostFills{ 0 };
 			std::atomic<bool> hostTemporalActive{ false };
 
@@ -293,6 +295,15 @@ namespace GrainSplit
 			std::string repeatStatusLine;
 			std::string repeatDiagLine;
 			std::string lastTemporalError;
+
+			void ClearLastPixelCacheLocked()
+			{
+				lastCleanD = nullptr;
+				lastGrainD = nullptr;
+				lastKeff = nullptr;
+				lastPixelW = 0;
+				lastPixelH = 0;
+			}
 
 			void SetConfig(const TemporalRuntimeConfig& cfg)
 			{
@@ -309,9 +320,7 @@ namespace GrainSplit
 					lastComputedReset = GrainLevel::Reset::None;
 					hostTemporalActive.store(false, std::memory_order_release);
 					releaseWorkingPending = (lastDeviceHandle != nullptr);
-					lastCleanD = nullptr;
-					lastGrainD = nullptr;
-					lastKeff = nullptr;
+					ClearLastPixelCacheLocked();
 					activeTier = GrainLevel::ActiveGrainTier::Off;
 					stepdownDecision = FallbackCatalog::Released(GrainLevel::kStepdownFallbackId);
 					queueClampDecision = FallbackCatalog::Released(GrainLevel::kQueueClampFallbackId);
@@ -346,9 +355,7 @@ namespace GrainSplit
 				lastTemporalRan = false;
 				lastComputedReset = GrainLevel::Reset::None;
 				hostTemporalActive.store(false, std::memory_order_release);
-				lastCleanD = nullptr;
-				lastGrainD = nullptr;
-				lastKeff = nullptr;
+				ClearLastPixelCacheLocked();
 			}
 
 			void ForgetDeviceHandles()
@@ -363,9 +370,7 @@ namespace GrainSplit
 				lastComputedReset = GrainLevel::Reset::None;
 				hostTemporalActive.store(false, std::memory_order_release);
 				releaseWorkingPending = false;
-				lastCleanD = nullptr;
-				lastGrainD = nullptr;
-				lastKeff = nullptr;
+				ClearLastPixelCacheLocked();
 				lastTemporalError.clear();
 			}
 
@@ -380,9 +385,7 @@ namespace GrainSplit
 				lastComputedReset = GrainLevel::Reset::None;
 				hostTemporalActive.store(false, std::memory_order_release);
 				releaseWorkingPending = (lastDeviceHandle != nullptr);
-				lastCleanD = nullptr;
-				lastGrainD = nullptr;
-				lastKeff = nullptr;
+				ClearLastPixelCacheLocked();
 				lastTemporalError.clear();
 			}
 
@@ -401,9 +404,7 @@ namespace GrainSplit
 				lastComputedReset = GrainLevel::Reset::None;
 				hostTemporalActive.store(false, std::memory_order_release);
 				releaseWorkingPending = false;
-				lastCleanD = nullptr;
-				lastGrainD = nullptr;
-				lastKeff = nullptr;
+				ClearLastPixelCacheLocked();
 				lastTemporalError.clear();
 			}
 
@@ -428,9 +429,7 @@ namespace GrainSplit
 				lastTemporalRan = false;
 				lastComputedReset = GrainLevel::Reset::None;
 				hostTemporalActive.store(false, std::memory_order_release);
-				lastCleanD = nullptr;
-				lastGrainD = nullptr;
-				lastKeff = nullptr;
+				ClearLastPixelCacheLocked();
 				activeTier = GrainLevel::ActiveGrainTier::Off;
 				stepdownDecision = FallbackCatalog::Released(GrainLevel::kStepdownFallbackId);
 				queueClampDecision = FallbackCatalog::Released(GrainLevel::kQueueClampFallbackId);
@@ -524,6 +523,15 @@ namespace GrainSplit
 				if (out.empty())
 					out.push_back(defaultRuntime_);
 				return out;
+			}
+
+			void ClearLastPixelCacheLocked()
+			{
+				lastCleanD = nullptr;
+				lastGrainD = nullptr;
+				lastKeff = nullptr;
+				lastPixelW = 0;
+				lastPixelH = 0;
 			}
 
 			void SetConfig(const TemporalRuntimeConfig& cfg)
@@ -1002,8 +1010,15 @@ if (gv_li == 0u)
 				// E3a: the owner splits exactly the key's rect (no crop = full plane); a full rect is the plain key (IsFull).
 				const Gpu::ActiveRect rect{ ax0, ay0, ax1, ay1 };
 				// The P10 split of the active rect at ScaleForHeight(h) (hits LaneSlot directly only when uncropped).
+				// F34 Review Point 1 (no self-feeding) + HIGH #2 (compute-once): temporal grain separation ALWAYS reads
+				// kSplitLawSingle with matching range + kPlaneFormClean so VariantOwner::Fill(Multi) & VpDebander hit the same entry.
+				VpSkeleton::VariantKey singleP10Key = Gpu::VariantFor(w, h, p10Scale, depth, rect);
+				singleP10Key.range = (facts->repr.levels == PL_COLOR_LEVELS_FULL || facts->fullRange)
+					? VpSkeleton::kRangeFull : VpSkeleton::kRangeLimited;
+				singleP10Key.planeForm = VpSkeleton::kPlaneFormClean;
+				singleP10Key.splitLaw = VpSkeleton::kSplitLawSingle;
 				const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireForm::Gpu,
-					Gpu::VariantFor(w, h, p10Scale, depth, rect));
+					singleP10Key);
 				if (!split.Ok())
 					return declineFill(std::string("grain split unavailable: ") + VpSkeleton::Token(split.cause));
 				// The code unit reads the plane's texture format: only the fit test needs it, and a plane without one declines.
@@ -1048,6 +1063,8 @@ if (gv_li == 0u)
 				bool temporalRan = false;
 				bool temporalHandledDst = false;
 				bool isAheadQuery = false;
+				bool multiSplitPublished = false;
+				const char* splitLatchReason = "grain_separation_off";
 				std::shared_ptr<TemporalRuntime> rt = temporalRegistry ? temporalRegistry->FindOrCreateForFill(req.host) : temporal;
 				if (temporalRegistry && req.gpu != nullptr && req.gpu->Gpu() != nullptr)
 					temporalRegistry->NoteOwnerGpu(req.host, req.gpu->Gpu());
@@ -1062,6 +1079,7 @@ if (gv_li == 0u)
 						rt->lastComputedSeq = 0;
 						rt->lastTemporalRan = false;
 						rt->lastComputedReset = GrainLevel::Reset::None;
+						rt->ClearLastPixelCacheLocked();
 						rt->releaseWorkingPending = false;
 					}
 					if (rt->config.mode == GrainLevel::GrainSeparationMode::Off)
@@ -1089,9 +1107,7 @@ if (gv_li == 0u)
 								rt->lastComputedSeq = 0;
 								rt->lastTemporalRan = false;
 								rt->lastComputedReset = GrainLevel::Reset::None;
-								rt->lastCleanD = nullptr;
-								rt->lastGrainD = nullptr;
-								rt->lastKeff = nullptr;
+								rt->ClearLastPixelCacheLocked();
 								rt->repeatGateOffDecision = orig
 									? FallbackCatalog::Released(GrainLevel::kRepeatGateOffFallbackId)
 									: GrainLevel::GrainSepRepeatGateOff(!rt->config.params.repeatGate);
@@ -1141,6 +1157,17 @@ if (gv_li == 0u)
 								{
 									temporalHandledDst = true;
 									temporalRan = rt->lastTemporalRan;
+									// RP-30: serve cached multi-frame pixel split handles on VSync repeat without recomputing.
+									if (rt->lastTemporalRan && rt->lastCleanD != nullptr && rt->lastGrainD != nullptr
+										&& rt->lastPixelW == w && rt->lastPixelH == h)
+									{
+										multiSplitPublished = true;
+										splitLatchReason = "";
+									}
+									else
+									{
+										splitLatchReason = rt->lastTemporalRan ? "no_pixel_outputs" : "single_frame_replay";
+									}
 								}
 								else
 								{
@@ -1199,6 +1226,17 @@ if (gv_li == 0u)
 										rt->lastCleanD = tres.cleanD;
 										rt->lastGrainD = tres.grainD;
 										rt->lastKeff = tres.keff;
+										rt->lastPixelW = (tres.cleanD != nullptr && tres.grainD != nullptr) ? w : 0;
+										rt->lastPixelH = (tres.cleanD != nullptr && tres.grainD != nullptr) ? h : 0;
+										if (tres.usedTemporal && tres.cleanD != nullptr && tres.grainD != nullptr)
+										{
+											multiSplitPublished = true;
+											splitLatchReason = "";
+										}
+										else
+										{
+											splitLatchReason = tres.usedTemporal ? "no_pixel_outputs" : "single_frame_fallback";
+										}
 										rt->lastTemporalError.clear();
 										rt->estimator.SaveLastP10g(*req.gpu, dst, w, h, gs->bw, gs->bh,
 											ax0, ay0, ax1, ay1, depth, stepRes.activeTier);
@@ -1215,9 +1253,8 @@ if (gv_li == 0u)
 										rt->lastComputedSeq = 0;
 										rt->lastTemporalRan = false;
 										rt->lastComputedReset = GrainLevel::Reset::None;
-										rt->lastCleanD = nullptr;
-										rt->lastGrainD = nullptr;
-										rt->lastKeff = nullptr;
+										rt->ClearLastPixelCacheLocked();
+										splitLatchReason = "temporal_compute_failed";
 										rt->lastTemporalError = tres.error.empty() ? std::string("temporal grain separation failed; using single-frame law") : tres.error;
 									}
 								}
@@ -1233,9 +1270,7 @@ if (gv_li == 0u)
 								rt->lastComputedSeq = 0;
 								rt->lastTemporalRan = false;
 								rt->lastComputedReset = GrainLevel::Reset::None;
-								rt->lastCleanD = nullptr;
-								rt->lastGrainD = nullptr;
-								rt->lastKeff = nullptr;
+								rt->ClearLastPixelCacheLocked();
 								rt->lastTemporalError.clear();
 							}
 						}
@@ -1271,6 +1306,13 @@ if (gv_li == 0u)
 				lvlFacts->textureKeepAlive = std::move(out.gpu.keepAlive);
 				out.gpu.textureSet = GrainLevelFactsTag();
 				out.gpu.keepAlive = std::move(lvlFacts);
+				if (!isAheadQuery)
+				{
+					// F34 Review Point 2: latch one immutable splitLaw per frame for all readers of req.seq.
+					memo.LatchFrameSplitForm(req.seq,
+						multiSplitPublished ? VpSkeleton::kSplitLawMulti : VpSkeleton::kSplitLawSingle,
+						multiSplitPublished ? "" : splitLatchReason);
+				}
 				if (rt != nullptr)
 				{
 					rt->hostFills.fetch_add(1, std::memory_order_relaxed);
@@ -1349,7 +1391,48 @@ if (gv_li == 0u)
 		public:
 			static constexpr const char* kQueryId = "vpv.grain_level.v1";
 
-			GrainLevelModule() : counters_(std::make_shared<Counters>()), hostCounters_(std::make_shared<HostCountersRegistry>()), temporalRegistry_(std::make_shared<TemporalHostRegistry>()) {}
+			GrainLevelModule() : counters_(std::make_shared<Counters>()), hostCounters_(std::make_shared<HostCountersRegistry>()), temporalRegistry_(std::make_shared<TemporalHostRegistry>())
+			{
+				Gpu::MultiFrameSplitLookupHook().store(&GrainLevelModule::LookupMultiFrameSplit, std::memory_order_release);
+				Gpu::MultiFrameOfferActiveHook().store(&GrainLevelModule::IsMultiFrameOfferActive, std::memory_order_release);
+			}
+			static Gpu::MultiFrameSplitView LookupMultiFrameSplit(const void* host, uint64_t seq)
+			{
+				Gpu::MultiFrameSplitView view;
+				GrainLevelModule* gm = static_cast<GrainLevelModule*>(
+					Hub::ExtensionHub::Instance().Query(kQueryId));
+				if (!gm)
+					return view;
+				const std::shared_ptr<TemporalRuntime> rt = gm->temporalRegistry_->Find(host);
+				if (!rt)
+					return view;
+				std::lock_guard<std::mutex> g(rt->mutex);
+				if (rt->hasLastComputedSeq && rt->lastComputedSeq == seq && rt->lastTemporalRan
+					&& rt->lastCleanD != nullptr && rt->lastGrainD != nullptr
+					&& rt->lastPixelW > 0 && rt->lastPixelH > 0)
+				{
+					view.cleanD = rt->lastCleanD;
+					view.grainD = rt->lastGrainD;
+					view.keff = rt->lastKeff;
+					view.w = rt->lastPixelW;
+					view.h = rt->lastPixelH;
+					view.valid = true;
+				}
+				return view;
+			}
+			static bool IsMultiFrameOfferActive(const void* host, uint64_t seq)
+			{
+				GrainLevelModule* gm = static_cast<GrainLevelModule*>(
+					Hub::ExtensionHub::Instance().Query(kQueryId));
+				if (!gm)
+					return false;
+				const std::shared_ptr<TemporalRuntime> rt = gm->temporalRegistry_->Find(host);
+				if (!rt)
+					return false;
+				std::lock_guard<std::mutex> g(rt->mutex);
+				return rt->config.mode != GrainLevel::GrainSeparationMode::Off
+					&& rt->hasOffer && rt->offerSeq == seq && rt->offer.wantPixelOutputs;
+			}
 			const char* Name() const override { return "repair.grain_split.grain_level"; }
 			void* Query(const char* id) override
 			{

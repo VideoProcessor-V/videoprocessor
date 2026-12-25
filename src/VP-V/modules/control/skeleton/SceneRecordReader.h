@@ -90,6 +90,19 @@ namespace VpSkeleton
 		bool AcquireCameraPan(uint64_t seq, float& panSpeedPxPerFrame, int& frameWidth);
 		bool AcquireP11BlockMeans(uint64_t seq, int frameW, int frameH, std::vector<float>& outMeanY, std::vector<float>& outMaxY, std::vector<float>& outCoverage, int& gridW, int& gridH, int& blockSize);
 
+		// F172 / B16 / F89: Lib-safe reader for a P4-validated black-bar active picture rectangle
+		// (uses the shared SourceStats::IsValidBarRect guard out-of-line in SceneRecordReader.cpp so
+		// SourceStats.h is never pulled into host/Bill-facing headers).
+		struct ActivePictureRect
+		{
+			bool valid = false;
+			int left = 0;
+			int top = 0;
+			int right = 0;
+			int bottom = 0;
+		};
+		bool AcquireValidatedActivePictureForOwner(const void* owner, uint64_t seq, int rasterW, int rasterH, ActivePictureRect& out);
+
 		// Capture-counter -> renderer sourceSequence alignment (BLOCKER-2): recorded at RendererExtension::Ingress
 		// and cleared on queue flush / renderer teardown so capture-thread readers (e.g. HDR SDR veto) never
 		// pass a raw capture driver counter into a renderer-sequence-keyed U7 store.

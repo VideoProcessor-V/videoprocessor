@@ -93,6 +93,7 @@ namespace DvTrimSelection
 		int l8Unresolved = 0;        // ... of which the target is unknown (skipped)
 		int firstUnresolvedIndex = -1;
 		bool l8CoveredWorse = false; // usable L8 present, but L2's targets cover the display better
+		bool sceneStartedOnLateTableFallback = false; // F59 (B4-CRIT-01): latched per scene so trims never jump mid-scene
 		const char* reason = "";
 	};
 
@@ -133,7 +134,8 @@ namespace DvTrimSelection
 	// The trim for a display peak in nits (the tone-mapping target, > 0): L8, else L2, else none.
 	Selection Select(const VpvDolbyVisionMetadata& dm, double displayPeakNits,
 		DvFidelity::GamutClass displayGamut = DvFidelity::GamutClass::Unknown,
-		const DvFidelity::FrameExtension* ext = nullptr, const DvFidelity::Switches* sw = nullptr);
+		const DvFidelity::FrameExtension* ext = nullptr, const DvFidelity::Switches* sw = nullptr,
+		bool sceneStartedOnLateTableFallback = false);
 
 	// ------------------------------------------------------------------ the pixel
 

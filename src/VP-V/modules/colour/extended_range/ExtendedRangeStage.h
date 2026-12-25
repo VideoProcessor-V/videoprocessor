@@ -48,6 +48,10 @@ namespace ExtendedRangeStage
 		// The slot switch (pipeline_slots_off, Original pathway): off decides exactly as
 		// preserve_extended_range off (no relabel, no hooks): byte-identical to the switch off.
 		bool slotRuns = true;
+		// F53: optional HDR/DV-to-SDR remainder space & float-input facts (default off = legacy behavior).
+		bool hdrToSdr = false;
+		ExtendedRange::HdrRemainderSpace hdrRemainderSpace = ExtendedRange::HdrRemainderSpace::None;
+		bool hdrSourceIsFloat = false;
 	};
 
 	// The ExtendedRange::Settings today's host code builds from the two keys and the peak detection.

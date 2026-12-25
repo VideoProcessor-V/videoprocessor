@@ -97,6 +97,44 @@ namespace CameraLink
 		double CellSourcePxY() const { return cellEnginePx * (enginePxToSourceY > 0.0 ? enginePxToSourceY : enginePxToSource); }
 	};
 
+	// F89: maps a source-pixel active picture rectangle (CameraModel::Rect) onto the AheadCopy NVOF grid
+	// [x0, y0, x1, y1), excluding cells partially inside black bars and requiring >= 50% active grid area.
+	inline bool ComputeAheadActiveRect(const AheadCopy& a, const CameraModel::Rect& pic, int outRect[4])
+	{
+		if (!outRect || a.gridW <= 0 || a.gridH <= 0 || a.engineW <= 0 || a.engineH <= 0 || !(a.enginePxToSource > 0.0))
+			return false;
+		if (!(pic.right > pic.left) || !(pic.bottom > pic.top))
+			return false;
+		const double ey = (a.enginePxToSourceY > 0.0) ? a.enginePxToSourceY : a.enginePxToSource;
+		const double rasterW = static_cast<double>(a.engineW) * a.enginePxToSource;
+		const double rasterH = static_cast<double>(a.engineH) * ey;
+		if (!(rasterW > 0.0) || !(rasterH > 0.0))
+			return false;
+		if (pic.left < -1.0 || pic.top < -1.0 || pic.right > rasterW + 1.0 || pic.bottom > rasterH + 1.0)
+			return false;
+		const double clampedL = (std::max)(0.0, pic.left);
+		const double clampedT = (std::max)(0.0, pic.top);
+		const double clampedR = (std::min)(rasterW, pic.right);
+		const double clampedB = (std::min)(rasterH, pic.bottom);
+		const int gx0 = static_cast<int>(std::ceil(clampedL * static_cast<double>(a.gridW) / rasterW));
+		const int gy0 = static_cast<int>(std::ceil(clampedT * static_cast<double>(a.gridH) / rasterH));
+		const int gx1 = static_cast<int>(std::floor(clampedR * static_cast<double>(a.gridW) / rasterW));
+		const int gy1 = static_cast<int>(std::floor(clampedB * static_cast<double>(a.gridH) / rasterH));
+		if (gx0 < 0 || gy0 < 0 || gx1 > a.gridW || gy1 > a.gridH || gx1 <= gx0 || gy1 <= gy0)
+			return false;
+		if (gx0 == 0 && gy0 == 0 && gx1 == a.gridW && gy1 == a.gridH)
+			return false;
+		const int64_t activeCells = static_cast<int64_t>(gx1 - gx0) * static_cast<int64_t>(gy1 - gy0);
+		const int64_t totalCells = static_cast<int64_t>(a.gridW) * static_cast<int64_t>(a.gridH);
+		if (activeCells * 2 < totalCells)
+			return false;
+		outRect[0] = gx0;
+		outRect[1] = gy0;
+		outRect[2] = gx1;
+		outRect[3] = gy1;
+		return true;
+	}
+
 	// Copies the view at once (the pointers die at the next FlowOf), the engine's cell trust at `trustToleranceEnginePx` included.
 	// Checks the layout; never guesses a missing part (no backward vectors / costs: no engine trust: Incomplete).
 	inline AheadRefusal CopyAhead(const VpMotion::FlowView& v, uint64_t seq, float trustToleranceEnginePx, AheadCopy& out)

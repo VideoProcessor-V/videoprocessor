@@ -1108,6 +1108,12 @@ namespace Vpv
 				st.cardNote = known ? std::string() : why;
 				TierInput tier;
 				tier.framePeriodMs = st.periodMs;
+				// F153: Feed live allocated P10/P10c buffer bytes (`hold.bytes`) into PlanTiers::actual.
+				if (const GrainSplit::Gpu::GrainSplitOwnerModule* gsOwner = static_cast<const GrainSplit::Gpu::GrainSplitOwnerModule*>(
+					Hub::ExtensionHub::Instance().Query(GrainSplit::Gpu::GrainSplitOwnerModule::kQueryId)))
+				{
+					gsOwner->AppendActualBuffers(tier.actual);
+				}
 				// MV7: the VRAM users outside the product catalog. What they hold is already inside the adapter's CurrentUsage, so it is VP's own
 				// usage (re-planned, never counted twice) and each user is in the plan: the lane products are granted what is left.
 				// OVER-GRANT NOTE: a STEPPED user (BasicChroma's output) that the plan sheds still holds its texture until its own module frees it

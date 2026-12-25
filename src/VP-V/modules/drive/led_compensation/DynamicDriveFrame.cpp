@@ -208,9 +208,17 @@ namespace LedDrive
 		frameModule = led;
 		frameBoostExponent = boostExponent;
 		frameUsedL5 = false;
+		// F137 (fix-answers-4.md:21): assumed projector HDR curve is ST 2084 PQ EOTF with
+		// 203-nit BT.2408 diffuse white (DvMath::NitsFromPq). Without a measured projector HDR
+		// curve, hold BOTH the physical projector LED at full light and picture gain at 1.0.
+		const bool hdrOutput = (led != nullptr) &&
+			(target.color.transfer == PL_COLOR_TRC_PQ || target.color.transfer == PL_COLOR_TRC_HLG);
 		frameBlock = led || boostExponent != 1.0 || shadowLift.load(std::memory_order_acquire) > 0.0;
 		if (!frameBlock)
+		{
+			ReleaseFallback("HDR output");
 			return;
+		}
 		// Slot drive.led_compensation off (pipeline_slots_off, Original pathway): no hook state is
 		// built at all (modularity sweep: off = no state change).
 		if (in.compensationSlotRuns && !compensationConfigured)
@@ -228,6 +236,9 @@ namespace LedDrive
 		gain.eotf = compensationEotf.load(std::memory_order_acquire);
 		if (led)
 		{
+			// F137: engage/release physical LED full-light hold BEFORE BeginFrame steps the controller.
+			constexpr bool hasMeasuredProjectorHdrCurve = false;
+			led->SetHdrHold(hdrOutput && !hasMeasuredProjectorHdrCurve);
 			// The look-ahead reads the captured frame: its range as the picture's.
 			led->SetSourceRange(*in.sourceRange == "full" ? 1 : *in.sourceRange == "limited" ? 0 : -1);
 			// Integration 2026-10-17 (owner: measured, not nominal): the source rate the LED
@@ -254,6 +265,12 @@ namespace LedDrive
 			gain = aheadMs > 0.0 && aheadMs < 1000.0 ?
 				led->BeginFrameAhead(in.sourceSequence, aheadMs, sourceRateHz) :
 				led->BeginFrame(in.sourceSequence, sourceRateHz);
+			// F131: after a 10 s idle pause restore, force one neutral non-video redraw at gain = 1.0.
+			if (led->ConsumeIdleRestoreRedrawPending())
+			{
+				gain.active = false;
+				gain.gain = 1.0;
+			}
 			if (led->WantsPredictions())
 			{
 				// The look-ahead's raw-to-output transfer follows this frame's colour mapping;
@@ -325,7 +342,17 @@ namespace LedDrive
 		colour.ledBlock = true;
 		colour.ledCompensation = in.compensationSlotRuns;
 		OutputSegments::CompensationParams& p = colour.compensation;
-		p.gain = gain.active ? gain.gain : 1.0;
+		constexpr bool hasMeasuredProjectorHdrCurve = false;
+		if (hdrOutput && !hasMeasuredProjectorHdrCurve)
+		{
+			Engage("HDR output", "HDR output: holding full light");
+			p.gain = 1.0;
+		}
+		else
+		{
+			ReleaseFallback("HDR output");
+			p.gain = gain.active ? gain.gain : 1.0;
+		}
 		p.knee = gain.knee;
 		p.gainDomain = gain.domain == GainDomain::Linear ? 1.0 : 0.0;
 		p.eotf = gain.eotf;
@@ -529,6 +556,7 @@ namespace LedDrive
 		}
 		ReleaseFallback(kConfigFallbackId);
 		ReleaseFallback(kProfileFallbackId);
+		ReleaseFallback("HDR output");
 		rejectionSeen = 0;
 		profileProblemSeen = 0;
 		for (const std::string& prevId : mergedModuleFallbackIds)

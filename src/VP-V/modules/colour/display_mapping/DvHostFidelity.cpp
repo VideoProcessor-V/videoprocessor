@@ -55,6 +55,21 @@ namespace DvHostFidelity
 		const DvFidelity::Switches& sw = in.switches;
 		const VpvDolbyVisionMetadata* dm = in.dm;
 		const DvFidelity::FrameExtension* ext = in.ext;
+		// CO-36: live DV dynamic metadata sequence mismatch detection (runs on fresh DV frames regardless of experimental switches).
+		if (renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION && dm && dm->valid && in.isFreshFrame)
+		{
+			if (in.hasMetadataSequence)
+			{
+				NoteDynamicMetadataSequence(st, in.sourceSequence, in.metadataSequence);
+			}
+			else if (in.sourceSequence != 0)
+			{
+				const uint64_t inferredMetaSeq = (dm->reusedPreviousDm && st.hasLastMetadataSequence)
+					? st.lastMetadataSequence
+					: in.sourceSequence;
+				NoteDynamicMetadataSequence(st, in.sourceSequence, inferredMetaSeq);
+			}
+		}
 		const bool sceneMin = sw.l3SceneMin && in.dolbyStyleWanted;
 		// R2-FIX-DVFID H1: with every switch off nothing here touches the picture (the base's renderImage).
 		const bool anyWrite = sw.l1Authority || sw.l9Primaries || sw.sceneRefreshReset || sceneMin;
@@ -398,10 +413,43 @@ namespace DvHostFidelity
 		st.lastFrameSceneRefresh = false;
 		st.hasSceneRefreshSequence = false;
 		st.lastSceneRefreshSequence = 0;
+		st.hasLastMetadataSequence = false;
+		st.lastMetadataSequence = 0;
+		st.lastMetadataSeqDelta = 0;
+		st.metadataSeqMismatchCount = 0;
+		st.sceneLatchActive = false;
+		st.sceneStartedOnLateTableFallback = false;
+		st.hasSceneLatchCounter = false;
+		st.lastSceneLatchCounter = 0;
 		st.haveLastReset = false;
 		ResetColorMapSwitch(sw, colorMapParams);
 		if (processingRenderer)
 			pl_renderer_flush_cache(processingRenderer);
+	}
+
+	// F59 (fix-answers-4.md:14 / B4-CRIT-01): latches late-table fallback at scene start and holds it
+	// for the entire scene until the next scene cut/refresh or relatch so trims never jump mid-scene.
+	bool UpdateSceneLateTableFallbackLatch(FrameState& st, bool newScene, bool onLateTableFallback)
+	{
+		if (!st.sceneLatchActive || newScene)
+		{
+			st.sceneLatchActive = true;
+			st.sceneStartedOnLateTableFallback = onLateTableFallback;
+		}
+		return st.sceneStartedOnLateTableFallback;
+	}
+
+	// CO-36: visible +/-1 frame-off dynamic metadata sequence detector.
+	void NoteDynamicMetadataSequence(FrameState& st, uint64_t frameSequence, uint64_t metadataSequence)
+	{
+		const int64_t delta = (metadataSequence >= frameSequence)
+			? static_cast<int64_t>(metadataSequence - frameSequence)
+			: -static_cast<int64_t>(frameSequence - metadataSequence);
+		st.hasLastMetadataSequence = true;
+		st.lastMetadataSequence = metadataSequence;
+		st.lastMetadataSeqDelta = delta;
+		if (delta != 0)
+			++st.metadataSeqMismatchCount;
 	}
 
 	// Review M-3: the switches the temporal hold really holds (they write the picture's metadata or the colour map, which
@@ -420,7 +468,12 @@ namespace DvHostFidelity
 	std::string StatusText(const DvFidelity::Switches& sw, const FrameState& st, const ColorMapSwitchState& cm)
 	{
 		if (!sw.Any())
+		{
+			if (st.metadataSeqMismatchCount > 0)
+				return "DV metadata: metadata seq mismatch " + std::to_string(st.metadataSeqMismatchCount) +
+					" (last delta " + std::to_string(st.lastMetadataSeqDelta) + ")";
 			return std::string();
+		}
 		std::string t = "DV metadata (under test):";
 		const DvFidelity::SwitchKey* keys = DvFidelity::SwitchKeys();
 		bool first = true;
@@ -449,6 +502,9 @@ namespace DvHostFidelity
 			t += "; dv_trims_ictcp_hue inactive (requires dv_tone_mapping: dolby_style)";
 		if (cm.filmStrengthZeroWithRecovery)
 			t += "; film_strength 0: contrast recovery has no effect";
+		if (st.metadataSeqMismatchCount > 0)
+			t += "; metadata seq mismatch " + std::to_string(st.metadataSeqMismatchCount) +
+				" (last delta " + std::to_string(st.lastMetadataSeqDelta) + ")";
 		return t;
 	}
 }

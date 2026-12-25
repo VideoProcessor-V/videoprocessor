@@ -256,6 +256,10 @@ namespace EntranceSegment
 		// Main, B already processed as its own A (audit HIGH 1): the per-picture stages (the extra's
 		// path), never advancing any stage's state.
 		bool perPicture = false;
+		// S5 (F96): CrossfadeFrom kernel override so turning rebase_kernel_match OFF crossfades
+		// directly from the previous kernel at the active factor to polar (-1) without snapping to 1.0.
+		bool hasKernelOverride = false;
+		int kernelOverride = -1;
 	};
 
 	// The S1 stage list for the segment runner's order/contract checks, in the registry's CURRENT

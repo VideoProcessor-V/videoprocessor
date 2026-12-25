@@ -136,6 +136,12 @@ namespace SourceIdentity
 			{
 				return kernelIndex >= 0 ? std::string(Kernel(kernelIndex).name) : std::string("unsure");
 			}
+
+			// SID-32: honest chroma origin status until calibrated ChromaNullTables.generated.h lands (preserves W1 golden LatchClause).
+			inline std::string ChromaOriginStatusText()
+			{
+				return "chroma origin: uncalibrated table pending";
+			}
 		}
 
 		// The Ctrl+I / Config status line.

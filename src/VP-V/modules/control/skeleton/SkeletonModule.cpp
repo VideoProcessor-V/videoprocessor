@@ -446,11 +446,16 @@ namespace Vpv
 							return false;
 						if (v.codeUnit != 8u && v.codeUnit != 10u && v.codeUnit != 12u)
 							return false;
+						if (v.splitLaw != VpSkeleton::kSplitLawSingle || v.planeForm == VpSkeleton::kPlaneFormRaw)
+							return false;   // F34 Point 1: multi-frame splitLaw / raw planeForm never aliases single-frame LaneSlot
 						const int B = RegionEvidence::BlockSizeFor(int(laneDims.height));
 						const double scale = double(B) / 16.0;
 						const VpSkeleton::VariantKey laneKey = GrainSplit::Gpu::VariantFor(
 							int(laneDims.width), int(laneDims.height), scale, int(v.codeUnit));
-						return v == laneKey;
+						VpSkeleton::VariantKey vCheck = v;
+						vCheck.range = VpSkeleton::kRangeUnstamped;
+						vCheck.planeForm = VpSkeleton::kPlaneFormDefault;
+						return vCheck == laneKey;
 					};
 				}
 				// L-CORE: the memo is the renderer's (it outlives this lane); off the render thread the lane's CPU products are read through

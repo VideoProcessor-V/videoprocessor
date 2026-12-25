@@ -625,14 +625,28 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 	if (pipelineSlots.OriginalPathway() || !grainSeparationHost.Active())
 		return;
 	bool confirmedCut = false;
-	(void)VpSkeleton::SceneRecordReader::CutOfForOwner(this, sourceSequence, confirmedCut);
+	bool confirmedFade = false;
+	// IN-49: query the shared U7 scene verdict (cut + fade) so F34 resets history on fade start (Reset::FadeStart / offer.fading).
+	VpSkeleton::SceneRecordReader::SceneVerdict sceneVerdict;
+	if (VpSkeleton::SceneRecordReader::AcquireSceneForOwner(this, sourceSequence, sceneVerdict, nullptr))
+	{
+		confirmedCut = sceneVerdict.cut;
+		confirmedFade = sceneVerdict.fade;
+	}
+	else
+	{
+		(void)VpSkeleton::SceneRecordReader::CutOfForOwner(this, sourceSequence, confirmedCut);
+	}
+	const bool wantPixelOutputs =
+		(vpvSettings.debandVp != "off" && vpvSettings.debandVpGrainGuard && vpvSettings.debandVpGrainSplit) ||
+		(vpvSettings.temporalDetail != "off");
 	const double nowMs = static_cast<double>(GetTickCount64());
 	const int queueAhead = queueAheadCapacity.load(std::memory_order_acquire);
 	const bool lowLatency = EffectiveLowLatency();
 	const int motionEpoch = static_cast<int>(motionValidity.Epoch());
 	const bool engineOn = MotionVectorsRun();
 
-	if (engineOn && !discontinuity && !confirmedCut && sourceSequence >= 2u)
+	if (engineOn && !discontinuity && !confirmedCut && !confirmedFade && sourceSequence >= 2u)
 	{
 		// 1. Primary P2 optical-flow path: native backward (t -> t-1) vectors + per-cell backward trust memo.
 		VpMotion::FlowView flowView;
@@ -697,7 +711,9 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 						motionEpoch,
 						engineOn,
 						true,
-						std::move(plane));
+						std::move(plane),
+						confirmedFade,
+						wantPixelOutputs);
 					return;
 				}
 			}
@@ -731,7 +747,9 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 					vf.bwd,
 					stepPx,
 					scalePx,
-					false);
+					false,
+					confirmedFade,
+					wantPixelOutputs);
 				return;
 			}
 			if (vf.fwd != nullptr)
@@ -752,7 +770,9 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 					vf.fwd,
 					stepPx,
 					scalePx,
-					true);
+					true,
+					confirmedFade,
+					wantPixelOutputs);
 				return;
 			}
 		}
@@ -771,7 +791,12 @@ void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
 		motionEpoch,
 		engineOn,
 		false,
-		nullptr);
+		nullptr,
+		0,
+		1.0f,
+		false,
+		confirmedFade,
+		wantPixelOutputs);
 }
 
 void VpvHostAccess::ImplState::SyncGrainSeparationStatusAndFallbacks()

@@ -50,6 +50,7 @@
 #include <locale>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #pragma comment(lib, "Comctl32.lib")
@@ -2042,8 +2043,6 @@ struct VpvGuiHost::Detail
 				GetTickCount64() + ShutdownDeadline::WorkerQuiesceTimeoutMs,
 				ShutdownDeadline::WorkerQuiesceTimeoutMs);
 			state->activityToast.Shutdown();
-			// S4 (F185): cancel forced-exit watchdog last, after unbounded calibration join.
-			VpvGui::CancelShutdownWatchdog(*state);
 		}
 		else
 		{
@@ -2051,9 +2050,99 @@ struct VpvGuiHost::Detail
 		}
 	}
 
+	// B9: run after Bill's WM_DESTROY handler finishes (and idempotently on WM_NCDESTROY)
+	// so EvaluateDialogModalExit -> WaitForShutdownWorkers -> ShutdownAttachedPlugins
+	// executes live during dialog teardown with zero Bill file edits.
+	static void OnWindowPostDestroy(CVideoProcessorDlg& dlg)
+	{
+		const auto state = VpvGuiInternal::FindState(&dlg);
+		if (!state)
+			return;
+		if (!state->closeWorkersRan.exchange(true, std::memory_order_acq_rel))
+		{
+			VpvGui::ShutdownRendererSources sources;
+			try
+			{
+				sources = BuildShutdownRendererSources(dlg);
+			}
+			catch (...) {}
+
+			auto waitThreadHandleBounded = [](std::thread& t, ULONGLONG deadline) -> bool
+			{
+				if (!t.joinable())
+					return true;
+				HANDLE h = static_cast<HANDLE>(t.native_handle());
+				if (!h)
+					return true;
+				for (;;)
+				{
+					const ULONGLONG now = GetTickCount64();
+					const DWORD remaining = now >= deadline
+						? 0
+						: static_cast<DWORD>(deadline - now);
+					const DWORD waitResult = ::MsgWaitForMultipleObjectsEx(
+						1, &h, remaining, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE);
+					if (waitResult == WAIT_OBJECT_0)
+					{
+						t.join();
+						return true;
+					}
+					if (waitResult != WAIT_OBJECT_0 + 1)
+						return false;
+					MSG message;
+					::PeekMessage(&message, nullptr, WM_NULL, WM_NULL, PM_NOREMOVE);
+				}
+			};
+
+			VpvGui::ShutdownWorkersContext workersCtx;
+			workersCtx.requestRetirementClose = [&dlg]()
+			{
+				dlg.m_rendererRetirementService.RequestClose();
+			};
+			workersCtx.retirementThreadHandle =
+				dlg.m_rendererRetirementService.NativeThreadHandle();
+			// Bill's RendererResetCoordinator keeps m_worker private (no NativeThreadHandle());
+			// Close() signals stop here and ~CVideoProcessorDlg() joins it after capture release.
+			workersCtx.closeResetCoordinator = [&dlg]()
+			{
+				if (dlg.m_rendererResetCoordinator)
+					dlg.m_rendererResetCoordinator->Close();
+			};
+			workersCtx.livenessWatchdogStopEvent = dlg.m_livenessWatchdogStopEvent;
+			workersCtx.waitLivenessWatchdog = [&dlg, waitThreadHandleBounded](ULONGLONG deadline) -> bool
+			{
+				return waitThreadHandleBounded(dlg.m_livenessWatchdogThread, deadline);
+			};
+			workersCtx.unifiedActionCancelEvent = dlg.m_unifiedActionCancelEvent;
+			workersCtx.cancelUnifiedActions = [&dlg]()
+			{
+				dlg.m_unifiedActionCoalescer.CancelAll();
+			};
+			workersCtx.waitUnifiedActions = [&dlg, waitThreadHandleBounded](ULONGLONG deadline) -> bool
+			{
+				bool allDone = true;
+				for (std::thread& worker : dlg.m_unifiedActionWorkers)
+				{
+					if (!waitThreadHandleBounded(worker, deadline))
+						allDone = false;
+				}
+				return allDone;
+			};
+			try
+			{
+				(void)AppBootstrap::EvaluateDialogModalExit(
+					dlg, IDOK, false, workersCtx, sources);
+			}
+			catch (...) {}
+		}
+		// S4 (F185): cancel forced-exit watchdog last, after calibration & worker quiesce.
+		VpvGui::CancelShutdownWatchdog(*state);
+	}
+
 	static void OnWindowNcDestroy(HWND hwnd, CVideoProcessorDlg& dlg)
 	{
 		OnWindowDestroy(hwnd, dlg);
+		OnWindowPostDestroy(dlg);
 		if (const auto state = VpvGuiInternal::FindState(&dlg))
 		{
 			LookaheadSyncStates().erase(state.get());
@@ -2283,8 +2372,12 @@ struct VpvGuiHost::Detail
 			return result;
 		}
 		case WM_DESTROY:
+		{
 			OnWindowDestroy(hwnd, *dlg);
-			break;
+			const LRESULT destroyResult = ::DefSubclassProc(hwnd, message, wParam, lParam);
+			OnWindowPostDestroy(*dlg);
+			return destroyResult;
+		}
 		case WM_NCDESTROY:
 			// COR-05 mandatory safety cleanup: always remove subclass before teardown completes.
 			::RemoveWindowSubclass(hwnd, &Detail::SubclassProc, uIdSubclass);

@@ -228,6 +228,12 @@ namespace GrainSplit
 
 			const std::string& LastError() const { return m_error; }
 
+			// Diagnostic/test accessor returning the exact production GLSL flow sampler snippet (F163 / X-motion X23).
+			static std::string FlowSamplerGlslSnippet(int flowW, int flowH, int flowStepPx, bool bilinear, bool useSsbo = false);
+
+			// F34 Review Point 1 (no self-feeding): validates that curSplit and all neighbour splits use kSplitLawSingle.
+			static bool ValidateSingleFrameInputs(const TemporalInput& in, std::string& errorOut);
+
 		private:
 			struct TimerSet
 			{

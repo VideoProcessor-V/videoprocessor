@@ -14,6 +14,7 @@
 
 #include <ConfigFile.h>
 #include <ConfigurationIdentity.h>
+#include <RendererProfileConfig.h>
 #ifndef VP_CONFIGFILE_STANDALONE
 #include <DebugLog.h>
 #endif
@@ -107,23 +108,15 @@ namespace
 			base == "vpv-validate.cfg";
 	}
 
-	// Keys that Bill's MainConfigSchema validates directly in VideoProcessor.cfg;
-	// never strip them from Bill's in-memory ConfigFile and never classify a file as
-	// "unsplit mixed" solely because of them.
+	// Delegate to Vpv::SidecarConfig::IsBillIncompatibleVpvKey (defined below) so
+	// ExtractUnsplitVpvFromHostConfig, LoadEffective, and SplitMixedConfigText share
+	// one authoritative Bill-compatibility check.
 	bool IsBillIncompatibleVpvKey(
 		const std::string& normSec,
 		const std::string& normKey,
 		const std::string& rawValue)
 	{
-		if ((normSec == "general" || normSec == "command_line") &&
-			normKey == "bounded_invalid_capture_recovery")
-			return false;
-		if (normSec == "decklink" &&
-			(normKey == "rgb_8bit_packing" ||
-			 normKey == "rgb_10bit_packing" ||
-			 normKey == "rgb_12bit_packing"))
-			return false;
-		return Vpv::SidecarConfig::IsVpvOwnedKey(normSec, normKey, rawValue);
+		return Vpv::SidecarConfig::IsBillIncompatibleVpvKey(normSec, normKey, rawValue);
 	}
 
 	struct InMemoryConfigBuildPayload
@@ -1128,6 +1121,56 @@ namespace Vpv
 			return false;
 		}
 
+		bool IsBillIncompatibleVpvKey(const std::string& normalizedSection,
+			const std::string& normalizedKey,
+			const std::string& rawValue)
+		{
+			const std::string normSec = ConfigFile::NormalizeName(normalizedSection);
+			const std::string normKey = ConfigFile::NormalizeName(normalizedKey);
+			if ((normSec == "general" || normSec == "command_line") &&
+				normKey == "bounded_invalid_capture_recovery")
+				return false;
+			if (normSec == "decklink" &&
+				(normKey == "rgb_8bit_packing" ||
+				 normKey == "rgb_10bit_packing" ||
+				 normKey == "rgb_12bit_packing"))
+				return false;
+			std::string group;
+			if (RendererSectionGroup(normSec, group))
+			{
+				const bool allowChromaDither = group.empty() || group == "scaling";
+				// Must-Fix #1 (GRANT-F7B): Bill's RendererProfileConfig accepts every valid
+				// dithering choice (including ordered_lut and all ten error_diffusion_* modes),
+				// so dithering is NEVER Bill-incompatible and must NEVER be stripped.
+				if (allowChromaDither && normKey == "dithering")
+					return false;
+				// Only auto, upscaler, and catmull_rom are rejected by Bill's chroma_upscaler validator.
+				if (allowChromaDither && normKey == "chroma_upscaler")
+				{
+					const std::string normVal = LowerTrimmed(rawValue);
+					return normVal == "auto" || normVal == "upscaler" || normVal == "catmull_rom";
+				}
+				// Never strip any non-when renderer key+value accepted by Bill's own validator
+				// (e.g., subtitle_hold_ms, subtitle_near_bar_px, or any future Bill setting).
+				if (normKey != "when")
+				{
+					std::string billExpected;
+					if (!group.empty() &&
+						RendererProfileConfig::ValidateProfileSetting(group, normKey, rawValue, billExpected))
+					{
+						return false;
+					}
+					if (group.empty() &&
+						(RendererProfileConfig::ValidateBaseSetting(normKey, rawValue) ||
+						 RendererProfileConfig::ValidateCanonicalDisplaySetting(normKey, rawValue)))
+					{
+						return false;
+					}
+				}
+			}
+			return IsVpvOwnedKey(normSec, normKey, rawValue);
+		}
+
 		bool ShouldSkipCopiedBillSharedValue(
 			const std::string& normalizedSection,
 			const std::string& normalizedKey,
@@ -1456,9 +1499,23 @@ namespace Vpv
 
 				const std::string normKey = ConfigFile::NormalizeName(parsed.substr(0, separatorPos));
 				const std::string rawVal = ConfigFile::Trim(parsed.substr(separatorPos + 1));
+				// Must-Fix #1: never strip keys/values accepted by Bill's renderer validators
+				// (e.g. dithering ordered_lut / error_diffusion_* or subtitle_hold_ms) from
+				// outBillText; preserve bounded_invalid_capture_recovery and decklink rgb_*_packing
+				// split semantics for legacy mixed-config migration.
+				const bool keepInBillAsAccepted =
+					(normKey != "when") &&
+					!IsBillIncompatibleVpvKey(currentNormSection, normKey, rawVal) &&
+					!((currentNormSection == "general" || currentNormSection == "command_line") &&
+					  normKey == "bounded_invalid_capture_recovery") &&
+					!(currentNormSection == "decklink" &&
+					  (normKey == "rgb_8bit_packing" ||
+					   normKey == "rgb_10bit_packing" ||
+					   normKey == "rgb_12bit_packing"));
 				const bool toVpv =
-					IsVpvOwnedKey(currentNormSection, normKey, rawVal) ||
-					(normKey == "when" && WhenUsesVpvVariable(rawVal));
+					!keepInBillAsAccepted &&
+					(IsVpvOwnedKey(currentNormSection, normKey, rawVal) ||
+					 (normKey == "when" && WhenUsesVpvVariable(rawVal)));
 				if (toVpv)
 				{
 					hasVpvOwned = true;

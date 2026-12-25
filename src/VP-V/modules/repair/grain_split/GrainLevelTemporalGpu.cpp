@@ -175,12 +175,12 @@ vec3 glt_sample_flow(ivec2 p)
         tSum += wgt[i] * f.z;
     }
     if (wSum > 0.0)
-        return vec3(dSum / wSum, tSum / wSum);
+        return vec3(dSum / wSum, tSum); // F163 (X-motion X23): reduce trust by missing bilinear weight (total weight = 1.0)
     return vec3(0.0, 0.0, 0.0);
 #else
     ivec2 b = ivec2(p.x / GLT_FLOW_STEP, p.y / GLT_FLOW_STEP);
     vec4 f = glt_flow_cell(b);
-    if (!glt_flow_finite(f.xyz))
+    if (!glt_flow_finite(f.xyz) || !(f.z > 0.0))
         return vec3(0.0, 0.0, 0.0);
     return vec3(f.xy, f.z);
 #endif
@@ -2052,6 +2052,32 @@ if (li == 0u)
 			Release(static_cast<pl_gpu>(opaqueGpu));
 		}
 
+		std::string TemporalEstimator::FlowSamplerGlslSnippet(int flowW, int flowH, int flowStepPx, bool bilinear, bool useSsbo)
+		{
+			return FlowSamplerGlsl(flowW, flowH, flowStepPx, bilinear, useSsbo);
+		}
+
+		bool TemporalEstimator::ValidateSingleFrameInputs(const TemporalInput& in, std::string& errorOut)
+		{
+			if (in.curSplit != nullptr && in.curSplit->splitLaw != VpSkeleton::kSplitLawSingle)
+			{
+				errorOut = "grain level temporal: refuses non-single-frame current split (no self-feeding)";
+				return false;
+			}
+			if (in.neighbours != nullptr)
+			{
+				for (size_t ni = 0; ni < in.neighbourCount; ++ni)
+				{
+					if (in.neighbours[ni].split != nullptr && in.neighbours[ni].split->splitLaw != VpSkeleton::kSplitLawSingle)
+					{
+						errorOut = "grain level temporal: refuses non-single-frame neighbour split (no self-feeding)";
+						return false;
+					}
+				}
+			}
+			return true;
+		}
+
 		bool TemporalEstimator::Compute(VpSkeleton::OwnerGpuContext& ctx, const TemporalInput& in, TemporalResult& out)
 		{
 			return Compute(static_cast<pl_gpu>(ctx.Gpu()), static_cast<pl_dispatch>(ctx.Dispatch()), in, out);
@@ -2081,6 +2107,12 @@ if (li == 0u)
 				in.curSplit->bw <= 0 || in.curSplit->bh <= 0)
 			{
 				m_error = "grain level temporal: invalid current Unit-4 grain split (missing texture or Compact splitB)";
+				out.error = m_error;
+				return false;
+			}
+			// F34 Review Point 1 (no self-feeding): temporal grain separation reads ONLY kSplitLawSingle inputs.
+			if (!ValidateSingleFrameInputs(in, m_error))
+			{
 				out.error = m_error;
 				return false;
 			}
