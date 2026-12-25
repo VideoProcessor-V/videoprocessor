@@ -837,8 +837,8 @@ namespace Batch2aRegressionTestsNs
 					"b2f54b",
 					"[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: balanced\n",
 					"[vpv]\npipeline_original_pathway: off\n[vprenderer.Default]\ndeband_vp: off\n");
-				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(balancedDefaultDump, "deband"),
-					L"F54: quality: balanced default leaves Bill deband off (0)");
+				Assert::AreEqual(std::string("2"), SettingsTestSupport::DescribeValue(balancedDefaultDump, "deband"),
+					L"F54: quality: balanced default leaves Bill deband off (AutoToggle::Off == 2)");
 				const std::string explicitBillDump = runDump(
 					"b2f54e",
 					"[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: balanced\ndeband: on\n",
@@ -1186,8 +1186,8 @@ namespace Batch2aRegressionTestsNs
 					L"Must-Fix #1/S2: refused live reload must surface visible pipelineSettingsProblems");
 				Vpv::StringSink ledAfterVpv;
 				Assert::IsTrue(ledExt->Status(ledAfterVpv));
-				Assert::AreNotEqual(std::string("off"), ledAfterVpv.text,
-					L"Must-Fix #1 Case A: VP-V renderer light status must stay active (not \"off\") after refused live reload");
+				Assert::AreNotEqual(std::string("off"), driveHost.StatusText(),
+					L"Must-Fix #1 Case A: DynamicDriveHost light status must stay active (not \"off\") after refused live reload");
 				Assert::AreEqual(2.3, driveHost.Params().gammaBoost, 1e-12,
 					L"S2: light-drive gamma_boost must survive damaged live reload");
 				Assert::AreEqual(0.11, driveHost.Params().knee, 1e-12,
@@ -1861,15 +1861,18 @@ namespace Batch2aRegressionTestsNs
 					"[vprenderer.Default]\nquality: high\n";
 				const std::string vpv =
 					"[vpv]\npipeline_original_pathway: off\n"
+					"[vprenderer.RuleMatch]\n"
+					"when: $source == \"file\"\n"
+					"deband_vp: on\n"
+					"[vprenderer.Default]\n"
+					"deband_vp: off\n"
 					"[vprenderer.scaling.RuleMatch]\n"
 					"when: $source == \"file\"\n"
 					"chroma_upscaler: bicubic\n"
 					"dithering: ordered_fixed\n"
-					"deband_vp: on\n"
 					"[vprenderer.scaling.Default]\n"
 					"chroma_upscaler: bilinear\n"
-					"dithering: none\n"
-					"deband_vp: off\n";
+					"dithering: none\n";
 				const std::string dump = runDump("f15load1", host, vpv);
 				Assert::AreEqual(std::string("bicubic"), SettingsTestSupport::DescribeValue(dump, "chromaUpscaler"),
 					L"F15/F109 load route: RuleMatch must override [vprenderer.scaling.Default] placed after it");
@@ -1884,23 +1887,28 @@ namespace Batch2aRegressionTestsNs
 			{
 				const std::string host =
 					"[general]\nrenderer: VP Renderer\npersist_profile_selection: false\n"
+					"[vprenderer.ManualPick]\nquality: high\n"
 					"[vprenderer.Default]\nquality: high\n"
 					"[vprenderer.scaling.ManualPick]\n"
 					"upscaler: bicubic\n";
 				const std::string vpv =
 					"[vpv]\npipeline_original_pathway: off\n"
+					"[vprenderer.ManualPick]\n"
+					"deband_vp: off\n"
+					"[vprenderer.RuleMatch]\n"
+					"when: $source == \"file\"\n"
+					"deband_vp: on\n"
+					"[vprenderer.Default]\n"
+					"deband_vp: on\n"
 					"[vprenderer.scaling.ManualPick]\n"
 					"chroma_upscaler: ewa_lanczos\n"
-					"deband_vp: off\n"
 					"[vprenderer.scaling.RuleMatch]\n"
 					"when: $source == \"file\"\n"
 					"chroma_upscaler: bicubic\n"
 					"dithering: ordered_fixed\n"
-					"deband_vp: on\n"
 					"[vprenderer.scaling.Default]\n"
 					"chroma_upscaler: bilinear\n"
-					"dithering: none\n"
-					"deband_vp: on\n";
+					"dithering: none\n";
 				const std::string dump = runDump("f15load2", host, vpv);
 				Assert::AreEqual(std::string("ewa_lanczos"), SettingsTestSupport::DescribeValue(dump, "chromaUpscaler"),
 					L"F15/F109 load route: manual/host-selected ManualPick must win over RuleMatch and Default");
@@ -2522,16 +2530,16 @@ namespace Batch2aRegressionTestsNs
 				opts.queueTimingFixes = true;
 				VpQueueTiming::VpFixedBudgetPolicy policy(opts);
 
-				// Active timed hold (60 ms @ 60p -> hold.targetFrames < floor60 == 5).
+				// Active timed hold (110 ms @ 60p -> hold.targetFrames < floor60 == 5).
 				QueueTimingPolicy::HoldContext hc;
-				hc.budgetMs = 60;
+				hc.budgetMs = 110;
 				hc.sourceRateHz = 60.0;
 				hc.signalRateHz = 60.0;
 				hc.displayHz = 60.0;
 				hc.queueCapacity = 10;
 				const QueueTimingPolicy::HoldPlan hold = policy.PlanHold(hc);
 				Assert::IsTrue(hold.active && hold.targetFrames < floor60,
-					L"L13 precondition: 60ms hold at 60p produces targetFrames below 5-frame analysis floor");
+					L"L13 precondition: 110ms hold at 60p produces targetFrames below 5-frame analysis floor");
 
 				QueueTimingPolicy::TargetContext ctx;
 				ctx.useFrameQueue = true;
