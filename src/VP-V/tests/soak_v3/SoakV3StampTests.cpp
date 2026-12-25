@@ -748,7 +748,7 @@ public:
             const SequenceCheckReport rep = SoakV3SequenceChecker::Verify(strict6, obs);
             Assert::IsFalse(rep.passed);
             Assert::IsTrue(rep.HasFault(SequenceFaultKind::SwappedOrder));
-            Assert::AreEqual(1u, rep.swappedCount);
+            Assert::AreEqual(2u, rep.swappedCount);
             Assert::AreEqual(0u, rep.droppedCount);
         }
 

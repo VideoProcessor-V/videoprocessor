@@ -880,8 +880,8 @@ public:
     // (matching AnalysisLumaSource::ReadR12BPixel) — never a self-mirroring reader!
     TEST_METHOD(R12BMatchesDeckLinkFixedBytes) {
         SceneConfig cfg{};
-        cfg.width = 192; // divisible by 8 (24 groups/row) and by 6/7 bands cleanly
-        cfg.height = 72;
+        cfg.width = 192; // divisible by 8 (24 groups/row) and exact 16:9 with height=108 (no pillarbox)
+        cfg.height = 108;
         cfg.format = PixelFormat::R12B;
         cfg.range = SignalRange::Full;
         cfg.primitive = ScenePrimitive::TestPatchesBtbWtwColor;
@@ -890,11 +890,11 @@ public:
         const GeneratedFrame f = SoakV3SceneGenerator(cfg).GenerateFrame(0);
         Assert::IsFalse(f.hasInvalidFloat);
 
-        // Band 3 (y = 54..71): 6 equal-width primary bars of 32 px each (4 R12 groups per bar):
+        // Band 3 (y = 81..107): 6 equal-width primary bars of 32 px each (4 R12 groups per bar):
         //   Bar 0 (x=0..31):   Pure Red   (R=0xFFF, G=0x000, B=0x000)
         //   Bar 1 (x=32..63):  Pure Green (R=0x000, G=0xFFF, B=0x000)
         //   Bar 2 (x=64..95):  Pure Blue  (R=0x000, G=0x000, B=0xFFF)
-        const uint8_t* band3Row = f.data.data() + static_cast<size_t>(60u) * f.strideBytes;
+        const uint8_t* band3Row = f.data.data() + static_cast<size_t>(90u) * f.strideBytes;
 
         // Pure Red 8-px group (group 0, bytes 0..7):
         //   Word 0 LE = {0xFF, 0x0F, 0x00, 0x00} -> R12B BE word 0 = {0x00, 0x00, 0x0F, 0xFF}
@@ -930,10 +930,10 @@ public:
                              static_cast<uint32_t>(blueGroup[i]));
         }
 
-        // Asymmetric non-palindromic code check — Band 2 (y = 40), Bar 1 (Yellow: R=0.75, G=0.75, B=0.0 -> 0xBFF):
+        // Asymmetric non-palindromic code check — Band 2 (y = 60), Bar 1 (Yellow: R=0.75, G=0.75, B=0.0 -> 0xBFF):
         // x=32..39 lies strictly inside Bar 1 (bar span for 7 bars on 192 px is 27.4..54.8 px).
         //   Word 0 LE = {0xFF, 0xFB, 0xBF, 0x00} -> R12B BE word 0 = {0x00, 0xBF, 0xFB, 0xFF}
-        const uint8_t* yellowGroup = f.data.data() + static_cast<size_t>(40u) * f.strideBytes + 4u * 36u;
+        const uint8_t* yellowGroup = f.data.data() + static_cast<size_t>(60u) * f.strideBytes + 4u * 36u;
         const uint8_t expectedYellow4[4] = { 0x00u, 0xBFu, 0xFBu, 0xFFu };
         for (size_t i = 0; i < 4u; ++i) {
             Assert::AreEqual(static_cast<uint32_t>(expectedYellow4[i]),
@@ -941,11 +941,11 @@ public:
         }
 
         // Full 36-byte (9-word) DeckLink R12B vector across 8 DISTINCT pixels:
-        // Band 1 (y = 24), right-half linear ramp x = 128..135 (group 16, byte offset 16 * 36 = 576).
+        // Band 1 (y = 36), right-half linear ramp x = 128..135 (group 16, byte offset 16 * 36 = 576).
         // Exact 12-bit Full-range RGB codes for x = 128..135 (w = 192, u = x / 191, v = (u - 0.5) / 0.5):
         //   {0x572, 0x59C, 0x5C7, 0x5F2, 0x61D, 0x648, 0x673, 0x69E}.
         // Expected 36 bytes independently verified against all 8 cases of AnalysisLumaSource::ReadR12BPixel:
-        const uint8_t* rampGroup = f.data.data() + static_cast<size_t>(24u) * f.strideBytes + 16u * 36u;
+        const uint8_t* rampGroup = f.data.data() + static_cast<size_t>(36u) * f.strideBytes + 16u * 36u;
         const uint8_t expectedRamp36[36] = {
             0x72u, 0x57u, 0x25u, 0x72u, 0xC5u, 0x9Cu, 0x59u, 0xC5u,
             0x5Cu, 0x75u, 0xC7u, 0x59u, 0xF2u, 0x5Fu, 0x25u, 0xC7u,
