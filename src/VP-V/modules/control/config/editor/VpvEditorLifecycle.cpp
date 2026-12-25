@@ -5242,11 +5242,11 @@ void VpvConfigEditorAccess::SelectPage(ConfigEditorWindow& win, const QString& n
 
 void VpvConfigEditorAccess::RefreshPathway(ConfigEditorWindow& win)
 {
-    if (auto* state = VpvEditorInternal::FindState(win))
+    VpvEditorInternal::WindowState* state = VpvEditorInternal::FindState(win);
+    if (state)
     {
         const bool isRemote = win.remoteClient_ != nullptr || (win.document_ && win.document_->remoteSource);
         refreshSidecarCache(win.configPath_, isRemote, *state);
-        state->pathwayRefreshers.refresh();
     }
     for (const ConfigEditorWindow::ProfileListBinding& binding : win.activeProfileLists_)
     {
@@ -5259,6 +5259,10 @@ void VpvConfigEditorAccess::RefreshPathway(ConfigEditorWindow& win)
             binding.list->currentItemChanged(current, current);
         }
     }
+    // Run pathwayRefreshers AFTER Bill's profile-list reload loop so Bill's Scaling section
+    // reload cannot wipe VP-V's CT-02 / F106 greying and pointer tooltips.
+    if (state)
+        state->pathwayRefreshers.refresh();
     Vpv::QueueGreyDetail::SyncBillQueuePolicy(&win);
     const bool vpvOn = !OriginalPathwayOn(win);
     Vpv::RefreshGlobalActionsPlaceholder(&win, vpvOn);
