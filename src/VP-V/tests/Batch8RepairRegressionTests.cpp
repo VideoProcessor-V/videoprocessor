@@ -161,8 +161,15 @@ namespace VideoProcessorTest
 				TexGuard p11Zero(gpu, VpvTestSupport::UploadZeroP11(gpu, W, H));
 				Assert::IsNotNull(p11Zero.tex);
 
-				const VpSkeleton::VariantKey keyScale10 = GrainSplit::Gpu::VariantFor(W, H, 1.0, 10);
-				const VpSkeleton::VariantKey keyScale05 = GrainSplit::Gpu::VariantFor(W, H, 0.5, 10);
+				// Batch 3A (F34/F183): VpDebander stamps range, planeForm, and splitLaw onto the P10 VariantKey.
+				VpSkeleton::VariantKey keyScale10 = GrainSplit::Gpu::VariantFor(W, H, 1.0, 10);
+				keyScale10.range = VpSkeleton::kRangeLimited;
+				keyScale10.planeForm = VpSkeleton::kPlaneFormClean;
+				keyScale10.splitLaw = VpSkeleton::kSplitLawSingle;
+				VpSkeleton::VariantKey keyScale05 = GrainSplit::Gpu::VariantFor(W, H, 0.5, 10);
+				keyScale05.range = VpSkeleton::kRangeLimited;
+				keyScale05.planeForm = VpSkeleton::kPlaneFormClean;
+				keyScale05.splitLaw = VpSkeleton::kSplitLawSingle;
 				Assert::IsTrue(!(keyScale10 == keyScale05),
 					L"F17 negative control precondition: scale=1.0 and old scale=0.5 P10 keys must be distinct");
 
@@ -230,6 +237,8 @@ namespace VideoProcessorTest
 				Assert::IsTrue(mod.Apply(gpu, dispatch, frame, params, outFrame), L"F17: VpDebander::Apply must succeed on 720p YCbCr luma");
 				Assert::AreEqual(1, scale10Hits, L"F17: 720p YCbCr luma deband must request wide low-band scale >= 1.0");
 				Assert::AreEqual(0, scale05Hits, L"F17 negative control: 720p YCbCr luma deband must NOT request narrow 0.5 scale");
+				Assert::IsTrue(VpvTestSupport::PauseReason(mod).empty(),
+					L"F17: VpDebander must serve the 720p frame using the scale=1.0 P10 split without pausing");
 			}
 
 			// ---- Part B (F16): Reverse shadow/highlight JND direction (stronger when V high, gentler when V low) ----

@@ -154,8 +154,8 @@ namespace VideoProcessorTest
 					const bool lowerLettering = (x >= 80 && x < 176 && y >= 102 && y < 116);
 					if (upperLettering || lowerLettering)
 					{
-						const bool stroke = (((x / 4) + (y / 4)) & 1) != 0;
-						return stroke ? static_cast<uint16_t>(54000u) : static_cast<uint16_t>(24000u);
+						// Aperiodic high-contrast still lettering (cannot alias under panDx == +8).
+						return DejudderTexture(x, y, 999u);
 					}
 					return 24000u; // Pure 0D flat plate
 				}
@@ -203,6 +203,18 @@ namespace VideoProcessorTest
 			Assert::IsTrue(surroundTracked >= 5,
 				L"F84 negative control: textured surround must genuinely track the +8 px global pan");
 
+			// Precondition (same frame): still lettering strips above (by=4) and below (by=6) must lock stationary at (0, 0).
+			int letteringStill = 0;
+			for (int bx = 6; bx <= 9; ++bx)
+			{
+				if (std::fabs(parField.vx(bx, 4)) <= 0.5f && std::fabs(parField.vy(bx, 4)) <= 0.5f)
+					++letteringStill;
+				if (std::fabs(parField.vx(bx, 6)) <= 0.5f && std::fabs(parField.vy(bx, 6)) <= 0.5f)
+					++letteringStill;
+			}
+			Assert::IsTrue(letteringStill >= 6,
+				L"F84 precondition: aperiodic still lettering above/below flat plate must lock at (0, 0)");
+
 			// Positive (F84): flat plate blocks right beneath the still lettering (by=5, bx in [6..9]) stay stationary
 			// instead of being forced onto the +8 px global pan.
 			int stillFlatBlocks = 0;
@@ -231,19 +243,21 @@ namespace VideoProcessorTest
 				const int H = 128;
 				auto flatChroma = [](int, int, int) -> uint16_t { return 32768u; };
 
-				// Build a static flat-ish textured surface with independent zero-mean grain in A and B (zero true motion).
-				// Half-pel bilinear sampling reduces uncorrelated grain variance by sqrt(0.75) = 0.8660254;
-				// F85 requires a strict photometric gain beyond that ratio before moving off (0, 0).
+				// Build a static textured surface anchored at integer (0, 0) with independent zero-mean grain
+				// in A and B (zero true motion): integer shifts increase SAD (+23% RMS), while bilinear half-pel
+				// smoothing lowers raw SAD (-13% RMS on uncorrelated grain), creating the real pre-fix F85 hazard.
 				std::mt19937 rngA(8501u);
 				std::mt19937 rngB(8502u);
-				std::uniform_int_distribution<int> grainDist(-1600, 1600);
+				std::uniform_int_distribution<int> grainDist(-2200, 2200);
 				std::vector<uint16_t> lumaA(static_cast<size_t>(W) * H);
 				std::vector<uint16_t> lumaB(static_cast<size_t>(W) * H);
 				for (int y = 0; y < H; ++y)
 				{
 					for (int x = 0; x < W; ++x)
 					{
-						const int base = 30000 + static_cast<int>(2000.0 * std::sin(0.08 * x) * std::cos(0.08 * y));
+						const int base = 30000
+							+ static_cast<int>(3000.0 * std::sin(0.15 * x) * std::cos(0.15 * y))
+							+ static_cast<int>(3000.0 * std::cos(0.11 * x - 0.13 * y));
 						const int va = (std::max)(4096, (std::min)(60000, base + grainDist(rngA)));
 						const int vb = (std::max)(4096, (std::min)(60000, base + grainDist(rngB)));
 						lumaA[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(va);
