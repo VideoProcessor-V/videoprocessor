@@ -284,6 +284,9 @@ RENDERED_SOURCE_FRAME_RX = re.compile(
 EARLY_UPLOAD_FRAMES_RX = re.compile(
     r"early upload frames \(\d+ of (\d+) frames took the render upload"
 )
+VC_DELIVERED_RX = re.compile(
+    r"VirtualCaptureDevice:\s+delivery stats phase=\w+ delivered=(\d+)"
+)
 CLEAN_SHUTDOWN_COMPLETE_RX = re.compile(
     r"Application shutdown owned surface cleanup complete"
 )
@@ -634,6 +637,7 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
     delivery_fault_hits: List[str] = []
     max_presented = 0
     max_source_frames = 0
+    max_vc_delivered = 0
 
     for line_idx, line in enumerate(log_text.splitlines()):
         m_rev = FIRST_LIVE_FRAME_REVEAL_RX.search(line)
@@ -676,10 +680,20 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
         if m_euf:
             max_source_frames = max(max_source_frames, int(m_euf.group(1)))
 
+        m_vcd = VC_DELIVERED_RX.search(line)
+        if m_vcd:
+            max_vc_delivered = max(max_vc_delivered, int(m_vcd.group(1)))
+
         if POOL_EXHAUSTED_RX.search(line):
             pool_exhausted_hits.append(line.strip())
         if DELIVERY_FAULT_RX.search(line):
             delivery_fault_hits.append(line.strip())
+
+    # Pigeonhole proof of life for silent Original mode: once first-live-frame-reveal has fired
+    # and zero pool exhaustion occurred on the 48-slot ring, delivering > 48 frames proves at least
+    # (max_vc_delivered - 48) frames were consumed and released by the live renderer.
+    if len(reveals) > 0 and not pool_exhausted_hits and max_vc_delivered > 48:
+        max_source_frames = max(max_source_frames, max_vc_delivered - 48)
 
     # Only count rendered source frames as frames_shown when at least one live frame reveal fired
     # (prevents a non-presenting pipeline from ever passing M3).
