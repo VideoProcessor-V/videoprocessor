@@ -106,6 +106,7 @@ namespace VideoProcessorTest
 		TEST_METHOD(VpDebanderLumaLowBandFloorAndJndDirectionF17F16)
 		{
 			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP/GPU test device");
 			pl_gpu gpu = fixture.Gpu();
 			Assert::IsNotNull(gpu);
 
@@ -381,14 +382,16 @@ namespace VideoProcessorTest
 		{
 			using namespace FastObjects;
 
-			const int W = 64;
-			const int H = 64;
+			// 320 x 240 half-res (640 x 480 source px): kMaxMinorAxisFrac * picH = 0.03 * 480 = 14.4 source px,
+			// so a compact 3 x 3 half-res (6 x 6 source px) ball cleanly passes Stage A's minor-axis size gate.
+			const int W = 320;
+			const int H = 240;
 			const size_t N = static_cast<size_t>(W) * H;
 
 			// Static background with significant luma grain floor (uniformGrainSigma = 0.02 -> rmsSigmaY >= 0.028)
 			// and artificially zero chroma grain floor (uniformChromaGrainSigma = 0.0 -> baseDiffVarCb ~ twoSigmaQ2).
-			// A small luma seed at (32, 32) triggers blob extraction; inject a tiny sub-luma-noise chroma fluctuation
-			// (dCb = 0.004 << rmsSigmaY). Without F150's localNoiseVarFloor, cbSnr blows up to ~30x; with F150 it stays small and finite.
+			// A small luma seed at (160, 120) triggers blob extraction; inject a tiny sub-luma-noise chroma fluctuation
+			// (dCb = 0.004 << rmsSigmaY). Without F150's localNoiseVarFloor, cbSnr blows up to ~29x; with F150 it stays small and finite.
 			std::vector<float> bgY(N, 0.5f);
 			std::vector<float> curY(N, 0.5f);
 			std::vector<float> bgCb(N, 0.0f);
@@ -398,12 +401,12 @@ namespace VideoProcessorTest
 			std::vector<float> curCbStrong(N, 0.0f);
 			std::vector<float> curCrStrong(N, 0.0f);
 
-			for (int y = 30; y <= 33; ++y)
+			for (int y = 119; y <= 121; ++y)
 			{
-				for (int x = 30; x <= 33; ++x)
+				for (int x = 159; x <= 161; ++x)
 				{
 					const size_t idx = static_cast<size_t>(y) * W + static_cast<size_t>(x);
-					curY[idx] = 0.66f;        // ~5.6 sigma luma seed so the blob enters chroma SNR integration
+					curY[idx] = 0.68f;        // ~6.4 sigma luma seed so the blob enters chroma SNR integration
 					curCbWeak[idx] = 0.004f;  // tiny sub-grain chroma wobble (<< rmsSigmaY ~ 0.028)
 					curCrWeak[idx] = 0.004f;
 					curCbStrong[idx] = 0.25f; // real strong chroma object (>> rmsSigmaY)

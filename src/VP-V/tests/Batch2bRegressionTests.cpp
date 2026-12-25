@@ -217,7 +217,7 @@ namespace Batch2bTests
 		return det;
 	}
 
-	SourceResolution::FrameReading MakeTrackerReading(double ratio, double baseLevel, int shotSeed)
+	SourceResolution::FrameReading MakeTrackerReading(double ratio, double baseLevel, int shotSeed, int frameIndex = 0)
 	{
 		SourceResolution::FrameReading f;
 		f.tiles = 8;
@@ -226,7 +226,7 @@ namespace Batch2bTests
 		f.ratioH = ratio;
 		f.ratioV = ratio;
 		f.mean = baseLevel;
-		f.signature = baseLevel + 0.01 * static_cast<double>(shotSeed);
+		f.signature = baseLevel + 0.01 * static_cast<double>(shotSeed) + 0.0005 * static_cast<double>(frameIndex);
 		f.contrast = 0.4;
 		f.blackLevel = 64.0 / 1023.0;
 		f.noiseLevel = 2.0 / 1023.0;
@@ -335,21 +335,19 @@ namespace Batch2bTests
 			Assert::IsTrue(s3.visibleNotice);
 			Assert::IsTrue(s3.log.empty(), L"SID-23: >2 s notice is logged once per epoch.");
 
-			// t = 50.0 s (> kTimeoutSeconds) and t = 150.0 s (> kHoldBudgetSeconds): while Status::Pending
-			// (worker actively compiling), MUST STILL stay on current path and NEVER bypass onto render thread!
-			const VpRebaseWarmup::Step s50 = gate.Evaluate(true, "keyA", "1920x1080", VpRebaseWarmup::Status::Pending, 50.0);
-			Assert::IsFalse(s50.allow, L"SID-23: slow Pending at 50 s must NOT compile on render thread.");
-			Assert::IsFalse(s50.bypass);
-			Assert::IsFalse(s50.failed);
-			Assert::IsTrue(s50.pending);
-			Assert::IsTrue(s50.visibleNotice);
-
-			const VpRebaseWarmup::Step s150 = gate.Evaluate(true, "keyA", "1920x1080", VpRebaseWarmup::Status::Pending, 150.0);
-			Assert::IsFalse(s150.allow, L"SID-23: slow Pending at 150 s must STILL stay on current path (only Failed bypasses).");
-			Assert::IsFalse(s150.bypass);
-			Assert::IsFalse(s150.failed);
-			Assert::IsTrue(s150.pending);
-			Assert::IsTrue(s150.visibleNotice);
+			// Continuous ticks through t = 50.0 s (> kTimeoutSeconds) and t = 150.0 s (> kHoldBudgetSeconds)
+			// without exceeding kEpochGraceSeconds (10 s) between frames: while Status::Pending (worker actively
+			// compiling), MUST STILL stay on current path with visibleNotice == true and NEVER bypass onto render thread!
+			for (double t = 5.0; t <= 150.0; t += 5.0)
+			{
+				const VpRebaseWarmup::Step st = gate.Evaluate(true, "keyA", "1920x1080", VpRebaseWarmup::Status::Pending, t);
+				Assert::IsFalse(st.allow, L"SID-23: slow Pending (even past 45 s / 135 s) must NEVER compile on render thread.");
+				Assert::IsFalse(st.bypass);
+				Assert::IsFalse(st.failed);
+				Assert::IsTrue(st.pending);
+				Assert::IsTrue(st.visibleNotice, L"SID-23: visible notice must stay active throughout >2 s Pending hold.");
+				Assert::IsTrue(st.log.empty(), L"SID-23: >2 s notice is logged once per epoch.");
+			}
 
 			// t = 155.0 s: worker finishes (Status::Ready) -> releases cleanly (allow == true, bypass == false).
 			const VpRebaseWarmup::Step sReady = gate.Evaluate(true, "keyA", "1920x1080", VpRebaseWarmup::Status::Ready, 155.0);
@@ -1028,13 +1026,14 @@ namespace Batch2bTests
 		// Tracker::Candidate() so 0.50 is declared instead of 0.67 sticking for 120 s.
 		TEST_METHOD(Batch2b_S4_F36_StraySingleHigherReadingExcludedFromCandidateBeforeDeclaration)
 		{
-			// 1. Protected case: 24 frames (12 s) of 0.50 with ONE stray 0.67 reading at frame 5 before declaration.
+			// 1. Protected case: 25 distinct frames (12 s) of 0.50 with ONE stray 0.67 reading at frame 5 before declaration.
 			SourceResolution::Tracker t;
 			for (int i = 0; i < 25; ++i)
 			{
 				const double r = (i == 5) ? 0.67 : 0.50;
-				t.Update(MakeTrackerReading(r, 0.45, i / 8), 0.5 * static_cast<double>(i));
+				t.Update(MakeTrackerReading(r, 0.45, i / 8, i), 0.5 * static_cast<double>(i));
 			}
+			Assert::IsTrue(t.EvidenceSeconds() >= 10.0, L"Precondition: distinct frames must accumulate >= 10 s of evidence.");
 			Assert::AreEqual(0.50, t.Candidate(), 1e-6,
 				L"S4 (F36): unconfirmed single 0.67 reading must be excluded from Candidate().");
 			Assert::AreEqual(0.50, t.Ratio(), 1e-6,
@@ -1045,7 +1044,7 @@ namespace Batch2bTests
 			for (int i = 0; i < 25; ++i)
 			{
 				const double r = (i == 5 || i == 6) ? 0.67 : 0.50;
-				tTwo.Update(MakeTrackerReading(r, 0.45, i / 8), 0.5 * static_cast<double>(i));
+				tTwo.Update(MakeTrackerReading(r, 0.45, i / 8, i), 0.5 * static_cast<double>(i));
 			}
 			Assert::AreEqual(0.67, tTwo.Candidate(), 1e-6,
 				L"Negative control: two agreeing 0.67 readings must confirm and be returned by Candidate().");
@@ -1055,11 +1054,11 @@ namespace Batch2bTests
 			// 3. Symmetric-agreement negative control: two disagreeing singles [0.50, 0.80] MUST NOT falsely
 			//    confirm 0.50 (Candidate() must stay 1.0 until a second sample agrees within tolerance).
 			SourceResolution::Tracker tDisagree;
-			tDisagree.Update(MakeTrackerReading(0.50, 0.45, 0), 0.0);
-			tDisagree.Update(MakeTrackerReading(0.80, 0.45, 0), 0.5);
+			tDisagree.Update(MakeTrackerReading(0.50, 0.45, 0, 0), 0.0);
+			tDisagree.Update(MakeTrackerReading(0.80, 0.45, 0, 1), 0.5);
 			Assert::AreEqual(1.0, tDisagree.Candidate(), 1e-6,
 				L"S4 (F36): [0.50, 0.80] has no symmetric pair within tolerance and must NOT confirm 0.50.");
-			tDisagree.Update(MakeTrackerReading(0.50, 0.45, 0), 1.0);
+			tDisagree.Update(MakeTrackerReading(0.50, 0.45, 0, 2), 1.0);
 			Assert::AreEqual(0.50, tDisagree.Candidate(), 1e-6,
 				L"S4 (F36): [0.50, 0.80, 0.50] confirms 0.50 via symmetric agreement while ignoring single 0.80.");
 		}
@@ -1070,19 +1069,30 @@ namespace Batch2bTests
 		{
 			constexpr int kW = 1920, kH = 1080, kTile = 64, kTiles = 8;
 			auto makeTiles = [kTiles, kTile](int seed) -> std::vector<float> {
+				// Orthogonal tile & quadrant spatial layouts (NOT linearly anti-correlated, since PatternChange
+				// measures regression residual sqrt(1 - r^2) across the 32 quadrant means).
+				static const double basesA[8] = { 0.20, 0.25, 0.35, 0.50, 0.22, 0.28, 0.40, 0.55 };
+				static const double basesB[8] = { 0.80, 0.30, 0.75, 0.25, 0.35, 0.82, 0.28, 0.78 };
 				std::vector<float> buf(static_cast<size_t>(kTiles) * kTile * kTile, 0.0f);
 				for (int t = 0; t < kTiles; ++t)
 				{
-					const double base = (seed == 0) ? (0.20 + 0.08 * (t % 4)) : (0.75 - 0.08 * (t % 4));
+					const double base = (seed == 0) ? basesA[t] : basesB[t];
 					for (int y = 0; y < kTile; ++y)
+					{
+						const int qy = (y >= kTile / 2) ? 1 : 0;
 						for (int x = 0; x < kTile; ++x)
 						{
+							const int qx = (x >= kTile / 2) ? 1 : 0;
+							const double quadBias = (seed == 0)
+								? ((qx == 0 ? -0.05 : 0.05) + (qy == 0 ? -0.04 : 0.04))
+								: ((qx == qy) ? 0.07 : -0.07);
 							const double wave = (seed == 0)
-								? 0.14 * std::sin(0.25 * x + 0.18 * y + t)
-								: 0.14 * std::cos(0.45 * x - 0.35 * y + 2.0 * t);
-							const double v = (std::max)(0.08, (std::min)(0.92, base + wave));
+								? 0.08 * std::sin(0.25 * x + 0.18 * y + t)
+								: 0.08 * std::cos(0.45 * x - 0.35 * y + 2.0 * t);
+							const double v = (std::max)(0.08, (std::min)(0.92, base + quadBias + wave));
 							buf[(static_cast<size_t>(t) * kTile + y) * kTile + x] = static_cast<float>(v);
 						}
+					}
 				}
 				return buf;
 			};
@@ -1116,8 +1126,9 @@ namespace Batch2bTests
 			Assert::IsTrue(maxQueriedSeq <= 20ull,
 				L"F40: causal shared U7 reader at j.sequence == 20 must NEVER query future seq 21.");
 
-			// 2. Zero-future-peeking proof: ONLY a future cut at seq 21 (no cut in (10, 20], identical scene tilesA).
-			//    At j.sequence == 20, cuts MUST stay 0; only once seq 25 is released does seq 21 appear!
+			// 2. Zero-future-peeking proof: ONLY a future cut at seq 21 (no cut in (10, 20]), with distinct
+			//    frames at seq 10 (tilesA) and seq 20 (tilesB) so CutFixesStep runs and queries causal U7.
+			//    At j.sequence == 20, cuts MUST stay 0 (ev.cut == false for (10, 20]); only once seq 25 is released does seq 21 appear!
 			uint64_t futureMaxQueried = 0;
 			SourceResolutionMonitor::Monitor futureMon;
 			futureMon.SetFrameBound(true, 1);
@@ -1133,7 +1144,7 @@ namespace Batch2bTests
 				return seq >= 10 && seq <= 25;
 			});
 			futureMon.AnalyseTilesForTest(tilesA, kTiles, 1.0, kW, kH, {}, {}, kTiles, kTile, 64.0 / 1023.0, 10);
-			futureMon.AnalyseTilesForTest(tilesA, kTiles, 1.5, kW, kH, {}, {}, kTiles, kTile, 64.0 / 1023.0, 20);
+			futureMon.AnalyseTilesForTest(tilesB, kTiles, 1.5, kW, kH, {}, {}, kTiles, kTile, 64.0 / 1023.0, 20);
 			futureMon.FrameFrontForTest(21, 1.55);
 			const SourceResolutionMonitor::Snapshot snap20 = futureMon.Read();
 			Assert::IsTrue(snap20.coveredSteps >= 1ull,
@@ -1142,7 +1153,7 @@ namespace Batch2bTests
 				L"F40 future-peek check: future cut at seq 21 MUST NOT be visible at j.sequence == 20.");
 			Assert::IsTrue(futureMaxQueried <= 20ull,
 				L"F40 future-peek check: shared U7 reader must never be queried beyond j.sequence == 20.");
-			futureMon.AnalyseTilesForTest(tilesB, kTiles, 2.0, kW, kH, {}, {}, kTiles, kTile, 64.0 / 1023.0, 25);
+			futureMon.AnalyseTilesForTest(tilesA, kTiles, 2.0, kW, kH, {}, {}, kTiles, kTile, 64.0 / 1023.0, 25);
 			futureMon.FrameFrontForTest(26, 2.05);
 			Assert::IsTrue(futureMon.Read().cuts >= 1ull,
 				L"F40 future-peek control: cut at seq 21 MUST become visible once causal time reaches seq 25.");

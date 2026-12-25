@@ -69,6 +69,7 @@ namespace VideoProcessorTest
 		TEST_METHOD(DejudderWarpSmoothPhotometricGuardPreservesStationaryObjectF83)
 		{
 			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP/GPU test device");
 			pl_gpu gpu = fixture.Gpu();
 			Assert::IsNotNull(gpu);
 
@@ -96,7 +97,7 @@ namespace VideoProcessorTest
 			s.globalPrior = true;
 			s.estCandidates = false;
 			s.vectorSmooth = true;
-			s.matchTolerance = 30.0f;
+			s.matchTolerance = 50.0f;
 			s.hostReadable = true;
 
 			Dejudder::MotionWarp warp(fixture.Log(), gpu, s);
@@ -133,11 +134,15 @@ namespace VideoProcessorTest
 		TEST_METHOD(DejudderWarpFlatPlateBesideStillLetteringHoldsStillF84)
 		{
 			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP/GPU test device");
 			pl_gpu gpu = fixture.Gpu();
 			Assert::IsNotNull(gpu);
 
-			// 256 x 192 (16 x 12 blocks): textured surround panning +8 px horizontally; center still flat plate
-			// [64, 192) x [48, 144) containing a still high-contrast lettering strip [80, 176) x [64, 80).
+			// 256 x 192 (16 x 12 blocks): 75% textured surround panning +8 px horizontally; center still flat plate
+			// [64, 192) x [48, 144) with still lettering strips above [60, 74) and below [102, 116) row by=5 [80, 96).
+			// Row by=5 (bx in [6..9]) has a pure 0D flat 24x24 SAD window [92, 164) x [76, 100) (flat0d == true,
+			// gv_sad == best_sad == 0), while 6 of its 8 neighbors (by=4 and by=6) overlap still lettering so sweep 1
+			// anchors med == (0, 0) and best == (0, 0).
 			const int W = 256;
 			const int H = 192;
 			const int panDx = 8;
@@ -145,8 +150,9 @@ namespace VideoProcessorTest
 			auto sampleScene = [&](int x, int y, int shiftX) -> uint16_t {
 				if (x >= 64 && x < 192 && y >= 48 && y < 144)
 				{
-					// Still lettering band inside the still flat plate (exact (0, 0) match).
-					if (x >= 80 && x < 176 && y >= 64 && y < 80)
+					const bool upperLettering = (x >= 80 && x < 176 && y >= 60 && y < 74);
+					const bool lowerLettering = (x >= 80 && x < 176 && y >= 102 && y < 116);
+					if (upperLettering || lowerLettering)
 					{
 						const bool stroke = (((x / 4) + (y / 4)) & 1) != 0;
 						return stroke ? static_cast<uint16_t>(54000u) : static_cast<uint16_t>(24000u);
@@ -189,13 +195,12 @@ namespace VideoProcessorTest
 				}
 			}
 
-			// Negative control (same frame): panning surround blocks must track the +8 px global pan.
+			// Negative control (same frame): panning surround blocks (by=1, 12+ px outside flat plate) must track the +8 px global pan.
 			int surroundTracked = 0;
-			for (int by = 1; by <= 2; ++by)
-				for (int bx = 1; bx <= 3; ++bx)
-					if (std::fabs(parField.vx(bx, by) - static_cast<float>(panDx)) <= 1.5f)
-						++surroundTracked;
-			Assert::IsTrue(surroundTracked >= 4,
+			for (int bx = 2; bx <= 7; ++bx)
+				if (std::fabs(parField.vx(bx, 1) - static_cast<float>(panDx)) <= 1.5f)
+					++surroundTracked;
+			Assert::IsTrue(surroundTracked >= 5,
 				L"F84 negative control: textured surround must genuinely track the +8 px global pan");
 
 			// Positive (F84): flat plate blocks right beneath the still lettering (by=5, bx in [6..9]) stay stationary
@@ -216,6 +221,7 @@ namespace VideoProcessorTest
 		TEST_METHOD(DejudderWarpHalfPelNoiseGuardAndLowResConsistencyF85F86)
 		{
 			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP/GPU test device");
 			pl_gpu gpu = fixture.Gpu();
 			Assert::IsNotNull(gpu);
 

@@ -2877,10 +2877,13 @@ namespace Batch2aRegressionTestsNs
 			// 2. Plain Bill file covering EVERY Bill dithering and chroma_upscaler value (specifically
 			//    including ordered_lut and error_diffusion_sierra3) loaded through ConfigFile::Load /
 			//    ExtractUnsplitVpvFromHostConfig in BOTH Original and VP-V pathways stays 100% untouched.
+			//    Use Bill's canonical scaling owner sections + quality: balanced (so Bill's own
+			//    QualityProfileMigration::Apply does not move/rewrite keys before ExtractUnsplitVpvFromHostConfig).
 			std::ostringstream billStream;
 			billStream << "[general]\nrenderer: VideoProcessor Renderer (Alpha)\npersist_profile_selection: false\n";
-			billStream << "[vprenderer.Default]\nquality: high\ndithering: ordered_lut\nchroma_upscaler: ewa_lanczossharp\nsubtitle_hold_ms: 500\nsubtitle_near_bar_px: 20\n";
-			billStream << "[vprenderer.scaling.Default]\ndithering: error_diffusion_sierra3\nchroma_upscaler: bicubic\n";
+			billStream << "[vprenderer.Default]\nquality: balanced\nsubtitle_hold_ms: 500\nsubtitle_near_bar_px: 20\n";
+			billStream << "[vprenderer.scaling.Default]\ndithering: ordered_lut\nchroma_upscaler: ewa_lanczossharp\n";
+			billStream << "[vprenderer.scaling.sierra]\ndithering: error_diffusion_sierra3\nchroma_upscaler: bicubic\n";
 			for (size_t i = 0; i < sizeof(kAllBillDitheringValues) / sizeof(kAllBillDitheringValues[0]); ++i)
 			{
 				billStream << "[vprenderer.scaling.dither_" << i << "]\n"
@@ -2903,10 +2906,10 @@ namespace Batch2aRegressionTestsNs
 					L"S9: pure Bill file must load cleanly");
 
 				std::string val;
-				Assert::IsTrue(loaded.TryGetString("vprenderer.default", "dithering", val) && val == "ordered_lut",
-					L"S9: ordered_lut in [vprenderer.Default] must NEVER be stripped in Original or VP-V");
-				Assert::IsTrue(loaded.TryGetString("vprenderer.scaling.default", "dithering", val) && val == "error_diffusion_sierra3",
-					L"S9: error_diffusion_sierra3 in [vprenderer.scaling.Default] must NEVER be stripped in Original or VP-V");
+				Assert::IsTrue(loaded.TryGetString("vprenderer.scaling.default", "dithering", val) && val == "ordered_lut",
+					L"S9: ordered_lut in [vprenderer.scaling.Default] must NEVER be stripped in Original or VP-V");
+				Assert::IsTrue(loaded.TryGetString("vprenderer.scaling.sierra", "dithering", val) && val == "error_diffusion_sierra3",
+					L"S9: error_diffusion_sierra3 in [vprenderer.scaling.sierra] must NEVER be stripped in Original or VP-V");
 				Assert::IsTrue(loaded.TryGetString("vprenderer.default", "subtitle_hold_ms", val) && val == "500");
 				Assert::IsTrue(loaded.TryGetString("vprenderer.default", "subtitle_near_bar_px", val) && val == "20");
 
@@ -2927,6 +2930,28 @@ namespace Batch2aRegressionTestsNs
 						L"S9: every Bill chroma_upscaler value must remain verbatim after ConfigFile::Load");
 				}
 
+				// Direct ExtractUnsplitVpvFromHostConfig check with legacy [vprenderer.default] dithering
+				// as well as [vprenderer.scaling.*]: proves the VP-V hook itself leaves EVERY legal Bill
+				// value untouched in memory (even before Bill's QualityProfileMigration runs).
+				std::map<std::string, std::map<std::string, std::string>> directSections;
+				std::vector<std::string> directOrder;
+				directOrder.push_back("general");
+				directSections["general"]["renderer"] = "VideoProcessor Renderer (Alpha)";
+				directOrder.push_back("vprenderer.default");
+				directSections["vprenderer.default"]["dithering"] = "ordered_lut";
+				directSections["vprenderer.default"]["chroma_upscaler"] = "ewa_lanczossharp";
+				directSections["vprenderer.default"]["subtitle_hold_ms"] = "500";
+				directSections["vprenderer.default"]["subtitle_near_bar_px"] = "20";
+				directOrder.push_back("vprenderer.scaling.default");
+				directSections["vprenderer.scaling.default"]["dithering"] = "error_diffusion_sierra3";
+				directSections["vprenderer.scaling.default"]["chroma_upscaler"] = "bicubic";
+				const auto snapshotBefore = directSections;
+				const auto orderBefore = directOrder;
+				uint64_t identity = 0x12345678ull;
+				Vpv::SidecarConfig::ExtractUnsplitVpvFromHostConfig(dir.hostPath, identity, directSections, directOrder);
+				Assert::IsTrue(directSections == snapshotBefore && directOrder == orderBefore,
+					L"S9: ExtractUnsplitVpvFromHostConfig must leave pure Bill sections/keys 100% untouched");
+
 				// SplitMixedConfigText must treat the pure Bill file as pure Bill (zero VP-V split).
 				std::string splitBill, splitVpv;
 				Vpv::SidecarConfig::SplitMixedConfigText(plainBillText, splitBill, splitVpv);
@@ -2944,8 +2969,9 @@ namespace Batch2aRegressionTestsNs
 				const std::string mixedText =
 					"[general]\nrenderer: VP Renderer\n"
 					"[vpv]\npipeline_original_pathway: off\n"
-					"[vprenderer.Default]\nquality: high\nchroma_upscaler: catmull_rom\ndithering: error_diffusion_sierra3\n"
-					"[vprenderer.scaling.Default]\nchroma_upscaler: bicubic\ndithering: ordered_lut\n";
+					"[vprenderer.Default]\nquality: balanced\n"
+					"[vprenderer.scaling.Default]\nchroma_upscaler: catmull_rom\ndithering: error_diffusion_sierra3\n"
+					"[vprenderer.scaling.Extra]\nchroma_upscaler: bicubic\ndithering: ordered_lut\n";
 				SettingsTestSupport::ScopedSplitConfigDir dir("b2s9mix", mixedText, std::string());
 				ConfigFile loaded;
 				Assert::IsTrue(loaded.Load(dir.hostPath, ConfigFile::ReadPolicy::Fresh));
@@ -2953,13 +2979,13 @@ namespace Batch2aRegressionTestsNs
 				std::string val;
 				Assert::IsFalse(loaded.HasSection("vpv"),
 					L"S9 negative control: [vpv] section must be stripped from mixed host ConfigFile");
-				Assert::IsFalse(loaded.TryGetString("vprenderer.default", "chroma_upscaler", val),
+				Assert::IsFalse(loaded.TryGetString("vprenderer.scaling.default", "chroma_upscaler", val),
 					L"S9 negative control: Bill-incompatible chroma_upscaler: catmull_rom must be stripped");
-				Assert::IsTrue(loaded.TryGetString("vprenderer.default", "dithering", val) && val == "error_diffusion_sierra3",
+				Assert::IsTrue(loaded.TryGetString("vprenderer.scaling.default", "dithering", val) && val == "error_diffusion_sierra3",
 					L"S9: legal Bill dithering error_diffusion_sierra3 must stay intact even in a mixed host file");
-				Assert::IsTrue(loaded.TryGetString("vprenderer.scaling.default", "dithering", val) && val == "ordered_lut",
+				Assert::IsTrue(loaded.TryGetString("vprenderer.scaling.extra", "dithering", val) && val == "ordered_lut",
 					L"S9: legal Bill dithering ordered_lut must stay intact even in a mixed host file");
-				Assert::IsTrue(loaded.TryGetString("vprenderer.scaling.default", "chroma_upscaler", val) && val == "bicubic",
+				Assert::IsTrue(loaded.TryGetString("vprenderer.scaling.extra", "chroma_upscaler", val) && val == "bicubic",
 					L"S9: legal Bill chroma_upscaler bicubic must stay intact in a mixed host file");
 			}
 		}
@@ -2980,8 +3006,14 @@ namespace Batch2aRegressionTestsNs
 				"[vprenderer.Default]\nquality: high\n"
 				"[vprenderer.RuleMatch]\nquality: high\n",
 				vpvText);
+			ConfigFile rawVpvCfg;
+			Assert::IsTrue(rawVpvCfg.Load(dir.vpvPath, ConfigFile::ReadPolicy::Fresh));
+			// Match production sidecar pipeline: ValidateAndCleanVpvConfigForRuntime drops any
+			// Bill QualityProfileMigration-synthesized [vprenderer.scaling.default] not on disk.
 			ConfigFile vpvCfg;
-			Assert::IsTrue(vpvCfg.Load(dir.vpvPath, ConfigFile::ReadPolicy::Fresh));
+			std::vector<Vpv::Schema::RuntimeConfigIssue> vpvIssues;
+			Assert::IsTrue(Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(rawVpvCfg, vpvCfg, vpvIssues));
+			Assert::IsTrue(vpvIssues.empty());
 
 			Vpv::ProfileRules::RuleVariables vars;
 			vars.ambient = "lit";
@@ -3040,7 +3072,48 @@ namespace Batch2aRegressionTestsNs
 				Assert::AreEqual(std::string("vprenderer.custom"), ConfigFile::NormalizeName(ordered[2].section));
 			}
 
-			// Case 4: verify OnApplyApplicationState reads snapshot.manualSelections into manualSelection.
+			// Case 4: scaling-group default with Bill's prefixed rule name ("scaling.Default") stays in
+			// Tier 1 when automatic (RuleMatch wins), and moves to Tier 3 when manual (manual Default wins).
+			{
+				const std::string scalingVpvText =
+					"[vpv]\npipeline_original_pathway: off\n"
+					"[vprenderer.scaling.RuleMatch]\nwhen: $ambient == \"lit\"\nchroma_upscaler: bicubic\n"
+					"[vprenderer.scaling.Default]\nchroma_upscaler: bilinear\n";
+				SettingsTestSupport::ScopedSplitConfigDir sdir(
+					"b2s8sc",
+					"[general]\nrenderer: VP Renderer\n[vprenderer.Default]\nquality: high\n",
+					scalingVpvText);
+				ConfigFile rawScalingCfg, scalingCfg;
+				Assert::IsTrue(rawScalingCfg.Load(sdir.vpvPath, ConfigFile::ReadPolicy::Fresh));
+				std::vector<Vpv::Schema::RuntimeConfigIssue> scalingIssues;
+				Assert::IsTrue(Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(rawScalingCfg, scalingCfg, scalingIssues));
+
+				const std::vector<Vpv::ProfileRules::SidecarSectionApplyEntry> autoScalingDefault = {
+					{ "vprenderer.scaling.default", "scaling.Default", false, false }
+				};
+				std::string err;
+				const auto orderedAuto = Vpv::ProfileRules::OrderSidecarSectionsForApply(
+					scalingCfg, lookup, autoScalingDefault, true, &err);
+				Assert::IsTrue(err.empty());
+				Assert::AreEqual<size_t>(2u, orderedAuto.size());
+				Assert::AreEqual(std::string("vprenderer.scaling.default"), ConfigFile::NormalizeName(orderedAuto[0].section),
+					L"S8/F15: automatic scaling.Default must stay in Tier 1 before RuleMatch");
+				Assert::AreEqual(std::string("vprenderer.scaling.rulematch"), ConfigFile::NormalizeName(orderedAuto[1].section),
+					L"S8/F15: matching scaling RuleMatch must override automatic scaling.Default");
+
+				const std::vector<Vpv::ProfileRules::SidecarSectionApplyEntry> manualScalingDefault = {
+					{ "vprenderer.scaling.default", "Default", false, true }
+				};
+				const auto orderedManual = Vpv::ProfileRules::OrderSidecarSectionsForApply(
+					scalingCfg, lookup, manualScalingDefault, true, &err);
+				Assert::IsTrue(err.empty());
+				Assert::AreEqual<size_t>(2u, orderedManual.size());
+				Assert::AreEqual(std::string("vprenderer.scaling.rulematch"), ConfigFile::NormalizeName(orderedManual[0].section));
+				Assert::AreEqual(std::string("vprenderer.scaling.default"), ConfigFile::NormalizeName(orderedManual[1].section),
+					L"S8: manually chosen scaling Default must apply LAST and beat matching scaling RuleMatch");
+			}
+
+			// Case 5: verify OnApplyApplicationState reads snapshot.manualSelections into manualSelection.
 			const std::string hostSrc = ReadRepoFile("src\\VP-V\\host\\LvrHostSettingsAndPathway.cpp");
 			Assert::IsTrue(hostSrc.find("snapshot.manualSelections.find(group)") != std::string::npos &&
 				hostSrc.find("hostSelectedSections.push_back({ sec, profileName, false, isManual });") != std::string::npos,

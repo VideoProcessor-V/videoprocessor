@@ -14,6 +14,7 @@
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/queue_timing/LowLatencyScheduler.h>
 #include <VP-V/modules/input/queue_timing/QueueDefaults.h>
+#include <VP-V/modules/input/queue_timing/QueueLatency.h>
 #include <VP-V/modules/input/queue_timing/VpFixedBudgetPolicy.h>
 #include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
@@ -119,13 +120,15 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0, VpQueueTiming::EffectiveBudgetMsForMode(LatencyMode::Standard, 0, false, true));
 			Assert::AreEqual(0, VpQueueTiming::EffectiveBudgetMsForMode(LatencyMode::AvrSafe, 0, false, true));
 			// Verify through VpFixedBudgetPolicy::PlanHoldForMode with HoldContext::hasExplicitBudget.
+			// Use 24 fps on the 60 Hz reference display (DelayBudget::kReferenceRefreshHz, fixedMs = 99.67 ms)
+			// where both Standard (250 ms -> 3 frames) and AvrSafe (200 ms -> 2 frames) are physically feasible.
 			VpQueueTiming::VpFixedBudgetPolicy policy;
 			QueueTimingPolicy::HoldContext ctx;
 			ctx.budgetMs = 0;
 			ctx.hasExplicitBudget = true;
 			ctx.sourceRateHz = 24.0;
 			ctx.signalRateHz = 24.0;
-			ctx.displayHz = 24.0;
+			ctx.displayHz = DelayBudget::kReferenceRefreshHz;
 			ctx.queueCapacity = 16;
 			ctx.presentationFrames = 2;
 			const QueueTimingPolicy::HoldPlan explicitOffStd = policy.PlanHoldForMode(ctx, LatencyMode::Standard);
@@ -142,6 +145,8 @@ namespace VideoProcessorTest
 			const QueueTimingPolicy::HoldPlan unsetAvr = policy.PlanHoldForMode(ctx, LatencyMode::AvrSafe);
 			Assert::IsTrue(unsetStd.active);
 			Assert::IsTrue(unsetAvr.active);
+			Assert::AreEqual(static_cast<double>(Vpv::QueueDefaults::kStandardDelayMs), unsetStd.fixedMs + unsetStd.holdMs, 1e-6);
+			Assert::AreEqual(static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs), unsetAvr.fixedMs + unsetAvr.holdMs, 1e-6);
 			// Original pathway always returns 0 and never activates a timed hold.
 			Assert::AreEqual(0, VpQueueTiming::EffectiveBudgetMsForMode(LatencyMode::Standard, 250, true, true));
 			VpQueueTiming::Options origOpts;
@@ -164,25 +169,49 @@ namespace VideoProcessorTest
 				Assert::IsTrue(effective <= Vpv::QueueDefaults::kAvrSafeDelayMs);
 				Assert::AreEqual(200, effective);
 
-				QueueTimingPolicy::HoldContext ctx;
-				ctx.budgetMs = 250;
-				ctx.hasExplicitBudget = true;
-				ctx.sourceRateHz = fps;
-				ctx.signalRateHz = fps;
-				ctx.displayHz = fps;
-				ctx.queueCapacity = 16;
-				ctx.presentationFrames = 2;
+				// Frame-count floor rounding under the 200 ms AVR ceiling never exceeds 200 ms.
+				const size_t avrFrames = QueueLatency::FramesForBudget(Vpv::QueueDefaults::kAvrSafeDelayMs, fps);
+				Assert::IsTrue(QueueLatency::EffectiveLatencyMs(avrFrames, fps) <=
+					static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs) + 1e-9);
 
-				const QueueTimingPolicy::HoldPlan avrPlan = policy.PlanHoldForMode(ctx, LatencyMode::AvrSafe);
-				Assert::IsTrue(avrPlan.active);
-				Assert::IsTrue(avrPlan.fixedMs + avrPlan.holdMs <= static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs) + 1e-6);
+				// (a) Feasible 60 Hz display: AvrSafe stays active and strictly caps total delay at 200 ms,
+				// whereas Standard mode on the exact same 250 ms HoldContext exceeds 200 ms (250 ms).
+				QueueTimingPolicy::HoldContext ctx60;
+				ctx60.budgetMs = 250;
+				ctx60.hasExplicitBudget = true;
+				ctx60.sourceRateHz = fps;
+				ctx60.signalRateHz = fps;
+				ctx60.displayHz = DelayBudget::kReferenceRefreshHz;
+				ctx60.queueCapacity = 16;
+				ctx60.presentationFrames = 2;
 
-				// Negative control: Standard mode on the exact same 250 ms HoldContext allows > 200 ms.
+				const QueueTimingPolicy::HoldPlan avrPlan60 = policy.PlanHoldForMode(ctx60, LatencyMode::AvrSafe);
+				Assert::IsTrue(avrPlan60.active);
+				Assert::IsTrue(avrPlan60.fixedMs + avrPlan60.holdMs <= static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs) + 1e-6);
+
 				const int stdEffective = VpQueueTiming::EffectiveBudgetMsForMode(LatencyMode::Standard, 250, false, true);
 				Assert::IsTrue(stdEffective > Vpv::QueueDefaults::kAvrSafeDelayMs);
-				const QueueTimingPolicy::HoldPlan stdPlan = policy.PlanHoldForMode(ctx, LatencyMode::Standard);
-				Assert::IsTrue(stdPlan.active);
-				Assert::IsTrue(stdPlan.fixedMs + stdPlan.holdMs > static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs) + 1.0);
+				const QueueTimingPolicy::HoldPlan stdPlan60 = policy.PlanHoldForMode(ctx60, LatencyMode::Standard);
+				Assert::IsTrue(stdPlan60.active);
+				Assert::IsTrue(stdPlan60.fixedMs + stdPlan60.holdMs > static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs) + 1.0);
+
+				// (b) Matched low-refresh displays (displayHz == fps, presentationFrames = 2):
+				// fixedMs = 4 * (1000/fps) + 8 = 174.7 / 168.0 / 141.3 ms, so fixedMs + 2*T > 200 ms.
+				// AvrSafe MUST refuse to exceed the 200 ms ceiling (active == false, holdMs == 0, visible note),
+				// while Standard (250 ms) is feasible at 25/30 Hz matched and exceeds 200 ms (negative control).
+				QueueTimingPolicy::HoldContext ctxMatched = ctx60;
+				ctxMatched.displayHz = fps;
+				const QueueTimingPolicy::HoldPlan avrPlanMatched = policy.PlanHoldForMode(ctxMatched, LatencyMode::AvrSafe);
+				Assert::IsFalse(avrPlanMatched.active);
+				Assert::AreEqual(0.0, avrPlanMatched.holdMs, 1e-9);
+				Assert::IsTrue(avrPlanMatched.fixedMs + avrPlanMatched.holdMs <= static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs) + 1e-6);
+				Assert::IsFalse(avrPlanMatched.note.empty());
+				if (fps >= 25.0)
+				{
+					const QueueTimingPolicy::HoldPlan stdPlanMatched = policy.PlanHoldForMode(ctxMatched, LatencyMode::Standard);
+					Assert::IsTrue(stdPlanMatched.active);
+					Assert::IsTrue(stdPlanMatched.fixedMs + stdPlanMatched.holdMs > static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs) + 1.0);
+				}
 			}
 		}
 

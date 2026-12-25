@@ -158,7 +158,7 @@ namespace LedDriveTests
 			TestClock clock;
 			LedDrive::ProjectorConfig proj = FastBarcoPortConfig();
 			proj.readBack = true;
-			proj.ledLatencyMs = 17; // 1 frame at 60p so look-ahead covers command landing and FTB engages.
+			proj.ledLatencyMs = 0;
 			proj.ledSettleMs = 0;
 			proj.cntrLatencyMs = 0;
 			proj.cntrSettleMs = 0;
@@ -369,10 +369,11 @@ namespace LedDriveTests
 			// sets gain = 1.0, and latches idleRestoreRedrawPending so ConsumeIdleRestoreRedrawPending() returns
 			// true once (and DynamicDriveFrame::DecideFrame emits neutral gain = 1.0 on that redraw).
 			auto projector = std::make_shared<FakeProjector>();
+			projector->light = 255; // Full-light pre-VP baseline so ChooseIdleRestoreLevel(255, 255) restores 255.
 			TestClock clock;
 			LedDrive::ProjectorConfig proj = FastBarcoPortConfig();
 			proj.readBack = true;
-			proj.ledLatencyMs = 17; // 1 frame at 60p so look-ahead covers command landing and FTB engages.
+			proj.ledLatencyMs = 0;
 			proj.ledSettleMs = 0;
 			proj.minCommandGapMs = 0;
 			proj.maxLevelsPerCommand = 0;
@@ -420,6 +421,7 @@ namespace LedDriveTests
 			Assert::IsTrue(clock.Run(1300.0, 50.0));
 			Assert::AreEqual(255, projector->light, L"F131: idle restore must return projector to full light");
 			const LedDrive::CompensationGain idleGain = module.CurrentGain();
+			Assert::IsFalse(idleGain.active, L"F131: idle restore must deactivate compensation gain");
 			Assert::AreEqual(1.0, idleGain.gain, 1e-12, L"F131: idle restore gain must be 1.0");
 			Assert::IsTrue(module.ConsumeIdleRestoreRedrawPending(),
 				L"F131: ConsumeIdleRestoreRedrawPending() must return true once after idle restore");

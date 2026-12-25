@@ -880,11 +880,12 @@ namespace F34MultiFrameGrainTests
 				in.nowMs = 0.0;
 				Assert::AreEqual(3, ladder.Step(in).window.ahead);
 
-				// Switch display 60 Hz -> 24 Hz (1 frame later, 42 ms elapsed): must re-settle immediately to 8+2.
+				// Switch display 60 Hz -> 24 Hz (1 frame later, 42 ms elapsed):
+				// fixed = (2 + 1) * 41.67 + 8 = 133 ms, hold = 117 ms, usable = 117 - 40 = 77 ms -> floor(77 / 41.67) = 1 (8+1).
 				in.displayHz = 24.0;
 				in.signalHz = 0.0;
 				in.nowMs = 42.0;
-				Assert::AreEqual(2, ladder.Step(in).window.ahead,
+				Assert::AreEqual(1, ladder.Step(in).window.ahead,
 					L"displayHz/signalHz format change must immediately re-settle without waiting 2 s");
 
 				// Swapchain depth 2 -> 4 (1 frame later): must immediately re-settle downward to 8+0.
