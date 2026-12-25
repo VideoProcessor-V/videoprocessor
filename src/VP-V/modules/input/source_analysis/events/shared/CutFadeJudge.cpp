@@ -1947,7 +1947,7 @@ uint32_t HistDistance(const SourceStats::Record& a, const SourceStats::Record& b
     return v >= 65535.0 ? 65535u : uint32_t(v);
 }
 
-double ShiftedCorrelation(const Gradients& p, const Gradients& c, int sy, int sx, const ActiveCellRect& rect)
+static double ShiftedCorrelationMasked(const Gradients& p, const Gradients& c, int sy, int sx, const ActiveCellRect& rect)
 {
     struct Sums {
         double sa = 0.0, sb = 0.0, saa = 0.0, sbb = 0.0, sab = 0.0, n = 0.0;
@@ -2000,6 +2000,11 @@ double ShiftedCorrelation(const Gradients& p, const Gradients& c, int sy, int sx
     return d > 1e-12 ? cov / d : 0.0;
 }
 
+double ShiftedCorrelation(const Gradients& p, const Gradients& c, int sy, int sx)
+{
+    return ShiftedCorrelationMasked(p, c, sy, sx, ActiveCellRect{ 0, 0, kGridW, kGridH });
+}
+
 double StructureCorrelation(const Grid& prev, const Grid& cur)
 {
     Gradients p, c;
@@ -2009,7 +2014,7 @@ double StructureCorrelation(const Grid& prev, const Grid& cur)
     double best = -1.0;
     for (int sy = -kShiftRadius; sy <= kShiftRadius; ++sy)
         for (int sx = -kShiftRadius; sx <= kShiftRadius; ++sx) {
-            const double r = ShiftedCorrelation(p, c, sy, sx, rect);
+            const double r = ShiftedCorrelationMasked(p, c, sy, sx, rect);
             if (r > best)
                 best = r;
         }

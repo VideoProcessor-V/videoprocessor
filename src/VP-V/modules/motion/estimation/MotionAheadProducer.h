@@ -92,6 +92,9 @@ namespace MotionAhead
 		// test, a replica) leaves globalSet false and every reader computes the vote itself, as before.
 		bool globalSet = false;
 		bool globalGeneral = true;
+		// F89: optional active picture bounds in NVOF grid cells [x0, y0, x1, y1) excluding letterbox/pillarbox bars.
+		bool hasActiveRect = false;
+		int activeRect[4] = {};
 		// The engine's extras as trust inputs (OpticalFlowTrust.h), worked out on the
 		// worker: the forward cost per de-judder block (blocks of kBlockPx half-size px,
 		// blocksX x blocksY) as a weight in [0, 1], and the engine's own forward/backward

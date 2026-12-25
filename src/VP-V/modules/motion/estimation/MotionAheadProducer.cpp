@@ -184,8 +184,9 @@ namespace MotionAhead
 
 	void FlowGlobals(Flow& flow, bool general)
 	{
-		FlowGlobal(flow.forward, flow.forwardCost, flow.gridW, flow.gridH, flow.global[0], flow.second[0], general);
-		FlowGlobal(flow.backward, flow.backwardCost, flow.gridW, flow.gridH, flow.global[1], flow.second[1], general);
+		const int* rect = flow.hasActiveRect ? flow.activeRect : nullptr;
+		FlowGlobal(flow.forward, flow.forwardCost, flow.gridW, flow.gridH, flow.global[0], flow.second[0], general, rect);
+		FlowGlobal(flow.backward, flow.backwardCost, flow.gridW, flow.gridH, flow.global[1], flow.second[1], general, rect);
 		flow.globalSet = true;
 		flow.globalGeneral = general;
 	}
@@ -773,7 +774,10 @@ namespace MotionAhead
 				general = voteGeneral;
 			}
 			if (flow)
-				FlowGlobal(flow->backward, flow->backwardCost, flow->gridW, flow->gridH, flow->global[1], flow->second[1], general);
+			{
+				const int* rect = flow->hasActiveRect ? flow->activeRect : nullptr;
+				FlowGlobal(flow->backward, flow->backwardCost, flow->gridW, flow->gridH, flow->global[1], flow->second[1], general, rect);
+			}
 			{
 				std::lock_guard<std::mutex> lock(voteMutex);
 				voteFlow = nullptr;
@@ -794,7 +798,8 @@ namespace MotionAhead
 				votePending = true;
 			}
 			voteWorkCv.notify_one();
-			FlowGlobal(flow.forward, flow.forwardCost, flow.gridW, flow.gridH, flow.global[0], flow.second[0], general);
+			const int* rect = flow.hasActiveRect ? flow.activeRect : nullptr;
+			FlowGlobal(flow.forward, flow.forwardCost, flow.gridW, flow.gridH, flow.global[0], flow.second[0], general, rect);
 			std::unique_lock<std::mutex> lock(voteMutex);
 			voteDoneCv.wait(lock, [this] { return !votePending; });
 			flow.globalSet = true;
