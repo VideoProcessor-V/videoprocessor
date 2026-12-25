@@ -4993,6 +4993,19 @@ void VpvConfigEditorAccess::OnBillField(ConfigEditorWindow& win, const QString& 
         }
     }
     ConfigPageHost::OnBillField(sectionPrefix, key, widget, state.formApi);
+    // 2A.10 / CT-02: Bill's profile-list reload rewrites field.widget->setToolTip() right before
+    // calling OnBillField. Preserve any active F106/CT-02 pointer tooltip on Bill's Scaling combos.
+    if (sectionPrefix == QStringLiteral("vprenderer.scaling") &&
+        (key == QStringLiteral("chroma_upscaler") || key == QStringLiteral("dithering")) &&
+        widget->property("vpvF106Grey").toBool())
+    {
+        const QString note = widget->property("vpvF106Note").toString();
+        if (!note.isEmpty() && !widget->toolTip().contains(note))
+        {
+            const QString base = widget->toolTip();
+            widget->setToolTip(base.isEmpty() ? note : base + QStringLiteral("\n\n") + note);
+        }
+    }
 }
 
 QDialog* VpvConfigEditorAccess::OpenVpvDialog(ConfigEditorWindow& win)

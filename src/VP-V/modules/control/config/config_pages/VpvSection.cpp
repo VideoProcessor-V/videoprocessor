@@ -4001,12 +4001,14 @@ namespace Vpv
 					if (active)
 					{
 						billCombo->setProperty("vpvF106Grey", true);
+						billCombo->setProperty("vpvF106Note", note);
 						billCombo->setProperty("derivedSetting", true);
 						billCombo->setEnabled(false);
 					}
 					else if (billCombo->property("vpvF106Grey").toBool())
 					{
 						billCombo->setProperty("vpvF106Grey", false);
+						billCombo->setProperty("vpvF106Note", QString());
 						billCombo->setProperty("derivedSetting", false);
 						billCombo->setEnabled(true);
 					}
