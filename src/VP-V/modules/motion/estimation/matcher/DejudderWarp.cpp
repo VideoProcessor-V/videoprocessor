@@ -403,9 +403,11 @@ if (b.x < blocks.x && b.y < blocks.y) {
             vec2 v = vec2(best) + 0.5 * vec2(dx, dy);
             float s = sad_sub(o, v);
             // F85: bilinear half-sample interpolation lowers uncorrelated grain std by
-            // sqrt((1 + 0.5) / 2) = sqrt(0.75) on cardinal steps and sqrt((1 + 0.25) / 2) = sqrt(0.625)
-            // on diagonal steps; gate against int_sad (no scan-order compounding across candidates).
-            float half_gain = (dx != 0 && dy != 0) ? 0.7905694 : 0.8660254;
+            // rho_c = sqrt(3/4) (cardinal) and rho_d = sqrt(5/8) (diagonal). Over N = 144 samples
+            // (half-normal CV = sqrt(pi/2 - 1), Corr(|U|,|V|) ~ rho^2), a 2.5-SE Bonferroni margin
+            // across 8 half-pel candidates yields rho_c*(1 - 2.5*0.0445) = 0.7696 (cardinal) and
+            // rho_d*(1 - 2.5*0.0545) = 0.6828 (diagonal); gate against int_sad (no compounding).
+            float half_gain = (dx != 0 && dy != 0) ? 0.6828 : 0.7696;
             if (s < int_sad * half_gain && (!moved_half || s < best_sad)) {
                 best_sad = s;
                 fbest = v;
@@ -893,8 +895,8 @@ if (run && lead) {
             if (dx == 0 && dy == 0)
                 continue;
             float s = sub_sads[(dy + 1) * 3 + dx + 1];
-            // F85: mirror SEARCH_BODY_SERIAL bit-identically (cardinal sqrt(0.75), diagonal sqrt(0.625), no compounding).
-            float half_gain = (dx != 0 && dy != 0) ? 0.7905694 : 0.8660254;
+            // F85: mirror SEARCH_BODY_SERIAL bit-identically (2.5-SE Bonferroni below sqrt(3/4) / sqrt(5/8), no compounding).
+            float half_gain = (dx != 0 && dy != 0) ? 0.6828 : 0.7696;
             if (s < int_sad * half_gain && (!moved_half || s < best_sad)) {
                 best_sad = s;
                 fbest = vec2(best) + 0.5 * vec2(dx, dy);
@@ -1038,9 +1040,11 @@ if (b.x < blocks.x && b.y < blocks.y) {
             vec2 v = best + 0.5 * vec2(dx, dy);
             float s = sad_sub(o, v);
             // F85: bilinear half-sample interpolation lowers uncorrelated grain std by
-            // sqrt((1 + 0.5) / 2) = sqrt(0.75) on cardinal steps and sqrt((1 + 0.25) / 2) = sqrt(0.625)
-            // on diagonal steps; gate against int_sad (no scan-order compounding across candidates).
-            float half_gain = (dx != 0 && dy != 0) ? 0.7905694 : 0.8660254;
+            // rho_c = sqrt(3/4) (cardinal) and rho_d = sqrt(5/8) (diagonal). Over N = 144 samples
+            // (half-normal CV = sqrt(pi/2 - 1), Corr(|U|,|V|) ~ rho^2), a 2.5-SE Bonferroni margin
+            // across 8 half-pel candidates yields rho_c*(1 - 2.5*0.0445) = 0.7696 (cardinal) and
+            // rho_d*(1 - 2.5*0.0545) = 0.6828 (diagonal); gate against int_sad (no compounding).
+            float half_gain = (dx != 0 && dy != 0) ? 0.6828 : 0.7696;
             if (s < int_sad * half_gain && (!moved_half || s < best_sad)) {
                 best_sad = s;
                 fbest = v;
@@ -1279,8 +1283,8 @@ if (run && lead) {
         for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0) continue;
             float s = rf_sads[sub * 16 + (dy + 1) * 3 + dx + 1];
-            // F85: mirror REFINE_BODY_SERIAL bit-identically (cardinal sqrt(0.75), diagonal sqrt(0.625), no compounding).
-            float half_gain = (dx != 0 && dy != 0) ? 0.7905694 : 0.8660254;
+            // F85: mirror REFINE_BODY_SERIAL bit-identically (2.5-SE Bonferroni below sqrt(3/4) / sqrt(5/8), no compounding).
+            float half_gain = (dx != 0 && dy != 0) ? 0.6828 : 0.7696;
             if (s < int_sad * half_gain && (!moved_half || s < best_sad)) {
                 best_sad = s;
                 fbest = best + 0.5 * vec2(dx, dy);

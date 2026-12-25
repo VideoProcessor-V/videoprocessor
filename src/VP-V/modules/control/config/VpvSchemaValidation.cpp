@@ -1249,6 +1249,7 @@ namespace Vpv
 			std::map<std::string, std::map<std::string, std::string>> keptSections;
 			std::set<std::string> keptSeen;
 			bool hasSidecarShaderOverride = false;
+			bool droppedSynthetic = false;
 
 			auto addIssue = [&](const std::string& sec, const std::string& key,
 				const std::string& reason, bool isWarningOnly) {
@@ -1733,6 +1734,9 @@ namespace Vpv
 						(sec == "vprenderer" || sec.rfind("vprenderer.", 0) == 0) &&
 						rawDisk.sections.count(sec) == 0)
 					{
+						// Bill's QualityProfileMigration::Apply synthesized a [vprenderer.*]
+						// section that is not present on disk; rebuild cleanedOut without it.
+						droppedSynthetic = true;
 						continue;
 					}
 					const bool allowChromaDither = group.empty() || group == "scaling";
@@ -1777,6 +1781,9 @@ namespace Vpv
 					if (filterSynthetic)
 					{
 						const auto rawSecIt = rawDisk.entries.find(sec);
+						const auto* loadedSec = config.GetSectionValues(sec);
+						if (loadedSec && (rawSecIt == rawDisk.entries.end() || loadedSec->size() != rawSecIt->second.size()))
+							droppedSynthetic = true;
 						if (rawSecIt != rawDisk.entries.end())
 						{
 							for (const auto& rawKv : rawSecIt->second)
@@ -1916,7 +1923,7 @@ namespace Vpv
 			}
 
 			std::string stageErr;
-			if (issuesOut.empty())
+			if (issuesOut.empty() && !droppedSynthetic)
 			{
 				cleanedOut = config;
 			}

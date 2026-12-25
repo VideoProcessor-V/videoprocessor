@@ -1218,12 +1218,16 @@ void VpvHostAccess::OnConvertedPublished(
 // VPV-GATED
 void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 {
+	if (OriginalPathwayOf(r))
+		return;
 	CollectPreviewAheadImpl(r, true);
 }
 
 // VPV-GATED (F34 point 4 arrival walk: skips queuedAheadCounts histogram increment)
 void VpvHostAccess::CollectPreviewAheadForArrival(LibplaceboVideoRenderer& r)
 {
+	if (OriginalPathwayOf(r))
+		return;
 	CollectPreviewAheadImpl(r, false);
 }
 
