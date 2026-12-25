@@ -34,6 +34,7 @@
 #include <vector>
 
 class CVideoProcessorApp;
+class CVideoProcessorDlg;
 
 namespace VpvGui
 {
