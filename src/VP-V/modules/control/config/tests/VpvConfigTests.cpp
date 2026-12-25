@@ -9615,7 +9615,7 @@ namespace
 					require(vf.open(QIODevice::WriteOnly | QIODevice::Truncate), "2A.1 misconfigured fixture: write vpv.cfg");
 					vf.write(
 						"[vprenderer.Everyday]\nintent_content: on\n"
-						"[vprenderer.Films]\nwhen: $content==\"film\"\nintent_content: off\nsource_class: film\n");
+						"[vprenderer.Films]\nwhen: $content==\"film\"\nintent_content: off\nsource_class: measured\n");
 				}
 
 				// Sidecar profile-rules model check (VP-V content-gated rules live in vpv.cfg; Bill's untouched
