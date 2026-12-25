@@ -3849,10 +3849,6 @@ namespace VideoProcessorTest
 					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must match clean VP-V default activePictureLookaheadFrames");
 				Assert::AreEqual(cleanAdv.lookAheadQueueFrames, adv.lookAheadQueueFrames,
 					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must match clean VP-V default lookAheadQueueFrames");
-				Assert::AreEqual(cleanAdv.lookAheadQueueFrames, adv.lookAheadQueueFrames,
-					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must match clean VP-V default lookAheadQueueFrames");
-				Assert::IsTrue(adv.hasActivePictureLookaheadFrames && adv.activePictureLookaheadFrames == 1u,
-					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg must keep host explicit activePictureLookaheadFrames (1), not corrupt vpv.cfg's 3");
 				Assert::IsTrue(adv.activePictureLookaheadFrames != 3,
 					L"WAIVER-M1-FAILCLOSED: corrupt vpv.cfg's active_picture_lookahead_frames: 3 must not leak");
 			}

@@ -9598,24 +9598,35 @@ namespace
 					require(vf.open(QIODevice::WriteOnly | QIODevice::Truncate), "2A.1 misconfigured fixture: write vpv.cfg");
 					vf.write(
 						"[vprenderer.Everyday]\nintent_content: on\n"
-						"[vprenderer.Films]\nwhen: $content==\"film\"\nintent_content: off\n");
+						"[vprenderer.Films]\nwhen: $content==\"film\"\nintent_content: off\nsource_class: film\n");
 				}
 
-				// Sidecar profile-rules model check.
+				// Sidecar profile-rules model check (VP-V content-gated rules live in vpv.cfg; Bill's untouched
+				// RendererProfileConfig::Read rejects $content / intent_content, so VP-V checks vpv.cfg via
+				// ReadDisplayProfiles and collectContentGateWarnings).
 				ConfigFile vpvCfg;
 				require(vpvCfg.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "2A.1: load misconfigured vpv.cfg");
+				{
+					RendererProfileConfig::Model billRejectedModel;
+					std::string billRejectedErr;
+					require(!RendererProfileConfig::Read(vpvCfg, billRejectedModel, billRejectedErr),
+						"2A.1 Bill-purity check: untouched Bill RendererProfileConfig::Read must reject $content / intent_content");
+				}
 				Vpv::ProfileRules::Model rulesModel;
 				std::string rulesErr;
 				require(Vpv::ProfileRules::ReadDisplayProfiles(vpvCfg, rulesModel, rulesErr),
 					("2A.1: ReadDisplayProfiles failed: " + rulesErr).c_str());
-				bool sawRulesWarning = false;
+				bool sawIntentWarning = false;
+				bool sawSourceClassWarning = false;
 				for (size_t i = 0; i < rulesModel.warnings.size(); ++i)
 				{
 					if (rulesModel.warnings[i].find("intent_content is ignored") != std::string::npos)
-						sawRulesWarning = true;
+						sawIntentWarning = true;
+					if (rulesModel.warnings[i].find("source_class is ignored") != std::string::npos)
+						sawSourceClassWarning = true;
 				}
-				require(sawRulesWarning && rulesModel.warnings.size() == 1,
-					"2A.1: ReadDisplayProfiles must emit exactly 1 warning for content-gated [vprenderer.Films] only");
+				require(sawIntentWarning && sawSourceClassWarning && rulesModel.warnings.size() == 2,
+					"2A.1: ReadDisplayProfiles must emit exactly 2 warnings for content-gated [vprenderer.Films] only");
 
 				// Config UI check: collectContentGateWarnings surfaces warning on load and save.
 				ConfigEditorWindow window(path, 0, true);
@@ -9625,8 +9636,9 @@ namespace
 				require(vpvStatus->text().contains(QStringLiteral("Content-gate warning:")) &&
 					vpvStatus->text().contains(QStringLiteral("vprenderer.Films")) &&
 					vpvStatus->text().contains(QStringLiteral("intent_content is ignored")) &&
+					vpvStatus->text().contains(QStringLiteral("source_class is ignored")) &&
 					!vpvStatus->text().contains(QStringLiteral("Everyday")),
-					("2A.1: load must surface content-gate warning for Films only, got: " + S(vpvStatus->text())).c_str());
+					("2A.1: load must surface content-gate warnings for Films only, got: " + S(vpvStatus->text())).c_str());
 
 				auto* deband = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.deband_vp"));
 				const int onIdx = deband->findData(QStringLiteral("on"));
@@ -9638,6 +9650,7 @@ namespace
 					("2A.1: SaveVpvDialog failed: " + S(saveStatus)).c_str());
 				require(saveStatus.contains(QStringLiteral("Warning:")) &&
 					saveStatus.contains(QStringLiteral("intent_content is ignored")) &&
+					saveStatus.contains(QStringLiteral("source_class is ignored")) &&
 					vpvStatus->text().contains(QStringLiteral("intent_content is ignored")) &&
 					vpvStatus->property("statusError").toBool(),
 					("2A.1: save must visibly report content-gate warning, got: " + S(saveStatus)).c_str());
@@ -9805,34 +9818,52 @@ namespace
 				("CT-26: shortcut tooltip must name vpv.cfg [shortcuts] key: " + S(key)).c_str());
 		}
 
-		// Edit room_lights shortcut, save to vpv.cfg (Bill untouched), then reset and save cleanly.
-		auto* roomLightsEdit = control<QLineEdit>(dlg, QStringLiteral("config.shortcuts.room_lights"));
-		auto* roomLightsReset = control<QToolButton>(dlg, QStringLiteral("config.shortcuts.room_lights.reset"));
-		require(!roomLightsReset->isEnabled(), "CT-26: unset room_lights reset button starts disabled");
-		roomLightsEdit->setText(QStringLiteral("Ctrl+Alt+L"));
-		QCoreApplication::processEvents();
-		require(roomLightsReset->isEnabled(), "CT-26: editing room_lights must enable its reset button");
-		saveVpv(dlg);
-		require(FileText(path) == hostBefore,
-			"CT-26: saving VP-V shortcut must leave Bill's VideoProcessor.cfg untouched");
+		// Round-trip edit + save + reset all 5 VP-V shortcuts strictly in vpv.cfg (Bill's VideoProcessor.cfg untouched).
+		const char* const kTestChords[5] = {
+			"Ctrl+Alt+L",
+			"Ctrl+Alt+J",
+			"Ctrl+Alt+K",
+			"Ctrl+Alt+M",
+			"Ctrl+Alt+N"
+		};
+		for (int i = 0; i < 5; ++i)
 		{
-			ConfigFile reloaded;
-			std::string val;
-			require(reloaded.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh) &&
-				reloaded.TryGetString("shortcuts", "room_lights", val) && val == "Ctrl+Alt+L",
-				"CT-26: room_lights shortcut must persist in vpv.cfg [shortcuts]");
-		}
-		roomLightsReset->click();
-		QCoreApplication::processEvents();
-		require(!roomLightsReset->isEnabled() && roomLightsEdit->text().isEmpty(),
-			"CT-26: clicking reset must clear room_lights override");
-		saveVpv(dlg);
-		{
-			ConfigFile reloaded;
-			std::string val;
-			require(reloaded.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh) &&
-				!reloaded.TryGetString("shortcuts", "room_lights", val),
-				"CT-26: resetting room_lights must remove it from vpv.cfg [shortcuts]");
+			const std::string keyStd(kVpvShortcutKeys[i]);
+			const QString key = QString::fromLatin1(kVpvShortcutKeys[i]);
+			const std::string chordStd(kTestChords[i]);
+			const QString chord = QString::fromLatin1(kTestChords[i]);
+			auto* edit = control<QLineEdit>(dlg, QStringLiteral("config.shortcuts.") + key);
+			auto* reset = control<QToolButton>(dlg, QStringLiteral("config.shortcuts.") + key + QStringLiteral(".reset"));
+			require(!reset->isEnabled(),
+				("CT-26: unset shortcut reset button must start disabled: " + keyStd).c_str());
+			edit->setText(chord);
+			QCoreApplication::processEvents();
+			require(reset->isEnabled(),
+				("CT-26: editing shortcut must enable its reset button: " + keyStd).c_str());
+			saveVpv(dlg);
+			require(FileText(path) == hostBefore,
+				("CT-26: saving VP-V shortcut must leave Bill's VideoProcessor.cfg untouched: " + keyStd).c_str());
+			{
+				ConfigFile reloaded;
+				std::string val;
+				require(reloaded.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh) &&
+					reloaded.TryGetString("shortcuts", keyStd, val) && val == chordStd,
+					("CT-26: shortcut must persist in vpv.cfg [shortcuts]: " + keyStd).c_str());
+			}
+			reset->click();
+			QCoreApplication::processEvents();
+			require(!reset->isEnabled() && edit->text().isEmpty(),
+				("CT-26: clicking reset must clear shortcut override: " + keyStd).c_str());
+			saveVpv(dlg);
+			require(FileText(path) == hostBefore,
+				("CT-26: resetting VP-V shortcut must leave Bill's VideoProcessor.cfg untouched: " + keyStd).c_str());
+			{
+				ConfigFile reloaded;
+				std::string val;
+				require(reloaded.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh) &&
+					!reloaded.TryGetString("shortcuts", keyStd, val),
+					("CT-26: resetting shortcut must remove it from vpv.cfg [shortcuts]: " + keyStd).c_str());
+			}
 		}
 		requireVpReads(path);
 	}
@@ -9913,7 +9944,12 @@ namespace
 				for (int i = 0; i < tops.size(); ++i)
 				{
 					QMessageBox* box = qobject_cast<QMessageBox*>(tops[i]);
-					if (!box || !box->isVisible()) continue;
+					if (!box || !box->isVisible() || box->parentWidget() != &dlg) continue;
+					if (box->windowTitle() != QStringLiteral("vpv.cfg changed on disk") ||
+						!box->text().contains(QStringLiteral("vpv.cfg changed outside Config")))
+					{
+						continue;
+					}
 					lockHandle.h = CreateFileW(
 						vpv.toStdWString().c_str(),
 						GENERIC_READ,

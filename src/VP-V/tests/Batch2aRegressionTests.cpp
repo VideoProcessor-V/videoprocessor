@@ -43,6 +43,7 @@
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
 #include <VP-V/modules/input/queue_timing/VpFixedBudgetPolicy.h>
 #include <VP-V/modules/input/signal/ResyncExtension.h>
+#include <VP-V/modules/motion/consumers/DejudderPolicy.h>
 #include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
 #include <VP-V/modules/motion/estimation/LaneAheadPolicy.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
@@ -592,16 +593,35 @@ namespace Batch2aRegressionTestsNs
 				std::string splitBillMixed;
 				std::string splitVpvMixed;
 				Vpv::SidecarConfig::SplitMixedConfigText(mixedBillChoicesText, splitBillMixed, splitVpvMixed);
-				Assert::IsTrue(splitVpvMixed.find("lanczos\n") == std::string::npos ||
-					splitVpvMixed.find("chroma_upscaler: lanczos") == std::string::npos,
-					L"F106: SplitMixedConfigText must omit Bill lanczos");
-				Assert::IsTrue(splitVpvMixed.find("white_noise") == std::string::npos,
-					L"F106: SplitMixedConfigText must omit Bill white_noise");
-				Assert::IsTrue(splitVpvMixed.find("active_picture_lookahead_frames: 2") != std::string::npos,
+				ConfigEditorCore::ConfigDocument splitVpvDoc;
+				splitVpvDoc.LoadBytes(L"vpv.cfg", splitVpvMixed);
+				Assert::AreEqual(std::string(""), splitVpvDoc.Get("vprenderer.scaling.Default", "chroma_upscaler"),
+					L"F106: SplitMixedConfigText must omit Bill lanczos in [vprenderer.scaling.Default]");
+				Assert::AreEqual(std::string(""), splitVpvDoc.Get("vprenderer.scaling.Default", "dithering"),
+					L"F106: SplitMixedConfigText must omit Bill white_noise in [vprenderer.scaling.Default]");
+				Assert::AreEqual(std::string("2"), splitVpvDoc.Get("queue.Normal", "active_picture_lookahead_frames"),
 					L"F106: SplitMixedConfigText must preserve active_picture_lookahead_frames");
-				Assert::IsTrue(splitVpvMixed.find("ewa_lanczos") != std::string::npos &&
-					splitVpvMixed.find("ordered_fixed") != std::string::npos,
-					L"F106: SplitMixedConfigText must preserve non-overridden Bill choices");
+				Assert::AreEqual(std::string("ewa_lanczos"), splitVpvDoc.Get("vprenderer.scaling.Cinema", "chroma_upscaler"),
+					L"F106: SplitMixedConfigText must preserve non-overridden ewa_lanczos");
+				Assert::AreEqual(std::string("ordered_fixed"), splitVpvDoc.Get("vprenderer.scaling.Cinema", "dithering"),
+					L"F106: SplitMixedConfigText must preserve non-overridden ordered_fixed");
+
+				// Also verify '=' key/value syntax skips Bill lanczos & white_noise while preserving ewa_lanczos.
+				const std::string mixedEqText =
+					"[general]\nrenderer = VP Renderer\n"
+					"[vprenderer.scaling.Default]\nchroma_upscaler = lanczos\ndithering = white_noise\n"
+					"[vprenderer.scaling.Cinema]\nchroma_upscaler = ewa_lanczos\n";
+				std::string splitBillEq;
+				std::string splitVpvEq;
+				Vpv::SidecarConfig::SplitMixedConfigText(mixedEqText, splitBillEq, splitVpvEq);
+				ConfigEditorCore::ConfigDocument splitVpvEqDoc;
+				splitVpvEqDoc.LoadBytes(L"vpv.cfg", splitVpvEq);
+				Assert::AreEqual(std::string(""), splitVpvEqDoc.Get("vprenderer.scaling.Default", "chroma_upscaler"),
+					L"F106: SplitMixedConfigText with '=' must omit Bill lanczos");
+				Assert::AreEqual(std::string(""), splitVpvEqDoc.Get("vprenderer.scaling.Default", "dithering"),
+					L"F106: SplitMixedConfigText with '=' must omit Bill white_noise");
+				Assert::AreEqual(std::string("ewa_lanczos"), splitVpvEqDoc.Get("vprenderer.scaling.Cinema", "chroma_upscaler"),
+					L"F106: SplitMixedConfigText with '=' must preserve ewa_lanczos");
 
 				// Negative control: pure Bill config with zero VP-V-owned or shared keys returns false.
 				SettingsTestSupport::ScopedSplitConfigDir emptyBill(
@@ -1210,7 +1230,29 @@ namespace Batch2aRegressionTestsNs
 					"[vpv]\npipeline_original_pathway: off\noutput_segments_merged: on\n"
 					"[vprenderer.Default]\ndeband_vp: on\n";
 				const std::string badValueOnlyVpv =
-					"[vpv]\npipeline_original_pathway: on\noutput_segments_merged: off\ndeband_vp: NOT_A_BOOL\n";
+					"[vpv]\npipeline_original_pathway: on\noutput_segments_merged: off\n"
+					"[vprenderer.Default]\ndeband_vp: NOT_A_BOOL\n";
+
+				// Precondition: prove badValueOnlyVpv fails ValidateAndCleanVpvConfigForRuntime with a genuine
+				// non-warning bad-value error on deband_vp (NOT an unknown-key warning).
+				{
+					SettingsTestSupport::ScopedSplitConfigDir preCfg("b2mf1bvp", billHost, badValueOnlyVpv);
+					ConfigFile rawBad;
+					Assert::IsTrue(rawBad.Load(preCfg.vpvPath, ConfigFile::ReadPolicy::Fresh));
+					Assert::IsTrue(rawBad.GetWarnings().empty(), L"Case C precondition: badValueOnlyVpv must have zero INI syntax warnings");
+					ConfigFile cleanedBad;
+					std::vector<Vpv::Schema::RuntimeConfigIssue> badIssues;
+					Assert::IsFalse(Vpv::SidecarConfig::ValidateAndCleanVpvConfigForRuntime(rawBad, cleanedBad, badIssues),
+						L"Case C precondition: deband_vp: NOT_A_BOOL in [vprenderer.Default] must fail runtime validation");
+					bool sawDebandError = false;
+					for (size_t i = 0; i < badIssues.size(); ++i)
+					{
+						if (!badIssues[i].isWarningOnly && badIssues[i].key == "deband_vp")
+							sawDebandError = true;
+					}
+					Assert::IsTrue(sawDebandError, L"Case C precondition: must report non-warning error on deband_vp");
+				}
+
 				SettingsTestSupport::ScopedSplitConfigDir cfg("b2mf1bv", billHost, initialVpv);
 				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
 				RendGuard rend{ createFn(&callback, 103, nullptr, nullptr, true, 4,
@@ -1238,8 +1280,11 @@ namespace Batch2aRegressionTestsNs
 					L"Must-Fix #1 Case C: bad-value-only live reload must keep previous debandVp=on");
 				Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(afterDump, "outputSegmentsMerged"),
 					L"Must-Fix #1 Case C: bad-value-only live reload must also refuse valid keys in the bad file (outputSegmentsMerged stays 1)");
-				Assert::IsFalse(SettingsTestSupport::DescribeValue(afterDump, "pipelineSettingsProblems").empty(),
+				const std::string afterProblems = SettingsTestSupport::DescribeValue(afterDump, "pipelineSettingsProblems");
+				Assert::IsFalse(afterProblems.empty(),
 					L"Must-Fix #1 Case C: bad-value-only live reload refusal must surface pipelineSettingsProblems");
+				Assert::IsTrue(afterProblems.find("deband_vp") != std::string::npos,
+					L"Must-Fix #1 Case C: pipelineSettingsProblems must identify rejected bad key deband_vp");
 			}
 		}
 
@@ -1807,6 +1852,7 @@ namespace Batch2aRegressionTestsNs
 					"[vpv]\npipeline_original_pathway: off\n"
 					"[vprenderer.scaling.ManualPick]\n"
 					"chroma_upscaler: ewa_lanczos\n"
+					"deband_vp: off\n"
 					"[vprenderer.scaling.RuleMatch]\n"
 					"when: ${hdr_metadata} == false\n"
 					"chroma_upscaler: bicubic\n"
@@ -1815,17 +1861,25 @@ namespace Batch2aRegressionTestsNs
 					"[vprenderer.scaling.Default]\n"
 					"chroma_upscaler: bilinear\n"
 					"dithering: none\n"
-					"deband_vp: off\n";
+					"deband_vp: on\n";
 				const std::string dump = runDump("f15load2", host, vpv);
 				Assert::AreEqual(std::string("ewa_lanczos"), SettingsTestSupport::DescribeValue(dump, "chromaUpscaler"),
 					L"F15/F109 load route: manual/host-selected ManualPick must win over RuleMatch and Default");
+				Assert::AreEqual(std::string("off"), SettingsTestSupport::DescribeValue(dump, "debandVp"),
+					L"F15/F109 load route: manual/host-selected ManualPick deband_vp=off must override RuleMatch and Default");
 				Assert::AreEqual(std::string("ordered_fixed"), SettingsTestSupport::DescribeValue(dump, "dithering"),
 					L"F15/F109 load route: RuleMatch dithering must still win over Default when ManualPick omits it");
-				Assert::AreEqual(std::string("on"), SettingsTestSupport::DescribeValue(dump, "debandVp"),
-					L"F15/F109 load route: RuleMatch deband_vp must still win over Default when ManualPick omits it");
 			}
 
-			// Route 2 (Profile-apply route via ApplyApplicationState on real DLL + shared helper verification):
+			// Route 2 (Profile-apply route via REAL ApplyApplicationState on VideoProcessorVPRenderer.dll):
+			// Proves live execution order inside OnApplyApplicationState -> OrderSidecarSectionsForApply
+			// by capturing real DLL DebugLog output from ReadProfile's content-gate guard:
+			//   - Step 2A: Default (placed LAST with cadence_class_fixes: off) runs FIRST before RuleMatch,
+			//     suppressing RuleMatch's cadence_class_fixes content-gate log (whereas cadence_class_fixes: on
+			//     in Default allows it).
+			//   - Step 2B: ManualPick (placed FIRST with lower rule specificity than RuleMatch) is deferred
+			//     to Tier 3 and runs STRICTLY AFTER Tier 2 RuleMatch (posRule < posManual), proving manual
+			//     choice wins last on the profile-apply route just as on the load route.
 			{
 				struct NoopCb final : IRendererCallback
 				{
@@ -1836,66 +1890,179 @@ namespace Batch2aRegressionTestsNs
 				{
 					IVideoRenderer* r = nullptr;
 					VideoProcessorLibplaceboDestroyRendererFn destroy = nullptr;
-					~RendGuard() { if (r && destroy) destroy(r); }
+					~RendGuard()
+					{
+						if (r)
+						{
+							CString clearReply;
+							VpvCalls::InvokeModuleCommand(r, "vpv_rule_vars", "set content=;source=", clearReply);
+							if (destroy) destroy(r);
+						}
+					}
 				};
+
 				const std::string host =
 					"[general]\nrenderer: VP Renderer\npersist_profile_selection: false\n"
 					"[vprenderer.Default]\nquality: high\n"
-					"[vprenderer.scaling.ManualPick]\nupscaler: bicubic\n";
-				const std::string vpv =
-					"[vpv]\npipeline_original_pathway: off\n"
-					"[vprenderer.scaling.ManualPick]\nchroma_upscaler: ewa_lanczos\ndeband_vp: off\n"
-					"[vprenderer.scaling.RuleMatch]\nwhen: ${hdr_metadata} == false\nchroma_upscaler: bicubic\ndeband_vp: on\n"
-					"[vprenderer.scaling.Default]\nchroma_upscaler: bilinear\ndeband_vp: off\n";
-				SettingsTestSupport::ScopedSplitConfigDir cfg("f15apply", host, vpv);
-				RendGuard rend{ createFn(&cb, 151, nullptr, nullptr, true, 4,
-					VideoConversionOverride::VIDEOCONVERSION_NONE, cfg.hostPath.c_str(), nullptr), destroyFn };
-				Assert::IsNotNull(rend.r);
+					"[vprenderer.ManualPick]\nquality: high\n";
 
-				VideoStateComPtr st = new VideoState();
-				st->valid = true;
-				st->displayMode = std::make_shared<DisplayMode>(1920, 1080, false, 24000, 1001);
-				st->videoFrameEncoding = VideoFrameEncoding::BGRA_8BIT;
-				st->eotf = EOTF::SDR;
-				st->colorspace = ColorSpace::REC_709;
-				Assert::IsTrue(rend.r->OnVideoState(st));
+				// Step 2A: Default placed LAST with cadence_class_fixes: off must run BEFORE RuleMatch.
+				{
+					const std::string vpvDefaultFirst =
+						"[vpv]\npipeline_original_pathway: off\n"
+						"[vprenderer.RuleMatch]\n"
+						"when: $content == \"film\" && $source == \"file\"\n"
+						"dejudder_pulldown: on\n"
+						"chroma_upscaler: bicubic\n"
+						"deband_vp: on\n"
+						"[vprenderer.Default]\n"
+						"cadence_class_fixes: off\n"
+						"chroma_upscaler: bilinear\n"
+						"deband_vp: off\n";
+					SettingsTestSupport::ScopedSplitConfigDir cfg("f15app2a", host, vpvDefaultFirst);
+					ScopedDebugLogCapture dllLog;
+					RendGuard rend{ createFn(&cb, 151, nullptr, nullptr, true, 4,
+						VideoConversionOverride::VIDEOCONVERSION_NONE, cfg.hostPath.c_str(), &ScopedDebugLogCapture::Sink), destroyFn };
+					Assert::IsNotNull(rend.r);
 
-				ConfigFile hostCfg;
-				Assert::IsTrue(hostCfg.Load(cfg.hostPath, ConfigFile::ReadPolicy::Fresh));
-				UnifiedProfileRuntime::Runtime rt;
-				std::string err;
-				Assert::IsTrue(rt.Initialize(hostCfg, {}, err), std::wstring(err.begin(), err.end()).c_str());
-				UnifiedProfileRuntime::Snapshot manualSnap = *rt.GetSnapshot();
-				manualSnap.effectiveSelections["scaling"] = { "ManualPick" };
-				CString activeState;
-				bool restart = false, live = false;
-				Assert::IsTrue(rend.r->ApplyApplicationState(manualSnap, activeState, restart, live),
-					L"F15/F109 apply route: ApplyApplicationState with manual scaling profile must succeed");
+					CString reply;
+					Assert::IsTrue(VpvCalls::InvokeModuleCommand(rend.r, "vpv_rule_vars", "set content=film;source=file", reply));
 
-				// Verify BOTH OnSettingsLoaded and OnApplyApplicationState invoke the exact same shared OrderSidecarSectionsForApply helper.
-				const std::string hostSrc = ReadRepoFile("src\\VP-V\\host\\LvrHostSettingsAndPathway.cpp");
-				const size_t firstCall = hostSrc.find("VpvLvrHelpers::OrderSidecarSectionsForApply(");
-				Assert::IsTrue(firstCall != std::string::npos,
-					L"F15/F109: OnSettingsLoaded must call shared OrderSidecarSectionsForApply");
-				const size_t secondCall = hostSrc.find("VpvLvrHelpers::OrderSidecarSectionsForApply(", firstCall + 1);
-				Assert::IsTrue(secondCall != std::string::npos,
-					L"F15/F109: OnApplyApplicationState must ALSO call shared OrderSidecarSectionsForApply");
+					ConfigFile hostCfg;
+					Assert::IsTrue(hostCfg.Load(cfg.hostPath, ConfigFile::ReadPolicy::Fresh));
+					UnifiedProfileRuntime::Runtime rt;
+					std::string err;
+					Assert::IsTrue(rt.Initialize(hostCfg, {}, err), std::wstring(err.begin(), err.end()).c_str());
+					UnifiedProfileRuntime::Snapshot defSnap = *rt.GetSnapshot();
+					defSnap.effectiveSelections["display"] = { "Default" };
+
+					dllLog.Clear();
+					CString activeState;
+					bool restart = false, live = false;
+					Assert::IsTrue(rend.r->ApplyApplicationState(defSnap, activeState, restart, live));
+					Assert::IsTrue(dllLog.Text().find("profile 'vprenderer.rulematch': dejudder_pulldown ignored") == std::string::npos,
+						L"F15/F109 apply route 2A: [vprenderer.Default] (placed LAST, cadence_class_fixes: off) must run BEFORE RuleMatch");
+				}
+
+				// Step 2B: ManualPick (placed FIRST, lower specificity) vs RuleMatch (placed SECOND, higher specificity)
+				// vs Default (placed LAST, cadence_class_fixes: on).
+				{
+					const std::string vpvFullOrder =
+						"[vpv]\npipeline_original_pathway: off\n"
+						"[vprenderer.ManualPick]\n"
+						"when: $content == \"film\"\n"
+						"dejudder_pulldown: on\n"
+						"chroma_upscaler: ewa_lanczos\n"
+						"deband_vp: off\n"
+						"[vprenderer.RuleMatch]\n"
+						"when: $content == \"film\" && $source == \"file\"\n"
+						"dejudder_pulldown: on\n"
+						"chroma_upscaler: bicubic\n"
+						"deband_vp: on\n"
+						"[vprenderer.Default]\n"
+						"cadence_class_fixes: on\n"
+						"chroma_upscaler: bilinear\n"
+						"deband_vp: on\n";
+					SettingsTestSupport::ScopedSplitConfigDir cfg("f15app2b", host, vpvFullOrder);
+					ScopedDebugLogCapture dllLog;
+					RendGuard rend{ createFn(&cb, 152, nullptr, nullptr, true, 4,
+						VideoConversionOverride::VIDEOCONVERSION_NONE, cfg.hostPath.c_str(), &ScopedDebugLogCapture::Sink), destroyFn };
+					Assert::IsNotNull(rend.r);
+
+					CString reply;
+					Assert::IsTrue(VpvCalls::InvokeModuleCommand(rend.r, "vpv_rule_vars", "set content=film;source=file", reply));
+
+					ConfigFile hostCfg;
+					Assert::IsTrue(hostCfg.Load(cfg.hostPath, ConfigFile::ReadPolicy::Fresh));
+					UnifiedProfileRuntime::Runtime rt;
+					std::string err;
+					Assert::IsTrue(rt.Initialize(hostCfg, {}, err), std::wstring(err.begin(), err.end()).c_str());
+
+					// Contrast: Default selected (no manual override) -> RuleMatch wins, ManualPick does NOT run.
+					{
+						UnifiedProfileRuntime::Snapshot defSnap = *rt.GetSnapshot();
+						defSnap.effectiveSelections["display"] = { "Default" };
+						dllLog.Clear();
+						CString activeState;
+						bool restart = false, live = false;
+						Assert::IsTrue(rend.r->ApplyApplicationState(defSnap, activeState, restart, live));
+						const std::string log = dllLog.Text();
+						Assert::IsTrue(log.find("profile 'vprenderer.rulematch': dejudder_pulldown ignored") != std::string::npos,
+							L"F15/F109 apply route 2B contrast: RuleMatch must run when Default is selected");
+						Assert::IsTrue(log.find("profile 'vprenderer.manualpick':") == std::string::npos,
+							L"F15/F109 apply route 2B contrast: ManualPick must NOT run when not selected");
+					}
+
+					// Manual selection: ManualPick selected -> Default (Tier 1) -> RuleMatch (Tier 2) -> ManualPick (Tier 3).
+					{
+						UnifiedProfileRuntime::Snapshot manualSnap = *rt.GetSnapshot();
+						manualSnap.effectiveSelections["display"] = { "ManualPick" };
+						dllLog.Clear();
+						CString activeState;
+						bool restart = false, live = false;
+						Assert::IsTrue(rend.r->ApplyApplicationState(manualSnap, activeState, restart, live));
+						const std::string log = dllLog.Text();
+						const size_t posRule = log.find("profile 'vprenderer.rulematch': dejudder_pulldown ignored");
+						const size_t posManual = log.find("profile 'vprenderer.manualpick': dejudder_pulldown ignored");
+						Assert::IsTrue(posRule != std::string::npos,
+							L"F15/F109 apply route 2B: Tier 2 RuleMatch must run before Tier 3 ManualPick");
+						Assert::IsTrue(posManual != std::string::npos,
+							L"F15/F109 apply route 2B: Tier 3 ManualPick must run when manually selected");
+						Assert::IsTrue(posRule < posManual,
+							L"F15/F109 apply route 2B: ManualPick (placed FIRST in vpv.cfg) must execute STRICTLY AFTER RuleMatch so manual chroma_upscaler=ewa_lanczos and deband_vp=off win");
+					}
+				}
 			}
 		}
 
-		// F11 / F141 (planned rate at film cadence), F12 (CheckRenderAheadChainDepthLocked triggers ONE
-		// remake + accurate FallbackPlainText), and F179 (UpdateRenderAheadBudget steady credit on constant input).
+		// F11 / F141 (planned rate at film cadence across SourceRateHz, PlanHold, EvaluateBacklog,
+		// StepDelayBudget, and EffectiveCaptureRateHz host seams), F12 (CheckRenderAheadChainDepthLocked
+		// triggers ONE remake + accurate FallbackPlainText), and F179 (UpdateRenderAheadBudget steady credit).
 		TEST_METHOD(F11_F141_PlannedRateAndF12_SingleRemakeAndF179_SteadyCredit)
 		{
-			// F11 / F141: film rate 23.976 Hz wins over 59.94 Hz carrier in SourceRateHz and VpFixedBudgetPolicy::EvaluateBacklog.
+			// F11 / F141: SourceRateHz normalizes locked pulldown film rate over carrier rate and falls back cleanly.
 			Assert::AreEqual(23.976, Vpv::MotionHost::SourceRateHz(23.976, 59.94), 1e-6);
+			Assert::AreEqual(24.0, Vpv::MotionHost::SourceRateHz(24.0, 60.0), 1e-6);
+			Assert::AreEqual(25.0, Vpv::MotionHost::SourceRateHz(25.0, 50.0), 1e-6);
 			Assert::AreEqual(59.94, Vpv::MotionHost::SourceRateHz(0.0, 59.94), 1e-6);
+			Assert::AreEqual(59.94, Vpv::MotionHost::SourceRateHz(-24.0, 59.94), 1e-6);
 
+			// F11 / F141 downstream behavioral contrast: film rate (23.976 Hz) vs carrier rate (59.94 Hz)
+			// in PlanHold, EvaluateBacklog, and RenderAhead::HostSteps::StepDelayBudget.
 			{
 				VpQueueTiming::Options opts;
 				opts.originalPathway = false;
 				opts.queueTimingFixes = true;
 				VpQueueTiming::VpFixedBudgetPolicy policy(opts);
+
+				// 1. Delay-budget PlanHold: 200 ms budget at normalized 23.976 Hz plans film-period hold (~3-4 frames),
+				// whereas un-normalized 59.94 Hz plans ~9+ frames (proving why F11/F141 normalization matters).
+				QueueTimingPolicy::HoldContext hc;
+				hc.budgetMs = 200;
+				hc.sourceRateHz = Vpv::MotionHost::SourceRateHz(23.976, 59.94);
+				hc.signalRateHz = 59.94;
+				hc.displayHz = 59.94;
+				hc.queueCapacity = 16;
+				const auto filmPlan = policy.PlanHold(hc);
+				Assert::IsTrue(filmPlan.active, L"F11/F141: 200ms budget at 23.976 Hz film rate must plan active hold");
+				Assert::IsTrue(filmPlan.targetFrames >= 2u && filmPlan.targetFrames <= 5u,
+					L"F11/F141: 200ms at 23.976 Hz must plan 2..5 film frames");
+
+				hc.sourceRateHz = 59.94; // negative control: un-normalized carrier rate
+				const auto carrierPlan = policy.PlanHold(hc);
+				Assert::IsTrue(carrierPlan.active && carrierPlan.targetFrames > filmPlan.targetFrames,
+					L"F11/F141 negative control: un-normalized 59.94 Hz carrier rate over-plans queue frames");
+
+				// 2. StepDelayBudget: 23.976 Hz on 59.94 Hz display has extras (credit=1), whereas 59.94 Hz has 0 extras (credit=0).
+				const auto filmBudget = RenderAhead::HostSteps::StepDelayBudget(
+					false, Vpv::MotionHost::SourceRateHz(23.976, 59.94), 59.94, 4, true);
+				Assert::IsTrue(filmBudget.decided && !filmBudget.veto && filmBudget.credit == 1u,
+					L"F11/F141: normalized 23.976 Hz on 59.94 Hz must budget 1 credit frame for 2.5x extras");
+				const auto carrierBudget = RenderAhead::HostSteps::StepDelayBudget(false, 59.94, 59.94, 4, true);
+				Assert::IsTrue(carrierBudget.decided && carrierBudget.credit == 0u,
+					L"F11/F141 negative control: un-normalized 59.94 Hz on 59.94 Hz sees 0 extras");
+
+				// 3. EvaluateBacklog uses locked film rate 23.976 Hz over 59.94 Hz carrier.
 				QueueTimingPolicy::BacklogContext bc;
 				bc.queueBefore = 4;
 				bc.target = 4;
@@ -1907,11 +2074,29 @@ namespace Batch2aRegressionTestsNs
 				Assert::AreEqual(23.976, dec.queueRateHz, 1e-6,
 					L"F11/F141: locked 24-in-60 pulldown must budget queue rate at film rate 23.976 Hz");
 
-				// Negative control: without locked film rate, uses measured signal rate 59.94 Hz.
 				bc.frontFilmHz = 0.0;
 				const auto noFilmDec = policy.EvaluateBacklog(bc, run);
 				Assert::AreEqual(59.94, noFilmDec.queueRateHz, 1e-6,
 					L"F11/F141 negative control: absent film rate uses carrier rate 59.94 Hz");
+			}
+
+			// F11 / F141 host seam regression check: EffectiveCaptureRateHz / SourceRateHz wired across all 4 changed host seams.
+			{
+				const std::string hostStateSrc = ReadRepoFile("src\\VP-V\\host\\VpvHostState.h");
+				Assert::IsTrue(hostStateSrc.find("EffectiveCaptureRateHz(const ImplState& s, double captureRateHz, double fallbackHz)") != std::string::npos &&
+					hostStateSrc.find("Vpv::MotionHost::SourceRateHz(s.pulldownFilmHz, baseHz)") != std::string::npos,
+					L"F11/F141: ImplState::EffectiveCaptureRateHz must normalize via SourceRateHz(s.pulldownFilmHz, baseHz)");
+				const std::string entranceSrc = ReadRepoFile("src\\VP-V\\host\\LvrHostRenderEntrance.cpp");
+				const size_t firstUse = entranceSrc.find("ImplState::EffectiveCaptureRateHz(s, captureRateHz,");
+				Assert::IsTrue(firstUse != std::string::npos &&
+					entranceSrc.find("ImplState::EffectiveCaptureRateHz(s, captureRateHz,", firstUse + 1) != std::string::npos,
+					L"F11/F141: both OnEntrance and AfterPresent must normalize captureRateHz via EffectiveCaptureRateHz");
+				const std::string coreSegSrc = ReadRepoFile("src\\VP-V\\segments\\CoreSegments.inl");
+				Assert::IsTrue(coreSegSrc.find("EffectiveCaptureRateHz(h, captureRateHz,") != std::string::npos,
+					L"F11/F141: CoreSegments::CollectFrameHooks must normalize captureRateHz via EffectiveCaptureRateHz");
+				const std::string dispatchSrc = ReadRepoFile("src\\VP-V\\host\\LvrHostQueueDispatch.cpp");
+				Assert::IsTrue(dispatchSrc.find("Vpv::MotionHost::SourceRateHz(filmHz,") != std::string::npos,
+					L"F11/F141: PlanOutputs must normalize captureRateHz via SourceRateHz(filmHz, ...)");
 			}
 
 			// F12: CheckRenderAheadChainDepthLocked called twice after settle triggers ONLY ONE swapchain remake.
@@ -2227,56 +2412,141 @@ namespace Batch2aRegressionTestsNs
 			}
 		}
 
-		// 2A.9 (DejudderUnavailable NoNextFrame notice), L13 (SetRaiseQueueForAnalysis + queue floor),
-		// L15 (drift-drop sourceSequence != 0 guard + kDropDriftDrop), and L16 (StateRefused behavior).
+		// 2A.9 (DejudderPolicy::Decide NoNextFrame + AfterPresent gating), L13 (SetRaiseQueueForAnalysis
+		// + PlanHold + QueueTarget + FitDelayBudget coupling + queue floor wiring), L15 (drift-drop
+		// sourceSequence != 0 guard + kDropDriftDrop), and L16 (StateRefused DisplayMode classification & live DLL refusal).
 		TEST_METHOD(Batch2aAudit_2A9_NoNextFrameAndL13_L15_L16)
 		{
-			// 2A.9: DejudderUnavailable NoNextFrame capture-card notice + plain text formatting.
+			// 2A.9: Real DejudderPolicy::Decide + DejudderPolicy::Configured for capture-card NoNextFrame case,
+			// plus AfterPresent wiring check for the NoNextFrame DejudderUnavailable branch.
 			{
-				const std::string noNextReason = "in-between pictures need a future frame in the queue (increase look-ahead delay)";
-				const auto fb = FallbackCatalog::DejudderUnavailable(true, noNextReason);
-				Assert::IsTrue(fb.engaged, L"2A.9: NoNextFrame must engage de-judder unavailable fallback");
-				Assert::AreEqual(std::string("de-judder"), fb.id);
-				Assert::AreEqual(noNextReason, fb.reason);
-				const std::string plain = FallbackPlainText::FallbackNoticeText(fb.id, fb.reason);
-				Assert::IsTrue(plain.find("future frame in the queue") != std::string::npos);
+				DejudderPolicy::Input in;
+				in.strength = 0.5;
+				in.sourceHz = 23.976;
+				in.displayHz = 60.0;
+				in.planeFormatsUsable = true;
+				in.haveNext = false;
+				in.nextMatches = false;
+
+				Assert::IsTrue(DejudderPolicy::Configured(in.strength, in.strengthEven),
+					L"2A.9: strength=0.5 must be treated as configured de-judder");
+				Assert::IsTrue(DejudderPolicy::Decide(in) == DejudderPolicy::Reason::NoNextFrame,
+					L"2A.9: capture-card 23.976p->60Hz with haveNext=false must decide Reason::NoNextFrame");
+				Assert::IsTrue(DejudderPolicy::CanEngage(DejudderPolicy::Reason::NoNextFrame),
+					L"2A.9: NoNextFrame keeps motion engine warm");
+
+				// Negative control 1: when next frame is present and matches, Decide returns Active (not NoNextFrame).
+				DejudderPolicy::Input withNext = in;
+				withNext.haveNext = true;
+				withNext.nextMatches = true;
+				Assert::IsTrue(DejudderPolicy::Decide(withNext) == DejudderPolicy::Reason::Active,
+					L"2A.9 negative control: queued matching next frame must decide Reason::Active");
+
+				// Negative control 2: mask-only (strength=0) returns NoNextFrame from Decide, but Configured==false
+				// so AfterPresent does NOT fire the de-judder unavailable notice.
+				DejudderPolicy::Input maskOnly = in;
+				maskOnly.strength = 0.0;
+				maskOnly.occlusionMask = true;
+				Assert::IsFalse(DejudderPolicy::Configured(maskOnly.strength, maskOnly.strengthEven),
+					L"2A.9 negative control: mask-only mode must not report de-judder Configured");
+				Assert::IsTrue(DejudderPolicy::Decide(maskOnly) == DejudderPolicy::Reason::NoNextFrame);
+
+				// Verify AfterPresent in LvrHostRenderEntrance.cpp wires (dejudderRequested && NoNextFrame) -> DejudderUnavailable.
+				const std::string entranceSrc = ReadRepoFile("src\\VP-V\\host\\LvrHostRenderEntrance.cpp");
+				Assert::IsTrue(entranceSrc.find("(dejudderRequested && s.dejudderReason == DejudderPolicy::Reason::NoNextFrame)") != std::string::npos,
+					L"2A.9: AfterPresent must surface DejudderUnavailable on (dejudderRequested && NoNextFrame)");
+				Assert::IsTrue(entranceSrc.find("in-between pictures need a future frame in the queue (increase look-ahead delay)") != std::string::npos,
+					L"2A.9: AfterPresent must emit actionable future-frame look-ahead notice for NoNextFrame");
+
+				const auto fb = FallbackCatalog::DejudderUnavailable(
+					true, "in-between pictures need a future frame in the queue (increase look-ahead delay)");
+				Assert::IsTrue(fb.engaged && fb.id == "de-judder");
 				Assert::IsFalse(FallbackCatalog::DejudderUnavailable(false).engaged,
 					L"2A.9 negative control: available de-judder releases fallback");
 			}
 
-			// L13: SetRaiseQueueForAnalysis + rate-scaled lookahead floor (MotionAhead::QueueFramesFor).
+			// L13: Real MotionAhead rate-scaled floor + VpFixedBudgetPolicy::PlanHold / QueueTarget +
+			// RenderAhead::FitDelayBudget RaiseQueue coupling + QueueTarget.inl/QueueDelayHold.inl/LvrHostQueueDispatch wiring.
 			{
 				const size_t floor24 = MotionAhead::QueueFramesFor(MotionAhead::DepthAt(4, 24.0, true));
-				Assert::IsTrue(floor24 >= 5u, L"L13 precondition: 4-frame motion lookahead needs >= 5 queue frames");
+				const size_t floor120 = MotionAhead::QueueFramesFor(MotionAhead::DepthAt(4, 120.0, true));
+				const size_t floor120Legacy = MotionAhead::QueueFramesFor(MotionAhead::DepthAt(4, 120.0, false));
+				Assert::AreEqual<size_t>(5u, floor24, L"L13: 4-frame motion lookahead at 24 Hz needs 5 queue frames");
+				Assert::AreEqual<size_t>(9u, floor120, L"L13: 120 Hz general-rate lookahead scales to 8+1=9 queue frames");
+				Assert::AreEqual<size_t>(5u, floor120Legacy, L"L13 negative control: general_rate_fixes=off stays at 5");
+				Assert::AreEqual(floor24, VpQueueRules::AnalysisFloorFrames(floor24, 0u));
 
 				VpQueueTiming::Options opts;
 				opts.originalPathway = false;
 				opts.queueTimingFixes = true;
 				VpQueueTiming::VpFixedBudgetPolicy policy(opts);
 
+				// Active timed hold (200 ms @ 24p -> hold.targetFrames < floor24).
+				QueueTimingPolicy::HoldContext hc;
+				hc.budgetMs = 200;
+				hc.sourceRateHz = 24.0;
+				hc.signalRateHz = 24.0;
+				hc.displayHz = 60.0;
+				hc.queueCapacity = 10;
+				const QueueTimingPolicy::HoldPlan hold = policy.PlanHold(hc);
+				Assert::IsTrue(hold.active && hold.targetFrames < floor24,
+					L"L13 precondition: 200ms hold at 24p produces targetFrames below 5-frame analysis floor");
+
 				QueueTimingPolicy::TargetContext ctx;
 				ctx.useFrameQueue = true;
 				ctx.configuredDepth = 3;
 				ctx.cadenceScaledDepth = 3;
 				ctx.capacity = 10;
+				ctx.hold = hold;
 				ctx.lookaheadFloor = floor24;
 
-				// Default off: floor does not raise queue target above desired (3).
+				// RaiseQueueForAnalysis=false keeps timed-hold target (does not raise above hold.targetFrames).
 				policy.SetRaiseQueueForAnalysis(false);
 				Assert::IsFalse(policy.RaiseQueueForAnalysis());
-				Assert::AreEqual<size_t>(3u, policy.QueueTarget(ctx),
-					L"L13 negative control: RaiseQueueForAnalysis=false keeps desired target 3");
+				Assert::AreEqual(hold.targetFrames, policy.QueueTarget(ctx),
+					L"L13 negative control: RaiseQueueForAnalysis=false keeps hold.targetFrames");
 
-				// Enabled (coupled with RenderAhead::FloorPolicy::RaiseQueue): raises target to floor24.
+				// RaiseQueueForAnalysis=true raises QueueTarget to floor24 and agrees with RenderAhead::FitDelayBudget(RaiseQueue).
 				policy.SetRaiseQueueForAnalysis(true);
 				Assert::IsTrue(policy.RaiseQueueForAnalysis());
-				Assert::AreEqual(floor24, policy.QueueTarget(ctx),
+				const size_t raisedTarget = policy.QueueTarget(ctx);
+				Assert::AreEqual(floor24, raisedTarget,
 					L"L13: RaiseQueueForAnalysis=true must raise QueueTarget to lookaheadFloor");
+				const auto raBudget = RenderAhead::FitDelayBudget(
+					1.0 / 24.0, 1.0 / 60.0, hold.targetFrames, true, floor24, RenderAhead::FloorPolicy::RaiseQueue, ctx.capacity);
+				Assert::AreEqual(raisedTarget, raBudget.raisedQueueFrames,
+					L"L13: VpFixedBudgetPolicy::QueueTarget and RenderAhead::FitDelayBudget(RaiseQueue) must agree");
+
+				// Capacity cap: floor cannot raise QueueTarget above ctx.capacity.
+				QueueTimingPolicy::TargetContext capCtx = ctx;
+				capCtx.capacity = 4;
+				Assert::AreEqual<size_t>(4u, policy.QueueTarget(capCtx),
+					L"L13: raised QueueTarget must never exceed queue capacity");
+
+				// Render-ahead credit cannot reduce target below lookaheadFloor when desired >= floor.
+				QueueTimingPolicy::TargetContext credCtx = ctx;
+				credCtx.hold = QueueTimingPolicy::HoldPlan{};
+				credCtx.configuredDepth = 5;
+				credCtx.cadenceScaledDepth = 5;
+				credCtx.renderAheadCreditFrames = 1;
+				Assert::AreEqual(floor24, policy.QueueTarget(credCtx),
+					L"L13: renderAheadCreditFrames must not push QueueTarget below lookaheadFloor");
 
 				// Negative control: low-latency Games mode ignores RaiseQueueForAnalysis.
 				policy.SetLatencyMode(VpSkeleton::Admission::LatencyMode::Games);
 				Assert::AreEqual<size_t>(2u, policy.QueueTarget(ctx),
 					L"L13 negative control: low-latency mode must ignore RaiseQueueForAnalysis");
+
+				// Verify host acquire/release wiring of m_queueTargetFloor and SetRaiseQueueForAnalysis across all 3 files.
+				const std::string dispatchSrc = ReadRepoFile("src\\VP-V\\host\\LvrHostQueueDispatch.cpp");
+				const std::string targetSrc = ReadRepoFile("src\\VP-V\\modules\\input\\queue_timing\\QueueTarget.inl");
+				const std::string delayHoldSrc = ReadRepoFile("src\\VP-V\\modules\\input\\queue_timing\\QueueDelayHold.inl");
+				Assert::IsTrue(dispatchSrc.find("rs.m_queueTargetFloor.store(lookaheadFloor, std::memory_order_release);") != std::string::npos &&
+					dispatchSrc.find("rs.m_vpQueuePolicy.SetRaiseQueueForAnalysis(") != std::string::npos,
+					L"L13: PlanOutputs must publish lookaheadFloor and sync SetRaiseQueueForAnalysis");
+				Assert::IsTrue(targetSrc.find("m_queueTargetFloor.load(std::memory_order_acquire)") != std::string::npos &&
+					delayHoldSrc.find("m_queueTargetFloor.load(std::memory_order_acquire)") != std::string::npos,
+					L"L13: QueueTarget.inl and QueueDelayHold.inl must read m_queueTargetFloor with acquire ordering");
 			}
 
 			// L15 (drift-drop sourceSequence != 0 guard + kDropDriftDrop) & L16 (StateRefused behavior).
@@ -2318,7 +2588,7 @@ namespace Batch2aRegressionTestsNs
 				dropZero.host = &host;
 				dropZero.kind = RE::QueueEvent::Drop;
 				dropZero.seq = 0;
-				dropZero.frames = 1;
+				dropZero.frames = 2;
 				dropZero.cause = Vpv::Resync::kDropDriftDrop;
 				ext.OnQueue(dropZero);
 				std::string afterZeroEvents;
@@ -2326,7 +2596,7 @@ namespace Batch2aRegressionTestsNs
 				Assert::AreEqual(beforeEvents, afterZeroEvents,
 					L"L15 negative control: kDropDriftDrop with seq==0 must be ignored");
 
-				// L15 positive path: seq > 0 kDropDriftDrop reaches Resync shadow.
+				// L15 positive path: seq > 0 kDropDriftDrop reaches Resync shadow with exact seq & drift detail.
 				RE::QueueFacts dropValid = dropZero;
 				dropValid.seq = 3;
 				ext.OnQueue(dropValid);
@@ -2334,8 +2604,21 @@ namespace Batch2aRegressionTestsNs
 				host.resync.EventLines(afterValidEvents);
 				Assert::AreNotEqual(beforeEvents, afterValidEvents,
 					L"L15: kDropDriftDrop with seq>0 must record slip in Resync shadow");
+				Assert::IsTrue(afterValidEvents.find("seq 3") != std::string::npos ||
+					afterValidEvents.find("drift") != std::string::npos,
+					L"L15: recorded drift-drop slip must report drift / seq 3 in EventLines");
 
-				// L16: StateRefused forwards kRefusalInitRace, kRefusalSettingsRebuild, and kRefusalClassify cleanly.
+				// Verify LvrHostQueueDispatch.cpp wires m_sceneCorrectionDropCount -> kDropDriftDrop gated on sourceSequence != 0.
+				const std::string dispatchSrc = ReadRepoFile("src\\VP-V\\host\\LvrHostQueueDispatch.cpp");
+				const size_t obsPos = dispatchSrc.find("r.m_sceneCorrectionDropCount.load(");
+				const size_t seqGuardPos = dispatchSrc.find("if (sourceSequence != 0)", obsPos);
+				const size_t dropNotifyPos = dispatchSrc.find("Vpv::Resync::kDropDriftDrop", obsPos);
+				Assert::IsTrue(obsPos != std::string::npos && seqGuardPos != std::string::npos &&
+					dropNotifyPos != std::string::npos && obsPos < seqGuardPos && seqGuardPos < dropNotifyPos,
+					L"L15: OnFrameDequeued must observe m_sceneCorrectionDropCount, guard sourceSequence != 0, and notify kDropDriftDrop");
+
+				// L16: StateRefused forwards kRefusalInitRace, kRefusalSettingsRebuild, and kRefusalClassify
+				// (both null-state no-op and real VideoState 1080p->2160p DisplayMode classification consumed by next host).
 				(void)VpResync::RefusalNote::Take();
 				RE::LifecycleFacts refused;
 				refused.host = &host;
@@ -2354,10 +2637,51 @@ namespace Batch2aRegressionTestsNs
 				ext.OnLifecycle(refused);
 				Assert::IsTrue(VpResync::RefusalNote::Take() == VpResync::RefusalReason::None,
 					L"L16 negative control: kRefusalClassify without states sets no refusal note");
+
+				VideoStateComPtr st1080 = new VideoState();
+				st1080->valid = true;
+				st1080->displayMode = std::make_shared<DisplayMode>(1920, 1080, false, 24000, 1001);
+				st1080->videoFrameEncoding = VideoFrameEncoding::BGRA_8BIT;
+				VideoStateComPtr st2160 = new VideoState();
+				st2160->valid = true;
+				st2160->displayMode = std::make_shared<DisplayMode>(3840, 2160, false, 24000, 1001);
+				st2160->videoFrameEncoding = VideoFrameEncoding::BGRA_8BIT;
+				refused.subject = st2160.p;
+				refused.previous = st1080.p;
+				ext.OnLifecycle(refused);
+				Assert::IsTrue(VpResync::RefusalNote::Take() == VpResync::RefusalReason::DisplayMode,
+					L"L16: kRefusalClassify with 1080p->2160p states must record RefusalReason::DisplayMode");
+
+				// Verify next rebuilt renderer's first OnIngress consumes RefusalNote as StartAfterSourceChange.
+				ext.OnLifecycle(refused);
+				FakeHost rebuiltHost;
+				RE::LifecycleFacts applyRebuilt = apply;
+				applyRebuilt.host = &rebuiltHost;
+				ext.OnLifecycle(applyRebuilt);
+				RE::IngressContext firstFrame;
+				firstFrame.host = &rebuiltHost;
+				firstFrame.seq = 1;
+				firstFrame.queueGeneration = 1;
+				firstFrame.stateKey = 0x2000;
+				firstFrame.formatKey = 7;
+				firstFrame.frameCounter = 1;
+				firstFrame.timestamp = 1000;
+				firstFrame.ticksPerSecond = 24000;
+				firstFrame.measuredRateHz = 24.0;
+				ext.OnIngress(firstFrame);
+				Assert::IsTrue(VpResync::RefusalNote::Take() == VpResync::RefusalReason::None,
+					L"L16: rebuilt renderer's first frame must consume RefusalNote");
+				std::string rebuiltEvents;
+				rebuiltHost.resync.EventLines(rebuiltEvents);
+				Assert::IsTrue(rebuiltEvents.find("display") != std::string::npos ||
+					rebuiltEvents.find("source") != std::string::npos,
+					L"L16: rebuilt renderer EventLines must record source/display-mode refusal cause");
 				Assert::AreEqual(0ull, Vpv::Resync::ResyncExtension::ContainedFaults(&host));
+				Assert::AreEqual(0ull, Vpv::Resync::ResyncExtension::ContainedFaults(&rebuiltHost));
 			}
 
-			// L16 live DLL check: OnVideoState(nullptr) returns false and exercises OnStateRefused cleanly.
+			// L16 live DLL check: resolution change 1080p->2160p returns false from OnVideoState and
+			// invokes VpvHostAccess::OnStateRefused cleanly without throwing, plus verifies VpvRenderer.cpp wiring.
 			{
 				ScopedLatchReset latchReset;
 				struct NoopCb final : IRendererCallback
@@ -2406,6 +2730,15 @@ namespace Batch2aRegressionTestsNs
 				st2160->colorspace = ColorSpace::REC_709;
 				Assert::IsFalse(rend.r->OnVideoState(st2160),
 					L"L16: resolution change 1080p->2160p must be refused cleanly via OnStateRefused");
+
+				const std::string rendSrc = ReadRepoFile("src\\VP-V\\modules\\control\\renderer\\VpvRenderer.cpp");
+				const std::string settingsSrc = ReadRepoFile("src\\VP-V\\host\\LvrHostSettingsAndPathway.cpp");
+				Assert::IsTrue(rendSrc.find("VpvHostAccess::OnStateRefused(*this, videoState.p);") != std::string::npos,
+					L"L16: Vpv::Renderer::OnVideoState must call VpvHostAccess::OnStateRefused when base returns false");
+				Assert::IsTrue(settingsSrc.find("RendererExtension::Lifecycle::StateRefused") != std::string::npos &&
+					settingsSrc.find("Vpv::Resync::kRefusalClassify") != std::string::npos &&
+					settingsSrc.find("Vpv::Resync::kRefusalSettingsRebuild") != std::string::npos,
+					L"L16: LvrHostSettingsAndPathway must notify StateRefused with Classify / SettingsRebuild codes");
 			}
 		}
 	};
