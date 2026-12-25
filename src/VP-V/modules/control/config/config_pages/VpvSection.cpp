@@ -3933,16 +3933,32 @@ namespace Vpv
 				const QString billName = QString::fromLatin1(rule.billName);
 				const QString vpvName = QString::fromLatin1(rule.vpvName);
 				QComboBox* billCombo = findCombo(state->host.upstreamRoot, upstreamIdx, billName);
+				if (!billCombo && state->root)
+				{
+					if (QWidget* win = state->root->window())
+						if (QWidget* hostParent = win->parentWidget())
+							billCombo = hostParent->findChild<QComboBox*>(billName);
+				}
 				QComboBox* vpvCombo = findCombo(state->root, rootIdx, vpvName);
 				if (!vpvCombo)
 					vpvCombo = findCombo(state->host.upstreamRoot, upstreamIdx, vpvName);
 				const QString billCurrent = billCombo ? billCombo->currentData().toString().trimmed().toLower() : QString();
 				const QString vpvCurrent = vpvCombo ? vpvCombo->currentData().toString().trimmed().toLower() : QString();
-				const QString vpvStored = (state->host.value && !state->profile.isEmpty())
-					? state->host.value(state->profile, QString::fromLatin1(rule.vpvKey)).trimmed().toLower()
-					: QString();
+				QString vpvStored;
+				if (state->host.value)
+				{
+					const QString scalingSec = vpvCombo
+						? vpvCombo->property("profileSection").toString()
+						: QString();
+					if (!scalingSec.isEmpty())
+						vpvStored = state->host.value(scalingSec, QString::fromLatin1(rule.vpvKey)).trimmed().toLower();
+					if (vpvStored.isEmpty())
+						vpvStored = state->host.value(QStringLiteral("vprenderer.scaling"), QString::fromLatin1(rule.vpvKey)).trimmed().toLower();
+				}
 				const bool vpvExplicit = !vpvStored.isEmpty() ||
-					(!vpvCurrent.isEmpty() && vpvCurrent != QString::fromLatin1(rule.vpvDefaultVal));
+					(!vpvCurrent.isEmpty() &&
+						vpvCurrent != QString::fromLatin1(rule.vpvDefaultVal) &&
+						vpvCurrent != billCurrent);
 				const bool active = vpvOn && billCurrent == QString::fromLatin1(rule.billVal) && !vpvExplicit;
 				const QString note = QString::fromLatin1(rule.note);
 				setTipNote(billCombo, active, note);
