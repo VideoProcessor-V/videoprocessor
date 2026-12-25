@@ -394,13 +394,23 @@ if (b.x < blocks.x && b.y < blocks.y) {
 
     // Half-pixel refinement (bilinear samples of `to`).
     vec2 fbest = vec2(best);
+    float int_sad = best_sad;
+    bool moved_half = false;
     for (int dy = -1; dy <= 1; dy++)
         for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0)
                 continue;
             vec2 v = vec2(best) + 0.5 * vec2(dx, dy);
             float s = sad_sub(o, v);
-            if (s < best_sad) { best_sad = s; fbest = v; }
+            // F85: bilinear half-sample interpolation lowers uncorrelated grain std by
+            // sqrt((1 + 0.5) / 2) = sqrt(0.75) on cardinal steps and sqrt((1 + 0.25) / 2) = sqrt(0.625)
+            // on diagonal steps; gate against int_sad (no scan-order compounding across candidates).
+            float half_gain = (dx != 0 && dy != 0) ? 0.7905694 : 0.8660254;
+            if (s < int_sad * half_gain && (!moved_half || s < best_sad)) {
+                best_sad = s;
+                fbest = v;
+                moved_half = true;
+            }
         }
     imageStore(dst, b, vec4(fbest, best_sad / 144.0, 1.0));
 }
@@ -876,12 +886,20 @@ if (run && li < 8) {
 sync_group();
 if (run && lead) {
     vec2 fbest = vec2(best);
+    float int_sad = best_sad;
+    bool moved_half = false;
     for (int dy = -1; dy <= 1; dy++)
         for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0)
                 continue;
             float s = sub_sads[(dy + 1) * 3 + dx + 1];
-            if (s < best_sad) { best_sad = s; fbest = vec2(best) + 0.5 * vec2(dx, dy); }
+            // F85: mirror SEARCH_BODY_SERIAL bit-identically (cardinal sqrt(0.75), diagonal sqrt(0.625), no compounding).
+            float half_gain = (dx != 0 && dy != 0) ? 0.7905694 : 0.8660254;
+            if (s < int_sad * half_gain && (!moved_half || s < best_sad)) {
+                best_sad = s;
+                fbest = vec2(best) + 0.5 * vec2(dx, dy);
+                moved_half = true;
+            }
         }
     imageStore(dst, b, vec4(fbest, best_sad / 144.0, 1.0));
 }

@@ -1948,7 +1948,7 @@ namespace LedDrive
 			current.gain = lowerGain;
 			return current;
 		}
-		if (hdrHold)
+		if (hdrHold || idleRestored)
 		{
 			current.active = false;
 			current.gain = 1.0;

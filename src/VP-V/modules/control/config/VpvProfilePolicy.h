@@ -198,6 +198,26 @@ namespace Vpv
 			// Pre-validate host-selected sections before Tier 1 so any manually chosen profile
 			// (including a manually chosen "Default" per S8) is deferred past Tier 1/1b/2 to Tier 3
 			// and always wins last over matching rules.
+			// Match Bill's OnProfileRuleApplied section/rule names (e.g. section "vprenderer.scaling.default"
+			// with ruleName "scaling.Default" or "default") so automatic group defaults stay in Tier 1.
+			auto isDefaultSectionOrName = [](const std::string& normSec, const std::string& normName) -> bool
+			{
+				if (normName == "default")
+					return true;
+				if (normName.size() > 8 &&
+					(normName.compare(normName.size() - 8, 8, ".default") == 0 ||
+					 normName.compare(normName.size() - 8, 8, ":default") == 0))
+				{
+					return true;
+				}
+				return normSec == "vprenderer.default" ||
+					normSec == "vprenderer.display.default" ||
+					normSec == "vprenderer.input.default" ||
+					normSec == "vprenderer.scaling.default" ||
+					normSec == "vprenderer.motion.default" ||
+					normSec == "vprenderer.viewport.default";
+			};
+
 			std::vector<SidecarSectionApplyEntry> validatedHostSections;
 			validatedHostSections.reserve(hostSelectedSections.size());
 			std::set<std::string> manualDeferredKeys;
@@ -225,7 +245,7 @@ namespace Vpv
 				if (!allowSec)
 					continue;
 				validatedHostSections.push_back({ entry.section, entry.name, contentGated, entry.manualSelection });
-				if (normName != "default" || entry.manualSelection)
+				if (!isDefaultSectionOrName(normSec, normName) || entry.manualSelection)
 					manualDeferredKeys.insert(normSec);
 			}
 
@@ -284,11 +304,12 @@ namespace Vpv
 			for (const auto& entry : validatedHostSections)
 			{
 				const std::string normSec = ConfigFile::NormalizeName(entry.section);
+				const std::string normName = ConfigFile::NormalizeName(entry.name);
 				if (seen.count(normSec) != 0)
 					continue;
 				// F15 / S8: never let an automatic host-order "default" section overwrite an already-applied
 				// profile, while an explicit manual "Default" choice MUST apply last and win over matching rules.
-				if (ConfigFile::NormalizeName(entry.name) == "default" && !entry.manualSelection && !ordered.empty())
+				if (isDefaultSectionOrName(normSec, normName) && !entry.manualSelection && !ordered.empty())
 					continue;
 				seen.insert(normSec);
 				ordered.push_back(entry);

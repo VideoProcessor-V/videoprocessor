@@ -3884,8 +3884,11 @@ namespace SourceIdentity
 							continue;
 						std::vector<int> activeNs;
 						evidence.ActiveCandidateNs(a, activeNs);
-						int bestHi = 0;
-						double bestHiLlr = 0.0;
+						// SID-11: collect all positive-evidence super-harmonic candidates in ASCENDING order of n,
+						// stepping upward incrementally and checking the incremental HF band [1.05*f_N(curN), 0.90*f_N(candN)]
+						// at each step so a higher super-harmonic (e.g. 3/4 = 2880) cannot hijack energy that belongs to an
+						// intermediate fundamental (e.g. 1/2 = 1920).
+						std::vector<std::pair<int, double>> superCands;
 						for (size_t i = 0; i < activeNs.size(); ++i)
 						{
 							const int candN = activeNs[i];
@@ -3894,25 +3897,39 @@ namespace SourceIdentity
 							if (!IsSubHarmonicRatio(nLo, candN))
 								continue;
 							const double candLlr = evidence.LlrAtN(a, candN);
-							if (candLlr > 0.0 && (bestHi == 0 || candLlr > bestHiLlr || (candLlr == bestHiLlr && candN > bestHi)))
+							if (candLlr > 0.0)
+								superCands.push_back(std::make_pair(candN, candLlr));
+						}
+						std::sort(superCands.begin(), superCands.end(),
+							[](const std::pair<int, double>& lhs, const std::pair<int, double>& rhs) {
+								return lhs.first < rhs.first;
+							});
+						int curN = nLo;
+						double curLlr = 0.0;
+						uint32_t harmBits = 0u;
+						for (size_t i = 0; i < superCands.size(); ++i)
+						{
+							const int candN = superCands[i].first;
+							const double candLlr = superCands[i].second;
+							if (candN <= curN)
+								continue;
+							const double hfRatio = MeasureSubHarmonicHfBandRatio(
+								run[a].ls, curN, candN, floorCodes, cfg.evidence.lineGateFactor, harmonicScratch);
+							uint32_t stepBits = 0u;
+							const int picked = DisambiguateSubHarmonicRollOff(nLo, candN, hfRatio, kHarmonicRollOffThreshold, stepBits);
+							if (picked == candN)
 							{
-								bestHi = candN;
-								bestHiLlr = candLlr;
+								curN = candN;
+								curLlr = candLlr;
+								harmBits |= stepBits;
 							}
 						}
-						if (bestHi > 0)
+						if (curN != nLo)
 						{
-							const double hfRatio = MeasureSubHarmonicHfBandRatio(
-								run[a].ls, nLo, bestHi, floorCodes, cfg.evidence.lineGateFactor, harmonicScratch);
-							uint32_t harmBits = 0u;
-							const int picked = DisambiguateSubHarmonicRollOff(nLo, bestHi, hfRatio, kHarmonicRollOffThreshold, harmBits);
-							if (picked == bestHi)
-							{
-								feAxis[a].bestN = bestHi;
-								feAxis[a].reason |= harmBits;
-								ownLlrAxis[a] = bestHiLlr;
-								disambiguatedAxis[a] = true;
-							}
+							feAxis[a].bestN = curN;
+							feAxis[a].reason |= harmBits;
+							ownLlrAxis[a] = curLlr;
+							disambiguatedAxis[a] = true;
 						}
 					}
 					if (disambiguatedAxis[0] || disambiguatedAxis[1])
