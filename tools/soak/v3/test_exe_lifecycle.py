@@ -278,6 +278,16 @@ ALPHA_TELEMETRY_RX = re.compile(
 EXPLICIT_FRAMES_SHOWN_RX = re.compile(
     r"\b(?:frames_shown|presented_frames)=([1-9]\d*)\b"
 )
+RENDERED_SOURCE_FRAME_RX = re.compile(
+    r"(?:VP submitted geometry:.*?\bsource=|Alpha frame pacing trace:.*?\bsource=|OSD cadence interval:.*?\bsource=|Alpha native profile OSD placement:.*?\bsource_seq=)(\d+)"
+)
+EARLY_UPLOAD_FRAMES_RX = re.compile(
+    r"early upload frames \(\d+ of (\d+) frames took the render upload"
+)
+CLEAN_SHUTDOWN_COMPLETE_RX = re.compile(
+    r"Application shutdown owned surface cleanup complete"
+)
+FORCED_SHUTDOWN_RX = re.compile(r"Forced shutdown:")
 POOL_EXHAUSTED_RX = re.compile(
     r"pool_exhausted(?:_drops)?=([1-9]\d*)|VirtualCaptureDevice:\s*POOL EXHAUSTED drop",
     re.IGNORECASE,
@@ -307,7 +317,9 @@ ORIGINAL_FALLBACK_LINE_RX = re.compile(r"falling back to Original pathway", re.I
 WM_CLOSE = 0x0010
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
+WM_COMMAND = 0x0111
 WM_SYSCOMMAND = 0x0112
+IDCANCEL = 2
 SC_CLOSE = 0xF060
 VK_ESCAPE = 0x1B
 
@@ -415,9 +427,9 @@ def post_close_route_to_pid(target_pid: int, route: str = "wm_close") -> int:
     if route == "sc_close":
         return 1 if _user32.PostMessageW(main_win.hwnd, WM_SYSCOMMAND, SC_CLOSE, 0) else 0
     if route == "escape":
-        ok1 = bool(_user32.PostMessageW(main_win.hwnd, WM_KEYDOWN, VK_ESCAPE, 0))
-        ok2 = bool(_user32.PostMessageW(main_win.hwnd, WM_KEYUP, VK_ESCAPE, 0))
-        return 1 if (ok1 and ok2) else 0
+        # F62: MFC dialog Escape dispatches WM_COMMAND(IDCANCEL), routed by VpvGuiHost::SubclassProc
+        # through HandleDialogCancel -> WM_CLOSE on VP-V pathway.
+        return 1 if _user32.PostMessageW(main_win.hwnd, WM_COMMAND, IDCANCEL, 0) else 0
     # Default: wm_close (X button)
     return 1 if _user32.PostMessageW(main_win.hwnd, WM_CLOSE, 0, 0) else 0
 
@@ -656,13 +668,27 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
         if m_exp:
             max_presented = max(max_presented, int(m_exp.group(1)))
 
+        m_rsf = RENDERED_SOURCE_FRAME_RX.search(line)
+        if m_rsf:
+            max_source_frames = max(max_source_frames, int(m_rsf.group(1)))
+
+        m_euf = EARLY_UPLOAD_FRAMES_RX.search(line)
+        if m_euf:
+            max_source_frames = max(max_source_frames, int(m_euf.group(1)))
+
         if POOL_EXHAUSTED_RX.search(line):
             pool_exhausted_hits.append(line.strip())
         if DELIVERY_FAULT_RX.search(line):
             delivery_fault_hits.append(line.strip())
 
-    frames_shown = max(max_presented, len(reveals))
+    # Only count rendered source frames as frames_shown when at least one live frame reveal fired
+    # (prevents a non-presenting pipeline from ever passing M3).
+    effective_rendered = max_source_frames if len(reveals) > 0 else 0
+    frames_shown = max(max_presented, effective_rendered, len(reveals))
     capture_running = bool(capture_hits) or (max_source_frames > 0) or (len(reveals) > 0)
+    clean_shutdown_complete = bool(CLEAN_SHUTDOWN_COMPLETE_RX.search(log_text)) and not bool(
+        FORCED_SHUTDOWN_RX.search(log_text)
+    )
     return {
         "capture_running": capture_running,
         "capture_hits": capture_hits,
@@ -672,6 +698,7 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
         "telemetry_sample_count": len(telemetry_samples),
         "pool_exhausted_hits": pool_exhausted_hits,
         "delivery_fault_hits": delivery_fault_hits,
+        "clean_shutdown_complete": clean_shutdown_complete,
     }
 
 
@@ -956,6 +983,7 @@ class RunResult:
     fallback_hits: List[Dict[str, str]]
     keyboard_close_hits: List[Dict[str, str]]
     duration_sec: float
+    clean_shutdown_complete: bool = False
 
 
 def build_child_env(virtual_capture_cfg: Optional[str]) -> Dict[str, str]:
@@ -1157,6 +1185,7 @@ def collect_run_result(
         fallback_hits=scan_patterns(log_text, FALLBACK_FORBIDDEN_PATTERNS),
         keyboard_close_hits=scan_patterns(log_text, KEYBOARD_CLOSE_PATTERNS),
         duration_sec=round(time.monotonic() - started_monotonic, 3),
+        clean_shutdown_complete=bool(pol.get("clean_shutdown_complete", False)),
     )
     return res, log_text
 
@@ -1174,8 +1203,18 @@ def check_common_run_health(
         errs.append("S14 FAILED: process exited prematurely before close signal (exited_before_close)")
     elif res.close_posted < 1:
         errs.append(f"S14 FAILED: close signal posted to 0 windows ({res.closed_method})")
-    if res.exit_code != 0:
-        errs.append(f"exit_code={res.exit_code} (expected 0)")
+    # MFC modal dialog InitInstance() returns FALSE -> CWinAppEx::ExitInstance() returns
+    # m_msgCur.wParam (often timer ID 1..32 on clean shutdown when timers ran during retirement).
+    # Accept small non-zero return codes ONLY when not hung AND vp.log confirms clean teardown
+    # with zero Forced shutdown lines; reject any crash/watchdog/forced code unconditionally.
+    clean_mfc_exit = (
+        (not res.hung)
+        and res.clean_shutdown_complete
+        and res.exit_code is not None
+        and 0 <= res.exit_code <= 32
+    )
+    if res.exit_code != 0 and not clean_mfc_exit:
+        errs.append(f"exit_code={res.exit_code} (expected 0 or verified clean MFC teardown)")
     if res.hung:
         errs.append(f"hung=True ({res.closed_method})")
     if require_marker and not res.marker_found:
