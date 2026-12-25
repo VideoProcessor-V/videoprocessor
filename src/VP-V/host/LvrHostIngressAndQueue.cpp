@@ -1218,7 +1218,8 @@ void VpvHostAccess::OnConvertedPublished(
 // VPV-GATED
 void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 {
-	if (OriginalPathwayOf(r))
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
 		return;
 	CollectPreviewAheadImpl(r, true);
 }
@@ -1226,7 +1227,8 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 // VPV-GATED (F34 point 4 arrival walk: skips queuedAheadCounts histogram increment)
 void VpvHostAccess::CollectPreviewAheadForArrival(LibplaceboVideoRenderer& r)
 {
-	if (OriginalPathwayOf(r))
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
 		return;
 	CollectPreviewAheadImpl(r, false);
 }
