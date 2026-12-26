@@ -1794,12 +1794,20 @@ struct VpvGuiHost::Detail
 	static void OnWindowNcDestroy(HWND hwnd, CVideoProcessorDlg& dlg)
 	{
 		OnWindowDestroy(hwnd, dlg);
-		// N6: MFC modal dialog InitInstance() returns FALSE so CWinThread::ExitInstance()
+		// N6 / R12: MFC modal dialog InitInstance() returns FALSE so CWinThread::ExitInstance()
 		// returns AfxGetThreadState()->m_msgCur.wParam — which still holds the last pumped
-		// modal message (e.g. renderer retirement token 1/2 or timer ID). On clean close
-		// (m_wantToTerminate set via OnClose), clear stale m_msgCur.wParam so clean exit
-		// returns 0 while preserving non-zero startupExitCode and abnormal/fatal exits.
-		if (dlg.m_wantToTerminate)
+		// modal message (e.g. renderer retirement token 1/2 or timer ID). Only clear stale
+		// m_msgCur.wParam on a genuine normal close (m_wantToTerminate set via OnClose,
+		// m_nModalResult == S_OK / 0, and renderer not in RENDERSTATE_FAILED); never clear
+		// after fatal/abnormal modal results (S_FALSE, IDABORT, -1) or failed renderer state.
+		// Note: Bill's CVideoProcessorDlg::_FatalError (VideoProcessorDlg.cpp:13464-13481)
+		// sets no observable flag on `dlg` before calling OnClose() -> EndDialog(S_OK), so
+		// preserving exit code for mid-playback deferred _FatalError requires a Bill-file hook
+		// (outside src/VP-V/ scope; pending Owner waiver). The soak harness independently
+		// detects any "Fatal error" window and deferred-fatal log line.
+		if (dlg.m_wantToTerminate &&
+			dlg.m_nModalResult == 0 &&
+			dlg.m_rendererState != RendererState::RENDERSTATE_FAILED)
 		{
 			if (_AFX_THREAD_STATE* threadState = AfxGetThreadState())
 				threadState->m_msgCur.wParam = 0;

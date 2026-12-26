@@ -442,6 +442,7 @@ void VpvHostAccess::OnQueueFlush(
 	if (!s)
 		return;
 	s->lastBackfilledBypassedAnalysisSeq = 0;
+	s->soakStopSnapshotCaptured.store(false, std::memory_order_release);
 	s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
 	s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
 	s->hasDequeuedTimingTimestamp.store(false, std::memory_order_release);

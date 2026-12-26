@@ -774,7 +774,7 @@ void VpvHostAccess::AfterPresent(
 {
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
-		return OnOriginalAfterPresent(static_cast<void*>(&h), renderImage, target, sourceSequence, frameGeneration, rendered, submitted, swapEndQpc);
+		return OnOriginalAfterPresent(static_cast<void*>(&h), renderImage, target, sourceSequence, frameGeneration, rendered, submitted, cadenceRepeat, swapEndQpc);
 	AfterPresent(
 		static_cast<void*>(&h), renderImage, target, frameParams, sourceSequence,
 		frameGeneration, rendered, submitted, cadenceRepeat, swapEndQpc,

@@ -1499,10 +1499,40 @@ void VpvHostAccess::OnOriginalAfterRender(void* h, bool rendered) noexcept
 	{
 		DrainOriginalPathwayRenderThreadIfPending(h);
 	}
-	catch (...) {}
+	catch (const std::exception& e)
+	{
+		static std::atomic<uint64_t> s_origDrainFaults(0);
+		const uint64_t n = s_origDrainFaults.fetch_add(1u, std::memory_order_relaxed) + 1u;
+		if (n <= 3u || (n & 255u) == 0u)
+		{
+			try
+			{
+				DebugLog::Log(
+					"VpvHostAccess::OnOriginalAfterRender: DrainOriginalPathwayRenderThreadIfPending exception (count=%llu): %s",
+					static_cast<unsigned long long>(n),
+					e.what() ? e.what() : "unknown");
+			}
+			catch (...) {}
+		}
+	}
+	catch (...)
+	{
+		static std::atomic<uint64_t> s_origDrainUnknownFaults(0);
+		const uint64_t n = s_origDrainUnknownFaults.fetch_add(1u, std::memory_order_relaxed) + 1u;
+		if (n <= 3u || (n & 255u) == 0u)
+		{
+			try
+			{
+				DebugLog::Log(
+					"VpvHostAccess::OnOriginalAfterRender: DrainOriginalPathwayRenderThreadIfPending unknown exception (count=%llu)",
+					static_cast<unsigned long long>(n));
+			}
+			catch (...) {}
+		}
+	}
 	if (!rendered)
 		return;
-	if (ImplState* s = VpvHostStore::FindImpl(h))
+	if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(h))
 	{
 		if (s->soakOutputCapture.IsArmed())
 			s->soakOutputCapture.StageRenderedBackbuffer(s->d3d11, s->swapchain, s->vpOwnedSwapchain.p);
@@ -1517,14 +1547,17 @@ void VpvHostAccess::OnOriginalAfterPresent(
 	uint64_t frameGeneration,
 	bool rendered,
 	bool submitted,
+	bool cadenceRepeat,
 	int64_t swapEndQpc) noexcept
 {
 	if (!rendered || !submitted)
 		return;
-	ImplState* s = VpvHostStore::FindImpl(h);
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(h);
 	if (!s)
 		return;
 	s->presentedFrameCount.fetch_add(1u, std::memory_order_relaxed);
+	if (cadenceRepeat)
+		s->presentedRepeatCount.fetch_add(1u, std::memory_order_relaxed);
 	s->lastPresentedGeneration.store(frameGeneration, std::memory_order_relaxed);
 	s->lastPresentedPathwayOriginal.store(true, std::memory_order_relaxed);
 	if (s->soakOutputCapture.IsArmed())
@@ -1654,11 +1687,13 @@ void VpvHostAccess::AfterPresent(
 {
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
-		return OnOriginalAfterPresent(h, renderImage, target, sourceSequence, frameGeneration, rendered, submitted, swapEndQpc);
+		return OnOriginalAfterPresent(h, renderImage, target, sourceSequence, frameGeneration, rendered, submitted, cadenceRepeat, swapEndQpc);
 	ImplState& s = VpvHostStore::ImplOf(h);
 	if (rendered && submitted)
 	{
 		s.presentedFrameCount.fetch_add(1u, std::memory_order_relaxed);
+		if (cadenceRepeat)
+			s.presentedRepeatCount.fetch_add(1u, std::memory_order_relaxed);
 		s.lastPresentedGeneration.store(frameGeneration, std::memory_order_relaxed);
 		s.lastPresentedPathwayOriginal.store(false, std::memory_order_relaxed);
 		if (s.soakOutputCapture.IsArmed())

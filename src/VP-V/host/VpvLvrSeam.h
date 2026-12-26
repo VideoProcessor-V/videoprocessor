@@ -588,7 +588,7 @@ struct VpvHostAccess
 		double& presentationTargetLeadMs,
 		double captureRateHz);
 	static void OnOriginalAfterRender(void* h, bool rendered) noexcept;
-	static void OnOriginalAfterPresent(void* h, const pl_frame& renderImage, const pl_frame& target, uint64_t sourceSequence, uint64_t frameGeneration, bool rendered, bool submitted, int64_t swapEndQpc) noexcept;
+	static void OnOriginalAfterPresent(void* h, const pl_frame& renderImage, const pl_frame& target, uint64_t sourceSequence, uint64_t frameGeneration, bool rendered, bool submitted, bool cadenceRepeat, int64_t swapEndQpc) noexcept;
 
 	template<class HostImpl>
 	static void AfterPresent(

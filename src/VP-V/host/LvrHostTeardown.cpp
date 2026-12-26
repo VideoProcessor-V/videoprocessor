@@ -75,18 +75,39 @@ namespace
 		catch (...) {}
 	}
 
-	void EmitSoakPresentSummary(VpvHostAccess::ImplState& s, bool allowZero) noexcept
+	void EmitSoakPresentSummary(
+		VpvHostAccess::ImplState& s,
+		bool allowZero,
+		bool allowLiveRendererLookup) noexcept
 	{
-		// Emit the exact delta of newly presented frames since the last summary so
-		// GPU device recreates on the same ImplState never double-count or lose frames,
-		// while still emitting a single zero-frame summary if torn down before first present.
+		// Emit the exact delta of newly presented frames and cadence repeats (plus player
+		// cumulative drop total, stop-time queue depth, and scene-correction repeats) since
+		// the last summary so GPU device recreates on the same ImplState never double-count
+		// or lose frames, while still emitting a single zero-frame summary if torn down
+		// before first present.
 		const uint64_t total = s.presentedFrameCount.load(std::memory_order_acquire);
 		const uint64_t alreadyLogged = s.presentedFramesLogged.exchange(total, std::memory_order_acq_rel);
 		const uint64_t delta = (total >= alreadyLogged) ? (total - alreadyLogged) : total;
+		const uint64_t totalRepeats = s.presentedRepeatCount.load(std::memory_order_acquire);
+		const uint64_t repeatsLogged = s.presentedRepeatsLogged.exchange(totalRepeats, std::memory_order_acq_rel);
+		const uint64_t repeatDelta = (totalRepeats >= repeatsLogged) ? (totalRepeats - repeatsLogged) : totalRepeats;
 		const bool hadAnyLogged = s.presentedSummaryLoggedAny.load(std::memory_order_acquire);
 		if (delta == 0u && (!allowZero || hadAnyLogged))
 			return;
 		s.presentedSummaryLoggedAny.store(true, std::memory_order_release);
+
+		// Acquire before reading payload fields published before release in CaptureSoakStopSnapshot.
+		const bool haveSnapshot = s.soakStopSnapshotCaptured.load(std::memory_order_acquire);
+		uint64_t droppedTotal = s.soakStopDroppedTotal.load(std::memory_order_relaxed);
+		uint64_t queueDepth = s.soakStopQueueDepth.load(std::memory_order_relaxed);
+		uint64_t sceneRepeats = s.soakStopSceneRepeats.load(std::memory_order_relaxed);
+		if (!haveSnapshot && allowLiveRendererLookup && s.ownerRenderer)
+		{
+			if (const VpvHostAccess::RendererState* const rs = VpvHostStore::FindRenderer(s.ownerRenderer))
+			{
+				VpvHostAccess::RendererState::ReadSoakAtomicCounters(rs->bill, droppedTotal, sceneRepeats);
+			}
+		}
 		try
 		{
 			const uint64_t gen = (s.diagRendererGeneration > 0u)
@@ -97,10 +118,15 @@ namespace
 				: (s.unattachedOriginalLock.load(std::memory_order_acquire) ||
 				   s.pipelineSlots.OriginalPathway());
 			DebugLog::Log(
-				"SoakV3PresentSummary: presented_frames=%llu pathway=%s generation=%llu",
+				"SoakV3PresentSummary: presented_frames=%llu pathway=%s generation=%llu "
+				"dropped_total=%llu queue_depth=%llu repeated_frames=%llu scene_repeats=%llu",
 				static_cast<unsigned long long>(delta),
 				isOriginal ? "original" : "vpv",
-				static_cast<unsigned long long>(gen));
+				static_cast<unsigned long long>(gen),
+				static_cast<unsigned long long>(droppedTotal),
+				static_cast<unsigned long long>(queueDepth),
+				static_cast<unsigned long long>(repeatDelta),
+				static_cast<unsigned long long>(sceneRepeats));
 		}
 		catch (...) {}
 	}
@@ -120,6 +146,35 @@ void VpvResetLastAcceptedVpvConfig(const void* rendererKey) noexcept;
 void* VpvHostAccess::RendererState::BillImplPtr(const LibplaceboVideoRenderer& billRenderer) noexcept
 {
 	return static_cast<void*>(billRenderer.m_impl.get());
+}
+
+void VpvHostAccess::RendererState::ReadSoakAtomicCounters(
+	const LibplaceboVideoRenderer& billRenderer,
+	uint64_t& droppedTotal,
+	uint64_t& sceneRepeats) noexcept
+{
+	droppedTotal = billRenderer.m_droppedFrames.load(std::memory_order_acquire);
+	sceneRepeats = billRenderer.m_sceneCorrectionRepeatCount.load(std::memory_order_acquire);
+}
+
+void VpvHostAccess::RendererState::CaptureSoakStopSnapshot(
+	LibplaceboVideoRenderer& billRenderer,
+	uint64_t& droppedTotal,
+	uint64_t& queueDepth,
+	uint64_t& sceneRepeats) noexcept
+{
+	try
+	{
+		// Read all three counters coherently inside m_queueMutex to avoid torn drop/queue snapshots.
+		std::lock_guard<std::mutex> guard(billRenderer.m_queueMutex);
+		ReadSoakAtomicCounters(billRenderer, droppedTotal, sceneRepeats);
+		queueDepth = static_cast<uint64_t>(billRenderer.m_frameQueue.size());
+	}
+	catch (...)
+	{
+		ReadSoakAtomicCounters(billRenderer, droppedTotal, sceneRepeats);
+		queueDepth = 0u;
+	}
 }
 
 void VpvHostAccess::RendererState::JoinWorkerThreadsForDestroy(LibplaceboVideoRenderer& billRenderer)
@@ -203,6 +258,19 @@ namespace VpvHostTeardown
 				}
 				if (s)
 				{
+					if (ctx.renderer)
+					{
+						// Capture pre-join snapshot (overwritable — refreshed post-join in RendererDestroying)
+						// and publish payload fields strictly BEFORE soakStopSnapshotCaptured release store.
+						uint64_t droppedTotal = 0u;
+						uint64_t queueDepth = 0u;
+						uint64_t sceneRepeats = 0u;
+						RendererState::CaptureSoakStopSnapshot(*ctx.renderer, droppedTotal, queueDepth, sceneRepeats);
+						s->soakStopDroppedTotal.store(droppedTotal, std::memory_order_relaxed);
+						s->soakStopQueueDepth.store(queueDepth, std::memory_order_relaxed);
+						s->soakStopSceneRepeats.store(sceneRepeats, std::memory_order_relaxed);
+						s->soakStopSnapshotCaptured.store(true, std::memory_order_release);
+					}
 					s->hasDequeuedTimingTimestamp.store(false, std::memory_order_release);
 					s->vpvExitLatencyMs.store(-1.0, std::memory_order_release);
 					s->rebaseWarmup.Cancel();
@@ -235,9 +303,20 @@ namespace VpvHostTeardown
 					{
 						// Derived ~Vpv::Renderer runs BEFORE base ~LibplaceboVideoRenderer::RetireOutput():
 						// clear Bill's scene-seam demand before firing GpuReleased in Stage 5 while
-						// m_impl and d3d11->gpu are still live.
+						// m_impl and d3d11->gpu are still live. Also refresh the authoritative soak
+						// stop snapshot strictly post-join (after worker threads have stopped).
 						if (ImplState* bound = VpvHostStore::FindImpl(static_cast<void*>(rs->m_boundImpl)))
+						{
+							uint64_t droppedTotal = 0u;
+							uint64_t queueDepth = 0u;
+							uint64_t sceneRepeats = 0u;
+							RendererState::CaptureSoakStopSnapshot(*ctx.renderer, droppedTotal, queueDepth, sceneRepeats);
+							bound->soakStopDroppedTotal.store(droppedTotal, std::memory_order_relaxed);
+							bound->soakStopQueueDepth.store(queueDepth, std::memory_order_relaxed);
+							bound->soakStopSceneRepeats.store(sceneRepeats, std::memory_order_relaxed);
+							bound->soakStopSnapshotCaptured.store(true, std::memory_order_release);
 							VpvHostInternal::ClearSceneSeamDemand(bound->vpv.sourceAnalysis, bound);
+						}
 					}
 				}
 				return;
@@ -314,7 +393,7 @@ namespace VpvHostTeardown
 			if (ctx.reason == TeardownReason::GpuReleased)
 			{
 				s->soakOutputCapture.Release();
-				EmitSoakPresentSummary(*s, true);
+				EmitSoakPresentSummary(*s, true, true);
 			}
 			VpvClearAnalysisCaches(s);
 			s->vpUploadedRepr = VpvUploadedRepr{};
@@ -567,7 +646,7 @@ namespace VpvHostTeardown
 			if (!s)
 				return;
 			s->soakOutputCapture.Release();
-			EmitSoakPresentSummary(*s, true);
+			EmitSoakPresentSummary(*s, true, false);
 			VpvDrainEarlyUploadWorker(s);
 			VpvClearAnalysisCaches(s);
 			VpSkeleton::VramUsers::Instance().WithdrawAll(s);

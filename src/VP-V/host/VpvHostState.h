@@ -1162,13 +1162,20 @@ struct VpvHostAccess::ImplState
 	std::atomic<int64_t> dequeuedTimingTimestamp{ 0 };
 	std::atomic<bool> hasDequeuedTimingTimestamp{ false };
 	std::atomic<double> vpvExitLatencyMs{ -1.0 };
-	// Soak V3 N1/N3/N4: authoritative rendered+submitted frame count (VP-V & Original)
-	// and env-gated rendered-output capture (inert unless both soak env vars are set).
+	// Soak V3 N1/N3/N4: authoritative rendered+submitted frame count (VP-V & Original),
+	// stop-time drop/queue/repeat accounting (R3/R7), and env-gated rendered-output
+	// capture (inert unless both soak env vars are set).
 	std::atomic<uint64_t> presentedFrameCount{ 0 };
 	std::atomic<uint64_t> presentedFramesLogged{ 0 };
+	std::atomic<uint64_t> presentedRepeatCount{ 0 };
+	std::atomic<uint64_t> presentedRepeatsLogged{ 0 };
 	std::atomic<uint64_t> lastPresentedGeneration{ 0 };
 	std::atomic<bool> lastPresentedPathwayOriginal{ false };
 	std::atomic<bool> presentedSummaryLoggedAny{ false };
+	std::atomic<uint64_t> soakStopDroppedTotal{ 0 };
+	std::atomic<uint64_t> soakStopQueueDepth{ 0 };
+	std::atomic<uint64_t> soakStopSceneRepeats{ 0 };
+	std::atomic<bool> soakStopSnapshotCaptured{ false };
 	Vpv::SoakV3::SoakOutputCapture soakOutputCapture;
 	std::function<bool()> dejudderNextFrameArrived;
 
@@ -1684,6 +1691,15 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	// ---- Friend-access teardown & queue-flight helpers ----
 	static void* BillImplPtr(const LibplaceboVideoRenderer& billRenderer) noexcept;
 	static void JoinWorkerThreadsForDestroy(LibplaceboVideoRenderer& billRenderer);
+	static void ReadSoakAtomicCounters(
+		const LibplaceboVideoRenderer& billRenderer,
+		uint64_t& droppedTotal,
+		uint64_t& sceneRepeats) noexcept;
+	static void CaptureSoakStopSnapshot(
+		LibplaceboVideoRenderer& billRenderer,
+		uint64_t& droppedTotal,
+		uint64_t& queueDepth,
+		uint64_t& sceneRepeats) noexcept;
 	// Caller must hold r.m_queueMutex (and have checked !fileSource where policy exempts file frames).
 	// Pops front() from bill.m_frameQueue, preserves/erases frameMeta & propagates stateTransitionBefore,
 	// marks ActivePictureTimeline discarded, releases source buffer, increments m_droppedFrames. Never notifies/logs.
