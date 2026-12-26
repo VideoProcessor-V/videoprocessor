@@ -99,6 +99,7 @@ namespace
 
 // ImplState render/entrance/phase-timeline .inl bodies (PhaseTimeline.inl and
 // EntranceHostMembers.inl MUST stay in the same TU for DrawVpPhasePicture template).
+#include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
 #include <VP-V/modules/motion/consumers/PhaseTimeline.inl>
 #include <VP-V/segments/CoreSegments.inl>
 #include <VP-V/segments/EntranceHostMembers.inl>
@@ -2087,8 +2088,7 @@ namespace
 // Must-Fix #4 (F34 A7): test-only export driving the REAL VpvHostAccess::OnEntrance host path
 // with 12 frames (8+4 window, queueAhead = 4). Fails immediately if LvrHostRenderEntrance.cpp:1488
 // (s.OfferGrainSeparationFrame) is removed because hasOffer / offerSeq / settledBack / settledAhead remain 0.
-extern "C" __declspec(dllexport) int __cdecl
-VideoProcessorLibplaceboGrainOnEntranceForTest(void* outVoid, size_t outSize)
+int VpvHostAccess::RendererState::RunGrainOnEntranceForTest(void* outVoid, size_t outSize) noexcept
 {
 	if (outVoid == nullptr || outSize != sizeof(GrainOnEntranceTestOut))
 		return -1;
@@ -2161,5 +2161,11 @@ VideoProcessorLibplaceboGrainOnEntranceForTest(void* outVoid, size_t outSize)
 	{
 		return -1;
 	}
+}
+
+extern "C" __declspec(dllexport) int __cdecl
+VideoProcessorLibplaceboGrainOnEntranceForTest(void* outVoid, size_t outSize)
+{
+	return VpvHostAccess::RendererState::RunGrainOnEntranceForTest(outVoid, outSize);
 }
 

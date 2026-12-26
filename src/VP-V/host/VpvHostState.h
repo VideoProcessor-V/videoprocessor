@@ -1724,7 +1724,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	std::atomic<bool> m_hasAcceptedDriveSnapshot{ false };
 	std::atomic<bool> m_acceptedDriveProjectorRuns{ false };
 	// F43: count of stale-backlog recoveries promoted to immediate skip when planned/elapsed draw exceeds budget.
-	std::atomic<uint64_t> m_unaffordableRecoverySkipCount{ 0 };
+	mutable std::atomic<uint64_t> m_unaffordableRecoverySkipCount{ 0 };
 	// Last member: unregisters before any state above is destroyed.
 	Vpv::Ingress::HostBinding m_ingressBinding;
 
@@ -1742,6 +1742,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	bool PopFrontWithMetaAndTransitionLocked();
 	static int RunQueueFlightCycleForTest(void* outVoid) noexcept;
 	static int RunUnaffordableRecoveryForTest(void* outVoid) noexcept;
+	static int RunGrainOnEntranceForTest(void* outVoid, size_t outSize) noexcept;
 
 	// ---- Methods implemented in Queue/Ingress/TimedFile/Status .inl files ----
 	LedDrive::HostContext DynamicDriveContext() const;
