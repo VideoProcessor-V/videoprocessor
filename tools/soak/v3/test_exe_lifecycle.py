@@ -55,6 +55,7 @@ import json
 import math
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -81,8 +82,19 @@ STATUS_FAIL = "FAIL"
 STATUS_TOO_SLOW_TO_JUDGE = "TOO_SLOW_TO_JUDGE"
 STATUS_UNVERIFIED = "UNVERIFIED"
 STATUS_SKIPPED = "SKIPPED"
+STATUS_NOT_JUDGED = "NOT_JUDGED"
 STATUS_INCOMPLETE = "INCOMPLETE"
 STATUS_INCOMPLETE_DEV_ALLOWED = "INCOMPLETE_DEV_ALLOWED"
+
+FULLSCREEN_WINDOW_CLASS = "Fullscreen Window"
+FATAL_ERROR_WINDOW_TITLE = "fatal error"
+DEPLOYED_PROTECTED_ROOTS: Tuple[str, ...] = (
+    r"c:\program files",
+    r"c:\program files (x86)",
+    r"c:\programdata",
+    r"c:\videoprocessor\vp",
+    r"c:\videoprocessor",
+)
 
 # Diagnostic restart-reason log patterns (recorded alongside numeric renderer generation count).
 RESTART_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
@@ -283,8 +295,11 @@ CAPTURE_RUNNING_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
 FIRST_LIVE_FRAME_REVEAL_RX = re.compile(
     r"Renderer transition: process=\d+ generation=(\d+) event=first-live-frame-reveal"
 )
+# R3 / R7: Extended summary line with player final drop total, queue depth at stop, and repeats.
 SOAK_PRESENT_SUMMARY_RX = re.compile(
     r"SoakV3PresentSummary:\s+presented_frames=(\d+)\s+pathway=(vpv|original)\s+generation=(\d+)"
+    r"(?:\s+dropped_total=(\d+)\s+queue_depth=(\d+)\s+repeated_frames=(\d+)"
+    r"(?:\s+scene_repeats=(\d+))?)?"
 )
 SOAK_OUTPUT_CAPTURE_CLOSED_RX = re.compile(
     r"SoakV3OutputCapture:\s+closed\s+path=.*?\bframes_captured=(\d+)\s+errors=(\d+)"
@@ -292,12 +307,31 @@ SOAK_OUTPUT_CAPTURE_CLOSED_RX = re.compile(
 ALPHA_TELEMETRY_RX = re.compile(
     r"Alpha presentation telemetry: generation=(\d+).*?\bsource=(\d+)\s+presented=(\d+)(?:.*?\bsession_frames=(\d+))?"
 )
-# N2 / N9: Player drops, hard overflow, render stalls, bound GPU adapter, and feeder delivery stats.
+# N2 / N9 / R3: Player drops, held-backlog sheds, hard overflow, render stalls, bound GPU adapter, and feeder delivery stats.
 DXGI_ADAPTER_RX = re.compile(
     r"libplacebo DXGI adapter:\s+name=(.+?)\s+luid="
 )
 BACKLOG_RECOVERY_RX = re.compile(
     r"Alpha backlog recovery:.*?generation=(\d+).*?trigger=(\S+).*?render_cycle_ms=([0-9.]+).*?dropped=(\d+)\s+dropped_total=(\d+)"
+)
+HELD_BACKLOG_SHED_RX = re.compile(
+    r"VP held backlog shed:\s+dropped=(\d+)\s+queueBefore=(\d+)\s+target=(\d+)"
+)
+LOG_TIMESTAMP_RX = re.compile(
+    r"^\s*\[?(?:(\d{4}-\d{2}-\d{2})[T\s])?(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?\]?"
+)
+SHADER_COMPILE_RX = re.compile(
+    r"shader.*compil|pl_cache.*\+\d+\s+objects|\+(\d+)\s+objects\s+at\s+source\s+seq",
+    re.IGNORECASE,
+)
+FATAL_ERROR_LOG_RX = re.compile(
+    r"Fatal termination deferred through renderer stop/retirement state machine|"
+    r"configuration has unknown section \[vpv\]",
+    re.IGNORECASE,
+)
+VIRTUAL_FEEDER_ARMED_RX = re.compile(
+    r"VP-V virtual capture feeder ARMED",
+    re.IGNORECASE,
 )
 HARD_OVERFLOW_RX = re.compile(r"\bhard overflow\b", re.IGNORECASE)
 VC_STATS_RX = re.compile(
@@ -386,6 +420,12 @@ if IS_WINDOWS:
     _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     _user32.GetWindowTextW.restype = ctypes.c_int
 
+    _user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _user32.GetClassNameW.restype = ctypes.c_int
+
+    _user32.EnumChildWindows.argtypes = [wintypes.HWND, _WNDENUMPROC, wintypes.LPARAM]
+    _user32.EnumChildWindows.restype = wintypes.BOOL
+
     _user32.IsWindowVisible.argtypes = [wintypes.HWND]
     _user32.IsWindowVisible.restype = wintypes.BOOL
 
@@ -473,6 +513,7 @@ class WindowInfo:
     pid: int
     title: str
     visible: bool
+    class_name: str = ""
 
 
 def enum_windows_for_pid(target_pid: int) -> List[WindowInfo]:
@@ -492,6 +533,9 @@ def enum_windows_for_pid(target_pid: int) -> List[WindowInfo]:
                 title = buf.value
             else:
                 title = ""
+            cbuf = ctypes.create_unicode_buffer(256)
+            clen = _user32.GetClassNameW(hwnd, cbuf, 256)
+            class_name = cbuf.value if clen > 0 else ""
             visible = bool(_user32.IsWindowVisible(hwnd))
             matches.append(
                 WindowInfo(
@@ -499,6 +543,7 @@ def enum_windows_for_pid(target_pid: int) -> List[WindowInfo]:
                     pid=int(owner_pid.value),
                     title=title,
                     visible=visible,
+                    class_name=class_name,
                 )
             )
         return True
@@ -506,6 +551,66 @@ def enum_windows_for_pid(target_pid: int) -> List[WindowInfo]:
     enum_proc = _WNDENUMPROC(_callback)
     _user32.EnumWindows(enum_proc, 0)
     return matches
+
+
+def _read_child_window_texts(hwnd: int) -> List[str]:
+    if not IS_WINDOWS or not hwnd:
+        return []
+    texts: List[str] = []
+
+    def _child_cb(child_hwnd: int, _lparam: int) -> bool:
+        length = _user32.GetWindowTextLengthW(child_hwnd)
+        if length > 0:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            _user32.GetWindowTextW(child_hwnd, buf, length + 1)
+            txt = buf.value.strip()
+            if txt and txt.upper() not in ("OK", "CANCEL", "YES", "NO"):
+                texts.append(txt)
+        return True
+
+    _user32.EnumChildWindows(hwnd, _WNDENUMPROC(_child_cb), 0)
+    return texts
+
+
+def find_fatal_error_windows(target_pid: int, dismiss: bool = False) -> List[str]:
+    """R12 / Must-Fix #6: Detect any window whose title contains 'Fatal error' (substring,
+    case-insensitive) owned by `target_pid` and capture its body text."""
+    if not IS_WINDOWS or target_pid <= 0:
+        return []
+    found: List[str] = []
+    for win in enum_windows_for_pid(target_pid):
+        if FATAL_ERROR_WINDOW_TITLE in win.title.strip().lower():
+            body_parts = _read_child_window_texts(win.hwnd)
+            detail = " | ".join(body_parts) if body_parts else "(no dialog body text)"
+            found.append(f"Fatal error dialog (hwnd={win.hwnd}): {detail}")
+            if dismiss:
+                try:
+                    _user32.PostMessageW(win.hwnd, WM_CLOSE, 0, 0)
+                except Exception:
+                    pass
+    return found
+
+
+def sleep_watching_for_fatal(
+    pid: int,
+    duration_sec: float,
+    fatal_out: Optional[List[str]] = None,
+    poll_sec: float = 1.0,
+) -> bool:
+    """Sleep up to `duration_sec` while polling for any 'Fatal error' dialog every `poll_sec`
+    (1.0 s derived poll interval balances prompt abort vs minimal EnumWindows overhead).
+    Returns True if a fatal error dialog was detected (exiting sleep early)."""
+    deadline = time.monotonic() + max(0.0, float(duration_sec))
+    while True:
+        hits = find_fatal_error_windows(pid, dismiss=True)
+        if hits:
+            if fatal_out is not None:
+                fatal_out.extend(hits)
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return False
+        time.sleep(min(max(0.1, float(poll_sec)), remaining))
 
 
 def select_main_window(windows: Sequence[WindowInfo]) -> Optional[WindowInfo]:
@@ -573,12 +678,28 @@ def is_window_fullscreen(hwnd: int) -> bool:
     return (style & WS_CAPTION) == 0
 
 
+def is_fullscreen_active_for_windows(windows: Sequence[WindowInfo]) -> bool:
+    """R8: Pure helper — True when any visible owned window is Bill's separate 'Fullscreen Window'."""
+    for win in windows:
+        if win.visible and win.class_name == FULLSCREEN_WINDOW_CLASS:
+            return True
+    return False
+
+
+def is_fullscreen_active_for_pid(target_pid: int) -> bool:
+    """R8: Detect fullscreen via either Bill's separate 'Fullscreen Window' class OR borderless main window."""
+    windows = enum_windows_for_pid(target_pid)
+    if is_fullscreen_active_for_windows(windows):
+        return True
+    main_win = select_main_window(windows)
+    return main_win is not None and is_window_fullscreen(main_win.hwnd)
+
+
 def wait_for_fullscreen_state(target_pid: int, want_fullscreen: bool, timeout_sec: float = 3.0) -> bool:
-    """Wait until the child PID's main window enters or exits fullscreen."""
+    """Wait until the child PID enters or exits fullscreen (checking separate Fullscreen Window too)."""
     deadline = time.monotonic() + max(0.2, timeout_sec)
     while time.monotonic() < deadline:
-        main_win = select_main_window(enum_windows_for_pid(target_pid))
-        if main_win is not None and is_window_fullscreen(main_win.hwnd) == want_fullscreen:
+        if is_fullscreen_active_for_pid(target_pid) == want_fullscreen:
             return True
         time.sleep(0.1)
     return False
@@ -840,21 +961,156 @@ def parse_renderer_generations(log_text: str) -> Tuple[int, List[int], List[Dict
     return max_gen, sorted_gens, events
 
 
+def _parse_log_timestamp_sec(line: str) -> Optional[float]:
+    m = LOG_TIMESTAMP_RX.match(line)
+    if not m:
+        return None
+    hh = int(m.group(2))
+    mm = int(m.group(3))
+    ss = int(m.group(4))
+    frac_s = m.group(5) or ""
+    frac = float(f"0.{frac_s}") if frac_s else 0.0
+    return float(hh * 3600 + mm * 60 + ss) + frac
+
+
+def parse_startup_vs_steady_metrics(
+    log_text: str,
+    startup_grace_sec: float = 1.0,
+) -> Dict[str, object]:
+    """Must-Fix #5: Split run metrics strictly at `first-live-frame-reveal` + `startup_grace_sec`.
+
+    Start-up and steady play are always reported separately so warm-start / cold-cache stalls
+    never hide inside steady play and steady drops/stalls are never excused as start-up.
+    """
+    lines = log_text.splitlines()
+    start_ts: Optional[float] = None
+    reveal_line_idx: Optional[int] = None
+    reveal_ts: Optional[float] = None
+    last_ts: Optional[float] = None
+    split_line_idx: Optional[int] = None
+
+    for idx, line in enumerate(lines):
+        ts = _parse_log_timestamp_sec(line)
+        if ts is not None:
+            if start_ts is None:
+                start_ts = ts
+            if last_ts is not None and ts < last_ts - 43200.0:
+                ts += 86400.0
+            last_ts = ts
+        if reveal_line_idx is None and FIRST_LIVE_FRAME_REVEAL_RX.search(line):
+            reveal_line_idx = idx
+            reveal_ts = ts
+
+    split_basis = "no_reveal"
+    split_ts: Optional[float] = None
+    if reveal_line_idx is not None:
+        if reveal_ts is not None:
+            split_ts = reveal_ts + max(0.0, float(startup_grace_sec))
+            split_basis = f"first_live_frame_reveal+{startup_grace_sec:.2f}s"
+            for idx in range(reveal_line_idx + 1, len(lines)):
+                ts = _parse_log_timestamp_sec(lines[idx])
+                if ts is not None:
+                    if reveal_ts is not None and ts < reveal_ts - 43200.0:
+                        ts += 86400.0
+                    if ts >= split_ts:
+                        split_line_idx = idx
+                        break
+            if split_line_idx is None:
+                split_line_idx = len(lines)
+        else:
+            split_line_idx = reveal_line_idx + 1
+            split_basis = "first_live_frame_reveal_line_only(no_timestamps)"
+
+    startup_stats = {
+        "time_to_first_picture_ms": (
+            round((reveal_ts - start_ts) * 1000.0, 2)
+            if (reveal_ts is not None and start_ts is not None and reveal_ts >= start_ts)
+            else None
+        ),
+        "max_stall_ms": 0.0,
+        "stall_count": 0,
+        "backlog_recovery_drops": 0,
+        "held_backlog_shed_frames": 0,
+        "drops": 0,
+        "shader_compile_events": 0,
+    }
+    steady_stats = {
+        "duration_sec": (
+            round(max(0.0, last_ts - split_ts), 3)
+            if (last_ts is not None and split_ts is not None)
+            else 0.0
+        ),
+        "max_stall_ms": 0.0,
+        "stall_count": 0,
+        "backlog_recovery_drops": 0,
+        "held_backlog_shed_frames": 0,
+        "drops": 0,
+        "shader_compile_events": 0,
+    }
+
+    for idx, line in enumerate(lines):
+        in_steady = (split_line_idx is not None) and (idx >= split_line_idx)
+        bucket = steady_stats if in_steady else startup_stats
+
+        m_br = BACKLOG_RECOVERY_RX.search(line)
+        if m_br:
+            trigger = m_br.group(2)
+            rc_ms = float(m_br.group(3))
+            drp = int(m_br.group(4))
+            bucket["backlog_recovery_drops"] += drp
+            bucket["drops"] += drp
+            if rc_ms > bucket["max_stall_ms"]:
+                bucket["max_stall_ms"] = rc_ms
+            if trigger == "render_stall":
+                bucket["stall_count"] += 1
+
+        m_shed = HELD_BACKLOG_SHED_RX.search(line)
+        if m_shed:
+            s_drp = int(m_shed.group(1))
+            bucket["held_backlog_shed_frames"] += s_drp
+            bucket["drops"] += s_drp
+
+        if SHADER_COMPILE_RX.search(line):
+            bucket["shader_compile_events"] += 1
+
+    startup_stats["max_stall_ms"] = round(float(startup_stats["max_stall_ms"]), 3)
+    steady_stats["max_stall_ms"] = round(float(steady_stats["max_stall_ms"]), 3)
+    return {
+        "split_basis": split_basis,
+        "reveal_line_idx": reveal_line_idx,
+        "split_line_idx": split_line_idx,
+        "startup": startup_stats,
+        "steady": steady_stats,
+    }
+
+
 def parse_proof_of_life(log_text: str) -> Dict[str, object]:
-    """M3 / N1 / N2 / N3 / N9: Extract real presented frames (strictly from SoakV3PresentSummary),
-    player drops/stalls/hard-overflow, bound DXGI adapter, feeder stats, and max_held_buffers."""
+    """M3 / N1 / N2 / N3 / N9 / R3 / R7: Extract real presented frames (strictly from SoakV3PresentSummary),
+    player final drop total, queue depth at stop, repeats, held-backlog sheds, fatal log lines,
+    bound DXGI adapter, feeder stats, and max_held_buffers."""
     capture_hits = scan_patterns(log_text, CAPTURE_RUNNING_PATTERNS)
     reveals: List[Dict[str, object]] = []
     present_summaries: List[Dict[str, object]] = []
     telemetry_samples: List[Dict[str, object]] = []
     pool_exhausted_hits: List[str] = []
     delivery_fault_hits: List[str] = []
+    fatal_error_log_hits: List[str] = []
     hard_overflow_hits: List[str] = []
     osd_panels: List[Dict[str, float]] = []
 
     gpu_adapter = ""
     player_drops_by_gen: Dict[int, int] = {}
+    summary_drops_by_gen: Dict[int, int] = {}
+    summary_queue_depth_by_gen: Dict[int, int] = {}
+    summary_repeats_by_gen: Dict[int, int] = {}
+    summary_scene_repeats_by_gen: Dict[int, int] = {}
+    summary_has_accounting = False
+    summary_queue_depth = 0
+    summary_repeated_frames = 0
     backlog_recovery_events = 0
+    backlog_recovery_drops = 0
+    held_backlog_shed_events = 0
+    held_backlog_shed_frames = 0
     render_stall_count = 0
     max_render_cycle_ms = 0.0
     max_vc_delivered = 0
@@ -887,15 +1143,34 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
 
         m_sum = SOAK_PRESENT_SUMMARY_RX.search(line)
         if m_sum:
-            present_summaries.append(
-                {
-                    "line_idx": line_idx,
-                    "presented_frames": int(m_sum.group(1)),
-                    "pathway": m_sum.group(2),
-                    "generation": int(m_sum.group(3)),
-                    "line": line.strip(),
-                }
-            )
+            s_gen = int(m_sum.group(3))
+            entry: Dict[str, object] = {
+                "line_idx": line_idx,
+                "presented_frames": int(m_sum.group(1)),
+                "pathway": m_sum.group(2),
+                "generation": s_gen,
+                "line": line.strip(),
+            }
+            if m_sum.group(4) is not None:
+                summary_has_accounting = True
+                s_drop = int(m_sum.group(4))
+                s_qd = int(m_sum.group(5))
+                s_rep = int(m_sum.group(6))
+                s_sc_rep = int(m_sum.group(7)) if m_sum.group(7) is not None else 0
+                entry["dropped_total"] = s_drop
+                entry["queue_depth"] = s_qd
+                entry["repeated_frames"] = s_rep
+                entry["scene_repeats"] = s_sc_rep
+                if s_drop >= summary_drops_by_gen.get(s_gen, 0):
+                    summary_drops_by_gen[s_gen] = s_drop
+                if s_sc_rep >= summary_scene_repeats_by_gen.get(s_gen, 0):
+                    summary_scene_repeats_by_gen[s_gen] = s_sc_rep
+                # Track queue_depth & repeated_frames per generation (deltas summed per gen).
+                summary_queue_depth_by_gen[s_gen] = s_qd
+                summary_repeats_by_gen[s_gen] = summary_repeats_by_gen.get(s_gen, 0) + s_rep
+                summary_repeated_frames = sum(summary_repeats_by_gen.values())
+                summary_queue_depth = summary_queue_depth_by_gen[max(summary_queue_depth_by_gen)]
+            present_summaries.append(entry)
 
         m_cap = SOAK_OUTPUT_CAPTURE_CLOSED_RX.search(line)
         if m_cap:
@@ -925,7 +1200,9 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
             br_gen = int(m_br.group(1))
             trigger = m_br.group(2)
             rc_ms = float(m_br.group(3))
+            dropped_now = int(m_br.group(4))
             dropped_total = int(m_br.group(5))
+            backlog_recovery_drops += dropped_now
             if trigger == "render_stall":
                 render_stall_count += 1
             if rc_ms > max_render_cycle_ms:
@@ -933,8 +1210,16 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
             if dropped_total > player_drops_by_gen.get(br_gen, 0):
                 player_drops_by_gen[br_gen] = dropped_total
 
+        m_shed = HELD_BACKLOG_SHED_RX.search(line)
+        if m_shed:
+            held_backlog_shed_events += 1
+            held_backlog_shed_frames += int(m_shed.group(1))
+
         if HARD_OVERFLOW_RX.search(line):
             hard_overflow_hits.append(line.strip())
+
+        if FATAL_ERROR_LOG_RX.search(line):
+            fatal_error_log_hits.append(line.strip())
 
         m_vc = VC_STATS_RX.search(line)
         if m_vc:
@@ -973,26 +1258,43 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
         if DELIVERY_FAULT_RX.search(line):
             delivery_fault_hits.append(line.strip())
 
-    # N1 + N3: Authoritative count of real presented frames STRICTLY from SoakV3PresentSummary.
+    # N1 + N3 + R3: Authoritative count of real presented frames & drops STRICTLY from
+    # SoakV3PresentSummary, cross-checked against BOTH Alpha backlog recovery AND VP held backlog shed.
     frames_shown = sum(int(s["presented_frames"]) for s in present_summaries)
-    player_dropped_total = sum(player_drops_by_gen.values())
+    summary_dropped_total = sum(summary_drops_by_gen.values())
+    summary_scene_repeats = sum(summary_scene_repeats_by_gen.values())
+    log_drop_floor = max(sum(player_drops_by_gen.values()), backlog_recovery_drops) + held_backlog_shed_frames
+    player_dropped_total = max(summary_dropped_total, log_drop_floor) if summary_has_accounting else log_drop_floor
     capture_running = bool(capture_hits) or (max_vc_delivered > 0) or (len(reveals) > 0)
     clean_shutdown_complete = bool(CLEAN_SHUTDOWN_COMPLETE_RX.search(log_text)) and not bool(
         FORCED_SHUTDOWN_RX.search(log_text)
     )
+    startup_steady = parse_startup_vs_steady_metrics(log_text)
     return {
         "capture_running": capture_running,
         "capture_hits": capture_hits,
         "frames_shown": frames_shown,
         "present_summaries": present_summaries,
+        "summary_has_accounting": summary_has_accounting,
+        "summary_dropped_total": summary_dropped_total,
+        "summary_queue_depth": summary_queue_depth,
+        "summary_queue_depth_by_gen": summary_queue_depth_by_gen,
+        "summary_repeated_frames": summary_repeated_frames,
+        "summary_repeats_by_gen": summary_repeats_by_gen,
+        "summary_scene_repeats": summary_scene_repeats,
+        "backlog_log_drop_floor": log_drop_floor,
         "first_live_frame_reveals": reveals,
         "telemetry_sample_count": len(telemetry_samples),
         "gpu_adapter": gpu_adapter,
         "player_dropped_total": player_dropped_total,
         "backlog_recovery_events": backlog_recovery_events,
+        "backlog_recovery_drops": backlog_recovery_drops,
+        "held_backlog_shed_events": held_backlog_shed_events,
+        "held_backlog_shed_frames": held_backlog_shed_frames,
         "render_stall_count": render_stall_count,
         "max_render_cycle_ms": round(max_render_cycle_ms, 3),
         "hard_overflow_hits": hard_overflow_hits,
+        "fatal_error_log_hits": fatal_error_log_hits,
         "vc_delivered": max_vc_delivered,
         "vc_achieved_fps": round(vc_achieved_fps, 3),
         "vc_expected_fps": round(vc_expected_fps, 3),
@@ -1009,6 +1311,7 @@ def parse_proof_of_life(log_text: str) -> Dict[str, object]:
         "pool_exhausted_hits": pool_exhausted_hits,
         "delivery_fault_hits": delivery_fault_hits,
         "clean_shutdown_complete": clean_shutdown_complete,
+        "startup_steady": startup_steady,
     }
 
 
@@ -1318,6 +1621,18 @@ class RunResult:
     keyboard_close_hits: List[Dict[str, str]]
     duration_sec: float
     clean_shutdown_complete: bool = False
+    summary_has_accounting: bool = False
+    summary_dropped_total: int = 0
+    summary_queue_depth: int = 0
+    summary_repeated_frames: int = 0
+    summary_scene_repeats: int = 0
+    backlog_recovery_drops: int = 0
+    held_backlog_shed_events: int = 0
+    held_backlog_shed_frames: int = 0
+    fatal_error_dialogs: List[str] = dataclasses.field(default_factory=list)
+    fatal_error_log_hits: List[str] = dataclasses.field(default_factory=list)
+    startup_steady: Dict[str, object] = dataclasses.field(default_factory=dict)
+    archived_log_path: str = ""
 
 
 def build_child_env(
@@ -1325,6 +1640,7 @@ def build_child_env(
     gpu_adapter: str = "",
     output_capture_path: Optional[str] = None,
     output_capture_max_frames: Optional[int] = None,
+    shader_cache_dir: Optional[str] = None,
 ) -> Dict[str, str]:
     env = dict(os.environ)
     if virtual_capture_cfg:
@@ -1340,6 +1656,10 @@ def build_child_env(
     else:
         env.pop("VP_VPV_SOAK_OUTPUT_CAPTURE_PATH", None)
         env.pop("VP_VPV_SOAK_OUTPUT_CAPTURE_MAX_FRAMES", None)
+    if shader_cache_dir:
+        env["VP_TEST_SHADER_CACHE_DIR"] = os.path.abspath(shader_cache_dir)
+    else:
+        env.pop("VP_TEST_SHADER_CACHE_DIR", None)
     return env
 
 
@@ -1352,12 +1672,14 @@ def launch_exe(
     gpu_adapter: str = "",
     output_capture_path: Optional[str] = None,
     output_capture_max_frames: Optional[int] = None,
+    shader_cache_dir: Optional[str] = None,
 ) -> subprocess.Popen[bytes]:
     env = build_child_env(
         virtual_capture_cfg,
         gpu_adapter=gpu_adapter,
         output_capture_path=output_capture_path,
         output_capture_max_frames=output_capture_max_frames,
+        shader_cache_dir=shader_cache_dir,
     )
     work_dir = cwd if cwd else os.path.dirname(os.path.abspath(exe_path))
     cmd = [os.path.abspath(exe_path)]
@@ -1375,11 +1697,16 @@ def launch_exe(
 
 
 def wait_for_virtual_capture_window(
-    pid: int, startup_wait_sec: float
+    pid: int, startup_wait_sec: float, fatal_out: Optional[List[str]] = None
 ) -> Tuple[bool, List[str]]:
     deadline = time.monotonic() + max(0.5, startup_wait_sec)
     last_titles: List[str] = []
     while time.monotonic() < deadline:
+        fatal_hits = find_fatal_error_windows(pid, dismiss=True)
+        if fatal_hits:
+            if fatal_out is not None:
+                fatal_out.extend(fatal_hits)
+            return False, last_titles
         windows = enum_windows_for_pid(pid)
         titles = [w.title for w in windows if w.visible and w.title]
         if titles:
@@ -1396,6 +1723,7 @@ def wait_for_proof_of_life(
     log_snap: LogSnapshot,
     timeout_sec: float,
     min_frames_shown: int,
+    fatal_out: Optional[List[str]] = None,
 ) -> Tuple[bool, List[str]]:
     """Wait until the virtual capture window is visible AND first live frame reveal has fired.
     Authoritative presented_frames count is emitted by SoakV3PresentSummary on renderer stop
@@ -1405,6 +1733,11 @@ def wait_for_proof_of_life(
     marker_found = False
     last_titles: List[str] = []
     while time.monotonic() < deadline:
+        fatal_hits = find_fatal_error_windows(proc.pid, dismiss=True)
+        if fatal_hits:
+            if fatal_out is not None:
+                fatal_out.extend(fatal_hits)
+            return marker_found, last_titles
         if proc.poll() is not None:
             break
         windows = enum_windows_for_pid(proc.pid)
@@ -1432,14 +1765,23 @@ def close_pid_gracefully(
     proc: subprocess.Popen[bytes],
     close_timeout_sec: float,
     route: str = "wm_close",
+    fatal_out: Optional[List[str]] = None,
 ) -> Tuple[str, bool, int]:
-    """Close `proc` by PID only via `route` (`wm_close`, `sc_close`, `escape`) -> terminate -> kill."""
+    """Close `proc` by PID only via `route` (`wm_close`, `sc_close`, `shift_escape`) -> terminate -> kill.
+    Always checks for and dismisses any 'Fatal error' MessageBox so the run never hangs silently."""
     if proc.poll() is not None:
         return "exited_before_close", False, 0
+
+    fatal_hits = find_fatal_error_windows(proc.pid, dismiss=True)
+    if fatal_hits and fatal_out is not None:
+        fatal_out.extend(fatal_hits)
 
     posted = post_close_route_to_pid(proc.pid, route=route)
     deadline = time.monotonic() + max(1.0, close_timeout_sec)
     while time.monotonic() < deadline:
+        fatal_hits = find_fatal_error_windows(proc.pid, dismiss=True)
+        if fatal_hits and fatal_out is not None:
+            fatal_out.extend(fatal_hits)
         if proc.poll() is not None:
             return f"{route}(posted={posted})", False, posted
         time.sleep(0.2)
@@ -1519,6 +1861,35 @@ def snapshot_crash_artifacts(vp_log_path: str) -> Set[str]:
     return found
 
 
+def archive_leg_log(
+    report_path: str,
+    scenario_name: str,
+    leg_name: str,
+    log_text: str,
+) -> str:
+    """Should-Fix: Copy every cycle / scenario / leg log beside the report so the 10-file
+    vp.log rotation never erases audit evidence."""
+    if not report_path:
+        return ""
+    try:
+        abs_rep = os.path.abspath(report_path)
+        rep_dir = os.path.dirname(abs_rep) or "."
+        rep_stem = os.path.splitext(os.path.basename(abs_rep))[0]
+        log_dir = os.path.join(rep_dir, f"{rep_stem}_logs")
+        os.makedirs(log_dir, exist_ok=True)
+        safe_sc = re.sub(r"[^a-zA-Z0-9_.-]", "_", scenario_name)
+        safe_leg = re.sub(r"[^a-zA-Z0-9_.-]", "_", leg_name)
+        out_path = os.path.join(log_dir, f"{safe_sc}__{safe_leg}.log")
+        atomic_write_bytes(out_path, log_text.encode("utf-8", errors="replace"))
+        return out_path
+    except OSError as exc:
+        # Rule 4: never swallow log-archiving failures silently.
+        sys.stderr.write(
+            f"WARNING: archive_leg_log failed for {scenario_name}/{leg_name} -> {report_path}: {exc}\n"
+        )
+        return ""
+
+
 def collect_run_result(
     proc: subprocess.Popen[bytes],
     vp_log_path: str,
@@ -1531,6 +1902,10 @@ def collect_run_result(
     close_posted: int = 1,
     require_renderer_identity: bool = True,
     crash_artifacts_before: Optional[Set[str]] = None,
+    fatal_error_dialogs: Optional[List[str]] = None,
+    report_path: str = "",
+    scenario_name: str = "",
+    leg_name: str = "",
 ) -> Tuple[RunResult, str]:
     log_text, log_offset_end, delta_bytes = read_log_delta(
         vp_log_path, log_snapshot_start
@@ -1542,6 +1917,11 @@ def collect_run_result(
     crash_after = snapshot_crash_artifacts(vp_log_path)
     before_set = crash_artifacts_before if crash_artifacts_before is not None else set()
     new_crash_files = sorted(crash_after - before_set)
+    archived = (
+        archive_leg_log(report_path, scenario_name, leg_name, log_text)
+        if (report_path and scenario_name)
+        else ""
+    )
 
     res = RunResult(
         pid=proc.pid,
@@ -1587,6 +1967,18 @@ def collect_run_result(
         keyboard_close_hits=scan_patterns(log_text, KEYBOARD_CLOSE_PATTERNS),
         duration_sec=round(time.monotonic() - started_monotonic, 3),
         clean_shutdown_complete=bool(pol.get("clean_shutdown_complete", False)),
+        summary_has_accounting=bool(pol.get("summary_has_accounting", False)),
+        summary_dropped_total=int(pol.get("summary_dropped_total", 0)),
+        summary_queue_depth=int(pol.get("summary_queue_depth", 0)),
+        summary_repeated_frames=int(pol.get("summary_repeated_frames", 0)),
+        summary_scene_repeats=int(pol.get("summary_scene_repeats", 0)),
+        backlog_recovery_drops=int(pol.get("backlog_recovery_drops", 0)),
+        held_backlog_shed_events=int(pol.get("held_backlog_shed_events", 0)),
+        held_backlog_shed_frames=int(pol.get("held_backlog_shed_frames", 0)),
+        fatal_error_dialogs=list(fatal_error_dialogs or []),
+        fatal_error_log_hits=list(pol.get("fatal_error_log_hits", [])),  # type: ignore[arg-type]
+        startup_steady=dict(pol.get("startup_steady", {})),  # type: ignore[arg-type]
+        archived_log_path=archived,
     )
     return res, log_text
 
@@ -1598,6 +1990,13 @@ def check_common_run_health(
     require_no_fallback: bool = True,
 ) -> List[str]:
     errs: List[str] = []
+    if res.fatal_error_dialogs:
+        for dlg_msg in res.fatal_error_dialogs:
+            errs.append(f"R12/FATAL ERROR WINDOW: {dlg_msg}")
+    if res.fatal_error_log_hits:
+        errs.append(
+            f"R12/FATAL ERROR LOG ({len(res.fatal_error_log_hits)} hit(s)): {res.fatal_error_log_hits[0]}"
+        )
     if res.log_delta_bytes <= 0:
         errs.append("vp.log did not grow (log_delta_bytes=0)")
     if res.closed_method == "exited_before_close":
@@ -1624,6 +2023,49 @@ def check_common_run_health(
         errs.append(f"S9 virtual capture pool exhausted ({len(res.pool_exhausted_hits)} hit(s))")
     if res.delivery_fault_hits:
         errs.append(f"VirtualCaptureDevice delivery fault ({len(res.delivery_fault_hits)} hit(s)): {res.delivery_fault_hits[0]}")
+    return errs
+
+
+def check_delivery_accounting(res: RunResult) -> List[str]:
+    """R3 / R7: Fail when shown (unique submits excluding repeats) + dropped + queued differs from
+    delivered, when repeated_frames > frames_shown, when summary_dropped_total omits logged drops/sheds,
+    or when present_summaries exist with vc_delivered == 0."""
+    errs: List[str] = []
+    if res.present_summaries and not res.summary_has_accounting:
+        errs.append(
+            "R3/R7 FAILED: SoakV3PresentSummary is missing dropped_total/queue_depth/repeated_frames fields"
+        )
+        return errs
+    if not res.summary_has_accounting:
+        return errs
+
+    log_drop_floor = res.backlog_recovery_drops + res.held_backlog_shed_frames
+    if res.summary_dropped_total < log_drop_floor:
+        errs.append(
+            f"R3/R7 FAILED: summary dropped_total({res.summary_dropped_total}) < "
+            f"logged drop floor({log_drop_floor} = backlog {res.backlog_recovery_drops} + shed {res.held_backlog_shed_frames})"
+        )
+    if res.summary_repeated_frames > res.frames_shown:
+        errs.append(
+            f"R7 FAILED: repeated_frames({res.summary_repeated_frames}) > presented_frames({res.frames_shown})"
+        )
+        return errs
+    if res.present_summaries and res.vc_delivered <= 0:
+        errs.append(
+            "R7 FAILED: cannot verify delivery accounting because vc_delivered=0 while present_summaries exist"
+        )
+        return errs
+    if res.vc_delivered > 0:
+        shown_unique = res.frames_shown - res.summary_repeated_frames
+        accounted = shown_unique + res.summary_dropped_total + res.summary_queue_depth
+        diff = accounted - res.vc_delivered
+        if diff != 0:
+            errs.append(
+                f"R7 FAILED: frame accounting mismatch: "
+                f"shown_unique({res.frames_shown}-{res.summary_repeated_frames}={shown_unique}) + "
+                f"dropped({res.summary_dropped_total}) + queued({res.summary_queue_depth}) = {accounted} "
+                f"!= delivered({res.vc_delivered}) (diff={diff:+d})"
+            )
     return errs
 
 
@@ -1693,14 +2135,85 @@ def check_drop_and_rate_health(
     return hard_errs, bool(too_slow_reasons) and not hard_errs, too_slow_reasons
 
 
+def check_startup_and_steady_health(
+    res: RunResult,
+    max_drop_ratio: float = 0.01,
+    startup_max_first_frame_ms: float = 0.0,
+    startup_max_stall_ms: float = 0.0,
+    startup_max_drops: int = -1,
+    min_steady_sec: float = 0.0,
+    require_cold_shader_compile: bool = False,
+) -> List[str]:
+    """Must-Fix #5: Enforce separate limits on steady play (0 stalls, <= max_drop_ratio against
+    steady-window frames, duration >= min_steady_sec) and start-up (always printed)."""
+    errs: List[str] = []
+    ss = res.startup_steady or {}
+    split_basis = str(ss.get("split_basis", "no_reveal")) if isinstance(ss, dict) else "no_reveal"
+    startup = ss.get("startup", {}) if isinstance(ss, dict) else {}
+    steady = ss.get("steady", {}) if isinstance(ss, dict) else {}
+
+    # Start-up limits (provisional until calibrated from ~20 warm starts on a sound build).
+    first_ms = startup.get("time_to_first_picture_ms")
+    if startup_max_first_frame_ms > 0.0:
+        if first_ms is None:
+            errs.append(
+                f"STARTUP FAILED: time_to_first_picture_ms missing (no reveal/timestamp; limit={startup_max_first_frame_ms:.1f}ms)"
+            )
+        elif float(first_ms) > startup_max_first_frame_ms:
+            errs.append(
+                f"STARTUP FAILED: time_to_first_picture_ms={first_ms:.1f} > limit {startup_max_first_frame_ms:.1f}"
+            )
+    s_stall = float(startup.get("max_stall_ms", 0.0))
+    if startup_max_stall_ms > 0.0 and s_stall > startup_max_stall_ms:
+        errs.append(f"STARTUP FAILED: max_stall_ms={s_stall:.1f} > limit {startup_max_stall_ms:.1f}")
+    s_drops = int(startup.get("drops", 0))
+    if startup_max_drops >= 0 and s_drops > startup_max_drops:
+        errs.append(f"STARTUP FAILED: drops={s_drops} > limit {startup_max_drops}")
+    if require_cold_shader_compile and int(startup.get("shader_compile_events", 0)) <= 0:
+        errs.append(
+            "COLD CACHE FAILED: expected startup shader_compile_events > 0 with empty VP_TEST_SHADER_CACHE_DIR"
+        )
+
+    # Steady play: require real reveal split & minimum steady duration when requested.
+    st_dur = float(steady.get("duration_sec", 0.0))
+    if min_steady_sec > 0.0:
+        if split_basis == "no_reveal":
+            errs.append(
+                f"STEADY FAILED: missing first-live-frame-reveal split (required steady duration >= {min_steady_sec:.1f}s)"
+            )
+        elif st_dur < min_steady_sec:
+            errs.append(
+                f"STEADY FAILED: steady duration_sec={st_dur:.2f}s < required {min_steady_sec:.2f}s"
+            )
+
+    # Steady play: zero stalls, <= max_drop_ratio drops computed against steady-window frames.
+    st_stalls = int(steady.get("stall_count", 0))
+    st_drops = int(steady.get("drops", 0))
+    if st_stalls > 0:
+        errs.append(
+            f"STEADY FAILED: stall_count={st_stalls} (max_stall_ms={steady.get('max_stall_ms', 0.0):.1f})"
+        )
+    if res.vc_expected_fps > 0.0 and st_dur > 0.0:
+        steady_denom = max(1, int(round(st_dur * res.vc_expected_fps)), st_drops)
+    else:
+        steady_denom = max(1, res.frames_shown + st_drops - s_drops)
+    drop_limit = max(1, int(math.ceil(steady_denom * max_drop_ratio)))
+    if st_drops > drop_limit:
+        errs.append(
+            f"STEADY FAILED: steady_drops={st_drops}/{steady_denom} > limit {drop_limit} "
+            f"(shed={steady.get('held_backlog_shed_frames', 0)}, backlog={steady.get('backlog_recovery_drops', 0)})"
+        )
+    return errs
+
+
 def check_proof_of_life_assertions(
     res: RunResult,
     min_frames_shown: int,
     expected_generation: Optional[int] = 1,
     max_allowed_generation: Optional[int] = None,
 ) -> List[str]:
-    """M3 / N1 / N3 / S11: Enforce real capture, authoritative SoakV3PresentSummary frames_shown (> 0),
-    and renderer generation count."""
+    """M3 / N1 / N3 / S11 / R3 / R7: Enforce real capture, authoritative SoakV3PresentSummary
+    frames_shown (> 0), delivery accounting, and renderer generation count."""
     errs: List[str] = []
     if not res.capture_running:
         errs.append("M3 proof-of-life FAILED: capture never reached CAPTURING / active state")
@@ -1710,6 +2223,7 @@ def check_proof_of_life_assertions(
         errs.append(
             f"M3/N1 proof-of-life FAILED: presented_frames={res.frames_shown} (required >= {max(1, min_frames_shown)})"
         )
+    errs.extend(check_delivery_accounting(res))
     if expected_generation is not None:
         if res.max_renderer_generation != expected_generation:
             errs.append(
@@ -1733,13 +2247,27 @@ def check_proof_of_life_assertions(
 # N8: Deployed-folder guard & persistent disk-backed config backup / recovery
 # ---------------------------------------------------------------------------
 
+def validate_vpv_cfg_path(cfg_path: str) -> None:
+    """R1 / R2 (Must-Fix #1): Strictly accept ONLY `vpv.cfg` for --cfg-path (checking both
+    the literal basename and the symlink-resolved realpath basename). Never allow writing
+    `[vpv]` into Bill's `VideoProcessor.cfg` or any other file."""
+    if not cfg_path or not cfg_path.strip():
+        raise RuntimeError("R1/R2 SAFETY REFUSAL: --cfg-path is empty or whitespace.")
+    abs_path = os.path.abspath(cfg_path.strip())
+    real_path = os.path.realpath(abs_path)
+    base = os.path.basename(abs_path).lower()
+    real_base = os.path.basename(real_path).lower()
+    if base != "vpv.cfg" or real_base != "vpv.cfg":
+        raise RuntimeError(
+            f"R1/R2 SAFETY REFUSAL: --cfg-path must be named 'vpv.cfg' (and resolve to 'vpv.cfg'), "
+            f"got {cfg_path!r} (basename={base!r}, real_basename={real_base!r}). "
+            f"Refusing to touch Bill's VideoProcessor.cfg or any other file."
+        )
+
+
 def refuse_deployed_install_folder(*paths: str) -> None:
-    """N8: Refuse to run against a deployed install folder (Program Files / ProgramData / AppData)."""
-    forbidden_roots: List[str] = [
-        r"c:\program files",
-        r"c:\program files (x86)",
-        r"c:\programdata",
-    ]
+    """N8 / R13: Refuse to run against a deployed install folder (Program Files / ProgramData / AppData / C:\\Videoprocessor\\vp)."""
+    forbidden_roots: List[str] = list(DEPLOYED_PROTECTED_ROOTS)
     for env_key in ("ProgramFiles", "ProgramFiles(x86)", "ProgramData", "LOCALAPPDATA", "APPDATA"):
         val = os.environ.get(env_key, "")
         if val:
@@ -2008,9 +2536,16 @@ def _build_custom_virtual_capture_cfg(
 # Scenarios
 # ---------------------------------------------------------------------------
 
-def wait_for_any_window(pid: int, startup_wait_sec: float) -> List[str]:
+def wait_for_any_window(
+    pid: int, startup_wait_sec: float, fatal_out: Optional[List[str]] = None
+) -> List[str]:
     deadline = time.monotonic() + max(0.5, startup_wait_sec)
     while time.monotonic() < deadline:
+        fatal_hits = find_fatal_error_windows(pid, dismiss=True)
+        if fatal_hits:
+            if fatal_out is not None:
+                fatal_out.extend(fatal_hits)
+            return []
         windows = enum_windows_for_pid(pid)
         titles = [w.title for w in windows if w.visible and w.title]
         if titles:
@@ -2019,9 +2554,26 @@ def wait_for_any_window(pid: int, startup_wait_sec: float) -> List[str]:
     return []
 
 
+def _format_startup_steady_note(res: RunResult) -> str:
+    ss = res.startup_steady or {}
+    if not isinstance(ss, dict):
+        return ""
+    st = ss.get("startup", {}) or {}
+    sd = ss.get("steady", {}) or {}
+    first_ms = st.get("time_to_first_picture_ms")
+    first_s = f"{first_ms:.0f}ms" if isinstance(first_ms, (int, float)) else "n/a"
+    return (
+        f"startup(first={first_s}, max_stall={st.get('max_stall_ms', 0.0):.1f}ms, "
+        f"drops={st.get('drops', 0)}, compiles={st.get('shader_compile_events', 0)}) "
+        f"steady(dur={sd.get('duration_sec', 0.0):.1f}s, stalls={sd.get('stall_count', 0)}, "
+        f"drops={sd.get('drops', 0)}, shed={sd.get('held_backlog_shed_frames', 0)})"
+    )
+
+
 def scenario_0_normal_start_no_feeder(args: argparse.Namespace) -> Dict[str, object]:
     """Normal launch without VP_VIRTUAL_CAPTURE_CONFIG must never arm or load the feeder."""
     failures: List[str] = []
+    fatal_dialogs: List[str] = []
     crash_before = snapshot_crash_artifacts(args.vp_log)
     log_snap = snapshot_log_state(args.vp_log)
     t0 = time.monotonic()
@@ -2037,8 +2589,8 @@ def scenario_0_normal_start_no_feeder(args: argparse.Namespace) -> Dict[str, obj
             capture_device_name=None,
             gpu_adapter=args.gpu_adapter,
         )
-        titles = wait_for_any_window(proc.pid, args.startup_wait_sec)
-        time.sleep(max(0.5, args.settle_sec))
+        titles = wait_for_any_window(proc.pid, args.startup_wait_sec, fatal_out=fatal_dialogs)
+        sleep_watching_for_fatal(proc.pid, max(0.5, args.settle_sec), fatal_out=fatal_dialogs)
         after_windows = enum_windows_for_pid(proc.pid)
         after_titles = [w.title for w in after_windows if w.visible and w.title]
         if after_titles:
@@ -2047,7 +2599,9 @@ def scenario_0_normal_start_no_feeder(args: argparse.Namespace) -> Dict[str, obj
         failures.append(f"exception: {exc}")
     finally:
         if proc is not None:
-            closed_method, hung, close_posted = close_pid_gracefully(proc, args.close_timeout_sec)
+            closed_method, hung, close_posted = close_pid_gracefully(
+                proc, args.close_timeout_sec, fatal_out=fatal_dialogs
+            )
 
     if proc is None:
         return {
@@ -2072,6 +2626,10 @@ def scenario_0_normal_start_no_feeder(args: argparse.Namespace) -> Dict[str, obj
         close_posted=close_posted,
         require_renderer_identity=False,
         crash_artifacts_before=crash_before,
+        fatal_error_dialogs=fatal_dialogs,
+        report_path=args.report,
+        scenario_name="0_normal_start_no_feeder",
+        leg_name="default",
     )
     feeder_log_hits = scan_patterns(
         delta_text,
@@ -2111,6 +2669,7 @@ def scenario_1_shipped_default_clean_start_stop(args: argparse.Namespace) -> Dic
     total_restarts = 0
 
     for idx in range(1, args.cycles + 1):
+        fatal_dialogs: List[str] = []
         crash_before = snapshot_crash_artifacts(args.vp_log)
         log_snap = snapshot_log_state(args.vp_log)
         t0 = time.monotonic()
@@ -2121,6 +2680,13 @@ def scenario_1_shipped_default_clean_start_stop(args: argparse.Namespace) -> Dic
         close_posted = 0
         hung = False
         cycle_failures: List[str] = []
+        # Must-Fix #5: Run full steady-play window on cycle 1 (+1.0 s grace matching
+        # first-live-frame-reveal+1.0s startup split boundary so steady duration >= args.steady_sec).
+        play_sec = max(0.5, args.settle_sec)
+        cycle_min_steady_sec = 0.0
+        if idx == 1 and args.steady_sec > play_sec:
+            play_sec = args.steady_sec + 1.0
+            cycle_min_steady_sec = float(args.steady_sec)
         try:
             proc = launch_exe(
                 args.exe,
@@ -2129,15 +2695,16 @@ def scenario_1_shipped_default_clean_start_stop(args: argparse.Namespace) -> Dic
                 gpu_adapter=args.gpu_adapter,
             )
             marker_found, titles = wait_for_proof_of_life(
-                proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown
+                proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown,
+                fatal_out=fatal_dialogs,
             )
-            time.sleep(max(0.5, args.settle_sec))
+            sleep_watching_for_fatal(proc.pid, play_sec, fatal_out=fatal_dialogs)
         except Exception as exc:
             cycle_failures.append(f"exception: {exc}")
         finally:
             if proc is not None:
                 closed_method, hung, close_posted = close_pid_gracefully(
-                    proc, args.close_timeout_sec, route="wm_close"
+                    proc, args.close_timeout_sec, route="wm_close", fatal_out=fatal_dialogs
                 )
 
         if proc is None:
@@ -2168,6 +2735,10 @@ def scenario_1_shipped_default_clean_start_stop(args: argparse.Namespace) -> Dic
             close_posted=close_posted,
             require_renderer_identity=True,
             crash_artifacts_before=crash_before,
+            fatal_error_dialogs=fatal_dialogs,
+            report_path=args.report,
+            scenario_name="1_shipped_default_clean_start_stop",
+            leg_name=f"cycle_{idx:02d}",
         )
         total_restarts += res.extra_restarts
 
@@ -2186,6 +2757,16 @@ def scenario_1_shipped_default_clean_start_stop(args: argparse.Namespace) -> Dic
             allow_too_slow_classification=True,
         )
         cycle_failures.extend(drop_hard)
+        cycle_failures.extend(
+            check_startup_and_steady_health(
+                res,
+                max_drop_ratio=args.max_drop_ratio,
+                startup_max_first_frame_ms=args.startup_max_first_frame_ms,
+                startup_max_stall_ms=args.startup_max_stall_ms,
+                startup_max_drops=args.startup_max_drops,
+                min_steady_sec=cycle_min_steady_sec,
+            )
+        )
         if cycle_too_slow:
             for note in cycle_ts_reasons:
                 too_slow_notes.append(f"cycle {idx}: {note}")
@@ -2198,6 +2779,7 @@ def scenario_1_shipped_default_clean_start_stop(args: argparse.Namespace) -> Dic
             if cycle_failures
             else (STATUS_TOO_SLOW_TO_JUDGE if cycle_too_slow else STATUS_PASS)
         )
+        print(f"  [1_clean cycle {idx}/{args.cycles}] {cycle_status} | {_format_startup_steady_note(res)}")
         cycles.append(
             {
                 "cycle": idx,
@@ -2205,7 +2787,12 @@ def scenario_1_shipped_default_clean_start_stop(args: argparse.Namespace) -> Dic
                 "renderer_generation": res.max_renderer_generation,
                 "frames_shown": res.frames_shown,
                 "player_dropped_total": res.player_dropped_total,
+                "held_backlog_shed_frames": res.held_backlog_shed_frames,
+                "summary_dropped_total": res.summary_dropped_total,
+                "summary_queue_depth": res.summary_queue_depth,
+                "summary_repeated_frames": res.summary_repeated_frames,
                 "gpu_adapter": res.gpu_adapter,
+                "startup_steady": res.startup_steady,
                 "status": cycle_status,
                 "passed": cycle_status == STATUS_PASS,
                 "failures": cycle_failures,
@@ -2229,6 +2816,12 @@ def scenario_1_shipped_default_clean_start_stop(args: argparse.Namespace) -> Dic
         "failures": failures,
         "details": {
             "cycles_requested": args.cycles,
+            "steady_sec_requested": args.steady_sec,
+            "startup_limits_provisional_pending_20_warm_start_baseline": (
+                args.startup_max_first_frame_ms <= 0.0
+                and args.startup_max_stall_ms <= 0.0
+                and args.startup_max_drops < 0
+            ),
             "too_slow_reasons": too_slow_notes,
             "reason": too_slow_notes[0] if (status == STATUS_TOO_SLOW_TO_JUDGE and too_slow_notes) else "ok",
             "cycles": cycles,
@@ -2247,6 +2840,7 @@ def scenario_1a_feeder_close_before_capture_starts(args: argparse.Namespace) -> 
     total_restarts = 0
 
     for leg_name, use_original_pathway, route in legs:
+        fatal_dialogs: List[str] = []
         crash_before = snapshot_crash_artifacts(args.vp_log)
         log_snap = snapshot_log_state(args.vp_log)
         t0 = time.monotonic()
@@ -2270,14 +2864,14 @@ def scenario_1a_feeder_close_before_capture_starts(args: argparse.Namespace) -> 
                     capture_device_name=None,
                     gpu_adapter=args.gpu_adapter,
                 )
-                titles = wait_for_any_window(proc.pid, args.startup_wait_sec)
+                titles = wait_for_any_window(proc.pid, args.startup_wait_sec, fatal_out=fatal_dialogs)
                 time.sleep(0.5)
             except Exception as exc:
                 leg_failures.append(f"exception: {exc}")
             finally:
                 if proc is not None:
                     closed_method, hung, close_posted = close_pid_gracefully(
-                        proc, args.close_timeout_sec, route=route
+                        proc, args.close_timeout_sec, route=route, fatal_out=fatal_dialogs
                     )
 
         if proc is None:
@@ -2300,6 +2894,10 @@ def scenario_1a_feeder_close_before_capture_starts(args: argparse.Namespace) -> 
             close_posted=close_posted,
             require_renderer_identity=False,
             crash_artifacts_before=crash_before,
+            fatal_error_dialogs=fatal_dialogs,
+            report_path=args.report,
+            scenario_name="1a_feeder_close_before_capture_starts",
+            leg_name=leg_name,
         )
         total_restarts += res.extra_restarts
         leg_failures.extend(
@@ -2309,12 +2907,11 @@ def scenario_1a_feeder_close_before_capture_starts(args: argparse.Namespace) -> 
         )
         if not titles:
             leg_failures.append("no visible window appeared before close")
-        discoverer_armed = bool(
-            re.search(r"VirtualCaptureDeviceDiscoverer|\[VIRTUAL CAPTURE\]", log_text, re.IGNORECASE)
-        )
+        # R9: Match the exact log line emitted at VpvGuiHost.cpp:2296.
+        discoverer_armed = bool(VIRTUAL_FEEDER_ARMED_RX.search(log_text))
         if not discoverer_armed:
             leg_failures.append(
-                "N11 FAILED: virtual capture discoverer did not arm/log while waiting before capture starts"
+                "N11/R9 FAILED: missing 'VP-V virtual capture feeder ARMED' log line while waiting before capture starts"
             )
         if res.vc_delivered != 0:
             leg_failures.append(
@@ -2359,6 +2956,7 @@ def scenario_1b_feeder_close_during_startup(args: argparse.Namespace) -> Dict[st
     total_restarts = 0
 
     for leg_name, use_original_pathway, route in legs:
+        fatal_dialogs: List[str] = []
         crash_before = snapshot_crash_artifacts(args.vp_log)
         log_snap = snapshot_log_state(args.vp_log)
         t0 = time.monotonic()
@@ -2384,14 +2982,14 @@ def scenario_1b_feeder_close_during_startup(args: argparse.Namespace) -> Dict[st
                 )
                 # Close immediately once the window appears (during startup, before steady playback).
                 marker_found, titles = wait_for_virtual_capture_window(
-                    proc.pid, args.startup_wait_sec
+                    proc.pid, args.startup_wait_sec, fatal_out=fatal_dialogs
                 )
             except Exception as exc:
                 leg_failures.append(f"exception: {exc}")
             finally:
                 if proc is not None:
                     closed_method, hung, close_posted = close_pid_gracefully(
-                        proc, args.close_timeout_sec, route=route
+                        proc, args.close_timeout_sec, route=route, fatal_out=fatal_dialogs
                     )
 
         if proc is None:
@@ -2413,6 +3011,10 @@ def scenario_1b_feeder_close_during_startup(args: argparse.Namespace) -> Dict[st
             close_posted=close_posted,
             require_renderer_identity=False,
             crash_artifacts_before=crash_before,
+            fatal_error_dialogs=fatal_dialogs,
+            report_path=args.report,
+            scenario_name="1b_feeder_close_during_startup",
+            leg_name=leg_name,
         )
         total_restarts += res.extra_restarts
         leg_failures.extend(
@@ -2481,6 +3083,7 @@ def scenario_1c_feeder_close_during_playback_routes(args: argparse.Namespace) ->
     total_restarts = 0
 
     for leg_name, use_original_pathway, route, escape_probe_mode in legs:
+        fatal_dialogs: List[str] = []
         crash_before = snapshot_crash_artifacts(args.vp_log)
         log_snap = snapshot_log_state(args.vp_log)
         t0 = time.monotonic()
@@ -2506,7 +3109,8 @@ def scenario_1c_feeder_close_during_playback_routes(args: argparse.Namespace) ->
                     gpu_adapter=args.gpu_adapter,
                 )
                 marker_found, titles = wait_for_proof_of_life(
-                    proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown
+                    proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown,
+                    fatal_out=fatal_dialogs,
                 )
                 time.sleep(max(0.5, args.settle_sec))
                 if escape_probe_mode == "windowed_plain_escape":
@@ -2564,7 +3168,7 @@ def scenario_1c_feeder_close_during_playback_routes(args: argparse.Namespace) ->
             finally:
                 if proc is not None:
                     closed_method, hung, close_posted = close_pid_gracefully(
-                        proc, args.close_timeout_sec, route=route
+                        proc, args.close_timeout_sec, route=route, fatal_out=fatal_dialogs
                     )
 
         if proc is None:
@@ -2586,6 +3190,10 @@ def scenario_1c_feeder_close_during_playback_routes(args: argparse.Namespace) ->
             close_posted=close_posted,
             require_renderer_identity=True,
             crash_artifacts_before=crash_before,
+            fatal_error_dialogs=fatal_dialogs,
+            report_path=args.report,
+            scenario_name="1c_feeder_close_during_playback_routes",
+            leg_name=leg_name,
         )
         total_restarts += res.extra_restarts
         leg_failures.extend(
@@ -2593,11 +3201,22 @@ def scenario_1c_feeder_close_during_playback_routes(args: argparse.Namespace) ->
                 res, args, require_marker=True, require_no_fallback=not use_original_pathway
             )
         )
-        leg_failures.extend(
-            check_proof_of_life_assertions(
-                res, min_frames_shown=args.min_frames_shown, expected_generation=1
+        # R8: Entering fullscreen creates a separate window and may bump renderer generation to 2.
+        if escape_probe_mode == "fullscreen_plain_escape":
+            leg_failures.extend(
+                check_proof_of_life_assertions(
+                    res,
+                    min_frames_shown=args.min_frames_shown,
+                    expected_generation=None,
+                    max_allowed_generation=2,
+                )
             )
-        )
+        else:
+            leg_failures.extend(
+                check_proof_of_life_assertions(
+                    res, min_frames_shown=args.min_frames_shown, expected_generation=1
+                )
+            )
         if not res.closed_method.startswith(f"{route}("):
             leg_failures.append(
                 f"S14 FAILED: expected clean close via {route}, got {res.closed_method}"
@@ -2669,7 +3288,8 @@ def scenario_1c_feeder_close_during_playback_routes(args: argparse.Namespace) ->
 
 
 def scenario_1d_magewell_4k_buffer_limit(args: argparse.Namespace) -> Dict[str, object]:
-    """N9: Live leg at Magewell 4K ring buffer limit (ring_buffer_count=32) with strict held-buffer ceiling."""
+    """N9 / R11: Live leg at Magewell 4K ring buffer limit (ring_buffer_count=32) at 60 fps
+    with a cold start (empty shader cache) and strict held-buffer ceiling (< 32)."""
     if not os.path.isfile(args.virtual_capture_cfg):
         return {
             "name": "1d_magewell_4k_buffer_limit",
@@ -2682,6 +3302,7 @@ def scenario_1d_magewell_4k_buffer_limit(args: argparse.Namespace) -> Dict[str, 
 
     magewell_limit = 32
     failures: List[str] = []
+    fatal_dialogs: List[str] = []
     crash_before = snapshot_crash_artifacts(args.vp_log)
     log_snap = snapshot_log_state(args.vp_log)
     t0 = time.monotonic()
@@ -2692,36 +3313,41 @@ def scenario_1d_magewell_4k_buffer_limit(args: argparse.Namespace) -> Dict[str, 
     close_posted = 0
     hung = False
 
-    with DiskBackedFileGuard(args.virtual_capture_cfg) as vc_guard:
-        try:
-            custom_bytes = _build_custom_virtual_capture_cfg(
-                vc_guard.original_bytes or b"",
-                overrides={
-                    "width": 640,
-                    "height": 360,
-                    "fps_num": 30,
-                    "fps_den": 1,
-                    "pixel_format": "bgra8",
-                    "ring_buffer_count": magewell_limit,
-                },
-                strip_keys=("sequence_file", "manifest_file", "format_switch_after_frames", "max_frames"),
-            )
-            atomic_write_bytes(args.virtual_capture_cfg, custom_bytes)
-            proc = launch_exe(
-                args.exe,
-                args.virtual_capture_cfg,
-                capture_device_name=args.capture_device,
-                gpu_adapter=args.gpu_adapter,
-            )
-            marker_found, titles = wait_for_proof_of_life(
-                proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown
-            )
-            time.sleep(max(2.5, args.settle_sec))
-        except Exception as exc:
-            failures.append(f"exception: {exc}")
-        finally:
-            if proc is not None:
-                closed_method, hung, close_posted = close_pid_gracefully(proc, args.close_timeout_sec)
+    with tempfile.TemporaryDirectory(prefix="vpv_soak1d_coldcache_") as cold_cache_dir:
+        with DiskBackedFileGuard(args.virtual_capture_cfg) as vc_guard:
+            try:
+                custom_bytes = _build_custom_virtual_capture_cfg(
+                    vc_guard.original_bytes or b"",
+                    overrides={
+                        "width": 640,
+                        "height": 360,
+                        "fps_num": 60,
+                        "fps_den": 1,
+                        "pixel_format": "bgra8",
+                        "ring_buffer_count": magewell_limit,
+                    },
+                    strip_keys=("sequence_file", "manifest_file", "format_switch_after_frames", "max_frames"),
+                )
+                atomic_write_bytes(args.virtual_capture_cfg, custom_bytes)
+                proc = launch_exe(
+                    args.exe,
+                    args.virtual_capture_cfg,
+                    capture_device_name=args.capture_device,
+                    gpu_adapter=args.gpu_adapter,
+                    shader_cache_dir=cold_cache_dir,
+                )
+                marker_found, titles = wait_for_proof_of_life(
+                    proc, args.vp_log, log_snap, max(args.startup_wait_sec, args.cold_startup_limit_sec),
+                    args.min_frames_shown, fatal_out=fatal_dialogs,
+                )
+                sleep_watching_for_fatal(proc.pid, max(2.5, args.settle_sec), fatal_out=fatal_dialogs)
+            except Exception as exc:
+                failures.append(f"exception: {exc}")
+            finally:
+                if proc is not None:
+                    closed_method, hung, close_posted = close_pid_gracefully(
+                        proc, args.close_timeout_sec, fatal_out=fatal_dialogs
+                    )
 
     if proc is None:
         return {
@@ -2745,6 +3371,10 @@ def scenario_1d_magewell_4k_buffer_limit(args: argparse.Namespace) -> Dict[str, 
         close_posted=close_posted,
         require_renderer_identity=True,
         crash_artifacts_before=crash_before,
+        fatal_error_dialogs=fatal_dialogs,
+        report_path=args.report,
+        scenario_name="1d_magewell_4k_buffer_limit",
+        leg_name="60fps_cold_start",
     )
     failures.extend(check_common_run_health(res, args, require_marker=True, require_no_fallback=True))
     failures.extend(
@@ -2758,6 +3388,12 @@ def scenario_1d_magewell_4k_buffer_limit(args: argparse.Namespace) -> Dict[str, 
         allow_too_slow_classification=False,
     )
     failures.extend(drop_hard)
+    # MEDIUM #5: Verify empty VP_TEST_SHADER_CACHE_DIR truly forced a cold shader compile.
+    cold_compiles = int((res.startup_steady or {}).get("startup", {}).get("shader_compile_events", 0))
+    if cold_compiles <= 0:
+        failures.append(
+            "COLD CACHE FAILED (1d): expected startup shader_compile_events > 0 with empty VP_TEST_SHADER_CACHE_DIR"
+        )
     if res.vc_ring_size != magewell_limit:
         failures.append(
             f"N9 FAILED: VirtualCaptureDevice logged ring_size={res.vc_ring_size} (expected {magewell_limit})"
@@ -2778,9 +3414,12 @@ def scenario_1d_magewell_4k_buffer_limit(args: argparse.Namespace) -> Dict[str, 
         "extra_restarts": res.extra_restarts,
         "failures": failures,
         "details": {
+            "fps": 60,
+            "cold_start_empty_shader_cache": True,
             "ring_buffer_limit": magewell_limit,
             "vc_ring_size": res.vc_ring_size,
             "vc_max_held_buffers": res.vc_max_held_buffers,
+            "startup_steady": res.startup_steady,
             "run": dataclasses.asdict(res),
         },
     }
@@ -2799,6 +3438,7 @@ def scenario_1e_laptop_holdable_zero_drop(args: argparse.Namespace) -> Dict[str,
         }
 
     failures: List[str] = []
+    fatal_dialogs: List[str] = []
     crash_before = snapshot_crash_artifacts(args.vp_log)
     log_snap = snapshot_log_state(args.vp_log)
     t0 = time.monotonic()
@@ -2831,14 +3471,17 @@ def scenario_1e_laptop_holdable_zero_drop(args: argparse.Namespace) -> Dict[str,
                 gpu_adapter=args.gpu_adapter,
             )
             marker_found, titles = wait_for_proof_of_life(
-                proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown
+                proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown,
+                fatal_out=fatal_dialogs,
             )
-            time.sleep(max(3.0, args.settle_sec))
+            sleep_watching_for_fatal(proc.pid, max(3.0, args.settle_sec), fatal_out=fatal_dialogs)
         except Exception as exc:
             failures.append(f"exception: {exc}")
         finally:
             if proc is not None:
-                closed_method, hung, close_posted = close_pid_gracefully(proc, args.close_timeout_sec)
+                closed_method, hung, close_posted = close_pid_gracefully(
+                    proc, args.close_timeout_sec, fatal_out=fatal_dialogs
+                )
 
     if proc is None:
         return {
@@ -2862,6 +3505,10 @@ def scenario_1e_laptop_holdable_zero_drop(args: argparse.Namespace) -> Dict[str,
         close_posted=close_posted,
         require_renderer_identity=True,
         crash_artifacts_before=crash_before,
+        fatal_error_dialogs=fatal_dialogs,
+        report_path=args.report,
+        scenario_name="1e_laptop_holdable_zero_drop",
+        leg_name="640x360_30fps",
     )
     failures.extend(check_common_run_health(res, args, require_marker=True, require_no_fallback=True))
     failures.extend(
@@ -2876,6 +3523,12 @@ def scenario_1e_laptop_holdable_zero_drop(args: argparse.Namespace) -> Dict[str,
         allow_too_slow_classification=False,
     )
     failures.extend(drop_hard)
+    # MEDIUM #5: Verify empty VP_TEST_SHADER_CACHE_DIR truly forced a cold shader compile.
+    cold_compiles = int((res.startup_steady or {}).get("startup", {}).get("shader_compile_events", 0))
+    if cold_compiles <= 0:
+        failures.append(
+            "COLD CACHE FAILED (1d): expected startup shader_compile_events > 0 with empty VP_TEST_SHADER_CACHE_DIR"
+        )
 
     return {
         "name": "1e_laptop_holdable_zero_drop",
@@ -2924,9 +3577,151 @@ def _osd_panels_to_src_rects(
     return out
 
 
+def verify_fault_leg_exact_frames(
+    leg_name: str,
+    check_summary: Dict[str, object],
+    injected_frame_ids: Sequence[int],
+) -> Tuple[bool, List[str], Dict[str, object]]:
+    """R5 (Must-Fix #4): Verify that a negative-control fault leg caught its OWN injected
+    fault at the EXACT injected frame numbers within the captured window (never passing on
+    generic background faults that also appear in the clean leg)."""
+    errs: List[str] = []
+    decoded_ids = list(check_summary.get("decoded_ids") or [])
+    if not decoded_ids:
+        return False, [f"R5 FAILED ({leg_name}): 0 decoded frame IDs in capture"], {}
+    lo_id = int(min(decoded_ids))
+    hi_id = int(max(decoded_ids))
+    injected_set = {int(i) for i in injected_frame_ids}
+    expected_in_window = sorted(i for i in injected_set if lo_id <= i <= hi_id)
+    faults_all = list(check_summary.get("faults_all") or check_summary.get("faults") or [])
+
+    matched_ids: Set[int] = set()
+    unexpected_ids: Set[int] = set()
+
+    if leg_name == "neg_frozen_frame":
+        for fl in faults_all:
+            if fl.get("kind") == "Frozen" and isinstance(fl.get("frame_id"), int):
+                fid = int(fl["frame_id"])
+                if fid in injected_set:
+                    matched_ids.add(fid)
+                else:
+                    unexpected_ids.add(fid)
+        if not expected_in_window:
+            errs.append(f"R5 FAILED ({leg_name}): no injected frozen source ID fell in decoded range [{lo_id}..{hi_id}]")
+        elif not matched_ids:
+            errs.append(
+                f"R5 FAILED ({leg_name}): expected Frozen at one of {expected_in_window}, "
+                f"got matched=[] unexpected={sorted(unexpected_ids)}"
+            )
+        if unexpected_ids:
+            errs.append(
+                f"R5 FAILED ({leg_name}): unexpected non-injected Frozen frame(s) at {sorted(unexpected_ids)}"
+            )
+    elif leg_name == "neg_dropped_frame":
+        ambiguous_ranges: List[List[int]] = []
+        for fl in faults_all:
+            if fl.get("kind") == "DroppedFrame":
+                m_ids = fl.get("missing_frame_ids")
+                if isinstance(m_ids, list):
+                    for fid in m_ids:
+                        if int(fid) in injected_set:
+                            matched_ids.add(int(fid))
+                        else:
+                            unexpected_ids.add(int(fid))
+                elif isinstance(fl.get("missing_range"), list) and len(fl["missing_range"]) == 2:
+                    # HIGH #3: Never treat an ambiguous range spanning unreadable slots as exact proof.
+                    r0, r1 = int(fl["missing_range"][0]), int(fl["missing_range"][1])
+                    ambiguous_ranges.append([r0, r1])
+        if not expected_in_window:
+            errs.append(f"R5 FAILED ({leg_name}): no injected drop ID fell in decoded range [{lo_id}..{hi_id}]")
+        elif not matched_ids:
+            errs.append(
+                f"R5 FAILED ({leg_name}): expected unambiguous DroppedFrame matching {expected_in_window}, "
+                f"got matched=[] ambiguous_ranges={ambiguous_ranges} unexpected={sorted(unexpected_ids)}"
+            )
+        if unexpected_ids:
+            errs.append(
+                f"R5 FAILED ({leg_name}): unexpected non-injected DroppedFrame(s) at {sorted(unexpected_ids)}"
+            )
+    elif leg_name == "neg_mixed_frame":
+        for fl in faults_all:
+            if fl.get("kind") == "MixedFrame":
+                inf = fl.get("inferred_frame_id")
+                if isinstance(inf, int):
+                    if inf in injected_set:
+                        matched_ids.add(inf)
+                    else:
+                        unexpected_ids.add(inf)
+        if not expected_in_window:
+            errs.append(f"R5 FAILED ({leg_name}): no injected mixed frame ID fell in decoded range [{lo_id}..{hi_id}]")
+        elif not matched_ids:
+            errs.append(
+                f"R5 FAILED ({leg_name}): expected MixedFrame at one of {expected_in_window}, "
+                f"got matched=[] unexpected={sorted(unexpected_ids)}"
+            )
+        if unexpected_ids:
+            errs.append(
+                f"R5 FAILED ({leg_name}): unexpected non-injected MixedFrame(s) at {sorted(unexpected_ids)}"
+            )
+    elif leg_name == "neg_late_frame":
+        for fl in faults_all:
+            if fl.get("kind") == "LateFrame" and isinstance(fl.get("frame_id"), int):
+                fid = int(fl["frame_id"])
+                if fid in injected_set:
+                    matched_ids.add(fid)
+                else:
+                    unexpected_ids.add(fid)
+        if not expected_in_window:
+            errs.append(f"R5 FAILED ({leg_name}): no injected late frame ID fell in decoded range [{lo_id}..{hi_id}]")
+        elif not matched_ids:
+            errs.append(
+                f"R5 FAILED ({leg_name}): expected LateFrame at one of {expected_in_window}, "
+                f"got matched=[] unexpected={sorted(unexpected_ids)}"
+            )
+        if unexpected_ids:
+            errs.append(
+                f"R5 FAILED ({leg_name}): unexpected non-injected LateFrame(s) at {sorted(unexpected_ids)}"
+            )
+    else:
+        errs.append(f"R5 FAILED: unknown fault leg {leg_name!r}")
+
+    detail = {
+        "decoded_range": [lo_id, hi_id],
+        "expected_in_window": expected_in_window,
+        "matched_injected_ids": sorted(matched_ids),
+        "unexpected_fault_ids": sorted(unexpected_ids),
+    }
+    return len(errs) == 0, errs, detail
+
+
+def _keep_failed_1f_artifacts(
+    report_path: str,
+    leg_name: str,
+    seq_path: str,
+    cap_path: str,
+) -> List[str]:
+    """R4 (Must-Fix #3): Keep `.vpvseq` and `.vpvocap1` beside the report whenever a 1f leg fails."""
+    if not report_path:
+        return [p for p in (seq_path, cap_path) if os.path.exists(p)]
+    abs_rep = os.path.abspath(report_path)
+    rep_dir = os.path.dirname(abs_rep) or "."
+    rep_stem = os.path.splitext(os.path.basename(abs_rep))[0]
+    dst_dir = os.path.join(rep_dir, f"{rep_stem}_artifacts", f"1f_{leg_name}")
+    os.makedirs(dst_dir, exist_ok=True)
+    saved: List[str] = []
+    for src in (seq_path, cap_path):
+        if os.path.isfile(src):
+            dst = os.path.join(dst_dir, os.path.basename(src))
+            shutil.copy2(src, dst)
+            saved.append(dst)
+    return saved
+
+
 def scenario_1f_live_stamped_sequence_and_4_negative_faults(args: argparse.Namespace) -> Dict[str, object]:
-    """N4: End-to-end live stamped .vpvseq playback -> VPVOCAP1 rendered output capture ->
-    SoakV3Stamp decode + real QPC cadence check + 4 live negative fault legs (frozen, dropped, mixed, late)."""
+    """N4 / R4 / R5 / R6: End-to-end live stamped .vpvseq playback -> VPVOCAP1 rendered output capture ->
+    SoakV3Stamp decode + real QPC cadence check + 4 live negative fault legs (frozen, dropped, mixed, late).
+    Clean leg MUST pass first; otherwise all 4 fault legs are marked NOT_JUDGED.
+    Failed leg capture artifacts are ALWAYS kept beside the report."""
     if not os.path.isfile(args.virtual_capture_cfg):
         return {
             "name": "1f_live_stamped_sequence_and_4_negative_faults",
@@ -2942,31 +3737,49 @@ def scenario_1f_live_stamped_sequence_and_4_negative_faults(args: argparse.Names
     frame_count = 120  # 4.0 s at 30 fps — plenty of runway after startup reveal
 
     # Tuple: (leg_name, seq_fault_mode, extra_cfg_overrides, expect_pass, expected_fault_kinds)
-    # Fault kind strings MUST match soak_v3_stamp_live.py exactly:
-    #   "Frozen", "DroppedFrame", "MixedFrame", "LateFrame", "SwappedOrder", "DecodeFailure".
     legs: Tuple[Tuple[str, str, Dict[str, object], bool, Tuple[str, ...]], ...] = (
         ("clean_stamped_live", "clean", {}, True, ()),
         ("neg_frozen_frame", "frozen", {}, False, ("Frozen",)),
         ("neg_dropped_frame", "clean", {"drop_every_n": 12}, False, ("DroppedFrame",)),
-        ("neg_mixed_frame", "mixed", {}, False, ("MixedFrame", "DecodeFailure")),
+        ("neg_mixed_frame", "mixed", {}, False, ("MixedFrame",)),
         ("neg_late_frame", "clean", {"late_every_n": 12, "late_delay_ms": 200.0}, False, ("LateFrame",)),
     )
 
     leg_results: List[Dict[str, object]] = []
     failures: List[str] = []
     total_restarts = 0
+    clean_leg_passed = False
 
     with tempfile.TemporaryDirectory(prefix="vpv_soak1f_") as tmp_dir:
         with DiskBackedFileGuard(args.virtual_capture_cfg) as vc_guard:
             base_vc_bytes = vc_guard.original_bytes or b""
             for leg_name, seq_fault_mode, extra_overrides, expect_pass, expected_kinds in legs:
+                # R5: Clean leg must pass first; otherwise mark fault legs NOT_JUDGED.
+                if not expect_pass and not clean_leg_passed:
+                    leg_results.append(
+                        {
+                            "leg": leg_name,
+                            "expect_pass": False,
+                            "expected_fault_kinds": list(expected_kinds),
+                            "status": STATUS_NOT_JUDGED,
+                            "passed": False,
+                            "reason": "Clean leg failed — fault legs cannot be judged",
+                            "failures": [],
+                        }
+                    )
+                    continue
+
                 seq_path = os.path.join(tmp_dir, f"{leg_name}.vpvseq")
                 cap_path = os.path.join(tmp_dir, f"{leg_name}.vpvocap1")
                 leg_failures: List[str] = []
+                fatal_dialogs: List[str] = []
                 check_summary: Dict[str, object] = {}
+                exact_match_detail: Dict[str, object] = {}
+                kept_artifacts: List[str] = []
+                injected_frame_ids: List[int] = []
 
                 try:
-                    _stamp_live.write_stamped_vpvseq(
+                    seq_meta = _stamp_live.write_stamped_vpvseq(
                         seq_path,
                         width=src_w,
                         height=src_h,
@@ -2979,11 +3792,21 @@ def scenario_1f_live_stamped_sequence_and_4_negative_faults(args: argparse.Names
                         mix_alpha=0.30,
                         loop_hint=False,
                     )
+                    if leg_name in ("neg_frozen_frame", "neg_mixed_frame"):
+                        injected_frame_ids = [int(i) for i in seq_meta.get("injected_indices", [])]
+                    elif leg_name == "neg_dropped_frame":
+                        every_n = int(extra_overrides.get("drop_every_n", 12))
+                        # VirtualCaptureDevice.cpp:1003: ((frameIndex + 1) % dropEveryN) == 0
+                        injected_frame_ids = [i for i in range(frame_count) if ((i + 1) % every_n) == 0]
+                    elif leg_name == "neg_late_frame":
+                        every_n = int(extra_overrides.get("late_every_n", 12))
+                        # VirtualCaptureDevice.cpp:1006: ((frameIndex + 1) % lateEveryN) == 0
+                        injected_frame_ids = [i for i in range(frame_count) if ((i + 1) % every_n) == 0]
                 except Exception as exc:
                     leg_failures.append(f"failed to generate stamped sequence: {exc}")
                     for msg in leg_failures:
                         failures.append(f"{leg_name}: {msg}")
-                    leg_results.append({"leg": leg_name, "passed": False, "failures": leg_failures})
+                    leg_results.append({"leg": leg_name, "status": STATUS_FAIL, "passed": False, "failures": leg_failures})
                     continue
 
                 overrides: Dict[str, object] = {
@@ -3031,21 +3854,34 @@ def scenario_1f_live_stamped_sequence_and_4_negative_faults(args: argparse.Names
                         output_capture_max_frames=180,
                     )
                     marker_found, titles = wait_for_proof_of_life(
-                        proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown
+                        proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown,
+                        fatal_out=fatal_dialogs,
                     )
-                    # Let the 120-frame (4.0 s) sequence stream through live capture and presentation.
-                    time.sleep(3.2)
+                    # Let the 120-frame (4.0 s) sequence stream through live capture and presentation
+                    # (3.2 s post-reveal leaves ~0.8 s margin after startup reveal for tail frames).
+                    sleep_watching_for_fatal(proc.pid, 3.2, fatal_out=fatal_dialogs)
                 except Exception as exc:
                     leg_failures.append(f"exception: {exc}")
                 finally:
                     if proc is not None:
-                        closed_method, hung, close_posted = close_pid_gracefully(proc, args.close_timeout_sec)
+                        closed_method, hung, close_posted = close_pid_gracefully(
+                            proc, args.close_timeout_sec, fatal_out=fatal_dialogs
+                        )
 
                 if proc is None:
                     leg_failures.append("process failed to launch")
+                    kept_artifacts = _keep_failed_1f_artifacts(args.report, leg_name, seq_path, cap_path)
                     for msg in leg_failures:
                         failures.append(f"{leg_name}: {msg}")
-                    leg_results.append({"leg": leg_name, "passed": False, "failures": leg_failures})
+                    leg_results.append(
+                        {
+                            "leg": leg_name,
+                            "status": STATUS_FAIL,
+                            "passed": False,
+                            "failures": leg_failures,
+                            "kept_artifacts": kept_artifacts,
+                        }
+                    )
                     continue
 
                 res, log_text = collect_run_result(
@@ -3060,6 +3896,10 @@ def scenario_1f_live_stamped_sequence_and_4_negative_faults(args: argparse.Names
                     close_posted=close_posted,
                     require_renderer_identity=True,
                     crash_artifacts_before=crash_before,
+                    fatal_error_dialogs=fatal_dialogs,
+                    report_path=args.report,
+                    scenario_name="1f_live_stamped_sequence_and_4_negative_faults",
+                    leg_name=leg_name,
                 )
                 total_restarts += res.extra_restarts
                 leg_failures.extend(
@@ -3078,7 +3918,6 @@ def scenario_1f_live_stamped_sequence_and_4_negative_faults(args: argparse.Names
                     )
                     leg_failures.extend(drop_hard)
 
-                # MEDIUM #5: Verify SoakV3OutputCapture closed cleanly with zero readback/IO errors.
                 if res.output_capture_closed_count < 1:
                     leg_failures.append(
                         "N4 FAILED: missing SoakV3OutputCapture: closed summary line in vp.log"
@@ -3088,7 +3927,6 @@ def scenario_1f_live_stamped_sequence_and_4_negative_faults(args: argparse.Names
                         f"N4 FAILED: SoakV3OutputCapture reported errors={res.output_capture_errors} (expected 0)"
                     )
 
-                # Read captured VPVOCAP1 rendered output and run real-QPC SoakV3Stamp checker.
                 try:
                     qpc_freq, cap_frames = _stamp_live.read_vpvocap1(cap_path)
                     pol = parse_proof_of_life(log_text)
@@ -3126,26 +3964,27 @@ def scenario_1f_live_stamped_sequence_and_4_negative_faults(args: argparse.Names
                                 f"N4 NEGATIVE CONTROL MISCLASSIFIED: expected one of {expected_kinds}, "
                                 f"got fault_kinds={fault_kinds}"
                             )
-                        elif (
-                            "DecodeFailure" in expected_kinds
-                            and int(check_summary.get("counts", {}).get("clean_decoded", 0)) < 12
-                            and int(check_summary.get("counts", {}).get("mixed", 0)) == 0
-                        ):
-                            leg_failures.append(
-                                f"N4 NEGATIVE CONTROL BLANK CAPTURE: '{leg_name}' had "
-                                f"clean_decoded={check_summary.get('counts', {}).get('clean_decoded', 0)} and mixed=0 "
-                                f"(cannot pass solely on unreadable/blank frames)"
+                        else:
+                            exact_ok, exact_errs, exact_match_detail = verify_fault_leg_exact_frames(
+                                leg_name, check_summary, injected_frame_ids
                             )
+                            if not exact_ok:
+                                leg_failures.extend(exact_errs)
                 except Exception as exc:
                     leg_failures.append(f"N4 output capture read/decode error: {exc}")
 
-                # Remove temporary sequence/capture files immediately after each leg to keep disk lean.
-                for tmp_f in (seq_path, cap_path):
-                    try:
-                        if os.path.exists(tmp_f):
-                            os.unlink(tmp_f)
-                    except OSError:
-                        pass
+                # R4 (Must-Fix #3): KEEP capture & sequence files whenever a leg fails; delete only on PASS.
+                if leg_failures:
+                    kept_artifacts = _keep_failed_1f_artifacts(args.report, leg_name, seq_path, cap_path)
+                else:
+                    if expect_pass:
+                        clean_leg_passed = True
+                    for tmp_f in (seq_path, cap_path):
+                        try:
+                            if os.path.exists(tmp_f):
+                                os.unlink(tmp_f)
+                        except OSError:
+                            pass
 
                 for msg in leg_failures:
                     failures.append(f"{leg_name}: {msg}")
@@ -3154,6 +3993,10 @@ def scenario_1f_live_stamped_sequence_and_4_negative_faults(args: argparse.Names
                         "leg": leg_name,
                         "expect_pass": expect_pass,
                         "expected_fault_kinds": list(expected_kinds),
+                        "injected_frame_ids": injected_frame_ids,
+                        "exact_frame_match": exact_match_detail,
+                        "kept_artifacts": kept_artifacts,
+                        "status": STATUS_PASS if not leg_failures else STATUS_FAIL,
                         "passed": len(leg_failures) == 0,
                         "failures": leg_failures,
                         "stamp_check": check_summary,
@@ -3167,7 +4010,120 @@ def scenario_1f_live_stamped_sequence_and_4_negative_faults(args: argparse.Names
         "status": STATUS_PASS if not failures else STATUS_FAIL,
         "extra_restarts": total_restarts,
         "failures": failures,
-        "details": {"legs": leg_results},
+        "details": {"clean_leg_passed": clean_leg_passed, "legs": leg_results},
+    }
+
+
+def scenario_1g_empty_shader_cache_cold_start(args: argparse.Namespace) -> Dict[str, object]:
+    """Must-Fix #5: Dedicated empty-shader-cache cold-start leg with its own cold startup limit,
+    followed by steady-play verification (>= --steady-sec, 0 stalls, <= --max-drop-ratio drops)."""
+    failures: List[str] = []
+    fatal_dialogs: List[str] = []
+    crash_before = snapshot_crash_artifacts(args.vp_log)
+    log_snap = snapshot_log_state(args.vp_log)
+    t0 = time.monotonic()
+    proc: Optional[subprocess.Popen[bytes]] = None
+    marker_found = False
+    titles: List[str] = []
+    closed_method = "not_started"
+    close_posted = 0
+    hung = False
+    steady_sec = max(1.0, float(args.steady_sec))
+
+    with tempfile.TemporaryDirectory(prefix="vpv_soak1g_empty_cache_") as empty_cache_dir:
+        try:
+            proc = launch_exe(
+                args.exe,
+                args.virtual_capture_cfg,
+                capture_device_name=args.capture_device,
+                gpu_adapter=args.gpu_adapter,
+                shader_cache_dir=empty_cache_dir,
+            )
+            marker_found, titles = wait_for_proof_of_life(
+                proc,
+                args.vp_log,
+                log_snap,
+                max(args.startup_wait_sec, args.cold_startup_limit_sec),
+                args.min_frames_shown,
+                fatal_out=fatal_dialogs,
+            )
+            # +1.0 s grace matches first-live-frame-reveal+1.0s startup split boundary.
+            sleep_watching_for_fatal(proc.pid, steady_sec + 1.0, fatal_out=fatal_dialogs)
+        except Exception as exc:
+            failures.append(f"exception: {exc}")
+        finally:
+            if proc is not None:
+                closed_method, hung, close_posted = close_pid_gracefully(
+                    proc, args.close_timeout_sec, fatal_out=fatal_dialogs
+                )
+
+    if proc is None:
+        return {
+            "name": "1g_empty_shader_cache_cold_start",
+            "required": True,
+            "status": STATUS_FAIL,
+            "extra_restarts": 0,
+            "failures": failures or ["process failed to launch"],
+            "details": {},
+        }
+
+    res, _ = collect_run_result(
+        proc,
+        args.vp_log,
+        log_snap,
+        marker_found,
+        titles,
+        closed_method,
+        hung,
+        t0,
+        close_posted=close_posted,
+        require_renderer_identity=True,
+        crash_artifacts_before=crash_before,
+        fatal_error_dialogs=fatal_dialogs,
+        report_path=args.report,
+        scenario_name="1g_empty_shader_cache_cold_start",
+        leg_name="empty_cache",
+    )
+    failures.extend(check_common_run_health(res, args, require_marker=True, require_no_fallback=True))
+    failures.extend(
+        check_proof_of_life_assertions(
+            res, min_frames_shown=args.min_frames_shown, expected_generation=1
+        )
+    )
+    # MEDIUM #4: Enforce full drop/rate health in 1g as well as steady-window & cold-cache proof.
+    drop_hard, _, _ = check_drop_and_rate_health(
+        res,
+        max_drop_ratio=args.max_drop_ratio,
+        allow_too_slow_classification=False,
+    )
+    failures.extend(drop_hard)
+    # Enforce cold startup limit on time_to_first_picture_ms, cold shader compile proof, and strict steady-play limits.
+    cold_limit_ms = float(args.cold_startup_limit_sec) * 1000.0
+    failures.extend(
+        check_startup_and_steady_health(
+            res,
+            max_drop_ratio=args.max_drop_ratio,
+            startup_max_first_frame_ms=cold_limit_ms,
+            startup_max_stall_ms=0.0,
+            startup_max_drops=-1,
+            min_steady_sec=steady_sec,
+            require_cold_shader_compile=True,
+        )
+    )
+    print(f"  [1g_empty_cache] {'PASS' if not failures else 'FAIL'} | {_format_startup_steady_note(res)}")
+
+    return {
+        "name": "1g_empty_shader_cache_cold_start",
+        "required": True,
+        "status": STATUS_PASS if not failures else STATUS_FAIL,
+        "extra_restarts": res.extra_restarts,
+        "failures": failures,
+        "details": {
+            "cold_startup_limit_sec": args.cold_startup_limit_sec,
+            "steady_sec_requested": steady_sec,
+            "startup_steady": res.startup_steady,
+            "run": dataclasses.asdict(res),
+        },
     }
 
 
@@ -3194,14 +4150,15 @@ def _read_vpvseq_dims(seq_path: str, base_dir: str) -> Optional[Tuple[int, int]]
 
 
 def _mutate_virtual_capture_config(
-    original_bytes: bytes, cfg_path: str = ""
+    original_bytes: bytes, cfg_path: str = "", switch_delay_sec: float = 4.0
 ) -> Tuple[bytes, int, int, int, int]:
     """Return `(alt_bytes, init_w, init_h, switch_w, switch_h)` arming mid-stream `format_switch_after_frames`.
 
-    M10 fix: Because `VirtualCaptureDevice` ignores `format_switch_after_frames` when
-    `sequence_file` / `manifest_file` is active, this explicitly strips those two keys
-    on the temporary mutated source-change config (restored in finally:) so the
-    mid-stream format switch genuinely fires.
+    M10 / R10 fix: Because `VirtualCaptureDevice` ignores `format_switch_after_frames` when
+    `sequence_file` / `manifest_file` is active, this strips those keys on the temp config.
+    And instead of switching at frame 30 (before the first frame is shown), it derives the
+    switch frame from fps * switch_delay_sec (default 4.0 s -> 240 frames at 60 fps, ~2 s
+    after first shown frame on a warm start) so generation 1 genuinely presents live frames.
     """
     base_dir = os.path.dirname(os.path.abspath(cfg_path)) if cfg_path else ""
     text = original_bytes.decode("utf-8", errors="replace")
@@ -3219,12 +4176,15 @@ def _mutate_virtual_capture_config(
         init_h = seq_dims[1] if seq_dims else int(swapped.get("height", 1080))
         switch_w = 1280 if init_w != 1280 else 1920
         switch_h = 720 if switch_w == 1280 else 1080
-        cur_after = int(swapped.get("format_switch_after_frames", 0) or 0)
+        fps_num = int(swapped.get("fps_num", 60) or 60)
+        fps_den = max(1, int(swapped.get("fps_den", 1) or 1))
+        fps = float(fps_num) / float(fps_den)
+        switch_after = max(60, int(round(fps * max(2.0, float(switch_delay_sec)))))
         swapped["width"] = init_w
         swapped["height"] = init_h
-        swapped["fps_num"] = int(swapped.get("fps_num", 60) or 60)
-        swapped["fps_den"] = int(swapped.get("fps_den", 1) or 1)
-        swapped["format_switch_after_frames"] = 30 if cur_after <= 0 else cur_after + 1
+        swapped["fps_num"] = fps_num
+        swapped["fps_den"] = fps_den
+        swapped["format_switch_after_frames"] = switch_after
         swapped["switch_width"] = switch_w
         swapped["switch_height"] = switch_h
         swapped["switch_fps_num"] = 60
@@ -3234,6 +4194,8 @@ def _mutate_virtual_capture_config(
     lines = text.splitlines()
     init_w = 1920
     init_h = 1080
+    fps_num = 60
+    fps_den = 1
     seq_file = ""
     for line in lines:
         stripped = line.strip()
@@ -3256,6 +4218,16 @@ def _mutate_virtual_capture_config(
                 init_h = int(val)
             except ValueError:
                 pass
+        elif key == "fps_num":
+            try:
+                fps_num = int(val)
+            except ValueError:
+                pass
+        elif key == "fps_den":
+            try:
+                fps_den = max(1, int(val))
+            except ValueError:
+                pass
         elif key == "sequence_file":
             seq_file = val
 
@@ -3265,11 +4237,13 @@ def _mutate_virtual_capture_config(
 
     switch_w = 1280 if init_w != 1280 else 1920
     switch_h = 720 if switch_w == 1280 else 1080
+    fps = float(fps_num) / float(max(1, fps_den))
+    switch_after = max(60, int(round(fps * max(2.0, float(switch_delay_sec)))))
 
     overrides = {
         "width": str(init_w),
         "height": str(init_h),
-        "format_switch_after_frames": "30",
+        "format_switch_after_frames": str(switch_after),
         "switch_width": str(switch_w),
         "switch_height": str(switch_h),
         "switch_fps_num": "60",
@@ -3311,6 +4285,7 @@ def scenario_2_source_change(args: argparse.Namespace) -> Dict[str, object]:
         }
 
     failures: List[str] = []
+    fatal_dialogs: List[str] = []
     crash_before = snapshot_crash_artifacts(args.vp_log)
     log_snap = snapshot_log_state(args.vp_log)
     t0 = time.monotonic()
@@ -3325,7 +4300,9 @@ def scenario_2_source_change(args: argparse.Namespace) -> Dict[str, object]:
     with DiskBackedFileGuard(args.virtual_capture_cfg) as vc_guard:
         orig_bytes = vc_guard.original_bytes or b""
         alt_bytes, init_w, init_h, switch_w, switch_h = _mutate_virtual_capture_config(
-            orig_bytes, cfg_path=args.virtual_capture_cfg
+            orig_bytes,
+            cfg_path=args.virtual_capture_cfg,
+            switch_delay_sec=args.source_switch_delay_sec,
         )
         if alt_bytes == orig_bytes:
             return {
@@ -3345,15 +4322,19 @@ def scenario_2_source_change(args: argparse.Namespace) -> Dict[str, object]:
                 gpu_adapter=args.gpu_adapter,
             )
             marker_found, titles = wait_for_proof_of_life(
-                proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown
+                proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown,
+                fatal_out=fatal_dialogs,
             )
-            # Allow enough frames for `format_switch_after_frames=30` + post-switch presentation.
-            time.sleep(max(3.0, args.settle_sec))
+            # Wait past source_switch_delay_sec + 3.0 s post-switch presentation margin (covers
+            # renderer restart + first-live-frame-reveal + steady frames on generation 2).
+            sleep_watching_for_fatal(proc.pid, max(args.source_switch_delay_sec + 3.0, args.settle_sec), fatal_out=fatal_dialogs)
         except Exception as exc:
             failures.append(f"exception: {exc}")
         finally:
             if proc is not None:
-                closed_method, hung, close_posted = close_pid_gracefully(proc, args.close_timeout_sec)
+                closed_method, hung, close_posted = close_pid_gracefully(
+                    proc, args.close_timeout_sec, fatal_out=fatal_dialogs
+                )
 
     if proc is None:
         return {
@@ -3377,8 +4358,21 @@ def scenario_2_source_change(args: argparse.Namespace) -> Dict[str, object]:
         close_posted=close_posted,
         require_renderer_identity=True,
         crash_artifacts_before=crash_before,
+        fatal_error_dialogs=fatal_dialogs,
+        report_path=args.report,
+        scenario_name="2_source_change",
+        leg_name="switch",
     )
     chronology = verify_source_change_chronology(log_text, init_w, init_h, switch_w, switch_h)
+    gen1_presented = sum(
+        int(s.get("presented_frames", 0))
+        for s in res.present_summaries
+        if int(s.get("generation", 0)) == 1
+    )
+    if gen1_presented <= 0:
+        failures.append(
+            f"R10 FAILED: generation 1 presented 0 frames before source switch ({init_w}x{init_h} -> {switch_w}x{switch_h})"
+        )
 
     failures.extend(check_common_run_health(res, args, require_marker=True, require_no_fallback=True))
     failures.extend(
@@ -3433,6 +4427,7 @@ def scenario_3_profile_or_rule_switch(args: argparse.Namespace) -> Dict[str, obj
         }
 
     failures: List[str] = []
+    fatal_dialogs: List[str] = []
     hook_info: Dict[str, object] = {}
     crash_before = snapshot_crash_artifacts(args.vp_log)
     log_snap = snapshot_log_state(args.vp_log)
@@ -3451,7 +4446,8 @@ def scenario_3_profile_or_rule_switch(args: argparse.Namespace) -> Dict[str, obj
             gpu_adapter=args.gpu_adapter,
         )
         marker_found, titles = wait_for_proof_of_life(
-            proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown
+            proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown,
+            fatal_out=fatal_dialogs,
         )
         hook_info = run_hook_command(
             args.hook_profile_switch,
@@ -3463,12 +4459,14 @@ def scenario_3_profile_or_rule_switch(args: argparse.Namespace) -> Dict[str, obj
         )
         if hook_info["returncode"] != 0:
             failures.append(f"hook exited {hook_info['returncode']}")
-        time.sleep(max(0.5, args.settle_sec))
+        sleep_watching_for_fatal(proc.pid, max(0.5, args.settle_sec), fatal_out=fatal_dialogs)
     except Exception as exc:
         failures.append(f"exception: {exc}")
     finally:
         if proc is not None:
-            closed_method, hung, close_posted = close_pid_gracefully(proc, args.close_timeout_sec)
+            closed_method, hung, close_posted = close_pid_gracefully(
+                proc, args.close_timeout_sec, fatal_out=fatal_dialogs
+            )
 
     if proc is None:
         return {
@@ -3492,6 +4490,10 @@ def scenario_3_profile_or_rule_switch(args: argparse.Namespace) -> Dict[str, obj
         close_posted=close_posted,
         require_renderer_identity=True,
         crash_artifacts_before=crash_before,
+        fatal_error_dialogs=fatal_dialogs,
+        report_path=args.report,
+        scenario_name="3_profile_or_rule_switch",
+        leg_name="switch",
     )
     failures.extend(check_common_run_health(res, args, require_marker=True, require_no_fallback=True))
     failures.extend(
@@ -3535,6 +4537,7 @@ def scenario_4_config_edit_and_apply(args: argparse.Namespace) -> Dict[str, obje
         }
 
     failures: List[str] = []
+    fatal_dialogs: List[str] = []
     hook_info: Dict[str, object] = {}
     sig_initial = file_signature(args.cfg_path)
     sig_before_apply: Dict[str, object] = {}
@@ -3557,9 +4560,10 @@ def scenario_4_config_edit_and_apply(args: argparse.Namespace) -> Dict[str, obje
                 gpu_adapter=args.gpu_adapter,
             )
             marker_found, titles = wait_for_proof_of_life(
-                proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown
+                proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown,
+                fatal_out=fatal_dialogs,
             )
-            time.sleep(max(0.5, args.settle_sec))
+            sleep_watching_for_fatal(proc.pid, max(0.5, args.settle_sec), fatal_out=fatal_dialogs)
             sig_before_apply = file_signature(args.cfg_path)
             if sig_before_apply != sig_initial:
                 failures.append(
@@ -3575,7 +4579,7 @@ def scenario_4_config_edit_and_apply(args: argparse.Namespace) -> Dict[str, obje
             )
             if hook_info["returncode"] != 0:
                 failures.append(f"hook exited {hook_info['returncode']}")
-            time.sleep(max(0.5, args.settle_sec))
+            sleep_watching_for_fatal(proc.pid, max(0.5, args.settle_sec), fatal_out=fatal_dialogs)
             sig_after_apply = file_signature(args.cfg_path)
             if sig_after_apply == sig_before_apply:
                 failures.append("vpv.cfg did not change after Apply hook")
@@ -3583,7 +4587,9 @@ def scenario_4_config_edit_and_apply(args: argparse.Namespace) -> Dict[str, obje
             failures.append(f"exception: {exc}")
         finally:
             if proc is not None:
-                closed_method, hung, close_posted = close_pid_gracefully(proc, args.close_timeout_sec)
+                closed_method, hung, close_posted = close_pid_gracefully(
+                    proc, args.close_timeout_sec, fatal_out=fatal_dialogs
+                )
 
     if proc is None:
         return {
@@ -3607,6 +4613,10 @@ def scenario_4_config_edit_and_apply(args: argparse.Namespace) -> Dict[str, obje
         close_posted=close_posted,
         require_renderer_identity=True,
         crash_artifacts_before=crash_before,
+        fatal_error_dialogs=fatal_dialogs,
+        report_path=args.report,
+        scenario_name="4_config_edit_and_apply",
+        leg_name="apply",
     )
     failures.extend(check_common_run_health(res, args, require_marker=True, require_no_fallback=True))
     failures.extend(
@@ -3644,6 +4654,7 @@ def scenario_4_config_edit_and_apply(args: argparse.Namespace) -> Dict[str, obje
 def scenario_5_damaged_vpv_cfg(args: argparse.Namespace) -> Dict[str, object]:
     corrupt_payload = b"[[[CORRUPT_VPV_CFG\n=broken=line\x00\xff\n"
     failures: List[str] = []
+    fatal_dialogs: List[str] = []
     crash_before = snapshot_crash_artifacts(args.vp_log)
     log_snap = snapshot_log_state(args.vp_log)
     t0 = time.monotonic()
@@ -3663,14 +4674,17 @@ def scenario_5_damaged_vpv_cfg(args: argparse.Namespace) -> Dict[str, object]:
                 gpu_adapter=args.gpu_adapter,
             )
             marker_found, titles = wait_for_proof_of_life(
-                proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown
+                proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown,
+                fatal_out=fatal_dialogs,
             )
-            time.sleep(max(0.5, args.settle_sec))
+            sleep_watching_for_fatal(proc.pid, max(0.5, args.settle_sec), fatal_out=fatal_dialogs)
         except Exception as exc:
             failures.append(f"exception: {exc}")
         finally:
             if proc is not None:
-                closed_method, hung, close_posted = close_pid_gracefully(proc, args.close_timeout_sec)
+                closed_method, hung, close_posted = close_pid_gracefully(
+                    proc, args.close_timeout_sec, fatal_out=fatal_dialogs
+                )
 
     if proc is None:
         return {
@@ -3694,6 +4708,10 @@ def scenario_5_damaged_vpv_cfg(args: argparse.Namespace) -> Dict[str, object]:
         close_posted=close_posted,
         require_renderer_identity=True,
         crash_artifacts_before=crash_before,
+        fatal_error_dialogs=fatal_dialogs,
+        report_path=args.report,
+        scenario_name="5_damaged_vpv_cfg",
+        leg_name="corrupt",
     )
     failures.extend(check_common_run_health(res, args, require_marker=True, require_no_fallback=True))
     failures.extend(
@@ -3741,6 +4759,7 @@ def scenario_6_forced_renderer_failure_retry(args: argparse.Namespace) -> Dict[s
         }
 
     failures: List[str] = []
+    fatal_dialogs: List[str] = []
     hook_info: Dict[str, object] = {}
     crash_before = snapshot_crash_artifacts(args.vp_log)
     log_snap = snapshot_log_state(args.vp_log)
@@ -3759,7 +4778,8 @@ def scenario_6_forced_renderer_failure_retry(args: argparse.Namespace) -> Dict[s
             gpu_adapter=args.gpu_adapter,
         )
         marker_found, titles = wait_for_proof_of_life(
-            proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown
+            proc, args.vp_log, log_snap, args.startup_wait_sec, args.min_frames_shown,
+            fatal_out=fatal_dialogs,
         )
         hook_info = run_hook_command(
             args.hook_force_renderer_fail,
@@ -3771,12 +4791,14 @@ def scenario_6_forced_renderer_failure_retry(args: argparse.Namespace) -> Dict[s
         )
         if hook_info["returncode"] != 0:
             failures.append(f"hook exited {hook_info['returncode']}")
-        time.sleep(max(1.0, args.settle_sec))
+        sleep_watching_for_fatal(proc.pid, max(1.0, args.settle_sec), fatal_out=fatal_dialogs)
     except Exception as exc:
         failures.append(f"exception: {exc}")
     finally:
         if proc is not None:
-            closed_method, hung, close_posted = close_pid_gracefully(proc, args.close_timeout_sec)
+            closed_method, hung, close_posted = close_pid_gracefully(
+                proc, args.close_timeout_sec, fatal_out=fatal_dialogs
+            )
 
     if proc is None:
         return {
@@ -3800,6 +4822,10 @@ def scenario_6_forced_renderer_failure_retry(args: argparse.Namespace) -> Dict[s
         close_posted=close_posted,
         require_renderer_identity=True,
         crash_artifacts_before=crash_before,
+        fatal_error_dialogs=fatal_dialogs,
+        report_path=args.report,
+        scenario_name="6_forced_renderer_failure_retry",
+        leg_name="retry",
     )
     failure_retry_hits = scan_patterns(log_text, RENDERER_FAILURE_RETRY_PATTERNS)
 
@@ -3842,12 +4868,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Soak V3 Stage 1b F2 Restart & Executable Lifecycle Suite"
     )
-    p.add_argument("--exe", required=True, help="Path to VideoProcessor.exe")
-    p.add_argument("--vp-log", required=True, help="Path to vp.log")
-    p.add_argument("--cfg-path", required=True, help="Path to vpv.cfg")
+    p.add_argument("--self-test", action="store_true", help="Run pure-Python unit checks on harness logic and exit")
+    p.add_argument("--exe", default="", help="Path to VideoProcessor.exe")
+    p.add_argument("--vp-log", default="", help="Path to vp.log")
+    p.add_argument("--cfg-path", default="", help="Path to vpv.cfg (strictly vpv.cfg only)")
     p.add_argument(
         "--virtual-capture-cfg",
-        required=True,
+        default="",
         help="Path to virtual capture config for VP_VIRTUAL_CAPTURE_CONFIG",
     )
     p.add_argument(
@@ -3863,6 +4890,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--min-frames-shown", type=int, default=5, help="Minimum live frames shown for proof of life (default 5)")
     p.add_argument("--startup-wait-sec", type=float, default=15.0)
     p.add_argument("--settle-sec", type=float, default=2.0)
+    p.add_argument("--steady-sec", type=float, default=20.0, help="Minimum steady-play duration in seconds (default 20.0)")
+    p.add_argument("--cold-startup-limit-sec", type=float, default=15.0, help="Cold empty-shader-cache startup limit in seconds (default 15.0)")
+    p.add_argument("--startup-max-first-frame-ms", type=float, default=0.0, help="Optional warm-start first-picture limit (0 = print-only provisional)")
+    p.add_argument("--startup-max-stall-ms", type=float, default=0.0, help="Optional warm-start max stall limit (0 = print-only provisional)")
+    p.add_argument("--startup-max-drops", type=int, default=-1, help="Optional warm-start drop limit (-1 = print-only provisional)")
+    p.add_argument("--source-switch-delay-sec", type=float, default=4.0, help="Source-change switch delay in seconds from start (~2 s after first frame)")
     p.add_argument("--close-timeout-sec", type=float, default=15.0)
     p.add_argument("--max-source-change-restarts", type=int, default=1)
     p.add_argument("--max-switch-restarts", type=int, default=1)
@@ -3880,7 +4913,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--max-drop-ratio",
         type=float,
         default=0.01,
-        help="Maximum allowed player drop ratio before failing or flagging TOO_SLOW_TO_JUDGE (default 0.01 = 1%).",
+        help="Maximum allowed player drop ratio before failing or flagging TOO_SLOW_TO_JUDGE (default 0.01 = 1%%).",
     )
     p.add_argument(
         "--require-all-hooks",
@@ -3902,8 +4935,209 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _self_test() -> int:
+    """Pure-Python unit tests verifying Round-2 + blind-audit fixes (positive + negative controls)."""
+    # 1. R1 / R2: Only vpv.cfg accepted; VideoProcessor.cfg, whitespace, and symlink to wrong target refused.
+    validate_vpv_cfg_path(r"C:\dev\vp-soak-stage1b\x64\Release\vpv.cfg")
+    validate_vpv_cfg_path(r"C:\dev\vp-soak-stage1b\x64\Release\VPV.CFG")
+    for bad_cfg in (
+        r"C:\dev\vp-soak-stage1b\x64\Release\VideoProcessor.cfg",
+        r"C:\dev\vp-soak-stage1b\x64\Release\VideoProcessor.ini",
+        r"C:\dev\vp-soak-stage1b\x64\Release\other.cfg",
+        "",
+        "   ",
+    ):
+        try:
+            validate_vpv_cfg_path(bad_cfg)
+            raise AssertionError(f"R1/R2 failed to reject {bad_cfg!r}")
+        except RuntimeError:
+            pass
+
+    # 2. R13: Deployed folder C:\Videoprocessor\vp refused.
+    for bad_dir in (
+        r"C:\Videoprocessor\vp\VideoProcessor.exe",
+        r"c:\videoprocessor\vp\vpv.cfg",
+        r"C:\Program Files\VideoProcessor\VideoProcessor.exe",
+    ):
+        try:
+            refuse_deployed_install_folder(bad_dir)
+            raise AssertionError(f"R13 failed to reject {bad_dir!r}")
+        except RuntimeError:
+            pass
+
+    # 3. R3 / R7: Both Alpha backlog recovery and VP held backlog shed counted; summary accounting checked.
+    sample_log = "\n".join([
+        "[2026-12-26 10:00:00.000] libplacebo DXGI adapter: name=NVIDIA GeForce RTX 3050 Ti luid=1234",
+        "[2026-12-26 10:00:00.500] VP-V virtual capture feeder ARMED (VP_VIRTUAL_CAPTURE_CONFIG set)",
+        "[2026-12-26 10:00:00.700] Renderer transition: process=123 generation=1 event=first-live-frame-reveal",
+        "[2026-12-26 10:00:00.750] Alpha backlog recovery: generation=1 trigger=render_stall render_cycle_ms=120.5 dropped=2 dropped_total=2",
+        "[2026-12-26 10:00:02.100] VP held backlog shed: dropped=3 queueBefore=13 target=10",
+        "[2026-12-26 10:00:02.500] VirtualCaptureDevice: delivery stats phase=run delivered=110 achieved_fps=60.0 expected_fps=60.0 window_s=1.8 missed=0 injected_drops=0 pool_exhausted_drops=0 late=0 behind_frames=0 max_held_buffers=18 ring_size=48",
+        "[2026-12-26 10:00:03.000] SoakV3PresentSummary: presented_frames=95 pathway=vpv generation=1 dropped_total=5 queue_depth=12 repeated_frames=2 scene_repeats=0",
+    ])
+    pol = parse_proof_of_life(sample_log)
+    assert pol["held_backlog_shed_frames"] == 3, pol
+    assert pol["backlog_recovery_drops"] == 2, pol
+    assert pol["player_dropped_total"] == 5, pol
+    assert pol["summary_has_accounting"] is True
+    assert pol["summary_dropped_total"] == 5
+    assert pol["summary_queue_depth"] == 12
+    assert pol["summary_repeated_frames"] == 2
+    assert pol["summary_queue_depth_by_gen"] == {1: 12}
+    assert pol["summary_repeats_by_gen"] == {1: 2}
+    assert bool(VIRTUAL_FEEDER_ARMED_RX.search(sample_log))
+    # Negative control for R9: log missing ARMED phrase must NOT match VIRTUAL_FEEDER_ARMED_RX.
+    assert not bool(VIRTUAL_FEEDER_ARMED_RX.search("VirtualCaptureDeviceDiscoverer created"))
+    ss = pol["startup_steady"]
+    assert ss["startup"]["drops"] == 2, ss
+    assert ss["steady"]["held_backlog_shed_frames"] == 3, ss
+    assert ss["steady"]["drops"] == 3, ss
+
+    # Check R7 exact accounting: shown_unique (95 - 2 = 93) + dropped (5) + queued (12) = 110 == delivered (110).
+    base_res = RunResult(
+        pid=1, exit_code=0, closed_method="wm_close(posted=1)", close_posted=1, hung=False,
+        marker_found=True, window_titles=[], log_offset_start=0, log_offset_end=1, log_delta_bytes=1,
+        capture_running=True, frames_shown=95, present_summaries=pol["present_summaries"],
+        gpu_adapter="NVIDIA", player_dropped_total=5, backlog_recovery_events=1, render_stall_count=1,
+        max_render_cycle_ms=120.5, hard_overflow_hits=[], vc_delivered=110, vc_achieved_fps=60.0,
+        vc_expected_fps=60.0, vc_window_s=1.8, vc_behind_frames=0, vc_max_held_buffers=18, vc_ring_size=48,
+        output_capture_closed_count=0, output_capture_frames=0, output_capture_errors=0,
+        new_crash_files=[], idcancel_routed=False, max_renderer_generation=1, renderer_generations_seen=[1],
+        extra_restarts=0, build_identity={"ok": True, "issues": []}, pool_exhausted_hits=[],
+        delivery_fault_hits=[], restart_hits=[], live_config_hits=[], fallback_hits=[],
+        keyboard_close_hits=[], duration_sec=3.0, summary_has_accounting=True,
+        summary_dropped_total=5, summary_queue_depth=12, summary_repeated_frames=2,
+        backlog_recovery_drops=2, held_backlog_shed_frames=3, startup_steady=ss,
+    )
+    assert check_delivery_accounting(base_res) == [], check_delivery_accounting(base_res)
+    # R7 negative controls: mismatch, vc_delivered==0, repeated > shown, dropped < log floor.
+    assert any("accounting mismatch" in e for e in check_delivery_accounting(dataclasses.replace(base_res, vc_delivered=115)))
+    assert any("vc_delivered=0" in e for e in check_delivery_accounting(dataclasses.replace(base_res, vc_delivered=0)))
+    assert any("repeated_frames(96) > presented_frames(95)" in e for e in check_delivery_accounting(dataclasses.replace(base_res, summary_repeated_frames=96)))
+    assert any("logged drop floor" in e for e in check_delivery_accounting(dataclasses.replace(base_res, summary_dropped_total=4)))
+
+    # 3b. Startup vs steady negative controls (HIGH #1 + MEDIUM #5).
+    steady_errs = check_startup_and_steady_health(base_res, max_drop_ratio=0.01, min_steady_sec=20.0)
+    assert any("duration_sec=" in e for e in steady_errs), steady_errs
+    assert any("steady_drops=" in e for e in steady_errs), steady_errs
+    no_rev_res = dataclasses.replace(base_res, startup_steady={"split_basis": "no_reveal", "startup": {"time_to_first_picture_ms": None, "shader_compile_events": 0}, "steady": {"duration_sec": 0.0, "stall_count": 1, "drops": 0}})
+    no_rev_errs = check_startup_and_steady_health(
+        no_rev_res,
+        max_drop_ratio=0.01,
+        startup_max_first_frame_ms=5000.0,
+        min_steady_sec=20.0,
+        require_cold_shader_compile=True,
+    )
+    assert any("time_to_first_picture_ms missing" in e for e in no_rev_errs), no_rev_errs
+    assert any("shader_compile_events > 0" in e for e in no_rev_errs), no_rev_errs
+    assert any("missing first-live-frame-reveal split" in e for e in no_rev_errs), no_rev_errs
+    assert any("stall_count=1" in e for e in no_rev_errs), no_rev_errs
+
+    # 4. R12: Fatal error log hit AND fatal error dialog hit both fail any leg.
+    fatal_log = "configuration has unknown section [vpv]"
+    pol_f = parse_proof_of_life(fatal_log)
+    assert len(pol_f["fatal_error_log_hits"]) == 1
+    dummy_args = parse_args(["--self-test"])
+    fatal_res = dataclasses.replace(base_res, fatal_error_log_hits=pol_f["fatal_error_log_hits"])
+    assert any("FATAL ERROR LOG" in e for e in check_common_run_health(fatal_res, dummy_args))
+    fatal_dlg_res = dataclasses.replace(base_res, fatal_error_dialogs=["Fatal error dialog (hwnd=9): boom"])
+    assert any("FATAL ERROR WINDOW" in e for e in check_common_run_health(fatal_dlg_res, dummy_args))
+
+    # 5. R8: Fullscreen Window class detection.
+    wins_windowed = [WindowInfo(hwnd=1, pid=10, title="VideoProcessor", visible=True, class_name="#32770")]
+    wins_fs = wins_windowed + [WindowInfo(hwnd=2, pid=10, title="Waiting", visible=True, class_name="Fullscreen Window")]
+    assert not is_fullscreen_active_for_windows(wins_windowed)
+    assert is_fullscreen_active_for_windows(wins_fs)
+
+    # 6. R10: Source-change switch delay derived from fps * switch_delay_sec (not hardcoded 30).
+    mut_bytes, iw, ih, sw, sh = _mutate_virtual_capture_config(
+        json.dumps({"width": 1920, "height": 1080, "fps_num": 60, "fps_den": 1}).encode("utf-8"),
+        switch_delay_sec=4.0,
+    )
+    mut_cfg = json.loads(mut_bytes.decode("utf-8"))
+    assert mut_cfg["format_switch_after_frames"] == 240, mut_cfg
+    assert (iw, ih, sw, sh) == (1920, 1080, 1280, 720)
+
+    # 7. R5: Exact injected frame-number verification + unexpected ID rejection across ALL 4 fault legs.
+    ok_f, errs_f, _ = verify_fault_leg_exact_frames(
+        "neg_frozen_frame",
+        {"decoded_ids": list(range(10, 40)), "faults_all": [{"kind": "Frozen", "frame_id": 18}]},
+        [18, 36],
+    )
+    assert ok_f, errs_f
+    bad_f, _, _ = verify_fault_leg_exact_frames(
+        "neg_frozen_frame",
+        {"decoded_ids": list(range(10, 40)), "faults_all": [{"kind": "Frozen", "frame_id": 18}, {"kind": "Frozen", "frame_id": 22}]},
+        [18, 36],
+    )
+    assert not bad_f, "R5 failed to reject unexpected Frozen frame"
+
+    ok_d, errs_d, _ = verify_fault_leg_exact_frames(
+        "neg_dropped_frame",
+        {"decoded_ids": [10, 12, 13], "faults_all": [{"kind": "DroppedFrame", "missing_frame_ids": [11]}]},
+        [11, 23],
+    )
+    assert ok_d, errs_d
+    # Ambiguous missing_range spanning unreadable slots must NOT satisfy exact drop verification.
+    amb_d, _, _ = verify_fault_leg_exact_frames(
+        "neg_dropped_frame",
+        {"decoded_ids": [9, 13], "faults_all": [{"kind": "DroppedFrame", "missing_range": [10, 12]}]},
+        [11, 23],
+    )
+    assert not amb_d, "R5 failed to reject ambiguous missing_range"
+    bad_d, _, _ = verify_fault_leg_exact_frames(
+        "neg_dropped_frame",
+        {"decoded_ids": [10, 12, 14], "faults_all": [{"kind": "DroppedFrame", "missing_frame_ids": [11]}, {"kind": "DroppedFrame", "missing_frame_ids": [13]}]},
+        [11, 23],
+    )
+    assert not bad_d, "R5 failed to reject unexpected non-injected drop"
+
+    ok_m, errs_m, _ = verify_fault_leg_exact_frames(
+        "neg_mixed_frame",
+        {"decoded_ids": [10, 11, 13, 14], "faults_all": [{"kind": "MixedFrame", "inferred_frame_id": 12}]},
+        [12],
+    )
+    assert ok_m, errs_m
+    bad_m, _, _ = verify_fault_leg_exact_frames(
+        "neg_mixed_frame",
+        {"decoded_ids": [10, 11, 13, 14], "faults_all": [{"kind": "MixedFrame", "inferred_frame_id": 12}, {"kind": "MixedFrame", "inferred_frame_id": 9}]},
+        [12],
+    )
+    assert not bad_m, "R5 failed to reject unexpected non-injected MixedFrame"
+
+    ok_l, errs_l, _ = verify_fault_leg_exact_frames(
+        "neg_late_frame",
+        {"decoded_ids": list(range(10, 30)), "faults_all": [{"kind": "LateFrame", "frame_id": 11}]},
+        [11, 23],
+    )
+    assert ok_l, errs_l
+    bad_l, _, _ = verify_fault_leg_exact_frames(
+        "neg_late_frame",
+        {"decoded_ids": list(range(10, 30)), "faults_all": [{"kind": "LateFrame", "frame_id": 11}, {"kind": "LateFrame", "frame_id": 15}]},
+        [11, 23],
+    )
+    assert not bad_l, "R5 failed to reject unexpected non-injected LateFrame"
+
+    # 8. Log archiving beside report.
+    with tempfile.TemporaryDirectory() as td:
+        rep_p = os.path.join(td, "report.json")
+        arch_p = archive_leg_log(rep_p, "1a_test", "leg_one", "hello log\n")
+        assert arch_p and os.path.isfile(arch_p)
+        kept = _keep_failed_1f_artifacts(rep_p, "clean_stamped_live", arch_p, arch_p)
+        assert kept and os.path.isfile(kept[0])
+
+    print("test_exe_lifecycle.py self-test PASSED (R1-R13 + startup/steady + negative controls verified)")
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
+    if args.self_test:
+        return _self_test()
+    for req_name in ("exe", "vp_log", "cfg_path", "virtual_capture_cfg"):
+        if not getattr(args, req_name):
+            sys.stderr.write(f"ERROR: --{req_name.replace('_', '-')} is required (or pass --self-test).\n")
+            return 2
     if not IS_WINDOWS:
         sys.stderr.write("ERROR: test_exe_lifecycle.py requires Windows to launch VideoProcessor.exe.\n")
         return 2
@@ -3911,7 +5145,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sys.stderr.write(f"ERROR: --exe not found: {args.exe}\n")
         return 2
 
-    # N8: Refuse to run against a deployed install folder, and auto-recover any stale on-disk backups.
+    # R1 / R2 (Must-Fix #1): Strictly refuse any --cfg-path not named `vpv.cfg`.
+    try:
+        validate_vpv_cfg_path(args.cfg_path)
+    except RuntimeError as exc:
+        sys.stderr.write(f"ERROR: {exc}\n")
+        return 2
+
+    # N8 / R13: Refuse to run against a deployed install folder, and auto-recover any stale on-disk backups.
     try:
         refuse_deployed_install_folder(
             args.exe, args.cfg_path, args.virtual_capture_cfg, args.vp_log, args.report
@@ -3944,6 +5185,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         results.append(scenario_1d_magewell_4k_buffer_limit(args))
         results.append(scenario_1e_laptop_holdable_zero_drop(args))
         results.append(scenario_1f_live_stamped_sequence_and_4_negative_faults(args))
+        results.append(scenario_1g_empty_shader_cache_cold_start(args))
         results.append(scenario_2_source_change(args))
         results.append(scenario_3_profile_or_rule_switch(args))
         results.append(scenario_4_config_edit_and_apply(args))
@@ -3998,6 +5240,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "max_drop_ratio": args.max_drop_ratio,
         "cycles": args.cycles,
         "min_frames_shown": args.min_frames_shown,
+        "steady_sec": args.steady_sec,
+        "cold_startup_limit_sec": args.cold_startup_limit_sec,
+        "startup_max_first_frame_ms": args.startup_max_first_frame_ms,
+        "startup_max_stall_ms": args.startup_max_stall_ms,
+        "startup_max_drops": args.startup_max_drops,
+        "source_switch_delay_sec": args.source_switch_delay_sec,
         "strict_mode": not bool(args.allow_unverified_dev),
         "allow_unverified_dev": bool(args.allow_unverified_dev),
         "allow_dirty_dev": bool(args.allow_dirty_dev),

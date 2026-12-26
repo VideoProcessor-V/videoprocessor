@@ -431,6 +431,7 @@ def write_stamped_vpvseq(
         "frame_count": frame_count,
         "fault_mode": fault_mode,
         "injected_indices": injected_indices,
+        "injected_fault_frames": list(injected_indices),
         "low_code": low_code,
         "high_code": high_code,
     }
@@ -511,6 +512,13 @@ def _is_substantially_occluded(copy_rect: Rect, u_px: int, manifest: Sequence[Re
     stamp_area = copy_rect.area()
     if stamp_area <= 0 or not manifest:
         return False
+    sync_rect = Rect(
+        copy_rect.x + u_px,
+        copy_rect.y,
+        K_DATA_COLS * u_px,
+        u_px,
+    )
+    sync_area = sync_rect.area()
     payload_rect = Rect(
         copy_rect.x + u_px,
         copy_rect.y + u_px,
@@ -529,24 +537,36 @@ def _is_substantially_occluded(copy_rect: Rect, u_px: int, manifest: Sequence[Re
             start = (ry0 + dy) * copy_rect.w + rx0
             covered[start : start + bi.w] = b"\x01" * bi.w
     unique_box = 0
+    unique_sync = 0
     unique_data = 0
     for dy in range(copy_rect.h):
         py = copy_rect.y + dy
+        in_sy = sync_rect.y <= py < (sync_rect.y + sync_rect.h)
         in_py = payload_rect.y <= py < (payload_rect.y + payload_rect.h)
         row_off = dy * copy_rect.w
         for dx in range(copy_rect.w):
             if not covered[row_off + dx]:
                 continue
             unique_box += 1
-            if in_py:
+            if in_sy:
+                px = copy_rect.x + dx
+                if sync_rect.x <= px < (sync_rect.x + sync_rect.w):
+                    unique_sync += 1
+            elif in_py:
                 px = copy_rect.x + dx
                 if payload_rect.x <= px < (payload_rect.x + payload_rect.w):
                     unique_data += 1
     box_sub = (unique_box * K_OCCLUSION_BOX_DEN) >= (stamp_area * K_OCCLUSION_BOX_NUM)
+    # R4: If an OSD/manifest box covers >= 10% (existing K_OCCLUSION_DATA ratio) of the
+    # alternating sync row, the baseline hi/lo contrast measurement is corrupted for the
+    # entire copy — treat the copy as occluded (so the unoccluded backup copy resolves cleanly).
+    sync_sub = (sync_area > 0) and (
+        (unique_sync * K_OCCLUSION_DATA_DEN) >= (sync_area * K_OCCLUSION_DATA_NUM)
+    )
     data_sub = (payload_area > 0) and (
         (unique_data * K_OCCLUSION_DATA_DEN) >= (payload_area * K_OCCLUSION_DATA_NUM)
     )
-    return box_sub or data_sub
+    return box_sub or sync_sub or data_sub
 
 
 def _sample_cell(
@@ -824,8 +844,40 @@ def check_captured_output_sequence(
 
     base_qpc = frames[first_valid_idx].present_qpc
     first_id = outcomes[first_valid_idx].resolved.frame_index  # type: ignore[union-attr]
+
+    # R5: Pre-compute exact inferred frame_id for unreadable/Mixed slots that are cleanly
+    # bracketed by valid decoded frames (next_id - prev_id == run_len + 1).
+    inferred_ids: Dict[int, int] = {}
+    last_good_slot: Optional[int] = None
+    last_good_id: Optional[int] = None
+    for idx in range(first_valid_idx, len(frames)):
+        dec = outcomes[idx]
+        if dec.is_clean_valid() and dec.resolved is not None:
+            cur_id = dec.resolved.frame_index
+            if last_good_slot is not None and last_good_id is not None:
+                gap_slots = idx - last_good_slot - 1
+                if gap_slots > 0 and (cur_id - last_good_id) == (gap_slots + 1):
+                    for j in range(1, gap_slots + 1):
+                        inferred_ids[last_good_slot + j] = last_good_id + j
+            last_good_slot = idx
+            last_good_id = cur_id
+
+    # Resolve occlusion flags for diagnostics (R4).
+    layout_diag = make_stamp_layout(
+        src_width if src_width > 0 else frames[first_valid_idx].src_width or frames[first_valid_idx].width,
+        src_height if src_height > 0 else frames[first_valid_idx].src_height or frames[first_valid_idx].height,
+    )
+    manifest_diag = list(manifest_src_boxes) if manifest_src_boxes else []
+    copy_a_occluded = bool(
+        layout_diag is not None and _is_substantially_occluded(layout_diag.copy_a, layout_diag.u_px, manifest_diag)
+    )
+    copy_b_occluded = bool(
+        layout_diag is not None and _is_substantially_occluded(layout_diag.copy_b, layout_diag.u_px, manifest_diag)
+    )
+
     prev_id: Optional[int] = None
     prev_time_sec: Optional[float] = None
+    unreadable_since_prev_valid = 0  # R6: never count unreadable/Mixed slots as dropped frames
     consec_repeats = 0
     frozen_reported = False
     max_gap_ms = 0.0
@@ -846,6 +898,7 @@ def check_captured_output_sequence(
                 faults.append({
                     "kind": "LateFrame",
                     "slot": idx,
+                    "frame_id": inferred_ids.get(idx, dec.resolved.frame_index if dec.resolved else None),
                     "detail": f"non-monotonic present QPC: dt={dt * 1000.0:.3f} ms",
                 })
             else:
@@ -857,18 +910,26 @@ def check_captured_output_sequence(
                     faults.append({
                         "kind": "LateFrame",
                         "slot": idx,
+                        "frame_id": inferred_ids.get(idx, dec.resolved.frame_index if dec.resolved else None),
                         "detail": f"present gap {gap_ms:.2f} ms exceeded limit {(period_sec + late_limit) * 1000.0:.2f} ms",
                     })
 
-        # 2. Decode status check.
+        # 2. Decode status check (R6: unreadable/Mixed advance unreadable_since_prev_valid).
         if dec.status == "Mixed":
             counts["mixed"] += 1
+            unreadable_since_prev_valid += 1
             faults.append({
                 "kind": "MixedFrame",
                 "slot": idx,
+                "inferred_frame_id": inferred_ids.get(idx),
+                "copy_a_deadband": dec.copy_a.deadband_cells,
+                "copy_b_deadband": dec.copy_b.deadband_cells,
+                "copy_a_occluded": copy_a_occluded,
+                "copy_b_occluded": copy_b_occluded,
                 "detail": (
                     f"deadband cells: copyA={dec.copy_a.deadband_cells}, "
                     f"copyB={dec.copy_b.deadband_cells}"
+                    + (f" (inferred_frame_id={inferred_ids[idx]})" if idx in inferred_ids else "")
                 ),
             })
             prev_time_sec = t_sec
@@ -876,9 +937,13 @@ def check_captured_output_sequence(
 
         if not dec.is_clean_valid() or dec.resolved is None:
             counts["decode_failure"] += 1
+            unreadable_since_prev_valid += 1
             faults.append({
                 "kind": "DecodeFailure",
                 "slot": idx,
+                "inferred_frame_id": inferred_ids.get(idx),
+                "copy_a_occluded": copy_a_occluded,
+                "copy_b_occluded": copy_b_occluded,
                 "detail": f"status={dec.status}",
             })
             prev_time_sec = t_sec
@@ -902,9 +967,9 @@ def check_captured_output_sequence(
                 "detail": f"cumulative lateness {lateness_sec * 1000.0:.2f} ms > {late_limit * 1000.0:.2f} ms",
             })
 
-        # 3. Order / freeze / drop checks.
+        # 3. Order / freeze / drop checks (R6: subtract unreadable_since_prev_valid slots).
         if prev_id is not None:
-            if got_id == prev_id:
+            if got_id == prev_id and unreadable_since_prev_valid == 0:
                 consec_repeats += 1
                 counts["unexpected_repeat"] += 1
                 faults.append({
@@ -933,15 +998,29 @@ def check_captured_output_sequence(
                         "frame_id": got_id,
                         "detail": f"backwards frame_id {prev_id} -> {got_id}",
                     })
-                elif got_id > prev_id + 1:
-                    missing = got_id - prev_id - 1
-                    counts["dropped"] += missing
-                    faults.append({
-                        "kind": "DroppedFrame",
-                        "slot": idx,
-                        "frame_id": got_id,
-                        "detail": f"missing {missing} frame(s) between {prev_id} and {got_id}",
-                    })
+                else:
+                    expected_step = 1 + unreadable_since_prev_valid
+                    if got_id > prev_id + expected_step:
+                        missing = got_id - prev_id - expected_step
+                        counts["dropped"] += missing
+                        fault_entry: Dict[str, object] = {
+                            "kind": "DroppedFrame",
+                            "slot": idx,
+                            "frame_id": got_id,
+                            "prev_frame_id": prev_id,
+                            "missing_count": missing,
+                            "unreadable_slots": unreadable_since_prev_valid,
+                            "detail": (
+                                f"missing {missing} frame(s) between {prev_id} and {got_id}"
+                                + (f" (excluding {unreadable_since_prev_valid} unreadable slot(s))" if unreadable_since_prev_valid else "")
+                            ),
+                        }
+                        if unreadable_since_prev_valid == 0:
+                            fault_entry["missing_frame_ids"] = list(range(prev_id + 1, got_id))
+                        else:
+                            fault_entry["missing_range"] = [prev_id + 1, got_id - 1]
+                        faults.append(fault_entry)
+            unreadable_since_prev_valid = 0
 
         prev_id = got_id
         prev_time_sec = t_sec
@@ -958,9 +1037,14 @@ def check_captured_output_sequence(
         "passed": len(faults) == 0,
         "captured_count": len(frames),
         "first_valid_slot": first_valid_idx,
+        "leading_unreadable_slots": first_valid_idx,
+        "copy_a_occluded": copy_a_occluded,
+        "copy_b_occluded": copy_b_occluded,
         "counts": counts,
         "faults": faults[:30],
+        "faults_all": faults[:200],
         "fault_kinds": fault_kinds,
+        "decoded_ids": decoded_ids,
         "decoded_ids_head": decoded_ids[:20],
         "decoded_ids_tail": decoded_ids[-10:],
         "max_gap_ms": round(max_gap_ms, 3),
@@ -1063,13 +1147,62 @@ def _self_test() -> int:
         rep_s = check_captured_output_sequence(*read_vpvocap1(cap_s), 30.0, 640, 360, min_decoded=10)
         assert not rep_s["passed"] and "SwappedOrder" in rep_s["fault_kinds"], f"swap not caught: {rep_s}"
 
-        # 6. Blank / black frame (DecodeFailure)
+        # 6. Blank / black frame (DecodeFailure) — R6: must NOT also be counted as DroppedFrame!
         cap_b = os.path.join(td, "blank.vpvocap")
         build_cap_from_seq(seq_clean, cap_b, blank_idx=10)
         rep_b = check_captured_output_sequence(*read_vpvocap1(cap_b), 30.0, 640, 360, min_decoded=10)
         assert not rep_b["passed"] and "DecodeFailure" in rep_b["fault_kinds"], f"blank not caught: {rep_b}"
+        assert rep_b["counts"]["dropped"] == 0, f"R6 regression: unreadable blank counted as dropped: {rep_b}"
 
-    print("soak_v3_stamp_live.py self-test PASSED (clean + frozen/dropped/mixed/late/swapped/blank all verified)")
+        # 7. R6: Two consecutive Mixed slots between clean frames 80..83 (simulated via 10,11 in seq)
+        seq_m2 = os.path.join(td, "mixed2.vpvseq")
+        write_stamped_vpvseq(seq_m2, 640, 360, 30, 1, 20, fault_mode="clean")
+        cap_m2 = os.path.join(td, "mixed2.vpvocap")
+        build_cap_from_seq(seq_m2, cap_m2)
+        qf2, frs2 = read_vpvocap1(cap_m2)
+        # Blank out frames 10 and 11 (unreadable slots between clean 9 and clean 12).
+        for slot in (10, 11):
+            frs2[slot] = dataclasses.replace(frs2[slot], luma=array.array("H", (0,)) * (frs2[slot].width * frs2[slot].height))
+        rep_m2 = check_captured_output_sequence(qf2, frs2, 30.0, 640, 360, min_decoded=10)
+        assert rep_m2["counts"]["decode_failure"] == 2, f"expected 2 decode failures: {rep_m2}"
+        assert rep_m2["counts"]["dropped"] == 0, f"R6 regression: 2 unreadable slots counted as dropped: {rep_m2}"
+
+        # 8. R4: Sync-row-only occlusion of Copy A (Copy B valid -> OkCopyB_A_Occluded; unoccluded -> FaultUnoccludedDrop)
+        layout = make_stamp_layout(640, 360)
+        assert layout is not None
+        qf_c, frs_c = read_vpvocap1(cap_clean)
+        test_fr = frs_c[5]
+        luma_mod = array.array("H", test_fr.luma)
+        # Corrupt ONLY the sync row (row 0) of Copy A across its full width.
+        for y in range(layout.copy_a.y, layout.copy_a.y + layout.u_px):
+            for x in range(layout.copy_a.x, layout.copy_a.x + layout.copy_a.w):
+                luma_mod[y * test_fr.width + x] = 0
+        damaged_fr = dataclasses.replace(test_fr, luma=luma_mod)
+        # Negative control: NO manifest box -> MUST fail as FaultUnoccludedDrop.
+        dec_unocc = decode_dual_stamp_from_output(damaged_fr, 640, 360, manifest_src_boxes=[])
+        assert dec_unocc.status == "FaultUnoccludedDrop", f"R4 neg control failed: {dec_unocc.status}"
+        # Positive case: manifest box covering ONLY Copy A's sync row (3 of 28 rows < 25% of box, 0% of payload).
+        sync_panel = Rect(layout.copy_a.x, layout.copy_a.y, layout.copy_a.w, max(1, layout.u_px - 1))
+        dec_occ = decode_dual_stamp_from_output(damaged_fr, 640, 360, manifest_src_boxes=[sync_panel])
+        assert dec_occ.status == "OkCopyB_A_Occluded", f"R4 sync-row occlusion failed: {dec_occ.status}"
+
+        # 9. R5: Exact frame numbers recorded for frozen, dropped, mixed, late
+        assert any(f.get("frame_id") == 8 for f in rep_f["faults_all"] if f["kind"] == "Frozen"), f"R5 frozen frame_id missing: {rep_f}"
+        assert any(10 in (f.get("missing_frame_ids") or []) for f in rep_d["faults_all"] if f["kind"] == "DroppedFrame"), f"R5 drop frame_id missing: {rep_d}"
+        assert any(f.get("inferred_frame_id") == 10 for f in rep_m["faults_all"] if f["kind"] == "MixedFrame"), f"R5 mixed inferred_frame_id missing: {rep_m}"
+        assert any(f.get("frame_id") == 10 for f in rep_l["faults_all"] if f["kind"] == "LateFrame"), f"R5 late frame_id missing: {rep_l}"
+
+        # 10. R6 combined case: 1 unreadable slot + 1 real dropped frame between clean 9 and clean 12 -> MUST report dropped == 1.
+        cap_combo = os.path.join(td, "combo.vpvocap")
+        build_cap_from_seq(seq_clean, cap_combo, drop_idx=11)
+        qfc, frsc = read_vpvocap1(cap_combo)
+        frsc[10] = dataclasses.replace(frsc[10], luma=array.array("H", (0,)) * (frsc[10].width * frsc[10].height))
+        rep_combo = check_captured_output_sequence(qfc, frsc, 30.0, 640, 360, min_decoded=10)
+        assert rep_combo["counts"]["decode_failure"] == 1, f"expected 1 decode failure: {rep_combo}"
+        assert rep_combo["counts"]["dropped"] == 1, f"R6 combo regression (expected exactly 1 drop): {rep_combo}"
+        assert any(f.get("unreadable_slots") == 1 and f.get("missing_count") == 1 for f in rep_combo["faults_all"] if f["kind"] == "DroppedFrame"), rep_combo
+
+    print("soak_v3_stamp_live.py self-test PASSED (clean + frozen/dropped/mixed/late/swapped/blank + R4/R5/R6/combo verified)")
     return 0
 
 
