@@ -315,16 +315,22 @@ namespace VpvBatch4DeltaTests
 			constexpr int kW = 64;
 			constexpr int kH = 4;
 			std::vector<float> srcPx(static_cast<size_t>(kW) * kH * 4u, 1.0f);
+			std::vector<float> dvSrcPx(static_cast<size_t>(kW) * kH * 4u, 1.0f);
 			for (int y = 0; y < kH; ++y)
 				for (int x = 0; x < kW; ++x)
 				{
-					// Ramp spanning BTB (-0.08) -> active [0..1] -> WTW (+1.12); neutral chroma 0.5 for YCbCr/DV.
+					// Ramp spanning BTB (-0.08) -> active [0..1] -> WTW (+1.12); neutral chroma 0.5 for YCbCr,
+					// equal channels (v, v, v) for identity-matrix Dolby Vision metadata.
 					const float v = -0.08f + (1.20f * static_cast<float>(x)) / static_cast<float>(kW - 1);
 					const size_t i = (static_cast<size_t>(y) * kW + x) * 4u;
 					srcPx[i + 0u] = v;
 					srcPx[i + 1u] = 0.5f;
 					srcPx[i + 2u] = 0.5f;
 					srcPx[i + 3u] = 1.0f;
+					dvSrcPx[i + 0u] = v;
+					dvSrcPx[i + 1u] = v;
+					dvSrcPx[i + 2u] = v;
+					dvSrcPx[i + 3u] = 1.0f;
 				}
 			pl_tex_params srcTp{};
 			srcTp.w = kW;
@@ -340,6 +346,18 @@ namespace VpvBatch4DeltaTests
 			ul.ptr = srcPx.data();
 			Assert::IsTrue(pl_tex_upload(gpu, &ul), L"F53 ramp: upload source ramp");
 
+			pl_tex dvSrcTex = pl_tex_create(gpu, &srcTp);
+			Assert::IsNotNull(dvSrcTex, L"F53 ramp: create DV source tex");
+			TexGuard dvSg{ gpu, dvSrcTex };
+			pl_tex_transfer_params dvUl{};
+			dvUl.tex = dvSrcTex;
+			dvUl.ptr = dvSrcPx.data();
+			Assert::IsTrue(pl_tex_upload(gpu, &dvUl), L"F53 ramp: upload DV source ramp");
+
+			pl_dovi_metadata dvMeta{};
+			dvMeta.nonlinear = pl_matrix3x3_identity;
+			dvMeta.linear = pl_matrix3x3_identity;
+
 			pl_tex_params dstTp{};
 			dstTp.w = kW;
 			dstTp.h = kH;
@@ -351,11 +369,12 @@ namespace VpvBatch4DeltaTests
 			Assert::IsNotNull(dstTex, L"F53 ramp: create target tex");
 			TexGuard dg{ gpu, dstTex };
 
-			auto renderCase = [&](enum pl_color_system sys, enum pl_color_levels levels, bool preserve) -> std::vector<float>
+			auto renderCase = [&](enum pl_color_system sys, enum pl_color_levels levels, bool preserve,
+				pl_tex inputTex, const pl_dovi_metadata* dovi) -> std::vector<float>
 			{
 				pl_frame img{};
 				img.num_planes = 1;
-				img.planes[0].texture = srcTex;
+				img.planes[0].texture = inputTex;
 				img.planes[0].components = 3;
 				img.planes[0].component_mapping[0] = 0;
 				img.planes[0].component_mapping[1] = 1;
@@ -363,6 +382,7 @@ namespace VpvBatch4DeltaTests
 				img.color = MakeSpace(PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
 				img.repr.sys = sys;
 				img.repr.levels = levels;
+				img.repr.dovi = dovi;
 				img.repr.bits.color_depth = 16;
 				img.repr.bits.sample_depth = 16;
 
@@ -382,6 +402,7 @@ namespace VpvBatch4DeltaTests
 				const ExtendedRangeStage::Frame hf = ExtendedRangeStage::BuildHostFrame(
 					preserve, true, false, false, false, img, target, true);
 				ExtendedRangeStage::Stage stage;
+				struct StageGuard { ExtendedRangeStage::Stage* s; ~StageGuard() { if (s) s->Release(); } } stageGuard{ &stage };
 				std::vector<const pl_hook*> hooks;
 				const bool relabelled = stage.Prepare(hf, img.color, target.color, hooks);
 				Assert::IsFalse(relabelled, L"F53 ramp: HDR/DV->SDR must not relabel sourceColor");
@@ -406,8 +427,8 @@ namespace VpvBatch4DeltaTests
 			};
 
 			// Case 1: HDR10 -> SDR (BT.2020 NC limited YCbCr) — preserve=true keeps BTB (< 0) and WTW (> 1).
-			const std::vector<float> hdrOn = renderCase(PL_COLOR_SYSTEM_BT_2020_NC, PL_COLOR_LEVELS_LIMITED, true);
-			const std::vector<float> hdrOff = renderCase(PL_COLOR_SYSTEM_BT_2020_NC, PL_COLOR_LEVELS_LIMITED, false);
+			const std::vector<float> hdrOn = renderCase(PL_COLOR_SYSTEM_BT_2020_NC, PL_COLOR_LEVELS_LIMITED, true, srcTex, nullptr);
+			const std::vector<float> hdrOff = renderCase(PL_COLOR_SYSTEM_BT_2020_NC, PL_COLOR_LEVELS_LIMITED, false, srcTex, nullptr);
 			const float hdrOnBtb = hdrOn[0u];
 			const float hdrOnWtw = hdrOn[static_cast<size_t>(kW - 1) * 4u];
 			const float hdrOffBtb = hdrOff[0u];
@@ -420,8 +441,8 @@ namespace VpvBatch4DeltaTests
 				L"F53 negative control: preserve=false must clip HDR10->SDR ramp to [0, 1]");
 
 			// Case 2: Dolby Vision -> SDR (DvPostReshape at PL_HOOK_RGB) — preserve=true keeps WTW (> 1) and enforces non-negative PQ BTB floor.
-			const std::vector<float> dvOn = renderCase(PL_COLOR_SYSTEM_DOLBYVISION, PL_COLOR_LEVELS_FULL, true);
-			const std::vector<float> dvOff = renderCase(PL_COLOR_SYSTEM_DOLBYVISION, PL_COLOR_LEVELS_FULL, false);
+			const std::vector<float> dvOn = renderCase(PL_COLOR_SYSTEM_DOLBYVISION, PL_COLOR_LEVELS_FULL, true, dvSrcTex, &dvMeta);
+			const std::vector<float> dvOff = renderCase(PL_COLOR_SYSTEM_DOLBYVISION, PL_COLOR_LEVELS_FULL, false, dvSrcTex, &dvMeta);
 			const float dvOnBtb = dvOn[0u];
 			const float dvOnWtw = dvOn[static_cast<size_t>(kW - 1) * 4u];
 			const float dvOffWtw = dvOff[static_cast<size_t>(kW - 1) * 4u];
