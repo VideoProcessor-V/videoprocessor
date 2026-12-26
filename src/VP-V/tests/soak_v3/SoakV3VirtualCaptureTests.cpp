@@ -91,8 +91,8 @@ public:
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (state && state->displayMode) {
-            m_lastW = state->displayMode->Width();
-            m_lastH = state->displayMode->Height();
+            m_lastW = state->displayMode->FrameWidth();
+            m_lastH = state->displayMode->FrameHeight();
             m_lastBytesPerFrame = static_cast<size_t>(state->BytesPerFrame());
         }
         ++m_videoStateCount;
@@ -238,8 +238,13 @@ public:
         cfg.fps = filesource::RationalRate{ 60u, 1u };
         cfg.pixelFormat = VirtualPixelFormat::BGRA8;
 
-        CComPtr<VirtualCaptureDevice> dev;
-        dev.Attach(new VirtualCaptureDevice(cfg));
+        struct DeviceGuard {
+            VirtualCaptureDevice* p = nullptr;
+            explicit DeviceGuard(VirtualCaptureDevice* ptr) : p(ptr) {}
+            ~DeviceGuard() { if (p) p->Release(); }
+            VirtualCaptureDevice* operator->() const { return p; }
+        };
+        DeviceGuard dev(new VirtualCaptureDevice(cfg));
         Assert::IsTrue(dev->CanCapture(), L"VirtualCaptureDevice must load prepared .vpvseq cleanly");
         Assert::IsTrue(dev->IsUsingPreparedSequence(), L"Feeder must report prepared sequence mode");
         Assert::AreEqual(size_t{ 10 }, dev->PreparedSequenceFrameCount(),
@@ -265,7 +270,7 @@ public:
 
         StampLayout layout{};
         Assert::IsTrue(MakeStampLayout(640u, 360u, layout));
-        const StampLevels levels = ComputeModerateLevels(BitDepth::B8, RangeMode::Full);
+        const StampLevels levels = ComputeModerateLevels(Vpv::SoakV3::BitDepth::B8, RangeMode::Full);
         CoordTransform direct{};
         direct.kind = CoordTransformKind::Direct;
         const std::vector<ManifestBox> noOcclusions;
@@ -302,8 +307,13 @@ public:
 
         // Positive case: retain 5 buffers simultaneously out of 12 -> max_held_buffers >= 5, 0 exhaustion.
         {
-            CComPtr<VirtualCaptureDevice> dev;
-            dev.Attach(new VirtualCaptureDevice(cfg));
+            struct DeviceGuard {
+                VirtualCaptureDevice* p = nullptr;
+                explicit DeviceGuard(VirtualCaptureDevice* ptr) : p(ptr) {}
+                ~DeviceGuard() { if (p) p->Release(); }
+                VirtualCaptureDevice* operator->() const { return p; }
+            };
+            DeviceGuard dev(new VirtualCaptureDevice(cfg));
             Assert::IsTrue(dev->CanCapture());
             Assert::AreEqual(size_t{ 12 }, dev->RingPoolSize());
 
@@ -333,8 +343,13 @@ public:
             smallCfg.ringBufferCount = 4u;
             smallCfg.maxFrames = 10u;
 
-            CComPtr<VirtualCaptureDevice> dev;
-            dev.Attach(new VirtualCaptureDevice(smallCfg));
+            struct DeviceGuard {
+                VirtualCaptureDevice* p = nullptr;
+                explicit DeviceGuard(VirtualCaptureDevice* ptr) : p(ptr) {}
+                ~DeviceGuard() { if (p) p->Release(); }
+                VirtualCaptureDevice* operator->() const { return p; }
+            };
+            DeviceGuard dev(new VirtualCaptureDevice(smallCfg));
             Assert::IsTrue(dev->CanCapture());
 
             RecordingCaptureCallback cb(/*retainCount=*/4u);
@@ -364,8 +379,13 @@ public:
         VirtualCaptureConfig cfg{};
         cfg.sequenceFile = badSeq.wstring();
         cfg.ringBufferCount = 8u;
-        CComPtr<VirtualCaptureDevice> dev;
-        dev.Attach(new VirtualCaptureDevice(cfg));
+        struct DeviceGuard {
+            VirtualCaptureDevice* p = nullptr;
+            explicit DeviceGuard(VirtualCaptureDevice* ptr) : p(ptr) {}
+            ~DeviceGuard() { if (p) p->Release(); }
+            VirtualCaptureDevice* operator->() const { return p; }
+        };
+        DeviceGuard dev(new VirtualCaptureDevice(cfg));
         Assert::IsFalse(dev->CanCapture(), L"Truncated .vpvseq must fail closed");
         Assert::IsFalse(dev->LastFailureError().empty(),
                         L"Failure reason must be preserved (Rule 4)");
