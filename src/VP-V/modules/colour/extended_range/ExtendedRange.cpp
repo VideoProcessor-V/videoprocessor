@@ -1872,7 +1872,7 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 			return -1;
 		}
 		const bool lutMode = decision.lut != nullptr;
-		const bool gamutMode = decision.libplaceboMapsPrimaries;
+		const bool gamutMode = decision.libplaceboMapsPrimaries || (decision.hdrToSdr && !lutMode);
 		// Nothing to add (no SCALED picture this frame): leave the stage
 		// untouched rather than fail (a failure disables the hook for good).
 		if (lutMode == gamutMode || (lutMode && (!scaledValid || !restoreTex)))
@@ -1937,7 +1937,8 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 			return;
 		hooks.SetFrame(decision, output);
 		// F53: for HDR/DV-to-SDR, keep libplacebo's sourceColor intact so tone mapping & DV reshaping
-		// still execute normally while Carry runs at PL_HOOK_RGB (post-reshape) and Restore at PL_HOOK_SCALED.
+		// still execute normally while Carry runs at PL_HOOK_RGB (post-reshape) and Restore runs at
+		// PL_HOOK_PRE_OUTPUT (post-tone-mapping; plus SCALED capture when a calibration LUT is attached).
 		if (!decision.hdrToSdr)
 		{
 			sourceColor = output;

@@ -274,11 +274,18 @@ if (p.x < sz.x && p.y < sz.y) {
         float foot_q = max(split_foot(pq1, s3, SPLIT_FOOT_ARGS), split_foot(pq2, s4, SPLIT_FOOT_ARGS));
         wo = (foot_o <= foot_bnd) ? 1.0 : 0.0;
         wq = (foot_q <= foot_bnd) ? 1.0 : 0.0;
-        // F117: reject strict local extrema (opposite-pair signed dot > 0.0) so noise-free thin
-        // straight lines are preserved, while allowing monotonic ramps and flat-to-step transitions
-        // (dot == 0.0). Negated <= 0.0 is NaN-safe.
-        if (!(dot((s1 - base).rgb, (s2 - base).rgb) <= 0.0)) wo = 0.0;
-        if (!(dot((s3 - base).rgb, (s4 - base).rgb) <= 0.0)) wq = 0.0;
+        // F117: evaluate opposite-pair monotonicity in the same low-band domain as s1..s4
+        // (comparing s1..s4 against contour-reconstructed `base` injects the step bias lowc - base
+        // and falsely rejects monotonic banding staircases). Reject strict local extrema (dot > 0.0);
+        // also reject a merely-flat orthogonal pair (dot == 0.0, not < 0.0) when the other pair sees
+        // an extremum so noise-free thin straight lines are never blurred along their tangent, while
+        // monotonic ramps (dot < 0.0) with noisy flat contours keep the monotonic pair. NaN-safe.
+        float mo = dot((s1 - lowc).rgb, (s2 - lowc).rgb);
+        float mq = dot((s3 - lowc).rgb, (s4 - lowc).rgb);
+        bool mono_o = (mo <= 0.0);
+        bool mono_q = (mq <= 0.0);
+        if (!(mono_o && (mono_q || mo < 0.0))) wo = 0.0;
+        if (!(mono_q && (mono_o || mq < 0.0))) wq = 0.0;
     }
     float wsum = wo + wq;
     vec4 avg = (wsum > 0.0) ? ((wo * 0.5 * (s1 + s2) + wq * 0.5 * (s3 + s4)) / wsum) : base;

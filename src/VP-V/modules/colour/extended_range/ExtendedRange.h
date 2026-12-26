@@ -278,8 +278,10 @@ namespace ExtendedRange
 		const char* hdrRgbStatusNote = "integer full-range RGB cannot hold < 0 or > 1; handling float input only";
 		const char* dvPostReshapeHookPoint = "PL_HOOK_RGB (strictly after Dolby Vision reshaping)";
 		const pl_custom_lut* lut = nullptr;   // 3: this frame's target LUT (late restore)
-		bool LateRestore() const { return libplaceboMapsPrimaries || lut != nullptr; }
-		bool ScaledRestore() const { return !libplaceboMapsPrimaries; }
+		// F53: HDR/DV-to-SDR restores after libplacebo tone mapping at PL_HOOK_PRE_OUTPUT
+		// (plus SCALED capture when a calibration LUT is attached so LATE_LUT_BODY can extrapolate).
+		bool LateRestore() const { return libplaceboMapsPrimaries || hdrToSdr || lut != nullptr; }
+		bool ScaledRestore() const { return !libplaceboMapsPrimaries && !(hdrToSdr && lut == nullptr); }
 	};
 
 	// source: the colour space libplacebo would decode the frame in (after
