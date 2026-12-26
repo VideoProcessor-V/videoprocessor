@@ -470,6 +470,7 @@ namespace LedDriveTests
 			led.ledCeiling = 255;
 			led.ledFloor = 60;
 			led.ledFloorReactive = 60;
+			led.maxCutDip = 0.0;
 			led.rateGainUp = 0.0;
 			led.rateGainDown = 0.0;
 			led.rateUp = 6000.0;
@@ -758,7 +759,7 @@ namespace LedDriveTests
 			SceneVerdicts verdicts;
 			for (uint64_t s = 15; s <= 35; ++s)
 				verdicts.Fade(s);
-			module.SetSceneReaderForTesting(verdicts.Reader());
+			module.SetSceneVerdictReaderForTesting(verdicts.VerdictReader());
 			ControllerClockStopGuard stopGuard{ module, clock, 50.0 };
 
 			module.Start();
@@ -859,7 +860,7 @@ namespace LedDriveTests
 			SceneVerdicts verdicts;
 			verdicts.Fade(11);
 			verdicts.Fade(12);
-			module.SetSceneReaderForTesting(verdicts.Reader());
+			module.SetSceneVerdictReaderForTesting(verdicts.VerdictReader());
 			ControllerClockStopGuard stopGuard{ module, clock, 50.0 };
 
 			module.Start();

@@ -4037,7 +4037,11 @@ namespace VideoProcessorTest
 
 				std::string err;
 				Assert::IsTrue(MainConfigSchema::Validate(cfg, err),
-					std::wstring(L"A7 Rule 1-4: Bill validator must accept extracted active host file: " +
+					std::wstring(L"A7 Rule 1-4: Bill main schema validator must accept extracted active host file: " +
+						std::wstring(err.begin(), err.end())).c_str());
+				RendererProfileConfig::Model billModel;
+				Assert::IsTrue(RendererProfileConfig::Read(cfg, billModel, err),
+					std::wstring(L"A7 Rule 1-4: Bill renderer profile validator must accept extracted active host file: " +
 						std::wstring(err.begin(), err.end())).c_str());
 
 				// Rule 3: [shader.standard.Grain] param_intensity must stay in Bill's ConfigFile.
@@ -4078,8 +4082,9 @@ namespace VideoProcessorTest
 				Assert::IsTrue(cfg.TryGetString("vprenderer.Main", "dejudder_strength", djVal) && djVal == "0.35",
 					L"A7 Rule 1 negative control: unregistered file must keep raw VP-V key");
 				std::string err;
-				Assert::IsFalse(MainConfigSchema::Validate(cfg, err),
-					L"A7 Rule 1 negative control: Bill validator must reject raw VP-V keys in unregistered file");
+				RendererProfileConfig::Model billModel;
+				Assert::IsFalse(RendererProfileConfig::Read(cfg, billModel, err),
+					L"A7 Rule 1 negative control: Bill renderer profile validator must reject raw VP-V keys in unregistered file");
 
 				DeleteFileA(rawPath.c_str());
 			}
@@ -4098,8 +4103,9 @@ namespace VideoProcessorTest
 				Assert::IsTrue(cfg.TryGetString("vprenderer.Main", "dejudder_strength", djVal) && djVal == "not_a_number",
 					L"A7 Rule 3 negative control: invalid VP-V value must NEVER be stripped");
 				std::string err;
-				Assert::IsFalse(MainConfigSchema::Validate(cfg, err),
-					L"A7 Rule 3 negative control: invalid VP-V value must be reported by Bill validator");
+				RendererProfileConfig::Model billModel;
+				Assert::IsFalse(RendererProfileConfig::Read(cfg, billModel, err),
+					L"A7 Rule 3 negative control: invalid VP-V value must be reported by Bill renderer profile validator");
 				Assert::IsTrue(err.find("dejudder_strength") != std::string::npos,
 					L"A7 Rule 3 negative control: validator error must name dejudder_strength");
 

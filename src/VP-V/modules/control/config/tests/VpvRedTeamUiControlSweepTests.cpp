@@ -2161,6 +2161,23 @@ namespace
 							rtDriveLineEdit(le, QStringLiteral("C:/captures/dv_sweep"));
 							droveLineEdit = true;
 						}
+						else if (name == QStringLiteral("vpv.expert.pipeline_slots_off"))
+						{
+							rtDriveLineEdit(le, QStringLiteral("colour.appearance"));
+							droveLineEdit = true;
+						}
+						else if (name == QStringLiteral("config.directshow.ppm.ppm"))
+						{
+							rtDriveLineEdit(le, QStringLiteral("AUTO"));
+							droveLineEdit = true;
+						}
+						else if (name.startsWith(QStringLiteral("config.shortcuts.")))
+						{
+							rtDriveLineEdit(le, name == QStringLiteral("config.shortcuts.global_actions")
+								? QStringLiteral("Ctrl+Alt+V")
+								: QStringLiteral("Ctrl+Shift+F9"));
+							droveLineEdit = true;
+						}
 						else if (const auto* iv = qobject_cast<const QIntValidator*>(le->validator()))
 						{
 							const int lo = (std::max)(0, iv->bottom());

@@ -720,13 +720,20 @@ namespace VideoProcessorTest
 				Assert::AreEqual(0.5, revOut.hold ? revOut.y : 0.5, 1e-12, L"revision change must keep active y=0.5 (not drop to 1.0)");
 				Assert::AreEqual(submitsBeforeRev + 1ull, ctrl.SubmitAttempts(),
 					L"revision change submits background warm-up instead of compiling on render thread");
-				// Wait for the background warm-up to finish so cache object count only reflects render-thread work.
-				for (int i = 0; i < 600 && ctrl.Pending(); ++i)
+				// Wait for the background warm-up to finish and adopt its blob into sharedCache.
+				const std::string revKey = VpRebaseWarmup::MakeKey(8ull, src, dst, 0.5, 0.5, -1);
+				for (int i = 0; i < 600 && !VpWarmCacheMarker::IsSatisfied(sharedCache, "rebase", revKey); ++i)
 				{
 					std::this_thread::sleep_for(std::chrono::milliseconds(10));
 					const VpRebaseWarmup::Controller::Outcome wOut = ctrl.Frame(true, revCtx, 0.5, 0.5, 0.5, 0.5);
 					Assert::IsFalse(wOut.hold);
 				}
+				Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(sharedCache, "rebase", revKey),
+					L"background revision warm-up must populate sharedCache");
+				pl_dispatch renderDp = pl_dispatch_create(log, gpu);
+				Assert::IsNotNull(renderDp);
+				SourceRebase::Module renderRebase;
+				renderRebase.SetKernel(-1);
 				const int objsBeforeRender = pl_cache_objects(sharedCache);
 				// First frames after revision change keep hold == false, active (0.5, 0.5), and trigger 0 render-thread compiles.
 				for (int f = 0; f < 3; ++f)
@@ -735,10 +742,15 @@ namespace VideoProcessorTest
 					Assert::IsFalse(fOut.hold, L"first frames after revision change must not drop to 1.0");
 					Assert::AreEqual(0.5, fOut.hold ? fOut.x : 0.5, 1e-12, L"first frames keep active x=0.5");
 					Assert::AreEqual(0.5, fOut.hold ? fOut.y : 0.5, 1e-12, L"first frames keep active y=0.5");
-					Assert::IsTrue(pl_render_image(renderRr, &src, &dst, &rparams), L"render-thread frame after revision change succeeds");
+					pl_frame rebased{};
+					Assert::IsTrue(renderRebase.Apply(gpu, renderDp, src, 0.5, 0.5, rebased, 0), L"render-thread re-base succeeds");
+					rebased.prev = rebased.next = nullptr;
+					Assert::IsTrue(pl_render_image(renderRr, &rebased, &dst, &rparams), L"render-thread frame after revision change succeeds");
 				}
 				Assert::AreEqual(objsBeforeRender, pl_cache_objects(sharedCache),
 					L"0 render-thread compiles in first frames after revision change (warm sharedCache hit)");
+				renderRebase.Release(gpu);
+				pl_dispatch_destroy(&renderDp);
 				pl_renderer_destroy(&renderRr);
 				pl_gpu_set_cache(gpu, nullptr);
 
@@ -923,15 +935,22 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0.5, oRev.hold ? oRev.y : 0.5, 1e-12, L"revision change must keep active y=0.5");
 			Assert::AreEqual(submitsBeforeRev + 1ull, ctrl.SubmitAttempts(),
 				L"revision change must submit background warm-up");
-			for (int i = 0; i < 600 && ctrl.Pending(); ++i)
+			const std::string keyRevChange = VpRebaseWarmup::MakeKey(22ull, srcCropped, dst1600, 0.5, 0.5, -1);
+			for (int i = 0; i < 600 && !VpWarmCacheMarker::IsSatisfied(sharedCache.c, "rebase", keyRevChange); ++i)
 			{
 				std::this_thread::sleep_for(std::chrono::milliseconds(10));
 				const VpRebaseWarmup::Controller::Outcome wOut = ctrl.Frame(true, ctxRevChange, 0.5, 0.5, 0.5, 0.5);
 				Assert::IsFalse(wOut.hold);
 			}
+			Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(sharedCache.c, "rebase", keyRevChange),
+				L"background revision warm-up must populate sharedCache");
 			pl_gpu_set_cache(gpu, sharedCache.c);
 			pl_renderer renderRr2 = pl_renderer_create(log.l, gpu);
+			pl_dispatch renderDp2 = pl_dispatch_create(log.l, gpu);
 			Assert::IsNotNull(renderRr2);
+			Assert::IsNotNull(renderDp2);
+			SourceRebase::Module renderRebase2;
+			renderRebase2.SetKernel(-1);
 			const int objsBeforeRender2 = pl_cache_objects(sharedCache.c);
 			for (int f = 0; f < 3; ++f)
 			{
@@ -939,10 +958,15 @@ namespace VideoProcessorTest
 				Assert::IsFalse(fOut.hold, L"first frames after revision change keep active re-base with 0 render-thread compiles");
 				Assert::AreEqual(0.5, fOut.hold ? fOut.x : 0.5, 1e-12);
 				Assert::AreEqual(0.5, fOut.hold ? fOut.y : 0.5, 1e-12);
-				Assert::IsTrue(pl_render_image(renderRr2, &srcCropped, &dst1600, &rparams));
+				pl_frame rebased2{};
+				Assert::IsTrue(renderRebase2.Apply(gpu, renderDp2, srcCropped, 0.5, 0.5, rebased2, 0));
+				rebased2.prev = rebased2.next = nullptr;
+				Assert::IsTrue(pl_render_image(renderRr2, &rebased2, &dst1600, &rparams));
 			}
 			Assert::AreEqual(objsBeforeRender2, pl_cache_objects(sharedCache.c),
 				L"0 render-thread compiles in first frames after revision change on warm sharedCache");
+			renderRebase2.Release(gpu);
+			pl_dispatch_destroy(&renderDp2);
 			pl_renderer_destroy(&renderRr2);
 			pl_gpu_set_cache(gpu, nullptr);
 

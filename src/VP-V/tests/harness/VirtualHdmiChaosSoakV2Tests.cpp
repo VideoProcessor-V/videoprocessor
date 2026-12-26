@@ -2674,7 +2674,9 @@ namespace VirtualHdmiChaosSoakV2Test
 			optMain.rateNum = 24000; optMain.rateDen = 1001;
 			optMain.framePeriodMs = env.hardwareMode ? 42 : 55;
 			optMain.queueCapacity = 12;
-			optMain.queueDelayBudgetMs = 80;
+			// Explicit frame-count mode (0 = no delay budget) for the tSteady=5 parking/unparking leg;
+			// under F8 an explicit budget <= fixedMs (80 ms) intentionally pins QueueTarget = 1.
+			optMain.queueDelayBudgetMs = 0;
 			optMain.queueStartupPolicy = 2;
 			optMain.queueSteadyPolicy = 5;
 			optMain.totalFrames = 84;

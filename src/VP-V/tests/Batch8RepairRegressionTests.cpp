@@ -731,14 +731,35 @@ namespace VideoProcessorTest
 				warpU7.SetSkeletonMemo(nullptr, 3u);
 				Assert::IsTrue(warpU7.Estimate(planeA, planeB), L"F174: U7 cut Estimate must succeed");
 				pl_gpu_finish(gpu);
-				float trustPx[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+				uint16_t halfPx[4] = { 0x3C00u, 0x3C00u, 0x3C00u, 0x3C00u };
 				pl_tex_transfer_params dl{};
 				dl.tex = warpU7.FrameTrust();
-				dl.ptr = trustPx;
+				dl.ptr = halfPx;
 				Assert::IsNotNull(dl.tex);
+				Assert::AreEqual(16, dl.tex->params.format->component_depth[0],
+					L"F174: FrameTrust is rgba16f");
 				Assert::IsTrue(pl_tex_download(gpu, &dl), L"F174: download FrameTrust");
-				Assert::AreEqual(0.0f, trustPx[0], 1e-5f, L"F174: U7 cut must report 0.0 trust share");
-				Assert::AreEqual(0.0f, trustPx[1], 1e-5f, L"F174: U7 cut must report 0.0 strength scale");
+				auto halfToFloat = [](uint16_t h) -> float {
+					const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+					const uint32_t exp = (h >> 10) & 0x1Fu;
+					const uint32_t mant = h & 0x03FFu;
+					uint32_t bits = sign;
+					if (exp == 0u) {
+						if (mant != 0u) {
+							float v = std::ldexp(static_cast<float>(mant), -24);
+							return sign ? -v : v;
+						}
+					} else if (exp == 31u) {
+						bits |= 0x7F800000u | (mant << 13);
+					} else {
+						bits |= ((exp + 112u) << 23) | (mant << 13);
+					}
+					float out = 0.0f;
+					std::memcpy(&out, &bits, sizeof(out));
+					return out;
+				};
+				Assert::AreEqual(0.0f, halfToFloat(halfPx[0]), 1e-5f, L"F174: U7 cut must report 0.0 trust share");
+				Assert::AreEqual(0.0f, halfToFloat(halfPx[1]), 1e-5f, L"F174: U7 cut must report 0.0 strength scale");
 			}
 
 			// 2. Negative control (exact same textures & regionalHold=true, but !u7Known):

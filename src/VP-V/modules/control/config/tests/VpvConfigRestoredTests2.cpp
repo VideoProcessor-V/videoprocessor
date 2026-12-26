@@ -1446,13 +1446,34 @@ namespace
 				"Bill's Dithering control gained an enabled or non-stored VP-V value");
 			if (storedIsLegacy)
 			{
-				require(billsDithering->currentIndex() == -1 &&
-					billsDithering->placeholderText().startsWith(QStringLiteral("Saved legacy method:")),
-					("Bill's Dithering control did not show stored legacy value disabled as 'Saved legacy method': " + S(billsDithering->placeholderText())).c_str());
+				// Stage C H3: writeSplit stores VP-V dithering in vpv.cfg and keeps VideoProcessor.cfg clean,
+				// so Bill's combo stays untouched (no kVpvAddedRole injection or ShowOnBills mutation).
+				require(billsDithering->placeholderText().isEmpty(),
+					("Split vpv.cfg must leave Bill's dithering combo untouched: " + S(billsDithering->placeholderText())).c_str());
 			}
 			require(readBytes(path) == hostBefore && readBytes(vpvPathFor(path)) == vpvBefore, "Opening Config wrote a file");
 			require(dlg.findChild<QLabel*>(QStringLiteral("config.vprenderer.scaling.dithering.vpv.auto_status")) ||
 				dlg.findChild<QLabel*>(QStringLiteral("config.vprenderer.scaling.dithering.auto_status")), "The Dithering Auto status is missing");
+		}
+		// GRANT-F7B: when a legacy VP-V dithering method sits directly inside raw VideoProcessor.cfg (unsplit),
+		// Bill's own loader shows it disabled as 'Saved legacy method: ...' without adding it as an enabled choice.
+		{
+			QTemporaryDir dir;
+			const QString rawPath = dir.filePath(QStringLiteral("VideoProcessor.cfg"));
+			QFile f(rawPath);
+			require(f.open(QIODevice::WriteOnly | QIODevice::Truncate), "open raw VideoProcessor.cfg");
+			f.write("[general]\nrenderer: VP Renderer\n[vprenderer.scaling.Default]\ndithering: ordered_lut\n");
+			f.close();
+			ConfigEditorWindow window(rawPath, 0, true);
+			QDialog& dlg = openVpv(window);
+			VpvConfigEditorAccess::SelectPage(window, QStringLiteral("Scaling"));
+			QCoreApplication::processEvents();
+			auto* billsDithering = requireControl<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.dithering"));
+			require(billHasNoEnabledVpvValue(billsDithering, QStringLiteral("ordered_lut")),
+				"Raw legacy file must not add ordered_lut as an enabled Bill choice");
+			require(billsDithering->currentIndex() == -1 &&
+				billsDithering->placeholderText().startsWith(QStringLiteral("Saved legacy method:")),
+				("Raw legacy VideoProcessor.cfg did not show 'Saved legacy method:': " + S(billsDithering->placeholderText())).c_str());
 		}
 		QTemporaryDir dir;
 		const QString path = writeSplit(dir, "[general]\nrenderer: VP Renderer\n[vprenderer.scaling.Default]\ndithering: error_diffusion_stucki\n");

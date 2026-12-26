@@ -2765,8 +2765,12 @@ namespace
 				"a preset must keep look-ahead Auto and leave the queue's target delay as it was");
 			saveVpv(dlg);
 			const QByteArray savedVpv = readFile(vpvPath);
-			require(!savedVpv.contains("active_picture_lookahead_frames") && !savedVpv.contains("target_latency_ms: 0"),
-				(std::string("VP-V's Auto did not remove the key or preset cleared target_latency_ms in vpv.cfg: ") + savedVpv.toStdString()).c_str());
+			// F72 + F106: [queue.Three] must have active_picture_lookahead_frames removed (Auto) and must NOT
+			// write target_latency_ms: 0, while [queue.Zero] preserves its explicit 0 from first-save migration.
+			const int threePos = savedVpv.indexOf("[queue.Three]");
+			const QByteArray threeSection = threePos >= 0 ? savedVpv.mid(threePos) : QByteArray();
+			require(!threeSection.contains("active_picture_lookahead_frames") && !savedVpv.contains("target_latency_ms: 0"),
+				(std::string("VP-V's Auto did not remove the key on [queue.Three] or preset cleared target_latency_ms in vpv.cfg: ") + savedVpv.toStdString()).c_str());
 			const QByteArray savedHost = readFile(path);
 			require(savedHost.contains("[queue.Zero]\nqueue_size: 16\nactive_picture_lookahead_frames: 0\n"),
 				(std::string("Another profile's value changed in VideoProcessor.cfg: ") + savedHost.toStdString()).c_str());

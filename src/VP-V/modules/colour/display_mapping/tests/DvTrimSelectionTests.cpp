@@ -606,7 +606,8 @@ namespace Tests
 				const auto belowMid = DvTrimSelection::Select(dm, nitsAtPqCode(midPq - eps));
 				const auto aboveMid = DvTrimSelection::Select(dm, nitsAtPqCode(midPq + eps));
 				Assert::IsTrue(belowMid.level == DvTrimSelection::Level::L8, L"!l2HasLow: below midpoint uses L8");
-				Assert::IsTrue(aboveMid.level == DvTrimSelection::Level::L2, L"!l2HasLow: above midpoint switches to L2");
+				// F59 (AUDIT-3-8-A §5 granted): L8 stays selected across midpoint (no L8->L2 jump).
+				Assert::IsTrue(aboveMid.level == DvTrimSelection::Level::L8, L"F59: above midpoint stays on L8");
 
 				// Same-input negative control (24d188643 LOW-1): calling real SelectAmong on L2 candidates and anchoring the fade
 				// at l8MaxPq instead of midpoint leaves a >0.08 slope cliff at midPq!
@@ -829,16 +830,18 @@ namespace Tests
 				const auto loSide = DvTrimSelection::Select(dmBracketed, nitsAtPqCode(pq300 - eps));
 				const auto hiSide = DvTrimSelection::Select(dmBracketed, nitsAtPqCode(pq300 + eps));
 				const auto atLoAnchor = DvTrimSelection::Select(dmBracketed, nitsAtPqCode(pq48));
-				Assert::IsTrue(loSide.level == DvTrimSelection::Level::L2 && hiSide.level == DvTrimSelection::Level::L8);
+				// F59 (AUDIT-3-8-A §5 granted): L8 stays selected on both sides of l8MinPq (no L8->L2 jump);
+				// at 48 nits it holds the lowest-target L8(300) trim cleanly.
+				Assert::IsTrue(loSide.level == DvTrimSelection::Level::L8 && hiSide.level == DvTrimSelection::Level::L8);
 				Assert::AreEqual(hiSide.params.base.slope, loSide.params.base.slope, 1e-3,
-					L"lower-tail bracketed L8->L2 crossover at l8MinPq must be C0-continuous");
+					L"lower-tail L8 hold across l8MinPq must be C0-continuous");
 				Assert::AreEqual(hiSide.targetMaxNits, loSide.targetMaxNits, 0.5,
 					L"lower-tail targetMaxNits must be C0-continuous across l8MinPq");
 				Assert::IsTrue(std::abs(hiSide.msWeight - loSide.msWeight) <= 2);
-				Assert::AreEqual(1.0 - 360.0 / 4096.0, atLoAnchor.params.base.slope, 1e-9,
-					L"at l2Lo (48 nits), lower-tail fade completes to exact L2(48) trim");
+				Assert::AreEqual(1.0 + 440.0 / 4096.0, atLoAnchor.params.base.slope, 1e-9,
+					L"F59: at 48 nits below lowest L8 target (300 nits), holds L8(300) trim");
 
-				// Unbracketed lower tail (!l2HasHigh): L2 has only 48 nits, L8 has 300 nits -> midpoint crossover.
+				// Unbracketed lower tail (!l2HasHigh): L2 has only 48 nits, L8 has 300 nits -> L8 stays selected.
 				VpvDolbyVisionMetadata dmMid = Dm({
 					l8_300,
 					L2(pq48, 2048 - 360, 2048 + 120)
@@ -847,7 +850,7 @@ namespace Tests
 				const double midLoPq = 0.5 * (static_cast<double>(pq48) + static_cast<double>(pq300));
 				const auto belowMid = DvTrimSelection::Select(dmMid, nitsAtPqCode(midLoPq - eps));
 				const auto aboveMid = DvTrimSelection::Select(dmMid, nitsAtPqCode(midLoPq + eps));
-				Assert::IsTrue(belowMid.level == DvTrimSelection::Level::L2 && aboveMid.level == DvTrimSelection::Level::L8);
+				Assert::IsTrue(belowMid.level == DvTrimSelection::Level::L8 && aboveMid.level == DvTrimSelection::Level::L8);
 				Assert::AreEqual(aboveMid.params.base.slope, belowMid.params.base.slope, 1e-3,
 					L"lower-tail unbracketed midpoint crossover must be C0-continuous");
 				Assert::AreEqual(aboveMid.targetMaxNits, belowMid.targetMaxNits, 0.5);

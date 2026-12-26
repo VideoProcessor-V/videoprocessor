@@ -355,11 +355,14 @@ namespace VideoProcessorTest
 					}
 					if (!q.empty())
 					{
+						// Match real host AfterPresent timing (LvrHostRenderEntrance.cpp:1933):
+						// EvaluateBacklog reads QPC after Present(1) returns on the next display vsync.
+						const double afterPresentMs = nowMs + kDispPeriodMs;
 						QueueTimingPolicy::BacklogContext bctx;
 						bctx.queueBefore = q.size();
 						bctx.target = target;
-						bctx.oldestQueuedAgeMs = (std::max)(0.0, nowMs - q.front().enqueueMs);
-						bctx.headArrivalAgeMs = (std::max)(0.0, nowMs - q.front().arrivalMs);
+						bctx.oldestQueuedAgeMs = (std::max)(0.0, afterPresentMs - q.front().enqueueMs);
+						bctx.headArrivalAgeMs = (std::max)(0.0, afterPresentMs - q.front().arrivalMs);
 						bctx.headArrivalIsFrameStart = true;
 						bctx.renderCycleMs = 8.0;
 						bctx.captureRateHz = kDispHz;

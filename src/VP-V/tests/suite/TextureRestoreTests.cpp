@@ -904,7 +904,8 @@ namespace TextureRestoreTestsNs
 				for (int t = 0; t < 6; ++t)
 				{
 					TextureRestore::Params p = Frame(700 + t);
-					p.planeLines = k == 0 ? 2160.0 : 4320.0;
+					// A4: Scale(planeLines) is 1080p-relative (1.0 at 1080p, 2.0 at 2160p, 4.0 at 4320p).
+					p.planeLines = k == 0 ? 1080.0 : 2160.0;
 					// The B-frames lose most of the fine band (the same loss at both sizes).
 					const double s = k == 0 ? 1.0 : 2.0;
 					Image in = base;
@@ -920,8 +921,10 @@ namespace TextureRestoreTestsNs
 					share[k] += (eo.e1 + eo.e2) / (ei.e1 + ei.e2) / 5.0;
 					ForTilesIn(model, bw / 2 + bw / 8, 0, bw, bh, [&](const TextureRestoreModel::TileDebug& d) { defocusGain[k] = (std::max)(defocusGain[k], (std::max)(d.gT1, d.gT2) - 1.0); });
 				}
-				Assert::AreEqual(k == 0 ? 32 : 64, model.Tile(), L"the tile scales with 1080p-relative Scale (A4)");
+				Assert::AreEqual(k == 0 ? 16 : 32, model.Tile(), L"the tile scales with 1080p-relative Scale (A4)");
 			}
+			Assert::AreEqual(4.0, TextureRestore::Scale(4320.0), 1e-12, L"A4: 8K reaches 4.0 scale");
+			Assert::AreEqual(64, TextureRestore::TilePx(TextureRestore::Scale(4320.0)), L"A4: 8K tile scales to 64 px");
 			char text[200];
 			snprintf(text, sizeof(text), "in-focus band energy x%.3f (2160) x%.3f (4320 at 2x); defocused texture gain-1 %.4f / %.4f", share[0], share[1], defocusGain[0], defocusGain[1]);
 			Log(text);
