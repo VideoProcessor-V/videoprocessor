@@ -36,6 +36,18 @@
    "base_line": "class LibplaceboVideoRenderer final : public IVideoRenderer",
    "reason": "`final` removed so the VP-V renderer can derive from it (class header edit)",
    "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "\t\tm_frameQueue.size(), PrefillTargetLocked());",
+   "reason": "GRANT-CONVERSION-WINDOW: expand conversion window by +1 while timed delay hold is active so held frames convert ahead (Original returns PrefillTargetLocked() unchanged).",
+   "approval": "GRANT-CONVERSION-WINDOW (Claude 2026-12-25_claude-fix-audit-3-to-8.md)"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "\t\t\t\tm_frameQueue.size(), PrefillTargetLocked());",
+   "reason": "GRANT-CONVERSION-WINDOW: expand conversion window by +1 while timed delay hold is active so held frames convert ahead (Original returns PrefillTargetLocked() unchanged).",
+   "approval": "GRANT-CONVERSION-WINDOW (Claude 2026-12-25_claude-fix-audit-3-to-8.md)"
   }
  ]
 }

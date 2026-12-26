@@ -25950,7 +25950,7 @@ bool LibplaceboVideoRenderer::AnalyzeActivePictureLookahead(
 bool LibplaceboVideoRenderer::HasConversionWorkLocked() const
 {
 	const size_t window = AlphaQueuePolicy::ConversionPreparationDepth(
-		m_frameQueue.size(), PrefillTargetLocked());
+		m_frameQueue.size(), VpvHostAccess::ConversionWindowTarget(*this, PrefillTargetLocked())); // VPV-HOOK
 	return std::any_of(m_frameQueue.begin(), m_frameQueue.begin() + window,
 		[](const QueuedFrame& queued)
 		{
@@ -26012,7 +26012,7 @@ void LibplaceboVideoRenderer::ConversionLoop()
 			if (m_stopRequested)
 				break;
 			const size_t window = AlphaQueuePolicy::ConversionPreparationDepth(
-				m_frameQueue.size(), PrefillTargetLocked());
+				m_frameQueue.size(), VpvHostAccess::ConversionWindowTarget(*this, PrefillTargetLocked())); // VPV-HOOK
 			const auto windowEnd = m_frameQueue.begin() + window;
 			auto queued = std::find_if(m_frameQueue.begin(), windowEnd,
 				[](const QueuedFrame& item)
