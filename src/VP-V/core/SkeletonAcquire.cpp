@@ -1413,6 +1413,7 @@ std::vector<std::string> SkeletonMemo::StatusLines() const
     if (!retired_.empty())
         lines.push_back("skeleton acquire: " + std::to_string(retired_.size()) + " released GPU spot(s) held for a pending read fence"
                         + (fenceCompleted_ ? "" : " (no fence completion source: held until teardown)"));
+    if (kReservedProductCount != 0)
     {
         std::string reserved;
         for (ProductId r : kReservedProductIds)

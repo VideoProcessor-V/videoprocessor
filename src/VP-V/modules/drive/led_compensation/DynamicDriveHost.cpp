@@ -551,11 +551,9 @@ namespace LedDrive
 	void DynamicDriveHost::ApplySnapshot(const std::shared_ptr<const ConfigFile>& snapshotConfiguration,
 		const std::string& sourceKind, const HostContext& context, bool deferUntilAttach)
 	{
+		// Caller holds stateMutex (Update / ApplySnapshot contract).
 		if (context.requestIdleNeutralRepaint)
-		{
-			std::lock_guard<std::mutex> guard(stateMutex);
 			idleRepaintCallback = context.requestIdleNeutralRepaint;
-		}
 		if (!snapshotConfiguration)
 			return;
 		ConfigFile effectiveCfg;
@@ -812,11 +810,9 @@ namespace LedDrive
 
 	void DynamicDriveHost::Update(const ConfigFile& hostConfig, const HostContext& context)
 	{
+		// Caller holds stateMutex (Update / ApplySnapshot contract).
 		if (context.requestIdleNeutralRepaint)
-		{
-			std::lock_guard<std::mutex> guard(stateMutex);
 			idleRepaintCallback = context.requestIdleNeutralRepaint;
-		}
 		ConfigFile effectiveConfig;
 		std::string sidecarErr;
 		const bool sidecarOk = LoadAndCleanSidecarForDrive(

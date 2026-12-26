@@ -1144,6 +1144,8 @@ namespace LedDrive
 			DebugLog::Log("Dynamic Drive: shared scene available for look-ahead frames again; cuts predicted");
 		walkHadPredictions = false;
 		walkFailed = false;
+		// LE-06 / Audit B S8: refresh look-ahead warning/reactive notice immediately when walk depth changes.
+		UpdateLookaheadWarningLocked();
 	}
 
 	void LedDriveModule::SubmitPrediction(uint64_t sequence, const FrameStats& predicted)
@@ -1566,8 +1568,12 @@ namespace LedDrive
 			for (auto it = first; it != horizon; ++it) ahead.cutAhead = ahead.cutAhead || it->second.cut;
 			haveAhead = true;
 		}
-		const ControllerOutput out = compensator.Tick(target, elapsedMs, haveAhead ? &ahead : nullptr,
+		ControllerOutput out = compensator.Tick(target, elapsedMs, haveAhead ? &ahead : nullptr,
 			predicted || (cutPredicted && cutSequence > 0), covered, pendingLog.empty());
+		// F133 / D-S3: cadence/pause repeat draws of a fading source frame must not drop the active fade hold
+		// merely because target.apl did not decrease again on the repeated frame.
+		if (isRepeatDraw && currentFrameFade && holding)
+			out.holdGain = true;
 		lookaheadCovers = covered;
 		// CNTR assist (7c-1): CNTR follows the LED's modelled light for what
 		// VP's gain cannot do within the highlight tolerance, as a command
