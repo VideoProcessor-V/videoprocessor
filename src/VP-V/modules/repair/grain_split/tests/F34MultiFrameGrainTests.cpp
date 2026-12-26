@@ -1347,14 +1347,18 @@ namespace F34MultiFrameGrainTests
 				L"Declared back=8 must prune pair older than 8 behind");
 
 			// Edge test: 10 back + 6 ahead == 16 pairs == kP2RingPairs (zero evictions, every pair retained!).
-			state.p2Slot->SetGeneration(2);
+			// Advance motionValidity stream generation to match the store generation so FindCurrent accepts gen 2.
+			state.motionValidity.Invalidate(MotionValidity::Cause::Seek);
+			const uint64_t edgeGen = state.motionValidity.StreamGeneration();
+			Assert::AreEqual<uint64_t>(2u, edgeGen);
+			state.p2Slot->SetGeneration(edgeGen);
 			state.SetDeclaredPairsKeptBehind(10);
 			Assert::AreEqual(10, state.PairsKeptBehind());
 			const auto beforeEdge = state.p2Slot->GetStats();
 			const uint64_t renderSeq = 20;
 			for (uint64_t to = renderSeq - 9; to <= renderSeq + 6; ++to)
 			{
-				Assert::IsTrue(state.p2Slot->Publish(to - 1, to, 2, makeFlow(8, 8)));
+				Assert::IsTrue(state.p2Slot->Publish(to - 1, to, edgeGen, makeFlow(8, 8)));
 			}
 			state.PruneBehindRender(renderSeq);
 			const auto afterEdge = state.p2Slot->GetStats();
@@ -1715,7 +1719,8 @@ namespace F34MultiFrameGrainTests
 				}
 			} ownerDev(dev.gpu, dev.dispatch);
 
-			// 2. Upload synthetic R16 UNORM 10-bit luma texture via GpuTexBackend (no raw pl_tex_create).
+			// 2. Seed synthetic R16 UNORM 10-bit luma texture via GpuTexBackend + staging blit
+			// (product textures from GpuTexBackend are created with host_writable = false).
 			VpSkeleton::TexShape lumaShape;
 			lumaShape.w = kW;
 			lumaShape.h = kH;
@@ -1727,10 +1732,23 @@ namespace F34MultiFrameGrainTests
 			for (int y = 0; y < kH; ++y)
 				for (int x = 0; x < kW; ++x)
 					lumaData[static_cast<size_t>(y) * kW + x] = static_cast<uint16_t>((320u + ((x * 5u + y * 3u) % 64u)) << 6);
-			pl_tex_transfer_params up{};
-			up.tex = srcLuma;
-			up.ptr = lumaData.data();
-			Assert::IsTrue(pl_tex_upload(dev.gpu, &up), L"A#7: failed to upload synthetic luma texture");
+			pl_tex_params stp{};
+			stp.w = kW;
+			stp.h = kH;
+			stp.format = srcLuma->params.format;
+			stp.blit_src = true;
+			stp.initial_data = lumaData.data();
+			pl_tex staging = pl_tex_create(dev.gpu, &stp);
+			Assert::IsNotNull(staging, L"A#7: failed to allocate staging texture for synthetic luma");
+			Assert::IsTrue(srcLuma->params.blit_dst, L"A#7: synthetic R16 luma texture must support blit_dst");
+			pl_tex_blit_params bp{};
+			bp.src = staging;
+			bp.dst = srcLuma;
+			bp.src_rc = { 0, 0, 0, kW, kH, 1 };
+			bp.dst_rc = { 0, 0, 0, kW, kH, 1 };
+			bp.sample_mode = PL_TEX_SAMPLE_NEAREST;
+			pl_tex_blit(dev.gpu, &bp);
+			pl_tex_destroy(dev.gpu, &staging);
 
 			// 3. Real VectorEngineState configured for 8 back pairs + real PruneBehindRender.
 			VpMotion::VectorEngineState vecState;

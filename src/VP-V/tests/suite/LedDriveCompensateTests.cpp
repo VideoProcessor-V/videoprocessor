@@ -2000,10 +2000,15 @@ namespace VideoProcessorTest
 			// AND the active notice check.
 			const auto stLoss = module.ProjectorStatus();
 			const int confirmedLevel = stLoss.lastLight >= 0 ? stLoss.lastLight : projector->light;
-			const int inFlightLevel = stLoss.lastSentLight >= 0 ? stLoss.lastSentLight : confirmedLevel;
+			// BarcoAsciiDriver only updates lastSentLight after a successful write, whereas LedDriveModule
+			// records the queued/attempted target (CurveLevel(config, 40) = 200) in inFlightGain before writing.
+			const int sentLevel = stLoss.lastSentLight >= 0 ? stLoss.lastSentLight : confirmedLevel;
+			const int inFlightLevel = (std::max)(sentLevel, CurveLevel(config, 40));
+			const double cntrLight = std::pow(static_cast<double>((std::max)(1, projector->contrast)) / 50.0,
+				config.compensationEotf);
 			auto gainForLevel = [&](int lvl) -> double {
 				const double frac = (std::max)(1e-6, static_cast<double>(lvl) / 255.0);
-				const double raw = CompensationGainForLed(1.0 / frac, ControllerOutput{}, projector->contrast);
+				const double raw = CompensationGainForLed(1.0 / frac, ControllerOutput{}, cntrLight);
 				return std::isfinite(raw) ? (std::max)(1.0, raw) : 1.0;
 			};
 			const double expectedLowerGain = (std::max)(1.0, (std::min)(gainForLevel(confirmedLevel), gainForLevel(inFlightLevel)));

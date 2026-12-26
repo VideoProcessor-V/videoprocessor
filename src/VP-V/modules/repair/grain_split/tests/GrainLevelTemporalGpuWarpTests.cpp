@@ -3166,9 +3166,12 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					Require(te.estimator.Compute(dev.gpu, dev.dispatch, tin0, res0) && res0.ok,
 						std::string("GpuWarpF34Cost1080pAnd4K frame 1 failed: ") + res0.error);
 
+					GrainLevel::BlockField lag1Flow;
+					lag1Flow.Init(c.w, c.h, c.B, -0.5, 0.0, true);
 					GrainSplit::LevelGpu::TemporalInput tin1 = tin0;
 					tin1.curSplit = &gf1.frame;
 					tin1.curLuma = gf1.luma.tex;
+					tin1.prevFlow.blockField = &lag1Flow;
 					GrainSplit::LevelGpu::TemporalResult res1;
 					Require(te.estimator.Compute(dev.gpu, dev.dispatch, tin1, res1) && res1.ok,
 						std::string("GpuWarpF34Cost1080pAnd4K frame 2 failed: ") + res1.error);

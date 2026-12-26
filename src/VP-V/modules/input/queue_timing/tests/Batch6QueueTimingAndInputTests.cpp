@@ -409,21 +409,30 @@ namespace VideoProcessorTest
 					const double totalDelayMs = (nowMs - shown.arrivalMs) + downstreamFixedMs;
 					if (v >= settleV && v < settleV + winV) { firstSum += totalDelayMs; ++firstN; }
 					if (v >= totalVsyncs - winV) { lastSum += totalDelayMs; ++lastN; }
-					QueueTimingPolicy::BacklogContext bctx;
-					bctx.hold = hold;
-					bctx.fileSource = false;
-					bctx.qpcAvailable = true;
-					bctx.queueBefore = q.size();
-					bctx.target = target;
-					bctx.headArrivalAgeMs = q.empty() ? 0.0 : (nowMs - q.front().arrivalMs);
-					bctx.headArrivalIsFrameStart = true;
-					bctx.captureRateHz = fps;
-					bctx.measuredSignalRateHz = fps;
-					const auto dec = policy.EvaluateBacklog(bctx, run);
-					if (dec.recover && dec.maxDrop > 0)
+					if (!q.empty())
 					{
-						size_t n = (std::min)(dec.maxDrop, q.size());
-						while (n-- > 0) q.pop_front();
+						// Match real host AfterPresent timing (LvrHostRenderEntrance.cpp:1902-1944) and
+						// sibling F8_TwoHourClockOffsetMatchedDisplayDelayStaysSteadyWithoutCreep:
+						// EvaluateBacklog reads QPC after Present(1) returns on the next display vsync.
+						const double afterPresentMs = nowMs + periodMs;
+						QueueTimingPolicy::BacklogContext bctx;
+						bctx.hold = hold;
+						bctx.fileSource = false;
+						bctx.qpcAvailable = true;
+						bctx.queueBefore = q.size();
+						bctx.target = target;
+						bctx.oldestQueuedAgeMs = (std::max)(0.0, afterPresentMs - q.front().enqueueMs);
+						bctx.headArrivalAgeMs = (std::max)(0.0, afterPresentMs - q.front().arrivalMs);
+						bctx.headArrivalIsFrameStart = true;
+						bctx.renderCycleMs = 8.0;
+						bctx.captureRateHz = fps;
+						bctx.measuredSignalRateHz = fps;
+						const auto dec = policy.EvaluateBacklog(bctx, run);
+						if (dec.recover && dec.maxDrop > 0)
+						{
+							size_t n = (std::min)(dec.maxDrop, q.size());
+							while (n-- > 0) q.pop_front();
+						}
 					}
 				}
 				Assert::IsTrue(firstN > 0 && lastN > 0);

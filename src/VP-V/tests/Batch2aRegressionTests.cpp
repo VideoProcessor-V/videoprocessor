@@ -57,6 +57,7 @@
 #include <VP-V/modules/scaling/output/AdaptiveDownscaleSettings.h>
 #include <VP-V/segments/OutputSegments.h>
 #include <VP-V/tests/SettingsTestSupport.h>
+#include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <VP-V/tests/support/LedDriveTestSupport.h>
 #include <VideoState.h>
@@ -66,6 +67,7 @@
 #include <libplacebo/d3d11.h>
 #include <libplacebo/renderer.h>
 #include <libplacebo/shaders/custom.h>
+#include <libplacebo/shaders/lut.h>
 
 #include <Windows.h>
 
@@ -959,6 +961,52 @@ namespace Batch2aRegressionTestsNs
 			Assert::IsFalse(pl_vpv_get_dark_scene_peak_clamp());
 #else
 			Assert::Fail(L"F77/F125: PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH and PL_VPV_DARK_SCENE_PEAK_CLAMP_SWITCH must be defined by libplacebo-vpv colorspace.h");
+#endif
+		}
+
+		// AUDIT-3-8-R2-A §6 runtime proof: Bill's LibplaceboLutParserTests::NormalizedCalibrationLutRunsBeforeLimitedRangeEncoding
+		// passes identically when the Batch 2A F77 limited-range BTB/WTW switch is ON (and default OFF clips native to [16,235]).
+		BEGIN_TEST_METHOD_ATTRIBUTE(Batch2a_F77_LutNativeLimitedRangeSwitchOnPassesAndDefaultClips)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Batch2a_F77_LutNativeLimitedRangeSwitchOnPassesAndDefaultClips)
+		{
+#if defined(PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH)
+			static const char kGreenCube[] =
+				"LUT_3D_SIZE 2\n"
+				"0.0 1.0 0.0\n0.0 1.0 0.0\n0.0 1.0 0.0\n0.0 1.0 0.0\n"
+				"0.0 1.0 0.0\n0.0 1.0 0.0\n0.0 1.0 0.0\n0.0 1.0 0.0\n";
+			pl_custom_lut* lut = pl_lut_parse_cube(nullptr, kGreenCube, std::strlen(kGreenCube));
+			Assert::IsNotNull(lut, L"Failed to parse 2x2x2 green cube LUT");
+			struct LutGuard { pl_custom_lut* p; ~LutGuard() { pl_lut_free(&p); } } lutGuard{ lut };
+			struct SwitchGuard {
+				bool prev;
+				SwitchGuard() : prev(pl_vpv_get_limited_range_btb_wtw()) {}
+				~SwitchGuard() { pl_vpv_set_limited_range_btb_wtw(prev); }
+			} switchGuard;
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo GPU fixture");
+
+			// Negative control (default OFF): PL_LUT_NATIVE is clipped to nominal [16,235] limited range.
+			pl_vpv_set_limited_range_btb_wtw(false);
+			const auto nativeOff = fixture.Render(lut, pl_render_fast_params, PL_COLOR_LEVELS_LIMITED, PL_LUT_NATIVE);
+			Assert::IsTrue(nativeOff.r >= 14 && nativeOff.r <= 18 && nativeOff.g >= 233 && nativeOff.g <= 237 &&
+				nativeOff.b >= 14 && nativeOff.b <= 18,
+				L"Default OFF must clip PL_LUT_NATIVE to [16,235]");
+
+			// Switch ON: reproduces Bill's LUT:1884 exact assertions (normalized [16,235], native [1,254]).
+			pl_vpv_set_limited_range_btb_wtw(true);
+			const auto normalizedOn = fixture.Render(lut, pl_render_fast_params, PL_COLOR_LEVELS_LIMITED, PL_LUT_NORMALIZED);
+			const auto nativeOn = fixture.Render(lut, pl_render_fast_params, PL_COLOR_LEVELS_LIMITED, PL_LUT_NATIVE);
+			Assert::IsTrue(normalizedOn.r >= 14 && normalizedOn.r <= 18 &&
+				normalizedOn.g >= 233 && normalizedOn.g <= 237 &&
+				normalizedOn.b >= 14 && normalizedOn.b <= 18,
+				L"Normalized target LUT was not followed by legal-range encoding");
+			Assert::IsTrue(nativeOn.r < 4 && nativeOn.g > 251 && nativeOn.b < 4,
+				L"Switch ON must pass Bill LUT:1884 native range assertion (<4, >251, <4)");
+#else
+			Assert::Fail(L"PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH must be defined");
 #endif
 		}
 

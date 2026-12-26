@@ -2410,6 +2410,7 @@ namespace VideoProcessorTest
 			sp.planes = 1;
 			sp.tex[0] = cropPlaneTex.tex;
 			sp.crop = { 0.0f, 8.0f, 128.0f, 56.0f };
+			sp.hasCropRecord = true;
 			Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&cropHost, sp), L"GAP-14: Offer crop rect A");
 
 			const Node& p10Node = s.P10();

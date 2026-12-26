@@ -471,6 +471,9 @@ namespace LedDriveTests
 			led.ledCeiling = 255;
 			led.ledFloor = 60;
 			led.ledFloorReactive = 60;
+			// Match LedDriveCompensateTests::Compensate(): the built-in curve floors at 100 for APL <= 20,
+			// which would clamp non-black APL 20 at 100 instead of dimming below 100.
+			led.curve = { { 0, 60 }, { 20, 60 }, { 40, 200 }, { 70, 230 }, { 100, 255 }, { 255, 255 } };
 			led.maxCutDip = 0.0;
 			led.rateGainUp = 0.0;
 			led.rateGainDown = 0.0;
@@ -633,6 +636,9 @@ namespace LedDriveTests
 			led.ledCeiling = 255;
 			led.ledFloor = 60;
 			led.ledFloorReactive = 60;
+			// Match LedDriveCompensateTests::Compensate(): the built-in curve floors at 100 for APL <= 20,
+			// which would clamp non-black APL 20 at 100 instead of dimming below 100.
+			led.curve = { { 0, 60 }, { 20, 60 }, { 40, 200 }, { 70, 230 }, { 100, 255 }, { 255, 255 } };
 			led.maxCutDip = 0.0;
 			led.rateGainUp = 0.0;
 			led.rateGainDown = 0.0;

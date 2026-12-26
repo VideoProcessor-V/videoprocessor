@@ -753,16 +753,25 @@ namespace VideoProcessorTest
 			std::vector<uint16_t> lumaA(size_t(W) * H), lumaB(size_t(W) * H), lumaC(size_t(W) * H);
 			std::mt19937 rng(0xF850BEEFu);
 			std::normal_distribution<float> grainDist(0.0f, kFullResSigma10);
+			// Match the real F85 test's stationary scene texture-to-noise ratio (~2.4x) scaled to 10-bit codes,
+			// then pack 10-bit samples into R16_UNORM ([0..65535]) so GPU noise matches kGrainVar10 * codeToEightBit^2.
+			constexpr float kTextureAmp10 = 114.0f;
+			constexpr float kTenToSixteen = 65535.0f / 1023.0f;
 			for (int y = 0; y < H; ++y)
 				for (int x = 0; x < W; ++x)
 				{
-					const float base = 512.0f;
-					auto clamp10 = [](float v) { return static_cast<uint16_t>((std::max)(64.0f, (std::min)(940.0f, std::round(v)))); };
-					lumaA[size_t(y) * W + x] = clamp10(base + grainDist(rng));
-					lumaB[size_t(y) * W + x] = clamp10(base + grainDist(rng));
-					lumaC[size_t(y) * W + x] = clamp10(base + grainDist(rng));
+					const float base = 512.0f
+						+ kTextureAmp10 * std::sin(0.15f * static_cast<float>(x)) * std::cos(0.15f * static_cast<float>(y))
+						+ kTextureAmp10 * std::cos(0.11f * static_cast<float>(x) - 0.13f * static_cast<float>(y));
+					auto clamp10ToU16 = [kTenToSixteen](float v) {
+						const float c10 = (std::max)(64.0f, (std::min)(940.0f, std::round(v)));
+						return static_cast<uint16_t>(std::round(c10 * kTenToSixteen));
+					};
+					lumaA[size_t(y) * W + x] = clamp10ToU16(base + grainDist(rng));
+					lumaB[size_t(y) * W + x] = clamp10ToU16(base + grainDist(rng));
+					lumaC[size_t(y) * W + x] = clamp10ToU16(base + grainDist(rng));
 				}
-			auto flatChroma = [](int, int, int) { return uint16_t(512); };
+			auto flatChroma = [](int, int, int) { return uint16_t(32768u); };
 
 			DejudderGpuPlanes pa, pb, pc;
 			UploadDejudderFrame(gpu, MakeDejudderFrame(W, H, [&](int x, int y) { return lumaA[size_t(y) * W + x]; }, flatChroma), pa);

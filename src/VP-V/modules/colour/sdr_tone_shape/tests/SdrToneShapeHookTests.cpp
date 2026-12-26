@@ -113,7 +113,7 @@ namespace VideoProcessorTest
 
 		// Renders the float field through `hook` (null: no hook) into a 32-bit float target and reads it back (RGBA floats).
 		inline std::vector<float> RenderFloatField(TargetLutGpuFixture& fixture, const pl_hook* hook, int width, int height,
-			const std::vector<float>& rgba)
+			const std::vector<float>& rgba, bool fboFloat32 = false)
 		{
 			pl_gpu gpu = fixture.Gpu();
 			pl_fmt format = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, static_cast<enum pl_fmt_caps>(
@@ -139,6 +139,15 @@ namespace VideoProcessorTest
 			pl_frame out = FloatRgbFrame(target);
 			pl_render_params params = pl_render_fast_params;
 			params.dither_params = nullptr;   // deterministic readback
+			if (fboFloat32)
+			{
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+				params.fbo_float32 = true;
+#endif
+#if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+				params.output_fbo_float32 = true;
+#endif
+			}
 			if (hook)
 			{
 				params.hooks = &hook;
@@ -531,7 +540,9 @@ namespace VideoProcessorTest
 									const double nearestNitsDiff = std::fabs(
 										DolbyVisionTrims::ToNits(nearestExp / 255.0, signal) -
 										DolbyVisionTrims::ToNits(gotF / 255.0, signal));
-									ok = nearestNitsDiff <= tol;
+									// Exact 8-bit integer rounding (<= 0.5 code) on the half-float bracket boundary
+									// (e.g. D3D11 RTZ half-float gives 145.7183 -> nearest uint8_t is 146).
+									ok = (std::fabs(gotF - nearestExp) <= 0.5) || (nearestNitsDiff <= tol);
 								}
 							}
 							Assert::IsTrue(ok, (std::wstring(ictcp ? L"ICtCp " : L"L8 ") + (pq ? L"PQ" : L"gamma") +
@@ -2024,7 +2035,7 @@ if (g.x < sz.x && g.y < sz.y) {
 				params.emplace_back("dv_kb", sig.kb);
 				for (const auto& kv : params)
 					Assert::IsTrue(CustomHookChain::SetHookParameter(hook, kv.first, kv.second));
-				const std::vector<float> out = RenderFloatField(fixture, hook, W, H, src);
+				const std::vector<float> out = RenderFloatField(fixture, hook, W, H, src, /*fboFloat32=*/true);
 				const double gpu599 = static_cast<double>(out[4u * 4u + 2u]); // index 4 = 599 nits
 				const double gpu601 = static_cast<double>(out[6u * 4u + 2u]); // index 6 = 601 nits
 				Assert::IsTrue(std::fabs(gpu601 - gpu599) * 1023.0 < 8.0,

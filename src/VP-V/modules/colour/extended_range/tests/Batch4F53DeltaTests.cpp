@@ -380,8 +380,9 @@ namespace VpvBatch4DeltaTests
 					preserve, true, false, false, false, img, target, true);
 				ExtendedRangeStage::Stage stage;
 				std::vector<const pl_hook*> hooks;
-				const bool active = stage.Prepare(hf, img.color, target.color, hooks);
-				Assert::AreEqual(preserve, active, L"F53 ramp: stage activation must match preserve switch");
+				const bool relabelled = stage.Prepare(hf, img.color, target.color, hooks);
+				Assert::IsFalse(relabelled, L"F53 ramp: HDR/DV->SDR must not relabel sourceColor");
+				Assert::AreEqual(preserve, stage.LastDecision().Active(), L"F53 ramp: stage activation must match preserve switch");
 				Assert::IsTrue(img.color.transfer == PL_COLOR_TRC_PQ, L"F53 ramp: HDR source transfer stays PQ for tone mapping");
 
 				pl_render_params rparams = pl_render_default_params;
