@@ -1584,6 +1584,31 @@ void VpvHostAccess::AfterRender(
 		s.SyncFallback(FallbackCatalog::GeometrySafeFit(false));
 	}
 	s.repeatReuse.NoteRendered(s.repeatReuse.Key(), rendered && !retried);
+	// B1/F85: pin already-published kP10gGrainLevel AFTER this frame's readers ran (read-only TryReadPublishedGpu:
+	// never fills, never latches splitLaw) so the next pair's matcher Estimate reuses it without pre-latching Single.
+	// Surface "grain unknown" visibly on screen via FallbackStatus when the matcher has run without a grain level.
+	if (s.dejudder != nullptr)
+	{
+		if (rendered && sourceSequence != 0)
+		{
+			if (const std::shared_ptr<VpSkeleton::SkeletonMemo> fm = s.vectorEngine.SkeletonMemoFor(sourceSequence))
+				s.dejudder->RetainPublishedGrainLevel(fm.get(), sourceSequence);
+		}
+		const std::string& gStatus = s.dejudder->LastGrainStatus();
+		if (!s.dejudder->LastGrainKnown() && !gStatus.empty() && gStatus != "grain unknown (warm-up)" &&
+			s.vectorEngine.WorkCounters().matcherEstimates > 0u)
+		{
+			s.SyncFallback(FallbackCatalog::Engaged("motion.grain_level", gStatus));
+		}
+		else
+		{
+			s.SyncFallback(FallbackCatalog::Released("motion.grain_level"));
+		}
+	}
+	else
+	{
+		s.SyncFallback(FallbackCatalog::Released("motion.grain_level"));
+	}
 	s.ReportRenderErrors();
 	s.dynamicDrive.CollectMeasurements();
 	// SchedulerContract R8: withhold optional post-submit GPU gap work while draining a queue backlog
@@ -2042,6 +2067,99 @@ void VpvHostAccess::AfterPresent(
 				rs->m_queueFlight.DisarmPostRenderBacklogCheckLocked();
 			}
 		}
+	}
+}
+
+namespace
+{
+	struct GrainOnEntranceTestOut
+	{
+		uint32_t onEntranceCalls;
+		int32_t hasOffer;
+		uint64_t offerSeq;
+		uint32_t pendingOfferCount;
+		int32_t settledBack;
+		int32_t settledAhead;
+		double lastOfferRateHz;
+	};
+}
+
+// Must-Fix #4 (F34 A7): test-only export driving the REAL VpvHostAccess::OnEntrance host path
+// with 12 frames (8+4 window, queueAhead = 4). Fails immediately if LvrHostRenderEntrance.cpp:1488
+// (s.OfferGrainSeparationFrame) is removed because hasOffer / offerSeq / settledBack / settledAhead remain 0.
+extern "C" __declspec(dllexport) int __cdecl
+VideoProcessorLibplaceboGrainOnEntranceForTest(void* outVoid, size_t outSize)
+{
+	if (outVoid == nullptr || outSize != sizeof(GrainOnEntranceTestOut))
+		return -1;
+	GrainOnEntranceTestOut* out = static_cast<GrainOnEntranceTestOut*>(outVoid);
+	*out = GrainOnEntranceTestOut{};
+	try
+	{
+		GrainSplit::LevelGpu::RegisterGrainLevelModule();
+		int hostTag = 0;
+		if (!VpvHostAccess::RegisterSceneTestHost(&hostTag, 24.0))
+			return -1;
+		struct ScopedHost
+		{
+			const void* h;
+			~ScopedHost() { VpvHostAccess::UnregisterSceneTestHost(h); }
+		} hostGuard{ &hostTag };
+
+		VpvHostAccess::ImplState& s = VpvHostStore::ImplOf(&hostTag);
+		if (s.pipelineSlots.OriginalPathway())
+			return -2;
+		s.vpvSettings.grainSeparation = GrainLevel::GrainSeparationMode::Full;
+		s.vpvSettings.temporalDetail = "on";
+		s.queueAheadCapacity.store(4, std::memory_order_release);
+		s.grainSeparationHost.OnSettingsApplied(&s, s.vpvSettings, false, 4, false, nullptr);
+		if (!s.grainSeparationHost.Active())
+			return -3;
+
+		struct ScopedGrainRelease
+		{
+			VpvHostAccess::ImplState* st;
+			~ScopedGrainRelease() { st->grainSeparationHost.Release(st, nullptr); }
+		} grainGuard{ &s };
+
+		std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload> emptyPayload;
+		VideoState state;
+		state.valid = true;
+		VideoFrame frame(nullptr, 0, 0, nullptr);
+		pl_frame renderImage{};
+		pl_frame target{};
+		pl_frame image{};
+		renderImage.crop = { 0.0f, 0.0f, 1920.0f, 1080.0f };
+		target.crop = { 0.0f, 0.0f, 1920.0f, 1080.0f };
+		image.crop = { 0.0f, 0.0f, 1920.0f, 1080.0f };
+
+		constexpr uint32_t kFrames = 12u;
+		for (uint32_t seq = 1u; seq <= kFrames; ++seq)
+		{
+			VpvHostAccess::OnEntrance(
+				&hostTag, renderImage, target, image, static_cast<uint64_t>(seq), 24.0,
+				state, &emptyPayload, frame, VideoConversionOverride::VIDEOCONVERSION_NONE);
+			++out->onEntranceCalls;
+		}
+
+		if (GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule())
+		{
+			if (const std::shared_ptr<GrainSplit::LevelGpu::TemporalRuntime> rt = gm->TemporalForHost(&s))
+			{
+				std::lock_guard<std::mutex> tg(rt->mutex);
+				out->hasOffer = rt->hasOffer ? 1 : 0;
+				out->offerSeq = rt->offerSeq;
+				out->pendingOfferCount = static_cast<uint32_t>(rt->pendingOffers.size());
+				out->settledBack = rt->offer.settledWindow.back;
+				out->settledAhead = rt->offer.settledWindow.ahead;
+			}
+		}
+		out->lastOfferRateHz = s.grainSeparationHost.LastOfferRateHz();
+		return 1;
+	}
+	catch (...)
+	{
+		return -1;
 	}
 }
 

@@ -216,9 +216,11 @@ inline bool BarCellRectsMatch(int ax0, int ay0, int ax1, int ay1, int bx0, int b
     return close(ax0, bx0) && close(ay0, by0) && close(ax1, bx1) && close(ay1, by1);
 }
 
-// Audit C S1 / B4: distinguish "readable frame with no black bars" from an unreadable / flat-dark
-// frame so full-frame 16:9 scenes, menus, and IMAX shots release previously settled 2.39:1 bars
-// (at a scene cut or after kDefaultSettleFrames) while truly dark/unreadable frames still hold.
+// Audit C S1 / B4 / R3-S4: distinguish "readable frame with no black bars" from an unreadable / flat-dark
+// frame OR a barred frame with a one-sided intrusion (e.g. a subtitle in the lower letterbox bar or a
+// logo in one pillarbox bar). Release previously settled bars ONLY when BOTH opposite edges carry
+// picture (top AND bottom for vertical/letterbox bars; left AND right for horizontal/pillarbox bars;
+// all four edges when no bar rect is flagged).
 inline bool IsReadableNoBarsFrame(const Record& rec, uint32_t fallbackHalfW = 0, uint32_t fallbackHalfH = 0)
 {
     const uint32_t hw = rec.halfWidth > 0 ? rec.halfWidth : fallbackHalfW;
@@ -238,67 +240,48 @@ inline bool IsReadableNoBarsFrame(const Record& rec, uint32_t fallbackHalfW = 0,
         return validRect && leftBar == 0 && rightBar == 0 && topBar == 0 && botBar == 0;
     if (rec.p01 > kBarMaxBlackQ6)
         return true;    // floor itself is above black-bar ceiling: no dark bars can exist
-    if (!validRect)
-    {
-        for (uint32_t gy = 0; gy < kGridRows; ++gy)
-        {
+    auto cellLit = [&](uint32_t gx, uint32_t gy) -> bool {
+        const uint32_t c = rec.cells[gy * kGridCols + gx];
+        return c > kBarMaxBlackQ6 || c > rec.p01 + kBarMaxSpreadQ6;
+    };
+    auto hasLitCellInRows = [&](uint32_t r0, uint32_t r1) -> bool {
+        for (uint32_t gy = r0; gy < r1; ++gy)
             for (uint32_t gx = 0; gx < kGridCols; ++gx)
-            {
-                if (gy != 0 && gy != kGridRows - 1u && gx != 0 && gx != kGridCols - 1u)
-                    continue;
-                const uint32_t c = rec.cells[gy * kGridCols + gx];
-                if (c > kBarMaxBlackQ6 || c > rec.p01 + kBarMaxSpreadQ6)
+                if (cellLit(gx, gy))
                     return true;
-            }
-        }
         return false;
+    };
+    auto hasLitCellInCols = [&](uint32_t c0, uint32_t c1) -> bool {
+        for (uint32_t gx = c0; gx < c1; ++gx)
+            for (uint32_t gy = 0; gy < kGridRows; ++gy)
+                if (cellLit(gx, gy))
+                    return true;
+        return false;
+    };
+    if (!validRect || (leftBar == 0 && rightBar == 0 && topBar == 0 && botBar == 0))
+    {
+        const bool topPic = hasLitCellInRows(0u, 1u);
+        const bool botPic = hasLitCellInRows(kGridRows - 1u, kGridRows);
+        const bool leftPic = hasLitCellInCols(0u, 1u);
+        const bool rightPic = hasLitCellInCols(kGridCols - 1u, kGridCols);
+        return topPic && botPic && leftPic && rightPic;
     }
-    if (leftBar == 0 && rightBar == 0 && topBar == 0 && botBar == 0)
-        return true;    // evidence rect covers full raster: readable picture, no bars
-    // Check candidate bar cells: if any cell inside the supposed bar region is brighter than the
-    // black-bar ceiling / floor tolerance or uneven beyond codec ringing, content reaches the edge.
+    // Release ONLY when BOTH opposite edges of every barred axis carry picture.
+    // A subtitle lighting only the lower letterbox bar (or a logo in one pillarbox bar) leaves the
+    // opposite edge dark and therefore holds the existing bars.
     const uint32_t barTopEnd = uint32_t((uint64_t(rec.rectY0) * uint64_t(kGridRows)) / hh);
     const uint32_t barBotStart = uint32_t((uint64_t(rec.rectY1) * uint64_t(kGridRows) + hh - 1u) / hh);
     const uint32_t barLeftEnd = uint32_t((uint64_t(rec.rectX0) * uint64_t(kGridCols)) / hw);
     const uint32_t barRightStart = uint32_t((uint64_t(rec.rectX1) * uint64_t(kGridCols) + hw - 1u) / hw);
-    uint32_t barCount = 0;
-    uint32_t barMin = 0xFFFFu;
-    uint32_t barMax = 0;
-    for (uint32_t gy = 0; gy < kGridRows; ++gy)
-    {
-        for (uint32_t gx = 0; gx < kGridCols; ++gx)
-        {
-            const bool inBar = (gy < barTopEnd) || (gy >= barBotStart) || (gx < barLeftEnd) || (gx >= barRightStart);
-            if (!inBar)
-                continue;
-            const uint32_t c = rec.cells[gy * kGridCols + gx];
-            if (c > kBarMaxBlackQ6 || c > rec.p01 + kBarMaxSpreadQ6)
-                return true;
-            if (c < barMin) barMin = c;
-            if (c > barMax) barMax = c;
-            ++barCount;
-        }
-    }
-    if (barCount > 0 && (barMax - barMin) > kBarMaxSpreadQ6)
-        return true;
-    // Asymmetric one-sided dark region covering <= 50% of the frame (so active picture >= 50%) is a
-    // normal scene with shadow on one side rather than symmetric letterbox/pillarbox bars.
-    const uint64_t activeArea = uint64_t(rec.rectX1 - rec.rectX0) * uint64_t(rec.rectY1 - rec.rectY0);
-    const uint64_t totalArea = uint64_t(hw) * uint64_t(hh);
-    auto symmetricPair = [](uint32_t a, uint32_t b) -> bool {
-        if (a == 0 && b == 0)
-            return true;
-        if (a == 0 || b == 0)
-            return false;
-        const uint32_t hi = (std::max)(a, b);
-        const uint32_t diff = a > b ? (a - b) : (b - a);
-        const uint32_t tol = (std::max)(uint32_t(1u), hi / 2u);
-        return diff <= tol;
-    };
-    if (activeArea * 2u >= totalArea && (!symmetricPair(topBar, botBar) || !symmetricPair(leftBar, rightBar)))
-        return true;
-    // Small lit island / title card on uniform dark bars: hold previous bars.
-    return false;
+    const bool vBars = (topBar > 0 || botBar > 0);
+    const bool hBars = (leftBar > 0 || rightBar > 0);
+    const uint32_t topRows = barTopEnd > 0 ? barTopEnd : 1u;
+    const uint32_t botRow0 = barBotStart < kGridRows ? barBotStart : (kGridRows - 1u);
+    const uint32_t leftCols = barLeftEnd > 0 ? barLeftEnd : 1u;
+    const uint32_t rightCol0 = barRightStart < kGridCols ? barRightStart : (kGridCols - 1u);
+    const bool vCleared = !vBars || (hasLitCellInRows(0u, topRows) && hasLitCellInRows(botRow0, kGridRows));
+    const bool hCleared = !hBars || (hasLitCellInCols(0u, leftCols) && hasLitCellInCols(rightCol0, kGridCols));
+    return vCleared && hCleared;
 }
 
 // F172 / B16: maps a validated P4 black-bar rectangle to full raster coordinates (left, top, right, bottom).

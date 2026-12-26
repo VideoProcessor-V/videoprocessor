@@ -209,6 +209,8 @@ uint64_t SkeletonMemo::GpuNeedLevelsInto(std::vector<uint64_t>& out) const
         mix(c.bytesPerFrame);
         mix(uint64_t(c.cls));
         mix(c.declaredDepth);
+        mix(c.hasOwnBack ? 1u : 0u);
+        mix(c.backFrames);
     }
     if (!needCached_ || sig != needSig_) {
         needLevels_ = AheadLevels(needScratch_);
@@ -418,7 +420,8 @@ void SkeletonMemo::FillAheadNeedLocked(AheadNeed& n, const QueueWindow& w, Queue
         n.budget = *budget;
         n.budgetFed = true;
     }
-    uint16_t back = n.window.back > keepFrames_ ? n.window.back : uint16_t(keepFrames_);
+    const uint16_t baseBack = n.window.back > keepFrames_ ? n.window.back : uint16_t(keepFrames_);
+    uint16_t back = baseBack;
     ForEachMergedOwnerWithBypassLocked([&](uint32_t ownerKey, const OwnerFill& f, const OwnerFill* bypass) {
         const bool gpu = (ownerKey & 1u) != 0u;
         if (gpu && f.view && !f.hybridViewOrOwned)
@@ -440,8 +443,11 @@ void SkeletonMemo::FillAheadNeedLocked(AheadNeed& n, const QueueWindow& w, Queue
             const uint64_t fills = fp != fillsPerFrame_.end() && fp->second > 1u ? uint64_t(fp->second) : 1u;
             c.bytesPerFrame = perFill * fills;
             c.measured = measured != 0;
-            if (f.DeclaredHistory() > back)
-                back = f.DeclaredHistory();
+            const uint16_t ownHist = static_cast<uint16_t>(f.DeclaredHistory());
+            c.backFrames = baseBack > ownHist ? baseBack : ownHist;
+            c.hasOwnBack = true;
+            if (ownHist > back)
+                back = ownHist;
         } else {
             if (gpuOnly || measured == 0)
                 return;   // a CPU fill costs no VRAM; one that never ran costs nothing known yet
@@ -993,8 +999,10 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
                 most = held;
         }
     }
-    if (out.scope != OwnerFillOutput::Scope::FillDefault)
+    if (out.scope != OwnerFillOutput::Scope::FillDefault) {
         e->frameScoped = out.scope == OwnerFillOutput::Scope::Frame;   // per-result lifetime (design s2.3)
+        e->releaseAfterRender = out.scope == OwnerFillOutput::Scope::AheadUntilRender;
+    }
     // A zero-work view fill: a frame-scoped GPU view that allocated nothing and names the resource it views.
     const bool zeroWorkView = form == AcquireForm::Gpu && out.gpu.bytes == 0 && out.gpu.resource != nullptr
                            && (!gpuContext || gpuContext->Made() == 0) && e->frameScoped;
@@ -1278,7 +1286,8 @@ void SkeletonMemo::OnSeal(uint64_t seq)
         const uint64_t ep = epoch_;
         const uint64_t edge = EdgeLocked(seq, 0);
         ReleaseIfLocked([this, seq, ep, edge](const Entry& e) {
-            return e.frameScoped || e.epoch != ep || (edge > 0 && e.seq < EdgeLocked(seq, e.keep));
+            return e.frameScoped || e.epoch != ep
+                || (e.releaseAfterRender ? (e.seq < seq) : (edge > 0 && e.seq < EdgeLocked(seq, e.keep)));
         }, drop);
         bumpedThisInterval_ = false;
         // POD1-M2: stale GPU entries with incomplete read fences must defer through retired_, never drop immediately.

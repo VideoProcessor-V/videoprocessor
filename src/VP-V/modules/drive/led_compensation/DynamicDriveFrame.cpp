@@ -398,7 +398,8 @@ namespace LedDrive
 		// a WTW excursion cannot clip one channel alone. Codes -> signal: (code - black) / (white - black),
 		// black 16 and white 235 scaled by 2^(n-8) when limited, 0 and 2^n - 1 when full. At 10 bits the
 		// integer-valued doubles give exactly -60/876 and 955/876 (and 0, 1 when full), as above.
-		const SigmaDeltaDomain::Domain outputDomain = SigmaDeltaDomain::FromTarget(target.repr);
+		const SigmaDeltaDomain::Domain outputDomain =
+			SigmaDeltaDomain::FromTarget(target.repr, in.resolvedOutputBitDepth);
 		// Unsupported/float depths other than 12-bit fall back to 10-bit span (matching LED compensation.glsl default 876.0).
 		const bool exactDomain = outputDomain.supported || outputDomain.color == 12;
 		const int spanBits = exactDomain ? outputDomain.color : 10;

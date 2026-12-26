@@ -449,6 +449,8 @@ namespace AdaptiveDownscaleStage
 		const bool nlsUnknown = frame.nlsSubmitted && !nlsMap.valid;
 		const bool downscaleOn = frame.slotRuns && frame.adaptiveDownscale;   // slot off: as adaptive_downscale off
 		upscaleThisFrame = upscaleBlend;
+		// F121: non-main passes (e.g. interpolated phase pictures) pass false so residualSequence / rs_prev stay intact.
+		module.SetAllowResidualStore(frame.allowResidualStore);
 		if (!upscaleBlend && !downscaleOn)
 		{
 			module.ClearGrainLevel();   // G9: do not hold kP10gGrainLevel pin past adaptive upscale / downscale

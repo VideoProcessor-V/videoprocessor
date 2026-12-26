@@ -224,8 +224,9 @@ struct OwnerFillOutput {
     // without latching Entry::Declined in memo_ so later intra-frame slices can retry.
     bool retryableDecline = false;
     // PER-RESULT lifetime (design s2.3): Frame = a one-render-frame VIEW (released at the next seal, e.g. P13 of the render
-    // frame); Window = kept with its frame in the queue (an owned ahead texture); FillDefault = OwnerFill::frameScoped.
-    enum class Scope : uint8_t { FillDefault, Frame, Window } scope = Scope::FillDefault;
+    // frame); Window = kept with its frame in the queue (an owned ahead texture); AheadUntilRender = kept ONLY while
+    // seq >= lastSeal (until its own render seal passes, never extended behind by keepFrames_); FillDefault = OwnerFill::frameScoped.
+    enum class Scope : uint8_t { FillDefault, Frame, Window, AheadUntilRender } scope = Scope::FillDefault;
 };
 
 // The owning unit's fill of ONE (product, form). `memo` lets a fill get-or-compute its inputs through the same path.
@@ -897,6 +898,7 @@ private:
         bool gpuForm = false;
         bool orphaned = false;     // released from the memo (while filling or after): its bytes are no longer counted
         bool frameScoped = false;  // OwnerFill::frameScoped: released at the next OnSeal
+        bool releaseAfterRender = false;  // Scope::AheadUntilRender: kept while seq >= lastSeal, then released immediately
         uint64_t epoch = 0;        // the memo epoch it was filled in (an older one is absent: BumpEpoch)
         uint8_t keep = 0;          // OwnerFill::DeclaredHistory()
         bool ahead = false;        // filled while its frame was ahead of the render frame

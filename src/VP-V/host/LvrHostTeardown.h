@@ -185,5 +185,8 @@ namespace VpvHostTeardown
 			pl_tex_destroy(gpu, &impl.lastPreCompPictureTex);
 		impl.lastPreCompPictureGpu = nullptr;
 		impl.lastPreCompPictureValid = false;
+		impl.lastPreCompTargetCrop = {};
+		impl.lastPreCompTargetRepr = {};
+		impl.lastPreCompTargetValid = false;
 	}
 }

@@ -616,6 +616,14 @@ namespace Dejudder
 		pl_tex FadeStateForTest() const { return FadeStateTexture(); }
 		// Tests only: lowRes without re-scoring the scaled-back searches.
 		void SetLowResRescoreForTest(bool on) { rescoreForTest = on; }
+		// Tests only (2026-12-26 motion tolerance restore & ablation measurement):
+		// Toggle F83 photometric smooth guard, 9b5ff04e7 reciprocal SAD check,
+		// 3ec5e2451 source-lookup slower-vector refusal, and F101 per-block local-change gate.
+		// All default ON (true) so normal behavior is unchanged; LowResSearch propagates them to inner.
+		void SetF83SmoothGuardForTest(bool on) { f83SmoothGuardForTest = on; if (inner) inner->SetF83SmoothGuardForTest(on); }
+		void SetReciprocalSadForTest(bool on) { reciprocalSadForTest = on; if (inner) inner->SetReciprocalSadForTest(on); }
+		void SetSourceLookupGuardForTest(bool on) { sourceLookupGuardForTest = on; if (inner) inner->SetSourceLookupGuardForTest(on); }
+		void SetF101LocalChangeForTest(bool on) { f101LocalChangeForTest = on; if (inner) inner->SetF101LocalChangeForTest(on); }
 		const std::map<std::string, double>& PassMs() const { return passMs; }
 		// Owner 2026-10-13 (estimate ahead): a copy of what the warps read (the
 		// field, the frame trust, the sub-field) for the extras still to come,
@@ -769,6 +777,10 @@ namespace Dejudder
 		bool EnsureTextures(const Planes& a);
 		bool passTiming = false;
 		bool serialSearchForTest = false;
+		bool f83SmoothGuardForTest = true;
+		bool reciprocalSadForTest = true;
+		bool sourceLookupGuardForTest = true;
+		bool f101LocalChangeForTest = true;
 		uint64_t reusedPlanesForTest = 0;   // pairs whose A planes were the last pair's B
 		bool DispatchPerBlock(const char* description, const char* header, const char* body,
 			const pl_shader_desc* descriptors, int numDescriptors,
@@ -1090,7 +1102,8 @@ namespace Dejudder
 		}
 		float GrainSigmaHalf() const { return grainSigmaHalf; }
 		// F85: explicit per-block kP10gGrainLevel texture override for the next Estimate (cleared on Estimate return;
-		// when unset, Estimate tries TryReadPublishedGpu, retained prior-frame pin across Begin, and Acquire on frame A).
+		// when unset, Estimate reads already-published kP10gGrainLevel via TryReadPublishedGpu or the retained pin
+		// refreshed by RetainPublishedGrainLevel after readers ran — NEVER triggers an owner fill).
 		void SetGrainLevel(pl_tex levelTex, float codeToEightBit = 255.0f / 1023.0f, int blockPx = 16, int originX = 0, int originY = 0)
 		{
 			givenGrainTex = levelTex;
@@ -1099,6 +1112,10 @@ namespace Dejudder
 			givenGrainOrigin[0] = originX;
 			givenGrainOrigin[1] = originY;
 		}
+		// B1/F85: read-only refresh of retained kP10gGrainLevel pin AFTER frame `seq`'s readers ran
+		// (TryReadPublishedGpu only — never calls Acquire, never fills, never latches splitLaw).
+		// Used on the next pair's Estimate so the matcher never pre-latches Single for frame t.
+		void RetainPublishedGrainLevel(VpSkeleton::SkeletonMemo* memo, uint64_t seq);
 		// F85: visible status of the grain level used on the last Estimate ("grain unknown ..." when missing).
 		bool LastGrainKnown() const { return HalvesForSearch() && inner ? inner->LastGrainKnown() : lastGrainKnown; }
 		const std::string& LastGrainStatus() const { return HalvesForSearch() && inner ? inner->LastGrainStatus() : lastGrainStatus; }
@@ -1210,8 +1227,8 @@ namespace Dejudder
 		float activeGrainOrigin[2] = { 0.0f, 0.0f };
 		float activeGrainBlockToSrc = 16.0f;
 		float activeGrainS2 = 0.0f;
-		// F85: last frame's kP10gGrainLevel retained one frame longer across Begin so the normal search
-		// (which runs before OnEntrance publishes frame t's grain level) never drops back to grain = 0.
+		// F85/B1: last frame's kP10gGrainLevel retained via RetainPublishedGrainLevel after readers ran
+		// (never filled by the matcher) so the next pair's Estimate never drops back to grain = 0 or latches Single.
 		VpSkeleton::AcquireResult retainedGrainPin;
 		pl_gpu retainedGrainGpu = nullptr;
 		uint64_t retainedGrainSeq = 0;

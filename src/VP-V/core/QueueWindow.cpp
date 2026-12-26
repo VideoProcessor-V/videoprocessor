@@ -274,8 +274,10 @@ bool AheadPlan::Has(uint16_t id, uint64_t variantHash, uint16_t* d) const
 uint64_t AheadBytes(const AheadNeed& n, const std::vector<uint16_t>& depth)
 {
     uint64_t b = 0;
-    for (size_t i = 0; i < n.costs.size(); ++i)
-        b += n.costs[i].bytesPerFrame * (1u + uint64_t(n.window.back) + uint64_t(depth[i]));
+    for (size_t i = 0; i < n.costs.size(); ++i) {
+        const uint16_t back = n.costs[i].hasOwnBack ? n.costs[i].backFrames : n.window.back;
+        b += n.costs[i].bytesPerFrame * (1u + uint64_t(back) + uint64_t(depth[i]));
+    }
     return b;
 }
 

@@ -818,6 +818,50 @@ bool dv_out_of_gamut_ext(vec3 o, vec3 chan_floor, bool peak_cap, float peak_nits
     return false;
 }
 
+vec3 dv_ictcp_bisect(float I2, float ct, float cp, vec2 ex, bool above, float gain, float tolerance, bool peak_cap, float peak_nits)
+{
+    vec3 outn = dv_from_ictcp(above ? vec3(I2, ct * gain + ex.x, cp * gain + ex.y) : vec3(I2, ct * gain, cp * gain));
+    if (dv_out_of_gamut(outn, tolerance, peak_cap, peak_nits)) {
+        float lo = 0.0;
+        float hi = gain;
+        vec3 best = dv_from_ictcp(above ? vec3(I2, ex.x, ex.y) : vec3(I2, 0.0, 0.0));
+        for (int iter = 0; iter < 10; iter++) {
+            float mid = 0.5 * (lo + hi);
+            vec3 cand = dv_from_ictcp(above ? vec3(I2, ct * mid + ex.x, cp * mid + ex.y) : vec3(I2, ct * mid, cp * mid));
+            if (!dv_out_of_gamut(cand, tolerance, peak_cap, peak_nits)) {
+                lo = mid;
+                best = cand;
+            } else {
+                hi = mid;
+            }
+        }
+        outn = best;
+    }
+    return outn;
+}
+
+vec3 dv_ictcp_bisect_ext(float I2, float ct, float cp, vec2 ex, bool above, float gain, vec3 chan_floor, bool peak_cap, float peak_nits)
+{
+    vec3 outn = dv_from_ictcp(above ? vec3(I2, ct * gain + ex.x, cp * gain + ex.y) : vec3(I2, ct * gain, cp * gain));
+    if (dv_out_of_gamut_ext(outn, chan_floor, peak_cap, peak_nits)) {
+        float lo = 0.0;
+        float hi = gain;
+        vec3 best = dv_from_ictcp(above ? vec3(I2, ex.x, ex.y) : vec3(I2, 0.0, 0.0));
+        for (int iter = 0; iter < 10; iter++) {
+            float mid = 0.5 * (lo + hi);
+            vec3 cand = dv_from_ictcp(above ? vec3(I2, ct * mid + ex.x, cp * mid + ex.y) : vec3(I2, ct * mid, cp * mid));
+            if (!dv_out_of_gamut_ext(cand, chan_floor, peak_cap, peak_nits)) {
+                lo = mid;
+                best = cand;
+            } else {
+                hi = mid;
+            }
+        }
+        outn = best;
+    }
+    return outn;
+}
+
 vec4 dv_hook_ictcp(vec4 color)
 {
     vec3 L = vec3(to_nits(color.r), to_nits(color.g), to_nits(color.b));
@@ -912,28 +956,31 @@ vec4 dv_hook_ictcp(vec4 color)
         vec3 floor_nits = min(pos_rgb, vec3(0.0)) * lum_scale;
         vec3 chan_floor = floor_nits + vec3(tolerance);
         float peak_nits_ext = max(dv_peak_nits, 1e-6);
-        bool peak_cap_ext = !(t > 1.0) && pos_rgb.r <= peak_nits_ext && pos_rgb.g <= peak_nits_ext && pos_rgb.b <= peak_nits_ext;
-        if (dv_out_of_gamut_ext(outn, chan_floor, peak_cap_ext, peak_nits_ext)) {
-            float lo = 0.0;
-            float hi = gain;
-            vec3 best = dv_from_ictcp(t > 1.0 ? vec3(I2, ex.x, ex.y) : vec3(I2, 0.0, 0.0));
-            for (int iter = 0; iter < 10; iter++) {
-                float mid = 0.5 * (lo + hi);
-                vec3 cand = dv_from_ictcp(t > 1.0 ? vec3(I2, ct * mid + ex.x, cp * mid + ex.y) : vec3(I2, ct * mid, cp * mid));
-                if (!dv_out_of_gamut_ext(cand, chan_floor, peak_cap_ext, peak_nits_ext)) {
-                    lo = mid;
-                    best = cand;
-                } else {
-                    hi = mid;
-                }
-            }
-            outn = best;
+        // F57: smoothly fade peak-channel guard out over existing DV_OFFSET_FADE_PQ above peak_nits
+        // so pixels crossing the display peak have zero hard step (mirrors DvDolbyStyle::ApplyPixelIctcp).
+        float peak_fade_ext = 1.0;
+        if (!(t > 1.0)) {
+            float max_pos_ext = max(max(pos_rgb.r, pos_rgb.g), pos_rgb.b);
+            float t_max_ext = pq_from_nits(max_pos_ext > 0.0 ? max_pos_ext : 0.0) / peak_pq;
+            float fade_w_ext = max(DV_OFFSET_FADE_PQ / peak_pq, 1e-6);
+            peak_fade_ext = clamp((t_max_ext - 1.0) / fade_w_ext, 0.0, 1.0);
+        }
+        vec3 base_out;
+        if (peak_fade_ext <= 0.0) {
+            vec3 out_g = dv_ictcp_bisect_ext(I2, ct, cp, ex, t > 1.0, gain, chan_floor, true, peak_nits_ext);
+            base_out = min(max(out_g, floor_nits), vec3(peak_nits_ext));
+        } else if (peak_fade_ext >= 1.0) {
+            vec3 out_u = dv_ictcp_bisect_ext(I2, ct, cp, ex, t > 1.0, gain, chan_floor, false, peak_nits_ext);
+            base_out = max(out_u, floor_nits);
+        } else {
+            vec3 out_g = dv_ictcp_bisect_ext(I2, ct, cp, ex, t > 1.0, gain, chan_floor, true, peak_nits_ext);
+            vec3 out_u = dv_ictcp_bisect_ext(I2, ct, cp, ex, t > 1.0, gain, chan_floor, false, peak_nits_ext);
+            vec3 base_g = min(max(out_g, floor_nits), vec3(peak_nits_ext));
+            vec3 base_u = max(out_u, floor_nits);
+            base_out = mix(base_g, base_u, peak_fade_ext);
         }
         vec3 carry_rgb = dv_mul_rows(ir0, ir1, ir2, lms_carry) * 10000.0;
         float carry_scale = (I2 < ictcp.x && i1_nits > 1e-6) ? (i2_nits / i1_nits) : 1.0;
-        vec3 base_out = max(outn, floor_nits);
-        if (peak_cap_ext)
-            base_out = min(base_out, vec3(peak_nits_ext));
         vec3 final_nits = base_out + carry_rgb * carry_scale;
         color.rgb = vec3(from_nits(final_nits.r), from_nits(final_nits.g), from_nits(final_nits.b));
         return dv_sanitize_rgba(color);
@@ -1020,31 +1067,32 @@ vec4 dv_hook_ictcp(vec4 color)
         cp = ct_in * sin(delta_rad) + cp_in * cos(delta_rad);
     }
     float k = gain;
-    vec3 outn = dv_from_ictcp(t > 1.0 ? vec3(I2, ct * k + ex.x, cp * k + ex.y) : vec3(I2, ct * k, cp * k));
     float tolerance = -1e-4 * (pos.r + pos.g + pos.b);   // DvDolbyStyle::kBelowTolerance
     float peak_nits_ic = max(dv_peak_nits, 1e-6);
-    bool peak_cap_ic = !(t > 1.0) && pos.r <= peak_nits_ic && pos.g <= peak_nits_ic && pos.b <= peak_nits_ic;
     // GEM-W1B V1 colour-dv-hdr MUST-1 / MUST-2 + F57: bisection on k in [0, gain] (10 steps) keeping the last in-gamut
     // result, the grey the floor; non-finite or > peak_nits (when in-range) counts as out of gamut.
-    if (dv_out_of_gamut(outn, tolerance, peak_cap_ic, peak_nits_ic)) {
-        float lo = 0.0;
-        float hi = k;
-        vec3 best = dv_from_ictcp(t > 1.0 ? vec3(I2, ex.x, ex.y) : vec3(I2, 0.0, 0.0));
-        for (int iter = 0; iter < 10; iter++) {
-            float mid = 0.5 * (lo + hi);
-            vec3 cand = dv_from_ictcp(t > 1.0 ? vec3(I2, ct * mid + ex.x, cp * mid + ex.y) : vec3(I2, ct * mid, cp * mid));
-            if (!dv_out_of_gamut(cand, tolerance, peak_cap_ic, peak_nits_ic)) {
-                lo = mid;
-                best = cand;
-            } else {
-                hi = mid;
-            }
-        }
-        outn = best;
+    // Smoothly fade the peak-channel guard out over existing DV_OFFSET_FADE_PQ above peak_nits so 599..601 nits has zero hard step.
+    float peak_fade_ic = 1.0;
+    if (!(t > 1.0)) {
+        float max_pos_ic = max(max(pos.r, pos.g), pos.b);
+        float t_max_ic = pq_from_nits(max_pos_ic > 0.0 ? max_pos_ic : 0.0) / peak_pq;
+        float fade_w_ic = max(DV_OFFSET_FADE_PQ / peak_pq, 1e-6);
+        peak_fade_ic = clamp((t_max_ic - 1.0) / fade_w_ic, 0.0, 1.0);
     }
-    outn = max(outn, vec3(0.0)) + carry;
-    if (peak_cap_ic)
-        outn = min(outn, vec3(peak_nits_ic));
+    vec3 outn;
+    if (peak_fade_ic <= 0.0) {
+        vec3 out_g = dv_ictcp_bisect(I2, ct, cp, ex, t > 1.0, k, tolerance, true, peak_nits_ic);
+        outn = min(max(out_g, vec3(0.0)) + carry, vec3(peak_nits_ic));
+    } else if (peak_fade_ic >= 1.0) {
+        vec3 out_u = dv_ictcp_bisect(I2, ct, cp, ex, t > 1.0, k, tolerance, false, peak_nits_ic);
+        outn = max(out_u, vec3(0.0)) + carry;
+    } else {
+        vec3 out_g = dv_ictcp_bisect(I2, ct, cp, ex, t > 1.0, k, tolerance, true, peak_nits_ic);
+        vec3 out_u = dv_ictcp_bisect(I2, ct, cp, ex, t > 1.0, k, tolerance, false, peak_nits_ic);
+        vec3 outn_g = min(max(out_g, vec3(0.0)) + carry, vec3(peak_nits_ic));
+        vec3 outn_u = max(out_u, vec3(0.0)) + carry;
+        outn = mix(outn_g, outn_u, peak_fade_ic);
+    }
     color.rgb = vec3(from_nits(outn.r), from_nits(outn.g), from_nits(outn.b));
     return dv_sanitize_rgba(color);
 }

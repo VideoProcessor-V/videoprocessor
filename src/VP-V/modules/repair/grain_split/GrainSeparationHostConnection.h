@@ -542,6 +542,26 @@ namespace Vpv
 				const int p10B = GrainSplit::Gpu::BlockFor(p10Scale);
 				const int safeSrcBits = (srcBits >= 1 && srcBits <= 16) ? srcBits : 10;
 				const bool hasKeptD = memo->HasOwnerFill(VpSkeleton::kP10dSingleSplitD, VpSkeleton::AcquireForm::Gpu);
+				if (!hasKeptD)
+				{
+					// Must-Fix #10 (S2): refuse the old P13+P10 neighbour re-split path visibly
+					// instead of splitting up to 12 neighbours again each frame.
+					const std::string refusal = "kept single-frame D owner unavailable (refusing neighbour re-split)";
+					{
+						std::lock_guard<std::mutex> guard(statusMutex_);
+						lastRefusalReason_ = refusal;
+					}
+					GrainLevel::NeighbourMissCounts refusedMisses;
+					refusedMisses.pictureNotKept = wantBack + wantAhead;
+					if (outMisses) *outMisses = refusedMisses;
+					lastComposingMs_.store(0.0, std::memory_order_release);
+					lastNeighbourSplitMs_.store(0.0, std::memory_order_release);
+					return;
+				}
+				{
+					std::lock_guard<std::mutex> guard(statusMutex_);
+					lastRefusalReason_.clear();
+				}
 
 				double totalComposingMs = 0.0;
 				double totalSplitMs = 0.0;
@@ -610,7 +630,8 @@ namespace Vpv
 							return true;
 						}
 						if (dRes.cause == VpSkeleton::AcquireCause::OverBudget
-							|| dRes.cause == VpSkeleton::AcquireCause::NoLedgerGrant)
+							|| dRes.cause == VpSkeleton::AcquireCause::NoLedgerGrant
+							|| dRes.cause == VpSkeleton::AcquireCause::NotPlannedAhead)
 						{
 							++misses.memory;
 							return false;
@@ -619,122 +640,9 @@ namespace Vpv
 						return false;
 					}
 
-					// 3. Fallback when kP10dSingleSplitD is not registered (e.g. legacy unit test):
-					// acquire neighbour source luma plane from P13 and single-frame P10 split (kSplitLawSingle).
-					pl_tex nbLuma = nullptr;
-					const Vpv::Capture::SourcePlaneSet* nbFacts = nullptr;
-					std::shared_ptr<const void> lumaPin;
-					const VpSkeleton::AcquireResult p13Res = memo->Acquire(
-						VpSkeleton::kP13SourceRing, nbSeq, VpSkeleton::AcquireForm::Gpu);
-					if (p13Res.Ok() && p13Res.gpu.resource != nullptr)
-					{
-						nbFacts = Vpv::Capture::SourcePlanes::FactsOf(p13Res);
-						nbLuma = static_cast<pl_tex>(p13Res.gpu.resource);
-						lumaPin = p13Res.pin;
-					}
-					else if (host != nullptr)
-					{
-						const std::shared_ptr<const Vpv::Capture::SourcePlaneSet> sp =
-							Vpv::Capture::SourcePlanes::Find(host, nbSeq);
-						if (sp && sp->tex[0] != nullptr)
-						{
-							nbFacts = sp.get();
-							nbLuma = sp->tex[0];
-							lumaPin = sp;
-						}
-					}
-					if (nbLuma == nullptr || nbFacts == nullptr || nbFacts->rgb
-						|| nbLuma->params.w != srcW || nbLuma->params.h != srcH
-						|| nbLuma->params.format == nullptr)
-					{
-						if (p13Res.cause == VpSkeleton::AcquireCause::OverBudget
-							|| p13Res.cause == VpSkeleton::AcquireCause::NoLedgerGrant)
-							++misses.memory;
-						else
-							++misses.pictureNotKept;
-						return false;
-					}
-
-					// Acquire neighbour single-frame P10 split (kSplitLawSingle: never self-feed Multi!).
-					const int nbDepth = GrainSplit::LevelGpu::ColorDepthOf(nbFacts->repr.bits, nbLuma->params.format);
-					const uint8_t nbRange = GrainSplit::Gpu::RangeStampOf(nbFacts->repr.levels, nbFacts->fullRange);
-					if (nbRange == VpSkeleton::kRangeUnstamped)
-					{
-						++misses.filtered;
-						return false;
-					}
-					const GrainSplit::Gpu::ActiveRect nbRect = GrainSplit::Gpu::ActiveRectFromCrop(
-						nbFacts->crop.x0, nbFacts->crop.y0, nbFacts->crop.x1, nbFacts->crop.y1, srcW, srcH);
-					const auto spT0 = std::chrono::steady_clock::now();
-					const VpSkeleton::VariantKey nbP10Key = GrainSplit::Gpu::VariantFor(
-						srcW, srcH, p10Scale, nbDepth, nbRect, uint8_t(0), nbRange,
-						VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
-					const VpSkeleton::AcquireResult nbP10Res = memo->Acquire(
-						VpSkeleton::kP10GrainSplit, nbSeq, VpSkeleton::AcquireForm::Gpu, nbP10Key);
-					if (nbP10Res.status == VpSkeleton::AcquireStatus::FilledAtRead)
-					{
-						totalSplitMs += std::chrono::duration<double, std::milli>(
-							std::chrono::steady_clock::now() - spT0).count();
-					}
-					const GrainSplit::Gpu::Frame* nbGs = GrainSplit::Gpu::FrameOf(nbP10Res);
-					if (!nbP10Res.Ok() || nbGs == nullptr || nbGs->splitLaw != VpSkeleton::kSplitLawSingle)
-					{
-						if (nbP10Res.cause == VpSkeleton::AcquireCause::OverBudget
-							|| nbP10Res.cause == VpSkeleton::AcquireCause::NoLedgerGrant)
-							++misses.memory;
-						else
-							++misses.pictureNotKept;
-						return false;
-					}
-
-					const double nbCu = VpvGpu::CodeUnit(nbLuma, nbFacts->repr.bits, nbDepth);
-					float nbNScale = 1.0f;
-					bool nbFits = (GrainSplit::Gpu::CheckFit(nbGs, srcW, srcH, p10B, p10Scale, nbCu, 0, nbSeq, nbRect)
-						== GrainSplit::Gpu::FitResult::Fits);
-					const bool nbCropped = !GrainSplit::Gpu::IsFull(nbRect, srcW, srcH);
-					if (!nbFits && nbP10Res.source == VpSkeleton::AcquireSource::LaneSlot
-						&& (nbDepth == 8 || nbDepth == 12 || nbDepth == 16) && !nbFacts->fullRange && !nbCropped
-						&& nbLuma->params.format->type == PL_FMT_UNORM && nbLuma->params.format->num_components == 1)
-					{
-						const int compDepth = nbLuma->params.format->component_depth[0];
-						const int sampleDepth = nbFacts->repr.bits.sample_depth > 0 ? nbFacts->repr.bits.sample_depth : compDepth;
-						const int bitShift = nbFacts->repr.bits.bit_shift;
-						const double q6Cu = 64.0 / 65535.0;
-						if (GrainSplit::LevelGpu::MatchesQ6TapLaw(nbDepth, compDepth, sampleDepth, bitShift, nbCu)
-							&& GrainSplit::Gpu::CheckFit(nbGs, srcW, srcH, p10B, p10Scale, q6Cu, 0, nbSeq, nbRect)
-								== GrainSplit::Gpu::FitResult::Fits)
-						{
-							const double ds = GrainSplit::DepthScale(nbDepth);
-							nbNScale = static_cast<float>(ds * ds);
-							nbFits = true;
-						}
-					}
-					if (!nbFits)
-					{
-						++misses.filtered;
-						return false;
-					}
-
-					GrainSplit::LevelGpu::TemporalNeighbourInput nb;
-					nb.lumaTex = nbLuma;
-					nb.split = nbGs;
-					nb.lumaComponent = 0;
-					nb.lumaCodeUnit = nbCu;
-					nb.nScale = nbNScale;
-					nb.flow.ownedPlane = composedPlane;
-					nb.flow.flowStepPx = composedPlane->step;
-					nb.flow.bilinear = true;
-					nb.epoch = motionEpoch;
-					nb.offset = (dir == VpComposed::Dir::Back) ? -k : k;
-					nb.repeatFact = GrainLevel::RepeatFact::Unknown;
-					nb.activeX0 = nbRect.x0;
-					nb.activeY0 = nbRect.y0;
-					nb.activeX1 = nbRect.x1;
-					nb.activeY1 = nbRect.y1;
-					nb.lumaPin = std::move(lumaPin);
-					nb.splitPin = nbP10Res.pin;
-					outNeighbours.push_back(std::move(nb));
-					return true;
+					// Must-Fix #10 (S2): hasKeptD is guaranteed true above; never fall back to re-splitting neighbours.
+					++misses.pictureNotKept;
+					return false;
 				};
 
 				for (int k = 1; k <= wantBack; ++k)
@@ -864,7 +772,6 @@ namespace Vpv
 				offer.composingMs = composingMs;
 				offer.neighbourSplitMs = neighbourSplitMs;
 				offer.isPreOffer = isPreOffer;
-				offer.isPreOffer = isPreOffer;
 				if (prevBackwardFlowTex != nullptr)
 				{
 					offer.prevFlow.flowTex = prevBackwardFlowTex;
@@ -965,9 +872,25 @@ namespace Vpv
 					ReleaseFallbacks(syncFallback);
 					return;
 				}
+				std::string refusal;
+				{
+					std::lock_guard<std::mutex> guard(statusMutex_);
+					refusal = lastRefusalReason_;
+				}
 				GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule();
 				if (!gm)
+				{
+					if (syncFallback)
+					{
+						if (!refusal.empty())
+							syncFallback(FallbackCatalog::Engaged("grain_separation_d_owner", refusal));
+						else
+							syncFallback(FallbackCatalog::Released("grain_separation_d_owner"));
+					}
+					std::lock_guard<std::mutex> guard(statusMutex_);
+					status_ = refusal;
 					return;
+				}
 				std::string notice;
 				if (gm->TakeFillOffNotice(&notice, host) && !notice.empty())
 				{
@@ -985,6 +908,10 @@ namespace Vpv
 						syncFallback(FallbackCatalog::Engaged(GrainSplit::LevelGpu::kTemporalErrorId, err));
 					else
 						syncFallback(FallbackCatalog::Released(GrainSplit::LevelGpu::kTemporalErrorId));
+					if (!refusal.empty())
+						syncFallback(FallbackCatalog::Engaged("grain_separation_d_owner", refusal));
+					else
+						syncFallback(FallbackCatalog::Released("grain_separation_d_owner"));
 				}
 				std::string line = gm->TierStatusLine(host);
 				const std::string repeatLine = gm->RepeatStatusLine(host);
@@ -992,6 +919,11 @@ namespace Vpv
 				{
 					if (!line.empty()) line += "; ";
 					line += repeatLine;
+				}
+				if (!refusal.empty())
+				{
+					if (!line.empty()) line += "; ";
+					line += refusal;
 				}
 				std::lock_guard<std::mutex> guard(statusMutex_);
 				status_ = std::move(line);
@@ -1024,10 +956,12 @@ namespace Vpv
 					syncFallback(FallbackCatalog::Released(GrainLevel::kQueueClampFallbackId));
 					syncFallback(FallbackCatalog::Released(GrainLevel::kRepeatGateOffFallbackId));
 					syncFallback(FallbackCatalog::Released(GrainSplit::LevelGpu::kTemporalErrorId));
+					syncFallback(FallbackCatalog::Released("grain_separation_d_owner"));
 				}
 				std::lock_guard<std::mutex> guard(statusMutex_);
 				status_.clear();
 				lastNotice_.clear();
+				lastRefusalReason_.clear();
 			}
 
 			std::atomic<GrainLevel::GrainSeparationMode> mode_{ GrainLevel::GrainSeparationMode::Off };
@@ -1044,6 +978,7 @@ namespace Vpv
 			mutable std::mutex statusMutex_;
 			std::string status_;
 			std::string lastNotice_;
+			std::string lastRefusalReason_;
 		};
 	}
 }

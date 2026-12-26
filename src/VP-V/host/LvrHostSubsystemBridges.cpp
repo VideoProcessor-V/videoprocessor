@@ -30,6 +30,7 @@
 #include <VP-V/core/Ramp.h>
 #include <VP-V/host/VpvPreparedAnalysisOwner.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
+#include <VP-V/modules/drive/led_compensation/NeutralIdleRepaint.h>
 
 #include <cctype>
 #include <cmath>
@@ -1652,6 +1653,7 @@ pl_hook_res VpvHostAccess::ImplState::CapturePreCompPictureHook(void* priv, cons
 		self->lastPreCompPictureTex = nullptr;
 		self->lastPreCompPictureGpu = params->gpu;
 		self->lastPreCompPictureValid = false;
+		self->lastPreCompTargetValid = false;
 	}
 	pl_tex_params dstParams{};
 	dstParams.w = src->params.w;
@@ -1697,39 +1699,33 @@ bool VpvHostAccess::ImplState::PresentNeutralIdleFrame()
 	if (!led || !led->IdleRestoreAwaitingNeutralRedraw())
 		return false;
 	// F131: non-video redraw does not reset the idle timer; show a neutral frame (gain = 1.0) BEFORE raising projector light.
+	// Host menu redraw is not connected (only idle-restore neutral repaint calls BeginNonVideoRedraw here).
 	(void)led->BeginNonVideoRedraw();
 	bool presented = false;
 	auto paintNeutralTarget = [this](pl_gpu gpu, pl_tex dstTex, pl_frame& target) -> bool
 	{
-		if (lastPreCompPictureValid && lastPreCompPictureTex &&
-			lastPreCompPictureGpu == gpu &&
-			lastPreCompPictureTex->params.blit_src &&
-			dstTex && dstTex->params.blit_dst &&
-			lastPreCompPictureTex->params.format && dstTex->params.format &&
-			(lastPreCompPictureTex->params.format->caps & PL_FMT_CAP_BLITTABLE) &&
-			(dstTex->params.format->caps & PL_FMT_CAP_BLITTABLE))
+		const LedDrive::NeutralIdleRepaintResult r = LedDrive::PaintNeutralIdleTarget(
+			gpu,
+			lastPreCompPictureTex,
+			lastPreCompPictureValid,
+			lastPreCompPictureGpu,
+			lastPreCompTargetCrop,
+			lastPreCompTargetRepr,
+			lastPreCompTargetValid,
+			dstTex,
+			target);
+		if (!r.paintedPicture)
 		{
-			pl_tex_blit_params blit{};
-			blit.src = lastPreCompPictureTex;
-			blit.dst = dstTex;
-			blit.src_rc = { 0, 0, 0, lastPreCompPictureTex->params.w, lastPreCompPictureTex->params.h, 1 };
-			blit.dst_rc = { 0, 0, 0, dstTex->params.w, dstTex->params.h, 1 };
-			const bool sameSize = (lastPreCompPictureTex->params.w == dstTex->params.w) &&
-				(lastPreCompPictureTex->params.h == dstTex->params.h);
-			blit.sample_mode = (!sameSize && (lastPreCompPictureTex->params.format->caps & PL_FMT_CAP_LINEAR))
-				? PL_TEX_SAMPLE_LINEAR
-				: PL_TEX_SAMPLE_NEAREST;
-			pl_tex_blit(gpu, &blit);
-			return true;
+			// VPV-FALLBACK none: idle-restore neutral repaint clears to black when cached pre-comp picture cannot be blitted (visible DebugLog; see line 1646)
+			DebugLog::Log("Dynamic Drive: idle restore neutral repaint painted neutral black (%s; valid=%d, tex=%p, gpuMatch=%d, targetValid=%d, dstRender=%d)",
+				r.fallbackReason.c_str(),
+				lastPreCompPictureValid ? 1 : 0,
+				static_cast<const void*>(lastPreCompPictureTex),
+				(lastPreCompPictureGpu == gpu) ? 1 : 0,
+				lastPreCompTargetValid ? 1 : 0,
+				(dstTex && dstTex->params.renderable) ? 1 : 0);
 		}
-		const float black[3] = { 0.0f, 0.0f, 0.0f };
-		DebugLog::Log("Dynamic Drive: idle restore neutral repaint fell back to black (valid=%d, tex=%p, gpuMatch=%d, dstBlit=%d)",
-			lastPreCompPictureValid ? 1 : 0,
-			static_cast<const void*>(lastPreCompPictureTex),
-			(lastPreCompPictureGpu == gpu) ? 1 : 0,
-			(dstTex && dstTex->params.blit_dst) ? 1 : 0);
-		pl_frame_clear(gpu, &target, black);
-		return true;
+		return r.clearedBlack;
 	};
 	if (!outputResourcesRetired && d3d11 && d3d11->gpu)
 	{

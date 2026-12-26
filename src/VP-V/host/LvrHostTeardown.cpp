@@ -356,6 +356,9 @@ namespace VpvHostTeardown
 				s->lastPreCompPictureTex = nullptr;
 				s->lastPreCompPictureGpu = nullptr;
 				s->lastPreCompPictureValid = false;
+				s->lastPreCompTargetCrop = {};
+				s->lastPreCompTargetRepr = {};
+				s->lastPreCompTargetValid = false;
 			}
 			s->dejudderExtras.dejudderOutput.Release();
 			s->dejudderExtras.dejudderOutputSwapchain = nullptr;

@@ -213,6 +213,8 @@ namespace SourceIdentity
 			bool enabled = false;
 			uint64_t totalCapBytes = 256ULL * 1024ULL * 1024ULL;
 			uint64_t maxBundleBytes = 16ULL * 1024ULL * 1024ULL;
+			// Hard file-count cap so repeated small diagnostic summaries can never fill a folder with millions of files.
+			size_t maxFiles = 256u;
 			std::string localDir;
 			std::function<void(const std::string&)> logSink;
 		};
@@ -247,9 +249,24 @@ namespace SourceIdentity
 			uint64_t TotalBytes() const { return totalBytes_; }
 			uint64_t EvictedCount() const { return evictedCount_; }
 			uint64_t SavedCount() const { return savedCount_; }
+			size_t TrackedFileCount() const { return entries_.size(); }
 			const std::string& LastSavedPath() const { return lastSavedPath_; }
 			const std::string& LastLogLine() const { return lastLogLine_; }
 			const std::string& LastError() const { return lastError_; }
+
+			static bool IsOwnedBundleName(const std::string& name)
+			{
+				return IsSafeFileName(name) &&
+					name.size() > 8u && // "sid_" (4) + at least 1 char + ".txt" (4)
+					name.compare(0u, 4u, "sid_") == 0 &&
+					EndsWith(name, ".txt");
+			}
+
+			static std::string BaseName(const std::string& path)
+			{
+				const size_t pos = path.find_last_of("\\/");
+				return (pos == std::string::npos) ? path : path.substr(pos + 1u);
+			}
 
 			// Writes a real bundle file of `bytes` bytes strictly under localDir on this computer (never uploaded).
 			// Rejects UNC/network paths (including mixed slashes) and filename traversal; writes to a temp file before
@@ -270,9 +287,9 @@ namespace SourceIdentity
 					lastError_ = "UNC/network localDir rejected";
 					return false;
 				}
-				if (!IsSafeFileName(fileName))
+				if (!IsOwnedBundleName(fileName))
 				{
-					lastError_ = "unsafe bundle filename rejected";
+					lastError_ = "bundle filename must match sid_*.txt without path traversal";
 					return false;
 				}
 				if (bytes == 0)
@@ -290,11 +307,16 @@ namespace SourceIdentity
 					lastError_ = "bundle exceeds totalCapBytes";
 					return false;
 				}
+				if (s_.maxFiles == 0u)
+				{
+					lastError_ = "maxFiles limit is zero";
+					return false;
+				}
 
 				const std::string cleanDir = NormalizeDir(s_.localDir);
 				if (!EnsureLocalDir(cleanDir))
 				{
-					lastError_ = "failed to create localDir: " + cleanDir;
+					lastError_ = "failed to create local diagnostic directory";
 					return false;
 				}
 				SeedFromDiskIfNeeded(cleanDir);
@@ -308,29 +330,32 @@ namespace SourceIdentity
 				if (!WriteBundleFile(tempPath, reason, payload, bytes))
 				{
 					std::remove(tempPath.c_str());
-					lastError_ = "failed to write staged bundle file: " + tempPath;
+					lastError_ = "failed to write staged diagnostic file: " + fileName;
 					return false;
 				}
 
-				// Compute projected total accounting for any existing entry at the exact same destination path.
+				// Compute projected total and file count accounting for any existing entry at the exact same destination path.
 				uint64_t existingSameBytes = 0;
+				bool willAddNewEntry = true;
 				for (size_t i = 0; i < entries_.size(); ++i)
 				{
 					if (entries_[i].path == fullPath)
 					{
 						existingSameBytes = entries_[i].bytes;
+						willAddNewEntry = false;
 						break;
 					}
 				}
 				uint64_t projectedTotal = (totalBytes_ >= existingSameBytes ? totalBytes_ - existingSameBytes : 0ULL) + bytes;
+				size_t projectedCount = entries_.size() + (willAddNewEntry ? 1u : 0u);
 
-				// Evict oldest bundles (excluding fullPath itself if overwriting) and verify std::remove().
-				while (projectedTotal > s_.totalCapBytes)
+				// Evict oldest owned sid_*.txt bundles (excluding fullPath itself if overwriting) when byte or file cap is exceeded.
+				while (projectedTotal > s_.totalCapBytes || projectedCount > s_.maxFiles)
 				{
 					size_t victimIdx = entries_.size();
 					for (size_t i = 0; i < entries_.size(); ++i)
 					{
-						if (entries_[i].path != fullPath)
+						if (entries_[i].path != fullPath && IsOwnedBundleName(BaseName(entries_[i].path)))
 						{
 							victimIdx = i;
 							break;
@@ -339,16 +364,19 @@ namespace SourceIdentity
 					if (victimIdx == entries_.size())
 						break;
 					const std::string victimPath = entries_[victimIdx].path;
+					const std::string victimName = BaseName(victimPath);
 					const uint64_t victimBytes = entries_[victimIdx].bytes;
 					if (std::remove(victimPath.c_str()) != 0 && errno != ENOENT)
 					{
 						// Keep victim accounted in entries_ / totalBytes_ and abort cleanly without losing data.
 						std::remove(tempPath.c_str());
-						lastError_ = "failed to evict oldest bundle from disk: " + victimPath;
+						lastError_ = "failed to evict oldest diagnostic file: " + victimName;
 						return false;
 					}
 					totalBytes_ = totalBytes_ >= victimBytes ? (totalBytes_ - victimBytes) : 0ULL;
 					projectedTotal = projectedTotal >= victimBytes ? (projectedTotal - victimBytes) : 0ULL;
+					if (projectedCount > 0u)
+						--projectedCount;
 					entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(victimIdx));
 					++evictedCount_;
 				}
@@ -370,7 +398,7 @@ namespace SourceIdentity
 					if (std::remove(fullPath.c_str()) != 0 && errno != ENOENT)
 					{
 						std::remove(tempPath.c_str());
-						lastError_ = "failed to replace existing bundle: " + fullPath;
+						lastError_ = "failed to replace existing diagnostic file: " + fileName;
 						return false;
 					}
 					totalBytes_ = totalBytes_ >= entries_[sameIdx].bytes ? (totalBytes_ - entries_[sameIdx].bytes) : 0ULL;
@@ -382,7 +410,7 @@ namespace SourceIdentity
 					if (std::remove(fullPath.c_str()) != 0 && errno != ENOENT)
 					{
 						std::remove(tempPath.c_str());
-						lastError_ = "failed to clear destination bundle path: " + fullPath;
+						lastError_ = "failed to clear destination diagnostic file: " + fileName;
 						return false;
 					}
 				}
@@ -390,7 +418,7 @@ namespace SourceIdentity
 				if (std::rename(tempPath.c_str(), fullPath.c_str()) != 0)
 				{
 					std::remove(tempPath.c_str());
-					lastError_ = "failed to commit staged bundle file: " + fullPath;
+					lastError_ = "failed to commit staged diagnostic file: " + fileName;
 					return false;
 				}
 
@@ -402,7 +430,8 @@ namespace SourceIdentity
 				totalBytes_ += bytes;
 				++savedCount_;
 				lastSavedPath_ = fullPath;
-				lastLogLine_ = "source_id_save_suspicious_clips: saved " + fullPath + " (" + std::to_string(bytes) +
+				// Log basename only so user directories / Windows usernames never leak into logs.
+				lastLogLine_ = "source_id_save_suspicious_clips: saved " + fileName + " (" + std::to_string(bytes) +
 					" bytes, reason: " + reason + ")";
 				if (s_.logSink)
 					s_.logSink(lastLogLine_);
@@ -461,7 +490,7 @@ namespace SourceIdentity
 				const char last = cleanDir[cleanDir.size() - 1];
 				const std::string sep = (last == '\\' || last == '/') ? "" : "\\";
 #ifdef _WIN32
-				const std::string pattern = cleanDir + sep + "*";
+				const std::string pattern = cleanDir + sep + "sid_*.txt";
 				struct __finddata64_t fd;
 				const intptr_t h = _findfirst64(pattern.c_str(), &fd);
 				if (h != -1)
@@ -471,7 +500,7 @@ namespace SourceIdentity
 						if ((fd.attrib & _A_SUBDIR) != 0)
 							continue;
 						const std::string nm(fd.name);
-						if (nm == "." || nm == ".." || EndsWith(nm, ".sidtmp"))
+						if (!IsOwnedBundleName(nm) || EndsWith(nm, ".sidtmp"))
 							continue;
 						DiskItem item;
 						item.name = nm;
@@ -490,7 +519,7 @@ namespace SourceIdentity
 					while ((ent = readdir(d)) != nullptr)
 					{
 						const std::string nm(ent->d_name);
-						if (nm == "." || nm == ".." || EndsWith(nm, ".sidtmp"))
+						if (!IsOwnedBundleName(nm) || EndsWith(nm, ".sidtmp"))
 							continue;
 						const std::string full = cleanDir + sep + nm;
 						struct stat st;

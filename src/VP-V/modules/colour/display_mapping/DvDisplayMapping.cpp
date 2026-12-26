@@ -1199,47 +1199,87 @@ namespace DvDolbyStyle
 				floorNits[c] = (posRgb[c] < 0.0 ? posRgb[c] : 0.0) * lumScale;
 				chanFloor[c] = floorNits[c] + tolerance;
 			}
-			const bool peakCapExt = peakChannelGuard && !above &&
-				(posRgb[0] <= safePeak && posRgb[1] <= safePeak && posRgb[2] <= safePeak);
-			auto outOfGamutExt = [&](const double o[3])
+			// F57: smoothly fade peak-channel guard out over existing kOffsetFadePq above safePeak
+			// so pixels crossing the display peak have zero hard step (mirrored in DV trims.glsl).
+			double peakFadeExt = 1.0;
+			if (peakChannelGuard && !above)
 			{
-				for (int c = 0; c < 3; ++c)
+				const double maxPos = (std::max)((std::max)(posRgb[0], posRgb[1]), posRgb[2]);
+				const double tMax = DolbyVisionTrims::PqFromNits(maxPos > 0.0 ? maxPos : 0.0) / peakPq;
+				const double fadeW = (DolbyVisionTrims::kOffsetFadePq / peakPq) > 1e-6 ? (DolbyVisionTrims::kOffsetFadePq / peakPq) : 1e-6;
+				peakFadeExt = (tMax - 1.0) / fadeW;
+				if (peakFadeExt < 0.0) peakFadeExt = 0.0;
+				if (peakFadeExt > 1.0) peakFadeExt = 1.0;
+			}
+			auto bisectExt = [&](bool applyPeakCap, double dst[3])
+			{
+				auto outOfGamutExt = [&](const double o[3])
 				{
-					if (!std::isfinite(o[c]) || !(o[c] >= chanFloor[c]) || (peakCapExt && !(o[c] <= safePeak)))
-						return true;
-				}
-				return false;
-			};
-			double out[3];
-			{
+					for (int c = 0; c < 3; ++c)
+					{
+						if (!std::isfinite(o[c]) || !(o[c] >= chanFloor[c]) || (applyPeakCap && !(o[c] <= safePeak)))
+							return true;
+					}
+					return false;
+				};
 				double v[3];
 				chromaAt(gain, v);
-				FromIctcp(v, is.fromLms, out);
-			}
-			if (outOfGamutExt(out))
-			{
-				double lo = 0.0, hi = gain, best[3], cand[3];
+				FromIctcp(v, is.fromLms, dst);
+				if (outOfGamutExt(dst))
 				{
-					double g[3] = { I2, 0.0, 0.0 };
-					if (above)
-						chromaAt(0.0, g);
-					FromIctcp(g, is.fromLms, best);
-				}
-				for (int iter = 0; iter < 10; ++iter)
-				{
-					const double mid = 0.5 * (lo + hi);
-					double v[3];
-					chromaAt(mid, v);
-					FromIctcp(v, is.fromLms, cand);
-					if (!outOfGamutExt(cand))
+					double lo = 0.0, hi = gain, best[3], cand[3];
 					{
-						lo = mid;
-						for (int c = 0; c < 3; ++c) best[c] = cand[c];
+						double g[3] = { I2, 0.0, 0.0 };
+						if (above)
+							chromaAt(0.0, g);
+						FromIctcp(g, is.fromLms, best);
 					}
-					else
-						hi = mid;
+					for (int iter = 0; iter < 10; ++iter)
+					{
+						const double mid = 0.5 * (lo + hi);
+						chromaAt(mid, v);
+						FromIctcp(v, is.fromLms, cand);
+						if (!outOfGamutExt(cand))
+						{
+							lo = mid;
+							for (int c = 0; c < 3; ++c) best[c] = cand[c];
+						}
+						else
+							hi = mid;
+					}
+					for (int c = 0; c < 3; ++c) dst[c] = best[c];
 				}
-				for (int c = 0; c < 3; ++c) out[c] = best[c];
+			};
+			double baseOutArr[3];
+			if (peakFadeExt <= 0.0)
+			{
+				double outG[3];
+				bisectExt(true, outG);
+				for (int c = 0; c < 3; ++c)
+				{
+					double b = outG[c] > floorNits[c] ? outG[c] : floorNits[c];
+					baseOutArr[c] = b > safePeak ? safePeak : b;
+				}
+			}
+			else if (peakFadeExt >= 1.0)
+			{
+				double outU[3];
+				bisectExt(false, outU);
+				for (int c = 0; c < 3; ++c)
+					baseOutArr[c] = outU[c] > floorNits[c] ? outU[c] : floorNits[c];
+			}
+			else
+			{
+				double outG[3], outU[3];
+				bisectExt(true, outG);
+				bisectExt(false, outU);
+				for (int c = 0; c < 3; ++c)
+				{
+					double bG = outG[c] > floorNits[c] ? outG[c] : floorNits[c];
+					if (bG > safePeak) bG = safePeak;
+					const double bU = outU[c] > floorNits[c] ? outU[c] : floorNits[c];
+					baseOutArr[c] = bG + (bU - bG) * peakFadeExt;
+				}
 			}
 			double carryLin[3];
 			Mul(is.fromLms, lmsCarry, carryLin);
@@ -1247,11 +1287,8 @@ namespace DvDolbyStyle
 				? (i2Nits / i1Nits) : 1.0;
 			for (int c = 0; c < 3; ++c)
 			{
-				double baseOut = out[c] > floorNits[c] ? out[c] : floorNits[c];
-				if (peakCapExt && baseOut > safePeak)
-					baseOut = safePeak;
 				const double carryRgb = carryLin[c] * 10000.0 * carryScale;
-				rgb[c] = DolbyVisionTrims::FromNits(baseOut + carryRgb, s);
+				rgb[c] = DolbyVisionTrims::FromNits(baseOutArr[c] + carryRgb, s);
 			}
 			return;
 		}
@@ -1302,57 +1339,95 @@ namespace DvDolbyStyle
 			v[1] = above ? ct * scale + ctEx : ct * scale;
 			v[2] = above ? cp * scale + cpEx : cp * scale;
 		};
-		double k = gain, out[3];
-		{
-			double v[3];
-			chromaAt(k, v);
-			FromIctcp(v, is.fromLms, out);
-		}
-		// GEM-W1B V1 colour-dv-hdr MUST-1 / MUST-2: bisection on the chroma scale k in [0, gain] (10 steps), keeping the
+		double k = gain;
+		// GEM-W1B V1 colour-dv-hdr MUST-1 / MUST-2 + F57: bisection on the chroma scale k in [0, gain] (10 steps), keeping the
 		// last in-gamut result; the grey of the same intensity is the in-gamut floor. Halving dropped chroma 50% at the
 		// first step. A non-finite round trip counts as out of gamut (negated comparison). Mirrored in DV trims.glsl.
 		// Rounding of the round trip is not a gamut excursion: a relative tolerance.
+		// Smoothly fade the peak-channel guard out over existing kOffsetFadePq above safePeak so 599..601 nits has zero hard step.
 		const double tolerance = -kBelowTolerance * (pos[0] + pos[1] + pos[2]);
-		const bool peakCap = peakChannelGuard && !above &&
-			(pos[0] <= safePeak && pos[1] <= safePeak && pos[2] <= safePeak);
-		auto outOfGamut = [tolerance, peakCap, safePeak](const double* o)
+		double peakFade = 1.0;
+		if (peakChannelGuard && !above)
 		{
-			for (int c = 0; c < 3; ++c)
-				if (!std::isfinite(o[c]) || !(o[c] >= tolerance) || (peakCap && !(o[c] <= safePeak)))
-					return true;
-			return false;
-		};
-		if (outOfGamut(out))
-		{
-			double lo = 0.0, hi = k, best[3], cand[3];
-			{
-				double g[3] = { I2, 0.0, 0.0 };   // the grey; above white the unchanged remainder rides on it
-				if (above)
-					chromaAt(0.0, g);
-				FromIctcp(g, is.fromLms, best);
-			}
-			for (int iter = 0; iter < 10; ++iter)
-			{
-				const double mid = 0.5 * (lo + hi);
-				double v[3];
-				chromaAt(mid, v);
-				FromIctcp(v, is.fromLms, cand);
-				if (!outOfGamut(cand))
-				{
-					lo = mid;
-					for (int c = 0; c < 3; ++c) best[c] = cand[c];
-				}
-				else
-					hi = mid;
-			}
-			for (int c = 0; c < 3; ++c) out[c] = best[c];
+			const double maxPos = (std::max)((std::max)(pos[0], pos[1]), pos[2]);
+			const double tMax = DolbyVisionTrims::PqFromNits(maxPos > 0.0 ? maxPos : 0.0) / peakPq;
+			const double fadeW = (DolbyVisionTrims::kOffsetFadePq / peakPq) > 1e-6 ? (DolbyVisionTrims::kOffsetFadePq / peakPq) : 1e-6;
+			peakFade = (tMax - 1.0) / fadeW;
+			if (peakFade < 0.0) peakFade = 0.0;
+			if (peakFade > 1.0) peakFade = 1.0;
 		}
-		for (int c = 0; c < 3; ++c)
+		auto bisect = [&](bool applyPeakCap, double dst[3])
 		{
-			double ch = (out[c] > 0.0 ? out[c] : 0.0) + carry[c];
-			if (peakCap && ch > safePeak)
-				ch = safePeak;
-			rgb[c] = DolbyVisionTrims::FromNits(ch, s);   // in-range part in [0, safePeak]
+			auto outOfGamut = [tolerance, applyPeakCap, safePeak](const double* o)
+			{
+				for (int c = 0; c < 3; ++c)
+					if (!std::isfinite(o[c]) || !(o[c] >= tolerance) || (applyPeakCap && !(o[c] <= safePeak)))
+						return true;
+				return false;
+			};
+			double v[3];
+			chromaAt(k, v);
+			FromIctcp(v, is.fromLms, dst);
+			if (outOfGamut(dst))
+			{
+				double lo = 0.0, hi = k, best[3], cand[3];
+				{
+					double g[3] = { I2, 0.0, 0.0 };   // the grey; above white the unchanged remainder rides on it
+					if (above)
+						chromaAt(0.0, g);
+					FromIctcp(g, is.fromLms, best);
+				}
+				for (int iter = 0; iter < 10; ++iter)
+				{
+					const double mid = 0.5 * (lo + hi);
+					chromaAt(mid, v);
+					FromIctcp(v, is.fromLms, cand);
+					if (!outOfGamut(cand))
+					{
+						lo = mid;
+						for (int c = 0; c < 3; ++c) best[c] = cand[c];
+					}
+					else
+						hi = mid;
+				}
+				for (int c = 0; c < 3; ++c) dst[c] = best[c];
+			}
+		};
+		if (peakFade <= 0.0)
+		{
+			double outG[3];
+			bisect(true, outG);
+			for (int c = 0; c < 3; ++c)
+			{
+				double ch = (outG[c] > 0.0 ? outG[c] : 0.0) + carry[c];
+				if (ch > safePeak)
+					ch = safePeak;
+				rgb[c] = DolbyVisionTrims::FromNits(ch, s);   // in-range part in [0, safePeak]
+			}
+		}
+		else if (peakFade >= 1.0)
+		{
+			double outU[3];
+			bisect(false, outU);
+			for (int c = 0; c < 3; ++c)
+			{
+				const double ch = (outU[c] > 0.0 ? outU[c] : 0.0) + carry[c];
+				rgb[c] = DolbyVisionTrims::FromNits(ch, s);
+			}
+		}
+		else
+		{
+			double outG[3], outU[3];
+			bisect(true, outG);
+			bisect(false, outU);
+			for (int c = 0; c < 3; ++c)
+			{
+				double chG = (outG[c] > 0.0 ? outG[c] : 0.0) + carry[c];
+				if (chG > safePeak)
+					chG = safePeak;
+				const double chU = (outU[c] > 0.0 ? outU[c] : 0.0) + carry[c];
+				rgb[c] = DolbyVisionTrims::FromNits(chG + (chU - chG) * peakFade, s);
+			}
 		}
 	}
 

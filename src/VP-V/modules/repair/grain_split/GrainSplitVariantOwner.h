@@ -447,6 +447,7 @@ namespace GrainSplit
 			uint64_t ChromaPairComputes() const { std::lock_guard<std::mutex> g(m_mutex); return m_chromaPairComputes; }
 			// The last decline's reason (also the decline reason the memo shows with OwnerDeclined).
 			std::string LastError() const { std::lock_guard<std::mutex> g(m_mutex); return m_error; }
+			std::string LastStorageFallbackLine() const { std::lock_guard<std::mutex> g(m_mutex); return m_lastStorageFallback; }
 			std::string LastSingleSplitDError() const { std::lock_guard<std::mutex> g(m_mutex); return m_singleSplitDError; }
 			std::string LastChromaError() const { std::lock_guard<std::mutex> g(m_mutex); return m_chromaError; }
 			// F153: Real allocated bytes from the last published single-frame fill (`hold.bytes`), for TierInput::actual.
@@ -780,13 +781,23 @@ imageStore(gsd_dst, p, vec4(dVal, 0.0, 0.0, 0.0));
 				// E3a: the rect comes from the KEY only (no crop = the full plane), never from P13's crop facts.
 				const ActiveRect rect = RectOfKey(v, plane->params.w, plane->params.h);
 				const int ax0 = rect.x0, ay0 = rect.y0, ax1 = rect.x1, ay1 = rect.y1;
+				// Must-Fix #2: Keep ahead frames' P10 splits alive until their own render in Compact form (8 B/px;
+				// falls back to Full via ChooseStorage for float / >12-bit planes), releasing immediately on the seal
+				// after render (Scope::AheadUntilRender) so every frame is split ONCE even with 4 ahead and a crop.
+				const bool isAhead = memo.AheadOfSeal(req.seq);
+				const StorageChoice storageChoice = isAhead
+					? ChooseStorage(GrainSplit::Storage::Compact, plane->params.format, cu)
+					: StorageChoice{};
+				const FallbackCatalog::Decision storageFb = isAhead ? StorageFallback(storageChoice) : FallbackCatalog::Decision{};
 				const std::shared_ptr<Held> held = std::make_shared<Held>();
 				Splitter splitter;   // holds no texture: every one is the context's (held->textures)
 				if (!splitter.Compute(*req.gpu, plane, component, cu, scale, B, law, req.seq, held->textures, ax0, ay0, ax1, ay1, false,
-					GrainSplit::Storage::Full, v.range, v.planeForm, v.splitLaw))
+					storageChoice.storage, v.range, v.planeForm, v.splitLaw))
 					return Decline(out, "grain split variant: " + splitter.LastError());
 				held->frame = splitter.Out();
 				held->frame.splitLaw = VpSkeleton::kSplitLawSingle;
+				if (isAhead)
+					out.scope = VpSkeleton::OwnerFillOutput::Scope::AheadUntilRender;
 				m_lastActualBytes.store(held->textures.bytes, std::memory_order_release);
 				out.gpu.resource = &held->frame;
 				out.gpu.width = static_cast<uint32_t>(held->frame.w);
@@ -796,6 +807,8 @@ imageStore(gsd_dst, p, vec4(dVal, 0.0, 0.0, 0.0));
 				{
 					std::lock_guard<std::mutex> g(m_mutex);
 					++m_computes;
+					if (isAhead)
+						m_lastStorageFallback = storageFb.engaged ? (storageFb.id + ": " + storageFb.reason) : std::string();
 				}
 				return true;
 			}
@@ -1007,6 +1020,7 @@ imageStore(gsd_dst, p, vec4(dVal, 0.0, 0.0, 0.0));
 			std::string m_error;
 			std::string m_singleSplitDError;
 			std::string m_chromaError;
+			std::string m_lastStorageFallback;
 		};
 
 		// A reader's view of an Acquired variant (null when the result holds none).
@@ -1172,6 +1186,9 @@ imageStore(gsd_dst, p, vec4(dVal, 0.0, 0.0, 0.0));
 					out.push_back(std::string(kP10cUnregisteredId) + ": " + chromaProb);
 				if (!dProb.empty())
 					out.push_back(std::string(kP10dUnregisteredId) + ": " + dProb);
+				const std::string storageFb = owner_.LastStorageFallbackLine();
+				if (!storageFb.empty())
+					out.push_back(storageFb);
 				return out;
 			}
 			bool Observe(const void* host, VpSkeleton::Dims luma, VpSkeleton::Dims chroma = VpSkeleton::Dims{}, Vpv::Skeleton::IExternalDemand* demand = nullptr)

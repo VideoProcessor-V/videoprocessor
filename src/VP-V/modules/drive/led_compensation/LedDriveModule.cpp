@@ -84,6 +84,7 @@ namespace LedDrive
 		gain.knee = led.knee;
 		gain.eotf = led.compensationEotf;
 		cameraUseDriveAtomic.store(led.cameraUseDrive, std::memory_order_relaxed);
+		idleRestoreEnabledAtomic.store(led.idleRestoreS > 0, std::memory_order_release);
 		compensator.Reset(led.ledCeiling);
 		ConfigureModelsLocked();
 	}
@@ -712,6 +713,7 @@ namespace LedDrive
 		projector = projectorIn;
 		led = ledIn;
 		cameraUseDriveAtomic.store(led.cameraUseDrive, std::memory_order_relaxed);
+		idleRestoreEnabledAtomic.store(led.idleRestoreS > 0, std::memory_order_release);
 		flux = FluxModel(projector.fluxTable);
 		statsBuilder = StatsBuilder(led);
 		compensator.Reconfigure(led, flux);

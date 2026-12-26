@@ -133,6 +133,7 @@ namespace FallbackPlainText
 			{ "skeleton_vram_known", "Some features have not yet reported their graphics memory use to the budget" },
 			{ "skeleton_vram_users", "Shared graphics memory accounting fell back to per-step limits" },
 			{ "motion.pair_global_unavailable", "Whole-frame motion could not be measured for this frame, so motion estimation was skipped" },
+			{ "motion.grain_level", "Motion estimation has no shared film-grain level for this frame, so it uses its own unknown-grain path" },
 			{ "motion.u7_scene", "Scene-change guidance is temporarily unavailable, so motion estimation uses its own continuity checks" },
 			{ "input.scene_cut_u7_unknown",
 				"Scene-change detection has no answer for now, so the noise, crop and subtitle resets that follow scene changes see no cuts" },
@@ -263,6 +264,7 @@ namespace FallbackPlainText
 			{ "grain_separation_queue_clamp", "Temporal film-grain separation narrowed its look-ahead window to match the active playback queue" },
 			{ "grain_sep_repeat_gate", "Film-grain repeat-frame detection is switched off; repeated frames are re-analysed" },
 			{ "grain_level_temporal_error", "Temporal film-grain separation hit a graphics-card error and fell back to single-frame measurement" },
+			{ "grain_separation_d_owner", "Film-grain separation refused to run for this frame; its reason is shown alongside this notice" },
 			{ "fast objects gpu", "Fast-object GPU detection is unavailable or failed; ball tracking is paused" },
 			{ "fast objects async", "Fast-object tracking fell behind or its shared analysis host is unavailable" },
 			// Wave B (T-B2): VP-V NLS substitute, output-depth auto-match, and HDR10+ dynamic display mapping fallback IDs.

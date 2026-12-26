@@ -70,6 +70,8 @@ namespace AdaptiveDownscaleStage
 		// Motion vectors can run (motion.estimation and motion.vector_delivery on; feat/m2-motion's
 		// MotionVectorsRun()): false = the grain map never asks for an estimate (zero-cost rule).
 		bool vectorsRun = true;
+		// F121: false on non-main passes (e.g. interpolated phase pictures) so residualSequence / rs_prev never advance.
+		bool allowResidualStore = true;
 	};
 
 	// What the stage asks the host for, only where today's code asked (each one is a pure read

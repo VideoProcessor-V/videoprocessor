@@ -936,11 +936,19 @@ namespace SourceResolutionMonitor
 		SourceIdentity::Diag::File diagFrames, diagAbr;
 		std::atomic<int> diagCodedBits{ 0 }, diagOutputBits{ 0 };
 		uint64_t diagConfounded = 0;   // the detector's confounded count already written
-		// SID-44: opt-in suspicious clip saver (zero disk writes/allocations when off; Original pathway forces off).
+		// SID-44: opt-in suspicious diagnostic-number saver (zero disk writes/allocations when off; Original pathway forces off).
+		// Render thread updates pending config under suspiciousClipsMutex with zero disk I/O; worker thread owns all saver disk I/O.
 		std::atomic<bool> saveSuspiciousClipsRequested{ false };
+		std::atomic<bool> saveSuspiciousClipsApplied{ false };
+		std::atomic<uint64_t> suspiciousConfigGen{ 0 };
 		mutable std::mutex suspiciousClipsMutex;
 		std::string suspiciousClipsDir;
-		SourceIdentity::Diag::SuspiciousClipSaver suspiciousClipSaver;
+		std::string suspiciousClipsPendingDir;
+		bool suspiciousClipsPendingEnabled = false;
+		uint64_t workerSuspiciousConfigGen = 0; // worker thread only
+		std::string suspiciousSessionTag;       // worker thread only (unique per session so old files are not overwritten)
+		std::string lastSuspiciousReason;       // worker thread only (save only on change)
+		SourceIdentity::Diag::SuspiciousClipSaver suspiciousClipSaver; // worker thread only
 		unsigned long long suspiciousLastForensicLowRung = 0;
 		SourceIdentity::RebaseApplier sourceIdRebase;   // render thread
 		mutable std::mutex gateMutex;

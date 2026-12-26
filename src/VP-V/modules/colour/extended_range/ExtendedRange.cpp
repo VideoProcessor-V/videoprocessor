@@ -1257,7 +1257,7 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 			return isFloatInput ? (clamped + (v - clamped)) : clamped;
 		case HdrRemainderSpace::DvPostReshape:
 		{
-			// F53 Case 3: PQ has no negative light (unsigned >= 0); WTW remainder above 1.0 restores cleanly.
+			// F53 Case 3: PQ has no negative light (unsigned >= 0); Dolby Vision PQ is clamped to 1.0 by upstream libplacebo (colorspace.c:489), while HDR10 preserves WTW > 1.0.
 			const double nonNeg = (v < 0.0) ? 0.0 : v;
 			const double c = (nonNeg > 1.0) ? 1.0 : nonNeg;
 			return c + (nonNeg - c);

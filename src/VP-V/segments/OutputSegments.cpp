@@ -334,28 +334,30 @@ namespace OutputSegments
 		{
 			if (!f.ledBlock)
 				return;
-			// B5 S2 (F131): retain the pre-compensation picture (gain == 1.0) right before LED
-			// compensation runs so idle-restore neutral repaint restores the picture, not black.
-			if (f.preCompCaptureHook != nullptr)
-			{
-				hooks.push_back(f.preCompCaptureHook);
-				tag(hooks.size() - 1, Id::DriveLedCompensation);
-				note(hooks.size() - 1, Id::DriveLedCompensation);
-			}
 			const size_t start = hooks.size();
 			const CompensationParams& c = f.compensation;
 			// GEM-200 (PERF-3, matching shaders/LED compensation.glsl:181-183 & W1B GEM-186):
 			// skip pushing the full-screen pass when the shader is a pure identity, while still
 			// reporting ledCompensationLoaded so genuinely missing shaders still hold full drive.
 			const bool identity = c.gain == 1.0 && c.boost == 1.0 && !(c.shadowLift * c.veil > 0.0);
+			// B5 S2 / S5 (F131): retain the pre-compensation picture (gain == 1.0) right before LED
+			// compensation runs ONLY when idle restore is on (caller gates preCompCaptureHook) and a
+			// non-identity compensation pass is actually applied.
+			if (f.preCompCaptureHook != nullptr && f.ledCompensation && !identity)
+			{
+				hooks.push_back(f.preCompCaptureHook);
+				tag(hooks.size() - 1, Id::DriveLedCompensation);
+				note(hooks.size() - 1, Id::DriveLedCompensation);
+			}
 			if (f.ledCompensation)
 			{
 				if (identity)
 					counts.ledCompensationLoaded = compensation.SubmittedCount(false);
 				else
 				{
+					const size_t compStart = hooks.size();
 					compensation.Collect(false, hooks);
-					counts.ledCompensationLoaded = hooks.size() - start;
+					counts.ledCompensationLoaded = hooks.size() - compStart;
 				}
 			}
 			tag(start, Id::DriveLedCompensation);

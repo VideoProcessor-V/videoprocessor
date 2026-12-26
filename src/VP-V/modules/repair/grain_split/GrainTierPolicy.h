@@ -63,6 +63,8 @@ namespace GrainLevel
 	constexpr double kGrainTierUpCalmMs = 10000.0;                                 // 10000.0 ms sustained calm return (OD:737)
 	// Anti-spam notice re-arm calm interval: two full down+up hover cycles at Full (mirrors OverloadOrder.h:45).
 	constexpr double kGrainTierNoticeCalmMs = 2.0 * (kGrainTierDownAfterMs + kGrainTierUpCalmMs);
+	// S6: binary exponential backoff cap for repeated failed Off -> Minimal probes (10s * 2^5 = 320s).
+	constexpr int kGrainTierMaxOffBackoffPow = 5;
 
 	// FallbackCatalog identifiers (Rule 4 — every degradation is visible by name).
 	constexpr const char* kStepdownFallbackId = "grain_separation_stepdown";
@@ -514,6 +516,8 @@ namespace GrainLevel
 			m_originalPathway = false;
 			m_stepsDown = 0;
 			m_stepsUp = 0;
+			m_offRetryFailures = 0;
+			m_offProbePending = false;
 			m_noticeArmed = true;
 			m_noticePending = false;
 			m_noticeRepeats = 0;
@@ -585,6 +589,8 @@ namespace GrainLevel
 				m_overSinceMs = -1.0;
 				m_underSinceMs = -1.0;
 				m_fullSinceMs = -1.0;
+				m_offRetryFailures = 0;
+				m_offProbePending = false;
 				m_hasSettledAhead = false;
 				m_settledAhead = 0;
 				m_settledReason = LookaheadReason::Off;
@@ -599,6 +605,8 @@ namespace GrainLevel
 				m_overSinceMs = -1.0;
 				m_underSinceMs = -1.0;
 				m_fullSinceMs = -1.0;
+				m_offRetryFailures = 0;
+				m_offProbePending = false;
 				SettleDynamicWindow(in, safeDelayMs, nowMs,
 					!m_hasSettledAhead || prevMode != m_mode || prevTier != m_tier || configOrFormatChanged);
 			}
@@ -611,6 +619,8 @@ namespace GrainLevel
 					m_overSinceMs = -1.0;
 					m_underSinceMs = -1.0;
 					m_fullSinceMs = nowMs;
+					m_offRetryFailures = 0;
+					m_offProbePending = false;
 				}
 				if (validPeriod && validMeas)
 				{
@@ -630,7 +640,15 @@ namespace GrainLevel
 							m_overSinceMs = nowMs;
 							m_fullSinceMs = -1.0;
 							if (m_tier == ActiveGrainTier::Off)
+							{
+								if (m_offProbePending)
+								{
+									if (m_offRetryFailures < kGrainTierMaxOffBackoffPow)
+										++m_offRetryFailures;
+									m_offProbePending = false;
+								}
 								ArmFillOffNotice();
+							}
 						}
 					}
 					else if (under)
@@ -638,13 +656,21 @@ namespace GrainLevel
 						m_overSinceMs = -1.0;
 						if (m_underSinceMs < 0.0 || nowMs < m_underSinceMs)
 							m_underSinceMs = nowMs;
-						if (nowMs - m_underSinceMs >= kGrainTierUpCalmMs && m_tier != ActiveGrainTier::Full)
+						const double neededCalmMs = (m_tier == ActiveGrainTier::Off) ? OffRetryWaitMs() : kGrainTierUpCalmMs;
+						if (nowMs - m_underSinceMs >= neededCalmMs && m_tier != ActiveGrainTier::Full)
 						{
+							const bool leavingOff = (m_tier == ActiveGrainTier::Off);
 							m_tier = StepTierUp(m_tier);
 							++m_stepsUp;
+							// Clear off-probe latch once Minimal survives calm time and steps up past Minimal,
+							// so a later spike after a stable Lean session does not double the Off cooldown.
+							m_offProbePending = leavingOff;
 							m_underSinceMs = nowMs;
 							if (m_tier == ActiveGrainTier::Full)
+							{
+								m_offProbePending = false;
 								m_fullSinceMs = nowMs;
+							}
 						}
 					}
 					else
@@ -654,6 +680,22 @@ namespace GrainLevel
 						m_underSinceMs = -1.0;
 					}
 				}
+				else if (validPeriod && m_tier == ActiveGrainTier::Off)
+				{
+					// S6: at Off zero temporal GPU work runs so there is no live measurement.
+					// Wait the exponential backoff cooldown (10 s, 20 s, 40 s, ...) then probe Minimal once
+					// so a previously overloaded GPU can recover instead of remaining stuck at Off forever.
+					m_overSinceMs = -1.0;
+					if (m_underSinceMs < 0.0 || nowMs < m_underSinceMs)
+						m_underSinceMs = nowMs;
+					if (nowMs - m_underSinceMs >= OffRetryWaitMs())
+					{
+						m_tier = StepTierUp(m_tier);
+						++m_stepsUp;
+						m_offProbePending = true;
+						m_underSinceMs = nowMs;
+					}
+				}
 				else
 				{
 					m_overSinceMs = -1.0;
@@ -661,10 +703,18 @@ namespace GrainLevel
 				}
 				if (m_tier == ActiveGrainTier::Full)
 				{
+					m_offProbePending = false;
 					if (m_fullSinceMs < 0.0 || nowMs < m_fullSinceMs)
 						m_fullSinceMs = nowMs;
 					else if (!m_noticeArmed && (nowMs - m_fullSinceMs) >= kGrainTierNoticeCalmMs)
+					{
 						m_noticeArmed = true;
+						m_offRetryFailures = 0;
+					}
+					else if (m_offRetryFailures > 0 && (nowMs - m_fullSinceMs) >= kGrainTierNoticeCalmMs)
+					{
+						m_offRetryFailures = 0;
+					}
 				}
 				else
 				{
@@ -795,6 +845,12 @@ namespace GrainLevel
 		uint64_t StepsDown() const { return m_stepsDown; }
 		uint64_t StepsUp() const { return m_stepsUp; }
 		uint64_t FillOffNoticeRepeats() const { return m_noticeRepeats; }
+		double OffRetryWaitMs() const
+		{
+			const int p = (std::max)(0, (std::min)(kGrainTierMaxOffBackoffPow, m_offRetryFailures));
+			return kGrainTierUpCalmMs * static_cast<double>(1 << p);
+		}
+		int OffRetryFailures() const { return m_offRetryFailures; }
 
 	private:
 		void SettleDynamicWindow(const GrainTierStepInput& in, double safeDelayMs, double nowMs, bool immediateResettle)
@@ -954,6 +1010,8 @@ namespace GrainLevel
 		bool m_originalPathway = false;
 		uint64_t m_stepsDown = 0;
 		uint64_t m_stepsUp = 0;
+		int m_offRetryFailures = 0;
+		bool m_offProbePending = false;
 		bool m_noticeArmed = true;
 		bool m_noticePending = false;
 		uint64_t m_noticeRepeats = 0;

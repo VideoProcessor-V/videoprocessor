@@ -3151,15 +3151,28 @@ if (tile < int(tiles) && g.y < ts) {
 				suspiciousReason = "coding_unavailable";
 			if (!suspiciousReason.empty())
 			{
-				suspiciousPayload = "seq=" + std::to_string(j.sequence)
-					+ " w=" + std::to_string(j.nativeWidth)
-					+ " h=" + std::to_string(j.nativeHeight)
-					+ " ratio=" + std::to_string(snapshot.declaredRatio)
-					+ " conf=" + std::to_string(snapshot.confidence)
-					+ " reason=" + suspiciousReason
-					+ " note=" + snapshot.forensicStatusText
-					+ "\n" + diagAbrRows;
+				// Hardening: save only on change so persistent conditions (e.g. coding_unavailable) emit one file, not one per frame.
+				// Do NOT latch lastSuspiciousReason here; only latch after SaveBundle(...) succeeds below.
+				if (suspiciousReason != lastSuspiciousReason)
+				{
+					suspiciousPayload = "seq=" + std::to_string(j.sequence)
+						+ " w=" + std::to_string(j.nativeWidth)
+						+ " h=" + std::to_string(j.nativeHeight)
+						+ " ratio=" + std::to_string(snapshot.declaredRatio)
+						+ " conf=" + std::to_string(snapshot.confidence)
+						+ " reason=" + suspiciousReason
+						+ " note=" + snapshot.forensicStatusText
+						+ "\n" + diagAbrRows;
+				}
 			}
+			else
+			{
+				lastSuspiciousReason.clear();
+			}
+		}
+		else
+		{
+			lastSuspiciousReason.clear();
 		}
 		if (!diagFrameRow.empty() || diagAbrWanted || !suspiciousPayload.empty())
 		{
@@ -3176,12 +3189,48 @@ if (tile < int(tiles) && g.y < ts) {
 			}
 			if (!suspiciousPayload.empty())
 			{
-				std::lock_guard<std::mutex> sg(suspiciousClipsMutex);
-				if (suspiciousClipSaver.Enabled())
+				// Hardening: worker thread is the SOLE owner of suspiciousClipSaver disk I/O; never hold suspiciousClipsMutex during writes.
+				const uint64_t cfgGen = suspiciousConfigGen.load(std::memory_order_acquire);
+				if (cfgGen != workerSuspiciousConfigGen)
 				{
-					const std::string fileName = "sid_" + std::to_string(j.sequence != 0 ? j.sequence : snapshot.frames) + ".txt";
-					suspiciousClipSaver.SaveBundle(fileName, suspiciousReason, suspiciousPayload.data(),
-						static_cast<uint64_t>(suspiciousPayload.size()));
+					bool pendingOn = false;
+					std::string pendingDir;
+					{
+						std::lock_guard<std::mutex> sg(suspiciousClipsMutex);
+						pendingOn = suspiciousClipsPendingEnabled;
+						pendingDir = suspiciousClipsPendingDir;
+						workerSuspiciousConfigGen = cfgGen;
+					}
+					if (!pendingOn)
+					{
+						suspiciousClipSaver.SetEnabled(false);
+					}
+					else if (pendingDir != suspiciousClipsDir || !suspiciousClipSaver.Enabled())
+					{
+						suspiciousClipsDir = pendingDir;
+						SourceIdentity::Diag::SuspiciousClipSettings cfg;
+						cfg.enabled = true;
+						cfg.localDir = pendingDir;
+						cfg.logSink = [](const std::string& line) { DebugLog::Log("%s", line.c_str()); };
+						suspiciousClipSaver = SourceIdentity::Diag::SuspiciousClipSaver(cfg);
+					}
+				}
+				if (saveSuspiciousClipsRequested.load(std::memory_order_acquire) && suspiciousClipSaver.Enabled())
+				{
+					if (suspiciousSessionTag.empty())
+					{
+						const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
+							std::chrono::system_clock::now().time_since_epoch()).count();
+						suspiciousSessionTag = std::to_string(static_cast<long long>(nowEpoch)) + "_"
+							+ std::to_string(SourceIdentity::Diag::NextInstance());
+					}
+					const std::string fileName = "sid_" + suspiciousSessionTag + "_"
+						+ std::to_string(j.sequence != 0 ? j.sequence : snapshot.frames) + ".txt";
+					if (suspiciousClipSaver.SaveBundle(fileName, suspiciousReason, suspiciousPayload.data(),
+						static_cast<uint64_t>(suspiciousPayload.size())))
+					{
+						lastSuspiciousReason = suspiciousReason;
+					}
 				}
 			}
 		}
@@ -3190,16 +3239,21 @@ if (tile < int(tiles) && g.y < ts) {
 	void Monitor::SetSaveSuspiciousClips(bool enabled, const std::string& localDir)
 	{
 		const bool effective = enabled && !originalPathway.load(std::memory_order_acquire);
-		saveSuspiciousClipsRequested.store(effective, std::memory_order_release);
-		std::lock_guard<std::mutex> sg(suspiciousClipsMutex);
+		// Hardening: lock-free fast path on the per-frame render-thread call when nothing changed.
+		if (localDir.empty() && effective == saveSuspiciousClipsApplied.load(std::memory_order_acquire))
+			return;
 		if (!effective)
 		{
-			suspiciousClipSaver.SetEnabled(false);
+			{
+				std::lock_guard<std::mutex> sg(suspiciousClipsMutex);
+				suspiciousClipsPendingEnabled = false;
+				suspiciousConfigGen.fetch_add(1u, std::memory_order_acq_rel);
+			}
+			saveSuspiciousClipsRequested.store(false, std::memory_order_release);
+			saveSuspiciousClipsApplied.store(false, std::memory_order_release);
 			return;
 		}
 		std::string dir = localDir;
-		if (dir.empty())
-			dir = suspiciousClipsDir;
 		if (dir.empty())
 		{
 #ifdef _MSC_VER
@@ -3220,15 +3274,19 @@ if (tile < int(tiles) && g.y < ts) {
 				dir = v;
 #endif
 		}
-		if (dir != suspiciousClipsDir || !suspiciousClipSaver.Enabled())
+		// Never perform disk I/O or seeding while holding suspiciousClipsMutex or on the render thread.
+		// Publish pending config and bump generation BEFORE exposing saveSuspiciousClipsRequested = true.
 		{
-			suspiciousClipsDir = dir;
-			SourceIdentity::Diag::SuspiciousClipSettings cfg;
-			cfg.enabled = true;
-			cfg.localDir = dir;
-			cfg.logSink = [](const std::string& line) { DebugLog::Log("%s", line.c_str()); };
-			suspiciousClipSaver = SourceIdentity::Diag::SuspiciousClipSaver(cfg);
+			std::lock_guard<std::mutex> sg(suspiciousClipsMutex);
+			if (dir != suspiciousClipsPendingDir || !suspiciousClipsPendingEnabled)
+			{
+				suspiciousClipsPendingDir = std::move(dir);
+				suspiciousClipsPendingEnabled = true;
+				suspiciousConfigGen.fetch_add(1u, std::memory_order_acq_rel);
+			}
 		}
+		saveSuspiciousClipsRequested.store(true, std::memory_order_release);
+		saveSuspiciousClipsApplied.store(true, std::memory_order_release);
 	}
 
 	void Monitor::SetDiagnosticTag(const std::string& tag)

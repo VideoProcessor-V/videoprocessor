@@ -1181,11 +1181,13 @@ if (gv_li == 0u)
 							GrainLevel::GrainTierStepInput stepIn;
 							stepIn.mode = rt->config.mode;
 							stepIn.nowMs = frameOffer.nowMs;
-							// F34 S7: include CPU vector composing + neighbour split/D-plane time in automatic step-down figure.
-							const double estGpuMs = rt->estimator.HasMeasuredGpuMs() ? rt->estimator.LastMeasuredGpuMs() : 0.0;
-							const double extraHostMs = (std::max)(0.0, frameOffer.composingMs) + (std::max)(0.0, frameOffer.neighbourSplitMs);
+							// F34 S7 + S6: include CPU vector composing + neighbour split/D-plane time in automatic step-down figure.
+							// At Off zero temporal GPU work ran, so never feed a stale LastMeasuredGpuMs() as a live measurement.
+							const bool wasOff = (rt->ladder.ActiveTier() == GrainLevel::ActiveGrainTier::Off);
+							const double estGpuMs = (!wasOff && rt->estimator.HasMeasuredGpuMs()) ? rt->estimator.LastMeasuredGpuMs() : 0.0;
+							const double extraHostMs = !wasOff ? ((std::max)(0.0, frameOffer.composingMs) + (std::max)(0.0, frameOffer.neighbourSplitMs)) : 0.0;
 							stepIn.measuredGpuMs = estGpuMs + extraHostMs;
-							stepIn.hasMeasurement = rt->estimator.HasMeasuredGpuMs() || (extraHostMs > 0.0);
+							stepIn.hasMeasurement = !wasOff && (rt->estimator.HasMeasuredGpuMs() || (extraHostMs > 0.0));
 							stepIn.sourcePeriodMs = (frameOffer.sourcePeriodMs > 0.0) ? frameOffer.sourcePeriodMs
 								: (frameOffer.sourceHz > 0.0 ? 1000.0 / frameOffer.sourceHz : 0.0);
 							stepIn.stepdownShare = rt->config.stepdownShare;

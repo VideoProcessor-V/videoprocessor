@@ -94,10 +94,13 @@ namespace LedDrive
 		bool compensationSlotRuns = false;
 		// T2.3: DV L5 active-area metadata for frame-0 cold-start bar exclusion before automatic_crop settles.
 		const VpvDolbyVisionMetadata* dvMetadata = nullptr;
-		// F131: true when the host is redrawing a paused/menu/idle-restore frame rather than a new video frame.
+		// F131: true when the host is redrawing a non-video frame rather than a new video frame.
+		// Currently wired for the idle-restore neutral repaint only (host menu redraw is not connected).
 		// Non-video redraws do NOT reset the led_idle_restore_s timer; during an idle-restore neutral repaint
 		// they emit gain = 1.0 and trigger the deferred projector light raise once presented.
 		bool nonVideoRedraw = false;
+		// F55 / F74: resolved output bit depth override from OutputDepthPolicy::Resolve (0 = use target.repr).
+		int resolvedOutputBitDepth = 0;
 		// Audit C S1: true on a confirmed scene cut so ActiveRectSettler adopts a new valid bar rect immediately.
 		bool sceneCut = false;
 		// Audit C S1 / B4: true when P4 stats confirm a readable full-frame picture with no black bars

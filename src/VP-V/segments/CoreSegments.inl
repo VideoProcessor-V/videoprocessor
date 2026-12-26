@@ -1203,6 +1203,10 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         led.grainMap = h.adaptiveDownscale.Active() && h.adaptiveDownscale.LastMapState() ==
             AdaptiveDownscale::MapState::Used ? h.adaptiveDownscale.GrainMap() : nullptr;
         led.grainFloor = static_cast<float>(h.vpvSettings.adaptive.grainFloor);
+        // F55 / F74: forward resolved link/user output depth override to DynamicDriveFrame as well as SigmaDeltaDomain.
+        led.resolvedOutputBitDepth = outputDepthDecision.quantizationBypassedForFloat
+            ? 0
+            : outputDepthDecision.effectiveColorDepth;
         led.measureSlotRuns = h.pipelineSlots.Runs(PipelineSlots::Id::DriveLedMeasure);
         led.compensationSlotRuns = h.pipelineSlots.Runs(PipelineSlots::Id::DriveLedCompensation);
         {
@@ -1223,9 +1227,27 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                     h.dynamicDrive.OnResync(false, true, sourceSequence, captureRateHz);
             }
         }
-        // B5 S2 (F131): capture pre-compensation picture (gain == 1.0) right before LED compensation runs.
-        colourFrame.preCompCaptureHook = h.dynamicDrive.Module() ? h.PreCompCaptureHook() : nullptr;
+        // B5 S2 / S5 (F131): capture pre-compensation picture (gain == 1.0) right before LED
+        // compensation runs ONLY when idle restore is enabled and a non-identity gain/boost/lift
+        // is actually applied (OutputSegments enforces !identity; invalidate stale cache otherwise).
+        const auto ledModule = h.dynamicDrive.Module();
+        const bool idleRestoreOn = ledModule && ledModule->IdleRestoreEnabled();
+        colourFrame.preCompCaptureHook = idleRestoreOn ? h.PreCompCaptureHook() : nullptr;
         h.dynamicDrive.DecideFrame(led, colourFrame);
+        const auto& comp = colourFrame.compensation;
+        const bool compIdentity = comp.gain == 1.0 && comp.boost == 1.0 && !(comp.shadowLift * comp.veil > 0.0);
+        if (idleRestoreOn && colourFrame.ledCompensation && !compIdentity)
+        {
+            h.lastPreCompTargetCrop = target.crop;
+            h.lastPreCompTargetRepr = target.repr;
+            h.lastPreCompTargetValid = (target.crop.x1 > target.crop.x0 && target.crop.y1 > target.crop.y0);
+        }
+        else
+        {
+            // Never repaint a stale dimmed frame when idle restore is off or the latest frame is already neutral.
+            h.lastPreCompPictureValid = false;
+            h.lastPreCompTargetValid = false;
+        }
     }
     // The user's shaders (the S2 edge) and VP's calibration LUT stage; then S2 adds this
     // frame's hooks in the segment's order, exactly as the separate blocks did.
@@ -1289,6 +1311,8 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         adaptiveFrame.nlsFile = h.nlsRule.filename.c_str();
         adaptiveFrame.slotRuns = h.pipelineSlots.Runs(PipelineSlots::Id::ScalingOutput);
         adaptiveFrame.vectorsRun = h.MotionVectorsRun();
+        // F121: interpolated phase pictures (non-main passes) must never advance residualSequence or overwrite rs_prev.
+        adaptiveFrame.allowResidualStore = !VpvImpl::VpPhaseDrawn(h, renderImage);
         AdaptiveDownscaleStage::Host adaptiveHost;
         adaptiveHost.fallbackFramePeriod = [&h]() { return h.AdaptiveFallbackFramePeriod(); };
         adaptiveHost.bitrate = [&h](double& quality) {
@@ -1363,7 +1387,10 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     // target is not an 8/10-bit code domain: the sigma-delta is left out
     // of that frame (audit delta5-beta.md).
     // Audit 2026-10-16 (bit depth): rgba32f output FBO support cached per (host, gpu, gpuEpoch) in CoreSegmentCaches.
-    SigmaDeltaDomain::Domain ditherDomain = SigmaDeltaDomain::FromTarget(target.repr);
+    const int resolvedLinkDepth = outputDepthDecision.quantizationBypassedForFloat
+        ? 0
+        : outputDepthDecision.effectiveColorDepth;
+    SigmaDeltaDomain::Domain ditherDomain = SigmaDeltaDomain::FromTarget(target.repr, resolvedLinkDepth);
     bool outputFloat32 = false;
 #if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
     const int targetColorBits = ditherDomain.color > 0 ? ditherDomain.color : ditherDomain.sample;

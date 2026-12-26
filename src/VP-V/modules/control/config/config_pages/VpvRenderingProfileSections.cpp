@@ -1871,15 +1871,15 @@ namespace Vpv
                 wireIntentToggle(display, {});
             }
 
-            // SID-44: suspicious-clip diagnostic saver checkbox (Developer > Readouts (diagnostics)).
+            // SID-44: suspicious-event diagnostic-numbers saver checkbox (Developer > Readouts (diagnostics)).
             {
-                const auto saveClips = addIntentToggle(QStringLiteral("Save suspicious source-ID clips (diagnostic)"),
+                const auto saveClips = addIntentToggle(QStringLiteral("Save suspicious source-ID diagnostic numbers"),
                     QStringLiteral("source_id_save_suspicious_clips"),
                     QStringLiteral(
-                        "Default off. Saves short local diagnostic bundles (under a rolling size cap) when source "
-                        "resolution detection sees a suspicious mismatch or low-confidence event. "
-                        "Changes nothing in the picture. Original pathway forces off. "
-                        "(Key: source_id_save_suspicious_clips.)"),
+                        "Default off. Saves small local text files containing diagnostic numbers only (no video "
+                        "clip or picture pixels) when source resolution detection enters a suspicious event, "
+                        "under rolling file-count and size caps. Changes nothing in the picture. Original pathway "
+                        "forces off. (Key: source_id_save_suspicious_clips.)"),
                     { QStringLiteral("off"), QStringLiteral("on") }, QStringLiteral("on"));
                 wireIntentToggle(saveClips, {});
             }

@@ -295,7 +295,11 @@ if (b.x < blocks.x && b.y < blocks.y) {
     half_size_ = textureSize(from_half, 0);
     ivec2 o = b * 8;
     // 11a E4 + F101: a static scene keeps the previous frame's vectors unless this block shows local change above grain.
+#ifdef F101_LOCAL_CHANGE
     if (static_scene() && !block_has_local_change(o, vpm_block_grain_s2(b))) {
+#else
+    if (static_scene()) {
+#endif
         imageStore(dst, b, texelFetch(previous, b, 0));
         return;
     }
@@ -581,7 +585,11 @@ bool inside = b.x < blocks.x && b.y < blocks.y;
 half_size_ = textureSize(from_half, 0);
 ivec2 o = b * 8;
 // 11a E4 + F101: a static scene keeps the previous frame's vectors unless this block shows local change above grain.
+#ifdef F101_LOCAL_CHANGE
 bool keep = static_scene() && !(inside && block_has_local_change(o, vpm_block_grain_s2(b)));
+#else
+bool keep = static_scene();
+#endif
 if (lead && inside && keep)
     imageStore(dst, b, texelFetch(previous, b, 0));
 #ifdef CAMERA_KEEP
@@ -1672,6 +1680,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
         vec2 med = vec2(vpu_median_upper(xs, n), vpu_median_upper(ys, n));
         if (f.z > 0.5) {
             if (length(f.xy - med) > 1.0) {
+#ifdef F83_SMOOTH_GUARD
                 // F83 + Audit D S9: accept the neighbour median when it matches within the derived 3-SE
                 // comparison noise margin (keeping the block's own vector only when clearly better beyond noise).
                 float g_s2 = vpm_block_grain_s2(b);
@@ -1684,6 +1693,9 @@ if (b.x < blocks.x && b.y < blocks.y) {
                     o.xy = med;
                     o.w = e_med;
                 }
+#else
+                o.xy = med;   // an outlier: the neighbours' motion, still trusted
+#endif
             }
         } else if (neighbours >= 7) {
             float spread = 0.0;
@@ -2697,6 +2709,7 @@ if (q.x < size.x && q.y < size.y) {
         // moving edge the output position's own vector is the wrong one).
         float sc = shift * strength_scale();
         vec2 va = field_vector_all(lc);
+#ifdef SOURCE_LOOKUP_GUARD
         {
             vec2 va1 = field_vector_all(lc - sc * va);
             float vl2 = dot(va, va);
@@ -2711,6 +2724,10 @@ if (q.x < size.x && q.y < size.y) {
                 !(vl2 >= 4.0 && (dot(va1, va1) < 0.00390625 || (dot(va1, va1) < 0.5 * vl2 && abs(sc) * length(va - va1) > 2.0))))
                 va = va1;
         }
+#else
+        va = field_vector_all(lc - sc * va);
+        va = field_vector_all(lc - sc * va);
+#endif
 #ifdef OBJECT
         va = object_scale(va);
 #endif
@@ -2775,6 +2792,7 @@ if (q.x < size.x && q.y < size.y) {
         float sc = shift * strength_scale();
         vec2 cc = c * chroma_scale;
         vec2 va = field_vector_all(cc);
+#ifdef SOURCE_LOOKUP_GUARD
         {
             vec2 va1 = field_vector_all(cc - sc * va);
             float vl2 = dot(va, va);
@@ -2789,6 +2807,10 @@ if (q.x < size.x && q.y < size.y) {
                 !(vl2 >= 4.0 && (dot(va1, va1) < 0.00390625 || (dot(va1, va1) < 0.5 * vl2 && abs(sc) * length(va - va1) > 2.0))))
                 va = va1;
         }
+#else
+        va = field_vector_all(cc - sc * va);
+        va = field_vector_all(cc - sc * va);
+#endif
 #ifdef OBJECT
         va = object_scale(va);
 #endif
@@ -2875,6 +2897,40 @@ if (q.x < size.x && q.y < size.y) {
 		skeletonSeq = seq;
 		if (inner)
 			inner->SetSkeletonMemo(memo, seq);
+	}
+
+	void MotionWarp::RetainPublishedGrainLevel(VpSkeleton::SkeletonMemo* memo, uint64_t seq)
+	{
+		// B1/F85: refresh the retained pin strictly read-only AFTER frame `seq`'s readers ran.
+		// Never calls Acquire, never triggers an owner fill, never latches splitLaw.
+		if (inner)
+			inner->RetainPublishedGrainLevel(memo, seq);
+		if (memo == nullptr || seq == 0 || gpu == nullptr)
+			return;
+		VpSkeleton::AcquireResult r = memo->TryReadPublishedGpu(VpSkeleton::kP10gGrainLevel, seq);
+		if (!r.Ok() || !r.gpu.Valid() || r.gpu.resource == nullptr)
+			return;
+		float c28 = 255.0f / 1023.0f;
+		int bpx = 16;
+		int ox = 0;
+		int oy = 0;
+		if (const auto* gf = GrainSplit::LevelGpu::FactsOf(r))
+		{
+			if (gf->codeToEightBit > 0.0 && std::isfinite(gf->codeToEightBit))
+				c28 = static_cast<float>(gf->codeToEightBit);
+			if (gf->blockPx > 0)
+				bpx = gf->blockPx;
+			ox = gf->originPx[0];
+			oy = gf->originPx[1];
+		}
+		retainedGrainPin = std::move(r);
+		retainedGrainGpu = gpu;
+		retainedGrainSeq = seq;
+		retainedGrainTex = static_cast<pl_tex>(retainedGrainPin.gpu.resource);
+		retainedGrainCodeToEightBit = c28;
+		retainedGrainBlockPx = bpx;
+		retainedGrainOrigin[0] = ox;
+		retainedGrainOrigin[1] = oy;
 	}
 
 	void MotionWarp::SetSceneVerdictReader(SceneVerdictFn reader)
@@ -3676,11 +3732,13 @@ if (q.x < size.x && q.y < size.y) {
 		const uint32_t grainMode = ActiveGrainMode();
 		static ShaderHeaderCache searchHeaders;
 		const uint32_t key = (serialSearchForTest ? 1u : 0u) | (two ? 2u : 0u) |
-			(cameraKeep ? 4u : 0u) | (cameraStatic ? 8u : 0u) | (grainMode << 4u);
+			(cameraKeep ? 4u : 0u) | (cameraStatic ? 8u : 0u) |
+			(f101LocalChangeForTest ? 16u : 0u) | (grainMode << 5u);
 		const char* h = searchHeaders.Get(key, [&]() {
 			const std::string defines = std::string(ActiveGrainDefine()) +
 				(cameraKeep ? "#define CAMERA_KEEP 1\n" : "") +
-				(cameraStatic ? "#define CAMERA_STATIC 1\n" : "");
+				(cameraStatic ? "#define CAMERA_STATIC 1\n" : "") +
+				(f101LocalChangeForTest ? "#define F101_LOCAL_CHANGE 1\n" : "");
 			if (serialSearchForTest)
 				return defines + VpMotion::SubpelGrainScoreGlsl() + SEARCH_HEADER;
 			return std::string("#define SEARCH_NT 128\n") + (two ? "#define GLOBAL_TWO 1\n" : "") + defines +
@@ -4547,7 +4605,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		innerSettings.rollLo *= 0.5f;   // delta 14 R-A, in the inner's pixels
 		innerSettings.rollHi *= 0.5f;
 		innerSettings.holdFeatherPx *= 0.5f;
-		innerSettings.consistencyPixels *= 0.5f;   // F86: keep agreement tolerance constant in source pixels at 4K
+		// F86 withdrawn (2026-12-26, Claude): do NOT halve inner consistencyPixels at 4K.
+		// October's measured score (41.3 / 41.9% judder removed) used the unhalved 2.0 inner half-size pixels (8 source px at 4K).
 		innerSettings.occlusionFill = false;
 		innerSettings.pixelTrust = false;    // the outer makes M6's mask (audit 2026-10-14: wasted work)
 		if (!all)
@@ -4562,6 +4621,10 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		else
 			inner->SetSettings(innerSettings);
 		inner->rescoreForTest = rescoreForTest;
+		inner->f83SmoothGuardForTest = f83SmoothGuardForTest;
+		inner->reciprocalSadForTest = reciprocalSadForTest;
+		inner->sourceLookupGuardForTest = sourceLookupGuardForTest;
+		inner->f101LocalChangeForTest = f101LocalChangeForTest;
 		inner->searchOnly = !all;
 		int innerPicture[4];
 		VpUnit::PictureRect::Halved(pictureGiven, innerPicture);
@@ -5324,13 +5387,12 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			pl_tex_destroy(gpu, &fadeState[1]);
 			fadeIndex = 0;
 		}
-		// F85: resolve shared grain level once per Estimate:
+		// F85/B1: resolve shared grain level once per Estimate (READ-ONLY — NEVER triggers an owner fill!):
 		//   1. explicit SetGrainLevel override
-		//   2. published kP10gGrainLevel from SkeletonMemo (TryReadPublishedGpu on a, b, or a-1)
-		//   3. retained prior-frame kP10gGrainLevel pin held across Begin (when !u7Cut and contiguous)
-		//   4. Acquire kP10gGrainLevel for frame a (never b, so F34 frame-t latching is undisturbed)
-		//   5. scalar grainSigmaHalf
-		//   6. otherwise grain = 0 with explicit "grain unknown (...)" status (never silent).
+		//   2. already-published kP10gGrainLevel from SkeletonMemo (TryReadPublishedGpu on a, b, or a-1)
+		//   3. retained prior-frame kP10gGrainLevel pin refreshed by RetainPublishedGrainLevel after readers ran
+		//   4. scalar grainSigmaHalf
+		//   5. otherwise grain = 0 with explicit "grain unknown (...)" status (never silent).
 		{
 			activeGrainTex = nullptr;
 			activeGrainVarScale = 0.0f;
@@ -5433,20 +5495,14 @@ if (b.x < blocks.x && b.y < blocks.y) {
 						resolvedOriginY = retainedGrainOrigin[1];
 						resolvedSource = "grain p10g (retained)";
 					}
-					if (!resolvedGrainTex && a.sequence != 0 &&
-						skeletonMemo->HasOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Gpu))
+					// B1/F85/S1: NEVER call skeletonMemo->Acquire(kP10gGrainLevel, ...) from the matcher!
+					// Doing so before the host offers frame t runs the single-frame law and latches Single,
+					// switching multi-frame grain separation off (and wasting full P10 splits when grain is off).
+					// Instead, rely strictly on already-published TryReadPublishedGpu results above or the
+					// retained pin refreshed after readers ran via RetainPublishedGrainLevel().
+					if (!resolvedGrainTex && grainUnknownWhy.empty())
 					{
-						VpSkeleton::AcquireResult acq = skeletonMemo->Acquire(
-							VpSkeleton::kP10gGrainLevel, a.sequence, VpSkeleton::AcquireForm::Gpu);
-						if (!retainPin(std::move(acq), a.sequence, "grain p10g (acquired)"))
-						{
-							const std::string cause = skeletonMemo->LastCause(VpSkeleton::kP10gGrainLevel);
-							grainUnknownWhy = cause.empty() ? "kP10gGrainLevel acquire failed" : ("kP10gGrainLevel: " + cause);
-						}
-					}
-					else if (!resolvedGrainTex && grainUnknownWhy.empty())
-					{
-						grainUnknownWhy = a.sequence == 0 ? "no frame sequence" : "no kP10gGrainLevel owner fill";
+						grainUnknownWhy = a.sequence == 0 ? "no frame sequence" : "kP10gGrainLevel not yet published";
 					}
 				}
 			}
@@ -5822,14 +5878,15 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				descriptors[numDescriptors++] = Sampled("picture", picture, false);
 			if (ofCostWeightTex)
 				descriptors[numDescriptors++] = Sampled("of_weight", weightSrc->ofWeight, false);
+			const bool useReciprocal = hasHalves && reciprocalSadForTest;
 			static ShaderHeaderCache consistencyHeaders;
 			const uint32_t cKey = (settings.blockTaper ? 1u : 0u) | (textureTol ? 2u : 0u) |
-				(withPicture ? 4u : 0u) | (ofTrust ? 8u : 0u) | (hasHalves ? 16u : 0u) |
+				(withPicture ? 4u : 0u) | (ofTrust ? 8u : 0u) | (useReciprocal ? 16u : 0u) |
 				(ofFbWaive ? 32u : 0u) | (ofCostWeightTex ? 64u : 0u);
 			const char* consistencyHeader = consistencyHeaders.Get(cKey, [&]() {
 				return std::string(settings.blockTaper ? "#define TAPER 1\n" : "") +
 					(textureTol ? "#define TEXTURE_TOL 1\n" : "") + (withPicture ? "#define PICTURE 1\n" : "") +
-					(ofTrust ? "#define OF_TRUST 1\n" : "") + (hasHalves ? "#define RECIPROCAL_SAD 1\n" : "") +
+					(ofTrust ? "#define OF_TRUST 1\n" : "") + (useReciprocal ? "#define RECIPROCAL_SAD 1\n" : "") +
 					(ofFbWaive ? "#define OF_FB_WAIVE 1\n" : "") +
 					(ofCostWeightTex ? "#define OF_COST_WEIGHT 1\n" : "");
 			});
@@ -6236,8 +6293,10 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		smoothDesc[numDesc++] = Storage("dst", field);
 		AppendGrainBindings(smoothDesc, numDesc, variables, numVars);
 		static ShaderHeaderCache smoothHeaders;
-		const char* header = smoothHeaders.Get(ActiveGrainMode(), [&]() {
-			return std::string(ActiveGrainDefine()) + VpMotion::SubpelGrainScoreGlsl() + SMOOTH_HEADER;
+		const uint32_t smoothKey = (ActiveGrainMode() << 1u) | (f83SmoothGuardForTest ? 1u : 0u);
+		const char* header = smoothHeaders.Get(smoothKey, [&]() {
+			return std::string(f83SmoothGuardForTest ? "#define F83_SMOOTH_GUARD 1\n" : "") +
+				ActiveGrainDefine() + VpMotion::SubpelGrainScoreGlsl() + SMOOTH_HEADER;
 		});
 		return Dispatch("VideoProcessor de-judder: vector smoothing (D3)", header, SMOOTH_BODY,
 			smoothDesc, numDesc, variables, numVars, blocksX, blocksY, 8);
@@ -6403,7 +6462,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			(settings.holdFeatherPx > 0.0f ? 512u : 0u) |
 			(settings.blockTaper ? 1024u : 0u) |
 			(settings.sourceWarpCatmull ? 2048u : 0u) |
-			(usePicTex ? 4096u : 0u);
+			(usePicTex ? 4096u : 0u) |
+			(sourceLookupGuardForTest ? 8192u : 0u);
 		static const char* const kWarpCatmullPicClampGlsl = R"GLSL(
 #undef DEFINE_CATMULL
 #define DEFINE_CATMULL(NAME, TEX) \
@@ -6433,6 +6493,7 @@ vec4 NAME(vec2 p) \
 				(pixel && settings.pixelTrustMotion ? "#define PIXEL_MOTION 1\n" : "") +
 				(landCheck ? "#define LAND_A 1\n" : "") +
 				(usePicTex ? "#define PIC_TEX 1\n" : "") +
+				(sourceLookupGuardForTest ? "#define SOURCE_LOOKUP_GUARD 1\n" : "") +
 				WarpHeader(settings, split, withCamera) + (fill ? FILL_HEADER : "") + (pixel ? FIELD_ALL_GLSL : "") +
 				(settings.sourceWarpCatmull ? std::string(GrainPreserve::CatmullGlsl()) + kWarpCatmullPicClampGlsl + WARP_SAMPLE_CATMULL : std::string(WARP_SAMPLE_BILINEAR));
 		});

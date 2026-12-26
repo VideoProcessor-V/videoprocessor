@@ -201,6 +201,8 @@ struct AheadCost {
     bool measured = false;
     JobClass cls = JobClass::Core;
     uint16_t declaredDepth = 0;     // the ahead depth the consumers declared (Core keeps at least this)
+    uint16_t backFrames = 0;        // per-product retained history (used when hasOwnBack is true)
+    bool hasOwnBack = false;
 };
 
 // S-C asks the DELAY BUDGET for its next LOWER ladder step (core/DelayBudget.h is the ONE owner of the queue length, ADR-0020; design

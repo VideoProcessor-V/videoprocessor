@@ -364,6 +364,14 @@ bool VpvHostAccess::ImplFn::RenderCrossfadeMix(
 	{
 		ChromaUpscale::ApplyCflHookOffsets(from, self.frameHooks, self.shaderSelection.requested,
 			self.pipelineSlots.OriginalPathway());
+		// F121: crossfade's non-main `from` pass shares frameHooks; prevent it from advancing residualSequence / rs_prev.
+		const bool prevAllowResidualStore = self.adaptiveDownscale.AllowResidualStore();
+		self.adaptiveDownscale.SetAllowResidualStore(false);
+		struct RestoreResidualStore {
+			AdaptiveDownscale::Module& mod;
+			bool prev;
+			~RestoreResidualStore() { mod.SetAllowResidualStore(prev); }
+		} restoreResidualStore{ self.adaptiveDownscale, prevAllowResidualStore };
 		ok = (self.d3d11 && self.d3d11->gpu) &&
 			self.crossfadeMixer.RenderFrom(self.renderer, self.d3d11->gpu, from, destination, parameters, late);
 	}

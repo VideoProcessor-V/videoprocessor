@@ -1454,6 +1454,21 @@ bool VpvHostAccess::TryResolveQueueTarget(
 						}
 						out = qSize;
 					}
+					else if (!holdOwnsCutTimer && queueFixes &&
+						VpQueueRules::ShouldSkipUnaffordableRecovery(oldestMs, out, evalHz, elapsedRenderMs))
+					{
+						// F43: stale backlog whose active draw already exceeds the recovery budget cannot afford
+						// a cut-hide deferral; surface the skip visibly and proceed immediately to recovery.
+						rs->m_queueFlight.driftDropCutWaitStartQpc = 0;
+						const uint64_t skips =
+							rs->m_unaffordableRecoverySkipCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+						if (skips == 1u || (skips % 30u) == 0u)
+						{
+							DebugLog::Log(
+								"VP queue unaffordable recovery skip (F43): count=%llu qSize=%zu target=%zu evalHz=%.3f oldestMs=%.2f renderMs=%.2f",
+								static_cast<unsigned long long>(skips), qSize, out, evalHz, oldestMs, elapsedRenderMs);
+						}
+					}
 					else if (!holdOwnsCutTimer && queueFixes && elapsedRenderMs < VpQueueRules::RenderStallThresholdMs(evalHz))
 					{
 						// F45: bounded cut-hide wait on non-stall stale/drift backlog drops (frame-count mode;
@@ -1524,6 +1539,18 @@ namespace
 		int32_t beforeStopVpvClearedTeardownFields = 0;
 		int32_t beforeStopPlainNoRendererState = 0;
 		int32_t originalPathwayPreservedAllFiveHooks = 0;
+	};
+
+	struct VpvUnaffordableRecoveryOut
+	{
+		int32_t unaffordableSkipped = 0;
+		int32_t unaffordableSkipCountDelta = 0;
+		int32_t unaffordableCutTimerCleared = 0;
+		int32_t affordableNotSkipped = 0;
+		int32_t affordableDeferred = 0;
+		int32_t affordableCutTimerArmed = 0;
+		int32_t targetObserved = 0;
+		int32_t qSizeObserved = 0;
 	};
 
 	struct QueueFlightNoopCallback final : IRendererCallback
@@ -1769,8 +1796,122 @@ int VpvHostAccess::RendererState::RunQueueFlightCycleForTest(void* outVoid) noex
 	}
 }
 
+int VpvHostAccess::RendererState::RunUnaffordableRecoveryForTest(void* outVoid) noexcept
+{
+	VpvUnaffordableRecoveryOut* out = static_cast<VpvUnaffordableRecoveryOut*>(outVoid);
+	if (!out)
+		return -1;
+	*out = VpvUnaffordableRecoveryOut{};
+	try
+	{
+		LARGE_INTEGER qpcFreq{};
+		if (!QueryPerformanceFrequency(&qpcFreq) || qpcFreq.QuadPart <= 0)
+			return -1;
+
+		QueueFlightNoopCallback callback;
+		struct ImplTag { int x = 0; } implHost;
+		const double hz = 23.976;
+		if (!VpvHostAccess::RegisterSceneTestHost(&implHost, hz))
+			return -1;
+		struct ScopedHost { const void* h; ~ScopedHost() { VpvHostAccess::UnregisterSceneTestHost(h); } } hostGuard{ &implHost };
+
+		std::unique_ptr<Vpv::Renderer> vpv(new Vpv::Renderer(
+			callback, 12, nullptr, nullptr, false, 0, VideoConversionOverride(), false));
+		VpvHostAccess::SetUnattachedOriginalLock(*vpv, false);
+		RendererState& rs = VpvHostStore::RendererOf(*vpv);
+
+		struct ScopedBindImpl
+		{
+			RendererState& rsRef;
+			ScopedBindImpl(RendererState& rsr, const void* p) : rsRef(rsr) { rsRef.m_testImplKey = p; }
+			~ScopedBindImpl() { rsRef.m_testImplKey = nullptr; }
+		};
+		ScopedBindImpl bindGuard(rs, &implHost);
+
+		std::lock_guard<std::mutex> qg(vpv->m_queueMutex);
+		vpv->m_useFrameQueue = true;
+		vpv->m_frameQueueDesiredDepth = 3u;
+		vpv->m_frameQueueMaxSize = 8u;
+		vpv->m_measuredFrameRate.store(hz, std::memory_order_relaxed);
+		rs.m_queueTimingFixes.store(true, std::memory_order_relaxed);
+		rs.m_lowLatencyQueue.store(false, std::memory_order_release);
+		const size_t target = VpvHostInternal::ResolveSteadyQueueTarget(vpv.get(), 3u, 3u, 8u);
+		const size_t qSize = target + 1u;
+		vpv->m_frameQueue.clear();
+		for (size_t i = 0; i < qSize; ++i)
+			vpv->m_frameQueue.emplace_back();
+		out->targetObserved = static_cast<int32_t>(target);
+		out->qSizeObserved = static_cast<int32_t>(qSize);
+
+		const double periodMs = 1000.0 / hz;
+		const double budgetMs = static_cast<double>(target) * periodMs;
+		const double freqPerMs = static_cast<double>(qpcFreq.QuadPart) / 1000.0;
+
+		// Case A: stale backlog (excess age = 4*T > 3*T) + unaffordable draw (budget + 50 ms)
+		// must take the F43 ShouldSkipUnaffordableRecovery branch, clear the cut-hide timer,
+		// increment m_unaffordableRecoverySkipCount, and keep out == target (no deferral).
+		{
+			const int64_t nowQpc = PerformanceCounterNow();
+			if (nowQpc <= 0)
+				return -1;
+			vpv->m_frameQueue.front().enqueueQpc = nowQpc - static_cast<int64_t>((budgetMs + 4.0 * periodMs + 50.0) * freqPerMs + 0.5);
+			rs.m_queueFlight.dequeuedRenderInFlight = true;
+			rs.m_queueFlight.dequeuedCadenceRepeatInFlight = false;
+			rs.m_queueFlight.dequeuedMeasuredRateHz = hz;
+			rs.m_queueFlight.dequeuedRenderStartQpc = nowQpc - static_cast<int64_t>((budgetMs + 50.0) * freqPerMs + 0.5);
+			rs.m_queueFlight.driftDropCutWaitStartQpc = nowQpc;
+			rs.m_queueFlight.ArmPostRenderBacklogCheckLocked(false, vpv->m_queueGeneration, ::GetCurrentThreadId());
+
+			const uint64_t skipsBefore = rs.m_unaffordableRecoverySkipCount.load(std::memory_order_relaxed);
+			size_t resolvedA = 0;
+			const bool okA = VpvHostAccess::TryResolveQueueTarget(*vpv, resolvedA);
+			const uint64_t skipsAfter = rs.m_unaffordableRecoverySkipCount.load(std::memory_order_relaxed);
+
+			out->unaffordableSkipped = (okA && resolvedA == target) ? 1 : 0;
+			out->unaffordableSkipCountDelta = (skipsAfter == skipsBefore + 1u) ? 1 : 0;
+			out->unaffordableCutTimerCleared = (rs.m_queueFlight.driftDropCutWaitStartQpc == 0) ? 1 : 0;
+		}
+
+		// Case B (negative control): same stale backlog (excess age = 4*T) + affordable draw (5 ms)
+		// must NOT increment m_unaffordableRecoverySkipCount and must defer via the cut-hide timer.
+		{
+			const int64_t nowQpc = PerformanceCounterNow();
+			if (nowQpc <= 0)
+				return -1;
+			vpv->m_frameQueue.front().enqueueQpc = nowQpc - static_cast<int64_t>((budgetMs + 4.0 * periodMs + 50.0) * freqPerMs + 0.5);
+			rs.m_queueFlight.dequeuedRenderInFlight = true;
+			rs.m_queueFlight.dequeuedCadenceRepeatInFlight = false;
+			rs.m_queueFlight.dequeuedMeasuredRateHz = hz;
+			rs.m_queueFlight.dequeuedRenderStartQpc = nowQpc - static_cast<int64_t>(5.0 * freqPerMs + 0.5);
+			rs.m_queueFlight.driftDropCutWaitStartQpc = 0;
+			rs.m_queueFlight.ArmPostRenderBacklogCheckLocked(false, vpv->m_queueGeneration, ::GetCurrentThreadId());
+
+			const uint64_t skipsBefore = rs.m_unaffordableRecoverySkipCount.load(std::memory_order_relaxed);
+			size_t resolvedB = 0;
+			const bool okB = VpvHostAccess::TryResolveQueueTarget(*vpv, resolvedB);
+			const uint64_t skipsAfter = rs.m_unaffordableRecoverySkipCount.load(std::memory_order_relaxed);
+
+			out->affordableNotSkipped = (skipsAfter == skipsBefore) ? 1 : 0;
+			out->affordableDeferred = (okB && resolvedB == qSize) ? 1 : 0;
+			out->affordableCutTimerArmed = (rs.m_queueFlight.driftDropCutWaitStartQpc > 0) ? 1 : 0;
+		}
+
+		return 1;
+	}
+	catch (...)
+	{
+		return -1;
+	}
+}
+
 extern "C" __declspec(dllexport) int __cdecl
 VideoProcessorLibplaceboQueueFlightCycleForTest(VpvQueueFlightCycleOut* out)
 {
 	return VpvHostAccess::RendererState::RunQueueFlightCycleForTest(out);
+}
+
+extern "C" __declspec(dllexport) int __cdecl
+VideoProcessorLibplaceboUnaffordableRecoveryForTest(VpvUnaffordableRecoveryOut* out)
+{
+	return VpvHostAccess::RendererState::RunUnaffordableRecoveryForTest(out);
 }

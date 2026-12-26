@@ -168,10 +168,12 @@ namespace LedDrive
 		// neutral non-video repaint BEFORE the projector light is raised.
 		using IdleRepaintCallback = std::function<void()>;
 		void SetIdleRepaintCallback(IdleRepaintCallback callback);
-		// F131: called by DynamicDriveFrame::DecideFrame on non-video redraws (pause menu or idle-restore
-		// neutral repaint). Does NOT reset lastFrameWallMs (idle timer) and emits gain = 1.0 when an idle
-		// neutral repaint is pending or active.
+		// F131: called by DynamicDriveFrame::DecideFrame on non-video redraws (currently wired for
+		// idle-restore neutral repaint; host menu redraw is not connected). Does NOT reset
+		// lastFrameWallMs (idle timer) and emits gain = 1.0 when an idle neutral repaint is pending or active.
 		CompensationGain BeginNonVideoRedraw();
+		// S5 (F131): lock-free check for whether led_idle_restore_s is enabled (> 0).
+		bool IdleRestoreEnabled() const { return idleRestoreEnabledAtomic.load(std::memory_order_acquire); }
 		// F131: true after led_idle_restore_s expired and requested a neutral non-video repaint, until
 		// NotifyNeutralRedrawShown() completes the deferred projector light raise (or video resumes).
 		bool IdleRestoreAwaitingNeutralRedraw() const;
@@ -444,6 +446,8 @@ namespace LedDrive
 		double neutralRedrawRequestWallMs = -1.0;
 		int neutralRedrawAttempts = 0;
 		bool scriptIdleRestorePending = false;
+		// S5 (F131): lock-free mirror of (led.idleRestoreS > 0) so the host skips pre-comp capture when off.
+		std::atomic<bool> idleRestoreEnabledAtomic{ false };
 		// F132: true while retrying a port missing at startup with exponential back-off.
 		std::atomic<bool> startupRetryingPort{ false };
 
