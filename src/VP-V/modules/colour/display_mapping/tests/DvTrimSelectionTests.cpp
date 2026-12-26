@@ -582,8 +582,11 @@ namespace Tests
 
 				Assert::IsTrue(maxParamStep(below.params, above.params) < 2e-3,
 					L"no jump across 100 nits across all scalar+vector trims");
-				Assert::AreEqual(below.params.base.slope, atHi.params.base.slope, 1e-9, L"at 600 nits L8 value is kept");
-				Assert::AreEqual(below.params.midContrast, atHi.params.midContrast, 1e-9, L"at 600 nits L8 midContrast is kept");
+				const double fadeToMaster = static_cast<double>(pq4000 - pq600) / static_cast<double>(pq4000 - pq100);
+				const double expectedSlopeHi = 1.0 + (below.params.base.slope - 1.0) * fadeToMaster;
+				const double expectedMidHi = below.params.midContrast * fadeToMaster;
+				Assert::AreEqual(expectedSlopeHi, atHi.params.base.slope, 1e-3, L"at 600 nits L8 fades smoothly toward neutral at master peak");
+				Assert::AreEqual(expectedMidHi, atHi.params.midContrast, 1e-3, L"at 600 nits L8 midContrast fades smoothly toward neutral");
 			}
 
 			// Case 1B: Unbracketed L2 (!l2HasLow: L2 has ONLY 600-nit trim > l8MaxPq 2081; L8 has resolved index 1 + unresolved index 28).
@@ -797,7 +800,9 @@ namespace Tests
 				Assert::AreEqual(below.params.midContrast, above.params.midContrast, 1e-3);
 				Assert::AreEqual(below.targetMaxNits, above.targetMaxNits, 0.2);
 				Assert::IsTrue(std::abs(below.msWeight - above.msWeight) <= 2, L"msWeight stays continuous across 100 nits");
-				Assert::AreEqual(below.params.base.slope, atHi.params.base.slope, 1e-9);
+				const double fadeToMaster = static_cast<double>(pq4000 - pq600) / static_cast<double>(pq4000 - pq100);
+				const double expectedSlopeHi = 1.0 + (below.params.base.slope - 1.0) * fadeToMaster;
+				Assert::AreEqual(expectedSlopeHi, atHi.params.base.slope, 1e-3);
 			}
 
 			// 2. Lower-tail crossover (s.displayPq < l8MinPq): L8 resolved at 300 & 1000 nits via L10 (so L8 brackets [300, 1000]),

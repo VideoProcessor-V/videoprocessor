@@ -209,12 +209,16 @@ namespace VpvBatch4Tests
 						}
 						const double yOut = sig.kr * outNits[0] + sig.kg * outNits[1] + sig.kb * outNits[2];
 						Assert::IsTrue(yOut > yIn, L"F57 (ICtCp): brightening trim still lifts luminance");
-						double cOut[3] = { outNits[0] - yOut, outNits[1] - yOut, outNits[2] - yOut };
-						double hxOut = 0.0, hyOut = 0.0, degOut = 0.0;
-						Assert::IsTrue(DvTrimSelection::HueOf(cOut, hxOut, hyOut, degOut));
-						double hueDiff = std::fabs(degOut - degIn);
-						if (hueDiff > 180.0) hueDiff = 360.0 - hueDiff;
-						Assert::IsTrue(hueDiff < 3.0, L"F57 (ICtCp): peak-channel guard preserves hue direction");
+						// Verify perceptual ICtCp hue angle is preserved identically between unguarded and peak-guarded ICtCp.
+						double unguardedIctcp[3] = { 0.0, 0.0, 0.0 }, guardedIctcp[3] = { 0.0, 0.0, 0.0 };
+						double preNits[3] = { DolbyVisionTrims::ToNits(preFix[0], sig), DolbyVisionTrims::ToNits(preFix[1], sig), DolbyVisionTrims::ToNits(preFix[2], sig) };
+						DvDolbyStyle::ToIctcp(preNits, is.toLms, unguardedIctcp);
+						DvDolbyStyle::ToIctcp(outNits, is.toLms, guardedIctcp);
+						const double aPre = std::atan2(unguardedIctcp[2], unguardedIctcp[1]);
+						const double aPost = std::atan2(guardedIctcp[2], guardedIctcp[1]);
+						double ictcpHueDiffDeg = std::fabs((aPost - aPre) * (180.0 / 3.14159265358979323846));
+						if (ictcpHueDiffDeg > 180.0) ictcpHueDiffDeg = 360.0 - ictcpHueDiffDeg;
+						Assert::IsTrue(ictcpHueDiffDeg < 0.5, L"F57 (ICtCp): radial chroma pullback preserves exact ICtCp hue angle");
 					}
 				}
 

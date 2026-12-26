@@ -920,7 +920,7 @@ namespace TextureRestoreTestsNs
 					share[k] += (eo.e1 + eo.e2) / (ei.e1 + ei.e2) / 5.0;
 					ForTilesIn(model, bw / 2 + bw / 8, 0, bw, bh, [&](const TextureRestoreModel::TileDebug& d) { defocusGain[k] = (std::max)(defocusGain[k], (std::max)(d.gT1, d.gT2) - 1.0); });
 				}
-				Assert::AreEqual(k == 0 ? 16 : 32, model.Tile(), L"the tile scales with GrainScale");
+				Assert::AreEqual(k == 0 ? 32 : 64, model.Tile(), L"the tile scales with 1080p-relative Scale (A4)");
 			}
 			char text[200];
 			snprintf(text, sizeof(text), "in-focus band energy x%.3f (2160) x%.3f (4320 at 2x); defocused texture gain-1 %.4f / %.4f", share[0], share[1], defocusGain[0], defocusGain[1]);
@@ -2714,8 +2714,8 @@ namespace TextureRestoreTestsNs
 					// over SourcePlanes with empty container crop (matching P5 hardcoded letterbox/pillarbox bars).
 					const pl_frame pf0 = LumaFrame(t0.tex), pf1 = LumaFrame(t1.tex);
 					const double cu = VpvGpu::CodeUnit(t0.tex, pf0.repr.bits, 10);
-					const int laneB = RegionEvidence::BlockSizeFor(H);
-					const double laneScale = static_cast<double>(laneB) / 16.0;
+					const double laneScale = GrainSplit::Gpu::LumaSplitScaleForHeight(H);
+					const int laneB = GrainSplit::Gpu::BlockFor(laneScale);
 					const VpSkeleton::VariantKey laneKey = GrainSplit::Gpu::VariantFor(W, H, laneScale, 10);
 
 					struct SplitGuard {

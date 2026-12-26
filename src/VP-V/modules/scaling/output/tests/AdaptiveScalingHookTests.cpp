@@ -598,6 +598,7 @@ namespace VideoProcessorTest
 				});
 
 				AdaptiveDownscale::Settings grain;
+				grain.wBase = 1.0f;
 				grain.grainFloor = 0.25f;
 				AdaptiveDownscale::GrainLevelSource gls;
 				gls.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };

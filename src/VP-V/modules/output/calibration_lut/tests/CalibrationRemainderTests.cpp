@@ -993,7 +993,9 @@ namespace VideoProcessorTest
 
 				// Re-applying with a different run gamma (2.6) updates hdr_tone_map_target_gamma cleanly.
 				stamp.second = 1;
-				const ApplyOutcome out26 = ApplyCalibrationToConfig(cfgPath, "Rec709", folder, slots, stamp, 2.6);
+				const RunFolder folder26 = BuildRunFolder(folderPath, "Projector", stamp);
+				Assert::IsTrue(CreateFolders(folder26.runDir, err));
+				const ApplyOutcome out26 = ApplyCalibrationToConfig(cfgPath, "Rec709", folder26, slots, stamp, 2.6);
 				Assert::IsTrue(out26.ok, std::wstring(out26.error.begin(), out26.error.end()).c_str());
 				Assert::IsTrue(doc.Load(std::wstring(cfgPath.begin(), cfgPath.end()), werr), werr.c_str());
 				Assert::IsTrue(ConfigEditorCore::ValidateCandidate(doc, werr), werr.c_str());

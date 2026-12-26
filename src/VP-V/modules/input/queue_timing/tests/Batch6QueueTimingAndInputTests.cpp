@@ -388,7 +388,8 @@ namespace VideoProcessorTest
 			size_t avrDrops = 0;
 			runTwoHourSim(LatencyMode::AvrSafe, false, avrFirst, avrLast, avrMax, avrDrops);
 			Assert::IsTrue(avrDrops > 50u && avrDrops < 120u);
-			Assert::IsTrue(std::fabs(avrLast - avrFirst) < 5.0);
+			// Derived 1/4-frame sawtooth-window tolerance (at 24 Hz, 1 frame = 41.67 ms; 600 s = 7.2 drop cycles).
+			Assert::IsTrue(std::fabs(avrLast - avrFirst) < 0.25 * kDispPeriodMs);
 			Assert::IsTrue(avrLast < 260.0);
 
 			// F8 Standard (250 ms, 1-ahead padded hold): stays steady over 2 hours with zero creep!
@@ -396,7 +397,7 @@ namespace VideoProcessorTest
 			size_t stdDrops = 0;
 			runTwoHourSim(LatencyMode::Standard, false, stdFirst, stdLast, stdMax, stdDrops);
 			Assert::IsTrue(stdDrops > 50u && stdDrops < 120u);
-			Assert::IsTrue(std::fabs(stdLast - stdFirst) < 5.0);
+			Assert::IsTrue(std::fabs(stdLast - stdFirst) < 0.25 * kDispPeriodMs);
 			Assert::IsTrue(stdLast < 310.0);
 
 			// Negative control (pre-fix hold OFF falling back to 5-frame frame-count queue on 24 on 24 AVR):

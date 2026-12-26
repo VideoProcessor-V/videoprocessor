@@ -1602,7 +1602,7 @@ namespace NeonAuditFixTdStage4Ns
 						gsSplit[i * 4u + 3u] = static_cast<float>(cleanCode); // base = cleanCode, s1 = s2 = 0
 					}
 				}
-				const double splitScale = static_cast<double>(RegionEvidence::BlockSizeFor(kH)) / 16.0;
+				const double splitScale = GrainSplit::Gpu::LumaSplitScaleForHeight(kH);
 				const int expectedB = GrainSplit::Gpu::BlockFor(splitScale);
 				const int gsBW = (kW + expectedB - 1) / expectedB;
 				const int gsBH = (kH + expectedB - 1) / expectedB;
@@ -1951,7 +1951,7 @@ namespace NeonAuditFixTdStage4Ns
 			ve.latestSeq = 14u;
 
 			const int hostKey = 101;
-			const double p10Scale = static_cast<double>(RegionEvidence::BlockSizeFor(kH)) / 16.0;
+			const double p10Scale = GrainSplit::Gpu::LumaSplitScaleForHeight(kH);
 			const int p10B = GrainSplit::Gpu::BlockFor(p10Scale);
 			const int gsBW = (kW + p10B - 1) / p10B;
 			const int gsBH = (kH + p10B - 1) / p10B;
@@ -2307,7 +2307,7 @@ namespace NeonAuditFixTdStage4Ns
 				}
 			};
 
-			const double fP10Scale = static_cast<double>(RegionEvidence::BlockSizeFor(kFullH)) / 16.0;
+			const double fP10Scale = GrainSplit::Gpu::LumaSplitScaleForHeight(kFullH);
 			const int fP10B = GrainSplit::Gpu::BlockFor(fP10Scale);
 			const int fGsBW = (kFullW + fP10B - 1) / fP10B;
 			const int fGsBH = (kFullH + fP10B - 1) / fP10B;
@@ -2596,7 +2596,7 @@ namespace NeonAuditFixTdStage4Ns
 			tY3.tex = CreateR16Plane(wf.gpu, kW, kH, toP010(y3Blur));
 			tUv.tex = CreateRg16Plane(wf.gpu, kW / 2, (kH + 1) / 2, 512u, 512u);
 
-			const double zP10Scale = static_cast<double>(RegionEvidence::BlockSizeFor(kH)) / 16.0;
+			const double zP10Scale = GrainSplit::Gpu::LumaSplitScaleForHeight(kH);
 			const int zP10B = GrainSplit::Gpu::BlockFor(zP10Scale);
 			const int zGsBW = (kW + zP10B - 1) / zP10B;
 			const int zGsBH = (kH + zP10B - 1) / zP10B;

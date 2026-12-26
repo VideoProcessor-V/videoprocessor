@@ -107,25 +107,26 @@ namespace RebaseWarmupTest
 
 		TEST_METHOD(SlowWarmupKeepsHoldingAndSaysSoOnce)
 		{
-			// SID-23 (AUDIT-3-8-A §5 granted): Pending at any time keeps holding on the current path
-			// (allow=false, bypass=false, failed=false, pending=true, visibleNotice=true), logs once, and Ready releases.
+			// SID-23 (AUDIT-3-8-A §5 granted): Pending past kVisibleHoldSeconds (stepping inside kEpochGraceSeconds)
+			// keeps holding on the current path (allow=false, bypass=false, failed=false, pending=true, visibleNotice=true),
+			// logs once, and Ready releases cleanly.
 			Gate gate;
 			gate.Evaluate(true, "k", "1920x1080", Status::Missing, 0.0);
-			const Step slow = gate.Evaluate(true, "k", "1920x1080", Status::Pending, Gate::kTimeoutSeconds + 1.0);
+			const Step slow = gate.Evaluate(true, "k", "1920x1080", Status::Pending, 3.0);
 			Assert::IsFalse(slow.allow);
 			Assert::IsFalse(slow.bypass);
 			Assert::IsFalse(slow.failed);
 			Assert::IsTrue(slow.pending);
 			Assert::IsTrue(slow.visibleNotice);
 			Assert::IsFalse(slow.log.empty(), L"slow warm-up logs once");
-			const Step again = gate.Evaluate(true, "k", "1920x1080", Status::Pending, Gate::kTimeoutSeconds + 2.0);
+			const Step again = gate.Evaluate(true, "k", "1920x1080", Status::Pending, 4.0);
 			Assert::IsFalse(again.allow);
 			Assert::IsFalse(again.bypass);
 			Assert::IsFalse(again.failed);
 			Assert::IsTrue(again.pending);
 			Assert::IsTrue(again.visibleNotice);
 			Assert::IsTrue(again.log.empty());
-			const Step done = gate.Evaluate(true, "k", "1920x1080", Status::Ready, Gate::kTimeoutSeconds + 3.0);
+			const Step done = gate.Evaluate(true, "k", "1920x1080", Status::Ready, 5.0);
 			Assert::IsTrue(done.allow, L"a late completion is still honoured");
 		}
 
@@ -178,7 +179,7 @@ namespace RebaseWarmupTest
 			// SID-23 (AUDIT-3-8-A §5 granted): Pending holds with visible notice (never claims native, no on-demand bypass).
 			Gate gate;
 			gate.Evaluate(true, "k", "1920x1080", Status::Missing, 0.0);
-			const Step slow = gate.Evaluate(true, "k", "1920x1080", Status::Pending, Gate::kTimeoutSeconds + 1.0);
+			const Step slow = gate.Evaluate(true, "k", "1920x1080", Status::Pending, 3.0);
 			Assert::IsFalse(slow.allow);
 			Assert::IsFalse(slow.bypass);
 			Assert::IsFalse(slow.failed);
@@ -217,18 +218,24 @@ namespace RebaseWarmupTest
 		{
 			Gate gate;
 			gate.Evaluate(true, "k", "1920x1080", Status::Missing, 0.0);
+			for (double t = 5.0; t < 45.0; t += 5.0)
+				Assert::IsFalse(gate.Evaluate(true, "k", "1920x1080", Status::Pending, t).allow);
 			const Step t1 = gate.Evaluate(true, "k", "1920x1080", Status::Pending, 46.0);
 			Assert::IsFalse(t1.allow);
 			Assert::IsFalse(t1.bypass);
 			Assert::IsFalse(t1.failed);
 			Assert::IsTrue(t1.pending);
 			Assert::IsTrue(t1.visibleNotice);
-			Assert::IsFalse(t1.log.empty(), L"visible notice logged once");
+			Assert::IsTrue(t1.log.empty(), L"visible notice already logged once at >2s");
 			Assert::IsFalse(t1.status.empty());
+			for (double t = 50.0; t < 60.0; t += 5.0)
+				Assert::IsFalse(gate.Evaluate(true, "k", "1920x1080", Status::Pending, t).allow);
 			const Step mid = gate.Evaluate(true, "k", "1920x1080", Status::Pending, 60.0);
 			Assert::IsFalse(mid.allow);
 			Assert::IsTrue(mid.pending && mid.visibleNotice);
 			Assert::IsTrue(mid.log.empty(), L"logged once");
+			for (double t = 65.0; t < 90.0; t += 5.0)
+				Assert::IsFalse(gate.Evaluate(true, "k", "1920x1080", Status::Pending, t).allow);
 			const Step t2 = gate.Evaluate(true, "k", "1920x1080", Status::Pending, 92.0);
 			Assert::IsFalse(t2.allow);
 			Assert::IsFalse(t2.bypass);

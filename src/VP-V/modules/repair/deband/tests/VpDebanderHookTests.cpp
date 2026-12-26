@@ -2586,9 +2586,7 @@ namespace VideoProcessorTest
 				VpSkeleton::OwnerFill compactP10Fill;
 				compactP10Fill.view = true;
 				compactP10Fill.frameScoped = true;
-				compactP10Fill.variantAxes = VpSkeleton::VariantKey::kAxisSize
-					| VpSkeleton::VariantKey::kAxisScale
-					| VpSkeleton::VariantKey::kAxisCodeUnit;
+				compactP10Fill.variantAxes = GrainSplit::Gpu::VariantOwner::ServedAxes();
 				compactP10Fill.fill = [&compactFrame](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
 					out.gpu.resource = &compactFrame;
 					out.gpu.width = static_cast<uint32_t>(compactFrame.w);
@@ -3972,10 +3970,10 @@ if (p.x < sz.x && p.y < sz.y) {
 			for (const ResCase& rc : cases)
 			{
 				const int W = rc.w, H = rc.h;
-				const int laneB = RegionEvidence::BlockSizeFor(H);
-				const double laneScale = static_cast<double>(laneB) / 16.0;
-				Assert::AreEqual(rc.expectedScale, laneScale, 1e-9,
-					ExtendedRangeGpuProbe::ToWide(std::string(rc.name) + ": canonical lane scale matches BlockSizeFor(H)/16").c_str());
+				const double laneScale = GrainSplit::Gpu::LumaSplitScaleForHeight(H);
+				const int laneB = GrainSplit::Gpu::BlockFor(laneScale);
+				Assert::AreEqual(GrainSplit::Gpu::LumaSplitScaleForHeight(rc.h), laneScale, 1e-9,
+					ExtendedRangeGpuProbe::ToWide(std::string(rc.name) + ": canonical lane scale matches LumaSplitScaleForHeight(H)").c_str());
 
 				// Non-trivial shallow banded gradient + mild grain so deband output is non-vacuous.
 				std::mt19937 rng(static_cast<unsigned>(rc.h));

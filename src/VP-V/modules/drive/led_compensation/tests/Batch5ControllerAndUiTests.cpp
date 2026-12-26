@@ -199,7 +199,12 @@ namespace LedDriveTests
 
 			std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
 			FallbackStatus::Registry fallbacks;
-			LedDrive::DynamicDriveFrame frame(walkObserver, fallbacks, CustomHookChain::Loader{});
+			static pl_hook s_stubCompHook{};
+			CustomHookChain::Loader stubLoader{
+				[](const std::string&, std::string& source, std::string&) { source = "//!HOOK PREOUTPUT\n"; return true; },
+				[](const std::string&) -> const pl_hook* { return &s_stubCompHook; },
+				[](const pl_hook*& hook) { hook = nullptr; } };
+			LedDrive::DynamicDriveFrame frame(walkObserver, fallbacks, stubLoader);
 			frame.PublishModule(module);
 
 			SimpleFrameInputs facts;
@@ -483,7 +488,12 @@ namespace LedDriveTests
 
 			std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
 			FallbackStatus::Registry fallbacks;
-			LedDrive::DynamicDriveFrame frame(walkObserver, fallbacks, CustomHookChain::Loader{});
+			static pl_hook s_stubCompHook{};
+			CustomHookChain::Loader stubLoader{
+				[](const std::string&, std::string& source, std::string&) { source = "//!HOOK PREOUTPUT\n"; return true; },
+				[](const std::string&) -> const pl_hook* { return &s_stubCompHook; },
+				[](const pl_hook*& hook) { hook = nullptr; } };
+			LedDrive::DynamicDriveFrame frame(walkObserver, fallbacks, stubLoader);
 			frame.PublishModule(module);
 
 			// Host repaint callback captures exact projector light AT the moment repaint is requested.
@@ -628,7 +638,12 @@ namespace LedDriveTests
 
 			std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
 			FallbackStatus::Registry fallbacks;
-			LedDrive::DynamicDriveFrame frame(walkObserver, fallbacks, CustomHookChain::Loader{});
+			static pl_hook s_stubCompHook{};
+			CustomHookChain::Loader stubLoader{
+				[](const std::string&, std::string& source, std::string&) { source = "//!HOOK PREOUTPUT\n"; return true; },
+				[](const std::string&) -> const pl_hook* { return &s_stubCompHook; },
+				[](const pl_hook*& hook) { hook = nullptr; } };
+			LedDrive::DynamicDriveFrame frame(walkObserver, fallbacks, stubLoader);
 			frame.PublishModule(module);
 
 			SimpleFrameInputs facts;
@@ -782,6 +797,8 @@ namespace LedDriveTests
 					L"D-S2 precondition: ordinary default fade must NOT engage custom dim");
 				maxCntrDuringFade = (std::max)(maxCntrDuringFade, module.AssistContrast());
 				const double product = module.ModelledContrastLight() * g.gain;
+				if (f == 0)
+					continue; // frame 0 enters the fade from highlight peak; hold latches from frame 1 onward
 				if (!enteredFade)
 				{
 					entryProduct = product;

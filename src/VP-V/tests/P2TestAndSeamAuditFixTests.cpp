@@ -2006,11 +2006,19 @@ namespace P2TestAndSeamAuditFixTestsNs
 
 			// 5. Granted reload check (AUDIT-3-8-A §5): pathway change read from reloaded vpv.cfg reaches the renderer.
 			{
+				const bool prevOriginal = Vpv::RunningPathway::Original();
+				struct RestorePathwayGuard { bool prev; ~RestorePathwayGuard() { Vpv::RunningPathway::Store(prev); } } restoreGuard{ prevOriginal };
+
 				SettingsTestSupport::ScopedSplitConfigDir reloadDir(
 					"vp-seam28-reload",
 					"[general]\nrenderer: VP Renderer\n",
 					"[vpv]\npipeline_original_pathway: on\n");
-				Assert::IsTrue(Vpv::RunningPathway::LatchFromConfigurationFile(reloadDir.hostPath));
+				ConfigFile host1, eff1;
+				Assert::IsTrue(host1.Load(reloadDir.hostPath, ConfigFile::ReadPolicy::Fresh));
+				Assert::IsTrue(Vpv::SidecarConfig::LoadEffective(host1, eff1));
+				std::string pathwayVal1;
+				const bool orig1 = eff1.TryGetString("vpv", "pipeline_original_pathway", pathwayVal1) && pathwayVal1 == "on";
+				Vpv::RunningPathway::Store(orig1);
 				Assert::IsTrue(VpvCalls::SyncRunningPathway(&attachedRenderer, Vpv::RunningPathway::Original()));
 				Assert::IsTrue(Vpv::RunningPathway::Original(),
 					L"SEAM-28 reload: pathway=on in vpv.cfg reaches renderer as Original");
@@ -2020,7 +2028,12 @@ namespace P2TestAndSeamAuditFixTestsNs
 					reloadDir.hostPath,
 					"[general]\nrenderer: VP Renderer\n",
 					"[vpv]\npipeline_original_pathway: off\n");
-				Assert::IsTrue(Vpv::RunningPathway::LatchFromConfigurationFile(reloadDir.hostPath));
+				ConfigFile host2, eff2;
+				Assert::IsTrue(host2.Load(reloadDir.hostPath, ConfigFile::ReadPolicy::Fresh));
+				Assert::IsTrue(Vpv::SidecarConfig::LoadEffective(host2, eff2));
+				std::string pathwayVal2;
+				const bool orig2 = eff2.TryGetString("vpv", "pipeline_original_pathway", pathwayVal2) && pathwayVal2 == "on";
+				Vpv::RunningPathway::Store(orig2);
 				Assert::IsTrue(VpvCalls::SyncRunningPathway(&attachedRenderer, Vpv::RunningPathway::Original()));
 				Assert::IsFalse(Vpv::RunningPathway::Original(),
 					L"SEAM-28 reload: pathway=off in reloaded vpv.cfg reaches renderer as VP-V");

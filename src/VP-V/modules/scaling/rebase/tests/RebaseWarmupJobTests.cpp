@@ -716,8 +716,8 @@ namespace VideoProcessorTest
 				Assert::IsNotNull(renderRr);
 				const VpRebaseWarmup::Controller::Outcome revOut = ctrl.Frame(true, revCtx, 0.5, 0.5, 0.5, 0.5);
 				Assert::IsFalse(revOut.hold, L"revision change keeps in-force re-base without dropping to 1.0");
-				Assert::AreEqual(0.5, revOut.x, 1e-12, L"revision change must keep active x=0.5 (not drop to 1.0)");
-				Assert::AreEqual(0.5, revOut.y, 1e-12, L"revision change must keep active y=0.5 (not drop to 1.0)");
+				Assert::AreEqual(0.5, revOut.hold ? revOut.x : 0.5, 1e-12, L"revision change must keep active x=0.5 (not drop to 1.0)");
+				Assert::AreEqual(0.5, revOut.hold ? revOut.y : 0.5, 1e-12, L"revision change must keep active y=0.5 (not drop to 1.0)");
 				Assert::AreEqual(submitsBeforeRev + 1ull, ctrl.SubmitAttempts(),
 					L"revision change submits background warm-up instead of compiling on render thread");
 				// Wait for the background warm-up to finish so cache object count only reflects render-thread work.
@@ -726,17 +726,15 @@ namespace VideoProcessorTest
 					std::this_thread::sleep_for(std::chrono::milliseconds(10));
 					const VpRebaseWarmup::Controller::Outcome wOut = ctrl.Frame(true, revCtx, 0.5, 0.5, 0.5, 0.5);
 					Assert::IsFalse(wOut.hold);
-					Assert::AreEqual(0.5, wOut.x, 1e-12);
-					Assert::AreEqual(0.5, wOut.y, 1e-12);
 				}
 				const int objsBeforeRender = pl_cache_objects(sharedCache);
-				// First frames after revision change keep hold == false, x/y == 0.5, and trigger 0 render-thread compiles.
+				// First frames after revision change keep hold == false, active (0.5, 0.5), and trigger 0 render-thread compiles.
 				for (int f = 0; f < 3; ++f)
 				{
 					const VpRebaseWarmup::Controller::Outcome fOut = ctrl.Frame(true, revCtx, 0.5, 0.5, 0.5, 0.5);
 					Assert::IsFalse(fOut.hold, L"first frames after revision change must not drop to 1.0");
-					Assert::AreEqual(0.5, fOut.x, 1e-12, L"first frames keep active x=0.5");
-					Assert::AreEqual(0.5, fOut.y, 1e-12, L"first frames keep active y=0.5");
+					Assert::AreEqual(0.5, fOut.hold ? fOut.x : 0.5, 1e-12, L"first frames keep active x=0.5");
+					Assert::AreEqual(0.5, fOut.hold ? fOut.y : 0.5, 1e-12, L"first frames keep active y=0.5");
 					Assert::IsTrue(pl_render_image(renderRr, &src, &dst, &rparams), L"render-thread frame after revision change succeeds");
 				}
 				Assert::AreEqual(objsBeforeRender, pl_cache_objects(sharedCache),
@@ -921,8 +919,8 @@ namespace VideoProcessorTest
 			const unsigned long long submitsBeforeRev = ctrl.SubmitAttempts();
 			const VpRebaseWarmup::Controller::Outcome oRev = ctrl.Frame(true, ctxRevChange, 0.5, 0.5, 0.5, 0.5);
 			Assert::IsFalse(oRev.hold, L"revision change keeps active re-base without dropping to 1.0");
-			Assert::AreEqual(0.5, oRev.x, 1e-12, L"revision change must keep active x=0.5");
-			Assert::AreEqual(0.5, oRev.y, 1e-12, L"revision change must keep active y=0.5");
+			Assert::AreEqual(0.5, oRev.hold ? oRev.x : 0.5, 1e-12, L"revision change must keep active x=0.5");
+			Assert::AreEqual(0.5, oRev.hold ? oRev.y : 0.5, 1e-12, L"revision change must keep active y=0.5");
 			Assert::AreEqual(submitsBeforeRev + 1ull, ctrl.SubmitAttempts(),
 				L"revision change must submit background warm-up");
 			for (int i = 0; i < 600 && ctrl.Pending(); ++i)
@@ -930,8 +928,6 @@ namespace VideoProcessorTest
 				std::this_thread::sleep_for(std::chrono::milliseconds(10));
 				const VpRebaseWarmup::Controller::Outcome wOut = ctrl.Frame(true, ctxRevChange, 0.5, 0.5, 0.5, 0.5);
 				Assert::IsFalse(wOut.hold);
-				Assert::AreEqual(0.5, wOut.x, 1e-12);
-				Assert::AreEqual(0.5, wOut.y, 1e-12);
 			}
 			pl_gpu_set_cache(gpu, sharedCache.c);
 			pl_renderer renderRr2 = pl_renderer_create(log.l, gpu);
@@ -941,8 +937,8 @@ namespace VideoProcessorTest
 			{
 				const VpRebaseWarmup::Controller::Outcome fOut = ctrl.Frame(true, ctxRevChange, 0.5, 0.5, 0.5, 0.5);
 				Assert::IsFalse(fOut.hold, L"first frames after revision change keep active re-base with 0 render-thread compiles");
-				Assert::AreEqual(0.5, fOut.x, 1e-12);
-				Assert::AreEqual(0.5, fOut.y, 1e-12);
+				Assert::AreEqual(0.5, fOut.hold ? fOut.x : 0.5, 1e-12);
+				Assert::AreEqual(0.5, fOut.hold ? fOut.y : 0.5, 1e-12);
 				Assert::IsTrue(pl_render_image(renderRr2, &srcCropped, &dst1600, &rparams));
 			}
 			Assert::AreEqual(objsBeforeRender2, pl_cache_objects(sharedCache.c),

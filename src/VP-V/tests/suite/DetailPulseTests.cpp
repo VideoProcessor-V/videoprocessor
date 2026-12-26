@@ -718,8 +718,8 @@ namespace DetailPulseTestsNs
 					big.push_back(b);
 				}
 				Settings lowRes, highRes;
-				lowRes.planeLines = 2160.0;
-				highRes.planeLines = 4320.0;
+				lowRes.planeLines = 1080.0;
+				highRes.planeLines = 2160.0;
 				const std::vector<Frame> os = Run(c.frames, lowRes), ol = Run(big, highRes);
 				double worst = 0.0, lifted = 1.0;
 				for (size_t k = 0; k < os.size(); ++k)

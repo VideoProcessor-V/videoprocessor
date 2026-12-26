@@ -3453,22 +3453,24 @@ namespace VideoProcessorTest
 			offCase.outputPrimaries = PL_COLOR_PRIM_BT_709;
 			offCase.sourceTransfer = PL_COLOR_TRC_GAMMA22;
 			offCase.outputTransfer = PL_COLOR_TRC_GAMMA22;
-			offCase.on = true;
+			offCase.scale = 1.5;
+			offCase.on = false;
 			offCase.btbWtwSwitch = false;
 			const ExtendedRangeGpuProbe::Result offRes =
 				ExtendedRangeGpuProbe::Render(fixture.Gpu(), fixture.Renderer(), planes, offCase);
 			Assert::IsTrue(offRes.ok, L"switch-OFF probe render must succeed");
-			const std::vector<int> offCols = ExtendedRangeGpuProbe::Columns(offRes, static_cast<int>(inputCodes.size()), 1.0);
+			const std::vector<int> offCols = ExtendedRangeGpuProbe::Columns(offRes, static_cast<int>(inputCodes.size()), 1.5);
 			Assert::IsTrue(std::abs(offCols[0] - 64) <= 1, L"switch OFF must clip BTB code 4 to 64");
 			Assert::IsTrue(std::abs(offCols[4] - 940) <= 1, L"switch OFF must clip WTW code 1019 to 940");
 
 			// Positive control (switch ON): BTB code 4 and WTW code 1019 pass through unclipped.
 			ExtendedRangeGpuProbe::Case onCase = offCase;
+			onCase.on = true;
 			onCase.btbWtwSwitch = true;
 			const ExtendedRangeGpuProbe::Result onRes =
 				ExtendedRangeGpuProbe::Render(fixture.Gpu(), fixture.Renderer(), planes, onCase);
 			Assert::IsTrue(onRes.ok, L"switch-ON probe render must succeed");
-			const std::vector<int> onCols = ExtendedRangeGpuProbe::Columns(onRes, static_cast<int>(inputCodes.size()), 1.0);
+			const std::vector<int> onCols = ExtendedRangeGpuProbe::Columns(onRes, static_cast<int>(inputCodes.size()), 1.5);
 			Assert::IsTrue(std::abs(onCols[0] - 4) <= 1, L"switch ON must preserve BTB code 4");
 			Assert::IsTrue(std::abs(onCols[4] - 1019) <= 1, L"switch ON must preserve WTW code 1019");
 		}

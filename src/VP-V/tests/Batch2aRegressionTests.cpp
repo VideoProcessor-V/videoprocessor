@@ -2973,6 +2973,7 @@ namespace Batch2aRegressionTestsNs
 					"[vprenderer.scaling.Default]\nchroma_upscaler: catmull_rom\ndithering: error_diffusion_sierra3\n"
 					"[vprenderer.scaling.Extra]\nchroma_upscaler: bicubic\ndithering: ordered_lut\n";
 				SettingsTestSupport::ScopedSplitConfigDir dir("b2s9mix", mixedText, std::string());
+				Vpv::SidecarConfig::ScopedActiveHostConfigPath activeScope(dir.hostPath);
 				ConfigFile loaded;
 				Assert::IsTrue(loaded.Load(dir.hostPath, ConfigFile::ReadPolicy::Fresh));
 

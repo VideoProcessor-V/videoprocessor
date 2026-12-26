@@ -505,11 +505,16 @@ namespace VideoProcessorTest
 					std::mt19937 rngFA(8511u);
 					std::mt19937 rngFB(8512u);
 					std::uniform_int_distribution<int> gFine(-1780, 1780);
-					// Fine texture of amplitude ~6 half-res 8-bit codes (~1542 16-bit units) over grain 2.
+					// Non-periodic broadband fine texture (incommensurate + spatially varying phase so blocks never alias by a grating period)
+					// of amplitude ~7 half-res 8-bit codes over grain s = 2.0 codes.
 					auto fineTex = [](double x, double y) -> double {
+						const double u = x * 0.031 + y * 0.017;
+						const double v = x * 0.019 - y * 0.029;
 						return 32768.0
-							+ 1900.0 * std::sin(0.55 * x + 0.30 * y)
-							+ 1700.0 * std::cos(0.42 * x - 0.58 * y);
+							+ 1600.0 * std::sin(0.55 * x + 0.30 * y + 2.5 * std::sin(u))
+							+ 1400.0 * std::cos(0.42 * x - 0.58 * y + 2.3 * std::cos(v))
+							+ 1100.0 * std::sin(0.23 * x + 0.19 * y)
+							+ 900.0 * std::cos(0.11 * x - 0.13 * y);
 					};
 					std::vector<uint16_t> fa(static_cast<size_t>(W) * H);
 					std::vector<uint16_t> fb(static_cast<size_t>(W) * H);

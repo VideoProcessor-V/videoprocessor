@@ -3996,6 +3996,8 @@ namespace VideoProcessorTest
 			const std::string mixedValid =
 				"[general]\n"
 				"renderer: VP Renderer\n"
+				"[vpv]\n"
+				"pipeline_original_pathway: off\n"
 				"[vprenderer.Main]\n"
 				"quality: high\n"
 				"dejudder_strength: 0.35\n"

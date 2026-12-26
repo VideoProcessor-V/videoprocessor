@@ -810,7 +810,9 @@ namespace TdV2SchedulerConfigNs
 				{
 					const TdTier realTier = realCtrl.Step(ts, overBudget, /*extrasActive=*/true);
 					naiveCtrl.Step(ts, overBudget);
-					if (realTier != TdTier::OffBudget && !realCtrl.ExtrasAllowed())
+					Assert::IsTrue(realTier != TdTier::OffBudget,
+						L"F25: TD never drops to OffBudget under overload");
+					if (realTier > TdTier::LocalPeaksOnly && !realCtrl.ExtrasAllowed())
 						realProtectedExtrasAcrossAllTdSteps = false;
 					if (!naiveCtrl.extrasAllowed && naiveCtrl.tdTier > 0)
 						naiveDroppedExtrasWhileTdActive = true;

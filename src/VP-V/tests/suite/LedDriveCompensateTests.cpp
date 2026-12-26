@@ -820,7 +820,7 @@ namespace VideoProcessorTest
 						sawDim = true;
 					if (write.rfind(":CNTR", 0) == 0 && write != ":CNTR?\r")
 					{
-						Assert::AreEqual(std::string(":CNTR 50\r"), write, L"only neutral :CNTR 50 is permitted at startup");
+						Assert::AreEqual(std::string(":CNTR50\r"), write, L"only neutral :CNTR 50 is permitted at startup");
 						Assert::IsFalse(sawDim, L":CNTR 50 must happen before the first dimming");
 						++cntr50Writes;
 					}
@@ -1149,7 +1149,7 @@ namespace VideoProcessorTest
 					sawDim = true;
 				if (write.rfind(":CNTR", 0) == 0 && write != ":CNTR?\r")
 				{
-					Assert::AreEqual(std::string(":CNTR 50\r"), write, L"only neutral :CNTR 50 is permitted at startup");
+					Assert::AreEqual(std::string(":CNTR50\r"), write, L"only neutral :CNTR 50 is permitted at startup");
 					Assert::IsFalse(sawDim, L":CNTR 50 must happen before the first dimming");
 					++cntr50Writes;
 				}
