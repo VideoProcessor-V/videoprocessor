@@ -19,6 +19,7 @@
 #include <DisplayMode.h>
 #include <P210FrameLayout.h>
 #include <QueueConfiguration.h>
+#include <VideoFrame.h>
 #include <VideoState.h>
 #include <VP-V/modules/input/queue_timing/QueueHardCapacity.h>
 #include <VP-V/modules/input/signal/VpvDolbyVisionTunnelFormatter.h>
@@ -551,7 +552,7 @@ namespace Tests
 				{
 					const uint32_t idx = y * kW + x;
 					const uint16_t intensity = static_cast<uint16_t>((y * 2u) & 4095u); // smooth G
-					const uint16_t chroma = static_cast<uint16_t>(2048u + ((idx & 1u) ? 5u : -5u)); // near-neutral R
+					const uint16_t chroma = static_cast<uint16_t>((idx & 1u) ? (2048u + 5u) : (2048u - 5u)); // near-neutral R
 					const uint8_t r8 = static_cast<uint8_t>(chroma / 16u);
 					const uint8_t g8 = static_cast<uint8_t>(intensity / 16u);
 					const uint8_t b8 = static_cast<uint8_t>(((idx * 73u + 19u) & 0x0Fu) * 16u + ((idx * 37u) & 0x0Fu));

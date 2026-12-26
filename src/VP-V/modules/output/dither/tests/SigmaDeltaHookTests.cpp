@@ -5495,7 +5495,7 @@ if (g.y == 0 && g.x < DN_N) {
 					for (int x = 0; x < tc.w; ++x)
 						luma.at(x, y) = 250.0f + static_cast<float>((x / 8) % 6) * 2.0f;
 				RegionEvidence::Externals ex;
-				RegionEvidence::GrainFrame realGrain = RegionEvidence::ComputeGrain(luma, ex.picture, tc.p10B);
+				RegionEvidence::GrainProduct realGrain = RegionEvidence::ComputeGrain(luma, ex.picture, tc.p10B);
 				// Override grain N with a checkerboard so any wrong nested block coordinate immediately diverges.
 				std::vector<float> gsData(p10Grid.Count() * 4u, 0.0f);
 				for (int gy = 0; gy < p10Grid.gh; ++gy)
@@ -5514,7 +5514,9 @@ if (g.y == 0 && g.x < DN_N) {
 
 				RegionEvidence::FrameParams fp;
 				fp.blockOverride = tc.p11B;
-				const RegionEvidence::Precursors pre = RegionEvidence::Compute(luma, &realGrain.split, ex, fp);
+				// RegionEvidence::Compute requires split->B == fp.blockOverride, so produce banding-active P11
+				// precursors on tc.p11B via ComputeFrame while passing the nested tc.p10B realGrain to DitherNeed.
+				const RegionEvidence::Precursors pre = RegionEvidence::ComputeFrame(luma, ex, fp);
 				const RegionEvidence::GrainView cpuGrain(&realGrain);
 				const RegionEvidence::View cpuView(&pre);
 
@@ -5532,7 +5534,7 @@ if (g.y == 0 && g.x < DN_N) {
 				// Negative control: non-multiple grain block size (12 px vs 8 px) MUST fail with kGrainGridMismatch.
 				if (tc.p10B > tc.p11B)
 				{
-					RegionEvidence::GrainFrame badGrainFrame = realGrain;
+					RegionEvidence::GrainProduct badGrainFrame = realGrain;
 					badGrainFrame.split.B = 12;
 					const RegionEvidence::Grid badG = RegionEvidence::MakeGrid(tc.w, tc.h, 12);
 					badGrainFrame.split.bw = badG.gw;
@@ -5571,7 +5573,7 @@ if (g.y == 0 && g.x < DN_N) {
 				gpuArgs.gridH = p11Grid.gh;
 				gpuArgs.blockPx = tc.p11B;
 				gpuArgs.grainBlockPx = tc.p10B;
-				gpuArgs.derive = RegionEvidence::Uniforms(ex.derive);
+				gpuArgs.derive = RegionEvidence::Uniforms(RegionEvidence::DeriveParams{});
 
 				// Negative control on GPU Validate: omitting grainBlockPx on nested grid (<764p) must fail kGrainGridMismatch!
 				if (tc.p10B > tc.p11B)

@@ -141,6 +141,9 @@ namespace VideoProcessorTest
 				entranceSpans{ &log, "entranceSpans" }, extendedRangeHooks{ &log, "extendedRangeHooks" },
 				calibrationHost{ &log, "calibrationHost" }, outputFinish{ &log, "outputFinish" };
 			struct { struct { FakeGpuOwner sourceMonitor; } sourceAnalysis; } vpv{ { { &log, "sourceMonitor" } } };
+			pl_tex lastPreCompPictureTex = nullptr;
+			pl_gpu lastPreCompPictureGpu = nullptr;
+			bool lastPreCompPictureValid = false;
 			void ReleaseDejudder() { log.calls.push_back("ReleaseDejudder"); }
 			void CaptureReleaseGpu() { log.calls.push_back("CaptureReleaseGpu"); }
 			void CaptureApplySettings() { log.calls.push_back("CaptureApplySettings"); }

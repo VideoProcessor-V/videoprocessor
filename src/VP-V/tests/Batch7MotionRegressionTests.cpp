@@ -762,7 +762,7 @@ namespace VideoProcessorTest
 					lumaB[size_t(y) * W + x] = clamp10(base + grainDist(rng));
 					lumaC[size_t(y) * W + x] = clamp10(base + grainDist(rng));
 				}
-			auto flatChroma = [](int, int) { return uint16_t(512); };
+			auto flatChroma = [](int, int, int) { return uint16_t(512); };
 
 			DejudderGpuPlanes pa, pb, pc;
 			UploadDejudderFrame(gpu, MakeDejudderFrame(W, H, [&](int x, int y) { return lumaA[size_t(y) * W + x]; }, flatChroma), pa);
@@ -808,7 +808,8 @@ namespace VideoProcessorTest
 			std::vector<float> grainTexels(size_t(grainGridW) * grainGridH * 4u, 0.0f);
 			for (size_t i = 0; i < size_t(grainGridW) * grainGridH; ++i)
 				grainTexels[i * 4u] = kGrainVar10;
-			pl_fmt f4 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR);
+			pl_fmt f4 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
 			Assert::IsNotNull(f4);
 			pl_tex_params tp{};
 			tp.w = grainGridW; tp.h = grainGridH; tp.format = f4;
@@ -834,7 +835,7 @@ namespace VideoProcessorTest
 				facts->blockPx = 16;
 				facts->originPx[0] = facts->originPx[1] = 0;
 				facts->codeToEightBit = GrainSplit::CodeToEightBitOf(10);
-				out.gpu.resource = grainTex;
+				out.gpu.resource = const_cast<void*>(static_cast<const void*>(grainTex));
 				out.gpu.textureSet = GrainSplit::LevelGpu::P10gFactsTag();
 				out.gpu.keepAlive = facts;
 				return true;

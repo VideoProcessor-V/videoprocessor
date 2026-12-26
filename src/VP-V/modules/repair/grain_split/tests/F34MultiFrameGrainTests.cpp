@@ -1883,7 +1883,7 @@ namespace F34MultiFrameGrainTests
 				s_offeredView.h = kH;
 				s_offeredView.valid = true;
 
-				out.gpu.resource = static_cast<void*>(tr.p10g);
+				out.gpu.resource = const_cast<void*>(static_cast<const void*>(tr.p10g));
 				out.gpu.width = static_cast<uint32_t>(sFrame->bw);
 				out.gpu.height = static_cast<uint32_t>(sFrame->bh);
 				out.gpu.keepAlive = std::shared_ptr<void>(out.gpu.resource, [](void*) {});

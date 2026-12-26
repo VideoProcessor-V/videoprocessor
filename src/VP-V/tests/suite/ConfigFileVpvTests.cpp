@@ -30,6 +30,7 @@
 #include <VP-V/core/lib/ConfigBoolSwitches.h>
 #include <VP-V/modules/input/signal/HdrInference.h>
 #include <VP-V/modules/input/queue_timing/QueueLatency.h>
+#include <VP-V/modules/input/queue_timing/VpFixedBudgetPolicy.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <QueueProfileRestartPolicy.h>
 #include <ProfileChangeOverlay.h>

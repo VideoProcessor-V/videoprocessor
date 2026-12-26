@@ -305,7 +305,8 @@ namespace VpvBatch4DeltaTests
 			Assert::IsNotNull(rr, L"F53 ramp: pl_renderer_create failed");
 			struct RendererGuard { pl_renderer r; ~RendererGuard() { if (r) pl_renderer_destroy(&r); } } rg{ rr };
 
-			const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 32, PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE);
+			const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 32,
+				static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE));
 			Assert::IsNotNull(fmt, L"F53 ramp: float RGBA format unavailable");
 
 			constexpr int kW = 64;
