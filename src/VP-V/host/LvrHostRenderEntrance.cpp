@@ -1493,6 +1493,47 @@ bool VpvHostAccess::IsOriginalPathway(const void* h) noexcept
 	return !s || s->unattachedOriginalLock.load(std::memory_order_acquire) || s->pipelineSlots.OriginalPathway();
 }
 
+void VpvHostAccess::OnOriginalAfterRender(void* h, bool rendered) noexcept
+{
+	try
+	{
+		DrainOriginalPathwayRenderThreadIfPending(h);
+	}
+	catch (...) {}
+	if (!rendered)
+		return;
+	if (ImplState* s = VpvHostStore::FindImpl(h))
+	{
+		if (s->soakOutputCapture.IsArmed())
+			s->soakOutputCapture.StageRenderedBackbuffer(s->d3d11, s->swapchain, s->vpOwnedSwapchain.p);
+	}
+}
+
+void VpvHostAccess::OnOriginalAfterPresent(
+	void* h,
+	const pl_frame& renderImage,
+	const pl_frame& target,
+	uint64_t sourceSequence,
+	uint64_t frameGeneration,
+	bool rendered,
+	bool submitted,
+	int64_t swapEndQpc) noexcept
+{
+	if (!rendered || !submitted)
+		return;
+	ImplState* s = VpvHostStore::FindImpl(h);
+	if (!s)
+		return;
+	s->presentedFrameCount.fetch_add(1u, std::memory_order_relaxed);
+	s->lastPresentedGeneration.store(frameGeneration, std::memory_order_relaxed);
+	s->lastPresentedPathwayOriginal.store(true, std::memory_order_relaxed);
+	if (s->soakOutputCapture.IsArmed())
+	{
+		s->soakOutputCapture.CommitPresentedFrame(
+			s->d3d11, renderImage, target, sourceSequence, frameGeneration, true, swapEndQpc);
+	}
+}
+
 // VPV-GATED
 void VpvHostAccess::AfterRender(
 	void* h,
@@ -1504,8 +1545,10 @@ void VpvHostAccess::AfterRender(
 {
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
-		return DrainOriginalPathwayRenderThreadIfPending(h);
+		return OnOriginalAfterRender(h, rendered);
 	ImplState& s = VpvHostStore::ImplOf(h);
+	if (rendered && s.soakOutputCapture.IsArmed())
+		s.soakOutputCapture.StageRenderedBackbuffer(s.d3d11, s.swapchain, s.vpOwnedSwapchain.p);
 	static const LARGE_INTEGER kRenderQpcFreq = []() {
 		LARGE_INTEGER f{};
 		QueryPerformanceFrequency(&f);
@@ -1611,8 +1654,19 @@ void VpvHostAccess::AfterPresent(
 {
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
-		return;
+		return OnOriginalAfterPresent(h, renderImage, target, sourceSequence, frameGeneration, rendered, submitted, swapEndQpc);
 	ImplState& s = VpvHostStore::ImplOf(h);
+	if (rendered && submitted)
+	{
+		s.presentedFrameCount.fetch_add(1u, std::memory_order_relaxed);
+		s.lastPresentedGeneration.store(frameGeneration, std::memory_order_relaxed);
+		s.lastPresentedPathwayOriginal.store(false, std::memory_order_relaxed);
+		if (s.soakOutputCapture.IsArmed())
+		{
+			s.soakOutputCapture.CommitPresentedFrame(
+				s.d3d11, renderImage, target, sourceSequence, frameGeneration, false, swapEndQpc);
+		}
+	}
 	// CF-C LUT: Bill's flag (set just before this seam from target.lut) is false while the VP stage applies the LUT
 	// (target.lut stays empty), so Ctrl+I, ActiveProfileStatus and Config read the LUT as not attached. Add the VP stage.
 	if (bool* attached = s.bill.bridge.calibrationLutAttached)

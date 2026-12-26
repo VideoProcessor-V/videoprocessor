@@ -1,0 +1,489 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+// =========================================================================
+// SoakOutputCapture.h — Env-Gated Live Rendered-Output Capture (Soak V3 N4)
+// =========================================================================
+// Purpose:
+//   Strictly test-armed rendered-output frame capture for Soak V3 live stamp
+//   verification. Armed ONLY when BOTH process environment variables
+//   `VP_VIRTUAL_CAPTURE_CONFIG` and `VP_VPV_SOAK_OUTPUT_CAPTURE_PATH` are
+//   set and non-empty. 100% inert (single cached bool check, zero GPU/CPU/IO
+//   overhead) for all normal user launches and all other tests.
+//
+// Binary File Format ("VPVOCAP1", little-endian):
+//   [0..23]  SoakCaptureFileHeader (24 bytes):
+//              char     magic[8]    = "VPVOCAP1"
+//              uint32_t version     = 1
+//              uint32_t headerSize  = 24
+//              uint64_t qpcFreq     = QueryPerformanceFrequency()
+//   Repeated per presented frame:
+//            SoakCapturedFrameHeader (72 bytes)
+//            uint16_t luma[width * height]  (BT.709 luma in 0..255 or 0..1023)
+//
+// Thread-Affinity Contract:
+//   - Render thread only (StageRenderedBackbuffer in AfterRender BEFORE Present;
+//     CommitPresentedFrame in AfterPresent AFTER Present with real swapEndQpc;
+//     Release in LvrHostTeardown Stage 1 while d3d11->device is live).
+// =========================================================================
+
+#include <atlbase.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <windows.h>
+
+#pragma warning(push)
+#pragma warning(disable : 4201 4244 4324)
+#include <libplacebo/d3d11.h>
+#include <libplacebo/renderer.h>
+#include <libplacebo/swapchain.h>
+#pragma warning(pop)
+
+#include <DebugLog.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace Vpv { namespace SoakV3 {
+
+struct SoakCaptureFileHeader {
+    char     magic[8];
+    uint32_t version;
+    uint32_t headerSize;
+    uint64_t qpcFrequency;
+};
+static_assert(sizeof(SoakCaptureFileHeader) == 24u,
+              "SoakCaptureFileHeader must be 24 bytes");
+
+struct SoakCapturedFrameHeader {
+    int64_t  presentQpc;
+    uint64_t frameGeneration;
+    uint64_t sourceSequence;
+    uint32_t pathway;     // 0 = vpv, 1 = original
+    uint32_t width;       // backbuffer width
+    uint32_t height;      // backbuffer height
+    float    cropX0;      // target.crop.x0
+    float    cropY0;      // target.crop.y0
+    float    cropX1;      // target.crop.x1
+    float    cropY1;      // target.crop.y1
+    uint32_t srcWidth;    // renderImage primary plane width
+    uint32_t srcHeight;   // renderImage primary plane height
+    uint32_t lumaBits;    // 8 (BGRA8/RGBA8) or 10 (R10G10B10A2/FP16)
+    uint32_t lumaBytes;   // width * height * sizeof(uint16_t)
+    uint32_t reserved;    // explicit 8-byte alignment padding (0)
+};
+static_assert(sizeof(SoakCapturedFrameHeader) == 72u,
+              "SoakCapturedFrameHeader must be 72 bytes");
+
+class SoakOutputCapture {
+public:
+    static constexpr uint32_t kDefaultMaxFrames = 300u;
+    static constexpr uint32_t kMaxFramesCeiling = 2000u;
+
+    SoakOutputCapture() noexcept {
+        try {
+            wchar_t vcBuf[8] = {};
+            const DWORD vcLen = GetEnvironmentVariableW(
+                L"VP_VIRTUAL_CAPTURE_CONFIG", vcBuf, static_cast<DWORD>(sizeof(vcBuf) / sizeof(vcBuf[0])));
+            if (vcLen == 0u) return;
+
+            const DWORD pathLen = GetEnvironmentVariableW(
+                L"VP_VPV_SOAK_OUTPUT_CAPTURE_PATH", nullptr, 0u);
+            if (pathLen <= 1u || pathLen > 32768u) return;
+
+            std::wstring path(static_cast<size_t>(pathLen), L'\0');
+            const DWORD got = GetEnvironmentVariableW(
+                L"VP_VPV_SOAK_OUTPUT_CAPTURE_PATH", &path[0], pathLen);
+            if (got == 0u || got >= pathLen) return;
+            path.resize(static_cast<size_t>(got));
+            if (path.empty()) return;
+
+            m_baseOutputPath = std::move(path);
+            m_activeOutputPath = m_baseOutputPath;
+            m_maxFrames = kDefaultMaxFrames;
+
+            char maxBuf[32] = {};
+            const DWORD maxLen = GetEnvironmentVariableA(
+                "VP_VPV_SOAK_OUTPUT_CAPTURE_MAX_FRAMES", maxBuf, static_cast<DWORD>(sizeof(maxBuf)));
+            if (maxLen > 0u && maxLen < sizeof(maxBuf)) {
+                char* endPtr = nullptr;
+                unsigned long parsed = std::strtoul(maxBuf, &endPtr, 10);
+                if (endPtr && *endPtr == '\0' && parsed >= 1ul) {
+                    if (parsed > static_cast<unsigned long>(kMaxFramesCeiling)) {
+                        parsed = static_cast<unsigned long>(kMaxFramesCeiling);
+                    }
+                    m_maxFrames = static_cast<uint32_t>(parsed);
+                }
+            }
+
+            LARGE_INTEGER freq{};
+            QueryPerformanceFrequency(&freq);
+            m_qpcFreq = (freq.QuadPart > 0) ? static_cast<uint64_t>(freq.QuadPart) : 1ull;
+            m_armed = true;
+        } catch (...) {
+            m_armed = false;
+        }
+    }
+
+    ~SoakOutputCapture() noexcept {
+        Release();
+    }
+
+    SoakOutputCapture(const SoakOutputCapture&) = delete;
+    SoakOutputCapture& operator=(const SoakOutputCapture&) = delete;
+
+    bool IsArmed() const noexcept { return m_armed; }
+
+    // Called in AfterRender (strictly AFTER pl_render_image and BEFORE Present) so
+    // backbuffer 0 contains the exact pixels rendered for this frame regardless of
+    // DXGI swap effect (BITBLT or FLIP_DISCARD).
+    void StageRenderedBackbuffer(
+        pl_d3d11 d3d11,
+        pl_swapchain swapchain,
+        IDXGISwapChain1* vpOwnedSwapchain) noexcept
+    {
+        if (!m_armed || m_framesWritten >= m_maxFrames) return;
+        m_stagedValid = false;
+        if (!d3d11 || !d3d11->device || !d3d11->gpu) return;
+        m_hasActiveSession = true;
+
+        try {
+            pl_gpu_flush(d3d11->gpu);
+
+            CComPtr<ID3D11Texture2D> backBuffer;
+            if (vpOwnedSwapchain) {
+                if (FAILED(vpOwnedSwapchain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) || !backBuffer) {
+                    ++m_errors;
+                    return;
+                }
+            } else if (swapchain) {
+                CComPtr<IDXGISwapChain> nativeSwapchain;
+                nativeSwapchain.Attach(pl_d3d11_swapchain_unwrap(swapchain));
+                if (!nativeSwapchain ||
+                    FAILED(nativeSwapchain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) ||
+                    !backBuffer)
+                {
+                    ++m_errors;
+                    return;
+                }
+            } else {
+                ++m_errors;
+                return;
+            }
+
+            D3D11_TEXTURE2D_DESC desc{};
+            backBuffer->GetDesc(&desc);
+            if (!IsSupportedFormat(desc.Format) ||
+                desc.SampleDesc.Count != 1u ||
+                desc.Width == 0u ||
+                desc.Height == 0u)
+            {
+                ++m_errors;
+                return;
+            }
+
+            if (!m_stagingTex ||
+                m_stagedDesc.Width != desc.Width ||
+                m_stagedDesc.Height != desc.Height ||
+                m_stagedDesc.Format != desc.Format)
+            {
+                m_stagingTex.Release();
+                D3D11_TEXTURE2D_DESC stagingDesc = desc;
+                stagingDesc.Usage = D3D11_USAGE_STAGING;
+                stagingDesc.BindFlags = 0;
+                stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                stagingDesc.MiscFlags = 0;
+                stagingDesc.MipLevels = 1;
+                stagingDesc.ArraySize = 1;
+                stagingDesc.SampleDesc.Count = 1;
+                stagingDesc.SampleDesc.Quality = 0;
+                if (FAILED(d3d11->device->CreateTexture2D(&stagingDesc, nullptr, &m_stagingTex)) ||
+                    !m_stagingTex)
+                {
+                    ++m_errors;
+                    return;
+                }
+            }
+
+            CComPtr<ID3D11DeviceContext> context;
+            d3d11->device->GetImmediateContext(&context);
+            if (!context) {
+                ++m_errors;
+                return;
+            }
+            context->CopyResource(m_stagingTex, backBuffer);
+            m_stagedDesc = desc;
+            m_stagedValid = true;
+        } catch (...) {
+            m_stagedValid = false;
+            ++m_errors;
+        }
+    }
+
+    // Called in AfterPresent strictly when (rendered && submitted) with the real swapEndQpc.
+    void CommitPresentedFrame(
+        pl_d3d11 d3d11,
+        const pl_frame& renderImage,
+        const pl_frame& target,
+        uint64_t sourceSequence,
+        uint64_t frameGeneration,
+        bool originalPathway,
+        int64_t swapEndQpc) noexcept
+    {
+        if (!m_armed) return;
+        const bool wasStaged = m_stagedValid;
+        m_stagedValid = false;
+        if (!wasStaged || !m_stagingTex || !d3d11 || !d3d11->device || m_framesWritten >= m_maxFrames) {
+            return;
+        }
+
+        try {
+            if (!EnsureFileOpen()) {
+                ++m_errors;
+                return;
+            }
+
+            CComPtr<ID3D11DeviceContext> context;
+            d3d11->device->GetImmediateContext(&context);
+            if (!context) {
+                ++m_errors;
+                return;
+            }
+
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (FAILED(context->Map(m_stagingTex, 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+                ++m_errors;
+                return;
+            }
+
+            const uint32_t w = m_stagedDesc.Width;
+            const uint32_t h = m_stagedDesc.Height;
+            const uint32_t lumaBits = (m_stagedDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                                       m_stagedDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM)
+                ? 8u
+                : 10u;
+            const size_t pixelCount = static_cast<size_t>(w) * static_cast<size_t>(h);
+            m_lumaBuf.resize(pixelCount);
+
+            for (uint32_t y = 0u; y < h; ++y) {
+                const uint8_t* srcRow =
+                    static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch;
+                uint16_t* dstRow = m_lumaBuf.data() + static_cast<size_t>(y) * w;
+                ExtractLumaRow(srcRow, dstRow, w, m_stagedDesc.Format);
+            }
+            context->Unmap(m_stagingTex, 0);
+
+            uint32_t srcW = 0u;
+            uint32_t srcH = 0u;
+            if (renderImage.num_planes > 0 && renderImage.planes[0].texture) {
+                srcW = static_cast<uint32_t>((std::max)(0, renderImage.planes[0].texture->params.w));
+                srcH = static_cast<uint32_t>((std::max)(0, renderImage.planes[0].texture->params.h));
+            }
+            if (srcW == 0u || srcH == 0u) {
+                srcW = static_cast<uint32_t>((std::max)(0.0f, renderImage.crop.x1 - renderImage.crop.x0));
+                srcH = static_cast<uint32_t>((std::max)(0.0f, renderImage.crop.y1 - renderImage.crop.y0));
+            }
+
+            SoakCapturedFrameHeader fh{};
+            fh.presentQpc = swapEndQpc;
+            fh.frameGeneration = frameGeneration;
+            fh.sourceSequence = sourceSequence;
+            fh.pathway = originalPathway ? 1u : 0u;
+            fh.width = w;
+            fh.height = h;
+            fh.cropX0 = target.crop.x0;
+            fh.cropY0 = target.crop.y0;
+            fh.cropX1 = target.crop.x1;
+            fh.cropY1 = target.crop.y1;
+            fh.srcWidth = srcW;
+            fh.srcHeight = srcH;
+            fh.lumaBits = lumaBits;
+            fh.lumaBytes = static_cast<uint32_t>(pixelCount * sizeof(uint16_t));
+
+            m_file.write(reinterpret_cast<const char*>(&fh), sizeof(fh));
+            m_file.write(reinterpret_cast<const char*>(m_lumaBuf.data()),
+                         static_cast<std::streamsize>(fh.lumaBytes));
+            if (!m_file.good()) {
+                ++m_errors;
+                return;
+            }
+            ++m_framesWritten;
+            if ((m_framesWritten % 15u) == 0u) {
+                m_file.flush();
+            }
+        } catch (...) {
+            ++m_errors;
+        }
+    }
+
+    void Release() noexcept {
+        m_stagedValid = false;
+        m_stagingTex.Release();
+        m_stagedDesc = {};
+        if (m_file.is_open()) {
+            try {
+                m_file.flush();
+                m_file.close();
+            } catch (...) {}
+        }
+        if (m_armed && (m_hasActiveSession || !m_everLogged)) {
+            m_everLogged = true;
+            try {
+                const std::wstring& logPath =
+                    m_activeOutputPath.empty() ? m_baseOutputPath : m_activeOutputPath;
+                std::string utf8Path;
+                const int n = WideCharToMultiByte(
+                    CP_UTF8, 0, logPath.c_str(), static_cast<int>(logPath.size()),
+                    nullptr, 0, nullptr, nullptr);
+                if (n > 0) {
+                    utf8Path.resize(static_cast<size_t>(n));
+                    WideCharToMultiByte(
+                        CP_UTF8, 0, logPath.c_str(), static_cast<int>(logPath.size()),
+                        &utf8Path[0], n, nullptr, nullptr);
+                }
+                DebugLog::Log(
+                    "SoakV3OutputCapture: closed path=%s frames_captured=%llu errors=%llu session=%u",
+                    utf8Path.c_str(),
+                    static_cast<unsigned long long>(m_framesWritten),
+                    static_cast<unsigned long long>(m_errors),
+                    m_sessionIndex);
+            } catch (...) {}
+        }
+        if (m_hasActiveSession) {
+            // Reset per-GPU-session state so a device recreate on the same ImplState opens
+            // a distinct `.gen<N>` capture file instead of truncating the prior session.
+            ++m_sessionIndex;
+            m_framesWritten = 0ull;
+            m_errors = 0ull;
+            m_hasActiveSession = false;
+        }
+        m_lumaBuf.clear();
+        m_lumaBuf.shrink_to_fit();
+    }
+
+private:
+    static bool IsSupportedFormat(DXGI_FORMAT fmt) noexcept {
+        return fmt == DXGI_FORMAT_R10G10B10A2_UNORM ||
+               fmt == DXGI_FORMAT_B8G8R8A8_UNORM ||
+               fmt == DXGI_FORMAT_R8G8B8A8_UNORM ||
+               fmt == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    }
+
+    static float HalfToFloat(uint16_t h) noexcept {
+        const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+        uint32_t exp = (h >> 10) & 0x1Fu;
+        uint32_t mant = h & 0x03FFu;
+        uint32_t bits = 0u;
+        if (exp == 0u) {
+            if (mant == 0u) {
+                bits = sign;
+            } else {
+                exp = 127u - 14u;
+                while ((mant & 0x0400u) == 0u) {
+                    mant <<= 1;
+                    --exp;
+                }
+                mant &= 0x03FFu;
+                bits = sign | (exp << 23) | (mant << 13);
+            }
+        } else if (exp == 31u) {
+            bits = sign | 0x7F800000u | (mant << 13);
+        } else {
+            bits = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+        }
+        float out = 0.0f;
+        std::memcpy(&out, &bits, sizeof(out));
+        return out;
+    }
+
+    static void ExtractLumaRow(const uint8_t* srcRow, uint16_t* dstRow, uint32_t w, DXGI_FORMAT fmt) noexcept {
+        // ITU-R BT.709 luma weights (exact standard coefficients).
+        constexpr double kWr = 0.2126;
+        constexpr double kWg = 0.7152;
+        constexpr double kWb = 0.0722;
+
+        if (fmt == DXGI_FORMAT_R10G10B10A2_UNORM) {
+            const uint32_t* px = reinterpret_cast<const uint32_t*>(srcRow);
+            for (uint32_t x = 0u; x < w; ++x) {
+                const uint32_t v = px[x];
+                const double r = static_cast<double>(v & 0x3FFu);
+                const double g = static_cast<double>((v >> 10) & 0x3FFu);
+                const double b = static_cast<double>((v >> 20) & 0x3FFu);
+                const long y = std::lround(kWr * r + kWg * g + kWb * b);
+                dstRow[x] = static_cast<uint16_t>((std::max)(0L, (std::min)(1023L, y)));
+            }
+            return;
+        }
+        if (fmt == DXGI_FORMAT_B8G8R8A8_UNORM) {
+            for (uint32_t x = 0u; x < w; ++x) {
+                const double b = static_cast<double>(srcRow[x * 4u + 0u]);
+                const double g = static_cast<double>(srcRow[x * 4u + 1u]);
+                const double r = static_cast<double>(srcRow[x * 4u + 2u]);
+                const long y = std::lround(kWr * r + kWg * g + kWb * b);
+                dstRow[x] = static_cast<uint16_t>((std::max)(0L, (std::min)(255L, y)));
+            }
+            return;
+        }
+        if (fmt == DXGI_FORMAT_R8G8B8A8_UNORM) {
+            for (uint32_t x = 0u; x < w; ++x) {
+                const double r = static_cast<double>(srcRow[x * 4u + 0u]);
+                const double g = static_cast<double>(srcRow[x * 4u + 1u]);
+                const double b = static_cast<double>(srcRow[x * 4u + 2u]);
+                const long y = std::lround(kWr * r + kWg * g + kWb * b);
+                dstRow[x] = static_cast<uint16_t>((std::max)(0L, (std::min)(255L, y)));
+            }
+            return;
+        }
+        // DXGI_FORMAT_R16G16B16A16_FLOAT
+        const uint16_t* px = reinterpret_cast<const uint16_t*>(srcRow);
+        for (uint32_t x = 0u; x < w; ++x) {
+            const double r = (std::max)(0.0, (std::min)(1.0, static_cast<double>(HalfToFloat(px[x * 4u + 0u]))));
+            const double g = (std::max)(0.0, (std::min)(1.0, static_cast<double>(HalfToFloat(px[x * 4u + 1u]))));
+            const double b = (std::max)(0.0, (std::min)(1.0, static_cast<double>(HalfToFloat(px[x * 4u + 2u]))));
+            const long y = std::lround((kWr * r + kWg * g + kWb * b) * 1023.0);
+            dstRow[x] = static_cast<uint16_t>((std::max)(0L, (std::min)(1023L, y)));
+        }
+    }
+
+    bool EnsureFileOpen() {
+        if (m_file.is_open()) return true;
+        m_activeOutputPath = (m_sessionIndex == 0u)
+            ? m_baseOutputPath
+            : (m_baseOutputPath + L".gen" + std::to_wstring(m_sessionIndex));
+        m_file.open(m_activeOutputPath, std::ios::binary | std::ios::trunc);
+        if (!m_file.is_open()) return false;
+        m_hasActiveSession = true;
+        SoakCaptureFileHeader hdr{};
+        std::memcpy(hdr.magic, "VPVOCAP1", 8u);
+        hdr.version = 1u;
+        hdr.headerSize = sizeof(SoakCaptureFileHeader);
+        hdr.qpcFrequency = m_qpcFreq;
+        m_file.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        return m_file.good();
+    }
+
+    bool m_armed = false;
+    bool m_stagedValid = false;
+    bool m_hasActiveSession = false;
+    bool m_everLogged = false;
+    uint32_t m_sessionIndex = 0u;
+    std::wstring m_baseOutputPath;
+    std::wstring m_activeOutputPath;
+    uint32_t m_maxFrames = kDefaultMaxFrames;
+    uint64_t m_qpcFreq = 1ull;
+    uint64_t m_framesWritten = 0ull;
+    uint64_t m_errors = 0ull;
+    D3D11_TEXTURE2D_DESC m_stagedDesc{};
+    CComPtr<ID3D11Texture2D> m_stagingTex;
+    std::vector<uint16_t> m_lumaBuf;
+    std::ofstream m_file;
+};
+
+} } // namespace Vpv::SoakV3

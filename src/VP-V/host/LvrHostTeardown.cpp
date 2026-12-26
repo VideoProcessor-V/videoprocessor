@@ -74,6 +74,36 @@ namespace
 		}
 		catch (...) {}
 	}
+
+	void EmitSoakPresentSummary(VpvHostAccess::ImplState& s, bool allowZero) noexcept
+	{
+		// Emit the exact delta of newly presented frames since the last summary so
+		// GPU device recreates on the same ImplState never double-count or lose frames,
+		// while still emitting a single zero-frame summary if torn down before first present.
+		const uint64_t total = s.presentedFrameCount.load(std::memory_order_acquire);
+		const uint64_t alreadyLogged = s.presentedFramesLogged.exchange(total, std::memory_order_acq_rel);
+		const uint64_t delta = (total >= alreadyLogged) ? (total - alreadyLogged) : total;
+		const bool hadAnyLogged = s.presentedSummaryLoggedAny.load(std::memory_order_acquire);
+		if (delta == 0u && (!allowZero || hadAnyLogged))
+			return;
+		s.presentedSummaryLoggedAny.store(true, std::memory_order_release);
+		try
+		{
+			const uint64_t gen = (s.diagRendererGeneration > 0u)
+				? static_cast<uint64_t>(s.diagRendererGeneration)
+				: s.lastPresentedGeneration.load(std::memory_order_acquire);
+			const bool isOriginal = (total > 0u)
+				? s.lastPresentedPathwayOriginal.load(std::memory_order_acquire)
+				: (s.unattachedOriginalLock.load(std::memory_order_acquire) ||
+				   s.pipelineSlots.OriginalPathway());
+			DebugLog::Log(
+				"SoakV3PresentSummary: presented_frames=%llu pathway=%s generation=%llu",
+				static_cast<unsigned long long>(delta),
+				isOriginal ? "original" : "vpv",
+				static_cast<unsigned long long>(gen));
+		}
+		catch (...) {}
+	}
 }
 
 void VpvDrainEarlyUploadWorker(const VpvHostAccess::ImplState* target) noexcept;
@@ -281,6 +311,11 @@ namespace VpvHostTeardown
 			ImplState* const s = ctx.impl;
 			if (!s)
 				return;
+			if (ctx.reason == TeardownReason::GpuReleased)
+			{
+				s->soakOutputCapture.Release();
+				EmitSoakPresentSummary(*s, true);
+			}
 			VpvClearAnalysisCaches(s);
 			s->vpUploadedRepr = VpvUploadedRepr{};
 			s->customHooks.Clear();
@@ -531,6 +566,8 @@ namespace VpvHostTeardown
 			ImplState* const s = ctx.impl;
 			if (!s)
 				return;
+			s->soakOutputCapture.Release();
+			EmitSoakPresentSummary(*s, true);
 			VpvDrainEarlyUploadWorker(s);
 			VpvClearAnalysisCaches(s);
 			VpSkeleton::VramUsers::Instance().WithdrawAll(s);

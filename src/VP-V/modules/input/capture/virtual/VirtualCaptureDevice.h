@@ -84,6 +84,15 @@ public:
     uint64_t BehindScheduleCount() const noexcept {
         return m_behindCount.load(std::memory_order_acquire);
     }
+    uint64_t MaxHeldBufferCount() const noexcept {
+        return m_heldTracker ? m_heldTracker->maxHeld.load(std::memory_order_acquire) : 0u;
+    }
+    uint64_t CurrentHeldBufferCount() const noexcept {
+        return m_heldTracker ? m_heldTracker->currentHeld.load(std::memory_order_acquire) : 0u;
+    }
+    size_t RingPoolSize() const noexcept {
+        return m_ringPool.size();
+    }
     bool IsUsingPreparedSequence() const noexcept {
         return !m_sequenceFrames.empty() && m_seqMappedBase != nullptr;
     }
@@ -96,9 +105,37 @@ public:
     }
 
 private:
+    // Shared across VirtualCaptureDevice and every SlotBuffer so consumer Release()
+    // callbacks can safely decrement held count even after ~VirtualCaptureDevice.
+    struct HeldBufferTracker {
+        std::atomic<uint64_t> currentHeld{ 0 };
+        std::atomic<uint64_t> maxHeld{ 0 };
+
+        void NoteAcquired() noexcept {
+            const uint64_t cur = currentHeld.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+            uint64_t prev = maxHeld.load(std::memory_order_acquire);
+            while (cur > prev &&
+                   !maxHeld.compare_exchange_weak(
+                       prev, cur, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+        }
+
+        void NoteReleased() noexcept {
+            uint64_t cur = currentHeld.load(std::memory_order_acquire);
+            while (cur > 0u &&
+                   !currentHeld.compare_exchange_weak(
+                       cur, cur - 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+        }
+
+        void ResetPeakToCurrent() noexcept {
+            const uint64_t cur = currentHeld.load(std::memory_order_acquire);
+            maxHeld.store(cur, std::memory_order_release);
+        }
+    };
+
     class SlotBuffer final : public IUnknown {
     public:
-        SlotBuffer() = default;
+        explicit SlotBuffer(std::shared_ptr<HeldBufferTracker> tracker = nullptr) noexcept
+            : m_tracker(std::move(tracker)) {}
         ~SlotBuffer() = default;
 
         void Allocate(size_t byteSize);
@@ -111,19 +148,23 @@ private:
         ULONG Release() override;
 
         bool IsIdle() const noexcept {
-            return (m_state.load(std::memory_order_acquire) & kConsumerRefMask) == 0u;
+            return (m_state.load(std::memory_order_acquire) & (kConsumerRefMask | kReleasingBit)) == 0u;
         }
 
         static constexpr uint64_t kPoolOwnedBit = uint64_t{ 1 } << 63;
+        static constexpr uint64_t kReleasingBit = uint64_t{ 1 } << 62;
         static constexpr uint64_t kConsumerRefMask = 0xFFFFFFFFull;
 
-        // Bit 63 tracks pool ownership; low 32 bits track COM consumer refs so Release()
-        // returns 0 when the last consumer drops its ref (VideoFrame::SourceBufferRelease
-        // contract) while keeping SlotBuffer alive past ~VirtualCaptureDevice until both
-        // pool ownership and all consumer refs are released.
+        // Bit 63 tracks pool ownership; bit 62 pins the slot non-idle while Release()
+        // executes m_tracker->NoteReleased() so the delivery thread can never re-acquire
+        // the slot and over-count currentHeld/maxHeld above ring_size; low 32 bits track
+        // COM consumer refs so Release() returns 0 when the last consumer drops its ref
+        // while keeping SlotBuffer alive until pool ownership, releasing bit, and all
+        // consumer refs reach 0.
         std::atomic<uint64_t> m_state{ kPoolOwnedBit };
 
     private:
+        std::shared_ptr<HeldBufferTracker> m_tracker;
         std::vector<uint8_t> m_bytes;
     };
 
@@ -201,6 +242,7 @@ private:
     CaptureDeliveryStats m_deliveryStats{};
     std::string m_lastFailureError;
 
+    std::shared_ptr<HeldBufferTracker> m_heldTracker;
     std::vector<PoolSlotPtr> m_ringPool;
     size_t m_maxSlotBytes = 0;
 

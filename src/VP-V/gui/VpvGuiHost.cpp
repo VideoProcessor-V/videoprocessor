@@ -1794,6 +1794,16 @@ struct VpvGuiHost::Detail
 	static void OnWindowNcDestroy(HWND hwnd, CVideoProcessorDlg& dlg)
 	{
 		OnWindowDestroy(hwnd, dlg);
+		// N6: MFC modal dialog InitInstance() returns FALSE so CWinThread::ExitInstance()
+		// returns AfxGetThreadState()->m_msgCur.wParam — which still holds the last pumped
+		// modal message (e.g. renderer retirement token 1/2 or timer ID). On clean close
+		// (m_wantToTerminate set via OnClose), clear stale m_msgCur.wParam so clean exit
+		// returns 0 while preserving non-zero startupExitCode and abnormal/fatal exits.
+		if (dlg.m_wantToTerminate)
+		{
+			if (_AFX_THREAD_STATE* threadState = AfxGetThreadState())
+				threadState->m_msgCur.wParam = 0;
+		}
 		if (const auto state = VpvGuiInternal::FindState(&dlg))
 		{
 			LookaheadSyncStates().erase(state.get());

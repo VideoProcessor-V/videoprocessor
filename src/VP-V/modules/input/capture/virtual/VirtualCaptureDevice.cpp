@@ -168,6 +168,9 @@ ULONG VirtualCaptureDevice::SlotBuffer::AddRef() {
         const uint64_t next = (cur & ~kConsumerRefMask) | static_cast<uint64_t>(refs + 1u);
         if (m_state.compare_exchange_weak(
                 cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            if (refs == 0u && m_tracker) {
+                m_tracker->NoteAcquired();
+            }
             return refs + 1u;
         }
     }
@@ -181,11 +184,22 @@ ULONG VirtualCaptureDevice::SlotBuffer::Release() {
             return 0u;
         }
         const ULONG remaining = refs - 1u;
-        const uint64_t next = (cur & ~kConsumerRefMask) | static_cast<uint64_t>(remaining);
+        // On the 1 -> 0 transition, atomically set kReleasingBit so IsIdle() stays false
+        // until m_tracker->NoteReleased() finishes, eliminating transient over-counting.
+        const uint64_t next = (remaining == 0u)
+            ? ((cur & ~kConsumerRefMask) | kReleasingBit)
+            : ((cur & ~kConsumerRefMask) | static_cast<uint64_t>(remaining));
         if (m_state.compare_exchange_weak(
                 cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            if (next == 0u) {
-                delete this;
+            if (remaining == 0u) {
+                if (m_tracker) {
+                    m_tracker->NoteReleased();
+                }
+                const uint64_t beforeClear =
+                    m_state.fetch_and(~kReleasingBit, std::memory_order_acq_rel);
+                if ((beforeClear & ~kReleasingBit) == 0u) {
+                    delete this;
+                }
             }
             return remaining;
         }
@@ -275,12 +289,41 @@ VirtualCaptureDevice::VirtualCaptureDevice(const VirtualCaptureConfig& config)
     const uint32_t poolCount = (m_config.ringBufferCount < VirtualCaptureLimits::kMinRingBufferCount)
         ? VirtualCaptureLimits::kMinRingBufferCount
         : m_config.ringBufferCount;
-    m_maxSlotBytes = requiredMaxBytes;
-    m_ringPool.reserve(poolCount);
-    for (uint32_t i = 0; i < poolCount; ++i) {
-        PoolSlotPtr slot(new SlotBuffer());
-        slot->Allocate(m_maxSlotBytes);
-        m_ringPool.push_back(std::move(slot));
+    try {
+        m_heldTracker = std::make_shared<HeldBufferTracker>();
+        m_maxSlotBytes = requiredMaxBytes;
+        m_ringPool.reserve(poolCount);
+        for (uint32_t i = 0; i < poolCount; ++i) {
+            PoolSlotPtr slot(new SlotBuffer(m_heldTracker));
+            slot->Allocate(m_maxSlotBytes);
+            m_ringPool.push_back(std::move(slot));
+        }
+    } catch (const std::bad_alloc&) {
+        m_ringPool.clear();
+        m_maxSlotBytes = 0u;
+        ClosePreparedSequence();
+        {
+            std::lock_guard<std::mutex> lock(m_statsMutex);
+            m_lastFailureError =
+                "out of memory allocating virtual capture ring pool (" +
+                std::to_string(poolCount) + " x " + std::to_string(requiredMaxBytes) + " bytes)";
+        }
+        try {
+            DebugLog::Log("VirtualCaptureDevice: %s", LastFailureError().c_str());
+        } catch (...) {}
+        return;
+    } catch (const std::exception& ex) {
+        m_ringPool.clear();
+        m_maxSlotBytes = 0u;
+        ClosePreparedSequence();
+        {
+            std::lock_guard<std::mutex> lock(m_statsMutex);
+            m_lastFailureError = std::string("ring pool allocation failed: ") + ex.what();
+        }
+        try {
+            DebugLog::Log("VirtualCaptureDevice: %s", LastFailureError().c_str());
+        } catch (...) {}
+        return;
     }
 
     {
@@ -563,6 +606,9 @@ void VirtualCaptureDevice::StartCapture(CaptureRunToken captureRunToken) {
     m_lateCount.store(0, std::memory_order_release);
     m_poolExhaustedCount.store(0, std::memory_order_release);
     m_behindCount.store(0, std::memory_order_release);
+    if (m_heldTracker) {
+        m_heldTracker->ResetPeakToCurrent();
+    }
     {
         std::lock_guard<std::mutex> statsLock(m_statsMutex);
         m_deliveryStats = {};
@@ -853,6 +899,7 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
                 static_cast<unsigned long long>(m_config.maxFrames),
                 activeW, activeH, activeFps.Hz(), VirtualPixelFormatName(activeFmt));
         } else {
+            // VPV-FALLBACK test-only-virtual-capture-synthetic: VirtualCaptureDevice is env-gated test feeder (never active for normal users).
             DebugLog::Log(
                 "VirtualCaptureDevice: no sequence_file configured; using synthetic fallback pattern "
                 "(%ux%u %.3ffps fmt=%s)",
@@ -1114,7 +1161,8 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
                 DebugLog::Log(
                     "VirtualCaptureDevice: delivery stats phase=periodic delivered=%llu "
                     "achieved_fps=%.3f expected_fps=%.3f window_s=%.3f missed=%llu "
-                    "injected_drops=%llu pool_exhausted_drops=%llu late=%llu behind_frames=%llu mode=%s",
+                    "injected_drops=%llu pool_exhausted_drops=%llu late=%llu behind_frames=%llu "
+                    "max_held_buffers=%llu ring_size=%zu mode=%s",
                     static_cast<unsigned long long>(m_capturedCount.load(std::memory_order_relaxed)),
                     achievedFps,
                     activeFps.Hz(),
@@ -1124,6 +1172,8 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
                     static_cast<unsigned long long>(m_poolExhaustedCount.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(m_lateCount.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(m_behindCount.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(MaxHeldBufferCount()),
+                    m_ringPool.size(),
                     useSequence ? "sequence" : "synthetic");
                 windowStartQpc = nowQpc;
                 windowDelivered = 0u;
@@ -1152,7 +1202,8 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
         DebugLog::Log(
             "VirtualCaptureDevice: delivery stats phase=%s delivered=%llu "
             "achieved_fps=%.3f expected_fps=%.3f window_s=%.3f missed=%llu "
-            "injected_drops=%llu pool_exhausted_drops=%llu late=%llu behind_frames=%llu mode=%s",
+            "injected_drops=%llu pool_exhausted_drops=%llu late=%llu behind_frames=%llu "
+            "max_held_buffers=%llu ring_size=%zu mode=%s",
             reachedNaturalEnd ? "complete" : "stop",
             static_cast<unsigned long long>(totalDelivered),
             totalAchievedFps,
@@ -1163,6 +1214,8 @@ void VirtualCaptureDevice::DeliveryThreadMain(CaptureRunToken runToken) {
             static_cast<unsigned long long>(m_poolExhaustedCount.load(std::memory_order_acquire)),
             static_cast<unsigned long long>(m_lateCount.load(std::memory_order_acquire)),
             static_cast<unsigned long long>(m_behindCount.load(std::memory_order_acquire)),
+            static_cast<unsigned long long>(MaxHeldBufferCount()),
+            m_ringPool.size(),
             useSequence ? "sequence" : "synthetic");
     } catch (const std::exception& ex) {
         ReportDeliveryFault(std::string("exception: ") + ex.what());

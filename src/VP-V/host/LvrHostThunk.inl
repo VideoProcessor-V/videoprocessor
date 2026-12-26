@@ -741,7 +741,7 @@ void VpvHostAccess::AfterRender(
 {
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
-		return DrainOriginalPathwayRenderThreadIfPending(static_cast<void*>(&h));
+		return OnOriginalAfterRender(static_cast<void*>(&h), rendered);
 	AfterRender(
 		static_cast<void*>(&h), sourceSequence, frameGeneration, rendered, retried, errors);
 }
@@ -774,7 +774,7 @@ void VpvHostAccess::AfterPresent(
 {
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
-		return;
+		return OnOriginalAfterPresent(static_cast<void*>(&h), renderImage, target, sourceSequence, frameGeneration, rendered, submitted, swapEndQpc);
 	AfterPresent(
 		static_cast<void*>(&h), renderImage, target, frameParams, sourceSequence,
 		frameGeneration, rendered, submitted, cadenceRepeat, swapEndQpc,

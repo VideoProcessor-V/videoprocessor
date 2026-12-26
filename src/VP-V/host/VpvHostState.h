@@ -41,6 +41,7 @@
 // =========================================================================
 
 #include <VP-V/host/VpvHostBridge.h>
+#include <VP-V/host/SoakOutputCapture.h>
 #include <VP-V/abi/VpvInterfaces.h>
 #include <VP-V/modules/input/source_analysis/VpvAnalysisLuma.h>
 #include <VP-V/core/DelayBudgetLadder.h>
@@ -1161,6 +1162,14 @@ struct VpvHostAccess::ImplState
 	std::atomic<int64_t> dequeuedTimingTimestamp{ 0 };
 	std::atomic<bool> hasDequeuedTimingTimestamp{ false };
 	std::atomic<double> vpvExitLatencyMs{ -1.0 };
+	// Soak V3 N1/N3/N4: authoritative rendered+submitted frame count (VP-V & Original)
+	// and env-gated rendered-output capture (inert unless both soak env vars are set).
+	std::atomic<uint64_t> presentedFrameCount{ 0 };
+	std::atomic<uint64_t> presentedFramesLogged{ 0 };
+	std::atomic<uint64_t> lastPresentedGeneration{ 0 };
+	std::atomic<bool> lastPresentedPathwayOriginal{ false };
+	std::atomic<bool> presentedSummaryLoggedAny{ false };
+	Vpv::SoakV3::SoakOutputCapture soakOutputCapture;
 	std::function<bool()> dejudderNextFrameArrived;
 
 	// ---- Adapters & bindings (destroyed in reverse order BEFORE the members above!) ----

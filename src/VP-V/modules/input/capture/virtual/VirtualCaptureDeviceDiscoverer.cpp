@@ -69,7 +69,19 @@ void VirtualCaptureDeviceDiscoverer::Start() {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_started) return;
     ACaptureDeviceComPtr created;
-    VirtualCaptureDevice* rawDevice = new VirtualCaptureDevice(m_config);
+    VirtualCaptureDevice* rawDevice = nullptr;
+    try {
+        rawDevice = new VirtualCaptureDevice(m_config);
+    } catch (const std::bad_alloc&) {
+        DebugLog::Log(
+            "VirtualCaptureDeviceDiscoverer::Start: out of memory creating VirtualCaptureDevice");
+        return;
+    } catch (const std::exception& ex) {
+        DebugLog::Log(
+            "VirtualCaptureDeviceDiscoverer::Start: exception creating VirtualCaptureDevice: %s",
+            ex.what());
+        return;
+    }
     created.Attach(rawDevice);
     if (!rawDevice->CanCapture()) {
         DebugLog::Log(
