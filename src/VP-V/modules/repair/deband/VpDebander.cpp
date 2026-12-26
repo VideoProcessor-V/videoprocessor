@@ -274,10 +274,11 @@ if (p.x < sz.x && p.y < sz.y) {
         float foot_q = max(split_foot(pq1, s3, SPLIT_FOOT_ARGS), split_foot(pq2, s4, SPLIT_FOOT_ARGS));
         wo = (foot_o <= foot_bnd) ? 1.0 : 0.0;
         wq = (foot_q <= foot_bnd) ? 1.0 : 0.0;
-        // F117: require genuine monotonic level change across the contour (opposite-pair signed dot < 0.0)
-        // so noise-free thin straight lines are preserved instead of blended away. Strict < 0.0 is NaN-safe.
-        if (!(dot((s1 - base).rgb, (s2 - base).rgb) < 0.0)) wo = 0.0;
-        if (!(dot((s3 - base).rgb, (s4 - base).rgb) < 0.0)) wq = 0.0;
+        // F117: reject strict local extrema (opposite-pair signed dot > 0.0) so noise-free thin
+        // straight lines are preserved, while allowing monotonic ramps and flat-to-step transitions
+        // (dot == 0.0). Negated <= 0.0 is NaN-safe.
+        if (!(dot((s1 - base).rgb, (s2 - base).rgb) <= 0.0)) wo = 0.0;
+        if (!(dot((s3 - base).rgb, (s4 - base).rgb) <= 0.0)) wq = 0.0;
     }
     float wsum = wo + wq;
     vec4 avg = (wsum > 0.0) ? ((wo * 0.5 * (s1 + s2) + wq * 0.5 * (s3 + s4)) / wsum) : base;
@@ -341,11 +342,11 @@ if (p.x < sz.x && p.y < sz.y) {
     bvec2 keep_q = bvec2(
         ((span_q.x <= 2.0 * thr_local) && (tap_q.x <= 1.5 * thr_local) && (mid_q.x <= thr_local) && (foot_q.x <= 1.5 * thr_local)) || ramp_q.x,
         ((span_q.y <= 2.0 * thr_local) && (tap_q.y <= 1.5 * thr_local) && (mid_q.y <= thr_local) && (foot_q.y <= 1.5 * thr_local)) || ramp_q.y);
-    // F117 (SEMI_CHROMA sibling): per-component signed opposite-tap monotonicity (NaN-safe strict < 0.0).
-    if (!((s1.x - center.x) * (s2.x - center.x) < 0.0)) keep_o.x = false;
-    if (!((s1.y - center.y) * (s2.y - center.y) < 0.0)) keep_o.y = false;
-    if (!((s3.x - center.x) * (s4.x - center.x) < 0.0)) keep_q.x = false;
-    if (!((s3.y - center.y) * (s4.y - center.y) < 0.0)) keep_q.y = false;
+    // F117 (SEMI_CHROMA sibling): per-component signed opposite-tap monotonicity (reject strict extrema > 0.0, allow flat-to-step == 0.0; NaN-safe).
+    if (!((s1.x - center.x) * (s2.x - center.x) <= 0.0)) keep_o.x = false;
+    if (!((s1.y - center.y) * (s2.y - center.y) <= 0.0)) keep_o.y = false;
+    if (!((s3.x - center.x) * (s4.x - center.x) <= 0.0)) keep_q.x = false;
+    if (!((s3.y - center.y) * (s4.y - center.y) <= 0.0)) keep_q.y = false;
     vec2 wo_c = vec2(keep_o.x ? 1.0 : 0.0, keep_o.y ? 1.0 : 0.0);
     vec2 wq_c = vec2(keep_q.x ? 1.0 : 0.0, keep_q.y ? 1.0 : 0.0);
     vec2 wsum_c = wo_c + wq_c;
@@ -409,9 +410,10 @@ if (p.x < sz.x && p.y < sz.y) {
     bool ramp_q = (box_q <= thr_local) && (mid_q <= 0.5 * thr_local) && (span_q <= 3.0 * thr_local) && (tap_q <= 1.75 * thr_local) && (foot_q <= 2.0 * thr_local);
     bool keep_o = ((span_o <= 2.0 * thr_local) && (tap_o <= 1.5 * thr_local) && (mid_o <= thr_local) && (foot_o <= 1.5 * thr_local)) || ramp_o;
     bool keep_q = ((span_q <= 2.0 * thr_local) && (tap_q <= 1.5 * thr_local) && (mid_q <= thr_local) && (foot_q <= 1.5 * thr_local)) || ramp_q;
-    // F117: evaluate monotonicity exclusively on signed vec4 opposite-tap differences (never unsigned magnitudes).
-    bool mono_o = (dot((s1 - center).rgb, (s2 - center).rgb) < 0.0);
-    bool mono_q = (dot((s3 - center).rgb, (s4 - center).rgb) < 0.0);
+    // F117: evaluate monotonicity on signed opposite-tap differences (reject strict extrema > 0.0,
+    // allow monotonic ramps and flat-to-step banding transitions == 0.0; NaN-safe).
+    bool mono_o = (dot((s1 - center).rgb, (s2 - center).rgb) <= 0.0);
+    bool mono_q = (dot((s3 - center).rgb, (s4 - center).rgb) <= 0.0);
     if (!mono_o) keep_o = false;
     if (!mono_q) keep_q = false;
 #ifdef EDGE_MAP
