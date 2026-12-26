@@ -324,6 +324,18 @@ namespace LedDrive
 		return sceneReader_;
 	}
 
+	void LedDriveModule::SetSceneVerdictReaderForTesting(SceneVerdictFn reader)
+	{
+		std::lock_guard<std::mutex> guard(sceneReaderMutex);
+		sceneVerdictReader_ = std::move(reader);
+	}
+
+	SceneVerdictFn LedDriveModule::SceneVerdictReader() const
+	{
+		std::lock_guard<std::mutex> guard(sceneReaderMutex);
+		return sceneVerdictReader_;
+	}
+
 	bool LedDriveModule::ReadP11Blocks(uint64_t sourceSequence, P11BlockStats& out,
 		std::vector<float>& scratchMean, std::vector<float>& scratchMax, std::vector<float>& scratchCov) const
 	{
@@ -1035,6 +1047,7 @@ namespace LedDrive
 		if (started && !stopping)
 			DeclareSceneDemand();
 		statsBuilder.SetSceneReader(SceneReader());   // applied before every Build (Reconfigure re-creates the builder)
+		statsBuilder.SetSceneVerdictReader(SceneVerdictReader());
 		FrameStats stats = statsBuilder.Build(raw, NowMs(), sourceFps > 0.0 ? 1000.0 / sourceFps : 0.0, sequence);   // unmeasured: the 24p values
 		if (stats.blocks == 0) return;
 		if (sequence != 0)
@@ -1157,6 +1170,8 @@ namespace LedDrive
 			predictions.erase(predictions.begin());
 		lastPredictionWallMs = NowMs();
 		UpdateCutJudgeAheadFallbackLocked(predicted.sceneKnown, predicted.sceneWhy);
+		// LE-06 / Audit B S8: refresh look-ahead warning immediately once predictions arrive.
+		UpdateLookaheadWarningLocked();
 	}
 
 	void LedDriveModule::ResetLookahead()

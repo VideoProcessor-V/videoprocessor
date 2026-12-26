@@ -4945,31 +4945,9 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
     auto wireLiveToggles = [self]()
     {
         if (!self) return;
-        VpvEditorInternal::WindowState* st = VpvEditorInternal::FindState(*self);
-        if (!st) return;
-        // Never attach VP-V's live toggle to Bill's host Config window lists (keeps Bill's window
-        // untouched; VP-V's detached dialog manages its own profile lists).
-        for (const ConfigEditorWindow::ProfileListBinding& binding : self->activeProfileLists_)
-        {
-            if (!binding.list || Vpv::QueueGreyDetail::BelongsToHostWindow(binding.list, self.data()))
-                continue;
-            const auto found = st->liveToggles.find(binding.list);
-            if (found != st->liveToggles.end())
-            {
-                if (found->second)
-                    continue;
-                st->liveToggles.erase(found);
-            }
-            QPushButton* toggle = VpvConfigEditorAccess::AddLiveToggle(
-                *self, binding.list, binding.sectionPrefix);
-            if (QWidget* parent = binding.list->parentWidget())
-            {
-                if (QLayout* lay = parent->layout())
-                    lay->addWidget(toggle);
-                else
-                    toggle->setParent(parent);
-            }
-        }
+        // Rule 32: Bill's host Config window (self->activeProfileLists_) must NEVER gain any
+        // VP-V live toggle button (e.g. config.shader.standard.live_toggle). VP-V's own detached
+        // dialog owns vpv.profile.live_toggle directly in VpvSection.cpp.
         VpvConfigEditorAccess::RefreshLiveToggles(*self);
     };
     auto wireShellControls = [wireActionControls, wireFooterButtons, wireLiveToggles]()

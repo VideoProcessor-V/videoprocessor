@@ -565,19 +565,28 @@ namespace VpRebaseWarmup
 						RememberAdopted(k.key);
 						gate.NoteReady(k.key);
 					}
-					else if (Lookup(k.key, context.cache) == Status::Missing && !stopped.load(std::memory_order_acquire))
+					else
 					{
-						const double now = Now();
-						if (now >= submitHoldoff)
+						const Status bgStatus = Lookup(k.key, context.cache);
+						if (bgStatus == Status::Ready)
 						{
-							++submitAttempts;
-							if (!activeWorker)
-								activeWorker = std::make_shared<NlsPipelinePreparation>();
-							std::shared_ptr<std::atomic<bool>> cancelFlag = std::make_shared<std::atomic<bool>>(false);
-							if (Submit(*activeWorker, k.key, k.label, context, candidateX, candidateY, published, cancelFlag))
-								AdoptCancelToken(std::move(cancelFlag));
-							else
-								submitHoldoff = now + 0.25;
+							RememberAdopted(k.key);
+							gate.NoteReady(k.key);
+						}
+						else if (bgStatus == Status::Missing && !stopped.load(std::memory_order_acquire))
+						{
+							const double now = Now();
+							if (now >= submitHoldoff)
+							{
+								++submitAttempts;
+								if (!activeWorker)
+									activeWorker = std::make_shared<NlsPipelinePreparation>();
+								std::shared_ptr<std::atomic<bool>> cancelFlag = std::make_shared<std::atomic<bool>>(false);
+								if (Submit(*activeWorker, k.key, k.label, context, candidateX, candidateY, published, cancelFlag))
+									AdoptCancelToken(std::move(cancelFlag));
+								else
+									submitHoldoff = now + 0.25;
+							}
 						}
 					}
 				}

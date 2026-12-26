@@ -144,8 +144,10 @@ namespace Vpv
 			};
 			QString policyId;
 			QString policySummary;
-			if (!timedTarget &&
-				spinVal("startup_preroll_frames") == 0 &&
+			// F72: a buffering preset leaves target_latency_ms intact on non-low-latency queues,
+			// so timedTarget must NOT force a matching buffering preset back to "Custom".
+			(void)timedTarget;
+			if (spinVal("startup_preroll_frames") == 0 &&
 				spinVal("active_picture_lookahead_frames") == 0 &&
 				spinVal("reset_after_render_restart_seconds") == 5 &&
 				spinVal("reset_queue_too_large_percent") == 75)

@@ -69,6 +69,7 @@ namespace LedDrive
 		// FIX-LED-CUT-U7: the scene-cut reader the walk's StatsBuilder uses (empty = the builder's default get-or-compute reader). Tests
 		// inject one per module; the walk applies it before every Build.
 		virtual SceneCutFn SceneReader() const { return SceneCutFn(); }
+		virtual SceneVerdictFn SceneVerdictReader() const { return SceneVerdictFn(); }
 		// W4-6.9 (T2#6): optional P11 block-stats and P7 pan-speed readers (default false in LedLookahead.cpp).
 		virtual bool ReadP11Blocks(uint64_t sourceSequence, P11BlockStats& out, std::vector<float>& scratchMean, std::vector<float>& scratchMax, std::vector<float>& scratchCov) const;
 		virtual bool ReadPanSpeed(uint64_t sourceSequence, float& panSpeedPxPerFrame, int& frameWidth) const;

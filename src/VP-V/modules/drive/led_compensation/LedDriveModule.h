@@ -118,6 +118,8 @@ namespace LedDrive
 		// of the skeleton's scene product). Tests inject one here (per module, never a global). Any thread.
 		void SetSceneReaderForTesting(SceneCutFn reader);
 		SceneCutFn SceneReader() const override;
+		void SetSceneVerdictReaderForTesting(SceneVerdictFn reader);
+		SceneVerdictFn SceneVerdictReader() const override;
 		// W4-T3C-FIX (B-1): live skeleton P11 block-mean lookahead and P9/P7 camera pan-speed readers.
 		bool ReadP11Blocks(uint64_t sourceSequence, P11BlockStats& out, std::vector<float>& scratchMean, std::vector<float>& scratchMax, std::vector<float>& scratchCov) const override;
 		bool ReadPanSpeed(uint64_t sourceSequence, float& panSpeedPxPerFrame, int& frameWidth) const override;
@@ -613,6 +615,7 @@ namespace LedDrive
 		// Its own small lock (not `mutex`): the walk thread reads it per frame while the module's thread may hold `mutex` across a measure.
 		mutable std::mutex sceneReaderMutex;
 		SceneCutFn sceneReader_;
+		SceneVerdictFn sceneVerdictReader_;
 		std::atomic<bool> cameraUseDriveAtomic{ false };
 		void StartHoldJumpLocked(bool wasHolding);
 	};
