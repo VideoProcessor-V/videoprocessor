@@ -55,7 +55,10 @@ namespace VpvBatch4Tests
 			Assert::IsFalse(last.passthroughZero, L"F25: Temporal Detail must stay weakened (>0), never passthrough delta=0");
 			Assert::IsTrue(last.level == TdV2::HorizonLevel::BackwardOnlyH3, L"F25: lasting overload uses BackwardOnlyH3");
 			Assert::IsTrue(last.backwardOnly, L"F25: reduced backward-only mode active");
-			Assert::IsTrue(last.statusNote.find("overload reduced strength (backward-only, E=0)") != std::string::npos,
+			Assert::IsTrue(last.forceLowestTier, L"Audit C S5: over budget past late carry must force lowest tier immediately");
+			Assert::IsTrue(TdV2::ResolveEffectiveHorizonTier(TdV2::TdTier::Full, last) == TdV2::TdTier::LocalPeaksOnly,
+				L"Audit C S5: ResolveEffectiveHorizonTier drops Full -> LocalPeaksOnly immediately");
+			Assert::IsTrue(last.statusNote.find("overload reduced strength (backward-only, E=0") != std::string::npos,
 				L"F25: reduced-strength status text must name backward-only overload");
 			Assert::IsTrue(standIns.IsActive(TdV2::StandInKind::TierSteppedDown));
 			Assert::IsTrue(standIns.IsActive(TdV2::StandInKind::LateCarryExpired),
@@ -120,11 +123,41 @@ namespace VpvBatch4Tests
 				conn.Release(nullptr);
 			}
 
-			// 3. OverloadArbiter & TdV2TierController never reach CoreDeferred, FeatureOff, or tier 0.
+			// 2b. Audit C S5 live host check: even with NO OverloadArbiter state (before 6 s hysteresis),
+			//     exceeding render budget past kMaxLateCarryFrames immediately drops TdHostConnection::EffectiveTier() to LocalPeaksOnly!
+			{
+				VpvRenderer::Fields settings;
+				settings.temporalDetail = "on";
+				int hostTag = 0;
+				TdV2::TdHostConnection conn;
+				TdV2::TdHostConnection::Frame frame;
+				frame.host = &hostTag;
+				frame.settings = &settings;
+				frame.width = 1920;
+				frame.height = 1080;
+				frame.renderBudgetExceeded = true;
+				for (uint64_t s = 1; s <= static_cast<uint64_t>(TdV2::kMaxLateCarryFrames + 1); ++s)
+				{
+					frame.seq = s;
+					conn.OnFrame(frame);
+				}
+				Assert::IsTrue(conn.EffectiveTier() == TdV2::TdTier::LocalPeaksOnly,
+					L"Audit C S5: host must drop immediately to LocalPeaksOnly past kMaxLateCarryFrames without waiting 6 s");
+				Assert::IsTrue(conn.StandIns().IsActive(TdV2::StandInKind::LateCarryExpired));
+				Assert::IsTrue(conn.StandIns().IsActive(TdV2::StandInKind::TierSteppedDown));
+				conn.Release(nullptr);
+			}
+
+			// 3. OverloadArbiter & TdV2TierController never reach CoreDeferred, FeatureOff, or tier 0,
+			//    and Audit C S9 surfaces "still over budget, nothing left to reduce" at the lowest step.
 			VpSkeleton::SlotBudget overBudget{};
 			overBudget.measured = true;
 			overBudget.periodMs = 16.6;
 			overBudget.renderMs = 30.0;
+			VpSkeleton::SlotBudget healthyBudget{};
+			healthyBudget.measured = true;
+			healthyBudget.periodMs = 16.6;
+			healthyBudget.renderMs = 8.0;
 			for (int extrasMode = 0; extrasMode < 2; ++extrasMode)
 			{
 				const bool extrasActive = (extrasMode == 1);
@@ -139,6 +172,17 @@ namespace VpvBatch4Tests
 				Assert::IsTrue(static_cast<uint8_t>(st.step) < static_cast<uint8_t>(VpSkeleton::OverloadStep::CoreDeferred),
 					L"F25/F66: OverloadArbiter must stop at or before ExtrasStepDown and never shed core or turn off");
 				Assert::IsTrue(st.tdTier >= 1u, L"F25: active TD tier must never drop to 0 under overload");
+				Assert::IsTrue(arbiter.ExhaustedOverBudget(), L"Audit C S9: exhausted flag set at lowest step while still over budget");
+				Assert::IsTrue(st.line != nullptr &&
+					std::string(st.line).find("still over budget, nothing left to reduce") != std::string::npos,
+					L"Audit C S9: lowest step while over budget must visibly report 'still over budget, nothing left to reduce'");
+
+				// Negative control: dropping back within budget clears the exhausted suffix cleanly.
+				nowMs += 16.6;
+				st = arbiter.Step(nowMs, healthyBudget, extrasActive, 3);
+				Assert::IsFalse(arbiter.ExhaustedOverBudget(), L"Audit C S9 negative control: within budget clears exhausted flag");
+				Assert::IsTrue(st.line != nullptr &&
+					std::string(st.line).find("still over budget, nothing left to reduce") == std::string::npos);
 			}
 
 			TdV2::TdV2TierController tierCtrl(TdV2::TdTier::Full);

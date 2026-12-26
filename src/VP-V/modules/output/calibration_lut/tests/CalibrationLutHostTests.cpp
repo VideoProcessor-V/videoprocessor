@@ -505,6 +505,7 @@ namespace CalibrationLutHostTests
 						pl_log_destroy(&log);
 				}
 			} plEnvGuard{ log, d3d, renderer };
+			const ExtendedRangeGpuProbe::ScopedLimitedRangeBtbWtw btbWtwGuard(true);
 			std::string deviceName;
 			const pl_d3d11_params deviceParams = ExtendedRangeGpuProbe::TestDeviceParams(&deviceName);
 			d3d = pl_d3d11_create(log, &deviceParams);

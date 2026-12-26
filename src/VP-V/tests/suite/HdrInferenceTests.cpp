@@ -320,7 +320,8 @@ namespace Tests
 			Assert::IsTrue(update.event == HdrInferenceEvent::VetoAtCut);
 			Assert::IsTrue(update.effectiveChanged);
 			Assert::IsTrue(tracker.State() == HdrInferenceState::VetoedSdr);
-			Assert::IsFalse(tracker.WantsPictureStatistics());
+			// F94: keep measuring in VetoedSdr so sustained HDR shots can disengage the veto.
+			Assert::IsTrue(tracker.WantsPictureStatistics());
 		}
 
 		TEST_METHOD(SdrEvidenceInOneShotOrShortBurstsDoesNotVeto)
@@ -1816,6 +1817,118 @@ namespace Tests
 			Assert::IsTrue(tracker.State() != HdrInferenceState::Suspended && !tracker.IsInferredPq(), L"no suspension");
 			tracker.OnSignal(changed, now + 200);
 			Assert::IsTrue(tracker.State() == HdrInferenceState::Waiting, L"stabilises again");
+		}
+
+		// F94: VetoedSdr keeps measuring pictures and disengages back to InferredPq only after
+		// sustained real PQ HDR shots (shotsRequired cuts with BT.2408 diffuseWhite < diffuseNeeded
+		// and specular highlights p999 > diffuseNeeded, !sdrEvidence). Negative controls prove
+		// uninitialized frames (diffuseNeeded == 0), bright SDR without specular clip, and dim SDR
+		// never falsely clear the SDR veto.
+		TEST_METHOD(F94_VetoedSdr_ReturnsToInferredPqAfterSustainedHdrShots)
+		{
+			uint64_t now = 0;
+			HdrInferenceTracker tracker = InferredTracker(Hdr10FlagDroppedSignal(), now);
+
+			// 1. Drive tracker into VetoedSdr using real measured SDR frames across shotsRequired cuts.
+			const auto sdrLinear = SceneLinear(3u, 1.6, 0.01);
+			const HdrVetoFrameStats sdrStats = Measure(SdrGrid(sdrLinear));
+			Assert::IsTrue(sdrStats.measured && sdrStats.activePicture && sdrStats.sdrEvidence);
+			auto feedStatsShot = [&](const HdrVetoFrameStats& stats, uint64_t ms, bool leadingCut = true) {
+				HdrInferenceUpdate last;
+				for (uint64_t t = 0; t < ms; t += 50)
+				{
+					HdrPictureObservation obs;
+					obs.measured = stats.measured;
+					obs.activePicture = stats.activePicture;
+					obs.sdrEvidence = stats.sdrEvidence;
+					obs.cut = leadingCut && t == 0;
+					obs.fractionAt880 = stats.fractionAtHigh;
+					obs.p999 = stats.p999;
+					obs.diffuseWhite = stats.diffuseWhite;
+					obs.diffuseNeeded = stats.diffuseNeeded;
+					obs.diffuseBlocked = stats.diffuseBlocked;
+					const HdrInferenceUpdate u = tracker.OnPicture(obs, now);
+					if (u.event != HdrInferenceEvent::None || u.effectiveChanged)
+						last = u;
+					now += 50;
+				}
+				return last;
+			};
+			feedStatsShot(sdrStats, 1000, true);
+			feedStatsShot(sdrStats, 1000, true);
+			Assert::IsTrue(tracker.VetoArmed());
+			const HdrInferenceUpdate vetoed = feedStatsShot(sdrStats, 50, true);
+			Assert::IsTrue(vetoed.event == HdrInferenceEvent::VetoAtCut && vetoed.effectiveChanged);
+			Assert::IsTrue(tracker.State() == HdrInferenceState::VetoedSdr);
+			Assert::IsTrue(tracker.WantsPictureStatistics(), L"F94: must keep measuring in VetoedSdr");
+
+			// 2. Negative control A: uninitialized diffuseNeeded == 0 must NEVER clear VetoedSdr.
+			{
+				HdrVetoFrameStats zeroCut;
+				zeroCut.measured = true;
+				zeroCut.activePicture = true;
+				zeroCut.sdrEvidence = false;
+				zeroCut.diffuseWhite = 450u;
+				zeroCut.diffuseNeeded = 0u;
+				zeroCut.p999 = 800u;
+				for (uint32_t s = 0; s < tracker.Options().shotsRequired + 1; ++s)
+				{
+					const HdrInferenceUpdate u = feedStatsShot(zeroCut, 1000, true);
+					Assert::IsFalse(u.effectiveChanged, L"diffuseNeeded == 0 must not clear SDR veto");
+				}
+				Assert::IsTrue(tracker.State() == HdrInferenceState::VetoedSdr);
+			}
+
+			// 3. Negative control B: bright SDR without specular clip (diffuseWhite >= diffuseNeeded)
+			// must NEVER clear VetoedSdr.
+			{
+				HdrVetoFrameStats brightSdr;
+				brightSdr.measured = true;
+				brightSdr.activePicture = true;
+				brightSdr.sdrEvidence = false;
+				brightSdr.diffuseWhite = 700u;
+				brightSdr.diffuseNeeded = sdrStats.diffuseNeeded;
+				brightSdr.p999 = 840u;
+				for (uint32_t s = 0; s < tracker.Options().shotsRequired + 1; ++s)
+				{
+					const HdrInferenceUpdate u = feedStatsShot(brightSdr, 1000, true);
+					Assert::IsFalse(u.effectiveChanged, L"bright SDR diffuseWhite >= diffuseNeeded must not clear SDR veto");
+				}
+				Assert::IsTrue(tracker.State() == HdrInferenceState::VetoedSdr);
+			}
+
+			// 4. Negative control C: dim SDR (p999 <= diffuseNeeded) must NEVER clear VetoedSdr.
+			{
+				HdrVetoFrameStats dimSdr;
+				dimSdr.measured = true;
+				dimSdr.activePicture = true;
+				dimSdr.sdrEvidence = false;
+				dimSdr.diffuseWhite = 400u;
+				dimSdr.diffuseNeeded = sdrStats.diffuseNeeded;
+				dimSdr.p999 = 520u;
+				for (uint32_t s = 0; s < tracker.Options().shotsRequired + 1; ++s)
+				{
+					const HdrInferenceUpdate u = feedStatsShot(dimSdr, 1000, true);
+					Assert::IsFalse(u.effectiveChanged, L"dim SDR without HDR speculars must not clear SDR veto");
+				}
+				Assert::IsTrue(tracker.State() == HdrInferenceState::VetoedSdr);
+			}
+
+			// 5. Positive control: sustained real measured PQ HDR shots (BT.2408 diffuse white <= 203 nits,
+			// specular highlights > 221 nits) across shotsRequired cuts disengage VetoedSdr -> InferredPq.
+			const auto pqLinear = SceneLinear(5u, 1.0, 0.01);
+			const HdrVetoFrameStats pqStats = Measure(PqGrid(pqLinear, 203.0, 1000.0));
+			Assert::IsTrue(pqStats.measured && pqStats.activePicture && !pqStats.sdrEvidence);
+			Assert::IsTrue(pqStats.diffuseNeeded > 0u && pqStats.diffuseWhite < pqStats.diffuseNeeded && pqStats.p999 > pqStats.diffuseNeeded,
+				L"real 1000-nit PQ frame satisfies BT.2408 HDR statistics");
+			HdrInferenceUpdate restored;
+			for (uint32_t s = 0; s < tracker.Options().shotsRequired; ++s)
+				restored = feedStatsShot(pqStats, 1000, true);
+			Assert::IsTrue(restored.event == HdrInferenceEvent::NewEpoch, L"F94: final HDR shot must emit NewEpoch");
+			Assert::IsTrue(restored.effectiveChanged, L"F94: returning from VetoedSdr to InferredPq must set effectiveChanged");
+			Assert::IsTrue(tracker.IsInferredPq(), L"F94: tracker must return to InferredPq");
+			Assert::IsTrue(tracker.State() == HdrInferenceState::InferredPq);
+			Assert::AreEqual(0u, tracker.ShotsWithEvidence(), L"F94: veto shot counters reset cleanly on recovery");
 		}
 	};
 }

@@ -382,11 +382,23 @@ namespace PipelineSkeletonTestsNs
 			plan = DelayBudget::Compute(in);
 			Assert::AreEqual(2, plan.queueFrames);
 			Assert::IsTrue(plan.fixedMs + plan.queueMs <= 200.0);
-			// Below the 2-frame floor: infeasible, reported rather than silently over budget.
+			// F8 (Owner 2026-12-25): timed hold stays ACTIVE whenever budget > fixedCosts (allowing 1 or 0 ahead
+			// frames with padding so total delay stays exact, marked degraded). Here fixedMs = 16.6667 + 15 + 50 = 81.6667 ms.
 			in.budgetMs = 100.0;
+			plan = DelayBudget::Compute(in);
+			Assert::IsTrue(plan.feasible);
+			Assert::AreEqual(0, plan.queueFrames);
+			Assert::IsTrue(plan.degraded);
+			Assert::AreEqual(100.0, plan.fixedMs + plan.queueMs + plan.paddingMs, 1e-9);
+			Assert::IsTrue(plan.paddingMs > 0.0);
+			// Only when budget <= fixedCosts is timed hold infeasible (nothing left for hold or padding).
+			in.budgetMs = 80.0;
 			plan = DelayBudget::Compute(in);
 			Assert::IsFalse(plan.feasible);
 			Assert::AreEqual(0, plan.queueFrames);
+			// kMinimumDepth (2) remains the memory-ladder floor (NextLowerQueueFrames), not the feasibility cutoff.
+			in.budgetMs = 200.0;
+			Assert::IsFalse(DelayBudget::NextLowerQueueFrames(in, DelayBudget::kMinimumDepth, nullptr));
 			// ADR-0020: the recommended single total delay gives 4 frames at the slowest rate and
 			// the SAME total at every rate (faster rates padded).
 			DelayBudget::Inputs base;

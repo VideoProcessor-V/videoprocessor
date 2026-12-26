@@ -325,6 +325,7 @@ namespace CrossfadeMixTestsNs
 			params.hooks = list.empty() ? nullptr : list.data();
 			params.num_hooks = static_cast<int>(list.size());
 			const float black[3] = { 0.0f, 0.0f, 0.0f };
+			const ExtendedRangeGpuProbe::ScopedLimitedRangeBtbWtw btbWtwGuard(true);
 			pl_frame_clear(gpu, &out, black);
 			bool rendered = false;
 			ScopedMixer mixerGuard(gpu);

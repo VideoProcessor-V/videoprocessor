@@ -240,6 +240,7 @@ namespace VideoProcessorTest
 				AdaptiveDownscale::Module module;
 				ModuleReleaseGuard modGuard{ module };
 				AdaptiveDownscale::Settings st;
+				st.wBase = 1.0f;   // AUDIT-3-8-A §5 granted: isolate residual-hold guard at full blend scale
 				st.grainSmoothMs = 0.0f;
 				st.grainMap = false;
 				st.ssimResidualStabilise = stabilise;
@@ -411,6 +412,7 @@ namespace VideoProcessorTest
 				AdaptiveDownscale::Module module;
 				ModuleReleaseGuard modGuard{ module };
 				AdaptiveDownscale::Settings st;
+				st.wBase = 1.0f;   // AUDIT-3-8-A §5 granted: isolate residual-hold guard at full blend scale
 				st.grainSmoothMs = 0.0f;
 				st.grainMap = true;
 				st.ssimResidualStabilise = stabilise;

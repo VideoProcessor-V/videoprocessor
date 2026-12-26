@@ -304,9 +304,12 @@ namespace
 				require(plan.paddingMs >= 0.0, "padding is never negative");
 			}
 		}
-		const DelayBudget::Plan tight = DelayBudget::Compute(DelayBudget::InputsFor(100.0, rates.front()));
+		const DelayBudget::Plan zeroAhead = DelayBudget::Compute(DelayBudget::InputsFor(100.0, rates.front()));
+		require(zeroAhead.feasible && zeroAhead.queueFrames == 0 && zeroAhead.degraded,
+			"F8: 100 ms exceeds fixed costs so timed hold stays active with 0 look-ahead frames");
+		const DelayBudget::Plan tight = DelayBudget::Compute(DelayBudget::InputsFor(80.0, rates.front()));
 		require(!tight.feasible && std::string(DelayBudget::LevelName(tight)) == "too short",
-			"a delay too short for 2 frames says so instead of pretending");
+			"a delay at or below fixed costs says so instead of pretending");
 	}
 
 	const char* kFixture =
@@ -767,10 +770,17 @@ namespace
 			require(control<QWidget>(window, Vpv::ObjectName("motion.card.camera.body"))->isAncestorOf(model),
 				"the controls sit in the Camera model group of the Motion unit");
 			require(control<QLabel>(window, Vpv::ObjectName("camera.status")) != nullptr, "the group has a status row");
+			auto isDefaultOnCameraFit = [](const char* key) {
+				const std::string k(key);
+				return k == "camera_fit_water_exclude" || k == "camera_fit_dyn_texture";
+			};
 			for (const char* key : kBoolKeys)
 			{
 				auto* box = control<QCheckBox>(window, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(key)));
-				require(!box->isChecked(), (std::string("off by default: ") + key).c_str());
+				if (isDefaultOnCameraFit(key))
+					require(box->isChecked(), (std::string("on by default: ") + key).c_str());
+				else
+					require(!box->isChecked(), (std::string("off by default: ") + key).c_str());
 				require(!box->isEnabled(), (std::string("greyed while the camera model is off: ") + key).c_str());
 			}
 			require(!overlay->isEnabled(), "the overlay is greyed while the camera model is off");
@@ -794,6 +804,9 @@ namespace
 			for (const char* key : { "camera_labels_gpu", "camera_meas_guided_candidate", "camera_meas_static_gate", "camera_use_dejudder",
 				"camera_fit_static_camera" })
 				control<QCheckBox>(window, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(key)))->setChecked(true);
+			// Unticking the default-on fit boxes writes explicit "off".
+			for (const char* key : { "camera_fit_water_exclude", "camera_fit_dyn_texture" })
+				control<QCheckBox>(window, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(key)))->setChecked(false);
 			overlay->setCurrentIndex(2);
 			save(window);
 		}
@@ -804,12 +817,15 @@ namespace
 			"camera_use_dejudder", "camera_fit_static_camera" };
 		for (const char* key : kSet)
 			require(config.TryGetString("vpv.camera", key, v) && v == "on", (std::string("stored in [vpv.camera]: ") + key).c_str());
+		for (const char* key : { "camera_fit_water_exclude", "camera_fit_dyn_texture" })
+			require(config.TryGetString("vpv.camera", key, v) && v == "off", (std::string("unticked default-on writes off: ") + key).c_str());
 		require(config.TryGetString("vpv.camera", "camera_model_overlay", v) && v == "residual", "the overlay is stored as residual");
 		for (const char* key : kBoolKeys)
 		{
 			bool set = false;
 			for (const char* s : kSet) set = set || std::string(s) == key;
-			require(set || !config.TryGetString("vpv.camera", key, v), (std::string("an off box writes nothing: ") + key).c_str());
+			const bool untickedDefaultOn = std::string(key) == "camera_fit_water_exclude" || std::string(key) == "camera_fit_dyn_texture";
+			require(set || untickedDefaultOn || !config.TryGetString("vpv.camera", key, v), (std::string("an off box writes nothing: ") + key).c_str());
 		}
 		requireVpReads(path);
 		// The real parser reads what the page saved (same names, same values, nothing invalid or unknown), and the card offers
@@ -2737,19 +2753,20 @@ namespace
 			QCoreApplication::processEvents();
 			require(bills->value() == 5 && vpv->value() == -1,
 				"Stage C H3: setting VP-V's look-ahead to Auto must NOT mutate Bill's spinbox");
-			// A buffering preset keeps VP-V's look-ahead Auto (the key removed) and switches the delay off.
+			// F72: a buffering preset keeps VP-V's look-ahead Auto (key removed) and leaves target_latency_ms as it was.
 			vpv->setValue(4);
 			QCoreApplication::processEvents();
+			auto* delaySpin = control<QSpinBox>(dlg, QStringLiteral("config.queue.target_latency_ms"));
+			const int delayBeforePreset = delaySpin->value();
 			auto* policy = control<QComboBox>(window, QStringLiteral("config.queue.policy_preset"));
 			policy->setCurrentIndex(policy->findData(QStringLiteral("reliable")));
 			QCoreApplication::processEvents();
-			require(vpv->value() == -1 && bills->value() == 0 && control<QSpinBox>(dlg, QStringLiteral("config.queue.target_latency_ms"))->value() == 0,
-				"a preset left an explicit look-ahead or a delay on the VP-V card");
+			require(vpv->value() == -1 && bills->value() == 0 && delaySpin->value() == delayBeforePreset,
+				"a preset must keep look-ahead Auto and leave the queue's target delay as it was");
 			saveVpv(dlg);
 			const QByteArray savedVpv = readFile(vpvPath);
-			require(savedVpv.contains("[queue.Three]\n") && savedVpv.contains("target_latency_ms: 0") &&
-				!savedVpv.contains("active_picture_lookahead_frames"),
-				(std::string("VP-V's Auto did not remove the key in vpv.cfg: ") + savedVpv.toStdString()).c_str());
+			require(!savedVpv.contains("active_picture_lookahead_frames") && !savedVpv.contains("target_latency_ms: 0"),
+				(std::string("VP-V's Auto did not remove the key or preset cleared target_latency_ms in vpv.cfg: ") + savedVpv.toStdString()).c_str());
 			const QByteArray savedHost = readFile(path);
 			require(savedHost.contains("[queue.Zero]\nqueue_size: 16\nactive_picture_lookahead_frames: 0\n"),
 				(std::string("Another profile's value changed in VideoProcessor.cfg: ") + savedHost.toStdString()).c_str());
@@ -3127,25 +3144,31 @@ namespace
 	{
 		Vpv::RegisterConfigProviders();
 
-		// GEM-036: named default queue [queue.Main] with target_latency_ms greys Target frames on first open,
-		// and a child queue setting its own target_frames ungreys it (QueueDelayShowsOff).
+		// GEM-036 / F72: named default queue [queue.Main] with target_latency_ms greys Target frames on first open,
+		// a non-low-latency child queue with own target_frames inherits the delay and stays grey, while [queue.Low_Latency]
+		// shows Off and keeps Target frames enabled.
 		{
 			QTemporaryDir dir;
 			const QString path = WriteFixture(dir,
 				"[general]\nfullscreen: false\n"
 				"[vprenderer]\nsdr_target_nits: 100\n"
 				"[queue.Main]\ntarget_latency_ms: 250\n"
-				"[queue.Override]\ntarget_frames: 6\n");
+				"[queue.Override]\ntarget_frames: 6\n"
+				"[queue.Low_Latency]\ntarget_frames: 1\n");
 			ConfigEditorWindow window(path, 0, true);
 			auto* targetFrames = control<QSpinBox>(window, QStringLiteral("config.queue.target_frames"));
 			require(!targetFrames->isEnabled(),
 				"GEM-036: named default queue with target_latency_ms greys Target frames on first open");
 			auto* qList = control<QListWidget>(window, QStringLiteral("config.queue.profiles"));
-			require(qList->count() >= 2, "two queue profiles loaded");
+			require(qList->count() >= 3, "three queue profiles loaded");
 			qList->setCurrentRow(1);
 			QCoreApplication::processEvents();
+			require(!targetFrames->isEnabled(),
+				"GEM-036/F72: non-low-latency child queue with own target_frames inherits the delay and keeps Target frames grey");
+			qList->setCurrentRow(2);
+			QCoreApplication::processEvents();
 			require(targetFrames->isEnabled(),
-				"GEM-036: child queue with own target_frames honors QueueDelayShowsOff and keeps Target frames enabled");
+				"GEM-036/F72: Low_Latency queue honors QueueDelayShowsOff and keeps Target frames enabled");
 		}
 
 		// GEM-037: absent [shortcuts] global_actions shows empty text + pathway placeholder and is never written on save.
@@ -8433,14 +8456,18 @@ void testDejudderBoxPresetsAndMask()
         require(floor->text() == r.floor && rollLo->text() == r.lo && rollHi->text() == r.hi, (at + "roll-off band").constData());
         require(name->text().startsWith(r.label), (at + "label " + name->text().toUtf8()).constData());
     }
-    // Max, then an edit: Custom without moving the slider; reset restores.
+    // Max, then an edit: Custom without moving the slider; F111 Reset clears all 8 fields to show inherited level.
     slider->setValue(5);
     strength->setText("0.9");
     QCoreApplication::processEvents();
     require(name->text() == "Custom" && slider->value() == 5, "Editing a moved key did not show Custom (slider kept)");
     reset->click();
     QCoreApplication::processEvents();
-    require(strength->text() == "1" && name->text().startsWith("Max"), "Reset to preset did not restore Max");
+    require(strength->text().isEmpty() && even->text().isEmpty() && object->text().isEmpty() &&
+        floor->text().isEmpty() && rollLo->text().isEmpty() && rollHi->text().isEmpty() &&
+        evenRates->currentData().toString().isEmpty() && rolloff->currentData().toString().isEmpty() &&
+        name->text().startsWith("Not set"),
+        "F111: Reset did not clear all 8 motion fields and show the inherited level");
     // Freehand boxes: out-of-range or over-precise values are clamped and rounded when the field is left;
     // each field's own reset puts it back to the slider position's value.
     slider->setValue(5);
@@ -8461,7 +8488,11 @@ void testDejudderBoxPresetsAndMask()
     require(object->text() == "1", (QByteArray("The field reset did not restore Max's 1: ") + object->text().toUtf8()).constData());
     reset->click();
     QCoreApplication::processEvents();
-    require(name->text().startsWith("Max"), "Reset to preset after the edits did not restore Max");
+    require(strength->text().isEmpty() && even->text().isEmpty() && object->text().isEmpty() &&
+        floor->text().isEmpty() && rollLo->text().isEmpty() && rollHi->text().isEmpty() &&
+        evenRates->currentData().toString().isEmpty() && rolloff->currentData().toString().isEmpty() &&
+        name->text().startsWith("Not set"),
+        "F111: Reset after edits did not clear all 8 motion fields and show the inherited level");
     require(object->accessibleDescription().contains("0-1"), "No allowed range noted for the field");
     // Default: one click back to Cinema and its values, from anywhere (here an edited Max).
     strength->setText("0.9");

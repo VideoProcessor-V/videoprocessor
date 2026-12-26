@@ -1707,22 +1707,18 @@ namespace SkeletonCoreContextTestsNs
 
 		TEST_METHOD(AcquireOfAReservedIdDeclinesVisibly)
 		{
+			// AUDIT-3-8-A §5 granted: kComposedVectors (id 34) landed, so kReservedProductIds is empty and no
+			// "reserved" status line is emitted; acquiring an unknown id still declines visibly.
 			SkeletonMemo m;
-			for (ProductId id : kReservedProductIds)
-			{
-				const AcquireResult r = m.Acquire(id, 5, AcquireForm::Cpu);
-				Assert::IsTrue(r.status == AcquireStatus::Unavailable && r.cause == AcquireCause::NoOwnerFill, L"declined, no owner");
-				const std::string why = m.LastCause(id);
-				Assert::IsTrue(why.find("reserved") != std::string::npos && why.find(ReservedProductName(id)) != std::string::npos,
-					L"the cause says reserved and names the product");
-			}
+			Assert::AreEqual(size_t(0), kReservedProductCount, L"no reserved product ids remain");
+			const ProductId unknownId = static_cast<ProductId>(kSkeletonProductEnd + 5);
+			const AcquireResult r = m.Acquire(unknownId, 5, AcquireForm::Cpu);
+			Assert::IsTrue(r.status == AcquireStatus::Unavailable && r.cause == AcquireCause::NoOwnerFill, L"unknown id declined, no owner");
+			Assert::IsFalse(m.LastCause(unknownId).empty(), L"unknown id records a visible decline cause");
 			const std::vector<std::string> lines = m.StatusLines();
-			bool listed = false;
-			// WAIVER-S18-F0-TESTS: reserved status line lists composed_vectors only (focus_map landed and is no longer reserved).
 			for (const std::string& l : lines)
-				listed = listed || (l.find("reserved product ids") != std::string::npos && l.find("composed_vectors") != std::string::npos
-					&& l.find("focus_map") == std::string::npos);
-			Assert::IsTrue(listed, L"the Ctrl+Alt+D status lists the reserved id and name (composed_vectors; focus_map landed)");
+				Assert::IsTrue(l.find("reserved product ids") == std::string::npos,
+					L"with zero reserved ids, StatusLines must not emit a reserved product ids line");
 		}
 	};
 }

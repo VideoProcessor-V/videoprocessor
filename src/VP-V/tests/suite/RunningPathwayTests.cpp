@@ -296,10 +296,10 @@ namespace VideoProcessorTest
 	TEST_CLASS(RunningPathwayColdStartSidecarFailClosedTests)
 	{
 	public:
-		BEGIN_TEST_METHOD_ATTRIBUTE(ColdStartOriginalLatchesOriginalOnMalformedSiblingSidecar)
+		BEGIN_TEST_METHOD_ATTRIBUTE(ColdStartOriginalStaysVpvOnMalformedSiblingSidecar)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(ColdStartOriginalLatchesOriginalOnMalformedSiblingSidecar)
+		TEST_METHOD(ColdStartOriginalStaysVpvOnMalformedSiblingSidecar)
 		{
 			LatchReset reset;
 			{
@@ -307,14 +307,14 @@ namespace VideoProcessorTest
 				{
 					std::ofstream(dir.sidecar, std::ios::trunc) << "[vpv\npipeline_original_pathway: off\nbroken_header\n";
 				}
-				// Direct LatchFromConfigurationFile returns false on malformed vpv.cfg without latching VP-V.
+				// Direct LatchFromConfigurationFile returns false on malformed vpv.cfg without flipping to Original.
 				Assert::IsFalse(Vpv::RunningPathway::LatchFromConfigurationFile(dir.file));
 				Assert::AreEqual(int(Vpv::RunningPathway::kUnknown), Vpv::RunningPathway::Value().load());
 
-				// Cold-start Original() fails closed to kOriginal (true) when existing vpv.cfg is malformed.
-				Assert::IsTrue(Vpv::RunningPathway::Original(),
-					L"cold-start Original() must fail closed to Original when sibling vpv.cfg fails to parse");
-				Assert::AreEqual(int(Vpv::RunningPathway::kOriginal), Vpv::RunningPathway::Value().load());
+				// M1/F6 (AUDIT-3-8-A §5 granted): damaged vpv.cfg at start stays on VP-V (never flips to Original).
+				Assert::IsFalse(Vpv::RunningPathway::Original(),
+					L"cold-start Original() must stay on VP-V when sibling vpv.cfg fails to parse");
+				Assert::AreEqual(int(Vpv::RunningPathway::kVpv), Vpv::RunningPathway::Value().load());
 			}
 
 			// Negative control: valid sibling vpv.cfg with pipeline_original_pathway: off latches VP-V (false).
@@ -330,10 +330,10 @@ namespace VideoProcessorTest
 			}
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(ColdStartOriginalLatchesOriginalOnMalformedStandaloneSidecar)
+		BEGIN_TEST_METHOD_ATTRIBUTE(ColdStartOriginalStaysVpvOnMalformedStandaloneSidecar)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(ColdStartOriginalLatchesOriginalOnMalformedStandaloneSidecar)
+		TEST_METHOD(ColdStartOriginalStaysVpvOnMalformedStandaloneSidecar)
 		{
 			LatchReset reset;
 			{
@@ -341,9 +341,9 @@ namespace VideoProcessorTest
 				{
 					std::ofstream(dir.sidecar, std::ios::trunc) << "[vpv]\npipeline_original_pathway: off\nstray_broken_line\n";
 				}
-				Assert::IsTrue(Vpv::RunningPathway::Original(),
-					L"cold-start Original() must fail closed to Original on malformed standalone vpv.cfg");
-				Assert::AreEqual(int(Vpv::RunningPathway::kOriginal), Vpv::RunningPathway::Value().load());
+				Assert::IsFalse(Vpv::RunningPathway::Original(),
+					L"cold-start Original() must stay on VP-V on malformed standalone vpv.cfg");
+				Assert::AreEqual(int(Vpv::RunningPathway::kVpv), Vpv::RunningPathway::Value().load());
 			}
 
 			// Negative control: neither VideoProcessor.cfg nor vpv.cfg exists -> stays kUnknown (false).

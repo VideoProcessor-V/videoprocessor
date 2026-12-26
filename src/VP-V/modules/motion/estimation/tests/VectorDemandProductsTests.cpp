@@ -105,9 +105,9 @@ namespace VectorDemandProductsTestsNs
 								Assert::IsTrue(cs.empty() && !g.Has(VpSkeleton::kP2VectorPair), L"competitive: motion-free, nothing declared");
 							++checked;
 						}
-			// 32 flag sets x 3 queue depths x 2 pairs-expected states x 2^11 original wants x 2 camera-group states (none / all) x 2 camera-fit states.
-			// Count change coordinator-approved 2026-11-08 (an extension of the sweep, no assertion weakened).
-			Assert::AreEqual((size_t(32 * 3 * 2) << kOriginalConsumerCount) * 2 * 2, checked);
+			// 32 flag sets x 3 queue depths x 2 pairs-expected states x 2^11 original wants x 2 camera-group states (none / all)
+			// x 2 camera-fit states x 2 grain-separation states = 3,145,728 (AUDIT-3-8-A §5 granted).
+			Assert::AreEqual(size_t(3145728), checked);
 		}
 
 		TEST_METHOD(DeclarationsFollowTheDomains)
@@ -125,6 +125,12 @@ namespace VectorDemandProductsTestsNs
 			Assert::AreEqual(1, int(camFit.count), L"S10J B-3: CameraFit declares kP2VectorPair only");
 			Assert::AreEqual(VpSkeleton::ProductId(VpSkeleton::kP2VectorPair), camFit.consumes[0].product);
 			Assert::IsFalse(camFit.holdsSpan);
+			// F34 / AUDIT-3-8-A §5: GrainSeparation is a SourceField consumer that pulls kP2VectorPair + kP3AnalysisField.
+			const ConsumerDecl grainSep = DeclarationOf(Consumer::GrainSeparation);
+			Assert::AreEqual(2, int(grainSep.count), L"GrainSeparation declares kP2VectorPair and kP3AnalysisField");
+			Assert::AreEqual(VpSkeleton::ProductId(VpSkeleton::kP2VectorPair), grainSep.consumes[0].product);
+			Assert::AreEqual(VpSkeleton::ProductId(VpSkeleton::kP3AnalysisField), grainSep.consumes[1].product);
+			Assert::IsFalse(grainSep.holdsSpan);
 		}
 
 		TEST_METHOD(OnlyServedConsumersAreDeclaredInConsumerOrder)

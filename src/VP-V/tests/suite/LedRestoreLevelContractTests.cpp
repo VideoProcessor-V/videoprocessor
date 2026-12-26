@@ -108,9 +108,9 @@ namespace VideoProcessorTest
 			{ 0, 255, 0, true, "" },
 			{ 255, 200, 255, true, "" },
 			{ 60, 180, 60, true, "" },
-			{ -1, 255, 255, false, "restored to led_ceiling (pre-VP level unknown)" },
-			{ -1, 180, 180, false, "restored to led_ceiling (pre-VP level unknown)" },
-			{ -42, 200, 200, false, "restored to led_ceiling (pre-VP level unknown)" },
+			{ -1, 255, 255, false, "restored to led_ceiling (earlier light level before VP is unknown with read-back off)" },
+			{ -1, 180, 180, false, "restored to led_ceiling (earlier light level before VP is unknown with read-back off)" },
+			{ -42, 200, 200, false, "restored to led_ceiling (earlier light level before VP is unknown with read-back off)" },
 		};
 
 		// The rows a chooser gets wrong (0 = it is the contract).

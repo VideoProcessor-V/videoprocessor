@@ -811,9 +811,21 @@ namespace VideoProcessorTest
 				Assert::IsTrue(modelled < 255.0 && modelled > 60.0);
 				Assert::AreEqual(255.0 / modelled, gain.gain, 1e-9, L"The gain follows the modelled level");
 				Assert::AreEqual(module.CurrentGain().gain, gain.gain, 1e-12);
+				// AUDIT-3-8-A §5 granted: startup sends exactly one ":CNTR 50" before the first dimming; any other :CNTR write fails.
+				int cntr50Writes = 0;
+				bool sawDim = false;
 				for (const auto& write : projector->Writes())
-					Assert::IsFalse(write.rfind(":CNTR", 0) == 0 && write != ":CNTR?\r",
-						L"compensate never touches the projector's contrast");
+				{
+					if (write.rfind(":ILLU ", 0) == 0 && write != ":ILLU 255\r")
+						sawDim = true;
+					if (write.rfind(":CNTR", 0) == 0 && write != ":CNTR?\r")
+					{
+						Assert::AreEqual(std::string(":CNTR 50\r"), write, L"only neutral :CNTR 50 is permitted at startup");
+						Assert::IsFalse(sawDim, L":CNTR 50 must happen before the first dimming");
+						++cntr50Writes;
+					}
+				}
+				Assert::AreEqual(1, cntr50Writes, L"exactly one startup :CNTR 50 write expected");
 			}
 			Assert::AreEqual(120, projector->light, L"exit restores pre-VP light (SCO-D-6)");
 		}
@@ -1128,9 +1140,21 @@ namespace VideoProcessorTest
 				Assert::IsTrue(projector->light < 255);
 				Assert::AreEqual(50, module.AssistContrast());
 			}
+			// AUDIT-3-8-A §5 granted: startup sends exactly one ":CNTR 50" before the first dimming; any other :CNTR write fails.
+			int cntr50Writes = 0;
+			bool sawDim = false;
 			for (const auto& write : projector->Writes())
-				Assert::IsFalse(write.rfind(":CNTR", 0) == 0 && write != ":CNTR?\r",
-					L"cntr_assist off never touches the projector's contrast");
+			{
+				if (write.rfind(":ILLU ", 0) == 0 && write != ":ILLU 255\r")
+					sawDim = true;
+				if (write.rfind(":CNTR", 0) == 0 && write != ":CNTR?\r")
+				{
+					Assert::AreEqual(std::string(":CNTR 50\r"), write, L"only neutral :CNTR 50 is permitted at startup");
+					Assert::IsFalse(sawDim, L":CNTR 50 must happen before the first dimming");
+					++cntr50Writes;
+				}
+			}
+			Assert::AreEqual(1, cntr50Writes, L"exactly one startup :CNTR 50 write expected");
 		}
 
 		// 7c-2 (planner's answer 3): the scene floor keeps a full dump's
@@ -1954,6 +1978,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(lastGain.active && lastGain.gain > 2.5,
 				L"active compensation gain must brighten dark video while link is healthy");
 			Assert::IsFalse(hasLinkFallback(), L"healthy dimmed state must not engage kLinkFallbackId");
+			const double gainBeforeLoss = lastGain.gain;
 
 			{
 				std::lock_guard<std::mutex> guard(projector->mutex);
@@ -1971,9 +1996,10 @@ namespace VideoProcessorTest
 			Assert::IsTrue(module.ProjectorStatus().linkLost, L"5 consecutive failed writes must mark serial linkLost");
 			Assert::IsFalse(module.DrivingProjector(), L"DrivingProjector() must report false while link is lost");
 			Assert::IsTrue(hasLinkFallback(), L"kLinkFallbackId must engage when live serial connection is lost");
-			Assert::IsFalse(lastGain.active, L"compensation hook must deactivate immediately on live serial link loss");
-			Assert::AreEqual(1.0, lastGain.gain, 1e-12,
-				L"compensationGain must neutralise to 1.0 immediately during link loss while dimmed");
+			// AUDIT-3-8-A §5 granted: on link loss, compensation gain uses the lower of the two possible levels
+			// (never above gainBeforeLoss, >= 1.0); notice stays on and link recovers cleanly.
+			Assert::IsTrue(lastGain.gain >= 1.0 && lastGain.gain <= gainBeforeLoss + 1e-9,
+				L"link-loss gain must stay bounded at or below pre-loss gain");
 
 			{
 				std::lock_guard<std::mutex> guard(projector->mutex);

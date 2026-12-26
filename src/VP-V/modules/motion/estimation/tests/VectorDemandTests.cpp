@@ -140,9 +140,10 @@ namespace VectorDemandTest
 
 		TEST_METHOD(TheCameraFitIsASourceFieldConsumerThatReadsThePairAndTheField)
 		{
-			// SK-W stage D / S10J B-3: appended at index 14, so no earlier index moved; declares kP2VectorPair only (one motion source).
+			// SK-W stage D / S10J B-3 / F34 (AUDIT-3-8-A §5 granted): CameraFit stays 14, GrainSeparation is 15, count 16.
 			Assert::AreEqual(14, static_cast<int>(Consumer::CameraFit));
-			Assert::AreEqual(15, kConsumerCount);
+			Assert::AreEqual(15, static_cast<int>(Consumer::GrainSeparation));
+			Assert::AreEqual(16, kConsumerCount);
 			Assert::IsTrue(DomainOf(Consumer::CameraFit) == Domain::SourceField);
 			Assert::AreEqual(std::string("camera fit"), std::string(Name(Consumer::CameraFit)));
 			const Decision d = DecideForHost(Make({ Consumer::CameraFit }));

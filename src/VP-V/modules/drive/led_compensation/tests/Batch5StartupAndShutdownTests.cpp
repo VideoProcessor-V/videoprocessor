@@ -3,9 +3,11 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 
+#include <ConfigFile.h>
 #include <VP-V/modules/colour/appearance/RoomLight.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/drive/led_compensation/DynamicDriveFrame.h>
+#include <VP-V/modules/drive/led_compensation/DynamicDriveHost.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
 #include <VP-V/modules/drive/led_compensation/LedIntentMethods.h>
 #include <VP-V/modules/drive/led_compensation/LedIntentState.h>
@@ -20,11 +22,14 @@
 #include <atomic>
 #include <chrono>
 #include <cctype>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <Windows.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -435,6 +440,144 @@ namespace LedDriveTests
 			Vpv::LedIntent::EvaluateBlackDisplay(ledIntent, motionIntent, settings, 0.05, frame, scene, display);
 			Assert::AreEqual(floor1, mod2->IntentFloorShareNow(), 1e-12,
 				L"F181: recreated module must receive re-sent led_protect floor even when limits did not change");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(F132_MissingPortAtStartRetriesWithExponentialBackoffAndRunsStartupBaselineOnce)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F132_MissingPortAtStartRetriesWithExponentialBackoffAndRunsStartupBaselineOnce)
+		{
+			// Must-Fix #7 (F132): when the serial port is missing at startup, LedDriveModule retries
+			// opening with the existing exponential reopen back-off (2 s -> 4 s -> ... -> 30 s) and
+			// runs the normal startup baseline (BringToKnownState: LPW1 + CNTR 50) ONCE on success.
+			auto projector = std::make_shared<FakeProjector>();
+			projector->openFails = true;
+			projector->light = 40;
+			projector->contrast = 74;
+
+			TestClock clock;
+			LedDrive::ProjectorConfig proj = FastBarcoPortConfig();
+			proj.port = "COM9";
+			proj.readBack = true;
+
+			LedDrive::LedDriveConfig led;
+			led.enabled = true;
+			led.mode = LedDrive::Mode::Compensate;
+			led.ledCeiling = 200;
+			led.tickMs = 100;
+
+			LedDrive::LedDriveModule module(
+				proj, led, [projector] { return std::make_unique<FakePort>(projector); }, clock);
+			Bind(clock, module, projector);
+			Batch5ClockStopGuard stopGuard{ module, clock, 50.0 };
+
+			auto openAttempts = [&] {
+				std::lock_guard<std::mutex> guard(projector->mutex);
+				return projector->opens;
+			};
+			auto dryRunReason = [&]() -> std::string {
+				for (const FallbackStatus::Entry& e : module.FallbackEntries())
+					if (e.id == LedDrive::LedDriveModule::kDryRunFallbackId)
+						return e.reason;
+				return std::string();
+			};
+
+			module.Start();
+			Assert::IsTrue(clock.RunUntil([&] { return openAttempts() >= 1 && module.RetryingPortOpen(); }, 5000.0),
+				L"F132: initial startup open attempt must fail and enter retry-with-backoff state");
+			Assert::IsFalse(module.DrivingProjector(),
+				L"F132 negative control: missing port at startup must not report DrivingProjector()");
+			const std::string fb = dryRunReason();
+			Assert::IsTrue(fb.find("dry run") != std::string::npos && fb.find("retrying") != std::string::npos,
+				L"F132: fallback text must truthfully report dry run + retrying with back-off");
+			Assert::IsTrue(fb.find("no auto-reopen") == std::string::npos,
+				L"F132: fallback text must not falsely say 'no auto-reopen'");
+
+			// Wait 1500 ms (< 2000 ms first back-off): must NOT retry early.
+			Assert::IsTrue(clock.Run(1500.0, 50.0));
+			Assert::AreEqual(1, openAttempts(),
+				L"F132: must wait full 2000 ms initial back-off before first startup retry");
+
+			// Advance past 2000 ms (total 2200 ms): retry #1 fires and fails, doubling back-off to 4000 ms.
+			Assert::IsTrue(clock.Run(700.0, 50.0));
+			Assert::AreEqual(2, openAttempts(),
+				L"F132: first startup retry must occur at 2000 ms");
+			Assert::IsFalse(module.DrivingProjector(),
+				L"F132 negative control: still not driving while port remains missing");
+
+			// Wait 2500 ms after retry #1 (< 4000 ms doubled back-off): must NOT retry at fixed 2 s interval.
+			Assert::IsTrue(clock.Run(2500.0, 50.0));
+			Assert::AreEqual(2, openAttempts(),
+				L"F132: second back-off must double to 4000 ms (no retry 2500 ms after retry #1)");
+
+			// Port now becomes available; advance past the 4000 ms back-off (another 2000 ms).
+			{
+				std::lock_guard<std::mutex> guard(projector->mutex);
+				projector->openFails = false;
+			}
+			Assert::IsTrue(clock.RunUntil([&] { return module.DrivingProjector() && projector->light == 200; }, 3000.0, 50.0),
+				L"F132: port becoming available must succeed on back-off retry and run startup baseline");
+			Assert::AreEqual(3, openAttempts(),
+				L"F132: retry #2 must open the port once back-off expires");
+			Assert::IsFalse(module.RetryingPortOpen(),
+				L"F132: RetryingPortOpen() must clear once connected");
+			Assert::IsTrue(dryRunReason().empty(),
+				L"F132: kDryRunFallbackId must release once port opens on retry");
+
+			const std::vector<std::string> writes = projector->Writes();
+			Assert::AreEqual(1, CountCommandValue(writes, "LPW1", 200),
+				L"F132: startup baseline must transmit starting light (LPW1 200) once on retry open");
+			Assert::AreEqual(1, CountCommandValue(writes, "CNTR", 50),
+				L"F132: startup baseline must transmit CNTR 50 once on retry open");
+			Assert::AreEqual(50, projector->contrast,
+				L"F132: projector contrast must be brought to baseline 50 on retry open");
+
+			Assert::IsTrue(stopGuard.Stop());
+
+			// Host StatusText() check while port is missing at startup: reports retrying with back-off.
+			{
+				char dir[MAX_PATH]{}, file[MAX_PATH]{};
+				GetTempPathA(MAX_PATH, dir);
+				GetTempFileNameA(dir, "f13", 0, file);
+				const std::string cfgPath(file);
+				std::ofstream(cfgPath, std::ios::trunc)
+					<< "[projector.default]\nprotocol: barco_ascii\nport: COM9\nread_back: off\nterminator: cr\n"
+					<< "[led_drive.default]\nenabled: on\nmode: compensate\n";
+				auto hostCfg = std::make_shared<ConfigFile>();
+				Assert::IsTrue(hostCfg->Load(cfgPath));
+
+				auto missingProj = std::make_shared<FakeProjector>();
+				missingProj->openFails = true;
+				std::mutex stateMutex;
+				std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
+				LedDrive::DynamicDriveShared shared(walkObserver);
+				LedDrive::DynamicDriveHost host(stateMutex);
+				host.SetPortFactoryForTest([missingProj] { return std::make_unique<FakePort>(missingProj); });
+				LedDrive::HostContext ctx;
+				ctx.frame = &shared;
+				ctx.projectorAllowed = true;
+				{
+					std::lock_guard<std::mutex> lock(stateMutex);
+					host.ApplySnapshot(hostCfg, std::string(), ctx);
+				}
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				std::string status;
+				while (std::chrono::steady_clock::now() < deadline)
+				{
+					status = host.StatusText();
+					if (status.find("retrying port with back-off") != std::string::npos)
+						break;
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				host.StopForShutdown(ctx);
+				shared.Clear();
+				DeleteFileA(cfgPath.c_str());
+
+				Assert::IsTrue(status.find("retrying port with back-off") != std::string::npos,
+					L"F132: DynamicDriveHost::StatusText() must truthfully report 'retrying port with back-off'");
+				Assert::IsTrue(status.find("no auto-reopen") == std::string::npos,
+					L"F132: DynamicDriveHost::StatusText() must not say 'no auto-reopen'");
+			}
 		}
 	};
 }

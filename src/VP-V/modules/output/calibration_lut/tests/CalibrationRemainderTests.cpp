@@ -30,6 +30,7 @@
 #include <cstring>
 #include <functional>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -901,6 +902,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(review.diff.find("[vprenderer.color.Rec709] calibration_lut_bt709: none -> luts/calibration/") !=
 				std::string::npos);
 			Assert::IsTrue(review.diff.find("calibration_lut_enabled: false -> true") != std::string::npos);
+			Assert::IsTrue(review.diff.find("hdr_tone_map_target_gamma: (absent) -> 2.4") != std::string::npos);
 			Assert::AreEqual(original, ReadFile(rig.config));   // nothing written before Apply
 
 			// The run folder: journal, cubes, profile, verify, report.
@@ -940,6 +942,11 @@ namespace VideoProcessorTest
 					Assert::IsTrue(lb.find("calibration_lut_") == 0);
 				}
 			Assert::AreEqual(4, changed);
+			// F18: the calibration run's target gamma is appended as a single key-only edit in the same section.
+			std::string extraLine;
+			Assert::IsTrue(static_cast<bool>(std::getline(b, extraLine)));
+			Assert::IsTrue(extraLine.find("hdr_tone_map_target_gamma: 2.4") == 0);
+			Assert::IsFalse(static_cast<bool>(std::getline(b, extraLine)));
 			Assert::IsTrue(edited.find("# One profile owns the display reference and its calibration files.") != std::string::npos);
 			Assert::IsTrue(edited.find("calibration_lut_bt709: " + f.cubeConfigValue[0]) != std::string::npos);
 			Assert::AreEqual(std::string(kVpvConfig), ReadFile(Vpv::SidecarConfig::ResolveVpvConfigPath(rig.config)),
@@ -948,7 +955,71 @@ namespace VideoProcessorTest
 			ConfigEditorCore::ConfigDocument document;
 			Assert::IsTrue(document.Load(std::wstring(rig.config.begin(), rig.config.end()), error));
 			Assert::IsTrue(ConfigEditorCore::ValidateCandidate(document, error), error.c_str());
+			Assert::AreEqual(std::string("2.4"), document.Get("vprenderer.color.Rec709", "hdr_tone_map_target_gamma"));
 			Assert::IsTrue(ReadFile(f.indexJson).find("\"status\":\"applied\"") != std::string::npos);
+		}
+
+		// F18: ApplyCalibrationToConfig / PreviewCalibrationEdits write the calibration run's matching
+		// hdr_tone_map_target_gamma choice (passing ConfigEditorCore::ValidateCandidate), while omitted
+		// or invalid targetGamma (external table / <= 0 / NaN) leaves hdr_tone_map_target_gamma absent
+		// so Bill's global 2.2 default stays untouched.
+		TEST_METHOD(F18_ApplyCalibrationToConfig_WritesRunTargetGamma)
+		{
+			const bool slots[3] = { true, true, true };
+			RunTimestamp stamp;
+			stamp.year = 2026; stamp.month = 12; stamp.day = 25;
+			stamp.hour = 12; stamp.minute = 0; stamp.second = 0;
+
+			// 1. Positive host path: targetGamma = 2.4 writes valid choice "2.4" and passes ValidateCandidate.
+			{
+				const std::string folderPath = TempFolder("f18-gamma24");
+				const std::string cfgPath = WriteSplitConfig(folderPath);
+				const RunFolder folder = BuildRunFolder(folderPath, "Projector", stamp);
+				std::string err;
+				Assert::IsTrue(CreateFolders(folder.directory, err));
+
+				std::string previewSection, previewError;
+				const ConfigDiff preview = PreviewCalibrationEdits(cfgPath, "Rec709", folder, slots, previewSection, previewError, 2.4);
+				Assert::IsTrue(preview.ok, std::wstring(previewError.begin(), previewError.end()).c_str());
+				Assert::IsTrue(preview.Format().find("hdr_tone_map_target_gamma: (absent) -> 2.4") != std::string::npos);
+
+				const ApplyOutcome out = ApplyCalibrationToConfig(cfgPath, "Rec709", folder, slots, stamp, 2.4);
+				Assert::IsTrue(out.ok, std::wstring(out.error.begin(), out.error.end()).c_str());
+				ConfigEditorCore::ConfigDocument doc;
+				std::wstring werr;
+				Assert::IsTrue(doc.Load(std::wstring(cfgPath.begin(), cfgPath.end()), werr), werr.c_str());
+				Assert::IsTrue(ConfigEditorCore::ValidateCandidate(doc, werr), werr.c_str());
+				Assert::AreEqual(std::string("2.4"), doc.Get("vprenderer.color.Rec709", "hdr_tone_map_target_gamma"));
+
+				// Re-applying with a different run gamma (2.6) updates hdr_tone_map_target_gamma cleanly.
+				stamp.second = 1;
+				const ApplyOutcome out26 = ApplyCalibrationToConfig(cfgPath, "Rec709", folder, slots, stamp, 2.6);
+				Assert::IsTrue(out26.ok, std::wstring(out26.error.begin(), out26.error.end()).c_str());
+				Assert::IsTrue(doc.Load(std::wstring(cfgPath.begin(), cfgPath.end()), werr), werr.c_str());
+				Assert::IsTrue(ConfigEditorCore::ValidateCandidate(doc, werr), werr.c_str());
+				Assert::AreEqual(std::string("2.6"), doc.Get("vprenderer.color.Rec709", "hdr_tone_map_target_gamma"));
+			}
+
+			// 2. Negative control: external table / non-positive / NaN targetGamma omits hdr_tone_map_target_gamma
+			// so Bill's global 2.2 default stays intact.
+			const double omittedValues[3] = { 0.0, -1.0, std::numeric_limits<double>::quiet_NaN() };
+			for (int idx = 0; idx < 3; ++idx)
+			{
+				const std::string folderPath = TempFolder("f18-omit-" + std::to_string(idx));
+				const std::string cfgPath = WriteSplitConfig(folderPath);
+				const RunFolder folder = BuildRunFolder(folderPath, "Projector", stamp);
+				std::string err;
+				Assert::IsTrue(CreateFolders(folder.directory, err));
+
+				const ApplyOutcome out = ApplyCalibrationToConfig(cfgPath, "Rec709", folder, slots, stamp, omittedValues[idx]);
+				Assert::IsTrue(out.ok, std::wstring(out.error.begin(), out.error.end()).c_str());
+				ConfigEditorCore::ConfigDocument doc;
+				std::wstring werr;
+				Assert::IsTrue(doc.Load(std::wstring(cfgPath.begin(), cfgPath.end()), werr), werr.c_str());
+				Assert::IsTrue(ConfigEditorCore::ValidateCandidate(doc, werr), werr.c_str());
+				Assert::AreEqual(std::string(), doc.Get("vprenderer.color.Rec709", "hdr_tone_map_target_gamma"),
+					L"F18 negative control: external/invalid gamma must leave hdr_tone_map_target_gamma absent (Bill 2.2 default)");
+			}
 		}
 
 		TEST_METHOD(DiscardLeavesTheConfigurationUntouched)

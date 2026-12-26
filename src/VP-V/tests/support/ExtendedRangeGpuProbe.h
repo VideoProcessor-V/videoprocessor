@@ -21,6 +21,7 @@
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 
+#include <libplacebo/colorspace.h>
 #include <libplacebo/renderer.h>
 
 #include <cctype>
@@ -34,6 +35,31 @@
 
 namespace ExtendedRangeGpuProbe
 {
+	// Scoped RAII guard for VP-V's limited-range BTB/WTW libplacebo switch (F77).
+	// Standalone GPU hook tests don't go through LibplaceboVideoRenderer's per-frame entry,
+	// so fixtures enable the switch for the duration of the test and restore the prior value.
+	struct ScopedLimitedRangeBtbWtw
+	{
+		bool previous = false;
+		explicit ScopedLimitedRangeBtbWtw(bool enable = true) noexcept
+		{
+#if defined(PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH)
+			previous = pl_vpv_get_limited_range_btb_wtw();
+			pl_vpv_set_limited_range_btb_wtw(enable);
+#else
+			(void)enable;
+#endif
+		}
+		~ScopedLimitedRangeBtbWtw() noexcept
+		{
+#if defined(PL_VPV_LIMITED_RANGE_BTB_WTW_SWITCH)
+			pl_vpv_set_limited_range_btb_wtw(previous);
+#endif
+		}
+		ScopedLimitedRangeBtbWtw(const ScopedLimitedRangeBtbWtw&) = delete;
+		ScopedLimitedRangeBtbWtw& operator=(const ScopedLimitedRangeBtbWtw&) = delete;
+	};
+
 	struct Case
 	{
 		enum pl_color_primaries sourcePrimaries = PL_COLOR_PRIM_BT_709;
@@ -75,6 +101,9 @@ namespace ExtendedRangeGpuProbe
 		// S2 A/B (planner 2026-10-12): false renders without patch 0003's
 		// output-pass float32, as an unpatched libplacebo would.
 		bool outputFloat32 = true;
+		// F77 limited-range BTB/WTW switch state during Render (default true for VP-V probes;
+		// set false for switch-OFF negative control).
+		bool btbWtwSwitch = true;
 	};
 
 	struct Planes
@@ -161,6 +190,7 @@ namespace ExtendedRangeGpuProbe
 
 	inline Result Render(pl_gpu gpu, pl_renderer renderer, const Planes& planes, const Case& c)
 	{
+		const ScopedLimitedRangeBtbWtw btbWtwGuard(c.btbWtwSwitch);
 		Result result;
 		const auto sampleCaps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR);
 		pl_fmt r16 = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, sampleCaps);

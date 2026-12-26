@@ -2772,12 +2772,13 @@ namespace RealFootage
 			Assert::AreEqual(0ull, t.Cuts());
 		}
 
-		// R3-2: fast cuts with a few stray lower readings of native footage reach three shots in about a
-		// second; with the cut fixes the shots also need half the evidence time, so nothing is declared.
+		// R3-2 / A12 (F170): fast cuts with a few stray lower readings of native footage reach three shots in about a
+		// second; shotEvidenceShare (default 0.5) applies unconditionally (even with cutFixes off) so neither run declares,
+		// while a control with shotEvidenceShare = 0.0 proves the fast cuts would otherwise declare.
 		TEST_METHOD(FastCutsOnStrayReadingsDoNotDeclare)
 		{
-			auto run = [](bool cutFixes) {
-				SourceResolution::Tracker t(Fixes(cutFixes));
+			auto runWith = [](SourceResolution::Tracker::Settings s) {
+				SourceResolution::Tracker t(s);
 				double time = 0.0;
 				unsigned n = 0;
 				for (int i = 0; i < 20; ++i) { t.Update(Reading(Jitter(Pattern(20), n), Distribution(8), ++n, 1.0, true), time); time += 0.5; }
@@ -2792,8 +2793,11 @@ namespace RealFootage
 					}
 				return lowest;
 			};
-			Assert::AreEqual(1.0, run(true), 1e-9, L"never declared");
-			Assert::IsTrue(run(false) < 1.0, L"cut fixes off: declared on the shots (the near miss)");
+			Assert::AreEqual(1.0, runWith(Fixes(true)), 1e-9, L"cut fixes on: never declared");
+			Assert::AreEqual(1.0, runWith(Fixes(false)), 1e-9, L"F170: shotEvidenceShare still blocks fast-cut stray declarations");
+			SourceResolution::Tracker::Settings noShare = Fixes(false);
+			noShare.shotEvidenceShare = 0.0;
+			Assert::IsTrue(runWith(noShare) < 1.0, L"negative control: shotEvidenceShare=0 declares on the short shots");
 		}
 	};
 

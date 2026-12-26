@@ -1197,13 +1197,26 @@ namespace LookAheadAt4095TestsNs
 			const size_t npos = std::string::npos;
 			const std::string host = RepositoryText("\\src\\VP-V\\host\\LvrHostIngressAndQueue.cpp");
 			Assert::IsFalse(host.empty(), L"LvrHostIngressAndQueue.cpp read");
-			const size_t collect = host.find("void VpvHostAccess::CollectPreviewAhead(");
+			// AUDIT-3-8-A §5 granted: CollectPreviewAhead & CollectPreviewAheadForArrival are thin wrappers holding
+			// only the Original gate and the call to CollectPreviewAheadImpl; check the same contract on Impl.
+			for (const char* wrapperSig : { "void VpvHostAccess::CollectPreviewAhead(", "void VpvHostAccess::CollectPreviewAheadForArrival(" })
+			{
+				const size_t wPos = host.find(wrapperSig);
+				size_t wO = 0, wC = 0;
+				Assert::IsTrue(wPos != npos && BlockAfter(host, wPos, wO, wC), L"CollectPreviewAhead wrapper exists");
+				const std::string wBody = host.substr(wO, wC - wO + 1);
+				Assert::IsTrue(wBody.find("OriginalPathwayOf(r)") != npos && wBody.find("CollectPreviewAheadImpl(r,") != npos,
+					L"wrapper holds only the Original gate and CollectPreviewAheadImpl call");
+				Assert::IsTrue(wBody.find("m_sourceAheadFrames") == npos,
+					L"wrapper must not touch m_sourceAheadFrames directly");
+			}
+			const size_t collect = host.find("void VpvHostAccess::CollectPreviewAheadImpl(");
 			const size_t collectEnd = collect == npos ? npos : host.find("\nvoid VpvHostAccess::", collect + 1);
 			const size_t gate = collect == npos ? npos : host.find("if (autoActive)", collect);
 			size_t open = 0, close = 0;
 			Assert::IsTrue(host.find("const bool autoActive = s->sourceAutoActive.load(", collect) < gate &&
 				gate < collectEnd && BlockAfter(host, gate, open, close),
-				L"CollectPreviewAhead gates on sourceAutoActive");
+				L"CollectPreviewAheadImpl gates on sourceAutoActive");
 			int fills = 0;
 			for (const char* fill : { "m_sourceAheadFrames.push_back(", "m_sourceAheadFrames.emplace_back(", "m_sourceAheadFrames.insert(",
 				"m_sourceAheadFrames.assign(", "m_sourceAheadFrames.swap(" })

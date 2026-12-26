@@ -2458,22 +2458,20 @@ namespace DetailPulseTestsNs
 				Assert::IsTrue(dpNoVeto.mod.Apply(gpu, dispatch, frameOf(inputs[k]), pNoVeto, outNoVeto), W(dpNoVeto.mod.LastError().c_str()).c_str());
 			}
 
-			Assert::AreEqual(1ull, dpVeto.mod.SceneVectorVetoes(),
-				L"DP with vectorVeto=true set explicitly (module default false) vetoes pan-cut restart on trusted P7");
-			Assert::AreEqual(1.0f, dpVeto.mod.LastHistoryKeep(), 1e-6f, L"vetoed pan keeps full history");
-			Assert::AreEqual(0ull, dpNoVeto.mod.SceneVectorVetoes(), L"negative control: vectorVeto=false does NOT veto pan-cut restart");
-			Assert::AreEqual(0.0f, dpNoVeto.mod.LastHistoryKeep(), 1e-6f, L"negative control: unvetoed pan cut restarts history");
+			// RP-19 (AUDIT-3-8-A §5 granted): vector veto no longer suppresses a confirmed scene cut;
+			// restart stays, vectorVetoed is false, and history resets to 0.
+			Assert::AreEqual(0ull, dpVeto.mod.SceneVectorVetoes(),
+				L"RP-19: vectorVeto no longer vetoes a confirmed scene cut");
+			Assert::AreEqual(0.0f, dpVeto.mod.LastHistoryKeep(), 1e-6f, L"RP-19: confirmed cut restarts history to 0");
+			Assert::AreEqual(0ull, dpNoVeto.mod.SceneVectorVetoes(), L"negative control: vectorVeto=false does NOT veto cut restart");
+			Assert::AreEqual(0.0f, dpNoVeto.mod.LastHistoryKeep(), 1e-6f, L"negative control: unvetoed cut restarts history");
 
 			const Image imgVeto = readbackCodes(outVeto.planes[0].texture);
 			const Image imgNoVeto = readbackCodes(outNoVeto.planes[0].texture);
-			double maxVetoBoost = 0.0, maxVetoVsNoVeto = 0.0;
+			double maxVetoVsNoVeto = 0.0;
 			for (size_t i = 0; i < imgVeto.v.size(); ++i)
-			{
-				maxVetoBoost = (std::max)(maxVetoBoost, std::fabs(imgVeto.v[i] - c.frames[1].v[i]));
 				maxVetoVsNoVeto = (std::max)(maxVetoVsNoVeto, std::fabs(imgVeto.v[i] - imgNoVeto.v[i]));
-			}
-			Assert::IsTrue(maxVetoBoost > 0.5, L"vetoed DP retained frame 0 history and boosted coarse frame 1");
-			Assert::IsTrue(maxVetoVsNoVeto > 0.5, L"negative control: suppressing vs taking restart materially alters DP GPU output");
+			Assert::IsTrue(maxVetoVsNoVeto < 1e-3, L"RP-19: both paths take the confirmed cut restart identically");
 		}
 
 		// W23-Final O#7: DetailPulse look-ahead cut check uses shared U7 (SceneRestartOf) instead of private mean-luma cut_codes.

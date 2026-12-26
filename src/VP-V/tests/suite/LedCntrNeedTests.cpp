@@ -356,7 +356,8 @@ namespace VideoProcessorTest
 							const double need = compensation / software;
 							if (need > LightOf(MAX_USABLE))
 								continue;   // past the table: no whole value covers it
-							const int expected = SmallestCovering(need);
+							// F127 (A11): downward return toward CNTR 50 accepts up to 0.1% (1.001) as 50; all else unchanged.
+							const int expected = (need <= 1.001) ? 50 : SmallestCovering(need);
 							CntrPairing pairing;
 							pairing.Configure(EOTF, MAX_USABLE, true, true);
 							pairing.Reset(MAX_USABLE);
@@ -371,6 +372,18 @@ namespace VideoProcessorTest
 								(where + L"kept while the need is unchanged").c_str());
 							Assert::AreEqual(expected, pairing.Contrast(), (where + L"kept").c_str());
 						}
+
+			// Rising from 50 still requires the full 2% anti-chatter margin (unchanged by the 0.1% downward tolerance).
+			{
+				CntrPairing rise;
+				rise.Configure(EOTF, MAX_USABLE, true, true);
+				rise.Reset(50);
+				rise.SetCeiling(MAX_USABLE);
+				Assert::AreEqual(-1, rise.Update(1.019, 1.0), L"rising from 50 within 2% stays at 50");
+				Assert::AreEqual(50, rise.Contrast(), L"contrast still 50 below 2% margin");
+				const int up = rise.Update(1.021, 1.0);
+				Assert::IsTrue(up > 50, L"rising from 50 past 2% steps up");
+			}
 		}
 
 		// R4.1 along a fade-up: the need falls as the LED climbs; with the ceiling following each descent (the module's

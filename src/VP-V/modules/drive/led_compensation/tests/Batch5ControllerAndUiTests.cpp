@@ -3,12 +3,15 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 
+#include <ConfigFile.h>
 #include <VP-V/core/FallbackPlainText.h>
 #include <VP-V/core/FallbackStatus.h>
 #include <VP-V/modules/drive/led_compensation/DynamicDriveFrame.h>
+#include <VP-V/modules/drive/led_compensation/DynamicDriveHost.h>
 #include <VP-V/modules/drive/led_compensation/LedController.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
 #include <VP-V/modules/drive/led_measure/LedMeasurement.h>
+#include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
 #include <VP-V/segments/OutputSegments.h>
 #include <VP-V/tests/support/LedDriveTestSupport.h>
 
@@ -16,9 +19,14 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <fstream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
+
+#include <Windows.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -309,9 +317,12 @@ namespace LedDriveTests
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(LE06_ReactiveNoticeFiresWhenLookaheadNeverStartedAndClearsOnWalk)
 		{
-			// LE-06: stepping real BeginFrame when look-ahead never started (lastWalkWallMs < 0)
-			// must emit the "look-ahead never started (reactive)" warning; once a walk arrives,
-			// it must clear reactive mode; when depth drops to 0 (Low Latency), it fires Low Latency reactive.
+			// LE-06 + D-S4 + Audit B S8:
+			// 1. Wait 1.0 s before raising "look-ahead never started" (eliminates startup false alarm).
+			// 2. After 1.0 s without a queue walk, fire "look-ahead never started (reactive)".
+			// 3. Once a walk + prediction arrive, switch to "look-ahead over N queued frame(s)".
+			// 4. When depth drops to 0 (Low Latency), fire "Low Latency, reactive".
+			// 5. Surface LookaheadWarning() on DynamicDriveHost::StatusText() (Ctrl+I status line).
 			TestClock clock;
 			LedDrive::ProjectorConfig proj;
 			proj.protocol = "none";
@@ -326,22 +337,36 @@ namespace LedDriveTests
 			mod.Start();
 			Assert::IsTrue(clock.Settle());
 
+			// D-S4 startup grace window (< 1.0 s): NO false alarm before the first queue walk.
 			double timeMs = clock.Ms() + 16.67;
 			mod.SubmitMeasurement(MakeUniformRaw(40.0), 1);
 			(void)BeginFrameOn(clock, mod, 1, timeMs, 60.0);
+			Assert::IsTrue(mod.LookaheadWarning().empty(),
+				L"D-S4 / LE-06: first frame at startup (< 1.0 s) must NOT emit 'look-ahead never started' false alarm");
+
+			timeMs += 500.0;
+			mod.SubmitMeasurement(MakeUniformRaw(40.0), 2);
+			(void)BeginFrameOn(clock, mod, 2, timeMs, 60.0);
+			Assert::IsTrue(mod.LookaheadWarning().empty(),
+				L"D-S4 / LE-06: 500 ms (< 1.0 s) without walk must still hold off startup false alarm");
+
+			// Past 1.0 s with still no walk: now emits "look-ahead never started (reactive)".
+			timeMs += 550.0;
+			mod.SubmitMeasurement(MakeUniformRaw(40.0), 3);
+			(void)BeginFrameOn(clock, mod, 3, timeMs, 60.0);
 			const std::string neverStarted = mod.LookaheadWarning();
 			Assert::IsTrue(neverStarted.find("never started") != std::string::npos &&
 				neverStarted.find("reactive") != std::string::npos,
-				L"LE-06: look-ahead never started (lastWalkWallMs < 0) must emit reactive warning");
+				L"LE-06: after >= 1.0 s with lastWalkWallMs < 0 must emit 'look-ahead never started (reactive)'");
 
 			// Negative control: once SetLookaheadDepth(3) + a prediction arrive, warning leaves reactive state.
 			mod.SetLookaheadDepth(3);
 			LedDrive::FrameStats pred = MakeSyntheticFrameStats(40.0, 40);
 			pred.sceneKnown = true;
-			mod.SubmitPrediction(3, pred);
+			mod.SubmitPrediction(5, pred);
 			timeMs += 16.67;
-			mod.SubmitMeasurement(MakeUniformRaw(40.0), 2);
-			(void)BeginFrameOn(clock, mod, 2, timeMs, 60.0);
+			mod.SubmitMeasurement(MakeUniformRaw(40.0), 4);
+			(void)BeginFrameOn(clock, mod, 4, timeMs, 60.0);
 			const std::string activeWalk = mod.LookaheadWarning();
 			Assert::IsTrue(activeWalk.find("look-ahead over 3 queued frame(s)") != std::string::npos,
 				L"LE-06 negative control: active walk must report queued frame count (not reactive)");
@@ -351,25 +376,80 @@ namespace LedDriveTests
 			// Low Latency transition (depth = 0 after walk started) fires Low Latency reactive notice.
 			mod.SetLookaheadDepth(0);
 			timeMs += 16.67;
-			mod.SubmitMeasurement(MakeUniformRaw(40.0), 3);
-			(void)BeginFrameOn(clock, mod, 3, timeMs, 60.0);
+			mod.SubmitMeasurement(MakeUniformRaw(40.0), 5);
+			(void)BeginFrameOn(clock, mod, 5, timeMs, 60.0);
 			const std::string lowLatency = mod.LookaheadWarning();
 			Assert::IsTrue(lowLatency.find("Low Latency, reactive") != std::string::npos,
 				L"LE-06: depth == 0 after walk must report Low Latency reactive");
 
 			stopGuard.Stop();
+
+			// Audit B S8: verify DynamicDriveHost::StatusText() (Ctrl+I status line) surfaces LookaheadWarning().
+			{
+				char dir[MAX_PATH]{}, file[MAX_PATH]{};
+				GetTempPathA(MAX_PATH, dir);
+				GetTempFileNameA(dir, "le6", 0, file);
+				const std::string cfgPath(file);
+				std::ofstream(cfgPath, std::ios::trunc)
+					<< "[projector.default]\nprotocol: none\n"
+					<< "[led_drive.default]\nenabled: on\nmode: compensate\nlookahead: on\n";
+				auto hostCfg = std::make_shared<ConfigFile>();
+				Assert::IsTrue(hostCfg->Load(cfgPath));
+
+				std::mutex stateMutex;
+				std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
+				LedDrive::DynamicDriveShared shared(walkObserver);
+				LedDrive::DynamicDriveHost host(stateMutex);
+				LedDrive::HostContext ctx;
+				ctx.frame = &shared;
+				ctx.projectorAllowed = true;
+				{
+					std::lock_guard<std::mutex> lock(stateMutex);
+					host.ApplySnapshot(hostCfg, std::string(), ctx);
+				}
+				const std::shared_ptr<LedDrive::LedDriveModule> hostMod = host.Module();
+				Assert::IsNotNull(hostMod.get());
+				hostMod->SetSceneReaderForTesting(NoSceneCuts());
+				hostMod->SetLookaheadDepth(0);
+				hostMod->SubmitMeasurement(MakeUniformRaw(40.0), 1);
+				(void)hostMod->BeginFrame(1, 60.0);
+				const std::string statusLow = host.StatusText();
+				Assert::IsTrue(statusLow.find("Low Latency, reactive") != std::string::npos,
+					L"Audit B S8: DynamicDriveHost::StatusText() must surface Low Latency reactive LookaheadWarning()");
+
+				hostMod->SetLookaheadDepth(4);
+				LedDrive::FrameStats p4 = MakeSyntheticFrameStats(40.0, 40);
+				p4.sceneKnown = true;
+				hostMod->SubmitPrediction(3, p4);
+				hostMod->SubmitMeasurement(MakeUniformRaw(40.0), 2);
+				(void)hostMod->BeginFrame(2, 60.0);
+				const std::string statusWalk = host.StatusText();
+				Assert::IsTrue(statusWalk.find("look-ahead over 4 queued frame(s)") != std::string::npos,
+					L"Audit B S8: DynamicDriveHost::StatusText() must update when look-ahead walk becomes active");
+
+				host.StopForShutdown(ctx);
+				shared.Clear();
+				DeleteFileA(cfgPath.c_str());
+			}
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(F131_IdleRestoreLatchesNonVideoNeutralRedrawAndClearsOnConsume)
+		BEGIN_TEST_METHOD_ATTRIBUTE(F131_HostIdleRestoreRepaintsNeutralBeforeRaisingLightAndMenusDoNotResetTimer)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(F131_IdleRestoreLatchesNonVideoNeutralRedrawAndClearsOnConsume)
+		TEST_METHOD(F131_HostIdleRestoreRepaintsNeutralBeforeRaisingLightAndMenusDoNotResetTimer)
 		{
-			// F131: after idle_restore_s without video frames, RestoreIdleCompensateLocked restores full light,
-			// sets gain = 1.0, and latches idleRestoreRedrawPending so ConsumeIdleRestoreRedrawPending() returns
-			// true once (and DynamicDriveFrame::DecideFrame emits neutral gain = 1.0 on that redraw).
+			// Must-Fix #7 (F131):
+			// 1. Menu / pause redraws (nonVideoRedraw = true) must NOT reset the idle timer and must
+			//    preserve the paused picture's compensation gain before the idle timeout expires.
+			// 2. When led_idle_restore_s fires with NO new video frames, the module requests one host
+			//    repaint marked non-video WITHOUT raising projector light yet (zero flash!).
+			// 3. The neutral non-video redraw emits gain = 1.0, and ONLY AFTER it is shown
+			//    (CollectMeasurements / NotifyNeutralRedrawShown) does the projector light raise.
+			// 4. On video resume when restoreLevel < ledCeiling (preVpLight = 120 < 255), the first
+			//    resumed video frame uses its real needed gain (~2.125), NOT forced gain = 1.0!
 			auto projector = std::make_shared<FakeProjector>();
-			projector->light = 255; // Full-light pre-VP baseline so ChooseIdleRestoreLevel(255, 255) restores 255.
+			projector->light = 120; // pre-VP light < ceiling (255) to verify resume uses real gain (not forced 1.0)
+			projector->contrast = 50;
 			TestClock clock;
 			LedDrive::ProjectorConfig proj = FastBarcoPortConfig();
 			proj.readBack = true;
@@ -395,40 +475,518 @@ namespace LedDriveTests
 			led.idleRestoreS = 1;
 			led.tickMs = 100;
 
+			auto module = std::make_shared<LedDrive::LedDriveModule>(
+				proj, led, [projector] { return std::make_unique<FakePort>(projector); }, clock);
+			Bind(clock, *module, projector);
+			module->SetSceneReaderForTesting(NoSceneCuts());
+			ControllerClockStopGuard stopGuard{ *module, clock, 50.0 };
+
+			std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
+			FallbackStatus::Registry fallbacks;
+			LedDrive::DynamicDriveFrame frame(walkObserver, fallbacks, CustomHookChain::Loader{});
+			frame.PublishModule(module);
+
+			// Host repaint callback captures exact projector light AT the moment repaint is requested.
+			std::atomic<int> repaintRequests{ 0 };
+			std::atomic<int> lightAtRepaintRequest{ -1 };
+			module->SetIdleRepaintCallback([&]
+			{
+				lightAtRepaintRequest.store(projector->light, std::memory_order_release);
+				repaintRequests.fetch_add(1, std::memory_order_acq_rel);
+			});
+
+			module->Start();
+			Assert::IsTrue(clock.RunUntil([&] { return module->DrivingProjector() && projector->light == 255; }, 5000.0));
+
+			SimpleFrameInputs facts;
+			OutputSegments::ColourFrame colour;
+			double timeMs = clock.Ms();
+			uint64_t seq = 0;
+
+			// 1. Play dark SDR video frames so projector dims to ~60 and gain > 2.0.
+			for (int f = 0; f < 10; ++f)
+			{
+				++seq;
+				facts.in.sourceSequence = seq;
+				facts.in.nonVideoRedraw = false;
+				module->SubmitMeasurement(MakeUniformRaw(20.0), seq);
+				timeMs += 1000.0 / 60.0;
+				clock.To(timeMs);
+				colour = OutputSegments::ColourFrame{};
+				frame.DecideFrame(facts.in, colour);
+				frame.CollectMeasurements();
+				Assert::IsTrue(clock.Settle());
+			}
+			const int dimmedLight = projector->light;
+			Assert::IsTrue(dimmedLight < 100 && colour.compensation.gain > 2.0,
+				L"F131 precondition: projector must dim (< 100) and gain must be > 2.0 before pause");
+
+			// 2. Pause (NO new video frames). Trigger menu redraws at +400 ms and +700 ms.
+			Assert::IsTrue(clock.Run(400.0, 50.0));
+			facts.in.nonVideoRedraw = true;
+			colour = OutputSegments::ColourFrame{};
+			frame.DecideFrame(facts.in, colour);
+			frame.CollectMeasurements();
+			Assert::IsTrue(colour.compensation.gain > 2.0,
+				L"F131: menu redraw before 1 s idle timeout must keep paused compensation gain");
+			Assert::AreEqual(0, repaintRequests.load(),
+				L"F131 negative control: idle repaint must not fire before idleRestoreS elapses");
+
+			Assert::IsTrue(clock.Run(300.0, 50.0)); // +700 ms since last real video frame
+			colour = OutputSegments::ColourFrame{};
+			frame.DecideFrame(facts.in, colour);
+			frame.CollectMeasurements();
+			Assert::IsTrue(colour.compensation.gain > 2.0,
+				L"F131: second menu redraw before idle timeout must still keep compensation gain");
+			Assert::AreEqual(0, repaintRequests.load(),
+				L"F131 negative control: still < 1.0 s since last video frame");
+
+			// 3. Advance another 450 ms (+1150 ms since last real video frame, only 450 ms since last menu redraw).
+			//    Idle timeout MUST fire (proving menu redraws did NOT reset the idle timer), and MUST NOT
+			//    raise projector light until the neutral non-video redraw is shown!
+			Assert::IsTrue(clock.Run(450.0, 50.0));
+			Assert::AreEqual(1, repaintRequests.load(),
+				L"F131: menu redraws must NOT reset the idle timer; idle repaint callback must fire at 1 s");
+			Assert::AreEqual(dimmedLight, lightAtRepaintRequest.load(),
+				L"F131: projector light must STILL be dimmed when neutral repaint is requested (no flash!)");
+			Assert::AreEqual(dimmedLight, projector->light,
+				L"F131: projector light must NOT raise before the neutral non-video frame is shown");
+			Assert::IsTrue(module->IdleRestoreAwaitingNeutralRedraw(),
+				L"F131: module must await neutral non-video redraw presentation");
+
+			// 4. Host performs the requested neutral non-video repaint (still NO new video frames!).
+			facts.in.nonVideoRedraw = true;
+			colour = OutputSegments::ColourFrame{};
+			frame.DecideFrame(facts.in, colour);
+			Assert::AreEqual(1.0, colour.compensation.gain, 1e-12,
+				L"F131: idle-restore neutral non-video redraw must emit gain == 1.0");
+			Assert::AreEqual(dimmedLight, projector->light,
+				L"F131: projector light must STILL be dimmed during neutral render before present/submit");
+
+			// Neutral frame presented (CollectMeasurements / NotifyNeutralRedrawShown): NOW projector light raises!
+			frame.CollectMeasurements();
+			Assert::IsTrue(clock.RunUntil([&] { return projector->light == 120; }, 2000.0, 20.0),
+				L"F131: projector light must raise to restore level (120) strictly AFTER neutral non-video frame is shown");
+			Assert::IsFalse(module->IdleRestoreAwaitingNeutralRedraw(),
+				L"F131: awaiting-neutral-redraw latch must clear once presented");
+
+			// 5. Video resumes: first resumed video frame must use its REAL needed gain for level 120 (~2.125),
+			//    NOT a forced gain = 1.0 dark flash!
+			++seq;
+			facts.in.sourceSequence = seq;
+			facts.in.nonVideoRedraw = false;
+			timeMs = clock.Ms() + 1000.0 / 60.0;
+			clock.To(timeMs);
+			colour = OutputSegments::ColourFrame{};
+			frame.DecideFrame(facts.in, colour);
+			Assert::IsTrue(colour.compensation.gain > 1.8,
+				L"F131: first resumed video frame with restored level 120 < ceiling 255 must use real gain (~2.125), not forced 1.0");
+
+			stopGuard.Stop();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(F137_ScriptModeHdrHoldSendsCeilingAndCntr50OnceThenNothingUntilRelease)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F137_ScriptModeHdrHoldSendsCeilingAndCntr50OnceThenNothingUntilRelease)
+		{
+			// D-S1 (F137 Script mode): the Script thread is the single owner of serial commands.
+			// When HDR hold engages, Script mode sends ceiling light (LPW1 255) and CNTR 50 ONCE,
+			// then sends NOTHING else until HDR hold releases (returning to SDR resumes dimming).
+			auto projector = std::make_shared<FakeProjector>();
+			projector->light = 255;
+			projector->contrast = 50;
+			TestClock clock;
+
+			LedDrive::ProjectorConfig proj = FastBarcoPortConfig();
+			proj.readBack = true;
+			proj.ledLatencyMs = 0;
+			proj.ledSettleMs = 0;
+			proj.cntrLatencyMs = 0;
+			proj.cntrSettleMs = 0;
+			proj.minCommandGapMs = 0;
+			proj.maxLevelsPerCommand = 0;
+
+			LedDrive::LedDriveConfig led;
+			led.enabled = true;
+			led.mode = LedDrive::Mode::Script;
+			led.scriptPacing = false;
+			led.scriptLookahead = false;
+			led.tickMs = 100;
+			led.ledCeiling = 255;
+			led.ledFloor = 60;
+			led.ledFloorReactive = 60;
+
+			auto module = std::make_shared<LedDrive::LedDriveModule>(
+				proj, led, [projector] { return std::make_unique<FakePort>(projector); }, clock);
+			Bind(clock, *module, projector);
+			module->SetSceneReaderForTesting(NoSceneCuts());
+			ControllerClockStopGuard stopGuard{ *module, clock, 50.0 };
+
+			module->Start();
+			Assert::IsTrue(clock.RunUntil([&] { return module->DrivingProjector() && projector->light == 255; }, 5000.0));
+
+			std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
+			FallbackStatus::Registry fallbacks;
+			LedDrive::DynamicDriveFrame frame(walkObserver, fallbacks, CustomHookChain::Loader{});
+			frame.PublishModule(module);
+
+			SimpleFrameInputs facts;
+			OutputSegments::ColourFrame colour;
+			uint64_t seq = 0;
+
+			// 1. SDR dark scene: Script thread dims light < 200 and raises CNTR > 50.
+			facts.target.color.transfer = PL_COLOR_TRC_BT_1886;
+			for (int i = 0; i < 15 && !(projector->light < 200 && projector->contrast > 50); ++i)
+			{
+				++seq;
+				facts.in.sourceSequence = seq;
+				module->SubmitMeasurement(MakeUniformRaw(20.0), seq);
+				colour = OutputSegments::ColourFrame{};
+				frame.DecideFrame(facts.in, colour);
+				Assert::IsTrue(clock.Run(350.0, 50.0));
+			}
+			Assert::IsTrue(projector->light < 200 && projector->contrast > 50,
+				L"D-S1 precondition: Script mode must dim light and raise CNTR > 50 on dark SDR");
+
+			// 2. Engage HDR PQ: Script thread sends LPW1 255 and CNTR 50 once, then NOTHING else.
+			facts.target.color.transfer = PL_COLOR_TRC_PQ;
+			++seq;
+			facts.in.sourceSequence = seq;
+			module->SubmitMeasurement(MakeUniformRaw(20.0), seq);
+			colour = OutputSegments::ColourFrame{};
+			frame.DecideFrame(facts.in, colour);
+			Assert::AreEqual(1.0, colour.compensation.gain, 1e-12, L"D-S1: HDR hold gain must be 1.0");
+			Assert::IsTrue(HasFallbackId(fallbacks, "HDR output"), L"D-S1: 'HDR output' fallback must engage");
+			Assert::IsTrue(clock.RunUntil([&] { return projector->light == 255 && projector->contrast == 50; }, 3000.0, 50.0),
+				L"D-S1: Script thread must send ceiling light (255) and CNTR 50 when hdrHold engages");
+
+			const size_t writesAfterHold = projector->Writes().size();
+			// Feed multiple dark HDR frames over > 1 s: ZERO additional commands may be written!
+			for (int i = 0; i < 6; ++i)
+			{
+				++seq;
+				facts.in.sourceSequence = seq;
+				module->SubmitMeasurement(MakeUniformRaw(20.0), seq);
+				colour = OutputSegments::ColourFrame{};
+				frame.DecideFrame(facts.in, colour);
+				Assert::IsTrue(clock.Run(250.0, 50.0));
+			}
+			Assert::AreEqual(writesAfterHold, projector->Writes().size(),
+				L"D-S1: Script thread must send ZERO commands while hdrHold stays engaged");
+			Assert::AreEqual(255, projector->light, L"D-S1: light must remain held at ceiling 255");
+			Assert::AreEqual(50, projector->contrast, L"D-S1: contrast must remain held at CNTR 50");
+
+			// 3. Release back to SDR: fallback clears and Script mode resumes dimming.
+			facts.target.color.transfer = PL_COLOR_TRC_BT_1886;
+			for (int i = 0; i < 15 && projector->light >= 200; ++i)
+			{
+				++seq;
+				facts.in.sourceSequence = seq;
+				module->SubmitMeasurement(MakeUniformRaw(20.0), seq);
+				colour = OutputSegments::ColourFrame{};
+				frame.DecideFrame(facts.in, colour);
+				Assert::IsTrue(clock.Run(350.0, 50.0));
+			}
+			Assert::IsFalse(HasFallbackId(fallbacks, "HDR output"), L"D-S1: SDR return must release HDR fallback");
+			Assert::IsTrue(projector->light < 200, L"D-S1: Script mode must resume dimming after HDR hold releases");
+
+			stopGuard.Stop();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(F138_OrdinaryDefaultFadeAllowsDownwardContrastAndTracksHeldGain)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F138_OrdinaryDefaultFadeAllowsDownwardContrastAndTracksHeldGain)
+		{
+			// D-S2 (F138 at defaults: ftbCustomDim == Off):
+			// During an ordinary fade-to-black hold (out.holdGain == true, CustomDimEngaged() == false),
+			// CNTR assist must step DOWN toward 50 as highlights disappear ("never above need") without
+			// pumping upward, AND heldGain must track contrastModel so contrastModel * gain stays steady.
+			auto projector = std::make_shared<FakeProjector>();
+			projector->light = 255;
+			projector->contrast = 50;
+			TestClock clock;
+
+			LedDrive::ProjectorConfig proj = FastBarcoPortConfig();
+			proj.readBack = true;
+			proj.ledLatencyMs = 0;
+			proj.ledSettleMs = 0;
+			proj.cntrLatencyMs = 0;
+			proj.cntrSettleMs = 0;
+			proj.minCommandGapMs = 0;
+			proj.maxLevelsPerCommand = 0;
+
+			LedDrive::LedDriveConfig led;
+			led.enabled = true;
+			led.mode = LedDrive::Mode::Compensate;
+			led.adaptiveGamma = true;
+			led.ledCeiling = 255;
+			led.ledFloor = 60;
+			led.ledFloorReactive = 60;
+			led.ledFloorBlack = 40;
+			led.rateGainUp = 0.0;
+			led.rateGainDown = 0.0;
+			led.rateUp = 6000.0;
+			led.rateDown = 6000.0;
+			led.aplPersistMs = 0;
+			led.highlightPersistMs = 0;
+			led.highlightReleaseMs = 1;
+			led.cntrAssist = true;
+			led.cntrAssistMax = 62;
+			led.ftbCustomDim = LedDrive::FtbCustomDim::Off; // DEFAULT: ordinary fade, NO custom dim!
+			led.lookahead = false;
+
 			LedDrive::LedDriveModule module(
 				proj, led, [projector] { return std::make_unique<FakePort>(projector); }, clock);
 			Bind(clock, module, projector);
-			module.SetSceneReaderForTesting(NoSceneCuts());
+			SceneVerdicts verdicts;
+			for (uint64_t s = 15; s <= 35; ++s)
+				verdicts.Fade(s);
+			module.SetSceneReaderForTesting(verdicts.Reader());
 			ControllerClockStopGuard stopGuard{ module, clock, 50.0 };
 
 			module.Start();
 			Assert::IsTrue(clock.RunUntil([&] { return module.DrivingProjector() && projector->light == 255; }, 5000.0));
-			Assert::IsFalse(module.ConsumeIdleRestoreRedrawPending(),
-				L"F131 negative control: redraw latch must be false before any idle restore");
 
 			double timeMs = clock.Ms();
-			for (uint64_t seq = 1; seq <= 10; ++seq)
+			uint64_t seq = 0;
+			// 1. Dark scene with sustained highlights drives LED down and raises CNTR assist > 50.
+			for (int f = 0; f < 14; ++f)
 			{
-				module.SubmitMeasurement(MakeUniformRaw(26.0), seq);
+				++seq;
+				module.SubmitMeasurement(MakeHighlightRaw(24.0, 200, 225), seq);
 				timeMs += 1000.0 / 60.0;
 				(void)BeginFrameOn(clock, module, seq, timeMs, 60.0);
 				Assert::IsTrue(clock.Settle());
 			}
-			Assert::IsTrue(projector->light < 160 && module.CurrentGain().gain > 1.5,
-				L"F131 precondition: module must dim before idle pause");
+			const int peakCntr = module.AssistContrast();
+			Assert::IsTrue(peakCntr > 50,
+				L"D-S2 precondition: CNTR assist must rise above 50 on dark scene with highlights");
 
-			// Advance past idleRestoreS (1 s) without sending any video frames.
-			Assert::IsTrue(clock.Run(1300.0, 50.0));
-			Assert::AreEqual(255, projector->light, L"F131: idle restore must return projector to full light");
-			const LedDrive::CompensationGain idleGain = module.CurrentGain();
-			Assert::IsFalse(idleGain.active, L"F131: idle restore must deactivate compensation gain");
-			Assert::AreEqual(1.0, idleGain.gain, 1e-12, L"F131: idle restore gain must be 1.0");
-			Assert::IsTrue(module.ConsumeIdleRestoreRedrawPending(),
-				L"F131: ConsumeIdleRestoreRedrawPending() must return true once after idle restore");
-			Assert::IsFalse(module.ConsumeIdleRestoreRedrawPending(),
-				L"F131: second ConsumeIdleRestoreRedrawPending() must return false (one-shot latch)");
+			// 2. Ordinary fade-to-black (ftbCustomDim == Off): highlights fade away; CNTR must descend to 50
+			//    and contrastModel * heldGain must stay continuous across the descent.
+			double entryProduct = 0.0;
+			bool enteredFade = false;
+			int maxCntrDuringFade = peakCntr;
+			for (int f = 0; f < 16; ++f)
+			{
+				++seq;
+				const double baseCode = (std::max)(16.0, 22.0 - static_cast<double>(f) * 1.0);
+				const int hiCode = (std::max)(16, 200 - f * 25);
+				module.SubmitMeasurement(f < 2 ? MakeHighlightRaw(baseCode, 200, hiCode) : MakeUniformRaw(baseCode), seq);
+				timeMs += 1000.0 / 60.0;
+				const LedDrive::CompensationGain g = BeginFrameOn(clock, module, seq, timeMs, 60.0);
+				Assert::IsTrue(clock.Settle());
+				Assert::IsFalse(module.CustomDimEngaged(),
+					L"D-S2 precondition: ordinary default fade must NOT engage custom dim");
+				maxCntrDuringFade = (std::max)(maxCntrDuringFade, module.AssistContrast());
+				const double product = module.ModelledContrastLight() * g.gain;
+				if (!enteredFade)
+				{
+					entryProduct = product;
+					enteredFade = true;
+				}
+				else
+				{
+					Assert::AreEqual(entryProduct, product, 1e-3,
+						L"D-S2: contrastModel * heldGain must remain continuous when CNTR steps down during ordinary fade");
+				}
+			}
+			Assert::IsTrue(maxCntrDuringFade <= peakCntr,
+				L"D-S2: contrast must never pump upward during ordinary fade hold");
+			Assert::AreEqual(50, module.AssistContrast(),
+				L"D-S2: ordinary default fade hold must allow downward-only CNTR steps all the way to 50");
 
 			stopGuard.Stop();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(F133_RepeatDrawDoesNotDropPendingFadeHold)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F133_RepeatDrawDoesNotDropPendingFadeHold)
+		{
+			// D-S3 (F133): cadence / pause repeat draws of the same sourceSequence must NOT clear
+			// the fade hold (gain stays held across repeats even as the LED continues ramping down).
+			auto projector = std::make_shared<FakeProjector>();
+			projector->light = 255;
+			projector->contrast = 50;
+			TestClock clock;
+
+			LedDrive::ProjectorConfig proj = FastBarcoPortConfig();
+			proj.readBack = true;
+			proj.ledLatencyMs = 0;
+			proj.ledSettleMs = 0;
+			proj.minCommandGapMs = 0;
+			proj.maxLevelsPerCommand = 0;
+
+			LedDrive::LedDriveConfig led;
+			led.enabled = true;
+			led.mode = LedDrive::Mode::Compensate;
+			led.adaptiveGamma = true;
+			led.ledCeiling = 255;
+			led.ledFloor = 80;
+			led.ledFloorReactive = 80;
+			led.ledFloorBlack = 40;
+			led.rateGainUp = 0.0;
+			led.rateGainDown = 0.0;
+			led.rateUp = 600.0;
+			led.rateDown = 600.0;
+			led.aplPersistMs = 0;
+			led.cntrAssist = false;
+			led.lookahead = false;
+
+			LedDrive::LedDriveModule module(
+				proj, led, [projector] { return std::make_unique<FakePort>(projector); }, clock);
+			Bind(clock, module, projector);
+			SceneVerdicts verdicts;
+			verdicts.Fade(11);
+			verdicts.Fade(12);
+			module.SetSceneReaderForTesting(verdicts.Reader());
+			ControllerClockStopGuard stopGuard{ module, clock, 50.0 };
+
+			module.Start();
+			Assert::IsTrue(clock.RunUntil([&] { return module.DrivingProjector() && projector->light == 255; }, 5000.0));
+
+			double timeMs = clock.Ms();
+			// Warm up at mid-bright APL so LED is well above ledFloorBlack.
+			for (uint64_t s = 1; s <= 10; ++s)
+			{
+				module.SubmitMeasurement(MakeUniformRaw(60.0), s);
+				timeMs += 1000.0 / 60.0;
+				(void)BeginFrameOn(clock, module, s, timeMs, 24.0);
+				Assert::IsTrue(clock.Settle());
+			}
+			// Fade step 1 (seq 11 -> seq 12, darkening APL 50 -> 30).
+			module.SubmitMeasurement(MakeUniformRaw(50.0), 11);
+			timeMs += 1000.0 / 60.0;
+			(void)BeginFrameOn(clock, module, 11, timeMs, 24.0);
+			Assert::IsTrue(clock.Settle());
+
+			module.SubmitMeasurement(MakeUniformRaw(30.0), 12);
+			timeMs += 1000.0 / 60.0;
+			const LedDrive::CompensationGain fadeDraw0 = BeginFrameOn(clock, module, 12, timeMs, 24.0);
+			Assert::IsTrue(clock.Settle());
+			const double ledAtDraw0 = module.ModelledLight();
+
+			// Two cadence/pause repeat draws of seq = 12 (same sourceSequence, no new SubmitMeasurement):
+			// gain MUST remain held at fadeDraw0.gain (must NOT drop the fade hold and follow led down).
+			timeMs += 1000.0 / 60.0;
+			const LedDrive::CompensationGain fadeRepeat1 = BeginFrameOn(clock, module, 12, timeMs, 24.0);
+			Assert::IsTrue(clock.Settle());
+			timeMs += 1000.0 / 60.0;
+			const LedDrive::CompensationGain fadeRepeat2 = BeginFrameOn(clock, module, 12, timeMs, 24.0);
+			Assert::IsTrue(clock.Settle());
+
+			Assert::IsTrue(module.ModelledLight() < ledAtDraw0,
+				L"F133 precondition: LED must keep ramping down during fade so an unheld gain would rise");
+			Assert::AreEqual(fadeDraw0.gain, fadeRepeat1.gain, 1e-6,
+				L"F133: first cadence/pause repeat draw must preserve held fade gain");
+			Assert::AreEqual(fadeDraw0.gain, fadeRepeat2.gain, 1e-6,
+				L"F133: second cadence/pause repeat draw must preserve held fade gain");
+
+			// Negative control: once a NEW non-fading source frame (seq 13) arrives, the hold releases
+			// and gain rises to match the lower modelled LED level.
+			module.SubmitMeasurement(MakeUniformRaw(30.0), 13);
+			timeMs += 1000.0 / 60.0;
+			const LedDrive::CompensationGain afterFade = BeginFrameOn(clock, module, 13, timeMs, 24.0);
+			Assert::IsTrue(clock.Settle());
+			Assert::IsTrue(afterFade.gain > fadeDraw0.gain + 0.05,
+				L"F133 negative control: a new non-fading source frame must release the fade hold");
+
+			stopGuard.Stop();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(AuditCS1_ActiveRectSettlerHoldsThroughDarkGlitchAndSwitchesOnCutOrSteadyChange)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AuditCS1_ActiveRectSettlerHoldsThroughDarkGlitchAndSwitchesOnCutOrSteadyChange)
+		{
+			// Audit C S1: ActiveRectSettler requires 3 consecutive agreeing frames (within +/-4 px) or
+			// an immediate confirmed scene cut to switch active rect, and holds the last valid rect
+			// through unreadable/dark frames so dark night scenes never pump projector light.
+			VpUnit::SourceStats::ActiveRectSettler settler;
+			const int W = 1920, H = 1080;
+
+			// 1. Cold start: 1 or 2 frames of 2.39:1 scope bars do NOT settle yet; 3rd agreeing frame settles.
+			auto r = settler.Update(true, 0, 140, 1920, 940, W, H, false);
+			Assert::IsFalse(r.valid, L"Audit C S1: 1 frame must not settle on cold start without cut");
+			r = settler.Update(true, 0, 142, 1920, 938, W, H, false); // within +-4 px tolerance
+			Assert::IsFalse(r.valid, L"Audit C S1: 2 frames must not settle yet");
+			r = settler.Update(true, 0, 140, 1920, 940, W, H, false);
+			Assert::IsTrue(r.valid && r.top == 140 && r.bottom == 940,
+				L"Audit C S1: 3 consecutive agreeing frames must settle scope active rect");
+
+			// 2. 1-frame (and 2-frame) dark night glitch reporting deeper bars must NOT move settled rect!
+			r = settler.Update(true, 0, 280, 1920, 800, W, H, false);
+			Assert::IsTrue(r.valid && r.top == 140 && r.bottom == 940,
+				L"Audit C S1: 1-frame dark night glitch must NOT move settled measurement rect");
+			r = settler.Update(true, 0, 280, 1920, 800, W, H, false);
+			Assert::IsTrue(r.valid && r.top == 140 && r.bottom == 940,
+				L"Audit C S1: 2-frame dark night glitch must NOT move settled measurement rect");
+
+			// 3. Unreadable / all-dark frames (candidateValid == false) must HOLD last valid rect!
+			r = settler.Update(false, 0, 0, 0, 0, W, H, false);
+			Assert::IsTrue(r.valid && r.top == 140 && r.bottom == 940,
+				L"Audit C S1: unreadable/dark frame must hold last valid settled rect");
+
+			// 4. Confirmed scene cut to full 16:9 switches IMMEDIATELY on the cut frame.
+			r = settler.Update(true, 0, 0, 1920, 1080, W, H, true);
+			Assert::IsTrue(r.valid && r.top == 0 && r.bottom == 1080,
+				L"Audit C S1: confirmed scene cut must switch settled rect immediately");
+
+			// 5. Steady 3-frame aspect change WITHOUT cut flag to 4:3 pillarbox switches on frame 3.
+			r = settler.Update(true, 240, 0, 1680, 1080, W, H, false);
+			Assert::AreEqual(0, r.left, L"Audit C S1: steady change frame 1 holds prior rect");
+			r = settler.Update(true, 240, 0, 1680, 1080, W, H, false);
+			Assert::AreEqual(0, r.left, L"Audit C S1: steady change frame 2 holds prior rect");
+			r = settler.Update(true, 240, 0, 1680, 1080, W, H, false);
+			Assert::IsTrue(r.valid && r.left == 240 && r.right == 1680,
+				L"Audit C S1: steady 3-frame aspect change must settle on frame 3");
+
+			// 6. Wired host path through DynamicDriveFrame::DecideFrame: 1-frame dark glitch does not move
+			//    SettledActivePicture(), while a confirmed cut switches immediately.
+			LedDrive::ProjectorConfig proj;
+			proj.protocol = "none";
+			LedDrive::LedDriveConfig led;
+			led.enabled = true;
+			led.mode = LedDrive::Mode::Compensate;
+			auto mod = std::make_shared<LedDrive::LedDriveModule>(proj, led);
+			std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
+			FallbackStatus::Registry fallbacks;
+			LedDrive::DynamicDriveFrame frame(walkObserver, fallbacks, CustomHookChain::Loader{});
+			frame.PublishModule(mod);
+
+			SimpleFrameInputs facts;
+			facts.trusted.rasterWidth = 1920;
+			facts.trusted.rasterHeight = 1080;
+			facts.trusted.available = true;
+			facts.trusted.left = 0; facts.trusted.top = 140; facts.trusted.right = 1920; facts.trusted.bottom = 940;
+			OutputSegments::ColourFrame colour;
+			for (uint64_t s = 1; s <= 3; ++s)
+			{
+				facts.in.sourceSequence = s;
+				facts.in.sceneCut = false;
+				frame.DecideFrame(facts.in, colour);
+			}
+			Assert::IsTrue(frame.SettledActivePicture().valid && frame.SettledActivePicture().top == 140,
+				L"Audit C S1 host path: 3 agreeing frames settle scope rect in DynamicDriveFrame");
+
+			// 1-frame dark night glitch: must NOT move SettledActivePicture().
+			facts.in.sourceSequence = 4;
+			facts.in.sceneCut = false;
+			facts.trusted.top = 290; facts.trusted.bottom = 790;
+			frame.DecideFrame(facts.in, colour);
+			Assert::AreEqual(140, frame.SettledActivePicture().top,
+				L"Audit C S1 host path: 1-frame dark night glitch must not move DynamicDriveFrame active rect");
+
+			// Confirmed scene cut to full 16:9: switches immediately.
+			facts.in.sourceSequence = 5;
+			facts.in.sceneCut = true;
+			facts.trusted.top = 0; facts.trusted.bottom = 1080;
+			frame.DecideFrame(facts.in, colour);
+			Assert::AreEqual(0, frame.SettledActivePicture().top,
+				L"Audit C S1 host path: confirmed scene cut must switch DynamicDriveFrame active rect immediately");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(F138_ContrastStepsDownDuringFadeToBlackWithoutPumpingUp)

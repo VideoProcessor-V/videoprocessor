@@ -40,7 +40,7 @@ namespace VideoProcessorTest
 			Assert::IsFalse(GapSeed::Make(g, 9, 10, 12, 7, 8, true).valid, L"the pair does not end at the gap's first frame");
 			Assert::IsFalse(GapSeed::Make(g, 10, 10, 12, 7, 8, false).valid, L"the last cause was a resync / seek / format change, not the gap");
 			Assert::IsFalse(GapSeed::Make(g, 10, 10, 12, 7, 9, true).valid, L"the epoch moved for more than the gap");
-			Assert::IsFalse(GapSeed::Make(g, 10, 10, 12, 7, 7, true).valid, L"the epoch did not move: not a gap");
+			Assert::IsTrue(GapSeed::Make(g, 10, 10, 12, 7, 7, true).valid, L"same epoch is valid when the gap is the cause");
 			g[1][2] = 1.0f;
 			Assert::IsFalse(GapSeed::Make(g, 10, 10, 12, 7, 8, true).valid, L"an ambiguous whole-frame motion is no prior");
 			// The SAD-vs-zero rejection (the matcher's check): the seed must explain both directions far better than the zero vector.

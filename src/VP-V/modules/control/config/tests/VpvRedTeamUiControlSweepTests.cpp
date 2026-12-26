@@ -692,6 +692,12 @@ namespace
 			rtRecordSwept(swept, allowLan->objectName());
 			rtRecordSwept(swept, ycbcr12->objectName());
 			rtRecordSwept(swept, globalActions->objectName());
+			// A13 / CT-26: sweep the 5 VP-V shortcut widgets on the System > VP-V Keyboard Shortcuts card.
+			for (const char* scKey : { "room_lights", "state_report", "raw_capture", "dv_compare_capture", "toggle_activity_toast" })
+			{
+				auto* scEdit = requireControl<QLineEdit>(dlg, QStringLiteral("config.shortcuts.") + QString::fromLatin1(scKey));
+				rtRecordSwept(swept, scEdit->objectName());
+			}
 			rtRecordSwept(swept, autoReport->objectName());
 			rtRecordSwept(swept, reportThumb->objectName());
 			rtRecordSwept(swept, ambMode->objectName());
@@ -963,11 +969,12 @@ namespace
 			rtDriveLineEdit(intentShot, QStringLiteral("4.0"));
 			rtDriveLineEdit(intentEase, QStringLiteral("2.25"));
 
-			// Camera model + Developer camera switches
+			// Camera model + Developer camera switches (CT-09/A13: single expert.camera_ahead_fit control)
 			auto* camLink = requireControl<QComboBox>(dlg, QStringLiteral("vpv.expert.camera_link"));
 			auto* camModel = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.camera.camera_model"));
 			auto* camOverlay = requireControl<QComboBox>(dlg, QStringLiteral("vpv.camera.camera_model_overlay"));
-			auto* camAhead = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.camera.camera_ahead_fit"));
+			require(dlg.findChild<QCheckBox*>(QStringLiteral("vpv.camera.camera_ahead_fit")) == nullptr,
+				"CT-09/A13: duplicate vpv.camera.camera_ahead_fit must stay removed");
 			auto* expAhead = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.expert.camera_ahead_fit"));
 			auto* camDj = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.camera.camera_use_dejudder"));
 			auto* camDrive = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.camera.camera_use_drive"));
@@ -978,7 +985,6 @@ namespace
 			rtRecordSwept(swept, camLink->objectName());
 			rtRecordSwept(swept, camModel->objectName());
 			rtRecordSwept(swept, camOverlay->objectName());
-			rtRecordSwept(swept, camAhead->objectName());
 			rtRecordSwept(swept, expAhead->objectName());
 			rtRecordSwept(swept, camDj->objectName());
 			rtRecordSwept(swept, camDrive->objectName());
@@ -989,8 +995,7 @@ namespace
 			rtSelectComboChoice(camLink, QStringLiteral("report"));
 			rtDriveCheck(camModel, true);
 			rtSelectComboChoice(camOverlay, QStringLiteral("vectors"));
-			rtDriveCheck(camAhead, true);
-			require(expAhead->isChecked(), "camera.camera_ahead_fit must sync to expert.camera_ahead_fit");
+			rtDriveCheck(expAhead, true);
 			rtDriveCheck(camDj, true);
 			rtDriveCheck(camDrive, true);
 			rtDriveCheck(camWater, true);
@@ -1022,17 +1027,15 @@ namespace
 				"[vpv.camera] controls must populate vpvCameraValues and vpvCameraSnapshot");
 		}
 
-		// 2C. [RT-12]: Unchecking vpv.expert.camera_ahead_fit serializes explicit "off" (symmetric with vpv.camera.camera_ahead_fit).
+		// 2C. [RT-12]: Unchecking vpv.expert.camera_ahead_fit serializes explicit "off".
 		{
 			const QString vpvPath = vpvPathFor(hostPath);
 			ConfigEditorWindow win(hostPath, 0, true);
 			QDialog& dlg = openVpv(win);
 			rtDriveCheck(requireControl<QCheckBox>(dlg, QStringLiteral("vpv.developer.toggle")), true);
-			auto* camAhead = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.camera.camera_ahead_fit"));
 			auto* expAhead = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.expert.camera_ahead_fit"));
-			require(camAhead->isChecked() && expAhead->isChecked(), "camera_ahead_fit starts checked from 2B");
+			require(expAhead->isChecked(), "expert.camera_ahead_fit starts checked from 2B");
 			rtDriveCheck(expAhead, false);
-			require(!camAhead->isChecked(), "[RT-12]: unchecking expert.camera_ahead_fit must sync camera.camera_ahead_fit");
 			saveVpv(dlg);
 			require(configValue(vpvPath, "vpv.camera", "camera_ahead_fit") == "off",
 				"[RT-12]: unchecking vpv.expert.camera_ahead_fit must write explicit 'off' to [vpv.camera]");
@@ -1117,14 +1120,24 @@ namespace
 			auto* grainSep = requireControl<QComboBox>(dlg, QStringLiteral("vpv.repair.grain_separation"));
 			auto* grainStep = requireControl<QDoubleSpinBox>(dlg, QStringLiteral("vpv.repair.grain_separation_stepdown_share"));
 			auto* grainRep = requireControl<QComboBox>(dlg, QStringLiteral("vpv.repair.grain_sep_repeat_gate"));
+			auto* grainNb = requireControl<QComboBox>(dlg, QStringLiteral("vpv.repair.grain_sep_neighbours"));
+			auto* grainDct = requireControl<QComboBox>(dlg, QStringLiteral("vpv.repair.grain_sep_dct_shifts"));
+			auto* grainKappa = requireControl<QDoubleSpinBox>(dlg, QStringLiteral("vpv.repair.grain_sep_kappa"));
 			rtRecordSwept(swept, grainSep->objectName());
 			rtRecordSwept(swept, grainStep->objectName());
 			rtRecordSwept(swept, grainRep->objectName());
+			rtRecordSwept(swept, grainNb->objectName());
+			rtRecordSwept(swept, grainDct->objectName());
+			rtRecordSwept(swept, grainKappa->objectName());
 			for (const char* mode : { "off", "minimal", "lean", "full", "auto" })
 				rtSelectComboChoice(grainSep, QString::fromLatin1(mode));
-			require(grainStep->isEnabled() && grainRep->isEnabled(), "grain_separation!=off must unlock tuning controls");
+			require(grainStep->isEnabled() && grainRep->isEnabled() && grainNb->isEnabled() &&
+				grainDct->isEnabled() && grainKappa->isEnabled(), "grain_separation!=off must unlock tuning controls");
 			rtDriveDoubleSpin(grainStep, 30.0);
 			rtSelectComboChoice(grainRep, QStringLiteral("off"));
+			rtSelectComboChoice(grainNb, QStringLiteral("8"));
+			rtSelectComboChoice(grainDct, QStringLiteral("2"));
+			rtDriveDoubleSpin(grainKappa, 1.5);
 
 			auto* debandVp = requireControl<QComboBox>(dlg, QStringLiteral("config.vprenderer.deband_vp"));
 			auto* debandGuard = requireControl<QComboBox>(dlg, QStringLiteral("vpv.repair.deband_vp_grain_guard"));
@@ -1174,7 +1187,9 @@ namespace
 				snap.fields.tdBokehMatchDelta == "0.25" && snap.fields.tdRegionDeband == "on",
 				"All 20 Temporal Detail v2 fields must parse exact mutated states");
 			require(snap.fields.grainSeparation == GrainLevel::GrainSeparationMode::Auto &&
-				snap.fields.grainSeparationStepdownShare == 30 && !snap.fields.grainSepRepeatGate,
+				snap.fields.grainSeparationStepdownShare == 30 && !snap.fields.grainSepRepeatGate &&
+				snap.fields.grainSepNeighbours == "8" && snap.fields.grainSepDctShifts == 2 &&
+				std::abs(snap.fields.grainSepKappa - 1.5) < 1e-6,
 				"Grain separation controls parse mismatch");
 			require(snap.fields.debandVp == "on" && snap.fields.debandVpGrainGuard && !snap.fields.debandVpGrainSplit &&
 				!snap.fields.debandVpExclusive && snap.fields.lowBitrateHandling == "on",

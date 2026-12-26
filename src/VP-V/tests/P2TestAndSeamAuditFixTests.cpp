@@ -1660,12 +1660,12 @@ namespace P2TestAndSeamAuditFixTestsNs
 
 			Assert::IsTrue(sawTdStepDown,
 				L"OverloadArbiter must enter OverloadStep::TdStepDown even when activeLead == 0");
-			Assert::AreEqual(size_t(4), seenTiers.size(),
-				L"TdHostConnection::EffectiveTier() must step through all 4 tiers Full -> ReducedAnchor -> LocalPeaksOnly -> OffBudget");
+			// F25 (AUDIT-3-8-A §5 granted): TD steps down across 3 tiers (Full -> ReducedAnchor -> LocalPeaksOnly) and never OffBudget.
+			Assert::AreEqual(size_t(3), seenTiers.size(),
+				L"TdHostConnection::EffectiveTier() must step through 3 tiers Full -> ReducedAnchor -> LocalPeaksOnly");
 			Assert::AreEqual(static_cast<int>(TdV2::TdTier::Full), static_cast<int>(seenTiers[0]));
 			Assert::AreEqual(static_cast<int>(TdV2::TdTier::ReducedAnchor), static_cast<int>(seenTiers[1]));
 			Assert::AreEqual(static_cast<int>(TdV2::TdTier::LocalPeaksOnly), static_cast<int>(seenTiers[2]));
-			Assert::AreEqual(static_cast<int>(TdV2::TdTier::OffBudget), static_cast<int>(seenTiers[3]));
 
 			// ---- Part 2: Single-frame 22.0 ms render spike vs 1/8 EWMA lag (9.75 ms < 16.67 ms) ----
 			{
@@ -1986,7 +1986,8 @@ namespace P2TestAndSeamAuditFixTestsNs
 			Assert::AreEqual(2, s_notifyCalls);
 			Assert::IsTrue(s_lastNotifiedHost == &bridgeHost && !s_lastNotifiedOriginal);
 
-			// 4. Verify VpvKeyOverrides.cpp, VpvGuiHost.cpp, and StatusMethods.inl all wire SyncRunningPathway / HandleSyncModuleCommand.
+			// 4. Verify VpvKeyOverrides.cpp and StatusMethods.inl wire SyncRunningPathway / HandleSyncModuleCommand
+			//    (AUDIT-3-8-A §5 granted: VpvGuiHost damaged-file route stays on VP-V and no longer switches pathway).
 			const std::string repoRoot = SettingsTestSupport::RepoRoot();
 			const std::string keyOverrides = P2AuditStripCr(
 				SettingsTestSupport::ReadFile(repoRoot + "src/VP-V/gui/VpvKeyOverrides.cpp"));
@@ -1998,15 +1999,30 @@ namespace P2TestAndSeamAuditFixTestsNs
 			Assert::IsTrue(applyFn.find("SyncRunningPathway(") != std::string::npos,
 				L"SEAM-28: ApplyNewLldvHeuristicChoice must forward live pathway changes via VpvCalls::SyncRunningPathway");
 
-			const std::string guiHostSrc = P2AuditStripCr(
-				SettingsTestSupport::ReadFile(repoRoot + "src/VP-V/gui/VpvGuiHost.cpp"));
-			Assert::IsTrue(guiHostSrc.find("VpvCalls::SyncRunningPathway(") != std::string::npos,
-				L"SEAM-28: VpvGuiHost sidecar fallback must also forward RunningPathway via VpvCalls::SyncRunningPathway");
-
 			const std::string statusMethodsSrc = P2AuditStripCr(
 				SettingsTestSupport::ReadFile(repoRoot + "src/VP-V/modules/control/diagnostics/StatusMethods.inl"));
 			Assert::IsTrue(statusMethodsSrc.find("Vpv::RunningPathway::HandleSyncModuleCommand(") != std::string::npos,
 				L"SEAM-28: StatusMethods.inl InvokeModuleCommand must delegate to Vpv::RunningPathway::HandleSyncModuleCommand");
+
+			// 5. Granted reload check (AUDIT-3-8-A §5): pathway change read from reloaded vpv.cfg reaches the renderer.
+			{
+				SettingsTestSupport::ScopedSplitConfigDir reloadDir(
+					"vp-seam28-reload",
+					"[general]\nrenderer: VP Renderer\n",
+					"[vpv]\npipeline_original_pathway: on\n");
+				Assert::IsTrue(Vpv::RunningPathway::LatchFromConfigurationFile(reloadDir.hostPath));
+				Assert::IsTrue(VpvCalls::SyncRunningPathway(&attachedRenderer, Vpv::RunningPathway::Original()));
+				Assert::IsTrue(Vpv::RunningPathway::Original(),
+					L"SEAM-28 reload: pathway=on in vpv.cfg reaches renderer as Original");
+				Assert::IsTrue(s_lastNotifiedHost == &bridgeHost && s_lastNotifiedOriginal);
+
+				reloadDir.WriteVpv("[vpv]\npipeline_original_pathway: off\n");
+				Assert::IsTrue(Vpv::RunningPathway::LatchFromConfigurationFile(reloadDir.hostPath));
+				Assert::IsTrue(VpvCalls::SyncRunningPathway(&attachedRenderer, Vpv::RunningPathway::Original()));
+				Assert::IsFalse(Vpv::RunningPathway::Original(),
+					L"SEAM-28 reload: pathway=off in reloaded vpv.cfg reaches renderer as VP-V");
+				Assert::IsTrue(s_lastNotifiedHost == &bridgeHost && !s_lastNotifiedOriginal);
+			}
 		}
 
 		// SEAM-29: (1) Non-DV full-range P010 / UYVY / R210 via VpvAnalysisFrameInput::sourceSampleRangeOverride = FULL

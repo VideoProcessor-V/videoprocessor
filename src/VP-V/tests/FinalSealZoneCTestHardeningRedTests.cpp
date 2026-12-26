@@ -141,12 +141,12 @@ namespace VpvFinalSealZoneCTestHardeningRedTests
 			const double nan = std::numeric_limits<double>::quiet_NaN();
 			const double inf = (std::numeric_limits<double>::infinity)();
 
-			// At <= 2160 lines or hostile height, Scale stays exactly 1.0.
+			// At <= 1080 lines or hostile height, Scale stays exactly 1.0; above 1080 lines, grows linearly up to kMaxScale (4.0) (A4).
 			Assert::AreEqual(1.0, TextureRestore::Scale(1080.0), 0.0);
-			Assert::AreEqual(1.0, TextureRestore::Scale(2160.0), 0.0);
+			Assert::AreEqual(2.0, TextureRestore::Scale(2160.0), 0.0);
 			Assert::AreEqual(1.0, TextureRestore::Scale(nan), 0.0);
-			// Above 2160 lines, finite Scale grows linearly up to kMaxScale (2.5); +Inf returns 1.0 safely.
-			Assert::IsTrue(TextureRestore::Scale(4320.0) > 1.0 && TextureRestore::Scale(4320.0) <= TextureRestore::kMaxScale);
+			// At 8K (4320 lines), Scale reaches 4.0 (kMaxScale); +Inf returns 1.0 safely.
+			Assert::AreEqual(4.0, TextureRestore::Scale(4320.0), 0.0);
 			Assert::AreEqual(TextureRestore::kMaxScale, TextureRestore::Scale(100000.0), 0.0);
 			Assert::AreEqual(1.0, TextureRestore::Scale(inf), 0.0);
 

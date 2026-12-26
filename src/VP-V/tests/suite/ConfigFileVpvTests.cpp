@@ -451,13 +451,13 @@ namespace VideoProcessorTest
             const char* onHost = "[queue.Normal]\nqueue_size: 4\n[queue.Other]\nqueue_size: 8\n";
             Assert::IsFalse(resolve(onHost, "[queue.Normal]\nlow_latency_path: on\n", "other").second.lowLatencyPath,
                 L"another name, unset: off (not Normal's on)");
-            // Stage C: Bill's untouched RendererProfileConfig::ResolveQueue resolves steady_reserve_frames when
-            // no canonical target_frames is inherited, and VP-V's ProfileQueueAdvice lets a variant's legacy
-            // steady_reserve_frames beat an inherited target_latency_ms from [queue.Normal].
+            // Stage C / F100 (AUDIT-3-8-A §5 granted): legacy steady_reserve_frames sets Bill targetFrames=1,
+            // while VP-V's inherited target_latency_ms (200 ms) remains active on non-low-latency variants.
             const char* legacyNoFrames = "[queue.Normal]\nqueue_size: 32\n[queue.Old]\nsteady_reserve_frames: 1\n";
             const auto legacyRes = resolve(legacyNoFrames, "[queue.Normal]\ntarget_latency_ms: 200\n", "old");
             Assert::AreEqual<size_t>(1, legacyRes.first.targetFrames, L"the variant's steady_reserve_frames");
-            Assert::IsFalse(legacyRes.second.hasTargetLatencyMs, L"the variant's steady_reserve_frames beats inherited target_latency_ms");
+            Assert::IsTrue(legacyRes.second.hasTargetLatencyMs, L"non-low-latency variant inherits target_latency_ms");
+            Assert::AreEqual(200, legacyRes.second.targetLatencyMs, L"inherited target_latency_ms is 200 ms");
         }
 
         TEST_METHOD(LowLatencyPathIsAQueueProperty)
@@ -1128,11 +1128,27 @@ namespace VideoProcessorTest
             auto qEx = Vpv::ProfileQueueAdvice::ResolveQueueExtras(config, "normal");
             Assert::IsTrue(qEx.hasTargetLatencyMs);
             Assert::AreEqual(120, qEx.targetLatencyMs);
-            // Its own target_frames switches the inherited time target off...
+            // F100 (AUDIT-3-8-A §5 granted): profile "low" inherits 120 ms; low_latency_path: on gives no delay.
             Assert::IsTrue(RendererProfileConfig::ResolveQueue(model, "low", resolved, error));
             qEx = Vpv::ProfileQueueAdvice::ResolveQueueExtras(config, "low");
-            Assert::IsFalse(qEx.hasTargetLatencyMs);
+            Assert::IsTrue(qEx.hasTargetLatencyMs);
+            Assert::AreEqual(120, qEx.targetLatencyMs);
             Assert::AreEqual<size_t>(1, resolved.targetFrames);
+            {
+                ScopedSidecarDir llDir;
+                llDir.WriteHost(
+                    "[general]\npersist_profile_selection: false\n"
+                    "[queue.normal]\nqueue_size: 32\ntarget_frames: 3\n"
+                    "[queue.low]\nwhen: ${source_rate} > 59\nqueue_size: 1\ntarget_frames: 1\n");
+                llDir.WriteVpv(
+                    "[queue.normal]\ntarget_latency_ms: 120\n"
+                    "[queue.low]\nlow_latency_path: on\n");
+                ConfigFile llCfg;
+                Assert::IsTrue(llCfg.Load(llDir.hostPath, ConfigFile::ReadPolicy::Fresh));
+                const auto llEx = Vpv::ProfileQueueAdvice::ResolveQueueExtras(llCfg, "low");
+                Assert::IsTrue(llEx.lowLatencyPath, L"low_latency_path: on enables low-latency path");
+                Assert::IsFalse(llEx.hasTargetLatencyMs, L"low_latency_path: on gives no delay");
+            }
             // ...a profile that says nothing about its target inherits it.
             Assert::IsTrue(RendererProfileConfig::ResolveQueue(model, "hdr", resolved, error));
             qEx = Vpv::ProfileQueueAdvice::ResolveQueueExtras(config, "hdr");
@@ -3754,8 +3770,8 @@ namespace VideoProcessorTest
 				Assert::AreEqual<size_t>(3, adv.activePictureLookaheadFrames,
 					std::wstring(L"L-2: invalid value must retain prior valid value (3) for " +
 						std::wstring(bad.begin(), bad.end())).c_str());
-				Assert::IsTrue(logCapture.Contains("active_picture_lookahead_frames"),
-					std::wstring(L"L-2: invalid value must visibly log key 'active_picture_lookahead_frames' for " +
+				Assert::IsTrue(logCapture.Contains("invalid active_picture_lookahead_frames="),
+					std::wstring(L"L-2: invalid value must visibly log 'invalid active_picture_lookahead_frames=' for " +
 						std::wstring(bad.begin(), bad.end())).c_str());
 				Assert::IsTrue(logCapture.Contains("'" + bad + "'"),
 					std::wstring(L"L-2: invalid log must name rejected literal for " +
@@ -3770,8 +3786,8 @@ namespace VideoProcessorTest
 				Assert::IsFalse(adv.hasActivePictureLookaheadFrames,
 					L"L-2: invalid value without prior baseline must stay automatic/unset");
 				Assert::AreEqual<size_t>(0, adv.activePictureLookaheadFrames);
-				Assert::IsTrue(logCapture.Contains("active_picture_lookahead_frames"),
-					L"L-2: invalid value without baseline must visibly log key 'active_picture_lookahead_frames'");
+				Assert::IsTrue(logCapture.Contains("invalid active_picture_lookahead_frames="),
+					L"L-2: invalid value without baseline must visibly log 'invalid active_picture_lookahead_frames='");
 				Assert::IsTrue(logCapture.Contains("'" + aboveMax + "'"),
 					L"L-2: invalid value without baseline must visibly log rejected literal");
 			}
@@ -3963,6 +3979,129 @@ namespace VideoProcessorTest
 					L"M1 negative control: valid vpv.cfg must apply low_latency_path=on");
 				Assert::IsTrue(adv.hasActivePictureLookaheadFrames && adv.activePictureLookaheadFrames == 3,
 					L"M1 negative control: valid vpv.cfg must override Bill's 1 with VP-V's 3");
+			}
+		}
+
+		// Must-Fix #9 / A7 (AUDIT-3-8-B §5 Rules 1-4):
+		//   1. Registered active host VideoProcessor.cfg extracts valid VP-V keys/sections in memory so Bill's
+		//      validator accepts the mixed file and LoadEffective restores all VP-V settings (both keys and a
+		//      whole profile section gated by a VP-V when: variable).
+		//   2. [shader.standard.*] param_* is accepted by Bill and is NEVER stripped from Bill's copy.
+		//   3. Negative control A: the exact same mixed text in an unregistered temp file is NOT extracted
+		//      (Bill's validator sees raw VP-V keys and rejects it).
+		//   4. Negative control B: an invalid VP-V value in a registered active host file is NEVER stripped
+		//      (Bill's validator reports it by name).
+		TEST_METHOD(A7MixedActiveHostConfigExtractsCleanlyWhileUnregisteredAndInvalidKeysStayRaw)
+		{
+			const std::string mixedValid =
+				"[general]\n"
+				"renderer: VP Renderer\n"
+				"[vprenderer.Main]\n"
+				"quality: high\n"
+				"dejudder_strength: 0.35\n"
+				"[vprenderer.Animation]\n"
+				"when: ${content} == animation\n"
+				"quality: high\n"
+				"dejudder_strength: 0.15\n"
+				"[shader.standard.Grain]\n"
+				"path: shaders\\dummy.glsl\n"
+				"param_intensity: 0.5\n";
+
+			const std::string mixedBadVpvValue =
+				"[general]\n"
+				"renderer: VP Renderer\n"
+				"[vprenderer.Main]\n"
+				"quality: high\n"
+				"dejudder_strength: not_a_number\n";
+
+			auto writeFile = [](const std::string& p, const std::string& body)
+			{
+				std::ofstream f(p, std::ios::binary | std::ios::trunc);
+				Assert::IsTrue(f.is_open(), L"write temp config");
+				f << body;
+			};
+
+			// 1. Registered active host VideoProcessor.cfg: extracts valid VP-V keys + whole VP-V when: section,
+			//    keeps [shader.standard.*] param_*, passes Bill's validator, and restores VP-V settings via LoadEffective.
+			{
+				const std::string dir = VpvTestSupport::UniqueTempPath("vpv_a7_active");
+				CreateDirectoryA(dir.c_str(), nullptr);
+				const std::string hostPath = dir + "\\VideoProcessor.cfg";
+				writeFile(hostPath, mixedValid);
+
+				VpvSidecarConfig::ScopedActiveHostConfigPath activeScope(hostPath);
+				ConfigFile cfg;
+				Assert::IsTrue(cfg.Load(hostPath, ConfigFile::ReadPolicy::Fresh), L"active host file loads");
+
+				std::string err;
+				Assert::IsTrue(MainConfigSchema::Validate(cfg, err),
+					std::wstring(L"A7 Rule 1-4: Bill validator must accept extracted active host file: " +
+						std::wstring(err.begin(), err.end())).c_str());
+
+				// Rule 3: [shader.standard.Grain] param_intensity must stay in Bill's ConfigFile.
+				std::string paramVal;
+				Assert::IsTrue(cfg.TryGetString("shader.standard.Grain", "param_intensity", paramVal) && paramVal == "0.5",
+					L"A7 Rule 3: param_* in [shader.standard.*] must NEVER be stripped");
+
+				// Rule 4: whole profile section with VP-V when: variable must be absent from Bill's ConfigFile.
+				Assert::IsFalse(cfg.HasSection("vprenderer.Animation"),
+					L"A7 Rule 4: profile section with VP-V when: variable must be moved out of Bill's copy");
+
+				// Effective load restores both the VP-V key and the moved VP-V when: section.
+				ConfigFile eff;
+				VpvSidecarConfig::LoadReport rep;
+				Assert::IsTrue(VpvSidecarConfig::LoadEffective(cfg, eff, &rep), L"LoadEffective succeeds");
+				std::string djVal;
+				Assert::IsTrue(eff.TryGetString("vprenderer.Main", "dejudder_strength", djVal) && djVal == "0.35",
+					L"A7: LoadEffective must restore extracted dejudder_strength");
+				std::string animWhen;
+				Assert::IsTrue(eff.HasSection("vprenderer.Animation") &&
+					eff.TryGetString("vprenderer.Animation", "when", animWhen) &&
+					animWhen.find("${content}") != std::string::npos,
+					L"A7 Rule 4: LoadEffective must restore moved [vprenderer.Animation] section");
+
+				DeleteFileA(hostPath.c_str());
+				RemoveDirectoryA(dir.c_str());
+			}
+
+			// 2. Negative control A (Rule 1): exact same mixed text in an unregistered temp file is NOT extracted.
+			{
+				const std::string rawPath = VpvTestSupport::UniqueTempPath("vpv_a7_unreg") + ".cfg";
+				writeFile(rawPath, mixedValid);
+
+				ConfigFile cfg;
+				Assert::IsTrue(cfg.Load(rawPath, ConfigFile::ReadPolicy::Fresh), L"unregistered file loads");
+				std::string djVal;
+				Assert::IsTrue(cfg.TryGetString("vprenderer.Main", "dejudder_strength", djVal) && djVal == "0.35",
+					L"A7 Rule 1 negative control: unregistered file must keep raw VP-V key");
+				std::string err;
+				Assert::IsFalse(MainConfigSchema::Validate(cfg, err),
+					L"A7 Rule 1 negative control: Bill validator must reject raw VP-V keys in unregistered file");
+
+				DeleteFileA(rawPath.c_str());
+			}
+
+			// 3. Negative control B (Rule 3): invalid VP-V value in a registered active host file is NEVER stripped.
+			{
+				const std::string dir = VpvTestSupport::UniqueTempPath("vpv_a7_badval");
+				CreateDirectoryA(dir.c_str(), nullptr);
+				const std::string hostPath = dir + "\\VideoProcessor.cfg";
+				writeFile(hostPath, mixedBadVpvValue);
+
+				VpvSidecarConfig::ScopedActiveHostConfigPath activeScope(hostPath);
+				ConfigFile cfg;
+				Assert::IsTrue(cfg.Load(hostPath, ConfigFile::ReadPolicy::Fresh), L"active host file with bad value loads");
+				std::string djVal;
+				Assert::IsTrue(cfg.TryGetString("vprenderer.Main", "dejudder_strength", djVal) && djVal == "not_a_number",
+					L"A7 Rule 3 negative control: invalid VP-V value must NEVER be stripped");
+				std::string err;
+				Assert::IsFalse(MainConfigSchema::Validate(cfg, err),
+					L"A7 Rule 3 negative control: invalid VP-V value must be reported by Bill validator");
+				Assert::IsTrue(err.find("dejudder_strength") != std::string::npos,
+					L"A7 Rule 3 negative control: validator error must name dejudder_strength");
+
+				DeleteFileA(hostPath.c_str());
+				RemoveDirectoryA(dir.c_str());
 			}
 		}
 	};

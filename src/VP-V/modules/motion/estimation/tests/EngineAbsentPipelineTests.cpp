@@ -314,7 +314,7 @@ namespace EngineAbsentPipelineTest
 			Assert::IsFalse(Entry(r, "motion engine").engaged, L"no hard absence: released");
 			Assert::IsFalse(Entry(r, "vector_engine").engaged, L"every want served: released");
 			Assert::AreEqual(std::string("Vector engine: on (forward) for output dither, grain map, deband hold, detail pulse, entrance segment, "
-				"source monitor, intent, texture restore, residual stabilise, temporal detail"), VectorDemand::StatusLine(r.decision));
+				"source monitor, intent, texture restore, residual stabilise, temporal detail, grain separation"), VectorDemand::StatusLine(r.decision));
 		}
 
 		TEST_METHOD(EngineOnNothingAbsentWithTheDejudderRunsItsEstimate)
@@ -341,7 +341,7 @@ namespace EngineAbsentPipelineTest
 			Assert::AreEqual(StatisticsBits(), r.decision.noPairs, L"the statistics consumers: no pairs");
 			Assert::AreEqual(StatisticsBits(), r.decision.unserved);
 			Assert::AreEqual(std::string("Vector engine: on (forward; matcher fallback, no optical-flow pairs) for output dither, grain map, "
-				"deband hold, detail pulse, entrance segment, texture restore, residual stabilise, temporal detail; source monitor, intent "
+				"deband hold, detail pulse, entrance segment, texture restore, residual stabilise, temporal detail, grain separation; source monitor, intent "
 				"without vectors (no optical-flow pairs (optical flow off or not running))"), VectorDemand::StatusLine(r.decision),
 				L"the fallback and the unserved consumers are named (Ctrl+I)");
 			Assert::AreEqual(0ull, static_cast<unsigned long long>(r.work.producerStarts), L"no producer with optical flow off");

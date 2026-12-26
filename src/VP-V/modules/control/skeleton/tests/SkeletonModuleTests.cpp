@@ -40,6 +40,7 @@
 #include <VP-V/modules/output/presentation/RenderAheadPolicy.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/source_analysis/VpFrameAnalysisHost.h>
+#include <VP-V/modules/motion/consumers/DejudderState.h>
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
 #include <VP-V/modules/motion/estimation/MotionAheadWalk.h>
@@ -2080,7 +2081,7 @@ namespace SkeletonModuleTestsNs
 				RE::Context c; c.host = rig.Host();
 				std::string reply;
 				Assert::IsTrue(rig.sk.OnCommand(c, "skeleton", "status", reply));
-				Assert::IsTrue(reply.find("vector cut veto off (frame-analysis store off") != std::string::npos);
+				Assert::IsTrue(reply.find("vector cut veto off (frame-analysis store idle (no active consumer demand)") != std::string::npos);
 			}
 		}
 
@@ -5587,7 +5588,7 @@ namespace SkeletonModuleTestsNs
 			Assert::IsNotNull(sk.OverloadStateOf(hostA));
 			Assert::IsNotNull(sk.OverloadStateOf(hostB));
 			Assert::AreNotEqual<const void*>(sk.OverloadArbiterOf(hostA), sk.OverloadArbiterOf(hostB), L"distinct per-host arbiters (K#9)");
-			sk.SetTdFullTier(hostA, 1);
+			sk.SetTdFullTier(hostA, 2);
 			sk.SetTdFullTier(hostB, 1);
 
 			RenderAhead::Presenter presenterA, presenterB, presenterUnconnected;
@@ -5741,7 +5742,7 @@ namespace SkeletonModuleTestsNs
 				}
 				else if (stA->step == VpSkeleton::OverloadStep::TdStepDown)
 				{
-					Assert::AreEqual(uint8_t(0), stA->tdTier, L"TdStepDown stepped hostA TD tier 1 -> 0");
+					Assert::AreEqual(uint8_t(1), stA->tdTier, L"F25: TdStepDown stepped hostA TD tier 2 -> 1 (lowest active tier)");
 					Assert::AreEqual(0, presenterA.gate.Level(), L"TdStepDown: extras still allowed while TD stepped down");
 					if (presenterUnconnected.gate.Level() > 0)
 						unconnectedDroppedBeforeExtrasStage = true;
@@ -8216,6 +8217,281 @@ namespace SkeletonModuleTestsNs
 			const std::string undeclared = VpSkeleton::KnownUndeclaredVramUsers();
 			Assert::IsTrue(undeclared.find("temporal detail") == std::string::npos);
 			Assert::IsTrue(undeclared.find("texture restore") != std::string::npos);
+		}
+
+		// F24 + F142: Real SkeletonModule host-path test proving:
+		//  - FillOff NEVER lists zero-copy views (kRebasedPlanes, kP13SourceRing),
+		//  - FillOff NEVER sheds inputs of active feature readers (kP10GrainSplit, kP13SourceRing, kP6EntranceAhead)
+		//    in AnalysisLane or SkeletonMemo,
+		//  - Same-input negative controls: host without an active external reader DOES shed kP10GrainSplit under FillOff
+		//    (while still never listing views), and clearing the active reader flips kP10GrainSplit/kP6EntranceAhead
+		//    back to sheddable,
+		//  - F142: live aheadActive keeps kP6EntranceAhead served on SkeletonMemo under FillOff (negative control:
+		//    aheadActive == false sheds it), and ShouldSkipExtraOnEntranceOnceFallback skips visibly only when
+		//    TD is active AND EntranceOnce fell back (not on identity or non-TD paths).
+		TEST_METHOD(F24_F142_FillOffProtectsViewsAndActiveReaderInputsAndSkipsExtraOnFallback)
+		{
+			uint64_t clockUs = 1000000ull;
+			TempCfg cfg(Lane("on"));
+			SkeletonModule sk(cfg.Loader(), [&clockUs]() { return clockUs; });
+			sk.SetWorkerThreadsForTesting(false);
+			ResyncExtension resync;
+			FakeRenderer rendActiveReader, rendReportOnly;
+			const void* hostA = &rendActiveReader;
+			const void* hostB = &rendReportOnly;
+			int readerOwnerTag = 0;
+
+			struct HostCleanup
+			{
+				SkeletonModule& sk;
+				const void* a;
+				const void* b;
+				~HostCleanup()
+				{
+					RE::LifecycleFacts f;
+					f.kind = RE::Lifecycle::GpuReleased;
+					if (a) { f.host = a; sk.OnLifecycle(f); }
+					if (b) { f.host = b; sk.OnLifecycle(f); }
+				}
+			} cleanup{ sk, hostA, hostB };
+
+			std::vector<uint16_t> lumaBuf(kW * kH, 512u);
+			auto deliverFrame = [&](const void* h, uint64_t seq)
+			{
+				SourceFrameView v;
+				v.seq = seq;
+				v.luma = lumaBuf.data();
+				v.width = kW;
+				v.height = kH;
+				v.strideSamples = kW;
+				v.msbShift = 6;
+				Tap::Deliver(h, v);
+			};
+			auto initHost = [&](const void* h)
+			{
+				RE::LifecycleFacts rf;
+				rf.host = h; rf.kind = RE::Lifecycle::SettingsApplied; rf.subject = "on";
+				resync.OnLifecycle(rf);
+				RE::LifecycleFacts gf;
+				gf.host = h; gf.kind = RE::Lifecycle::GpuCreated;
+				sk.OnLifecycle(gf);
+				RE::LifecycleFacts sf;
+				sf.host = h; sf.kind = RE::Lifecycle::SettingsApplied; sf.code = 0;
+				sk.OnLifecycle(sf);
+				RE::QueueFacts q;
+				q.host = h; q.kind = RE::QueueEvent::Flush; q.generation = 1; q.frames = 8; q.text = "start";
+				resync.OnQueue(q);
+				sk.OnQueue(q);
+			};
+
+			initHost(hostA);
+			initHost(hostB);
+			sk.SetTdFullTier(hostA, 2);
+			sk.SetTdFullTier(hostB, 1);
+
+			// Host A: register an active external feature reader consuming P10, P13, and P6.
+			// Host B: same-input negative control with NO external feature reader (only synthetic skeleton.report).
+			VpSkeleton::ConsumerDecl activeReader;
+			activeReader.id = 201;
+			activeReader.name = "td.and.entrance_once";
+			VpSkeleton::AddConsume(activeReader, VpSkeleton::kP10GrainSplit, 0);
+			VpSkeleton::AddConsume(activeReader, VpSkeleton::kP13SourceRing, 0);
+			VpSkeleton::AddConsume(activeReader, VpSkeleton::kP6EntranceAhead, 0);
+			sk.SetExternalDemand(hostA, &readerOwnerTag, { activeReader }, {});
+
+			RenderAhead::Presenter presA, presB;
+			for (int i = 0; i < 12; ++i)
+			{
+				const double t = 0.2 + i * 0.02;
+				presA.newFrameCost.Add(t, 38.0);
+				presA.extraCostOwn.Add(t, 7.0);
+				presA.estimateCost.Add(t, 2.0);
+				presB.newFrameCost.Add(t, 38.0);
+				presB.extraCostOwn.Add(t, 7.0);
+				presB.estimateCost.Add(t, 2.0);
+			}
+
+			auto stepHost = [&](const void* h, int64_t seq, uint64_t beginUs, uint64_t renderUs, RenderAhead::Presenter& pres)
+			{
+				RE::IngressContext ic;
+				ic.host = h; ic.seq = seq; ic.queueGeneration = 1; ic.stateKey = 0x1000; ic.formatKey = 7;
+				ic.frameCounter = seq; ic.timestamp = seq * 1000; ic.ticksPerSecond = 25000; ic.measuredRateHz = 25.0;
+				resync.OnIngress(ic);
+				if (seq == 1) deliverFrame(h, 1);
+				deliverFrame(h, uint64_t(seq) + 1u);
+
+				clockUs = beginUs;
+				RE::FrameContext ec;
+				ec.host = h; ec.phase = RE::FramePhase::Entrance; ec.seq = seq; ec.captureRateHz = 25.0;
+				resync.OnFrame(ec);
+				sk.OnFrame(ec);
+
+				RE::FrameContext bc;
+				bc.host = h; bc.phase = RE::FramePhase::Begin; bc.seq = seq;
+				resync.OnFrame(bc);
+				sk.OnFrame(bc);
+
+				clockUs = beginUs + renderUs;
+				RE::FrameContext ac;
+				ac.host = h; ac.phase = RE::FramePhase::AfterRender; ac.seq = seq;
+				sk.OnFrame(ac);
+
+				const double nowSec = static_cast<double>(clockUs) / 1e6;
+				pres.newFrameCost.Add(nowSec, static_cast<double>(renderUs) / 1000.0);
+				pres.extraCostOwn.Add(nowSec, 7.0);
+				pres.estimateCost.Add(nowSec, 2.0);
+
+				RenderAhead::PresenterGateFrame gf;
+				gf.sourcePeriod = 1.0 / 25.0;
+				gf.displayPeriod = 1.0 / 60.0;
+				gf.maxExtras = 2;
+				pres.UpdateGate(nowSec, gf);
+
+				RE::FrameContext apc;
+				apc.host = h; apc.seq = seq; apc.phase = RE::FramePhase::AfterPresent;
+				RE::PresentContext pc;
+				pc.kind = RE::AfterPresentKind::AfterLastExtra;
+				pc.rendered = true;
+				pc.submitted = true;
+				pc.presenter = &pres;
+				pc.now = nowSec;
+				sk.OnAfterPresent(apc, pc);
+			};
+
+			// Drive both hosts into OverloadStep::FillOff (25 Hz, 38 ms > 36 ms usable -> FillOff after 2 s = ~51 frames).
+			int64_t fillOffSeq = 0;
+			for (int64_t seq = 1; seq <= 80; ++seq)
+			{
+				const uint64_t beginUs = 1000000ull + uint64_t(seq) * 40000ull;
+				stepHost(hostA, seq, beginUs, 38000ull, presA);
+				stepHost(hostB, seq, beginUs, 38000ull, presB);
+				const VpSkeleton::OverloadState* stA = sk.OverloadStateOf(hostA);
+				const VpSkeleton::OverloadState* stB = sk.OverloadStateOf(hostB);
+				Assert::IsNotNull(stA);
+				Assert::IsNotNull(stB);
+				if (stA->step == VpSkeleton::OverloadStep::FillOff && stB->step == VpSkeleton::OverloadStep::FillOff)
+				{
+					fillOffSeq = seq;
+					break;
+				}
+			}
+			Assert::IsTrue(fillOffSeq > 0, L"Both hosts must reach OverloadStep::FillOff");
+
+			VpSkeleton::AnalysisLane* laneA = sk.LaneOf(hostA);
+			VpSkeleton::AnalysisLane* laneB = sk.LaneOf(hostB);
+			VpSkeleton::SkeletonMemo* memoA = sk.MemoOf(hostA);
+			VpSkeleton::SkeletonMemo* memoB = sk.MemoOf(hostB);
+			Assert::IsNotNull(laneA);
+			Assert::IsNotNull(laneB);
+			Assert::IsNotNull(memoA);
+			Assert::IsNotNull(memoB);
+			Assert::IsFalse(laneA->OptionalFillsAllowed(), L"Host A must be in FillOff");
+			Assert::IsFalse(laneB->OptionalFillsAllowed(), L"Host B must be in FillOff");
+
+			// Host A (active feature reader): views AND P10/P13/P6 are NEVER shed or listed in FillOff.
+			Assert::IsFalse(laneA->RegulatorDropped(VpSkeleton::kP10GrainSplit), L"F24: active reader P10 must stay served under FillOff");
+			Assert::IsFalse(laneA->RegulatorDropped(VpSkeleton::kP13SourceRing), L"F24: view/active reader P13 must stay served under FillOff");
+			Assert::IsFalse(laneA->RegulatorDropped(VpSkeleton::kP6EntranceAhead), L"F142: active reader P6 must stay served under FillOff");
+			Assert::IsFalse(laneA->RegulatorDropped(VpSkeleton::kRebasedPlanes), L"F24: view kRebasedPlanes must never be shed under FillOff");
+			Assert::IsTrue(memoA->IsProtectedFill(VpSkeleton::kP10GrainSplit));
+			Assert::IsTrue(memoA->IsProtectedFill(VpSkeleton::kP13SourceRing));
+			Assert::IsTrue(memoA->IsProtectedFill(VpSkeleton::kP6EntranceAhead));
+			Assert::IsTrue(memoA->IsProtectedFill(VpSkeleton::kRebasedPlanes));
+			const std::string noticeA = sk.OverloadFillNoticeOf(hostA);
+			Assert::IsTrue(noticeA.find("re-based") == std::string::npos, L"F24: FillOff must never list kRebasedPlanes view");
+			Assert::IsTrue(noticeA.find("source ring") == std::string::npos, L"F24: FillOff must never list kP13SourceRing view");
+			Assert::IsTrue(noticeA.find("grain split") == std::string::npos, L"F24: FillOff must not list active reader's P10");
+			Assert::IsTrue(noticeA.find("entrance") == std::string::npos, L"F142: FillOff must not list active reader's P6");
+
+			// Real SkeletonMemo::Acquire on Host A under FillOff: protected fills serve; unprotected P5 is shed.
+			auto makeCpuFill = [](uint8_t byteVal) {
+				VpSkeleton::OwnerFill f;
+				f.jobClass = VpSkeleton::JobClass::Fill;
+				f.fill = [byteVal](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+					out.bytes.assign(8u, byteVal);
+					return true;
+				};
+				return f;
+			};
+			memoA->ReplaceOwnerFill(VpSkeleton::kP6EntranceAhead, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP6EntranceAhead), makeCpuFill(0x66u));
+			memoA->ReplaceOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP10GrainSplit), makeCpuFill(0x10u));
+			memoA->ReplaceOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP13SourceRing), makeCpuFill(0x13u));
+			memoA->ReplaceOwnerFill(VpSkeleton::kRebasedPlanes, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kRebasedPlanes), makeCpuFill(0x38u));
+			memoA->ReplaceOwnerFill(VpSkeleton::kP5MonitorTiles, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP5MonitorTiles), makeCpuFill(0x55u));
+
+			const uint64_t sealedSeq = static_cast<uint64_t>(fillOffSeq);
+			Assert::IsTrue(memoA->Acquire(VpSkeleton::kP6EntranceAhead, sealedSeq, VpSkeleton::AcquireForm::Cpu).Ok(),
+				L"F142: memo must keep serving P6 under FillOff for active reader");
+			Assert::IsTrue(memoA->Acquire(VpSkeleton::kP10GrainSplit, sealedSeq, VpSkeleton::AcquireForm::Cpu).Ok(),
+				L"F24: memo must keep serving P10 under FillOff for active reader");
+			Assert::IsTrue(memoA->Acquire(VpSkeleton::kP13SourceRing, sealedSeq, VpSkeleton::AcquireForm::Cpu).Ok(),
+				L"F24: memo must keep serving P13 view under FillOff");
+			Assert::IsTrue(memoA->Acquire(VpSkeleton::kRebasedPlanes, sealedSeq, VpSkeleton::AcquireForm::Cpu).Ok(),
+				L"F24: memo must keep serving kRebasedPlanes view under FillOff");
+			const VpSkeleton::AcquireResult shedP5 = memoA->Acquire(VpSkeleton::kP5MonitorTiles, sealedSeq, VpSkeleton::AcquireForm::Cpu);
+			Assert::IsFalse(shedP5.Ok(), L"Negative control: unprotected optional fill P5 must still be shed under FillOff");
+			Assert::IsTrue(shedP5.cause == VpSkeleton::AcquireCause::RegulatorDropped);
+
+			// Host B (same-input negative control, no active external reader): P10 IS shed, while views are STILL never listed.
+			Assert::IsTrue(laneB->RegulatorDropped(VpSkeleton::kP10GrainSplit),
+				L"Negative control: P10 with no active external reader is shed by FillOff");
+			Assert::IsFalse(laneB->RegulatorDropped(VpSkeleton::kP13SourceRing), L"F24: view P13 never shed even without external reader");
+			Assert::IsFalse(laneB->RegulatorDropped(VpSkeleton::kRebasedPlanes), L"F24: view kRebasedPlanes never shed even without external reader");
+			const std::string noticeB = sk.OverloadFillNoticeOf(hostB);
+			Assert::IsTrue(noticeB.find("grain split") != std::string::npos, L"Negative control: FillOff names P10 when no active feature reads it");
+			Assert::IsTrue(noticeB.find("re-based") == std::string::npos, L"F24: FillOff never names kRebasedPlanes even without external reader");
+			Assert::IsTrue(noticeB.find("source ring") == std::string::npos, L"F24: FillOff never names kP13SourceRing even without external reader");
+
+			// Dynamic reconfigure on Host A: removing the active external reader makes P10/P6 eligible for FillOff again.
+			sk.ClearExternalDemand(hostA, &readerOwnerTag);
+			const int64_t nextSeq = fillOffSeq + 1;
+			stepHost(hostA, nextSeq, 1000000ull + uint64_t(nextSeq) * 40000ull, 38000ull, presA);
+			laneA = sk.LaneOf(hostA);
+			memoA = sk.MemoOf(hostA);
+			Assert::IsNotNull(laneA);
+			Assert::IsNotNull(memoA);
+			Assert::IsTrue(laneA->RegulatorDropped(VpSkeleton::kP10GrainSplit),
+				L"After clearing active external reader, P10 becomes sheddable under FillOff");
+			Assert::IsFalse(memoA->IsProtectedFill(VpSkeleton::kP10GrainSplit));
+			Assert::IsFalse(memoA->IsProtectedFill(VpSkeleton::kP6EntranceAhead));
+			Assert::IsTrue(memoA->IsProtectedFill(VpSkeleton::kP13SourceRing));
+			Assert::IsTrue(memoA->IsProtectedFill(VpSkeleton::kRebasedPlanes));
+			const VpSkeleton::AcquireResult p6AfterClear = memoA->Acquire(VpSkeleton::kP6EntranceAhead,
+				static_cast<uint64_t>(nextSeq), VpSkeleton::AcquireForm::Cpu);
+			Assert::IsFalse(p6AfterClear.Ok(), L"After clearing active reader, unprotected P6 is shed under FillOff");
+			Assert::IsTrue(p6AfterClear.cause == VpSkeleton::AcquireCause::RegulatorDropped);
+
+			// F142 part 2: SkeletonMemo aheadActive protection (live EntranceOnce P6 owner-fill contract) + negative control.
+			VpSkeleton::SkeletonMemo standaloneMemo;
+			std::atomic<bool> entranceOnceActive{ true };
+			VpSkeleton::OwnerFill p6AheadFill = makeCpuFill(0x77u);
+			p6AheadFill.aheadDepth = 1;
+			p6AheadFill.aheadBy = "entrance B-ahead";
+			p6AheadFill.aheadActive = [&entranceOnceActive](const void*) { return entranceOnceActive.load(std::memory_order_acquire); };
+			Assert::IsTrue(standaloneMemo.RegisterOwnerFill(VpSkeleton::kP6EntranceAhead, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP6EntranceAhead), p6AheadFill) == VpSkeleton::SkeletonMemo::Registration::Registered);
+			standaloneMemo.SetOptionalFillsAllowed(false);
+			Assert::IsTrue(standaloneMemo.Acquire(VpSkeleton::kP6EntranceAhead, 10u, VpSkeleton::AcquireForm::Cpu).Ok(),
+				L"F142: active aheadActive reader keeps P6 served under FillOff");
+			entranceOnceActive.store(false, std::memory_order_release);
+			const VpSkeleton::AcquireResult p6Inactive = standaloneMemo.Acquire(VpSkeleton::kP6EntranceAhead, 11u, VpSkeleton::AcquireForm::Cpu);
+			Assert::IsFalse(p6Inactive.Ok(), L"F142 negative control: inactive aheadActive sheds P6 under FillOff");
+			Assert::IsTrue(p6Inactive.cause == VpSkeleton::AcquireCause::RegulatorDropped);
+
+			// F142 part 3: DejudderExtrasPresent visible last-step extra-skip predicate + negative controls.
+			Assert::IsTrue(VpMotion::ShouldSkipExtraOnEntranceOnceFallback(true, false, true),
+				L"F142: TD active + EntranceOnce fallback -> skip extra visibly rather than showing raw non-TD in-between");
+			Assert::IsFalse(VpMotion::ShouldSkipExtraOnEntranceOnceFallback(true, true, false),
+				L"F142 negative control: processed planes ready -> present extra");
+			Assert::IsFalse(VpMotion::ShouldSkipExtraOnEntranceOnceFallback(true, false, false),
+				L"F142 negative control: identity pass (no fallback) -> present extra");
+			Assert::IsFalse(VpMotion::ShouldSkipExtraOnEntranceOnceFallback(false, false, true),
+				L"F142 negative control: TD inactive -> keep legacy non-TD extra fallback path");
 		}
 	};
 }

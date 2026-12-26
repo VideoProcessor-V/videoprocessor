@@ -829,10 +829,11 @@ vec4 hook() { return vec4(random); })";
 					*trustOut = 0.95;
 				return true;
 			};
+			// RP-19 (AUDIT-3-8-A §5 granted): confirmed scene cut restarts even when vectorVeto=true (vectorVetoed stays false).
 			const ::VpDetailRestore::SceneRestartAnswer vetoed =
 				::VpDetailRestore::SceneRestartOf(42, cutReader, false, true, highTrust, nullptr);
-			Assert::IsFalse(vetoed.restart);
-			Assert::IsTrue(vetoed.vectorVetoed);
+			Assert::IsTrue(vetoed.restart);
+			Assert::IsFalse(vetoed.vectorVetoed);
 
 			// Negative control: without vectorVeto, the same flash cut dumps temporal history (restart == true).
 			const ::VpDetailRestore::SceneRestartAnswer unvetoed =

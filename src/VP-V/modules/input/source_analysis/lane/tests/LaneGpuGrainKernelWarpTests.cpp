@@ -10,6 +10,7 @@
 #include <VP-V/core/ProductGraph.h>
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 
 #include <libplacebo/dispatch.h>
 
@@ -211,7 +212,8 @@ namespace VideoProcessorTest
 				for (uint32_t s = 0; s < kernel.Steps(dims); ++s)
 					Assert::IsTrue(kernel.Step(c, s), L"kernel step");
 
-				const int B = RegionEvidence::BlockSizeFor(h);
+				const double scale = GrainSplit::Gpu::LumaSplitScaleForHeight(h);
+				const int B = GrainSplit::Gpu::BlockFor(scale);
 				GrainSplit::Gpu::Options opt;
 				opt.storage = storage;
 				opt.seq = 5;
@@ -225,7 +227,7 @@ namespace VideoProcessorTest
 					opt.targets.blocks = viaCompute[1];
 				GrainSplit::Gpu::Splitter splitter;
 				ScopedGpuRelease<GrainSplit::Gpu::Splitter> splitterRelease(splitter, gpu);
-				Assert::IsTrue(splitter.Compute(gpu, dispatch, plane, 0, VpLaneProducts::GrainSplitKernel::CodeUnit(), double(B) / 16.0, B,
+				Assert::IsTrue(splitter.Compute(gpu, dispatch, plane, 0, VpLaneProducts::GrainSplitKernel::CodeUnit(), scale, B,
 					GrainSplit::Params(), opt), L"Splitter::Compute");
 
 				for (size_t t = 0; t < viaKernel.size(); ++t)

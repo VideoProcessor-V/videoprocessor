@@ -510,6 +510,7 @@ namespace
 	class TargetLutGpuFixture
 	{
 	public:
+		TargetLutGpuFixture() = default;
 		~TargetLutGpuFixture()
 		{
 			if (m_log)
@@ -1220,6 +1221,7 @@ namespace
 		}
 
 	private:
+		ExtendedRangeGpuProbe::ScopedLimitedRangeBtbWtw m_btbWtwGuard{ true };
 		pl_log m_log = nullptr;
 		pl_d3d11 m_d3d11 = nullptr;
 		pl_renderer m_renderer = nullptr;

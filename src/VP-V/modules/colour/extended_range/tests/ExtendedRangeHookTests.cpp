@@ -3433,5 +3433,44 @@ namespace VideoProcessorTest
 			// After emission acc is cleared, so another call immediately returns empty.
 			Assert::IsTrue(timer.DueReadout(200.0).empty(), L"F60: acc cleared after readout");
 		}
+
+		// Bucket B negative control (AUDIT-3-8-A §4): with the libplacebo limited-range BTB/WTW
+		// switch OFF (Original / library default), limited-range output clips BTB code 4 to 64 and
+		// WTW code 1019 to 940; with the switch ON (VP-V runtime), both 4 and 1019 pass through.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LimitedRangeSwitchOffClipsBtbTo64AndWtwTo940NegativeControl)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LimitedRangeSwitchOffClipsBtbTo64AndWtwTo940NegativeControl)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			const std::vector<int> inputCodes = { 4, 64, 500, 940, 1019 };
+			const ExtendedRangeGpuProbe::Planes planes = ExtendedRangeGpuProbe::Greys(inputCodes);
+
+			// Switch OFF: must clip BTB -> 64 and WTW -> 940 (or 960 on chroma).
+			ExtendedRangeGpuProbe::Case offCase;
+			offCase.sourcePrimaries = PL_COLOR_PRIM_BT_709;
+			offCase.outputPrimaries = PL_COLOR_PRIM_BT_709;
+			offCase.sourceTransfer = PL_COLOR_TRC_GAMMA22;
+			offCase.outputTransfer = PL_COLOR_TRC_GAMMA22;
+			offCase.on = true;
+			offCase.btbWtwSwitch = false;
+			const ExtendedRangeGpuProbe::Result offRes =
+				ExtendedRangeGpuProbe::Render(fixture.Gpu(), fixture.Renderer(), planes, offCase);
+			Assert::IsTrue(offRes.ok, L"switch-OFF probe render must succeed");
+			const std::vector<int> offCols = ExtendedRangeGpuProbe::Columns(offRes, static_cast<int>(inputCodes.size()), 1.0);
+			Assert::IsTrue(std::abs(offCols[0] - 64) <= 1, L"switch OFF must clip BTB code 4 to 64");
+			Assert::IsTrue(std::abs(offCols[4] - 940) <= 1, L"switch OFF must clip WTW code 1019 to 940");
+
+			// Positive control (switch ON): BTB code 4 and WTW code 1019 pass through unclipped.
+			ExtendedRangeGpuProbe::Case onCase = offCase;
+			onCase.btbWtwSwitch = true;
+			const ExtendedRangeGpuProbe::Result onRes =
+				ExtendedRangeGpuProbe::Render(fixture.Gpu(), fixture.Renderer(), planes, onCase);
+			Assert::IsTrue(onRes.ok, L"switch-ON probe render must succeed");
+			const std::vector<int> onCols = ExtendedRangeGpuProbe::Columns(onRes, static_cast<int>(inputCodes.size()), 1.0);
+			Assert::IsTrue(std::abs(onCols[0] - 4) <= 1, L"switch ON must preserve BTB code 4");
+			Assert::IsTrue(std::abs(onCols[4] - 1019) <= 1, L"switch ON must preserve WTW code 1019");
+		}
 	};
 }

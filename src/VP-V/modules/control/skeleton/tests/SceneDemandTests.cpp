@@ -860,19 +860,18 @@ namespace VideoProcessorTest
 				for (int64_t s = 1; s <= 4; ++s)
 					rig.Frame(s);
 				const std::string reply = rig.Command();
-				const size_t at = reply.find("vector cut veto off (frame-analysis store off");
+				const size_t at = reply.find("vector cut veto off (frame-analysis store idle (no active consumer demand)");
 				if (storeOn != 0)
 				{
 					Assert::IsTrue(at == std::string::npos, L"negative control: store on, no StoreOff text");
 					Assert::IsTrue(reply.find("vector cut veto on") != std::string::npos);
 					continue;
 				}
-				Assert::IsTrue(at != std::string::npos, L"precondition: StoreOff is shown");
+				Assert::IsTrue(at != std::string::npos, L"precondition: StoreOff idle wording is shown (A10)");
 				Assert::IsTrue(HasId(rig.Lines(RE::StatusKind::Fallbacks), "skeleton_scene_veto"), L"and engaged visibly");
 				const size_t end = reply.find(" vector pair(s) refused", at);   // the veto clause ends where the refusal count begins
 				const std::string text = reply.substr(at, end == std::string::npos ? std::string::npos : end - at);
-				Assert::IsTrue(text.find("frame_analysis_store=false") != std::string::npos, L"names the configuration");
-				Assert::IsTrue(text.find("no consumer demand") != std::string::npos, L"and that no consumer raised it");
+				Assert::IsTrue(text.find("no active consumer demand") != std::string::npos, L"names that no active consumer raised demand (A10)");
 			}
 		}
 	};

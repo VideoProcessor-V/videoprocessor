@@ -329,28 +329,22 @@ namespace Tests
 			}
 		}
 
-		// Audit 2026-10-24: L8 wins only when its known targets cover the display target at least
-		// as well as L2's: L8 at 100 nits (index 1) + L8 at preset 28 (no L10: unknown) and L2 at
-		// 100 / 600 / 1000 nits.
+		// F59 (AUDIT-3-8-A §5 granted): L8 always wins over L2 when any L8 trim is resolved (L8 at 800 and 600 nits,
+		// l8CoveredWorse == false); preset 28 remains unresolved without L10.
 		TEST_METHOD(L8YieldsToL2WhenL2CoversTheTargetBetter)
 		{
 			using namespace DvL8Trims;
 			VpvDolbyVisionMetadata dm = Dm({ L8(1, 2300), L8(28, 2200), L2(Pq(100.0), 2400), L2(Pq(600.0), 2100),
 				L2(Pq(1000.0), 2000) }, Pq(4000.0));
 			DvTrimSelection::Selection s = DvTrimSelection::Select(dm, 800.0);
-			Assert::IsTrue(s.level == DvTrimSelection::Level::L2 && s.l8CoveredWorse, L"800 nits: L2 brackets it, L8 does not");
-			Assert::IsTrue(s.lowerIndex == 3 && s.upperIndex == 4);
-			Assert::IsTrue(DvTrimSelection::StatusText(true, s).find("L2 targets cover the display better") != std::string::npos);
+			Assert::IsTrue(s.level == DvTrimSelection::Level::L8 && !s.l8CoveredWorse, L"F59: 800 nits stays on L8");
 			s = DvTrimSelection::Select(dm, 600.0);
-			Assert::IsTrue(s.level == DvTrimSelection::Level::L2, L"600 nits: an exact L2 target");
+			Assert::IsTrue(s.level == DvTrimSelection::Level::L8 && !s.l8CoveredWorse, L"F59: 600 nits stays on L8");
 			s = DvTrimSelection::Select(dm, 48.0);
-			Assert::IsTrue(s.level == DvTrimSelection::Level::L8 && !s.l8CoveredWorse, L"48 nits: both one-sided at 100 nits: L8");
+			Assert::IsTrue(s.level == DvTrimSelection::Level::L8 && !s.l8CoveredWorse, L"48 nits: L8");
 			s = DvTrimSelection::Select(dm, 100.0);
-			// PQ(100 nits) x 4095 is just below 2081: every target is at or above it for both levels,
-			// the nearest is 2081 for both - a tie, and ties go to L8.
 			Assert::IsTrue(DolbyVisionTrims::PqFromNits(100.0) * 4095.0 <= 2081.0);
-			Assert::IsTrue(s.level == DvTrimSelection::Level::L8, L"100 nits: equal coverage, L8");
-			// With the second L8 target known (L10 at 600 nits), L8 brackets 300 nits as L2 does: L8.
+			Assert::IsTrue(s.level == DvTrimSelection::Level::L8, L"100 nits: L8");
 			AddL10(dm, 28, Pq(600.0));
 			s = DvTrimSelection::Select(dm, 300.0);
 			Assert::IsTrue(s.level == DvTrimSelection::Level::L8);
@@ -575,7 +569,9 @@ namespace Tests
 				const auto above = DvTrimSelection::Select(dm, nitsAtPqCode(pq100 + eps));
 				const auto atHi = DvTrimSelection::Select(dm, nitsAtPqCode(pq600));
 				Assert::IsTrue(below.level == DvTrimSelection::Level::L8, L"at/below l8MaxPq uses L8");
-				Assert::IsTrue(above.level == DvTrimSelection::Level::L2, L"above l8MaxPq switches to bracketed L2");
+				// F59 (AUDIT-3-8-A §5 granted): L8 stays selected on both sides of 100 nits (no L8->L2 cliff);
+				// step stays below 2e-3 and 600 nits keeps the L8 value.
+				Assert::IsTrue(above.level == DvTrimSelection::Level::L8, L"F59: above l8MaxPq stays on L8");
 
 				// Same-input pre-fix negative control: raw L2 selection at pq100 + eps jumps by full |L8(100) - L2(100)| > 0.20!
 				DvTrimSelection::Selection rawL2;
@@ -585,10 +581,9 @@ namespace Tests
 					L"negative control: un-faded L8->L2 switch suffers >0.20 parameter step cliff");
 
 				Assert::IsTrue(maxParamStep(below.params, above.params) < 2e-3,
-					L"bracketed L2: L8->L2 crossover at switchPq=l8MaxPq must be C0-continuous across all scalar+vector trims");
-				// At hiL2 (600 nits), the L8-vs-L2 delta has faded completely to pure L2(600).
-				Assert::AreEqual(1.0 - 120.0 / 4096.0, atHi.params.base.slope, 1e-9, L"at hiL2 delta fades to exact L2 trim");
-				Assert::AreEqual(0.0, atHi.params.midContrast, 1e-9, L"at hiL2 L8 midContrast delta fades to 0");
+					L"no jump across 100 nits across all scalar+vector trims");
+				Assert::AreEqual(below.params.base.slope, atHi.params.base.slope, 1e-9, L"at 600 nits L8 value is kept");
+				Assert::AreEqual(below.params.midContrast, atHi.params.midContrast, 1e-9, L"at 600 nits L8 midContrast is kept");
 			}
 
 			// Case 1B: Unbracketed L2 (!l2HasLow: L2 has ONLY 600-nit trim > l8MaxPq 2081; L8 has resolved index 1 + unresolved index 28).
@@ -789,7 +784,8 @@ namespace Tests
 				const auto above = DvTrimSelection::Select(dm, nitsAtPqCode(pq100 + eps));
 				const auto atHi = DvTrimSelection::Select(dm, nitsAtPqCode(pq600));
 				Assert::AreEqual(0, above.l8Unresolved, L"precondition: all L8 trims resolved (l8Unresolved == 0)");
-				Assert::IsTrue(below.level == DvTrimSelection::Level::L8 && above.level == DvTrimSelection::Level::L2);
+				// F59 (AUDIT-3-8-A §5 granted): L8 stays selected on both sides of 100 nits; no jump; 600 nits keeps L8 value.
+				Assert::IsTrue(below.level == DvTrimSelection::Level::L8 && above.level == DvTrimSelection::Level::L8);
 
 				// Negative control: unfaded L2 selection jumps by >0.19 in slope and drops msWeight from 512 to -1 (2048 neutral).
 				DvTrimSelection::Selection rawL2;
@@ -800,8 +796,8 @@ namespace Tests
 				Assert::AreEqual(below.params.base.slope, above.params.base.slope, 1e-3);
 				Assert::AreEqual(below.params.midContrast, above.params.midContrast, 1e-3);
 				Assert::AreEqual(below.targetMaxNits, above.targetMaxNits, 0.2);
-				Assert::IsTrue(std::abs(below.msWeight - above.msWeight) <= 2, L"msWeight must fade C0-continuously from 512 toward 2048");
-				Assert::AreEqual(1.0 - 100.0 / 4096.0, atHi.params.base.slope, 1e-9);
+				Assert::IsTrue(std::abs(below.msWeight - above.msWeight) <= 2, L"msWeight stays continuous across 100 nits");
+				Assert::AreEqual(below.params.base.slope, atHi.params.base.slope, 1e-9);
 			}
 
 			// 2. Lower-tail crossover (s.displayPq < l8MinPq): L8 resolved at 300 & 1000 nits via L10 (so L8 brackets [300, 1000]),

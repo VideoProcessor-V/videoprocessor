@@ -387,9 +387,17 @@ namespace Tests
 				out << text;
 			};
 
-			// Part A: malformed sibling vpv.cfg at cold Start() fails closed (OriginalPathway == true, LedHoldoverMs == 0)
-			// while still loading and applying Bill's valid VideoProcessor.cfg.
+			// Part A: M1/F6 (AUDIT-3-8-A §5 granted): malformed sibling vpv.cfg at cold Start() stays on VP-V
+			// with VP-V defaults (OriginalPathway == false, LedHoldoverMs == FileLedHoldoverDefaultMs),
+			// emits a non-empty diagnostic log message, and still loads/applies Bill's valid VideoProcessor.cfg.
 			{
+				struct ScopedLogCapture
+				{
+					static std::string& Buf() { static std::string s; return s; }
+					static void Sink(const char* line) { if (line) { Buf() += line; Buf().push_back('\n'); } }
+					ScopedLogCapture() { Buf().clear(); DebugLog::SetExternalSink(&Sink); }
+					~ScopedLogCapture() { DebugLog::SetExternalSink(nullptr); }
+				} logCap;
 				VpvTestSupport::ScopedTempDir dir("vpfilehost-corrupt-start");
 				writeText(dir.path + "\\VideoProcessor.cfg", kFileHostBillConfig);
 				writeText(dir.path + "\\vpv.cfg", "[general\nfile_av_offset_ms: -120\nfile_led_holdover_ms: 1500\n");
@@ -404,10 +412,12 @@ namespace Tests
 				HostGuard hostGuard(host);
 				std::string error;
 				Assert::IsTrue(host.Start(error, false), FileHostWide(error).c_str());
-				Assert::IsTrue(host.OriginalPathway(), L"corrupt sibling vpv.cfg at Start must fail closed to Original pathway");
-				Assert::AreEqual(0u, host.LedHoldoverMs(), L"corrupt sibling vpv.cfg at Start must zero LED holdover");
+				Assert::IsFalse(host.OriginalPathway(), L"corrupt sibling vpv.cfg at Start stays on VP-V pathway");
+				Assert::AreEqual(MainConfigSchema::FileAvOffsetDefaultMs, host.AvOffsetMs(), L"corrupt sibling vpv.cfg keeps VP-V default AvOffsetMs");
+				Assert::AreEqual(static_cast<uint32_t>(MainConfigSchema::FileLedHoldoverDefaultMs), host.LedHoldoverMs(), L"corrupt sibling vpv.cfg keeps VP-V default LedHoldoverMs");
+				Assert::IsFalse(ScopedLogCapture::Buf().empty(), L"corrupt sibling vpv.cfg must emit a non-empty diagnostic message");
 				host.SetRenderer(&renderer);
-				Assert::AreEqual(1, renderer.applies, L"Bill's VideoProcessor.cfg must still apply when vpv.cfg fails closed");
+				Assert::AreEqual(1, renderer.applies, L"Bill's VideoProcessor.cfg must still apply when vpv.cfg is rejected");
 				Assert::AreEqual(std::string("everyday"), renderer.lastDisplay);
 			}
 

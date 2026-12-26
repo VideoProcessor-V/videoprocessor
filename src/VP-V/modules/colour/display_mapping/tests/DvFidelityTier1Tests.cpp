@@ -1883,9 +1883,9 @@ namespace Tests
 						Assert::IsTrue(postSel.level == DvTrimSelection::Level::L8);
 						const auto gpuPost = renderWithParams(postSel.params);
 
-						// Pre-T1 L2 fallback (when >100n L8 IDs were unknown -> L2 won!):
+						// Pre-T1 L2 fallback (AUDIT-3-8-A §5 granted: remove all L8 from the "before" fixture so L2 is truly chosen):
 						VpvDolbyVisionMetadata dmPreOnly1 = dmDual;
-						dmPreOnly1.trimCount = 5; // 4 L2 + ID 1 only
+						dmPreOnly1.trimCount = 4; // 4 L2 trims only (no L8)
 						const auto preL2Sel = DvTrimSelection::Select(dmPreOnly1, peak, gamutClass, nullptr, DvFidLegacy::On());
 						Assert::IsTrue(preL2Sel.level == DvTrimSelection::Level::L2);
 						const auto gpuPreL2 = renderWithParams(preL2Sel.params);

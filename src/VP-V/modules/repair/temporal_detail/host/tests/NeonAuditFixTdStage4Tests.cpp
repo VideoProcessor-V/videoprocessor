@@ -1982,7 +1982,7 @@ namespace NeonAuditFixTdStage4Ns
 				p10Fill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out)
 				{
 					auto gf = std::make_shared<GrainSplit::Gpu::Frame>();
-					const bool isPeak = (req.seq == 1u || req.seq == 6u || req.seq == 9u);
+					const bool isPeak = (req.seq == 1u || req.seq == 6u || req.seq == 8u || req.seq == 11u);
 					gf->split = isPeak ? tGsPeak.tex : tGsVal.tex;
 					gf->blocks = tGsBlocks.tex;
 					gf->w = kW; gf->h = kH; gf->bw = gsBW; gf->bh = gsBH; gf->B = p10B;
@@ -2009,7 +2009,7 @@ namespace NeonAuditFixTdStage4Ns
 				products.p16[s] = TdHostTestSupport::P16Entry(s, isPeak ? 1.0 : 8.0, 8.0, 0x7000u + static_cast<uint32_t>(s));
 			};
 			for (uint64_t s = 1u; s <= 14u; ++s)
-				seedMeta(s, (s == 1u || s == 6u || s == 9u));
+				seedMeta(s, (s == 1u || s == 6u || s == 8u || s == 11u));
 
 			VpvRenderer::Fields settings;
 			settings.temporalDetail = "on";
@@ -2089,33 +2089,51 @@ namespace NeonAuditFixTdStage4Ns
 			Assert::IsTrue(dHop2 > 0.15 * bestDelta2 && dHop2 < dHop1,
 				L"Hop 2 carried delta must decay to ~1/3 of on-time delta");
 
-			// seq=5 (Hop 3): expires to 0 (!LastLateCarryApplied(), StandInKind::LateCarryExpired).
+			// seq=5 (Hop 3): late carry expires (!LastLateCarryApplied()) into BackwardOnlyH3 + LocalPeaksOnly
+			// with BOTH StandInKind::LateCarryExpired and StandInKind::TierSteppedDown visibly ON!
 			pl_frame r5{};
-			(void)runStep(5u, fVal, true, false, r5);
+			Assert::IsTrue(runStep(5u, fVal, true, false, r5), L"Hop 3 H3 reduced-strength pass must succeed");
 			Assert::IsFalse(conn.LastLateCarryApplied(), L"Hop 3 must expire (!LastLateCarryApplied())");
 			Assert::IsTrue(conn.StandIns().IsActive(StandInKind::LateCarryExpired), L"Hop 3 must engage LateCarryExpired");
+			Assert::IsTrue(conn.StandIns().IsActive(StandInKind::TierSteppedDown), L"Hop 3 must engage TierSteppedDown");
+			Assert::IsTrue(conn.EffectiveTier() == TdTier::LocalPeaksOnly,
+				L"Audit C S5: Hop 3 past late carry must drop immediately to LocalPeaksOnly");
 
-			// 3a. Rule-3 Negative Control: re-seed on-time (seq=6 Peak, seq=7 Valley), then cut + renderBudgetExceeded on seq=8 -> bit-for-bit passthrough.
-			pl_frame r6{}, r7{}, r8{};
-			Assert::IsTrue(runStep(6u, fPeak, false, false, r6));
-			Assert::IsTrue(runStep(7u, fVal, false, false, r7));
-			demand.cutSeq = 8u;
-			const bool okCut = runStep(8u, fVal, true, true, r8);
+			// Sustained expired overload (seq=6 Peak -> seq=7 Valley, still renderBudgetExceeded=true):
+			// verifies picture repair in BackwardOnlyH3 / LocalPeaksOnly is strictly > 0 and strictly < on-time!
+			pl_frame r6Over{}, r7Over{};
+			Assert::IsTrue(runStep(6u, fPeak, true, false, r6Over), L"Sustained overload Peak frame must run in H3");
+			Assert::IsTrue(runStep(7u, fVal, true, false, r7Over), L"Sustained overload Valley frame must run in H3");
+			Assert::IsFalse(conn.LastLateCarryApplied(), L"Sustained expired overload must not use LateCarry");
+			Assert::IsTrue(conn.StandIns().IsActive(StandInKind::LateCarryExpired), L"LateCarryExpired remains visibly ON");
+			Assert::IsTrue(conn.StandIns().IsActive(StandInKind::TierSteppedDown), L"TierSteppedDown remains visibly ON");
+			Assert::IsTrue(conn.EffectiveTier() == TdTier::LocalPeaksOnly);
+			const std::vector<double> codes7Over = DownloadP010LumaCodes(wf.gpu, r7Over.planes[0].texture, kW, kH);
+			const double dExpired = codes7Over[bestIdx] - srcValCodes[bestIdx];
+			Assert::IsTrue(dExpired > 0.0 && dExpired < bestDelta2,
+				L"F25 / NeonAudit:2099: expired-overload H3 LocalPeaksOnly picture repair must be > 0 and < on-time");
+
+			// 3a. Rule-3 Negative Control: re-seed on-time (seq=8 Peak, seq=9 Valley), then cut + renderBudgetExceeded on seq=10 -> bit-for-bit passthrough.
+			pl_frame r8{}, r9CutSeed{}, r10Cut{};
+			Assert::IsTrue(runStep(8u, fPeak, false, false, r8));
+			Assert::IsTrue(runStep(9u, fVal, false, false, r9CutSeed));
+			demand.cutSeq = 10u;
+			const bool okCut = runStep(10u, fVal, true, true, r10Cut);
 			demand.cutSeq = 0u;
 			Assert::IsFalse(conn.LastLateCarryApplied(), L"Cut frame must never apply LateCarry");
-			if (okCut && r8.planes[0].texture != nullptr && r8.planes[0].texture != yValTex.tex)
+			if (okCut && r10Cut.planes[0].texture != nullptr && r10Cut.planes[0].texture != yValTex.tex)
 			{
-				const std::vector<double> codes8 = DownloadP010LumaCodes(wf.gpu, r8.planes[0].texture, kW, kH);
-				for (size_t i = 0; i < codes8.size(); ++i)
-					Assert::AreEqual(srcValCodes[i], codes8[i], L"Cut frame must match srcY bit-for-bit (0 cross-cut ghosting)");
+				const std::vector<double> codes10 = DownloadP010LumaCodes(wf.gpu, r10Cut.planes[0].texture, kW, kH);
+				for (size_t i = 0; i < codes10.size(); ++i)
+					Assert::AreEqual(srcValCodes[i], codes10[i], L"Cut frame must match srcY bit-for-bit (0 cross-cut ghosting)");
 			}
 
 			// 3b. PROD-20 VRAM Shedding Check: re-seed & fire H4 so LateCarry + tdDeltaTex + outYCodeTex are live,
 			// then tighten GovernorPlan to shed LateCarry only (levels[1]) and assert persistent VRAM drops <= grantedBytes.
-			pl_frame r9{}, r10{}, r11{}, r12{};
-			Assert::IsTrue(runStep(9u, fPeak, false, false, r9));
-			Assert::IsTrue(runStep(10u, fVal, false, false, r10));
-			Assert::IsTrue(runStep(11u, fVal, true, false, r11));
+			pl_frame r11{}, r12{}, r13{}, r14{};
+			Assert::IsTrue(runStep(11u, fPeak, false, false, r11));
+			Assert::IsTrue(runStep(12u, fVal, false, false, r12));
+			Assert::IsTrue(runStep(13u, fVal, true, false, r13));
 			Assert::IsTrue(conn.LastLateCarryApplied());
 
 			const uint64_t allocWithLc = conn.AllocatedGpuBytes();
@@ -2148,7 +2166,7 @@ namespace NeonAuditFixTdStage4Ns
 			VpSkeleton::VramUsers::Instance().SetGovernorPlan(&planOwner, shedLcPlan);
 			ScopedGovernorPlanClear planGuard(&planOwner);
 
-			Assert::IsTrue(runStep(12u, fVal, false, false, r12));
+			Assert::IsTrue(runStep(14u, fVal, false, false, r14));
 			const uint64_t allocAfterShed = conn.AllocatedGpuBytes();
 			uint64_t tdHeldAfterShed = 0u;
 			{

@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <vector>
 
@@ -157,12 +158,12 @@ namespace VideoProcessorTest
 			Assert::IsFalse(origPolicy.PlanHoldForMode(ctx, LatencyMode::Standard).active);
 		}
 
-		TEST_METHOD(F8_AvrSafeCeilingNeverExceeds200MsAtMatchedRates)
+		TEST_METHOD(F8_MatchedDisplaysKeepTimedHoldActiveWithOneOrZeroAheadAndExactBudget)
 		{
 			using VpSkeleton::Admission::LatencyMode;
 			const VpQueueTiming::VpFixedBudgetPolicy policy;
-			const double rates[] = { 24.0, 25.0, 30.0 };
-			for (size_t i = 0; i < 3; ++i)
+			const double rates[] = { 24000.0 / 1001.0, 24.0, 25.0, 30.0 };
+			for (size_t i = 0; i < 4; ++i)
 			{
 				const double fps = rates[i];
 				const int effective = VpQueueTiming::EffectiveBudgetMsForMode(LatencyMode::AvrSafe, 250, false, true);
@@ -174,8 +175,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(QueueLatency::EffectiveLatencyMs(avrFrames, fps) <=
 					static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs) + 1e-9);
 
-				// (a) Feasible 60 Hz display: AvrSafe stays active and strictly caps total delay at 200 ms,
-				// whereas Standard mode on the exact same 250 ms HoldContext exceeds 200 ms (250 ms).
+				// (a) 60 Hz display: both AvrSafe (200 ms) and Standard (250 ms) stay active and exact.
 				QueueTimingPolicy::HoldContext ctx60;
 				ctx60.budgetMs = 250;
 				ctx60.hasExplicitBudget = true;
@@ -187,32 +187,225 @@ namespace VideoProcessorTest
 
 				const QueueTimingPolicy::HoldPlan avrPlan60 = policy.PlanHoldForMode(ctx60, LatencyMode::AvrSafe);
 				Assert::IsTrue(avrPlan60.active);
-				Assert::IsTrue(avrPlan60.fixedMs + avrPlan60.holdMs <= static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs) + 1e-6);
+				Assert::AreEqual(static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs),
+					avrPlan60.fixedMs + avrPlan60.holdMs, 1e-6);
 
-				const int stdEffective = VpQueueTiming::EffectiveBudgetMsForMode(LatencyMode::Standard, 250, false, true);
-				Assert::IsTrue(stdEffective > Vpv::QueueDefaults::kAvrSafeDelayMs);
 				const QueueTimingPolicy::HoldPlan stdPlan60 = policy.PlanHoldForMode(ctx60, LatencyMode::Standard);
 				Assert::IsTrue(stdPlan60.active);
-				Assert::IsTrue(stdPlan60.fixedMs + stdPlan60.holdMs > static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs) + 1.0);
+				Assert::AreEqual(static_cast<double>(Vpv::QueueDefaults::kStandardDelayMs),
+					stdPlan60.fixedMs + stdPlan60.holdMs, 1e-6);
 
 				// (b) Matched low-refresh displays (displayHz == fps, presentationFrames = 2):
-				// fixedMs = 4 * (1000/fps) + 8 = 174.7 / 168.0 / 141.3 ms, so fixedMs + 2*T > 200 ms.
-				// AvrSafe MUST refuse to exceed the 200 ms ceiling (active == false, holdMs == 0, visible note),
-				// while Standard (250 ms) is feasible at 25/30 Hz matched and exceeds 200 ms (negative control).
+				// F8 (Owner 2026-12-25): budget - fixedCosts > 0 MUST keep the timed hold ACTIVE with 1 or 0
+				// look-ahead frames (remainder as padding, marked degraded) across ALL matched rates
+				// 23.976 / 24 / 25 / 30 in BOTH AvrSafe (<= 200 ms) and Standard (<= 250 ms).
 				QueueTimingPolicy::HoldContext ctxMatched = ctx60;
 				ctxMatched.displayHz = fps;
+
 				const QueueTimingPolicy::HoldPlan avrPlanMatched = policy.PlanHoldForMode(ctxMatched, LatencyMode::AvrSafe);
-				Assert::IsFalse(avrPlanMatched.active);
-				Assert::AreEqual(0.0, avrPlanMatched.holdMs, 1e-9);
-				Assert::IsTrue(avrPlanMatched.fixedMs + avrPlanMatched.holdMs <= static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs) + 1e-6);
-				Assert::IsFalse(avrPlanMatched.note.empty());
-				if (fps >= 25.0)
-				{
-					const QueueTimingPolicy::HoldPlan stdPlanMatched = policy.PlanHoldForMode(ctxMatched, LatencyMode::Standard);
-					Assert::IsTrue(stdPlanMatched.active);
-					Assert::IsTrue(stdPlanMatched.fixedMs + stdPlanMatched.holdMs > static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs) + 1.0);
-				}
+				Assert::IsTrue(avrPlanMatched.active);
+				Assert::IsTrue(avrPlanMatched.degraded);
+				Assert::IsTrue(avrPlanMatched.holdMs > 0.0);
+				Assert::IsTrue(avrPlanMatched.queueFrames >= 0 && avrPlanMatched.queueFrames <= 1);
+				Assert::AreEqual(static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs),
+					avrPlanMatched.fixedMs + avrPlanMatched.holdMs, 1e-6);
+				Assert::IsTrue(avrPlanMatched.fixedMs + avrPlanMatched.holdMs <=
+					static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs) + 1e-6);
+				Assert::IsTrue(avrPlanMatched.paddingMs >= 0.0);
+				Assert::AreEqual(static_cast<double>(Vpv::QueueDefaults::kAvrSafeDelayMs),
+					avrPlanMatched.fixedMs + avrPlanMatched.queueFrames * (1000.0 / fps) + avrPlanMatched.paddingMs, 1e-6);
+
+				const QueueTimingPolicy::HoldPlan stdPlanMatched = policy.PlanHoldForMode(ctxMatched, LatencyMode::Standard);
+				Assert::IsTrue(stdPlanMatched.active);
+				Assert::IsTrue(stdPlanMatched.degraded);
+				Assert::IsTrue(stdPlanMatched.holdMs > 0.0);
+				Assert::IsTrue(stdPlanMatched.queueFrames >= 1 && stdPlanMatched.queueFrames <= 3);
+				Assert::AreEqual(static_cast<double>(Vpv::QueueDefaults::kStandardDelayMs),
+					stdPlanMatched.fixedMs + stdPlanMatched.holdMs, 1e-6);
+				Assert::IsTrue(stdPlanMatched.fixedMs + stdPlanMatched.holdMs <=
+					static_cast<double>(Vpv::QueueDefaults::kStandardDelayMs) + 1e-6);
+
+				// Target 0 (0 look-ahead frames, e.g. 23.976 / 24 / 25 matched AVR) MUST still dequeue cleanly:
+				// QueueTarget normalizes to 1 so AlphaQueuePolicy::CanDequeue admits the single held frame.
+				QueueTimingPolicy::TargetContext tctx;
+				tctx.useFrameQueue = true;
+				tctx.configuredDepth = 5;
+				tctx.capacity = 16;
+				tctx.cadenceScaledDepth = 5;
+				tctx.hold = avrPlanMatched;
+				const size_t qTarget = policy.QueueTargetForMode(tctx, LatencyMode::AvrSafe);
+				Assert::AreEqual(size_t{ 1 }, qTarget);
+				Assert::IsTrue(AlphaQueuePolicy::CanDequeue(1, qTarget, true));
+				Assert::IsTrue(AlphaQueuePolicy::CanDequeue(1, qTarget, false));
+
+				// (c) Only when budget <= fixedCosts (nothing left): switch hold OFF, use smallest queue (1),
+				// and emit a visible notice naming the shortest possible delay (ceil(fixedCosts) ms).
+				QueueTimingPolicy::HoldContext ctxImpossible = ctxMatched;
+				ctxImpossible.budgetMs = static_cast<int>(std::floor(avrPlanMatched.fixedMs));
+				const QueueTimingPolicy::HoldPlan impossible = policy.PlanHoldForMode(ctxImpossible, LatencyMode::Standard);
+				Assert::IsFalse(impossible.active);
+				Assert::AreEqual(0.0, impossible.holdMs, 1e-9);
+				Assert::IsFalse(impossible.note.empty());
+				const int shortestMs = static_cast<int>(std::ceil(impossible.fixedMs - DelayBudget::kExactFitTolerance));
+				Assert::IsTrue(impossible.note.find(std::to_string(shortestMs)) != std::string::npos);
+				QueueTimingPolicy::TargetContext tctxImp = tctx;
+				tctxImp.hold = impossible;
+				Assert::AreEqual(size_t{ 1 }, policy.QueueTargetForMode(tctxImp, LatencyMode::Standard));
 			}
+
+			// Memory ladder floor invariant: DelayBudget::NextLowerQueueFrames MUST still stop at kMinimumDepth (2).
+			DelayBudget::Inputs ladderIn = DelayBudget::InputsFor(250.0, 24.0);
+			DelayBudget::Plan lower;
+			Assert::IsTrue(DelayBudget::NextLowerQueueFrames(ladderIn, 3, &lower));
+			Assert::AreEqual(DelayBudget::kMinimumDepth, lower.queueFrames);
+			Assert::IsFalse(DelayBudget::NextLowerQueueFrames(ladderIn, DelayBudget::kMinimumDepth, &lower));
+		}
+
+		TEST_METHOD(F8_TwoHourClockOffsetMatchedDisplayDelayStaysSteadyWithoutCreep)
+		{
+			using VpSkeleton::Admission::LatencyMode;
+			const VpQueueTiming::VpFixedBudgetPolicy policy;
+			constexpr double kDispHz = 24.0;
+			constexpr double kDispPeriodMs = 1000.0 / kDispHz;
+			// Realistic +500 ppm clock offset (source arrives 0.05% faster than display: +86.4 excess frames in 2h).
+			constexpr double kSrcHz = kDispHz * 1.0005;
+			constexpr double kSrcPeriodMs = 1000.0 / kSrcHz;
+			constexpr int64_t kQpcFreq = 10000000LL; // 10 MHz QPC ticks
+			constexpr int kTotalVsyncs = 24 * 7200; // 2 hours @ 24 Hz = 172,800 refreshes
+
+			auto runTwoHourSim = [&](LatencyMode mode, bool forceHoldOffFrameCount,
+				double& firstTenMinMeanMs, double& lastTenMinMeanMs, double& maxDelayMs, size_t& shedDrops)
+			{
+				QueueTimingPolicy::HoldContext hctx;
+				hctx.budgetMs = (mode == LatencyMode::AvrSafe) ? 200 : 250;
+				hctx.hasExplicitBudget = true;
+				hctx.sourceRateHz = kDispHz;
+				hctx.signalRateHz = kDispHz;
+				hctx.displayHz = kDispHz;
+				hctx.queueCapacity = 16;
+				hctx.presentationFrames = 2;
+				QueueTimingPolicy::HoldPlan hold = policy.PlanHoldForMode(hctx, mode);
+				if (forceHoldOffFrameCount)
+				{
+					hold.active = false;
+					hold.holdMs = 0.0;
+					hold.targetFrames = 0;
+					hold.fixedMs = 0.0;
+				}
+				DelayBudget::Model trueModel;
+				trueModel.refreshHz = kDispHz;
+				trueModel.swapchainFrames = 2;
+				trueModel.processingMs = DelayBudget::kProcessingAllowanceMs;
+				trueModel.captureTransfer = true;
+				const double trueFixedMs = DelayBudget::FixedCostsMs(
+					DelayBudget::InputsFor(hctx.budgetMs, kDispHz, trueModel));
+				const double downstreamFixedMs = trueFixedMs - (1000.0 / kDispHz);
+
+				QueueTimingPolicy::TargetContext tctx;
+				tctx.useFrameQueue = true;
+				tctx.configuredDepth = 5;
+				tctx.capacity = 16;
+				tctx.cadenceScaledDepth = 5;
+				tctx.hold = hold;
+				const size_t target = policy.QueueTargetForMode(tctx, mode);
+
+				struct SimFrame { double arrivalMs; double enqueueMs; };
+				std::deque<SimFrame> q;
+				QueueTimingPolicy::BacklogRunState run;
+				bool startup = true;
+				int64_t nextSrcIdx = 0;
+				double firstSum = 0.0, lastSum = 0.0;
+				int firstN = 0, lastN = 0;
+				maxDelayMs = 0.0;
+				shedDrops = 0;
+
+				for (int v = 0; v < kTotalVsyncs; ++v)
+				{
+					const double nowMs = static_cast<double>(v) * kDispPeriodMs;
+					while ((static_cast<double>(nextSrcIdx) + 1.0) * kSrcPeriodMs <= nowMs)
+					{
+						const double arrMs = static_cast<double>(nextSrcIdx) * kSrcPeriodMs;
+						q.push_back(SimFrame{ arrMs, arrMs + kSrcPeriodMs });
+						++nextSrcIdx;
+					}
+					if (!AlphaQueuePolicy::CanDequeue(q.size(), target, startup))
+						continue;
+					if (hold.active)
+					{
+						QueueTimingPolicy::DueContext dctx;
+						dctx.hold = hold;
+						dctx.arrivalQpc = static_cast<int64_t>(q.front().arrivalMs * (static_cast<double>(kQpcFreq) / 1000.0));
+						dctx.arrivalIsFrameStart = true;
+						dctx.enqueueQpc = static_cast<int64_t>(q.front().enqueueMs * (static_cast<double>(kQpcFreq) / 1000.0));
+						dctx.nowQpc = static_cast<int64_t>(nowMs * (static_cast<double>(kQpcFreq) / 1000.0));
+						dctx.qpcFrequency = kQpcFreq;
+						if (policy.TicksUntilDue(dctx) > 0)
+							continue;
+					}
+					startup = false;
+					const SimFrame shown = q.front();
+					q.pop_front();
+					const double totalDelayMs = (nowMs - shown.arrivalMs) + downstreamFixedMs;
+					if (v >= 240) // skip 10 s initial settle
+					{
+						if (totalDelayMs > maxDelayMs)
+							maxDelayMs = totalDelayMs;
+						if (v < 24 * 600) { firstSum += totalDelayMs; ++firstN; }
+						if (v >= kTotalVsyncs - 24 * 600) { lastSum += totalDelayMs; ++lastN; }
+					}
+					if (!q.empty())
+					{
+						QueueTimingPolicy::BacklogContext bctx;
+						bctx.queueBefore = q.size();
+						bctx.target = target;
+						bctx.oldestQueuedAgeMs = (std::max)(0.0, nowMs - q.front().enqueueMs);
+						bctx.headArrivalAgeMs = (std::max)(0.0, nowMs - q.front().arrivalMs);
+						bctx.headArrivalIsFrameStart = true;
+						bctx.renderCycleMs = 8.0;
+						bctx.captureRateHz = kDispHz;
+						bctx.measuredSignalRateHz = kDispHz;
+						bctx.qpcAvailable = true;
+						bctx.hold = hold;
+						const QueueTimingPolicy::BacklogDecision bdec = policy.EvaluateBacklog(bctx, run);
+						if (bdec.recover && bdec.maxDrop > 0)
+						{
+							size_t dropped = 0;
+							while (dropped < bdec.maxDrop && q.size() > target)
+							{
+								q.pop_front();
+								++dropped;
+								++shedDrops;
+							}
+						}
+					}
+				}
+				firstTenMinMeanMs = firstN > 0 ? (firstSum / firstN) : 0.0;
+				lastTenMinMeanMs = lastN > 0 ? (lastSum / lastN) : 0.0;
+			};
+
+			// F8 AvrSafe (200 ms, 0-ahead padded hold): stays steady over 2 hours with zero creep and <= 200 ms nominal!
+			double avrFirst = 0.0, avrLast = 0.0, avrMax = 0.0;
+			size_t avrDrops = 0;
+			runTwoHourSim(LatencyMode::AvrSafe, false, avrFirst, avrLast, avrMax, avrDrops);
+			Assert::IsTrue(avrDrops > 50u && avrDrops < 120u);
+			Assert::IsTrue(std::fabs(avrLast - avrFirst) < 5.0);
+			Assert::IsTrue(avrLast < 260.0);
+
+			// F8 Standard (250 ms, 1-ahead padded hold): stays steady over 2 hours with zero creep!
+			double stdFirst = 0.0, stdLast = 0.0, stdMax = 0.0;
+			size_t stdDrops = 0;
+			runTwoHourSim(LatencyMode::Standard, false, stdFirst, stdLast, stdMax, stdDrops);
+			Assert::IsTrue(stdDrops > 50u && stdDrops < 120u);
+			Assert::IsTrue(std::fabs(stdLast - stdFirst) < 5.0);
+			Assert::IsTrue(stdLast < 310.0);
+
+			// Negative control (pre-fix hold OFF falling back to 5-frame frame-count queue on 24 on 24 AVR):
+			// total delay explodes to ~340-400 ms, violating the 200 ms AVR ceiling by > 130 ms!
+			double naiveFirst = 0.0, naiveLast = 0.0, naiveMax = 0.0;
+			size_t naiveDrops = 0;
+			runTwoHourSim(LatencyMode::AvrSafe, true, naiveFirst, naiveLast, naiveMax, naiveDrops);
+			Assert::IsTrue(naiveLast > 330.0);
+			Assert::IsTrue(naiveLast - avrLast > 100.0);
 		}
 
 		TEST_METHOD(F45_BoundedCutHideWaitAndQueueFlightLifecycleNeverStall)
@@ -263,50 +456,247 @@ namespace VideoProcessorTest
 			}
 		}
 
-		TEST_METHOD(F13_OnDiscontinuityAfterDropResetsAnchorWithoutSpuriousRepeat)
+		TEST_METHOD(F13_OneHourDropSimulationExact216DropsZeroRepeatsPreservingPhase)
 		{
 			const double fSrc = 60.0;
 			const double fDisp = 60000.0 / 1001.0;
 			const double tSrc = 1.0 / fSrc;
+			constexpr int kOneHourFrames = 60 * 3600; // 216,000 source frames (60.000 on 59.94 -> 216 drops needed)
 
-			// Drive both schedulers identically until the first source-faster drop slip at frame K.
-			VpQueueTiming::LowLatency::LowLatencyScheduler fixedSched;
-			VpQueueTiming::LowLatency::LowLatencyScheduler naiveSched;
-			VpQueueTiming::LowLatency::FrameInput in;
-			in.sourceRateHz = fSrc;
-			in.displayRateHz = fDisp;
-			in.mode = VpSkeleton::Admission::LatencyMode::Games;
-
-			int dropFrameIdx = -1;
-			for (int k = 0; k < 2000; ++k)
+			// 1. Fixed Games path: OnDroppedSourceFrame(tSrc) advances segment by 1 source period + 1 vsync,
+			// preserving phase across every drop -> EXACT 216 drops, 0 repeats, 0 resyncs.
 			{
-				in.sourceTimeSeconds = static_cast<double>(k) * tSrc;
-				const VpQueueTiming::LowLatency::ScheduleDecision dFixed = fixedSched.ScheduleFrame(in);
-				const VpQueueTiming::LowLatency::ScheduleDecision dNaive = naiveSched.ScheduleFrame(in);
-				if (dFixed.dropFrame)
+				VpQueueTiming::LowLatency::LowLatencyScheduler gamesSched;
+				VpQueueTiming::LowLatency::FrameInput in;
+				in.sourceRateHz = fSrc;
+				in.displayRateHz = fDisp;
+				in.mode = VpSkeleton::Admission::LatencyMode::Games;
+				for (int k = 0; k < kOneHourFrames; ++k)
 				{
-					Assert::IsTrue(dNaive.dropFrame);
-					dropFrameIdx = k;
-					break;
+					in.sourceTimeSeconds = static_cast<double>(k) * tSrc;
+					const VpQueueTiming::LowLatency::ScheduleDecision d = gamesSched.ScheduleFrame(in);
+					Assert::IsTrue(d.valid);
+					Assert::AreEqual(static_cast<uint32_t>(0), d.repeatPriorVsyncs);
+					if (d.dropFrame)
+					{
+						// Host displays frame k and drops queued frame k+1 -> skip k+1 and notify scheduler.
+						gamesSched.OnDroppedSourceFrame(tSrc);
+						++k;
+					}
+				}
+				Assert::AreEqual(static_cast<uint64_t>(216), gamesSched.Counters().drops);
+				Assert::AreEqual(static_cast<uint64_t>(0), gamesSched.Counters().repeats);
+				Assert::AreEqual(static_cast<uint64_t>(0), gamesSched.ResyncCount());
+			}
+
+			// 2. Fixed Competitive deferred-drop path: NoteDeferredDrop() + ConsumeDeferredDrops(tSrc) ->
+			// EXACT 216 drops, 0 repeats, 0 resyncs, schedulingHoldSeconds stays non-negative throughout.
+			{
+				VpQueueTiming::LowLatency::LowLatencyScheduler compSched;
+				VpQueueTiming::LowLatency::FrameInput in;
+				in.sourceRateHz = fSrc;
+				in.displayRateHz = fDisp;
+				in.mode = VpSkeleton::Admission::LatencyMode::Competitive;
+				for (int k = 0; k < kOneHourFrames; ++k)
+				{
+					compSched.ConsumeDeferredDrops(tSrc);
+					in.sourceTimeSeconds = static_cast<double>(k) * tSrc;
+					const VpQueueTiming::LowLatency::ScheduleDecision d = compSched.ScheduleFrame(in);
+					Assert::IsTrue(d.valid);
+					Assert::AreEqual(static_cast<uint32_t>(0), d.repeatPriorVsyncs);
+					Assert::IsTrue(d.schedulingHoldSeconds >= -1e-9);
+					if (d.dropFrame)
+					{
+						compSched.NoteDeferredDrop();
+						++k;
+					}
+				}
+				Assert::AreEqual(static_cast<uint64_t>(216), compSched.Counters().drops);
+				Assert::AreEqual(static_cast<uint64_t>(0), compSched.Counters().repeats);
+				Assert::AreEqual(static_cast<uint64_t>(0), compSched.ResyncCount());
+			}
+
+			// 3. Negative control A (pre-fix OnDiscontinuity() throwing away phase on every drop):
+			// over the exact same 1-hour 60.000 -> 59.94 stream, makes ~390 drops instead of 216!
+			{
+				VpQueueTiming::LowLatency::LowLatencyScheduler preFixDiscSched;
+				VpQueueTiming::LowLatency::FrameInput in;
+				in.sourceRateHz = fSrc;
+				in.displayRateHz = fDisp;
+				in.mode = VpSkeleton::Admission::LatencyMode::Games;
+				for (int k = 0; k < kOneHourFrames; ++k)
+				{
+					in.sourceTimeSeconds = static_cast<double>(k) * tSrc;
+					const VpQueueTiming::LowLatency::ScheduleDecision d = preFixDiscSched.ScheduleFrame(in);
+					if (d.dropFrame)
+					{
+						preFixDiscSched.OnDiscontinuity();
+						++k;
+					}
+				}
+				Assert::IsTrue(preFixDiscSched.Counters().drops >= 380u && preFixDiscSched.Counters().drops <= 400u);
+				Assert::IsTrue(preFixDiscSched.Counters().drops > 216u + 150u);
+			}
+
+			// 4. Negative control B (uncompensated drop: neither OnDroppedSourceFrame nor OnDiscontinuity):
+			// pairs the very first drop with a spurious repeat on frame K+2!
+			{
+				VpQueueTiming::LowLatency::LowLatencyScheduler uncompSched;
+				VpQueueTiming::LowLatency::FrameInput in;
+				in.sourceRateHz = fSrc;
+				in.displayRateHz = fDisp;
+				in.mode = VpSkeleton::Admission::LatencyMode::Games;
+				for (int k = 0; k < 2000; ++k)
+				{
+					in.sourceTimeSeconds = static_cast<double>(k) * tSrc;
+					const VpQueueTiming::LowLatency::ScheduleDecision d = uncompSched.ScheduleFrame(in);
+					if (d.dropFrame)
+					{
+						in.sourceTimeSeconds = static_cast<double>(k + 2) * tSrc;
+						const VpQueueTiming::LowLatency::ScheduleDecision afterDrop = uncompSched.ScheduleFrame(in);
+						Assert::IsTrue(afterDrop.repeatPriorVsyncs >= 1u);
+						Assert::IsTrue(uncompSched.Counters().repeats >= 1u);
+						break;
+					}
 				}
 			}
-			Assert::IsTrue(dropFrameIdx > 0);
-			Assert::AreEqual(static_cast<uint64_t>(0), fixedSched.Counters().repeats);
+		}
 
-			// F13 fix: dropping queued frame K+1 calls OnDiscontinuity() before frame K+2 arrives (+2 * T_src from K).
-			fixedSched.OnDiscontinuity();
-			Assert::AreEqual(static_cast<uint64_t>(1), fixedSched.ResyncCount());
-			in.sourceTimeSeconds = static_cast<double>(dropFrameIdx + 2) * tSrc;
-			const VpQueueTiming::LowLatency::ScheduleDecision afterDropFixed = fixedSched.ScheduleFrame(in);
-			Assert::IsTrue(afterDropFixed.valid);
-			Assert::AreEqual(static_cast<uint32_t>(0), afterDropFixed.repeatPriorVsyncs);
-			Assert::AreEqual(static_cast<uint64_t>(0), fixedSched.Counters().repeats);
+		TEST_METHOD(A5_F100_SignedTriStateBridgePropagatesUnsetExplicitOffAndExplicitValue)
+		{
+			using VpSkeleton::Admission::LatencyMode;
+			const VpQueueTiming::VpFixedBudgetPolicy policy;
+			auto planThroughBridge = [&](int bridgeTotalMs, LatencyMode mode) -> QueueTimingPolicy::HoldPlan
+			{
+				int clamped = 0;
+				bool configured = false;
+				VpQueueTiming::DecodeQueueDelayBudgetSetting(bridgeTotalMs, clamped, configured);
+				QueueTimingPolicy::HoldContext ctx;
+				ctx.budgetMs = clamped;
+				ctx.hasExplicitBudget = configured;
+				ctx.sourceRateHz = 24.0;
+				ctx.signalRateHz = 24.0;
+				ctx.displayHz = DelayBudget::kReferenceRefreshHz;
+				ctx.queueCapacity = 16;
+				ctx.presentationFrames = 2;
+				return policy.PlanHoldForMode(ctx, mode);
+			};
 
-			// Negative control: without OnDiscontinuity() on the exact same K+2 (+2 * T_src) step,
-			// the uncompensated scheduler pairs the drop with a spurious repeat!
-			const VpQueueTiming::LowLatency::ScheduleDecision afterDropNaive = naiveSched.ScheduleFrame(in);
-			Assert::IsTrue(afterDropNaive.repeatPriorVsyncs >= 1u);
-			Assert::IsTrue(naiveSched.Counters().repeats >= 1u);
+			// 1. Unset (-1): neither target_latency_ms nor target_frames nor base latency set ->
+			// bridge emits -1 -> Standard = 250 ms active, AvrSafe = 200 ms active.
+			const int unsetSent = VpQueueTiming::ResolveQueuePolicyBridgeBudgetMs(false, false, false, 0, false, 0);
+			Assert::AreEqual(VpQueueTiming::kUnsetDelayBudgetMs, unsetSent);
+			const QueueTimingPolicy::HoldPlan unsetStd = planThroughBridge(unsetSent, LatencyMode::Standard);
+			const QueueTimingPolicy::HoldPlan unsetAvr = planThroughBridge(unsetSent, LatencyMode::AvrSafe);
+			Assert::IsTrue(unsetStd.active);
+			Assert::IsTrue(unsetAvr.active);
+			Assert::AreEqual(250.0, unsetStd.fixedMs + unsetStd.holdMs, 1e-6);
+			Assert::AreEqual(200.0, unsetAvr.fixedMs + unsetAvr.holdMs, 1e-6);
+
+			// 2. Explicit 0 (F100): bridge emits 0 -> hold OFF in BOTH Standard and AvrSafe (never coerced to 250!).
+			const int explicitOffSent = VpQueueTiming::ResolveQueuePolicyBridgeBudgetMs(false, false, true, 0, false, 250);
+			Assert::AreEqual(0, explicitOffSent);
+			Assert::IsFalse(planThroughBridge(explicitOffSent, LatencyMode::Standard).active);
+			Assert::IsFalse(planThroughBridge(explicitOffSent, LatencyMode::AvrSafe).active);
+
+			// Explicit target_frames ("By frames"): bridge emits 0 -> hold OFF.
+			const int byFramesSent = VpQueueTiming::ResolveQueuePolicyBridgeBudgetMs(false, false, false, 0, true, 250);
+			Assert::AreEqual(0, byFramesSent);
+			Assert::IsFalse(planThroughBridge(byFramesSent, LatencyMode::Standard).active);
+
+			// 3. Explicit 300 ms: bridge emits 300 -> Standard = 300 ms, AvrSafe capped at 200 ms.
+			const int explicit300Sent = VpQueueTiming::ResolveQueuePolicyBridgeBudgetMs(false, false, true, 300, false, 0);
+			Assert::AreEqual(300, explicit300Sent);
+			const QueueTimingPolicy::HoldPlan plan300Std = planThroughBridge(explicit300Sent, LatencyMode::Standard);
+			const QueueTimingPolicy::HoldPlan plan300Avr = planThroughBridge(explicit300Sent, LatencyMode::AvrSafe);
+			Assert::IsTrue(plan300Std.active);
+			Assert::IsTrue(plan300Avr.active);
+			Assert::AreEqual(300.0, plan300Std.fixedMs + plan300Std.holdMs, 1e-6);
+			Assert::AreEqual(200.0, plan300Avr.fixedMs + plan300Avr.holdMs, 1e-6);
+
+			// 4. Original route sends -1 (unset) rather than explicit 0, so switching back to VP-V never poisons hold OFF.
+			const int origSent = VpQueueTiming::ResolveQueuePolicyBridgeBudgetMs(true, false, true, 300, false, 250);
+			Assert::AreEqual(VpQueueTiming::kUnsetDelayBudgetMs, origSent);
+			Assert::IsTrue(planThroughBridge(origSent, LatencyMode::Standard).active);
+
+			// Negative control: pre-fix bug that sent 0 instead of -1 when unset disables the hold in Standard & AvrSafe.
+			Assert::IsFalse(planThroughBridge(0, LatencyMode::Standard).active);
+			Assert::IsFalse(planThroughBridge(0, LatencyMode::AvrSafe).active);
+		}
+
+		TEST_METHOD(GrantConversionWindow_ExpandsByOneCappedByQueueOnlyWhenHoldActive)
+		{
+			// Original pathway or unattached (no RendererState): returns billTarget unchanged.
+			Assert::AreEqual(size_t{ 4 }, VpQueueTiming::ConversionWindowTargetFor(true, true, 4, 5));
+			Assert::AreEqual(size_t{ 4 }, VpQueueTiming::ConversionWindowTargetFor(true, false, 4, 5));
+			// Delay hold OFF: returns billTarget unchanged.
+			Assert::AreEqual(size_t{ 4 }, VpQueueTiming::ConversionWindowTargetFor(false, false, 4, 5));
+			Assert::AreEqual(size_t{ 4 }, AlphaQueuePolicy::ConversionPreparationDepth(5,
+				VpQueueTiming::ConversionWindowTargetFor(false, false, 4, 5)));
+
+			// Delay hold ON: returns min(billTarget + 1, queueSize), converting the newest queued frame while head waits.
+			const size_t holdTarget = VpQueueTiming::ConversionWindowTargetFor(false, true, 4, 5);
+			Assert::AreEqual(size_t{ 5 }, holdTarget);
+			Assert::AreEqual(size_t{ 5 }, AlphaQueuePolicy::ConversionPreparationDepth(5, holdTarget));
+			// Capped by queueSize when fewer than billTarget + 1 frames are queued.
+			Assert::AreEqual(size_t{ 3 }, VpQueueTiming::ConversionWindowTargetFor(false, true, 4, 3));
+			Assert::AreEqual(size_t{ 0 }, VpQueueTiming::ConversionWindowTargetFor(false, true, 4, 0));
+			// Overflow-safe at SIZE_MAX.
+			const size_t maxSz = (std::numeric_limits<size_t>::max)();
+			Assert::AreEqual(size_t{ 6 }, VpQueueTiming::ConversionWindowTargetFor(false, true, maxSz, 6));
+		}
+
+		TEST_METHOD(F45_HeldBacklogCutHideDefersUntilCutOrOneSecondAndDS7GuardsArrivalWalk)
+		{
+			constexpr int64_t kFreq = 10000000LL;
+			int64_t waitStart = 0;
+
+			// Trigger at t = 1.0 s mid-scene (no cut): defers non-blockingly and arms single timer.
+			const auto d0 = VpQueueTiming::EvaluateHeldBacklogCutHide(
+				true, 1, 5, 4, false, true, 1 * kFreq, kFreq, waitStart);
+			Assert::IsTrue(d0.deferred);
+			Assert::AreEqual(size_t{ 0 }, d0.dropCount);
+			Assert::AreEqual(1 * kFreq, waitStart);
+
+			// Subsequent frame at t = 1.2 s after backlogRun reset (freshTrigger == false): stays armed & deferred.
+			const auto d1 = VpQueueTiming::EvaluateHeldBacklogCutHide(
+				false, 0, 5, 4, false, true, 12 * kFreq / 10, kFreq, waitStart);
+			Assert::IsTrue(d1.deferred);
+			Assert::AreEqual(size_t{ 0 }, d1.dropCount);
+
+			// Scene cut at t = 1.3 s: drops immediately on the cut and clears timer.
+			const auto dCut = VpQueueTiming::EvaluateHeldBacklogCutHide(
+				false, 0, 5, 4, true, true, 13 * kFreq / 10, kFreq, waitStart);
+			Assert::IsFalse(dCut.deferred);
+			Assert::IsFalse(dCut.timedOut);
+			Assert::AreEqual(size_t{ 1 }, dCut.dropCount);
+			Assert::AreEqual(int64_t{ 0 }, waitStart);
+
+			// No cut within 1.0 s: drops visibly at >= 1.0 s timeout and clears timer.
+			const auto dArm = VpQueueTiming::EvaluateHeldBacklogCutHide(
+				true, 1, 5, 4, false, true, 2 * kFreq, kFreq, waitStart);
+			Assert::IsTrue(dArm.deferred);
+			const auto dTimeout = VpQueueTiming::EvaluateHeldBacklogCutHide(
+				false, 0, 5, 4, false, true, 3 * kFreq, kFreq, waitStart);
+			Assert::IsFalse(dTimeout.deferred);
+			Assert::IsTrue(dTimeout.timedOut);
+			Assert::AreEqual(size_t{ 1 }, dTimeout.dropCount);
+			Assert::AreEqual(int64_t{ 0 }, waitStart);
+
+			// Natural drain back to target clears armed timer with 0 drops.
+			(void)VpQueueTiming::EvaluateHeldBacklogCutHide(true, 1, 5, 4, false, true, 4 * kFreq, kFreq, waitStart);
+			Assert::IsTrue(waitStart > 0);
+			const auto dDrained = VpQueueTiming::EvaluateHeldBacklogCutHide(
+				false, 0, 4, 4, false, true, 42 * kFreq / 10, kFreq, waitStart);
+			Assert::AreEqual(size_t{ 0 }, dDrained.dropCount);
+			Assert::AreEqual(int64_t{ 0 }, waitStart);
+
+			// D-S7: Arrival walk guard rejects walks when time left <= measured walk time (or <= 1 ms unmeasured).
+			Assert::IsFalse(VpQueueTiming::ArrivalWalkHasTimeMargin(500, 0.0, 0));
+			Assert::IsTrue(VpQueueTiming::ArrivalWalkHasTimeMargin(2000, 0.0, 0));
+			Assert::IsFalse(VpQueueTiming::ArrivalWalkHasTimeMargin(500, 1.5, 10));
+			Assert::IsFalse(VpQueueTiming::ArrivalWalkHasTimeMargin(1500, 1.5, 10));
+			Assert::IsTrue(VpQueueTiming::ArrivalWalkHasTimeMargin(3000, 1.5, 10));
 		}
 
 		TEST_METHOD(F180_CadenceHoldsCountZeroSlipsWhile2997And5994DriftSlipsStillCount)

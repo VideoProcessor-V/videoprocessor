@@ -157,10 +157,10 @@ namespace Tests
 			// L8 at 100 nits and L2 at 100 nits cover a 100-nit screen equally: L8 is preferred.
 			DvTrimSelection::Selection s = DvTrimSelection::Select(Dm({ L2(Pq(100.0), 2300), L8(1, 2400) }), 100.0);
 			Assert::IsTrue(s.level == DvTrimSelection::Level::L8);
-			// L8 only at 100 nits; L2 brackets an 800-nit screen (600 and 1000): the grader's L2 keeps the screen.
+			// F59 (AUDIT-3-8-A §5 granted): resolved L8 wins over L2 even at 800 nits (l8CoveredWorse == false).
 			s = DvTrimSelection::Select(Dm({ L2(Pq(600.0), 2300), L2(Pq(1000.0), 2200), L8(1, 2400) }), 800.0);
-			Assert::IsTrue(s.level == DvTrimSelection::Level::L2);
-			Assert::IsTrue(s.l8CoveredWorse);
+			Assert::IsTrue(s.level == DvTrimSelection::Level::L8);
+			Assert::IsFalse(s.l8CoveredWorse);
 		}
 
 		TEST_METHOD(NoMetadataAtAllIsNoneAndAnInvalidDmIsNotUsed)

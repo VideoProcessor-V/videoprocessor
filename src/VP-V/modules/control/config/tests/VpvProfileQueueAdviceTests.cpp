@@ -453,21 +453,29 @@ namespace VideoProcessorTest
 			}
 		}
 
-		// (b) A non-default queue with its own target_frames switches the inherited (standard) delay off; one without
-		// its own target inherits the standard. Old code: the default and the inheriting variant resolve Off.
+		// (b) F100 (AUDIT-3-8-A §5 granted): non-low-latency variants (Game, Legacy, Hdr) inherit the standard delay
+		// even when setting target_frames / steady_reserve_frames; a low-latency variant sends 0.
 		TEST_METHOD(VariantWithOwnTargetFramesSwitchesTheStandardOff)
 		{
 			const int standard = StandardDelayMs();
 			const std::string text = std::string(kUnsetWithFrames) +
-				"[queue.Game]\nqueue_size: 2\ntarget_frames: 1\n[queue.Legacy]\nqueue_size: 4\nsteady_reserve_frames: 2\n[queue.Hdr]\nqueue_size: 8\n";
+				"[queue.Game]\nqueue_size: 2\ntarget_frames: 1\n[queue.Legacy]\nqueue_size: 4\nsteady_reserve_frames: 2\n"
+				"[queue.Hdr]\nqueue_size: 8\n[queue.LowLat]\nqueue_size: 2\ntarget_frames: 1\nlow_latency_path: on\n";
 			const auto game = ExtrasOf(text, "game");
-			Assert::IsTrue(ResolvesOff(game), L"a variant with its own target_frames kept the standard delay");
-			Assert::AreEqual(0, BudgetTheSyncSends(game, false), L"a variant with its own target_frames sends a budget");
-			Assert::IsTrue(ResolvesOff(ExtrasOf(text, "legacy")), L"a variant with steady_reserve_frames kept the standard delay");
+			Assert::IsTrue(game.hasTargetLatencyMs && game.targetLatencyMs == standard,
+				Ms(L"Game variant keeps standard delay", game.targetLatencyMs, standard).c_str());
+			Assert::AreEqual(standard, BudgetTheSyncSends(game, false), L"Game variant sends standard delay");
+			const auto legacy = ExtrasOf(text, "legacy");
+			Assert::IsTrue(legacy.hasTargetLatencyMs && legacy.targetLatencyMs == standard,
+				Ms(L"Legacy variant keeps standard delay", legacy.targetLatencyMs, standard).c_str());
+			Assert::AreEqual(standard, BudgetTheSyncSends(legacy, false), L"Legacy variant sends standard delay");
 			const auto hdr = ExtrasOf(text, "hdr");
 			Assert::IsTrue(hdr.hasTargetLatencyMs && hdr.targetLatencyMs == standard,
 				Ms(L"a variant without its own target did not inherit the standard", hdr.targetLatencyMs, standard).c_str());
 			Assert::AreEqual(standard, BudgetTheSyncSends(hdr, false), L"the inheriting variant does not send the standard");
+			const auto lowLat = ExtrasOf(text, "lowlat");
+			Assert::IsTrue(lowLat.lowLatencyPath, L"low_latency_path: on variant activates low-latency path");
+			Assert::AreEqual(0, BudgetTheSyncSends(lowLat, false), L"low-latency variant sends 0");
 		}
 
 		// (b) The low-latency path keeps budget 0 (explicit on, and the Low_Latency name default); the same shape without

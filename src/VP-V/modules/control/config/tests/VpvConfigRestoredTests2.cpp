@@ -351,14 +351,16 @@ namespace
 		require(note->text().contains(QStringLiteral("24p 5 frames (209 ms)")), "The note does not follow the value");
 		saveVpv(dlg);
 		require(sectionBlock(readText(vpv), "[queue.Normal]").contains("target_latency_ms: 200"), "The new delay was not saved");
+		// F72: a buffering preset leaves the queue's target delay as it was (200 ms).
 		auto* policy = requireControl<QComboBox>(window, QStringLiteral("config.queue.policy_preset"));
 		policy->setCurrentIndex(policy->findData(QStringLiteral("reliable")));
 		QCoreApplication::processEvents();
-		require(delay->value() == 0 && note->text().startsWith(QStringLiteral("Off")), "A preset left the delay on");
+		require(delay->value() == 200 && note->text().contains(QStringLiteral("24p 5 frames (209 ms)")),
+			"F72: a preset must leave the queue's target delay as it was (200 ms)");
 		require(policy->currentData().toString() == QStringLiteral("reliable"), "The preset did not stick");
 		saveVpv(dlg);
-		require(sectionBlock(readText(vpv), "[queue.Normal]").contains("target_latency_ms: 0"),
-			"The preset did not switch the delay off in vpv.cfg");
+		require(sectionBlock(readText(vpv), "[queue.Normal]").contains("target_latency_ms: 200"),
+			"F72: saving after a preset must keep target_latency_ms: 200 in vpv.cfg");
 	}
 
 	void testQueueUseModeAndLowLatencyPath()
@@ -477,10 +479,11 @@ namespace
 				("VP-V, unset: the delay card's frames at " + S(key) + "p are not the plan's " + std::to_string(want.queueFrames) +
 					": " + S(card)).c_str());
 		}
-		// Negative controls (pass on old and new code): a variant with its own Target frames shows Off; an explicit value wins.
+		// F72: a non-low-latency variant with its own Target frames still inherits/shows the standard delay and keeps Target frames grey;
+		// an explicit Target delay value wins. (Low_Latency / low_latency_path: on showing Off is tested in testCfbLatLowLatencyQueuesShowTheDelayOff.)
 		require(selectSection(profiles, QStringLiteral("queue.game")), "Game missing");
-		require(delay->value() == 0 && delay->text() == QStringLiteral("Off"), "control: a variant with its own Target frames does not show Off");
-		require(target->isEnabled(), "control: Bill's Target frames greyed with the delay Off");
+		require(delay->value() == standard, "F72: non-low-latency variant with own Target frames must show the standard delay");
+		require(!target->isEnabled(), "F72: Bill's Target frames must stay grey while the standard delay runs");
 		require(selectSection(profiles, QStringLiteral("queue.timed")), "Timed missing");
 		require(delay->value() == 300, "control: an explicit Target delay is not shown");
 		require(readBytes(path) == hostBefore && readBytes(vpv) == vpvBefore, "showing the standard wrote a file");
@@ -1399,13 +1402,22 @@ namespace
 			"error_diffusion_floyd_steinberg", "error_diffusion_atkinson", "error_diffusion_jarvis_judice_ninke",
 			"error_diffusion_stucki", "error_diffusion_burkes", "error_diffusion_sierra2", "error_diffusion_sierra3", "off" };
 		const QStringList vpvOnly = { "AUTO", "ordered_lut" };
-		const auto billHasNoVpvValue = [&vpvOnly](QComboBox* bills)
+		const auto billHasNoEnabledVpvValue = [&vpvOnly](QComboBox* bills, const QString& allowedStored)
 		{
+			auto* model = qobject_cast<QStandardItemModel*>(bills->model());
 			for (int i = 0; i < bills->count(); ++i)
 			{
 				const QString value = bills->itemData(i).toString();
 				const bool vpvValue = vpvOnly.contains(value, Qt::CaseInsensitive) || value.startsWith(QStringLiteral("error_diffusion"));
-				if (vpvValue || bills->itemData(i, Qt::UserRole + 41).toBool())
+				if (bills->itemData(i, Qt::UserRole + 41).toBool())
+					return false;
+				if (!vpvValue)
+					continue;
+				// GRANT-F7B: Bill's window may retain ONLY a stored legacy value as a disabled item shown via
+				// "Saved legacy method: ..." placeholder; never as an enabled choice.
+				const bool isDisabledStored = !allowedStored.isEmpty() && value.compare(allowedStored, Qt::CaseInsensitive) == 0 &&
+					model && model->item(i) && !model->item(i)->isEnabled();
+				if (!isDisabledStored)
 					return false;
 			}
 			return true;
@@ -1423,12 +1435,21 @@ namespace
 			VpvConfigEditorAccess::SelectPage(window, QStringLiteral("Scaling"));
 			QCoreApplication::processEvents();
 			auto* dithering = requireControl<QComboBox>(dlg, QStringLiteral("config.vprenderer.scaling.dithering.vpv"));
+			auto* billsDithering = requireControl<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.dithering"));
 			require(enabledChoices(dithering) == vpvList, "VP-V mode does not offer VP-V's full dithering list");
 			require(dithering->currentData().toString() == QString::fromLatin1(stored),
 				(std::string("VP-V mode shows another dithering value for ") + stored).c_str());
 			require(vpvApply(dlg)->isEnabled() == pendingAtOpen, "Showing a VP-V dithering value changed the VP-V document");
-			require(billHasNoVpvValue(requireControl<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.dithering"))),
-				"Bill's Dithering control gained a VP-V value");
+			const QString storedQ = QString::fromLatin1(stored);
+			const bool storedIsLegacy = vpvOnly.contains(storedQ, Qt::CaseInsensitive) || storedQ.startsWith(QStringLiteral("error_diffusion"));
+			require(billHasNoEnabledVpvValue(billsDithering, storedIsLegacy ? storedQ : QString()),
+				"Bill's Dithering control gained an enabled or non-stored VP-V value");
+			if (storedIsLegacy)
+			{
+				require(billsDithering->currentIndex() == -1 &&
+					billsDithering->placeholderText().startsWith(QStringLiteral("Saved legacy method:")),
+					("Bill's Dithering control did not show stored legacy value disabled as 'Saved legacy method': " + S(billsDithering->placeholderText())).c_str());
+			}
 			require(readBytes(path) == hostBefore && readBytes(vpvPathFor(path)) == vpvBefore, "Opening Config wrote a file");
 			require(dlg.findChild<QLabel*>(QStringLiteral("config.vprenderer.scaling.dithering.vpv.auto_status")) ||
 				dlg.findChild<QLabel*>(QStringLiteral("config.vprenderer.scaling.dithering.auto_status")), "The Dithering Auto status is missing");
@@ -1443,7 +1464,7 @@ namespace
 		const QStringList billsBefore = enabledChoices(bills);
 		pathway->setCurrentIndex(pathway->findData(QStringLiteral("on")));
 		QCoreApplication::processEvents();
-		require(enabledChoices(bills) == billsBefore && billHasNoVpvValue(bills) && !vpvDithering->isEnabled(),
+		require(enabledChoices(bills) == billsBefore && billHasNoEnabledVpvValue(bills, QStringLiteral("error_diffusion_stucki")) && !vpvDithering->isEnabled(),
 			("The Original pathway does not leave Bill's list and grey VP-V's: " + S(enabledChoices(bills).join(QStringLiteral(",")))).c_str());
 		pathway->setCurrentIndex(pathway->findData(QStringLiteral("off")));
 		QCoreApplication::processEvents();
@@ -2098,6 +2119,7 @@ namespace
 			{ "vpv-profile:dither_vectors", "D11 owner 12-05: retired values migrate; no choice left" },
 			{ "vpv-profile:interpolation_grain", "D11 owner 12-05: retired values migrate; no choice left" },
 			{ "vpv-global:pipeline_original_pathway", "the pathway: vpv.pathway (a choice, not a key-named control)" },
+			{ "vpv-profile:source_id_save_suspicious_clips", "diagnostic-only suspicious-clip recorder (SID-44; opt-in via vpv.cfg)" },
 		};
 		return allowList;
 	}

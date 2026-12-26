@@ -2,15 +2,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // Batch 7 Motion regression tests (real production calls + in-test negative controls):
-//   - F166: GapSeed::Make accepts pre-bump epoch when lastCauseIsGap == true (negative controls: non-Gap, double jump)
-//   - F83:  DejudderWarp SMOOTH_BODY photometric match check preserves valid outlier block (negative control: panning surround)
+//   - F166: GapSeed::Make accepts pre-bump epoch when lastCauseIsGap == true + pre-queue knownGapFrames (Audit D S10)
+//   - F83:  DejudderWarp SMOOTH_BODY photometric match check preserves valid outlier block AND smooths grain outliers within 3-SE noise margin (Audit D S9)
 //   - F84:  DejudderWarp REFINE_BODY / REFINE_BODY_SERIAL holds still flat plate beside still lettering (negative control: global pan surround + serial/parallel parity)
-//   - F85:  DejudderWarp REFINE_BODY / REFINE_BODY_SERIAL half-pel noise-drop guard keeps noisy static block locked at integer zero (negative control: true half-pel pan)
-//   - F86:  DejudderWarp LowResSearch halves consistencyPixels on the inner matcher (negative control: full-res outer keeps unhalved consistencyPixels)
+//   - F85:  DejudderWarp exact grain-compensated sub-pel law (half-pel + QPEL + C++ ref) locks noisy static grain, refines clean (7,3) half-pel, and refines fine texture over grain
+//   - F86:  DejudderWarp LowResSearch halves consistencyPixels on the inner matcher (2048x1536 fixture)
+//   - Audit C S2: MotionAhead::Producer::ApplyActivePictureToFlow reads queued frame's own P4 active rect instead of falling back to older drawn frame's rect
 #include "pch.h"
 #include "CppUnitTest.h"
 
 #include <VP-V/modules/motion/estimation/GapSeed.h>
+#include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
+#include <VP-V/modules/motion/estimation/global_model/CameraGuidanceGpu.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 
 #include <algorithm>
@@ -61,6 +64,23 @@ namespace VideoProcessorTest
 			// (d) Contiguous pair (no dropped frames) MUST still be rejected.
 			const VpMotion::GapSeed noGap = VpMotion::GapSeed::Make(pairGlobal, 10, 10, 11, 5, 5, true);
 			Assert::IsFalse(noGap.valid, L"F166 negative control: non-gap pair (10 -> 11) must be rejected");
+
+			// Audit D S10 (F166 pre-queue drop): consecutive sequence numbers (10 -> 11) WITH knownGapFrames > 0
+			// (2 frames dropped before the queue -> spans 2 + 1 = 3 periods) MUST trigger gap seeding cleanly.
+			const VpMotion::GapSeed preQueueGap = VpMotion::GapSeed::Make(pairGlobal, 10, 10, 11, 5, 6, true, 2u);
+			Assert::IsTrue(preQueueGap.valid, L"F166 S10: consecutive seq with knownGapFrames=2 must produce a valid seed");
+			Assert::AreEqual(6.0f, preQueueGap.global[0][0], 1e-5f, L"F166 S10: forward dx scaled by 3 periods (gapFrames + 1)");
+			Assert::AreEqual(-1.5f, preQueueGap.global[0][1], 1e-5f, L"F166 S10: forward dy scaled by 3 periods (gapFrames + 1)");
+			Assert::AreEqual(-6.0f, preQueueGap.global[1][0], 1e-5f, L"F166 S10: backward dx scaled by 3 periods");
+			Assert::AreEqual(0.5f, preQueueGap.global[0][2], 1e-5f, L"F166 S10: seed ambiguity fixed at 0.5");
+
+			// Negative controls for pre-queue gap length:
+			const VpMotion::GapSeed preQueueNonGap = VpMotion::GapSeed::Make(pairGlobal, 10, 10, 11, 5, 6, false, 2u);
+			Assert::IsFalse(preQueueNonGap.valid, L"F166 S10 negative control: knownGapFrames > 0 with non-Gap cause must be rejected");
+			const VpMotion::GapSeed preQueueTooLong = VpMotion::GapSeed::Make(pairGlobal, 10, 10, 11, 5, 6, true, static_cast<uint32_t>(VpMotion::GapSeed::kMaxPeriods));
+			Assert::IsFalse(preQueueTooLong.valid, L"F166 S10 negative control: knownGapFrames + 1 > kMaxPeriods must be rejected");
+			const VpMotion::GapSeed preQueueSameSeq = VpMotion::GapSeed::Make(pairGlobal, 10, 10, 10, 5, 6, true, 2u);
+			Assert::IsFalse(preQueueSameSeq.valid, L"F166 S10 negative control: gapTo <= gapFrom must be rejected even with knownGapFrames > 0");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(DejudderWarpSmoothPhotometricGuardPreservesStationaryObjectF83)
@@ -126,6 +146,114 @@ namespace VideoProcessorTest
 			Assert::IsTrue(field.trusted(7, 5), L"F83: stationary textured block (7, 5) must remain trusted");
 			Assert::IsTrue(std::fabs(field.vx(7, 5)) <= 1.5f && std::fabs(field.vy(7, 5)) <= 1.5f,
 				L"F83: photometric match check must prevent SMOOTH_BODY from overwriting stationary block with +8 px neighbor median");
+
+			// Audit D S9 (F83 grain smoothing): in a grainy panning frame where a noise-fitted outlier block
+			// has slightly lower raw SAD than the true panning median (e_cur < e_med <= e_cur + noiseMargin),
+			// SMOOTH_BODY must accept the median instead of leaving smoothing switched off in grain,
+			// while STILL preserving a genuine stationary textured object in the exact same grain.
+			{
+				std::mt19937 rngA(8301u);
+				std::mt19937 rngB(8302u);
+				// Uniform [-1780, 1780] in 16-bit UNORM -> full-res 8-bit std ~4.0 -> half-res 8-bit std s = 2.0.
+				std::uniform_int_distribution<int> gdist(-1780, 1780);
+				std::vector<uint16_t> lumaA(static_cast<size_t>(W) * H);
+				std::vector<uint16_t> lumaB(static_cast<size_t>(W) * H);
+				for (int y = 0; y < H; ++y)
+				{
+					for (int x = 0; x < W; ++x)
+					{
+						int baseA = 32000;
+						int baseB = 32000;
+						if (x >= 110 && x < 130 && y >= 78 && y < 98)
+						{
+							const bool hi = (((x / 4) + (y / 4)) & 1) != 0;
+							baseA = baseB = hi ? 52000 : 12000;
+						}
+						lumaA[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>((std::max)(4096, (std::min)(60000, baseA + gdist(rngA))));
+						lumaB[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>((std::max)(4096, (std::min)(60000, baseB + gdist(rngB))));
+					}
+				}
+				// Find a genuine noise-fitted integer shift at block (3, 3) on the half-res luma where e_cur < e_med
+				// (true median = (+8, 0) source px = (+4, 0) half-res px) so strict e_med <= e_cur would refuse to smooth it.
+				const int halfW = W / 2, halfH = H / 2;
+				auto halfPx = [&](const std::vector<uint16_t>& src, int hx, int hy) -> float {
+					const int cx = (std::max)(0, (std::min)(halfW - 1, hx));
+					const int cy = (std::max)(0, (std::min)(halfH - 1, hy));
+					const int x0 = cx * 2, y0 = cy * 2;
+					const float avg = 0.25f * (
+						static_cast<float>(src[static_cast<size_t>(y0) * W + x0]) +
+						static_cast<float>(src[static_cast<size_t>(y0) * W + x0 + 1]) +
+						static_cast<float>(src[static_cast<size_t>(y0 + 1) * W + x0]) +
+						static_cast<float>(src[static_cast<size_t>(y0 + 1) * W + x0 + 1])) / 65535.0f;
+					return avg * 255.0f;
+				};
+				auto blockSad = [&](int bx, int by, int vxHalf, int vyHalf) -> float {
+					float sum = 0.0f;
+					const int ox = bx * 8, oy = by * 8;
+					for (int y = -2; y < 10; ++y)
+						for (int x = -2; x < 10; ++x)
+							sum += std::fabs(halfPx(lumaA, ox + x, oy + y) - halfPx(lumaB, ox + x + vxHalf, oy + y + vyHalf));
+					return sum / 144.0f;
+				};
+				const float eMed = blockSad(3, 3, 4, 0);
+				int outVxHalf = 0, outVyHalf = 0;
+				float bestOutSad = eMed;
+				for (int dy = -3; dy <= 3; ++dy)
+					for (int dx = -3; dx <= 3; ++dx)
+					{
+						if (dx == 4 && dy == 0) continue;
+						const float e = blockSad(3, 3, dx, dy);
+						if (e < bestOutSad) { bestOutSad = e; outVxHalf = dx; outVyHalf = dy; }
+					}
+				Assert::IsTrue(bestOutSad < eMed,
+					L"F83 S9 precondition: grainy block (3, 3) must have a noise-fitted outlier with e_cur < e_med");
+
+				DejudderGpuPlanes gpa, gpb;
+				UploadDejudderFrame(gpu, MakeDejudderFrame(W, H, [&](int x, int y) { return lumaA[static_cast<size_t>(y) * W + x]; }, flatChroma), gpa);
+				UploadDejudderFrame(gpu, MakeDejudderFrame(W, H, [&](int x, int y) { return lumaB[static_cast<size_t>(y) * W + x]; }, flatChroma), gpb);
+
+				Dejudder::Settings gs = DejudderTestSettings();
+				gs.vectorSmooth = false;
+				gs.matchTolerance = 50.0f;
+				gs.hostReadable = true;
+				Dejudder::MotionWarp gwarp(fixture.Log(), gpu, gs);
+				gwarp.SetGrainSigmaHalf(2.0f);
+				Assert::IsTrue(gwarp.Estimate(gpa.planes, gpb.planes), L"F83 S9: grainy Estimate must succeed");
+
+				const int bxN = gwarp.BlocksX(), byN = gwarp.BlocksY();
+				std::vector<uint16_t> rawHalf(static_cast<size_t>(bxN) * byN * 4u, 0u);
+				auto putBlock = [&](int bx, int by, float vx, float vy, float trust, float sad) {
+					const size_t idx = (static_cast<size_t>(by) * bxN + bx) * 4u;
+					rawHalf[idx + 0] = FloatToHalf(vx);
+					rawHalf[idx + 1] = FloatToHalf(vy);
+					rawHalf[idx + 2] = FloatToHalf(trust);
+					rawHalf[idx + 3] = FloatToHalf(sad);
+				};
+				for (int by = 0; by < byN; ++by)
+					for (int bx = 0; bx < bxN; ++bx)
+						putBlock(bx, by, 8.0f, 0.0f, 1.0f, eMed);
+				// Inject noise-fitted outlier at (3, 3) and genuine stationary textured object at (7, 5).
+				putBlock(3, 3, static_cast<float>(outVxHalf * 2), static_cast<float>(outVyHalf * 2), 1.0f, bestOutSad);
+				putBlock(7, 5, 0.0f, 0.0f, 1.0f, 2.0f);
+
+				pl_tex_params rp{};
+				rp.w = bxN;
+				rp.h = byN;
+				rp.format = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 16, PL_FMT_CAP_SAMPLEABLE);
+				rp.sampleable = true;
+				rp.initial_data = rawHalf.data();
+				pl_tex rawTex = rp.format ? pl_tex_create(gpu, &rp) : nullptr;
+				Assert::IsNotNull(rawTex);
+				const bool smOk = gwarp.Smooth(rawTex);
+				pl_tex_destroy(gpu, &rawTex);
+				Assert::IsTrue(smOk, L"F83 S9: Smooth on grainy field must succeed");
+				const DejudderField gfield = DownloadField(gpu, gwarp);
+
+				Assert::IsTrue(std::fabs(gfield.vx(3, 3) - 8.0f) <= 0.5f && std::fabs(gfield.vy(3, 3)) <= 0.5f,
+					L"F83 S9: noise-fitted outlier in grain (e_cur < e_med <= e_cur + noiseMargin) must be smoothed to median (+8, 0)");
+				Assert::IsTrue(std::fabs(gfield.vx(7, 5)) <= 0.5f && std::fabs(gfield.vy(7, 5)) <= 0.5f,
+					L"F83 S9: genuine stationary textured block in grain (e_cur << e_med) must remain preserved at (0, 0)");
+			}
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(DejudderWarpFlatPlateBesideStillLetteringHoldsStillF84)
@@ -237,15 +365,29 @@ namespace VideoProcessorTest
 			pl_gpu gpu = fixture.Gpu();
 			Assert::IsNotNull(gpu);
 
-			// ---- Part A (F85): Half-pel noise-drop guard vs true half-pel pan ----
+			// ---- Part A (F85): Exact Audit D grain-compensation law (C++ ref, noisy static grain, clean (7,3) half-pel, fine texture over grain) ----
 			{
+				// 0) C++ reference formula checks (VpMotion::SubpelBilinearNoiseWeight / SubpelGrainScore / SubpelBeats).
+				Assert::AreEqual(1.0f, VpMotion::SubpelBilinearNoiseWeight(0.0f, 0.0f), 1e-6f, L"F85 ref: integer w == 1");
+				Assert::AreEqual(0.5f, VpMotion::SubpelBilinearNoiseWeight(0.5f, 0.0f), 1e-6f, L"F85 ref: cardinal half-pel w == 0.5");
+				Assert::AreEqual(0.25f, VpMotion::SubpelBilinearNoiseWeight(0.5f, 0.5f), 1e-6f, L"F85 ref: diagonal half-pel w == 0.25");
+				Assert::AreEqual(0.625f, VpMotion::SubpelBilinearNoiseWeight(0.25f, 0.0f), 1e-6f, L"F85 ref: cardinal quarter-pel w == 0.625");
+				// When s == 0, any strict SAD reduction wins (plain SAD comparison).
+				Assert::IsTrue(VpMotion::SubpelBeats(1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, false, 0.99f, 0.5f, 0.0f, 0.0f),
+					L"F85 ref: s == 0 must reduce to exact plain SAD comparison");
+				// When s = 2.0 (s2 = 4.0), bilinear noise reduction alone (1.128*sqrt(3/4)*2 vs 1.128*2) must NOT beat integer zero.
+				const float meanSadInt = 2.0f / std::sqrt(3.14159265f) * 2.0f;
+				const float meanSadHalf = meanSadInt * std::sqrt(0.75f);
+				Assert::IsFalse(VpMotion::SubpelBeats(meanSadInt, 0.0f, 0.0f, meanSadInt, 0.0f, 0.0f, false, meanSadHalf, 0.5f, 0.0f, 4.0f),
+					L"F85 ref: pure bilinear grain suppression must NOT beat integer zero when s == 2");
+
 				const int W = 160;
 				const int H = 128;
 				auto flatChroma = [](int, int, int) -> uint16_t { return 32768u; };
 
-				// Build a static textured surface anchored at integer (0, 0) with independent zero-mean grain
-				// in A and B (zero true motion): integer shifts increase SAD (+23% RMS), while bilinear half-pel
-				// smoothing lowers raw SAD (-13% RMS on uncorrelated grain), creating the real pre-fix F85 hazard.
+				// 1) Noisy static grain: independent zero-mean uniform(-2200, 2200) in 16-bit UNORM.
+				// Exact half-res 8-bit std: (2200 / sqrt(3)) * (255 / 65535) * 0.5 = 2.4712 codes.
+				const float kStaticGrainSigmaHalf = static_cast<float>((2200.0 / std::sqrt(3.0)) * (255.0 / 65535.0) * 0.5);
 				std::mt19937 rngA(8501u);
 				std::mt19937 rngB(8502u);
 				std::uniform_int_distribution<int> grainDist(-2200, 2200);
@@ -271,19 +413,39 @@ namespace VideoProcessorTest
 
 				Dejudder::Settings s = DejudderTestSettings();
 				s.estCandidates = true;
+				s.estQpel = true;
 				s.estStillZero = false;
 				s.vectorSmooth = false;
 				s.matchTolerance = 20.0f;
 				s.hostReadable = true;
 
+				// Negative control (unprotected, s == 0): proves the real F85 bilinear grain-pull hazard exists on these exact frames.
+				Dejudder::MotionWarp warpUnprotected(fixture.Log(), gpu, s);
+				warpUnprotected.SetGrainSigmaHalf(0.0f);
+				Assert::IsTrue(warpUnprotected.Estimate(paNoisy.planes, pbNoisy.planes), L"F85 negative control: unprotected Estimate must succeed");
+				const DejudderField fUnprot = DownloadField(gpu, warpUnprotected);
+				int unprotTotal = 0, unprotDrifted = 0;
+				for (int by = 1; by < fUnprot.blocksY - 1; ++by)
+					for (int bx = 1; bx < fUnprot.blocksX - 1; ++bx)
+					{
+						++unprotTotal;
+						if (std::fabs(fUnprot.vx(bx, by)) >= 0.25f || std::fabs(fUnprot.vy(bx, by)) >= 0.25f)
+							++unprotDrifted;
+					}
+				Assert::IsTrue(unprotTotal > 0 && unprotDrifted * 2 > unprotTotal,
+					L"F85 negative control: without grain level (s == 0), > 50% of noisy static blocks must drift off integer (0, 0)");
+
+				// Protected (shared grain level s set): BOTH half-pel AND quarter-pel keep static grain locked at integer (0, 0).
 				Dejudder::MotionWarp warpNoisy(fixture.Log(), gpu, s);
 				warpNoisy.SetSerialSearchForTest(false);
+				warpNoisy.SetGrainSigmaHalf(kStaticGrainSigmaHalf);
 				Assert::IsTrue(warpNoisy.Estimate(paNoisy.planes, pbNoisy.planes), L"F85: noisy static parallel Estimate must succeed");
 				const DejudderField fNoisy = DownloadField(gpu, warpNoisy);
 
-				// F85 sibling parity: REFINE_BODY (parallel) and REFINE_BODY_SERIAL must agree bit-identically on noisy static input.
+				// F85 sibling parity: parallel SEARCH/REFINE/QPEL and serial references must agree bit-identically.
 				Dejudder::MotionWarp warpNoisySerial(fixture.Log(), gpu, s);
 				warpNoisySerial.SetSerialSearchForTest(true);
+				warpNoisySerial.SetGrainSigmaHalf(kStaticGrainSigmaHalf);
 				Assert::IsTrue(warpNoisySerial.Estimate(paNoisy.planes, pbNoisy.planes), L"F85: noisy static serial Estimate must succeed");
 				const DejudderField fNoisySerial = DownloadField(gpu, warpNoisySerial);
 				for (int by = 0; by < fNoisy.blocksY; ++by)
@@ -291,9 +453,9 @@ namespace VideoProcessorTest
 					for (int bx = 0; bx < fNoisy.blocksX; ++bx)
 					{
 						Assert::AreEqual(fNoisySerial.vx(bx, by), fNoisy.vx(bx, by), 1e-3f,
-							L"F85 parity (noisy static): parallel REFINE_BODY vx must match REFINE_BODY_SERIAL");
+							L"F85 parity (noisy static): parallel REFINE/QPEL vx must match serial reference");
 						Assert::AreEqual(fNoisySerial.vy(bx, by), fNoisy.vy(bx, by), 1e-3f,
-							L"F85 parity (noisy static): parallel REFINE_BODY vy must match REFINE_BODY_SERIAL");
+							L"F85 parity (noisy static): parallel REFINE/QPEL vy must match serial reference");
 					}
 				}
 
@@ -309,60 +471,103 @@ namespace VideoProcessorTest
 					}
 				}
 				Assert::IsTrue(totalInterior > 0 && exactZeroLocked * 4 >= totalInterior * 3,
-					L"F85: >= 75% of noisy static interior blocks must remain locked at integer (0, 0) instead of drifting half-pel");
+					L"F85: >= 75% of noisy static interior blocks must remain locked at integer (0, 0) through half-pel + QPEL");
 
-				// Negative control (F85): clean smooth texture with a real +1 source px (= +0.5 half-res px) shift
-				// MUST still be refined to ~+1.0 source px (proving the 0.8660254 guard does not block true sub-pel motion).
-				auto smoothPattern = [](double x, double y) -> uint16_t {
-					const double v = 32768.0
-						+ 10000.0 * std::sin(0.25 * x) * std::cos(0.20 * y)
-						+ 6000.0 * std::cos(0.13 * x + 0.17 * y);
-					return static_cast<uint16_t>((std::max)(4096.0, (std::min)(60000.0, v)));
-				};
-				DejudderGpuPlanes paPan, pbPan;
-				UploadDejudderFrame(gpu, MakeDejudderFrame(W, H, [&](int x, int y) { return smoothPattern(static_cast<double>(x), static_cast<double>(y)); }, flatChroma), paPan);
-				UploadDejudderFrame(gpu, MakeDejudderFrame(W, H, [&](int x, int y) { return smoothPattern(static_cast<double>(x - 1), static_cast<double>(y)); }, flatChroma), pbPan);
-
-				Dejudder::MotionWarp warpPan(fixture.Log(), gpu, s);
-				warpPan.SetSerialSearchForTest(false);
-				Assert::IsTrue(warpPan.Estimate(paPan.planes, pbPan.planes), L"F85 negative control: true +1 px shift parallel Estimate must succeed");
-				const DejudderField fPan = DownloadField(gpu, warpPan);
-
-				// F85 sibling parity on true half-pel pan: parallel REFINE_BODY and REFINE_BODY_SERIAL must match bit-identically.
-				Dejudder::MotionWarp warpPanSerial(fixture.Log(), gpu, s);
-				warpPanSerial.SetSerialSearchForTest(true);
-				Assert::IsTrue(warpPanSerial.Estimate(paPan.planes, pbPan.planes), L"F85 negative control: true +1 px shift serial Estimate must succeed");
-				const DejudderField fPanSerial = DownloadField(gpu, warpPanSerial);
-				for (int by = 0; by < fPan.blocksY; ++by)
+				// 2) Clean (3.5, 1.5) half-pixel == (7, 3) full-res shift (Must-Fix #5 / mirrors DejudderRefinesToHalfAPixel).
 				{
-					for (int bx = 0; bx < fPan.blocksX; ++bx)
-					{
-						Assert::AreEqual(fPanSerial.vx(bx, by), fPan.vx(bx, by), 1e-3f,
-							L"F85 parity (+1 px pan): parallel REFINE_BODY vx must match REFINE_BODY_SERIAL");
-						Assert::AreEqual(fPanSerial.vy(bx, by), fPan.vy(bx, by), 1e-3f,
-							L"F85 parity (+1 px pan): parallel REFINE_BODY vy must match REFINE_BODY_SERIAL");
-					}
+					const int cw = 256, ch = 128;
+					auto chroma = [](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); };
+					DejudderGpuPlanes paClean, pbClean;
+					UploadDejudderFrame(gpu, MakeDejudderFrame(cw, ch, [](int x, int y) { return DejudderTexture(x, y); }, chroma), paClean);
+					UploadDejudderFrame(gpu, MakeDejudderFrame(cw, ch, [](int x, int y) { return DejudderTexture(x - 7, y - 3); }, chroma), pbClean);
+
+					Dejudder::MotionWarp warpClean(fixture.Log(), gpu, DejudderTestSettings());
+					Assert::IsTrue(warpClean.Estimate(paClean.planes, pbClean.planes), L"F85 clean (7,3): Estimate must succeed");
+					const DejudderField fClean = DownloadField(gpu, warpClean);
+					int cleanInterior = 0, cleanGood = 0;
+					for (int by = 2; by < fClean.blocksY - 2; ++by)
+						for (int bx = 2; bx < fClean.blocksX - 2; ++bx)
+						{
+							++cleanInterior;
+							if (std::fabs(fClean.vx(bx, by) - 7.0f) <= 0.5f && std::fabs(fClean.vy(bx, by) - 3.0f) <= 0.5f)
+								++cleanGood;
+						}
+					Assert::IsTrue(cleanInterior > 0 && cleanGood * 100 >= cleanInterior * 90,
+						(L"F85 clean (7, 3) half-pel: expected >= 90% within 0.5 px, got " +
+							std::to_wstring(cleanGood) + L"/" + std::to_wstring(cleanInterior)).c_str());
 				}
 
-				double sumVx = 0.0;
-				int panCount = 0;
-				for (int by = 1; by < fPan.blocksY - 1; ++by)
+				// 3) Fine texture over grain with true half-pixel motion (+1 source px = +0.5 half-res px, grain s = 2.0 codes).
+				// Audit D law adds back only the bilinear-removed grain variance so fine texture over grain still refines accurately.
 				{
-					for (int bx = 1; bx < fPan.blocksX - 1; ++bx)
-					{
-						sumVx += static_cast<double>(fPan.vx(bx, by));
-						++panCount;
-					}
+					const float kFineGrainSigmaHalf = 2.0f;
+					// Uniform [-1780, 1780] in 16-bit UNORM -> half-res 8-bit std ~ 2.0 codes.
+					std::mt19937 rngFA(8511u);
+					std::mt19937 rngFB(8512u);
+					std::uniform_int_distribution<int> gFine(-1780, 1780);
+					// Fine texture of amplitude ~6 half-res 8-bit codes (~1542 16-bit units) over grain 2.
+					auto fineTex = [](double x, double y) -> double {
+						return 32768.0
+							+ 1900.0 * std::sin(0.55 * x + 0.30 * y)
+							+ 1700.0 * std::cos(0.42 * x - 0.58 * y);
+					};
+					std::vector<uint16_t> fa(static_cast<size_t>(W) * H);
+					std::vector<uint16_t> fb(static_cast<size_t>(W) * H);
+					for (int y = 0; y < H; ++y)
+						for (int x = 0; x < W; ++x)
+						{
+							const double va = fineTex(static_cast<double>(x), static_cast<double>(y)) + static_cast<double>(gFine(rngFA));
+							const double vb = fineTex(static_cast<double>(x - 1), static_cast<double>(y)) + static_cast<double>(gFine(rngFB));
+							fa[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>((std::max)(4096.0, (std::min)(60000.0, va)));
+							fb[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>((std::max)(4096.0, (std::min)(60000.0, vb)));
+						}
+					DejudderGpuPlanes paFine, pbFine;
+					UploadDejudderFrame(gpu, MakeDejudderFrame(W, H, [&](int x, int y) { return fa[static_cast<size_t>(y) * W + x]; }, flatChroma), paFine);
+					UploadDejudderFrame(gpu, MakeDejudderFrame(W, H, [&](int x, int y) { return fb[static_cast<size_t>(y) * W + x]; }, flatChroma), pbFine);
+
+					Dejudder::Settings sf = s;
+					sf.estQpel = false;
+					Dejudder::MotionWarp warpFine(fixture.Log(), gpu, sf);
+					warpFine.SetSerialSearchForTest(false);
+					warpFine.SetGrainSigmaHalf(kFineGrainSigmaHalf);
+					Assert::IsTrue(warpFine.Estimate(paFine.planes, pbFine.planes), L"F85 fine texture over grain: parallel Estimate must succeed");
+					const DejudderField fFine = DownloadField(gpu, warpFine);
+
+					Dejudder::MotionWarp warpFineSerial(fixture.Log(), gpu, sf);
+					warpFineSerial.SetSerialSearchForTest(true);
+					warpFineSerial.SetGrainSigmaHalf(kFineGrainSigmaHalf);
+					Assert::IsTrue(warpFineSerial.Estimate(paFine.planes, pbFine.planes), L"F85 fine texture over grain: serial Estimate must succeed");
+					const DejudderField fFineSerial = DownloadField(gpu, warpFineSerial);
+					for (int by = 0; by < fFine.blocksY; ++by)
+						for (int bx = 0; bx < fFine.blocksX; ++bx)
+						{
+							Assert::AreEqual(fFineSerial.vx(bx, by), fFine.vx(bx, by), 1e-3f,
+								L"F85 parity (fine texture over grain): parallel REFINE vx must match serial");
+							Assert::AreEqual(fFineSerial.vy(bx, by), fFine.vy(bx, by), 1e-3f,
+								L"F85 parity (fine texture over grain): parallel REFINE vy must match serial");
+						}
+
+					double sumVx = 0.0;
+					int fineCount = 0, fineExactHalf = 0;
+					for (int by = 1; by < fFine.blocksY - 1; ++by)
+						for (int bx = 1; bx < fFine.blocksX - 1; ++bx)
+						{
+							sumVx += static_cast<double>(fFine.vx(bx, by));
+							++fineCount;
+							if (std::fabs(fFine.vx(bx, by) - 1.0f) <= 0.25f && std::fabs(fFine.vy(bx, by)) <= 0.25f)
+								++fineExactHalf;
+						}
+					const double meanVx = fineCount > 0 ? sumVx / static_cast<double>(fineCount) : 0.0;
+					Assert::IsTrue(meanVx >= 0.75 && meanVx <= 1.25 && fineExactHalf * 4 >= fineCount * 3,
+						(L"F85 fine texture over grain: true +1 source px (+0.5 half-res px) shift must refine accurately (meanVx=" +
+							std::to_wstring(meanVx) + L", hit=" + std::to_wstring(fineExactHalf) + L"/" + std::to_wstring(fineCount) + L")").c_str());
 				}
-				const double meanVx = panCount > 0 ? sumVx / static_cast<double>(panCount) : 0.0;
-				Assert::IsTrue(meanVx >= 0.75 && meanVx <= 1.25,
-					L"F85 negative control: true +1 source px (+0.5 half-res px) shift must still converge to ~+1.0 px");
 			}
 
 			// ---- Part B (F86): LowResSearch halves consistencyPixels on the inner matcher ----
 			{
-				// Height 1536 triggers HalvesForSearch() when lowRes == true (1536^2 >= 2 * 1080^2).
-				const int W = 128;
+				// 2048 x 1536 triggers HalvesForSearch() when lowRes == true (1536^2 >= 2 * 1080^2) with full non-degenerate width.
+				const int W = 2048;
 				const int H = 1536;
 				auto flatChroma = [](int, int, int) -> uint16_t { return 32768u; };
 
@@ -373,13 +578,17 @@ namespace VideoProcessorTest
 				Dejudder::Settings sLow = DejudderTestSettings();
 				sLow.lowRes = true;
 				sLow.lowResAll = true;
+				sLow.estCandidates = true;
 				sLow.opticalFlow = true;
+				sLow.opticalFlowCandidate = true;
+				sLow.opticalFlowSeed = true;
+				sLow.pictureArea = false;
 				sLow.consistencyPixels = 2.0f;
 				sLow.generalRates = false;
 				sLow.hostReadable = true;
 
 				Dejudder::MotionWarp lowWarp(fixture.Log(), gpu, sLow);
-				// Inner matcher operates at half size (W/2 x H/2 = 64 x 768).
+				// Inner matcher operates at half size (W/2 x H/2 = 1024 x 768 -> engine halfW=512, halfH=384).
 				lowWarp.SetExternalFlow(SyntheticAheadFlow(W / 2, H / 2, 2, 10, 0, 0, 0, 0));
 				Assert::IsTrue(lowWarp.Estimate(pa.planes, pb.planes), L"F86: lowRes Estimate must succeed");
 
@@ -404,6 +613,94 @@ namespace VideoProcessorTest
 				Assert::AreEqual(2.0f, fullSeed.consistencyPx, 1e-5f,
 					L"F86 negative control: full-res outer matcher keeps unhalved consistencyPixels == 2.0");
 			}
+		}
+
+		TEST_METHOD(MotionAheadProducerReadsQueuedFrameP4ActiveRectAuditCS2)
+		{
+			// Audit C S2: drawn frame seq 10 has 2.39:1 letterbox bars, then a format change at a cut occurs before
+			// queued look-ahead frame seq 14 (which has no SetActivePicture(14) entry yet). ApplyActivePictureToFlow(flow, 14)
+			// must read seq 14's OWN P4 active picture rectangle instead of falling back to older drawn frame 10's bars.
+			constexpr int kW = 3840, kH = 2160;
+			MotionAhead::Producer producer;
+			producer.SetActivePicture(10u, 0, 276, kW, 1884, kW, kH);
+
+			auto makeFlow = []() {
+				MotionAhead::Flow f;
+				f.halfW = kW / 2;
+				f.halfH = kH / 2;
+				f.gridW = (f.halfW + 3) / 4;
+				f.gridH = (f.halfH + 3) / 4;
+				return f;
+			};
+
+			// Case 1: Queued frame 14 cut to full-frame 16:9 (P4 reports no black bars).
+			uint64_t queriedSeq = 0;
+			producer.SetP4ActivePictureReader([&](uint64_t seq, int, int, VpSkeleton::SceneRecordReader::ActivePictureRect& out) {
+				queriedSeq = seq;
+				out = VpSkeleton::SceneRecordReader::ActivePictureRect{};
+				return false;
+			});
+			MotionAhead::Flow flow14Full = makeFlow();
+			producer.ApplyActivePictureToFlow(flow14Full, 14u);
+			Assert::AreEqual(uint64_t(14u), queriedSeq, L"Audit C S2: must query P4 for queued frame seq 14 itself");
+			Assert::IsFalse(flow14Full.hasActiveRect,
+				L"Audit C S2: queued full-frame seq 14 must NOT inherit older drawn frame 10's letterbox rectangle");
+
+			// Case 2: Queued frame 14 cut to 4:3 pillarbox (P4 reports pillarbox bars [480..3360) x [0..2160)).
+			producer.SetP4ActivePictureReader([&](uint64_t seq, int rw, int rh, VpSkeleton::SceneRecordReader::ActivePictureRect& out) {
+				queriedSeq = seq;
+				if (seq == 14u && rw == kW && rh == kH)
+				{
+					out.valid = true;
+					out.left = 480;
+					out.top = 0;
+					out.right = 3360;
+					out.bottom = kH;
+					return true;
+				}
+				return false;
+			});
+			MotionAhead::Flow flow14Pillar = makeFlow();
+			producer.ApplyActivePictureToFlow(flow14Pillar, 14u);
+			Assert::IsTrue(flow14Pillar.hasActiveRect, L"Audit C S2: queued frame 14 must adopt its own P4 pillarbox rect");
+			Assert::IsTrue(flow14Pillar.activeRect[0] > 0 && flow14Pillar.activeRect[2] < flow14Pillar.gridW,
+				L"Audit C S2: pillarbox horizontal bounds must be trimmed from P4");
+			Assert::AreEqual(0, flow14Pillar.activeRect[1], L"Audit C S2: pillarbox must NOT inherit drawn frame 10's top letterbox bar");
+			Assert::AreEqual(flow14Pillar.gridH, flow14Pillar.activeRect[3], L"Audit C S2: pillarbox must NOT inherit drawn frame 10's bottom letterbox bar");
+
+			// Case 3: Exact sequence match for drawn frame 10 still uses frame 10's letterbox bars.
+			MotionAhead::Flow flow10 = makeFlow();
+			producer.ApplyActivePictureToFlow(flow10, 10u);
+			Assert::IsTrue(flow10.hasActiveRect, L"Audit C S2: exact seq 10 entry must still apply its letterbox rect");
+			Assert::AreEqual(0, flow10.activeRect[0]);
+			Assert::IsTrue(flow10.activeRect[1] > 0 && flow10.activeRect[3] < flow10.gridH);
+		}
+
+		TEST_METHOD(CameraGuidanceGpuUsesExactF85GrainCompensatedSubpelLaw)
+		{
+			// Must-Fix #5 (Test Audit MEDIUM #4): verify CameraGuidanceGpu uses the exact same F85 law
+			// score(v) = (1.253314137 * mean_sad)^2 + (1 - w(v)) * s^2 as SEARCH/REFINE/QPEL.
+			const std::string hdr = VpMotion::CameraGuidance::GuidedPassHeaderGlsl();
+			const std::string body = VpMotion::CameraGuidance::GuidedPassBodyGlsl();
+			Assert::IsTrue(hdr.find("vpm_subpel_beats") != std::string::npos,
+				L"CameraGuidanceGpu header must include shared vpm_subpel_beats helper");
+			Assert::IsTrue(body.find("vpm_subpel_beats") != std::string::npos && body.find("vpm_block_grain_s2") != std::string::npos,
+				L"CameraGuidanceGpu body must compare candidates with vpm_subpel_beats + vpm_block_grain_s2");
+
+			const double s = 3.0;
+			const double s2 = s * s;
+			const double wHalf = VpMotion::SubpelBilinearNoiseWeight(0.5, 0.0);
+			Assert::AreEqual(0.5, wHalf, 1e-12);
+			const double wDiag = VpMotion::SubpelBilinearNoiseWeight(0.5, 0.5);
+			Assert::AreEqual(0.25, wDiag, 1e-12);
+			// Equal pure-noise integer vs half-pel: half-pel has lower raw SAD (sqrt(0.75)x), MUST NOT beat integer when s > 0.
+			const double intSad = std::sqrt(2.0) * s / 1.253314137;
+			const double halfSad = std::sqrt(1.5) * s / 1.253314137;
+			Assert::IsFalse(VpMotion::SubpelBeats(halfSad, 0.5, 0.0, intSad, 0.0, 0.0, s2),
+				L"F85 CameraGuidance C++ ref: half-pel pure noise must NOT beat integer shift when s > 0");
+			// Negative control: with s == 0, lower raw SAD wins immediately.
+			Assert::IsTrue(VpMotion::SubpelBeats(halfSad, 0.5, 0.0, intSad, 0.0, 0.0, 0.0),
+				L"F85 negative control: with s == 0, lower raw SAD wins");
 		}
 	};
 }

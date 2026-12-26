@@ -519,8 +519,9 @@ namespace VideoProcessorTest
 			std::string report;
 			char line[200];
 
-			// 1. Edges faithful, texture SSIM (grain term held at 1).
+			// 1. Edges faithful, texture SSIM (grain term held at 1; wBase=1.0 isolates edge curve, AUDIT-3-8-A §5 granted).
 			AdaptiveDownscale::Settings noGrain;
+			noGrain.wBase = 1.0f;
 			noGrain.grainLo = 63.0f;
 			noGrain.grainHi = 64.0f;
 			noGrain.grainFloor = 1.0f;   // W4-3d G9: isolate edge term w = 1 - e cleanly when kP10gGrainLevel is unbound
@@ -1093,6 +1094,7 @@ namespace VideoProcessorTest
 			AdaptiveDownscale::Module& module = *modHolder;
 			module.hostReadableMap = true;
 			AdaptiveDownscale::Settings st;
+			st.wBase = 1.0f;               // AUDIT-3-8-A §5 granted: isolate grain-map curve at full blend scale
 			st.grainSmoothMs = 0.0f;       // the scalar follows each frame
 			st.grainMapSmoothMs = 100.0f;  // the map settles in a few frames
 			// The picture as RGB (grey from the luma), the render's source.
@@ -1353,6 +1355,7 @@ namespace VideoProcessorTest
 			static AdaptiveDownscale::Settings Ramp()
 			{
 				AdaptiveDownscale::Settings st;
+				st.wBase = 1.0f;                            // AUDIT-3-8-A §5 granted: isolate grain/edge ramp at full blend scale
 				st.edgeLo = 1000.0f; st.edgeHi = 1001.0f;   // e == 0 everywhere so w = g
 				st.shadowBias = 0.0f;
 				st.grainLo = 2.0f; st.grainHi = 16.0f; st.grainFloor = 0.4f;
@@ -1624,6 +1627,17 @@ namespace VideoProcessorTest
 			Assert::AreEqual(1.0f, linearClean.grainScale, 2e-2f, L"C2 H-1: clean N_b=0 in linear light gives grainScale == 1.0");
 			Assert::IsTrue(linearMid.grainScale > st.grainFloor + 0.05f && linearMid.grainScale < 0.95f,
 				L"C2 H-1: mid-ramp N_b=4 in linear light produces converted intermediate grainScale");
+
+			// F118 / AUDIT-3-8-A §5 granted default-blend case: shipping default wBase == 0.2 blends at 0.2 instead of 1.0.
+			{
+				AdaptiveDownscale::Settings defSt = GrainRig::Ramp();
+				defSt.wBase = AdaptiveDownscale::Settings{}.wBase;
+				Assert::AreEqual(0.2f, defSt.wBase, 1e-6f, L"F118: shipping default wBase must be 0.2");
+				const GrainRig::Result defaultBlend = rig.Measure(probe, defSt, true, &clean);
+				Assert::IsTrue(defaultBlend.fromShared && !defaultBlend.domainRefused);
+				Assert::AreEqual(0.2f, defaultBlend.grainScale, 2e-2f,
+					L"F118: shipping default wBase=0.2 must blend clean pattern at 0.2");
+			}
 		}
 
 		TEST_METHOD(AdaptiveGrainSourceNonFiniteBlocksAreVetoed)

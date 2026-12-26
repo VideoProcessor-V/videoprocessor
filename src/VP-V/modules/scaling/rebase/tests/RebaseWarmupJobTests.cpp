@@ -705,13 +705,52 @@ namespace VideoProcessorTest
 				Assert::IsFalse(fast.fallbackChanged, L"inForce.Covers fast-path must keep fallback idle");
 				Assert::IsFalse(ctrl.Pending(), L"inForce.Covers fast-path must not re-enter pending");
 
-				// Negative control: changed revision invalidates inForce.Covers -> must hold on native (1.0, 1.0)!
+				// Revision change (AUDIT-3-8-A §5): keeps active re-base without dropping to 1.0 (hold == false),
+				// submits background warm-up with 0 render-thread compiles; a kernel change still invalidates and holds.
 				VpRebaseWarmup::Context revCtx = ctx;
 				revCtx.revision = 8ull;
-				const VpRebaseWarmup::Controller::Outcome miss = ctrl.Frame(true, revCtx, 0.5, 0.5, 0.5, 0.5);
-				Assert::IsTrue(miss.hold && ctrl.Pending(), L"negative control: changed contract revision must miss inForce.Covers and hold");
-				Assert::AreEqual(1.0, miss.x, 1e-12, L"changed contract must hold native x=1.0 (not stale 0.5)");
-				Assert::AreEqual(1.0, miss.y, 1e-12, L"changed contract must hold native y=1.0 (not stale 0.5)");
+				const unsigned long long submitsBeforeRev = ctrl.SubmitAttempts();
+				// Attach sharedCache to a render-thread pl_renderer to prove 0 render-thread compiles across first frames.
+				pl_gpu_set_cache(gpu, sharedCache);
+				pl_renderer renderRr = pl_renderer_create(log, gpu);
+				Assert::IsNotNull(renderRr);
+				const VpRebaseWarmup::Controller::Outcome revOut = ctrl.Frame(true, revCtx, 0.5, 0.5, 0.5, 0.5);
+				Assert::IsFalse(revOut.hold, L"revision change keeps in-force re-base without dropping to 1.0");
+				Assert::AreEqual(0.5, revOut.x, 1e-12, L"revision change must keep active x=0.5 (not drop to 1.0)");
+				Assert::AreEqual(0.5, revOut.y, 1e-12, L"revision change must keep active y=0.5 (not drop to 1.0)");
+				Assert::AreEqual(submitsBeforeRev + 1ull, ctrl.SubmitAttempts(),
+					L"revision change submits background warm-up instead of compiling on render thread");
+				// Wait for the background warm-up to finish so cache object count only reflects render-thread work.
+				for (int i = 0; i < 600 && ctrl.Pending(); ++i)
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
+					const VpRebaseWarmup::Controller::Outcome wOut = ctrl.Frame(true, revCtx, 0.5, 0.5, 0.5, 0.5);
+					Assert::IsFalse(wOut.hold);
+					Assert::AreEqual(0.5, wOut.x, 1e-12);
+					Assert::AreEqual(0.5, wOut.y, 1e-12);
+				}
+				const int objsBeforeRender = pl_cache_objects(sharedCache);
+				// First frames after revision change keep hold == false, x/y == 0.5, and trigger 0 render-thread compiles.
+				for (int f = 0; f < 3; ++f)
+				{
+					const VpRebaseWarmup::Controller::Outcome fOut = ctrl.Frame(true, revCtx, 0.5, 0.5, 0.5, 0.5);
+					Assert::IsFalse(fOut.hold, L"first frames after revision change must not drop to 1.0");
+					Assert::AreEqual(0.5, fOut.x, 1e-12, L"first frames keep active x=0.5");
+					Assert::AreEqual(0.5, fOut.y, 1e-12, L"first frames keep active y=0.5");
+					Assert::IsTrue(pl_render_image(renderRr, &src, &dst, &rparams), L"render-thread frame after revision change succeeds");
+				}
+				Assert::AreEqual(objsBeforeRender, pl_cache_objects(sharedCache),
+					L"0 render-thread compiles in first frames after revision change (warm sharedCache hit)");
+				pl_renderer_destroy(&renderRr);
+				pl_gpu_set_cache(gpu, nullptr);
+
+				// Kernel-change negative control: changing kernel invalidates sourceSignature and MUST hold on native (1.0, 1.0).
+				VpRebaseWarmup::Context kernCtx = ctx;
+				kernCtx.kernel = 2;
+				const VpRebaseWarmup::Controller::Outcome kernMiss = ctrl.Frame(true, kernCtx, 0.5, 0.5, 0.5, 0.5);
+				Assert::IsTrue(kernMiss.hold && ctrl.Pending(), L"negative control: kernel change must miss inForce.Covers and hold");
+				Assert::AreEqual(1.0, kernMiss.x, 1e-12, L"kernel change must hold native x=1.0 (not stale 0.5)");
+				Assert::AreEqual(1.0, kernMiss.y, 1e-12, L"kernel change must hold native y=1.0 (not stale 0.5)");
 				ctrl.Stop();
 			}
 
@@ -875,12 +914,48 @@ namespace VideoProcessorTest
 			Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(sharedCache.c, "rebase", keyCrop),
 				L"background crop-step warm-up must satisfy VpWarmCacheMarker");
 
-			// 4) Negative control: changing sourceSignature (revision 21 -> 22) invalidates inForce and forces hold == true.
-			const VpRebaseWarmup::Context ctxNewSource{ srcCropped, dst1600, rparams, d3d11.d->device, sharedCache.c, true, 22ull, false, -1 };
-			const VpRebaseWarmup::Controller::Outcome oNewSrc = ctrl.Frame(true, ctxNewSource, 0.5, 0.5, 0.5, 0.5);
-			Assert::IsTrue(oNewSrc.hold, L"negative control: changed sourceSignature must force out.hold == true");
-			Assert::AreEqual(1.0, oNewSrc.x, 1e-12);
-			Assert::AreEqual(1.0, oNewSrc.y, 1e-12);
+			// 4) Revision change (21 -> 22, AUDIT-3-8-A §5): keeps active re-base without dropping to 1.0
+			//    (out.hold == false, x/y == 0.5), submits background warm-up, and incurs 0 render-thread compiles
+			//    in first frames; kernel change still invalidates sourceSignature and forces hold == true.
+			const VpRebaseWarmup::Context ctxRevChange{ srcCropped, dst1600, rparams, d3d11.d->device, sharedCache.c, true, 22ull, false, -1 };
+			const unsigned long long submitsBeforeRev = ctrl.SubmitAttempts();
+			const VpRebaseWarmup::Controller::Outcome oRev = ctrl.Frame(true, ctxRevChange, 0.5, 0.5, 0.5, 0.5);
+			Assert::IsFalse(oRev.hold, L"revision change keeps active re-base without dropping to 1.0");
+			Assert::AreEqual(0.5, oRev.x, 1e-12, L"revision change must keep active x=0.5");
+			Assert::AreEqual(0.5, oRev.y, 1e-12, L"revision change must keep active y=0.5");
+			Assert::AreEqual(submitsBeforeRev + 1ull, ctrl.SubmitAttempts(),
+				L"revision change must submit background warm-up");
+			for (int i = 0; i < 600 && ctrl.Pending(); ++i)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				const VpRebaseWarmup::Controller::Outcome wOut = ctrl.Frame(true, ctxRevChange, 0.5, 0.5, 0.5, 0.5);
+				Assert::IsFalse(wOut.hold);
+				Assert::AreEqual(0.5, wOut.x, 1e-12);
+				Assert::AreEqual(0.5, wOut.y, 1e-12);
+			}
+			pl_gpu_set_cache(gpu, sharedCache.c);
+			pl_renderer renderRr2 = pl_renderer_create(log.l, gpu);
+			Assert::IsNotNull(renderRr2);
+			const int objsBeforeRender2 = pl_cache_objects(sharedCache.c);
+			for (int f = 0; f < 3; ++f)
+			{
+				const VpRebaseWarmup::Controller::Outcome fOut = ctrl.Frame(true, ctxRevChange, 0.5, 0.5, 0.5, 0.5);
+				Assert::IsFalse(fOut.hold, L"first frames after revision change keep active re-base with 0 render-thread compiles");
+				Assert::AreEqual(0.5, fOut.x, 1e-12);
+				Assert::AreEqual(0.5, fOut.y, 1e-12);
+				Assert::IsTrue(pl_render_image(renderRr2, &srcCropped, &dst1600, &rparams));
+			}
+			Assert::AreEqual(objsBeforeRender2, pl_cache_objects(sharedCache.c),
+				L"0 render-thread compiles in first frames after revision change on warm sharedCache");
+			pl_renderer_destroy(&renderRr2);
+			pl_gpu_set_cache(gpu, nullptr);
+
+			// Negative control: changing kernel (-1 -> 2) changes sourceSignature and forces hold == true on native (1.0, 1.0).
+			const VpRebaseWarmup::Context ctxNewKernel{ srcCropped, dst1600, rparams, d3d11.d->device, sharedCache.c, true, 22ull, false, 2 };
+			const VpRebaseWarmup::Controller::Outcome oNewKernel = ctrl.Frame(true, ctxNewKernel, 0.5, 0.5, 0.5, 0.5);
+			Assert::IsTrue(oNewKernel.hold, L"negative control: kernel change must force out.hold == true");
+			Assert::AreEqual(1.0, oNewKernel.x, 1e-12);
+			Assert::AreEqual(1.0, oNewKernel.y, 1e-12);
 			ctrl.Stop();
 
 			// 5) 64-key FIFO eviction across 65 keys verified strictly via public SubmitAttempts() + VpWarmCacheMarker.
@@ -1024,8 +1099,9 @@ namespace VideoProcessorTest
 				L"F-07: source plane dimension change must change sourceSignature");
 			Assert::AreNotEqual(sigBase, MakeSourceSignature(1ull, a.src, 2),
 				L"F-07: kernel change must change sourceSignature");
-			Assert::AreNotEqual(sigBase, MakeSourceSignature(2ull, a.src, -1),
-				L"F-07: revision change must change sourceSignature");
+			// AUDIT-3-8-A §5 granted: revision alone does not change sourceSignature (plane size and kernel do).
+			Assert::AreEqual(sigBase, MakeSourceSignature(2ull, a.src, -1),
+				L"F-07: revision alone must not change sourceSignature");
 
 			// F-07: Bucketed warmKey is stable across crop steps (both cropped) and small target resizes
 			// inside the same downscale/shmem bucket when dynamic_constants == true.

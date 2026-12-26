@@ -539,9 +539,11 @@ namespace F34MultiFrameGrainTests
 				&texA, 0, false, false, 16, 1.0, 0.0, rect,
 				VpSkeleton::kRangeLimited, VpSkeleton::kPlaneFormClean, VpSkeleton::kSplitLawMulti);
 
-			Assert::AreNotEqual(hA, hFull, L"range Limited vs Full must produce distinct U1ComputeOnceVariant");
-			Assert::AreNotEqual(hA, hUnstamped, L"range Limited vs Unstamped must produce distinct U1ComputeOnceVariant");
-			Assert::AreNotEqual(hA, hRaw, L"planeForm Clean vs Raw must produce distinct U1ComputeOnceVariant");
+			// Audit C S8: range/planeForm stamps that do not change split pixels MUST collide in U1
+			// so two identical splits with different stamps still trigger the U1 duplicate alarm.
+			Assert::AreEqual(hA, hFull, L"S8: range stamp does not change split pixels and must not hide U1 duplicates");
+			Assert::AreEqual(hA, hUnstamped, L"S8: unstamped range must not hide U1 duplicates");
+			Assert::AreEqual(hA, hRaw, L"S8: planeForm stamp does not change split pixels and must not hide U1 duplicates");
 			Assert::AreNotEqual(hA, hMulti, L"splitLaw Single vs Multi must produce distinct U1ComputeOnceVariant");
 		}
 
@@ -699,13 +701,28 @@ namespace F34MultiFrameGrainTests
 				GrainLevel::ComputeAvailableAhead(d400).ahead,
 				L"400 ms delay must grow look-ahead up to reader target (kAheadCeiling)");
 
-			// Low latency forces 8+0 visibly.
+			// Audit C S3: measured conversion time (conversionMs) must enter preparation time (prepMs = conversionMs + uploadMs + motionMs).
+			{
+				GrainLevel::DynamicLookaheadInput dConv = d250;
+				dConv.conversionMs = 0.0;
+				const GrainLevel::DynamicLookaheadResult rNoConv = GrainLevel::ComputeAvailableAhead(dConv);
+				Assert::AreEqual(3, rNoConv.ahead, L"S3 negative control: without conversion time, 24@60 at 250 ms fits 8+3");
+				dConv.conversionMs = 30.0;   // pushes prepMs from 40 -> 70 ms, dropping usableMs by 30 ms -> 8+2
+				const GrainLevel::DynamicLookaheadResult rWithConv = GrainLevel::ComputeAvailableAhead(dConv);
+				Assert::AreEqual(70.0, rWithConv.prepMs, 1e-6, L"S3: prepMs must include conversionMs + uploadMs + motionMs");
+				Assert::AreEqual(2, rWithConv.ahead, L"S3: measured conversionMs must reduce available ahead when crossing a frame period");
+			}
+
+			// Audit B S2: Low latency uses 10 back + 0 ahead visibly.
 			GrainLevel::DynamicLookaheadInput ll = d350;
 			ll.lowLatency = true;
 			const GrainLevel::DynamicLookaheadResult rLL = GrainLevel::ComputeAvailableAhead(ll);
 			Assert::AreEqual(0, rLL.ahead);
-			Assert::AreEqual(std::string("grain 8+0: low latency"),
-				GrainLevel::FormatCtrlIWindowLine(8, rLL.ahead, rLL.reason, ll.delayBudgetMs));
+			const GrainLevel::ResolvedWindow wLL = GrainLevel::ResolveWindow(GrainLevel::ActiveGrainTier::Full, 4, true);
+			Assert::AreEqual(10, wLL.back, L"Audit B S2: Low latency Full window must use 10 back frames");
+			Assert::AreEqual(0, wLL.ahead, L"Audit B S2: Low latency Full window must use 0 ahead frames");
+			Assert::AreEqual(std::string("grain 10+0: low latency"),
+				GrainLevel::FormatCtrlIWindowLine(wLL.back, rLL.ahead, rLL.reason, ll.delayBudgetMs));
 		}
 
 		TEST_METHOD(DynamicLookahead_SettlingHysteresis_NoOscillationAndAutoRecovery)
@@ -922,9 +939,31 @@ namespace F34MultiFrameGrainTests
 				Assert::IsTrue(rLeanSf.statusLine.find("6+2") == std::string::npos,
 					L"Single-frame mode must not claim multi-frame 6+2");
 
+				// Audit C Must-Fix #2 negative control: active delay hold (250 ms) with 0 neighbours MUST still say single-frame!
+				{
+					GrainLevel::GrainTierLadder sfDelayLadder;
+					GrainLevel::GrainTierStepInput sfIn;
+					sfIn.mode = GrainLevel::GrainSeparationMode::Full;
+					sfIn.sourcePeriodMs = 1000.0 / 24.0;
+					sfIn.delayBudgetMs = 250.0;
+					sfIn.displayHz = 60.0;
+					sfIn.queueAhead = 4;
+					sfIn.multiFrameNeighboursActive = false;
+					sfIn.singleFrameReason = "no neighbour frames";
+					sfIn.nowMs = 0.0;
+					const GrainLevel::GrainTierStepResult rSfDelay = sfDelayLadder.Step(sfIn);
+					Assert::IsTrue(rSfDelay.ctrlIWindowLine.find("single-frame") != std::string::npos,
+						L"Must-Fix #2: Ctrl+I must say single-frame when 0 neighbours are active even with delayBudgetMs > 0");
+					Assert::IsTrue(rSfDelay.ctrlIWindowLine.find("8+4") == std::string::npos && rSfDelay.ctrlIWindowLine.find("8+3") == std::string::npos,
+						L"Must-Fix #2: Ctrl+I must never claim 8+4/8+3 when 0 neighbours are active");
+					Assert::IsTrue(rSfDelay.statusLine.find("single-frame") != std::string::npos,
+						L"Must-Fix #2: StatusLine must say single-frame when 0 neighbours are active even with delayBudgetMs > 0");
+				}
+
 				in.mode = GrainLevel::GrainSeparationMode::Minimal;
 				in.delayBudgetMs = 250.0;
 				in.displayHz = 60.0;
+				in.multiFrameNeighboursActive = true;
 				in.nowMs = 42.0;
 				const GrainLevel::GrainTierStepResult rMin = ladder.Step(in);
 				Assert::AreEqual(6, rMin.window.back);
@@ -976,6 +1015,271 @@ namespace F34MultiFrameGrainTests
 				L"EnsureSlotCount must never shrink live open slots");
 			Assert::AreEqual(6, EarlyUpload::ComputeTargetSlots(6, 10, frame4kBytes, 0),
 				L"Zero byte cap must prevent unbounded slot growth");
+		}
+
+		TEST_METHOD(MustFix1_RealHostPath_PopulateNeighboursAndComposedVectors_Steps43210)
+		{
+			// Real host-path test for Must-Fix #1, A1, A2, S7:
+			//   - Exercises Vpv::GrainSeparationHost::Connection::PopulateNeighboursFromHost over a real SkeletonMemo,
+			//     real kComposedVectors (id 34) owner fill backed by VpComposed::Product + VectorEnginePairSource,
+			//     P13 SourcePlaneSet, and P10 single-frame splits across settled ahead steps 4, 3, 2, 1, 0 and low-latency 10+0.
+			//   - Fails immediately if host wiring (engine / kComposedVectors / P13 / P10) is removed.
+			constexpr int kW = 128;
+			constexpr int kH = 128;
+			constexpr int kGridW = 16;
+			constexpr int kGridH = 16;
+			constexpr double kBlockPx = 8.0;
+
+			struct StubTrustMemo final : VpMotion::IFlowTrustMemo
+			{
+				std::vector<float> trust;
+				StubTrustMemo() : trust(static_cast<size_t>(kGridW) * kGridH, 1.0f) {}
+				const float* CellTrust(float) const override { return trust.data(); }
+				const float* CellTrustBackward(float) const override { return trust.data(); }
+			};
+
+			struct FakeHostVectorEngine final : VpMotion::IVectorEngine
+			{
+				StubTrustMemo trustMemo;
+				std::vector<int16_t> fwdRaw;
+				std::vector<int16_t> bwdRaw;
+				uint64_t minSeq = 1;
+				uint64_t maxSeq = 30;
+
+				FakeHostVectorEngine()
+				{
+					const size_t cells = static_cast<size_t>(kGridW) * kGridH;
+					fwdRaw.resize(cells * 2u);
+					bwdRaw.resize(cells * 2u);
+					for (size_t i = 0; i < cells; ++i)
+					{
+						// +1.0 source px per step forward (32 = 1.0 engine px at enginePxToSource = 1.0), -1.0 backward.
+						fwdRaw[i * 2u] = 32;
+						fwdRaw[i * 2u + 1u] = 0;
+						bwdRaw[i * 2u] = -32;
+						bwdRaw[i * 2u + 1u] = 0;
+					}
+				}
+
+				uint64_t LatestVerifiedFieldSeq() const override { return maxSeq; }
+				uint64_t FieldEra() const override { return 1; }
+				bool FieldOf(uint64_t, VpMotion::VerifiedField&) const override { return false; }
+				float FieldScale() const override { return 1.0f; }
+				bool GlobalFromEngine() const override { return false; }
+				bool EngineGlobal(uint64_t, VpMotion::GlobalVec&) const override { return false; }
+				bool PairSpansSlip(uint64_t, uint64_t) const override { return false; }
+				bool FlowIsCpuResident() const override { return true; }
+				void SetPreEstimateHook(VpMotion::IPreEstimateHook*) override {}
+				bool FlowOf(uint64_t seq, VpMotion::FlowView& out) const override
+				{
+					out = VpMotion::FlowView{};
+					if (seq <= minSeq || seq > maxSeq)
+						return false;
+					out.from = seq - 1u;
+					out.to = seq;
+					out.gridW = kGridW;
+					out.gridH = kGridH;
+					out.blockSize = kBlockPx;
+					out.blockSizeY = kBlockPx;
+					out.rawForward = fwdRaw.data();
+					out.rawBackward = bwdRaw.data();
+					out.rawUnitsPerEnginePx = 32.0;
+					out.enginePxToSource = 1.0;
+					out.enginePxToSourceY = 1.0;
+					out.cellEnginePx = 8;
+					out.engineW = kW;
+					out.engineH = kH;
+					out.trustMemo = &trustMemo;
+					return true;
+				}
+			} fakeEngine;
+
+			pl_fmt_t r16Fmt{};
+			r16Fmt.type = PL_FMT_UNORM;
+			r16Fmt.num_components = 1;
+			r16Fmt.component_depth[0] = 16;
+
+			pl_tex_t dummyTex{};
+			dummyTex.params.w = kW;
+			dummyTex.params.h = kH;
+			dummyTex.params.format = &r16Fmt;
+			dummyTex.params.sampleable = true;
+
+			pl_tex_t dummyBlocksTex{};
+			dummyBlocksTex.params.w = kW / 16;
+			dummyBlocksTex.params.h = kH / 16;
+			dummyBlocksTex.params.format = &r16Fmt;
+			dummyBlocksTex.params.sampleable = true;
+
+			VpSkeleton::SkeletonMemo memo;
+			int hostTag = 0;
+			memo.SetHost(&hostTag);
+			memo.SetRenderThread(std::this_thread::get_id());
+
+			// Register P13 view fill serving valid limited-range SourcePlaneSet for seq 1..30.
+			VpSkeleton::OwnerFill p13Fill;
+			p13Fill.view = true;
+			p13Fill.frameScoped = true;
+			p13Fill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) -> bool {
+				if (req.seq < 1u || req.seq > 30u)
+					return false;
+				auto sp = std::make_shared<Vpv::Capture::SourcePlaneSet>();
+				sp->seq = req.seq;
+				sp->planes = 1;
+				sp->tex[0] = &dummyTex;
+				sp->components[0] = 1;
+				sp->repr.sys = PL_COLOR_SYSTEM_BT_709;
+				sp->repr.levels = PL_COLOR_LEVELS_LIMITED;
+				sp->repr.bits.sample_depth = 16;
+				sp->repr.bits.color_depth = 10;
+				sp->repr.bits.bit_shift = 6;
+				out.gpu.resource = &dummyTex;
+				out.gpu.textureSet = Vpv::Capture::SourcePlanes::FactsTag();
+				out.gpu.keepAlive = sp;
+				out.gpu.width = static_cast<uint32_t>(kW);
+				out.gpu.height = static_cast<uint32_t>(kH);
+				return true;
+			};
+			Assert::IsTrue(
+				memo.RegisterOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu,
+					Vpv::Capture::SourcePlanes::kUnit, std::move(p13Fill))
+				== VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			// Register P10 single-frame view fill matching unified VariantFor (requireRangeStamp = true).
+			pl_bit_encoding r16Bits{};
+			r16Bits.sample_depth = 16;
+			r16Bits.color_depth = 10;
+			r16Bits.bit_shift = 6;
+			const double expectedCu = VpvGpu::CodeUnit(&dummyTex, r16Bits, 10);
+			VpSkeleton::OwnerFill p10Fill;
+			p10Fill.view = true;
+			p10Fill.frameScoped = true;
+			p10Fill.requireRangeStamp = true;
+			p10Fill.variantAxes = GrainSplit::Gpu::VariantOwner::ServedAxes();
+			p10Fill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) -> bool {
+				if (req.variant.splitLaw != VpSkeleton::kSplitLawSingle || req.variant.range == VpSkeleton::kRangeUnstamped)
+					return false;
+				auto f = std::make_shared<GrainSplit::Gpu::Frame>();
+				f->split = &dummyTex;
+				f->blocks = &dummyBlocksTex;
+				f->w = kW;
+				f->h = kH;
+				f->bw = kW / 16;
+				f->bh = kH / 16;
+				f->B = 16;
+				f->scale = 1.0;
+				f->codeUnit = expectedCu;
+				f->component = 0;
+				f->storage = GrainSplit::Storage::Full;
+				f->seq = req.seq;
+				f->version = GrainSplit::kUnitVersion;
+				f->splitLaw = VpSkeleton::kSplitLawSingle;
+				out.gpu.resource = f.get();
+				out.gpu.keepAlive = f;
+				out.gpu.width = static_cast<uint32_t>(kW);
+				out.gpu.height = static_cast<uint32_t>(kH);
+				return true;
+			};
+			Assert::IsTrue(
+				memo.RegisterOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Gpu,
+					GrainSplit::Gpu::kOwnerUnit, std::move(p10Fill))
+				== VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			Vpv::GrainSeparationHost::Connection conn;
+			const uint64_t curSeq = 15u;
+			auto pairOk = [](uint64_t, uint64_t) { return true; };
+
+			// Test ALL FIVE settled ahead windows: 4, 3, 2, 1, 0!
+			for (int ahead : { 4, 3, 2, 1, 0 })
+			{
+				GrainLevel::ResolvedWindow win = GrainLevel::ResolveWindow(GrainLevel::ActiveGrainTier::Full, ahead, false);
+				Assert::AreEqual(8, win.back);
+				Assert::AreEqual(ahead, win.ahead);
+
+				std::vector<GrainSplit::LevelGpu::TemporalNeighbourInput> nbs;
+				conn.PopulateNeighboursFromHost(
+					&hostTag, &memo, &fakeEngine, pairOk,
+					curSeq, kW, kH, PL_COLOR_LEVELS_LIMITED, 1, false, false, 2.0, win, nbs);
+
+				Assert::IsTrue(memo.HasOwnerFill(VpSkeleton::kComposedVectors, VpSkeleton::AcquireForm::Cpu),
+					L"Real host path must register kComposedVectors (id 34) owner fill on SkeletonMemo");
+				Assert::AreEqual(static_cast<size_t>(8 + ahead), nbs.size(),
+					L"Real host path must populate exact settled window (8 back + ahead) neighbours");
+
+				int backCount = 0;
+				int aheadCount = 0;
+				for (const auto& nb : nbs)
+				{
+					Assert::IsNotNull(nb.lumaTex, L"Neighbour must carry P13 luma texture");
+					Assert::IsNotNull(nb.split, L"Neighbour must carry P10 single-frame split");
+					Assert::AreEqual(uint8_t(VpSkeleton::kSplitLawSingle), nb.split->splitLaw,
+						L"Point 1: host neighbour splits must strictly be kSplitLawSingle");
+					Assert::IsTrue(nb.flow.ownedPlane != nullptr && nb.flow.Has(),
+						L"Neighbour must carry real composed vector plane from kComposedVectors (id 34)");
+					Assert::IsTrue(nb.lumaPin != nullptr && nb.splitPin != nullptr,
+						L"Neighbour must pin P13 and P10 keepAlive handles safely");
+					if (nb.offset < 0) ++backCount;
+					if (nb.offset > 0) ++aheadCount;
+				}
+				Assert::AreEqual(8, backCount, L"Exact 8 backward neighbours populated");
+				Assert::AreEqual(ahead, aheadCount, L"Exact settled ahead neighbour count populated");
+			}
+
+			// Audit B S2: Low latency (10 back + 0 ahead) populates 10 backward neighbours and 0 ahead!
+			{
+				const GrainLevel::ResolvedWindow llWin = GrainLevel::ResolveWindow(GrainLevel::ActiveGrainTier::Full, 4, true);
+				Assert::AreEqual(10, llWin.back);
+				Assert::AreEqual(0, llWin.ahead);
+				std::vector<GrainSplit::LevelGpu::TemporalNeighbourInput> llNbs;
+				conn.PopulateNeighboursFromHost(
+					&hostTag, &memo, &fakeEngine, pairOk,
+					curSeq, kW, kH, PL_COLOR_LEVELS_LIMITED, 1, false, true, 2.0, llWin, llNbs);
+				Assert::AreEqual(size_t(10), llNbs.size(), L"Low latency host path must populate 10 back + 0 ahead neighbours");
+				for (const auto& nb : llNbs)
+					Assert::IsTrue(nb.offset < 0 && nb.offset >= -10, L"Low latency neighbours must be strictly backward (-1..-10)");
+			}
+
+			// Negative control 1: removing host vector engine wiring leaves neighbours empty (proves test fails without host wiring!).
+			{
+				const GrainLevel::ResolvedWindow fullWin = GrainLevel::ResolveWindow(GrainLevel::ActiveGrainTier::Full, 4, false);
+				std::vector<GrainSplit::LevelGpu::TemporalNeighbourInput> emptyNbs;
+				conn.PopulateNeighboursFromHost(
+					&hostTag, &memo, nullptr, pairOk,
+					curSeq, kW, kH, PL_COLOR_LEVELS_LIMITED, 1, false, false, 2.0, fullWin, emptyNbs);
+				Assert::IsTrue(emptyNbs.empty(), L"Negative control: absent host vector engine must yield 0 neighbours");
+			}
+
+			// Negative control 2 (S7 / Point 4): unknown range is visibly refused (kComposedVectors & P10).
+			{
+				const GrainLevel::ResolvedWindow fullWin = GrainLevel::ResolveWindow(GrainLevel::ActiveGrainTier::Full, 4, false);
+				std::vector<GrainSplit::LevelGpu::TemporalNeighbourInput> unkNbs;
+				conn.PopulateNeighboursFromHost(
+					&hostTag, &memo, &fakeEngine, pairOk,
+					curSeq, kW, kH, PL_COLOR_LEVELS_UNKNOWN, 1, false, false, 2.0, fullWin, unkNbs);
+				Assert::IsTrue(unkNbs.empty(), L"S7 negative control: PL_COLOR_LEVELS_UNKNOWN must not populate unstamped neighbours");
+
+				const VpSkeleton::VariantKey badCvKey = Vpv::GrainSeparationHost::ComposedVectorVariantFor(
+					VpComposed::Dir::Back, 1, kW, kH, VpSkeleton::kRangeUnstamped);
+				const VpSkeleton::AcquireResult badCvRes = memo.Acquire(
+					VpSkeleton::kComposedVectors, curSeq, VpSkeleton::AcquireForm::Cpu, badCvKey);
+				Assert::IsFalse(badCvRes.Ok(), L"kComposedVectors (id 34) must visibly refuse kRangeUnstamped");
+			}
+
+			// A1 / A2 unified VariantFor & LumaSplitScaleForHeight contract check:
+			{
+				const GrainSplit::Gpu::ActiveRect crop{ 0, 16, 128, 112 };
+				const VpSkeleton::VariantKey kDefault = GrainSplit::Gpu::VariantFor(
+					128, 128, 1.0, 10, crop, 0, VpSkeleton::kRangeLimited, VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
+				const VpSkeleton::VariantKey kClean = GrainSplit::Gpu::VariantFor(
+					128, 128, 1.0, 10, crop, 0, VpSkeleton::kRangeLimited, VpSkeleton::kPlaneFormClean, VpSkeleton::kSplitLawSingle);
+				Assert::IsTrue(kDefault == kClean, L"A1: kPlaneFormClean must equal kPlaneFormDefault so cropped frames never split twice");
+				Assert::AreEqual(1.0, GrainSplit::Gpu::LumaSplitScaleForHeight(720), 1e-12, L"A2: 720p luma split scale must floor at 1.0");
+				Assert::AreEqual(1.0, GrainSplit::Gpu::LumaSplitScaleForHeight(1080), 1e-12, L"A2: 1080p luma split scale must be 1.0");
+				Assert::AreEqual(2.0, GrainSplit::Gpu::LumaSplitScaleForHeight(2160), 1e-12, L"A2: 4K luma split scale must be 2.0");
+				Assert::AreEqual(4.0, GrainSplit::Gpu::LumaSplitScaleForHeight(4320), 1e-12, L"A2: 8K luma split scale must be 4.0");
+			}
+
+			memo.ReleaseGpuSpots();
 		}
 	};
 }

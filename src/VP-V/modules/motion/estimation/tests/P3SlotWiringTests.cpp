@@ -1154,7 +1154,7 @@ namespace P3SlotWiringTest
 		static Dejudder::LaneAheadHostGateInput BaseGateInput()
 		{
 			Dejudder::LaneAheadHostGateInput in;
-			in.keyText = "auto";
+			in.keyText = "on";
 			in.originalPathway = false;
 			in.motionEstimateHeld = false;
 			in.dejudderExtrasAllowed = true;
@@ -1170,13 +1170,21 @@ namespace P3SlotWiringTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(EvaluateLaneAheadHostGateCoversInvalidTokenMatchedRateTdStage6dAndHold)
 		{
-			// Baseline active configuration: keyText="auto" -> effectiveKey="auto", callbackMayEstimate=true.
+			// Baseline active configuration (AUDIT-3-8-A §5 granted): keyText="on" -> effectiveKey="on", callbackMayEstimate=true;
+			// "auto" does not register.
 			Dejudder::LaneAheadHostGateInput base = BaseGateInput();
 			Dejudder::LaneAheadHostGateVerdict g = Dejudder::EvaluateLaneAheadHostGate(base);
-			Assert::AreEqual(std::string("auto"), g.effectiveKey);
+			Assert::AreEqual(std::string("on"), g.effectiveKey);
 			Assert::IsTrue(g.wanted);
 			Assert::IsFalse(g.liveOutputsHeld);
 			Assert::IsTrue(g.callbackMayEstimate);
+			{
+				Dejudder::LaneAheadHostGateInput autoIn = base;
+				autoIn.keyText = "auto";
+				const Dejudder::LaneAheadHostGateVerdict ag = Dejudder::EvaluateLaneAheadHostGate(autoIn);
+				Assert::IsFalse(ag.wanted, L"auto must not register P3 ahead");
+				Assert::IsFalse(ag.callbackMayEstimate, L"auto must not estimate P3 ahead");
+			}
 
 			// P2-2: invalid / unrecognized motionEstimateAheadSpare token must map to "off" (never silently "auto" -> on!).
 			for (const char* bad : { "bogus", "1", "true", "ON", "Auto", "enabled" })
@@ -1203,7 +1211,7 @@ namespace P3SlotWiringTest
 				tdOnly.dejudderWarpRendered = false;
 				tdOnly.dejudderGeometryValid = false;
 				const Dejudder::LaneAheadHostGateVerdict dg = Dejudder::EvaluateLaneAheadHostGate(tdOnly);
-				Assert::AreEqual(std::string("auto"), dg.effectiveKey);
+				Assert::AreEqual(std::string("on"), dg.effectiveKey);
 				Assert::IsTrue(dg.wanted, L"P1-9: standalone TD must not be blocked by dejudderWarpRendered=false");
 				Assert::IsFalse(dg.liveOutputsHeld);
 				Assert::IsTrue(dg.callbackMayEstimate);
@@ -1419,7 +1427,7 @@ namespace P3SlotWiringTest
 			const Dejudder::LaneAheadHostGateVerdict vStageB = Dejudder::EvaluateLaneAheadHostGate(stageB);
 			Assert::IsTrue(vStageB.stageAllowsRegistration, L"Negative control: Stage B rendered warp allows registration");
 			Assert::IsTrue(vStageB.wanted);
-			Assert::AreEqual(std::string("auto"), vStageB.effectiveKey);
+			Assert::AreEqual(std::string("on"), vStageB.effectiveKey);
 			Assert::IsTrue(vStageB.callbackMayEstimate);
 
 			// Negative control 2: standalone matched-rate TD (dejudderExtrasAllowed == false) ignores stale interpolating flag.

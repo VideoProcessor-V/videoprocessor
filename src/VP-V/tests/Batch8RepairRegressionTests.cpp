@@ -12,14 +12,21 @@
 
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
+#include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneGpuJobs.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
+#include <VP-V/modules/input/source_analysis/light_level/LightLevelLut.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectResidualRef.h>
+#include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
 #include <VP-V/modules/repair/deband/DebandYield.h>
 #include <VP-V/modules/repair/deband/VpDebander.h>
 #include <VP-V/modules/repair/grain_split/GrainLevelGpu.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
+#include <VP-V/modules/repair/texture_restore/TextureRestore.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/tests/support/DebandSharedProductsRig.h>
 
@@ -83,11 +90,33 @@ namespace VideoProcessorTest
 			Assert::AreEqual(1.0, scale720, 1e-9, L"F120 negative control: 720p scale must floor at 1.0");
 			Assert::IsTrue(scale4k > scale1080 + 0.5, L"F120 negative control: 4K scale strictly exceeds 1080p scale");
 
-			// (b) 8K clamps at kMaxScale (2.5).
-			Assert::AreEqual(DetailPulse::kMaxScale, DetailPulse::Scale(4320.0), 1e-9,
-				L"F120: DetailPulse::Scale must clamp at kMaxScale for tall planes");
+			// (b) A4 / F120: kMaxScale is 4.0 (fits <32 KB shmem); 8K (4320 lines) reaches full 4.0 and taller planes clamp at 4.0.
+			Assert::AreEqual(4.0, DetailPulse::kMaxScale, 1e-9,
+				L"A4/F120: DetailPulse::kMaxScale must be 4.0");
+			Assert::AreEqual(4.0, DetailPulse::Scale(4320.0), 1e-9,
+				L"A4/F120: DetailPulse::Scale(4320.0) must reach 4.0 at 8K");
+			Assert::AreEqual(DetailPulse::kMaxScale, DetailPulse::Scale(8640.0), 1e-9,
+				L"F120: DetailPulse::Scale must clamp at kMaxScale for taller planes");
 
-			// (c) Non-finite and non-positive planeLines fail closed to 1.0 (M2 guard).
+			// (c) A4: TextureRestore::Scale uses the exact same 1080p-relative scale law and kMaxScale = 4.0.
+			Assert::AreEqual(4.0, TextureRestore::kMaxScale, 1e-9,
+				L"A4: TextureRestore::kMaxScale must be 4.0");
+			Assert::AreEqual(1.0, TextureRestore::Scale(1080.0), 1e-9,
+				L"A4: TextureRestore::Scale(1080.0) must be 1.0");
+			Assert::AreEqual(2.0, TextureRestore::Scale(2160.0), 1e-9,
+				L"A4: TextureRestore::Scale(2160.0) must be 2.0 at 4K");
+			Assert::AreEqual(4.0, TextureRestore::Scale(4320.0), 1e-9,
+				L"A4: TextureRestore::Scale(4320.0) must be 4.0 at 8K");
+			Assert::AreEqual(TextureRestore::kMaxScale, TextureRestore::Scale(8640.0), 1e-9,
+				L"A4: TextureRestore::Scale must clamp at kMaxScale for taller planes");
+			Assert::AreEqual(1.0, TextureRestore::Scale(std::numeric_limits<double>::quiet_NaN()), 1e-9,
+				L"A4: TextureRestore::Scale(NaN) must fail closed to 1.0");
+			Assert::AreEqual(1.0, TextureRestore::Scale(std::numeric_limits<double>::infinity()), 1e-9,
+				L"A4: TextureRestore::Scale(+Inf) must fail closed to 1.0");
+			Assert::AreEqual(1.0, TextureRestore::Scale(0.0), 1e-9,
+				L"A4: TextureRestore::Scale(0.0) must fail closed to 1.0");
+
+			// (d) Non-finite and non-positive planeLines fail closed to 1.0 (M2 guard).
 			Assert::AreEqual(1.0, DetailPulse::Scale(std::numeric_limits<double>::quiet_NaN()), 1e-9,
 				L"F120: DetailPulse::Scale(NaN) must fail closed to 1.0");
 			Assert::AreEqual(1.0, DetailPulse::Scale(std::numeric_limits<double>::infinity()), 1e-9,
@@ -161,15 +190,13 @@ namespace VideoProcessorTest
 				TexGuard p11Zero(gpu, VpvTestSupport::UploadZeroP11(gpu, W, H));
 				Assert::IsNotNull(p11Zero.tex);
 
-				// Batch 3A (F34/F183): VpDebander stamps range, planeForm, and splitLaw onto the P10 VariantKey.
-				VpSkeleton::VariantKey keyScale10 = GrainSplit::Gpu::VariantFor(W, H, 1.0, 10);
-				keyScale10.range = VpSkeleton::kRangeLimited;
-				keyScale10.planeForm = VpSkeleton::kPlaneFormClean;
-				keyScale10.splitLaw = VpSkeleton::kSplitLawSingle;
-				VpSkeleton::VariantKey keyScale05 = GrainSplit::Gpu::VariantFor(W, H, 0.5, 10);
-				keyScale05.range = VpSkeleton::kRangeLimited;
-				keyScale05.planeForm = VpSkeleton::kPlaneFormClean;
-				keyScale05.splitLaw = VpSkeleton::kSplitLawSingle;
+				// Batch 3A + A1 (F34/F183): unified VariantFor stamps limited range and default (=clean) planeForm.
+				const VpSkeleton::VariantKey keyScale10 = GrainSplit::Gpu::VariantFor(
+					W, H, 1.0, 10, {}, 0, VpSkeleton::kRangeLimited, VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
+				const VpSkeleton::VariantKey keyScale05 = GrainSplit::Gpu::VariantFor(
+					W, H, 0.5, 10, {}, 0, VpSkeleton::kRangeLimited, VpSkeleton::kPlaneFormDefault, VpSkeleton::kSplitLawSingle);
+				Assert::AreEqual(1.0, GrainSplit::Gpu::LumaSplitScaleForHeight(H), 1e-9,
+					L"A2/F17: LumaSplitScaleForHeight(720) must equal 1.0");
 				Assert::IsTrue(!(keyScale10 == keyScale05),
 					L"F17 negative control precondition: scale=1.0 and old scale=0.5 P10 keys must be distinct");
 
@@ -384,6 +411,121 @@ namespace VideoProcessorTest
 					L"F16 negative control: low V (bright highlights, 0.5x thr = 3.0) must preserve the 8-code step exact");
 				Assert::IsTrue(diffShadow > diffBright + 0.3,
 					L"F16: shadow debanding must be strictly stronger than bright-area debanding");
+
+				// Audit D S11 (F16 mid-grey zero point): on a real 100-nit gamma 2.4 limited curve, bright skies
+				// around code 480 have raw V ~ 0.29 (which previously dropped to 0.5x -> thr 3.0 and left a 5-code sky
+				// band untouched). Dividing V by mid-grey V_mid keeps bright skies near 1.0x so a 5-code sky step
+				// debands cleanly while dark ramps (code 144, raw V ~ 1.0) still boost to 1.5x.
+				LightLevel::Settings llSdr;
+				llSdr.displayWhiteNits = 100.0;
+				llSdr.sdrTargetNits = 100.0;
+				llSdr.transfer = LightLevel::Transfer::Bt1886;
+				LightLevel::Context llCtx;
+				llCtx.kind = LightLevel::Context::Sdr;
+				llCtx.fullRange = false;
+				const LightLevel::Lut sdrLut = LightLevel::Build(llSdr, llCtx);
+				const float vSky = static_cast<float>(sdrLut.e[480].V);    // ~0.29 on gamma 2.4 limited
+				const float vDark = static_cast<float>(sdrLut.e[144].V);   // ~1.00 on gamma 2.4 limited
+				Assert::IsTrue(vSky > 0.2f && vSky < 0.45f, L"F16 precondition: bright sky code 480 raw V < 0.5");
+				Assert::IsTrue(vDark > 0.8f, L"F16 precondition: dark ramp code 144 raw V > 0.8");
+
+				std::vector<float> skyStepLuma(static_cast<size_t>(W) * H, 480.0f / 1023.0f);
+				for (int y = 0; y < H; ++y)
+					for (int x = 128; x < W; ++x)
+						skyStepLuma[static_cast<size_t>(y) * W + x] = 485.0f / 1023.0f;   // 5-code sky band step
+				tp.initial_data = skyStepLuma.data();
+				TexGuard skyStepTex(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(skyStepTex.tex);
+
+				std::vector<float> p12SkyData(static_cast<size_t>(gw) * gh * 4, 0.0f);
+				std::vector<float> p12DarkData(static_cast<size_t>(gw) * gh * 4, 0.0f);
+				for (size_t i = 0; i < static_cast<size_t>(gw) * gh; ++i)
+				{
+					p12SkyData[i * 4 + 2] = vSky;   p12SkyData[i * 4 + 3] = 1.0f;
+					p12DarkData[i * 4 + 2] = vDark; p12DarkData[i * 4 + 3] = 1.0f;
+				}
+				ltp.initial_data = p12SkyData.data();
+				TexGuard p12SkyTex(gpu, pl_tex_create(gpu, &ltp));
+				ltp.initial_data = p12DarkData.data();
+				TexGuard p12DarkTex(gpu, pl_tex_create(gpu, &ltp));
+				Assert::IsNotNull(p12SkyTex.tex);
+				Assert::IsNotNull(p12DarkTex.tex);
+
+				activeP12 = p12SkyTex.tex;
+				p.sequence = 1603u;
+				pl_frame outSky{};
+				Assert::IsTrue(mod.Apply(gpu, dispatch, makeYcbcrFrame(skyStepTex.tex), p, outSky), L"F16: bright sky P12 Apply must succeed");
+				const std::vector<double> codesSky = downloadCodes(outSky.planes[0].texture);
+				memo.OnSeal(1603u);
+
+				activeP12 = p12DarkTex.tex;
+				p.sequence = 1604u;
+				pl_frame outDark{};
+				Assert::IsTrue(mod.Apply(gpu, dispatch, makeYcbcrFrame(srcTex.tex), p, outDark), L"F16: dark ramp P12 Apply must succeed");
+				const std::vector<double> codesDark = downloadCodes(outDark.planes[0].texture);
+				memo.OnSeal(1604u);
+
+				double diffSky = 0.0;
+				double diffDark = 0.0;
+				for (int y = 24; y < H - 24; ++y)
+				{
+					diffSky += std::fabs(codesSky[static_cast<size_t>(y) * W + 127] - 480.0);
+					diffDark += std::fabs(codesDark[static_cast<size_t>(y) * W + 127] - 500.0);
+				}
+				diffSky /= static_cast<double>(H - 48);
+				diffDark /= static_cast<double>(H - 48);
+
+				Assert::IsTrue(diffSky > 0.2,
+					L"F16 S11: mid-grey normalized V must deband a 5-code bright-sky step (not collapse to 0.5x)");
+				Assert::IsTrue(diffDark > 0.4,
+					L"F16 S11: dark ramp (code 144, V ~ 1.0) must still boost to 1.5x and deband the 8-code step");
+			}
+
+			// ---- Part C (A9): SkeletonGpuDispatcher tap ring fallback emits no idle Released, yet clears cleanly after Engage ----
+			{
+				Vpv::Skeleton::SkeletonGpuDispatcher disp(gpu);
+				auto findTapRing = [](const std::vector<FallbackCatalog::Decision>& decs) -> const FallbackCatalog::Decision* {
+					for (const auto& d : decs)
+						if (d.id == "skeleton tap ring")
+							return &d;
+					return nullptr;
+				};
+				// 1. Idle (never engaged): must NOT emit a spurious Released("skeleton tap ring") entry.
+				const std::vector<FallbackCatalog::Decision> idleDecs = disp.Fallbacks();
+				Assert::IsNull(findTapRing(idleDecs),
+					L"A9: unengaged SkeletonGpuDispatcher must not emit an idle Released entry for skeleton tap ring");
+
+				// 2. Engage via ring > kMaxTapRing - 1 (raw > 7), then clear via Release() -> emits Released ONCE.
+				disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(new VpLaneProducts::GrainSplitKernel()));
+				const VpSkeleton::Registry reg = VpSkeleton::SkeletonProducts(false);
+				VpSkeleton::Graph bigGraph;
+				bigGraph.valid = true;
+				VpSkeleton::Node n{};
+				n.id = VpSkeleton::kP10GrainSplit;
+				n.backend = VpSkeleton::Backend::GpuCompute;
+				n.ring = static_cast<uint8_t>(Vpv::Skeleton::SkeletonGpuDispatcher::kMaxTapRing + 2u);
+				n.livePool = 1u;
+				bigGraph.nodes.push_back(n);
+				VpSkeleton::TierPlan plan;
+				VpSkeleton::TierEntry te{};
+				te.id = VpSkeleton::kP10GrainSplit;
+				te.backend = VpSkeleton::Backend::GpuCompute;
+				te.grant = VpSkeleton::Grant::Lane;
+				plan.entries.push_back(te);
+				(void)disp.Configure(bigGraph, reg, plan, VpSkeleton::Dims{ 64u, 64u });
+				const std::vector<FallbackCatalog::Decision> engDecs = disp.Fallbacks();
+				const FallbackCatalog::Decision* eng = findTapRing(engDecs);
+				Assert::IsNotNull(eng, L"A9: clamped tap ring must emit an Engaged decision");
+				Assert::IsTrue(eng->engaged, L"A9: clamped tap ring decision must be Engaged");
+
+				// 3. Release/clear: emits Released ONCE so an engaged line clears cleanly, then returns to silent idle.
+				disp.Release();
+				const std::vector<FallbackCatalog::Decision> relDecs = disp.Fallbacks();
+				const FallbackCatalog::Decision* rel = findTapRing(relDecs);
+				Assert::IsNotNull(rel, L"A9: clearing an engaged tap ring fallback must emit Released once");
+				Assert::IsFalse(rel->engaged, L"A9: clearing decision must be Released (engaged == false)");
+				const std::vector<FallbackCatalog::Decision> afterDecs = disp.Fallbacks();
+				Assert::IsNull(findTapRing(afterDecs), L"A9: subsequent Fallbacks() after release must not repeat idle Released");
 			}
 		}
 
@@ -471,6 +613,281 @@ namespace VideoProcessorTest
 			Assert::IsTrue(std::isfinite(bStrong.intSnr), L"F150 negative control: strong-chroma intSnr must be finite");
 			Assert::IsTrue(bStrong.intSnr > bStrong.lumaIntSnr + 5.0f,
 				L"F150 negative control: real strong chroma object must still substantially boost intSnr");
+		}
+
+		// F174 Half B: DejudderWarp frame-trust pass skips the unused coarse brightness histogram
+		// (hist_a, hist_b, cut_hist, hist_bins_) when U7_SCENE is active, while keeping it on the
+		// standalone !u7Known path (in-test negative control on the exact same textures) and preserving
+		// U7 cut detection.
+		BEGIN_TEST_METHOD_ATTRIBUTE(F174HalfB_FrameTrustSkipsCoarseHistogramWhenU7SceneActive)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F174HalfB_FrameTrustSkipsCoarseHistogramWhenU7SceneActive)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"F174: WARP GPU fixture failed");
+			pl_gpu gpu = fixture.Gpu();
+			Assert::IsNotNull(gpu);
+
+			const pl_fmt fmt16 = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16,
+				static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE));
+			Assert::IsNotNull(fmt16, L"F174: R16 format unavailable");
+
+			const int W = 128, H = 128;
+			std::vector<uint16_t> dataA(static_cast<size_t>(W) * H, 0u);
+			std::vector<uint16_t> dataB(static_cast<size_t>(W) * H, 0u);
+			for (int y = 0; y < H; ++y)
+			{
+				for (int x = 0; x < W; ++x)
+				{
+					const int cA = 160 + ((x * 5 + y * 3) % 480);
+					const int xShifted = (x + 2 < W) ? (x + 2) : (W - 1);
+					const int cB = 160 + ((xShifted * 5 + y * 3) % 480);
+					dataA[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(cA << 6);
+					dataB[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(cB << 6);
+				}
+			}
+
+			auto makeLumaTex = [&](const std::vector<uint16_t>& pixels) -> pl_tex {
+				pl_tex_params tp{};
+				tp.w = W;
+				tp.h = H;
+				tp.format = fmt16;
+				tp.sampleable = true;
+				tp.initial_data = pixels.data();
+				return pl_tex_create(gpu, &tp);
+			};
+			pl_tex texA = makeLumaTex(dataA);
+			pl_tex texB = makeLumaTex(dataB);
+			struct TexGuard
+			{
+				pl_gpu g;
+				pl_tex* a;
+				pl_tex* b;
+				~TexGuard()
+				{
+					if (g && a && *a) pl_tex_destroy(g, a);
+					if (g && b && *b) pl_tex_destroy(g, b);
+				}
+			} guard{ gpu, &texA, &texB };
+			Assert::IsNotNull(texA);
+			Assert::IsNotNull(texB);
+
+			Dejudder::Planes planeA{};
+			planeA.luma = texA;
+			planeA.sequence = 1u;
+			Dejudder::Planes planeB{};
+			planeB.luma = texB;
+			planeB.sequence = 2u;
+
+			Dejudder::Settings settings{};
+			settings.regionalHold = true;
+			settings.globalPrior = false;
+			settings.fadeMatch = false;
+			settings.pictureArea = false;
+			settings.hostReadable = true;
+
+			struct DebugLogGuard
+			{
+				TargetLutGpuFixture& fix;
+				explicit DebugLogGuard(TargetLutGpuFixture& f) : fix(f) {}
+				void Attach(std::string* sink)
+				{
+					pl_log_params lp{};
+					lp.log_level = PL_LOG_DEBUG;
+					lp.log_priv = sink;
+					lp.log_cb = [](void* priv, enum pl_log_level, const char* msg) {
+						if (priv && msg)
+							*static_cast<std::string*>(priv) += std::string(msg) + "\n";
+					};
+					pl_log_update(fix.Log(), &lp);
+				}
+				~DebugLogGuard() { fix.CaptureLog(nullptr); }
+			} logGuard(fixture);
+
+			// 1. Protected leg: regionalHold=true + U7_SCENE active -> no coarse histogram bindings or code.
+			std::string u7Log;
+			logGuard.Attach(&u7Log);
+			{
+				Dejudder::MotionWarp warpU7(fixture.Log(), gpu, settings);
+				bool injectCut = false;
+				warpU7.SetSceneVerdictReader([&injectCut](uint64_t, bool& cut, bool& fade, const char**) -> bool {
+					cut = injectCut;
+					fade = false;
+					return true;
+				});
+				warpU7.SetSkeletonMemo(nullptr, 2u);
+				Assert::IsTrue(warpU7.Estimate(planeA, planeB), L"F174: U7_SCENE Estimate must succeed");
+				Assert::AreEqual(uint64_t(1), warpU7.U7SceneHits(), L"F174: U7_SCENE verdict must be consumed");
+				Assert::IsTrue(u7Log.find("hist_a") == std::string::npos
+					&& u7Log.find("hist_b") == std::string::npos
+					&& u7Log.find("cut_hist") == std::string::npos,
+					L"F174 Half B: frame-trust pass must skip coarse histogram bindings when U7_SCENE is active");
+
+				// Verify U7 cut still triggers hold cleanly under the guarded shader.
+				injectCut = true;
+				planeB.sequence = 3u;
+				warpU7.SetSkeletonMemo(nullptr, 3u);
+				Assert::IsTrue(warpU7.Estimate(planeA, planeB), L"F174: U7 cut Estimate must succeed");
+				pl_gpu_finish(gpu);
+				float trustPx[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+				pl_tex_transfer_params dl{};
+				dl.tex = warpU7.FrameTrust();
+				dl.ptr = trustPx;
+				Assert::IsNotNull(dl.tex);
+				Assert::IsTrue(pl_tex_download(gpu, &dl), L"F174: download FrameTrust");
+				Assert::AreEqual(0.0f, trustPx[0], 1e-5f, L"F174: U7 cut must report 0.0 trust share");
+				Assert::AreEqual(0.0f, trustPx[1], 1e-5f, L"F174: U7 cut must report 0.0 strength scale");
+			}
+
+			// 2. Negative control (exact same textures & regionalHold=true, but !u7Known):
+			//    standalone path MUST still compile and bind hist_a / hist_b / cut_hist.
+			std::string standaloneLog;
+			logGuard.Attach(&standaloneLog);
+			{
+				planeB.sequence = 4u;
+				Dejudder::MotionWarp warpPlain(fixture.Log(), gpu, settings);
+				Assert::IsTrue(warpPlain.Estimate(planeA, planeB), L"F174 negative control: standalone Estimate must succeed");
+				pl_gpu_finish(gpu);
+				Assert::IsTrue(standaloneLog.find("hist_a") != std::string::npos
+					&& standaloneLog.find("hist_b") != std::string::npos
+					&& standaloneLog.find("cut_hist") != std::string::npos,
+					L"F174 negative control: standalone (!U7_SCENE) frame-trust pass must still bind coarse histogram");
+			}
+		}
+
+		// A2 / F17: at <=720p (RegionEvidence::BlockSizeFor(h) == 8), lane P10 GrainSplitKernel uses
+		// LumaSplitScaleForHeight(h) == 1.0 (B == 16) while lane P11 RegionStatsKernel keeps B == 8.
+		// Verify P10 + P11 configure, dispatch, and consume nested P10 bands (BandsUsed() == true) without mismatch.
+		BEGIN_TEST_METHOD_ATTRIBUTE(A2_720pNestedBlockGrid_LaneP10AndP11AgreeWithoutMismatch)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(A2_720pNestedBlockGrid_LaneP10AndP11AgreeWithoutMismatch)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"A2: WARP GPU fixture failed");
+			pl_gpu gpu = fixture.Gpu();
+			Assert::IsNotNull(gpu);
+
+			// 128 x 64 exercises the <=720p branch: BlockSizeFor(64) == 8, LumaSplitScaleForHeight(64) == 1.0, BlockFor(1.0) == 16.
+			const VpSkeleton::Dims dims{ 128u, 64u };
+			Assert::AreEqual(8, RegionEvidence::BlockSizeFor(int(dims.height)), L"precondition: P11 B == 8 for <=720p");
+			Assert::AreEqual(1.0, GrainSplit::Gpu::LumaSplitScaleForHeight(int(dims.height)), 0.0, L"precondition: P10 scale == 1.0");
+			Assert::AreEqual(16, GrainSplit::Gpu::BlockFor(GrainSplit::Gpu::LumaSplitScaleForHeight(int(dims.height))),
+				L"precondition: P10 B == 16");
+
+			// Mirror SkeletonModule::Bundle::MakeRegistry at <=720p (P10 keeps shift 4; P11/P12 use shift 3).
+			VpSkeleton::Registry tap = VpLaneProducts::TapFormProducts(VpSkeleton::SkeletonProducts(true), 8);
+			std::vector<VpSkeleton::ProductDecl> decls = tap.All();
+			for (VpSkeleton::ProductDecl& p : decls)
+			{
+				if (p.id == VpSkeleton::kP10GrainSplit)
+				{
+					const size_t n = p.size.termCount < p.size.terms.size() ? size_t(p.size.termCount) : p.size.terms.size();
+					for (size_t i = 0; i < n; ++i)
+						if (p.size.terms[i].shift == 3u)
+							p.size.terms[i].shift = 4u;
+				}
+			}
+			const VpSkeleton::Registry reg(std::move(decls));
+
+			VpSkeleton::ConsumerDecl c;
+			c.id = 1;
+			VpSkeleton::AddConsume(c, VpSkeleton::kP11RegionBlockStats);
+			VpSkeleton::GraphSettings gs;
+			gs.dims = dims;
+			gs.queueDepth = 4;
+			gs.laneLead = 1;
+			const VpSkeleton::Graph graph = VpSkeleton::BuildGraph(reg, std::vector<VpSkeleton::ConsumerDecl>{ c }, gs);
+			VpSkeleton::TierPlan plan;
+			for (VpSkeleton::ProductId id : { VpSkeleton::kP10GrainSplit, VpSkeleton::kP11RegionBlockStats })
+			{
+				VpSkeleton::TierEntry e;
+				e.id = id;
+				e.backend = VpSkeleton::Backend::GpuCompute;
+				e.grant = VpSkeleton::Grant::Lane;
+				plan.entries.push_back(e);
+			}
+
+			Vpv::Skeleton::SkeletonGpuDispatcher disp(gpu, true);
+			auto* grainKernel = new VpLaneProducts::GrainSplitKernel(GrainSplit::Storage::Compact);
+			auto* regionKernel = new VpLaneProducts::RegionStatsKernel();
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(grainKernel));
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(regionKernel));
+			Assert::IsTrue(disp.Configure(graph, reg, plan, dims), L"A2: <=720p P10(B=16) + P11(B=8) Configure must succeed");
+
+			const VpSkeleton::Node* n10 = nullptr;
+			const VpSkeleton::Node* n11 = nullptr;
+			for (const VpSkeleton::Node& n : graph.nodes)
+			{
+				if (n.id == VpSkeleton::kP10GrainSplit) n10 = &n;
+				if (n.id == VpSkeleton::kP11RegionBlockStats) n11 = &n;
+			}
+			Assert::IsNotNull(n10);
+			Assert::IsNotNull(n11);
+
+			std::vector<uint16_t> codes(static_cast<size_t>(dims.width) * dims.height, 0u);
+			uint32_t seed = 202612u;
+			for (size_t i = 0; i < codes.size(); ++i)
+			{
+				seed = seed * 1664525u + 1013904223u;
+				codes[i] = static_cast<uint16_t>(240 + int((seed >> 16) % 61u));
+			}
+			const uint64_t seq = uint64_t(n10->ring) * 2u;   // maps cleanly to ringSlot 0 (seq % ring == 0)
+			VpSkeleton::SourceFrameView view{};
+			view.seq = seq;
+			view.luma = codes.data();
+			view.width = dims.width;
+			view.height = dims.height;
+			view.strideSamples = dims.width;
+			view.msbShift = 6u;
+
+			VpSkeleton::LaneJobContext job10{};
+			job10.node = n10;
+			job10.seq = seq;
+			job10.ringSlot = 0;
+			job10.source = &view;
+			const uint32_t steps10 = VpLaneProducts::StepsFor(VpSkeleton::kP10GrainSplit, dims);
+			for (uint32_t s = 0; s < steps10; ++s)
+				Assert::IsTrue(disp.Dispatch(job10, s, steps10), L"A2: P10 lane step must succeed at <=720p");
+
+			// Confirm P10 produced 8x4 blocks (B=16, scale=1.0).
+			const GrainSplit::Gpu::Frame& p10Frame = grainKernel->LastFrame(false);
+			Assert::AreEqual(16, p10Frame.B, L"A2: P10 lane frame must use B=16 at <=720p");
+			Assert::AreEqual(1.0, p10Frame.scale, 0.0, L"A2: P10 lane frame must use scale=1.0 at <=720p");
+			Assert::AreEqual(8, p10Frame.bw, L"A2: P10 block grid width == 128/16 == 8");
+			Assert::AreEqual(4, p10Frame.bh, L"A2: P10 block grid height == 64/16 == 4");
+
+			// Run P11 (B=8, grid 16x8) consuming P10's 8x4 nested blocks.
+			VpSkeleton::SlotSet set10(VpSkeleton::kP10GrainSplit, uint16_t(n10->ring), uint16_t(n10->livePool));
+			VpSkeleton::LaneInputs pins{};
+			pins.count = n11->inputCount;
+			for (size_t k = 0; k < n11->inputCount; ++k)
+			{
+				pins.liveIndex[k] = -1;
+				pins.seqs[k] = seq;
+				pins.sets[k] = (n11->inputs[k].product == VpSkeleton::kP10GrainSplit) ? &set10 : nullptr;
+			}
+			VpSkeleton::LaneJobContext job11{};
+			job11.node = n11;
+			job11.seq = seq;
+			job11.ringSlot = 0;
+			job11.source = &view;
+			job11.inputs = &pins;
+			Assert::IsTrue(disp.Dispatch(job11, 0, 1), L"A2: P11 lane step must succeed consuming nested P10 B=16 bands");
+			Assert::IsTrue(regionKernel->BandsUsed(), L"A2: P11 must accept nested <=720p P10 (B=16) bands without fallback");
+			Assert::IsTrue(regionKernel->BandsWhy().empty(), L"A2: P11 BandsWhy must be empty when nested bands succeed");
+
+			// Negative control: P11 without P10 input must visibly report !BandsUsed().
+			pins.count = 0;
+			job11.seq = seq + 1u;
+			view.seq = seq + 1u;
+			const uint32_t steps11 = VpLaneProducts::StepsFor(VpSkeleton::kP11RegionBlockStats, dims);
+			for (uint32_t s = 0; s < steps11; ++s)
+				Assert::IsTrue(disp.Dispatch(job11, s, steps11), L"A2 negative control: P11 without P10 still runs");
+			Assert::IsFalse(regionKernel->BandsUsed(), L"A2 negative control: missing P10 must report BandsUsed() == false");
+			disp.Release();
+			pl_gpu_finish(gpu);
 		}
 	};
 }

@@ -107,14 +107,23 @@ namespace RebaseWarmupTest
 
 		TEST_METHOD(SlowWarmupKeepsHoldingAndSaysSoOnce)
 		{
+			// SID-23 (AUDIT-3-8-A §5 granted): Pending at any time keeps holding on the current path
+			// (allow=false, bypass=false, failed=false, pending=true, visibleNotice=true), logs once, and Ready releases.
 			Gate gate;
 			gate.Evaluate(true, "k", "1920x1080", Status::Missing, 0.0);
 			const Step slow = gate.Evaluate(true, "k", "1920x1080", Status::Pending, Gate::kTimeoutSeconds + 1.0);
 			Assert::IsFalse(slow.allow);
-			Assert::IsTrue(slow.failed);
-			Assert::IsTrue(slow.log.find("taking too long") != std::string::npos);
+			Assert::IsFalse(slow.bypass);
+			Assert::IsFalse(slow.failed);
+			Assert::IsTrue(slow.pending);
+			Assert::IsTrue(slow.visibleNotice);
+			Assert::IsFalse(slow.log.empty(), L"slow warm-up logs once");
 			const Step again = gate.Evaluate(true, "k", "1920x1080", Status::Pending, Gate::kTimeoutSeconds + 2.0);
 			Assert::IsFalse(again.allow);
+			Assert::IsFalse(again.bypass);
+			Assert::IsFalse(again.failed);
+			Assert::IsTrue(again.pending);
+			Assert::IsTrue(again.visibleNotice);
 			Assert::IsTrue(again.log.empty());
 			const Step done = gate.Evaluate(true, "k", "1920x1080", Status::Ready, Gate::kTimeoutSeconds + 3.0);
 			Assert::IsTrue(done.allow, L"a late completion is still honoured");
@@ -166,52 +175,67 @@ namespace RebaseWarmupTest
 
 		TEST_METHOD(TimeoutWordingDoesNotClaimNativeFrames)
 		{
+			// SID-23 (AUDIT-3-8-A §5 granted): Pending holds with visible notice (never claims native, no on-demand bypass).
 			Gate gate;
 			gate.Evaluate(true, "k", "1920x1080", Status::Missing, 0.0);
 			const Step slow = gate.Evaluate(true, "k", "1920x1080", Status::Pending, Gate::kTimeoutSeconds + 1.0);
+			Assert::IsFalse(slow.allow);
+			Assert::IsFalse(slow.bypass);
+			Assert::IsFalse(slow.failed);
+			Assert::IsTrue(slow.pending);
+			Assert::IsTrue(slow.visibleNotice);
 			Assert::IsTrue(slow.status.find("native") == std::string::npos);
 			Assert::IsTrue(slow.status.find("current path") != std::string::npos);
-			Assert::IsTrue(slow.log.find("1 of 3") != std::string::npos);
+			Assert::IsFalse(slow.log.empty());
 		}
 
-		// Finding 1(a): a warm-up that stays Pending is bounded; timeouts count as failures.
+		// SID-23 (AUDIT-3-8-A §5 granted): a warm-up that stays Pending never triggers an on-demand render-thread
+		// compile; it keeps holding with visibleNotice=true, logs once, and Ready releases cleanly.
 		TEST_METHOD(PendingForeverIsLetThroughVisiblyAfterTheBudget)
 		{
 			Gate gate;
 			gate.Evaluate(true, "k", "1920x1080", Status::Missing, 0.0);
 			for (double t = 10.0; t <= 130.0; t += 10.0)
-				Assert::IsFalse(gate.Evaluate(true, "k", "1920x1080", Status::Pending, t).allow, L"held inside the budget");
+				Assert::IsFalse(gate.Evaluate(true, "k", "1920x1080", Status::Pending, t).allow, L"held while pending");
 			const Step late = gate.Evaluate(true, "k", "1920x1080", Status::Pending, 140.0);
-			Assert::IsTrue(late.allow);
-			Assert::IsTrue(late.bypass);
-			Assert::IsTrue(late.status.find("on demand") != std::string::npos);
-			Assert::IsTrue(late.log.find("on demand") != std::string::npos);
-			const Step next = gate.Evaluate(true, "k", "1920x1080", Status::Pending, 141.0);
-			Assert::IsTrue(next.allow);
-			Assert::IsTrue(next.log.empty(), L"logged once");
-			Assert::IsFalse(next.status.empty(), L"visible every frame");
+			Assert::IsFalse(late.allow);
+			Assert::IsFalse(late.bypass);
+			Assert::IsFalse(late.failed);
+			Assert::IsTrue(late.pending);
+			Assert::IsTrue(late.visibleNotice);
+			Assert::IsFalse(late.status.empty());
+			Assert::IsTrue(late.log.empty(), L"notice already logged once");
+			const Step done = gate.Evaluate(true, "k", "1920x1080", Status::Ready, 141.0);
+			Assert::IsTrue(done.allow, L"Ready releases pending hold");
+			Assert::IsFalse(done.bypass);
+			Assert::IsTrue(done.status.empty());
 		}
 
-		// Each 45 s timeout is one counted, logged failure, visible well before the 135 s hold budget; removing
-		// the failure counting makes the "N of 3" log and the failed/"taking too long" status disappear.
+		// SID-23 (AUDIT-3-8-A §5 granted): Pending past kTimeoutSeconds keeps holding without failing/bypassing,
+		// emits the visible notice once, and Ready releases cleanly.
 		TEST_METHOD(TimeoutsAreCountedAndLoggedBeforeTheBudget)
 		{
 			Gate gate;
 			gate.Evaluate(true, "k", "1920x1080", Status::Missing, 0.0);
 			const Step t1 = gate.Evaluate(true, "k", "1920x1080", Status::Pending, 46.0);
 			Assert::IsFalse(t1.allow);
-			Assert::IsFalse(t1.bypass, L"still before the budget");
-			Assert::IsTrue(t1.failed);
-			Assert::IsTrue(t1.log.find("1 of 3") != std::string::npos);
-			Assert::IsTrue(t1.status.find("taking too long") != std::string::npos);
+			Assert::IsFalse(t1.bypass);
+			Assert::IsFalse(t1.failed);
+			Assert::IsTrue(t1.pending);
+			Assert::IsTrue(t1.visibleNotice);
+			Assert::IsFalse(t1.log.empty(), L"visible notice logged once");
+			Assert::IsFalse(t1.status.empty());
 			const Step mid = gate.Evaluate(true, "k", "1920x1080", Status::Pending, 60.0);
 			Assert::IsFalse(mid.allow);
-			Assert::IsTrue(mid.log.empty(), L"logged once per failure");
+			Assert::IsTrue(mid.pending && mid.visibleNotice);
+			Assert::IsTrue(mid.log.empty(), L"logged once");
 			const Step t2 = gate.Evaluate(true, "k", "1920x1080", Status::Pending, 92.0);
 			Assert::IsFalse(t2.allow);
-			Assert::IsFalse(t2.bypass, L"still before the budget");
-			Assert::IsTrue(t2.failed);
-			Assert::IsTrue(t2.log.find("2 of 3") != std::string::npos);
+			Assert::IsFalse(t2.bypass);
+			Assert::IsFalse(t2.failed);
+			Assert::IsTrue(t2.pending && t2.visibleNotice);
+			Assert::IsTrue(t2.log.empty());
+			Assert::IsTrue(gate.Evaluate(true, "k", "1920x1080", Status::Ready, 93.0).allow);
 		}
 
 		// Finding 1(b): a key the worker never accepts (Missing for ever) is bounded too.
@@ -260,8 +284,11 @@ namespace RebaseWarmupTest
 			for (double t = 111.0; t <= 231.0; t += 10.0)
 				Assert::IsFalse(gate.Evaluate(true, "b", "1280x720", Status::Pending, t).allow, L"a fresh budget from 101 s");
 			const Step late = gate.Evaluate(true, "b", "1280x720", Status::Pending, 240.0);
-			Assert::IsTrue(late.allow);
-			Assert::IsTrue(late.bypass);
+			Assert::IsFalse(late.allow);
+			Assert::IsFalse(late.bypass);
+			Assert::IsFalse(late.failed);
+			Assert::IsTrue(late.pending && late.visibleNotice);
+			Assert::IsTrue(gate.Evaluate(true, "b", "1280x720", Status::Ready, 241.0).allow);
 		}
 
 		TEST_METHOD(LateReadyAfterABypassIsHonouredAndClearsTheStatus)

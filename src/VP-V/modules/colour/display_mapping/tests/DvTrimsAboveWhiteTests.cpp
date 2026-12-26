@@ -336,6 +336,65 @@ namespace Tests
 				return Y > 0.0 && DolbyVisionTrims::PqFromNits(Y) / DolbyVisionTrims::PqFromNits(s.peakNits) <= 1.0;
 			};
 			int compared = 0;
+			int guardedCappedL2 = 0, guardedCappedL8 = 0, guardedCappedIctcp = 0;
+			auto verifyPeakChannelGuard = [](const double orig[3], const double unguarded[3], const double guarded[3],
+				const Signal& s, const DvDolbyStyle::IctcpSignal* isOpt, int& cappedCount, const wchar_t* label)
+			{
+				double uMax = 0.0, gMax = 0.0, origMax = 0.0;
+				double uLin[3], gLin[3];
+				for (int c = 0; c < 3; ++c)
+				{
+					const double oL = DolbyVisionTrims::ToNits(orig[c], s);
+					uLin[c] = DolbyVisionTrims::ToNits(unguarded[c], s);
+					gLin[c] = DolbyVisionTrims::ToNits(guarded[c], s);
+					if (oL > origMax) origMax = oL;
+					if (uLin[c] > uMax) uMax = uLin[c];
+					if (gLin[c] > gMax) gMax = gLin[c];
+				}
+				if (origMax <= s.peakNits + 1e-6)
+					Assert::IsTrue(gMax <= s.peakNits + 1e-3, label);
+				if (origMax <= s.peakNits + 1e-6 && uMax > s.peakNits + 1e-3)
+				{
+					++cappedCount;
+					if (isOpt)
+					{
+						// ICtCp path pulls (Ct, Cp) radially at constant I2: verify zero ICtCp hue shift.
+						double uPos[3], gPos[3], uIc[3], gIc[3];
+						for (int c = 0; c < 3; ++c)
+						{
+							uPos[c] = uLin[c] > 0.0 ? uLin[c] : 0.0;
+							gPos[c] = gLin[c] > 0.0 ? gLin[c] : 0.0;
+						}
+						DvDolbyStyle::ToIctcp(uPos, isOpt->toLms, uIc);
+						DvDolbyStyle::ToIctcp(gPos, isOpt->toLms, gIc);
+						const double uNorm = std::hypot(uIc[1], uIc[2]);
+						const double gNorm = std::hypot(gIc[1], gIc[2]);
+						if (uNorm > 1e-4 && gNorm > 1e-4)
+						{
+							const double sinAngle = std::fabs(uIc[1] * gIc[2] - uIc[2] * gIc[1]) / (uNorm * gNorm);
+							const double cosAngle = (uIc[1] * gIc[1] + uIc[2] * gIc[2]) / (uNorm * gNorm);
+							Assert::IsTrue(cosAngle > 0.99 && sinAngle < 0.05, label);
+						}
+					}
+					else
+					{
+						// RGB path scales chroma uniformly at constant luminance Y2: verify constant Y and constant hue ray.
+						const double yU = s.kr * uLin[0] + s.kg * uLin[1] + s.kb * uLin[2];
+						const double yG = s.kr * gLin[0] + s.kg * gLin[1] + s.kb * gLin[2];
+						if (yU <= s.peakNits + 1e-4)
+							Assert::AreEqual(yU, yG, s.peakNits * 1e-3 + 1e-3, label);
+						double cu[3] = { uLin[0] - yU, uLin[1] - yU, uLin[2] - yU };
+						double cg[3] = { gLin[0] - yG, gLin[1] - yG, gLin[2] - yG };
+						const double uN = std::sqrt(cu[0] * cu[0] + cu[1] * cu[1] + cu[2] * cu[2]);
+						const double gN = std::sqrt(cg[0] * cg[0] + cg[1] * cg[1] + cg[2] * cg[2]);
+						if (uN > 1e-3 && gN > 1e-3)
+						{
+							const double dot = (cu[0] * cg[0] + cu[1] * cg[1] + cu[2] * cg[2]) / (uN * gN);
+							Assert::IsTrue(dot > 0.999, label);
+						}
+					}
+				}
+			};
 			for (const Signal& s : { PqSignal(600.0), GammaSignal(100.0) })
 				for (const auto& v : pixels(s))
 				{
@@ -344,16 +403,22 @@ namespace Tests
 						continue;
 					for (const Params& p : l2)
 					{
-						double base[3] = { px[0], px[1], px[2] }, got[3] = { px[0], px[1], px[2] };
+						double base[3] = { px[0], px[1], px[2] }, got[3] = { px[0], px[1], px[2] }, guarded[3] = { px[0], px[1], px[2] };
 						BaseL2::ApplyPixel(base, p, s);
-						DolbyVisionTrims::ApplyPixel(got, p, s);
+						// Legacy SCO-C-8 bit-identity check verifies the unguarded base formula (peakChannelGuard = false).
+						DolbyVisionTrims::ApplyPixel(got, p, s, true, false);
 						Assert::IsTrue(std::memcmp(base, got, sizeof(base)) == 0, L"SCO-C-8 L2: in-range pixel not bit-identical");
+						// Sibling F57 check: production default (peakChannelGuard = true) caps peak cleanly without hue shift.
+						DolbyVisionTrims::ApplyPixel(guarded, p, s);
+						verifyPeakChannelGuard(px, got, guarded, s, nullptr, guardedCappedL2, L"F57 L2: peak-channel guard failed");
 						++compared;
 					}
-					double base[3] = { px[0], px[1], px[2] }, got[3] = { px[0], px[1], px[2] };
+					double base[3] = { px[0], px[1], px[2] }, got[3] = { px[0], px[1], px[2] }, guarded[3] = { px[0], px[1], px[2] };
 					BaseL8::ApplyPixel(base, ext, s);
-					DvTrimSelection::ApplyPixel(got, ext, s);
+					DvTrimSelection::ApplyPixel(got, ext, s, true, false);
 					Assert::IsTrue(std::memcmp(base, got, sizeof(base)) == 0, L"SCO-C-8 L8: in-range pixel not bit-identical");
+					DvTrimSelection::ApplyPixel(guarded, ext, s);
+					verifyPeakChannelGuard(px, got, guarded, s, nullptr, guardedCappedL8, L"F57 L8: peak-channel guard failed");
 					++compared;
 				}
 
@@ -384,15 +449,20 @@ namespace Tests
 					for (const bool ictcpHue : { false, true })
 						for (const DvDolbyStyle::Curve* curve : { static_cast<const DvDolbyStyle::Curve*>(nullptr), &tone })
 						{
-							double base[3] = { v[0], v[1], v[2] }, got[3] = { v[0], v[1], v[2] };
+							double base[3] = { v[0], v[1], v[2] }, got[3] = { v[0], v[1], v[2] }, guarded[3] = { v[0], v[1], v[2] };
 							IctcpPixel(base, ext, is, curve, ictcpHue, false);
-							DvDolbyStyle::ApplyPixelIctcp(got, ext, is, curve, ictcpHue);
+							DvDolbyStyle::ApplyPixelIctcp(got, ext, is, curve, ictcpHue, true, false);
 							Assert::IsTrue(std::memcmp(base, got, sizeof(base)) == 0, L"SCO-C-8 ICtCp: in-range pixel not bit-identical");
+							DvDolbyStyle::ApplyPixelIctcp(guarded, ext, is, curve, ictcpHue);
+							const double px[3] = { v[0], v[1], v[2] };
+							verifyPeakChannelGuard(px, got, guarded, sig, &is, guardedCappedIctcp, L"F57 ICtCp: peak-channel guard failed");
 							++compared;
 						}
 				}
 			}
 			Assert::IsTrue(compared >= 1000, L"the in-range grid was compared");
+			Assert::IsTrue(guardedCappedL2 > 0 && guardedCappedL8 > 0 && guardedCappedIctcp > 0,
+				L"F57 non-vacuous check: brightening trims must overshoot peak without guard and be cleanly capped with default peakChannelGuard=true");
 
 			// Negative control: the comparison is not vacuous - the smallest PQ ULP step that moves NitsFromPq changes the output bits.
 			{

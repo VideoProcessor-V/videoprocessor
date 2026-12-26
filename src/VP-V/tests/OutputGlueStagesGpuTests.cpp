@@ -143,6 +143,7 @@ namespace VideoProcessorTest
 
 		struct Device
 		{
+			ExtendedRangeGpuProbe::ScopedLimitedRangeBtbWtw btbWtwGuard{ true };
 			std::string capturedLog;
 			pl_log log = nullptr;
 			pl_d3d11 d3d = nullptr;

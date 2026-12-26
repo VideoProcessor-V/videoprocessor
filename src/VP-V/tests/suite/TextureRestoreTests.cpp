@@ -2092,16 +2092,16 @@ namespace TextureRestoreTestsNs
 				Assert::IsTrue(modNoVeto.mod.Apply(gpu, dev.dispatch, LumaFrame(inputs[k]), pNoVeto, outNoVeto), Wide(modNoVeto.mod.LastError()).c_str());
 			}
 
-			Assert::AreEqual(1ull, modVeto.mod.SceneVectorVetoes(),
-				L"TR with vectorVeto=true set explicitly (module default false) vetoes pan-cut restart on trusted P7");
-			Assert::AreEqual(1.0f, modVeto.mod.LastHistoryKeep(), 1e-6f, L"vetoed pan keeps full history");
-			Assert::AreEqual(0ull, modNoVeto.mod.SceneVectorVetoes(), L"negative control: vectorVeto=false does NOT veto pan-cut restart");
-			Assert::AreEqual(0.0f, modNoVeto.mod.LastHistoryKeep(), 1e-6f, L"negative control: unvetoed pan cut restarts references");
+			// RP-19 (AUDIT-3-8-A §5 granted): confirmed scene cut is not vetoed; restart stays, vectorVetoed false, history 0.
+			Assert::AreEqual(0ull, modVeto.mod.SceneVectorVetoes(),
+				L"RP-19: vectorVeto no longer vetoes a confirmed scene cut");
+			Assert::AreEqual(0.0f, modVeto.mod.LastHistoryKeep(), 1e-6f, L"RP-19: confirmed cut restarts references to 0");
+			Assert::AreEqual(0ull, modNoVeto.mod.SceneVectorVetoes(), L"negative control: vectorVeto=false does NOT veto cut restart");
+			Assert::AreEqual(0.0f, modNoVeto.mod.LastHistoryKeep(), 1e-6f, L"negative control: unvetoed cut restarts references");
 
 			const Image imgVeto = Download(gpu, outVeto.planes[0].texture);
 			const Image imgNoVeto = Download(gpu, outNoVeto.planes[0].texture);
-			Assert::IsTrue(MaxAbsDiff(imgVeto, in1) > 0.5, L"vetoed TR retained frame 0 references and restored coarse frame 1");
-			Assert::IsTrue(MaxAbsDiff(imgVeto, imgNoVeto) > 0.5, L"negative control: suppressing vs taking restart materially alters TR GPU output");
+			Assert::IsTrue(MaxAbsDiff(imgVeto, imgNoVeto) < 1e-3, L"RP-19: both paths take the confirmed cut restart identically");
 		}
 
 		// W23-C2-S4-H1 (bff541a87): TextureRestore::Apply declines stage-0 P11 band textures BOTH when

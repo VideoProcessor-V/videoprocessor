@@ -9,8 +9,11 @@
 // pinned by a fingerprint, and (CPU only) the truth table of LightLevelBeginGate.
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/core/FrameAnalysisStore.h>
 #include <VP-V/core/ProductGraph.h>
+#include <VP-V/modules/control/skeleton/SkeletonModule.h>
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
+#include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuLightKernel.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuProducts.h>
 #include <VP-V/modules/input/source_analysis/light_level/LightLevelBlocks.h>
@@ -23,6 +26,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -920,6 +924,237 @@ namespace VideoProcessorTest
 				L"B3-2: Prepare after Abandon must fail cleanly instead of reusing old m_store");
 			Assert::IsTrue(r.kernel->LastError().find("no texture store") != std::string::npos,
 				L"B3-2: failure must report missing texture store visibly");
+		}
+
+		// F184: Dark-to-bright scene cut WITH SetCutQuery resets the one-pole immediately (ll_reset = 1,
+		// zero dark lag, light_level_smoothing NOT raised) vs in-test negative control WITHOUT SetCutQuery
+		// on the exact same inputs (blends with dark prev frame and lags far below the bright frame).
+		BEGIN_TEST_METHOD_ATTRIBUTE(F184_CutQueryResetsOnePoleImmediatelyOnDarkToBrightCut)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F184_CutQueryResetsOnePoleImmediatelyOnDarkToBrightCut)
+		{
+			auto fillUniformStats = [](const Rig& r, float meanY, const std::vector<float>& texels, std::vector<float>& out) {
+				const size_t n = r.grid.Count();
+				out.assign(n * RE::kStatsChannels, 0.0f);
+				const float jVal = LightLevel::FetchPacked<float>(texels.data(), meanY).J;
+				for (int by = 0; by < r.grid.gh; ++by)
+					for (int bx = 0; bx < r.grid.gw; ++bx)
+					{
+						const size_t i = size_t(by) * r.grid.gw + bx;
+						float* s = &out[i * RE::kStatsChannels];
+						const int y0 = by * r.grid.B, y1 = y0 + r.grid.B;
+						const bool inside = y0 >= r.pic.top && y1 <= r.pic.bottom;
+						s[RE::kMeanY] = inside ? meanY : 0.0f;
+						s[RE::kMeanPq] = inside ? jVal : 0.0f;
+						s[RE::kCoverage] = inside ? 1.0f : 0.0f;
+						s[RE::kStatN] = inside ? 1.0f : -1.0f;
+					}
+			};
+			auto meanInsideJ = [](const Rig& r, const std::vector<float>& out) -> double {
+				double sum = 0.0;
+				size_t count = 0;
+				for (int by = 0; by < r.grid.gh; ++by)
+				{
+					const int y0 = by * r.grid.B, y1 = y0 + r.grid.B;
+					if (y0 < r.pic.top || y1 > r.pic.bottom)
+						continue;
+					for (int bx = 0; bx < r.grid.gw; ++bx)
+					{
+						const size_t i = size_t(by) * r.grid.gw + bx;
+						sum += double(out[i * 4 + 0]);
+						++count;
+					}
+				}
+				return count > 0 ? sum / double(count) : 0.0;
+			};
+
+			const std::vector<float> sdr = TexelsFor(Ctx(kSdr, 0.0));
+			const float kDarkCode = 80.0f;
+			const float kBrightCode = 820.0f;
+
+			// 1. Positive path: SetCutQuery returns true on the dark -> bright cut frame (seq1).
+			Rig rCut;
+			rCut.Init();
+			fillUniformStats(rCut, kDarkCode, sdr, rCut.stats[0]);
+			fillUniformStats(rCut, kBrightCode, sdr, rCut.stats[1]);
+			fillUniformStats(rCut, kBrightCode, sdr, rCut.stats[2]);
+			const uint64_t seq0 = rCut.Seq0();
+			const uint64_t seq1 = seq0 + 1u;
+			const uint64_t seq2 = seq0 + 2u;
+			rCut.kernel->SetCutQuery([seq1](uint64_t, uint64_t seq) { return seq == seq1; });
+
+			rCut.FillP11(0);
+			rCut.RunKernel(seq0, false, 0, -1, true, true);
+			const std::vector<float> darkMirror = rCut.Mirror(rCut.stats[0], sdr, nullptr, true, true);
+			rCut.FillP11(1);
+			rCut.RunKernel(seq1, false, 1, 0, true, true);
+			const std::vector<float> gotCut = rCut.Out(false, 1);
+			const std::vector<float> brightResetMirror = rCut.Mirror(rCut.stats[1], sdr, nullptr, true, true);
+
+			Assert::IsFalse(rCut.kernel->LastUsedPrev(),
+				L"F184: SetCutQuery returning true on cut frame must reset one-pole (LastUsedPrev == false)");
+			const FallbackCatalog::Decision smoothCut = Find(rCut.kernel->Fallbacks(), "light_level_smoothing");
+			Assert::IsFalse(smoothCut.engaged,
+				L"F184: expected cut reset must NOT raise light_level_smoothing fallback");
+			Assert::AreEqual(0, Compare(gotCut, brightResetMirror, "F184 cut reset matches unsmoothed bright mirror"),
+				L"F184: cut frame J_surround must jump directly to bright scene with zero dark lag");
+
+			// Frame after cut (seq2): cut query is false, so one-pole smoothing resumes cleanly.
+			rCut.FillP11(2);
+			rCut.RunKernel(seq2, false, 0, 1, true, true);
+			Assert::IsTrue(rCut.kernel->LastUsedPrev(),
+				L"F184: post-cut frame with cutQuery == false must resume one-pole smoothing");
+
+			// 2. Negative control: exact same dark -> bright frames WITHOUT SetCutQuery.
+			Rig rNeg;
+			rNeg.Init();
+			fillUniformStats(rNeg, kDarkCode, sdr, rNeg.stats[0]);
+			fillUniformStats(rNeg, kBrightCode, sdr, rNeg.stats[1]);
+			rNeg.FillP11(0);
+			rNeg.RunKernel(seq0, false, 0, -1, true, true);
+			rNeg.FillP11(1);
+			rNeg.RunKernel(seq1, false, 1, 0, true, true);
+			const std::vector<float> gotNeg = rNeg.Out(false, 1);
+			const std::vector<float> brightLagMirror = rNeg.Mirror(rNeg.stats[1], sdr, &darkMirror, true, true);
+
+			Assert::IsTrue(rNeg.kernel->LastUsedPrev(),
+				L"F184 negative control: without SetCutQuery, bright cut frame blends with dark prev frame");
+			Assert::AreEqual(0, Compare(gotNeg, brightLagMirror, "F184 negative control matches lagged one-pole"),
+				L"F184 negative control: output without cut query must match lagged one-pole mirror");
+			const double darkJ = meanInsideJ(rCut, darkMirror);
+			const double cutJ = meanInsideJ(rCut, gotCut);
+			const double negJ = meanInsideJ(rNeg, gotNeg);
+			Assert::IsTrue(cutJ - negJ > 0.5 * (cutJ - darkJ),
+				L"F184: cut query must eliminate >50% of dark-to-bright one-pole lag on the cut frame");
+		}
+
+		// F184 real host-path test: SkeletonModule::UpdateDispatcher wires LightLevelKernel::SetCutQuery
+		// to the shared U7 cut verdict (SceneOf / SceneRecordReader). Fails if wiring is removed.
+		BEGIN_TEST_METHOD_ATTRIBUTE(F184_HostSkeletonModuleWiresLightLevelKernelCutQueryToSharedU7)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F184_HostSkeletonModuleWiresLightLevelKernelCutQueryToSharedU7)
+		{
+			Rig r;
+			r.Init();
+			const std::vector<float> sdr = TexelsFor(Ctx(kSdr, 0.0));
+			auto fillUniform = [&r, &sdr](float meanY, std::vector<float>& out) {
+				out.assign(r.grid.Count() * RE::kStatsChannels, 0.0f);
+				const float jVal = LightLevel::FetchPacked<float>(sdr.data(), meanY).J;
+				for (int by = 0; by < r.grid.gh; ++by)
+					for (int bx = 0; bx < r.grid.gw; ++bx)
+					{
+						const size_t i = size_t(by) * r.grid.gw + bx;
+						float* s = &out[i * RE::kStatsChannels];
+						const int y0 = by * r.grid.B, y1 = y0 + r.grid.B;
+						const bool inside = y0 >= r.pic.top && y1 <= r.pic.bottom;
+						s[RE::kMeanY] = inside ? meanY : 0.0f;
+						s[RE::kMeanPq] = inside ? jVal : 0.0f;
+						s[RE::kCoverage] = inside ? 1.0f : 0.0f;
+						s[RE::kStatN] = inside ? 1.0f : -1.0f;
+					}
+			};
+			fillUniform(80.0f, r.stats[0]);
+			fillUniform(820.0f, r.stats[1]);
+			const uint64_t seq0 = r.Seq0();
+			const uint64_t seq1 = seq0 + 1u;
+
+			int hostTag = 0;
+			const void* const host = &hostTag;
+			FrameAnalysis::Store store(16);
+			store.SetEnabled(true);
+			{
+				FrameAnalysis::Identity id0{};
+				id0.seq = seq0;
+				id0.width = kW;
+				id0.height = kH;
+				store.Begin(id0, FrameAnalysis::kScene);
+				FrameAnalysis::Scene sc0{};
+				sc0.cut = false;
+				sc0.confirmed = true;
+				store.PublishScene(seq0, sc0);
+
+				FrameAnalysis::Identity id1{};
+				id1.seq = seq1;
+				id1.width = kW;
+				id1.height = kH;
+				store.Begin(id1, FrameAnalysis::kScene);
+				FrameAnalysis::Scene sc1{};
+				sc1.cut = true;
+				sc1.confirmed = true;
+				sc1.cutHere = true;
+				store.PublishScene(seq1, sc1);
+			}
+			VpFrameAnalysis::SourceFrameTap::SetStore(host, &store);
+
+			Vpv::Skeleton::SkeletonModule sk([](ConfigFile&) { return false; });
+			struct ScopedHostTeardown
+			{
+				const void* host;
+				Vpv::Skeleton::SkeletonModule& sk;
+				~ScopedHostTeardown()
+				{
+					RendererExtension::LifecycleFacts rel{};
+					rel.host = host;
+					rel.kind = RendererExtension::Lifecycle::GpuReleased;
+					sk.OnLifecycle(rel);
+					RendererExtension::LifecycleFacts shut{};
+					shut.host = host;
+					shut.kind = RendererExtension::Lifecycle::Shutdown;
+					sk.OnLifecycle(shut);
+					VpFrameAnalysis::SourceFrameTap::SetStore(host, nullptr);
+				}
+			} teardownGuard{ host, sk };
+
+			const std::map<std::string, std::string> skeletonSection = { { "analysis_lane", "on" } };
+			RendererExtension::AppliedVpvSections applied{};
+			applied.skeleton = &skeletonSection;
+			RendererExtension::LifecycleFacts settingsFacts{};
+			settingsFacts.host = host;
+			settingsFacts.kind = RendererExtension::Lifecycle::SettingsApplied;
+			settingsFacts.appliedSections = &applied;
+			sk.OnLifecycle(settingsFacts);
+
+			RendererExtension::LifecycleFacts gpuFacts{};
+			gpuFacts.host = host;
+			gpuFacts.kind = RendererExtension::Lifecycle::GpuCreated;
+			gpuFacts.gpu = r.fixture.Gpu();
+			sk.OnLifecycle(gpuFacts);
+
+			LightLevelKernel* hostKernel = sk.LightLevelKernelOf(host);
+			Assert::IsNotNull(hostKernel, L"F184 host path: SkeletonModule must create LightLevelKernel on GpuCreated");
+			hostKernel->SetFrameRate(kFps);
+			Assert::IsTrue(hostKernel->Prepare(r.fixture.Gpu(), r.disp->Dispatcher(), r.dims),
+				L"F184 host path: LightLevelKernel::Prepare must succeed");
+
+			// Step dark seq0 then bright cut seq1 through SkeletonModule's live kernel.
+			r.FillP11(0);
+			{
+				VpLaneProducts::KernelContext c0 = r.MakeContext(seq0, false, true, true);
+				c0.out[0] = c0.own->Ring(0, 0);
+				c0.outCount = 1;
+				c0.ownPrevRingSlot = -1;
+				Assert::IsTrue(hostKernel->Step(c0, 0), L"F184 host path: dark seq0 step must succeed");
+			}
+			r.FillP11(1);
+			{
+				VpLaneProducts::KernelContext c1 = r.MakeContext(seq1, false, true, true);
+				c1.out[0] = c1.own->Ring(1, 0);
+				c1.outCount = 1;
+				c1.ownPrevRingSlot = 0;
+				Assert::IsTrue(hostKernel->Step(c1, 0), L"F184 host path: bright cut seq1 step must succeed");
+			}
+
+			Assert::IsFalse(hostKernel->LastUsedPrev(),
+				L"F184 host path: SkeletonModule-wired LightLevelKernel must reset one-pole on shared U7 cut");
+			const FallbackCatalog::Decision smoothHost = Find(hostKernel->Fallbacks(), "light_level_smoothing");
+			Assert::IsFalse(smoothHost.engaged,
+				L"F184 host path: shared U7 cut reset must NOT raise light_level_smoothing fallback");
+			const std::vector<float> gotHostCut = r.Out(false, 1);
+			const std::vector<float> wantBright = r.Mirror(r.stats[1], sdr, nullptr, true, true);
+			Assert::AreEqual(0, Compare(gotHostCut, wantBright, "F184 host-wired cut matches unsmoothed bright mirror"),
+				L"F184 host path: output must jump directly to unsmoothed bright scene on U7 cut");
 		}
 	};
 }

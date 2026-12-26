@@ -605,66 +605,32 @@ namespace TdV2SchedulerConfigNs
 				static_cast<int>(ctrl.OverloadState().step));
 			Assert::IsTrue(ctrl.ExtrasAllowed(), L"Q7b: ExtrasAllowed MUST stay true at TD tier 1");
 
-			// Step 4 (t = 8000 ms): TdStepDown 1 -> 0 (OffBudget), Extras STILL allowed on the step TD hits 0!
-			Assert::AreEqual(static_cast<int>(TdTier::OffBudget),
+			// Step 4 (t = 8000 ms, F25 / AUDIT-3-8-A §5 granted): TD stays at tier 1 (LocalPeaksOnly, never off),
+			// and ExtrasStepDown engages as the deepest overload step.
+			Assert::AreEqual(static_cast<int>(TdTier::LocalPeaksOnly),
 				static_cast<int>(ctrl.Step(8000.0, overBudget, true, &si)));
-			Assert::AreEqual(static_cast<int>(VpSkeleton::OverloadStep::TdStepDown),
-				static_cast<int>(ctrl.OverloadState().step));
-			Assert::IsTrue(ctrl.ExtrasAllowed(), L"Q7b: ExtrasAllowed MUST stay true until the step AFTER TD reaches 0");
-
-			// Step 5 (t = 10000 ms): ExtrasStepDown (Extras drops ONLY NOW, after TD reached 0!).
-			Assert::AreEqual(static_cast<int>(TdTier::OffBudget),
-				static_cast<int>(ctrl.Step(10000.0, overBudget, true, &si)));
 			Assert::AreEqual(static_cast<int>(VpSkeleton::OverloadStep::ExtrasStepDown),
-				static_cast<int>(ctrl.OverloadState().step), L"Q7b: Step 5 must be ExtrasStepDown");
+				static_cast<int>(ctrl.OverloadState().step), L"F25: Step 4 stays at tier 1 and enters ExtrasStepDown");
 			Assert::IsFalse(ctrl.ExtrasAllowed(), L"ExtrasAllowed must drop to false in ExtrasStepDown");
-
-			// Step 6 (t = 12000 ms): CoreDeferred.
-			Assert::AreEqual(static_cast<int>(TdTier::OffBudget),
-				static_cast<int>(ctrl.Step(12000.0, overBudget, true, &si)));
-			Assert::AreEqual(static_cast<int>(VpSkeleton::OverloadStep::CoreDeferred),
-				static_cast<int>(ctrl.OverloadState().step), L"Q7b: Step 6 must be CoreDeferred");
-			ctrl.NoteCoreDeferred(3u);
-			Assert::AreEqual(static_cast<unsigned long long>(3u), ctrl.DeferredTotal());
-			Assert::AreEqual(3u, ctrl.OverloadState().deferredCore);
-
-			// Step 7 (t = 14000 ms): FeatureOff (deepest).
-			Assert::AreEqual(static_cast<int>(TdTier::OffBudget),
-				static_cast<int>(ctrl.Step(14000.0, overBudget, true, &si)));
-			Assert::AreEqual(static_cast<int>(VpSkeleton::OverloadStep::FeatureOff),
-				static_cast<int>(ctrl.OverloadState().step), L"Q7b: Step 7 must be FeatureOff");
-			Assert::IsFalse(ctrl.ExtrasAllowed());
-			Assert::AreEqual(static_cast<unsigned long long>(7u), ctrl.StepsDown());
+			Assert::AreEqual(static_cast<unsigned long long>(4u), ctrl.StepsDown());
 
 			// Hold band (u = 0.944 in [0.90, 1.0]) must NOT step up or down even after 10 s!
-			ctrl.Step(14100.0, holdBudget, true, &si);
-			ctrl.Step(24100.0, holdBudget, true, &si);
-			Assert::AreEqual(static_cast<int>(VpSkeleton::OverloadStep::FeatureOff),
+			ctrl.Step(8100.0, holdBudget, true, &si);
+			ctrl.Step(18100.0, holdBudget, true, &si);
+			Assert::AreEqual(static_cast<int>(VpSkeleton::OverloadStep::ExtrasStepDown),
 				static_cast<int>(ctrl.OverloadState().step), L"Hold band must not trigger recovery");
 
 			// Hysteresis recovery under u < 0.90 (5 s per step up, exact reverse order!).
-			double t = 25000.0;
-			ctrl.Step(t, underBudget, true, &si); // starts m_underSince = 25000
+			double t = 19000.0;
+			ctrl.Step(t, underBudget, true, &si); // starts m_underSince = 19000
 			ctrl.Step(t + 4999.0, underBudget, true, &si);
-			Assert::AreEqual(static_cast<int>(VpSkeleton::OverloadStep::FeatureOff),
+			Assert::AreEqual(static_cast<int>(VpSkeleton::OverloadStep::ExtrasStepDown),
 				static_cast<int>(ctrl.OverloadState().step), L"Must hold full 5 s under u<0.90 before stepping up");
 
-			t += 5000.0; // FeatureOff -> CoreDeferred
-			ctrl.Step(t, underBudget, true, &si);
-			Assert::AreEqual(static_cast<int>(VpSkeleton::OverloadStep::CoreDeferred), static_cast<int>(ctrl.OverloadState().step));
-
-			t += 5000.0; // CoreDeferred -> ExtrasStepDown
-			ctrl.Step(t, underBudget, true, &si);
-			Assert::AreEqual(static_cast<int>(VpSkeleton::OverloadStep::ExtrasStepDown), static_cast<int>(ctrl.OverloadState().step));
-			Assert::IsFalse(ctrl.ExtrasAllowed());
-
-			t += 5000.0; // ExtrasStepDown -> TdStepDown (tier 0; ExtrasAllowed restored first!)
-			Assert::AreEqual(static_cast<int>(TdTier::OffBudget), static_cast<int>(ctrl.Step(t, underBudget, true, &si)));
+			t += 5000.0; // ExtrasStepDown -> TdStepDown (tier 1; ExtrasAllowed restored first!)
+			Assert::AreEqual(static_cast<int>(TdTier::LocalPeaksOnly), static_cast<int>(ctrl.Step(t, underBudget, true, &si)));
 			Assert::AreEqual(static_cast<int>(VpSkeleton::OverloadStep::TdStepDown), static_cast<int>(ctrl.OverloadState().step));
 			Assert::IsTrue(ctrl.ExtrasAllowed(), L"Extras must restore before TD climbs back up");
-
-			t += 5000.0; // TdStepDown 0 -> 1 (LocalPeaksOnly)
-			Assert::AreEqual(static_cast<int>(TdTier::LocalPeaksOnly), static_cast<int>(ctrl.Step(t, underBudget, true, &si)));
 
 			t += 5000.0; // TdStepDown 1 -> 2 (ReducedAnchor)
 			Assert::AreEqual(static_cast<int>(TdTier::ReducedAnchor), static_cast<int>(ctrl.Step(t, underBudget, true, &si)));
@@ -679,7 +645,7 @@ namespace TdV2SchedulerConfigNs
 			Assert::AreEqual(static_cast<int>(VpSkeleton::OverloadStep::None), static_cast<int>(ctrl.OverloadState().step));
 			Assert::IsTrue(ctrl.FillAllowed() && ctrl.ExtrasAllowed());
 			Assert::IsFalse(ctrl.FallbackDecision().engaged, L"FallbackDecision must release at full recovery");
-			Assert::AreEqual(static_cast<unsigned long long>(7u), ctrl.StepsUp());
+			Assert::AreEqual(static_cast<unsigned long long>(4u), ctrl.StepsUp());
 
 			// ---- Every active tier preserves STRICT/CELL integrity & NEVER uses L3 clamp for budget ----
 			for (ResidualMode rm : { ResidualMode::Cell, ResidualMode::Strict })
@@ -1539,24 +1505,26 @@ namespace TdV2SchedulerConfigNs
 				const std::string tdModeBlock = secText.substr(tdModePos, tdOverlayPos - tdModePos);
 				const std::string tdOverlayBlock = secText.substr(tdOverlayPos, tdSolverPos - tdOverlayPos);
 
-				// FP4: the read path is wired (TdHostConnection, shadow) and the picture pass is not; the row must say exactly that - no stale
-				// "not wired" text, no false claim that the picture is processed or that the lane is enabled automatically.
+				// F67 (AUDIT-3-8-A §5 granted): VpvSection.cpp temporal_detail row states "read path and picture pass connected";
+				// both old texts ("not wired to live renderer" and "picture pass not connected") must still fail.
 				auto isHonestReadPathStatus = [](const std::string& text) -> bool
 				{
-					const bool hasReadPath = ContainsIcase(text, "read path wired");
-					const bool hasNoPicturePass = ContainsIcase(text, "picture pass not connected");
+					const bool hasConnected = ContainsIcase(text, "read path and picture pass connected");
+					const bool hasOldPictureNotConnected = ContainsIcase(text, "picture pass not connected");
 					const bool hasStaleNotWired = ContainsIcase(text, "not wired to live renderer");
 					const bool hasFalseLiveClaim = ContainsIcase(text, "on: enables temporal detail repair (automatically enables");
-					return hasReadPath && hasNoPicturePass && !hasStaleNotWired && !hasFalseLiveClaim;
+					return hasConnected && !hasOldPictureNotConnected && !hasStaleNotWired && !hasFalseLiveClaim;
 				};
 				Assert::IsTrue(isHonestReadPathStatus(tdRowBlock),
-					L"H1/FP4: VpvSection.cpp temporal_detail row: \"read path wired\" + \"picture pass not connected\", no stale or false claims");
-				// Negative controls: the pre-FP4 drop-in wording and a false live claim both fail the predicate.
+					L"F67: VpvSection.cpp temporal_detail row must state \"read path and picture pass connected\"");
+				// Negative controls: both old texts and a false live claim fail the predicate.
 				Assert::IsFalse(isHonestReadPathStatus("Default off. Temporal detail v2: library ready (not wired to live renderer yet)."),
-					L"Negative control (FP4): the stale unwired wording fails");
-				Assert::IsFalse(isHonestReadPathStatus(std::string("read path wired (shadow); picture pass not connected yet. ") +
+					L"Negative control (F67): stale unwired wording fails");
+				Assert::IsFalse(isHonestReadPathStatus("read path wired (shadow); picture pass not connected yet."),
+					L"Negative control (F67): old picture-pass-not-connected wording fails");
+				Assert::IsFalse(isHonestReadPathStatus(std::string("read path and picture pass connected. ") +
 					"on: enables temporal detail repair (automatically enables"),
-					L"Negative control (FP4): a false live-wiring claim fails");
+					L"Negative control (F67): a false live-wiring claim fails");
 				Assert::IsTrue(ContainsIcase(tdModeBlock, "inactive: transform unknown") && !ContainsIcase(tdModeBlock, "automatically enables"),
 					L"H1/D3: VpvSection.cpp td_mode help must state honest transform-unknown status without false live-wiring claim");
 				Assert::IsTrue(ContainsIcase(tdOverlayBlock, "planned for Wave 4-6") && !ContainsIcase(tdOverlayBlock, "automatically enables"),
@@ -2758,17 +2726,20 @@ namespace TdV2SchedulerConfigNs
 			d = ladder.Step(overload, &si);
 			Assert::IsTrue(d.level == HorizonLevel::LateCarryH4 && d.allowLateCarry && d.lateStreak == 2);
 			d = ladder.Step(overload, &si);
-			Assert::IsTrue(d.level == HorizonLevel::PassthroughOff && d.passthroughZero && !d.allowLateCarry,
-				L"H4 must expire to passthrough after kMaxLateCarryFrames=2");
+			// F25 (AUDIT-3-8-A §5 granted): third late frame enters BackwardOnlyH3 (never off), passthroughZero=false,
+			// with TierSteppedDown and LateCarryExpired both engaged.
+			Assert::IsTrue(d.level == HorizonLevel::BackwardOnlyH3 && !d.passthroughZero && !d.allowLateCarry && d.forceLowestTier,
+				L"H4 must step down to BackwardOnlyH3 (never passthrough) after kMaxLateCarryFrames=2");
+			Assert::IsTrue(si.IsActive(StandInKind::TierSteppedDown));
 			Assert::IsTrue(si.IsActive(StandInKind::LateCarryExpired));
 
-			// Negative control: scene cut during overload expires immediately on frame 1 (no stale carry across cut).
+			// Negative control: scene cut during overload resets late carry immediately on frame 1 to BackwardOnlyH3 (no stale carry).
 			ladder.Reset(4);
 			HorizonInput cutOverload = overload;
 			cutOverload.sceneCut = true;
 			d = ladder.Step(cutOverload, &si);
-			Assert::IsTrue(d.level == HorizonLevel::PassthroughOff && d.passthroughZero && !d.allowLateCarry,
-				L"scene cut during overload must immediately pass through delta=0");
+			Assert::IsTrue(d.level == HorizonLevel::BackwardOnlyH3 && !d.passthroughZero && !d.allowLateCarry && d.forceLowestTier,
+				L"scene cut during overload must immediately step down to BackwardOnlyH3 with no stale carry");
 
 			// Unified Low-Latency / Games & Competitive controls on the exact same ladder.
 			HorizonInput gamesOn = in;
@@ -2859,12 +2830,12 @@ namespace TdV2SchedulerConfigNs
 			Assert::IsTrue(d.level == HorizonLevel::PassthroughOff && d.passthroughZero && d.fallback.engaged);
 			assertExactHorizonFlags(false, true, false, false, L"Games && !tdGamesMode must engage TierSteppedDown");
 
-			// Overload 3 frames -> LateCarryExpired, then clean frames -> full damped recovery to FullH0 (E=4).
+			// Overload 3 frames -> BackwardOnlyH3 with TierSteppedDown + LateCarryExpired both engaged, then clean frames -> FullH0.
 			(void)ladder.Step(overload, &si);
 			(void)ladder.Step(overload, &si);
 			d = ladder.Step(overload, &si);
-			Assert::IsTrue(d.level == HorizonLevel::PassthroughOff && d.passthroughZero);
-			assertExactHorizonFlags(false, false, false, true, L"Expired H4 must clear TierSteppedDown/LateCarryActive and engage LateCarryExpired");
+			Assert::IsTrue(d.level == HorizonLevel::BackwardOnlyH3 && !d.passthroughZero && d.forceLowestTier);
+			assertExactHorizonFlags(false, true, false, true, L"Expired H4 must engage both TierSteppedDown and LateCarryExpired");
 
 			for (int stepUp = 1; stepUp <= DelayBudget::kDesignDepth; ++stepUp)
 			{

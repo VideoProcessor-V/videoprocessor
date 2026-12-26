@@ -160,7 +160,7 @@ namespace HostHookExceptionGuardTestsNs
 	TEST_CLASS(HostHookExceptionGuardTests)
 	{
 	public:
-		TEST_METHOD(AllSixHooksAndOnGpuReleasedCarryFullExceptionGuards)
+		TEST_METHOD(AllSixHooksAndOnDeviceReleasedCarryFullExceptionGuards)
 		{
 			const std::string queueDispatch = ReadRepoFile("src\\VP-V\\host\\LvrHostQueueDispatch.cpp");
 			const std::string ingressQueue = ReadRepoFile("src\\VP-V\\host\\LvrHostIngressAndQueue.cpp");
@@ -176,8 +176,18 @@ namespace HostHookExceptionGuardTestsNs
 				queueDispatch, "bool VpvHostAccess::WaitForDequeueLocked(", "WaitForDequeueLocked");
 			const std::string onConverted = SliceFunctionBody(
 				ingressQueue, "void VpvHostAccess::OnConvertedPublished(", "OnConvertedPublished");
-			const std::string collectPreview = SliceFunctionBody(
+			const std::string collectPreviewWrapper = SliceFunctionBody(
 				ingressQueue, "void VpvHostAccess::CollectPreviewAhead(", "CollectPreviewAhead");
+			const std::string collectPreviewArrivalWrapper = SliceFunctionBody(
+				ingressQueue, "void VpvHostAccess::CollectPreviewAheadForArrival(", "CollectPreviewAheadForArrival");
+			for (const std::string* wb : { &collectPreviewWrapper, &collectPreviewArrivalWrapper })
+			{
+				Assert::IsTrue(wb->find("OriginalPathwayOf(r)") != std::string::npos &&
+					wb->find("CollectPreviewAheadImpl(r,") != std::string::npos,
+					L"F63: CollectPreviewAhead wrapper must hold only the Original gate and CollectPreviewAheadImpl call");
+			}
+			const std::string collectPreview = SliceFunctionBody(
+				ingressQueue, "void VpvHostAccess::CollectPreviewAheadImpl(", "CollectPreviewAheadImpl");
 			const std::string runPreview = SliceFunctionBody(
 				ingressQueue, "void VpvHostAccess::RunPreviewAheadWalks(", "RunPreviewAheadWalks");
 			const std::string onGpuReleased = SliceFunctionBody(

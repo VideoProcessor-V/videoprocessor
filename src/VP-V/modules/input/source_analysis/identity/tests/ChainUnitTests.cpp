@@ -2855,7 +2855,7 @@ namespace Tests
 				os << f.rdbuf();
 				dump = os.str();
 			}
-			const std::string header = "seq,timeUs,axis,N,n,valid,stat,kernel,lines\n";
+			const std::string header = "seq,timeUs,rasterW,rasterH,axis,N,n,valid,stat,kernel,lines\n";
 			Assert::IsTrue(dump.compare(0, header.size(), header) == 0, L"the dump was written with its header");
 			Assert::IsTrue(dump.size() > header.size() + 10, L"and rows");
 			for (size_t i = 0; i < recs[0].size(); ++i)

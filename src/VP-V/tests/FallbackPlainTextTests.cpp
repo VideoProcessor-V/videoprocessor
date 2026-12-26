@@ -256,8 +256,8 @@ namespace FallbackPlainTextTest
 		TEST_METHOD(LedRestoreHasItsOwnSentence)
 		{
 			const std::string id = "LED restore";
-			const std::string expected = "The projector LED could not be returned to its level from before VP started, "
-				"so it was set to the configured LED ceiling";
+			const std::string expected = "The projector light could not be returned to its level from before VP started, "
+				"so it was set to the configured ceiling";
 			Assert::AreEqual(expected, std::string(FallbackPlainText::Sentence(id)), L"LED restore has its own sentence");
 
 			const std::string reason = "restored to led_ceiling (pre-VP level unknown)";

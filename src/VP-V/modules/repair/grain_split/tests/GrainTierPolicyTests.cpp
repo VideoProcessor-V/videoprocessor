@@ -385,8 +385,8 @@ namespace GrainTierPolicyTestsNs
 					"Full with negative queueAhead clamps to 8+0");
 
 				const ResolvedWindow wLL = ResolveWindow(ActiveGrainTier::Full, 4, true);
-				Require(wLL.back == 8 && wLL.ahead == 0 && wLL.aheadClamped && Contains(wLL.clampReason, "low latency"),
-					"Full in low latency clamps strictly backward-only (8+0) with visible reason");
+				Require(wLL.back == 10 && wLL.ahead == 0 && wLL.aheadClamped && Contains(wLL.clampReason, "low latency"),
+					"Full in low latency clamps strictly backward-only (10+0) with visible reason");
 			}
 
 			// Lean (8): 6+2 when queueAhead >= 2, else 8+0 visibly; low-latency clamps to 8+0.
@@ -436,9 +436,18 @@ namespace GrainTierPolicyTestsNs
 					clamped.queueClampDecision.id == kQueueClampFallbackId,
 					"QueueClampDecision engages when queueAhead < 4 on Full");
 
-				const GrainTierStepResult unclamped = ladder.Step(MakeAutoInput(100.0, 0.05 * periodMs, periodMs, kDefaultStepdownShare, 4, false));
+				// Dynamic look-ahead settles back up one frame per kGrainTierUpCalmMs; clamp notice clears at 8+4.
+				const GrainTierStepResult anchor = ladder.Step(MakeAutoInput(100.0, 0.05 * periodMs, periodMs, kDefaultStepdownShare, 4, false));
+				Require(anchor.window.back == 8 && anchor.window.ahead == 2 && anchor.queueClampDecision.engaged,
+					"queueAhead == 4 anchors recovery at 8+2 before settling time elapses");
+
+				const GrainTierStepResult step1 = ladder.Step(MakeAutoInput(100.0 + kGrainTierUpCalmMs, 0.05 * periodMs, periodMs, kDefaultStepdownShare, 4, false));
+				Require(step1.window.back == 8 && step1.window.ahead == 3 && step1.queueClampDecision.engaged,
+					"after one settling window, ahead steps up one frame to 8+3 with clamp notice still engaged");
+
+				const GrainTierStepResult unclamped = ladder.Step(MakeAutoInput(100.0 + 2.0 * kGrainTierUpCalmMs, 0.05 * periodMs, periodMs, kDefaultStepdownShare, 4, false));
 				Require(unclamped.window.back == 8 && unclamped.window.ahead == 4 && !unclamped.queueClampDecision.engaged,
-					"QueueClampDecision releases when queueAhead == 4");
+					"QueueClampDecision releases once settled back to 8+4");
 			}
 		}
 

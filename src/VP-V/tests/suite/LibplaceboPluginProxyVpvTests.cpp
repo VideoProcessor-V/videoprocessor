@@ -958,8 +958,8 @@ namespace VideoProcessorTest
 					L"M-2 case 2: attached Original pathway must keep postStallResetTelemetrySuppressUntilTick == 0");
 			}
 
-			// (3) Attached Corrupt vpv.cfg (M-3 fail-closed + M-2): readback MUST stay 0 even though
-			//     the file contains pipeline_original_pathway: off before the malformed line.
+			// (3) Attached Corrupt vpv.cfg (M1/F6, AUDIT-3-8-A §5 granted): damaged vpv.cfg stays on VP-V
+			//     with defaults (readback advances to 333333); the Original case above stays 0.
 			{
 				SettingsTestSupport::ScopedSplitConfigDir corruptCfg(
 					"vp-m2-corrupt", billHost,
@@ -975,8 +975,8 @@ namespace VideoProcessorTest
 				Assert::AreEqual(0ull, getSuppressedUntil(corruptRenderer),
 					L"M-2 case 3: corrupt vpv.cfg readback starts at 0 after Build");
 				corruptRenderer->SetPostStallResetTelemetrySuppressedUntil(333333ull);
-				Assert::AreEqual(0ull, getSuppressedUntil(corruptRenderer),
-					L"M-2 case 3: corrupt vpv.cfg must fail closed to Original and keep readback == 0");
+				Assert::AreEqual(333333ull, getSuppressedUntil(corruptRenderer),
+					L"M-2 case 3: corrupt vpv.cfg stays on VP-V with defaults and forwards readback 333333");
 			}
 
 			// (4) Attached VP-V ([vpv] pipeline_original_pathway: off — positive/contrast control):

@@ -14,6 +14,7 @@
 #include "ConfigEditorWindow.h"
 #include "VpTheme.h"
 #include <VP-V/modules/control/config/config_pages/VpvConfigProviders.h>
+#include <VP-V/modules/control/config/editor/VpvConfigEditorAccess.h>
 
 #include <QApplication>
 #include <QCoreApplication>
@@ -304,12 +305,20 @@ int main(int argc, char** argv)
 	if (argc >= 2 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--bill-suite"))
 	{
 		Vpv::RegisterConfigProviders();
+		VpvConfigEditorAccess::SetHostOverwritePromptForTesting(
+			[](ConfigEditorWindow&, const QString&, bool) {
+				return VpvConfigEditorAccess::HostOverwriteChoice::Overwrite;
+			});
 		char* billArgv[2] = { argv[0], nullptr };
 		return RunBillConfigEditorTestsMain(1, billArgv);
 	}
 	if (argc == 3 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--bill-test"))
 	{
 		Vpv::RegisterConfigProviders();
+		VpvConfigEditorAccess::SetHostOverwritePromptForTesting(
+			[](ConfigEditorWindow&, const QString&, bool) {
+				return VpvConfigEditorAccess::HostOverwriteChoice::Overwrite;
+			});
 		std::string opt("--test");
 		char* billArgv[4] = { argv[0], &opt[0], argv[2], nullptr };
 		return RunBillConfigEditorTestsMain(3, billArgv);

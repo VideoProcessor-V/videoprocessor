@@ -216,7 +216,7 @@ namespace
 			"OD-01 negative control: decklink.ycbcr_12bit_capture must persist to vpv.cfg");
 	}
 
-	// OD-02 = B: [vpv.camera] camera_ahead_fit in Developer > Camera card, bidirectional sync with expert.camera_ahead_fit,
+	// OD-02 / CT-09 / A13: [vpv.camera] camera_ahead_fit has a single control (vpv.expert.camera_ahead_fit),
 	// writes nothing when untouched, saves "on", reloads checked, disabled on Original pathway.
 	void testOd02CameraAheadFitInDeveloperCardSyncsAndRespectsOriginalPathway()
 	{
@@ -226,36 +226,23 @@ namespace
 			"[vpv]\npipeline_original_pathway: off\n");
 		const QString vpvPath = vpvPathFor(hostPath);
 
-		// 1. Default unchecked, inside vpv.developer.card.camera_debug, clean on open, bidirectional sync, saves "on".
+		// 1. Default unchecked, single control (vpv.expert.camera_ahead_fit; no duplicate vpv.camera.camera_ahead_fit),
+		// clean on open, saves "on".
 		{
 			ConfigEditorWindow window(hostPath, 0, true);
 			QDialog& dlg = openVpv(window);
 
-			auto* cameraCard = requireControl<QWidget>(dlg, QStringLiteral("vpv.developer.card.camera_debug"));
-			auto* camAhead = cameraCard->findChild<QCheckBox*>(QStringLiteral("vpv.camera.camera_ahead_fit"));
-			require(camAhead != nullptr,
-				"OD-02: vpv.camera.camera_ahead_fit checkbox must live inside vpv.developer.card.camera_debug");
+			require(dlg.findChild<QCheckBox*>(QStringLiteral("vpv.camera.camera_ahead_fit")) == nullptr,
+				"CT-09/A13: duplicate vpv.camera.camera_ahead_fit must stay removed (one control per key)");
 			auto* expertAhead = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.expert.camera_ahead_fit"));
 
-			require(!camAhead->isChecked(), "OD-02: camera_ahead_fit must default unchecked");
 			require(!expertAhead->isChecked(), "OD-02: expert.camera_ahead_fit must default unchecked");
-			require(camAhead->isEnabled(), "OD-02 negative control: camera_ahead_fit must be enabled on VP-V pathway");
+			require(expertAhead->isEnabled(), "OD-02 negative control: expert.camera_ahead_fit must be enabled on VP-V pathway");
 			require(!vpvApply(dlg)->isEnabled(), "OD-02: untouched camera_ahead_fit must not mark dialog dirty");
 			require(configValue(vpvPath, "vpv.camera", "camera_ahead_fit") == "(unset)",
 				"OD-02: untouched camera_ahead_fit must not write anything to vpv.cfg");
 
-			// Bidirectional sync: Developer -> Expert -> Developer.
-			camAhead->setChecked(true);
-			QCoreApplication::processEvents();
-			require(expertAhead->isChecked(),
-				"OD-02: checking vpv.camera.camera_ahead_fit must sync vpv.expert.camera_ahead_fit to checked");
-
-			expertAhead->setChecked(false);
-			QCoreApplication::processEvents();
-			require(!camAhead->isChecked(),
-				"OD-02: unchecking vpv.expert.camera_ahead_fit must sync vpv.camera.camera_ahead_fit to unchecked");
-
-			camAhead->setChecked(true);
+			expertAhead->setChecked(true);
 			QCoreApplication::processEvents();
 			saveVpv(dlg);
 		}
@@ -267,11 +254,9 @@ namespace
 		{
 			ConfigEditorWindow window(hostPath, 0, true);
 			QDialog& dlg = openVpv(window);
-			auto* camAhead = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.camera.camera_ahead_fit"));
 			auto* expertAhead = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.expert.camera_ahead_fit"));
-			require(camAhead->isChecked(), "OD-02: camera_ahead_fit must reload checked");
 			require(expertAhead->isChecked(), "OD-02: expert.camera_ahead_fit must reload checked");
-			require(camAhead->isEnabled(), "OD-02: camera_ahead_fit stays enabled on VP-V pathway");
+			require(expertAhead->isEnabled(), "OD-02: expert.camera_ahead_fit stays enabled on VP-V pathway");
 		}
 
 		// 3. Original pathway -> disabled.
@@ -282,9 +267,9 @@ namespace
 		{
 			ConfigEditorWindow window(origHostPath, 0, true);
 			QDialog& dlg = openVpv(window);
-			auto* camAhead = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.camera.camera_ahead_fit"));
-			require(!camAhead->isEnabled(),
-				"OD-02: vpv.camera.camera_ahead_fit must be disabled on Original pathway");
+			auto* expertAhead = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.expert.camera_ahead_fit"));
+			require(!expertAhead->isEnabled(),
+				"OD-02: vpv.expert.camera_ahead_fit must be disabled on Original pathway");
 		}
 	}
 

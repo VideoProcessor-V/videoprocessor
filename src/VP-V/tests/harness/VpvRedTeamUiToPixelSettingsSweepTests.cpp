@@ -4045,19 +4045,17 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					opt.name = tag;
 					opt.useSections = true;
 					opt.sections = MakeProbeSec(inCfg.c_str(), "", "automatic_crop: false\n", "", "",
-						"low_latency_path: off\ntarget_latency_ms: 1\n");
+						"low_latency_path: off\ntarget_latency_ms: 0\n");
 					opt.width = gsSrcW; opt.height = gsSrcH;
 					opt.windowWidth = gsWinW; opt.windowHeight = gsWinH;
 					opt.encoding = VideoFrameEncoding::P010;
 					opt.queueCapacity = 14;
 					opt.queueStartupPolicy = 5;
 					opt.queueSteadyPolicy = 5;
-					opt.queueDelayBudgetMs = 1;
-					// Match 24000/1001 (41.708 ms) with target_latency_ms: 1 / queueDelayBudgetMs = 1:
-					// > 0 bypasses EffectiveBudgetMsForMode's 0 -> 250 ms (kStandardDelayMs) substitution, while 1 ms < fixedMs
-					// guarantees DelayBudget::Compute().feasible == false and HoldPlan::active == false unconditionally across
-					// 24-240 Hz, so queueSteadyPolicy = 5 delivers target = 5, queueAheadCapacity = 4, and laneLead = 4
-					// (unclamped full (8+4) and lean (6+2)).
+					opt.queueDelayBudgetMs = 0;
+					// Match 24000/1001 (41.708 ms) with explicit target_latency_ms: 0 / queueDelayBudgetMs = 0 (A5/F100):
+					// explicit 0 turns off the timed hold unconditionally across 24-240 Hz, so queueSteadyPolicy = 5
+					// delivers target = 5, queueAheadCapacity = 4, and laneLead = 4 (unclamped full (8+4) and lean (6+2)).
 					opt.framePeriodMs = 42;
 					opt.totalFrames = 56;
 					opt.warmupFrames = 12;

@@ -210,6 +210,8 @@ namespace ProductCatalogTestsNs
 				{ kFaceMask, "temporal detail" },
 				// P6-CATALOG (SCO-S-2): row 3 declares the kP10gGrainLevel AdaptiveDownscaleStage.cpp Acquires (scaling 20, its only reader row).
 				{ kP10gGrainLevel, "adaptive downscale (grain map)" },
+				// F34 / AUDIT-3-8-A §5 granted: kComposedVectors (id 34) landed; row 37 "grain separation (composed vectors)" owns live-fill.
+				{ kComposedVectors, "grain separation" },
 			};
 			const Registry reg = SkeletonProducts();
 			Assert::AreEqual(size_t(kSkeletonProductEnd) - kReservedProductCount - 7u, sizeof(expected) / sizeof(expected[0]),

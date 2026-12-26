@@ -33,6 +33,7 @@
 #include <VP-V/modules/repair/deband/tests/DebanderFrozen953515e85.h>
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/vprenderer/GrainPreserve.h>
+#include <VP-V/modules/input/source_analysis/light_level/LightLevelLut.h>
 #include <VP-V/modules/input/source_analysis/regions/P11CropFill.h>
 #include <VP-V/modules/input/source_analysis/regions/P12CropFill.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
@@ -421,6 +422,30 @@ namespace VideoProcessorTest
 				static_cast<float>(toField[1] / (static_cast<double>(regionBlock) * p11->params.h)) };
 			const float p12Scale[2] = { static_cast<float>(toField[0] / (static_cast<double>(regionBlock) * p12->params.w)),
 				static_cast<float>(toField[1] / (static_cast<double>(regionBlock) * p12->params.h)) };
+			float p12VRef = 1.0f;
+			{
+				LightLevel::Settings llSettings;
+				LightLevel::Context llCtx;
+				llCtx.fullRange = (repr.levels == PL_COLOR_LEVELS_FULL);
+				llCtx.kind = LightLevel::Context::Sdr;
+				llSettings.transfer = LightLevel::Transfer::Bt1886;
+				const LightLevel::detail::Evaluator llEv(llSettings, llCtx);
+				const double midNits = 0.18 * llSettings.displayWhiteNits;
+				const double sigMid = llEv.display.Inverse(midNits);
+				const double codeMid = llCtx.fullRange ? (sigMid * 1023.0) : (64.0 + 876.0 * sigMid);
+				const double lo = (std::max)(0.0, codeMid - 0.5);
+				const double hi = (std::min)(1023.0, codeMid + 0.5);
+				const double span = (std::max)(1e-6, hi - lo);
+				const double lMid = llEv.L(codeMid);
+				const double dL = std::fabs(llEv.L(hi) - llEv.L(lo)) / span;
+				const double lowestStep = LightLevel::pq::Eotf(1.0 / (LightLevel::kLutSize - 1));
+				const double denom = llSettings.weber * (std::max)(lMid + llSettings.ambientNits, lowestStep);
+				const double vMid = (denom > 0.0) ? (dL / denom) : 1.0;
+				if (std::isfinite(vMid) && vMid > 1e-4)
+					p12VRef = static_cast<float>(vMid);
+			}
+			const int safeDepth = p.colorDepth > 0 ? p.colorDepth : 10;
+			const float qStepUnit = static_cast<float>(std::ldexp(1.0, (std::max)(0, safeDepth - 8)) * codeUnit);
 			const float p10Cu = static_cast<float>(p10.codeUnit);
 			const float codeScale = static_cast<float>(1.0 / codeUnit);
 			const double splitScale = LumaSplitScale(p.radiusScale, ht);
@@ -440,9 +465,10 @@ namespace VideoProcessorTest
 			desc.push_back(VpvGpu::Sampled("p11_tensor", p11, (p11->params.format->caps & PL_FMT_CAP_LINEAR) != 0));
 			desc.push_back(VpvGpu::Sampled("p12_light", p12, (p12->params.format->caps & PL_FMT_CAP_LINEAR) != 0));
 			G::BindView(p10, desc);
-			const pl_shader_var v[17] = { { pl_var_float("thr"), &thr, true }, { pl_var_float("radius"), &radius, true },
+			const pl_shader_var v[19] = { { pl_var_float("thr"), &thr, true }, { pl_var_float("radius"), &radius, true },
 				{ pl_var_int("write_w"), &writeW, true }, { pl_var_vec4("active_rect"), activeRect, true },
 				{ pl_var_vec2("p11_scale"), p11Scale, true }, { pl_var_vec2("p12_scale"), p12Scale, true },
+				{ pl_var_float("p12_v_ref"), &p12VRef, true }, { pl_var_float("q_step_unit"), &qStepUnit, true },
 				{ pl_var_float("p10_cu"), &p10Cu, true },
 				{ pl_var_float("along_step"), &alongStep, true }, { pl_var_float("code_scale"), &codeScale, true },
 				{ pl_var_float("coh_eps"), &cohEps, true },
@@ -460,7 +486,7 @@ namespace VideoProcessorTest
 			header += Frozen::P10_BASE_HELPER_GLSL;
 			header += Frozen::SPLIT_FOOT_HELPER_GLSL;
 			const VpvGpu::PassStatus st = VpvGpu::PassDetailed(w.dispatch, "VideoProcessor deband, grain split", header.c_str(), Frozen::BODY,
-				desc.data(), static_cast<int>(desc.size()), v, 17, (wd + 15) / 16, (ht + 15) / 16);
+				desc.data(), static_cast<int>(desc.size()), v, 19, (wd + 15) / 16, (ht + 15) / 16);
 			Assert::IsTrue(st == VpvGpu::PassStatus::Ok, L"the frozen 953515e85 main pass ran");
 			return out;
 		}

@@ -42,6 +42,7 @@
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
 #include <VP-V/modules/output/presentation/RenderAheadPolicy.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Scheduler.h>
 
 #include <atomic>
 #include <cmath>
@@ -239,7 +240,7 @@ namespace SchedulerNeverDropsTestsNs
 					Tap::Deliver(host, v);
 				};
 
-				sk.SetTdFullTier(host, 1);
+				sk.SetTdFullTier(host, static_cast<uint8_t>(TdV2::TdTier::ReducedAnchor));
 				RenderAhead::Presenter presenter;
 				for (int i = 0; i < 12; ++i)
 				{
@@ -274,8 +275,15 @@ namespace SchedulerNeverDropsTestsNs
 				bool tdShedObserved = false;
 				bool extrasShedObserved = false;
 				bool lastFrameRanOptionalFill = true;
-				uint8_t lastFrameTdTier = 1u;
+				uint8_t lastFrameTdTier = static_cast<uint8_t>(TdV2::TdTier::ReducedAnchor);
 				bool lastFrameRanExtras = true;
+				const double baseTierCostRatio = TdV2::EstimatedTierGpuCostRatio(TdV2::TdTier::ReducedAnchor);
+				auto tdCostForTier = [&](uint8_t tier) -> double
+				{
+					if (tier == 0u || !(baseTierCostRatio > 0.0))
+						return 0.0;
+					return tdCostMs * (TdV2::EstimatedTierGpuCostRatio(static_cast<TdV2::TdTier>(tier)) / baseTierCostRatio);
+				};
 
 				for (int i = 0; i < totalFrames; ++i)
 				{
@@ -304,7 +312,7 @@ namespace SchedulerNeverDropsTestsNs
 					// Closed-loop frame cost driven from ACTUAL previous-frame lane/consumer execution outcomes
 					// (never test-local re-evaluation of OverloadState flags):
 					const double activeFillMs = lastFrameRanOptionalFill ? fillCostMs : 0.0;
-					const double activeTdMs = (lastFrameTdTier > 0u) ? tdCostMs : 0.0;
+					const double activeTdMs = tdCostForTier(lastFrameTdTier);
 					const double closedLoopNewFrameMs = baseCoreMs + activeFillMs + activeTdMs;
 					const uint64_t renderUs = static_cast<uint64_t>(std::llround(closedLoopNewFrameMs * 1000.0));
 
@@ -418,7 +426,8 @@ namespace SchedulerNeverDropsTestsNs
 					else if (ov->step == VpSkeleton::OverloadStep::TdStepDown)
 					{
 						tdShedObserved = true;
-						Assert::AreEqual(uint8_t(0), ov->tdTier, L"TdStepDown reduces TD tier before extras");
+						Assert::AreEqual(static_cast<uint8_t>(TdV2::TdTier::LocalPeaksOnly), ov->tdTier,
+							L"TdStepDown reduces TD tier to lowest active tier (LocalPeaksOnly) before extras");
 						Assert::IsTrue(VpSkeleton::ExtrasAllowed(*ov), L"TdStepDown keeps extras allowed");
 					}
 					else if (ov->step == VpSkeleton::OverloadStep::ExtrasStepDown)
@@ -485,7 +494,7 @@ namespace SchedulerNeverDropsTestsNs
 					++coreServed;
 					const double managedFrameMs = baseCoreMs
 						+ (optionalFillJobExecuted ? fillCostMs : 0.0)
-						+ (lastFrameTdTier > 0u ? tdCostMs : 0.0)
+						+ tdCostForTier(lastFrameTdTier)
 						+ (lastFrameRanExtras ? extrasCostMs : 0.0);
 					if (managedFrameMs > periodMs)
 						++managedDrops;

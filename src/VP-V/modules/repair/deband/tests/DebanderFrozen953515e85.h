@@ -71,7 +71,7 @@ if (p.x < sz.x && p.y < sz.y) {
 #else
         vec4 ll = texture(p12_light, pos * p12_scale);
 #endif
-        jnd_scale = mix(1.0, clamp(1.0 / max(ll.z, 1e-3), 0.5, 1.5), clamp(ll.w, 0.0, 1.0));
+        jnd_scale = mix(1.0, clamp(ll.z / max(p12_v_ref, 1e-4), 0.5, 1.5), clamp(ll.w, 0.0, 1.0));
 #endif
         float tex_damp = 1.0;
 #if defined(P11_TENSOR) && !defined(SPLIT)
@@ -82,6 +82,8 @@ if (p.x < sz.x && p.y < sz.y) {
         tex_damp = mix(1.0, 0.5, smoothstep(1.0, 2.0, lap_rms / max(thr_codes10, 1e-3)));
 #endif
         thr_local = thr * clamp(jnd_scale * tex_damp, 0.5, 1.5);
+        if (thr >= q_step_unit)
+            thr_local = max(thr_local, min(thr, 1.05 * q_step_unit));
     }
 #endif
 #ifdef SPLIT

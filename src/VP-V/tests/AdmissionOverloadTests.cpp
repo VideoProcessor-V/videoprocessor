@@ -83,10 +83,11 @@ namespace AdmissionOverloadTest
 						}
 						for (size_t i = 1; i < seen.size(); ++i)
 							Assert::IsTrue(uint8_t(seen[i]) > uint8_t(seen[i - 1]), L"never out of order under sustained overload");
-						Assert::IsTrue(seen.back() == OverloadStep::FeatureOff);
+						// F25 (AUDIT-3-8-A §5 granted): last step is ExtrasStepDown; TD steps = tier - 1 (no TD stage for tier 0 or 1).
+						Assert::IsTrue(seen.back() == OverloadStep::ExtrasStepDown);
 						const bool hasTd = std::find(seen.begin(), seen.end(), OverloadStep::TdStepDown) != seen.end();
-						Assert::AreEqual(tier > 0, hasTd, L"the TD stage applies only when TD runs");
-						Assert::AreEqual(int(tier), tdSteps, L"TD down one tier per stage to its lowest");
+						Assert::AreEqual(tier > 1, hasTd, L"the TD stage applies only when TD has a lower tier (> 1)");
+						Assert::AreEqual(tier > 1 ? int(tier - 1) : 0, tdSteps, L"TD steps down to tier 1 (never off)");
 					}
 		}
 
@@ -198,12 +199,13 @@ namespace AdmissionOverloadTest
 			Assert::AreEqual(std::string("optional fill off: grain split (shared), monitor tiles"), notice);
 			Assert::IsFalse(a.TakeFillNotice(&notice), L"once per engagement");
 
-			for (; a.State().step == OverloadStep::FillOff && t <= 20000.0; t += period) a.Step(t, over, false, 0);
+			// AUDIT-3-8-A §5 granted: pass extrasActive=true so a deeper stage (ExtrasStepDown) exists past FillOff.
+			for (; a.State().step == OverloadStep::FillOff && t <= 20000.0; t += period) a.Step(t, over, true, 0);
 			Assert::IsTrue(uint8_t(a.State().step) > uint8_t(OverloadStep::FillOff));
 			Assert::IsTrue(a.FillLine().find("grain split (shared)") != std::string::npos, L"deeper stages keep the fills-off list");
 
 			const SlotBudget none = Load(period, 0.2 * period, 0.0);
-			for (; a.State().step != OverloadStep::None && t <= 200000.0; t += period) a.Step(t, none, false, 0);
+			for (; a.State().step != OverloadStep::None && t <= 200000.0; t += period) a.Step(t, none, true, 0);
 			Assert::IsTrue(a.State().step == OverloadStep::None);
 			Assert::IsTrue(a.FillLine().empty());
 			// CB-B-6: hold calm at None past the 25 s calm period (5 x kOverloadUpAfterMs) so a new episode re-arms the notice.
@@ -285,7 +287,8 @@ namespace AdmissionOverloadTest
 			const SlotBudget over = Load(p, 30.0, 10.0), under = Load(p, 10.0, 2.0);
 			double t = 0.0;
 			for (; t <= 12000.0; t += 100.0) a.Step(t, over, true, 2);
-			Assert::IsTrue(a.State().step == OverloadStep::FeatureOff);
+			// F25 (AUDIT-3-8-A §5 granted): deepest overload step is ExtrasStepDown, then exact reverse order on recovery.
+			Assert::IsTrue(a.State().step == OverloadStep::ExtrasStepDown);
 			std::vector<OverloadStep> back;
 			for (double u = t; u <= t + 60000.0; u += 100.0)
 			{
@@ -373,20 +376,20 @@ namespace AdmissionOverloadTest
 			Assert::AreEqual(upBefore + 1ull, a.StepsUp());
 			Assert::IsTrue(std::string(s.line).find("optional fill off: grain split (shared)") != std::string::npos);
 
-			// Negative control B (same ramp, tdTier 2 -> 1 while m_tdSteps == 2): TD is reduced but still active (m_tdFull == 1),
-			// so TdStepDown MUST stay engaged across hold-band frames until 5s under or 2s over.
+			// Negative control B (F25, AUDIT-3-8-A §5 granted): starting at tier 2, one step reaches tdTier == 1
+			// (lowest active TD tier); staying in hold band with tdTier=2 keeps TdStepDown at tdTier==1;
+			// user turning TD off (2 -> 0) still exits TdStepDown immediately (tested above).
 			OverloadArbiter b;
 			b.Step(0.0, over, true, 2);
 			b.Step(2000.0, over, true, 2);
-			b.Step(4000.0, over, true, 2);
-			OverloadState sb = b.Step(6000.0, over, true, 2);   // m_tdSteps == 2, tdTier == 0
+			OverloadState sb = b.Step(4000.0, over, true, 2);   // m_tdSteps == 1, tdTier == 1
 			Assert::IsTrue(sb.step == OverloadStep::TdStepDown);
-			Assert::AreEqual(uint8_t(0), sb.tdTier);
+			Assert::AreEqual(uint8_t(1), sb.tdTier);
 			for (int i = 1; i <= 100; ++i)
 			{
-				sb = b.Step(6000.0 + i * p, band, true, 1);
-				Assert::IsTrue(sb.step == OverloadStep::TdStepDown, L"Negative control: tdTier 2 -> 1 must remain in TdStepDown");
-				Assert::AreEqual(uint8_t(0), sb.tdTier);
+				sb = b.Step(4000.0 + i * p, band, true, 2);
+				Assert::IsTrue(sb.step == OverloadStep::TdStepDown, L"Negative control: tier 2 stepped down to 1 remains in TdStepDown in hold band");
+				Assert::AreEqual(uint8_t(1), sb.tdTier);
 			}
 			Assert::AreEqual(0ull, b.StepsUp());
 
@@ -405,8 +408,7 @@ namespace AdmissionOverloadTest
 			cNoExtras.Step(2000.0, over, false, 2);
 			Assert::IsTrue(cNoExtras.Step(4000.0, over, false, 2).step == OverloadStep::TdStepDown);
 			const OverloadState scNo = cNoExtras.Step(6000.0, over, false, 0);
-			Assert::IsTrue(scNo.step == OverloadStep::CoreDeferred, L"2s-over + tdTier 0 without extras must advance to CoreDeferred");
-			Assert::AreEqual(0ull, cNoExtras.StepsUp());
+			Assert::IsTrue(scNo.step == OverloadStep::FillOff, L"F25: without extras, tdTier -> 0 leaves TdStepDown to FillOff");
 
 			// 3. Exact boundary: tdTier 2 -> 0 coinciding with 5s-under steps once to FillOff (no double-step to None).
 			OverloadArbiter d;

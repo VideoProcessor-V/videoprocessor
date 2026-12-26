@@ -3,16 +3,27 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 
+#include <ConfigFile.h>
 #include <VP-V/core/AheadCeiling.h>
+#include <VP-V/core/lib/QueuedFrameStatistics.h>
+#include <VP-V/modules/drive/led_compensation/DynamicDriveHost.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
 #include <VP-V/modules/drive/led_measure/LedMeasurement.h>
+#include <VP-V/modules/input/source_analysis/VpvAnalysisLuma.h>
 #include <VP-V/tests/support/LedDriveTestSupport.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <fstream>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
+
+#include <Windows.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -146,6 +157,194 @@ namespace LedDriveTests
 			stopGuard.Stop();
 			return lightAtCut;
 		}
+		struct F20TempConfig
+		{
+			std::string path;
+			std::shared_ptr<ConfigFile> config = std::make_shared<ConfigFile>();
+			explicit F20TempConfig(const std::string& contents)
+			{
+				char directory[MAX_PATH]{}, file[MAX_PATH]{};
+				GetTempPathA(MAX_PATH, directory);
+				GetTempFileNameA(directory, "f20", 0, file);
+				path = file;
+				std::ofstream(path, std::ios::trunc) << contents;
+				Assert::IsTrue(config->Load(path));
+			}
+			~F20TempConfig() { DeleteFileA(path.c_str()); }
+		};
+
+		struct F20UyvyFrame
+		{
+			static constexpr int W = 64;
+			static constexpr int H = 32;
+			std::vector<uint8_t> pixels;
+			VpvAnalysisLumaSource luma;
+			QueuedFrameStatistics::PictureRect rect;
+
+			explicit F20UyvyFrame(uint8_t yCode)
+				: pixels(static_cast<size_t>(W) * H * 2, 128)
+			{
+				for (int row = 0; row < H; ++row)
+					for (int x = 0; x < W; ++x)
+						pixels[static_cast<size_t>(row) * W * 2 + static_cast<size_t>(x) * 2 + 1] = yCode;
+				luma.data = pixels.data();
+				luma.dataBytes = pixels.size();
+				luma.width = W;
+				luma.height = H;
+				luma.rowBytes = W * 2;
+				luma.format = AnalysisLumaFormat::NativeYuv422;
+				luma.encoding = VideoFrameEncoding::UYVY;
+				rect = { 0, 0, W, H };
+			}
+		};
+
+		bool WaitForHostCond(const std::function<bool()>& pred, int timeoutMs = 5000)
+		{
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+			while (std::chrono::steady_clock::now() < deadline)
+			{
+				if (pred())
+					return true;
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			return pred();
+		}
+
+		struct F20HostRunResult
+		{
+			size_t observedDepth = 0;
+			bool cutPredicted = false;
+			double predictedCutApl = 0.0;
+			double lightBeforeCut = 0.0;
+			double lightAtCut = 0.0;
+		};
+
+		F20HostRunResult RunHostWalkBrightCut(bool performHostWalk)
+		{
+			auto projector = std::make_shared<FakeProjector>();
+			projector->light = 255;
+			projector->contrast = 50;
+
+			F20TempConfig cfg(
+				"[projector.default]\n"
+				"protocol: barco_ascii\n"
+				"port: COM9\n"
+				"ack_timeout_ms: 60\n"
+				"min_command_gap_ms: 0\n"
+				"max_levels_per_command: 0\n"
+				"led_latency_ms: 80\n"
+				"led_settle_ms: 0\n"
+				"cntr_latency_ms: 0\n"
+				"cntr_settle_ms: 0\n"
+				"terminator: cr\n"
+				"read_back: on\n"
+				"[led_drive.default]\n"
+				"enabled: on\n"
+				"mode: compensate\n"
+				"adaptive_gamma: on\n"
+				"led_ceiling: 255\n"
+				"led_floor: 60\n"
+				"led_floor_reactive: 60\n"
+				"rate_gain_up: 0\n"
+				"rate_gain_down: 0\n"
+				"rate_up: 6000\n"
+				"rate_down: 6000\n"
+				"apl_persist_ms: 0\n"
+				"cntr_assist: off\n"
+				"max_cut_dip: 0\n"
+				"shaped_recovery: off\n"
+				"black_prelift_max: 255\n"
+				"cut_jump: on\n"
+				"bright_cut_dump: on\n"
+				"early_ramp: off\n"
+				"lookahead: on\n");
+
+			std::mutex stateMutex;
+			std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
+			LedDrive::DynamicDriveShared shared(walkObserver);
+			LedDrive::DynamicDriveHost host(stateMutex);
+			struct HostShutdownGuard
+			{
+				LedDrive::DynamicDriveHost& h;
+				LedDrive::DynamicDriveShared& s;
+				~HostShutdownGuard()
+				{
+					LedDrive::HostContext ctx;
+					ctx.frame = &s;
+					h.StopForShutdown(ctx);
+					s.Clear();
+				}
+			} shutdownGuard{ host, shared };
+
+			host.SetPortFactoryForTest([projector] { return std::make_unique<FakePort>(projector); });
+			LedDrive::HostContext ctx;
+			ctx.frame = &shared;
+			ctx.projectorAllowed = true;
+			{
+				std::lock_guard<std::mutex> lock(stateMutex);
+				host.ApplySnapshot(cfg.config, std::string(), ctx);
+			}
+
+			const std::shared_ptr<LedDrive::LedDriveModule> mod = host.Module();
+			Assert::IsNotNull(mod.get(), L"F20 host path: DynamicDriveHost must create LedDriveModule");
+			Assert::IsNotNull(shared.WalkObserver().get(),
+				L"F20 host path: DynamicDriveHost must publish the look-ahead walkObserver onto DynamicDriveShared");
+			Assert::IsTrue(shared.WantedLookaheadFrames() > 0,
+				L"F20 host path: WantedLookaheadFrames() must be > 0 when lookahead is enabled");
+
+			const uint64_t cutSeq = 20;
+			SceneVerdicts verdicts;
+			verdicts.Cut(cutSeq);
+			mod->SetSceneReaderForTesting(verdicts.Reader());
+
+			Assert::IsTrue(WaitForHostCond([&] { return mod->DrivingProjector() && projector->light == 255; }),
+				L"F20 host path: module must open and reach startup baseline");
+
+			const F20UyvyFrame darkFrame(20);
+			const F20UyvyFrame brightFrame(160);
+			const size_t aheadCount = static_cast<size_t>(VpSkeleton::kAheadCeiling); // 6 frames (cinema gate stays closed)
+			const double periodMs = 1000.0 / 60.0;
+			double timeMs = 100.0;
+
+			F20HostRunResult result;
+			for (uint64_t s = 1; s <= cutSeq + 4; ++s)
+			{
+				if (performHostWalk)
+				{
+					std::vector<LedDrive::DynamicDriveShared::AheadWalkEntry> entries;
+					entries.reserve(aheadCount);
+					for (size_t k = 1; k <= aheadCount; ++k)
+					{
+						const uint64_t aheadSeq = s + static_cast<uint64_t>(k);
+						const F20UyvyFrame& f = aheadSeq < cutSeq ? darkFrame : brightFrame;
+						entries.push_back({ aheadSeq, &f.luma, f.rect });
+					}
+					const size_t walked = shared.RunLookaheadWalk(entries.data(), entries.size());
+					Assert::AreEqual(aheadCount, walked,
+						L"F20 host path: RunLookaheadWalk must feed all queued ahead frames through walkObserver");
+				}
+
+				mod->SubmitMeasurement(MakeF20UniformFrame(s < cutSeq ? 20.0 : 160.0), s);
+				timeMs += periodMs;
+				(void)mod->BeginFrameAt(s, timeMs, 60.0);
+				// Allow async BarcoAsciiDriver worker to flush any queued LPW1 write cleanly.
+				Assert::IsTrue(WaitForHostCond([&] { return !mod->ProjectorStatus().busy; }, 1000));
+
+				if (s == cutSeq - 1)
+				{
+					result.observedDepth = mod->LookaheadDepth();
+					LedDrive::FrameStats pred;
+					result.cutPredicted = mod->PredictionFor(cutSeq, pred);
+					result.predictedCutApl = pred.apl;
+					result.lightBeforeCut = mod->ModelledLight();
+				}
+				if (s == cutSeq)
+				{
+					result.lightAtCut = mod->ModelledLight();
+				}
+			}
+			return result;
+		}
 	}
 
 	TEST_CLASS(Batch5F20LeadCheckTests)
@@ -189,6 +388,34 @@ namespace LedDriveTests
 			(void)slowMod.BeginFrameAt(1, 16.67, 60.0);
 			Assert::IsTrue(slowMod.CommandLatencySourceFrames() > static_cast<int>(VpSkeleton::kAheadCeiling),
 				L"F20 negative control: 250 ms latency at 60p exceeds the 6-frame ahead ceiling");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(F20_HostWalkObserverFeedsRealLookaheadDepthAndBrightCut)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(F20_HostWalkObserverFeedsRealLookaheadDepthAndBrightCut)
+		{
+			// Must-Fix #3 (F20): walking queued frames through DynamicDriveHost/DynamicDriveShared's
+			// published walkObserver (BeginWalk -> WantsFrame -> ObserveFrame) feeds real look-ahead
+			// depth > 0 and bright-cut predictions into the controller (cinema gate stays at 6).
+			const F20HostRunResult withWalk = RunHostWalkBrightCut(true);
+			Assert::AreEqual(static_cast<size_t>(VpSkeleton::kAheadCeiling), withWalk.observedDepth,
+				L"F20 host path: walking queued frames through walkObserver must report LookaheadDepth == 6");
+			Assert::IsTrue(withWalk.cutPredicted && withWalk.predictedCutApl > 100.0,
+				L"F20 host path: walkObserver must populate bright-cut prediction without manual SubmitPrediction");
+			Assert::IsTrue(withWalk.lightBeforeCut < 120.0,
+				L"F20 host path precondition: scene before bright cut must dim (< 120)");
+			Assert::IsTrue(withWalk.lightAtCut >= 240.0,
+				L"F20 host path: real walked look-ahead must dispatch bright-cut jump so light lands AT cut");
+
+			// Negative control: removing the host walk call drops LookaheadDepth to 0 and lags the bright cut.
+			const F20HostRunResult withoutWalk = RunHostWalkBrightCut(false);
+			Assert::AreEqual<size_t>(0, withoutWalk.observedDepth,
+				L"F20 negative control: omitting host walk call must leave LookaheadDepth == 0");
+			Assert::IsFalse(withoutWalk.cutPredicted,
+				L"F20 negative control: omitting host walk call must produce no look-ahead predictions");
+			Assert::IsTrue(withoutWalk.lightAtCut < 120.0,
+				L"F20 negative control: without host walk, light is still dim AT the bright cut");
 		}
 	};
 }

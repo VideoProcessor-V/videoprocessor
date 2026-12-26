@@ -3123,13 +3123,14 @@ namespace RenderAheadPolicyTest
 				else if (ov.step == VpSkeleton::OverloadStep::TdStepDown)
 				{
 					if (ov.tdTier == 1) sawTd1 = true;
-					if (ov.tdTier == 0) sawTd0 = true;
+					Assert::AreNotEqual(uint8_t(0), ov.tdTier, L"F25: tdTier 0 is never seen during overload");
 					Assert::AreEqual(0, connected.gate.Level(), L"TdStepDown: extras must NOT drop while TD steps down");
 					Assert::IsFalse(connected.l1);
 					if (rs.level > 0) standaloneDroppedWhileTdActive = true;
 				}
 				else if (ov.step == VpSkeleton::OverloadStep::ExtrasStepDown && rc.level == HoldLevel(maxExtras))
 				{
+					Assert::IsTrue(sawTd1, L"F25: extras must not step down before TD reaches tier 1");
 					if (!sawHold)
 					{
 						sawHold = true;
@@ -3142,7 +3143,7 @@ namespace RenderAheadPolicyTest
 				}
 			}
 
-			Assert::IsTrue(sawFillOff && sawTd1 && sawTd0 && sawHold, L"reached FillOff -> TdStepDown(1) -> TdStepDown(0) -> ExtrasStepDown");
+			Assert::IsTrue(sawFillOff && sawTd1 && !sawTd0 && sawHold, L"F25: reached FillOff -> TdStepDown(1) -> ExtrasStepDown (never tdTier 0)");
 			Assert::IsTrue(standaloneDroppedWhileTdActive,
 				L"Negative control: standalone Gate::Update dropped extras prematurely at 2 s while TD was still active");
 		}

@@ -131,8 +131,9 @@ namespace OutputSegmentsGpuTestsNs
 
 	struct ScopedWarpRig
 	{
-		// Forward lifetime order: capturedLog -> log -> d3d -> renderer.
-		// Reverse unwinding destroys renderer -> d3d -> detaches & destroys log -> capturedLog.
+		// Forward lifetime order: btbWtwGuard -> capturedLog -> log -> d3d -> renderer.
+		// Reverse unwinding destroys renderer -> d3d -> detaches & destroys log -> capturedLog -> restores switch.
+		ExtendedRangeGpuProbe::ScopedLimitedRangeBtbWtw btbWtwGuard{ true };
 		std::string capturedLog;
 		pl_log log = nullptr;
 		pl_d3d11 d3d = nullptr;

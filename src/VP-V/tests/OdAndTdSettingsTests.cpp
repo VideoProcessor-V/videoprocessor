@@ -626,16 +626,16 @@ namespace OdAndTdSettingsTestsNs
 			Assert::IsTrue(conn.StatusLine().find("tier=full") == std::string::npos,
 				L"TD-Bug 4: stepped-down ReducedAnchor must NOT print tier=full");
 
-			// Stepped down to OffBudget + unknown coding grid (period 0).
+			// F25 (AUDIT-3-8-A §5 granted): forced FeatureOff + tier 0 clamps to LocalPeaksOnly (tier 1); "transform unknown" stays.
 			demand.overloadState.step = VpSkeleton::OverloadStep::FeatureOff;
 			demand.overloadState.tdTier = static_cast<uint8_t>(TdTier::OffBudget);
 			f.seq = 22u;
 			conn.OnFrame(f);
-			Assert::IsTrue(conn.EffectiveTier() == TdTier::OffBudget);
-			Assert::IsTrue(conn.StatusLine().find("tier=off (budget)") != std::string::npos,
-				L"TD-Bug 4: OffBudget must report tier=off (budget)");
+			Assert::IsTrue(conn.EffectiveTier() == TdTier::LocalPeaksOnly);
+			Assert::IsTrue(conn.StatusLine().find("tier=local peaks only (tier 1)") != std::string::npos,
+				L"F25: forced FeatureOff + 0 clamps to tier=local peaks only (tier 1)");
 			Assert::IsTrue(conn.StatusLine().find("tier=full") == std::string::npos,
-				L"TD-Bug 4: OffBudget must NOT print tier=full");
+				L"F25: clamped tier 1 must NOT print tier=full");
 			Assert::IsTrue(conn.StatusLine().find("transform unknown") != std::string::npos,
 				L"TD-Bug 4 negative control: unknown period P16 must still report 'transform unknown'");
 			conn.Release(nullptr);

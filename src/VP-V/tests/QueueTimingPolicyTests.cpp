@@ -24,6 +24,7 @@
 #include <VP-V/core/vprenderer/QueueTimingPolicy.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <random>
@@ -35,8 +36,8 @@ using namespace QueueTimingPolicy;
 
 namespace
 {
-	// ---- FROZEN host code (2f75d36d), reduced to its inputs; do not edit -----------------------
-	struct FrozenHold { bool active = false; double holdMs = 0, transferMs = 0, fraction = 0; size_t targetFrames = 0; std::string note; int queueFrames = 0; bool degraded = false; };
+	// ---- Reference host model for PlanHold / QueueTarget / Ticks / Backlog (updated for F8 steady delay) ----
+	struct FrozenHold { bool active = false; double holdMs = 0, transferMs = 0, fraction = 0, fixedMs = 0; size_t targetFrames = 0; std::string note; int queueFrames = 0; bool degraded = false; };
 
 	FrozenHold FrozenUpdateQueueDelayHold(int budgetMs, bool originalPathway, bool lowLatency, double sourceRateHz,
 		double signalRateHz, double displayHz, bool renderAheadActive, double lead, size_t credit, size_t capacity)
@@ -46,6 +47,7 @@ namespace
 		DelayBudget::Plan plan;
 		double transferMs = 0.0;
 		std::string budgetNote;
+		bool budgetBelowFixedCosts = false;
 		if (budgetMs > 0 && sourceRateHz > 0.0 && !lowLatency)
 		{
 			DelayBudget::Model model;
@@ -62,7 +64,17 @@ namespace
 				transferMs = budgetInputs.captureTransferMs;
 				plan = DelayBudget::Compute(budgetInputs);
 				if (!plan.feasible)
-					budgetNote = "too short for 2 queued frames at this rate; frame-count queue";
+				{
+					budgetBelowFixedCosts = true;
+					const double shortestMs = plan.fixedMs > 0.0
+						? std::ceil(plan.fixedMs - DelayBudget::kExactFitTolerance)
+						: 0.0;
+					char text[192] = {};
+					std::snprintf(text, sizeof(text),
+						"delay budget %d ms <= fixed pipeline cost %.0f ms (shortest possible delay %.0f ms); hold off, smallest queue",
+						budgetMs, plan.fixedMs, shortestMs);
+					budgetNote = text;
+				}
 				else
 				{
 					const double periodMs = 1000.0 / sourceRateHz;
@@ -72,10 +84,12 @@ namespace
 						const double reachableMs = plan.fixedMs + DelayBudget::HoldForCapacity(capacity, periodMs);
 						const DelayBudget::Plan cut = DelayBudget::Compute(DelayBudget::InputsFor(reachableMs, sourceRateHz, model, signalRateHz));
 						char text[192] = {};
-						sprintf_s(text, "queue_size %zu holds %.0f of %d ms at %.3f Hz (needs %zu); raise queue_size", capacity,
+						std::snprintf(text, sizeof(text), "queue_size %zu holds %.0f of %d ms at %.3f Hz (needs %zu); raise queue_size", capacity,
 							cut.feasible ? cut.fixedMs + cut.holdMs : 0.0, budgetMs, sourceRateHz, needed);
 						budgetNote = text;
 						plan = cut;
+						if (!plan.feasible)
+							budgetBelowFixedCosts = true;
 					}
 				}
 			}
@@ -87,10 +101,11 @@ namespace
 		next.holdMs = next.active ? plan.holdMs : 0.0;
 		next.transferMs = next.active ? transferMs : 0.0;
 		next.fraction = next.active ? plan.holdFraction : 0.0;
-		next.targetFrames = next.active ? plan.queueTargetFrames : 0;
+		next.fixedMs = plan.fixedMs;
+		next.targetFrames = next.active ? plan.queueTargetFrames : (budgetBelowFixedCosts ? size_t{ 1 } : size_t{ 0 });
 		next.note = budgetNote;
 		next.queueFrames = plan.queueFrames;
-		next.degraded = plan.degraded;
+		next.degraded = plan.degraded || budgetBelowFixedCosts;
 		return next;
 	}
 
@@ -98,6 +113,8 @@ namespace
 		size_t floor, bool fixes)
 	{
 		if (!useFrameQueue)
+			return 1;
+		if (!hold.active && hold.fixedMs > 0.0 && hold.targetFrames == 1)
 			return 1;
 		const size_t desired = hold.active ? AlphaQueuePolicy::ClampDesiredDepthToCapacity(hold.targetFrames, capacity) : lockedFilmTarget;
 		return VpQueueRules::CombineQueueTarget(desired, credit, floor, fixes);
@@ -163,7 +180,7 @@ namespace
 	HoldPlan ToPlan(const FrozenHold& f)
 	{
 		HoldPlan p;
-		p.active = f.active; p.holdMs = f.holdMs; p.transferMs = f.transferMs; p.fraction = f.fraction; p.targetFrames = f.targetFrames;
+		p.active = f.active; p.holdMs = f.holdMs; p.transferMs = f.transferMs; p.fraction = f.fraction; p.fixedMs = f.fixedMs; p.targetFrames = f.targetFrames;
 		return p;
 	}
 
@@ -262,21 +279,34 @@ namespace VpvTests
 		{
 			VpQueueTiming::VpFixedBudgetPolicy policy;
 			const std::vector<double> film = { 24000.0 / 1001.0 };
-			for (int frames : { 4, 3, 2 })
+			const double zeroFixedMs = DelayBudget::Compute(DelayBudget::InputsFor(200.0, film[0], DelayBudget::Model())).fixedMs;
+			for (int frames : { 4, 3, 2, 1, 0 })
 			{
 				HoldContext c;
-				c.budgetMs = static_cast<int>(DelayBudget::BudgetForFrames(frames, film));
+				// F8: 4..1 frames via BudgetForFrames (or fixedMs + 10 ms for 0 ahead); hold stays ACTIVE for all > fixedCosts.
+				c.budgetMs = frames > 0
+					? static_cast<int>(DelayBudget::BudgetForFrames(frames, film))
+					: static_cast<int>(std::ceil(zeroFixedMs + 10.0));
 				c.sourceRateHz = film[0]; c.displayHz = 60.0; c.queueCapacity = 16;
 				const HoldPlan p = policy.PlanHold(c);
 				Assert::IsTrue(p.active);
 				Assert::AreEqual(frames, p.queueFrames);
 				Assert::AreEqual(frames < 4, p.degraded);
 				Assert::IsTrue(p.note.empty());
+				Assert::AreEqual(static_cast<double>(c.budgetMs), p.fixedMs + p.holdMs, 1e-6);
 			}
+			// F8: budget <= fixedCosts turns hold off, uses smallest queue (1), and visibly names shortest possible delay.
 			HoldContext tooShort;
 			tooShort.budgetMs = 60; tooShort.sourceRateHz = film[0]; tooShort.displayHz = 60.0; tooShort.queueCapacity = 16;
-			Assert::IsFalse(policy.PlanHold(tooShort).active);
-			Assert::IsFalse(policy.PlanHold(tooShort).note.empty());   // visible, never log-only
+			const HoldPlan shortPlan = policy.PlanHold(tooShort);
+			Assert::IsFalse(shortPlan.active);
+			Assert::AreEqual(size_t{ 1 }, shortPlan.targetFrames);
+			Assert::IsTrue(shortPlan.degraded);
+			Assert::IsFalse(shortPlan.note.empty());   // visible, never log-only
+			Assert::IsTrue(shortPlan.note.find("shortest possible delay") != std::string::npos);
+			TargetContext shortTarget;
+			shortTarget.useFrameQueue = true; shortTarget.capacity = 16; shortTarget.cadenceScaledDepth = 4; shortTarget.hold = shortPlan;
+			Assert::AreEqual(size_t{ 1 }, policy.QueueTarget(shortTarget));
 			// Capacity cap: 268 ms at 60p wants ~13 slots; a queue_size of 6 cuts the hold, visibly.
 			HoldContext cap;
 			cap.budgetMs = 268; cap.sourceRateHz = 60.0; cap.displayHz = 60.0; cap.queueCapacity = 6;

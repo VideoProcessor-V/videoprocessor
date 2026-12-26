@@ -3632,16 +3632,17 @@ if (p.x < sz.x && p.y < sz.y) {
 				Assert::AreEqual(-45.0, codesAbsent[64 * W + 20], 0.05, L"BTB (< 0) must pass unclamped");
 				Assert::AreEqual(1140.0, codesAbsent[64 * W + 220], 0.05, L"WTW (> 1023) must pass unclamped");
 
-				// (b) Register P12 with low visibility V = 0.1, conf = 1.0 -> jnd_scale clamps to upper cap 1.5x (thr_local = 9.0),
-				//     which clears LastJndFallback(), increments JndHits(), and smooths the 8-code step at x = 128 (whereas V = 5.0 -> 0.5x = 3.0 keeps x = 128 exact!).
+				// (b) Register P12 with low visibility V = 0.05 vs high visibility V = 5.0 (conf = 1.0):
+				//     F16 direct scaling with V: high V = 5.0 boosts to 1.5x (thr_local = 9.0, smoothing the 8-code step at x = 128),
+				//     whereas low V = 0.05 damps to 0.5x (keeping the 8-code step exact!).
 				const int rb = RegionEvidence::BlockSizeFor(H);
 				const int gw = (W + rb - 1) / rb, gh = (H + rb - 1) / rb;
 				std::vector<float> p12LoData(static_cast<size_t>(gw) * gh * 4, 0.0f);
 				std::vector<float> p12HiData(static_cast<size_t>(gw) * gh * 4, 0.0f);
 				for (size_t i = 0; i < static_cast<size_t>(gw) * gh; ++i)
 				{
-					p12LoData[i * 4 + 2] = 0.05f; p12LoData[i * 4 + 3] = 1.0f;   // 1/0.05 = 20 -> clamped to 1.5x
-					p12HiData[i * 4 + 2] = 5.0f;  p12HiData[i * 4 + 3] = 1.0f;   // 1/5.0 = 0.2 -> clamped to 0.5x
+					p12LoData[i * 4 + 2] = 0.05f; p12LoData[i * 4 + 3] = 1.0f;   // low V -> damped to 0.5x
+					p12HiData[i * 4 + 2] = 5.0f;  p12HiData[i * 4 + 3] = 1.0f;   // high V -> boosted to 1.5x
 				}
 				pl_tex_params ltp{};
 				ltp.w = gw; ltp.h = gh; ltp.format = rgba32f; ltp.sampleable = true;
@@ -3691,8 +3692,8 @@ if (p.x < sz.x && p.y < sz.y) {
 				}
 				diffLo /= static_cast<double>(H - 48);
 				diffHi /= static_cast<double>(H - 48);
-				Assert::IsTrue(diffLo > 0.4, L"Low visibility V (1.5x thr = 9.0) must smooth across the 8-code step");
-				Assert::IsTrue(diffHi < 0.01, L"High visibility V (0.5x thr = 3.0) must preserve the 8-code step exact");
+				Assert::IsTrue(diffHi > 0.4, L"High visibility V = 5.0 (1.5x thr = 9.0) must smooth across the 8-code step");
+				Assert::IsTrue(diffLo < 0.01, L"Low visibility V = 0.05 (0.5x thr) must preserve the 8-code step exact");
 
 				mod.Release(gpu);
 				pl_tex_destroy(gpu, &p12LoTex);

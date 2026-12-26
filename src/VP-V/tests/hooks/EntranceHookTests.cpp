@@ -349,7 +349,7 @@ namespace EntranceHookTest
 			const size_t evidence = planner.find("sourceMonitor.SetEvidence(");
 			const size_t autoActive = planner.find("sourceAutoActive.store(", evidence == std::string::npos ? 0 : evidence);
 			const size_t autoFactors = planner.find("sourceMonitor.AutoFactors(", evidence == std::string::npos ? 0 : evidence);
-			const size_t kernelId = planner.find("sourceRebase.SetKernel(identified)", evidence == std::string::npos ? 0 : evidence);
+			const size_t kernelId = planner.find("sourceRebase.SetKernel(ks.targetKernel)", evidence == std::string::npos ? 0 : evidence);
 			const size_t firstStage = planner.find("const bool temporal = temporalRenderer.Active();", evidence == std::string::npos ? 0 : evidence);
 			Assert::IsTrue(originalStop != std::string::npos && originalReturn != std::string::npos && armAt != std::string::npos &&
 				originalStop < originalReturn && originalReturn < armAt && armAt < feedAt &&

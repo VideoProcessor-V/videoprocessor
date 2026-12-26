@@ -145,5 +145,144 @@ namespace VpvBatch4DeltaTests
 				Assert::IsTrue(maxNaiveKink > 0.0005, L"Negative control: naive clipped ramp must kink at white");
 			}
 		}
+
+		TEST_METHOD(HostFrameBuilderWiresLiveHdrToSdrSourcesAndRespectsOffControls)
+		{
+			const pl_color_space hdrPq = MakeSpace(PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+			const pl_color_space sdrOut = MakeSpace(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24);
+			pl_frame sdrTarget{};
+			sdrTarget.color = sdrOut;
+
+			pl_fmt_t unormFmt{};
+			unormFmt.type = PL_FMT_UNORM;
+			pl_fmt_t floatFmt{};
+			floatFmt.type = PL_FMT_FLOAT;
+			pl_tex_t unormTex{};
+			unormTex.params.format = &unormFmt;
+			pl_tex_t floatTex{};
+			floatTex.params.format = &floatFmt;
+
+			// 1. Live HDR PQ limited YCbCr source -> SDR target via host ExtendedRangeStage::BuildHostFrame.
+			{
+				pl_frame yuvSrc{};
+				yuvSrc.color = hdrPq;
+				yuvSrc.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
+				yuvSrc.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				yuvSrc.num_planes = 2;
+				yuvSrc.planes[0].texture = &unormTex;
+				yuvSrc.planes[1].texture = &unormTex;
+
+				const ExtendedRangeStage::Frame hf = ExtendedRangeStage::BuildHostFrame(
+					true, true, false, false, false, yuvSrc, sdrTarget, true);
+				Assert::IsTrue(hf.hdrToSdr, L"Host builder must set hdrToSdr for HDR YCbCr->SDR");
+				Assert::IsTrue(hf.hdrRemainderSpace == ExtendedRange::HdrRemainderSpace::YCbCrLimited);
+				Assert::IsFalse(hf.hdrSourceIsFloat);
+
+				ExtendedRangeStage::Stage stage;
+				pl_color_space srcColor = yuvSrc.color;
+				std::vector<const pl_hook*> hooks;
+				Assert::IsFalse(stage.Prepare(hf, srcColor, sdrTarget.color, hooks),
+					L"F53 HDR->SDR must not relabel source color");
+				Assert::IsTrue(stage.LastDecision().Active() && stage.LastDecision().hdrToSdr &&
+					stage.LastDecision().hdrRemainderPreserved, L"Host-built YCbCrLimited HDR->SDR must activate");
+				Assert::AreEqual(size_t(2), hooks.size());
+				Assert::IsTrue(srcColor.transfer == PL_COLOR_TRC_PQ);
+
+				// Negative control: omitting host PopulateHdrToSdrFacts wiring (default hdrToSdr=false) fails to activate.
+				ExtendedRangeStage::Frame unwired = hf;
+				unwired.hdrToSdr = false;
+				unwired.hdrRemainderSpace = ExtendedRange::HdrRemainderSpace::None;
+				ExtendedRangeStage::Stage unwiredStage;
+				std::vector<const pl_hook*> unwiredHooks;
+				pl_color_space unwiredColor = yuvSrc.color;
+				unwiredStage.Prepare(unwired, unwiredColor, sdrTarget.color, unwiredHooks);
+				Assert::IsFalse(unwiredStage.LastDecision().Active(),
+					L"Negative control: removing host wiring drops back to Reason::HdrSource");
+				Assert::IsTrue(unwiredStage.LastDecision().reason == ExtendedRange::Reason::HdrSource);
+			}
+
+			// 2. Live HDR PQ full-range RGB source: integer reports float-only; float activates carry+restore.
+			{
+				pl_frame rgbInt{};
+				rgbInt.color = hdrPq;
+				rgbInt.repr.sys = PL_COLOR_SYSTEM_RGB;
+				rgbInt.repr.levels = PL_COLOR_LEVELS_FULL;
+				rgbInt.num_planes = 1;
+				rgbInt.planes[0].texture = &unormTex;
+
+				const ExtendedRangeStage::Frame hfInt = ExtendedRangeStage::BuildHostFrame(
+					true, true, false, false, false, rgbInt, sdrTarget, true);
+				Assert::IsTrue(hfInt.hdrToSdr && hfInt.hdrRemainderSpace == ExtendedRange::HdrRemainderSpace::RgbFullRange);
+				Assert::IsFalse(hfInt.hdrSourceIsFloat);
+				ExtendedRangeStage::Stage stageInt;
+				pl_color_space cInt = rgbInt.color;
+				std::vector<const pl_hook*> hInt;
+				stageInt.Prepare(hfInt, cInt, sdrTarget.color, hInt);
+				Assert::IsFalse(stageInt.LastDecision().Active());
+				Assert::IsTrue(stageInt.LastDecision().hdrRgbFloatOnly);
+				Assert::IsTrue(stageInt.StatusShown(nullptr).find("float input only") != std::string::npos);
+
+				pl_frame rgbFloat = rgbInt;
+				rgbFloat.planes[0].texture = &floatTex;
+				const ExtendedRangeStage::Frame hfFloat = ExtendedRangeStage::BuildHostFrame(
+					true, true, false, false, false, rgbFloat, sdrTarget, true);
+				Assert::IsTrue(hfFloat.hdrToSdr && hfFloat.hdrRemainderSpace == ExtendedRange::HdrRemainderSpace::RgbFullRange);
+				Assert::IsTrue(hfFloat.hdrSourceIsFloat);
+				ExtendedRangeStage::Stage stageFloat;
+				pl_color_space cFloat = rgbFloat.color;
+				std::vector<const pl_hook*> hFloat;
+				stageFloat.Prepare(hfFloat, cFloat, sdrTarget.color, hFloat);
+				Assert::IsTrue(stageFloat.LastDecision().Active() && stageFloat.LastDecision().hdrRemainderPreserved);
+				Assert::AreEqual(size_t(2), hFloat.size());
+			}
+
+			// 3. Live Dolby Vision source -> SDR target activates DvPostReshape at PL_HOOK_RGB.
+			{
+				pl_frame dvSrc{};
+				dvSrc.color = hdrPq;
+				dvSrc.repr.sys = PL_COLOR_SYSTEM_DOLBYVISION;
+				dvSrc.repr.levels = PL_COLOR_LEVELS_FULL;
+				dvSrc.num_planes = 1;
+				dvSrc.planes[0].texture = &unormTex;
+
+				const ExtendedRangeStage::Frame hfDv = ExtendedRangeStage::BuildHostFrame(
+					true, true, false, false, false, dvSrc, sdrTarget, true);
+				Assert::IsTrue(hfDv.hdrToSdr && hfDv.hdrRemainderSpace == ExtendedRange::HdrRemainderSpace::DvPostReshape);
+				ExtendedRangeStage::Stage stageDv;
+				pl_color_space cDv = dvSrc.color;
+				std::vector<const pl_hook*> hDv;
+				stageDv.Prepare(hfDv, cDv, sdrTarget.color, hDv);
+				Assert::IsTrue(stageDv.LastDecision().Active() && stageDv.LastDecision().hdrRemainderPreserved);
+				Assert::AreEqual(size_t(2), hDv.size());
+				Assert::IsTrue(stageDv.LastDecision().sourceTransfer == PL_COLOR_TRC_PQ);
+			}
+
+			// 4. Negative controls: preserve=false or slotRuns=false stays completely off; SDR->SDR leaves hdrToSdr=false.
+			{
+				pl_frame yuvSrc{};
+				yuvSrc.color = hdrPq;
+				yuvSrc.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
+				yuvSrc.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				yuvSrc.num_planes = 2;
+				yuvSrc.planes[0].texture = &unormTex;
+				yuvSrc.planes[1].texture = &unormTex;
+
+				const ExtendedRangeStage::Frame hfOff = ExtendedRangeStage::BuildHostFrame(
+					false, true, false, false, false, yuvSrc, sdrTarget, true);
+				ExtendedRangeStage::Stage stageOff;
+				pl_color_space cOff = yuvSrc.color;
+				std::vector<const pl_hook*> hOff;
+				stageOff.Prepare(hfOff, cOff, sdrTarget.color, hOff);
+				Assert::IsFalse(stageOff.LastDecision().Active());
+				Assert::IsTrue(hOff.empty());
+
+				pl_frame sdrSrc = yuvSrc;
+				sdrSrc.color = sdrOut;
+				const ExtendedRangeStage::Frame hfSdr = ExtendedRangeStage::BuildHostFrame(
+					true, true, false, false, false, sdrSrc, sdrTarget, true);
+				Assert::IsFalse(hfSdr.hdrToSdr);
+				Assert::IsTrue(hfSdr.hdrRemainderSpace == ExtendedRange::HdrRemainderSpace::None);
+			}
+		}
 	};
 }
